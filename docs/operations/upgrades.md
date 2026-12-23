@@ -1,6 +1,6 @@
 # Upgrades
 
-Run v0.2.0 upgrades inside a stopped maintenance window — mixed-version rolling upgrades are not supported. Record current and candidate binary digests, Firecracker/kernel/`envd` versions, and template geometry before changing any host.
+Run CellGlen upgrades inside a stopped maintenance window — mixed-version rolling upgrades are not supported yet. Record current and candidate binary digests, Firecracker/kernel/`envd` versions, and template geometry before changing any host.
 
 ## Compatibility and rollback rules
 
@@ -13,12 +13,12 @@ Run v0.2.0 upgrades inside a stopped maintenance window — mixed-version rollin
 | **Same-boot daemon restart** | Reuses journal, incarnation, and ledger only when identities still match | Keep `stateDir`, `nodeResources.stateDir`, `worker.home`, and cgroups in place; `sudo cellglen service restart`. |
 | **Platform binary update** | Mixed versions unsupported | Update `cellglen`, `vmm-helper`, and `/usr/local/share/cellglen/envd` together before restart (restart `cellglen-vmm-helper.service` on KVM hosts so the resident daemon runs the new `vmm-helper` binary). Note: installing a new `envd` binary does **not** update existing prepared templates — rebuild and qualify templates to upgrade guest `envd`, while retaining matching artifacts for existing checkpoints. |
 | **Runtime or template catalog change** | Checkpoints need matching runtime digests; journal needs matching normalized catalog | Keep compatible runtime set for checkpoints; build/configure new catalogs on a fresh node rather than editing an existing node's catalog. |
-| **Helper policy (`/etc/cellglen/vmm-helper.json`)** | Changed ceiling blocks admission (`egress_ceiling_changed_requires_drain`) while bindings/snapshots remain | Drain, finish sandbox & snapshot cleanup, then apply with `host policy-apply`. `vmm-helper daemon` detects updated policy and artifact stamps automatically (or on `SIGHUP`), draining its warm `netns` pool before publishing the new authority. |
-| **Host reboot, replacement, or `httpPorts` change** | `runtimeCPU` requires a fully drained node to cross boots; changed identity/ports cannot reopen the old journal | Publish checkpoints first, drain before rebooting, and onboard replacement capacity if needed ([cluster recovery order](backup-and-recovery.md#bring-a-multi-node-cluster-back-in-order)). |
+| **Helper policy (`/etc/cellglen/vmm-helper.json`)** | Tiered live vs. drain-gated rules since `v0.7.1` | Expanding `slots`/`maxCaptureMiB`, updating `controlAddresses`/`controlCIDRs`, updating `egressAudit`, and monotonic egress ceiling widening can be applied live via `cellglen host policy-apply` without draining active sandboxes (`vmm-helper daemon` detects changes automatically or on `SIGHUP`). Narrowing ceilings or changing `uidBase`, `stateDir`, or `networkIPv6` still requires draining all sandboxes and snapshots first. |
+| **Host reboot, replacement, or resource changes** | `runtimeCPU` requires a fully drained node to cross boots or update quotas/pool shrink | Publish checkpoints first, drain before rebooting (or before shrinking pools / updating `runtimeCPU` quotas under `v0.7.1`), and onboard replacement capacity if needed ([cluster recovery order](backup-and-recovery.md#bring-a-multi-node-cluster-back-in-order)). |
 
 ### Updating `/etc/cellglen/vmm-helper.json` safely
 
-Never edit `/etc/cellglen/vmm-helper.json` in place or add `cellglen` to node sudoers. After draining and confirming slots are empty, stage a `0600` candidate and apply as administrator:
+Never edit `/etc/cellglen/vmm-helper.json` in place or add `cellglen` to node sudoers. For **live-safe** updates (expanding `slots`/`maxCaptureMiB`, updating `controlAddresses`/`controlCIDRs`, updating `egressAudit`, or monotonically widening egress rules), you may apply directly without draining; for **drain-gated** changes (narrowing egress rules, or modifying `uidBase`, `stateDir`, or `networkIPv6`), drain and confirm slots are empty first. Stage a `0600` candidate and apply as administrator:
 
 ```sh
 CANDIDATE_POLICY="$HOME/cellglen-maintenance/new-vmm-helper.json"
@@ -26,14 +26,14 @@ cellglen host policy-apply --file "$CANDIDATE_POLICY" --dry-run &&
   sudo cellglen host policy-apply --file "$CANDIDATE_POLICY"
 ```
 
-If admission remains blocked (`egress_ceiling_changed_requires_drain`), retire retained snapshots and settle unfinished ops before restarting ([admission checks](troubleshooting.md#admission-leases-and-node-policy)); also verify `host_ip_forward` and `host_forward_policy`.
+If admission becomes blocked (`egress_ceiling_changed_requires_drain`), retire retained snapshots and settle unfinished ops before restarting (or restore the previous policy file and restart `node-agent`; see [admission checks](troubleshooting.md#admission-leases-and-node-policy)); also verify `host_ip_forward` and `host_forward_policy`.
 
 ## Inspect candidate binaries offline
 
 From an administrator-owned `0700` staging directory (`umask 077`, `STAGING_DIR=$(mktemp -d "$HOME/cellglen-upgrade.XXXXXXXX")`) containing only the official archive and `SHA256SUMS`:
 
 ```sh
-RELEASE_DIR=cellglen-v0.2.0-linux-amd64
+RELEASE_DIR=cellglen-v0.7.1-linux-amd64
 ARCHIVE="$RELEASE_DIR.tar.gz"
 
 ACTUAL=$(sha256sum -- "$ARCHIVE") &&
@@ -46,7 +46,14 @@ ACTUAL=$(sha256sum -- "$ARCHIVE") &&
 
 Require the entire chain to succeed before installing (if anything fails, discard and start in a fresh directory). Validate configs via [offline validation](deployment.md#pre-flight-validation-offline) and `cellglen doctor --dir "$DEPLOYMENT_DIR"`.
 
-## Upgrading from v0.1.0 to v0.2.0
+## Upgrading from v0.7.0 to v0.7.1
+
+- **One-way persisted state format (back up before upgrading)**: `v0.7.1` writes new fields into persisted custody and checkpoint metadata — specifically `journalCustody.cgroupRoot`, `egressCustody.policyDigest`, and checkpoint `captureVersion` / `workspaceLeases`. Because `v0.7.0` decodes persisted records with `DisallowUnknownFields()`, **directly downgrading binaries back to `v0.7.0` after `v0.7.1` has written state is not supported**. Always take a consistent stopped backup before upgrading; to roll back after writing `v0.7.1` state, restore from your pre-upgrade backup or migrate workloads onto fresh nodes.
+- **Direct-peer `portMin`/`portMax` and `runtimeCPU` changes**: `v0.7.1` relaxes `node-agent` `journalCustody` for `operationTimeoutSeconds`, `balloon`, and direct-peer `portMin`/`portMax`, and allows zero-resident pool shrink and `runtimeCPU` quota updates. Note that in static-roster clusters, `cluster join --update` and `controller` configuration publication still require matching `portMin`/`portMax` geometry, and re-running `host setup` after changing `maxInstances` or default template vCPU can alter the delegated parent `cpu.max` (`ParentLimit`) — full cross-component config lifecycle unification is tracked for `v0.8.0`.
+- **Failover checkpoint evidence**: `v0.7.1` checks checkpoint `workspaceLeases` / `WorkspaceFree` evidence before automated failover relocation; checkpoints published under older versions without that metadata will not be automatically relocated across nodes.
+
+<details>
+<summary>Historical notes: upgrading from v0.1.0 to v0.2.0</summary>
 
 In addition to the standard stopped-window procedure below, apply these `v0.2.0` steps on each host before reopening traffic:
 
@@ -54,6 +61,8 @@ In addition to the standard stopped-window procedure below, apply these `v0.2.0`
 - **Enable & verify the resident daemon**: Run `sudo cellglen service start --name vmm-helper --enable` (or start the role unit, which pulls it in via `Wants=`) and confirm `vmm_helper_daemon` passes in `cellglen doctor --dir "$DEPLOYMENT_DIR"`. If omitted, `cellglen` falls back automatically to legacy `sudo -n vmm-helper` (with a `doctor` warning).
 - **Backwards compatibility**: Existing `v0.1.0` uncompressed local hibernation snapshots and S3 `manifest v1` checkpoints remain readable. New local hibernations emit sparse compressed `FCSDF1` diffs, and remote hibernations auto-publish the shared `template-<sha256>` `v1` base once per template and emit `manifest v2` (`FCSDF2`) diffs.
 - **Controller `checkpointStore` (optional)**: Add `checkpointStore` to `controller.json` (in addition to workers) if you want controllers to serve `GET /v1/checkpoints` and `DELETE /v1/checkpoints/{id}` (`cellglen checkpoint gc` reads S3 config directly and needs no controller endpoint).
+
+</details>
 
 ## Ordered upgrade procedure
 

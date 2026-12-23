@@ -8,6 +8,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
 
+## [0.7.1] - 2026-12-24
+
+CellGlen `v0.7.1` is a hard-freeze stabilization, Day-2 custody lightening, and endurance-qualification release. It fixes a live-caught `runtimeCPU` teardown fencing P0 bug, closes P0/P1 async/keyed-create/PTY/failover correctness gaps, accelerates multi-spec sparse template builds and startup validation, softens Day-2 configuration custody, and qualifies the runtime across a full 24-hour multi-node chaos soak and a 1,000-VM mixed-spec RAM cliff.
+
+### Added
+
+- **Day-2 `vmm-helper.json` tiered live updates & `controlCIDRs`:** Support up to 64 `controlCIDRs` alongside numeric `controlAddresses` (up to 256, no DNS fallback) and allow non-draining `cellglen host policy-apply` updates for expanding `slots`/`maxCaptureMiB`, updating `controlAddresses`/`controlCIDRs`, updating `egressAudit`, and monotonically widening egress ceilings while keeping `uidBase`, `stateDir`, `networkIPv6`, and ceiling narrowing drain-gated.
+- **Live `sharedFS` export reload:** `SIGHUP` on `node-agent` reloads local `worker.sharedFS` exports without restarting existing sandboxes.
+- **Mixed-spec `runtimeCPU.scaleByVcpu`:** Optionally scale each sandbox's cgroup v2 `cpu.max` quota linearly with its template vCPU count up to the delegated parent limit.
+- **Config ergonomics & wire evolution foundation:** Added `worker.memBackend` JSON configuration (preserving explicit `CELLGLEN_FC_MEM_BACKEND` overrides), human-readable `Duration` strings on `writeGuard` and `burstPressure`, `checkpointStore` camelCase aliases, and forward-compatible unknown-field tolerance on internal Wire RPC observation responses alongside strict `DisallowUnknownFields()` for local config files.
+- **Operations observability guide:** Added standalone [`docs/operations/observability.md`](docs/operations/observability.md) covering built-in Prometheus metrics, `/livez`/`/readyz`, W3C `traceparent` correlation, NFLOG/broker audit, and redacted `debug bundle` triage.
+
+### Changed
+
+- **Lightened Day-2 custody & drained resource adjustments:** Removed mutable `operationTimeoutSeconds`, `balloon`, and direct-peer `portMin`/`portMax` from `node-agent` `journalCustody`; allowed zero-resident pool shrink and `runtimeCPU` quota updates when drained.
+- **Parallel sparse template capture & startup validation:** Preserve sparse extents (`SEEK_HOLE`/`SEEK_DATA`) with single-pass SHA-256 hashing during template capture and validate multiple templates concurrently at startup (`spec-8c16g` on-disk size reduced `17 GiB → 393 MiB`, `44.3×`; 2-node 9-template build `623 s → 274 s`; 5-template cold start `~245 s → 130 s`).
+- **One-way persisted state format note:** `v0.7.1` writes `journalCustody.cgroupRoot`, `egressCustody.policyDigest`, and checkpoint `captureVersion`/`workspaceLeases`. Back up stopped state before upgrading; direct binary downgrade to `v0.7.0` is not supported (see [Upgrades](docs/operations/upgrades.md#upgrading-from-v070-to-v071)).
+
+### Fixed
+
+- **`runtimeCPU` transient cgroup retire-busy P0 (`7ffb8d14`, caught live at Hour 1.66 of 24h soak):** Raised `runtimeCPURetireTimeout` (`250 ms → 2 s`), wrapped verified `retry==true` kernel teardown lag (`populated=1`/`EBUSY`) in `errRuntimeCPURetireBusy` so transient cgroup retirement keeps fail-closed RAM debit without permanently latching `n.ledgerErr` (`ledger_unavailable`), fixed re-acquisition under-charge via `w.memoryDebit(charged)`, and added one-shot `slog.Warn` logging on real ledger errors.
+- **Keyed create, async queue, metering & PTY correctness:** Qualified PostgreSQL and in-memory keyed-create owner binding (`D3+M2`), async queue resource reservation and P2C visibility (`M3`), async `202` metering and `AsyncEventSink.DroppedCount` (`M1`), off-lock batch commits in `claimQueuedLocked` (`D2`), `/pty` pre-reservation and three-state replay cancellation (`D4`), and single `recovery-head` S3 failover scans eliminating `O(N²)` scans.
+
+### Performance and live verification
+
+- **Controlled five-way single-node ablation (`Node-HighMem`, 32 vCPU):** Confirmed `0.0%` overhead from 4 pre-allocated workspace volume slots (`38.92` vs. `38.47 creates/s` at `netns c=128`); sizing `CELLGLEN_VMM_HELPER_WARM_POOL=128` lifted `netns c=128` to **`40.34 creates/s`** (`c=64`: **`42.57/s`**) and pushed `base-vsock c=128` to a new single-node high of **`65.78 creates/s`** (`128/128`, P50 `1,056.2 ms`, P99 `1,942.5 ms`, `236.2 core-ms/VM`). `5/5` single-node Day-2 checks passed.
+- **24-hour multi-node extreme chaos, mixed-spec & oversubscription soak (`24h 01m 58s`, exit `0`):** **~49,000+ real KVM microVMs** (`15,926` rolling mixed-spec `1c`–`8c/16G`, `93` burst waves with `0` unexpected errors), **`46/46`** dual-node oversubscription storms (`644/644` `corrupt=0`), **`41/41` (`100%`)** chaos & Day-2 drills (`live_policy_apply`, `SIGHUP sharedFS`, `active_drain_uncordon`, `SIGKILL node-1`, `SIGHUP controller`, `PG 2s pause`), **`3,781/3,782` (`99.974%`)** feature regression cycles, canary SLA **`99.916%`** baseline (`P50 6.82 ms`, `P99 9.17 ms`) and **`100.0%`** during storms (`P99 39.63 ms`). Zero 24-hour throughput drift (`sync_vsock_c128`: H0 `89.71/s` → H24 **`89.74/s`**; `c=256`: `78.04` → **`78.04/s`**), zero RSS/FD leaks, `dmesg_oom = 0`, `event_sink_dropped = 0`, **`0` `ERROR` lines across all 7 daemon logs**, SQLite `PRAGMA integrity_check = ok`.
+- **1,000-VM mixed-spec RAM cliff & 450-VM simultaneous TTL storm:** Packed **`1,000/1,000`** concurrent mixed-spec VMs (`23.9×` vCPU / `9.9×` RAM oversubscription), drove physical RAM to **`84.58%`** (`Node-HighMem`) and **`86.87%`** (`Node-Compute`) with **`44/44` attackers `corrupt=0`**, **`9/32` graceful `503` shedding**, **`120/120` live `TieredDemoter` hibernations** (`16/16` wakes verified intact), **`450/450` simultaneous natural TTL expirations reaped in ~`15.5 s`**, **`100.0%` (`1,366/1,366`) canary SLA**, **`0` `ledger_unavailable`**, and **`dmesg_oom = 0`**.
+
+See the [v0.7.1 live KVM benchmark and soak results](docs/operations/benchmarks.md#v071-live-kvm) and [project status and limits](docs/reference/limits.md).
+
 ## [0.7.0] - 2026-12-22
 
 CellGlen `v0.7.0` adds live workspace volume changes, opt-in shared directories, and dynamic application routing. The release also wires Firecracker `v1.19+` `SharedMemfd` into UFFD restore and diff capture. E2B creates remain synchronous by default, and this release does not require a Firecracker upgrade.

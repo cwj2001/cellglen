@@ -113,10 +113,10 @@ See [Architecture](docs/concepts/architecture.md), [Firecracker runtime internal
 ## Performance
 
 <p align="center">
-  <a href="docs/operations/benchmarks.md#v070-live-kvm">
+  <a href="docs/operations/benchmarks.md#v071-live-kvm">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/public/readme/performance-dark.svg">
-      <img src="docs/public/readme/performance-light.svg" width="100%" alt="CellGlen measured KVM and bare-metal performance: v0.7.0 single-node 32-vCPU KVM burst reached 52.6 creates/s (64/64 ok, P50 890 ms, P99 1.21 s) on base-vsock and 39.8 creates/s (64/64 ok, P50 1.16 s, P99 1.60 s) on base-v050 with 316 ms live RW volume attach and 337 ms detach; v0.6.1 measured 116 ms P50 warm create, 197 ms P50 same-slot rewind, and 93.1 creates/s synchronous burst across two nodes (48 vCPU); v0.1.0 bare-metal scale reached 4,989 active microVMs with 32 MiB dirty RAM each, 2,592 ops/s direct exec across 500 VMs, and 461,892 creates over 24 hours with zero HTTP 500s.">
+      <img src="docs/public/readme/performance-light.svg" width="100%" alt="CellGlen measured KVM and bare-metal performance: v0.7.1 single-node 32-vCPU KVM burst reached 65.8 creates/s at c=128 (128/128 ok, P50 1.06 s, P99 1.94 s) on base-vsock and 42.6 creates/s at c=64 / 40.3 creates/s at c=128 on base-v050 (plus 116 ms P50 warm start and 197 ms same-slot rewind); v0.7.1 two-node 48-vCPU cluster sustained 89.7 creates/s at c=128 with zero 24-hour drift (H0 89.71/s to H24 89.74/s), 78.0 creates/s at c=256 (100% admitted), and 384 ms submit P99 on async c=1000; v0.7.1 24-hour extreme chaos soak ran 49,000+ microVMs across 41/41 chaos drills and 46/46 oversubscription storms with 100% storm canary availability (6.8 ms baseline P50), 0 kernel OOMs, 0 memory/FD leaks, and 0 daemon errors; v0.7.1 1,000-VM mixed-spec cliff pushed 23.9x vCPU / 9.9x RAM oversubscription to 84.6%/86.9% physical RAM with 120/120 live tiered demotions, 450/450 simultaneous TTL reaps, and 100% canary SLA (v0.1.0 bare-metal scale reached 4,989 active microVMs).">
     </picture>
   </a>
 </p>
@@ -127,7 +127,7 @@ Full methodology, concurrency matrices, caveats, and [memory backend sizing (`fi
 
 - **Guides:** [Egress policy](docs/guides/egress.md) · [Credential brokering](docs/guides/credentials.md) · [Storage & volumes](docs/guides/storage.md) · [Checkpoints & rewind](docs/guides/checkpoints.md) · [Templates](docs/guides/templates.md)
 - **Reference:** [Documentation index](docs/index.md) · [CLI](docs/reference/cli.md) · [HTTP API](docs/reference/api.md) · [Configuration](docs/reference/configuration.md) · [Limits & non-goals](docs/reference/limits.md)
-- **Operations:** [Security boundaries](docs/operations/security.md) · [Day-two operations](docs/operations/day-two.md) · [Backup & recovery](docs/operations/backup-and-recovery.md) · [Upgrades](docs/operations/upgrades.md)
+- **Operations:** [Security boundaries](docs/operations/security.md) · [Day-two operations](docs/operations/day-two.md) · [Observability](docs/operations/observability.md) · [Backup & recovery](docs/operations/backup-and-recovery.md) · [Upgrades](docs/operations/upgrades.md)
 - **Project:** [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 
 Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for attribution.

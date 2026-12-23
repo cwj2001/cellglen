@@ -4,6 +4,8 @@ Inspect what happened to an operation before acting. Keep state directories and 
 
 Start with `cellglen doctor`, `cellglen service status` / `logs`, `cellglen node list`, and `cellglen diagnostics`. These commands do not change deployment or sandbox state; `doctor` can create and remove brief temporary filesystem probe files.
 
+For a slow start, use [trace correlation and startup timings](observability.md#trace-correlation-and-startup-timings). For a support handoff, [collect and review a redacted diagnostic bundle](observability.md#collect-a-one-shot-diagnostic-bundle) before sharing.
+
 ## Choose the recovery route
 
 <p class="docs-diagram docs-diagram-svg" tabindex="0">

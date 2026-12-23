@@ -49,6 +49,7 @@ export default defineConfig({
       { text: 'Operate a deployment', items: [
         { text: 'Deployment', link: '/operations/deployment' },
         { text: 'Day-two operations', link: '/operations/day-two' },
+        { text: 'Observability', link: '/operations/observability' },
         { text: 'Benchmarks and sizing', link: '/operations/benchmarks' },
         { text: 'Troubleshooting', link: '/operations/troubleshooting' },
         { text: 'Backup and recovery', link: '/operations/backup-and-recovery' },
