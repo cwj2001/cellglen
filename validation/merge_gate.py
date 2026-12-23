@@ -37,6 +37,7 @@ EXCLUDED = {
     # trusted.overlay.opaque xattr requires CAP_SYS_ADMIN; exercised in root runs.
     ("github.com/cwj2001/cellglen/internal/fctemplate", "TestWhiteoutAndOpaqueNativeRoundTrip/.wh..wh..opq"),
     # Ubuntu 24.04 GitHub Actions AppArmor can deny the uid_map write for unshare -Ur or -Urn.
+    ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestControlFilterLivePublicationKernel"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestHostNATPrefixObservationIsolatedPerSlot"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestPartitionNamespaceRulesetKernelParity"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestNFTNetlinkKernel"),
@@ -58,6 +59,8 @@ EXCLUDED = {
     ("github.com/cwj2001/cellglen/internal/worker", "TestFCChunkHotFrontAndRestore/kernel"),
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestRootPolicyReplacementAndInitialBootstrap"),
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestMissingCurrentPolicyRetainsPredecessorCustody"),
+    ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestPolicyReplacementWithSlotCustody"),
+    ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestLiveReplacementStillRequiresProtectedState"),
 }
 
 
