@@ -1,8 +1,66 @@
 # Benchmarks and capacity sizing
 
-This page records **`v0.7.0`** live KVM feature checks and single-node burst results, followed by earlier release comparisons and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
+This page records **`v0.7.1`** live KVM controlled ablations, 24-hour multi-node extreme chaos/oversubscription soak results, and 1,000-VM mixed-spec RAM cliff measurements, followed by earlier release comparisons and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+<a id="v071-live-kvm"></a>
+
+## v0.7.1 controlled ablation, 24-hour chaos soak, and 1,000-VM RAM cliff
+
+Live KVM runs used Firecracker `v1.17.0`, guest kernel `vmlinux-6.18.56`, native `vmm-jailer`, resident `vmm-helper daemon`, XFS reflink, and `uffd` + `TemplateHotSet` on `Node-HighMem` (32 vCPU / 62.5 GiB, Skylake-SP) and `Node-Compute` (16 vCPU / 31.0 GiB, Cascade Lake-SP).
+
+### Single-node five-way controlled ablation (`Node-HighMem`, 32 vCPU)
+
+Each run issued 128 create requests (`0` errors across all runs). The ablation isolated `file` vs. `uffd`, `CELLGLEN_VMM_HELPER_WARM_POOL` sizing (`64` vs. `128`), and pre-allocated workspace volume slots (`0` vs. `4`).
+
+| Configuration | Template | `c` | Admitted | Creates/s | P50 (ms) | P95 (ms) | P99 (ms) | Host CPU (core-ms/VM) | `delta_netns` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `file-clean` | `base-vsock` | 64 | 128/128 | 31.28 | 1,852.6 | 2,210.1 | 2,250.9 | 619.3 | 0 |
+| `file-clean` | `base-v050` | 64 | 128/128 | 20.38 | 2,624.4 | 3,342.0 | 3,529.6 | 1,006.6 | 70 |
+| `file-clean` | `base-v050` | 128 | 128/128 | 20.27 | 3,482.9 | 6,260.3 | 6,309.5 | 964.5 | 69 |
+| `uffd-clean` (`wp=64`) | `base-vsock` | 128 | 128/128 | 56.25 | 1,398.3 | 2,222.4 | 2,254.1 | 295.6 | 0 |
+| `uffd-clean` (`wp=64`) | `base-v050` | 128 | 128/128 | 32.75 | 1,722.2 | 3,309.7 | 3,348.8 | 438.7 | 104 |
+| `uffd-full` (`0` vol slots) | `base-v050` | 128 | 128/128 | 38.47 | 1,577.6 | 3,260.3 | 3,312.1 | 389.9 | 64 |
+| `uffd-full` (`4` vol slots) | `base-v050` | 128 | 128/128 | **38.92** | 1,542.9 | 3,162.3 | 3,230.1 | 385.2 | 64 |
+| **`uffd-wp128`** | **`base-vsock`** | **64** | **128/128** | **63.65** | **871.6** | **1,089.2** | **1,102.9** | **241.3** | **0** |
+| **`uffd-wp128`** | **`base-vsock`** | **128** | **128/128** | **65.78** | **1,056.2** | **1,909.3** | **1,942.5** | **236.2** | **0** |
+| **`uffd-wp128`** | **`base-v050`** | **64** | **128/128** | **42.57** | **1,261.1** | **1,631.8** | **1,653.8** | **353.4** | **11** |
+| **`uffd-wp128`** | **`base-v050`** | **128** | **128/128** | **40.34** | **1,706.3** | **3,122.6** | **3,159.7** | **379.9** | **19** |
+
+- **Zero volume-slot overhead:** 4 pre-allocated workspace volume slots (`38.92/s`) matched 0 slots (`38.47/s`).
+- **Warm-pool sizing:** Sizing `CELLGLEN_VMM_HELPER_WARM_POOL` to `128` for `c=128` cut hot-path `delta_netns` from `104` to `19`, lifting `netns c=128` from `32.75` to **`40.34/s` (`+23.2%`)** and setting a new single-node `base-vsock` high of **`65.78 creates/s`**.
+- **Template build & sparse capture gains:** 9 mixed-spec templates across both nodes dropped from `623 s` to **`274 s` (`2.27×` faster)**; `spec-8c16g` on-disk size shrank from `17 GiB` to **`393 MiB` (`44.3×` smaller)**; `Node-HighMem` 5-template cold start dropped from `~245 s` to **`130 s` (`1.88×` faster)**.
+- **Day-2 & kernel `scaleByVcpu`:** `5/5` single-node Day-2 checks passed (live non-draining `policy-apply`, `SIGHUP` `sharedFS` reload, `40/40` PTY short commands with replay, async `202` idempotency + `409` mismatch + wait-on-exec); kernel cgroup v2 `cpu.max` verified `100000/100000`, `400000/100000`, and `800000/100000` on simultaneous `1c`/`4c`/`8c` VMs.
+
+### Two-node 24-hour extreme chaos, mixed-spec & oversubscription soak (48 vCPU)
+
+Dynamic-registry two-node cluster (`Node-HighMem` + `Node-Compute`, PostgreSQL 16, MinIO S3, standalone `data-gateway`) running continuously for **`24h 01m 58s`**:
+
+- **Scale & mix:** **~49,000+ real KVM microVMs** created and destroyed (`15,926` rolling mixed-spec across `1c/512M`, `2c/4G`, `4c/8G`, `8c/16G`; `93` sawtooth burst waves with `27,679` admitted, `13,009` graceful `503` with `Retry-After`, and **`0` unexpected burst errors**; `912/912` async wait-on-exec OK).
+- **Oversubscription & chaos:** **`46/46`** dual-node RAM+CPU oversubscription storms passed (`644/644` stress checks `corrupt=0`, `736/736` mid-storm creates `201`); **`41/41` (`100%`)** destructive chaos & Day-2 drills passed (`live_policy_apply` ×7, `SIGHUP sharedFS` ×7, `active_drain_uncordon` ×7, `SIGKILL node-1` ×7, `SIGHUP controller` ×7, `PG 2s pause writeGuard` ×6); **`3,781/3,782` (`99.974%`)** continuous `W1`/`W2`/`W3`/Checkpoint/PTY feature cycles passed.
+- **Persistent canary SLA:** Baseline **`161,497/161,633` (`99.916%`)**, P50 **`6.82 ms`**, P95 **`7.98 ms`**, P99 **`9.17 ms`**; storm **`6,660/6,660` (`100.0%`)**, P50 **`6.94 ms`**, P99 **`39.63 ms`**.
+- **Zero leaks & zero errors:** `controller` `123.6 → 114.5 MiB` (`21 fd`), `data-gateway` `31.1 → 32.6 MiB` (`11 fd`), `Node-HighMem` `684.7 → 714.6 MiB` (`293 → 280 fd`, `vmm-helper` `32.9 → 34.8 MiB`), `Node-Compute` `299.5 → 285.5 MiB` (`200 → 190 fd`, `vmm-helper` `29.1 → 30.0 MiB`); `dmesg_oom = 0`, `event_sink_dropped = 0`, **`0` `ERROR` lines across all 7 daemon logs**, SQLite `PRAGMA integrity_check = ok`, `integrity_fences = 0`, and `0` orphan processes/netns/veths.
+
+#### H0 vs. H24 calibration (two-node cluster, 48 vCPU)
+
+| Workload | H0 Admitted | H0 Rate | H0 P50 / P99 (ms) | H24 Admitted | H24 Rate | H24 P50 / P99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sync_vsock_c128` | `128/128` | `89.71/s` | `650 / 1,275` | `128/128` | **`89.74/s`** | `660 / 1,283` |
+| `sync_vsock_c256` | `256/256` | `78.04/s` | `1,228 / 2,996` | `256/256` | **`78.04/s`** | `1,256 / 2,994` |
+| `async_vsock_c1000` (e2e ready) | `503/503` | `66.18/s` | `116 / 367` (sub) | `506/506` | **`66.43/s`** | `109 / 384` (sub) |
+| `sync_netns_c128` | `128/128` | `59.55/s` | `966 / 1,993` | `128/128` | **`59.65/s`** | `918 / 2,013` |
+| `sync_netns_c256` | `256/256` | `57.45/s` | `1,697 / 4,159` | `256/256` | `47.70/s` | `2,053 / 5,053` |
+| `async_netns_c1000` (e2e ready) | `483/483` | `46.31/s` | `92 / 378` (sub) | `458/458` | **`50.04/s`** | `72 / 474` (sub) |
+
+### Two-node 1,000-VM mixed-spec RAM cliff (`84.6%` / `86.9%`) & 450-VM simultaneous TTL storm
+
+| Stage | Setup | Measured result |
+| --- | --- | --- |
+| **1,000-VM mixed-spec pack** | `700` on `Node-HighMem` + `300` on `Node-Compute` (`916× 1c/512M`, `60× 2c/4G`, `20× 4c/8G`, `4× 8c/16G` = `1,148` vCPU / `930 GiB` nominal = **`23.9×` vCPU / `9.9×` RAM oversubscription**) | `1,000/1,000` live (`46.3%` / `46.2%` baseline physical RAM); canaries `90/90` (`100%`, P50 `8.59 ms` / P99 `26.51 ms`). |
+| **Sudden dirty-RAM cliff** | `44` mixed-size attackers (`1c`–`8c`: `+30 GiB` HighMem, `+15 GiB` Compute) + `32` mid-cliff create probes | Peak physical RAM **`84.58%`** (`54.17 GiB`) on `Node-HighMem` and **`86.87%`** (`27.65 GiB`) on `Node-Compute`. **`44/44` `corrupt=0`**; mid-cliff probes: `23` HTTP `201` + **`9` graceful HTTP `503`** (`measured-headroom`), `0` other errors; canaries **`402/402` (`100%`, P50 `8.63 ms`, P99 `43.19 ms`)**; **`dmesg_oom = 0`**. |
+| **Live `TieredDemoter` & wake** | `120` paused Tier-1 VMs (`80` HighMem + `40` Compute) past `minIdleBeforeDemote=20s` (`tier1HighRAMPercent=75%`) | **`120/120` demoted** `paused → hibernated` as RAM crossed `75%` (`checkpoint_captures: 80 + 40 = 120`). **`16/16` sampled wakes passed** with intact marker files (P50 `851.9 ms`, P99 `961.4 ms`). |
+| **450-VM simultaneous TTL storm** | `450` `base-vsock` VMs (`315` HighMem + `135` Compute, booted within `15.85 s`, `TTL=210 s`) expiring naturally via `expiryWheel` | **`450/450` (`100%`) reaped cleanly** in ~`15.5 s` (`fc_tot 896 → 446`); `20/20` sampled IDs returned `404`; `0` `ledger_unavailable`; `4/4` post-storm creates `201`; canaries **`715/715` (`100%`, P50 `6.91 ms`, P99 `8.64 ms`)**. |
 
 <a id="v070-live-kvm"></a>
 

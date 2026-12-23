@@ -1,6 +1,6 @@
 # Day-two operations
 
-Observe a running v0.2.0 deployment, drain or remove execution nodes, and rotate credentials.
+Observe a running CellGlen deployment, drain or remove execution nodes, apply helper policy updates, and rotate credentials.
 
 Every operational check separates **three independent signals**:
 - **Liveness**: service running (`cellglen service status`) and `GET /healthz` (`204`) on controllers/gateways.
@@ -29,7 +29,7 @@ cellglen template list
 | Egress & broker audit? | `cellglen egress audit <sid>` (`-o json`) | `verdict`, destination, `ruleID` (NFLOG + `broker:<route>`), `persistenceAvailable`, drop/gap counts. |
 
 > [!NOTE]
-> Use `GET /readyz` (not `/healthz`) for controller load balancers. It uses cached node observations: when all fresh nodes are draining, `/readyz` returns `200` with `admitting: false` so existing traffic continues; `503` reports `configuration_superseded` or `no_eligible_nodes`. Public diagnostic reads never mutate state or trigger reconciliation.
+> Use `GET /readyz` (not `/healthz`) for controller load balancers. When all fresh nodes are draining, a healthy controller returns `200` with `admitting: false` so existing traffic continues. For dependency checks and `503` reasons, see [health and readiness probes](observability.md#health-and-readiness-probes).
 
 ### High-density host and certificate checks
 
@@ -85,7 +85,7 @@ cellglen diagnostics metrics --node node-a                          # raw Promet
 
 - **Pagination**: pass returned `nextCursor` back via `--cursor` (restarting the worker invalidates cursors).
 - **Interpretation**: multiple backlog rows can reference one sandbox; missing optional metrics mean **unknown** (never zero); `404` means no live record was found, not that host cleanup finished.
-- **Prometheus**: scrape `GET /v1/diagnostics/nodes/{nodeID}/metrics` over private authenticated HTTPS (`X-API-KEY`) only.
+- **Prometheus**: scrape `GET /v1/diagnostics/nodes/{nodeID}/metrics` over private authenticated HTTPS (`X-API-KEY`) only. See [observability](observability.md#prometheus-metrics) for the controller RED, node, and audit scrape contracts.
 
 ## Drain and ready a node
 
@@ -113,7 +113,7 @@ cellglen node ready node-a --reason "maintenance-complete"
   <img src="../public/diagrams/node-drain-eviction-dark.svg#gh-dark-mode-only" alt="Worker drain and safe node eviction flow: CAS drain with /readyz 200 and admitting false, then either clean online removal via live mTLS quiescence proof or fenced offline override after out-of-band power-off and expired lease, followed by publishing the updated PostgreSQL roster" />
 </p>
 
-- **Add a worker**: follow the [cluster onboarding sequence](../getting-started/cluster.md#generate-worker-bundles). If the new worker adds an unplanned control address, update existing workers' `controlAddresses` first (drain, retire local snapshots after publishing checkpoints, `host policy-apply`, restart/verify per [Configure the node ceiling](../guides/egress.md#configure-the-node-ceiling)). Then join/start the new worker, stop the primary, publish, restart, and refresh replicas/gateways.
+- **Add a worker**: follow the [cluster onboarding sequence](../getting-started/cluster.md#generate-worker-bundles). If the new worker introduces a new control-plane address outside existing `controlCIDRs`, update existing workers' `/etc/cellglen/vmm-helper.json` first via `cellglen host policy-apply` (since `v0.7.1`, updating `controlAddresses`/`controlCIDRs` applies live without draining active sandboxes; see [Upgrades](upgrades.md#updating-etccellglenvmm-helperjson-safely)). Then join and start the new worker. With dynamic `nodeRegistry.enabled: true`, register the node without restarting controllers or gateways; in static `nodes[]` mode, stop the primary, publish, restart, and refresh replicas/gateways.
 - **Remove a worker cleanly**: drain and verify zero sandboxes, empty backlog, and `draining` in PostgreSQL while the worker stays running and reachable:
 
 ```sh
@@ -184,26 +184,28 @@ See [internal operator routes](../reference/api.md#internal-operator-and-transpo
 
 </details>
 
-## Restart, certificate renewal and directory refresh
+<a id="restart-certificate-renewal-and-directory-refresh"></a>
 
-Schedule a brief maintenance window — running daemons do not hot-reload certificates and active streams disconnect on restart:
+## Certificate renewal, live reload, and directory refresh
 
-1. **Drain & isolate**: drain affected nodes ([verify zero active/unresolved work](#drain-and-ready-a-node)) and remove affected endpoints from external load balancers.
+Running controllers, `node-agent` instances, and `data-gateway` processes automatically hot-reload **leaf TLS certificates** and **management API key hashes** every 60 seconds (or immediately on `SIGHUP`), without dropping in-flight connections (`SIGHUP` on `node-agent` also reloads local `worker.sharedFS` exports). **Cluster CA trust bundle rotation and static config changes still require a planned restart.**
+
+1. **Drain & isolate (only when restarting or rotating the cluster CA)**: for leaf-only renewal you can replace files in place without draining; for restarts or CA rotation, drain affected nodes ([verify zero active/unresolved work](#drain-and-ready-a-node)) and remove affected endpoints from external load balancers.
 2. **Renew leaf certificates**:
-   - **Primary controller or single-host**: preview with `cellglen cluster renew-certs --dir "$DEPLOY_DIR" --dry-run`, then run without `--dry-run` (renews deployment leaf + existing operator cert while preserving identity/SANs; pass `--cert-days` if 365 days would outlast the CA; does not rotate the CA).
+   - **Primary controller or single-host**: preview with `cellglen cluster renew-certs --dir "$DEPLOY_DIR" --dry-run`, then run without `--dry-run` (renews deployment leaf + existing operator cert while preserving identity/SANs; pass `--cert-days` if 365 days would outlast the CA; does not rotate the CA). Running processes pick up the new `0600` leaf certificate automatically within 60 s (or immediately on `SIGHUP`).
    - **Bundled replicas, workers, and gateways**:
      1. Back up role config, TLS files, `bundle-manifest.json`, and helper policy/unit privately.
-     2. Regenerate the role bundle on the primary (same flags + current `controlAddresses`; regenerate gateway bundles when node incarnations change) and transfer privately (`0600` in a `0700` dir).
+     2. Regenerate the role bundle on the primary (same flags + current `controlAddresses`; regenerate gateway bundles when node incarnations change in static mode) and transfer privately (`0600` in a `0700` dir).
      3. Preview with `cellglen cluster join --bundle "$BUNDLE" --dir "$DEPLOY_DIR" --update --dry-run` (reports filenames/actions, not diffs) and compare incoming bundle JSON against your backup so custom templates, quotas, bindings, broker routes, and `httpPorts` are preserved.
-     4. Verify CA trusts (`tls/cluster-ca.crt` must be a subset of the installed cluster CA; for gateways, check the public leaf and SAN against the client-trusted CA). On replicas, check `secretsKeyAction` (`--replace-secrets-key` never re-encrypts vault records; `CELLGLEN_SECRETS_KEY_FILE` still wins).
-     5. Apply with `cellglen cluster join --bundle "$BUNDLE" --dir "$DEPLOY_DIR" --update` (does not install `/etc/cellglen/vmm-helper.json` or systemd units — apply helper policy separately while drained via `cellglen host policy-apply`).
+     4. Verify CA trusts (`tls/cluster-ca.crt` must be a subset of the installed cluster CA — `join --update` intentionally rejects new root CAs; for gateways, check the public leaf and SAN against the client-trusted CA). On replicas, check `secretsKeyAction` (`--replace-secrets-key` never re-encrypts vault records; `CELLGLEN_SECRETS_KEY_FILE` still wins).
+     5. Apply with `cellglen cluster join --bundle "$BUNDLE" --dir "$DEPLOY_DIR" --update` (does not install `/etc/cellglen/vmm-helper.json` or systemd units — apply helper policy separately via `cellglen host policy-apply`).
    - **CA rotation**: distribute a combined old + new CA trust bundle out of band, restart all peers before switching leaf certificates, then remove the old CA trust after every peer verifies cleanly.
-3. **Validate & restart**:
+3. **Validate & reload/restart**:
    As the **service user**, run `doctor`:
    ```sh
    cellglen doctor --dir "${DEPLOY_DIR:?Set DEPLOY_DIR}"
    ```
-   As the **administrator**, restart the unit, then verify status and logs as the **service user**:
+   For leaf-only cert renewal, send `SIGHUP` (or wait up to 60 s for the automatic watcher) and check logs for successful reload. For config or CA changes, restart the unit as the **administrator**, then verify status and logs as the **service user**:
    ```sh
    sudo cellglen service restart
    ```
@@ -211,7 +213,7 @@ Schedule a brief maintenance window — running daemons do not hot-reload certif
    cellglen service status && cellglen service logs -n 50
    ```
    Controllers and gateways allow up to 30 s for HTTP shutdown; execution nodes close listeners immediately.
-4. **Verify & reopen**: check `service status`, controller `GET /readyz`, and `cellglen node list`. Run `cellglen node ready NODE_ID`, confirm a [canary](deployment.md#verify-before-opening-admission) executes on the affected node, then reopen external traffic.
+4. **Verify & reopen**: check `service status`, controller `GET /readyz`, and `cellglen node list`. If drained, run `cellglen node ready NODE_ID`, confirm a [canary](deployment.md#verify-before-opening-admission) executes on the affected node, then reopen external traffic.
 
 ## Rotate the management API key
 
@@ -222,8 +224,8 @@ Use overlapping rotation only for planned changes (for an exposed key, follow [c
    cellglen cluster rotate-api-key --dir "$DEPLOY_DIR" --dry-run &&
    cellglen cluster rotate-api-key --dir "$DEPLOY_DIR"
    ```
-2. Refresh replica bundles (`cluster join --update`), restart controllers (both keys now accepted), distribute the new key, and verify clients switched.
-3. Revoke the previous key (`cellglen cluster rotate-api-key --dir "$DEPLOY_DIR" --revoke-previous`), refresh replicas again, and restart services.
+2. Refresh replica bundles (`cluster join --update`). Running controllers hot-reload `apiKeySha256` and `previousApiKeySha256` automatically within 60 s (or immediately on `SIGHUP`) with zero restart; distribute the new key and verify clients have switched.
+3. Revoke the previous key (`cellglen cluster rotate-api-key --dir "$DEPLOY_DIR" --revoke-previous`) and refresh replicas again; controllers pick up the revocation via hot reload (send `SIGHUP` if you want immediate cutover without waiting up to 60 s).
 
 ## Scoped cleanup after an uncertain result
 

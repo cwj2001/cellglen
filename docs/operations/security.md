@@ -71,7 +71,7 @@ CellGlen isolates workloads in Firecracker microVMs, enforces a node-level egres
 
 ### Planned certificate or key rotation
 
-Follow [restart-based certificate renewal](day-two.md#restart-certificate-renewal-and-directory-refresh): close external LB traffic → drain nodes → stage renewed `0600` certs preserving CNs/SANs/`clusterId` (overlap old+new CA trust for CA rotations) → `sudo cellglen service restart` (no hot-reload) → verify `service status`, `/readyz`, `node list` → `node ready` → confirm node-targeted [canary](deployment.md#verify-before-opening-admission) → reopen traffic.
+Follow [certificate renewal and live reload](day-two.md#restart-certificate-renewal-and-directory-refresh): leaf TLS certificates and management API key hashes hot-reload automatically within 60 s (or immediately on `SIGHUP`) once the `0600` files are updated while preserving CNs/SANs/`clusterId`. For **cluster CA trust bundle rotation**, follow the coordinated restart flow: close external LB traffic → drain nodes → distribute the combined old + new CA trust bundle → `sudo cellglen service restart` across all peers → switch leaf certificates → remove old CA trust → verify `service status`, `/readyz`, `node list`, `node ready`, and a node-targeted [canary](deployment.md#verify-before-opening-admission) before reopening traffic.
 
 ### Suspected secret exposure
 
