@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -33,7 +34,11 @@ func TestFilesUploadAtomicReplacement(t *testing.T) {
 		checkpointOK(t, os.Chown(target, 12345, 12346))
 	}
 	checkpointOK(t, os.Chmod(target, 0o640|os.ModeSetuid|os.ModeSetgid))
-	checkpointOK(t, unix.Setxattr(target, xattrNamespacePrefix+"old", []byte("old metadata"), 0))
+	err := unix.Setxattr(target, xattrNamespacePrefix+"old", []byte("old metadata"), 0)
+	hasXattrs := !errors.Is(err, unix.ENOTSUP)
+	if hasXattrs {
+		checkpointOK(t, err)
+	}
 	checkpointOK(t, os.Symlink("target", link))
 	before, err := os.Stat(target)
 	checkpointOK(t, err)
@@ -53,12 +58,19 @@ func TestFilesUploadAtomicReplacement(t *testing.T) {
 	checkFileContents(t, target, "original")
 	failed, err := os.Stat(target)
 	checkpointOK(t, err)
-	if !os.SameFile(before, failed) || before.Mode() != failed.Mode() || readE2BMetadata(target)["old"] != "old metadata" {
-		t.Fatalf("failed upload changed the target or its metadata: %v -> %v", before.Mode(), failed.Mode())
+	if !os.SameFile(before, failed) || before.Mode() != failed.Mode() {
+		t.Fatalf("failed upload changed the target or its mode: %v -> %v", before.Mode(), failed.Mode())
+	}
+	if hasXattrs && readE2BMetadata(target)["old"] != "old metadata" {
+		t.Fatal("failed upload changed the target xattrs")
 	}
 	checkNoUploadTemps(t, dir)
 
-	r = doReq(t, h, http.MethodPost, route, testTokenA, strings.NewReader("replacement"), map[string]string{"X-Metadata-New": "new metadata"})
+	var headers map[string]string
+	if hasXattrs {
+		headers = map[string]string{"X-Metadata-New": "new metadata"}
+	}
+	r = doReq(t, h, http.MethodPost, route, testTokenA, strings.NewReader("replacement"), headers)
 	if r.Code != http.StatusOK {
 		t.Fatalf("valid overwrite: %d %s", r.Code, r.Body)
 	}
@@ -74,10 +86,93 @@ func TestFilesUploadAtomicReplacement(t *testing.T) {
 	if replaced.Uid != orig.Uid || replaced.Gid != orig.Gid || after.Mode() != 0o640 {
 		t.Fatalf("replacement owner or safe mode changed: %d:%d %v", replaced.Uid, replaced.Gid, after.Mode())
 	}
-	if meta := readE2BMetadata(target); len(meta) != 1 || meta["new"] != "new metadata" {
-		t.Fatalf("replacement metadata: %+v", meta)
+	if hasXattrs {
+		if meta := readE2BMetadata(target); len(meta) != 1 || meta["new"] != "new metadata" {
+			t.Fatalf("replacement metadata: %+v", meta)
+		}
 	}
 	checkNoUploadTemps(t, dir)
+}
+
+func TestAtomicFileChownFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		existing     bool
+		moveOverLink bool
+		fuse         bool
+		chownErr     error
+		probeErr     error
+		publish      bool
+	}{
+		{name: "new FUSE file with EPERM", fuse: true, chownErr: unix.EPERM, publish: true},
+		{name: "new FUSE file with ENOTSUP", fuse: true, chownErr: unix.ENOTSUP, publish: true},
+		{name: "new FUSE file replacing symlink", moveOverLink: true, fuse: true, chownErr: unix.EPERM, publish: true},
+		{name: "existing FUSE file with EPERM", existing: true, fuse: true, chownErr: unix.EPERM},
+		{name: "existing FUSE file with ENOTSUP", existing: true, fuse: true, chownErr: unix.ENOTSUP},
+		{name: "new local file", chownErr: unix.EPERM},
+		{name: "other chown error on FUSE", fuse: true, chownErr: unix.EIO},
+		{name: "filesystem probe fails", fuse: true, chownErr: unix.EPERM, probeErr: unix.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "target")
+			var before os.FileInfo
+			if tc.existing {
+				checkpointOK(t, os.WriteFile(path, []byte("original"), 0o600))
+				var err error
+				before, err = os.Stat(path)
+				checkpointOK(t, err)
+			}
+			if tc.moveOverLink {
+				checkpointOK(t, os.Symlink("unrelated", path))
+			}
+			out, err := newAtomicFile(path, !tc.moveOverLink, 0o600, uint32(os.Geteuid()), uint32(os.Getegid()))
+			checkpointOK(t, err)
+			t.Cleanup(func() {
+				out.cleanup()
+				checkNoUploadTemps(t, dir)
+			})
+			_, err = io.WriteString(out.file, "staged")
+			checkpointOK(t, err)
+			// Simulate a requested owner different from the staging inode's owner,
+			// without requiring a real chown or a FUSE mount.
+			info, err := out.file.Stat()
+			checkpointOK(t, err)
+			out.uid = int(info.Sys().(*syscall.Stat_t).Uid ^ 1)
+			err = out.publishWithOwnership(nil, !tc.existing, func(f *os.File, _, _ int) error {
+				return &os.PathError{Op: "chown", Path: f.Name(), Err: tc.chownErr}
+			}, func(_ int, st *unix.Statfs_t) error {
+				st.Type = unix.TMPFS_MAGIC
+				if tc.fuse {
+					st.Type = unix.FUSE_SUPER_MAGIC
+				}
+				return tc.probeErr
+			})
+			switch {
+			case tc.publish:
+				checkpointOK(t, err)
+				checkFileContents(t, path, "staged")
+				if tc.moveOverLink {
+					if _, err := os.Lstat(filepath.Join(dir, "unrelated")); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("move followed a symlink: %v", err)
+					}
+				}
+			case !errors.Is(err, tc.chownErr):
+				t.Fatalf("publish error = %v, want %v", err, tc.chownErr)
+			case tc.existing:
+				after, err := os.Stat(path)
+				checkpointOK(t, err)
+				if !os.SameFile(before, after) {
+					t.Fatal("failed chown replaced the original inode")
+				}
+				checkFileContents(t, path, "original")
+			default:
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("failed chown left a target: stat error = %v", err)
+				}
+			}
+		})
+	}
 }
 
 func TestFilesComposeFailureKeepsDestinationAndSources(t *testing.T) {

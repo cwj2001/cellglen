@@ -251,16 +251,29 @@ func (a *atomicFile) cleanup() {
 }
 
 func (a *atomicFile) publish(meta map[string]string) error {
+	return a.publishWithOwnership(meta, os.Geteuid() == 0, (*os.File).Chown, unix.Fstatfs)
+}
+
+func (a *atomicFile) publishWithOwnership(meta map[string]string, chownNew bool, chown func(*os.File, int, int) error, fstatfs func(int, *unix.Statfs_t) error) error {
 	f := a.file
 	fd, dir := int(f.Fd()), int(a.dir.Fd())
-	if os.Geteuid() == 0 || a.exists && a.old.Mode&unix.S_IFMT == unix.S_IFREG {
+	replacingRegular := a.exists && a.old.Mode&unix.S_IFMT == unix.S_IFREG
+	if chownNew || replacingRegular {
 		var st unix.Stat_t
 		if err := unix.Fstat(fd, &st); err != nil {
 			return err
 		}
 		if int(st.Uid) != a.uid || int(st.Gid) != a.gid {
-			if err := f.Chown(a.uid, a.gid); err != nil {
-				return err
+			if err := chown(f, a.uid, a.gid); err != nil {
+				// Shared FUSE mounts may expose fixed ownership and reject chown.
+				// Only new regular files can use the mount's fixed owner.
+				if replacingRegular || !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.ENOTSUP) {
+					return err
+				}
+				var mount unix.Statfs_t
+				if fstatfs(fd, &mount) != nil || mount.Type != unix.FUSE_SUPER_MAGIC {
+					return err
+				}
 			}
 		}
 	}
@@ -271,7 +284,7 @@ func (a *atomicFile) publish(meta map[string]string) error {
 		if err := unix.Fsetxattr(fd, fileAccessACL, a.acl, 0); err != nil {
 			return err
 		}
-	} else if a.exists && a.old.Mode&unix.S_IFMT == unix.S_IFREG {
+	} else if replacingRegular {
 		// The parent default ACL is for new files, not replacements.
 		if err := unix.Fremovexattr(fd, fileAccessACL); err != nil && !errors.Is(err, unix.ENODATA) && !errors.Is(err, unix.ENOTSUP) {
 			return err
