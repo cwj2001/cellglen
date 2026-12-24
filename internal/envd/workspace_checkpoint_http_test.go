@@ -85,6 +85,18 @@ func TestServerWorkspaceCheckpoints(t *testing.T) {
 		if saved.Name != "save" || saved.CreatedAt.IsZero() || !slices.Equal(list["checkpoints"], []WorkspaceCheckpoint{saved}) {
 			t.Fatalf("created %+v, listed %+v", saved, list)
 		}
+		switch saved.CopyMode {
+		case checkpointModeReflink:
+			if saved.ApproxBytesUsed != 0 {
+				t.Fatalf("reflink charged full-copy bytes: %+v", saved)
+			}
+		case checkpointModeFullCopy:
+			if saved.ApproxBytesUsed != int64(len("original")) {
+				t.Fatalf("full-copy usage does not match payload: %+v", saved)
+			}
+		default:
+			t.Fatalf("unknown copyMode in HTTP response: %+v", saved)
+		}
 		if tc.query != "" {
 			request("POST", "/save/restore", "", 404)
 		}

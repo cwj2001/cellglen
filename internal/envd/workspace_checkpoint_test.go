@@ -82,7 +82,7 @@ func checkpointTree(t *testing.T, root string) map[string]checkpointNode {
 }
 
 func TestWorkspaceCheckpointFidelity(t *testing.T) {
-	for _, mode := range []string{"default", "copy-fallback", "cross-device"} {
+	for _, mode := range []string{"default", "copy-fallback"} {
 		t.Run(mode, func(t *testing.T) {
 			c := checkpointFixture(t, 0)
 			switch mode {
@@ -90,8 +90,6 @@ func TestWorkspaceCheckpointFidelity(t *testing.T) {
 				original := ficlone
 				t.Cleanup(func() { ficlone = original })
 				ficlone = func(int, int) error { return errors.ErrUnsupported }
-			case "cross-device":
-				c.canRename = false
 			}
 			path := func(name string) string { return filepath.Join(c.root, name) }
 			checkpointOK(t, os.Chmod(c.root, 0o750|fs.ModeSticky))
@@ -248,8 +246,10 @@ func TestWorkspaceCheckpointCrossDeviceRestore(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(state) })
 	c, err := NewWorkspaceCheckpointer(WorkspaceCheckpointConfig{Root: t.TempDir(), StateDir: state})
 	checkpointOK(t, err)
-	if c.canRename {
-		t.Skip("test directories share a filesystem")
+	same, err := sameDevice(c.root, state)
+	checkpointOK(t, err)
+	if same {
+		t.Skip("test directories share a mount")
 	}
 	dir := filepath.Join(c.root, "d1", "d2")
 	checkpointOK(t, os.MkdirAll(dir, 0o700))
@@ -336,12 +336,11 @@ func TestWorkspaceCheckpointDirectories(t *testing.T) {
 
 func TestWorkspaceCheckpointNestedState(t *testing.T) {
 	for _, nested := range []string{".state", "data/local/.state"} {
-		for _, rename := range []bool{true, false} {
+		t.Run(nested, func(t *testing.T) {
 			root := t.TempDir()
 			state := filepath.Join(root, nested)
 			c, err := NewWorkspaceCheckpointer(WorkspaceCheckpointConfig{Root: root, StateDir: state})
 			checkpointOK(t, err)
-			c.canRename = rename
 			marker := filepath.Join(state, "marker")
 			sibling := filepath.Join(filepath.Dir(state), "sibling")
 			checkpointOK(t, os.WriteFile(marker, []byte("initial"), 0o600))
@@ -366,7 +365,7 @@ func TestWorkspaceCheckpointNestedState(t *testing.T) {
 				t.Fatalf("stale sibling: %v", err)
 			}
 			checkNoCheckpointTemps(t, state)
-		}
+		})
 	}
 }
 
