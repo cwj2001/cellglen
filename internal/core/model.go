@@ -135,6 +135,17 @@ type NodeConfig struct {
 	DiskSizeMB   int    `json:"diskSizeMB"`
 }
 
+// CanRetainRegistration is shared by directory planning and the store's
+// transactional proof gate. The embedded Firecracker node settles port custody
+// in its own journal before serving. Remote range changes still require proof.
+func (n NodeConfig) CanRetainRegistration(next NodeConfig) bool {
+	n.MaxInstances = next.MaxInstances
+	if n.Address == "" {
+		n.PortMin, n.PortMax = next.PortMin, next.PortMax
+	}
+	return n == next
+}
+
 // NodeHardwareFingerprint describes host capabilities, not node identity or
 // allocatable capacity. Unknown observations are omitted where applicable.
 type NodeHardwareFingerprint struct {
