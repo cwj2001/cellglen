@@ -5,17 +5,21 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 func TestNodeAgentReadinessProbe(t *testing.T) {
+	t.Setenv(firecracker.HelperDaemonSocketEnv, "off")
 	root := t.TempDir()
 	resources, err := worker.NewNodeResourcesWithObservationSource(worker.NodeResourceConfig{
 		StateDir: filepath.Join(root, "resources"), MemoryPoolBytes: 1 << 30,
@@ -68,6 +72,39 @@ func TestNodeAgentReadinessProbe(t *testing.T) {
 	a.egressAdmissionFence = ""
 	a.publishPlacementGateLocked()
 	a.mu.Unlock()
+	check(true, true, true, true, true)
+
+	dir, err := os.MkdirTemp("/tmp", "cg-ready-")
+	mustOK(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "helper.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	mustOK(t, err)
+	defer ln.Close()
+	ln.SetUnlinkOnClose(false)
+	t.Setenv(firecracker.HelperDaemonSocketEnv, socket)
+
+	// In production only a root listener qualifies. Even when this test
+	// runs unprivileged, it still verifies an attempted connection and EOF.
+	rootPeer := os.Geteuid() == 0
+	check(rootPeer, true, true, true, rootPeer)
+	mustOK(t, ln.SetDeadline(time.Now().Add(time.Second)))
+	conn, err := ln.AcceptUnix()
+	mustOK(t, err)
+	defer conn.Close()
+	mustOK(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	var buf [1]byte
+	if n, err := conn.Read(buf[:]); n != 0 || err != io.EOF {
+		t.Fatalf("readiness must close without sending a helper command: read %d bytes, %v", n, err)
+	}
+
+	mustOK(t, ln.Close())
+	if fi, err := os.Lstat(socket); err != nil || fi.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("expected stale socket at %s: %v", socket, err)
+	}
+	check(false, true, true, true, false)
+	assertVerboseProbe(t, handler, "/livez?verbose", true, map[string]bool{"process": true})
+	t.Setenv(firecracker.HelperDaemonSocketEnv, "off")
 	check(true, true, true, true, true)
 
 	mustOK(t, resources.Close())

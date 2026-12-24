@@ -150,6 +150,42 @@ func newUnixConnPair(t *testing.T) (*net.UnixConn, *net.UnixConn) {
 	return client, got.conn
 }
 
+func TestProbeHelperDaemonAuthenticatesWithoutRPC(t *testing.T) {
+	path, _ := startMockHelperDaemon(t, func(HelperRPCRequest, []byte) mockRPCResult {
+		t.Error("reachability dispatched a helper verb")
+		return mockRPCResult{}
+	})
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
+	const helper = "/usr/local/bin/vmm-helper"
+	t.Setenv(HelperDaemonSocketEnv, path)
+	if err := ProbeHelperDaemon(t.Context(), helper); err != nil {
+		t.Fatalf("live socket: %v", err)
+	}
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid())^1)
+	if err := ProbeHelperDaemon(t.Context(), helper); err == nil {
+		t.Fatal("socket with a mismatched peer UID reported ready")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := ProbeHelperDaemon(ctx, helper); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled probe: %v", err)
+	}
+
+	missing := filepath.Join(filepath.Dir(path), "missing.sock")
+	t.Setenv(HelperDaemonSocketEnv, missing)
+	if err := ProbeHelperDaemon(t.Context(), helper); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("explicit missing socket should fail closed: %v", err)
+	}
+	t.Setenv(HelperDaemonSocketEnv, "")
+	if err := os.Unsetenv(HelperDaemonSocketEnv); err != nil {
+		t.Fatal(err)
+	}
+	setDaemonAutoSocketPathForTest(t, missing)
+	if err := ProbeHelperDaemon(t.Context(), helper); err != nil {
+		t.Fatalf("optional absent daemon should preserve fallback: %v", err)
+	}
+}
+
 func TestResolveHelperDaemonSocketMatrix(t *testing.T) {
 	const installedHelper = "/usr/local/bin/vmm-helper"
 	autoSock := filepath.Join(shortSocketDir(t), "auto.sock")
