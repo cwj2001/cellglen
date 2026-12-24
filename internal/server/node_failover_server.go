@@ -134,6 +134,7 @@ type recoveryCandidate struct {
 	parent       string
 	pending      string
 	template     string
+	placement    core.Placement
 	manifest     int
 	adopted      bool
 	capturedHere bool
@@ -221,7 +222,7 @@ func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) (
 		adopted, _ := replacementID(n.info.RouteTag, cmp.Or(p.AdoptedFrom, spec.SourceID), p.ManifestSHA256)
 		histories[p.SandboxID] = append(history, recoveryCandidate{
 			pin: p.Pin, parent: p.ParentCheckpointID, pending: pending, manifest: p.ManifestVersion,
-			template: spec.TemplateID, unsafe: !a.relocatableStorage(spec), adopted: adopted == p.SandboxID,
+			template: spec.TemplateID, placement: spec.Placement(), unsafe: !a.relocatableStorage(spec), adopted: adopted == p.SandboxID,
 			capturedHere: spec.SourceID == p.SandboxID && spec.Origin.NodeID == nodeID,
 		})
 	}
@@ -238,6 +239,7 @@ func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) (
 			continue
 		}
 		sb := FailoverSandbox{SandboxID: id, SourceNodeID: nodeID, CheckpointPinned: true,
+			RequiredLabels: head.placement.Labels, RequiredExpressions: head.placement.Expressions,
 			PinnedCheckpointID: head.pin.CheckpointID, PinnedManifestVersion: head.manifest,
 			PinnedManifestSHA256: head.pin.ManifestSHA256, PendingReplacementID: head.pending, TemplateID: head.template}
 		sb.recovery = &recoveryHead{receipt: sb.receipt(), unsafeStorage: head.unsafe}
@@ -321,7 +323,8 @@ func (a *serverFailover) verifyRecoveryFork(ctx context.Context, sb FailoverSand
 	if err != nil {
 		return err
 	}
-	if desc.TemplateID != sb.TemplateID {
+	selector := sb.requiredSelector()
+	if desc.TemplateID != sb.TemplateID || ValidateLabelSelector(selector) != nil || !spec.Placement().Equal(selector.requiredPlacement()) {
 		return checkpointstore.ErrConflict
 	}
 	if !a.relocatableStorage(spec) {
@@ -339,7 +342,7 @@ func (a *serverFailover) SelectTarget(ctx context.Context, sb FailoverSandbox, n
 	n, err := a.router.resolve(sb.PendingReplacementID)
 	if err == nil {
 		for _, h := range nodes {
-			if h.NodeID == n.config.ID && h.Healthy && !h.Fenced {
+			if h.NodeID == n.config.ID && h.Healthy && !h.Fenced && sb.requiredSelector().Matches(h.Labels) {
 				return h, nil
 			}
 		}
@@ -372,6 +375,11 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 		}
 	} else if a.cfg.Volumes != nil && a.cfg.Volumes.Enabled {
 		return RelocationResult{}, ErrNonRelocatableStorage
+	}
+	// A custom selector, or an outstanding handoff to a relabelled node,
+	// must not bypass the captured constraints at the effect boundary.
+	if !sb.requiredSelector().Matches(a.cfg.NodeLabels[req.TargetNodeID]) {
+		return RelocationResult{}, ErrNoHealthyTarget
 	}
 	n, err := a.router.checkpointReceiver(req.TargetNodeID)
 	if err != nil {

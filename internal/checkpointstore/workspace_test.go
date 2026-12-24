@@ -49,6 +49,43 @@ func TestWorkspaceEvidenceBindsReceiptWithoutRewritingFork(t *testing.T) {
 	}
 }
 
+func TestPlacementBindsReceiptWithoutChangingLegacyFork(t *testing.T) {
+	ctx := t.Context()
+	store := newS3Fixture(t).open(t)
+	policy, err := egress.Resolve(egress.Ceiling{Version: 1, Mode: egress.Deny}, egress.Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := forkSpec()
+	spec.Version, spec.GuestPorts, spec.Egress = 4, []int{core.EnvdPort}, &policy
+	spec.RequiredLabels = map[string]string{"gpu": "a100"}
+	archive := privateArchive(t, []byte("archive"))
+	for _, leases := range []WorkspaceLeases{"", WorkspaceFree, WorkspaceLeased} {
+		spec.WorkspaceLeases = leases
+		receipt, err := store.Publish(ctx, "placed-"+string(leases), archive, spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, got, err := store.InspectFork(ctx, receipt)
+		if err != nil || got.WorkspaceLeases != leases || !got.Placement().Equal(spec.Placement()) {
+			t.Fatalf("placement or lease evidence lost: %v", err)
+		}
+		got.RequiredLabels = nil
+		if _, err := store.Publish(ctx, receipt.ID, archive, got); !errors.Is(err, ErrConflict) {
+			t.Fatalf("stripped labels reused an immutable receipt: %v", err)
+		}
+	}
+	spec.RequiredLabels = nil
+	legacy, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	injected := bytes.Replace(legacy, []byte(`"captureVersion":1`), []byte(`"captureVersion":1,"placement":{"requiredLabels":{"gpu":"other"}}`), 1)
+	if !errors.Is(json.Unmarshal(injected, &spec), ErrCorrupt) {
+		t.Fatal("historical capture accepted a placement override")
+	}
+}
+
 func TestWorkspaceEvidenceRejectsMixedOrAmbiguousCodecs(t *testing.T) {
 	policy, err := egress.Resolve(egress.Ceiling{Version: 1, Mode: egress.Deny}, egress.Request{})
 	if err != nil {

@@ -93,12 +93,12 @@ func (a *Agent) validCapturedFork(snapshot core.Snapshot, fork forkDTO) bool {
 		return false
 	}
 	if imported, _, err := a.checkpointImport(snapshot.ID); err == nil {
-		return checkpointSpecMatchesSnapshot(imported.Spec, snapshot) && slices.Equal(fork.GuestPorts, checkpointGuestPorts(imported.Spec.Version, imported.Spec.GuestPorts))
+		return imported.Spec.Placement().Equal(fork.Placement) && checkpointSpecMatchesSnapshot(imported.Spec, snapshot) && slices.Equal(fork.GuestPorts, checkpointGuestPorts(imported.Spec.Version, imported.Spec.GuestPorts))
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return false
 	}
 	if captured, err := a.capturedCheckpoint(snapshot.ID); err == nil {
-		return checkpointSpecMatchesSnapshot(captured.Spec, snapshot) && slices.Equal(fork.GuestPorts, checkpointGuestPorts(captured.Spec.Version, captured.Spec.GuestPorts))
+		return captured.Spec.Placement().Equal(fork.Placement) && checkpointSpecMatchesSnapshot(captured.Spec, snapshot) && slices.Equal(fork.GuestPorts, checkpointGuestPorts(captured.Spec.Version, captured.Spec.GuestPorts))
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return false
 	}

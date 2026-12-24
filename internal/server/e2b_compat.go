@@ -388,6 +388,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		return
 	}
 	command.AutoPause = request.AutoPause != nil && *request.AutoPause
+	command.Placement = request.NodeSelector.requiredPlacement()
 	command.Deterministic = request.Deterministic
 	command.StorageMode = storageMode
 	command.StorageBindingID = bindingID

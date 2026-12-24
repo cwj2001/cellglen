@@ -64,22 +64,24 @@ const (
 // ForkSpec serializes captured secrets. Origin is audit identity, not execution
 // permission. Version 4 adds immutable egress to the version 3 observation.
 type ForkSpec struct {
-	SourceID         string               `json:"sourceID"`
-	Origin           core.ExecutionOwner  `json:"origin"`
-	AccessToken      string               `json:"accessToken"`
-	StorageBindingID string               `json:"storageBindingID"`
-	StorageMode      string               `json:"storageMode,omitempty"`
-	Endpoint         string               `json:"endpoint"`
-	Bucket           string               `json:"bucket"`
-	TemplateID       string               `json:"templateID"`
-	Metadata         map[string]string    `json:"metadata"`
-	EnvVars          map[string]string    `json:"envVars"`
-	Runtime          RuntimeIdentity      `json:"runtime"`
-	Version          int                  `json:"version,omitempty"`
-	GuestPorts       []int                `json:"guestPorts,omitempty"`
-	EnvdObservation  core.EnvdObservation `json:"envdObservation,omitzero"`
-	Egress           *egress.Captured     `json:"egress,omitempty"`
-	WorkspaceLeases  WorkspaceLeases      `json:"-"`
+	SourceID            string                  `json:"sourceID"`
+	Origin              core.ExecutionOwner     `json:"origin"`
+	AccessToken         string                  `json:"accessToken"`
+	StorageBindingID    string                  `json:"storageBindingID"`
+	StorageMode         string                  `json:"storageMode,omitempty"`
+	Endpoint            string                  `json:"endpoint"`
+	Bucket              string                  `json:"bucket"`
+	TemplateID          string                  `json:"templateID"`
+	Metadata            map[string]string       `json:"metadata"`
+	EnvVars             map[string]string       `json:"envVars"`
+	Runtime             RuntimeIdentity         `json:"runtime"`
+	Version             int                     `json:"version,omitempty"`
+	GuestPorts          []int                   `json:"guestPorts,omitempty"`
+	EnvdObservation     core.EnvdObservation    `json:"envdObservation,omitzero"`
+	Egress              *egress.Captured        `json:"egress,omitempty"`
+	WorkspaceLeases     WorkspaceLeases         `json:"-"`
+	RequiredLabels      map[string]string       `json:"-"`
+	RequiredExpressions []core.LabelRequirement `json:"-"`
 }
 
 // Bind lease evidence to the same content digest without opening any of the
@@ -92,8 +94,25 @@ type captureSpecV1 struct {
 	Fork            forkFields      `json:"fork"`
 }
 
-func (s ForkSpec) validWorkspaceLeases() bool {
-	return s.WorkspaceLeases == "" || s.Version == 4 && (s.WorkspaceLeases == WorkspaceFree || s.WorkspaceLeases == WorkspaceLeased)
+// V2 binds the original hard placement separately from guest metadata.
+// Absence of a workspace observation is still not proof of an empty workspace.
+type captureSpecV2 struct {
+	CaptureVersion  int             `json:"captureVersion"`
+	WorkspaceLeases WorkspaceLeases `json:"workspaceLeases"`
+	Placement       core.Placement  `json:"placement"`
+	Fork            forkFields      `json:"fork"`
+}
+
+func (s ForkSpec) Placement() core.Placement {
+	return core.Placement{Labels: s.RequiredLabels, Expressions: s.RequiredExpressions}
+}
+
+func (s ForkSpec) validCaptureMetadata() bool {
+	if s.Version != 4 {
+		return s.WorkspaceLeases == "" && s.Placement().IsZero()
+	}
+	return len(s.RequiredLabels)+len(s.RequiredExpressions) <= core.MaxPlacementConstraints &&
+		(s.WorkspaceLeases == "" || s.WorkspaceLeases == WorkspaceFree || s.WorkspaceLeases == WorkspaceLeased)
 }
 
 // The historical shape is frozen: adding fields to ForkSpec cannot authorize
@@ -118,8 +137,11 @@ func (s ForkSpec) MarshalJSON() ([]byte, error) {
 	if s.Version < 4 && s.Egress != nil || s.Version == 4 && (s.Egress == nil || egress.ValidateCaptured(*s.Egress) != nil) {
 		return nil, ErrCorrupt
 	}
-	if s.Version < 3 && !s.EnvdObservation.IsZero() || !s.validWorkspaceLeases() {
+	if s.Version < 3 && !s.EnvdObservation.IsZero() || !s.validCaptureMetadata() {
 		return nil, ErrCorrupt
+	}
+	if placement := s.Placement(); !placement.IsZero() {
+		return json.Marshal(captureSpecV2{2, s.WorkspaceLeases, placement, forkFields(s)})
 	}
 	if s.WorkspaceLeases != "" {
 		return json.Marshal(captureSpecV1{1, s.WorkspaceLeases, forkFields(s)})
@@ -159,8 +181,28 @@ func forkMembers(data []byte) map[string]json.RawMessage {
 func (s *ForkSpec) UnmarshalJSON(data []byte) error {
 	members := forkMembers(data)
 	var leases WorkspaceLeases
+	var placement core.Placement
 	if captureVersion, ok := members["captureVersion"]; ok {
-		if len(members) != 3 || string(captureVersion) != "1" || json.Unmarshal(members["workspaceLeases"], &leases) != nil || leases == "" {
+		if raw := members["workspaceLeases"]; bytes.Equal(raw, []byte("null")) || json.Unmarshal(raw, &leases) != nil {
+			return ErrCorrupt
+		}
+		switch string(captureVersion) {
+		case "1":
+			if len(members) != 3 || leases == "" {
+				return ErrCorrupt
+			}
+		case "2":
+			raw := members["placement"]
+			if len(members) != 4 || decodeStrict(raw, &placement) != nil || placement.IsZero() {
+				return ErrCorrupt
+			}
+			// Do not allow duplicate or differently cased fields to weaken
+			// a constraint during a decode/re-encode of the immutable spec.
+			canonical, err := json.Marshal(placement)
+			if err != nil || !bytes.Equal(raw, canonical) {
+				return ErrCorrupt
+			}
+		default:
 			return ErrCorrupt
 		}
 		data = members["fork"]
@@ -198,6 +240,7 @@ func (s *ForkSpec) UnmarshalJSON(data []byte) error {
 		}
 	}
 	decoded.WorkspaceLeases = leases
+	decoded.RequiredLabels, decoded.RequiredExpressions = placement.Labels, placement.Expressions
 	if !validSpec(decoded) {
 		return ErrCorrupt
 	}

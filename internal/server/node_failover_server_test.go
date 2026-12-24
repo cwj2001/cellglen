@@ -232,6 +232,51 @@ func (f recoveryFixture) publish(t *testing.T, base checkpointstore.Receipt, id 
 	return r
 }
 
+func TestFailoverRequiresCapturedPlacement(t *testing.T) {
+	ctx := t.Context()
+	store, err := checkpointstore.Open(checkpointtest.New(t).Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newRecoveryFixture(t, store)
+	base := checkpointtest.Publish(t, store, "base", []byte("base"), nil)
+	head := f.publish(t, base, "gpu", func(spec *checkpointstore.ForkSpec) {
+		spec.RequiredLabels = map[string]string{"gpu": "a100"}
+		spec.RequiredExpressions = []core.LabelRequirement{{Key: "pool", Operator: LabelOpNotIn, Values: []string{"spot"}}}
+		spec.Metadata = map[string]string{"requiredLabels": "{}"}
+	})
+	f.pin(t, head, time.Now().UTC())
+	list, err := f.a.ListNodeSandboxes(ctx, "source")
+	if err != nil || len(list) != 1 || list[0].RequiredLabels["gpu"] != "a100" {
+		t.Fatalf("discover constrained source: %+v, %v", list, err)
+	}
+	sb := list[0]
+	target := ObservedNodeHealth{NodeID: "target", Healthy: true, AvailableSlots: 1, Templates: []string{sb.TemplateID}}
+	for _, labels := range []map[string]string{nil, {"gpu": "other"}, {"gpu": "a100", "pool": "spot"}} {
+		target.Labels = labels
+		if _, err := f.a.SelectTarget(ctx, sb, []ObservedNodeHealth{target}); !errors.Is(err, ErrNoHealthyTarget) {
+			t.Fatalf("selected incompatible node %v: %v", labels, err)
+		}
+	}
+	target.Labels = map[string]string{"gpu": "a100"}
+	if _, err := f.a.SelectTarget(ctx, sb, []ObservedNodeHealth{target}); err != nil {
+		t.Fatal(err)
+	}
+	weakened := sb
+	weakened.RequiredLabels = nil
+	if err := f.a.VerifyPinnedCheckpoint(ctx, weakened); !errors.Is(err, checkpointstore.ErrConflict) {
+		t.Fatalf("accepted weakened recovery proof: %v", err)
+	}
+	sb.PendingReplacementID, err = replacementID(f.a.router.byID["target"].info.RouteTag, sb.SandboxID, head.ManifestSHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.Labels = nil
+	if _, err := f.a.SelectTarget(ctx, sb, []ObservedNodeHealth{target}); !errors.Is(err, ErrNoHealthyTarget) {
+		t.Fatalf("replayed at relabelled receiver: %v", err)
+	}
+}
+
 func TestFailoverAuthoritativeHead(t *testing.T) {
 	for _, kind := range []string{"ancestor", "adopted", "siblings", "independent"} {
 		t.Run(kind, func(t *testing.T) {

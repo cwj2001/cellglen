@@ -729,6 +729,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				return pending()
 			}
 		}
+		placement, compatible := source.Placement.With(req.Placement)
+		if !compatible {
+			a.mu.Unlock()
+			return refused("snapshot_binding_mismatch")
+		}
 		if !req.sharedMountPathsAvailable() {
 			a.mu.Unlock()
 			return refused("shared_dirs_unavailable")
@@ -1027,6 +1032,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			return refused("snapshot_binding_mismatch")
 		}
 		i = core.Instance{ID: req.ID, StorageBindingID: req.StorageBindingID, StorageMode: req.StorageMode, TemplateID: req.TemplateID, Ports: ports, CPUCount: tpl.Profile.CPUCount, MemoryMB: tpl.Profile.MemoryMB, DiskSizeMB: tpl.Profile.DiskSizeMB, Metadata: req.Metadata, EnvVars: req.EnvVars, Owner: a.owner(1), State: "starting"}
+		i.Placement = placement
 		if async {
 			i.State = "queued"
 		}

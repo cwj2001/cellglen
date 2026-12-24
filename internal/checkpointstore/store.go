@@ -169,7 +169,7 @@ func validSpec(spec ForkSpec) bool {
 	if spec.Version < 4 && spec.Egress != nil || spec.Version == 4 && (spec.Egress == nil || egress.ValidateCaptured(*spec.Egress) != nil) {
 		return false
 	}
-	if !spec.validWorkspaceLeases() || core.ValidateStorageMode(spec.StorageMode, spec.StorageBindingID) != nil {
+	if !spec.validCaptureMetadata() || core.ValidateStorageMode(spec.StorageMode, spec.StorageBindingID) != nil {
 		return false
 	}
 	if spec.StorageMode == "none" {
@@ -208,7 +208,18 @@ func boundedSpec(spec ForkSpec) bool {
 			return false
 		}
 	}
-	for _, values := range []map[string]string{spec.Metadata, spec.EnvVars} {
+	for _, expression := range spec.RequiredExpressions {
+		if !consume(expression.Key) || !consume(expression.Operator) {
+			return false
+		}
+		for _, value := range expression.Values {
+			if !consume(value) {
+				return false
+			}
+			budget--
+		}
+	}
+	for _, values := range []map[string]string{spec.Metadata, spec.EnvVars, spec.RequiredLabels} {
 		for key, value := range values {
 			if budget < 8 || !consume(key) || !consume(value) {
 				return false
