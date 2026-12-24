@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -139,6 +140,31 @@ func brokerTopologyProtected(controlPlaneURL string) (hardProtected, topologyPro
 	return hardProtected, topologyProtected
 }
 
+func (a *Agent) brokerProtected() (hardProtected, topologyProtected []netip.Prefix, err error) {
+	hardProtected, topologyProtected = brokerTopologyProtected(a.cfg.ControlPlaneURL)
+	source, ok := a.engine.(egressPolicySource)
+	if !ok {
+		return hardProtected, topologyProtected, nil
+	}
+	jail, hosts, err := source.EgressPolicy()
+	if err != nil {
+		return nil, nil, fmt.Errorf("load credential broker egress policy: %w", err)
+	}
+	top, err := jail.NetworkTopology(1, hosts)
+	if err != nil {
+		return nil, nil, fmt.Errorf("derive credential broker network topology: %w", err)
+	}
+	// Route-specific private exceptions cannot override the jail's slot or
+	// control boundaries, even when the addresses are globally routed.
+	hardProtected = append(hardProtected, top.SlotIsolation()...)
+	hardProtected = append(hardProtected, jail.ControlCIDRs...)
+	for _, ip := range top.ControlAddresses {
+		hardProtected = append(hardProtected, netip.PrefixFrom(ip, ip.BitLen()))
+	}
+	hardProtected = append(hardProtected, jail.Egress.Protected...)
+	return hardProtected, topologyProtected, nil
+}
+
 func (a *Agent) recordBrokerAuditEvent(ev egressbroker.AuditEvent) {
 	b := a.egressBroker
 	ea := a.egressAudit
@@ -240,8 +266,10 @@ func (a *Agent) recordBrokerAuditEvent(ev egressbroker.AuditEvent) {
 }
 
 func (a *Agent) startEgressBroker(parent context.Context) error {
-	ctx, cancel := context.WithCancel(parent)
-	hardProt, topoProt := brokerTopologyProtected(a.cfg.ControlPlaneURL)
+	hardProt, topoProt, err := a.brokerProtected()
+	if err != nil {
+		return err
+	}
 	var cfg egressbroker.Config
 	allowEmpty := true
 	if a.cfg.EgressBroker != nil {
@@ -258,9 +286,9 @@ func (a *Agent) startEgressBroker(parent context.Context) error {
 		AllowEmptyRoutes:  allowEmpty,
 	})
 	if err != nil {
-		cancel()
 		return err
 	}
+	ctx, cancel := context.WithCancel(parent)
 	a.egressBroker = &egressBrokerRuntime{
 		broker:      broker,
 		listeners:   make(map[string]*egressBrokerBinding),

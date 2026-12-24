@@ -331,6 +331,75 @@ func TestSSRFAndProtectedPrefixesBlocking(t *testing.T) {
 	}
 }
 
+func TestBrokerHardProtectionAppliesToStaticAndDynamicDials(t *testing.T) {
+	private := netip.MustParseAddr("fd20:9999::20")
+	routedSlot := netip.MustParseAddr("2001:db8:1200:2::2")
+	ulaSlot := netip.MustParseAddr("fd20:1200:0:2::2")
+	ulaGateway := netip.MustParseAddr("fd20:1200:0:1::1")
+	allowed := []netip.Prefix{netip.MustParsePrefix("fd20::/16")}
+	var resolved []netip.Addr
+	b, err := NewBroker(Config{
+		Routes: []CredentialRouteConfig{{
+			Name:                 "api",
+			Origin:               "https://api.example.test",
+			HeaderName:           "Authorization",
+			SecretFile:           writeSecretFile(t, t.TempDir(), "api.secret", "test-upstream-credential", 0o600),
+			AllowPrivateUpstream: true,
+			AllowedPrivateCIDRs:  allowed,
+		}},
+		DynamicAllowedPrivateCIDRs: allowed,
+	}, Options{
+		HardProtected: []netip.Prefix{
+			netip.MustParsePrefix("2001:db8:1200::/48"),
+			netip.MustParsePrefix("fd20:1200::/48"),
+		},
+		Resolver: IPResolverFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+			return resolved, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Close)
+
+	// Both dialers validate the entire DNS answer before dialing. A canceled
+	// context prevents any socket connection even on an unexpected allow.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, transport := range []struct {
+		name string
+		tr   *http.Transport
+	}{
+		{"static", b.routes["api"].transport},
+		{"dynamic", b.dynamicTransport},
+	} {
+		t.Run(transport.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				ips  []netip.Addr
+				want error
+			}{
+				{"routed sibling", []netip.Addr{routedSlot}, ErrSSRFBlocked},
+				{"ULA sibling with private exception", []netip.Addr{ulaSlot}, ErrSSRFBlocked},
+				{"ULA gateway with private exception", []netip.Addr{ulaGateway}, ErrSSRFBlocked},
+				{"mixed DNS answers", []netip.Addr{private, ulaGateway}, ErrSSRFBlocked},
+				{"allowed private upstream", []netip.Addr{private}, context.Canceled},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					resolved = tc.ips
+					conn, err := transport.tr.DialContext(ctx, "tcp", "api.example.test:443")
+					if conn != nil {
+						conn.Close()
+					}
+					if !errors.Is(err, tc.want) {
+						t.Fatalf("expected %v, got %v", tc.want, err)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestTransparentSelectiveSNITLSBrokerEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	const (

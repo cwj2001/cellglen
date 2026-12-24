@@ -35,6 +35,104 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
+type brokerPolicyEngine struct {
+	worker.Engine
+	jail firecracker.JailConfig
+	err  error
+}
+
+func (e brokerPolicyEngine) EgressPolicy() (firecracker.JailConfig, []netip.Addr, error) {
+	return e.jail, []netip.Addr{netip.MustParseAddr("192.0.2.1")}, e.err
+}
+
+func TestEgressBrokerProtectsJailNetworks(t *testing.T) {
+	for _, tc := range []struct {
+		name, guest, uplink string
+	}{
+		{"global", "2001:db8:1200::/48", "2001:db8:2100::/112"},
+		{"ULA", "fd20:1200::/48", "fd20:2100::/112"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jail := firecracker.JailConfig{
+				Slots: 2,
+				NetworkIPv6: &firecracker.RoutedIPv6{
+					GuestPrefix:  netip.MustParsePrefix(tc.guest),
+					UplinkPrefix: netip.MustParsePrefix(tc.uplink),
+				},
+				ControlCIDRs: []netip.Prefix{netip.MustParsePrefix("10.24.0.0/16")},
+				ControlAddresses: []netip.Addr{
+					netip.MustParseAddr("::ffff:10.25.1.2"),
+					netip.MustParseAddr("fd40:2500::2"),
+				},
+				Egress: egress.Ceiling{
+					Version:   egress.SchemaVersion,
+					Mode:      egress.Deny,
+					IPv6:      egress.IPv6{Enabled: true},
+					Protected: []netip.Prefix{netip.MustParsePrefix("10.26.0.0/16")},
+				},
+			}
+			a := Agent{
+				cfg:    Config{ControlPlaneURL: "https://192.0.2.99"},
+				engine: brokerPolicyEngine{jail: jail},
+			}
+			hard, topology, err := a.brokerProtected()
+			mustOK(t, err)
+			_, gateway, _, _ := jail.SlotIPv6(1)
+			sibling, siblingGateway, siblingHost, siblingPeer := jail.SlotIPv6(2)
+
+			// Cover the ULA slot prefixes with the same private exception as
+			// a legitimate non-slot upstream. Hard denies must still win.
+			allowed := []netip.Prefix{
+				netip.MustParsePrefix("fd20::/16"),
+				netip.MustParsePrefix("fd40::/16"),
+				netip.MustParsePrefix("10.24.0.0/13"),
+			}
+			for _, ip := range []netip.Addr{
+				gateway, sibling, siblingGateway, siblingHost, siblingPeer,
+				netip.MustParseAddr("172.30.0.1"), netip.MustParseAddr("10.200.0.5"),
+				netip.MustParseAddr("10.24.1.2"), netip.MustParseAddr("10.25.1.2"),
+				netip.MustParseAddr("fd40:2500::2"), netip.MustParseAddr("10.26.1.2"),
+				netip.MustParseAddr("192.0.2.99"),
+			} {
+				if err := egressbroker.ValidateDestinationIP(ip, hard, topology, true, allowed); !errors.Is(err, egressbroker.ErrSSRFBlocked) {
+					t.Errorf("protected destination %s: expected SSRF block, got %v", ip, err)
+				}
+			}
+			for _, upstream := range []string{"fd20:9999::20", "fd40:2500::3", "10.25.1.3"} {
+				ip := netip.MustParseAddr(upstream)
+				mustOK(t, egressbroker.ValidateDestinationIP(ip, hard, topology, true, allowed))
+				if err := egressbroker.ValidateDestinationIP(ip, hard, topology, false, nil); !errors.Is(err, egressbroker.ErrSSRFBlocked) {
+					t.Errorf("private upstream %s without exception: expected SSRF block, got %v", ip, err)
+				}
+			}
+		})
+	}
+}
+
+func TestEgressBrokerStartupRejectsUnavailableJailProtection(t *testing.T) {
+	policyErr := errors.New("jail policy unreadable")
+	for _, tc := range []struct {
+		name    string
+		source  brokerPolicyEngine
+		wantErr string
+	}{
+		{"policy", brokerPolicyEngine{err: policyErr}, "load credential broker egress policy"},
+		{"topology", brokerPolicyEngine{}, "derive credential broker network topology"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := Agent{engine: tc.source}
+			err := a.startEgressBroker(t.Context())
+			t.Cleanup(a.stopEgressBroker)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || (tc.source.err != nil && !errors.Is(err, tc.source.err)) {
+				t.Fatalf("expected %s error, got %v", tc.name, err)
+			}
+			if a.egressBroker != nil {
+				t.Fatal("broker installed without a valid jail projection")
+			}
+		})
+	}
+}
+
 func newBrokerTestHTTPSUpstream(t *testing.T, dir string, dnsNames []string, handler http.Handler) (*httptest.Server, string, string) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
