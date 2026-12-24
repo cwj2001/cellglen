@@ -290,16 +290,8 @@ func (s *sandboxGateway) routeCheckpointRestore(w http.ResponseWriter, r *http.R
 		reject(w, 400, "invalid restore identity")
 		return
 	}
+	receipt := checkpointstore.Receipt{Version: manifestVersion, ID: r.PathValue("id"), ManifestSHA256: request.ManifestSHA256}
 	fresh := request.SandboxID == ""
-	selectedTemplate := request.TemplateID
-	var manifest string
-	if fresh && selectedTemplate != "" {
-		selectedTemplate, manifest, err = s.resolveTemplate(r.Context(), selectedTemplate)
-		if err != nil {
-			templateBuildError(w, err)
-			return
-		}
-	}
 	var node *executionNode
 	if !fresh {
 		node, err = s.router.resolve(request.SandboxID)
@@ -309,48 +301,62 @@ func (s *sandboxGateway) routeCheckpointRestore(w http.ResponseWriter, r *http.R
 		}
 	} else if request.NodeID != "" {
 		node, err = s.router.checkpointReceiver(request.NodeID)
-	} else {
-		node, err = s.router.candidateFor(r.Context(), selectedTemplate)
 	}
 	if err != nil {
 		s.checkpointError(w, err)
 		return
 	}
-	receipt := checkpointstore.Receipt{Version: manifestVersion, ID: r.PathValue("id"), ManifestSHA256: request.ManifestSHA256}
-	if selectedTemplate == "" {
-		var ok bool
-		selectedTemplate, ok = s.router.nodeDefaultCheckpointTemplate(node)
-		if !ok {
-			reject(w, 409, "saved restore owner or profile changed")
-			return
-		}
-		// Resolve an implicit multi-template selection before first admission.
-		// Never inspect an archive just to replay a saved command.
-		if fresh && selectedTemplate == "" && (s.templateMetadata != nil || dryRun) {
-			desc, err := node.service.CheckpointInfo(r.Context(), receipt)
+
+	// The node inspecting a shared receipt need not host its template. Only
+	// an explicit template selection can retarget a fresh restore.
+	selectedTemplate := request.TemplateID
+	if fresh && selectedTemplate == "" {
+		inspector := node
+		if inspector == nil {
+			inspector, err = s.router.candidate(r.Context())
 			if err != nil {
 				s.checkpointError(w, err)
 				return
 			}
-			selectedTemplate = desc.TemplateID
 		}
+		desc, err := inspector.service.CheckpointInfo(r.Context(), receipt)
+		if err != nil {
+			s.checkpointError(w, err)
+			return
+		}
+		if desc.ID != receipt.ID || desc.TemplateID == "" {
+			reject(w, 409, "checkpoint identity or template missing")
+			return
+		}
+		selectedTemplate = desc.TemplateID
 	}
 
-	// A saved SID proves routing, not acceptance. Preserve the original
-	// command even if the name was withdrawn or rebound to another template.
-	var publicationErr error
-	if !fresh || request.TemplateID == "" {
-		resolved, pin, err := s.resolveTemplate(r.Context(), selectedTemplate)
-		switch {
-		case err != nil:
-			publicationErr = err
-		case !fresh && resolved != selectedTemplate, selectedTemplate == "" && s.templateMetadata != nil:
+	// Captured and saved template IDs are identities, not aliases. Never
+	// re-inspect an archive or substitute a new default on a saved command.
+	resolved, manifest, publicationErr := s.resolveTemplate(r.Context(), selectedTemplate)
+	if publicationErr == nil {
+		if (!fresh || request.TemplateID == "") && resolved != selectedTemplate || selectedTemplate == "" && s.templateMetadata != nil {
 			publicationErr = templatebuild.ErrNotReady
-		default:
-			selectedTemplate, manifest = resolved, pin
+		} else {
+			selectedTemplate = resolved
 		}
-		if fresh && publicationErr != nil {
-			templateBuildError(w, publicationErr)
+	}
+	if fresh && publicationErr != nil {
+		templateBuildError(w, publicationErr)
+		return
+	}
+	if node == nil {
+		node, err = s.router.candidateFor(r.Context(), selectedTemplate)
+		if err != nil {
+			if request.TemplateID == "" {
+				if known, complete := s.router.templateStatus(selectedTemplate); !known && complete {
+					reject(w, http.StatusConflict, "checkpoint template is not available")
+				} else {
+					s.rejectCapacity(w, "no accepting execution node")
+				}
+				return
+			}
+			s.checkpointError(w, err)
 			return
 		}
 	}

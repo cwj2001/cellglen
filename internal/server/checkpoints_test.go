@@ -169,7 +169,7 @@ type checkpointFidelityReceiver struct {
 }
 
 func (a *checkpointFidelityReceiver) PlanCheckpointRestore(_ context.Context, receipt checkpointstore.Receipt, target nodeagent.CheckpointPlanTarget) (checkpointstore.RestorePlan, error) {
-	if receipt.ID != "cp" || receipt.Version != 2 || target.TemplateID != "template" {
+	if receipt.ID != "cp" || receipt.Version != 2 || target.TemplateID == "" {
 		return checkpointstore.RestorePlan{}, &nodeagent.Error{Code: "checkpoint_invalid"}
 	}
 	return a.plan, nil
@@ -183,13 +183,96 @@ func (a *checkpointFidelityReceiver) RestoreCheckpointWithPlan(ctx context.Conte
 	return instance, a.plan, err
 }
 
-func (a *checkpointFidelityReceiver) RestoreCheckpoint(context.Context, checkpointstore.Receipt, nodeagent.CreateRequest) (core.Instance, error) {
-	return core.Instance{}, &nodeagent.Error{Code: "checkpoint_incompatible"}
+func (a *checkpointFidelityReceiver) RestoreCheckpoint(ctx context.Context, receipt checkpointstore.Receipt, request nodeagent.CreateRequest) (core.Instance, error) {
+	if a.plan.Downgraded() {
+		return core.Instance{}, &nodeagent.Error{Code: "checkpoint_incompatible"}
+	}
+	return a.checkpointHTTPAuthority.RestoreCheckpoint(ctx, receipt, request)
+}
+
+func TestCheckpointTemplateRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields           string
+		heterogeneous          bool
+		wantNode, wantTemplate string
+	}{
+		{"no receiver for captured template", "", false, "", ""},
+		{"pinned foreign default", `,"nodeID":"node-a"`, false, "", ""},
+		{"pinned foreign catalog", `,"nodeID":"node-a"`, true, "", ""},
+		{"implicit across fleet", "", true, "node-b", "python"},
+		{"explicit cross-template", `,"nodeID":"node-a","templateID":"node20"`, false, "node-a", "node20"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := newExecutionRouter(time.Minute)
+			install := func(id string, plan checkpointstore.RestorePlan, templates ...string) *checkpointHTTPAuthority {
+				t.Helper()
+				authority := &checkpointHTTPAuthority{templateID: "python", accepted: make(map[string]checkpointHTTPAccepted)}
+				node := checkpointHTTPNode(id, authority)
+				node.service = &checkpointFidelityReceiver{authority, plan}
+				node.config.TemplateID = templates[0]
+				tpl, _ := node.templateFor(templates[0])
+				for _, name := range templates {
+					tpl.TemplateID = name
+					node.info.TemplateCatalog = append(node.info.TemplateCatalog, tpl)
+				}
+				node.capabilityObserved = true
+				if err := router.install(node); err != nil {
+					t.Fatal(err)
+				}
+				return authority
+			}
+			cold := checkpointstore.RestorePlan{Fidelity: checkpointstore.FidelityRootfs, Reasons: []checkpointstore.DowngradeReason{checkpointstore.ReasonTemplateABIMismatch}}
+			var a *checkpointHTTPAuthority
+			if tc.heterogeneous {
+				a = install("node-a", cold, "node20", "rust")
+				install("node-b", checkpointstore.RestorePlan{Fidelity: checkpointstore.FidelityMemory}, "go", "python")
+			} else {
+				a = install("node-a", cold, "node20")
+			}
+			srv := checkpointHTTPServer(t, router, 90)
+			prefix := `{"manifestVersion":2,"manifestSHA256":"` + strings.Repeat("b", 64) + `"` + tc.fields
+			for _, op := range []string{"plan", "restore"} {
+				body, want := prefix, 200
+				if op == "restore" {
+					// Permission for a cold boot is not a template override.
+					body += `,"minFidelity":"rootfs","allowDowngrade":true`
+					want = 201
+				}
+				if tc.wantNode == "" {
+					want = 409
+				}
+				status, data := checkpointHTTPRequest(t, srv, "POST", "/v1/checkpoints/cp/"+op, []byte(body+`}`))
+				if status != want {
+					t.Fatalf("%s: status %d, want %d", op, status, want)
+				}
+				if want == 409 {
+					continue
+				}
+				var got struct{ NodeID, TemplateID, SandboxID, Fidelity string }
+				if err := json.Unmarshal(data, &got); err != nil {
+					t.Fatal(err)
+				}
+				if op == "restore" {
+					owner, err := router.resolve(got.SandboxID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got.NodeID = owner.config.ID
+				}
+				if got.NodeID != tc.wantNode || got.TemplateID != tc.wantTemplate {
+					t.Fatalf("%s selected %+v", op, got)
+				}
+			}
+			if tc.wantNode != "node-a" && a.imports != 0 {
+				t.Fatal("foreign template received an implicit restore")
+			}
+		})
+	}
 }
 
 func TestCheckpointHTTPPlanAndDowngradeReplay(t *testing.T) {
 	router := newExecutionRouter(time.Minute)
-	authority := &checkpointHTTPAuthority{accepted: make(map[string]checkpointHTTPAccepted), lostRestoreACK: true}
+	authority := &checkpointHTTPAuthority{templateID: "template", accepted: make(map[string]checkpointHTTPAccepted), lostRestoreACK: true}
 	node := checkpointHTTPNode("receiver", authority)
 	node.service = &checkpointFidelityReceiver{authority, checkpointstore.RestorePlan{
 		Fidelity: checkpointstore.FidelityRootfs, Reasons: []checkpointstore.DowngradeReason{checkpointstore.ReasonVMMEngineMismatch},
@@ -365,7 +448,7 @@ func TestCheckpointRestorePublicationAndPinnedReplay(t *testing.T) {
 
 func TestExplicitCheckpointAdmissionAndReplay(t *testing.T) {
 	d := newExecutionRouter(time.Minute)
-	target := &checkpointHTTPAuthority{accepted: make(map[string]checkpointHTTPAccepted), lostRestoreACK: true}
+	target := &checkpointHTTPAuthority{templateID: "template", accepted: make(map[string]checkpointHTTPAccepted), lostRestoreACK: true}
 	n := checkpointHTTPNode("receiver", target)
 	if err := d.install(n); err != nil {
 		t.Fatal(err)
@@ -417,7 +500,7 @@ func testSharedRestoreReplay(t *testing.T, manifestVersionField string, manifest
 	t.Helper()
 	router := newExecutionRouter(time.Minute)
 	source := &checkpointHTTPAuthority{unavailable: true, accepted: make(map[string]checkpointHTTPAccepted), publications: make(map[string]checkpointstore.Receipt)}
-	target := &checkpointHTTPAuthority{lostRestoreACK: true, accepted: make(map[string]checkpointHTTPAccepted), publications: make(map[string]checkpointstore.Receipt)}
+	target := &checkpointHTTPAuthority{templateID: "template", lostRestoreACK: true, accepted: make(map[string]checkpointHTTPAccepted), publications: make(map[string]checkpointstore.Receipt)}
 	if err := router.install(checkpointHTTPNode("source", source)); err != nil {
 		t.Fatal(err)
 	}

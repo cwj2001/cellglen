@@ -655,19 +655,26 @@ func TestRouterCapacityV1UsesPerTemplateGeometry(t *testing.T) {
 
 type pendingCheckpointService struct {
 	nodeagent.Service
+	inspections atomic.Int32
+}
+
+func (s *pendingCheckpointService) CheckpointInfo(_ context.Context, receipt checkpointstore.Receipt) (checkpointstore.Descriptor, error) {
+	s.inspections.Add(1)
+	return checkpointstore.Descriptor{ID: receipt.ID, TemplateID: "beta"}, nil
 }
 
 func (s *pendingCheckpointService) RestoreCheckpoint(context.Context, checkpointstore.Receipt, nodeagent.CreateRequest) (core.Instance, error) {
 	return core.Instance{}, &nodeagent.Error{Code: "pending", Pending: true}
 }
 
-func TestCheckpointRestore202OmitsBaselineGeometryOnMultiTemplateNode(t *testing.T) {
+func TestCheckpointRestore202PinsCapturedGeometryOnMultiTemplateNode(t *testing.T) {
 	templates := []worker.TemplateConfig{
 		{ID: "alpha", CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256},
 		{ID: "beta", CPUCount: 2, MemoryMB: 256, DiskSizeMB: 512},
 	}
 	node, svc := startLocalMultiTemplateNode(t, "node-a", "cluster-cp", "alpha", templates, 43300, 4)
-	node.service = &pendingCheckpointService{Service: svc}
+	receiver := &pendingCheckpointService{Service: svc}
+	node.service = receiver
 	router := newExecutionRouter(time.Minute)
 	router.cluster = "cluster-cp"
 	if err := router.install(node); err != nil {
@@ -693,10 +700,9 @@ func TestCheckpointRestore202OmitsBaselineGeometryOnMultiTemplateNode(t *testing
 
 	body := `{"manifestSHA256":"` + strings.Repeat("a", 64) + `","nodeID":"node-a","operationID":"op-restore-1"}`
 	resp := gatewayRequestJSON(t, mux, http.MethodPost, "/v1/checkpoints/cp-1/restore", body, http.StatusAccepted)
-	for _, field := range []string{"templateID", "cpuCount", "memoryMB", "diskSizeMB"} {
-		if _, present := resp[field]; present {
-			t.Fatalf("202 restore response on multi-template node with omitted templateID should omit %q, got %v", field, resp)
-		}
+	if resp["templateID"] != "beta" || resp["templateManifestSHA256"] != multiTemplateDigest("beta") ||
+		resp["cpuCount"] != float64(2) || resp["memoryMB"] != float64(256) || resp["diskSizeMB"] != float64(512) {
+		t.Fatalf("202 did not pin the captured template and geometry: %v", resp)
 	}
 	// Retrying the exact returned 202 payload must also succeed (202), never 409.
 	retryPayload, err := json.Marshal(resp)
@@ -704,4 +710,7 @@ func TestCheckpointRestore202OmitsBaselineGeometryOnMultiTemplateNode(t *testing
 		t.Fatal(err)
 	}
 	gatewayRequestJSON(t, mux, http.MethodPost, "/v1/checkpoints/cp-1/restore", string(retryPayload), http.StatusAccepted)
+	if got := receiver.inspections.Load(); got != 1 {
+		t.Fatalf("continuation re-inspected the receipt: %d inspections", got)
+	}
 }
