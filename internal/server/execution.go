@@ -284,18 +284,6 @@ func (d *executionRouter) nodeTemplate(n *executionNode, templateID string) (nod
 	return n.templateFor(templateID)
 }
 
-func (d *executionRouter) nodeDefaultCheckpointTemplate(n *executionNode) (string, bool) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	if n == nil || d.byID[n.config.ID] != n {
-		return "", false
-	}
-	if len(n.info.TemplateCatalog) <= 1 {
-		return n.config.TemplateID, true
-	}
-	return "", true
-}
-
 func (d *executionRouter) updateEligible(n *executionNode) {
 	// Capacity is an advisory observation, not durable policy. Keep a fresh,
 	// non-cordoned owner selectable after its last advertised slot was full.
