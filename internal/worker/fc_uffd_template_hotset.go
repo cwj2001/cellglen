@@ -5,10 +5,12 @@ package worker
 import (
 	"container/list"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
@@ -123,7 +125,7 @@ func (c *fcTemplateHotCache) releaseLearner(e *fcTemplateHotEntry) {
 	}
 }
 
-// Record only inline data reads: proven holes need neither a pread nor a hot slot.
+// Record demand reads on the read worker. Proven holes neither read nor learn.
 type fcTemplateLearner struct {
 	*firecracker.SparseFileUFFDBacking
 	image *fcImage
@@ -137,7 +139,10 @@ func (b *fcTemplateLearner) hotChunkHint() *HotChunkHint { return &b.hint }
 func (b *fcTemplateLearner) sealStartup()                { b.once.Do(b.seal) }
 
 func (b *fcTemplateLearner) TryReadAt(dst []byte, off int64) (bool, error) {
-	return true, b.ReadAt(dst, off)
+	if off < 0 || int64(len(dst)) > b.Size()-off {
+		return false, io.ErrUnexpectedEOF
+	}
+	return len(dst) == 0, nil
 }
 
 func (b *fcTemplateLearner) ReadAt(dst []byte, off int64) error {
@@ -207,7 +212,12 @@ func (b *fcTemplateLearner) seal() {
 
 func fcReadTemplateHotSet(image *fcImage, hot []uint64) map[uint64][]byte {
 	chunks := make(map[uint64][]byte, len(hot))
-	slab := make([]byte, len(hot)*fcDiffChunkSize)
+	// Keep the immutable chunks in Go-managed memory so eviction cannot
+	// invalidate a view borrowed by an in-flight UFFDIO_COPY.
+	align := os.Getpagesize()
+	slab := make([]byte, len(hot)*fcDiffChunkSize+align-1)
+	start := -uintptr(unsafe.Pointer(unsafe.SliceData(slab))) & uintptr(align-1)
+	slab = slab[start:]
 	for _, idx := range hot {
 		off := int64(idx) * fcDiffChunkSize
 		n := min(fcDiffChunkSize, image.before.Size-off)
