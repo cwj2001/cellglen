@@ -8,15 +8,20 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
 )
 
 func TestAirGappedFirecrackerFirstExecution(t *testing.T) {
@@ -123,7 +128,121 @@ func TestSharedMemfdSpawnCustody(t *testing.T) {
 	}
 }
 
+func boundMonitorSocket(t *testing.T) (*os.File, *os.File) {
+	t.Helper()
+	run, err := os.Open(shortSocketDir(t))
+	uffdMust(t, err)
+	t.Cleanup(func() { run.Close() })
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	uffdMust(t, err)
+	socket := os.NewFile(uintptr(fd), filepath.Join(run.Name(), "api.sock"))
+	t.Cleanup(func() { socket.Close() })
+	uffdMust(t, unix.Bind(fd, &unix.SockaddrUnix{Name: socket.Name()}))
+	return run, socket
+}
+
+func TestMonitorClientWaitsForListen(t *testing.T) {
+	run, socket := boundMonitorSocket(t)
+	vmm, _, err := firecracker.ProcessIdentity(os.Getpid())
+	uffdMust(t, err)
+	client := monitorClient(run, vmm)
+	defer client.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+
+	// Hold off listen until a real refused connect and its first retry.
+	// Scheduling the listener on a timer alone could miss the race entirely.
+	var refused atomic.Int32
+	retried := make(chan struct{})
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{ConnectDone: func(_, _ string, err error) {
+		if errors.Is(err, unix.ECONNREFUSED) && refused.Add(1) == 2 {
+			close(retried)
+		}
+	}})
+	done := make(chan error, 1)
+	go func() { done <- resumeMonitor(ctx, monitorMutation(client)) }()
+	select {
+	case err := <-done:
+		t.Fatalf("request finished before listen: %v", err)
+	case <-retried:
+	}
+	uffdMust(t, unix.Listen(int(socket.Fd()), 1))
+	listener, err := net.FileListener(socket)
+	uffdMust(t, err)
+	var requests atomic.Int32
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 2 {
+			panic(http.ErrAbortHandler) // Lose the reply after accepting a mutation.
+		}
+		if r.Method != http.MethodPatch || r.URL.Path != "/vm" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})}
+	defer server.Close()
+	go func() { _ = server.Serve(listener) }()
+	uffdMust(t, <-done)
+	if n := requests.Load(); n != 1 {
+		t.Fatalf("got %d monitor mutations, want one", n)
+	}
+	if err := resumeMonitor(ctx, monitorMutation(client)); err == nil || requests.Load() != 2 {
+		t.Fatalf("lost reply: got %v after %d total mutations, want failure without replay", err, requests.Load())
+	}
+}
+
+func TestMonitorClientDialStops(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"dead-vmm", unix.ECONNREFUSED},
+		{"canceled", context.Canceled},
+		{"missing-socket", unix.ENOENT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run, socket := boundMonitorSocket(t)
+			pid := os.Getpid()
+			var child *exec.Cmd
+			if tc.name == "dead-vmm" {
+				child = exec.CommandContext(t.Context(), "sleep", "10")
+				uffdMust(t, child.Start())
+				pid = child.Process.Pid
+			}
+			vmm, alive, err := firecracker.ProcessIdentity(pid)
+			if child != nil {
+				killErr := child.Process.Kill()
+				_ = child.Wait()
+				uffdMust(t, killErr)
+			}
+			if err != nil || !alive {
+				t.Fatalf("fixture identity unavailable: %v", err)
+			}
+			if tc.name == "missing-socket" {
+				uffdMust(t, os.Remove(socket.Name()))
+			}
+			client := monitorClient(run, vmm)
+			defer client.CloseIdleConnections()
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			var attempts atomic.Int32
+			ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{ConnectDone: func(_, _ string, err error) {
+				attempts.Add(1)
+				if tc.name == "canceled" && errors.Is(err, unix.ECONNREFUSED) {
+					cancel()
+				}
+			}})
+			_, err = client.Transport.(*http.Transport).DialContext(ctx, "unix", "")
+			if !errors.Is(err, tc.want) || attempts.Load() != 1 || ctx.Err() == context.DeadlineExceeded {
+				t.Fatalf("got %v after %d attempts, want %v after one", err, attempts.Load(), tc.want)
+			}
+		})
+	}
+}
+
 func TestLoadRequiresCapturedVsockConfiguration(t *testing.T) {
+	vmm, _, err := firecracker.ProcessIdentity(os.Getpid())
+	uffdMust(t, err)
 	for _, tc := range []struct {
 		name, config string
 		cid          uint32
@@ -155,7 +274,7 @@ func TestLoadRequiresCapturedVsockConfiguration(t *testing.T) {
 			})}
 			defer server.Close()
 			go func() { _ = server.Serve(listener) }()
-			client := monitorClient(run)
+			client := monitorClient(run, vmm)
 			defer client.CloseIdleConnections()
 			expected := &firecracker.VsockConfig{GuestCID: tc.cid, UDSPath: "/vsock/vsock.sock"}
 			if err := verifyRestoreVsock(t.Context(), client, tc.gapped, expected); (err == nil) != tc.valid {
