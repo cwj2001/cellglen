@@ -183,6 +183,17 @@ func TestCheckpointRestoreFidelityRequiresExactDowngradePermission(t *testing.T)
 			request := target.request()
 			request.OperationID = "choose-fidelity"
 			before := downloads()
+			plan, err := target.client.PlanCheckpointRestore(ctx, receipt, CheckpointPlanTarget{TemplateID: request.TemplateID})
+			mustOK(t, err)
+			wantReason := checkpointstore.ReasonVMMEngineMismatch
+			if tc.want == checkpointstore.FidelityVolumesOnly {
+				wantReason = checkpointstore.ReasonCPUArchMismatch
+			}
+			var holds int
+			mustOK(t, target.agent.journal.db.QueryRow("SELECT (SELECT count(*) FROM checkpoint_imports) + (SELECT count(*) FROM bindings)").Scan(&holds))
+			if plan.Fidelity != tc.want || plan.PrimaryReason() != wantReason || downloads() != before || holds != 0 {
+				t.Fatalf("wrong or effectful plan: %+v, holds=%d", plan, holds)
+			}
 			for _, tier := range []checkpointstore.RestoreFidelity{"", checkpointstore.FidelityMemory, tc.wrong} {
 				request.RestoreFidelity = tier
 				_, err := target.client.RestoreCheckpoint(ctx, receipt, request)
@@ -192,8 +203,11 @@ func TestCheckpointRestoreFidelityRequiresExactDowngradePermission(t *testing.T)
 				}
 			}
 			request.RestoreFidelity = tc.want
-			restored, err := target.client.RestoreCheckpoint(ctx, receipt, request)
+			restored, resolved, err := target.client.RestoreCheckpointWithPlan(ctx, receipt, request)
 			mustOK(t, err)
+			if resolved.Fidelity != plan.Fidelity || resolved.PrimaryReason() != wantReason {
+				t.Fatalf("admitted tier differs from plan: %+v", resolved)
+			}
 			if restored.ID != request.ID || restored.AccessToken == original.AccessToken || restored.Owner == original.Owner ||
 				restored.StorageBindingID != original.StorageBindingID || restored.Egress.Digest != original.Egress.Digest {
 				t.Fatal("downgrade changed storage/egress bindings or retained source identity")
@@ -208,9 +222,9 @@ func TestCheckpointRestoreFidelityRequiresExactDowngradePermission(t *testing.T)
 			replay := request
 			replay.CheckpointAdmission = CheckpointReplayOnly
 			before = downloads()
-			again, err := target.client.RestoreCheckpoint(ctx, receipt, replay)
+			again, replayPlan, err := target.client.RestoreCheckpointWithPlan(ctx, receipt, replay)
 			mustOK(t, err)
-			if again.AccessToken != restored.AccessToken || downloads() != before {
+			if again.AccessToken != restored.AccessToken || downloads() != before || replayPlan.Fidelity != plan.Fidelity || replayPlan.PrimaryReason() != wantReason {
 				t.Fatal("exact replay changed target identity or reread the archive")
 			}
 			replay.RestoreFidelity = tc.wrong
@@ -235,6 +249,37 @@ func TestCheckpointRestoreFidelityRequiresExactDowngradePermission(t *testing.T)
 	}
 }
 
+func TestCheckpointRestoreMinimumFidelity(t *testing.T) {
+	ctx := t.Context()
+	store := checkpointS3(t)
+	source, _ := checkpointHarness(t, store, "floor-source")
+	_, _, receipt := capturePublished(t, source)
+	desc, err := source.client.CheckpointInfo(ctx, receipt)
+	mustOK(t, err)
+	target, model := checkpointHarness(t, store, "floor-target")
+	engine := &fidelityCheckpointModel{checkpointModel: model, runtime: desc.Runtime}
+	engine.runtime.Architecture = "aarch64"
+	restartCheckpointHarness(t, target, engine)
+	request := target.request()
+	request.MinFidelity = checkpointstore.FidelityRootfs
+	_, err = target.client.RestoreCheckpoint(ctx, receipt, request)
+	requireTemplateCode(t, err, "checkpoint_incompatible")
+	target.stop()
+	engine.runtime = desc.Runtime
+	engine.runtime.EngineSHA256 = strings.Repeat("9", 64)
+	restartCheckpointHarness(t, target, engine)
+	request.MinFidelity = checkpointstore.FidelityVolumesOnly
+	restored, result, err := target.client.RestoreCheckpointWithPlan(ctx, receipt, request)
+	mustOK(t, err)
+	if restored.ID != request.ID || result.Fidelity != checkpointstore.FidelityRootfs || result.PrimaryReason() != checkpointstore.ReasonVMMEngineMismatch {
+		t.Fatalf("floor did not prefer rootfs over fresh boot: %+v", result)
+	}
+	request.MinFidelity = ""
+	if _, err := target.client.RestoreCheckpoint(ctx, receipt, request); !errors.Is(err, ErrConflict) {
+		t.Fatalf("replayed without the accepted permission: %v", err)
+	}
+}
+
 func TestCheckpointRestoreFidelityKeepsCompatibleMemory(t *testing.T) {
 	ctx := t.Context()
 	store := checkpointS3(t)
@@ -244,6 +289,11 @@ func TestCheckpointRestoreFidelityKeepsCompatibleMemory(t *testing.T) {
 
 	request := target.request()
 	request.RestoreFidelity = checkpointstore.FidelityVolumesOnly
+	plan, err := target.client.PlanCheckpointRestore(ctx, receipt, CheckpointPlanTarget{})
+	mustOK(t, err)
+	if plan.Fidelity != checkpointstore.FidelityMemory || len(plan.Reasons) != 0 {
+		t.Fatalf("compatible receiver plan: %+v", plan)
+	}
 	restored, err := target.client.RestoreCheckpoint(ctx, receipt, request)
 	mustOK(t, err)
 	again, err := target.client.RestoreCheckpoint(ctx, receipt, request)

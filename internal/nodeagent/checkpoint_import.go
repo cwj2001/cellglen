@@ -18,15 +18,16 @@ import (
 )
 
 type checkpointImport struct {
-	ID             string                       `json:"id"`
-	TargetSID      string                       `json:"targetSID"`
-	OperationKey   string                       `json:"operationKey"`
-	RestoreRequest CreateRequest                `json:"restoreRequest"`
-	Receipt        checkpointstore.Receipt      `json:"receipt"`
-	Spec           checkpointstore.ForkSpec     `json:"spec"`
-	Graph          worker.CheckpointGraph       `json:"graph"`
-	Snapshot       snapshotDTO                  `json:"snapshot"`
-	Fence          worker.CheckpointImportFence `json:"fence"`
+	ID               string                            `json:"id"`
+	TargetSID        string                            `json:"targetSID"`
+	OperationKey     string                            `json:"operationKey"`
+	RestoreRequest   CreateRequest                     `json:"restoreRequest"`
+	Receipt          checkpointstore.Receipt           `json:"receipt"`
+	Spec             checkpointstore.ForkSpec          `json:"spec"`
+	Graph            worker.CheckpointGraph            `json:"graph"`
+	Snapshot         snapshotDTO                       `json:"snapshot"`
+	Fence            worker.CheckpointImportFence      `json:"fence"`
+	DowngradeReasons []checkpointstore.DowngradeReason `json:"downgradeReasons,omitempty"`
 }
 
 func checkpointDownloadSize(d checkpointstore.Descriptor) (bytes, inodes int64) {
@@ -119,19 +120,24 @@ func (a *Agent) restoreColdCheckpoint(ctx context.Context, i core.Instance, stor
 	return backend.RestoreCheckpointCold(ctx, i, storage, snapshot, record.Graph, record.RestoreRequest.RestoreFidelity)
 }
 
-func (a *Agent) planCheckpointRestore(ctx context.Context, backend checkpointBackend, receipt checkpointstore.Receipt, descriptor checkpointstore.Descriptor, tpl TemplateInfo, permission checkpointstore.RestoreFidelity) (checkpointstore.RestoreFidelity, response) {
+func (a *Agent) planCheckpointRestore(ctx context.Context, backend checkpointBackend, receipt checkpointstore.Receipt, descriptor checkpointstore.Descriptor, tpl TemplateInfo, dryRun bool) (checkpointstore.RestorePlan, response) {
 	r := descriptor.Runtime
-	if tpl.TemplateID == descriptor.TemplateID && tpl.Profile.CPUCount == r.CPUCount && tpl.Profile.MemoryMB == r.MemoryMB &&
-		tpl.Profile.DiskSizeMB == r.DiskSizeMB && a.checkpointCompatibleForTemplate(backend, tpl.TemplateID, r) == nil {
-		return "", response{} // Memory is always preferred, including when a lower tier is authorized.
-	}
+	compatible := tpl.TemplateID == descriptor.TemplateID && tpl.Profile.CPUCount == r.CPUCount && tpl.Profile.MemoryMB == r.MemoryMB &&
+		tpl.Profile.DiskSizeMB == r.DiskSizeMB && a.checkpointCompatibleForTemplate(backend, tpl.TemplateID, r) == nil
+	memory := checkpointstore.RestorePlan{Fidelity: checkpointstore.FidelityMemory}
 	cold, ok := backend.(coldCheckpointBackend)
+	if compatible && (!dryRun || !ok) {
+		return memory, response{} // Do not require cold-boot support or a second store read for exact restores.
+	}
 	if !ok {
-		return "", refused("checkpoint_incompatible")
+		return checkpointstore.RestorePlan{}, refused("checkpoint_incompatible")
 	}
 	abi, err := cold.CheckpointRestoreABI(tpl.TemplateID)
 	if err != nil {
-		return "", refused("checkpoint_incompatible")
+		if compatible {
+			return memory, response{}
+		}
+		return checkpointstore.RestorePlan{}, refused("checkpoint_incompatible")
 	}
 	if descriptor.BaseArchiveSHA256 != "" {
 		// Inspect verified the receipt's base object; rootfs import downloads
@@ -140,12 +146,17 @@ func (a *Agent) planCheckpointRestore(ctx context.Context, backend checkpointBac
 	}
 	plan, err := a.checkpoints.PlanRestoreFidelity(ctx, receipt, abi)
 	if err != nil {
-		return "", checkpointFailure(err)
+		return checkpointstore.RestorePlan{}, checkpointFailure(err)
 	}
-	if !plan.Downgraded() || plan.Fidelity != permission {
-		return "", refused("checkpoint_incompatible")
+	// Metadata hints cannot override native compatibility proof in either direction.
+	if compatible {
+		return memory, response{}
 	}
-	return plan.Fidelity, response{}
+	if !plan.Downgraded() {
+		return checkpointstore.RestorePlan{}, refused("checkpoint_incompatible")
+	}
+	plan.Volumes = nil // The public plan is about ABI, not captured user metadata.
+	return plan, response{}
 }
 
 func (a *Agent) checkpointImport(id string) (checkpointImport, string, error) {
@@ -199,6 +210,13 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	}
 	runImportedRestore := func(record checkpointImport) response {
 		res := a.execute(ctx, command{Operation: "restore", ID: artifactID, Key: "restore:" + request.OperationID, Create: &record.RestoreRequest})
+		if res.Code == "" && !res.Pending {
+			// Use the admitted tier on replay, never re-plan an accepted import.
+			res.CheckpointPlan = &checkpointstore.RestorePlan{
+				Fidelity: cmp.Or(record.RestoreRequest.RestoreFidelity, checkpointstore.FidelityMemory),
+				Reasons:  record.DowngradeReasons,
+			}
+		}
 		if res.Code != "" && !res.Pending && res.CleanupConfirmed {
 			var queued bool
 			a.mu.Lock()
@@ -355,9 +373,18 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if !ready || !tpl.Ready {
 		return refused("template_unavailable")
 	}
-	fidelity, failure := a.planCheckpointRestore(ctx, backend, *q.Checkpoint, descriptor, tpl, request.RestoreFidelity)
+	plan, failure := a.planCheckpointRestore(ctx, backend, *q.Checkpoint, descriptor, tpl, false)
 	if failure.Code != "" || failure.Pending {
 		return failure
+	}
+	// The original private RestoreFidelity grants exactly one cold tier.
+	// The opt-in HTTP floor permits that tier or a better one, never worse.
+	var fidelity checkpointstore.RestoreFidelity // empty is the legacy inner memory command
+	if plan.Downgraded() {
+		if request.RestoreFidelity != plan.Fidelity && request.MinFidelity != plan.Fidelity && request.MinFidelity != checkpointstore.FidelityVolumesOnly {
+			return refused("checkpoint_incompatible")
+		}
+		fidelity = plan.Fidelity
 	}
 	if lookupErr == nil {
 		if record.RestoreRequest.RestoreFidelity != fidelity {
@@ -436,11 +463,13 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		snapshot := snapshotWire(core.Snapshot{ID: artifactID, SourceID: spec.SourceID, EngineRef: "platform-" + artifactID + ":capture", AccessToken: spec.AccessToken, StorageBindingID: spec.StorageBindingID, StorageMode: spec.StorageMode, Endpoint: spec.Endpoint, Bucket: spec.Bucket, Owner: a.owner(1), CreatedAt: created, State: "starting"})
 		snapshot.Egress = captured
 		inner := *request
+		inner.MinFidelity = ""
 		inner.RestoreFidelity = fidelity
 		if fidelity != "" {
 			inner.TemplateManifestSHA256 = tpl.ManifestSHA256
 		}
 		record = checkpointImport{ID: artifactID, TargetSID: request.ID, Receipt: *q.Checkpoint, Spec: spec, Graph: graph, Snapshot: snapshot, Fence: fence, OperationKey: q.Key, RestoreRequest: inner}
+		record.DowngradeReasons = plan.Reasons
 		if a.acceptCheckpointImport(record, operationDigest, tpl, adoptPin) != nil {
 			return pendingCheckpointTarget(a, request.ID)
 		}

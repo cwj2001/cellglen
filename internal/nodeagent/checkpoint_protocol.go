@@ -67,18 +67,59 @@ func (s *serviceMethods) CheckpointInfo(ctx context.Context, receipt checkpoints
 	}
 	return *out.CheckpointInfo, nil
 }
+
+// CheckpointPlanTarget pins the template observed by the controller. The
+// receiver supplies the ABI; a caller can never assert host compatibility.
+type CheckpointPlanTarget struct {
+	TemplateID             string `json:"templateID,omitempty"`
+	TemplateManifestSHA256 string `json:"templateManifestSHA256,omitempty"`
+	StaticOnly             bool   `json:"staticOnly,omitempty"`
+}
+
+type CheckpointFidelityService interface {
+	PlanCheckpointRestore(context.Context, checkpointstore.Receipt, CheckpointPlanTarget) (checkpointstore.RestorePlan, error)
+	RestoreCheckpointWithPlan(context.Context, checkpointstore.Receipt, CreateRequest) (core.Instance, checkpointstore.RestorePlan, error)
+}
+
+func (s *serviceMethods) PlanCheckpointRestore(ctx context.Context, receipt checkpointstore.Receipt, target CheckpointPlanTarget) (checkpointstore.RestorePlan, error) {
+	out, err := s.invoke(ctx, command{Operation: "checkpointPlan", Checkpoint: &receipt, PlanTarget: &target})
+	if err != nil {
+		return checkpointstore.RestorePlan{}, err
+	}
+	if out.CheckpointPlan == nil {
+		return checkpointstore.RestorePlan{}, remoteError(refused("checkpoint_unsupported"))
+	}
+	return *out.CheckpointPlan, nil
+}
+
 func (s *serviceMethods) RestoreCheckpoint(ctx context.Context, receipt checkpointstore.Receipt, request CreateRequest) (core.Instance, error) {
+	instance, _, err := s.RestoreCheckpointWithPlan(ctx, receipt, request)
+	return instance, err
+}
+
+func (s *serviceMethods) RestoreCheckpointWithPlan(ctx context.Context, receipt checkpointstore.Receipt, request CreateRequest) (core.Instance, checkpointstore.RestorePlan, error) {
 	request, err := s.prepare(request)
 	if err != nil {
-		return core.Instance{}, err
+		return core.Instance{}, checkpointstore.RestorePlan{}, err
 	}
 	out, err := s.invoke(ctx, command{Operation: "checkpointRestore", Key: "checkpointRestore:" + request.OperationID, Checkpoint: &receipt, Create: &request})
 	instance, err := instanceResult(out, err)
 	if instance.ID == "" {
 		instance.ID = request.ID
 	}
-	return instance, err
+	if err != nil {
+		return instance, checkpointstore.RestorePlan{}, err
+	}
+	if out.CheckpointPlan == nil {
+		// Older receivers can only satisfy a strict request with memory.
+		if request.MinFidelity != "" || request.RestoreFidelity != "" && request.RestoreFidelity != checkpointstore.FidelityMemory {
+			return instance, checkpointstore.RestorePlan{}, remoteError(pending())
+		}
+		return instance, checkpointstore.RestorePlan{Fidelity: checkpointstore.FidelityMemory}, nil
+	}
+	return instance, *out.CheckpointPlan, nil
 }
+
 func (a *Agent) checkpointCompatibleForTemplate(backend checkpointBackend, templateID string, identity checkpointstore.RuntimeIdentity) error {
 	if perTemplate, ok := backend.(interface {
 		TemplateCheckpointCompatible(string, checkpointstore.RuntimeIdentity) error
@@ -114,6 +155,29 @@ func (a *Agent) checkpointCommand(ctx context.Context, q command) response {
 			return checkpointFailure(err)
 		}
 		return response{CheckpointInfo: &descriptor}
+	case "checkpointPlan":
+		descriptor, err := a.checkpoints.Inspect(ctx, *q.Checkpoint)
+		if err != nil {
+			return checkpointFailure(err)
+		}
+		target := q.PlanTarget
+		template := target.TemplateID
+		if template == "" {
+			template = descriptor.TemplateID
+		}
+		tpl, ok := a.templateInfo(template)
+		if !ok || !tpl.Ready || !a.allowsGuestPorts(descriptor.GuestPorts) {
+			return refused("checkpoint_incompatible")
+		}
+		if target.TemplateManifestSHA256 != "" && tpl.ManifestSHA256 != target.TemplateManifestSHA256 ||
+			target.StaticOnly && !a.staticTemplates[template] {
+			return refused("template_manifest_mismatch")
+		}
+		plan, failure := a.planCheckpointRestore(ctx, backend, *q.Checkpoint, descriptor, tpl, true)
+		if failure.Code != "" || failure.Pending {
+			return failure
+		}
+		return response{CheckpointPlan: &plan}
 	case "checkpointRestore":
 		return a.restoreCheckpoint(ctx, q, backend)
 	}

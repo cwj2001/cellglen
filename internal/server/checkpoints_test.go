@@ -163,6 +163,78 @@ func checkpointHTTPRequest(t *testing.T, server *httptest.Server, method, path s
 	return response.StatusCode, result
 }
 
+type checkpointFidelityReceiver struct {
+	*checkpointHTTPAuthority
+	plan checkpointstore.RestorePlan
+}
+
+func (a *checkpointFidelityReceiver) PlanCheckpointRestore(_ context.Context, receipt checkpointstore.Receipt, target nodeagent.CheckpointPlanTarget) (checkpointstore.RestorePlan, error) {
+	if receipt.ID != "cp" || receipt.Version != 2 || target.TemplateID != "template" {
+		return checkpointstore.RestorePlan{}, &nodeagent.Error{Code: "checkpoint_invalid"}
+	}
+	return a.plan, nil
+}
+
+func (a *checkpointFidelityReceiver) RestoreCheckpointWithPlan(ctx context.Context, receipt checkpointstore.Receipt, request nodeagent.CreateRequest) (core.Instance, checkpointstore.RestorePlan, error) {
+	if request.MinFidelity != checkpointstore.FidelityRootfs {
+		return core.Instance{}, checkpointstore.RestorePlan{}, &nodeagent.Error{Code: "checkpoint_incompatible"}
+	}
+	instance, err := a.checkpointHTTPAuthority.RestoreCheckpoint(ctx, receipt, request)
+	return instance, a.plan, err
+}
+
+func (a *checkpointFidelityReceiver) RestoreCheckpoint(context.Context, checkpointstore.Receipt, nodeagent.CreateRequest) (core.Instance, error) {
+	return core.Instance{}, &nodeagent.Error{Code: "checkpoint_incompatible"}
+}
+
+func TestCheckpointHTTPPlanAndDowngradeReplay(t *testing.T) {
+	router := newExecutionRouter(time.Minute)
+	authority := &checkpointHTTPAuthority{accepted: make(map[string]checkpointHTTPAccepted), lostRestoreACK: true}
+	node := checkpointHTTPNode("receiver", authority)
+	node.service = &checkpointFidelityReceiver{authority, checkpointstore.RestorePlan{
+		Fidelity: checkpointstore.FidelityRootfs, Reasons: []checkpointstore.DowngradeReason{checkpointstore.ReasonVMMEngineMismatch},
+	}}
+	if err := router.install(node); err != nil {
+		t.Fatal(err)
+	}
+	srv := checkpointHTTPServer(t, router, 90)
+	const path = "/v1/checkpoints/cp/"
+	prefix := `{"manifestVersion":2,"manifestSHA256":"` + strings.Repeat("b", 64) + `"`
+	for _, fields := range []string{"", `,"nodeID":"receiver"`} {
+		status, body := checkpointHTTPRequest(t, srv, "POST", path+"plan", []byte(prefix+fields+`}`))
+		var result struct {
+			NodeID, TemplateID, Fidelity, DowngradeReason string
+			Reasons                                       []string
+		}
+		if status != 200 || json.Unmarshal(body, &result) != nil || result.NodeID != "receiver" || result.TemplateID != "template" ||
+			result.Fidelity != "rootfs" || result.DowngradeReason != "vmm_engine_mismatch" || len(result.Reasons) != 1 || result.Reasons[0] != result.DowngradeReason {
+			t.Fatalf("plan: %d %s", status, body)
+		}
+	}
+	checkpointExpectError(t, srv, "POST", path+"plan", []byte(prefix+`,"operationID":"mutate"}`), 400, "")
+	for _, fields := range []string{`"minFidelity":"unknown"`, `"minFidelity":null`, `"allowDowngrade":null`,
+		`"allowDowngrade":false,"allowDowngrade":true`, `"allowDowngrade":false,"AllowDowngrade":true`} {
+		checkpointExpectError(t, srv, "POST", path+"restore", []byte(prefix+`,`+fields+`}`), 400, "")
+	}
+	for _, fields := range []string{"", `,"minFidelity":"rootfs"`, `,"allowDowngrade":true`, `,"minFidelity":"memory","allowDowngrade":true`} {
+		checkpointExpectError(t, srv, "POST", path+"restore", []byte(prefix+fields+`}`), 409, "")
+	}
+	if authority.creates != 0 || authority.imports != 0 {
+		t.Fatal("dry-run or strict restore admitted cold work")
+	}
+	status, pending := checkpointHTTPRequest(t, srv, "POST", path+"restore", []byte(prefix+`,"minFidelity":"rootfs","allowDowngrade":true}`))
+	var saved checkpointRestoreRequest
+	if status != 202 || json.Unmarshal(pending, &saved) != nil || !saved.AllowDowngrade || saved.MinFidelity != checkpointstore.FidelityRootfs {
+		t.Fatalf("lost permission in continuation: %d %s", status, pending)
+	}
+	status, body := checkpointHTTPRequest(t, srv, "POST", path+"restore", pending)
+	var ready struct{ SandboxID, Fidelity, DowngradeReason string }
+	if status != 201 || json.Unmarshal(body, &ready) != nil || ready.SandboxID != saved.SandboxID || ready.Fidelity != "rootfs" ||
+		ready.DowngradeReason != "vmm_engine_mismatch" || authority.imports != 1 || authority.creates != 1 {
+		t.Fatalf("wrong ready restore: status=%d result=%+v", status, ready)
+	}
+}
+
 func TestCheckpointRestorePublicationAndPinnedReplay(t *testing.T) {
 	ctx := t.Context()
 	builder := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 0)
@@ -362,7 +434,7 @@ func testSharedRestoreReplay(t *testing.T, manifestVersionField string, manifest
 	replacement := checkpointHTTPServer(t, router, 5)
 	status, replayed := checkpointHTTPRequest(t, replacement, http.MethodPost, "/v1/checkpoints/committed/restore", body)
 	var ready map[string]any
-	if json.Unmarshal(replayed, &ready) != nil || status != 201 || ready["sandboxID"] != descriptor.SandboxID || ready["envdAccessToken"] == "" || ready["envdVersion"] != "0.12.4-fixture.restore" {
+	if json.Unmarshal(replayed, &ready) != nil || status != 201 || ready["sandboxID"] != descriptor.SandboxID || ready["envdAccessToken"] == "" || ready["envdVersion"] != "0.12.4-fixture.restore" || ready["fidelity"] != "memory" || ready["downgradeReason"] != "" {
 		t.Fatal("saved descriptor did not converge to same ready execution")
 	}
 	target.mu.Lock()

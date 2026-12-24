@@ -415,7 +415,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		out := a.createResultLocked(lookup)
 		a.mu.Unlock()
 		return out
-	case "checkpointPublish", "checkpointInfo", "checkpointRestore":
+	case "checkpointPublish", "checkpointInfo", "checkpointPlan", "checkpointRestore":
 		a.mu.Unlock()
 		return a.checkpointCommand(ctx, q)
 	case "proof":

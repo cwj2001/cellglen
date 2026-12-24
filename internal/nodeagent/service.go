@@ -53,6 +53,10 @@ type CreateRequest struct {
 	Deterministic          *DeterministicRolloutSpec        `json:"deterministic,omitempty"`
 	Volumes                []VolumeAttachmentRequest        `json:"volumes,omitempty"`
 	SharedDirs             []firecracker.SharedDirMountSpec `json:"sharedDirs,omitempty"`
+
+	// MinFidelity is an explicitly authorized floor for a shared import.
+	// RestoreFidelity remains the exact private grant / resolved inner tier.
+	MinFidelity checkpointstore.RestoreFidelity `json:"minFidelity,omitempty"`
 }
 
 // withRollout never writes through a caller's or a checkpoint's maps.
