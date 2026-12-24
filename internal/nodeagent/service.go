@@ -33,6 +33,7 @@ type VolumeAttachmentRequest struct {
 }
 
 type CreateRequest struct {
+	Placement              core.Placement                   `json:"placement,omitzero"`
 	Async                  bool                             `json:"async,omitempty"`
 	Egress                 egress.Request                   `json:"egress"`
 	DynamicCredentials     []egressbroker.DynamicRoute      `json:"dynamicCredentials,omitempty"`

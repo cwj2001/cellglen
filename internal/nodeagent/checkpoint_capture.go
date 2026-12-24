@@ -57,6 +57,7 @@ func (a *Agent) captureRecordContext(ctx context.Context, snapshot core.Snapshot
 		StorageBindingID: source.StorageBindingID, StorageMode: source.StorageMode, Endpoint: snapshot.Endpoint, Bucket: snapshot.Bucket,
 		TemplateID: source.TemplateID, Metadata: source.Metadata, EnvVars: source.EnvVars, Runtime: evidence.Runtime,
 		GuestPorts: source.GuestPorts, EnvdObservation: source.EnvdObservation, Egress: &source.Egress, WorkspaceLeases: leases,
+		RequiredLabels: source.Placement.Labels, RequiredExpressions: source.Placement.Expressions,
 	}
 	return record, nil
 }
@@ -127,6 +128,7 @@ func (a *Agent) capturedCheckpointContext(ctx context.Context, id string) (captu
 }
 func forkFromCheckpoint(spec checkpointstore.ForkSpec) core.Instance {
 	value := core.Instance{EnvdObservation: spec.EnvdObservation, ID: spec.SourceID, Owner: spec.Origin, AccessToken: spec.AccessToken, StorageBindingID: spec.StorageBindingID, StorageMode: spec.StorageMode, TemplateID: spec.TemplateID, CPUCount: spec.Runtime.CPUCount, MemoryMB: spec.Runtime.MemoryMB, DiskSizeMB: spec.Runtime.DiskSizeMB, Metadata: spec.Metadata, EnvVars: spec.EnvVars}
+	value.Placement = spec.Placement()
 	if spec.Egress != nil {
 		value.Egress = *spec.Egress
 	}

@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cwj2001/cellglen/internal/core"
 )
 
 func TestLabelPlacementKeysAndValues(t *testing.T) {
@@ -55,22 +57,22 @@ func TestLabelPlacementValidation(t *testing.T) {
 		}
 	}
 
-	exists := LabelRequirement{Key: "disk", Operator: LabelOpExists}
-	in := LabelRequirement{Key: "arch", Operator: LabelOpIn, Values: make([]string, 32)}
-	constraints := slices.Repeat([]LabelRequirement{exists}, 15)
+	exists := core.LabelRequirement{Key: "disk", Operator: LabelOpExists}
+	in := core.LabelRequirement{Key: "arch", Operator: LabelOpIn, Values: make([]string, 32)}
+	constraints := slices.Repeat([]core.LabelRequirement{exists}, 15)
 	pairs := map[string]string{"rack": "A"}
 	term := PreferredLabelTerm{Weight: 100, MatchLabels: pairs, MatchExpressions: constraints}
 	for _, valid := range []LabelSelector{
 		{},
 		{MatchLabels: pairs, MatchExpressions: constraints, PreferredLabels: slices.Repeat([]PreferredLabelTerm{term}, 16)},
-		{MatchExpressions: []LabelRequirement{in, {Key: "test", Operator: LabelOpNotIn, Values: []string{""}}, {Key: "gpu", Operator: LabelOpDoesNotExist}}},
-		{PreferredLabels: []PreferredLabelTerm{{Weight: 1, MatchExpressions: []LabelRequirement{exists}}}},
+		{MatchExpressions: []core.LabelRequirement{in, {Key: "test", Operator: LabelOpNotIn, Values: []string{""}}, {Key: "gpu", Operator: LabelOpDoesNotExist}}},
+		{PreferredLabels: []PreferredLabelTerm{{Weight: 1, MatchExpressions: []core.LabelRequirement{exists}}}},
 	} {
 		if err := ValidateLabelSelector(valid); err != nil {
 			t.Errorf("valid selector: %v", err)
 		}
 	}
-	for _, req := range []LabelRequirement{
+	for _, req := range []core.LabelRequirement{
 		{Key: "disk", Operator: "Equals", Values: []string{"ssd"}},
 		{Key: "Disk", Operator: LabelOpExists},
 		{Key: "disk", Operator: LabelOpExists, Values: []string{""}},
@@ -82,7 +84,7 @@ func TestLabelPlacementValidation(t *testing.T) {
 		{Key: "arch", Operator: LabelOpIn, Values: make([]string, 33)},
 		{Key: "arch", Operator: LabelOpNotIn, Values: make([]string, 33)},
 	} {
-		if ValidateLabelSelector(LabelSelector{MatchExpressions: []LabelRequirement{req}}) == nil {
+		if ValidateLabelSelector(LabelSelector{MatchExpressions: []core.LabelRequirement{req}}) == nil {
 			t.Errorf("accepted invalid expression: %+v", req)
 		}
 	}
@@ -96,7 +98,7 @@ func TestLabelPlacementValidation(t *testing.T) {
 		{PreferredLabels: []PreferredLabelTerm{{Weight: 101, MatchLabels: pairs}}},
 		{PreferredLabels: []PreferredLabelTerm{{Weight: 10, MatchLabels: pairs, MatchExpressions: append(constraints, in)}}},
 		{PreferredLabels: []PreferredLabelTerm{{Weight: 10, MatchLabels: map[string]string{"x": "!"}}}},
-		{PreferredLabels: []PreferredLabelTerm{{Weight: 10, MatchExpressions: []LabelRequirement{{Key: "k", Operator: LabelOpIn}}}}},
+		{PreferredLabels: []PreferredLabelTerm{{Weight: 10, MatchExpressions: []core.LabelRequirement{{Key: "k", Operator: LabelOpIn}}}}},
 	} {
 		if ValidateLabelSelector(invalid) == nil {
 			t.Errorf("accepted invalid selector: %+v", invalid)
@@ -107,7 +109,7 @@ func TestLabelPlacementValidation(t *testing.T) {
 func TestLabelPlacementHardMatching(t *testing.T) {
 	s := LabelSelector{
 		MatchLabels: map[string]string{"zone": "east", "dedicated": ""},
-		MatchExpressions: []LabelRequirement{
+		MatchExpressions: []core.LabelRequirement{
 			{Key: "arch", Operator: LabelOpIn, Values: []string{"amd64", "arm64"}},
 			{Key: "pool", Operator: LabelOpNotIn, Values: []string{"", "spot"}},
 			{Key: "gpu", Operator: LabelOpExists},
@@ -132,7 +134,7 @@ func TestLabelPlacementHardMatching(t *testing.T) {
 			t.Errorf("incorrect absent-key handling for %s", key)
 		}
 	}
-	emptyValue := LabelSelector{MatchExpressions: []LabelRequirement{{Key: "k", Operator: LabelOpIn, Values: []string{""}}}}
+	emptyValue := LabelSelector{MatchExpressions: []core.LabelRequirement{{Key: "k", Operator: LabelOpIn, Values: []string{""}}}}
 	if emptyValue.Matches(nil) || !emptyValue.Matches(map[string]string{"k": ""}) {
 		t.Fatal("In must distinguish absent keys from present empty values")
 	}
@@ -141,7 +143,7 @@ func TestLabelPlacementHardMatching(t *testing.T) {
 func TestLabelPlacementRanking(t *testing.T) {
 	s := LabelSelector{PreferredLabels: []PreferredLabelTerm{
 		{Weight: 40, MatchLabels: map[string]string{"zone": "east"}},
-		{Weight: 25, MatchLabels: map[string]string{"disk": "ssd"}, MatchExpressions: []LabelRequirement{{Key: "gpu", Operator: LabelOpExists}}},
+		{Weight: 25, MatchLabels: map[string]string{"disk": "ssd"}, MatchExpressions: []core.LabelRequirement{{Key: "gpu", Operator: LabelOpExists}}},
 	}}
 	if s.IsEmpty() || !s.Matches(nil) || s.PreferenceScore(nil) != 0 {
 		t.Fatal("preferences alone must not exclude candidates")

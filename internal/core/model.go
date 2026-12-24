@@ -60,6 +60,7 @@ type Credentials struct {
 }
 
 type Instance struct {
+	Placement        Placement       `json:"-"`
 	Egress           egress.Captured `json:"-"`
 	Owner            ExecutionOwner  `json:"-"`
 	EnvdObservation  EnvdObservation `json:"-"`

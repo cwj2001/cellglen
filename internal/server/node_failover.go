@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/configjson"
+	"github.com/cwj2001/cellglen/internal/core"
 )
 
 type failoverError string
@@ -52,6 +53,7 @@ type FailoverSandbox struct {
 	SourceNodeID          string
 	TemplateID            string
 	RequiredLabels        map[string]string
+	RequiredExpressions   []core.LabelRequirement
 	PinnedCheckpointID    string
 	PinnedManifestVersion int
 	PinnedManifestSHA256  string
@@ -161,6 +163,10 @@ type RelocationTargetSelector interface {
 	SelectTarget(ctx context.Context, sandbox FailoverSandbox, candidates []ObservedNodeHealth) (ObservedNodeHealth, error)
 }
 
+func (sb FailoverSandbox) requiredSelector() LabelSelector {
+	return LabelSelector{MatchLabels: sb.RequiredLabels, MatchExpressions: sb.RequiredExpressions}
+}
+
 // DefaultRelocationTargetSelector ranks compatible nodes by advertised free
 // slots, then node ID. The receiver still enforces capacity at restore time.
 type DefaultRelocationTargetSelector struct{}
@@ -170,16 +176,14 @@ func (DefaultRelocationTargetSelector) SelectTarget(ctx context.Context, sandbox
 		return ObservedNodeHealth{}, err
 	}
 	var best *ObservedNodeHealth
-candidatesLoop:
+	selector := sandbox.requiredSelector()
 	for i := range candidates {
 		n := &candidates[i]
 		if n.NodeID == "" || n.NodeID == sandbox.SourceNodeID || !n.Healthy || n.Fenced || n.Draining || n.AvailableSlots <= 0 || !slices.Contains(n.Templates, sandbox.TemplateID) {
 			continue
 		}
-		for key, value := range sandbox.RequiredLabels {
-			if actual, ok := n.Labels[key]; !ok || actual != value {
-				continue candidatesLoop
-			}
+		if !selector.Matches(n.Labels) {
+			continue
 		}
 		if best == nil || n.AvailableSlots > best.AvailableSlots || (n.AvailableSlots == best.AvailableSlots && n.NodeID < best.NodeID) {
 			best = n

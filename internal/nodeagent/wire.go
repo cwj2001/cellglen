@@ -28,6 +28,7 @@ const (
 )
 
 type instanceDTO struct {
+	Placement        core.Placement       `json:"placement,omitzero"`
 	Egress           egress.Captured      `json:"egress"`
 	EnvdObservation  core.EnvdObservation `json:"envdObservation,omitzero"`
 	ID               string               `json:"id"`
@@ -51,10 +52,10 @@ type instanceDTO struct {
 }
 
 func instanceWire(i core.Instance) instanceDTO {
-	return instanceDTO{Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: i.Ports, AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt.UTC(), ExpiresAt: i.ExpiresAt.UTC(), AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
+	return instanceDTO{Placement: i.Placement, Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: i.Ports, AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt.UTC(), ExpiresAt: i.ExpiresAt.UTC(), AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
 }
 func (i instanceDTO) core() core.Instance {
-	return core.Instance{Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: slices.Clone(i.Ports), AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt, ExpiresAt: i.ExpiresAt, AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
+	return core.Instance{Placement: i.Placement, Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: slices.Clone(i.Ports), AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt, ExpiresAt: i.ExpiresAt, AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
 }
 
 // Only responses from the authenticated execution authority cross this seam.

@@ -7,11 +7,13 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/cwj2001/cellglen/internal/core"
 )
 
 const (
 	MaxNodeLabels             = 32
-	MaxSelectorConstraints    = 16
+	MaxSelectorConstraints    = core.MaxPlacementConstraints
 	MaxPreferredLabelTerms    = 16
 	MaxLabelRequirementValues = 32
 	MaxLabelValueLength       = 63
@@ -71,32 +73,24 @@ func validateLabelPairs(labels map[string]string) error {
 	return nil
 }
 
-type LabelOperator string
-
 const (
-	LabelOpIn           LabelOperator = "In"
-	LabelOpNotIn        LabelOperator = "NotIn"
-	LabelOpExists       LabelOperator = "Exists"
-	LabelOpDoesNotExist LabelOperator = "DoesNotExist"
+	LabelOpIn           = "In"
+	LabelOpNotIn        = "NotIn"
+	LabelOpExists       = "Exists"
+	LabelOpDoesNotExist = "DoesNotExist"
 )
 
-type LabelRequirement struct {
-	Key      string        `json:"key"`
-	Operator LabelOperator `json:"operator"`
-	Values   []string      `json:"values,omitempty"`
-}
-
 type PreferredLabelTerm struct {
-	Weight           int                `json:"weight"`
-	MatchLabels      map[string]string  `json:"matchLabels,omitempty"`
-	MatchExpressions []LabelRequirement `json:"matchExpressions,omitempty"`
+	Weight           int                     `json:"weight"`
+	MatchLabels      map[string]string       `json:"matchLabels,omitempty"`
+	MatchExpressions []core.LabelRequirement `json:"matchExpressions,omitempty"`
 }
 
 // LabelSelector requires all hard matchers. Preferred terms only affect ranking.
 type LabelSelector struct {
-	MatchLabels      map[string]string    `json:"matchLabels,omitempty"`
-	MatchExpressions []LabelRequirement   `json:"matchExpressions,omitempty"`
-	PreferredLabels  []PreferredLabelTerm `json:"preferredLabels,omitempty"`
+	MatchLabels      map[string]string       `json:"matchLabels,omitempty"`
+	MatchExpressions []core.LabelRequirement `json:"matchExpressions,omitempty"`
+	PreferredLabels  []PreferredLabelTerm    `json:"preferredLabels,omitempty"`
 }
 
 func ValidateLabelSelector(selector LabelSelector) error {
@@ -120,7 +114,7 @@ func ValidateLabelSelector(selector LabelSelector) error {
 	return nil
 }
 
-func validateLabelMatchers(pairs map[string]string, expressions []LabelRequirement) error {
+func validateLabelMatchers(pairs map[string]string, expressions []core.LabelRequirement) error {
 	if len(pairs)+len(expressions) > MaxSelectorConstraints {
 		return fmt.Errorf("at most %d label constraints allowed", MaxSelectorConstraints)
 	}
@@ -150,6 +144,13 @@ func validateLabelMatchers(pairs map[string]string, expressions []LabelRequireme
 		}
 	}
 	return nil
+}
+
+func (s *LabelSelector) requiredPlacement() core.Placement {
+	if s == nil {
+		return core.Placement{}
+	}
+	return core.Placement{Labels: s.MatchLabels, Expressions: s.MatchExpressions}
 }
 
 func (s LabelSelector) IsEmpty() bool {

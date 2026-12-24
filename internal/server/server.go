@@ -862,6 +862,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		command.TemplateManifestSHA256 = observed.ManifestSHA256
+		command.Placement = request.NodeSelector.requiredPlacement()
 		command.StorageBindingID = bindingID
 		command.StorageMode = storageMode
 		command.Volumes = request.Volumes

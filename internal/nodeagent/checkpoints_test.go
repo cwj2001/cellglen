@@ -23,6 +23,28 @@ func capturePublished(t *testing.T, h *harness) (core.Instance, core.Snapshot, c
 	mustOK(t, err)
 	return instance, snapshot, receipt
 }
+func TestCheckpointPreservesPlacementAcrossRestore(t *testing.T) {
+	ctx := t.Context()
+	store := checkpointS3(t)
+	source, model := checkpointHarness(t, store, "placement-source")
+	req := source.request()
+	req.Placement = core.Placement{Labels: map[string]string{"hardware": "gpu"},
+		Expressions: []core.LabelRequirement{{Key: "pool", Operator: "Exists"}}}
+	inst, err := source.client.Create(ctx, req)
+	mustOK(t, err)
+	restartCheckpointHarness(t, source, model)
+	snapshot, err := source.client.Capture(ctx, inst.ID, "capture")
+	mustOK(t, err)
+	receipt, err := source.client.PublishCheckpoint(ctx, snapshot.ID, "publish")
+	mustOK(t, err)
+	target, _ := checkpointHarness(t, store, "placement-target")
+	restored, err := target.client.RestoreCheckpoint(ctx, receipt, target.request())
+	mustOK(t, err)
+	if !restored.Placement.Equal(req.Placement) {
+		t.Fatalf("restored placement: %+v", restored.Placement)
+	}
+}
+
 func TestSharedCheckpointRestoresNewIdentityWithoutSourceAndUsesCurrentTargetBinding(t *testing.T) {
 	store := checkpointS3(t)
 	source, producer := checkpointHarness(t, store, "source-node")

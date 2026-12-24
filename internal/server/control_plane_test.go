@@ -76,6 +76,30 @@ func TestCreateNodeSelector(t *testing.T) {
 	}
 }
 
+func TestSnapshotCreateRetainsHardPlacementWithoutPreferences(t *testing.T) {
+	f, _, boot := asyncHTTPFixture(t, "node-a", 3, 0, true, false)
+	boot()
+	node := f.app.router.nodes()[0]
+	f.app.cfg.NodeLabels = map[string]map[string]string{node.config.ID: {"zone": "east", "disk": "ssd", "pool": "data"}}
+	source := requireKeyedCreate(t, submitAsync(f, "/v2/sandboxes", "", "", `{"nodeSelector":{
+		"matchLabels":{"zone":"east"},"matchExpressions":[{"key":"pool","operator":"Exists"}],
+		"preferredLabels":[{"weight":1,"matchLabels":{"disk":"ssd"}}]}}`))
+	snap, err := node.service.Capture(t.Context(), source, "placement")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := requireKeyedCreate(t, submitAsync(f, "/v2/sandboxes", "", "", `{"templateID":"`+snap.ID+`","nodeSelector":{"matchLabels":{"pool":"data"}}}`))
+	instance, err := node.service.Instance(t.Context(), child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := core.Placement{Labels: map[string]string{"zone": "east", "pool": "data"},
+		Expressions: []core.LabelRequirement{{Key: "pool", Operator: LabelOpExists}}}
+	if !instance.Placement.Equal(expected) {
+		t.Fatalf("snapshot child misplaced: %+v", instance.Placement)
+	}
+}
+
 func TestLoadRejectsInvalidNodeLabels(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "controller.json")
 	if err := os.WriteFile(path, []byte(`{"managementBodyTimeoutSeconds":2,"nodeLabels":{"local":{"zone":"not valid"}}}`), 0600); err != nil {
