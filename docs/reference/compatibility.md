@@ -7,7 +7,7 @@ CellGlen runs Firecracker microVMs on Linux `x86_64` hosts with `/dev/kvm`. Depl
 The repository pins **E2B JavaScript and Python `2.55.0`**. Use Node.js **22+** for JavaScript or TypeScript (`npm install e2b@2.55.0`), or Python 3.11+ for the sync and async examples (`pip install e2b==2.55.0`). Point the SDK's management and data origins at your own deployment and trust its CA.
 
 - [First sandbox quickstart](../getting-started/quickstart.md) and [command examples](../guides/commands-and-files.md).
-- [JavaScript compatibility runner](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/e2b-compat.mjs) and [Python validation suite](https://github.com/cwj2001/cellglen/blob/main/validation/sdk-python/README.md) for runnable coverage. The matrix documents implemented v0.5.0 behavior against pinned E2B `2.55.0`.
+- [JavaScript compatibility runner](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/e2b-compat.mjs) and [Python validation suite](https://github.com/cwj2001/cellglen/blob/main/validation/sdk-python/README.md) for runnable coverage. The matrix uses the CellGlen v0.7.1 release baseline and notes v0.8.0 workload changes against pinned E2B `2.55.0`.
 
 ## JS and Python E2B SDK per-method support matrix
 
@@ -39,7 +39,7 @@ The repository pins **E2B JavaScript and Python `2.55.0`**. Use Node.js **22+** 
 
 | Capability | JavaScript | Python | CellGlen behavior |
 | --- | --- | --- | --- |
-| File I/O | `files.read()`, `files.write()`, `files.writeFiles()` | `files.read()`, `files.write()`, `files.write_files()` | Uses authenticated `envd` file endpoints. In-place writes may leave partial contents if interrupted; do not assume an atomic replacement. |
+| File I/O | `files.read()`, `files.write()`, `files.writeFiles()` | `files.read()`, `files.write()`, `files.write_files()` | With v0.8.0 `envd`, regular files are replaced atomically per file. A multi-file upload is not a transaction. |
 | Metadata and directories | `getInfo()`, `exists()`, `makeDir()`, `list()`, `rename()`, `remove()` | `get_info()`, `exists()`, `make_dir()`, `list()`, `rename()`, `remove()` | Operations run in the guest filesystem. |
 | Directory watch | `files.watchDir()` | `files.watch_dir()` | Use for advisory notifications on local guest paths. Do not rely on it for lossless delivery or for watching the S3 dataset mount. |
 | Signed file URLs | `downloadUrl()`, `uploadUrl()` | `download_url()`, `upload_url()` | Supported on `envd` `/files` (`GET` read, `POST` write) with E2B `v1_` (unpadded standard-base64 SHA-256) and `v2_` (HMAC-SHA256 with required `signature_expiration`) signatures without exposing `envdAccessToken` in the URL. |
@@ -58,7 +58,7 @@ The repository pins **E2B JavaScript and Python `2.55.0`**. Use Node.js **22+** 
 
 | Surface | Boundary |
 | --- | --- |
-| Code Interpreter / REPL SDKs | CellGlen provides the `code-interpreter` scientific-Python template preset (`python:3.12-slim` + `numpy`, `pandas`, `matplotlib`, `pillow`) and standard `exec`/`getHost` primitives; higher-level stateful REPL/session protocols stay outside the core runtime. |
+| Code Interpreter / REPL SDKs | The `code-interpreter` **template preset** includes a persistent Python kernel (`cellglen-codeinterp-kernel`), `numpy`, `pandas`, `matplotlib` and `pillow`. Run it through ordinary guest commands. Installing the preset does not implement the separate E2B Code Interpreter SDK or its `runCode` / `run_code` session protocol. |
 | Native volumes, checkpoints, rewind, RL rollouts & raw TCP | CellGlen extensions documented in the [HTTP API](api.md): writable `virtio-blk` workspace volumes (`/v2/volumes`), same-ID in-place `rewind`, in-guest `FICLONE` `/workspace/checkpoints`, `fork-from-step`, `POST /v2/sandboxes/batch`, deterministic rollouts, create intents, S3 checkpoints, and authenticated `tcpPorts` raw TCP tunnels (`cellglen tcp forward`). HTTP `CONNECT` returns `403`. |
 | Teams, billing, cloud IAM, webhooks, desktop and browser SDKs | Outside the supported surface. |
 

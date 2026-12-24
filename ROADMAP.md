@@ -39,17 +39,24 @@ See the [release notes](CHANGELOG.md#070---2026-12-22), [project status and limi
 - **Trust, credentials, and runtime:** Add explicit dual-CA trust rotation (preserving `joinCASubset` protection on ordinary bundle updates), multi-version keyring rotation for Vault and `dynamicRulesKeyFile`, dynamic S3 and PostgreSQL credentials (IAM/IRSA/STS), automatic background renewal and guest push (`POST /broker/ca`) for 30-day sandbox `EphemeralCA` roots (documenting the in-process CA cache boundary for >30-day resident guest processes), volume lease renewal failure alerting/backoff retry and scheduled `SweepOrphanedObjects()` GC, live reload of governance thresholds (while keeping topology fields in `RESTART`/`DRAIN`), multi-version Firecracker/kernel coexistence for rolling template upgrades, a thin Python SDK, and Firecracker `v1.19.x` upgrade qualification.
 - **Full observability suite:** Add native OTLP/HTTP trace export, `data-gateway` and `vmm-helper` Prometheus metrics, Grafana dashboards and Prometheus alerts in `deploy/observability/`, `vmm-helper` socket readiness probes, `eventSink` HTTP delivery-failure counters, and dedicated metrics scrape capacity isolated from interactive diagnostic slots. Add in-repo two-tier host cgroup v2 per-sandbox telemetry with four hard bounds: off by default; stateless kernel counters; a bounded, non-blocking queue with a drop counter; and a capped local JSONL ring with rotation.
 - **Large-spec template acceleration:** Add an extent-aware, parallel chunked integrity digest in `firecracker.template/3` and a parallel, sparse snapshot capture path. Target roughly **40× faster multi-template cold starts** on large, sparse templates; this is a planning target, not a measured result.
-- **Post-soak performance gate:** After the 24-hour qualification, use sustained burst benchmarks to decide whether concurrency and throughput need a dedicated architecture optimization track.
+- **No-Standby-Pool Cold-Create & Throughput Wave 1:** Reduce cold-create latency and raise sustained create/delete throughput without keeping idle microVMs. Measure cold and burst workloads separately, including tail latency, memory pressure and cleanup.
+- **Workload Lifecycle Correctness & Cross-Feature Contracts:** Recover named steps across agent restarts, plan checkpoint fidelity before restore, and preserve placement, metering and credentials across forks and failover. Align async volume sharing, atomic guest writes, workspace copy budgets, egress isolation and scoped preview access.
 
 CellGlen remains a microVM infrastructure layer. Calling platforms own tenant accounts, scoped tenant API keys, quotas, and billing, using CellGlen's metering and audit events.
+
+## v0.9.0 — Throughput Wave 2 & Fleet Scale
+
+- **Throughput Wave 2:** Prioritize demand faults over proactive UFFD reads, compile egress through a typed intermediate representation, and narrow cgroup cleanup proofs without weakening custody.
+- **Template scale:** Decouple KVM template builders from execution nodes (`T01`) and remove the 32-template hard cap (`T03`).
+- **SharedFS and broker:** Support safe relative symlinks confined to a single export (`V03`). Extend dynamic broker routes to keep-alive, compressed responses, HTTP/2 and WebSockets (`N03`).
+- **Metering:** Add a durable event outbox for replay after delivery failures or restarts (`O02`).
 
 <a id="v10-production-scale"></a>
 
 ## v1.0.0 — Rolling-Upgrade & Production Freeze
 
 - Qualify mixed-version rolling upgrades and publish a formal version support policy.
-- Qualify large fleets (>50 nodes), hot-template pre-distribution, peer chunk caching, and endurance.
-- Consider optional ARM64 execution nodes as needed.
+- Freeze production APIs, persisted formats and operational defaults after large-fleet endurance, failure recovery and rollback qualification.
 
 <a id="v061-next"></a>
 <a id="v061-current-release"></a>
