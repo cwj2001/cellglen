@@ -293,6 +293,11 @@ func ValidatePlacementInfo(info NodeInfo) error {
 	if info.HTTPPortPolicy != nil && (!info.DynamicHTTPPorts || info.HTTPPortPolicy.Validate() != nil) {
 		return errors.New("invalid advertised HTTP port policy")
 	}
+	switch info.TieredDemotionSource {
+	case "", TieredDemotionPersisted, TieredDemotionFile: // Older peers omit the source.
+	default:
+		return errors.New("invalid tiered demotion source")
+	}
 	p := info.Placement
 	if p == nil {
 		return nil
@@ -480,6 +485,7 @@ func (a *Agent) cacheInfoEnvelope() {
 	info.SharedFSExports = a.sharedFSExports
 	info.DynamicHTTPPorts = a.directPeer != nil
 	info.HTTPPortPolicy = a.policy.HTTPPortPolicy
+	info.TieredDemotionSource = a.policy.tieredDemotionSource()
 	if info.portsFitPlacement() && len(a.storageBindings) <= PlacementMaxStorageBindings && len(info.TemplateCatalog) <= PlacementMaxCatalogEntries {
 		ids := make([]string, 0, len(a.storageBindings))
 		for id := range a.storageBindings {

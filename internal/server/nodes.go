@@ -223,18 +223,14 @@ func (s *Server) configureExecution(ctx context.Context) error {
 			cancel()
 			applied = e == nil
 		}
-		*n = executionNode{config: cfg, info: info, service: service, draining: policy.Draining, policyVersion: policy.Version, maxSnapshots: policy.MaxSnapshots, policyPortJSON: view.Policy.HTTPPortPolicy, policyPoolIdentity: view.PoolIdentity, policyNativeHomeIdentity: view.NativeHomeIdentity, slot: -1, capabilityObserved: available, observationGeneration: observationStart.generation}
+		*n = executionNode{config: cfg, info: info, service: service, draining: policy.Draining, policyVersion: policy.Version, maxSnapshots: policy.MaxSnapshots, overrides: policyOverrides(view.Policy), policyPoolIdentity: view.PoolIdentity, policyNativeHomeIdentity: view.NativeHomeIdentity, slot: -1, capabilityObserved: available, observationGeneration: observationStart.generation}
 		if available {
 			n.info.Heartbeat = observedHeartbeat(info.Heartbeat)
 			n.heartbeat = n.info.Heartbeat
 			n.seen = time.Now()
 		}
 		if applied {
-			n.info.PolicyVersion = policy.Version
-			n.info.MaxInstances, n.info.MaxSnapshots = policy.MaxInstances, policy.MaxSnapshots
-			if policy.HTTPPortPolicy != nil {
-				n.info.HTTPPortPolicy = policy.HTTPPortPolicy
-			}
+			n.recordAppliedPolicy(policy)
 		} else {
 			n.info.PolicyVersion = 0
 		}
@@ -416,6 +412,7 @@ func (s *Server) nodeView(n *executionNode) core.Node {
 		state = core.NodeDraining
 	}
 	view := core.Node{NodeConfig: n.config, Incarnation: n.info.Owner.Incarnation, State: state, LastHeartbeat: n.seen, LeaseUntil: n.seen.Add(s.router.lease), LeaseFresh: !n.seen.IsZero() && time.Since(n.seen) < s.router.lease, Accepting: n.heartbeat.Accepting, CPUCapacityMilli: n.heartbeat.CPUCapacityMilli, MemoryPoolBytes: n.heartbeat.MemoryPoolBytes, ActiveInstances: n.heartbeat.ActiveInstances, ReadyTemplates: n.readyTemplateIDs()}
+	view.TieredDemotionSource = n.info.TieredDemotionSource
 	if hw := n.heartbeat.Hardware; hw != nil {
 		view.Hardware = new(*hw)
 	}
@@ -502,7 +499,7 @@ func (s *Server) adminNodePolicy(w http.ResponseWriter, r *http.Request) {
 		if snap.Draining {
 			view.State = core.NodeDraining
 		}
-		view.Policy = store.Policy{Version: snap.version, MaxInstances: snap.target.config.MaxInstances, MaxSnapshots: snap.maxSnapshots, HTTPPortPolicy: snap.registration.httpPortPolicy}
+		view.Policy = store.Policy{Version: snap.version, MaxInstances: snap.target.config.MaxInstances, MaxSnapshots: snap.maxSnapshots, HTTPPortPolicy: snap.registration.httpPortPolicy, TieredDemotion: snap.registration.tieredDemotion}
 	} else {
 		view, err = s.policy.db.ReadNodePolicy(r.Context(), id)
 	}
@@ -531,7 +528,8 @@ func (s *Server) adminNodePolicy(w http.ResponseWriter, r *http.Request) {
 		MaxInstances   int             `json:"maxInstances"`
 		MaxSnapshots   int             `json:"maxSnapshots"`
 		HTTPPortPolicy json.RawMessage `json:"httpPortPolicy,omitempty"`
-	}{view.NodeID, view.Incarnation, view.Policy.Version, view.State, view.Policy.MaxInstances, view.Policy.MaxSnapshots, json.RawMessage(view.Policy.HTTPPortPolicy)})
+		TieredDemotion json.RawMessage `json:"tieredDemotion,omitempty"`
+	}{view.NodeID, view.Incarnation, view.Policy.Version, view.State, view.Policy.MaxInstances, view.Policy.MaxSnapshots, json.RawMessage(view.Policy.HTTPPortPolicy), json.RawMessage(view.Policy.TieredDemotion)})
 }
 func (s *Server) adminNodeState(w http.ResponseWriter, r *http.Request) {
 	if !s.controllerAuthorized(r) {

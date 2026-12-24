@@ -32,6 +32,7 @@ type Policy struct {
 	MaxInstances   int
 	MaxSnapshots   int
 	HTTPPortPolicy string // Canonical JSON; empty means leave the node's policy unchanged.
+	TieredDemotion string // Empty preserves the node override; JSON null explicitly restores file authority.
 }
 
 // NodePolicyView joins desired policy with registered expected custody, not node application.
@@ -272,7 +273,7 @@ func (s *Store) registerNodeTx(ctx context.Context, tx *sql.Tx, p NodeProof) (co
 func (s *Store) ReadNodePolicy(ctx context.Context, id string) (NodePolicyView, error) {
 	var view NodePolicyView
 	var version int64
-	err := s.db.QueryRowContext(ctx, "SELECT n.id,n.incarnation,n.state,p.version,n.max_instances,p.max_snapshots,p.pool_identity,p.native_home_identity,p.http_port_policy FROM cluster_nodes n JOIN node_policy p ON p.node_id=n.id WHERE n.id=$1", id).Scan(&view.NodeID, &view.Incarnation, &view.State, &version, &view.Policy.MaxInstances, &view.Policy.MaxSnapshots, &view.PoolIdentity, &view.NativeHomeIdentity, &view.Policy.HTTPPortPolicy)
+	err := s.db.QueryRowContext(ctx, "SELECT n.id,n.incarnation,n.state,p.version,n.max_instances,p.max_snapshots,p.pool_identity,p.native_home_identity,p.http_port_policy,p.tiered_demotion FROM cluster_nodes n JOIN node_policy p ON p.node_id=n.id WHERE n.id=$1", id).Scan(&view.NodeID, &view.Incarnation, &view.State, &version, &view.Policy.MaxInstances, &view.Policy.MaxSnapshots, &view.PoolIdentity, &view.NativeHomeIdentity, &view.Policy.HTTPPortPolicy, &view.Policy.TieredDemotion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return view, ErrNotFound
 	}
@@ -288,7 +289,7 @@ func (s *Store) ReadNodePolicy(ctx context.Context, id string) (NodePolicyView, 
 }
 func (s *Store) NodePolicy(ctx context.Context, id string) (Policy, error) {
 	var p Policy
-	err := s.db.QueryRowContext(ctx, "SELECT p.version,n.state='draining',n.max_instances,p.max_snapshots,p.http_port_policy FROM node_policy p JOIN cluster_nodes n ON n.id=p.node_id WHERE n.id=$1", id).Scan(&p.Version, &p.Draining, &p.MaxInstances, &p.MaxSnapshots, &p.HTTPPortPolicy)
+	err := s.db.QueryRowContext(ctx, "SELECT p.version,n.state='draining',n.max_instances,p.max_snapshots,p.http_port_policy,p.tiered_demotion FROM node_policy p JOIN cluster_nodes n ON n.id=p.node_id WHERE n.id=$1", id).Scan(&p.Version, &p.Draining, &p.MaxInstances, &p.MaxSnapshots, &p.HTTPPortPolicy, &p.TieredDemotion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, ErrNotFound
 	}

@@ -380,7 +380,7 @@ func renderNodeListTable(out io.Writer, data any) (bool, error) {
 	})
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tADDRESS\tSTATE\tHEALTH\tINSTANCES\tTEMPLATES\tINCARNATION")
+	fmt.Fprintln(tw, "ID\tADDRESS\tSTATE\tHEALTH\tINSTANCES\tTEMPLATES\tDEMOTION SOURCE\tINCARNATION")
 	for _, row := range rows {
 		id := orDash(mapStr(row, "id"))
 		addr := mapStr(row, "address")
@@ -422,7 +422,7 @@ func renderNodeListTable(out io.Writer, data any) (bool, error) {
 			templates = tpl
 		}
 		inc := orDash(mapStr(row, "incarnation"))
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, addr, state, health, instances, templates, inc)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, addr, state, health, instances, templates, orDash(mapStr(row, "tieredDemotionSource")), inc)
 	}
 	_ = tw.Flush()
 	_, err := io.WriteString(out, b.String())

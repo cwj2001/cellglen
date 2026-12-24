@@ -265,6 +265,9 @@ func TestOpenLocalLifecyclePolicyAndRestart(t *testing.T) {
 ALTER TABLE node_policy DROP COLUMN http_port_policy;
 ALTER TABLE node_policy_actions DROP COLUMN request_http_port_policy;
 ALTER TABLE node_policy_actions DROP COLUMN policy_http_port_policy;
+ALTER TABLE node_policy DROP COLUMN tiered_demotion;
+ALTER TABLE node_policy_actions DROP COLUMN request_tiered_demotion;
+ALTER TABLE node_policy_actions DROP COLUMN policy_tiered_demotion;
 UPDATE schema_version SET version=1`); err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +293,7 @@ UPDATE schema_version SET version=1`); err != nil {
 	}
 	defer reopened.Close()
 	var version int
-	if err := reopened.db.QueryRowContext(ctx, "SELECT version FROM schema_version WHERE singleton=1").Scan(&version); err != nil || version != 3 {
+	if err := reopened.db.QueryRowContext(ctx, "SELECT version FROM schema_version WHERE singleton=1").Scan(&version); err != nil || version != 4 {
 		t.Fatalf("SQLite schema upgrade: version=%d, err=%v", version, err)
 	}
 	got, err := reopened.NodePolicy(ctx, "local")

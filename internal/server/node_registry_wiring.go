@@ -161,7 +161,7 @@ func (s *Server) applyNodeDirectory(ctx context.Context, snapshot NodeDirectoryS
 		n := &executionNode{config: cfg, service: client, registered: true, info: nodeagent.NodeInfo{
 			Owner: owner, RouteTag: core.ExecutionRouteTag(row.NodeID, row.Incarnation, s.cfg.ClusterID),
 		}}
-		n.draining, n.policyVersion, n.policyPortJSON = row.draining, row.policyVersion, row.httpPortPolicy
+		n.draining, n.policyVersion, n.overrides = row.draining, row.policyVersion, nodePolicyOverrides{row.httpPortPolicy, row.tieredDemotion}
 		if snapshot.FencedIncarnations[row.NodeID] == row.Incarnation {
 			n.registryFencedAt = row.UpdatedAt
 		}
@@ -177,8 +177,9 @@ func (s *Server) applyNodeDirectory(ctx context.Context, snapshot NodeDirectoryS
 // Caller holds d.mu. Info may have observed the new revision before the
 // directory poll, but only an exact ApplyPolicy ACK proves the desired state.
 func (d *executionRouter) projectRegistryPolicy(n *executionNode, row RegisteredNode) {
-	if row.policyVersion != 0 && (row.policyVersion > n.policyVersion || row.policyVersion == n.policyVersion && (row.draining != n.draining || row.httpPortPolicy != n.policyPortJSON)) {
-		n.draining, n.policyVersion, n.info.PolicyVersion, n.policyPortJSON = row.draining, row.policyVersion, 0, row.httpPortPolicy
+	overrides := nodePolicyOverrides{row.httpPortPolicy, row.tieredDemotion}
+	if row.policyVersion != 0 && (row.policyVersion > n.policyVersion || row.policyVersion == n.policyVersion && (row.draining != n.draining || overrides != n.overrides)) {
+		n.draining, n.policyVersion, n.info.PolicyVersion, n.overrides = row.draining, row.policyVersion, 0, overrides
 		n.placement.info = nil
 		d.updateEligible(n)
 	}

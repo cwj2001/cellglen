@@ -15,7 +15,9 @@ import (
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -28,7 +30,7 @@ func (a *Agent) loadAuthority(ctx context.Context) error {
 	var b []byte
 	err := a.journal.db.QueryRow("SELECT value FROM authority WHERE key='policy'").Scan(&b)
 	if err == nil {
-		if json.Unmarshal(b, &a.policy) != nil {
+		if json.Unmarshal(b, &a.policy) != nil || a.policy.ClearTieredDemotion {
 			return errors.New("invalid node policy")
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -40,12 +42,13 @@ func (a *Agent) loadAuthority(ctx context.Context) error {
 	if err := a.settlePortCustody(); err != nil {
 		return err
 	}
-	if a.policy.TieredDemotion == nil {
-		a.policy.TieredDemotion = a.cfg.TieredDemotion
-	}
-	demoter, err := a.newDemoter(a.policy.TieredDemotion)
+	demoter, err := a.newDemoter(a.effectiveTieredDemotion(a.policy))
 	if err != nil {
 		return err
+	}
+	if override := a.policy.TieredDemotion; override != nil && !reflect.DeepEqual(override, a.cfg.TieredDemotion) {
+		slog.WarnContext(ctx, "persisted SQLite node policy shadows node-agent.json tieredDemotion; set tieredDemotion to null in the node policy to restore file settings",
+			"nodeID", a.cfg.ID, "policyVersion", a.policy.Version, "tieredDemotionSource", TieredDemotionPersisted)
 	}
 	a.demoter.Store(demoter)
 	if err = a.validatePrivateVersionFormats(ctx); err != nil {

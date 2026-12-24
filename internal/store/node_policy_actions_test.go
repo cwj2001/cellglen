@@ -130,6 +130,7 @@ func TestNodePolicyActionConflictingReuseHasNoEffects(t *testing.T) {
 		func(r *NodePolicyActionRequest) { r.State = core.NodeReady },
 		func(r *NodePolicyActionRequest) { r.MaxInstances++ },
 		func(r *NodePolicyActionRequest) { r.MaxSnapshots++ },
+		func(r *NodePolicyActionRequest) { r.TieredDemotion = "null" },
 	}
 	for i, mutate := range mutations {
 		conflict := request
@@ -253,6 +254,7 @@ func TestNodePolicyActionAppliedEvidenceIsExactMonotonicAndHistorical(t *testing
 		func(a *NodePolicyAction) { a.Request.State = core.NodeReady },
 		func(a *NodePolicyAction) { a.Request.MaxInstances++ },
 		func(a *NodePolicyAction) { a.Request.MaxSnapshots++ },
+		func(a *NodePolicyAction) { a.Request.TieredDemotion = "{}" },
 		func(a *NodePolicyAction) { a.Owner.NodeID = "foreign" },
 		func(a *NodePolicyAction) { a.Owner.Incarnation = "foreign" },
 		func(a *NodePolicyAction) { a.Owner.Generation++ },
@@ -264,6 +266,7 @@ func TestNodePolicyActionAppliedEvidenceIsExactMonotonicAndHistorical(t *testing
 		func(a *NodePolicyAction) { a.Policy.Draining = false },
 		func(a *NodePolicyAction) { a.Policy.MaxInstances++ },
 		func(a *NodePolicyAction) { a.Policy.MaxSnapshots++ },
+		func(a *NodePolicyAction) { a.Policy.TieredDemotion = "null" },
 	}
 	for i, mutate := range mutations {
 		bad := original
@@ -313,7 +316,7 @@ func TestNodePolicyActionAppliedEvidenceIsExactMonotonicAndHistorical(t *testing
 }
 
 func TestNodePolicyActionCurrentComparesCompletePolicyAndCustody(t *testing.T) {
-	for _, change := range []string{"instances", "snapshots", "owner", "pool", "home", "draining"} {
+	for _, change := range []string{"instances", "snapshots", "owner", "pool", "home", "draining", "demotion"} {
 		t.Run(change, func(t *testing.T) {
 			s, _, n, request := policyActionFixture(t)
 			ctx := context.Background()
@@ -336,6 +339,8 @@ func TestNodePolicyActionCurrentComparesCompletePolicyAndCustody(t *testing.T) {
 				query = "UPDATE node_policy SET native_home_identity='different' WHERE node_id=$1"
 			case "draining":
 				query = "UPDATE cluster_nodes SET state='ready' WHERE id=$1"
+			case "demotion":
+				query = "UPDATE node_policy SET tiered_demotion='{}' WHERE node_id=$1"
 			}
 			if _, err := s.db.ExecContext(ctx, query, n.ID); err != nil {
 				t.Fatal(err)

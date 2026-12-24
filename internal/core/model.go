@@ -187,11 +187,12 @@ type Node struct {
 	LastHeartbeat time.Time `json:"lastHeartbeat"`
 	LeaseUntil    time.Time `json:"leaseUntil"`
 	// LeaseFresh reflects controller-evaluated heartbeat lease freshness.
-	LeaseFresh       bool                     `json:"leaseFresh"`
-	Accepting        bool                     `json:"accepting"`
-	CPUCapacityMilli int64                    `json:"cpuCapacityMilli"`
-	MemoryPoolBytes  uint64                   `json:"memoryPoolBytes"`
-	ActiveInstances  int                      `json:"activeInstances"`
-	ReadyTemplates   []string                 `json:"readyTemplates,omitempty"`
-	Hardware         *NodeHardwareFingerprint `json:"hardware,omitempty"`
+	LeaseFresh           bool                     `json:"leaseFresh"`
+	TieredDemotionSource string                   `json:"tieredDemotionSource,omitempty"`
+	Accepting            bool                     `json:"accepting"`
+	CPUCapacityMilli     int64                    `json:"cpuCapacityMilli"`
+	MemoryPoolBytes      uint64                   `json:"memoryPoolBytes"`
+	ActiveInstances      int                      `json:"activeInstances"`
+	ReadyTemplates       []string                 `json:"readyTemplates,omitempty"`
+	Hardware             *NodeHardwareFingerprint `json:"hardware,omitempty"`
 }

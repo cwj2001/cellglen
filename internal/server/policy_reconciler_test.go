@@ -46,6 +46,40 @@ func policyReconcilerPeer(t *testing.T, original *controllerHTTPFixture, lease i
 	return &peer
 }
 
+func TestTieredDemotionReconcilesMissedDelivery(t *testing.T) {
+	var unavailable atomic.Bool
+	f := newControllerHTTPFixtureConfigured(t, func(_ int, next http.Handler) http.Handler {
+		return interceptObserverOperation(next, "policy", func(w http.ResponseWriter, r *http.Request) {
+			if unavailable.Load() {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}, 1, 1, func(c *Config) { c.NodeLeaseSeconds = 300 })
+	peer := policyReconcilerPeer(t, f, 300)
+	client := observerNodeClient(t, f)
+	for _, tc := range []struct{ body, before, after string }{
+		{`{"tieredDemotion":{"tier1MaxIdleDuration":"2m"}}`, "config_file", "persisted_policy"},
+		{`{"tieredDemotion":null}`, "persisted_policy", "config_file"},
+	} {
+		unavailable.Store(true)
+		f.request(f.admin, "POST", "/internal/nodes/node-a/policy", tc.body, nil, http.StatusServiceUnavailable)
+		info, err := client.Info(t.Context())
+		if err != nil || info.TieredDemotionSource != tc.before {
+			t.Fatalf("failed delivery changed the observed source: %q, %v", info.TieredDemotionSource, err)
+		}
+		unavailable.Store(false)
+		if err := peer.app.reconcilePoliciesOnce(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		info, err = client.Info(t.Context())
+		if err != nil || info.TieredDemotionSource != tc.after || observerAdminNode(t, peer).TieredDemotionSource != tc.after {
+			t.Fatalf("peer failed to redeliver %s: %q, %v", tc.body, info.TieredDemotionSource, err)
+		}
+	}
+}
+
 func policyReconcilerSQL(t *testing.T, f *controllerHTTPFixture) *pgx.Conn {
 	t.Helper()
 	dsn, err := os.ReadFile(f.app.cfg.PostgresDSNFile)

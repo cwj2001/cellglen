@@ -32,7 +32,7 @@ func migrate(ctx context.Context, db *sql.DB, schema string) error {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return databaseError(err)
 	}
-	if err == nil && ((version < 2 || version > 6) || identity == "") {
+	if err == nil && ((version < 2 || version > 7) || identity == "") {
 		return errors.New("unsupported or incomplete PostgreSQL store schema version")
 	}
 	if errors.Is(err, sql.ErrNoRows) {
@@ -110,10 +110,18 @@ UPDATE schema_version SET version=6 WHERE singleton=1;`); err != nil {
 			return databaseError(err)
 		}
 	}
+	if version < 7 {
+		if _, err = tx.ExecContext(ctx, `ALTER TABLE node_policy ADD COLUMN IF NOT EXISTS tiered_demotion TEXT NOT NULL DEFAULT '';
+ALTER TABLE node_policy_actions ADD COLUMN IF NOT EXISTS request_tiered_demotion TEXT NOT NULL DEFAULT '';
+ALTER TABLE node_policy_actions ADD COLUMN IF NOT EXISTS policy_tiered_demotion TEXT NOT NULL DEFAULT '';
+UPDATE schema_version SET version=7 WHERE singleton=1;`); err != nil {
+			return databaseError(err)
+		}
+	}
 	for _, query := range []string{
 		"SELECT " + policyNodeColumns + " FROM cluster_nodes LIMIT 0",
 		"SELECT key,value FROM cluster_policy_metadata LIMIT 0",
-		"SELECT node_id,version,pool_identity,native_home_identity,max_snapshots,http_port_policy FROM node_policy LIMIT 0",
+		"SELECT node_id,version,pool_identity,native_home_identity,max_snapshots,http_port_policy,tiered_demotion FROM node_policy LIMIT 0",
 		"SELECT " + policyActionColumns + " FROM node_policy_actions a LIMIT 0",
 		"SELECT " + publicationColumns + " FROM configuration_publications LIMIT 0",
 		"SELECT " + managedTemplateColumns + " FROM managed_templates LIMIT 0",
