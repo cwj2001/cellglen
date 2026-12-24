@@ -192,7 +192,7 @@ func runServiceWithEnv(ctx context.Context, args []string, mode string, out, dia
 		r := envelope{SchemaVersion: 1, Command: cmd, Status: "succeeded", Data: data}
 		if code != "" {
 			r.Status = "failed"
-			r.Error = &safeError{code}
+			r.Error = &safeError{Code: code}
 		}
 		var e error
 		switch mode {

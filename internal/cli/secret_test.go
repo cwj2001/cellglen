@@ -94,3 +94,20 @@ func TestSecretAndSandboxNetworkCLI(t *testing.T) {
 		t.Fatalf("sandbox network set --clear expected empty body, got code=%d body=%+v diag=%s", code, lastBody, diag)
 	}
 }
+
+func TestSecretCLIRefusalDoesNotEchoSubmittedValue(t *testing.T) {
+	const secret = "write-only-fixture"
+	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"code":400,"message":"could not save `+secret+`"}`)
+	})
+	for _, mode := range []string{"json", "table"} {
+		var out, diag bytes.Buffer
+		exit := Run(t.Context(), []string{"--config", h.config, "-o", mode, "secret", "create", "name", "--value-stdin"}, strings.NewReader(secret), &out, &diag)
+		if rendered := out.String() + diag.String(); exit != 5 || strings.Contains(rendered, secret) ||
+			!strings.Contains(rendered, "remote_refusal") || !strings.Contains(rendered, "400") {
+			t.Errorf("%s lost refusal details or exposed write-only value: exit=%d", mode, exit)
+		}
+	}
+}

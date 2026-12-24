@@ -21,6 +21,33 @@ func writeDiagError(diag io.Writer, code, hint string) error {
 	return err
 }
 
+func (e *safeError) diagnostic(hint string) string {
+	detail := e.Message
+	if e.ServerCode != nil {
+		code := fmt.Sprint(e.ServerCode)
+		if detail == "" {
+			detail = code
+		} else {
+			detail = code + ": " + detail
+		}
+	}
+	if detail == "" {
+		return hint
+	}
+	if hint != "" {
+		return detail + "; " + hint
+	}
+	return detail
+}
+
+func renderProfileResult(out, diag io.Writer, mode, command string, data any, status int, failure *safeError, hint string, exit int) int {
+	r := envelope{SchemaVersion: 1, Command: command, Status: "succeeded", HTTPStatus: status, Data: data}
+	if failure != nil {
+		r.Status, r.Data, r.Error = "failed", nil, failure
+	}
+	return renderEnvelopeHint(out, diag, mode, r, hint, exit)
+}
+
 func renderEnvelope(out, diag io.Writer, mode string, r envelope, exit int) int {
 	return renderEnvelopeHint(out, diag, mode, r, "", exit)
 }
@@ -45,7 +72,7 @@ func renderEnvelopeHint(out, diag io.Writer, mode string, r envelope, hint strin
 			_, e = fmt.Fprintln(out, "Receipt:", r.Receipt)
 		}
 		if e == nil && r.Error != nil {
-			e = writeDiagError(diag, r.Error.Code, hint)
+			e = writeDiagError(diag, r.Error.Code, r.Error.diagnostic(hint))
 		}
 	}
 	if e != nil {

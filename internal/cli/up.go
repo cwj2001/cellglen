@@ -414,7 +414,7 @@ func runUpWithEnv(ctx context.Context, args []string, mode string, out, diag io.
 		r := envelope{SchemaVersion: 1, Command: "up", Status: "succeeded", Data: data}
 		if code != "" {
 			r.Status = "failed"
-			r.Error = &safeError{code}
+			r.Error = &safeError{Code: code}
 		}
 		var e error
 		switch mode {

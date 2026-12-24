@@ -294,15 +294,15 @@ func runNodeStateAction(ctx context.Context, opts nodeStateOptions, p profile, d
 		b, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 		resp.Body.Close()
 		if resp.StatusCode == 401 || resp.StatusCode == 403 {
-			r := envelope{SchemaVersion: 1, Command: opts.command, Status: "failed", HTTPStatus: resp.StatusCode, Error: &safeError{"authorization_denied"}}
+			r := envelope{SchemaVersion: 1, Command: opts.command, Status: "failed", HTTPStatus: resp.StatusCode, Error: &safeError{Code: "authorization_denied"}}
 			return r, "", 3
 		}
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			r := envelope{SchemaVersion: 1, Command: opts.command, Status: "failed", HTTPStatus: resp.StatusCode, Error: &safeError{"redirect_refused"}}
+			r := envelope{SchemaVersion: 1, Command: opts.command, Status: "failed", HTTPStatus: resp.StatusCode, Error: &safeError{Code: "redirect_refused"}}
 			return r, "", 5
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			r := envelope{SchemaVersion: 1, Command: opts.command, Status: "failed", HTTPStatus: resp.StatusCode, Error: &safeError{"remote_refusal"}}
+			r := envelope{SchemaVersion: 1, Command: opts.command, Status: "failed", HTTPStatus: resp.StatusCode, Error: &safeError{Code: "remote_refusal"}}
 			return r, "", refusal(resp.StatusCode)
 		}
 		if readErr != nil || len(b) > maxResponse {
@@ -387,7 +387,7 @@ func runNodeStateAction(ctx context.Context, opts nodeStateOptions, p profile, d
 
 	unknown := func(code string) (envelope, string, int) {
 		result.Status = "unknown"
-		result.Error = &safeError{code}
+		result.Error = &safeError{Code: code}
 		result.Data = map[string]any{
 			"actionId": actionID,
 			"nodeId":   opts.nodeID,
@@ -399,7 +399,7 @@ func runNodeStateAction(ctx context.Context, opts nodeStateOptions, p profile, d
 
 	if ctx.Err() != nil {
 		result.Status = "failed"
-		result.Error = &safeError{"interrupted_before_dispatch"}
+		result.Error = &safeError{Code: "interrupted_before_dispatch"}
 		_ = record(receipt, result)
 		return result, "", 130
 	}
@@ -421,13 +421,13 @@ func runNodeStateAction(ctx context.Context, opts nodeStateOptions, p profile, d
 
 	if resp.StatusCode == 401 || resp.StatusCode == 403 {
 		result.Status = "failed"
-		result.Error = &safeError{"authorization_denied"}
+		result.Error = &safeError{Code: "authorization_denied"}
 		_ = record(receipt, result)
 		return result, "", 3
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		result.Status = "failed"
-		result.Error = &safeError{"redirect_refused"}
+		result.Error = &safeError{Code: "redirect_refused"}
 		_ = record(receipt, result)
 		return result, "", 5
 	}
@@ -443,7 +443,7 @@ func runNodeStateAction(ctx context.Context, opts nodeStateOptions, p profile, d
 			return unknown("invalid_protocol_response")
 		}
 		result.Status = "failed"
-		result.Error = &safeError{"remote_refusal"}
+		result.Error = &safeError{Code: "remote_refusal"}
 		_ = record(receipt, result)
 		return result, "", refusal(resp.StatusCode)
 	}
@@ -465,7 +465,7 @@ func runNodeStateAction(ctx context.Context, opts nodeStateOptions, p profile, d
 	}
 	result.Data = outData
 	if record(receipt, result) != nil {
-		result.Error = &safeError{"local_evidence_failed"}
+		result.Error = &safeError{Code: "local_evidence_failed"}
 		return result, "", 1
 	}
 	if opts.wait {
@@ -493,7 +493,7 @@ func waitNodeDrained(ctx context.Context, client *http.Client, origin string, op
 		if err != nil {
 			pollCancel()
 			result.Status = "failed"
-			result.Error = &safeError{"invalid_request"}
+			result.Error = &safeError{Code: "invalid_request"}
 			return result, "", 2
 		}
 		resp, err := client.Do(req)
@@ -505,7 +505,7 @@ func waitNodeDrained(ctx context.Context, client *http.Client, origin string, op
 				outData["drained"] = false
 				result.Status = "failed"
 				result.HTTPStatus = resp.StatusCode
-				result.Error = &safeError{"authorization_denied"}
+				result.Error = &safeError{Code: "authorization_denied"}
 				return result, "", 3
 			}
 			if readErr == nil && resp.StatusCode == http.StatusOK && len(b) <= maxResponse {
@@ -531,19 +531,19 @@ func waitNodeDrained(ctx context.Context, client *http.Client, origin string, op
 							outData["drained"] = false
 							outData["observedIncarnation"] = n.Incarnation
 							result.Status = "failed"
-							result.Error = &safeError{"drain_superseded"}
+							result.Error = &safeError{Code: "drain_superseded"}
 							return result, fmt.Sprintf("node %s incarnation changed (%s -> %s) while waiting for drain", opts.nodeID, incarnation, n.Incarnation), 5
 						}
 						if n.State != "" && n.State != "draining" {
 							outData["drained"] = false
 							result.Status = "failed"
-							result.Error = &safeError{"drain_superseded"}
+							result.Error = &safeError{Code: "drain_superseded"}
 							return result, fmt.Sprintf("node %s is no longer draining (current state: %s)", opts.nodeID, n.State), 5
 						}
 						if !fresh {
 							outData["drained"] = false
 							result.Status = "failed"
-							result.Error = &safeError{"node_offline_while_draining"}
+							result.Error = &safeError{Code: "node_offline_while_draining"}
 							return result, fmt.Sprintf("node %s is offline (lease expired); if permanently down, evict with 'cellglen cluster node-remove --cluster-dir <dir> --node-id %s --publish --force-offline'", opts.nodeID, opts.nodeID), 8
 						}
 						if n.State == "draining" && n.ActiveInstances == 0 {
@@ -556,7 +556,7 @@ func waitNodeDrained(ctx context.Context, client *http.Client, origin string, op
 					if !found {
 						outData["drained"] = false
 						result.Status = "failed"
-						result.Error = &safeError{"node_not_found_while_draining"}
+						result.Error = &safeError{Code: "node_not_found_while_draining"}
 						return result, fmt.Sprintf("node %s is no longer registered in /internal/nodes", opts.nodeID), 4
 					}
 				}
@@ -567,14 +567,14 @@ func waitNodeDrained(ctx context.Context, client *http.Client, origin string, op
 		if ctx.Err() != nil {
 			outData["drained"] = false
 			result.Status = "failed"
-			result.Error = &safeError{"interrupted"}
+			result.Error = &safeError{Code: "interrupted"}
 			return result, "", 130
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			outData["drained"] = false
 			result.Status = "failed"
-			result.Error = &safeError{"drain_wait_timeout"}
+			result.Error = &safeError{Code: "drain_wait_timeout"}
 			hint := fmt.Sprintf("node %s is draining but did not reach 0 active sandboxes within %s; inspect with 'cellglen node sandboxes %s'", opts.nodeID, opts.waitTimeout, opts.nodeID)
 			if lastActive >= 0 {
 				hint = fmt.Sprintf("node %s is draining with %d active sandboxes remaining after %s; inspect with 'cellglen node sandboxes %s'", opts.nodeID, lastActive, opts.waitTimeout, opts.nodeID)
@@ -591,7 +591,7 @@ func waitNodeDrained(ctx context.Context, client *http.Client, origin string, op
 			timer.Stop()
 			outData["drained"] = false
 			result.Status = "failed"
-			result.Error = &safeError{"interrupted"}
+			result.Error = &safeError{Code: "interrupted"}
 			return result, "", 130
 		case <-timer.C:
 		}

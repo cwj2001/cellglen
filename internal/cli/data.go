@@ -305,7 +305,7 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 	acknowledgedInputBytes := 0
 	unknown := func(code string) int {
 		result.Status = "unknown"
-		result.Error = &safeError{code}
+		result.Error = &safeError{Code: code}
 		result.Data = map[string]any{"sandboxID": d.sid, "pid": d.pid, "guidance": "Inspect or attach the original process; never restart or retransmit after uncertainty."}
 		if acknowledgedInputBytes > 0 {
 			result.Data.(map[string]any)["acknowledgedInputBytes"] = acknowledgedInputBytes
@@ -322,10 +322,10 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 				acknowledgedInputBytes = failure.acknowledged
 				if failure.definite && failure.acknowledged == 0 {
 					result.Status = "failed"
-					result.Error = &safeError{"stdin_refused"}
+					result.Error = &safeError{Code: "stdin_refused"}
 					result.Data = map[string]any{"sandboxID": d.sid, "pid": d.pid, "acknowledgedInputBytes": 0}
 					if receipt != nil && record(receipt, result) != nil {
-						result.Error = &safeError{"local_evidence_failed"}
+						result.Error = &safeError{Code: "local_evidence_failed"}
 						return finish(result, 1)
 					}
 					return finish(result, refusal(failure.status))
@@ -334,7 +334,7 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 			return unknown("stdin_outcome_unknown")
 		}
 		if receipt != nil && record(receipt, result) != nil {
-			result.Error = &safeError{"local_evidence_failed"}
+			result.Error = &safeError{Code: "local_evidence_failed"}
 			return finish(result, 1)
 		}
 		return finish(result, 0)
@@ -351,7 +351,7 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 			return unknown("data_outcome_unknown")
 		}
 		result.Status = "failed"
-		result.Error = &safeError{"data_unavailable"}
+		result.Error = &safeError{Code: "data_unavailable"}
 		return finish(result, 8)
 	}
 	defer resp.Body.Close()
@@ -361,9 +361,9 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 			return unknown("data_outcome_unknown")
 		}
 		result.Status = "failed"
-		result.Error = &safeError{"data_refused"}
+		result.Error = &safeError{Code: "data_refused"}
 		if receipt != nil && record(receipt, result) != nil {
-			result.Error = &safeError{"local_evidence_failed"}
+			result.Error = &safeError{Code: "local_evidence_failed"}
 			return finish(result, 1)
 		}
 		return finish(result, refusal(resp.StatusCode))
@@ -385,13 +385,13 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 		n, e := io.Copy(io.MultiWriter(output, sum), io.LimitReader(resp.Body, 64<<20+1))
 		if e != nil || n > 64<<20 {
 			result.Status = "failed"
-			result.Error = &safeError{"download_incomplete"}
+			result.Error = &safeError{Code: "download_incomplete"}
 			result.Data = map[string]any{"partialOutput": d.out}
 			return finish(result, 8)
 		}
 		if output.Sync() != nil {
 			result.Status = "failed"
-			result.Error = &safeError{"local_output_failed"}
+			result.Error = &safeError{Code: "local_output_failed"}
 			result.Data = map[string]any{"partialOutput": d.out}
 			return finish(result, 1)
 		}
@@ -404,7 +404,7 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 			return unknown("data_response_lost")
 		}
 		result.Status = "failed"
-		result.Error = &safeError{"invalid_response"}
+		result.Error = &safeError{Code: "invalid_response"}
 		return finish(result, 8)
 	}
 	if len(b) > 0 {
@@ -414,13 +414,13 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 				return unknown("invalid_data_response")
 			}
 			result.Status = "failed"
-			result.Error = &safeError{"invalid_response"}
+			result.Error = &safeError{Code: "invalid_response"}
 			return finish(result, 8)
 		}
 		result.Data = data
 	}
 	if receipt != nil && record(receipt, result) != nil {
-		result.Error = &safeError{"local_evidence_failed"}
+		result.Error = &safeError{Code: "local_evidence_failed"}
 		return finish(result, 1)
 	}
 	return finish(result, 0)
@@ -535,17 +535,17 @@ func processStream(ctx context.Context, c *http.Client, p profile, h handle, d d
 			}
 			if processFailed && exitCode == 0 {
 				result.Status = "failed"
-				result.Error = &safeError{"guest_process_error"}
+				result.Error = &safeError{Code: "guest_process_error"}
 				exit = 5
 			}
 			if code != "" {
 				result.Status = "failed"
-				result.StreamError = &safeError{code}
-				result.Error = &safeError{code}
+				result.StreamError = &safeError{Code: code}
+				result.Error = &safeError{Code: code}
 				exit = 8
 			}
 			if evidenceFailed {
-				result.Error = &safeError{"local_evidence_failed"}
+				result.Error = &safeError{Code: "local_evidence_failed"}
 				exit = 1
 			}
 		} else {
@@ -553,13 +553,13 @@ func processStream(ctx context.Context, c *http.Client, p profile, h handle, d d
 				code = "process_completion_unknown"
 			}
 			result.Status = "unknown"
-			result.Error = &safeError{code}
+			result.Error = &safeError{Code: code}
 			result.Data.(map[string]any)["guidance"] = "Attach or inspect the original process; never restart it to resolve uncertainty."
 			exit = 6
 		}
 		if receipt != nil {
 			if record(receipt, result) != nil && ended {
-				result.Error = &safeError{"local_evidence_failed"}
+				result.Error = &safeError{Code: "local_evidence_failed"}
 				exit = 1
 			}
 		}
@@ -576,10 +576,10 @@ func processStream(ctx context.Context, c *http.Client, p profile, h handle, d d
 	}
 	finishDefinite := func(code string, exit int) int {
 		result.Status = "failed"
-		result.Error = &safeError{code}
+		result.Error = &safeError{Code: code}
 		result.Data = map[string]any{"sandboxID": d.sid, "pid": d.pid}
 		if receipt != nil && record(receipt, result) != nil {
-			result.Error = &safeError{"local_evidence_failed"}
+			result.Error = &safeError{Code: "local_evidence_failed"}
 			exit = 1
 		}
 		if mode == "raw" {

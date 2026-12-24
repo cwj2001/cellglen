@@ -131,23 +131,28 @@ func readBatch(file string, input io.Reader) ([]byte, error) {
 func updateRolloutHandles(p profile, command string, data any) error {
 	page, _ := data.(map[string]any)
 	key := "results"
-	if command == "sandbox fork-step" {
+	fork := command == "sandbox fork-step"
+	if fork {
 		key = "branches"
 	}
 	rows, ok := page[key].([]any)
 	if !ok {
 		return errInput
 	}
+	var invalid bool
 	var firstErr error
+	source, _ := page["sourceSandboxID"].(string)
 	for _, item := range rows {
 		row, ok := item.(map[string]any)
 		if !ok {
-			return errInput
+			invalid = true
+			continue
 		}
 		sid, _ := row["sandboxID"].(string)
-		token, _ := row["accessToken"].(string)
+		rawToken, hasToken := row["accessToken"]
+		token, tokenIsString := rawToken.(string)
 		delete(row, "accessToken")
-		if command == "sandbox batch" {
+		if !fork {
 			status, _ := mapInt(row, "status")
 			if row["op"] == "delete" && status == 204 {
 				removeCachedHandle(sid)
@@ -156,16 +161,71 @@ func updateRolloutHandles(p profile, command string, data any) error {
 				continue
 			}
 		}
-		if token != "" && row["rolledBack"] != true {
-			if !identifier(sid) {
-				return errInput
+		if value, exists := row["rolledBack"]; exists {
+			rolledBack, ok := value.(bool)
+			if !ok {
+				invalid = true
+				continue
 			}
-			if _, err := saveCachedHandle(p, sid, token); err != nil && firstErr == nil {
-				firstErr = hintErr("could not cache handle for " + sid + "; use 'cellglen sandbox connect " + sid + "'")
+			if rolledBack {
+				continue
 			}
 		}
+		if !hasToken || tokenIsString && token == "" {
+			continue
+		}
+		if !identifier(sid) || (fork && (!nodeagent.ValidRewindSandboxID(sid) || sid == source)) || !validHandleToken(token) {
+			invalid = true
+			continue
+		}
+		if _, err := saveCachedHandle(p, sid, token); err != nil && firstErr == nil {
+			firstErr = hintErr("could not cache handle for " + sid + "; use 'cellglen sandbox connect " + sid + "'")
+		}
+	}
+	if firstErr == nil && invalid {
+		return errInput
 	}
 	return firstErr
+}
+
+func forkRollbackReport(data any, source, step string) map[string]any {
+	page, _ := data.(map[string]any)
+	responseSource, _ := page["sourceSandboxID"].(string)
+	responseStep, _ := page["step"].(string)
+	created, hasCreated := mapInt(page, "created")
+	failed, hasFailed := mapInt(page, "failed")
+	rows, _ := page["branches"].([]any)
+	if responseSource != source || (responseStep != "" && responseStep != step) ||
+		!hasCreated || !hasFailed || created < 1 || created > int64(len(rows)) || failed < 0 || failed > int64(len(rows))-created ||
+		len(rows) > nodeagent.MaxForkCount {
+		return nil
+	}
+	// Project only public fields from a failed response. The caller still
+	// needs the original rows to cache every surviving capability.
+	publicRows := make([]any, 0, len(rows))
+	for _, item := range rows {
+		row, _ := item.(map[string]any)
+		branch, ok := mapInt(row, "branch")
+		if !ok || branch < 0 || branch >= int64(len(rows)) {
+			continue
+		}
+		rolledBack, _ := row["rolledBack"].(bool)
+		result := map[string]any{"branch": branch, "rolledBack": rolledBack}
+		if sid, _ := row["sandboxID"].(string); !rolledBack && sid != source && nodeagent.ValidRewindSandboxID(sid) &&
+			!remoteCredentialText.MatchString(sid) && !containsResponseCredential(data, sid) {
+			result["sandboxID"] = sid
+		}
+		if reason, _ := row["error"].(string); reason != "" {
+			switch reason {
+			case "rollback_failed", "spawn_failed", "cancelled", "rewind_volumes_attached", "identity_mismatch":
+				result["error"] = reason
+			default:
+				result["error"] = "branch_failed"
+			}
+		}
+		publicRows = append(publicRows, result)
+	}
+	return map[string]any{"sourceSandboxID": source, "step": step, "created": created, "failed": failed, "branches": publicRows}
 }
 
 func renderRolloutTable(out io.Writer, command string, data any) error {
