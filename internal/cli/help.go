@@ -47,6 +47,7 @@ Run 'cellglen <command> --help' for command usage, or '--help-advanced' for low-
 const helpAdvanced = `Usage: cellglen [--config FILE] [--profile NAME] [-o table|json|raw|jsonl] COMMAND
 
 Advanced & Protocol Commands (hidden from primary help; fully supported):
+  secret-sync --source ABS_DIR --destination ABS_DIR [--once]  (Kubernetes projected credentials)
   sandbox create-intent --request-file FILE [--receipt NEW_FILE]
   sandbox intent-get --request-file FILE | --descriptor DESCRIPTOR
   operation get --receipt FILE
@@ -113,6 +114,21 @@ Examples:
   cellglen serve node-agent -config /srv/cellglen-node/config/node-agent.json
   cellglen serve gateway    -config /srv/cellglen-gateway/config/data-gateway.json
   cellglen serve controller --version
+`
+
+const secretSyncHelp = `Usage: cellglen secret-sync --source ABS_DIR --destination ABS_DIR [OPTIONS]
+
+Materialize configuration and credentials from a Kubernetes projected volume.
+Reads one kubelet revision at a time and publishes private files into an
+existing destination volume. By default, checks for a new revision every 10s.
+
+Options:
+  --source ABS_DIR        Projected volume mount
+  --destination ABS_DIR   Existing private file destination volume
+  --once                  Run once for an init container
+  --node-id NAME          Override the projected node configuration's ID
+  --data-dir ABS_DIR      Initialize a private data subdirectory (--once only)
+  --socket-dir ABS_DIR    Secure the helper socket mount (helper --once only)
 `
 
 const initPrimaryHelp = `Usage: cellglen init [OPTIONS]
@@ -904,6 +920,8 @@ func helpTextForCommand(cmd []string, advanced bool) string {
 		return upPrimaryHelp
 	case "serve":
 		return servePrimaryHelp
+	case "secret-sync":
+		return secretSyncHelp
 	case "init":
 		if advanced {
 			return initHelp
