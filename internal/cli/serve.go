@@ -33,7 +33,7 @@ func watchCredentials(ctx context.Context, log *slog.Logger, watch func(context.
 	go func() {
 		defer close(done)
 		watch(ctx, time.Minute, hup, func(error) {
-			log.Warn("local reload failed; retaining last valid settings for failed components")
+			log.Warn("local credential or configuration reload failed")
 		})
 	}()
 	return func() {

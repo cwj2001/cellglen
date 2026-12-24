@@ -20,6 +20,10 @@ for variable in CELLGLEN_ENVD_BIN CELLGLEN_ENVD_PROFILE_MANIFEST \
     exit 2
   fi
 done
+if ! helm_version=$(helm version --short) || [[ $helm_version != v3.* ]]; then
+  echo 'Helm 3 is required for chart validation; baseline not established.' >&2
+  exit 2
+fi
 evidence=$1
 mkdir -m 700 "$evidence"
 mkdir -m 700 "$evidence/postgres-custody"
@@ -29,6 +33,7 @@ cd "$(dirname "$0")/.."
 git rev-parse HEAD > "$evidence/source-sha.txt"
 go version > "$evidence/toolchain.txt"
 python3 --version >> "$evidence/toolchain.txt"
+printf 'helm %s\n' "$helm_version" >> "$evidence/toolchain.txt"
 go vet -p=1 ./... 2>&1 | tee "$evidence/go-vet.log"
 set +e
 # This is a whole-package budget for the serial combined regression suite, not

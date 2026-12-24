@@ -183,8 +183,8 @@ controller:
     existingSecret: "cellglen-vault-key"
     key: "secrets.key"
 
-  # Default: project management key digests, not raw keys. Keep previousKey
-  # present but empty outside a rotation, or set previousKey: "" to omit it.
+  # Project management key digests, not raw keys. currentKey is required.
+  # Delete the previous key from the Secret after rotation to revoke it.
   apiKey:
     existingSecret: cellglen-api-keys
     currentKey: apiKeySha256
@@ -296,7 +296,7 @@ controller:
   # Opt-in online OCI/Dockerfile template builder (`POST /v3/templates`).
   templateBuild:
     enabled: false
-    # "firecracker" or "fake" (testing only).
+    # "firecracker" requires nodeAgent.vmmHelper.mode: host-systemd; "fake" is for tests.
     backend: "firecracker"
     workDir: "/var/lib/cellglen/template-builds"
     # Controller templateStore is templateBuild.store on the wire. Share S3
@@ -646,7 +646,7 @@ nodeAgent:
     nodeDataDir: "/var/lib/cellglen"
     # Root-owned pinned Firecracker, vmlinux, and vmm-helper binaries on the KVM host.
     optBinDir: "/opt/cellglen"
-    # Optional delegated cgroup-v2 subtree root (mounted only when runtimeCPU.enabled).
+    # The agent needs read access for PSI and write access for runtimeCPU.
     cgroupRoot: "/sys/fs/cgroup"
 
   # Node agent configuration (`nodeagent.Config`).
@@ -833,6 +833,9 @@ networkPolicy:
   controllerIngressFrom: []
   # Optional peer selectors allowed to reach the data gateway (:8444) externally.
   gatewayIngressFrom: []
+  # KVM host management CIDRs. Required for sidecar or external nodes when
+  # policies are enabled; pod selectors alone cannot identify host IPs.
+  nodeCIDRs: []
   # Optional PostgreSQL CIDR ranges and port reachable from the controller.
   postgresPort: 5432
   postgresCIDRs: []

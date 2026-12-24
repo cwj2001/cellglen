@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
@@ -369,6 +370,14 @@ func newControllerHTTPFixtureWithEngine(t *testing.T, wrap func(int, http.Handle
 	}
 	f.server = httptest.NewUnstartedServer(f.app)
 	f.server.TLS = tc
+	if len(tc.Certificates) == 0 {
+		// StartTLS inserts a test certificate into an empty Certificates list.
+		// Use the live config unchanged so IP clients without SNI still call
+		// the controller's GetCertificate and verify the fixture's own CA.
+		f.server.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			return tc, nil
+		}}
+	}
 	f.server.StartTLS()
 	t.Cleanup(f.server.Close)
 	f.admin = controllerHTTPClient(t, controller, "controller")

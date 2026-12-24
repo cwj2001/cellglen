@@ -121,6 +121,8 @@ class HelmChartValidationTests(unittest.TestCase):
         invalid_cases = [
             ("zero managementBodyTimeoutSeconds", {"controller": {"config": {"managementBodyTimeoutSeconds": 0}}}),
             ("invalid vmmHelper mode", {"nodeAgent": {"vmmHelper": {"mode": "sudo"}}}),
+            ("node address without prefix", {"networkPolicy": {"nodeCIDRs": ["192.0.2.1"]}}),
+            ("invalid node prefix", {"networkPolicy": {"nodeCIDRs": ["192.0.2.1/33"]}}),
             ("invalid nftBackend", {"nodeAgent": {"vmmHelper": {"nftBackend": "iptables"}}}),
             ("invalid memBackend", {"nodeAgent": {"worker": {"memBackend": "mmap"}}}),
             ("envd port in publicAppPorts", {"cluster": {"publicAppPorts": [49983]}}),
@@ -209,6 +211,7 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertEqual(vols["vmm-helper-socket"]["hostPath"], {"path": "/run/cellglen/vmm-helper.sock", "type": "Socket"})
         self.assertEqual(vols["vmm-state-dir"]["hostPath"]["path"], "/var/lib/cellglen-vmm")
         self.assertEqual(vols["vmm-helper-policy"]["hostPath"]["type"], "File")
+        self.assertNotIn("cgroup-root", vols)
 
     def test_projected_runtime_and_private_owner_volumes(self) -> None:
         profile = yaml.safe_load((PROFILES / "ha-pg-registry.yaml").read_text())
@@ -248,6 +251,12 @@ class HelmChartValidationTests(unittest.TestCase):
                     self.assertIn("--data-dir=/mnt/controller-data/data", pod["initContainers"][0]["args"])
                     self.assertEqual(inputs["api-key-sha256"], "cellglen-api-keys")
                     self.assertEqual(inputs["previous-api-key-sha256"], inputs["api-key-sha256"])
+                    keys = [s["secret"] for s in raw["sources"] if s.get("secret", {}).get("name") == inputs["api-key-sha256"]]
+                    self.assertCountEqual(keys, [
+                        {"name": "cellglen-api-keys", "items": [{"key": "apiKeySha256", "path": "api-key-sha256"}]},
+                        {"name": "cellglen-api-keys", "optional": True,
+                         "items": [{"key": "previousApiKeySha256", "path": "previous-api-key-sha256"}]},
+                    ])
                     self.assertEqual(inputs["private/postgres.dsn"], "ha-writer")
                 if role == "gateway":
                     self.assertEqual(inputs["private/postgres.dsn"], "registry-reader")
@@ -284,6 +293,15 @@ class HelmChartValidationTests(unittest.TestCase):
         pvc = next(d for d in docs if d["kind"] == "PersistentVolumeClaim")
         data = next(v for v in local["spec"]["template"]["spec"]["volumes"] if v["name"] == "controller-data")
         self.assertEqual(data["persistentVolumeClaim"]["claimName"], pvc["metadata"]["name"])
+
+    def test_psi_only_mounts_host_cgroups_read_only(self) -> None:
+        docs = self.render_chart(yaml.safe_load((PROFILES / "volumes-sharedfs.yaml").read_text()))
+        pod = next(d for d in docs if d["kind"] == "DaemonSet")["spec"]["template"]["spec"]
+        agent = next(c for c in pod["containers"] if c["name"] == "node-agent")
+        volume = next(v for v in pod["volumes"] if v["name"] == "cgroup-root")
+        self.assertEqual(volume["hostPath"], {"path": "/sys/fs/cgroup", "type": "Directory"})
+        self.assertIn({"name": "cgroup-root", "mountPath": "/sys/fs/cgroup", "readOnly": True},
+                      agent["volumeMounts"])
 
     def test_monitor_secret_selectors_and_failover_endpoints(self) -> None:
         docs = self.render_chart(yaml.safe_load((PROFILES / "servicemonitor.yaml").read_text()))
@@ -416,6 +434,29 @@ class HelmChartValidationTests(unittest.TestCase):
 
         nps = {d["metadata"]["name"]: d for d in docs if d["kind"] == "NetworkPolicy"}
         self.assertEqual(set(nps.keys()), {"cellglen-controller", "cellglen-gateway", "cellglen-node-agent"})
+
+    def test_network_policy_node_cidrs_are_limited_to_management_ports(self) -> None:
+        cidrs = ["192.0.2.7/32", "2001:db8:1::/64"]
+        for node in ({"vmmHelper": {"mode": "sidecar"}}, {"enabled": False}, {}):
+            with self.subTest(node=node):
+                docs = self.render_chart({
+                    "nodeAgent": node,
+                    "gateway": {"enabled": True},
+                    "controller": {"config": {"tcpListenAddr": "0.0.0.0:9444", "tcpDomain": "tcp.example.test"}},
+                    "networkPolicy": {"enabled": True, "nodeCIDRs": cidrs},
+                })
+                policies = {d["metadata"]["labels"]["app.kubernetes.io/component"]: d["spec"]
+                            for d in docs if d["kind"] == "NetworkPolicy"}
+
+                def cidr_ports(role, direction, peers):
+                    return {(peer["ipBlock"]["cidr"], port["protocol"], port["port"])
+                            for rule in policies[role][direction] for peer in rule.get(peers, [])
+                            if "ipBlock" in peer for port in rule["ports"]}
+
+                for role in ("controller", "gateway"):
+                    self.assertEqual(cidr_ports(role, "egress", "to"), {(cidr, "TCP", 9443) for cidr in cidrs})
+                self.assertEqual(cidr_ports("controller", "ingress", "from"), {(cidr, "TCP", 8443) for cidr in cidrs})
+                self.assertFalse(cidr_ports("gateway", "ingress", "from"))
 
     def test_profile_advanced_branches_disk_egress_directory_socket(self) -> None:
         docs = self.render_chart({
@@ -564,6 +605,10 @@ class HelmChartValidationTests(unittest.TestCase):
             },
         }
         docs = self.render_chart(rich_overrides)
+        pod = next(d for d in docs if d["kind"] == "DaemonSet")["spec"]["template"]["spec"]
+        agent = next(c for c in pod["containers"] if c["name"] == "node-agent")
+        cgroup = next(m for m in agent["volumeMounts"] if m["name"] == "cgroup-root")
+        self.assertFalse(cgroup.get("readOnly", False))
         ctrl_cfg = self.extract_configmap_json(docs, "-controller-config", "controller.json")
         gw_cfg = self.extract_configmap_json(docs, "-gateway-config", "gateway.json")
         na_cfg = self.extract_configmap_json(docs, "-node-agent-config", "node.json")

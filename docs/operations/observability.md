@@ -1,10 +1,12 @@
 # Observability
 
-Use CellGlen v0.7.1's built-in probes, metrics, and diagnostics to distinguish a service outage from an admission failure, a slow sandbox start, or an egress denial. The controller serves management diagnostics, execution nodes collect local observations, and the standalone `data-gateway` serves its own probes. No collector, extra agent, or per-sandbox sidecar is required. A Prometheus server or event receiver is optional.
+Use CellGlen's built-in probes, metrics, and diagnostics to distinguish a service outage from an admission failure, a slow sandbox start, or an egress denial. The controller serves management diagnostics, execution nodes collect local observations, and the standalone `data-gateway` serves its own probes and optional metrics. No collector, extra agent, or per-sandbox sidecar is required. A Prometheus server or event receiver is optional.
 
 ## Prometheus metrics
 
-There is no standalone Prometheus `GET /metrics` on the controller, `node-agent`, `data-gateway`, or `vmm-helper`. Scrape the following paths on the controller's management origin. They return Prometheus text format `0.0.4` and require exactly one valid, nonempty `X-API-KEY` header (the active management key or its accepted predecessor during rotation). A missing, duplicate, or invalid key returns `401`; a sandbox token or client certificate does not substitute for it. These are management routes on the existing listener, not a separate metrics listener. Use private HTTPS with CA verification and restrict access to trusted operators and scrapers.
+Scrape the following Prometheus text `0.0.4` paths on the controller's management origin, not a separate listener. Use private HTTPS with CA verification and disable redirects. Send one `X-API-KEY` header with the active management key or its accepted predecessor during rotation. A sandbox token or client certificate cannot replace it.
+
+The RED, node summary and failover metrics **GETs** also accept `Authorization: Bearer <key>` instead. Missing, duplicate, mixed or invalid credentials on those routes return `401`. The egress audit route still requires `X-API-KEY`. Isolate the scraper: the controller key also grants management access.
 
 | Controller path (`GET`) | Scope |
 | --- | --- |
@@ -21,11 +23,24 @@ There is no standalone Prometheus `GET /metrics` on the controller, `node-agent`
 | `sandbox_operation_errors_total` | Counter. Non-2xx responses from instrumented handlers. | `operation` |
 | `sandbox_admission_rejections_total` | Counter. Explicitly classified rejections, not all HTTP errors. | `reason` |
 | `cellglen_event_sink_dropped_total` | Counter. Events the configured controller sink refused to enqueue. Absent without a sink. | None |
+| `cellglen_otlp_spans_dropped_total` | Counter. Sampled spans lost before or during export. Absent without an OTLP exporter. | None |
 
-- **`operation`**: `create`, `restore`, `hibernate`, and `delete` are recorded by the controller's lifecycle handlers. `exec` and `gateway_proxy` are fixed output labels but are not currently instrumented. There are no separate HTTP request series labeled by method, route, or status. A successful `202` measures admission latency, not time to a ready sandbox.
+- **`operation`**: `create`, `restore`, `hibernate`, and `delete` are recorded by the controller's lifecycle handlers. `exec` and `gateway_proxy` are fixed output labels but are not currently counted in controller RED metrics. The controller does not break down HTTP requests by method, route, or status. A successful `202` measures admission latency, not time to a ready sandbox.
 - **`reason`**: the exported vocabulary is `capacity`, `memory_watermark`, `write_guard`, `label_mismatch`, `taint_mismatch`, `conflict_409`, and `other`. The controller currently increments `capacity`, `write_guard`, and `label_mismatch` on their instrumented paths. A zero for another label does not prove no such rejection occurred.
 - **`le`**: bucket boundaries in seconds are `0.001`, `0.0025`, `0.005`, `0.01`, `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10`, `30`, `60`, and `+Inf`.
 - **Failover**: the unlabeled counters are `cellglen_failover_nodes_detected_dead_total`, `cellglen_failover_relocations_attempted_total`, `cellglen_failover_relocations_succeeded_total`, `cellglen_failover_relocations_failed_total`, and `cellglen_failover_relocations_skipped_already_leased_total`.
+
+### Standalone gateway and ServiceMonitor
+
+Enable `GET /metrics` on gateway HTTPS with **one** credential source: `metricsApiKeySha256` (64 hex digits, static) or `metricsTokenFile` (canonical absolute path to an owned, single-link `0600` regular file containing one bearer token, at most 4 KiB). Use a dedicated high-entropy key, never the controller key. Send the raw key in `X-API-KEY` or `Authorization: Bearer <key>`, not both. Use a non-sandbox host without guest selection or tunnel upgrade headers; selected requests still go to the guest.
+
+The gateway caches the digest and reloads the file every minute or on SIGHUP. A failed reload denies scrapes until a valid token is loaded; it does not stop guest traffic. Excess concurrent scrapes return `503`. Both credential sources expose the same metrics:
+
+- `cellglen_gateway_http_requests_total` counts completed requests by method and status class. `cellglen_gateway_http_request_duration_seconds` includes upgrade lifetimes.
+- `cellglen_gateway_active_websocket_connections` and `cellglen_gateway_active_tcp_tunnels` track open streams. `cellglen_gateway_tls_tcp_handshakes_total` records TLS-SNI outcomes and `cellglen_gateway_upstream_forward_errors_total` counts forwarding failures.
+- `cellglen_gateway_routing_nodes` reports the current directory size. `cellglen_gateway_data_requests_total` counts requests dispatched by guest selectors, including refusals.
+
+The Helm chart's Prometheus Operator `ServiceMonitor` uses Bearer `authorization.credentials`. Set `monitoring.serviceMonitor.apiKeySecret` to the raw controller key's Secret selector and `monitoring.serviceMonitor.gatewayTokenSecret` to a separate gateway token selector. Scrape annotations alone do not supply credentials.
 
 ### Execution-node and sandbox metrics
 
@@ -42,7 +57,9 @@ All node summary families are gauges. Names in the table take the `sandbox_node_
 
 Check availability and freshness before interpreting capacity. The scrape can omit values from stale, partial, or unsupported observations. An omitted value is unknown, not zero. These are admission and ledger measurements, not CPU utilization or RSS. For a manual scrape, run `cellglen diagnostics metrics --node "$NODE_ID"` with the deployment's CLI profile.
 
-In embedded mode, `/v1/diagnostics/red/metrics` can also emit these unlabeled node resources: `sandbox_shared_chunk_cache_hit_ratio` (gauge, 0–1), `sandbox_balloon_reclaimed_bytes` (gauge), `sandbox_tiered_demotions_total` (counter), and `sandbox_psi_memory_some_avg10` (gauge, memory PSI `some` 10-second average in percent). Zero-valued resource series are omitted. The renderer has a `sandbox_balloon_pressure_backoffs_total` counter, but the built-in reclaim loop does not update it; it is not an available pressure signal. The controller does not synthesize these series for remote nodes, and the remote node summary does not include them.
+For host runtime metrics, scrape the standalone node's `GET /metrics` over mTLS with a dedicated `metricsIdentity` client certificate or the owner-pinned controller identity. In embedded mode these samples appear on the controller's `/v1/diagnostics/red/metrics` instead. The controller does not synthesize them for remote nodes. Helper stats come over the existing authenticated `vmm-helper` Unix socket; unavailable helper series are omitted.
+
+Node resource baselines include zeros: `sandbox_shared_chunk_cache_hit_ratio` (gauge, 0–1), `sandbox_balloon_reclaimed_bytes` (gauge), `sandbox_tiered_demotions_total` (counter), `sandbox_balloon_pressure_backoffs_total` (counter), and `sandbox_psi_memory_some_avg10` (gauge, memory PSI `some` 10-second average in percent). The built-in reclaim loop does not update the backoff counter; do not use it as a pressure signal.
 
 For a running sandbox, management `GET /sandboxes/{id}/metrics` and batch `GET /sandboxes/metrics?sandbox_ids=…` (up to 100 requested IDs) return **JSON**, not Prometheus text. The guest `envd` samples `timestamp`, `timestampUnix`, `cpuCount`, `cpuUsedPct`, `memTotal`, `memUsed`, `memCache`, `diskTotal`, and `diskUsed` in the management API representation. These are guest observations, not host cgroup measurements. A non-running sandbox returns an empty sample array on the single-sandbox route.
 
@@ -73,7 +90,9 @@ Without `verbose`, the node and gateway readiness endpoints return `ok` or `not 
 
 ## Trace correlation and startup timings
 
-**W3C `traceparent`.** The controller and standalone gateway return a server-generated `traceparent` on HTTP responses. A valid inbound parent keeps its trace ID and flags and gets a new span ID; an absent, malformed, or repeated header starts a new trace (unsampled by default). Outbound node-agent requests using the node client carry the current trace context. Use the returned trace ID for correlation; this is context propagation, not native trace collection or export.
+**W3C `traceparent`.** The controller and standalone gateway return a server-generated `traceparent` on HTTP responses. A valid inbound parent keeps its trace ID and flags and gets a new span ID; an absent, malformed, or repeated header starts a new trace. Outbound node-agent requests using the node client carry the current trace context. Use the returned trace ID for correlation even when export is disabled.
+
+**OTLP/HTTP.** Enable `otlp` on the controller and remote node agents to export sampled spans. Set `endpoint` to the collector base URL, without `/v1/traces`. Probes and scrapes do not start sampled traces. The standalone gateway propagates sampling decisions but does not sample new roots. Monitor `cellglen_otlp_spans_dropped_total` for queue or export loss.
 
 **Phase trace.** Set `"phaseTrace": true` in the controller configuration and add `X-CellGlen-Phase-Trace: 1` to a create, connect, or explicit resume request. The response header `X-CellGlen-Phase-Trace` contains a JSON map of completed `category/phase` timings in **microseconds**. It is a per-request breakdown, not a distributed span tree. A replay may return the original breakdown rather than new timings.
 
@@ -136,8 +155,8 @@ The command creates a new `0600` archive and refuses an existing destination or 
 
 The archive does not copy API keys, tokens, DSNs, daemon logs, or guest data. Inspect the contents before sharing: even a redacted archive contains deployment timing and host characteristics. Send it only through the approved support channel.
 
-## Current scope and v0.8.0 plans
+## Dashboards, alerts and host telemetry
 
-v0.7.1 provides built-in probes, management-side RED metrics, bounded diagnostics and audit, and request correlation. It does not ship an OTLP exporter, dedicated Prometheus metrics for `data-gateway` or `vmm-helper`, bundled dashboards or alerts, or continuous host-side per-sandbox resource telemetry.
+The [observability deployment guide](https://github.com/cwj2001/cellglen/blob/main/deploy/observability/README.md) includes authenticated Prometheus jobs, Grafana dashboard imports, alert rules, OTLP collector examples and retention settings.
 
-The [v0.8.0 roadmap](https://github.com/cwj2001/cellglen/blob/main/ROADMAP.md#v080--immutable-repo-layers--enterprise-fleet-operations) plans native OTLP/HTTP trace export, `data-gateway` and `vmm-helper` Prometheus metrics, and Grafana dashboards and Prometheus alert templates under `deploy/observability/`. The planned two-tier host cgroup v2 telemetry will be off by default, read stateless kernel counters, use a bounded non-blocking queue with a drop counter, and retain local output in a capped rotating JSONL ring. None of those additions are required for the workflows on this page.
+Host cgroup v2 sampling is off by default. Enable `sandboxMetrics` only on execution hosts already using `nodeResources.runtimeCPU`. Prometheus aggregates by node and a bounded set of templates, not by sandbox ID. For individual samples, opt into capped, rotating JSONL in a private directory and monitor `cellglen_sandbox_metrics_dropped_total` for skipped observations, queue overflow or write failures.

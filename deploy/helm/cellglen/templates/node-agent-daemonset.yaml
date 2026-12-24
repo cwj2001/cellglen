@@ -2,7 +2,7 @@
 {{- $sidecar := eq .Values.nodeAgent.vmmHelper.mode "sidecar" }}
 {{- $socketDir := dir .Values.nodeAgent.vmmHelper.socketPath }}
 {{- $n := .Values.nodeAgent }}
-{{- $kvm := dict "root" . "sidecar" $sidecar "worker" true }}
+{{- $kvm := dict "root" . "sidecar" $sidecar "worker" true "psi" (and $n.config.psi $n.config.psi.enabled) }}
 {{- $pg := and $n.config.volumes (eq $n.config.volumes.backend "object") }}
 apiVersion: apps/v1
 kind: DaemonSet

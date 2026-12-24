@@ -47,7 +47,7 @@ The executables are in `build/bin/`. For a Linux `amd64` release archive, use `b
 
 ## Run the repository baseline
 
-The regression workflow uses Python 3.12 and Node.js 22.23.3. Install the locked JavaScript test dependencies, set `CELLGLEN_TEST_POSTGRES_DSN_FILE` to the canonical absolute path of a private `0600` DSN file inside a caller-owned `0700` directory for a disposable PostgreSQL database, and choose a new directory for results:
+The regression workflow uses Python 3.12, Node.js 22.23.3 and Helm 3.18.6. Put Helm 3 on `PATH`, install PyYAML, jsonschema and the locked JavaScript test dependencies, set `CELLGLEN_TEST_POSTGRES_DSN_FILE` to the canonical absolute path of a private `0600` DSN file inside a caller-owned `0700` directory for a disposable PostgreSQL database, and choose a new directory for results:
 
 ```sh
 npm --prefix validation/sdk ci --ignore-scripts

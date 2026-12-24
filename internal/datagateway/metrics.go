@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,9 +13,10 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/observability"
 )
 
 var gatewayMethods = [...]string{
@@ -134,33 +134,6 @@ func (m *GatewayMetrics) WritePrometheus(w io.Writer) error {
 	return err
 }
 
-func parseMetricsAPIKey(value string) ([sha256.Size]byte, error) {
-	var digest [sha256.Size]byte
-	if value == "" {
-		return digest, nil
-	}
-	if len(value) == hex.EncodedLen(len(digest)) {
-		if _, err := hex.Decode(digest[:], []byte(value)); err == nil {
-			return digest, nil
-		}
-	}
-	return [sha256.Size]byte{}, errors.New("metricsApiKeySha256 must be a SHA256 hex digest")
-}
-
-func (m *GatewayMetrics) serveMetrics(w http.ResponseWriter, r *http.Request, key *[sha256.Size]byte) {
-	w.Header().Set("Cache-Control", "no-store")
-	values := r.Header.Values("X-API-KEY")
-	if len(values) == 1 && values[0] != "" {
-		digest := sha256.Sum256([]byte(values[0]))
-		if subtle.ConstantTimeCompare(digest[:], key[:]) == 1 {
-			w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-			_ = m.WritePrometheus(w)
-			return
-		}
-	}
-	reject(w, http.StatusUnauthorized, "invalid API key")
-}
-
 // Keep the original server controls reachable for deadlines, full duplex and
 // flushing. Informational headers do not commit the final request status.
 type gatewayStatusWriter struct {
@@ -225,7 +198,50 @@ func (b *gatewayUpstreamBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-const maxMetricsTokenBytes = 4 << 10
+const (
+	maxMetricsTokenBytes = 4 << 10
+	metricsConcurrency   = 16
+)
+
+// Both credential sources expose the same HTTP and TLS-SNI instrumentation.
+type gatewayScrape struct {
+	traffic      GatewayMetrics
+	tokenFile    string
+	digest       atomic.Pointer[[sha256.Size]byte]
+	slots        chan struct{}
+	dataRequests atomic.Uint64
+}
+
+func newGatewayScrape(cfg *Config) (*gatewayScrape, error) {
+	digest, err := cfg.metricsDigest()
+	if err != nil {
+		return nil, err
+	}
+	if digest == nil && cfg.MetricsTokenFile == "" {
+		return nil, nil
+	}
+	m := &gatewayScrape{tokenFile: cfg.MetricsTokenFile, slots: make(chan struct{}, metricsConcurrency)}
+	if digest != nil {
+		m.digest.Store(digest)
+	} else if err := m.reloadToken(); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (m *gatewayScrape) reloadToken() error {
+	if m == nil || m.tokenFile == "" {
+		return nil
+	}
+	digest, err := metricsTokenHash(m.tokenFile)
+	if err != nil {
+		// A removed or unsafe replacement revokes the previous token.
+		m.digest.Store(nil)
+		return err
+	}
+	m.digest.Store(&digest)
+	return nil
+}
 
 var errMetricsTokenFile = errors.New("metricsTokenFile must be a readable, owned, regular 0600 single-link file containing one bearer token")
 
@@ -260,40 +276,40 @@ func validMetricsToken(token []byte) bool {
 	return true
 }
 
-func authorizeMetrics(r *http.Request, path string) bool {
-	authorization := r.Header.Values("Authorization")
-	if _, hasAPIKey := r.Header["X-Api-Key"]; hasAPIKey || len(authorization) != 1 {
+func (m *gatewayScrape) authorize(r *http.Request) bool {
+	expected := m.digest.Load()
+	if expected == nil {
 		return false
 	}
-	scheme, token, ok := strings.Cut(authorization[0], " ")
-	token = strings.TrimLeft(token, " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") || len(token) > maxMetricsTokenBytes || !validMetricsToken([]byte(token)) {
+	keys := observability.PrometheusAPIKey(r)
+	if len(keys) != 1 || len(keys[0]) > maxMetricsTokenBytes {
 		return false
 	}
-	// Check the live file only at this endpoint. A missing or invalid
-	// replacement denies authentication rather than retaining stale authority.
-	expected, err := metricsTokenHash(path)
-	if err != nil {
-		return false
-	}
-	actual := sha256.Sum256([]byte(token))
+	actual := sha256.Sum256([]byte(keys[0]))
 	return subtle.ConstantTimeCompare(actual[:], expected[:]) == 1
 }
 
-func (g *Gateway) serveMetrics(w http.ResponseWriter, r *http.Request, tokenFile string) {
-	if !authorizeMetrics(r, tokenFile) {
+func (g *Gateway) serveMetrics(w http.ResponseWriter, r *http.Request) {
+	select {
+	case g.scrape.slots <- struct{}{}:
+		defer func() { <-g.scrape.slots }()
+	default:
+		reject(w, http.StatusServiceUnavailable, "metrics busy")
+		return
+	}
+	if !g.scrape.authorize(r) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		reject(w, http.StatusUnauthorized, "invalid metrics credentials")
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	if err := g.data.metrics.WritePrometheus(w); err != nil {
+	if err := g.scrape.traffic.WritePrometheus(w); err != nil {
 		return
 	}
 	fmt.Fprintf(w, "# HELP cellglen_gateway_routing_nodes Number of nodes in the current gateway routing directory.\n"+
 		"# TYPE cellglen_gateway_routing_nodes gauge\ncellglen_gateway_routing_nodes %d\n"+
 		"# HELP cellglen_gateway_data_requests_total Public HTTPS requests dispatched to sandbox data routing.\n"+
 		"# TYPE cellglen_gateway_data_requests_total counter\ncellglen_gateway_data_requests_total %d\n",
-		len(g.currentNodes()), g.dataRequests.Load())
+		len(g.currentNodes()), g.scrape.dataRequests.Load())
 }

@@ -408,7 +408,9 @@ func (p *secretProjection) configure(opts secretSyncOptions) (string, error) {
 		}
 		patch("apiKeySha256", string(current))
 	}
-	if hasPrevious {
+	// A projected current digest owns the rotation pair. A missing optional
+	// predecessor must revoke it, not fall back to a digest in the ConfigMap.
+	if hasCurrent || hasPrevious {
 		previous = bytes.TrimSpace(previous)
 		if len(previous) != 0 && !validSecretSyncDigest(previous) {
 			return "", errors.New("projected previous API key digest must be empty or 64 hexadecimal digits")

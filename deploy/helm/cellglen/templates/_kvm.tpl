@@ -41,9 +41,10 @@
 - name: opt-bin-dir
   mountPath: {{ $n.hostPaths.optBinDir | quote }}
   readOnly: true
-{{- if $n.nodeResources.runtimeCPU.enabled }}
+{{- if or $n.nodeResources.runtimeCPU.enabled .psi }}
 - name: cgroup-root
   mountPath: {{ $n.hostPaths.cgroupRoot | quote }}
+  readOnly: {{ not $n.nodeResources.runtimeCPU.enabled }}
 {{- end }}
 {{- if and .worker $n.worker.sharedFS.enabled }}
 {{- range $i, $export := $n.worker.sharedFS.exports }}
@@ -90,7 +91,7 @@
   hostPath:
     path: {{ $n.hostPaths.optBinDir | quote }}
     type: Directory
-{{- if or .sidecar $n.nodeResources.runtimeCPU.enabled }}
+{{- if or .sidecar $n.nodeResources.runtimeCPU.enabled .psi }}
 - name: cgroup-root
   hostPath:
     path: {{ $n.hostPaths.cgroupRoot | quote }}
