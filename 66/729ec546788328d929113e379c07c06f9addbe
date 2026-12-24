@@ -1,0 +1,169 @@
+internal/managementjson/decode.go
+  s_0f08e095b53eda::t_eecbb087c4d778 1-71
+docs/reference/configuration.md
+  s_0f08e095b53eda::t_5f0e18bd1bc264 84,88-89
+  s_0f08e095b53eda::t_1c96b1a883daec 11-15,40-83,90-100,113,171
+  s_0f08e095b53eda::t_2f401f0206d954 85-87
+  s_0f08e095b53eda::t_fec1d5a361eec5 34
+cmd/qualification-fixture/postgres_test.go
+  s_0f08e095b53eda::t_6536edca7764c8 16,22-29
+  s_0f08e095b53eda::t_eab0ecfb818f79 30-32
+  s_0f08e095b53eda::t_bff5759134436c 59
+internal/managementjson/decode_test.go
+  s_0f08e095b53eda::t_cfb41e7090ffa5 1-166,169,171
+  s_0f08e095b53eda::t_8d5c85b9c98781 167-168,170,172-247
+internal/nodeagent/agent.go
+  s_0f08e095b53eda::t_0143f8cbdbe91b 16,85-89,322-323,325
+  s_0f08e095b53eda::t_e4df0fa7df9d32 468-470
+validation/gateway-redundancy/test_broker.py
+  s_0f08e095b53eda::t_d591f6ce6b694b 842,850-851,874-875
+  s_0f08e095b53eda::t_77221924ddb816 876-878
+  s_0f08e095b53eda::t_4503a3666f377f 227-229,808,812,898-911
+internal/nodeagent/management_ingestion_test.go
+  s_0f08e095b53eda::t_78b3309808a4bd 101-160
+  s_0f08e095b53eda::t_a05dac2ad82605 1-10,12-68,70,73,75-77,79-90,181
+  s_0f08e095b53eda::t_0d2c1d32273009 11,94-95,161-180,185-186
+  s_0f08e095b53eda::t_7e5631a95f7212 69,71-72,74,78,91-93,96-100,182-184,187-221
+operations/README.md
+  s_0f08e095b53eda::t_4dfd2074f43400 26-45
+internal/server/management_ingestion_test.go
+  s_0f08e095b53eda::t_1865c403ddca07 1-4,6,8-10,12-15,18,21-24,29,32,57
+  s_0f08e095b53eda::t_27ba93cf09b750 5,7,11,16-17,19-20,25-28,30-31,33-56
+  s_0f08e095b53eda::t_31e2381e4a1088 58-113
+internal/nodeagent/agent_test.go
+  s_0f08e095b53eda::t_9e9f0aa9facc9c 255
+internal/nodeagent/config.go
+  s_0f08e095b53eda::t_b119a92548c6ec 17,30-51,104-108
+internal/nodeagent/template_delivery_native_test.go
+  s_0f08e095b53eda::t_2497e819f813e5 185
+internal/server/checkpoints_test.go
+  s_0f08e095b53eda::t_36968ffde468f8 108
+internal/server/config.go
+  s_0f08e095b53eda::t_06590765a94e3f 13-39
+internal/server/controller_http_test.go
+  s_0f08e095b53eda::t_8c05e3ff4e5187 315,353,693,720,726-737,740
+internal/server/create_intent_test.go
+  s_0f08e095b53eda::t_3be03a56468b39 345-353,405,790,805
+internal/server/diagnostics_test.go
+  s_3855e5595aac43::t_6563aaf60889ba 459,726,878,916,961
+internal/server/image_deployments_test.go
+  s_3855e5595aac43::t_ec5f1bf71eae11 148,396,503,616
+internal/server/routing_hardening_test.go
+  s_0f08e095b53eda::t_82a1c900d7af8d 69,218-220,222-228
+internal/server/server.go
+  s_3855e5595aac43::t_740b990a501bde 20,51-53,191,194-195,233,241-246,259,664-666
+validation/gateway-redundancy/broker.py
+  s_42e6fedded1019::t_81263870a95abf 131-137,411,848-849
+validation/gateway-redundancy/core_window.py
+  s_3855e5595aac43::t_8ec592e89c1937 192-193,348,416-417,1594
+validation/gateway-redundancy/test_core_window.py
+  s_3855e5595aac43::t_a0da2b89808833 58,1186
+validation/gateway-redundancy/test_window_owner.py
+  s_3855e5595aac43::t_29994c9336e4a8 758,818
+validation/gateway-redundancy/test_window_verifier.py
+  s_3855e5595aac43::t_cb8fffddf2cab6 1714
+validation/gateway-redundancy/window_common.py
+  s_3855e5595aac43::t_87125e876f133d 307-308,674-677
+validation/gateway-redundancy/window_owner.py
+  s_3855e5595aac43::t_3c82ef6afc359b 573-574,602
+validation/native/main_test.go
+  s_0f08e095b53eda::t_7e83729ef9b6a5 47-53,90-91,138-179,236-237
+validation/native/management_test.go
+  s_0f08e095b53eda::t_4041981d12a3ed 138,478,486,623-643
+validation/node-policy/owner.py
+  s_3855e5595aac43::t_a4e0155520fb34 578,581-582,1103-1104
+validation/node-policy/test_owner.py
+  s_3855e5595aac43::t_ac5d29acf36a93 103
+cmd/qualification-fixture/main.go
+  s_0f08e095b53eda::t_cee4d624964514 20,154,172-174,241,278,283,356-359,382
+cmd/qualification-fixture/readiness.go
+  s_0f08e095b53eda::t_7dde680bb4ca49 41,88
+docs/examples/controller.example.json
+  s_0f08e095b53eda::t_61aeb1fe162c00 7
+docs/examples/node.example.json
+  s_0f08e095b53eda::t_a09925ac23fa5c 34
+internal/nodeagent/create_result_test.go
+  s_1e1327e6e5fb99::t_bcd8573bbb1e6f 618
+internal/nodeagent/diagnostic_validation_test.go
+  s_1e1327e6e5fb99::t_2fd340225d481c 21
+internal/nodeagent/lifetime_test.go
+  s_1e1327e6e5fb99::t_92d61c5abf4442 237
+internal/nodeagent/response_provenance_test.go
+  s_1e1327e6e5fb99::t_fd69f0a6ea4617 39
+internal/server/lifetime_test.go
+  s_0f08e095b53eda::t_cde8c866a51394 437,465,511
+internal/server/node_observer_native_fixture_test.go
+  s_0f08e095b53eda::t_5c4f2d8c348243 173,197,476
+internal/server/node_observer_native_image_test.go
+  s_0f08e095b53eda::t_be0a0364f52a63 186,204,497,2616
+internal/server/node_observer_test.go
+  s_0f08e095b53eda::t_847da94ec352af 213,268,505,708,723,761
+internal/server/suspension_test.go
+  s_0f08e095b53eda::t_feb3790bc8fe88 400
+operations/node-agent.example.json
+  s_0f08e095b53eda::t_b78ffa346e86d2 56
+validation/http-publication/owner.py
+  s_0f08e095b53eda::t_2ec06e8723f3b9 592,1561-1562
+validation/http-publication/run_contract.py
+  s_0f08e095b53eda::t_4d577b35f346c0 57,67-68
+validation/http-publication/test_owner.py
+  s_0f08e095b53eda::t_8be77285075c45 61,83,298
+validation/http-publication/test_run_contract.py
+  s_0f08e095b53eda::t_0eec6696207c2b 24,121-122
+validation/image-deployments/acceptance.py
+  s_0f08e095b53eda::t_27be1a7af80ce0 382,389,839,850-855,870-871
+validation/image-deployments/test_acceptance.py
+  s_0f08e095b53eda::t_604ab4215026db 15,28-42
+validation/lifetime-control/owner.py
+  s_0f08e095b53eda::t_b3526e37a8dd59 71-72,76-77,285,646-647
+validation/lifetime-control/test_owner.py
+  s_0f08e095b53eda::t_fa74c193e26ba1 52
+validation/native/main.go
+  s_0f08e095b53eda::t_cd9a14e687129d 28,299-301,943-963,965
+validation/pki-renewal/consumer.go
+  s_0f08e095b53eda::t_1dcd37c79ff1d9 265-267,275
+validation/qualification/prepare-native.py
+  s_0f08e095b53eda::t_5a9c06eb2f8620 30,33-34,106
+validation/qualification/test_run.py
+  s_0f08e095b53eda::t_aaea95580ced6c 390-391,406,432-447
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "66729ec546788328d929113e379c07c06f9addbe",
+  "prompts": {},
+  "sessions": {
+    "s_0f08e095b53eda": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19647-73ff-7166-8a5a-c5eaa90a2faf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_3855e5595aac43": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a197ec-b38a-7111-84f1-682a7a97b0f6",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_42e6fedded1019": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1859b-9b29-72c3-8aab-15593c65d209",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

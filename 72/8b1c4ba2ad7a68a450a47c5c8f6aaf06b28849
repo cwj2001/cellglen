@@ -1,0 +1,33 @@
+docs/reference/operational-contracts.md
+  s_47da8e800dc6a8::t_6b608ce64d50be 38,40,44-46
+docs/development/contributing.md
+  s_47da8e800dc6a8::t_18b0260771e9ff 61-64,67-68
+operations/sdk-support.md
+  s_47da8e800dc6a8::t_6c9151c9afa11b 28
+operations/release-chain-trust.md
+  s_47da8e800dc6a8::t_0447703262c83d 121-123,125-127
+operations/node-policy.md
+  s_47da8e800dc6a8::t_0a27a7b9aebee5 87,89
+.gitleaks.toml
+  s_47da8e800dc6a8::t_cbe0136a31d154 9,36
+validation/sdk-file-contract/consumer.mjs
+  s_47da8e800dc6a8::t_2529e3a3179057 2,14
+docs/guides/application-http.md
+  s_47da8e800dc6a8::t_dd3b179f962c1a 132-145
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "728b1c4ba2ad7a68a450a47c5c8f6aaf06b28849",
+  "prompts": {},
+  "sessions": {
+    "s_47da8e800dc6a8": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "15fbca65-87d7-4ec6-a3b5-b4e21c262d7a",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,32 @@
+internal/nodeagent/remote_lifecycle_edge_test.go
+  s_837df12442b21c::t_4d056a8547886d 306
+  s_837df12442b21c::t_9a57a217678fb7 1-305,307-446
+  s_1e1327e6e5fb99::t_1c009c61155e22 447-463
+internal/nodeagent/remote_suspension.go
+  s_837df12442b21c::t_e35de3085e7b92 343-348,554,556,558-560,577,584-591,599,631
+  s_837df12442b21c::t_77be766d2ff981 282,321-329
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e8d4d0c3058e4af5d0bcba43b86d37d6fc32b83a",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_837df12442b21c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18f97-9e51-70af-bae7-812d9d75df97",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

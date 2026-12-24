@@ -1,0 +1,31 @@
+SANDBOX_PLAN.md
+  s_492d78ee0d10fc::t_853f974f5906fb 3473-3474
+  s_cac23895a187fd::t_9532bfb309cb9f 3543,3545,3551
+  s_492d78ee0d10fc::t_32754d5214f13e 3245,3418-3422,3428-3430,3432-3472,3475-3476,3478-3480,3483-3513,3515-3521,3523-3542,3544,3546-3550
+  s_cac23895a187fd::t_767b06d7cd4b12 3307
+  s_cac23895a187fd::t_73512998ae1d99 3415-3417,3423-3427,3431,3477,3481-3482,3514,3522
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "49cfa6379aa28a218739a1661076ac540b92b1af",
+  "prompts": {},
+  "sessions": {
+    "s_492d78ee0d10fc": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e23-9f6f-7722-92f2-62385a0cc51c",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,18 @@
+docs/operations/backup-and-recovery.md
+  h_80542e13e8372a 84
+docs/operations/troubleshooting.md
+  h_80542e13e8372a 264,274
+docs/reference/compatibility.md
+  h_80542e13e8372a 34,44,52-53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a8fe9699ad6d84bf423f6cc9a387c260cf37943f",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,20 @@
+internal/nodeagent/egress_policy_test.go
+  s_457cd36d83e241::t_b3b623b1c23b28 4-5,10,48-72
+  s_457cd36d83e241::t_7923b9399fb51f 73
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "49db986c5b0662d38e2da27b8ff3f9747715546d",
+  "prompts": {},
+  "sessions": {
+    "s_457cd36d83e241": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-5492-7229-8234-be841fb0636d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

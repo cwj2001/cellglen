@@ -1,0 +1,508 @@
+internal/worker/resource_capacity.go
+  s_db3ed4c52bc238::t_85f21e4290286c 12-123
+  s_db3ed4c52bc238::t_b5f8d5d3bd1b55 9-11
+  s_db3ed4c52bc238::t_80cb93dd75e413 124-126
+internal/imagedeploy/config_fields.go
+  s_0a9554fa6c93f7::t_0c9e5a744b9384 14-15
+  s_0a9554fa6c93f7::t_0e46e7eca38b2c 11-13
+  s_0a9554fa6c93f7::t_0ade3dc5421a00 16-18
+  s_36136429e9ccac::t_973f19d17fdd50 1-10,19-51
+.github/workflows/regression.yml
+  s_0a9554fa6c93f7::t_d093bcf3046651 21-23
+.gitleaks.toml
+  s_0a9554fa6c93f7::t_c2d490d12bcc3c 42-49
+MERGE_POLICY.md
+  s_0a9554fa6c93f7::t_ed702c64b08a30 134
+README.md
+  s_0a9554fa6c93f7::t_b1e498ee200891 9,41,86-92,104
+SANDBOX_PLAN.md
+  s_0a9554fa6c93f7::t_bc5004e5402b57 4260-4277
+cmd/deployment-check/accepted_profiles_test.go
+  s_0a9554fa6c93f7::t_52148afc2dc249 1-105
+cmd/deployment-check/effects_test.go
+  s_0a9554fa6c93f7::t_204942d3c7ef0f 1-157
+cmd/deployment-check/main.go
+  s_0a9554fa6c93f7::t_deed79789afecf 1-123
+cmd/deployment-check/main_test.go
+  s_0a9554fa6c93f7::t_885792e30d0c42 1-45
+cmd/deployment-check/profile_test.go
+  s_0a9554fa6c93f7::t_5c5642f442d670 1-202
+cmd/deployment-check/strict_test.go
+  s_0a9554fa6c93f7::t_55f752196bd98e 1-127
+cmd/metadata-migrate/main_test.go
+  s_0a9554fa6c93f7::t_92f293fdc2c3c3 212-219
+cmd/node-agent/main.go
+  s_0a9554fa6c93f7::t_b1ab242a402cf7 44
+cmd/node-agent/native_absence_config_pin_test.go
+  s_0a9554fa6c93f7::t_85741437376acc 1-90
+cmd/node-agent/native_absence_create_cleanup_test.go
+  s_0a9554fa6c93f7::t_d8e7e2279584ec 1-126
+cmd/node-agent/native_absence_image_reference_test.go
+  s_0a9554fa6c93f7::t_a761f35836545c 1-57
+cmd/node-agent/native_absence_recovery_test.go
+  s_0a9554fa6c93f7::t_f707fcb41a48a9 43-46,57-59,69-74,83-87,91-94,107,226
+cmd/node-agent/recovery.go
+  s_0a9554fa6c93f7::t_ffa92a3d8c9b65 36-37,49,56-63,66-72,178-180,182,190-200,202-203,219
+docs/.vitepress/theme/Home.vue
+  s_0a9554fa6c93f7::t_4f0248c4867345 24-25,29,32
+docs/.vitepress/theme/style.css
+  s_0a9554fa6c93f7::t_4a177aa9a99e1d 36
+docs/concepts/architecture.md
+  s_0a9554fa6c93f7::t_52dea0c99bb8a9 72,120-125
+docs/concepts/lifecycle.md
+  s_0a9554fa6c93f7::t_72c22db4b2886a 13-14,51-52,94-98,104-120
+docs/development/documentation-design.md
+  s_0a9554fa6c93f7::t_59dd092c5fa9c1 53-54
+docs/development/documentation.md
+  s_0a9554fa6c93f7::t_1eb356b340b81e 64-66,100-102,104
+docs/diagrams/application-http-path-dark.svg
+  s_0a9554fa6c93f7::t_d4eb002b46fd10 1
+docs/diagrams/application-http-path-light.svg
+  s_0a9554fa6c93f7::t_9d085b486fcd87 1
+docs/diagrams/application-http-path.mmd
+  s_0a9554fa6c93f7::t_acd2530c81d805 3
+docs/diagrams/capture-restore-timeline-dark.svg
+  s_0a9554fa6c93f7::t_a0e9c108b70561 1
+docs/diagrams/capture-restore-timeline-light.svg
+  s_0a9554fa6c93f7::t_4a6f625bf3ec59 1
+docs/diagrams/capture-restore-timeline.mmd
+  s_0a9554fa6c93f7::t_2a111424af8ef5 1-8,11-16
+docs/diagrams/credential-map-dark.svg
+  s_0a9554fa6c93f7::t_05eadb5969203b 1
+docs/diagrams/credential-map-light.svg
+  s_0a9554fa6c93f7::t_2a71d869f011c4 1
+docs/diagrams/credential-map.mmd
+  s_0a9554fa6c93f7::t_afc8d985b900d6 8
+docs/diagrams/lifecycle-outcomes-dark.svg
+  s_0a9554fa6c93f7::t_6967449f68cfc3 1
+docs/diagrams/lifecycle-outcomes-light.svg
+  s_0a9554fa6c93f7::t_66cf8925c9c845 1
+docs/diagrams/lifecycle-outcomes.mmd
+  s_0a9554fa6c93f7::t_4d6de3262c56e6 3-4
+docs/diagrams/recovery-path-dark.svg
+  s_0a9554fa6c93f7::t_a0c12dc40a10ec 1
+docs/diagrams/recovery-path-light.svg
+  s_0a9554fa6c93f7::t_f62d26d9d749c7 1
+docs/diagrams/recovery-path.mmd
+  s_0a9554fa6c93f7::t_88dbd4e7b53d93 1-7,11-17,24-27
+docs/diagrams/sandbox-request-path-dark.svg
+  s_0a9554fa6c93f7::t_d853889ff122d8 1
+docs/diagrams/sandbox-request-path-light.svg
+  s_0a9554fa6c93f7::t_bc16b719941422 1
+docs/diagrams/sandbox-request-path.mmd
+  s_0a9554fa6c93f7::t_c31d90be016339 3,8
+docs/diagrams/timeout-scopes-dark.svg
+  s_0a9554fa6c93f7::t_911af225eb292e 1
+docs/diagrams/timeout-scopes-light.svg
+  s_0a9554fa6c93f7::t_a726de8266db7b 1
+docs/diagrams/timeout-scopes.mmd
+  s_0a9554fa6c93f7::t_e237db1080b7fc 3,8
+docs/getting-started/configuration.md
+  s_0a9554fa6c93f7::t_a6ff4df71a36bd 7,15,24-25,31-33,159,168-169,175
+docs/getting-started/installation.md
+  s_0a9554fa6c93f7::t_03a91ca1dc942b 57,59,75,77,107
+docs/getting-started/overview.md
+  s_0a9554fa6c93f7::t_29a7b0a0cdad65 70
+docs/getting-started/quickstart.md
+  s_0a9554fa6c93f7::t_eeafa7a89a7a70 3,5,10-11,14,28,33-34,57,91,130,152
+docs/guides/application-http.md
+  s_0a9554fa6c93f7::t_0308ff0ef9e63e 12,16,37-38,53,102,116,124,137
+docs/guides/checkpoints.md
+  s_0a9554fa6c93f7::t_8e0704fc0ec34f 31,35-36,55,59,61,161-163,181,186,399
+docs/guides/commands-and-files.md
+  s_0a9554fa6c93f7::t_1f7dfb08702848 181-215,311-312,337
+docs/guides/create-intents.md
+  s_0a9554fa6c93f7::t_f0e611009f09df 12,14,96,121,129-130,140,163-164,169
+docs/guides/pty-and-watch.md
+  s_0a9554fa6c93f7::t_d7abb4a6857b1c 5,12-13,20
+docs/guides/templates.md
+  s_0a9554fa6c93f7::t_8e32566c4e4146 13-14,28,48,79,165-169,175,177,179-181,204,214,238
+docs/operations/backup-and-recovery.md
+  s_0a9554fa6c93f7::t_ef544ff66215e1 32-33,79,84,86,90,107
+docs/operations/day-two.md
+  s_0a9554fa6c93f7::t_a71845e31500d3 5,24,114-115,125,127,131,145,148,151,164,166-169,171,175,177,179,181,183,211
+docs/operations/deployment.md
+  s_0a9554fa6c93f7::t_b83ecd3e232a2b 9,86-94,97,101,143
+docs/operations/security.md
+  s_0a9554fa6c93f7::t_1a7ce70e26cba5 7,23,53,73-74,77,79,104
+docs/operations/troubleshooting.md
+  s_0a9554fa6c93f7::t_360324b51f77dc 7,13,18,27,37,58,61-62,80,82,86-97,267,277,281,283,285,287,289,306
+docs/operations/upgrades.md
+  s_0a9554fa6c93f7::t_074629cd5d3946 9,27,36-37,86,124
+docs/public/readme/sdk-badge.svg
+  s_0a9554fa6c93f7::t_eb6b3ff154089d 1-2,6
+docs/reference/api.md
+  s_0a9554fa6c93f7::t_d10d64e2bc0307 69-70,185-186,193-198,226,281,283,349,353-354,408,417-430,452-454,459
+docs/reference/compatibility.md
+  s_0a9554fa6c93f7::t_3b05e098df98d5 3,5,9,11-15,17,25,27-29,36-47,59,61,63,69,72,99-102,109,111,113
+docs/reference/configuration.md
+  s_0a9554fa6c93f7::t_d628a9450b3a54 27,29-31,33-61,95
+docs/reference/limits.md
+  s_0a9554fa6c93f7::t_ce467926c61312 3,12-13,19,29,39,43,57,59
+docs/reference/operational-contracts.md
+  s_0a9554fa6c93f7::t_45bd4c50b49139 14,17,32,37
+internal/checkpointstore/config.go
+  s_0a9554fa6c93f7::t_40aed2caab4ac6 32-34
+internal/checkpointstore/config_fields.go
+  s_0a9554fa6c93f7::t_05550f028e2405 1-47
+internal/datagateway/config_fields.go
+  s_0a9554fa6c93f7::t_7fbf31d7362b09 1-47
+internal/datagateway/gateway.go
+  s_0a9554fa6c93f7::t_d98827fdccd804 29-31,58
+internal/deploymentcheck/checker.go
+  s_0a9554fa6c93f7::t_23d13c601dd451 1-421
+internal/deploymentcheck/json.go
+  s_0a9554fa6c93f7::t_3ac6a000a8af5e 1-266
+internal/guestproxy/policy.go
+  s_0a9554fa6c93f7::t_348312cffc246f 113
+internal/guestproxy/policy_test.go
+  s_0a9554fa6c93f7::t_b1eeac405a52f9 31-90
+internal/imagedeploy/builder.go
+  s_0a9554fa6c93f7::t_8e6e72e568ea14 55-57
+internal/imagedeploy/manager_test.go
+  s_0a9554fa6c93f7::t_9d1337b035dfae 115
+internal/imagedeploy/model.go
+  s_0a9554fa6c93f7::t_bbda6f67c5a156 86-91,97
+internal/legacymetadata/export.go
+  s_0a9554fa6c93f7::t_b5f623b6ec5ad6 267-268
+internal/nodeagent/agent.go
+  s_0a9554fa6c93f7::t_e02841df356414 66-67,92-95,200-208,255-263,300-318,434,439-442
+internal/nodeagent/catalog.go
+  s_0a9554fa6c93f7::t_7f6bcfb378cd52 14-16,258
+internal/nodeagent/client.go
+  s_0a9554fa6c93f7::t_32e4a1ae65626e 49,100,114-119
+internal/nodeagent/config.go
+  s_0a9554fa6c93f7::t_5e8d7e9ab65b7f 4-5,8,69-70,72-76,85-88,91,95-110,113-146
+internal/nodeagent/config_fields.go
+  s_0a9554fa6c93f7::t_7aee6b5171ef78 1-80
+internal/nodeagent/config_pinned_test.go
+  s_0a9554fa6c93f7::t_e2ec56a32bd6ee 1-244
+internal/nodeagent/data.go
+  s_0a9554fa6c93f7::t_d0fde727067f5c 21-41
+internal/nodeagent/executor.go
+  s_0a9554fa6c93f7::t_4044b098325aa0 109-111,162,164
+internal/nodeagent/methods.go
+  s_0a9554fa6c93f7::t_ef40ab4d855671 10-12,23-27
+internal/nodeagent/native_absence_create_cleanup.go
+  s_0a9554fa6c93f7::t_c240adc08e1aac 1-254
+internal/nodeagent/native_absence_create_cleanup_test.go
+  s_0a9554fa6c93f7::t_bc8952b930f32d 1-472
+internal/nodeagent/native_absence_image_reference_test.go
+  s_0a9554fa6c93f7::t_27bcd1f5666a19 1-28
+internal/nodeagent/native_absence_recovery.go
+  s_0a9554fa6c93f7::t_31297a3c4e10f0 20-22,27-28,48-50,54-58,60,77,86,88,105-107,153-161,168,189-201
+internal/nodeagent/native_absence_recovery_authority.go
+  s_0a9554fa6c93f7::t_291942adeac80b 109,136-141,223-227,238,246,275-276,279-289,303-324
+internal/nodeagent/native_absence_recovery_test.go
+  s_0a9554fa6c93f7::t_ebc69884235509 28-31,38,49,69
+internal/nodeagent/placement.go
+  s_0a9554fa6c93f7::t_f6b1694d085bc8 1-345
+internal/nodeagent/placement_observation_test.go
+  s_0a9554fa6c93f7::t_894e7c8717c66b 1-540
+internal/nodeagent/service.go
+  s_0a9554fa6c93f7::t_35f8f868489955 75
+internal/server/capacity_placement_native_test.go
+  s_0a9554fa6c93f7::t_67cdaf7bed9df4 1-1842
+internal/server/config.go
+  s_0a9554fa6c93f7::t_4de9e75750d7ff 38
+internal/server/config_fields.go
+  s_0a9554fa6c93f7::t_3158ad5c1ab6e2 1-120
+internal/server/controller_http_test.go
+  s_0a9554fa6c93f7::t_d114d496b24233 446,453,482
+internal/server/diagnostics_test.go
+  s_0a9554fa6c93f7::t_58038452466786 364
+internal/server/execution.go
+  s_0a9554fa6c93f7::t_c6adf74becd68a 14-15,25-45,48-72,79-80,95-109,112-117,119,132-136,140,146-157,161,251-256,342-347,349-353,355,360,404-411,414-416,418,420,426-427,441-450,456,467-469,472,474,476-479,486-497,501-503,507-512,554,562-593,595,599-600,603-605,607,610-619,621-624
+internal/server/execution_capacity.go
+  s_0a9554fa6c93f7::t_599c63bc33afc8 1-536
+internal/server/execution_capacity_test.go
+  s_0a9554fa6c93f7::t_654b2eb817c6b1 1-1349
+internal/server/image_deployments.go
+  s_0a9554fa6c93f7::t_5b2265e13f4e9b 197-198
+internal/server/image_deployments_test.go
+  s_0a9554fa6c93f7::t_348888b298caf1 72,106,719,725,734
+internal/server/list.go
+  s_0a9554fa6c93f7::t_e9fef8fa8353b6 137-139
+internal/server/list_test.go
+  s_0a9554fa6c93f7::t_ad7d9e81ef54b3 1-342
+internal/server/node_observer.go
+  s_0a9554fa6c93f7::t_788ad25eeabe42 60,68-72
+internal/server/node_observer_native_fixture_test.go
+  s_0a9554fa6c93f7::t_88a7503285fc3c 687-691,718
+internal/server/node_observer_test.go
+  s_0a9554fa6c93f7::t_da654a06d419db 12,645-683,726-727,735,737,743-752,761,768-769,776-790,796-801,805-841,850,861-871,884-886,924-926,933-1009
+internal/server/node_policy_actions.go
+  s_0a9554fa6c93f7::t_07381072df2355 1-269
+internal/server/node_policy_actions_test.go
+  s_0a9554fa6c93f7::t_264ef7f86d62c2 1-884
+internal/server/node_policy_revision_test.go
+  s_0a9554fa6c93f7::t_912a0f67394f1b 61-66,68,166-171,173,235,245,251-256,504-518,529-551,577-589,631,635,638,642,645,648-720,726,755-757
+internal/server/nodes.go
+  s_0a9554fa6c93f7::t_8395828add836b 6,14,61-63,153-158,162,211,216-222,230,237,245-250,255-257,323-327,331-332,336,422,425-427,430-434,436-437,440
+internal/server/outstanding_selection_native_test.go
+  s_0a9554fa6c93f7::t_3b38be202e2e0c 486
+internal/server/outstanding_selection_test.go
+  s_0a9554fa6c93f7::t_134141268e3425 35,45,55,75,82,96,102,119,129,139,353,405,424,435,539,559,610,631,640,652
+internal/server/routing_hardening_test.go
+  s_0a9554fa6c93f7::t_e1ca8b71a67f6d 137
+internal/server/server.go
+  s_0a9554fa6c93f7::t_dab2416862c6f2 48-49,51,62-63,109,360,362-369
+internal/store/node_policy_actions.go
+  s_0a9554fa6c93f7::t_4379a0d2f2b055 1-186
+internal/store/node_policy_actions_test.go
+  s_0a9554fa6c93f7::t_2010cf0b6ba223 1-692
+internal/store/node_policy_cas_test.go
+  s_0a9554fa6c93f7::t_08c4f3878c1ae6 6,16-18,35,42,44-47,49-52,62-63,75,79-80,82-84,91-96,98-109,113-123,127,131,137-138,140,144-145,147,152-153,155-162,166,169-171,173,175-176,179,183,186-187,191-192,198-199,201-203,205-208,212,215,222-223,225-231,234-241,247-248,250,254-255,259-261,263-264,266,269,271-275
+internal/store/nodes.go
+  s_0a9554fa6c93f7::t_b6efe45158a265 32,34-39,239,243
+internal/store/postgres.go
+  s_0a9554fa6c93f7::t_6a2801c85cb6cf 30-32,134
+internal/store/postgres_test.go
+  s_0a9554fa6c93f7::t_f21213048e347b 6,73,77,271-293
+internal/store/schema.go
+  s_0a9554fa6c93f7::t_0a0739d22c4e8e 35,93,101-126,135
+internal/store/store.go
+  s_0a9554fa6c93f7::t_5b9935d9b7b5b3 15-23,48
+internal/store/store_test.go
+  s_0a9554fa6c93f7::t_50a21e45955968 6,58-60,63,136-138,152-153,175-215
+internal/worker/config_fields.go
+  s_0a9554fa6c93f7::t_7bdceda9e4cc44 1-98
+internal/worker/config_fields_linux_test.go
+  s_0a9554fa6c93f7::t_99826e145a9d50 1-158
+internal/worker/native_absence_complete_image_test.go
+  s_0a9554fa6c93f7::t_42579a66418e0c 1-166
+internal/worker/native_absence_create_cleanup_test.go
+  s_0a9554fa6c93f7::t_9667c1eaec1fea 1-57
+internal/worker/native_absence_image_reference_linux.go
+  s_0a9554fa6c93f7::t_970bec1f628a3f 1-112
+internal/worker/native_absence_image_reference_linux_test.go
+  s_0a9554fa6c93f7::t_b3ca7cfc04a31b 1-670
+internal/worker/native_absence_observer_profile_test.go
+  s_0a9554fa6c93f7::t_3c3804b950a296 1-236
+internal/worker/native_absence_recovery.go
+  s_0a9554fa6c93f7::t_7ea810ab53190a 21-24,28-30,32-33,43-45,63-64,66-71,113-114,158-191,318,354
+internal/worker/native_absence_recovery_creator_profile.go
+  s_0a9554fa6c93f7::t_14a549b28281a3 11-42,48-63,65-66,69,71-94,96,98,102-103,107-108,169
+internal/worker/native_absence_recovery_creator_profile_test.go
+  s_0a9554fa6c93f7::t_e3d5fb6da105e1 62-90,135
+internal/worker/native_absence_recovery_enumeration_linux.go
+  s_0a9554fa6c93f7::t_32fdf7f29d5682 76,100,118,161
+internal/worker/native_absence_recovery_enumeration_linux_test.go
+  s_0a9554fa6c93f7::t_cca1b06a28eeae 112,138,168,188,264,286,308,312,335
+internal/worker/native_absence_recovery_exit_linux.go
+  s_0a9554fa6c93f7::t_9f286c881d36da 52,75-87
+internal/worker/native_absence_recovery_exit_linux_test.go
+  s_0a9554fa6c93f7::t_627478f47e6f67 68,74-98,154-158
+internal/worker/native_absence_recovery_linux.go
+  s_0a9554fa6c93f7::t_7247a5faab6e23 188-189,365-371,375,380,385,388,392,397,402,406,410-573,576-590,594-596,603-608,612,615,621,628-632,639,665-677,688,690-696,812-817,867-908
+internal/worker/native_absence_recovery_linux_test.go
+  s_0a9554fa6c93f7::t_fa6106050cd0a4 11,124,136-140,186,217,318-329
+internal/worker/native_absence_recovery_namespace_linux.go
+  s_0a9554fa6c93f7::t_2cccb995e26dc8 11-26,29,31-36,49,58,61
+internal/worker/native_absence_recovery_process_state_linux.go
+  s_0a9554fa6c93f7::t_64807fe1b3be87 92-102,235-239,249-253
+internal/worker/native_absence_recovery_process_state_linux_test.go
+  s_0a9554fa6c93f7::t_b9379e47b15f5e 181,218,281,384,442
+internal/worker/native_absence_recovery_stopped.go
+  s_0a9554fa6c93f7::t_95bc9909e0859a 19-21,28,34,41,243,260-266,268-274,278-279,316,342,374-378
+internal/worker/placement_capacity.go
+  s_0a9554fa6c93f7::t_94427e6466289e 1-26
+internal/worker/placement_capacity_test.go
+  s_0a9554fa6c93f7::t_9e4cf9e4157482 1-257
+internal/worker/placement_runtime_test.go
+  s_0a9554fa6c93f7::t_2b08fc947fd919 1-11
+internal/worker/resource_capacity_test.go
+  s_0a9554fa6c93f7::t_60e7f4cb412fd0 1-55
+internal/worker/resource_diagnostics_test.go
+  s_0a9554fa6c93f7::t_23a7fc3f3256f2 78-91,129-134,140-146,148,151-156,159-176,178-179,190,211-215,221-229
+internal/worker/resources_admission_test.go
+  s_0a9554fa6c93f7::t_7bf8d0359bf7e1 30-33,38-41,48-68,74-99
+internal/worker/template_install.go
+  s_0a9554fa6c93f7::t_ecde3b07ef31cf 28
+internal/worker/template_source.go
+  s_0a9554fa6c93f7::t_29292062c071df 216-218
+operations/README.md
+  s_0a9554fa6c93f7::t_8087f08d2d5a42 3,5-15,384,389,395-401,436-447,461-466,468-470,475-562,583-601,628-654,656-700,715-717,743-745,752-761,855,1218-1306,1320-1322,1326-1340,1841-1854,1927-1930,1936,1938-1962
+operations/controller-ha-contract.md
+  s_0a9554fa6c93f7::t_22ad6593a263a0 11,18,116,120,123
+operations/diagnostics.md
+  s_0a9554fa6c93f7::t_52ee4b993c4ce1 5,7,160-161
+operations/node-policy.md
+  s_0a9554fa6c93f7::t_154ac5df53e497 5,36,39,42,44-46,51,54,56-57,59-75,77,79-81,95,103,119-127
+operations/placement-contract.md
+  s_0a9554fa6c93f7::t_f270b38f3959e1 3,5,7,9,11,13,15,17-31,33,35,37,39,41-43,45,47-64,68,73,77,79,81,83,85,87,89,91,93,95,97,99,101,103-108,110,112,121,134,136,138-148,150,152,154,156,158
+operations/sdk-support.md
+  s_0a9554fa6c93f7::t_4fe0ed09973d04 3-26,156-204,236-384
+operations/systemd/README.md
+  s_0a9554fa6c93f7::t_0d600da1f9e3e6 1-566
+operations/systemd/render.py
+  s_0a9554fa6c93f7::t_07a021dfd33271 1-301
+scripts/native_catalog_observation.py
+  s_0a9554fa6c93f7::t_4afdbf8cf45ed8 12,48,489-565,571,587-588,644-907
+scripts/test_native_catalog_observation.py
+  s_0a9554fa6c93f7::t_8a06aa1570715c 15,838-1066
+scripts/test_scan_secrets.py
+  s_0a9554fa6c93f7::t_cf3fd7fc104c9b 114-146,262-309
+validation/deployment-check/startup/main.go
+  s_0a9554fa6c93f7::t_6c727343050b77 1-637
+validation/deployment-check/startup/main_test.go
+  s_0a9554fa6c93f7::t_7bd87a4c676e77 1-325
+validation/e2b-protocol/inventory.json
+  s_0a9554fa6c93f7::t_e8e33b5a53a1e8 208-220,1639,1646-1647,1649-1650,1780,1787-1788,1790-1791
+validation/gateway-redundancy/broker.py
+  s_0a9554fa6c93f7::t_2bea893ec9b975 174,180-183,190-193,242,271,281-290
+validation/gateway-redundancy/core_window.py
+  s_0a9554fa6c93f7::t_e357725faf9fa6 36,48-51,173-174,176-180,200-205,207-208,213,218-219,221,332,343-344,351,357-367,407,409-411,413-415,422-425,427,432,436,438,445-448,454-456,473-481,491-493,497,501,799,802-804,813,830,858-863,869,1040-1041,1166-1270,1612,1618-1619,1667,1689-1690,1693-1712,1759-1781,1795,1803,1847-1848,1859,1893-1898,1900,1997-2006,2025-2026,2028-2033,2043-2045,2075-2214,2216-2217,2224,2253-2254,2272,2280,2282-2283,2319-2320,2423,2435-2439,2486-2504,2508-2510,2527-2531,2565-2572,2641-2680,2687-2688,2696,2733,2738,2741-2748,2771-2780,2790-2792,2797,2802-2803,2836-2919,2929,2936,3023,3031-3033,3035-3038,3041-3042,3046-3057,3086-3088,3093-3174,3177,3179,3187-3192
+validation/gateway-redundancy/native_error_capture.py
+  s_0a9554fa6c93f7::t_649709e0d3b82c 1-329
+validation/gateway-redundancy/systemd_execution.py
+  s_0a9554fa6c93f7::t_189a080daed5e2 1-977
+validation/gateway-redundancy/test_broker.py
+  s_0a9554fa6c93f7::t_e30b1bd4c320b8 59,69-120
+validation/gateway-redundancy/test_core_window.py
+  s_0a9554fa6c93f7::t_f456cd33efffdc 13,25,107,119-125,141-142,251,258-261,611-612,614-615,1210-1401,1647-1688,1823-1853,2011-2241,2244
+validation/gateway-redundancy/test_native_error_capture.py
+  s_0a9554fa6c93f7::t_31145790696caa 1-532
+validation/gateway-redundancy/test_systemd_execution.py
+  s_0a9554fa6c93f7::t_d7c2117de7e342 1-509
+validation/gateway-redundancy/test_window_verifier.py
+  s_0a9554fa6c93f7::t_563ad4775c3b73 2,9,100-141,1535-1549,1803-1804,1826-1827,1864-1867,1878-1881,1891-1892,2224-2226,2238-2242,2581,2594-2602,2644-2660,3496-3527,3572,3793,3795,3807-3810,3812-3817,3823-3825
+validation/gateway-redundancy/window_common.py
+  s_0a9554fa6c93f7::t_2c3011db662b2b 105-125,151-174,218,549,690,692-693,695-696,704,711-712,722,724-725,729-730,737,748-749,1169-1249
+validation/gateway-redundancy/window_verifier.py
+  s_0a9554fa6c93f7::t_7f3de041ccbc5d 12,58-258,356,389,1649-1650
+validation/guest-observation/acceptance.mjs
+  s_0a9554fa6c93f7::t_300acad9556e77 1-229
+validation/guest-observation/acceptance.test.mjs
+  s_0a9554fa6c93f7::t_b726038d50605a 1-143
+validation/guest-observation/source-evidence.json
+  s_0a9554fa6c93f7::t_f1fa8d339351fc 1-89
+validation/guest-observation/supplement.mjs
+  s_0a9554fa6c93f7::t_ce7c16a5c1b01f 1-62
+validation/guest-version/INPUT.md
+  s_0a9554fa6c93f7::t_b21539a04c35ca 67-73
+validation/http-publication/README.md
+  s_0a9554fa6c93f7::t_a337737a029fe3 35-57,75-85,106-142,174-191
+validation/http-publication/owner.py
+  s_0a9554fa6c93f7::t_5d96f6147ead8b 37,45,143-222,646-647,649,901-902,906,908-909,1220-1222,1231-1234,1351-1353,1357-1362,1427-1448,1458-1462,1641,1664-1665,1962-1965,2169-2171
+validation/http-publication/run_contract.py
+  s_0a9554fa6c93f7::t_d8fe332b47e139 58-59,88-91,122-123,125-130
+validation/http-publication/test_owner.py
+  s_0a9554fa6c93f7::t_9c7a8725802940 124-315,889-1056
+validation/http-publication/test_run_contract.py
+  s_0a9554fa6c93f7::t_99508d34a18e9a 115-159
+validation/native-absence-operator/launch.py
+  s_0a9554fa6c93f7::t_672ad092f4a53e 1-1015
+validation/native-error-evidence/test_trace.py
+  s_0a9554fa6c93f7::t_1a36328f6bd6e8 1-763
+validation/native-error-evidence/trace.py
+  s_0a9554fa6c93f7::t_59614aca98cdc3 1-481
+validation/node-policy/acceptance.py
+  s_0a9554fa6c93f7::t_5391794400c2ec 14-18,20-23,41,45,278-279,290,300-314,317,319-320,327,344-350,353-354,359,365-406,417-433,435-453,455-471,473,475-476
+validation/node-policy/test_acceptance.py
+  s_0a9554fa6c93f7::t_a58b0433f7ff34 150,152-187
+validation/qualification/README.md
+  s_0a9554fa6c93f7::t_4899ce27da9986 276-308
+validation/qualification/ci_pg_gate.py
+  s_0a9554fa6c93f7::t_5e6aed7ec42689 23-177,363-368
+validation/qualification/test_ci_pg_gate.py
+  s_0a9554fa6c93f7::t_fa589005e61e28 174-408
+validation/sdk-command-contract/acceptance.mjs
+  s_0a9554fa6c93f7::t_12595d6e628bdf 5-7,14-24,77,82,375-557,722-772
+validation/sdk-command-contract/connect-json.mjs
+  s_0a9554fa6c93f7::t_d1392b9130662d 1-134
+validation/sdk-command-contract/connect-json.test.mjs
+  s_0a9554fa6c93f7::t_90f7950d8fbacb 1-54
+validation/sdk-file-contract/consumer.mjs
+  s_0a9554fa6c93f7::t_734e135f46cfd6 11,30-34,42,56-66,72-73,135-138,189,194,203,207,274-416,433,499,517,555,577-580
+validation/sdk-file-contract/contract.mjs
+  s_0a9554fa6c93f7::t_868b4bdb9ecf82 18,35,37-39,41-42
+validation/sdk-file-contract/contract.test.mjs
+  s_0a9554fa6c93f7::t_258dec12d59de8 15,227
+validation/sdk-file-contract/source-evidence.json
+  s_0a9554fa6c93f7::t_5b01d3fd37a50b 2,27-165,167,183
+validation/sdk-interactions/run.mjs
+  s_0a9554fa6c93f7::t_eac56b4822e717 8,14,16,19-24,32-96,130-138,197-200,210,230,233-241,270-276,289
+validation/sdk-interactions/run.test.mjs
+  s_0a9554fa6c93f7::t_62ccceba459064 10,39-85,184-253
+validation/sdk-python/README.md
+  s_0a9554fa6c93f7::t_dd5b476a8bbefe 3-23,31-33,63-65,71-76,161-209,257-262
+validation/sdk-python/bridge.mjs
+  s_0a9554fa6c93f7::t_4c4791534499e8 112-216,243-247,257,271
+validation/sdk-python/case-plan.json
+  s_0a9554fa6c93f7::t_7e7a05e3589742 3-4,6,11-12,17,22,27,32
+validation/sdk-python/official.py
+  s_0a9554fa6c93f7::t_4557a45507a9d5 10,16-19,139-282,361-362,376,388-389,406,411,422-423,447,452,463-464,484,522-598,617,625-647,652,667-671,678-681,684-691,696-697,701-702,705,708,723-730,734-737,744,747,752,754-757
+validation/sdk-python/run.py
+  s_0a9554fa6c93f7::t_33b496b3f61df4 227-231,238,298-361
+validation/sdk-python/source-evidence.json
+  s_0a9554fa6c93f7::t_b147f78ab217e4 85-108,170
+validation/sdk-python/test_guest_workload.py
+  s_0a9554fa6c93f7::t_bcc5fc935daf74 2,24,158-220
+validation/sdk-python/test_observer.py
+  s_0a9554fa6c93f7::t_7dcee9d57b88ad 44-46,63-67,300,303,307,309-311,313,316,322,325-326,333-338,340-348,351,359-363,365,373,376-378,383-387,389,394-397,400-403,409-411,415-418,420,424,426-502
+validation/sdk-watch-contract/acceptance.mjs
+  s_0a9554fa6c93f7::t_a2435d3227f3e8 10,12-16,19-20,62,85-86,88-101,104-106,162-165,178-179,226,228,283-538,642-643,651
+validation/sdk-watch-contract/acceptance.test.mjs
+  s_0a9554fa6c93f7::t_791b62f779c946 1-32
+validation/sdk/acceptance.mjs
+  s_0a9554fa6c93f7::t_4ab3255e4891fc 65,75-91,152-153,155-171,184-185,189,192,554,723-790,887-892,926-930,1358-1359
+validation/sdk/bounded-management-body.test.mjs
+  s_0a9554fa6c93f7::t_fba1e4a604c819 10-61
+validation/sdk/package.json
+  s_0a9554fa6c93f7::t_fc80335c32b270 10
+validation/systemd/README.md
+  s_0a9554fa6c93f7::t_10abb97fef1864 1-149
+validation/systemd/acceptance.py
+  s_0a9554fa6c93f7::t_a7d83a1019c370 1-1482
+validation/systemd/fixture.py
+  s_0a9554fa6c93f7::t_d7859fc8de4b08 1-86
+validation/systemd/start_challenge.py
+  s_0a9554fa6c93f7::t_f72dd8ab7b448b 1-225
+validation/test_guest_version_native_observer.py
+  s_0a9554fa6c93f7::t_d4e0a788f7ce81 139-143
+validation/test_native_absence_operator.py
+  s_0a9554fa6c93f7::t_76d0f01a793634 1-860
+validation/test_native_error_evidence.py
+  s_0a9554fa6c93f7::t_0aa2d122bee33d 1-10
+validation/test_systemd_profile.py
+  s_0a9554fa6c93f7::t_832003d33b0bda 1-724
+internal/nodeagent/templates.go
+  s_db3ed4c52bc238::t_5d93282e6baf22 50-58,75,89,91,93,155-156,238-243,245-247,312-313,407,453-454,574-623
+internal/worker/native.go
+  s_db3ed4c52bc238::t_ed72812312cb18 73-75
+internal/worker/resource_diagnostics.go
+  s_db3ed4c52bc238::t_0b4e09b711086e 13-14
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5f5c67c0053d4989ded5e4f20d5e68c9e5d8da2c",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_36136429e9ccac": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a185e3-8ff1-730e-a0a8-ab746ab87596",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_db3ed4c52bc238": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c90-8366-723b-b4e9-fe07f7f5b432",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

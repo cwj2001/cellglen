@@ -1,0 +1,20 @@
+SANDBOX_PLAN.md
+  s_7082bb2ee134d7::t_e9f5ef631d1207 415-423,426
+  s_7082bb2ee134d7::t_4a6deaec3f6895 401,403
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3ebde9d22bb381150cbf561f504827db670ac29e",
+  "prompts": {},
+  "sessions": {
+    "s_7082bb2ee134d7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1aa94-390e-74ac-8133-cf47fb91ac06",
+        "model": "kimi-k3.1-pro"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

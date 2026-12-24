@@ -1,0 +1,16 @@
+operations/release-identity.md
+  h_80542e13e8372a 73,78-79
+validation/test_release_identity.py
+  h_80542e13e8372a 4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9282d6d25a8b2be1ffa1e7e5491212bcb2c40afb",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

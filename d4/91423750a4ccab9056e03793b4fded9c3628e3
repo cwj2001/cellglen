@@ -1,0 +1,25 @@
+cmd/vmm-helper/main.go
+  s_fdb61a8c3594c9::t_fa04ec241d3456 609-612
+operations/systemd/README.md
+  s_fdb61a8c3594c9::t_de7ce33b117726 12,100-101
+operations/systemd/render.py
+  s_fdb61a8c3594c9::t_f5c8b2f8700a01 52-77,201
+validation/test_systemd_profile.py
+  s_fdb61a8c3594c9::t_81403bd29c231f 130-153
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d491423750a4ccab9056e03793b4fded9c3628e3",
+  "prompts": {},
+  "sessions": {
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

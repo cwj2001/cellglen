@@ -1,0 +1,34 @@
+validation/http-publication/test_public_full_owner.py
+  s_6df1406e6cf1a3::t_be54258f05089c 279-281,284-286,292-293
+  s_6df1406e6cf1a3::t_268f2f7af3fc7e 114-141
+  s_6df1406e6cf1a3::t_62ec4673da7497 111-113,142-146,148-164,166-191
+  s_6df1406e6cf1a3::t_57982d1d9d2742 165
+  s_6df1406e6cf1a3::t_d59df0e94d7ab2 147
+validation/http-publication/owner.py
+  s_6df1406e6cf1a3::t_f4a97025decb9a 681,685-686,688-689
+  s_6df1406e6cf1a3::t_a34400d1540321 682
+  s_6df1406e6cf1a3::t_c72b4a81d0ffdd 203-216,219-220,684,687,1756,1764-1765,1781,1783,1787,1789-1790,2141-2142,2354-2355
+validation/http-publication/run_contract.py
+  s_6df1406e6cf1a3::t_a5e87e701a1aaf 76-77
+validation/http-publication/README.md
+  s_6df1406e6cf1a3::t_1e77e3dc78e361 44-58
+validation/http-publication/test_run_contract.py
+  s_6df1406e6cf1a3::t_7e805e5ceb7555 298-299,302-306
+  s_6df1406e6cf1a3::t_2d544e93ef7017 307
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "071bd4454db2df850a657d2dba3d87f82775cfcb",
+  "prompts": {},
+  "sessions": {
+    "s_6df1406e6cf1a3": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19ff0-f9f8-74aa-a127-ca3032a18b6f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

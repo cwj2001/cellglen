@@ -1,0 +1,21 @@
+internal/worker/public_snapshot_native_fixture_test.go
+  s_1e1327e6e5fb99::t_a65c474d043ad8 1562-1564
+validation/http-publication/README.md
+  s_1e1327e6e5fb99::t_6d8427c4e4c2ad 261-274
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c58c12c01c362f12052ca47693865985a0fc58a5",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,105 @@
+internal/worker/native_absence_recovery_stopped.go
+  s_122bba9541a6f9::t_699c32aa72b2f0 268-270
+  s_122bba9541a6f9::t_362402ae1232ab 271-272
+internal/worker/native_absence_recovery_process_state_linux_test.go
+  s_122bba9541a6f9::t_5418fb51be431b 122,426-427
+  s_122bba9541a6f9::t_0b7eb3bcd91cde 374-414
+  s_122bba9541a6f9::t_dce403c5464e23 1-121,123-373
+  s_122bba9541a6f9::t_3fa4a94802984f 415-425,428-455
+internal/worker/native_absence_recovery.go
+  s_122bba9541a6f9::t_64010650a480a4 102-105
+  s_122bba9541a6f9::t_f84d1b6ebc6199 311-324,330
+  s_122bba9541a6f9::t_05a3080be30dc6 303
+  s_122bba9541a6f9::t_5fdf7cc9c12354 99-101
+  s_122bba9541a6f9::t_e22769572df0d7 304-305
+  s_122bba9541a6f9::t_84da11fdeee18d 329
+  s_122bba9541a6f9::t_b61dd545bcab43 331
+internal/worker/native_absence_recovery_enumeration_linux.go
+  s_122bba9541a6f9::t_fe33783a9f85e2 138-176
+  s_122bba9541a6f9::t_c555f47e4bc3e3 19-22,24-43
+  s_122bba9541a6f9::t_e6fdcb8b5e1d16 104-112
+  s_122bba9541a6f9::t_3a49c4d2d4d3e5 1-17,44-103,113-119,124,130,132,136,177-196
+  s_122bba9541a6f9::t_e15dd05659f6fc 23
+  s_122bba9541a6f9::t_8c6ea6131afa6e 18
+  s_122bba9541a6f9::t_b65065dcfa8f1e 120-123
+  s_122bba9541a6f9::t_c188f0d236024b 125-129
+  s_122bba9541a6f9::t_6e680d81ac465f 131
+  s_122bba9541a6f9::t_b6c6179cb6f1fc 133-135
+  s_122bba9541a6f9::t_7b1615c517ea25 137
+  s_122bba9541a6f9::t_0f57b2a6c18f6a 197-199
+  s_2267f607666869::t_f0699a42c1877a 200-205
+internal/worker/native_absence_recovery_linux_test.go
+  s_122bba9541a6f9::t_b07caf10d4c650 6,16,18-46,48,51
+  s_122bba9541a6f9::t_996904fcc1fec2 54,57,60-65,81,104,107,110,112,123,126,142-143,177,180-181,188,191-207,209,211-212,219-224,232,238,257,305
+  s_122bba9541a6f9::t_661aaa5c6a5443 55,82,280
+  s_2267f607666869::t_df5f38fbc6c458 47,49-50,52-53,56,66-67,78-80,83-84,93-95,279,356-358,383-384,415,419
+internal/worker/native_absence_recovery_creator_profile_test.go
+  s_122bba9541a6f9::t_508025343b9503 46-48,52,57-64
+  s_122bba9541a6f9::t_80b6a595e79d4b 17,23,35
+  s_122bba9541a6f9::t_6a952e919ccc13 1-16,18-22,24-34,36-45,49-51,53-56,65
+  s_122bba9541a6f9::t_53d2b1a54f6d1e 66-68
+operations/README.md
+  s_2267f607666869::t_39e979a58b9160 268-281
+  s_2267f607666869::t_985f2ed0a70811 282-288
+internal/worker/native_absence_recovery_linux.go
+  s_122bba9541a6f9::t_a0c93a37a3be22 60,99
+  s_122bba9541a6f9::t_a1926d54111e36 273,331,411,419,465-466
+  s_122bba9541a6f9::t_f0c0f2a8edd425 192,332,398-403,405-406,408,412,425-427,429,432-436,446,448,454,456-463,469,557
+  s_122bba9541a6f9::t_13811a4205228a 237-238,247
+  s_122bba9541a6f9::t_f3bea02f215ff9 188-191,252-254,256-259
+  s_122bba9541a6f9::t_e1a1868fa0ddb2 185-187
+  s_122bba9541a6f9::t_296a5766eee38b 329-330
+  s_122bba9541a6f9::t_a1777df8159856 333-335
+  s_2267f607666869::t_17bbf43e67097d 181-184,261,266-267,290,309,414-415,472,474-480,484-492,589
+internal/worker/native_absence_recovery_test.go
+  s_122bba9541a6f9::t_121a42bfc81c48 50-51
+  s_122bba9541a6f9::t_1add047fa10cb7 203-215,217-218,276-277,282-288,292,297,302,308
+  s_2267f607666869::t_4e01ef5a3083a7 278-281
+internal/worker/native_absence_recovery_enumeration_linux_test.go
+  s_122bba9541a6f9::t_1e257220bbd8c7 121-124,147-150,187-188,230,312
+  s_122bba9541a6f9::t_8342d69ba17462 63,72,74,316-321,323-329,331-348
+  s_122bba9541a6f9::t_6b00db9279437e 1-53,62,71,75-93,95-106,108-120,126-132,134-137,139-146,152-186,189-208,211-229,246-248,250,252-254,257-291,294,296-303,305-311,313-315
+  s_122bba9541a6f9::t_9a7f8445e46f36 94,107,125,133,151,209,249,251,255-256,292-293,295,304,322,330
+  s_122bba9541a6f9::t_41fe2d65d3ac0b 138
+  s_122bba9541a6f9::t_713249f71b2100 64,68,73,210,231-245
+  s_2267f607666869::t_9aa55b120d3692 54-61,65-67,69-70
+internal/worker/native_absence_recovery_creator_profile.go
+  s_122bba9541a6f9::t_0b33d796f6e1c1 14-15,32
+  s_122bba9541a6f9::t_ba4d8e3e57ca9a 63-64,68
+  s_122bba9541a6f9::t_a5bfb80b2dc481 1-13,16-31,33-56,62,65-67,69-85
+  s_122bba9541a6f9::t_49983c2bc490ad 57-61
+  s_122bba9541a6f9::t_42059204368d3d 86-88
+internal/worker/native_absence_recovery_process_state_linux.go
+  s_122bba9541a6f9::t_18db7b49f80d84 57
+  s_122bba9541a6f9::t_09946e460981bb 196-199,201,203-212
+  s_122bba9541a6f9::t_5a6f302c3d7b9e 1-11,17-56,60-61,64,66-127,132-195,200,202,213-215
+  s_122bba9541a6f9::t_e3a289f20ab8ba 58,128-131
+  s_122bba9541a6f9::t_f7fcc80c0dd0fe 12-16
+  s_122bba9541a6f9::t_c12980c6b83f58 59,62-63,65
+  s_122bba9541a6f9::t_f2546a31b09aa7 216-218
+  s_2267f607666869::t_5d8e75d2a33db2 219-346
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4bff7ad69350f63bd1626967c639eb89cd37951b",
+  "prompts": {},
+  "sessions": {
+    "s_122bba9541a6f9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16703-5e0d-724b-baf7-66ce81179d2c",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_2267f607666869": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f9c-4a77-701f-b34f-dec1aed83d5a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

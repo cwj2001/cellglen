@@ -1,0 +1,23 @@
+PROJECT_POSITIONING.md
+  s_732e17047ccc19::t_bae0f4603620a1 214
+SANDBOX_PLAN.md
+  s_732e17047ccc19::t_5dd0dc301f4702 3307-3309
+  s_732e17047ccc19::t_0da24eaab56fcb 3219,3221-3240,3242-3271,3273-3292,3294-3298,3300-3306,3310-3311
+  s_732e17047ccc19::t_a7c05c4c1d2602 3218,3220,3241,3272,3293,3299
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a65810b0928812791ce7a42f92c9fc0fc5a83e81",
+  "prompts": {},
+  "sessions": {
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

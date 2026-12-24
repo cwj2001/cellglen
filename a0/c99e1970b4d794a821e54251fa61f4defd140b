@@ -1,0 +1,19 @@
+operations/staging-profile.md
+  s_f49fefd51ea1f8::t_129c6d793ee730 11-16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a0c99e1970b4d794a821e54251fa61f4defd140b",
+  "prompts": {},
+  "sessions": {
+    "s_f49fefd51ea1f8": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16176-7276-7085-a1a6-7fa073d9b573",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

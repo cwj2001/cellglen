@@ -1,0 +1,35 @@
+internal/worker/fc_checkpoint_test.go
+  s_0d103944ead03a::t_99f40e2daaea16 649-695
+  s_0d103944ead03a::t_4e54ddc6804c10 254-260,270,273,276,285,354-356,359-360,366-367,379,593-594,600
+  s_0d103944ead03a::t_062ccc3d88f783 604-648
+internal/worker/fc_checkpoint.go
+  s_0d103944ead03a::t_bea0ee27f30df5 175-176,189-196,244-248
+  s_0d103944ead03a::t_11886954062f75 25,249
+internal/nodeagent/checkpoints_test.go
+  s_0d103944ead03a::t_30245aa7ac49d5 552-560
+  s_0d103944ead03a::t_76f2eb43999633 12,498-551,561-569
+internal/worker/fc_checkpoint_archive.go
+  s_0d103944ead03a::t_f0233d13bdf330 258
+  s_0d103944ead03a::t_f98046fa548a70 255
+  s_0d103944ead03a::t_09d82ef5e48694 109-115,253-254,256-257,259-260
+internal/nodeagent/checkpoint_publish.go
+  s_0d103944ead03a::t_af9f53f217d7dd 8,98-107
+docs/reference/configuration.md
+  s_0d103944ead03a::t_593ed2fd9c2d68 482-485,489-490
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f1ca7735e01411926aa4849c826fc82b0493b653",
+  "prompts": {},
+  "sessions": {
+    "s_0d103944ead03a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1be37-8f59-7380-add8-cdb643eb065d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

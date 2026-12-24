@@ -1,0 +1,49 @@
+internal/egress/compile_test.go
+  s_eb97da99c3e504::t_8004cc4306db38 1-87
+  s_eb97da99c3e504::t_80b1218452c9db 88-173
+internal/egress/types.go
+  s_eb97da99c3e504::t_80d8d70a6df4e9 1-131
+  s_eb97da99c3e504::t_a0c01f42d5d1d0 132-138
+internal/egress/algebra_test.go
+  s_eb97da99c3e504::t_c5c3f6f29792a0 1-97
+  s_eb97da99c3e504::t_b03917c7742d07 98-192
+internal/egress/algebra.go
+  s_eb97da99c3e504::t_a0895d2b4baf86 1-177
+  s_eb97da99c3e504::t_ea731203c4f4ae 178-180
+internal/egress/policy.go
+  s_eb97da99c3e504::t_f7f96616d7de31 1-185
+  s_eb97da99c3e504::t_bf88cc885ac836 186-437
+internal/egress/testdata/deny.nft
+  s_eb97da99c3e504::t_4deb3a1d8a11fd 1-57
+docs/guides/egress.md
+  s_eb97da99c3e504::t_66073305832e2a 1-161
+internal/egress/policy_test.go
+  s_eb97da99c3e504::t_bd293c497bbc65 1-149
+  s_eb97da99c3e504::t_84676b05d9bb72 150-152
+internal/egress/compile.go
+  s_eb97da99c3e504::t_3659fb144e1a57 1-97
+  s_eb97da99c3e504::t_e5815040106010 98-195
+internal/egress/codec.go
+  s_eb97da99c3e504::t_430993a907c0ac 9-10,38,41-70
+  s_eb97da99c3e504::t_2da72c064b1a38 1-8,11-37,39-40,71-116,118-120,122-126
+  s_eb97da99c3e504::t_f53352f0f54960 117,121,127-250
+internal/egress/codec_test.go
+  s_eb97da99c3e504::t_ad31a5030d7846 1-98
+  s_eb97da99c3e504::t_c1acb7996b59c6 99-159
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "78c0ee636801afadd5cb79d3bbeaaf037350911a",
+  "prompts": {},
+  "sessions": {
+    "s_eb97da99c3e504": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c471-2c12-75ed-9fcf-56e179eaeda2",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

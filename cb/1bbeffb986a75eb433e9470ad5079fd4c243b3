@@ -1,0 +1,27 @@
+examples/zero-trust-demo/README.md
+  s_87977de2ff55fb::t_13cf831747afc7 1-63
+examples/zero-trust-demo/demo.py
+  s_87977de2ff55fb::t_e16e01ebc5be8c 1-907
+examples/zero-trust-demo/test_demo.py
+  s_87977de2ff55fb::t_cf449486f71629 41-42
+  s_87977de2ff55fb::t_a743685cf95049 1-40,43-390
+examples/zero-trust-demo/demo.example.json
+  s_87977de2ff55fb::t_fde08f70a0c33f 5
+  s_87977de2ff55fb::t_71987ed0508497 1-4,6-28
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cb1bbeffb986a75eb433e9470ad5079fd4c243b3",
+  "prompts": {},
+  "sessions": {
+    "s_87977de2ff55fb": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7b73a46c-0226-4b95-94f3-4ee3c2e0e6e8",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

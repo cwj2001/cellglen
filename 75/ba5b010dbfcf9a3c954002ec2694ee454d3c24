@@ -1,0 +1,54 @@
+internal/vmm/firecracker/jail_config.go
+  s_d225c8a1a546a2::t_c4eaff2193331e 35
+  s_d225c8a1a546a2::t_8d1fa730040a23 6,28-34,36,53-55,59-66
+cmd/vmm-helper/capture_copy_test.go
+  s_d225c8a1a546a2::t_bca32a9b7ba865 196,217-219,312
+  s_d225c8a1a546a2::t_4a709082114b41 177-186,215,276-277
+  s_d225c8a1a546a2::t_f32230a95943a2 1-113,115-137,140-176,187-195,197-214,216,220-245,247-275,278-311,313-322
+  s_d225c8a1a546a2::t_46bdba20d499f5 138,246
+  s_d225c8a1a546a2::t_6dc57f62fcdede 114,139
+  s_d225c8a1a546a2::t_378aa2bb594c3a 323-326
+cmd/vmm-helper/adopt_test.go
+  s_d225c8a1a546a2::t_02489fa25a3d8b 363
+  s_d225c8a1a546a2::t_6c59e8df83501a 21
+internal/vmm/firecracker/jail_config_test.go
+  s_d225c8a1a546a2::t_a3aed1b48a3d63 4-5,37,49-56
+  s_d225c8a1a546a2::t_a4ffceb4203cb8 57-70,91,111-121
+cmd/vmm-helper/capture_copy.go
+  s_d225c8a1a546a2::t_7778a872dfe0bd 1-103
+  s_d225c8a1a546a2::t_90192dfa93d127 104-173
+docs/operations/troubleshooting.md
+  s_d225c8a1a546a2::t_4d67d50b602c83 199-207
+cmd/vmm-helper/lifecycle.go
+  s_d225c8a1a546a2::t_a23780d72abc23 26-29,44,50-63,71-75,77-80,90-93,338-341,382,386-387,418,423-429,431-438,443-445,447-448,452-454,466-467,471-472,474-477,479-481,483-493,495-503,506-507,541-547
+cmd/vmm-helper/main_test.go
+  s_d225c8a1a546a2::t_edde950527a4ed 14-20
+internal/vmm/firecracker/live_test.go
+  s_d225c8a1a546a2::t_17474d80481e10 96
+docs/getting-started/installation.md
+  s_d225c8a1a546a2::t_51dc2fb9671628 112-113,117-124
+docs/reference/configuration.md
+  s_d225c8a1a546a2::t_910e12b715ae90 324-325,338,378-391,405-407
+internal/vmm/firecracker/doc.go
+  s_d225c8a1a546a2::t_f6d02da30515b6 31-36
+validation/merge_gate.py
+  s_d225c8a1a546a2::t_4040fa16ba5ad1 33-35
+validation/test_merge_gate.py
+  s_d225c8a1a546a2::t_a155a63056a96e 87-89
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "75ba5b010dbfcf9a3c954002ec2694ee454d3c24",
+  "prompts": {},
+  "sessions": {
+    "s_d225c8a1a546a2": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bbf1-cdab-74cf-a399-4e978f3ae999",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

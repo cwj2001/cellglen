@@ -1,0 +1,19 @@
+PROJECT_POSITIONING.md
+  s_6dad792aad816e::t_f28843cdc37b76 300-355
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5903d8fde6a98386692735e106d1cdc8f17640d7",
+  "prompts": {},
+  "sessions": {
+    "s_6dad792aad816e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18658-5632-7014-b36b-5cb7651a1932",
+        "model": "kimi-k3"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

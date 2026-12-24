@@ -1,0 +1,39 @@
+operations/README.md
+  s_2267f607666869::t_96f939b2629f8f 303-306
+internal/worker/native_absence_recovery.go
+  s_122bba9541a6f9::t_f502498b5ce62b 121-122
+internal/worker/native_absence_recovery_stopped.go
+  s_122bba9541a6f9::t_db12706cf01ba6 19-20,26,32-33,50-54,56
+  s_122bba9541a6f9::t_869b5c0fbdffa6 55,57
+  s_122bba9541a6f9::t_c040969b1769ca 58-60
+  s_2267f607666869::t_4e1e8664c451d9 61-63
+internal/worker/native_absence_recovery_diagnostic_test.go
+  s_122bba9541a6f9::t_59416f857484d7 1-73,75
+  s_122bba9541a6f9::t_3e48ab783fc980 74
+  s_122bba9541a6f9::t_6f126c680bb072 76-78
+  s_2267f607666869::t_a09a6f946a1d52 79-117
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "692e0b5e0f423e506f58c49a40d85992ece03e56",
+  "prompts": {},
+  "sessions": {
+    "s_122bba9541a6f9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16703-5e0d-724b-baf7-66ce81179d2c",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_2267f607666869": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f9c-4a77-701f-b34f-dec1aed83d5a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

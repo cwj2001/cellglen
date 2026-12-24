@@ -1,0 +1,24 @@
+go.mod
+  h_80542e13e8372a 10
+internal/egressdns/forwarder.go
+  h_80542e13e8372a 1-356
+internal/egressdns/forwarder_test.go
+  h_80542e13e8372a 1-855
+internal/egressdns/transport.go
+  h_80542e13e8372a 1-256
+internal/egressdns/transport_test.go
+  h_80542e13e8372a 1-401
+internal/egressdns/wire.go
+  h_80542e13e8372a 1-665
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d6d80985d22dac6e10651479f43728a4c7e43a4d",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

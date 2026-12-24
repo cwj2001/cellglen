@@ -1,0 +1,1013 @@
+.agents/skills/autonomous-advance/SKILL.md
+  s_0d2cd4d3236cb1::t_904160445e6971 1-22
+.gitattributes
+  s_0d2cd4d3236cb1::t_84052fb2d77060 1-3
+.github/pull_request_template.md
+  s_0d2cd4d3236cb1::t_b9a2b91db55637 1-43
+.github/workflows/docs.yml
+  s_0d2cd4d3236cb1::t_9123ea6091dffc 1-50
+.github/workflows/regression.yml
+  s_0d2cd4d3236cb1::t_1c03ff231ffccb 1-102
+.gitignore
+  s_0d2cd4d3236cb1::t_56f87505876424 1-9
+AGENTS.md
+  s_0d2cd4d3236cb1::t_6873c25233bd2b 1-168
+BENCHMARK_REPORT.md
+  s_0d2cd4d3236cb1::t_058a709ffa37d4 1-758
+CONTRIBUTING.md
+  s_0d2cd4d3236cb1::t_42e8a3a738abdf 1-21
+MERGE_POLICY.md
+  s_0d2cd4d3236cb1::t_4fa44c7e98ed2e 1-261
+PROJECT_POSITIONING.md
+  s_0d2cd4d3236cb1::t_829802ce33948f 1-295
+README.md
+  s_0d2cd4d3236cb1::t_7a15aef8317e74 1-144
+SANDBOX_PLAN.md
+  s_0d2cd4d3236cb1::t_5c03f060847119 1-4098
+build/checkpoint-materialization-space-20261021/verification.json
+  s_0d2cd4d3236cb1::t_6dec514c558c20 1-18
+build/go.mod
+  s_0d2cd4d3236cb1::t_06bc336e6690ea 1-3
+build/p0p1-functional-20261020/checkpoint-minio-direct-rcv020b.json
+  s_0d2cd4d3236cb1::t_2392966d23acf5 1-39
+build/p0p1-functional-20261020/checkpoint-minio-invalid-rcv020a.json
+  s_0d2cd4d3236cb1::t_cc778d41e320a8 1-22
+build/p0p1-functional-20261020/checkpoint-minio-invalid-rcv020b.json
+  s_0d2cd4d3236cb1::t_ce39b40a9d1d1f 1-17
+build/p0p1-functional-20261020/gateway-native-gwp020c.json
+  s_0d2cd4d3236cb1::t_7ba239c3a8c565 1-86
+build/p0p1-functional-20261020/gateway-verification.json
+  s_0d2cd4d3236cb1::t_af6dfb3426681c 1-205
+build/p0p1-functional-20261020/legacy-pair-empty-lpempty020b.json
+  s_0d2cd4d3236cb1::t_0ba043e637a93e 1-127
+build/p0p1-functional-20261020/legacy-pair-full-lpfull020b.json
+  s_0d2cd4d3236cb1::t_d05e041d3c8e63 1-128
+build/p0p1-functional-20261020/legacy-pair-invalid-lpempty020a.json
+  s_0d2cd4d3236cb1::t_7114fc4c0a0dab 1-55
+build/p0p1-functional-20261020/legacy-pair-invalid-lpfull020a.json
+  s_0d2cd4d3236cb1::t_afbb42eb898b02 1-107
+build/p0p1-functional-20261020/native-gateway-invalid-gwp020a.json
+  s_0d2cd4d3236cb1::t_7c4a46e8ab1adb 1
+build/p0p1-functional-20261020/native-gateway-invalid-gwp020b.json
+  s_0d2cd4d3236cb1::t_78f37c2218f336 1
+build/p0p1-functional-20261020/node-recovery-invalid-rcv020a.json
+  s_0d2cd4d3236cb1::t_6ad2964cd501e1 1-74
+build/p0p1-functional-20261020/node-recovery-native-rcv020b.json
+  s_0d2cd4d3236cb1::t_e46116ed744f95 1-197
+build/p0p1-functional-20261020/node-recovery-verification.json
+  s_0d2cd4d3236cb1::t_692d0cfb366a6e 1-229
+build/p0p1-functional-20261020/shared-checkpoint-verification.json
+  s_0d2cd4d3236cb1::t_481aa8e622c3e4 1-271
+build/p0p1-functional-20261020/shared-native-cross-os-scp020e.json
+  s_0d2cd4d3236cb1::t_1af6c980d47d0c 1-228
+build/p0p1-functional-20261020/shared-native-invalid-scp020a.json
+  s_0d2cd4d3236cb1::t_41aa6c7bc7793a 1-90
+build/p0p1-functional-20261020/shared-native-invalid-scp020b.json
+  s_0d2cd4d3236cb1::t_1bffea1b5fa517 1-80
+build/p0p1-functional-20261020/shared-native-invalid-scp020c.json
+  s_0d2cd4d3236cb1::t_7b5894ab11a70f 1-127
+build/p0p1-functional-20261020/shared-native-scp020d-target-unknown.json
+  s_0d2cd4d3236cb1::t_42c984fe00d849 1-225
+build/pg-fixture-boundaries-20261022/local-evidence.json
+  s_0d2cd4d3236cb1::t_82d1c36ade6fec 1-24
+cmd/data-gateway/main.go
+  s_0d2cd4d3236cb1::t_6c7ff44c35bdbc 1-41
+cmd/metadata-migrate/cutover_regression_test.go
+  s_0d2cd4d3236cb1::t_9daab2d086dfbb 1-355
+cmd/metadata-migrate/main.go
+  s_0d2cd4d3236cb1::t_cb273f21c85fed 1-59
+cmd/metadata-migrate/main_test.go
+  s_0d2cd4d3236cb1::t_a4b7e8352b8e46 1-248
+cmd/node-agent/main.go
+  s_0d2cd4d3236cb1::t_c5d76b1dd12f3b 1-108
+cmd/node-agent/reconcile_stopped_test.go
+  s_0d2cd4d3236cb1::t_3eadba11181a77 1-308
+cmd/node-agent/reconciliation_output.go
+  s_0d2cd4d3236cb1::t_d81623d13d9a5c 1-126
+cmd/node-agent/reconciliation_output_test.go
+  s_0d2cd4d3236cb1::t_4cd9cea794740e 1-206
+cmd/node-agent/recovery.go
+  s_0d2cd4d3236cb1::t_b2bcde2ff048b7 1-143
+cmd/node-agent/recovery_test.go
+  s_0d2cd4d3236cb1::t_3227652685429a 1-104
+cmd/qualification-fixture/assets.go
+  s_0d2cd4d3236cb1::t_3f933799ea182d 1-83
+cmd/qualification-fixture/certificates.go
+  s_0d2cd4d3236cb1::t_b74185b256f67e 1-70
+cmd/qualification-fixture/main.go
+  s_0d2cd4d3236cb1::t_2e4fb03087006c 1-390
+cmd/qualification-fixture/postgres_test.go
+  s_0d2cd4d3236cb1::t_0272d544369250 1-87
+cmd/qualification-fixture/process.go
+  s_0d2cd4d3236cb1::t_eadab0cff17ed1 1-233
+cmd/qualification-fixture/readiness.go
+  s_0d2cd4d3236cb1::t_f631e9ea8e8293 1-93
+cmd/qualification-fixture/readiness_test.go
+  s_0d2cd4d3236cb1::t_8bfed788569be2 1-13
+cmd/qualification-fixture/storage.go
+  s_0d2cd4d3236cb1::t_fd3bcdba466c1a 1-256
+cmd/qualification-fixture/storage_port_test.go
+  s_0d2cd4d3236cb1::t_bd13e1ffd8f06c 1-88
+cmd/sandboxd/main.go
+  s_0d2cd4d3236cb1::t_c38c77dfe7f087 1-75
+contributions/envd-rotation-issue.md
+  s_0d2cd4d3236cb1::t_7c91addd887734 1-47
+docs/.gitignore
+  s_0d2cd4d3236cb1::t_ed1f7bbf50aa05 1-3
+docs/.vitepress/config.mts
+  s_0d2cd4d3236cb1::t_4cbce8df6f1d38 1-71
+docs/.vitepress/theme/Home.vue
+  s_0d2cd4d3236cb1::t_1ce611f5baa9ea 1-61
+docs/.vitepress/theme/index.ts
+  s_0d2cd4d3236cb1::t_6d612d1ee66b86 1-11
+docs/.vitepress/theme/style.css
+  s_0d2cd4d3236cb1::t_34e371ea28d39e 1-98
+docs/concepts/architecture.md
+  s_0d2cd4d3236cb1::t_04ee297e1a57d2 1-124
+docs/concepts/lifecycle.md
+  s_0d2cd4d3236cb1::t_7b72f4ceceeb91 1-108
+docs/development/contributing.md
+  s_0d2cd4d3236cb1::t_2d751016a9e47d 1-76
+docs/development/documentation-design.md
+  s_0d2cd4d3236cb1::t_c4725a46ed7b1e 1-44
+docs/development/documentation.md
+  s_0d2cd4d3236cb1::t_02f01c38de78bd 1-92
+docs/getting-started/installation.md
+  s_0d2cd4d3236cb1::t_fb6f25be8d1956 1-115
+docs/getting-started/overview.md
+  s_0d2cd4d3236cb1::t_3b36f34d52b3fb 1-51
+docs/getting-started/quickstart.md
+  s_0d2cd4d3236cb1::t_0374abb4de0ed0 1-200
+docs/guides/checkpoints.md
+  s_0d2cd4d3236cb1::t_daa54f95c127f3 1-217
+docs/guides/commands-and-files.md
+  s_0d2cd4d3236cb1::t_107508d7ad330e 1-241
+docs/guides/create-intents.md
+  s_0d2cd4d3236cb1::t_049798c7aab38d 1-151
+docs/guides/pty-and-watch.md
+  s_0d2cd4d3236cb1::t_b31d87cb5ecc2a 1-203
+docs/guides/storage.md
+  s_0d2cd4d3236cb1::t_58a517481944d4 1-165
+docs/guides/templates.md
+  s_0d2cd4d3236cb1::t_8aba85ad386ab8 1-195
+docs/index.md
+  s_0d2cd4d3236cb1::t_298e4bc0cc4028 1-21
+docs/operations/backup-and-recovery.md
+  s_0d2cd4d3236cb1::t_8892989a17c4cc 1-123
+docs/operations/day-two.md
+  s_0d2cd4d3236cb1::t_ff5f4aa8f30e94 1-132
+docs/operations/deployment.md
+  s_0d2cd4d3236cb1::t_dbaa09ee89edd0 1-113
+docs/operations/security.md
+  s_0d2cd4d3236cb1::t_0cfe9b0610f6c9 1-109
+docs/operations/troubleshooting.md
+  s_0d2cd4d3236cb1::t_44d56f0df27860 1-112
+docs/operations/upgrades.md
+  s_0d2cd4d3236cb1::t_1f0a1d8a1e8dd7 1-103
+docs/package-lock.json
+  s_0d2cd4d3236cb1::t_80d9fddf27da9d 1-2640
+docs/package.json
+  s_0d2cd4d3236cb1::t_775f21764527c4 1-20
+docs/public/mark.svg
+  s_0d2cd4d3236cb1::t_f90e6657d93d93 1
+docs/public/readme/checkpoints.svg
+  s_0d2cd4d3236cb1::t_32d3047a2d650c 1
+docs/public/readme/checks-dark.svg
+  s_0d2cd4d3236cb1::t_253645589cb248 1-6
+docs/public/readme/checks.svg
+  s_0d2cd4d3236cb1::t_10f3a141081a61 1-6
+docs/public/readme/diagnostics.svg
+  s_0d2cd4d3236cb1::t_f4abbcd176b605 1
+docs/public/readme/hero-dark.svg
+  s_0d2cd4d3236cb1::t_e7175cfb9f38e4 1-28
+docs/public/readme/hero-light.svg
+  s_0d2cd4d3236cb1::t_1dc35a3d51ebc7 1-28
+docs/public/readme/intents.svg
+  s_0d2cd4d3236cb1::t_f948f7845be48b 1
+docs/public/readme/isolation-badge-dark.svg
+  s_0d2cd4d3236cb1::t_440614bf1e1cb9 1-6
+docs/public/readme/isolation-badge.svg
+  s_0d2cd4d3236cb1::t_f887d4fdcfe410 1-6
+docs/public/readme/isolation.svg
+  s_0d2cd4d3236cb1::t_7a05ee25834b05 1
+docs/public/readme/sdk-badge-dark.svg
+  s_0d2cd4d3236cb1::t_445081d767ff8c 1-6
+docs/public/readme/sdk-badge.svg
+  s_0d2cd4d3236cb1::t_fe453910e99034 1-6
+docs/public/readme/sdk.svg
+  s_0d2cd4d3236cb1::t_064cc0fd779d76 1
+docs/public/readme/stage-dark.svg
+  s_0d2cd4d3236cb1::t_c41fc7f249dc2c 1-6
+docs/public/readme/stage.svg
+  s_0d2cd4d3236cb1::t_1721da5a8f0ff7 1-6
+docs/public/readme/templates.svg
+  s_0d2cd4d3236cb1::t_b87360b41c4f40 1
+docs/reference/api.md
+  s_0d2cd4d3236cb1::t_cc4d2a25c2eabd 1-325
+docs/reference/compatibility.md
+  s_0d2cd4d3236cb1::t_04d5b29491787f 1-56
+docs/reference/configuration.md
+  s_0d2cd4d3236cb1::t_7fa90786c42b1d 1-251
+docs/reference/limits.md
+  s_0d2cd4d3236cb1::t_356ce8fa34236d 1-55
+docs/reference/operational-contracts.md
+  s_0d2cd4d3236cb1::t_270dac203e4298 1-37
+docs/scripts/check-links.mjs
+  s_0d2cd4d3236cb1::t_ef8b92a2cf0449 1-95
+docs/scripts/check-links.test.mjs
+  s_0d2cd4d3236cb1::t_b136337dfff3bc 1-62
+docs/scripts/preview.mjs
+  s_0d2cd4d3236cb1::t_ff3db6b1b5a10a 1-26
+docs/scripts/preview.test.mjs
+  s_0d2cd4d3236cb1::t_1a660ae21f1a54 1-25
+go.mod
+  s_0d2cd4d3236cb1::t_f8649a1bdac1ab 1-53
+go.sum
+  s_0d2cd4d3236cb1::t_200ab7db8d7478 1-122
+history/author-rewrite-map.tsv
+  s_0d2cd4d3236cb1::t_f38bac94f0da71 1-107
+internal/checkpointstore/allocation_fault_test.go
+  s_0d2cd4d3236cb1::t_7ec80aea510c03 1-126
+internal/checkpointstore/allocation_test.go
+  s_0d2cd4d3236cb1::t_11042810854184 1-243
+internal/checkpointstore/config.go
+  s_0d2cd4d3236cb1::t_fd73cd1fc940cd 1-140
+internal/checkpointstore/filesystem.go
+  s_0d2cd4d3236cb1::t_9bfcb726dc5ceb 1-222
+internal/checkpointstore/lifecycle_test.go
+  s_0d2cd4d3236cb1::t_cfd7066015f595 1-233
+internal/checkpointstore/multipart.go
+  s_0d2cd4d3236cb1::t_d0e4b1cf055aae 1-85
+internal/checkpointstore/multipart_test.go
+  s_0d2cd4d3236cb1::t_a8c4e43cd4a45b 1-305
+internal/checkpointstore/protected.go
+  s_0d2cd4d3236cb1::t_12751f3f27c099 1-81
+internal/checkpointstore/protected_test.go
+  s_0d2cd4d3236cb1::t_da6bf1ac7cb744 1-39
+internal/checkpointstore/reader.go
+  s_0d2cd4d3236cb1::t_83b24567526b7d 1-96
+internal/checkpointstore/reader_test.go
+  s_0d2cd4d3236cb1::t_33ddce393b35f5 1-116
+internal/checkpointstore/store.go
+  s_0d2cd4d3236cb1::t_cfc9eb6e81b943 1-395
+internal/checkpointstore/store_test.go
+  s_0d2cd4d3236cb1::t_45f912886702e2 1-610
+internal/checkpointstore/types.go
+  s_0d2cd4d3236cb1::t_52cdada3570868 1-130
+internal/core/execution.go
+  s_0d2cd4d3236cb1::t_f68f41c3e20dd1 1-73
+internal/core/model.go
+  s_0d2cd4d3236cb1::t_258868b47af613 1-146
+internal/core/model_test.go
+  s_0d2cd4d3236cb1::t_7e0917e498f627 1-41
+internal/datagateway/config.go
+  s_0d2cd4d3236cb1::t_8e93a2edd88ab6 1-98
+internal/datagateway/gateway.go
+  s_0d2cd4d3236cb1::t_8af9b79c47b059 1-178
+internal/datagateway/gateway_test.go
+  s_0d2cd4d3236cb1::t_a81a2d3ee170f3 1-355
+internal/datagateway/handler.go
+  s_0d2cd4d3236cb1::t_985cb238209271 1-110
+internal/diagnostics/model.go
+  s_0d2cd4d3236cb1::t_1dc2d4196e24f7 1-125
+internal/guestproxy/policy.go
+  s_0d2cd4d3236cb1::t_dafcc96f0d285e 1-106
+internal/guestproxy/policy_test.go
+  s_0d2cd4d3236cb1::t_a1e827cc923c15 1-84
+internal/imagedeploy/builder.go
+  s_0d2cd4d3236cb1::t_797052d109fb1d 1-372
+internal/imagedeploy/builder_test.go
+  s_0d2cd4d3236cb1::t_de6e649b738373 1-575
+internal/imagedeploy/custody.go
+  s_0d2cd4d3236cb1::t_e589e22d3a740a 1-67
+internal/imagedeploy/diagnostics.go
+  s_0d2cd4d3236cb1::t_0f7c35c1be194f 1-80
+internal/imagedeploy/diagnostics_test.go
+  s_0d2cd4d3236cb1::t_a725e8102c2c65 1-213
+internal/imagedeploy/manager.go
+  s_0d2cd4d3236cb1::t_71dcda8dee3771 1-666
+internal/imagedeploy/manager_test.go
+  s_0d2cd4d3236cb1::t_615c11ce695a39 1-611
+internal/imagedeploy/model.go
+  s_0d2cd4d3236cb1::t_b82e7136da2486 1-156
+internal/imagedeploy/process.go
+  s_0d2cd4d3236cb1::t_3b374dd695579d 1-110
+internal/imagedeploy/reference.go
+  s_0d2cd4d3236cb1::t_82a06c0bfe5718 1-59
+internal/imagespec/spec.go
+  s_0d2cd4d3236cb1::t_5db979d6d56d2b 1-108
+internal/legacymetadata/export.go
+  s_0d2cd4d3236cb1::t_beef73dabaa242 1-678
+internal/legacymetadata/publish_linux.go
+  s_0d2cd4d3236cb1::t_b2e3eef52c1d7b 1-7
+internal/legacymetadata/recovery.go
+  s_0d2cd4d3236cb1::t_27456d43beaebe 1-47
+internal/nodeagent/admission.go
+  s_0d2cd4d3236cb1::t_98aa7dd2b7423e 1-59
+internal/nodeagent/admission_ambiguity_test.go
+  s_0d2cd4d3236cb1::t_c310f54b562c43 1-79
+internal/nodeagent/agent.go
+  s_0d2cd4d3236cb1::t_f5332b5092c858 1-486
+internal/nodeagent/agent_test.go
+  s_0d2cd4d3236cb1::t_db3ba84e04e853 1-405
+internal/nodeagent/application_proof.go
+  s_0d2cd4d3236cb1::t_6f7cc742fff9cc 1-25
+internal/nodeagent/boundary_regression_test.go
+  s_0d2cd4d3236cb1::t_1d8b13aa7d6c02 1-160
+internal/nodeagent/capture_completion_test.go
+  s_0d2cd4d3236cb1::t_ac1f67e2c3737e 1-87
+internal/nodeagent/catalog.go
+  s_0d2cd4d3236cb1::t_fac07581009b17 1-333
+internal/nodeagent/checkpoint_capture.go
+  s_0d2cd4d3236cb1::t_08a2494ec4bd60 1-98
+internal/nodeagent/checkpoint_cleanup.go
+  s_0d2cd4d3236cb1::t_3034fbf0491b38 1-252
+internal/nodeagent/checkpoint_cleanup_test.go
+  s_0d2cd4d3236cb1::t_d601226f17ceaa 1-303
+internal/nodeagent/checkpoint_custody.go
+  s_0d2cd4d3236cb1::t_08f944f731a800 1-62
+internal/nodeagent/checkpoint_cut.go
+  s_0d2cd4d3236cb1::t_b9a5b9ddbc972b 1-128
+internal/nodeagent/checkpoint_envelope.go
+  s_0d2cd4d3236cb1::t_549732e6fdac33 1-15
+internal/nodeagent/checkpoint_fixture_test.go
+  s_0d2cd4d3236cb1::t_8a9ce6ab75868f 1-470
+internal/nodeagent/checkpoint_import.go
+  s_0d2cd4d3236cb1::t_d42b11c57155d3 1-428
+internal/nodeagent/checkpoint_manifest.go
+  s_0d2cd4d3236cb1::t_f21135c22c0afa 1-101
+internal/nodeagent/checkpoint_prepare_test.go
+  s_0d2cd4d3236cb1::t_dd46767d4dbdb7 1-54
+internal/nodeagent/checkpoint_protocol.go
+  s_0d2cd4d3236cb1::t_f1512132659dc3 1-109
+internal/nodeagent/checkpoint_publish.go
+  s_0d2cd4d3236cb1::t_1e07a74e860ab2 1-164
+internal/nodeagent/checkpoint_receipt.go
+  s_0d2cd4d3236cb1::t_e2c3188e0f052a 1-100
+internal/nodeagent/checkpoint_recovery.go
+  s_0d2cd4d3236cb1::t_84db668cf7a5df 1-141
+internal/nodeagent/checkpoint_responsibility_test.go
+  s_0d2cd4d3236cb1::t_8aa4f2831bf5e1 1-98
+internal/nodeagent/checkpoint_restore_reentry_test.go
+  s_0d2cd4d3236cb1::t_c0ff0a1391df6a 1-94
+internal/nodeagent/checkpoint_restore_result.go
+  s_0d2cd4d3236cb1::t_418f41be49b886 1-35
+internal/nodeagent/checkpoint_review_test.go
+  s_0d2cd4d3236cb1::t_786b94857fc488 1-121
+internal/nodeagent/checkpoint_schema.go
+  s_0d2cd4d3236cb1::t_8372689c9fda98 1-155
+internal/nodeagent/checkpoint_schema_test.go
+  s_0d2cd4d3236cb1::t_8df3f249d37666 1-326
+internal/nodeagent/checkpoint_scope.go
+  s_0d2cd4d3236cb1::t_ea4e3ff7d01b4a 1-1149
+internal/nodeagent/checkpoint_sqlite.go
+  s_0d2cd4d3236cb1::t_c112b60cac1793 1-192
+internal/nodeagent/checkpoint_staging_test.go
+  s_0d2cd4d3236cb1::t_18978d1f17ad98 1-726
+internal/nodeagent/checkpoint_stream.go
+  s_0d2cd4d3236cb1::t_5beb2f3a1a21b9 1-103
+internal/nodeagent/checkpoint_target.go
+  s_0d2cd4d3236cb1::t_95524229bc4571 1-33
+internal/nodeagent/checkpoint_witness.go
+  s_0d2cd4d3236cb1::t_6abe0b4f0e11cd 1-37
+internal/nodeagent/checkpoints_test.go
+  s_0d2cd4d3236cb1::t_f85db2b23733ee 1-525
+internal/nodeagent/client.go
+  s_0d2cd4d3236cb1::t_931d7268fb1bdc 1-170
+internal/nodeagent/completion_lifetime.go
+  s_0d2cd4d3236cb1::t_c7246e23f8200f 1-73
+internal/nodeagent/completion_lifetime_test.go
+  s_0d2cd4d3236cb1::t_2c4267cc04cd96 1-79
+internal/nodeagent/completion_witness.go
+  s_0d2cd4d3236cb1::t_5e983881c48ca8 1-143
+internal/nodeagent/config.go
+  s_0d2cd4d3236cb1::t_17c065462e8541 1-169
+internal/nodeagent/create_result.go
+  s_0d2cd4d3236cb1::t_1c70bfe271812c 1-256
+internal/nodeagent/create_result_test.go
+  s_0d2cd4d3236cb1::t_fa1916063105eb 1-740
+internal/nodeagent/data.go
+  s_0d2cd4d3236cb1::t_4ac5b042f0b213 1-147
+internal/nodeagent/data_client.go
+  s_0d2cd4d3236cb1::t_e6dd4f79b35004 1-51
+internal/nodeagent/data_client_test.go
+  s_0d2cd4d3236cb1::t_3bb812cd5fb0f5 1-139
+internal/nodeagent/data_test.go
+  s_0d2cd4d3236cb1::t_005d7e61e8f961 1-97
+internal/nodeagent/diagnostic_staging.go
+  s_0d2cd4d3236cb1::t_69c028f8dcd6ac 1-83
+internal/nodeagent/diagnostic_staging_test.go
+  s_0d2cd4d3236cb1::t_1333d523057347 1-192
+internal/nodeagent/diagnostic_validation.go
+  s_0d2cd4d3236cb1::t_3862702dbfd321 1-266
+internal/nodeagent/diagnostic_validation_test.go
+  s_0d2cd4d3236cb1::t_aae5c744b96b08 1-192
+internal/nodeagent/diagnostics.go
+  s_0d2cd4d3236cb1::t_7527f7185c48f9 1-374
+internal/nodeagent/diagnostics_backlog.go
+  s_0d2cd4d3236cb1::t_8f1c2ac7c88469 1-156
+internal/nodeagent/diagnostics_backlog_test.go
+  s_0d2cd4d3236cb1::t_89e104d17be026 1-225
+internal/nodeagent/diagnostics_test.go
+  s_0d2cd4d3236cb1::t_747dabe9cf3fe8 1-550
+internal/nodeagent/executor.go
+  s_0d2cd4d3236cb1::t_15a51521ae6724 1-883
+internal/nodeagent/fencing_test.go
+  s_0d2cd4d3236cb1::t_c24ed9a9dabb2b 1-194
+internal/nodeagent/identity.go
+  s_0d2cd4d3236cb1::t_aa13369f047493 1-32
+internal/nodeagent/identity_test.go
+  s_0d2cd4d3236cb1::t_0243a43cdc6c4d 1-126
+internal/nodeagent/import.go
+  s_0d2cd4d3236cb1::t_2354e83bdb9463 1-161
+internal/nodeagent/import_directory.go
+  s_0d2cd4d3236cb1::t_1bff1b03450026 1-103
+internal/nodeagent/import_directory_schema_test.go
+  s_0d2cd4d3236cb1::t_b524ce25ab1538 1-49
+internal/nodeagent/import_lifetime_test.go
+  s_0d2cd4d3236cb1::t_ab6a104db5daf8 1-61
+internal/nodeagent/import_merge.go
+  s_0d2cd4d3236cb1::t_d6e943ece579de 1-159
+internal/nodeagent/import_merge_test.go
+  s_0d2cd4d3236cb1::t_aa2c14fbc0b57f 1-102
+internal/nodeagent/import_proof.go
+  s_0d2cd4d3236cb1::t_aa9e3584b1b1e8 1-111
+internal/nodeagent/import_test.go
+  s_0d2cd4d3236cb1::t_f70de6db14acd2 1-107
+internal/nodeagent/journal.go
+  s_0d2cd4d3236cb1::t_2fe7eaf46edac3 1-235
+internal/nodeagent/methods.go
+  s_0d2cd4d3236cb1::t_908e0ae75c5ad2 1-175
+internal/nodeagent/paired_checkpoint.go
+  s_0d2cd4d3236cb1::t_c72f689456ed6c 1-459
+internal/nodeagent/paired_checkpoint_test.go
+  s_0d2cd4d3236cb1::t_6ec33a5135e3e3 1-482
+internal/nodeagent/paired_restore.go
+  s_0d2cd4d3236cb1::t_094059334cc750 1-240
+internal/nodeagent/paired_scope.go
+  s_0d2cd4d3236cb1::t_d10fabc4db1ec8 1-85
+internal/nodeagent/paired_scope_test.go
+  s_0d2cd4d3236cb1::t_c41e512f8b9075 1-64
+internal/nodeagent/policy_test.go
+  s_0d2cd4d3236cb1::t_4724df3648b347 1-54
+internal/nodeagent/protocol_hardening_test.go
+  s_0d2cd4d3236cb1::t_54826ae7ed3e27 1-99
+internal/nodeagent/quiescence.go
+  s_0d2cd4d3236cb1::t_e769dbc9a09758 1-23
+internal/nodeagent/reconcile.go
+  s_0d2cd4d3236cb1::t_9ddbf8d077f4ec 1-448
+internal/nodeagent/reconcile_scope_test.go
+  s_0d2cd4d3236cb1::t_3178b4d9235bbe 1-58
+internal/nodeagent/reconcile_stopped.go
+  s_0d2cd4d3236cb1::t_26bd87f9cd5de1 1-39
+internal/nodeagent/reconcile_test.go
+  s_0d2cd4d3236cb1::t_c6670d3033b3d0 1-277
+internal/nodeagent/recovery.go
+  s_0d2cd4d3236cb1::t_18f502fd4dc557 1-152
+internal/nodeagent/restore_busy_test.go
+  s_0d2cd4d3236cb1::t_ee503bd5e6d79d 1-44
+internal/nodeagent/runtime_test.go
+  s_0d2cd4d3236cb1::t_caf1f040687f71 1-54
+internal/nodeagent/service.go
+  s_0d2cd4d3236cb1::t_82e683095e6dc5 1-112
+internal/nodeagent/staging_config_test.go
+  s_0d2cd4d3236cb1::t_e94315d773f633 1-105
+internal/nodeagent/staging_metadata.go
+  s_0d2cd4d3236cb1::t_58cdfb8e32545c 1-37
+internal/nodeagent/startup_recovery.go
+  s_0d2cd4d3236cb1::t_7466e9de2ba88a 1-23
+internal/nodeagent/storage.go
+  s_0d2cd4d3236cb1::t_db0924fd1b83cb 1-16
+internal/nodeagent/storage_binding_test.go
+  s_0d2cd4d3236cb1::t_6e0c9bc7b8b76f 1-273
+internal/nodeagent/template_checkpoint.go
+  s_0d2cd4d3236cb1::t_5ea1f5262f61af 1-97
+internal/nodeagent/template_delivery_native_test.go
+  s_0d2cd4d3236cb1::t_a96cdda2e07482 1-327
+internal/nodeagent/template_routing.go
+  s_0d2cd4d3236cb1::t_e0c64905832689 1-336
+internal/nodeagent/templates.go
+  s_0d2cd4d3236cb1::t_bfe4699116b0f4 1-480
+internal/nodeagent/templates_test.go
+  s_0d2cd4d3236cb1::t_95151c83186ee6 1-464
+internal/nodeagent/timeout_test.go
+  s_0d2cd4d3236cb1::t_8ac1f0ee95ef85 1-96
+internal/nodeagent/wire.go
+  s_0d2cd4d3236cb1::t_bb9f8c3e10ac60 1-280
+internal/server/admission_hint_regression_test.go
+  s_0d2cd4d3236cb1::t_184a1e3a6d2457 1-79
+internal/server/checkpoints.go
+  s_0d2cd4d3236cb1::t_8460a33b8e26c3 1-242
+internal/server/checkpoints_test.go
+  s_0d2cd4d3236cb1::t_003b4397d7bc37 1-241
+internal/server/config.go
+  s_0d2cd4d3236cb1::t_43b2b3e83e047a 1-37
+internal/server/controller_http_test.go
+  s_0d2cd4d3236cb1::t_573d3bc514eeb9 1-743
+internal/server/create_intent.go
+  s_0d2cd4d3236cb1::t_7f2862386ffaac 1-500
+internal/server/create_intent_test.go
+  s_0d2cd4d3236cb1::t_4d774512bed96a 1-870
+internal/server/diagnostic_staging_test.go
+  s_0d2cd4d3236cb1::t_d0acb94dc183e6 1-69
+internal/server/diagnostics.go
+  s_0d2cd4d3236cb1::t_79b3f39cce6ec4 1-219
+internal/server/diagnostics_test.go
+  s_0d2cd4d3236cb1::t_790063da536bf8 1-1017
+internal/server/execution.go
+  s_0d2cd4d3236cb1::t_38430f552bf700 1-464
+internal/server/image_deployments.go
+  s_0d2cd4d3236cb1::t_7fe90b17b321c2 1-348
+internal/server/image_deployments_test.go
+  s_0d2cd4d3236cb1::t_51694fd8f86d9a 1-611
+internal/server/list.go
+  s_0d2cd4d3236cb1::t_afa48c68bbf318 1-162
+internal/server/nodes.go
+  s_0d2cd4d3236cb1::t_26fb79ca5a430c 1-431
+internal/server/proxy.go
+  s_0d2cd4d3236cb1::t_e61b94588bc190 1-16
+internal/server/routing_hardening_test.go
+  s_0d2cd4d3236cb1::t_d7acf51a4991b5 1-432
+internal/server/server.go
+  s_0d2cd4d3236cb1::t_ce79f7382e3a9d 1-599
+internal/staging/copy.go
+  s_0d2cd4d3236cb1::t_c305ab90ceae7a 1-89
+internal/staging/snapshot.go
+  s_0d2cd4d3236cb1::t_e60334a8dfd7a2 1-48
+internal/staging/staging.go
+  s_0d2cd4d3236cb1::t_3e432bd7744cce 1-82
+internal/store/execution_migration.go
+  s_0d2cd4d3236cb1::t_5c8d4af1f72303 1-308
+internal/store/import.go
+  s_0d2cd4d3236cb1::t_82ef3372975319 1-253
+internal/store/import_test.go
+  s_0d2cd4d3236cb1::t_69aaa5bcd685f5 1-97
+internal/store/lifecycle.go
+  s_0d2cd4d3236cb1::t_4b479269d99964 1-23
+internal/store/nodes.go
+  s_0d2cd4d3236cb1::t_abcbd8eb9320b2 1-332
+internal/store/owner.go
+  s_0d2cd4d3236cb1::t_9c132b48f5b892 1-30
+internal/store/postgres.go
+  s_0d2cd4d3236cb1::t_d36545606a0129 1-314
+internal/store/postgres_test.go
+  s_0d2cd4d3236cb1::t_d74d8ffdaeccb8 1-269
+internal/store/schema.go
+  s_0d2cd4d3236cb1::t_9a6174eceeae3c 1-119
+internal/store/sqlite_policy_migration.go
+  s_0d2cd4d3236cb1::t_03e1d8bd34cacf 1-102
+internal/store/store.go
+  s_0d2cd4d3236cb1::t_5727df8a51538c 1-66
+internal/store/store_test.go
+  s_0d2cd4d3236cb1::t_2e4738191d6bb8 1-221
+internal/testpg/testpg.go
+  s_0d2cd4d3236cb1::t_623579a03d119a 1-146
+internal/testpg/testpg_test.go
+  s_0d2cd4d3236cb1::t_12b4bdf7df7afc 1-252
+internal/worker/active_inspect_test.go
+  s_0d2cd4d3236cb1::t_9cc27ba2684497 1-50
+internal/worker/admission_test.go
+  s_0d2cd4d3236cb1::t_beb350584302f0 1-619
+internal/worker/application.go
+  s_0d2cd4d3236cb1::t_6986cde09a81bc 1-243
+internal/worker/application_test.go
+  s_0d2cd4d3236cb1::t_a03c2f7f7229c6 1-303
+internal/worker/bootstrap.go
+  s_0d2cd4d3236cb1::t_a517ec1467bf0b 1-107
+internal/worker/bootstrap_test.go
+  s_0d2cd4d3236cb1::t_76394f46fc5e3a 1-212
+internal/worker/checkpoint_alias.go
+  s_0d2cd4d3236cb1::t_b94e05215d34a1 1-448
+internal/worker/checkpoint_alias_test.go
+  s_0d2cd4d3236cb1::t_192db36b3b63d3 1-776
+internal/worker/checkpoint_archive.go
+  s_0d2cd4d3236cb1::t_e6ec91a29c1f5a 1-252
+internal/worker/checkpoint_archive_test.go
+  s_0d2cd4d3236cb1::t_b72ee1fd219e22 1-185
+internal/worker/checkpoint_graph.go
+  s_0d2cd4d3236cb1::t_86dbf6e2008955 1-75
+internal/worker/checkpoint_graph_test.go
+  s_0d2cd4d3236cb1::t_46483a73146421 1-179
+internal/worker/checkpoint_header.go
+  s_0d2cd4d3236cb1::t_d506993986b3b7 1-251
+internal/worker/checkpoint_header_test.go
+  s_0d2cd4d3236cb1::t_ec22b96818e0fb 1-353
+internal/worker/checkpoint_import_creator_linux.go
+  s_0d2cd4d3236cb1::t_770ea184d93f07 1-315
+internal/worker/checkpoint_import_creator_test.go
+  s_0d2cd4d3236cb1::t_7fbeff1f276144 1-271
+internal/worker/checkpoint_import_fence.go
+  s_0d2cd4d3236cb1::t_ead27003ca703d 1-264
+internal/worker/checkpoint_import_fence_test.go
+  s_0d2cd4d3236cb1::t_3133b44a39ff96 1-245
+internal/worker/checkpoint_import_quiescence_linux.go
+  s_0d2cd4d3236cb1::t_ff0dbad448d84e 1-370
+internal/worker/checkpoint_inventory.go
+  s_0d2cd4d3236cb1::t_c098afb69dd1b9 1-187
+internal/worker/checkpoint_inventory_test.go
+  s_0d2cd4d3236cb1::t_eda743ff4e3786 1-202
+internal/worker/checkpoint_prepare.go
+  s_0d2cd4d3236cb1::t_cc6067a050ac2c 1-36
+internal/worker/checkpoint_runtime.go
+  s_0d2cd4d3236cb1::t_9a7a08eb340850 1-210
+internal/worker/checkpoint_runtime_test.go
+  s_0d2cd4d3236cb1::t_3f6c70ef4f3dcc 1-129
+internal/worker/checkpoint_transfer.go
+  s_0d2cd4d3236cb1::t_943ed45159d66b 1-186
+internal/worker/config.go
+  s_0d2cd4d3236cb1::t_6994c2d60d70ec 1-38
+internal/worker/disk.go
+  s_0d2cd4d3236cb1::t_bb65925a9cf44b 1-131
+internal/worker/disk_test.go
+  s_0d2cd4d3236cb1::t_7ce3f0304f821f 1-73
+internal/worker/engine.go
+  s_0d2cd4d3236cb1::t_b3c43962dab3bf 1-24
+internal/worker/exact_target_exists_test.go
+  s_0d2cd4d3236cb1::t_4a02a315240119 1-98
+internal/worker/execution_proof.go
+  s_0d2cd4d3236cb1::t_fb7bf2035a8710 1-69
+internal/worker/lifecycle.go
+  s_0d2cd4d3236cb1::t_7e5bc2ad910eb1 1-503
+internal/worker/native.go
+  s_0d2cd4d3236cb1::t_1e613b45bcd456 1-559
+internal/worker/native_socket_linux.go
+  s_0d2cd4d3236cb1::t_4466121c026420 1-23
+internal/worker/native_socket_linux_test.go
+  s_0d2cd4d3236cb1::t_880235abfd1890 1-92
+internal/worker/pool_custody.go
+  s_0d2cd4d3236cb1::t_15dd7459736336 1-73
+internal/worker/proof_worker.go
+  s_0d2cd4d3236cb1::t_26c7094e2dad98 1-19
+internal/worker/recovery_proof.go
+  s_0d2cd4d3236cb1::t_d612bf2aecab15 1-50
+internal/worker/resource_diagnostics.go
+  s_0d2cd4d3236cb1::t_5e50d35f685422 1-72
+internal/worker/resource_diagnostics_test.go
+  s_0d2cd4d3236cb1::t_b35afe84ec9319 1-188
+internal/worker/resource_policy_regression_test.go
+  s_0d2cd4d3236cb1::t_880dda431a9f16 1-225
+internal/worker/resources.go
+  s_0d2cd4d3236cb1::t_896f15dad6762f 1-920
+internal/worker/resources_admission_test.go
+  s_0d2cd4d3236cb1::t_676d5e969e32c1 1-219
+internal/worker/resources_empty_test.go
+  s_0d2cd4d3236cb1::t_2876ac9f31694c 1-55
+internal/worker/resources_identity_test.go
+  s_0d2cd4d3236cb1::t_06c620f94f69cd 1-67
+internal/worker/resources_linux.go
+  s_0d2cd4d3236cb1::t_7fa92442886a74 1-438
+internal/worker/resources_linux_test.go
+  s_0d2cd4d3236cb1::t_88455e183cc122 1-166
+internal/worker/staging_anchor.go
+  s_0d2cd4d3236cb1::t_a28ac49b69947e 1-239
+internal/worker/staging_authority.go
+  s_0d2cd4d3236cb1::t_9a84fe7abcb57c 1-878
+internal/worker/staging_bootstrap.go
+  s_0d2cd4d3236cb1::t_e1ecae9a989c94 1-167
+internal/worker/staging_bound_database.go
+  s_0d2cd4d3236cb1::t_2276d7d5c52b60 1-24
+internal/worker/staging_config.go
+  s_0d2cd4d3236cb1::t_8eaeea022024f9 1-241
+internal/worker/staging_config_test.go
+  s_0d2cd4d3236cb1::t_a900f4b99a92de 1-147
+internal/worker/staging_control.go
+  s_0d2cd4d3236cb1::t_c3227a814faf42 1-317
+internal/worker/staging_control_decision.go
+  s_0d2cd4d3236cb1::t_c23042024c609c 1-63
+internal/worker/staging_control_guard_test.go
+  s_0d2cd4d3236cb1::t_566cb1657f8ab7 1-130
+internal/worker/staging_control_origin.go
+  s_0d2cd4d3236cb1::t_071c43b52f5793 1-17
+internal/worker/staging_control_origin_test.go
+  s_0d2cd4d3236cb1::t_4089206a48cc3f 1-34
+internal/worker/staging_control_plan.go
+  s_0d2cd4d3236cb1::t_5a55f2f8fdc73b 1-147
+internal/worker/staging_control_sqlite.go
+  s_0d2cd4d3236cb1::t_d8ac32ada3610b 1-46
+internal/worker/staging_control_types.go
+  s_0d2cd4d3236cb1::t_82937e977c11ec 1-88
+internal/worker/staging_downgrade.go
+  s_0d2cd4d3236cb1::t_4c9cc68e77d2ec 1-29
+internal/worker/staging_environment_linux.go
+  s_0d2cd4d3236cb1::t_a1661f2cec6853 1-71
+internal/worker/staging_io.go
+  s_0d2cd4d3236cb1::t_9b23840a1c6ebe 1-50
+internal/worker/staging_journal.go
+  s_0d2cd4d3236cb1::t_66d5e15400f4ed 1-268
+internal/worker/staging_metadata.go
+  s_0d2cd4d3236cb1::t_9f78167acc552f 1-242
+internal/worker/staging_metadata_test.go
+  s_0d2cd4d3236cb1::t_c92cc3d3ba2ada 1-114
+internal/worker/staging_profile_linux.go
+  s_0d2cd4d3236cb1::t_304e02dda6adff 1-312
+internal/worker/staging_provision.go
+  s_0d2cd4d3236cb1::t_d14a77b2e25b2f 1-278
+internal/worker/staging_provision_feedback_test.go
+  s_0d2cd4d3236cb1::t_6346d5c0b6c5d3 1-45
+internal/worker/staging_qualification_backend_test.go
+  s_0d2cd4d3236cb1::t_f0a34db80fcd48 1-143
+internal/worker/staging_qualification_cli_test.go
+  s_0d2cd4d3236cb1::t_f37c1337a7b54b 1-542
+internal/worker/staging_qualification_clone_test.go
+  s_0d2cd4d3236cb1::t_9670ad3e73d8b7 1-95
+internal/worker/staging_qualification_control_test.go
+  s_0d2cd4d3236cb1::t_71d4630db8fc07 1-162
+internal/worker/staging_qualification_directory_test.go
+  s_0d2cd4d3236cb1::t_d1ea7d1c1eef7c 1-99
+internal/worker/staging_qualification_fixture_test.go
+  s_0d2cd4d3236cb1::t_8d7dbbb5fbdbea 1-268
+internal/worker/staging_qualification_paired_test.go
+  s_0d2cd4d3236cb1::t_65800e2d1f8f95 1-292
+internal/worker/staging_qualification_process_test.go
+  s_0d2cd4d3236cb1::t_03dcfd3b5ff662 1-342
+internal/worker/staging_qualification_root_test.go
+  s_0d2cd4d3236cb1::t_8339695527efa5 1-131
+internal/worker/staging_qualification_rootio_test.go
+  s_0d2cd4d3236cb1::t_e5d834199382ce 1-345
+internal/worker/staging_qualification_suite_test.go
+  s_0d2cd4d3236cb1::t_53fff2aff71177 1-570
+internal/worker/staging_qualification_test.go
+  s_0d2cd4d3236cb1::t_fb4cf3032a2468 1-890
+internal/worker/staging_quota_linux.go
+  s_0d2cd4d3236cb1::t_5da21b17f742c8 1-191
+internal/worker/staging_recovery.go
+  s_0d2cd4d3236cb1::t_728fb70be0dd76 1-349
+internal/worker/staging_recovery_start.go
+  s_0d2cd4d3236cb1::t_9d4ecfeb313fd3 1-32
+internal/worker/staging_restart.go
+  s_0d2cd4d3236cb1::t_af0a319c8a8398 1-191
+internal/worker/staging_scope_guard.go
+  s_0d2cd4d3236cb1::t_8e6e67ce1475fb 1-26
+internal/worker/staging_sqlite_bundled.go
+  s_0d2cd4d3236cb1::t_f1b717de5ce615 1-5
+internal/worker/staging_sqlite_external.go
+  s_0d2cd4d3236cb1::t_c655525e62bf8b 1-5
+internal/worker/staging_stopped.go
+  s_0d2cd4d3236cb1::t_e7ba2dabec08f5 1-70
+internal/worker/staging_transfer.go
+  s_0d2cd4d3236cb1::t_70b30d7cbd3c1f 1-416
+internal/worker/staging_transfer_guard.go
+  s_0d2cd4d3236cb1::t_7bd9a5b07a9ab9 1-117
+internal/worker/staging_transfer_guard_test.go
+  s_0d2cd4d3236cb1::t_a4a6a000709865 1-166
+internal/worker/staging_transfer_start.go
+  s_0d2cd4d3236cb1::t_153cfb31aa50ac 1-78
+internal/worker/startup_queries_test.go
+  s_0d2cd4d3236cb1::t_4b3d082a39b22f 1-194
+internal/worker/stopped_pool.go
+  s_0d2cd4d3236cb1::t_592d0d6da424db 1-393
+internal/worker/stopped_pool_test.go
+  s_0d2cd4d3236cb1::t_60b6326308c450 1-196
+internal/worker/storage.go
+  s_0d2cd4d3236cb1::t_1d4f159661897a 1-337
+internal/worker/storage_test.go
+  s_0d2cd4d3236cb1::t_8ec3c41a9435ed 1-351
+internal/worker/storage_thaw_test.go
+  s_0d2cd4d3236cb1::t_e30afe0667cf26 1-56
+internal/worker/template_install.go
+  s_0d2cd4d3236cb1::t_8fb3f36cce7d2e 1-295
+internal/worker/template_install_test.go
+  s_0d2cd4d3236cb1::t_1fcc038847f8ef 1-629
+internal/worker/template_runtime_test.go
+  s_0d2cd4d3236cb1::t_16d1b54c044283 1-178
+internal/worker/template_source.go
+  s_0d2cd4d3236cb1::t_0bb2b683b66905 1-363
+internal/worker/template_source_test.go
+  s_0d2cd4d3236cb1::t_c21999c9c1eaec 1-294
+operations/README.md
+  s_0d2cd4d3236cb1::t_f2090e8e159020 1-383
+operations/cache-budget-contract.md
+  s_0d2cd4d3236cb1::t_181a4336d1017c 1-215
+operations/config_test.go
+  s_0d2cd4d3236cb1::t_47375665127ce3 1-169
+operations/controller-ha-contract.md
+  s_0d2cd4d3236cb1::t_8451254ad53874 1-121
+operations/controller-host-capacity-contract.md
+  s_0d2cd4d3236cb1::t_4d77eea2504d99 1-97
+operations/data-gateway.example.json
+  s_0d2cd4d3236cb1::t_9e102a27be685b 1-22
+operations/diagnostics.md
+  s_0d2cd4d3236cb1::t_7fd475703441d2 1-130
+operations/envd-version-contract.md
+  s_0d2cd4d3236cb1::t_7600cb327961e5 1-207
+operations/node-agent.example.json
+  s_0d2cd4d3236cb1::t_bbe01a7087a951 1-60
+operations/release-chain-trust.md
+  s_0d2cd4d3236cb1::t_86256cae219f20 1-158
+operations/resource-windows.md
+  s_0d2cd4d3236cb1::t_51eb98c0e7f387 1-306
+operations/sdk-support.md
+  s_0d2cd4d3236cb1::t_74e0beeebce867 1-111
+operations/staging-profile.md
+  s_0d2cd4d3236cb1::t_3819951173c4c8 1-62
+patches/cube-v0.7.2-proxy-node-ip.json
+  s_0d2cd4d3236cb1::t_5ac23251a0f7e1 1-24
+patches/cube-v0.7.2-secret-argv.patch
+  s_0d2cd4d3236cb1::t_97fd8e4c96adf4 1-92
+patches/envd-access-token-rotation.patch
+  s_0d2cd4d3236cb1::t_748d54ff417535 1-586
+patches/envd-listen-first-scanner.patch
+  s_0d2cd4d3236cb1::t_02dbee7d1b2cd6 1-599
+patches/envd-native-mmds-gate.patch
+  s_0d2cd4d3236cb1::t_04e33a8324e05b 1-215
+patches/envd-process-clean-env.patch
+  s_0d2cd4d3236cb1::t_8e2533c3607bd6 1-1162
+patches/envd-storage-bootstrap.patch
+  s_0d2cd4d3236cb1::t_047cbe10dccdd2 1-535
+patches/msb-accepted-run-receipt.patch
+  s_0d2cd4d3236cb1::t_af3c7fb17e2e58 1-708
+patches/msb-exact-target-exists.patch
+  s_0d2cd4d3236cb1::t_327d4b5abe9d50 1-544
+patches/msb-image-leaf-profiling.patch
+  s_0d2cd4d3236cb1::t_3f9de8cb95023a 1-122
+patches/msb-list-exact-name.patch
+  s_0d2cd4d3236cb1::t_72105d325ab445 1-475
+patches/msb-outbound-smoltcp-nodelay.patch
+  s_0d2cd4d3236cb1::t_f01c91b402ed29 1-10
+patches/msb-pinned-oci-spec-source.patch
+  s_0d2cd4d3236cb1::t_9c35322e735c39 1-20
+patches/msb-published-ports-readiness.patch
+  s_0d2cd4d3236cb1::t_222f2ca9f54dd8 1-622
+patches/msb-restore-active-inspect.patch
+  s_0d2cd4d3236cb1::t_e0f5921ccdcbdd 1-308
+patches/msb-startup-profiling.patch
+  s_0d2cd4d3236cb1::t_9c85ee6e628027 1-233
+patches/msb-upstream-nodelay.patch
+  s_0d2cd4d3236cb1::t_1c63fdb5dfa57f 1-15
+patches/oci-spec-bounded-tag-validation.patch
+  s_0d2cd4d3236cb1::t_8083eba58fd3f3 1-84
+patches/worker-active-inspect.patch
+  s_0d2cd4d3236cb1::t_4ddd5f7248ce42 1-175
+patches/worker-exact-target-exists.patch
+  s_0d2cd4d3236cb1::t_0dd5fea111fe12 1-173
+patches/worker-node-resource-admission.patch
+  s_0d2cd4d3236cb1::t_c6c061c25c5a7e 1-3438
+patches/worker-startup-queries.patch
+  s_0d2cd4d3236cb1::t_c159a11d0f1255 1-521
+scripts/build-envd-rotation.sh
+  s_0d2cd4d3236cb1::t_351b32eecaebb2 1-71
+scripts/build-msb-active-inspect.sh
+  s_0d2cd4d3236cb1::t_4a8008912fed75 1-15
+scripts/build-msb-exact-target-exists.sh
+  s_0d2cd4d3236cb1::t_4c9e7b40271b5d 1-14
+scripts/build-msb-node-run-receipt.sh
+  s_0d2cd4d3236cb1::t_af30e9ad88ff0b 1-27
+scripts/build-msb-nodelay.sh
+  s_0d2cd4d3236cb1::t_e40d2b7b555850 1-66
+scripts/build-msb-outbound-smoltcp-nodelay.sh
+  s_0d2cd4d3236cb1::t_9c695505745d95 1-14
+scripts/build-msb-published-ports.sh
+  s_0d2cd4d3236cb1::t_36366021b6a2d8 1-12
+scripts/build-msb-reference-parser.sh
+  s_0d2cd4d3236cb1::t_9c58f070373eec 1-80
+scripts/build-msb-startup-profiling.sh
+  s_0d2cd4d3236cb1::t_b896ef25fc013b 1-59
+scripts/build-msb-startup-queries.sh
+  s_0d2cd4d3236cb1::t_e870288bcd7ce4 1-20
+scripts/merge-gate.sh
+  s_0d2cd4d3236cb1::t_f0f618fe6f2572 1-51
+scripts/prepare-sdk-s3-template.py
+  s_0d2cd4d3236cb1::t_caac702db5a012 1-1133
+scripts/resource_window.py
+  s_0d2cd4d3236cb1::t_6ca15676e4f568 1-778
+scripts/resource_window_runner.py
+  s_0d2cd4d3236cb1::t_892112e8d837e0 1-206
+scripts/resource_window_wait.py
+  s_0d2cd4d3236cb1::t_41f2dbcbca717e 1-261
+scripts/test_prepare_sdk_s3_template.py
+  s_0d2cd4d3236cb1::t_dcefa4a3b2b305 1-906
+scripts/test_resource_window.py
+  s_0d2cd4d3236cb1::t_b05ad907fcf1ba 1-635
+scripts/test_resource_window_runner.py
+  s_0d2cd4d3236cb1::t_b2135f93596412 1-252
+scripts/test_resource_window_wait.py
+  s_0d2cd4d3236cb1::t_e3c66a07d3afbe 1-688
+validation/checkpoint-backend/authority_test.go
+  s_0d2cd4d3236cb1::t_4151857c58ece9 1-77
+validation/checkpoint-backend/boundaries_test.go
+  s_0d2cd4d3236cb1::t_17fa4bdb35d9bc 1-347
+validation/checkpoint-backend/cmd/main.go
+  s_0d2cd4d3236cb1::t_b83886ff9348ac 1-124
+validation/checkpoint-backend/config.go
+  s_0d2cd4d3236cb1::t_90023df1878d78 1-201
+validation/checkpoint-backend/run.go
+  s_0d2cd4d3236cb1::t_5b739a7422c66d 1-932
+validation/checkpoint-backend/run_test.go
+  s_0d2cd4d3236cb1::t_48caafb42fa99f 1-478
+validation/create-intents/acceptance.mjs
+  s_0d2cd4d3236cb1::t_75722074a227fe 1-747
+validation/create-intents/case-plan.json
+  s_0d2cd4d3236cb1::t_bb458a1d127d62 1-81
+validation/create-intents/review_evidence_checks.py
+  s_0d2cd4d3236cb1::t_68621adf83ecce 1-80
+validation/image-deployments/acceptance.py
+  s_0d2cd4d3236cb1::t_6dc306f19699f1 1-912
+validation/image-deployments/application.py
+  s_0d2cd4d3236cb1::t_3ac0a7f0c573a2 1-48
+validation/image-deployments/registry.py
+  s_0d2cd4d3236cb1::t_b065ce95ba012c 1-131
+validation/image-deployments/test_acceptance.py
+  s_0d2cd4d3236cb1::t_f1eed4a480b97c 1-110
+validation/merge_gate.py
+  s_0d2cd4d3236cb1::t_cf69b1c0edc8c4 1-95
+validation/paired-compatibility-plan.json
+  s_0d2cd4d3236cb1::t_fc368b6afab24f 1-76
+validation/paired-schema-compat.py
+  s_0d2cd4d3236cb1::t_59222d2df9d1ff 1-861
+validation/pki-renewal/certificates.go
+  s_0d2cd4d3236cb1::t_b4545ff70c5ac3 1-90
+validation/pki-renewal/cleanup_test.go
+  s_0d2cd4d3236cb1::t_322f56811a122c 1-167
+validation/pki-renewal/cmd/main.go
+  s_0d2cd4d3236cb1::t_23be1819a27345 1-37
+validation/pki-renewal/consumer.go
+  s_0d2cd4d3236cb1::t_163ac4708dbd67 1-665
+validation/pki-renewal/consumer_test.go
+  s_0d2cd4d3236cb1::t_63ff693c073381 1-63
+validation/pki-renewal/gateway_test.go
+  s_0d2cd4d3236cb1::t_441048e881e94e 1-171
+validation/qualification/Makefile
+  s_0d2cd4d3236cb1::t_72e1dd7593f30c 1-11
+validation/qualification/README.md
+  s_0d2cd4d3236cb1::t_39bd4f1e28f955 1-271
+validation/qualification/ci_pg_gate.py
+  s_0d2cd4d3236cb1::t_99c287f166067d 1-248
+validation/qualification/run.py
+  s_0d2cd4d3236cb1::t_dbc4c819f4f8ce 1-472
+validation/qualification/test_ci_pg_gate.py
+  s_0d2cd4d3236cb1::t_aecde858dfd8c7 1-184
+validation/qualification/test_run.py
+  s_0d2cd4d3236cb1::t_c44ec321bd602b 1-858
+validation/release-compatibility.py
+  s_0d2cd4d3236cb1::t_529b39590e41d7 1-448
+validation/release_compatibility_test.py
+  s_0d2cd4d3236cb1::t_8ba82e7747bd29 1-511
+validation/resource-window-session-acceptance.py
+  s_0d2cd4d3236cb1::t_cf451ac7478b5c 1-165
+validation/sdk-command-contract/acceptance.mjs
+  s_0d2cd4d3236cb1::t_2e2ec7f0c7de6e 1-571
+validation/sdk-file-contract/consumer.mjs
+  s_0d2cd4d3236cb1::t_42953f0be94f93 1-419
+validation/sdk-file-contract/contract.mjs
+  s_0d2cd4d3236cb1::t_572b89084a7ff5 1-193
+validation/sdk-file-contract/contract.test.mjs
+  s_0d2cd4d3236cb1::t_844dd0149599dc 1-280
+validation/sdk-file-contract/package.json
+  s_0d2cd4d3236cb1::t_cadca571aef9c4 1-11
+validation/sdk-file-contract/source-evidence.json
+  s_0d2cd4d3236cb1::t_6d23508fe01e29 1-61
+validation/sdk-interactions/run.mjs
+  s_0d2cd4d3236cb1::t_c2beaa8cba3318 1-243
+validation/sdk-interactions/run.test.mjs
+  s_0d2cd4d3236cb1::t_9493f04b036fe1 1-136
+validation/sdk-pty-contract/acceptance.mjs
+  s_0d2cd4d3236cb1::t_992008be52c1ac 1-373
+validation/sdk-watch-contract/acceptance.mjs
+  s_0d2cd4d3236cb1::t_32bca00ae35fab 1-432
+validation/sdk/.gitignore
+  s_0d2cd4d3236cb1::t_67bb24d95e1fd3 1
+validation/sdk/.npmrc
+  s_0d2cd4d3236cb1::t_6eb6874385c656 1-3
+validation/sdk/acceptance.mjs
+  s_0d2cd4d3236cb1::t_9995c912bcba30 1-560
+validation/sdk/data-gateway.mjs
+  s_0d2cd4d3236cb1::t_a7a685630d0a57 1-147
+validation/sdk/image-deployments.mjs
+  s_0d2cd4d3236cb1::t_225245da32f5fb 1-103
+validation/sdk/node-recovery.mjs
+  s_0d2cd4d3236cb1::t_54c5d1588c3e15 1-148
+validation/sdk/package-lock.json
+  s_0d2cd4d3236cb1::t_84f776ca14ad8b 1-281
+validation/sdk/package.json
+  s_0d2cd4d3236cb1::t_262ce04ded15e0 1-13
+validation/sdk/shared-checkpoint.mjs
+  s_0d2cd4d3236cb1::t_062373ceeee658 1-432
+validation/sdk/tracked-undici.mjs
+  s_0d2cd4d3236cb1::t_48ffcdb970a904 1-15
+validation/sdk/transport-lifecycle.mjs
+  s_0d2cd4d3236cb1::t_87120110967cd5 1-28
+validation/storage-modes/core-controls.mjs
+  s_0d2cd4d3236cb1::t_e5c75909fd7be1 1-37
+validation/storage-modes/none.mjs
+  s_0d2cd4d3236cb1::t_8bb70713cf7910 1-84
+validation/templates/acceptance.py
+  s_0d2cd4d3236cb1::t_1d6b6d215ca673 1-151
+validation/test_merge_gate.py
+  s_0d2cd4d3236cb1::t_0058d83f5487a9 1-166
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5898777f82d021354638133cb1c37a2b053d22a1",
+  "prompts": {},
+  "sessions": {
+    "s_0d2cd4d3236cb1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16e61-c5e4-7011-8fcb-8aeafb69eadd",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

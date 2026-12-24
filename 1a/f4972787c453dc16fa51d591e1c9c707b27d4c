@@ -1,0 +1,41 @@
+patches/msb-startup-profiling.patch
+  s_8ef3cefca4932b::t_17ee2d958fe907 144-165,167-182
+  s_8ef3cefca4932b::t_88eb8195904752 183-201,203-230,232-233
+  s_8ef3cefca4932b::t_87932fa62d735c 67-80,88
+  s_8ef3cefca4932b::t_484301e8635516 1-61,63-66,82-87,89-92,94-108,110-142
+  s_0a9554fa6c93f7::t_f4e5dcf3aea365 62,81,93,109,143,166,202,231
+SANDBOX_PLAN.md
+  s_0a9554fa6c93f7::t_2dcd4d4fe20c01 1291-1292
+  s_0a9554fa6c93f7::t_c488694f9fde05 1293-1294
+  s_0a9554fa6c93f7::t_cc1379beaab848 1274-1290,1295-1356
+scripts/build-msb-startup-profiling.sh
+  s_8ef3cefca4932b::t_6df8ea8cfceeda 39
+  s_8ef3cefca4932b::t_3979deba33ac34 1-19,21-26,34-37,46-49,51-55
+  s_8ef3cefca4932b::t_c08e15f4cbafde 20
+  s_8ef3cefca4932b::t_52dae89ab854e8 27-33
+  s_0a9554fa6c93f7::t_0fca8536c5943c 38,40-45,50,56-59
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1af4972787c453dc16fa51d591e1c9c707b27d4c",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    },
+    "s_8ef3cefca4932b": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13d7d-3c33-70dc-adc3-597e42bd15f8",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}

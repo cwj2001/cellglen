@@ -1,0 +1,65 @@
+.github/workflows/secret-scan.yml
+  s_efb7b9779fe740::t_1e7b47fcd84cf9 1-44,47-79,83-95,99-138,152-172
+  s_6edbf7a5e52e8e::t_5393c1a0876df9 45-46,139-151
+  s_6edbf7a5e52e8e::t_f9f6bb0cf2eac9 80-82,96-98,173-176
+CONTRIBUTING.md
+  s_6edbf7a5e52e8e::t_b3e619553712ca 13-19,29-64
+  s_6edbf7a5e52e8e::t_fff61f5e1eb97c 65-68
+scripts/scan-secrets.py
+  s_efb7b9779fe740::t_5c7cb60bd69c3f 1-119
+  s_6edbf7a5e52e8e::t_aa504d8f3e7508 120-129
+NOTICE
+  s_6edbf7a5e52e8e::t_673ef7991bc1ec 1-42
+scripts/test_scan_secrets.py
+  s_efb7b9779fe740::t_2bbb0d83b8118e 222-224
+  s_efb7b9779fe740::t_19d4806676b500 1-8,10-74,143-169,171-174,180,182-221,225-247
+  s_6edbf7a5e52e8e::t_10cb29a2beb0b1 9,75-142
+  s_6edbf7a5e52e8e::t_369d6c4e46c37e 170,175-179,181,248-271
+.gitleaks.toml
+  s_efb7b9779fe740::t_23d83804ad1bdf 1-8,10-15
+  s_6edbf7a5e52e8e::t_809f3552620381 9,16-41
+LICENSE
+  s_6edbf7a5e52e8e::t_2b4ace55a8b63f 1-202
+SANDBOX_PLAN.md
+  s_4232e31bfc9e1b::t_9f34b1df1ea308 3-4,240,273,561,603,1785,1871,1940,1948,1975,1977,2035,2045,2051,2059-2060,2062,2086,2733,3645
+BENCHMARK_REPORT.md
+  s_6edbf7a5e52e8e::t_4c04dece770e15 3-4,31,200
+README.md
+  s_6edbf7a5e52e8e::t_356e10352c78b2 145-147
+history/author-rewrite-map.tsv
+  s_6edbf7a5e52e8e::t_78596a718e17cc 1
+operations/release-chain-trust.md
+  s_6edbf7a5e52e8e::t_45bc6267371168 24-38,61,150-151,153-155,163-167
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e0eef00215076d3b468432adbfb1074d1b0a1936",
+  "prompts": {},
+  "sessions": {
+    "s_4232e31bfc9e1b": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1821c-3610-767a-9f4f-ab4c200266e3",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_6edbf7a5e52e8e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18206-6936-7567-a9d4-f02814e0129d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_efb7b9779fe740": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1821c-3667-7750-928b-57e532977b03",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

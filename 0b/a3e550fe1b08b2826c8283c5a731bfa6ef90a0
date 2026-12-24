@@ -1,0 +1,24 @@
+validation/sdk/egress-custody.test.mjs
+  s_be92b2124a486a::t_a1108d84b51245 11,16-43
+validation/sdk/egress-contract.mjs
+  s_be92b2124a486a::t_5f29aa094940c0 22-24,26,33,36
+  s_be92b2124a486a::t_42d0036a48bcef 25
+validation/egress/README.md
+  s_be92b2124a486a::t_3b56455f908f99 46-47
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0ba3e550fe1b08b2826c8283c5a731bfa6ef90a0",
+  "prompts": {},
+  "sessions": {
+    "s_be92b2124a486a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c8c2-41eb-7006-8fa9-5ee5e5c7fc43",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

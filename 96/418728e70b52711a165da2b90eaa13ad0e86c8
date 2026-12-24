@@ -1,0 +1,96 @@
+README.md
+  s_deb394f1426d96::t_c63a8f48e43ae5 86-92
+  s_deb394f1426d96::t_587fdee17817c5 9,41
+docs/concepts/lifecycle.md
+  s_deb394f1426d96::t_b0b0cae17db3e7 94-98,104-120
+docs/getting-started/quickstart.md
+  s_deb394f1426d96::t_bec19261bbc762 3,5,10-11,14
+docs/guides/checkpoints.md
+  s_deb394f1426d96::t_523a2cd539eb35 161
+  s_deb394f1426d96::t_5ff03d5858fcf8 162-163
+  s_deb394f1426d96::t_4601a49ff57625 35,55,59,61
+docs/reference/compatibility.md
+  s_9ae4b1a4fc81d3::t_d140c07155c8c6 3,5,9,11-15,17,25,27,29,36-47,59,61,63,69,72,99-102
+docs/.vitepress/theme/Home.vue
+  s_deb394f1426d96::t_dbeffac0a53a1a 24-25,29,32
+docs/concepts/architecture.md
+  s_bccf8bf1d3a2f6::t_940d5831369d21 72,120-125
+docs/getting-started/configuration.md
+  s_deb394f1426d96::t_013cdc7ad7f088 7,15,24-25,31,33
+docs/getting-started/installation.md
+  s_bccf8bf1d3a2f6::t_aae1a1000cf84b 57,59,75,77,107
+docs/getting-started/overview.md
+  s_bccf8bf1d3a2f6::t_891c728e7b3e94 70
+docs/guides/application-http.md
+  s_bccf8bf1d3a2f6::t_2b414034ec81fe 116,137
+docs/guides/commands-and-files.md
+  s_bccf8bf1d3a2f6::t_c6b2d9ecb89ffd 214,337
+docs/guides/create-intents.md
+  s_deb394f1426d96::t_53451637aedbdf 121,163
+docs/guides/pty-and-watch.md
+  s_bccf8bf1d3a2f6::t_1de1b7e6dbdf45 5
+docs/guides/templates.md
+  s_deb394f1426d96::t_2b4291b615908a 48,79,177,214
+docs/operations/backup-and-recovery.md
+  s_deb394f1426d96::t_430f1d5f666f6c 79,84,86,90
+docs/operations/day-two.md
+  s_deb394f1426d96::t_5d945fb9852057 5,131
+docs/operations/deployment.md
+  s_deb394f1426d96::t_50a0674ca96424 9,88,92,134
+docs/operations/security.md
+  s_9ae4b1a4fc81d3::t_9b3f382403563f 7,53
+docs/operations/troubleshooting.md
+  s_deb394f1426d96::t_6606815ab74fd9 27,58,267,277,281,283,285,287,289
+docs/operations/upgrades.md
+  s_deb394f1426d96::t_193a691d4fed2b 9,86,124
+docs/public/readme/sdk-badge.svg
+  s_deb394f1426d96::t_725355799fa228 1-2
+docs/reference/api.md
+  s_deb394f1426d96::t_143cde27510e97 185-186,193-198,444
+docs/reference/configuration.md
+  s_312d43f734ff42::t_c90dc0ceb6fc98 27,31
+docs/reference/limits.md
+  s_312d43f734ff42::t_3f14861ec817bd 3,12-13,39,43,57,59
+docs/reference/operational-contracts.md
+  s_312d43f734ff42::t_dfc1d658315901 14,17,37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "96418728e70b52711a165da2b90eaa13ad0e86c8",
+  "prompts": {},
+  "sessions": {
+    "s_312d43f734ff42": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1980a-72c1-7188-b6ba-222e3effb27e",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_9ae4b1a4fc81d3": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19879-c2f7-7247-baed-c9941068886d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_bccf8bf1d3a2f6": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19863-e114-7164-997b-38bf913f620d",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

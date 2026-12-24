@@ -1,0 +1,225 @@
+internal/guestproxy/stream_transport_test.go
+  s_56132def9f9260::t_801fa50625653a 1-722
+internal/server/execution_capacity.go
+  s_56132def9f9260::t_801fa50625653a 44,59-64,74-93,178-201,235-248,252-253,261-265,267,271-276
+internal/nodeagent/data.go
+  s_56132def9f9260::t_801fa50625653a 55-58,103,111-112,114,117-123,126-162,176-181
+internal/worker/fc_driver.go
+  s_56132def9f9260::t_801fa50625653a 27-29,47-48,52-55,57-68,71
+internal/guestproxy/stream_test.go
+  s_56132def9f9260::t_801fa50625653a 1-895
+internal/datagateway/handler.go
+  s_56132def9f9260::t_801fa50625653a 59-64,67,88,92-93,96-101
+internal/nodeagent/checkpoint_protocol.go
+  s_56132def9f9260::t_801fa50625653a 64-81
+internal/server/disk_quota_placement_test.go
+  s_56132def9f9260::t_801fa50625653a 1-219
+internal/server/checkpoints.go
+  s_56132def9f9260::t_801fa50625653a 8,126,132-151,155,170,183
+internal/worker/disk_quota.go
+  s_56132def9f9260::t_801fa50625653a 1-847
+internal/nodeagent/data_stream_test.go
+  s_56132def9f9260::t_801fa50625653a 1-612
+internal/worker/fc_envd.go
+  s_56132def9f9260::t_801fa50625653a 193
+internal/nodeagent/data_stream_http_test.go
+  s_56132def9f9260::t_801fa50625653a 1-331
+internal/worker/application.go
+  s_56132def9f9260::t_801fa50625653a 73-77,81,85-88,181-185,205
+internal/nodeagent/integrity_settlement_test.go
+  s_56132def9f9260::t_a8999ac0eb340f 6-8,13
+  s_56132def9f9260::t_d3525d1665c475 148-198
+  s_a45461de9ccd0d::t_6de650924c6f6b 199
+internal/nodeagent/data_stream.go
+  s_56132def9f9260::t_801fa50625653a 1-199
+internal/nodeagent/placement.go
+  s_56132def9f9260::t_801fa50625653a 55-79,126,132-178,222,225-248,288,305-306,348-350,352,359-361,371,379-382,408-422,424-425,442-462
+internal/worker/pool_custody.go
+  s_56132def9f9260::t_801fa50625653a 15-17
+internal/nodeagent/data_stream_lifetime_test.go
+  s_56132def9f9260::t_801fa50625653a 1-564
+internal/worker/resources.go
+  s_56132def9f9260::t_801fa50625653a 56-58,75,96-97,133-141,178-180,190,194-196,221,227-238,318-320,382-400,474-479,500,509,511-517,521,524-529,543-552,557,639-663,666-668,673-685,688,691-693,695-710,712,716-734,750-768,794-811,886-889,902-903,907-908,917-918,931-947,974-984,986,989,991-1014,1025-1027,1031,1033-1038,1044,1046-1047,1056-1060,1068-1081,1093,1095-1098,1107-1118,1135-1143,1154-1172,1179-1184,1256-1267,1327-1329
+internal/worker/disk_quota_linux.go
+  s_56132def9f9260::t_801fa50625653a 1-214
+internal/diagnostics/metrics_test.go
+  s_56132def9f9260::t_801fa50625653a 147-234
+internal/datagateway/stream_test.go
+  s_56132def9f9260::t_801fa50625653a 1-286
+internal/nodeagent/config_fields.go
+  s_56132def9f9260::t_801fa50625653a 18,21-46
+internal/server/templates.go
+  s_56132def9f9260::t_801fa50625653a 1-94
+validation/http-publication/guest-app/stream_test.go
+  s_56132def9f9260::t_801fa50625653a 1-564
+internal/nodeagent/executor.go
+  s_56132def9f9260::t_801fa50625653a 397-406,627-629,1023-1025
+docs/operations/backup-and-recovery.md
+  s_56132def9f9260::t_801fa50625653a 133-134
+validation/http-publication/guest-app/main.go
+  s_56132def9f9260::t_801fa50625653a 30-37,131-133
+internal/nodeagent/egress_integrity.go
+  s_56132def9f9260::t_e19a7a2323451b 51
+internal/deploymentcheck/checker.go
+  s_56132def9f9260::t_801fa50625653a 290-297,336,362-363,369-380,390-392
+CONTRIBUTING.md
+  s_56132def9f9260::t_801fa50625653a 3,5-8,10,12-16,18,20,22-25,27-28,30,32-102,110-118
+internal/nodeagent/application_proof.go
+  s_56132def9f9260::t_801fa50625653a 18-29
+docs/reference/limits.md
+  s_56132def9f9260::t_801fa50625653a 21-22,33
+internal/server/server.go
+  s_56132def9f9260::t_801fa50625653a 93,225-227,229,334-342,346-354,375,383,389
+internal/nodeagent/diagnostic_validation.go
+  s_56132def9f9260::t_801fa50625653a 32,167,192-209,214
+docs/guides/templates.md
+  s_56132def9f9260::t_801fa50625653a 8-12,23,25-33,80-140,193-195
+internal/guestproxy/stream.go
+  s_56132def9f9260::t_801fa50625653a 1-464
+internal/server/controller_http_test.go
+  s_56132def9f9260::t_801fa50625653a 344-345
+internal/server/nodes.go
+  s_56132def9f9260::t_801fa50625653a 194-196,201-202,298
+internal/nodeagent/suspension.go
+  s_56132def9f9260::t_801fa50625653a 266
+validation/http-publication/guest-app/stream.go
+  s_56132def9f9260::t_801fa50625653a 1-398
+internal/nodeagent/journal.go
+  s_56132def9f9260::t_801fa50625653a 174
+internal/nodeagent/remote_suspension.go
+  s_56132def9f9260::t_801fa50625653a 413,420-437,439-446,449-462,474
+internal/worker/fc_checkpoint_import.go
+  s_56132def9f9260::t_801fa50625653a 44,48-70,73-75,80-82,85-92,94-96,100-102,107-109,114-116,121-123,126-135,190-196,217,229,235,244,291,313,334
+internal/core/model.go
+  s_56132def9f9260::t_801fa50625653a 154-158
+docs/operations/troubleshooting.md
+  s_56132def9f9260::t_801fa50625653a 269-271
+docs/reference/configuration.md
+  s_56132def9f9260::t_801fa50625653a 55,151,169,181-182,203,233-234,245,254-259,266,276,361-388,538,546
+.github/workflows/regression.yml
+  s_56132def9f9260::t_801fa50625653a 73-96,98-99,138-151
+internal/nodeagent/templates.go
+  s_56132def9f9260::t_801fa50625653a 4,6-7,12,16-90,103-108,112-137
+internal/server/multi_template_test.go
+  s_56132def9f9260::t_801fa50625653a 1-708
+internal/vmm/firecracker/driver.go
+  s_56132def9f9260::t_801fa50625653a 72-75,106-113,129-133
+internal/worker/fc_snapshot.go
+  s_56132def9f9260::t_801fa50625653a 12-43,45,53-63,66-68,74-82,128,134-138,150-160
+internal/worker/fc_template.go
+  s_56132def9f9260::t_801fa50625653a 8,14,18-26,31-35,37,39-52,54-58,60-90,94-100,103-135,149-165,167-174,179,181-212,220-225,230,236,277-282,312-327
+validation/http-publication/test_run_contract.py
+  s_56132def9f9260::t_801fa50625653a 61-62
+validation/http-publication/run_contract.py
+  s_56132def9f9260::t_801fa50625653a 315-316
+docs/guides/application-http.md
+  s_56132def9f9260::t_801fa50625653a 106-108
+internal/nodeagent/checkpoint_publish.go
+  s_56132def9f9260::t_801fa50625653a 56,74-85,89-91,94,99-101,121-133,137,142,148,154,163,166,171,177,180-182,185,194,204,212-218
+internal/nodeagent/data_stream_clock_linux.go
+  s_56132def9f9260::t_801fa50625653a 1-86
+internal/nodeagent/lifetime.go
+  s_56132def9f9260::t_801fa50625653a 85,101,132-144,147-149
+internal/nodeagent/multi_template_test.go
+  s_56132def9f9260::t_801fa50625653a 1-358
+internal/worker/fc_engine.go
+  s_56132def9f9260::t_801fa50625653a 11,26,62-66,70,73,76,81-152,155-173,473,479-494,508-516,518-519,532-537,541-545,685-689,694,784
+internal/worker/resources_linux.go
+  s_56132def9f9260::t_801fa50625653a 42-46,480-485
+  s_56132def9f9260::t_75b81405391351 486
+.github/pull_request_template.md
+  s_56132def9f9260::t_801fa50625653a 1,3-11,15-31,33,35,37,39,41-45
+internal/diagnostics/metrics.go
+  s_56132def9f9260::t_801fa50625653a 51-59,62-64,84-107
+  s_56132def9f9260::t_64544c33b72c9e 108
+internal/nodeagent/checkpoint_import.go
+  s_56132def9f9260::t_801fa50625653a 8,167-187,189-196,199-212,221-222,225-227,263
+internal/vmm/firecracker/rootfs.go
+  s_56132def9f9260::t_801fa50625653a 1-191
+internal/worker/fc_suspension.go
+  s_56132def9f9260::t_801fa50625653a 83,109,146,150,168,187,249,274-284,287-289,294-296,300-302,306-308,311-314,318-320,323-325,360,397,433
+internal/nodeagent/data_client.go
+  s_56132def9f9260::t_801fa50625653a 8,37
+internal/vmm/firecracker/rootfs_test.go
+  s_56132def9f9260::t_801fa50625653a 1-171,173-179
+  s_56132def9f9260::t_70cf683b2c56f4 172
+internal/worker/resource_observation.go
+  s_56132def9f9260::t_801fa50625653a 25-38,51,93-97,150-177
+  s_56132def9f9260::t_aa4beadf74bf6d 178
+internal/worker/runtime_cpu_resources.go
+  s_56132def9f9260::t_801fa50625653a 324-326,419-422
+  s_56132def9f9260::t_6bd934b9d07921 423
+internal/nodeagent/catalog.go
+  s_56132def9f9260::t_801fa50625653a 9,17-37,47,51-53,259-260
+cmd/deployment-check/multi_template_test.go
+  s_56132def9f9260::t_801fa50625653a 1-122
+internal/server/egress_test.go
+  s_56132def9f9260::t_bfd373627687bb 112-116,119
+internal/server/create_intent.go
+  s_56132def9f9260::t_801fa50625653a 402-406
+  s_56132def9f9260::t_7097fb14f5c653 407
+internal/nodeagent/checkpoint_receipt.go
+  s_56132def9f9260::t_801fa50625653a 20-31,43
+validation/http-publication/owner.py
+  s_56132def9f9260::t_801fa50625653a 1286-1287
+docs/reference/api.md
+  s_56132def9f9260::t_801fa50625653a 198,434-435,442
+internal/diagnostics/model.go
+  s_56132def9f9260::t_801fa50625653a 44-70,74-89
+internal/server/config_fields.go
+  s_56132def9f9260::t_801fa50625653a 46-72,117-122
+internal/worker/config.go
+  s_56132def9f9260::t_801fa50625653a 3-26,28-34,37-97
+internal/server/execution.go
+  s_56132def9f9260::t_801fa50625653a 35,119-229,233,247-252,259-263,266,275-279,281-287,289-290,292-309,314-348,362,365,401-408,423-427,465,477,488-490,494,530-532,537-539,581-603,606
+internal/nodeagent/export_stream_test.go
+  s_56132def9f9260::t_801fa50625653a 1-70
+internal/nodeagent/disk_quota_test.go
+  s_56132def9f9260::t_801fa50625653a 1-717
+operations/README.md
+  s_56132def9f9260::t_801fa50625653a 53-60,84-143
+  s_56132def9f9260::t_a600c7f5af23ad 144
+internal/nodeagent/diagnostics.go
+  s_56132def9f9260::t_801fa50625653a 148
+internal/nodeagent/agent.go
+  s_56132def9f9260::t_801fa50625653a 36,64-67,97,100-103,132-136,150-167,392-393,402,404-405,408-411,496
+internal/nodeagent/client.go
+  s_56132def9f9260::t_801fa50625653a 47
+internal/guestproxy/stream_transport.go
+  s_56132def9f9260::t_801fa50625653a 1-175
+internal/worker/config_fields.go
+  s_56132def9f9260::t_801fa50625653a 5,7-8,15-54,59,63-65,74,76
+  s_56132def9f9260::t_214d05ca9a55f6 75
+internal/worker/disk_quota_test.go
+  s_56132def9f9260::t_801fa50625653a 1-1132
+internal/worker/fc_checkpoint.go
+  s_56132def9f9260::t_801fa50625653a 39-43,49,70-76,81,99-108,116-133,141-157,161-174,182-190,192-195,202-205,215-217,224-226,228-255,260-287,321,377,423-429,431-438,441-460,462-463,465
+internal/worker/fc_multi_template_test.go
+  s_56132def9f9260::t_801fa50625653a 1-620
+internal/worker/resource_capacity.go
+  s_56132def9f9260::t_801fa50625653a 37-47,64-76,144-175,188-191,222-235
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "93cce93e30348afd83293120adc9eb073a9ee404",
+  "prompts": {},
+  "sessions": {
+    "s_56132def9f9260": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "c0ef2123-be2a-4851-afe3-8cbc954796e0",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_a45461de9ccd0d": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "c910489a-4316-4bc0-b2b4-fa49ef90ab18",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

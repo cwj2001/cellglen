@@ -1,0 +1,68 @@
+cmd/release-manifest/main.go
+  s_3fd141497cb855::t_eef6e8d78d5318 1-81
+internal/buildinfo/version_args_test.go
+  s_3326907d766b8e::t_c1def89f059f39 1-95
+internal/buildinfo/buildinfo_test.go
+  s_2267f607666869::t_72425075578e84 38-39,43-46,52-54,56-58
+  s_3326907d766b8e::t_92ca42e0378221 1-37,40-42,47-51,55,59-205
+operations/release-identity.md
+  s_2267f607666869::t_4f24414d2d9fdf 1-78
+validation/release_identity_test.py
+  s_2267f607666869::t_a058139c4ab833 1-7,9-27,30-32,54-65,68-70,74,98,107-127,321,338-340
+  s_2267f607666869::t_a8e629b0d217b8 8,71-72,75-78,80-97,99-106,128-145,166-245,247,250-252,254-320
+  s_2267f607666869::t_378c842ae56ed9 28-29,66,246,248-249,253
+  s_2267f607666869::t_db8c45ddd78fdb 33-53,67,73,79,146-165
+  s_2267f607666869::t_ddd86668a698ec 322-337
+operations/README.md
+  s_2267f607666869::t_dd47d74702971c 9
+cmd/release-manifest/manifest.go
+  s_3fd141497cb855::t_a08675bf24489d 86-91,112
+  s_3fd141497cb855::t_14de16246a6ea5 1-85,92-111,113-117
+cmd/release-manifest/artifacts.go
+  s_3fd141497cb855::t_0e2c1a9c59fd5f 1-158
+cmd/release-manifest/schema.go
+  s_3fd141497cb855::t_086ed2aa15fa1f 1-139
+internal/buildinfo/buildinfo.go
+  s_3326907d766b8e::t_e4d7827367fc51 1-49,53,56-61,63,65,67,73,76,88-209
+  s_3326907d766b8e::t_e97e424b148e02 50-52,54-55,62,64,66,68-72,74-75,77-87
+cmd/data-gateway/main.go
+  s_2267f607666869::t_0616bb17aa4a21 10,17-20,22-24
+cmd/metadata-migrate/main.go
+  s_2267f607666869::t_387154719cd83e 11,32-35,39-41
+cmd/node-agent/main.go
+  s_2267f607666869::t_15cf4d8b2e4162 10,20-23,25-27
+cmd/sandboxd/main.go
+  s_2267f607666869::t_88a339c0d71d04 12,20-23,25-27
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9f0896884da280dbd49a104a98605005eba0e68a",
+  "prompts": {},
+  "sessions": {
+    "s_2267f607666869": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f9c-4a77-701f-b34f-dec1aed83d5a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_3326907d766b8e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1618a-4e38-7411-b880-abf88830f442",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_3fd141497cb855": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1618a-4e6f-72e5-b2cb-8e2f725b0743",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
