@@ -12,17 +12,20 @@ import (
 )
 
 type ManagerConfig struct {
-	Store           Store
-	Driver          Driver // nil for a metadata-only control plane
+	Store  Store
+	Driver Driver // nil for a metadata-only control plane
+	// ObjectSweep opts in only for a prefix exclusively owned by this catalog.
+	ObjectSweep     bool
 	Clock           func() time.Time
 	DefaultLeaseTTL time.Duration
 }
 
 type Manager struct {
-	store  Store
-	driver Driver
-	clock  func() time.Time
-	ttl    time.Duration
+	store       Store
+	driver      Driver
+	clock       func() time.Time
+	ttl         time.Duration
+	objectSweep bool
 }
 
 func NewManager(cfg ManagerConfig) (*Manager, error) {
@@ -35,7 +38,19 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
-	return &Manager{store: cfg.Store, driver: cfg.Driver, clock: cfg.Clock, ttl: cmp.Or(cfg.DefaultLeaseTTL, DefaultLeaseTTL)}, nil
+	if cfg.ObjectSweep {
+		d, ok := cfg.Driver.(*ObjectStoreDriver)
+		if !ok {
+			return nil, invalid("object sweep requires an object driver")
+		}
+		if _, ok := cfg.Store.(objectVolumeCatalog); !ok {
+			return nil, invalid("object sweep requires a coordinated catalog")
+		}
+		if _, ok := d.cfg.Client.(objectPageClient); !ok {
+			return nil, invalid("object sweep requires a bounded object listing")
+		}
+	}
+	return &Manager{store: cfg.Store, driver: cfg.Driver, clock: cfg.Clock, ttl: cmp.Or(cfg.DefaultLeaseTTL, DefaultLeaseTTL), objectSweep: cfg.ObjectSweep}, nil
 }
 
 func (m *Manager) now() time.Time { return m.clock().UTC() }
@@ -59,7 +74,7 @@ func (m *Manager) Create(ctx context.Context, spec VolumeSpec) (Volume, error) {
 		return Volume{}, err
 	}
 	if m.driver != nil {
-		if err := m.driver.Provision(ctx, v); err != nil {
+		if err := m.changeObjectImage(ctx, v, m.driver.Provision); err != nil {
 			rollback := m.store.DeleteVolume(context.WithoutCancel(ctx), v.ID, v.Revision)
 			return Volume{}, errors.Join(err, rollback)
 		}
@@ -87,7 +102,7 @@ func (m *Manager) Delete(ctx context.Context, id string, expectedRevision uint64
 		if err != nil {
 			return err
 		}
-		if err := m.driver.Delete(ctx, v); err != nil {
+		if err := m.changeObjectImage(ctx, v, m.driver.Delete); err != nil {
 			return err
 		}
 		expectedRevision = v.Revision
@@ -183,11 +198,11 @@ func (m *Manager) ForceEvictExpiredAt(ctx context.Context, now time.Time) ([]Evi
 	return m.store.ForceEvictExpired(ctx, now.UTC())
 }
 
-func (m *Manager) activeLease(ctx context.Context, id string, token uint64) (Attachment, error) {
+func (m *Manager) activeLease(token uint64, read func() ([]Attachment, error)) (Attachment, error) {
 	if token == 0 {
 		return Attachment{}, ErrStaleFenceToken
 	}
-	leases, err := m.store.ListAttachments(ctx, id)
+	leases, err := read()
 	if err != nil {
 		return Attachment{}, err
 	}
@@ -203,23 +218,22 @@ func (m *Manager) Stage(ctx context.Context, id string, token uint64, targetDir 
 	if m.driver == nil {
 		return nil, ErrUnsupportedState
 	}
-	v, err := m.Get(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	a, err := m.activeLease(ctx, id, token)
-	if err != nil {
-		return nil, err
-	}
-	if a.State == AttachmentStateDetaching {
-		return nil, ErrUnsupportedState
-	}
-	staged, err := m.driver.Stage(ctx, v, token, targetDir)
-	if err != nil {
-		return nil, err
-	}
-	staged.ReadOnly = a.ReadOnly
-	return staged, nil
+	var staged *StagedVolume
+	err := m.withObjectVolume(ctx, id, func(v Volume, read func() ([]Attachment, error)) error {
+		a, err := m.activeLease(token, read)
+		if err != nil {
+			return err
+		}
+		if a.State == AttachmentStateDetaching {
+			return ErrUnsupportedState
+		}
+		staged, err = m.driver.Stage(ctx, v, token, targetDir)
+		if err == nil {
+			staged.ReadOnly = a.ReadOnly
+		}
+		return err
+	})
+	return staged, err
 }
 
 func (m *Manager) StageVolume(ctx context.Context, id string, token uint64, targetDir string) (*StagedVolume, error) {
@@ -236,19 +250,19 @@ func (m *Manager) RecoverStage(ctx context.Context, a Attachment, targetDir stri
 	if !ok {
 		return nil, ErrUnsupportedState
 	}
-	v, err := m.Get(ctx, a.VolumeID)
-	if err != nil {
-		return nil, err
-	}
-	staged, err := driver.recoverStage(ctx, v, a, targetDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	staged.ReadOnly = a.ReadOnly
-	return staged, nil
+	var staged *StagedVolume
+	err := m.withObjectVolume(ctx, a.VolumeID, func(v Volume, _ func() ([]Attachment, error)) error {
+		var err error
+		staged, err = driver.recoverStage(ctx, v, a, targetDir)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err == nil {
+			staged.ReadOnly = a.ReadOnly
+		}
+		return err
+	})
+	return staged, err
 }
 
 // SyncAndRelease consumes the working copy, not the lease. A retryable
@@ -260,17 +274,25 @@ func (m *Manager) SyncAndRelease(ctx context.Context, staged *StagedVolume) erro
 	if staged == nil {
 		return invalid("stage")
 	}
-	a, err := m.activeLease(ctx, staged.VolumeID, staged.FenceToken)
-	if errors.Is(err, ErrStaleFenceToken) {
-		return errors.Join(err, m.AbortStage(ctx, staged))
+	checked := false
+	err := m.withObjectVolume(ctx, staged.VolumeID, func(_ Volume, read func() ([]Attachment, error)) error {
+		checked = true
+		a, err := m.activeLease(staged.FenceToken, read)
+		if errors.Is(err, ErrStaleFenceToken) {
+			return errors.Join(err, m.AbortStage(ctx, staged))
+		}
+		if err != nil {
+			return err
+		}
+		if a.ReadOnly {
+			return m.AbortStage(ctx, staged)
+		}
+		return m.driver.SyncAndRelease(ctx, staged)
+	})
+	if !checked && errors.Is(err, ErrNotFound) {
+		return errors.Join(ErrStaleFenceToken, m.AbortStage(ctx, staged))
 	}
-	if err != nil {
-		return err
-	}
-	if a.ReadOnly {
-		return m.AbortStage(ctx, staged)
-	}
-	return m.driver.SyncAndRelease(ctx, staged)
+	return err
 }
 
 func (m *Manager) AbortStage(ctx context.Context, staged *StagedVolume) error {

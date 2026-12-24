@@ -12,7 +12,10 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
-type SQLiteStore struct{ sqlStore }
+type SQLiteStore struct {
+	sqlStore
+	objectLockDir string
+}
 
 var _ Store = (*SQLiteStore)(nil)
 
@@ -73,7 +76,7 @@ func OpenSQLiteStore(ctx context.Context, path string) (*SQLiteStore, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	s := &SQLiteStore{sqlStore{db: db, catalog: "volumes"}}
+	s := &SQLiteStore{sqlStore: sqlStore{db: db, catalog: "volumes"}, objectLockDir: path + ".object-locks"}
 	if err := s.init(ctx); err != nil {
 		db.Close()
 		return nil, err

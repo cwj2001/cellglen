@@ -49,7 +49,13 @@ func (s *sqlStore) ListAttachments(ctx context.Context, id string) ([]Attachment
 	if err := ValidateVolumeID(id); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+attachmentColumns+` FROM volume_attachments WHERE volume_id=$1 ORDER BY sandbox_id`, id)
+	return listVolumeAttachments(ctx, s.db, id)
+}
+
+func listVolumeAttachments(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, id string) ([]Attachment, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+attachmentColumns+` FROM volume_attachments WHERE volume_id=$1 ORDER BY sandbox_id`, id)
 	if err != nil {
 		return nil, err
 	}

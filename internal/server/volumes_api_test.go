@@ -35,7 +35,7 @@ func TestVolumeInvalidBackend(t *testing.T) {
 func TestVolumeObjectBackend(t *testing.T) {
 	ctx := t.Context()
 	bucket := checkpointtest.New(t)
-	cfg := Config{DataDir: t.TempDir(), Volumes: &VolumesConfig{Enabled: true, Backend: "object"}, CheckpointStore: &bucket.Config}
+	cfg := Config{DataDir: t.TempDir(), Volumes: &VolumesConfig{Enabled: true, Backend: "object", ObjectSweep: true}, CheckpointStore: &bucket.Config}
 	api, err := openVolumes(ctx, &cfg)
 	if err != nil {
 		t.Fatal(err)

@@ -57,6 +57,7 @@ type Agent struct {
 	expiryWheel                  *TimerWheel
 	volumeMgr                    *volumes.Manager
 	volumeStore                  volumes.Store
+	volumeRenewals               volumeRenewalObservations
 	demoter                      atomic.Pointer[TieredDemoter]
 	foregroundCreates            atomic.Int64
 	balloon                      *BalloonReclaimController
@@ -393,6 +394,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	// not on every execution node. Standalone local catalogs belong here.
 	if m := a.volumeMgr; m != nil && c.Volumes.Manager == nil && c.Volumes.PostgresDSNFile == "" {
 		a.wg.Go(func() { m.RunLeaseCleanup(ctx) })
+		a.wg.Go(func() { m.RunObjectSweep(ctx) })
 	}
 	a.expiryWheel.Start(a.lifeCtx)
 	a.wg.Add(1)

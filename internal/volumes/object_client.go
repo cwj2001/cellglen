@@ -33,6 +33,37 @@ type ObjectClient interface {
 	ListObjects(ctx context.Context, prefix string) ([]ObjectInfo, error)
 }
 
+// Production sweep needs bounded, lexically ordered pages, not a full listing.
+type objectPageClient interface {
+	listObjectPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error)
+}
+
+func (c *MemoryObjectClient) listObjectPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	objects := make([]ObjectInfo, 0, limit+1)
+	for key, obj := range c.objects {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		if key <= after || !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		pos, _ := slices.BinarySearchFunc(objects, key, func(info ObjectInfo, k string) int { return strings.Compare(info.Key, k) })
+		if pos > limit {
+			continue
+		}
+		if len(objects) > limit {
+			objects = objects[:limit]
+		}
+		objects = slices.Insert(objects, pos, obj.info)
+	}
+	if len(objects) > limit {
+		return objects[:limit], objects[limit-1].Key, nil
+	}
+	return objects, "", ctx.Err()
+}
+
 type memoryObject struct {
 	info ObjectInfo
 	data []byte

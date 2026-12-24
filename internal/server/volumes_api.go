@@ -26,6 +26,8 @@ type VolumesConfig struct {
 	Enabled bool `json:"enabled"`
 	// Backend selects image storage: "local" (default) or "object" (uses cfg.CheckpointStore's S3/MinIO bucket).
 	Backend string `json:"backend,omitempty"`
+	// ObjectSweep enables bounded cleanup in an exclusive, fully upgraded object prefix.
+	ObjectSweep bool `json:"objectSweep,omitempty"`
 }
 
 type volumeAttachments []nodeagent.VolumeAttachmentRequest
@@ -61,7 +63,7 @@ func openVolumes(ctx context.Context, cfg *Config) (*volumeAPI, error) {
 	if err != nil {
 		return nil, err
 	}
-	manager, err := volumes.NewManager(volumes.ManagerConfig{Store: catalog, Driver: driver})
+	manager, err := volumes.NewManager(volumes.ManagerConfig{Store: catalog, Driver: driver, ObjectSweep: cfg.Volumes.ObjectSweep})
 	if err != nil {
 		catalog.Close()
 		return nil, err
