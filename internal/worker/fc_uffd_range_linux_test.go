@@ -316,7 +316,18 @@ func TestFCLifecyclePhaseTrace(t *testing.T) {
 			// A nil remote hook must preserve the local FCSDC1 pager.
 			ctx = WithRemoteRangeReader(ctx, nil)
 			fcMust(t, f.RestoreSuspended(ctx, i, core.Storage{}, snap, SuspensionIntent{Origin: "hibernated", OperationKey: "restore", FreezeKey: pause.FreezeKey}))
+			if state == "enabled" {
+				ready := rec.Breakdown()
+				for _, key := range []string{"faults", "copy_ioctls", "zero_ioctls", "pages_copied", "pages_zeroed", "prefetch_pages"} {
+					if count, ok := ready["count/uffd/"+key]; !ok || count != 0 {
+						t.Fatalf("before first fault, missing or nonzero %s: %v", key, ready)
+					}
+				}
+			}
 			fcTriggerUFFDRead(t, d)
+			if rec.Breakdown()["count/uffd/copy_ioctls"] != 0 {
+				t.Fatal("a post-ready page fault changed the startup snapshot")
+			}
 			fcMust(t, f.Remove(ctx, i))
 			if state == "disabled" {
 				if len(rec.Spans()) != 0 || phasetrace.FromContext(ctx) != nil {

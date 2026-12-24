@@ -102,6 +102,33 @@ esac
 	}
 }
 
+func TestStorageFreeCreateConsumesVerifiedPlan(t *testing.T) {
+	home, bin := t.TempDir(), t.TempDir()
+	fcMust(t, os.Mkdir(filepath.Join(home, "networks"), 0700))
+	i := handshakeInstance(12345)
+	policy := guestCapture(t, false, false, 1)
+	fcStartupNetwork(t, bin, policy)
+	f := &Firecracker{w: &Worker{config: Config{Home: home, Helper: filepath.Join(bin, "helper")}}}
+	var err error
+	i.Egress, err = f.PlanEgress(t.Context(), i.ID, policy.Request, "none", core.Storage{})
+	fcMust(t, err)
+	req, err := networkRequest(i.Egress.Request, i.StorageMode, core.Storage{})
+	fcMust(t, err)
+	if !f.plans[i.ID].matches(req, policy.Digest) {
+		t.Fatal("verified storage-free plan was discarded before reservation")
+	}
+	_, err = f.reserveNetwork("other")
+	fcMust(t, err)
+	n, err := f.network(t.Context(), i, core.Storage{}, false, 0)
+	fcMust(t, err)
+	if n.Index != 2 || n.Receipt.PolicyDigest != policy.Digest || f.takeNetworkPlan(i.ID) != nil {
+		t.Fatalf("incorrect plan handoff to slot %d: %+v", n.Index, n.Receipt)
+	}
+	if calls := string(fcBytes(t, os.Getenv("N1_CALLS"))); calls != "net-plan\nnet-up\n" {
+		t.Fatalf("redundant planning: %q", calls)
+	}
+}
+
 func TestFreshNetworkPlanMustMatchAdmission(t *testing.T) {
 	for _, variant := range []string{"other-slot", "storage", "digest", "expired", "restore", "unplanned", "removed"} {
 		t.Run(variant, func(t *testing.T) {
