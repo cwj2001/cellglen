@@ -145,10 +145,8 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		}()
 	}
 	startup := context.Background()
-	if !local || c.ManagementBodyTimeoutSeconds != 0 {
-		if _, err := managementjson.Allowance(c.ManagementBodyTimeoutSeconds); err != nil {
-			return nil, err
-		}
+	if _, err := managementjson.NormalizeAllowanceSeconds(c.ManagementBodyTimeoutSeconds); err != nil {
+		return nil, err
 	}
 	if e == nil || r == nil {
 		return nil, errors.New("agent requires engine and shared physical resource authority")

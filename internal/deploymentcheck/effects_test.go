@@ -104,11 +104,14 @@ func TestConfiguredReferencesAreNeverConsumed(t *testing.T) {
 	f.gateway.PublicTLS.CertFile, f.gateway.PublicTLS.KeyFile = fifo, fifo
 	store := &checkpointstore.Config{Endpoint: "https://" + listener.Addr().String(), Bucket: "owned-checkpoints", Region: "test-region", Prefix: "receipts", CredentialsFile: fifo, CAFile: fifo, Addresses: []string{"127.0.0.1"}, MaxArchiveBytes: 1 << 30}
 	f.controller.CheckpointStore, f.nodes[0].CheckpointStore = store, store
-	for _, role := range []string{"controller", "node"} {
-		if role == "controller" {
-			f.controller.ManagementBodyTimeoutSeconds = 0
-		} else {
-			f.nodes[0].ManagementBodyTimeoutSeconds = 0
+	for _, role := range []string{"controller", "node", "gateway"} {
+		switch role {
+		case "controller":
+			f.controller.ManagementBodyTimeoutSeconds = -1
+		case "node":
+			f.nodes[0].ManagementBodyTimeoutSeconds = -1
+		case "gateway":
+			f.gateway.ManagementBodyTimeoutSeconds = -1
 		}
 		output, err := checkProcess(t, fixtureOptions(t, f))
 		var result deploymentcheck.Result
@@ -116,7 +119,7 @@ func TestConfiguredReferencesAreNeverConsumed(t *testing.T) {
 			len(result.Problems) != 1 || result.Problems[0] != (deploymentcheck.Problem{Role: role, Index: 0, Code: "invalid_fields"}) {
 			t.Fatalf("invalid allowance did not refuse before configured references: %v: %s", err, output)
 		}
-		f.controller.ManagementBodyTimeoutSeconds, f.nodes[0].ManagementBodyTimeoutSeconds = 2, 2
+		f.controller.ManagementBodyTimeoutSeconds, f.nodes[0].ManagementBodyTimeoutSeconds, f.gateway.ManagementBodyTimeoutSeconds = 0, 0, 0
 	}
 	output, err := checkProcess(t, fixtureOptions(t, f))
 	if err != nil {

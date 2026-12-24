@@ -227,12 +227,9 @@ func decodeNodeConfig(source io.Reader) (Config, error) {
 	if c.MaxConcurrentGuestRequests < 0 {
 		return c, errors.New("invalid maximum concurrent guest requests")
 	}
-	if c.Listen != "" || c.ManagementBodyTimeoutSeconds != 0 {
-		if _, err := managementjson.Allowance(c.ManagementBodyTimeoutSeconds); err != nil {
-			return c, err
-		}
-	}
-	return c, nil
+	var err error
+	c.ManagementBodyTimeoutSeconds, err = managementjson.NormalizeAllowanceSeconds(c.ManagementBodyTimeoutSeconds)
+	return c, err
 }
 func endpoint(raw string) (*url.URL, error) {
 	u, e := url.Parse(raw)

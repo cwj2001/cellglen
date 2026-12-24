@@ -2,14 +2,49 @@ package nodeagent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
+	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+func TestTieredDemoterConfigDurationJSON(t *testing.T) {
+	cfg, err := decodeNodeConfig(strings.NewReader(`{"tieredDemotion":{
+		"sweepInterval":"1s","tier1MaxIdleDuration":"15m","tier2MaxIdleDuration":"45m",
+		"minIdleBeforeDemote":"250ms","failureCooldown":"1m","demotionTimeout":"2m",
+		"tier1HighRAMPercent":75,"maxConcurrentDemotions":3
+	}}`))
+	want := &TieredDemoterConfig{
+		SweepInterval: time.Second, Tier1MaxIdleDuration: 15 * time.Minute, Tier2MaxIdleDuration: 45 * time.Minute,
+		MinIdleBeforeDemote: 250 * time.Millisecond, FailureCooldown: time.Minute, DemotionTimeout: 2 * time.Minute,
+		Tier1HighRAMPercent: 75, MaxConcurrentDemotions: 3,
+	}
+	if err != nil || !reflect.DeepEqual(cfg.TieredDemotion, want) {
+		t.Fatalf("tiered demotion config: %+v, %v; want %+v", cfg.TieredDemotion, err, want)
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip, err := decodeNodeConfig(strings.NewReader(string(encoded)))
+	if err != nil || !reflect.DeepEqual(roundTrip.TieredDemotion, want) {
+		t.Fatalf("legacy integer-nanosecond round trip: %+v, %v", roundTrip.TieredDemotion, err)
+	}
+	for _, fields := range []string{
+		`"sweepInterval":"5s","unknown":true`, `"SweepInterval":"5s"`, `"sweepInterval":"5s","sweepInterval":"9s"`,
+		`"sweepInterval":null`, `"sweepInterval":"2562048h"`, `"sweepInterval":9223372036854775808`, `"now":null`,
+	} {
+		if _, err := decodeNodeConfig(strings.NewReader(`{"tieredDemotion":{` + fields + `}}`)); err == nil {
+			t.Errorf("accepted invalid tiered demotion configuration: %s", fields)
+		}
+	}
+}
 
 // Test inputs change only between sweeps or at a barrier. Calls from different
 // workers are recorded separately from executor admission and lock release.

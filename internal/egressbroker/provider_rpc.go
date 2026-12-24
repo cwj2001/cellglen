@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/cwj2001/cellglen/internal/configjson"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -78,6 +79,27 @@ type RemoteCredentialProviderConfig struct {
 	Now                  func() time.Time `json:"-"`
 
 	transport http.RoundTripper `json:"-"` // Test-only transport override.
+}
+
+// UnmarshalJSON accepts duration strings as well as legacy nanosecond integers.
+func (cfg *RemoteCredentialProviderConfig) UnmarshalJSON(data []byte) error {
+	next := *cfg
+	if err := configjson.DecodeFields(data, map[string]any{
+		"socketPath":           &next.SocketPath,
+		"endpoint":             &next.Endpoint,
+		"certFile":             &next.CertFile,
+		"keyFile":              &next.KeyFile,
+		"caFile":               &next.CAFile,
+		"timeoutSeconds":       &next.TimeoutSeconds,
+		"refreshMarginSeconds": &next.RefreshMarginSeconds,
+		"timeout":              &next.Timeout,
+		"refreshMargin":        &next.RefreshMargin,
+		"maxCacheEntries":      &next.MaxCacheEntries,
+	}); err != nil {
+		return err
+	}
+	*cfg = next
+	return nil
 }
 
 // RemoteCredentialProvider resolves and caches credentials concurrently. Close

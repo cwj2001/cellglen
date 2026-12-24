@@ -95,19 +95,31 @@ func TestManagementIngestionAllowanceHTTP2(t *testing.T) {
 	}
 }
 
-func TestManagementAllowanceConfigurationRequired(t *testing.T) {
+func TestManagementAllowanceConfigDefaultsAndValidation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "controller.json")
-	for _, input := range []string{`{}`, `{"managementBodyTimeoutSeconds":0}`, `{"managementBodyTimeoutSeconds":-1}`, `{"managementBodyTimeoutSeconds":9223372037}`} {
-		if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+	for _, tc := range []struct {
+		input string
+		want  int
+	}{
+		{`{}`, 10},
+		{`{"managementBodyTimeoutSeconds":0}`, 10},
+		{`{"managementBodyTimeoutSeconds":7}`, 7},
+		{`{"managementBodyTimeoutSeconds":-1}`, 0},
+		{`{"managementBodyTimeoutSeconds":9223372037}`, 0},
+	} {
+		if err := os.WriteFile(path, []byte(tc.input), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Load(path); err == nil {
-			t.Fatal("missing/invalid deployment input allowance loaded")
+		cfg, err := Load(path)
+		if tc.want == 0 {
+			if err == nil {
+				t.Fatalf("invalid allowance loaded: %s", tc.input)
+			}
+		} else if err != nil || cfg.ManagementBodyTimeoutSeconds != tc.want {
+			t.Fatalf("%s: allowance %d, %v; want %d", tc.input, cfg.ManagementBodyTimeoutSeconds, err, tc.want)
 		}
 	}
-	for _, seconds := range []int{0, -1} {
-		if _, err := New(context.Background(), Config{ManagementBodyTimeoutSeconds: seconds}); err == nil || !strings.Contains(err.Error(), "managementBodyTimeoutSeconds") {
-			t.Fatal("constructor did not reject input allowance before effects")
-		}
+	if _, err := New(context.Background(), Config{ManagementBodyTimeoutSeconds: -1}); err == nil || !strings.Contains(err.Error(), "managementBodyTimeoutSeconds") {
+		t.Fatal("constructor did not reject invalid input allowance before effects")
 	}
 }

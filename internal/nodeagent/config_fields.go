@@ -2,15 +2,16 @@ package nodeagent
 
 import (
 	"errors"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
+
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/worker"
-	"net/url"
-	"path/filepath"
-	"slices"
-	"strings"
 )
 
 func (c Config) validateTelemetry() error {
@@ -41,10 +42,9 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 	if err := c.validateTelemetry(); err != nil {
 		return c, err
 	}
-	if !local || c.ManagementBodyTimeoutSeconds != 0 {
-		if _, err := managementjson.Allowance(c.ManagementBodyTimeoutSeconds); err != nil {
-			return c, err
-		}
+	var err error
+	if c.ManagementBodyTimeoutSeconds, err = managementjson.NormalizeAllowanceSeconds(c.ManagementBodyTimeoutSeconds); err != nil {
+		return c, err
 	}
 	if !identifier.MatchString(c.ID) || c.ClusterID == "" || c.PortMin < 1024 || c.PortMax < c.PortMin || c.PortMax > 65535 || (!local && (c.ControllerIdentity == "" || c.ControllerIdentity == c.ID || c.Listen == "")) {
 		return c, errors.New("invalid node agent identity or profile")
@@ -111,7 +111,6 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 	} else {
 		c.HTTPPorts = nil
 	}
-	var err error
 	c.PublicAppPorts, err = guestproxy.NormalizePublicAppPorts(c.PublicAppPorts)
 	if err != nil {
 		return c, err
@@ -183,7 +182,7 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 		}
 	}
 	if c.TieredDemotion != nil {
-		if _, err := NewTieredDemoter(*c.TieredDemotion, &Agent{}); err != nil {
+		if err := c.TieredDemotion.Validate(); err != nil {
 			return c, err
 		}
 	}

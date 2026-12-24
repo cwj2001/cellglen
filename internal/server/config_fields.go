@@ -10,7 +10,6 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
-	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
@@ -45,47 +44,14 @@ func decodeConfig(source io.Reader) (Config, error) {
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
 		return cfg, errors.New("configuration must contain one JSON object")
 	}
-	if _, err := managementjson.Allowance(cfg.ManagementBodyTimeoutSeconds); err != nil {
+	var err error
+	if cfg.ManagementBodyTimeoutSeconds, err = managementjson.NormalizeAllowanceSeconds(cfg.ManagementBodyTimeoutSeconds); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateTelemetry(); err != nil {
 		return cfg, err
 	}
 	return cfg, validateSchedulingConfig(cfg)
-}
-
-// Custom config decoders own key validation, including exact names and
-// uniqueness, even under an outer decoder using DisallowUnknownFields.
-func decodeConfigJSONFields(data []byte, fields map[string]any) error {
-	values, err := decodeStrictJSONObject(data)
-	if err != nil {
-		return err
-	}
-	for key, raw := range values {
-		field, ok := fields[key]
-		if !ok {
-			return fmt.Errorf("json: unknown field %q", key)
-		}
-		if bytes.Equal(raw, []byte("null")) {
-			return fmt.Errorf("configuration field %q cannot be null", key)
-		}
-		if duration, ok := field.(*time.Duration); ok && raw[0] == '"' {
-			var text string
-			if err := json.Unmarshal(raw, &text); err != nil {
-				return fmt.Errorf("configuration field %q: %w", key, err)
-			}
-			value, err := time.ParseDuration(text)
-			if err != nil {
-				return fmt.Errorf("configuration field %q: invalid duration", key)
-			}
-			*duration = value
-			continue
-		}
-		if err := json.Unmarshal(raw, field); err != nil {
-			return fmt.Errorf("configuration field %q: %w", key, err)
-		}
-	}
-	return nil
 }
 
 func (cfg Config) validateTelemetry() error {
@@ -159,7 +125,8 @@ func validRemoteProfile(node core.NodeConfig, template string, profile imagespec
 // NormalizeConfigFields applies controller defaults and validates configuration
 // fields without reading referenced files or constructing runtime resources.
 func NormalizeConfigFields(cfg Config) (Config, error) {
-	if _, err := managementjson.Allowance(cfg.ManagementBodyTimeoutSeconds); err != nil {
+	var err error
+	if cfg.ManagementBodyTimeoutSeconds, err = managementjson.NormalizeAllowanceSeconds(cfg.ManagementBodyTimeoutSeconds); err != nil {
 		return cfg, err
 	}
 	if err := validateSchedulingConfig(cfg); err != nil {

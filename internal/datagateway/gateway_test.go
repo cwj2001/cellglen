@@ -268,6 +268,33 @@ func TestPrivateConfigurationFiles(t *testing.T) {
 	}
 }
 
+func TestManagementAllowanceConfigDefaultsAndValidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.json")
+	for _, tc := range []struct {
+		input string
+		want  int
+	}{
+		{`{}`, 10},
+		{`{"managementBodyTimeoutSeconds":0}`, 10},
+		{`{"managementBodyTimeoutSeconds":7}`, 7},
+		{`{"managementBodyTimeoutSeconds":-1}`, 0},
+		{`{"managementBodyTimeoutSeconds":9223372037}`, 0},
+	} {
+		must(t, os.WriteFile(path, []byte(tc.input), 0600))
+		cfg, err := Load(path)
+		if tc.want == 0 {
+			if err == nil {
+				t.Fatalf("invalid allowance loaded: %s", tc.input)
+			}
+		} else if err != nil || cfg.ManagementBodyTimeoutSeconds != tc.want {
+			t.Fatalf("%s: allowance %d, %v; want %d", tc.input, cfg.ManagementBodyTimeoutSeconds, err, tc.want)
+		}
+	}
+	if _, err := New(Config{ManagementBodyTimeoutSeconds: -1}); err == nil || !strings.Contains(err.Error(), "managementBodyTimeoutSeconds") {
+		t.Fatal("gateway constructor did not reject invalid allowance before effects")
+	}
+}
+
 func TestNodeCertificateRoleIsPinned(t *testing.T) {
 	cfg, ca, nodeFiles := gatewayConfig(t)
 	var calls atomic.Int32

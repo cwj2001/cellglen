@@ -3,10 +3,14 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +22,53 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 )
+
+func TestNodeFailoverConfigDurationJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "controller.json")
+	load := func(input string) (Config, error) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+	cfg, err := load(`{"nodeFailover":{
+		"controllerId":"controller",
+		"deadNodeGracePeriod":"30s",
+		"leaseTTL":"2m",
+		"pollInterval":"250ms",
+		"retryBaseBackoff":"1s",
+		"retryMaxBackoff":"1m",
+		"leaseReleaseTimeout":"5s",
+		"maxConcurrentRelocations":2,
+		"fencedIncarnations":{"old-node":"old-incarnation"}
+	}}`)
+	want := &NodeFailoverConfig{
+		ControllerID: "controller", DeadNodeGracePeriod: 30 * time.Second, LeaseTTL: 2 * time.Minute,
+		PollInterval: 250 * time.Millisecond, RetryBaseBackoff: time.Second, RetryMaxBackoff: time.Minute,
+		LeaseReleaseTimeout: 5 * time.Second, MaxConcurrentRelocations: 2,
+		FencedIncarnations: map[string]string{"old-node": "old-incarnation"},
+	}
+	if err != nil || !reflect.DeepEqual(cfg.NodeFailover, want) {
+		t.Fatalf("node failover config: %+v, %v; want %+v", cfg.NodeFailover, err, want)
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip, err := load(string(encoded))
+	if err != nil || !reflect.DeepEqual(roundTrip.NodeFailover, want) {
+		t.Fatalf("legacy integer-nanosecond round trip: %+v, %v", roundTrip.NodeFailover, err)
+	}
+	for _, fields := range []string{
+		`"leaseTTl":"1s"`, `"leaseTTL":"1s","leaseTTL":2000000000`, `"leaseTTL":null`,
+		`"leaseTTL":9223372036854775808`, `"leaseTTL":"2562048h"`, `"leaseTTL":1.5`, `"observer":{}`,
+	} {
+		if _, err := load(`{"nodeFailover":{` + fields + `}}`); err == nil {
+			t.Errorf("accepted invalid failover configuration: %s", fields)
+		}
+	}
+}
 
 // The discovery view may lag behind the active pins. Keep both so that a
 // second controller can acquire a released lease on a stale listing.

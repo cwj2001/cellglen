@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/configjson"
 )
 
 // DemotionTier is a stable suspension phase, not a pending transition.
@@ -54,6 +56,33 @@ type TieredDemoterConfig struct {
 	FailureCooldown        time.Duration    `json:"failureCooldown,omitempty"`
 	DemotionTimeout        time.Duration    `json:"demotionTimeout,omitempty"`
 	Now                    func() time.Time `json:"-"`
+}
+
+// UnmarshalJSON accepts duration strings as well as legacy nanosecond integers.
+func (c *TieredDemoterConfig) UnmarshalJSON(data []byte) error {
+	next := *c
+	if err := configjson.DecodeFields(data, map[string]any{
+		"sweepInterval":          &next.SweepInterval,
+		"tier1HighRAMPercent":    &next.Tier1HighRAMPercent,
+		"tier1LowRAMPercent":     &next.Tier1LowRAMPercent,
+		"tier1HighSlotPercent":   &next.Tier1HighSlotPercent,
+		"tier1LowSlotPercent":    &next.Tier1LowSlotPercent,
+		"tier1MaxIdleDuration":   &next.Tier1MaxIdleDuration,
+		"tier2HighCachePercent":  &next.Tier2HighCachePercent,
+		"tier2LowCachePercent":   &next.Tier2LowCachePercent,
+		"tier2MaxIdleDuration":   &next.Tier2MaxIdleDuration,
+		"emergencyRAMPercent":    &next.EmergencyRAMPercent,
+		"emergencySlotPercent":   &next.EmergencySlotPercent,
+		"emergencyCachePercent":  &next.EmergencyCachePercent,
+		"minIdleBeforeDemote":    &next.MinIdleBeforeDemote,
+		"maxConcurrentDemotions": &next.MaxConcurrentDemotions,
+		"failureCooldown":        &next.FailureCooldown,
+		"demotionTimeout":        &next.DemotionTimeout,
+	}); err != nil {
+		return err
+	}
+	*c = next
+	return nil
 }
 
 func (c *TieredDemoterConfig) normalize() error {

@@ -4,6 +4,28 @@ import "context"
 
 var _ DemotionExecutor = (*Agent)(nil)
 
+const (
+	TieredDemotionPersisted = "persisted_policy"
+	TieredDemotionFile      = "config_file"
+)
+
+// Validate checks the same defaults and thresholds used by a live demoter.
+func (c TieredDemoterConfig) Validate() error { return c.normalize() }
+
+func (p NodePolicy) tieredDemotionSource() string {
+	if p.TieredDemotion != nil {
+		return TieredDemotionPersisted
+	}
+	return TieredDemotionFile
+}
+
+func (a *Agent) effectiveTieredDemotion(p NodePolicy) *TieredDemoterConfig {
+	if p.TieredDemotion != nil {
+		return p.TieredDemotion
+	}
+	return a.cfg.TieredDemotion
+}
+
 func (a *Agent) tieredDemoter() *TieredDemoter { return a.demoter.Load() }
 func (a *Agent) TieredDemoter() *TieredDemoter { return a.tieredDemoter() }
 

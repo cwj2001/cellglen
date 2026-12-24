@@ -230,6 +230,60 @@ func TestRemoteCredentialProviderMTLS(t *testing.T) {
 	checkRPCError(t, err, ErrCredentialProviderUnavailable)
 }
 
+func TestProviderConfigDurationJSON(t *testing.T) {
+	decode := func(fields string) (Config, error) {
+		t.Helper()
+		var cfg Config
+		raw := `{"credentialProvider":{"socketPath":"/provider.sock",` + fields + `}}`
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.DisallowUnknownFields()
+		err := dec.Decode(&cfg)
+		return cfg, err
+	}
+	cfg, err := decode(`"timeout":"750ms","refreshMargin":"1m30s","maxCacheEntries":8`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundTrip Config
+	if err := json.Unmarshal(wire, &roundTrip); err != nil {
+		t.Fatal(err)
+	}
+	for _, config := range []Config{cfg, roundTrip} {
+		p, err := NewRemoteCredentialProvider(*config.CredentialProvider)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.timeout != 750*time.Millisecond || p.refreshMargin != 90*time.Second || p.maxCacheEntries != 8 {
+			t.Errorf("provider timing or cache limit changed: %v, %v, %d", p.timeout, p.refreshMargin, p.maxCacheEntries)
+		}
+		p.Close()
+	}
+	for _, fields := range []string{
+		`"timeout":"2562048h"`, `"timeout":9223372036854775808`, `"timeout":null`,
+		`"timeout":"1s","timeout":5000000000`, `"timeout":"1s","unknown":true`, `"tlsConfig":{}`,
+	} {
+		if _, err := decode(fields); err == nil {
+			t.Errorf("accepted invalid provider JSON: %s", fields)
+		}
+	}
+	for _, fields := range []string{
+		`"timeout":"-1s"`, `"timeout":"30s1ns"`, `"refreshMargin":"-1ns"`,
+		`"timeout":"1s","timeoutSeconds":1`, `"refreshMargin":"1s","refreshMarginSeconds":1`,
+	} {
+		cfg, err := decode(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NormalizeConfig(cfg); !errors.Is(err, ErrCredentialProviderConfigInvalid) {
+			t.Errorf("provider accepted invalid limits %s: %v", fields, err)
+		}
+	}
+}
+
 func TestProviderFileConfigValidation(t *testing.T) {
 	for _, p := range []RemoteCredentialProviderConfig{
 		{SocketPath: "/rpc", CertFile: "/client.pem"},

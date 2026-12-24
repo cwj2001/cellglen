@@ -13,10 +13,23 @@ import (
 
 type allowanceKey struct{}
 
-// Allowance validates an explicitly selected deployment policy, without defaults.
+// NormalizeAllowanceSeconds defaults a zero policy and rejects values that
+// cannot be used as a positive time.Duration in seconds.
+func NormalizeAllowanceSeconds(seconds int) (int, error) {
+	if seconds == 0 {
+		return 10, nil
+	}
+	if seconds < 0 || int64(seconds) > (1<<63-1)/int64(time.Second) {
+		return 0, errors.New("managementBodyTimeoutSeconds must be non-negative and representable as a duration")
+	}
+	return seconds, nil
+}
+
+// Allowance returns the effective read budget for a management JSON body.
 func Allowance(seconds int) (time.Duration, error) {
-	if seconds < 1 || uint64(seconds) > uint64((1<<63-1)/time.Second) {
-		return 0, errors.New("managementBodyTimeoutSeconds must be positive and representable as a duration")
+	seconds, err := NormalizeAllowanceSeconds(seconds)
+	if err != nil {
+		return 0, err
 	}
 	return time.Duration(seconds) * time.Second, nil
 }

@@ -192,30 +192,35 @@ func TestManagementAllowanceDoesNotLimitDataResponses(t *testing.T) {
 	mustOK(t, h.client.Remove(context.Background(), instance.ID))
 }
 
-func TestNetworkManagementAllowanceConfigurationRequired(t *testing.T) {
+func TestNetworkManagementAllowanceConfigDefaultsAndValidation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "node.json")
-	for _, input := range []string{
-		`{"listen":"127.0.0.1:0"}`,
-		`{"listen":"127.0.0.1:0","managementBodyTimeoutSeconds":0}`,
-		`{"managementBodyTimeoutSeconds":-1}`,
-		`{"listen":"127.0.0.1:0","managementBodyTimeoutSeconds":9223372037}`,
+	for _, tc := range []struct {
+		input string
+		want  int
+	}{
+		{`{}`, 10},
+		{`{"listen":"127.0.0.1:0"}`, 10},
+		{`{"listen":"127.0.0.1:0","managementBodyTimeoutSeconds":0}`, 10},
+		{`{"listen":"127.0.0.1:0","managementBodyTimeoutSeconds":7}`, 7},
+		{`{"managementBodyTimeoutSeconds":-1}`, 0},
+		{`{"listen":"127.0.0.1:0","managementBodyTimeoutSeconds":9223372037}`, 0},
 	} {
-		mustOK(t, os.WriteFile(path, []byte(input), 0600))
-		if _, err := Load(path); err == nil {
-			t.Fatal("invalid network input allowance loaded")
+		mustOK(t, os.WriteFile(path, []byte(tc.input), 0600))
+		cfg, err := Load(path)
+		if tc.want == 0 {
+			if err == nil {
+				t.Fatalf("invalid allowance loaded: %s", tc.input)
+			}
+		} else if err != nil || cfg.ManagementBodyTimeoutSeconds != tc.want {
+			t.Fatalf("%s: allowance %d, %v; want %d", tc.input, cfg.ManagementBodyTimeoutSeconds, err, tc.want)
 		}
 	}
-	mustOK(t, os.WriteFile(path, []byte(`{}`), 0600))
-	if _, err := Load(path); err != nil {
-		t.Fatalf("offline non-HTTP config unnecessarily requires input policy: %v", err)
+	const invalid = -1
+	if _, err := New(Config{ManagementBodyTimeoutSeconds: invalid}, nil, nil); err == nil || !strings.Contains(err.Error(), "managementBodyTimeoutSeconds") {
+		t.Fatal("network constructor did not reject invalid allowance before effects")
 	}
-	for _, seconds := range []int{0, -1} {
-		if _, err := New(Config{ManagementBodyTimeoutSeconds: seconds}, nil, nil); err == nil || !strings.Contains(err.Error(), "managementBodyTimeoutSeconds") {
-			t.Fatal("network constructor did not reject allowance before effects")
-		}
-		agent := &Agent{cfg: Config{ManagementBodyTimeoutSeconds: seconds}}
-		if err := agent.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "managementBodyTimeoutSeconds") {
-			t.Fatal("HTTP startup did not reject missing allowance before effects")
-		}
+	agent := &Agent{cfg: Config{ManagementBodyTimeoutSeconds: invalid}}
+	if err := agent.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "managementBodyTimeoutSeconds") {
+		t.Fatal("HTTP startup did not reject invalid allowance before effects")
 	}
 }
