@@ -11,6 +11,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"io"
 	"net"
 	"net/http"
@@ -246,6 +247,10 @@ func (c *Client) call(ctx context.Context, q command) (response, error) {
 	headers(r, c.cfg.NodeID, c.cfg.Incarnation, c.cfg.ClusterID, generation)
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set(headerPlacementHint, "1")
+	trace := phasetrace.FromContext(ctx)
+	if trace.RetainsBreakdown() {
+		r.Header.Set(phaseTraceHeader, "1")
+	}
 	started := time.Now()
 	res, e := c.http.Do(r)
 	if e != nil {
@@ -330,6 +335,9 @@ func (c *Client) call(ctx context.Context, q command) (response, error) {
 	}
 	if out.PlacementHint != nil {
 		c.reportHint(out.PlacementHint, started)
+	}
+	if trace.RetainsBreakdown() {
+		mergeNodeTrace(trace, res.Header.Values(phaseBreakdownHeader))
 	}
 	return out, err
 }

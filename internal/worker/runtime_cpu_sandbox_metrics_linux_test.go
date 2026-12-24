@@ -136,7 +136,7 @@ func TestSandboxCgroupMetricsRequireResidentLedgerAndNativeHome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := n.persistRuntimeCPUReceipt(sid, intent.Spec.OperationID, encoded, receipt, "configured"); err != nil {
+	if err := n.persistRuntimeCPUReceipt(t.Context(), sid, intent.Spec.OperationID, encoded, receipt, "configured"); err != nil {
 		t.Fatal(err)
 	}
 	if _, live, err := n.SampleSandboxCgroup(t.Context(), sid, "/someone/else"); err != nil || live {

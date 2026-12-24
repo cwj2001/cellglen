@@ -107,13 +107,16 @@ func TestObservedPhasesPreserveAbsoluteTimingAndBoundDelivery(t *testing.T) {
 				t.Errorf("wrong observed phase: %s/%s %v..%v", category, name, from, to)
 			}
 		})
+		r.AddTiming("node/create", "boot", 7)
+		r.AddCounter(CategoryUFFD, "faults", 2)
 		r.Record(CategoryCreate, "prepare", start, 1234*time.Nanosecond)
 		r.Record(CategoryCreate, "load", start, 3*time.Microsecond)
 		if calls != 1 || r.Dropped() != 1 {
 			t.Fatalf("retain=%v: delivered %d, dropped %d", retain, calls, r.Dropped())
 		}
 		if retain {
-			if len(r.Spans()) != 1 || r.Breakdown()["create/load"] != 3 {
+			got := r.Breakdown()
+			if len(r.Spans()) != 1 || got["create/load"] != 3 || got["node/create/boot"] != 7 || got["count/uffd/faults"] != 2 {
 				t.Error("export changed the legacy breakdown")
 			}
 		} else if len(r.Spans()) != 0 || len(r.Breakdown()) != 0 {
@@ -149,6 +152,29 @@ func TestBreakdownLimit(t *testing.T) {
 	want["uffd/0"] = 12
 	if got := r.Breakdown(); !maps.Equal(got, want) {
 		t.Fatalf("breakdown at cap = %v", got)
+	}
+}
+
+func TestCountersAndPeerTimings(t *testing.T) {
+	var disabled *Recorder
+	disabled.AddCounter("uffd", "faults", 1)
+	disabled.AddTiming("node", "create", 1)
+	r := NewRecorder("launch", 1)
+	r.AddTiming("node", "create", 12)
+	r.Record("node", "create", r.epoch, time.Microsecond)
+	r.AddCounter("uffd", "faults", 0)
+	r.AddCounter("uffd", "pages_copied", math.MaxInt64)
+	r.AddCounter("uffd", "pages_copied", 2)
+	r.AddCounter("uffd", "faults", -1)
+	want := map[string]int64{"count/uffd/faults": 0, "count/uffd/pages_copied": math.MaxInt64, "node/create": 13}
+	if got := r.Breakdown(); !maps.Equal(got, want) || len(r.Spans()) != 1 {
+		t.Fatalf("mixed counts, imported durations or fabricated spans: %v", got)
+	}
+	for i := range 100 {
+		r.AddCounter("uffd", strconv.Itoa(i), 1)
+	}
+	if got := r.Breakdown(); len(got) != maxCounterKeys+1 || got["node/create"] != 13 {
+		t.Fatalf("unbounded or crowded out timings: %v", got)
 	}
 }
 

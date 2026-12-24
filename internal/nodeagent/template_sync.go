@@ -472,7 +472,7 @@ func (a *Agent) openTemplateCache(dir, expected string) (*os.File, error) {
 	if expected == "" && errors.Is(unix.Fstatat(fd, templateCacheMarker, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT) {
 		// A newly created root must not inherit old claims even if the
 		// filesystem recycled the previous directory's inode.
-		if err := writePrivateAtomic(dir, templateCacheMarker, []byte(owner+randomID())); err != nil {
+		if err := writePrivateAtomic(dir, templateCacheMarker, []byte(owner+randomID()), func() error { return syncDirectory(dir) }); err != nil {
 			root.Close()
 			return nil, err
 		}

@@ -1,13 +1,65 @@
 package worker
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestPreviousRunProofDoesNotLeaseWriterAndFencesIdentityChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := openNumeric(t, filepath.Join(t.TempDir(), "node"), Guaranteed, 1<<30, numericReader())
+		first := acquireResource(t, n, "reused", 50, 1<<20)
+		livePID := uint32(os.Getpid())
+		ticks, err := readProcessStartTicks(livePID)
+		fcMust(t, err)
+		fcMust(t, first.BeginNative())
+		fcMust(t, first.Register(RunIdentity{PID: livePID, StartTicks: ticks}, "/pinned/native"))
+		fcMust(t, first.Finish(true, true))
+		next := acquireResource(t, n, "reused", 50, 1<<20)
+		defer func() { fcMust(t, next.Finish(false, false)) }()
+
+		writer, err := n.db.Conn(t.Context())
+		fcMust(t, err)
+		defer writer.Close()
+		result := make(chan error, 1)
+		go func() { result <- next.BeginNative() }()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			if !errors.Is(err, errPreviousRun) {
+				t.Fatalf("live original was not fenced: %v", err)
+			}
+		default:
+			t.Fatal("procfs identity proof queued behind an unrelated writer")
+		}
+
+		// The same PID with a different birth tick proves the old receipt
+		// ended. Replace the row while its admission is queued for the writer.
+		_, err = writer.ExecContext(t.Context(), "UPDATE resident SET start_ticks=? WHERE sid=?", ticks+1, next.sid)
+		fcMust(t, err)
+		tx, err := writer.BeginTx(t.Context(), nil)
+		fcMust(t, err)
+		defer tx.Rollback()
+		_, err = tx.Exec("UPDATE resident SET start_ticks=? WHERE sid=?", ticks, next.sid)
+		fcMust(t, err)
+		go func() { result <- next.BeginNative() }()
+		synctest.Wait()
+		fcMust(t, tx.Commit())
+		fcMust(t, writer.Close())
+		if err := <-result; !errors.Is(err, errPreviousRun) {
+			t.Fatalf("intent used a stale receipt after the writer changed it: %v", err)
+		}
+		if id, err := next.previousRun(n.readHandle()); err != nil || id.PID != livePID || id.StartTicks != ticks {
+			t.Fatalf("stale proof reset live custody: %+v, %v", id, err)
+		}
+	})
+}
 
 func TestCPUHeadroomUsesSeparatePhysicalAndQuotaDomains(t *testing.T) {
 	now := time.Unix(1, 0)

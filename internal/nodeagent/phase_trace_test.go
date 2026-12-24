@@ -10,6 +10,29 @@ import (
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 )
 
+func TestClientPhaseTraceAfterOwnerFence(t *testing.T) {
+	h, e := autoPauseHarness(t, 12000, 12005)
+	startSuspensionHarness(t, h, e, false)
+	q := h.request()
+	q.OperationID = q.ID
+	rec := phasetrace.NewRecorder("create", 16)
+	ctx := phasetrace.WithRecorder(t.Context(), rec)
+	_, err := h.client.call(ctx, command{Operation: "create", Key: "create:" + q.ID, Create: &q})
+	mustOK(t, err)
+	if _, ok := rec.Breakdown()["node/create/nodeagent"]; !ok {
+		t.Fatalf("node phase missing at controller: %v", rec.Breakdown())
+	}
+	before := rec.Breakdown()
+	if _, ok := before["node/sqlite/commit"]; !ok || before["count/sqlite/batches"] == 0 {
+		t.Fatalf("missing admission or settlement metrics: %v", before)
+	}
+	mergeNodeTrace(rec, []string{`{"count/uffd/faults":12,"sqlite/commit":91,"create/auth":83,"invalid secret":1}`})
+	got := rec.Breakdown()
+	if got["count/uffd/faults"] != 12 || got["node/sqlite/commit"] != before["node/sqlite/commit"]+91 || got["create/auth"] != 0 || got["invalid secret"] != 0 {
+		t.Fatalf("peer metrics changed controller timing or units: %v", got)
+	}
+}
+
 func TestAgentAuthenticatedCommandPhaseTrace(t *testing.T) {
 	h, e := autoPauseHarness(t, 12000, 12005)
 	startSuspensionHarness(t, h, e, false)

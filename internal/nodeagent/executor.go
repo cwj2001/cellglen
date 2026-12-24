@@ -375,6 +375,14 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	if err != nil || len(encodedCommand) > 1<<20 {
 		return refused("invalid_request")
 	}
+	var dg string
+	if q.Operation == "create" || q.Operation == "restore" {
+		dg = digestPayload(encodedCommand)
+	}
+	var volumeErr error
+	if q.Create != nil && len(q.Create.Volumes) > 0 {
+		_, volumeErr = ValidateVolumeMounts(q.Create.Volumes)
+	}
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -389,7 +397,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return refused("volumes_unavailable")
 		}
-		if _, err := ValidateVolumeMounts(q.Create.Volumes); err != nil {
+		if volumeErr != nil {
 			a.mu.Unlock()
 			return refused("invalid_request")
 		}
@@ -464,7 +472,9 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			return start.waitRemoval(ctx)
 		}
 	}
-	dg := digestPayload(encodedCommand)
+	if dg == "" {
+		dg = digestPayload(encodedCommand)
+	}
 	var oldDigest, oldPhase string
 	var oldResult []byte
 	e := a.journal.reader().QueryRow("SELECT digest,phase,result FROM operations WHERE key=?", q.Key).Scan(&oldDigest, &oldPhase, &oldResult)
@@ -607,9 +617,6 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return refused("invalid_request")
 		}
-		if q.Operation == "create" && req.Deterministic == nil {
-			req.EnvVars = a.effectiveEnvironment(req.TemplateID, req.EnvVars)
-		}
 		if a.active[req.ID] {
 			a.mu.Unlock()
 			return pendingCheckpointTarget(a, req.ID)
@@ -716,7 +723,6 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			req.StorageMode = source.StorageMode
 			req.EnvVars = source.EnvVars
 			req.Metadata = source.Metadata
-			req = *req.withRollout(nil)
 			related = s.ID
 			if a.active[s.ID] {
 				a.mu.Unlock()
@@ -775,6 +781,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		defer a.foregroundCreates.Add(-1)
 		cpu := a.resources.StartupCPUDemand(tpl.Profile.CPUCount)
 		volumeMgr := a.volumeMgr
+		direct := a.directPeer != nil
 		a.mu.Unlock()
 
 		// The durable queue absorbs pipeline waits, not a reject policy or a
@@ -843,6 +850,36 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			}
 			if a.checkEgressRestore(ctx, req.ID, captured, req.StorageMode, storage) != nil {
 				return refused("egress_not_permitted")
+			}
+		}
+
+		// Prepare request-only data off-lock. The second pass still rechecks
+		// live policy and binding authority before reserving anything.
+		if q.Operation == "create" && req.Deterministic == nil {
+			req.EnvVars = a.effectiveEnvironment(req.TemplateID, req.EnvVars)
+		}
+		if q.Operation == "restore" {
+			if step == nil {
+				req = *req.withRollout(nil)
+			}
+			// Step forks and snapshot restores both carry parent metadata,
+			// but direct TCP ports are selected again at reservation.
+			if _, ok := req.Metadata[guestproxy.TCPPortsMetadata]; direct && ok {
+				req.Metadata = maps.Clone(req.Metadata)
+				delete(req.Metadata, guestproxy.TCPPortsMetadata)
+			}
+		}
+		admissionCommand := q
+		admissionCommand.AcceptedEgress = &captured
+		admissionPayload, admissionErr := json.Marshal(admissionCommand)
+		validAdmissionPayload := admissionErr == nil && len(admissionPayload) <= 1<<20
+		var admissionDigest, accessToken string
+		if validAdmissionPayload {
+			admissionDigest = digestPayload(admissionPayload)
+			if step != nil {
+				accessToken = step.accessToken
+			} else {
+				accessToken = randomID()
 			}
 		}
 
@@ -960,14 +997,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			return refused(reason)
 		}
 		// Planning dropped mu, so consult the current policy at reservation.
-		// Step forks and snapshot restores both carry the parent's metadata.
 		if a.directPeer != nil {
-			if q.Operation == "restore" {
-				if _, ok := req.Metadata[guestproxy.TCPPortsMetadata]; ok {
-					req.Metadata = maps.Clone(req.Metadata)
-					delete(req.Metadata, guestproxy.TCPPortsMetadata)
-				}
-			}
 			var valid bool
 			restoreGuests, valid = a.directGuestPortsLocked(req, restoreGuests)
 			if !valid {
@@ -1000,11 +1030,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		if async {
 			i.State = "queued"
 		}
-		if step != nil {
-			i.AccessToken = step.accessToken
-		} else {
-			i.AccessToken = randomID()
-		}
+		i.AccessToken = accessToken
 		if req.AutoPause {
 			i.AutoPause = true
 			i.AutoPauseTimeoutSeconds = req.TimeoutSeconds
@@ -1012,6 +1038,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		i.CreatedAt = time.Now().UTC()
 		i.Egress = captured
 		i.ExpiresAt = i.CreatedAt.Add(time.Duration(req.TimeoutSeconds) * time.Second)
+		if !validAdmissionPayload {
+			a.mu.Unlock()
+			return refused("invalid_request")
+		}
+		q, encodedCommand, dg = admissionCommand, admissionPayload, admissionDigest
 	case "capture", "refresh", "remove":
 		var err error
 		i, phase, err = a.journal.instance(q.ID)
@@ -1221,15 +1252,6 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		a.mu.Unlock()
 		return refused("invalid_operation")
 	}
-	if q.Operation == "create" || q.Operation == "restore" {
-		q.AcceptedEgress = &i.Egress
-		encodedCommand, err = json.Marshal(q)
-		if err != nil || len(encodedCommand) > 1<<20 {
-			a.mu.Unlock()
-			return refused("invalid_request")
-		}
-		dg = digestPayload(encodedCommand)
-	}
 	sid := i.ID
 	if q.Operation == "removeSnapshot" {
 		sid = s.ID
@@ -1248,6 +1270,13 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		d := snapshotWire(s)
 		accepted.Snapshot = &d
 	}
+	var acceptedRaw, forkRaw []byte
+	prepareAdmission := func() {
+		acceptedRaw, _ = json.Marshal(accepted)
+		if q.Operation == "capture" {
+			forkRaw, _ = json.Marshal(forkWire(source, source.GuestPorts()))
+		}
+	}
 	stmtsOK := false
 	writeAdmission := func(tx *sql.Tx) error {
 		var err error
@@ -1258,8 +1287,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			if err = putBinding(tx, s.ID, "snapshot", *accepted.Snapshot, nil, "starting"); err != nil {
 				return err
 			}
-			raw, _ := json.Marshal(forkWire(source, source.GuestPorts()))
-			if _, err = tx.Exec("INSERT INTO forks VALUES(?,?)", s.ID, raw); err != nil {
+			if _, err = tx.Exec("INSERT INTO forks VALUES(?,?)", s.ID, forkRaw); err != nil {
 				return err
 			}
 			// Fence the source before native freeze: a missing witness cannot prove thaw.
@@ -1275,8 +1303,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		if err != nil {
 			return err
 		}
-		raw, _ := json.Marshal(accepted)
-		if _, err = tx.Exec("INSERT INTO operations(key,sid,digest,phase,result) VALUES(?,?,?,?,?) ON CONFLICT(key) DO NOTHING", q.Key, sid, dg, operationPhase, raw); err != nil {
+		if _, err = tx.Exec("INSERT INTO operations(key,sid,digest,phase,result) VALUES(?,?,?,?,?) ON CONFLICT(key) DO NOTHING", q.Key, sid, dg, operationPhase, acceptedRaw); err != nil {
 			return err
 		}
 		_, err = tx.Exec("INSERT INTO intents VALUES(?,?) ON CONFLICT(key) DO NOTHING", q.Key, encodedCommand)
@@ -1289,8 +1316,9 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.instanceCount++
 			a.reservedPorts[i.ID] = i.Ports
 			if a.directPeer == nil {
-				n := copy(a.freePorts, a.freePorts[len(i.Ports):])
-				a.freePorts = a.freePorts[:n]
+				// releaseAdmission appends to the tail; keep the allocation
+				// order without shifting the entire remaining port pool.
+				a.freePorts = a.freePorts[len(i.Ports):]
 			}
 			a.publishPlacementGateLocked()
 		}
@@ -1313,6 +1341,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	j := a.journal
 	var commitErr error
 	if j.commitAdmission != nil {
+		prepareAdmission()
 		tx, beginErr := j.db.Begin()
 		if beginErr != nil {
 			a.mu.Unlock()
@@ -1340,7 +1369,9 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			j.admittingIDs[related] = admitCh
 		}
 		a.mu.Unlock()
-		commitErr = j.batcher.Do(context.Background(), j.db, writeAdmission)
+		prepareAdmission()
+		writeCtx := phasetrace.WithRecorder(context.Background(), phasetrace.FromContext(ctx))
+		commitErr = j.batcher.Do(writeCtx, j.db, writeAdmission)
 		a.mu.Lock()
 		delete(j.admittingKeys, q.Key)
 		delete(j.admittingIDs, sid)
@@ -1671,6 +1702,15 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		a.ambiguousAdmissions[s.ID] = true
 		a.mu.Unlock()
 	}
+	// Bindings use the same payload whether finalization observes a concurrent
+	// cancellation or publishes ready. Only the phase and outcome depend on tx.
+	finishedInstance, finishedSnapshot := out.Instance, out.Snapshot
+	var bindingPayload []byte
+	if starting && err == nil {
+		bindingPayload, _ = json.Marshal(finishedInstance)
+	} else if q.Operation == "capture" && ref == "platform-"+s.ID+":capture" {
+		bindingPayload, _ = json.Marshal(finishedSnapshot)
+	}
 	validatedLifetime := false
 	finalize := func(tx *sql.Tx) error {
 		if needWitness && starting {
@@ -1702,13 +1742,11 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 					phase = "cancelling"
 					out = pending()
 				}
-				raw, _ := json.Marshal(instanceWire(i))
-				_, dbErr = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", raw, phase, i.ID)
+				_, dbErr = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", bindingPayload, phase, i.ID)
 				if dbErr == nil {
 					_, dbErr = tx.Exec("INSERT INTO deadlines VALUES(?,?) ON CONFLICT(id) DO UPDATE SET expires=excluded.expires", i.ID, i.ExpiresAt.UnixNano())
 				}
-				d := instanceWire(i)
-				out.Instance = &d
+				out.Instance = finishedInstance
 			} else if out.CleanupConfirmed {
 				terminal := "removed"
 				if out.Code == "instance_cancelled" {
@@ -1740,13 +1778,11 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				if cancelled {
 					out = pending()
 				}
-				raw, _ := json.Marshal(snapshotWire(s))
-				_, dbErr = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", raw, phase, s.ID)
+				_, dbErr = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", bindingPayload, phase, s.ID)
 				if dbErr == nil && captured != nil {
 					dbErr = putCapturedCheckpoint(tx, s.ID, *captured)
 				}
-				d := snapshotWire(s)
-				out.Snapshot = &d
+				out.Snapshot = finishedSnapshot
 			} else if err != nil && out.CleanupConfirmed && !out.NativeStarted {
 				dbErr = terminalBinding(tx, s.ID, "removed")
 			}
@@ -1770,8 +1806,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				}
 				_, dbErr = tx.Exec("UPDATE bindings SET phase=? WHERE id=?", phase, i.ID)
 				if err == nil {
-					d := instanceWire(i)
-					out.Instance = &d
+					out.Instance = finishedInstance
 				}
 			}
 		case "remove", "removeSnapshot":
@@ -1817,7 +1852,8 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	}
 	finalErr := witnessErr
 	if finalErr == nil {
-		finalErr = j.batcher.Do(context.Background(), j.db, finalize)
+		writeCtx := phasetrace.WithRecorder(context.Background(), phasetrace.FromContext(ctx))
+		finalErr = j.batcher.Do(writeCtx, j.db, finalize)
 		if finalErr != nil && validatedLifetime {
 			// A failed ready publication must not discard the authenticated
 			// completion's lifetime. Revalidate on a fresh journal cut.

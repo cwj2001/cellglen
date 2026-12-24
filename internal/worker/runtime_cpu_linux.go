@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"golang.org/x/sys/unix"
 )
 
@@ -32,12 +34,18 @@ const (
 // or discovers children. Only an authenticated original receipt authorizes
 // RecoverRun; Close does not close child custody.
 type RuntimeCPURoot struct {
-	mu     sync.RWMutex
-	dir    *os.File
-	path   string
-	id     RuntimeCPUDirectoryIdentity
-	limit  RuntimeCPULimit
-	bootID string
+	mu          sync.RWMutex
+	dir         *os.File
+	path        string
+	id          RuntimeCPUDirectoryIdentity
+	limit       RuntimeCPULimit
+	bootID      string
+	createOnce  sync.Once
+	createSlots chan struct{}
+}
+
+func runtimeCPUCreateParallelism(cpus int) int {
+	return min(max(cpus/4, 4), 8)
 }
 
 // RuntimeCPURun owns precisely one exclusive mkdir result, including custody
@@ -140,6 +148,30 @@ func (r *RuntimeCPURoot) validate() (RuntimeCPULimit, error) {
 // The parent must retain this exact result and receipt for error settlement.
 // Recovery after restart requires RecoverRun and the authenticated original receipt.
 func (r *RuntimeCPURoot) CreateRun(spec RuntimeCPURunSpec) (*RuntimeCPURun, error) {
+	return r.createRun(spec, nil)
+}
+
+func (r *RuntimeCPURoot) createRun(spec RuntimeCPURunSpec, trace *phasetrace.Recorder) (*RuntimeCPURun, error) {
+	r.createOnce.Do(func() {
+		if r.createSlots == nil {
+			r.createSlots = make(chan struct{}, runtimeCPUCreateParallelism(runtime.NumCPU()))
+		}
+	})
+	var queued time.Time
+	if trace != nil {
+		queued = time.Now()
+	}
+	// Do not hold the root lock while waiting: Close, recovery and accounting
+	// must not queue behind mutations that have not started.
+	r.createSlots <- struct{}{}
+	if trace != nil {
+		start := time.Now()
+		defer func() {
+			trace.Record("cgroup", "create_queue", queued, start.Sub(queued))
+			trace.Record("cgroup", "create_run", start, time.Since(start))
+		}()
+	}
+	defer func() { <-r.createSlots }()
 	// Only Close mutates the root. Distinct children use exclusive mkdirat;
 	// a slow child configuration must not stall the accounting sampler.
 	r.mu.RLock()

@@ -101,7 +101,7 @@ func TestRuntimeCPUReopenPolicyChangesRequireDrainedAuthority(t *testing.T) {
 					fcMust(t, err)
 					r.Created, r.Configured = true, true
 					r.Child = RuntimeCPUDirectoryIdentity{Device: 20, Inode: 31}
-					fcMust(t, first.persistRuntimeCPUReceipt("active", r.Spec.OperationID, intent, r, "configured"))
+					fcMust(t, first.persistRuntimeCPUReceipt(t.Context(), "active", r.Spec.OperationID, intent, r, "configured"))
 					activeReceipt, err = runtimeCPUEncodeReceipt(r)
 					fcMust(t, err)
 				} else {

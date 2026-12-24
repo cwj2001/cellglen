@@ -5,6 +5,8 @@ package worker
 import (
 	"context"
 	"os/exec"
+
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 )
 
 // RuntimeCPURoot is unavailable outside Linux; it never represents a successful
@@ -18,7 +20,11 @@ func OpenRuntimeCPURoot(string) (*RuntimeCPURoot, error) {
 	return nil, ErrRuntimeCPUUnsupported
 }
 
-func (*RuntimeCPURoot) CreateRun(RuntimeCPURunSpec) (*RuntimeCPURun, error) {
+func (r *RuntimeCPURoot) CreateRun(spec RuntimeCPURunSpec) (*RuntimeCPURun, error) {
+	return r.createRun(spec, nil)
+}
+
+func (*RuntimeCPURoot) createRun(RuntimeCPURunSpec, *phasetrace.Recorder) (*RuntimeCPURun, error) {
 	return nil, ErrRuntimeCPUUnsupported
 }
 
