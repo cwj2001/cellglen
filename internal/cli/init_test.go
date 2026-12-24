@@ -356,7 +356,14 @@ func TestControlInventoryFlagsInGeneratedPolicies(t *testing.T) {
 				}
 			}
 			if role == "node-bundle" {
-				dsn := filepath.Join(root, "pg.dsn")
+				dsnDir := filepath.Join(root, "private")
+				if err := os.Mkdir(dsnDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dsnDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				dsn := filepath.Join(dsnDir, "pg.dsn")
 				if err := os.WriteFile(dsn, []byte("postgres://cellglen@127.0.0.1:5432/cellglen?sslmode=disable\n"), 0600); err != nil {
 					t.Fatal(err)
 				}
