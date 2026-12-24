@@ -277,6 +277,65 @@ func TestFailoverRequiresCapturedPlacement(t *testing.T) {
 	}
 }
 
+func TestFailoverRestoreConcurrentRegistryLabels(t *testing.T) {
+	ctx := t.Context()
+	store, err := checkpointstore.Open(checkpointtest.New(t).Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newRecoveryFixture(t, store)
+	base := checkpointtest.Publish(t, store, "base", []byte("base"), nil)
+	head := f.publish(t, base, "placed", func(spec *checkpointstore.ForkSpec) {
+		spec.RequiredLabels = map[string]string{"gpu": "a100"}
+	})
+	f.pin(t, head, time.Now().UTC())
+	sandboxes, err := f.a.ListNodeSandboxes(ctx, "source")
+	if err != nil || len(sandboxes) != 1 {
+		t.Fatalf("discover constrained source: %v", err)
+	}
+	lease, acquired, err := f.a.failover.cfg.Leases.TryAcquireRelocationLease(ctx, f.id, "source", "controller", time.Minute)
+	if err != nil || !acquired {
+		t.Fatalf("acquire lease: %v", err)
+	}
+	defer f.a.failover.cfg.Leases.ReleaseRelocationLease(ctx, lease)
+	req := RelocationRestoreRequest{Sandbox: sandboxes[0], TargetNodeID: "target", Lease: lease}
+	n := f.a.router.byID[req.TargetNodeID]
+	n.registered = true
+	publish := func(rev uint64, gpu string) error {
+		row := RegisteredNode{NodeID: n.config.ID, Identity: n.config.ID, Address: n.config.Address,
+			Incarnation: n.info.Owner.Incarnation, Labels: map[string]string{"gpu": gpu}}
+		return f.a.applyNodeDirectory(ctx, buildNodeDirectory([]RegisteredNode{row}, rev))
+	}
+
+	// Both revisions must veto relocation, even under a valid lease. Publish
+	// through the real directory writer while the effect check reads labels.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for rev := range uint64(128) {
+			if err := publish(rev+1, []string{"h100", "v100"}[rev%2]); err != nil {
+				t.Errorf("publish labels: %v", err)
+				return
+			}
+		}
+	})
+	for range 128 {
+		if _, err := f.a.RestoreSandbox(ctx, req); !errors.Is(err, ErrNoHealthyTarget) {
+			t.Errorf("incompatible receiver was not refused: %v", err)
+			break
+		}
+	}
+	wg.Wait()
+	if f.target.contacts != 0 {
+		t.Fatal("restore reached an incompatible receiver")
+	}
+	if err := publish(129, "a100"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.a.RestoreSandbox(ctx, req); err != nil || f.target.creates != 1 {
+		t.Fatalf("compatible receiver did not accept restore: %v", err)
+	}
+}
+
 func TestFailoverAuthoritativeHead(t *testing.T) {
 	for _, kind := range []string{"ancestor", "adopted", "siblings", "independent"} {
 		t.Run(kind, func(t *testing.T) {
