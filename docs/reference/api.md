@@ -385,6 +385,8 @@ All diagnostic routes require `X-API-KEY` and are strictly read-only (never reco
 
 Scrape `GET /v1/diagnostics/red/metrics` with `X-API-KEY`, not a node certificate. Use `sandbox_operation_duration_seconds_count` for operation rates, `sandbox_operation_errors_total` for failures, and `sandbox_operation_duration_seconds_bucket` for latency distributions by `operation`.
 
+Node and sandbox responses can include `volumeRenewal`. Alert on `fenceRisk: true`: inspect `consecutiveFailures`, `lastErrorCode`, `lastFailureAt` and `lastSuccessAt` and restore catalog connectivity before the lease expires. `lease_authority_lost` means the original attachment is no longer authoritative; do not force a write with the old fence token. A successful renewal resets the failure count and risk, but retains the last failure for diagnosis.
+
 Node diagnostic RPCs enforce a 5-second budget, 16 concurrent slots, and a 64 KiB response cap. Missing optional numeric fields mean **unknown**, never zero.
 
 ## Fixed sandbox data plane
@@ -449,10 +451,10 @@ Internal routes require verified TLS 1.3 role-mTLS certificates (never `X-API-KE
 | Endpoint | Required Role & Purpose |
 | --- | --- |
 | `POST /internal/nodes/heartbeat` | Node role + matching `clusterId`/node/incarnation headers |
-| `GET /internal/nodes` | Controller role: registered nodes, incarnations, leases, and `accepting` state (`cellglen node list`) |
+| `GET /internal/nodes` | Controller role: nodes, incarnations, leases, `accepting` state and observed `tieredDemotionSource` (`config_file` or `persisted_policy` when known; `cellglen node list`) |
 | `GET /internal/nodes/{id}/sandboxes` | Controller role, no query parameters: `200` `{nodeId, items}`; `404` for an unknown node, `503` if its catalog cannot be read. |
-| `GET /internal/nodes/{id}/policy` | Controller role: joined desired policy `{id, incarnation, revision, state, maxInstances, maxSnapshots, httpPortPolicy?}` (`cellglen node policy get`) |
-| `POST /internal/nodes/{id}/policy` | Controller role: update a direct-peer node's application ports with `{"httpPortPolicy":{"mode":"allowlist","ports":[6379],"ranges":[{"min":3000,"max":3009}]}}`. Mode `any_app` permits any application port except `49983`; `{"httpPortPolicy":{}}` restores the configured list. This does not grant public access. |
+| `GET /internal/nodes/{id}/policy` | Controller role: joined desired policy `{id, incarnation, revision, state, maxInstances, maxSnapshots, httpPortPolicy?, tieredDemotion?}` (`cellglen node policy get`) |
+| `POST /internal/nodes/{id}/policy` | Controller role: set `{"tieredDemotion":{"sweepInterval":"5s","tier1MaxIdleDuration":"15m"}}` or clear with `{"tieredDemotion":null}` to follow the node file again. `{}` as the demotion value enables defaults. For direct peers, also or separately set `{"httpPortPolicy":{"mode":"allowlist","ports":[6379],"ranges":[{"min":3000,"max":3009}]}}`. Mode `any_app` permits any application port except `49983`; `{"httpPortPolicy":{}}` restores the configured list. Omitted settings are preserved. This does not grant public access. |
 | `POST /internal/nodes/{id}/drain` | Controller role: strict 5-field CAS policy action `{actionId, incarnation, expectedRevision, maxInstances, maxSnapshots}` (`cellglen node drain`) |
 | `POST /internal/nodes/{id}/ready` | Controller role: same 5-field CAS body + fresh lease requirement (`cellglen node ready`) |
 | `GET /internal/node-policy-actions/{actionId}` | Controller role: durable `decision`, historical `application`, and current `relevance` (`cellglen node action`) |
@@ -472,10 +474,11 @@ These routes require **controller-role mTLS**. Workers cannot register themselve
 | `GET /internal/nodes/registry` | No body | `200` `{revision, nodes}` |
 | `POST /internal/nodes/register` | `{"nodeId":"worker-1","identity":"worker-1","address":"https://worker-1.example:9443","incarnation":"boot-1","labels":{"zone":"west"}}` | `201` node record for a new or identical registration; `200` for a revision-checked update |
 | `PUT /internal/nodes/{id}/labels` | `{"expectedRevision":7,"labels":{"zone":"east"}}` replaces the entire label map; `{}` as the `labels` value clears it | `200` updated node record |
+| `PUT /internal/nodes/{id}/taints` | `{"expectedRevision":7,"taints":[{"key":"pool","value":"gpu","effect":"NoSchedule"}]}` replaces all taints; `"taints":[]` clears them without changing labels or the fence | `200` updated node record |
 | `POST /internal/nodes/{id}/fence` | `{"incarnation":"boot-1"}` must match the current incarnation | `200` node record with `fencedIncarnation`; repeating the same fence is safe |
 | `DELETE /internal/nodes/{id}` | `{"expectedRevision":8}` or `?expectedRevision=8` with no body | `204` |
 
-A record contains `nodeId`, `identity` (certificate CN), `address` (fixed HTTPS origin), `incarnation`, `revision`, `updatedAt`, and optional `labels`, `taints`, and `fencedIncarnation`. Use the **record's** revision, not the top-level directory revision or policy revision, as `expectedRevision` for label changes, removal, or replacement registration. Registration also accepts `revision`; if both nonzero values are supplied they must agree.
+A record contains `nodeId`, `identity` (certificate CN), `address` (fixed HTTPS origin), `incarnation`, `revision`, `updatedAt`, and optional `labels`, `taints`, and `fencedIncarnation`. Use the **record's** revision, not the top-level directory revision or policy revision, as `expectedRevision` for label or taint changes, removal, or replacement registration. Registration also accepts `revision`; if both nonzero values are supplied they must agree.
 
 To restrict new placements, include `"taints":[{"key":"pool","value":"gpu","effect":"NoSchedule"}]` in registration. A revision-checked registration replaces taints; omitting them clears them. Relabeling and fencing preserve them. For statically configured nodes, use the controller's `nodeTaints` map keyed by node ID. See [create tolerations](#create-request).
 

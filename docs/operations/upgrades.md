@@ -22,7 +22,7 @@ Never edit `/etc/cellglen/vmm-helper.json` in place or add `cellglen` to node su
 
 ```sh
 CANDIDATE_POLICY="$HOME/cellglen-maintenance/new-vmm-helper.json"
-cellglen host policy-apply --file "$CANDIDATE_POLICY" --dry-run &&
+sudo cellglen host policy-apply --file "$CANDIDATE_POLICY" --dry-run &&
   sudo cellglen host policy-apply --file "$CANDIDATE_POLICY"
 ```
 
@@ -46,10 +46,17 @@ ACTUAL=$(sha256sum -- "$ARCHIVE") &&
 
 Require the entire chain to succeed before installing (if anything fails, discard and start in a fresh directory). Validate configs via [offline validation](deployment.md#pre-flight-validation-offline) and `cellglen doctor --dir "$DEPLOYMENT_DIR"`.
 
+## Upgrading from v0.7.1 to v0.8.0
+
+- **Back up the stopped controller policy store.** The first upgraded start migrates PostgreSQL and local SQLite policy history. Restore a pre-upgrade backup rather than starting older controllers on the upgraded store.
+- **Direct-peer ports**: a local restart can change `portMin`, `portMax`, and `httpPorts` without replacing the owner. Keep every existing legacy host allocation within the new range. For a static remote range change, drain the node and retire retained work and native snapshots, stop the controllers, install the updated worker bundle with `cluster join --update`, and restart the worker. Publish the matching new `nodes[]` range while the original worker is reachable and quiescent. Then restart controllers. Keep `httpPorts` on the worker, not the remote controller.
+- **Parent CPU capacity**: if `host setup` will change the delegated `cpu.max`, drain all residents and CPU runs first. Keep the delegated root and resource authority intact and the per-sandbox quota within the new parent capacity. Reopen the node before resuming placement.
+- **Reload**: install the regenerated systemd units before using `cellglen service reload --name node-agent` or the equivalent role command. Reload is not a substitute for restarting after static configuration changes.
+
 ## Upgrading from v0.7.0 to v0.7.1
 
 - **One-way persisted state format (back up before upgrading)**: `v0.7.1` writes new fields into persisted custody and checkpoint metadata — specifically `journalCustody.cgroupRoot`, `egressCustody.policyDigest`, and checkpoint `captureVersion` / `workspaceLeases`. Because `v0.7.0` decodes persisted records with `DisallowUnknownFields()`, **directly downgrading binaries back to `v0.7.0` after `v0.7.1` has written state is not supported**. Always take a consistent stopped backup before upgrading; to roll back after writing `v0.7.1` state, restore from your pre-upgrade backup or migrate workloads onto fresh nodes.
-- **Direct-peer `portMin`/`portMax` and `runtimeCPU` changes**: `v0.7.1` relaxes `node-agent` `journalCustody` for `operationTimeoutSeconds`, `balloon`, and direct-peer `portMin`/`portMax`, and allows zero-resident pool shrink and `runtimeCPU` quota updates. Note that in static-roster clusters, `cluster join --update` and `controller` configuration publication still require matching `portMin`/`portMax` geometry, and re-running `host setup` after changing `maxInstances` or default template vCPU can alter the delegated parent `cpu.max` (`ParentLimit`) — full cross-component config lifecycle unification is tracked for `v0.8.0`.
+- **Direct-peer ports and CPU quotas**: `v0.7.1` relaxed the worker's restart checks for `operationTimeoutSeconds`, `balloon`, and direct-peer port ranges, and allowed zero-resident pool shrink and `runtimeCPU` quota updates. The controller and bundle steps for changing ranges and parent capacity require `v0.8.0`.
 - **Failover checkpoint evidence**: `v0.7.1` checks checkpoint `workspaceLeases` / `WorkspaceFree` evidence before automated failover relocation; checkpoints published under older versions without that metadata will not be automatically relocated across nodes.
 
 <details>
