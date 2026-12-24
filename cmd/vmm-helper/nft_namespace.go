@@ -30,7 +30,25 @@ type namespaceSet struct {
 	beforeRule int
 }
 
-func applyNamespaceScriptNetlink(script string) error {
+// Some nft versions accept "create table ... { ... }" but silently omit
+// the nested objects. Keep the exclusive guard and the ordinary table body
+// as separate commands within the same atomic batch.
+var freshNamespaceScript = strings.NewReplacer(
+	"add table inet cellglen_egress\nflush table inet cellglen_egress\n", "create table inet cellglen_egress\n",
+	"add table arp cellglen_egress\nflush table arp cellglen_egress\n", "create table arp cellglen_egress\n",
+	"add table inet cellglen_vmm\nflush table inet cellglen_vmm\n", "create table inet cellglen_vmm\n",
+)
+
+// InstallFreshNamespace rejects existing managed tables. Callers must already
+// hold custody and have verified the newly made or never-claimed namespace.
+func InstallFreshNamespace(script string, native bool) error {
+	if !native {
+		return nft(freshNamespaceScript.Replace(script))
+	}
+	return applyNamespaceScriptNetlink(script, true)
+}
+
+func applyNamespaceScriptNetlink(script string, exclusive bool) error {
 	spec, err := parseNamespaceNFTScript(script)
 	if err != nil {
 		return err
@@ -40,18 +58,22 @@ func applyNamespaceScriptNetlink(script string) error {
 		return err
 	}
 	defer conn.CloseLasting()
-	return applyNamespaceRulesetNetlink(conn, spec)
+	return applyNamespaceRulesetNetlink(conn, spec, exclusive)
 }
 
-func applyNamespaceRulesetNetlink(conn *nftables.Conn, spec *namespaceRulesetSpec) error {
-	// FlushTable only deletes rules. Add/delete/add also removes old sets,
-	// leases, chains and counters, and works on first install. Never expose
-	// an empty table or a partial generation, even between table families.
+func applyNamespaceRulesetNetlink(conn *nftables.Conn, spec *namespaceRulesetSpec, exclusive bool) error {
 	for _, t := range spec.tables {
-		conn.AddTable(t)
-		conn.DelTable(t)
-		conn.AddTable(t)
+		if exclusive {
+			// nftables v0.3.0 emits NEWTABLE with NLM_F_EXCL, not NLM_F_CREATE.
+			conn.CreateTable(t)
+		} else {
+			// FlushTable only removes rules. Also replace sets, leases, chains and counters.
+			conn.AddTable(t)
+			conn.DelTable(t)
+			conn.AddTable(t)
+		}
 	}
+	// Both paths commit the complete ruleset as one transaction.
 	for _, c := range spec.chains {
 		conn.AddChain(c)
 	}

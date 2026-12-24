@@ -303,6 +303,9 @@ func TestWarmPoolCloseRespectsClaimsAndCustody(t *testing.T) {
 	done := make(chan struct{})
 	go func() { p.Close(); close(done) }()
 	<-p.stop
+	if got := p.preparedSlots(); got.Generation != p.generation || got.Slots == nil || len(got.Slots) != 0 {
+		t.Fatalf("closed pool exposed hints during drain: %+v", got)
+	}
 	_, claimed := p.Claim(1)
 	unlock()
 	<-done
@@ -532,6 +535,9 @@ func TestWarmUpFallbackAndCustody(t *testing.T) {
 				delete(f.links, 1)
 			case "foreign namespace":
 				f.ns[1] = 99
+				if got := p.preparedSlots(); !slices.Equal(got.Slots, []int{1}) {
+					t.Fatalf("prepared hints must not probe custody: %+v", got)
+				}
 				wantErr = "namespace already exists outside helper custody"
 			case "foreign link":
 				delete(f.ns, 1)

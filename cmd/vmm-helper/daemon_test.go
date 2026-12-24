@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -217,6 +218,105 @@ func TestDaemonServerRejectsUnauthorizedPeer(t *testing.T) {
 	}
 	if slotCheckCalls.Load() != 0 {
 		t.Fatalf("verb executed on warm unauthorized peer (slot checks=%d)", slotCheckCalls.Load())
+	}
+}
+
+func TestDaemonNetPrepared(t *testing.T) {
+	if os.Getegid() == 0 {
+		t.Skip("test expects non-zero GID peer")
+	}
+	policyPath := filepath.Join(t.TempDir(), "policy.json")
+	atomicWriteFile(t, policyPath, []byte("unauthorized"))
+	slotsDir := t.TempDir()
+	f := newFakeSlotNetwork()
+	srv := newDaemonServer(filepath.Join(shortSocketDir(t), "d.sock"), policyPath, nil)
+	srv.lockPolicy = func(path string) (io.Closer, error) { return unprivLockPolicy(path, false) }
+	srv.openAuth = func(*pidfdReaper) (*authority, error) {
+		policy, err := os.ReadFile(policyPath)
+		if err != nil {
+			return nil, err
+		}
+		h, err := f.open(slotsDir)
+		if err != nil {
+			return nil, err
+		}
+		switch string(policy) {
+		case "unauthorized":
+			h.config.NodeUID++
+		case "prepared", "reloaded":
+			testWarmPool(h, 4) // Refill explicitly below; no background timing.
+		}
+		return h, nil
+	}
+	sockPath := startTestDaemonServer(t, srv)
+	call := func(args []string, input []byte) (firecracker.HelperRPCResponse, []byte) {
+		t.Helper()
+		resp, out, err := rawDaemonRPC(sockPath, "net-prepared", args, input)
+		if err != nil || resp.HasFD {
+			t.Fatalf("net-prepared response: %+v, %v", resp, err)
+		}
+		return resp, out
+	}
+	reject := func(args []string, input []byte, want string) {
+		t.Helper()
+		resp, out := call(args, input)
+		if resp.OK || len(out) != 0 || !strings.Contains(resp.Error, want) {
+			t.Fatalf("net-prepared accepted invalid request: %+v, %q; want %q", resp, out, want)
+		}
+	}
+	prepared := func(want ...int) preparedNetSlots {
+		t.Helper()
+		resp, out := call(nil, nil)
+		var got preparedNetSlots
+		if err := json.Unmarshal(out, &got); !resp.OK || err != nil || got.Generation == 0 || got.Slots == nil || !slices.Equal(got.Slots, want) {
+			t.Fatalf("net-prepared = %+v %s (%v), want nonzero generation with slots %v", resp, out, err, want)
+		}
+		return got
+	}
+
+	reject(nil, nil, "peer UID") // First RPC with no cached authority.
+	reject(nil, nil, "peer UID") // Cached authority must reject too.
+	atomicWriteFile(t, policyPath, []byte("prepared"))
+	empty := prepared()
+	srv.mu.Lock()
+	h := srv.cached.auth
+	srv.mu.Unlock()
+	if err := h.dispatchVerb(t.Context(), h.gid, "net-prepared", nil, nil, io.Discard); err == nil {
+		t.Fatal("CLI dispatch served net-prepared")
+	}
+
+	for _, slot := range []int{4, 1, 3} {
+		if warmed, _ := h.netnsPool.warmOne(slot); !warmed {
+			t.Fatalf("failed to prepare slot %d", slot)
+		}
+	}
+	reject([]string{"--slot", "1"}, nil, "no arguments or input")
+	reject(nil, []byte("{}"), "no arguments or input")
+	if lock, err := unprivLockPolicy(policyPath, true); err != nil {
+		t.Fatal(err)
+	} else {
+		func() {
+			defer lock.Close()
+			reject(nil, nil, "root policy authority busy")
+		}()
+	}
+	if got := prepared(1, 3, 4); got.Generation != empty.Generation {
+		t.Fatal("refilling changed the pool generation")
+	}
+	if _, ok := h.netnsPool.Claim(3); !ok {
+		t.Fatal("reading hints consumed a prepared namespace")
+	}
+	if got := prepared(1, 4); got.Generation != empty.Generation {
+		t.Fatal("claiming changed the pool generation")
+	}
+	atomicWriteFile(t, policyPath, []byte("reloaded"))
+	reloaded := prepared()
+	if reloaded.Generation == empty.Generation || !h.netnsPool.IsDrained() {
+		t.Fatal("authority reload did not drain and replace the old pool generation")
+	}
+	atomicWriteFile(t, policyPath, []byte("disabled"))
+	if got := prepared(); got.Generation == reloaded.Generation {
+		t.Fatal("missing pool reported the previous pool's generation")
 	}
 }
 

@@ -11,7 +11,10 @@ import (
 	"hash"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -163,11 +166,74 @@ func (h *authority) finishNetlinkDigest(s state, p namespaceProjection) (string,
 	return digest, nil
 }
 
+// Never shared across authorities. Only a stable, fully verified projection
+// of the common table + masquerade rule may populate this entry.
+type hostNATKey struct {
+	dev, ino        uint64
+	bootID, version string
+}
+
+type verifiedHostNAT struct {
+	key    hostNATKey
+	gen    uint32
+	digest []byte
+}
+
+type hostNATCache struct {
+	entry atomic.Pointer[verifiedHostNAT]
+	fill  sync.Mutex
+}
+
+func (c *hostNATCache) observe(key hostNATKey, probe func() (uint32, error), dump func() ([]byte, uint32, error)) ([]byte, uint32, error) {
+	cached := c.entry.Load()
+	if cached != nil && cached.key == key {
+		if gen, err := probe(); err == nil && gen == cached.gen {
+			return cached.digest, gen, nil
+		}
+	}
+	// Coalesce a burst of misses without serializing generation hits. A
+	// waiting reader must still prove freshness after taking the fill lock.
+	c.fill.Lock()
+	defer c.fill.Unlock()
+	if newer := c.entry.Load(); newer != nil && newer != cached && newer.key == key {
+		if gen, err := probe(); err == nil && gen == newer.gen {
+			return newer.digest, gen, nil
+		}
+	}
+	c.entry.Store(nil)
+	digest, gen, err := dump()
+	if err == nil {
+		c.entry.Store(&verifiedHostNAT{key: key, gen: gen, digest: digest})
+	}
+	return digest, gen, err
+}
+
+// Bind the namespace identity and the lasting netlink socket to the very
+// same thread. A missing identity disables reuse, not mandatory readback.
+func (h *authority) readHostNAT(index int, locals bool) ([]byte, uint32, error) {
+	var st unix.Stat_t
+	runtime.LockOSThread()
+	identified := !locals && unix.Stat("/proc/thread-self/ns/net", &st) == nil
+	conn, err := newNFTReader()
+	runtime.UnlockOSThread()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer conn.CloseLasting()
+	dump := func() ([]byte, uint32, error) { return observeHostNATNetlink(conn, index, locals) }
+	if !identified {
+		return dump()
+	}
+	key := hostNATKey{dev: uint64(st.Dev), ino: st.Ino, bootID: h.bootID, version: "netlink/masquerade-v1"}
+	return h.hostProjection.observe(key, conn.generation, dump)
+}
+
 func (h *authority) observeHostNAT(sum hash.Hash, s state, native bool) (uint32, error) {
 	var hostGen uint32
 	err := h.withHostNFTLock(unix.LOCK_SH, func() (err error) {
 		defer func() {
 			if err != nil {
+				h.hostProjection.entry.Store(nil)
 				h.hostNATReady.Store(false)
 			}
 		}()
@@ -175,12 +241,7 @@ func (h *authority) observeHostNAT(sum hash.Hash, s state, native bool) (uint32,
 		if !native {
 			return observeHostNATCLI(sum, s.Index, locals)
 		}
-		conn, err := newNFTReader()
-		if err != nil {
-			return err
-		}
-		defer conn.CloseLasting()
-		digest, gen, err := observeHostNATNetlink(conn, s.Index, locals)
+		digest, gen, err := h.readHostNAT(s.Index, locals)
 		if err != nil {
 			return err
 		}

@@ -18,13 +18,14 @@ func useNFTNetlink() (bool, error) {
 	return useNetlinkBackend(nftBackendEnv)
 }
 
-func applyNamespaceScript(script string) error {
+// ReplaceNamespacePolicy updates an installed namespace ruleset.
+func ReplaceNamespacePolicy(script string) error {
 	native, err := useNFTNetlink()
 	if err != nil {
 		return err
 	}
 	if native {
-		return applyNamespaceScriptNetlink(script)
+		return applyNamespaceScriptNetlink(script, false)
 	}
 	return nft(script)
 }
