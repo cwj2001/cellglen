@@ -14,6 +14,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -324,6 +325,33 @@ func (w *Worker) syncBrokerCA(ctx context.Context, i core.Instance, token, caPEM
 	if err != nil {
 		return err
 	}
+	return w.postBrokerCA(ctx, baseURL, token, caPEM, envVars)
+}
+
+// RefreshBrokerCA publishes the current public root and unchanged broker
+// placeholders to the guest at the exact applied network receipt. Unlike
+// bootstrap, the background caller must not re-resolve a mutable SID-to-slot
+// mapping when a slot could be recycled.
+func (f *Firecracker) RefreshBrokerCA(ctx context.Context, i core.Instance, slot int, receipt firecracker.NetworkReceipt, init BrokerInitData) error {
+	if !identifier.MatchString(i.ID) || !i.Egress.HasBroker() ||
+		core.ValidateGuestPortMappings(i.Ports) != nil || !i.HasGuestPort(core.EnvdPort) ||
+		len(i.AccessToken) < 32 || strings.ContainsAny(i.AccessToken, "\r\n\x00") ||
+		init.CAPEM == "" || receipt.Validate() != nil || receipt.PolicyDigest != i.Egress.Digest {
+		return errors.New("invalid broker CA target")
+	}
+	n, err := f.readNetwork(i.ID)
+	if err != nil || n.Vsock || n.Index != slot || n.Receipt != receipt {
+		return errors.New("stale broker CA target")
+	}
+	peer, err := firecracker.SlotPeerAddr(slot)
+	if err != nil {
+		return errors.New("invalid broker CA peer")
+	}
+	baseURL := "http://" + netip.AddrPortFrom(peer, core.EnvdPort).String()
+	return f.w.postBrokerCA(ctx, baseURL, i.AccessToken, init.CAPEM, init.EnvVars)
+}
+
+func (w *Worker) postBrokerCA(ctx context.Context, baseURL, token, caPEM string, envVars map[string]string) error {
 	payload := struct {
 		CAPem   string            `json:"caPem"`
 		EnvVars map[string]string `json:"envVars,omitempty"`
@@ -337,7 +365,11 @@ func (w *Worker) syncBrokerCA(ctx context.Context, i core.Instance, token, caPEM
 	if err != nil || len(body) > 128<<10 {
 		return errors.New("cannot encode broker CA update")
 	}
-	return postHostUpdate(ctx, w.client, baseURL+"/broker/ca", token, body, "broker CA update", http.StatusNoContent)
+	// The worker's live transport disables keep-alives across slot reuse.
+	// Never forward the guest token (or the request body) to a redirect.
+	client := *w.client
+	client.CheckRedirect = stopEnvdRedirect
+	return postHostUpdate(ctx, &client, baseURL+"/broker/ca", token, body, "broker CA update", http.StatusNoContent)
 }
 
 func postHostUpdate(ctx context.Context, client *http.Client, url, token string, body []byte, operation string, accepted ...int) error {

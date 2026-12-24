@@ -180,7 +180,25 @@ func TestInitBrokerCAInstallAndRotationAndRemoval(t *testing.T) {
 		t.Fatalf("expected 400 for unknown field, got %d", rr.Code)
 	}
 
-	// Rotate CA1 -> CA2 via authenticated POST /broker/ca.
+	// Background CA renewal on already-running guests reuses this endpoint,
+	// retaining the exact placeholder and unrelated process defaults.
+	renewalPayload, _ := json.Marshal(map[string]any{"caPem": ca2PEM, "envVars": map[string]string{"OPENAI_API_KEY": openaiPH}})
+	if rr := doReq(t, h, http.MethodPost, "/broker/ca", testTokenA, strings.NewReader(string(renewalPayload)), map[string]string{
+		"Content-Type": "application/json", "Authorization": "Basic cm9vdDo=",
+	}); rr.Code != http.StatusNoContent {
+		t.Fatalf("background CA renewal failed: %d", rr.Code)
+	}
+	renewed, err := os.ReadFile(caPath)
+	if err != nil || string(renewed) != ca2PEM {
+		t.Fatal("background renewal did not install the public certificate")
+	}
+	refreshedEnvs := doReq(t, h, http.MethodGet, "/envs", testTokenA, nil, nil)
+	var refreshed map[string]string
+	if err := json.Unmarshal(refreshedEnvs.Body.Bytes(), &refreshed); err != nil || refreshed["OPENAI_API_KEY"] != openaiPH || refreshed["USER_VAR"] != "keep-me" {
+		t.Fatal("background renewal changed the broker placeholder or unrelated process defaults")
+	}
+
+	// An explicit credential-route update still replaces broker placeholders.
 	rotResp := doReq(t, h, http.MethodPost, "/broker/ca", testTokenA, strings.NewReader(string(rotPayload)), map[string]string{
 		"Content-Type":  "application/json",
 		"Authorization": "Basic cm9vdDo=",
