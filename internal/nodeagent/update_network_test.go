@@ -22,16 +22,16 @@ type updateNetworkTestEngine struct {
 	genByID     map[string]uint32
 	lastBroker  worker.BrokerInitData
 	updateCalls int
-	failNext    bool
+	failNext    error
 }
 
 func (e *updateNetworkTestEngine) UpdateNetwork(_ context.Context, i core.Instance, newEgress egress.Captured, brokerInit worker.BrokerInitData) (int, firecracker.NetworkReceipt, error) {
 	e.updMu.Lock()
 	defer e.updMu.Unlock()
 	e.updateCalls++
-	if e.failNext {
-		e.failNext = false
-		return 0, firecracker.NetworkReceipt{}, errors.New("simulated net-update failure")
+	if err := e.failNext; err != nil {
+		e.failNext = nil
+		return 0, firecracker.NetworkReceipt{}, err
 	}
 	e.domainLifecycleEngine.mu.Lock()
 	slot := e.slots[i.ID]
@@ -287,27 +287,41 @@ func TestDynamicCredentialsAndRuntimeUpdateNetwork(t *testing.T) {
 	}
 	assertNoSecretInJournalDB(t, h.agent, secret3)
 
-	// 4. Engine failure rolls back RAM broker session to previous secret2!
-	eng.updMu.Lock()
-	eng.failNext = true
-	eng.updMu.Unlock()
-	if _, err := h.client.UpdateNetwork(ctx, UpdateNetworkRequest{
-		ID:          inst.ID,
-		OperationID: "upd-engine-fail",
-		Egress: egress.Request{
-			NetworkPresent: true,
-			AllowDomains:   []string{"api.stripe.com"},
-		},
-		DynamicCredentials: []egressbroker.DynamicRoute{
-			{Host: "api.stripe.com", Headers: map[string][]byte{"Authorization": []byte("Bearer " + secret3)}},
-		},
-	}); err == nil {
-		t.Fatal("expected UpdateNetwork to fail on engine error")
-	}
-	_, _, dynAfterFail := h.agent.sandboxBrokerSessionFor(inst.ID)
-	defer egressbroker.ClearDynamicRoutes(dynAfterFail)
-	if len(dynAfterFail) != 1 || string(dynAfterFail[0].Headers["Authorization"]) != "Bearer "+secret2 {
-		t.Fatalf("expected RAM broker session rolled back to secret2, got %+v", dynAfterFail)
+	// 4. Refusals and unknown engine failures both discard the staged broker
+	// session; only a typed no-NIC refusal has a clean, authenticated outcome.
+	for _, tc := range []struct {
+		code  string
+		cause error
+		clean bool
+	}{
+		{"immutable_network_mode", &worker.ImmutableNetworkModeError{}, true},
+		{"execution_failed", errors.New("air-gapped VM has no network device"), false},
+	} {
+		eng.updMu.Lock()
+		eng.failNext = tc.cause
+		eng.updMu.Unlock()
+		_, err := h.client.UpdateNetwork(ctx, UpdateNetworkRequest{
+			ID:          inst.ID,
+			OperationID: "upd-engine-" + tc.code,
+			Egress: egress.Request{
+				NetworkPresent: true,
+				AllowDomains:   []string{"api.stripe.com"},
+			},
+			DynamicCredentials: []egressbroker.DynamicRoute{
+				{Host: "api.stripe.com", Headers: map[string][]byte{"Authorization": []byte("Bearer " + secret3)}},
+			},
+		})
+		var execution *Error
+		if !errors.As(err, &execution) || !execution.AuthenticatedDisposition() || execution.Code != tc.code ||
+			execution.Pending == tc.clean || execution.Started == tc.clean || NotAccepted(err) != tc.clean {
+			t.Fatalf("unexpected disposition for %s: %+v", tc.code, execution)
+		}
+		_, _, retained := h.agent.sandboxBrokerSessionFor(inst.ID)
+		unchanged := len(retained) == 1 && string(retained[0].Headers["Authorization"]) == "Bearer "+secret2
+		egressbroker.ClearDynamicRoutes(retained)
+		if !unchanged {
+			t.Fatalf("staged rules replaced the active broker session on %s", tc.code)
+		}
 	}
 
 	// 5. UpdateNetwork to default-deny ({}) detaches DNS & broker listeners and wipes RAM session!

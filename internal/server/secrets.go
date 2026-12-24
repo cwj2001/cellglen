@@ -360,6 +360,11 @@ func (s *sandboxGateway) e2bUpdateNetwork(w http.ResponseWriter, r *http.Request
 			case "invalid_state":
 				reject(w, http.StatusConflict, "sandbox must be running to update network")
 				return
+			case "immutable_network_mode":
+				if nodeagent.NotAccepted(err) && (node.config.Address == "" || execErr.AuthenticatedDisposition()) {
+					reject(w, http.StatusConflict, "immutable_network_mode")
+					return
+				}
 			case "network_update_unsupported":
 				reject(w, http.StatusNotImplemented, "runtime network updates are not supported")
 				return
