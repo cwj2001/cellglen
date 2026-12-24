@@ -35,24 +35,18 @@ type Gateway struct {
 	staticPins    []Node
 	directoryMu   sync.Mutex
 	directory     atomic.Pointer[nodeDirectory]
-	dataRequests  atomic.Uint64
+	scrape        *gatewayScrape
 	revokeTunnels context.CancelFunc
 }
 
 func New(cfg Config) (*Gateway, error) {
-	metricsKey, err := parseMetricsAPIKey(cfg.MetricsAPIKeySHA256)
-	if err != nil {
-		return nil, err
-	}
 	initial, err := normalizeGatewayConfig(&cfg)
 	if err != nil {
 		return nil, err
 	}
-	metricsTokenFile := cfg.MetricsTokenFile
-	if metricsTokenFile != "" {
-		if _, err := metricsTokenHash(metricsTokenFile); err != nil {
-			return nil, err
-		}
+	scrape, err := newGatewayScrape(&cfg)
+	if err != nil {
+		return nil, err
 	}
 	tc, public, err := publicTLS(cfg.PublicTLS)
 	if err != nil {
@@ -63,7 +57,7 @@ func New(cfg Config) (*Gateway, error) {
 		return nil, err
 	}
 	g := &Gateway{
-		listen: cfg.Listen, tls: tc, publicCert: public, clientCert: client,
+		listen: cfg.Listen, tls: tc, publicCert: public, clientCert: client, scrape: scrape,
 		clientConfig: nodeagent.DataClientConfig{
 			ClusterID: cfg.ClusterID, GatewayIdentity: cfg.GatewayIdentity, Generation: 1, TLS: cfg.TLS,
 		},
@@ -89,14 +83,14 @@ func New(cfg Config) (*Gateway, error) {
 		MaxConcurrentTCPTunnels: cfg.MaxConcurrentTCPTunnels,
 	})
 	data.tunnelCtx, g.revokeTunnels = context.WithCancel(context.Background())
-	if cfg.MetricsAPIKeySHA256 != "" || metricsTokenFile != "" {
-		data.metrics = &GatewayMetrics{}
+	if scrape != nil {
+		data.metrics = &scrape.traffic
 	}
 	g.data = data
 	g.handler = observability.TraceparentMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, data.policy.SandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r) {
-			if metricsTokenFile != "" {
-				g.dataRequests.Add(1)
+			if g.scrape != nil {
+				g.scrape.dataRequests.Add(1)
 			}
 			data.ServeHTTP(w, r)
 			return
@@ -113,12 +107,8 @@ func New(cfg Config) (*Gateway, error) {
 				nodeagent.WriteProbe(w, r, map[string]bool{"nodes": len(g.currentNodes()) > 0})
 				return
 			case "/metrics":
-				if metricsTokenFile != "" {
-					g.serveMetrics(w, r, metricsTokenFile)
-					return
-				}
-				if data.metrics != nil {
-					data.metrics.serveMetrics(w, r, &metricsKey)
+				if g.scrape != nil {
+					g.serveMetrics(w, r)
 					return
 				}
 			}
@@ -128,8 +118,8 @@ func New(cfg Config) (*Gateway, error) {
 	return g, nil
 }
 
-// WatchTLS refreshes the listener and all current and future node transports.
-// One invalid pair does not prevent renewal of the other identity.
+// WatchTLS refreshes the listener, node transports and optional scrape token
+// on the same signal and timer. Each credential reloads independently.
 func (g *Gateway) WatchTLS(ctx context.Context, interval time.Duration, hup <-chan os.Signal, onError func(error)) {
 	core.WatchReload(ctx, interval, hup, g.reloadTLS, onError)
 }
@@ -139,7 +129,7 @@ func (g *Gateway) reloadTLS() error {
 	if g.tcpCert != nil && g.tcpCert != g.publicCert {
 		tcpErr = g.tcpCert.Reload()
 	}
-	return errors.Join(g.publicCert.Reload(), g.clientCert.Reload(), tcpErr)
+	return errors.Join(g.publicCert.Reload(), g.clientCert.Reload(), tcpErr, g.scrape.reloadToken())
 }
 
 func (g *Gateway) resolve(id string) (DataTarget, error) {

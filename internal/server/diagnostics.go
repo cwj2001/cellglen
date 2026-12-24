@@ -54,31 +54,13 @@ func (w redWriter) Write(p []byte) (int, error) {
 func (s *Server) prometheusAPI(next http.HandlerFunc) http.HandlerFunc {
 	next = s.managementInput(next)
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.validAPIKey(prometheusAPIKey(r)) {
+		if !s.validAPIKey(observability.PrometheusAPIKey(r)) {
 			reject(w, http.StatusUnauthorized, "invalid API key")
 			return
 		}
 		observability.MarkTraceAuthorized(r.Context())
 		next(w, r)
 	}
-}
-
-func prometheusAPIKey(r *http.Request) []string {
-	keys, hasKey := r.Header["X-Api-Key"]
-	authorization, hasAuthorization := r.Header["Authorization"]
-	if !hasAuthorization {
-		return keys
-	}
-	// The ServeMux GET pattern also matches HEAD; leave bearer GET-only.
-	if hasKey || len(authorization) != 1 || r.Method != http.MethodGet {
-		return nil
-	}
-	scheme, key, ok := strings.Cut(authorization[0], " ")
-	key = strings.TrimLeft(key, " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") || key == "" || strings.ContainsAny(key, " \t\r\n,") {
-		return nil
-	}
-	return []string{key}
 }
 
 func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {

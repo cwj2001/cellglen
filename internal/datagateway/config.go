@@ -22,6 +22,7 @@ type Config struct {
 	AllowedWebSocketOrigins []string            `json:"allowedWebSocketOrigins,omitempty"`
 	MaxConcurrentTCPTunnels int                 `json:"maxConcurrentTCPTunnels,omitempty"`
 	MetricsAPIKeySHA256     string              `json:"metricsApiKeySha256,omitempty"`
+	MetricsTokenFile        string              `json:"metricsTokenFile,omitempty"`
 	PublicTLS               PublicTLS           `json:"publicTls"`
 	TCPTLSListen            string              `json:"tcpTlsListen,omitempty"`
 	TCPDomain               string              `json:"tcpDomain,omitempty"`
@@ -34,7 +35,6 @@ type Config struct {
 	PostgresSchema          string              `json:"postgresSchema,omitempty"`
 	PostgresTLSPolicy       string              `json:"postgresTlsPolicy,omitempty"`
 	NodeRegistry            *NodeRegistryConfig `json:"nodeRegistry,omitempty"`
-	MetricsTokenFile        string              `json:"metricsTokenFile,omitempty"`
 }
 
 type NodeRegistryConfig struct {
@@ -86,7 +86,7 @@ func Load(path string) (Config, error) {
 	if decoder.Decode(&cfg) != nil || decoder.Decode(new(any)) != io.EOF || limited.N == 0 {
 		return Config{}, errors.New("invalid gateway configuration")
 	}
-	if _, err := parseMetricsAPIKey(cfg.MetricsAPIKeySHA256); err != nil {
+	if _, err := cfg.metricsDigest(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil

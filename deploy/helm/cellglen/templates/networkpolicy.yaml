@@ -11,6 +11,7 @@
   {{- end }}
 {{- end -}}
 {{- if .Values.networkPolicy.enabled }}
+{{- $nodeCIDRPeers := include "cellglen.nodeCIDRPeers" . | trim }}
 {{- if .Values.controller.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -44,11 +45,21 @@ spec:
         - protocol: TCP
           port: {{ include "cellglen.tcpPort" .Values.controller }}
         {{- end }}
+    {{- if $nodeCIDRPeers }}
+    - from:
+        {{- $nodeCIDRPeers | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.controller.port }}
+    {{- end }}
   egress:
     - to:
         - podSelector:
             matchLabels:
               {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "node-agent") | nindent 14 }}
+        {{- with $nodeCIDRPeers }}
+        {{- . | nindent 8 }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.nodeAgent.port }}
@@ -102,6 +113,9 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "node-agent") | nindent 14 }}
+        {{- with $nodeCIDRPeers }}
+        {{- . | nindent 8 }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.nodeAgent.port }}

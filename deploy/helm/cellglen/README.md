@@ -22,11 +22,9 @@ Official Helm v3 chart for deploying **CellGlen** on Kubernetes:
    ```sh
    kubectl create namespace cellglen
 
-   # Files contain the SHA-256 hex digest of the exact issued key bytes.
-   # Keep the previous file empty when not rotating.
+   # Only the SHA-256 hex digest of the current key is required.
    kubectl -n cellglen create secret generic cellglen-api-keys \
-     --from-file=apiKeySha256=/private/current.sha256 \
-     --from-file=previousApiKeySha256=/private/previous.sha256
+     --from-file=apiKeySha256=/private/current.sha256
 
    # PostgreSQL DSN (from your private 0600 pg.dsn file with sslmode=verify-full)
    kubectl -n cellglen create secret generic cellglen-postgres-dsn \
@@ -147,6 +145,13 @@ helm upgrade --install cellglen deploy/helm/cellglen \
   --set networkPolicy.enabled=true
 ```
 
+Set `networkPolicy.nodeCIDRs` to the KVM management IP ranges visible to your
+CNI, for example `["192.0.2.7/32", "2001:db8:1::/64"]`. These are required
+with NetworkPolicy in sidecar mode or when `nodeAgent.enabled: false`. Use them
+also for host-IP routes that pod selectors do not cover. They allow controller
+and gateway connections to agents (TCP 9443) and agent connections back to
+the controller (TCP 8443), not the optional TCP tunnel listener.
+
 ## Architecture & Security Notes
 
 ### Live credentials without symlink exceptions
@@ -163,7 +168,7 @@ owner, mode and no-symlink requirements.
 Update the existing Secret in place. Allow for kubelet propagation plus the
 sync interval and the service's one-minute reload. For API rotation set the
 old digest as `previousApiKeySha256` and the new digest as `apiKeySha256` in
-the same Secret, then empty the previous entry after clients migrate. The
+the same Secret, then delete or empty the previous entry after clients migrate. The
 rendered controller ConfigMap contains an unusable zero digest until staging.
 Static `controller.apiKeySha256` instead opts out of Secret-backed hashes.
 Certificates and keys should be updated as a pair. Invalid reloads retain the
@@ -183,7 +188,8 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
 - Use `controller.config.placementProfile: capacity-v1` for `placementP2C`.
   `nodeAgent.nodeResources.diskIO` requires delegated `runtimeCPU.enabled` and
   at least one positive `readBPS`, `writeBPS`, `readIOPS` or `writeIOPS`.
-  `runtimeCPU.scaleByVcpu` scales ceilings for new runs.
+  `runtimeCPU.scaleByVcpu` scales ceilings for new runs. With only
+  `nodeAgent.config.psi.enabled`, the agent mounts host cgroups read-only.
 - PostgreSQL volumes require `controller.config.volumes: {enabled: true, backend: object}`,
   `nodeAgent.config.volumes: {backend: object}`, matching checkpoint stores and
   a shared PG catalog (`nodeAgent.postgres` overrides controller settings).
@@ -192,9 +198,10 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
 - The controller's template store is **`controller.templateBuild.store`**;
   configure `nodeAgent.templateStore` for the same local directory or S3 prefix.
   Set `existingCredentialsSecret` on each S3 store. Use shared storage across
-  hosts. Firecracker builds also require prepared KVM builder nodes with a host
-  helper, the controller UID matching its `nodeUID`, dedicated builder slots
-  and an image with the configured build tooling. Do not overlap live slots.
+  hosts. Firecracker builds require `nodeAgent.vmmHelper.mode: host-systemd`
+  on prepared KVM builder nodes, the controller UID matching `nodeUID`,
+  dedicated builder slots and an image with the configured build tooling.
+  Do not overlap live slots.
 
 ### Probes & Metrics
 
@@ -214,10 +221,14 @@ form in addition to `X-API-KEY`; do not send both. Treat this Secret as an
 administrator credential. Scrape annotations alone do not supply auth.
 
 When monitoring and the gateway are enabled, `/metrics` on gateway HTTPS
-exports routing-node count and data requests. Use **a different, high-entropy
-bearer token** in `gatewayTokenSecret`; never give the gateway the controller
-key. Put scrape Secrets in the ServiceMonitor namespace, and the gateway
-Secret also in the workload namespace. Set `tlsConfig` and `gatewayTlsConfig`
+exports routing-node count, dispatched requests, HTTP counts and latency,
+active WebSockets and tunnels, TLS-SNI handshakes and forwarding errors.
+Use **a different, high-entropy bearer token** in `gatewayTokenSecret`;
+never give the gateway the controller key. The gateway reloads its token
+every minute or on SIGHUP. A failed token
+reload denies scrapes until a valid replacement is loaded. Put scrape Secrets
+in the ServiceMonitor namespace and the gateway Secret also in the workload
+namespace. Set `tlsConfig` and `gatewayTlsConfig`
 with the appropriate CA and certificate `serverName` (targets are Pod IPs).
 Allow Prometheus via `networkPolicy.controllerIngressFrom` and, when restricted,
 `gatewayIngressFrom`. Do not route scrapes through public guest Ingress.
@@ -262,6 +273,7 @@ Allow Prometheus via `networkPolicy.controllerIngressFrom` and, when restricted,
 | `monitoring.serviceMonitor.enabled` | Create Prometheus Operator `ServiceMonitor` | `false` |
 | `monitoring.scrapeAnnotations.enabled` | Add `prometheus.io/*` annotations to controller Service | `false` |
 | `networkPolicy.enabled` | Create per-role `NetworkPolicy` manifests | `false` |
+| `networkPolicy.nodeCIDRs` | KVM management networks for host-network or external nodes | `[]` |
 
 ## Local Validation
 

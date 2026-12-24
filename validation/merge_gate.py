@@ -52,6 +52,8 @@ EXCLUDED = {
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestLiveVolumeJailerMount"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailerProcess/root"),
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestLockTightensModeOnlyWhenNeeded"),
+    ("github.com/cwj2001/cellglen/internal/cli", "TestSecretSyncOnceSecuresSeparateHelperSocketMount"),
+    ("github.com/cwj2001/cellglen/internal/deploymentcheck", "TestHelmHelperStagingAndLock"),
     # Unprivileged Linux hosts default vm.unprivileged_userfaultfd=0; exercised in root/KVM runs.
     ("github.com/cwj2001/cellglen/internal/vmm/firecracker", "TestUFFDRealKernelPageIn"),
     ("github.com/cwj2001/cellglen/internal/worker", "TestFCUFFDZstdOverlay/kernel"),

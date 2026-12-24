@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/server"
+	"github.com/cwj2001/cellglen/internal/testuserns"
 )
 
 func writeSecretSyncRevision(t *testing.T, source, revision string, entries map[string]string) string {
@@ -77,21 +79,24 @@ func assertSecretSyncPrivateDir(t *testing.T, path string) {
 func TestSecretSyncRotatesProjectedCredentials(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		source, destination := t.TempDir(), t.TempDir()
-		const config = `{"listen":"127.0.0.1:0","clusterId":"test","controllerIdentity":"controller","templateId":"test","maxInstances":1,"managementBodyTimeoutSeconds":2,"portMin":12000,"portMax":12001,"defaultTimeoutSeconds":10,"maxTimeoutSeconds":30,"worker":{"cpuCount":1,"memoryMB":128,"diskSizeMB":256,"operationTimeoutSeconds":5}}`
 		digest := func(key string) string {
 			hash := sha256.Sum256([]byte(key))
 			return hex.EncodeToString(hash[:])
 		}
+		// The projected pair must take precedence even over a stale ConfigMap.
+		config := `{"previousApiKeySha256":"` + digest("old") + `","listen":"127.0.0.1:0","clusterId":"test","controllerIdentity":"controller","templateId":"test","maxInstances":1,"managementBodyTimeoutSeconds":2,"portMin":12000,"portMax":12001,"defaultTimeoutSeconds":10,"maxTimeoutSeconds":30,"worker":{"cpuCount":1,"memoryMB":128,"diskSizeMB":256,"operationTimeoutSeconds":5}}`
 		publish := func(revision, current, previous, leaf string, includeTLS bool) {
 			t.Helper()
 			entries := map[string]string{
 				"config/controller.json":   config,
 				"api-key-sha256":           current,
-				"previous-api-key-sha256":  previous,
 				"private/postgres.dsn":     "private-dsn",
 				"private/tls/tls.crt":      leaf,
 				"private/tls/tls.key":      "test-key-" + leaf,
 				"private/other/credential": "other-credential",
+			}
+			if previous != "" {
+				entries["previous-api-key-sha256"] = previous
 			}
 			if !includeTLS {
 				delete(entries, "private/tls/tls.crt")
@@ -174,7 +179,8 @@ func TestSecretSyncRotatesProjectedCredentials(t *testing.T) {
 			t.Fatal("strict reload reader did not see the rotated leaf and key")
 		}
 
-		publish("..2026_04", digest("new"), "\n\t", "revoked-cert", true)
+		// Kubelet omits the optional item entirely when the old key is deleted.
+		publish("..2026_04", digest("new"), "", "revoked-cert", true)
 		tick()
 		if err := hot.Reload(); err != nil {
 			t.Fatal(err)
@@ -303,7 +309,11 @@ func TestSecretSyncOnceInstallsHelperPolicy(t *testing.T) {
 
 func TestSecretSyncOnceSecuresSeparateHelperSocketMount(t *testing.T) {
 	if os.Geteuid() != 0 {
-		t.Skip("helper socket mount must be root-owned")
+		testuserns.Require(t, "-Ur")
+		if out, err := exec.CommandContext(t.Context(), "unshare", "-Ur", os.Args[0], "-test.run=^"+t.Name()+"$").CombinedOutput(); err != nil {
+			t.Fatalf("root helper socket initialization: %v\n%s", err, out)
+		}
+		return
 	}
 	source, destination, socket := t.TempDir(), t.TempDir(), t.TempDir()
 	if err := os.Chmod(socket, os.ModeSetgid|0770); err != nil {

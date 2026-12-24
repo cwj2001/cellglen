@@ -96,6 +96,18 @@ Controller Service FQDN URL for in-cluster node-agent controlPlaneUrl default.
 {{- printf "https://%s-controller.%s.svc.cluster.local:%v" (include "cellglen.fullname" .) .Release.Namespace .Values.controller.service.port -}}
 {{- end }}
 
+{{/* Host-network and external agents cannot rely on pod selectors. */}}
+{{- define "cellglen.nodeCIDRPeers" -}}
+{{- $n := .Values.nodeAgent -}}
+{{- if and (not .Values.networkPolicy.nodeCIDRs) (or (eq $n.vmmHelper.mode "sidecar") (not $n.enabled)) -}}
+  {{- fail "networkPolicy.nodeCIDRs is required for sidecar or external nodes when networkPolicy.enabled is true" -}}
+{{- end -}}
+{{- range .Values.networkPolicy.nodeCIDRs }}
+- ipBlock:
+    cidr: {{ . | quote }}
+{{- end }}
+{{- end -}}
+
 {{/* Every worker pays the reserve, including an explicitly assigned pool. */}}
 {{- define "cellglen.checkMemory" -}}
 {{- $limits := .resources.limits | default dict -}}
@@ -263,6 +275,9 @@ Controller Service FQDN URL for in-cluster node-agent controlPlaneUrl default.
   {{- $_ := set $out "checkpointStore" (include "cellglen.checkpointStoreJson" (dict "cfg" $c.checkpointStore "kind" "checkpoint") | fromJson) -}}
 {{- end -}}
 {{- if $c.templateBuild.enabled -}}
+  {{- if and (eq $c.templateBuild.backend "firecracker") (ne $n.vmmHelper.mode "host-systemd") -}}
+    {{- fail "Firecracker templateBuild requires nodeAgent.vmmHelper.mode=host-systemd; the controller cannot access a node-agent sidecar socket" -}}
+  {{- end -}}
   {{- if not $c.persistence.enabled }}{{- fail "templateBuild requires controller.persistence.enabled to recover interrupted builds" -}}{{- end -}}
   {{- $tb := omit $c.templateBuild "firecracker" "store" -}}
   {{- $_ := set $tb "store" (include "cellglen.templateStore" $c.templateBuild.store | fromJson) -}}

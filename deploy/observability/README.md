@@ -8,10 +8,12 @@ Use HTTPS and a trusted CA. In the examples, replace the `.example.test` endpoin
 
 | Target | Path | Authorization |
 | --- | --- | --- |
-| Controller | `/v1/diagnostics/red/metrics` | One `X-API-KEY` with the current or previous controller API key. This key also permits management; isolate the scraper. |
+| Controller | `/v1/diagnostics/red/metrics` | One `X-API-KEY` or `Authorization: Bearer` with the current or accepted previous controller API key. This key also permits management; isolate the scraper. |
 | Controller, with failover enabled | `/v1/diagnostics/failover/metrics` | Same controller key. Omit this job if failover is disabled. |
-| Standalone data-gateway | `/metrics` | Set `"metricsApiKeySha256"` to the 64 hex digits of SHA-256 of a **different** high-entropy scrape key. No digest means no operator endpoint. Use a non-sandbox host without guest selection or upgrade headers. |
+| Standalone data-gateway | `/metrics` | Set either `metricsApiKeySha256` (64 hex digits) or `metricsTokenFile` (absolute path to an owned single-link `0600` file) for a **different** high-entropy scrape key. Neither configured means no operator endpoint. Use a non-sandbox host without guest selection or upgrade headers. |
 | Node agent | `/metrics` | Set `"metricsIdentity": "prometheus"` and issue a client certificate with that common name under the node's trusted role CA. The name must differ from node, gateway and controller identities. This role cannot issue commands. The existing authenticated, owner-pinned controller also has access. |
+
+For Prometheus Operator, use Bearer `authorization.credentials` instead of `X-API-KEY` on gateway, controller RED, failover and controller node-summary metrics GETs. Never send both. The gateway reloads the **contents** of `metricsTokenFile` every minute or on SIGHUP. A missing or invalid replacement revokes the previous token until a successful reload.
 
 The controller exports its own RED metrics, not a duplicate aggregate of remote agents. In single-node mode it includes its embedded agent's host metrics. Only standalone nodes need a separate scrape. The helper's read-only `stats` RPC uses the existing authenticated Unix socket; unavailable, old or disabled daemons omit helper series rather than reporting false zeros. The node limits each RPC to 250 ms and never falls back to sudo.
 

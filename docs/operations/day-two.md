@@ -85,7 +85,7 @@ cellglen diagnostics metrics --node node-a                          # raw Promet
 
 - **Pagination**: pass returned `nextCursor` back via `--cursor` (restarting the worker invalidates cursors).
 - **Interpretation**: multiple backlog rows can reference one sandbox; missing optional metrics mean **unknown** (never zero); `404` means no live record was found, not that host cleanup finished.
-- **Prometheus**: scrape `GET /v1/diagnostics/nodes/{nodeID}/metrics` over private authenticated HTTPS (`X-API-KEY`) only. See [observability](observability.md#prometheus-metrics) for the controller RED, node, and audit scrape contracts.
+- **Prometheus**: scrape `GET /v1/diagnostics/nodes/{nodeID}/metrics` over private HTTPS with `X-API-KEY` or `Authorization: Bearer`, never both. See [observability](observability.md#prometheus-metrics) for the controller RED, node, gateway, and audit scrape contracts.
 
 ## Drain and ready a node
 

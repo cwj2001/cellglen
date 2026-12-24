@@ -102,10 +102,15 @@
           items:
             - key: {{ $r.apiKey.currentKey | quote }}
               path: api-key-sha256
-            {{- with $r.apiKey.previousKey }}
+      {{- with $r.apiKey.previousKey }}
+      {{/* optional applies to the whole SecretProjection, not a KeyToPath. */}}
+      - secret:
+          name: {{ $r.apiKey.existingSecret | quote }}
+          optional: true
+          items:
             - key: {{ . | quote }}
               path: previous-api-key-sha256
-            {{- end }}
+      {{- end }}
       {{- end }}
       {{- if $r.secretsKey.enabled }}
       {{- include "cellglen.projectKey" (dict "name" $r.secretsKey.existingSecret "key" $r.secretsKey.key "path" "secrets.key") | nindent 6 }}

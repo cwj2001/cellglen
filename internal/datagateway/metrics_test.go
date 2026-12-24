@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,7 +20,9 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -441,8 +444,11 @@ func TestGatewayMetricsHTTPSAuthRotationAndDispatch(t *testing.T) {
 	}{
 		{name: "missing"},
 		{name: "wrong", auth: []string{"Bearer " + wrong}},
-		{name: "legacy", headers: http.Header{"X-Api-Key": {first}}},
-		{name: "mixed", auth: []string{"Bearer " + first}, headers: http.Header{"X-Api-Key": {""}}},
+		{name: "wrong-key", headers: http.Header{"X-Api-Key": {wrong}}},
+		{name: "duplicate-key", headers: http.Header{"X-Api-Key": {first, first}}},
+		{name: "mixed", auth: []string{"Bearer " + first}, headers: http.Header{"X-Api-Key": {first}}},
+		{name: "empty-key-mixed", auth: []string{"Bearer " + first}, headers: http.Header{"X-Api-Key": {""}}},
+		{name: "empty-auth-mixed", auth: []string{""}, headers: http.Header{"X-Api-Key": {first}}},
 		{name: "bad-scheme", auth: []string{"Basic " + first}},
 		{name: "duplicate", auth: []string{"Bearer " + first, "Bearer " + first}},
 		{name: "joined", auth: []string{"Bearer " + first + ", Bearer " + first}},
@@ -466,12 +472,18 @@ func TestGatewayMetricsHTTPSAuthRotationAndDispatch(t *testing.T) {
 	request(t, http.MethodGet, "/readyz", nil, nil, http.StatusOK)
 	text, h := request(t, http.MethodGet, "/metrics", []string{"Bearer " + first}, nil, http.StatusOK)
 	if h.Get("Content-Type") != "text/plain; version=0.0.4; charset=utf-8" || h.Get("Cache-Control") != "no-store" ||
+		!strings.Contains(text, "# TYPE cellglen_gateway_http_request_duration_seconds histogram\n") ||
 		!strings.Contains(text, "# TYPE cellglen_gateway_routing_nodes gauge\ncellglen_gateway_routing_nodes 1\n") ||
 		!strings.Contains(text, "# TYPE cellglen_gateway_data_requests_total counter\ncellglen_gateway_data_requests_total 0\n") {
-		t.Fatal("gateway did not expose the initial routing gauge and data request counter")
+		t.Fatal("gateway did not expose HTTP duration, routing nodes and data requests in the bearer scrape")
 	}
 
 	rotate(invalid)
+	// The request path uses the last published digest, never the file.
+	request(t, http.MethodGet, "/metrics", nil, http.Header{"X-Api-Key": {first}}, http.StatusOK)
+	if err := g.reloadTLS(); !errors.Is(err, errMetricsTokenFile) {
+		t.Fatal("malformed replacement was not reported")
+	}
 	request(t, http.MethodGet, "/metrics", []string{"Bearer " + first}, nil, http.StatusUnauthorized)
 	request(t, http.MethodGet, "/readyz", nil, nil, http.StatusOK)
 
@@ -497,13 +509,176 @@ func TestGatewayMetricsHTTPSAuthRotationAndDispatch(t *testing.T) {
 	}
 
 	rotate(second)
+	must(t, g.reloadTLS())
 	request(t, http.MethodGet, "/metrics", []string{"Bearer " + first}, nil, http.StatusUnauthorized)
 	must(t, g.SetNodes(nil))
 	text, _ = request(t, http.MethodGet, "/metrics", []string{"Bearer " + second}, nil, http.StatusOK)
 	if !strings.Contains(text, "cellglen_gateway_routing_nodes 0\n") || !strings.Contains(text, "cellglen_gateway_data_requests_total 3\n") || relays.Load() != 2 {
 		t.Fatal("scrapes did not reflect live routing changes or local requests reached the guest relay")
 	}
+	// Rotating credentials must not reset or disable data-plane observations.
+	requireGatewaySample(t, text, `cellglen_gateway_http_requests_total{method="GET",status_class="2xx"}`, "2")
+	requireGatewaySample(t, text, `cellglen_gateway_active_websocket_connections`, "0")
+	requireGatewaySample(t, text, `cellglen_gateway_active_tcp_tunnels{transport="tls_sni"}`, "0")
+	requireGatewaySample(t, text, `cellglen_gateway_tls_tcp_handshakes_total{result="ok"}`, "0")
+	requireGatewaySample(t, text, `cellglen_gateway_upstream_forward_errors_total{transport="http"}`, "0")
 	request(t, http.MethodGet, "/readyz", nil, nil, http.StatusServiceUnavailable)
+}
+
+func TestGatewayMetricsStaticKey(t *testing.T) {
+	const key = "standalone-scrape-key"
+	hash := sha256.Sum256([]byte(key))
+	digest := strings.ToUpper(hex.EncodeToString(hash[:]))
+	cfg, _, _ := gatewayConfig(t)
+	path := filepath.Join(t.TempDir(), "gateway.json")
+	load := func(cfg Config) (Config, error) {
+		t.Helper()
+		data, err := json.Marshal(cfg)
+		must(t, err)
+		must(t, os.WriteFile(path, data, 0600))
+		return Load(path)
+	}
+	for _, tc := range []struct{ name, digest, file string }{
+		{"short", digest[:63], ""},
+		{"long", digest + "0", ""},
+		{"non-hex", strings.Repeat("z", 64), ""},
+		{"whitespace", " " + digest, ""},
+		{"conflicting", digest, filepath.Join(t.TempDir(), "token")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := cfg
+			bad.MetricsAPIKeySHA256, bad.MetricsTokenFile = tc.digest, tc.file
+			_, loadErr := load(bad)
+			_, normalizeErr := NormalizeConfigFields(bad)
+			g, startErr := New(bad)
+			if g != nil {
+				g.Close()
+			}
+			for _, err := range []error{loadErr, normalizeErr, startErr} {
+				if err == nil || !strings.Contains(err.Error(), "metricsApiKeySha256") || strings.Contains(err.Error(), tc.digest) {
+					t.Fatal("invalid metrics configuration was accepted or not safely diagnosed")
+				}
+			}
+		})
+	}
+
+	must(t, json.Unmarshal([]byte(`{"metricsApiKeySha256":"`+digest+`"}`), &cfg))
+	loaded, err := load(cfg)
+	must(t, err)
+	g, err := New(loaded)
+	must(t, err)
+	defer g.Close()
+	must(t, g.reloadTLS())
+	for _, tc := range []struct {
+		headers http.Header
+		want    int
+	}{
+		{http.Header{"X-Api-Key": {key}}, http.StatusOK},
+		{http.Header{"Authorization": {"bearer " + key}}, http.StatusOK},
+		{http.Header{"X-Api-Key": {digest}}, http.StatusUnauthorized},
+		{http.Header{"X-Api-Key": {key}, "Authorization": {"Bearer " + key}}, http.StatusUnauthorized},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		r.Header = tc.headers
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, r)
+		if w.Code != tc.want || strings.Contains(w.Body.String(), "cellglen_gateway_routing_nodes") != (tc.want == http.StatusOK) {
+			t.Fatalf("static metrics authentication returned %d, want %d", w.Code, tc.want)
+		}
+	}
+}
+
+func TestGatewayMetricsWatchFailsClosedAndRecovers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, _, _ := gatewayConfig(t)
+		cfg.MetricsTokenFile = filepath.Join(t.TempDir(), "token")
+		must(t, os.WriteFile(cfg.MetricsTokenFile, []byte("first"), 0600))
+		g, err := New(cfg)
+		must(t, err)
+		defer g.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		hup := make(chan os.Signal, 1)
+		failures := 0
+		go g.WatchTLS(ctx, time.Minute, hup, func(error) { failures++ })
+		synctest.Wait()
+		scrape := func(key string, want int) {
+			t.Helper()
+			r := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+			r.Header.Set("X-API-KEY", key)
+			w := httptest.NewRecorder()
+			g.ServeHTTP(w, r)
+			if w.Code != want {
+				t.Fatalf("cached metrics authentication returned %d, want %d", w.Code, want)
+			}
+		}
+		must(t, os.Remove(cfg.MetricsTokenFile))
+		scrape("first", http.StatusOK)
+		hup <- syscall.SIGHUP
+		synctest.Wait()
+		scrape("first", http.StatusUnauthorized)
+		must(t, os.WriteFile(cfg.MetricsTokenFile, []byte("second"), 0600))
+		scrape("second", http.StatusUnauthorized)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		scrape("first", http.StatusUnauthorized)
+		scrape("second", http.StatusOK)
+		if failures != 1 {
+			t.Fatalf("got %d reload failures, want one missing token", failures)
+		}
+	})
+}
+
+type blockedScrapeWriter struct {
+	*httptest.ResponseRecorder
+	release <-chan struct{}
+}
+
+func (w blockedScrapeWriter) Write(p []byte) (int, error) {
+	<-w.release
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestGatewayMetricsConcurrencyBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, _, _ := gatewayConfig(t)
+		cfg.MetricsTokenFile = filepath.Join(t.TempDir(), "token")
+		must(t, os.WriteFile(cfg.MetricsTokenFile, []byte("scrape"), 0600))
+		g, err := New(cfg)
+		must(t, err)
+		defer g.Close()
+		scrape := func(w http.ResponseWriter, key string) {
+			r := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+			r.Header.Set("X-API-KEY", key)
+			g.ServeHTTP(w, r)
+		}
+		release := make(chan struct{})
+		var pending [metricsConcurrency]*httptest.ResponseRecorder
+		for i := range pending {
+			pending[i] = httptest.NewRecorder()
+			go scrape(blockedScrapeWriter{pending[i], release}, "scrape")
+		}
+		synctest.Wait()
+		for _, key := range []string{"wrong", "scrape"} {
+			w := httptest.NewRecorder()
+			scrape(w, key)
+			if w.Code != http.StatusServiceUnavailable || w.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("saturated scrape returned %d, want non-cacheable 503", w.Code)
+			}
+		}
+		close(release)
+		synctest.Wait()
+		for _, response := range pending {
+			if response.Code != http.StatusOK {
+				t.Fatalf("admitted scrape returned %d", response.Code)
+			}
+		}
+		w := httptest.NewRecorder()
+		scrape(w, "scrape")
+		if w.Code != http.StatusOK {
+			t.Fatal("scrape capacity was not released")
+		}
+	})
 }
 
 func TestGatewayMetricsTokenStartupValidation(t *testing.T) {
