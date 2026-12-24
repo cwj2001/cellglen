@@ -21,7 +21,7 @@ import (
 type startupQueue struct {
 	queuedResources
 	byID        map[string]*sandboxStartup
-	volumes     map[string]bool
+	volumes     map[string]startupVolumeHolds
 	fifo        list.List
 	workers     int
 	limit       int
@@ -51,6 +51,11 @@ type queuedResources struct {
 type startupDemand struct {
 	cpu, memory, disk, inodes int64
 	waitingSlot, hasSlot      bool
+}
+
+type startupVolumeHolds struct {
+	readers int
+	writer  bool
 }
 
 type sandboxStartup struct {
@@ -101,23 +106,52 @@ func (a *Agent) validLegacyPorts(req CreateRequest) bool {
 	return true
 }
 
-func availableVolumes(ctx context.Context, manager *volumes.Manager, mounts []VolumeAttachmentRequest) bool {
+// This preflight does not acquire a lease. BeginAttach rechecks the same
+// conflict rule transactionally before any staging, including across nodes.
+func availableVolumes(ctx context.Context, manager *volumes.Manager, sandboxID string, mounts []VolumeAttachmentRequest) bool {
 	for _, mount := range mounts {
-		v, err := manager.Get(ctx, mount.VolumeID)
-		if err != nil || v.State != volumes.VolumeStateAvailable {
+		ok, err := manager.CanAttach(ctx, mount.VolumeID, sandboxID, mount.ReadOnly)
+		if err != nil || !ok {
 			return false
 		}
 	}
 	return true
 }
 
+func (s *startupQueue) volumeConflict(m VolumeAttachmentRequest) bool {
+	held := s.volumes[m.VolumeID]
+	return held.writer || (!m.ReadOnly && held.readers != 0)
+}
+
 func (s *startupQueue) volumesReserved(mounts []VolumeAttachmentRequest) bool {
-	for _, m := range mounts {
-		if s.volumes[m.VolumeID] {
-			return true
-		}
+	return slices.ContainsFunc(mounts, s.volumeConflict)
+}
+
+func (s *startupQueue) holdVolume(m VolumeAttachmentRequest) {
+	if s.volumes == nil {
+		s.volumes = make(map[string]startupVolumeHolds)
 	}
-	return false
+	held := s.volumes[m.VolumeID]
+	if m.ReadOnly {
+		held.readers++
+	} else {
+		held.writer = true
+	}
+	s.volumes[m.VolumeID] = held
+}
+
+func (s *startupQueue) releaseVolume(m VolumeAttachmentRequest) {
+	held := s.volumes[m.VolumeID]
+	if m.ReadOnly {
+		held.readers--
+	} else {
+		held.writer = false
+	}
+	if held == (startupVolumeHolds{}) {
+		delete(s.volumes, m.VolumeID)
+	} else {
+		s.volumes[m.VolumeID] = held
+	}
 }
 
 func (s *startupQueue) reserve(req *CreateRequest, d startupDemand) {
@@ -131,17 +165,14 @@ func (s *startupQueue) reserve(req *CreateRequest, d startupDemand) {
 			s.slottedCPU += d.cpu
 		}
 	}
-	if len(req.Volumes) != 0 && s.volumes == nil {
-		s.volumes = make(map[string]bool)
-	}
 	for _, m := range req.Volumes {
-		s.volumes[m.VolumeID] = true
+		s.holdVolume(m)
 	}
 }
 
 func (s *startupQueue) releaseVolumes(mounts []VolumeAttachmentRequest) {
 	for _, m := range mounts {
-		delete(s.volumes, m.VolumeID)
+		s.releaseVolume(m)
 	}
 }
 

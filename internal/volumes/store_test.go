@@ -307,8 +307,20 @@ func testReadOnlyExclusionAndFences(t *testing.T, s Store) {
 	request := func(sb string, ro bool) AttachSpec {
 		return AttachSpec{VolumeID: v.ID, SandboxID: sb, NodeID: "node", ReadOnly: ro}
 	}
+	checkCanAttach := func(sb string, ro, want bool) {
+		t.Helper()
+		got, err := m.CanAttach(ctx, v.ID, sb, ro)
+		requireOK(t, err)
+		if got != want {
+			t.Fatalf("CanAttach(%q, ro=%t) = %t, want %t", sb, ro, got, want)
+		}
+	}
+	checkCanAttach("writer", false, true)
 	_, a, err := m.Attach(ctx, request("a", true))
 	requireOK(t, err)
+	checkCanAttach("a", true, false)
+	checkCanAttach("writer", false, false)
+	checkCanAttach("b", true, true)
 	_, b, err := m.Attach(ctx, request("b", true))
 	requireOK(t, err)
 	if a.FenceToken != 1 || b.FenceToken != 2 {
@@ -342,6 +354,7 @@ func testReadOnlyExclusionAndFences(t *testing.T, s Store) {
 	if w.FenceToken != 3 {
 		t.Fatalf("writer reused epoch: %+v", w)
 	}
+	checkCanAttach("c", true, false)
 	_, _, err = m.Attach(ctx, request("c", true))
 	requireError(t, err, ErrVolumeBusy)
 	_, err = s.GetAttachment(ctx, v.ID, "missing")

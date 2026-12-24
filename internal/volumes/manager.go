@@ -134,6 +134,11 @@ func (m *Manager) Attach(ctx context.Context, spec AttachSpec) (Volume, Attachme
 	return v, confirmed, nil
 }
 
+// CanAttach checks whether an attachment would conflict without acquiring a lease.
+func (m *Manager) CanAttach(ctx context.Context, id, sandbox string, readOnly bool) (bool, error) {
+	return m.store.CanAttach(ctx, id, sandbox, readOnly)
+}
+
 // ListNodeAttachments returns the persistent leases owned by a node.
 func (m *Manager) ListNodeAttachments(ctx context.Context, nodeID string) ([]Attachment, error) {
 	return m.store.ListNodeAttachments(ctx, nodeID)
