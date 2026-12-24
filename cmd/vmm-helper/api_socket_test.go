@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
 )
 
 func TestAPISocketReadiness(t *testing.T) {
@@ -98,15 +99,125 @@ func TestAPISocketReadiness(t *testing.T) {
 				}
 			default:
 				uffdMust(t, res.err)
-				st, err := os.Stat(path)
-				uffdMust(t, err)
-				uffdMust(t, os.Remove(path))
-				uffdMust(t, os.WriteFile(path, nil, 0600))
-				pinned, err := res.sock.Stat()
-				if err != nil || !os.SameFile(st, pinned) || pinned.Mode()&os.ModeSocket == 0 {
-					t.Fatalf("lost original socket: %v", err)
-				}
+				assertPinnedAPISocket(t, path, res.sock)
 			}
 		})
+	}
+}
+
+func TestAPISocketInotifyFallback(t *testing.T) {
+	for _, op := range []string{"init", "root-watch", "run-watch"} {
+		for _, tc := range []struct {
+			name     string
+			injected error
+			want     error
+		}{
+			{"emfile/bind", unix.EMFILE, nil},
+			{"emfile/exit", unix.EMFILE, errAPISocketExit},
+			{"enospc/bind", unix.ENOSPC, nil},
+			{"enospc/exit", unix.ENOSPC, errAPISocketExit},
+			{"enospc/timeout", unix.ENOSPC, errAPISocketTimeout},
+			{"eacces", unix.EACCES, unix.EACCES},
+		} {
+			t.Run(op+"/"+tc.name, func(t *testing.T) {
+				root, err := os.Open(shortSocketDir(t))
+				uffdMust(t, err)
+				defer root.Close()
+				dir := filepath.Join(root.Name(), "run")
+				path := filepath.Join(dir, "api.sock")
+				uffdMust(t, os.Mkdir(dir, 0700))
+
+				pid := os.Getpid()
+				var child *exec.Cmd
+				if tc.want == errAPISocketExit {
+					child = exec.CommandContext(t.Context(), "sleep", "10")
+					uffdMust(t, child.Start())
+					defer child.Wait()
+					defer child.Process.Kill()
+					pid = child.Process.Pid
+				}
+				run, alive, err := firecracker.ProcessIdentity(pid)
+				if err != nil || !alive {
+					t.Fatalf("identity unavailable: %v", err)
+				}
+
+				failed := make(chan struct{})
+				fail := func() (int, error) {
+					close(failed)
+					return -1, tc.injected
+				}
+				init, addWatch := unix.InotifyInit1, unix.InotifyAddWatch
+				if op == "init" {
+					init = func(int) (int, error) { return fail() }
+				} else {
+					rootPath := fdPath(int(root.Fd()))
+					addWatch = func(fd int, path string, mask uint32) (int, error) {
+						if path == rootPath && op == "root-watch" || path != rootPath && op == "run-watch" {
+							return fail()
+						}
+						return unix.InotifyAddWatch(fd, path, mask)
+					}
+				}
+
+				timeout := 2 * time.Second
+				if tc.want == errAPISocketTimeout {
+					timeout = 50 * time.Millisecond
+				}
+				var sock *os.File
+				var waitErr error
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					sock, waitErr = waitAPISocketWithInotify(root, run, time.Now().Add(timeout), init, addWatch)
+				}()
+				defer func() {
+					<-done
+					if sock != nil {
+						sock.Close()
+					}
+				}()
+
+				if tc.want == nil || tc.want == errAPISocketExit {
+					select {
+					case <-failed:
+					case <-done:
+						t.Fatalf("wait returned before the inotify failure: %v", waitErr)
+					}
+					if child != nil {
+						uffdMust(t, child.Process.Kill())
+					} else {
+						// Leave the socket absent across multiple polling intervals.
+						time.Sleep(10 * time.Millisecond)
+						ln, err := net.Listen("unix", path)
+						uffdMust(t, err)
+						defer ln.Close()
+					}
+				}
+				<-done
+				select {
+				case <-failed:
+				default:
+					t.Fatal("wait bypassed the injected inotify failure")
+				}
+				if !errors.Is(waitErr, tc.want) || (sock != nil) != (tc.want == nil) {
+					t.Fatalf("wait returned socket=%v, err=%v; want err=%v", sock != nil, waitErr, tc.want)
+				}
+				if sock != nil {
+					assertPinnedAPISocket(t, path, sock)
+				}
+			})
+		}
+	}
+}
+
+func assertPinnedAPISocket(t *testing.T, path string, sock *os.File) {
+	t.Helper()
+	st, err := os.Stat(path)
+	uffdMust(t, err)
+	uffdMust(t, os.Remove(path))
+	uffdMust(t, os.WriteFile(path, nil, 0600))
+	pinned, err := sock.Stat()
+	if err != nil || !os.SameFile(st, pinned) || pinned.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("lost original socket: %v", err)
 	}
 }
