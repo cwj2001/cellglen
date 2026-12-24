@@ -37,8 +37,8 @@ Subcommands:
 ` + nodeRegistryHelp + `
 
 Notes:
-  - Use the node's revision from 'node registry' for label (replaces all
-    labels) and remove, not the directory revision or policy revision.
+  - Use the node's revision from 'node registry' for label, taints, and
+    remove, not the directory revision or policy revision.
   - Active drain uses the management API. Operator profiles keep bare drain
     policy-only; use --dry-run to preview or --max-unavailable N to evict.
   - When --incarnation/--expected-revision/--max-instances/--max-snapshots are

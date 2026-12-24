@@ -794,12 +794,13 @@ at most one node may be unavailable. Use --dry-run to preview the plan.
 With operator mTLS configured, bare drain and the --reason/--wait form keep
 the policy-only workflow. Use --max-unavailable 1 to request eviction.
 
-Use each node's registry revision for label (replaces all labels) and remove.
+Use each node's registry revision for label, taints, and remove.
 
 Examples:
   cellglen node list
   cellglen node registry
   cellglen node label worker-1 --revision 7 --label zone=west
+  cellglen node taints worker-1 --revision 8 --taint pool=gpu:NoSchedule
   cellglen node sandboxes worker-1
   cellglen node drain worker-1 --dry-run --json
   cellglen node drain worker-1 --grace-period 1m --max-unavailable 1

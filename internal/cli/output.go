@@ -85,7 +85,7 @@ func renderTableData(out io.Writer, command string, data any) (bool, error) {
 		return renderTemplateListTable(out, data)
 	case "node list":
 		return renderNodeListTable(out, data)
-	case "node registry", "node register", "node label", "node fence":
+	case "node registry", "node register", "node label", "node taints", "node fence":
 		return renderRegistryTable(out, data)
 	case "node remove":
 		row, _ := data.(map[string]any)

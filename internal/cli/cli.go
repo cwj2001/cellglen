@@ -308,7 +308,7 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	if mode == "jsonl" {
 		return emit(nil, 0, "unsupported_output", 2)
 	}
-	registry := len(a) >= 2 && a[0] == "node" && slices.Contains([]string{"registry", "register", "label", "fence", "remove"}, a[1])
+	registry := len(a) >= 2 && a[0] == "node" && slices.Contains([]string{"registry", "register", "label", "taints", "fence", "remove"}, a[1])
 	rollout := len(a) >= 2 && a[0] == "sandbox" && (a[1] == "batch" || a[1] == "fork-step")
 	if a[0] == "volumes" || registry || rollout {
 		command = a[0]

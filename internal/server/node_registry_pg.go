@@ -81,7 +81,8 @@ func NewPostgresNodeRegistry(ctx context.Context, db *sql.DB, schema string, now
 		ALTER TABLE `+s.nodesTable+` ADD COLUMN IF NOT EXISTS taints_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 		ALTER TABLE `+s.nodesTable+` ADD COLUMN IF NOT EXISTS policy_version BIGINT NOT NULL DEFAULT 0,
 			ADD COLUMN IF NOT EXISTS draining BOOLEAN NOT NULL DEFAULT FALSE,
-			ADD COLUMN IF NOT EXISTS http_port_policy TEXT NOT NULL DEFAULT '';
+			ADD COLUMN IF NOT EXISTS http_port_policy TEXT NOT NULL DEFAULT '',
+			ADD COLUMN IF NOT EXISTS tiered_demotion TEXT NOT NULL DEFAULT '';
 		DO $migration$ BEGIN
 			IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = '`+s.nodesTable+`'::regclass AND attname = 'drain_version') THEN
 				UPDATE `+s.nodesTable+` SET policy_version = drain_version, draining = TRUE WHERE drain_version > policy_version;
@@ -117,6 +118,10 @@ func (s *PostgresNodeRegistry) UpdateNodeLabels(ctx context.Context, nodeID stri
 	return s.write(ctx, registryRelabel, RegisteredNode{NodeID: nodeID, Revision: expectedRevision, Labels: labels})
 }
 
+func (s *PostgresNodeRegistry) UpdateNodeTaints(ctx context.Context, nodeID string, expectedRevision uint64, taints []NodeTaint) (RegisteredNode, error) {
+	return s.write(ctx, registryRetaint, RegisteredNode{NodeID: nodeID, Revision: expectedRevision, Taints: taints})
+}
+
 func (s *PostgresNodeRegistry) FenceNodeIncarnation(ctx context.Context, nodeID, incarnation string) (RegisteredNode, error) {
 	return s.write(ctx, registryFence, RegisteredNode{NodeID: nodeID, Incarnation: incarnation})
 }
@@ -126,17 +131,17 @@ func (s *PostgresNodeRegistry) RemoveNode(ctx context.Context, nodeID string, ex
 	return err
 }
 
-const registryNodeColumns = `n.node_id, n.identity, n.address, n.incarnation, n.labels_json, n.taints_json, n.fenced_incarnation, n.policy_version, n.draining, n.revision, n.updated_at, n.http_port_policy`
+const registryNodeColumns = `n.node_id, n.identity, n.address, n.incarnation, n.labels_json, n.taints_json, n.fenced_incarnation, n.policy_version, n.draining, n.revision, n.updated_at, n.http_port_policy, n.tiered_demotion`
 
 // A LEFT JOIN against an empty directory still returns the singleton revision.
 // Only ListNodes includes that leading column; both queries use the same codec.
 func scanRegistryNode(row interface{ Scan(...any) error }, clusterRevision *uint64) (RegisteredNode, error) {
-	var id, identity, address, incarnation, fence, ports sql.NullString
+	var id, identity, address, incarnation, fence, ports, demotion sql.NullString
 	var labels, taints []byte
 	var revision, policyVersion sql.NullInt64
 	var draining sql.NullBool
 	var updated sql.NullTime
-	fields := []any{clusterRevision, &id, &identity, &address, &incarnation, &labels, &taints, &fence, &policyVersion, &draining, &revision, &updated, &ports}
+	fields := []any{clusterRevision, &id, &identity, &address, &incarnation, &labels, &taints, &fence, &policyVersion, &draining, &revision, &updated, &ports, &demotion}
 	if clusterRevision == nil {
 		fields = fields[1:]
 	}
@@ -149,7 +154,7 @@ func scanRegistryNode(row interface{ Scan(...any) error }, clusterRevision *uint
 	n := RegisteredNode{
 		NodeID: id.String, Identity: identity.String, Address: address.String, Incarnation: incarnation.String,
 		FencedIncarnation: fence.String, policyVersion: uint64(policyVersion.Int64), draining: draining.Bool, httpPortPolicy: ports.String,
-		Revision: uint64(revision.Int64), UpdatedAt: updated.Time.UTC(),
+		tieredDemotion: demotion.String, Revision: uint64(revision.Int64), UpdatedAt: updated.Time.UTC(),
 	}
 	if err := json.Unmarshal(labels, &n.Labels); err != nil {
 		return RegisteredNode{}, err
@@ -273,12 +278,20 @@ func (s *PostgresNodeRegistry) saveNode(ctx context.Context, tx *sql.Tx, op regi
 		now = s.Now().UTC()
 	}
 	var labels any = "{}"
-	if op != registryFence && len(n.Labels) != 0 {
+	if (op == registryRegister || op == registryRelabel) && len(n.Labels) != 0 {
 		data, err := json.Marshal(n.Labels)
 		if err != nil {
 			return RegisteredNode{}, err
 		}
 		labels = data
+	}
+	var taints any = "[]"
+	if (op == registryRegister || op == registryRetaint) && len(n.Taints) != 0 {
+		data, err := json.Marshal(n.Taints)
+		if err != nil {
+			return RegisteredNode{}, err
+		}
+		taints = data
 	}
 	var row *sql.Row
 	switch op {
@@ -290,23 +303,19 @@ func (s *PostgresNodeRegistry) saveNode(ctx context.Context, tx *sql.Tx, op regi
 		row = tx.QueryRowContext(ctx, `UPDATE `+s.nodesTable+` SET labels_json = $2, revision = $3,
 			updated_at = COALESCE($4::timestamptz, clock_timestamp()) WHERE node_id = $1 RETURNING updated_at`,
 			n.NodeID, labels, rev, now)
+	case registryRetaint:
+		row = tx.QueryRowContext(ctx, `UPDATE `+s.nodesTable+` SET taints_json = $2, revision = $3,
+			updated_at = COALESCE($4::timestamptz, clock_timestamp()) WHERE node_id = $1 RETURNING updated_at`,
+			n.NodeID, taints, rev, now)
 	case registryRegister:
-		var taints any = "[]"
-		if len(n.Taints) != 0 {
-			data, err := json.Marshal(n.Taints)
-			if err != nil {
-				return RegisteredNode{}, err
-			}
-			taints = data
-		}
-		query := `INSERT INTO ` + s.nodesTable + ` (node_id, identity, address, origin, incarnation, labels_json, taints_json, fenced_incarnation, revision, updated_at, policy_version, draining, http_port_policy)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10::timestamptz, clock_timestamp()), $11, $12, $13) RETURNING updated_at`
+		query := `INSERT INTO ` + s.nodesTable + ` (node_id, identity, address, origin, incarnation, labels_json, taints_json, fenced_incarnation, revision, updated_at, policy_version, draining, http_port_policy, tiered_demotion)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10::timestamptz, clock_timestamp()), $11, $12, $13, $14) RETURNING updated_at`
 		if n.Revision != 0 {
 			query = `UPDATE ` + s.nodesTable + ` SET identity = $2, address = $3, origin = $4, incarnation = $5, labels_json = $6,
-				taints_json = $7, fenced_incarnation = $8, revision = $9, updated_at = COALESCE($10::timestamptz, clock_timestamp()), policy_version = $11, draining = $12, http_port_policy = $13
+				taints_json = $7, fenced_incarnation = $8, revision = $9, updated_at = COALESCE($10::timestamptz, clock_timestamp()), policy_version = $11, draining = $12, http_port_policy = $13, tiered_demotion = $14
 				WHERE node_id = $1 RETURNING updated_at`
 		}
-		row = tx.QueryRowContext(ctx, query, n.NodeID, n.Identity, n.Address, origin, n.Incarnation, labels, taints, n.FencedIncarnation, rev, now, n.policyVersion, n.draining, n.httpPortPolicy)
+		row = tx.QueryRowContext(ctx, query, n.NodeID, n.Identity, n.Address, origin, n.Incarnation, labels, taints, n.FencedIncarnation, rev, now, n.policyVersion, n.draining, n.httpPortPolicy, n.tieredDemotion)
 	}
 	if err := row.Scan(&n.UpdatedAt); err != nil {
 		return RegisteredNode{}, err

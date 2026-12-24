@@ -340,8 +340,7 @@ func TestRegistryTaintsRefresh(t *testing.T) {
 	created := f.request(f.public, "POST", "/v2/sandboxes", `{"tolerations":[{"key":"pool","value":"gpu"}]}`, nil, 201)
 	f.request(f.public, "DELETE", "/sandboxes/"+created["sandboxID"].(string), "", nil, 204)
 
-	row.Taints, row.ExpectedRevision = nil, 1
-	registerExecutionNode(t, f, row)
+	f.request(f.admin, "PUT", "/internal/nodes/node-a/taints", `{"expectedRevision":1,"taints":[]}`, nil, 200)
 	pollDirectory(t, app, 2)
 	f.create(201)
 }
