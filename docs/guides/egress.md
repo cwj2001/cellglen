@@ -37,14 +37,14 @@ cp /etc/cellglen/vmm-helper.json "$POLICY_FILE"
 }
 ```
 
-Drain the node (`cellglen node drain ID --wait`, or block admission on a single host), retire running/suspended sandboxes and local snapshots (publishing any needed checkpoints first), and confirm `cellglen diagnostics backlog --node ID` is empty before applying as root:
+Preview the change as administrator. For `drain-required` changes, drain the node (`cellglen node drain ID --wait`, or block admission on a single host), retire running/suspended sandboxes and local snapshots (publishing any needed checkpoints first), and confirm `cellglen diagnostics backlog --node ID` is empty before applying:
 
 ```sh
-cellglen host policy-apply --file "$POLICY_FILE" --dry-run &&
+sudo cellglen host policy-apply --file "$POLICY_FILE" --dry-run &&
 sudo cellglen host policy-apply --file "$POLICY_FILE"
 ```
 
-- `--dry-run` validates the candidate file (schema and policy rules), not whether the node has zero active slots; applying as root checks that slots are empty.
+- `--dry-run` checks the installed authority and candidate without publishing. `live` does not require draining; `drain-required` needs empty slots; `rejected` requires correcting the reported blocker. The actual apply checks again.
 - Verify the new policy and check `cellglen diagnostics node ID` for admission restrictions (if `egress_ceiling_changed_requires_drain` persists after cleanup is complete, restart `node-agent` or `local` within the same boot and recheck). Once the node is healthy, run `cellglen node ready ID` for any drained cluster worker before creating a test sandbox (on a single host, test before reopening external admission).
 
 <a id="2-request-or-dynamically-update-egress-policy"></a>

@@ -110,10 +110,10 @@ If you are inspecting or customizing raw JSON manually instead of running `cellg
 | Input | Where to update |
 | --- | --- |
 | Public and private HTTPS origins | Replace example origins consistently in client input, node `controlPlaneUrl`, controller `nodes[].address`, and gateway `nodes[].url`; verify SANs match. |
-| Control addresses | List every numeric controller, node-management, and data-gateway address in the root helper's `controlAddresses` on each execution node. |
+| Control inventory | Cover every controller, node-management, and data-gateway address with numeric `controlAddresses` and/or canonical `controlCIDRs` in each execution node's helper policy. |
 | Cluster and role identities | Coordinate `clusterId`, `controllerIdentity`, node `id`, `dataGatewayIdentities`, and leaf certificate CNs. |
 | Management key digest | Give clients the raw key. Set `apiKeySha256` on the controller to the 64-hex-digit SHA-256 digest of the exact key bytes, without a trailing newline in the input. |
-| Management JSON timeout | Replace `managementBodyTimeoutSeconds: 0` with a positive integer in seconds (for example, `30`) on the controller and each HTTP-serving node. |
+| Management JSON timeout | Omit `managementBodyTimeoutSeconds` or set it to `0` for the 10-second default. Set a positive whole-second value to override it. |
 | PostgreSQL DSN | Point `postgresDsnFile` to a `0600` URI file (`sslmode=verify-full` for remote DBs under the default policy). |
 | Template & geometry | Set `worker.firecracker`, `kernel`, `helper`, `templateDir`/`templates[]`, and matching `cpuCount`/`memoryMB`/`diskSizeMB`. |
 | Default storage mode | `controller.example.json` leaves `storageBindings` empty and omits `defaultStorageMode` so requests must pass `storageMode: "none"` explicitly; add `"defaultStorageMode": "none"` (matching `cellglen init`) if you want ordinary SDK creates to work without a storage selector. |

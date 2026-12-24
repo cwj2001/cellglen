@@ -9,7 +9,8 @@ Prepare deployment inputs in [installation](../getting-started/installation.md),
 - **Coordinated examples**: [controller](https://github.com/cwj2001/cellglen/blob/main/docs/examples/controller.example.json), [node](https://github.com/cwj2001/cellglen/blob/main/docs/examples/node.example.json), and optional [gateway](https://github.com/cwj2001/cellglen/blob/main/docs/examples/gateway.example.json) form one remote static-template, explicit-no-binding profile ([walkthrough checklist](../getting-started/configuration.md#assemble-the-coordinated-first-run-profile)). Keep their addresses separate from the standalone [node-agent](https://github.com/cwj2001/cellglen/blob/main/operations/node-agent.example.json) and [data-gateway](https://github.com/cwj2001/cellglen/blob/main/operations/data-gateway.example.json) examples.
 - **Defaults & ceilings**: field names match Go structs (including capitalized keys in `checkpointStore`). Omitted numeric fields default to zero and fail validation unless a default is noted; validation ceilings are hard parser caps, not host sizing recommendations.
 - **Helper policy (`egress`)**: configured only in root-owned `/etc/cellglen/vmm-helper.json`, never in service JSON ([Egress policy](../guides/egress.md)).
-- **Required `managementBodyTimeoutSeconds`**: public examples set `0` intentionally — replace it with a positive whole-second value on both controller and HTTP-serving nodes.
+- **Management JSON**: `managementBodyTimeoutSeconds` defaults to `10` when omitted or zero. A negative value is invalid.
+- **Durations**: `writeGuard`, `burstPressure`, `nodeFailover`, `tieredDemotion`, `balloonReclaim` and `egressBroker.credentialProvider` accept Go duration strings such as `"500ms"`, `"5s"` and `"2m"` in duration fields, or integer nanoseconds. Fields explicitly measured in seconds still take whole seconds.
 
 ## Files, loading and startup
 
@@ -61,11 +62,11 @@ cellglen config check \
 ```
 
 > [!NOTE]
-> `--allow-example-placeholders` reports `mode: "example"` (never deployable) and transiently substitutes only the exact `REPLACE_WITH_SHA256_HEX_OF_EXACT_ISSUED_RAW_KEY_BYTES` digest, `REPLACE_WITH_REGISTERED_NODE_INCARNATION`, and explicit `managementBodyTimeoutSeconds: 0` (tested as `2` s; files are never rewritten; omitted/negative values still fail). Replace all example values before deployment.
+> `--allow-example-placeholders` reports `mode: "example"` (never deployable) and transiently substitutes only the exact `REPLACE_WITH_SHA256_HEX_OF_EXACT_ISSUED_RAW_KEY_BYTES` digest and `REPLACE_WITH_REGISTERED_NODE_INCARNATION`. Files are never rewritten. Replace all example values before deployment.
 
 ## Management JSON input allowance
 
-`managementBodyTimeoutSeconds` is required independently on the controller and every HTTP-serving node (`1..9223372036` whole seconds; no default or fallback). `cellglen init` and `cellglen cluster` populate a valid positive value automatically.
+Controller, node-agent and data-gateway configs accept `managementBodyTimeoutSeconds` independently (`1..9223372036` whole seconds; omitted or `0` selects `10`). This setting does not add management routes or a transfer deadline to a data-only gateway.
 
 - **Scope**: bounds pre-dispatch reading of management JSON bodies (`64 KiB` max at controller, `2 MiB` at private node commands). It is **not** a command-execution or response deadline and does not apply to guest data forwarding.
 - **Deadline reset**: pre-dispatch read failures return `400` (`invalid_request` on private commands) before operation acceptance; successful JSON ingestion clears the read deadline so keep-alive connections never inherit stale deadlines.
@@ -83,7 +84,7 @@ cellglen config check \
 | `postgresTlsPolicy` | `strict` when omitted | External PostgreSQL TLS policy: `strict` (default — remote DBs require `sslmode=verify-full`; `disable` allowed only on loopback or private Unix socket), `verify-ca` (accepts `verify-ca`/`verify-full` for private LAN CAs), or `insecure` (temporary LAN tests only, logs a warning). Private file and secret-redaction guards always stay active. |
 | `postgresSchema` | `cellglen` (when `postgresDsnFile` is set) | PostgreSQL schema matching `[a-z_][a-z0-9_]{0,62}`. Must be omitted when using local SQLite policy mode. |
 | `templateId` | Required for local single-template mode; optional default in remote or multi-template mode | Logical default template ID in the controller's bounded identifier form. Requests to `POST /v2/sandboxes` that omit `templateID` use this default when configured, and are refused with `400` when omitted and no default is set. In local multi-template mode, a nonempty `templateId` must appear in `worker.templates` with matching baseline `worker` geometry. |
-| `managementBodyTimeoutSeconds` | Required, no default | Positive representable whole-second management JSON input allowance; zero/missing/negative is invalid. See [input allowance](#management-json-input-allowance). |
+| `managementBodyTimeoutSeconds` | `10` when omitted or zero | Whole-second management JSON [input allowance](#management-json-input-allowance). |
 | `defaultTimeoutSeconds` | Required, positive | Default lifetime for requests that start a new sandbox and omit `timeout`. Must not exceed `maxTimeoutSeconds`. |
 | `maxTimeoutSeconds` | Required, at most `86400` | Maximum **per-request** timeout in seconds, not a command deadline or a total age limit. Repeated lease extensions can keep a sandbox running longer than this interval from creation. Must be positive and at least `defaultTimeoutSeconds`. |
 | `maxInstances` | Required, positive | Instance ceiling. RAM, CPU, slots, and optional disk quotas remain separate admission limits. |
@@ -91,7 +92,7 @@ cellglen config check \
 | `maxAsyncQueued` | Local mode: `max(64, 4 * min(1024, maxInstances))` when omitted or zero | `0..4096`. Bounds queued async creates on the embedded execution node. For remote workers, configure the node field instead. |
 | `maxConcurrentGuestRequests` | Local mode: `64` when omitted or zero | Shared live node-to-guest HTTP request limit passed to the embedded Agent. Negative values are invalid; any positive integer is accepted. Remote mode rejects any nonzero value: configure the actual node instead. |
 | `autoPauseRetentionSeconds` | Local mode: `2592000` (30 days) when zero | Retention window in seconds for `autoPause` sandboxes after automatic hibernation/pause at lease expiry (`>= 0`). Remote mode rejects a nonzero value: configure on each execution node. |
-| `portMin`, `portMax` | Required in local mode | Ordered legacy host-port range (`1024..65535`). Preserve the range on existing nodes. It does not limit Firecracker capacity. Unused in remote mode. |
+| `portMin`, `portMax` | Required in local mode | Ordered legacy host-port range (`1024..65535`). Direct peers can change it on restart if all retained host allocations fit. It does not limit Firecracker capacity. Unused in remote mode. |
 | `httpPorts` | Empty: envd-only | Embedded execution only: operator-declared guest HTTP ports, excluding envd `49983`, duplicates and values outside `1..65535`. Remote mode rejects a nonempty top-level list; configure the actual node. See [application HTTP](../guides/application-http.md). |
 | `sandboxDomain` | Empty (disabled) | Optional DNS suffix (never a URL or IP, max 253 chars) returned as `domain` in sandbox descriptors to enable `getHost` routing (`<port>-<sandboxID>.<sandboxDomain>`). |
 | `tcpTlsListen`, `tcpDomain`, `tcpTls` | Disabled without `tcpTlsListen` | Separate `host:port` listener for [native TLS endpoints](api.md#native-tls-endpoints). `tcpDomain` defaults to `sandboxDomain`. Provide wildcard DNS and a matching certificate for that suffix. Use `tcpTls: {"certFile":"/path/to/cert.pem","keyFile":"/path/to/key.pem"}` for a dedicated reloadable identity. |
@@ -111,7 +112,8 @@ cellglen config check \
 | `tls` | Required for remote mode and HTTPS serving | `certFile`, `keyFile`, `caFile`; see the shared role TLS rules below. |
 | `nodes` | Empty selects local mode unless the registry is enabled | Configured remote workers. Each worker owns its template catalog and advertises ready templates in heartbeats; placement selects eligible workers holding the requested template (`404` if none holds it, `503` if unobserved or full). Replacing an existing node requires proof from the old owner. |
 | `nodeRegistry` | Disabled | Set `{"enabled":true,"pollIntervalSeconds":2}` to add [registered endpoints](api.md#dynamic-node-registry) alongside static workers. Requires TLS, `controllerIdentity` and `clusterId`. Without PostgreSQL, a registry-only controller uses an in-memory directory that other processes cannot share. |
-| `writeGuard` | Disabled | `{"mode":"aimd"}` adapts separate limits for sandbox creation (including forks and restores) and metadata writes. Default latency targets are `1500ms` and `25ms` respectively. A positive `targetRTT` in nanoseconds overrides both. Batch creates leave capacity for interactive requests. |
+| `writeGuard` | Disabled | `{"mode":"aimd"}` adapts separate limits for sandbox creation (including forks and restores) and metadata writes. Default latency targets are `1500ms` and `25ms` respectively. A positive `targetRTT` overrides both. Batch creates leave capacity for interactive requests. |
+| `volumes.objectSweep` | `false` | For `volumes.enabled: true` with `backend: "object"`, enable periodic cleanup of old unreferenced objects only after upgrading every writer and confirming the catalog exclusively owns the object prefix. For a shared catalog configure this on the controller, not each worker. A standalone node with its own SQLite catalog can enable it on the node instead. |
 | `nodeLeaseSeconds` | `15` when zero | `3..300`. Freshness window for placement observations (separate from sandbox expiry and execution ownership). |
 | `placementProfile` | Omitted or empty | Optional `capacity-v1` filters execution nodes for fit before ranking up to four candidates. Supports up to `64` storage bindings and `16` declared `httpPorts` per node (fails closed on stale/unsupported evidence; upgrade controllers before enabling across nodes). |
 
@@ -164,7 +166,8 @@ The controller learns and pins the incarnation of an initialized node; you do no
 | `templateStore`, `templateCacheDir` | Omitted | Optional shared bundle store (`{localDir\|s3, prefix?}`) and local cache directory used by live controller-to-node mTLS template sync (`POST /v3/templates`). |
 | `egressBroker` | Omitted | Optional [broker configuration](#egress-credential-broker). |
 | `heartbeatIntervalSeconds` | `5` when zero | `1..300`. Allow for ±10% jitter when sizing the controller's freshness window. |
-| `managementBodyTimeoutSeconds` | Required for HTTP serving, no default | Pre-dispatch management JSON body read timeout (independent of operation timeouts and sandbox lifetime). |
+| `managementBodyTimeoutSeconds` | `10` when omitted or zero | Pre-dispatch management JSON body read timeout (independent of operation timeouts and sandbox lifetime). |
+| `tieredDemotion` | Disabled when omitted without an override | Example: `{"sweepInterval":"5s","tier1MaxIdleDuration":"15m"}`. `cellglen node list` shows `config_file` or `persisted_policy`. A differing persisted policy takes precedence and logs a startup warning. [Clear it with `null`](api.md#internal-operator-and-transport-routes) before relying on the file. |
 | `portMin`, `portMax` | Required | Ordered inclusive range within `1024..65535`. Coordinate it with port ownership and the controller's node directory. |
 | `maxInstances` | `floor((portMax-portMin+1)/(1+len(httpPorts)))` when zero | The automatic limit must allow at least one sandbox. An explicit positive limit overrides this legacy default and can exceed the port range. Size it for the available VM slots and physical resources. |
 | `maxSnapshots` | Effective `maxInstances` when zero | Positive snapshot count limit; budget disk space separately. |
@@ -189,6 +192,7 @@ The host broker injects approved upstream HTTPS headers on the execution node ([
 - **Static routes**: operator defines `routes[]` here and allows route names in `/etc/cellglen/vmm-helper.json` (`egress.credentialRoutes`); apps grant them via native `egress.credentialRoutes` or `--credential`.
 - **Dynamic vault rules**: apps reference `/secrets` entries via `network.rules` or live `PUT /sandboxes/{id}/network` (no `egressBroker` object required for standard public HTTPS upstreams; node ceiling still applies).
 - **RAM-only dynamic sessions**: updating `/secrets` does not alter running sandboxes — reapply the full network policy. After a restart or hibernation loss that clears worker RAM, brokered destinations fail closed until reapplied ([security boundaries](../operations/security.md#brokered-api-credentials)).
+- **Guest trust**: the broker renews the sandbox's ephemeral CA before expiry and retries delivery of the public certificate to the running guest. The private key stays in host memory. This is independent of rotation of the cluster's role CA.
 
 | `egressBroker` field | Requirement or default |
 | --- | --- |
@@ -196,6 +200,7 @@ The host broker injects approved upstream HTTPS headers on the execution node ([
 | `maxInFlightPerSlot` | `16` by default; `1..64`. |
 | `maxRequestBodyBytes` | `10` MiB by default; `1` byte to `64` MiB. |
 | `upstreamTimeoutSeconds` | `30` by default; `1..300`. |
+| `credentialProvider.timeout`, `credentialProvider.refreshMargin` | Per-RPC timeout (default `5s`, maximum `30s`) and early refresh margin (default `30s`). Do not also specify the corresponding nonzero `timeoutSeconds` or `refreshMarginSeconds`. |
 | `protectedPrefixes` | Additional upstream destination prefixes to block. |
 | `dynamicCAFile` | Optional canonical absolute path to a PEM CA bundle added to system roots for dynamic upstream TLS. It does not set guest trust or replace the separate per-route static `caFile`. |
 | `dynamicAllowedPrivateCIDRs` | Explicit private upstream ranges for dynamic rules, at most `16` prefixes. Cannot overlap metadata, slot, or invalid ranges. It does not override the node ceiling or hard destination blocks. |
@@ -235,7 +240,7 @@ Set these variables on the execution process (`node-agent`, or the controller in
 
 ### Firecracker memory backend selection
 
-Set `CELLGLEN_FC_MEM_BACKEND` on the execution service:
+Set `worker.memBackend` in the execution configuration. A nonblank `CELLGLEN_FC_MEM_BACKEND` on the service overrides it; an unset, empty, or whitespace-only variable leaves the JSON choice in effect.
 
 | Backend | When to choose it |
 | --- | --- |
@@ -294,7 +299,7 @@ Enforces per-sandbox running CPU limits inside an operator-delegated cgroup-v2 w
 | `weight` | Relative CPU share (`1..10000`); sets share only, not an absolute floor. |
 
 - **Generated defaults**: `cellglen init` and `cellglen cluster node-bundle` set `scaleByVcpu: true` and `quotaUS` equal to `--cpu-period-us` (default `100000`). For example, a four-vCPU sandbox gets `400000 100000` if the parent allows it. Passing `--cpu-quota-us` sets a flat limit for every sandbox; explicit `0` uses the default template's vCPU count times the period as that flat limit.
-- **Enrollment & recovery**: enroll only on a fresh or drained pool. A fully drained node can reopen after a host reboot or cgroup recreation with the same authority and CPU policy. Any remaining reservation or CPU run requires the original boot and delegated root. Never wipe state directories to bypass this check.
+- **Enrollment & recovery**: enroll only on a fresh or drained pool. After changing the delegated `cpu.max` (for example via `host setup`), restart with zero residents and zero CPU runs. The new ceiling must still cover the sandbox quota. Any remaining reservation or CPU run requires the original boot, delegated root and parent limit. Never wipe state directories to bypass this check.
 - **Release & helper delegation**: uncertain launches hold resources until the VMM exits and its cgroup is removed. `vmm-helper` places Firecracker VMMs into per-sandbox workload cgroups while keeping network helpers in the management cgroup.
 
 ### Optional `nodeResources.disk`
@@ -341,7 +346,7 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 }
 ```
 
-- **Resident daemon, fallback `sudo` & atomic updates**: `cellglen-vmm-helper.service` runs `vmm-helper daemon --socket /run/cellglen/vmm-helper.sock` as root (`KillMode=process`, `LimitNOFILE=1048576`; refuses launch via `sudo`). Never grant the service user sudo to `cellglen` (the legacy fallback sudoers rule permits **only** `vmm-helper`). Administrators bootstrap with `sudo cellglen host setup` and update drained nodes with `sudo cellglen host policy-apply --file <FILE>` (verifies empty slots, saves `.previous`; `--initial` required for absent/legacy policy). `vmm-helper daemon` detects policy and Firecracker/kernel artifact updates automatically (and on `SIGHUP`), draining its warm `netns` pool before publishing the new authority.
+- **Resident daemon, fallback `sudo` & atomic updates**: `cellglen-vmm-helper.service` runs `vmm-helper daemon --socket /run/cellglen/vmm-helper.sock` as root (`KillMode=process`, `LimitNOFILE=1048576`; refuses launch via `sudo`). With an explicit `CELLGLEN_VMM_HELPER_SOCKET` path, node-agent `/readyz` requires a reachable helper daemon in addition to correct binary permissions. Never grant the service user sudo to `cellglen` (the legacy fallback sudoers rule permits **only** `vmm-helper`). Administrators bootstrap with `sudo cellglen host setup` and [preflight policy changes](../operations/upgrades.md#updating-etc-cellglen-vmm-helper-json-safely) before applying them. The daemon detects updates automatically or on `SIGHUP`.
 - **Mandatory host-alias mount**: `stateDir` must be root-owned `0711` (behind a root-owned `0700` backing parent) on a `nosuid,noexec` bind mount with `fs.protected_hardlinks=1` ([host jail invariants](../getting-started/installation.md#host-jail-invariants)):
   ```fstab
   /var/lib/cellglen-vmm-private/state /var/lib/cellglen-vmm none bind,nosuid,noexec 0 0
@@ -356,7 +361,7 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 | `cgroupRoot` | Canonical absolute delegated cgroup-v2 subtree matching `nodeResources.runtimeCPU.root` when enrolled. |
 | `stateDir` | Canonical absolute root-owned `0711` dir on a `nosuid,noexec` mount, distinct from `home` and other state dirs, with no unprotected host alias. |
 | `maxCaptureMiB` | Required positive MiB cap for `snapshot.mem + snapshot.state` logical size (no default; size above guest RAM + state overhead). |
-| `controlAddresses` | Required `1..64` numeric IPs covering every controller, worker management, and data-gateway endpoint (no DNS fallback). |
+| `controlAddresses`, `controlCIDRs` | Up to 256 numeric IPs and 64 canonical networks (IPv4 `/8` or narrower; IPv6 `/16` or narrower). Their union must be nonempty and cover every controller, worker management, and data-gateway endpoint. No DNS fallback. |
 | `egress` | Omitted = version-1 deny-all. Explicit: `version: 1`, `mode` (`deny\|allow\|allowlist`), optional `rules`, `domains` (requires `dnsServers`; private-network resolvers also require explicit `protectedAllow` for both TCP and UDP port `53`), `credentialRoutes`, `protectedAllow`, `protected`, and `infrastructure` storage ceiling ([egress](../guides/egress.md), [credentials](../guides/credentials.md)). |
 | `networkIPv6` | Disabled unless `egress.ipv6.enabled: true`. Requires separate masked `guestPrefix` (`/16–/48`) and `uplinkPrefix` (`/64–/112`); assigns `/64` guest + `/127` uplink per slot (no NAT66). |
 | `egressAudit` | Optional NFLOG settings (`group` `1..65535`, default `42`; `deniedEventsPerSecond` `1..10000`, default `100`). Explicit object must provide both. |

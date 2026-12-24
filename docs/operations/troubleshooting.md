@@ -43,7 +43,7 @@ cellglen --config "$CLIENT_CFG" -o json egress audit "$SID"
 
 | Symptom | Check | Safe fix |
 | --- | --- | --- |
-| Config rejected before start | [Run the offline deployment check](deployment.md#pre-flight-validation-offline) with the role configuration files, including every configured worker for a cluster. | Fix unknown fields, file mode (`0600`), symlinks, or missing positive `managementBodyTimeoutSeconds`. |
+| Config rejected before start | [Run the offline deployment check](deployment.md#pre-flight-validation-offline) with the role configuration files, including every configured worker for a cluster. | Fix unknown fields, file mode (`0600`), symlinks, or negative or overflowing `managementBodyTimeoutSeconds`. |
 | `stateDir must be on a nosuid,noexec mount` or `fs.protected_hardlinks must equal 1` | `cellglen doctor --dir "$DEPLOY_DIR"` (`findmnt -T /var/lib/cellglen-vmm`, `sysctl fs.protected_hardlinks`) | Run `sudo cellglen host setup --dir "$DEPLOY_DIR"` to provision the root-owned `0711` `nosuid,noexec` bind mount and sysctl. Never remove `nosuid,noexec`. |
 | **Egress audit says `allow`, but guest DNS/TCP times out** | `cellglen doctor --dir "$DEPLOY_DIR"` (`host_ip_forward`, `host_forward_policy`), `iptables -S DOCKER-USER` | Enable `net.ipv4.ip_forward=1` and add scoped `DOCKER-USER` rules per the [host forwarding prerequisite](../guides/egress.md#host-forwarding-prerequisite). |
 | Controller fails to start on PostgreSQL | `cellglen doctor --dir /srv/cellglen-controller` and `cellglen cluster status --dir /srv/cellglen-controller` | Restore DB connectivity, fix `0700`/`0600` DSN permissions, or set [`postgresTlsPolicy`](../reference/configuration.md#controller-server-config) (`strict`, `verify-ca`, or `insecure`). |
