@@ -38,6 +38,12 @@ func normalizeGatewayConfig(cfg *Config) (nodeDirectory, error) {
 	if _, _, err := net.SplitHostPort(cfg.Listen); err != nil {
 		return nil, errors.New("gateway listen must be host:port")
 	}
+	if cfg.MetricsTokenFile != "" && cfg.MetricsAPIKeySHA256 != "" {
+		return nil, errors.New("metricsTokenFile and metricsApiKeySha256 are mutually exclusive")
+	}
+	if path := cfg.MetricsTokenFile; path != "" && (!filepath.IsAbs(path) || filepath.Clean(path) != path) {
+		return nil, errors.New("metricsTokenFile must be a canonical absolute path")
+	}
 	if cfg.MaxConcurrentTCPTunnels < 0 {
 		return nil, errors.New("maxConcurrentTCPTunnels must not be negative")
 	}

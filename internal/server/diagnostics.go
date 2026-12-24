@@ -15,6 +15,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 )
 
 const diagnosticTimeout = 5 * time.Second
@@ -49,10 +50,41 @@ func (w redWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// prometheusAPI adds the ServiceMonitor bearer form only at the scrape routes.
+func (s *Server) prometheusAPI(next http.HandlerFunc) http.HandlerFunc {
+	next = s.managementInput(next)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.validAPIKey(prometheusAPIKey(r)) {
+			reject(w, http.StatusUnauthorized, "invalid API key")
+			return
+		}
+		observability.MarkTraceAuthorized(r.Context())
+		next(w, r)
+	}
+}
+
+func prometheusAPIKey(r *http.Request) []string {
+	keys, hasKey := r.Header["X-Api-Key"]
+	authorization, hasAuthorization := r.Header["Authorization"]
+	if !hasAuthorization {
+		return keys
+	}
+	// The ServeMux GET pattern also matches HEAD; leave bearer GET-only.
+	if hasKey || len(authorization) != 1 || r.Method != http.MethodGet {
+		return nil
+	}
+	scheme, key, ok := strings.Cut(authorization[0], " ")
+	key = strings.TrimLeft(key, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || key == "" || strings.ContainsAny(key, " \t\r\n,") {
+		return nil
+	}
+	return []string{key}
+}
+
 func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 	s.diagnosticSlots = make(chan struct{}, diagnosticConcurrency)
 	metrics := func(pattern string, render func(context.Context, io.Writer) error) {
-		mux.HandleFunc(pattern, s.api(func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc(pattern, s.prometheusAPI(func(w http.ResponseWriter, r *http.Request) {
 			if rejectDiagnosticMetricsBody(w, r, true) {
 				return
 			}
@@ -113,7 +145,7 @@ func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 		})
 	}
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}", s.api(s.diagnosticHandler("summary")))
-	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/metrics", s.api(s.diagnosticHandler("metrics")))
+	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/metrics", s.prometheusAPI(s.diagnosticHandler("metrics")))
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/operations", s.api(s.diagnosticHandler("operations")))
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/backlog", s.api(s.diagnosticHandler("backlog")))
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/operation", s.api(s.diagnosticHandler("operation")))

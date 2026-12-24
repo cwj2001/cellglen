@@ -8,11 +8,13 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -221,4 +223,77 @@ func (b *gatewayUpstreamBody) Read(p []byte) (int, error) {
 		b.errors.Add(1)
 	}
 	return n, err
+}
+
+const maxMetricsTokenBytes = 4 << 10
+
+var errMetricsTokenFile = errors.New("metricsTokenFile must be a readable, owned, regular 0600 single-link file containing one bearer token")
+
+func metricsTokenHash(path string) ([sha256.Size]byte, error) {
+	f, err := privateFile(path, maxMetricsTokenBytes)
+	if err != nil {
+		return [sha256.Size]byte{}, errMetricsTokenFile
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxMetricsTokenBytes+1))
+	defer clear(raw)
+	token := bytes.TrimSpace(raw)
+	if err != nil || len(raw) > maxMetricsTokenBytes || !validMetricsToken(token) {
+		return [sha256.Size]byte{}, errMetricsTokenFile
+	}
+	return sha256.Sum256(token), nil
+}
+
+// The bearer grammar allows optional trailing padding, not separators or a
+// list of credentials.
+func validMetricsToken(token []byte) bool {
+	token = bytes.TrimRight(token, "=")
+	if len(token) == 0 {
+		return false
+	}
+	for _, c := range token {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '-' || c == '.' || c == '_' || c == '~' || c == '+' || c == '/') {
+			return false
+		}
+	}
+	return true
+}
+
+func authorizeMetrics(r *http.Request, path string) bool {
+	authorization := r.Header.Values("Authorization")
+	if _, hasAPIKey := r.Header["X-Api-Key"]; hasAPIKey || len(authorization) != 1 {
+		return false
+	}
+	scheme, token, ok := strings.Cut(authorization[0], " ")
+	token = strings.TrimLeft(token, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || len(token) > maxMetricsTokenBytes || !validMetricsToken([]byte(token)) {
+		return false
+	}
+	// Check the live file only at this endpoint. A missing or invalid
+	// replacement denies authentication rather than retaining stale authority.
+	expected, err := metricsTokenHash(path)
+	if err != nil {
+		return false
+	}
+	actual := sha256.Sum256([]byte(token))
+	return subtle.ConstantTimeCompare(actual[:], expected[:]) == 1
+}
+
+func (g *Gateway) serveMetrics(w http.ResponseWriter, r *http.Request, tokenFile string) {
+	if !authorizeMetrics(r, tokenFile) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		reject(w, http.StatusUnauthorized, "invalid metrics credentials")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := g.data.metrics.WritePrometheus(w); err != nil {
+		return
+	}
+	fmt.Fprintf(w, "# HELP cellglen_gateway_routing_nodes Number of nodes in the current gateway routing directory.\n"+
+		"# TYPE cellglen_gateway_routing_nodes gauge\ncellglen_gateway_routing_nodes %d\n"+
+		"# HELP cellglen_gateway_data_requests_total Public HTTPS requests dispatched to sandbox data routing.\n"+
+		"# TYPE cellglen_gateway_data_requests_total counter\ncellglen_gateway_data_requests_total %d\n",
+		len(g.currentNodes()), g.dataRequests.Load())
 }
