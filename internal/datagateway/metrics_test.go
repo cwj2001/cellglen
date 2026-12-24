@@ -2,6 +2,7 @@ package datagateway
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
@@ -17,9 +18,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
@@ -362,4 +365,208 @@ func requireGatewaySample(t *testing.T, text, sample, want string) {
 		}
 	}
 	t.Fatalf("missing metric %s", sample)
+}
+
+func TestGatewayMetricsHTTPSAuthRotationAndDispatch(t *testing.T) {
+	const first = "gateway-scrape-secret-one"
+	const second = "gateway-scrape-secret-two"
+	const wrong = "not-the-gateway-scrape-secret"
+	const invalid = "invalid-scrape-secret\nsecond-line"
+	cfg, ca, nodeFiles := gatewayConfig(t)
+	cfg.MetricsTokenFile = filepath.Join(t.TempDir(), "metrics-token")
+	cfg.SandboxDomain = "apps.example"
+	rotate := func(value string) {
+		t.Helper()
+		next := cfg.MetricsTokenFile + ".next"
+		must(t, os.WriteFile(next, []byte(value), 0600))
+		must(t, os.Rename(next, cfg.MetricsTokenFile))
+	}
+	rotate(first + "\n")
+
+	id, err := core.NewExecutionID(core.ExecutionRouteTag(cfg.Nodes[0].ID, cfg.Nodes[0].Incarnation, cfg.ClusterID), false)
+	must(t, err)
+	var relays atomic.Int32
+	relay := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relays.Add(1)
+		if r.URL.Path != "/v1/executions/"+id+"/metrics" || r.Header.Get("Authorization") != "Bearer application-only" {
+			http.Error(w, "unexpected data dispatch", http.StatusBadRequest)
+			return
+		}
+		io.WriteString(w, "guest metrics\n")
+	}))
+	relay.TLS, err = nodeagent.ServerTLS(nodeFiles)
+	must(t, err)
+	relay.TLS.ClientAuth = tls.RequireAndVerifyClientCert
+	relay.StartTLS()
+	t.Cleanup(relay.Close)
+	cfg.Nodes[0].URL = relay.URL
+	g, err := New(cfg)
+	must(t, err)
+	client, base := serveGateway(t, g, ca)
+	call := func(t *testing.T, r *http.Request, want int) (string, http.Header) {
+		t.Helper()
+		resp, err := client.Do(r)
+		must(t, err)
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		must(t, err)
+		body := string(b)
+		for _, value := range []string{first, second, wrong, "invalid-scrape-secret"} {
+			if strings.Contains(body, value) {
+				t.Fatal("gateway response disclosed a raw credential")
+			}
+		}
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s returned %d, want %d", r.Method, r.URL.EscapedPath(), resp.StatusCode, want)
+		}
+		return body, resp.Header
+	}
+	request := func(t *testing.T, method, path string, auth []string, headers http.Header, want int) (string, http.Header) {
+		t.Helper()
+		r, err := http.NewRequest(method, base+path, nil)
+		must(t, err)
+		if headers != nil {
+			r.Header = headers.Clone()
+		}
+		for _, value := range auth {
+			r.Header.Add("Authorization", value)
+		}
+		return call(t, r, want)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		auth    []string
+		headers http.Header
+	}{
+		{name: "missing"},
+		{name: "wrong", auth: []string{"Bearer " + wrong}},
+		{name: "legacy", headers: http.Header{"X-Api-Key": {first}}},
+		{name: "mixed", auth: []string{"Bearer " + first}, headers: http.Header{"X-Api-Key": {""}}},
+		{name: "bad-scheme", auth: []string{"Basic " + first}},
+		{name: "duplicate", auth: []string{"Bearer " + first, "Bearer " + first}},
+		{name: "joined", auth: []string{"Bearer " + first + ", Bearer " + first}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, h := request(t, http.MethodGet, "/metrics", tc.auth, tc.headers, http.StatusUnauthorized)
+			if !strings.Contains(body, "invalid metrics credentials") || h.Get("WWW-Authenticate") != "Bearer" || h.Get("Cache-Control") != "no-store" {
+				t.Fatal("metrics denial did not remain private and local")
+			}
+		})
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodHead, "/metrics"}, {http.MethodPost, "/metrics"}, {http.MethodGet, "/metrics/"},
+		{http.MethodGet, "/%6detrics"}, {http.MethodGet, "//metrics"}, {http.MethodGet, "/v2/sandboxes"},
+	} {
+		_, h := request(t, tc.method, tc.path, []string{"Bearer " + first}, nil, http.StatusUnauthorized)
+		if h.Get("WWW-Authenticate") != "" {
+			t.Fatal("a non-scrape route used metrics authorization")
+		}
+	}
+	request(t, http.MethodGet, "/readyz", nil, nil, http.StatusOK)
+	text, h := request(t, http.MethodGet, "/metrics", []string{"Bearer " + first}, nil, http.StatusOK)
+	if h.Get("Content-Type") != "text/plain; version=0.0.4; charset=utf-8" || h.Get("Cache-Control") != "no-store" ||
+		!strings.Contains(text, "# TYPE cellglen_gateway_routing_nodes gauge\ncellglen_gateway_routing_nodes 1\n") ||
+		!strings.Contains(text, "# TYPE cellglen_gateway_data_requests_total counter\ncellglen_gateway_data_requests_total 0\n") {
+		t.Fatal("gateway did not expose the initial routing gauge and data request counter")
+	}
+
+	rotate(invalid)
+	request(t, http.MethodGet, "/metrics", []string{"Bearer " + first}, nil, http.StatusUnauthorized)
+	request(t, http.MethodGet, "/readyz", nil, nil, http.StatusOK)
+
+	// Sandbox headers and application Hosts still dispatch normally while
+	// metrics credentials are unavailable. Application authorization is opaque.
+	for _, useHost := range []bool{false, true} {
+		r := dataRequest(t, context.Background(), http.MethodGet, base+"/metrics", id)
+		if useHost {
+			r.Host = "8080-" + id + "." + cfg.SandboxDomain
+			r.Header.Del("E2b-Sandbox-Id")
+			r.Header.Del("E2b-Sandbox-Port")
+		} else {
+			r.Header.Set("E2b-Sandbox-Port", "8080")
+		}
+		r.Header.Set("Authorization", "Bearer application-only")
+		if body, _ := call(t, r, http.StatusOK); body != "guest metrics\n" {
+			t.Fatal("gateway shadowed the guest metrics path")
+		}
+	}
+	body, h := request(t, http.MethodGet, "/metrics", []string{"Bearer " + first}, http.Header{"E2b-Sandbox-Id": {""}}, http.StatusUnauthorized)
+	if !strings.Contains(body, "invalid sandbox credentials") || h.Get("WWW-Authenticate") != "" {
+		t.Fatal("a partial guest selector fell through to the scrape route")
+	}
+
+	rotate(second)
+	request(t, http.MethodGet, "/metrics", []string{"Bearer " + first}, nil, http.StatusUnauthorized)
+	must(t, g.SetNodes(nil))
+	text, _ = request(t, http.MethodGet, "/metrics", []string{"Bearer " + second}, nil, http.StatusOK)
+	if !strings.Contains(text, "cellglen_gateway_routing_nodes 0\n") || !strings.Contains(text, "cellglen_gateway_data_requests_total 3\n") || relays.Load() != 2 {
+		t.Fatal("scrapes did not reflect live routing changes or local requests reached the guest relay")
+	}
+	request(t, http.MethodGet, "/readyz", nil, nil, http.StatusServiceUnavailable)
+}
+
+func TestGatewayMetricsTokenStartupValidation(t *testing.T) {
+	cfg, _, _ := gatewayConfig(t)
+	const secret = "private-gateway-metrics-token"
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "metrics-token")
+	weak := filepath.Join(dir, "weak-token")
+	malformed := filepath.Join(dir, "malformed-token")
+	oversize := filepath.Join(dir, "oversize-token")
+	symlink := filepath.Join(dir, "symlink-token")
+	linked := filepath.Join(dir, "linked-token")
+	must(t, os.WriteFile(valid, []byte(secret), 0600))
+	must(t, os.WriteFile(weak, []byte(secret), 0600))
+	must(t, os.Chmod(weak, 0644))
+	must(t, os.WriteFile(malformed, []byte(secret+"\nmore-token"), 0600))
+	must(t, os.WriteFile(oversize, []byte(strings.Repeat("a", 4097)), 0600))
+	must(t, os.Symlink(valid, symlink))
+	must(t, os.WriteFile(linked, []byte(secret), 0600))
+	must(t, os.Link(linked, linked+".other"))
+
+	for _, tc := range []struct{ name, path string }{
+		{"relative", secret}, {"missing", filepath.Join(dir, secret)}, {"weak", weak},
+		{"malformed", malformed}, {"oversize", oversize}, {"symlink", symlink}, {"hardlink", linked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := cfg
+			cfg.MetricsTokenFile = tc.path
+			g, err := New(cfg)
+			if g != nil {
+				g.Close()
+				t.Fatal("gateway started with an unsafe metrics token file")
+			}
+			if err == nil || !strings.Contains(err.Error(), "metricsTokenFile") || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), tc.path) {
+				t.Fatal("metrics configuration error was missing or disclosed private data")
+			}
+		})
+	}
+
+	disabled, err := New(cfg)
+	must(t, err)
+	t.Cleanup(func() { disabled.Close() })
+	r := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	r.Header.Set("Authorization", "Bearer "+secret)
+	w := httptest.NewRecorder()
+	disabled.ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized || w.Header().Get("WWW-Authenticate") != "" {
+		t.Fatal("omitting the token file enabled metrics authentication")
+	}
+
+	cfg.MetricsTokenFile = valid
+	b, err := json.Marshal(cfg)
+	must(t, err)
+	configFile := filepath.Join(dir, "data-gateway.json")
+	must(t, os.WriteFile(configFile, b, 0600))
+	loaded, err := Load(configFile)
+	must(t, err)
+	g, err := New(loaded)
+	must(t, err)
+	defer g.Close()
+	w = httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatal("the strict JSON configuration did not enable valid metrics credentials")
+	}
 }

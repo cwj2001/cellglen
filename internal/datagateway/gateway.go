@@ -35,6 +35,7 @@ type Gateway struct {
 	staticPins    []Node
 	directoryMu   sync.Mutex
 	directory     atomic.Pointer[nodeDirectory]
+	dataRequests  atomic.Uint64
 	revokeTunnels context.CancelFunc
 }
 
@@ -46,6 +47,12 @@ func New(cfg Config) (*Gateway, error) {
 	initial, err := normalizeGatewayConfig(&cfg)
 	if err != nil {
 		return nil, err
+	}
+	metricsTokenFile := cfg.MetricsTokenFile
+	if metricsTokenFile != "" {
+		if _, err := metricsTokenHash(metricsTokenFile); err != nil {
+			return nil, err
+		}
 	}
 	tc, public, err := publicTLS(cfg.PublicTLS)
 	if err != nil {
@@ -82,22 +89,20 @@ func New(cfg Config) (*Gateway, error) {
 		MaxConcurrentTCPTunnels: cfg.MaxConcurrentTCPTunnels,
 	})
 	data.tunnelCtx, g.revokeTunnels = context.WithCancel(context.Background())
-	if cfg.MetricsAPIKeySHA256 != "" {
+	if cfg.MetricsAPIKeySHA256 != "" || metricsTokenFile != "" {
 		data.metrics = &GatewayMetrics{}
 	}
 	g.data = data
 	g.handler = observability.TraceparentMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, data.policy.SandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r) {
+			if metricsTokenFile != "" {
+				g.dataRequests.Add(1)
+			}
 			data.ServeHTTP(w, r)
 			return
 		}
 		if r.Method == http.MethodGet {
 			switch r.URL.EscapedPath() {
-			case "/metrics":
-				if data.metrics != nil {
-					data.metrics.serveMetrics(w, r, &metricsKey)
-					return
-				}
 			case "/healthz":
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -107,6 +112,15 @@ func New(cfg Config) (*Gateway, error) {
 			case "/readyz":
 				nodeagent.WriteProbe(w, r, map[string]bool{"nodes": len(g.currentNodes()) > 0})
 				return
+			case "/metrics":
+				if metricsTokenFile != "" {
+					g.serveMetrics(w, r, metricsTokenFile)
+					return
+				}
+				if data.metrics != nil {
+					data.metrics.serveMetrics(w, r, &metricsKey)
+					return
+				}
 			}
 		}
 		data.ServeHTTP(w, r)

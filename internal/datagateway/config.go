@@ -34,6 +34,7 @@ type Config struct {
 	PostgresSchema          string              `json:"postgresSchema,omitempty"`
 	PostgresTLSPolicy       string              `json:"postgresTlsPolicy,omitempty"`
 	NodeRegistry            *NodeRegistryConfig `json:"nodeRegistry,omitempty"`
+	MetricsTokenFile        string              `json:"metricsTokenFile,omitempty"`
 }
 
 type NodeRegistryConfig struct {
