@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"strings"
@@ -55,6 +56,7 @@ var checkpointAgentSchema = map[string]string{
 
 type agentSchemaReader interface {
 	Query(string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
 func normalizedSchema(statement string) string {
@@ -118,17 +120,11 @@ func validateAgentSchema(reader agentSchemaReader, version int) error {
 			}
 		}
 	}
-	stepTables := 0
-	for name := range stepAgentSchema {
-		if seen[name] {
-			stepTables++
-		}
-	}
-	if stepTables != 0 && stepTables != len(stepAgentSchema) {
-		return errors.New("step catalog schema incomplete")
-	}
 	if err := rows.Close(); err != nil {
 		return errors.New("agent authority schema unavailable")
+	}
+	if _, err := stepCatalogInstalled(context.Background(), reader); err != nil {
+		return err
 	}
 	fences, err := reader.Query("SELECT COUNT(*) FROM integrity_fences f LEFT JOIN bindings b ON b.id=f.id WHERE b.id IS NULL OR b.kind!='instance' OR b.phase IN ('removed','cancelled') OR f.reason_code!='egress_integrity_unproven'")
 	if err != nil {

@@ -43,6 +43,8 @@ Forks, snapshot restores, and resumes reseed the guest kernel entropy pool and r
 
 ### Rolling upgrades and strict JSON
 
+**Named steps and rollback:** Opening a v0.7.x journal in v0.8.0 does not by itself install the step catalog. Persisting the first named step or migrating a pending rewind adds `step_catalogs` and `step_checkpoints` to the node-agent database (`agent.sqlite` in `stateDir`). This is a one-way schema upgrade for v0.7.x: older binaries reject those tables, even after the steps are deleted. Plan rollback before using named steps; do not drop the tables or discard the journal.
+
 Management, node RPC, guest `envd`, and configuration decoders reject unknown fields (`DisallowUnknownFields()`), so a newer sender that adds a field fails with `400` against an older receiver. Before using a field introduced by a release, upgrade every component that receives it: controllers for management requests, execution nodes for controller RPCs, and templates for guest `envd` calls. Until `v1.0.0`, keep each cluster on a single release outside the upgrade window.
 
 ### Heterogeneous nested-KVM TSC frequencies

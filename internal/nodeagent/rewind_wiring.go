@@ -362,29 +362,49 @@ func (b agentRewindBackend) DeleteStep(ctx context.Context, sandboxID string, ar
 	return b.removeStep(ctx, sandboxID, artifact.Meta["snapshotID"])
 }
 
-func (b agentRewindBackend) removeStep(ctx context.Context, sandboxID, snapID string) error {
-	key := stepOwnershipKey(sandboxID, snapID)
+func (b agentRewindBackend) checkStepRemoval(ctx context.Context, key, snapID string) error {
+	// Check the optional tables and the ownership fences in one WAL snapshot.
+	// Different sandboxes can publish their first step during this read.
+	tx, err := b.journal.reader().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	installed, err := stepCatalogInstalled(ctx, tx)
+	if err != nil {
+		return err
+	}
+	const otherClaims = `
+		EXISTS(SELECT 1 FROM bindings WHERE id=?1 AND phase NOT IN ('removed','cancelled')) OR
+		EXISTS(SELECT 1 FROM authority WHERE key GLOB ?2 AND key!=?3)
+		FROM authority WHERE key=?3`
+	query := "SELECT value, " + otherClaims
+	if installed {
+		query = "SELECT value, EXISTS(SELECT 1 FROM step_checkpoints WHERE snapshot_id=?1) OR " + otherClaims
+	}
 	var ref string
 	var retained bool
-	err := b.journal.reader().QueryRowContext(ctx, `SELECT value,
-		EXISTS(SELECT 1 FROM step_checkpoints WHERE snapshot_id=?) OR
-		EXISTS(SELECT 1 FROM bindings WHERE id=? AND phase NOT IN ('removed','cancelled')) OR
-		EXISTS(SELECT 1 FROM authority WHERE key GLOB ? AND key!=?)
-		FROM authority WHERE key=?`, snapID, snapID, "step:*:"+snapID, key, key).Scan(&ref, &retained)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
+	if err := tx.QueryRowContext(ctx, query, snapID, "step:*:"+snapID, key).Scan(&ref, &retained); err != nil {
 		return err
 	}
 	if _, err := b.parseOwnedStep(key, ref); err != nil || retained {
 		return errInvalidStepCatalog
 	}
+	return nil
+}
+
+func (b agentRewindBackend) removeStep(ctx context.Context, sandboxID, snapID string) error {
+	key := stepOwnershipKey(sandboxID, snapID)
+	if err := b.checkStepRemoval(ctx, key, snapID); errors.Is(err, sql.ErrNoRows) {
+		return nil
+	} else if err != nil {
+		return err
+	}
 	snap := core.Snapshot{ID: snapID, SourceID: sandboxID, EngineRef: stepEngineRef(snapID)}
 	if err := b.engine.RemoveSnapshot(ctx, snap); err != nil {
 		return err
 	}
-	_, err = b.journal.db.Exec("DELETE FROM authority WHERE key=?", key)
+	_, err := b.journal.db.Exec("DELETE FROM authority WHERE key=?", key)
 	return err
 }
 

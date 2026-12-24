@@ -2,6 +2,7 @@ package nodeagent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -46,6 +47,121 @@ func stepCatalogList(t *testing.T, h *harness, sid string) stepCatalogView {
 	var result stepCatalogView
 	stepCatalogHTTP(t, h, sid, "checkpoints/steps", "", http.StatusOK, &result)
 	return result
+}
+
+func requireStepCatalogInstallation(t *testing.T, j *journal, installed bool) {
+	t.Helper()
+	var tables int
+	mustOK(t, j.db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('step_catalogs','step_checkpoints')").Scan(&tables))
+	var format string
+	err := j.db.QueryRow("SELECT value FROM authority WHERE key=?", stepCatalogFormatKey).Scan(&format)
+	if !installed {
+		if tables != 0 || !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("unused step catalog left %d schema objects and marker %q (query error: %v)", tables, format, err)
+		}
+		return
+	}
+	mustOK(t, err)
+	if tables != 2 || format != "1" {
+		t.Fatalf("named step has %d schema objects and format %q", tables, format)
+	}
+}
+
+func TestAgentStepCatalogInstallsOnlyOnFirstNamedCommit(t *testing.T) {
+	h := protocolHarness(t)
+	ctx := t.Context()
+	requireStepCatalogInstallation(t, h.agent.journal, false)
+	i, err := h.client.Create(ctx, h.request())
+	mustOK(t, err)
+	stepCatalogHTTP(t, h, i.ID, "checkpoints/steps", "", http.StatusNotFound, nil)
+	h.stop()
+	func() {
+		j, err := openJournal(h.cfg, h.resources.Identity())
+		mustOK(t, err)
+		defer j.close()
+		requireStepCatalogInstallation(t, j, false)
+	}()
+	h.start()
+	stepCatalogHTTP(t, h, i.ID, "checkpoints/steps", "", http.StatusNotFound, nil)
+	mustOK(t, h.client.Remove(ctx, i.ID))
+	requireStepCatalogInstallation(t, h.agent.journal, false)
+
+	i, err = h.client.Create(ctx, h.request())
+	mustOK(t, err)
+	first := rewindTestCapture(t, h.agent.rewind, rewindIdentity(i), "first")
+	requireStepCatalogInstallation(t, h.agent.journal, true)
+	list := stepCatalogList(t, h, i.ID)
+	if list.Generation != 0 || len(list.Steps) != 1 || list.Steps[0].Sequence != 1 ||
+		list.Steps[0].Name != first.Name || list.Steps[0].ArtifactRef != first.Artifact.Ref || !list.Steps[0].Active {
+		t.Fatalf("first commit did not publish its named step: %+v", list)
+	}
+	mustOK(t, h.client.Remove(ctx, i.ID))
+}
+
+func TestAgentFailedFirstStepCommitRollsBackSchema(t *testing.T) {
+	h := protocolHarness(t)
+	ctx := t.Context()
+	i, err := h.client.Create(ctx, h.request())
+	mustOK(t, err)
+	b := agentRewindBackend{h.agent}
+	artifact, err := b.CaptureStep(ctx, rewindIdentity(i), "first")
+	mustOK(t, err)
+	requireStepCatalogInstallation(t, h.agent.journal, false)
+
+	// Fail the last insert, after the schema and ownership update were staged.
+	step := StepCheckpoint{Name: "first", SandboxID: i.ID, Sequence: 1, CreatedAt: h.agent.rewind.cfg.Clock(), Artifact: artifact}
+	step.Artifact.SizeBytes = -1
+	if err := b.commitStep(ctx, step, StepCheckpoint{}); err == nil {
+		t.Fatal("invalid first step was committed")
+	}
+	requireStepCatalogInstallation(t, h.agent.journal, false)
+	key := stepOwnershipKey(i.ID, artifact.Meta["snapshotID"])
+	var owner string
+	mustOK(t, h.agent.journal.db.QueryRow("SELECT value FROM authority WHERE key=?", key).Scan(&owner))
+	if owner != "" {
+		t.Fatal("failed first commit published completed native ownership")
+	}
+
+	mustOK(t, b.DeleteStep(ctx, i.ID, artifact))
+	refs, err := h.engine.SnapshotRefs(ctx)
+	mustOK(t, err)
+	if err := h.agent.journal.db.QueryRow("SELECT value FROM authority WHERE key=?", key).Scan(&owner); !errors.Is(err, sql.ErrNoRows) || len(refs) != 0 {
+		t.Fatalf("uncommitted artifact or owner survived cleanup: refs=%v owner query=%v", refs, err)
+	}
+	mustOK(t, h.client.Remove(ctx, i.ID))
+	requireStepCatalogInstallation(t, h.agent.journal, false)
+}
+
+func TestAgentConcurrentFirstStepCommits(t *testing.T) {
+	h := protocolHarness(t)
+	ctx := t.Context()
+	var instances [2]core.Instance
+	for n := range instances {
+		i, err := h.client.Create(ctx, h.request())
+		mustOK(t, err)
+		instances[n] = i
+	}
+	start, results := make(chan struct{}), make(chan error, len(instances))
+	m := h.agent.rewind
+	for _, i := range instances {
+		go func() {
+			<-start
+			_, err := m.CaptureStep(ctx, CaptureStepRequest{Identity: rewindIdentity(i), Step: "first"})
+			results <- err
+		}()
+	}
+	close(start)
+	mustOK(t, errors.Join(<-results, <-results))
+	requireStepCatalogInstallation(t, h.agent.journal, true)
+	h.stop()
+	h.start()
+	for _, i := range instances {
+		list := stepCatalogList(t, h, i.ID)
+		if len(list.Steps) != 1 || list.Steps[0].Sequence != 1 || !list.Steps[0].Active {
+			t.Fatalf("first commit for %s did not survive restart: %+v", i.ID, list)
+		}
+		mustOK(t, h.client.Remove(ctx, i.ID))
+	}
 }
 
 func TestAgentStepCatalogRestart(t *testing.T) {
@@ -187,6 +303,47 @@ func (e *failingStepCleanupEngine) RemoveSnapshot(ctx context.Context, s core.Sn
 	return e.stateEngine.RemoveSnapshot(ctx, s)
 }
 
+func TestAgentRecoversUnlistedStepsWithoutInstallingCatalog(t *testing.T) {
+	h := protocolHarness(t)
+	ctx := t.Context()
+	i, err := h.client.Create(ctx, h.request())
+	mustOK(t, err)
+	b, id := agentRewindBackend{h.agent}, rewindIdentity(i)
+	_, err = b.CaptureStep(ctx, id, "interrupted")
+	mustOK(t, err)
+	old, err := b.CaptureStep(ctx, id, "unlisted")
+	mustOK(t, err)
+	// The old format kept completed native ownership without a step name.
+	_, err = h.agent.journal.db.Exec("UPDATE authority SET value=? WHERE key=?",
+		old.Meta["engineRef"], stepOwnershipKey(i.ID, old.Meta["snapshotID"]))
+	mustOK(t, err)
+	requireStepCatalogInstallation(t, h.agent.journal, false)
+	h.stop()
+
+	blocked := &failingStepCleanupEngine{stateEngine: h.engine, blocked: true}
+	if a, err := New(h.cfg, blocked, h.resources); err == nil {
+		a.Close()
+		t.Fatal("startup served despite an interrupted capture with unproved cleanup")
+	}
+	refs, err := h.engine.SnapshotRefs(ctx)
+	mustOK(t, err)
+	if len(refs) != 2 {
+		t.Fatalf("failed native cleanup lost custody of an unlisted artifact: %v", refs)
+	}
+
+	h.start()
+	requireStepCatalogInstallation(t, h.agent.journal, false)
+	stepCatalogHTTP(t, h, i.ID, "checkpoints/steps", "", http.StatusNotFound, nil)
+	refs, err = h.engine.SnapshotRefs(ctx)
+	mustOK(t, err)
+	var owners int
+	mustOK(t, h.agent.journal.db.QueryRow("SELECT COUNT(*) FROM authority WHERE key GLOB 'step:*'").Scan(&owners))
+	if len(refs) != 0 || owners != 0 {
+		t.Fatalf("startup left unlisted snapshots or ownership: refs=%v owners=%d", refs, owners)
+	}
+	mustOK(t, h.client.Remove(ctx, i.ID))
+}
+
 func TestAgentRetiredStepsStayHiddenAfterCleanupFailureAndRestart(t *testing.T) {
 	h, _ := autoPauseHarness(t, 12000, 12003)
 	e := &failingStepCleanupEngine{stateEngine: h.engine}
@@ -238,6 +395,11 @@ func TestAgentRetiredStepsStayHiddenAfterCleanupFailureAndRestart(t *testing.T) 
 func TestAgentStepCatalogRefusesInvalidRestartAuthority(t *testing.T) {
 	for _, test := range []struct{ name, change string }{
 		{"incomplete-schema", "DROP TABLE step_checkpoints"},
+		{"marked-schema-absent", "DROP TABLE step_checkpoints; DROP TABLE step_catalogs"},
+		{"schema-without-marker", "DELETE FROM authority WHERE key='step-catalog-format'"},
+		{"unknown-format", "UPDATE authority SET value='2' WHERE key='step-catalog-format'"},
+		{"pending-without-target", `DROP TABLE step_checkpoints; DROP TABLE step_catalogs;
+			DELETE FROM authority WHERE key='step-catalog-format'; UPDATE bindings SET phase='rewind-pending' WHERE kind='instance'`},
 		{"missing-snapshot-owner", "DELETE FROM authority WHERE key GLOB 'step:*'"},
 		{"invalid-active-pointer", "UPDATE step_catalogs SET active_sequence=1; DELETE FROM step_checkpoints WHERE sequence=1"},
 		{"invalid-egress", "UPDATE step_checkpoints SET egress='{}'"},
