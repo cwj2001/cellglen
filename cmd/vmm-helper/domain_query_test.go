@@ -340,6 +340,45 @@ func TestRunDomainDNSQueryRefusesUnselectedNameAndProtectedIPWithoutLease(t *tes
 	}
 }
 
+func TestRunDomainDNSQueryCannotLeaseSlotDestinationsThroughLegacyExceptions(t *testing.T) {
+	for _, dst := range []struct {
+		address [4]byte
+		want    dnsmessage.RCode
+	}{
+		{[4]byte{10, 200, 0, 7}, dnsmessage.RCodeRefused},
+		{[4]byte{172, 30, 0, 1}, dnsmessage.RCodeRefused},
+		{[4]byte{10, 20, 30, 40}, dnsmessage.RCodeSuccess},
+	} {
+		h := newQueryTestHarness(t)
+		h.cfg.Egress.Domains[0].Ports = []egress.PortRange{{8080, 8080}}
+		h.cfg.Egress.ProtectedAllow = []egress.Rule{
+			{CIDR: netip.MustParsePrefix("10.0.0.0/8"), Protocol: egress.TCP, Ports: []egress.PortRange{{8080, 8080}}},
+			{CIDR: netip.MustParsePrefix("172.16.0.0/12"), Protocol: egress.TCP, Ports: []egress.PortRange{{8080, 8080}}},
+		}
+		captured, err := egress.Resolve(h.cfg.Egress, egress.Request{AllowDomains: []string{"api.example.com"}})
+		nftRequire(t, err)
+		h.slotState.Policy, h.slotState.Receipt.PolicyDigest = &captured, captured.Digest
+		h.onUpstream = func(query []byte) ([]byte, error) {
+			return makeUpstreamAReply(query, dst.address, 60), nil
+		}
+		req := firecracker.DomainDNSRequest{
+			Version: 1, Receipt: h.slotState.Receipt, ExecutionCutoff: h.now.Add(time.Minute),
+			Query: makeGuestQuery(t, 1, "api.example.com", dnsmessage.TypeA),
+		}
+		resp, err := runDomainDNSQuery(t.Context(), h.slotState.ID, h.slotState.Index, req, h.deps())
+		if err != nil || resp.RCode != uint16(dst.want) {
+			t.Fatalf("DNS reply for %v: got %v, want %v (err %v)", dst.address, resp.RCode, dst.want, err)
+		}
+		_, installed := h.kernel.elems["cg_d4_0000"][netip.AddrFrom4(dst.address)]
+		if installed != (dst.want == dnsmessage.RCodeSuccess) {
+			t.Fatalf("wrong kernel lease state for %v: installed=%t", dst.address, installed)
+		}
+		if !installed && h.saveCount.Load() != 0 {
+			t.Fatalf("blocked destination %v wrote lease intent", dst.address)
+		}
+	}
+}
+
 func TestRunDomainDNSQueryRefusesPreAndPostExchangeIdentityAndIntegrityFailures(t *testing.T) {
 	// Pre-exchange failures MUST abort before upstream contact.
 	t.Run("pre_receipt_mismatch", func(t *testing.T) {

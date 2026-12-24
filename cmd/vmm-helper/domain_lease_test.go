@@ -516,6 +516,31 @@ func TestDomainLeaseSetCapacityRefusedBeforeWAL(t *testing.T) {
 	}
 }
 
+func TestStaticEnforcementDigestRejectsRecordedSlotDomainElements(t *testing.T) {
+	slot, _ := testDomainSlotState(t)
+	top, err := networkConfig().NetworkTopology(slot.Index, nil)
+	nftRequire(t, err)
+	now := time.Unix(1000, 0)
+	clock := func() time.Time { return now }
+	raw := []byte(`{"nftables":[{"table":{"family":"inet","name":"cellglen_egress"}},{"set":{"family":"inet","name":"cg_d4_0000","table":"cellglen_egress","type":"ipv4_addr","flags":["timeout"],"size":32}},{"set":{"family":"inet","name":"cg_dp4_0000","table":"cellglen_egress","type":"ipv4_addr","flags":["timeout"],"size":32}}]}`)
+	for _, text := range []string{"10.200.0.7", "172.30.0.1", "10.20.30.40"} {
+		addr := netip.MustParseAddr(text)
+		slot.DomainLeases = &domainLeaseJournal{Committed: []domainLeaseEntry{
+			{SetName: "cg_d4_0000", Family: "ipv4", Domain: "api.example.com", Address: addr, Timeout: time.Second, ExpiresAt: now.Add(time.Second)},
+		}}
+		readSet := func(_ context.Context, _, name, family string) ([]egressdns.ObservedElement, error) {
+			if name != "cg_d4_0000" {
+				return nil, nil
+			}
+			return []egressdns.ObservedElement{{SetName: name, Family: family, Address: addr, Timeout: time.Second, Expiration: time.Second}}, nil
+		}
+		_, err := canonicalEgressTableNFT(raw, slot, slotIsolatedDomainSetReader(readSet, top.SlotIsolation()), clock)
+		if (err == nil) != (text == "10.20.30.40") {
+			t.Errorf("wrong attestation result for %s: %v", addr, err)
+		}
+	}
+}
+
 func TestStaticEnforcementDigestValidatesDynamicSetsAndSubsecondDeadlines(t *testing.T) {
 	slot, _ := testDomainSlotState(t)
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)

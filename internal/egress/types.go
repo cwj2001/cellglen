@@ -87,8 +87,7 @@ type IPv6 struct {
 }
 
 // Ceiling is the root-owned declaration plus the current fenced protection
-// inventory. Protected must include deployment control/storage networks and
-// host/slot addresses; Compile independently checks the concrete slot topology.
+// inventory. Compile independently checks the concrete slot topology.
 // Infrastructure is a separate ceiling, never a caller-selectable workload grant.
 type Ceiling struct {
 	Version          int            `json:"version"`
@@ -101,6 +100,10 @@ type Ceiling struct {
 	IPv6             IPv6           `json:"ipv6"`
 	Protected        []netip.Prefix `json:"protected,omitempty"`
 	Infrastructure   []Rule         `json:"infrastructure,omitempty"`
+
+	// Derived from the current topology, not part of the operator declaration
+	// or its digest. A protected exception cannot override slot isolation.
+	slotIsolation []netip.Prefix
 }
 
 // HasDomains reports whether the ceiling declares any domain rules.
@@ -210,6 +213,7 @@ type Topology struct {
 	HostAddresses         []netip.Addr
 	SlotNetworks          []netip.Prefix
 	ControlAddresses      []netip.Addr
+	ControlNetworks       []netip.Prefix
 	PublishedTCP          []uint16
 	PublishedTCPRanges    []PortRange
 	CredentialBrokerPorts []uint16

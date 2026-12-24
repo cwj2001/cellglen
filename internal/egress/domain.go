@@ -538,7 +538,7 @@ func resolveDomainSelection(c Ceiling, r Request) (domains []DomainRule, deny []
 
 // domainProtectedExceptions captures the subset of ceiling.ProtectedAllow whose
 // protocol/ports can actually be exercised by effectiveDomains (excluding port
-// 53, invalid destinations, and net caller numeric denyOut).
+// 53, invalid and slot destinations, and net caller numeric denyOut).
 func domainProtectedExceptions(c Ceiling, r Request, effectiveDomains []DomainRule) ([]Rule, error) {
 	if len(effectiveDomains) == 0 || len(c.ProtectedAllow) == 0 {
 		return nil, nil
@@ -563,7 +563,7 @@ func domainProtectedExceptions(c Ceiling, r Request, effectiveDomains []DomainRu
 	if err != nil {
 		return nil, err
 	}
-	ex, err = subtract(ex, prefixRules(table(invalidTable)))
+	ex, err = subtract(ex, prefixRules(workloadExclusions(c.slotIsolation)))
 	if err != nil {
 		return nil, err
 	}
@@ -642,7 +642,7 @@ func (c Captured) DomainGrantsForName(rawName string) (string, []DomainPortGrant
 type DomainDestinationPolicy struct {
 	captured       Captured
 	protected      []netip.Prefix
-	invalid        []netip.Prefix
+	excluded       []netip.Prefix
 	protectedAllow []Rule
 	netNumericDeny []Rule
 }
@@ -698,7 +698,7 @@ func NewDomainDestinationPolicy(ceiling Ceiling, captured Captured, extraProtect
 	return &DomainDestinationPolicy{
 		captured:       captured,
 		protected:      combinedProtected,
-		invalid:        table(invalidTable),
+		excluded:       workloadExclusions(c.slotIsolation),
 		protectedAllow: protAllow,
 		netNumericDeny: netDeny,
 	}, nil
@@ -715,7 +715,7 @@ func NewDomainDestinationPolicyForTopology(ceiling Ceiling, captured Captured, t
 	if captured.IPv6 != top.Guest6.IsValid() {
 		return nil, fmt.Errorf("IPv6 policy requires matching routed topology")
 	}
-	return NewDomainDestinationPolicy(ceiling, captured, ps)
+	return NewDomainDestinationPolicy(ceiling.WithSlotIsolation(top), captured, ps)
 }
 
 // ReconstructDomainDestinationPolicyForTopology builds an immutable destination
@@ -725,8 +725,8 @@ func NewDomainDestinationPolicyForTopology(ceiling Ceiling, captured Captured, t
 // must first prove exact slot/receipt/enforcement custody. It still enforces
 // ValidateCaptured, static ProtectedPrefixes, current extraProtected (operator
 // Protected prefixes), current topology protection (host/slot/control/gateway),
-// invalid/transition tables, caller denyOut, and only the slot's frozen
-// DomainProtectedAllow exceptions.
+// non-overridable slot isolation, invalid/transition tables, caller denyOut,
+// and only the slot's frozen DomainProtectedAllow exceptions.
 func ReconstructDomainDestinationPolicyForTopology(captured Captured, extraProtected []netip.Prefix, top Topology) (*DomainDestinationPolicy, error) {
 	if err := ValidateCaptured(captured); err != nil {
 		return nil, err
@@ -737,6 +737,10 @@ func ReconstructDomainDestinationPolicyForTopology(captured Captured, extraProte
 	}
 	if captured.IPv6 != top.Guest6.IsValid() {
 		return nil, fmt.Errorf("IPv6 policy requires matching routed topology")
+	}
+	isolation := top.SlotIsolation()
+	if overlapsDestinations(captured.Effective, isolation) || overlapsDestinations(captured.DNS, isolation) {
+		return nil, ErrIncompatible
 	}
 	extra, err := normalizePrefixes(extraProtected, maxProtectionPrefixes)
 	if err != nil {
@@ -772,7 +776,7 @@ func ReconstructDomainDestinationPolicyForTopology(captured Captured, extraProte
 	return &DomainDestinationPolicy{
 		captured:       captured,
 		protected:      combinedProtected,
-		invalid:        table(invalidTable),
+		excluded:       workloadExclusions(isolation),
 		protectedAllow: protAllow,
 		netNumericDeny: netDeny,
 	}, nil
@@ -799,8 +803,8 @@ func (p *DomainDestinationPolicy) GrantsForName(rawName string) (string, []Domai
 
 // AuthorizeAddress derives the exact endpoint rules permitted when rawName
 // resolves to addr. It refuses invalid, IPv4-mapped IPv6, disabled-IPv6,
-// caller-denied (denyOut minus allowOut), and unprotected private/metadata/
-// host/slot/control destinations.
+// slot, caller-denied (denyOut minus allowOut), and protected destinations
+// without a matching exception.
 func (p *DomainDestinationPolicy) AuthorizeAddress(rawName string, addr netip.Addr) ([]Rule, error) {
 	_, grants, ok := p.captured.DomainGrantsForName(rawName)
 	if !ok {
@@ -814,7 +818,7 @@ func (p *DomainDestinationPolicy) AuthorizeAddress(rawName string, addr netip.Ad
 	if addr.Is6() && !p.captured.IPv6 {
 		return nil, ErrNotPermitted
 	}
-	for _, bad := range p.invalid {
+	for _, bad := range p.excluded {
 		if bad.Contains(addr) {
 			return nil, ErrNotPermitted
 		}

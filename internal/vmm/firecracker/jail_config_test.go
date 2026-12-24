@@ -62,6 +62,51 @@ func TestJailControlInventory(t *testing.T) {
 	}
 }
 
+func TestBoundCeilingKeepsSlotIsolationWithCompactedControlInventory(t *testing.T) {
+	c := policyConfig()
+	c.ControlAddresses = nil
+	for i := range 256 {
+		c.ControlAddresses = append(c.ControlAddresses, netip.AddrFrom4([4]byte{192, 0, 2, byte(i)}))
+	}
+	// This adjacent control network can merge with the veth reservation for
+	// ceiling identity, but cannot become part of the slot exclusion.
+	c.ControlCIDRs = []netip.Prefix{netip.MustParsePrefix("10.201.0.0/16")}
+	c.Egress = egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Allowlist}
+	c.Egress.ProtectedAllow = []egress.Rule{{CIDR: netip.MustParsePrefix("10.0.0.0/8"), Protocol: egress.TCP, Ports: []egress.PortRange{{8080, 8080}}}}
+	hosts := []netip.Addr{netip.MustParseAddr("198.51.100.1")}
+	historical := c.Egress
+	historical.Protected = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.1/32")}
+	previous, _, err := egress.InspectCeiling(historical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, index := range []int{1, c.Slots} {
+		top, err := c.NetworkTopology(index, hosts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound := c.BoundCeiling(top)
+		captured, err := egress.Resolve(bound, egress.Request{Internet: new(true)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if captured.CeilingDigest != previous {
+			t.Fatal("same node ceiling changed identity")
+		}
+		for _, addr := range []string{"10.20.30.40", "10.201.0.1"} {
+			if !egress.EffectiveAllowsIP(captured.Effective, netip.MustParseAddr(addr), egress.TCP, 8080) {
+				t.Fatalf("slot exclusion broadened to cover %s", addr)
+			}
+		}
+		if egress.EffectiveAllowsIP(captured.Effective, netip.MustParseAddr("10.200.1.2"), egress.TCP, 8080) {
+			t.Fatal("slot protection was lost when compacting the ceiling identity")
+		}
+		if _, err := egress.Compile(c.Egress, captured, top); err != nil {
+			t.Fatalf("independent compiler disagreed with bound ceiling: %v", err)
+		}
+	}
+}
+
 func TestJailRejectsDerivedGrantExpansionBeforePublication(t *testing.T) {
 	c := policyConfig()
 	c.NetworkIPv6 = &RoutedIPv6{GuestPrefix: netip.MustParsePrefix("2001:db8:100::/48"), UplinkPrefix: netip.MustParsePrefix("2001:db8:200::/112")}

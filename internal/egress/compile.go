@@ -16,6 +16,30 @@ const (
 	maxProtectionPrefixes = MaxRules + maxTopologyHosts + MaxRules + MaxRules + 4
 )
 
+// SlotIsolation returns the slot networks and gateway addresses that workload
+// traffic may never reach, including through a protected exception.
+func (t Topology) SlotIsolation() []netip.Prefix {
+	ps := make([]netip.Prefix, 0, len(t.SlotNetworks)+2)
+	ps = append(ps, netip.PrefixFrom(t.Gateway4, 32))
+	if t.Gateway6.IsValid() {
+		ps = append(ps, netip.PrefixFrom(t.Gateway6, 128))
+	}
+	for _, p := range t.SlotNetworks {
+		if normalized, err := prefix(p); err == nil {
+			p = normalized
+		}
+		ps = append(ps, p)
+	}
+	return ps
+}
+
+// WithSlotIsolation binds a ceiling to the topology's non-overridable
+// workload exclusions without changing the declaring ceiling's identity.
+func (c Ceiling) WithSlotIsolation(t Topology) Ceiling {
+	c.slotIsolation = t.SlotIsolation()
+	return c
+}
+
 func topologyProtection(t Topology) ([]netip.Prefix, error) {
 	if !t.Guest4.IsValid() || !t.Guest4.Is4() || t.Guest4.IsUnspecified() || !t.Guest4.IsGlobalUnicast() {
 		return nil, fmt.Errorf("exact IPv4 guest required")
@@ -45,7 +69,7 @@ func topologyProtection(t Topology) ([]netip.Prefix, error) {
 	if len(t.HostAddresses) == 0 || len(t.SlotNetworks) == 0 {
 		return nil, fmt.Errorf("topology inventory unavailable")
 	}
-	if len(t.HostAddresses) > maxTopologyHosts || len(t.SlotNetworks) > MaxRules || len(t.ControlAddresses) > MaxRules || len(t.PublishedTCP) > MaxRules || len(t.PublishedTCPRanges) > MaxRules || len(t.CredentialBrokerPorts) > MaxCredentialBrokerPorts {
+	if len(t.HostAddresses) > maxTopologyHosts || len(t.SlotNetworks)+len(t.ControlNetworks) > MaxRules || len(t.ControlAddresses) > MaxRules || len(t.PublishedTCP) > MaxRules || len(t.PublishedTCPRanges) > MaxRules || len(t.CredentialBrokerPorts) > MaxCredentialBrokerPorts {
 		return nil, ErrExpansion
 	}
 	if t.Generation == 0 || t.Generation > 65535 || t.LogGroup == 0 || t.DenyEventsPerSecond == 0 || t.DenyEventsPerSecond > 10000 {
@@ -82,6 +106,16 @@ func topologyProtection(t Topology) ([]netip.Prefix, error) {
 	if !contains4 || !contains6 {
 		return nil, fmt.Errorf("guest missing from slot inventory")
 	}
+	for _, p := range t.ControlNetworks {
+		p, err := prefix(p)
+		if err != nil {
+			return nil, err
+		}
+		if p.Bits() == 0 {
+			return nil, fmt.Errorf("catch-all control network")
+		}
+		ps = append(ps, p)
+	}
 	for _, p := range t.PublishedTCP {
 		if p == 0 {
 			return nil, fmt.Errorf("invalid published guest port")
@@ -103,7 +137,7 @@ func ValidateTopologyCeiling(ceiling Ceiling, t Topology) error {
 		return err
 	}
 	ceiling.Protected = append(slices.Clip(ceiling.Protected), ps...)
-	c, err := normalizeCeiling(ceiling, false)
+	c, err := normalizeCeiling(ceiling.WithSlotIsolation(t), false)
 	if err != nil {
 		return err
 	}
@@ -126,7 +160,7 @@ func Compile(ceiling Ceiling, captured Captured, t Topology) (RulesetPlan, error
 	// CheckRestore normalizes the combined inventory. Adding protection may
 	// invalidate a capture, never silently narrow it.
 	ceiling.Protected = append(slices.Clip(ceiling.Protected), ps...)
-	if err = CheckRestore(ceiling, captured); err != nil {
+	if err = CheckRestore(ceiling.WithSlotIsolation(t), captured); err != nil {
 		return RulesetPlan{}, err
 	}
 	return renderProjection(captured, t)
@@ -146,6 +180,10 @@ func Reconstruct(captured Captured, t Topology) (RulesetPlan, error) {
 	}
 	if err := ValidateCaptured(captured); err != nil {
 		return RulesetPlan{}, err
+	}
+	isolation := t.SlotIsolation()
+	if overlapsDestinations(captured.Effective, isolation) || overlapsDestinations(captured.DNS, isolation) {
+		return RulesetPlan{}, ErrIncompatible
 	}
 	return renderProjection(captured, t)
 }

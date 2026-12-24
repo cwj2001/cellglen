@@ -127,6 +127,7 @@ Choose **either** E2B selectors (`allow_internet_access` / `network`) **or** nat
 - Domain grants block direct external port `53` and force guest DNS through the worker's per-slot proxy at `172.30.0.1:53`.
 - Before replying to an allowed direct domain, the worker checks upstream answers against protected prefixes (cloud metadata, private/special-use networks, host and `controlAddresses` — list all controller/worker/gateway IPs) and installs millisecond-timed kernel nftables grants. Expired grants stop admitting new connections.
 - **Private DNS resolvers**: if `dnsServers` points to an RFC1918 or other protected IP range, explicitly allow that resolver on both TCP and UDP port `53` in `egress.protectedAllow` and validate the candidate policy with `--dry-run` before applying ([helper config reference](../reference/configuration.md#firecracker-vmm-jail-etccellglenvmm-helperjson) for `protectedAllow` and opt-in IPv6).
+- **Sandbox isolation**: `protectedAllow` can permit a private service such as `10.20.30.40:8080`, but never opens same-host sandbox slot networks or the tap gateway to workload traffic. This applies to both numeric destinations and domain answers, even with a broad `10.0.0.0/8` exception.
 
 ## Host forwarding prerequisite
 

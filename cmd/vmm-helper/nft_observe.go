@@ -128,13 +128,17 @@ type namespaceProjection struct {
 }
 
 func (h *authority) readNamespaceProjection(s state, p *namespaceProjection) error {
+	readSet, err := h.domainSetReader(s)
+	if err != nil {
+		return err
+	}
 	conn, err := newNFTReader()
 	if err != nil {
 		return err
 	}
 	defer conn.CloseLasting()
 	h.digestDumps.Add(1)
-	p.digest, p.gen, err = observeNamespaceRulesetNetlink(conn, s, egressdns.ReadSetElementsNetlink, time.Now)
+	p.digest, p.gen, err = observeNamespaceRulesetNetlink(conn, s, readSet, time.Now)
 	return err
 }
 
