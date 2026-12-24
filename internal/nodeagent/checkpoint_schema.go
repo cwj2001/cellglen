@@ -84,7 +84,7 @@ func validateAgentSchema(reader agentSchemaReader, version int) error {
 		return errors.New("agent authority schema unavailable")
 	}
 	defer rows.Close()
-	seen := make(map[string]bool, len(baseAgentSchema)+len(checkpointAgentSchema))
+	seen := make(map[string]bool, len(baseAgentSchema)+len(checkpointAgentSchema)+len(stepAgentSchema))
 	for rows.Next() {
 		var name string
 		var statement sql.NullString
@@ -94,6 +94,9 @@ func validateAgentSchema(reader agentSchemaReader, version int) error {
 		expected, ok := baseAgentSchema[name]
 		if !ok {
 			expected, ok = checkpointAgentSchema[name]
+		}
+		if !ok {
+			expected, ok = stepAgentSchema[name]
 		}
 		if !ok {
 			if readIndex, optional := agentReadIndexes[name]; optional && normalizedSchema(statement.String) == normalizedSchema(readIndex) {
@@ -108,9 +111,21 @@ func validateAgentSchema(reader agentSchemaReader, version int) error {
 	if rows.Err() != nil {
 		return errors.New("agent authority schema unavailable")
 	}
-	expected := len(baseAgentSchema) + len(checkpointAgentSchema)
-	if len(seen) != expected {
-		return errors.New("agent authority schema incomplete")
+	for _, required := range []map[string]string{baseAgentSchema, checkpointAgentSchema} {
+		for name := range required {
+			if !seen[name] {
+				return errors.New("agent authority schema incomplete")
+			}
+		}
+	}
+	stepTables := 0
+	for name := range stepAgentSchema {
+		if seen[name] {
+			stepTables++
+		}
+	}
+	if stepTables != 0 && stepTables != len(stepAgentSchema) {
+		return errors.New("step catalog schema incomplete")
 	}
 	if err := rows.Close(); err != nil {
 		return errors.New("agent authority schema unavailable")
@@ -149,8 +164,8 @@ func validateSuspensionJournalAuthority(reader agentSchemaReader) error {
 	return rows.Err()
 }
 
-// Fresh journals create the complete current schema in one transaction. Existing
-// journals are validated, never repaired or migrated.
+// Fresh journals create the base authority in one transaction. Existing
+// journals must match the format before optional additions are installed.
 func initializeCheckpointJournal(db *sql.DB) error {
 	var version int
 	if db.QueryRow("PRAGMA user_version").Scan(&version) != nil {

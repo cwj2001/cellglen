@@ -1,0 +1,471 @@
+package nodeagent
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
+)
+
+// Catalog rows confer name visibility, not native ownership. An authority row
+// remains until native deletion is proved, including after catalog retirement.
+var stepAgentSchema = map[string]string{
+	"step_catalogs": `CREATE TABLE step_catalogs(
+		sandbox_id TEXT PRIMARY KEY NOT NULL REFERENCES bindings(id),
+		sequence INTEGER NOT NULL CHECK(sequence>0),
+		generation INTEGER NOT NULL CHECK(generation>=0),
+		active_sequence INTEGER NOT NULL CHECK(active_sequence BETWEEN 1 AND sequence),
+		pending_sequence INTEGER CHECK(pending_sequence BETWEEN 1 AND sequence))`,
+	"step_checkpoints": `CREATE TABLE step_checkpoints(
+		sandbox_id TEXT NOT NULL REFERENCES step_catalogs(sandbox_id) ON DELETE CASCADE,
+		sequence INTEGER NOT NULL CHECK(sequence>0), name TEXT NOT NULL,
+		snapshot_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
+		size_bytes INTEGER NOT NULL CHECK(size_bytes>=0), egress BLOB NOT NULL,
+		volumes_attached INTEGER NOT NULL CHECK(volumes_attached IN (0,1)),
+		PRIMARY KEY(sandbox_id,sequence), UNIQUE(sandbox_id,name))`,
+}
+
+const stepCatalogFormatKey = "step-catalog-format"
+
+var errInvalidStepCatalog = errors.New("invalid journal step catalog authority")
+
+func initializeStepJournal(db *sql.DB) error {
+	var installed bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='step_catalogs')`).Scan(&installed); err != nil {
+		return err
+	}
+	var format string
+	err := db.QueryRow("SELECT value FROM authority WHERE key=?", stepCatalogFormatKey).Scan(&format)
+	if installed {
+		if err != nil || format != "1" {
+			return errInvalidStepCatalog
+		}
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return errInvalidStepCatalog
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, name := range []string{"step_catalogs", "step_checkpoints"} {
+		if _, err := tx.Exec(stepAgentSchema[name]); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec("INSERT INTO authority VALUES(?, '1')", stepCatalogFormatKey); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func stepOwnershipKey(sid, snapshotID string) string { return "step:" + sid + ":" + snapshotID }
+
+func insertStepCheckpoint(tx *sql.Tx, step StepCheckpoint) error {
+	meta := step.Artifact.Meta
+	_, err := tx.Exec(`INSERT INTO step_checkpoints
+		(sandbox_id,sequence,name,snapshot_id,created_at,size_bytes,egress,volumes_attached) VALUES(?,?,?,?,?,?,?,?)`,
+		step.SandboxID, step.Sequence, step.Name, meta["snapshotID"], step.CreatedAt.UTC().Format(time.RFC3339Nano),
+		step.Artifact.SizeBytes, []byte(meta["egress"]), meta["volumesAttached"] == "true")
+	return err
+}
+
+func expectStepRow(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errInvalidStepCatalog
+	}
+	return nil
+}
+
+func (b agentRewindBackend) commitStep(ctx context.Context, step, removed StepCheckpoint) error {
+	tx, err := b.journal.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	sid := step.SandboxID
+	if step.Sequence == 1 {
+		err = expectStepRow(tx.Exec(`INSERT INTO step_catalogs(sandbox_id,sequence,generation,active_sequence)
+			SELECT id,1,0,1 FROM bindings WHERE id=? AND kind='instance' AND phase='ready'`, sid))
+	} else {
+		err = expectStepRow(tx.Exec(`UPDATE step_catalogs SET sequence=?,active_sequence=?
+			WHERE sandbox_id=? AND sequence=? AND pending_sequence IS NULL
+			AND EXISTS(SELECT 1 FROM bindings WHERE id=? AND kind='instance' AND phase='ready')`,
+			step.Sequence, step.Sequence, sid, step.Sequence-1, sid))
+	}
+	if err != nil {
+		return err
+	}
+	if removed.Sequence != 0 {
+		if err := expectStepRow(tx.Exec(`DELETE FROM step_checkpoints WHERE sandbox_id=? AND sequence=? AND snapshot_id=?`,
+			sid, removed.Sequence, removed.Artifact.Meta["snapshotID"])); err != nil {
+			return err
+		}
+	}
+	if err := expectStepRow(tx.Exec("UPDATE authority SET value=? WHERE key=? AND value=''",
+		step.Artifact.Meta["engineRef"], stepOwnershipKey(sid, step.Artifact.Meta["snapshotID"]))); err != nil {
+		return err
+	}
+	if err := insertStepCheckpoint(tx, step); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Both rewind transitions atomically update the non-serving binding phase and
+// its target. Only the verified native completion advances the catalog.
+func (b agentRewindBackend) recordRewind(ctx context.Context, step StepCheckpoint, generation uint64, complete bool) error {
+	tx, err := b.journal.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	sid := step.SandboxID
+	phase, next := "ready", "rewind-pending"
+	if complete {
+		phase, next = next, phase
+		err = expectStepRow(tx.Exec(`UPDATE step_catalogs SET generation=?,active_sequence=?,pending_sequence=NULL
+			WHERE sandbox_id=? AND generation=? AND pending_sequence=?`, generation+1, step.Sequence, sid, generation, step.Sequence))
+	} else {
+		var pending sql.NullInt64
+		if err = tx.QueryRow("SELECT pending_sequence FROM step_catalogs WHERE sandbox_id=?", sid).Scan(&pending); err != nil {
+			return err
+		}
+		if pending.Valid {
+			if pending.Int64 != int64(step.Sequence) {
+				return ErrRewindInProgress
+			}
+			phase = "rewind-pending"
+		}
+		err = expectStepRow(tx.Exec(`UPDATE step_catalogs SET pending_sequence=? WHERE sandbox_id=? AND generation=?`,
+			step.Sequence, sid, generation))
+	}
+	if err != nil {
+		return err
+	}
+	if err := expectStepRow(tx.Exec("UPDATE bindings SET phase=? WHERE id=? AND kind='instance' AND phase=?", next, sid, phase)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (b agentRewindBackend) forgetSteps(ctx context.Context, sid string) error {
+	tx, err := b.journal.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var pending bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM bindings WHERE id=? AND phase='rewind-pending')`, sid).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		return ErrRewindInProgress
+	}
+	if _, err := tx.Exec("DELETE FROM step_catalogs WHERE sandbox_id=?", sid); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM authority WHERE key=?", "rewind:"+sid); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type ownedStep struct{ sandboxID, snapshotID, ref string }
+
+func (a *Agent) parseOwnedStep(key, ref string) (ownedStep, error) {
+	sid, snapshotID, ok := strings.Cut(strings.TrimPrefix(key, "step:"), ":")
+	if !ok || !a.acceptsID(sid, false) || !a.acceptsID(snapshotID, true) || ref != "" && ref != stepEngineRef(snapshotID) {
+		return ownedStep{}, errInvalidStepCatalog
+	}
+	return ownedStep{sid, snapshotID, ref}, nil
+}
+
+func stepEngineRef(snapshotID string) string { return "platform-" + snapshotID + ":capture" }
+
+func (b agentRewindBackend) reapSandboxSteps(ctx context.Context, sid string) error {
+	rows, err := b.journal.reader().QueryContext(ctx, "SELECT key,value FROM authority WHERE key GLOB ? ORDER BY key", "step:"+sid+":*")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var steps []ownedStep
+	for rows.Next() {
+		var key, ref string
+		if err := rows.Scan(&key, &ref); err != nil {
+			return err
+		}
+		step, err := b.parseOwnedStep(key, ref)
+		if err != nil {
+			return err
+		}
+		steps = append(steps, step)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	var failures []error
+	for _, step := range steps {
+		if err := b.removeStep(ctx, sid, step.snapshotID); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// The v0.7 journal saved only the pending target, not the other step names.
+// Recover that one reachable step and never infer names from ownership keys.
+type rewindTarget struct {
+	Step       StepCheckpoint
+	Generation uint64
+}
+
+func (a *Agent) migrateRewindTarget(ctx context.Context, sid, raw string, owned map[string]ownedStep) error {
+	i, phase, err := a.stepCatalogInstance(ctx, sid)
+	if err != nil {
+		return err
+	}
+	if phase == "removing" || phase == "cancelling" || bindingTerminal(phase) {
+		_, err := a.journal.db.ExecContext(ctx, "DELETE FROM authority WHERE key=?", "rewind:"+sid)
+		return err
+	}
+	var target rewindTarget
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if phase != "rewind-pending" || decoder.Decode(&target) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+		return errInvalidStepCatalog
+	}
+	step := target.Step
+	meta := step.Artifact.Meta
+	snapshotID := meta["snapshotID"]
+	owner := owned[snapshotID]
+	if step.SandboxID != sid || !ValidRewindStepName(step.Name) || step.Sequence == 0 || step.CreatedAt.IsZero() ||
+		step.Artifact.SizeBytes < 0 || step.Artifact.Digest != "" || step.Artifact.Ref != "step-"+snapshotID ||
+		owner.sandboxID != sid || owner.ref != stepEngineRef(snapshotID) || meta["engineRef"] != owner.ref {
+		return errInvalidStepCatalog
+	}
+	for key, value := range meta {
+		switch key {
+		case "snapshotID", "engineRef", "egress":
+		case "volumesAttached":
+			if value != "true" {
+				return errInvalidStepCatalog
+			}
+		default:
+			return errInvalidStepCatalog
+		}
+	}
+	if rawPolicy, recorded := meta["egress"]; recorded {
+		if _, err := egress.DecodeCaptured([]byte(rawPolicy)); err != nil {
+			return errInvalidStepCatalog
+		}
+	} else {
+		// The old retry used the unchanged binding's policy for this case.
+		if egress.ValidateCaptured(i.Egress) != nil {
+			return errInvalidStepCatalog
+		}
+		policy, err := json.Marshal(i.Egress)
+		if err != nil {
+			return err
+		}
+		meta["egress"] = string(policy)
+	}
+	tx, err := a.journal.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`INSERT INTO step_catalogs(sandbox_id,sequence,generation,active_sequence,pending_sequence) VALUES(?,?,?,?,?)`,
+		sid, step.Sequence, target.Generation, step.Sequence, step.Sequence); err != nil {
+		return err
+	}
+	if err := insertStepCheckpoint(tx, step); err != nil {
+		return err
+	}
+	if err := expectStepRow(tx.Exec("DELETE FROM authority WHERE key=?", "rewind:"+sid)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (a *Agent) stepCatalogInstance(ctx context.Context, sid string) (core.Instance, string, error) {
+	i, phase, err := a.journal.instanceContext(ctx, sid)
+	if err != nil || !a.acceptsID(sid, false) || i.ID != sid || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) {
+		return core.Instance{}, "", errInvalidStepCatalog
+	}
+	return i, phase, nil
+}
+
+func (a *Agent) recoverSteps(ctx context.Context) error {
+	rows, err := a.journal.reader().QueryContext(ctx, "SELECT key,value FROM authority WHERE key GLOB 'step:*' OR key GLOB 'rewind:*' ORDER BY key")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	owned := make(map[string]ownedStep)
+	legacy := make(map[string]string)
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return err
+		}
+		if sid, ok := strings.CutPrefix(key, "rewind:"); ok {
+			legacy[sid] = value
+			continue
+		}
+		step, err := a.parseOwnedStep(key, value)
+		if err != nil || owned[step.snapshotID].sandboxID != "" {
+			return errInvalidStepCatalog
+		}
+		owned[step.snapshotID] = step
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for sid, raw := range legacy {
+		if err := a.migrateRewindTarget(ctx, sid, raw, owned); err != nil {
+			return err
+		}
+	}
+	catalogs, retained, err := a.readStepCatalogs(ctx, owned)
+	if err != nil {
+		return err
+	}
+	if inventory, ok := a.engine.(interface {
+		SnapshotRefs(context.Context) ([]string, error)
+	}); ok && len(catalogs) != 0 {
+		refs, err := inventory.SnapshotRefs(ctx)
+		if err != nil {
+			return errors.New("native step snapshot inventory unavailable")
+		}
+		found := make(map[string]bool, len(refs))
+		for _, ref := range refs {
+			found[ref] = true
+		}
+		for _, catalog := range catalogs {
+			for _, step := range catalog.steps {
+				if !found[step.Artifact.Meta["engineRef"]] {
+					return errors.New("committed native step snapshot unavailable")
+				}
+			}
+		}
+	}
+	b := agentRewindBackend{a}
+	for id, step := range owned {
+		if retained[id] {
+			continue
+		}
+		if _, _, err := a.stepCatalogInstance(ctx, step.sandboxID); err != nil {
+			return err
+		}
+		// This was an interrupted capture/cleanup, not an acknowledged name.
+		// A failure leaves its authority for the next restart or source purge.
+		cleanup, cancel := context.WithTimeout(ctx, a.rewind.cfg.DeleteTimeout)
+		err := b.removeStep(cleanup, step.sandboxID, id)
+		cancel()
+		if err != nil && (step.ref == "" || errors.Is(err, errInvalidStepCatalog) || ctx.Err() != nil) {
+			return err // Preserve the incomplete native capture startup fence.
+		}
+	}
+	a.rewind.sandboxes = catalogs
+	return nil
+}
+
+func (a *Agent) readStepCatalogs(ctx context.Context, owned map[string]ownedStep) (map[string]*rewindSandbox, map[string]bool, error) {
+	rows, err := a.journal.db.QueryContext(ctx, `SELECT c.sandbox_id,c.sequence,c.generation,c.active_sequence,c.pending_sequence,
+		s.sequence,s.name,s.snapshot_id,s.created_at,s.size_bytes,s.egress,s.volumes_attached,
+		EXISTS(SELECT 1 FROM bindings AS b WHERE b.id=s.snapshot_id AND b.phase NOT IN ('removed','cancelled'))
+		FROM step_catalogs AS c LEFT JOIN step_checkpoints AS s USING(sandbox_id) ORDER BY c.sandbox_id,s.sequence`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	catalogs := make(map[string]*rewindSandbox)
+	retained := make(map[string]bool)
+	var current *rewindSandbox
+	var active uint64
+	var pending sql.NullInt64
+	var pendingFound bool
+	complete := func() bool {
+		return current == nil || current.active != "" && (!pending.Valid || pendingFound) && current.steps[len(current.steps)-1].Sequence == current.sequence
+	}
+	for rows.Next() {
+		var sid, snapshotID, created, policy string
+		var volumes, conflictingBinding bool
+		var sequence, generation, activeSequence uint64
+		var pendingSequence sql.NullInt64
+		var step StepCheckpoint
+		if err := rows.Scan(&sid, &sequence, &generation, &activeSequence, &pendingSequence, &step.Sequence, &step.Name,
+			&snapshotID, &created, &step.Artifact.SizeBytes, &policy, &volumes, &conflictingBinding); err != nil {
+			return nil, nil, errInvalidStepCatalog
+		}
+		if current == nil || current.identity.SandboxID != sid {
+			if !complete() {
+				return nil, nil, errInvalidStepCatalog
+			}
+			i, phase, err := a.stepCatalogInstance(ctx, sid)
+			if err != nil || bindingTerminal(phase) || phase == "queued" || phase == "starting" {
+				return nil, nil, errInvalidStepCatalog
+			}
+			current = &rewindSandbox{identity: rewindIdentity(i), sequence: sequence, generation: generation}
+			active, pending, pendingFound = activeSequence, pendingSequence, false
+			if phase != "removing" && phase != "cancelling" {
+				if (phase == "rewind-pending") != pending.Valid {
+					return nil, nil, errInvalidStepCatalog
+				}
+				catalogs[sid] = current
+			}
+		}
+		owner := owned[snapshotID]
+		at, err := time.Parse(time.RFC3339Nano, created)
+		if err != nil || at.IsZero() || !ValidRewindStepName(step.Name) || step.Sequence == 0 || step.Sequence > sequence ||
+			step.Artifact.SizeBytes < 0 || conflictingBinding || owner.sandboxID != sid || owner.ref != stepEngineRef(snapshotID) ||
+			len(current.steps) >= a.rewind.cfg.MaxStepsPerSandbox {
+			return nil, nil, errInvalidStepCatalog
+		}
+		if _, err := egress.DecodeCaptured([]byte(policy)); err != nil {
+			return nil, nil, errInvalidStepCatalog
+		}
+		step.SandboxID, step.CreatedAt = sid, at
+		step.Artifact.Ref = "step-" + snapshotID
+		step.Artifact.Meta = map[string]string{"snapshotID": snapshotID, "engineRef": owner.ref, "egress": policy}
+		if volumes {
+			step.Artifact.Meta["volumesAttached"] = "true"
+		}
+		if step.Sequence == active {
+			current.active = step.Name
+		}
+		pendingFound = pendingFound || pending.Valid && int64(step.Sequence) == pending.Int64
+		current.steps = append(current.steps, step)
+		retained[snapshotID] = true
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, nil, err
+	}
+	if !complete() {
+		return nil, nil, errInvalidStepCatalog
+	}
+	var missing bool
+	if err := a.journal.db.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM bindings b LEFT JOIN step_catalogs c ON c.sandbox_id=b.id
+			WHERE b.phase='rewind-pending' AND (b.kind!='instance' OR c.pending_sequence IS NULL)) OR
+		EXISTS(SELECT 1 FROM step_checkpoints s LEFT JOIN step_catalogs c USING(sandbox_id) WHERE c.sandbox_id IS NULL)`).Scan(&missing); err != nil || missing {
+		return nil, nil, errInvalidStepCatalog
+	}
+	return catalogs, retained, nil
+}
