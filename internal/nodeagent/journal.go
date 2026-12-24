@@ -373,6 +373,10 @@ func openJournal(c Config, pool string) (*journal, error) {
 			identity = stored // Do not rewrite a host-pool node's pin.
 		}
 	}
+	// Install the paired step catalog tables only after custody is validated.
+	if initializeStepJournal(db) != nil {
+		return abort()
+	}
 	// Validate full owner and declaration custody before adding read indexes.
 	// Optional read indexes do not change journal execution authority.
 	for _, index := range []string{diagnosticOperationsIndex, catalogBindingsIndex, diagnosticUnsettledOperationsIndex, diagnosticUnsettledBindingsIndex, createResultIntentCreateSubjectIndex, createResultIntentIDSubjectIndex, createResultInvalidIntentIndex} {

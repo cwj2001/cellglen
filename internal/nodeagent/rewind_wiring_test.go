@@ -207,7 +207,10 @@ func TestRewindRetryAfterReplacementFailure(t *testing.T) {
 	i, err := h.agent.Create(ctx, h.request())
 	mustOK(t, err)
 	id := rewindIdentity(i)
-	_, err = h.agent.rewind.CaptureStep(ctx, CaptureStepRequest{Identity: id, Step: "retry"})
+	for _, name := range []string{"earlier", "retry", "later"} {
+		rewindTestCapture(t, h.agent.rewind, id, name)
+	}
+	_, err = h.agent.rewind.Rewind(ctx, RewindRequest{Identity: id, Step: "earlier"})
 	mustOK(t, err)
 	// The engine rejects mismatched storage only at Provision, after Remove.
 	h.engine.storage.CredentialsFile = "unavailable"
@@ -227,11 +230,11 @@ func TestRewindRetryAfterReplacementFailure(t *testing.T) {
 	if err == nil || pending.State != "rewind-pending" {
 		t.Fatalf("lost rewind transition: %q, %v", pending.State, err)
 	}
-	resp, err := h.client.http.Post(h.server.URL+"/v1/sandboxes/"+i.ID+"/rewind", "application/json", strings.NewReader(`{"step":"retry"}`))
-	mustOK(t, err)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("retry status: %d", resp.StatusCode)
+	stepCatalogHTTP(t, h, i.ID, "rewind", `{"step":"later"}`, http.StatusConflict, nil)
+	stepCatalogHTTP(t, h, i.ID, "rewind", `{"step":"retry"}`, http.StatusOK, nil)
+	list := stepCatalogList(t, h, i.ID)
+	if list.Generation != 2 || len(list.Steps) != 3 || !list.Steps[1].Active {
+		t.Fatalf("retry lost history or advanced generation twice: %+v", list)
 	}
 	current, err := h.client.Instance(ctx, i.ID)
 	mustOK(t, err)
@@ -246,19 +249,27 @@ func TestRewindCaptureIntentSurvivesCrash(t *testing.T) {
 	ctx := t.Context()
 	i, err := h.agent.Create(ctx, h.request())
 	mustOK(t, err)
-	snapID, err := h.agent.newID(true)
-	mustOK(t, err)
-	// Native publication made it to disk, but not the capture acknowledgement.
-	_, err = h.agent.journal.db.Exec("INSERT INTO authority VALUES(?, '')", "step:"+i.ID+":"+snapID)
-	mustOK(t, err)
-	_, err = h.engine.Capture(ctx, i, snapID)
-	mustOK(t, err)
+	kept := rewindTestCapture(t, h.agent.rewind, rewindIdentity(i), "kept")
+	for _, acknowledged := range []bool{false, true} {
+		snapID, err := h.agent.newID(true)
+		mustOK(t, err)
+		ref := ""
+		if acknowledged {
+			ref = stepEngineRef(snapID)
+		}
+		// The native snapshot exists, but no name commit identifies it.
+		_, err = h.agent.journal.db.Exec("INSERT INTO authority VALUES(?,?)", stepOwnershipKey(i.ID, snapID), ref)
+		mustOK(t, err)
+		_, err = h.engine.Capture(ctx, i, snapID)
+		mustOK(t, err)
+	}
 	h.stop()
 	h.start()
 	refs, err := h.engine.SnapshotRefs(ctx)
 	mustOK(t, err)
-	if len(refs) != 0 {
-		t.Fatalf("uncommitted native step survived recovery: %v", refs)
+	list := stepCatalogList(t, h, i.ID)
+	if !slices.Equal(refs, []string{kept.Artifact.Meta["engineRef"]}) || len(list.Steps) != 1 || list.Steps[0].Name != kept.Name {
+		t.Fatalf("recovery confused owned and named native steps: %v %+v", refs, list)
 	}
 	mustOK(t, h.agent.Remove(ctx, i.ID))
 }
@@ -358,27 +369,48 @@ func TestAgentRewindRejectsChangedNetworkBeforeReplacement(t *testing.T) {
 }
 
 func TestAgentRewindOnlyFallsBackForMissingEgressMetadata(t *testing.T) {
-	ctx := t.Context()
-	h, _ := autoPauseHarness(t, 12000, 12003)
-	e := &nativeStepEngine{stateEngine: h.engine}
-	s := startRemoteSuspensionHarness(t, h, e, true)
-	i, err := s.Create(ctx, h.request())
-	mustOK(t, err)
-	id := rewindIdentity(i)
-	step := rewindTestCapture(t, h.agent.rewind, id, "old")
-	backend := agentRewindBackend{h.agent}
-	// A malformed recorded policy must never select the legacy fallback.
-	step.Artifact.Meta["egress"] = `{}`
-	if _, err = backend.RestoreInPlace(ctx, id, step.Artifact); !errors.Is(err, ErrRewindIdentityMismatch) || e.restored != "" {
-		t.Fatalf("invalid recorded policy: restored=%q err=%v", e.restored, err)
+	for _, malformed := range []bool{false, true} {
+		name := "absent"
+		if malformed {
+			name = "malformed"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := protocolHarness(t)
+			ctx := t.Context()
+			i, err := h.agent.Create(ctx, h.request())
+			mustOK(t, err)
+			legacy := rewindTestCapture(t, h.agent.rewind, rewindIdentity(i), "old")
+			rewindTestCapture(t, h.agent.rewind, rewindIdentity(i), "unrecoverable-name")
+			if malformed {
+				legacy.Artifact.Meta["egress"] = `{}`
+			} else {
+				delete(legacy.Artifact.Meta, "egress")
+			}
+			raw, err := json.Marshal(rewindTarget{Step: legacy, Generation: 3})
+			mustOK(t, err)
+			_, err = h.agent.journal.db.Exec(`INSERT INTO authority VALUES(?,?);
+				UPDATE bindings SET phase='rewind-pending' WHERE id=?;
+				DROP TABLE step_checkpoints; DROP TABLE step_catalogs; DELETE FROM authority WHERE key=?`,
+				"rewind:"+i.ID, raw, i.ID, stepCatalogFormatKey)
+			mustOK(t, err)
+			h.stop()
+			if malformed {
+				a, err := New(h.cfg, h.engine, h.resources)
+				if err == nil {
+					a.Close()
+					t.Fatal("corrupt legacy egress silently used current policy")
+				}
+				return
+			}
+			h.start()
+			stepCatalogHTTP(t, h, i.ID, "rewind", `{"step":"old"}`, http.StatusOK, nil)
+			list := stepCatalogList(t, h, i.ID)
+			if list.Generation != 4 || len(list.Steps) != 1 || list.Steps[0].ArtifactRef != legacy.Artifact.Ref {
+				t.Fatalf("legacy pending target was not migrated: %+v", list)
+			}
+			mustOK(t, h.agent.Remove(ctx, i.ID))
+		})
 	}
-	delete(step.Artifact.Meta, "egress")
-	_, err = backend.RestoreInPlace(ctx, id, step.Artifact)
-	mustOK(t, err)
-	if e.restored != e.captured {
-		t.Fatal("legacy step without recorded egress was not restored")
-	}
-	mustOK(t, s.Remove(ctx, i.ID))
 }
 
 func TestRewindStepConflicts(t *testing.T) {
@@ -446,6 +478,10 @@ func TestAgentStepRewindWritableVolumes(t *testing.T) {
 	rejectFork(step.Name)
 	attach()
 	rejectFork(step.Name) // Detach cannot remove pages saved in the step.
+	h.stop()
+	s = startRemoteSuspensionHarness(t, h, e, true)
+	a = h.agent
+	rejectFork(step.Name) // Neither can an agent restart.
 	attach(ro, rw)
 	rewind := RewindRequest{Identity: id, Step: step.Name}
 	if _, err := a.rewind.Rewind(ctx, rewind); !errors.Is(err, ErrRewindVolumesAttached) || e.restored != "" {

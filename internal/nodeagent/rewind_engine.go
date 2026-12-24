@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
 	"sync"
@@ -71,6 +72,14 @@ type RewindBackend interface {
 	VerifySandboxState(ctx context.Context, id SandboxIdentity) error
 }
 
+// The Agent's durable backend commits a verified restore before returning.
+// Catalog commits run under the same writer reservation as native operations.
+type durableStepBackend interface {
+	commitStep(context.Context, StepCheckpoint, StepCheckpoint) error
+	forgetSteps(context.Context, string) error
+	reapSandboxSteps(context.Context, string) error
+}
+
 type RewindConfig struct {
 	MaxStepsPerSandbox int              // Defaults to 8.
 	Clock              func() time.Time // Defaults to time.Now.
@@ -118,11 +127,11 @@ type rewindSandbox struct {
 	generation uint64
 }
 
-// RewindManager keeps committed steps in memory. The first capture pins all
-// identity fields except the lease, which is refreshed from each successful
-// request. A restore must preserve even the supplied lease exactly.
+// RewindManager serves a consistent in-memory view of committed steps. The
+// first capture pins the identity except for the lease, refreshed on success.
 type RewindManager struct {
 	backend RewindBackend
+	durable durableStepBackend
 	cfg     RewindConfig
 
 	mu        sync.Mutex
@@ -143,8 +152,10 @@ func NewRewindManager(backend RewindBackend, cfg RewindConfig) (*RewindManager, 
 	if cfg.DeleteTimeout <= 0 {
 		cfg.DeleteTimeout = 30 * time.Second
 	}
+	durable, _ := backend.(durableStepBackend)
 	return &RewindManager{
 		backend:   backend,
+		durable:   durable,
 		cfg:       cfg,
 		sandboxes: make(map[string]*rewindSandbox),
 		busy:      make(map[string]bool),
@@ -191,6 +202,9 @@ func (m *RewindManager) CaptureStep(ctx context.Context, req CaptureStepRequest)
 	} else if !s.identity.rewindSameSandbox(req.Identity) {
 		return StepCheckpoint{}, ErrRewindIdentityMismatch
 	}
+	if m.durable != nil && s.sequence == math.MaxInt64 {
+		return StepCheckpoint{}, ErrRewindBackendUnavailable
+	}
 	drop := s.rewindIndex(req.Step)
 	if drop >= 0 && !req.Overwrite {
 		return StepCheckpoint{}, ErrStepExists
@@ -216,9 +230,16 @@ func (m *RewindManager) CaptureStep(ctx context.Context, req CaptureStepRequest)
 		Artifact: artifact.rewindClone(), Sequence: s.sequence + 1,
 	}
 	var removed StepCheckpoint
-	m.mu.Lock()
 	if drop >= 0 {
 		removed = s.steps[drop]
+	}
+	if m.durable != nil {
+		if err := m.durable.commitStep(ctx, checkpoint, removed); err != nil {
+			return StepCheckpoint{}, errors.Join(err, m.rewindDelete(ctx, checkpoint))
+		}
+	}
+	m.mu.Lock()
+	if drop >= 0 {
 		s.steps = slices.Delete(s.steps, drop, drop+1)
 	}
 	s.steps = append(s.steps, checkpoint)
@@ -263,6 +284,9 @@ func (m *RewindManager) Rewind(ctx context.Context, req RewindRequest) (RewindRe
 	if index < 0 {
 		return RewindResult{}, ErrStepNotFound
 	}
+	if m.durable != nil && s.generation == math.MaxInt64 {
+		return RewindResult{}, ErrRewindBackendUnavailable
+	}
 	artifact := s.steps[index].Artifact.rewindClone()
 	restored, err := m.backend.RestoreInPlace(ctx, req.Identity, artifact)
 	if err != nil {
@@ -271,8 +295,10 @@ func (m *RewindManager) Rewind(ctx context.Context, req RewindRequest) (RewindRe
 	if !restored.Equal(req.Identity) {
 		return RewindResult{}, ErrRewindIdentityMismatch
 	}
-	if err := m.backend.VerifySandboxState(ctx, req.Identity); err != nil {
-		return RewindResult{}, fmt.Errorf("verify after restore: %w", err)
+	if m.durable == nil {
+		if err := m.backend.VerifySandboxState(ctx, req.Identity); err != nil {
+			return RewindResult{}, fmt.Errorf("verify after restore: %w", err)
+		}
 	}
 	result := RewindResult{
 		Identity: req.Identity, Step: req.Step, RestoredAt: m.cfg.Clock(),
@@ -334,12 +360,21 @@ func (m *RewindManager) PurgeSandbox(ctx context.Context, sandboxID string) erro
 		return err
 	}
 	defer m.rewindEnd(sandboxID)
-	if s == nil {
-		return nil
+	if m.durable != nil {
+		if err := m.durable.forgetSteps(ctx, sandboxID); err != nil {
+			return err
+		}
 	}
 	m.mu.Lock()
 	delete(m.sandboxes, sandboxID)
 	m.mu.Unlock()
+	if m.durable != nil {
+		// Also includes any previously uncommitted or retired owned artifacts.
+		return m.durable.reapSandboxSteps(ctx, sandboxID)
+	}
+	if s == nil {
+		return nil
+	}
 	var failures []error
 	for _, step := range s.steps {
 		if err := m.rewindDelete(ctx, step); err != nil {

@@ -118,15 +118,24 @@ func (b agentRewindBackend) end(id string) {
 	b.mu.Unlock()
 }
 
-// The step catalog is session-local, but the owned set lives in the private
-// journal so a restart can still identify and retire native step artifacts.
+// Native inventory must recognize a capture intent even before its name is
+// committed. Rewind and fork instead require the exact source's completed claim.
 func (a *Agent) ownsStepSnapshot(ref string) bool {
 	id := strings.TrimSuffix(strings.TrimPrefix(ref, "platform-"), ":capture")
-	if !a.acceptsID(id, true) || ref != "platform-"+id+":capture" {
+	if !a.acceptsID(id, true) || ref != stepEngineRef(id) {
+		return false
+	}
+	var count int
+	return a.journal.db.QueryRow("SELECT COUNT(*) FROM authority WHERE key GLOB ? AND value IN ('',?)", "step:*:"+id, ref).Scan(&count) == nil && count == 1
+}
+
+func (b agentRewindBackend) ownsCapturedStep(ctx context.Context, sid, snapshotID, ref string) bool {
+	if !b.acceptsID(snapshotID, true) || ref != stepEngineRef(snapshotID) {
 		return false
 	}
 	var owned bool
-	return a.journal.db.QueryRow("SELECT EXISTS(SELECT 1 FROM authority WHERE key GLOB ? AND value IN ('',?))", "step:*:"+id, ref).Scan(&owned) == nil && owned
+	return b.journal.reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM authority WHERE key=? AND value=?)`,
+		stepOwnershipKey(sid, snapshotID), ref).Scan(&owned) == nil && owned
 }
 
 // A step restores the guest page cache, not the underlying volume images.
@@ -165,8 +174,7 @@ func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity,
 		return StepArtifact{}, err
 	}
 	// An empty value reserves the native name before any file can appear.
-	key := "step:" + i.ID + ":" + snapID
-	if _, err = b.journal.db.ExecContext(ctx, "INSERT INTO authority VALUES(?, '')", key); err != nil {
+	if _, err = b.journal.db.ExecContext(ctx, "INSERT INTO authority VALUES(?, '')", stepOwnershipKey(i.ID, snapID)); err != nil {
 		return StepArtifact{}, err
 	}
 	var ref string
@@ -176,11 +184,8 @@ func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity,
 	} else {
 		ref, err = b.engine.Capture(ctx, i, snapID)
 	}
-	if err == nil && ref != "platform-"+snapID+":capture" {
+	if err == nil && (ref != stepEngineRef(snapID) || size < 0) {
 		err = ErrRewindBackendUnavailable
-	}
-	if err == nil {
-		_, err = b.journal.db.Exec("UPDATE authority SET value=? WHERE key=?", ref, key)
 	}
 	if err != nil {
 		return StepArtifact{}, errors.Join(err, b.removeStep(context.WithoutCancel(ctx), i.ID, snapID))
@@ -218,7 +223,7 @@ func (b agentRewindBackend) SpawnFromStep(ctx context.Context, spec ForkSpawnSpe
 		return SandboxIdentity{}, ErrRewindIdentityMismatch
 	}
 	snapID, ref := spec.Artifact.Meta["snapshotID"], spec.Artifact.Meta["engineRef"]
-	if ref != "platform-"+snapID+":capture" || !b.ownsStepSnapshot(ref) {
+	if !b.ownsCapturedStep(ctx, src.ID, snapID, ref) {
 		return SandboxIdentity{}, ErrStepNotFound
 	}
 
@@ -260,19 +265,16 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	if err != nil {
 		return SandboxIdentity{}, err
 	}
-	// Older pending targets have no policy. For recorded steps require the
-	// exact validated grant, including broker hosts, before revoking streams
-	// or writing rewind-pending. SameBasePolicy is only sufficient for forks.
-	captured := i.Egress
-	if raw, recorded := artifact.Meta["egress"]; recorded {
-		captured, err = egress.DecodeCaptured([]byte(raw))
-		if err != nil || captured.Digest != i.Egress.Digest || egress.ValidateCaptured(i.Egress) != nil {
-			return SandboxIdentity{}, errRewindNetworkMismatch
-		}
+	// Require the exact validated grant, including broker hosts, before
+	// revoking streams or writing rewind-pending.
+	captured, err := egress.DecodeCaptured([]byte(artifact.Meta["egress"]))
+	if err != nil || captured.Digest != i.Egress.Digest || egress.ValidateCaptured(i.Egress) != nil {
+		return SandboxIdentity{}, errRewindNetworkMismatch
 	}
-	b.mu.Lock()
-	b.invalidateDataStreamsLocked(i.ID)
-	b.mu.Unlock()
+	snapshotID, ref := artifact.Meta["snapshotID"], artifact.Meta["engineRef"]
+	if !b.ownsCapturedStep(ctx, i.ID, snapshotID, ref) {
+		return SandboxIdentity{}, ErrStepNotFound
+	}
 	if i.State != "rewind-pending" {
 		running, err := b.engine.IsRunning(ctx, i)
 		if err != nil {
@@ -286,7 +288,7 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	if !ok {
 		return SandboxIdentity{}, ErrRewindBackendUnavailable
 	}
-	snap := core.Snapshot{ID: artifact.Meta["snapshotID"], SourceID: i.ID, EngineRef: artifact.Meta["engineRef"],
+	snap := core.Snapshot{ID: snapshotID, SourceID: i.ID, EngineRef: ref,
 		AccessToken: i.AccessToken, StorageMode: i.StorageMode, StorageBindingID: i.StorageBindingID,
 		Endpoint: storage.Endpoint, Bucket: storage.Bucket, Owner: i.Owner, Egress: captured, State: "ready"}
 	if drives != nil {
@@ -296,7 +298,31 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	if !native && !b.proveCheckpointArtifact(ctx, snap) {
 		return SandboxIdentity{}, ErrStepNotFound
 	}
-	if err := b.recordRewind(ctx, i.ID, artifact.Ref); err != nil {
+	// The manager holds this sandbox's writer reservation through completion.
+	b.rewind.mu.Lock()
+	catalog := b.rewind.sandboxes[i.ID]
+	var target StepCheckpoint
+	var generation uint64
+	if catalog != nil {
+		generation = catalog.generation
+		for _, step := range catalog.steps {
+			if step.Artifact.Ref == artifact.Ref && step.Artifact.Meta["engineRef"] == ref {
+				target = step
+				break
+			}
+		}
+	}
+	b.rewind.mu.Unlock()
+	if target.Sequence == 0 {
+		return SandboxIdentity{}, ErrStepNotFound
+	}
+	b.mu.Lock()
+	err = b.recordRewind(ctx, target, generation, false)
+	if err == nil {
+		b.invalidateDataStreamsLocked(i.ID)
+	}
+	b.mu.Unlock()
+	if err != nil {
 		return SandboxIdentity{}, err
 	}
 	i.State = "running"
@@ -312,104 +338,24 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	}
 	b.closeRemoteRangeReader(i.ID)
 	b.deflateForWake(ctx, i.ID)
-	if err := b.recordRewind(ctx, i.ID, ""); err != nil {
+	// Keep the sandbox reserved and non-serving until its VM and catalog
+	// are verified. A crash before this commit can only leave a pending retry.
+	running, err := b.engine.IsRunning(ctx, i)
+	if err != nil {
+		return SandboxIdentity{}, err
+	}
+	if !running {
+		return SandboxIdentity{}, ErrSandboxNotFound
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.egressIntegrityFencedLocked(i.ID) || b.instanceExpired(i) {
+		return SandboxIdentity{}, ErrRewindBackendUnavailable
+	}
+	if err := b.recordRewind(ctx, target, generation, true); err != nil {
 		return SandboxIdentity{}, err
 	}
 	return id, nil
-}
-
-// Only a replacement in progress needs its target beyond this agent session.
-// Keep it and the non-serving binding phase on the same journal commit.
-type rewindTarget struct {
-	Step       StepCheckpoint
-	Generation uint64
-}
-
-func (b agentRewindBackend) recordRewind(ctx context.Context, id, ref string) error {
-	var raw []byte
-	phase := "ready"
-	if ref != "" {
-		phase = "rewind-pending"
-		// Rewind holds the sandbox's writer reservation for this call.
-		b.rewind.mu.Lock()
-		s := b.rewind.sandboxes[id]
-		b.rewind.mu.Unlock()
-		for _, step := range s.steps {
-			if step.Artifact.Ref == ref {
-				var err error
-				raw, err = json.Marshal(rewindTarget{step, s.generation})
-				if err != nil {
-					return err
-				}
-				break
-			}
-		}
-		if raw == nil {
-			return ErrStepNotFound
-		}
-	}
-	tx, err := b.journal.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	result, err := tx.Exec("UPDATE bindings SET phase=? WHERE id=? AND phase IN ('ready','rewind-pending')", phase, id)
-	if err != nil {
-		return err
-	}
-	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return ErrSandboxNotFound
-	}
-	if raw != nil {
-		_, err = tx.Exec("INSERT OR REPLACE INTO authority VALUES(?,?)", "rewind:"+id, raw)
-	} else {
-		_, err = tx.Exec("DELETE FROM authority WHERE key=?", "rewind:"+id)
-	}
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func (a *Agent) recoverSteps(ctx context.Context) error {
-	rows, err := a.journal.reader().QueryContext(ctx, `SELECT key,value FROM authority
-		WHERE (key GLOB 'step:*' AND value='') OR key GLOB 'rewind:*'`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var key string
-		var raw []byte
-		if err := rows.Scan(&key, &raw); err != nil {
-			return err
-		}
-		kind, id, _ := strings.Cut(key, ":")
-		if kind == "step" {
-			sid, snapID, ok := strings.Cut(id, ":")
-			if !ok || !a.acceptsID(sid, false) || !a.acceptsID(snapID, true) {
-				return errors.New("invalid step capture ownership")
-			}
-			if err := (agentRewindBackend{a}).removeStep(ctx, sid, snapID); err != nil {
-				return err
-			}
-			continue
-		}
-		i, phase, err := a.journal.instance(id)
-		if err != nil {
-			return err
-		}
-		if phase != "rewind-pending" {
-			continue // A concurrent removal took over cleanup.
-		}
-		var target rewindTarget
-		if json.Unmarshal(raw, &target) != nil || target.Step.SandboxID != id || !a.ownsStepSnapshot(target.Step.Artifact.Meta["engineRef"]) {
-			return errors.New("invalid pending rewind target")
-		}
-		a.rewind.sandboxes[id] = &rewindSandbox{identity: rewindIdentity(i), steps: []StepCheckpoint{target.Step},
-			sequence: target.Step.Sequence, generation: target.Generation}
-	}
-	return rows.Err()
 }
 
 func (b agentRewindBackend) DeleteStep(ctx context.Context, sandboxID string, artifact StepArtifact) error {
@@ -417,37 +363,31 @@ func (b agentRewindBackend) DeleteStep(ctx context.Context, sandboxID string, ar
 }
 
 func (b agentRewindBackend) removeStep(ctx context.Context, sandboxID, snapID string) error {
-	snap := core.Snapshot{ID: snapID, SourceID: sandboxID, EngineRef: "platform-" + snapID + ":capture"}
+	key := stepOwnershipKey(sandboxID, snapID)
+	var ref string
+	var retained bool
+	err := b.journal.reader().QueryRowContext(ctx, `SELECT value,
+		EXISTS(SELECT 1 FROM step_checkpoints WHERE snapshot_id=?) OR
+		EXISTS(SELECT 1 FROM bindings WHERE id=? AND phase NOT IN ('removed','cancelled')) OR
+		EXISTS(SELECT 1 FROM authority WHERE key GLOB ? AND key!=?)
+		FROM authority WHERE key=?`, snapID, snapID, "step:*:"+snapID, key, key).Scan(&ref, &retained)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := b.parseOwnedStep(key, ref); err != nil || retained {
+		return errInvalidStepCatalog
+	}
+	snap := core.Snapshot{ID: snapID, SourceID: sandboxID, EngineRef: stepEngineRef(snapID)}
 	if err := b.engine.RemoveSnapshot(ctx, snap); err != nil {
 		return err
 	}
-	_, err := b.journal.db.Exec("DELETE FROM authority WHERE key=?", "step:"+sandboxID+":"+snap.ID)
+	_, err = b.journal.db.Exec("DELETE FROM authority WHERE key=?", key)
 	return err
 }
 
 func (a *Agent) purgeSteps(ctx context.Context, id string) error {
-	if err := a.rewind.PurgeSandbox(ctx, id); err != nil {
-		return err
-	}
-	// Recover custody after restart or an earlier failed eviction.
-	prefix := "step:" + id + ":"
-	rows, err := a.journal.reader().QueryContext(ctx, "SELECT key FROM authority WHERE key GLOB ?", prefix+"*")
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			return err
-		}
-		if err := (agentRewindBackend{a}).removeStep(ctx, id, strings.TrimPrefix(key, prefix)); err != nil {
-			return err
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	_, err = a.journal.db.Exec("DELETE FROM authority WHERE key=?", "rewind:"+id)
-	return err
+	return a.rewind.PurgeSandbox(ctx, id)
 }
