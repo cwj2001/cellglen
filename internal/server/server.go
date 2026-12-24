@@ -411,11 +411,18 @@ func (s *sandboxGateway) validAPIKey(values []string) bool {
 
 func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		var entered time.Time
+		if s.cfg.PhaseTrace && r.Header.Get(phaseTraceHeader) == "1" {
+			entered = time.Now()
+		}
 		if !s.validAPIKey(r.Header.Values("X-API-KEY")) {
 			reject(w, 401, "invalid API key")
 			return
 		}
 		observability.MarkTraceAuthorized(r.Context())
+		if !entered.IsZero() {
+			r = withTraceEntry(r, entered)
+		}
 		s.managementInput(next)(w, r)
 	}
 }
@@ -713,12 +720,15 @@ func autoResumeUnsupported(raw json.RawMessage) bool {
 }
 
 func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
+	w, r, trace := s.traceRequest(w, r, phasetrace.CategoryCreate)
 	var request createRequest
-	if err := decode(w, r, &request); err != nil {
+	decoding := trace.Start(phasetrace.CategoryCreate, "decode")
+	decodeErr := decode(w, r, &request)
+	decoding.End()
+	if decodeErr != nil {
 		reject(w, 400, "invalid creation request")
 		return
 	}
-	w, r, trace := s.traceRequest(w, r, phasetrace.CategoryCreate)
 	templateID := request.TemplateID
 	if templateID == "" {
 		if s.cfg.TemplateID == "" {
