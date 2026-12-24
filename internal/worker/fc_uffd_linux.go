@@ -218,8 +218,9 @@ func (b *fcChunkPager) PlanBatch(off, maxLen, page int64) (n int64, zero bool, e
 	if page <= 0 || off < 0 || off%page != 0 || maxLen < page || maxLen%page != 0 || maxLen > b.Size()-off {
 		return 0, false, errors.New("invalid chunk UFFD window")
 	}
-	start := b.beginDemand(off)
+	start := b.beginDemand()
 	defer b.endDemand()
+	b.recordDemand(off)
 	ref, n := b.resolve(off, maxLen)
 	if n < page {
 		return page, false, nil // ReadAt composes a huge page across sources.
@@ -237,68 +238,62 @@ func (b *fcChunkPager) PlanBatch(off, maxLen, page int64) (n int64, zero bool, e
 }
 
 func (b *fcChunkPager) TryReadAt(dst []byte, off int64) (bool, error) {
-	if !b.canReadInline(off, int64(len(dst))) {
-		return false, nil
-	}
-	return true, b.ReadAt(dst, off)
-}
-
-// Probe without charging a fault, starting prefetch or joining a cache
-// flight. Release life before ReadAt takes its own read lock.
-func (b *fcChunkPager) canReadInline(off, length int64) bool {
-	b.life.RLock()
-	defer b.life.RUnlock()
-	if b.layers == nil || off < 0 || length > b.Size()-off {
-		return true // ReadAt reports the error without doing I/O.
-	}
-	for length > 0 {
-		ref, n := b.resolve(off, length)
-		if ref.layer < 0 {
-			if _, ok := b.base.(firecracker.UFFDFastBacking); !ok {
-				return false
-			}
-		} else if layer := &b.layers[ref.layer]; layer.entries[ref.index].kind != fcChunkKindZero {
-			if b.shared != nil {
-				if !b.shared.resident(SharedChunkKey{CompressedSHA256: layer.digest, ChunkIdx: uint32(ref.index)}) {
-					return false
-				}
-			} else {
-				b.mu.Lock()
-				hit := b.cache[ref] != nil
-				b.mu.Unlock()
-				if !hit {
-					return false
-				}
-			}
-		}
-		off, length = off+n, length-n
-	}
-	return true
+	return b.readAt(dst, off, true)
 }
 
 func (b *fcChunkPager) ReadAt(dst []byte, off int64) error {
+	_, err := b.readAt(dst, off, false)
+	return err
+}
+
+// On an inline miss the worker overwrites the whole buffer and accounts for
+// the fault, even if the poller already copied earlier spans.
+func (b *fcChunkPager) readAt(dst []byte, offset int64, inline bool) (ok bool, err error) {
 	if b.trace != nil {
-		defer b.trace.Start(phasetrace.CategoryUFFD, "chunk_read").End()
+		span := b.trace.Start(phasetrace.CategoryUFFD, "chunk_read")
+		defer func() {
+			if ok || err != nil {
+				span.End()
+			}
+		}()
 	}
 	b.life.RLock()
 	defer b.life.RUnlock()
 	if b.layers == nil {
-		return os.ErrClosed
+		return true, os.ErrClosed
 	}
-	if off < 0 || int64(len(dst)) > b.Size()-off {
-		return io.ErrUnexpectedEOF
+	if offset < 0 || int64(len(dst)) > b.Size()-offset {
+		return true, io.ErrUnexpectedEOF
 	}
-	start := b.beginDemand(off)
+	start := b.beginDemand()
 	defer b.endDemand()
+	if !inline {
+		b.recordDemand(offset)
+	}
 	var served, zeroed uint64
-	defer func() { b.stats.fault(start, served, zeroed) }()
-	for len(dst) > 0 {
+	defer func() {
+		if ok || err != nil {
+			if inline {
+				b.recordDemand(offset)
+			}
+			b.stats.fault(start, served, zeroed)
+		}
+	}()
+	for off := offset; len(dst) > 0; {
 		ref, n := b.resolve(off, int64(len(dst)))
 		pages := uint64(fcMaxExtents(n))
 		switch {
 		case ref.layer < 0:
-			if err := b.base.ReadAt(dst[:n], off); err != nil {
-				return err
+			if inline {
+				fastBase, ok := b.base.(firecracker.UFFDFastBacking)
+				if !ok {
+					return false, nil
+				}
+				if ok, err := fastBase.TryReadAt(dst[:n], off); !ok || err != nil {
+					return ok, err
+				}
+			} else if err := b.base.ReadAt(dst[:n], off); err != nil {
+				return true, err
 			}
 			// Direct and huge-page reads can include sparse base pages
 			// without having gone through an all-zero PlanBatch.
@@ -314,14 +309,14 @@ func (b *fcChunkPager) ReadAt(dst []byte, off int64) error {
 			clear(dst[:n])
 			zeroed += pages
 		default:
-			if err := b.readChunk(ref, dst[:n], off); err != nil {
-				return err
+			if ok, err := b.readChunk(ref, dst[:n], off, inline); !ok || err != nil {
+				return ok, err
 			}
 			served += pages
 		}
 		off, dst = off+n, dst[n:]
 	}
-	return nil
+	return true, nil
 }
 
 func (b *fcChunkPager) evictOldest() {
@@ -345,14 +340,22 @@ func (b *fcChunkPager) loadChunk(file *os.File, e fcChunkEntry) (*[]byte, error)
 	return job.data, nil
 }
 
-// A nil destination is speculative. Private hits copy under the lock so
-// eviction cannot recycle live bytes. Shared hits borrow immutable storage.
-func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64) error {
+// A nil destination is speculative. Inline reads only use resident chunks:
+// private hits copy under the lock, shared hits borrow immutable storage.
+func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64, inline bool) (bool, error) {
 	layer := &b.layers[ref.layer]
 	e := layer.entries[ref.index]
 	start := off - e.guestOffset
 	if b.shared != nil {
 		key := SharedChunkKey{CompressedSHA256: layer.digest, ChunkIdx: uint32(ref.index)}
+		if inline {
+			data, ok := b.shared.tryGet(key, b)
+			if !ok {
+				return false, nil
+			}
+			copy(dst, data[start:])
+			return true, nil
+		}
 		data, err := b.shared.load(key, b, dst == nil, func() ([]byte, error) {
 			buf, err := b.loadChunk(layer.file, e)
 			if err != nil {
@@ -364,7 +367,7 @@ func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64) error {
 		if err == nil {
 			copy(dst, data[start:])
 		}
-		return err
+		return true, err
 	}
 	b.mu.Lock()
 	if hit := b.cache[ref]; hit != nil {
@@ -376,16 +379,19 @@ func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64) error {
 		b.lru.MoveToFront(hit)
 		copy(dst, (*v.data)[start:])
 		b.mu.Unlock()
-		return nil
+		return true, nil
 	}
 	b.mu.Unlock()
+	if inline {
+		return false, nil
+	}
 
 	if dst == nil && !b.waitIdle() {
-		return os.ErrClosed
+		return true, os.ErrClosed
 	}
 	data, err := b.loadChunk(layer.file, e)
 	if err != nil {
-		return err
+		return true, err
 	}
 	copy(dst, (*data)[start:])
 	n := len(*data)
@@ -394,7 +400,7 @@ func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64) error {
 	if n > b.maxCacheBytes || b.cache[ref] != nil {
 		// A concurrent demand read or prefetch may have won the race.
 		fcReleaseChunk(data)
-		return nil
+		return true, nil
 	}
 	for b.cachedBytes+n > b.maxCacheBytes {
 		b.evictOldest()
@@ -404,7 +410,7 @@ func (b *fcChunkPager) readChunk(ref fcChunkRef, dst []byte, off int64) error {
 	if dst == nil {
 		b.stats.prefetched.Add(1)
 	}
-	return nil
+	return true, nil
 }
 
 func (b *fcChunkPager) Close() error {

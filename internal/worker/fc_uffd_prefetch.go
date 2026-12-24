@@ -126,13 +126,15 @@ type fcChunkPrefetch struct {
 	wg             sync.WaitGroup
 }
 
-func (p *fcChunkPrefetch) beginDemand(off int64) time.Time {
+func (p *fcChunkPrefetch) beginDemand() time.Time {
 	p.demandInFlight.Add(1)
-	start := time.Now()
+	return time.Now()
+}
+
+func (p *fcChunkPrefetch) recordDemand(off int64) {
 	if p.recorder != nil {
 		p.recorder.Record(off)
 	}
-	return start
 }
 
 func (p *fcChunkPrefetch) endDemand() {
@@ -214,7 +216,10 @@ func (b *fcChunkPager) prefetch() {
 		if e.kind == fcChunkKindZero || hinted[ref] || !b.visible(ref, e) {
 			return true
 		}
-		if int(e.rawLen) > left || b.readChunk(ref, nil, e.guestOffset) != nil {
+		if int(e.rawLen) > left {
+			return false
+		}
+		if _, err := b.readChunk(ref, nil, e.guestOffset, false); err != nil {
 			return false // Demand must verify a failed chunk for itself.
 		}
 		left -= int(e.rawLen)

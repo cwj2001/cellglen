@@ -68,8 +68,21 @@ func (c *SharedChunkCache) shard(key SharedChunkKey) *fcSharedShard {
 	return &c.shards[(uint32(key.CompressedSHA256[0])^key.ChunkIdx)&(fcSharedChunkShards-1)]
 }
 
-func (c *SharedChunkCache) resident(key SharedChunkKey) bool {
-	return c.s3.Has(key)
+// tryGet borrows immutable resident bytes without joining or starting a flight.
+func (c *SharedChunkCache) tryGet(key SharedChunkKey, b *fcChunkPager) ([]byte, bool) {
+	data, prefetched, ok := c.s3.getWithPrefetch(key)
+	if ok {
+		c.recordHit(b, false, prefetched)
+	}
+	return data, ok
+}
+
+func (c *SharedChunkCache) recordHit(b *fcChunkPager, prefetch bool, prefetched *atomic.Bool) {
+	c.hits.Add(1)
+	b.stats.sharedHits.Add(1)
+	if !prefetch && prefetched.CompareAndSwap(true, false) {
+		b.stats.prefetchHits.Add(1)
+	}
 }
 
 // load borrows the same read-only slice for hits and coalesced waiters.
@@ -136,11 +149,7 @@ func (c *SharedChunkCache) load(key SharedChunkKey, b *fcChunkPager, prefetch bo
 			}
 			return data, err
 		}
-		c.hits.Add(1)
-		b.stats.sharedHits.Add(1)
-		if !prefetch && prefetched.CompareAndSwap(true, false) {
-			b.stats.prefetchHits.Add(1)
-		}
+		c.recordHit(b, prefetch, prefetched)
 		return data, nil
 	}
 }

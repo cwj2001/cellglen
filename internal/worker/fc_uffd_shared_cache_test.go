@@ -107,13 +107,13 @@ func TestFCSharedChunkCacheScanResistance(t *testing.T) {
 	for i := range scan {
 		key := SharedChunkKey{CompressedSHA256: [32]byte{2}, ChunkIdx: uint32(i)}
 		fault(&pager, key)
-		if !c.resident(key) { // inline-read probes must not promote scan entries
+		if !c.s3.Has(key) { // observing residency must not promote scan entries
 			t.Fatalf("just-loaded scan chunk %d missing", i)
 		}
 	}
 	readers.Wait()
 	for i := range hot {
-		if !c.resident(parent(i)) {
+		if !c.s3.Has(parent(i)) {
 			t.Fatalf("scan displaced hot parent chunk %d", i)
 		}
 	}
