@@ -35,6 +35,8 @@ var (
 	errInvalidCheckpointRoot   = errors.New("invalid workspace checkpoint root")
 	errCheckpointRootLimit     = errors.New("too many workspace checkpoint roots")
 	checkpointName             = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	checkpointSameDevice       = sameDevice
+	checkpointRename           = os.Rename
 )
 
 type WorkspaceCheckpointConfig struct {
@@ -217,19 +219,25 @@ func removeCheckpointTree(path string) error {
 }
 
 // Moving a directory between parents can require write access to its ".." entry.
-func renameCheckpointEntry(from, to string) error {
-	err := os.Rename(from, to)
+// Report a completed rename even if resetting the directory's mode fails.
+func renameCheckpointEntry(from, to string) (moved bool, resetMode fs.FileMode, err error) {
+	err = checkpointRename(from, to)
 	if !errors.Is(err, fs.ErrPermission) {
-		return err
+		return err == nil, 0, err
 	}
 	info, statErr := os.Lstat(from)
-	if statErr != nil || !info.IsDir() || os.Chmod(from, info.Mode()|0o200) != nil {
-		return err
+	if statErr != nil || !info.IsDir() || info.Mode()&0o200 != 0 || os.Chmod(from, info.Mode()|0o200) != nil {
+		return false, 0, err
 	}
-	if err = os.Rename(from, to); err == nil {
+	err = checkpointRename(from, to)
+	moved = err == nil
+	if moved {
 		from = to
 	}
-	return errors.Join(err, os.Chmod(from, info.Mode()))
+	if chmodErr := os.Chmod(from, info.Mode()); chmodErr != nil {
+		return moved, info.Mode(), errors.Join(err, chmodErr)
+	}
+	return moved, 0, err
 }
 
 // Reject workspace or state paths redirected since construction.
@@ -313,14 +321,8 @@ func (c *WorkspaceCheckpointer) Create(name string) (WorkspaceCheckpoint, error)
 	if err != nil {
 		return WorkspaceCheckpoint{}, err
 	}
-	mounts, err := checkpointMounts()
+	mounts, err := c.copyMounts()
 	if err != nil {
-		return WorkspaceCheckpoint{}, err
-	}
-	if err := rejectCheckpointMounts(mounts, c.root, false); err != nil {
-		return WorkspaceCheckpoint{}, err
-	}
-	if err := rejectCheckpointMounts(mounts, c.stateDir, false); err != nil {
 		return WorkspaceCheckpoint{}, err
 	}
 	tmp, err := os.MkdirTemp(c.stateDir, ".tmp-*")
@@ -328,35 +330,36 @@ func (c *WorkspaceCheckpointer) Create(name string) (WorkspaceCheckpoint, error)
 		return WorkspaceCheckpoint{}, err
 	}
 	defer removeCheckpointTree(tmp)
-	op := checkpointCopyOperation{pool: c.pool, state: c.stateDir, spill: checkpointSpillDir(c.root), staging: tmp, mounts: mounts}
-	if err := c.copyTree(c.root, tmp, &op, true); err != nil {
-		return WorkspaceCheckpoint{}, err
-	}
-	usage, err := readCheckpointUsage(tmp)
-	if err != nil {
-		return WorkspaceCheckpoint{}, err
-	}
-	if unrecorded := usage.ApproxBytesUsed - op.bytesWritten.Load(); unrecorded > 0 {
-		if err := op.reserve(unrecorded); err != nil {
-			return WorkspaceCheckpoint{}, err
-		}
-	}
 	older, err := c.list()
 	if err != nil {
 		return WorkspaceCheckpoint{}, err
 	}
-	mounts, err = checkpointMounts()
+	op := checkpointCopyOperation{pool: c.pool, state: c.stateDir, spill: checkpointSpillDir(c.root), staging: tmp, mounts: mounts}
+	// Stamp the private staging directory before the source's potentially
+	// read-only mode and owner are installed. List uses the stored precision.
+	var createdAt time.Time
+	err = c.copyTree(c.root, tmp, &op, func() error {
+		if err := setCheckpointUsage(tmp, op.usage()); err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		if n := len(older); n > 0 && !now.After(older[n-1].CreatedAt) {
+			now = older[n-1].CreatedAt.Add(time.Nanosecond)
+		}
+		if err := os.Chtimes(tmp, now, now); err != nil {
+			return err
+		}
+		info, err := os.Stat(tmp)
+		if err != nil {
+			return err
+		}
+		createdAt = info.ModTime().UTC()
+		return nil
+	})
 	if err != nil {
 		return WorkspaceCheckpoint{}, err
 	}
-	if err := rejectCheckpointMounts(mounts, c.stateDir, false); err != nil {
-		return WorkspaceCheckpoint{}, err
-	}
-	now := time.Now().UTC()
-	if n := len(older); n > 0 && !now.After(older[n-1].CreatedAt) {
-		now = older[n-1].CreatedAt.Add(time.Nanosecond)
-	}
-	if err := os.Chtimes(tmp, now, now); err != nil {
+	if _, err := c.copyMounts(); err != nil {
 		return WorkspaceCheckpoint{}, err
 	}
 	if i := slices.IndexFunc(older, func(saved WorkspaceCheckpoint) bool { return saved.Name == name }); i >= 0 {
@@ -364,7 +367,7 @@ func (c *WorkspaceCheckpointer) Create(name string) (WorkspaceCheckpoint, error)
 			return WorkspaceCheckpoint{}, err
 		}
 		older = slices.Delete(older, i, i+1)
-	} else if err := renameCheckpointEntry(tmp, path); err != nil {
+	} else if _, _, err := renameCheckpointEntry(tmp, path); err != nil {
 		return WorkspaceCheckpoint{}, err
 	}
 	for len(older) >= c.max {
@@ -373,8 +376,11 @@ func (c *WorkspaceCheckpointer) Create(name string) (WorkspaceCheckpoint, error)
 		}
 		older = older[1:]
 	}
+	// A filesystem without xattrs still gets an accurate creation receipt;
+	// later scans conservatively charge unrecorded copies.
+	usage := op.usage()
 	return WorkspaceCheckpoint{
-		Name: name, CreatedAt: now, CopyMode: usage.CopyMode, ApproxBytesUsed: usage.ApproxBytesUsed,
+		Name: name, CreatedAt: createdAt, CopyMode: usage.CopyMode, ApproxBytesUsed: usage.ApproxBytesUsed,
 	}, nil
 }
 
@@ -402,18 +408,18 @@ func (c *WorkspaceCheckpointer) Restore(name string) error {
 	if err != nil {
 		return err
 	}
-	mounts, err := c.restoreMounts()
+	mounts, err := c.copyMounts()
 	if err != nil {
 		return err
 	}
-	canRename, err := sameDevice(c.root, c.stateDir)
+	canRename, err := checkpointSameDevice(c.root, c.stateDir)
 	if err != nil {
 		return err
 	}
 	parent := c.stateDir
 	if !canRename {
 		parent = filepath.Dir(c.root)
-		if same, err := sameDevice(c.root, parent); err != nil || !same {
+		if same, err := checkpointSameDevice(c.root, parent); err != nil || !same {
 			return cmp.Or(err, errCheckpointMountBoundary)
 		}
 		// Use a dedicated private staging parent on the live filesystem.
@@ -435,12 +441,12 @@ func (c *WorkspaceCheckpointer) Restore(name string) error {
 	}
 	defer removeCheckpointTree(stage)
 	op := checkpointCopyOperation{pool: c.pool, state: c.stateDir, spill: checkpointSpillDir(c.root), staging: stage, mounts: mounts}
-	if err := c.copyTree(path, stage, &op, false); err != nil {
+	if err := c.copyTree(path, stage, &op, nil); err != nil {
 		return err
 	}
 	// Recheck after staging; mounting over a live entry must not turn into a
 	// failed rename after earlier entries have already moved.
-	mounts, err = c.restoreMounts()
+	mounts, err = c.copyMounts()
 	if err != nil {
 		return err
 	}
@@ -473,32 +479,72 @@ func (c *WorkspaceCheckpointer) Restore(name string) error {
 	if err != nil {
 		return err
 	}
-	if err = moveCheckpointEntries(c.root, backup, states); err == nil {
-		if err = moveCheckpointEntries(stage, c.root, states); err != nil {
-			err = errors.Join(err, moveCheckpointEntries(c.root, stage, states))
-		}
+	swap := checkpointEntrySwap{states: states, dirIndex: make(map[string]int)}
+	if err = swap.moveCheckpointEntries(c.root, backup, false); err == nil {
+		err = swap.moveCheckpointEntries(stage, c.root, true)
+	}
+	attributesStarted := err == nil
+	if attributesStarted {
+		err = swap.applyAttrs()
 	}
 	if err != nil {
-		if rollback := moveCheckpointEntries(backup, c.root, states); rollback != nil {
+		if rollback := swap.rollback(attributesStarted); rollback != nil {
 			return errors.Join(err, fmt.Errorf("rollback failed; backup retained at %s: %w", backup, rollback))
 		}
 	}
 	return errors.Join(err, removeCheckpointTree(backup))
 }
 
-func (c *WorkspaceCheckpointer) restoreMounts() ([]string, error) {
+func (c *WorkspaceCheckpointer) copyMounts() ([]string, error) {
 	mounts, err := checkpointMounts()
 	if err != nil {
 		return nil, err
 	}
-	if err := rejectCheckpointMounts(mounts, c.root, true); err != nil {
+	if err := rejectCheckpointMounts(mounts, c.root, !checkpointContains(c.root, c.stateDir)); err != nil {
 		return nil, err
 	}
 	return mounts, rejectCheckpointMounts(mounts, c.stateDir, false)
 }
 
-// Move whole entries except along the path to nested state.
-func moveCheckpointEntries(src, dst string, states []string) error {
+type checkpointEntryMove struct {
+	from, to  string
+	resetMode fs.FileMode
+}
+
+type checkpointLiveDir struct {
+	path      string
+	old, next fs.FileInfo
+}
+
+type checkpointEntrySwap struct {
+	states   []string
+	moves    []checkpointEntryMove
+	liveDirs []checkpointLiveDir // Parents precede children.
+	dirIndex map[string]int
+}
+
+// Move whole entries except along the path to nested state. Keep split
+// directories writable through both moves; only live paths receive final attrs.
+func (s *checkpointEntrySwap) moveCheckpointEntries(src, dst string, intoLive bool) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if intoLive {
+		i, ok := s.dirIndex[dst]
+		if !ok {
+			return fs.ErrInvalid
+		}
+		s.liveDirs[i].next = info
+	} else {
+		s.dirIndex[src] = len(s.liveDirs)
+		s.liveDirs = append(s.liveDirs, checkpointLiveDir{path: src, old: info})
+	}
+	if info.Mode()&0o200 == 0 {
+		if err := os.Chmod(src, info.Mode()|0o200); err != nil {
+			return err
+		}
+	}
 	entries, err := os.ReadDir(src)
 	if err != nil {
 		return err
@@ -506,30 +552,68 @@ func moveCheckpointEntries(src, dst string, states []string) error {
 	for _, e := range entries {
 		from, to := filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())
 		switch {
-		case slices.Contains(states, from) || slices.Contains(states, to):
+		case slices.Contains(s.states, from) || slices.Contains(s.states, to):
 			continue
-		case slices.ContainsFunc(states, func(state string) bool {
+		case slices.ContainsFunc(s.states, func(state string) bool {
 			return checkpointContains(from, state) || checkpointContains(to, state)
 		}):
 			if !e.IsDir() {
 				return fs.ErrInvalid
 			}
-			if err := os.MkdirAll(to, 0o700); err != nil {
+			if !intoLive {
+				if err := os.Mkdir(to, 0o700); err != nil {
+					return err
+				}
+			}
+			if err := s.moveCheckpointEntries(from, to, intoLive); err != nil {
 				return err
 			}
-			err = moveCheckpointEntries(from, to, states)
 		default:
-			err = renameCheckpointEntry(from, to)
+			moved, resetMode, err := renameCheckpointEntry(from, to)
+			if moved {
+				s.moves = append(s.moves, checkpointEntryMove{from, to, resetMode})
+			} else if resetMode != 0 {
+				err = errors.Join(err, os.Chmod(from, resetMode))
+			}
+			if err != nil {
+				return err
+			}
 		}
-		if err != nil {
+	}
+	return nil
+}
+
+func (s *checkpointEntrySwap) applyAttrs() error {
+	for _, d := range slices.Backward(s.liveDirs) {
+		if err := checkpointAttrs(d.path, cmp.Or(d.next, d.old)); err != nil {
 			return err
 		}
 	}
-	info, err := os.Stat(src)
-	if err != nil {
-		return err
+	return nil
+}
+
+func (s *checkpointEntrySwap) rollback(attributesStarted bool) error {
+	var err error
+	if attributesStarted {
+		// Finalizing attrs may have made an already installed parent read-only.
+		for _, d := range s.liveDirs {
+			err = errors.Join(err, os.Chmod(d.path, d.old.Mode()|0o200))
+		}
 	}
-	return checkpointAttrs(dst, info)
+	for _, m := range slices.Backward(s.moves) {
+		moved, _, moveErr := renameCheckpointEntry(m.to, m.from)
+		if moved && m.resetMode != 0 {
+			moveErr = errors.Join(moveErr, os.Chmod(m.from, m.resetMode))
+		}
+		if moveErr != nil {
+			err = errors.Join(err, moveErr)
+			break
+		}
+	}
+	for _, d := range slices.Backward(s.liveDirs) {
+		err = errors.Join(err, checkpointAttrs(d.path, d.old))
+	}
+	return err
 }
 
 func checkpointAttrs(path string, info fs.FileInfo) error {
@@ -578,7 +662,7 @@ func (c *WorkspaceCheckpointer) copyLink(links map[string]checkpointLink, rel, o
 	return chownLike(out, link.info)
 }
 
-func (c *WorkspaceCheckpointer) copyTree(src, dst string, op *checkpointCopyOperation, recordUsage bool) error {
+func (c *WorkspaceCheckpointer) copyTree(src, dst string, op *checkpointCopyOperation, beforeAttrs func() error) error {
 	type directory struct {
 		path string
 		info fs.FileInfo
@@ -639,8 +723,8 @@ func (c *WorkspaceCheckpointer) copyTree(src, dst string, op *checkpointCopyOper
 	}); err != nil {
 		return err
 	}
-	if recordUsage {
-		if err := setCheckpointUsage(dst, op.usage()); err != nil {
+	if beforeAttrs != nil {
+		if err := beforeAttrs(); err != nil {
 			return err
 		}
 	}
