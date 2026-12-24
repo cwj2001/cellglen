@@ -172,6 +172,37 @@ func TestBatchMetricsServerRoute(t *testing.T) {
 	}
 }
 
+func TestCreateTraceDecodeRefusalOnlyAfterAuth(t *testing.T) {
+	srv := controlPlaneHTTP(t, nil, Config{PhaseTrace: true})
+	for _, key := range []string{"wrong", "test-key"} {
+		r, err := http.NewRequest("POST", srv.URL+"/sandboxes", strings.NewReader("{"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("X-API-KEY", key)
+		r.Header.Set(phaseTraceHeader, "1")
+		res, err := srv.Client().Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		raw := res.Header.Get(phaseTraceHeader)
+		if key == "wrong" {
+			if res.StatusCode != 401 || raw != "" {
+				t.Fatalf("unauthorized trace: %d %q", res.StatusCode, raw)
+			}
+			continue
+		}
+		var timings map[string]int64
+		if res.StatusCode != 400 || json.Unmarshal([]byte(raw), &timings) != nil {
+			t.Fatalf("bad response: %d %q", res.StatusCode, raw)
+		}
+		if _, ok := timings["create/decode"]; !ok {
+			t.Fatalf("decode failure not traced: %v", timings)
+		}
+	}
+}
+
 func TestCreatePhaseTraceOptIn(t *testing.T) {
 	for _, tc := range []struct {
 		enabled bool
@@ -215,8 +246,12 @@ func TestCreatePhaseTraceOptIn(t *testing.T) {
 				if _, ok := totals[phase]; !ok {
 					t.Fatalf("missing %s: %s", phase, raw)
 				}
-				if _, ok := totals["create/placement"]; path == "/sandboxes" && !ok {
-					t.Fatalf("missing placement: %s", raw)
+				if path == "/sandboxes" {
+					for _, key := range []string{"create/entry", "create/auth", "create/decode", "create/placement"} {
+						if _, ok := totals[key]; !ok {
+							t.Fatalf("missing %s: %s", key, raw)
+						}
+					}
 				}
 			} else if raw != "" {
 				t.Fatalf("unexpected trace: %s", raw)

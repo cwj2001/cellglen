@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -111,6 +112,17 @@ func runServe(ctx context.Context, args []string, out, diag io.Writer) int {
 	}
 }
 
+func controllerHTTPServer(app http.Handler, tlsConfig *tls.Config) *http.Server {
+	return &http.Server{
+		Handler:           app,
+		TLSConfig:         tlsConfig,
+		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: 2048},
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    32 << 10,
+	}
+}
+
 func serveController(ctx context.Context, args []string, out io.Writer, logger *slog.Logger) error {
 	fs := flag.NewFlagSet("serve controller", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -176,13 +188,7 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 		listener.Close()
 		return err
 	}
-	httpServer := &http.Server{
-		Handler:           app,
-		TLSConfig:         tlsConfig,
-		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       90 * time.Second,
-		MaxHeaderBytes:    32 << 10,
-	}
+	httpServer := controllerHTTPServer(app, tlsConfig)
 	done := make(chan error, 1)
 	go func() {
 		if tlsConfig != nil {
