@@ -378,12 +378,15 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 	}
 	// A custom selector, or an outstanding handoff to a relabelled node,
 	// must not bypass the captured constraints at the effect boundary.
-	if !sb.requiredSelector().Matches(a.cfg.NodeLabels[req.TargetNodeID]) {
+	a.router.mu.RLock()
+	n := a.router.byID[req.TargetNodeID]
+	matches := sb.requiredSelector().Matches(a.cfg.NodeLabels[req.TargetNodeID])
+	a.router.mu.RUnlock()
+	if !matches {
 		return RelocationResult{}, ErrNoHealthyTarget
 	}
-	n, err := a.router.checkpointReceiver(req.TargetNodeID)
-	if err != nil {
-		return RelocationResult{}, err
+	if n == nil {
+		return RelocationResult{}, nodeagent.ErrNotFound
 	}
 	id, err := replacementID(n.info.RouteTag, sb.SandboxID, sb.PinnedManifestSHA256)
 	if err != nil || sb.PendingReplacementID != "" && sb.PendingReplacementID != id {
