@@ -247,7 +247,7 @@ func (h *authority) changeVolume(id string, slot int, path string) error {
 			return err
 		}
 		defer run.Close()
-		client := monitorClient(run)
+		client := monitorClient(run, s.VMM)
 		defer client.CloseIdleConnections()
 		uid, err := h.config.VMMUID(s.Index)
 		if err != nil {

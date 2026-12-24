@@ -234,7 +234,7 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 	defer socket.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	client := monitorClient(run)
+	client := monitorClient(run, s.VMM)
 	defer client.CloseIdleConnections()
 	api := monitorMutation(client)
 	execution, err := h.loadFirstExecution(s)
@@ -266,11 +266,32 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 	})
 }
 
-func monitorClient(run *os.File) *http.Client {
+func monitorClient(run *os.File, vmm firecracker.RunIdentity) *http.Client {
+	const timeout = 10 * time.Second
+	path := fmt.Sprintf("/proc/self/fd/%d/api.sock", run.Fd())
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", fmt.Sprintf("/proc/self/fd/%d/api.sock", run.Fd()))
+		// net/http can detach a dial from the request deadline.
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		var dialer net.Dialer
+		for delay := time.Millisecond; ; delay = min(2*delay, 25*time.Millisecond) {
+			conn, err := dialer.DialContext(ctx, "unix", path)
+			// bind publishes api.sock before listen. Only a refused connect
+			// is safe to retry here; never replay a monitor mutation.
+			if !errors.Is(err, unix.ECONNREFUSED) {
+				return conn, err
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(delay):
+			}
+			if alive, liveErr := live(vmm); liveErr != nil || !alive {
+				return nil, errors.Join(err, liveErr)
+			}
+		}
 	}}
-	return &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func monitorMutation(client *http.Client) firstExecutionAPI {
@@ -345,7 +366,7 @@ func (h *authority) resume(ctx context.Context, s state) error {
 		return err
 	}
 	defer run.Close()
-	client := monitorClient(run)
+	client := monitorClient(run, s.VMM)
 	defer client.CloseIdleConnections()
 	return resumeMonitor(ctx, monitorMutation(client))
 }
