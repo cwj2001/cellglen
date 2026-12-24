@@ -2,8 +2,8 @@ apiVersion: v2
 name: cellglen
 description: Official Helm chart for CellGlen — Firecracker microVM sandbox control plane, optional data gateway, and KVM execution node agent
 type: application
-version: 0.4.0-dev
-appVersion: "0.4.0-dev"
+version: 0.8.0-dev
+appVersion: "0.8.0-dev"
 kubeVersion: ">=1.26.0-0"
 home: https://github.com/cwj2001/cellglen
 sources:

@@ -1,0 +1,11 @@
+nodeAgent:
+  vmmHelper:
+    mode: sidecar
+    controlAddresses: []
+    controlCIDRs: [192.0.2.0/24, '2001:db8::/32']
+    egressAudit: {group: 43, deniedEventsPerSecond: 50}
+  podSecurityContext: {runAsUser: 12001, runAsGroup: 12001, fsGroup: 12001}
+  nodeResources:
+    runtimeCPU: {enabled: true, scaleByVcpu: true, root: /sys/fs/cgroup/cellglen}
+    diskIO: {readBPS: 10485760, writeBPS: 5242880, readIOPS: 500, writeIOPS: 250}
+  worker: {memBackend: uffd}

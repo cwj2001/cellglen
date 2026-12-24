@@ -1,0 +1,122 @@
+{{/* Only the materializer sees kubelet symlinks. The init and continuous
+     containers run as the serving UID and use the same projection and binary. */}}
+{{- define "cellglen.sync" -}}
+{{- $r := .role -}}
+- name: {{ if .once }}stage-runtime-files{{ else }}secret-sync{{ end }}
+  image: {{ include "cellglen.image" (dict "root" .root "override" $r.image) }}
+  imagePullPolicy: {{ include "cellglen.imagePullPolicy" (dict "root" .root "override" $r.image) }}
+  securityContext:
+    {{- toYaml $r.securityContext | nindent 4 }}
+  {{- if $r.useKubeNodeNameAsId }}
+  env:
+    - name: KUBE_NODE_NAME
+      valueFrom:
+        fieldRef:
+          fieldPath: spec.nodeName
+  {{- end }}
+  args:
+    - secret-sync
+    - --source=/mnt/projected
+    - --destination=/run/cellglen-runtime
+    {{- if $r.useKubeNodeNameAsId }}
+    - --node-id=$(KUBE_NODE_NAME)
+    {{- end }}
+    {{- if .once }}
+    - --once
+    {{- if $r.persistence }}
+    - --data-dir=/mnt/controller-data/data
+    {{- end }}
+    {{- end }}
+  resources:
+    {{- toYaml .root.Values.secretSync.resources | nindent 4 }}
+  volumeMounts:
+    - name: projected
+      mountPath: /mnt/projected
+      readOnly: true
+    - name: runtime-private
+      mountPath: /run/cellglen-runtime
+    {{- if and .once $r.persistence }}
+    - name: controller-data
+      mountPath: /mnt/controller-data
+    {{- end }}
+{{- end -}}
+
+{{- define "cellglen.projectTLS" -}}
+- secret:
+    name: {{ .tls.existingSecret | quote }}
+    items:
+      - key: {{ .tls.certKey | quote }}
+        path: private/{{ .dir }}/tls.crt
+      - key: {{ .tls.keyKey | quote }}
+        path: private/{{ .dir }}/tls.key
+      {{- if .tls.caKey }}
+      - key: {{ .tls.caKey | quote }}
+        path: private/{{ .dir }}/ca.crt
+      {{- end }}
+{{- end -}}
+
+{{- define "cellglen.projectKey" -}}
+- secret:
+    name: {{ required (printf "Secret name required for %s" .path) .name | quote }}
+    items:
+      - key: {{ required (printf "Secret key required for %s" .path) .key | quote }}
+        path: private/{{ .path }}
+{{- end -}}
+
+{{- define "cellglen.runtimeVolumes" -}}
+{{- $r := .role -}}
+{{- $sm := .root.Values.monitoring.serviceMonitor -}}
+- name: runtime-private
+  emptyDir:
+    medium: Memory
+    sizeLimit: 16Mi
+- name: projected
+  projected:
+    defaultMode: 0440
+    sources:
+      - configMap:
+          name: {{ include "cellglen.fullname" .root }}-{{ .component }}-config
+          items:
+            - key: {{ .config }}.json
+              path: config/{{ .config }}.json
+      {{- if and $r.tls (not $r.tls.hostTlsDir) }}
+      {{- include "cellglen.projectTLS" (dict "tls" $r.tls "dir" "tls") | nindent 6 }}
+      {{- end }}
+      {{- if and $r.tcpTls $r.tcpTls.existingSecret }}
+      {{- include "cellglen.projectTLS" (dict "tls" $r.tcpTls "dir" "tcp-tls") | nindent 6 }}
+      {{- end }}
+      {{- if .postgres }}
+      {{- $pg := merge (dict) $r.postgres .root.Values.controller.postgres }}
+      {{- include "cellglen.projectKey" (dict "name" $pg.existingSecret "key" $pg.dsnKey "path" "postgres.dsn") | nindent 6 }}
+      {{- end }}
+      {{- if eq .component "gateway" }}
+      {{- include "cellglen.projectTLS" (dict "tls" $r.publicTls "dir" "public-tls") | nindent 6 }}
+      {{- include "cellglen.projectTLS" (dict "tls" $r.roleTls "dir" "role-tls") | nindent 6 }}
+      {{- if $sm.enabled }}
+      {{- include "cellglen.projectKey" (dict "name" $sm.gatewayTokenSecret.name "key" $sm.gatewayTokenSecret.key "path" "metrics-token") | nindent 6 }}
+      {{- end }}
+      {{- else if eq .component "controller" }}
+      {{- if not $r.apiKeySha256 }}
+      - secret:
+          name: {{ required "controller.apiKey.existingSecret required when no static hash is supplied" $r.apiKey.existingSecret | quote }}
+          items:
+            - key: {{ $r.apiKey.currentKey | quote }}
+              path: api-key-sha256
+            {{- with $r.apiKey.previousKey }}
+            - key: {{ . | quote }}
+              path: previous-api-key-sha256
+            {{- end }}
+      {{- end }}
+      {{- if $r.secretsKey.enabled }}
+      {{- include "cellglen.projectKey" (dict "name" $r.secretsKey.existingSecret "key" $r.secretsKey.key "path" "secrets.key") | nindent 6 }}
+      {{- end }}
+      {{- else if $r.dynamicRulesKey.existingSecret }}
+      {{- include "cellglen.projectKey" (dict "name" $r.dynamicRulesKey.existingSecret "key" $r.dynamicRulesKey.key "path" "rules.key") | nindent 6 }}
+      {{- end }}
+      {{- if and $r.checkpointStore $r.checkpointStore.enabled }}
+      {{- include "cellglen.projectKey" (dict "name" $r.checkpointStore.existingCredentialsSecret "key" $r.checkpointStore.credentialsKey "path" "checkpoint-store-credentials.json") | nindent 6 }}
+      {{- end }}
+      {{- if and .store .store.s3.enabled }}
+      {{- include "cellglen.projectKey" (dict "name" .store.s3.existingCredentialsSecret "key" .store.s3.credentialsKey "path" "template-store-credentials.json") | nindent 6 }}
+      {{- end }}
+{{- end -}}

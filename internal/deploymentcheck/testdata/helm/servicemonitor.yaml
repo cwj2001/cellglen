@@ -1,0 +1,23 @@
+controller:
+  config:
+    nodeFailover: {}
+  checkpointStore:
+    enabled: true
+    endpoint: https://s3.example.test
+    bucket: fleet-checkpoints
+    region: us-east-1
+    existingCredentialsSecret: checkpoint-access
+gateway:
+  enabled: true
+monitoring:
+  serviceMonitor:
+    enabled: true
+    apiKeySecret: {name: controller-scrape, key: raw}
+    gatewayTokenSecret: {name: gateway-scrape, key: gateway-token}
+    tlsConfig: {serverName: controller.example.test}
+    gatewayTlsConfig: {serverName: gateway.example.test}
+    nodeIds: [node-a, node-b]
+networkPolicy:
+  enabled: true
+  controllerIngressFrom:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}

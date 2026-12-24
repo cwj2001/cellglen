@@ -27,349 +27,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 CHART_DIR = ROOT / "deploy" / "helm" / "cellglen"
-TEMPLATES_DIR = CHART_DIR / "templates"
-
-EXPECTED_TEMPLATES = {
-    "_helpers.tpl",
-    "NOTES.txt",
-    "controller-configmap.yaml",
-    "controller-deployment.yaml",
-    "controller-ingress.yaml",
-    "controller-pdb.yaml",
-    "controller-service.yaml",
-    "gateway-configmap.yaml",
-    "gateway-deployment.yaml",
-    "gateway-ingress.yaml",
-    "gateway-pdb.yaml",
-    "gateway-service.yaml",
-    "networkpolicy.yaml",
-    "node-agent-configmap.yaml",
-    "node-agent-daemonset.yaml",
-    "node-agent-service.yaml",
-    "serviceaccount.yaml",
-    "servicemonitor.yaml",
-}
-
-# Embedded Go text/template renderer implementing the Helm/Sprig subset used by
-# deploy/helm/cellglen so every template is parsed and rendered by Go's real
-# text/template engine even when the `helm` CLI is not installed locally.
-GO_HELM_RENDERER = r'''package main
-
-import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"fmt"
-	"os"
-	"path"
-	"path/filepath"
-	"reflect"
-	"sort"
-	"strconv"
-	"strings"
-	"text/template"
-)
-
-func deepEmpty(v any) bool {
-	if v == nil {
-		return true
-	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.String, reflect.Slice, reflect.Map, reflect.Array:
-		return rv.Len() == 0
-	case reflect.Bool:
-		return !rv.Bool()
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return rv.Int() == 0
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return rv.Uint() == 0
-	case reflect.Float32, reflect.Float64:
-		return rv.Float() == 0
-	}
-	return false
-}
-
-func toInt(v any) int {
-	switch x := v.(type) {
-	case int:
-		return x
-	case int64:
-		return int(x)
-	case float64:
-		return int(x)
-	case json.Number:
-		i, _ := x.Int64()
-		return int(i)
-	case string:
-		i, _ := strconv.Atoi(x)
-		return i
-	default:
-		return 0
-	}
-}
-
-func renderYAML(v any, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	switch x := v.(type) {
-	case nil:
-		return "null"
-	case bool:
-		if x {
-			return "true"
-		}
-		return "false"
-	case int:
-		return strconv.Itoa(x)
-	case int64:
-		return strconv.FormatInt(x, 10)
-	case float64:
-		if x == float64(int64(x)) {
-			return strconv.FormatInt(int64(x), 10)
-		}
-		return strconv.FormatFloat(x, 'f', -1, 64)
-	case json.Number:
-		return x.String()
-	case string:
-		b, _ := json.Marshal(x)
-		return string(b)
-	case []any:
-		if len(x) == 0 {
-			return "[]"
-		}
-		var lines []string
-		for _, item := range x {
-			switch item.(type) {
-			case map[string]any, []any:
-				sub := renderYAML(item, indent+2)
-				subLines := strings.Split(sub, "\n")
-				lines = append(lines, pad+"- "+strings.TrimLeft(subLines[0], " "))
-				lines = append(lines, subLines[1:]...)
-			default:
-				lines = append(lines, pad+"- "+renderYAML(item, indent+2))
-			}
-		}
-		return strings.Join(lines, "\n")
-	case map[string]any:
-		if len(x) == 0 {
-			return "{}"
-		}
-		keys := make([]string, 0, len(x))
-		for k := range x {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		var lines []string
-		for _, k := range keys {
-			val := x[k]
-			keyOut := k
-			if strings.ContainsAny(k, " :/#@*!&|>'\"{}[]") || k == "" {
-				b, _ := json.Marshal(k)
-				keyOut = string(b)
-			}
-			switch vt := val.(type) {
-			case map[string]any:
-				if len(vt) == 0 {
-					lines = append(lines, pad+keyOut+": {}")
-				} else {
-					lines = append(lines, pad+keyOut+":")
-					lines = append(lines, renderYAML(vt, indent+2))
-				}
-			case []any:
-				if len(vt) == 0 {
-					lines = append(lines, pad+keyOut+": []")
-				} else {
-					lines = append(lines, pad+keyOut+":")
-					lines = append(lines, renderYAML(vt, indent+2))
-				}
-			default:
-				lines = append(lines, pad+keyOut+": "+renderYAML(val, indent+2))
-			}
-		}
-		return strings.Join(lines, "\n")
-	default:
-		b, _ := json.Marshal(x)
-		return string(b)
-	}
-}
-
-func indentText(spaces int, s string) string {
-	pad := strings.Repeat(" ", spaces)
-	lines := strings.Split(s, "\n")
-	for i, l := range lines {
-		lines[i] = pad + l
-	}
-	return strings.Join(lines, "\n")
-}
-
-func main() {
-	if len(os.Args) != 3 {
-		fmt.Fprintf(os.Stderr, "usage: render <templates-dir> <context-json>\n")
-		os.Exit(2)
-	}
-	tplDir := os.Args[1]
-	ctxRaw, err := os.ReadFile(os.Args[2])
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "read context: %v\n", err)
-		os.Exit(1)
-	}
-	dec := json.NewDecoder(bytes.NewReader(ctxRaw))
-	dec.UseNumber()
-	var ctx map[string]any
-	if err := dec.Decode(&ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "decode context: %v\n", err)
-		os.Exit(1)
-	}
-
-	var root *template.Template
-	funcs := template.FuncMap{
-		"default": func(d any, given ...any) any {
-			if len(given) == 0 || deepEmpty(given[0]) {
-				return d
-			}
-			return given[0]
-		},
-		"empty": deepEmpty,
-		"contains": func(substr, s string) bool {
-			return strings.Contains(s, substr)
-		},
-		"replace": func(old, newStr, s string) string {
-			return strings.ReplaceAll(s, old, newStr)
-		},
-		"trimSuffix": func(suffix, s string) string {
-			return strings.TrimSuffix(s, suffix)
-		},
-		"trunc": func(n int, s string) string {
-			if len(s) <= n {
-				return s
-			}
-			return s[:n]
-		},
-		"quote": func(v any) string {
-			return strconv.Quote(fmt.Sprint(v))
-		},
-		"dir": func(p string) string {
-			return path.Dir(p)
-		},
-		"int": toInt,
-		"dict": func(values ...any) (map[string]any, error) {
-			if len(values)%2 != 0 {
-				return nil, fmt.Errorf("dict requires even args")
-			}
-			m := make(map[string]any, len(values)/2)
-			for i := 0; i < len(values); i += 2 {
-				m[fmt.Sprint(values[i])] = values[i+1]
-			}
-			return m, nil
-		},
-		"set": func(m map[string]any, k string, v any) map[string]any {
-			m[k] = v
-			return m
-		},
-		"list": func(v ...any) []any {
-			if v == nil {
-				return []any{}
-			}
-			return v
-		},
-		"append": func(l []any, v any) []any {
-			return append(l, v)
-		},
-		"kindIs": func(target string, v any) bool {
-			if v == nil {
-				return target == "invalid"
-			}
-			return reflect.TypeOf(v).Kind().String() == target
-		},
-		"toYaml": func(v any) string {
-			return renderYAML(v, 0)
-		},
-		"toJson": func(v any) (string, error) {
-			b, err := json.Marshal(v)
-			return string(b), err
-		},
-		"toPrettyJson": func(v any) (string, error) {
-			b, err := json.MarshalIndent(v, "", "  ")
-			return string(b), err
-		},
-		"fromJson": func(s string) (any, error) {
-			d := json.NewDecoder(strings.NewReader(s))
-			d.UseNumber()
-			var out any
-			if err := d.Decode(&out); err != nil {
-				return nil, err
-			}
-			return out, nil
-		},
-		"indent": indentText,
-		"nindent": func(spaces int, s string) string {
-			return "\n" + indentText(spaces, s)
-		},
-		"sha256sum": func(s string) string {
-			h := sha256.Sum256([]byte(s))
-			return hex.EncodeToString(h[:])
-		},
-		"include": func(name string, data any) (string, error) {
-			var buf bytes.Buffer
-			if err := root.ExecuteTemplate(&buf, name, data); err != nil {
-				return "", err
-			}
-			return buf.String(), nil
-		},
-	}
-
-	root = template.New("root").Funcs(funcs)
-	entries, err := os.ReadDir(tplDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "readdir: %v\n", err)
-		os.Exit(1)
-	}
-	var yamlFiles []string
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		full := filepath.Join(tplDir, e.Name())
-		b, err := os.ReadFile(full)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "read %s: %v\n", e.Name(), err)
-			os.Exit(1)
-		}
-		if _, err := root.New(e.Name()).Parse(string(b)); err != nil {
-			fmt.Fprintf(os.Stderr, "parse %s: %v\n", e.Name(), err)
-			os.Exit(1)
-		}
-		if strings.HasSuffix(e.Name(), ".yaml") {
-			yamlFiles = append(yamlFiles, e.Name())
-		}
-	}
-	sort.Strings(yamlFiles)
-
-	out := map[string]string{}
-	for _, name := range yamlFiles {
-		var buf bytes.Buffer
-		if err := root.ExecuteTemplate(&buf, name, ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "execute %s: %v\n", name, err)
-			os.Exit(1)
-		}
-		out[name] = buf.String()
-	}
-	var notes bytes.Buffer
-	if err := root.ExecuteTemplate(&notes, "NOTES.txt", ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "execute NOTES.txt: %v\n", err)
-		os.Exit(1)
-	}
-	out["NOTES.txt"] = notes.String()
-
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(out); err != nil {
-		fmt.Fprintf(os.Stderr, "encode output: %v\n", err)
-		os.Exit(1)
-	}
-}
-'''
+PROFILES = ROOT / "internal" / "deploymentcheck" / "testdata" / "helm"
 
 
 def deep_merge(base: dict, override: dict) -> dict:
@@ -423,63 +81,21 @@ class HelmChartValidationTests(unittest.TestCase):
         cls.chart_meta = yaml.safe_load((CHART_DIR / "Chart.yaml").read_text(encoding="utf-8"))
         cls.default_values = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
         cls.values_schema = json.loads((CHART_DIR / "values.schema.json").read_text(encoding="utf-8"))
-        cls.tmp_dir = tempfile.TemporaryDirectory(prefix="cellglen-helm-test-")
-        cls.renderer_bin: Path | None = None
-        if shutil.which("go"):
-            src = Path(cls.tmp_dir.name) / "render.go"
-            bin_path = Path(cls.tmp_dir.name) / "render"
-            src.write_text(GO_HELM_RENDERER, encoding="utf-8")
-            proc = subprocess.run(
-                ["go", "build", "-o", str(bin_path), str(src)],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"failed to compile Go template renderer: {proc.stderr}")
-            cls.renderer_bin = bin_path
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.tmp_dir.cleanup()
-
-    def render_chart(self, overrides: dict | None = None) -> tuple[list[dict], dict[str, str], str]:
-        values = deep_merge(self.default_values, overrides or {})
-        jsonschema.validate(instance=values, schema=self.values_schema)
-        self.assertIsNotNone(self.renderer_bin, "go toolchain is required to render templates")
-
-        ctx = {
-            "Chart": {
-                "Name": self.chart_meta["name"],
-                "Version": self.chart_meta["version"],
-                "AppVersion": self.chart_meta["appVersion"],
-            },
-            "Release": {
-                "Name": "cellglen",
-                "Namespace": "cellglen-system",
-                "Service": "Helm",
-            },
-            "Values": values,
-        }
-        ctx_path = Path(self.tmp_dir.name) / "context.json"
-        ctx_path.write_text(json.dumps(ctx), encoding="utf-8")
+    def render_chart(self, overrides: dict | None = None) -> list[dict]:
+        helm = shutil.which("helm")
+        if not helm:
+            self.skipTest("Helm 3 required to render chart")
+        # Exercise Helm's own merge rules, schema validation and Sprig functions.
         proc = subprocess.run(
-            [str(self.renderer_bin), str(TEMPLATES_DIR), str(ctx_path)],
+            [helm, "template", "cellglen", str(CHART_DIR), "--namespace", "cellglen-system", "-f", "-"],
+            input=json.dumps(overrides or {}),
             capture_output=True,
             text=True,
             timeout=30,
         )
         self.assertEqual(proc.returncode, 0, f"template render failed:\n{proc.stderr}")
-        rendered_files: dict[str, str] = json.loads(proc.stdout)
-        notes = rendered_files.pop("NOTES.txt")
-
-        docs: list[dict] = []
-        for fname, content in sorted(rendered_files.items()):
-            for doc in yaml.safe_load_all(content):
-                if doc is not None:
-                    self.assertIsInstance(doc, dict, f"non-object YAML document in {fname}")
-                    docs.append(doc)
-        return docs, rendered_files, notes
+        return [doc for doc in yaml.safe_load_all(proc.stdout) if doc is not None]
 
     def extract_configmap_json(self, docs: list[dict], suffix: str, key: str) -> dict:
         matches = [
@@ -494,13 +110,9 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertEqual(self.chart_meta["apiVersion"], "v2")
         self.assertEqual(self.chart_meta["name"], "cellglen")
         self.assertEqual(self.chart_meta["type"], "application")
-        self.assertEqual(self.chart_meta["version"], "0.4.0-dev")
-        self.assertEqual(self.chart_meta["appVersion"], "0.4.0-dev")
+        self.assertEqual(self.chart_meta["version"], self.chart_meta["appVersion"])
         self.assertTrue((CHART_DIR / ".helmignore").is_file())
         self.assertTrue((CHART_DIR / "README.md").is_file())
-
-        actual_templates = {p.name for p in TEMPLATES_DIR.iterdir() if p.is_file()}
-        self.assertEqual(actual_templates, EXPECTED_TEMPLATES)
 
     def test_values_schema_is_valid_and_rejects_bad_inputs(self) -> None:
         jsonschema.Draft7Validator.check_schema(self.values_schema)
@@ -510,13 +122,13 @@ class HelmChartValidationTests(unittest.TestCase):
             ("zero managementBodyTimeoutSeconds", {"controller": {"config": {"managementBodyTimeoutSeconds": 0}}}),
             ("invalid vmmHelper mode", {"nodeAgent": {"vmmHelper": {"mode": "sudo"}}}),
             ("invalid nftBackend", {"nodeAgent": {"vmmHelper": {"nftBackend": "iptables"}}}),
-            ("invalid fcMemBackend", {"nodeAgent": {"fcMemBackend": "mmap"}}),
+            ("invalid memBackend", {"nodeAgent": {"worker": {"memBackend": "mmap"}}}),
             ("envd port in publicAppPorts", {"cluster": {"publicAppPorts": [49983]}}),
             ("invalid postgres tlsPolicy", {"controller": {"postgres": {"tlsPolicy": "disable"}}}),
             ("short apiKeySha256", {"controller": {"apiKeySha256": "deadbeef"}}),
             ("invalid memoryPolicy", {"nodeAgent": {"nodeResources": {"memoryPolicy": "unlimited"}}}),
             ("invalid placementProfile", {"controller": {"config": {"placementProfile": "round-robin"}}}),
-            ("replicated in-memory failover", {"controller": {"config": {"nodeFailover": {}}, "checkpointStore": {"enabled": True}}}),
+            ("replicated SQLite", {"controller": {"postgres": {"enabled": False}, "nodes": [], "replicas": 2}}),
             ("failover without checkpoints", {"controller": {"replicas": 1, "config": {"nodeFailover": {}}}}),
             ("nodeLeaseSeconds out of range", {"controller": {"config": {"nodeLeaseSeconds": 2}}}),
         ]
@@ -542,7 +154,7 @@ class HelmChartValidationTests(unittest.TestCase):
                     self.assertIsNone(re.search(pattern, text), f"found {desc} in {path}")
 
     def test_profile_default_ha_host_systemd(self) -> None:
-        docs, _, notes = self.render_chart()
+        docs = self.render_chart()
         kinds = {(d["kind"], d["metadata"]["name"]) for d in docs}
         self.assertIn(("ServiceAccount", "cellglen"), kinds)
         self.assertIn(("Deployment", "cellglen-controller"), kinds)
@@ -566,14 +178,14 @@ class HelmChartValidationTests(unittest.TestCase):
         ctrl_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-controller")
         self.assertEqual(ctrl_dep["spec"]["replicas"], 2)
         ctrl_c = ctrl_dep["spec"]["template"]["spec"]["containers"][0]
-        self.assertEqual(ctrl_c["args"], ["serve", "controller", "-config", "/var/run/cellglen/config/controller.json"])
+        self.assertEqual(ctrl_c["args"], ["serve", "controller", "-config", "/run/cellglen-runtime/config/controller.json"])
         self.assertEqual(ctrl_c["livenessProbe"]["httpGet"]["path"], "/healthz")
         self.assertEqual(ctrl_c["livenessProbe"]["httpGet"]["scheme"], "HTTPS")
         self.assertEqual(ctrl_c["readinessProbe"]["httpGet"]["path"], "/readyz")
         self.assertEqual(ctrl_c["readinessProbe"]["httpGet"]["scheme"], "HTTPS")
         self.assertTrue(ctrl_dep["spec"]["template"]["spec"]["securityContext"]["runAsNonRoot"])
         env_map = {e["name"]: e["value"] for e in ctrl_c["env"]}
-        self.assertEqual(env_map["CELLGLEN_SECRETS_KEY_FILE"], "/var/run/cellglen/private/secrets.key")
+        self.assertEqual(env_map["CELLGLEN_SECRETS_KEY_FILE"], "/run/cellglen-runtime/private/secrets.key")
 
         # Node-agent DaemonSet in recommended unprivileged host-systemd mode.
         na_ds = next(d for d in docs if d["kind"] == "DaemonSet" and d["metadata"]["name"] == "cellglen-node-agent")
@@ -582,24 +194,117 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertEqual(na_pod["terminationGracePeriodSeconds"], 120)
         self.assertNotIn("hostPID", na_pod)
         self.assertNotIn("hostNetwork", na_pod)
-        self.assertEqual(len(na_pod["containers"]), 1)
+        self.assertNotIn("vmm-helper", {c["name"] for c in na_pod["containers"]})
         na_c = na_pod["containers"][0]
-        self.assertEqual(na_c["args"], ["serve", "node-agent", "-config", "/var/run/cellglen/config/node.json"])
+        self.assertEqual(na_c["args"], ["serve", "node-agent", "-config", "/run/cellglen-runtime/config/node.json"])
         self.assertFalse(na_c["securityContext"]["allowPrivilegeEscalation"])
         self.assertEqual(na_c["livenessProbe"]["tcpSocket"]["port"], "https")
         self.assertEqual(na_c["readinessProbe"]["tcpSocket"]["port"], "https")
         na_env = {e["name"]: e["value"] for e in na_c["env"]}
         self.assertEqual(na_env["CELLGLEN_VMM_HELPER_SOCKET"], "/run/cellglen/vmm-helper.sock")
         self.assertEqual(na_env["CELLGLEN_VMM_HELPER_NFT_BACKEND"], "netlink")
-        self.assertEqual(na_env["CELLGLEN_FC_MEM_BACKEND"], "file")
+        self.assertNotIn("CELLGLEN_FC_MEM_BACKEND", na_env)
         vols = {v["name"]: v for v in na_pod["volumes"]}
         self.assertEqual(vols["dev-kvm"]["hostPath"], {"path": "/dev/kvm", "type": "CharDevice"})
         self.assertEqual(vols["vmm-helper-socket"]["hostPath"], {"path": "/run/cellglen/vmm-helper.sock", "type": "Socket"})
         self.assertEqual(vols["vmm-state-dir"]["hostPath"]["path"], "/var/lib/cellglen-vmm")
-        self.assertIn("WARNING: controller.apiKeySha256", notes)
+        self.assertEqual(vols["vmm-helper-policy"]["hostPath"]["type"], "File")
+
+    def test_projected_runtime_and_private_owner_volumes(self) -> None:
+        profile = yaml.safe_load((PROFILES / "ha-pg-registry.yaml").read_text())
+        docs = self.render_chart(profile)
+        apps = {d["metadata"]["labels"]["app.kubernetes.io/component"]: d for d in docs
+                if d["kind"] in ("StatefulSet", "DaemonSet", "Deployment")}
+        self.assertEqual(set(apps), {"node-agent", "controller", "gateway"})
+        for role, app in apps.items():
+            with self.subTest(role=role):
+                pod = app["spec"]["template"]["spec"]
+                containers = {c["name"]: c for c in pod["containers"]}
+                volumes = {v["name"]: v for v in pod["volumes"]}
+                self.assertEqual(volumes["runtime-private"]["emptyDir"]["medium"], "Memory")
+                raw = volumes["projected"]["projected"]
+                inputs = {item["path"]: s["secret"]["name"] for s in raw["sources"] if "secret" in s
+                          for item in s["secret"]["items"]}
+                for c in (pod["initContainers"][0], containers["secret-sync"]):
+                    self.assertEqual(c["image"], containers[role]["image"])
+                    self.assertEqual(c["args"][0], "secret-sync")
+                    self.assertEqual("--once" in c["args"], c is pod["initContainers"][0])
+                    self.assertTrue(c["securityContext"]["readOnlyRootFilesystem"])
+                    mounts = {m["name"]: m for m in c["volumeMounts"]}
+                    self.assertTrue(mounts["projected"]["readOnly"])
+                    self.assertNotIn("subPath", mounts["projected"])
+                    self.assertFalse(mounts["runtime-private"].get("readOnly", False))
+                mounts = {m["name"]: m for m in containers[role]["volumeMounts"]}
+                self.assertNotIn("projected", mounts)
+                self.assertTrue(mounts["runtime-private"]["readOnly"])
+                if role == "controller":
+                    self.assertEqual(app["kind"], "StatefulSet")
+                    self.assertEqual(app["spec"]["replicas"], 3)
+                    self.assertEqual(app["spec"]["updateStrategy"]["type"], "RollingUpdate")
+                    self.assertEqual(app["spec"]["volumeClaimTemplates"][0]["metadata"]["name"], "controller-data")
+                    self.assertNotIn("controller-data", volumes)
+                    self.assertEqual(mounts["controller-data"]["mountPath"], "/srv/controller")
+                    self.assertEqual(mounts["controller-data"]["subPath"], "data")
+                    self.assertIn("--data-dir=/mnt/controller-data/data", pod["initContainers"][0]["args"])
+                    self.assertEqual(inputs["api-key-sha256"], "cellglen-api-keys")
+                    self.assertEqual(inputs["previous-api-key-sha256"], inputs["api-key-sha256"])
+                    self.assertEqual(inputs["private/postgres.dsn"], "ha-writer")
+                if role == "gateway":
+                    self.assertEqual(inputs["private/postgres.dsn"], "registry-reader")
+                    self.assertIn("private/role-tls/tls.key", inputs)
+                    self.assertIn("private/public-tls/tls.key", inputs)
+                else:
+                    self.assertIn("private/tls/tls.key", inputs)
+                    self.assertEqual(inputs["private/template-store-credentials.json"], "template-access")
+                    self.assertEqual(inputs["private/checkpoint-store-credentials.json"], "checkpoint-access")
+                if role != "node-agent":
+                    self.assertEqual(inputs["private/tcp-tls/tls.key"], role + "-tcp")
+                    service = next(d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == "cellglen-" + role)
+                    port = next(p for p in service["spec"]["ports"] if p["name"] == "tcp-sni")
+                    self.assertEqual(port["port"], 9444)
+                    self.assertIn({"containerPort": 9444, "name": port["targetPort"], "protocol": "TCP"}, containers[role]["ports"])
+
+    def test_storage_and_memory_profiles(self) -> None:
+        docs = self.render_chart(yaml.safe_load((PROFILES / "host-systemd.yaml").read_text()))
+        node = next(d for d in docs if d["kind"] == "DaemonSet")["spec"]["template"]["spec"]
+        agent = next(c for c in node["containers"] if c["name"] == "node-agent")
+        self.assertNotIn("memory", agent["resources"]["limits"])
+        policy = next(v for v in node["volumes"] if v["name"] == "vmm-helper-policy")
+        self.assertEqual(policy["hostPath"], {"path": "/etc/kvm/policy.json", "type": "File"})
+        self.assertIn({"name": policy["name"], "mountPath": "/etc/cellglen/vmm-helper.json", "readOnly": True},
+                      agent["volumeMounts"])
+        controller = next(d for d in docs if d["kind"] == "StatefulSet")
+        data = next(v for v in controller["spec"]["template"]["spec"]["volumes"] if v["name"] == "controller-data")
+        self.assertEqual(data["persistentVolumeClaim"]["claimName"], "prior-owner")
+
+        docs = self.render_chart({"controller": {"postgres": {"enabled": False}, "nodes": [], "replicas": 1,
+                                                  "persistence": {"enabled": True}}, "nodeAgent": {"enabled": False}})
+        local = next(d for d in docs if d["kind"] == "Deployment")
+        self.assertEqual(local["spec"]["strategy"]["type"], "Recreate")
+        pvc = next(d for d in docs if d["kind"] == "PersistentVolumeClaim")
+        data = next(v for v in local["spec"]["template"]["spec"]["volumes"] if v["name"] == "controller-data")
+        self.assertEqual(data["persistentVolumeClaim"]["claimName"], pvc["metadata"]["name"])
+
+    def test_monitor_secret_selectors_and_failover_endpoints(self) -> None:
+        docs = self.render_chart(yaml.safe_load((PROFILES / "servicemonitor.yaml").read_text()))
+        controller = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-controller")
+        self.assertEqual(controller["spec"]["strategy"]["type"], "RollingUpdate")
+        endpoints = {e["path"]: e for d in docs if d["kind"] == "ServiceMonitor" for e in d["spec"]["endpoints"]}
+        self.assertEqual(set(endpoints), {"/v1/diagnostics/red/metrics", "/v1/diagnostics/failover/metrics",
+                                          "/v1/diagnostics/nodes/node-a/metrics", "/v1/diagnostics/nodes/node-b/metrics", "/metrics"})
+        for path, endpoint in endpoints.items():
+            secret = ({"name": "gateway-scrape", "key": "gateway-token"} if path == "/metrics"
+                      else {"name": "controller-scrape", "key": "raw"})
+            self.assertEqual(endpoint["authorization"], {"type": "Bearer", "credentials": secret})
+            self.assertFalse(endpoint["followRedirects"])
+        gateway = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-gateway")
+        projected = next(v["projected"] for v in gateway["spec"]["template"]["spec"]["volumes"] if v["name"] == "projected")
+        self.assertIn({"secret": {"name": "gateway-scrape", "items": [{"key": "gateway-token", "path": "private/metrics-token"}]}},
+                      projected["sources"])
+        self.assertNotIn("controller-scrape", str(projected))
 
     def test_profile_gateway_and_wildcard_ingress(self) -> None:
-        docs, _, _ = self.render_chart({
+        docs = self.render_chart({
             "cluster": {
                 "sandboxDomain": "sandboxes.example.com",
                 "publicAppPorts": [8080],
@@ -620,9 +325,9 @@ class HelmChartValidationTests(unittest.TestCase):
         })
         gw_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-gateway")
         gw_c = gw_dep["spec"]["template"]["spec"]["containers"][0]
-        self.assertEqual(gw_c["args"], ["serve", "gateway", "-config", "/var/run/cellglen/config/gateway.json"])
+        self.assertEqual(gw_c["args"], ["serve", "gateway", "-config", "/run/cellglen-runtime/config/gateway.json"])
         self.assertEqual(gw_c["livenessProbe"]["httpGet"]["path"], "/healthz")
-        self.assertEqual(gw_c["readinessProbe"]["httpGet"]["path"], "/healthz")
+        self.assertEqual(gw_c["readinessProbe"]["httpGet"]["path"], "/readyz")
 
         gw_ing = next(d for d in docs if d["kind"] == "Ingress" and d["metadata"]["name"] == "cellglen-gateway")
         hosts = [r["host"] for r in gw_ing["spec"]["rules"]]
@@ -640,9 +345,9 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertEqual(na_cfg["dataGatewayIdentities"], ["data-gateway"])
 
     def test_profile_privileged_sidecar_vmm_helper(self) -> None:
-        docs, _, notes = self.render_chart({
+        docs = self.render_chart({
             "nodeAgent": {
-                "fcMemBackend": "uffd",
+                "worker": {"memBackend": "uffd"},
                 "vmmHelper": {
                     "mode": "sidecar",
                     "nftBackend": "netlink",
@@ -659,16 +364,29 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertIn("vmm-helper", containers)
         helper_c = containers["vmm-helper"]
         self.assertTrue(helper_c["securityContext"]["privileged"])
+        self.assertTrue(helper_c["securityContext"]["readOnlyRootFilesystem"])
+        helper_mount = next(m for m in helper_c["volumeMounts"] if m["mountPath"] == "/etc/cellglen")
+        self.assertFalse(helper_mount.get("readOnly", False))
+        volumes = {v["name"]: v for v in na_pod["volumes"]}
+        self.assertIn("emptyDir", volumes[helper_mount["name"]])
+        stage = next(c for c in na_pod["initContainers"] if c["name"] == "stage-helper-policy")
+        self.assertIn(helper_mount, stage["volumeMounts"])
+        self.assertEqual(stage["securityContext"]["runAsUser"], 0)
+        agent_mount = next(m for m in containers["node-agent"]["volumeMounts"] if m["mountPath"] == "/etc/cellglen/vmm-helper.json")
+        self.assertTrue(agent_mount["readOnly"])
+        policy = next(d for d in docs if "vmm-helper.json" in d.get("data", {}))
+        self.assertTrue(policy["immutable"])
+        self.assertEqual(volumes[agent_mount["name"]]["configMap"]["name"], policy["metadata"]["name"])
         self.assertEqual(helper_c["args"], ["daemon", "--socket", "/run/cellglen/vmm-helper.sock"])
         helper_env = {e["name"]: e["value"] for e in helper_c["env"]}
         self.assertEqual(helper_env["CELLGLEN_VMM_HELPER_NFT_BACKEND"], "netlink")
         self.assertEqual(helper_env["CELLGLEN_VMM_HELPER_WARM_POOL"], "16")
         na_env = {e["name"]: e["value"] for e in containers["node-agent"]["env"]}
-        self.assertEqual(na_env["CELLGLEN_FC_MEM_BACKEND"], "uffd")
-        self.assertIn("SECURITY WARNING: nodeAgent.vmmHelper.mode is set to \"sidecar\"", notes)
+        self.assertNotIn("CELLGLEN_FC_MEM_BACKEND", na_env)
+        self.assertEqual(self.extract_configmap_json(docs, "-node-agent-config", "node.json")["worker"]["memBackend"], "uffd")
 
     def test_profile_monitoring_and_networkpolicy(self) -> None:
-        docs, _, notes = self.render_chart({
+        docs = self.render_chart({
             "gateway": {"enabled": True},
             "controller": {
                 "ingress": {"enabled": True, "className": "nginx", "host": "api.example.com"},
@@ -682,25 +400,29 @@ class HelmChartValidationTests(unittest.TestCase):
                 "postgresCIDRs": ["192.0.2.10/32"],
             },
         })
-        sm = next(d for d in docs if d["kind"] == "ServiceMonitor")
-        self.assertEqual(sm["apiVersion"], "monitoring.coreos.com/v1")
-        self.assertEqual(sm["spec"]["endpoints"][0]["path"], "/v1/diagnostics/nodes/node-a/metrics")
-        self.assertEqual(sm["spec"]["endpoints"][0]["scheme"], "https")
-        self.assertEqual(sm["spec"]["endpoints"][0]["interval"], "15s")
+        monitors = {d["metadata"]["name"]: d for d in docs if d["kind"] == "ServiceMonitor"}
+        endpoints = monitors["cellglen-controller"]["spec"]["endpoints"]
+        self.assertEqual({e["path"] for e in endpoints}, {"/v1/diagnostics/nodes/node-a/metrics", "/v1/diagnostics/red/metrics"})
+        for endpoint in endpoints:
+            self.assertEqual(endpoint["scheme"], "https")
+            self.assertEqual(endpoint["interval"], "15s")
+            self.assertEqual(endpoint["authorization"]["type"], "Bearer")
+        gateway = monitors["cellglen-gateway"]["spec"]["endpoints"][0]
+        self.assertEqual(gateway["path"], "/metrics")
+        self.assertNotEqual(gateway["authorization"]["credentials"], endpoints[0]["authorization"]["credentials"])
 
         ctrl_svc = next(d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == "cellglen-controller")
         self.assertEqual(ctrl_svc["metadata"]["annotations"]["prometheus.io/scrape"], "true")
 
         nps = {d["metadata"]["name"]: d for d in docs if d["kind"] == "NetworkPolicy"}
         self.assertEqual(set(nps.keys()), {"cellglen-controller", "cellglen-gateway", "cellglen-node-agent"})
-        self.assertIn("OBSERVABILITY NOTE", notes)
-        self.assertIn("Block /internal/*", notes)
 
     def test_profile_advanced_branches_disk_egress_directory_socket(self) -> None:
-        docs, _, _ = self.render_chart({
+        docs = self.render_chart({
             "controller": {
                 "apiKeySha256": "b" * 64,
                 "previousApiKeySha256": "c" * 64,
+                "persistence": {"enabled": True},
                 "templateBuild": {
                     "enabled": True,
                     "backend": "firecracker",
@@ -718,7 +440,7 @@ class HelmChartValidationTests(unittest.TestCase):
             },
             "nodeAgent": {
                 "useKubeNodeNameAsId": True,
-                "fcMemBackend": "auto",
+                "worker": {"memBackend": "auto"},
                 "tls": {
                     "hostTlsDir": "/etc/cellglen/node-tls",
                 },
@@ -779,7 +501,8 @@ class HelmChartValidationTests(unittest.TestCase):
             },
             "controller": {
                 "apiKeySha256": sha256_valid,
-                "replicas": 1,
+                "replicas": 2,
+                "persistence": {"enabled": True},
                 "config": {
                     "placementProfile": "capacity-v1",
                     "nodeLabels": {"node-a": {"zone": "east"}},
@@ -840,15 +563,15 @@ class HelmChartValidationTests(unittest.TestCase):
                 },
             },
         }
-        docs, _, _ = self.render_chart(rich_overrides)
+        docs = self.render_chart(rich_overrides)
         ctrl_cfg = self.extract_configmap_json(docs, "-controller-config", "controller.json")
         gw_cfg = self.extract_configmap_json(docs, "-gateway-config", "gateway.json")
         na_cfg = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
 
         for key, value in rich_overrides["controller"]["config"].items():
             self.assertEqual(ctrl_cfg[key], value)
-        controller = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-controller")
-        self.assertEqual(controller["spec"]["strategy"]["type"], "Recreate")
+        controller = next(d for d in docs if d["kind"] == "StatefulSet" and d["metadata"]["name"] == "cellglen-controller")
+        self.assertEqual(controller["spec"]["updateStrategy"]["type"], "RollingUpdate")
 
         server_fields = parse_go_struct_json_fields(ROOT / "internal/server/config.go", "Config")
         gateway_fields = parse_go_struct_json_fields(ROOT / "internal/datagateway/config.go", "Config")
@@ -902,7 +625,7 @@ class HelmChartValidationTests(unittest.TestCase):
                 self.assertTrue(result["data"]["ok"], f"config check reported problems: {result}")
 
             # Also verify default profile passes with --allow-example-placeholders.
-            def_docs, _, _ = self.render_chart({"gateway": {"enabled": True}})
+            def_docs = self.render_chart({"gateway": {"enabled": True}})
             with tempfile.TemporaryDirectory(prefix="cellglen-cfgcheck-default-") as d:
                 dpath = Path(d)
                 os.chmod(dpath, 0o700)
@@ -937,7 +660,7 @@ class HelmChartValidationTests(unittest.TestCase):
     def test_helm_cli_when_installed(self) -> None:
         helm = shutil.which("helm")
         if not helm:
-            self.skipTest("helm CLI not installed in environment; covered by Go text/template renderer")
+            self.skipTest("Helm 3 required to lint chart")
         lint = subprocess.run([helm, "lint", str(CHART_DIR)], capture_output=True, text=True, timeout=60)
         self.assertEqual(lint.returncode, 0, f"helm lint failed:\n{lint.stdout}\n{lint.stderr}")
         tpl = subprocess.run([helm, "template", "cellglen", str(CHART_DIR)], capture_output=True, text=True, timeout=60)

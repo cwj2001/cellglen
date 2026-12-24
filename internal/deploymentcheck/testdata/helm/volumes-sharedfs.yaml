@@ -1,0 +1,42 @@
+cluster:
+  sandboxDomain: apps.example.test
+  publicAppPorts: [8080]
+controller:
+  config:
+    volumes: {enabled: true, backend: object}
+    nodeTaints:
+      node-a: [{key: gpu, value: reserved, effect: PreferNoSchedule}]
+  checkpointStore: &store
+    enabled: true
+    endpoint: https://s3.example.test
+    bucket: fleet-storage
+    region: us-east-1
+    prefix: prod
+    existingCredentialsSecret: volume-access
+nodeAgent:
+  postgres: {existingSecret: node-volumes}
+  checkpointStore: *store
+  config:
+    httpPorts: [8080, 9000]
+    volumes: {backend: object, objectPrefix: prod/volume-store, maxTotalBytes: 8589934592}
+    sharedChunkCacheBytes: 134217728
+    enableRangeUffdRestore: true
+    autoPauseRetentionSeconds: 900
+    maxAsyncQueued: 96
+    maxConcurrentGuestRequests: 48
+    eventSink: {jsonlPath: /var/lib/cellglen/events.jsonl, queueSize: 512, batchSize: 10, flushIntervalMs: 100}
+    conditions: {memoryPressurePercent: 90, diskPressurePercent: 85, checkHelperBinary: true}
+    psi: {enabled: true, cgroupRoot: /sys/fs/cgroup, memoryHighEnter: 8}
+    tieredDemotion: {tier1HighRAMPercent: 75, maxConcurrentDemotions: 3}
+    balloonReclaim: {maxReclaimRatio: 0.4, sweepIntervalSeconds: 10}
+  worker:
+    balloon: {amount_mib: 32, deflate_on_oom: true, stats_polling_interval_s: 5}
+    sharedFS:
+      enabled: true
+      exports:
+        - {name: models, hostPath: /srv/models}
+        - {name: scratch, hostPath: /srv/scratch, readOnly: false, maxBytes: 1073741824}
+gateway:
+  enabled: true
+networkPolicy:
+  enabled: true

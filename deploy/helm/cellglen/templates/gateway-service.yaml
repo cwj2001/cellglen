@@ -24,6 +24,12 @@ spec:
       port: {{ .Values.gateway.service.port }}
       targetPort: https
       protocol: TCP
+    {{- if .Values.gateway.config.tcpListenAddr }}
+    - name: tcp-sni
+      port: {{ include "cellglen.tcpPort" .Values.gateway }}
+      targetPort: tcp-sni
+      protocol: TCP
+    {{- end }}
   selector:
     {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "gateway") | nindent 4 }}
 {{- end }}

@@ -1,0 +1,57 @@
+cluster:
+  sandboxDomain: apps.example.test
+controller:
+  replicas: 3
+  nodes: []
+  postgres: {existingSecret: ha-writer, schema: fleet}
+  persistence: {enabled: true, storageClassName: fast, size: 20Gi}
+  config:
+    dataDir: /srv/controller
+    nodeRegistry: {enabled: true, pollIntervalSeconds: 7}
+    placementProfile: capacity-v1
+    placementP2C: true
+    maxAsyncQueued: 100
+    maxConcurrentCreates: 24
+    maxConcurrentTCPTunnels: 64
+    allowedWebSocketOrigins: [https://ui.example.test]
+    tcpListenAddr: "0.0.0.0:9444"
+    tcpDomain: tcp.example.test
+    phaseTrace: true
+    managementBodyTimeoutSeconds: 45
+    burstPressure: {rateHalfLife: 10s}
+    writeGuard: {maxConcurrentWrites: 12, maxStoreWriteLatency: 500ms}
+    eventSink: {httpEndpoint: https://events.example.test/ingest}
+    nodeFailover: {leaseTTL: 120000000000, maxConcurrentRelocations: 2}
+  tcpTls: {existingSecret: controller-tcp}
+  checkpointStore: &store
+    enabled: true
+    endpoint: https://s3.example.test
+    bucket: fleet-checkpoints
+    region: us-east-1
+    existingCredentialsSecret: checkpoint-access
+    parallelZstdWorkers: 4
+  templateBuild:
+    enabled: true
+    store: &templates
+      s3:
+        <<: *store
+        bucket: fleet-templates
+        existingCredentialsSecret: template-access
+    firecracker: {vsock: true, volumeSlots: 2}
+nodeAgent:
+  checkpointStore: *store
+  templateStore:
+    <<: *templates
+    enabled: true
+gateway:
+  enabled: true
+  nodes: []
+  postgres: {existingSecret: registry-reader, dsnKey: readonly.dsn}
+  tcpTls: {existingSecret: gateway-tcp}
+  config:
+    nodeRegistry: {enabled: true, pollIntervalSeconds: 9}
+    maxConcurrentTCPTunnels: 32
+    allowedWebSocketOrigins: [https://ui.example.test]
+    tcpListenAddr: "0.0.0.0:9444"
+    tcpDomain: tcp.example.test
+networkPolicy: {enabled: true, postgresCIDRs: [192.0.2.8/32]}

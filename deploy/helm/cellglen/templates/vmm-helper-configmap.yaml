@@ -1,0 +1,16 @@
+{{- if and .Values.nodeAgent.enabled (eq .Values.nodeAgent.vmmHelper.mode "sidecar") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cellglen.jailConfigName" . }}
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "node-agent") | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+immutable: true
+data:
+  vmm-helper.json: |
+    {{- include "cellglen.jailConfig" . | nindent 4 }}
+{{- end }}
