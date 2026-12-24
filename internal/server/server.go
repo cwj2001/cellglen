@@ -227,6 +227,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	s.background.Go(func() { s.refreshManagedTemplates(loopCtx) })
 	if s.volumes != nil {
 		s.background.Go(func() { s.volumes.manager.RunLeaseCleanup(loopCtx) })
+		s.background.Go(func() { s.volumes.manager.RunObjectSweep(loopCtx) })
 	}
 	s.startPolicyReconciliation(loopCtx)
 	if s.directory != nil {

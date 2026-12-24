@@ -61,6 +61,9 @@ func ValidateDiagnosticResult(q diagnostics.Query, n diagnostics.Node) bool {
 	if !validEgressAdmissionReason(n.AdmissionReasonCode) || q.Kind != "summary" && n.AdmissionReasonCode != "" {
 		return false
 	}
+	if n.VolumeRenewal != nil && ((q.Kind != "summary" && q.Kind != "sandbox") || !validVolumeRenewalObservation(*n.VolumeRenewal)) {
+		return false
+	}
 	if !n.Truncated && n.NextCursor != "" || n.NextCursor != "" && len(n.Operations)+len(n.Backlog) == 0 || n.Truncated && n.Availability == "available" && n.NextCursor == "" || q.Kind != "backlog" && len(n.Backlog) != 0 {
 		return false
 	}

@@ -77,6 +77,23 @@ func (c *MinIOObjectClient) DeleteObject(ctx context.Context, key string) error 
 	return minioError(c.client.RemoveObject(ctx, c.bucket, key, minio.RemoveObjectOptions{}))
 }
 
+func (c *MinIOObjectClient) listObjectPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var objects []ObjectInfo
+	opts := minio.ListObjectsOptions{Prefix: prefix, StartAfter: after, Recursive: true, MaxKeys: limit + 1}
+	for info := range c.client.ListObjects(ctx, c.bucket, opts) {
+		if info.Err != nil {
+			return nil, "", minioError(info.Err)
+		}
+		if len(objects) == limit {
+			return objects, objects[len(objects)-1].Key, nil
+		}
+		objects = append(objects, ObjectInfo{Key: info.Key, Size: info.Size, ETag: info.ETag, LastModified: info.LastModified})
+	}
+	return objects, "", ctx.Err()
+}
+
 func (c *MinIOObjectClient) ListObjects(ctx context.Context, prefix string) ([]ObjectInfo, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

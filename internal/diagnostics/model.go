@@ -113,6 +113,18 @@ type BacklogItem struct {
 	Owner      *core.ExecutionOwner `json:"owner,omitempty"`
 }
 
+// VolumeRenewal summarizes the node's (or selected sandbox's) latest local
+// lease-renewal observations. ConsecutiveFailures is the maximum across the
+// included leases; FenceRisk includes a confirmed loss of lease authority.
+// LastErrorCode is a fixed code, never a datastore error string.
+type VolumeRenewal struct {
+	ConsecutiveFailures int        `json:"consecutiveFailures"`
+	FenceRisk           bool       `json:"fenceRisk"`
+	LastErrorCode       string     `json:"lastErrorCode,omitempty"`
+	LastFailureAt       *time.Time `json:"lastFailureAt,omitempty"`
+	LastSuccessAt       *time.Time `json:"lastSuccessAt,omitempty"`
+}
+
 // Node is an observational projection, not a completion witness or an atomic
 // cross-authority cut. Pagination does not promise history across requests.
 type Node struct {
@@ -122,6 +134,7 @@ type Node struct {
 	Availability        string              `json:"availability"`
 	ReasonCode          string              `json:"reasonCode,omitempty"`
 	AdmissionReasonCode string              `json:"admissionReasonCode,omitempty"`
+	VolumeRenewal       *VolumeRenewal      `json:"volumeRenewal,omitempty"`
 	Capacity            *Capacity           `json:"capacity,omitempty"`
 	Sandbox             *Sandbox            `json:"sandbox,omitempty"`
 	Operations          []Operation         `json:"operations"`

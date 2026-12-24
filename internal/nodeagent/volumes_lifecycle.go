@@ -31,6 +31,8 @@ type VolumeNodeConfig struct {
 	PostgresTLSPolicy string `json:"postgresTlsPolicy,omitempty"`
 	MaxTotalBytes     int64  `json:"maxTotalBytes,omitempty"`
 	ObjectPrefix      string `json:"objectPrefix,omitempty"`
+	// ObjectSweep is for an exclusive object prefix with a node-owned SQLite catalog.
+	ObjectSweep bool `json:"objectSweep,omitempty"`
 	// Manager is a caller-owned catalog and driver for embedded operation.
 	Manager *volumes.Manager `json:"-"`
 	// Store and ObjectClient are caller-owned alternatives to node-local storage.
@@ -78,6 +80,7 @@ type volumeBinding struct {
 	slot     int
 	detached bool // Host I/O has stopped; only publication/lease cleanup remains.
 	abort    bool
+	renewal  volumeRenewal
 }
 
 func (b *volumeBinding) attachment() SandboxVolumeAttachment {
@@ -97,6 +100,9 @@ type sandboxVolumes struct {
 }
 
 func (a *Agent) openVolumeManager(ctx context.Context, cfg VolumeNodeConfig) error {
+	if cfg.ObjectSweep && (cfg.Manager != nil || cfg.Store != nil || cfg.PostgresDSNFile != "") {
+		return errors.New("node object sweep requires a node-owned catalog; configure it on the controller for shared volumes")
+	}
 	if cfg.Manager != nil {
 		a.volumeMgr = cfg.Manager
 		return nil
@@ -185,7 +191,7 @@ func (a *Agent) openVolumeManager(ctx context.Context, cfg VolumeNodeConfig) err
 		}
 		a.volumeStore = catalog
 	}
-	a.volumeMgr, err = volumes.NewManager(volumes.ManagerConfig{Store: catalog, Driver: driver})
+	a.volumeMgr, err = volumes.NewManager(volumes.ManagerConfig{Store: catalog, Driver: driver, ObjectSweep: cfg.ObjectSweep})
 	if err != nil && a.volumeStore != nil {
 		a.volumeStore.Close()
 		a.volumeStore = nil
@@ -325,13 +331,10 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 			if err := a.recoverVolumeSlots(ctx, id, set); err != nil {
 				return fmt.Errorf("recover volume slots for %s: %w", id, err)
 			}
-			active, err := set.renew(ctx)
-			if err != nil {
+			if err := a.renewRecoveredVolumes(ctx, id, set); err != nil {
 				return fmt.Errorf("renew recovered sandbox volumes for %s: %w", id, err)
 			}
-			if active {
-				a.scheduleVolumeRenewal(id)
-			}
+			a.scheduleVolumeRenewal(id, set)
 		}
 	}
 	return volumes.DiscardOrphanStages(ctx, filepath.Join(a.cfg.StateDir, volumeStageDirectory), leases, a.proveVolumeSandboxStopped)
@@ -436,7 +439,7 @@ func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []Vol
 			return nil, errors.Join(err, cleanup)
 		}
 	}
-	a.scheduleVolumeRenewal(id)
+	a.scheduleVolumeRenewal(id, set)
 	for _, b := range set.bindings {
 		a.emitVolumeEvent(observability.EventVolumeAttached, id, b.VolumeID)
 	}
@@ -604,8 +607,8 @@ func (a *Agent) attachSandboxVolume(ctx context.Context, req LiveVolumeAttachReq
 		}
 		if shard.volumes[id] == nil {
 			shard.volumes[id] = set
-			a.scheduleVolumeRenewal(id)
 		}
+		a.scheduleVolumeRenewal(id, set)
 		if err == nil {
 			result = b.attachment()
 			a.emitVolumeEvent(observability.EventVolumeAttached, id, b.VolumeID)
@@ -669,9 +672,9 @@ func (a *Agent) finishLiveDetach(ctx context.Context, id string, set *sandboxVol
 		a.emitVolumeEvent(observability.EventVolumeDetached, id, b.VolumeID)
 	}
 	set.bindings = slices.Delete(set.bindings, n, n+1)
+	a.scheduleVolumeRenewal(id, set)
 	if len(set.bindings) == 0 {
 		delete(a.shard(id).volumes, id)
-		a.expiryWheel.Cancel("volumes:" + id)
 		_ = os.Remove(a.volumeStageDir(id))
 	}
 	return a.saveVolumeSlots(ctx, id, set)
@@ -823,14 +826,15 @@ func (a *Agent) releaseSandboxVolumes(ctx context.Context, id string, suspend, a
 		return nil
 	}
 	detached := func(volumeID string) { a.emitVolumeEvent(observability.EventVolumeDetached, id, volumeID) }
-	if err := set.release(context.WithoutCancel(ctx), suspend, abort, detached); err != nil {
+	err := set.release(context.WithoutCancel(ctx), suspend, abort, detached)
+	a.scheduleVolumeRenewal(id, set)
+	if err != nil {
 		return err
 	}
 	set.bindings = slices.DeleteFunc(set.bindings, func(b volumeBinding) bool { return b.FenceToken == 0 })
 	if err := a.saveVolumeSlots(context.WithoutCancel(ctx), id, set); err != nil {
 		return err
 	}
-	a.expiryWheel.Cancel("volumes:" + id)
 	if len(set.bindings) == 0 {
 		delete(shard.volumes, id)
 		_ = os.Remove(a.volumeStageDir(id))
@@ -862,41 +866,15 @@ func (a *Agent) resumeVolumes(ctx context.Context, id string) (context.Context, 
 		})
 		if err == nil {
 			b.Attachment = lease
+			b.renewal = volumeRenewal{}
 			b.staged, err = set.manager.Stage(ctx, b.VolumeID, b.FenceToken, dir)
 		}
 		if err != nil {
-			return ctx, errors.Join(err, set.release(context.WithoutCancel(ctx), true, true, nil))
+			cleanup := set.release(context.WithoutCancel(ctx), true, true, nil)
+			a.scheduleVolumeRenewal(id, set)
+			return ctx, errors.Join(err, cleanup)
 		}
 	}
-	a.scheduleVolumeRenewal(id)
+	a.scheduleVolumeRenewal(id, set)
 	return worker.WithVolumeDrives(ctx, set.drives()), nil
-}
-
-func (set *sandboxVolumes) renew(ctx context.Context) (active bool, result error) {
-	for _, b := range set.bindings {
-		if b.FenceToken == 0 || b.State != volumes.AttachmentStateAttached {
-			continue
-		}
-		_, err := set.manager.RenewLease(ctx, b.VolumeID, b.SandboxID, b.FenceToken, volumes.MaxLeaseTTL)
-		if errors.Is(err, volumes.ErrStaleFenceToken) || errors.Is(err, volumes.ErrAttachmentNotFound) || errors.Is(err, volumes.ErrNotFound) {
-			continue
-		}
-		active = true
-		result = errors.Join(result, err)
-	}
-	return active, result
-}
-
-// Lease extensions and resident pauses may outlive a single volume lease.
-func (a *Agent) scheduleVolumeRenewal(id string) {
-	a.expiryWheel.Schedule("volumes:"+id, a.wallTime().Add(volumes.MaxLeaseTTL/2), func() {
-		defer a.sandboxLocks.Lock(id)()
-		set := a.shard(id).volumes[id]
-		if set == nil || a.lifeCtx.Err() != nil {
-			return
-		}
-		if active, _ := set.renew(a.lifeCtx); active {
-			a.scheduleVolumeRenewal(id)
-		}
-	})
 }
