@@ -358,21 +358,103 @@ func TestNodeRegistryPostgresCRUDAndCAS(t *testing.T) {
 	exerciseRegistryCRUD(t, a, openRegistryController(t, cfg, registryTestTime))
 	// Simulate a legacy directory. Preserve both its revision and cordon.
 	if _, err := db.ExecContext(t.Context(), `ALTER TABLE `+a.nodesTable+` DROP COLUMN taints_json,
-		DROP COLUMN policy_version, DROP COLUMN draining, ADD COLUMN drain_version BIGINT NOT NULL DEFAULT 7`); err != nil {
+		DROP COLUMN policy_version, DROP COLUMN draining, DROP COLUMN tiered_demotion,
+		ADD COLUMN drain_version BIGINT NOT NULL DEFAULT 7`); err != nil {
 		t.Fatal(err)
 	}
 	c := openRegistryController(t, cfg, nil)
 	nodes, rev, err := c.ListNodes(t.Context())
-	if err != nil || rev != 11 || len(nodes) != 1 || nodes[0].Revision != 11 || len(nodes[0].Taints) != 0 || !nodes[0].draining || nodes[0].policyVersion != 7 {
+	if err != nil || rev != 11 || len(nodes) != 1 || nodes[0].Revision != 11 || len(nodes[0].Taints) != 0 || !nodes[0].draining || nodes[0].policyVersion != 7 || nodes[0].tieredDemotion != "" {
 		t.Fatalf("reopened directory = %+v, %d, %v", nodes, rev, err)
 	}
-	nodes[0].policyVersion, nodes[0].draining = 8, false
+	const demotion = `{ "enabled": true }`
+	nodes[0].policyVersion, nodes[0].draining, nodes[0].tieredDemotion = 8, false, demotion
 	if _, err := c.RegisterNode(t.Context(), nodes[0]); err != nil {
 		t.Fatal(err)
 	}
-	if nodes, _, err := openRegistryController(t, cfg, nil).ListNodes(t.Context()); err != nil || len(nodes) != 1 || nodes[0].draining || nodes[0].policyVersion != 8 {
+	if nodes, _, err := openRegistryController(t, cfg, nil).ListNodes(t.Context()); err != nil || len(nodes) != 1 || nodes[0].draining || nodes[0].policyVersion != 8 || nodes[0].tieredDemotion != demotion {
 		t.Fatalf("ready policy lost on reopen: %+v, %v", nodes, err)
 	}
+}
+
+func TestNodeRegistryTaintsCAS(t *testing.T) {
+	t.Run("memory", func(t *testing.T) {
+		s := NewInMemoryNodeRegistry()
+		exerciseRegistryTaints(t, s, s)
+	})
+	t.Run("postgres", func(t *testing.T) {
+		cfg := testpg.New(t)
+		exerciseRegistryTaints(t, openRegistryController(t, cfg, nil), openRegistryController(t, cfg, nil))
+	})
+}
+
+func exerciseRegistryTaints(t *testing.T, a, b NodeRegistryStore) {
+	t.Helper()
+	ctx := t.Context()
+	want := registryTestNode("node")
+	want.FencedIncarnation = want.Incarnation
+	want.policyVersion, want.draining = 8, true
+	want.httpPortPolicy, want.tieredDemotion = `{"mode":"allow"}`, `{ "enabled": false }`
+	row, err := a.RegisterNode(ctx, want)
+	if err != nil || row.Revision != 1 {
+		t.Fatalf("register: %+v, %v", row, err)
+	}
+
+	// A registration CAS with no new policy must preserve the stored policy.
+	update := registryTestNode(want.NodeID)
+	update.Revision = 1
+	row, err = b.RegisterNode(ctx, update)
+	if err != nil || row.Revision != 2 {
+		t.Fatalf("register CAS: %+v, %v", row, err)
+	}
+
+	want.Taints = []NodeTaint{{Key: "pool", Value: "gpu", Effect: TaintEffectNoSchedule}}
+	input := slices.Clone(want.Taints)
+	row, err = a.UpdateNodeTaints(ctx, want.NodeID, 2, input)
+	checkRow := func(got RegisteredNode, rev uint64) {
+		t.Helper()
+		expected := want
+		expected.Revision, expected.UpdatedAt = rev, got.UpdatedAt
+		if got.UpdatedAt.IsZero() || !reflect.DeepEqual(got, expected) {
+			t.Fatalf("row = %+v, want %+v", got, expected)
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRow(row, 3)
+	input[0].Value, row.Taints[0].Value = "input", "result"
+
+	// Unlike blind registration replay, taints uses the exact revision each time.
+	if _, err := b.UpdateNodeTaints(ctx, want.NodeID, 2, want.Taints); !errors.Is(err, ErrNodeRegistryConflict) {
+		t.Fatalf("stale replay: %v", err)
+	}
+	bad := []NodeTaint{want.Taints[0], want.Taints[0]}
+	if _, err := b.UpdateNodeTaints(ctx, want.NodeID, 3, bad); !errors.Is(err, ErrInvalidNodeRegistration) {
+		t.Fatalf("invalid taints: %v", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := b.UpdateNodeTaints(canceled, want.NodeID, 3, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled clear: %v", err)
+	}
+
+	checkList := func(s NodeRegistryStore, rev uint64) {
+		t.Helper()
+		nodes, actual, err := s.ListNodes(ctx)
+		if err != nil || actual != rev || len(nodes) != 1 {
+			t.Fatalf("list: %+v, %d, %v; want revision %d", nodes, actual, err, rev)
+		}
+		checkRow(nodes[0], rev)
+	}
+	checkList(b, 3)
+	row, err = b.UpdateNodeTaints(ctx, want.NodeID, 3, []NodeTaint{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Taints = nil
+	checkRow(row, 4)
+	checkList(a, 4)
 }
 
 func TestNodeRegistryPostgresConcurrentControllers(t *testing.T) {
@@ -543,6 +625,7 @@ func TestNodeRegistryAPIMTLSZeroTrustAndStrictJSON(t *testing.T) {
 		{"PUT", "node-1/labels", `{"expectedRevision":1,"labels":{}}`},
 		{"POST", "node-1/fence", `{"incarnation":"boot-1"}`},
 		{"DELETE", "node-1?expectedRevision=1", ""},
+		{"PUT", "node-1/taints", `{"expectedRevision":1,"taints":[]}`},
 	}
 	for _, client := range []*http.Client{f.public, f.node} {
 		for _, r := range endpoints {
@@ -567,6 +650,14 @@ func TestNodeRegistryAPIMTLSZeroTrustAndStrictJSON(t *testing.T) {
 		{"PUT", "node-1/labels", `{"expectedRevision":1,"labels":{},"extra":true}`},
 		{"PUT", "node-1/labels", `{"expectedRevision":1,"labels":{"region":"bad value"}}`},
 		{"PUT", "node-1/labels", `{"expectedRevision":1}`}, {"PUT", "node-1/labels", `{"labels":{}}`},
+		{"PUT", "node-1/taints?x=1", endpoints[5].body},
+		{"PUT", "node-1/taints", endpoints[5].body + `{}`},
+		{"PUT", "node-1/taints", `{"expectedRevision":1,"taints":[],"labels":{}}`},
+		{"PUT", "node-1/taints", `{"expectedRevision":1,"taints":[{"key":"pool","effect":"NoSchedule","typo":true}]}`},
+		{"PUT", "node-1/taints", `{"expectedRevision":1,"taints":[{"key":"pool","effect":"NoExecute"}]}`},
+		{"PUT", "node-1/taints", `{"expectedRevision":1,"taints":null}`},
+		{"PUT", "node-1/taints", `{"expectedRevision":1}`},
+		{"PUT", "node-1/taints", `{"taints":[]}`},
 		{"POST", "node-1/fence", `{"incarnation":""}`}, {"POST", "node-1/fence", `{"incarnation":"boot-1","extra":true}`},
 		{"DELETE", "node-1", ""}, {"DELETE", "node-1", `{"expectedRevision":0}`},
 		{"DELETE", "node-1", `{"expectedRevision":1,"extra":1}`}, {"DELETE", "node-1", `{"expectedRevision":1} {}`},
@@ -639,18 +730,31 @@ func TestNodeRegistryAPICRUDAndErrorCodes(t *testing.T) {
 		t.Fatalf("fence response: %+v", n)
 	}
 	call("PUT", "node-1/labels", `{"expectedRevision":4,"labels":{}}`, 409)
-	n = row("PUT", "node-1/labels", `{"expectedRevision":5,"labels":{}}`, 200, 6)
+	call("PUT", "missing/taints", `{"expectedRevision":5,"taints":[]}`, 404)
+	const replace = `{"expectedRevision":5,"taints":[{"key":"pool","value":"cpu","effect":"NoSchedule"}]}`
+	n = row("PUT", "node-1/taints", replace, 200, 6)
+	taints[0].Value = "cpu"
+	taints = taints[:1]
+	if n.Labels["region"] != "west" || !slices.Equal(n.Taints, taints) || n.FencedIncarnation != "boot-1" {
+		t.Fatalf("taints update did not replace only taints: %+v", n)
+	}
+	call("PUT", "node-1/taints", replace, 409)
+	n = row("PUT", "node-1/labels", `{"expectedRevision":6,"labels":{}}`, 200, 7)
 	if len(n.Labels) != 0 || !slices.Equal(n.Taints, taints) || n.FencedIncarnation != "boot-1" {
 		t.Fatalf("clear did not replace only labels: %+v", n)
 	}
-	list(6, 1)
+	n = row("PUT", "node-1/taints", `{"expectedRevision":7,"taints":[]}`, 200, 8)
+	if len(n.Taints) != 0 || n.FencedIncarnation != "boot-1" {
+		t.Fatalf("clear did not replace only taints: %+v", n)
+	}
+	list(8, 1)
 	call("DELETE", "node-1?expectedRevision=5", "", 409)
-	call("DELETE", "node-1?expectedRevision=6", "", 204)
-	call("DELETE", "node-1?expectedRevision=6", "", 404)
-	list(7, 0)
-	row("POST", "register", registryTestBody, 201, 8)
-	call("DELETE", "node-1", `{"expectedRevision":8}`, 204)
+	call("DELETE", "node-1?expectedRevision=8", "", 204)
+	call("DELETE", "node-1?expectedRevision=8", "", 404)
 	list(9, 0)
+	row("POST", "register", registryTestBody, 201, 10)
+	call("DELETE", "node-1", `{"expectedRevision":10}`, 204)
+	list(11, 0)
 
 	api, err := NewNodeRegistryAPI(NodeRegistryAPIConfig{Store: NewInMemoryNodeRegistry(), MaxBodyBytes: 16, Authorize: func(*http.Request) bool { return true }})
 	if err != nil {

@@ -53,6 +53,7 @@ type RegisteredNode struct {
 	policyVersion  uint64
 	draining       bool
 	httpPortPolicy string
+	tieredDemotion string
 }
 
 func (n RegisteredNode) GatewayNode() datagateway.Node {
@@ -126,6 +127,16 @@ func validateRegistryLabels(labels map[string]string) (map[string]string, error)
 	return maps.Clone(labels), nil
 }
 
+func validateRegistryTaints(taints []NodeTaint) ([]NodeTaint, error) {
+	if len(taints) == 0 {
+		return nil, nil
+	}
+	if err := ValidateNodeTaints(taints); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidNodeRegistration, err)
+	}
+	return slices.Clone(taints), nil
+}
+
 // ValidateRegisteredNode returns a normalized record independent of the input.
 func ValidateRegisteredNode(n RegisteredNode) (RegisteredNode, error) {
 	n, _, err := validateRegisteredNode(n)
@@ -153,10 +164,10 @@ func validateRegisteredNode(n RegisteredNode) (RegisteredNode, string, error) {
 	if err != nil {
 		return RegisteredNode{}, "", err
 	}
-	if err := ValidateNodeTaints(n.Taints); err != nil {
-		return RegisteredNode{}, "", fmt.Errorf("%w: %v", ErrInvalidNodeRegistration, err)
+	n.Taints, err = validateRegistryTaints(n.Taints)
+	if err != nil {
+		return RegisteredNode{}, "", err
 	}
-	n.Taints = slices.Clone(n.Taints)
 	n.Address, n.Labels = address, labels
 	return n, origin, nil
 }
@@ -166,6 +177,7 @@ func validateRegisteredNode(n RegisteredNode) (RegisteredNode, string, error) {
 type NodeRegistryStore interface {
 	RegisterNode(ctx context.Context, node RegisteredNode) (RegisteredNode, error)
 	UpdateNodeLabels(ctx context.Context, nodeID string, expectedRevision uint64, labels map[string]string) (RegisteredNode, error)
+	UpdateNodeTaints(ctx context.Context, nodeID string, expectedRevision uint64, taints []NodeTaint) (RegisteredNode, error)
 	FenceNodeIncarnation(ctx context.Context, nodeID, incarnation string) (RegisteredNode, error)
 	RemoveNode(ctx context.Context, nodeID string, expectedRevision uint64) error
 	ListNodes(ctx context.Context) ([]RegisteredNode, uint64, error)
@@ -178,6 +190,7 @@ type registryMutation uint8
 const (
 	registryRegister registryMutation = iota
 	registryRelabel
+	registryRetaint
 	registryFence
 	registryRemove
 )
@@ -196,14 +209,14 @@ func (op registryMutation) prepare(n RegisteredNode) (RegisteredNode, string, er
 	} else if n.Revision == 0 || n.Revision > math.MaxInt64 {
 		return RegisteredNode{}, "", fmt.Errorf("%w: invalid expected revision", ErrInvalidNodeRegistration)
 	}
-	if op == registryRelabel {
-		labels, err := validateRegistryLabels(n.Labels)
-		if err != nil {
-			return RegisteredNode{}, "", err
-		}
-		n.Labels = labels
+	var err error
+	switch op {
+	case registryRelabel:
+		n.Labels, err = validateRegistryLabels(n.Labels)
+	case registryRetaint:
+		n.Taints, err = validateRegistryTaints(n.Taints)
 	}
-	return n, "", nil
+	return n, "", err
 }
 
 // A zero current revision denotes a missing row. A false change result never
@@ -244,6 +257,7 @@ func (op registryMutation) apply(current, n RegisteredNode) (RegisteredNode, boo
 		if n.Incarnation == current.Incarnation {
 			if n.policyVersion <= current.policyVersion {
 				n.policyVersion, n.draining, n.httpPortPolicy = current.policyVersion, current.draining, current.httpPortPolicy
+				n.tieredDemotion = current.tieredDemotion
 			}
 			if n.FencedIncarnation == "" {
 				n.FencedIncarnation = current.FencedIncarnation
@@ -252,6 +266,8 @@ func (op registryMutation) apply(current, n RegisteredNode) (RegisteredNode, boo
 		return n, true, nil
 	case registryRelabel:
 		current.Labels = n.Labels
+	case registryRetaint:
+		current.Taints = n.Taints
 	}
 	return current, true, nil
 }
@@ -280,6 +296,10 @@ func (s *InMemoryNodeRegistry) RegisterNode(ctx context.Context, node Registered
 
 func (s *InMemoryNodeRegistry) UpdateNodeLabels(ctx context.Context, nodeID string, expectedRevision uint64, labels map[string]string) (RegisteredNode, error) {
 	return s.write(ctx, registryRelabel, RegisteredNode{NodeID: nodeID, Revision: expectedRevision, Labels: labels})
+}
+
+func (s *InMemoryNodeRegistry) UpdateNodeTaints(ctx context.Context, nodeID string, expectedRevision uint64, taints []NodeTaint) (RegisteredNode, error) {
+	return s.write(ctx, registryRetaint, RegisteredNode{NodeID: nodeID, Revision: expectedRevision, Taints: taints})
 }
 
 func (s *InMemoryNodeRegistry) FenceNodeIncarnation(ctx context.Context, nodeID, incarnation string) (RegisteredNode, error) {
@@ -405,6 +425,7 @@ func (a *NodeRegistryAPI) RegisterRoutes(mux *http.ServeMux) {
 	handle("GET /internal/nodes/registry", a.list)
 	handle("POST /internal/nodes/register", a.register)
 	handle("PUT /internal/nodes/{id}/labels", a.labels)
+	handle("PUT /internal/nodes/{id}/taints", a.taints)
 	handle("POST /internal/nodes/{id}/fence", a.fence)
 	handle("DELETE /internal/nodes/{id}", a.remove)
 }
@@ -491,6 +512,19 @@ func (a *NodeRegistryAPI) labels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	node, err := a.cfg.Store.UpdateNodeLabels(r.Context(), r.PathValue("id"), req.ExpectedRevision, req.Labels)
+	registryReply(w, http.StatusOK, node, err)
+}
+
+func (a *NodeRegistryAPI) taints(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ExpectedRevision uint64      `json:"expectedRevision"`
+		Taints           []NodeTaint `json:"taints"`
+	}
+	if !a.decode(w, r, &req) || req.ExpectedRevision == 0 || req.Taints == nil {
+		reject(w, http.StatusBadRequest, "expectedRevision and taints required")
+		return
+	}
+	node, err := a.cfg.Store.UpdateNodeTaints(r.Context(), r.PathValue("id"), req.ExpectedRevision, req.Taints)
 	registryReply(w, http.StatusOK, node, err)
 }
 

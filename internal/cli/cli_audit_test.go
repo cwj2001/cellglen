@@ -168,7 +168,7 @@ func TestCLIHelpListsSandboxNetworkAndAllGroupsRenderHelp(t *testing.T) {
 			}
 		}
 		if g == "node" {
-			for _, cmd := range []string{"node registry", "node register ID", "node label ID", "node fence ID", "node remove ID"} {
+			for _, cmd := range []string{"node registry", "node register ID", "node label ID", "node taints ID", "node fence ID", "node remove ID"} {
 				if !strings.Contains(out.String(), cmd) {
 					t.Fatalf("node --help must document %q: %q", cmd, out.String())
 				}

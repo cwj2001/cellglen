@@ -27,6 +27,8 @@ func TestNodeRegistryCLI(t *testing.T) {
 		{register + " --revision 7 --label zone=west --label rack=r1 --taint pool=gpu:NoSchedule --taint pool:PreferNoSchedule", "POST /internal/nodes/register", `{` + fields + labels + taints + `,"expectedRevision":7}`, 200, `{` + fields + labels + taints + `,"revision":8}`, "rack=r1,zone=west"},
 		{"label n.1 --revision 6 --label rack=r1 --label zone=west", "PUT /internal/nodes/n.1/labels", `{"expectedRevision":6` + labels + `}`, 200, node, "rack=r1,zone=west"},
 		{"label n.1 --revision 7 --clear", "PUT /internal/nodes/n.1/labels", `{"expectedRevision":7,"labels":{}}`, 200, `{` + fields + taints + `,"revision":8}`, "boot.2 - -"},
+		{"taints n.1 --revision 7 --taint pool=gpu:NoSchedule --taint pool:PreferNoSchedule", "PUT /internal/nodes/n.1/taints", `{"expectedRevision":7` + taints + `}`, 200, `{` + fields + labels + taints + `,"revision":8}`, "rack=r1,zone=west pool=gpu:NoSchedule,pool:PreferNoSchedule"},
+		{"taints n.1 --revision 8 --clear", "PUT /internal/nodes/n.1/taints", `{"expectedRevision":8,"taints":[]}`, 200, `{` + fields + labels + `,"revision":9}`, "rack=r1,zone=west -"},
 		{"fence n.1 --incarnation boot.2", "POST /internal/nodes/n.1/fence", `{"incarnation":"boot.2"}`, 200, `{` + fields + `,"fencedIncarnation":"boot.2","revision":8}`, "boot.2 boot.2"},
 		{"remove n.1 --revision 9223372036854775807", "DELETE /internal/nodes/n.1", `{"expectedRevision":9223372036854775807}`, 204, "", "Removed node n.1"},
 	} {
@@ -98,6 +100,12 @@ func TestNodeRegistryCLIRejectsInvalidArgumentsBeforeRequest(t *testing.T) {
 		{"label n1 --revision 1 --label pool=gpu --clear", "either --clear or --label"},
 		{"label n1 --clear", "--revision must be a positive node revision"},
 		{"label n1 --revision 1 --taint pool:NoSchedule", "flag provided but not defined"},
+		{"taints n1 --clear", "--revision must be a positive node revision"},
+		{"taints n1 --revision 1", "either --clear or --taint"},
+		{"taints n1 --revision 1 --taint pool:NoSchedule --clear", "either --clear or --taint"},
+		{"taints n1 --revision 1 --taint pool=cpu", "KEY[=VALUE]:EFFECT"},
+		{"taints n1 --revision 1 --taint pool:NoSchedule --taint pool=gpu:NoSchedule", "duplicate key and effect"},
+		{"taints n1 --revision 1 --label pool=gpu", "flag provided but not defined"},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			var diag bytes.Buffer
@@ -117,6 +125,7 @@ func TestNodeRegistryCLIHelp(t *testing.T) {
 		{"node register --help", "[--revision N] [--label KEY=VALUE]... [--taint KEY[=VALUE]:EFFECT]..."},
 		{"node register --help-advanced", "NoSchedule and PreferNoSchedule"},
 		{"node label --help", "--revision N (--label KEY=VALUE ... | --clear)"},
+		{"node taints --help", "taints ID --revision N (--taint KEY[=VALUE]:EFFECT ... | --clear)"},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			var out, diag bytes.Buffer
@@ -160,6 +169,7 @@ func TestRegistryAndRolloutRefusals(t *testing.T) {
 		{"node register n --address https://n --identity n --incarnation i", 400, 5},
 		{"node register n --address https://n --identity n --incarnation i --revision 3", 409, 5},
 		{"node label n --revision 3 --clear", 409, 5},
+		{"node taints n --revision 3 --clear", 409, 5},
 		{"node fence n --incarnation i", 404, 4},
 		{"node remove n --revision 3", 503, 8},
 		{"sandbox batch --file -", 401, 3},
