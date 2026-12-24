@@ -14,10 +14,9 @@ import (
 )
 
 const (
-	preferredLocalOutstanding = 1
-	selectionHintLifetime     = 2 * time.Minute
-	maxSelectionHints         = 4096
-	selectionExpiryBatch      = 32
+	selectionHintLifetime = 2 * time.Minute
+	maxSelectionHints     = 4096
+	selectionExpiryBatch  = 32
 )
 
 // A nil map leaves placement untouched. Compute scores once per request,

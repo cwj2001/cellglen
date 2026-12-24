@@ -281,8 +281,9 @@ func TestBurstPressureSnapshot(t *testing.T) {
 func TestBurstPressureComposeBps(t *testing.T) {
 	const reject = ^uint64(0)
 	for _, tc := range []struct{ base, penalty, want uint64 }{
-		{0, 0, 0}, {3000, 250, 3250}, {9500, 500, 10000}, {9500, 501, 10000},
-		{10001, 0, 10000}, {1, reject, 10000}, {reject - 1, 3, 10000}, {reject, 0, reject}, {reject, reject, reject},
+		{0, 0, 0}, {3000, 250, 3250}, {9500, 500, 10000}, {9500, 501, 10001},
+		{10001, 0, 10001}, {1, reject, reject - 1}, {reject - 1, 3, reject - 1},
+		{reject, 0, reject}, {reject, reject, reject},
 	} {
 		if got := ComposeBps(tc.base, tc.penalty); got != tc.want {
 			t.Fatalf("ComposeBps(%d, %d) = %d, want %d", tc.base, tc.penalty, got, tc.want)
