@@ -4,6 +4,7 @@ package helperpolicy
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -17,6 +18,20 @@ import (
 )
 
 const inputLimit = 512 << 10
+
+// Transition describes how a policy candidate can be published.
+type Transition string
+
+const (
+	Live          Transition = "live"
+	DrainRequired Transition = "drain-required"
+	Rejected      Transition = "rejected"
+)
+
+var (
+	errSlotRecords = errors.New("policy replacement requires no helper slot records")
+	errSlotLocks   = errors.New("policy replacement requires no active helper slot locks")
+)
 
 func open(path string, flags int, mode uint32) (*os.File, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
@@ -51,12 +66,20 @@ func protected(file *os.File, directory bool) (uint32, error) {
 
 // Lock excludes policy publication from helper operations. It never waits.
 func Lock(path string, exclusive bool) (*os.File, error) {
-	file, err := open(path+".lock", unix.O_CREAT|unix.O_RDWR, 0600)
+	return lockPolicy(path, exclusive, false)
+}
+
+func lockPolicy(path string, exclusive, inspect bool) (*os.File, error) {
+	flags, createMode := unix.O_CREAT|unix.O_RDWR, uint32(0600)
+	if inspect {
+		flags, createMode = unix.O_RDONLY|unix.O_NONBLOCK, 0
+	}
+	file, err := open(path+".lock", flags, createMode)
 	if err != nil {
 		return nil, err
 	}
 	mode, err := protected(file, false)
-	if err == nil && mode&07777 != 0600 {
+	if err == nil && !inspect && mode&07777 != 0600 {
 		err = file.Chmod(0600)
 	}
 	if err != nil {
@@ -102,79 +125,159 @@ func Replace(path string, input io.Reader, initial bool) error {
 		return err
 	}
 	defer lock.Close()
-	hosts, err := HostInventory(proposed)
-	if err != nil {
-		return err
-	}
-	topology, err := proposed.NetworkTopology(1, hosts)
-	if err != nil {
-		return err
-	}
-	if err := egress.ValidateTopologyCeiling(proposed.Egress, topology); err != nil {
-		return err
-	}
-	directory := filepath.Dir(path)
-	pinned, err := open(directory, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	pinned, err := openPolicyDirectory(path)
 	if err != nil {
 		return err
 	}
 	defer pinned.Close()
-	if _, err := protected(pinned, true); err != nil {
+	check, err := assessReplacement(path, proposed, initial)
+	if err != nil {
 		return err
 	}
-	previous, err := readPolicy(path)
-	origin := previous
+	return publishPolicy(pinned, path, check.previous, data, check.old, proposed)
+}
+
+// Plan checks a decoded candidate against the same custody and transition
+// rules as Replace. It neither creates nor tightens the policy lock, and
+// performs no publication or host networking changes. An error means the
+// candidate cannot be applied now, even if the transition only needs a drain.
+func Plan(path string, proposed firecracker.JailConfig, initial bool) (Transition, string, error) {
+	pinned, err := openPolicyDirectory(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Rejected, "", fmt.Errorf("inspect policy directory: %w", err)
+	}
+	if pinned != nil {
+		defer pinned.Close()
+	}
+	lock, err := lockPolicy(path, true, true)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Rejected, "", fmt.Errorf("inspect policy lock: %w", err)
+	}
+	if lock != nil {
+		defer lock.Close()
+	}
+	check, err := assessReplacement(path, proposed, initial)
 	if err != nil {
-		if !initial || !errors.Is(err, os.ErrNotExist) {
-			return err
+		if errors.Is(err, errSlotRecords) || errors.Is(err, errSlotLocks) {
+			return DrainRequired, check.drain, err
+		}
+		return Rejected, "", err
+	}
+	if needsLegacyAudit(path, check.old, proposed) {
+		dir, err := openLegacyAuditToPin(check.old.StateDir)
+		if err != nil {
+			return Rejected, "", fmt.Errorf("inspect legacy slot audit profile: %w", err)
+		}
+		if dir != nil {
+			dir.Close()
+		}
+	}
+	if lock == nil {
+		// A fresh host has no lock to take. Reject a snapshot that may have
+		// raced creation of the persistent lock rather than creating it here.
+		f, err := open(path+".lock", unix.O_PATH, 0)
+		if f != nil {
+			f.Close()
+			return Rejected, "", errors.New("policy lock appeared during inspection; retry the dry-run")
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return Rejected, "", fmt.Errorf("recheck policy lock: %w", err)
+		}
+	}
+	if check.drain != "" {
+		return DrainRequired, check.drain, nil
+	}
+	return Live, "preserves helper slot authority and does not narrow limits or the egress ceiling", nil
+}
+
+func openPolicyDirectory(path string) (*os.File, error) {
+	dir, err := open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := protected(dir, true); err != nil {
+		dir.Close()
+		return nil, err
+	}
+	return dir, nil
+}
+
+type replacementCheck struct {
+	previous []byte
+	old      firecracker.JailConfig
+	drain    string
+}
+
+func assessReplacement(path string, proposed firecracker.JailConfig, initial bool) (replacementCheck, error) {
+	var check replacementCheck
+	hosts, err := HostInventory(proposed)
+	if err != nil {
+		return check, err
+	}
+	topology, err := proposed.NetworkTopology(1, hosts)
+	if err != nil {
+		return check, err
+	}
+	if err := egress.ValidateTopologyCeiling(proposed.Egress, topology); err != nil {
+		return check, err
+	}
+	check.previous, err = readPolicy(path)
+	origin := check.previous
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return check, fmt.Errorf("read current policy: %w", err)
+		}
+		if !initial {
+			return check, errors.New("current policy missing; drained bootstrap requires --initial")
 		}
 		// A missing current file is not proof that this was never installed.
 		// Preserve the predecessor as custody evidence, without overwriting it.
 		origin, err = readPolicy(path + ".previous")
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			return check, fmt.Errorf("read previous policy: %w", err)
 		}
 	}
-	var old firecracker.JailConfig
 	var oldState string
-	needsDrain := initial
-	switch {
-	case !initial:
-		old, err = firecracker.DecodeJailConfig(origin)
+	if initial {
+		check.drain = "--initial requires drained helper state"
+		if origin != nil {
+			var legacy struct {
+				StateDir string `json:"stateDir"`
+			}
+			if json.Unmarshal(origin, &legacy) != nil || legacy.StateDir == "/" || !filepath.IsAbs(legacy.StateDir) || filepath.Clean(legacy.StateDir) != legacy.StateDir {
+				return check, errors.New("previous state authority cannot be established")
+			}
+			oldState = legacy.StateDir
+		}
+	} else {
+		check.old, err = firecracker.DecodeJailConfig(origin)
 		if err != nil {
-			return errors.New("current policy invalid; drained bootstrap requires --initial")
+			return check, errors.New("current policy invalid; drained bootstrap requires --initial")
 		}
-		oldState = old.StateDir
-		needsDrain = requiresDrain(old, proposed)
-	case origin != nil:
-		var legacy struct {
-			StateDir string `json:"stateDir"`
-		}
-		if json.Unmarshal(origin, &legacy) != nil || legacy.StateDir == "/" || !filepath.IsAbs(legacy.StateDir) || filepath.Clean(legacy.StateDir) != legacy.StateDir {
-			return errors.New("previous state authority cannot be established")
-		}
-		oldState = legacy.StateDir
+		oldState = check.old.StateDir
+		check.drain = drainReason(check.old, proposed)
 	}
-	if needsDrain {
+	if check.drain != "" {
 		if oldState != "" && oldState != proposed.StateDir {
 			if err := drained(oldState); err != nil {
-				return err
+				return check, fmt.Errorf("previous helper state: %w", err)
 			}
 		}
-		err = drained(proposed.StateDir)
+		if err := drained(proposed.StateDir); err != nil {
+			return check, fmt.Errorf("proposed helper state: %w", err)
+		}
 	} else {
 		// Live publication still requires protected state authority, but
 		// leaves the records and locks that establish slot custody alone.
-		var slots *os.File
-		slots, err = openStateSlots(proposed.StateDir)
+		slots, err := openStateSlots(proposed.StateDir)
+		if err != nil {
+			return check, fmt.Errorf("proposed helper state: %w", err)
+		}
 		if slots != nil {
 			slots.Close()
 		}
 	}
-	if err != nil {
-		return err
-	}
-	return publishPolicy(pinned, path, previous, data, old, proposed)
+	return check, nil
 }
 
 // HostInventory supplies the local projection for publication and transition
@@ -211,8 +314,22 @@ func HostInventory(c firecracker.JailConfig) ([]netip.Addr, error) {
 }
 
 func requiresDrain(old, proposed firecracker.JailConfig) bool {
-	return !SameAuthority(old, proposed) || proposed.Slots < old.Slots ||
-		proposed.MaxCaptureMiB < old.MaxCaptureMiB || !ceilingCovers(proposed.Egress, old.Egress)
+	return drainReason(old, proposed) != ""
+}
+
+func drainReason(old, proposed firecracker.JailConfig) string {
+	switch {
+	case !SameAuthority(old, proposed):
+		return "helper slot authority changes"
+	case proposed.Slots < old.Slots:
+		return "helper slot limit decreases"
+	case proposed.MaxCaptureMiB < old.MaxCaptureMiB:
+		return "helper capture limit decreases"
+	case !ceilingCovers(proposed.Egress, old.Egress):
+		return "helper egress ceiling narrows"
+	default:
+		return ""
+	}
 }
 
 // SameAuthority excludes every change that would reinterpret an existing slot.
@@ -226,7 +343,7 @@ func SameAuthority(old, proposed firecracker.JailConfig) bool {
 }
 
 func readPolicy(path string) ([]byte, error) {
-	file, err := open(path, unix.O_RDONLY, 0)
+	file, err := open(path, unix.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +402,7 @@ func recordsAbsent(slots *os.File) error {
 		}
 		for _, entry := range entries {
 			if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".lock") {
-				return errors.New("policy replacement requires no helper slot records")
+				return errSlotRecords
 			}
 			// Lock files persist after their last user. Only an unlocked file
 			// is drain evidence; the exclusive policy lock prevents new users.
@@ -296,7 +413,7 @@ func recordsAbsent(slots *os.File) error {
 			err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
 			closeErr := unix.Close(fd)
 			if errors.Is(err, unix.EWOULDBLOCK) {
-				return errors.New("policy replacement requires no active helper slot locks")
+				return errSlotLocks
 			}
 			if err := errors.Join(err, closeErr); err != nil {
 				return err

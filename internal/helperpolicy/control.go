@@ -37,26 +37,41 @@ func LegacyAudit(stateDir string) (*firecracker.EgressAuditConfig, error) {
 	return &audit, nil
 }
 
-func pinLegacyAudit(old firecracker.JailConfig) error {
-	dir, err := open(old.StateDir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+func openLegacyAuditToPin(stateDir string) (*os.File, error) {
+	dir, err := open(stateDir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	if _, err := protected(dir, true); err != nil {
+		dir.Close()
+		return nil, err
+	}
+	if saved, err := LegacyAudit(stateDir); err != nil || saved != nil {
+		dir.Close()
+		return nil, err
+	}
+	return dir, nil
+}
+
+func pinLegacyAudit(old firecracker.JailConfig) error {
+	dir, err := openLegacyAuditToPin(old.StateDir)
+	if err != nil || dir == nil {
 		return err
 	}
 	defer dir.Close()
-	if _, err := protected(dir, true); err != nil {
-		return err
-	}
-	if saved, err := LegacyAudit(old.StateDir); err != nil || saved != nil {
-		return err
-	}
 	raw, err := json.Marshal(old.AuditSettings())
 	if err != nil {
 		return err
 	}
 	return publish(dir, filepath.Join(old.StateDir, legacyAuditName), nil, raw)
+}
+
+func needsLegacyAudit(path string, old, proposed firecracker.JailConfig) bool {
+	return path == firecracker.JailConfigPath && old.StateDir == proposed.StateDir &&
+		old.AuditSettings() != proposed.AuditSettings()
 }
 
 // Only publication to the installed root authority changes host networking.
@@ -67,7 +82,7 @@ func publishPolicy(pinned *os.File, path string, previous, data []byte, old, pro
 	if path != firecracker.JailConfigPath || old.StateDir == "" {
 		return publish(pinned, path, previous, data)
 	}
-	if old.StateDir == proposed.StateDir && old.AuditSettings() != proposed.AuditSettings() {
+	if needsLegacyAudit(path, old, proposed) {
 		if err := pinLegacyAudit(old); err != nil {
 			return err
 		}

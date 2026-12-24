@@ -72,7 +72,9 @@ Options:
                                 0: fixed quota based on the default template's vCPUs)
   --cpu-period-us N             Per-sandbox cgroup v2 cpu.max period us 1000..1000000 (default: 100000)
   --cpu-weight N                Per-sandbox cgroup v2 cpu.weight 1..10000 (default: 100)
-  --control-address IP          Repeatable control-plane IP for vmm-helper.json (default: 127.0.0.1)
+  --control-address IP          Control-plane IP for vmm-helper.json (repeatable, up to 256)
+  --control-cidr CIDR           Canonical control-plane CIDR (repeatable, up to 64)
+                                Without either flag, protect loopback and any specific listen IP
   --tls-host HOST               Repeatable extra SAN DNS name or IP for server cert
   --enable-disk-quota           Enroll R1 physical disk byte & inode quota on nodeResources.disk
   --disk-pool-gb N              R1 disk pool GiB when --enable-disk-quota is set (default: 20)
@@ -97,6 +99,48 @@ func (s *stringList) Set(v string) error {
 	}
 	*s = append(*s, v)
 	return nil
+}
+
+func parseControlInventory(addresses, cidrs []string) ([]netip.Addr, []netip.Prefix, error) {
+	cfg := firecracker.JailConfig{
+		ControlAddresses: make([]netip.Addr, 0, len(addresses)),
+		ControlCIDRs:     make([]netip.Prefix, 0, len(cidrs)),
+	}
+	for _, raw := range addresses {
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			return nil, nil, hintErr("--control-address requires a numeric IP")
+		}
+		cfg.ControlAddresses = append(cfg.ControlAddresses, addr)
+	}
+	for _, raw := range cidrs {
+		prefix, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return nil, nil, hintErr("--control-cidr requires a numeric CIDR")
+		}
+		cfg.ControlCIDRs = append(cfg.ControlCIDRs, prefix)
+	}
+	controls, err := cfg.ControlInventory()
+	if err != nil {
+		return nil, nil, hintErr(err.Error())
+	}
+	slices.SortFunc(cfg.ControlCIDRs, netip.Prefix.Compare)
+	return controls, slices.Compact(cfg.ControlCIDRs), nil
+}
+
+func defaultControlAddresses(hosts ...string) []netip.Addr {
+	addresses := make([]netip.Addr, 1, 1+len(hosts))
+	addresses[0] = netip.MustParseAddr("127.0.0.1")
+	for _, host := range hosts {
+		if addr, err := netip.ParseAddr(host); err == nil && addr.Zone() == "" {
+			addr = addr.Unmap()
+			if !addr.IsUnspecified() && !addr.IsMulticast() {
+				addresses = append(addresses, addr)
+			}
+		}
+	}
+	slices.SortFunc(addresses, netip.Addr.Compare)
+	return slices.Compact(addresses)
 }
 
 type initOptions struct {
@@ -129,6 +173,7 @@ type initOptions struct {
 	cpuPeriodUS        uint64
 	cpuWeight          uint64
 	controlAddresses   []netip.Addr
+	controlCIDRs       []netip.Prefix
 	extraDNS           []string
 	extraIPs           []net.IP
 	enableDiskQuota    bool
@@ -237,8 +282,9 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 	cpuQuotaUS := f.Uint64("cpu-quota-us", 0, "")
 	cpuPeriodUS := f.Uint64("cpu-period-us", 100000, "")
 	cpuWeight := f.Uint64("cpu-weight", 100, "")
-	var controlAddrs stringList
+	var controlAddrs, controlCIDRs stringList
 	f.Var(&controlAddrs, "control-address", "")
+	f.Var(&controlCIDRs, "control-cidr", "")
 	var tlsHosts stringList
 	f.Var(&tlsHosts, "tls-host", "")
 	enableDiskQuota := f.Bool("enable-disk-quota", false, "")
@@ -353,43 +399,16 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 		return o, helpNone, errInput
 	}
 
-	// Build controlAddresses (always includes 127.0.0.1 and any specific listen IP).
-	addrSet := make(map[netip.Addr]bool)
-	addAddr := func(raw string) error {
-		addr, err := netip.ParseAddr(raw)
-		if err != nil {
-			return errInput
-		}
-		addr = addr.Unmap()
-		if !addr.IsValid() || addr.Zone() != "" || addr.IsUnspecified() || addr.IsMulticast() {
-			return errInput
-		}
-		addrSet[addr] = true
-		return nil
-	}
-	if len(controlAddrs) == 0 {
-		addrSet[netip.MustParseAddr("127.0.0.1")] = true
-		if listenIP, err := netip.ParseAddr(host); err == nil {
-			listenIP = listenIP.Unmap()
-			if listenIP.IsValid() && listenIP.Zone() == "" && !listenIP.IsUnspecified() && !listenIP.IsMulticast() {
-				addrSet[listenIP] = true
-			}
-		}
+	var controls []netip.Addr
+	var prefixes []netip.Prefix
+	if len(controlAddrs)+len(controlCIDRs) == 0 {
+		controls = defaultControlAddresses(host)
 	} else {
-		for _, raw := range controlAddrs {
-			if err := addAddr(raw); err != nil {
-				return o, helpNone, errInput
-			}
+		controls, prefixes, err = parseControlInventory(controlAddrs, controlCIDRs)
+		if err != nil {
+			return o, helpNone, err
 		}
 	}
-	if len(addrSet) == 0 || len(addrSet) > 64 {
-		return o, helpNone, errInput
-	}
-	controls := make([]netip.Addr, 0, len(addrSet))
-	for a := range addrSet {
-		controls = append(controls, a)
-	}
-	slices.SortFunc(controls, netip.Addr.Compare)
 
 	// Build SANs (always includes localhost, 127.0.0.1, ::1, plus listen host and --tls-host).
 	dnsSet := map[string]bool{"localhost": true}
@@ -508,6 +527,7 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 		cpuPeriodUS:        *cpuPeriodUS,
 		cpuWeight:          *cpuWeight,
 		controlAddresses:   controls,
+		controlCIDRs:       prefixes,
 		extraDNS:           extraDNS,
 		extraIPs:           extraIPs,
 		enableDiskQuota:    *enableDiskQuota,
@@ -800,6 +820,7 @@ func executeInit(opts initOptions) (initResult, string, string, int) {
 		StateDir:         opts.vmmStateDir,
 		MaxCaptureMiB:    maxCaptureMiB,
 		ControlAddresses: opts.controlAddresses,
+		ControlCIDRs:     opts.controlCIDRs,
 		Egress: egress.Ceiling{
 			Version: egress.SchemaVersion,
 			Mode:    egress.Deny,
@@ -1203,6 +1224,7 @@ func renderLocalSystemdUnit(opts initOptions, sandboxdPath string) []byte {
 		"CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL CAP_AUDIT_WRITE\n" +
 		"AmbientCapabilities=\n" +
 		"ExecStart=" + execLine + "\n" +
+		systemdHUPReload +
 		"Restart=on-failure\n" +
 		"RestartSec=2s\n" +
 		"TimeoutStopSec=" + strconv.Itoa(opts.systemdStopTimeout) + "s\n" +
