@@ -730,7 +730,7 @@ func TestFCUFFDChunkTryReadAt(t *testing.T) {
 	for _, shared := range []*SharedChunkCache{nil, NewSharedChunkCache(1 << 20)} {
 		b := fcOpenTestChunks(t, base, path, p, fcChunkTestSize, withChunkPrefetchBudget(0), withSharedChunkCache(shared))
 		buf := make([]byte, len(want))
-		if ok, err := b.TryReadAt(buf, 0); ok || err != nil || b.Stats().FaultCount != 0 {
+		if ok, err := b.TryReadAt(buf, 0); ok || err != nil || b.Stats() != (UFFDStats{}) {
 			t.Fatalf("cold read not deferred: ok=%t err=%v stats=%+v", ok, err, b.Stats())
 		}
 		const off = 2 * fcDiffChunkSize
@@ -742,6 +742,67 @@ func TestFCUFFDChunkTryReadAt(t *testing.T) {
 		if ok, err := b.TryReadAt(buf, 0); !ok || err != nil || !bytes.Equal(buf, want) || b.Stats().FaultCount != 3 {
 			t.Fatalf("resident read: ok=%t err=%v stats=%+v", ok, err, b.Stats())
 		}
+	}
+}
+
+type fcTestFastBase struct {
+	firecracker.UFFDBacking
+	reads, tries int
+	fastErr      error
+}
+
+func (b *fcTestFastBase) ReadAt(dst []byte, off int64) error {
+	b.reads++
+	return b.UFFDBacking.ReadAt(dst, off)
+}
+
+func (b *fcTestFastBase) TryReadAt(dst []byte, off int64) (bool, error) {
+	b.tries++
+	if b.fastErr != nil {
+		return false, b.fastErr
+	}
+	if b.reads == 0 {
+		return false, nil
+	}
+	return true, b.UFFDBacking.ReadAt(dst, off)
+}
+
+func TestFCUFFDChunkTryReadAtBaseFallback(t *testing.T) {
+	base, path, p, want := fcTestChunkWire(t)
+	baseBacking, err := fcBuildSparseMemBacking(base)
+	fcMust(t, err)
+	fastBase := &fcTestFastBase{UFFDBacking: baseBacking}
+	file, err := os.Open(path)
+	if err != nil {
+		fcMust(t, errors.Join(err, fastBase.Close()))
+	}
+	b, err := NewChunkIndexedUFFDBacking(fastBase, file, p, fcChunkTestSize, withChunkPrefetchBudget(0))
+	fcMust(t, err)
+	t.Cleanup(func() { fcMust(t, b.Close()) })
+
+	// Cross a zero run, a base gap, a diff chunk and another base gap.
+	// Warm just the diff so only the base can force a worker read.
+	const off = 2 * fcDiffChunkSize
+	buf := make([]byte, len(want)-off)
+	fcMust(t, b.ReadAt(buf[:fcSparsePageSize], 3*fcDiffChunkSize))
+	before := b.Stats()
+	if ok, err := b.TryReadAt(buf, off); ok || err != nil || fastBase.reads != 0 || fastBase.tries != 1 || b.Stats() != before {
+		t.Fatalf("cold base: ok=%t err=%v reads=%d tries=%d stats=%+v", ok, err, fastBase.reads, fastBase.tries, b.Stats())
+	}
+	fcMust(t, b.ReadAt(buf, off)) // Same full-buffer read as readWorker.
+	if !bytes.Equal(buf, want[off:]) || fastBase.reads != 2 || fastBase.tries != 1 || b.Stats().FaultCount != before.FaultCount+1 {
+		t.Fatalf("worker fallback: reads=%d tries=%d stats=%+v", fastBase.reads, fastBase.tries, b.Stats())
+	}
+	for i := range buf {
+		buf[i] = 0xff
+	}
+	if ok, err := b.TryReadAt(buf, off); !ok || err != nil || !bytes.Equal(buf, want[off:]) ||
+		fastBase.reads != 2 || fastBase.tries != 3 || b.Stats().FaultCount != before.FaultCount+2 {
+		t.Fatalf("hot base: ok=%t err=%v reads=%d tries=%d stats=%+v", ok, err, fastBase.reads, fastBase.tries, b.Stats())
+	}
+	fastBase.fastErr = errors.New("fast base read failed")
+	if ok, err := b.TryReadAt(buf, off); ok || !errors.Is(err, fastBase.fastErr) || fastBase.reads != 2 || fastBase.tries != 4 {
+		t.Fatalf("base error: ok=%t err=%v reads=%d tries=%d", ok, err, fastBase.reads, fastBase.tries)
 	}
 }
 
