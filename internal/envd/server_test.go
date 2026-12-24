@@ -168,6 +168,51 @@ func TestServeMultipleListeners(t *testing.T) {
 	}
 }
 
+func TestHealthDoesNotAdvertiseInFlightInit(t *testing.T) {
+	s, handler, _ := newTestServer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered := make(chan struct{})
+	s.injectEntropy = func([]byte) error {
+		close(entered)
+		<-ctx.Done()
+		return errors.New("entropy injection failed")
+	}
+	done := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/init", strings.NewReader(`{"entropySeedBase64":"AQID"}`)))
+		done <- w.Code
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("init did not start")
+	}
+	probe := func(wantReady string) {
+		t.Helper()
+		w := doReq(t, handler, http.MethodGet, "/health", "", nil, nil)
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("health returned %d", w.Code)
+		}
+		got := w.Header().Values("X-Envd-Init-Ready")
+		if wantReady == "" && len(got) != 0 || wantReady != "" && (len(got) != 1 || got[0] != wantReady) {
+			t.Errorf("health readiness = %q, want %q", got, wantReady)
+		}
+	}
+	probe("")
+	cancel()
+	select {
+	case status := <-done:
+		if status != http.StatusInternalServerError {
+			t.Fatalf("init returned %d", status)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("init did not finish")
+	}
+	probe("init-ready-v1")
+}
+
 func TestHealthAndPreInitGuards(t *testing.T) {
 	if !core.ValidEnvdVersion(DefaultVersion) {
 		t.Fatalf("DefaultVersion %q rejected by core.ValidEnvdVersion", DefaultVersion)
@@ -229,6 +274,9 @@ func TestHealthAndPreInitGuards(t *testing.T) {
 		r := doReq(t, h, http.MethodGet, "/health", tok, nil, nil)
 		if r.Code != http.StatusNoContent || r.Header().Get("X-Envd-Version") != DefaultVersion {
 			t.Fatalf("/health with tok=%q failed: status=%d version=%q", tok, r.Code, r.Header().Get("X-Envd-Version"))
+		}
+		if got := r.Header().Values("X-Envd-Init-Ready"); len(got) != 0 {
+			t.Errorf("health advertised consumed init: %v", got)
 		}
 	}
 

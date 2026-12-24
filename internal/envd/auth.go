@@ -127,6 +127,15 @@ func (l *ctxLock) Acquire(ctx context.Context) error {
 	}
 }
 
+func (l *ctxLock) TryAcquire() bool {
+	select {
+	case <-l.ch:
+		return true
+	default:
+		return false
+	}
+}
+
 func (l *ctxLock) Release() {
 	l.ch <- struct{}{}
 }

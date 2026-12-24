@@ -536,6 +536,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "")
 	w.Header().Set("X-Envd-Version", s.cfg.Version)
 	w.Header().Set("X-Envd-Guest-Network", "native-v1")
+	w.Header().Set("X-Envd-Process-Env-Mode", "explicit-v1")
+	// This is an advertisement for a pristine one-shot /init, not the
+	// "ready-v1" acknowledgement that initialization installed a token.
+	if !s.initialized.Load() && s.initLock.TryAcquire() {
+		if !s.initialized.Load() {
+			w.Header().Set("X-Envd-Init-Ready", "init-ready-v1")
+		}
+		s.initLock.Release()
+	}
 	w.Header().Set(restoreBootstrapHeader, "restore-v1")
 	w.WriteHeader(http.StatusNoContent)
 }

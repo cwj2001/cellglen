@@ -373,7 +373,14 @@ func TestVsockConnHTTP1KeepAliveReuse(t *testing.T) {
 	}
 	ln.ch <- serverConn
 
+	guest := NewServer(Config{IsNotFC: true})
+	defer guest.Close()
+	guestHandler := guest.Handler()
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/echo" {
+			guestHandler.ServeHTTP(w, r)
+			return
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -405,6 +412,37 @@ func TestVsockConnHTTP1KeepAliveReuse(t *testing.T) {
 	}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+
+	checkHealth := func(wantReady string) {
+		t.Helper()
+		resp, err := client.Get("http://vsock/health")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("vsock health: %s", resp.Status)
+		}
+		for name, want := range map[string]string{
+			"X-Envd-Version": DefaultVersion, "X-Envd-Guest-Network": "native-v1", "X-Envd-Process-Env-Mode": "explicit-v1",
+			"X-Envd-Init-Ready": wantReady,
+		} {
+			got := resp.Header.Values(name)
+			if want == "" && len(got) != 0 || want != "" && (len(got) != 1 || got[0] != want) {
+				t.Errorf("vsock health %s = %q, want %q", name, got, want)
+			}
+		}
+	}
+	checkHealth("init-ready-v1")
+	resp, err := client.Post("http://vsock/init", "application/json", bytes.NewBufferString(`{"accessToken":"vsock-test-token"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Values("X-Envd-Init-Ready"); resp.StatusCode != http.StatusNoContent || len(got) != 1 || got[0] != "ready-v1" {
+		t.Fatalf("vsock init status %d, readiness %q", resp.StatusCode, got)
+	}
+	checkHealth("")
 
 	for i := range 10 {
 		payload := fmt.Sprintf("keepalive-req-%d", i)
