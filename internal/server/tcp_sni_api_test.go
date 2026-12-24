@@ -194,6 +194,83 @@ func TestControllerNodeHTTPPortPolicy(t *testing.T) {
 	}
 }
 
+func TestTCPPublicEndpointConfig(t *testing.T) {
+	base, _ := reloadConfig(t, nil)
+	base.SandboxDomain = "Apps.Example"
+	identity := &datagateway.PublicTLS{CertFile: "tcp.crt", KeyFile: "tcp.key"}
+	for _, tc := range []struct {
+		name, listen, domain string
+		public               int
+		tls                  *datagateway.PublicTLS
+		wantDomain           string
+		wantPort             uint16
+		invalid              bool
+	}{
+		{name: "disabled"},
+		{name: "standalone", domain: "TCP.Example", public: 6443, wantDomain: "tcp.example", wantPort: 6443},
+		{name: "listener-fallback", listen: "127.0.0.1:8443", tls: identity, wantDomain: "apps.example", wantPort: 8443},
+		{name: "public-override", listen: "127.0.0.1:8443", domain: "TCP.Example", public: 6443, tls: identity, wantDomain: "tcp.example", wantPort: 6443},
+		{name: "ephemeral-bind-only", listen: "127.0.0.1:0", tls: identity, wantDomain: "apps.example"},
+		{name: "public-port-without-domain", public: 6443, invalid: true},
+		{name: "domain-without-public-port-or-listener", domain: "tcp.example", invalid: true},
+		{name: "standalone-invalid-domain", domain: "https://tcp.example", public: 6443, invalid: true},
+		{name: "standalone-oversized-domain", domain: strings.Repeat("a.", 95) + "example", public: 6443, invalid: true},
+		{name: "negative-public-port", domain: "tcp.example", public: -1, invalid: true},
+		{name: "oversized-public-port", domain: "tcp.example", public: 65536, invalid: true},
+		{name: "tls-without-listener", domain: "tcp.example", public: 6443, tls: identity, invalid: true},
+		{name: "public-port-does-not-hide-invalid-bind", listen: "127.0.0.1:65536", public: 6443, tls: identity, invalid: true},
+		{name: "public-port-does-not-enable-plaintext", listen: "127.0.0.1:8443", public: 6443, invalid: true},
+		{name: "incomplete-tls-identity", listen: "127.0.0.1:8443", public: 6443, tls: &datagateway.PublicTLS{CertFile: "tcp.crt"}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			cfg.TCPTLSListen, cfg.TCPDomain, cfg.TCPPublicPort, cfg.TCPTLS = tc.listen, tc.domain, tc.public, tc.tls
+			got, err := NormalizeConfigFields(cfg)
+			if tc.invalid {
+				if err == nil {
+					t.Fatal("invalid TCP endpoint configuration accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			domain, port, err := got.tcpAdvertisedEndpoint()
+			if err != nil || got.TCPTLSListen != tc.listen || got.TCPDomain != tc.wantDomain ||
+				domain != tc.wantDomain || port != tc.wantPort {
+				t.Fatalf("TCP endpoint %q:%d with listener %q (err=%v), want %q:%d with listener %q",
+					domain, port, got.TCPTLSListen, err, tc.wantDomain, tc.wantPort, tc.listen)
+			}
+		})
+	}
+}
+
+func TestMintTCPEndpointStandaloneGateway(t *testing.T) {
+	cfg, engine := newJournalHTTPNode(t, "base", 5)
+	cfg.HTTPPorts, cfg.PortMin, cfg.PortMax = []int{6379}, 12000, 12001
+	f := newJournalHTTPFixture(t, cfg, engine, true, func(handler http.Handler) *httptest.Server {
+		app := handler.(*Server)
+		app.cfg.TCPDomain, app.cfg.TCPPublicPort = "tcp-gateway.example", 6443
+		if listener, _, err := app.openTCPTLSListener(); listener != nil || err != nil {
+			if listener != nil {
+				listener.Close()
+			}
+			t.Fatalf("standalone endpoint unexpectedly configured a local listener: %v", err)
+		}
+		return httptest.NewServer(handler)
+	})
+	created := f.request(f.public, "POST", "/v2/sandboxes", `{"tcpPorts":[6379]}`, nil, 201)
+	id, key := created["sandboxID"].(string), created["envdAccessToken"].(string)
+	issued := f.request(f.public, "POST", "/v2/sandboxes/"+id+"/tcp-endpoint", `{"port":6379}`, nil, 200)
+	host, _ := issued["host"].(string)
+	auth, err := guestproxy.ParseTCPSNIHost(host, "tcp-gateway.example", time.Now())
+	if err != nil || guestproxy.VerifyTCPSNI(key, auth, time.Now()) != nil ||
+		auth.SandboxID != id || auth.Port != 6379 || issued["port"] != float64(6443) ||
+		issued["sandboxPort"] != float64(6379) || issued["tls"] != true {
+		t.Fatal("native TLS capability does not describe the standalone gateway")
+	}
+}
+
 func TestMintTCPEndpointAndRelay(t *testing.T) {
 	for _, remote := range []bool{false, true} {
 		t.Run(fmt.Sprintf("remote=%t", remote), func(t *testing.T) {

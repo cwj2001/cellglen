@@ -39,6 +39,7 @@ type Config struct {
 	HTTPPorts                    []int                               `json:"httpPorts,omitempty"`
 	SandboxDomain                string                              `json:"sandboxDomain,omitempty"`
 	TCPTLSListen                 string                              `json:"tcpTlsListen,omitempty"`
+	TCPPublicPort                int                                 `json:"tcpPublicPort,omitempty"`
 	TCPDomain                    string                              `json:"tcpDomain,omitempty"`
 	TCPTLS                       *datagateway.PublicTLS              `json:"tcpTls,omitempty"`
 	PublicAppPorts               []int                               `json:"publicAppPorts,omitempty"`

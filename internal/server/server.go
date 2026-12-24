@@ -248,6 +248,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/create-intents/{descriptor}", s.api(s.getCreateIntent))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/connect", s.api(s.connect))
 	mux.HandleFunc("POST /v2/sandboxes/{id}/tcp-endpoint", s.mintTCPEndpoint)
+	mux.HandleFunc("POST /v2/sandboxes/{id}/ports/{port}/token", s.mintPortToken)
 	mux.HandleFunc("POST /v2/sandboxes/{id}/prewarm", s.managementInput(s.prewarm))
 	mux.HandleFunc("POST /sandboxes/{id}/timeout", s.api(s.setTimeout))
 	mux.HandleFunc("GET /sandboxes/{id}", s.api(s.info))
