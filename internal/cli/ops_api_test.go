@@ -315,7 +315,7 @@ func TestNodeListHealthAndDrainWait(t *testing.T) {
 	// 1. Verify renderNodeListTable surfaces online/offline/full health and readyTemplates.
 	var tbl bytes.Buffer
 	ok, err := renderTableData(&tbl, "node list", []any{
-		map[string]any{"id": "w1", "address": "https://10.0.0.1:9443", "state": "ready", "leaseFresh": true, "accepting": true, "activeInstances": float64(3), "maxInstances": float64(16), "readyTemplates": []any{"base", "python"}, "incarnation": "inc-1"},
+		map[string]any{"id": "w1", "address": "https://10.0.0.1:9443", "state": "ready", "leaseFresh": true, "accepting": true, "activeInstances": float64(3), "maxInstances": float64(16), "readyTemplates": []any{"base", "python"}, "incarnation": "inc-1", "tieredDemotionSource": "persisted_policy"},
 		map[string]any{"id": "w2", "address": "https://10.0.0.2:9443", "state": "ready", "leaseFresh": false, "accepting": true, "activeInstances": float64(5), "maxInstances": float64(16), "templateId": "base", "incarnation": "inc-2"},
 		map[string]any{"id": "w3", "address": "https://10.0.0.3:9443", "state": "ready", "leaseFresh": true, "accepting": false, "activeInstances": float64(16), "maxInstances": float64(16), "readyTemplates": []any{"base"}, "incarnation": "inc-3"},
 	})
@@ -323,7 +323,7 @@ func TestNodeListHealthAndDrainWait(t *testing.T) {
 		t.Fatalf("renderNodeListTable failed: ok=%v err=%v", ok, err)
 	}
 	got := tbl.String()
-	for _, want := range []string{"HEALTH", "TEMPLATES", "online", "offline", "full", "base,python"} {
+	for _, want := range []string{"HEALTH", "TEMPLATES", "online", "offline", "full", "base,python", "persisted_policy"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("node list table missing %q:\n%s", want, got)
 		}

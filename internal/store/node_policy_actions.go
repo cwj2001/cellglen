@@ -20,6 +20,7 @@ type NodePolicyActionRequest struct {
 	State                                    string
 	MaxInstances, MaxSnapshots               int
 	HTTPPortPolicy                           string
+	TieredDemotion                           string
 }
 
 // NodePolicyAction separates historical decision/application from current relevance.
@@ -49,13 +50,13 @@ func ValidNodePolicyActionRequest(r NodePolicyActionRequest) bool {
 }
 
 // Historical receipts deliberately have no foreign key to the mutable catalog.
-const policyActionColumns = `a.action_id,a.cluster_id,a.node_id,a.incarnation,a.expected_revision,a.request_state,a.request_max_instances,a.request_max_snapshots,a.generation,a.pool_identity,a.native_home_identity,a.decision,a.reason,a.policy_revision,a.policy_draining,a.policy_max_instances,a.policy_max_snapshots,a.applied,a.request_http_port_policy,a.policy_http_port_policy`
-const policyActionCurrent = `EXISTS(SELECT 1 FROM cluster_nodes n JOIN node_policy p ON p.node_id=n.id WHERE a.decision='committed' AND a.generation=1 AND n.id=a.node_id AND n.incarnation=a.incarnation AND n.state=a.request_state AND p.pool_identity=a.pool_identity AND p.native_home_identity=a.native_home_identity AND p.version=a.policy_revision AND (n.state='draining')=a.policy_draining AND n.max_instances=a.policy_max_instances AND p.max_snapshots=a.policy_max_snapshots AND p.http_port_policy=a.policy_http_port_policy)`
+const policyActionColumns = `a.action_id,a.cluster_id,a.node_id,a.incarnation,a.expected_revision,a.request_state,a.request_max_instances,a.request_max_snapshots,a.generation,a.pool_identity,a.native_home_identity,a.decision,a.reason,a.policy_revision,a.policy_draining,a.policy_max_instances,a.policy_max_snapshots,a.applied,a.request_http_port_policy,a.policy_http_port_policy,a.request_tiered_demotion,a.policy_tiered_demotion`
+const policyActionCurrent = `EXISTS(SELECT 1 FROM cluster_nodes n JOIN node_policy p ON p.node_id=n.id WHERE a.decision='committed' AND a.generation=1 AND n.id=a.node_id AND n.incarnation=a.incarnation AND n.state=a.request_state AND p.pool_identity=a.pool_identity AND p.native_home_identity=a.native_home_identity AND p.version=a.policy_revision AND (n.state='draining')=a.policy_draining AND n.max_instances=a.policy_max_instances AND p.max_snapshots=a.policy_max_snapshots AND p.http_port_policy=a.policy_http_port_policy AND p.tiered_demotion=a.policy_tiered_demotion)`
 const readPolicyActionSQL = `SELECT ` + policyActionColumns + `,` + policyActionCurrent + ` FROM node_policy_actions a JOIN cluster_policy_metadata m ON m.key='cluster_id' AND m.value=a.cluster_id WHERE a.action_id=$1`
 
 func scanPolicyAction(row scanner) (NodePolicyAction, error) {
 	var a NodePolicyAction
-	err := row.Scan(&a.Request.ActionID, &a.Request.ClusterID, &a.Request.NodeID, &a.Request.Incarnation, &a.Request.ExpectedRevision, &a.Request.State, &a.Request.MaxInstances, &a.Request.MaxSnapshots, &a.Owner.Generation, &a.PoolIdentity, &a.NativeHomeIdentity, &a.Decision, &a.Reason, &a.Policy.Version, &a.Policy.Draining, &a.Policy.MaxInstances, &a.Policy.MaxSnapshots, &a.Applied, &a.Request.HTTPPortPolicy, &a.Policy.HTTPPortPolicy, &a.Current)
+	err := row.Scan(&a.Request.ActionID, &a.Request.ClusterID, &a.Request.NodeID, &a.Request.Incarnation, &a.Request.ExpectedRevision, &a.Request.State, &a.Request.MaxInstances, &a.Request.MaxSnapshots, &a.Owner.Generation, &a.PoolIdentity, &a.NativeHomeIdentity, &a.Decision, &a.Reason, &a.Policy.Version, &a.Policy.Draining, &a.Policy.MaxInstances, &a.Policy.MaxSnapshots, &a.Applied, &a.Request.HTTPPortPolicy, &a.Policy.HTTPPortPolicy, &a.Request.TieredDemotion, &a.Policy.TieredDemotion, &a.Current)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -163,7 +164,7 @@ func (s *Store) decideNodePolicyActionTx(ctx context.Context, tx *sql.Tx, r Node
 	} else {
 		var version int64
 		var pool, home string
-		if err = tx.QueryRowContext(ctx, "SELECT version,max_snapshots,pool_identity,native_home_identity,http_port_policy FROM node_policy WHERE node_id=$1"+s.forUpdate(), r.NodeID).Scan(&version, &current.MaxSnapshots, &pool, &home, &current.HTTPPortPolicy); err != nil {
+		if err = tx.QueryRowContext(ctx, "SELECT version,max_snapshots,pool_identity,native_home_identity,http_port_policy,tiered_demotion FROM node_policy WHERE node_id=$1"+s.forUpdate(), r.NodeID).Scan(&version, &current.MaxSnapshots, &pool, &home, &current.HTTPPortPolicy, &current.TieredDemotion); err != nil {
 			return NodePolicyAction{}, databaseError(err)
 		}
 		if incarnation == r.Incarnation {
@@ -177,7 +178,7 @@ func (s *Store) decideNodePolicyActionTx(ctx context.Context, tx *sql.Tx, r Node
 				a.Reason = "owner_unavailable"
 			case version <= 0 || version == math.MaxInt64 || current.MaxInstances <= 0 || current.MaxSnapshots <= 0:
 				a.Reason = "invalid_policy"
-			case uint64(version) != r.ExpectedRevision || r.HTTPPortPolicy != "" && state != r.State:
+			case uint64(version) != r.ExpectedRevision || (r.HTTPPortPolicy != "" || r.TieredDemotion != "") && state != r.State:
 				a.Reason = "revision_conflict"
 			case current.MaxInstances != r.MaxInstances || current.MaxSnapshots != r.MaxSnapshots:
 				a.Reason = "limits_conflict"
@@ -188,7 +189,10 @@ func (s *Store) decideNodePolicyActionTx(ctx context.Context, tx *sql.Tx, r Node
 				if r.HTTPPortPolicy != "" {
 					current.HTTPPortPolicy = r.HTTPPortPolicy
 				}
-				if _, err = tx.ExecContext(ctx, "UPDATE node_policy SET version=version+1,http_port_policy=$1 WHERE node_id=$2", current.HTTPPortPolicy, r.NodeID); err != nil {
+				if r.TieredDemotion != "" {
+					current.TieredDemotion = r.TieredDemotion
+				}
+				if _, err = tx.ExecContext(ctx, "UPDATE node_policy SET version=version+1,http_port_policy=$1,tiered_demotion=$2 WHERE node_id=$3", current.HTTPPortPolicy, current.TieredDemotion, r.NodeID); err != nil {
 					return NodePolicyAction{}, databaseError(err)
 				}
 				current.Version, current.Draining = uint64(version)+1, r.State == core.NodeDraining
@@ -196,7 +200,7 @@ func (s *Store) decideNodePolicyActionTx(ctx context.Context, tx *sql.Tx, r Node
 			}
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO node_policy_actions(action_id,cluster_id,node_id,incarnation,expected_revision,request_state,request_max_instances,request_max_snapshots,generation,pool_identity,native_home_identity,decision,reason,policy_revision,policy_draining,policy_max_instances,policy_max_snapshots,applied,request_http_port_policy,policy_http_port_policy) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,false,$18,$19)`, r.ActionID, r.ClusterID, r.NodeID, r.Incarnation, r.ExpectedRevision, r.State, r.MaxInstances, r.MaxSnapshots, a.Owner.Generation, a.PoolIdentity, a.NativeHomeIdentity, a.Decision, a.Reason, a.Policy.Version, a.Policy.Draining, a.Policy.MaxInstances, a.Policy.MaxSnapshots, r.HTTPPortPolicy, a.Policy.HTTPPortPolicy)
+	_, err = tx.ExecContext(ctx, `INSERT INTO node_policy_actions(action_id,cluster_id,node_id,incarnation,expected_revision,request_state,request_max_instances,request_max_snapshots,generation,pool_identity,native_home_identity,decision,reason,policy_revision,policy_draining,policy_max_instances,policy_max_snapshots,applied,request_http_port_policy,policy_http_port_policy,request_tiered_demotion,policy_tiered_demotion) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,false,$18,$19,$20,$21)`, r.ActionID, r.ClusterID, r.NodeID, r.Incarnation, r.ExpectedRevision, r.State, r.MaxInstances, r.MaxSnapshots, a.Owner.Generation, a.PoolIdentity, a.NativeHomeIdentity, a.Decision, a.Reason, a.Policy.Version, a.Policy.Draining, a.Policy.MaxInstances, a.Policy.MaxSnapshots, r.HTTPPortPolicy, a.Policy.HTTPPortPolicy, r.TieredDemotion, a.Policy.TieredDemotion)
 	if err != nil {
 		return NodePolicyAction{}, databaseError(err)
 	}
@@ -214,7 +218,7 @@ func (s *Store) MarkNodePolicyActionApplied(ctx context.Context, a NodePolicyAct
 		return ErrPolicyActionConflict
 	}
 	defer s.lockLocalWrite()()
-	result, err := s.db.ExecContext(ctx, `UPDATE node_policy_actions SET applied=true WHERE action_id=$1 AND cluster_id=$2 AND node_id=$3 AND incarnation=$4 AND expected_revision=$5 AND request_state=$6 AND request_max_instances=$7 AND request_max_snapshots=$8 AND generation=$9 AND pool_identity=$10 AND native_home_identity=$11 AND decision=$12 AND reason=$13 AND policy_revision=$14 AND policy_draining=$15 AND policy_max_instances=$16 AND policy_max_snapshots=$17 AND request_http_port_policy=$18 AND policy_http_port_policy=$19 AND EXISTS(SELECT 1 FROM cluster_policy_metadata m WHERE m.key='cluster_id' AND m.value=node_policy_actions.cluster_id)`, r.ActionID, r.ClusterID, r.NodeID, r.Incarnation, r.ExpectedRevision, r.State, r.MaxInstances, r.MaxSnapshots, a.Owner.Generation, a.PoolIdentity, a.NativeHomeIdentity, a.Decision, a.Reason, a.Policy.Version, a.Policy.Draining, a.Policy.MaxInstances, a.Policy.MaxSnapshots, r.HTTPPortPolicy, a.Policy.HTTPPortPolicy)
+	result, err := s.db.ExecContext(ctx, `UPDATE node_policy_actions SET applied=true WHERE action_id=$1 AND cluster_id=$2 AND node_id=$3 AND incarnation=$4 AND expected_revision=$5 AND request_state=$6 AND request_max_instances=$7 AND request_max_snapshots=$8 AND generation=$9 AND pool_identity=$10 AND native_home_identity=$11 AND decision=$12 AND reason=$13 AND policy_revision=$14 AND policy_draining=$15 AND policy_max_instances=$16 AND policy_max_snapshots=$17 AND request_http_port_policy=$18 AND policy_http_port_policy=$19 AND request_tiered_demotion=$20 AND policy_tiered_demotion=$21 AND EXISTS(SELECT 1 FROM cluster_policy_metadata m WHERE m.key='cluster_id' AND m.value=node_policy_actions.cluster_id)`, r.ActionID, r.ClusterID, r.NodeID, r.Incarnation, r.ExpectedRevision, r.State, r.MaxInstances, r.MaxSnapshots, a.Owner.Generation, a.PoolIdentity, a.NativeHomeIdentity, a.Decision, a.Reason, a.Policy.Version, a.Policy.Draining, a.Policy.MaxInstances, a.Policy.MaxSnapshots, r.HTTPPortPolicy, a.Policy.HTTPPortPolicy, r.TieredDemotion, a.Policy.TieredDemotion)
 	if err != nil {
 		return databaseError(err)
 	}

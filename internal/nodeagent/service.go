@@ -149,6 +149,7 @@ type NodeInfo struct {
 	HTTPPorts                  []int           `json:"httpPorts,omitempty"`
 	DynamicHTTPPorts           bool            `json:"dynamicHttpPorts,omitempty"`
 	HTTPPortPolicy             *HTTPPortPolicy `json:"httpPortPolicy,omitempty"`
+	TieredDemotionSource       string          `json:"tieredDemotionSource,omitempty"`
 	MaxInstances, MaxSnapshots int
 	PolicyVersion              uint64
 	Quiescent                  bool
@@ -203,6 +204,9 @@ type NodePolicy struct {
 	Draining                   bool
 	MaxInstances, MaxSnapshots int
 	TieredDemotion             *TieredDemoterConfig `json:"tieredDemotion,omitempty"`
+	// Omission preserves an override. Clear is a delivery instruction only;
+	// never copy the file's effective value into the durable policy.
+	ClearTieredDemotion bool `json:"clearTieredDemotion,omitempty"`
 	// Omission preserves a previously applied policy; an explicit {} resets it.
 	HTTPPortPolicy *HTTPPortPolicy `json:"httpPortPolicy,omitempty"`
 }

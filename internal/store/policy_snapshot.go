@@ -47,7 +47,7 @@ func (s *Store) ReadConfigurationPolicies(ctx context.Context, publication Confi
 	if !cluster.Valid || !limit.Valid || cluster.String != saved.Configuration.ClusterID || limit.String != strconv.Itoa(saved.Configuration.MaxSnapshots) {
 		return nil, ErrConfigurationConflict
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT n.id,n.address,n.template_id,n.max_instances,n.port_min,n.port_max,n.cpu,n.memory,n.disk,p.node_id,n.incarnation,n.state,p.version,p.max_snapshots,p.pool_identity,p.native_home_identity,p.http_port_policy FROM cluster_nodes n LEFT JOIN node_policy p ON p.node_id=n.id ORDER BY n.id COLLATE \"C\"")
+	rows, err := tx.QueryContext(ctx, "SELECT n.id,n.address,n.template_id,n.max_instances,n.port_min,n.port_max,n.cpu,n.memory,n.disk,p.node_id,n.incarnation,n.state,p.version,p.max_snapshots,p.pool_identity,p.native_home_identity,p.http_port_policy,p.tiered_demotion FROM cluster_nodes n LEFT JOIN node_policy p ON p.node_id=n.id ORDER BY n.id COLLATE \"C\"")
 	if err != nil {
 		return nil, databaseError(err)
 	}
@@ -55,17 +55,17 @@ func (s *Store) ReadConfigurationPolicies(ctx context.Context, publication Confi
 	out := make([]NodePolicySnapshot, 0, len(saved.Configuration.Nodes))
 	for rows.Next() {
 		var row NodePolicySnapshot
-		var nodeID, pool, home, ports sql.NullString
+		var nodeID, pool, home, ports, demotion sql.NullString
 		var incarnation, state string
 		var version, snapshots sql.NullInt64
 		n := &row.Config
-		if err = rows.Scan(&n.ID, &n.Address, &n.TemplateID, &n.MaxInstances, &n.PortMin, &n.PortMax, &n.CPUCount, &n.MemoryMB, &n.DiskSizeMB, &nodeID, &incarnation, &state, &version, &snapshots, &pool, &home, &ports); err != nil {
+		if err = rows.Scan(&n.ID, &n.Address, &n.TemplateID, &n.MaxInstances, &n.PortMin, &n.PortMax, &n.CPUCount, &n.MemoryMB, &n.DiskSizeMB, &nodeID, &incarnation, &state, &version, &snapshots, &pool, &home, &ports, &demotion); err != nil {
 			return nil, databaseError(err)
 		}
 		if nodeID.Valid {
 			row.Desired = NodePolicyView{
 				NodeID: nodeID.String, Incarnation: incarnation, State: state,
-				Policy:       Policy{Draining: state == core.NodeDraining, MaxInstances: n.MaxInstances, MaxSnapshots: int(snapshots.Int64), HTTPPortPolicy: ports.String},
+				Policy:       Policy{Draining: state == core.NodeDraining, MaxInstances: n.MaxInstances, MaxSnapshots: int(snapshots.Int64), HTTPPortPolicy: ports.String, TieredDemotion: demotion.String},
 				PoolIdentity: pool.String, NativeHomeIdentity: home.String,
 			}
 			// An invalid signed revision must remain invalid, never wrap into an

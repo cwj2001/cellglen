@@ -1,8 +1,12 @@
 package nodeagent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -80,6 +84,80 @@ func TestTieredDemotionPolicyAndTrafficWake(t *testing.T) {
 		}
 		mustOK(t, s.Remove(ctx, i.ID))
 	})
+}
+
+func TestTieredDemotionOverrideWarningAndClear(t *testing.T) {
+	h, engine := autoPauseHarness(t, 14000, 14002)
+	ctx := t.Context()
+	h.cfg.TieredDemotion = &TieredDemoterConfig{SweepInterval: time.Minute}
+	start := func() Service { return startSuspensionHarness(t, h, engine, false) }
+	check := func(s Service, source string, interval time.Duration) {
+		t.Helper()
+		info, err := s.Info(ctx)
+		mustOK(t, err)
+		if info.TieredDemotionSource != source {
+			t.Fatalf("got source %q, want %q", info.TieredDemotionSource, source)
+		}
+		d := h.agent.TieredDemoter()
+		if interval == 0 {
+			if d != nil {
+				t.Fatal("clearing an override with no file config left the demoter running")
+			}
+		} else if d == nil || d.cfg.SweepInterval != interval {
+			t.Fatalf("wrong effective demoter, want %v", interval)
+		}
+	}
+	s := start()
+	p := NodePolicy{Version: 1, MaxInstances: 2, MaxSnapshots: 3}
+	mustOK(t, s.ApplyPolicy(ctx, p))
+	h.stop()
+	h.cfg.TieredDemotion.SweepInterval = 2 * time.Minute
+	s = start()
+	check(s, "config_file", 2*time.Minute) // A limits-only write must not pin file defaults.
+	p.Version++
+	p.TieredDemotion = &TieredDemoterConfig{SweepInterval: time.Hour}
+	mustOK(t, s.ApplyPolicy(ctx, p))
+	h.stop()
+
+	var logs bytes.Buffer
+	previous := slog.Default()
+	func() {
+		defer slog.SetDefault(previous)
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		s = start()
+	}()
+	var warning map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &warning); err != nil || warning["level"] != "WARN" ||
+		warning["tieredDemotionSource"] != "persisted_policy" || warning["nodeID"] != h.cfg.ID ||
+		!strings.Contains(logs.String(), "shadows node-agent.json tieredDemotion") {
+		t.Fatalf("missing structured override warning: %s", &logs)
+	}
+	check(s, "persisted_policy", time.Hour)
+	old := h.agent.TieredDemoter()
+	p.Version++
+	p.ClearTieredDemotion = true
+	if err := s.ApplyPolicy(ctx, p); !NotAccepted(err) {
+		t.Fatalf("conflicting set and clear accepted: %v", err)
+	}
+	p.TieredDemotion = nil
+	mustOK(t, s.ApplyPolicy(ctx, p))
+	mustOK(t, s.ApplyPolicy(ctx, p))
+	check(s, "config_file", 2*time.Minute)
+	if !errors.Is(old.Sweep(ctx), errDemoterStopped) {
+		t.Fatal("shadowing demoter survived clear")
+	}
+	h.stop()
+	h.cfg.TieredDemotion = nil
+	s = start()
+	check(s, "config_file", 0)
+	p.Version++
+	p.ClearTieredDemotion, p.TieredDemotion = false, &TieredDemoterConfig{}
+	mustOK(t, s.ApplyPolicy(ctx, p))
+	check(s, "persisted_policy", 5*time.Second)
+	p.Version++
+	p.ClearTieredDemotion, p.TieredDemotion = true, nil
+	mustOK(t, s.ApplyPolicy(ctx, p))
+	check(s, "config_file", 0)
 }
 
 func TestTieredDemotionNodeConfigSurvivesPolicyAndRestart(t *testing.T) {

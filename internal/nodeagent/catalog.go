@@ -10,6 +10,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"maps"
+	"reflect"
 	"slices"
 	"sort"
 )
@@ -67,6 +68,7 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 	info.HTTPPorts = append([]int(nil), a.cfg.HTTPPorts...)
 	info.DynamicHTTPPorts = a.directPeer != nil
 	info.HTTPPortPolicy = policy.HTTPPortPolicy.clone()
+	info.TieredDemotionSource = policy.tieredDemotionSource()
 	info.SharedFSExports = maps.Clone(a.sharedFSExports)
 	if prove {
 		a.mu.Lock()
@@ -408,7 +410,14 @@ func (a *Agent) policyLocked(ctx context.Context, p *NodePolicy) response {
 		}
 		next.HTTPPortPolicy = p.HTTPPortPolicy.clone()
 	}
-	if next.TieredDemotion == nil {
+	switch {
+	case p.ClearTieredDemotion && p.TieredDemotion != nil:
+		return refused("invalid_policy")
+	case p.ClearTieredDemotion:
+		next.ClearTieredDemotion = false
+	case p.TieredDemotion != nil:
+		next.TieredDemotion = new(*p.TieredDemotion)
+	default:
 		next.TieredDemotion = a.policy.TieredDemotion
 	}
 	raw, err := json.Marshal(next)
@@ -423,13 +432,12 @@ func (a *Agent) policyLocked(ctx context.Context, p *NodePolicy) response {
 		return refused("policy_version_conflict")
 	}
 	var replacement *TieredDemoter
-	if p.TieredDemotion != nil {
-		cfg := *p.TieredDemotion
-		replacement, err = a.newDemoter(&cfg)
+	replaceDemoter := !reflect.DeepEqual(a.policy.TieredDemotion, next.TieredDemotion)
+	if replaceDemoter {
+		replacement, err = a.newDemoter(a.effectiveTieredDemotion(next))
 		if err != nil {
 			return refused("invalid_policy")
 		}
-		next.TieredDemotion = &cfg
 	}
 	oldPorts, newPorts := a.policy.HTTPPortPolicy, next.HTTPPortPolicy
 	_, native := a.directPeer.(publishedPortEngine)
@@ -459,8 +467,10 @@ func (a *Agent) policyLocked(ctx context.Context, p *NodePolicy) response {
 	if p.HTTPPortPolicy != nil {
 		a.revokeDisallowedPortsLocked()
 	}
-	if replacement != nil {
-		replacement.Start(a.lifeCtx)
+	if replaceDemoter {
+		if replacement != nil {
+			replacement.Start(a.lifeCtx)
+		}
 		a.demoter.Store(replacement)
 	}
 	a.cacheInfoEnvelope()

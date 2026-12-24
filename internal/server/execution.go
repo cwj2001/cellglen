@@ -67,7 +67,7 @@ type executionNode struct {
 	registryFencedAt time.Time
 	policyVersion    uint64
 	maxSnapshots     int
-	policyPortJSON   string
+	overrides        nodePolicyOverrides
 	// Expected PG custody is authorization, never a substitute for observed Info.
 	policyPoolIdentity       string
 	policyNativeHomeIdentity string
@@ -678,8 +678,8 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	return true
 }
 
-// Full Info owns the export and static capabilities. An older policy
-// observation must not undo the port projection of an acknowledged update.
+// Full Info owns the export and static capabilities. An older observation
+// must not undo an acknowledged port policy or demotion source.
 func (n *executionNode) recordPortCapabilities(info nodeagent.NodeInfo, currentPolicy bool) {
 	n.info.SharedFSExports = maps.Clone(info.SharedFSExports)
 	if currentPolicy {
@@ -692,6 +692,7 @@ func (n *executionNode) recordPortCapabilities(info nodeagent.NodeInfo, currentP
 			n.placement.hint = nodeagent.PlacementCapacityHint{}
 		}
 		n.info.DynamicHTTPPorts = info.DynamicHTTPPorts
+		n.info.TieredDemotionSource = info.TieredDemotionSource
 		n.info.HTTPPortPolicy = nil
 		if info.HTTPPortPolicy != nil {
 			p := *info.HTTPPortPolicy
@@ -818,13 +819,15 @@ func (d *executionRouter) pendingPolicy(id string) (nodePolicyTarget, nodeagent.
 	n.applyingPolicy = true
 	target := captureNodePolicyTarget(n)
 	target.pending = true
-	ports, err := decodeHTTPPortPolicy(n.policyPortJSON)
+	policy, err := n.overrides.applyTo(nodeagent.NodePolicy{
+		Version: n.policyVersion, Draining: n.draining, MaxInstances: n.config.MaxInstances, MaxSnapshots: n.maxSnapshots,
+	})
 	if err != nil {
 		n.applyingPolicy = false
 		d.blockPolicyNode(n)
 		return nodePolicyTarget{}, nodeagent.NodePolicy{}, false
 	}
-	return target, nodeagent.NodePolicy{Version: n.policyVersion, Draining: n.draining, MaxInstances: n.config.MaxInstances, MaxSnapshots: n.maxSnapshots, HTTPPortPolicy: ports}, true
+	return target, policy, true
 }
 func (d *executionRouter) finishPolicy(target nodePolicyTarget, p nodeagent.NodePolicy, err error) {
 	d.mu.Lock()
@@ -840,13 +843,22 @@ func (d *executionRouter) finishPolicy(target nodePolicyTarget, p nodeagent.Node
 		n.config.MaxInstances != p.MaxInstances || n.maxSnapshots != p.MaxSnapshots {
 		return
 	}
+	n.recordAppliedPolicy(p)
+	// Application never renews seen or invents a fresh capacity observation.
+	d.updateEligible(n)
+}
+
+func (n *executionNode) recordAppliedPolicy(p nodeagent.NodePolicy) {
 	n.info.PolicyVersion = p.Version
 	n.info.MaxInstances, n.info.MaxSnapshots = p.MaxInstances, p.MaxSnapshots
 	if p.HTTPPortPolicy != nil {
 		n.info.HTTPPortPolicy = p.HTTPPortPolicy
 	}
-	// Application never renews seen or invents a fresh capacity observation.
-	d.updateEligible(n)
+	if p.TieredDemotion != nil {
+		n.info.TieredDemotionSource = nodeagent.TieredDemotionPersisted
+	} else if p.ClearTieredDemotion {
+		n.info.TieredDemotionSource = nodeagent.TieredDemotionFile
+	}
 }
 func (d *executionRouter) close() {
 	d.closeOnce.Do(func() {

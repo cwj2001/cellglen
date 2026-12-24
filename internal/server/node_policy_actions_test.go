@@ -15,7 +15,95 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/store"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
+
+func TestTieredDemotionPolicyLifecycle(t *testing.T) {
+	f := newControllerHTTPFixtureWithEngine(t, nil, 1, 1, nil, func(_ int, c *nodeagent.Config) {
+		c.TieredDemotion = &nodeagent.TieredDemoterConfig{SweepInterval: time.Hour}
+	}, func(e *controllerStateEngine, _ *worker.NodeResources) worker.Engine {
+		return policyDirectPeerEngine{e}
+	})
+	const path = "/internal/nodes/node-a/policy"
+	const set = `{"tieredDemotion":{"sweepInterval":"2m","tier1MaxIdleDuration":"5s"},"httpPortPolicy":{"mode":"any_app"}}`
+	client := observerNodeClient(t, f)
+	check := func(source string) {
+		t.Helper()
+		info, err := client.Info(t.Context())
+		if err != nil || info.TieredDemotionSource != source || observerAdminNode(t, f).TieredDemotionSource != source {
+			t.Fatalf("expected agent and controller source %s: %v, %q", source, err, info.TieredDemotionSource)
+		}
+	}
+	check("config_file")
+	before := readDesiredNodePolicy(t, f)
+	f.request(f.public, "POST", path, set, nil, 403)
+	for _, bad := range []string{
+		`{}`, `{"tieredDemotion":[]}`, `{"tieredDemotion":{},"tieredDemotion":null}`,
+		`{"tieredDemotion":{"unknown":5}}`, `{"tieredDemotion":{"sweepInterval":null}}`,
+		`{"tieredDemotion":{"tier1LowRAMPercent":91,"tier1HighRAMPercent":90}}`,
+		`{"tieredDemotion":{"sweepInterval":"-1s"},"httpPortPolicy":{"mode":"any_app"}}`,
+		`{"tieredDemotion":{},"httpPortPolicy":null}`,
+	} {
+		f.request(f.admin, "POST", path, bad, nil, 400)
+	}
+	if readDesiredNodePolicy(t, f) != before {
+		t.Fatal("invalid partial update consumed a policy revision")
+	}
+	f.request(f.admin, "POST", path, set, nil, 204)
+	check("persisted_policy")
+	f.state(0, "drain")
+	f.request(f.admin, "POST", path, `{"httpPortPolicy":{"mode":"allowlist","ports":[8000]}}`, nil, 204)
+	restartPolicyHTTPFixture(t, f)
+	check("persisted_policy")
+	desired := f.request(f.admin, "GET", path, "", nil, 200)
+	demotion, ok := desired["tieredDemotion"].(map[string]any)
+	if !ok || demotion["sweepInterval"] != float64(2*time.Minute) || desired["state"] != "draining" {
+		t.Fatalf("lost durable demotion setting or cordon: %+v", desired)
+	}
+	f.request(f.admin, "POST", path, `{"tieredDemotion":null}`, nil, 204)
+	check("config_file")
+	restartPolicyHTTPFixture(t, f)
+	check("config_file")
+	desired = f.request(f.admin, "GET", path, "", nil, 200)
+	if v, ok := desired["tieredDemotion"]; !ok || v != nil || desired["state"] != "draining" || desired["httpPortPolicy"] == nil {
+		t.Fatalf("clear altered unrelated settings or was not durable: %+v", desired)
+	}
+	info, err := client.Info(t.Context())
+	if err != nil || !info.AllowsHTTPPort(8000) || info.AllowsHTTPPort(9000) {
+		t.Fatalf("clearing demotion changed application port authority: %v", err)
+	}
+}
+
+func TestRegisteredNodeTieredDemotionWithoutDynamicPorts(t *testing.T) {
+	ca := newControllerCA(t)
+	cfg := registryControllerConfig(t, ca)
+	row, resources := registryAgent(t, ca, "node-a")
+	app, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	f := serveRegistryController(t, app, resources)
+	registerExecutionNode(t, f, row)
+	pollDirectory(t, app, 1)
+	awaitRegisteredLease(t, f, row.NodeID)
+	const path = "/internal/nodes/node-a/policy"
+	f.request(f.admin, "POST", path, `{"httpPortPolicy":{},"tieredDemotion":{}}`, nil, 409)
+	f.request(f.admin, "POST", path, `{"tieredDemotion":{"sweepInterval":"1h"}}`, nil, 204)
+	pollDirectory(t, app, 2)
+	if observerAdminNode(t, f).TieredDemotionSource != "persisted_policy" {
+		t.Fatal("registered node did not apply demotion override")
+	}
+	f.request(f.admin, "PUT", "/internal/nodes/node-a/labels", `{"expectedRevision":2,"labels":{"zone":"north"}}`, nil, 200)
+	pollDirectory(t, app, 3)
+	if got := f.request(f.admin, "GET", path, "", nil, 200); got["tieredDemotion"] == nil {
+		t.Fatal("registry label update lost desired policy")
+	}
+	f.request(f.admin, "POST", path, `{"tieredDemotion":null}`, nil, 204)
+	if observerAdminNode(t, f).TieredDemotionSource != "config_file" {
+		t.Fatal("registered node did not clear the override")
+	}
+}
 
 func TestNodePolicyActionRetainsDecisionAfterSupersession(t *testing.T) {
 	f := newControllerHTTPFixtureConfigured(t, nil, 1, 1, func(cfg *Config) { cfg.MaxSnapshots = 7 })

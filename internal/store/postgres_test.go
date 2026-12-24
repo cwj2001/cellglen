@@ -314,7 +314,7 @@ func TestPostgresMarkerRecoveryPreservesUnknownFiles(t *testing.T) {
 }
 
 func TestPostgresPolicySchemaRejectsUnsupportedVersions(t *testing.T) {
-	for _, version := range []int{0, -1, 1, 7} {
+	for _, version := range []int{0, -1, 1, 8} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			s, cfg := privateStore(t)
 			ctx := context.Background()
@@ -417,7 +417,7 @@ func TestPostgresSchemaFourUpgradeRetainsPolicyAndPublications(t *testing.T) {
 	defer reopened.Close()
 	var version int
 	var upgradedIdentity string
-	if err := reopened.db.QueryRowContext(ctx, "SELECT version,identity_token FROM schema_version WHERE singleton=1").Scan(&version, &upgradedIdentity); err != nil || version != 6 || upgradedIdentity != identity {
+	if err := reopened.db.QueryRowContext(ctx, "SELECT version,identity_token FROM schema_version WHERE singleton=1").Scan(&version, &upgradedIdentity); err != nil || version != 7 || upgradedIdentity != identity {
 		t.Fatalf("upgrade changed schema identity/version: %d, %v", version, err)
 	}
 	data, err := os.ReadFile(filepath.Join(cfg.DataDir, marker))
