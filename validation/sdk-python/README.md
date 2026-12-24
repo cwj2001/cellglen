@@ -132,6 +132,7 @@ and runtime network-policy replacement. It defaults to the `base` template;
 set `CELLGLEN_TEMPLATE` to select another installed template. The update-only
 case requires a node egress ceiling allowing `203.0.113.10/32`. To verify live
 HTTPS credential injection, set both `CELLGLEN_TEST_HTTPS_HOST` and
-`CELLGLEN_TEST_HTTPS_ECHO_URL` to a trusted test fixture that echoes the
-synthetic `X-CellGlen-Injected` header. Permit HTTPS to the fixture hostname
+`CELLGLEN_TEST_HTTPS_ECHO_URL` to a trusted test fixture returning the lowercase
+hex SHA-256 of the full synthetic `X-CellGlen-Injected` value in the JSON field
+`headerSHA256["x-cellglen-injected"]` (as in `mock-infra` `/echo`). Permit HTTPS to the fixture hostname
 in the node ceiling and configure DNS for that case.

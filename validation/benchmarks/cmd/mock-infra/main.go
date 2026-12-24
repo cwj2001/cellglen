@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -190,6 +191,23 @@ func serveDNSTCP(ln net.Listener, ip4 [4]byte) {
 	}
 }
 
+// The synthetic echo deliberately exercises the broker's response redactor.
+func echoHeaders(w http.ResponseWriter, r *http.Request) {
+	httpCount.Add(1)
+	headers := make(map[string]string, len(r.Header))
+	receipts := make(map[string]string, len(r.Header))
+	for k, v := range r.Header {
+		value := strings.Join(v, ", ")
+		headers[k] = value
+		receipts[strings.ToLower(k)] = fmt.Sprintf("%x", sha256.Sum256([]byte(value)))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"host": r.Host, "method": r.Method, "path": r.URL.Path,
+		"headers": headers, "headerSHA256": receipts,
+	})
+}
+
 func main() {
 	bindIP := flag.String("ip", "127.0.0.1", "IPv4 address to bind DNS(:53) and HTTPS(:443)")
 	outDir := flag.String("out-dir", "/tmp/cellglen-bench-mock", "Output directory for mock-ca.crt")
@@ -227,20 +245,7 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
-		httpCount.Add(1)
-		hdrs := make(map[string]string, len(r.Header))
-		for k, v := range r.Header {
-			hdrs[k] = strings.Join(v, ", ")
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"host":    r.Host,
-			"method":  r.Method,
-			"path":    r.URL.Path,
-			"headers": hdrs,
-		})
-	})
+	mux.HandleFunc("/echo", echoHeaders)
 	mux.HandleFunc("/sse", func(w http.ResponseWriter, r *http.Request) {
 		httpCount.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")

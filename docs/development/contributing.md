@@ -61,7 +61,7 @@ For live tests, use a Firecracker deployment on a Linux `x86_64` host with `/dev
 - JavaScript lifecycle and checkpoints: [`acceptance.mjs`](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/acceptance.mjs) and [`shared-checkpoint.mjs`](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/shared-checkpoint.mjs).
 - **JavaScript SDK compatibility** (pause/resume, snapshots, vault CRUD, live network replacement): [`e2b-compat.mjs`](https://github.com/cwj2001/cellglen/blob/main/validation/sdk/e2b-compat.mjs).
   - Defaults to `base` (override via `CELLGLEN_TEMPLATE`); node ceiling must allow `203.0.113.10/32` for the update-only case.
-  - For live header injection, allow your test fixture hostname on HTTPS with a resolver and set `CELLGLEN_TEST_HTTPS_HOST` and `CELLGLEN_TEST_HTTPS_ECHO_URL` to a trusted fixture echoing `X-CellGlen-Injected`.
+  - For live injection, use a networked template, allow the trusted HTTPS test host with a resolver, and set `CELLGLEN_TEST_HTTPS_HOST` and `CELLGLEN_TEST_HTTPS_ECHO_URL`. The `mock-infra` `/echo` fixture returns `headerSHA256["x-cellglen-injected"]`: lowercase hex SHA-256 of the full upstream header value, including `Bearer `. Use synthetic test values only. The guest must never see the plaintext.
 - Python sync/async interoperability and egress selectors: [Python SDK validation](https://github.com/cwj2001/cellglen/blob/main/validation/sdk-python/README.md).
 - Sandbox isolation and credential brokering: [Security demo](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md).
 
