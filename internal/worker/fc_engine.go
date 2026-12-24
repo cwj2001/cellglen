@@ -131,6 +131,7 @@ type Firecracker struct {
 	netDir                     string
 	netUsed                    map[int]string
 	netByID                    map[string]int
+	prepared                   fcPreparedCache
 
 	planMu    sync.Mutex
 	plans     map[string]*fcNetworkPlan
@@ -406,14 +407,14 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 	}
 	cached := f.takeNetworkPlan(i.ID)
 	var plan firecracker.NetworkPlan
-	if i.StorageMode != "none" {
+	if i.StorageMode != "none" || cached != nil && !restore {
 		request, err := networkRequest(i.Egress.Request, i.StorageMode, s)
 		if err != nil {
 			return n, err
 		}
 		if !restore && cached.matches(request, i.Egress.Digest) {
 			plan = cached.plan
-		} else {
+		} else if i.StorageMode != "none" {
 			plan, err = firecracker.PrepareNetwork(ctx, f.Config().Helper, i.ID, n.Index, request)
 			if err != nil {
 				return n, err
@@ -577,7 +578,7 @@ func (f *Firecracker) PlanEgress(ctx context.Context, id string, request egress.
 		return egress.Captured{}, err
 	}
 	plan, err := firecracker.PrepareNetwork(ctx, f.Config().Helper, id, 1, r)
-	if err != nil || mode == "none" {
+	if err != nil {
 		return plan.Policy, err
 	}
 	wire, err := json.Marshal(r)
@@ -854,6 +855,12 @@ func (f *Firecracker) reserveNetwork(id string) (fcNetwork, error) {
 }
 
 func (f *Firecracker) reserveSlot(id string, n fcNetwork) (fcNetwork, error) {
+	// Query outside both reservation locks. A stale hint can cost a cold
+	// miss, but cannot bypass the builder lease or grant any slot custody.
+	var hints fcPreparedSnapshot
+	if !n.Vsock && n.Index == 0 {
+		hints = f.prepared.snapshot(f.w.config.Helper)
+	}
 	lock, err := os.OpenFile(filepath.Join(f.Config().Home, "networks.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return n, err
@@ -885,7 +892,30 @@ func (f *Firecracker) reserveSlot(id string, n fcNetwork) (fcNetwork, error) {
 	if required < 0 || required > maxSlots {
 		return n, errors.New("Firecracker required slot outside worker range")
 	}
+	trySlot := func(idx int) (bool, error) {
+		if f.buildSlotMin != 0 && idx >= f.buildSlotMin && idx <= f.buildSlotMax {
+			return false, nil
+		}
+		if _, taken := f.netUsed[idx]; taken {
+			return false, nil
+		}
+		// A standalone builder may share this jail without sharing our
+		// in-memory index. Hold the lease through writeNetwork.
+		return firecracker.TryNetworkSlot(lock, idx)
+	}
 	findFree := func() (int, error) {
+		if hints.Generation != 0 && time.Now().Before(hints.expires) {
+			start, _ := slices.BinarySearch(hints.Slots, f.nextSlot+1)
+			for offset := range hints.Slots {
+				idx := hints.Slots[(start+offset)%len(hints.Slots)]
+				if idx > warm {
+					continue
+				}
+				if ok, err := trySlot(idx); err != nil || ok {
+					return idx, err
+				}
+			}
+		}
 		count := maxSlots
 		if required != 0 {
 			count = 1
@@ -900,18 +930,8 @@ func (f *Firecracker) reserveSlot(id string, n fcNetwork) (fcNetwork, error) {
 				// Rotate within the warm range before spilling upwards.
 				idx = (f.nextSlot+offset)%warm + 1
 			}
-			if f.buildSlotMin != 0 && idx >= f.buildSlotMin && idx <= f.buildSlotMax {
-				continue
-			}
-			if _, taken := f.netUsed[idx]; taken {
-				continue
-			}
-			// A standalone builder may share this jail without sharing our
-			// in-memory network index. Hold the lease through writeNetwork.
-			if ok, err := firecracker.TryNetworkSlot(lock, idx); err != nil {
-				return 0, err
-			} else if ok {
-				return idx, nil
+			if ok, err := trySlot(idx); err != nil || ok {
+				return idx, err
 			}
 		}
 		return 0, nil
@@ -1004,6 +1024,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	// slow or failed step without reading engine internals. Steps refine the
 	// wire stage, whose value set is closed (nodeagent/wire.go).
 	began, step, marks := time.Now(), "validation", make([]string, 0, 14)
+	var uffdReady string
 	mark := func(next string) {
 		marks = append(marks, fmt.Sprintf("%s=%d", strings.ReplaceAll(step, " ", "_"), time.Since(began).Milliseconds()))
 		step = next
@@ -1045,7 +1066,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			}
 			log.Printf("firecracker_startup sid_sha256=%x restore=%t outcome=%s failed_step=%s cleanup_complete=%t total_ms=%d steps_ms=%s error=%q", sid[:8], snap != nil, outcome, failed, cleanup, time.Since(began).Milliseconds(), strings.Join(marks, ","), cause)
 		} else {
-			log.Printf("firecracker_startup sid_sha256=%x restore=%t outcome=%s failed_step=%s cleanup_complete=%t total_ms=%d steps_ms=%s", sid[:8], snap != nil, outcome, failed, cleanup, time.Since(began).Milliseconds(), strings.Join(marks, ","))
+			log.Printf("firecracker_startup sid_sha256=%x restore=%t outcome=%s failed_step=%s cleanup_complete=%t total_ms=%d steps_ms=%s%s", sid[:8], snap != nil, outcome, failed, cleanup, time.Since(began).Milliseconds(), strings.Join(marks, ","), uffdReady)
 		}
 		if err != nil {
 			result = core.LifecycleResult{}
@@ -1469,20 +1490,27 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			return
 		}
 	}
-	sw, closeStartupClient := f.w.withStartupKeepAlive()
+	// Cold boots (including disk-only restores) do not run the pristine
+	// memory image on which the builder observed these capabilities.
+	directInit := !cold && snap == nil && tpl.identity != "" && tpl.manifest.Bootstrap.DirectInit()
+	sw, closeStartupClient := f.w.withStartupKeepAlive(ctx, directInit)
 	defer closeStartupClient()
-	mark("envd health wait")
-	phase("envd_health")
 	healthIdentity := i
-	if snap != nil {
-		healthIdentity.AccessToken = snap.AccessToken
+	var healthWait envdHealthResponse
+	if !directInit {
+		mark("envd health wait")
+		phase("envd_health")
+		if snap != nil {
+			healthIdentity.AccessToken = snap.AccessToken
+		}
+		healthWait, err = waitHealthWith(ctx, sw, healthIdentity)
+		if err != nil {
+			return
+		}
 	}
-	healthWait, err := waitHealthWith(ctx, sw, healthIdentity)
-	if err != nil {
-		return
-	}
-	nativeGuestNet := !airGapped && healthWait.guestNetworkCap == "native-v1"
+	nativeGuestNet := !airGapped && (directInit || healthWait.guestNetworkCap == "native-v1")
 	mark("envd initialization")
+	phase("envd_init")
 	var inlineVersion string
 	var initRes initFreshResult
 	if snap == nil {
@@ -1511,6 +1539,10 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 		initRes, err = sw.initializeFreshWithOptions(ctx, i, brokerInit, guestNet)
 		if err != nil {
+			return
+		}
+		if directInit && (!initRes.initReady || nativeGuestNet && !initRes.guestNetworkApplied || initRes.envdVersion != tpl.manifest.Bootstrap.EnvdVersion) {
+			err = errors.New("fresh initialization did not confirm template bootstrap capabilities")
 			return
 		}
 		if initRes.initReady {
@@ -1644,7 +1676,18 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		err = f.w.provePortListeners(ctx, i, snap == nil)
 	}
 	if err == nil {
-		f.sealTemplateHotSet(i.ID)
+		if h := f.sealTemplateHotSet(i.ID); h != nil {
+			st := h.Stats()
+			rec := phasetrace.FromContext(ctx)
+			rec.AddCounter(phasetrace.CategoryUFFD, "faults", int64(st.Faults))
+			rec.AddCounter(phasetrace.CategoryUFFD, "copy_ioctls", int64(st.CopyIoctls))
+			rec.AddCounter(phasetrace.CategoryUFFD, "zero_ioctls", int64(st.ZeroIoctls))
+			rec.AddCounter(phasetrace.CategoryUFFD, "pages_copied", int64(st.PagesCopied))
+			rec.AddCounter(phasetrace.CategoryUFFD, "pages_zeroed", int64(st.PagesZeroed))
+			rec.AddCounter(phasetrace.CategoryUFFD, "prefetch_pages", int64(st.PrefetchPages))
+			uffdReady = fmt.Sprintf(" uffd_faults=%d uffd_copy_ioctls=%d uffd_zero_ioctls=%d uffd_pages_copied=%d uffd_pages_zeroed=%d uffd_prefetch_pages=%d",
+				st.Faults, st.CopyIoctls, st.ZeroIoctls, st.PagesCopied, st.PagesZeroed, st.PrefetchPages)
+		}
 		mark("done")
 	}
 	return

@@ -52,7 +52,7 @@ func (f *Firecracker) pinTemplate(id string) (fcValidatedTemplate, bool) {
 	}
 	entry, ok := f.templates[id]
 	if !ok && len(f.w.config.Templates) == 0 {
-		entry = fcValidatedTemplate{cacheDir: f.template, manifest: f.validatedTemplate, appManifest: f.w.templateManifest}
+		entry = fcValidatedTemplate{cacheDir: f.template, identity: f.validatedIdentity, manifest: f.validatedTemplate, appManifest: f.w.templateManifest}
 	}
 	return entry, ok
 }

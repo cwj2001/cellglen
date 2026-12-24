@@ -9,12 +9,14 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -41,7 +43,7 @@ type BrokerProvider interface {
 
 // A slot address can be reused by another sandbox. Never share idle connections
 // across starts, or change the transport used by the rest of the worker.
-func (w *Worker) withStartupKeepAlive() (*Worker, func()) {
+func (w *Worker) withStartupKeepAlive(ctx context.Context, directInit bool) (*Worker, func()) {
 	if w == nil || w.client == nil {
 		return w, func() {}
 	}
@@ -54,6 +56,9 @@ func (w *Worker) withStartupKeepAlive() (*Worker, func()) {
 	tr.MaxIdleConns = 4
 	tr.MaxIdleConnsPerHost = 2
 	tr.IdleConnTimeout = 10 * time.Second
+	if directInit {
+		tr.DialContext = firstInitDial(ctx, tr.DialContext)
+	}
 	scoped := *w
 	scoped.client = &http.Client{Transport: tr, Timeout: w.client.Timeout, CheckRedirect: w.client.CheckRedirect}
 	return &scoped, tr.CloseIdleConnections
@@ -69,6 +74,45 @@ var (
 		350 * time.Millisecond, 500 * time.Millisecond, time.Second, time.Second, 2 * time.Second,
 	}
 )
+
+// Only the first connection on the fresh per-start transport gets a wakeup
+// loop. No HTTP code runs inside the loop, even for a failed first write.
+// Transport can detach dialCtx from the request, so also honor the operation.
+func firstInitDial(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	var started atomic.Bool
+	return func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+		if !started.CompareAndSwap(false, true) {
+			return dial(dialCtx, network, addr)
+		}
+		for attempt := 0; ; attempt++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := dialCtx.Err(); err != nil {
+				return nil, err
+			}
+			timeout := healthWaitAttemptTimeout[min(attempt, len(healthWaitAttemptTimeout)-1)]
+			try, cancel := context.WithTimeout(ctx, timeout)
+			stop := context.AfterFunc(dialCtx, cancel)
+			conn, err := dial(try, network, addr)
+			stop()
+			cancel()
+			if err == nil {
+				return conn, nil
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-dialCtx.Done():
+				return nil, dialCtx.Err()
+			case <-time.After(healthWaitBackoff[min(attempt, len(healthWaitBackoff)-1)]):
+			}
+		}
+	}
+}
 
 // Keep the generic lifecycle response intact while retaining the additional
 // handshake-only capability from the very same readiness probe.
@@ -178,7 +222,12 @@ func (w *Worker) initializeFreshWithOptions(ctx context.Context, i core.Instance
 		return initFreshResult{}, errors.New("cannot construct fresh initialization")
 	}
 	request.Header.Set("Content-Type", "application/json")
-	response, err := w.client.Do(request)
+	// /init consumes credentials and guest identity exactly once. Never let
+	// redirects or Transport rewind this body, including on the legacy path.
+	request.GetBody = nil
+	client := *w.client
+	client.CheckRedirect = stopEnvdRedirect
+	response, err := client.Do(request)
 	if err != nil {
 		return initFreshResult{}, errors.New("fresh initialization transport failed")
 	}

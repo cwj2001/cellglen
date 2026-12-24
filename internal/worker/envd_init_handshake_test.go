@@ -283,7 +283,7 @@ func TestStartupKeepAliveReusesSingleTCPConnectionAndClosesOnExit(t *testing.T) 
 		}
 	})
 	base := w.client.Transport.(*http.Transport)
-	sw, closeStartupClient := w.withStartupKeepAlive()
+	sw, closeStartupClient := w.withStartupKeepAlive(t.Context(), false)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	_, err := waitHealthWith(ctx, sw, i)
@@ -715,7 +715,7 @@ func BenchmarkEnvdHandshakeFastPathVsLegacy(b *testing.B) {
 					}
 					continue
 				}
-				sw, closeStartupClient := w.withStartupKeepAlive()
+				sw, closeStartupClient := w.withStartupKeepAlive(ctx, false)
 				health, err := waitHealthWith(ctx, sw, i)
 				if err != nil || health.guestNetworkCap != "native-v1" {
 					b.Fatalf("native probe: %q, %v", health.guestNetworkCap, err)

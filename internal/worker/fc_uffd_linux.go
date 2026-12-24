@@ -951,6 +951,7 @@ func (f *Firecracker) listenUFFD(id string, backing firecracker.UFFDBacking, opt
 		return nil, "", err
 	}
 	path := filepath.Join(dir, firecracker.UFFDSocketName)
+	options.KeepPollerWarm = true
 	h, err := firecracker.StartUFFDHandler(path, backing, options, m.uffdOpts...)
 	if err != nil {
 		return nil, "", err
@@ -974,13 +975,14 @@ func (f *Firecracker) uffdHandler(id string) *firecracker.UFFDHandler {
 }
 
 // End template learning without retiring the pager or consuming its wake order.
-func (f *Firecracker) sealTemplateHotSet(id string) {
+func (f *Firecracker) sealTemplateHotSet(id string) *firecracker.UFFDHandler {
 	f.uffd.mu.Lock()
-	startup := f.uffd.handlers[id].startup
+	reg := f.uffd.handlers[id]
 	f.uffd.mu.Unlock()
-	if startup != nil {
-		startup.sealStartup()
+	if reg.startup != nil {
+		reg.startup.sealStartup()
 	}
+	return reg.handler
 }
 
 // sealHotChunkHint snapshots the current VM's wake order for FCSDC1 capture.
