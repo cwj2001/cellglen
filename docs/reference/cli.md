@@ -134,6 +134,8 @@ cellglen node registry -o json
 
 `batch` and `fork-step` use the management API key. Exit `0` means the controller returned a result, **not** that every item succeeded. Inspect `failed` and the individual `results` or `branches` (under `.data` with `-o json`). The CLI caches access tokens privately rather than printing them. Do not resubmit an entire batch to retry one failed item.
 
+If rollback leaves live branches (`500`), `fork-step` exits unsuccessfully, reports the surviving sandbox IDs and saves their private handles. Inspect or delete those sandboxes before retrying.
+
 ```sh
 cellglen sandbox batch --file batch.json
 printf '%s\n' '{"items":[{"op":"create","templateID":"base"}]}' | cellglen sandbox batch --file - -o json
@@ -202,8 +204,10 @@ Config resolution: `--config FILE` → `CELLGLEN_CONFIG` → `$XDG_CONFIG_HOME/c
 | `5` | Definite refusal or conflict. |
 | `6` | Operation outcome unresolved — inspect original identity/receipt. |
 | `7` | Unsupported command or capability. |
-| `8` | Observation unavailable or post-exit stream presentation error. |
+| `8` | Observation unavailable, server error (including incomplete `fork-step` rollback), or post-exit stream presentation error. |
 | `10` | Observed nonzero or signal-terminated guest process. |
 | `130` | Interrupted execution (note: interrupting `node drain --wait` after commit does **not** undo the drain — inspect the saved `actionId` via `node action`). |
 
 API commands with `-o json` emit `schemaVersion`, `command`, `status`, plus `cliOperationId`, `httpStatus`, `receipt`, `handle`, `data`, and `error` when applicable (diagnostics write to stderr).
+
+For a structured refusal, `error.code` identifies the CLI failure. Inspect `error.serverCode` and `error.message` for safe controller details when available. Error bodies are not printed verbatim.

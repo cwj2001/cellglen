@@ -9,8 +9,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const maxResponse = 4 << 20
@@ -90,10 +92,12 @@ func refusal(status int) int {
 	}
 }
 
-func doProfileJSON(ctx context.Context, p profile, authority, method, path string, body []byte) (data any, headers http.Header, status int, code, hint string, exit int) {
+// Error bodies remain private to the caller; they may contain capabilities
+// even when the only displayable fields are the server's code and message.
+func doProfileJSON(ctx context.Context, p profile, authority, method, path string, body []byte, sensitive ...string) (data any, headers http.Header, status int, failure *safeError, hint string, exit int) {
 	client, key, e := newClient(p, authority)
 	if e != nil {
-		return nil, nil, 0, "invalid_credentials_or_trust", errorHint(e), 2
+		return nil, nil, 0, &safeError{Code: "invalid_credentials_or_trust"}, errorHint(e), 2
 	}
 	defer closeClient(client)
 	var r io.Reader
@@ -102,7 +106,7 @@ func doProfileJSON(ctx context.Context, p profile, authority, method, path strin
 	}
 	req, e := http.NewRequestWithContext(ctx, method, strings.TrimRight(p.ManagementOrigin, "/")+path, r)
 	if e != nil {
-		return nil, nil, 0, "invalid_request", "", 2
+		return nil, nil, 0, &safeError{Code: "invalid_request"}, "", 2
 	}
 	if authority == "management" {
 		req.Header.Set("X-API-KEY", key)
@@ -112,28 +116,105 @@ func doProfileJSON(ctx context.Context, p profile, authority, method, path strin
 	}
 	resp, e := client.Do(req)
 	if e != nil {
-		return nil, nil, 0, "request_failed", "", 8
+		return nil, nil, 0, &safeError{Code: "request_failed"}, "", 8
 	}
 	defer resp.Body.Close()
 	status = resp.StatusCode
-	if status < 200 || status >= 300 {
-		return nil, resp.Header, status, "remote_refusal", "", refusal(status)
-	}
 	if status == http.StatusNoContent {
-		return map[string]any{"status": "ok"}, resp.Header, status, "", "", 0
+		return map[string]any{"status": "ok"}, resp.Header, status, nil, "", 0
 	}
 	b, e := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if status < 200 || status >= 300 {
+		if e == nil && len(b) <= maxResponse {
+			data, _ = decodeResponse(b)
+		}
+		if req.URL.RawQuery != "" {
+			query := req.URL.Query()
+			sensitive = append(sensitive, query.Get("cursor"), query.Get("nextToken"))
+		}
+		return data, resp.Header, status, remoteJSONError(data, status, key, sensitive), "", refusal(status)
+	}
 	if e != nil || len(b) > maxResponse {
-		return nil, resp.Header, status, "invalid_response", "", 8
+		return nil, resp.Header, status, &safeError{Code: "invalid_response"}, "", 8
 	}
 	if len(bytes.TrimSpace(b)) == 0 {
-		return map[string]any{"status": "ok"}, resp.Header, status, "", "", 0
+		return map[string]any{"status": "ok"}, resp.Header, status, nil, "", 0
 	}
 	decoded, e := decodeResponse(b)
 	if e != nil {
-		return nil, resp.Header, status, "invalid_response", "", 8
+		return nil, resp.Header, status, &safeError{Code: "invalid_response"}, "", 8
 	}
-	return decoded, resp.Header, status, "", "", 0
+	return decoded, resp.Header, status, nil, "", 0
+}
+
+// CellGlen access tokens are 48 hex characters. Also suppress labeled
+// credentials so a proxy error can't echo a token from outside CellGlen.
+var remoteCredentialText = regexp.MustCompile(`(?i)[a-f0-9]{48}|(?:bearer[ ]+|(?:authorization|[a-z_-]*token|api[ _-]?key|password|secret)[ ]*[:=][ ]*)\S`)
+
+func safeRemoteText(text string, data any, key string, sensitive []string) bool {
+	if len(text) == 0 || len(text) > 512 || strings.TrimSpace(text) == "" || strings.ContainsAny(text, "<>&") ||
+		strings.ContainsFunc(text, func(r rune) bool { return !unicode.IsPrint(r) || r == unicode.ReplacementChar }) ||
+		remoteCredentialText.MatchString(text) || (key != "" && strings.Contains(text, key)) {
+		return false
+	}
+	for _, value := range sensitive {
+		if value != "" && strings.Contains(text, value) {
+			return false
+		}
+	}
+	return !containsResponseCredential(data, text)
+}
+
+func containsResponseCredential(value any, text string) bool {
+	switch v := value.(type) {
+	case map[string]any:
+		for name, field := range v {
+			if secret, ok := field.(string); ok {
+				switch strings.ToLower(name) {
+				case "accesstoken", "envdaccesstoken", "token", "authorization", "apikey", "x-api-key", "password", "secret":
+					if secret != "" && strings.Contains(text, secret) {
+						return true
+					}
+				}
+			} else if containsResponseCredential(field, text) {
+				return true
+			}
+		}
+	case []any:
+		for _, field := range v {
+			if containsResponseCredential(field, text) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func remoteJSONError(data any, status int, key string, sensitive []string) *safeError {
+	result := &safeError{Code: "remote_refusal"}
+	fields, ok := data.(map[string]any)
+	if !ok {
+		return result
+	}
+	for _, name := range []string{"error_code", "code"} {
+		switch code := fields[name].(type) {
+		case string:
+			if len(code) <= 64 && identifier(code) && safeRemoteText(code, data, key, sensitive) {
+				result.ServerCode = code
+			}
+		case json.Number:
+			if n, err := code.Int64(); err == nil && n == int64(status) {
+				result.ServerCode = code
+			}
+		}
+		if result.ServerCode != nil {
+			break
+		}
+	}
+	if message, ok := fields["message"].(string); ok && result.ServerCode != nil && safeRemoteText(message, data, key, sensitive) {
+		result.Message = message
+	}
+	return result
 }
 
 func readRemote(ctx context.Context, p profile, path string, role, raw bool) (any, int, string, string, int) {

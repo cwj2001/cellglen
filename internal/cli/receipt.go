@@ -225,13 +225,17 @@ func saveHandle(p profile, data map[string]any) (string, error) {
 	}
 	return path, nil
 }
+func validHandleToken(token string) bool {
+	return token != "" && len(token) <= 4096 && !strings.ContainsAny(token, "\r\n\x00")
+}
+
 func loadHandle(path string, p profile, sid string) (handle, error) {
 	var h handle
 	b, e := privateRead(path)
 	if e != nil {
 		return h, e
 	}
-	if strictJSON(b, &h) != nil || h.Version != 1 || h.ClusterID != p.ClusterID || h.ManagementOrigin != p.ManagementOrigin || h.DataOrigin != p.DataOrigin || h.SandboxID != sid || h.Token == "" || len(h.Token) > 4096 || strings.ContainsAny(h.Token, "\r\n\x00") {
+	if strictJSON(b, &h) != nil || h.Version != 1 || h.ClusterID != p.ClusterID || h.ManagementOrigin != p.ManagementOrigin || h.DataOrigin != p.DataOrigin || h.SandboxID != sid || !validHandleToken(h.Token) {
 		return h, errInput
 	}
 	return h, nil

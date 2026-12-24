@@ -16,12 +16,7 @@ func runSandboxRewind(ctx context.Context, a []string, getProfile func() (profil
 	verb := a[0]
 	cmd := "sandbox " + verb
 	emit := func(data any, status int, code, hint string, exit int) int {
-		r := envelope{SchemaVersion: 1, Command: cmd, Status: "succeeded", HTTPStatus: status, Data: data}
-		if code != "" {
-			r.Status = "failed"
-			r.Error = &safeError{code}
-		}
-		return renderEnvelopeHint(out, diag, mode, r, hint, exit)
+		return renderProfileResult(out, diag, mode, cmd, data, status, &safeError{Code: code}, hint, exit)
 	}
 	if mode != "table" && mode != "json" {
 		return emit(nil, 0, "unsupported_output", cmd+" supports -o table or -o json", 2)
@@ -68,7 +63,7 @@ func runSandboxRewind(ctx context.Context, a []string, getProfile func() (profil
 		path += "/rewind"
 		body, _ = json.Marshal(map[string]string{"step": a[2]})
 	}
-	data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", method, path, body)
+	data, _, status, failure, hint, exit := doProfileJSON(ctx, p, "management", method, path, body)
 	if status == http.StatusConflict {
 		switch verb {
 		case "step":
@@ -77,8 +72,8 @@ func runSandboxRewind(ctx context.Context, a []string, getProfile func() (profil
 			hint = "rewind refused (409): sandbox busy or writable volumes attached"
 		}
 	}
-	if code != "" || mode == "json" {
-		return emit(data, status, code, hint, exit)
+	if failure != nil || mode == "json" {
+		return renderProfileResult(out, diag, mode, cmd, data, status, failure, hint, exit)
 	}
 	page, ok := data.(map[string]any)
 	if !ok {

@@ -598,7 +598,7 @@ func runInit(args []string, mode string, out, diag io.Writer) int {
 		r := envelope{SchemaVersion: 1, Command: "init", Status: "succeeded", Data: data}
 		if code != "" {
 			r.Status = "failed"
-			r.Error = &safeError{code}
+			r.Error = &safeError{Code: code}
 		}
 		var e error
 		switch mode {

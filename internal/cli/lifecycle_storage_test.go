@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -85,5 +86,83 @@ func TestSandboxCreateStorageModeFlags(t *testing.T) {
 	}
 	if len(gotBodies) != beforeCalls {
 		t.Fatalf("invalid create flags dispatched %d server requests", len(gotBodies)-beforeCalls)
+	}
+}
+
+func TestCreateIntentStorageSelection(t *testing.T) {
+	const prefix = `{"version":1,"clusterId":"cluster","owner":{"nodeId":"node-a","incarnation":"inc-a","generation":1},"key":"storage-choice","spec":{"templateID":"base","timeout":30`
+	type request struct {
+		method, path, body string
+	}
+	requests := make(chan request, 1)
+	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		select {
+		case requests <- request{r.Method, r.URL.Path, string(body)}:
+		default:
+			t.Error("unexpected extra request")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+		}
+		_, _ = io.WriteString(w, `{"version":1,"acceptance":"accepted","state":"ready","sandbox":{"sandboxID":"storage-intent","envdAccessToken":"private-intent-token"}}`)
+	})
+	next := func(t *testing.T) request {
+		t.Helper()
+		select {
+		case req := <-requests:
+			return req
+		default:
+			t.Fatal("request never reached controller")
+			return request{}
+		}
+	}
+	var lookup string
+	for _, storage := range []string{
+		`,"storageMode":"none"`,
+		`,"storageMode":"none","storageBindingID":""`,
+		`,"storageBindingID":"dataset-a"`,
+	} {
+		body := prefix + storage + `}}`
+		path := f.write("intent.json", []byte(body))
+		if exit, result := f.run("json", "sandbox", "create-intent", "--request-file", path); exit != 0 || result["status"] != "succeeded" {
+			t.Fatalf("create-intent rejected %s: exit=%d", storage, exit)
+		}
+		if req := next(t); req != (request{http.MethodPost, "/v1/create-intents", body}) {
+			t.Fatalf("create-intent changed the original request: %+v", req)
+		}
+		if exit, _ := f.run("json", "sandbox", "intent-get", "--request-file", path); exit != 0 {
+			t.Fatalf("intent-get rejected %s: exit=%d", storage, exit)
+		}
+		req := next(t)
+		if req.method != http.MethodGet || req.body != "" || !strings.HasPrefix(req.path, "/v1/create-intents/") || (lookup != "" && req.path != lookup) {
+			t.Fatalf("unexpected lookup for same intent identity: %+v", req)
+		}
+		lookup = req.path
+	}
+	for _, storage := range []string{
+		``, `,"storageBindingID":""`, `,"storageBindingID":"../dataset"`,
+		`,"storageMode":"none","storageBindingID":"dataset-a"`,
+		`,"storageMode":"none","storageBindingID":null`,
+		`,"storageMode":null,"storageBindingID":"dataset-a"`,
+		`,"storageMode":"binding","storageBindingID":"dataset-a"`,
+		`,"storageMode":"other","storageBindingID":"dataset-a"`,
+		`,"storageMode":"none","storageMode":"none"`,
+	} {
+		path := f.write("intent.json", []byte(prefix+storage+`}}`))
+		for _, command := range []string{"create-intent", "intent-get"} {
+			if exit, _ := f.run("json", "sandbox", command, "--request-file", path); exit != 2 {
+				t.Errorf("%s accepted invalid selector %s: exit=%d", command, storage, exit)
+			}
+			select {
+			case <-requests:
+				t.Errorf("%s dispatched invalid selector %s", command, storage)
+			default:
+			}
+		}
 	}
 }

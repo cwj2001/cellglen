@@ -38,7 +38,9 @@ type envelope struct {
 	StreamError         *safeError `json:"streamError,omitempty"`
 }
 type safeError struct {
-	Code string `json:"code"`
+	Code       string `json:"code"`
+	ServerCode any    `json:"serverCode,omitempty"` // JSON number or machine-readable string.
+	Message    string `json:"message,omitempty"`
 }
 type paths []string
 
@@ -173,25 +175,30 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	gf, a, parseErr := extractGlobalFlags(args)
 	mode := gf.mode
 	command := "cellglen"
-	emitHint := func(data any, status int, code, hint string, exit int) int {
+	emitResult := func(data any, status int, failure *safeError, hint string, exit int) int {
 		r := envelope{SchemaVersion: 1, Command: command, Status: "succeeded", HTTPStatus: status, Data: data}
-		if code != "" {
+		if failure != nil {
 			r.Status = "failed"
-			r.Error = &safeError{code}
+			r.Error = failure
 		}
 		var e error
 		switch mode {
 		case "json", "jsonl":
 			e = json.NewEncoder(out).Encode(r)
 		case "raw":
-			if code == "" {
+			if failure == nil {
 				_, e = io.WriteString(out, data.(string))
 			} else {
-				e = writeDiagError(diag, code, hint)
+				e = writeDiagError(diag, failure.Code, failure.diagnostic(hint))
 			}
 		default:
-			if code != "" {
-				e = writeDiagError(diag, code, hint)
+			if failure != nil {
+				if command == "sandbox fork-step" && status == http.StatusInternalServerError && data != nil {
+					e = renderRolloutTable(out, command, data)
+				}
+				if e == nil {
+					e = writeDiagError(diag, failure.Code, failure.diagnostic(hint))
+				}
 			} else {
 				handled, te := renderTableData(out, command, data)
 				if te != nil {
@@ -209,6 +216,13 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 			return 1
 		}
 		return exit
+	}
+	emitHint := func(data any, status int, code, hint string, exit int) int {
+		var failure *safeError
+		if code != "" {
+			failure = &safeError{Code: code}
+		}
+		return emitResult(data, status, failure, hint, exit)
 	}
 	emit := func(data any, status int, code string, exit int) int {
 		return emitHint(data, status, code, "", exit)
@@ -342,24 +356,37 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		if err != nil {
 			return emitHint(nil, 0, "invalid_profile", errorHint(err), 2)
 		}
-		data, _, status, code, hint, exit := doProfileJSON(ctx, p, authority, method, path, body)
-		if registry && status == http.StatusConflict {
-			hint = "check the current node revision and incarnation with 'cellglen node registry'"
+		data, _, status, failure, hint, exit := doProfileJSON(ctx, p, authority, method, path, body)
+		if failure != nil {
+			if registry && status == http.StatusConflict {
+				hint = "check the current node revision and incarnation with 'cellglen node registry'"
+			}
+			if command == "sandbox fork-step" && status == http.StatusInternalServerError {
+				if report := forkRollbackReport(data, a[2], a[3]); report != nil {
+					failure.Code = "fork_step_rollback_incomplete"
+					failure.Message = "Warning: fork rollback was incomplete; some sandboxes are still running. Inspect the branches before retrying."
+					if err := updateRolloutHandles(p, command, data); err != nil {
+						failure.Message += " Could not cache every handle; use 'cellglen sandbox connect SID' for uncached sandboxes."
+					}
+					return emitResult(report, status, failure, "", exit)
+				}
+			}
+			return emitResult(nil, status, failure, hint, exit)
 		}
-		if registry && code == "" {
+		if registry {
 			data = registryResult(a[1:], status, data)
 			if data == nil {
 				return emitHint(nil, status, "invalid_response", "", 8)
 			}
 		}
-		if rollout && code == "" {
+		if rollout {
 			if err := updateRolloutHandles(p, command, data); err == errInput {
 				return emitHint(nil, status, "invalid_response", "", 8)
 			} else if err != nil {
 				return emitHint(data, status, "handle_persistence_failed", errorHint(err), 1)
 			}
 		}
-		return emitHint(data, status, code, hint, exit)
+		return emitResult(data, status, nil, hint, exit)
 	}
 	if a[0] == "secret" {
 		return runSecret(ctx, a[1:], input, func() (profile, error) { return loadProfile(gf.config, gf.profile) }, mode, out, diag)
@@ -421,11 +448,14 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 				// Grace is per sandbox; the number of waves is unknown.
 				p.Timeout = 0
 			}
-			data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodPost, path, body)
-			if report, ok := data.(map[string]any); ok && (report["status"] == "partial" || report["status"] == "failed") {
-				code, hint, exit = "drain_incomplete", "inspect remaining sandboxes with 'cellglen cluster events'", 8
+			data, _, status, failure, hint, exit := doProfileJSON(ctx, p, "management", http.MethodPost, path, body)
+			if failure != nil {
+				return emitResult(nil, status, failure, hint, exit)
 			}
-			return emitHint(data, status, code, hint, exit)
+			if report, ok := data.(map[string]any); ok && (report["status"] == "partial" || report["status"] == "failed") {
+				return emitHint(data, status, "drain_incomplete", "inspect remaining sandboxes with 'cellglen cluster events'", 8)
+			}
+			return emitResult(data, status, nil, hint, exit)
 		}
 		r, hint, exit := runNodeStateAction(ctx, opts, p, diag)
 		return renderEnvelopeHint(out, diag, mode, r, hint, exit)

@@ -67,7 +67,8 @@ type intentRequest struct {
 	Key  string `json:"key"`
 	Spec struct {
 		TemplateID       string            `json:"templateID"`
-		StorageBindingID string            `json:"storageBindingID"`
+		StorageMode      json.RawMessage   `json:"storageMode,omitempty"`
+		StorageBindingID json.RawMessage   `json:"storageBindingID,omitempty"`
 		Timeout          int               `json:"timeout"`
 		Metadata         map[string]string `json:"metadata,omitempty"`
 		EnvVars          map[string]string `json:"envVars,omitempty"`
@@ -79,7 +80,19 @@ type intentRequest struct {
 
 func intentDescriptor(b []byte) (string, error) {
 	var r intentRequest
-	if strictJSON(b, &r) != nil || r.Version != 1 || r.ClusterID == "" || len(r.ClusterID) > 256 || !identifier(r.Owner.NodeID) || !identifier(r.Owner.Incarnation) || r.Owner.Generation != 1 || len(r.Key) == 0 || len(r.Key) > 128 || r.Spec.TemplateID == "" || r.Spec.StorageBindingID == "" || r.Spec.Timeout < 1 || r.Spec.Timeout > 86400 {
+	if strictJSON(b, &r) != nil || r.Version != 1 || r.ClusterID == "" || len(r.ClusterID) > 256 || !identifier(r.Owner.NodeID) || !identifier(r.Owner.Incarnation) || r.Owner.Generation != 1 || len(r.Key) == 0 || len(r.Key) > 128 || r.Spec.TemplateID == "" || r.Spec.Timeout < 1 || r.Spec.Timeout > 86400 {
+		return "", errInput
+	}
+	var bindingID string
+	if raw := r.Spec.StorageBindingID; raw != nil && (bytes.Equal(raw, []byte("null")) || json.Unmarshal(raw, &bindingID) != nil) {
+		return "", errInput
+	}
+	if raw := r.Spec.StorageMode; raw != nil {
+		var mode string
+		if json.Unmarshal(raw, &mode) != nil || mode != "none" || bindingID != "" {
+			return "", errInput
+		}
+	} else if !identifier(bindingID) {
 		return "", errInput
 	}
 	if validateCreateEgress(r.Spec.Internet, r.Spec.Network, r.Spec.Egress) != nil {
@@ -701,7 +714,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 }
 
 func failed(command, code string, exit int) (envelope, int) {
-	return envelope{SchemaVersion: 1, Command: command, Status: "failed", Error: &safeError{code}}, exit
+	return envelope{SchemaVersion: 1, Command: command, Status: "failed", Error: &safeError{Code: code}}, exit
 }
 func redact(value any) any {
 	switch v := value.(type) {
@@ -838,7 +851,7 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 	}
 	unknown := func(code string) (envelope, string, int) {
 		result.Status = "unknown"
-		result.Error = &safeError{code}
+		result.Error = &safeError{Code: code}
 		result.Data = map[string]any{"observation": result.Data, "guidance": "Do not repeat the operation. Retain the receipt and inspect the original identity; only documented exact operation recovery may reenter."}
 		if receipt != nil {
 			_ = record(receipt, map[string]any{"state": "unknown", "httpStatus": result.HTTPStatus})
@@ -847,7 +860,7 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 	}
 	if ctx.Err() != nil {
 		result.Status = "failed"
-		result.Error = &safeError{"interrupted_before_dispatch"}
+		result.Error = &safeError{Code: "interrupted_before_dispatch"}
 		if receipt != nil {
 			_ = record(receipt, result)
 		}
@@ -868,7 +881,7 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 	}
 	if resp.StatusCode == 401 || resp.StatusCode == 403 {
 		result.Status = "failed"
-		result.Error = &safeError{"authorization_denied"}
+		result.Error = &safeError{Code: "authorization_denied"}
 		if receipt != nil {
 			_ = record(receipt, result)
 		}
@@ -876,7 +889,7 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		result.Status = "failed"
-		result.Error = &safeError{"redirect_refused"}
+		result.Error = &safeError{Code: "redirect_refused"}
 		if receipt != nil {
 			_ = record(receipt, result)
 		}
@@ -910,7 +923,7 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 	redacted := redact(data)
 	if receipt != nil {
 		if e = record(receipt, map[string]any{"state": "observed", "httpStatus": resp.StatusCode, "result": redacted}); e != nil {
-			result.Error = &safeError{"local_evidence_failed"}
+			result.Error = &safeError{Code: "local_evidence_failed"}
 		}
 	}
 	result.Data = redacted
@@ -920,7 +933,7 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 		}
 		result.Status = "failed"
 		result.Data = nil
-		result.Error = &safeError{"invalid_protocol_response"}
+		result.Error = &safeError{Code: "invalid_protocol_response"}
 		return result, "", 8
 	}
 	if resp.StatusCode >= 400 {
@@ -940,9 +953,9 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 		case "sandbox suspend", "sandbox pause", "sandbox hibernate", "sandbox resume":
 			if m, ok := data.(map[string]any); ok && m["code"] == json.Number("501") && m["message"] == "remote suspension is not supported" {
 				result.Status = "failed"
-				result.Error = &safeError{"remote_suspension_unsupported"}
+				result.Error = &safeError{Code: "remote_suspension_unsupported"}
 				if receipt != nil && record(receipt, result) != nil {
-					result.Error = &safeError{"local_evidence_failed"}
+					result.Error = &safeError{Code: "local_evidence_failed"}
 					return result, "", 1
 				}
 				return result, "", 7
@@ -954,9 +967,9 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 			}
 			if m, ok := data.(map[string]any); ok && m["code"] == json.Number("501") && m["message"] == message {
 				result.Status = "failed"
-				result.Error = &safeError{"checkpoint_unsupported"}
+				result.Error = &safeError{Code: "checkpoint_unsupported"}
 				if receipt != nil && record(receipt, result) != nil {
-					result.Error = &safeError{"local_evidence_failed"}
+					result.Error = &safeError{Code: "local_evidence_failed"}
 					return result, "", 1
 				}
 				return result, "", 7
@@ -969,7 +982,7 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 	exit, hint := 0, ""
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		result.Status = "failed"
-		result.Error = &safeError{"remote_refusal"}
+		result.Error = &safeError{Code: "remote_refusal"}
 		exit = refusal(resp.StatusCode)
 	}
 	if exit != 0 && !r.intent {
@@ -993,7 +1006,7 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 			switch m["state"] {
 			case "pending", "unknown":
 				result.Status = "unknown"
-				result.Error = &safeError{"intent_unresolved"}
+				result.Error = &safeError{Code: "intent_unresolved"}
 				exit = 6
 				if m["acceptance"] == "accepted" {
 					result.Status = "accepted"
@@ -1002,14 +1015,14 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 				}
 			case "failed":
 				result.Status = "failed"
-				result.Error = &safeError{"intent_failed"}
+				result.Error = &safeError{Code: "intent_failed"}
 				exit = 5
 			case "ready":
 				result.Status = "succeeded"
 				exit = 0
 				if m["sandbox"] == nil {
 					result.Status = "accepted"
-					result.Error = &safeError{"descriptor_unavailable"}
+					result.Error = &safeError{Code: "descriptor_unavailable"}
 					exit = 6
 				}
 			}
@@ -1029,7 +1042,7 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 		}
 		if e != nil {
 			result.Status = "succeeded"
-			result.Error = &safeError{"handle_persistence_failed"}
+			result.Error = &safeError{Code: "handle_persistence_failed"}
 			result.Data = redact(data)
 			return result, errorHint(e), 1
 		}
@@ -1040,7 +1053,7 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 			if sandbox, ok := m["sandbox"].(map[string]any); ok {
 				path, e := saveHandle(p, sandbox)
 				if e != nil {
-					result.Error = &safeError{"handle_persistence_failed"}
+					result.Error = &safeError{Code: "handle_persistence_failed"}
 					exit = 1
 				} else {
 					result.Handle = path
@@ -1058,7 +1071,7 @@ func runLifecycle(ctx context.Context, a []string, p profile, diag io.Writer) (e
 		result.Data = map[string]any{"items": result.Data, "nextToken": resp.Header.Get("X-Next-Token")}
 	}
 	if receipt != nil && record(receipt, result) != nil {
-		result.Error = &safeError{"local_evidence_failed"}
+		result.Error = &safeError{Code: "local_evidence_failed"}
 		return result, "", 1
 	}
 	if result.Error != nil && result.Error.Code == "local_evidence_failed" {

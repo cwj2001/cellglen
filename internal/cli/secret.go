@@ -98,12 +98,7 @@ func parseKVList(items []string) (map[string]string, error) {
 
 func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func() (profile, error), mode string, out, diag io.Writer) int {
 	emit := func(cmd string, data any, status int, code, hint string, exit int) int {
-		r := envelope{SchemaVersion: 1, Command: cmd, Status: "succeeded", HTTPStatus: status, Data: data}
-		if code != "" {
-			r.Status = "failed"
-			r.Error = &safeError{code}
-		}
-		return renderEnvelopeHint(out, diag, mode, r, hint, exit)
+		return renderProfileResult(out, diag, mode, cmd, data, status, &safeError{Code: code}, hint, exit)
 	}
 	if mode != "table" && mode != "json" {
 		return emit("secret", nil, 0, "unsupported_output", "secret commands support -o table or -o json", 2)
@@ -143,14 +138,15 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 		if e != nil {
 			return emit(cmd, nil, 0, "invalid_profile", errorHint(e), 2)
 		}
-		payload := map[string]any{"name": name, "value": string(val)}
+		secret := string(val)
+		payload := map[string]any{"name": name, "value": secret}
 		if len(metaMap) > 0 {
 			payload["metadata"] = metaMap
 		}
 		body, _ := json.Marshal(payload)
 		defer clear(body)
-		data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodPost, "/secrets", body)
-		return emit(cmd, data, status, code, hint, exit)
+		data, _, status, failure, hint, exit := doProfileJSON(ctx, p, "management", http.MethodPost, "/secrets", body, secret)
+		return renderProfileResult(out, diag, mode, cmd, data, status, failure, hint, exit)
 
 	case "update":
 		if len(a) < 2 || strings.HasPrefix(a[1], "-") {
@@ -181,14 +177,15 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 		if e != nil {
 			return emit(cmd, nil, 0, "invalid_profile", errorHint(e), 2)
 		}
-		payload := map[string]any{"value": string(val)}
+		secret := string(val)
+		payload := map[string]any{"value": secret}
 		if len(metaMap) > 0 {
 			payload["metadata"] = metaMap
 		}
 		body, _ := json.Marshal(payload)
 		defer clear(body)
-		data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodPost, "/secrets/"+url.PathEscape(selector), body)
-		return emit(cmd, data, status, code, hint, exit)
+		data, _, status, failure, hint, exit := doProfileJSON(ctx, p, "management", http.MethodPost, "/secrets/"+url.PathEscape(selector), body, secret)
+		return renderProfileResult(out, diag, mode, cmd, data, status, failure, hint, exit)
 
 	case "list":
 		fs := flags(cmd)
@@ -209,8 +206,8 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 		if *nextToken != "" {
 			q.Set("nextToken", *nextToken)
 		}
-		data, hdrs, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodGet, "/secrets?"+q.Encode(), nil)
-		if code == "" && mode == "table" {
+		data, hdrs, status, failure, hint, exit := doProfileJSON(ctx, p, "management", http.MethodGet, "/secrets?"+q.Encode(), nil)
+		if failure == nil && mode == "table" {
 			if rows, ok := data.([]any); ok {
 				var b strings.Builder
 				tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
@@ -235,10 +232,10 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 				return 0
 			}
 		}
-		if code == "" {
+		if failure == nil {
 			data = map[string]any{"items": data, "nextToken": hdrs.Get("X-Next-Token")}
 		}
-		return emit(cmd, data, status, code, hint, exit)
+		return renderProfileResult(out, diag, mode, cmd, data, status, failure, hint, exit)
 
 	case "get":
 		if len(a) != 2 || strings.HasPrefix(a[1], "-") {
@@ -248,8 +245,8 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 		if e != nil {
 			return emit(cmd, nil, 0, "invalid_profile", errorHint(e), 2)
 		}
-		data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodGet, "/secrets/"+url.PathEscape(a[1]), nil)
-		return emit(cmd, data, status, code, hint, exit)
+		data, _, status, failure, hint, exit := doProfileJSON(ctx, p, "management", http.MethodGet, "/secrets/"+url.PathEscape(a[1]), nil)
+		return renderProfileResult(out, diag, mode, cmd, data, status, failure, hint, exit)
 
 	case "delete":
 		if len(a) != 2 || strings.HasPrefix(a[1], "-") {
@@ -259,8 +256,8 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 		if e != nil {
 			return emit(cmd, nil, 0, "invalid_profile", errorHint(e), 2)
 		}
-		data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodDelete, "/secrets/"+url.PathEscape(a[1]), nil)
-		return emit(cmd, data, status, code, hint, exit)
+		data, _, status, failure, hint, exit := doProfileJSON(ctx, p, "management", http.MethodDelete, "/secrets/"+url.PathEscape(a[1]), nil)
+		return renderProfileResult(out, diag, mode, cmd, data, status, failure, hint, exit)
 
 	default:
 		return emit(cmd, nil, 0, "unsupported_command", "", 7)
@@ -270,12 +267,7 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 func runSandboxNetwork(ctx context.Context, a []string, getProfile func() (profile, error), mode string, out, diag io.Writer) int {
 	cmd := "sandbox network set"
 	emit := func(data any, status int, code, hint string, exit int) int {
-		r := envelope{SchemaVersion: 1, Command: cmd, Status: "succeeded", HTTPStatus: status, Data: data}
-		if code != "" {
-			r.Status = "failed"
-			r.Error = &safeError{code}
-		}
-		return renderEnvelopeHint(out, diag, mode, r, hint, exit)
+		return renderProfileResult(out, diag, mode, cmd, data, status, &safeError{Code: code}, hint, exit)
 	}
 	if mode != "table" && mode != "json" {
 		return emit(nil, 0, "unsupported_output", "sandbox network supports -o table or -o json", 2)
@@ -301,6 +293,7 @@ func runSandboxNetwork(ctx context.Context, a []string, getProfile func() (profi
 		return emit(nil, 0, "invalid_arguments", "--clear cannot be combined with --allow-internet, --allow-out, --deny-out, or --rule", 2)
 	}
 	payload := map[string]any{}
+	var sensitive []string
 	if !*clearNet {
 		if *allowInternet {
 			payload["allow_internet_access"] = true
@@ -322,6 +315,7 @@ func runSandboxNetwork(ctx context.Context, a []string, getProfile func() (profi
 				if !ok || hName == "" || hVal == "" {
 					return emit(nil, 0, "invalid_arguments", "--rule must use HOST:HEADER=VALUE format", 2)
 				}
+				sensitive = append(sensitive, hVal)
 				ruleMap[host] = append(ruleMap[host], map[string]any{
 					"transform": map[string]any{
 						"headers": map[string]string{hName: hVal},
@@ -337,9 +331,9 @@ func runSandboxNetwork(ctx context.Context, a []string, getProfile func() (profi
 	}
 	body, _ := json.Marshal(payload)
 	defer clear(body)
-	data, _, status, code, hint, exit := doProfileJSON(ctx, p, "management", http.MethodPut, "/sandboxes/"+url.PathEscape(sid)+"/network", body)
-	if code == "" {
+	data, _, status, failure, hint, exit := doProfileJSON(ctx, p, "management", http.MethodPut, "/sandboxes/"+url.PathEscape(sid)+"/network", body, sensitive...)
+	if failure == nil {
 		data = map[string]any{"sandboxID": sid, "updated": true}
 	}
-	return emit(data, status, code, hint, exit)
+	return renderProfileResult(out, diag, mode, cmd, data, status, failure, hint, exit)
 }
