@@ -74,6 +74,9 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 | `POST /sandboxes/{id}/pause` | Empty or optional `memory`; `memory: false` returns `400`. Optional `X-CellGlen-Suspend-Level`: `resident` (default), `hibernate`, or `remote`. | `204`; `409` if already suspended |
 | `POST /sandboxes/{id}/fork` | Optional `count` (`1..20`, default `1`) and `timeout` in seconds | `201` array with one `{sandbox: <descriptor>}` or `{error: {code, message}}` per requested fork; inspect every item |
 | `GET /sandboxes/{id}/metrics` | No body or query parameters | `200` array with one current sample, or `[]` for a suspended sandbox; `502` if guest metrics cannot be read or decoded |
+| `GET /sandboxes/metrics` | Required `sandbox_ids`, repeated or comma-separated; at most `100` IDs before deduplication | `200` map from ID to sample array. Inactive sandboxes return `[]`; unavailable samples are omitted. |
+| `POST /v2/sandboxes/{id}/ports/{port}/token` | Optional `{"ttlSeconds":300}` | `200` `{token, port, expiresAt}` for one [HTTP preview port](#declared-application-http-httpports) |
+| `POST /v2/sandboxes/{id}/tcp-endpoint` | `{"port":6379,"ttlSeconds":300}` | `200` [TLS endpoint](#native-tls-endpoints) for an exposed TCP port |
 | `POST /sandboxes/{id}/timeout` | `{"timeout": seconds}` | `204` (extend-only; never shortens or revives) |
 | `POST /v1/sandboxes/{id}/suspend` | `{"level":"resident\|hibernate\|remote","operationID":"..."}` | `200` token-free details in `paused`, `hibernated`, or `remote-hibernated` |
 | `POST /v1/sandboxes/{id}/resume` | `{"operationID":"..."}` | `200` running details + original `envdAccessToken` |
@@ -84,7 +87,7 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 | `PUT /sandboxes/{id}/network` | [Replacement network policy](#update-a-running-sandbox) | `204` for a running sandbox |
 
 - Details, timeout, and delete use unversioned `/sandboxes/{id}` paths. The unversioned `/fork` captures a temporary full snapshot and creates new IDs on the source node; the step fork uses an existing named checkpoint.
-- Metrics samples return `timestamp` (RFC3339), `timestampUnix`, `cpuCount`, `cpuUsedPct`, `memTotal`, `memUsed`, `memCache`, `diskTotal`, and `diskUsed`. Fleet-wide `GET /sandboxes/metrics` returns `501`.
+- Metrics samples return `timestamp` (RFC3339), `timestampUnix`, `cpuCount`, `cpuUsedPct`, `memTotal`, `memUsed`, `memCache`, `diskTotal`, and `diskUsed`.
 
 ### Create request
 
@@ -99,7 +102,7 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 }
 ```
 
-- **`templateID`**: ID of a prebuilt template (`404` if all nodes are observed and none holds it; `503` if availability is unknown or no matching node can accept work). Omission uses controller `templateId`, or returns `400` if there is no default. A snapshot ID restores on its owning node into a new identity, inheriting the captured workload policy, `metadata`, and `envVars` (newly supplied `metadata` and `envVars` are validated but ignored on snapshot restore).
+- **`templateID`**: ID of a prebuilt template (`404` if all nodes are observed and none holds it; `503` if availability is unknown or no matching node can accept work). Omission uses controller `templateId`, or returns `400` if there is no default. A snapshot ID restores on its owning node into a new identity with the captured workload policy, `metadata`, and `envVars`. Nonempty `metadata` or `envVars`, or supplying `allow_internet_access`, `network` or `egress` on this path returns `400`. Use [local snapshot restore](#local-snapshots) to grant named credential routes explicitly.
 - **`storageMode` / `storageBindingID`**: `"none"` (no binding ID), `"binding"` + `storageBindingID`, or omit both to select `defaultStorageBindingID` if configured, else `"none"` if `defaultStorageMode: "none"` (emitted by `cellglen init` and `cellglen cluster init`), else `400`.
 - **`volumeMounts`**: alternative to `storageMode` and `storageBindingID`. A nonempty array must contain one `{"name":"<binding ID>","path":"/dataset"}` entry selecting a configured read-only dataset binding.
 - **`sharedDirs`**: request up to eight named exports, for example `[{"name":"corpus","guestPath":"/mnt/corpus","readOnly":true}]`. Paths must be absolute, canonical, and non-overlapping. Do not supply a host path. Omitting `readOnly` requests write access. A missing export, disabled sharing, or write request on a read-only export returns `409`; malformed mounts return `400`. A `base-vsock` guest with no other network requirements stays air-gapped.
@@ -124,6 +127,8 @@ Use the management API key. Enable volumes and build the template with enough `-
 | `POST /v2/sandboxes/{id}/volumes/detach` | `{"volumeID":"work"}` → `200` with `{"detached":true}`. Detaching does not delete the volume. |
 
 Close open files before detaching. Busy mounts and conflicting leases return `409`. A disabled or unsupported live-volume service returns `501`.
+
+A volume can be shared when **all** attachments request `readOnly: true`. Writable access is exclusive. The same rule applies to synchronous and queued creates.
 
 ### Asynchronous create and readiness
 
@@ -160,7 +165,7 @@ Workload egress defaults to **deny**. Choose **either** the E2B selector fields 
 ### Update a running sandbox
 
 - **Replace semantics**: `PUT /sandboxes/{id}/network` **replaces** the policy (`allow_internet_access`, `allowOut`, `denyOut`, and `rules` at top level, or native `egress`); omitted fields are cleared, and `{}` resets egress to deny and removes broker grants (storage access is separate).
-- **Status & vault updates**: returns `204` on success, `400` on invalid/empty intersection or disallowed route, `404` if missing/expired, `409` if suspended, and `501` if unsupported. Reapply the complete network policy after updating `/secrets`.
+- **Status & vault updates**: returns `204` on success, `400` on invalid/empty intersection or disallowed route, `404` if missing/expired, `409` if suspended, and `501` if unsupported. An air-gapped `vsock` guest has no NIC: updates return `409` (`immutable_network_mode`). Create a networked sandbox instead. Reapply the complete network policy after updating `/secrets`.
 
 ### Creation and connect response
 
@@ -200,6 +205,8 @@ On legacy nodes without a recorded timeout, traffic wake falls back to `defaultT
 ### Step checkpoints and rewind
 
 Named step checkpoints roll a running sandbox back in place. Rewind keeps the sandbox ID, `envdAccessToken`, lease, and existing Firecracker slot and network namespace, so existing handles stay valid (CLI: `cellglen sandbox step|steps|rewind`). The captured egress digest and network mode must match the live sandbox.
+
+Names, capture order, generation and the active step survive a node-agent restart with the same journal and native artifacts. Steps remain local to that sandbox; they are not shared checkpoints.
 
 | Method & Path | Request | Success |
 | --- | --- | --- |
@@ -361,10 +368,13 @@ The CellGlen-specific API uses separate paths and response fields:
 | `GET /v1/checkpoints` | Optional query `limit` (`1..200`, default `50`), `cursor` (checkpoint ID) | `200` `{items: [...], nextCursor?}` (`id`, `version`, `manifestSHA256`, `archiveBytes`, optional `baseArchiveBytes`, `totalBytes`, `createdAt`, optional `parentCheckpointID`, `pinnedCount`, `pinned`) |
 | `GET /v1/checkpoints/{id}` | Required query `manifestSHA256`; optional `nodeID`, `manifestVersion` (`1` or `2`, default `1`) | `200` `{id, version?, parentCheckpointID?, baseArchiveBytes?, baseArchiveSHA256?, templateID, guestPorts?, runtime, archiveBytes, archiveSHA256}` |
 | `DELETE /v1/checkpoints/{id}` | Empty body | `200` `{id, manifestSHA256, deletedAt, state: "tombstoned"}`; `409` if pinned by an active remote-hibernated sandbox; `404` if not published |
-| `POST /v1/checkpoints/{id}/restore` | Required `manifestSHA256`, optional `manifestVersion` (`1` or `2`, default `1`), target/timeout/`credentialRoutes`/`operationID` (`<=180` B) or saved `202` descriptor | `201` new sandbox or `202` unknown descriptor |
+| `POST /v1/checkpoints/{id}/plan` | Required `manifestSHA256`; optional `manifestVersion` (`1` or `2`, default `1`), `nodeID`, `templateID`, `templateManifestSHA256` | `200` `{nodeID, templateID, fidelity, reasons, downgradeReason}` |
+| `POST /v1/checkpoints/{id}/restore` | Same receipt and target fields, optional `timeout`, `credentialRoutes`, `operationID` (`<=180` B), `minFidelity`, `allowDowngrade`, or saved `202` descriptor | `201` new sandbox with `fidelity` and `downgradeReason`, or `202` unknown descriptor |
 
+- **Plan first:** Send the receipt to `/plan` with `X-API-KEY`. The specified node (or a candidate if omitted) checks its template and runtime ABI without reserving a slot, importing an archive or starting a VM. `reasons` lists blockers in order; `downgradeReason` is the first one, or `""` for memory. Planning does not reserve that node. Pin the returned `nodeID` and `templateID` on restore to target the same receiver.
+- **Authorize a cold boot explicitly:** The default is `memory` (resume the VM) or `409`. To permit a cold boot from the saved filesystem, include **both** `"allowDowngrade":true` and `"minFidelity":"rootfs"`. `"volumes_only"` also permits booting a fresh template without the saved root filesystem. The receiver chooses the highest compatible tier at admission; a plan alone grants no permission. Neither cold tier restores running processes.
 - An initial restore that supplies `operationID` must pin the receiver with `nodeID` (`--node` with CLI `--operation-id`). To continue a `202`, submit the saved descriptor unchanged; the API requires a `nodeID` or saved `sandboxID` when `operationID` is present.
-- `GET /v1/checkpoints` and `DELETE /v1/checkpoints/{id}` run directly against the controller's `checkpointStore` (returning `501` if `checkpointStore` is omitted on the controller). Publish, inspect, and restore require `checkpointStore` on the handling execution node (`501` if unconfigured).
+- `GET /v1/checkpoints` and `DELETE /v1/checkpoints/{id}` run directly against the controller's `checkpointStore` (returning `501` if `checkpointStore` is omitted on the controller). Publish, inspect, plan and restore require `checkpointStore` on the handling execution node (`501` if unconfigured).
 - Active remote-hibernated sandboxes record S3 pins (`v1/pins/<checkpointID>/<sandboxID>.json`); `DELETE /v1/checkpoints/{id}` returns `409` (`checkpoint is pinned by active remote-hibernated sandbox`) until the sandbox is resumed or removed. Reclaiming expired tombstones and unreferenced objects runs directly against S3 via `cellglen checkpoint gc` (no HTTP GC endpoint; zero PostgreSQL rows).
 
 ## Diagnostics
@@ -403,17 +413,23 @@ Or via `Host` authority `<port>-<sandboxID>.<sandboxDomain>` (returned as `domai
 
 ### `envd` target (port `49983`)
 
-Allowed normalized paths (internal `/init`, `/bootstrap/network-v1`, `/bootstrap/restore-v1`, `/broker`, `/broker/*` such as `/broker/ca`, `/identity/rotate`, `/upgrade`, `/freeze`, and `/unfreeze` are always blocked):
+Only these normalized paths are forwarded. Guest bootstrap, broker CA, identity rotation, freeze/thaw and other host-only operations are never exposed.
 
 | Method | Allowed Paths |
 | --- | --- |
-| `GET` | `/health`, `/files`, `/envs`, `/metrics` |
-| `POST` | `/files`, `/files/compose`, `/process.Process/{method}`, `/filesystem.Filesystem/{method}` |
+| `GET` | `/health`, `/files`, `/envs`, `/metrics`, `/pty`, `/pty/attach`, `/workspace/checkpoints` |
+| `POST` | `/files`, `/files/compose`, `/exec`, `/pty`, `/pty/input`, `/pty/resize`, `/workspace/checkpoints`, `/workspace/checkpoints/{name}/restore`, `/process.Process/{method}`, `/filesystem.Filesystem/{method}` |
+| `DELETE` | `/pty`, `/workspace/checkpoints/{name}` |
+
+- **Reconnectable PTY**: create or list shells at `/pty`; select one with `?shell_id=...` for attach, input, resize and delete. Attach accepts `replay=true`.
+- **Workspace files**: `POST /workspace/checkpoints` with `{"name":"save"}` returns `201` with `name`, `createdAt`, `copyMode` (`reflink` or `full_copy`) and `approxBytesUsed` (copied file payload, not future copy-on-write blocks). Use `rootPath` in the body to select a directory under `/workspace`, and in the query for list, restore and delete. Restore and delete return `204`. A mount boundary that prevents safe restore returns `409` before replacement. The guest bounds full copies across roots, including temporary copies, to `256 MiB` and reserves 1/16 of the filesystem (up to `64 MiB`) as free space. Insufficient budget or disk space returns `507`.
 
 - Optional Basic `Authorization` selects the guest username (empty password, `<=128` B) rather than management auth.
 - **Signed file URLs (`GET` / `POST /files`)**: Instead of `X-Access-Token`, callers may supply query parameters `path`, `signature`, optional `username`, and `signature_expiration` (Unix seconds). Supports both E2B `v1_` (unpadded standard-base64 SHA-256) and `v2_` (HMAC-SHA256, requires `signature_expiration`) signatures without exposing `envdAccessToken` in the URL; expired or invalid signatures return `401`.
 
 ### Declared application HTTP (`httpPorts`)
+
+To share a preview without sharing `envdAccessToken`, call `POST /v2/sandboxes/{id}/ports/{port}/token` with `X-API-KEY`. Set `ttlSeconds` to `10..3600` (default `300`). Pass the returned `v2_` token as `X-Access-Token` on that sandbox and HTTP port only. It does not authorize `envd`, another port, another sandbox or a raw TCP tunnel. Issuance requires a running, unexpired sandbox and an exposed application port. The live lease and node policy still apply.
 
 - When both the node policy and the sandbox allow a guest port (e.g. `8080`), target it via `E2b-Sandbox-Port: 8080` or `Host: 8080-<sandboxID>.<sandboxDomain>`. The relay strips platform headers (`E2b-Sandbox-Id`, `E2b-Sandbox-Port`, `X-Access-Token`, `X-API-KEY`, node authority headers), rewrites `Host`, and preserves application `Authorization`.
 - **Public application ports**: ports additionally listed in `publicAppPorts` (excluding `49983`) allow unauthenticated access without `X-Access-Token`; all other declared ports require `X-Access-Token`.
@@ -440,7 +456,7 @@ X-Access-Token: <envdAccessToken>
 
 ### Native TLS endpoints
 
-With a TCP TLS listener configured, send `POST /v2/sandboxes/{id}/tcp-endpoint` with the management key and `{"port":6379,"ttlSeconds":300}`. The port must be in the running sandbox's `tcpPorts` and allowed by its node. Lifetime is `10..3600` seconds (default `300`). The `200` response contains `host`, `port`, `sandboxPort`, `expiresAt`, and `tls: true`.
+Send `POST /v2/sandboxes/{id}/tcp-endpoint` with the management key and `{"port":6379,"ttlSeconds":300}`. The port must be in the running sandbox's `tcpPorts` and allowed by its node. Lifetime is `10..3600` seconds (default `300`). The `200` response contains `host`, `port`, `sandboxPort`, `expiresAt`, and `tls: true`. The controller advertises `tcpPublicPort` or, by default, its local `tcpTlsListen` port. For a standalone data gateway, configure the public port and matching `tcpDomain` on the controller; only the gateway needs to listen.
 
 Connect with TLS from the first byte, using the returned hostname as SNI. The gateway terminates TLS and forwards raw bytes to the sandbox. The hostname is a short-lived bearer credential: keep it out of logs and use trusted DNS. The node still enforces the live sandbox lease and port policy.
 
