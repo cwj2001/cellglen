@@ -341,6 +341,9 @@ func TestIntentAndForkMetering(t *testing.T) {
 			for _, e := range backend.events {
 				switch e.Type {
 				case observability.EventSandboxCreated:
+					if e.Resources.VCPUs <= 0 || e.Resources.MemoryMB != 128 || e.Resources.DiskMB <= 0 {
+						t.Fatalf("missing creation resources: %+v", e)
+					}
 					wantCreated[e.SandboxID]--
 				case observability.EventSandboxAccepted:
 					if e.SandboxID != asyncID || e.Resources.MemoryMB != 128 {

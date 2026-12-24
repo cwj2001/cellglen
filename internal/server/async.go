@@ -64,10 +64,7 @@ func (s *sandboxGateway) meterCreate(i *core.Instance, async bool) {
 	if s.eventSink == nil {
 		return
 	}
-	event := observability.RuntimeEvent{
-		SandboxID: i.ID, NodeID: i.Owner.NodeID, TemplateID: i.TemplateID,
-		Resources: observability.ResourceCounters{VCPUs: i.CPUCount, MemoryMB: i.MemoryMB, DiskMB: i.DiskSizeMB},
-	}
+	event := creationEvent(i)
 	if async {
 		event.Type = observability.EventSandboxAccepted
 		s.eventSink.Emit(event)

@@ -444,7 +444,7 @@ func TestKeyedSnapshotValidationAndOwnerReplay(t *testing.T) {
 			}
 			prefix := `{"templateID":"` + snapshot.ID + `"`
 			invalid := prefix + `,"network":{"rules":{"api.example.com":[{"transform":{"headers":{"Authorization":"${e2b.secrets.missing}"}}}]}}}`
-			if w := post(invalid); w.Code != 400 || !strings.Contains(w.Body.String(), "secret") || lost.calls != 0 {
+			if w := post(invalid); w.Code != 400 || !strings.Contains(w.Body.String(), "network") || lost.calls != 0 {
 				t.Fatalf("invalid restore: %d %s, calls=%d", w.Code, w.Body, lost.calls)
 			}
 			body := prefix + `}`
@@ -588,7 +588,17 @@ func TestE2BCompatCoreRoutes(t *testing.T) {
 	if resp.StatusCode != 200 || !strings.Contains(string(raw), snapInfo.SnapshotID) {
 		t.Fatalf("listSnapshots = %d %s", resp.StatusCode, raw)
 	}
-	resp, raw = doE2BReq(t, srv, apiKey, http.MethodPost, "/v2/sandboxes", `{"templateID":"`+snapInfo.SnapshotID+`"}`)
+	for _, override := range []string{
+		`"metadata":{"key":"value"}`, `"envVars":{"A":"b"}`, `"allow_internet_access":false`,
+		`"allow_internet_access":true`, `"network":{"allowOut":["1.1.1.1"]}`, `"egress":{"mode":"deny"}`,
+		`"egress":{"credentialRoutes":["example"]}`,
+	} {
+		resp, raw = doE2BReq(t, srv, apiKey, http.MethodPost, "/v2/sandboxes", `{"templateID":"`+snapInfo.SnapshotID+`",`+override+`}`)
+		if resp.StatusCode != 400 || !strings.Contains(string(raw), "snapshot restore") {
+			t.Errorf("snapshot override %s: %d %s", override, resp.StatusCode, raw)
+		}
+	}
+	resp, raw = doE2BReq(t, srv, apiKey, http.MethodPost, "/v2/sandboxes", `{"templateID":"`+snapInfo.SnapshotID+`","metadata":{},"envVars":{}}`)
 	if resp.StatusCode != 201 || !strings.Contains(string(raw), `"sandboxID"`) {
 		t.Fatalf("Sandbox.create(snapshotId) = %d %s", resp.StatusCode, raw)
 	}

@@ -145,7 +145,8 @@ func TestForkAndRestoreWriteAdmission(t *testing.T) {
 		t.Fatalf("got %d fork events", len(backend.events))
 	}
 	for i, event := range backend.events {
-		if event.Type != observability.EventSandboxCreated || event.SandboxID == "" || event.SandboxID != results[i].Sandbox.SandboxID || event.NodeID != svc.owner.NodeID || event.TemplateID != "base" {
+		if event.Type != observability.EventSandboxCreated || event.SandboxID == "" || event.SandboxID != results[i].Sandbox.SandboxID || event.NodeID != svc.owner.NodeID || event.TemplateID != "base" ||
+			event.Resources != (observability.ResourceCounters{VCPUs: 1, MemoryMB: 512, DiskMB: 1024}) {
 			t.Fatalf("wrong fork event: %+v", event)
 		}
 	}
