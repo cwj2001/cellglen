@@ -287,6 +287,7 @@ func checkStepForkEvents(t *testing.T, app *Server, backend *sandboxEventBackend
 	for i, id := range survivors {
 		want := observability.RuntimeEvent{
 			Type: observability.EventSandboxCreated, SandboxID: id, NodeID: source.Owner.NodeID, TemplateID: source.TemplateID,
+			Resources: observability.ResourceCounters{VCPUs: 1, MemoryMB: 512, DiskMB: 1024},
 		}
 		event := backend.events[i]
 		event.Time = time.Time{}

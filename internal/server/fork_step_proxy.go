@@ -63,7 +63,7 @@ func (s *sandboxGateway) forkStep(w http.ResponseWriter, r *http.Request) {
 	var result forkStepResponse
 	var err error
 	status := http.StatusOK
-	if proxy.forkSource != nil {
+	if proxy.node.config.Address == "" {
 		result, err = proxy.forkLocal(r.Context(), body)
 		if err != nil && result.Created > 0 {
 			status, err = http.StatusInternalServerError, nil
@@ -105,9 +105,12 @@ func (s *sandboxGateway) forkStep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.eventSink != nil {
+		// Every branch uses the source's pinned profile, including on a remote node.
+		event := creationEvent(proxy.forkSource)
 		for _, branch := range result.Branches {
 			if branch.SandboxID != "" {
-				s.sandboxCreated(&core.Instance{ID: branch.SandboxID, Owner: proxy.node.info.Owner, TemplateID: id.TemplateID})
+				event.SandboxID = branch.SandboxID
+				s.eventSink.Emit(event)
 			}
 		}
 	}

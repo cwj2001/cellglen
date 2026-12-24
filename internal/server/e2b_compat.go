@@ -15,8 +15,8 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
-	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 )
 
@@ -322,8 +322,10 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		reject(w, 400, "IAM, MCP and pause/resume overrides are not supported")
 		return
 	}
-	if !mapsValid(request.Metadata, false) || !mapsValid(request.EnvVars, true) {
-		reject(w, 400, "invalid metadata or environment variables")
+	// The snapshot fixes these values. Reject changes before placement,
+	// secret resolution or binding an idempotency key to an execution.
+	if len(request.Metadata) != 0 || len(request.EnvVars) != 0 || request.AllowInternet != nil || request.Network != nil || request.Egress != nil {
+		reject(w, 400, "snapshot restore cannot override metadata, envVars, allow_internet_access, network or egress")
 		return
 	}
 	seconds, err := s.timeout(request.Timeout)
@@ -336,12 +338,6 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		reject(w, 400, err.Error())
 		return
 	}
-	dynCreds, err := s.resolveNetworkRules(r.Context(), request.networkRules)
-	if err != nil {
-		reject(w, 400, err.Error())
-		return
-	}
-	defer egressbroker.ClearDynamicRoutes(dynCreds)
 
 	selection := trace.Start(phasetrace.CategoryCreate, "placement")
 	var node *executionNode
@@ -397,10 +393,6 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	command.StorageBindingID = bindingID
 	command.Volumes = request.Volumes
 	command.SharedDirs = request.SharedDirs
-	if routes := request.egress.RequestedCredentialRoutes(); len(routes) > 0 {
-		command.Egress = egress.Request{Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: routes}}
-	}
-	command.DynamicCredentials = dynCreds
 	var release func()
 	if s.router.burst != nil {
 		release = s.router.burst.Acquire(node.config.ID, time.Now())
@@ -485,7 +477,7 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 
 	const maxForkConcurrency = 2
 	results := make([]map[string]any, count)
-	created := make([]struct{ id, templateID string }, count)
+	created := make([]observability.RuntimeEvent, count)
 	sem := make(chan struct{}, min(count, maxForkConcurrency))
 	var wg sync.WaitGroup
 	for idx := range count {
@@ -528,20 +520,20 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 				results[idx] = map[string]any{"error": map[string]any{"code": 502, "message": "sandbox runtime metadata unavailable"}}
 				return
 			}
-			created[idx].id, created[idx].templateID = inst.ID, inst.TemplateID
+			created[idx] = creationEvent(&inst)
 			results[idx] = map[string]any{"sandbox": desc}
 		}(idx)
 	}
 	wg.Wait()
 	canceled := r.Context().Err() != nil
 	for _, child := range created {
-		if child.id == "" {
+		if child.SandboxID == "" {
 			continue
 		}
 		if canceled {
-			s.reclaimOrphanedExecution(node, child.id)
+			s.reclaimOrphanedExecution(node, child.SandboxID)
 		} else if s.eventSink != nil {
-			s.sandboxCreated(&core.Instance{ID: child.id, Owner: node.info.Owner, TemplateID: child.templateID})
+			s.eventSink.Emit(child)
 		}
 	}
 	if !canceled {

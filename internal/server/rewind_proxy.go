@@ -80,7 +80,7 @@ func (p *rewindProxy) authorizeSandbox(r *http.Request, id, op string) (nodeagen
 		return nodeagent.SandboxIdentity{}, ErrRewindSandboxNotFound
 	}
 	p.node = n
-	if n.config.Address == "" && op == "fork" {
+	if op == "fork" {
 		p.forkSource = new(i)
 	} else if n.config.Address == "" {
 		a, ok := n.service.(*nodeagent.Agent)

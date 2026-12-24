@@ -86,10 +86,10 @@ func (s *sandboxGateway) closeEventSink() error {
 	return s.eventSink.Close(ctx)
 }
 
-func (s *sandboxGateway) sandboxCreated(instance *core.Instance) {
-	if s.eventSink != nil {
-		s.eventSink.Emit(observability.RuntimeEvent{Type: observability.EventSandboxCreated,
-			SandboxID: instance.ID, NodeID: instance.Owner.NodeID, TemplateID: instance.TemplateID})
+func creationEvent(i *core.Instance) observability.RuntimeEvent {
+	return observability.RuntimeEvent{
+		Type: observability.EventSandboxCreated, SandboxID: i.ID, NodeID: i.Owner.NodeID, TemplateID: i.TemplateID,
+		Resources: observability.ResourceCounters{VCPUs: i.CPUCount, MemoryMB: i.MemoryMB, DiskMB: i.DiskSizeMB},
 	}
 }
 
