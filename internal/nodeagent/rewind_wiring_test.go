@@ -403,6 +403,12 @@ func TestAgentRewindOnlyFallsBackForMissingEgressMetadata(t *testing.T) {
 				return
 			}
 			h.start()
+			requireStepCatalogInstallation(t, h.agent.journal, true)
+			_, phase, err := h.agent.journal.instance(i.ID)
+			mustOK(t, err)
+			if phase != "rewind-pending" {
+				t.Fatalf("migration served an unverified target: phase=%q", phase)
+			}
 			stepCatalogHTTP(t, h, i.ID, "rewind", `{"step":"old"}`, http.StatusOK, nil)
 			list := stepCatalogList(t, h, i.ID)
 			if list.Generation != 4 || len(list.Steps) != 1 || list.Steps[0].ArtifactRef != legacy.Artifact.Ref {

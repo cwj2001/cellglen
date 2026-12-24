@@ -35,36 +35,38 @@ const stepCatalogFormatKey = "step-catalog-format"
 
 var errInvalidStepCatalog = errors.New("invalid journal step catalog authority")
 
-func initializeStepJournal(db *sql.DB) error {
-	var installed bool
-	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='step_catalogs')`).Scan(&installed); err != nil {
+func stepCatalogInstalled(ctx context.Context, reader agentSchemaReader) (bool, error) {
+	var tables int
+	var format sql.NullString
+	if err := reader.QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('step_catalogs','step_checkpoints')),
+		(SELECT COALESCE(value,'') FROM authority WHERE key=?)`, stepCatalogFormatKey).Scan(&tables, &format); err != nil {
+		return false, err
+	}
+	if tables == 0 && !format.Valid {
+		return false, nil
+	}
+	if tables != len(stepAgentSchema) || !format.Valid || format.String != "1" {
+		return false, errInvalidStepCatalog
+	}
+	return true, nil
+}
+
+// Only called in an IMMEDIATE transaction that will publish a named step.
+// Checking and installing under the same writer reservation avoids competing
+// first installs, and a failed publication rolls back the format as well.
+func installStepCatalog(ctx context.Context, tx *sql.Tx) error {
+	installed, err := stepCatalogInstalled(ctx, tx)
+	if err != nil || installed {
 		return err
 	}
-	var format string
-	err := db.QueryRow("SELECT value FROM authority WHERE key=?", stepCatalogFormatKey).Scan(&format)
-	if installed {
-		if err != nil || format != "1" {
-			return errInvalidStepCatalog
-		}
-		return nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return errInvalidStepCatalog
-	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	for _, name := range []string{"step_catalogs", "step_checkpoints"} {
 		if _, err := tx.Exec(stepAgentSchema[name]); err != nil {
 			return err
 		}
 	}
-	if _, err = tx.Exec("INSERT INTO authority VALUES(?, '1')", stepCatalogFormatKey); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = tx.Exec("INSERT INTO authority VALUES(?, '1')", stepCatalogFormatKey)
+	return err
 }
 
 func stepOwnershipKey(sid, snapshotID string) string { return "step:" + sid + ":" + snapshotID }
@@ -100,6 +102,9 @@ func (b agentRewindBackend) commitStep(ctx context.Context, step, removed StepCh
 	defer tx.Rollback()
 	sid := step.SandboxID
 	if step.Sequence == 1 {
+		if err := installStepCatalog(ctx, tx); err != nil {
+			return err
+		}
 		err = expectStepRow(tx.Exec(`INSERT INTO step_catalogs(sandbox_id,sequence,generation,active_sequence)
 			SELECT id,1,0,1 FROM bindings WHERE id=? AND kind='instance' AND phase='ready'`, sid))
 	} else {
@@ -177,8 +182,14 @@ func (b agentRewindBackend) forgetSteps(ctx context.Context, sid string) error {
 	if pending {
 		return ErrRewindInProgress
 	}
-	if _, err := tx.Exec("DELETE FROM step_catalogs WHERE sandbox_id=?", sid); err != nil {
+	installed, err := stepCatalogInstalled(ctx, tx)
+	if err != nil {
 		return err
+	}
+	if installed {
+		if _, err := tx.Exec("DELETE FROM step_catalogs WHERE sandbox_id=?", sid); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec("DELETE FROM authority WHERE key=?", "rewind:"+sid); err != nil {
 		return err
@@ -290,6 +301,9 @@ func (a *Agent) migrateRewindTarget(ctx context.Context, sid, raw string, owned 
 		return err
 	}
 	defer tx.Rollback()
+	if err := installStepCatalog(ctx, tx); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(`INSERT INTO step_catalogs(sandbox_id,sequence,generation,active_sequence,pending_sequence) VALUES(?,?,?,?,?)`,
 		sid, step.Sequence, target.Generation, step.Sequence, step.Sequence); err != nil {
 		return err
@@ -387,7 +401,21 @@ func (a *Agent) recoverSteps(ctx context.Context) error {
 }
 
 func (a *Agent) readStepCatalogs(ctx context.Context, owned map[string]ownedStep) (map[string]*rewindSandbox, map[string]bool, error) {
-	rows, err := a.journal.db.QueryContext(ctx, `SELECT c.sandbox_id,c.sequence,c.generation,c.active_sequence,c.pending_sequence,
+	// Startup is the only reader of persisted catalogs. All legacy targets
+	// have already been migrated, so no pending binding can lack a catalog.
+	db := a.journal.db
+	installed, err := stepCatalogInstalled(ctx, db)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !installed {
+		var pending bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bindings WHERE phase='rewind-pending')`).Scan(&pending); err != nil || pending {
+			return nil, nil, errInvalidStepCatalog
+		}
+		return make(map[string]*rewindSandbox), nil, nil
+	}
+	rows, err := db.QueryContext(ctx, `SELECT c.sandbox_id,c.sequence,c.generation,c.active_sequence,c.pending_sequence,
 		s.sequence,s.name,s.snapshot_id,s.created_at,s.size_bytes,s.egress,s.volumes_attached,
 		EXISTS(SELECT 1 FROM bindings AS b WHERE b.id=s.snapshot_id AND b.phase NOT IN ('removed','cancelled'))
 		FROM step_catalogs AS c LEFT JOIN step_checkpoints AS s USING(sandbox_id) ORDER BY c.sandbox_id,s.sequence`)
@@ -461,7 +489,7 @@ func (a *Agent) readStepCatalogs(ctx context.Context, owned map[string]ownedStep
 		return nil, nil, errInvalidStepCatalog
 	}
 	var missing bool
-	if err := a.journal.db.QueryRowContext(ctx, `SELECT
+	if err := db.QueryRowContext(ctx, `SELECT
 		EXISTS(SELECT 1 FROM bindings b LEFT JOIN step_catalogs c ON c.sandbox_id=b.id
 			WHERE b.phase='rewind-pending' AND (b.kind!='instance' OR c.pending_sequence IS NULL)) OR
 		EXISTS(SELECT 1 FROM step_checkpoints s LEFT JOIN step_catalogs c USING(sandbox_id) WHERE c.sandbox_id IS NULL)`).Scan(&missing); err != nil || missing {
