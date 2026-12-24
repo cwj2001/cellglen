@@ -34,6 +34,8 @@ type spawnSpec struct {
 	SharedMemfd             bool
 	Pager                   firecracker.RunIdentity
 	Configuration           firecracker.SpawnConfiguration
+	// Non-nil only from withID, after reloading under the same slot lock.
+	lockedRecord *state
 }
 
 func (s *state) recordSpawn(spec spawnSpec, run firecracker.RunIdentity) {
@@ -395,11 +397,15 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 			return err
 		}
 	} else {
-		previous, err := h.recordFor(s.ID, s.Index)
-		if err != nil {
-			return err
+		if s.lockedRecord != nil {
+			record = *s.lockedRecord
+		} else {
+			previous, err := h.recordFor(s.ID, s.Index)
+			if err != nil {
+				return err
+			}
+			record = previous
 		}
-		record = previous
 		if record.AirGapped != s.AirGapped || s.Rewind && (!record.ExecutionStarted || record.VMM.PID == 0) {
 			return errors.New("spawn does not match prior slot custody")
 		}
@@ -651,31 +657,16 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 			result = errors.Join(result, firecracker.KillIdentity(r))
 		}
 	}()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		sock, e := beneath(root, "run/api.sock", unix.O_PATH, 0)
-		if e == nil {
-			st, e := statFile(sock)
-			if e == nil && st.Mode&unix.S_IFMT == unix.S_IFSOCK {
-				e = setSocketOwnerMode(sock, 0, 0, 0600)
-				sock.Close()
-				if e != nil {
-					return e
-				}
-				ready = true
-				return json.NewEncoder(out).Encode(r)
-			}
-			sock.Close()
-			if e != nil {
-				return e
-			}
-		} else if !errors.Is(e, unix.ENOENT) {
-			return e
-		}
-		if alive, e := live(r); e != nil || !alive {
-			return errors.New("VMM exited before creating API socket; inspect serial.log")
-		}
+	sock, err := waitAPISocket(root, r, time.Now().Add(10*time.Second))
+	if err != nil {
+		return err
 	}
-	return errors.New("VMM control socket timeout")
+	defer sock.Close()
+	if err = setSocketOwnerMode(sock, 0, 0, 0600); err != nil {
+		return err
+	}
+	ready = true
+	return json.NewEncoder(out).Encode(r)
 }
 
 func (h *authority) stageVolumeMounts(vm *os.File, s spawnSpec, uid int, spec *jailSpec, mount func(*os.File, bool) (int, error)) error {
@@ -1231,7 +1222,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			return h.spawn(peerGID, spec, out)
 		}
 		return h.withID(*id, *slot, func(s state) error {
-			spec.Index = s.Index
+			spec.Index, spec.lockedRecord = s.Index, &s
 			return h.spawn(peerGID, spec, out)
 		})
 	case "boot":
@@ -1259,7 +1250,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	case "adopt":
 		return h.withID(*id, *slot, func(s state) error { return h.adopt(peerGID, s, *snapshot) })
 	case "net-down":
-		return h.withID(*id, *slot, func(s state) error { return h.down(s.ID, s.Index) })
+		return h.withID(*id, *slot, h.downRecord)
 	case "status":
 		err := h.withID(*id, *slot, func(s state) error {
 			alive, e := live(s.VMM)

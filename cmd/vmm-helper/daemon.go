@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -34,7 +35,7 @@ const (
 // unconditionally forbidden over the daemon socket.
 func daemonVerbAllowed(verb string) bool {
 	switch verb {
-	case firecracker.HelperStatsVerb, "net-plan", "net-up", "net-update", "net-inspect", "net-down",
+	case firecracker.HelperStatsVerb, "net-plan", "net-prepared", "net-up", "net-update", "net-inspect", "net-down",
 		"net-dns", "net-audit-open", "net-audit-rules", "audit-counters",
 		"spawn", "boot", "resume", "kill", "clean", "adopt", "vol-attach", "vol-detach",
 		"status", "list":
@@ -487,11 +488,16 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
 			return err
 		}
 
-		if req.Verb == "net-audit-open" {
+		switch req.Verb {
+		case "net-audit-open":
 			replyFD, err = entry.auth.dispatchAuditOpen(req.Args, &outBuf)
 			return err
-		}
-		if req.Verb == "spawn" {
+		case "net-prepared":
+			if len(req.Args) != 0 || len(input) != 0 {
+				return errors.New("net-prepared accepts no arguments or input")
+			}
+			return json.NewEncoder(&outBuf).Encode(entry.auth.netnsPool.preparedSlots())
+		case "spawn":
 			ctx = context.WithValue(ctx, spawnPeerPIDKey{}, int(cred.Pid))
 		}
 		return entry.auth.dispatchVerb(ctx, int(cred.Gid), req.Verb, req.Args, func() ([]byte, error) {

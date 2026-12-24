@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"io"
 	"maps"
@@ -202,10 +204,35 @@ type warmEntry struct {
 	nsIno uint64
 }
 
+const noWarmPoolGeneration = 1
+
+var warmPoolGeneration atomic.Uint64
+var seedWarmPoolGeneration = sync.OnceFunc(func() {
+	// Opaque across helper restarts; distinct for each pool in this process.
+	var seed [8]byte
+	rand.Read(seed[:])
+	warmPoolGeneration.Store(binary.LittleEndian.Uint64(seed[:]))
+})
+
+func nextWarmPoolGeneration() uint64 {
+	seedWarmPoolGeneration()
+	for {
+		if g := warmPoolGeneration.Add(1); g > noWarmPoolGeneration {
+			return g
+		}
+	}
+}
+
+type preparedNetSlots struct {
+	Generation uint64 `json:"generation"`
+	Slots      []int  `json:"slots"`
+}
+
 // Only fresh, never-claimed namespaces belong here. Claim permanently
 // transfers ownership to up; down always destroys the network.
 type netnsPool struct {
 	h           *authority
+	generation  uint64
 	lockPolicy  func() (io.Closer, error)
 	watermark   int
 	interval    time.Duration
@@ -232,7 +259,7 @@ func newNetnsPool(h *authority, lockPolicy func() (io.Closer, error), watermark 
 		interval = defaultWarmRefillInterval
 	}
 	return &netnsPool{
-		h: h, lockPolicy: lockPolicy, watermark: watermark, interval: interval,
+		h: h, generation: nextWarmPoolGeneration(), lockPolicy: lockPolicy, watermark: watermark, interval: interval,
 		quietWindow: defaultWarmQuietWindow, epoch: time.Now(),
 		wake: make(chan struct{}, 1), stop: make(chan struct{}), refillDone: make(chan struct{}),
 		warm: make(map[int]warmEntry),
@@ -318,6 +345,25 @@ func (p *netnsPool) Claim(slot int) (warmEntry, bool) {
 		p.Notify()
 	}
 	return entry, ok
+}
+
+// preparedSlots copies only hints, never reserves a slot or transfers custody.
+func (p *netnsPool) preparedSlots() preparedNetSlots {
+	view := preparedNetSlots{Generation: noWarmPoolGeneration, Slots: []int{}}
+	if p == nil {
+		return view
+	}
+	p.mu.Lock()
+	view.Generation = p.generation
+	if !p.closed && len(p.warm) != 0 {
+		view.Slots = make([]int, 0, len(p.warm))
+		for slot := range p.warm {
+			view.Slots = append(view.Slots, slot)
+		}
+	}
+	p.mu.Unlock()
+	slices.Sort(view.Slots)
+	return view
 }
 
 func (p *netnsPool) IsDrained() bool { return p == nil || p.drained.Load() }

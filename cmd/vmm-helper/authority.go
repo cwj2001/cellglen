@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/cwj2001/cellglen/internal/dirsync"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/helperpolicy"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -41,6 +42,7 @@ type authority struct {
 	bootID                                          string
 	jailNS                                          jailNamespaces // borrowed from the daemon, including across policy reloads
 	slotsTmpfs                                      bool
+	slotSync                                        dirsync.Barrier
 
 	// reaper is non-nil only in resident daemon mode; CLI invocations exit
 	// promptly so detached VMM/proxy children reparent to PID 1 automatically.
@@ -59,6 +61,7 @@ type authority struct {
 	policyHeld bool
 
 	hostNATReady    atomic.Bool
+	hostProjection  hostNATCache
 	hostLocalMu     sync.Mutex
 	hostLocalChains map[int]bool
 
@@ -297,11 +300,13 @@ func openAuthorityMode(requireSudoEnv bool, reaper *pidfdReaper) (_ *authority, 
 		}
 	}
 	// A separate mount at slots/ can have different durability from StateDir.
-	if stateFS.Type == unix.TMPFS_MAGIC {
-		var fs unix.Statfs_t
-		h.slotsTmpfs = unix.Fstatfs(int(h.slots.Fd()), &fs) == nil && fs.Type == unix.TMPFS_MAGIC
-	}
+	h.slotsTmpfs = slotsOnTmpfs(h.slots)
 	return h, nil
+}
+
+func slotsOnTmpfs(slots *os.File) bool {
+	var fs unix.Statfs_t
+	return unix.Fstatfs(int(slots.Fd()), &fs) == nil && fs.Type == unix.TMPFS_MAGIC
 }
 func (h *authority) closeInotifyLocked() {
 	if h.idxInotifyOpen {
@@ -513,6 +518,13 @@ func (h *authority) syncSlot(f *os.File) error {
 	return f.Sync()
 }
 
+func (h *authority) syncSlotDir() error {
+	if h.slotsTmpfs {
+		return nil
+	}
+	return h.slotSync.Sync(h.slots.Sync)
+}
+
 func (h *authority) save(s state) error {
 	return h.writeSlotState(s, false)
 }
@@ -565,7 +577,7 @@ func (h *authority) writeSlotState(s state, reserve bool) (err error) {
 		return err
 	}
 	published = true
-	return h.syncSlot(h.slots)
+	return h.syncSlotDir()
 }
 
 func (h *authority) publishSlot(s state, tmp string, stamp slotFileStamp) error {
@@ -1168,7 +1180,7 @@ func (h *authority) releaseAirGappedSlot(s state, createdJail bool) (err error) 
 	if err := h.unlinkSlotState(s.Index); err != nil {
 		return err
 	}
-	return h.syncSlot(h.slots)
+	return h.syncSlotDir()
 }
 
 func (h *authority) slotEntries() ([]os.DirEntry, error) {

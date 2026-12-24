@@ -364,13 +364,13 @@ func (h *authority) configureSlotNS(s state, warm bool, host, peer string, vmUID
 				return err
 			}
 		}
-		if !nativeNFT {
-			return nft(script)
-		}
-		if err := applyNamespaceScriptNetlink(script); err != nil {
+		if err := InstallFreshNamespace(script, nativeNFT); err != nil {
 			return err
 		}
-		return h.readNamespaceProjection(s, &p)
+		if nativeNFT {
+			return h.readNamespaceProjection(s, &p)
+		}
+		return nil
 	})
 	return p, err
 }
@@ -380,7 +380,7 @@ func (h *authority) updateSlotNS(n int, script string) error {
 		return h.netOps.updateSlotNS(n, script)
 	}
 	return inNetworkNamespace(namespace(n), func() error {
-		return applyNamespaceScript(script)
+		return ReplaceNamespacePolicy(script)
 	})
 }
 
@@ -391,7 +391,19 @@ func (h *authority) enableRouteLocalnet(n int) error {
 	return os.WriteFile("/proc/sys/net/ipv4/conf/"+veth(n)+"/route_localnet", []byte("1\n"), 0)
 }
 
-func (h *authority) down(id string, n int) (err error) {
+func (h *authority) down(id string, n int) error {
+	s, err := h.recordFor(id, n)
+	if err != nil {
+		if t := h.telemetry; t != nil {
+			t.teardown.Add(1)
+			t.teardownErrors.Add(1)
+		}
+		return err
+	}
+	return h.downRecord(s)
+}
+
+func (h *authority) downRecord(s state) (err error) {
 	var handedOff bool
 	if t := h.telemetry; t != nil {
 		t.teardown.Add(1)
@@ -401,10 +413,7 @@ func (h *authority) down(id string, n int) (err error) {
 			}
 		}()
 	}
-	s, err := h.recordFor(id, n)
-	if err != nil {
-		return err
-	}
+	n := s.Index
 	if s.AirGapped {
 		return errors.New("air-gapped slot has no network to tear down")
 	}
