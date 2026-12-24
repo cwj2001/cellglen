@@ -18,9 +18,9 @@ import (
 
 // RuntimeCPUConfig is an explicit per-run ceiling under a preexisting exclusively
 // delegated cgroup-v2 domain. No quota, period, weight or controller is defaulted.
-// Enrollment is permanent. Only a fully drained authority may change its base
-// limits or rebind its kernel root receipt after a reboot. ScaleByVCPU affects
-// new runs only; each original receipt retains its exact effective limit.
+// Enrollment is permanent. Only a fully drained authority may reopen with
+// different base limits or parent capacity, or rebind its root after a reboot.
+// ScaleByVCPU affects new runs only; original runs retain their exact limits.
 type RuntimeCPUConfig struct {
 	Root        string `json:"root"`
 	QuotaUS     uint64 `json:"quotaUS"`
@@ -71,7 +71,7 @@ func validateRuntimeCPUConfig(c NodeResourceConfig) error {
 	if !filepath.IsAbs(p.Root) || filepath.Clean(p.Root) != p.Root || strings.ContainsRune(p.Root, 0) {
 		return errors.New("runtimeCPU root must be a canonical absolute delegated domain")
 	}
-	if p.QuotaUS < 1000 || p.QuotaUS > math.MaxInt64 || p.PeriodUS < 1000 || p.PeriodUS > 1000000 || p.Weight < 1 || p.Weight > 10000 {
+	if !runtimeCPUValidLimit(RuntimeCPULimit{QuotaUS: p.QuotaUS, PeriodUS: p.PeriodUS}) || p.Weight < 1 || p.Weight > 10000 {
 		return errors.New("runtimeCPU requires explicit finite quotaUS, periodUS and weight within kernel bounds")
 	}
 	return nil
@@ -256,19 +256,26 @@ func (n *NodeResources) checkRuntimeCPUPolicy(db policyDB, allowDrainedChange bo
 	if !allowDrainedChange {
 		return errRuntimeCPUPolicyMismatch
 	}
+	sameParentLimit := true
 	if root != expected {
 		var original RuntimeCPUReceipt
 		if err := json.Unmarshal([]byte(root), &original); err != nil {
 			return errRuntimeCPUPolicyMismatch
 		}
 		canonical, err := runtimeCPUEncodeReceipt(original)
-		if err != nil || canonical != root || original.BootID == "" || original.BootID == n.runtimeCPU.receipt.BootID || original.Root.Inode == 0 {
+		if err != nil || canonical != root || !runtimeCPUCanonicalBootID(original.BootID) ||
+			original.Root.Inode == 0 || !runtimeCPUValidLimit(original.ParentLimit) {
 			return errRuntimeCPUPolicyMismatch
 		}
-		// A reboot may change the boot ID, device and inode, but must not
-		// reinterpret the original path, parent limit or any other receipt field.
-		original.BootID, original.Root = n.runtimeCPU.receipt.BootID, n.runtimeCPU.receipt.Root
-		if original != n.runtimeCPU.receipt {
+		// Only a reboot may change the root device and inode. Parent capacity
+		// may change on the same boot, but the path and all other fields must match.
+		current := n.runtimeCPU.receipt
+		if original.BootID != current.BootID {
+			original.BootID, original.Root = current.BootID, current.Root
+		}
+		sameParentLimit = original.ParentLimit == current.ParentLimit
+		original.ParentLimit = current.ParentLimit
+		if original != current {
 			return errRuntimeCPUPolicyMismatch
 		}
 	}
@@ -279,12 +286,12 @@ func (n *NodeResources) checkRuntimeCPUPolicy(db policyDB, allowDrainedChange bo
 		return err
 	}
 	// A zero pool is interrupted first enrollment, not a drained assignment.
-	// Reboot recovery can still rebind its root, but not change its limits.
+	// Reboot recovery can still rebind its root, but neither set of limits may change.
 	changed, err := updateDrainedPolicy(db, `UPDATE policy
 		SET cpu_root_receipt=?,cpu_quota_us=?,cpu_period_us=?,cpu_weight=?
 		WHERE id=1 AND version=2 AND cpu_root_receipt=? AND cpu_authority_receipt=?
 		AND cpu_quota_us=? AND cpu_period_us=? AND cpu_weight=? AND (pool>0 OR ?)`, "runtime_cpu_run",
-		expected, p.QuotaUS, p.PeriodUS, p.Weight, root, authority, quota, period, weight, sameLimits)
+		expected, p.QuotaUS, p.PeriodUS, p.Weight, root, authority, quota, period, weight, sameLimits && sameParentLimit)
 	if err != nil {
 		return err
 	}

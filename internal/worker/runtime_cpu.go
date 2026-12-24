@@ -1,6 +1,9 @@
 package worker
 
-import "errors"
+import (
+	"errors"
+	"math"
+)
 
 // ErrRuntimeCPUUnsupported means containment could not be established. Callers
 // must not retry execution without containment or advertise CPU protection.
@@ -11,6 +14,26 @@ var ErrRuntimeCPUUnsupported = errors.New("runtime CPU containment unsupported")
 type RuntimeCPULimit struct {
 	QuotaUS  uint64
 	PeriodUS uint64
+}
+
+func runtimeCPUValidLimit(limit RuntimeCPULimit) bool {
+	return limit.QuotaUS >= 1000 && limit.QuotaUS <= math.MaxInt64 && limit.PeriodUS >= 1000 && limit.PeriodUS <= 1000000
+}
+
+func runtimeCPUCanonicalBootID(value string) bool {
+	if len(value) != 36 || value == "00000000-0000-0000-0000-000000000000" {
+		return false
+	}
+	for i := range len(value) {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if value[i] != '-' {
+				return false
+			}
+		} else if !(value[i] >= '0' && value[i] <= '9' || value[i] >= 'a' && value[i] <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // RuntimeCPURunSpec is immutable for the lifetime of a created group. The parent

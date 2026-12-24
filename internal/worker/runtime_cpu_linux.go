@@ -579,10 +579,6 @@ func runtimeCPUValidateSpec(spec RuntimeCPURunSpec, parent RuntimeCPULimit) erro
 	return nil
 }
 
-func runtimeCPUValidLimit(limit RuntimeCPULimit) bool {
-	return limit.QuotaUS >= 1000 && limit.QuotaUS <= math.MaxInt64 && limit.PeriodUS >= 1000 && limit.PeriodUS <= 1000000
-}
-
 func runtimeCPUParseLimit(value string) (RuntimeCPULimit, error) {
 	var limit RuntimeCPULimit
 	fields := strings.Fields(value)

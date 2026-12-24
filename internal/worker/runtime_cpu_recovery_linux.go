@@ -103,19 +103,3 @@ func runtimeCPUReadBootID() (string, error) {
 	}
 	return value, nil
 }
-
-func runtimeCPUCanonicalBootID(value string) bool {
-	if len(value) != 36 || value == "00000000-0000-0000-0000-000000000000" {
-		return false
-	}
-	for i := range len(value) {
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			if value[i] != '-' {
-				return false
-			}
-		} else if !(value[i] >= '0' && value[i] <= '9' || value[i] >= 'a' && value[i] <= 'f') {
-			return false
-		}
-	}
-	return true
-}

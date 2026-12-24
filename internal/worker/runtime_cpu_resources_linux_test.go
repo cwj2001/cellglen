@@ -492,71 +492,70 @@ func TestRuntimeCPUImmutablePolicyRejectsMismatchWithoutRewriting(t *testing.T) 
 	}
 }
 
-func TestRuntimeCPUEmptyCustodyRebindRequiresOriginalRootAndParentPolicy(t *testing.T) {
+func TestRuntimeCPUDrainedParentRebindRequiresOriginalRootCustody(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		change     func(*NodeResources)
-		corrupt    string
-		wantRebind bool
+		name    string
+		reboot  bool
+		change  func(*NodeResources)
+		corrupt func(*RuntimeCPUReceipt)
+		rewrite func(string) string
 	}{
-		{name: "same-policy-after-reboot", wantRebind: true},
-		{name: "root-path", change: func(n *NodeResources) {
+		{name: "root path after reboot", reboot: true, change: func(n *NodeResources) {
 			n.cfg.RuntimeCPU.Root = "/different/workloads"
 			n.runtimeCPU.receipt.RootPath = n.cfg.RuntimeCPU.Root
 		}},
-		{name: "parent-quota", change: func(n *NodeResources) { n.runtimeCPU.receipt.ParentLimit.QuotaUS++ }},
-		{name: "parent-period", change: func(n *NodeResources) { n.runtimeCPU.receipt.ParentLimit.PeriodUS++ }},
-		{name: "malformed", corrupt: "{"},
-		{name: "missing-policy-fields", corrupt: `{"BootID":"12345678-1234-4234-8234-123456789abc","Root":{"Device":20,"Inode":30}}`},
-		{name: "same-boot", change: func(n *NodeResources) { n.runtimeCPU.receipt.BootID = "12345678-1234-4234-8234-123456789abc" }},
+		{name: "root device on same boot", change: func(n *NodeResources) { n.runtimeCPU.receipt.Root.Device++ }},
+		{name: "root inode on same boot", change: func(n *NodeResources) { n.runtimeCPU.receipt.Root.Inode++ }},
+		{name: "missing prior inode", reboot: true, corrupt: func(r *RuntimeCPUReceipt) { r.Root.Inode = 0 }},
+		{name: "invalid prior boot", reboot: true, corrupt: func(r *RuntimeCPUReceipt) { r.BootID = "not-a-boot-id" }},
+		{name: "unlimited prior parent", corrupt: func(r *RuntimeCPUReceipt) { r.ParentLimit.QuotaUS = 0 }},
+		{name: "invalid prior period", corrupt: func(r *RuntimeCPUReceipt) { r.ParentLimit.PeriodUS = 999 }},
+		{name: "prior child receipt", corrupt: func(r *RuntimeCPUReceipt) { r.Created = true }},
+		{name: "malformed receipt", rewrite: func(string) string { return "{" }},
+		{name: "missing receipt fields", rewrite: func(string) string {
+			return `{"BootID":"12345678-1234-4234-8234-123456789abc","Root":{"Device":20,"Inode":30}}`
+		}},
+		{name: "unknown receipt field", rewrite: func(s string) string {
+			return strings.TrimSuffix(s, "}") + `,"Unexpected":true}`
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "node")
 			first := runtimeCPUSQLAuthority(t, dir)
 			runtimeCPUEnrollSQL(t, first)
-			var before string
-			if tc.corrupt != "" {
-				if _, err := first.db.Exec("UPDATE policy SET cpu_root_receipt=? WHERE id=1", tc.corrupt); err != nil {
-					t.Fatal(err)
-				}
+			original := first.runtimeCPU.receipt
+			if tc.corrupt != nil {
+				tc.corrupt(&original)
 			}
-			if err := first.db.QueryRow("SELECT cpu_root_receipt FROM policy WHERE id=1").Scan(&before); err != nil {
-				t.Fatal(err)
+			before, err := runtimeCPUEncodeReceipt(original)
+			fcMust(t, err)
+			if tc.rewrite != nil {
+				before = tc.rewrite(before)
 			}
-			if err := first.db.Close(); err != nil {
-				t.Fatal(err)
+			if tc.corrupt != nil || tc.rewrite != nil {
+				_, err = first.db.Exec("UPDATE policy SET cpu_root_receipt=? WHERE id=1", before)
+				fcMust(t, err)
 			}
+			fcMust(t, first.db.Close())
+
 			n := runtimeCPUSQLAuthority(t, dir)
-			n.runtimeCPU.receipt.BootID = "87654321-1234-4234-8234-123456789abc"
-			n.runtimeCPU.receipt.Root = RuntimeCPUDirectoryIdentity{Device: 21, Inode: 31}
+			n.runtimeCPU.receipt.ParentLimit.QuotaUS = 600000
+			n.cfg.RuntimeCPU.Weight++
+			if tc.reboot {
+				n.runtimeCPU.receipt.BootID = "87654321-1234-4234-8234-123456789abc"
+				n.runtimeCPU.receipt.Root = RuntimeCPUDirectoryIdentity{Device: 21, Inode: 31}
+			}
 			if tc.change != nil {
 				tc.change(n)
 			}
-			if !tc.wantRebind {
-				n.cfg.RuntimeCPU.Weight++
-			}
-			err := n.withPolicyTx(n.prepareRuntimeCPUPolicy)
-			if tc.wantRebind {
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else if !errors.Is(err, errRuntimeCPUPolicyMismatch) {
-				t.Fatalf("reopened invalid immutable CPU policy: %v", err)
+			if err := n.withPolicyTx(n.prepareRuntimeCPUPolicy); !errors.Is(err, errRuntimeCPUPolicyMismatch) {
+				t.Fatalf("reopened with invalid original root custody: %v", err)
 			}
 			var after string
-			if err := n.db.QueryRow("SELECT cpu_root_receipt FROM policy WHERE id=1").Scan(&after); err != nil {
-				t.Fatal(err)
-			}
-			if !tc.wantRebind {
-				var weight uint64
-				if err := n.db.QueryRow("SELECT cpu_weight FROM policy WHERE id=1").Scan(&weight); err != nil || weight != 100 || after != before {
-					t.Fatalf("rejected restart rewrote original receipt or weight: weight=%d, err=%v", weight, err)
-				}
-				return
-			}
-			var rebound RuntimeCPUReceipt
-			if err := json.Unmarshal([]byte(after), &rebound); err != nil || rebound != n.runtimeCPU.receipt {
-				t.Fatalf("SQLite did not persist the new boot and root identity: %+v, %v", rebound, err)
+			var weight uint64
+			fcMust(t, n.db.QueryRow("SELECT cpu_root_receipt,cpu_weight FROM policy WHERE id=1").Scan(&after, &weight))
+			if after != before || weight != 100 {
+				t.Fatalf("rejected restart rewrote original receipt or weight: %q/%d", after, weight)
 			}
 		})
 	}
@@ -975,6 +974,18 @@ func TestRuntimeCPUInterruptedEnrollmentStillBindsImmutablePolicy(t *testing.T) 
 		t.Fatal("initial pool assignment reinterpreted immutable CPU policy")
 	}
 	n.cfg.RuntimeCPU.Weight--
+	original := n.runtimeCPU.receipt
+	n.runtimeCPU.receipt.ParentLimit.QuotaUS++
+	if err := n.withPolicyTx(n.prepareRuntimeCPUPolicy); !errors.Is(err, errRuntimeCPUPolicyMismatch) {
+		t.Fatalf("interrupted enrollment reinterpreted original parent capacity: %v", err)
+	}
+	n.runtimeCPU.receipt.BootID = "87654321-1234-4234-8234-123456789abc"
+	n.runtimeCPU.receipt.Root = RuntimeCPUDirectoryIdentity{Device: 21, Inode: 31}
+	if err := n.withPolicyTx(n.prepareRuntimeCPUPolicy); !errors.Is(err, errRuntimeCPUPolicyMismatch) {
+		t.Fatalf("interrupted enrollment reinterpreted original parent capacity after reboot: %v", err)
+	}
+	n.runtimeCPU.receipt.ParentLimit = original.ParentLimit
+	fcMust(t, n.withPolicyTx(n.prepareRuntimeCPUPolicy))
 	if err := n.withPolicyTx(n.assignRuntimeCPUPool); err != nil {
 		t.Fatalf("original policy could not complete enrollment: %v", err)
 	}
