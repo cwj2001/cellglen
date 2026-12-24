@@ -1,11 +1,14 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
@@ -23,6 +26,7 @@ func (s *sandboxGateway) registerCheckpointRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/checkpoints", s.api(s.listCheckpoints))
 	mux.HandleFunc("GET /v1/checkpoints/{id}", s.api(s.checkpointInfo))
 	mux.HandleFunc("DELETE /v1/checkpoints/{id}", s.api(s.deleteCheckpoint))
+	mux.HandleFunc("POST /v1/checkpoints/{id}/plan", s.api(s.planCheckpoint))
 	mux.HandleFunc("POST /v1/checkpoints/{id}/restore", s.sandboxWriteAPI(observability.OpRestore, s.restoreCheckpoint))
 }
 
@@ -166,26 +170,48 @@ func (s *sandboxGateway) publishCheckpoint(w http.ResponseWriter, r *http.Reques
 }
 
 type checkpointRestoreRequest struct {
-	Version                int               `json:"version,omitempty"`
-	ManifestVersion        int               `json:"manifestVersion,omitempty"`
-	State                  string            `json:"state,omitempty"`
-	CheckpointID           string            `json:"checkpointID,omitempty"`
-	NodeIncarnation        string            `json:"nodeIncarnation,omitempty"`
-	Generation             uint64            `json:"generation,omitempty"`
-	TemplateID             string            `json:"templateID,omitempty"`
-	TemplateManifestSHA256 string            `json:"templateManifestSHA256,omitempty"`
-	CPUCount               int               `json:"cpuCount,omitempty"`
-	MemoryMB               int               `json:"memoryMB,omitempty"`
-	DiskSizeMB             int               `json:"diskSizeMB,omitempty"`
-	ManifestSHA256         string            `json:"manifestSHA256"`
-	Timeout                *int              `json:"timeout"`
-	NodeID                 string            `json:"nodeID"`
-	OperationID            string            `json:"operationID"`
-	SandboxID              string            `json:"sandboxID"`
-	StorageBindingID       string            `json:"storageBindingID"`
-	StorageMode            string            `json:"storageMode,omitempty"`
-	CredentialRoutes       []string          `json:"credentialRoutes,omitempty"`
-	Volumes                volumeAttachments `json:"volumes,omitempty"`
+	Version                int                             `json:"version,omitempty"`
+	ManifestVersion        int                             `json:"manifestVersion,omitempty"`
+	State                  string                          `json:"state,omitempty"`
+	CheckpointID           string                          `json:"checkpointID,omitempty"`
+	NodeIncarnation        string                          `json:"nodeIncarnation,omitempty"`
+	Generation             uint64                          `json:"generation,omitempty"`
+	TemplateID             string                          `json:"templateID,omitempty"`
+	TemplateManifestSHA256 string                          `json:"templateManifestSHA256,omitempty"`
+	CPUCount               int                             `json:"cpuCount,omitempty"`
+	MemoryMB               int                             `json:"memoryMB,omitempty"`
+	DiskSizeMB             int                             `json:"diskSizeMB,omitempty"`
+	ManifestSHA256         string                          `json:"manifestSHA256"`
+	Timeout                *int                            `json:"timeout"`
+	NodeID                 string                          `json:"nodeID"`
+	OperationID            string                          `json:"operationID"`
+	SandboxID              string                          `json:"sandboxID"`
+	StorageBindingID       string                          `json:"storageBindingID"`
+	StorageMode            string                          `json:"storageMode,omitempty"`
+	CredentialRoutes       []string                        `json:"credentialRoutes,omitempty"`
+	Volumes                volumeAttachments               `json:"volumes,omitempty"`
+	MinFidelity            checkpointstore.RestoreFidelity `json:"minFidelity,omitempty"`
+	AllowDowngrade         bool                            `json:"allowDowngrade,omitempty"`
+}
+
+// An ambiguous or null authorization must never relax the memory default.
+// Keep normal management decoding for the rest of the continuation.
+func (q *checkpointRestoreRequest) UnmarshalJSON(data []byte) error {
+	fields, err := decodeStrictJSONObject(data)
+	if err != nil {
+		return err
+	}
+	for key, raw := range fields {
+		if strings.EqualFold(key, "allowDowngrade") || strings.EqualFold(key, "minFidelity") {
+			if key != "allowDowngrade" && key != "minFidelity" || bytes.Equal(raw, []byte("null")) {
+				return errors.New("invalid downgrade authorization")
+			}
+		}
+	}
+	type request checkpointRestoreRequest
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode((*request)(q))
 }
 
 func (d *executionRouter) checkpointReceiver(id string) (*executionNode, error) {
@@ -197,12 +223,43 @@ func (d *executionRouter) checkpointReceiver(id string) (*executionNode, error) 
 	}
 	return node, nil
 }
+
+func (s *sandboxGateway) planCheckpoint(w http.ResponseWriter, r *http.Request) {
+	var target struct {
+		ManifestVersion        int    `json:"manifestVersion,omitempty"`
+		ManifestSHA256         string `json:"manifestSHA256"`
+		NodeID                 string `json:"nodeID,omitempty"`
+		TemplateID             string `json:"templateID,omitempty"`
+		TemplateManifestSHA256 string `json:"templateManifestSHA256,omitempty"`
+	}
+	if decode(w, r, &target) != nil || target.ManifestSHA256 == "" {
+		reject(w, 400, "invalid checkpoint plan request")
+		return
+	}
+	s.routeCheckpointRestore(w, r, checkpointRestoreRequest{
+		ManifestVersion: target.ManifestVersion, ManifestSHA256: target.ManifestSHA256,
+		NodeID: target.NodeID, TemplateID: target.TemplateID, TemplateManifestSHA256: target.TemplateManifestSHA256,
+	}, true)
+}
+
 func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Request) {
 	var request checkpointRestoreRequest
 	if decode(w, r, &request) != nil || request.ManifestSHA256 == "" {
 		reject(w, 400, "invalid checkpoint restore request")
 		return
 	}
+	switch request.MinFidelity {
+	case "", checkpointstore.FidelityMemory, checkpointstore.FidelityRootfs, checkpointstore.FidelityVolumesOnly:
+	default:
+		reject(w, 400, "invalid minFidelity")
+		return
+	}
+	s.routeCheckpointRestore(w, r, request, false)
+}
+
+// Planning shares publication, template and receiver resolution with restore,
+// but never generates an execution ID or crosses the admission fence.
+func (s *sandboxGateway) routeCheckpointRestore(w http.ResponseWriter, r *http.Request, request checkpointRestoreRequest, dryRun bool) {
 	manifestVersion := request.ManifestVersion
 	if manifestVersion == 0 {
 		manifestVersion = 1
@@ -269,7 +326,7 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 		}
 		// Resolve an implicit multi-template selection before first admission.
 		// Never inspect an archive just to replay a saved command.
-		if fresh && selectedTemplate == "" && s.templateMetadata != nil {
+		if fresh && selectedTemplate == "" && (s.templateMetadata != nil || dryRun) {
 			desc, err := node.service.CheckpointInfo(r.Context(), receipt)
 			if err != nil {
 				s.checkpointError(w, err)
@@ -321,6 +378,30 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 		reject(w, 409, "saved restore owner or profile changed")
 		return
 	}
+	fidelityService, supportsFidelity := node.service.(nodeagent.CheckpointFidelityService)
+	authorizeCold := request.AllowDowngrade && (request.MinFidelity == checkpointstore.FidelityRootfs || request.MinFidelity == checkpointstore.FidelityVolumesOnly)
+	if (dryRun || authorizeCold) && !supportsFidelity {
+		reject(w, http.StatusNotImplemented, "checkpoint fidelity planning is not supported on this node")
+		return
+	}
+	if dryRun {
+		plan, err := fidelityService.PlanCheckpointRestore(r.Context(), receipt, nodeagent.CheckpointPlanTarget{
+			TemplateID: selectedTemplate, TemplateManifestSHA256: request.TemplateManifestSHA256,
+			StaticOnly: manifest == "" && s.templateMetadata != nil,
+		})
+		if err != nil {
+			s.checkpointError(w, err)
+			return
+		}
+		if plan.Reasons == nil {
+			plan.Reasons = []checkpointstore.DowngradeReason{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"nodeID": node.config.ID, "templateID": selectedTemplate, "fidelity": plan.Fidelity,
+			"reasons": plan.Reasons, "downgradeReason": plan.PrimaryReason(),
+		})
+		return
+	}
 	command := nodeagent.CreateRequest{TemplateID: selectedTemplate, TimeoutSeconds: seconds}
 	if request.SandboxID != "" {
 		command.ID = request.SandboxID
@@ -364,7 +445,14 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 	if len(restoreRoutes) > 0 {
 		command.Egress = egress.Request{Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: restoreRoutes}}
 	}
-	instance, err := node.service.RestoreCheckpoint(r.Context(), receipt, command)
+	var instance core.Instance
+	plan := checkpointstore.RestorePlan{Fidelity: checkpointstore.FidelityMemory}
+	if authorizeCold {
+		command.MinFidelity = request.MinFidelity
+		instance, plan, err = fidelityService.RestoreCheckpointWithPlan(r.Context(), receipt, command)
+	} else {
+		instance, err = node.service.RestoreCheckpoint(r.Context(), receipt, command)
+	}
 	if err != nil {
 		var execution *nodeagent.Error
 		if command.CheckpointAdmission == nodeagent.CheckpointReplayOnly && nodeagent.NotAccepted(err) && errors.As(err, &execution) && execution.Code == "not_accepted" {
@@ -376,13 +464,28 @@ func (s *sandboxGateway) restoreCheckpoint(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		if errors.As(err, &execution) && execution.Pending {
-			writeJSON(w, http.StatusAccepted, checkpointRestoreRequest{Version: 1, ManifestVersion: request.ManifestVersion, State: "unknown", CheckpointID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256, Timeout: &seconds, NodeID: node.config.ID, NodeIncarnation: node.info.Owner.Incarnation, Generation: node.info.Owner.Generation, TemplateID: command.TemplateID, TemplateManifestSHA256: command.TemplateManifestSHA256, CPUCount: profileCPU, MemoryMB: profileMem, DiskSizeMB: profileDisk, OperationID: command.OperationID, SandboxID: command.ID, StorageBindingID: command.StorageBindingID, StorageMode: command.StorageMode, CredentialRoutes: restoreRoutes, Volumes: command.Volumes})
+			writeJSON(w, http.StatusAccepted, checkpointRestoreRequest{
+				Version: 1, ManifestVersion: request.ManifestVersion, State: "unknown", CheckpointID: receipt.ID,
+				ManifestSHA256: receipt.ManifestSHA256, Timeout: &seconds, NodeID: node.config.ID,
+				NodeIncarnation: node.info.Owner.Incarnation, Generation: node.info.Owner.Generation,
+				TemplateID: command.TemplateID, TemplateManifestSHA256: command.TemplateManifestSHA256,
+				CPUCount: profileCPU, MemoryMB: profileMem, DiskSizeMB: profileDisk, OperationID: command.OperationID,
+				SandboxID: command.ID, StorageBindingID: command.StorageBindingID, StorageMode: command.StorageMode,
+				CredentialRoutes: restoreRoutes, Volumes: command.Volumes,
+				MinFidelity: request.MinFidelity, AllowDowngrade: request.AllowDowngrade,
+			})
 			return
 		}
 		s.checkpointError(w, err)
 		return
 	}
-	s.writeDescriptor(w, http.StatusCreated, instance, false, "restore:"+command.OperationID)
+	result, ok := s.descriptor(instance, false)
+	if !ok {
+		reject(w, http.StatusConflict, versionUnavailableMessage(instance, "restore:"+command.OperationID))
+		return
+	}
+	result["fidelity"], result["downgradeReason"] = plan.Fidelity, plan.PrimaryReason()
+	writeJSON(w, http.StatusCreated, result)
 }
 func (s *sandboxGateway) checkpointInfo(w http.ResponseWriter, r *http.Request) {
 	query, ok := checkpointQuery(r.URL.RawQuery)

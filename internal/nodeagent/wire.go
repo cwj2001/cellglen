@@ -129,6 +129,7 @@ type command struct {
 	Catalog        *CatalogRequest          `json:"catalog,omitempty"`
 	Policy         *NodePolicy              `json:"policy,omitempty"`
 	Checkpoint     *checkpointstore.Receipt `json:"checkpoint,omitempty"`
+	PlanTarget     *CheckpointPlanTarget    `json:"planTarget,omitempty"`
 	Diagnostic     *diagnostics.Query       `json:"diagnostic,omitempty"`
 	CreateResult   *CreateResultRequest     `json:"createResult,omitempty"`
 	Timeout        *TimeoutRequest          `json:"timeout,omitempty"`
@@ -193,7 +194,16 @@ func validCommand(q command) bool {
 	if q.Diagnostic != nil && q.Operation != "diagnostics" {
 		return false
 	}
-	if q.Checkpoint != nil && q.Operation != "checkpointInfo" && q.Operation != "checkpointRestore" {
+	if q.Create != nil && q.Create.MinFidelity != "" {
+		if q.Operation != "checkpointRestore" || q.Create.RestoreFidelity != "" ||
+			(q.Create.MinFidelity != checkpointstore.FidelityRootfs && q.Create.MinFidelity != checkpointstore.FidelityVolumesOnly) {
+			return false
+		}
+	}
+	if q.PlanTarget != nil && q.Operation != "checkpointPlan" {
+		return false
+	}
+	if q.Checkpoint != nil && q.Operation != "checkpointInfo" && q.Operation != "checkpointPlan" && q.Operation != "checkpointRestore" {
 		return false
 	}
 	if q.TemplateSync != nil && q.Operation != "templateSync" {
@@ -222,6 +232,10 @@ func validCommand(q command) bool {
 		return identifier.MatchString(q.ID) && strings.HasPrefix(q.Key, "publish:") && len(q.Key) > len("publish:") && len(q.Key) <= 256 && !strings.ContainsAny(q.Key, "\r\n\x00") && q.Checkpoint == nil && q.Create == nil && q.Catalog == nil && q.Policy == nil
 	case "checkpointInfo":
 		return q.ID == "" && q.Key == "" && q.Checkpoint != nil && q.Create == nil && q.Catalog == nil && q.Policy == nil
+	case "checkpointPlan":
+		return q.ID == "" && q.Key == "" && q.Checkpoint != nil && q.Create == nil && q.Catalog == nil && q.Policy == nil &&
+			q.PlanTarget != nil && (q.PlanTarget.TemplateID == "" || identifier.MatchString(q.PlanTarget.TemplateID)) &&
+			(q.PlanTarget.TemplateManifestSHA256 == "" || validCheckpointDigest(q.PlanTarget.TemplateManifestSHA256))
 	case "checkpointRestore":
 		return q.ID == "" && q.Checkpoint != nil && q.Create != nil && q.Create.OperationID != "" && q.Key == "checkpointRestore:"+q.Create.OperationID && q.Catalog == nil && q.Policy == nil && len(q.Key) > 0 && len(q.Key) <= 256 && !strings.ContainsAny(q.Key, "\r\n\x00")
 	case "info", "proof":
@@ -277,6 +291,9 @@ type response struct {
 	Volume                 *SandboxVolumeAttachment    `json:"volume,omitempty"`
 	Volumes                *[]SandboxVolumeAttachment  `json:"volumes,omitempty"`
 	VolumeDetached         string                      `json:"detached,omitempty"`
+
+	// Only planning and the final, owner-verified import response disclose a tier.
+	CheckpointPlan *checkpointstore.RestorePlan `json:"checkpointPlan,omitempty"`
 }
 type Error struct {
 	Code                     string

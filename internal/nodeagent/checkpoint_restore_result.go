@@ -31,5 +31,6 @@ func (a *Agent) restoreCheckpoint(ctx context.Context, q command, backend checkp
 	if current.Instance.Owner != historical.Instance.Owner || !guestproxy.MatchToken(current.Instance.AccessToken, historical.Instance.AccessToken) {
 		return refused("owner_mismatch")
 	}
+	current.CheckpointPlan = historical.CheckpointPlan
 	return current
 }
