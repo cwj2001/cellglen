@@ -368,25 +368,6 @@ func readE2BMetadata(path string) map[string]string {
 	return meta
 }
 
-func replaceE2BMetadata(path string, desired map[string]string) error {
-	existing := readE2BMetadata(path)
-	for k := range existing {
-		if _, keep := desired[k]; !keep {
-			if err := unix.Removexattr(path, xattrNamespacePrefix+k); err != nil {
-				if !errors.Is(err, unix.ENODATA) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP) {
-					return err
-				}
-			}
-		}
-	}
-	for k, v := range desired {
-		if err := unix.Setxattr(path, xattrNamespacePrefix+k, []byte(v), 0); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func isPrintableASCIIKey(s string) bool {
 	if len(s) == 0 || len(s) > maxMetadataKeyLen {
 		return false

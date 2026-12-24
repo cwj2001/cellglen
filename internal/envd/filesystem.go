@@ -305,23 +305,30 @@ func moveAcrossDevices(src, dst string, uid, gid uint32) error {
 		}
 		return os.Remove(src)
 	}
-	in, err := os.Open(src)
+	if !info.Mode().IsRegular() {
+		return errors.New("source is not a regular file")
+	}
+	in, err := openRegularFile(src, true)
 	if err != nil {
 		return err
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+	defer in.Close()
+	if actual, err := in.Stat(); err != nil || !os.SameFile(info, actual) {
+		return errors.New("source file changed")
+	}
+	out, err := newAtomicFile(dst, false, info.Mode().Perm(), uid, gid)
 	if err != nil {
-		_ = in.Close()
 		return err
 	}
-	_, cpErr := io.Copy(out, in)
-	closeErr := errors.Join(in.Close(), out.Close())
-	if cpErr != nil || closeErr != nil {
-		_ = os.Remove(dst)
-		return errors.Join(cpErr, closeErr)
+	defer out.cleanup()
+	if _, err := io.Copy(out.file, in); err != nil {
+		return err
 	}
-	if os.Geteuid() == 0 {
-		_ = os.Chown(dst, int(uid), int(gid))
+	if err := out.publish(nil); err != nil {
+		return err
+	}
+	if actual, err := os.Lstat(src); err != nil || !os.SameFile(info, actual) {
+		return errors.New("source file changed")
 	}
 	return os.Remove(src)
 }
@@ -718,40 +725,28 @@ func (s *Server) writeUploadedStream(resolved string, u UserInfo, src io.Reader,
 		}
 		return restFileEntry{}, http.StatusBadRequest, errors.New("failed to create parent directory")
 	}
-	f, err := os.OpenFile(resolved, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, err := newAtomicFile(resolved, true, 0o644, u.UID, u.GID)
 	if err != nil {
 		if isDiskFullErr(err) {
 			return restFileEntry{}, http.StatusInsufficientStorage, errors.New("not enough disk space available")
 		}
-		if errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, errInvalidFileTarget) || errors.Is(err, syscall.ENOTDIR) {
 			return restFileEntry{}, http.StatusBadRequest, errors.New("invalid file target")
 		}
 		return restFileEntry{}, http.StatusInternalServerError, errors.New("failed to open target file")
 	}
-	if os.Geteuid() == 0 {
-		_ = f.Chown(int(u.UID), int(u.GID))
-	}
-
-	// Copy in streaming chunks so concurrent readers can observe partial progress
-	// and interrupted streams immediately fail rather than acknowledging success.
-	_, copyErr := io.Copy(f, src)
-	closeErr := f.Close()
-	if copyErr != nil {
-		if isDiskFullErr(copyErr) {
+	defer f.cleanup()
+	if _, err := io.Copy(f.file, src); err != nil {
+		if isDiskFullErr(err) {
 			return restFileEntry{}, http.StatusInsufficientStorage, errors.New("not enough disk space available")
 		}
-		return restFileEntry{}, http.StatusBadRequest, copyErr
+		return restFileEntry{}, http.StatusBadRequest, err
 	}
-	if closeErr != nil {
-		if isDiskFullErr(closeErr) {
+	if err := f.publish(meta); err != nil {
+		if isDiskFullErr(err) {
 			return restFileEntry{}, http.StatusInsufficientStorage, errors.New("not enough disk space available")
 		}
-		return restFileEntry{}, http.StatusInternalServerError, closeErr
-	}
-	if err := replaceE2BMetadata(resolved, meta); err != nil {
-		if len(meta) > 0 {
-			return restFileEntry{}, http.StatusInternalServerError, errors.New("failed to persist file metadata")
-		}
+		return restFileEntry{}, http.StatusInternalServerError, errors.New("failed to publish file")
 	}
 	entry := restFileEntry{
 		Path: resolved,
@@ -1008,7 +1003,11 @@ func (s *Server) handlePostFilesCompose(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	sources := make([]string, 0, len(req.SourcePaths))
+	type composeSource struct {
+		path  string
+		entry os.FileInfo
+	}
+	sources := make([]composeSource, 0, len(req.SourcePaths))
 	for _, rawSrc := range req.SourcePaths {
 		if rawSrc == "" {
 			writeJSONError(w, http.StatusBadRequest, "empty source path")
@@ -1023,7 +1022,11 @@ func (s *Server) handlePostFilesCompose(w http.ResponseWriter, r *http.Request) 
 			writeJSONError(w, http.StatusBadRequest, "source path cannot equal destination")
 			return
 		}
-		info, err := os.Stat(resolvedSrc)
+		entry, err := os.Lstat(resolvedSrc)
+		info := entry
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			info, err = os.Stat(resolvedSrc)
+		}
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				writeJSONError(w, http.StatusNotFound, "source file does not exist")
@@ -1032,11 +1035,11 @@ func (s *Server) handlePostFilesCompose(w http.ResponseWriter, r *http.Request) 
 			writeJSONError(w, http.StatusInternalServerError, "cannot stat source file")
 			return
 		}
-		if info.IsDir() {
-			writeJSONError(w, http.StatusBadRequest, "source path is a directory")
+		if !info.Mode().IsRegular() {
+			writeJSONError(w, http.StatusBadRequest, "source path is not a regular file")
 			return
 		}
-		sources = append(sources, resolvedSrc)
+		sources = append(sources, composeSource{resolvedSrc, entry})
 	}
 
 	if err := mkdirAllChown(filepath.Dir(dst), 0o755, u.UID, u.GID); err != nil {
@@ -1048,30 +1051,46 @@ func (s *Server) handlePostFilesCompose(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	out, err := newAtomicFile(dst, true, 0o644, u.UID, u.GID)
 	if err != nil {
 		if isDiskFullErr(err) {
 			writeJSONError(w, http.StatusInsufficientStorage, "not enough disk space available")
 			return
 		}
+		if errors.Is(err, errInvalidFileTarget) {
+			writeJSONError(w, http.StatusBadRequest, "invalid destination file")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "failed to create destination file")
 		return
 	}
-	if os.Geteuid() == 0 {
-		_ = out.Chown(int(u.UID), int(u.GID))
-	}
+	defer out.cleanup()
 
 	for _, src := range sources {
-		in, err := os.Open(src)
+		in, err := openRegularFile(src.path, false)
 		if err != nil {
-			_ = out.Close()
+			if errors.Is(err, errInvalidFileTarget) {
+				writeJSONError(w, http.StatusBadRequest, "source path is not a regular file")
+				return
+			}
 			writeJSONError(w, http.StatusInternalServerError, "failed to open source file")
 			return
 		}
-		_, cpErr := io.Copy(out, in)
+		info, err := in.Stat()
+		if err != nil {
+			_ = in.Close()
+			writeJSONError(w, http.StatusInternalServerError, "failed to stat source file")
+			return
+		}
+		st := info.Sys().(*syscall.Stat_t)
+		if out.exists && st.Dev == out.old.Dev && st.Ino == out.old.Ino {
+			_ = in.Close()
+			writeJSONError(w, http.StatusBadRequest, "source path cannot equal destination")
+			return
+		}
+		_, cpErr := io.Copy(out.file, in)
 		_ = in.Close()
 		if cpErr != nil {
-			_ = out.Close()
 			if isDiskFullErr(cpErr) {
 				writeJSONError(w, http.StatusInsufficientStorage, "not enough disk space available")
 				return
@@ -1080,7 +1099,11 @@ func (s *Server) handlePostFilesCompose(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	if err := out.Close(); err != nil {
+	meta, err := out.composeMetadata()
+	if err == nil {
+		err = out.publish(meta)
+	}
+	if err != nil {
 		if isDiskFullErr(err) {
 			writeJSONError(w, http.StatusInsufficientStorage, "not enough disk space available")
 			return
@@ -1090,13 +1113,10 @@ func (s *Server) handlePostFilesCompose(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Remove source files after successful composition.
-	removed := make(map[string]struct{}, len(sources))
 	for _, src := range sources {
-		if _, done := removed[src]; done {
-			continue
+		if current, err := os.Lstat(src.path); err == nil && os.SameFile(current, src.entry) {
+			_ = os.Remove(src.path)
 		}
-		removed[src] = struct{}{}
-		_ = os.Remove(src)
 	}
 
 	writeJSON(w, http.StatusOK, restFileEntry{

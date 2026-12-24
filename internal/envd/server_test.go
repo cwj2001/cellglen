@@ -761,7 +761,7 @@ func TestFilesHTTPUploadDownloadMetadataAndCompose(t *testing.T) {
 		t.Fatalf("batch files mismatch: a=%q b=%q", gotA, gotB)
 	}
 
-	// 3. Truncated multipart fails (400) while leaving streamed prefix on disk.
+	// 3. Truncated multipart fails (400) without publishing a partial file.
 	truncPath := filepath.Join(dir, "trunc.bin")
 	truncBody := "--bound123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.bin\"\r\n\r\nPARTIAL_PREFIX"
 	rTrunc := doReq(t, h, http.MethodPost, "/files?path="+url.QueryEscape(truncPath), testTokenA, strings.NewReader(truncBody), map[string]string{
@@ -770,8 +770,8 @@ func TestFilesHTTPUploadDownloadMetadataAndCompose(t *testing.T) {
 	if rTrunc.Code != http.StatusBadRequest {
 		t.Fatalf("truncated multipart status=%d want 400", rTrunc.Code)
 	}
-	if partial, _ := os.ReadFile(truncPath); string(partial) != "PARTIAL_PREFIX" {
-		t.Fatalf("expected streamed partial prefix, got %q", partial)
+	if _, err := os.Lstat(truncPath); !os.IsNotExist(err) {
+		t.Fatalf("truncated upload published its destination: %v", err)
 	}
 
 	// 4. POST /files/compose (ordered concat + source deletion + negative no-effect checks).
