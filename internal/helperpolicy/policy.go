@@ -130,7 +130,7 @@ func Replace(path string, input io.Reader, initial bool) error {
 		return err
 	}
 	defer pinned.Close()
-	check, err := assessReplacement(path, proposed, initial)
+	check, err := assessReplacement(path, proposed, initial, unix.O_RDWR)
 	if err != nil {
 		return err
 	}
@@ -138,9 +138,9 @@ func Replace(path string, input io.Reader, initial bool) error {
 }
 
 // Plan checks a decoded candidate against the same custody and transition
-// rules as Replace. It neither creates nor tightens the policy lock, and
-// performs no publication or host networking changes. An error means the
-// candidate cannot be applied now, even if the transition only needs a drain.
+// rules as Replace. It shares the policy lock with helper operations without
+// creating or tightening it, and makes no policy or host networking changes.
+// Drain status is a snapshot; Replace rechecks it under an exclusive lock.
 func Plan(path string, proposed firecracker.JailConfig, initial bool) (Transition, string, error) {
 	pinned, err := openPolicyDirectory(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -149,14 +149,14 @@ func Plan(path string, proposed firecracker.JailConfig, initial bool) (Transitio
 	if pinned != nil {
 		defer pinned.Close()
 	}
-	lock, err := lockPolicy(path, true, true)
+	lock, err := lockPolicy(path, false, true)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Rejected, "", fmt.Errorf("inspect policy lock: %w", err)
 	}
 	if lock != nil {
 		defer lock.Close()
 	}
-	check, err := assessReplacement(path, proposed, initial)
+	check, err := assessReplacement(path, proposed, initial, unix.O_RDONLY)
 	if err != nil {
 		if errors.Is(err, errSlotRecords) || errors.Is(err, errSlotLocks) {
 			return DrainRequired, check.drain, err
@@ -208,7 +208,7 @@ type replacementCheck struct {
 	drain    string
 }
 
-func assessReplacement(path string, proposed firecracker.JailConfig, initial bool) (replacementCheck, error) {
+func assessReplacement(path string, proposed firecracker.JailConfig, initial bool, slotLockAccess int) (replacementCheck, error) {
 	var check replacementCheck
 	hosts, err := HostInventory(proposed)
 	if err != nil {
@@ -259,11 +259,11 @@ func assessReplacement(path string, proposed firecracker.JailConfig, initial boo
 	}
 	if check.drain != "" {
 		if oldState != "" && oldState != proposed.StateDir {
-			if err := drained(oldState); err != nil {
+			if err := drained(oldState, slotLockAccess); err != nil {
 				return check, fmt.Errorf("previous helper state: %w", err)
 			}
 		}
-		if err := drained(proposed.StateDir); err != nil {
+		if err := drained(proposed.StateDir, slotLockAccess); err != nil {
 			return check, fmt.Errorf("proposed helper state: %w", err)
 		}
 	} else {
@@ -382,16 +382,16 @@ func openStateSlots(stateDir string) (*os.File, error) {
 	return slots, nil
 }
 
-func drained(stateDir string) error {
+func drained(stateDir string, slotLockAccess int) error {
 	slots, err := openStateSlots(stateDir)
 	if err != nil || slots == nil {
 		return err
 	}
 	defer slots.Close()
-	return recordsAbsent(slots)
+	return recordsAbsent(slots, slotLockAccess)
 }
 
-func recordsAbsent(slots *os.File) error {
+func recordsAbsent(slots *os.File, slotLockAccess int) error {
 	for {
 		entries, err := slots.ReadDir(64)
 		if errors.Is(err, io.EOF) {
@@ -404,9 +404,9 @@ func recordsAbsent(slots *os.File) error {
 			if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".lock") {
 				return errSlotRecords
 			}
-			// Lock files persist after their last user. Only an unlocked file
-			// is drain evidence; the exclusive policy lock prevents new users.
-			fd, err := unix.Openat(int(slots.Fd()), entry.Name(), unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+			// Lock files persist after their last user. Linux flock can probe
+			// for other holders even on Plan's read-only descriptor.
+			fd, err := unix.Openat(int(slots.Fd()), entry.Name(), slotLockAccess|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 			if err != nil {
 				return err
 			}

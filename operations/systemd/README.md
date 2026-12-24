@@ -33,11 +33,11 @@ example `cellglen service status --name cellglen-node.service` or
   `0600` and their private directories at `0700`.
 - On a Firecracker node, install the root-owned `vmm-helper` and
   `/etc/cellglen/vmm-helper.json`. Configure the node's `NOPASSWD` rule for the
-  exact helper executable, not `cellglen`. The helper policy requires a
-  `controlAddresses` inventory of the controller, node management, and data
-  gateway addresses (1–64 numeric addresses). This field belongs in the helper
-  config, not the role JSON. Administrators manage the helper policy separately
-  using `cellglen host policy-apply`.
+  exact helper executable, not `cellglen`. In the helper policy, not the role
+  JSON, list up to 256 numeric IPs in `controlAddresses` and up to 64 canonical
+  network prefixes in `controlCIDRs`. Together the lists must contain at least
+  one entry and cover every controller, node management, and data gateway
+  endpoint. Administrators manage the policy with `cellglen host policy-apply`.
 - If changing supervision for an existing node, drain it first and follow the
   [upgrade and restart guide](https://github.com/cwj2001/cellglen/blob/main/docs/operations/upgrades.md).
   Do not move live VMs to a new unit or replace their execution journal or
@@ -78,6 +78,7 @@ not install those files.
 | Setting | What it means |
 | --- | --- |
 | `Type=exec` | The service manager tracks the foreground program. An active unit does not prove that the node is ready to accept work. |
+| `ExecReload` | Reload sends `SIGHUP` to the main process without restarting it. Static configuration changes still require a restart. |
 | `NoNewPrivileges` and capability limits | The controller and gateway cannot gain privileges. The node sets `NoNewPrivileges=no` and restricts the capability bounding set so it can run `sudo -n vmm-helper`; its own process does not receive ambient capabilities. |
 | Node/controller: `KillMode=process`; gateway: `KillMode=mixed` | For the node and controller, systemd signals the main process rather than the entire unit, so detached guests can survive a stop. Gateway shutdown can escalate to the rest of its cgroup. |
 | `SendSIGKILL=yes`, `TimeoutStopSec` | The manager can kill a hung main process after the configured timeout. A forced stop does not confirm resource release. |

@@ -44,7 +44,7 @@ OPTIONS = (
 BINARY = "cellglen"
 
 # The foreground subcommands (`cellglen serve {controller,node-agent,gateway}`)
-# accept -config and handle SIGTERM. No operator action flags belong here.
+# accept -config and handle SIGTERM and SIGHUP. No operator action flags belong here.
 ROLES = (
     ("controller", "controller", "controller.json", "process"),
     ("node", "node-agent", "node.json", "process"),
@@ -201,6 +201,7 @@ def render_units(values):
             "LimitCORE=0\n"
             + privilege_policy(role) +
             "ExecStart=" + command + "\n"
+            "ExecReload=/bin/kill -HUP $MAINPID\n"
             "Restart=on-failure\n"
             "RestartSec=" + values["--restart-delay-seconds"] + "s\n"
             "TimeoutStopSec=" + values["--stop-timeout-seconds"] + "s\n"

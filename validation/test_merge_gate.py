@@ -96,6 +96,8 @@ class GoEvidence(unittest.TestCase):
             ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailerProcess/root"),
             ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailerExecve"),
             ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestLockTightensModeOnlyWhenNeeded"),
+            ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestPlanChecksPolicyLockWithoutCreatingOrTighteningIt"),
+            ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestPlanChecksLegacyAuditCustodyWithoutPinning"),
             ("github.com/cwj2001/cellglen/internal/cli", "TestSecretSyncOnceSecuresSeparateHelperSocketMount"),
             ("github.com/cwj2001/cellglen/internal/deploymentcheck", "TestHelmHelperStagingAndLock"),
             ("github.com/cwj2001/cellglen/internal/vmm/firecracker", "TestUFFDRealKernelPageIn"),

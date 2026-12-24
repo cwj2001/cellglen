@@ -130,6 +130,7 @@ class SystemdProfile(unittest.TestCase):
             unit.read(self.output / ('cellglen-' + role + '.service'))
             service = unit['Service']
             self.assertIn(f'"serve" "{subcommand}" "-config"', service['ExecStart'])
+            self.assertEqual(service['ExecReload'], '/bin/kill -HUP $MAINPID')
             self.assertEqual(service['AmbientCapabilities'], '')
             self.assertEqual(service['User'], self.values['--uid'])
             if role == 'node':

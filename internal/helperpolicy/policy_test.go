@@ -102,13 +102,16 @@ func TestAtomicPublicationRetainsPrevious(t *testing.T) {
 func TestDrainDistinguishesIdleLocksAndRetainedCustody(t *testing.T) {
 	directory := t.TempDir()
 	lock := holdSlotLock(t, directory)
+	if err := lock.Chmod(0400); err != nil {
+		t.Fatal(err)
+	}
 	check := func() error {
 		slots, err := os.Open(directory)
 		if err != nil {
 			return err
 		}
 		defer slots.Close()
-		return recordsAbsent(slots)
+		return recordsAbsent(slots, unix.O_RDONLY)
 	}
 	if err := check(); err == nil || !strings.Contains(err.Error(), "active helper slot locks") {
 		t.Fatalf("locked slot without a record did not block drain: %v", err)
@@ -551,6 +554,10 @@ func TestPlanChecksPolicyLockWithoutCreatingOrTighteningIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	checkPlan(t, path, cfg, false, Live, "preserves helper slot authority", "")
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		t.Fatal(err)
 	}
 	checkPlan(t, path, cfg, false, Rejected, "", "root policy authority busy")
