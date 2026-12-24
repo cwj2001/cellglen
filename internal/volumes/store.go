@@ -16,6 +16,8 @@ type Store interface {
 	UpdateVolumeState(ctx context.Context, id string, state VolumeState, expectedRevision uint64, now time.Time) (Volume, error)
 	DeleteVolume(ctx context.Context, id string, expectedRevision uint64) error
 
+	// CanAttach is advisory. Only AttachVolume checks and acquires atomically.
+	CanAttach(ctx context.Context, volumeID, sandboxID string, readOnly bool) (bool, error)
 	AttachVolume(ctx context.Context, spec AttachSpec, now time.Time) (Volume, Attachment, error)
 	ConfirmAttach(ctx context.Context, volumeID, sandboxID string, fenceToken uint64, now time.Time) (Attachment, error)
 	RenewLease(ctx context.Context, volumeID, sandboxID string, fenceToken uint64, newExpiry, now time.Time) (Attachment, error)

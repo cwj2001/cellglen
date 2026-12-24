@@ -75,6 +75,20 @@ func (s *sqlStore) ListNodeAttachments(ctx context.Context, nodeID string) ([]At
 	return collectAttachments(rows)
 }
 
+const conflictingVolumeAttachment = `SELECT 1 FROM volume_attachments
+ WHERE volume_id=$1 AND (NOT read_only OR NOT $2 OR sandbox_id=$3)`
+
+func (s *sqlStore) CanAttach(ctx context.Context, id, sandbox string, readOnly bool) (bool, error) {
+	if err := validateBinding(id, sandbox); err != nil {
+		return false, err
+	}
+	var available bool
+	err := s.db.QueryRowContext(ctx, `SELECT NOT EXISTS(`+conflictingVolumeAttachment+`) AND EXISTS(SELECT 1 FROM `+s.catalog+`
+ WHERE id=$1 AND state IN ($4,$5))`,
+		id, readOnly, sandbox, VolumeStateAvailable, VolumeStateAttached).Scan(&available)
+	return available, err
+}
+
 func (s *sqlStore) AttachVolume(ctx context.Context, spec AttachSpec, now time.Time) (Volume, Attachment, error) {
 	if err := ValidateAttachSpec(spec); err != nil {
 		return Volume{}, Attachment{}, err
@@ -92,8 +106,7 @@ func (s *sqlStore) AttachVolume(ctx context.Context, spec AttachSpec, now time.T
 			return ErrUnsupportedState
 		}
 		var busy bool
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM volume_attachments
- WHERE volume_id=$1 AND (NOT read_only OR NOT $2 OR sandbox_id=$3))`, v.ID, spec.ReadOnly, spec.SandboxID).Scan(&busy)
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(`+conflictingVolumeAttachment+`)`, v.ID, spec.ReadOnly, spec.SandboxID).Scan(&busy)
 		if err != nil {
 			return err
 		}

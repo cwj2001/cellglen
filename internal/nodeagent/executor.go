@@ -799,7 +799,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				return refused("closed")
 			}
 		}
-		if async && !availableVolumes(ctx, volumeMgr, req.Volumes) {
+		if async && !availableVolumes(ctx, volumeMgr, req.ID, req.Volumes) {
 			return refused("volumes_unavailable")
 		}
 		if code := checkTemplate("template_unavailable"); code != "" {
