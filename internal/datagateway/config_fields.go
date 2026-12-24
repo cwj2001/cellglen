@@ -108,11 +108,20 @@ func TCPListenerEndpoint(listen, domain, sandboxDomain string) (string, uint16, 
 	if domain == "" {
 		domain = sandboxDomain
 	}
-	domain, err = guestproxy.NormalizeSandboxDomain(domain)
-	if err != nil || domain == "" || len(domain) > 253-64 {
+	domain, err = NormalizeTCPDomain(domain)
+	if err != nil {
 		return "", 0, errors.New("tcpTlsListen requires a valid TCP or sandbox domain")
 	}
 	return domain, uint16(n), nil
+}
+
+// NormalizeTCPDomain requires a DNS suffix with room for the signed SNI label.
+func NormalizeTCPDomain(domain string) (string, error) {
+	domain, err := guestproxy.NormalizeSandboxDomain(domain)
+	if err != nil || domain == "" || len(domain) > 253-64 {
+		return "", errors.New("invalid TCP domain")
+	}
+	return domain, nil
 }
 
 // ValidateWebSocketOrigins applies the ingress grammar to each explicit grant.

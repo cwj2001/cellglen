@@ -44,7 +44,20 @@ func WithAllowance(r *http.Request, allowance time.Duration) *http.Request {
 // HTTP/1 connection is not reusable, and its original deadline stays armed to
 // bound net/http's unread-body finalization. HTTP/2 keeps failures stream-local.
 // Callers retain their established, secret-free pre-acceptance rejection format.
-func Decode(w http.ResponseWriter, r *http.Request, value any, limit int64) (err error) {
+func Decode(w http.ResponseWriter, r *http.Request, value any, limit int64) error {
+	return decode(w, r, value, limit, false)
+}
+
+// DecodeOptional has the same bounds as Decode but permits an empty body,
+// including an empty stream whose framing must be read to confirm completion.
+func DecodeOptional(w http.ResponseWriter, r *http.Request, value any, limit int64) error {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	return decode(w, r, value, limit, true)
+}
+
+func decode(w http.ResponseWriter, r *http.Request, value any, limit int64, optional bool) (err error) {
 	controller := http.NewResponseController(w)
 	defer func() {
 		if err != nil && r.ProtoMajor == 1 {
@@ -66,11 +79,13 @@ func Decode(w http.ResponseWriter, r *http.Request, value any, limit int64) (err
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
-	if err = decoder.Decode(value); err != nil {
+	switch err = decoder.Decode(value); {
+	case err == nil:
+		if err = decoder.Decode(&struct{}{}); err != io.EOF {
+			return errors.New("request must contain exactly one JSON value")
+		}
+	case !optional || err != io.EOF:
 		return err
-	}
-	if err = decoder.Decode(&struct{}{}); err != io.EOF {
-		return errors.New("request must contain exactly one JSON value")
 	}
 	// Buffered input can finish decoding after the wall-clock allowance. Never
 	// transfer an already-expired input budget into consequential dispatch.

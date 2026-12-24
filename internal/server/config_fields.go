@@ -122,6 +122,35 @@ func validRemoteProfile(node core.NodeConfig, template string, profile imagespec
 		node.MaxInstances >= 1 && node.PortMin >= 1024 && node.PortMax <= 65535 && node.PortMax >= node.PortMin
 }
 
+// tcpAdvertisedEndpoint does not configure a bind or TLS identity. A local
+// listener is still validated even when an explicit public port overrides it.
+func (cfg *Config) tcpAdvertisedEndpoint() (string, uint16, error) {
+	if cfg.TCPPublicPort < 0 || cfg.TCPPublicPort > 65535 {
+		return "", 0, errors.New("tcpPublicPort must be between 1 and 65535 when configured")
+	}
+	if cfg.TCPTLSListen != "" {
+		domain, port, err := datagateway.TCPListenerEndpoint(cfg.TCPTLSListen, cfg.TCPDomain, cfg.SandboxDomain)
+		if err != nil {
+			return "", 0, err
+		}
+		if cfg.TCPPublicPort != 0 {
+			port = uint16(cfg.TCPPublicPort)
+		}
+		return domain, port, nil
+	}
+	if cfg.TCPPublicPort != 0 {
+		domain, err := datagateway.NormalizeTCPDomain(cfg.TCPDomain)
+		if err != nil {
+			return "", 0, errors.New("tcpPublicPort without tcpTlsListen requires a valid tcpDomain")
+		}
+		return domain, uint16(cfg.TCPPublicPort), nil
+	}
+	if cfg.TCPDomain != "" {
+		return "", 0, errors.New("tcpDomain requires tcpTlsListen or tcpPublicPort")
+	}
+	return "", 0, nil
+}
+
 // NormalizeConfigFields applies controller defaults and validates configuration
 // fields without reading referenced files or constructing runtime resources.
 func NormalizeConfigFields(cfg Config) (Config, error) {
@@ -257,11 +286,11 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
+	cfg.TCPDomain, _, err = cfg.tcpAdvertisedEndpoint()
+	if err != nil {
+		return cfg, err
+	}
 	if cfg.TCPTLSListen != "" {
-		cfg.TCPDomain, _, err = datagateway.TCPListenerEndpoint(cfg.TCPTLSListen, cfg.TCPDomain, cfg.SandboxDomain)
-		if err != nil {
-			return cfg, err
-		}
 		if cfg.TCPTLS != nil {
 			if cfg.TCPTLS.CertFile == "" || cfg.TCPTLS.KeyFile == "" {
 				return cfg, errors.New("tcpTls requires certFile and keyFile")
@@ -269,8 +298,8 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 		} else if cfg.TLS == nil {
 			return cfg, errors.New("colocated TCP listener requires a TLS identity")
 		}
-	} else if cfg.TCPDomain != "" || cfg.TCPTLS != nil {
-		return cfg, errors.New("tcpDomain and tcpTls require tcpTlsListen")
+	} else if cfg.TCPTLS != nil {
+		return cfg, errors.New("tcpTls requires tcpTlsListen")
 	}
 	cfg.PublicAppPorts, err = guestproxy.NormalizePublicAppPorts(cfg.PublicAppPorts)
 	if err != nil {

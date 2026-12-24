@@ -1,11 +1,13 @@
 package server
 
 import (
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -96,20 +98,74 @@ func TestSandboxHTTPPortsAndScopedToken(t *testing.T) {
 			for _, body := range []string{`{"httpPorts":[49983]}`, `{"httpPorts":null}`, `{"httpPorts":[8080],"metadata":{"cellglen.httpPorts":"[]"}}`} {
 				f.request(f.public, "POST", "/sandboxes", body, nil, 400)
 			}
-			created := f.request(f.public, "POST", "/v2/sandboxes", `{"httpPorts":[8080,8080],"metadata":{"project":"demo"}}`, nil, 201)
+			created := f.request(f.public, "POST", "/v2/sandboxes", `{"httpPorts":[8080,8080],"tcpPorts":[8080,8081],"metadata":{"project":"demo"}}`, nil, 201)
 			id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
-			scoped, err := guestproxy.MintScopedPortToken(token, id, 8080, time.Now().Add(time.Minute))
-			if err != nil {
-				t.Fatal(err)
+			ports := "/v2/sandboxes/" + id + "/ports/"
+			endpoint := ports + "8080/token"
+			f.request(f.public, "POST", endpoint, "", map[string]string{"X-API-KEY": "wrong"}, 401)
+			f.request(f.public, "POST", "/v2/sandboxes/missing/ports/8080/token", "", nil, 404)
+			for _, port := range []string{"0", "-1", "+8080", "08080", "8080a", "49983", "65536"} {
+				f.request(f.public, "POST", ports+port+"/token", "", nil, 400)
 			}
+			for _, body := range []string{`{"ttlSeconds":9}`, `{"ttlSeconds":3601}`, `{"ttlSeconds":1.5}`, `{"ttlSeconds":null}`, `null`, `{"ttlSeconds":`, `{} {}`, `{"port":8080}`} {
+				f.request(f.public, "POST", endpoint, body, nil, 400)
+			}
+			f.request(f.public, "POST", ports+"8081/token", "", nil, 403) // TCP only.
+			f.request(f.public, "POST", ports+"8082/token", "", nil, 403)
+
+			mint := func(body io.Reader, ttl int) string {
+				t.Helper()
+				before := time.Now().Truncate(time.Second)
+				r, err := http.NewRequest("POST", f.server.URL+endpoint, body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Header.Set("X-API-KEY", f.key)
+				res, err := f.public.Do(r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				var result struct {
+					Token     string    `json:"token"`
+					Port      int       `json:"port"`
+					ExpiresAt time.Time `json:"expiresAt"`
+				}
+				validJSON := json.NewDecoder(res.Body).Decode(&result) == nil
+				if res.StatusCode != 200 || res.Header.Get("Cache-Control") != "no-store" || !validJSON ||
+					result.Port != 8080 || result.Token == token {
+					t.Fatalf("invalid preview token response: status=%d port=%d", res.StatusCode, result.Port)
+				}
+				duration := time.Duration(ttl) * time.Second
+				if result.ExpiresAt.Before(before.Add(duration)) || result.ExpiresAt.After(time.Now().Truncate(time.Second).Add(duration)) ||
+					guestproxy.VerifyScopedPortToken(token, result.Token, id, 8080, result.ExpiresAt.Add(-time.Second)) != nil ||
+					guestproxy.VerifyScopedPortToken(token, result.Token, id, 8080, result.ExpiresAt) != guestproxy.ErrExpiredScopedPortToken {
+					t.Fatal("preview token has incorrect scope or expiration")
+				}
+				return result.Token
+			}
+			scoped := mint(nil, 300)
+			mint(io.NopCloser(strings.NewReader("")), 300) // Empty, unknown-length HTTP/1 body.
+			mint(strings.NewReader(`{}`), 300)
+			mint(strings.NewReader(`{"ttlSeconds":10}`), 10)
+			mint(strings.NewReader(`{"ttlSeconds":3600}`), 3600)
 			hostRequest(t, f, "GET", "http://8080-"+id+".apps.example/livez", "", scoped, "", 204)
 			hostRequest(t, f, "GET", "http://8081-"+id+".apps.example/", "", scoped, "", 401)
 			hostRequest(t, f, "GET", "http://8081-"+id+".apps.example/", "", token, "", 403)
+			hostRequest(t, f, "GET", "http://49983-"+id+".apps.example/health", "", scoped, "", 401)
+			if _, _, err := dialTCPTunnel(f, remote, id, 8080, scoped, 401); err != nil {
+				t.Fatal(err)
+			}
 			f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
+			f.request(f.public, "POST", endpoint, "", nil, 404)
 			created = f.request(f.public, "POST", "/sandboxes", `{"httpPorts":[]}`, nil, 201)
-			id, token = created["sandboxID"].(string), created["envdAccessToken"].(string)
-			hostRequest(t, f, "GET", "http://8080-"+id+".apps.example/", "", token, "", 403)
-			f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
+			otherID, otherKey := created["sandboxID"].(string), created["envdAccessToken"].(string)
+			if guestproxy.VerifyScopedPortToken(token, scoped, otherID, 8080, time.Now()) != guestproxy.ErrInvalidScopedPortToken {
+				t.Fatal("preview token was not bound to its sandbox ID")
+			}
+			hostRequest(t, f, "GET", "http://8080-"+otherID+".apps.example/", "", scoped, "", 401)
+			hostRequest(t, f, "GET", "http://8080-"+otherID+".apps.example/", "", otherKey, "", 403)
+			f.request(f.public, "DELETE", "/sandboxes/"+otherID, "", nil, 204)
 		})
 	}
 }
