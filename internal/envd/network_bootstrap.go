@@ -21,7 +21,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const maxGuestNetworkBodyBytes = 16 << 10
+const (
+	maxGuestNetworkBodyBytes = 16 << 10
+	maxGuestResolvers        = 16
+	guestResolverOptions     = "options timeout:1 attempts:1 ndots:1\n"
+	guestResolverPrefix      = "nameserver "
+	// A canonical resolver is at most 45 bytes (IPv6 with an embedded IPv4 address).
+	maxGuestResolverBytes = len(guestResolverOptions) + maxGuestResolvers*(len(guestResolverPrefix)+45+1)
+)
 
 type guestNetworkConfig struct {
 	ResolvMode   string           `json:"resolvMode"`
@@ -53,7 +60,7 @@ func validateGuestNetworkConfig(cfg *guestNetworkConfig) error {
 	default:
 		return errors.New("invalid resolvMode")
 	}
-	if len(cfg.Resolvers) > 16 {
+	if len(cfg.Resolvers) > maxGuestResolvers {
 		return errors.New("too many resolvers")
 	}
 	for _, raw := range cfg.Resolvers {
@@ -112,6 +119,35 @@ func writeNetworkFile(dir, name, prefix string, data string, mode os.FileMode) e
 	return err
 }
 
+// A no-op is safe only for the current managed file. Check its metadata before
+// opening (do not open arbitrary special files), on the opened descriptor, and
+// again at the path after the bounded comparison. Uncertain matches must take
+// the normal atomic replacement path.
+func guestResolverMatches(path, want string, uid, gid uint32) bool {
+	var before, stat unix.Stat_t
+	if unix.Lstat(path, &before) != nil || before.Mode != unix.S_IFREG|0o644 ||
+		before.Uid != uid || before.Gid != gid || before.Nlink != 1 || before.Size != int64(len(want)) {
+		return false
+	}
+	matches := func() bool {
+		return stat.Dev == before.Dev && stat.Ino == before.Ino && stat.Mode == before.Mode &&
+			stat.Uid == before.Uid && stat.Gid == before.Gid && stat.Nlink == before.Nlink &&
+			stat.Size == before.Size && stat.Mtim == before.Mtim && stat.Ctim == before.Ctim
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if unix.Fstat(int(f.Fd()), &stat) != nil || !matches() {
+		return false
+	}
+	var data [maxGuestResolverBytes + 1]byte
+	n, err := f.Read(data[:len(want)+1])
+	return err == nil && n == len(want) && bytes.Equal(data[:n], []byte(want)) &&
+		unix.Lstat(path, &stat) == nil && matches()
+}
+
 func staleGuestResolver(path, stale string) (bool, error) {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -124,7 +160,7 @@ func staleGuestResolver(path, stale string) (bool, error) {
 	if err != nil || !exists {
 		return false, err
 	}
-	prefix := []byte("nameserver " + stale)
+	prefix := []byte(guestResolverPrefix + stale)
 	for len(data) > 0 {
 		line, rest, _ := bytes.Cut(data, []byte("\n"))
 		if suffix, ok := bytes.CutPrefix(line, prefix); ok && (len(suffix) == 0 || suffix[0] == ' ') {
@@ -133,6 +169,42 @@ func staleGuestResolver(path, stale string) (bool, error) {
 		data = rest
 	}
 	return false, nil
+}
+
+func applyGuestResolver(etc string, cfg *guestNetworkConfig, uid, gid uint32) error {
+	if cfg.ResolvMode == "keep" {
+		return nil
+	}
+	const name = "resolv.conf"
+	path := filepath.Join(etc, name)
+	if cfg.ResolvMode == "replace-if-stale-slot-dns" {
+		stale, err := staleGuestResolver(path, cfg.StaleSlotDNS)
+		if err != nil || !stale {
+			return err
+		}
+	}
+
+	const fallback = guestResolverOptions + guestResolverPrefix + "127.0.0.1\n"
+	content := fallback
+	if len(cfg.Resolvers) != 0 {
+		size := len(guestResolverOptions)
+		for _, resolver := range cfg.Resolvers {
+			size += len(guestResolverPrefix) + len(resolver) + 1
+		}
+		var buf strings.Builder
+		buf.Grow(size)
+		buf.WriteString(guestResolverOptions)
+		for _, resolver := range cfg.Resolvers {
+			buf.WriteString(guestResolverPrefix)
+			buf.WriteString(resolver)
+			buf.WriteByte('\n')
+		}
+		content = buf.String()
+	}
+	if guestResolverMatches(path, content, uid, gid) {
+		return nil
+	}
+	return writeNetworkFile(etc, name, ".cellglen-resolv.", content, 0o644)
 }
 
 func writeNetworkSysctl(path, value string) error {
@@ -145,6 +217,22 @@ func writeNetworkSysctl(path, value string) error {
 		err = closeErr
 	}
 	return err
+}
+
+func disableGuestIPv6(path string) error {
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err == nil {
+		var value [3]byte
+		n, readErr := io.ReadFull(f, value[:])
+		_ = f.Close()
+		if readErr == io.ErrUnexpectedEOF && value[0] == '1' && (n == 1 || n == 2 && value[1] == '\n') {
+			return nil
+		}
+	}
+	return writeNetworkSysctl(path, "1\n")
 }
 
 const guestIPPath = "/usr/sbin:/usr/bin:/sbin:/bin"
@@ -217,40 +305,13 @@ func (s *Server) applyGuestNetwork(ctx context.Context, cfg *guestNetworkConfig)
 		}
 	}
 
-	replace := cfg.ResolvMode == "replace"
-	if cfg.ResolvMode == "replace-if-stale-slot-dns" {
-		var err error
-		replace, err = staleGuestResolver(filepath.Join(etc, "resolv.conf"), cfg.StaleSlotDNS)
-		if err != nil {
-			return err
-		}
-	}
-	if replace {
-		var content strings.Builder
-		content.WriteString("options timeout:1 attempts:1 ndots:1\n")
-		if len(cfg.Resolvers) == 0 {
-			content.WriteString("nameserver 127.0.0.1\n")
-		}
-		for _, resolver := range cfg.Resolvers {
-			content.WriteString("nameserver ")
-			content.WriteString(resolver)
-			content.WriteByte('\n')
-		}
-		if err := writeNetworkFile(etc, "resolv.conf", ".cellglen-resolv.", content.String(), 0o644); err != nil {
-			return err
-		}
+	if err := applyGuestResolver(etc, cfg, uid, gid); err != nil {
+		return err
 	}
 
 	eth0 := filepath.Join(root, "proc/sys/net/ipv6/conf/eth0")
-	disable := filepath.Join(eth0, "disable_ipv6")
 	if cfg.IPv6 == nil {
-		if _, err := os.Stat(disable); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		return writeNetworkSysctl(disable, "1\n")
+		return disableGuestIPv6(filepath.Join(eth0, "disable_ipv6"))
 	}
 	info, err := os.Stat(eth0)
 	if err != nil {

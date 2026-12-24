@@ -386,6 +386,73 @@ func TestWriteAppManifest(t *testing.T) {
 	}
 }
 
+func TestBuildHealthVerifiesBootstrapCapabilities(t *testing.T) {
+	const (
+		network = "X-Envd-Guest-Network"
+		env     = "X-Envd-Process-Env-Mode"
+		init    = "X-Envd-Init-Ready"
+		version = "X-Envd-Version"
+	)
+	verified := BootstrapCapabilities{
+		GuestNetwork: "native-v1", ProcessEnvMode: "explicit-v1",
+		InitReady: "init-ready-v1", EnvdVersion: "0.10.7+cellglen.fixture",
+	}
+	for _, tc := range []struct {
+		name, header string
+		values       []string
+		want         BootstrapCapabilities
+	}{
+		{name: "complete", want: verified},
+		{name: "legacy", header: init},
+		{name: "missing network", header: network},
+		{name: "missing explicit mode", header: env},
+		{name: "missing version", header: version},
+		{name: "unsupported network", header: network, values: []string{"native-v2"}},
+		{name: "unsupported env mode", header: env, values: []string{"inherit-v1"}},
+		{name: "init acknowledgement is not health readiness", header: init, values: []string{"ready-v1"}},
+		{name: "invalid version", header: version, values: []string{"not a version"}},
+		{name: "duplicate native", header: network, values: []string{"native-v1", "native-v1"}},
+		{name: "duplicate process env", header: env, values: []string{"explicit-v1", "explicit-v1"}},
+		{name: "duplicate init readiness", header: init, values: []string{"init-ready-v1", "init-ready-v1"}},
+		{name: "duplicate version", header: version, values: []string{verified.EnvdVersion, verified.EnvdVersion}},
+		{name: "joined readiness", header: init, values: []string{"init-ready-v1, init-ready-v1"}},
+		{name: "joined version", header: version, values: []string{"0.10.0, 0.10.7"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{
+				network: {verified.GuestNetwork}, env: {verified.ProcessEnvMode},
+				init: {verified.InitReady}, version: {verified.EnvdVersion},
+			}
+			if tc.name == "legacy" {
+				h.Del(env)
+			}
+			if tc.header != "" {
+				h[tc.header] = tc.values
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/health" {
+					t.Errorf("probe sent %s %s, want GET /health only", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				for key, values := range h {
+					for _, value := range values {
+						w.Header().Add(key, value)
+					}
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			got, err := waitBuildHealth(ctx, srv.Client(), srv.URL+"/health")
+			if err != nil || got != tc.want {
+				t.Fatalf("observed capabilities = %+v, err = %v, want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestBuildHealthCancelsInFlightRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -403,7 +470,10 @@ func TestBuildHealthCancelsInFlightRequest(t *testing.T) {
 	defer srv.Close()
 	defer close(release)
 	done := make(chan error, 1)
-	go func() { done <- waitBuildHealth(ctx, srv.Client(), srv.URL) }()
+	go func() {
+		_, err := waitBuildHealth(ctx, srv.Client(), srv.URL)
+		done <- err
+	}()
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):

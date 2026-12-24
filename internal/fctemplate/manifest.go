@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/startup"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
@@ -27,7 +28,7 @@ const Schema = "firecracker.template/2"
 const MiB = int64(1 << 20)
 
 // Manifest is the complete supported restore artifact and machine identity.
-// Missing fields (including pre-v2 manifests) are refused, never inferred.
+// Required fields (including those missing in pre-v2 manifests) are never inferred.
 type Manifest struct {
 	Schema            string `json:"schema"`
 	VCPUs             int    `json:"vcpus"`
@@ -40,18 +41,35 @@ type Manifest struct {
 	KernelSHA256      string `json:"kernelSHA256"`
 	EnvdSHA256        string `json:"envdSHA256"`
 	// Restore pins are flat SHA-256 in v2 and canonical tree roots in v3.
-	RootfsSHA256        string             `json:"rootfsSHA256"`
-	RootfsBytes         int64              `json:"rootfsBytes"`
-	BaseImageSHA256     string             `json:"baseImageSHA256,omitempty"`
-	SnapshotMemSHA256   string             `json:"snapshotMemSHA256"`
-	SnapshotMemBytes    int64              `json:"snapshotMemBytes"`
-	SnapshotStateSHA256 string             `json:"snapshotStateSHA256"`
-	SnapshotStateBytes  int64              `json:"snapshotStateBytes"`
-	LifecycleHooks      LifecycleHooksJSON `json:"lifecycleHooks,omitempty"`
-	ChunkSize           int64              `json:"chunkSize,omitempty"`
-	RootfsChunks        string             `json:"rootfsChunks,omitempty"`
-	SnapshotMemChunks   string             `json:"snapshotMemChunks,omitempty"`
-	SnapshotStateChunks string             `json:"snapshotStateChunks,omitempty"`
+	RootfsSHA256        string                `json:"rootfsSHA256"`
+	RootfsBytes         int64                 `json:"rootfsBytes"`
+	BaseImageSHA256     string                `json:"baseImageSHA256,omitempty"`
+	SnapshotMemSHA256   string                `json:"snapshotMemSHA256"`
+	SnapshotMemBytes    int64                 `json:"snapshotMemBytes"`
+	SnapshotStateSHA256 string                `json:"snapshotStateSHA256"`
+	SnapshotStateBytes  int64                 `json:"snapshotStateBytes"`
+	LifecycleHooks      LifecycleHooksJSON    `json:"lifecycleHooks,omitempty"`
+	ChunkSize           int64                 `json:"chunkSize,omitempty"`
+	RootfsChunks        string                `json:"rootfsChunks,omitempty"`
+	SnapshotMemChunks   string                `json:"snapshotMemChunks,omitempty"`
+	SnapshotStateChunks string                `json:"snapshotStateChunks,omitempty"`
+	Bootstrap           BootstrapCapabilities `json:"bootstrap,omitzero"`
+}
+
+// BootstrapCapabilities records the bootstrap support observed on the pristine
+// guest's health endpoint before it was paused for capture.
+type BootstrapCapabilities struct {
+	GuestNetwork   string `json:"guestNetwork"`
+	ProcessEnvMode string `json:"processEnvMode"`
+	InitReady      string `json:"initReady"`
+	EnvdVersion    string `json:"envdVersion"`
+}
+
+// DirectInit reports whether the recorded capabilities support going straight
+// to /init. The runtime must still acknowledge initialization itself.
+func (b BootstrapCapabilities) DirectInit() bool {
+	return b.GuestNetwork == "native-v1" && b.ProcessEnvMode == "explicit-v1" &&
+		b.InitReady == "init-ready-v1" && core.ValidEnvdVersion(b.EnvdVersion)
 }
 
 // LifecycleHooksJSON preserves the optional guest policy as part of the pinned

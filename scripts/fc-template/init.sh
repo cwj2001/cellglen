@@ -20,6 +20,10 @@ mount -t devpts devpts /dev/pts
 mount -t cgroup2 none /sys/fs/cgroup
 ip link set lo up
 if [ -e /sys/class/net/eth0 ]; then
+    # Capture the IPv4-only baseline without bringing up link-local IPv6.
+    if [ -e /proc/sys/net/ipv6/conf/eth0/disable_ipv6 ]; then
+        printf '1\n' > /proc/sys/net/ipv6/conf/eth0/disable_ipv6
+    fi
     ip addr add 172.30.0.2/30 dev eth0
     ip link set eth0 up
     ip route add default via 172.30.0.1

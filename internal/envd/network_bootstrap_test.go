@@ -157,12 +157,103 @@ func TestGuestNetworkInitIPv4(t *testing.T) {
 func TestGuestNetworkHealthAndLegacyInit(t *testing.T) {
 	g := newNetworkTestGuest(t)
 	w := g.request(http.MethodGet, "/health", "", "", "", "", http.StatusNoContent)
-	checkNetworkHeaders(t, w, map[string]string{"Cache-Control": "no-store", "Content-Type": "", "X-Envd-Version": "0.10.1", "X-Envd-Guest-Network": "native-v1"})
+	checkNetworkHeaders(t, w, map[string]string{
+		"Cache-Control": "no-store", "Content-Type": "", "X-Envd-Version": "0.10.1", "X-Envd-Guest-Network": "native-v1",
+		"X-Envd-Process-Env-Mode": "explicit-v1", "X-Envd-Init-Ready": "init-ready-v1",
+	})
 	w = g.request(http.MethodPost, "/init", `{}`, "", "", "", http.StatusNoContent)
 	for _, name := range []string{"X-Envd-Guest-Network", "X-Envd-Init-Ready"} {
 		if got := w.Header().Values(name); len(got) != 0 {
 			t.Errorf("tokenless legacy init emitted %s = %v", name, got)
 		}
+	}
+	w = g.request(http.MethodGet, "/health", "", "", "", "", http.StatusNoContent)
+	if got := w.Header().Values("X-Envd-Init-Ready"); len(got) != 0 {
+		t.Errorf("health advertised consumed tokenless init: %v", got)
+	}
+}
+
+func TestGuestNetworkInitKeepsPristineIPv4(t *testing.T) {
+	g := newNetworkTestGuest(t)
+	g.file(networkDNS, networkFallbackDNS, 0o644)
+	disable := networkEth0 + "disable_ipv6"
+	g.file(disable, "1\n", 0o644)
+	old := time.Unix(1700000000, 0)
+	requireNetworkOK(t, os.Chtimes(g.path(disable), old, old))
+	before, err := os.Lstat(g.path(networkDNS))
+	requireNetworkOK(t, err)
+
+	g.init(`{"resolvMode":"replace"}`, http.StatusNoContent)
+	after, err := os.Lstat(g.path(networkDNS))
+	requireNetworkOK(t, err)
+	if !os.SameFile(before, after) {
+		t.Fatal("replaced the already-correct resolver inode")
+	}
+	g.checkFile(networkDNS, networkFallbackDNS, 0o644)
+	sysctl, err := os.Stat(g.path(disable))
+	requireNetworkOK(t, err)
+	if !sysctl.ModTime().Equal(old) {
+		t.Fatal("rewrote already-disabled IPv6 sysctl")
+	}
+	g.checkFile(disable, "1\n", 0o644)
+
+	// Recheck both files on each call; nothing observed at init excuses later drift.
+	g.file(networkDNS, strings.Replace(networkFallbackDNS, "127.0.0.1", "127.0.0.2", 1), 0o644)
+	g.file(disable, "0\n", 0o644)
+	g.bootstrap(`{"resolvMode":"replace"}`, http.StatusNoContent)
+	after, err = os.Lstat(g.path(networkDNS))
+	requireNetworkOK(t, err)
+	if os.SameFile(before, after) {
+		t.Fatal("did not atomically replace the modified resolver")
+	}
+	g.checkFile(networkDNS, networkFallbackDNS, 0o644)
+	g.checkFile(disable, "1\n", 0o644)
+}
+
+func TestGuestNetworkInitReplacesUnsafeOrDifferentResolver(t *testing.T) {
+	for _, name := range []string{"symlink", "hardlink", "FIFO", "wrong permissions", "special bits", "oversized", "slot DNS", "custom DNS"} {
+		t.Run(name, func(t *testing.T) {
+			g := newNetworkTestGuest(t)
+			payload := `{"resolvMode":"replace"}`
+			want := networkFallbackDNS
+			switch name {
+			case "symlink", "hardlink":
+				g.file("etc/other", networkFallbackDNS, 0o644)
+				if name == "symlink" {
+					requireNetworkOK(t, os.Symlink("other", g.path(networkDNS)))
+				} else {
+					requireNetworkOK(t, os.Link(g.path("etc/other"), g.path(networkDNS)))
+				}
+			case "FIFO":
+				requireNetworkOK(t, unix.Mkfifo(g.path(networkDNS), 0o644))
+			case "wrong permissions":
+				g.file(networkDNS, networkFallbackDNS, 0o664)
+			case "special bits":
+				g.file(networkDNS, networkFallbackDNS, os.ModeSetuid|0o644)
+			case "oversized":
+				g.file(networkDNS, networkFallbackDNS+strings.Repeat("x", 2048), 0o644)
+			case "slot DNS":
+				g.file(networkDNS, networkFallbackDNS, 0o644)
+				payload = `{"resolvMode":"replace","resolvers":["172.30.0.1"]}`
+				want = "options timeout:1 attempts:1 ndots:1\nnameserver 172.30.0.1\n"
+			case "custom DNS":
+				g.file(networkDNS, networkFallbackDNS, 0o644)
+				payload = `{"resolvMode":"replace","resolvers":["192.0.2.53","2001:db8::53"]}`
+				want = "options timeout:1 attempts:1 ndots:1\nnameserver 192.0.2.53\nnameserver 2001:db8::53\n"
+			}
+			before, err := os.Lstat(g.path(networkDNS))
+			requireNetworkOK(t, err)
+			g.init(payload, http.StatusNoContent)
+			after, err := os.Lstat(g.path(networkDNS))
+			requireNetworkOK(t, err)
+			if os.SameFile(before, after) {
+				t.Fatal("unsafe or different resolver was not atomically replaced")
+			}
+			g.checkFile(networkDNS, want, 0o644)
+			if name == "symlink" || name == "hardlink" {
+				g.checkFile("etc/other", networkFallbackDNS, 0o644)
+			}
+		})
 	}
 }
 
@@ -443,7 +534,7 @@ func TestGuestNetworkBootstrapAuthAndJSON(t *testing.T) {
 }
 
 func TestGuestNetworkBootstrapRespectsUserManagedDNS(t *testing.T) {
-	const staleMode = `{"resolvMode":"replace-if-stale-slot-dns","staleSlotDns":"172.30.0.1"}`
+	const staleMode = `{"resolvMode":"replace-if-stale-slot-dns","staleSlotDns":"172.30.0.1","restored":true}`
 	for _, test := range []struct {
 		name, config, original string
 		replace                bool
@@ -458,7 +549,14 @@ func TestGuestNetworkBootstrapRespectsUserManagedDNS(t *testing.T) {
 			g := newNetworkTestGuest(t)
 			g.init("", http.StatusNoContent)
 			g.file(networkDNS, test.original, 0o600)
+			before, err := os.Lstat(g.path(networkDNS))
+			requireNetworkOK(t, err)
 			g.bootstrap(test.config, http.StatusNoContent)
+			after, err := os.Lstat(g.path(networkDNS))
+			requireNetworkOK(t, err)
+			if os.SameFile(before, after) == test.replace {
+				t.Fatalf("resolver replaced = %t, want %t", !os.SameFile(before, after), test.replace)
+			}
 			if test.replace {
 				g.checkFile(networkDNS, networkFallbackDNS, 0o644)
 			} else {
@@ -469,6 +567,21 @@ func TestGuestNetworkBootstrapRespectsUserManagedDNS(t *testing.T) {
 			}
 		})
 	}
+	t.Run("already correct slot DNS", func(t *testing.T) {
+		g := newNetworkTestGuest(t)
+		g.init("", http.StatusNoContent)
+		const content = "options timeout:1 attempts:1 ndots:1\nnameserver 172.30.0.1\n"
+		g.file(networkDNS, content, 0o644)
+		before, err := os.Lstat(g.path(networkDNS))
+		requireNetworkOK(t, err)
+		g.bootstrap(`{"resolvMode":"replace-if-stale-slot-dns","staleSlotDns":"172.30.0.1","resolvers":["172.30.0.1"],"restored":true}`, http.StatusNoContent)
+		after, err := os.Lstat(g.path(networkDNS))
+		requireNetworkOK(t, err)
+		if !os.SameFile(before, after) {
+			t.Fatal("restore replaced already-correct slot DNS")
+		}
+		g.checkFile(networkDNS, content, 0o644)
+	})
 	t.Run("bounded read", func(t *testing.T) {
 		g := newNetworkTestGuest(t)
 		g.init("", http.StatusNoContent)

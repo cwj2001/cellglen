@@ -334,6 +334,62 @@ func TestValidateArtifactsParallelAndOrdered(t *testing.T) {
 	}
 }
 
+func TestManifestBootstrapIdentityCompatibility(t *testing.T) {
+	const pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const legacy = `{"schema":"firecracker.template/2","vcpus":1,"memMiB":128,"diskSizeMB":1,"drivePath":"/rootfs.ext4",` +
+		`"firecrackerSHA256":"` + pin + `","kernelSHA256":"` + pin + `","envdSHA256":"` + pin + `",` +
+		`"rootfsSHA256":"` + pin + `","rootfsBytes":1048576,"snapshotMemSHA256":"` + pin + `","snapshotMemBytes":128,` +
+		`"snapshotStateSHA256":"` + pin + `","snapshotStateBytes":1}`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "template.json")
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Read(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Bootstrap != (BootstrapCapabilities{}) || m.Bootstrap.DirectInit() {
+		t.Fatalf("legacy manifest enabled direct init: %+v", m.Bootstrap)
+	}
+	sum := sha256.Sum256([]byte(legacy))
+	id, err := m.Identity()
+	if err != nil || id != hex.EncodeToString(sum[:]) {
+		t.Fatalf("legacy identity changed: %q, %v", id, err)
+	}
+	m.Bootstrap = BootstrapCapabilities{
+		GuestNetwork: "native-v1", ProcessEnvMode: "explicit-v1", InitReady: "init-ready-v1", EnvdVersion: "0.10.0+cellglen.native1",
+	}
+	if !m.Bootstrap.DirectInit() {
+		t.Fatalf("verified bootstrap not supported: %+v", m.Bootstrap)
+	}
+	newID, err := m.Identity()
+	if err != nil || newID == id {
+		t.Fatalf("observed bootstrap isn't bound into identity: %q, %v", newID, err)
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Read(dir)
+	if err != nil || decoded != m || !decoded.Bootstrap.DirectInit() {
+		t.Fatalf("new manifest roundtrip: %+v, %v", decoded, err)
+	}
+	for _, b := range []BootstrapCapabilities{
+		{GuestNetwork: "native-v1"},
+		{GuestNetwork: "native-v2", ProcessEnvMode: "explicit-v1", InitReady: "init-ready-v1", EnvdVersion: m.Bootstrap.EnvdVersion},
+		{GuestNetwork: "native-v1", ProcessEnvMode: "explicit-v1", InitReady: "ready-v1", EnvdVersion: m.Bootstrap.EnvdVersion},
+		{GuestNetwork: "native-v1", ProcessEnvMode: "explicit-v1", InitReady: "init-ready-v1", EnvdVersion: "0.10.0, 0.10.0"},
+	} {
+		if b.DirectInit() {
+			t.Errorf("incomplete or unsupported bootstrap enabled direct init: %+v", b)
+		}
+	}
+}
+
 func TestManifestCanonicalIdentityAndStrictGeometry(t *testing.T) {
 	pin := strings.Repeat("a", 64)
 	m := Manifest{Schema: Schema, VCPUs: 1, MemMiB: 512, DiskSizeMB: 1024, DrivePath: firecracker.JailDisk, FirecrackerSHA256: pin, KernelSHA256: pin, EnvdSHA256: pin, RootfsSHA256: pin, RootfsBytes: 1024 * MiB, SnapshotMemSHA256: pin, SnapshotMemBytes: 512 * MiB, SnapshotStateSHA256: pin, SnapshotStateBytes: 4096}

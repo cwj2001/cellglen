@@ -616,8 +616,15 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 		return e
 	}
 	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: time.Second}
-	if e = waitBuildHealth(ctx, client, healthURL); e != nil {
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	bootstrap, e := waitBuildHealth(ctx, client, healthURL)
+	if e != nil {
 		return e
 	}
 	serial, e := os.ReadFile(filepath.Join(jail.StateDir, "vms", id, "serial.log"))
@@ -633,7 +640,7 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 	if e = d.CreateSnapshot(ctx, id, capture); e != nil {
 		return e
 	}
-	meta := Manifest{Schema: o.ManifestSchema(), VCPUs: o.VCPUs, MemMiB: o.Memory, DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk, VolumeSlots: o.VolumeSlots, Vsock: o.Vsock}
+	meta := Manifest{Schema: o.ManifestSchema(), VCPUs: o.VCPUs, MemMiB: o.Memory, DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk, VolumeSlots: o.VolumeSlots, Vsock: o.Vsock, Bootstrap: bootstrap}
 	assets := []struct {
 		path   string
 		digest *string
@@ -797,12 +804,12 @@ func (m *MeasuredTemplate) publish(ctx context.Context, o BuildOptions) error {
 	return nil
 }
 
-func waitBuildHealth(ctx context.Context, client *http.Client, url string) error {
+func waitBuildHealth(ctx context.Context, client *http.Client, url string) (BootstrapCapabilities, error) {
 	healthCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(healthCtx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return BootstrapCapabilities{}, err
 	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
@@ -810,16 +817,35 @@ func waitBuildHealth(ctx context.Context, client *http.Client, url string) error
 		if response, err := client.Do(request); err == nil {
 			response.Body.Close()
 			if response.StatusCode == http.StatusNoContent {
-				return nil
+				return verifiedBuildBootstrap(response.Header), nil
 			}
 		}
 		select {
 		case <-healthCtx.Done():
 			if err := ctx.Err(); err != nil {
-				return err
+				return BootstrapCapabilities{}, err
 			}
-			return errors.New("envd health timeout; inspect VM serial.log")
+			return BootstrapCapabilities{}, errors.New("envd health timeout; inspect VM serial.log")
 		case <-ticker.C:
 		}
 	}
+}
+
+func verifiedBuildBootstrap(h http.Header) BootstrapCapabilities {
+	single := func(name string) string {
+		if values := h.Values(name); len(values) == 1 {
+			return values[0]
+		}
+		return ""
+	}
+	b := BootstrapCapabilities{
+		GuestNetwork:   single("X-Envd-Guest-Network"),
+		ProcessEnvMode: single("X-Envd-Process-Env-Mode"),
+		InitReady:      single("X-Envd-Init-Ready"),
+		EnvdVersion:    single("X-Envd-Version"),
+	}
+	if !b.DirectInit() {
+		return BootstrapCapabilities{}
+	}
+	return b
 }
