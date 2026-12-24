@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -271,6 +272,36 @@ func TestBalloonReclaimConfigure(t *testing.T) {
 	}
 	if _, err := l.ConfigureSandboxDefault(ctx, "modern", 1024); err != nil || l.Metrics().CurrentReclaimedBytes != 0 {
 		t.Fatalf("reconfiguration retained old target: %+v, %v", l.Metrics(), err)
+	}
+}
+
+func TestBalloonReclaimConfigDurationJSON(t *testing.T) {
+	cfg, err := decodeNodeConfig(strings.NewReader(`{"balloonReclaim":{
+		"idleDwellTime":"1m","cooldown":"5s","perVMTimeout":"150ms",
+		"sweepIntervalSeconds":8,"statsPollingIntervalS":3,"enableFreePageReporting":true
+	}}`))
+	want := &BalloonReclaimConfig{
+		IdleDwellTime: time.Minute, Cooldown: 5 * time.Second, PerVMTimeout: 150 * time.Millisecond,
+		SweepIntervalSeconds: 8, StatsPollingIntervalS: 3, EnableFreePageReporting: true,
+	}
+	if err != nil || !reflect.DeepEqual(cfg.BalloonReclaim, want) {
+		t.Fatalf("balloon reclaim config: %+v, %v; want %+v", cfg.BalloonReclaim, err, want)
+	}
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip, err := decodeNodeConfig(strings.NewReader(string(encoded)))
+	if err != nil || !reflect.DeepEqual(roundTrip.BalloonReclaim, want) {
+		t.Fatalf("legacy integer-nanosecond round trip: %+v, %v", roundTrip.BalloonReclaim, err)
+	}
+	for _, fields := range []string{
+		`"cooldown":"fast"`, `"cooldown":123.5`, `"cooldown":"7s","cooldown":5`, `"cooldown":null`,
+		`"cooldown":"2562048h"`, `"cooldown":9223372036854775808`, `"unknown":"1s"`,
+	} {
+		if _, err := decodeNodeConfig(strings.NewReader(`{"balloonReclaim":{` + fields + `}}`)); err == nil {
+			t.Errorf("accepted invalid balloon reclaim configuration: %s", fields)
+		}
 	}
 }
 

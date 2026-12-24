@@ -48,7 +48,9 @@ func TestWorkerMemBackendSelection(t *testing.T) {
 	t.Setenv(firecracker.MemBackendEnv, "uffd")
 	check(file, firecracker.MemBackendUffd)
 	t.Setenv(firecracker.MemBackendEnv, "")
-	check(uffd, firecracker.MemBackendFile)
+	check(uffd, firecracker.MemBackendUffd)
+	t.Setenv(firecracker.MemBackendEnv, " \t\n")
+	check(uffd, firecracker.MemBackendUffd)
 	t.Setenv(firecracker.MemBackendEnv, "bad")
 	check(file, "")
 	for _, invalid := range []string{"UFFD", " uffd", "other"} {

@@ -219,14 +219,24 @@ func TestDeadlineSupportIsRequiredBeforeAcceptance(t *testing.T) {
 	}
 }
 
-func TestAllowanceRequiresExplicitPositiveRepresentableSeconds(t *testing.T) {
-	for _, seconds := range []int{-1, 0, int(^uint(0) >> 1)} {
-		if _, err := Allowance(seconds); err == nil {
-			t.Fatalf("invalid allowance %d accepted", seconds)
-		}
+func TestAllowanceDefaultsAndBoundsSeconds(t *testing.T) {
+	if got, err := Allowance(0); err != nil || got != 10*time.Second {
+		t.Fatalf("default allowance: %s, %v", got, err)
 	}
-	if got, err := Allowance(1); err != nil || got != time.Second {
-		t.Fatal(got, err)
+	const largestDuration = time.Duration(1<<63 - 1)
+	maxSeconds := int64(largestDuration / time.Second)
+	maxInt := int64(^uint(0) >> 1)
+	largest := int(min(maxSeconds, maxInt))
+	if got, err := Allowance(largest); err != nil || got != time.Duration(largest)*time.Second {
+		t.Fatalf("largest representable allowance: %s, %v", got, err)
+	}
+	if _, err := Allowance(-1); err == nil {
+		t.Fatal("negative allowance accepted")
+	}
+	if maxSeconds < maxInt {
+		if _, err := Allowance(int(maxSeconds + 1)); err == nil {
+			t.Fatal("overflowing allowance accepted")
+		}
 	}
 }
 

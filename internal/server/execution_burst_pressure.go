@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/configjson"
 )
 
 const burstFullScaleBps = 10000
@@ -24,7 +26,7 @@ type BurstPressureConfig struct {
 // UnmarshalJSON accepts duration strings as well as legacy nanosecond integers.
 func (c *BurstPressureConfig) UnmarshalJSON(data []byte) error {
 	next := *c
-	if err := decodeConfigJSONFields(data, map[string]any{
+	if err := configjson.DecodeFields(data, map[string]any{
 		"softInFlight":   &next.SoftInFlight,
 		"hardInFlight":   &next.HardInFlight,
 		"maxPenaltyBps":  &next.MaxPenaltyBps,

@@ -33,18 +33,18 @@ func TestCoordinatedExamplesRequireExplicitExampleMode(t *testing.T) {
 	}
 }
 
-func TestManagementAllowanceExamplePolicy(t *testing.T) {
+func TestManagementAllowanceDeploymentAndExamplePolicy(t *testing.T) {
 	for _, mode := range []string{"deployment", "example"} {
 		t.Run(mode, func(t *testing.T) {
-			for _, role := range []string{"controller", "node"} {
+			for _, role := range []string{"controller", "node", "gateway"} {
 				t.Run(role, func(t *testing.T) {
 					for _, policy := range []struct {
 						name  string
 						value string
 						valid bool
 					}{
-						{"missing", "", false},
-						{"zero", "0", false},
+						{"missing", "", true},
+						{"zero", "0", true},
 						{"negative", "-1", false},
 						{"duration overflow", "9223372037", false},
 						{"explicit test allowance", "2", true},
@@ -53,8 +53,11 @@ func TestManagementAllowanceExamplePolicy(t *testing.T) {
 						t.Run(policy.name, func(t *testing.T) {
 							opts := fixtureOptions(t, fixture(t))
 							path := opts.Controller
-							if role == "node" {
+							switch role {
+							case "node":
 								path = opts.Nodes[0]
+							case "gateway":
+								path = opts.Gateway
 							}
 							data, err := os.ReadFile(path)
 							if err != nil {
@@ -78,7 +81,7 @@ func TestManagementAllowanceExamplePolicy(t *testing.T) {
 							}
 							opts.AllowExamplePlaceholders = mode == "example"
 							result := deploymentcheck.Check(opts)
-							wantOK := policy.valid || (mode == "example" && policy.value == "0")
+							wantOK := policy.valid
 							if result.OK != wantOK || result.Mode != mode {
 								t.Fatalf("wrong policy outcome: %+v", result)
 							}

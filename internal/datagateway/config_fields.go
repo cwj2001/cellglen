@@ -14,6 +14,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/store"
 )
 
@@ -51,6 +52,10 @@ func (cfg *Config) metricsDigest() (*[sha256.Size]byte, error) {
 }
 
 func normalizeGatewayConfig(cfg *Config) (nodeDirectory, error) {
+	var err error
+	if cfg.ManagementBodyTimeoutSeconds, err = managementjson.NormalizeAllowanceSeconds(cfg.ManagementBodyTimeoutSeconds); err != nil {
+		return nil, err
+	}
 	if !identifier.MatchString(cfg.ClusterID) || !identifier.MatchString(cfg.GatewayIdentity) {
 		return nil, errors.New("gateway requires clusterId and gatewayIdentity")
 	}
@@ -66,7 +71,6 @@ func normalizeGatewayConfig(cfg *Config) (nodeDirectory, error) {
 	if cfg.MaxConcurrentTCPTunnels < 0 {
 		return nil, errors.New("maxConcurrentTCPTunnels must not be negative")
 	}
-	var err error
 	cfg.SandboxDomain, err = guestproxy.NormalizeSandboxDomain(cfg.SandboxDomain)
 	if err != nil {
 		return nil, err

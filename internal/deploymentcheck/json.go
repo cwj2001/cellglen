@@ -19,7 +19,7 @@ var errInvalidConfig = errors.New("invalid configuration input")
 
 // loadConfig reads only the explicitly supplied regular file. Configured paths
 // are data: neither decoding nor structural validation follows them.
-func loadConfig(path string, maxBytes int64, target any, managementAllowancePresent *bool) error {
+func loadConfig(path string, maxBytes int64, target any) error {
 	value := reflect.ValueOf(target)
 	if !value.IsValid() || value.Kind() != reflect.Pointer || value.IsNil() || maxBytes <= 0 || maxBytes == 1<<63-1 {
 		return errInvalidConfig
@@ -58,9 +58,6 @@ func loadConfig(path string, maxBytes int64, target any, managementAllowancePres
 	if decoder.Decode(target) != nil {
 		return errInvalidConfig
 	}
-	if managementAllowancePresent != nil {
-		*managementAllowancePresent = shape.managementAllowancePresent
-	}
 	return nil
 }
 
@@ -70,8 +67,7 @@ var (
 )
 
 type configJSONShape struct {
-	fields                     map[reflect.Type]map[string]reflect.Type
-	managementAllowancePresent bool
+	fields map[reflect.Type]map[string]reflect.Type
 }
 
 func nullableConfigType(t reflect.Type) bool {
@@ -148,9 +144,6 @@ func (shape *configJSONShape) checkValue(decoder *json.Decoder, declared reflect
 				return errInvalidConfig
 			}
 			seen[key] = true
-			if depth == 1 && key == "managementBodyTimeoutSeconds" {
-				shape.managementAllowancePresent = true
-			}
 			var child reflect.Type
 			if wire != nil {
 				if wire.Kind() == reflect.Struct {

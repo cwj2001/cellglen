@@ -89,19 +89,17 @@ func Check(options Options) Result {
 		return r
 	}
 	var controller server.Config
-	var controllerAllowancePresent bool
 	nodes := make([]nodeagent.Config, len(options.Nodes))
-	var nodeAllowancePresent [maxNodes]bool
 	var gateway datagateway.Config
-	if loadConfig(options.Controller, 1<<20, &controller, &controllerAllowancePresent) != nil {
+	if loadConfig(options.Controller, 1<<20, &controller) != nil {
 		r.reject("controller", 0, "invalid_input")
 	}
 	for i, path := range options.Nodes {
-		if loadConfig(path, 2<<20, &nodes[i], &nodeAllowancePresent[i]) != nil {
+		if loadConfig(path, 2<<20, &nodes[i]) != nil {
 			r.reject("node", i, "invalid_input")
 		}
 	}
-	if options.Gateway != "" && loadConfig(options.Gateway, 2<<20, &gateway, nil) != nil {
+	if options.Gateway != "" && loadConfig(options.Gateway, 2<<20, &gateway) != nil {
 		r.reject("gateway", 0, "invalid_input")
 	}
 	if len(r.Problems) != 0 {
@@ -124,17 +122,8 @@ func Check(options Options) Result {
 		}
 	} else {
 		// Substitute only exact instructional values in these transient copies.
-		// An omitted allowance is not an example value or a deployment default.
 		if controller.APIKeySHA256 == "REPLACE_WITH_SHA256_HEX_OF_EXACT_ISSUED_RAW_KEY_BYTES" {
 			controller.APIKeySHA256 = strings.Repeat("0", 64)
-		}
-		if controllerAllowancePresent && controller.ManagementBodyTimeoutSeconds == 0 {
-			controller.ManagementBodyTimeoutSeconds = 2
-		}
-		for i := range nodes {
-			if nodeAllowancePresent[i] && nodes[i].ManagementBodyTimeoutSeconds == 0 {
-				nodes[i].ManagementBodyTimeoutSeconds = 2
-			}
 		}
 		for i := range gateway.Nodes {
 			if gateway.Nodes[i].Incarnation == "REPLACE_WITH_REGISTERED_NODE_INCARNATION" {
@@ -253,8 +242,7 @@ func checkLocal(options Options, r Result) Result {
 		return r
 	}
 	var controller server.Config
-	var controllerAllowancePresent bool
-	if loadConfig(options.Controller, 1<<20, &controller, &controllerAllowancePresent) != nil {
+	if loadConfig(options.Controller, 1<<20, &controller) != nil {
 		r.reject("controller", 0, "invalid_input")
 		r.NotChecked = append(r.NotChecked, "field_rules", "local_single_host_profile")
 		return r
@@ -269,9 +257,6 @@ func checkLocal(options Options, r Result) Result {
 	} else {
 		if controller.APIKeySHA256 == "REPLACE_WITH_SHA256_HEX_OF_EXACT_ISSUED_RAW_KEY_BYTES" {
 			controller.APIKeySHA256 = strings.Repeat("0", 64)
-		}
-		if controllerAllowancePresent && controller.ManagementBodyTimeoutSeconds == 0 {
-			controller.ManagementBodyTimeoutSeconds = 2
 		}
 	}
 	r.Checked = append(r.Checked, "placeholder_policy")

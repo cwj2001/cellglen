@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/configjson"
 )
 
 type failoverError string
@@ -293,6 +296,32 @@ type NodeFailoverConfig struct {
 	Leases             FailoverLeaseStore       `json:"-"`
 	Selector           RelocationTargetSelector `json:"-"`
 	Relocator          CheckpointRelocator      `json:"-"`
+}
+
+// UnmarshalJSON accepts duration strings as well as legacy nanosecond integers.
+func (cfg *NodeFailoverConfig) UnmarshalJSON(data []byte) error {
+	next := *cfg
+	var fences map[string]string
+	if err := configjson.DecodeFields(data, map[string]any{
+		"controllerId":             &next.ControllerID,
+		"deadNodeGracePeriod":      &next.DeadNodeGracePeriod,
+		"leaseTTL":                 &next.LeaseTTL,
+		"maxConcurrentRelocations": &next.MaxConcurrentRelocations,
+		"pollInterval":             &next.PollInterval,
+		"retryBaseBackoff":         &next.RetryBaseBackoff,
+		"retryMaxBackoff":          &next.RetryMaxBackoff,
+		"leaseReleaseTimeout":      &next.LeaseReleaseTimeout,
+		"fencedIncarnations":       &fences,
+	}); err != nil {
+		return err
+	}
+	if next.FencedIncarnations == nil {
+		next.FencedIncarnations = fences
+	} else {
+		maps.Copy(next.FencedIncarnations, fences)
+	}
+	*cfg = next
+	return nil
 }
 
 type relocationBackoff struct {

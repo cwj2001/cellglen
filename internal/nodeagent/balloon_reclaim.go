@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/configjson"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -37,6 +38,29 @@ type BalloonReclaimConfig struct {
 	MaxConcurrency          int              `json:"maxConcurrency,omitempty"`
 	PerVMTimeout            time.Duration    `json:"perVMTimeout,omitempty"`
 	Now                     func() time.Time `json:"-"`
+}
+
+// UnmarshalJSON accepts duration strings as well as legacy nanosecond integers.
+func (c *BalloonReclaimConfig) UnmarshalJSON(data []byte) error {
+	next := *c
+	if err := configjson.DecodeFields(data, map[string]any{
+		"minGuestHeadroomMiB":     &next.MinGuestHeadroomMiB,
+		"maxReclaimRatio":         &next.MaxReclaimRatio,
+		"minStepMiB":              &next.MinStepMiB,
+		"idleDwellTime":           &next.IdleDwellTime,
+		"cooldown":                &next.Cooldown,
+		"pressureHighWatermark":   &next.PressureHighWatermark,
+		"pressureLowWatermark":    &next.PressureLowWatermark,
+		"statsPollingIntervalS":   &next.StatsPollingIntervalS,
+		"enableFreePageReporting": &next.EnableFreePageReporting,
+		"sweepIntervalSeconds":    &next.SweepIntervalSeconds,
+		"maxConcurrency":          &next.MaxConcurrency,
+		"perVMTimeout":            &next.PerVMTimeout,
+	}); err != nil {
+		return err
+	}
+	*c = next
+	return nil
 }
 
 type HostMemoryPressure struct {

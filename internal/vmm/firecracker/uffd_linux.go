@@ -90,10 +90,10 @@ func ResolveMemBackend(raw string, probe func() error) (MemBackend, string, erro
 	}
 }
 
-// MemBackendSetting preserves an explicit environment override (including
-// empty, which selects file). Only an explicit uffd or auto may opt into paging.
+// MemBackendSetting uses a nonblank environment override, otherwise the
+// configured mode. An explicit file override can still disable paging.
 func MemBackendSetting(configured string) string {
-	if override, set := os.LookupEnv(MemBackendEnv); set {
+	if override := os.Getenv(MemBackendEnv); strings.TrimSpace(override) != "" {
 		return override
 	}
 	return configured

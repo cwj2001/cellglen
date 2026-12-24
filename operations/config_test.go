@@ -90,11 +90,9 @@ func TestNodeExampleRequiresRealReadinessEvidenceAndSeparateArtifactStorage(t *t
 	if err = json.Unmarshal(encoded, &example); err != nil {
 		t.Fatal(err)
 	}
-	// Replace the documented invalid placeholder with this test's explicit policy.
-	example.ManagementBodyTimeoutSeconds = 2
 	cfg, err := nodeagent.Load(writePrivateJSON(t, root, "node.json", example))
-	if err != nil {
-		t.Fatal("node example does not match the real configuration schema")
+	if err != nil || cfg.ManagementBodyTimeoutSeconds != 10 {
+		t.Fatal("node example did not load with the default management input allowance")
 	}
 	storage := cfg.StorageBindings[0].Storage
 	if err = worker.ValidateStorage(storage); err == nil {

@@ -112,6 +112,29 @@ func TestUFFDResolveMemBackend(t *testing.T) {
 	}
 }
 
+func TestMemBackendSettingIgnoresBlankOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		configured string
+		env        string
+		want       MemBackend
+		probe      error
+	}{
+		{"uffd", "", MemBackendUffd, nil},
+		{"uffd", " \t\n", MemBackendUffd, nil},
+		{"", "\u00a0", MemBackendFile, unix.EPERM},
+		{"uffd", "file", MemBackendFile, unix.EPERM},
+		{"file", "uffd", MemBackendUffd, nil},
+		{"file", "auto", MemBackendUffd, nil},
+		{"file", "auto", MemBackendFile, unix.EPERM},
+	} {
+		t.Setenv(MemBackendEnv, tc.env)
+		got, _, err := ResolveMemBackend(MemBackendSetting(tc.configured), func() error { return tc.probe })
+		if err != nil || got != tc.want {
+			t.Errorf("configured %q, env %q, probe %v: got %q, %v; want %q", tc.configured, tc.env, tc.probe, got, err, tc.want)
+		}
+	}
+}
+
 const uffdTestAddr = uint64(0x40000000)
 
 func uffdFile(t *testing.T, pages int, data map[int]byte) string {

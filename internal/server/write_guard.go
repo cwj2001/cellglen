@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/configjson"
 )
 
 type WriteGuardShedReason string
@@ -61,7 +63,7 @@ type WriteGuardConfig struct {
 // UnmarshalJSON accepts duration strings as well as legacy nanosecond integers.
 func (cfg *WriteGuardConfig) UnmarshalJSON(data []byte) error {
 	next := *cfg
-	if err := decodeConfigJSONFields(data, map[string]any{
+	if err := configjson.DecodeFields(data, map[string]any{
 		"mode":                 &next.Mode,
 		"maxConcurrentWrites":  &next.MaxConcurrentWrites,
 		"writesPerSecond":      &next.WritesPerSecond,
