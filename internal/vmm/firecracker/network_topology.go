@@ -42,31 +42,57 @@ func (c JailConfig) NetworkTopology(index int, hosts []netip.Addr) (egress.Topol
 	t := egress.Topology{
 		Guest4: netip.MustParseAddr("172.30.0.2"), Gateway4: netip.MustParseAddr(GuestHostAlias),
 		HostAddresses: append(slices.Clip(hosts), host), ControlAddresses: control,
-		SlotNetworks: append([]netip.Prefix{netip.MustParsePrefix("172.30.0.0/30"), netip.MustParsePrefix("10.200.0.0/16")}, c.ControlCIDRs...),
-		Generation:   1, LogGroup: settings.Group, DenyEventsPerSecond: settings.DeniedEventsPerSecond,
+		SlotNetworks:    []netip.Prefix{netip.MustParsePrefix("172.30.0.0/30"), netip.MustParsePrefix("10.200.0.0/16")},
+		ControlNetworks: slices.Clone(c.ControlCIDRs),
+		Generation:      1, LogGroup: settings.Group, DenyEventsPerSecond: settings.DeniedEventsPerSecond,
 	}
 	if c.NetworkIPv6 != nil {
 		t.Guest6, t.Gateway6, t.UplinkHost6, t.UplinkPeer6 = c.SlotIPv6(index)
 		t.HostAddresses = append(t.HostAddresses, t.UplinkHost6)
 		t.SlotNetworks = append(t.SlotNetworks, c.NetworkIPv6.GuestPrefix, c.NetworkIPv6.UplinkPrefix)
 	}
-	// Preserve the identity of older, compacted ceilings. Correctness no
-	// longer depends on finding any covered or adjacent prefixes.
-	if len(c.Egress.Protected)+len(t.SlotNetworks)+len(t.HostAddresses)+len(control)+4 > egress.MaxRules {
-		for _, a := range control {
-			t.SlotNetworks = append(t.SlotNetworks, netip.PrefixFrom(a, a.BitLen()))
+	return t, nil
+}
+
+// ceilingProtectionInventory preserves the order and compaction of the
+// declaration's historical protection inventory for stable ceiling digests.
+// It must not merge slot reservations and control networks for enforcement.
+func (c JailConfig) ceilingProtectionInventory(t egress.Topology) ([]netip.Prefix, []netip.Addr) {
+	if len(c.Egress.Protected)+len(t.SlotNetworks)+len(t.ControlNetworks)+len(t.HostAddresses)+len(t.ControlAddresses)+4 > egress.MaxRules {
+		ps := make([]netip.Prefix, 0, len(t.SlotNetworks)+len(t.ControlNetworks)+len(t.ControlAddresses))
+		ps = append(ps, t.SlotNetworks...)
+		ps = append(ps, t.ControlNetworks...)
+		for _, a := range t.ControlAddresses {
+			ps = append(ps, netip.PrefixFrom(a, a.BitLen()))
 		}
-		compacted := compactProtection(t.SlotNetworks)
-		t.ControlAddresses, t.SlotNetworks = control[:0], compacted[:0]
+		compacted := compactProtection(ps)
+		var control []netip.Addr
+		networks := compacted[:0]
 		for _, p := range compacted {
-			if p.IsSingleIP() && len(t.ControlAddresses) < egress.MaxRules {
-				t.ControlAddresses = append(t.ControlAddresses, p.Addr())
+			if p.IsSingleIP() && len(control) < egress.MaxRules {
+				control = append(control, p.Addr())
 			} else {
-				t.SlotNetworks = append(t.SlotNetworks, p)
+				networks = append(networks, p)
 			}
 		}
+		return networks, control
 	}
-	return t, nil
+	if len(t.ControlNetworks) == 0 {
+		return t.SlotNetworks, t.ControlAddresses
+	}
+	networks := make([]netip.Prefix, 0, len(t.SlotNetworks)+len(t.ControlNetworks))
+	for _, p := range t.SlotNetworks {
+		if p.Addr().Is4() {
+			networks = append(networks, p)
+		}
+	}
+	networks = append(networks, t.ControlNetworks...)
+	for _, p := range t.SlotNetworks {
+		if p.Addr().Is6() {
+			networks = append(networks, p)
+		}
+	}
+	return networks, t.ControlAddresses
 }
 
 func compactProtection(prefixes []netip.Prefix) []netip.Prefix {
@@ -109,10 +135,11 @@ func (c JailConfig) BoundCeiling(t egress.Topology) egress.Ceiling {
 		result.Protected = append(result.Protected, p)
 		guards = append(guards, p)
 	}
-	for _, p := range t.SlotNetworks {
+	networks, control := c.ceilingProtectionInventory(t)
+	for _, p := range networks {
 		add(p)
 	}
-	for _, addresses := range [][]netip.Addr{t.HostAddresses, t.ControlAddresses} {
+	for _, addresses := range [][]netip.Addr{t.HostAddresses, control} {
 		for _, a := range addresses {
 			add(netip.PrefixFrom(a, a.BitLen()))
 		}
@@ -121,5 +148,5 @@ func (c JailConfig) BoundCeiling(t egress.Topology) egress.Ceiling {
 	if t.Gateway6.IsValid() {
 		add(netip.PrefixFrom(t.Gateway6, 128))
 	}
-	return result
+	return result.WithSlotIsolation(t)
 }

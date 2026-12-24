@@ -668,6 +668,39 @@ func validateDomainSetObject(
 	return validateDomainSetElements(spec, allowedByAddr, readSet, clock)
 }
 
+// Existing receipts bind the static projection, not generated set values.
+// Refuse to attest any live slot destination left in a set by an older helper.
+func slotIsolatedDomainSetReader(readSet egressdns.SetElementReader, isolation []netip.Prefix) egressdns.SetElementReader {
+	return func(ctx context.Context, table, name, family string) ([]egressdns.ObservedElement, error) {
+		elements, err := readSet(ctx, table, name, family)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range elements {
+			for _, p := range isolation {
+				if p.Contains(e.Address) {
+					return nil, errors.New("kernel domain element overlaps slot isolation")
+				}
+			}
+		}
+		return elements, nil
+	}
+}
+
+func (h *authority) domainSetReader(s state) (egressdns.SetElementReader, error) {
+	readSet := egressdns.ReadSetElementsNetlink
+	if s.Policy == nil || len(s.Policy.Domains) == 0 || s.DomainLeases == nil {
+		// Only generated sets use this reader. Numeric policies attest the
+		// entire ruleset; without a journal every dynamic element is refused.
+		return readSet, nil
+	}
+	top, err := h.config.NetworkTopology(s.Index, nil)
+	if err != nil {
+		return nil, err
+	}
+	return slotIsolatedDomainSetReader(readSet, top.SlotIsolation()), nil
+}
+
 func validateDomainSetElements(spec egress.DomainSetSpec, allowedByAddr map[netip.Addr]domainLeaseBound, readSet egressdns.SetElementReader, clock func() time.Time) error {
 	readAt := clock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1063,6 +1096,10 @@ func (h *authority) enforcementDigest(s state) (string, error) {
 	if native {
 		return h.enforcementDigestNetlink(s)
 	}
+	readSet, err := h.domainSetReader(s)
+	if err != nil {
+		return "", err
+	}
 	sum := sha256.New()
 	if err := inNetworkNamespace(namespace(s.Index), func() error {
 		rulesetRaw, err := observeRawRuleset()
@@ -1073,7 +1110,7 @@ func (h *authority) enforcementDigest(s state) (string, error) {
 		if err != nil {
 			return err
 		}
-		egressCanon, err := canonicalEgressTableNFT(egressRaw, s, egressdns.ReadSetElementsNetlink, time.Now)
+		egressCanon, err := canonicalEgressTableNFT(egressRaw, s, readSet, time.Now)
 		if err != nil {
 			return err
 		}

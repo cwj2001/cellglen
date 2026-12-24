@@ -171,6 +171,9 @@ func normalizeCeiling(c Ceiling, declaration bool) (Ceiling, error) {
 	if c.Protected, err = normalizePrefixes(c.Protected, limit); err != nil {
 		return Ceiling{}, err
 	}
+	if c.slotIsolation, err = normalizePrefixes(c.slotIsolation, MaxRules+2); err != nil {
+		return Ceiling{}, err
+	}
 	if len(c.DNSServers) > MaxResolvers {
 		return Ceiling{}, fmt.Errorf("too many resolvers")
 	}
@@ -182,6 +185,11 @@ func normalizeCeiling(c Ceiling, declaration bool) (Ceiling, error) {
 		}
 		if !c.IPv6.Enabled && a.Is6() {
 			return Ceiling{}, fmt.Errorf("IPv6 resolver requires IPv6")
+		}
+		for _, p := range c.slotIsolation {
+			if p.Contains(a) {
+				return Ceiling{}, fmt.Errorf("resolver overlaps slot isolation: %w", ErrIncompatible)
+			}
 		}
 		dns = append(dns, a)
 	}
@@ -223,6 +231,21 @@ func requested(r Request) ([]Rule, error) {
 
 func protected(c Ceiling) []Rule { return prefixRules(append(ProtectedPrefixes(), c.Protected...)) }
 
+func workloadExclusions(slotIsolation []netip.Prefix) []netip.Prefix {
+	return append(InvalidPrefixes(), slotIsolation...)
+}
+
+func overlapsDestinations(rules []Rule, prefixes []netip.Prefix) bool {
+	for _, p := range prefixes {
+		for _, r := range rules {
+			if p.Overlaps(r.CIDR) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func permitted(c Ceiling) ([]Rule, error) {
 	var base []Rule
 	switch c.Mode {
@@ -241,7 +264,7 @@ func permitted(c Ceiling) ([]Rule, error) {
 	if err != nil {
 		return nil, err
 	}
-	base, err = subtract(base, prefixRules(table(invalidTable)))
+	base, err = subtract(base, prefixRules(workloadExclusions(c.slotIsolation)))
 	if err != nil {
 		return nil, err
 	}
@@ -579,6 +602,9 @@ func CheckRestore(ceiling Ceiling, captured Captured) error {
 		return err
 	}
 	if len(captured.DomainProtectedAllow) > 0 {
+		if overlapsDestinations(captured.DomainProtectedAllow, c.slotIsolation) {
+			return ErrIncompatible
+		}
 		if err = subset(captured.DomainProtectedAllow, c.ProtectedAllow); err != nil {
 			return err
 		}
