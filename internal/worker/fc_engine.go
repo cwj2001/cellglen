@@ -479,6 +479,13 @@ func networkRequest(policy egress.Request, mode string, s core.Storage) (firecra
 	return request, nil
 }
 
+// ImmutableNetworkModeError is a pre-dispatch refusal for a VM born without a NIC.
+type ImmutableNetworkModeError struct{}
+
+func (*ImmutableNetworkModeError) Error() string         { return "air-gapped VM has no network device" }
+func (*ImmutableNetworkModeError) CleanupComplete() bool { return true }
+func (*ImmutableNetworkModeError) NativeStarted() bool   { return false }
+
 // UpdateNetwork atomically replaces a running Firecracker sandbox's egress
 // ruleset via vmm-helper net-update, refreshes guest /etc/resolv.conf, and
 // synchronizes or purges the guest's ephemeral broker CA.
@@ -486,16 +493,17 @@ func (f *Firecracker) UpdateNetwork(ctx context.Context, i core.Instance, newEgr
 	if egress.ValidateCaptured(newEgress) != nil {
 		return 0, firecracker.NetworkReceipt{}, errors.New("invalid captured egress")
 	}
-	data, err := os.ReadFile(f.netPath(i.ID))
+	n, err := f.readNetwork(i.ID)
 	if err != nil {
-		return 0, firecracker.NetworkReceipt{}, errors.New("sandbox network record unavailable")
-	}
-	var n fcNetwork
-	if json.Unmarshal(data, &n) != nil || n.Index < 1 {
-		return 0, firecracker.NetworkReceipt{}, errors.New("invalid sandbox network record")
+		return 0, firecracker.NetworkReceipt{}, errors.New("sandbox network record unavailable or invalid")
 	}
 	if n.Vsock {
-		return 0, firecracker.NetworkReceipt{}, &StartupError{cause: errors.New("air-gapped VM has no network device"), stage: "network", cleanupComplete: true}
+		// A conflicting record is not proof that native mutation is impossible.
+		if !f.AirGappedEligible(i) || n.Namespace != "" || n.TapName != "" || n.GuestMAC != "" ||
+			n.Receipt != (firecracker.NetworkReceipt{}) || n.Guest != (firecracker.GuestNetwork{}) {
+			return 0, firecracker.NetworkReceipt{}, errors.New("invalid air-gapped network record")
+		}
+		return 0, firecracker.NetworkReceipt{}, &ImmutableNetworkModeError{}
 	}
 	plan := firecracker.NetworkPlan{Policy: newEgress}
 	if newEgress.HasBroker() {

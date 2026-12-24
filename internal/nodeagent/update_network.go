@@ -156,14 +156,20 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
 
 	slot, receipt, err := engine.UpdateNetwork(runCtx, i, captured, brokerInit)
 	if err != nil {
-		slog.Warn("update_network engine failed", "sandbox_id", i.ID, "error", err)
 		a.abortSandboxBrokerSession(i.ID, staged)
-		if errors.Is(err, firecracker.ErrNetworkIntegrity) {
+		integrityFailure := errors.Is(err, firecracker.ErrNetworkIntegrity)
+		var immutable *worker.ImmutableNetworkModeError
+		if !integrityFailure && errors.As(err, &immutable) {
+			return refused("immutable_network_mode")
+		}
+		slog.Warn("update_network engine failed", "sandbox_id", i.ID, "error", err)
+		out := response{Code: "execution_failed", Pending: true, NativeStarted: true}
+		if integrityFailure {
 			a.mu.Lock()
 			_ = a.fenceEgressIntegrityLocked(i.ID)
 			a.mu.Unlock()
+			return out
 		}
-		out := response{Code: "execution_failed", Pending: true, NativeStarted: true}
 		var cleanup interface{ CleanupComplete() bool }
 		if errors.As(err, &cleanup) {
 			out.CleanupConfirmed = cleanup.CleanupComplete()

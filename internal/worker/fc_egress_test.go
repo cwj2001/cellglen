@@ -61,6 +61,44 @@ func TestFirecrackerUpdateNetworkDispatchDisposition(t *testing.T) {
 	}
 }
 
+func TestFirecrackerUpdateNetworkRefusesOnlyProvenNoNIC(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, "networks"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := egress.Resolve(egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Deny}, egress.Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &Firecracker{w: &Worker{config: Config{Home: home}}}
+	for _, tc := range []struct {
+		id        string
+		record    *fcNetwork
+		storage   string
+		immutable bool
+	}{
+		{"air-gap", &fcNetwork{Index: 1, Vsock: true}, "none", true},
+		{"missing", nil, "none", false},
+		{"invalid-slot", &fcNetwork{Index: 32768, Vsock: true}, "none", false},
+		{"with-nic", &fcNetwork{Index: 1, Vsock: true, TapName: "tap0"}, "none", false},
+		{"requires-nic", &fcNetwork{Index: 1, Vsock: true}, "dataset", false},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			i := core.Instance{ID: tc.id, StorageMode: tc.storage, Egress: policy}
+			if tc.record != nil {
+				if err := f.writeNetwork(i.ID, *tc.record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, _, err := f.UpdateNetwork(t.Context(), i, policy, BrokerInitData{})
+			var immutable *ImmutableNetworkModeError
+			if err == nil || errors.As(err, &immutable) != tc.immutable {
+				t.Fatalf("want immutable refusal=%t, got %v", tc.immutable, err)
+			}
+		})
+	}
+}
+
 func TestFirecrackerUndispatchedTeardownDoesNotConfirmCleanup(t *testing.T) {
 	f := &Firecracker{w: &Worker{config: Config{Helper: "/helper"}}}
 	ctx, cancel := context.WithCancel(t.Context())

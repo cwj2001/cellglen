@@ -387,6 +387,7 @@ type secretsNetworkMockService struct {
 	lastCreateCreds []egressbroker.DynamicRoute
 	lastUpdateCreds []egressbroker.DynamicRoute
 	lastUpdateReq   *nodeagent.UpdateNetworkRequest
+	updateErr       error
 }
 
 func (m *secretsNetworkMockService) Create(ctx context.Context, req nodeagent.CreateRequest) (core.Instance, error) {
@@ -424,6 +425,9 @@ func (m *secretsNetworkMockService) UpdateNetwork(_ context.Context, req nodeage
 	}
 	if inst.State != "running" {
 		return core.Instance{}, &nodeagent.Error{Code: "invalid_state", Cleaned: true}
+	}
+	if m.updateErr != nil {
+		return core.Instance{}, m.updateErr
 	}
 	cap, err := egress.Resolve(egress.Ceiling{
 		Version:    1,
@@ -766,6 +770,33 @@ func TestE2BNetworkRulesSecretResolutionAndDynamicUpdate(t *testing.T) {
 	if len(svc.lastUpdateCreds) != 0 {
 		t.Fatalf("expected dynamic creds cleared, got %+v", svc.lastUpdateCreds)
 	}
+	svc.mu.Unlock()
+
+	// A no-NIC refusal is a stable 409; uncertain effects are not conflicts.
+	for _, tc := range []struct {
+		err     *nodeagent.Error
+		status  int
+		message string
+	}{
+		{&nodeagent.Error{Code: "immutable_network_mode", Cleaned: true}, http.StatusConflict, "immutable_network_mode"},
+		{&nodeagent.Error{Code: "execution_failed", Pending: true, Started: true}, http.StatusBadGateway, "network update failed; outcome unknown"},
+		{&nodeagent.Error{Code: "immutable_network_mode", Pending: true, Started: true}, http.StatusBadGateway, "network update failed; outcome unknown"},
+	} {
+		svc.mu.Lock()
+		svc.updateErr = tc.err
+		svc.mu.Unlock()
+		resp, raw = do("PUT", "/sandboxes/"+sbID+"/network", `{}`)
+		var problem struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(raw), &problem); err != nil || resp.StatusCode != tc.status ||
+			problem.Code != tc.status || problem.Message != tc.message {
+			t.Fatalf("PUT network for %+v: status=%d body=%s", tc.err, resp.StatusCode, raw)
+		}
+	}
+	svc.mu.Lock()
+	svc.updateErr = nil
 	svc.mu.Unlock()
 
 	// Pause sandbox -> PUT /sandboxes/{id}/network returns 409 Conflict.
