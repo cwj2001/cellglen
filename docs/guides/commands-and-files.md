@@ -138,7 +138,7 @@ await writeFile('private/result.bin', received, { mode: 0o600, flag: 'wx' })
 
 ### Streaming file writes and partial visibility
 
-`sandbox.files.write(path, readableStream, { useOctetStream: true })` streams bytes in place using the guest `envd` endpoint. Readers can observe an empty or partial file during upload, and an interrupted upload does not roll back previous contents.
+With v0.8.0 `envd`, `sandbox.files.write(path, readableStream, { useOctetStream: true })` stages regular files in the destination directory. Readers see the old file until the replacement is complete. Allow space for both copies during upload. If the connection drops before you receive a response, check the destination before retrying. Earlier guest images can expose partial writes.
 
 ## Streaming output, background processes, and stdin/EOF
 
