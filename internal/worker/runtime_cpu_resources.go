@@ -540,11 +540,11 @@ func (c *StartupClaim) beginRuntimeCPUNative() error {
 	c.nativeIntent = true
 	c.runtimeCPUOperation = operation
 	n.mu.Unlock()
-	err = n.persistRuntimeCPUIntent(c.sid, owner, operation, encoded)
+	err = n.persistRuntimeCPUIntent(c.writeContext(), c.sid, owner, operation, encoded)
 	if err != nil {
 		return c.unknownRuntimeCPU(err)
 	}
-	run, createErr := n.runtimeCPU.root.CreateRun(receipt.Spec)
+	run, createErr := n.runtimeCPU.root.createRun(receipt.Spec, c.trace)
 	return c.completeRuntimeCPUCreation(run, createErr, operation, encoded)
 }
 
@@ -569,7 +569,7 @@ func (c *StartupClaim) completeRuntimeCPUCreation(run *RuntimeCPURun, createErr 
 		if createErr == nil && receipt.Configured {
 			state = "configured"
 		}
-		err = n.persistRuntimeCPUReceipt(c.sid, operation, encoded, receipt, state)
+		err = n.persistRuntimeCPUReceipt(c.writeContext(), c.sid, operation, encoded, receipt, state)
 	}
 	if createErr != nil || run == nil || err != nil || !receipt.Configured {
 		cause := errors.Join(createErr, err)
@@ -581,7 +581,7 @@ func (c *StartupClaim) completeRuntimeCPUCreation(run *RuntimeCPURun, createErr 
 	return nil
 }
 
-func (n *NodeResources) persistRuntimeCPUIntent(sid, owner, operation, encoded string) error {
+func (n *NodeResources) persistRuntimeCPUIntent(ctx context.Context, sid, owner, operation, encoded string) error {
 	var guest int64
 	if n.cfg.Disk != nil {
 		n.mu.Lock()
@@ -590,7 +590,7 @@ func (n *NodeResources) persistRuntimeCPUIntent(sid, owner, operation, encoded s
 		}
 		n.mu.Unlock()
 	}
-	return n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
+	return n.batcher.Do(ctx, n.db, func(tx *sql.Tx) error {
 		if _, err := tx.Exec("DELETE FROM runtime_cpu_run WHERE sid=? AND state='retired'", sid); err != nil {
 			return err
 		}
@@ -613,12 +613,12 @@ func (n *NodeResources) persistRuntimeCPUIntent(sid, owner, operation, encoded s
 	})
 }
 
-func (n *NodeResources) persistRuntimeCPUReceipt(sid, operation, previous string, receipt RuntimeCPUReceipt, state string) error {
+func (n *NodeResources) persistRuntimeCPUReceipt(ctx context.Context, sid, operation, previous string, receipt RuntimeCPUReceipt, state string) error {
 	encoded, err := runtimeCPUEncodeReceipt(receipt)
 	if err != nil {
 		return err
 	}
-	return n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
+	return n.batcher.Do(ctx, n.db, func(tx *sql.Tx) error {
 		result, err := tx.Exec("UPDATE runtime_cpu_run SET receipt=?,state=? WHERE sid=? AND operation=? AND receipt=?", encoded, state, sid, operation, previous)
 		if err != nil {
 			return err
@@ -763,7 +763,7 @@ func (n *NodeResources) retireRuntimeCPURun(sid string) error {
 		}
 		return n.runtimeCPUUnknown(sid, err)
 	}
-	if err = n.persistRuntimeCPUReceipt(sid, record.operation, record.encoded, run.Receipt(), "retired"); err != nil {
+	if err = n.persistRuntimeCPUReceipt(context.Background(), sid, record.operation, record.encoded, run.Receipt(), "retired"); err != nil {
 		return n.runtimeCPUUnknown(sid, err)
 	}
 	n.mu.Lock()

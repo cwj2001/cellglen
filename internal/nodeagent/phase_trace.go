@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
@@ -13,6 +14,34 @@ const (
 	phaseTraceHeader     = "X-CellGlen-Phase-Trace"
 	phaseBreakdownHeader = "X-CellGlen-Phase-Trace-Breakdown"
 )
+
+// Import diagnostics only after checking the response's execution owner.
+// A broken or old peer cannot change command disposition, overwrite a
+// controller timing or supply unbounded response labels.
+func mergeNodeTrace(rec *phasetrace.Recorder, headers []string) {
+	if len(headers) != 1 || len(headers[0]) > 8192 {
+		return
+	}
+	var values map[string]int64
+	if json.Unmarshal([]byte(headers[0]), &values) != nil || len(values) > 80 {
+		return
+	}
+	for key, value := range values {
+		label, count := strings.CutPrefix(key, "count/")
+		category, name, ok := strings.Cut(label, "/")
+		if !ok || len(name) == 0 || len(name) > 48 || strings.Trim(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != "" {
+			continue
+		}
+		switch category {
+		case "uffd", "sqlite", "cgroup", "create", "restore", "hibernate", "nodeagent":
+			if count {
+				rec.AddCounter(category, name, value)
+			} else {
+				rec.AddTiming("node/"+category, name, value)
+			}
+		}
+	}
+}
 
 // Only authenticated management requests opt in. Unwrap preserves the
 // response controller's read-deadline support during bounded JSON ingestion.

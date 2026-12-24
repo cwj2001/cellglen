@@ -7,6 +7,7 @@ import (
 	"errors"
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/dirsync"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
@@ -37,6 +38,7 @@ type Agent struct {
 	local                        bool
 	resources                    *worker.NodeResources
 	journal                      *journal
+	outcomeSync                  dirsync.Barrier
 	egressAdmissionFence         string
 	dynamicRulesKey              []byte
 	conditionMu                  sync.Mutex

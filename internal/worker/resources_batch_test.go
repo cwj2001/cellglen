@@ -13,6 +13,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 )
 
 func batchDatabase(t testing.TB, path string) *sql.DB {
@@ -160,6 +162,129 @@ func TestBatchSQLiteLeaderReturnsWhileFollowersQueue(t *testing.T) {
 	})
 }
 
+func TestBatchSQLiteTracesQueuedCancellationAndCommittedFollowers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := batchDatabase(t, filepath.Join(t.TempDir(), "trace.sqlite"))
+		var b SQLiteBatcher
+		type result struct {
+			trace *phasetrace.Recorder
+			done  <-chan error
+		}
+		submit := func(ctx context.Context, id int, enter chan<- struct{}, release <-chan struct{}, opErr error) result {
+			trace := phasetrace.NewRecorder("write", 16)
+			ctx = phasetrace.WithRecorder(ctx, trace)
+			done := make(chan error, 1)
+			go func() {
+				done <- b.Do(ctx, db, func(tx *sql.Tx) error {
+					if enter != nil {
+						close(enter)
+						<-release
+					}
+					if _, err := tx.Exec("INSERT INTO writes VALUES(?)", id); err != nil {
+						return err
+					}
+					return opErr
+				})
+			}()
+			synctest.Wait()
+			return result{trace, done}
+		}
+
+		leaderEntered, leaderRelease := make(chan struct{}), make(chan struct{})
+		leader := submit(t.Context(), 1, leaderEntered, leaderRelease, nil)
+		<-leaderEntered
+		queuedCtx, cancelQueued := context.WithCancel(t.Context())
+		defer cancelQueued()
+		queued := submit(queuedCtx, 2, nil, nil, nil)
+		activeCtx, cancelActive := context.WithCancel(t.Context())
+		defer cancelActive()
+		activeEntered, activeRelease := make(chan struct{}), make(chan struct{})
+		active := submit(activeCtx, 3, activeEntered, activeRelease, nil)
+		rejection := errors.New("reject follower")
+		rejected := submit(t.Context(), 4, nil, nil, rejection)
+		time.Sleep(8 * time.Millisecond)
+		cancelQueued()
+		close(leaderRelease)
+		<-activeEntered
+		cancelActive()
+		synctest.Wait()
+		select {
+		case err := <-active.done:
+			close(activeRelease)
+			t.Fatalf("caller returned while its write could still commit: %v", err)
+		default:
+		}
+		time.Sleep(4 * time.Millisecond)
+		close(activeRelease)
+
+		for name, check := range map[string]struct {
+			result
+			err       error
+			batchSize int64
+		}{
+			"leader":   {leader, nil, 1},
+			"queued":   {queued, context.Canceled, 0},
+			"active":   {active, nil, 2},
+			"rejected": {rejected, rejection, 2},
+		} {
+			if err := <-check.done; !errors.Is(err, check.err) {
+				t.Errorf("%s error = %v, want %v", name, err, check.err)
+			}
+			breakdown := check.trace.Breakdown()
+			queue, sawQueue := breakdown["sqlite/queue"]
+			_, sawTx := breakdown["sqlite/tx"]
+			_, sawCommit := breakdown["sqlite/commit"]
+			inBatch := check.batchSize > 0
+			if !sawQueue || name != "leader" && queue < 8000 || sawTx != inBatch || sawCommit != (inBatch && check.err == nil) ||
+				breakdown["count/sqlite/batch_ops"] != check.batchSize || (breakdown["count/sqlite/batches"] == 1) != inBatch {
+				t.Errorf("%s trace: %v", name, breakdown)
+			}
+		}
+		stats := b.Stats()
+		if stats.Batches != 2 || stats.Ops != 3 || stats.MaxBatch != 2 || stats.CommitAttempts != 2 ||
+			stats.QueueTime < 24*time.Millisecond || stats.TxTime < 12*time.Millisecond {
+			t.Fatalf("incorrect cumulative SQLite batch timings or sizes: %+v", stats)
+		}
+		var ids string
+		if err := db.QueryRow("SELECT group_concat(id, ',') FROM (SELECT id FROM writes ORDER BY id)").Scan(&ids); err != nil || ids != "1,3" {
+			t.Fatalf("wrong durable effects across cancellation and savepoint rollback: %q, %v", ids, err)
+		}
+	})
+}
+
+func TestBatchSQLiteFailedCommitDoesNotAcknowledgeFollowers(t *testing.T) {
+	db := batchDatabase(t, filepath.Join(t.TempDir(), "commit-failure.sqlite"))
+	for _, stmt := range []string{
+		"PRAGMA foreign_keys=ON",
+		"CREATE TABLE child (id INTEGER REFERENCES writes(id) DEFERRABLE INITIALLY DEFERRED)",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var batcher SQLiteBatcher
+	results := batchWave(t, db, &batcher, func(tx *sql.Tx, i int) error {
+		if i == 1 {
+			_, err := tx.Exec("INSERT INTO child VALUES(999)")
+			return err
+		}
+		_, err := tx.Exec("INSERT INTO writes VALUES(?)", i)
+		return err
+	})
+	for i, err := range results {
+		if (err == nil) != (i == 0) {
+			t.Errorf("operation %d after failed aggregate commit: %v", i, err)
+		}
+	}
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM writes").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("failed commit leaked writes: count=%d err=%v", count, err)
+	}
+	if stats := batcher.Stats(); stats.Batches != 2 || stats.CommitAttempts != 2 || stats.Ops != 64 || stats.MaxBatch != 63 {
+		t.Fatalf("failed commit missing from cumulative stats: %+v", stats)
+	}
+}
+
 func TestBatchSQLiteOuterRollbackFailsEveryFollower(t *testing.T) {
 	db := batchDatabase(t, filepath.Join(t.TempDir(), "abort.sqlite"))
 	if _, err := db.Exec(`CREATE TRIGGER abort_batch BEFORE INSERT ON writes WHEN NEW.id=32 BEGIN SELECT RAISE(ROLLBACK,'lost outer transaction'); END`); err != nil {
@@ -179,6 +304,9 @@ func TestBatchSQLiteOuterRollbackFailsEveryFollower(t *testing.T) {
 	if err := db.QueryRow("SELECT count(*) FROM writes").Scan(&count); err != nil || count != 1 {
 		t.Fatalf("lost savepoint leaked writes: count=%d err=%v", count, err)
 	}
+	if stats := b.Stats(); stats.Batches != 2 || stats.Ops != 64 || stats.CommitAttempts != 1 {
+		t.Fatalf("lost outer transaction counted as a commit: %+v", stats)
+	}
 }
 
 type stalledRegistrationReader struct {
@@ -191,6 +319,56 @@ func (r *stalledRegistrationReader) validate(id RunIdentity, exe string) (execut
 	r.entered <- struct{}{}
 	<-r.resume
 	return r.numericResources.validate(id, exe)
+}
+
+func TestBatchRegistrationReservesIdentityThroughValidationAndCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader := &stalledRegistrationReader{newDiskNumericReader(testDiskFrame()), make(chan struct{}, 2), make(chan struct{})}
+		n, err := openNodeResources(NodeResourceConfig{
+			StateDir: filepath.Join(t.TempDir(), "node"), MemoryPoolBytes: 1 << 30,
+		}, reader, 5*time.Millisecond)
+		fcMust(t, err)
+		defer n.Close()
+		release := sync.OnceFunc(func() { close(reader.resume) })
+		defer release()
+		waitResource(t, n, func(s NodeResourceStatus) bool { return s.Reason == "" })
+
+		trace := phasetrace.NewRecorder("create", 32)
+		ctx := phasetrace.WithRecorder(t.Context(), trace)
+		first, err := n.Acquire(ctx, "first", "/owned/home", 50, 1<<20)
+		fcMust(t, err)
+		second, err := n.Acquire(t.Context(), "second", "/owned/home", 50, 1<<20)
+		fcMust(t, err)
+		fcMust(t, first.BeginNative())
+		fcMust(t, second.BeginNative())
+
+		id := RunIdentity{PID: 2, StartTicks: 1}
+		done := make(chan error, 1)
+		go func() { done <- first.Register(id, "/pinned/native") }()
+		<-reader.entered
+		duplicate := make(chan error, 1)
+		go func() { duplicate <- second.Register(id, "/pinned/native") }()
+		synctest.Wait()
+		select {
+		case err := <-duplicate:
+			if err == nil {
+				t.Fatal("duplicate identity accepted while original proof was pending")
+			}
+		default:
+			t.Fatal("duplicate identity not rejected before procfs validation")
+		}
+		release()
+		fcMust(t, <-done)
+		if err := second.Register(id, "/pinned/native"); err == nil {
+			t.Fatal("committed registration released its CPU identity too early")
+		}
+		fcMust(t, first.Finish(true, true))
+		fcMust(t, second.Register(id, "/pinned/native"))
+		fcMust(t, second.Finish(true, true))
+		if breakdown := trace.Breakdown(); breakdown["count/sqlite/batches"] != 4 || breakdown["count/sqlite/batch_ops"] != 4 {
+			t.Fatalf("acquire/native intent/register/settle trace missing: %v", breakdown)
+		}
+	})
 }
 
 func TestBatchResourceObservationStaysFresh(t *testing.T) {
@@ -555,9 +733,11 @@ func BenchmarkSQLiteConcurrentCommits(b *testing.B) {
 				db := batchDatabase(b, filepath.Join(b.TempDir(), "commits.sqlite"))
 				var batcher SQLiteBatcher
 				write := func(tx *sql.Tx) error { _, err := tx.Exec("INSERT INTO writes DEFAULT VALUES"); return err }
-				do := singleTransaction
-				if batched {
-					do = batcher.Do
+				do := batcher.Do
+				if !batched {
+					do = func(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
+						return batcher.single(ctx, db, fn, time.Now())
+					}
 				}
 				var wg sync.WaitGroup
 				b.ResetTimer()
@@ -573,11 +753,11 @@ func BenchmarkSQLiteConcurrentCommits(b *testing.B) {
 				}
 				wg.Wait()
 				b.StopTimer()
-				batches := uint64(b.N)
-				if batched {
-					batches = batcher.Stats().Batches
-				}
-				b.ReportMetric(64*float64(batches)/float64(b.N), "batches/64ops")
+				stats := batcher.Stats()
+				b.ReportMetric(64*float64(stats.Batches)/float64(b.N), "batches/64ops")
+				b.ReportMetric(float64(stats.QueueTime)/float64(b.N), "queue-ns/op")
+				b.ReportMetric(float64(stats.TxTime)/float64(stats.Batches), "tx-ns/batch")
+				b.ReportMetric(float64(stats.CommitTime)/float64(stats.CommitAttempts), "commit-ns/attempt")
 			})
 		}
 	}

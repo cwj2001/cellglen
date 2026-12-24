@@ -48,7 +48,14 @@ func syncDirectory(path string) error {
 	return nil
 }
 
-func writePrivateAtomic(dir, name string, data []byte) error {
+func (a *Agent) writeOutcome(name string, data []byte) error {
+	dir := filepath.Join(a.cfg.StateDir, "outcomes")
+	return writePrivateAtomic(dir, name, data, func() error {
+		return a.outcomeSync.Sync(func() error { return syncDirectory(dir) })
+	})
+}
+
+func writePrivateAtomic(dir, name string, data []byte, syncPublished func() error) error {
 	_, statErr := os.Lstat(dir)
 	if statErr != nil && !os.IsNotExist(statErr) {
 		return errors.New("private evidence directory unavailable")
@@ -88,7 +95,7 @@ func writePrivateAtomic(dir, name string, data []byte) error {
 			return errors.New("private evidence identity conflict")
 		}
 	}
-	return syncDirectory(dir)
+	return syncPublished()
 }
 
 func (a *Agent) saveCompletion(q command, entity string, i core.Instance, s core.Snapshot, out response, sourceHealthy bool) (completionWitness, error) {
@@ -128,7 +135,7 @@ func (a *Agent) saveCompletionWithCaptured(q command, entity string, i core.Inst
 	if err != nil || len(data) > 2<<20 {
 		return w, errors.New("invalid completion evidence")
 	}
-	return w, writePrivateAtomic(filepath.Join(a.cfg.StateDir, "outcomes"), digestPayload([]byte(q.Key))+".json", data)
+	return w, a.writeOutcome(digestPayload([]byte(q.Key))+".json", data)
 }
 
 func (a *Agent) readCompletion(key string) (completionWitness, error) {

@@ -6,9 +6,43 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
+
+func TestExecutorCreateForwardsAdmissionAndCompletionSQLiteTrace(t *testing.T) {
+	h := batchHarness(t, 4, 8)
+	q := h.request()
+	q.OperationID = q.ID
+	trace := phasetrace.NewRecorder("create", 16)
+	ctx := phasetrace.WithRecorder(t.Context(), trace)
+	original, err := h.client.Create(ctx, q)
+	mustOK(t, err)
+
+	breakdown := trace.Breakdown()
+	for _, phase := range []string{"queue", "tx", "commit"} {
+		if _, ok := breakdown["node/sqlite/"+phase]; !ok {
+			t.Errorf("missing SQLite %s in create response: %v", phase, breakdown)
+		}
+	}
+	if breakdown["count/sqlite/batches"] != 2 || breakdown["count/sqlite/batch_ops"] < 2 {
+		t.Fatalf("durable admission and completion were not both traced: %v", breakdown)
+	}
+
+	replayed, err := h.client.Create(t.Context(), q)
+	mustOK(t, err)
+	if original.ID != q.ID || replayed.AccessToken != original.AccessToken || !replayed.ExpiresAt.Equal(original.ExpiresAt) {
+		t.Fatalf("create replay changed the accepted binding: original %q, replayed %q", original.ID, replayed.ID)
+	}
+	var starts int
+	h.engine.mu.Lock()
+	starts = h.engine.starts
+	h.engine.mu.Unlock()
+	if starts != 1 {
+		t.Fatalf("create replay dispatched %d native starts", starts)
+	}
+}
 
 func TestLostTemplateCheckpointRetirementRequiresCaptureAuthority(t *testing.T) {
 	ctx := t.Context()

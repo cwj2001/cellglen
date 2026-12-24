@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"golang.org/x/sys/unix"
 )
 
@@ -194,10 +195,64 @@ func runtimeCPUSQLIntentWithQuota(t *testing.T, n *NodeResources, sid string, qu
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = n.persistRuntimeCPUIntent(sid, r.Spec.Home, operation, encoded); err != nil {
+	if err = n.persistRuntimeCPUIntent(t.Context(), sid, r.Spec.Home, operation, encoded); err != nil {
 		t.Fatal(err)
 	}
 	return r
+}
+
+func TestRuntimeCPUDurableIntentPrecedesBoundedCreateGate(t *testing.T) {
+	for cpus, want := range map[int]int{1: 4, 16: 4, 24: 6, 31: 7, 32: 8, 128: 8} {
+		if got := runtimeCPUCreateParallelism(cpus); got != want {
+			t.Errorf("%d CPUs: create limit %d, want %d", cpus, got, want)
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+		root := n.runtimeCPU.root
+		root.limit = n.runtimeCPU.receipt.ParentLimit
+		runtimeCPUEnrollSQL(t, n)
+		n.cfg.StartupMemoryPercent = 100
+		n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memory: 16 << 30, memoryTotal: 32 << 30}
+
+		// Model a saturated root without needing the host's cgroup delegation.
+		root.createSlots = make(chan struct{}, 2)
+		for range cap(root.createSlots) {
+			root.createSlots <- struct{}{}
+		}
+		trace := phasetrace.NewRecorder("create", 16)
+		ctx := phasetrace.WithRecorder(t.Context(), trace)
+		claim, err := n.Acquire(ctx, "sandbox", "/owned/home", 500, 128<<20)
+		fcMust(t, err)
+		done := make(chan error, 1)
+		go func() { done <- claim.BeginNative() }()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("CreateRun bypassed its exhausted semaphore: %v", err)
+		default:
+		}
+
+		record, err := n.readRuntimeCPURun(claim.sid)
+		fcMust(t, err)
+		if record.state != "intent" || record.receipt.Created || record.receipt.Spec.OperationID != claim.runtimeCPUOperation {
+			t.Fatalf("waiting creator lacks its original durable mutation intent: %+v", record)
+		}
+		time.Sleep(10 * time.Millisecond)
+		// A queued creator must not hold the root RLock and prevent Close.
+		fcMust(t, root.Close())
+		<-root.createSlots
+		if err := <-done; err == nil || !strings.Contains(err.Error(), "root closed") {
+			t.Fatalf("queued creator did not validate against current root custody: %v", err)
+		}
+		if len(root.createSlots) != 1 {
+			t.Fatal("failed creation leaked its mutation slot")
+		}
+		if breakdown := trace.Breakdown(); breakdown["cgroup/create_queue"] != 10000 || breakdown["count/sqlite/batches"] != 2 {
+			t.Fatalf("create gate and durable intent missing from request trace: %v", breakdown)
+		}
+		fcMust(t, claim.Finish(false, false))
+	})
 }
 
 func TestRuntimeCPUStartupClaimQuota(t *testing.T) {
@@ -303,7 +358,7 @@ func TestRuntimeCPUHeterogeneousRecovery(t *testing.T) {
 		runtimeCPUTestWrite(t, child, "cpu.max", fmt.Sprintf("%d 100000\n", quota))
 		runtimeCPUTestWrite(t, child, "cpu.weight", "100\n")
 		r.Created, r.Configured = true, true
-		fcMust(t, first.persistRuntimeCPUReceipt(sid, r.Spec.OperationID, encoded, r, "configured"))
+		fcMust(t, first.persistRuntimeCPUReceipt(t.Context(), sid, r.Spec.OperationID, encoded, r, "configured"))
 		originals[sid] = r
 	}
 	fcMust(t, first.db.Close())
@@ -861,7 +916,7 @@ func TestRuntimeCPUFailedOriginalRetirementRetainsFullPromise(t *testing.T) {
 	original := intent
 	original.Created, original.Configured = true, true
 	original.Child = RuntimeCPUDirectoryIdentity{Device: 20, Inode: 40}
-	if err = n.persistRuntimeCPUReceipt("original", intent.Spec.OperationID, encoded, original, "configured"); err != nil {
+	if err = n.persistRuntimeCPUReceipt(t.Context(), "original", intent.Spec.OperationID, encoded, original, "configured"); err != nil {
 		t.Fatal(err)
 	}
 	// No fake cgroup is created. A closed root cannot authenticate the original
@@ -896,7 +951,7 @@ func TestRuntimeCPUReceiptWriteFailureCannotReleasePendingIntent(t *testing.T) {
 	partial := intent
 	partial.Created = true
 	partial.Child = RuntimeCPUDirectoryIdentity{Device: 20, Inode: 40}
-	if err = n.persistRuntimeCPUReceipt("pending", intent.Spec.OperationID, encoded, partial, "unknown"); err == nil {
+	if err = n.persistRuntimeCPUReceipt(t.Context(), "pending", intent.Spec.OperationID, encoded, partial, "unknown"); err == nil {
 		t.Fatal("receipt trigger failed to reject update")
 	}
 	if err = n.runtimeCPUUnknownLocked("pending", errors.New("original receipt persistence failed")); err == nil {

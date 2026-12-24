@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/phasetrace"
 	_ "github.com/mattn/go-sqlite3"
 	"golang.org/x/sys/unix"
 )
@@ -110,6 +111,7 @@ type startingRun struct {
 type executableIdentity struct{ device, inode uint64 }
 type resourceWaiter struct {
 	ctx              context.Context
+	trace            *phasetrace.Recorder
 	sid, owner       string
 	vcpus            int
 	cpu, memory      int64
@@ -164,7 +166,7 @@ type NodeResources struct {
 	claims                  map[string]*StartupClaim
 	knownResidents          map[string]bool
 	removing                map[string]bool
-	registering             map[RunIdentity]bool
+	startingIdentities      map[RunIdentity]bool // Includes in-flight registrations.
 	committed, pending, cpu int64
 	startupMu               sync.Mutex
 	startupSnapshot         atomic.Pointer[startupPressure]
@@ -847,6 +849,7 @@ func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, 
 	}
 	declaredMemory := memory
 	memory = StartupMemoryDemand(memory, n.cfg.StartupMemoryPercent)
+	trace := phasetrace.FromContext(ctx)
 	// An independently leased writer (e.g. ledger maintenance) is not a
 	// group commit. Keep the FIFO head unreserved until that lease returns.
 	waitWriter := n.batcher.writerLeased(n.db)
@@ -877,7 +880,7 @@ func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, 
 		return nil, fmt.Errorf("%w: startup queue full", ErrResourceUnavailable)
 	}
 	w := &resourceWaiter{
-		ctx: ctx, sid: sid, owner: owner, vcpus: vcpus, cpu: cpu, memory: memory, declaredMemory: declaredMemory,
+		ctx: ctx, trace: trace, sid: sid, owner: owner, vcpus: vcpus, cpu: cpu, memory: memory, declaredMemory: declaredMemory,
 		diskBytes: diskBytes, diskInodes: diskInodes, guestInodes: guest,
 		externalPersist: true, waitWriter: waitWriter, probe: make(chan struct{}),
 		admitted: make(chan struct{}), done: make(chan struct{}),
@@ -1118,11 +1121,11 @@ func (n *NodeResources) drainLocked() {
 				if w.err = n.beginWorkLocked(); w.err != nil {
 					break
 				}
-			} else if err := singleTransaction(context.Background(), n.db, w.persist); err != nil {
+			} else if err := singleTransaction(context.Background(), n.db, w.persist, nil); err != nil {
 				n.reservationErrorLocked(w, err)
 				break
 			}
-			c := &StartupClaim{node: n, sid: w.sid, vcpus: w.vcpus, cpu: w.cpu, memory: w.memory, diskBytes: w.diskBytes, diskInodes: w.diskInodes, guestInodes: w.guestInodes}
+			c := &StartupClaim{node: n, trace: w.trace, sid: w.sid, vcpus: w.vcpus, cpu: w.cpu, memory: w.memory, diskBytes: w.diskBytes, diskInodes: w.diskInodes, guestInodes: w.guestInodes}
 			w.lease, n.claims[w.sid] = c, c
 			n.cpu += w.cpu
 			n.pending += w.memory
@@ -1193,7 +1196,7 @@ func (n *NodeResources) acceptReservationLocked(w *resourceWaiter) {
 
 func (n *NodeResources) persistAdmission(w *resourceWaiter) (*StartupClaim, error) {
 	defer n.inflight.Done()
-	err := n.batcher.Do(context.Background(), n.db, w.persist)
+	err := n.batcher.Do(w.lease.writeContext(), n.db, w.persist)
 	n.mu.Lock()
 	if err != nil {
 		delete(n.claims, w.sid)
@@ -1226,6 +1229,7 @@ type StartupClaim struct {
 	// Never acquire opMu while holding NodeResources.mu.
 	opMu                            sync.Mutex
 	node                            *NodeResources
+	trace                           *phasetrace.Recorder
 	sid                             string
 	vcpus                           int // declared geometry, independent of the startup milliCPU forecast
 	cpu, memory                     int64
@@ -1260,20 +1264,17 @@ func (c *StartupClaim) endOperation() {
 	c.opMu.Unlock()
 }
 
+// A traced admission may outlive cancellation; durable work must always settle.
+func (c *StartupClaim) writeContext() context.Context {
+	return phasetrace.WithRecorder(context.Background(), c.trace)
+}
+
 var errPreviousRun = errors.New("previous native run absence unproven before new mutation intent")
 
-func (c *StartupClaim) previousRunEnded(db residentReader) error {
-	if c.newReservation {
-		return nil
-	}
+func (c *StartupClaim) previousRun(db residentReader) (RunIdentity, error) {
 	var previous RunIdentity
-	if err := db.QueryRowContext(context.Background(), "SELECT pid,start_ticks,uid FROM resident WHERE sid=?", c.sid).Scan(&previous.PID, &previous.StartTicks, &previous.UID); err != nil {
-		return err
-	}
-	if acceptedRunState(previous) != "run-ended" {
-		return errPreviousRun
-	}
-	return nil
+	err := db.QueryRowContext(context.Background(), "SELECT pid,start_ticks,uid FROM resident WHERE sid=?", c.sid).Scan(&previous.PID, &previous.StartTicks, &previous.UID)
+	return previous, err
 }
 
 // BeginNative durably records mutation intent before invoking a native creator.
@@ -1289,15 +1290,28 @@ func (c *StartupClaim) BeginNative() error {
 		return errors.New("startup native intent already entered or finished")
 	}
 	n.mu.Unlock()
+	// Procfs proof can be slow. Hold the claim's exclusion token, not the
+	// SQLite writer, while proving that the original accepted identity ended.
+	var previous RunIdentity
 	var err error
-	if n.runtimeCPU != nil {
-		if err = c.previousRunEnded(n.readHandle()); err == nil {
-			err = c.beginRuntimeCPUNative()
+	if !c.newReservation {
+		previous, err = c.previousRun(n.readHandle())
+		if err == nil && acceptedRunState(previous) != "run-ended" {
+			err = errPreviousRun
 		}
-	} else {
-		err = n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
-			if err := c.previousRunEnded(tx); err != nil {
-				return err
+	}
+	if err == nil && n.runtimeCPU != nil {
+		err = c.beginRuntimeCPUNative()
+	} else if err == nil {
+		err = n.batcher.Do(c.writeContext(), n.db, func(tx *sql.Tx) error {
+			if !c.newReservation {
+				current, err := c.previousRun(tx)
+				if err != nil {
+					return err
+				}
+				if current != previous {
+					return errPreviousRun
+				}
 			}
 			_, err := tx.Exec("UPDATE resident SET phase='native-starting',reason='native-startup-identity-pending',pid=0,start_ticks=0,uid=0,exe_dev=0,exe_ino=0 WHERE sid=?", c.sid)
 			if err == nil && n.cfg.Disk != nil {
@@ -1332,13 +1346,8 @@ func (c *StartupClaim) registrationErrorLocked(run RunIdentity) error {
 	if n.starting[c.sid] != nil {
 		return errors.New("startup run identity already registered")
 	}
-	if n.registering[run] {
+	if n.startingIdentities[run] {
 		return errors.New("accepted native run is already bound to another startup")
-	}
-	for _, existing := range n.starting {
-		if existing.identity == run {
-			return errors.New("accepted native run is already bound to another startup")
-		}
 	}
 	return nil
 }
@@ -1354,10 +1363,10 @@ func (c *StartupClaim) Register(run RunIdentity, executable string) error {
 		return err
 	}
 	// Reserve identity, but don't give it any sampled CPU credit until durable.
-	if n.registering == nil {
-		n.registering = make(map[RunIdentity]bool)
+	if n.startingIdentities == nil {
+		n.startingIdentities = make(map[RunIdentity]bool)
 	}
-	n.registering[run] = true
+	n.startingIdentities[run] = true
 	var ownedRun *RuntimeCPURun
 	if n.runtimeCPU != nil {
 		ownedRun = n.runtimeCPU.runs[c.sid]
@@ -1373,20 +1382,21 @@ func (c *StartupClaim) Register(run RunIdentity, executable string) error {
 	}
 	validated := err == nil
 	if validated {
-		err = n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
+		err = n.batcher.Do(c.writeContext(), n.db, func(tx *sql.Tx) error {
 			_, err := tx.Exec("UPDATE resident SET pid=?,start_ticks=?,uid=?,exe_dev=?,exe_ino=? WHERE sid=?", run.PID, run.StartTicks, run.UID, proof.device, proof.inode, c.sid)
 			return err
 		})
 	}
 	n.mu.Lock()
-	delete(n.registering, run)
-	if err == nil {
-		err = c.registrationErrorLocked(run)
-	}
+	// The per-claim operation lock and reserved identity remain held through
+	// validation and commit. No other caller can finish this claim or use run.
 	if err == nil {
 		n.starting[c.sid] = &startingRun{identity: run, executable: executable, runtimeCPU: ownedRun}
-	} else if validated {
-		n.latchLedgerErrLocked(err)
+	} else {
+		delete(n.startingIdentities, run)
+		if validated {
+			n.latchLedgerErrLocked(err)
+		}
 	}
 	n.publishCapacityLocked()
 	n.mu.Unlock()
@@ -1421,7 +1431,10 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 		return nil
 	}
 	c.finished = true
-	delete(n.starting, c.sid)
+	if starting := n.starting[c.sid]; starting != nil {
+		delete(n.startingIdentities, starting.identity)
+		delete(n.starting, c.sid)
+	}
 	if n.frame.current != nil {
 		if _, credited := n.frame.current.runs[c.sid]; credited {
 			n.frame = n.frame.withoutDepartedRuns(n.starting, nil)
@@ -1441,7 +1454,7 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	var chargeDelta int64
 	var err error
 	if remove {
-		removed, err = n.removeResident(c.sid, "")
+		removed, err = n.removeResident(c.writeContext(), c.sid, "")
 	} else if !c.runtimeCPURetireBusy {
 		// A busy previous run was already promoted by BeginNative. Do not
 		// overwrite its retirement reason with generic startup cleanup.
@@ -1457,7 +1470,7 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 			charge, phase, reason = c.previous.charge, c.previous.phase, c.previous.reason
 			diskPhase, diskReason = c.previous.diskPhase, c.previous.diskReason
 		}
-		err = n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
+		err = n.batcher.Do(c.writeContext(), n.db, func(tx *sql.Tx) error {
 			var declared, old int64
 			err := tx.QueryRow("SELECT bytes,charged FROM resident WHERE sid=?", c.sid).Scan(&declared, &old)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -1497,7 +1510,7 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 // The caller owns either a claim or a removal guard for this SID. Authenticate
 // the owner before retiring a group, then read the exact debits and delete in
 // the same transaction. An empty owner denotes the claim's own reservation.
-func (n *NodeResources) removeResident(sid, owner string) (residentReservation, error) {
+func (n *NodeResources) removeResident(ctx context.Context, sid, owner string) (residentReservation, error) {
 	var r residentReservation
 	if n.runtimeCPU != nil {
 		if owner != "" {
@@ -1517,7 +1530,7 @@ func (n *NodeResources) removeResident(sid, owner string) (residentReservation, 
 			return r, err
 		}
 	}
-	err := n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
+	err := n.batcher.Do(ctx, n.db, func(tx *sql.Tx) error {
 		var actual string
 		err := tx.QueryRow("SELECT owner,charged FROM resident WHERE sid=?", sid).Scan(&actual, &r.charge)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1829,7 +1842,7 @@ func (n *NodeResources) ConfirmAbsent(sid, owner string) error {
 	}
 	n.removing[sid] = true
 	n.mu.Unlock()
-	removed, err := n.removeResident(sid, owner)
+	removed, err := n.removeResident(context.Background(), sid, owner)
 	n.mu.Lock()
 	delete(n.removing, sid)
 	if err == nil {

@@ -21,6 +21,7 @@ const (
 	defaultSpans     = 256
 	spanLimit        = 4096
 	maxBreakdownKeys = 64
+	maxCounterKeys   = 16
 )
 
 // Recorder retains a bounded prefix of completed spans. A nil recorder disables tracing.
@@ -35,6 +36,7 @@ type Recorder struct {
 	spans       []SpanRecord
 	dropped     uint64
 	totals      map[phase]int64
+	counters    map[phase]int64
 	otherMicros int64
 	hasOther    bool
 }
@@ -142,7 +144,9 @@ func (r *Recorder) record(cat, name string, start, dur time.Duration, key string
 	deliver := r.observe != nil && len(r.spans) < r.maxSpans
 	if r.spans == nil {
 		r.spans = make([]SpanRecord, 0, r.maxSpans)
-		r.totals = make(map[phase]int64, min(r.maxSpans, maxBreakdownKeys-1))
+		if r.totals == nil {
+			r.totals = make(map[phase]int64, min(r.maxSpans, maxBreakdownKeys-1))
+		}
 	}
 	if len(r.spans) < r.maxSpans {
 		r.spans = append(r.spans, SpanRecord{
@@ -153,14 +157,7 @@ func (r *Recorder) record(cat, name string, start, dur time.Duration, key string
 		r.dropped++
 	}
 
-	p := phase{cat, name}
-	total, known := r.totals[p]
-	if !known && len(r.totals) >= maxBreakdownKeys-1 {
-		r.hasOther = true
-		r.otherMicros = addMicros(r.otherMicros, us)
-	} else {
-		r.totals[p] = addMicros(total, us)
-	}
+	r.addDuration(phase{cat, name}, us)
 	r.mu.Unlock()
 	if deliver {
 		at := r.epoch.Add(start)
@@ -168,7 +165,53 @@ func (r *Recorder) record(cat, name string, start, dur time.Duration, key string
 	}
 }
 
+func (r *Recorder) addDuration(p phase, us int64) {
+	total, known := r.totals[p]
+	if !known && len(r.totals) >= maxBreakdownKeys-1 {
+		r.hasOther = true
+		r.otherMicros = addMicros(r.otherMicros, us)
+	} else {
+		r.totals[p] = addMicros(total, us)
+	}
+}
+
 func addMicros(sum, us int64) int64 { return sum + min(us, math.MaxInt64-sum) }
+
+// RetainsBreakdown reports whether local counters and peer timings are wanted.
+// Streaming spans to an observer does not opt in to diagnostic headers.
+func (r *Recorder) RetainsBreakdown() bool { return r != nil && !r.streamOnly }
+
+// AddCounter records a nonnegative quantity, never a duration. Counters
+// have a separate bound so a busy pager cannot crowd out lifecycle phases.
+func (r *Recorder) AddCounter(category, name string, value int64) {
+	if !r.RetainsBreakdown() || value < 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := phase{category, name}
+	total, known := r.counters[p]
+	if !known && len(r.counters) >= maxCounterKeys {
+		return
+	}
+	if r.counters == nil {
+		r.counters = make(map[phase]int64)
+	}
+	r.counters[p] = addMicros(total, value)
+}
+
+// AddTiming merges a peer's elapsed time without inventing a local timestamp.
+func (r *Recorder) AddTiming(category, name string, micros int64) {
+	if !r.RetainsBreakdown() || micros < 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.totals == nil {
+		r.totals = make(map[phase]int64)
+	}
+	r.addDuration(phase{category, name}, micros)
+}
 
 // Appends never change the published prefix. Readers can copy or encode it
 // outside the lock with the drop count from the same instant.
@@ -194,14 +237,18 @@ func (r *Recorder) Spans() []SpanRecord {
 
 // Breakdown sums microseconds for all completed spans, even dropped ones.
 // The first 63 category/name pairs keep their own totals; the rest share
-// "other". Totals saturate rather than wrap.
+// "other". Totals saturate rather than wrap. Keys prefixed with "count/"
+// are raw counters, not microseconds.
 func (r *Recorder) Breakdown() map[string]int64 {
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make(map[string]int64, len(r.totals)+1)
+	out := make(map[string]int64, len(r.totals)+len(r.counters)+1)
+	for p, value := range r.counters {
+		out["count/"+p.cat+"/"+p.name] = value
+	}
 	for p, us := range r.totals {
 		key := p.cat + "/" + p.name
 		out[key] = addMicros(out[key], us)

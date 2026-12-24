@@ -11,7 +11,6 @@ import (
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"log"
-	"path/filepath"
 	"time"
 )
 
@@ -466,7 +465,7 @@ func (a *Agent) suspensionStage(ctx context.Context, q command, i core.Instance,
 	if (stage != "running" || r.Stage != "running") && (stage == "captured" || stage == "restored" || stage == "paused" || stage == "hibernated" || stage == "running" || stage == "remote-published" || stage == "remote-hibernated" || stage == "remote-imported") {
 		payload, _ := json.Marshal(next)
 		data, _ := json.Marshal(witnessEnvelope{SHA256: digestPayload(payload), Payload: payload})
-		if err = writePrivateAtomic(filepath.Join(a.cfg.StateDir, "outcomes"), digestPayload([]byte(q.Key+":"+stage))+".suspension.json", data); err != nil {
+		if err = a.writeOutcome(digestPayload([]byte(q.Key+":"+stage))+".suspension.json", data); err != nil {
 			logSuspensionFailure(ctx, i, q.Key, stage, "stage-witness-write", err)
 			return err
 		}
@@ -1025,7 +1024,7 @@ func (a *Agent) unwindPreCaptureHibernate(ctx context.Context, q command, i core
 	}
 	payload, _ := json.Marshal(next)
 	witness, _ := json.Marshal(witnessEnvelope{SHA256: digestPayload(payload), Payload: payload})
-	if err = writePrivateAtomic(filepath.Join(a.cfg.StateDir, "outcomes"), digestPayload([]byte(q.Key+":"+targetPhase))+".suspension.json", witness); err != nil {
+	if err = a.writeOutcome(digestPayload([]byte(q.Key+":"+targetPhase))+".suspension.json", witness); err != nil {
 		logSuspensionFailure(ctx, i, q.Key, targetPhase, "pre-capture-witness-write", err)
 		return response{}, false
 	}
