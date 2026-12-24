@@ -91,6 +91,8 @@ func openCheckpointSource(root *os.Root, path string) (*os.File, error) {
 
 const checkpointUsageAttr = "user.cellglen.checkpoint-copy-bytes"
 
+var setCheckpointXattr = unix.Setxattr
+
 func checkpointUsageXattr(path string) (checkpointCopyUsage, bool, error) {
 	var buf [32]byte
 	n, err := unix.Getxattr(path, checkpointUsageAttr, buf[:])
@@ -119,7 +121,7 @@ func setCheckpointUsage(path string, stats checkpointCopyUsage) error {
 		buf[0] = 'f'
 		buf = strconv.AppendInt(buf, stats.ApproxBytesUsed, 10)
 	}
-	err := unix.Setxattr(path, checkpointUsageAttr, buf, 0)
+	err := setCheckpointXattr(path, checkpointUsageAttr, buf, 0)
 	if errors.Is(err, unix.ENOTSUP) {
 		return nil // List and budget accounting conservatively charge the tree.
 	}

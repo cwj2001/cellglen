@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -106,33 +107,87 @@ func TestWorkspaceCheckpointFreeSpaceHeadroom(t *testing.T) {
 	checkNoCheckpointTemps(t, c.stateDir)
 }
 
-func TestWorkspaceCheckpointReflinkCopyMode(t *testing.T) {
-	c, err := NewWorkspaceCheckpointer(WorkspaceCheckpointConfig{Root: t.TempDir(), StateDir: t.TempDir(), MaxFullCopyBytes: 1})
-	checkpointOK(t, err)
-	path := filepath.Join(c.root, "file")
-	checkpointOK(t, os.WriteFile(path, []byte("original"), 0o600))
-	in, err := os.Open(path)
-	checkpointOK(t, err)
+func copyCheckpointCloneFDs(dst, src int) error {
+	// The checkpoint code owns the supplied descriptors.
+	src, err := unix.Dup(src)
+	if err != nil {
+		return err
+	}
+	in := os.NewFile(uintptr(src), "reflink source")
 	defer in.Close()
-	probe, err := os.CreateTemp(c.stateDir, "probe-")
-	checkpointOK(t, err)
-	defer probe.Close()
-	if err := unix.IoctlFileClone(int(probe.Fd()), int(in.Fd())); err != nil {
-		t.Skipf("filesystem has no reflink support: %v", err)
+	dst, err = unix.Dup(dst)
+	if err != nil {
+		return err
 	}
-	saved, err := c.Create("cloned")
-	checkpointOK(t, err)
-	if saved.CopyMode != checkpointModeReflink || saved.ApproxBytesUsed != 0 {
-		t.Fatalf("reflink did not bypass the one-byte fallback budget: %+v", saved)
+	out := os.NewFile(uintptr(dst), "reflink destination")
+	_, err = io.Copy(out, in)
+	return errors.Join(err, out.Close())
+}
+
+func TestWorkspaceCheckpointReflinkCopyMode(t *testing.T) {
+	for _, mode := range []string{"real-xattrs", "no-xattrs"} {
+		t.Run(mode, func(t *testing.T) {
+			c, err := NewWorkspaceCheckpointer(WorkspaceCheckpointConfig{Root: t.TempDir(), StateDir: t.TempDir(), MaxFullCopyBytes: 1})
+			checkpointOK(t, err)
+			path := filepath.Join(c.root, "file")
+			checkpointOK(t, os.WriteFile(path, []byte("original"), 0o600))
+			in, err := os.Open(path)
+			checkpointOK(t, err)
+			probe, err := os.CreateTemp(c.stateDir, "probe-")
+			if err != nil {
+				in.Close()
+				t.Fatal(err)
+			}
+			cloneErr := unix.IoctlFileClone(int(probe.Fd()), int(in.Fd()))
+			// Keep no live workspace inode open across the test's restore.
+			checkpointOK(t, errors.Join(probe.Close(), in.Close(), os.Remove(probe.Name())))
+			if err := cloneErr; err != nil {
+				switch {
+				case errors.Is(err, unix.EOPNOTSUPP), errors.Is(err, unix.EXDEV), errors.Is(err, unix.ENOTTY),
+					errors.Is(err, unix.ENOSYS), errors.Is(err, unix.EINVAL), errors.Is(err, unix.EPERM):
+					original := ficlone
+					t.Cleanup(func() { ficlone = original })
+					ficlone = copyCheckpointCloneFDs
+				default:
+					t.Fatal(err)
+				}
+			}
+			if mode == "no-xattrs" {
+				original := setCheckpointXattr
+				t.Cleanup(func() { setCheckpointXattr = original })
+				setCheckpointXattr = func(string, string, []byte, int) error { return unix.ENOTSUP }
+			}
+			saved, err := c.Create("cloned")
+			checkpointOK(t, err)
+			if saved.CopyMode != checkpointModeReflink || saved.ApproxBytesUsed != 0 {
+				t.Fatalf("reflink did not bypass the one-byte fallback budget: %+v", saved)
+			}
+			if mode == "no-xattrs" {
+				items, err := c.List()
+				checkpointOK(t, err)
+				if len(items) != 1 || items[0].CopyMode != checkpointModeFullCopy || items[0].ApproxBytesUsed != int64(len("original")) {
+					t.Fatalf("unrecorded clone must be charged conservatively on later scans: %+v", items)
+				}
+				t.Run("charge-existing-checkpoint", func(t *testing.T) {
+					forceFullCheckpointCopies(t)
+					limit := c.pool.limit
+					t.Cleanup(func() { c.pool.limit = limit })
+					c.pool.limit = int64(len("original")) // The new copy would fit on its own.
+					if _, err := c.Create("too-large"); !errors.Is(err, errCheckpointCopyBudget) {
+						t.Fatalf("unrecorded clone did not consume the pool budget: %v", err)
+					}
+				})
+			}
+			checkpointOK(t, os.WriteFile(path, []byte("changed"), 0o600))
+			checkpointOK(t, c.Restore("cloned"))
+			checkFileContents(t, path, "original")
+		})
 	}
-	checkpointOK(t, os.WriteFile(path, []byte("changed"), 0o600))
-	checkpointOK(t, c.Restore("cloned"))
-	checkFileContents(t, path, "original")
 }
 
 func TestServerWorkspaceCheckpointBudgetSharedAndReopened(t *testing.T) {
 	forceFullCheckpointCopies(t)
-	base := t.TempDir()
+	base := checkpointHTTPRoot(t)
 	a, b := filepath.Join(base, "a"), filepath.Join(base, "b")
 	for _, root := range []string{a, b} {
 		checkpointOK(t, os.Mkdir(root, 0o700))
@@ -177,7 +232,9 @@ func TestServerWorkspaceCheckpointBudgetSharedAndReopened(t *testing.T) {
 
 	// A new envd has not opened the winner's root. Even a legacy checkpoint
 	// with no copy receipt must be discovered and consume the shared budget.
-	checkpointOK(t, unix.Removexattr(filepath.Join(winner.snapshots, "save"), checkpointUsageAttr))
+	if err := unix.Removexattr(filepath.Join(winner.snapshots, "save"), checkpointUsageAttr); !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.ENODATA) {
+		checkpointOK(t, err)
+	}
 	reopened := &Server{cfg: cfg}
 	cl, err := reopened.workspaceCheckpointer(loser.root)
 	checkpointOK(t, err)
@@ -188,7 +245,29 @@ func TestServerWorkspaceCheckpointBudgetSharedAndReopened(t *testing.T) {
 	checkNoCheckpointTemps(t, cl.stateDir)
 }
 
-func TestWorkspaceCheckpointRestoreRejectsMountBoundaries(t *testing.T) {
+type checkpointTestMount struct {
+	path, device string
+}
+
+func fakeCheckpointMounts(t *testing.T) func(...checkpointTestMount) {
+	t.Helper()
+	mountInfo := filepath.Join(t.TempDir(), "mountinfo")
+	original := openCheckpointMountInfo
+	t.Cleanup(func() { openCheckpointMountInfo = original })
+	openCheckpointMountInfo = func() (*os.File, error) { return os.Open(mountInfo) }
+	return func(mounts ...checkpointTestMount) {
+		t.Helper()
+		var info strings.Builder
+		info.WriteString("24 1 8:1 / / rw - xfs /dev/test rw\n")
+		for i, m := range mounts {
+			path := strings.ReplaceAll(m.path, " ", `\040`)
+			fmt.Fprintf(&info, "%d 24 %s / %s rw - tmpfs tmpfs rw\n", 25+i, m.device, path)
+		}
+		checkpointOK(t, os.WriteFile(mountInfo, []byte(info.String()), 0o600))
+	}
+}
+
+func TestWorkspaceCheckpointRejectsMountBoundaries(t *testing.T) {
 	c := checkpointFixture(t, 0)
 	nested := filepath.Join(c.root, "mount here")
 	checkpointOK(t, os.Mkdir(nested, 0o700))
@@ -197,11 +276,14 @@ func TestWorkspaceCheckpointRestoreRejectsMountBoundaries(t *testing.T) {
 	_, err := c.Create("save")
 	checkpointOK(t, err)
 	checkpointOK(t, os.WriteFile(live, []byte("live"), 0o600))
-	before := checkpointTree(t, c.root)
-	mountInfo := filepath.Join(t.TempDir(), "mountinfo")
-	original := openCheckpointMountInfo
-	t.Cleanup(func() { openCheckpointMountInfo = original })
-	openCheckpointMountInfo = func() (*os.File, error) { return os.Open(mountInfo) }
+	before, stateBefore := checkpointTree(t, c.root), checkpointTree(t, c.stateDir)
+	setMounts := fakeCheckpointMounts(t)
+	original := ficlone
+	t.Cleanup(func() { ficlone = original })
+	ficlone = func(int, int) error {
+		t.Error("mount boundary validation allowed copying")
+		return errors.ErrUnsupported
+	}
 	for _, tc := range []struct{ name, path, dev string }{
 		{"workspace mountpoint", c.root, "0:42"},
 		{"nested same-device bind", nested, "8:1"},
@@ -209,18 +291,21 @@ func TestWorkspaceCheckpointRestoreRejectsMountBoundaries(t *testing.T) {
 		{"mounted checkpoint data", filepath.Join(c.snapshots, "save"), "0:42"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const rootMount = "24 1 8:1 / / rw - xfs /dev/test rw\n"
-			entry := fmt.Sprintf("25 24 %s / %s rw - tmpfs tmpfs rw\n", tc.dev, strings.ReplaceAll(tc.path, " ", `\040`))
-			checkpointOK(t, os.WriteFile(mountInfo, []byte(rootMount+entry), 0o600))
-			w := httptest.NewRecorder()
+			setMounts(checkpointTestMount{tc.path, tc.dev})
+			create := httptest.NewRecorder()
+			c.CreateWorkspaceCheckpoint(create, httptest.NewRequest(http.MethodPost, checkpointRoute, strings.NewReader(`{"name":"save"}`)))
+			checkCheckpointHTTPError(t, create, http.StatusConflict, "workspace checkpoint crosses a mount boundary")
+			restore := httptest.NewRecorder()
 			r := httptest.NewRequest(http.MethodPost, checkpointRoute+"/save/restore", nil)
 			r.SetPathValue("name", "save")
-			c.RestoreWorkspaceCheckpoint(w, r)
-			checkCheckpointHTTPError(t, w, http.StatusConflict, "workspace checkpoint crosses a mount boundary")
+			c.RestoreWorkspaceCheckpoint(restore, r)
+			checkCheckpointHTTPError(t, restore, http.StatusConflict, "workspace checkpoint crosses a mount boundary")
 			if got := checkpointTree(t, c.root); !maps.Equal(before, got) {
 				t.Fatalf("mount boundary rejection modified live data: %v", got)
 			}
-			checkNoCheckpointTemps(t, c.stateDir)
+			if got := checkpointTree(t, c.stateDir); !maps.Equal(stateBefore, got) {
+				t.Fatalf("mount boundary rejection modified checkpoints: %v", got)
+			}
 		})
 	}
 }

@@ -241,19 +241,32 @@ func TestWorkspaceCheckpointLinkChains(t *testing.T) {
 func TestWorkspaceCheckpointCrossDeviceRestore(t *testing.T) {
 	state, err := os.MkdirTemp("/dev/shm", "checkpoints-")
 	if err != nil {
-		t.Skipf("no temporary filesystem: %v", err)
+		state = t.TempDir()
+	} else {
+		t.Cleanup(func() { os.RemoveAll(state) })
 	}
-	t.Cleanup(func() { os.RemoveAll(state) })
-	c, err := NewWorkspaceCheckpointer(WorkspaceCheckpointConfig{Root: t.TempDir(), StateDir: state})
+	root := filepath.Join(t.TempDir(), "workspace")
+	checkpointOK(t, os.Mkdir(root, 0o700))
+	c, err := NewWorkspaceCheckpointer(WorkspaceCheckpointConfig{Root: root, StateDir: state})
 	checkpointOK(t, err)
-	same, err := sameDevice(c.root, state)
+	same, err := sameDevice(c.root, c.stateDir)
 	checkpointOK(t, err)
 	if same {
-		t.Skip("test directories share a mount")
+		// Model only the state mount boundary; still stage on the live mount
+		// and use the kernel's atomic directory exchange.
+		original := checkpointSameDevice
+		t.Cleanup(func() { checkpointSameDevice = original })
+		checkpointSameDevice = func(a, b string) (bool, error) {
+			if a == c.root && b == c.stateDir {
+				return false, nil
+			}
+			return original(a, b)
+		}
 	}
 	dir := filepath.Join(c.root, "d1", "d2")
 	checkpointOK(t, os.MkdirAll(dir, 0o700))
 	checkpointOK(t, os.Symlink("../..", filepath.Join(dir, "shallow")))
+	checkpointOK(t, os.WriteFile(filepath.Join(dir, "saved"), []byte("snapshot payload"), 0o600))
 	_, err = c.Create("saved")
 	checkpointOK(t, err)
 	checkpointOK(t, os.RemoveAll(dir))
@@ -267,9 +280,15 @@ func TestWorkspaceCheckpointCrossDeviceRestore(t *testing.T) {
 	if err := c.Restore("saved"); !errors.Is(err, ErrCheckpointSymlinkEscape) {
 		t.Fatalf("restore unsafe snapshot: %v", err)
 	}
-	if data, err := os.ReadFile(live); err != nil || string(data) != "keep" {
-		t.Fatalf("failed staging lost the live workspace: %v", err)
+	checkFileContents(t, live, "keep")
+	failed, err := os.Stat(c.root)
+	checkpointOK(t, err)
+	if !os.SameFile(before, failed) {
+		t.Fatal("failed staging replaced the live directory")
 	}
+	spill := checkpointSpillDir(c.root)
+	checkNoCheckpointTemps(t, spill)
+	checkNoCheckpointTemps(t, c.stateDir)
 	checkpointOK(t, os.Remove(bad))
 	checkpointOK(t, c.Restore("saved"))
 	after, err := os.Stat(c.root)
@@ -277,9 +296,15 @@ func TestWorkspaceCheckpointCrossDeviceRestore(t *testing.T) {
 	if os.SameFile(before, after) {
 		t.Fatal("restore did not swap in the staged directory")
 	}
+	if _, err := os.Lstat(live); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("previous live entry remains after exchange: %v", err)
+	}
 	if target, err := os.Readlink(filepath.Join(dir, "shallow")); err != nil || target != "../.." {
 		t.Fatalf("restored link: %q, %v", target, err)
 	}
+	checkFileContents(t, filepath.Join(dir, "saved"), "snapshot payload")
+	checkNoCheckpointTemps(t, spill)
+	checkNoCheckpointTemps(t, c.stateDir)
 }
 
 func TestWorkspaceCheckpointStageFailure(t *testing.T) {
@@ -341,6 +366,9 @@ func TestWorkspaceCheckpointNestedState(t *testing.T) {
 			state := filepath.Join(root, nested)
 			c, err := NewWorkspaceCheckpointer(WorkspaceCheckpointConfig{Root: root, StateDir: state})
 			checkpointOK(t, err)
+			setMounts := fakeCheckpointMounts(t)
+			rootMount := checkpointTestMount{c.root, "0:42"}
+			setMounts(rootMount)
 			marker := filepath.Join(state, "marker")
 			sibling := filepath.Join(filepath.Dir(state), "sibling")
 			checkpointOK(t, os.WriteFile(marker, []byte("initial"), 0o600))
@@ -353,7 +381,28 @@ func TestWorkspaceCheckpointNestedState(t *testing.T) {
 			checkpointOK(t, os.WriteFile(marker, []byte("preserved"), 0o600))
 			checkpointOK(t, os.Remove(sibling))
 			checkpointOK(t, os.Mkdir(sibling+"-extra", 0o700))
+			before := checkpointTree(t, c.root)
+			for _, path := range []string{c.stateDir, sibling + "-extra"} {
+				setMounts(rootMount, checkpointTestMount{path, "0:43"})
+				if _, err := c.Create("base"); !errors.Is(err, errCheckpointMountBoundary) {
+					t.Fatalf("created checkpoint across nested mount %s: %v", path, err)
+				}
+				if err := c.Restore("base"); !errors.Is(err, errCheckpointMountBoundary) {
+					t.Fatalf("restored checkpoint across nested mount %s: %v", path, err)
+				}
+				if got := checkpointTree(t, c.root); !maps.Equal(before, got) {
+					t.Fatalf("nested mount rejection modified workspace: %v", got)
+				}
+			}
+			setMounts(rootMount)
+			stateBefore, err := os.Stat(state)
+			checkpointOK(t, err)
 			checkpointOK(t, c.Restore("base"))
+			stateAfter, err := os.Stat(state)
+			checkpointOK(t, err)
+			if !os.SameFile(stateBefore, stateAfter) {
+				t.Fatal("restore moved nested state")
+			}
 			for path, want := range map[string]string{marker: "preserved", sibling: "saved"} {
 				got, err := os.ReadFile(path)
 				checkpointOK(t, err)
@@ -393,39 +442,102 @@ func TestWorkspaceCheckpointSwapFailure(t *testing.T) {
 	checkNoCheckpointTemps(t, state)
 }
 
-func TestWorkspaceCheckpointRollbackRetainsBackup(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("requires enforcement of directory write permissions")
-	}
-	root := t.TempDir()
-	dir := filepath.Join(root, "a")
-	cfg := WorkspaceCheckpointConfig{Root: root, StateDir: filepath.Join(dir, ".state")}
-	c, err := NewWorkspaceCheckpointer(cfg)
-	checkpointOK(t, err)
-	t.Cleanup(func() { os.Chmod(dir, 0o700) })
-	checkpointOK(t, os.WriteFile(filepath.Join(root, "z"), nil, 0o600))
-	_, err = c.Create("saved")
-	checkpointOK(t, err)
-	checkpointOK(t, os.WriteFile(filepath.Join(dir, "live"), []byte("keep"), 0o600))
-	// Installing "a" makes it read-only; moving "z" out of the read-only stage
-	// then fails, and rollback cannot put the live file back into "a".
-	saved := filepath.Join(c.snapshots, "saved")
-	checkpointOK(t, os.Chmod(filepath.Join(saved, "a"), 0o555))
-	checkpointOK(t, os.Chmod(saved, 0o555))
-	t.Cleanup(func() { os.Chmod(saved, 0o700) })
-	if err := c.Restore("saved"); err == nil || !strings.Contains(err.Error(), "rollback") {
-		t.Fatalf("missing rollback failure: %v", err)
-	}
-	checkpointOK(t, os.Chmod(dir, 0o700))
-	_, err = NewWorkspaceCheckpointer(cfg) // Startup cleanup must not sweep the backup.
-	checkpointOK(t, err)
-	backups, err := filepath.Glob(filepath.Join(c.stateDir, "*", "a", "live"))
-	checkpointOK(t, err)
-	if len(backups) != 1 {
-		t.Fatalf("expected one recoverable live file, got %v", backups)
-	}
-	if data, err := os.ReadFile(backups[0]); err != nil || string(data) != "keep" {
-		t.Fatalf("lost live file: %v", err)
+func TestWorkspaceCheckpointReadOnlyRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failUndo bool
+	}{{"restore-live-tree", false}, {"retain-backup", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "a")
+			cfg := WorkspaceCheckpointConfig{Root: root, StateDir: filepath.Join(dir, ".state")}
+			c, err := NewWorkspaceCheckpointer(cfg)
+			checkpointOK(t, err)
+			t.Cleanup(func() { checkpointOK(t, removeCheckpointTree(c.root)) })
+			file, last := filepath.Join(dir, "file"), filepath.Join(root, "z")
+			whole := filepath.Join(dir, "whole")
+			marker := filepath.Join(c.stateDir, "marker")
+			checkpointOK(t, os.Mkdir(whole, 0o700))
+			checkpointOK(t, os.WriteFile(filepath.Join(whole, "saved"), []byte("saved"), 0o600))
+			checkpointOK(t, os.WriteFile(file, []byte("saved"), 0o600))
+			checkpointOK(t, os.WriteFile(last, []byte("saved z"), 0o600))
+			checkpointOK(t, os.Chmod(dir, 0o500))
+			checkpointOK(t, os.Chmod(root, 0o555))
+			_, err = c.Create("saved")
+			checkpointOK(t, err)
+			checkpointOK(t, os.Remove(filepath.Join(whole, "saved")))
+			checkpointOK(t, os.WriteFile(filepath.Join(whole, "live"), []byte("live dir"), 0o600))
+			checkpointOK(t, os.Chmod(whole, 0o555))
+			checkpointOK(t, os.WriteFile(file, []byte("live"), 0o640))
+			checkpointOK(t, os.Chmod(file, 0o640))
+			checkpointOK(t, os.WriteFile(last, []byte("live z"), 0o600))
+			checkpointOK(t, os.WriteFile(marker, []byte("preserved"), 0o600))
+			checkpointOK(t, os.Chmod(dir, 0o555|fs.ModeSticky))
+			checkpointOK(t, os.Chmod(root, 0o500))
+			before := checkpointTree(t, root)
+			failInstall, failUndo := errors.New("install failed"), errors.New("rollback rename failed")
+			original := checkpointRename
+			t.Cleanup(func() { checkpointRename = original })
+			checkpointRename = func(from, to string) error {
+				if to == last {
+					switch parent := filepath.Base(filepath.Dir(from)); {
+					case strings.HasPrefix(parent, ".tmp-"):
+						checkFileContents(t, file, "saved") // A real partial install must happen first.
+						backups, err := filepath.Glob(filepath.Join(c.stateDir, ".backup-*"))
+						checkpointOK(t, err)
+						if len(backups) != 1 {
+							t.Fatalf("want one in-use backup, got %v", backups)
+						}
+						for _, path := range []string{filepath.Dir(from), backups[0], filepath.Join(backups[0], "a")} {
+							info, err := os.Stat(path)
+							checkpointOK(t, err)
+							if info.Mode().Perm()&0o200 == 0 {
+								t.Fatalf("temporary directory is not writable: %s (%v)", path, info.Mode())
+							}
+						}
+						return failInstall
+					case tc.failUndo && strings.HasPrefix(parent, ".backup-"):
+						return failUndo
+					}
+				}
+				return original(from, to)
+			}
+			err = c.Restore("saved")
+			if !errors.Is(err, failInstall) || errors.Is(err, failUndo) != tc.failUndo {
+				t.Fatalf("unexpected restore/rollback error: %v", err)
+			}
+			checkNoCheckpointTemps(t, c.stateDir)
+			_, err = NewWorkspaceCheckpointer(cfg) // Startup must not sweep a failed rollback's backup.
+			checkpointOK(t, err)
+			backups, err := filepath.Glob(filepath.Join(c.stateDir, ".backup-*"))
+			checkpointOK(t, err)
+			if tc.failUndo {
+				if len(backups) != 1 {
+					t.Fatalf("expected a recoverable backup, got %v", backups)
+				}
+				checkFileContents(t, filepath.Join(backups[0], "a", "file"), "live")
+				checkFileContents(t, filepath.Join(backups[0], "a", "whole", "live"), "live dir")
+				checkFileContents(t, filepath.Join(backups[0], "z"), "live z")
+				return
+			}
+			if len(backups) != 0 {
+				t.Fatalf("successful rollback left backups: %v", backups)
+			}
+			if got := checkpointTree(t, root); !maps.Equal(before, got) {
+				t.Fatalf("failed restore changed live contents or modes: got %v, want %v", got, before)
+			}
+			checkpointRename = original
+			checkpointOK(t, c.Restore("saved"))
+			for path, mode := range map[string]fs.FileMode{root: 0o555, dir: 0o500} {
+				info, err := os.Stat(path)
+				checkpointOK(t, err)
+				if info.Mode() != fs.ModeDir|mode {
+					t.Fatalf("restored %s mode %v, want %v", path, info.Mode(), fs.ModeDir|mode)
+				}
+			}
+			checkFileContents(t, file, "saved")
+			checkFileContents(t, marker, "preserved")
+		})
 	}
 }
 

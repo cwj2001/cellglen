@@ -18,8 +18,18 @@ import (
 
 const checkpointRoute = "/workspace/checkpoints"
 
+func checkpointHTTPRoot(t *testing.T) string {
+	t.Helper()
+	// A runner can set TMPDIR=/dev/shm, but the HTTP API intentionally
+	// disallows guest roots anywhere below /dev, even via a symlink.
+	if checkpointContains("/dev", os.TempDir()) {
+		t.Setenv("TMPDIR", "/tmp")
+	}
+	return t.TempDir()
+}
+
 func TestServerWorkspaceCheckpoints(t *testing.T) {
-	root := t.TempDir()
+	root := checkpointHTTPRoot(t)
 	_, h, user := newTestServer(t, func(cfg *Config) { cfg.WorkspaceCheckpointRoot = root })
 	if r := doReq(t, h, "GET", checkpointRoute, "", nil, nil); r.Code != 401 {
 		t.Fatalf("pre-init list: got %d, want 401", r.Code)
@@ -82,7 +92,14 @@ func TestServerWorkspaceCheckpoints(t *testing.T) {
 		checkpointOK(t, json.Unmarshal(request("POST", "", tc.body, 201).Body.Bytes(), &saved))
 		var list map[string][]WorkspaceCheckpoint
 		checkpointOK(t, json.Unmarshal(request("GET", tc.query, "", 200).Body.Bytes(), &list))
-		if saved.Name != "save" || saved.CreatedAt.IsZero() || !slices.Equal(list["checkpoints"], []WorkspaceCheckpoint{saved}) {
+		want := saved
+		_, hasReceipt, err := checkpointUsageXattr(filepath.Join(defaultCheckpointState(tc.dir), "snapshots", "save"))
+		checkpointOK(t, err)
+		if !hasReceipt {
+			want.CopyMode = checkpointModeFullCopy
+			want.ApproxBytesUsed = int64(len("original"))
+		}
+		if saved.Name != "save" || saved.CreatedAt.IsZero() || !slices.Equal(list["checkpoints"], []WorkspaceCheckpoint{want}) {
 			t.Fatalf("created %+v, listed %+v", saved, list)
 		}
 		switch saved.CopyMode {
@@ -114,13 +131,13 @@ func TestServerWorkspaceCheckpoints(t *testing.T) {
 }
 
 func TestWorkspaceCheckpointRootLimit(t *testing.T) {
-	for _, base := range []string{"/", "/etc", "/proc"} {
+	for _, base := range []string{"/", "/etc", "/proc", "/dev"} {
 		s := &Server{cfg: Config{WorkspaceCheckpointRoot: base}}
 		if _, err := s.workspaceCheckpointer(""); err != errInvalidCheckpointRoot {
 			t.Fatalf("unsafe configured root %q: %v", base, err)
 		}
 	}
-	root := t.TempDir()
+	root := checkpointHTTPRoot(t)
 	s, h, user := newTestServer(t, func(cfg *Config) { cfg.WorkspaceCheckpointRoot = root })
 	initTestServer(t, h, testTokenA, user, root, nil)
 	list := func(dir string, want int) {
@@ -148,7 +165,7 @@ func TestWorkspaceCheckpointRootLimit(t *testing.T) {
 }
 
 func TestServerWorkspaceCheckpointsConcurrent(t *testing.T) {
-	root := t.TempDir()
+	root := checkpointHTTPRoot(t)
 	_, h, user := newTestServer(t, func(cfg *Config) { cfg.WorkspaceCheckpointRoot = root })
 	initTestServer(t, h, testTokenA, user, root, nil)
 	checkpointOK(t, os.WriteFile(filepath.Join(root, "file"), []byte("stable"), 0o600))
