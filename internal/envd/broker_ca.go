@@ -339,6 +339,9 @@ func (s *Server) handleBrokerCA(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized broker CA operation")
 		return
 	}
+	if r.Context().Err() != nil {
+		return // An abandoned host update must not alter guest trust.
+	}
 
 	if req.CAPem == "" {
 		if len(req.EnvVars) > 0 {

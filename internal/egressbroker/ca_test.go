@@ -3,8 +3,11 @@ package egressbroker
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -312,6 +315,34 @@ func TestEphemeralCARenew(t *testing.T) {
 		if _, err := closed.MintLeafCert(host); !errors.Is(err, ErrEphemeralCAClosed) {
 			t.Fatalf("minting with nil or closed CA: %v", err)
 		}
+	}
+}
+
+func TestEphemeralCARenewDoesNotInterruptSelectedTLSLeaf(t *testing.T) {
+	ca := newRenewalTestCA(t)
+	now := ca.Certificate().NotAfter.Add(-24 * time.Hour)
+	ca.now = func() time.Time { return now }
+	const host = "api.example.com"
+	selected, err := ca.mintLeafCertAt(host, now, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := &slotLeafSigner{ca: ca, leaf: selected}
+	key := selected.PrivateKey.(*ecdsa.PrivateKey)
+	if _, err := ca.Renew(); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte("TLS handshake transcript"))
+	sig, err := signer.Sign(rand.Reader, digest[:], crypto.SHA256)
+	if err != nil || !ecdsa.VerifyASN1(signer.Public().(*ecdsa.PublicKey), digest[:], sig) {
+		t.Fatalf("renewal interrupted active TLS handshake signing: %v", err)
+	}
+	if mintTestLeaf(t, ca, host) == selected {
+		t.Fatal("new handshakes still select the retired cached leaf")
+	}
+	ca.releaseLeaf(selected)
+	if key.D.Sign() != 0 || selected.PrivateKey != nil {
+		t.Fatal("retired leaf key survived the last handshake")
 	}
 }
 

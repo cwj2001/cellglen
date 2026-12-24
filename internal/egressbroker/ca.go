@@ -48,6 +48,7 @@ type EphemeralCA struct {
 	key       *ecdsa.PrivateKey
 	leaves    map[string]*tls.Certificate
 	leafOrder []string
+	leafPins  map[*tls.Certificate]leafPin
 	maxLeaves int
 	closed    bool
 }
@@ -84,6 +85,11 @@ func subjectKeyID(pub *ecdsa.PublicKey) ([]byte, error) {
 // sandbox lifecycle. Only the public PEM certificate (CertPEM) is ever shared
 // with the guest's cellglen-envd trust store.
 func GenerateEphemeralCA(sandboxID string) (*EphemeralCA, error) {
+	return GenerateEphemeralCAWithClock(sandboxID, nil)
+}
+
+// GenerateEphemeralCAWithClock uses clock for root and leaf lifetimes.
+func GenerateEphemeralCAWithClock(sandboxID string, clock func() time.Time) (*EphemeralCA, error) {
 	if sandboxID == "" || len(sandboxID) > maxEphemeralCASandboxL || hasASCIIControl(sandboxID) {
 		return nil, errors.New("valid sandboxID required for ephemeral CA")
 	}
@@ -97,6 +103,7 @@ func GenerateEphemeralCA(sandboxID string) (*EphemeralCA, error) {
 		return nil, errors.New("failed computing ephemeral CA key ID")
 	}
 	ca := &EphemeralCA{
+		now:       clock,
 		sandboxID: sandboxID,
 		key:       key,
 		leaves:    make(map[string]*tls.Certificate),
@@ -216,10 +223,10 @@ func (c *EphemeralCA) MintLeafCert(host string) (*tls.Certificate, error) {
 	if c == nil {
 		return nil, ErrEphemeralCAClosed
 	}
-	return c.mintLeafCertAt(host, c.nowUTC())
+	return c.mintLeafCertAt(host, c.nowUTC(), false)
 }
 
-func (c *EphemeralCA) mintLeafCertAt(host string, now time.Time) (*tls.Certificate, error) {
+func (c *EphemeralCA) mintLeafCertAt(host string, now time.Time, pin bool) (*tls.Certificate, error) {
 	canonical, err := egress.CanonicalDomainName(host)
 	if err != nil {
 		return nil, errors.New("invalid leaf certificate hostname")
@@ -233,17 +240,19 @@ func (c *EphemeralCA) mintLeafCertAt(host string, now time.Time) (*tls.Certifica
 			(renewBy.Before(cached.Leaf.NotAfter) || cached.Leaf.NotAfter.Equal(c.cert.NotAfter))
 	}
 
-	c.mu.RLock()
-	if c.closed {
+	if !pin {
+		c.mu.RLock()
+		if c.closed {
+			c.mu.RUnlock()
+			return nil, ErrEphemeralCAClosed
+		}
+		// A leaf capped at root expiry cannot be extended until explicit renewal.
+		if cached := c.leaves[canonical]; usable(cached) {
+			c.mu.RUnlock()
+			return cached, nil
+		}
 		c.mu.RUnlock()
-		return nil, ErrEphemeralCAClosed
 	}
-	// A leaf capped at root expiry cannot be extended until explicit renewal.
-	if cached := c.leaves[canonical]; usable(cached) {
-		c.mu.RUnlock()
-		return cached, nil
-	}
-	c.mu.RUnlock()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -255,9 +264,12 @@ func (c *EphemeralCA) mintLeafCertAt(host string, now time.Time) (*tls.Certifica
 	}
 	if cached := c.leaves[canonical]; cached != nil {
 		if usable(cached) {
+			if pin {
+				c.pinLeafLocked(cached)
+			}
 			return cached, nil
 		}
-		wipeLeafKey(cached)
+		c.retireLeafLocked(cached)
 		delete(c.leaves, canonical)
 		c.leafOrder = slices.DeleteFunc(c.leafOrder, func(host string) bool { return host == canonical })
 	}
@@ -267,6 +279,7 @@ func (c *EphemeralCA) mintLeafCertAt(host string, now time.Time) (*tls.Certifica
 	for len(c.leaves) >= c.maxLeaves && len(c.leafOrder) > 0 {
 		evict := c.leafOrder[0]
 		c.leafOrder = c.leafOrder[1:]
+		c.retireLeafLocked(c.leaves[evict])
 		delete(c.leaves, evict)
 	}
 
@@ -314,7 +327,54 @@ func (c *EphemeralCA) mintLeafCertAt(host string, now time.Time) (*tls.Certifica
 	}
 	c.leaves[canonical] = cert
 	c.leafOrder = append(c.leafOrder, canonical)
+	if pin {
+		c.pinLeafLocked(cert)
+	}
 	return cert, nil
+}
+
+// A TLS handshake that already selected a leaf may still have to sign after
+// its cache entry is retired. Keep its key until handshake completion, unless
+// the entire CA is being closed.
+type leafPin struct {
+	users   int
+	retired bool
+}
+
+func (c *EphemeralCA) pinLeafLocked(leaf *tls.Certificate) {
+	if c.leafPins == nil {
+		c.leafPins = make(map[*tls.Certificate]leafPin)
+	}
+	pin := c.leafPins[leaf]
+	pin.users++
+	c.leafPins[leaf] = pin
+}
+
+func (c *EphemeralCA) releaseLeaf(leaf *tls.Certificate) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pin, ok := c.leafPins[leaf]
+	if !ok {
+		return // CA teardown already wiped the key.
+	}
+	if pin.users == 1 {
+		delete(c.leafPins, leaf)
+		if pin.retired {
+			wipeLeafKey(leaf)
+		}
+		return
+	}
+	pin.users--
+	c.leafPins[leaf] = pin
+}
+
+func (c *EphemeralCA) retireLeafLocked(leaf *tls.Certificate) {
+	if pin, ok := c.leafPins[leaf]; ok {
+		pin.retired = true
+		c.leafPins[leaf] = pin
+		return
+	}
+	wipeLeafKey(leaf)
 }
 
 // Close zeroes the Root CA and all minted leaf private keys in host RAM and
@@ -333,6 +393,10 @@ func (c *EphemeralCA) Close() {
 	c.key = nil
 	c.clearLeavesLocked()
 	c.leaves = nil
+	for leaf := range c.leafPins {
+		wipeLeafKey(leaf)
+	}
+	c.leafPins = nil
 	clear(c.certPEM)
 	c.certPEM = nil
 	c.cert = nil
@@ -340,7 +404,7 @@ func (c *EphemeralCA) Close() {
 
 func (c *EphemeralCA) clearLeavesLocked() {
 	for _, leaf := range c.leaves {
-		wipeLeafKey(leaf)
+		c.retireLeafLocked(leaf)
 	}
 	clear(c.leaves)
 	c.leafOrder = nil

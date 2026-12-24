@@ -354,6 +354,74 @@ func TestBrokerFreshInitAndRestoreCASync(t *testing.T) {
 	}
 }
 
+func TestRefreshBrokerCAPinsLiveReceiptAndDoesNotFollowRedirects(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, "networks"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	i := core.Instance{ID: "renew-vm", AccessToken: strings.Repeat("t", 64),
+		Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24985}}}
+	var err error
+	i.Egress, err = egress.Resolve(egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Deny, CredentialRoutes: []string{"test"}},
+		egress.Request{Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: []string{"test"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const slot = 3
+	receipt := firecracker.NetworkReceipt{Version: 1, Birth: "renew-birth", BootID: "00000000-0000-0000-0000-000000000001",
+		NamespaceDevice: 2, NamespaceInode: 3, Generation: 1, CompilerVersion: egress.CompilerVersion, PolicyDigest: i.Egress.Digest,
+		PlanDigest: strings.Repeat("a", 64), EnforcementDigest: strings.Repeat("b", 64)}
+	peer, err := firecracker.SlotPeerAddr(slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := netip.AddrPortFrom(peer, core.EnvdPort).String()
+	init := BrokerInitData{CAPEM: "public-pem", EnvVars: map[string]string{"TEST_TOKEN": "cg_ph_fixture"}}
+	var requests int
+	client := &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
+		requests++
+		user, password, ok := r.BasicAuth()
+		if r.Method != http.MethodPost || r.URL.Scheme != "http" || r.URL.Host != host || r.URL.Path != "/broker/ca" ||
+			!ok || user != "root" || password != "" || r.Header.Get("X-Access-Token") != i.AccessToken ||
+			r.Header.Get("Content-Type") != "application/json" {
+			t.Fatal("renewal request did not use the authenticated host-only guest endpoint")
+		}
+		var body struct {
+			CAPEM   string            `json:"caPem"`
+			EnvVars map[string]string `json:"envVars"`
+		}
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil || body.CAPEM != init.CAPEM || len(body.EnvVars) != 1 || body.EnvVars["TEST_TOKEN"] != init.EnvVars["TEST_TOKEN"] {
+			t.Fatal("renewal request carried unexpected data")
+		}
+		res := &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}
+		if requests == 2 {
+			res.StatusCode = http.StatusTemporaryRedirect
+			res.Header = http.Header{"Location": {"http://elsewhere.invalid/broker/ca"}}
+		}
+		return res, nil
+	})}
+	f := &Firecracker{w: &Worker{config: Config{Home: home}, client: client}}
+	if err := f.writeNetwork(i.ID, fcNetwork{Index: slot, Receipt: receipt}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RefreshBrokerCA(t.Context(), i, slot, receipt, init); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RefreshBrokerCA(t.Context(), i, slot, receipt, init); err == nil || requests != 2 {
+		t.Fatal("renewal followed or accepted a guest redirect")
+	}
+	replacement := receipt
+	replacement.Generation++
+	if err := f.writeNetwork(i.ID, fcNetwork{Index: slot, Receipt: replacement}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.RefreshBrokerCA(t.Context(), i, slot, receipt, init); err == nil || requests != 2 {
+		t.Fatal("renewal contacted a guest after its applied receipt changed")
+	}
+}
+
 func TestGuestNetworkIPv6CredentialRestoreAndStrippedResolverRestore(t *testing.T) {
 	// 1. IPv6 credential-enabled restore succeeds without failing on existing run/platform-network.
 	g := newGuestNetworkFixture(t)

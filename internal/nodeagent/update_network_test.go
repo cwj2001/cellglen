@@ -240,9 +240,9 @@ func TestDynamicCredentialsAndRuntimeUpdateNetwork(t *testing.T) {
 		t.Fatalf("expected UpdateNetwork broker->broker to keep listener bound in-place (no close+rebind): before=%p(%s) after=%p",
 			brokerBeforeUpdate, brokerAddrBefore, brokerAfterUpdate)
 	}
-	if brokerAfterUpdate.policyDigest != updated.Egress.Digest || brokerAfterUpdate.generation != 2 {
+	if brokerAfterUpdate.receipt.PolicyDigest != updated.Egress.Digest || brokerAfterUpdate.receipt.Generation != 2 {
 		t.Fatalf("expected in-place broker binding metadata updated, got digest=%s gen=%d",
-			brokerAfterUpdate.policyDigest, brokerAfterUpdate.generation)
+			brokerAfterUpdate.receipt.PolicyDigest, brokerAfterUpdate.receipt.Generation)
 	}
 	if len(updated.Egress.BrokerHosts) != 1 || updated.Egress.BrokerHosts[0] != "api.stripe.com" {
 		t.Fatalf("expected updated BrokerHosts=[api.stripe.com], got %+v", updated.Egress.BrokerHosts)

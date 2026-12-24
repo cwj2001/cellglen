@@ -27,13 +27,11 @@ type slotBrokerListener interface {
 }
 
 type egressBrokerBinding struct {
-	id           string
-	slot         int
-	birth        string
-	bootID       string
-	policyDigest string
-	generation   uint32
-	listener     slotBrokerListener
+	id        string
+	slot      int
+	receipt   firecracker.NetworkReceipt
+	listener  slotBrokerListener
+	caAttempt *brokerCAAttempt
 }
 
 type sandboxBrokerSession struct {
@@ -45,6 +43,12 @@ type sandboxBrokerSession struct {
 	envVars       map[string]string
 	streamCtx     context.Context
 	streamCancel  context.CancelFunc
+
+	// Renewal scheduling and delivery are guarded by the runtime mutex.
+	caBinding     *egressBrokerBinding
+	caLoopStarted bool
+	caPending     bool
+	caAttempt     *brokerCAAttempt
 }
 
 func (s *sandboxBrokerSession) close() {
@@ -81,7 +85,9 @@ type egressBrokerRuntime struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 
-	listen func(slot int, maxInFlight int, tlsCfg *tls.Config, handler http.Handler) (slotBrokerListener, error)
+	listen      func(slot int, maxInFlight int, tlsCfg *tls.Config, handler http.Handler) (slotBrokerListener, error)
+	newCATimer  func(time.Duration) (<-chan time.Time, func())
+	caPushSlots chan struct{}
 }
 
 var (
@@ -149,17 +155,17 @@ func (a *Agent) recordBrokerAuditEvent(ev egressbroker.AuditEvent) {
 		for _, entry := range b.listeners {
 			if entry.id == ev.SandboxID {
 				slot = entry.slot
-				if entry.birth != "" {
-					birth = entry.birth
+				if entry.receipt.Birth != "" {
+					birth = entry.receipt.Birth
 				}
-				if entry.bootID != "" {
-					bootID = entry.bootID
+				if entry.receipt.BootID != "" {
+					bootID = entry.receipt.BootID
 				}
-				if len(entry.policyDigest) == 64 {
-					policyDigest = entry.policyDigest
+				if len(entry.receipt.PolicyDigest) == 64 {
+					policyDigest = entry.receipt.PolicyDigest
 				}
-				if entry.generation > 0 && entry.generation <= 65535 {
-					gen = entry.generation
+				if entry.receipt.Generation > 0 && entry.receipt.Generation <= 65535 {
+					gen = entry.receipt.Generation
 				}
 				break
 			}
@@ -256,12 +262,14 @@ func (a *Agent) startEgressBroker(parent context.Context) error {
 		return err
 	}
 	a.egressBroker = &egressBrokerRuntime{
-		broker:    broker,
-		listeners: make(map[string]*egressBrokerBinding),
-		sessions:  make(map[string]*sandboxBrokerSession),
-		ctx:       ctx,
-		cancel:    cancel,
-		listen:    defaultEgressBrokerListen,
+		broker:      broker,
+		listeners:   make(map[string]*egressBrokerBinding),
+		sessions:    make(map[string]*sandboxBrokerSession),
+		ctx:         ctx,
+		cancel:      cancel,
+		listen:      defaultEgressBrokerListen,
+		newCATimer:  newBrokerCATimer,
+		caPushSlots: make(chan struct{}, 8),
 	}
 	return nil
 }
@@ -409,7 +417,7 @@ func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []strin
 	if preserveDynamic && len(routes) == 0 && !allowEmptyCA {
 		return nil, nil
 	}
-	ca, err := egressbroker.GenerateEphemeralCA(sandboxID)
+	ca, err := egressbroker.GenerateEphemeralCAWithClock(sandboxID, a.wallTime)
 	if err != nil {
 		egressbroker.ClearDynamicRoutes(validatedDyn)
 		return nil, err
@@ -423,9 +431,7 @@ func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []strin
 			return nil, err
 		}
 	}
-	if prev := b.sessions[sandboxID]; prev != nil {
-		prev.close()
-	}
+	prev := b.sessions[sandboxID]
 	sCtx, sCancel := context.WithCancel(b.ctx)
 	sess := &sandboxBrokerSession{
 		sandboxID:     sandboxID,
@@ -438,6 +444,10 @@ func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []strin
 		streamCancel:  sCancel,
 	}
 	b.sessions[sandboxID] = sess
+	if prev != nil {
+		a.bindBrokerCARenewalLocked(b, sess, prev.caBinding, true)
+		prev.close()
+	}
 	return sess, nil
 }
 
@@ -485,7 +495,7 @@ func (a *Agent) stageSandboxBrokerSession(sandboxID string, routes []string, dyn
 			streamCancel:  sCancel,
 		}, nil
 	}
-	ca, err := egressbroker.GenerateEphemeralCA(sandboxID)
+	ca, err := egressbroker.GenerateEphemeralCAWithClock(sandboxID, a.wallTime)
 	if err != nil {
 		sCancel()
 		egressbroker.ClearDynamicRoutes(validatedDyn)
@@ -525,16 +535,25 @@ func (a *Agent) commitSandboxBrokerSession(sandboxID string, staged *sandboxBrok
 		return
 	}
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		if staged != nil {
+			staged.close()
+		}
+		return
+	}
 	prev := b.sessions[sandboxID]
 	if staged == nil {
 		delete(b.sessions, sandboxID)
 	} else {
 		b.sessions[sandboxID] = staged
+		if prev != nil {
+			// UpdateNetwork has already acknowledged the staged CA.
+			a.bindBrokerCARenewalLocked(b, staged, prev.caBinding, false)
+		}
 	}
-	b.mu.Unlock()
 	if prev != nil {
-		closeOldCA := staged == nil || prev.ca != staged.ca
-		prev.closeWithCA(closeOldCA)
+		prev.closeWithCA(staged == nil || prev.ca != staged.ca)
 	}
 }
 
@@ -604,10 +623,10 @@ func (a *Agent) retireSandboxBrokerSession(sandboxID string) {
 	b.mu.Lock()
 	sess := b.sessions[sandboxID]
 	delete(b.sessions, sandboxID)
-	b.mu.Unlock()
 	if sess != nil {
 		sess.close()
 	}
+	b.mu.Unlock()
 }
 
 // BrokerPortsFor implements worker.BrokerProvider.
@@ -795,8 +814,8 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 		return ErrClosed
 	}
 	if existing, ok := b.listeners[receipt.Birth]; ok && existing.id == id && existing.slot == slot {
-		existing.policyDigest = receipt.PolicyDigest
-		existing.generation = receipt.Generation
+		b.updateBrokerCAReceiptLocked(existing, receipt)
+		a.bindBrokerCARenewalLocked(b, b.sessions[id], existing, phase == "ready" || phase == "paused")
 		b.mu.Unlock()
 		return nil
 	}
@@ -805,6 +824,7 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 		if other.slot == slot && otherBirth != receipt.Birth {
 			stale = append(stale, other)
 			delete(b.listeners, otherBirth)
+			b.unbindBrokerCARenewalLocked(other)
 		}
 	}
 	listenFn := b.listen
@@ -841,15 +861,9 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 		}
 		return errors.Join(firecracker.ErrNetworkIntegrity, errors.New("duplicate egress broker birth"))
 	}
-	b.listeners[birth] = &egressBrokerBinding{
-		id:           id,
-		slot:         slot,
-		birth:        birth,
-		bootID:       receipt.BootID,
-		policyDigest: receipt.PolicyDigest,
-		generation:   receipt.Generation,
-		listener:     ln,
-	}
+	entry := &egressBrokerBinding{id: id, slot: slot, receipt: receipt, listener: ln}
+	b.listeners[birth] = entry
+	a.bindBrokerCARenewalLocked(b, b.sessions[id], entry, phase == "ready" || phase == "paused")
 	b.mu.Unlock()
 	return nil
 }
@@ -862,8 +876,7 @@ func (a *Agent) dropEgressBrokerConnections(slot int, receipt firecracker.Networ
 	b.mu.Lock()
 	entry := b.listeners[receipt.Birth]
 	if entry != nil && (slot == 0 || entry.slot == slot) {
-		entry.policyDigest = receipt.PolicyDigest
-		entry.generation = receipt.Generation
+		b.updateBrokerCAReceiptLocked(entry, receipt)
 		ln := entry.listener
 		b.mu.Unlock()
 		ln.DropConnections()
@@ -881,8 +894,11 @@ func (a *Agent) detachEgressBroker(slot int, birth string) {
 	b.mu.Lock()
 	entry := b.listeners[birth]
 	var retiredSession *sandboxBrokerSession
+	var pendingCA *brokerCAAttempt
 	if entry != nil && (slot == 0 || entry.slot == slot) {
 		delete(b.listeners, birth)
+		pendingCA = entry.caAttempt
+		b.unbindBrokerCARenewalLocked(entry)
 		stillBound := false
 		for _, other := range b.listeners {
 			if other.id == entry.id {
@@ -893,11 +909,19 @@ func (a *Agent) detachEgressBroker(slot int, birth string) {
 		if !stillBound {
 			retiredSession = b.sessions[entry.id]
 			delete(b.sessions, entry.id)
+			if retiredSession != nil {
+				retiredSession.streamCancel()
+			}
 		}
 	} else {
 		entry = nil
 	}
 	b.mu.Unlock()
+	// The worker invokes detach before tearing down/recycling the slot. Do
+	// not let a canceled refresh dial the old slot after it is reusable.
+	if pendingCA != nil {
+		<-pendingCA.done
+	}
 	if entry != nil {
 		_ = entry.listener.Close()
 	}
@@ -925,10 +949,14 @@ func (a *Agent) retireEgressBrokerBindingLocked(id string) {
 		if entry.id == id {
 			removed = append(removed, entry)
 			delete(b.listeners, birth)
+			b.unbindBrokerCARenewalLocked(entry)
 		}
 	}
 	retiredSession := b.sessions[id]
 	delete(b.sessions, id)
+	if retiredSession != nil {
+		retiredSession.streamCancel()
+	}
 	if len(removed) > 0 || retiredSession != nil {
 		b.wg.Add(1)
 	}

@@ -124,6 +124,12 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
 		return refused("egress_not_permitted")
 	}
 
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	defer cancel()
+	if err := a.waitBrokerCAPush(runCtx, i.ID); err != nil {
+		return refused("execution_failed")
+	}
+
 	// Stage any replacement broker session WITHOUT mutating or closing the
 	// currently active session so failures never destroy live static CAs or
 	// per-sandbox cg_ph_ placeholders.
@@ -147,9 +153,6 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
 			EnvVars: envCopy,
 		}
 	}
-
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
-	defer cancel()
 
 	slot, receipt, err := engine.UpdateNetwork(runCtx, i, captured, brokerInit)
 	if err != nil {

@@ -477,11 +477,15 @@ func (b *Broker) hasGrantedRouteForHost(sni string, allowedRoutes []string) bool
 	return false
 }
 
-func mintSlotLeafCert(ca *EphemeralCA, sni string, now time.Time) (*tls.Certificate, error) {
+func mintSlotLeafCert(ctx context.Context, ca *EphemeralCA, sni string, now time.Time) (*tls.Certificate, error) {
 	if ca.now != nil {
-		return ca.MintLeafCert(sni)
+		now = ca.nowUTC()
 	}
-	return ca.mintLeafCertAt(sni, now.UTC())
+	leaf, err := ca.mintLeafCertAt(sni, now.UTC(), ctx != nil)
+	if err == nil && ctx != nil {
+		context.AfterFunc(ctx, func() { ca.releaseLeaf(leaf) })
+	}
+	return leaf, err
 }
 
 // TLS signs after GetConfigForClient returns. Synchronize signing with key
@@ -557,7 +561,7 @@ func (b *Broker) TLSConfigForSlot(handshakeAuth Authorizer) *tls.Config {
 			if grant.CA == nil {
 				return abortHandshake(grant, sni, "ca_unavailable")
 			}
-			leaf, err := mintSlotLeafCert(grant.CA, sni, now)
+			leaf, err := mintSlotLeafCert(hello.Context(), grant.CA, sni, now)
 			if err != nil {
 				return abortHandshake(grant, sni, "ca_unavailable")
 			}
