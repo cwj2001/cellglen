@@ -38,9 +38,10 @@ func fcLearnTemplate(t *testing.T, c *fcTemplateHotCache, path string, offsets .
 	defer func() { fcMust(t, b.Close()) }()
 	buf := make([]byte, fcSparsePageSize)
 	for _, off := range offsets {
-		if ok, err := b.(firecracker.UFFDFastBacking).TryReadAt(buf, off); !ok || err != nil {
-			t.Fatalf("template learner did not serve %d inline: %t, %v", off, ok, err)
+		if ok, err := b.(firecracker.UFFDFastBacking).TryReadAt(buf, off); ok || err != nil {
+			t.Fatalf("template learner did not defer %d to a read worker: %t, %v", off, ok, err)
 		}
+		fcMust(t, b.ReadAt(buf, off))
 	}
 }
 
@@ -103,8 +104,12 @@ func TestFCTemplateHotSetShared(t *testing.T) {
 		}
 		for _, off := range []int64{2*chunk - page, 3 * chunk} {
 			clear(buf)
-			if ok, err := backing.TryReadAt(buf[:2*page], off); !ok || err != nil || !bytes.Equal(buf[:2*page], data[off:off+2*page]) {
-				t.Fatalf("inline partial or cold read at %d: %t, %v", off, ok, err)
+			if ok, err := backing.TryReadAt(buf[:2*page], off); ok || err != nil {
+				t.Fatalf("partial or cold window ran inline at %d: %t, %v", off, ok, err)
+			}
+			fcMust(t, backing.ReadAt(buf[:2*page], off))
+			if !bytes.Equal(buf[:2*page], data[off:off+2*page]) {
+				t.Fatalf("backing read returned wrong bytes at %d", off)
 			}
 		}
 		// The index and all hot reads must work with no descriptor at all.
@@ -231,7 +236,12 @@ func TestFCTemplateHotSetLRU(t *testing.T) {
 		readers.Go(func() {
 			var buf [32]byte
 			for range 512 {
-				if ok, err := second.TryReadAt(buf[:], 0); !ok || err != nil || buf[0] != 2 {
+				clear(buf[:])
+				ok, err := second.TryReadAt(buf[:], 0)
+				if !ok && err == nil {
+					err = second.ReadAt(buf[:], 0)
+				}
+				if err != nil || buf[0] != 2 {
 					t.Errorf("racing copy returned wrong bytes: %t, %v, %d", ok, err, buf[0])
 					return
 				}
@@ -241,12 +251,16 @@ func TestFCTemplateHotSetLRU(t *testing.T) {
 	fcLearnTemplate(t, &c, d, 0)
 	readers.Wait()
 	var buf [1]byte
-	if ok, err := second.TryReadAt(buf[:], 0); !ok || err != nil || buf[0] != 2 || c.bytes > c.maxBytes {
-		t.Fatalf("inline fallback after eviction: %t, %v, byte=%d, cache=%d", ok, err, buf[0], c.bytes)
+	if ok, err := second.TryReadAt(buf[:], 0); ok || err != nil {
+		t.Fatalf("evicted bytes still pinned by active VM: %t, %v", ok, err)
+	}
+	fcMust(t, second.ReadAt(buf[:], 0))
+	if buf[0] != 2 || c.bytes > c.maxBytes {
+		t.Fatalf("evicted backing returned byte=%d, cache=%d", buf[0], c.bytes)
 	}
 	fcMust(t, second.Close())
-	if _, err := second.TryReadAt(buf[:], 0); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("evicted bytes still pinned by active VM: %v", err)
+	if err := second.ReadAt(buf[:], 0); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("evicted bytes did not require the pinned file: %v", err)
 	}
 	if ok, err := first.TryReadAt(buf[:], 0); !ok || err != nil || buf[0] != 1 {
 		t.Fatal("wrong LRU victim")
@@ -256,8 +270,8 @@ func TestFCTemplateHotSetLRU(t *testing.T) {
 	fcLearnTemplate(t, &c, path, 2*chunk, 2*chunk, chunk, 0)
 	limited := fcOpenHotTemplate(t, &c, path)
 	fcMust(t, limited.Close())
-	if _, err := limited.TryReadAt(buf[:], 0); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("third demand exceeded the node budget: %v", err)
+	if ok, err := limited.TryReadAt(buf[:], 0); ok || err != nil {
+		t.Fatalf("third demand exceeded the node budget: %t, %v", ok, err)
 	}
 	for _, i := range []int{1, 2} {
 		if ok, err := limited.TryReadAt(buf[:], int64(i*chunk)); !ok || err != nil || buf[0] != 4 {
@@ -328,8 +342,9 @@ func TestFCTemplateHotSetFullWake(t *testing.T) {
 	defer b.Close()
 	var buf [1]byte
 	for i := range fcMaxTemplateHotChunks + 1 {
-		if ok, err := b.(firecracker.UFFDFastBacking).TryReadAt(buf[:], int64(i*chunk)); !ok || err != nil || buf[0] != 0x4f {
-			t.Fatalf("learning chunk %d: %t, %v, %x", i, ok, err, buf)
+		clear(buf[:])
+		if err := b.ReadAt(buf[:], int64(i*chunk)); err != nil || buf[0] != 0x4f {
+			t.Fatalf("learning chunk %d: %v, %x", i, err, buf)
 		}
 	}
 	c.wg.Wait() // still running, not closed
@@ -346,7 +361,7 @@ func TestFCTemplateHotSetFullWake(t *testing.T) {
 			t.Fatalf("RAM hit at %d: %t, %v", idx, ok, err)
 		}
 	}
-	if _, err := h.TryReadAt(buf[:], fcMaxTemplateHotChunks*chunk); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("template capture exceeded 24 MiB: %v", err)
+	if ok, err := h.TryReadAt(buf[:], fcMaxTemplateHotChunks*chunk); ok || err != nil {
+		t.Fatalf("template capture exceeded 24 MiB: %t, %v", ok, err)
 	}
 }

@@ -1395,6 +1395,47 @@ func TestUFFDSharedPollers(t *testing.T) {
 	uffdCheckResources(t, 0, before, goroutines)
 }
 
+func TestUFFDWarmShardReuseAndFinalClose(t *testing.T) {
+	mem := uffdFile(t, 1, nil)
+	before, goroutines := uffdFDCount(t), runtime.NumGoroutine()
+	start := func(opts ...UFFDOption) *UFFDHandler {
+		b := uffdOpen(t, mem)
+		path := filepath.Join(t.TempDir(), "uffd.sock")
+		h, err := StartUFFDHandler(path, b, UFFDOptions{KeepPollerWarm: true}, opts...)
+		if err != nil {
+			b.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+		return h
+	}
+	anchor, first := start(), start()
+	p := first.poller
+	epoll, wake := p.epollFD, p.wakeFD
+	uffdMust(t, first.Close())
+	// Only the anchor's backing and listener remain; both poller pairs are
+	// live, but the empty shard has no session or polling goroutine.
+	uffdCheckResources(t, 1, before+6, goroutines+1)
+	for _, fd := range []int{epoll, wake} {
+		_, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		uffdMust(t, err)
+	}
+	uffdNextID.Add(uint64(len(uffdPollerPool) - 1))
+	ops := &uffdRecorder{}
+	next := start(withUFFDOps(ops))
+	if next.poller != p || p.epollFD != epoll || p.wakeFD != wake {
+		t.Fatal("empty shard did not reuse its descriptors")
+	}
+	peer := uffdAttach(t, next, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(os.Getpagesize())})
+	uffdSendEvents(t, peer, uffdFault(0))
+	uffdMust(t, unix.Close(peer))
+	uffdWait(t, next.Done())
+	uffdMust(t, next.Err())
+	uffdExpectCalls(t, ops.calls, "zero:0+1")
+	uffdMust(t, anchor.Close())
+	uffdCheckResources(t, 0, before, goroutines)
+}
+
 type uffdBlockingBacking struct {
 	UFFDBacking
 	started, canceled, release chan struct{}
@@ -1530,6 +1571,77 @@ func TestUFFDAsyncInvalidationAndHUP(t *testing.T) {
 	uffdMust(t, h.Err())
 	if len(ops.calls) != len(events) || h.Stats().PagesZeroed != 1 || ops.calls[0].kind != "zero" || ops.calls[len(events)-1].kind != "wake" {
 		t.Fatalf("faults lost before EOF: calls=%d stats=%+v", len(ops.calls), h.Stats())
+	}
+}
+
+type uffdFairCopyOps struct {
+	uffdRecorder
+	started, release chan struct{}
+}
+
+func (o *uffdFairCopyOps) copy(fd int, addr uint64, data []byte) (int64, error) {
+	close(o.started)
+	<-o.release
+	return o.uffdRecorder.copy(fd, addr, data)
+}
+
+func TestUFFDSharedShardYieldsPendingFaults(t *testing.T) {
+	page := uint64(os.Getpagesize())
+	const queued = 80
+	blocked := &uffdBlockingBacking{
+		uffdOpen(t, uffdFile(t, 2, map[int]byte{0: 0x7c})),
+		make(chan struct{}), make(chan struct{}), make(chan struct{}),
+	}
+	ops := &uffdFairCopyOps{started: make(chan struct{}), release: make(chan struct{})}
+	busy := uffdStartTest(t, filepath.Join(t.TempDir(), "busy.sock"), blocked, withUFFDOps(ops))
+	uffdNextID.Add(uint64(len(uffdPollerPool) - 1))
+	sibling := uffdStartTest(t, filepath.Join(t.TempDir(), "sibling.sock"), uffdOpen(t, uffdFile(t, 1, nil)), withUFFDOps(ops))
+	defer close(ops.release)
+	defer close(blocked.release)
+	if sibling.poller != busy.poller {
+		t.Fatal("sibling assigned to a different poller")
+	}
+	busyPeer := uffdAttach(t, busy, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: 2 * page})
+	defer unix.Close(busyPeer)
+	const siblingAddr = uffdTestAddr + 8<<20
+	siblingPeer := uffdAttach(t, sibling, UFFDMemoryMapping{BaseHostVirtAddr: siblingAddr, Size: page})
+	defer unix.Close(siblingPeer)
+	uffdSendEvents(t, busyPeer, uffdFault(0))
+	uffdWait(t, blocked.started)
+	events := make([]uffdMsg, queued+1)
+	for i := range queued {
+		events[i] = uffdFault(0)
+	}
+	// A real REMOVE after the backlog lets the test wait for all queued
+	// faults to have reached the poller, independent of read scheduling.
+	events[queued] = uffdMsg{event: UFFD_EVENT_REMOVE, arg: [3]uint64{uffdTestAddr + page, uffdTestAddr + 2*page}}
+	uffdSendEvents(t, busyPeer, events...)
+	deadline := time.Now().Add(3 * time.Second)
+	for len(busy.RemovedRanges()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("poller did not drain the queued faults and REMOVE")
+		}
+		runtime.Gosched()
+	}
+	uffdMust(t, unix.Shutdown(busyPeer, unix.SHUT_WR))
+	blocked.release <- struct{}{}
+	uffdWait(t, ops.started)
+	uffdSendEvents(t, siblingPeer, uffdMsg{event: UFFD_EVENT_PAGEFAULT, arg: [3]uint64{0, siblingAddr}})
+	uffdMust(t, unix.Shutdown(siblingPeer, unix.SHUT_WR))
+	ops.release <- struct{}{}
+	uffdWait(t, sibling.Done())
+	uffdWait(t, busy.Done())
+	uffdMust(t, sibling.Err())
+	uffdMust(t, busy.Err())
+
+	siblingTurn := -1
+	for i, call := range ops.calls {
+		if call.addr == siblingAddr && call.kind == "zero" {
+			siblingTurn = i
+		}
+	}
+	if siblingTurn < 1 || siblingTurn > uffdFaultsPerTurn+1 || len(ops.calls) != queued+2 || busy.Stats().Faults != queued+1 {
+		t.Fatalf("sibling serviced at call %d of %d; busy stats %+v", siblingTurn, len(ops.calls), busy.Stats())
 	}
 }
 

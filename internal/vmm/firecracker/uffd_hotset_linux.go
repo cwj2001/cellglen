@@ -16,7 +16,7 @@ const (
 // TemplateHotSet shares one immutable table across restores. Eviction drops
 // the bytes even for running VMs; only an in-progress copy retains its view.
 type TemplateHotSet struct {
-	chunks atomic.Pointer[map[uint64][]byte]
+	chunks atomic.Pointer[uffdHotChunks]
 }
 
 // Publish transfers ownership of complete UFFDHotChunkSize windows (the last
@@ -26,11 +26,48 @@ func (s *TemplateHotSet) Publish(chunks map[uint64][]byte) {
 		s.chunks.Store(nil)
 		return
 	}
-	s.chunks.Store(&chunks)
+	table := uffdHotChunks(chunks)
+	s.chunks.Store(&table)
+}
+
+type uffdHotChunks map[uint64][]byte
+
+// window returns a view if one immutable chunk covers the read. Multiple
+// chunks can cover it too, but the caller must assemble them in scratch.
+func (c uffdHotChunks) window(off, n int64) ([]byte, bool) {
+	if c == nil {
+		return nil, false
+	}
+	chunk := c[uint64(off/UFFDHotChunkSize)]
+	start := off % UFFDHotChunkSize
+	if start >= int64(len(chunk)) {
+		return nil, false
+	}
+	if n <= int64(len(chunk))-start {
+		return chunk[start : start+n : start+n], true
+	}
+	for n > int64(len(chunk))-start {
+		if len(chunk) != UFFDHotChunkSize {
+			return nil, false
+		}
+		next := (off/UFFDHotChunkSize + 1) * UFFDHotChunkSize
+		n -= next - off
+		off, start = next, 0
+		chunk = c[uint64(off/UFFDHotChunkSize)]
+	}
+	return nil, true
+}
+
+func (c uffdHotChunks) copyAt(dst []byte, off int64) {
+	for len(dst) != 0 {
+		chunk := c[uint64(off/UFFDHotChunkSize)]
+		n := copy(dst, chunk[off%UFFDHotChunkSize:])
+		off, dst = off+int64(n), dst[n:]
+	}
 }
 
 // HotSetUFFDBacking borrows the hot set and owns the pinned sparse backing.
-// Both RAM hits and local file reads run inline on the poller.
+// Only proven RAM hits run inline; cold windows go to a read worker.
 type HotSetUFFDBacking struct {
 	*SparseFileUFFDBacking
 	Hot *TemplateHotSet
@@ -45,30 +82,39 @@ func (b *HotSetUFFDBacking) PlanBatch(off, n, page int64) (int64, bool, error) {
 	return min(n, max(page, uffdHotPrefetch/page*page)), zero, nil
 }
 
+func (b *HotSetUFFDBacking) hotChunks() uffdHotChunks {
+	if b.Hot != nil {
+		if table := b.Hot.chunks.Load(); table != nil {
+			return *table
+		}
+	}
+	return nil
+}
+
 func (b *HotSetUFFDBacking) TryReadAt(dst []byte, off int64) (bool, error) {
 	if off < 0 || int64(len(dst)) > b.Size()-off {
 		return false, io.ErrUnexpectedEOF
 	}
-	if b.Hot == nil {
-		return b.SparseFileUFFDBacking.TryReadAt(dst, off)
-	}
-	chunks := b.Hot.chunks.Load()
-	for chunks != nil && len(dst) != 0 {
-		chunk := (*chunks)[uint64(off/UFFDHotChunkSize)]
-		start := off % UFFDHotChunkSize
-		if start >= int64(len(chunk)) {
-			break
-		}
-		n := copy(dst, chunk[start:])
-		off, dst = off+int64(n), dst[n:]
-	}
 	if len(dst) == 0 {
 		return true, nil
 	}
-	return b.SparseFileUFFDBacking.TryReadAt(dst, off)
+	chunks := b.hotChunks()
+	view, ok := chunks.window(off, int64(len(dst)))
+	if !ok {
+		return false, nil
+	}
+	if view != nil {
+		copy(dst, view)
+	} else {
+		chunks.copyAt(dst, off)
+	}
+	return true, nil
 }
 
 func (b *HotSetUFFDBacking) ReadAt(dst []byte, off int64) error {
-	_, err := b.TryReadAt(dst, off)
-	return err
+	ok, err := b.TryReadAt(dst, off)
+	if ok || err != nil {
+		return err
+	}
+	return b.SparseFileUFFDBacking.ReadAt(dst, off)
 }
