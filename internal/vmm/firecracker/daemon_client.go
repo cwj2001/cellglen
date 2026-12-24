@@ -60,6 +60,33 @@ func ResolveHelperDaemonSocket(helper string) (string, bool, error) {
 	return daemonAutoSocketPath, false, nil
 }
 
+// ProbeHelperDaemon checks whether the socket will accept a connection from this
+// process and authenticate as the helper. It sends no RPC and never runs sudo.
+// Optional auto-discovery retains the normal fallback when the daemon is absent.
+func ProbeHelperDaemon(ctx context.Context, helper string) error {
+	socketPath, required, err := ResolveHelperDaemonSocket(helper)
+	if err != nil || socketPath == "" {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	conn, err := dialHelperDaemon(ctx, socketPath)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !required && isDaemonAbsentError(err) {
+			return nil
+		}
+		return err
+	}
+	defer conn.Close()
+	if err := verifyHelperDaemonPeer(conn); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
 // HelperDaemonResult holds the output of one vmm-helper daemon RPC.
 type HelperDaemonResult struct {
 	Output []byte
@@ -80,13 +107,16 @@ func CallHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 
 // Linux returns EAGAIN when the Unix socket's listen backlog is full.
 // Retry only the dial, never a possibly dispatched RPC.
-func dialHelperDaemon(ctx context.Context, socketPath string) (net.Conn, error) {
+func dialHelperDaemon(ctx context.Context, socketPath string) (*net.UnixConn, error) {
 	var dialer net.Dialer
 	deadline := time.Now().Add(5 * time.Second)
 	for delay := 2 * time.Millisecond; ; delay = min(2*delay, 50*time.Millisecond) {
 		conn, err := dialer.DialContext(ctx, "unix", socketPath)
+		if err == nil {
+			return conn.(*net.UnixConn), nil
+		}
 		if !errors.Is(err, unix.EAGAIN) || time.Until(deadline) < delay {
-			return conn, err
+			return nil, err
 		}
 		select {
 		case <-ctx.Done():
@@ -118,7 +148,7 @@ func callHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 		return HelperDaemonResult{}, true, false, err
 	}
 
-	rawConn, dialErr := dialHelperDaemon(ctx, socketPath)
+	conn, dialErr := dialHelperDaemon(ctx, socketPath)
 	if dialErr != nil {
 		if !required && isDaemonAbsentError(dialErr) && ctx.Err() == nil {
 			return HelperDaemonResult{}, false, false, nil
@@ -128,20 +158,11 @@ func callHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 		}
 		return HelperDaemonResult{}, true, false, fmt.Errorf("connect vmm-helper daemon %s: %w", socketPath, dialErr)
 	}
-	conn, ok := rawConn.(*net.UnixConn)
-	if !ok {
-		_ = rawConn.Close()
-		return HelperDaemonResult{}, true, false, errors.New("vmm-helper daemon connection is not a unix socket")
-	}
 	defer conn.Close()
 
 	// Mutual authentication: verify server peer UID before sending any payload.
-	cred, credErr := PeerCredentials(conn)
-	if credErr != nil {
-		return HelperDaemonResult{}, true, false, fmt.Errorf("vmm-helper daemon peer credential check failed: %w", credErr)
-	}
-	if cred.Uid != daemonExpectedServerUID {
-		return HelperDaemonResult{}, true, false, fmt.Errorf("vmm-helper daemon peer UID %d does not match expected UID %d", cred.Uid, daemonExpectedServerUID)
+	if err := verifyHelperDaemonPeer(conn); err != nil {
+		return HelperDaemonResult{}, true, false, err
 	}
 	if err := ctx.Err(); err != nil {
 		return HelperDaemonResult{}, true, false, err
@@ -190,6 +211,17 @@ func callHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 		return HelperDaemonResult{Output: output, ErrMsg: resp.Error}, true, true, &HelperDaemonError{Verb: verb, Message: resp.Error}
 	}
 	return HelperDaemonResult{Output: output, FD: fd}, true, true, nil
+}
+
+func verifyHelperDaemonPeer(conn *net.UnixConn) error {
+	cred, err := PeerCredentials(conn)
+	if err != nil {
+		return fmt.Errorf("vmm-helper daemon peer credential check failed: %w", err)
+	}
+	if cred.Uid != daemonExpectedServerUID {
+		return fmt.Errorf("vmm-helper daemon peer UID %d does not match expected UID %d", cred.Uid, daemonExpectedServerUID)
+	}
+	return nil
 }
 
 func isDaemonAbsentError(err error) bool {
