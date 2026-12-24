@@ -31,7 +31,8 @@ const hostHelp = `Usage: cellglen host SUBCOMMAND
 
 Provision or update Linux host privileges, root helper policy, and systemd
 units for local, node-agent, controller, or data-gateway deployment directories.
-Always supports --dry-run (no root required) to inspect the exact ordered plan.
+Use --dry-run to inspect the setup plan or classify a policy transition without
+writing. Policy inspection may require sudo to read root-owned helper custody.
 
 Subcommands:
   host setup --dir DEPLOY_DIR [--dry-run] [--install-systemd] [--sudoers-file PATH] [--skip-sudoers] [--replace]
@@ -81,7 +82,7 @@ type hostPolicyApplyResult struct {
 	File    string `json:"file"`
 	Initial bool   `json:"initial"`
 	DryRun  bool   `json:"dryRun"`
-	Action  string `json:"action"` // "planned", "applied"
+	Action  string `json:"action"` // "live", "drain-required", "rejected", "applied"
 	Detail  string `json:"detail,omitempty"`
 }
 
@@ -364,35 +365,44 @@ func verifyTrustedRootHelperBinary(p string, env hostEnv) error {
 
 func osReadSafeConfigFile(path string, limit int64) ([]byte, error) {
 	if !isCanonicalAbs(path) {
-		return nil, errInput
+		return nil, errors.New("configuration path must be canonical and absolute")
 	}
 	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
 		st, err := os.Lstat(dir)
-		if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-			return nil, errInput
+		if err != nil {
+			return nil, err
 		}
-		if st.Mode().Perm()&0022 != 0 && st.Mode()&os.ModeSticky == 0 {
-			return nil, errInput
+		if !st.IsDir() || st.Mode().Perm()&0022 != 0 && st.Mode()&os.ModeSticky == 0 {
+			return nil, fmt.Errorf("unsafe configuration directory: %s", dir)
 		}
 		if dir == "/" {
 			break
 		}
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, errInput
+		return nil, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0022 != 0 || st.Size() > limit {
-		return nil, errInput
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0022 != 0 {
+		return nil, errors.New("configuration must be a regular file not writable by others")
 	}
 	if raw, ok := st.Sys().(*syscall.Stat_t); ok && raw.Nlink != 1 {
-		return nil, errInput
+		return nil, errors.New("configuration file must not be hard linked")
+	}
+	if st.Size() > limit {
+		return nil, errors.New("configuration file exceeds size limit")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || int64(len(b)) > limit {
-		return nil, errInput
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, errors.New("configuration file exceeds size limit")
 	}
 	return b, nil
 }
@@ -464,6 +474,10 @@ func parseHostPolicyApplyArgs(args []string) (hostPolicyApplyOptions, helpKind, 
 }
 
 func runHost(ctx context.Context, args []string, mode string, out, diag io.Writer) int {
+	return runHostWithEnv(ctx, args, mode, out, diag, defaultHostEnv())
+}
+
+func runHostWithEnv(ctx context.Context, args []string, mode string, out, diag io.Writer, env hostEnv) int {
 	emitHostHint := func(cmd string, data any, code, hint string, exit int) int {
 		r := envelope{SchemaVersion: 1, Command: cmd, Status: "succeeded", Data: data}
 		if code != "" {
@@ -480,8 +494,11 @@ func runHost(ctx context.Context, args []string, mode string, out, diag io.Write
 				if e == nil && code != "" {
 					e = writeDiagError(diag, code, hint)
 				}
-			} else if res, ok := data.(hostPolicyApplyResult); ok && code == "" {
+			} else if res, ok := data.(hostPolicyApplyResult); ok && (res.DryRun || code == "") {
 				e = writeHostPolicyApplyTable(out, res)
+				if e == nil && code != "" {
+					e = writeDiagError(diag, code, "")
+				}
 			} else if code != "" {
 				e = writeDiagError(diag, code, hint)
 			}
@@ -521,7 +538,7 @@ func runHost(ctx context.Context, args []string, mode string, out, diag io.Write
 		if err != nil {
 			return emitHostHint("host setup", nil, "invalid_arguments", errorHint(err), 2)
 		}
-		res, code, exit := executeHostSetup(ctx, opts, defaultHostEnv())
+		res, code, exit := executeHostSetup(ctx, opts, env)
 		return emitHost("host setup", res, code, exit)
 	case "policy-apply":
 		opts, hk, err := parseHostPolicyApplyArgs(args[1:])
@@ -537,7 +554,7 @@ func runHost(ctx context.Context, args []string, mode string, out, diag io.Write
 		if err != nil {
 			return emitHostHint("host policy-apply", nil, "invalid_arguments", errorHint(err), 2)
 		}
-		res, code, exit := executeHostPolicyApply(ctx, opts, defaultHostEnv())
+		res, code, exit := executeHostPolicyApply(ctx, opts, env)
 		return emitHostHint("host policy-apply", res, code, res.Detail, exit)
 	default:
 		return emitHost("host", nil, "unsupported_command", 7)
@@ -562,18 +579,15 @@ func writeHostSetupTable(out io.Writer, res hostSetupResult) error {
 }
 
 func writeHostPolicyApplyTable(out io.Writer, res hostPolicyApplyResult) error {
-	var b strings.Builder
+	if res.DryRun {
+		_, err := fmt.Fprintf(out, "Dry-run policy-apply for %s: %s — %s\n", res.File, res.Action, res.Detail)
+		return err
+	}
 	flag := ""
 	if res.Initial {
 		flag = " --initial"
 	}
-	if res.DryRun {
-		fmt.Fprintf(&b, "Dry-run policy-apply plan (validated %s):\n", res.File)
-		fmt.Fprintf(&b, "  cellglen host policy-apply --file %s%s\n", res.File, flag)
-	} else {
-		fmt.Fprintf(&b, "Applied %s to %s%s\n", res.File, firecracker.JailConfigPath, flag)
-	}
-	_, err := io.WriteString(out, b.String())
+	_, err := fmt.Fprintf(out, "Applied %s to %s%s\n", res.File, firecracker.JailConfigPath, flag)
 	return err
 }
 
@@ -650,6 +664,7 @@ func renderVMMHelperSystemdUnit(helperBinPath string) []byte {
 		"NoNewPrivileges=no\n" +
 		"CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL CAP_AUDIT_WRITE\n" +
 		"ExecStart=" + execLine + "\n" +
+		systemdHUPReload +
 		"Restart=on-failure\n" +
 		"RestartSec=1s\n" +
 		"TimeoutStopSec=15s\n" +
@@ -1455,13 +1470,31 @@ func executeHostPolicyApply(_ context.Context, opts hostPolicyApplyOptions, env 
 	}
 	data, err := readSafeConfigBytes(opts.file, env, 512<<10)
 	if err != nil {
+		if opts.dryRun {
+			res.Action = string(helperpolicy.Rejected)
+			res.Detail = "unable to safely read helper policy candidate: " + err.Error()
+		}
 		return res, "invalid_helper_config", 2
 	}
-	if _, err := firecracker.DecodeJailConfig(data); err != nil {
+	proposed, err := firecracker.DecodeJailConfig(data)
+	if err != nil {
+		if opts.dryRun {
+			res.Action = string(helperpolicy.Rejected)
+			res.Detail = err.Error()
+		}
 		return res, "invalid_helper_config", 2
 	}
 	if opts.dryRun {
-		res.Action = "planned"
+		tier, reason, err := helperpolicy.Plan(env.jailConfigPath, proposed, opts.initial)
+		res.Action, res.Detail = string(tier), reason
+		if err != nil {
+			if reason == "" {
+				res.Detail = err.Error()
+			} else {
+				res.Detail += ": " + err.Error()
+			}
+			return res, "helper_policy_failed", 1
+		}
 		return res, "", 0
 	}
 	if err := requireAdministratorRoot(env.getuid(), env.geteuid()); err != nil {

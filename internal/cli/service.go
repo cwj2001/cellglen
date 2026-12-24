@@ -16,6 +16,8 @@ import (
 	"text/tabwriter"
 )
 
+const systemdHUPReload = "ExecReload=/bin/kill -HUP $MAINPID\n"
+
 var knownServiceUnits = []string{
 	"cellglen-local.service",
 	"cellglen-controller.service",
@@ -45,7 +47,7 @@ type serviceStatusResult struct {
 
 type serviceActionResult struct {
 	Unit    string               `json:"unit"`
-	Action  string               `json:"action"` // "planned", "started", "stopped", "restarted"
+	Action  string               `json:"action"` // "planned", "started", "stopped", "restarted", "reloaded"
 	DryRun  bool                 `json:"dryRun"`
 	Enable  bool                 `json:"enable,omitempty"`
 	Command string               `json:"command"`
@@ -272,7 +274,7 @@ func runServiceWithEnv(ctx context.Context, args []string, mode string, out, dia
 		st, code, exit := queryServiceStatus(ctx, unit, env)
 		return emit("service status", st, code, exit)
 
-	case "start", "stop", "restart":
+	case "start", "stop", "restart", "reload":
 		f := flags("service " + sub)
 		name := f.String("name", "", "")
 		dryRun := f.Bool("dry-run", false, "")
@@ -330,15 +332,10 @@ func runServiceWithEnv(ctx context.Context, args []string, mode string, out, dia
 			return emit("service "+sub, res, stCode, stExit)
 		}
 		switch sub {
-		case "start":
-			res.Action = "started"
+		case "start", "restart", "reload":
+			res.Action = sub + "ed"
 			if st.ActiveState != "active" {
-				return emit("service start", res, "service_not_active", 1)
-			}
-		case "restart":
-			res.Action = "restarted"
-			if st.ActiveState != "active" {
-				return emit("service restart", res, "service_not_active", 1)
+				return emit("service "+sub, res, "service_not_active", 1)
 			}
 		case "stop":
 			res.Action = "stopped"

@@ -158,14 +158,14 @@ func TestServiceAutoDetectAndAmbiguity(t *testing.T) {
 	}
 }
 
-func TestServiceStartStopRestartPermissionsAndDryRun(t *testing.T) {
+func TestServiceActionPermissionsAndDryRun(t *testing.T) {
 	r := &fakeServiceRunner{
 		units:      map[string]bool{"/etc/systemd/system/cellglen-local.service": true},
 		euid:       1000,
 		showOutput: activeShowOutput,
 	}
 
-	// 1. --dry-run works as non-root for start (--enable), stop, restart and runs 0 commands.
+	// 1. --dry-run works as non-root and runs no commands.
 	for _, tc := range []struct {
 		args    []string
 		wantCmd string
@@ -174,6 +174,7 @@ func TestServiceStartStopRestartPermissionsAndDryRun(t *testing.T) {
 		{[]string{"start", "--enable", "--dry-run"}, "systemctl enable --now -- cellglen-local.service"},
 		{[]string{"stop", "--dry-run"}, "systemctl stop -- cellglen-local.service"},
 		{[]string{"restart", "--dry-run"}, "systemctl restart -- cellglen-local.service"},
+		{[]string{"reload", "--name", "vmm-helper", "--dry-run"}, "systemctl reload -- cellglen-vmm-helper.service"},
 	} {
 		r.cmds = nil
 		var out, diag bytes.Buffer
@@ -184,7 +185,7 @@ func TestServiceStartStopRestartPermissionsAndDryRun(t *testing.T) {
 	}
 
 	// 2. Non-root without --dry-run is refused with root_required (exit 3).
-	for _, sub := range []string{"start", "stop", "restart"} {
+	for _, sub := range []string{"start", "stop", "restart", "reload"} {
 		r.cmds = nil
 		var out, diag bytes.Buffer
 		exit := runServiceWithEnv(context.Background(), []string{sub}, "json", &out, &diag, newFakeServiceEnv(r))
@@ -197,7 +198,7 @@ func TestServiceStartStopRestartPermissionsAndDryRun(t *testing.T) {
 	r.uid = 1000
 	r.uidExplicit = true
 	r.euid = 0
-	for _, sub := range []string{"start", "stop", "restart"} {
+	for _, sub := range []string{"start", "stop", "restart", "reload"} {
 		r.cmds = nil
 		var out, diag bytes.Buffer
 		exit := runServiceWithEnv(context.Background(), []string{sub}, "json", &out, &diag, newFakeServiceEnv(r))
@@ -234,6 +235,39 @@ func TestServiceStartStopRestartPermissionsAndDryRun(t *testing.T) {
 	exit = runServiceWithEnv(context.Background(), []string{"stop"}, "table", &out, &diag, newFakeServiceEnv(r))
 	if exit != 0 || len(r.cmds) != 2 || r.cmds[0] != "systemctl stop -- cellglen-local.service" {
 		t.Fatalf("root stop failed: exit=%d cmds=%v out=%s", exit, r.cmds, out.String())
+	}
+}
+
+func TestServiceReloadDoesNotRestart(t *testing.T) {
+	r := &fakeServiceRunner{showOutput: activeShowOutput}
+	var out, diag bytes.Buffer
+	exit := runServiceWithEnv(context.Background(), []string{"reload", "--name", "local"}, "json", &out, &diag, newFakeServiceEnv(r))
+	var result struct {
+		Data serviceActionResult `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if exit != 0 || result.Data.Action != "reloaded" || result.Data.Status == nil || result.Data.Status.MainPID != 4242 ||
+		len(r.cmds) != 2 || r.cmds[0] != "systemctl reload -- cellglen-local.service" || !strings.HasPrefix(r.cmds[1], "systemctl show ") {
+		t.Fatalf("reload: exit=%d commands=%v output=%s", exit, r.cmds, out.String())
+	}
+	r.cmds = nil
+	r.cmdErr = errors.New("unit does not support reload")
+	out.Reset()
+	exit = runServiceWithEnv(context.Background(), []string{"reload", "--name", "local"}, "json", &out, &diag, newFakeServiceEnv(r))
+	if exit != 1 || !strings.Contains(out.String(), `"systemctl_failed"`) ||
+		len(r.cmds) != 1 || r.cmds[0] != "systemctl reload -- cellglen-local.service" {
+		t.Fatalf("unsupported reload did not fail without a restart: exit=%d commands=%v output=%s", exit, r.cmds, out.String())
+	}
+}
+
+func TestGeneratedRoleUnitsReloadMainProcess(t *testing.T) {
+	for _, role := range []string{"controller", "node-agent", "data-gateway"} {
+		unit := renderRoleSystemdUnit(role, "Test", "/usr/local/bin/cellglen", "/srv/cellglen/config.json", 1000, 31)
+		if !bytes.Contains(unit, []byte("\nExecReload=/bin/kill -HUP $MAINPID\n")) {
+			t.Fatalf("%s unit cannot reload its main process:\n%s", role, unit)
+		}
 	}
 }
 

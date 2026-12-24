@@ -56,9 +56,10 @@ Advanced & Protocol Commands (hidden from primary help; fully supported):
 Advanced Flags Available Per Group (run 'cellglen <group> --help-advanced'):
   init                  --uid-base, --slots, --cgroup-root, --cpu-quota-us, --cpu-period-us,
                         --cpu-weight, --egress-audit-group, --egress-audit-rate, --vmm-state-dir,
-                        --port-min, --port-max, --node-uid, --control-address, --disk-*
+                        --port-min, --port-max, --node-uid, --control-address, --control-cidr, --disk-*
   cluster               --uid-base, --slots, --cgroup-root, --cpu-quota-us, --egress-audit-group,
-                        --expected-revision, --node-incarnation, --controller-identity, --gateway-identity
+                        --control-address, --control-cidr, --expected-revision, --node-incarnation,
+                        --controller-identity, --gateway-identity
   host                  --sudoers-file, --skip-sudoers
   node                  --action-id, --incarnation, --expected-revision, --max-instances,
                         --max-snapshots, --receipt
@@ -147,6 +148,8 @@ Options:
   --max-instances N         Max concurrent sandboxes (default: 8)
   --memory-pool-mb N        Guaranteed RAM pool MiB (default: 4096)
   --enable-disk-quota       Enable physical disk byte & inode quota
+  --control-address IP     Protect a control-plane IP (repeatable, up to 256)
+  --control-cidr CIDR       Protect a canonical control-plane CIDR (repeatable, up to 64)
   --tls-host HOST           Extra TLS SAN DNS name or IP (repeatable)
   --set-default-profile     Write/update ~/.config/cellglen/config.json as default profile
 
@@ -244,6 +247,8 @@ Options:
   --node-uid N              Non-root UID running node-agent (default: 1000)
   --max-instances N         Max concurrent sandboxes on this node (default: 16)
   --memory-pool-mb N        Guaranteed RAM pool MiB (default: 4096)
+  --control-address IP      Protect a control-plane IP (repeatable, up to 256)
+  --control-cidr CIDR       Protect a canonical control-plane CIDR (repeatable, up to 64)
   --enable-disk-quota       Enable physical disk byte & inode quota
   --tls-host HOST           Extra TLS SAN DNS name or IP (repeatable)
 
@@ -418,7 +423,9 @@ Options:
   --dir DEPLOY_DIR    Deployment directory from 'init' or 'cluster join' (required for setup)
   --install-systemd   Install hardened systemd unit to /etc/systemd/system and reload daemon
   --replace           Replace an existing differing /etc/cellglen/vmm-helper.json policy
-  --dry-run           Print the ordered provisioning plan without modifying host state
+  --initial           Bootstrap policy only when helper slot custody is drained
+  --dry-run           Show the setup plan or the policy tier (live, drain-required, rejected)
+                      and reason without writes; policy inspection may require sudo
 
 Examples:
   cellglen host setup --dir /srv/cellglen --install-systemd --dry-run
@@ -472,10 +479,13 @@ Subcommands:
   service start    [--name UNIT] [--enable] [--dry-run]
   service stop     [--name UNIT] [--dry-run]
   service restart  [--name UNIT] [--dry-run]
+  service reload   [--name UNIT] [--dry-run]
   service logs     [--name UNIT] [-n LINES] [-f] [--dry-run]
 
+Reload sends SIGHUP to the running daemon via its systemd unit without restarting it.
+
 Options:
-  --name UNIT   Target unit: local | controller | node-agent | data-gateway | <unit.service>
+  --name UNIT   Target unit: local | controller | node-agent | data-gateway | vmm-helper | <unit.service>
   --enable      Enable unit on boot when starting ('systemctl enable --now')
   -n LINES      Number of recent log lines (1..10000, default: 100)
   -f            Follow logs in real time (table output only)
@@ -484,6 +494,7 @@ Options:
 Examples:
   cellglen service status
   sudo cellglen service start --enable
+  sudo cellglen service reload --name controller
   cellglen service logs -n 50 -f
 `
 

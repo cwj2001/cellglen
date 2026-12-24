@@ -8,12 +8,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -219,6 +222,7 @@ func TestInitGeneratesStrictSingleHostDeployment(t *testing.T) {
 		"CAP_NET_ADMIN",
 		"CAP_SYS_ADMIN",
 		"AmbientCapabilities=",
+		"ExecReload=/bin/kill -HUP $MAINPID\n",
 		res.SandboxdConfig,
 	} {
 		if !strings.Contains(unitStr, want) {
@@ -319,6 +323,90 @@ func TestInitGeneratesStrictSingleHostDeployment(t *testing.T) {
 		t.Fatalf("role mTLS request failed: err=%v resp=%v", err, resp2)
 	}
 	resp2.Body.Close()
+}
+
+func TestControlInventoryFlagsInGeneratedPolicies(t *testing.T) {
+	var addressFlags, cidrFlags []string
+	var addresses []netip.Addr
+	var prefixes []netip.Prefix
+	for i := range 256 {
+		addr := netip.AddrFrom4([4]byte{198, 51, byte(i), 1})
+		addresses = append(addresses, addr)
+		addressFlags = append(addressFlags, "--control-address", addr.String())
+	}
+	for i := range 64 {
+		prefix := netip.MustParsePrefix(fmt.Sprintf("2001:db8:%x::/48", i))
+		prefixes = append(prefixes, prefix)
+		cidrFlags = append(cidrFlags, "--control-cidr", prefix.String())
+	}
+	both := slices.Concat(addressFlags, cidrFlags)
+	for _, role := range []string{"local", "node-bundle"} {
+		t.Run(role, func(t *testing.T) {
+			root := t.TempDir()
+			deploy := filepath.Join(root, "local")
+			bundle := filepath.Join(root, "node.tar.gz")
+			controller := filepath.Join(root, "controller")
+			base := []string{"-o", "json", "init", "--dir", deploy, "--node-uid", "1000"}
+			run := func(args []string, wantExit int) {
+				t.Helper()
+				var out, diag bytes.Buffer
+				exit := Run(context.Background(), args, bytes.NewReader(nil), &out, &diag)
+				if exit != wantExit || (wantExit != 0 && !strings.Contains(out.String(), `"invalid_arguments"`)) {
+					t.Fatalf("exit=%d, want %d: %s %s", exit, wantExit, out.String(), diag.String())
+				}
+			}
+			if role == "node-bundle" {
+				dsn := filepath.Join(root, "pg.dsn")
+				if err := os.WriteFile(dsn, []byte("postgres://cellglen@127.0.0.1:5432/cellglen?sslmode=disable\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				run([]string{"cluster", "init", "--dir", controller, "--advertise", "127.0.0.1:8443", "--postgres-dsn-file", dsn}, 0)
+				base = []string{"-o", "json", "cluster", "node-bundle", "--cluster-dir", controller, "--node-id", "worker-1", "--advertise", "127.0.0.1:9443", "--out", bundle}
+			}
+			for _, invalid := range [][]string{
+				slices.Concat(both, []string{"--control-address", addresses[0].String()}),
+				slices.Concat(both, []string{"--control-cidr", prefixes[0].String()}),
+				{"--control-cidr", "192.0.2.5/24"},        // host bits
+				{"--control-cidr", "::ffff:c000:200/120"}, // mapped IPv4
+				{"--control-cidr", "0.0.0.0/0"},
+				{"--control-address", "fe80::1%eth0"},
+			} {
+				run(slices.Concat(base, invalid), 2)
+			}
+			run(slices.Concat(base, both), 0)
+			var raw []byte
+			if role == "node-bundle" {
+				raw = inspectTarEntries(t, bundle)["config/vmm-helper.json"]
+			} else {
+				var err error
+				raw, err = os.ReadFile(filepath.Join(deploy, "config", "vmm-helper.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg, err := firecracker.DecodeJailConfig(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(cfg.ControlAddresses, addresses) || !slices.Equal(cfg.ControlCIDRs, prefixes) {
+				t.Fatalf("generated policy lost controls: %d addresses, %d CIDRs", len(cfg.ControlAddresses), len(cfg.ControlCIDRs))
+			}
+		})
+	}
+}
+
+func TestCIDROnlyControlInventoryFlags(t *testing.T) {
+	root := t.TempDir()
+	flags := []string{"--control-cidr", "2001:db8::/32", "--control-cidr", "192.0.2.0/24"}
+	want := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("2001:db8::/32")}
+	local, _, err := parseInitArgs(slices.Concat([]string{"--dir", root, "--node-uid", "1000"}, flags))
+	if err != nil || len(local.controlAddresses) != 0 || !slices.Equal(local.controlCIDRs, want) {
+		t.Fatalf("local CIDR-only inventory = %v %v, err=%v", local.controlAddresses, local.controlCIDRs, err)
+	}
+	node, _, err := parseClusterNodeBundleArgs(slices.Concat([]string{"--cluster-dir", root, "--node-id", "worker", "--advertise", "127.0.0.1:9443", "--out", filepath.Join(root, "node.tar.gz")}, flags))
+	if err != nil || len(node.controlAddrs) != 0 || !slices.Equal(node.controlCIDRs, want) {
+		t.Fatalf("node CIDR-only inventory = %v %v, err=%v", node.controlAddrs, node.controlCIDRs, err)
+	}
 }
 
 func TestInitRuntimeCPUQuotaFlags(t *testing.T) {

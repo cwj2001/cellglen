@@ -140,7 +140,9 @@ Options:
   --max-snapshots N             Max local snapshots on this node (default: 32)
   --egress-audit-group N        N1 NFLOG audit group 1..65535 (default: 42)
   --egress-audit-rate N         N1 denied audit events/sec 1..10000 (default: 100)
-  --control-address IP          Repeatable control-plane IP for vmm-helper.json
+  --control-address IP          Control-plane IP for vmm-helper.json (repeatable, up to 256)
+  --control-cidr CIDR           Canonical control-plane CIDR (repeatable, up to 64)
+                                Without either flag, protect loopback and numeric controller/node endpoints
   --tls-host HOST               Repeatable extra SAN DNS name or IP for node cert
   --cert-days N                 Certificate validity days 1..3650 (default: cluster default)
   --out ABS_TAR_GZ              Output bundle .tar.gz path, written mode 0600 atomically (required)
@@ -328,7 +330,8 @@ type clusterNodeBundleOptions struct {
 	maxSnapshots     int
 	egressAuditGroup int
 	egressAuditRate  int
-	controlAddrs     []string
+	controlAddrs     []netip.Addr
+	controlCIDRs     []netip.Prefix
 	tlsHosts         []string
 	certDays         int
 	outPath          string
@@ -896,6 +899,7 @@ func renderRoleSystemdUnit(role, description, binPath, configPath string, uid, s
 		"TasksMax=infinity\n" +
 		privPolicy +
 		"ExecStart=" + execLine + "\n" +
+		systemdHUPReload +
 		"Restart=on-failure\n" +
 		"RestartSec=2s\n" +
 		"TimeoutStopSec=" + strconv.Itoa(stopTimeout) + "s\n" +
@@ -1377,8 +1381,9 @@ func parseClusterNodeBundleArgs(args []string) (clusterNodeBundleOptions, helpKi
 	f.IntVar(&o.maxSnapshots, "max-snapshots", 32, "")
 	f.IntVar(&o.egressAuditGroup, "egress-audit-group", 42, "")
 	f.IntVar(&o.egressAuditRate, "egress-audit-rate", 100, "")
-	var controlAddrs stringList
+	var controlAddrs, controlCIDRs stringList
 	f.Var(&controlAddrs, "control-address", "")
+	f.Var(&controlCIDRs, "control-cidr", "")
 	var tlsHosts stringList
 	f.Var(&tlsHosts, "tls-host", "")
 	f.IntVar(&o.certDays, "cert-days", 0, "")
@@ -1453,7 +1458,13 @@ func parseClusterNodeBundleArgs(args []string) (clusterNodeBundleOptions, helpKi
 	if o.certDays != 0 && (o.certDays < 1 || o.certDays > 3650) {
 		return o, helpNone, errInput
 	}
-	o.controlAddrs = controlAddrs
+	if len(controlAddrs)+len(controlCIDRs) != 0 {
+		addresses, prefixes, err := parseControlInventory(controlAddrs, controlCIDRs)
+		if err != nil {
+			return o, helpNone, err
+		}
+		o.controlAddrs, o.controlCIDRs = addresses, prefixes
+	}
 	o.tlsHosts = tlsHosts
 	return o, helpNone, nil
 }
@@ -1583,47 +1594,11 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 		return res, "invalid_arguments", 2
 	}
 
-	// Build controlAddresses for vmm-helper.json.
-	addrSet := map[netip.Addr]bool{}
-	addControlAddr := func(raw string, strict bool) error {
-		addr, err := netip.ParseAddr(raw)
-		if err != nil {
-			if strict {
-				return errInput
-			}
-			return nil
-		}
-		addr = addr.Unmap()
-		if !addr.IsValid() || addr.Zone() != "" || addr.IsUnspecified() || addr.IsMulticast() {
-			if strict {
-				return errInput
-			}
-			return nil
-		}
-		addrSet[addr] = true
-		return nil
-	}
-	if len(opts.controlAddrs) == 0 {
-		addrSet[netip.MustParseAddr("127.0.0.1")] = true
+	controls := opts.controlAddrs
+	if len(controls)+len(opts.controlCIDRs) == 0 {
 		ctrlAdvHost, _, _ := splitValidHostPort(state.Advertise, false)
-		_ = addControlAddr(ctrlAdvHost, false)
-		_ = addControlAddr(advHost, false)
-		_ = addControlAddr(listenHost, false)
-	} else {
-		for _, raw := range opts.controlAddrs {
-			if err := addControlAddr(raw, true); err != nil {
-				return res, "invalid_arguments", 2
-			}
-		}
+		controls = defaultControlAddresses(ctrlAdvHost, advHost, listenHost)
 	}
-	if len(addrSet) == 0 || len(addrSet) > 64 {
-		return res, "invalid_arguments", 2
-	}
-	controls := make([]netip.Addr, 0, len(addrSet))
-	for a := range addrSet {
-		controls = append(controls, a)
-	}
-	slices.SortFunc(controls, netip.Addr.Compare)
 
 	// Sign node mTLS certificate (ServerAuth + ClientAuth: serves controller/gateway AND sends heartbeats).
 	nodeCertPEM, nodeKeyPEM, err := issueCert(
@@ -1741,6 +1716,7 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 		StateDir:         opts.vmmStateDir,
 		MaxCaptureMiB:    maxCaptureMiB,
 		ControlAddresses: controls,
+		ControlCIDRs:     opts.controlCIDRs,
 		Egress: egress.Ceiling{
 			Version: egress.SchemaVersion,
 			Mode:    egress.Deny,

@@ -279,6 +279,8 @@ func TestMissingCurrentPolicyRetainsPredecessorCustody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkPlan(t, path, configuration, true, DrainRequired, "--initial", "previous helper state: policy replacement requires no helper slot records")
+	assertPolicyBytes(t, path+".previous", a)
 	if err := Replace(path, bytes.NewReader(c), true); err == nil {
 		t.Fatal("missing current policy discarded predecessor's retained slot custody")
 	}
@@ -292,6 +294,7 @@ func TestMissingCurrentPolicyRetainsPredecessorCustody(t *testing.T) {
 		if err := os.WriteFile(path+".previous", invalid, 0644); err != nil {
 			t.Fatal(err)
 		}
+		checkPlan(t, path, configuration, true, Rejected, "", "previous state authority cannot be established")
 		if err := Replace(path, bytes.NewReader(c), true); err == nil {
 			t.Fatalf("unidentifiable predecessor accepted: %q", invalid)
 		}
@@ -311,6 +314,7 @@ func TestMissingCurrentPolicyRetainsPredecessorCustody(t *testing.T) {
 	if err := os.WriteFile(path+".previous", a, 0644); err != nil {
 		t.Fatal(err)
 	}
+	checkPlan(t, path, configuration, true, DrainRequired, "--initial", "")
 	if err := Replace(path, bytes.NewReader(c), true); err != nil {
 		t.Fatalf("identified drained predecessor refused: %v", err)
 	}
@@ -410,7 +414,12 @@ func TestPolicyReplacementWithSlotCustody(t *testing.T) {
 			proposed := old
 			tc.change(&proposed)
 			proposedData := encodePolicy(t, proposed)
+			parsed, err := firecracker.DecodeJailConfig(proposedData)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if tc.drain {
+				checkPlan(t, path, parsed, false, DrainRequired, "helper", "active helper slot locks")
 				if err := Replace(path, bytes.NewReader(proposedData), false); err == nil || !strings.Contains(err.Error(), "active helper slot locks") {
 					t.Fatalf("active lock should require drain: %v", err)
 				}
@@ -422,7 +431,16 @@ func TestPolicyReplacementWithSlotCustody(t *testing.T) {
 			if err := os.WriteFile(record, []byte("{}"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			err := Replace(path, bytes.NewReader(proposedData), false)
+			if tc.drain {
+				checkPlan(t, path, parsed, false, DrainRequired, "helper", "no helper slot records")
+			} else {
+				checkPlan(t, path, parsed, false, Live, "preserves helper slot authority", "")
+			}
+			assertPolicyBytes(t, path, oldData)
+			if _, err := os.Lstat(path + ".previous"); !os.IsNotExist(err) {
+				t.Fatalf("dry-run wrote predecessor: %v", err)
+			}
+			err = Replace(path, bytes.NewReader(proposedData), false)
 			if tc.drain {
 				if err == nil || !strings.Contains(err.Error(), "no helper slot records") {
 					t.Fatalf("retained record should require drain: %v", err)
@@ -443,6 +461,7 @@ func TestPolicyReplacementWithSlotCustody(t *testing.T) {
 					if err := os.WriteFile(record, []byte("{}"), 0600); err != nil {
 						t.Fatal(err)
 					}
+					checkPlan(t, path, parsed, false, DrainRequired, "slot authority changes", "proposed helper state: policy replacement requires no helper slot records")
 					if err := Replace(path, bytes.NewReader(proposedData), false); err == nil || !strings.Contains(err.Error(), "no helper slot records") {
 						t.Fatalf("retained proposed state accepted: %v", err)
 					}
@@ -450,6 +469,7 @@ func TestPolicyReplacementWithSlotCustody(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				checkPlan(t, path, parsed, false, DrainRequired, "helper", "")
 				err = Replace(path, bytes.NewReader(proposedData), false)
 			}
 			if err != nil {
@@ -486,6 +506,7 @@ func TestLiveReplacementStillRequiresProtectedState(t *testing.T) {
 		if err := os.Chmod(unsafe, 0777); err != nil {
 			t.Fatal(err)
 		}
+		checkPlan(t, path, configuration, false, Rejected, "", "not writable by others")
 		if err := Replace(path, bytes.NewReader(proposed), false); err == nil || !strings.Contains(err.Error(), "not writable by others") {
 			t.Fatalf("live replacement accepted unprotected %s: %v", unsafe, err)
 		}
@@ -494,6 +515,88 @@ func TestLiveReplacementStillRequiresProtectedState(t *testing.T) {
 		}
 	}
 	assertPolicyBytes(t, path, oldData)
+}
+
+func checkPlan(t *testing.T, path string, cfg firecracker.JailConfig, initial bool, want Transition, reason, errorText string) {
+	t.Helper()
+	tier, detail, err := Plan(path, cfg, initial)
+	if tier != want || !strings.Contains(detail, reason) ||
+		(errorText == "" && err != nil) || (errorText != "" && (err == nil || !strings.Contains(err.Error(), errorText))) {
+		t.Fatalf("Plan(initial=%v) = %q, %q, %v, want %q, reason containing %q, error containing %q", initial, tier, detail, err, want, reason, errorText)
+	}
+}
+
+func TestPlanChecksPolicyLockWithoutCreatingOrTighteningIt(t *testing.T) {
+	if !rootPolicyTest(t) {
+		return
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.json")
+	cfg := policyFixture(t)
+	cfg.StateDir = filepath.Join(dir, "state")
+	checkPlan(t, path, cfg, true, DrainRequired, "--initial", "")
+	if _, err := os.Lstat(path + ".lock"); !os.IsNotExist(err) {
+		t.Fatalf("bootstrap dry-run created a lock: %v", err)
+	}
+	data := encodePolicy(t, cfg)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := lock.Chmod(0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	checkPlan(t, path, cfg, false, Rejected, "", "root policy authority busy")
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	checkPlan(t, path, cfg, false, Live, "preserves helper slot authority", "")
+	info, err := lock.Stat()
+	if err != nil || info.Mode().Perm() != 0644 {
+		t.Fatalf("dry-run tightened policy lock: %v %v", info, err)
+	}
+	assertPolicyBytes(t, path, data)
+	if _, err := os.Lstat(path + ".previous"); !os.IsNotExist(err) {
+		t.Fatalf("dry-run published predecessor: %v", err)
+	}
+}
+
+func TestPlanChecksLegacyAuditCustodyWithoutPinning(t *testing.T) {
+	if !rootPolicyTest(t) {
+		return
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.json")
+	configPath := firecracker.JailConfigPath
+	firecracker.JailConfigPath = path
+	t.Cleanup(func() { firecracker.JailConfigPath = configPath })
+	cfg := policyFixture(t)
+	cfg.StateDir = filepath.Join(dir, "state")
+	if err := os.Mkdir(cfg.StateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, encodePolicy(t, cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.EgressAudit = &firecracker.EgressAuditConfig{Group: cfg.AuditSettings().Group + 1, DeniedEventsPerSecond: 100}
+	checkPlan(t, path, cfg, false, Live, "preserves helper slot authority", "")
+	audit := filepath.Join(cfg.StateDir, legacyAuditName)
+	if _, err := os.Lstat(audit); !os.IsNotExist(err) {
+		t.Fatalf("dry-run pinned legacy audit: %v", err)
+	}
+	invalid := []byte("{}")
+	if err := os.WriteFile(audit, invalid, 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkPlan(t, path, cfg, false, Rejected, "", "invalid legacy slot audit profile")
+	assertPolicyBytes(t, audit, invalid)
 }
 
 func encodePolicy(t *testing.T, c firecracker.JailConfig) []byte {

@@ -883,6 +883,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		"NoNewPrivileges=no\n",
 		"CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL CAP_AUDIT_WRITE\n",
 		`ExecStart=:"/usr/local/bin/vmm-helper" "daemon" "--socket" "/run/cellglen/vmm-helper.sock"` + "\n",
+		"ExecReload=/bin/kill -HUP $MAINPID\n",
 		"Restart=on-failure\n",
 		"RestartSec=1s\n",
 		"TimeoutStopSec=15s\n",
@@ -1193,16 +1194,8 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		t.Fatalf("--replace failed: exit=%d code=%s cmds=%v", exit, code, rootFS.cmds)
 	}
 
-	// 7. host policy-apply: dry-run validates locally; invalid JSON refused; non-root refused; root applies in-process.
+	// 7. host policy-apply rejects non-root apply and publishes in-process as root.
 	policyFile := filepath.Join(initDir, "config", "vmm-helper.json")
-	applyRes, code, exit := executeHostPolicyApply(context.Background(), hostPolicyApplyOptions{
-		file:    policyFile,
-		initial: true,
-		dryRun:  true,
-	}, nonRootEnv)
-	if exit != 0 || code != "" || applyRes.Action != "planned" {
-		t.Fatalf("policy-apply dry-run failed: exit=%d code=%s res=%+v", exit, code, applyRes)
-	}
 	_, code, exit = executeHostPolicyApply(context.Background(), hostPolicyApplyOptions{
 		file: policyFile,
 	}, nonRootEnv)
@@ -1210,7 +1203,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		t.Fatalf("non-root policy-apply not refused: exit=%d code=%s", exit, code)
 	}
 	rootFS.cmds = nil
-	applyRes, code, exit = executeHostPolicyApply(context.Background(), hostPolicyApplyOptions{
+	applyRes, code, exit := executeHostPolicyApply(context.Background(), hostPolicyApplyOptions{
 		file:    policyFile,
 		initial: true,
 	}, rootEnv)
@@ -1276,6 +1269,94 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	}, replaceErrEnv)
 	if exit != 1 || code != "helper_policy_failed" || !strings.Contains(applyErrRes.Detail, legacyErr) {
 		t.Fatalf("host policy-apply hid replacePolicy error detail: exit=%d code=%s res=%+v", exit, code, applyErrRes)
+	}
+}
+
+func TestHostPolicyApplyDryRunReportsTransition(t *testing.T) {
+	root := t.TempDir()
+	env := defaultHostEnv()
+	env.jailConfigPath = filepath.Join(root, "etc", "vmm-helper.json")
+	env.replacePolicy = func(string, io.Reader, bool) error {
+		t.Fatal("dry-run tried to publish the policy")
+		return nil
+	}
+	file := filepath.Join(root, "candidate.json")
+	proposedState := filepath.Join(root, "state")
+	candidate := func(slots int) []byte {
+		return fmt.Appendf(nil, `{"uidBase":2000000,"slots":%d,"nodeUID":1000,"home":"/srv/cellglen/home","firecracker":"/opt/cellglen/firecracker","kernel":"/opt/cellglen/vmlinux","cgroupRoot":"/sys/fs/cgroup/cellglen-workload","stateDir":%q,"maxCaptureMiB":1024,"controlAddresses":["127.0.0.1"]}`, slots, proposedState)
+	}
+	write := func(path string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(file, tier, reason, code string, wantExit int, extra ...string) {
+		t.Helper()
+		for _, mode := range []string{"table", "json"} {
+			var out, diag bytes.Buffer
+			args := append([]string{"policy-apply", "--dry-run", "--file", file}, extra...)
+			exit := runHostWithEnv(context.Background(), args, mode, &out, &diag, env)
+			if exit != wantExit {
+				t.Fatalf("%s exit=%d, want %d: %s %s", mode, exit, wantExit, out.String(), diag.String())
+			}
+			if mode == "table" {
+				if !strings.Contains(out.String(), tier+" — ") || !strings.Contains(out.String(), reason) || !strings.Contains(diag.String(), code) {
+					t.Fatalf("table lost tier %q, reason %q or code %q: %s %s", tier, reason, code, out.String(), diag.String())
+				}
+				continue
+			}
+			var result struct {
+				Data  hostPolicyApplyResult `json:"data"`
+				Error *safeError            `json:"error"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.Data.Action != tier || !strings.Contains(result.Data.Detail, reason) ||
+				(code != "" && (result.Error == nil || result.Error.Code != code)) || (code == "" && result.Error != nil) {
+				t.Fatalf("JSON lost tier %q, reason %q or code %q: %s", tier, reason, code, out.String())
+			}
+		}
+	}
+
+	check(file, "rejected", "no such file or directory", "invalid_helper_config", 2)
+	write(file, []byte(`{"uidBase":1}`))
+	check(file, "rejected", "nonempty control inventory required", "invalid_helper_config", 2)
+	write(file, candidate(16))
+	check(file, "rejected", "current policy missing", "helper_policy_failed", 1)
+	check(file, "drain-required", "--initial requires drained helper state", "", 0, "--initial")
+	if _, err := os.Lstat(filepath.Dir(env.jailConfigPath)); !os.IsNotExist(err) {
+		t.Fatalf("bootstrap preview created policy directory: %v", err)
+	}
+
+	if os.Getuid() == 0 && os.Geteuid() == 0 {
+		if err := os.Mkdir(filepath.Dir(env.jailConfigPath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		current := candidate(16)
+		write(env.jailConfigPath, current)
+		slots := filepath.Join(proposedState, "slots")
+		if err := os.MkdirAll(slots, 0700); err != nil {
+			t.Fatal(err)
+		}
+		record := filepath.Join(slots, "3.json")
+		write(record, []byte("{}"))
+
+		write(file, candidate(17))
+		check(file, "live", "preserves helper slot authority", "", 0)
+		write(file, candidate(15))
+		check(file, "drain-required", "helper slot limit decreases: proposed helper state: policy replacement requires no helper slot records", "helper_policy_failed", 1)
+
+		observed, err := os.ReadFile(env.jailConfigPath)
+		if err != nil || !bytes.Equal(observed, current) {
+			t.Fatalf("dry-run changed installed policy: %s %v", observed, err)
+		}
+		for _, suffix := range []string{".lock", ".previous"} {
+			if _, err := os.Lstat(env.jailConfigPath + suffix); !os.IsNotExist(err) {
+				t.Fatalf("dry-run wrote %s: %v", suffix, err)
+			}
+		}
 	}
 }
 
