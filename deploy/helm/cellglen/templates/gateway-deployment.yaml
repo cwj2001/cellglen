@@ -1,4 +1,5 @@
 {{- if .Values.gateway.enabled }}
+{{- $g := .Values.gateway }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -43,42 +44,7 @@ spec:
       securityContext:
         {{- toYaml .Values.gateway.podSecurityContext | nindent 8 }}
       initContainers:
-        # Stage gateway.json, public TLS, and upstream role mTLS credentials as
-        # owned single-link 0600 regular files in a memory-backed emptyDir.
-        - name: stage-runtime-files
-          image: {{ include "cellglen.stageFilesImage" . }}
-          imagePullPolicy: {{ .Values.stageFilesImage.pullPolicy }}
-          securityContext:
-            {{- toYaml .Values.gateway.securityContext | nindent 12 }}
-          command:
-            - /bin/sh
-            - -eu
-            - -c
-            - |
-              umask 077
-              mkdir -p /var/run/cellglen/config /var/run/cellglen/private/public-tls /var/run/cellglen/private/role-tls
-              chmod 0700 /var/run/cellglen /var/run/cellglen/config /var/run/cellglen/private /var/run/cellglen/private/public-tls /var/run/cellglen/private/role-tls
-              cp -L /mnt/config/gateway.json /var/run/cellglen/config/gateway.json
-              chmod 0600 /var/run/cellglen/config/gateway.json
-              cp -L /mnt/public-tls/{{ .Values.gateway.publicTls.certKey }} /var/run/cellglen/private/public-tls/tls.crt
-              cp -L /mnt/public-tls/{{ .Values.gateway.publicTls.keyKey }} /var/run/cellglen/private/public-tls/tls.key
-              chmod 0600 /var/run/cellglen/private/public-tls/tls.crt /var/run/cellglen/private/public-tls/tls.key
-              cp -L /mnt/role-tls/{{ .Values.gateway.roleTls.certKey }} /var/run/cellglen/private/role-tls/tls.crt
-              cp -L /mnt/role-tls/{{ .Values.gateway.roleTls.keyKey }} /var/run/cellglen/private/role-tls/tls.key
-              cp -L /mnt/role-tls/{{ .Values.gateway.roleTls.caKey }} /var/run/cellglen/private/role-tls/ca.crt
-              chmod 0600 /var/run/cellglen/private/role-tls/tls.crt /var/run/cellglen/private/role-tls/tls.key /var/run/cellglen/private/role-tls/ca.crt
-          volumeMounts:
-            - name: runtime-private
-              mountPath: /var/run/cellglen
-            - name: gateway-config-raw
-              mountPath: /mnt/config
-              readOnly: true
-            - name: gateway-public-tls-raw
-              mountPath: /mnt/public-tls
-              readOnly: true
-            - name: gateway-role-tls-raw
-              mountPath: /mnt/role-tls
-              readOnly: true
+        {{- include "cellglen.sync" (dict "root" . "role" $g "once" true) | nindent 8 }}
       containers:
         - name: gateway
           image: {{ include "cellglen.image" (dict "root" . "override" .Values.gateway.image) }}
@@ -87,13 +53,18 @@ spec:
             - serve
             - gateway
             - -config
-            - /var/run/cellglen/config/gateway.json
+            - /run/cellglen-runtime/config/gateway.json
           securityContext:
             {{- toYaml .Values.gateway.securityContext | nindent 12 }}
           ports:
             - name: https
               containerPort: {{ .Values.gateway.port }}
               protocol: TCP
+            {{- if $g.config.tcpListenAddr }}
+            - name: tcp-sni
+              containerPort: {{ include "cellglen.tcpPort" $g }}
+              protocol: TCP
+            {{- end }}
           {{- with .Values.gateway.extraEnv }}
           env:
             {{- toYaml . | nindent 12 }}
@@ -122,25 +93,11 @@ spec:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
           volumeMounts:
             - name: runtime-private
-              mountPath: /var/run/cellglen
+              mountPath: /run/cellglen-runtime
               readOnly: true
+        {{- include "cellglen.sync" (dict "root" . "role" $g) | nindent 8 }}
       volumes:
-        - name: runtime-private
-          emptyDir:
-            medium: Memory
-            sizeLimit: 16Mi
-        - name: gateway-config-raw
-          configMap:
-            name: {{ include "cellglen.fullname" . }}-gateway-config
-            defaultMode: 0400
-        - name: gateway-public-tls-raw
-          secret:
-            secretName: {{ .Values.gateway.publicTls.existingSecret }}
-            defaultMode: 0400
-        - name: gateway-role-tls-raw
-          secret:
-            secretName: {{ .Values.gateway.roleTls.existingSecret }}
-            defaultMode: 0400
+        {{- include "cellglen.runtimeVolumes" (dict "root" . "role" $g "component" "gateway" "config" "gateway" "postgres" $g.config.nodeRegistry.enabled) | nindent 8 }}
       {{- with .Values.gateway.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

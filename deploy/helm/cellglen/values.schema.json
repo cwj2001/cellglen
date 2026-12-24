@@ -38,6 +38,103 @@
         }
       }
     },
+    "secretKey": {
+      "type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+    },
+    "secretRef": {
+      "type": "object", "required": ["name", "key"], "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "key": { "$ref": "#/definitions/secretKey" }
+      }
+    },
+    "tcpTls": {
+      "type": "object", "required": ["existingSecret", "certKey", "keyKey"], "additionalProperties": false,
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "certKey": { "$ref": "#/definitions/secretKey" },
+        "keyKey": { "$ref": "#/definitions/secretKey" }
+      }
+    },
+    "tcpListenAddr": {
+      "type": "string", "pattern": "^(|([^:]*|\\[[0-9a-fA-F:]+\\]):[1-9][0-9]{0,4})$"
+    },
+    "origins": {
+      "type": "array", "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^https?://[^/?#@ ]+$" }
+    },
+    "registry": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "pollIntervalSeconds": { "type": "integer", "minimum": 0, "maximum": 9223372036 }
+      }
+    },
+    "postgres": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "existingSecret": { "type": "string", "minLength": 1 },
+        "dsnKey": { "$ref": "#/definitions/secretKey" },
+        "schema": { "type": "string", "pattern": "^(|[a-z_][a-z0-9_]{0,62})$" },
+        "tlsPolicy": { "type": "string", "enum": ["strict", "verify-ca", "insecure"] }
+      }
+    },
+    "nonNegative": { "type": "integer", "minimum": 0 },
+    "duration": { "oneOf": [{ "$ref": "#/definitions/nonNegative" }, { "type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))+$|^0$" }] },
+    "queueBound": { "type": "integer", "minimum": 0, "maximum": 4096 },
+    "percent": { "type": "number", "minimum": 0, "maximum": 100 },
+    "nodeTaint": {
+      "type": "object", "required": ["key", "effect"], "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "value": { "type": "string" },
+        "effect": { "enum": ["NoSchedule", "PreferNoSchedule"] }
+      }
+    },
+    "eventSink": {
+      "type": ["object", "null"], "additionalProperties": false,
+      "properties": {
+        "httpEndpoint": { "type": "string", "pattern": "^https?://" },
+        "jsonlPath": { "$ref": "#/definitions/absolutePath" },
+        "maxBytes": { "$ref": "#/definitions/nonNegative" },
+        "maxBackups": { "$ref": "#/definitions/nonNegative" },
+        "queueSize": { "$ref": "#/definitions/nonNegative" },
+        "batchSize": { "$ref": "#/definitions/nonNegative" },
+        "flushIntervalMs": { "$ref": "#/definitions/nonNegative" }
+      },
+      "if": { "type": "object" },
+      "then": { "oneOf": [{ "required": ["httpEndpoint"] }, { "required": ["jsonlPath"] }] }
+    },
+    "sharedFS": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "exports": {
+          "type": "array",
+          "items": {
+            "type": "object", "required": ["name", "hostPath"], "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "hostPath": { "$ref": "#/definitions/absolutePath" },
+              "readOnly": { "type": "boolean" },
+              "maxBytes": { "$ref": "#/definitions/nonNegative" },
+              "maxInodes": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+              "maxOpenFiles": { "$ref": "#/definitions/nonNegative" }
+            }
+          }
+        }
+      }
+    },
+    "templateStore": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "cacheDir": { "$ref": "#/definitions/optionalAbsolutePath" },
+        "localDir": { "$ref": "#/definitions/optionalAbsolutePath" },
+        "prefix": { "type": "string" },
+        "s3": { "$ref": "#/definitions/checkpointStoreConfig" }
+      }
+    },
     "checkpointStoreConfig": {
       "type": "object",
       "properties": {
@@ -59,7 +156,8 @@
           "maximum": 5497558138880
         },
         "preallocateMaterializedArchive": { "type": "boolean" },
-        "allowInsecureHttp": { "type": "boolean" }
+        "allowInsecureHttp": { "type": "boolean" },
+        "parallelZstdWorkers": { "type": "integer", "minimum": 0, "maximum": 64 }
       }
     },
     "probeHttpConfig": {
@@ -98,6 +196,18 @@
         "kernel": { "$ref": "#/definitions/absolutePath" },
         "helper": { "$ref": "#/definitions/absolutePath" },
         "templateDir": { "$ref": "#/definitions/optionalAbsolutePath" },
+        "baseStoreDir": { "$ref": "#/definitions/optionalAbsolutePath" },
+        "memBackend": { "enum": ["auto", "file", "uffd"] },
+        "sharedFS": { "$ref": "#/definitions/sharedFS" },
+        "balloon": {
+          "type": ["object", "null"], "additionalProperties": false,
+          "properties": {
+            "amount_mib": { "$ref": "#/definitions/nonNegative" },
+            "deflate_on_oom": { "type": "boolean" },
+            "stats_polling_interval_s": { "$ref": "#/definitions/nonNegative" },
+            "free_page_reporting": { "type": "boolean" }
+          }
+        },
         "templates": {
           "type": "array",
           "maxItems": 32,
@@ -171,15 +281,7 @@
       }
     },
     "imagePullSecrets": { "type": "array" },
-    "stageFilesImage": {
-      "type": "object",
-      "required": ["repository", "tag"],
-      "properties": {
-        "repository": { "type": "string", "minLength": 1 },
-        "tag": { "type": "string", "minLength": 1 },
-        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
-      }
-    },
+    "secretSync": { "type": "object", "properties": { "resources": { "type": "object" } } },
     "serviceAccount": {
       "type": "object",
       "properties": {
@@ -199,10 +301,15 @@
       },
       "then": {
         "properties": {
-          "replicas": { "const": 1 },
           "checkpointStore": { "properties": { "enabled": { "const": true } } }
         }
       },
+      "allOf": [
+        {
+          "if": { "properties": { "enabled": { "const": true }, "postgres": { "properties": { "enabled": { "const": false } } } } },
+          "then": { "properties": { "replicas": { "const": 1 }, "nodes": { "maxItems": 0 } } }
+        }
+      ],
       "properties": {
         "enabled": { "type": "boolean" },
         "replicas": { "type": "integer", "minimum": 1 },
@@ -212,11 +319,23 @@
         "pdb": { "$ref": "#/definitions/pdbConfig" },
         "livenessProbe": { "$ref": "#/definitions/probeHttpConfig" },
         "readinessProbe": { "$ref": "#/definitions/probeHttpConfig" },
+        "persistence": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingClaim": { "type": "string" },
+            "storageClassName": { "type": "string" },
+            "size": { "type": "string", "minLength": 1 },
+            "accessModes": { "type": "array", "minItems": 1, "items": { "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"] } }
+          }
+        },
+        "tcpTls": { "$ref": "#/definitions/tcpTls" },
         "postgres": {
           "type": "object",
-          "required": ["existingSecret", "dsnKey"],
+          "required": ["enabled"],
           "properties": {
-            "existingSecret": { "type": "string", "minLength": 1 },
+            "enabled": { "type": "boolean" },
+            "existingSecret": { "type": "string" },
             "dsnKey": { "type": "string", "minLength": 1 },
             "schema": { "type": "string", "pattern": "^(|[a-z_][a-z0-9_]{0,62})$" },
             "tlsPolicy": { "type": "string", "enum": ["strict", "verify-ca", "insecure"] }
@@ -240,10 +359,15 @@
             "key": { "type": "string" }
           }
         },
-        "apiKeySha256": {
-          "type": "string",
-          "pattern": "^([0-9a-fA-F]{64}|REPLACE_WITH_SHA256_HEX_OF_EXACT_ISSUED_RAW_KEY_BYTES)$"
+        "apiKey": {
+          "type": "object", "required": ["currentKey"], "additionalProperties": false,
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "currentKey": { "$ref": "#/definitions/secretKey" },
+            "previousKey": { "type": "string" }
+          }
         },
+        "apiKeySha256": { "type": "string", "pattern": "^(|[0-9a-fA-F]{64})$" },
         "previousApiKeySha256": {
           "type": "string",
           "pattern": "^(|[0-9a-fA-F]{64})$"
@@ -251,6 +375,7 @@
         "config": {
           "type": "object",
           "required": ["dataDir", "managementBodyTimeoutSeconds", "defaultTimeoutSeconds", "maxTimeoutSeconds", "maxInstances", "maxSnapshots"],
+          "additionalProperties": false,
           "properties": {
             "dataDir": { "$ref": "#/definitions/absolutePath" },
             "managementBodyTimeoutSeconds": { "type": "integer", "minimum": 1 },
@@ -262,13 +387,75 @@
             "portMax": { "$ref": "#/definitions/legacyHostPort" },
             "nodeLeaseSeconds": { "type": "integer", "minimum": 3, "maximum": 300 },
             "placementProfile": { "type": "string", "enum": ["", "capacity-v1"] },
+            "placementP2C": { "type": "boolean" },
+            "nodeRegistry": { "$ref": "#/definitions/registry" },
+            "maxAsyncQueued": { "$ref": "#/definitions/queueBound" },
+            "maxConcurrentCreates": { "$ref": "#/definitions/queueBound" },
+            "maxConcurrentTCPTunnels": { "$ref": "#/definitions/nonNegative" },
+            "allowedWebSocketOrigins": { "$ref": "#/definitions/origins" },
+            "tcpDomain": { "type": "string", "maxLength": 189 },
+            "tcpListenAddr": { "$ref": "#/definitions/tcpListenAddr" },
+            "nodeTaints": {
+              "type": "object",
+              "additionalProperties": { "type": "array", "maxItems": 32, "items": { "$ref": "#/definitions/nodeTaint" } }
+            },
+            "volumes": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "properties": { "enabled": { "type": "boolean" }, "backend": { "enum": ["local", "object"] } }
+            },
+            "eventSink": {
+              "allOf": [
+                { "$ref": "#/definitions/eventSink" },
+                { "properties": { "queueSize": false, "batchSize": false, "flushIntervalMs": false } }
+              ]
+            },
             "nodeLabels": {
               "type": "object",
               "additionalProperties": { "type": "object", "maxProperties": 32, "additionalProperties": { "type": "string" } }
             },
-            "burstPressure": { "type": ["object", "null"] },
-            "writeGuard": { "type": ["object", "null"] },
-            "nodeFailover": { "type": ["object", "null"] },
+            "burstPressure": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "properties": {
+                "softInFlight": { "$ref": "#/definitions/nonNegative" },
+                "hardInFlight": { "$ref": "#/definitions/nonNegative" },
+                "maxPenaltyBps": { "$ref": "#/definitions/nonNegative" },
+                "rateHalfLife": { "$ref": "#/definitions/duration" },
+                "softRatePerSec": { "type": "number", "minimum": 0 },
+                "hardRatePerSec": { "type": "number", "minimum": 0 },
+                "idleEvictAfter": { "$ref": "#/definitions/duration" }
+              }
+            },
+            "writeGuard": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "properties": {
+                "mode": { "enum": ["", "static", "aimd"] },
+                "maxConcurrentWrites": { "$ref": "#/definitions/nonNegative" },
+                "writesPerSecond": { "type": "number", "minimum": 0 },
+                "burst": { "$ref": "#/definitions/nonNegative" },
+                "maxStoreWriteLatency": { "$ref": "#/definitions/duration" },
+                "latencyWindowSize": { "$ref": "#/definitions/nonNegative" },
+                "minLatencySamples": { "$ref": "#/definitions/nonNegative" },
+                "latencyOpenDuration": { "$ref": "#/definitions/duration" },
+                "minLimit": { "$ref": "#/definitions/nonNegative" },
+                "initialLimit": { "$ref": "#/definitions/nonNegative" },
+                "maxLimit": { "$ref": "#/definitions/nonNegative" },
+                "targetRTT": { "$ref": "#/definitions/duration" }
+              }
+            },
+            "nodeFailover": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "properties": {
+                "controllerId": { "type": "string" },
+                "deadNodeGracePeriod": { "$ref": "#/definitions/nonNegative" },
+                "leaseTTL": { "$ref": "#/definitions/nonNegative" },
+                "maxConcurrentRelocations": { "$ref": "#/definitions/nonNegative" },
+                "pollInterval": { "$ref": "#/definitions/nonNegative" },
+                "retryBaseBackoff": { "$ref": "#/definitions/nonNegative" },
+                "retryMaxBackoff": { "$ref": "#/definitions/nonNegative" },
+                "leaseReleaseTimeout": { "$ref": "#/definitions/nonNegative" },
+                "fencedIncarnations": { "type": "object", "additionalProperties": { "type": "string" } }
+              }
+            },
             "phaseTrace": { "type": "boolean" },
             "sandboxDomain": { "type": "string", "maxLength": 253 },
             "publicAppPorts": { "$ref": "#/definitions/guestPortList" },
@@ -288,6 +475,7 @@
           "items": {
             "type": "object",
             "required": ["id", "address", "cpuCount", "memoryMB", "diskSizeMB", "maxInstances", "portMin", "portMax"],
+            "additionalProperties": false,
             "properties": {
               "id": { "$ref": "#/definitions/identifier" },
               "address": { "type": "string", "pattern": "^https://" },
@@ -303,13 +491,32 @@
         },
         "checkpointStore": { "$ref": "#/definitions/checkpointStoreConfig" },
         "templateBuild": {
-          "type": "object",
+          "type": "object", "additionalProperties": false,
           "properties": {
+            "firecracker": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "helper": { "$ref": "#/definitions/absolutePath" },
+                "envd": { "$ref": "#/definitions/absolutePath" },
+                "source": { "$ref": "#/definitions/absolutePath" },
+                "baseImageDiskPath": { "$ref": "#/definitions/optionalAbsolutePath" },
+                "baseRootfsDir": { "$ref": "#/definitions/optionalAbsolutePath" },
+                "baseStoreDir": { "$ref": "#/definitions/optionalAbsolutePath" },
+                "containerRuntime": { "type": "string" },
+                "slotMin": { "type": "integer", "minimum": 0, "maximum": 32767 },
+                "slotMax": { "type": "integer", "minimum": 0, "maximum": 32767 },
+                "group": { "type": "string" },
+                "volumeSlots": { "$ref": "#/definitions/nonNegative" },
+                "balloon": { "$ref": "#/definitions/workerProfileConfig/properties/balloon" },
+                "vsock": { "type": "boolean" }
+              }
+            },
             "enabled": { "type": "boolean" },
             "backend": { "type": "string", "enum": ["firecracker", "fake"] },
+            "store": { "$ref": "#/definitions/templateStore" },
             "workDir": { "$ref": "#/definitions/absolutePath" },
-            "maxConcurrentBuilds": { "type": "integer", "minimum": 1 },
-            "buildTimeoutSeconds": { "type": "integer", "minimum": 1 },
+            "maxConcurrentBuilds": { "type": "integer", "minimum": 1, "maximum": 16 },
+            "buildTimeoutSeconds": { "type": "integer", "minimum": 10, "maximum": 3600 },
             "maxDockerfileBytes": { "type": "integer", "minimum": 1, "maximum": 262144 },
             "defaultCPUCount": { "type": "integer", "minimum": 1, "maximum": 32 },
             "defaultMemoryMB": { "type": "integer", "minimum": 128 },
@@ -333,6 +540,8 @@
         "pdb": { "$ref": "#/definitions/pdbConfig" },
         "livenessProbe": { "$ref": "#/definitions/probeHttpConfig" },
         "readinessProbe": { "$ref": "#/definitions/probeHttpConfig" },
+        "postgres": { "$ref": "#/definitions/postgres" },
+        "tcpTls": { "$ref": "#/definitions/tcpTls" },
         "publicTls": {
           "type": "object",
           "required": ["existingSecret", "certKey", "keyKey"],
@@ -354,17 +563,23 @@
         },
         "config": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
+            "nodeRegistry": { "$ref": "#/definitions/registry" },
+            "allowedWebSocketOrigins": { "$ref": "#/definitions/origins" },
+            "maxConcurrentTCPTunnels": { "$ref": "#/definitions/nonNegative" },
+            "tcpDomain": { "type": "string", "maxLength": 189 },
+            "tcpListenAddr": { "$ref": "#/definitions/tcpListenAddr" },
             "sandboxDomain": { "type": "string", "maxLength": 253 },
             "publicAppPorts": { "$ref": "#/definitions/guestPortList" }
           }
         },
         "nodes": {
           "type": "array",
-          "minItems": 1,
           "items": {
             "type": "object",
             "required": ["id", "identity", "incarnation", "url"],
+            "additionalProperties": false,
             "properties": {
               "id": { "$ref": "#/definitions/identifier" },
               "identity": { "$ref": "#/definitions/identifier" },
@@ -385,7 +600,8 @@
         "terminationGracePeriodSeconds": { "type": "integer", "minimum": 31 },
         "livenessProbe": { "$ref": "#/definitions/probeTcpConfig" },
         "readinessProbe": { "$ref": "#/definitions/probeTcpConfig" },
-        "fcMemBackend": { "type": "string", "enum": ["file", "uffd", "auto"] },
+        "postgres": { "$ref": "#/definitions/postgres" },
+        "templateStore": { "$ref": "#/definitions/templateStore" },
         "vmmHelper": {
           "type": "object",
           "required": ["mode", "socketPath", "nftBackend"],
@@ -395,7 +611,12 @@
             "hostSocketType": { "type": "string", "enum": ["Socket", "Directory"] },
             "nftBackend": { "type": "string", "enum": ["netlink", "cli"] },
             "warmPool": { "type": ["string", "integer"] },
-            "policyHostPath": { "$ref": "#/definitions/absolutePath" }
+            "policyHostPath": { "$ref": "#/definitions/absolutePath" },
+            "uidBase": { "type": "integer", "minimum": 100000 },
+            "slots": { "type": "integer", "minimum": 1, "maximum": 32767 },
+            "maxCaptureMiB": { "type": "integer", "minimum": 1 },
+            "controlAddresses": { "type": "array", "maxItems": 256, "items": { "type": "string" } },
+            "controlCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string" } }
           }
         },
         "hostPaths": {
@@ -412,6 +633,7 @@
         "config": {
           "type": "object",
           "required": ["stateDir", "heartbeatIntervalSeconds", "managementBodyTimeoutSeconds", "portMin", "portMax", "maxInstances", "maxSnapshots"],
+          "additionalProperties": false,
           "properties": {
             "controlPlaneUrl": { "type": "string", "pattern": "^(|https://.*)$" },
             "dataGatewayIdentities": {
@@ -428,6 +650,83 @@
             "publicAppPorts": { "$ref": "#/definitions/guestPortList" },
             "maxInstances": { "type": "integer", "minimum": 1 },
             "maxSnapshots": { "type": "integer", "minimum": 1 },
+            "maxAsyncQueued": { "$ref": "#/definitions/queueBound" },
+            "sharedChunkCacheBytes": { "$ref": "#/definitions/nonNegative" },
+            "enableRangeUffdRestore": { "type": "boolean" },
+            "eventSink": { "$ref": "#/definitions/eventSink" },
+            "volumes": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "properties": {
+                "backend": { "enum": ["object", "local"] },
+                "maxTotalBytes": { "$ref": "#/definitions/nonNegative" },
+                "objectPrefix": { "type": "string" }
+              }
+            },
+            "conditions": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "properties": {
+                "memoryPressurePercent": { "$ref": "#/definitions/percent" },
+                "diskPressurePercent": { "$ref": "#/definitions/percent" },
+                "kvmDevicePath": { "$ref": "#/definitions/absolutePath" },
+                "checkHelperBinary": { "type": "boolean" }
+              }
+            },
+            "psi": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "cgroupRoot": { "$ref": "#/definitions/absolutePath" },
+                "memoryElevatedEnter": { "$ref": "#/definitions/percent" },
+                "memoryElevatedExit": { "$ref": "#/definitions/percent" },
+                "memoryHighEnter": { "$ref": "#/definitions/percent" },
+                "memoryHighExit": { "$ref": "#/definitions/percent" },
+                "memoryFullHighEnter": { "$ref": "#/definitions/percent" },
+                "ioElevatedEnter": { "$ref": "#/definitions/percent" },
+                "ioElevatedExit": { "$ref": "#/definitions/percent" },
+                "ioHighEnter": { "$ref": "#/definitions/percent" },
+                "ioHighExit": { "$ref": "#/definitions/percent" },
+                "ioFullHighEnter": { "$ref": "#/definitions/percent" },
+                "fastFallRatio": { "type": "number" }
+              }
+            },
+            "tieredDemotion": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "properties": {
+                "sweepInterval": { "$ref": "#/definitions/nonNegative" },
+                "tier1HighRAMPercent": { "$ref": "#/definitions/percent" },
+                "tier1LowRAMPercent": { "$ref": "#/definitions/percent" },
+                "tier1HighSlotPercent": { "$ref": "#/definitions/percent" },
+                "tier1LowSlotPercent": { "$ref": "#/definitions/percent" },
+                "tier1MaxIdleDuration": { "$ref": "#/definitions/nonNegative" },
+                "tier2HighCachePercent": { "$ref": "#/definitions/percent" },
+                "tier2LowCachePercent": { "$ref": "#/definitions/percent" },
+                "tier2MaxIdleDuration": { "$ref": "#/definitions/nonNegative" },
+                "emergencyRAMPercent": { "$ref": "#/definitions/percent" },
+                "emergencySlotPercent": { "$ref": "#/definitions/percent" },
+                "emergencyCachePercent": { "$ref": "#/definitions/percent" },
+                "minIdleBeforeDemote": { "$ref": "#/definitions/nonNegative" },
+                "maxConcurrentDemotions": { "$ref": "#/definitions/nonNegative" },
+                "failureCooldown": { "$ref": "#/definitions/nonNegative" },
+                "demotionTimeout": { "$ref": "#/definitions/nonNegative" }
+              }
+            },
+            "balloonReclaim": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "properties": {
+                "minGuestHeadroomMiB": { "$ref": "#/definitions/nonNegative" },
+                "maxReclaimRatio": { "type": "number", "minimum": 0, "exclusiveMaximum": 1 },
+                "minStepMiB": { "$ref": "#/definitions/nonNegative" },
+                "idleDwellTime": { "$ref": "#/definitions/nonNegative" },
+                "cooldown": { "$ref": "#/definitions/nonNegative" },
+                "pressureHighWatermark": { "type": "number", "minimum": 0, "exclusiveMaximum": 1 },
+                "pressureLowWatermark": { "type": "number", "minimum": 0, "exclusiveMaximum": 1 },
+                "statsPollingIntervalS": { "$ref": "#/definitions/nonNegative" },
+                "enableFreePageReporting": { "type": "boolean" },
+                "sweepIntervalSeconds": { "type": "integer", "minimum": 0, "maximum": 9223372036 },
+                "maxConcurrency": { "$ref": "#/definitions/nonNegative" },
+                "perVMTimeout": { "$ref": "#/definitions/nonNegative" }
+              }
+            },
             "autoPauseRetentionSeconds": { "type": "integer", "minimum": 0 },
             "maxConcurrentGuestRequests": { "type": "integer", "minimum": 0 },
             "storageBindings": {
@@ -449,6 +748,7 @@
             "startupMemoryPercent": { "type": "integer", "minimum": 0, "maximum": 100 },
             "startupOverflow": {
               "type": "object",
+              "additionalProperties": false,
               "properties": {
                 "enabled": { "type": "boolean" },
                 "mode": { "type": "string", "enum": ["queue", "reject"] },
@@ -458,16 +758,37 @@
             },
             "runtimeCPU": {
               "type": "object",
+              "additionalProperties": false,
               "properties": {
                 "enabled": { "type": "boolean" },
                 "root": { "$ref": "#/definitions/absolutePath" },
                 "quotaUS": { "type": "integer", "minimum": 1000 },
                 "periodUS": { "type": "integer", "minimum": 1000, "maximum": 1000000 },
-                "weight": { "type": "integer", "minimum": 1, "maximum": 10000 }
+                "weight": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                "scaleByVcpu": { "type": "boolean" }
+              }
+            },
+            "diskIO": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "properties": {
+                "readBPS": { "$ref": "#/definitions/nonNegative" },
+                "writeBPS": { "$ref": "#/definitions/nonNegative" },
+                "readIOPS": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+                "writeIOPS": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+              },
+              "if": { "type": "object" },
+              "then": {
+                "anyOf": [
+                  { "required": ["readBPS"], "properties": { "readBPS": { "minimum": 1 } } },
+                  { "required": ["writeBPS"], "properties": { "writeBPS": { "minimum": 1 } } },
+                  { "required": ["readIOPS"], "properties": { "readIOPS": { "minimum": 1 } } },
+                  { "required": ["writeIOPS"], "properties": { "writeIOPS": { "minimum": 1 } } }
+                ]
               }
             },
             "disk": {
               "type": "object",
+              "additionalProperties": false,
               "properties": {
                 "enabled": { "type": "boolean" },
                 "root": { "$ref": "#/definitions/absolutePath" },
@@ -507,8 +828,11 @@
             "labels": { "type": "object" },
             "interval": { "type": "string" },
             "scrapeTimeout": { "type": "string" },
+            "apiKeySecret": { "$ref": "#/definitions/secretRef" },
+            "gatewayTokenSecret": { "$ref": "#/definitions/secretRef" },
             "nodeIds": {
               "type": "array",
+              "uniqueItems": true,
               "items": { "$ref": "#/definitions/identifier" }
             }
           }

@@ -1,0 +1,11 @@
+controller:
+  replicas: 1
+  persistence: {enabled: true, existingClaim: prior-owner}
+nodeAgent:
+  useKubeNodeNameAsId: true
+  resources:
+    limits: {memory: null}
+  vmmHelper: {mode: host-systemd, hostSocketType: Directory, policyHostPath: /etc/kvm/policy.json}
+  tls: {hostTlsDir: /etc/kvm/tls}
+  worker: {memBackend: file}
+  templateStore: {enabled: true, localDir: /srv/bundles}

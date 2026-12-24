@@ -1,6 +1,19 @@
 {{- if .Values.controller.enabled }}
+{{- $c := .Values.controller }}
+{{- $p := $c.persistence }}
+{{- $local := not $c.postgres.enabled }}
+{{- $stateful := and $p.enabled (not $local) }}
+{{- $builder := and $c.templateBuild.enabled (eq $c.templateBuild.backend "firecracker") }}
+{{- $kvm := dict "root" . "worker" $local }}
+{{- $store := and $c.templateBuild.enabled $c.templateBuild.store }}
+{{- if and $p.enabled $p.existingClaim (gt (int $c.replicas) 1) }}
+{{- fail "controller.persistence.existingClaim cannot be shared by replicas; use one claim per ordinal" }}
+{{- end }}
+{{- if and (gt (int $c.replicas) 1) (not $c.secretsKey.enabled) }}
+{{- fail "HA controllers require a shared secretsKey" }}
+{{- end }}
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ if $stateful }}StatefulSet{{ else }}Deployment{{ end }}
 metadata:
   name: {{ include "cellglen.fullname" . }}-controller
   labels:
@@ -11,9 +24,21 @@ metadata:
   {{- end }}
 spec:
   replicas: {{ .Values.controller.replicas }}
-  {{- if kindIs "map" .Values.controller.config.nodeFailover }}
+  {{- if $stateful }}
+  serviceName: {{ include "cellglen.fullname" . }}-controller-pods
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  {{- if not $p.existingClaim }}
+  volumeClaimTemplates:
+    - metadata:
+        name: controller-data
+      spec:
+        {{- include "cellglen.claimSpec" $p | nindent 8 }}
+  {{- end }}
+  {{- else }}
   strategy:
-    type: Recreate
+    type: {{ if $local }}Recreate{{ else }}RollingUpdate{{ end }}
   {{- end }}
   selector:
     matchLabels:
@@ -47,71 +72,7 @@ spec:
       securityContext:
         {{- toYaml .Values.controller.podSecurityContext | nindent 8 }}
       initContainers:
-        # Stage ConfigMap and Secret files as owned, single-link, non-symlink
-        # 0600 regular files in a memory-backed emptyDir to satisfy CellGlen's
-        # O_NOFOLLOW + 0600 private-file loader invariants.
-        - name: stage-runtime-files
-          image: {{ include "cellglen.stageFilesImage" . }}
-          imagePullPolicy: {{ .Values.stageFilesImage.pullPolicy }}
-          securityContext:
-            {{- toYaml .Values.controller.securityContext | nindent 12 }}
-          command:
-            - /bin/sh
-            - -eu
-            - -c
-            - |
-              umask 077
-              mkdir -p /var/run/cellglen/config /var/run/cellglen/private/tls {{ .Values.controller.config.dataDir | quote }}
-              chmod 0700 /var/run/cellglen /var/run/cellglen/config /var/run/cellglen/private /var/run/cellglen/private/tls {{ .Values.controller.config.dataDir | quote }}
-              cp -L /mnt/config/controller.json /var/run/cellglen/config/controller.json
-              chmod 0600 /var/run/cellglen/config/controller.json
-              cp -L /mnt/postgres/{{ .Values.controller.postgres.dsnKey }} /var/run/cellglen/private/postgres.dsn
-              chmod 0600 /var/run/cellglen/private/postgres.dsn
-              cp -L /mnt/tls/{{ .Values.controller.tls.certKey }} /var/run/cellglen/private/tls/tls.crt
-              cp -L /mnt/tls/{{ .Values.controller.tls.keyKey }} /var/run/cellglen/private/tls/tls.key
-              cp -L /mnt/tls/{{ .Values.controller.tls.caKey }} /var/run/cellglen/private/tls/ca.crt
-              chmod 0600 /var/run/cellglen/private/tls/tls.crt /var/run/cellglen/private/tls/tls.key /var/run/cellglen/private/tls/ca.crt
-              {{- if .Values.controller.secretsKey.enabled }}
-              cp -L /mnt/secrets-key/{{ .Values.controller.secretsKey.key }} /var/run/cellglen/private/secrets.key
-              chmod 0600 /var/run/cellglen/private/secrets.key
-              {{- end }}
-              {{- if and .Values.controller.checkpointStore.enabled .Values.controller.checkpointStore.existingCredentialsSecret }}
-              cp -L /mnt/checkpoint-creds/{{ .Values.controller.checkpointStore.credentialsKey }} /var/run/cellglen/private/checkpoint-store-credentials.json
-              chmod 0600 /var/run/cellglen/private/checkpoint-store-credentials.json
-              {{- end }}
-              {{- if and .Values.controller.templateBuild.enabled .Values.controller.templateBuild.store.s3.enabled .Values.controller.templateBuild.store.s3.existingCredentialsSecret }}
-              cp -L /mnt/template-store-creds/{{ .Values.controller.templateBuild.store.s3.credentialsKey }} /var/run/cellglen/private/template-store-credentials.json
-              chmod 0600 /var/run/cellglen/private/template-store-credentials.json
-              {{- end }}
-          volumeMounts:
-            - name: runtime-private
-              mountPath: /var/run/cellglen
-            - name: controller-data
-              mountPath: {{ .Values.controller.config.dataDir | quote }}
-            - name: controller-config-raw
-              mountPath: /mnt/config
-              readOnly: true
-            - name: postgres-dsn-raw
-              mountPath: /mnt/postgres
-              readOnly: true
-            - name: controller-tls-raw
-              mountPath: /mnt/tls
-              readOnly: true
-            {{- if .Values.controller.secretsKey.enabled }}
-            - name: secrets-key-raw
-              mountPath: /mnt/secrets-key
-              readOnly: true
-            {{- end }}
-            {{- if and .Values.controller.checkpointStore.enabled .Values.controller.checkpointStore.existingCredentialsSecret }}
-            - name: checkpoint-creds-raw
-              mountPath: /mnt/checkpoint-creds
-              readOnly: true
-            {{- end }}
-            {{- if and .Values.controller.templateBuild.enabled .Values.controller.templateBuild.store.s3.enabled .Values.controller.templateBuild.store.s3.existingCredentialsSecret }}
-            - name: template-store-creds-raw
-              mountPath: /mnt/template-store-creds
-              readOnly: true
-            {{- end }}
+        {{- include "cellglen.sync" (dict "root" . "role" $c "once" true) | nindent 8 }}
       containers:
         - name: controller
           image: {{ include "cellglen.image" (dict "root" . "override" .Values.controller.image) }}
@@ -120,18 +81,27 @@ spec:
             - serve
             - controller
             - -config
-            - /var/run/cellglen/config/controller.json
+            - /run/cellglen-runtime/config/controller.json
           securityContext:
             {{- toYaml .Values.controller.securityContext | nindent 12 }}
           ports:
             - name: https
               containerPort: {{ .Values.controller.port }}
               protocol: TCP
-          {{- if or .Values.controller.secretsKey.enabled .Values.controller.extraEnv }}
+            {{- if $c.config.tcpListenAddr }}
+            - name: tcp-sni
+              containerPort: {{ include "cellglen.tcpPort" $c }}
+              protocol: TCP
+            {{- end }}
+          {{- if or $local $builder $c.secretsKey.enabled $c.extraEnv }}
           env:
+            {{- if or $local $builder }}
+            - name: CELLGLEN_VMM_HELPER_SOCKET
+              value: {{ .Values.nodeAgent.vmmHelper.socketPath | quote }}
+            {{- end }}
             {{- if .Values.controller.secretsKey.enabled }}
             - name: CELLGLEN_SECRETS_KEY_FILE
-              value: /var/run/cellglen/private/secrets.key
+              value: /run/cellglen-runtime/private/secrets.key
             {{- end }}
             {{- with .Values.controller.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -158,59 +128,54 @@ spec:
             failureThreshold: {{ .Values.controller.readinessProbe.failureThreshold }}
             successThreshold: {{ .Values.controller.readinessProbe.successThreshold }}
           resources:
-            {{- toYaml .Values.controller.resources | nindent 12 }}
+            {{- toYaml (ternary .Values.nodeAgent.resources $c.resources $local) | nindent 12 }}
           volumeMounts:
             - name: runtime-private
-              mountPath: /var/run/cellglen
+              mountPath: /run/cellglen-runtime
               readOnly: true
             - name: controller-data
-              mountPath: {{ .Values.controller.config.dataDir | quote }}
+              mountPath: {{ $c.config.dataDir | quote }}
+              subPath: data
+            {{- if or $local $builder }}
+            {{- include "cellglen.kvmMounts" $kvm | nindent 12 }}
+            {{- end }}
+            {{- if and $store $store.localDir }}
+            - name: template-store
+              mountPath: {{ $store.localDir | quote }}
+            {{- end }}
             {{- if .Values.controller.templateBuild.enabled }}
             - name: template-build-work
               mountPath: {{ .Values.controller.templateBuild.workDir | quote }}
             {{- end }}
+        {{- include "cellglen.sync" (dict "root" . "role" $c) | nindent 8 }}
       volumes:
-        - name: runtime-private
-          emptyDir:
-            medium: Memory
-            sizeLimit: 16Mi
+        {{- include "cellglen.runtimeVolumes" (dict "root" . "role" $c "component" "controller" "config" "controller" "postgres" $c.postgres.enabled "store" $store) | nindent 8 }}
+        {{- if or $local $builder }}
+        {{- include "cellglen.kvmVolumes" $kvm | nindent 8 }}
+        {{- end }}
+        {{- if not $p.enabled }}
         - name: controller-data
           emptyDir: {}
-        {{- if .Values.controller.templateBuild.enabled }}
+        {{- else if or $p.existingClaim $local }}
+        - name: controller-data
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-controller-data" (include "cellglen.fullname" .)) $p.existingClaim | quote }}
+        {{- end }}
+        {{- if $c.templateBuild.enabled }}
         - name: template-build-work
           emptyDir: {}
+        {{- if $store.localDir }}
+        - name: template-store
+          hostPath:
+            path: {{ $store.localDir | quote }}
+            type: Directory
         {{- end }}
-        - name: controller-config-raw
-          configMap:
-            name: {{ include "cellglen.fullname" . }}-controller-config
-            defaultMode: 0400
-        - name: postgres-dsn-raw
-          secret:
-            secretName: {{ .Values.controller.postgres.existingSecret }}
-            defaultMode: 0400
-        - name: controller-tls-raw
-          secret:
-            secretName: {{ .Values.controller.tls.existingSecret }}
-            defaultMode: 0400
-        {{- if .Values.controller.secretsKey.enabled }}
-        - name: secrets-key-raw
-          secret:
-            secretName: {{ .Values.controller.secretsKey.existingSecret }}
-            defaultMode: 0400
         {{- end }}
-        {{- if and .Values.controller.checkpointStore.enabled .Values.controller.checkpointStore.existingCredentialsSecret }}
-        - name: checkpoint-creds-raw
-          secret:
-            secretName: {{ .Values.controller.checkpointStore.existingCredentialsSecret }}
-            defaultMode: 0400
-        {{- end }}
-        {{- if and .Values.controller.templateBuild.enabled .Values.controller.templateBuild.store.s3.enabled .Values.controller.templateBuild.store.s3.existingCredentialsSecret }}
-        - name: template-store-creds-raw
-          secret:
-            secretName: {{ .Values.controller.templateBuild.store.s3.existingCredentialsSecret }}
-            defaultMode: 0400
-        {{- end }}
-      {{- with .Values.controller.nodeSelector }}
+      {{- $selector := $c.nodeSelector }}
+      {{- if or $local $builder }}
+      {{- $selector = default .Values.nodeAgent.nodeSelector $selector }}
+      {{- end }}
+      {{- with $selector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}

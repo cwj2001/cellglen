@@ -90,375 +90,265 @@ Resolve container imagePullPolicy.
 {{- end }}
 
 {{/*
-Resolve initContainer staging image.
-*/}}
-{{- define "cellglen.stageFilesImage" -}}
-{{- printf "%s:%s" .Values.stageFilesImage.repository .Values.stageFilesImage.tag -}}
-{{- end }}
-
-{{/*
 Controller Service FQDN URL for in-cluster node-agent controlPlaneUrl default.
 */}}
 {{- define "cellglen.controllerDefaultURL" -}}
 {{- printf "https://%s-controller.%s.svc.cluster.local:%v" (include "cellglen.fullname" .) .Release.Namespace .Values.controller.service.port -}}
 {{- end }}
 
-{{/*
-Build a CellGlen checkpointstore.Config JSON object matching internal/checkpointstore/types.go.
-Note: exported Go struct fields are capitalized except allowInsecureHttp.
-Expects dict with "cfg" and "credentialsPath".
-*/}}
+{{/* Every worker pays the reserve, including an explicitly assigned pool. */}}
+{{- define "cellglen.checkMemory" -}}
+{{- $limits := .resources.limits | default dict -}}
+{{- if hasKey $limits "memory" -}}
+  {{- $q := toString $limits.memory -}}
+  {{- if not (regexMatch `^\+?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+|[KMGTPE]i|[numkMGTPE])?$` $q) -}}
+    {{- fail "invalid nodeAgent.resources.limits.memory quantity; use e.g. 16Gi or null" -}}
+  {{- end -}}
+  {{- $units := dict "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "Pi" 1125899906842624 "Ei" 1152921504606846976
+                     "n" 1e-9 "u" 1e-6 "m" 0.001 "k" 1000 "M" 1e6 "G" 1e9 "T" 1e12 "P" 1e15 "E" 1e18 -}}
+  {{- $unit := regexFind `([KMGTPE]i|[numkMGTPE])$` $q -}}
+  {{- $bytes := mulf (float64 (trimSuffix $unit $q)) (default 1 (get $units $unit)) -}}
+  {{- if or (le $bytes 4294967296.0) (gt (float64 .nodeResources.memoryPoolBytes) (subf $bytes 4294967296)) -}}
+    {{- fail "nodeAgent.resources.limits.memory must exceed the 4Gi system reserve and cover memoryPoolBytes; use a larger limit or memory: null on dedicated nodes" -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cellglen.worker" -}}
+{{- $w := pick . "firecracker" "kernel" "helper" "home" "cpuCount" "memoryMB" "diskSizeMB" "operationTimeoutSeconds" "baseStoreDir" "memBackend" -}}
+{{- if .templates -}}
+  {{- $_ := set $w "templates" .templates -}}
+{{- else -}}
+  {{- $_ := set $w "templateDir" .templateDir -}}
+{{- end -}}
+{{- with .balloon }}{{- $_ := set $w "balloon" . -}}{{- end -}}
+{{- if and .sharedFS .sharedFS.enabled }}{{- $_ := set $w "sharedFS" .sharedFS -}}{{- end -}}
+{{- toJson $w -}}
+{{- end -}}
+
+{{- define "cellglen.nodeResources" -}}
+{{- include "cellglen.checkMemory" . -}}
+{{- $r := .nodeResources -}}
+{{- $out := pick $r "stateDir" "memoryPolicy" "memoryPoolBytes" "startupCPUMilliPerVCPU" "startupMemoryPercent" -}}
+{{- range $name := list "startupOverflow" "runtimeCPU" "disk" -}}
+  {{- $section := index $r $name -}}
+  {{- if $section.enabled -}}
+    {{- if eq $name "disk" -}}
+      {{- range $key, $value := omit $section "enabled" "root" -}}
+        {{- if not $value }}{{- fail (printf "nodeResources.disk.%s must be positive" $key) -}}{{- end -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $_ := set $out $name (omit $section "enabled") -}}
+  {{- end -}}
+{{- end -}}
+{{- if kindIs "map" $r.diskIO -}}
+  {{- if not $r.runtimeCPU.enabled }}{{- fail "nodeResources.diskIO requires runtimeCPU.enabled" -}}{{- end -}}
+  {{- $_ := set $out "diskIO" $r.diskIO -}}
+{{- end -}}
+{{- if and (ne $r.memoryPolicy "measured-headroom") (not (has (int $r.startupMemoryPercent) (list 0 100))) -}}
+  {{- fail "startupMemoryPercent below 100 requires measured-headroom" -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{/* Keep the original checkpointstore field spellings. Never serialize Secret selectors. */}}
 {{- define "cellglen.checkpointStoreJson" -}}
 {{- $c := .cfg -}}
-{{- $obj := dict
-  "Endpoint" $c.endpoint
-  "Bucket" $c.bucket
-  "Region" $c.region
-  "CredentialsFile" .credentialsPath
-  "MaxArchiveBytes" (int $c.maxArchiveBytes)
--}}
-{{- if $c.prefix -}}
-  {{- $_ := set $obj "Prefix" $c.prefix -}}
+{{- $out := dict "Endpoint" (required "S3 endpoint is required" $c.endpoint)
+                 "Bucket" (required "S3 bucket is required" $c.bucket)
+                 "Region" (required "S3 region is required" $c.region)
+                 "MaxArchiveBytes" $c.maxArchiveBytes
+                 "CredentialsFile" (printf "/run/cellglen-runtime/private/%s-store-credentials.json" .kind) -}}
+{{- with $c.prefix }}{{- $_ := set $out "Prefix" . -}}{{- end -}}
+{{- with $c.caFile }}{{- $_ := set $out "CAFile" . -}}{{- end -}}
+{{- with $c.addresses }}{{- $_ := set $out "Addresses" . -}}{{- end -}}
+{{- with $c.preallocateMaterializedArchive }}{{- $_ := set $out "PreallocateMaterializedArchive" . -}}{{- end -}}
+{{- with $c.allowInsecureHttp }}{{- $_ := set $out "allowInsecureHttp" . -}}{{- end -}}
+{{- with $c.parallelZstdWorkers }}{{- $_ := set $out "parallelZstdWorkers" . -}}{{- end -}}
+{{- toJson $out -}}
 {{- end -}}
-{{- if $c.caFile -}}
-  {{- $_ := set $obj "CAFile" $c.caFile -}}
-{{- end -}}
-{{- if $c.addresses -}}
-  {{- $_ := set $obj "Addresses" $c.addresses -}}
-{{- end -}}
-{{- if $c.preallocateMaterializedArchive -}}
-  {{- $_ := set $obj "PreallocateMaterializedArchive" true -}}
-{{- end -}}
-{{- if $c.allowInsecureHttp -}}
-  {{- $_ := set $obj "allowInsecureHttp" true -}}
-{{- end -}}
-{{- toJson $obj -}}
-{{- end }}
 
-{{/*
-Render strict server.Config JSON for controller.json (internal/server/config.go).
-*/}}
+{{- define "cellglen.templateStore" -}}
+{{- if eq (not (empty .localDir)) .s3.enabled }}{{- fail "configure exactly one template store: localDir or s3" -}}{{- end -}}
+{{- $out := pick . "prefix" "localDir" -}}
+{{- if .s3.enabled -}}
+  {{- $_ := set $out "s3" (include "cellglen.checkpointStoreJson" (dict "cfg" .s3 "kind" "template") | fromJson) -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{- define "cellglen.postgres" -}}
+{{- $pg := merge (dict) .role.postgres .root.Values.controller.postgres -}}
+{{- $_ := set .out "postgresDsnFile" "/run/cellglen-runtime/private/postgres.dsn" -}}
+{{- $_ := set .out "postgresSchema" $pg.schema -}}
+{{- $_ := set .out "postgresTlsPolicy" $pg.tlsPolicy -}}
+{{- end -}}
+
+{{- define "cellglen.roleTLS" -}}
+{{- $base := printf "/run/cellglen-runtime/private/%s" . -}}
+{{- dict "certFile" (printf "%s/tls.crt" $base) "keyFile" (printf "%s/tls.key" $base) "caFile" (printf "%s/ca.crt" $base) | toJson -}}
+{{- end -}}
+
+{{- define "cellglen.tcpPort" -}}
+{{- $port := int (last (splitList ":" .config.tcpListenAddr)) -}}
+{{- if or (lt $port 1) (gt $port 65535) (eq $port (int .port)) (eq $port (int .service.port)) -}}
+  {{- fail "tcpListenAddr requires a distinct TCP port in 1..65535" -}}
+{{- end -}}
+{{- $port -}}
+{{- end -}}
+
+{{- define "cellglen.publicConfig" -}}
+{{- $cfg := .role.config -}}
+{{- $domain := default .root.Values.cluster.sandboxDomain $cfg.sandboxDomain -}}
+{{- $out := .out -}}
+{{- with $domain }}{{- $_ := set $out "sandboxDomain" . -}}{{- end -}}
+{{- with (default .root.Values.cluster.publicAppPorts $cfg.publicAppPorts) }}{{- $_ := set $out "publicAppPorts" . -}}{{- end -}}
+{{- with $cfg.allowedWebSocketOrigins }}{{- $_ := set $out "allowedWebSocketOrigins" . -}}{{- end -}}
+{{- with $cfg.maxConcurrentTCPTunnels }}{{- $_ := set $out "maxConcurrentTCPTunnels" . -}}{{- end -}}
+{{- if $cfg.nodeRegistry.enabled }}{{- $_ := set $out "nodeRegistry" $cfg.nodeRegistry -}}{{- end -}}
+{{- if $cfg.tcpListenAddr -}}
+  {{- $_ := set $out "tcpTlsListen" $cfg.tcpListenAddr -}}
+  {{- $_ := set $out "tcpDomain" (required "tcpListenAddr requires tcpDomain or sandboxDomain" (default $domain $cfg.tcpDomain)) -}}
+  {{- if .role.tcpTls.existingSecret -}}
+    {{- $_ := set $out "tcpTls" (omit (include "cellglen.roleTLS" "tcp-tls" | fromJson) "caFile") -}}
+  {{- end -}}
+{{- else if or $cfg.tcpDomain .role.tcpTls.existingSecret -}}
+  {{- fail "tcpDomain and tcpTls require tcpListenAddr" -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "cellglen.controller.configJson" -}}
 {{- $c := .Values.controller -}}
 {{- $cfg := $c.config -}}
-{{- $wp := $c.workerProfile -}}
-{{- $worker := dict
-  "firecracker" $wp.firecracker
-  "kernel" $wp.kernel
-  "helper" $wp.helper
-  "home" $wp.home
-  "cpuCount" (int $wp.cpuCount)
-  "memoryMB" (int $wp.memoryMB)
-  "diskSizeMB" (int $wp.diskSizeMB)
-  "operationTimeoutSeconds" (int $wp.operationTimeoutSeconds)
--}}
-{{- if $wp.templateDir -}}
-  {{- $_ := set $worker "templateDir" $wp.templateDir -}}
-{{- end -}}
-{{- $out := dict
-  "listen" (printf "0.0.0.0:%v" $c.port)
-  "dataDir" $cfg.dataDir
-  "postgresDsnFile" "/var/run/cellglen/private/postgres.dsn"
-  "templateId" .Values.cluster.defaultTemplateId
-  "managementBodyTimeoutSeconds" (int $cfg.managementBodyTimeoutSeconds)
-  "defaultTimeoutSeconds" (int $cfg.defaultTimeoutSeconds)
-  "maxTimeoutSeconds" (int $cfg.maxTimeoutSeconds)
-  "maxInstances" (int $cfg.maxInstances)
-  "maxSnapshots" (int $cfg.maxSnapshots)
-  "portMin" (int $cfg.portMin)
-  "portMax" (int $cfg.portMax)
-  "worker" $worker
-  "apiKeySha256" $c.apiKeySha256
-  "storageBindings" (default (list) $cfg.storageBindings)
-  "defaultStorageBindingID" $cfg.defaultStorageBindingID
-  "clusterId" .Values.cluster.id
-  "controllerIdentity" $c.identity
-  "tls" (dict
-    "certFile" "/var/run/cellglen/private/tls/tls.crt"
-    "keyFile" "/var/run/cellglen/private/tls/tls.key"
-    "caFile" "/var/run/cellglen/private/tls/ca.crt"
-  )
-  "nodes" (default (list) $c.nodes)
-  "nodeLeaseSeconds" (int $cfg.nodeLeaseSeconds)
--}}
-{{- if $c.postgres.schema -}}
-  {{- $_ := set $out "postgresSchema" $c.postgres.schema -}}
-{{- end -}}
-{{- if $c.postgres.tlsPolicy -}}
-  {{- $_ := set $out "postgresTlsPolicy" $c.postgres.tlsPolicy -}}
-{{- end -}}
-{{- if $c.previousApiKeySha256 -}}
-  {{- $_ := set $out "previousApiKeySha256" $c.previousApiKeySha256 -}}
-{{- end -}}
-{{- if $cfg.defaultStorageMode -}}
-  {{- $_ := set $out "defaultStorageMode" $cfg.defaultStorageMode -}}
-{{- end -}}
-{{- if $cfg.placementProfile -}}
-  {{- $_ := set $out "placementProfile" $cfg.placementProfile -}}
-{{- end -}}
-{{- if $cfg.nodeLabels -}}
-  {{- $_ := set $out "nodeLabels" $cfg.nodeLabels -}}
-{{- end -}}
-{{- range $key := list "burstPressure" "writeGuard" "nodeFailover" -}}
-  {{- if kindIs "map" (index $cfg $key) -}}
-    {{- $_ := set $out $key (index $cfg $key) -}}
+{{- $n := .Values.nodeAgent -}}
+{{- $out := pick $cfg "dataDir" "managementBodyTimeoutSeconds" "defaultTimeoutSeconds" "maxTimeoutSeconds" "maxInstances" "maxSnapshots"
+                    "portMin" "portMax" "nodeLeaseSeconds" "storageBindings" "defaultStorageBindingID" -}}
+{{- $_ := set $out "listen" (printf "0.0.0.0:%v" $c.port) -}}
+{{- $_ := set $out "clusterId" .Values.cluster.id -}}
+{{- $_ := set $out "controllerIdentity" $c.identity -}}
+{{- $_ := set $out "templateId" .Values.cluster.defaultTemplateId -}}
+{{- $_ := set $out "tls" (include "cellglen.roleTLS" "tls" | fromJson) -}}
+{{/* A projected hash replaces this deny-all digest before the server starts. */}}
+{{- $_ := set $out "apiKeySha256" (default (repeat 64 "0") $c.apiKeySha256) -}}
+{{- with $c.previousApiKeySha256 }}{{- $_ := set $out "previousApiKeySha256" . -}}{{- end -}}
+{{- include "cellglen.publicConfig" (dict "root" . "role" $c "out" $out) -}}
+{{- if $c.postgres.enabled -}}
+  {{- if not (or $c.nodes $cfg.nodeRegistry.enabled) }}{{- fail "PostgreSQL controllers need static nodes or nodeRegistry.enabled" -}}{{- end -}}
+  {{- include "cellglen.postgres" (dict "root" . "role" $c "out" $out) -}}
+  {{- $_ := set $out "nodes" $c.nodes -}}
+  {{- $_ := set $out "worker" (include "cellglen.worker" $c.workerProfile | fromJson) -}}
+{{- else -}}
+  {{- if or (ne (int $c.replicas) 1) $c.nodes $cfg.nodeRegistry.enabled $n.enabled .Values.gateway.enabled (ne $n.vmmHelper.mode "host-systemd") -}}
+    {{- fail "embedded SQLite requires replicas: 1, controller.nodes: [], no registry, gateway or nodeAgent, and host-systemd" -}}
   {{- end -}}
+  {{- $_ := set $out "worker" (include "cellglen.worker" $n.worker | fromJson) -}}
+  {{- $_ := set $out "nodeResources" (include "cellglen.nodeResources" $n | fromJson) -}}
+  {{- $_ := set $out "httpPorts" $n.config.httpPorts -}}
+  {{- $_ := set $out "maxConcurrentGuestRequests" $n.config.maxConcurrentGuestRequests -}}
+  {{- $_ := set $out "autoPauseRetentionSeconds" $n.config.autoPauseRetentionSeconds -}}
 {{- end -}}
-{{- if $cfg.phaseTrace -}}
-  {{- $_ := set $out "phaseTrace" true -}}
+{{- if and $cfg.placementP2C (ne $cfg.placementProfile "capacity-v1") }}{{- fail "placementP2C requires placementProfile: capacity-v1" -}}{{- end -}}
+{{- range $key := list "defaultStorageMode" "placementProfile" "placementP2C" "nodeLabels" "nodeTaints" "phaseTrace" "maxAsyncQueued" "maxConcurrentCreates" -}}
+  {{- with index $cfg $key }}{{- $_ := set $out $key . -}}{{- end -}}
 {{- end -}}
-{{- $sandboxDomain := default .Values.cluster.sandboxDomain $cfg.sandboxDomain -}}
-{{- if $sandboxDomain -}}
-  {{- $_ := set $out "sandboxDomain" $sandboxDomain -}}
+{{- range $key := list "burstPressure" "writeGuard" "nodeFailover" "eventSink" "volumes" -}}
+  {{- if kindIs "map" (index $cfg $key) }}{{- $_ := set $out $key (index $cfg $key) -}}{{- end -}}
 {{- end -}}
-{{- $publicAppPorts := default .Values.cluster.publicAppPorts $cfg.publicAppPorts -}}
-{{- if $publicAppPorts -}}
-  {{- $_ := set $out "publicAppPorts" $publicAppPorts -}}
+{{- if and $cfg.volumes $cfg.volumes.enabled -}}
+  {{- if and $c.postgres.enabled (ne $cfg.volumes.backend "object") }}{{- fail "PostgreSQL volumes require backend: object" -}}{{- end -}}
+  {{- if and (eq $cfg.volumes.backend "object") (not $c.checkpointStore.enabled) }}{{- fail "object volumes require controller.checkpointStore" -}}{{- end -}}
 {{- end -}}
+{{- if and (kindIs "map" $cfg.nodeFailover) (not $c.checkpointStore.enabled) }}{{- fail "nodeFailover requires controller.checkpointStore" -}}{{- end -}}
 {{- if $c.checkpointStore.enabled -}}
-  {{- $cs := fromJson (include "cellglen.checkpointStoreJson" (dict "cfg" $c.checkpointStore "credentialsPath" "/var/run/cellglen/private/checkpoint-store-credentials.json")) -}}
-  {{- $_ := set $out "checkpointStore" $cs -}}
+  {{- $_ := set $out "checkpointStore" (include "cellglen.checkpointStoreJson" (dict "cfg" $c.checkpointStore "kind" "checkpoint") | fromJson) -}}
 {{- end -}}
 {{- if $c.templateBuild.enabled -}}
-  {{- $tb := $c.templateBuild -}}
-  {{- $tbStore := dict -}}
-  {{- if $tb.store.localDir -}}
-    {{- $_ := set $tbStore "localDir" $tb.store.localDir -}}
-  {{- end -}}
-  {{- if $tb.store.prefix -}}
-    {{- $_ := set $tbStore "prefix" $tb.store.prefix -}}
-  {{- end -}}
-  {{- if $tb.store.s3.enabled -}}
-    {{- $tbS3 := fromJson (include "cellglen.checkpointStoreJson" (dict "cfg" $tb.store.s3 "credentialsPath" "/var/run/cellglen/private/template-store-credentials.json")) -}}
-    {{- $_ := set $tbStore "s3" $tbS3 -}}
-  {{- end -}}
-  {{- $tbObj := dict
-    "enabled" true
-    "backend" $tb.backend
-    "workDir" $tb.workDir
-    "store" $tbStore
-    "maxConcurrentBuilds" (int $tb.maxConcurrentBuilds)
-    "buildTimeoutSeconds" (int $tb.buildTimeoutSeconds)
-    "maxDockerfileBytes" (int $tb.maxDockerfileBytes)
-    "defaultCPUCount" (int $tb.defaultCPUCount)
-    "defaultMemoryMB" (int $tb.defaultMemoryMB)
-    "defaultDiskSizeMB" (int $tb.defaultDiskSizeMB)
-    "maxCPUCount" (int $tb.maxCPUCount)
-    "maxMemoryMB" (int $tb.maxMemoryMB)
-    "maxDiskSizeMB" (int $tb.maxDiskSizeMB)
-    "autoSyncNodes" $tb.autoSyncNodes
-  -}}
+  {{- if not $c.persistence.enabled }}{{- fail "templateBuild requires controller.persistence.enabled to recover interrupted builds" -}}{{- end -}}
+  {{- $tb := omit $c.templateBuild "firecracker" "store" -}}
+  {{- $_ := set $tb "store" (include "cellglen.templateStore" $c.templateBuild.store | fromJson) -}}
   {{- if eq $tb.backend "firecracker" -}}
-    {{- $fc := dict
-      "helper" $tb.firecracker.helper
-      "envd" $tb.firecracker.envd
-      "source" $tb.firecracker.source
-    -}}
-    {{- if $tb.firecracker.containerRuntime -}}
-      {{- $_ := set $fc "containerRuntime" $tb.firecracker.containerRuntime -}}
-    {{- end -}}
-    {{- if $tb.firecracker.slotMin -}}
-      {{- $_ := set $fc "slotMin" (int $tb.firecracker.slotMin) -}}
-    {{- end -}}
-    {{- if $tb.firecracker.slotMax -}}
-      {{- $_ := set $fc "slotMax" (int $tb.firecracker.slotMax) -}}
-    {{- end -}}
-    {{- if $tb.firecracker.group -}}
-      {{- $_ := set $fc "group" $tb.firecracker.group -}}
-    {{- end -}}
-    {{- $_ := set $tbObj "firecracker" $fc -}}
+    {{- $fc := omit $c.templateBuild.firecracker "balloon" -}}
+    {{- with $c.templateBuild.firecracker.balloon }}{{- $_ := set $fc "balloon" . -}}{{- end -}}
+    {{- $_ := set $tb "firecracker" $fc -}}
   {{- end -}}
-  {{- $_ := set $out "templateBuild" $tbObj -}}
+  {{- $_ := set $out "templateBuild" $tb -}}
 {{- end -}}
 {{- toPrettyJson $out -}}
-{{- end }}
+{{- end -}}
 
-{{/*
-Render strict datagateway.Config JSON for gateway.json (internal/datagateway/config.go).
-*/}}
 {{- define "cellglen.gateway.configJson" -}}
 {{- $g := .Values.gateway -}}
-{{- $out := dict
-  "listen" (printf "0.0.0.0:%v" $g.port)
-  "publicTls" (dict
-    "certFile" "/var/run/cellglen/private/public-tls/tls.crt"
-    "keyFile" "/var/run/cellglen/private/public-tls/tls.key"
-  )
-  "clusterId" .Values.cluster.id
-  "gatewayIdentity" $g.identity
-  "tls" (dict
-    "certFile" "/var/run/cellglen/private/role-tls/tls.crt"
-    "keyFile" "/var/run/cellglen/private/role-tls/tls.key"
-    "caFile" "/var/run/cellglen/private/role-tls/ca.crt"
-  )
-  "nodes" (default (list) $g.nodes)
--}}
-{{- $sandboxDomain := default .Values.cluster.sandboxDomain $g.config.sandboxDomain -}}
-{{- if $sandboxDomain -}}
-  {{- $_ := set $out "sandboxDomain" $sandboxDomain -}}
+{{- $out := dict "listen" (printf "0.0.0.0:%v" $g.port) "clusterId" .Values.cluster.id "gatewayIdentity" $g.identity
+                "publicTls" (omit (include "cellglen.roleTLS" "public-tls" | fromJson) "caFile")
+                "tls" (include "cellglen.roleTLS" "role-tls" | fromJson) "nodes" $g.nodes -}}
+{{- include "cellglen.publicConfig" (dict "root" . "role" $g "out" $out) -}}
+{{- if $g.config.nodeRegistry.enabled -}}
+  {{- include "cellglen.postgres" (dict "root" . "role" $g "out" $out) -}}
+{{- else if not $g.nodes -}}
+  {{- fail "gateway needs static nodes or nodeRegistry.enabled" -}}
 {{- end -}}
-{{- $publicAppPorts := default .Values.cluster.publicAppPorts $g.config.publicAppPorts -}}
-{{- if $publicAppPorts -}}
-  {{- $_ := set $out "publicAppPorts" $publicAppPorts -}}
+{{- if .Values.monitoring.serviceMonitor.enabled -}}
+  {{- $sm := .Values.monitoring.serviceMonitor -}}
+  {{- if eq $sm.apiKeySecret.name $sm.gatewayTokenSecret.name }}{{- fail "use a separate gateway metrics Secret, never the controller API key" -}}{{- end -}}
+  {{- $_ := set $out "metricsTokenFile" "/run/cellglen-runtime/private/metrics-token" -}}
 {{- end -}}
 {{- toPrettyJson $out -}}
-{{- end }}
+{{- end -}}
 
-{{/*
-Render strict nodeagent.Config JSON for node.json (internal/nodeagent/config.go).
-*/}}
 {{- define "cellglen.nodeAgent.configJson" -}}
 {{- $n := .Values.nodeAgent -}}
 {{- $cfg := $n.config -}}
-{{- $w := $n.worker -}}
-{{- $nr := $n.nodeResources -}}
-{{- $controlPlaneURL := default (include "cellglen.controllerDefaultURL" .) $cfg.controlPlaneUrl -}}
-{{- $worker := dict
-  "firecracker" $w.firecracker
-  "kernel" $w.kernel
-  "helper" $w.helper
-  "home" $w.home
-  "cpuCount" (int $w.cpuCount)
-  "memoryMB" (int $w.memoryMB)
-  "diskSizeMB" (int $w.diskSizeMB)
-  "operationTimeoutSeconds" (int $w.operationTimeoutSeconds)
--}}
-{{- if $w.templates -}}
-  {{- $_ := set $worker "templates" $w.templates -}}
-{{- else if $w.templateDir -}}
-  {{- $_ := set $worker "templateDir" $w.templateDir -}}
+{{- $out := pick $cfg "stateDir" "storageBindings" "heartbeatIntervalSeconds" "managementBodyTimeoutSeconds" "portMin" "portMax" "maxInstances" "maxSnapshots" -}}
+{{- $_ := set $out "id" $n.nodeId -}}
+{{- $_ := set $out "listen" (printf "0.0.0.0:%v" $n.port) -}}
+{{- $_ := set $out "controlPlaneUrl" (default (include "cellglen.controllerDefaultURL" .) $cfg.controlPlaneUrl) -}}
+{{- $_ := set $out "controllerIdentity" .Values.controller.identity -}}
+{{- $_ := set $out "clusterId" .Values.cluster.id -}}
+{{- $_ := set $out "templateId" .Values.cluster.defaultTemplateId -}}
+{{- $_ := set $out "worker" (include "cellglen.worker" $n.worker | fromJson) -}}
+{{- $_ := set $out "nodeResources" (include "cellglen.nodeResources" $n | fromJson) -}}
+{{- $tls := include "cellglen.roleTLS" "tls" | fromJson -}}
+{{- if $n.tls.hostTlsDir -}}
+  {{- $tls = dict "certFile" (printf "/mnt/node-tls/%s" $n.tls.certKey) "keyFile" (printf "/mnt/node-tls/%s" $n.tls.keyKey) "caFile" (printf "/mnt/node-tls/%s" $n.tls.caKey) -}}
 {{- end -}}
-{{- $nodeRes := dict
-  "stateDir" $nr.stateDir
-  "memoryPolicy" $nr.memoryPolicy
-  "memoryPoolBytes" (int $nr.memoryPoolBytes)
--}}
-{{- if $nr.startupCPUMilliPerVCPU -}}
-  {{- $_ := set $nodeRes "startupCPUMilliPerVCPU" (int $nr.startupCPUMilliPerVCPU) -}}
+{{- $_ := set $out "tls" $tls -}}
+{{- if $cfg.dataGatewayIdentities -}}
+  {{- $_ := set $out "dataGatewayIdentities" $cfg.dataGatewayIdentities -}}
+{{- else if .Values.gateway.enabled -}}
+  {{- $_ := set $out "dataGatewayIdentities" (list .Values.gateway.identity) -}}
 {{- end -}}
-{{- if $nr.startupMemoryPercent -}}
-  {{- $_ := set $nodeRes "startupMemoryPercent" (int $nr.startupMemoryPercent) -}}
+{{- with (default .Values.cluster.publicAppPorts $cfg.publicAppPorts) -}}
+  {{- range . -}}
+    {{- if not (has . $cfg.httpPorts) }}{{- fail "nodeAgent publicAppPorts must be declared in nodeAgent.config.httpPorts" -}}{{- end -}}
+  {{- end -}}
+  {{- $_ := set $out "publicAppPorts" . -}}
 {{- end -}}
-{{- if $nr.startupOverflow.enabled -}}
-  {{- $_ := set $nodeRes "startupOverflow" (dict
-    "mode" $nr.startupOverflow.mode
-    "maxQueued" (int $nr.startupOverflow.maxQueued)
-    "maxWaitSeconds" (int $nr.startupOverflow.maxWaitSeconds)
-  ) -}}
+{{- range $key := list "httpPorts" "maxAsyncQueued" "sharedChunkCacheBytes" "enableRangeUffdRestore" "autoPauseRetentionSeconds" "maxConcurrentGuestRequests" -}}
+  {{- with index $cfg $key }}{{- $_ := set $out $key . -}}{{- end -}}
 {{- end -}}
-{{- if $nr.runtimeCPU.enabled -}}
-  {{- $_ := set $nodeRes "runtimeCPU" (dict
-    "root" $nr.runtimeCPU.root
-    "quotaUS" (int $nr.runtimeCPU.quotaUS)
-    "periodUS" (int $nr.runtimeCPU.periodUS)
-    "weight" (int $nr.runtimeCPU.weight)
-  ) -}}
+{{- range $key := list "psi" "tieredDemotion" "balloonReclaim" "conditions" "eventSink" -}}
+  {{- if kindIs "map" (index $cfg $key) }}{{- $_ := set $out $key (index $cfg $key) -}}{{- end -}}
 {{- end -}}
-{{- if $nr.disk.enabled -}}
-  {{- $_ := set $nodeRes "disk" (dict
-    "root" $nr.disk.root
-    "poolBytes" (int $nr.disk.poolBytes)
-    "headroomBytes" (int $nr.disk.headroomBytes)
-    "recoveryReserveBytes" (int $nr.disk.recoveryReserveBytes)
-    "inodePool" (int $nr.disk.inodePool)
-    "headroomInodes" (int $nr.disk.headroomInodes)
-    "recoveryReserveInodes" (int $nr.disk.recoveryReserveInodes)
-    "maxSandboxDiskBytes" (int $nr.disk.maxSandboxDiskBytes)
-    "maxSandboxInodes" (int $nr.disk.maxSandboxInodes)
-    "perSandboxHostInodes" (int $nr.disk.perSandboxHostInodes)
-    "cacheBudgetBytes" (int $nr.disk.cacheBudgetBytes)
-    "cacheBudgetInodes" (int $nr.disk.cacheBudgetInodes)
-  ) -}}
-{{- end -}}
-{{- $out := dict
-  "id" $n.nodeId
-  "stateDir" $cfg.stateDir
-  "listen" (printf "0.0.0.0:%v" $n.port)
-  "controlPlaneUrl" $controlPlaneURL
-  "controllerIdentity" .Values.controller.identity
-  "clusterId" .Values.cluster.id
-  "templateId" .Values.cluster.defaultTemplateId
-  "tls" (dict
-    "certFile" "/var/run/cellglen/private/tls/tls.crt"
-    "keyFile" "/var/run/cellglen/private/tls/tls.key"
-    "caFile" "/var/run/cellglen/private/tls/ca.crt"
-  )
-  "worker" $worker
-  "nodeResources" $nodeRes
-  "storageBindings" (default (list) $cfg.storageBindings)
-  "heartbeatIntervalSeconds" (int $cfg.heartbeatIntervalSeconds)
-  "managementBodyTimeoutSeconds" (int $cfg.managementBodyTimeoutSeconds)
-  "portMin" (int $cfg.portMin)
-  "portMax" (int $cfg.portMax)
-  "maxInstances" (int $cfg.maxInstances)
-  "maxSnapshots" (int $cfg.maxSnapshots)
--}}
-{{- $gwIds := $cfg.dataGatewayIdentities -}}
-{{- if and (empty $gwIds) .Values.gateway.enabled -}}
-  {{- $gwIds = list .Values.gateway.identity -}}
-{{- end -}}
-{{- if $gwIds -}}
-  {{- $_ := set $out "dataGatewayIdentities" $gwIds -}}
-{{- end -}}
-{{- if $cfg.httpPorts -}}
-  {{- $_ := set $out "httpPorts" $cfg.httpPorts -}}
-{{- end -}}
-{{- $publicAppPorts := default .Values.cluster.publicAppPorts $cfg.publicAppPorts -}}
-{{- if $publicAppPorts -}}
-  {{- $_ := set $out "publicAppPorts" $publicAppPorts -}}
-{{- end -}}
-{{- if $cfg.autoPauseRetentionSeconds -}}
-  {{- $_ := set $out "autoPauseRetentionSeconds" (int $cfg.autoPauseRetentionSeconds) -}}
-{{- end -}}
-{{- if $cfg.maxConcurrentGuestRequests -}}
-  {{- $_ := set $out "maxConcurrentGuestRequests" (int $cfg.maxConcurrentGuestRequests) -}}
+{{- if kindIs "map" $cfg.volumes -}}
+  {{- $vol := pick $cfg.volumes "backend" "maxTotalBytes" "objectPrefix" -}}
+  {{- if eq $vol.backend "object" -}}
+    {{- if not $n.checkpointStore.enabled }}{{- fail "object volumes require nodeAgent.checkpointStore" -}}{{- end -}}
+    {{- include "cellglen.postgres" (dict "root" . "role" $n "out" $vol) -}}
+  {{- end -}}
+  {{- $_ := set $out "volumes" $vol -}}
 {{- end -}}
 {{- if $n.checkpointStore.enabled -}}
-  {{- $cs := fromJson (include "cellglen.checkpointStoreJson" (dict "cfg" $n.checkpointStore "credentialsPath" "/var/run/cellglen/private/checkpoint-store-credentials.json")) -}}
-  {{- $_ := set $out "checkpointStore" $cs -}}
+  {{- $_ := set $out "checkpointStore" (include "cellglen.checkpointStoreJson" (dict "cfg" $n.checkpointStore "kind" "checkpoint") | fromJson) -}}
 {{- end -}}
 {{- if $n.templateStore.enabled -}}
-  {{- $ts := dict -}}
-  {{- if $n.templateStore.localDir -}}
-    {{- $_ := set $ts "localDir" $n.templateStore.localDir -}}
-  {{- end -}}
-  {{- if $n.templateStore.prefix -}}
-    {{- $_ := set $ts "prefix" $n.templateStore.prefix -}}
-  {{- end -}}
-  {{- if $n.templateStore.s3.enabled -}}
-    {{- $tsS3 := fromJson (include "cellglen.checkpointStoreJson" (dict "cfg" $n.templateStore.s3 "credentialsPath" "/var/run/cellglen/private/template-store-credentials.json")) -}}
-    {{- $_ := set $ts "s3" $tsS3 -}}
-  {{- end -}}
-  {{- $_ := set $out "templateStore" $ts -}}
-  {{- if $n.templateStore.cacheDir -}}
-    {{- $_ := set $out "templateCacheDir" $n.templateStore.cacheDir -}}
-  {{- end -}}
+  {{- $_ := set $out "templateStore" (include "cellglen.templateStore" $n.templateStore | fromJson) -}}
+  {{- with $n.templateStore.cacheDir }}{{- $_ := set $out "templateCacheDir" . -}}{{- end -}}
 {{- end -}}
 {{- if $n.egressBroker.enabled -}}
-  {{- $eb := $n.egressBroker -}}
-  {{- $ebObj := dict -}}
-  {{- if $eb.routes -}}
-    {{- $_ := set $ebObj "routes" $eb.routes -}}
-  {{- end -}}
-  {{- if $eb.maxInFlightPerSlot -}}
-    {{- $_ := set $ebObj "maxInFlightPerSlot" (int $eb.maxInFlightPerSlot) -}}
-  {{- end -}}
-  {{- if $eb.maxRequestBodyBytes -}}
-    {{- $_ := set $ebObj "maxRequestBodyBytes" (int $eb.maxRequestBodyBytes) -}}
-  {{- end -}}
-  {{- if $eb.upstreamTimeoutSeconds -}}
-    {{- $_ := set $ebObj "upstreamTimeoutSeconds" (int $eb.upstreamTimeoutSeconds) -}}
-  {{- end -}}
-  {{- if $eb.protectedPrefixes -}}
-    {{- $_ := set $ebObj "protectedPrefixes" $eb.protectedPrefixes -}}
-  {{- end -}}
-  {{- if $eb.dynamicCAFile -}}
-    {{- $_ := set $ebObj "dynamicCAFile" $eb.dynamicCAFile -}}
-  {{- end -}}
-  {{- if $eb.dynamicAllowedPrivateCIDRs -}}
-    {{- $_ := set $ebObj "dynamicAllowedPrivateCIDRs" $eb.dynamicAllowedPrivateCIDRs -}}
-  {{- end -}}
-  {{- $_ := set $out "egressBroker" $ebObj -}}
+  {{- $broker := omit $n.egressBroker "enabled" "credentialProvider" -}}
+  {{- with $n.egressBroker.credentialProvider }}{{- $_ := set $broker "credentialProvider" . -}}{{- end -}}
+  {{- $_ := set $out "egressBroker" $broker -}}
 {{- end -}}
+{{- if $n.dynamicRulesKey.existingSecret }}{{- $_ := set $out "dynamicRulesKeyFile" "/run/cellglen-runtime/private/rules.key" -}}{{- end -}}
 {{- toPrettyJson $out -}}
-{{- end }}
+{{- end -}}

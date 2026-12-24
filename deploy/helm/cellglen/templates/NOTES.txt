@@ -9,19 +9,24 @@ CellGlen ({{ .Chart.AppVersion }}) has been rendered for release {{ .Release.Nam
 {{- end }}
 {{- if .Values.gateway.enabled }}
 - Data Gateway: {{ include "cellglen.fullname" . }}-gateway ({{ .Values.gateway.replicas }} replicas, HTTPS :{{ .Values.gateway.service.port }})
-  - Liveness/Readiness: GET /healthz (204)
+  - Liveness: GET /healthz (204); readiness: GET /readyz (nonempty routing directory)
   - Service:   https://{{ include "cellglen.fullname" . }}-gateway.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.gateway.service.port }}
 {{- end }}
 {{- if .Values.nodeAgent.enabled }}
 - Node Agent DaemonSet: {{ include "cellglen.fullname" . }}-node-agent (mTLS :{{ .Values.nodeAgent.port }})
   - vmm-helper mode: {{ .Values.nodeAgent.vmmHelper.mode }}
-  - Firecracker memory backend: {{ .Values.nodeAgent.fcMemBackend }}
+  - Firecracker memory backend: {{ .Values.nodeAgent.worker.memBackend }}
 {{- end }}
 
 === Pre-flight Reminders ===
 1. Ensure pre-created Kubernetes Secrets exist before pods start:
 {{- if .Values.controller.enabled }}
+{{- if .Values.controller.postgres.enabled }}
    - PostgreSQL DSN:      {{ .Values.controller.postgres.existingSecret }} (key: {{ .Values.controller.postgres.dsnKey }})
+{{- end }}
+{{- if not .Values.controller.apiKeySha256 }}
+   - API key digests:     {{ .Values.controller.apiKey.existingSecret }}
+{{- end }}
    - Controller role TLS: {{ .Values.controller.tls.existingSecret }}
 {{- if .Values.controller.secretsKey.enabled }}
    - Shared vault key:    {{ .Values.controller.secretsKey.existingSecret }} (key: {{ .Values.controller.secretsKey.key }})
@@ -30,14 +35,20 @@ CellGlen ({{ .Chart.AppVersion }}) has been rendered for release {{ .Release.Nam
 {{- if .Values.gateway.enabled }}
    - Gateway public TLS:  {{ .Values.gateway.publicTls.existingSecret }}
    - Gateway role TLS:    {{ .Values.gateway.roleTls.existingSecret }}
+{{- if .Values.gateway.config.nodeRegistry.enabled }}
+   - Gateway registry DSN: {{ default .Values.controller.postgres.existingSecret .Values.gateway.postgres.existingSecret }}
+{{- end }}
 {{- end }}
 {{- if and .Values.nodeAgent.enabled (not .Values.nodeAgent.tls.hostTlsDir) }}
    - Node-agent role TLS: {{ .Values.nodeAgent.tls.existingSecret }}
 {{- end }}
-{{- if eq .Values.controller.apiKeySha256 "REPLACE_WITH_SHA256_HEX_OF_EXACT_ISSUED_RAW_KEY_BYTES" }}
+{{- if and .Values.controller.enabled (not .Values.controller.persistence.enabled) }}
 
-WARNING: controller.apiKeySha256 is still set to the documentation placeholder.
-Replace it with the 64-character SHA-256 hex digest of your issued management API key before opening traffic.
+WARNING: controller dataDir is ephemeral. Enable controller.persistence.enabled before using managed builds.
+{{- end }}
+{{- if and .Values.nodeAgent.enabled (eq .Values.nodeAgent.vmmHelper.mode "host-systemd") }}
+
+Install a root-owned, node-readable {{ .Values.nodeAgent.vmmHelper.policyHostPath }} matching the worker UID, binaries, runtime home and cgroup root.
 {{- end }}
 {{- if and .Values.nodeAgent.enabled (eq .Values.nodeAgent.vmmHelper.mode "sidecar") }}
 
@@ -51,5 +62,11 @@ SECURITY REMINDER: Controller Ingress is enabled. Block /internal/* at your Ingr
 {{- end }}
 {{- if and .Values.monitoring.serviceMonitor.enabled }}
 
-OBSERVABILITY NOTE: CellGlen serves per-node Prometheus metrics at GET /v1/diagnostics/nodes/{nodeID}/metrics over HTTPS requiring X-API-KEY authentication. Configure your Prometheus scrape auth or sidecar proxy accordingly.
+OBSERVABILITY NOTE: Configure TLS trust and the ServiceMonitor bearer Secrets in its namespace.
+{{- if .Values.controller.enabled }}
+  - Controller: {{ .Values.monitoring.serviceMonitor.apiKeySecret.name }} (raw management key)
+{{- end }}
+{{- if .Values.gateway.enabled }}
+  - Gateway: {{ .Values.monitoring.serviceMonitor.gatewayTokenSecret.name }} (distinct token, also required in this release namespace)
+{{- end }}
 {{- end }}

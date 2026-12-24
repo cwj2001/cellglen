@@ -30,6 +30,12 @@ spec:
       port: {{ .Values.controller.service.port }}
       targetPort: https
       protocol: TCP
+    {{- if .Values.controller.config.tcpListenAddr }}
+    - name: tcp-sni
+      port: {{ include "cellglen.tcpPort" .Values.controller }}
+      targetPort: tcp-sni
+      protocol: TCP
+    {{- end }}
   selector:
     {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "controller") | nindent 4 }}
 {{- end }}

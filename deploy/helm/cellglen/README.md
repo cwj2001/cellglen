@@ -2,7 +2,7 @@
 
 Official Helm v3 chart for deploying **CellGlen** on Kubernetes:
 
-- **Controller** (`cellglen serve controller`): HA `Deployment` (default `2` replicas), `PodDisruptionBudget`, `Service`, optional `Ingress`, strict `controller.json` `ConfigMap`, `/healthz` + `/readyz` HTTPS probes.
+- **Controller** (`cellglen serve controller`): PostgreSQL HA `Deployment` (default `2` replicas) or a persistent `StatefulSet`, `PodDisruptionBudget`, `Service`, optional `Ingress`, strict `controller.json` `ConfigMap`, `/healthz` + `/readyz` HTTPS probes.
 - **Standalone Data Gateway** (`cellglen serve gateway`, optional): `Deployment`, `PodDisruptionBudget`, `Service`, wildcard `*.sandboxDomain` `Ingress` with WebSocket/streaming annotations, separate public TLS and upstream role mTLS mounts.
 - **Execution Node Agent** (`cellglen serve node-agent`): `DaemonSet` targeting KVM execution nodes (`cellglen.io/kvm: "true"`), mounting `/dev/kvm`, `/var/lib/cellglen-vmm`, host `vmm-helper` socket (`/run/cellglen/vmm-helper.sock`), and persistent node state.
 - **Optional Observability & Isolation**: Prometheus Operator `ServiceMonitor`, `prometheus.io/*` scrape annotations, and strict per-role `NetworkPolicy` manifests.
@@ -10,7 +10,7 @@ Official Helm v3 chart for deploying **CellGlen** on Kubernetes:
 ## Prerequisites
 
 1. **Kubernetes 1.26+** and **Helm 3.12+**.
-2. **PostgreSQL 16+** reachable from controller pods (`sslmode=verify-full` required under the default `strict` TLS policy).
+2. **PostgreSQL 16+** reachable from controller pods (`sslmode=verify-full` required under the default `strict` TLS policy). Use role images with the `cellglen` entrypoint and `secret-sync` command (v0.8.0+). No shell or utility image is needed.
 3. **KVM execution node pool**:
    - Label KVM worker nodes:
      ```sh
@@ -21,6 +21,12 @@ Official Helm v3 chart for deploying **CellGlen** on Kubernetes:
 4. **Pre-created Kubernetes Secrets** (never embed raw keys or DSNs in `values.yaml`):
    ```sh
    kubectl create namespace cellglen
+
+   # Files contain the SHA-256 hex digest of the exact issued key bytes.
+   # Keep the previous file empty when not rotating.
+   kubectl -n cellglen create secret generic cellglen-api-keys \
+     --from-file=apiKeySha256=/private/current.sha256 \
+     --from-file=previousApiKeySha256=/private/previous.sha256
 
    # PostgreSQL DSN (from your private 0600 pg.dsn file with sslmode=verify-full)
    kubectl -n cellglen create secret generic cellglen-postgres-dsn \
@@ -49,14 +55,41 @@ Official Helm v3 chart for deploying **CellGlen** on Kubernetes:
 ### 1. Standard HA installation (recommended host-systemd `vmm-helper`)
 
 ```sh
-API_KEY_SHA256="$(printf '%s' "$CELLGLEN_API_KEY" | sha256sum | awk '{print $1}')"
-
 helm upgrade --install cellglen deploy/helm/cellglen \
   --namespace cellglen \
   --set cluster.id=prod-cluster \
-  --set controller.apiKeySha256="$API_KEY_SHA256" \
+  --set controller.persistence.enabled=true \
   -f my-cluster-values.yaml
 ```
+
+Set real static pins (including the gateway's persisted node incarnation), or enable
+`controller.config.nodeRegistry.enabled` and `gateway.config.nodeRegistry.enabled` and
+set the corresponding `nodes: []` for registry-only discovery. Register nodes before
+routing traffic. The gateway needs a PostgreSQL DSN in registry mode. Set
+`gateway.postgres.existingSecret`, `dsnKey`, `schema` and `tlsPolicy` as needed;
+omitted fields inherit `controller.postgres`. Prefer a dedicated read-only account.
+`pollIntervalSeconds` belongs inside each `config.nodeRegistry`.
+
+**Persistence and failover.** `controller.persistence.enabled` uses one PVC per
+PostgreSQL replica, retaining each private `data/postgres-state.json` and lock
+across replacement. Do not share or clone claims. Use `existingClaim` only for
+one replica. The CSI driver must support `fsGroup` and preserve private modes on
+remount (`OnRootMismatch`); the init container creates the `0700` `data/`
+subdirectory, not a chmod of the volume root. The default ephemeral Deployment
+is for sites without managed builds. Enable persistence **before** starting
+`/v3/templates` builds; a new PVC cannot recover a lost owner. Drain builds and
+back up state before changing workload kind, claims or replica count. Restore a
+scaled-down ordinal with its original claim to recover its interrupted work.
+
+`controller.config.nodeFailover: {}` requires a shared `checkpointStore`.
+PostgreSQL provides relocation leases automatically and permits RollingUpdate.
+Fence the exact source incarnation externally before adding it to
+`fencedIncarnations`; a lost heartbeat is not fencing. For single-host SQLite
+use `controller.postgres.enabled: false`, `controller.replicas: 1`,
+`controller.nodes: []`, `nodeAgent.enabled: false`, `gateway.enabled: false`,
+no registry and a host-systemd helper. This embeds the worker in the controller,
+uses `nodeAgent.worker`, `nodeAgent.resources` and `nodeAgent.nodeResources`,
+and enforces Recreate. Enable persistence and pin the controller to that host.
 
 ### 2. Standalone Data Gateway + wildcard `*.sandboxDomain` Ingress
 
@@ -69,6 +102,14 @@ helm upgrade --install cellglen deploy/helm/cellglen \
   --set gateway.ingress.enabled=true \
   --set gateway.ingress.host=sandbox.example.com
 ```
+
+For TLS SNI tunnels, configure `config.tcpListenAddr` (e.g. `0.0.0.0:8445`)
+and `config.tcpDomain` (defaults to the sandbox suffix) on the minting controller
+and the serving gateway. Use the same numeric port and domain. Forward raw TCP
+to Service port `tcp-sni`, not through HTTP Ingress. Set `tcpTls.existingSecret`
+for a separate leaf or cover the suffix in the HTTPS certificate. Each public
+role accepts `config.allowedWebSocketOrigins` and `config.maxConcurrentTCPTunnels`.
+All `publicAppPorts` must be declared in `nodeAgent.config.httpPorts`.
 
 ### 3. Optional privileged `vmm-helper` sidecar mode (use with caution)
 
@@ -84,6 +125,18 @@ helm upgrade --install cellglen deploy/helm/cellglen \
 
 > **Security Warning**: `nodeAgent.vmmHelper.mode=sidecar` runs a privileged `root` container with `hostPID: true` and `hostNetwork: true` inside the node-agent DaemonSet. Prefer `host-systemd` whenever the host OS supports systemd.
 
+`host-systemd` mounts the installed root-owned policy file read-only. Make it
+readable by the worker (e.g. root and its group, `0640`); restart the pod after
+atomic file replacement. Sidecar mode instead derives `nodeUID`, paths and cgroup
+root from chart values and pins one immutable `vmm-helper.json` for both processes.
+A root init stages a `0600` daemon copy in a writable `0700` emptyDir so the
+helper can create its lock; the unprivileged agent has only a read-only file.
+Replace `nodeAgent.vmmHelper.controlAddresses`/`controlCIDRs` with the full
+numeric control-plane inventory. Loopback is for examples only. Egress defaults
+to deny. Drain before changing policy or helper mode; never run two helpers on
+the same host. Pre-provision the authority directories, devices and delegated
+cgroup root even in sidecar mode.
+
 ### 4. Monitoring & NetworkPolicy
 
 ```sh
@@ -96,19 +149,78 @@ helm upgrade --install cellglen deploy/helm/cellglen \
 
 ## Architecture & Security Notes
 
-### Strict `0600` non-symlink file staging
+### Live credentials without symlink exceptions
 
-CellGlen enforces `O_NOFOLLOW`, single-link (`Nlink == 1`), `0600`, caller-UID ownership on configuration JSON files, PostgreSQL DSNs, private TLS keys, vault keys, and S3 credentials. Because Kubernetes `ConfigMap` and `Secret` mounts use root-owned symlinks (`..data/`), every pod runs an unprivileged `stage-runtime-files` `initContainer` (matching the workload's `runAsUser`) that copies inputs into a memory-backed `emptyDir` (`medium: Memory`, `0700` dir, `0600` regular files) before starting `cellglen`.
+Kubernetes 1.26+ uses the same pattern: `cellglen secret-sync --once` initializes
+the volume, then a regular sidecar watches the kubelet `..data` revision every
+10 seconds. Only the sync containers mount the raw projection. They publish
+owned, single-link `0600` regular files by atomic rename in private directories
+on tmpfs; the server mounts it read-only at `/run/cellglen-runtime`. No Secret
+`subPath`, Kubernetes API access or service-account token is required. Per-host
+`nodeAgent.tls.hostTlsDir` is mounted directly and must already meet the strict
+owner, mode and no-symlink requirements.
+
+Update the existing Secret in place. Allow for kubelet propagation plus the
+sync interval and the service's one-minute reload. For API rotation set the
+old digest as `previousApiKeySha256` and the new digest as `apiKeySha256` in
+the same Secret, then empty the previous entry after clients migrate. The
+rendered controller ConfigMap contains an unusable zero digest until staging.
+Static `controller.apiKeySha256` instead opts out of Secret-backed hashes.
+Certificates and keys should be updated as a pair. Invalid reloads retain the
+last valid serving identity. CA roots, vault keys, DSNs, S3 credentials and
+topology are not hot-reloaded: plan their migration and roll pods explicitly.
+
+### KVM sizing, storage and scheduling
+
+- The worker reserves **4 GiB** after clamping to host and cgroup limits.
+  At `16Gi` the theoretical pool ceiling is `12Gi`; automatic sizing (`0`)
+  uses actual free memory and persists the initial pool. Leave space for other
+  usage. A positive pool cannot bypass the reserve. Set
+  `nodeAgent.resources.limits.memory: null` on dedicated hosts to omit the limit;
+  check namespace defaults, ancestor limits and actual headroom. Drain before
+  resizing a persisted pool. `nodeAgent.worker.memBackend` selects `auto`, `file`
+  or `uffd`; use `file` where UFFD is not supported.
+- Use `controller.config.placementProfile: capacity-v1` for `placementP2C`.
+  `nodeAgent.nodeResources.diskIO` requires delegated `runtimeCPU.enabled` and
+  at least one positive `readBPS`, `writeBPS`, `readIOPS` or `writeIOPS`.
+  `runtimeCPU.scaleByVcpu` scales ceilings for new runs.
+- PostgreSQL volumes require `controller.config.volumes: {enabled: true, backend: object}`,
+  `nodeAgent.config.volumes: {backend: object}`, matching checkpoint stores and
+  a shared PG catalog (`nodeAgent.postgres` overrides controller settings).
+  Set `nodeAgent.worker.sharedFS.enabled` and explicitly grant prepared export
+  directories with `exports[].hostPath`; mounts default to read-only.
+- The controller's template store is **`controller.templateBuild.store`**;
+  configure `nodeAgent.templateStore` for the same local directory or S3 prefix.
+  Set `existingCredentialsSecret` on each S3 store. Use shared storage across
+  hosts. Firecracker builds also require prepared KVM builder nodes with a host
+  helper, the controller UID matching its `nodeUID`, dedicated builder slots
+  and an image with the configured build tooling. Do not overlap live slots.
 
 ### Probes & Metrics
 
 | Component | Port | Liveness Probe | Readiness Probe | Notes |
 | --- | --- | --- | --- | --- |
 | Controller | `8443` (HTTPS) | `HTTPS GET /healthz` (`204`) | `HTTPS GET /readyz` (`200`/`503`) | `/readyz` stays `200` (`admitting: false`) when all nodes are draining so live sandboxes stay manageable. Keep `/internal/*` private. |
-| Data Gateway | `8444` (HTTPS) | `HTTPS GET /healthz` (`204`) | `HTTPS GET /healthz` (`204`) | Separate `publicTls` (client-facing) and `tls` (upstream mTLS to node-agents). |
+| Data Gateway | `8444` (HTTPS) | `HTTPS GET /healthz` (`204`) | `HTTPS GET /readyz` (`200`/`503`) | Requires a nonempty routing directory. |
 | Node Agent | `9443` (mTLS) | `TCP :9443` | `TCP :9443` | Listener enforces TLS 1.3 `RequireAndVerifyClientCert`; health and admission status flow over mTLS heartbeats to controller `/readyz`. |
 
-Prometheus metrics are served by the controller per execution node at `GET /v1/diagnostics/nodes/{nodeID}/metrics` over HTTPS with `X-API-KEY` authentication.
+The controller serves `/v1/diagnostics/red/metrics`, `/v1/diagnostics/failover/metrics`
+(only with failover), and `/v1/diagnostics/nodes/{nodeID}/metrics`. Use
+`monitoring.serviceMonitor.nodeIds` for registry-only nodes. The Operator
+`ServiceMonitor` uses `authorization.credentials` (Bearer), not unsupported
+custom headers. Set `apiKeySecret` to a Secret selector holding the **raw**
+management API key, not its hash. Only these metrics GETs accept the bearer
+form in addition to `X-API-KEY`; do not send both. Treat this Secret as an
+administrator credential. Scrape annotations alone do not supply auth.
+
+When monitoring and the gateway are enabled, `/metrics` on gateway HTTPS
+exports routing-node count and data requests. Use **a different, high-entropy
+bearer token** in `gatewayTokenSecret`; never give the gateway the controller
+key. Put scrape Secrets in the ServiceMonitor namespace, and the gateway
+Secret also in the workload namespace. Set `tlsConfig` and `gatewayTlsConfig`
+with the appropriate CA and certificate `serverName` (targets are Pod IPs).
+Allow Prometheus via `networkPolicy.controllerIngressFrom` and, when restricted,
+`gatewayIngressFrom`. Do not route scrapes through public guest Ingress.
 
 ### Clean Node Drain & Upgrades
 
@@ -129,7 +241,8 @@ Prometheus metrics are served by the controller per execution node at `GET /v1/d
 | `controller.postgres.tlsPolicy` | PostgreSQL TLS policy (`strict`, `verify-ca`, `insecure`) | `"strict"` |
 | `controller.tls.existingSecret` | Pre-created Secret holding controller role TLS cert, key, and CA | `"cellglen-controller-tls"` |
 | `controller.secretsKey.existingSecret` | Pre-created Secret holding shared AES-256-GCM vault key | `"cellglen-vault-key"` |
-| `controller.apiKeySha256` | 64-hex SHA-256 digest of management `X-API-KEY` | placeholder |
+| `controller.apiKey.existingSecret` | Current and previous management key digests | `cellglen-api-keys` |
+| `controller.persistence.enabled` | Private PVC per controller; required for building templates | `false` |
 | `controller.nodes` | Pinned remote KVM execution node directory | 1 example node |
 | `controller.templateBuild.enabled` | Enable online OCI/Dockerfile template builder (`POST /v3/templates`) | `false` |
 | `gateway.enabled` | Deploy standalone `data-gateway` | `false` |
@@ -142,7 +255,7 @@ Prometheus metrics are served by the controller per execution node at `GET /v1/d
 | `nodeAgent.vmmHelper.socketPath` | `vmm-helper daemon` Unix socket path | `"/run/cellglen/vmm-helper.sock"` |
 | `nodeAgent.vmmHelper.hostSocketType` | `hostPath` type in `host-systemd` mode (`Socket` or `Directory`) | `"Socket"` |
 | `nodeAgent.vmmHelper.nftBackend` | `CELLGLEN_VMM_HELPER_NFT_BACKEND` (`netlink` or `cli`) | `"netlink"` |
-| `nodeAgent.fcMemBackend` | `CELLGLEN_FC_MEM_BACKEND` (`file`, `uffd`, or `auto`) | `"file"` |
+| `nodeAgent.worker.memBackend` | Snapshot restore backend (`file`, `uffd`, or `auto`) | `"auto"` |
 | `nodeAgent.terminationGracePeriodSeconds` | Graceful drain window before SIGKILL | `120` |
 | `nodeAgent.templateStore.enabled` | Enable shared template bundle store and local cache dir | `false` |
 | `nodeAgent.checkpointStore.enabled` | Enable host-side S3 checkpoint store | `false` |
@@ -152,8 +265,10 @@ Prometheus metrics are served by the controller per execution node at `GET /v1/d
 
 ## Local Validation
 
-Run the chart validation test suite from the repository root:
+Run from the repository root with Helm 3, Go, PyYAML and jsonschema installed:
 
 ```sh
+helm lint deploy/helm/cellglen
+go test ./internal/deploymentcheck -run Helm
 python3 -m unittest discover -s validation -p 'test_helm_chart.py' -v
 ```

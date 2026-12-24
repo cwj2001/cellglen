@@ -1,0 +1,48 @@
+{{- define "cellglen.claimSpec" -}}
+accessModes:
+  {{- toYaml .accessModes | nindent 2 }}
+{{- with .storageClassName }}
+storageClassName: {{ . | quote }}
+{{- end }}
+resources:
+  requests:
+    storage: {{ .size | quote }}
+{{- end -}}
+
+{{- $c := .Values.controller }}
+{{- if and $c.enabled $c.persistence.enabled }}
+{{- if $c.postgres.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "cellglen.fullname" . }}-controller-pods
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "controller-pods") | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  clusterIP: None
+  ports:
+    - name: https
+      port: {{ $c.service.port }}
+      targetPort: https
+  selector:
+    {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "controller") | nindent 4 }}
+{{- else if not $c.persistence.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "cellglen.fullname" . }}-controller-data
+  labels:
+    {{- include "cellglen.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+    {{- with .Values.commonAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- include "cellglen.claimSpec" $c.persistence | nindent 2 }}
+{{- end }}
+{{- end }}

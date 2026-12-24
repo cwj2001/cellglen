@@ -32,13 +32,12 @@ image:
 
 imagePullSecrets: []
 
-# Lightweight utility image used by initContainers to stage Kubernetes ConfigMap
-# and Secret files as owned, single-link, non-symlink 0600 regular files inside a
-# memory-backed emptyDir (required by CellGlen's O_NOFOLLOW + 0600 file loader).
-stageFilesImage:
-  repository: "busybox"
-  tag: "1.37.0"
-  pullPolicy: IfNotPresent
+# The role image also runs `cellglen secret-sync`: one init pass, then a
+# continuous sidecar. No shell, API access or native sidecar feature gate.
+secretSync:
+  resources:
+    requests: {cpu: 5m, memory: 16Mi}
+    limits: {cpu: 100m, memory: 64Mi}
 
 serviceAccount:
   create: true
@@ -68,6 +67,8 @@ controller:
     runAsUser: 10001
     runAsGroup: 10001
     fsGroup: 10001
+    # Do not widen 0600 files recursively on each PVC remount.
+    fsGroupChangePolicy: OnRootMismatch
     seccompProfile:
       type: RuntimeDefault
 
@@ -148,8 +149,18 @@ controller:
       cpu: "2"
       memory: 1Gi
 
-  # Pre-created Secret containing PostgreSQL connection URI (staged 0600).
+  # Required for template builds. PostgreSQL uses one PVC per StatefulSet
+  # ordinal, never a shared dataDir. An existing claim is single-replica only.
+  persistence:
+    enabled: false
+    existingClaim: ""
+    storageClassName: ""
+    accessModes: [ReadWriteOnce]
+    size: 10Gi
+
+  # Disable only for the embedded, single-host SQLite controller (see README).
   postgres:
+    enabled: true
     existingSecret: "cellglen-postgres-dsn"
     dsnKey: "postgres.dsn"
     # PostgreSQL schema matching [a-z_][a-z0-9_]{0,62}.
@@ -172,12 +183,21 @@ controller:
     existingSecret: "cellglen-vault-key"
     key: "secrets.key"
 
-  # Management API key SHA-256 hex digest (64 hex chars). Clients send the raw
-  # key via X-API-KEY header, never this digest.
-  # Replace the documented placeholder before production deployment.
-  apiKeySha256: "REPLACE_WITH_SHA256_HEX_OF_EXACT_ISSUED_RAW_KEY_BYTES"
-  # Optional previous management API key SHA-256 hex digest during zero-downtime rotation.
+  # Default: project management key digests, not raw keys. Keep previousKey
+  # present but empty outside a rotation, or set previousKey: "" to omit it.
+  apiKey:
+    existingSecret: cellglen-api-keys
+    currentKey: apiKeySha256
+    previousKey: previousApiKeySha256
+  # Alternatively supply static 64-hex digests (disables the apiKey projection).
+  apiKeySha256: ""
   previousApiKeySha256: ""
+
+  # Separate TCP SNI identity; leave empty to reuse the HTTPS leaf.
+  tcpTls:
+    existingSecret: ""
+    certKey: tls.crt
+    keyKey: tls.key
 
   # Controller runtime limits and placement settings (`server.Config`).
   config:
@@ -188,18 +208,34 @@ controller:
     maxTimeoutSeconds: 3600
     maxInstances: 100
     maxSnapshots: 32
+    maxAsyncQueued: 0
+    maxConcurrentCreates: 0
+    maxConcurrentTCPTunnels: 0
+    allowedWebSocketOrigins: []
+    # E.g. "0.0.0.0:8445"; renders tcpTlsListen and a raw TCP Service port.
+    tcpListenAddr: ""
+    tcpDomain: ""
+    nodeRegistry:
+      enabled: false
+      pollIntervalSeconds: 5
+    # For PostgreSQL use {enabled: true, backend: object} and checkpointStore.
+    volumes: null
+    # Exactly one of jsonlPath (under dataDir) or httpEndpoint.
+    eventSink: null
     portMin: 24000
     portMax: 24999
     nodeLeaseSeconds: 15
     # Optional: "" (default) or "capacity-v1" (CPU/RAM/disk-aware placement).
     placementProfile: ""
-    # Node ID -> labels for sandbox nodeSelector matching.
+    placementP2C: false  # requires capacity-v1
     nodeLabels: {}
-    # null disables each engine; {} uses its defaults. Durations are nanoseconds.
+    # Static node ID -> list of {key, value, effect: NoSchedule|PreferNoSchedule}.
+    nodeTaints: {}
+    # null disables; {} uses defaults. These two accept durations like "1s".
     burstPressure: null
     writeGuard: null
-    # Requires one controller replica and a shared checkpointStore. Only list
-    # drained, externally fenced node IDs and exact incarnations in fencedIncarnations.
+    # PostgreSQL automatically supplies distributed leases. Requires a shared
+    # checkpointStore. Use nanoseconds; fence only exact, drained incarnations.
     nodeFailover: null
     # Also requires X-CellGlen-Phase-Trace: 1 on the management request.
     phaseTrace: false
@@ -255,6 +291,7 @@ controller:
     maxArchiveBytes: 10737418240
     preallocateMaterializedArchive: false
     allowInsecureHttp: false
+    parallelZstdWorkers: 0
 
   # Opt-in online OCI/Dockerfile template builder (`POST /v3/templates`).
   templateBuild:
@@ -262,6 +299,8 @@ controller:
     # "firecracker" or "fake" (testing only).
     backend: "firecracker"
     workDir: "/var/lib/cellglen/template-builds"
+    # Controller templateStore is templateBuild.store on the wire. Share S3
+    # with nodeAgent.templateStore; localDir must be a prepared host directory.
     store:
       localDir: ""
       prefix: ""
@@ -278,10 +317,17 @@ controller:
         maxArchiveBytes: 10737418240
         preallocateMaterializedArchive: false
         allowInsecureHttp: false
+        parallelZstdWorkers: 0
     firecracker:
       helper: "/opt/cellglen/vmm-helper"
       envd: "/opt/cellglen/cellglen-envd"
       source: "/var/lib/cellglen/templates/base"
+      baseImageDiskPath: ""
+      baseRootfsDir: ""
+      baseStoreDir: ""
+      volumeSlots: 0
+      balloon: null
+      vsock: false
       containerRuntime: ""
       slotMin: 0
       slotMax: 0
@@ -375,8 +421,7 @@ gateway:
     #       - sandbox.cellglen.example.com
     #       - "*.sandboxes.cellglen.example.com"
 
-  # datagateway exposes public HTTPS GET /healthz (204 No Content) and does not
-  # implement a separate /readyz route. readinessProbe defaults to /healthz.
+  # /readyz requires a nonempty routing directory; /healthz is process-only.
   livenessProbe:
     path: /healthz
     initialDelaySeconds: 5
@@ -386,7 +431,7 @@ gateway:
     successThreshold: 1
 
   readinessProbe:
-    path: /healthz
+    path: /readyz
     initialDelaySeconds: 5
     periodSeconds: 10
     timeoutSeconds: 5
@@ -414,7 +459,22 @@ gateway:
     keyKey: "tls.key"
     caKey: "ca.crt"
 
+  # Mounted only when nodeRegistry.enabled. Empty overrides inherit the
+  # controller DSN Secret, schema and TLS policy; prefer a read-only DSN.
+  postgres: {}
+  tcpTls:
+    existingSecret: ""
+    certKey: tls.crt
+    keyKey: tls.key
+
   config:
+    nodeRegistry:
+      enabled: false
+      pollIntervalSeconds: 5
+    allowedWebSocketOrigins: []
+    maxConcurrentTCPTunnels: 0
+    tcpListenAddr: ""
+    tcpDomain: ""
     # Optional override of cluster.sandboxDomain (empty inherits cluster.sandboxDomain).
     sandboxDomain: ""
     # Optional override of cluster.publicAppPorts (empty inherits cluster.publicAppPorts).
@@ -439,8 +499,8 @@ nodeAgent:
   # For homogeneous multi-node DaemonSets where each host carries its own
   # per-node cert under hostTlsDir, enable useKubeNodeNameAsId.
   nodeId: "node-a"
-  # When true, the initContainer substitutes node.json's "id" with the Kubernetes
-  # node name (spec.nodeName) at pod startup.
+  # Set only the top-level node.json id from spec.nodeName (must be a valid
+  # CellGlen ID and match the node's certificate).
   useKubeNodeNameAsId: false
 
   image:
@@ -514,7 +574,9 @@ nodeAgent:
       memory: 512Mi
     limits:
       cpu: "4"
-      memory: 4Gi
+      # Must exceed 4 GiB even with an explicit pool. Set memory: null on
+      # dedicated KVM hosts to inherit host/ancestor cgroup limits.
+      memory: 16Gi
 
   # Pre-created Secret containing node role TLS cert, private key, and role CA.
   # Alternatively set hostTlsDir to load per-node credentials from the KVM host.
@@ -544,8 +606,18 @@ nodeAgent:
     nftBackend: "netlink"
     # Optional pre-warmed blank netns pool size for sidecar mode (empty = daemon default).
     warmPool: ""
-    # Host path to root-owned /etc/cellglen/vmm-helper.json (mounted in sidecar mode).
+    # host-systemd: the host's installed policy must be readable by nodeUID.
     policyHostPath: "/etc/cellglen/vmm-helper.json"
+    # Sidecar policy only: paths, nodeUID and cgroupRoot derive from the worker.
+    # Replace loopback with your real protected control-plane inventory.
+    uidBase: 100000
+    slots: 256
+    maxCaptureMiB: 2048
+    controlAddresses: ["127.0.0.1"]
+    controlCIDRs: []
+    egress: null  # omitted means deny
+    networkIPv6: null
+    egressAudit: null
     sidecar:
       image:
         repository: ""
@@ -559,8 +631,11 @@ nodeAgent:
           cpu: "1"
           memory: 512Mi
 
-  # Firecracker snapshot restore memory backend: "file" (default), "uffd", or "auto".
-  fcMemBackend: "file"
+  # Object volumes use the controller's PG settings unless overridden here.
+  postgres: {}
+  dynamicRulesKey:
+    existingSecret: ""
+    key: rules.key
 
   # Host paths mounted into KVM node-agent pods.
   hostPaths:
@@ -591,6 +666,18 @@ nodeAgent:
     publicAppPorts: []
     maxInstances: 32
     maxSnapshots: 32
+    maxAsyncQueued: 0
+    sharedChunkCacheBytes: 0
+    enableRangeUffdRestore: false
+    # {backend: object, maxTotalBytes: 0, objectPrefix: ...} or {backend: local}
+    volumes: null
+    # Optional nodeagent.Config objects; use integer nanoseconds for durations.
+    # psi: {enabled: true, cgroupRoot: /sys/fs/cgroup, memoryHighEnter: 6}
+    psi: null
+    tieredDemotion: null
+    balloonReclaim: null
+    conditions: null
+    eventSink: null
     autoPauseRetentionSeconds: 0
     maxConcurrentGuestRequests: 64
     storageBindings: []
@@ -600,8 +687,15 @@ nodeAgent:
     kernel: "/opt/cellglen/vmlinux"
     helper: "/opt/cellglen/vmm-helper"
     templateDir: "/var/lib/cellglen/templates/base"
-    # Optional multi-template catalog (mutually exclusive with templateDir).
+    # Optional multi-template catalog (replaces templateDir).
     templates: []
+    baseStoreDir: ""
+    memBackend: auto  # file, uffd or auto; no environment override
+    balloon: null  # {amount_mib: 0, deflate_on_oom: true, stats_polling_interval_s: 5}
+    sharedFS:
+      enabled: false
+      # [{name: dataset, hostPath: /srv/dataset, readOnly: true}]
+      exports: []
     home: "/var/lib/cellglen/runtime"
     cpuCount: 1
     memoryMB: 512
@@ -612,7 +706,9 @@ nodeAgent:
     stateDir: "/var/lib/cellglen/node/resources"
     # "guaranteed" or "measured-headroom".
     memoryPolicy: "guaranteed"
-    # 0 initializes from observed headroom minus 4 GiB reserve.
+    # 0 initializes from min(host available, cgroup free) minus 4 GiB.
+    # A positive pool must fit below effective total minus the same reserve.
+    # A persisted pool is reused on reopen; drain before resizing.
     memoryPoolBytes: 0
     startupCPUMilliPerVCPU: 1000
     startupMemoryPercent: 100
@@ -627,6 +723,9 @@ nodeAgent:
       quotaUS: 100000
       periodUS: 100000
       weight: 100
+      scaleByVcpu: false
+    # Requires runtimeCPU. At least one finite ceiling, e.g. {readIOPS: 2000}.
+    diskIO: null
     disk:
       enabled: false
       root: "/var/lib/cellglen"
@@ -661,6 +760,7 @@ nodeAgent:
       maxArchiveBytes: 10737418240
       preallocateMaterializedArchive: false
       allowInsecureHttp: false
+      parallelZstdWorkers: 0
 
   # Optional host-side S3 checkpoint store (`checkpointstore.Config`).
   checkpointStore:
@@ -676,11 +776,13 @@ nodeAgent:
     maxArchiveBytes: 10737418240
     preallocateMaterializedArchive: false
     allowInsecureHttp: false
+    parallelZstdWorkers: 0
 
   # Optional transparent selective-SNI egress credential broker (`egressbroker.Config`).
   egressBroker:
     enabled: false
     routes: []
+    credentialProvider: null
     maxInFlightPerSlot: 16
     maxRequestBodyBytes: 10485760
     upstreamTimeoutSeconds: 30
@@ -700,8 +802,8 @@ monitoring:
     path: "/v1/diagnostics/nodes/node-a/metrics"
 
   # Optional Prometheus Operator ServiceMonitor (`monitoring.coreos.com/v1`).
-  # CellGlen serves per-node Prometheus gauges on the controller at
-  # GET /v1/diagnostics/nodes/{nodeID}/metrics over authenticated HTTPS (X-API-KEY).
+  # HTTPS RED, failover (when enabled), node diagnostics and gateway metrics.
+  # Operator authorization.credentials sends Bearer, not a custom HTTP header.
   serviceMonitor:
     enabled: false
     namespace: ""
@@ -713,8 +815,12 @@ monitoring:
     # TLS config for scraping HTTPS controller endpoints (set ca/serverName in prod).
     tlsConfig:
       insecureSkipVerify: false
-    # Optional Prometheus Operator authorization / extra endpoint settings.
-    authorization: {}
+    # Raw management key for controller diagnostics ONLY; never sent to gateway.
+    apiKeySecret: {name: cellglen-metrics-api-key, key: api-key}
+    # A distinct raw scrape token mounted only in gateway pods.
+    gatewayTokenSecret: {name: cellglen-gateway-metrics, key: token}
+    gatewayTlsConfig:
+      insecureSkipVerify: false
     relabelings: []
     metricRelabelings: []
 
