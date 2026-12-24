@@ -194,15 +194,13 @@ func (t *BurstPressureTracker) BurstPenaltyBps(nodeID string, now time.Time) uin
 	return t.cfg.penalty(n.inFlight, rate)
 }
 
-// ComposeBps saturates a score without turning a rejected placement into a fit.
+// ComposeBps keeps overloaded scores comparable while preserving the sentinel
+// for rejected placements.
 func ComposeBps(baseBps, penaltyBps uint64) uint64 {
-	if baseBps == ^uint64(0) {
+	if baseBps == math.MaxUint64 {
 		return baseBps
 	}
-	if baseBps >= burstFullScaleBps || penaltyBps >= burstFullScaleBps-baseBps {
-		return burstFullScaleBps
-	}
-	return baseBps + penaltyBps
+	return baseBps + min(penaltyBps, math.MaxUint64-1-baseBps)
 }
 
 func (t *BurstPressureTracker) Remove(nodeID string) {

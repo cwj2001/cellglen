@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -189,7 +190,7 @@ func TestCapacityBurstTracksMixedTemplateDemand(t *testing.T) {
 	rankB, fitB := d.rankCapacity(b, &r, now)
 	if !fitA || !fitB || !rankA.immediateCPU || !rankB.immediateCPU ||
 		!rankA.projectedImmediateCPU || rankB.projectedImmediateCPU ||
-		rankA.rankPressure() != 2500 || rankB.rankPressure() != 7500 {
+		rankA.projectedPressure != 2500 || rankB.projectedPressure != 7500 {
 		t.Fatalf("unexpected mixed-template ranks: A=%+v B=%+v", rankA, rankB)
 	}
 	largeA := start("large", a)
@@ -315,8 +316,8 @@ func TestCapacityBurstPressureSaturates(t *testing.T) {
 	n.outstanding = math.MaxInt
 	r := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}}
 	rank, ok := d.rankCapacity(n, &r, time.Now())
-	if !ok || !rank.immediateCPU || rank.projectedImmediateCPU || rank.pressure != 5001 || rank.rankPressure() != 10000 {
-		t.Fatalf("extreme outstanding demand: rank=%+v fit=%t, want observed 5001 bp and projected 10000 bp", rank, ok)
+	if !ok || !rank.immediateCPU || rank.projectedImmediateCPU || rank.pressure != 5001 || rank.projectedPressure != 10000 {
+		t.Fatalf("extreme outstanding demand: rank=%+v fit=%t, want observed 5001 bp and projected resource pressure 10000 bp", rank, ok)
 	}
 }
 
@@ -334,10 +335,286 @@ func TestCapacityProjectionPreservesInvalidUsage(t *testing.T) {
 
 func TestCapacityStartupRatioDoesNotOverflow(t *testing.T) {
 	// The smaller node's cross product is 2^64, which would wrap to zero.
-	small := capacityRank{node: &executionNode{outstanding: 2048}, startupSlots: 1 << 50}
-	large := capacityRank{node: &executionNode{outstanding: 2048}, startupSlots: 1 << 53}
+	small := capacityRank{node: &executionNode{}, startup: startupLoad{inFlight: 2048, slots: 1 << 50}}
+	large := capacityRank{node: &executionNode{}, startup: startupLoad{inFlight: 2048, slots: 1 << 53}}
 	if !betterCapacity(large, small) || betterCapacity(small, large) {
 		t.Fatal("equal outstanding work should favor the larger node")
+	}
+}
+
+func capacityTestBurstTracker() *BurstPressureTracker {
+	// Leave only the in-flight ramp active. The tests don't depend on wall-clock
+	// decay or completion timing to reach the hard threshold.
+	return NewBurstPressureTracker(BurstPressureConfig{SoftRatePerSec: 1e6, HardRatePerSec: 2e6})
+}
+
+func TestCapacityP2CSelectsProportionallyDuring256CreateBurst(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		slots     []int64
+		want      []int
+		tolerance int
+	}{
+		{"32+16", []int64{32, 16}, []int{171, 85}, 1},
+		{"32+16+8+8", []int64{32, 16, 8, 8}, []int{128, 64, 32, 32}, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, nodes := capacityTestRouter(t, len(tc.slots))
+			d.p2cDraw = rand.New(rand.NewPCG(17, 23)).IntN
+			d.burst = capacityTestBurstTracker()
+			for i, n := range nodes {
+				capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+					v := info.Placement.Capacity.Values
+					*v.CapacityCPUMilli, *v.AvailableCPUMilli = tc.slots[i]*1000, tc.slots[i]*1000
+					*v.MemoryPoolBytes, *v.AvailableMemoryBytes = 64<<30, 64<<30
+				})
+			}
+			for range 256 {
+				r := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}, p2c: true}
+				n, complete, err := d.capacityCandidate(t.Context(), &r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer complete()
+				defer d.burst.Acquire(n.config.ID, time.Now())()
+				if r.count != 2 || r.nodes[0] == r.nodes[1] {
+					t.Fatalf("expected distinct pair, got %v", r.nodes[:r.count])
+				}
+			}
+			got := make([]int, len(nodes))
+			for i, n := range nodes {
+				got[i] = n.outstanding
+			}
+			for i, count := range got {
+				if count < tc.want[i]-tc.tolerance || count > tc.want[i]+tc.tolerance {
+					t.Fatalf("256 creates with K=%v: got %v, want %v ±%d", tc.slots, got, tc.want, tc.tolerance)
+				}
+			}
+		})
+	}
+}
+
+func TestCapacityP2CSamplesByNormalizedStartupSlotsWithoutReplacement(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 3)
+	d.p2cDraw = rand.New(rand.NewPCG(11, 27)).IntN
+	d.defaultProfile.CPUCount = 2
+	for i, n := range nodes {
+		capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+			v := info.Placement.Capacity.Values
+			*v.CapacityCPUMilli, *v.AvailableCPUMilli = 32000, 32000
+			v.StartupCPUMilliPerVCPU = 250 << i // Same budget, K = 64:32:16.
+		})
+	}
+	const trials = 4096
+	var first, second [3]int
+	for range trials {
+		r := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}, p2c: true}
+		d.sampleCapacity(&r)
+		if r.count != 2 || r.nodes[0] == r.nodes[1] {
+			t.Fatalf("expected distinct pair, got %v", r.nodes[:r.count])
+		}
+		first[r.nodes[0].placementOrdinal]++
+		second[r.nodes[1].placementOrdinal]++
+	}
+	for i := range nodes {
+		// First draw: 4:2:1. Second draw: weights conditional on the first
+		// owner being removed, e.g. 2/7*4/5 + 1/7*4/6 = 34/105 for node 0.
+		wantFirst := trials * (4 >> i) / 7
+		wantSecond := trials * [3]int{34, 45, 26}[i] / 105
+		if first[i] < wantFirst-120 || first[i] > wantFirst+120 || second[i] < wantSecond-120 || second[i] > wantSecond+120 {
+			t.Fatalf("K 64:32:16 produced first draws %v, conditional second draws %v", first, second)
+		}
+	}
+}
+
+func TestCapacityP2CHardFiltersBeforeWeightedDraw(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 12)
+	d.p2cDraw = rand.New(rand.NewPCG(13, 31)).IntN
+	labels := make(labelScores, len(nodes)-1)
+	for i, n := range nodes {
+		if i != 0 { // Label mismatch.
+			labels[n] = 1
+		}
+		capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+			v := info.Placement.Capacity.Values
+			if i < 9 {
+				*v.CapacityCPUMilli, *v.AvailableCPUMilli = 1_000_000, 1_000_000
+			}
+			switch i {
+			case 3:
+				*v.AvailableCPUMilli = 0
+			case 4:
+				*v.AvailableMemoryBytes = 0
+			case 5:
+				v.Disk = testPlacementDisk(1<<30, 128<<20, 256, 256, 1<<30)
+			case 6:
+				v.Disk = testPlacementDisk(1<<30, 1<<30, 256, 32, 1<<30)
+			case 7:
+				info.Placement.Storage.Bindings = []string{"dataset-b"}
+			}
+		})
+	}
+	d.setNodeTaints(map[string][]NodeTaint{nodes[1].config.ID: {{Key: "pool", Effect: TaintEffectNoSchedule}}})
+	nodes[2].draining = true
+	nodes[8].config.TemplateID = "other"
+	const firstEligible = 9
+	var selected [3]bool
+	for range 64 {
+		r := capacityRequest{templateID: "test", labels: labels, storage: placementStorage{Mode: "binding", BindingID: "dataset-a"}, p2c: true}
+		n, complete, err := d.capacityCandidate(t.Context(), &r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		complete()
+		if r.count != 2 || r.nodes[0] == r.nodes[1] {
+			t.Fatalf("expected distinct pair, got %v", r.nodes[:r.count])
+		}
+		for _, candidate := range r.nodes[:r.count] {
+			if candidate.placementOrdinal < firstEligible {
+				t.Fatalf("hard-ineligible owner %s reached the weighted pair", candidate.config.ID)
+			}
+		}
+		selected[n.placementOrdinal-firstEligible] = true
+	}
+	if selected != [3]bool{true, true, true} {
+		t.Fatalf("eligible owner never selected: %v", selected)
+	}
+}
+
+func TestCapacityStartupPressureReconcilesStaleAndReflectedClaims(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 1)
+	n := nodes[0]
+	d.defaultProfile.CPUCount = 2
+	observe := func(active int64) {
+		capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+			v := info.Placement.Capacity.Values
+			v.StartupCPUMilliPerVCPU = 750
+			v.StartupOverflowMode, *v.StartupOverflowMaxQueued = "queue", 8
+			*v.Waiting = 2
+			*v.ActiveStartupClaims, *v.ClaimedCPUMilli, *v.AvailableCPUMilli = active, active*1500, 8000-active*1500
+			*v.MemoryPoolBytes, *v.AvailableMemoryBytes = 8<<30, (8<<30)-active*(128<<20)
+		})
+	}
+	observe(0)
+	r := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}, p2c: true}
+	for range 3 {
+		req := r
+		_, complete, err := d.capacityCandidate(t.Context(), &req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer complete()
+	}
+	check := func(wantInFlight, wantProjected, wantScore uint64) {
+		t.Helper()
+		rank, ok := d.rankCapacity(n, &r, time.Now())
+		if !ok || rank.startup != (startupLoad{inFlight: wantInFlight, slots: 5}) ||
+			rank.projectedPressure != wantProjected || rank.rankPressure() != wantScore ||
+			!rank.projectedImmediateCPU || !rank.projectedCapacityFit {
+			t.Fatalf("rank=%+v fit=%v score=%d, want (%d/5) and scores %d/%d", rank, ok, rank.rankPressure(), wantInFlight, wantProjected, wantScore)
+		}
+	}
+	// (max(A,L) + this request + Q) / floor(8000/1500). The CPU projection
+	// must be the same whether zero, some, or all local claims are reflected.
+	check(6, 5625, 12000)
+	h := nodeagent.PlacementCapacityHint{
+		ResourceEpoch: n.placement.epoch, ResourceSequence: n.placement.sequence,
+		PolicyVersion: n.policyVersion, CreateGateOpen: true, AvailableSlots: 1, Waiting: 2,
+	}
+	for _, active := range []int64{1, 3, 4} {
+		h.ResourceSequence++
+		h.ActiveStartupClaims = active
+		h.AvailableCPUMilli = 8000 - active*1500
+		h.AvailableMemoryBytes = (8 << 30) - active*(128<<20)
+		d.acceptPlacementHint(n, &h, 0)
+		if active < 4 {
+			check(6, 5625, 12000)
+		} else {
+			check(7, 7500, 14000)
+		}
+	}
+	h.ActiveStartupClaims, h.Waiting = 0, 0 // Previously accepted sequence.
+	d.acceptPlacementHint(n, &h, 0)
+	check(7, 7500, 14000)
+	observe(4) // A newer full Info provides the same ranking as its hint.
+	check(7, 7500, 14000)
+}
+
+func TestCapacityP2CUsesObservedBacklogWhenResourcePressureTies(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 2)
+	d.p2cDraw = func(int) int { return 0 } // A comparison that ignores backlog picks node 0.
+	for i, n := range nodes {
+		capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+			v := info.Placement.Capacity.Values
+			v.StartupOverflowMode, *v.StartupOverflowMaxQueued = "queue", 8
+		})
+		n.outstanding = 3
+		d.acceptPlacementHint(n, &nodeagent.PlacementCapacityHint{
+			ResourceEpoch: n.placement.epoch, ResourceSequence: n.placement.sequence + 1,
+			PolicyVersion: n.policyVersion, CreateGateOpen: true, AvailableSlots: 1,
+			AvailableCPUMilli: 1000, AvailableMemoryBytes: 1 << 30,
+			ActiveStartupClaims: int64(7 - 4*i), Waiting: int64(4 - i),
+		}, 0)
+	}
+	r := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}, p2c: true}
+	for i, want := range []uint64{15000, 8750} {
+		rank, ok := d.rankCapacity(nodes[i], &r, time.Now())
+		if !ok || rank.projectedPressure != 8750 || rank.rankPressure() != want {
+			t.Fatalf("node %d rank=%+v, want resource pressure 8750, score %d", i, rank, want)
+		}
+	}
+	got, complete, err := d.capacityCandidate(t.Context(), &r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer complete()
+	if got != nodes[1] {
+		t.Fatalf("larger startup backlog %s won with identical resource pressures", got.config.ID)
+	}
+}
+
+func TestCapacityP2CSeparatesHardBurstScores(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 2)
+	d.burst = capacityTestBurstTracker()
+	d.p2cDraw = func(int) int { return 0 } // A clipped tie would pick node 0.
+	for i, n := range nodes {
+		capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+			v := info.Placement.Capacity.Values
+			*v.CapacityCPUMilli, *v.AvailableCPUMilli = 32000, 0
+			v.StartupOverflowMode, *v.StartupOverflowMaxQueued = "queue", 32
+			*v.MemoryPoolBytes, *v.AvailableMemoryBytes = int64(1+i)<<30, int64(1+i)<<30
+		})
+		n.outstanding = 20
+		for range n.outstanding {
+			defer d.burst.Acquire(n.config.ID, time.Now())()
+		}
+	}
+	r := capacityRequest{profile: d.defaultProfile, storage: placementStorage{Mode: "none"}, p2c: true}
+	for i, want := range []uint64{30000, 21250} {
+		rank, ok := d.rankCapacity(nodes[i], &r, time.Now())
+		if !ok || rank.burstPenalty != 5000 || rank.rankPressure() != want {
+			t.Fatalf("node %d overloaded score = %d (%+v), want %d", i, rank.rankPressure(), rank, want)
+		}
+	}
+	got, complete, err := d.capacityCandidate(t.Context(), &r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer complete()
+	if got != nodes[1] {
+		t.Fatalf("more overloaded node %s won", got.config.ID)
+	}
+	// Retry uses only the other sampled owner; no third draw or replay.
+	got, retryComplete, err := d.capacityCandidate(t.Context(), &r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retryComplete()
+	if got != nodes[0] {
+		t.Fatalf("retry repeated %s", got.config.ID)
+	}
+	if got, _, err := d.capacityCandidate(t.Context(), &r); err == nil || got != nil {
+		t.Fatalf("retry escaped two-owner budget: %v, %v", got, err)
 	}
 }
 

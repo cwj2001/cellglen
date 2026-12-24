@@ -211,13 +211,18 @@ func (d *executionRouter) chooseCapacityP2C(r *capacityRequest, now time.Time) c
 			}
 			return best
 		}
-		// Projected pressure already includes burst and local starts.
 		cost := func(ranked capacityRank) int64 {
-			c := P2CCandidate{LoadBps: ranked.rankPressure(), HasTemplate: ranked.node.hasCachedTemplate}
+			c := P2CCandidate{
+				LoadBps: ranked.projectedPressure, BurstPenaltyBps: ranked.burstPenalty,
+				startup: ranked.startup, HasTemplate: ranked.node.hasCachedTemplate,
+			}
 			return c.cost(r.templateID)
 		}
-		a, b := cost(rank), cost(best)
-		if a < b || a == b && (rank.softTaints < best.softTaints ||
+		order := cmp.Compare(cost(rank), cost(best))
+		if order == 0 {
+			order = rank.startup.compare(best.startup)
+		}
+		if order < 0 || order == 0 && (rank.softTaints < best.softTaints ||
 			rank.softTaints == best.softTaints && p2cDraw(d.p2cDraw, 2) == 1) {
 			return rank
 		}
