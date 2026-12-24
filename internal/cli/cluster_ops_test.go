@@ -1023,21 +1023,40 @@ func TestClusterJoinUpdatePreservesRuntimeStateAndRejectsMismatch(t *testing.T) 
 		t.Fatalf("expected unsafe_bundle_permissions for 0644 bundle, got exit=%d out=%s", exit, out.String())
 	}
 
-	// 9. --update changing immutable port range is refused with bundle_custody_mismatch!
-	w1BadPorts := filepath.Join(root, "w1-bad-ports.tar.gz")
-	out.Reset()
-	diag.Reset()
-	if exit := runCluster(context.Background(), []string{
-		"node-bundle", "--cluster-dir", ctrlDir, "--node-id", "w1", "--advertise", "10.0.0.11:9443", "--port-min", "25000", "--port-max", "25199", "--out", w1BadPorts,
-	}, "json", &out, &diag); exit != 0 {
-		t.Fatalf("node-bundle bad ports failed: exit=%d out=%s", exit, out.String())
+	// 9. An operator's previous HTTP declaration and range are not slot custody.
+	configPath := filepath.Join(nodeDir, "config", "node-agent.json")
+	cfg, err := nodeagent.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	out.Reset()
-	diag.Reset()
-	if exit := runCluster(context.Background(), []string{
-		"join", "--bundle", w1BadPorts, "--dir", nodeDir, "--update",
-	}, "json", &out, &diag); exit != 2 || !strings.Contains(out.String(), `"bundle_custody_mismatch"`) {
-		t.Fatalf("expected bundle_custody_mismatch when port range changes, got exit=%d out=%s", exit, out.String())
+	cfg.HTTPPorts = []int{8080}
+	raw, err := json.Marshal(cfg)
+	if err != nil || os.WriteFile(configPath, raw, 0600) != nil {
+		t.Fatal("could not install previous HTTP declaration")
+	}
+	for _, slots := range []string{"65", "64"} {
+		bundle := filepath.Join(root, "w1-"+slots+".tar.gz")
+		out.Reset()
+		if exit := runCluster(t.Context(), []string{
+			"node-bundle", "--cluster-dir", ctrlDir, "--node-id", "w1", "--advertise", "10.0.0.11:9443", "--port-min", "25000", "--port-max", "25199", "--slots", slots, "--out", bundle,
+		}, "json", &out, &diag); exit != 0 {
+			t.Fatalf("node-bundle: exit=%d out=%s", exit, &out)
+		}
+		out.Reset()
+		exit := runCluster(t.Context(), []string{"join", "--bundle", bundle, "--dir", nodeDir, "--update"}, "json", &out, &diag)
+		if slots == "65" {
+			if exit != 2 || !strings.Contains(out.String(), `"bundle_custody_mismatch"`) {
+				t.Fatalf("changed slot authority: exit=%d out=%s", exit, &out)
+			}
+			continue
+		}
+		got, err := nodeagent.Load(configPath)
+		if exit != 0 || err != nil || got.PortMin != 25000 || got.PortMax != 25199 || len(got.HTTPPorts) != 0 {
+			t.Fatalf("port update: exit=%d err=%v out=%s", exit, err, &out)
+		}
+		if got, err := os.ReadFile(sentinelState); err != nil || string(got) != "keep-state" {
+			t.Fatal("port update lost runtime state")
+		}
 	}
 }
 

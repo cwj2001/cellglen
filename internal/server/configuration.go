@@ -81,7 +81,7 @@ func (s *Server) configureLocalDirectory(ctx context.Context) error {
 		if old.Incarnation == "" {
 			continue
 		}
-		if old.ID == configs[0].ID && sameConfigurationGeometry(configs[0], old.NodeConfig) {
+		if old.CanRetainRegistration(configs[0]) {
 			continue
 		}
 		if old.Address == "" {
@@ -105,11 +105,6 @@ func (s *Server) configureLocalDirectory(ctx context.Context) error {
 		return err
 	}
 	return s.policy.db.ConfigureSnapshotLimit(ctx, s.cfg.MaxSnapshots)
-}
-
-func sameConfigurationGeometry(a, b core.NodeConfig) bool {
-	a.MaxInstances = b.MaxInstances
-	return a == b
 }
 
 func configurationNodeProof(info nodeagent.NodeInfo) store.NodeProof {
@@ -240,7 +235,7 @@ func PublishConfigurationWithOptions(ctx context.Context, cfg Config, expectedRe
 	if !recovery {
 		for _, old := range previous {
 			next, exists := wanted[old.ID]
-			if old.Incarnation == "" || (exists && sameConfigurationGeometry(next, old.NodeConfig)) {
+			if old.Incarnation == "" || (exists && old.CanRetainRegistration(next)) {
 				continue
 			}
 			if old.Address == "" {
@@ -278,7 +273,14 @@ func PublishConfigurationWithOptions(ctx context.Context, cfg Config, expectedRe
 				}
 				return receipt, errors.New("old node ownership proof unavailable")
 			}
-			if e = validateNodeInfo(old.NodeConfig, info, cfg.ClusterID); e != nil {
+			profile := old.NodeConfig
+			if exists && info.DynamicHTTPPorts && old.Address == next.Address {
+				// The pinned old owner has already restarted and settled its
+				// journal. Validate the target ports, never two disjoint ranges.
+				// The store still requires its quiescence, pool and home proof.
+				profile.PortMin, profile.PortMax = next.PortMin, next.PortMax
+			}
+			if e = validateNodeInfo(profile, info, cfg.ClusterID); e != nil {
 				return receipt, e
 			}
 			if !exists && allowForceOffline && !info.Quiescent {

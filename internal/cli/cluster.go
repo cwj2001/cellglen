@@ -40,6 +40,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/helperpolicy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/server"
 	"github.com/cwj2001/cellglen/internal/store"
@@ -654,16 +655,29 @@ func verifyExistingJoinDir(dir string, incoming bundleManifest, incomingNodeCfg 
 		return "bundle_ca_mismatch", 2
 	}
 	if incoming.Role == "node-agent" && incomingNodeCfg != nil {
-		existingNodeCfgPath := filepath.Join(dir, "config", "node-agent.json")
-		if existingNodeCfg, err := nodeagent.Load(existingNodeCfgPath); err == nil {
-			if existingNodeCfg.ID != incomingNodeCfg.ID ||
-				existingNodeCfg.ClusterID != incomingNodeCfg.ClusterID ||
-				existingNodeCfg.StateDir != incomingNodeCfg.StateDir ||
-				existingNodeCfg.Worker.Home != incomingNodeCfg.Worker.Home ||
-				existingNodeCfg.PortMin != incomingNodeCfg.PortMin ||
-				existingNodeCfg.PortMax != incomingNodeCfg.PortMax {
-				return "bundle_custody_mismatch", 2
-			}
+		existingNodeCfg, err := nodeagent.Load(filepath.Join(dir, "config", "node-agent.json"))
+		if err != nil {
+			return "update_target_uninitialized", 2
+		}
+		raw, mode, err := readJoinBackup(filepath.Join(dir, "config", "vmm-helper.json"), maxBundleEntryBytes)
+		if err != nil || mode&0022 != 0 {
+			return "update_target_uninitialized", 2
+		}
+		oldJail, err := firecracker.DecodeJailConfig(raw)
+		if err != nil {
+			return "update_target_uninitialized", 2
+		}
+		// Direct-peer port declarations are settled against the journal at
+		// startup. They do not authorize a different slot or resource owner.
+		nextJail, err := firecracker.DecodeJailConfig(files["config/vmm-helper.json"])
+		if err != nil || oldJail.Slots != nextJail.Slots || !helperpolicy.SameAuthority(oldJail, nextJail) ||
+			existingNodeCfg.ID != incomingNodeCfg.ID ||
+			existingNodeCfg.ClusterID != incomingNodeCfg.ClusterID ||
+			existingNodeCfg.ControllerIdentity != incomingNodeCfg.ControllerIdentity ||
+			existingNodeCfg.StateDir != incomingNodeCfg.StateDir ||
+			existingNodeCfg.NodeResources.StateDir != incomingNodeCfg.NodeResources.StateDir ||
+			existingNodeCfg.Worker.Home != incomingNodeCfg.Worker.Home {
+			return "bundle_custody_mismatch", 2
 		}
 	}
 	if incoming.Role == "controller" && incomingCtrlCfg != nil {

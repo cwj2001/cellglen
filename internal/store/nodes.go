@@ -92,10 +92,6 @@ func validateNode(n core.NodeConfig) error {
 	}
 	return nil
 }
-func sameGeometry(a, b core.NodeConfig) bool {
-	a.MaxInstances = b.MaxInstances
-	return a == b
-}
 func (s *Store) ConfigureNodes(ctx context.Context, configs []core.NodeConfig, proofs ...NodeProof) error {
 	defer s.lockLocalWrite()()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -159,7 +155,7 @@ func (s *Store) configureNodesTx(ctx context.Context, tx *sql.Tx, configs []core
 	}
 	for _, n := range old {
 		next, exists := wanted[n.ID]
-		if exists && sameGeometry(n.NodeConfig, next) {
+		if exists && n.CanRetainRegistration(next) {
 			continue
 		}
 		if n.Incarnation != "" {
@@ -190,7 +186,7 @@ func (s *Store) configureNodesTx(ctx context.Context, tx *sql.Tx, configs []core
 		}
 	}
 	for _, n := range configs {
-		if _, err = tx.ExecContext(ctx, `INSERT INTO cluster_nodes(id,address,template_id,max_instances,port_min,port_max,cpu,memory,disk) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(id) DO UPDATE SET max_instances=EXCLUDED.max_instances`, n.ID, n.Address, n.TemplateID, n.MaxInstances, n.PortMin, n.PortMax, n.CPUCount, n.MemoryMB, n.DiskSizeMB); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO cluster_nodes(id,address,template_id,max_instances,port_min,port_max,cpu,memory,disk) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(id) DO UPDATE SET max_instances=EXCLUDED.max_instances,port_min=EXCLUDED.port_min,port_max=EXCLUDED.port_max`, n.ID, n.Address, n.TemplateID, n.MaxInstances, n.PortMin, n.PortMax, n.CPUCount, n.MemoryMB, n.DiskSizeMB); err != nil {
 			return databaseError(err)
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO node_policy(node_id,version,pool_identity,max_snapshots) VALUES($1,1,'',COALESCE((SELECT CAST(value AS INTEGER) FROM cluster_policy_metadata WHERE key='max_snapshots'),0)) ON CONFLICT(node_id) DO NOTHING`, n.ID); err != nil {
