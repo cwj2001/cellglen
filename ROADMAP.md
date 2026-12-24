@@ -48,7 +48,7 @@ CellGlen remains a microVM infrastructure layer. Calling platforms own tenant ac
 
 - **Throughput Wave 2:** Prioritize demand faults over proactive UFFD reads, compile egress through a typed intermediate representation, and narrow cgroup cleanup proofs without weakening custody.
 - **Template scale:** Decouple KVM template builders from execution nodes (`T01`) and remove the 32-template hard cap (`T03`).
-- **SharedFS and broker:** Support safe relative symlinks confined to a single export (`V03`). Extend dynamic broker routes to keep-alive, compressed responses, HTTP/2 and WebSockets (`N03`).
+- **SharedFS and broker:** Support safe relative symlinks confined to a single export (`V03`). Extend dynamic broker routes to keep-alive, compressed responses, HTTP/2 and WebSockets (`N03`). On both static and dynamic routes, let distinct inbound request placeholders select different host-managed credentials for the same sandbox, origin/URL and HTTP method. Keep raw keys out of the guest.
 - **Metering:** Add a durable event outbox for replay after delivery failures or restarts (`O02`).
 
 <a id="v10-production-scale"></a>
