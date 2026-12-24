@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import https from 'node:https'
 import { execFileSync } from 'node:child_process'
 import { performance } from 'node:perf_hooks'
 import { E2B, Secret } from '../sdk/node_modules/e2b/dist/index.mjs'
+import { assertBrokerEcho } from '../sdk/broker-echo.mjs'
 
 const apiUrl = process.env.CELLGLEN_API_URL
 const apiKey = process.env.CELLGLEN_API_KEY
@@ -45,14 +47,6 @@ function summarizeLat(arr) {
     p99: pct(s, 99),
     max: Number(s[s.length - 1].toFixed(1)),
   }
-}
-
-function getHeaderCI(headers, name) {
-  const target = name.toLowerCase()
-  for (const [k, v] of Object.entries(headers || {})) {
-    if (k.toLowerCase() === target) return Array.isArray(v) ? v[0] : v
-  }
-  return undefined
 }
 
 function ssh(cmd, timeoutMs = 180_000) {
@@ -491,8 +485,9 @@ async function runBench1(rep) {
   const secB = 'bench_updn_b'
   await Secret.destroy(secA, apiOpts).catch(() => {})
   await Secret.destroy(secB, apiOpts).catch(() => {})
-  await Secret.create(secA, 'tok_before_578ea17f', apiOpts)
-  await Secret.create(secB, 'tok_after_578ea17f', apiOpts)
+  const rotatedValue = randomBytes(16).toString('hex')
+  await Secret.create(secA, randomBytes(16).toString('hex'), apiOpts)
+  await Secret.create(secB, rotatedValue, apiOpts)
 
   const updPool = []
   for (let i = 0; i < 64; i += 16) {
@@ -535,14 +530,14 @@ async function runBench1(rep) {
     )
   }
   const updWallSec = Number(((performance.now() - tUpd) / 1000).toFixed(2))
-  // Verify actual post-update header injection across 16 sandboxes (last round used secB -> tok_after_578ea17f)
+  // The final round selected secB; an old value must not pass verification.
   let verifyOk = 0
   await Promise.all(
     updPool.slice(0, 16).map(async (sbx, idx) => {
       try {
         const r = await sbx.commands.run(`curl -fsS --max-time 10 https://sub-${String(idx + 1).padStart(3, '0')}.mock.test/echo`, { timeoutMs: 20_000 })
-        const j = JSON.parse(r.stdout)
-        if (getHeaderCI(j.headers, 'x-bench-token') === 'Key tok_after_578ea17f') verifyOk++
+        assertBrokerEcho(r.stdout, 'X-Bench-Token', rotatedValue, 'Key ')
+        verifyOk++
       } catch {}
     })
   )
@@ -670,13 +665,8 @@ async function runBench2(rep) {
         const s0 = performance.now()
         try {
           const r = await sbx.commands.run(`curl -fsS --max-time 15 https://${sub}/echo`, { timeoutMs: 30_000 })
-          const j = JSON.parse(r.stdout)
-          if (getHeaderCI(j.headers, 'x-bench2-key') === `Bearer ${secVal}`) {
-            lats.push(performance.now() - s0)
-          } else {
-            errs++
-            if (errSamples.length < 5) errSamples.push(`header_mismatch:${JSON.stringify(j.headers)}`)
-          }
+          assertBrokerEcho(r.stdout, 'X-Bench2-Key', secVal)
+          lats.push(performance.now() - s0)
         } catch (e) {
           errs++
           if (errSamples.length < 5) errSamples.push(String(e?.message || e).slice(0, 180))

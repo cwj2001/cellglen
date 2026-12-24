@@ -5,6 +5,7 @@ import { promisify } from 'node:util'
 import fs from 'node:fs'
 import { performance } from 'node:perf_hooks'
 import { E2B, Secret } from '../sdk/node_modules/e2b/dist/index.mjs'
+import { assertBrokerAbsent, assertBrokerEcho } from '../sdk/broker-echo.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -514,15 +515,15 @@ async function runTrackCBrokerAndWildcard(wIdx) {
       const subScript = `
         set -e
         for i in $(seq -w 1 ${subCount}); do
-          out=$(curl -fsS --max-time 8 "https://sub-0\${i}.mock.test/echo")
-          echo "$out" | grep -q "Bearer ${secV2}" || { echo "MISSING_SECRET_ON_sub-0\${i}: $out" >&2; exit 1; }
+          curl -fsS --max-time 8 "https://sub-0\${i}.mock.test/echo"
         done
         sse=$(curl -fsS --max-time 10 "https://api.mock.test/sse")
         echo "$sse" | grep -q '"seq":7' || { echo "SSE_INCOMPLETE" >&2; exit 1; }
-        echo "WILDCARD_OK_${subCount}"
       `
       const wRes = await sbx.commands.run(subScript, { timeoutMs: 90_000 })
-      assert.ok(wRes.stdout.includes(`WILDCARD_OK_${subCount}`), `wildcard broker failed: ${wRes.stderr}`)
+      const replies = wRes.stdout.trim().split('\n')
+      assert.equal(replies.length, subCount, 'missing wildcard HTTPS replies')
+      for (const reply of replies) assertBrokerEcho(reply, 'X-Soak-Auth', secV2)
       stats.dynamicBrokerReqs += subCount + 1
       stats.wildcardSubdomainsTested += subCount
 
@@ -552,12 +553,10 @@ async function runTrackCBrokerAndWildcard(wIdx) {
         const stSbx = await client.Sandbox.connect(staticSbxId, { retries: 0 })
         const stRes = await stSbx.commands.run(`
           set -e
-          case "$MOCK_STATIC_KEY" in cg_ph_*) ;; *) echo "BAD_PH:$MOCK_STATIC_KEY" >&2; exit 1;; esac
-          out=$(curl -fsS --max-time 8 -H "Authorization: Bearer $MOCK_STATIC_KEY" https://static.mock.test/echo)
-          echo "$out" | grep -q "Bearer ${staticSecretExpected}" || { echo "STATIC_INJECT_FAIL: $out" >&2; exit 1; }
-          echo "STATIC_OK"
+          case "$MOCK_STATIC_KEY" in cg_ph_*) ;; *) echo "BAD_PH" >&2; exit 1;; esac
+          curl -fsS --max-time 8 -H "Authorization: Bearer $MOCK_STATIC_KEY" https://static.mock.test/echo
         `, { timeoutMs: 20_000 })
-        assert.ok(stRes.stdout.includes('STATIC_OK'), `static broker check failed: ${stRes.stderr}`)
+        assertBrokerEcho(stRes.stdout, 'Authorization', staticSecretExpected)
         stats.staticBrokerReqs++
         await stSbx.kill()
         stats.kills++
@@ -618,16 +617,14 @@ async function runTrackCSecurityProbes() {
         if [ "$rc302" != "302" ]; then
           echo "FAIL:redirect_code=$rc302"; FAIL=1
         fi
-        if env | grep -Fq "${secVal}"; then
-          echo "FAIL:secret_in_env"; FAIL=1
-        fi
         [ "$FAIL" -eq 0 ] && echo "ALL_PROBES_PASS"
+        env
       `
       const r = await sbx.commands.run(probeScript, { timeoutMs: 30_000 })
       stats.securityProbeRounds++
-      if (!r.stdout.includes('ALL_PROBES_PASS')) {
+      if (!r.stdout.startsWith('ALL_PROBES_PASS\n') || r.stdout.includes(secVal)) {
         stats.securityProbeFailures++
-        recordErr('trackC-security', 'negative-probe', new Error(`probe failed: ${r.stdout} ${r.stderr}`))
+        recordErr('trackC-security', 'negative-probe', new Error('network isolation or guest environment check failed'))
       }
       await sbx.kill()
       stats.kills++
@@ -714,7 +711,7 @@ async function runTrackDWorker(wIdx) {
           })
           stats.netUpdates++
           const pre = await sbx.commands.run('curl -fsS --max-time 8 https://api.mock.test/echo', { timeoutMs: 15_000 })
-          assert.ok(pre.stdout.includes(`Bearer ${secVal}`), 'pre-hibernate broker failed')
+          assertBrokerEcho(pre.stdout, 'X-Hib', secVal)
 
           const susp = await rawAPI('POST', `/v1/sandboxes/${sbx.sandboxId}/suspend`, {
             level: 'hibernate',
@@ -735,7 +732,7 @@ async function runTrackDWorker(wIdx) {
           })
           stats.netUpdates++
           const post = await sbx.commands.run('curl -fsS --max-time 8 https://api.mock.test/echo', { timeoutMs: 15_000 })
-          assert.ok(post.stdout.includes(`Bearer ${secVal}`), 'post-hibernate re-hydrated broker failed')
+          assertBrokerEcho(post.stdout, 'X-Hib', secVal)
         } finally {
           await Secret.destroy(secName, apiOpts).catch(() => {})
         }
@@ -953,12 +950,10 @@ async function runTrackFHeavyMetaAndKitchenSink() {
         const bothRes = await ksSbx.commands.run(`
           set -e
           curl -fsS --cacert /tmp/mock-ca.crt --max-time 8 https://d1.mock.test/echo >/dev/null
-          out=$(curl -fsS --max-time 8 https://api.mock.test/echo)
-          echo "$out" | grep -q "Bearer ${secVal}" || { echo "KS_BROKER_FAIL:$out" >&2; exit 1; }
           test "$KS_MODE" = "full_stack"
-          echo "KS_BOTH_OK"
+          curl -fsS --max-time 8 https://api.mock.test/echo
         `, { timeoutMs: 25_000 })
-        assert.ok(bothRes.stdout.includes('KS_BOTH_OK'), `kitchen-sink mixed egress failed: ${bothRes.stderr}`)
+        assertBrokerEcho(bothRes.stdout, 'X-KS-Auth', secVal)
         stats.nonBrokerHttpsReqs++
         stats.dynamicBrokerReqs++
 
@@ -968,16 +963,15 @@ async function runTrackFHeavyMetaAndKitchenSink() {
           ksFork = forked[0]
           stats.forks++
           const childIso = await ksFork.commands.run(`
-            out=$(curl -fsS --max-time 4 https://api.mock.test/echo 2>/dev/null || echo CHILD_BLOCKED)
-            if echo "$out" | grep -Fq "${secVal}"; then
-              echo "FAIL:FORK_LEAKED_PARENT_SECRET"
-            else
-              echo "FORK_CRED_ISOLATED_OK"
-            fi
+            curl -fsS --max-time 4 https://api.mock.test/echo 2>/dev/null || echo CHILD_BLOCKED
           `, { timeoutMs: 15_000 })
-          if (!childIso.stdout.includes('FORK_CRED_ISOLATED_OK')) {
-            stats.securityProbeFailures++
-            recordErr('trackF-kitchensink', 'fork-cred-leak', new Error(`fork inherited parent secret: ${childIso.stdout}`))
+          if (childIso.stdout.trim() !== 'CHILD_BLOCKED') {
+            try {
+              assertBrokerAbsent(childIso.stdout, 'X-KS-Auth', secVal)
+            } catch (err) {
+              stats.securityProbeFailures++
+              recordErr('trackF-kitchensink', 'fork-cred-leak', err)
+            }
           }
           await ksFork.kill()
           stats.kills++

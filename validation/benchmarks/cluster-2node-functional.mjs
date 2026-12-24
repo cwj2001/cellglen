@@ -11,6 +11,7 @@ import https from 'node:https'
 import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { E2B, Secret } from '../sdk/node_modules/e2b/dist/index.mjs'
+import { assertBrokerEcho } from '../sdk/broker-echo.mjs'
 
 const BASE = process.env.CLUSTER_BASE_DIR || '/tmp/cellglen-2node'
 const CTRL_IP = process.env.CLUSTER_CTRL_IP || '127.0.0.1'
@@ -274,11 +275,11 @@ async function main() {
           'ctx = ssl.create_default_context()',
           "req = urllib.request.Request('https://dyn.mock.test/echo')",
           'with urllib.request.urlopen(req, context=ctx, timeout=5) as r:',
-          '    print(r.status, r.read().decode())',
+          '    print(r.read().decode())',
         ].join('\n')
         await sbx.files.write('/tmp/dyn_probe.py', dynPy)
         const dynOut = await sbx.commands.run('python3 /tmp/dyn_probe.py')
-        assert(dynOut.exitCode === 0 && dynOut.stdout.includes(secretVal), `Dynamic broker injection failed on ${tag}: ${dynOut.stdout} ${dynOut.stderr}`)
+        assertBrokerEcho(dynOut.stdout, 'X-Cluster-Dyn', secretVal, '')
 
         // 4d. Verify 302 redirect is NOT auto-followed (returns 302 directly to guest without leaking secret to evil.mock.test)
         const redirPy = [
@@ -331,11 +332,11 @@ except urllib.error.HTTPError as e:
       const sbx = await cLB.Sandbox.connect(data.sandboxID)
       const phOut = await sbx.commands.run('printf "%s" "$MOCK_STATIC_KEY"')
       const ph = phOut.stdout.trim()
-      assert(ph.startsWith('cg_ph_') && !ph.includes(STATIC_SECRET), `Expected cg_ph_ placeholder, got: ${ph}`)
+      assert(ph.startsWith('cg_ph_') && !ph.includes(STATIC_SECRET), 'Expected cg_ph_ placeholder')
 
       // Valid static call to static.mock.test with placeholder -> real static secret injected
       const okStatic = await sbx.commands.run(`python3 -c "import urllib.request,ssl,os; req=urllib.request.Request('https://static.mock.test/echo', headers={'Authorization':'Bearer '+os.environ['MOCK_STATIC_KEY']}); print(urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=5).read().decode())"`)
-      assert(okStatic.exitCode === 0 && okStatic.stdout.includes(STATIC_SECRET), `Static broker failed: ${okStatic.stdout} ${okStatic.stderr}`)
+      assertBrokerEcho(okStatic.stdout, 'Authorization', STATIC_SECRET)
 
       // Wrong placeholder on static route -> MUST get 403!
       const badPhOut = await sbx.commands.run(`python3 -c "import urllib.request, urllib.error, ssl
@@ -368,7 +369,7 @@ except Exception as e:
       assert(revokedStatic.stdout.includes('STATIC_REVOKED'), `Expected static.mock.test to be revoked after updateNetwork: ${revokedStatic.stdout} ${revokedStatic.stderr}`)
 
       const dynAfter = await sbx.commands.run(`python3 -c "import urllib.request, ssl; print(urllib.request.urlopen('https://dyn.mock.test/echo', context=ssl.create_default_context(), timeout=5).read().decode())"`)
-      assert(dynAfter.exitCode === 0 && dynAfter.stdout.includes(secretVal), `Expected dynamic route to inject PG16 secret after updateNetwork: ${dynAfter.stdout} ${dynAfter.stderr}`)
+      assertBrokerEcho(dynAfter.stdout, 'X-Dyn-Probe', secretVal, '')
 
       await cLB.Sandbox.kill(data.sandboxID)
       createdIds.delete(data.sandboxID)

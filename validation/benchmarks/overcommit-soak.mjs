@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { performance } from 'node:perf_hooks'
 import { E2B, Secret } from '../sdk/node_modules/e2b/dist/index.mjs'
+import { assertBrokerAbsent, assertBrokerEcho } from '../sdk/broker-echo.mjs'
 
 const apiUrl = process.env.CELLGLEN_API_URL
 const apiKey = process.env.CELLGLEN_API_KEY
@@ -34,15 +35,6 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 function ssh(cmd, timeoutMs = 240_000) {
   return execFileSync('ssh', [sshTarget, 'bash -s'], { input: cmd, encoding: 'utf8', timeout: timeoutMs })
-}
-
-function getHeaderCI(headers, name) {
-  if (!headers || typeof headers !== 'object') return undefined
-  const want = name.toLowerCase()
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === want) return v
-  }
-  return undefined
 }
 
 function isCapacity503(err) {
@@ -526,8 +518,7 @@ async function runTrackCBrokerWorker(wIdx) {
       stats.execs++
       stats.brokerReqs++
       stats.wildcardReqs++
-      const j1 = JSON.parse(r1.stdout)
-      assert.equal(getHeaderCI(j1.headers, 'x-dyn-token'), `Key ${val1}`)
+      assertBrokerEcho(r1.stdout, 'X-Dyn-Token', val1, 'Key ')
 
       const tNet = performance.now()
       await sbx.updateNetwork({
@@ -546,8 +537,7 @@ async function runTrackCBrokerWorker(wIdx) {
       stats.execs++
       stats.brokerReqs++
       stats.wildcardReqs++
-      const j2 = JSON.parse(r2.stdout)
-      assert.equal(getHeaderCI(j2.headers, 'x-dyn-token'), `Key ${val2}`)
+      assertBrokerEcho(r2.stdout, 'X-Dyn-Token', val2, 'Key ')
 
       await sbx.kill()
       stats.kills++
@@ -589,22 +579,23 @@ async function runTrackCSecurityProbes() {
 
       const probeScript = `
         set -u
-        FAIL=0
-        ok=$(curl -fsS --max-time 10 https://api.mock.test/echo 2>/dev/null || echo ERR)
-        echo "$ok" | grep -Fq "Bearer ${secVal}" || { echo "FAIL:missing_injected_secret"; FAIL=1; }
-        evil=$(curl -sS --max-time 5 https://evil.mock.test/echo 2>&1 || true)
-        if echo "$evil" | grep -Fq "${secVal}"; then echo "FAIL:secret_leaked_to_evil"; FAIL=1; fi
-        rc302=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 https://api.mock.test/redirect || echo 000)
-        if [ "$rc302" != "302" ]; then echo "FAIL:redirect_code=$rc302"; FAIL=1; fi
-        if env | grep -Fq "${secVal}"; then echo "FAIL:secret_in_env"; FAIL=1; fi
-        [ "$FAIL" -eq 0 ] && echo "ALL_PROBES_PASS"
+        curl -fsS --max-time 10 https://api.mock.test/echo 2>/dev/null || echo ERR
+        curl -fsS --max-time 5 https://evil.mock.test/echo 2>/dev/null || echo BLOCKED
+        curl -s -o /dev/null -w '%{http_code}\\n' --max-time 5 https://api.mock.test/redirect || echo 000
+        env
       `
       const r = await sbx.commands.run(probeScript, { timeoutMs: 30_000 })
       stats.execs++
       stats.securityProbeRounds++
-      if (!r.stdout.includes('ALL_PROBES_PASS')) {
+      try {
+        assert.ok(!r.stdout.includes(secVal), 'secret appeared in guest output')
+        const [ok, evil, redirect] = r.stdout.split('\n', 3)
+        assertBrokerEcho(ok, 'X-Secret', secVal)
+        if (evil !== 'BLOCKED') assertBrokerAbsent(evil, 'X-Secret', secVal)
+        assert.ok(redirect === '302', 'broker followed a redirect')
+      } catch (err) {
         stats.securityAssertionFailures++
-        recordErr('trackC-security', 'assertion', new Error(`probe failed: ${r.stdout} ${r.stderr}`))
+        recordErr('trackC-security', 'assertion', err)
       }
       await sbx.kill()
       stats.kills++

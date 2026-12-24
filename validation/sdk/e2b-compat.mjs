@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { E2B, Secret, Template } from 'e2b'
+import { assertBrokerEcho } from './broker-echo.mjs'
 
 const apiUrl = process.env.CELLGLEN_API_URL
 const sandboxUrl = process.env.CELLGLEN_SANDBOX_URL || apiUrl
@@ -138,10 +139,8 @@ try {
       `curl -fsS --max-time 10 ${JSON.stringify(testHttpsEchoUrl)}`,
       { timeoutMs: 20_000 },
     )
-    assert.ok(
-      okRes.stdout.includes(`Bearer ${secretVal2}`),
-      `upstream did not receive injected secret header! got: ${okRes.stdout}`,
-    )
+    assert.ok(!okRes.stdout.includes(secretVal2), 'guest received the plaintext secret')
+    assertBrokerEcho(okRes.stdout, 'X-CellGlen-Injected', secretVal2)
 
     // Dynamically revoke egress via updateNetwork({}) -> blocked again!
     await resumed.updateNetwork({})

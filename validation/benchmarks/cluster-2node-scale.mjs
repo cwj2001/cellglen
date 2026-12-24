@@ -5,6 +5,7 @@ import https from 'node:https'
 import { execFileSync } from 'node:child_process'
 import { performance } from 'node:perf_hooks'
 import { E2B, Secret } from '../sdk/node_modules/e2b/dist/index.mjs'
+import { assertBrokerEcho } from '../sdk/broker-echo.mjs'
 
 const CTRL_HOST = process.env.CTRL_HOST || '127.0.0.1'
 const CTRL_LB = process.env.CELLGLEN_CTRL_LB || `https://${CTRL_HOST}:19440`
@@ -582,15 +583,11 @@ async function runDataPlaneAndOpsStage(doDataPlane, doOps) {
           const op0 = performance.now()
           try {
             const r = await s.commands.run(
-              `python3 -c "import urllib.request,ssl,os; req=urllib.request.Request('https://static.mock.test/echo', headers={'Authorization':'Bearer '+os.environ['MOCK_STATIC_KEY']}); body=urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=10).read().decode(); assert '${STATIC_SECRET}' in body; print('BROKER_OK')"`,
+              `python3 -c "import urllib.request,ssl,os; req=urllib.request.Request('https://static.mock.test/echo', headers={'Authorization':'Bearer '+os.environ['MOCK_STATIC_KEY']}); print(urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=10).read().decode())"`,
             )
-            if (r.exitCode === 0 && r.stdout.includes('BROKER_OK')) {
-              ok++
-              lat.push(performance.now() - op0)
-            } else {
-              fail++
-              if (failSamples.length < 3) failSamples.push(`${s.sandboxId}: ${r.stderr.slice(0, 120)}`)
-            }
+            assertBrokerEcho(r.stdout, 'Authorization', STATIC_SECRET)
+            ok++
+            lat.push(performance.now() - op0)
           } catch (e) {
             fail++
             if (failSamples.length < 3) failSamples.push(`${s.sandboxId}: ${e.message}`)
@@ -684,9 +681,10 @@ async function runDataPlaneAndOpsStage(doDataPlane, doOps) {
       await runPool(verifySubset, 8, async (s) => {
         try {
           const r = await s.commands.run(
-            `python3 -c "import urllib.request,ssl; body=urllib.request.urlopen('https://dyn.mock.test/echo', context=ssl.create_default_context(), timeout=5).read().decode(); assert '${secVal}' in body; print('DYN_OK')"`,
+            `python3 -c "import urllib.request,ssl; print(urllib.request.urlopen('https://dyn.mock.test/echo', context=ssl.create_default_context(), timeout=5).read().decode())"`,
           )
-          if (r.exitCode === 0 && r.stdout.includes('DYN_OK')) netVerifyOk++
+          assertBrokerEcho(r.stdout, 'X-Scale-Dyn', secVal, '')
+          netVerifyOk++
         } catch {}
       })
       try {
