@@ -59,7 +59,8 @@ The repository pins **E2B JavaScript and Python `2.55.0`**. Use Node.js **22+** 
 | Surface | Boundary |
 | --- | --- |
 | Code Interpreter / REPL SDKs | The `code-interpreter` **template preset** includes a persistent Python kernel (`cellglen-codeinterp-kernel`), `numpy`, `pandas`, `matplotlib` and `pillow`. Run it through ordinary guest commands. Installing the preset does not implement the separate E2B Code Interpreter SDK or its `runCode` / `run_code` session protocol. |
-| Native volumes, checkpoints, rewind, RL rollouts & raw TCP | CellGlen extensions documented in the [HTTP API](api.md): writable `virtio-blk` workspace volumes (`/v2/volumes`), same-ID in-place `rewind`, in-guest `FICLONE` `/workspace/checkpoints`, `fork-from-step`, `POST /v2/sandboxes/batch`, deterministic rollouts, create intents, S3 checkpoints, and authenticated `tcpPorts` raw TCP tunnels (`cellglen tcp forward`). HTTP `CONNECT` returns `403`. |
+| Native volumes, checkpoints, rewind, RL rollouts & raw TCP | CellGlen extensions documented in the [HTTP API](api.md): writable `virtio-blk` workspace volumes (`/v2/volumes`), same-ID in-place `rewind`, `fork-from-step`, `POST /v2/sandboxes/batch`, deterministic rollouts, create intents, S3 checkpoints, and authenticated `tcpPorts` raw TCP tunnels (`cellglen tcp forward`). HTTP `CONNECT` returns `403`. |
+| Guest `/workspace/checkpoints` | Default ext4 guests use `full_copy`, not `FICLONE`. With an otherwise unused `256 MiB` copy budget, at most `128 MiB` can be restored because staging needs a second copy. The `<10 ms` result applies only to `reflink` on capable mounts. |
 | Teams, billing, cloud IAM, webhooks, desktop and browser SDKs | Outside the supported surface. |
 
 <a id="observed-single-host-kvm-receipts"></a>
