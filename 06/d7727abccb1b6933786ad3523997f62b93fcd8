@@ -1,0 +1,16 @@
+.github/workflows/regression.yml
+  h_80542e13e8372a 21-23
+operations/README.md
+  h_80542e13e8372a 1646,1648-1657
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "06d7727abccb1b6933786ad3523997f62b93fcd8",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

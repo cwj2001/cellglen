@@ -1,0 +1,55 @@
+internal/worker/checkpoint_import_creator_linux.go
+  s_3eab746bfad563::t_11386a5d9751fa 11,148-149,168,189-201
+  s_3eab746bfad563::t_54e78f5668ecd3 203-232
+  s_3eab746bfad563::t_49959fcf6b48ff 1-10,12-147,150-167,169-188,202
+  s_0a9554fa6c93f7::t_465af455ab8096 233-315
+internal/worker/checkpoint_import_creator_test.go
+  s_3eab746bfad563::t_cbbe812a7dedff 1-39,43-44,46-47,49-150
+  s_3eab746bfad563::t_e4c9c050593cf3 40-42,45,48
+  s_0a9554fa6c93f7::t_e59449359b3eeb 151-271
+internal/worker/checkpoint_import_quiescence_linux.go
+  s_3eab746bfad563::t_0162d1fdceaeef 33-34,38-48,53-63,71,77,81-84,91,241,276,312,323
+  s_0a9554fa6c93f7::t_2ccdcef0190f9b 23-32,85,238-240,261,273-275,311,313-316,322,324-325
+internal/nodeagent/checkpoint_cleanup.go
+  s_3eab746bfad563::t_3a06f54db04b32 23,97-100
+  s_3eab746bfad563::t_e857ac5441004e 96,101,103-110,170-201
+  s_0a9554fa6c93f7::t_5e0a321d06add9 102,202,216-221,229-231,245-252
+cmd/node-agent/main.go
+  s_0a9554fa6c93f7::t_47e7bff68e5b87 34
+cmd/node-agent/reconcile_stopped_test.go
+  s_0a9554fa6c93f7::t_f2245c1b5756ac 288
+cmd/node-agent/recovery.go
+  s_0a9554fa6c93f7::t_91cb617fa4689b 10,29,42-43,72-76,115-118,129,143-146
+cmd/node-agent/recovery_test.go
+  s_0a9554fa6c93f7::t_33a5e6e4ef9715 86-104
+internal/nodeagent/agent.go
+  s_0a9554fa6c93f7::t_69368a14fe6f1e 35
+internal/nodeagent/checkpoint_cleanup_test.go
+  s_0a9554fa6c93f7::t_d8f204e38f85bf 266-298
+internal/nodeagent/reconcile_stopped.go
+  s_0a9554fa6c93f7::t_f0e90776a9e846 5,7,14-28,37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4c274f62104b56cbce4d3bb1c6347e81e25ab4d3",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_3eab746bfad563": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a158e3-c4f3-7201-a56b-7b80afbd5cb9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

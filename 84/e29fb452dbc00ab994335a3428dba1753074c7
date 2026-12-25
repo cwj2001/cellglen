@@ -1,0 +1,32 @@
+docs/examples/deployment.example.json
+  s_6a7d02e83d44bc::t_518c6bb34ee043 14
+  s_6a7d02e83d44bc::t_28cf8e78c0d9f2 53
+  s_6a7d02e83d44bc::t_22a6d07b3e1565 1-13,15-52,54-86
+deploy/README.md
+  s_6a7d02e83d44bc::t_ed1dc1c50578fe 14-18,20-21,200-213,216-219,230
+  s_6a7d02e83d44bc::t_0158bb23468202 1-13,19,22-26,29-60,67-161,164-199
+  s_6a7d02e83d44bc::t_fca0db74172b95 228
+  s_6a7d02e83d44bc::t_9718d747431280 162-163
+  s_6a7d02e83d44bc::t_f8e2ee866d252f 214-215
+  s_6a7d02e83d44bc::t_c204ecec46c0cb 27-28
+  s_6a7d02e83d44bc::t_bc92ced374e5fb 220-227,229,231-240
+  s_6a7d02e83d44bc::t_2d3e5944e1a0b7 61-66
+docs/operations/deployment.md
+  s_6a7d02e83d44bc::t_3baabced3be60c 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "84e29fb452dbc00ab994335a3428dba1753074c7",
+  "prompts": {},
+  "sessions": {
+    "s_6a7d02e83d44bc": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1ab3f-d1e3-77ab-80cc-3d2d63907d17",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

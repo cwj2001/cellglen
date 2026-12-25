@@ -1,0 +1,32 @@
+validation/sdk-python/test_guest_workload.py
+  s_52f217c9b03f86::t_7c1c468b502c4d 85-87
+  s_52f217c9b03f86::t_6155a001252590 70-79,84,88-105
+  s_52f217c9b03f86::t_19a204ea490c23 80-83
+validation/sdk-python/run.py
+  s_52f217c9b03f86::t_62a220098a47f8 228
+  s_52f217c9b03f86::t_5824ea77239269 125
+validation/sdk-python/bridge.mjs
+  s_52f217c9b03f86::t_bf21ef22760fa3 7
+validation/sdk-python/guest-state.mjs
+  s_52f217c9b03f86::t_4d00a168b4abff 5-16
+  s_52f217c9b03f86::t_c3f5533699f3f7 1-4,18-19
+  s_52f217c9b03f86::t_e5c5aabcc611ca 17
+validation/sdk-python/README.md
+  s_52f217c9b03f86::t_056137381088ba 177-181
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5883b6f84992ecef401a54a9fe63566e1fcc3ca5",
+  "prompts": {},
+  "sessions": {
+    "s_52f217c9b03f86": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17294-7ef3-75c2-bde2-3d24b44401cf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

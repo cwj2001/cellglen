@@ -1,0 +1,43 @@
+deploy/container/test_context.py
+  s_f9c8e11ffc849b::t_0bed38224aabe1 84-93,108-210
+  s_f9c8e11ffc849b::t_2ba3528eee8d05 1-83,94-102,211-214
+  s_f9c8e11ffc849b::t_d830070df49f2c 103-107
+deploy/container/Dockerfile
+  s_f9c8e11ffc849b::t_6c2706edaca3bd 1-22
+deploy/container/README.md
+  s_f9c8e11ffc849b::t_01639e6dd40316 1-19,21,25-106
+  s_f9c8e11ffc849b::t_7d651c1b1a3594 20,22-24
+  s_f9c8e11ffc849b::t_703c7d0dfb24e3 107-109
+  s_8da259c52dbed3::t_f97e17e3dca777 110-115
+deploy/container/context.py
+  s_f9c8e11ffc849b::t_e2d930a203e846 79-87
+  s_f9c8e11ffc849b::t_5c9c7b6d0b8d27 41
+  s_f9c8e11ffc849b::t_3b1a378b014cc2 1-8,10-20,25-38,59-67,69-76,88,90,92-95,103,116,170-177,187-188,204-207,209-218,220-225,227-230
+  s_f9c8e11ffc849b::t_514c9de22578cd 123,131,136-143,165-166
+  s_f9c8e11ffc849b::t_d5fbc423f82de5 40,43-45
+  s_f9c8e11ffc849b::t_6320fb4aa7b429 9,21-24,39,42,46-58,68,77-78,89,91,96-102,104-115,117-122,124-130,132-135,144-164,167-169,178-186,189-203,208,219,226
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "86b5607f12141744f17e4de21e30b19de24cd433",
+  "prompts": {},
+  "sessions": {
+    "s_8da259c52dbed3": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1aa98-ff58-72e1-aff4-86327f80041b",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_f9c8e11ffc849b": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1aab0-a064-72f8-8205-7402467c7da1",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

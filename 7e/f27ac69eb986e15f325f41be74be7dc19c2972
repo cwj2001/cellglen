@@ -1,0 +1,53 @@
+cmd/vmm-helper/main.go
+  s_4ef036dfd28cd6::t_779dad9a272d48 14,87-121,264,291,293-297,299
+  s_4ef036dfd28cd6::t_e4602321a22c99 67,77-78,200,265,292,298,313
+  s_fdb61a8c3594c9::t_0c17eac4e49dc6 86
+cmd/vmm-helper/main_test.go
+  s_4ef036dfd28cd6::t_5efd7e21b0d2db 8-9,157-206
+  s_fdb61a8c3594c9::t_8bab10b7b23e13 207
+operations/README.md
+  s_4ef036dfd28cd6::t_7b28ca5b4a9886 103-116
+internal/vmm/firecracker/live_test.go
+  s_fdb61a8c3594c9::t_7f01659780aa3d 266
+internal/vmm/firecracker/driver.go
+  s_fdb61a8c3594c9::t_2d4752c82cbb0e 144,148
+cmd/fc-template/main.go
+  s_fdb61a8c3594c9::t_05b29d95aa6af1 70
+  s_4ef036dfd28cd6::t_a4c6730a82b729 186
+patches/envd-storage-bootstrap.patch
+  s_4ef036dfd28cd6::t_48223f702d0260 3
+  s_4ef036dfd28cd6::t_5e2abb6eeca27d 450-453,504-531
+  s_4ef036dfd28cd6::t_5431e17a710c8d 443
+  s_fdb61a8c3594c9::t_9c2701b3eb11ff 532
+  s_4ef036dfd28cd6::t_1df446413d35fe 180-183,187,257
+validation/merge_gate.py
+  s_fdb61a8c3594c9::t_98fdf64c3bff51 36
+scripts/build-envd-rotation.sh
+  s_4ef036dfd28cd6::t_d08f684e1bcfbd 84
+  s_4ef036dfd28cd6::t_cad2e89a9bd07d 6
+  s_4ef036dfd28cd6::t_d2e49ed7fa754e 46-50,68-70,72-73
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7ef27ac69eb986e15f325f41be74be7dc19c2972",
+  "prompts": {},
+  "sessions": {
+    "s_4ef036dfd28cd6": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bf9d-5f98-71de-a5fb-cb3e5cf9bb5e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": null
+    }
+  }
+}

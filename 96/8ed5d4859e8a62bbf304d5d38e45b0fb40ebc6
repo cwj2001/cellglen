@@ -1,0 +1,33 @@
+internal/store/drain_config_test.go
+  s_7bb3cfe5776387::t_d8c7c66b7e683a 1-57
+internal/store/nodes.go
+  s_7bb3cfe5776387::t_f0dba6ac20fcd8 80-84,92,119,129-133,151-152
+SANDBOX_PLAN.md
+  s_0a9554fa6c93f7::t_3857dea015d945 2881-2918
+AGENTS.md
+  s_0a9554fa6c93f7::t_7d84a61b1908f8 10-19
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "968ed5d4859e8a62bbf304d5d38e45b0fb40ebc6",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_7bb3cfe5776387": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1575d-a6db-7212-b694-ab8c9cb1d6b4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

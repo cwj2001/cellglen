@@ -1,0 +1,57 @@
+scripts/build-msb-node-run-receipt.sh
+  s_5e383ee562a4e9::t_8b4d344890982c 1-27
+patches/msb-accepted-run-receipt.patch
+  s_5e383ee562a4e9::t_d8d66426864e74 1-225,239-253,255-256,258-286,288-307,309-388,390-391,393-419,421-624,626-633,635-708
+  s_5e383ee562a4e9::t_6f45b2cae6c2bb 226-238
+  s_5e383ee562a4e9::t_7ffb38353a70f2 254,257,287,308,389,392,420,625,634
+SANDBOX_PLAN.md
+  s_0a9554fa6c93f7::t_20716c075ba2d6 2639-2640
+  s_0a9554fa6c93f7::t_2ca9eeaf0b77a6 2636-2638
+  s_0a9554fa6c93f7::t_8a51a741a355f6 2600-2635
+BENCHMARK_REPORT.md
+  s_0a9554fa6c93f7::t_6f3582a019af45 650-659
+  s_0a9554fa6c93f7::t_2854c3fa80aa12 673
+  s_0a9554fa6c93f7::t_79dab4eb8dd446 633-634,636-640,642-649,660-669
+  s_0a9554fa6c93f7::t_619f912961774d 635,641
+  s_0a9554fa6c93f7::t_c3d72bea836af1 617-621,623
+  s_0a9554fa6c93f7::t_4904200b6954eb 622
+  s_0a9554fa6c93f7::t_1a1478ec22e1c7 614-616
+  s_0a9554fa6c93f7::t_5aceeeca6c82cc 624-626,630-632
+  s_0a9554fa6c93f7::t_33c5637255c2f4 670-672
+  s_0a9554fa6c93f7::t_3010627d837ddb 674-676
+  s_0a9554fa6c93f7::t_0683ac7a505286 592-613,627-629,677-678
+patches/worker-node-resource-admission.patch
+  s_2e76b4911fe60f::t_678ef99ff79b3d 1-3438
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "824fa0877d9d3ccfa75f4b5c5ea8fe9000961e87",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_2e76b4911fe60f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a151db-60d2-7012-bfa3-c27d8b991a00",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_5e383ee562a4e9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a151db-60ba-7185-a853-00beba51c48b",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

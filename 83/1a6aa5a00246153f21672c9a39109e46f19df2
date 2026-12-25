@@ -1,0 +1,19 @@
+operations/systemd/README.md
+  s_312d43f734ff42::t_4ada13cc23da4e 304-313
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "831a6aa5a00246153f21672c9a39109e46f19df2",
+  "prompts": {},
+  "sessions": {
+    "s_312d43f734ff42": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1980a-72c1-7188-b6ba-222e3effb27e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

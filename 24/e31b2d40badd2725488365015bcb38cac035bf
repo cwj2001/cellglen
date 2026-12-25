@@ -1,0 +1,52 @@
+docs/public/readme/templates.svg
+  s_deb394f1426d96::t_d2a81e0c660742 1
+docs/public/readme/sdk-badge.svg
+  s_deb394f1426d96::t_9065f8a49448a3 1-6
+docs/public/readme/isolation-badge-dark.svg
+  s_deb394f1426d96::t_bec37c5f341b76 1-6
+docs/public/readme/hero-dark.svg
+  s_deb394f1426d96::t_003dad73b6cf9b 1-28
+docs/public/readme/hero-light.svg
+  s_deb394f1426d96::t_6cc50c47b61826 1-28
+README.md
+  s_deb394f1426d96::t_385b8c58c8eb0a 2-3,6,11,14,25-26,30-73,79-99
+  s_deb394f1426d96::t_51b3c2ecab0796 7-10
+docs/public/readme/intents.svg
+  s_deb394f1426d96::t_b8ada9b9e7f515 1
+docs/public/readme/stage.svg
+  s_deb394f1426d96::t_2b623acc1e229e 1-6
+docs/public/readme/diagnostics.svg
+  s_deb394f1426d96::t_95e4ea44bc8ee8 1
+docs/public/readme/stage-dark.svg
+  s_deb394f1426d96::t_5346d94af81c73 1-6
+docs/public/readme/isolation-badge.svg
+  s_deb394f1426d96::t_660cad43fe4b28 1-6
+docs/public/readme/checkpoints.svg
+  s_deb394f1426d96::t_37e2c38f98ee8b 1
+docs/public/readme/checks.svg
+  s_deb394f1426d96::t_6bf9a0204a8821 1-6
+docs/public/readme/isolation.svg
+  s_deb394f1426d96::t_2c76f5d2a0bd69 1
+docs/public/readme/sdk-badge-dark.svg
+  s_deb394f1426d96::t_33f82c25a185ea 1-6
+docs/public/readme/checks-dark.svg
+  s_deb394f1426d96::t_e7eaec5f7dc11a 1-6
+docs/public/readme/sdk.svg
+  s_deb394f1426d96::t_bc2889dcc1c8a1 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "24e31b2d40badd2725488365015bcb38cac035bf",
+  "prompts": {},
+  "sessions": {
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

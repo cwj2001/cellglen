@@ -1,0 +1,19 @@
+scripts/test_resource_window.py
+  s_9b8faa00660180::t_fc40f63f9fdf1b 13,190-205
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8ef6add9aeaff97ba0e7b49f56b2e65c84d6e538",
+  "prompts": {},
+  "sessions": {
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

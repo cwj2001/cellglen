@@ -1,0 +1,21 @@
+scripts/test_scan_secrets.py
+  s_d6261d4d6441a5::t_e0bc416162ef1c 310-357
+.gitleaks.toml
+  s_d6261d4d6441a5::t_4d6b16117ae91f 50-60
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7609ef19a9d8ee1589bc43d9ddc48195db9ea671",
+  "prompts": {},
+  "sessions": {
+    "s_d6261d4d6441a5": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19a66-bf7b-736c-9864-879054ca37be",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

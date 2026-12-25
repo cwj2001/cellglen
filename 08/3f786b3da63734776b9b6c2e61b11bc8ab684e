@@ -1,0 +1,50 @@
+internal/envd/broker_ca.go
+  s_dbd716ca7e0012::t_663bc6a9323136 361-363
+  s_dbd716ca7e0012::t_0ab2019e4bf62f 61-63,70-81,232-235,241,280-286
+internal/envd/server.go
+  s_dbd716ca7e0012::t_fbad95cf37f50a 70,392,446-452,481
+internal/worker/bootstrap.go
+  s_dbd716ca7e0012::t_215db2a6f5e80a 52,57-59,177-185,191-207,225
+internal/nodeagent/egress_broker.go
+  s_dbd716ca7e0012::t_c08c0225656762 433-437,439,460,470,473,476,479,483,485-491,493-499,558,561
+internal/egressbroker/audit.go
+  s_dbd716ca7e0012::t_e14ba5860208a8 9-11
+internal/nodeagent/egress_broker_test.go
+  s_dbd716ca7e0012::t_0a485f3030aee9 522-523,538
+internal/worker/fc_egress_test.go
+  s_dbd716ca7e0012::t_167e97cc9a6ee6 258-266,298-301,303-305,307-313,315-319,323-394
+  s_dbd716ca7e0012::t_72e3d88b3cb2b7 302,306,314,321-322
+  s_dbd716ca7e0012::t_3ac40b27233d5a 320
+  s_dbd716ca7e0012::t_f0753a14dcae13 395
+internal/envd/broker_ca_test.go
+  s_dbd716ca7e0012::t_93f6e38ebd4cf3 23,35,37-40,54-57,68,78-79,90-91,93-96,145,153-161,163-164,201-210,233,235,238-240
+internal/egressbroker/transparent.go
+  s_dbd716ca7e0012::t_16158a6ec80886 369-370,372-377,381-383,397,401,403,405,408,412,641,645-646,657-665,683-696,698,703-704,707,710,716,722-723,726-727,729,738,744,746,752,755-756,761,764,766,772,776,780-782,784,787-792,797,803,810,817,821,828,852,868-872,877,881,884,897-920,929-930,935-936,940,948
+  s_dbd716ca7e0012::t_85610f50ca33a6 629-640,642-644
+internal/vmm/firecracker/domain_query.go
+  s_dbd716ca7e0012::t_d0cf0859c6a9a7 34
+internal/cli/ops_host_test.go
+  s_dbd716ca7e0012::t_a1c9f08a3c23be 1127-1148,1166-1167,1183-1220
+internal/cli/doctor.go
+  s_dbd716ca7e0012::t_b6e4925e9b70cc 880-881,920-921,1123,1137,1158,1180-1188,1210-1218,1224
+internal/egressbroker/transparent_test.go
+  s_dbd716ca7e0012::t_d40672d137fe7c 653-657
+  s_dbd716ca7e0012::t_95282d3b11b1a3 376-383,410-429,483,517,521,530,627-652,658,776-800,802-803,822
+  s_dbd716ca7e0012::t_43442ec6f361e1 659
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "083f786b3da63734776b9b6c2e61b11bc8ab684e",
+  "prompts": {},
+  "sessions": {
+    "s_dbd716ca7e0012": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "5c1fed81-e51c-4681-b3bb-4cf186073fdf",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

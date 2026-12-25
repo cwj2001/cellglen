@@ -1,0 +1,24 @@
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_f686b1affd3d5a 4994-4999
+  s_1e1327e6e5fb99::t_9af3eed8f8ed15 4991-4993
+  s_1e1327e6e5fb99::t_b29efd371e85cf 5000-5002
+  s_1e1327e6e5fb99::t_628ed3f716e7ec 4956-4990,5003-5012
+operations/README.md
+  s_1e1327e6e5fb99::t_0332fc0a163093 624,696,700,702,787-791,827-832,863-865
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d4ad43fb1fd9fba058107ca6f06ffd3e8ae23a7c",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

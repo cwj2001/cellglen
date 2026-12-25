@@ -1,0 +1,30 @@
+internal/server/server.go
+  s_457cd36d83e241::t_a59f571bd8ca62 16,204-205,239,246,254-255,309-310,334-335,377
+  s_457cd36d83e241::t_971ea4fd7d6093 88-90
+internal/server/egress_test.go
+  s_457cd36d83e241::t_dd7063d186a1d3 1-41
+internal/server/egress.go
+  s_457cd36d83e241::t_4540a63824a335 1-29
+  s_457cd36d83e241::t_04e93be12a3711 30-32
+  s_457cd36d83e241::t_58ba45e5b975d3 33-34
+internal/server/create_intent_test.go
+  s_457cd36d83e241::t_1d4ff83ce19b7d 126-127
+internal/server/create_intent.go
+  s_457cd36d83e241::t_60a04a9f0957b7 115,123-126
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "babe2c5cab79e09a164d67c9c0bef83fc4dcb677",
+  "prompts": {},
+  "sessions": {
+    "s_457cd36d83e241": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-5492-7229-8234-be841fb0636d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

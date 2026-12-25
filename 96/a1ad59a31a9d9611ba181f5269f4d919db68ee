@@ -1,0 +1,24 @@
+scripts/test_resource_window.py
+  s_9b8faa00660180::t_01bb2e6eb1f0b9 289-305
+  s_9b8faa00660180::t_99f813dcb0c6fe 223-231
+  s_9b8faa00660180::t_406e2eb8b93194 38-39,208
+scripts/resource_window.py
+  s_9b8faa00660180::t_2eaf5de632f625 660-663
+  s_9b8faa00660180::t_490bc949528aed 620
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "96a1ad59a31a9d9611ba181f5269f4d919db68ee",
+  "prompts": {},
+  "sessions": {
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

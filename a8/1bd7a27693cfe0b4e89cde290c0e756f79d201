@@ -1,0 +1,251 @@
+internal/worker/staging_native_epoch_client_linux.go
+  s_db3ed4c52bc238::t_7012433d21628a 1-204
+  s_d6261d4d6441a5::t_a8b039742137cc 205-338
+internal/worker/staging_native_epoch_control.go
+  s_db3ed4c52bc238::t_415f3554b9de7f 29,87,91,132-139,163,166,169,172,222,461,522-523,571-596,599
+  s_db3ed4c52bc238::t_1de327d15b9173 146-149,306-307,428-431,509-510,516,519-520,524-527,544-546,549-550,557-570,598
+  s_db3ed4c52bc238::t_a030ce473765fc 464-469
+  s_db3ed4c52bc238::t_4f5b0e79236e1a 151,161,511-515,517-518,521,528-543
+  s_db3ed4c52bc238::t_8f1ce70259dfab 150,152-160,168,171,215,221,224,246-249
+  s_db3ed4c52bc238::t_e46fc56ca078b2 243,369-398,415
+  s_db3ed4c52bc238::t_d689314b9966b7 5-6,9,329-333
+  s_db3ed4c52bc238::t_98865820d37613 1-4,7-8,10-11,13-27,36-49,52-54,56-67,69-70,76,84-85,93-131,140-145,174-212,216,225-242,244-245,250-251,254-257,259-263,274-285,287-295,297-299,302-305,308-312,314-328,334-368,399-414,416-425,433,436,438-450,452-455,458,463,470-508,597
+  s_db3ed4c52bc238::t_fa6e09fb247161 12
+  s_db3ed4c52bc238::t_df6cd20f178c83 28
+  s_db3ed4c52bc238::t_ebdf845abe881c 30-35
+  s_db3ed4c52bc238::t_48d89ea80a84d5 50-51
+  s_db3ed4c52bc238::t_63ec1b425a2de1 55
+  s_db3ed4c52bc238::t_7092183c61c7b5 68
+  s_db3ed4c52bc238::t_9450d156712d09 71-75
+  s_db3ed4c52bc238::t_059ffa60cfe428 77-79,81-83
+  s_db3ed4c52bc238::t_86486afaab572f 86
+  s_db3ed4c52bc238::t_70de120c9e3764 88-90
+  s_db3ed4c52bc238::t_b8ca8d0aca19d1 92
+  s_db3ed4c52bc238::t_24dc89c4c5f0ad 162
+  s_db3ed4c52bc238::t_ff881f32c9cc47 164-165
+  s_db3ed4c52bc238::t_1bf413438b79d2 167
+  s_db3ed4c52bc238::t_e4c3a101cfe11e 170
+  s_db3ed4c52bc238::t_6f8dbc14223149 173
+  s_db3ed4c52bc238::t_ec5fb0db7ecb27 213-214
+  s_db3ed4c52bc238::t_84d06522e8aa2f 217-220
+  s_db3ed4c52bc238::t_89eaca1d41ca2d 223
+  s_db3ed4c52bc238::t_957b36c767f1e1 252-253
+  s_db3ed4c52bc238::t_1105be0a46f004 258
+  s_db3ed4c52bc238::t_5ef78cff8dacd6 264-266,271-273
+  s_db3ed4c52bc238::t_7429e6e24a0354 286
+  s_db3ed4c52bc238::t_187f9d41af74a9 296
+  s_db3ed4c52bc238::t_2806539054e2bd 300-301
+  s_db3ed4c52bc238::t_8dc73587873581 313
+  s_db3ed4c52bc238::t_7af136b07ff88b 426-427
+  s_db3ed4c52bc238::t_2f1a583b5c4c00 432
+  s_db3ed4c52bc238::t_d6cdb1f1dcca95 434-435
+  s_db3ed4c52bc238::t_cb71f1f7e2378f 437
+  s_db3ed4c52bc238::t_12e26e36ede285 451
+  s_db3ed4c52bc238::t_a6c46a3e4daa72 456-457
+  s_db3ed4c52bc238::t_7879e7e76066e1 459-460
+  s_db3ed4c52bc238::t_3ac40e33d2687f 462
+  s_db3ed4c52bc238::t_91a872e3c58762 547-548
+  s_db3ed4c52bc238::t_05d424cd301f3c 551-556
+  s_db3ed4c52bc238::t_95547d7416a15b 600-602
+  s_312d43f734ff42::t_6d2716fa77ed94 80,267-270,603-667
+internal/worker/staging_native_epoch_enrollment.go
+  s_db3ed4c52bc238::t_d4c7232d2a1371 248-250
+  s_db3ed4c52bc238::t_ae073200eaaca3 1-65,71-163,165-172,174-193,201-226,244-247,251-265,267-272,278-303,305-315
+  s_db3ed4c52bc238::t_0e9d247cb53a10 69-70,196-199,304
+  s_db3ed4c52bc238::t_93538f00679fab 227-243,273-277
+  s_d6261d4d6441a5::t_c6f70fc38a7f42 66-68,164,173,194-195,200,266,316-499
+internal/nodeagent/paired_native_epoch.go
+  s_db3ed4c52bc238::t_d1ea928f13bb52 63,121,141,177-179,182,215-228,231
+  s_db3ed4c52bc238::t_6cc570308eb324 1-5,7-27,29-55,60,64-70,74-80,82-97,102-116,118-120,122-140,142-175,186-188,194-197,202-207
+  s_d6261d4d6441a5::t_48fa47f9d7459a 6,28,56-59,61-62,71-73,81,98-101,117,176,180-181,183-185,189-193,198-201,208-214,229-230,232-359
+internal/worker/staging_native_epoch_lease_linux.go
+  s_db3ed4c52bc238::t_e15f68a81b1c5d 1-24
+  s_d6261d4d6441a5::t_12dab3f11364fa 25-37
+internal/worker/staging_native_epoch_lease_linux_test.go
+  s_db3ed4c52bc238::t_863eb3d6793255 1-46
+  s_d6261d4d6441a5::t_8a8002c5f638c4 47-83
+internal/worker/staging_native_epoch_operator_test.go
+  s_db3ed4c52bc238::t_aabb39818fe955 1-75
+  s_d6261d4d6441a5::t_5d71d6269d7667 76-115
+internal/worker/staging_native_epoch_native_history.go
+  s_db3ed4c52bc238::t_1149aadcff892b 88
+  s_db3ed4c52bc238::t_e08eadb84efa0c 1-87,89-142
+  s_d6261d4d6441a5::t_7994b4b8958248 143-251
+operations/native-physical-fixture-plan.md
+  s_db3ed4c52bc238::t_775a588873198f 45
+  s_db3ed4c52bc238::t_00b1dbac3f4841 88-90
+  s_db3ed4c52bc238::t_0f1acd93ec235a 87
+  s_db3ed4c52bc238::t_96a104704a6277 53,75,79-86,91-96,119,143,156,175,179
+internal/worker/staging_native_readonly_test.go
+  s_db3ed4c52bc238::t_05da35d793e415 12,189-229
+  s_c0fe2331fd1837::t_7d790a456b62aa 230-263
+internal/nodeagent/paired_native_history.go
+  s_db3ed4c52bc238::t_5f5a545b49fe13 1-85,87
+  s_d6261d4d6441a5::t_2f52d57b127417 86,88-165
+internal/worker/staging_native_epoch_prepare.go
+  s_db3ed4c52bc238::t_4f40d021a14704 5,136
+  s_db3ed4c52bc238::t_90c42b5d9cde88 232-234,238,243
+  s_db3ed4c52bc238::t_45f3b24ce35c4b 1-4,6-135,137-155,157-231,235-237,239-242,244-249,251
+  s_d6261d4d6441a5::t_3e631b997a52d6 156,250,252-414
+internal/worker/staging_native_epoch_review_test.go
+  s_db3ed4c52bc238::t_fa166dfed2ebc8 241-245,257,392-398
+  s_db3ed4c52bc238::t_25334e4682e688 1-240,246-256,258-291,296-348,357-391,399-415
+  s_db3ed4c52bc238::t_de4f698d588264 349-356
+  s_db3ed4c52bc238::t_73374291c1526f 416-432
+  s_db3ed4c52bc238::t_5e13334f86f6cd 433-453
+  s_db3ed4c52bc238::t_b61067911922ff 292-295
+  s_db3ed4c52bc238::t_3410562caf9797 454-456
+  s_312d43f734ff42::t_cc65ebc4446938 457-466
+internal/worker/staging_native_epoch_capacity.go
+  s_db3ed4c52bc238::t_8bb4528860fcf5 11-17,19-25,30-31,33
+  s_db3ed4c52bc238::t_1cbacdc4320552 1-3,5-10,18,26-29,32,34-51,56,58-60
+  s_db3ed4c52bc238::t_3f67c7f9caa80b 4,52-55,57,61
+  s_d6261d4d6441a5::t_1bc1b2a5b90364 62-96
+internal/worker/staging_native_epoch_config.go
+  s_db3ed4c52bc238::t_9eb38d06aca2a3 1-40
+  s_d6261d4d6441a5::t_ec5b7507a67c3b 41-54
+internal/worker/staging_native_epoch_restart.go
+  s_db3ed4c52bc238::t_3cf0a7a95d0151 1-39,44,49-138,140-182,212
+  s_db3ed4c52bc238::t_a1066817bb6eed 40-43,45-48,139,202,213
+  s_db3ed4c52bc238::t_2b99ad1820d5a6 183-201,203-208,211
+  s_d6261d4d6441a5::t_c461aeb62e7fc2 209-210,214-388
+internal/nodeagent/checkpoint_sqlite.go
+  s_db3ed4c52bc238::t_d3611eb2c4cf0b 95-100
+internal/worker/staging_native_epoch_query.go
+  s_db3ed4c52bc238::t_21ea178fc46c23 1-69,86,88
+  s_db3ed4c52bc238::t_7a79a776b4b3af 70-83,96
+  s_d6261d4d6441a5::t_762970f61205d5 84-85,87,89-95,97-146
+internal/worker/staging_native_epoch_history.go
+  s_db3ed4c52bc238::t_df58c75be14e3c 1-64,66-81,83-89,96-149,158-159
+  s_db3ed4c52bc238::t_9c02a96813bff4 65,82,90-95,150-157,160
+  s_d6261d4d6441a5::t_85117350cc4acc 161-286
+internal/worker/staging_native_epoch_decision.go
+  s_db3ed4c52bc238::t_4dd48269dafe06 1-90
+  s_d6261d4d6441a5::t_3959937733b209 91-142
+internal/worker/staging_native_epoch_wire_budget.go
+  s_db3ed4c52bc238::t_fc054ac94b7be1 1-47
+  s_d6261d4d6441a5::t_860afe1ef4b050 48-79
+internal/worker/staging_provision.go
+  s_db3ed4c52bc238::t_b5395f84bca515 124,239-240,261-268,318-325,352,358-360,367-376
+  s_db3ed4c52bc238::t_6d88ecfbe2c318 121-123
+  s_db3ed4c52bc238::t_dd167165f37526 377-379
+  s_312d43f734ff42::t_550beac17f208d 115-120,380-384
+internal/worker/staging_native_borrow_linux.go
+  s_db3ed4c52bc238::t_388660d1416e72 94-100,103-104,107-114,117-149,212-213,334,447,449,460
+  s_db3ed4c52bc238::t_8f60ccadbcbde9 209-211
+  s_db3ed4c52bc238::t_0e3b87fed982d2 332-333
+  s_db3ed4c52bc238::t_382dc0f5de474e 444-446
+  s_db3ed4c52bc238::t_684d8140826e0b 448
+  s_db3ed4c52bc238::t_0df375b3f0e157 457-459
+  s_db3ed4c52bc238::t_8681116947c55a 217,309,328,343,443,455-456,577,625,661,670,1009
+internal/worker/staging_native_epoch_types.go
+  s_db3ed4c52bc238::t_16d51bfeb30ff8 1-5,7-11,13-236,238,240-241,248-249,261-266,268-344,420
+  s_db3ed4c52bc238::t_4cb775cb8abe83 6,242-247
+  s_db3ed4c52bc238::t_6ba93d765fc791 350,355-403,416,421-422
+  s_db3ed4c52bc238::t_2abf908a00738c 12,267
+  s_d6261d4d6441a5::t_76216a9388d114 237,239,250-260,345-349,351-354,404-415,417-419,423-555
+internal/worker/native_operation.go
+  s_db3ed4c52bc238::t_351dee572f8a18 219,257-267
+  s_d6261d4d6441a5::t_865343d0f0d246 110,116-119,217-218,220,268,272
+internal/worker/staging_native_epoch_artifact.go
+  s_db3ed4c52bc238::t_d1d916e15cf9ad 149-199,201
+  s_db3ed4c52bc238::t_56773edc8b5529 1-108,113-148
+  s_db3ed4c52bc238::t_bf13426733c911 109-112
+  s_d6261d4d6441a5::t_98604a972e5001 200,202-393
+internal/worker/staging_native_epoch_test.go
+  s_db3ed4c52bc238::t_8bd5019fb79ef3 151-218
+  s_db3ed4c52bc238::t_5f5865268021fd 1-21,23-150
+  s_0a9554fa6c93f7::t_c00e5294206f1c 22
+internal/nodeagent/checkpoint_scope.go
+  s_d6261d4d6441a5::t_330979a9d5a9e9 51-56,695-697
+internal/worker/native_settlement.go
+  s_d6261d4d6441a5::t_7677500c8e1b22 236-237,249-253,289
+internal/worker/staging_authority.go
+  s_d6261d4d6441a5::t_5c8e2317b6c15e 28,215-218
+internal/worker/staging_control.go
+  s_d6261d4d6441a5::t_0e3d5b90e6c1b3 35-47,55-57,282-284
+internal/worker/staging_control_decision.go
+  s_d6261d4d6441a5::t_c551318101695a 13-22,28-31,58-59
+internal/worker/staging_control_plan.go
+  s_d6261d4d6441a5::t_b6b61a72ccf110 17-19,147-149
+internal/worker/staging_control_types.go
+  s_d6261d4d6441a5::t_67ba245e6f6c9e 7-12,41,79
+internal/worker/staging_native.go
+  s_d6261d4d6441a5::t_df4255e9d9b777 88-94,184-189,287,356,536,549-555,586,686-688
+internal/worker/staging_native_readonly_linux.go
+  s_d6261d4d6441a5::t_c212cd65343f15 70,73-75,191,227
+internal/worker/staging_native_restart.go
+  s_d6261d4d6441a5::t_a545c0594eb8df 76-78,89-91,111,113-117,128,158,188,246-255
+internal/worker/staging_native_types.go
+  s_d6261d4d6441a5::t_6955d2214fde19 251-256,269
+internal/worker/controller_metadata.go
+  s_db3ed4c52bc238::t_3d98ec1f4f7f47 291,329
+internal/worker/controller_metadata_recovery.go
+  s_db3ed4c52bc238::t_3ade6fb86d386e 264
+internal/worker/controller_metadata_sql.go
+  s_db3ed4c52bc238::t_b2e604412121d5 270
+internal/worker/native_metrics_recovery_linux.go
+  s_db3ed4c52bc238::t_6644402d4ecf7b 217
+internal/worker/native_worker.go
+  s_db3ed4c52bc238::t_c9a729c8a150bd 119,147,153-155,171
+internal/worker/resources.go
+  s_db3ed4c52bc238::t_cc4a0006db1ffd 437-440
+internal/worker/staging_native_export_linux.go
+  s_6986548d6fb23d::t_c6ad71f6bfdf30 30
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a81bd7a27693cfe0b4e89cde290c0e756f79d201",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_312d43f734ff42": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1980a-72c1-7188-b6ba-222e3effb27e",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_6986548d6fb23d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19bf1-7b07-7127-8b01-03b92cb432e5",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_c0fe2331fd1837": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19f77-b10c-74e1-93e0-7b8c8c82cacf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_d6261d4d6441a5": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19a66-bf7b-736c-9864-879054ca37be",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_db3ed4c52bc238": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c90-8366-723b-b4e9-fe07f7f5b432",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

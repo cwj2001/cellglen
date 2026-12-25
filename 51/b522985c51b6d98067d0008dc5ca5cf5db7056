@@ -1,0 +1,40 @@
+scripts/build-msb-published-ports.sh
+  s_5fe74bc5ce15db::t_11b1a61808b265 1-10,12
+  s_5fe74bc5ce15db::t_a3da2520bf26e5 11
+patches/msb-published-ports-readiness.patch
+  s_5fe74bc5ce15db::t_08118ac193e2fa 1-373,383-391,408-622
+  s_5fe74bc5ce15db::t_34fdd7c26e7ce6 374-382,392-407
+SANDBOX_PLAN.md
+  s_0a9554fa6c93f7::t_f2818e1112bc42 2309-2350
+  s_0a9554fa6c93f7::t_80deffd6e14446 2351-2352
+cmd/qualification-fixture/main.go
+  s_5fe74bc5ce15db::t_bb195033d8e121 279
+internal/worker/native.go
+  s_5fe74bc5ce15db::t_c711647d75a572 35-39
+scripts/prepare-sdk-s3-template.py
+  s_5fe74bc5ce15db::t_a07acf1460097e 5,31,215-217,230-241,438,452-453,455,457,459
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "51b522985c51b6d98067d0008dc5ca5cf5db7056",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    },
+    "s_5fe74bc5ce15db": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14a18-24b8-74be-b464-7176959d8d88",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}

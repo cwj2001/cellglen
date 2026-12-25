@@ -1,0 +1,21 @@
+README.md
+  s_87977de2ff55fb::t_d474ce6257f2c7 2-3,14-21,23,27,30,32,34,36-39,41-45,47-50,52,54,56-92,94-99,101,103-184,188-196,198,205,207,209,211-214,218,220
+ROADMAP.md
+  s_87977de2ff55fb::t_1dcd5dcf6a46cf 3-7,9,11-16,18-20,22,24,26,28-33,35-48,52-58,61-88,90,92,94-96,98,100,102,104-110
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "008e63ca24d4260e49fa03a25e3d6d4ef0010fe0",
+  "prompts": {},
+  "sessions": {
+    "s_87977de2ff55fb": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7b73a46c-0226-4b95-94f3-4ee3c2e0e6e8",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": null
+    }
+  }
+}

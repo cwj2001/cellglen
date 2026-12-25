@@ -1,0 +1,19 @@
+internal/nodeagent/suspension_native_remote_lifetime_test.go
+  s_cc3ba2fd86f657::t_0b5b65e668e3d3 590-599
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a6e4b63bec2fc581643e343ab05124bdc049b76a",
+  "prompts": {},
+  "sessions": {
+    "s_cc3ba2fd86f657": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18fae-d16e-7639-ad45-bbf1b5a65c37",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

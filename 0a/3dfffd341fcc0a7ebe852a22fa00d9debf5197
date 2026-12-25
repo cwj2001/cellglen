@@ -1,0 +1,23 @@
+validation/sdk-python/README.md
+  s_7496a0af620dcb::t_f609cc48cda90c 551-567
+validation/sdk-python/test_network_selectors.py
+  s_7496a0af620dcb::t_a074ea5c499251 1
+validation/sdk-python/network_selectors_integration.py
+  s_7496a0af620dcb::t_01984fadb0138c 1-151
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0a3dfffd341fcc0a7ebe852a22fa00d9debf5197",
+  "prompts": {},
+  "sessions": {
+    "s_7496a0af620dcb": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c85a-4a90-73a0-ab3b-2503f3c8ee9e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

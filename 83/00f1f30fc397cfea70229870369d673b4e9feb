@@ -1,0 +1,21 @@
+.agents/skills/autonomous-advance/SKILL.md
+  s_b401da84d70a82::t_b6e1be66133902 19-23
+AGENTS.md
+  s_b401da84d70a82::t_4a7fa9d1f65b6b 53-68,113-126
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8300f1f30fc397cfea70229870369d673b4e9feb",
+  "prompts": {},
+  "sessions": {
+    "s_b401da84d70a82": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a24-2a33-7639-aaf8-ec56697d3f2f",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
