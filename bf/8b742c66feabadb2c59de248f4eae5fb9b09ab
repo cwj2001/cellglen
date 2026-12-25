@@ -1,0 +1,31 @@
+SANDBOX_PLAN.md
+  s_0a9554fa6c93f7::t_137d09ae71c0f8 1122-1164
+internal/worker/lifecycle.go
+  s_722e0af72606e5::t_75aa0e94c29a0b 195,197-201
+internal/worker/storage.go
+  s_722e0af72606e5::t_5b9c27bbced1b0 231-237
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bf8b742c66feabadb2c59de248f4eae5fb9b09ab",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    },
+    "s_722e0af72606e5": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13b18-5de6-7354-a0e1-ff78370933ce",
+        "model": "unknown"
+      },
+      "human_author": "unknown"
+    }
+  }
+}

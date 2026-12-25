@@ -1,0 +1,29 @@
+operations/README.md
+  s_732e17047ccc19::t_1177bc2e4cb66e 93-96
+internal/worker/staging_qualification_paired_test.go
+  s_1693a6ab7de11f::t_0fe9cf6a1835f6 36,38-40
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7375ceedd82bc4e657ed0847062fcc00fe90d35e",
+  "prompts": {},
+  "sessions": {
+    "s_1693a6ab7de11f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16176-72cf-7317-bcf8-7366fb6a432f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

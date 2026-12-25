@@ -1,0 +1,21 @@
+validation/http-publication/README.md
+  s_0a7843049dba86::t_f89109ad719832 174-185
+internal/server/node_observer_test.go
+  s_0a7843049dba86::t_f8b616c7b1c201 12,645-683,726-727,735,737,758-759,766-780,786-791,795-831,840,851-861,874-876,914-916,923-962
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "62f97edfc33c53a0cf4baa34249793a1d4ff201d",
+  "prompts": {},
+  "sessions": {
+    "s_0a7843049dba86": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1a5d7-ebe5-710d-9d04-e1c4ba36a7df",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

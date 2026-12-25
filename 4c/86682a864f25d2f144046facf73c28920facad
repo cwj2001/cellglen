@@ -1,0 +1,23 @@
+README.md
+  s_e734453cfc2144::t_db0ef6b59b7ec4 72,89,92-96
+docs/operations/upgrades.md
+  s_e734453cfc2144::t_ccce57a2554001 38,70
+docs/getting-started/installation.md
+  s_e734453cfc2144::t_f6948b4fd75093 31-33,40,43-46,49,94,97,173-174
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4c86682a864f25d2f144046facf73c28920facad",
+  "prompts": {},
+  "sessions": {
+    "s_e734453cfc2144": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "e610011c-cc24-4207-a742-f89729160f44",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

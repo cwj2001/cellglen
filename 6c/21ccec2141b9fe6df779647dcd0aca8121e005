@@ -1,0 +1,24 @@
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_ce33aea17b196f 4412-4457
+internal/worker/resources_linux.go
+  s_1e1327e6e5fb99::t_f874bad9819e84 4,59-70,99-148,375-376
+internal/worker/resources_linux_test.go
+  s_1e1327e6e5fb99::t_6e73fa26684ef7 99-104,114-177
+  s_1e1327e6e5fb99::t_48a61d682635bc 178
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6c21ccec2141b9fe6df779647dcd0aca8121e005",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

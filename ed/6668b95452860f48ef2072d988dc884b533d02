@@ -1,0 +1,37 @@
+internal/worker/resource_capacity.go
+  s_fddc5d5a8e2517::t_a54cbe7910d5ef 1-75
+operations/placement-contract.md
+  s_42e6fedded1019::t_f4512b0ac9db52 28-31
+operations/diagnostics.md
+  s_42e6fedded1019::t_6cd13c45ddbc73 160-161
+internal/worker/resource_diagnostics_test.go
+  s_fddc5d5a8e2517::t_a5850185eb7ed3 78-91,129-134,140-146,148,151-156,159-176,178-179,190,211-215,221-229
+internal/worker/resource_capacity_test.go
+  s_42e6fedded1019::t_58d46e3b607086 1-31,38
+  s_42e6fedded1019::t_f436c2f2eca710 32-37
+  s_42e6fedded1019::t_ae9081757ce909 39-41
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ed6668b95452860f48ef2072d988dc884b533d02",
+  "prompts": {},
+  "sessions": {
+    "s_42e6fedded1019": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1859b-9b29-72c3-8aab-15593c65d209",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_fddc5d5a8e2517": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a197ff-a170-77ba-8cf1-be81c4c04784",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

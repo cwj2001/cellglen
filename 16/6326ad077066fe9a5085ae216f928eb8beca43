@@ -1,0 +1,670 @@
+internal/envd/server_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 31
+internal/core/model.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 5
+  s_75c18a16dcba7c::t_3b173b236c25cc 153
+internal/server/configuration.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 9-12
+internal/server/controller_http_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 31-34
+internal/nodeagent/diagnostics.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16-17
+internal/server/execution.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 11-13
+internal/nodeagent/remote_envd_observation_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12
+internal/deploymentcheck/profile_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10-15
+  s_75c18a16dcba7c::t_61e37f7d3dd4bf 1-9,16-251
+cmd/vmm-helper/policy_boot.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6-7
+cmd/vmm-helper/domain_lease.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 13-14
+cmd/vmm-helper/domain_query.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12-14
+internal/nodeagent/remote_terminal_capture_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-16
+internal/nodeagent/envd_observation_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 14
+internal/deploymentcheck/effects_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16-17
+  s_75c18a16dcba7c::t_7dffac91485fc4 1-15,18-173
+internal/buildinfo/buildinfo.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 160
+internal/nodeagent/config_fields.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 5-7
+internal/worker/bootstrap_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 18
+internal/worker/fc_startup_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-18
+internal/nodeagent/egress_policy_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6-8
+internal/server/node_policy_revision_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 13-14
+internal/worker/config_fields.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8
+validation/test_merge_gate.py
+  s_75c18a16dcba7c::t_05bb6e88b71b00 67-86,140-143,156-159
+internal/nodeagent/methods.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 5
+internal/nodeagent/templates.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8-9
+cmd/vmm-helper/observer_fixture_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12-13
+internal/server/multi_template_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 18-22
+internal/nodeagent/suspension_envd_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12
+internal/vmm/firecracker/network_policy_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16-17
+internal/vmm/firecracker/domain_query.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15
+internal/vmm/firecracker/network_client.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15
+cmd/fc-template/main.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 22-23
+internal/nodeagent/suspension_backing_ownership.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10-11
+internal/worker/fc_driver.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10
+internal/cli/cluster_ops.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 21-23
+internal/nodeagent/placement.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12-13
+internal/server/templates.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8
+internal/worker/envd_version_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 17
+internal/egressdns/nft.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12
+internal/nodeagent/remote_suspension_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 25-27
+internal/server/lifetime.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 7-8
+internal/nodeagent/egress_integrity.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6-7
+internal/nodeagent/catalog.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8-9
+internal/server/diagnostics.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-16
+internal/deploymentcheck/strict_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10
+  s_75c18a16dcba7c::t_a63b32b585cc4c 1-9,11-132
+internal/store/nodes.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12
+internal/buildinfo/buildinfo_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12,18,20,132,164
+internal/cli/template.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 17-18
+internal/vmm/firecracker/audit_counters.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 13
+internal/nodeagent/checkpoint_cleanup_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 13-14
+internal/worker/storage.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 21
+internal/cli/cluster_ops_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-18
+internal/worker/disk_quota_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 19-21
+  s_75c18a16dcba7c::t_83ecd7438232c4 172-190,205-206,756-757
+internal/worker/fc_suspension.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 13
+internal/nodeagent/completion_lifetime.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 7
+validation/sdk/tracked-undici.mjs
+  s_75c18a16dcba7c::t_67aef223aaf380 2
+internal/cli/cluster_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 20-24
+internal/nodeagent/data_stream.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 11-12
+internal/server/http_publication_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 11
+internal/nodeagent/multi_template_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-17
+internal/server/suspension.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6-7
+internal/nodeagent/checkpoint_capture.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 7-10
+internal/deploymentcheck/checker.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 14-20
+internal/server/outstanding_selection_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16-17
+internal/cli/template_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-16
+internal/egressaudit/collector_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 9-10
+internal/worker/guest_network_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 19-21
+internal/nodeagent/data_stream_lifetime_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 18-19
+internal/server/node_observer_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 14-15
+internal/server/egress_audit.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12
+  s_75c18a16dcba7c::t_3b0dd01b6c7e14 5
+internal/nodeagent/diagnostics_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 18-20
+internal/store/policy_snapshot.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 9
+internal/worker/application.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16-17
+validation/sdk-python/run.py
+  s_75c18a16dcba7c::t_c538bd9403d084 143
+cmd/vmm-helper-admin/main.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 11-12
+internal/nodeagent/checkpoint_witness.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 7
+cmd/cellglen-envd/main.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 25
+internal/server/execution_capacity_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 18-21
+internal/nodeagent/diagnostic_validation_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 13
+internal/worker/disk_quota.go
+  s_75c18a16dcba7c::t_6d867e61b3166f 38-39
+  s_75c18a16dcba7c::t_c5c38bd99fa737 14
+internal/worker/fc_multi_template_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-18
+internal/server/egress.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 5
+internal/deploymentcheck/main_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10
+  s_75c18a16dcba7c::t_0d07aba986d590 1-9,11-98
+internal/worker/port_readiness.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10
+cmd/node-agent/main_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 11-12
+internal/cli/egress.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8
+internal/egressdns/transport.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 14
+internal/nodeagent/relay_request_body_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16-17
+internal/server/local_sqlite_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10-11
+internal/nodeagent/management_ingestion_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 19-20
+internal/worker/fc_envd.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16
+internal/worker/fc_checkpoint_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16-17
+NOTICE
+  s_75c18a16dcba7c::t_e34d734a038060 4-6,8-10
+internal/cli/init_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 19-24
+internal/nodeagent/egress_custody.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8-9
+internal/store/node_policy_cas_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10
+internal/nodeagent/placement_observation_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 17
+internal/nodeagent/egress_audit_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12
+internal/worker/fc_engine.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 23-27
+internal/cli/lifecycle.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 20
+internal/server/create_intent.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16-17
+internal/checkpointstore/expected_receipt_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 19
+internal/egressaudit/collector.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10
+internal/server/create_intent_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 19-22
+internal/server/routing_hardening_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 14-15
+validation/sdk-python/README.md
+  s_75c18a16dcba7c::t_883426d0d588ce 11,121-126,131,270-272,280-281
+cmd/cellglen-envd/main_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16
+internal/nodeagent/data_stream_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16
+internal/nodeagent/suspension_backing.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10-11
+internal/worker/fc_checkpoint.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-17
+internal/worker/remote_suspension.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 7-8
+internal/nodeagent/remote_lifecycle_edge_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 23-25
+validation/qualification/test_ci_pg_gate.py
+  s_75c18a16dcba7c::t_5732dba6052ff8 315,319,338
+validation/sdk/transport-lifecycle.mjs
+  s_75c18a16dcba7c::t_cca95f56691a57 5
+.github/pull_request_template.md
+  s_75c18a16dcba7c::t_864fdc0bfd911e 15,21,42
+internal/nodeagent/egress_restart_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 14-17
+internal/worker/fc_template_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12-14
+internal/server/nodes.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 13-16
+internal/worker/bootstrap.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16-18
+internal/nodeagent/original_codec_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6-7
+internal/deploymentcheck/multi_template_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6
+  s_75c18a16dcba7c::t_41f76ea5d67bd1 1-5,7-122
+validation/qualification/README.md
+  s_75c18a16dcba7c::t_1d2ce08f2cc4f5 96-99
+internal/nodeagent/diagnostics_backlog.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8-9
+cmd/vmm-helper/audit_counters_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8-9
+internal/cli/host.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 22-26
+internal/nodeagent/boundary_regression_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 7-8
+internal/cli/init.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 30-36
+internal/nodeagent/suspension_witness_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8-9
+internal/store/sqlite_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 11
+cmd/cellglen/main.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 9
+internal/server/node_policy_actions_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16-17
+internal/checkpointstore/egress_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 5-6
+internal/nodeagent/storage.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 3
+internal/checkpointstore/envd_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 11-12
+cmd/vmm-helper/domain_lease_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 14-15
+internal/worker/run_uid.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8
+internal/nodeagent/fork_codec.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 7
+internal/store/policy_snapshot_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15
+internal/nodeagent/egress_binding.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8-9
+internal/server/lifetime_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 19-21
+validation/qualification/run.py
+  s_75c18a16dcba7c::t_cd045b5722c3d8 19-22
+internal/store/node_policy_actions.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12
+internal/nodeagent/create_result_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 19-20
+internal/cli/doctor.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 23-29
+internal/worker/checkpoint_types.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16
+internal/store/store_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6-7
+internal/server/suspension_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-17
+  s_75c18a16dcba7c::t_55b3bacf699a0c 7
+internal/nodeagent/checkpoint_envd_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8
+go.mod
+  s_75c18a16dcba7c::t_c5c38bd99fa737 1
+internal/server/diagnostic_metrics_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 23
+internal/buildinfo/version_args_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10
+internal/worker/lifecycle.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12
+internal/worker/resource_diagnostics.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 7
+internal/nodeagent/lifetime.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 11
+internal/nodeagent/checkpoint_recovery.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8
+internal/store/configuration_publication_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 13
+internal/nodeagent/checkpoint_restore_result.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 5
+internal/worker/resource_capacity.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 9
+validation/sdk-python/case-plan.json
+  s_75c18a16dcba7c::t_670bf19c407439 20,241
+internal/store/lifecycle.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 3
+internal/cli/node_ops.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 19
+internal/vmm/firecracker/network_policy.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12
+internal/deploymentcheck/local_profile_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10-14
+  s_75c18a16dcba7c::t_1fdc9e16e0a075 1-9,15-213
+internal/cli/regression_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 17
+internal/nodeagent/policy_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6
+internal/server/resource_observation_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 7
+internal/nodeagent/recovery_envd_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 14
+internal/nodeagent/egress_policy.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 5-6
+internal/worker/resource_capacity_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10
+internal/worker/fc_suspension_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 14
+internal/server/disk_quota_placement_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 7-9
+  s_75c18a16dcba7c::t_08a42e84feca12 15-16,78-82
+internal/worker/fc_checkpoint_archive.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-16
+internal/store/node_policy_actions_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15
+scripts/merge-gate.sh
+  s_75c18a16dcba7c::t_7a7285a8c80feb 15-17,19,49
+internal/vmm/firecracker/live_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 150
+  s_75c18a16dcba7c::t_508210c382bd93 25-26
+internal/store/configuration_publication.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16
+internal/worker/engine.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6
+internal/cli/cli.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-18
+internal/nodeagent/restore_busy_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6-7
+internal/nodeagent/diagnostic_validation.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10-11
+internal/nodeagent/egress_audit.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 11-14
+internal/nodeagent/executor.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8-9
+internal/nodeagent/remote_suspension.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 14-16
+internal/deploymentcheck/accepted_profiles_test.go
+  s_75c18a16dcba7c::t_d9c24c0f0768e8 1-6,8-105
+  s_75c18a16dcba7c::t_c5c38bd99fa737 7
+internal/server/policy_reconciler.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 11-12
+internal/cli/lifecycle_egress_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-16
+internal/server/config.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 4-7
+internal/checkpointstore/store_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 24
+internal/cli/cluster.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 38-47
+internal/worker/resource_diagnostics_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 13
+validation/sdk/package.json
+  s_75c18a16dcba7c::t_9a1640db5af79e 2,8
+internal/server/execution_capacity.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10-12
+operations/systemd/README.md
+  s_75c18a16dcba7c::t_835da0dd624b29 24
+  s_75c18a16dcba7c::t_aae53734709492 33-34,160
+validation/sdk-python/test_version_profile.py
+  s_75c18a16dcba7c::t_137e97068cd2a2 40-41
+internal/cli/ops_host_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 26
+internal/nodeagent/admission.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6
+internal/nodeagent/application_proof.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6-7
+internal/server/node_policy_actions.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12-14
+internal/nodeagent/port_journal.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6
+cmd/vmm-helper/first_execution_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10-11
+internal/server/diagnostics_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 20-23
+internal/worker/fc_envd_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16
+internal/diagnostics/model.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8
+internal/worker/config.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 6-7
+cmd/vmm-helper/audit_counters.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12-13
+internal/vmm/firecracker/audit.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 16
+internal/fctemplate/manifest_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10
+internal/nodeagent/diagnostics_backlog_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12-14
+validation/qualification/test_run.py
+  s_75c18a16dcba7c::t_8f622ab507781d 46-47
+internal/worker/fc_checkpoint_import.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 10-11
+internal/nodeagent/reconcile.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8
+internal/worker/storage_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 20
+cmd/vmm-helper/preboot_policy_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 8-9
+internal/worker/native.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 18-19
+internal/worker/fc_egress_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 12-14
+internal/nodeagent/recovery_proof_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 14
+cmd/vmm-helper/network_policy_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-16
+internal/nodeagent/integrity_settlement_test.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 15-18
+internal/worker/suspension.go
+  s_75c18a16dcba7c::t_c5c38bd99fa737 14
+validation/merge_gate.py
+  s_75c18a16dcba7c::t_415114ecbf49d8 10-11,13-36
+internal/cli/data.go
+  s_75c18a16dcba7c::t_00ceb93b8a90f7 20-21
+cmd/data-gateway/main.go
+  s_75c18a16dcba7c::t_72acd038cee832 7-8
+cmd/node-agent/main.go
+  s_75c18a16dcba7c::t_3b1b24f789d8c4 8-10
+cmd/sandboxd/main.go
+  s_75c18a16dcba7c::t_b427f5fd6a193c 8-9
+cmd/vmm-helper/adopt_test.go
+  s_75c18a16dcba7c::t_58116802ffe5a6 12
+cmd/vmm-helper/audit.go
+  s_75c18a16dcba7c::t_274aa9539529fa 11-13
+cmd/vmm-helper/authority.go
+  s_75c18a16dcba7c::t_37d019a1c28b0b 15-16
+cmd/vmm-helper/authority_test.go
+  s_75c18a16dcba7c::t_dfd056c308a8dc 16
+cmd/vmm-helper/domain_query_test.go
+  s_75c18a16dcba7c::t_42f59ebae51379 14-16
+cmd/vmm-helper/first_execution.go
+  s_75c18a16dcba7c::t_aa0cd63c234b97 16
+cmd/vmm-helper/lifecycle.go
+  s_75c18a16dcba7c::t_f296bb8afae108 17-18
+cmd/vmm-helper/main.go
+  s_75c18a16dcba7c::t_6e6897a05e295b 23
+cmd/vmm-helper/network_policy.go
+  s_75c18a16dcba7c::t_6566e7e5b581af 19-21
+internal/checkpointstore/ports_test.go
+  s_75c18a16dcba7c::t_612c5f2ecac5ff 8
+internal/checkpointstore/store.go
+  s_75c18a16dcba7c::t_4baeac0f65b4cb 11-12
+internal/checkpointstore/types.go
+  s_75c18a16dcba7c::t_0dafba08de2662 13-14
+internal/datagateway/config.go
+  s_75c18a16dcba7c::t_6a252d3f150e57 7
+internal/datagateway/config_fields.go
+  s_75c18a16dcba7c::t_98283ccb2a823c 5
+internal/datagateway/forwarding_budget_test.go
+  s_75c18a16dcba7c::t_66c39407c33eef 7
+internal/datagateway/gateway.go
+  s_75c18a16dcba7c::t_e7d64bc615b45a 7-9
+internal/datagateway/gateway_test.go
+  s_75c18a16dcba7c::t_98340714325992 14-15
+internal/datagateway/handler.go
+  s_75c18a16dcba7c::t_8c5e907eee8ab7 9-10
+internal/datagateway/stream_test.go
+  s_75c18a16dcba7c::t_2e1d363a33ba34 7
+internal/egressaudit/store.go
+  s_75c18a16dcba7c::t_d99ea939ffc71c 21
+internal/egressdns/forwarder.go
+  s_75c18a16dcba7c::t_3a68f9ea8a47a1 13
+internal/egressdns/forwarder_test.go
+  s_75c18a16dcba7c::t_158be3ab426dc4 14
+internal/egressdns/listener_test.go
+  s_75c18a16dcba7c::t_e10c207b78cfd1 15
+internal/egressdns/netlink_linux.go
+  s_75c18a16dcba7c::t_ab6821944aba55 16
+internal/egressdns/nft_test.go
+  s_75c18a16dcba7c::t_0739cbc7409830 12
+internal/egressdns/wire.go
+  s_75c18a16dcba7c::t_cdb6cec8fd91d0 15
+internal/fctemplate/manifest.go
+  s_75c18a16dcba7c::t_d2dc3ba67250c5 17
+internal/guestproxy/policy.go
+  s_75c18a16dcba7c::t_1fb974dd20979c 8
+internal/guestproxy/stream_test.go
+  s_75c18a16dcba7c::t_7e2a6b8d066b6f 9
+internal/helperpolicy/policy.go
+  s_75c18a16dcba7c::t_a6197a61aee650 12
+internal/helperpolicy/policy_test.go
+  s_75c18a16dcba7c::t_0a646f3273b63f 11
+internal/nodeagent/agent.go
+  s_75c18a16dcba7c::t_54213766a988ec 8-12
+internal/nodeagent/agent_test.go
+  s_75c18a16dcba7c::t_edd443193271d9 13-14
+internal/nodeagent/checkpoint_cleanup.go
+  s_75c18a16dcba7c::t_43a0e23eeb0882 12
+internal/nodeagent/checkpoint_fixture_test.go
+  s_75c18a16dcba7c::t_9ddfb8d52afe67 10-12
+internal/nodeagent/checkpoint_import.go
+  s_75c18a16dcba7c::t_509c8c3630c907 8-11
+internal/nodeagent/checkpoint_prepare_test.go
+  s_75c18a16dcba7c::t_6f090040e36c81 7
+internal/nodeagent/checkpoint_protocol.go
+  s_75c18a16dcba7c::t_b431cb154156b9 6-8
+internal/nodeagent/checkpoint_publish.go
+  s_75c18a16dcba7c::t_74bb4cb33e0a37 8-10
+internal/nodeagent/checkpoint_receipt.go
+  s_75c18a16dcba7c::t_1d573577a3806e 7
+internal/nodeagent/checkpoints_test.go
+  s_75c18a16dcba7c::t_7ddc72b11ff4dc 8-10
+internal/nodeagent/client.go
+  s_75c18a16dcba7c::t_97ed1682026746 8-10
+internal/nodeagent/completion_lifetime_test.go
+  s_75c18a16dcba7c::t_50efe0508b4fd5 7
+internal/nodeagent/completion_witness.go
+  s_75c18a16dcba7c::t_29287fedfad0af 7
+internal/nodeagent/config.go
+  s_75c18a16dcba7c::t_3473bcee069732 8-11
+internal/nodeagent/create_result.go
+  s_75c18a16dcba7c::t_4c81a40895f512 8-9
+internal/nodeagent/data.go
+  s_75c18a16dcba7c::t_772ddd9ee86c56 6-7
+internal/nodeagent/data_client.go
+  s_75c18a16dcba7c::t_4de7c5c0da7bba 6
+internal/nodeagent/data_client_test.go
+  s_75c18a16dcba7c::t_393803673d3d1d 5-6
+internal/nodeagent/data_stream_clock_linux.go
+  s_75c18a16dcba7c::t_0a8e5fe8dbdcae 8
+internal/nodeagent/data_stream_http_test.go
+  s_75c18a16dcba7c::t_7c026e0ae3875e 5-7
+internal/nodeagent/data_test.go
+  s_75c18a16dcba7c::t_e828561dacbb87 7-9
+internal/nodeagent/disk_quota_test.go
+  s_75c18a16dcba7c::t_9e35c9b8d9212f 14-19
+internal/nodeagent/egress_dns.go
+  s_75c18a16dcba7c::t_6182b63b2e90fc 11-12
+internal/nodeagent/egress_dns_test.go
+  s_75c18a16dcba7c::t_1bca90438b4d82 18-22
+internal/nodeagent/envd_codec_test.go
+  s_75c18a16dcba7c::t_652380b4e3c8f2 8
+internal/nodeagent/envd_observation.go
+  s_75c18a16dcba7c::t_175b1e30f93c35 10
+internal/nodeagent/export_stream_test.go
+  s_75c18a16dcba7c::t_e3eb14ab96cdff 5-6
+internal/nodeagent/fencing_test.go
+  s_75c18a16dcba7c::t_f7efc06de5da71 8-9
+internal/nodeagent/forwarding_budget_agent_test.go
+  s_75c18a16dcba7c::t_225a96b83663b0 10-12
+internal/nodeagent/identity.go
+  s_75c18a16dcba7c::t_32c19520bf8974 8
+internal/nodeagent/identity_test.go
+  s_75c18a16dcba7c::t_52dbaa0d376258 6-7
+internal/nodeagent/journal.go
+  s_75c18a16dcba7c::t_9d48ea23bd0637 10-11
+internal/nodeagent/persisted_codec.go
+  s_75c18a16dcba7c::t_6a1ea00ad9f928 7-8
+internal/nodeagent/ports_persistence_test.go
+  s_75c18a16dcba7c::t_5c4d6ec858dc0f 10-11
+internal/nodeagent/protocol_hardening_test.go
+  s_75c18a16dcba7c::t_efd3f25b45825a 6-7
+internal/nodeagent/reconcile_test.go
+  s_75c18a16dcba7c::t_422333da184f17 5
+internal/nodeagent/recovery.go
+  s_75c18a16dcba7c::t_d66b1ed80de0be 7
+internal/nodeagent/remote_suspension_codec.go
+  s_75c18a16dcba7c::t_aeed9d853721e7 7-8
+internal/nodeagent/remote_suspension_codec_test.go
+  s_75c18a16dcba7c::t_8f3ec702683f7c 8-9
+internal/nodeagent/service.go
+  s_75c18a16dcba7c::t_d36b4496f08b43 5-9
+internal/nodeagent/startup_overflow_test.go
+  s_75c18a16dcba7c::t_82925b1b5a5fa9 6
+internal/nodeagent/storage_binding_test.go
+  s_75c18a16dcba7c::t_3a289f41f1c27e 9-11
+internal/nodeagent/suspension.go
+  s_75c18a16dcba7c::t_69f7ac20281b34 9-10
+internal/nodeagent/suspension_test.go
+  s_75c18a16dcba7c::t_c0b75b799eae7a 10-11
+internal/nodeagent/wire.go
+  s_75c18a16dcba7c::t_b5ebb6359d5db9 8-12
+internal/server/checkpoints.go
+  s_75c18a16dcba7c::t_d80cb302d60273 5-8
+internal/server/checkpoints_test.go
+  s_75c18a16dcba7c::t_24db0dbe350dc6 8-10
+internal/server/config_fields.go
+  s_75c18a16dcba7c::t_774dd28f19f159 7-11
+internal/server/configuration_publication_test.go
+  s_75c18a16dcba7c::t_417672c76185b8 13-15
+internal/server/egress_test.go
+  s_75c18a16dcba7c::t_3933fe17ef2f3d 6-7
+internal/server/list.go
+  s_75c18a16dcba7c::t_eb3a387ffa4483 6
+internal/server/list_test.go
+  s_75c18a16dcba7c::t_55ecae433f04f2 7-8
+internal/server/policy_reconciler_test.go
+  s_75c18a16dcba7c::t_2329d89c6e8519 16-18
+internal/server/proxy.go
+  s_75c18a16dcba7c::t_f5ff71d93d96af 4
+internal/server/server.go
+  s_75c18a16dcba7c::t_23377516050b68 11-16
+internal/server/startup_overflow_test.go
+  s_75c18a16dcba7c::t_08f184ecaa4388 4
+internal/vmm/firecracker/jail_config.go
+  s_75c18a16dcba7c::t_78e441aae42ea0 15
+internal/worker/fc_snapshot.go
+  s_75c18a16dcba7c::t_378f6d847b621b 6
+internal/worker/fc_template.go
+  s_75c18a16dcba7c::t_382af77d7a98cf 12-14
+operations/config_test.go
+  s_75c18a16dcba7c::t_8d973496d8e154 13-15
+validation/sdk/package-lock.json
+  s_72c51b783933e2::t_faa36e2b54ab26 2,8
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "166326ad077066fe9a5085ae216f928eb8beca43",
+  "prompts": {},
+  "sessions": {
+    "s_72c51b783933e2": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "66217886-2c86-4f6e-be32-707f9b397163",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_75c18a16dcba7c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "601e8c81-3c90-44b0-aea8-6dcd11415fc5",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

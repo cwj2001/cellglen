@@ -1,0 +1,21 @@
+cmd/qualification-fixture/checkpoint_store_test.go
+  s_98d57878868618::t_063f5e6f2b1d80 296,317,432-522
+cmd/qualification-fixture/checkpoint_store.go
+  s_98d57878868618::t_9272d4e8cf2d44 133-143,171-172,227,535
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "de6b2f802f23af5873e80955dbde2f4093ac82d1",
+  "prompts": {},
+  "sessions": {
+    "s_98d57878868618": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1870a-a0ba-7440-bca0-6da60b9761da",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

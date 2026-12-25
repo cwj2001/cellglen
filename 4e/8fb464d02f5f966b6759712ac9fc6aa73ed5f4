@@ -1,0 +1,424 @@
+operations/staging-profile.md
+  s_8c9e5f321cb8c6::t_909d04000d5779 233-278
+  s_8c9e5f321cb8c6::t_166178f3f528db 144-155
+  s_1dae7a31c5ac7f::t_29e55aaad54c62 164-189,192-200,223-227
+  s_1dae7a31c5ac7f::t_a5ef0b2e09b774 201-208
+  s_8c9e5f321cb8c6::t_db5ce271b57f03 128-142
+  s_8c9e5f321cb8c6::t_be05327d6c838d 228-232
+  s_8c9e5f321cb8c6::t_640927001d2bcc 63-77,80,100-127,143,156-163
+  s_8c9e5f321cb8c6::t_81aded8cad3f28 78-79
+  s_8c9e5f321cb8c6::t_e5a5e9c1479906 81-83,97-99
+  s_1dae7a31c5ac7f::t_8803859cee7462 190-191
+  s_1dae7a31c5ac7f::t_1bc28fc3b1a526 209-211,220-222
+  s_cac23895a187fd::t_d65f570a11f287 84-96,212-219
+internal/worker/native_guest.go
+  s_1dae7a31c5ac7f::t_4d9c0ccd55de6c 1-141
+  s_1dae7a31c5ac7f::t_13bb26752494e7 142-144
+internal/worker/staging_native_export_linux.go
+  s_8c9e5f321cb8c6::t_c33cd4797d6dea 1-63,65-135
+  s_8c9e5f321cb8c6::t_4f738ebd5ee992 64
+  s_8c9e5f321cb8c6::t_0e935fdb7f2d40 136-138
+internal/worker/native_bootstrap.go
+  s_1dae7a31c5ac7f::t_bb2de443cabec9 1-38
+  s_1dae7a31c5ac7f::t_f01c94e18358f1 39-41
+internal/worker/native_worker.go
+  s_1dae7a31c5ac7f::t_5c5ff63a2abdda 6-7,22-54,57-58,189-192
+  s_1dae7a31c5ac7f::t_ad238f12e5a05f 1-5,8-21,59-60,63-104,109-130,132-167,170-171,173-174,176-186,188,203,205-217
+  s_1dae7a31c5ac7f::t_cc416c53d4dbc7 105-108
+  s_1dae7a31c5ac7f::t_7ca56b09c3d106 62
+  s_1dae7a31c5ac7f::t_90dc5e34aad037 131
+  s_1dae7a31c5ac7f::t_389c3fd01d9da7 175,187,193-202,204
+  s_1dae7a31c5ac7f::t_d579e07efb9769 55-56
+  s_1dae7a31c5ac7f::t_080b7424370bba 61
+  s_1dae7a31c5ac7f::t_b8206e7e03cb1c 168-169
+  s_1dae7a31c5ac7f::t_af6551e04bc1c8 172
+  s_1dae7a31c5ac7f::t_c12f04de00a15c 218-220
+internal/worker/staging_native_provision.go
+  s_8c9e5f321cb8c6::t_ff8f11a642c6d3 1-123,129-204
+  s_8c9e5f321cb8c6::t_7fd2f6b9d2e977 124-128
+  s_8c9e5f321cb8c6::t_c1fc0536ed3283 205-207
+  s_ec3ab67aa877da::t_407b18d493aa01 208-314
+internal/nodeagent/native_bootstrap.go
+  s_1dae7a31c5ac7f::t_33c7db1fd9f4fb 1-32
+  s_1dae7a31c5ac7f::t_e9be7479156cb0 33-35
+internal/worker/template_source.go
+  s_1dae7a31c5ac7f::t_62278f051be5c2 316-317
+  s_1dae7a31c5ac7f::t_c32f409341d90b 318,320-324,326,330,334,336,338-343,345,347-354,356
+  s_1dae7a31c5ac7f::t_7073aa29e6f401 319
+internal/nodeagent/agent.go
+  s_1dae7a31c5ac7f::t_cdb04daa061282 184,208-214,217
+  s_1dae7a31c5ac7f::t_e6d8af8048a978 181-183
+  s_1dae7a31c5ac7f::t_838cd2d34a3221 185
+  s_1dae7a31c5ac7f::t_31a90b5649e1ab 215-216
+  s_cac23895a187fd::t_2a9e570ab11784 179-180
+internal/worker/disk.go
+  s_1dae7a31c5ac7f::t_6f75dd823aefbf 5,30,34-36,64
+  s_1dae7a31c5ac7f::t_9b8d86929829e5 115
+internal/worker/staging_native_readonly_linux.go
+  s_8c9e5f321cb8c6::t_b05eb1e4217279 102-107
+  s_8c9e5f321cb8c6::t_6f906f6db9bce1 1-5,9-26,28-101,108-120,125-133,137-154,156-176,178-180,183-184,191,193,223
+  s_8c9e5f321cb8c6::t_4d0d6dd9a8b679 124,185,215-222,224
+  s_8c9e5f321cb8c6::t_7007d9031906fd 182,186-190,192,194
+  s_8c9e5f321cb8c6::t_d5fe42d306fe89 6-8,27,121-123,134-136,155,177,181,195-214
+  s_8c9e5f321cb8c6::t_e40fd129342e7b 225-227
+internal/worker/staging_native_closure_test.go
+  s_8c9e5f321cb8c6::t_928f28462217fe 81-89,101-104
+  s_8c9e5f321cb8c6::t_d418b437b3ba64 1-80,90-100,105-112,114-120,126-166
+  s_8c9e5f321cb8c6::t_2d0ca6609550f0 113,121-125
+  s_8c9e5f321cb8c6::t_23ea630eb3c634 167-169
+internal/worker/staging_native_borrow_linux.go
+  s_8c9e5f321cb8c6::t_4fd5ecee1910e1 14,121-123,127,393-397,400,404-407,409-412,414-418,438-442,455,502-504,506,523,541,543,545,547,549,551-552,556-558
+  s_8c9e5f321cb8c6::t_a3e79ae10136f0 421,424
+  s_8c9e5f321cb8c6::t_83b0aadcc1a822 58-62,505,507-522,524-540,542,544,546,548,550,572-580,817-825,827
+  s_8c9e5f321cb8c6::t_c1da2216416879 732-739,743-776
+  s_8c9e5f321cb8c6::t_b8a0895f96b41d 241-244,265-280
+  s_8c9e5f321cb8c6::t_0b7fe7375592ed 1-13,16-32,35-41,43-50,63-66,68-78,80-120,124-126,128-176,186,191,194-195,197-199,210,221-236,247-264,281,283-306,312-338,346-384,386-392,408,413,419-420,425,433-437,443-454,456-462,465-478,480-487,489,495-500,553-555,559-566,581,583-586,604-621,623,626-643,647,656-675,677-727
+  s_8c9e5f321cb8c6::t_f0a957feeb0907 587-603,622,624-625,648-655
+  s_8c9e5f321cb8c6::t_b06164c8c67b12 33-34,237-240,245-246,644-646
+  s_8c9e5f321cb8c6::t_b8890005874595 399,401,491,777-791,794-816,826
+  s_8c9e5f321cb8c6::t_60841f0b83a61e 79,177-185,187,200-209,211-220,339-345
+  s_8c9e5f321cb8c6::t_5903dd8a31cafc 307-311,426-432,740-742
+  s_8c9e5f321cb8c6::t_efd5e9d52405c1 567-571,582
+  s_8c9e5f321cb8c6::t_386f593433c842 15
+  s_8c9e5f321cb8c6::t_e8337a79a3ac63 42
+  s_8c9e5f321cb8c6::t_e13430749ef93c 51-53,55-57
+  s_8c9e5f321cb8c6::t_0a2dd63a157d67 67
+  s_8c9e5f321cb8c6::t_3c09829608fd9c 188-190
+  s_8c9e5f321cb8c6::t_e9649c9fe920af 192-193
+  s_8c9e5f321cb8c6::t_d5dbd5bd51569c 196
+  s_8c9e5f321cb8c6::t_e17ea252f26d83 282
+  s_8c9e5f321cb8c6::t_846a4ae5837065 385
+  s_8c9e5f321cb8c6::t_31d8ce77495a9c 398
+  s_8c9e5f321cb8c6::t_5f9106c63fc27b 402-403
+  s_8c9e5f321cb8c6::t_8c89f93f75d126 422-423
+  s_8c9e5f321cb8c6::t_5a09cc6d22f39a 463-464
+  s_8c9e5f321cb8c6::t_bff5f20755e96d 479
+  s_8c9e5f321cb8c6::t_1b59ef10416e7c 488
+  s_8c9e5f321cb8c6::t_c5537bd0bf35cb 490
+  s_8c9e5f321cb8c6::t_803a9a38c1e623 492-494
+  s_8c9e5f321cb8c6::t_58052c17a99c55 501
+  s_8c9e5f321cb8c6::t_21feb10fca5f67 676
+  s_8c9e5f321cb8c6::t_1390d3de308a66 728-731
+  s_8c9e5f321cb8c6::t_f0ca24a9d9a075 792-793
+  s_8c9e5f321cb8c6::t_0b1c74c9489f50 828-830
+internal/worker/native_settlement.go
+  s_1dae7a31c5ac7f::t_9724687a2ee39c 1-66
+internal/checkpointstore/store.go
+  s_1dae7a31c5ac7f::t_962f1b86b88573 13,112-114,116-121,125-126,136-143,145,150
+  s_1dae7a31c5ac7f::t_f815dab5928111 103-104,115,122-124,127-135
+  s_1dae7a31c5ac7f::t_f289b394a18f6f 105
+  s_1dae7a31c5ac7f::t_7b0a7ddd55eb82 144
+  s_1dae7a31c5ac7f::t_424a8c7ac2a482 146
+  s_1dae7a31c5ac7f::t_7ad6f9352c22e1 149
+internal/worker/native_operation_test.go
+  s_d56736c9726983::t_46a496171f20ab 32-36,54-57,77-83,121-124,171-189,192,211-217,221,241-244
+  s_1dae7a31c5ac7f::t_0d33ea6fae6520 127
+  s_d56736c9726983::t_6a9a4192198ad8 137,218,224-231,259,261-263
+  s_1dae7a31c5ac7f::t_d549f956b991af 1-14,17-31,37-53,58,61-68,72-76,84-120,125-126,128-136,138-144,146-157,159-170,190,219-220,222-223,232-234,324-325
+  s_1dae7a31c5ac7f::t_867a9412466762 145,158
+  s_1dae7a31c5ac7f::t_956f9113164117 15-16,235-240,245-258,260,264-323
+  s_d56736c9726983::t_9f1eba47b2fa8e 59-60,69-70,191,193-210
+  s_d56736c9726983::t_5320d9150c3658 71
+internal/worker/staging_native_readonly_test.go
+  s_8c9e5f321cb8c6::t_69eea26b68775e 1-79
+  s_8c9e5f321cb8c6::t_6d762fbb7d0cb7 80-82
+internal/nodeagent/templates_test.go
+  s_d56736c9726983::t_27e40ab333fbf6 357,360-392,395-404
+  s_d56736c9726983::t_2666684c5b0457 305-307,310-356,358
+  s_1e1327e6e5fb99::t_646ba7917cef41 359
+internal/worker/native_operation.go
+  s_1dae7a31c5ac7f::t_71da12219eaa85 4,9-10,14,67-150,159-162,164-166,168-188,256-257,277-278,294-302,304-309
+  s_1dae7a31c5ac7f::t_940eb494d6a598 151-158,226-231,241-249,253-254,288,303
+  s_1dae7a31c5ac7f::t_95525f37624f7c 232-234,250-252
+  s_1dae7a31c5ac7f::t_7e61d225e08939 258,260,264-266,268-270,275-276,279-282
+  s_1dae7a31c5ac7f::t_a36731852fa553 1-3,5-8,11-13,15-39,43-66,310
+  s_1dae7a31c5ac7f::t_c0e8b961b3fa04 40-42,189-225,283-287,289-293
+  s_d56736c9726983::t_f07e9ff9848fcd 235-240,255,259,261-263,267,271-274
+  s_1e1327e6e5fb99::t_8556d7bb57d399 163,167
+internal/worker/staging_transfer_guard.go
+  s_8c9e5f321cb8c6::t_9efe2e03c0cb95 135-138
+  s_8c9e5f321cb8c6::t_be286d6eaf005f 139-141
+  s_ec3ab67aa877da::t_a46576cac8fc6f 82-88,90-100,142-174
+internal/nodeagent/template_routing.go
+  s_1dae7a31c5ac7f::t_2a9345deb9e97a 71-86,89-93,102-107,116-120,127-154
+  s_1dae7a31c5ac7f::t_ce234fabe2e04b 260-262,264,269,271-273,275,279,283-285,305-321
+  s_1dae7a31c5ac7f::t_4365c4f99fb593 70
+  s_1dae7a31c5ac7f::t_ce190d958c3c53 155
+  s_1dae7a31c5ac7f::t_12fd0b42e49681 259
+  s_1dae7a31c5ac7f::t_aaa9f5e83b4b8c 263
+  s_1dae7a31c5ac7f::t_1cb9e4677790a8 265-268
+  s_1dae7a31c5ac7f::t_feef8f7c5f0e38 270
+  s_1dae7a31c5ac7f::t_015b9e58a7da0a 274
+  s_1dae7a31c5ac7f::t_7130123a959ba8 276-278
+  s_1dae7a31c5ac7f::t_6037cef6321dba 280-282
+  s_1dae7a31c5ac7f::t_5ece93b9aa6a23 286
+internal/worker/native.go
+  s_1dae7a31c5ac7f::t_61f2fa71ad191d 36,65-70,270-272,516,614
+  s_1dae7a31c5ac7f::t_0699b326cac002 276-277,322,422-468,555
+  s_1dae7a31c5ac7f::t_686fe8605c5b8a 553-554
+  s_1dae7a31c5ac7f::t_9f83996d876e3b 273-275
+  s_1dae7a31c5ac7f::t_6908b3abb8f5e1 319-321
+  s_1dae7a31c5ac7f::t_19fc4e1a3fc377 323
+  s_cac23895a187fd::t_9e13e75b4549a3 24,318,620-621
+internal/worker/native_input.go
+  s_1dae7a31c5ac7f::t_50cca782c46a79 1-68,70-88
+  s_1dae7a31c5ac7f::t_dd4b28768f3e63 69
+internal/nodeagent/native_checkpoint_publish.go
+  s_1dae7a31c5ac7f::t_2a1d6c28fee9d2 1-67,70
+  s_1dae7a31c5ac7f::t_58df3ffae39c7c 68-69
+  s_1dae7a31c5ac7f::t_11ee7e9d3fa246 71-73
+internal/worker/staging_native_types.go
+  s_8c9e5f321cb8c6::t_e1a0b723e134eb 146,398,433-434,436,441,447-471,475-503,515-529,538-550,592
+  s_8c9e5f321cb8c6::t_fb1273fb1c09eb 14,346-352
+  s_8c9e5f321cb8c6::t_c123113cec18bd 214-223
+  s_8c9e5f321cb8c6::t_ed872f3238e1e6 11-12,76-113,386-388,409-424
+  s_8c9e5f321cb8c6::t_70f38d5ea4f2f6 233-235
+  s_95a5e1dffefd95::t_e0b74656de6e8d 276,292
+  s_8c9e5f321cb8c6::t_e3278a4dcb002c 28,148-152,160,183-187,191-192,443-446
+  s_8c9e5f321cb8c6::t_b508a3cf978296 405,504-514,530-537
+  s_95a5e1dffefd95::t_7eb4e481e6fef9 1-10,13,15-27,29-75,114-139,153-156,158-159,161-182,188-190,193-195,197,199-213,224-232,236-275,277-291,293-345,353-385,389-393,407-408,425-426,440
+  s_8c9e5f321cb8c6::t_dd2c667cd3286a 196,472-474,551-591
+  s_8c9e5f321cb8c6::t_a0f2c1e4fc5dad 147
+  s_95a5e1dffefd95::t_6dd291ac7b974a 157
+  s_95a5e1dffefd95::t_d562651e3b525a 198
+  s_8c9e5f321cb8c6::t_9fdb9987bfda22 399-404
+  s_8c9e5f321cb8c6::t_fd71bba8a0967f 435
+  s_8c9e5f321cb8c6::t_48df2be30034d1 442
+  s_8c9e5f321cb8c6::t_845fed8c4fb554 593-595
+internal/nodeagent/templates.go
+  s_d56736c9726983::t_58cc87aec53761 114-118
+  s_d56736c9726983::t_3de26d68e315b7 240-258,273-279,282-283,305-318,375-377
+  s_1dae7a31c5ac7f::t_7f1444275bd56a 24-26,40-46,72-75,86-88,113,119-122,135-137,142,157,159-160,280,291,295,297,319,338-339,352,364-367,379-384,401,411-430,549-560
+  s_1dae7a31c5ac7f::t_ad97c19565413b 158
+  s_d56736c9726983::t_d0f94641128992 378
+  s_d56736c9726983::t_beef2e1f2765be 281,340-343
+  s_1dae7a31c5ac7f::t_5b103e5930e004 296
+  s_1dae7a31c5ac7f::t_292b1c20a874fd 335-337
+  s_cac23895a187fd::t_b3ad89ed201f28 323-334
+internal/worker/staging_native_test.go
+  s_8c9e5f321cb8c6::t_c1da2ef4331ddb 1-7,9,11-14,16-24,28-179,294-295,298,529
+  s_8c9e5f321cb8c6::t_5c50524f850442 8,10,15,221-293,431,433
+  s_8c9e5f321cb8c6::t_33ba22927124cb 300,303,319,440,472,475,481-526,536
+  s_8c9e5f321cb8c6::t_a81bd8826df6d2 441-462
+  s_8c9e5f321cb8c6::t_b30ec681da04dc 320-345,348-351
+  s_8c9e5f321cb8c6::t_8cca89eb840d6e 352-398
+  s_8c9e5f321cb8c6::t_280f97c810bc82 346-347
+  s_8c9e5f321cb8c6::t_6a73126cc63190 399-430
+  s_8c9e5f321cb8c6::t_34ea53421c0db4 25-27
+  s_8c9e5f321cb8c6::t_03bd1f0998c383 180-182,218-220
+  s_8c9e5f321cb8c6::t_185838db59c116 296-297
+  s_8c9e5f321cb8c6::t_a94e8ac8966341 299
+  s_8c9e5f321cb8c6::t_898f2806bf4147 301-302
+  s_8c9e5f321cb8c6::t_52102900d1d7a2 304-306,316-318
+  s_8c9e5f321cb8c6::t_0f0a4740d831e7 432
+  s_8c9e5f321cb8c6::t_4c3a808b4fe4c4 434-439
+  s_8c9e5f321cb8c6::t_cac363bf2cbc27 463-465,469-471
+  s_8c9e5f321cb8c6::t_a2040b6129bc2a 473-474
+  s_8c9e5f321cb8c6::t_05c83a85db28e4 476-480
+  s_8c9e5f321cb8c6::t_478e94a3d684b5 527-528
+  s_8c9e5f321cb8c6::t_6298289de08e76 530-535
+  s_8c9e5f321cb8c6::t_6edc384e7094c3 537-539
+  s_ec3ab67aa877da::t_89d4ecdfc84745 183-217,307-315,466-468,540-922
+internal/worker/staging_native_roots_linux.go
+  s_95a5e1dffefd95::t_0a96f9be90fe09 1-22,24-26,28-32,34-108,110-114,116-118,121-188,190-191,193-261,279-357,359-449,454,456,486,488,490
+  s_8c9e5f321cb8c6::t_01d77f0226e043 33,119-120,192,262-278
+  s_95a5e1dffefd95::t_72e029b76f6318 23
+  s_95a5e1dffefd95::t_b04ee1459fc698 27
+  s_95a5e1dffefd95::t_580e6e4c7493df 109
+  s_95a5e1dffefd95::t_94b653b0c1a5b4 115
+  s_95a5e1dffefd95::t_01ab484f4eb94e 189
+  s_95a5e1dffefd95::t_dc95935df97904 358
+  s_95a5e1dffefd95::t_3d0de27cd4ac5b 450-453
+  s_95a5e1dffefd95::t_4e0f7a60806e16 455
+  s_95a5e1dffefd95::t_c3cc38ee563d2b 457-459,483-485
+  s_95a5e1dffefd95::t_0bfab75c0b3e56 487
+  s_95a5e1dffefd95::t_e7488722e07f96 489
+  s_95a5e1dffefd95::t_a090edf01db0f7 491-493
+  s_ec3ab67aa877da::t_465f556bf03362 460-482,494-782
+internal/staging/native.go
+  s_95a5e1dffefd95::t_9ae898f30fd548 1-94
+  s_95a5e1dffefd95::t_5a0e66f295c6b8 95-97
+  s_ec3ab67aa877da::t_c95b71958f7e2f 98-109
+internal/worker/staging_native_restart.go
+  s_8c9e5f321cb8c6::t_416d6366fbc8e0 233-240
+  s_95a5e1dffefd95::t_72fe6d42e16c5e 1-157,168-178,180-186,192-193,195-196,198-200,209-217,223-225,242-286,290-318,322-341,355
+  s_8c9e5f321cb8c6::t_b4c6a7cce4cdf7 226-231,289,342-354
+  s_95a5e1dffefd95::t_6f4f0a5de6ecab 158-160,165-167
+  s_95a5e1dffefd95::t_2ad5cedc62c056 179
+  s_95a5e1dffefd95::t_50862d782e1240 187-191
+  s_95a5e1dffefd95::t_d71958efe8f59e 194
+  s_95a5e1dffefd95::t_10a9c9327e84fb 197
+  s_95a5e1dffefd95::t_e7c8620a6bdd4a 201-203,206-208
+  s_95a5e1dffefd95::t_df972be229ac20 218-222
+  s_8c9e5f321cb8c6::t_1fec3fc258363e 232
+  s_95a5e1dffefd95::t_59e3bb6ea673c7 319-321
+  s_95a5e1dffefd95::t_3fcd0fa873b0d5 356-358
+internal/worker/checkpoint_alias.go
+  s_1dae7a31c5ac7f::t_cfec77ce8d7e09 18-19,31,104,151,164-212
+internal/nodeagent/executor.go
+  s_1dae7a31c5ac7f::t_e7edaea93bda3d 562-564
+  s_1dae7a31c5ac7f::t_cc2b8dbe74bf05 565-566
+internal/worker/native_export.go
+  s_1dae7a31c5ac7f::t_c54155265253c7 1-19,22-84,86-134,176
+  s_1dae7a31c5ac7f::t_13cd80e3f1ad1b 20-21,85,135-175
+  s_1dae7a31c5ac7f::t_a55b52b9e2e41a 177-179
+internal/worker/template_install.go
+  s_1dae7a31c5ac7f::t_495993d1eef19b 21-23,156-173,175-176,178-180,182-187,191
+  s_1dae7a31c5ac7f::t_060fabf1a5c8a8 194-219,221-223,305
+  s_1dae7a31c5ac7f::t_af1144f8e714d1 243
+  s_1dae7a31c5ac7f::t_4608915d6ad7e4 174,177,181,188-190,220,303
+  s_1dae7a31c5ac7f::t_b73c6c25712a90 14-15,192-193,224-242,244-302,304
+  s_1dae7a31c5ac7f::t_d5752c93dfdf4a 306
+internal/worker/native_export_reader.go
+  s_1dae7a31c5ac7f::t_7cf9f9864e09fa 1-56,60-80,84-93
+  s_1dae7a31c5ac7f::t_76d5bc9660dafe 57-59,81-83
+  s_1dae7a31c5ac7f::t_53a47479ec8759 94-96
+internal/worker/staging_native.go
+  s_8c9e5f321cb8c6::t_2918228992717d 378-379
+  s_8c9e5f321cb8c6::t_6dbdb3c5f1a635 269,380,388
+  s_8c9e5f321cb8c6::t_5c6c9292890db6 48,68-69,79,238-246,258,265
+  s_8c9e5f321cb8c6::t_718131970435a1 86,208,211-214,222-228,376-377,392-393
+  s_8c9e5f321cb8c6::t_7ba785ab43dfd8 209-210,215-218,346
+  s_95a5e1dffefd95::t_9909d712778223 1-47,49-64,66-67,70-78,80-85,87-116,118-172,174-188,190,192-193,195-196,199,201,205-207,231-232,247-257,259-261,263-264,270-293,295-341,344-345,347-359,364,367-368,370-375,389,394-421,425-438,443-453,456-464,466-467,470-479,486-496,499-560,562,568-569
+  s_8c9e5f321cb8c6::t_6b1ce8ddea1108 219-221,233-237
+  s_8c9e5f321cb8c6::t_0cb3a1c608defd 564-567
+  s_95a5e1dffefd95::t_83298d9986e56d 65
+  s_95a5e1dffefd95::t_d57917f89b3db4 117
+  s_95a5e1dffefd95::t_4c52fe6a4aa070 173
+  s_95a5e1dffefd95::t_4a49daf27c2586 189
+  s_95a5e1dffefd95::t_b8dcaae0c1c20d 191
+  s_95a5e1dffefd95::t_821664f0b87bc1 194
+  s_95a5e1dffefd95::t_c95c0fd1032ba0 197-198
+  s_95a5e1dffefd95::t_adf00a89cd6129 200
+  s_95a5e1dffefd95::t_bd08520d000881 202-204
+  s_95a5e1dffefd95::t_65bdff0149ed7d 262
+  s_8c9e5f321cb8c6::t_86ed06cbe81323 266-268
+  s_95a5e1dffefd95::t_f78c932a733363 294
+  s_95a5e1dffefd95::t_2ddd2345aedc32 342-343
+  s_95a5e1dffefd95::t_bbb8a19eae7a7d 360-363
+  s_95a5e1dffefd95::t_321e60d092475c 365-366
+  s_95a5e1dffefd95::t_a05f13379f32ab 369
+  s_8c9e5f321cb8c6::t_501d97df67fb57 381-383,385-387
+  s_95a5e1dffefd95::t_ec3face4cb8184 422-424
+  s_95a5e1dffefd95::t_59454c6ebbbd07 439-442
+  s_95a5e1dffefd95::t_9d9edeeaa7cba3 454-455
+  s_95a5e1dffefd95::t_8ffb5e41db7af1 465
+  s_95a5e1dffefd95::t_754819e4bef882 468-469
+  s_95a5e1dffefd95::t_6d35c16d87594a 480-485
+  s_95a5e1dffefd95::t_851133356beb5f 497-498
+  s_95a5e1dffefd95::t_e9793ee27863d0 561
+  s_95a5e1dffefd95::t_86b3801f2cd0ea 570-572
+internal/worker/native_layout.go
+  s_1dae7a31c5ac7f::t_095aca86ad99eb 4-6,9,22-41,64,66,70,74,77,80,94,97-106,111,114,117-121
+  s_1dae7a31c5ac7f::t_98e993333bb024 1-3,7-8,10-21,42-63,65,67-69,71-73,75-76,78-79,81-93,95-96,107-110,112-113,115-116,122
+internal/worker/native_snapshot_scope.go
+  s_1dae7a31c5ac7f::t_6f88724403573a 1-60
+  s_1dae7a31c5ac7f::t_74e9f42180edc3 61-63
+internal/checkpointstore/publish_reader_test.go
+  s_1dae7a31c5ac7f::t_41b4e9d8778ffa 1-65
+  s_1dae7a31c5ac7f::t_7c8a233e8bc938 66-68
+internal/worker/native_export_test.go
+  s_1dae7a31c5ac7f::t_597dced846ac86 1-47
+  s_1dae7a31c5ac7f::t_70033212e3ceae 48-50
+internal/nodeagent/native_templates.go
+  s_d56736c9726983::t_8e4c5a6f5e4989 79-84,88,95-97,128-131,133
+  s_1dae7a31c5ac7f::t_80ff17afc64328 1-68,70-78,89-94,98-125,134-144,162
+  s_d56736c9726983::t_df7b6a7bf5000a 85-87
+  s_1dae7a31c5ac7f::t_a4f2f8bd6c3c2e 69,126-127,132,145-161
+internal/nodeagent/checkpoint_import.go
+  s_1dae7a31c5ac7f::t_204708a275bddf 8,57-58,115,136,150-156,235-244,246-247,339-345
+internal/nodeagent/checkpoint_protocol.go
+  s_1dae7a31c5ac7f::t_5a8f163982737c 31-37
+internal/worker/admission_test.go
+  s_1dae7a31c5ac7f::t_23c7093da2123b 351,356
+internal/worker/application_test.go
+  s_1dae7a31c5ac7f::t_5e89f88cc2b78c 292
+internal/worker/checkpoint_header.go
+  s_1dae7a31c5ac7f::t_406b158ef693bb 24,34-42,64-66,92,129,211,215
+internal/worker/checkpoint_import_fence.go
+  s_1dae7a31c5ac7f::t_63e197724e3a63 156,209-215,219-221,251-253,265
+internal/worker/checkpoint_runtime.go
+  s_1dae7a31c5ac7f::t_3c8b78a0b01d1f 77-78,91-99,127-129,161,186
+internal/worker/exact_target_exists_test.go
+  s_1dae7a31c5ac7f::t_faf35ecceb03df 93
+internal/worker/lifecycle.go
+  s_cac23895a187fd::t_a0fa64941ff5ce 116,248,254,269,361,425,471,480,489,513
+internal/worker/resources.go
+  s_cac23895a187fd::t_37966d94f109a5 389-391,809
+internal/worker/staging_bootstrap.go
+  s_ec3ab67aa877da::t_f162289ab76a72 15-21,23-25,46,108-109,161-174
+internal/worker/staging_config.go
+  s_ec3ab67aa877da::t_3075f723582487 44,133,173-175
+internal/worker/staging_provision.go
+  s_ec3ab67aa877da::t_b4a0f2d6e5eab7 19-22,111-119,123-126,254-256,259-260,273-277,292-335
+internal/worker/staging_stopped.go
+  s_ec3ab67aa877da::t_a7146123e09055 48-64,86-94
+internal/worker/staging_transfer.go
+  s_ec3ab67aa877da::t_e90b011644279c 107-113
+internal/worker/storage.go
+  s_cac23895a187fd::t_5bc9ff91646265 146,260-274,276,280,303,305,322
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4e8fb464d02f5f966b6759712ac9fc6aa73ed5f4",
+  "prompts": {},
+  "sessions": {
+    "s_1dae7a31c5ac7f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18269-d9c7-7507-a132-ae8d1410ea27",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_8c9e5f321cb8c6": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a181d2-4c96-75bf-858e-648ec61401f6",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_95a5e1dffefd95": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17d57-ee32-72b8-93ec-0bc94431f7ff",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_d56736c9726983": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a185c6-9d4a-72d9-b26a-f5842f4a6acd",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_ec3ab67aa877da": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18206-8523-70c8-98e6-e32dcd2da6cf",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

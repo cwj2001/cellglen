@@ -1,0 +1,35 @@
+internal/deploymentobserve/probe.go
+  s_ebeaa7000f3ea9::t_bea528d4a2f3bc 231-234,256-261,281-283,288,319,327
+  s_ebeaa7000f3ea9::t_0dae92980adede 285-287,289,295-303,318,320-326
+internal/deploymentobserve/action.go
+  s_ebeaa7000f3ea9::t_c57be9c4a44921 75-78,85,90,92,102,105-106,108
+  s_ebeaa7000f3ea9::t_38f246152d95aa 1-74,79-84,86-89,91,93-101,103-104,107,109-110
+  s_ebeaa7000f3ea9::t_617532ae38fb0d 111-306
+internal/deploymentobserve/action_test.go
+  s_ebeaa7000f3ea9::t_206482a091bc01 1-21,23-61
+  s_ebeaa7000f3ea9::t_276e11b4d80052 22
+  s_ebeaa7000f3ea9::t_028cd47f3c680c 62-215
+internal/deploymentobserve/receipt_failure_test.go
+  s_ebeaa7000f3ea9::t_7a498d58cd04a6 1-9,11-19,21,24-30,32-45
+  s_ebeaa7000f3ea9::t_df2f14f035b3b6 10,20,23
+  s_ebeaa7000f3ea9::t_54c2c2eece4e65 22,31
+  s_ebeaa7000f3ea9::t_9d11d71e220d41 46-170
+internal/deploymentobserve/receipt.go
+  s_ebeaa7000f3ea9::t_5a287fb5404fea 89
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ec8070601a18f9e982855621af8ce6feb3398feb",
+  "prompts": {},
+  "sessions": {
+    "s_ebeaa7000f3ea9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1aad4-49b1-71b3-a804-a8459ce19314",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

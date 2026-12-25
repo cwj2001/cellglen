@@ -1,0 +1,20 @@
+validation/lifetime-control/test_verify.py
+  s_26c88ecde706a0::t_8f89988a292a66 134-140,142,147-171,756-760
+  s_26c88ecde706a0::t_db1673c5adbd18 516-586
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "929308716267505fcee3639fa4e99ee66ea03921",
+  "prompts": {},
+  "sessions": {
+    "s_26c88ecde706a0": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19688-698a-702f-8e3c-1b938c8b0b10",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,19 @@
+internal/nodeagent/forwarding_budget.go
+  s_db43e099607db3::t_35ec95b30256cd 90-95,100
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5b198576523a4fcb35cd957b0b0bfa86b48e526f",
+  "prompts": {},
+  "sessions": {
+    "s_db43e099607db3": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19b35-99dc-72a3-9b60-44a73a32c3d7",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}

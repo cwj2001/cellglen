@@ -1,0 +1,59 @@
+validation/checkpoint-backend/boundaries_test.go
+  s_f8379a74640774::t_8333c6694a42d2 21,69-71,81-89,97
+  s_f8379a74640774::t_2b0669f9dda40b 115,239-244
+  s_f8379a74640774::t_c57b392a47d622 1-20,22-68,72-80,90-96,98-114,116-238,245-248,252-281
+  s_f8379a74640774::t_6d455f1d6d818d 249-251
+validation/checkpoint-backend/run_test.go
+  s_f8379a74640774::t_bff7a7bf947003 218-266,293
+  s_f8379a74640774::t_69d33c34d05adf 286-290
+  s_f8379a74640774::t_4f309725a4eeb4 268-270,276-277
+  s_f8379a74640774::t_0c57173261c6f4 1-217,267,271-275,278-285,291-292
+  s_360fbcc44c21a6::t_3bca4481b15f86 294-448
+validation/checkpoint-backend/cmd/main.go
+  s_f8379a74640774::t_d244371c562c51 1-87
+  s_360fbcc44c21a6::t_6bb2365a28354b 88-103
+validation/checkpoint-backend/run.go
+  s_f8379a74640774::t_cba9d81290c36b 155-169
+  s_f8379a74640774::t_b1c271ef2b9aaf 248-255,267-283,346-348,350,417-419,532-533,757-758,765-766,770-772,783-784,786-792,851-863,876-881
+  s_f8379a74640774::t_8be8f52bd32c50 139,152-154,170-195
+  s_f8379a74640774::t_40fbaf2f06d0a2 4,10,133-138,140-143,812-813,818-834
+  s_f8379a74640774::t_8784764dc14165 1-3,5-9,11-59,61-128,144-151,196-247,256-266,284-345,349,351-366,371-381,388-391,396-408,420-423,429-531,534-671,677-756,759-764,767-769,773-782,785,793-811,814-817,835-850,864-875,882-891
+  s_f8379a74640774::t_bbdb6af153838f 60,367-370,382-387,392-395
+  s_f8379a74640774::t_f2e941cb4333cb 129-132,409-416,424-428,672-676
+  s_360fbcc44c21a6::t_97916f47563044 892-902
+operations/README.md
+  s_360fbcc44c21a6::t_01bf31f12b4f00 145-242
+SANDBOX_PLAN.md
+  s_360fbcc44c21a6::t_5ff6343ac83ff1 3584,3793-3834
+  s_360fbcc44c21a6::t_363c7c97f6f0d2 3835-3837
+validation/checkpoint-backend/config.go
+  s_f8379a74640774::t_625b6e66653a8b 1-184,196-201
+  s_f8379a74640774::t_62eaba6550eace 185-195
+validation/checkpoint-backend/authority_test.go
+  s_f8379a74640774::t_b6f5f7653bb7d2 1-61
+  s_360fbcc44c21a6::t_ddbab802087fb1 62-77
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "667f9cd215443136f0e2157d3ead1bc20b9c505a",
+  "prompts": {},
+  "sessions": {
+    "s_360fbcc44c21a6": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e25-5dee-75cd-9cef-a31a822e039f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_f8379a74640774": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f94-8513-71db-a388-83ebef049a08",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

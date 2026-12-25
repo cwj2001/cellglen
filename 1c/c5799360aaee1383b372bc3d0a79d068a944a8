@@ -1,0 +1,72 @@
+cmd/vmm-helper-admin/main_test.go
+  s_457cd36d83e241::t_821f4475a42f87 1-20
+  s_457cd36d83e241::t_60cb9eef42a7c5 21-28
+cmd/vmm-helper/boot_permissions_test.go
+  s_457cd36d83e241::t_11c062f8001694 89-98
+  s_457cd36d83e241::t_63ded61962c294 9
+cmd/vmm-helper-admin/main.go
+  s_457cd36d83e241::t_4885a22c6c303b 1-32
+  s_457cd36d83e241::t_ccc93edd53f21f 33-45
+internal/helperpolicy/policy.go
+  s_457cd36d83e241::t_76338891b57cde 1-112
+  s_457cd36d83e241::t_14bb4777930613 113-224
+cmd/vmm-helper/policy_boot.go
+  s_457cd36d83e241::t_dcffbc9cfda79b 5
+  s_457cd36d83e241::t_bfbc3219ed61d1 6,11
+internal/helperpolicy/policy_test.go
+  s_457cd36d83e241::t_318f418e9190a6 1-50,55-60,64,66-73
+  s_457cd36d83e241::t_5db227f1a1ed9b 65
+  s_457cd36d83e241::t_0cdd7a3453b0e3 51-54,61-63
+  s_457cd36d83e241::t_3ee77d6e0d9892 74-175
+cmd/vmm-helper/observer_fixture_test.go
+  s_457cd36d83e241::t_0c784290937cd9 5,81-128
+  s_457cd36d83e241::t_2b1eb0d7a142ae 129
+validation/fixtures/helper-policies/default.json
+  s_457cd36d83e241::t_3ffec1d1067dd1 1
+validation/fixtures/helper-policies/egress.json
+  s_457cd36d83e241::t_1ca957abe61180 1
+validation/fixtures/helper-policies/routed.json
+  s_457cd36d83e241::t_fd392cc3f6cd23 1
+cmd/vmm-helper/lifecycle.go
+  s_457cd36d83e241::t_7332503d3a9c15 17,534-537,591-595,658
+docs/development/contributing.md
+  s_457cd36d83e241::t_246fefa5844168 28
+docs/getting-started/installation.md
+  s_457cd36d83e241::t_f7f96cb7c40147 89,102,107,112-114,120-125,140-152
+docs/operations/deployment.md
+  s_457cd36d83e241::t_3abbabcfbdd4e2 47-51
+docs/operations/security.md
+  s_457cd36d83e241::t_cda742de714715 81-88
+docs/operations/upgrades.md
+  s_457cd36d83e241::t_30b6a2d810074e 87,91,94,97-106
+docs/reference/configuration.md
+  s_457cd36d83e241::t_fd863c84fb935f 377-387
+operations/systemd/README.md
+  s_457cd36d83e241::t_bf5c71099685a8 20-25
+validation/guest-version/native_observer.py
+  s_457cd36d83e241::t_9431e26dc647a6 18-48,213
+validation/http-publication/README.md
+  s_457cd36d83e241::t_962dc7427270fc 52-55,97-101
+validation/http-publication/observe_helper.py
+  s_457cd36d83e241::t_dad87da3ce0551 121-143,145-153
+validation/http-publication/test_verify.py
+  s_457cd36d83e241::t_8c0414f4229c6b 1132-1152
+validation/test_guest_version_native_observer.py
+  s_457cd36d83e241::t_d125270926f615 37-41,140-160
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1cc5799360aaee1383b372bc3d0a79d068a944a8",
+  "prompts": {},
+  "sessions": {
+    "s_457cd36d83e241": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-5492-7229-8234-be841fb0636d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

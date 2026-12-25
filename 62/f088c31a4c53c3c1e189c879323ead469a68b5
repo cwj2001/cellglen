@@ -1,0 +1,128 @@
+docs/operations/day-two.md
+  s_43a5ce4a7bf1ed::t_d73c25e6c68b66 1-130
+docs/reference/compatibility.md
+  s_43a5ce4a7bf1ed::t_1832e260964ae6 1-78
+docs/concepts/architecture.md
+  s_1c6b7101f9b2b1::t_3e824e9b9f0aad 1-124
+docs/package.json
+  s_deb394f1426d96::t_529acdac99fe08 10-11
+  s_deb394f1426d96::t_4bc196518a0205 15-17
+  s_deb394f1426d96::t_1c45627f03d5e8 1-9,12-14,18-19
+docs/development/documentation.md
+  s_deb394f1426d96::t_a9e365ae639fab 1-88
+docs/operations/deployment.md
+  s_43a5ce4a7bf1ed::t_993405e9425ed8 1-115
+docs/reference/configuration.md
+  s_1c6b7101f9b2b1::t_7bd49d62a1de4b 1-251
+docs/getting-started/installation.md
+  s_1c6b7101f9b2b1::t_0e10c929c15205 1-115
+docs/guides/commands-and-files.md
+  s_40c5089633c824::t_8c5e9227c141f0 1-243
+CONTRIBUTING.md
+  s_deb394f1426d96::t_72abfa38a9edd3 1-25
+docs/operations/troubleshooting.md
+  s_43a5ce4a7bf1ed::t_932017b6140027 1-104
+docs/guides/templates.md
+  s_40c5089633c824::t_2c8214091c02d0 1-195
+docs/scripts/check-links.test.mjs
+  s_deb394f1426d96::t_4c81c260ddb263 1-62
+.github/workflows/docs.yml
+  s_deb394f1426d96::t_9d8158a913136d 1-50
+docs/guides/storage.md
+  s_40c5089633c824::t_6eb19b4a138b8f 1-167
+docs/operations/upgrades.md
+  s_43a5ce4a7bf1ed::t_2b2575c3311714 1-100
+docs/development/documentation-design.md
+  s_deb394f1426d96::t_cf90dc33a3fef4 1-46
+README.md
+  s_deb394f1426d96::t_29b976cf25a38b 1-83
+docs/development/contributing.md
+  s_deb394f1426d96::t_b0d4c6bc9fbfa7 1-76
+docs/getting-started/quickstart.md
+  s_1c6b7101f9b2b1::t_6675c39757eafa 3,5,7-9,11-17,19,21,23,25,36,43,47,52,58,61,64-65,67-73,75-76,80-84,86,88,94-95,97-99,101,103-104,106-117,120,125,127,131,135,138,140,143,148-149,152,154,156-159,161,163-180,183,185,187,190-191,197-202
+  s_1c6b7101f9b2b1::t_d6f66e7351ab47 1-2,4,6,10,18,20,22,24,26-35,37-42,44-46,48-51,53-57,59-60,62-63,66,74,77-79,85,87,89-93,96,100,102,105,118-119,121-124,126,128-130,132-134,136-137,139,141-142,144-147,150-151,153,155,160,162,181-182,184,186,188-189,192-196
+docs/concepts/lifecycle.md
+  s_40c5089633c824::t_0a5bd3068f5b77 1-108
+docs/.gitignore
+  s_deb394f1426d96::t_1b40b167ec6084 1-3
+docs/reference/operational-contracts.md
+  s_deb394f1426d96::t_c72591d89d6af0 1-37
+docs/getting-started/overview.md
+  s_1c6b7101f9b2b1::t_da53fb6ea9b34a 1-49
+docs/reference/api.md
+  s_40c5089633c824::t_0f313f7f0f36fe 1-323
+docs/guides/checkpoints.md
+  s_40c5089633c824::t_c163bcd1ea7640 1-218
+  s_40c5089633c824::t_fd132a22d85da8 219
+docs/.vitepress/config.mts
+  s_deb394f1426d96::t_7cdcaf9f67a89e 1-71
+docs/index.md
+  s_deb394f1426d96::t_d335af6760fbe8 8-21
+  s_deb394f1426d96::t_ae409d9562382b 1-7
+docs/public/mark.svg
+  s_deb394f1426d96::t_6aabb5fe505595 1
+docs/.vitepress/theme/style.css
+  s_deb394f1426d96::t_057f33f4685097 1-18,21-90
+  s_deb394f1426d96::t_47ae97ccaaeedb 19-20
+docs/operations/security.md
+  s_43a5ce4a7bf1ed::t_0161d7cfab17bc 1-102
+docs/reference/limits.md
+  s_deb394f1426d96::t_7b697e60b3d0fa 1-47
+docs/guides/create-intents.md
+  s_40c5089633c824::t_f4a1fa629a37d6 1-153
+docs/scripts/check-links.mjs
+  s_deb394f1426d96::t_a155f42d5da43a 1-95
+docs/guides/pty-and-watch.md
+  s_40c5089633c824::t_0948b27901d9cd 1-189
+  s_40c5089633c824::t_ea7a766e526f5d 190-192
+  s_40c5089633c824::t_431b12eb9c46e1 193-200
+docs/.vitepress/theme/Home.vue
+  s_deb394f1426d96::t_d6f9c86427fc4c 1-61
+docs/.vitepress/theme/index.ts
+  s_deb394f1426d96::t_e92cd546cdb6af 2,11
+  s_deb394f1426d96::t_447bc93e8647bd 1,3-10
+docs/operations/backup-and-recovery.md
+  s_43a5ce4a7bf1ed::t_5cac4732cf2374 1-123
+docs/package-lock.json
+  s_1c6b7101f9b2b1::t_46f03b0ee6e7a5 1-2681
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "62f088c31a4c53c3c1e189c879323ead469a68b5",
+  "prompts": {},
+  "sessions": {
+    "s_1c6b7101f9b2b1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16e1a-ae3a-7739-9716-49db7ee3923b",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_40c5089633c824": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16e1a-ae3a-773a-b132-15c5cccec9b9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_43a5ce4a7bf1ed": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16e1a-ae3a-773b-8709-98e437401c95",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

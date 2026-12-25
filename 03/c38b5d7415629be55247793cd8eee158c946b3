@@ -1,0 +1,196 @@
+internal/egressbroker/transparent.go
+  s_dbd716ca7e0012::t_16158a6ec80886 369-370,372-377,381-383,397,401,403,405,408,412,641,645-646,657-665,683-696,698,703-704,707,710,716,722-723,726-727,729,738,744,746,752,755-756,761,764,766,772,776,780-782,784,787-792,797,803,810,817,821,828,852,868-872,877,881,884,897-920,929-930,935-936,940,948
+  s_dbd716ca7e0012::t_3c484ba5bc2a25 1-368,371,378-380,384-396,398-400,402,404,406-407,409-411,413-628,647-656,666-682,697,699-702,705-706,708-709,711-715,717-721,724-725,728,730-737,739-743,745,747-751,753-754,757-760,762-763,765,767-771,773-775,777-779,783,785-786,793-796,798-802,804-809,811-816,818-820,822-827,829-851,853-867,873-876,878-880,882-883,885-896,921-928,931-934,937-939,941-947,949-952
+  s_dbd716ca7e0012::t_85610f50ca33a6 629-640,642-644
+internal/egressaudit/store_test.go
+  s_7472b0fa89be9c::t_c5cfb506c6f1bb 191
+  s_dbd716ca7e0012::t_7ea1a7833db020 5,10-11,96-190
+internal/server/server.go
+  s_dbd716ca7e0012::t_0fc8abe0cffeee 521-524,532-540,561-563
+internal/deploymentcheck/egress_broker_test.go
+  s_dbd716ca7e0012::t_bde7a991355f5b 1-204
+internal/worker/fc_engine.go
+  s_dbd716ca7e0012::t_5cab2cb8ea4bd4 62,258-267,321-323,333-338,518-522,637-648,677-696
+internal/vmm/firecracker/broker_binding_test.go
+  s_dbd716ca7e0012::t_67ca1713c3877f 1-142
+internal/guestproxy/policy_test.go
+  s_dbd716ca7e0012::t_e6913a3fd8be56 105,107-112
+internal/nodeagent/checkpoint_capture.go
+  s_dbd716ca7e0012::t_c09a0022edb642 119-129
+internal/envd/broker_ca.go
+  s_dbd716ca7e0012::t_0ab2019e4bf62f 61-63,70-81,232-235,241,280-286
+  s_dbd716ca7e0012::t_f243fd1172cd4d 1-60,64-69,82-231,236-240,242-279,287-360,364-371
+  s_dbd716ca7e0012::t_663bc6a9323136 361-363
+internal/nodeagent/egress_integrity.go
+  s_dbd716ca7e0012::t_e1a868ddd92f83 52,121
+internal/egressdns/forwarder.go
+  s_dbd716ca7e0012::t_8f30934b1eabd2 169-213
+  s_dbd716ca7e0012::t_04f21d59ad7e37 47-50,56-57,65-70,75-76,93-96,98-115,118-128,130-131,152-153,235-277
+  s_dbd716ca7e0012::t_6f81dfa838958e 214
+  s_7472b0fa89be9c::t_54226816caf2d9 278
+internal/deploymentcheck/checker.go
+  s_dbd716ca7e0012::t_5f4cd971d78f7c 348-354,418-425
+internal/nodeagent/egress_broker_test.go
+  s_dbd716ca7e0012::t_225fc3b06ad1b8 795
+  s_dbd716ca7e0012::t_9a84ea197a61d8 1-521,524-537,539-794,796-839
+  s_dbd716ca7e0012::t_0a485f3030aee9 522-523,538
+internal/server/egress_broker_test.go
+  s_dbd716ca7e0012::t_dc1e8900549249 295
+  s_dbd716ca7e0012::t_16fe9298e3b05b 257,267
+  s_dbd716ca7e0012::t_af5ff0bafd94fd 1-256,258-266,268-294,296-343
+cmd/vmm-helper/main.go
+  s_dbd716ca7e0012::t_3439b8f05d5812 23,202-234,258,261-264,275,287,323-325
+  s_dbd716ca7e0012::t_4f6c0d20d437a4 201
+internal/egress/policy.go
+  s_dbd716ca7e0012::t_66ef3fed24bf15 41-44,78-84,101,106,117-119,146-149,155,329-338,376,409,468-474,562-566
+internal/cli/doctor.go
+  s_dbd716ca7e0012::t_b6e4925e9b70cc 880-881,920-921,1123,1137,1158,1180-1188,1210-1218,1224
+  s_7472b0fa89be9c::t_95295a95210e12 1226-1227
+  s_dbd716ca7e0012::t_e5e81b4fc79fdd 25,1122,1124,1136,1138,1159-1179,1189-1209,1219-1223,1225
+internal/egressbroker/config.go
+  s_dbd716ca7e0012::t_2c129df3df9988 1-458
+internal/server/config_fields.go
+  s_dbd716ca7e0012::t_d7c33e85f8602e 8,34-41
+internal/envd/broker_ca_test.go
+  s_dbd716ca7e0012::t_93f6e38ebd4cf3 23,35,37-40,54-57,68,78-79,90-91,93-96,145,153-161,163-164,201-210,233,235,238-240
+  s_dbd716ca7e0012::t_c20b40e898b916 1-22,24-34,36,41-53,58-67,69-77,80-89,92,97-144,146-152,162,165-200,211-232,234,236-237,241
+  s_dbd716ca7e0012::t_25e5f87ff1dd9c 242-243
+cmd/vmm-helper/network_policy.go
+  s_dbd716ca7e0012::t_807040e4939ffa 162-184,222-224,258-269,271,659
+internal/nodeagent/checkpoint_import.go
+  s_dbd716ca7e0012::t_a58e9d7c48d3cf 52-58,245-249,254-262
+internal/egressaudit/validate.go
+  s_dbd716ca7e0012::t_fd526cd24a8db4 8-27,40-41,44-56
+internal/nodeagent/config_fields.go
+  s_dbd716ca7e0012::t_27f7f3e76cebe6 6,109-112
+  s_7472b0fa89be9c::t_c3069ee781b42c 113
+internal/vmm/firecracker/network_policy.go
+  s_dbd716ca7e0012::t_67c5000c38a8d8 30-33,124,150-167
+internal/nodeagent/egress_broker.go
+  s_dbd716ca7e0012::t_db44482bd2156b 1-72,77-232,234-432,438,440-459,461-469,471-472,474-475,477-478,480-482,484,492,500-557,559-560,562-666
+  s_dbd716ca7e0012::t_c08c0225656762 433-437,439,460,470,473,476,479,483,485-491,493-499,558,561
+  s_dbd716ca7e0012::t_243ad5fdbdc9aa 73-76,233
+internal/egressaudit/store.go
+  s_dbd716ca7e0012::t_d183b10304b04b 32-42,46-63
+internal/nodeagent/egress_policy.go
+  s_dbd716ca7e0012::t_b5a86e31d0f21e 5,11-13,19-24,33-54
+internal/egressbroker/audit.go
+  s_dbd716ca7e0012::t_e14ba5860208a8 9-11
+  s_dbd716ca7e0012::t_692f92aed317b0 1-8,12-96
+cmd/vmm-helper/authority.go
+  s_dbd716ca7e0012::t_4f6c0d20d437a4 204-210,214-218
+  s_dbd716ca7e0012::t_bd6474b8b04b88 211-213
+internal/server/config.go
+  s_dbd716ca7e0012::t_369e68a47661f1 6,34
+internal/nodeagent/agent.go
+  s_dbd716ca7e0012::t_ba3dc38213c437 60,169-179,181-182,191
+internal/egressbroker/listener_linux.go
+  s_dbd716ca7e0012::t_53214ec274473c 1-314
+internal/egressbroker/ca.go
+  s_dbd716ca7e0012::t_57c29d11b88d63 1-278
+internal/egressdns/forwarder_test.go
+  s_dbd716ca7e0012::t_94aa74550f0582 844-858,860-866,868-872,874-889,891-925,927-931,933-953
+  s_dbd716ca7e0012::t_1c99b2f0ec0150 859,867,873,890,926,932
+internal/nodeagent/egress_audit.go
+  s_dbd716ca7e0012::t_830163eeb43a57 15,97,128-132,195-200,214,234
+internal/egress/credential.go
+  s_dbd716ca7e0012::t_ac579202dcb6c5 1-119
+internal/nodeagent/egress_dns.go
+  s_dbd716ca7e0012::t_1df5c538b1032d 31-35,122,144-148,168-178,227
+internal/nodeagent/suspension.go
+  s_dbd716ca7e0012::t_2559f20348a49c 195
+internal/guestproxy/policy.go
+  s_dbd716ca7e0012::t_d0146ce316f097 112-116
+cmd/vmm-helper/broker_policy_test.go
+  s_dbd716ca7e0012::t_67823a00755720 160,171
+  s_dbd716ca7e0012::t_4b9f27128755bc 1-90,93-159,172,174-180
+  s_dbd716ca7e0012::t_3bac900b3375d5 173
+  s_dbd716ca7e0012::t_892f6f6a9d37bf 161-162,164-170
+  s_dbd716ca7e0012::t_47f2c70efccd7a 163
+  s_dbd716ca7e0012::t_0d4195f74c4c39 91-92
+internal/egress/types.go
+  s_dbd716ca7e0012::t_ba1c1633bb7460 22-26,94-103,109-111,113-116,122-124,129-137,145-159,172,186-191,196-209
+  s_dbd716ca7e0012::t_4f6c0d20d437a4 12-21
+internal/server/checkpoints.go
+  s_dbd716ca7e0012::t_4f6c0d20d437a4 71-83
+  s_dbd716ca7e0012::t_5b37dbd578376e 7,84-87,105-113,189-191,197
+internal/cli/ux_ergonomics_test.go
+  s_dbd716ca7e0012::t_366e7c2460e2a2 823
+  s_dbd716ca7e0012::t_c88505f09cc299 731-822,824-834
+internal/cli/lifecycle.go
+  s_7472b0fa89be9c::t_781996873274ec 558
+  s_dbd716ca7e0012::t_fb9bdb9aa420e4 17,22,25-35,145-146,164,182,211-247,259,385,391-394,402-418,471,480-496,541-557,559-560
+internal/nodeagent/config.go
+  s_dbd716ca7e0012::t_81bb6635e2fb9e 10,44
+internal/egressbroker/secret.go
+  s_dbd716ca7e0012::t_3701797f000699 1-109
+internal/server/nodes.go
+  s_dbd716ca7e0012::t_d7d2469c0db7c9 85
+internal/egress/compile.go
+  s_dbd716ca7e0012::t_3b348460b8f386 39,81-85,183-188,195-216,220
+internal/cli/ops_host_test.go
+  s_dbd716ca7e0012::t_a1c9f08a3c23be 1127-1148,1166-1167,1183-1220
+  s_dbd716ca7e0012::t_68422504c1a6a4 1087-1126,1149-1165,1168-1182,1221
+internal/nodeagent/executor.go
+  s_dbd716ca7e0012::t_0b4581d3e5a552 9,360-372,378-381,392-394,398-415,530-534,536,538,854
+internal/envd/server.go
+  s_dbd716ca7e0012::t_fbad95cf37f50a 70,392,446-452,481
+  s_dbd716ca7e0012::t_7a57c5801a7b9a 485-488
+  s_dbd716ca7e0012::t_dba12ee15d10a9 47-48,80-81,147-154,172-173,248-253,391,438-445,453-454,480,482-484,489
+  s_7472b0fa89be9c::t_b3af4b5bb3d645 490
+internal/egressbroker/dial.go
+  s_dbd716ca7e0012::t_fc97ff36ad89ae 1-183
+  s_dbd716ca7e0012::t_5ad354bf2011f8 184-186
+internal/worker/bootstrap.go
+  s_dbd716ca7e0012::t_6d66445f6146ba 21-37,41-44,48-51,53-56,60-61,92-129,149-153
+  s_dbd716ca7e0012::t_215db2a6f5e80a 52,57-59,177-185,191-207
+internal/worker/fc_egress_test.go
+  s_dbd716ca7e0012::t_d91517c49c2360 7-8,12
+  s_dbd716ca7e0012::t_fd02eb7f79ac9d 109-257,267-297
+  s_dbd716ca7e0012::t_167e97cc9a6ee6 258-266,298-301,303-305,307-313,315-319,323-394
+  s_dbd716ca7e0012::t_3ac40b27233d5a 320
+  s_dbd716ca7e0012::t_f0753a14dcae13 395
+  s_dbd716ca7e0012::t_72e3d88b3cb2b7 302,306,314,321-322
+  s_dbd716ca7e0012::t_c5e38eafa333c1 396-397
+internal/egress/credential_test.go
+  s_dbd716ca7e0012::t_27883866c484c0 1-204
+internal/server/egress.go
+  s_dbd716ca7e0012::t_2d47b3c13e924e 57-59
+internal/egressbroker/transparent_test.go
+  s_dbd716ca7e0012::t_4f6c0d20d437a4 144-146,148-149
+  s_dbd716ca7e0012::t_d40672d137fe7c 653-657
+  s_dbd716ca7e0012::t_95282d3b11b1a3 376-383,410-429,483,517,521,530,627-652,658,776-800,802-803,822
+  s_dbd716ca7e0012::t_43442ec6f361e1 659
+  s_dbd716ca7e0012::t_d62d5fcb0d1267 1-143,147,150-375,384-409,430-482,484-516,518-520,522-529,531-626,660-775,801,804-821,823-850
+  s_dbd716ca7e0012::t_52d9561c387896 851-853
+internal/egressbroker/ca_test.go
+  s_dbd716ca7e0012::t_49853d043026a2 1-143
+internal/vmm/firecracker/domain_query.go
+  s_7472b0fa89be9c::t_a778339073b90e 92-93,95
+  s_dbd716ca7e0012::t_d0cf0859c6a9a7 34
+  s_dbd716ca7e0012::t_bf1146208e22eb 29-33,46-64,68-70,74,80-91,94
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "03c38b5d7415629be55247793cd8eee158c946b3",
+  "prompts": {},
+  "sessions": {
+    "s_7472b0fa89be9c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ec3b15c5-6430-45b5-a25b-8355eb133d14",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_dbd716ca7e0012": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "5c1fed81-e51c-4681-b3bb-4cf186073fdf",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

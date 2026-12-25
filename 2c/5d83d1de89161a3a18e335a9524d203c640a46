@@ -1,0 +1,23 @@
+cmd/node-agent/main_test.go
+  s_e6f2c3b0f119e2::t_36fa6ee0032ed4 1-42,44,46-108,111-125,128-129
+  s_e6f2c3b0f119e2::t_7aeda529437794 43,45
+  s_e6f2c3b0f119e2::t_6309f2bce717f1 109-110,126-127
+cmd/node-agent/main.go
+  s_e6f2c3b0f119e2::t_d667100443bf12 7,30-34,40,45
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2c5d83d1de89161a3a18e335a9524d203c640a46",
+  "prompts": {},
+  "sessions": {
+    "s_e6f2c3b0f119e2": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "63fc7bd9-4264-4a1f-bd27-a5efc4e03bc4",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

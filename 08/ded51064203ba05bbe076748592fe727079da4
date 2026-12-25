@@ -1,0 +1,32 @@
+internal/server/nodes.go
+  s_47da8e800dc6a8::t_be7cfaa482b189 44
+internal/store/store.go
+  s_47da8e800dc6a8::t_4e7b4699229554 1,70
+operations/controller-ha-contract.md
+  s_47da8e800dc6a8::t_fb53dcddd96be7 57
+internal/store/configuration_publication.go
+  s_47da8e800dc6a8::t_d40299aa5cb5c4 58
+internal/store/nodes.go
+  s_47da8e800dc6a8::t_7b7a39beaae969 111,204-206,230,321
+internal/store/schema.go
+  s_47da8e800dc6a8::t_403e144672e3a8 35,39,43-44,50-57,61,100-106
+internal/store/postgres_test.go
+  s_47da8e800dc6a8::t_374580052f8ef0 204
+  s_47da8e800dc6a8::t_e38ac4912becc4 226-257
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "08ded51064203ba05bbe076748592fe727079da4",
+  "prompts": {},
+  "sessions": {
+    "s_47da8e800dc6a8": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "15fbca65-87d7-4ec6-a3b5-b4e21c262d7a",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

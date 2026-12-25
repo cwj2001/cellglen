@@ -1,0 +1,27 @@
+docs/guides/templates.md
+  s_991d84a2a9a5bb::t_5f0f4f601a84c4 23,52
+docs/reference/api.md
+  s_991d84a2a9a5bb::t_e6abfd8f205d66 244
+docs/guides/credentials.md
+  s_991d84a2a9a5bb::t_68fafd704f217b 96
+docs/diagrams/configuration-map.mmd
+  s_991d84a2a9a5bb::t_6e5a8fd1690d78 3,5-7
+docs/getting-started/installation.md
+  s_991d84a2a9a5bb::t_7477477dd570d4 13,55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "59c7f72007da91af9c57537ac43ca4ed02b48691",
+  "prompts": {},
+  "sessions": {
+    "s_991d84a2a9a5bb": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "c57a1228-2aeb-43bc-ace1-f958557132bb",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

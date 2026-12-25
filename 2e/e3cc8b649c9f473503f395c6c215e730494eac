@@ -1,0 +1,55 @@
+validation/sdk-python/test_doc_examples.py
+  s_87977de2ff55fb::t_ffc9a4dd141e8a 1-86,88-193,195-270,272-281,284-294
+  s_87977de2ff55fb::t_b1f454c4da455a 87,194,271,282-283
+validation/sdk-python/test_network_selectors.py
+  s_87977de2ff55fb::t_5c400ae9eca46a 2-5,17-32,41-45,48-92,94-117
+  s_87977de2ff55fb::t_99f58b326e9a1c 93
+validation/sdk-python/bridge.mjs
+  s_87977de2ff55fb::t_a5066814ff0af2 230-231
+validation/sdk-python/network_selectors.py
+  s_87977de2ff55fb::t_6796fa9cd6e505 9,18-21,26-31,33-35,44-91,93-102,104-109,143,145,154-156,165-175,179-195,201,211,224-225,231,238-243
+docs/examples/first-sandbox.py
+  s_87977de2ff55fb::t_f898dbf5b518cc 1-316
+docs/reference/compatibility.md
+  s_87977de2ff55fb::t_945f9592683d03 7-78,91,95,105,117,127-131
+validation/sdk-python/network_selectors_integration.py
+  s_87977de2ff55fb::t_63e47294f03e31 17,26,34-37,42,67-72,74-78,83,86-87,131,136-143,147-148,152-153,156,163,168,232,241,243,251
+validation/sdk-python/case-plan.json
+  s_87977de2ff55fb::t_67575363af54ac 3-18,20-37,39-99,101-127,133-153,158-177,182-197,202-218,221-245
+validation/sdk-python/watch_resources.py
+  s_87977de2ff55fb::t_c61c1b83a7d588 258-259
+validation/sdk-python/README.md
+  s_87977de2ff55fb::t_9a0499ca0c6a14 20,120,122-132,137-139,177-178,265-268,280-283,334,339-347,498-507,542-549,560-563,573,575-583,598-599,602-612,615-618
+  s_634dd0012a9765::t_e7f9a8327ceb78 619
+validation/sdk-python/test_official_harness.py
+  s_87977de2ff55fb::t_692fa2edc020bd 129
+  s_87977de2ff55fb::t_90a26ea0080d07 1-128,130-172
+validation/sdk-python/run.py
+  s_87977de2ff55fb::t_3342b58f483577 10,106-107
+docs/examples/first-sandbox-async.py
+  s_87977de2ff55fb::t_57524f42cce4ec 1-323
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2ee3cc8b649c9f473503f395c6c215e730494eac",
+  "prompts": {},
+  "sessions": {
+    "s_634dd0012a9765": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f4a94a0d-10be-4f13-b84f-3e0490deb592",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_87977de2ff55fb": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7b73a46c-0226-4b95-94f3-4ee3c2e0e6e8",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

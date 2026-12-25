@@ -1,0 +1,21 @@
+cmd/vmm-helper/main.go
+  s_eb97da99c3e504::t_ad9380f1daf4fc 272,295-297,299,312,317-323
+cmd/vmm-helper/network_policy_test.go
+  s_eb97da99c3e504::t_8a93d508521edd 241-259
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ba3430f27e25e51de09edd3cbab01fb1d99efc61",
+  "prompts": {},
+  "sessions": {
+    "s_eb97da99c3e504": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c471-2c12-75ed-9fcf-56e179eaeda2",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

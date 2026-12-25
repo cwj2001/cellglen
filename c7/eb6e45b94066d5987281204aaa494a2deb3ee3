@@ -1,0 +1,72 @@
+docs/guides/application-http.md
+  h_80542e13e8372a 106-108
+docs/reference/api.md
+  h_80542e13e8372a 144,378-379,386
+docs/reference/configuration.md
+  h_80542e13e8372a 228-229
+docs/reference/limits.md
+  h_80542e13e8372a 21
+internal/datagateway/handler.go
+  h_80542e13e8372a 59-64,67,88,92-93,96-101
+internal/datagateway/stream_test.go
+  h_80542e13e8372a 1-286
+internal/guestproxy/stream.go
+  h_80542e13e8372a 1-464
+internal/guestproxy/stream_test.go
+  h_80542e13e8372a 1-895
+internal/guestproxy/stream_transport.go
+  h_80542e13e8372a 1-175
+internal/guestproxy/stream_transport_test.go
+  h_80542e13e8372a 1-722
+internal/nodeagent/agent.go
+  h_80542e13e8372a 35,122,347-348,357,359-360,363-366,451
+internal/nodeagent/client.go
+  h_80542e13e8372a 47
+internal/nodeagent/data.go
+  h_80542e13e8372a 55-58,103,111-112,114,117-123,126-162,176-181
+internal/nodeagent/data_client.go
+  h_80542e13e8372a 8,37
+internal/nodeagent/data_stream.go
+  h_80542e13e8372a 1-199
+internal/nodeagent/data_stream_clock_linux.go
+  h_80542e13e8372a 1-86
+internal/nodeagent/data_stream_http_test.go
+  h_80542e13e8372a 1-331
+internal/nodeagent/data_stream_lifetime_test.go
+  h_80542e13e8372a 1-564
+internal/nodeagent/data_stream_test.go
+  h_80542e13e8372a 1-612
+internal/nodeagent/executor.go
+  h_80542e13e8372a 571-573,967-969
+internal/nodeagent/export_stream_test.go
+  h_80542e13e8372a 1-70
+internal/nodeagent/lifetime.go
+  h_80542e13e8372a 85,101,132-144,147-149
+internal/nodeagent/suspension.go
+  h_80542e13e8372a 261
+operations/README.md
+  h_80542e13e8372a 53-60,84-144
+validation/http-publication/guest-app/main.go
+  h_80542e13e8372a 30-37,131-133
+validation/http-publication/guest-app/stream.go
+  h_80542e13e8372a 1-398
+validation/http-publication/guest-app/stream_test.go
+  h_80542e13e8372a 1-564
+validation/http-publication/owner.py
+  h_80542e13e8372a 1286-1287
+validation/http-publication/run_contract.py
+  h_80542e13e8372a 284-285
+validation/http-publication/test_run_contract.py
+  h_80542e13e8372a 59-60
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c7eb6e45b94066d5987281204aaa494a2deb3ee3",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

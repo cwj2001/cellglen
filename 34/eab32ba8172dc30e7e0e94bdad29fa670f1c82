@@ -1,0 +1,720 @@
+internal/nodeagent/diagnostic_staging.go
+  s_4edfb61df20b10::t_da06015e506b5b 1-2,7-10,12-25,34-35,37-74,77-83
+  s_4edfb61df20b10::t_728effc6207947 3-6,11
+  s_4edfb61df20b10::t_4b05db27e58ebf 26-33,36,75-76
+internal/staging/staging.go
+  s_732e17047ccc19::t_a12ddff1dbcce0 1-82
+internal/checkpointstore/reader.go
+  s_c7ef3ffc08a71f::t_3cc495b66a314a 1-77
+  s_c7ef3ffc08a71f::t_bda6c6cb7b23d7 78-80
+  s_535d3ab980ae14::t_cc8a2703278985 81-96
+internal/nodeagent/diagnostic_staging_test.go
+  s_4edfb61df20b10::t_002da4c74f327c 7,160-186
+  s_4edfb61df20b10::t_639727d24a2e21 1-6,8-17,19-26,28-132,188
+  s_4edfb61df20b10::t_9af454e745390f 18,27,133-159,187
+  s_4edfb61df20b10::t_74988ba4fb8a0b 189-191
+  s_535d3ab980ae14::t_2d398fcf939551 192
+internal/worker/staging_recovery_start.go
+  s_f49fefd51ea1f8::t_394ce0042d8121 1-20
+  s_f49fefd51ea1f8::t_c59b95312a733f 21-23
+  s_732e17047ccc19::t_63ee94dc3e1c79 24-32
+internal/worker/staging_metadata_test.go
+  s_f49fefd51ea1f8::t_be7268639542e7 1-31,33-57
+  s_f49fefd51ea1f8::t_7bbb87960457f7 32
+  s_f49fefd51ea1f8::t_49a6046adecc36 58-60
+  s_732e17047ccc19::t_6e77abd15f4daf 61-114
+internal/worker/staging_control_decision.go
+  s_f49fefd51ea1f8::t_94fa6a361ca7ee 1-53
+  s_f49fefd51ea1f8::t_a8aaa97b1d99eb 54-56
+  s_732e17047ccc19::t_bc983fa1e0350f 57-63
+internal/worker/staging_control_origin_test.go
+  s_f49fefd51ea1f8::t_6529eaee5deb26 1-24
+  s_f49fefd51ea1f8::t_cfa43171b72b07 25-27
+  s_535d3ab980ae14::t_856fe1027a0eb6 28-34
+operations/README.md
+  s_4edfb61df20b10::t_0bf4cac752ddde 26-29,31,36-39,41,45,50,53-56,58-62,74,76,78
+  s_4edfb61df20b10::t_12a447ff12baee 30,32,40,44,46,48-49,51,57,64-65
+  s_4edfb61df20b10::t_11b1923861c0b9 42-43,47,66-73
+  s_4edfb61df20b10::t_78e1cba130c60f 172-173
+  s_4edfb61df20b10::t_50a6d189b1d8ed 33-35
+  s_4edfb61df20b10::t_06e2d09784486f 52
+  s_4edfb61df20b10::t_4e57e96535b3b9 63
+  s_4edfb61df20b10::t_e9b98b29b54f70 75
+  s_4edfb61df20b10::t_071ca393438b4e 77
+  s_4edfb61df20b10::t_85d9d910629dfb 79
+  s_9b8faa00660180::t_43c13d91b923a5 5
+internal/nodeagent/checkpoint_staging_test.go
+  s_c7ef3ffc08a71f::t_35f98ea459abcd 24,33,73-75,80,103-104,106-107,249-251
+  s_c7ef3ffc08a71f::t_c76895cbc6f4dd 10-11,34,69,162,209-230,246
+  s_1693a6ab7de11f::t_f1911c8080592e 5-6,9,12-17,48-63,105,114
+  s_c7ef3ffc08a71f::t_ad39537f228549 7,35-47,79,81-102,325-334
+  s_1693a6ab7de11f::t_05a5135e80f8d2 26
+  s_1693a6ab7de11f::t_b521e3c02c7163 204
+  s_c7ef3ffc08a71f::t_d544d0bbf31bea 121-122,248,252-283,285-324,335
+  s_c7ef3ffc08a71f::t_2d07967398c7b6 1-4,8,18-23,27-32,64-68,70-72,76-78,108,115-118,123,125-140,143-145,147-155,159-161,163-177,182-203,205-206,231,240-245,247
+  s_c7ef3ffc08a71f::t_19bc778b4eeee7 178-181
+  s_c7ef3ffc08a71f::t_1fce166f09ebca 207-208,232-239
+  s_1693a6ab7de11f::t_bf3c9d0f1e7d93 336-439
+  s_c7ef3ffc08a71f::t_e97a1b7bc4b21c 119-120
+  s_c7ef3ffc08a71f::t_82dd2336aca32f 124
+  s_c7ef3ffc08a71f::t_15a0b289071b67 141-142
+  s_c7ef3ffc08a71f::t_463ea8467d822f 146
+  s_c7ef3ffc08a71f::t_026d5691086b9f 156-158
+  s_1693a6ab7de11f::t_b078ce78a377ba 440-442
+  s_535d3ab980ae14::t_f7a72b0e363492 25,109-113,443-497
+internal/worker/staging_stopped.go
+  s_f49fefd51ea1f8::t_e9218a9c3a58c4 1-32
+  s_f49fefd51ea1f8::t_078a303354b1fd 33-35
+  s_732e17047ccc19::t_52405bb8d54265 36-70
+internal/worker/staging_qualification_paired_test.go
+  s_1693a6ab7de11f::t_31e973595d094e 190,192-206,290
+  s_1693a6ab7de11f::t_1d299b106505b3 45
+  s_1693a6ab7de11f::t_9525146f2ebe0b 82
+  s_1693a6ab7de11f::t_f7b7f5e11730e4 77
+  s_1693a6ab7de11f::t_580a2f0ef57f31 116,119,125,129,132,135
+  s_1693a6ab7de11f::t_eb6a72087444f1 1-6,8-9,11-19,22-25,27,31-38,49-50,57,61-64,66-69,71-75,78-79,84-94,98-102,111-115,117-118,120-124,126-128,130-131,133-134,136-145,164-165
+  s_1693a6ab7de11f::t_93515b2621bc46 7,10,39-42,65,207-236
+  s_1693a6ab7de11f::t_fffbd0d6782ae0 179
+  s_1693a6ab7de11f::t_71170fb6931310 95-97,103
+  s_1693a6ab7de11f::t_5c5acfdb38f155 105-110,237-238,240-260,263-267,274-281,288-289
+  s_1693a6ab7de11f::t_a191f66acddd8a 147-148,150-163
+  s_1693a6ab7de11f::t_ec35c93cb10205 76,81,83
+  s_1693a6ab7de11f::t_b7c739c547a1c3 43-44,46-48
+  s_1693a6ab7de11f::t_35d30bef23c2d8 80,104,146,149
+  s_1693a6ab7de11f::t_360fe17a890458 20-21,26,28-30,51-56,58-60,166-178,180-189,262,268-273,282-287
+  s_1693a6ab7de11f::t_c10743d66f718b 70
+  s_1693a6ab7de11f::t_1eadb15dfd3c83 191
+  s_1693a6ab7de11f::t_5add718d7a8e6b 239
+  s_1693a6ab7de11f::t_b7e85cd2673e2e 261
+internal/checkpointstore/filesystem.go
+  s_c7ef3ffc08a71f::t_9546d03a6ed81c 107-109,122,140,146,150,164-168,171,173,178,214-215
+  s_c7ef3ffc08a71f::t_d459d571869de2 159
+  s_9b8faa00660180::t_34822ee77f2870 160,169-170,220-221
+internal/nodeagent/checkpoint_sqlite.go
+  s_c7ef3ffc08a71f::t_a3c3836d3d21a5 7-8,14,52-72,75-90,96-101,106-112,116,182,185,187
+  s_c7ef3ffc08a71f::t_6177c7d9d3f7b2 15
+  s_c7ef3ffc08a71f::t_b1d4f10158dd86 73-74
+  s_c7ef3ffc08a71f::t_f7ee34019951cd 113-115
+  s_c7ef3ffc08a71f::t_a56f39940dac22 117
+  s_c7ef3ffc08a71f::t_6c5c9315e33b98 183-184
+  s_c7ef3ffc08a71f::t_6dbf92790e4754 186
+  s_c7ef3ffc08a71f::t_c4af2f18318112 148-151
+internal/worker/staging_scope_guard.go
+  s_f49fefd51ea1f8::t_88439b052ec294 1-22
+  s_f49fefd51ea1f8::t_c0bc99260fdc2c 23-25
+  s_732e17047ccc19::t_984602d4250c8f 26
+internal/checkpointstore/reader_test.go
+  s_c7ef3ffc08a71f::t_33eb06b10f270a 1-65
+  s_c7ef3ffc08a71f::t_376eeb6e919209 66-68
+  s_535d3ab980ae14::t_5c6ddb37510e12 69-116
+internal/checkpointstore/types.go
+  s_c7ef3ffc08a71f::t_9beac6d8a1e2c3 13,88-101,103-105
+  s_c7ef3ffc08a71f::t_3512a18763ee98 106-107
+  s_c7ef3ffc08a71f::t_a1b1733be42a37 114
+internal/checkpointstore/protected.go
+  s_c7ef3ffc08a71f::t_96f8b4ca48fb30 1-10,15,17-21,23-26,36-37,40-48,50-67,69-70
+  s_c7ef3ffc08a71f::t_62979d701def6c 11-14,16,22,27-35,49,68
+  s_c7ef3ffc08a71f::t_b7eadb8fc89c18 38-39
+  s_c7ef3ffc08a71f::t_a3e23aaeec35e8 71-73
+  s_535d3ab980ae14::t_3024421a9c3b19 74-81
+internal/worker/staging_transfer_guard_test.go
+  s_f49fefd51ea1f8::t_5fb9d856b684ec 1-4,6-53
+  s_f49fefd51ea1f8::t_cd35bb960b7d1a 5
+  s_f49fefd51ea1f8::t_8de4459945f1b3 54-56
+  s_732e17047ccc19::t_945babdac67e11 57-166
+internal/server/diagnostic_staging_test.go
+  s_4edfb61df20b10::t_d3f522a641677b 1-69
+cmd/node-agent/main.go
+  s_f49fefd51ea1f8::t_4b2791c61004de 5,19,28-35,40,43,46
+  s_f49fefd51ea1f8::t_8ed787e9de0e3a 41-42
+  s_f49fefd51ea1f8::t_93eedc77c19ab0 44-45
+internal/worker/staging_config_test.go
+  s_f49fefd51ea1f8::t_50e63b32193290 1-3,5,7,9-17,24-69,71-92,147
+  s_f49fefd51ea1f8::t_c2ae6c063fba27 4,6,8,93-96,102-104,109-128,130-132,134-146
+  s_f49fefd51ea1f8::t_606f6b22fcd104 18-23,70
+  s_f49fefd51ea1f8::t_0fc622d0038e40 97-101,105-108,129,133
+internal/nodeagent/paired_checkpoint.go
+  s_c7ef3ffc08a71f::t_d509eea5fb8a2b 149-151,156
+  s_c7ef3ffc08a71f::t_1b982a7a9b9bf1 46
+  s_c7ef3ffc08a71f::t_7c5b9a83fbc864 43-45
+  s_c7ef3ffc08a71f::t_b306161c6363ba 152-155
+  s_732e17047ccc19::t_985080efca5b10 38-42,174-176,198,289-290,440
+internal/worker/staging_restart.go
+  s_f49fefd51ea1f8::t_f7e4ebfa112141 1-54
+  s_f49fefd51ea1f8::t_c33f56500deff7 55-57
+  s_732e17047ccc19::t_d9c20d7707a437 58-191
+internal/worker/staging_transfer.go
+  s_f49fefd51ea1f8::t_26c3cac1cdc2b9 138-139
+  s_f49fefd51ea1f8::t_e7eca1bfb5cb85 155-169,329-340
+  s_f49fefd51ea1f8::t_e92013633224a7 1-137,140-154,170-261,264-266,271-272,274-328,341-410
+  s_f49fefd51ea1f8::t_fb916f1076aa3d 262-263
+  s_f49fefd51ea1f8::t_b95ea1582910a0 267-270
+  s_f49fefd51ea1f8::t_9ac7834fcff13a 273
+  s_f49fefd51ea1f8::t_2c73499cc8ef82 411-413
+  s_732e17047ccc19::t_f129133af1b11c 414-416
+internal/worker/staging_control.go
+  s_f49fefd51ea1f8::t_84ad6141719c27 1-12,14-62,64-121,123-128,130-143,148-152,154-281,287,292,299,301,304-315
+  s_f49fefd51ea1f8::t_1d9aa9cb635929 282-284
+  s_f49fefd51ea1f8::t_82900f2b7bf7ee 13
+  s_f49fefd51ea1f8::t_3e2711c6afa0e0 63
+  s_f49fefd51ea1f8::t_1c82fc6fe7dcbe 122
+  s_f49fefd51ea1f8::t_115404f23b1795 129
+  s_f49fefd51ea1f8::t_898617e46a8792 144-147
+  s_f49fefd51ea1f8::t_f3317586268bd4 153
+  s_f49fefd51ea1f8::t_4f14f16de42b2d 285-286
+  s_f49fefd51ea1f8::t_4c53910337cf7d 288-291
+  s_f49fefd51ea1f8::t_3ad37b26a51832 293-298
+  s_f49fefd51ea1f8::t_94ca44ab39c2ed 300
+  s_f49fefd51ea1f8::t_e7446c9fcd1c43 302-303
+  s_f49fefd51ea1f8::t_12f5f78315e38f 316-317
+internal/nodeagent/staging_metadata.go
+  s_732e17047ccc19::t_8ac5bba5712e59 1-37
+validation/sdk/acceptance.mjs
+  s_732e17047ccc19::t_7d0bb27555d35d 327-328
+  s_732e17047ccc19::t_d76116bbd99d24 539
+  s_732e17047ccc19::t_a1288593b05d8d 331
+internal/worker/staging_bootstrap.go
+  s_f49fefd51ea1f8::t_254ba0cbc63957 1-57
+  s_f49fefd51ea1f8::t_9e792d9be2eaaa 58-60
+  s_732e17047ccc19::t_bca1e833f8644f 61-166
+internal/worker/staging_qualification_cli_test.go
+  s_1693a6ab7de11f::t_4dcbdeca70e4db 1-64,66-116,120-172
+  s_1693a6ab7de11f::t_4e72d642acf42c 65
+  s_1693a6ab7de11f::t_26d4487be530d6 117-119
+  s_1693a6ab7de11f::t_659e316e1ab123 173-175
+  s_535d3ab980ae14::t_cbf1ca4a5dbfb5 176-278
+internal/worker/staging_metadata.go
+  s_f49fefd51ea1f8::t_2f39f6fd46238d 8,20-32,81-82,85-89
+  s_f49fefd51ea1f8::t_a3f72c5d0b529c 7
+  s_f49fefd51ea1f8::t_9175e3a97303a0 33-35,37-49,53,55-58,60-72,75-78,93-94
+  s_f49fefd51ea1f8::t_85f6475160094a 1-6,9-19,36,50-52,54,59,73-74,79-80,83-84,90-92,95
+  s_f49fefd51ea1f8::t_113aea431fc026 96-98
+  s_732e17047ccc19::t_cfbb064ec8dbe1 99-242
+internal/worker/staging_sqlite_external.go
+  s_f49fefd51ea1f8::t_f8dd27ef05a601 1-5
+internal/nodeagent/checkpoints_test.go
+  s_c7ef3ffc08a71f::t_5e36771d57e48d 12,270,451,502-525
+internal/worker/staging_config.go
+  s_f49fefd51ea1f8::t_91123a1ebfb2d5 117-119,127-132
+  s_f49fefd51ea1f8::t_66fdf59de74d7e 17,36,47-50,68-72
+  s_f49fefd51ea1f8::t_892e0eae667857 22-24,26-27,29,169-172,179
+  s_f49fefd51ea1f8::t_6bf9514429badc 12
+  s_f49fefd51ea1f8::t_cea0a6a44115ef 25,97-100,161,174-178
+  s_f49fefd51ea1f8::t_cbcecff5d2ab87 1-11,13-16,18,28,30-35,38-46,51-67,73-89,93-94,101-116,120-126,133-142,149-151,153-154,156-160,163-168,180,186-200
+  s_f49fefd51ea1f8::t_1efbf011c3fc51 90-92,152,155,162,173,181-185
+  s_f49fefd51ea1f8::t_ede8350d262c67 143-148
+  s_f49fefd51ea1f8::t_c768585e7abc99 37,95-96
+  s_f49fefd51ea1f8::t_2577e6b5ab0a5d 19-21
+  s_f49fefd51ea1f8::t_8beb4da268682e 201-203
+  s_732e17047ccc19::t_4ee0d2ccf587bf 204-241
+internal/worker/staging_environment_linux.go
+  s_f49fefd51ea1f8::t_c9d71084b13cc8 1-16,18-23,26-41
+  s_f49fefd51ea1f8::t_aa58c24da0a627 17
+  s_f49fefd51ea1f8::t_a0af07a9f2538a 24
+  s_f49fefd51ea1f8::t_683bf17b4ec19a 25
+  s_f49fefd51ea1f8::t_dc0a89f63375f0 42-44
+  s_732e17047ccc19::t_4e86db2989a2b9 45-71
+internal/staging/snapshot.go
+  s_732e17047ccc19::t_13a80c0da21934 1-48
+internal/worker/staging_qualification_backend_test.go
+  s_1693a6ab7de11f::t_fecae00efe4db9 47,54-60
+  s_1693a6ab7de11f::t_f5c6f253873a35 1-46,48-53,61-125
+  s_1693a6ab7de11f::t_9b05f992d8b162 126-128
+  s_535d3ab980ae14::t_6f7b971127b132 129-149
+internal/nodeagent/paired_checkpoint_test.go
+  s_c7ef3ffc08a71f::t_8dfc9ad52fda52 4,204,315-335,346-350
+  s_c7ef3ffc08a71f::t_672b655dce9fad 14-15,203,207,210,214,216,219,221,223,227,230,238,241,244,246,248,338,341,343,351-479
+  s_c7ef3ffc08a71f::t_02b1e5443fe839 11,251-314
+  s_c7ef3ffc08a71f::t_752112fb1a8574 201-202
+  s_c7ef3ffc08a71f::t_71d790a4a269ab 205-206
+  s_c7ef3ffc08a71f::t_8eb1529e7a8529 208-209
+  s_c7ef3ffc08a71f::t_697293da4aaa30 211-213
+  s_c7ef3ffc08a71f::t_fd545d024ef20c 215
+  s_c7ef3ffc08a71f::t_cf4f5c3ea8b5ab 217-218
+  s_c7ef3ffc08a71f::t_c85868152fba84 220
+  s_c7ef3ffc08a71f::t_0462eabae8969b 222
+  s_c7ef3ffc08a71f::t_074d56bfdb4488 224-226
+  s_c7ef3ffc08a71f::t_f72fd0290485c1 228-229
+  s_c7ef3ffc08a71f::t_619fae9ed85895 231-233,235-237
+  s_c7ef3ffc08a71f::t_8b66eb29944c42 239-240
+  s_c7ef3ffc08a71f::t_3bc7e2409a304e 242-243
+  s_c7ef3ffc08a71f::t_08601bad67c462 245
+  s_c7ef3ffc08a71f::t_cc8fe743fdbee9 247
+  s_c7ef3ffc08a71f::t_2e1f5846e80c56 249-250
+  s_c7ef3ffc08a71f::t_e1b09362af562f 336-337
+  s_c7ef3ffc08a71f::t_1b87a07a92e9ce 339-340
+  s_c7ef3ffc08a71f::t_094482fd89bf6d 342
+  s_c7ef3ffc08a71f::t_965dc17c144b93 344-345
+  s_732e17047ccc19::t_e8d7b4877c78bf 234
+internal/nodeagent/checkpoint_fixture_test.go
+  s_c7ef3ffc08a71f::t_700beca9f17ba4 34,90-92
+  s_c7ef3ffc08a71f::t_78b725af7edd9c 17,197,199
+operations/cache-budget-contract.md
+  s_4edfb61df20b10::t_df22bd00b30fa0 5
+internal/checkpointstore/protected_test.go
+  s_c7ef3ffc08a71f::t_e27a71560b4eb4 1-30
+  s_c7ef3ffc08a71f::t_04b0c2b596a46e 31-33
+  s_535d3ab980ae14::t_8bdbcb1146f7e9 34-39
+internal/worker/staging_control_types.go
+  s_f49fefd51ea1f8::t_51ac7133bfd292 1-32,37-72
+  s_f49fefd51ea1f8::t_70da128c31e880 33-36
+  s_f49fefd51ea1f8::t_2228738ab68ebf 73-75
+  s_732e17047ccc19::t_60e6c91cfa4f92 76-88
+internal/worker/staging_quota_linux.go
+  s_f49fefd51ea1f8::t_9cd2bf37c15642 25-28,56-57
+  s_f49fefd51ea1f8::t_abbc63a47eb69c 1-4,6-23,29-39,45-55,58-62,65,74-86,88-91,93-98,101-118
+  s_f49fefd51ea1f8::t_486b74577a7ce0 63-64,66-73,87,92
+  s_f49fefd51ea1f8::t_bfc19256483935 5,24,40-44,99-100
+  s_f49fefd51ea1f8::t_6494e4b4153913 119-121
+  s_732e17047ccc19::t_73b0f898d95a2f 122-191
+internal/worker/stopped_pool.go
+  s_f49fefd51ea1f8::t_2c1b67a427606f 31
+  s_f49fefd51ea1f8::t_b41aadf612e00e 28-30
+  s_f49fefd51ea1f8::t_2269826ac5a6bc 32-33
+  s_535d3ab980ae14::t_3b8026bb4b2489 26-27,66-77,81-97,122-127,140-146,158-159,170-181,186-188,211-220
+internal/worker/staging_transfer_guard.go
+  s_f49fefd51ea1f8::t_27d8da4496417f 1-53
+  s_f49fefd51ea1f8::t_80a038c70b89d0 54-56
+  s_732e17047ccc19::t_67f718755ef3d3 57-117
+internal/worker/staging_io.go
+  s_f49fefd51ea1f8::t_eab0f0332c6fe6 1-30
+  s_f49fefd51ea1f8::t_e60c6e09458604 31-33
+  s_732e17047ccc19::t_3c6d93f3ca3195 34-50
+internal/worker/staging_control_sqlite.go
+  s_f49fefd51ea1f8::t_8436c20b61e06c 1-22
+  s_f49fefd51ea1f8::t_a1c4fbd3019f55 23-25
+  s_732e17047ccc19::t_b66a6dc853386d 26-46
+internal/worker/resources.go
+  s_f49fefd51ea1f8::t_16f134ce2a0499 43,79-98
+  s_f49fefd51ea1f8::t_02d443a2f4b09a 107,109,122,125,140-166,168,172-175,191,201-210,215-226,291,352,355,366,793,796,799,807,862
+  s_f49fefd51ea1f8::t_f056557ad95759 104-105
+  s_f49fefd51ea1f8::t_dffaaf90c57984 40-42
+  s_f49fefd51ea1f8::t_6707f7fff6c822 99-100
+  s_f49fefd51ea1f8::t_02054dbeada83c 106
+  s_f49fefd51ea1f8::t_215d77dfef7935 108
+  s_f49fefd51ea1f8::t_2776a1e7cec850 110-111
+  s_f49fefd51ea1f8::t_e2dee2463a7a85 120-121
+  s_f49fefd51ea1f8::t_b3f830784864b5 123-124
+  s_f49fefd51ea1f8::t_daae1e1df32a61 126
+  s_f49fefd51ea1f8::t_69e65ef3af74f3 139
+  s_f49fefd51ea1f8::t_6a1edf928021d2 227-229
+  s_f49fefd51ea1f8::t_20f0ff922b9e6a 292-294
+  s_f49fefd51ea1f8::t_3171325613f37a 353-354
+  s_f49fefd51ea1f8::t_55734e2a04b197 356-358
+  s_f49fefd51ea1f8::t_a079c5b899561d 365
+  s_f49fefd51ea1f8::t_fc4b4fe909214d 367
+  s_f49fefd51ea1f8::t_27a3a4239a2cee 794-795
+  s_f49fefd51ea1f8::t_66d35930eed7ba 797-798
+  s_f49fefd51ea1f8::t_2aaca4a57776e1 800-802,804-806
+  s_732e17047ccc19::t_a8f940841fcb1b 19,230,260,279,295,301,380-390,392-393,481,483,537,567,623,645,803
+internal/worker/staging_control_plan.go
+  s_f49fefd51ea1f8::t_0a675ef6147495 35-36,39,46
+  s_f49fefd51ea1f8::t_b46bc5cd634572 1-34,37-38,40-45,47-48
+  s_f49fefd51ea1f8::t_5e042d56924851 49-51
+  s_732e17047ccc19::t_d6eb2e1e75037b 52-147
+internal/worker/staging_provision.go
+  s_f49fefd51ea1f8::t_fe31f0578a90da 46-47,60,62
+  s_f49fefd51ea1f8::t_afbe3bc7a7d86a 1-4,6-8,10-19,25,31,33,43-44,53-59,61,63-71,89,95-98,102,104-105,110-118
+  s_f49fefd51ea1f8::t_ae7a16664a3c5b 72-80,87-88,94
+  s_f49fefd51ea1f8::t_5b0349f116f6dd 20-24,26-30,32,34-39,41-42,45,48-52,90-93
+  s_f49fefd51ea1f8::t_b5a0c57b9b5e5f 40
+  s_f49fefd51ea1f8::t_3ac3052585dc1b 5
+  s_f49fefd51ea1f8::t_1f8705116f3fbf 9
+  s_f49fefd51ea1f8::t_97ceebb7eb3e0b 81-86
+  s_f49fefd51ea1f8::t_87d8aea301711c 99-101
+  s_f49fefd51ea1f8::t_d762affb2ba242 103
+  s_f49fefd51ea1f8::t_05be389add22ec 106-109
+  s_f49fefd51ea1f8::t_8a9399255fd9f3 119-121
+  s_732e17047ccc19::t_e2d1bb784d3a3c 122-278
+internal/staging/copy.go
+  s_c7ef3ffc08a71f::t_144d6b45584ea8 71-76
+  s_c7ef3ffc08a71f::t_eacfb66f09fd26 4,31,34-42,64-65
+  s_c7ef3ffc08a71f::t_c30f386f1f8f11 1-3,5-30,33,43-63,66-70,77-89
+  s_c7ef3ffc08a71f::t_b064eba9a85eb3 32
+internal/nodeagent/checkpoint_import.go
+  s_c7ef3ffc08a71f::t_b5e2a550316f8c 105,158,162,164-166,171-172,188,190-206,209-217
+  s_c7ef3ffc08a71f::t_06a7751987347a 151-152
+  s_c7ef3ffc08a71f::t_b03faa94237c26 44,168,170,173-174
+  s_c7ef3ffc08a71f::t_b563e599534cd9 103,107
+  s_c7ef3ffc08a71f::t_c17e1756ba42f1 153
+  s_c7ef3ffc08a71f::t_2ded1cc049fa3b 102
+  s_c7ef3ffc08a71f::t_ceac4776f4e1bf 104
+  s_c7ef3ffc08a71f::t_894e52e4e472a9 106
+  s_c7ef3ffc08a71f::t_76c6431163b5ce 149-150
+  s_c7ef3ffc08a71f::t_d6573c5f65a9c2 154-157
+  s_c7ef3ffc08a71f::t_28c9c8caea6513 159-160
+  s_c7ef3ffc08a71f::t_cca9a6be8eeb41 167
+  s_c7ef3ffc08a71f::t_7627cc34bbf053 175-176
+  s_c7ef3ffc08a71f::t_20c76f11583db9 218-220
+  s_c7ef3ffc08a71f::t_39df9d56b6ab34 11,221-224,305
+operations/staging-profile.md
+  s_732e17047ccc19::t_f344551a423ece 1-47
+internal/worker/checkpoint_transfer.go
+  s_c7ef3ffc08a71f::t_dd606b7bb2765b 9,64-68
+internal/nodeagent/staging_config_test.go
+  s_4edfb61df20b10::t_9d5185e48623a1 1-16,18,23,26,29,34-58,71-74,77-94,96-105
+  s_4edfb61df20b10::t_f6a85506615952 20-21,27,64-65
+  s_4edfb61df20b10::t_507aeddf31f3d4 17,22,24-25,28,30-33,59-63,66-70,95
+  s_4edfb61df20b10::t_85405ed1b2d024 19
+  s_4edfb61df20b10::t_6addd467b2bd05 75-76
+internal/worker/staging_qualification_test.go
+  s_1693a6ab7de11f::t_5ccdad8ba8ddce 234,253,257,265
+  s_1693a6ab7de11f::t_4b7e4a27f0b02c 372-373,381-393,568,670-676,697,749-767,769,771-772,774-778,782-791,793-796,800-802
+  s_1693a6ab7de11f::t_71e3da49c075a4 249,255,298,301,314,318,362,396,405,415,418,507,510,516,520,699,702,708,712
+  s_1693a6ab7de11f::t_ec763ee76c003e 190,320-322,331-333,432-434
+  s_1693a6ab7de11f::t_3b7d7afa7ac2a8 247-248,250-251,254,256,258-263,266-270,277,500,504-506,508-509,511-515,517-519,521-526,528-536
+  s_1693a6ab7de11f::t_59a6f6f07b2137 669
+  s_1693a6ab7de11f::t_71273abfd3e891 677-690,692-696,698,700-701,703-707,709-711,713-733,735-746,798
+  s_1693a6ab7de11f::t_9fe09abacfd27f 19,124-132,134,136
+  s_1693a6ab7de11f::t_cfa17730f53f17 39,147
+  s_1693a6ab7de11f::t_48eaedaf8c4019 146
+  s_1693a6ab7de11f::t_d4d666beee3607 275,799,803-806,808-818
+  s_1693a6ab7de11f::t_893e6e210a61f1 472,484,747-748,797
+  s_1693a6ab7de11f::t_82e9f399a9d837 734
+  s_1693a6ab7de11f::t_4238560177b3ba 252,264
+  s_1693a6ab7de11f::t_d27daf9a424ea4 545,547-567,569-587,589-609,624-635,642,645-668
+  s_1693a6ab7de11f::t_bee265ba42cdd6 118-119,123
+  s_1693a6ab7de11f::t_f01bf82ae769cf 412-414,416-417,450
+  s_1693a6ab7de11f::t_8ca15d6e845720 38,40-43,145,164-170,172-173,499,501-503,527,539-544
+  s_1693a6ab7de11f::t_e68c617ab311c5 115,137,152-153
+  s_1693a6ab7de11f::t_bd5ed8eac42924 636-641
+  s_1693a6ab7de11f::t_5dd623fbcfc72a 1-18,20-30,33-37,47-57,61-67,71,82-83,87-94,102-105,138-140,142-143,148,154-163,174-182,184-189,191-192,196-211,213-228,230-233,235-246,278-283,285,287-297,299-300,302-313,315-317,319,323-330,338-349,351-361,363-370,374-380,394-395,397-404,406-411,419-431,435,449,451-454,456-466,469-471,473-483,485-498,537-538
+  s_1693a6ab7de11f::t_66b737a3ad739c 334-337,436-448
+  s_1693a6ab7de11f::t_75698a0a742f05 610-623,644
+  s_1693a6ab7de11f::t_68507194c375a9 79-81
+  s_1693a6ab7de11f::t_fa904913a541c9 96,151,643
+  s_1693a6ab7de11f::t_20cf5dbd420786 768,770,773,779-781,792
+  s_1693a6ab7de11f::t_ca7501a195b64c 141
+  s_1693a6ab7de11f::t_69ac82afe8bda5 807
+  s_1693a6ab7de11f::t_00d660e743bf32 31-32,44-45,72-78,135,171
+  s_1693a6ab7de11f::t_ad62ceaee823c6 193-195
+  s_1693a6ab7de11f::t_1dc2d2b23f9ba8 46,99-101,106,111-114,120-122
+  s_1693a6ab7de11f::t_3d4e57c5bd7ad9 68-70,95,97-98,116-117,133,144,149-150
+  s_1693a6ab7de11f::t_898361f6141dc8 58-60,84-86
+  s_1693a6ab7de11f::t_e8267b3aea1a9c 107-110
+  s_1693a6ab7de11f::t_f5d612785dd7b3 183,229,286,467-468
+  s_1693a6ab7de11f::t_d4bb8ab9658118 212
+  s_1693a6ab7de11f::t_c7bfa5d2181ddf 271-274
+  s_1693a6ab7de11f::t_e277b4ec856e72 276
+  s_1693a6ab7de11f::t_b0dbe6ca9bed21 284
+  s_1693a6ab7de11f::t_14902cd82c8b99 350
+  s_1693a6ab7de11f::t_e40f950ad98930 371
+  s_1693a6ab7de11f::t_3d6cbc09ce0c0e 455
+  s_1693a6ab7de11f::t_df7cd3bdf52583 546
+  s_1693a6ab7de11f::t_931149772b4024 588
+  s_1693a6ab7de11f::t_ef96b092107c8e 691
+  s_1693a6ab7de11f::t_1b2978789d547a 819-821
+  s_535d3ab980ae14::t_db8f5eee4c471c 822
+internal/worker/staging_qualification_suite_test.go
+  s_1693a6ab7de11f::t_c4634b5287f30f 10,32,120,126,142-144,146-148,150-178,180-196,200-207,209-215,383,385-387,416-418,420-422
+  s_1693a6ab7de11f::t_947146806963ef 320-322
+  s_1693a6ab7de11f::t_5112f37c8aac52 1-5,8-9,11-26,31,33-34,40-58,64-82,84,86-87,91-93,95-97,101-119,121-125,127-133,141,145,149,179,208,217-233,235-239,241-242,247-316,323-334,346-355,360-365,375,521
+  s_1693a6ab7de11f::t_440e07b1bea74d 6-7,27-29,216
+  s_1693a6ab7de11f::t_8099524679f500 83,85
+  s_1693a6ab7de11f::t_544f2a296ccfda 59-63,134-140,335,425-483,485-487
+  s_1693a6ab7de11f::t_46b602a426926d 243-245,484
+  s_1693a6ab7de11f::t_6fcd59fe026d7f 419,424,488-496
+  s_1693a6ab7de11f::t_397cf76e9a2d27 366-374
+  s_1693a6ab7de11f::t_3549ef515c1181 30,35-39,376-382,384,388-415,423
+  s_1693a6ab7de11f::t_96d28b0e1bfe8a 88-90,98-100
+  s_1693a6ab7de11f::t_c14365f213e574 94,497-520
+  s_1693a6ab7de11f::t_cd56b57ec11d41 234,240,246,317-319,336-341,345,356-359
+  s_1693a6ab7de11f::t_330b918a981eba 197-199
+  s_1693a6ab7de11f::t_2fb03fbaaa2a4e 342-344
+internal/worker/staging_recovery.go
+  s_f49fefd51ea1f8::t_b61356bd9be041 1-133
+  s_f49fefd51ea1f8::t_debfc8fbcf89c3 134-136
+  s_732e17047ccc19::t_a0cb616d59ddd1 137-349
+internal/worker/staging_anchor.go
+  s_f49fefd51ea1f8::t_d1bdf2dd6a723e 11,18,69
+  s_f49fefd51ea1f8::t_7bc21d4bf65ed8 1-10,12-17,19-68,70-112,115
+  s_f49fefd51ea1f8::t_d209b26f2ffa4a 113-114
+  s_f49fefd51ea1f8::t_ecbdcc59d5f5f2 116-118
+  s_732e17047ccc19::t_22d538758c2fc5 119-239
+internal/worker/staging_transfer_start.go
+  s_f49fefd51ea1f8::t_8e501676d992b7 1-33
+  s_f49fefd51ea1f8::t_1933fa75a60680 34-36
+  s_732e17047ccc19::t_82277c81b9ec49 37-78
+internal/worker/staging_bound_database.go
+  s_f49fefd51ea1f8::t_7f4825f91ec3cd 1-16
+  s_f49fefd51ea1f8::t_0bf39d3b816e7b 17-19
+  s_732e17047ccc19::t_aee418914ec7ce 20-24
+internal/worker/staging_profile_linux.go
+  s_f49fefd51ea1f8::t_29b0b595ad0dc3 1-9,11-12,14-19,21,26-27,31,33-34,43,48,56,60,75-76,81,93,104-106,112,117,128
+  s_f49fefd51ea1f8::t_9c8a301da66442 10,13
+  s_f49fefd51ea1f8::t_cfedbd80cbdfd6 20,22-25,28-30,32,35-42,44,47,49-55,57-59,61-74,77-80,82-92,94-103,107-111,113-116,118-127
+  s_f49fefd51ea1f8::t_1e628a75dbd3b4 45-46
+  s_f49fefd51ea1f8::t_635ab023f2ce8c 129-131
+  s_732e17047ccc19::t_f965484b2ffcd2 132-308
+internal/worker/staging_sqlite_bundled.go
+  s_f49fefd51ea1f8::t_440d3a2670f029 1-5
+internal/nodeagent/paired_restore.go
+  s_c7ef3ffc08a71f::t_5728971e8612f5 20-22
+  s_c7ef3ffc08a71f::t_3cfd634c9e9767 17-19
+  s_732e17047ccc19::t_ed82f2962ffe99 16,33-35,58-60
+internal/worker/staging_authority.go
+  s_f49fefd51ea1f8::t_a5f37f53c95932 48,56,71,122,125-126,132-133,144,266-270,272-279,283,305-315
+  s_f49fefd51ea1f8::t_5070bf73ffe7d8 28-33,77,79-85,87-88
+  s_f49fefd51ea1f8::t_407b811ed31d74 34-36,261-262
+  s_f49fefd51ea1f8::t_04c140f27dbe9f 55,90-96,98,130-131,135-139,143,151
+  s_f49fefd51ea1f8::t_0ae7872bae0d99 244
+  s_f49fefd51ea1f8::t_4241f755ec7a43 6,75-76,99-101,322-323,329-330,334-350
+  s_f49fefd51ea1f8::t_a2445becd1046c 316-321,324,331
+  s_f49fefd51ea1f8::t_2bb247651843cc 13,194-197,205-211,213-215,296-300
+  s_f49fefd51ea1f8::t_6917acf1909699 1-5,7-12,14-27,37-47,49-54,57-70,72-74,78,86,89,97,102-121,123-124,127-129,134,140-142,145-150,152-193,198-204,212,216-243,245-260,263-265,271,280-282,284-295,301-304,325-328,332-333,351-352
+  s_f49fefd51ea1f8::t_ed0130bd9ab4cb 353-355
+  s_f49fefd51ea1f8::t_eca4d1ea163f9f 356-878
+internal/nodeagent/checkpoint_scope.go
+  s_c7ef3ffc08a71f::t_7c202e39dd918e 1-3,5,9,11-13,15-17,19-77,79,82-93,95-128,133-142,147,150-187,191-212,464
+  s_c7ef3ffc08a71f::t_5a77e96a17558c 538,595,688-733,735-761,763-802
+  s_c7ef3ffc08a71f::t_9753b1a5a10d3e 803-902,906-918,923-1005,1007-1010,1018-1027,1032-1061,1066-1070
+  s_c7ef3ffc08a71f::t_cd20e3bf140697 634,919-922,1062-1065
+  s_c7ef3ffc08a71f::t_dfe6575736a559 406,527,530,539-540,544,548,551,555,558,560,565,568,571,574,576,579-580,583,586,589-590,596-597,600,603,608,903,1079,1083,1087,1089,1091,1132-1149
+  s_c7ef3ffc08a71f::t_8d9915003d260e 613,904-905,1006,1011-1017,1028-1031,1077,1093-1131
+  s_c7ef3ffc08a71f::t_e656c47e1f18ca 4,6-7,411-430,434-463
+  s_c7ef3ffc08a71f::t_85318723dfc45a 465-522,531,599,614-633,635-687
+  s_c7ef3ffc08a71f::t_f758ead3af4b46 431-433
+  s_c7ef3ffc08a71f::t_635b5f2759355f 8,14,18,213-405,610,1078,1080-1081,1088,1090,1092
+  s_c7ef3ffc08a71f::t_130297c07d5ddd 10
+  s_c7ef3ffc08a71f::t_30dea9e6303bc7 80-81
+  s_c7ef3ffc08a71f::t_f0c2c15272221a 94
+  s_c7ef3ffc08a71f::t_96830f111b2b39 129-132
+  s_c7ef3ffc08a71f::t_0574d73f28d945 143-146
+  s_c7ef3ffc08a71f::t_6ea99245c03988 148-149
+  s_c7ef3ffc08a71f::t_1d834173fcef02 188-190
+  s_c7ef3ffc08a71f::t_d79fce07fa79e3 407-410
+  s_c7ef3ffc08a71f::t_c6c335dac5a792 523-526
+  s_c7ef3ffc08a71f::t_def9d413c6271d 528-529
+  s_c7ef3ffc08a71f::t_58bd90f13dacf8 532-537
+  s_c7ef3ffc08a71f::t_ec2cb00d833889 541-543
+  s_c7ef3ffc08a71f::t_4f141be2d49392 545-547
+  s_c7ef3ffc08a71f::t_4db4730fcfef95 549-550
+  s_c7ef3ffc08a71f::t_1763a6d2d7901e 552-554
+  s_c7ef3ffc08a71f::t_0aed2acff15066 556-557
+  s_c7ef3ffc08a71f::t_17451997ce7f24 559
+  s_c7ef3ffc08a71f::t_075c2e355b8c28 561-564
+  s_c7ef3ffc08a71f::t_3d772608821ba4 566-567
+  s_c7ef3ffc08a71f::t_dd6497883ea894 569-570
+  s_c7ef3ffc08a71f::t_87e079d175c363 572-573
+  s_c7ef3ffc08a71f::t_f90b51fc7c7916 575
+  s_c7ef3ffc08a71f::t_0beea3ceaf2c5a 577-578
+  s_c7ef3ffc08a71f::t_30e62b0173cd67 581-582
+  s_c7ef3ffc08a71f::t_0a1c08e4fcf0d3 584-585
+  s_c7ef3ffc08a71f::t_53e2fee471d8c4 587-588
+  s_c7ef3ffc08a71f::t_457088b6f611be 591-594
+  s_c7ef3ffc08a71f::t_7b673db7c6401b 598
+  s_c7ef3ffc08a71f::t_90370780f03609 601-602
+  s_c7ef3ffc08a71f::t_149a508430cbea 604-607
+  s_c7ef3ffc08a71f::t_ed3ce4149fc3cc 609
+  s_c7ef3ffc08a71f::t_94cf1788152c7f 611-612
+  s_c7ef3ffc08a71f::t_74e016dd5e0b36 734
+  s_c7ef3ffc08a71f::t_7a0697cb5c284a 762
+  s_c7ef3ffc08a71f::t_8f9bc3152206d8 1071-1076
+  s_c7ef3ffc08a71f::t_afcf407de2d2d9 1082
+  s_c7ef3ffc08a71f::t_fc323cb1245aa3 1084-1086
+internal/nodeagent/checkpoint_manifest.go
+  s_c7ef3ffc08a71f::t_c02fe8725af399 29,34-43,47,51,55
+  s_c7ef3ffc08a71f::t_6af3eb1a18406a 26-28
+  s_c7ef3ffc08a71f::t_465bd8f33ff46a 30-33
+  s_c7ef3ffc08a71f::t_ef47399ce36b48 44-46
+  s_c7ef3ffc08a71f::t_e5e7cd54ce4df5 48-50
+  s_c7ef3ffc08a71f::t_b780b88d713be3 52-54
+  s_c7ef3ffc08a71f::t_3f2191d26e2236 56-58
+  s_732e17047ccc19::t_d8af114b0c9c78 5,16,22-25
+internal/worker/staging_journal.go
+  s_f49fefd51ea1f8::t_dbf69e2bbea7a1 23,28-31
+  s_f49fefd51ea1f8::t_d3711591f12222 1-6,8-22,24-27,32-33,35-42,44-47,53,57-98
+  s_f49fefd51ea1f8::t_dcac6f60d8edde 7
+  s_f49fefd51ea1f8::t_0529a9a8a61595 34,43,48-52,54-56
+  s_f49fefd51ea1f8::t_8ed5680b43e701 99-101
+  s_732e17047ccc19::t_2d8043635488e3 102-268
+internal/nodeagent/config.go
+  s_4edfb61df20b10::t_aa4e915319e479 89-93
+internal/worker/staging_qualification_control_test.go
+  s_1693a6ab7de11f::t_7226384ec48b0e 1-117
+  s_1693a6ab7de11f::t_36b1e473c3eb2a 118-120
+  s_535d3ab980ae14::t_dae2db11e92d12 121-162
+internal/worker/staging_qualification_fixture_test.go
+  s_1693a6ab7de11f::t_79b90580294a35 38,98-100
+  s_1693a6ab7de11f::t_07016063c50c4f 40,44-47,49-52,63,88-89,148-151,153-155,190-192
+  s_1693a6ab7de11f::t_226cba0ebd6c98 157-162,170-171,176
+  s_1693a6ab7de11f::t_c2e4405c897501 229-234,261
+  s_1693a6ab7de11f::t_e3982643211589 1-11,13-22,24,26-37,39,41-43,48,53-62,64-87,90-97,101-147,152,156,163-169,172-175,177-189,193-208,228
+  s_1693a6ab7de11f::t_588588e8cf1272 12,25,209-227
+  s_1693a6ab7de11f::t_d19da241660679 23,235-260
+  s_1693a6ab7de11f::t_65c8e18e733387 262-263
+internal/nodeagent/checkpoint_cut.go
+  s_c7ef3ffc08a71f::t_d4c65ea80e5495 92-128
+internal/worker/staging_downgrade.go
+  s_f49fefd51ea1f8::t_dba49b335d79bc 1-21
+  s_f49fefd51ea1f8::t_da712dc33801d5 22-24
+  s_732e17047ccc19::t_4dda14980b56ab 25-29
+internal/worker/staging_control_guard_test.go
+  s_f49fefd51ea1f8::t_deecac97d5e8ce 1-53
+  s_f49fefd51ea1f8::t_9a3e395c35d0b2 54-56
+  s_732e17047ccc19::t_e6c1798569a943 57-130
+internal/worker/staging_control_origin.go
+  s_f49fefd51ea1f8::t_80ae209f1082a7 1-13
+  s_f49fefd51ea1f8::t_7671a1915e74ee 14-16
+  s_535d3ab980ae14::t_d15686c08b5697 17
+internal/checkpointstore/allocation_fault_test.go
+  s_640f7b673907a8::t_9973aaefe68ade 103
+internal/checkpointstore/allocation_test.go
+  s_640f7b673907a8::t_080f7f97947ffa 70,85,89,93,96,130,151,160,200,231
+internal/checkpointstore/lifecycle_test.go
+  s_640f7b673907a8::t_6d02cdae1c0ae4 91,107,119,123-124,127,133,164,226
+internal/checkpointstore/multipart_test.go
+  s_640f7b673907a8::t_7b91bce8535a6e 230,234,277
+internal/checkpointstore/store.go
+  s_640f7b673907a8::t_df0e766b050939 239-242,251-253,269,272,275
+internal/checkpointstore/store_test.go
+  s_640f7b673907a8::t_863a7280068c0e 389,397,400,404-405,408,411,415,418,422,436,447,519
+internal/diagnostics/model.go
+  s_360fbcc44c21a6::t_573d6a3a27c36a 9,29-31,101
+internal/nodeagent/catalog.go
+  s_360fbcc44c21a6::t_c6d9f535f76a3e 9,25
+internal/nodeagent/checkpoint_protocol.go
+  s_2267f607666869::t_4a16e9dde4999e 5,9,18,89-98,100-102,104
+internal/nodeagent/diagnostic_validation.go
+  s_360fbcc44c21a6::t_0000cec40beedf 62-64
+internal/nodeagent/diagnostics.go
+  s_8ce5465f7086d5::t_603e823a99c1d0 47-49,154-157
+internal/nodeagent/service.go
+  s_360fbcc44c21a6::t_ab5150b1eda7d7 46
+internal/server/diagnostics.go
+  s_360fbcc44c21a6::t_96722ee2a57710 50-54,148,158,172-175
+internal/server/diagnostics_test.go
+  s_8ce5465f7086d5::t_4d58591c2c42ec 632,649,674,676-677,684,691,693,987
+internal/server/execution.go
+  s_360fbcc44c21a6::t_4aa599bba40812 233
+internal/server/nodes.go
+  s_360fbcc44c21a6::t_e2037483ef3222 334
+operations/config_test.go
+  s_528791f6de3015::t_fcb55021697eb4 97-99
+operations/node-agent.example.json
+  s_528791f6de3015::t_773bd50fa6c5d9 28-29
+internal/nodeagent/agent.go
+  s_c7ef3ffc08a71f::t_701f2d35ce63e3 139-141
+internal/nodeagent/journal.go
+  s_c7ef3ffc08a71f::t_4222a5829289cf 74-79
+internal/nodeagent/template_routing.go
+  s_2267f607666869::t_49cb8d087fe7b0 9,295
+internal/worker/checkpoint_alias_test.go
+  s_c7ef3ffc08a71f::t_11f3ef7c603884 54,77,223
+internal/worker/checkpoint_archive.go
+  s_c7ef3ffc08a71f::t_0675695e5ab91f 11,54-56,66-68,70-71,77
+internal/worker/checkpoint_archive_test.go
+  s_c7ef3ffc08a71f::t_ab9642c5e0fa4d 93-103,113,122,138,145,151
+internal/worker/checkpoint_inventory_test.go
+  s_c7ef3ffc08a71f::t_8c3047da9b248a 147,196
+internal/worker/checkpoint_prepare.go
+  s_c7ef3ffc08a71f::t_4c3ff3dd7b54a6 7,22-27
+internal/worker/pool_custody.go
+  s_f49fefd51ea1f8::t_1040543ef07659 17,20
+operations/diagnostics.md
+  s_9b8faa00660180::t_37fbcaa74fc3a3 17,73,77-91,99,106-107
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "34eab32ba8172dc30e7e0e94bdad29fa670f1c82",
+  "prompts": {},
+  "sessions": {
+    "s_1693a6ab7de11f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16176-72cf-7317-bcf8-7366fb6a432f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_2267f607666869": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f9c-4a77-701f-b34f-dec1aed83d5a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_360fbcc44c21a6": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e25-5dee-75cd-9cef-a31a822e039f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_4edfb61df20b10": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16176-72a6-76f2-b5ef-a634e2e00fce",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_528791f6de3015": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a0f151-7e0c-75d7-9372-1a50b1982f57",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_535d3ab980ae14": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a161ed-662a-76eb-a1c7-f274b34a54a7",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_640f7b673907a8": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16159-be8b-71ab-82f6-4bb30e32bdf1",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_8ce5465f7086d5": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a0c839-5bb2-7365-99de-ef7996b44e4b",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_c7ef3ffc08a71f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16176-72f5-73c5-82ec-6c45fddaf307",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_f49fefd51ea1f8": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16176-7276-7085-a1a6-7fa073d9b573",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

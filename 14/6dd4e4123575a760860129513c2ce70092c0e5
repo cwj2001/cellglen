@@ -1,0 +1,23 @@
+MERGE_POLICY.md
+  s_c3782eb568e551::t_01a760bea406ce 151
+  s_c3782eb568e551::t_553c8aabd39cc9 149-150
+  s_c3782eb568e551::t_bb5f2cdfa203bd 152
+AGENTS.md
+  s_c3782eb568e551::t_312028e6d9abe2 33-36,42,49,73
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "146dd4e4123575a760860129513c2ce70092c0e5",
+  "prompts": {},
+  "sessions": {
+    "s_c3782eb568e551": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17809-013e-7363-823b-b414b971e744",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

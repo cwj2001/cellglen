@@ -1,0 +1,34 @@
+docs/reference/configuration.md
+  h_80542e13e8372a 359
+internal/nodeagent/agent.go
+  h_80542e13e8372a 134-151
+internal/nodeagent/checkpoint_import.go
+  h_80542e13e8372a 8,157-160,170,177,179,181,194,196
+internal/nodeagent/checkpoint_publish.go
+  h_80542e13e8372a 121-133,137,142,148,154,163,166,171,177,181,185,194,204,212-218
+internal/nodeagent/checkpoint_receipt.go
+  h_80542e13e8372a 20-31,43
+internal/nodeagent/disk_quota_test.go
+  h_80542e13e8372a 5,9,14-15,213-577
+internal/nodeagent/remote_suspension.go
+  h_80542e13e8372a 420-423,433,437,439,441,454,456
+internal/worker/disk_quota.go
+  h_80542e13e8372a 657-665,716-787,797-801
+internal/worker/disk_quota_linux.go
+  h_80542e13e8372a 171-190,198
+internal/worker/disk_quota_test.go
+  h_80542e13e8372a 854-986
+internal/worker/fc_snapshot.go
+  h_80542e13e8372a 33-35,39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4c9ff25da0c6cba0a0547842928f11447bedc887",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

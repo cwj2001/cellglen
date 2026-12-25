@@ -1,0 +1,24 @@
+scripts/resource_window.py
+  s_86d78cb114c5fd::t_cc57456181728e 136-138,140-143,256,259,512-513
+scripts/test_resource_window_wait.py
+  s_86d78cb114c5fd::t_5c57c1bd11f2f1 14,40-41,57-79,213-274,276-291,293-294,296-298,319-320
+  s_86d78cb114c5fd::t_ce9b9e02a08816 169-212,275,292,295,299
+scripts/resource_window_wait.py
+  s_86d78cb114c5fd::t_ce4b7b8dd098e8 50,53,95-96,151,156,158,160,163-170,176-191,194-195
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "66af063679e77634cd9bab8d3f5f8bba54e6519a",
+  "prompts": {},
+  "sessions": {
+    "s_86d78cb114c5fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16724-25a0-7611-babe-4a6ee5b6d80c",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

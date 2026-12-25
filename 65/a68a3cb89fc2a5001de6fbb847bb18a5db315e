@@ -1,0 +1,24 @@
+internal/vmm/firecracker/driver.go
+  s_fdb61a8c3594c9::t_c1c4ea51485030 305-309
+  s_fdb61a8c3594c9::t_3f9b275449c9cb 406,410,415-436
+  s_fdb61a8c3594c9::t_fd77b33b4fb3e0 437
+internal/vmm/firecracker/driver_test.go
+  s_fdb61a8c3594c9::t_2df4bdb403c934 101-104,106-129,131-136
+  s_fdb61a8c3594c9::t_1a3250d58b8a77 105,130
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "65a68a3cb89fc2a5001de6fbb847bb18a5db315e",
+  "prompts": {},
+  "sessions": {
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

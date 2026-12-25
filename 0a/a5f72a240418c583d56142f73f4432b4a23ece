@@ -1,0 +1,22 @@
+operations/acceptance-cells.md
+  s_9b8faa00660180::t_eee3d04083717e 9-13,196-198
+  s_9b8faa00660180::t_161439e3be9b26 59-70,73-124
+  s_9b8faa00660180::t_1b9318adacc12b 71-72
+  s_9b8faa00660180::t_e3412866306c9f 199
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0aa5f72a240418c583d56142f73f4432b4a23ece",
+  "prompts": {},
+  "sessions": {
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

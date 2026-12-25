@@ -1,0 +1,125 @@
+.github/workflows/regression.yml
+  s_deb394f1426d96::t_a5c0e8e54feac7 21-23
+MERGE_POLICY.md
+  s_deb394f1426d96::t_a01097d1f46060 134
+cmd/deployment-check/accepted_profiles_test.go
+  s_deb394f1426d96::t_b55275a26e4b3e 1-105
+cmd/deployment-check/effects_test.go
+  s_deb394f1426d96::t_c4865594b25679 1-157
+cmd/deployment-check/main.go
+  s_deb394f1426d96::t_cb185fce42ef18 1-123
+cmd/deployment-check/main_test.go
+  s_deb394f1426d96::t_3b776af524e04e 1-45
+cmd/deployment-check/profile_test.go
+  s_deb394f1426d96::t_b75bb99d791169 1-202
+cmd/deployment-check/strict_test.go
+  s_deb394f1426d96::t_875fb1c510d10a 1-127
+docs/operations/deployment.md
+  s_deb394f1426d96::t_620f5ae45d7c29 86-94
+docs/reference/api.md
+  s_deb394f1426d96::t_2dc7fc28064003 226
+internal/checkpointstore/config.go
+  s_deb394f1426d96::t_4e9b1f367fff54 32-34
+internal/checkpointstore/config_fields.go
+  s_deb394f1426d96::t_97a2582155734e 1-47
+internal/datagateway/config_fields.go
+  s_deb394f1426d96::t_08b965d26fce8e 1-47
+internal/datagateway/gateway.go
+  s_deb394f1426d96::t_0f4a76e64accbd 29-31,58
+internal/deploymentcheck/checker.go
+  s_deb394f1426d96::t_a32ee989b2e17a 1-421
+internal/deploymentcheck/json.go
+  s_deb394f1426d96::t_83b7878cf358cf 1-266
+internal/imagedeploy/builder.go
+  s_deb394f1426d96::t_523260ad5e4aca 55-57
+internal/imagedeploy/config_fields.go
+  s_deb394f1426d96::t_56292d65dd4f57 1-60
+internal/imagedeploy/manager.go
+  s_deb394f1426d96::t_4bffd9a199e46e 19-21,87-89
+internal/nodeagent/agent.go
+  s_deb394f1426d96::t_254476e30d4d8d 90-93
+internal/nodeagent/config_fields.go
+  s_deb394f1426d96::t_561b7a98b2572f 1-80
+internal/server/config_fields.go
+  s_deb394f1426d96::t_126e4e39117378 1-110
+internal/server/list.go
+  s_deb394f1426d96::t_f7cf2a781a6b2c 137-139
+internal/server/list_test.go
+  s_deb394f1426d96::t_f5fdf14c8dec5c 1-342
+internal/server/server.go
+  s_deb394f1426d96::t_d74251c3b7d74d 48-49,51,62-63
+internal/store/postgres.go
+  s_deb394f1426d96::t_7d2ca2fcf6f4c4 30-32,134
+internal/store/postgres_test.go
+  s_deb394f1426d96::t_93791d7c887f57 72,76
+internal/worker/config_fields.go
+  s_deb394f1426d96::t_eca4c94a99c215 1-98
+internal/worker/config_fields_linux_test.go
+  s_deb394f1426d96::t_089e8ba726ed65 1-158
+internal/worker/native.go
+  s_deb394f1426d96::t_d5578637827b27 65-67
+internal/worker/resource_capacity.go
+  s_deb394f1426d96::t_eb443b5c62a9d4 1-75
+internal/worker/resource_capacity_test.go
+  s_deb394f1426d96::t_4884880a1e6159 1-55
+internal/worker/resource_diagnostics.go
+  s_deb394f1426d96::t_77c682da7dec45 13-14
+internal/worker/resource_diagnostics_test.go
+  s_deb394f1426d96::t_0d676f86778c37 78-91,129-134,140-146,148,151-156,159-176,178-179,190,211-215,221-229
+internal/worker/resources.go
+  s_deb394f1426d96::t_04b10bbc2e5c27 129-130,667,670,672
+internal/worker/resources_admission_test.go
+  s_deb394f1426d96::t_2d62618d6281c6 30-33,38-41,48-68,74-99
+internal/worker/template_install.go
+  s_deb394f1426d96::t_f498e0dd4d258b 23
+internal/worker/template_source.go
+  s_deb394f1426d96::t_d3be1b621db42b 216-218
+operations/README.md
+  s_deb394f1426d96::t_90c00df7e8c3f9 655,1656,1658-1682
+operations/diagnostics.md
+  s_deb394f1426d96::t_d57308eb0927ba 160-161
+operations/placement-contract.md
+  s_deb394f1426d96::t_e24514da99580a 28-31
+validation/deployment-check/startup/main.go
+  s_deb394f1426d96::t_b884fc25a5cd2f 1-637
+validation/deployment-check/startup/main_test.go
+  s_deb394f1426d96::t_517840e23e3e38 1-325
+validation/http-publication/README.md
+  s_deb394f1426d96::t_109dda3413397c 35-57,75-85,106-142
+validation/http-publication/owner.py
+  s_deb394f1426d96::t_a83f97f4b4c7ee 37,45,143-222,646-647,649,901-902,906,908-909,1220-1222,1231-1234,1351-1353,1357-1362,1427-1448,1458-1462,1641,1664-1665,1962-1965,2169-2171
+validation/http-publication/run_contract.py
+  s_deb394f1426d96::t_8cbac61b9c84dc 58-59,88-91,122-123,125-130
+validation/http-publication/test_owner.py
+  s_deb394f1426d96::t_53b895469109d8 124-315,889-1056
+validation/http-publication/test_run_contract.py
+  s_deb394f1426d96::t_f16d7c1cb4f11a 115-159
+validation/sdk/acceptance.mjs
+  s_deb394f1426d96::t_e16c22b8d34061 135-136,138-154,167-168,172,175,537,706-773,870-875,909-913
+docs/reference/configuration.md
+  s_36136429e9ccac::t_1b6e1b795cc618 27,29-31,33-61
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b87f011c3751c42b93112f181911385943c5689d",
+  "prompts": {},
+  "sessions": {
+    "s_36136429e9ccac": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a185e3-8ff1-730e-a0a8-ab746ab87596",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

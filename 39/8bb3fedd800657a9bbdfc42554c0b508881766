@@ -1,0 +1,23 @@
+BENCHMARK_REPORT.md
+  s_0a9554fa6c93f7::t_6f0ae65edee7d3 224-260,262
+  s_0a9554fa6c93f7::t_89c85e3ada7e64 3-4
+  s_0a9554fa6c93f7::t_aa34f70e427637 261,263
+SANDBOX_PLAN.md
+  s_0a9554fa6c93f7::t_65bf0ec135e63e 2401-2412
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "398bb3fedd800657a9bbdfc42554c0b508881766",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}

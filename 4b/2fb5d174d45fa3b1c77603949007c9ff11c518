@@ -1,0 +1,119 @@
+docs/operations/upgrades.md
+  s_53ada111aba21f::t_39b55bd5c425b9 27,29,38-39
+README.md
+  s_53ada111aba21f::t_988a50a37d9b97 9,41,86,98-105,117
+docs/.vitepress/theme/style.css
+  s_53ada111aba21f::t_ac04428bc5f134 36
+docs/concepts/lifecycle.md
+  s_53ada111aba21f::t_265e561c57e217 13-14,51-52,111-129
+docs/development/documentation-design.md
+  s_53ada111aba21f::t_f6852ab7bdc941 53-54
+docs/development/documentation.md
+  s_53ada111aba21f::t_d331f37bebb59a 64-66,100-102,104
+docs/diagrams/application-http-path-dark.svg
+  s_53ada111aba21f::t_7779fec1525cfb 1
+docs/diagrams/application-http-path-light.svg
+  s_53ada111aba21f::t_ecdfd6264a1213 1
+docs/diagrams/application-http-path.mmd
+  s_53ada111aba21f::t_8f073272c8e0e1 3
+docs/diagrams/capture-restore-timeline-dark.svg
+  s_53ada111aba21f::t_da7ac62b2a157f 1
+docs/diagrams/capture-restore-timeline-light.svg
+  s_53ada111aba21f::t_08e74f27042ed7 1
+docs/diagrams/capture-restore-timeline.mmd
+  s_53ada111aba21f::t_082f2a629278dc 1-8,11-16
+docs/diagrams/credential-map-dark.svg
+  s_53ada111aba21f::t_9953bacacbbf7c 1
+docs/diagrams/credential-map-light.svg
+  s_53ada111aba21f::t_4caf7c3a2942c2 1
+docs/diagrams/credential-map.mmd
+  s_53ada111aba21f::t_f697ac162580cf 8
+docs/diagrams/lifecycle-outcomes-dark.svg
+  s_53ada111aba21f::t_ce455f69bbe3a2 1
+docs/diagrams/lifecycle-outcomes-light.svg
+  s_53ada111aba21f::t_415bc9f0e2da61 1
+docs/diagrams/lifecycle-outcomes.mmd
+  s_53ada111aba21f::t_4622543731b3cd 3-4
+docs/diagrams/recovery-path-dark.svg
+  s_53ada111aba21f::t_3f262377c8fafa 1
+docs/diagrams/recovery-path-light.svg
+  s_53ada111aba21f::t_5ec46afaa5cbb2 1
+docs/diagrams/recovery-path.mmd
+  s_53ada111aba21f::t_2b859f9ac7c32b 1-7,11-17,24-27
+docs/diagrams/sandbox-request-path-dark.svg
+  s_53ada111aba21f::t_5f1bd7c0765589 1
+docs/diagrams/sandbox-request-path-light.svg
+  s_53ada111aba21f::t_63343aee552b12 1
+docs/diagrams/sandbox-request-path.mmd
+  s_53ada111aba21f::t_8ed36d18409c35 3,8
+docs/diagrams/timeout-scopes-dark.svg
+  s_53ada111aba21f::t_e0b8b8c766b436 1
+docs/diagrams/timeout-scopes-light.svg
+  s_53ada111aba21f::t_469eaac1623943 1
+docs/diagrams/timeout-scopes.mmd
+  s_53ada111aba21f::t_f023a743c23501 3,8
+docs/getting-started/configuration.md
+  s_53ada111aba21f::t_6a83fbfa8d4209 24,33-34,159,168-169,175
+docs/getting-started/quickstart.md
+  s_53ada111aba21f::t_e457b2eab6e12c 10-11,28,33-34,130
+docs/guides/application-http.md
+  s_53ada111aba21f::t_63c3f9cbc2576e 12,16,37-38,53,102,116,124
+docs/guides/checkpoints.md
+  s_53ada111aba21f::t_b89b27cf06ef83 31,35-36,55,59,61,179,184,397
+docs/guides/commands-and-files.md
+  s_53ada111aba21f::t_3314bad3e9853b 181-215,311-312,337
+docs/guides/create-intents.md
+  s_53ada111aba21f::t_60df216a8aa3a3 12,14,96,121,129-130,140,163-164,169
+docs/guides/pty-and-watch.md
+  s_53ada111aba21f::t_c2239830c329d5 12-13,20
+docs/guides/templates.md
+  s_53ada111aba21f::t_6ffea6520664be 13-14,28,165-169,175,177,179-181,204,238
+docs/operations/backup-and-recovery.md
+  s_53ada111aba21f::t_66e586bd232887 32-33,107
+docs/operations/day-two.md
+  s_53ada111aba21f::t_f38c51a18f1a38 24,114-115,125,127,209
+docs/operations/security.md
+  s_53ada111aba21f::t_a2dae847cc2fe0 23,73-74,77,79,104
+docs/operations/troubleshooting.md
+  s_53ada111aba21f::t_c673d8aea14588 7,13,18,37,80,82,86-97,306
+docs/public/readme/sdk-badge.svg
+  s_53ada111aba21f::t_658f8c4f6205f5 1-2,6
+docs/reference/api.md
+  s_53ada111aba21f::t_139322ad6ef480 69-70,185-186,193-198,282,284,350,354-355
+docs/reference/compatibility.md
+  s_53ada111aba21f::t_7602de07ee38a1 11-12,14,25,27,69,96-100,107,109,111
+docs/reference/limits.md
+  s_53ada111aba21f::t_d6b307f8f15e71 12-13,19,29,39
+operations/README.md
+  s_53ada111aba21f::t_21edb129c03177 1008-1034,1048-1050,1054-1068
+operations/sdk-support.md
+  s_53ada111aba21f::t_60c8c2f4267ae4 164-204
+validation/sdk-file-contract/consumer.mjs
+  s_53ada111aba21f::t_4301f980af0bea 11,118-121,272,355
+validation/sdk-file-contract/contract.mjs
+  s_53ada111aba21f::t_01bded3399115f 18,35,37-39,41-42
+validation/sdk-file-contract/contract.test.mjs
+  s_53ada111aba21f::t_e74272584a78fc 15,227
+validation/sdk-file-contract/source-evidence.json
+  s_53ada111aba21f::t_943ab3c9c16130 2,27-106,108,124
+validation/sdk-interactions/run.mjs
+  s_53ada111aba21f::t_2f637a93f0d085 8,25-40,142,165-173,215
+validation/sdk-interactions/run.test.mjs
+  s_53ada111aba21f::t_ff01f155327155 10,39-85
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4b2fb5d174d45fa3b1c77603949007c9ff11c518",
+  "prompts": {},
+  "sessions": {
+    "s_53ada111aba21f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a197ec-b374-7346-af00-74755960f5fd",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
