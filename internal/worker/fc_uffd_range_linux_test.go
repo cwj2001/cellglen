@@ -8,10 +8,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
@@ -229,7 +234,7 @@ func TestRangeChunkUFFDHandlerCloseCancelsRead(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("fault did not reach the blocked object read")
 	}
-	if deadline, ok := readCtx.Deadline(); !ok || time.Until(deadline) > rangeChunkFaultTimeout {
+	if deadline, ok := readCtx.Deadline(); !ok || time.Until(deadline) > rangeChunkFaultAttemptTimeout {
 		t.Fatalf("remote fault read is not bounded: %v", deadline)
 	}
 	closed := make(chan error, 1)
@@ -271,6 +276,482 @@ func TestRangeChunkUFFDShortInteriorChunks(t *testing.T) {
 	defer bad.Close()
 	if err := bad.ReadAt(make([]byte, page), 0); !errors.Is(err, checkpointstore.ErrCorrupt) {
 		t.Fatalf("corrupt remote RAM did not fail closed: %v", err)
+	}
+}
+
+type fcFaultRangeObject struct {
+	fcRangeObject
+	payloadEnd int64
+	onPayload  func(context.Context, int64, int64) error
+}
+
+func (obj *fcFaultRangeObject) GetObjectRange(ctx context.Context, key string, off, n int64, etag string) ([]byte, error) {
+	if off < obj.payloadEnd && obj.onPayload != nil {
+		if err := obj.onPayload(ctx, off, n); err != nil {
+			return nil, err
+		}
+	}
+	return obj.fcRangeObject.GetObjectRange(ctx, key, off, n, etag)
+}
+
+func fcNewFaultRangeObject(t *testing.T, chunks [][]byte, chunkSize uint32) *fcFaultRangeObject {
+	t.Helper()
+	data, err := checkpointstore.EncodeRangeChunkedObject(chunks, chunkSize, checkpointstore.EncodeRangeChunkOptions{SparseZeros: true})
+	fcMust(t, err)
+	return &fcFaultRangeObject{
+		fcRangeObject: fcRangeObject(data),
+		payloadEnd:    int64(len(data) - checkpointstore.RangeChunkFooterSize - len(chunks)*checkpointstore.RangeChunkIndexEntrySize),
+	}
+}
+
+func fcOpenFaultRangeReader(t *testing.T, obj *fcFaultRangeObject) *checkpointstore.RangeChunkReader {
+	t.Helper()
+	r, err := checkpointstore.OpenRangeChunkReader(t.Context(), obj, "uffd/ram", checkpointstore.RangeChunkReaderOptions{
+		InitialTailReadBytes: checkpointstore.RangeChunkFooterSize,
+		MaxRetries:           1,
+		RetryBaseBackoff:     time.Millisecond,
+	})
+	fcMust(t, err)
+	t.Cleanup(func() { fcMust(t, r.Close()) })
+	return r
+}
+
+func TestRangeUFFDSurvivesTransientS3OutageAndHydratesSparseDisk(t *testing.T) {
+	const page = fcSparsePageSize
+	t.Run("live handler across a twelve-second outage", func(t *testing.T) {
+		const outage = 12 * time.Second
+		want := bytes.Repeat([]byte{0xa5}, os.Getpagesize())
+		obj := fcNewFaultRangeObject(t, [][]byte{want}, uint32(len(want)))
+		var once sync.Once
+		var started time.Time
+		var calls atomic.Int32
+		obj.onPayload = func(_ context.Context, _, _ int64) error {
+			once.Do(func() { started = time.Now() })
+			n := calls.Add(1)
+			if time.Since(started) < outage {
+				if n%2 == 0 {
+					return &net.DNSError{IsTemporary: true}
+				}
+				return &checkpointstore.RangeStatusError{StatusCode: http.StatusServiceUnavailable, Message: "SlowDown"}
+			}
+			return nil
+		}
+		// Pause speculative GETs. Only a successful foreground read can
+		// publish the verified page or release the pinned object reader.
+		firecracker.AcquireUFFDDemand()
+		defer firecracker.ReleaseUFFDDemand()
+		b, err := NewRangeChunkUFFDBacking(t.Context(), fcOpenFaultRangeReader(t, obj), nil, false, WithRangeHydrationDir(t.TempDir()))
+		fcMust(t, err)
+		defer b.Close()
+
+		const id = "range-outage"
+		f := &Firecracker{w: &Worker{config: Config{Home: t.TempDir(), OperationTimeoutSeconds: 10}}}
+		h, _, err := f.listenUFFD(id, b, firecracker.UFFDOptions{})
+		fcMust(t, err)
+		defer h.Close()
+		d := &fcUFFDTestDriver{fenced: make(chan fcUFFDFence, 1)}
+		supervised := make(chan struct{})
+		go func() {
+			defer close(supervised)
+			f.superviseUFFD(d, id, 0, firecracker.RunIdentity{}, h)
+		}()
+
+		// This fault comes from userspace, so no kernel-mode UFFD permission
+		// is needed on hosts supporting UFFD_USER_MODE_ONLY.
+		const userModeOnly = 1
+		fd, _, errno := unix.Syscall(unix.SYS_USERFAULTFD, unix.O_CLOEXEC|unix.O_NONBLOCK|userModeOnly, 0, 0)
+		switch errno {
+		case 0:
+			fcUFFDFaultFD(t, h, want, fd, 20*time.Second)
+		case unix.EPERM, unix.EACCES, unix.ENOSYS, unix.EINVAL:
+			// Without userfaultfd, unmap during the outstanding read. The
+			// worker must still recover and persist the page, but the poller
+			// must not attempt an ioctl against the synthetic descriptor.
+			t.Logf("userfaultfd unavailable (%v); exercising in-flight UNMAP", errno)
+			peer := fcUFFDPair(t, h, int64(len(want)))
+			defer unix.Close(peer)
+			var events [64]byte
+			events[0], events[32] = firecracker.UFFD_EVENT_PAGEFAULT, firecracker.UFFD_EVENT_UNMAP
+			binary.NativeEndian.PutUint64(events[16:], fcUFFDAddr)
+			binary.NativeEndian.PutUint64(events[40:], fcUFFDAddr)
+			binary.NativeEndian.PutUint64(events[48:], fcUFFDAddr+uint64(len(want)))
+			_, err = unix.Write(peer, events[:])
+			fcMust(t, err)
+			fcMust(t, unix.Shutdown(peer, unix.SHUT_WR))
+			select {
+			case <-h.Done():
+			case <-time.After(20 * time.Second):
+				t.Fatal("handler stalled during outage recovery")
+			}
+		default:
+			t.Fatal(errno)
+		}
+		fcMust(t, h.Close())
+		<-supervised
+		if errno == 0 && h.Stats().PagesCopied != 1 {
+			t.Fatalf("recovered fault did not install the page: %+v", h.Stats())
+		}
+		// A signal can restart the faulting task during a long GET. Linux
+		// may report the same missing page repeatedly before the one COPY.
+		if len(d.fenced) != 0 || h.Stats().Errors != 0 || h.Stats().Faults == 0 {
+			t.Fatalf("unexpected supervisor or fault outcome: %v, %+v", h.Err(), h.Stats())
+		}
+		if s := b.HydrationStats(); !s.FullyHydrated || s.S3FaultRetries == 0 || time.Since(started) < outage {
+			t.Fatalf("fault did not survive the real outage: calls=%d stats=%+v", calls.Load(), s)
+		}
+	})
+
+	t.Run("sparse disk and reader retirement", func(t *testing.T) {
+		chunks := [][]byte{
+			bytes.Repeat([]byte{0x41}, page), make([]byte, 4*page),
+			bytes.Repeat([]byte{0x52}, 2*page), make([]byte, 4*page),
+			bytes.Repeat([]byte{0x63}, page),
+		}
+		want := bytes.Join(chunks, nil)
+		obj := fcNewFaultRangeObject(t, chunks, 4*page)
+		var stopped atomic.Bool
+		var calls, backgroundCalls atomic.Int32
+		obj.onPayload = func(_ context.Context, off, n int64) error {
+			calls.Add(1)
+			if stopped.Load() {
+				return checkpointstore.ErrUnavailable
+			}
+			if off != 0 {
+				if off != page || n != 3*page {
+					t.Errorf("background did not coalesce remaining chunks: offset=%d length=%d", off, n)
+				}
+				if backgroundCalls.Add(1) <= 2 { // exhaust the reader's retry, then the hydrator retries
+					return checkpointstore.RangeStatusError{StatusCode: http.StatusServiceUnavailable}
+				}
+			}
+			return nil
+		}
+		r := fcOpenFaultRangeReader(t, obj)
+		firecracker.AcquireUFFDDemand()
+		held := true
+		defer func() {
+			if held {
+				firecracker.ReleaseUFFDDemand()
+			}
+		}()
+		dir := t.TempDir()
+		b, err := NewRangeChunkUFFDBacking(t.Context(), r, nil, false, WithRangeHydrationDir(dir))
+		fcMust(t, err)
+		defer b.Close()
+		if _, err := os.Stat(filepath.Join(dir, "uffd.hydrate")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("hydrate file is still visible: %v", err)
+		}
+		if b.HydratedDataBytes() != 4*page || !b.IsRemoteBacking() {
+			t.Fatalf("incorrect initial reservation or routing: %d, %+v", b.HydratedDataBytes(), b.HydrationStats())
+		}
+		buf := bytes.Repeat([]byte{0xff}, len(want))
+		ok, err := b.TryReadAt(buf[page:2*page], page)
+		if !ok || err != nil || !bytes.Equal(buf[page:2*page], chunks[1][:page]) {
+			t.Fatalf("sparse range was not served inline: %t, %v", ok, err)
+		}
+		fcMust(t, b.ReadAt(buf[:page], 0))
+		ok, err = b.TryReadAt(buf[:page], 0)
+		if !ok || err != nil || !bytes.Equal(buf[:page], chunks[0]) || calls.Load() != 1 {
+			t.Fatalf("demand did not publish its hydrated chunk: %t, %v; GETs=%d", ok, err, calls.Load())
+		}
+		if ok, err = b.TryReadAt(buf, 0); ok || err != nil || buf[len(buf)-1] != 0xff {
+			t.Fatalf("incomplete window was served or modified: %t, %v", ok, err)
+		}
+
+		firecracker.ReleaseUFFDDemand()
+		held = false
+		var reads sync.WaitGroup
+		for range 4 {
+			reads.Go(func() {
+				got := make([]byte, len(want))
+				for range 64 {
+					if n, zero, err := b.PlanBatch(page, int64(len(want)-page), page); n != 4*page || !zero || err != nil {
+						t.Errorf("sparse plan changed during hydration: %d, %t, %v", n, zero, err)
+						return
+					}
+					if ok, err := b.TryReadAt(got, 0); err != nil || ok && !bytes.Equal(got, want) {
+						t.Errorf("corrupt fast read during hydration: %t, %v", ok, err)
+						return
+					}
+					if err := b.ReadAt(got[:page], 0); err != nil || !bytes.Equal(got[:page], chunks[0]) {
+						t.Errorf("foreground data changed during hydration: %v", err)
+						return
+					}
+				}
+			})
+		}
+		done := make(chan struct{})
+		go func() {
+			b.hydrateWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("background hydration did not finish")
+		}
+		reads.Wait()
+		stopped.Store(true)
+		stats := b.HydrationStats()
+		if b.IsRemoteBacking() || !stats.FullyHydrated || stats.DiskDegraded || stats.BackgroundErrors != 1 ||
+			stats.TotalNonZeroChunks != 3 || stats.HydratedChunks != 3 || stats.HydratedBytes != 4*page {
+			t.Fatalf("unexpected final hydration stats: %+v", stats)
+		}
+		var st unix.Stat_t
+		fcMust(t, unix.Fstat(int(b.hydrateFile.Fd()), &st))
+		if st.Size != int64(len(want)) || st.Blocks*512 != 4*page || st.Nlink != 0 || st.Mode&0777 != 0600 {
+			t.Fatalf("unexpected sparse file geometry: size=%d bytes=%d links=%d mode=%o", st.Size, st.Blocks*512, st.Nlink, st.Mode)
+		}
+		if b.rangeReader() != nil || r.Stats().CacheBytes != 0 {
+			t.Fatal("full hydration retained the network reader or its demand cache")
+		}
+		if _, err := r.ReadChunk(t.Context(), 0); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("retired reader is still open: %v", err)
+		}
+		before := calls.Load()
+		if ok, err := b.TryReadAt(buf[1:len(buf)-1], 1); !ok || err != nil || !bytes.Equal(buf[1:len(buf)-1], want[1:len(want)-1]) {
+			t.Fatalf("local unaligned read after retirement: %t, %v", ok, err)
+		}
+		fcMust(t, b.ReadAt(buf, 0))
+		fcCheckChunkBatches(t, b, want)
+		if !bytes.Equal(buf, want) || calls.Load() != before {
+			t.Fatalf("post-retirement reads used the unavailable object store or returned wrong data: %d -> %d", before, calls.Load())
+		}
+	})
+
+	t.Run("permanent failures never hydrate", func(t *testing.T) {
+		firecracker.AcquireUFFDDemand()
+		defer firecracker.ReleaseUFFDDemand()
+		for _, tc := range []struct {
+			name string
+			err  error
+			want error
+		}{
+			{"unavailable auth or config", checkpointstore.ErrUnavailable, checkpointstore.ErrUnavailable},
+			{"403", checkpointstore.RangeStatusError{StatusCode: http.StatusForbidden, Err: checkpointstore.ErrRangeTransient}, checkpointstore.ErrRangeTransient},
+			{"412 with timeout cause", &checkpointstore.RangeStatusError{StatusCode: http.StatusPreconditionFailed, Err: context.DeadlineExceeded}, checkpointstore.ErrETagMismatch},
+			{"404", checkpointstore.RangeStatusError{StatusCode: http.StatusNotFound}, checkpointstore.ErrNotFound},
+			{"invalid", checkpointstore.ErrInvalid, checkpointstore.ErrInvalid},
+			{"CRC", nil, checkpointstore.ErrCorrupt},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				obj := fcNewFaultRangeObject(t, [][]byte{bytes.Repeat([]byte{0x53}, page)}, page)
+				if tc.err == nil {
+					obj.fcRangeObject[0] ^= 1
+				}
+				var calls atomic.Int32
+				obj.onPayload = func(context.Context, int64, int64) error {
+					calls.Add(1)
+					return tc.err
+				}
+				b, err := NewRangeChunkUFFDBacking(t.Context(), fcOpenFaultRangeReader(t, obj), nil, false,
+					WithRangeFaultRetryBudget(250*time.Millisecond, 100*time.Millisecond), WithRangeHydrationDir(t.TempDir()))
+				fcMust(t, err)
+				defer b.Close()
+				dst := bytes.Repeat([]byte{0x55}, page)
+				if err := b.ReadAt(dst, 0); !errors.Is(err, tc.want) || calls.Load() != 1 {
+					t.Fatalf("permanent failure was retried or replaced: %v, GETs=%d", err, calls.Load())
+				}
+				if ok, err := b.TryReadAt(dst, 0); ok || err != nil || b.HydrationStats().HydratedChunks != 0 ||
+					!bytes.Equal(dst, bytes.Repeat([]byte{0x55}, page)) {
+					t.Fatalf("unverified bytes were copied or hydrated: %t, %v, %+v", ok, err, b.HydrationStats())
+				}
+			})
+		}
+	})
+
+	t.Run("ENOSPC degrades without losing verified data", func(t *testing.T) {
+		chunks := [][]byte{bytes.Repeat([]byte{0x17}, page), bytes.Repeat([]byte{0x28}, page)}
+		obj := fcNewFaultRangeObject(t, chunks, page)
+		var calls atomic.Int32
+		obj.onPayload = func(context.Context, int64, int64) error { calls.Add(1); return nil }
+		b, err := NewRangeChunkUFFDBacking(t.Context(), fcOpenFaultRangeReader(t, obj), nil, false)
+		fcMust(t, err)
+		defer b.Close()
+		full, err := os.OpenFile("/dev/full", os.O_RDWR, 0)
+		fcMust(t, err)
+		b.hydrateFile = full
+		if _, err := full.WriteAt(chunks[0], 0); !errors.Is(err, unix.ENOSPC) {
+			t.Fatalf("ENOSPC fixture did not fail with ENOSPC: %v", err)
+		}
+		firecracker.AcquireUFFDDemand()
+		bgCtx, cancel := context.WithCancel(b.ctx)
+		b.hydrateCancel = cancel
+		b.hydrateWG.Go(func() { b.hydrateLoop(bgCtx) })
+		buf := make([]byte, page)
+		err = b.ReadAt(buf, 0)
+		firecracker.ReleaseUFFDDemand()
+		fcMust(t, err)
+		b.hydrateWG.Wait()
+		if stats := b.HydrationStats(); !bytes.Equal(buf, chunks[0]) || !stats.DiskDegraded || !b.IsRemoteBacking() ||
+			stats.HydratedChunks != 0 || stats.HydratedBytes != 0 || calls.Load() != 1 {
+			t.Fatalf("ENOSPC lost verified bytes, published a partial write, or wasted GETs: %+v, GETs=%d", stats, calls.Load())
+		}
+		ok, err := b.TryReadAt(buf, 0)
+		if ok || err != nil {
+			t.Fatalf("unwritten chunk is available inline: %t, %v", ok, err)
+		}
+		fcMust(t, b.ReadAt(buf, page))
+		if !bytes.Equal(buf, chunks[1]) || calls.Load() != 2 {
+			t.Fatalf("demand stopped being served remotely after ENOSPC: GETs=%d", calls.Load())
+		}
+	})
+}
+
+func TestRangeUFFDFaultBudgetsAndCancellation(t *testing.T) {
+	const page = fcSparsePageSize
+	for _, mode := range []string{"attempt timeout then success", "total budget", "cancel attempt", "cancel backoff"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const total, attempt = 110 * time.Millisecond, 10 * time.Millisecond
+				want := bytes.Repeat([]byte{0x1a}, page)
+				obj := fcNewFaultRangeObject(t, [][]byte{want}, page)
+				entered := make(chan struct{})
+				var calls int
+				obj.onPayload = func(ctx context.Context, _, _ int64) error {
+					calls++
+					if calls == 1 {
+						close(entered)
+					}
+					if mode == "attempt timeout then success" && calls > 1 {
+						return nil
+					}
+					if mode == "cancel backoff" {
+						return context.DeadlineExceeded
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				b, err := NewRangeChunkUFFDBacking(t.Context(), fcOpenFaultRangeReader(t, obj), nil, false, WithRangeFaultRetryBudget(total, attempt))
+				fcMust(t, err)
+				defer b.Close()
+				buf := make([]byte, page)
+				done := make(chan error, 1)
+				start := time.Now()
+				go func() { done <- b.ReadAt(buf, 0) }()
+				<-entered
+				if strings.HasPrefix(mode, "cancel") {
+					synctest.Wait()
+					b.CancelReads()
+				}
+				err = <-done
+				s := b.HydrationStats()
+				elapsed := time.Since(start)
+				switch mode {
+				case "attempt timeout then success":
+					if err != nil || elapsed < attempt || elapsed >= total || calls != 2 || s.S3FaultRetries != 1 || !bytes.Equal(buf, want) {
+						t.Fatalf("attempt timeout did not recover: err=%v elapsed=%v GETs=%d stats=%+v", err, elapsed, calls, s)
+					}
+				case "total budget":
+					if !errors.Is(err, context.DeadlineExceeded) || elapsed != total || calls < 2 {
+						t.Fatalf("total budget did not cap retries: err=%v elapsed=%v GETs=%d", err, elapsed, calls)
+					}
+				default:
+					if !errors.Is(err, context.Canceled) || elapsed != 0 || calls != 1 || s.S3FaultRetries != 0 {
+						t.Fatalf("cancellation retried or waited: err=%v elapsed=%v GETs=%d stats=%+v", err, elapsed, calls, s)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestRangeUFFDHydrationCloseJoinsBackground(t *testing.T) {
+	const page = fcSparsePageSize
+	obj := fcNewFaultRangeObject(t, [][]byte{bytes.Repeat([]byte{0x2b}, page)}, page)
+	entered, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	obj.onPayload = func(ctx context.Context, _, _ int64) error {
+		close(entered)
+		<-ctx.Done()
+		close(canceled)
+		<-release
+		return ctx.Err()
+	}
+	r := fcOpenFaultRangeReader(t, obj)
+	b, err := NewRangeChunkUFFDBacking(t.Context(), r, nil, false, WithRangeHydrationDir(t.TempDir()))
+	fcMust(t, err)
+	defer b.Close()
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background GET did not start")
+	}
+	done := make(chan error, 1)
+	go func() { done <- b.Close() }()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not cancel the background GET")
+	}
+	// The client is still returning from the canceled GET; neither owned
+	// resource may be closed before background hydration has exited.
+	_, err = b.hydrateFile.Stat()
+	fcMust(t, err)
+	_, err = r.ReadChunksUncached(t.Context(), nil)
+	fcMust(t, err)
+	unblock()
+	select {
+	case err := <-done:
+		fcMust(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not join the canceled background GET")
+	}
+	if _, err := b.hydrateFile.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("hydrate file leaked on teardown: %v", err)
+	}
+	if _, err := r.ReadChunk(t.Context(), 0); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("range reader leaked on teardown: %v", err)
+	}
+}
+
+func TestRangeUFFDHydrationCloseRacesStartupAndReads(t *testing.T) {
+	const page = fcSparsePageSize
+	want := bytes.Repeat([]byte{0x73}, page)
+	for range 12 {
+		obj := fcNewFaultRangeObject(t, [][]byte{want}, page)
+		r := fcOpenFaultRangeReader(t, obj)
+		b, err := NewRangeChunkUFFDBacking(t.Context(), r, nil, false)
+		fcMust(t, err)
+		dir := t.TempDir()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			if err := b.StartHydration(dir); err != nil && !errors.Is(err, os.ErrClosed) {
+				t.Errorf("hydrate start racing close: %v", err)
+			}
+		})
+		wg.Go(func() {
+			<-start
+			buf := make([]byte, page)
+			if err := b.ReadAt(buf, 0); err == nil {
+				if !bytes.Equal(buf, want) {
+					t.Error("fault racing close returned wrong data")
+				}
+			} else if !errors.Is(err, os.ErrClosed) && !errors.Is(err, context.Canceled) {
+				t.Errorf("fault racing close: %v", err)
+			}
+		})
+		wg.Go(func() {
+			<-start
+			buf := make([]byte, page)
+			if ok, err := b.TryReadAt(buf, 0); err == nil {
+				if ok && !bytes.Equal(buf, want) {
+					t.Error("fast read racing close returned wrong data")
+				}
+			} else if !errors.Is(err, os.ErrClosed) {
+				t.Errorf("fast read racing close: %v", err)
+			}
+		})
+		close(start)
+		fcMust(t, b.Close())
+		wg.Wait()
+		if _, err := r.ReadChunk(t.Context(), 0); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("teardown left the reader open: %v", err)
+		}
 	}
 }
 
@@ -354,14 +835,16 @@ func TestFCLifecyclePhaseTrace(t *testing.T) {
 }
 
 func TestFCRemoteRangeRestore(t *testing.T) {
-	// Model the declared VM with one repeated compressible MiB. The fixture's
-	// VMM maps only the first 64 KiB, so no full guest RAM buffer is needed.
+	// The fixture's VMM maps only the first 64 KiB, so reserve a single
+	// populated MiB and leave the rest of the declared VM's RAM sparse.
 	block := bytes.Repeat([]byte{0x42}, 1<<20)
+	zero := make([]byte, len(block))
 	chunks := make([][]byte, 512)
-	for j := range chunks {
-		chunks[j] = block
+	chunks[0] = block
+	for j := 1; j < len(chunks); j++ {
+		chunks[j] = zero
 	}
-	data, err := checkpointstore.EncodeRangeChunkedObject(chunks, 1<<20, checkpointstore.EncodeRangeChunkOptions{Zstd: true})
+	data, err := checkpointstore.EncodeRangeChunkedObject(chunks, 1<<20, checkpointstore.EncodeRangeChunkOptions{Zstd: true, SparseZeros: true})
 	fcMust(t, err)
 	for _, mode := range []string{fcHibernationModeDiff, fcHibernationModeFull} {
 		t.Run(mode, func(t *testing.T) {
@@ -398,6 +881,10 @@ func TestFCRemoteRangeRestore(t *testing.T) {
 			if _, err := rejected.ReadChunk(t.Context(), 0); !errors.Is(err, os.ErrClosed) {
 				t.Fatalf("rejected image leaked its range reader: %v", err)
 			}
+			// Another VM's local demand holds background hydration while
+			// this restore starts and services its first remote fault.
+			firecracker.AcquireUFFDDemand()
+			defer firecracker.ReleaseUFFDDemand()
 			r := fcRangeReader(t, data)
 			before := r.Stats().RangeRequests
 			ctx, holder := BindRemoteRangeReader(t.Context(), r)
@@ -421,8 +908,8 @@ func TestFCRemoteRangeRestore(t *testing.T) {
 			if !origin.DirtyBitmapReset || !origin.DetachedBacking || origin.ParentMemPayload != nil || origin.ParentFullMemPath != "" {
 				t.Fatalf("remote restore retained a nonexistent local parent: %+v", origin)
 			}
-			if st := f.w.resources.Status(); st.CommittedDiskBytes != SandboxDiskDemand(i.DiskSizeMB)+m.StateLogicalBytes || st.CommittedDiskInodes != f.w.resources.SandboxHostInodeDemand()+2 {
-				t.Fatalf("remote restore charged for local RAM: %+v", st)
+			if st := f.w.resources.Status(); st.CommittedDiskBytes != SandboxDiskDemand(i.DiskSizeMB)+m.StateLogicalBytes+int64(len(block)) || st.CommittedDiskInodes != f.w.resources.SandboxHostInodeDemand()+3 {
+				t.Fatalf("remote restore did not reserve only its non-zero RAM and hydration inode: %+v", st)
 			}
 			fcTriggerUFFDRead(t, d)
 			if r.Stats().RangeRequests != before+1 {
