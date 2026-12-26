@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -232,7 +233,8 @@ func (f *Firecracker) instanceBootMode(i core.Instance, tpl fcValidatedTemplate,
 		if len(f.w.config.Templates) != 0 {
 			return "", errors.New("unknown Firecracker template")
 		}
-		m = f.validatedTemplate
+		tpl = f.legacyBootTemplate()
+		m = tpl.manifest
 		if m.VCPUs == 0 {
 			return BootModeSnapshotRestore, f.w.validateInstance(i)
 		}
@@ -245,7 +247,7 @@ func (f *Firecracker) instanceBootMode(i core.Instance, tpl fcValidatedTemplate,
 	}
 	// The worker's configured geometry is a template default, not a host
 	// capacity promise. The actual request still goes through node admission.
-	plan, err := f.ResolveBootSpec(i.TemplateID, RuntimeSpecRequest{
+	plan, err := resolveValidatedBootSpec(cmp.Or(i.TemplateID, "default"), tpl, RuntimeSpecRequest{
 		VCPUs: i.CPUCount, MemMiB: i.MemoryMB, DiskMiB: i.DiskSizeMB,
 		AllowColdBoot: true, MaxVCPUs: maxFirecrackerVCPUs, MaxMemMiB: 1048576,
 	})
@@ -254,9 +256,6 @@ func (f *Firecracker) instanceBootMode(i core.Instance, tpl fcValidatedTemplate,
 	}
 	if _, supported := f.driver.(fcColdBootDriver); plan.Mode == BootModeCold && !supported {
 		return "", fmt.Errorf("%w: driver cannot cold boot", ErrUnsupportedSpec)
-	}
-	if plan.Variant.BaseID != m.RootfsSHA256 {
-		return "", errors.New("Firecracker template changed during boot selection")
 	}
 	return plan.Mode, nil
 }
