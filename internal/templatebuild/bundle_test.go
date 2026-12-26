@@ -115,7 +115,7 @@ func TestTemplateBundleRoundTrip(t *testing.T) {
 					t.Fatalf("extracted %q differs from source: %v", want[i], err)
 				}
 				stat, err := os.Stat(file)
-				if err != nil || uint32(stat.Mode().Perm()) != f.Mode {
+				if err != nil || stat.Mode().Perm() != 0400 {
 					t.Fatalf("extracted file %q mode differs: %v", want[i], err)
 				}
 			}

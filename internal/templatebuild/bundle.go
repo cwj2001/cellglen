@@ -171,9 +171,6 @@ func PackBundle(ctx context.Context, templateID, buildID, srcDir string, dst io.
 	if err != nil {
 		return BundleManifest{}, err
 	}
-	if err := m.ValidateArtifactsContext(ctx, path); err != nil {
-		return BundleManifest{}, err
-	}
 	identity, err := m.Identity()
 	if err != nil {
 		return BundleManifest{}, err
@@ -235,8 +232,8 @@ func packBundleFile(ctx context.Context, dir *os.File, archive *tar.Writer, name
 		return BundleFile{}, err
 	}
 	if expectedSize != 0 && m.Schema == fctemplate.SchemaV3 {
-		// Authenticate the bytes actually packed, not just the preflight inode.
-		// The archive itself still has its independent compressed SHA-256.
+		// Authenticate the bytes being packed. The archive has its own
+		// independent compressed SHA-256.
 		if err := fctemplate.VerifyStreamV3(ctx, io.TeeReader(file, archive), nil, size, expectedDigest); err != nil {
 			return BundleFile{}, err
 		}
@@ -271,8 +268,8 @@ func packBundleFile(ctx context.Context, dir *os.File, archive *tar.Writer, name
 	return BundleFile{Name: name, RawBytes: size, RawSHA256: digest, Mode: uint32(mode)}, nil
 }
 
-// UnpackBundle authenticates the transfer and each extracted file. It never
-// overwrites existing destination entries, even if the archive is malformed.
+// UnpackBundle authenticates the transfer and each extracted file in one pass.
+// Extracted files are read-only (0400), and existing entries are never overwritten.
 func UnpackBundle(ctx context.Context, src io.Reader, expected BundleManifest, destDir string) (fctemplate.Manifest, error) {
 	if err := expected.Validate(); err != nil {
 		return fctemplate.Manifest{}, err
@@ -312,6 +309,7 @@ func UnpackBundle(ctx context.Context, src io.Reader, expected BundleManifest, d
 	decoded := io.TeeReader(io.LimitReader(bundleContextReader{ctx, decoder}, expanded+1), &decodedSize)
 	archive := tar.NewReader(decoded)
 	var offset int64
+	var manifestJSON bytes.Buffer
 	for range expected.Files {
 		header, err := archive.Next()
 		if err != nil {
@@ -332,7 +330,12 @@ func UnpackBundle(ctx context.Context, src io.Reader, expected BundleManifest, d
 			return fctemplate.Manifest{}, err
 		}
 		created[i] = true
-		if err := unpackBundleFile(ctx, file, archive, f); err != nil {
+		var evidence io.Writer
+		if f.Name == "template.json" {
+			manifestJSON.Grow(int(f.RawBytes))
+			evidence = &manifestJSON
+		}
+		if err := unpackBundleFile(ctx, file, archive, f, evidence); err != nil {
 			return fctemplate.Manifest{}, fmt.Errorf("unpack %q: %w", f.Name, err)
 		}
 		offset += paddedTarSize(f.RawBytes)
@@ -357,17 +360,16 @@ func UnpackBundle(ctx context.Context, src io.Reader, expected BundleManifest, d
 	if int64(compressedSize) != expected.BundleBytes || hex.EncodeToString(sha.Sum(nil)) != expected.BundleSHA256 {
 		return fctemplate.Manifest{}, errors.New("template bundle size or SHA256 mismatch")
 	}
-	path := bundleFDPath(dir.Fd()) + "/."
-	m, err := fctemplate.Read(path)
-	if err != nil {
-		return fctemplate.Manifest{}, err
+	var m fctemplate.Manifest
+	if err := json.Unmarshal(manifestJSON.Bytes(), &m); err != nil {
+		return fctemplate.Manifest{}, fmt.Errorf("decode streamed Firecracker manifest: %w", err)
 	}
-	// Validate already bound the full published manifest to its identity.
-	// Compare that manifest, including optional shared drive and vsock fields.
+	// Validate already bound the full manifest and every restore digest to its
+	// identity. The extracted bytes were checked against those digests above.
 	if m != expected.TemplateManifest {
 		return fctemplate.Manifest{}, errors.New("unpacked Firecracker manifest identity mismatch")
 	}
-	if err := m.ValidateArtifactsContext(ctx, path); err != nil {
+	if err := ctx.Err(); err != nil {
 		return fctemplate.Manifest{}, err
 	}
 	if err := dir.Sync(); err != nil {
@@ -377,7 +379,7 @@ func UnpackBundle(ctx context.Context, src io.Reader, expected BundleManifest, d
 	return m, nil
 }
 
-func unpackBundleFile(ctx context.Context, file *os.File, archive io.Reader, expected BundleFile) (err error) {
+func unpackBundleFile(ctx context.Context, file *os.File, archive io.Reader, expected BundleFile, evidence io.Writer) (err error) {
 	defer func() { err = errors.Join(err, file.Close()) }()
 	// Cap the write itself as well as checking tar headers and decoded size.
 	if expected.RootSHA256 != "" {
@@ -386,7 +388,11 @@ func unpackBundleFile(ctx context.Context, file *os.File, archive io.Reader, exp
 		}
 	} else {
 		sha := sha256.New()
-		n, err := io.CopyN(io.MultiWriter(file, sha), archive, expected.RawBytes)
+		dst := io.MultiWriter(file, sha)
+		if evidence != nil {
+			dst = io.MultiWriter(dst, evidence)
+		}
+		n, err := io.CopyN(dst, archive, expected.RawBytes)
 		if err != nil {
 			return err
 		}
@@ -394,7 +400,7 @@ func unpackBundleFile(ctx context.Context, file *os.File, archive io.Reader, exp
 			return errors.New("template file size or SHA256 mismatch")
 		}
 	}
-	if err := file.Chmod(os.FileMode(expected.Mode)); err != nil {
+	if err := file.Chmod(0400); err != nil {
 		return err
 	}
 	return file.Sync()

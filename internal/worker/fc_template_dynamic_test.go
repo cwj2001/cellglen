@@ -219,20 +219,21 @@ func TestFirecrackerRegisterRejectsInvalidOrStaticTemplate(t *testing.T) {
 func TestFirecrackerDynamicTemplateCatalogCapCountsLegacy(t *testing.T) {
 	f := dynamicFirecrackerFixture(t, true)
 	spec, _ := dynamicFCTemplate(t, f, "online")
+	src, unpack := packWorkerTemplate(t, spec)
 	for i := 1; i < MaxTemplates; i++ {
-		spec.ID = fmt.Sprintf("online-%02d", i)
-		if _, err := f.RegisterTemplate(t.Context(), spec); err != nil {
-			t.Fatalf("register %q: %v", spec.ID, err)
+		src.ID = fmt.Sprintf("online-%02d", i)
+		if _, err := f.InstallTemplateBundle(t.Context(), src, unpack); err != nil {
+			t.Fatalf("register %q: %v", src.ID, err)
 		}
 	}
-	spec.ID = "overflow"
-	if _, err := f.RegisterTemplate(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "full") {
+	src.ID = "overflow"
+	if _, err := f.InstallTemplateBundle(t.Context(), src, nil); err == nil || !strings.Contains(err.Error(), "full") {
 		t.Fatalf("catalog overflow = %v", err)
 	}
 	if err := f.UnregisterTemplate("online-01"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.RegisterTemplate(t.Context(), spec); err != nil {
+	if _, err := f.InstallTemplateBundle(t.Context(), src, nil); err != nil {
 		t.Fatalf("vacated catalog slot could not be used: %v", err)
 	}
 }

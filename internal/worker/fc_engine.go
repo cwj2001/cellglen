@@ -123,6 +123,7 @@ type Firecracker struct {
 	tplUpdateMu      sync.Mutex
 	dynamicTemplates map[string]fcValidatedTemplate
 	templateCaches   map[string]*fcTemplateCache
+	templateTouchSeq uint64
 
 	netMu                      sync.RWMutex
 	jail                       *firecracker.JailConfig

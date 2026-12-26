@@ -239,7 +239,7 @@ func (p fcHibernationPayload) valid(name string, size int64) bool {
 }
 
 func (m *fcHibernationMetadata) validate() error {
-	if m.Schema != fcHibernationSchema || m.TemplateID != "" && !identifier.MatchString(m.TemplateID) {
+	if m.Schema != fcHibernationSchema || m.TemplateID != "" && !validTemplateID(m.TemplateID) {
 		return errors.New("invalid Firecracker hibernation identity")
 	}
 	if m.ParentSnapshotID != "" && (m.Mode != fcHibernationModeDiff || !identifier.MatchString(m.ParentSnapshotID) || m.ParentSnapshotID == m.BaseSnapshotID) {
