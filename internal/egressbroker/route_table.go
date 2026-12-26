@@ -1,0 +1,337 @@
+package egressbroker
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"maps"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"net/netip"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/egress"
+)
+
+type routeTable struct {
+	routes           map[string]*compiledRoute
+	routesByHostPort map[hostPortKey]*compiledRoute
+	routesByHost     map[string][]*compiledRoute
+	routeList        []string
+}
+
+func newRouteTable(size int) *routeTable {
+	if size == 0 {
+		return &routeTable{}
+	}
+	return &routeTable{
+		routes:           make(map[string]*compiledRoute, size),
+		routesByHostPort: make(map[hostPortKey]*compiledRoute, size),
+		routesByHost:     make(map[string][]*compiledRoute, size),
+		routeList:        make([]string, 0, size),
+	}
+}
+
+func (table *routeTable) add(r *compiledRoute) {
+	table.routes[r.name] = r
+	table.routesByHostPort[hostPortKey{host: r.origin.host, port: r.origin.portNum}] = r
+	table.routesByHost[r.origin.host] = append(table.routesByHost[r.origin.host], r)
+	table.routeList = append(table.routeList, r.name)
+}
+
+func (b *Broker) compileRouteTable(routes []CredentialRouteConfig) (*routeTable, error) {
+	table := newRouteTable(len(routes))
+	for _, r := range routes {
+		origin, err := parseHTTPSOrigin(r.Origin)
+		if err != nil {
+			return nil, err
+		}
+		compiled, err := b.compileRoute(r, origin)
+		if err != nil {
+			return nil, err
+		}
+		table.add(compiled)
+	}
+	return table, nil // Normalization already sorted routes by name.
+}
+
+func mergeRouteTables(local, stream *routeTable) (*routeTable, error) {
+	if len(local.routes) == 0 {
+		return stream, nil
+	}
+	if len(stream.routes) == 0 {
+		return local, nil
+	}
+	size := len(local.routes) + len(stream.routes)
+	if size > egress.MaxCredentialRoutes {
+		return nil, errors.New("too many credential broker routes after merging static and dynamic routes")
+	}
+	table := newRouteTable(size)
+	maps.Copy(table.routes, local.routes)
+	maps.Copy(table.routesByHostPort, local.routesByHostPort)
+	for host, routes := range local.routesByHost {
+		table.routesByHost[host] = slices.Clip(routes)
+	}
+	table.routeList = append(table.routeList, local.routeList...)
+	var placeholders map[string]struct{}
+	for _, r := range local.routes {
+		if r.requirePlaceholder != "" {
+			if placeholders == nil {
+				placeholders = make(map[string]struct{})
+			}
+			placeholders[r.requirePlaceholder] = struct{}{}
+		}
+	}
+	for _, r := range stream.routes {
+		if local.routes[r.name] != nil || local.routesByHostPort[hostPortKey{host: r.origin.host, port: r.origin.portNum}] != nil {
+			return nil, errors.New("dynamic credential route shadows a static route name or origin")
+		}
+		if _, duplicate := placeholders[r.requirePlaceholder]; duplicate {
+			return nil, errors.New("dynamic credential route duplicates a static route placeholder")
+		}
+		table.add(r)
+	}
+	slices.Sort(table.routeList)
+	return table, nil
+}
+
+func (b *Broker) compileRoute(r CredentialRouteConfig, origin parsedOrigin) (*compiledRoute, error) {
+	var roots *x509.CertPool
+	var err error
+	switch {
+	case r.CAPEM != "":
+		roots, err = loadCABundlePEM(r.CAPEM)
+	case r.CAFile != "":
+		roots, err = loadCABundle(r.CAFile)
+	}
+	if err != nil {
+		return nil, err
+	}
+	timeout := time.Duration(b.cfg.UpstreamTimeoutSeconds) * time.Second
+	tr := &http.Transport{
+		DialContext: newRouteDialer(origin.host, origin.port, b.hardDeny, b.topologyProtected,
+			r.AllowPrivateUpstream, r.AllowedPrivateCIDRs, b.resolver, min(10*time.Second, timeout), b.dialDeps),
+		ForceAttemptHTTP2:     true,
+		DisableCompression:    true,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ServerName: origin.host,
+			RootCAs:    roots,
+		},
+	}
+	return &compiledRoute{
+		name: r.Name, origin: origin, headerName: r.HeaderName, headerPrefix: r.HeaderPrefix,
+		secretFile: r.SecretFile, secretless: r.Secretless, secretRef: r.SecretRef,
+		envVar: r.EnvVar, requirePlaceholder: r.RequirePlaceholder,
+		allowedMethods: r.AllowedMethods, allowedPathPrefixes: r.AllowedPathPrefixes,
+		transport: tr, client: &http.Client{Transport: tr, CheckRedirect: refuseRedirect},
+	}, nil
+}
+
+func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// PrepareDynamicRoutes validates and compiles a replacement Stream 2 route set
+// without mutating live state. Invoke the returned commit after the matching
+// LKG bundle is durable. Policy callers serialize prepare/persist/commit by revision.
+func (b *Broker) PrepareDynamicRoutes(routes []CredentialRouteConfig) (commit func(), err error) {
+	norm, err := normalizePolicyRoutes(routes, b.provider != nil || b.streamProvider != nil)
+	if err != nil {
+		return nil, err
+	}
+	control := b.control.Load()
+	for _, r := range norm {
+		origin, err := parseHTTPSOrigin(r.Origin)
+		if err != nil {
+			return nil, err
+		}
+		if control != nil && slices.Contains(control.hosts, origin.host) {
+			return nil, errors.New("dynamic credential route targets a protected controller hostname")
+		}
+		for _, p := range r.AllowedPrivateCIDRs {
+			if overlapsPrefix(p, b.hardDeny) || control != nil && overlapsPrefix(p, control.prefixes) {
+				return nil, errors.New("dynamic credential route private exception overlaps protected topology")
+			}
+		}
+	}
+	stream, err := b.compileRouteTable(norm)
+	if err != nil {
+		return nil, err
+	}
+	b.routeMu.Lock()
+	local := b.staticTable
+	b.routeMu.Unlock()
+	return b.prepareRouteSwap(local, stream)
+}
+
+// PrepareLocalRoutes stages a trusted local JSON refresh without changing any
+// published routes. The caller serializes this with Stream 2 preparation and commits.
+func (b *Broker) PrepareLocalRoutes(routes []CredentialRouteConfig) (commit func(), err error) {
+	norm, err := normalizeCredentialRoutes(routes, b.provider != nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateRouteFiles(Config{Routes: norm}); err != nil {
+		return nil, err
+	}
+	local, err := b.compileRouteTable(norm)
+	if err != nil {
+		return nil, err
+	}
+	b.routeMu.Lock()
+	stream := b.streamTable
+	b.routeMu.Unlock()
+	return b.prepareRouteSwap(local, stream)
+}
+
+func (b *Broker) prepareRouteSwap(local, stream *routeTable) (func(), error) {
+	next, err := mergeRouteTables(local, stream)
+	if err != nil {
+		return nil, err
+	}
+	return sync.OnceFunc(func() {
+		b.routeMu.Lock()
+		defer b.routeMu.Unlock()
+		if b.closed {
+			return
+		}
+		b.staticTable, b.streamTable = local, stream
+		previous := b.table.Swap(next)
+		for name, r := range previous.routes {
+			if next.routes[name] != r {
+				// In-flight requests keep their table and transport. Only pooled
+				// idle connections are closed; no retirement goroutine is needed.
+				r.transport.CloseIdleConnections()
+			}
+		}
+	}), nil
+}
+
+// ReplaceDynamicRoutes atomically replaces all Stream 2 routes, retaining startup routes.
+func (b *Broker) ReplaceDynamicRoutes(routes []CredentialRouteConfig) error {
+	commit, err := b.PrepareDynamicRoutes(routes)
+	if err != nil {
+		return err
+	}
+	commit()
+	return nil
+}
+
+type controlInventory struct {
+	prefixes []netip.Prefix
+	hosts    []string
+}
+
+type controlDeny struct {
+	atomic.Pointer[controlInventory]
+}
+
+func (d *controlDeny) blocksIP(ip netip.Addr) bool {
+	if inventory := d.Load(); inventory != nil {
+		for _, p := range inventory.prefixes {
+			if p.Contains(ip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (d *controlDeny) blocksHost(host string) bool {
+	inventory := d.Load()
+	return inventory != nil && slices.Contains(inventory.hosts, host)
+}
+
+func overlapsPrefix(p netip.Prefix, inventory []netip.Prefix) bool {
+	for _, denied := range inventory {
+		if p.Overlaps(denied) {
+			return true
+		}
+	}
+	return false
+}
+
+// ProtectControlAddresses adds immutable controller exclusions learned from Stream 1.
+// No route replacement or topology rollback can remove them from this broker.
+func (b *Broker) ProtectControlAddresses(prefixes []netip.Prefix) {
+	b.protectControl(prefixes, nil)
+}
+
+// ProtectControlHosts denies controller origins by name even when their DNS is
+// unavailable or between address inventories.
+func (b *Broker) ProtectControlHosts(hosts []string) {
+	b.protectControl(nil, hosts)
+}
+
+func (b *Broker) protectControl(prefixes []netip.Prefix, hosts []string) {
+	b.routeMu.Lock()
+	defer b.routeMu.Unlock()
+	var next controlInventory
+	if old := b.control.Load(); old != nil {
+		next = *old
+		next.prefixes = slices.Clip(next.prefixes)
+		next.hosts = slices.Clip(next.hosts)
+	}
+	before := len(next.prefixes) + len(next.hosts)
+	for _, p := range prefixes {
+		if p.IsValid() && !p.Addr().Is4In6() && !slices.Contains(next.prefixes, p.Masked()) {
+			next.prefixes = append(next.prefixes, p.Masked())
+		}
+	}
+	for _, h := range hosts {
+		if host, err := egress.CanonicalDomainName(h); err == nil && !slices.Contains(next.hosts, host) {
+			next.hosts = append(next.hosts, host)
+		}
+	}
+	if len(next.prefixes)+len(next.hosts) == before {
+		return
+	}
+	b.control.Store(&next)
+	for _, r := range b.table.Load().routes {
+		r.transport.CloseIdleConnections()
+	}
+}
+
+// doUpstream guards reused connections as well as new TCP dials. The callback
+// cancels the request before the transport sends headers to a newly protected IP.
+func (b *Broker) doUpstream(client *http.Client, req *http.Request) (*http.Response, context.CancelFunc, error) {
+	inventory := b.control.Load()
+	if inventory != nil && slices.Contains(inventory.hosts, req.URL.Hostname()) {
+		return nil, nil, ErrSSRFBlocked
+	}
+	if inventory == nil || len(inventory.prefixes) == 0 {
+		resp, err := client.Do(req)
+		return resp, nil, err
+	}
+	ctx, cancel := context.WithCancel(req.Context())
+	var blocked atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		if addr, ok := info.Conn.RemoteAddr().(*net.TCPAddr); ok && b.control.blocksIP(addr.AddrPort().Addr().Unmap()) {
+			blocked.Store(true)
+			cancel()
+			_ = info.Conn.Close()
+		}
+	}})
+	resp, err := client.Do(req.WithContext(ctx))
+	if blocked.Load() {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		cancel()
+		return nil, nil, ErrSSRFBlocked
+	}
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	return resp, cancel, nil
+}

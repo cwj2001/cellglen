@@ -225,10 +225,12 @@ func newRemoteCredentialProvider(cfg RemoteCredentialProviderConfig, protected [
 		// An explicit private IP can identify a local provider, but DNS cannot
 		// redirect to one and operator-protected prefixes always take precedence.
 		var pinned []netip.Prefix
+		var deps dialDependencies
 		if ip, err := netip.ParseAddr(u.Hostname()); err == nil && (ip.IsPrivate() || ip.IsLoopback()) {
 			pinned = []netip.Prefix{netip.PrefixFrom(ip, ip.BitLen())}
+			deps.providerLoopback = ip.IsLoopback()
 		}
-		tr.DialContext = newRouteDialer(u.Hostname(), cmp.Or(u.Port(), "443"), protected, nil, len(pinned) != 0, pinned, resolver, cfg.Timeout)
+		tr.DialContext = newRouteDialer(u.Hostname(), cmp.Or(u.Port(), "443"), protected, nil, len(pinned) != 0, pinned, resolver, cfg.Timeout, deps)
 		endpoint = u.JoinPath(credentialResolvePath).String()
 	}
 	if cfg.transport == nil {
@@ -348,16 +350,29 @@ func (v *rpcHeaderValue) UnmarshalText(text []byte) error {
 }
 
 func (p *RemoteCredentialProvider) resolveRPC(ctx context.Context, req CredentialRequest) (Credential, error) {
+	return resolveRPC(ctx, &p.client, p.endpoint, req)
+}
+
+// ResolveControllerCredential uses an already role-verified management
+// transport. The destination is never taken from a sandbox or route.
+func ResolveControllerCredential(ctx context.Context, client *http.Client, controller string, req CredentialRequest) (Credential, error) {
+	if !strings.HasPrefix(controller, "https://") {
+		return Credential{}, ErrCredentialProviderConfigInvalid
+	}
+	return resolveRPC(ctx, client, strings.TrimSuffix(controller, "/")+"/internal/broker"+credentialResolvePath, req)
+}
+
+func resolveRPC(ctx context.Context, client *http.Client, endpoint string, req CredentialRequest) (Credential, error) {
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return Credential{}, ErrCredentialRequestInvalid
 	}
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(payload))
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return Credential{}, ErrCredentialProviderUnavailable
 	}
 	r.Header.Set("Content-Type", "application/json")
-	resp, err := p.client.Do(r)
+	resp, err := client.Do(r)
 	if err != nil {
 		return Credential{}, ErrCredentialProviderUnavailable
 	}

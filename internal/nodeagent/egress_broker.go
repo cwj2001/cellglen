@@ -94,6 +94,7 @@ type egressBrokerRuntime struct {
 var (
 	defaultEgressBrokerListen   = listenSlotBroker
 	defaultEgressBrokerResolver egressbroker.IPResolver
+	defaultEgressBrokerDial     func(context.Context, string, string) (net.Conn, error)
 )
 
 func listenSlotBroker(slot int, maxInFlight int, tlsCfg *tls.Config, handler http.Handler) (slotBrokerListener, error) {
@@ -111,37 +112,98 @@ func listenSlotBroker(slot int, maxInFlight int, tlsCfg *tls.Config, handler htt
 	})
 }
 
-func brokerTopologyProtected(controlPlaneURL string) (hardProtected, topologyProtected []netip.Prefix) {
-	if ifaces, err := net.InterfaceAddrs(); err == nil {
-		for _, a := range ifaces {
-			if p, err := netip.ParsePrefix(a.String()); err == nil {
-				ip := p.Addr().Unmap()
-				if ip.IsValid() && ip.Zone() == "" && !ip.Is4In6() {
-					topologyProtected = append(topologyProtected, netip.PrefixFrom(ip, ip.BitLen()))
-				}
+func (a *Agent) brokerControlURLs() []string {
+	if len(a.cfg.ControlPlaneURLs) != 0 {
+		return a.cfg.ControlPlaneURLs
+	}
+	if a.cfg.ControlPlaneURL != "" {
+		return []string{a.cfg.ControlPlaneURL}
+	}
+	return nil
+}
+
+func exactBrokerAddress(ip netip.Addr) netip.Prefix {
+	ip = ip.Unmap().WithZone("")
+	return netip.PrefixFrom(ip, ip.BitLen())
+}
+
+func brokerControlOrigins(urls []string) (addresses []netip.Prefix, hostnames []string, err error) {
+	for _, raw := range urls {
+		u, err := endpoint(raw)
+		if err != nil {
+			return nil, nil, err
+		}
+		host := u.Hostname()
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if !ip.IsLoopback() {
+				addresses = append(addresses, exactBrokerAddress(ip))
 			}
+		} else if !slices.Contains(hostnames, host) {
+			hostnames = append(hostnames, host)
 		}
 	}
-	if controlPlaneURL != "" {
-		if u, err := endpoint(controlPlaneURL); err == nil {
-			if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
-				ip = ip.Unmap()
-				if ip.IsValid() && ip.Zone() == "" && !ip.Is4In6() {
-					p := netip.PrefixFrom(ip, ip.BitLen())
-					if ip.IsLoopback() {
-						topologyProtected = append(topologyProtected, p)
-					} else {
-						hardProtected = append(hardProtected, p)
-					}
+	return addresses, hostnames, nil
+}
+
+func protectBrokerControlOrigins(ctx context.Context, broker *egressbroker.Broker, urls []string, resolver egressbroker.IPResolver) error {
+	prefixes, hosts, err := brokerControlOrigins(urls)
+	if err != nil {
+		return err
+	}
+	broker.ProtectControlAddresses(prefixes)
+	broker.ProtectControlHosts(hosts)
+	if len(hosts) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	// Pin all returned addresses. Unavailable DNS must not prevent boot from
+	// LKG or invalidate Stream 1, and the controller hostnames remain blocked.
+	var wg sync.WaitGroup
+	for _, host := range hosts {
+		wg.Go(func() {
+			addrs, _ := resolver.LookupNetIP(ctx, "ip", host)
+			pins := make([]netip.Prefix, 0, len(addrs))
+			for _, ip := range addrs {
+				if ip.IsValid() && !ip.IsLoopback() {
+					pins = append(pins, exactBrokerAddress(ip))
 				}
 			}
-		}
+			broker.ProtectControlAddresses(pins)
+		})
 	}
-	return hardProtected, topologyProtected
+	wg.Wait()
+	return nil
+}
+
+func (a *Agent) protectBrokerControlURLs(ctx context.Context, urls []string) error {
+	if b := a.egressBroker; b != nil && b.broker != nil {
+		return protectBrokerControlOrigins(ctx, b.broker, urls, net.DefaultResolver)
+	}
+	return nil
 }
 
 func (a *Agent) brokerProtected() (hardProtected, topologyProtected []netip.Prefix, err error) {
-	hardProtected, topologyProtected = brokerTopologyProtected(a.cfg.ControlPlaneURL)
+	hardProtected, _, err = brokerControlOrigins(a.brokerControlURLs())
+	if err != nil {
+		return nil, nil, err
+	}
+	ifaces, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, nil, fmt.Errorf("load credential broker host addresses: %w", err)
+	}
+	for _, addr := range ifaces {
+		var raw net.IP
+		switch a := addr.(type) {
+		case *net.IPNet:
+			raw = a.IP
+		case *net.IPAddr:
+			raw = a.IP
+		}
+		if ip, ok := netip.AddrFromSlice(raw); ok && !ip.Unmap().IsLoopback() {
+			hardProtected = append(hardProtected, exactBrokerAddress(ip))
+		}
+	}
 	source, ok := a.engine.(egressPolicySource)
 	if !ok {
 		return hardProtected, topologyProtected, nil
@@ -159,9 +221,14 @@ func (a *Agent) brokerProtected() (hardProtected, topologyProtected []netip.Pref
 	hardProtected = append(hardProtected, top.SlotIsolation()...)
 	hardProtected = append(hardProtected, jail.ControlCIDRs...)
 	for _, ip := range top.ControlAddresses {
-		hardProtected = append(hardProtected, netip.PrefixFrom(ip, ip.BitLen()))
+		hardProtected = append(hardProtected, exactBrokerAddress(ip))
 	}
-	hardProtected = append(hardProtected, jail.Egress.Protected...)
+	for _, ip := range top.HostAddresses {
+		if !ip.IsLoopback() {
+			hardProtected = append(hardProtected, exactBrokerAddress(ip))
+		}
+	}
+	topologyProtected = append(topologyProtected, jail.Egress.Protected...)
 	return hardProtected, topologyProtected, nil
 }
 
@@ -278,14 +345,20 @@ func (a *Agent) startEgressBroker(parent context.Context) error {
 	}
 	broker, err := egressbroker.NewBroker(cfg, egressbroker.Options{
 		NodeID:            a.cfg.ID,
+		ClusterID:         a.cfg.ClusterID,
 		AuditSink:         a.recordBrokerAuditEvent,
 		HardProtected:     hardProt,
 		TopologyProtected: topoProt,
 		Resolver:          defaultEgressBrokerResolver,
+		DialContext:       defaultEgressBrokerDial,
 		Clock:             a.wallTime,
 		AllowEmptyRoutes:  allowEmpty,
 	})
 	if err != nil {
+		return err
+	}
+	if err := protectBrokerControlOrigins(parent, broker, a.brokerControlURLs(), net.DefaultResolver); err != nil {
+		broker.Close()
 		return err
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -452,7 +525,11 @@ func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []strin
 	}
 	var placeholders, envVars map[string]string
 	if len(routes) > 0 {
-		placeholders, envVars, err = b.broker.GenerateSandboxPlaceholders(routes)
+		if allowEmptyCA {
+			placeholders, envVars, err = b.broker.GenerateAvailableSandboxPlaceholders(routes)
+		} else {
+			placeholders, envVars, err = b.broker.GenerateSandboxPlaceholders(routes)
+		}
 		if err != nil {
 			ca.Close()
 			egressbroker.ClearDynamicRoutes(validatedDyn)
@@ -826,12 +903,13 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 	if fenced {
 		return errors.Join(firecracker.ErrNetworkIntegrity, errors.New("egress broker integrity fenced"))
 	}
-	if b.broker == nil || (len(instance.Egress.CredentialRoutes) > 0 && !b.broker.HasAllRoutes(instance.Egress.CredentialRoutes)) {
-		return errors.Join(firecracker.ErrNetworkIntegrity, errors.New("egress broker route configuration missing"))
+	if b.broker == nil {
+		return errors.Join(firecracker.ErrNetworkIntegrity, errors.New("egress broker runtime unavailable"))
 	}
 
-	// Ensure this sandbox has an in-RAM ephemeral CA and placeholder bindings
-	// ready before the guest executes (preserving any pre-installed dynamic routes).
+	// A retired route must not fence an already installed slot during daemon
+	// recovery. Its listener remains fail-closed for the retired name while
+	// preserving the CA, placeholders and DNS of routes that still exist.
 	if _, err := a.ensureSandboxBrokerSessionState(id, instance.Egress.CredentialRoutes, nil, true, true); err != nil {
 		return err
 	}

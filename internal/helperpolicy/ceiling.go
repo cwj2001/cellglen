@@ -68,7 +68,7 @@ func VerifyTransition(old, next firecracker.JailConfig, hosts []netip.Addr, save
 func ceilingCovers(proposed, old egress.Ceiling) bool {
 	if proposed.Version != old.Version || old.IPv6.Enabled && !proposed.IPv6.Enabled ||
 		!includes(proposed.DNSServers, old.DNSServers) ||
-		!includes(proposed.CredentialRoutes, old.CredentialRoutes) ||
+		proposed.AllowCredentialBroker != nil && !*proposed.AllowCredentialBroker && !includes(proposed.CredentialRoutes, old.CredentialRoutes) ||
 		!rulesCover(proposed.ProtectedAllow, old.ProtectedAllow) ||
 		!rulesCover(proposed.Infrastructure, old.Infrastructure) ||
 		!protectionWithin(proposed.Protected, old.Protected) {

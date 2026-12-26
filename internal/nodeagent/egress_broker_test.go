@@ -72,7 +72,7 @@ func TestEgressBrokerProtectsJailNetworks(t *testing.T) {
 				},
 			}
 			a := Agent{
-				cfg:    Config{ControlPlaneURL: "https://192.0.2.99"},
+				cfg:    Config{ControlPlaneURLs: []string{"https://192.0.2.99", "https://[2001:db8:9999::9]"}},
 				engine: brokerPolicyEngine{jail: jail},
 			}
 			hard, topology, err := a.brokerProtected()
@@ -91,14 +91,14 @@ func TestEgressBrokerProtectsJailNetworks(t *testing.T) {
 				gateway, sibling, siblingGateway, siblingHost, siblingPeer,
 				netip.MustParseAddr("172.30.0.1"), netip.MustParseAddr("10.200.0.5"),
 				netip.MustParseAddr("10.24.1.2"), netip.MustParseAddr("10.25.1.2"),
-				netip.MustParseAddr("fd40:2500::2"), netip.MustParseAddr("10.26.1.2"),
-				netip.MustParseAddr("192.0.2.99"),
+				netip.MustParseAddr("fd40:2500::2"), netip.MustParseAddr("192.0.2.1"),
+				netip.MustParseAddr("192.0.2.99"), netip.MustParseAddr("2001:db8:9999::9"),
 			} {
 				if err := egressbroker.ValidateDestinationIP(ip, hard, topology, true, allowed); !errors.Is(err, egressbroker.ErrSSRFBlocked) {
 					t.Errorf("protected destination %s: expected SSRF block, got %v", ip, err)
 				}
 			}
-			for _, upstream := range []string{"fd20:9999::20", "fd40:2500::3", "10.25.1.3"} {
+			for _, upstream := range []string{"fd20:9999::20", "fd40:2500::3", "10.25.1.3", "10.26.1.2"} {
 				ip := netip.MustParseAddr(upstream)
 				mustOK(t, egressbroker.ValidateDestinationIP(ip, hard, topology, true, allowed))
 				if err := egressbroker.ValidateDestinationIP(ip, hard, topology, false, nil); !errors.Is(err, egressbroker.ErrSSRFBlocked) {
@@ -106,6 +106,46 @@ func TestEgressBrokerProtectsJailNetworks(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBrokerControlOriginsProtectEveryAddressAndUnavailableHostname(t *testing.T) {
+	broker, err := egressbroker.NewBroker(egressbroker.Config{}, egressbroker.Options{AllowEmptyRoutes: true})
+	mustOK(t, err)
+	t.Cleanup(broker.Close)
+	addresses := map[string][]netip.Addr{
+		"controller1.example.test": {netip.MustParseAddr("10.10.1.1"), netip.MustParseAddr("fd00:10::1")},
+		"controller2.example.test": {netip.MustParseAddr("10.10.1.2")},
+	}
+	resolver := egressbroker.IPResolverFunc(func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		if answers, ok := addresses[host]; ok {
+			return answers, nil
+		}
+		return nil, &net.DNSError{IsNotFound: true}
+	})
+	err = protectBrokerControlOrigins(t.Context(), broker, []string{
+		"https://controller1.example.test",
+		"https://controller2.example.test",
+		"https://offline.example.test",
+		"https://[::ffff:10.10.1.3]",
+	}, resolver)
+	mustOK(t, err)
+
+	route := egressbroker.CredentialRouteConfig{
+		Name: "business", Origin: "https://business.example.test", Secretless: true,
+		AllowPrivateUpstream: true,
+	}
+	for _, prefix := range []string{"10.10.1.1/32", "fd00:10::1/128", "10.10.1.2/32", "10.10.1.3/32"} {
+		route.AllowedPrivateCIDRs = []netip.Prefix{netip.MustParsePrefix(prefix)}
+		if err := broker.ReplaceDynamicRoutes([]egressbroker.CredentialRouteConfig{route}); err == nil {
+			t.Errorf("accepted private exception to a controller address %s", prefix)
+		}
+	}
+	route.AllowedPrivateCIDRs = []netip.Prefix{netip.MustParsePrefix("10.10.1.4/32")}
+	mustOK(t, broker.ReplaceDynamicRoutes([]egressbroker.CredentialRouteConfig{route}))
+	route.Origin = "https://offline.example.test"
+	if err := broker.ReplaceDynamicRoutes([]egressbroker.CredentialRouteConfig{route}); err == nil {
+		t.Fatal("accepted a protected controller hostname with no DNS answer")
 	}
 }
 
@@ -194,9 +234,24 @@ func loopbackBrokerListen(_ int, maxInFlight int, tlsCfg *tls.Config, handler ht
 	})
 }
 
-func loopbackBrokerResolver() egressbroker.IPResolver {
-	return egressbroker.IPResolverFunc(func(_ context.Context, _ string, _ string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+const nodeBrokerFixtureIP = "10.42.130.21"
+
+func useLocalBrokerFixture(t *testing.T) {
+	t.Helper()
+	origListen, origResolver, origDial := defaultEgressBrokerListen, defaultEgressBrokerResolver, defaultEgressBrokerDial
+	defaultEgressBrokerListen = loopbackBrokerListen
+	defaultEgressBrokerResolver = egressbroker.IPResolverFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr(nodeBrokerFixtureIP)}, nil
+	})
+	defaultEgressBrokerDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || host != nodeBrokerFixtureIP {
+			return nil, errors.New("unexpected address in test TCP connector")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+	}
+	t.Cleanup(func() {
+		defaultEgressBrokerListen, defaultEgressBrokerResolver, defaultEgressBrokerDial = origListen, origResolver, origDial
 	})
 }
 
@@ -295,7 +350,7 @@ func TestTransparentEgressBrokerLifecycleSyntheticDNSAuditAndFence(t *testing.T)
 				EnvVar:               "OPENAI_API_KEY",
 				CAFile:               caPath,
 				AllowPrivateUpstream: true,
-				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix(nodeBrokerFixtureIP + "/32")},
 			},
 			{
 				Name:                 "github",
@@ -305,19 +360,12 @@ func TestTransparentEgressBrokerLifecycleSyntheticDNSAuditAndFence(t *testing.T)
 				EnvVar:               "GITHUB_TOKEN",
 				CAFile:               caPath,
 				AllowPrivateUpstream: true,
-				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix(nodeBrokerFixtureIP + "/32")},
 			},
 		},
 	}
 
-	origListen := defaultEgressBrokerListen
-	origResolver := defaultEgressBrokerResolver
-	defaultEgressBrokerListen = loopbackBrokerListen
-	defaultEgressBrokerResolver = loopbackBrokerResolver()
-	t.Cleanup(func() {
-		defaultEgressBrokerListen = origListen
-		defaultEgressBrokerResolver = origResolver
-	})
+	useLocalBrokerFixture(t)
 
 	h := recoveryHarness(t)
 	ctx := context.Background()
@@ -675,7 +723,7 @@ func TestEgressBrokerForkRestoreNoImplicitInheritanceAndExplicitRegrant(t *testi
 				EnvVar:               "OPENAI_API_KEY",
 				CAFile:               caPath,
 				AllowPrivateUpstream: true,
-				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix(nodeBrokerFixtureIP + "/32")},
 			},
 			{
 				Name:                 "github",
@@ -685,19 +733,12 @@ func TestEgressBrokerForkRestoreNoImplicitInheritanceAndExplicitRegrant(t *testi
 				EnvVar:               "GITHUB_TOKEN",
 				CAFile:               caPath,
 				AllowPrivateUpstream: true,
-				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix(nodeBrokerFixtureIP + "/32")},
 			},
 		},
 	}
 
-	origListen := defaultEgressBrokerListen
-	origResolver := defaultEgressBrokerResolver
-	defaultEgressBrokerListen = loopbackBrokerListen
-	defaultEgressBrokerResolver = loopbackBrokerResolver()
-	t.Cleanup(func() {
-		defaultEgressBrokerListen = origListen
-		defaultEgressBrokerResolver = origResolver
-	})
+	useLocalBrokerFixture(t)
 
 	store := checkpointS3(t)
 	sourceH, _ := checkpointHarness(t, store, "source-broker")
@@ -838,7 +879,7 @@ func TestEgressBrokerRemoteHibernateCheckpointRestoreAndRecovery(t *testing.T) {
 				SecretFile:           openaiSecretPath,
 				CAFile:               caPath,
 				AllowPrivateUpstream: true,
-				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix(nodeBrokerFixtureIP + "/32")},
 			},
 			{
 				Name:                 "github",
@@ -847,7 +888,7 @@ func TestEgressBrokerRemoteHibernateCheckpointRestoreAndRecovery(t *testing.T) {
 				SecretFile:           githubSecretPath,
 				CAFile:               caPath,
 				AllowPrivateUpstream: true,
-				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix(nodeBrokerFixtureIP + "/32")},
 			},
 		},
 	}

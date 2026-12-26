@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/cwj2001/cellglen/internal/keyring"
 )
 
 func TestRulesEnvelopeRoundTrip(t *testing.T) {
@@ -56,6 +58,26 @@ func TestDynamicRoutesEnvelopeLimit(t *testing.T) {
 	envelope, err := SealDynamicRoutes(key, "cluster", "sandbox", accepted)
 	if err != nil || len(envelope) != 64<<10 {
 		t.Fatalf("at limit: sealed size %d, err %v", len(envelope), err)
+	}
+	raw := []byte(`{"activeKeyId":"next","keys":{"old":"` + strings.Repeat("00", 32) + `","next":"` + strings.Repeat("b1", 32) + `"}}`)
+	ring, err := keyring.Parse(raw, bytes.TrimSpace, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ring.Clear()
+	rotated, err := SealDynamicRoutesWithKeyring(ring, "cluster", "sandbox", accepted)
+	if err != nil || !bytes.HasPrefix(rotated, []byte("CGKR1:4:next:")) || len(rotated) > MaxRulesEnvelopeBytes {
+		t.Fatalf("canonical rules at the legacy size limit no longer seal: %v", err)
+	}
+	for _, blob := range [][]byte{envelope, rotated} {
+		got, err := OpenDynamicRoutesWithKeyring(ring, "cluster", "sandbox", blob)
+		if err != nil || !reflect.DeepEqual(got, accepted) {
+			t.Fatalf("keyring lost legacy or rotated routes: %v", err)
+		}
+		ClearDynamicRoutes(got)
+		if _, err := OpenDynamicRoutesWithKeyring(ring, "cluster", "other-sandbox", blob); err == nil {
+			t.Fatal("keyring accepted a replay into another sandbox")
+		}
 	}
 	routes[0].Host = "x" + routes[0].Host
 	if _, err := ValidateDynamicRoutes(routes); err == nil {

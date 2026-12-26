@@ -305,6 +305,14 @@ func TestSSRFAndProtectedPrefixesBlocking(t *testing.T) {
 	for _, blocked := range []string{
 		"169.254.169.254",
 		"169.254.170.2",
+		"169.254.0.2",
+		"100.64.1.2",
+		"fe80::1234",
+		"127.1.2.3",
+		"::1",
+		"::ffff:198.51.100.10",
+		"ff02::1",
+		"224.0.0.1",
 		"fd00:ec2::254",
 		"172.30.0.1",
 		"10.200.0.2",
@@ -312,20 +320,25 @@ func TestSSRFAndProtectedPrefixesBlocking(t *testing.T) {
 		"10.0.0.5",
 		"192.168.1.1",
 	} {
-		if err := ValidateDestinationIP(netip.MustParseAddr(blocked), hardDeny, nil, true, allowLoopback); !errors.Is(err, ErrSSRFBlocked) {
+		ip := netip.MustParseAddr(blocked)
+		allowed := []netip.Prefix{netip.PrefixFrom(ip, ip.BitLen())}
+		if ip == netip.MustParseAddr("10.0.0.5") || ip == netip.MustParseAddr("192.168.1.1") {
+			allowed = allowLoopback // Other private addresses are still default-deny.
+		}
+		if err := ValidateDestinationIP(ip, hardDeny, nil, true, allowed); !errors.Is(err, ErrSSRFBlocked) {
 			t.Fatalf("expected ErrSSRFBlocked for %s, got %v", blocked, err)
 		}
 	}
 	if err := ValidateDestinationIP(netip.MustParseAddr("127.0.0.1"), hardDeny, nil, false, nil); !errors.Is(err, ErrSSRFBlocked) {
 		t.Fatalf("loopback must be blocked when allowPrivateUpstream=false, got %v", err)
 	}
-	if err := ValidateDestinationIP(netip.MustParseAddr("127.0.0.1"), hardDeny, nil, true, allowLoopback); err != nil {
-		t.Fatalf("explicitly allowed loopback rejected: %v", err)
+	if err := ValidateDestinationIP(netip.MustParseAddr("127.0.0.1"), hardDeny, nil, true, allowLoopback); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("loopback override bypassed the hard floor: %v", err)
 	}
 	// Split-answer DNS rebinding: one public IP + one metadata IP must fail closed!
 	dialer := newRouteDialer("api.example.com", "443", nil, nil, false, nil, IPResolverFunc(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("169.254.169.254")}, nil
-	}), time.Second)
+	}), time.Second, dialDependencies{})
 	if _, err := dialer(context.Background(), "tcp", "api.example.com:443"); !errors.Is(err, ErrSSRFBlocked) {
 		t.Fatalf("split-answer DNS rebinding not blocked: %v", err)
 	}
@@ -370,7 +383,7 @@ func TestBrokerHardProtectionAppliesToStaticAndDynamicDials(t *testing.T) {
 		name string
 		tr   *http.Transport
 	}{
-		{"static", b.routes["api"].transport},
+		{"static", b.table.Load().routes["api"].transport},
 		{"dynamic", b.dynamicTransport},
 	} {
 		t.Run(transport.name, func(t *testing.T) {
@@ -398,6 +411,16 @@ func TestBrokerHardProtectionAppliesToStaticAndDynamicDials(t *testing.T) {
 			}
 		})
 	}
+}
+
+const fixtureUpstreamIP = "10.42.130.20"
+
+func fixtureUpstreamDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host != fixtureUpstreamIP {
+		return nil, errors.New("unexpected address in test TCP connector")
+	}
+	return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
 }
 
 func TestTransparentSelectiveSNITLSBrokerEndToEnd(t *testing.T) {
@@ -512,7 +535,7 @@ func TestTransparentSelectiveSNITLSBrokerEndToEnd(t *testing.T) {
 				AllowedPathPrefixes:  []string{"/v1/"},
 				CAFile:               openaiCA,
 				AllowPrivateUpstream: true,
-				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix(fixtureUpstreamIP + "/32")},
 			},
 			{
 				Name:                 "github",
@@ -524,7 +547,7 @@ func TestTransparentSelectiveSNITLSBrokerEndToEnd(t *testing.T) {
 				RequirePlaceholder:   staticGitHubPH,
 				CAFile:               githubCA,
 				AllowPrivateUpstream: true,
-				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix(fixtureUpstreamIP + "/32")},
 			},
 			{
 				Name:                 "direct",
@@ -533,7 +556,7 @@ func TestTransparentSelectiveSNITLSBrokerEndToEnd(t *testing.T) {
 				SecretFile:           directSecFile,
 				CAFile:               directCA,
 				AllowPrivateUpstream: true,
-				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix(fixtureUpstreamIP + "/32")},
 			},
 			{
 				Name:                 "ssrf",
@@ -542,19 +565,20 @@ func TestTransparentSelectiveSNITLSBrokerEndToEnd(t *testing.T) {
 				SecretFile:           openaiSecFile,
 				CAFile:               metaCA,
 				AllowPrivateUpstream: true,
-				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+				AllowedPrivateCIDRs:  []netip.Prefix{netip.MustParsePrefix(fixtureUpstreamIP + "/32")},
 			},
 		},
 	}
 
 	broker, err := NewBroker(cfg, Options{
-		NodeID:    "node-test",
-		AuditSink: recordAudit,
+		NodeID:      "node-test",
+		AuditSink:   recordAudit,
+		DialContext: fixtureUpstreamDial,
 		Resolver: IPResolverFunc(func(_ context.Context, _, host string) ([]netip.Addr, error) {
 			if host == "meta.ssrf.test" {
 				return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
 			}
-			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			return []netip.Addr{netip.MustParseAddr(fixtureUpstreamIP)}, nil
 		}),
 	})
 	if err != nil {
@@ -934,8 +958,8 @@ func TestSystemIPResolverUnmapsIPv4OnlyAndRejectsAAAA4In6(t *testing.T) {
 	if err != nil || len(addrs) != 1 || addrs[0] != netip.MustParseAddr("127.0.0.1") || addrs[0].Is4In6() {
 		t.Fatalf("expected unmapped 127.0.0.1 from ip4 lookup, got %v err=%v", addrs, err)
 	}
-	if err := ValidateDestinationIP(addrs[0], nil, nil, true, allowLoopback); err != nil {
-		t.Fatalf("unmapped /etc/hosts loopback should pass allowedPrivateCIDRs: %v", err)
+	if err := ValidateDestinationIP(addrs[0], nil, nil, true, allowLoopback); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("unmapped /etc/hosts loopback bypassed hard floor: %v", err)
 	}
 
 	// 2. Malicious DNS AAAA ::ffff:127.0.0.1 or ::ffff:169.254.169.254 on "ip6" is NOT unmapped and STILL fails closed!
@@ -953,7 +977,7 @@ func TestSystemIPResolverUnmapsIPv4OnlyAndRejectsAAAA4In6(t *testing.T) {
 				}
 				return []netip.Addr{tc.v6}, nil
 			})}
-			dialFn := newRouteDialer("evil.example.test", "443", nil, nil, true, allowLoopback, resEvil, time.Second)
+			dialFn := newRouteDialer("evil.example.test", "443", nil, nil, true, allowLoopback, resEvil, time.Second, dialDependencies{})
 			if _, dialErr := dialFn(context.Background(), "tcp", "evil.example.test:443"); !errors.Is(dialErr, ErrSSRFBlocked) {
 				t.Fatalf("expected ErrSSRFBlocked for AAAA %s, got %v", tc.v6, dialErr)
 			}

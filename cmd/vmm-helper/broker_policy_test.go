@@ -130,7 +130,8 @@ func TestTransparentBrokerPlanCompileAndMultiPortNATDNAT(t *testing.T) {
 		t.Fatal("namespaceNATScript accepted broker port 53 colliding with slot DNS proxy")
 	}
 
-	// 5. Unlisted route fails closed at prepareNetwork and compileNetwork restore.
+	// 5. Dynamic names are accepted by default, but explicit opt-out restores
+	// the static slug allowlist for both admission and restore.
 	unlistedReq := firecracker.NetworkRequest{
 		Request: egress.Request{
 			Native: &egress.Selection{
@@ -139,18 +140,43 @@ func TestTransparentBrokerPlanCompileAndMultiPortNATDNAT(t *testing.T) {
 			},
 		},
 	}
-	if _, err := prepareNetwork(cfg, 1, unlistedReq, inv); err == nil {
-		t.Fatal("prepareNetwork accepted unlisted credential route")
+	unlistedPlan, err := prepareNetwork(cfg, 1, unlistedReq, inv)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if _, err := compileNetwork(cfg, 1, unlistedPlan, inv, nil); err != nil {
+		t.Fatalf("default rejected dynamic broker route: %v", err)
+	}
+
 	shrunk := cfg
+	off := false
+	shrunk.AllowCredentialBroker = &off
 	shrunk.Egress.CredentialRoutes = []string{"github"}
+	if _, err := prepareNetwork(shrunk, 1, unlistedReq, inv); err == nil {
+		t.Fatal("explicit opt-out accepted unlisted credential route")
+	}
 	restorePlan := brokerPlan
 	restorePlan.Restore = true
 	if _, err := compileNetwork(shrunk, 1, restorePlan, inv, []uint16{49983}); err == nil {
 		t.Fatal("compileNetwork allowed restore with credential route removed from ceiling")
 	}
 
-	// 6. recordedNetworkPlan preserves CredentialBrokerPorts so audit verification reconstructs identical digest.
+	// 6. Helper bounds cover explicit and default ports. No route target or
+	// policy slug can bypass a host-only port restriction.
+	bounded := cfg
+	bounded.CredentialBrokerPorts = []uint16{19443}
+	for _, ports := range [][]uint16{nil, {443, 19443}, {53}} {
+		unlistedPlan.CredentialBrokerPorts = ports
+		if _, err := compileNetwork(bounded, 1, unlistedPlan, inv, nil); err == nil {
+			t.Errorf("accepted excluded broker port(s) %v", ports)
+		}
+	}
+	unlistedPlan.CredentialBrokerPorts = []uint16{19443}
+	if _, err := compileNetwork(bounded, 1, unlistedPlan, inv, nil); err != nil {
+		t.Fatalf("allowed broker port refused: %v", err)
+	}
+
+	// 7. recordedNetworkPlan preserves CredentialBrokerPorts so audit verification reconstructs identical digest.
 	s := state{
 		ID:                    "sbx-broker-1",
 		Index:                 1,

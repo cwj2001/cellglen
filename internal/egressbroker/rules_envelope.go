@@ -7,10 +7,12 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+
+	"github.com/cwj2001/cellglen/internal/keyring"
 )
 
 // RulesEnvelopeKeySize is the required AES-256 key length in bytes.
-const RulesEnvelopeKeySize = 32
+const RulesEnvelopeKeySize = keyring.KeySize
 
 const (
 	rulesEnvelopeVersion byte = 0x01
@@ -18,6 +20,8 @@ const (
 	// standard GCM nonce and authentication tag.
 	maxRulesEnvelopeBytes  = 64 << 10
 	maxRulesPlaintextBytes = maxRulesEnvelopeBytes - 1 - 12 - 16
+	// MaxRulesEnvelopeBytes adds only bounded key-ID framing to the legacy limit.
+	MaxRulesEnvelopeBytes = maxRulesEnvelopeBytes - 1 + keyring.MaxHeaderSize
 )
 
 var errRulesTooLarge = errors.New("dynamic network rules exceed the sealed envelope limit")
@@ -53,6 +57,10 @@ func rulesEnvelopeParams(key []byte, clusterID, sandboxID string) (cipher.AEAD, 
 		return nil, nil, errors.New("dynamic rules envelope: GCM setup failed")
 	}
 
+	return gcm, rulesEnvelopeAAD(clusterID, sandboxID), nil
+}
+
+func rulesEnvelopeAAD(clusterID, sandboxID string) []byte {
 	const label = "cellglen/egress-rules"
 	aad := make([]byte, 0, len(label)+1+2*8+len(clusterID)+len(sandboxID))
 	aad = append(aad, label...)
@@ -61,7 +69,7 @@ func rulesEnvelopeParams(key []byte, clusterID, sandboxID string) (cipher.AEAD, 
 		aad = binary.BigEndian.AppendUint64(aad, uint64(len(id)))
 		aad = append(aad, id...)
 	}
-	return gcm, aad, nil
+	return aad
 }
 
 // SealDynamicRoutes encrypts canonical routes for one sandbox in a cluster.
@@ -99,8 +107,53 @@ func OpenDynamicRoutes(key []byte, clusterID, sandboxID string, envelope []byte)
 	if err != nil {
 		return nil, errors.New("dynamic rules envelope: authentication failed")
 	}
+	return decodeDynamicRoutes(plaintext)
+}
+
+// SealDynamicRoutesWithKeyring encrypts using the active key, keeping legacy
+// single-key writers compatible with nodes running older binaries.
+func SealDynamicRoutesWithKeyring(ring *keyring.Ring, clusterID, sandboxID string, routes []DynamicRoute) ([]byte, error) {
+	if ring == nil || clusterID == "" || sandboxID == "" {
+		return nil, errors.New("dynamic rules envelope: missing keyring, cluster or sandbox ID")
+	}
+	canonical, plaintext, err := prepareDynamicRoutes(routes)
+	if err != nil {
+		return nil, errors.New("dynamic rules envelope: invalid routes")
+	}
+	ClearDynamicRoutes(canonical)
+	defer clear(plaintext)
+	return ring.SealWithLegacyPrefix(plaintext, rulesEnvelopeAAD(clusterID, sandboxID), []byte{rulesEnvelopeVersion})
+}
+
+// OpenDynamicRoutesWithKeyring reads both legacy and labeled envelopes.
+func OpenDynamicRoutesWithKeyring(ring *keyring.Ring, clusterID, sandboxID string, envelope []byte) ([]DynamicRoute, error) {
+	if ring == nil || clusterID == "" || sandboxID == "" || len(envelope) == 0 || len(envelope) > MaxRulesEnvelopeBytes {
+		return nil, errors.New("dynamic rules envelope: invalid parameters or format")
+	}
+	aad := rulesEnvelopeAAD(clusterID, sandboxID)
+	var plaintext []byte
+	var err error
+	if envelope[0] == rulesEnvelopeVersion {
+		if len(envelope) > maxRulesEnvelopeBytes {
+			return nil, errRulesTooLarge
+		}
+		plaintext, err = ring.OpenLegacy(envelope[1:], aad)
+	} else {
+		plaintext, _, err = ring.OpenLabeled(envelope, aad)
+	}
+	if err != nil {
+		return nil, errors.New("dynamic rules envelope: authentication failed")
+	}
+	return decodeDynamicRoutes(plaintext)
+}
+
+func decodeDynamicRoutes(plaintext []byte) ([]DynamicRoute, error) {
+	if len(plaintext) > maxRulesPlaintextBytes {
+		clear(plaintext)
+		return nil, errRulesTooLarge
+	}
 	var decoded []DynamicRoute
-	err = json.Unmarshal(plaintext, &decoded)
+	err := json.Unmarshal(plaintext, &decoded)
 	clear(plaintext)
 	defer ClearDynamicRoutes(decoded)
 	if err != nil {

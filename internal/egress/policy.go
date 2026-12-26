@@ -368,15 +368,14 @@ func Resolve(ceiling Ceiling, request Request) (Captured, error) {
 		return Captured{}, ErrNotPermitted
 	}
 	wantRoutes := r.RequestedCredentialRoutes()
-	var effectiveRoutes []string
-	if len(wantRoutes) > 0 {
+	if c.AllowCredentialBroker != nil && !*c.AllowCredentialBroker {
 		for _, name := range wantRoutes {
 			if !slices.Contains(c.CredentialRoutes, name) {
 				return Captured{}, ErrNotPermitted
 			}
 		}
-		effectiveRoutes = slices.Clone(wantRoutes)
 	}
+	effectiveRoutes := slices.Clone(wantRoutes)
 	if err = subset(r.Infrastructure, c.Infrastructure); err != nil {
 		return Captured{}, fmt.Errorf("infrastructure exceeds ceiling: %w", err)
 	}
@@ -612,9 +611,11 @@ func CheckRestore(ceiling Ceiling, captured Captured) error {
 	if err = subset(captured.Infrastructure, c.Infrastructure); err != nil {
 		return err
 	}
-	for _, route := range captured.CredentialRoutes {
-		if !slices.Contains(c.CredentialRoutes, route) {
-			return ErrIncompatible
+	if c.AllowCredentialBroker != nil && !*c.AllowCredentialBroker {
+		for _, route := range captured.CredentialRoutes {
+			if !slices.Contains(c.CredentialRoutes, route) {
+				return ErrIncompatible
+			}
 		}
 	}
 	if len(captured.BrokerHosts) > 0 {

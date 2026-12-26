@@ -143,7 +143,7 @@ func wiringGuest(t *testing.T, b *Broker, dynamic ...DynamicRoute) *http.Client 
 }
 
 func wiringResolver(context.Context, string, string) ([]netip.Addr, error) {
-	return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	return []netip.Addr{netip.MustParseAddr(fixtureUpstreamIP)}, nil
 }
 
 func TestBrokerUnixProvider(t *testing.T) {
@@ -202,9 +202,9 @@ func TestBrokerUnixProvider(t *testing.T) {
 		CredentialProvider: &RemoteCredentialProviderConfig{SocketPath: path}, DynamicCAFile: caFile,
 		Routes: []CredentialRouteConfig{{
 			Name: "repo", Origin: origin, HeaderPrefix: "Prefix ", CAFile: caFile,
-			AllowPrivateUpstream: true, AllowedPrivateCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+			AllowPrivateUpstream: true, AllowedPrivateCIDRs: []netip.Prefix{netip.MustParsePrefix(fixtureUpstreamIP + "/32")},
 		}},
-	}, Options{Resolver: IPResolverFunc(wiringResolver), Clock: func() time.Time {
+	}, Options{Resolver: IPResolverFunc(wiringResolver), DialContext: fixtureUpstreamDial, Clock: func() time.Time {
 		if offline.Load() {
 			return now.Add(time.Minute)
 		}
@@ -358,8 +358,8 @@ func TestBrokerSplitResponseRedaction(t *testing.T) {
 			b, err := NewBroker(Config{Routes: []CredentialRouteConfig{{
 				Name: "echo", Origin: origin, HeaderName: "X-Key", CAFile: caFile,
 				SecretFile:           writeSecretFile(t, dir, "key", secret, 0o600),
-				AllowPrivateUpstream: true, AllowedPrivateCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
-			}}}, Options{Resolver: IPResolverFunc(wiringResolver)})
+				AllowPrivateUpstream: true, AllowedPrivateCIDRs: []netip.Prefix{netip.MustParsePrefix(fixtureUpstreamIP + "/32")},
+			}}}, Options{Resolver: IPResolverFunc(wiringResolver), DialContext: fixtureUpstreamDial})
 			if err != nil {
 				t.Fatal(err)
 			}
