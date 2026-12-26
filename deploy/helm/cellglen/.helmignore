@@ -17,6 +17,7 @@
 *.tmproj
 .vscode/
 __pycache__/
+.pytest_cache/
 *.pyc
 tests/
 validate_chart.py

@@ -13,6 +13,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/deploymentcheck"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/server"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 )
 
 type deploymentFixture struct {
@@ -150,6 +151,38 @@ func TestCoordinatedDeploymentProfiles(t *testing.T) {
 			}
 			if !contains(result.NotChecked, "saved_owner_incarnation") {
 				t.Fatal("syntactically valid incarnation was presented as saved-owner proof")
+			}
+		})
+	}
+}
+
+func TestDeploymentCheckRejectsInvalidOCIRegistryConfig(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*templatebuild.Config)
+	}{
+		{"ambiguous placement", func(c *templatebuild.Config) { c.Firecracker.OCI = &templatebuild.OCIRegistryConfig{} }},
+		{"relative CA file", func(c *templatebuild.Config) { c.OCI.CAFile = "ca.pem" }},
+		{"noncanonical credentials file", func(c *templatebuild.Config) { c.OCI.CredentialsFile = "/operator/../credentials.json" }},
+		{"unmasked registry network", func(c *templatebuild.Config) { c.OCI.AllowedCIDRs = []string{"198.51.100.1/24"} }},
+		{"negative registry limit", func(c *templatebuild.Config) { c.OCI.MaxFiles = -1 }},
+		{"legacy source required", func(c *templatebuild.Config) { c.Firecracker.ContainerRuntime = "docker" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := fixture(t)
+			f.controller.TemplateBuild = &templatebuild.Config{
+				Enabled: true, Backend: "firecracker", WorkDir: "/operator/template-builds",
+				Store: templatebuild.StoreConfig{LocalDir: "/operator/templates"},
+				Firecracker: &templatebuild.FirecrackerBuildConfig{
+					Helper: "/opt/cellglen/vmm-helper", Envd: "/opt/cellglen/cellglen-envd", ContainerRuntime: "oci",
+				},
+				OCI: &templatebuild.OCIRegistryConfig{},
+			}
+			test.change(f.controller.TemplateBuild)
+			result := checkFixture(t, f)
+			want := deploymentcheck.Problem{Role: "controller", Code: "invalid_fields"}
+			if result.OK || len(result.Problems) != 1 || result.Problems[0] != want {
+				t.Fatalf("invalid OCI configuration not rejected: %+v", result)
 			}
 		})
 	}

@@ -196,6 +196,46 @@ func TestHelmProfiles(t *testing.T) {
 	}
 }
 
+func TestHelmOCIRegistryConfig(t *testing.T) {
+	for _, placement := range []string{"controller.templateBuild", "controller.templateBuild.firecracker"} {
+		t.Run(placement, func(t *testing.T) {
+			oci := placement + ".oci."
+			files := helmConfigs(t, "default",
+				"--set", "controller.persistence.enabled=true,controller.templateBuild.enabled=true,controller.templateBuild.store.localDir=/srv/templates,controller.templateBuild.firecracker.containerRuntime=oci",
+				"--set-string", "controller.templateBuild.firecracker.source=,"+oci+"caFile.existingSecret=registry-ca,"+oci+"caFile.key=roots.pem,"+oci+"credentialsFile.existingSecret=registry-custody,"+oci+"credentialsFile.key=login.json",
+			)
+			cfg, err := server.Load(files["controller.json"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			build := cfg.TemplateBuild
+			if build == nil || build.Firecracker == nil || build.Firecracker.ContainerRuntime != "oci" || build.Firecracker.Source != "" {
+				t.Fatalf("OCI build runtime or source did not reach the controller: %+v", build)
+			}
+			policy := build.OCI
+			if placement == "controller.templateBuild.firecracker" {
+				if policy != nil {
+					t.Fatal("nested OCI policy also rendered at the top level")
+				}
+				policy = build.Firecracker.OCI
+			} else if build.Firecracker.OCI != nil {
+				t.Fatal("top-level OCI policy also rendered at the nested level")
+			}
+			if policy == nil || policy.CAFile != "/run/cellglen-runtime/private/oci-registry-ca.pem" ||
+				policy.CredentialsFile != "/run/cellglen-runtime/private/oci-registry-credentials.json" {
+				t.Fatalf("Helm Secret references did not become private file paths: %+v", policy)
+			}
+
+			result := deploymentcheck.Check(deploymentcheck.Options{
+				Controller: files["controller.json"], Nodes: []string{files["node.json"]}, AllowExamplePlaceholders: true,
+			})
+			if !result.OK {
+				t.Fatalf("rendered OCI configuration rejected before Secrets are materialized: %+v", result.Problems)
+			}
+		})
+	}
+}
+
 func TestHelmNodePolicyOverrides(t *testing.T) {
 	files := helmConfigs(t, "default",
 		"--set", "nodeAgent.config.phaseTrace=false,nodeAgent.vmmHelper.mode=sidecar",

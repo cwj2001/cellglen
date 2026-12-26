@@ -340,6 +340,21 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
   without a PVC; set `controller.templateBuild.workDir: ""` to omit its
   workspace volume. If using NetworkPolicy, allow controller egress to the
   builders (the chart's `networkPolicy.allowExternalHTTPS` allows TCP port 443).
+- Configure registry trust, credentials, network allowances and extraction
+  limits at **`controller.templateBuild.oci`**. For a local Firecracker
+  builder, **`controller.templateBuild.firecracker.oci`** is an alternative;
+  do not set both. With a remote backend the chart settings apply only to
+  the controller's resolver. Configure each remote builder separately.
+  `caFile` and `credentialsFile` accept a canonical absolute path available
+  in the controller pod or a reference such as
+  `{existingSecret: registry-material, key: credentials.json}`. The Secret
+  must exist in the release namespace. The chart stages each referenced key
+  privately in the controller only; credentials must be a CellGlen registry
+  credentials JSON file, not a Kubernetes image-pull Secret. Restart the
+  controller after changing registry material so its OCI clients reload it.
+  Set `firecracker.containerRuntime: oci` for daemonless image builds. Only
+  this runtime permits clearing `firecracker.source` (set `source: ""` to
+  override the legacy default).
 
 ### Probes & Metrics
 

@@ -355,6 +355,14 @@ controller:
     #     keyFile: "/run/cellglen-runtime/private/tls/tls.key"
     #     controllerIdentity: "controller"
     #     builderIdentity: "builder"
+    # Optional OCI registry policy. For the local Firecracker backend this
+    # block may instead be nested under firecracker, never in both places.
+    # Files accept either an absolute path in the controller container or a
+    # key in an existing Secret, staged as a private file.
+    # oci:
+    #   caFile: {existingSecret: registry-material, key: ca.pem}
+    #   caHosts: ["registry.example.test"]
+    #   credentialsFile: {existingSecret: registry-material, key: credentials.json}
     # Controller templateStore is templateBuild.store on the wire. Share S3
     # with nodeAgent.templateStore; localDir must be a prepared host directory.
     store:
@@ -377,7 +385,7 @@ controller:
     firecracker:
       helper: "/opt/cellglen/vmm-helper"
       envd: "/opt/cellglen/cellglen-envd"
-      source: "/var/lib/cellglen/templates/base"
+      source: "/var/lib/cellglen/templates/base" # May be "" with containerRuntime: oci.
       baseImageDiskPath: ""
       baseRootfsDir: ""
       baseStoreDir: ""

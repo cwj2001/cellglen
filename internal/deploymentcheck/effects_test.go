@@ -15,6 +15,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/deploymentcheck"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"golang.org/x/sys/unix"
 )
 
@@ -104,6 +105,14 @@ func TestConfiguredReferencesAreNeverConsumed(t *testing.T) {
 	f.gateway.PublicTLS.CertFile, f.gateway.PublicTLS.KeyFile = fifo, fifo
 	store := &checkpointstore.Config{Endpoint: "https://" + listener.Addr().String(), Bucket: "owned-checkpoints", Region: "test-region", Prefix: "receipts", CredentialsFile: fifo, CAFile: fifo, Addresses: []string{"127.0.0.1"}, MaxArchiveBytes: 1 << 30}
 	f.controller.CheckpointStore, f.nodes[0].CheckpointStore = store, store
+	f.controller.TemplateBuild = &templatebuild.Config{
+		Enabled: true, Backend: "firecracker", WorkDir: filepath.Join(root, "build-work-not-created"),
+		Store: templatebuild.StoreConfig{LocalDir: filepath.Join(root, "build-store-not-created")},
+		Firecracker: &templatebuild.FirecrackerBuildConfig{
+			Helper: executable, Envd: executable, ContainerRuntime: "oci",
+		},
+		OCI: &templatebuild.OCIRegistryConfig{CAFile: fifo, CredentialsFile: fifo, CAHosts: []string{listener.Addr().String()}},
+	}
 	for _, role := range []string{"controller", "node", "gateway"} {
 		switch role {
 		case "controller":
@@ -129,7 +138,8 @@ func TestConfiguredReferencesAreNeverConsumed(t *testing.T) {
 	if json.Unmarshal(output, &result) != nil || !result.OK || !contains(result.NotChecked, "persisted_authority_obligations") {
 		t.Fatalf("runtime exclusions missing: %s", output)
 	}
-	for _, path := range []string{marker, f.controller.DataDir, f.controller.Worker.Home, f.controller.Worker.TemplateDir, f.nodes[0].StateDir, f.nodes[0].NodeResources.StateDir} {
+	for _, path := range []string{marker, f.controller.DataDir, f.controller.Worker.Home, f.controller.Worker.TemplateDir,
+		f.nodes[0].StateDir, f.nodes[0].NodeResources.StateDir, f.controller.TemplateBuild.WorkDir, f.controller.TemplateBuild.Store.LocalDir} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("checker touched configured effect path: %q (%v)", path, err)
 		}

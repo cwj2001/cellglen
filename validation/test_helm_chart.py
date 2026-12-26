@@ -94,7 +94,7 @@ def parse_go_struct_json_fields(go_file: Path, struct_name: str) -> set[str]:
     return fields
 
 
-class HelmChartValidationTests(unittest.TestCase):
+class HelmChartTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.chart_meta = yaml.safe_load((CHART_DIR / "Chart.yaml").read_text(encoding="utf-8"))
@@ -129,6 +129,8 @@ class HelmChartValidationTests(unittest.TestCase):
         raw = matches[0]["data"][key]
         return json.loads(raw)
 
+
+class HelmChartValidationTests(HelmChartTestCase):
     def test_chart_metadata_and_layout(self) -> None:
         self.assertEqual(self.chart_meta["apiVersion"], "v2")
         self.assertEqual(self.chart_meta["name"], "cellglen")
@@ -293,7 +295,7 @@ class HelmChartValidationTests(unittest.TestCase):
             (r"(?i)sk-[a-z0-9]{20,}", "hardcoded API token"),
         ]
         for path in sorted(CHART_DIR.rglob("*")):
-            if not path.is_file():
+            if not path.is_file() or {"tests", ".pytest_cache"}.intersection(path.relative_to(CHART_DIR).parts):
                 continue
             text = path.read_text(encoding="utf-8")
             for pattern, desc in forbidden_patterns:
@@ -1596,6 +1598,16 @@ class HelmChartValidationTests(unittest.TestCase):
         unsupported = self.helm_template(kube_version="1.28.0")
         self.assertNotEqual(unsupported.returncode, 0)
         self.assertIn("kubeVersion", unsupported.stderr)
+
+
+def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: str | None) -> unittest.TestSuite:
+    # The merge gate uses unittest discovery under validation/; the chart also
+    # exposes its OCI cases directly to pytest without collecting them twice.
+    from runpy import run_path
+
+    chart_tests = run_path(str(CHART_DIR / "tests" / "test_helm_chart.py"))
+    tests.addTests(loader.loadTestsFromTestCase(chart_tests["OCIHelmChartTests"]))
+    return tests
 
 
 if __name__ == "__main__":
