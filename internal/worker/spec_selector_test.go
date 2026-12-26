@@ -3,8 +3,10 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -52,9 +54,9 @@ func TestFirecrackerResolveBootSpec(t *testing.T) {
 	f := &Firecracker{validatedTemplate: m, validatedIdentity: "legacy"}
 	req := RuntimeSpecRequest{VCPUs: m.VCPUs, MemMiB: m.MemMiB}
 	exact := TemplateVariant{TemplateID: "linux", BaseID: m.RootfsSHA256, VCPUs: m.VCPUs, MemMiB: m.MemMiB, DiskMiB: m.DiskSizeMB, SnapshotRef: "template-legacy"}
-	check := func(req RuntimeSpecRequest, mode BootMode, want TemplateVariant, extra ...TemplateVariant) {
+	check := func(req RuntimeSpecRequest, mode BootMode, want TemplateVariant) {
 		t.Helper()
-		got, err := f.ResolveBootSpec("linux", req, extra...)
+		got, err := f.ResolveBootSpec("linux", req)
 		fcMust(t, err)
 		if got.Mode != mode || got.Variant != want || got.VCPUs != want.VCPUs || got.MemMiB != want.MemMiB || got.DiskMiB != want.DiskMiB {
 			t.Fatalf("got %+v, want %s on %+v", got, mode, want)
@@ -65,29 +67,138 @@ func TestFirecrackerResolveBootSpec(t *testing.T) {
 	f.validatedTemplate.RootfsSHA256 = digestBytes([]byte("other base"))
 	f.dynamicTemplates = map[string]fcValidatedTemplate{"linux": {id: "linux", manifest: m, cacheDir: "/cache/template-linux"}}
 	exact.SnapshotRef = "template-linux"
-	check(req, BootModeSnapshotRestore, exact, TemplateVariant{TemplateID: "other"})
+	check(req, BootModeSnapshotRestore, exact)
 	f.templates, f.dynamicTemplates = f.dynamicTemplates, nil
-	tier := TemplateVariant{TemplateID: "linux", BaseID: m.RootfsSHA256, VCPUs: 2, MemMiB: 1024, DiskMiB: m.DiskSizeMB, SnapshotRef: "tier"}
-	req.VCPUs, req.MemMiB = tier.VCPUs, tier.MemMiB
-	check(req, BootModeSnapshotRestore, tier, tier)
-	tier.DiskMiB = 0
-	check(req, BootModeSnapshotRestore, tier, tier)
+	req.VCPUs, req.MemMiB = 2, 1024
 	if _, err := f.ResolveBootSpec("linux", req); !errors.Is(err, ErrUnsupportedSpec) {
 		t.Fatalf("uncaptured spec: %v", err)
 	}
 	req.AllowColdBoot, req.MaxVCPUs, req.MaxMemMiB = true, 4, 2048
-	cold := tier
-	cold.DiskMiB, cold.SnapshotRef = m.DiskSizeMB, ""
+	cold := TemplateVariant{TemplateID: "linux", BaseID: m.RootfsSHA256, VCPUs: 2, MemMiB: 1024, DiskMiB: m.DiskSizeMB}
 	check(req, BootModeCold, cold)
 	req.DiskMiB, cold.DiskMiB = 8, 8
-	check(req, BootModeCold, cold, tier)
+	check(req, BootModeCold, cold)
 	if _, err := f.ResolveBootSpec("unknown", req); !errors.Is(err, ErrUnsupportedSpec) {
 		t.Fatalf("multi-template catalog used legacy fallback: %v", err)
 	}
-	tier.BaseID = "other"
-	if _, err := f.ResolveBootSpec("linux", RuntimeSpecRequest{VCPUs: m.VCPUs, MemMiB: m.MemMiB, DiskMiB: m.DiskSizeMB}, tier); !errors.Is(err, ErrUnsupportedSpec) {
-		t.Fatalf("conflicting base after an exact match: %v", err)
+}
+
+// Populate the immutable lookup table directly: the admission ceiling for
+// newly registered templates is independent of the cost of reading a catalog.
+func fcBootCatalog(f *Firecracker, tpl fcValidatedTemplate) {
+	for len(f.templates) < 4096 {
+		tpl.id = fmt.Sprintf("entry-%d", len(f.templates))
+		f.templates[tpl.id] = tpl
 	}
+}
+
+func TestResolveBootSpecO1NoTOCTOU(t *testing.T) {
+	f := dynamicFirecrackerFixture(t, false)
+	f.driver = new(fcSpecDriver)
+	fcBootCatalog(f, f.templates["small"])
+	spec, m := dynamicFCTemplate(t, f, "online")
+	_, err := f.RegisterTemplate(t.Context(), spec)
+	fcMust(t, err)
+	tpl, ok := f.pinTemplate(spec.ID)
+	if !ok {
+		t.Fatal("missing registered template")
+	}
+	defer f.releaseTemplate(tpl.cache)
+	instance := dynamicFCInstance(spec)
+	instance.MemoryMB *= 2 // Exercise custom geometry, not the exact-match shortcut.
+	checkPinned := func() {
+		t.Helper()
+		mode, err := f.instanceBootMode(instance, tpl, true)
+		if err != nil || mode != BootModeCold {
+			t.Errorf("pinned boot changed with registration: %s, %v", mode, err)
+		}
+	}
+	fcMust(t, f.UnregisterTemplate(spec.ID))
+	checkPinned()
+	ctx, cancel := context.WithCancel(t.Context())
+	var readers sync.WaitGroup
+	defer func() { cancel(); readers.Wait() }()
+	started := make(chan struct{})
+	readers.Go(func() {
+		close(started)
+		for ctx.Err() == nil {
+			checkPinned()
+			plan, err := f.ResolveBootSpec(spec.ID, RuntimeSpecRequest{VCPUs: m.VCPUs, MemMiB: m.MemMiB})
+			if err != nil && !errors.Is(err, ErrUnsupportedSpec) || err == nil && (plan.Mode != BootModeSnapshotRestore || plan.Variant.BaseID != m.RootfsSHA256) {
+				t.Errorf("inconsistent online lookup: %+v, %v", plan, err)
+				return
+			}
+			plan, err = f.ResolveBootSpec("entry-4095", RuntimeSpecRequest{VCPUs: 1, MemMiB: 512})
+			if err != nil || plan.Mode != BootModeSnapshotRestore {
+				t.Errorf("immutable catalog lookup: %+v, %v", plan, err)
+				return
+			}
+		}
+	})
+	<-started
+	for range 4 {
+		_, err := f.RegisterTemplate(ctx, spec)
+		fcMust(t, err)
+		fcMust(t, f.UnregisterTemplate(spec.ID))
+	}
+}
+
+func BenchmarkResolveBootSpec4096(b *testing.B) {
+	cfg, m := fcTemplateFixture(b, 1)
+	loaded, err := loadFCTemplates(cfg)
+	fcMust(b, err)
+	f := &Firecracker{w: &Worker{config: cfg}, templates: make(map[string]fcValidatedTemplate, 4096), driver: new(fcSpecDriver)}
+	tpl := loaded[0]
+	fcBootCatalog(f, tpl)
+	req := RuntimeSpecRequest{VCPUs: m.VCPUs, MemMiB: m.MemMiB}
+	instance := dynamicFCInstance(TemplateConfig{ID: "entry-4095", CPUCount: 4, MemoryMB: 512, DiskSizeMB: 1})
+	b.Run("lookup", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := f.ResolveBootSpec(instance.TemplateID, req); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("pinned", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := f.instanceBootMode(instance, tpl, true); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("registration-churn", func(b *testing.B) {
+		spec := TemplateConfig{ID: "online", Dir: cfg.TemplateDir, CPUCount: m.VCPUs, MemoryMB: m.MemMiB, DiskSizeMB: m.DiskSizeMB}
+		stop := make(chan struct{})
+		var churn sync.WaitGroup
+		defer func() { close(stop); churn.Wait() }()
+		churn.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := f.RegisterTemplate(b.Context(), spec); err != nil {
+					b.Error(err)
+					return
+				}
+				if err := f.UnregisterTemplate(spec.ID); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		})
+		for b.Loop() {
+			if _, err := f.ResolveBootSpec(instance.TemplateID, req); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := f.instanceBootMode(instance, tpl, true); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func TestSpecSelectorSnapshot(t *testing.T) {

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
 )
 
 // BootMode identifies how to start a VM on the template's shared rootfs.
@@ -43,42 +42,39 @@ type BootStrategy struct {
 	VCPUs, MemMiB, DiskMiB int
 }
 
-// ResolveBootSpec selects a boot strategy without changing the provisioning
-// path. Named catalog entries take precedence over the legacy template.
-func (f *Firecracker) ResolveBootSpec(templateID string, req RuntimeSpecRequest, extraVariants ...TemplateVariant) (BootStrategy, error) {
-	variants := make([]TemplateVariant, 0, 1+len(extraVariants))
-	var unnamed TemplateVariant
-	for entry := range f.checkpointTemplates {
-		if entry.id != templateID && !(entry.id == "" && len(f.templates) == 0) {
-			continue
+func (f *Firecracker) legacyBootTemplate() fcValidatedTemplate {
+	return fcValidatedTemplate{manifest: f.validatedTemplate, cacheDir: f.template, identity: f.validatedIdentity}
+}
+
+// ResolveBootSpec performs one catalog lookup. Named registrations take
+// precedence over the immutable single-template configuration.
+func (f *Firecracker) ResolveBootSpec(templateID string, req RuntimeSpecRequest) (BootStrategy, error) {
+	tpl, ok := f.registeredTemplate(templateID)
+	if !ok {
+		if len(f.templates) != 0 || f.validatedTemplate.Validate() != nil {
+			return BootStrategy{}, fmt.Errorf("%w: no variants for template %q", ErrUnsupportedSpec, templateID)
 		}
-		m := entry.manifest
-		v := TemplateVariant{
-			TemplateID: templateID, BaseID: m.RootfsSHA256,
-			VCPUs: m.VCPUs, MemMiB: m.MemMiB, DiskMiB: m.DiskSizeMB,
-		}
-		if entry.cacheDir != "" {
-			v.SnapshotRef = filepath.Base(entry.cacheDir)
-		} else if m.SnapshotMemBytes > 0 {
-			v.SnapshotRef = fcTemplateBasePrefix + entry.identity
-		}
-		if entry.id == "" {
-			unnamed = v
-		} else {
-			variants = append(variants, v)
-		}
+		tpl = f.legacyBootTemplate()
 	}
-	if len(variants) == 0 && unnamed.TemplateID != "" {
-		variants = append(variants, unnamed)
+	return resolveValidatedBootSpec(templateID, tpl, req)
+}
+
+// Evaluate the selected generation, even if its registration has since changed.
+func resolveValidatedBootSpec(templateID string, tpl fcValidatedTemplate, req RuntimeSpecRequest) (BootStrategy, error) {
+	m := tpl.manifest
+	v := TemplateVariant{
+		TemplateID: templateID, BaseID: m.RootfsSHA256,
+		VCPUs: m.VCPUs, MemMiB: m.MemMiB, DiskMiB: m.DiskSizeMB,
 	}
-	useDefault := req.DiskMiB == 0 && len(variants) != 0
-	variants = append(variants, extraVariants...)
-	if useDefault && !slices.ContainsFunc(variants, func(v TemplateVariant) bool {
-		return v.TemplateID == templateID && v.DiskMiB == 0
-	}) {
-		req.DiskMiB = variants[0].DiskMiB
+	if tpl.cacheDir != "" {
+		v.SnapshotRef = filepath.Base(tpl.cacheDir)
+	} else if m.SnapshotMemBytes > 0 {
+		v.SnapshotRef = fcTemplateBasePrefix + tpl.identity
 	}
-	return ResolveBootStrategy(templateID, req, variants)
+	if req.DiskMiB == 0 {
+		req.DiskMiB = v.DiskMiB
+	}
+	return ResolveBootStrategy(templateID, req, []TemplateVariant{v})
 }
 
 // ResolveBootStrategy prefers the first exact snapshot, falling back to a cold

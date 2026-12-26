@@ -14,7 +14,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
-func fcSparseDisk(t *testing.T, path string, size int64) {
+func fcSparseDisk(t testing.TB, path string, size int64) {
 	t.Helper()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -28,7 +28,7 @@ func fcSparseDisk(t *testing.T, path string, size int64) {
 	}
 }
 
-func writeFCTemplateManifest(t *testing.T, dir string, m fctemplate.Manifest) {
+func writeFCTemplateManifest(t testing.TB, dir string, m fctemplate.Manifest) {
 	t.Helper()
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -39,7 +39,7 @@ func writeFCTemplateManifest(t *testing.T, dir string, m fctemplate.Manifest) {
 	}
 }
 
-func fcTemplateFixture(t *testing.T, diskMiB int) (Config, fctemplate.Manifest) {
+func fcTemplateFixture(t testing.TB, diskMiB int) (Config, fctemplate.Manifest) {
 	t.Helper()
 	dir := t.TempDir()
 	c := Config{Home: filepath.Join(t.TempDir(), "home"), TemplateDir: dir, Firecracker: filepath.Join(dir, "firecracker"), Kernel: filepath.Join(dir, "kernel"), CPUCount: 1, MemoryMB: 512, DiskSizeMB: diskMiB, OperationTimeoutSeconds: 2}
