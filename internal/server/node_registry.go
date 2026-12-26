@@ -27,10 +27,11 @@ import (
 )
 
 var (
-	ErrInvalidNodeRegistration   = errors.New("invalid node registration")
-	ErrRegisteredNodeNotFound    = errors.New("registered node not found")
-	ErrNodeRegistryConflict      = errors.New("node registry conflict")
-	errRegistryRevisionExhausted = errors.New("node registry revision exhausted")
+	ErrInvalidNodeRegistration        = errors.New("invalid node registration")
+	ErrRegisteredNodeNotFound         = errors.New("registered node not found")
+	ErrNodeRegistryConflict           = errors.New("node registry conflict")
+	ErrNodeRemoveRequiresFenceOrForce = errors.New("cannot remove active unfenced node; fence or stop heartbeats first, or pass ?force=true")
+	errRegistryRevisionExhausted      = errors.New("node registry revision exhausted")
 
 	registryIDPattern          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
 	registryIncarnationPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}$`)
@@ -379,6 +380,8 @@ type NodeRegistryAPIConfig struct {
 	ControllerIdentity string
 	Authorize          func(*http.Request) bool
 	MaxBodyBytes       int64
+	CheckRemoveAllowed func(context.Context, RegisteredNode) error
+	OnMutation         func(context.Context)
 }
 
 type NodeRegistryAPI struct {
@@ -453,6 +456,8 @@ func registryReply(w http.ResponseWriter, status int, result any, err error) {
 		reject(w, http.StatusNotFound, ErrRegisteredNodeNotFound.Error())
 	case errors.Is(err, ErrNodeRegistryConflict):
 		reject(w, http.StatusConflict, ErrNodeRegistryConflict.Error())
+	case errors.Is(err, ErrNodeRemoveRequiresFenceOrForce):
+		rejectNodeCleanupConflict(w, "node_active_unfenced", "node is actively heartbeating and unfenced; fence the node first or pass ?force=true")
 	case err != nil:
 		reject(w, http.StatusServiceUnavailable, "node registry unavailable")
 	case status == http.StatusNoContent:
@@ -499,7 +504,7 @@ func (a *NodeRegistryAPI) register(w http.ResponseWriter, r *http.Request) {
 		NodeID: req.NodeID, Identity: req.Identity, Address: req.Address,
 		Incarnation: req.Incarnation, Labels: req.Labels, Taints: req.Taints, Revision: revision,
 	})
-	registryReply(w, status, node, err)
+	a.mutationReply(w, r, status, node, err)
 }
 
 func (a *NodeRegistryAPI) labels(w http.ResponseWriter, r *http.Request) {
@@ -537,34 +542,93 @@ func (a *NodeRegistryAPI) fence(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	node, err := a.cfg.Store.FenceNodeIncarnation(r.Context(), r.PathValue("id"), req.Incarnation)
-	registryReply(w, http.StatusOK, node, err)
+	a.mutationReply(w, r, http.StatusOK, node, err)
+}
+
+func (a *NodeRegistryAPI) mutationReply(w http.ResponseWriter, r *http.Request, status int, result any, err error) {
+	if err == nil && a.cfg.OnMutation != nil {
+		a.cfg.OnMutation(r.Context())
+	}
+	registryReply(w, status, result, err)
 }
 
 func (a *NodeRegistryAPI) remove(w http.ResponseWriter, r *http.Request) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		reject(w, http.StatusBadRequest, "invalid registry removal query")
+		return
+	}
+	for key, values := range q {
+		if (key != "expectedRevision" && key != "force") || len(values) != 1 {
+			reject(w, http.StatusBadRequest, "invalid registry removal query")
+			return
+		}
+	}
+	force := q.Get("force") == "true"
+	if q.Has("force") && !force && q.Get("force") != "false" {
+		reject(w, http.StatusBadRequest, "force must be true or false")
+		return
+	}
+
 	var req struct {
 		ExpectedRevision uint64 `json:"expectedRevision"`
+		Force            *bool  `json:"force"`
 	}
-	if r.URL.RawQuery != "" {
-		q, err := url.ParseQuery(r.URL.RawQuery)
-		if err != nil || len(q) != 1 || len(q["expectedRevision"]) != 1 || !registryBodyEmpty(r) {
-			reject(w, http.StatusBadRequest, "expected only expectedRevision and an empty body")
-			return
-		}
+	if q.Has("expectedRevision") {
 		req.ExpectedRevision, err = strconv.ParseUint(q.Get("expectedRevision"), 10, 64)
-		if err != nil {
-			reject(w, http.StatusBadRequest, "invalid expectedRevision")
+		if err != nil || !registryBodyEmpty(r) {
+			reject(w, http.StatusBadRequest, "invalid expectedRevision or unexpected body")
 			return
 		}
-	} else if !a.decode(w, r, &req) {
-		reject(w, http.StatusBadRequest, "invalid registry removal")
-		return
+	} else {
+		var raw json.RawMessage
+		if !a.decode(w, r, &raw) || parseNodeCleanupRequest(raw, &req, "expectedRevision", "force") != nil ||
+			(q.Has("force") && req.Force != nil) {
+			reject(w, http.StatusBadRequest, "invalid registry removal")
+			return
+		}
 	}
 	if req.ExpectedRevision == 0 {
 		reject(w, http.StatusBadRequest, "expectedRevision required")
 		return
 	}
-	err := a.cfg.Store.RemoveNode(r.Context(), r.PathValue("id"), req.ExpectedRevision)
-	registryReply(w, http.StatusNoContent, nil, err)
+	if req.Force != nil {
+		force = *req.Force
+	}
+
+	ctx, id := r.Context(), r.PathValue("id")
+	if !validNodeRegistryID(id) {
+		registryReply(w, 0, nil, ErrInvalidNodeRegistration)
+		return
+	}
+	if !force && a.cfg.CheckRemoveAllowed != nil {
+		node, err := lookupRegisteredNode(ctx, a.cfg.Store, id)
+		if err == nil && node.Revision != req.ExpectedRevision {
+			err = ErrNodeRegistryConflict
+		}
+		if err == nil {
+			err = a.cfg.CheckRemoveAllowed(ctx, node)
+		}
+		if err != nil {
+			registryReply(w, 0, nil, err)
+			return
+		}
+	}
+	err = a.cfg.Store.RemoveNode(ctx, id, req.ExpectedRevision)
+	a.mutationReply(w, r, http.StatusNoContent, nil, err)
+}
+
+func lookupRegisteredNode(ctx context.Context, store NodeRegistryStore, id string) (RegisteredNode, error) {
+	nodes, _, err := store.ListNodes(ctx)
+	if err != nil {
+		return RegisteredNode{}, err
+	}
+	for _, n := range nodes {
+		if n.NodeID == id {
+			return n, nil
+		}
+	}
+	return RegisteredNode{}, ErrRegisteredNodeNotFound
 }
 
 type NodeDirectorySnapshot struct {
@@ -582,7 +646,7 @@ func buildNodeDirectory(nodes []RegisteredNode, rev uint64) NodeDirectorySnapsho
 		Revision: rev, Nodes: make([]RegisteredNode, len(nodes)),
 		ByID: make(map[string]RegisteredNode, len(nodes)), NodeLabels: make(map[string]map[string]string, len(nodes)),
 		NodeTaints: make(map[string][]NodeTaint), FencedIncarnations: make(map[string]string),
-		GatewayNodes: make([]datagateway.Node, len(nodes)),
+		GatewayNodes: make([]datagateway.Node, 0, len(nodes)),
 	}
 	for i, n := range nodes {
 		s.Nodes[i] = n.Clone()
@@ -594,7 +658,9 @@ func buildNodeDirectory(nodes []RegisteredNode, rev uint64) NodeDirectorySnapsho
 		if n.FencedIncarnation != "" {
 			s.FencedIncarnations[n.NodeID] = n.FencedIncarnation
 		}
-		s.GatewayNodes[i] = n.GatewayNode()
+		if n.FencedIncarnation == "" || n.FencedIncarnation != n.Incarnation {
+			s.GatewayNodes = append(s.GatewayNodes, n.GatewayNode())
+		}
 	}
 	return s
 }

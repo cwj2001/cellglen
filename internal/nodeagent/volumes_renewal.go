@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -18,7 +20,31 @@ const (
 	volumeRenewalRetryLimit     = 3
 	volumeRenewalRetryBase      = 250 * time.Millisecond
 	volumeRenewalRecheck        = time.Minute
+	startupVolumeRecoveryBudget = 20 * time.Second
 )
+
+var errVolumeLeaseExpired = errors.New("lease_expired")
+var errControllerNodeFenced = errors.New("controller fenced node incarnation")
+
+// Transport faults and ordinary conflicts carry no authority to kill a guest.
+type controllerVolumeRPCError struct {
+	StatusCode int
+	Transient  bool
+	Cause      error
+}
+
+func (e *controllerVolumeRPCError) Error() string {
+	if e.StatusCode == 0 {
+		return "volume catalog transport failed"
+	}
+	return fmt.Sprintf("volume catalog RPC failed (HTTP %d)", e.StatusCode)
+}
+func (e *controllerVolumeRPCError) Unwrap() error { return e.Cause }
+
+type volumeFenceTrigger struct {
+	volumeID string
+	code     string
+}
 
 type volumeRenewal struct {
 	failures                 int
@@ -28,12 +54,22 @@ type volumeRenewal struct {
 	fenced                   bool
 }
 
+func volumeAuthorityLost(err error) bool {
+	return errors.Is(err, volumes.ErrStaleFenceToken) || errors.Is(err, volumes.ErrAttachmentNotFound) || errors.Is(err, volumes.ErrNotFound)
+}
+
 func volumeRenewalFailure(err error) (code string, retry bool) {
 	switch {
-	case errors.Is(err, volumes.ErrStaleFenceToken), errors.Is(err, volumes.ErrAttachmentNotFound), errors.Is(err, volumes.ErrNotFound):
+	case volumeAuthorityLost(err):
 		return "lease_authority_lost", false
 	case errors.Is(err, context.DeadlineExceeded):
 		return "renewal_timeout", true
+	case errors.Is(err, errVolumeLeaseExpired):
+		return "lease_expired", false
+	}
+	var rpcErr *controllerVolumeRPCError
+	if errors.As(err, &rpcErr) && rpcErr.Transient {
+		return "catalog_transient", true
 	}
 	var pg *pgconn.PgError
 	if errors.As(err, &pg) {
@@ -54,84 +90,168 @@ func (b *volumeBinding) renewable() bool {
 
 func (b *volumeBinding) renewalDue() time.Time {
 	if !b.renewal.next.IsZero() {
+		if !b.LeaseExpiresAt.IsZero() && b.LeaseExpiresAt.Before(b.renewal.next) {
+			return b.LeaseExpiresAt
+		}
 		return b.renewal.next
 	}
 	return b.LeaseExpiresAt.Add(-volumes.MaxLeaseTTL / 2)
 }
 
-// renew attempts each due binding once. The caller serializes the binding
-// transition; retry deadlines are scheduled only after the attempt ends.
-func (a *Agent) renew(ctx context.Context, id string, set *sandboxVolumes, force bool) {
-	for i := range set.bindings {
-		b := &set.bindings[i]
-		state := &b.renewal
-		if ctx.Err() != nil || !b.renewable() || state.fenced || (!force && b.renewalDue().After(a.wallTime())) {
-			continue
-		}
-		attempt, cancel := context.WithTimeout(ctx, volumeRenewalAttemptTimeout)
-		lease, err := set.manager.RenewLease(attempt, b.VolumeID, id, b.FenceToken, volumes.MaxLeaseTTL)
-		if err != nil && errors.Is(attempt.Err(), context.DeadlineExceeded) {
-			err = context.DeadlineExceeded
-		}
-		cancel()
-		if ctx.Err() != nil {
-			return
-		}
-		now := a.wallTime().UTC()
-		if err == nil {
-			if state.failures != 0 {
-				slog.InfoContext(ctx, "volume lease renewal recovered", "nodeID", a.cfg.ID, "sandboxID", id, "volumeID", b.VolumeID, "priorFailures", state.failures)
-			}
-			b.Attachment = lease
-			state.failures, state.lastSuccess, state.next = 0, now, time.Time{}
-			continue
-		}
-		code, retry := volumeRenewalFailure(err)
-		state.code, state.lastFailure, state.fenced = code, now, code == "lease_authority_lost"
-		state.failures++
-		delay := volumeRenewalRecheck
-		if retry && state.failures < volumeRenewalRetryLimit {
-			delay = volumeRenewalRetryBase << (state.failures - 1)
-		}
-		state.next = now.Add(delay)
-		slog.WarnContext(ctx, "volume lease renewal failed", "nodeID", a.cfg.ID, "sandboxID", id, "volumeID", b.VolumeID,
-			"errorCode", code, "consecutiveFailures", state.failures, "fenceRisk", true, "leaseExpiresAt", b.LeaseExpiresAt)
+func (a *Agent) renewBinding(ctx context.Context, id string, set *sandboxVolumes, b *volumeBinding) (error, volumeFenceTrigger) {
+	timeout := volumeRenewalAttemptTimeout
+	var lease volumes.Attachment
+	var err error
+	now := a.wallTime().UTC()
+	if !b.LeaseExpiresAt.IsZero() {
+		timeout = min(timeout, b.LeaseExpiresAt.Sub(now))
 	}
+	if timeout <= 0 {
+		err = errVolumeLeaseExpired
+	} else {
+		attempt, cancel := context.WithTimeout(ctx, timeout)
+		lease, err = set.manager.RenewLease(attempt, b.VolumeID, id, b.FenceToken, volumes.MaxLeaseTTL)
+		attemptErr := attempt.Err()
+		cancel()
+		now = a.wallTime().UTC()
+		if !volumeAuthorityLost(err) && !errors.Is(err, errControllerNodeFenced) {
+			switch {
+			case !b.LeaseExpiresAt.IsZero() && !now.Before(b.LeaseExpiresAt):
+				err = errVolumeLeaseExpired
+			case ctx.Err() != nil:
+				return ctx.Err(), volumeFenceTrigger{}
+			case err != nil && errors.Is(attemptErr, context.DeadlineExceeded):
+				err = context.DeadlineExceeded
+			}
+		}
+	}
+	state := &b.renewal
+	if err == nil {
+		if state.failures != 0 {
+			slog.InfoContext(ctx, "volume lease renewal recovered", "nodeID", a.cfg.ID, "sandboxID", id, "volumeID", b.VolumeID, "priorFailures", state.failures)
+		}
+		b.Attachment = lease
+		state.failures, state.lastSuccess, state.next = 0, now, time.Time{}
+		return nil, volumeFenceTrigger{}
+	}
+	code, retry := volumeRenewalFailure(err)
+	state.code, state.lastFailure, state.fenced = code, now, code == "lease_authority_lost" || code == "lease_expired"
+	state.failures++
+	slog.WarnContext(ctx, "volume lease renewal failed", "nodeID", a.cfg.ID, "sandboxID", id, "volumeID", b.VolumeID,
+		"errorCode", code, "consecutiveFailures", state.failures, "fenceRisk", true, "leaseExpiresAt", b.LeaseExpiresAt)
+	if state.fenced {
+		// No other binding on this sandbox may publish a pre-fence copy
+		// while the termination worker waits for the sandbox lock.
+		for i := range set.bindings {
+			set.bindings[i].abort = true
+		}
+		if b.staged != nil {
+			_ = set.manager.AbortStage(context.WithoutCancel(ctx), b.staged)
+			b.staged = nil
+		}
+		return err, volumeFenceTrigger{volumeID: b.VolumeID, code: code}
+	}
+	delay := volumeRenewalRecheck
+	if retry && state.failures < volumeRenewalRetryLimit {
+		delay = volumeRenewalRetryBase << (state.failures - 1)
+	}
+	state.next = now.Add(delay)
+	return err, volumeFenceTrigger{}
 }
 
-// Startup has not exposed the node yet and holds no sandbox or global lock.
-// Keep the previous fail-closed startup behavior, allowing brief outages only.
-func (a *Agent) renewRecoveredVolumes(ctx context.Context, id string, set *sandboxVolumes) error {
-	for i := range volumeRenewalRetryLimit {
-		a.renew(ctx, id, set, i == 0)
+// renew attempts each due binding once, without taking Agent.mu. The callback
+// must dispatch termination only after unlocking the sandbox.
+func (a *Agent) renew(ctx context.Context, id string, set *sandboxVolumes, force bool) (nodeFenced bool, fencedBindings []volumeFenceTrigger) {
+	for i := range set.bindings {
+		if ctx.Err() != nil {
+			break
+		}
+		b := &set.bindings[i]
+		if !b.renewable() || b.renewal.fenced || (!force && b.renewalDue().After(a.wallTime())) {
+			continue
+		}
+		err, trigger := a.renewBinding(ctx, id, set, b)
+		if errors.Is(err, errControllerNodeFenced) {
+			return true, fencedBindings
+		}
+		if trigger.code != "" {
+			return false, []volumeFenceTrigger{trigger}
+		}
+	}
+	return false, fencedBindings
+}
+
+func (a *Agent) retryStartupVolumeCatalog(ctx context.Context, op func(context.Context) error) error {
+	budget := a.volumeRecoveryBudget
+	if budget <= 0 {
+		budget = startupVolumeRecoveryBudget
+	}
+	window, stop := context.WithTimeout(ctx, budget)
+	defer stop()
+	const capDelay = 2 * time.Second
+	for delay := volumeRenewalRetryBase; ; delay = min(2*delay, capDelay) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var deadline time.Time
-		for j := range set.bindings {
-			state := set.bindings[j].renewal
-			if state.failures == 0 || state.fenced {
-				continue
-			}
-			if i+1 == volumeRenewalRetryLimit || (state.code != "catalog_transient" && state.code != "renewal_timeout") {
-				return errors.New(state.code)
-			}
-			if deadline.Before(state.next) {
-				deadline = state.next
-			}
+		if err := window.Err(); err != nil {
+			return err
 		}
-		if deadline.IsZero() {
+		attempt, cancel := context.WithTimeout(window, volumeRenewalAttemptTimeout)
+		err := op(attempt)
+		cancel()
+		if err == nil {
 			return nil
 		}
-		timer := time.NewTimer(deadline.Sub(a.wallTime()))
+		code, _ := volumeRenewalFailure(err)
+		if code != "catalog_transient" && code != "renewal_timeout" {
+			return err
+		}
+		jitter := delay / 5
+		timer := time.NewTimer(min(capDelay, delay-jitter+rand.N(2*jitter+1)))
 		select {
-		case <-ctx.Done():
+		case <-window.Done():
 			timer.Stop()
-			return ctx.Err()
+			if cancelled := ctx.Err(); cancelled != nil {
+				return cancelled
+			}
+			return err
 		case <-timer.C:
 		}
 	}
-	return nil
+}
+
+// Startup holds no sandbox or global lock. A successful lease is not renewed
+// again while backing off on another binding of the same sandbox.
+func (a *Agent) renewRecoveredVolumes(ctx context.Context, id string, set *sandboxVolumes) error {
+	var next int
+	var fence volumeFenceTrigger
+	err := a.retryStartupVolumeCatalog(ctx, func(attempt context.Context) error {
+		for ; next < len(set.bindings); next++ {
+			b := &set.bindings[next]
+			if b.renewable() {
+				err, trigger := a.renewBinding(attempt, id, set, b)
+				if err != nil {
+					fence = trigger
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errControllerNodeFenced):
+		return err
+	case fence.code != "":
+		a.terminateVolumeFencedSandbox(id, fence.volumeID, fence.code)
+		return nil
+	case ctx.Err() != nil:
+		return ctx.Err()
+	default:
+		code, _ := volumeRenewalFailure(err)
+		return errors.New(code)
+	}
 }
 
 // scheduleVolumeRenewal runs under the sandbox lock (or during startup). No
@@ -140,6 +260,7 @@ func (a *Agent) renewRecoveredVolumes(ctx context.Context, id string, set *sandb
 func (a *Agent) scheduleVolumeRenewal(id string, set *sandboxVolumes) {
 	var next time.Time
 	var status diagnostics.VolumeRenewal
+	var fenced bool
 	for i := range set.bindings {
 		b := &set.bindings[i]
 		if !b.renewable() {
@@ -148,28 +269,43 @@ func (a *Agent) scheduleVolumeRenewal(id string, set *sandboxVolumes) {
 		state := b.renewal
 		mergeVolumeRenewal(&status, diagnostics.VolumeRenewal{ConsecutiveFailures: state.failures,
 			FenceRisk: state.failures != 0, LastErrorCode: state.code, LastFailureAt: volumeObservationTime(state.lastFailure), LastSuccessAt: volumeObservationTime(state.lastSuccess)})
-		if !state.fenced {
-			if due := b.renewalDue(); next.IsZero() || due.Before(next) {
-				next = due
-			}
+		fenced = fenced || state.fenced
+		if due := b.renewalDue(); next.IsZero() || due.Before(next) {
+			next = due
 		}
 	}
 	a.volumeRenewals.store(id, status)
 	key := "volumes:" + id
-	if next.IsZero() {
+	if next.IsZero() || fenced || a.selfFenced.Load() {
 		a.expiryWheel.Cancel(key)
 		return
 	}
 	a.expiryWheel.Schedule(key, next, func() {
-		defer a.sandboxLocks.Lock(id)()
+		unlock := a.sandboxLocks.Lock(id)
 		current := a.shard(id).volumes[id]
-		if current == nil || a.lifeCtx.Err() != nil {
+		if current == nil || a.lifeCtx.Err() != nil || a.selfFenced.Load() {
+			unlock()
 			return
 		}
-		a.renew(a.lifeCtx, id, current, false)
+		nodeFenced, fenced := a.renew(a.lifeCtx, id, current, false)
 		if a.lifeCtx.Err() == nil {
 			a.scheduleVolumeRenewal(id, current)
 		}
+		unlock()
+		if !nodeFenced && len(fenced) == 0 {
+			return
+		}
+		a.mu.Lock()
+		if !a.closed {
+			a.wg.Go(func() {
+				if nodeFenced {
+					a.selfFenceNode(ErrorCodeNodeIncarnationFenced)
+				} else {
+					a.terminateVolumeFencedSandbox(id, fenced[0].volumeID, fenced[0].code)
+				}
+			})
+		}
+		a.mu.Unlock()
 	})
 }
 
@@ -235,7 +371,7 @@ func validVolumeRenewalObservation(n diagnostics.VolumeRenewal) bool {
 	switch n.LastErrorCode {
 	case "":
 		return n.LastFailureAt == nil && !n.FenceRisk
-	case "lease_authority_lost", "renewal_timeout", "catalog_transient", "renewal_failed":
+	case "lease_authority_lost", "lease_expired", "renewal_timeout", "catalog_transient", "renewal_failed":
 		return n.LastFailureAt != nil && !n.LastFailureAt.IsZero() && (n.FenceRisk || n.LastSuccessAt != nil)
 	default:
 		return false

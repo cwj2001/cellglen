@@ -121,6 +121,10 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		a.mu.Unlock()
 		return refused("closed")
 	}
+	if reason := a.effectiveAdmissionFenceLocked(); q.Operation == "resume" && (reason == AdmissionFenceNodeFenced || reason == AdmissionFenceBootVerify) {
+		a.mu.Unlock()
+		return refused(reason)
+	}
 	i, phase, err := a.journal.instance(q.ID)
 	autoPause := q.expiry && (q.Operation == "hibernate" || q.Operation == "pause")
 	if errors.Is(err, sql.ErrNoRows) || phase == "removed" || phase == "cancelled" {

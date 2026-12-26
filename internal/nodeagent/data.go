@@ -92,7 +92,7 @@ func (a *Agent) trafficInstanceLocked(selected guestproxy.Request, owner core.Ex
 }
 
 func (a *Agent) gateLocked(selected guestproxy.Request, owner core.ExecutionOwner, envdHealth bool) (core.Instance, *guestproxy.Error) {
-	if a.closed {
+	if a.closed || a.selfFenced.Load() {
 		return core.Instance{}, &guestproxy.Error{Status: 503, Message: "execution node unavailable"}
 	}
 	id := selected.ID
@@ -216,7 +216,7 @@ func (a *Agent) waitStartupLocked(ctx context.Context, start *sandboxStartup) *g
 func (a *Agent) guestTarget(ctx context.Context, selected guestproxy.Request, owner core.ExecutionOwner, envdHealth bool) (*localDataTransport, *guestproxy.Error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if start := a.starts.byID[selected.ID]; start != nil && !envdHealth && !a.closed {
+	if start := a.starts.byID[selected.ID]; start != nil && !envdHealth && !a.closed && !a.selfFenced.Load() {
 		_, phase, problem := a.trafficInstanceLocked(selected, owner)
 		if problem != nil {
 			return nil, problem

@@ -43,7 +43,7 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 	}
 	a.mu.Lock()
 	policy := a.policy
-	admissionReason := a.egressAdmissionFence
+	admissionReason := a.effectiveAdmissionFenceLocked()
 	activeInstances := a.instanceCount
 	accepting := a.placementSlotsLocked() > 0
 	a.mu.Unlock()

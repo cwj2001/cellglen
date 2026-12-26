@@ -18,6 +18,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sync/singleflight"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -40,6 +41,11 @@ type Agent struct {
 	journal                      *journal
 	outcomeSync                  dirsync.Barrier
 	egressAdmissionFence         string
+	selfFenced                   atomic.Bool
+	selfFenceOnce                sync.Once
+	controllerFence              chan struct{}
+	bootFencePending             bool // Guarded by mu after publication.
+	rebootDetected               bool
 	dynamicRulesKey              []byte
 	conditionMu                  sync.Mutex
 	kvmProbe, helperProbe        func() error
@@ -59,6 +65,10 @@ type Agent struct {
 	expiryWheel                  *TimerWheel
 	volumeMgr                    *volumes.Manager
 	volumeStore                  volumes.Store
+	ownsLocalVolumeCatalog       bool
+	volumeRecoveryBudget         time.Duration
+	volumePublishCtx             context.Context
+	stopVolumePublish            context.CancelFunc
 	volumeRenewals               volumeRenewalObservations
 	demoter                      atomic.Pointer[TieredDemoter]
 	foregroundCreates            atomic.Int64
@@ -316,11 +326,14 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	ctx, cancel := context.WithCancel(context.Background())
 	a.expiryCancel = cancel
 	a.lifeCtx = ctx
+	a.volumePublishCtx, a.stopVolumePublish = context.WithCancel(context.WithoutCancel(ctx))
+	a.controllerFence = make(chan struct{}, 1)
 	if templateStore != nil {
 		a.templateCtx, a.stopTemplates = context.WithCancel(ctx)
 	}
 	if err = a.startEgressBroker(ctx); err != nil {
 		cancel()
+		a.stopVolumePublish()
 		j.close()
 		if t != nil {
 			t.CloseIdleConnections()
@@ -329,6 +342,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	}
 	if err = a.loadAuthority(startup); err != nil {
 		cancel()
+		a.stopVolumePublish()
 		a.stopEgressBroker()
 		j.close()
 		if t != nil {
@@ -338,6 +352,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	}
 	if err = a.startEgressAudit(ctx); err != nil {
 		cancel()
+		a.stopVolumePublish()
 		a.stopEgressBroker()
 		j.close()
 		if t != nil {
@@ -367,7 +382,12 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	if err == nil {
 		err = a.startSandboxMetrics()
 	}
+	// A recovery RPC may report node fencing before the background listener
+	// exists, including on a path that will fail startup. Finish teardown
+	// while the journal, volume manager, and engine are still usable.
+	a.drainControllerFence()
 	if err != nil {
+		a.stopVolumePublish()
 		_ = a.closeTelemetry()
 		clear(a.dynamicRulesKey)
 		_ = a.replaceEventSink(nil)
@@ -385,6 +405,12 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	}
 	// Firecracker placement uses the shared node's RuntimeCPU observation.
 	a.cacheInfoEnvelope()
+	if a.bootFencePending && !a.selfFenced.Load() {
+		probe, cancelProbe := context.WithTimeout(startup, 3*time.Second)
+		a.heartbeat(probe)
+		cancelProbe()
+	}
+	a.wg.Go(a.listenControllerFence)
 	a.serviceMethods = serviceMethods{invoke: a.invoke, generate: a.newID, validatedInfo: true}
 	if d := a.tieredDemoter(); d != nil {
 		d.Start(a.lifeCtx)
@@ -591,7 +617,7 @@ func (a *Agent) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if data {
 		a.mu.Lock()
-		if a.closed {
+		if a.closed || a.selfFenced.Load() {
 			a.mu.Unlock()
 			refuseRelay(w, r, "execution agent unavailable", http.StatusServiceUnavailable)
 			return
@@ -841,9 +867,17 @@ func (a *Agent) heartbeat(ctx context.Context) {
 	headers(r, a.cfg.ID, a.Incarnation(), a.cfg.ClusterID, 0)
 	client := http.Client{Transport: a.heartbeatTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Do(r)
-	if err == nil {
-		io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
-		res.Body.Close()
+	if err != nil {
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, 4096))
+	res.Body.Close()
+	if res.StatusCode == http.StatusOK {
+		if a.clearBootFenceVerification(ctx) {
+			slog.InfoContext(ctx, "node boot fence verification succeeded; admission reopened", "nodeID", a.cfg.ID)
+		}
+	} else if err == nil && parseHeartbeatFence(res.StatusCode, body, a.cfg.ID, a.Incarnation()) {
+		a.selfFenceNode(ErrorCodeNodeIncarnationFenced)
 	}
 }
 
@@ -943,6 +977,10 @@ func (a *Agent) Close() error {
 			d.Stop()
 		}
 		a.wg.Wait()
+		if a.stopVolumePublish != nil {
+			a.stopVolumePublish()
+		}
+		a.drainControllerFence()
 		clear(a.dynamicRulesKey)
 		a.rangeReaders.Range(func(id, _ any) bool {
 			a.closeRemoteRangeReader(id.(string))

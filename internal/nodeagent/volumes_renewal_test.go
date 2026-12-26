@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -112,9 +113,14 @@ func TestVolumeRenewalWheelReportsFailureThenRecovery(t *testing.T) {
 	if attempts != 4 || status.FenceRisk || status.ConsecutiveFailures != 0 || status.LastErrorCode != "catalog_transient" || !status.LastSuccessAt.Equal(now) || !set.bindings[0].LeaseExpiresAt.Equal(now.Add(volumes.MaxLeaseTTL)) {
 		t.Fatalf("successful renewal did not clear the risk and preserve failure history: attempts=%d status=%+v lease=%+v", attempts, status, set.bindings[0].Attachment)
 	}
-	advance(volumes.MaxLeaseTTL / 2)
+	now = now.Add(volumes.MaxLeaseTTL / 2)
+	setWallTime(a, now)
+	unlock := a.sandboxLocks.Lock(id)
+	nodeFenced, triggers := a.renew(ctx, id, set, false)
+	a.scheduleVolumeRenewal(id, set)
+	unlock()
 	status = summary()
-	if attempts != 5 || !status.FenceRisk || status.LastErrorCode != "lease_authority_lost" || a.expiryWheel.Len() != 0 {
+	if nodeFenced || len(triggers) != 1 || attempts != 5 || !status.FenceRisk || status.LastErrorCode != "lease_authority_lost" || a.expiryWheel.Len() != 0 {
 		t.Fatalf("fenced lease silently retried or disappeared: attempts=%d status=%+v", attempts, status)
 	}
 	set.bindings = nil
@@ -165,8 +171,58 @@ func TestVolumeStartupRenewalRetriesOnlyTransientFailures(t *testing.T) {
 		mustOK(t, err)
 		set := &sandboxVolumes{manager: m, bindings: []volumeBinding{{Attachment: lease}}}
 		err = a.renewRecoveredVolumes(ctx, lease.SandboxID, set)
-		if err == nil || err.Error() != "renewal_failed" || len(attempts) != 2 || attempts[0] != 0 || attempts[1] != volumeRenewalRetryBase {
+		if err == nil || err.Error() != "renewal_failed" || len(attempts) != 2 || attempts[0] != 0 ||
+			attempts[1] < volumeRenewalRetryBase*4/5 || attempts[1] > volumeRenewalRetryBase*6/5 {
 			t.Fatalf("startup failed to conservatively classify catalog errors: %v after %v", err, attempts)
+		}
+	})
+}
+
+func TestStartupVolumeCatalogRecoversAfterRollout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		a := renewalTestAgent(ctx, time.Now())
+		start := time.Now()
+		attempts := 0
+		err := a.retryStartupVolumeCatalog(ctx, func(attempt context.Context) error {
+			deadline, ok := attempt.Deadline()
+			if !ok || deadline.Sub(time.Now()) != volumeRenewalAttemptTimeout {
+				t.Fatalf("unbounded startup catalog RPC: deadline=%v OK=%t", deadline, ok)
+			}
+			attempts++
+			if time.Since(start) < 1500*time.Millisecond {
+				return &controllerVolumeRPCError{StatusCode: http.StatusBadGateway, Transient: true}
+			}
+			return nil
+		})
+		if err != nil || attempts < 4 || time.Since(start) < 1500*time.Millisecond || time.Since(start) > 3500*time.Millisecond {
+			t.Fatalf("startup did not outlast a transient rollout: attempts=%d elapsed=%s error=%v", attempts, time.Since(start), err)
+		}
+	})
+}
+
+func TestStartupVolumeCatalogStopsAtBudgetOrAuthorityLoss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		a := renewalTestAgent(ctx, time.Now())
+		a.volumeRecoveryBudget = 6 * time.Second
+		start := time.Now()
+		var calls int
+		err := a.retryStartupVolumeCatalog(ctx, func(attempt context.Context) error {
+			calls++
+			<-attempt.Done()
+			return attempt.Err()
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || calls != 2 || time.Since(start) != a.volumeRecoveryBudget {
+			t.Fatalf("retry exceeded the startup budget: elapsed=%v attempts=%d error=%v", time.Since(start), calls, err)
+		}
+		calls = 0
+		err = a.retryStartupVolumeCatalog(ctx, func(context.Context) error {
+			calls++
+			return volumes.ErrAttachmentNotFound
+		})
+		if !errors.Is(err, volumes.ErrAttachmentNotFound) || calls != 1 {
+			t.Fatalf("startup retried lost authority: attempts=%d error=%v", calls, err)
 		}
 	})
 }

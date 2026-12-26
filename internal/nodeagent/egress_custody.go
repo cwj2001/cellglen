@@ -26,7 +26,8 @@ type egressPolicySource interface {
 
 func validEgressAdmissionReason(reason string) bool {
 	switch reason {
-	case "", "egress_ceiling_changed_requires_drain", "egress_ceiling_unavailable":
+	case "", "egress_ceiling_changed_requires_drain", "egress_ceiling_unavailable",
+		AdmissionFenceNodeFenced, AdmissionFenceBootVerify:
 		return true
 	default:
 		return false

@@ -53,6 +53,9 @@ type dataStreamRegistration struct {
 }
 
 func (a *Agent) dataStreamGrantLocked(ctx context.Context, i core.Instance) (dataStreamGrant, error) {
+	if a.selfFenced.Load() {
+		return dataStreamGrant{}, errDataStreamRevoked
+	}
 	if err := ctx.Err(); err != nil {
 		return dataStreamGrant{}, err
 	}

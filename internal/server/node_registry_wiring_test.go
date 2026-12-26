@@ -177,7 +177,7 @@ func TestRegistryRefreshExecution(t *testing.T) {
 	if _, err := app.router.candidateFor(t.Context(), "test"); err != nil {
 		t.Fatal(err)
 	}
-	f.request(f.admin, "DELETE", "/internal/nodes/node-a?expectedRevision=3", "", nil, 204)
+	f.request(f.admin, "DELETE", "/internal/nodes/node-a?expectedRevision=3&force=true", "", nil, 204)
 	pollDirectory(t, app, 4)
 	if _, err := app.router.candidateFor(t.Context(), "test"); err == nil || len(observerAdminNodes(t, f)) != 0 {
 		t.Fatal("removed node remained selectable")
@@ -397,7 +397,7 @@ func TestRegistryPostgresServerRefreshAndStaticPrecedence(t *testing.T) {
 	peer.request(peer.public, "POST", "/sandboxes", onStatic+`}`, nil, 503)
 	created := peer.request(peer.public, "POST", "/sandboxes", onStatic+`,"tolerations":[{"key":"static"}]}`, nil, 201)
 	peer.request(peer.public, "DELETE", "/sandboxes/"+created["sandboxID"].(string), "", nil, 204)
-	peer.request(peer.admin, "DELETE", "/internal/nodes/node-b?expectedRevision=1", "", nil, 204)
+	peer.request(peer.admin, "DELETE", "/internal/nodes/node-b?expectedRevision=1&force=true", "", nil, 204)
 	peer.request(peer.admin, "DELETE", "/internal/nodes/node-a?expectedRevision=3", "", nil, 204)
 	pollDirectory(t, b, 5)
 	pollDirectory(t, a, 5)

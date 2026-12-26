@@ -178,7 +178,12 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	node, err := h.resolve(selection.ID)
 	if err != nil {
-		reject(w, http.StatusUnauthorized, "invalid sandbox credentials")
+		var refusal *guestproxy.Error
+		if errors.As(err, &refusal) && refusal.Status == http.StatusNotFound {
+			reject(w, http.StatusNotFound, "sandbox not found")
+		} else {
+			reject(w, http.StatusUnauthorized, "invalid sandbox credentials")
+		}
 		return
 	}
 	if tcp {
