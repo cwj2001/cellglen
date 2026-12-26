@@ -66,6 +66,45 @@ func TestStorageGrantsUseRootCeilingAndExactTranslation(t *testing.T) {
 	}
 }
 
+func TestDomainSetCapacityAcrossReloadAndReplacement(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	h.config.Egress = egress.Ceiling{
+		Version: 1, Mode: egress.Allowlist, DNSServers: []netip.Addr{netip.MustParseAddr("192.0.2.53")},
+		Domains: []egress.DomainRule{{Domain: "api.example.com", Protocol: egress.TCP, Ports: []egress.PortRange{{443, 443}}}},
+	}
+	h.config.MaxDomainSetElements = 1024
+	inventory, err := h.listHostAddresses()
+	nftRequire(t, err)
+	input, err := prepareNetwork(h.config, 1, firecracker.NetworkRequest{Request: egress.Request{Internet: new(true)}}, inventory)
+	nftRequire(t, err)
+	nftRequire(t, upSlot(h, "tenant", input, io.Discard))
+	check := func(want uint32) {
+		t.Helper()
+		s, err := h.load(1)
+		nftRequire(t, err)
+		_, plan, err := h.inspectNetworkWithInventory(s)
+		nftRequire(t, err)
+		if len(plan.DomainSets) != 1 || plan.DomainSets[0].MaxSize != want || plan.IR.DomainSets[0].MaxSize != want {
+			t.Fatalf("expected capacity %d, got %+v", want, plan.DomainSets)
+		}
+	}
+	h.config.MaxDomainSetElements = 513
+	check(1024)
+	h.netOps.updateSlotNS = func(_ int, plan egress.RulesetPlan, nat namespaceNATIR) error {
+		spec, err := lowerNamespaceIRNetlink(plan.IR, nat)
+		nftRequire(t, err)
+		if !slices.ContainsFunc(spec.sets, func(ds namespaceSet) bool {
+			return ds.set.Name == "cg_d4_0000" && ds.set.HasTimeout && ds.set.Size == 513
+		}) {
+			t.Fatal("live replacement did not apply the new capacity to the native timeout set")
+		}
+		return nil
+	}
+	nftRequire(t, h.updateNet("tenant", 1, input, io.Discard))
+	h.config.MaxDomainSetElements = 0
+	check(513)
+}
+
 func TestLivePublishedPortsReplaceAndPreserve(t *testing.T) {
 	h, _ := slotNetworkFixture(t)
 	plan := slotPlan(t, h)

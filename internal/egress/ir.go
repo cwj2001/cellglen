@@ -133,6 +133,9 @@ func (s *DomainSetSpec) ValidateNFT() error {
 	if s.MaxSize == 0 {
 		return fmt.Errorf("namespace domain set %q has zero capacity", s.Name)
 	}
+	if s.MaxSize > DomainSetElementLimit {
+		return fmt.Errorf("namespace domain set %q exceeds capacity limit %d", s.Name, DomainSetElementLimit)
+	}
 	return nil
 }
 

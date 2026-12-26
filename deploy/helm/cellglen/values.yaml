@@ -655,6 +655,7 @@ nodeAgent:
     uidBase: 100000
     slots: 256
     maxCaptureMiB: 2048
+    # maxDomainSetElements: 256  # Per domain timeout set, 1..1024.
     controlAddresses: ["127.0.0.1"]
     controlCIDRs: []
     egress: null  # omitted means deny

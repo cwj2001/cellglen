@@ -58,6 +58,7 @@ func TestMalformedNamespaceIR(t *testing.T) {
 		{"compiler_version", func(ir *egress.NamespaceIR) { ir.CompilerVersion++ }, "compiler version"},
 		{"domain_set_family", func(ir *egress.NamespaceIR) { ir.DomainSets[0].Family = "inet" }, "invalid family"},
 		{"domain_set_size", func(ir *egress.NamespaceIR) { ir.DomainSets[0].MaxSize = 0 }, "zero capacity"},
+		{"domain_set_oversize", func(ir *egress.NamespaceIR) { ir.DomainSets[0].MaxSize = 1025 }, "capacity limit"},
 		{"guest_ipv4", func(ir *egress.NamespaceIR) { ir.Guest.Guest4 = v6 }, "guest requires an IPv4 address"},
 		{"guest_ipv6", func(ir *egress.NamespaceIR) { ir.Guest.Guest6 = v4 }, "guest requires an IPv6 address"},
 		{"arp_guest", func(ir *egress.NamespaceIR) { ir.ARP.Guest4 = v6 }, "ARP requires IPv4"},

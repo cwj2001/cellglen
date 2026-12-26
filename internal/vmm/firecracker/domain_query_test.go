@@ -119,6 +119,7 @@ printf '%s' "$DNS_HELPER_RESP"
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	t.Setenv("DNS_HELPER_RESP", string(respRaw))
+	t.Setenv(HelperDaemonSocketEnv, "off")
 
 	req := DomainDNSRequest{
 		Version:         1,
@@ -140,9 +141,49 @@ printf '%s' "$DNS_HELPER_RESP"
 		t.Fatalf("expected ErrNetworkIntegrity, got %v", err)
 	}
 
+	t.Setenv("DNS_HELPER_ERR", "domain_set_full")
+	if _, err := QueryDomainDNS(context.Background(), helper, "sbx-1", 1, req); !errors.Is(err, ErrDomainSetFull) || errors.Is(err, ErrNetworkIntegrity) {
+		t.Fatalf("expected non-fencing ErrDomainSetFull, got %v", err)
+	}
+
 	// Unknown/raw helper stderr MUST NOT leak into returned error text.
 	t.Setenv("DNS_HELPER_ERR", "/secret/private/path exploded")
 	if _, err := QueryDomainDNS(context.Background(), helper, "sbx-1", 1, req); err == nil || strings.Contains(err.Error(), "/secret/private/path") || errors.Is(err, ErrNetworkIntegrity) {
 		t.Fatalf("unexpected raw stderr error: %v", err)
+	}
+}
+
+func TestQueryDomainDNSDaemonDomainSetFull(t *testing.T) {
+	marker := installFailingSudoSentinel(t)
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
+	req := DomainDNSRequest{
+		Version: 1, Receipt: sampleDNSReceipt(),
+		ExecutionCutoff: time.Now().Add(time.Minute), Query: make([]byte, 12),
+	}
+	for _, tc := range []struct {
+		name, diagnostic string
+		wantFull         bool
+	}{
+		{"fixed", "domain_set_full", true},
+		{"extended", "domain_set_full\nunexpected diagnostic", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, _ := startMockHelperDaemon(t, func(rpc HelperRPCRequest, input []byte) mockRPCResult {
+				dns, err := DecodeDomainDNSRequest(input)
+				if rpc.Verb != "net-dns" || err != nil || dns.Receipt != req.Receipt {
+					t.Errorf("bad net-dns request: verb=%q err=%v", rpc.Verb, err)
+				}
+				return mockRPCResult{resp: HelperRPCResponse{Error: tc.diagnostic}}
+			})
+			t.Setenv(HelperDaemonSocketEnv, path)
+			_, err := QueryDomainDNS(t.Context(), auditTestHelper, "owned", 7, req)
+			if err == nil || errors.Is(err, ErrDomainSetFull) != tc.wantFull || errors.Is(err, ErrNetworkIntegrity) ||
+				strings.Contains(err.Error(), "unexpected diagnostic") {
+				t.Fatalf("unexpected daemon error: %v", err)
+			}
+		})
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("daemon refusal fell back to sudo: %v", err)
 	}
 }

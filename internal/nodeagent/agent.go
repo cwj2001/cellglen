@@ -41,7 +41,8 @@ type Agent struct {
 	selfFenced                   atomic.Bool
 	selfFenceOnce                sync.Once
 	controllerFence              chan struct{}
-	bootFencePending             bool // Guarded by mu after publication.
+	bootID                       string // Immutable host boot identity for this agent lifetime.
+	bootFencePending             bool   // Guarded by mu after publication.
 	rebootDetected               bool
 	dynamicRulesReloadMu         sync.Mutex // Serializes file reads through publication.
 	conditionMu                  sync.Mutex
@@ -347,6 +348,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	}
 	storedBootID, currentBootID, err := a.loadBootIdentity(startup)
 	if err == nil {
+		a.bootID = currentBootID
 		// Restore the grant table before egress custody recovery.
 		err = a.restoreStreamGrants(startup)
 	}

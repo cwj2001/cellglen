@@ -82,6 +82,22 @@ func TestDecodeJailConfigRuntimeSettings(t *testing.T) {
 		_, err = DecodeJailConfig(raw)
 		return err
 	}
+	for _, size := range []uint32{1, 256, 1024} {
+		c := base
+		c.MaxDomainSetElements = size
+		if err := decode(c); err != nil {
+			t.Errorf("valid domain set capacity %d: %v", size, err)
+		}
+	}
+	raw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []string{"0", "-1", "1025"} {
+		if _, err := DecodeJailConfig([]byte(strings.TrimSuffix(string(raw), "}") + `,"maxDomainSetElements":` + size + "}")); err == nil {
+			t.Errorf("accepted invalid domain set capacity %s", size)
+		}
+	}
 	for _, backend := range []string{"", " ", "cli", " NETLink ", "\tCLI\n"} {
 		c := base
 		c.NetBackend, c.NFTBackend, c.JailerPath = backend, backend, "/usr/local/bin/jailer"

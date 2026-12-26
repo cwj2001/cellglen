@@ -439,9 +439,11 @@ func (p *nftProjection) tableSets(conn *nftReader, table *nftables.Table, s stat
 			if spec.Family == "ipv6" {
 				key = nftables.TypeIP6Addr
 			}
-			if set.KeyType != key || !set.HasTimeout || set.Timeout != 0 || set.Interval || set.Dynamic || set.Constant || set.Anonymous || set.IsMap || set.Concatenation || set.Size != spec.MaxSize {
+			if set.KeyType != key || !set.HasTimeout || set.Timeout != 0 || set.Interval || set.Dynamic || set.Constant || set.Anonymous || set.IsMap || set.Concatenation ||
+				!s.matchesDomainSetSize(int64(set.Size)) {
 				return errors.New("generated domain set metadata mismatch")
 			}
+			spec.MaxSize = set.Size
 			if readSet == nil {
 				return errors.New("precise netlink reader required for domain sets")
 			}

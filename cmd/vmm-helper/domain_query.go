@@ -18,7 +18,7 @@ type domainQueryDeps struct {
 	lockSlot     func(int) (func(), error)
 	loadRecord   func(string, int) (state, error)
 	isVMMLive    func(firecracker.RunIdentity) (bool, error)
-	inspectNet   func(state) error
+	inspectNet   func(state) (uint32, error)
 	hostAddrs    func() ([]netip.Addr, error)
 	jailConfig   func() firecracker.JailConfig
 	newTransport func([]netip.AddrPort) (egressdns.Transport, error)
@@ -134,7 +134,7 @@ func runDomainDNSQuery(
 		if err != nil || !alive {
 			return errors.New("VMM is not live")
 		}
-		if err := deps.inspectNet(s); err != nil {
+		if _, err := deps.inspectNet(s); err != nil {
 			return err
 		}
 		if !deps.clock().Before(req.ExecutionCutoff) {
@@ -170,6 +170,7 @@ func runDomainDNSQuery(
 	// re-acquire slotLock and re-verify the EXACT same live VMM, receipt,
 	// policy digest, native enforcement integrity, and execution cutoff.
 	var fatalErr error
+	var setFull bool
 	var confirmedLease time.Time
 	installer := egressdns.LeaseInstallerFunc(func(ic context.Context, ireq egressdns.InstallRequest) (egressdns.InstallReceipt, error) {
 		unlock2, err := deps.lockSlot(slot)
@@ -201,7 +202,8 @@ func runDomainDNSQuery(
 			fatalErr = errors.New("VMM exited during DNS exchange")
 			return egressdns.InstallReceipt{}, fatalErr
 		}
-		if err := deps.inspectNet(s2); err != nil {
+		setCapacity, err := deps.inspectNet(s2)
+		if err != nil {
 			fatalErr = err
 			return egressdns.InstallReceipt{}, err
 		}
@@ -221,12 +223,15 @@ func runDomainDNSQuery(
 		}
 
 		var receipt egressdns.InstallReceipt
+		leaseDeps := deps.leaseDeps
+		leaseDeps.setCapacity = setCapacity
 		nsErr := deps.inNetNS(namespace(slot), func() error {
 			var applyErr error
-			receipt, applyErr = applySlotDomainLeases(ic, &s2, dp2, ireq, deps.leaseDeps)
+			receipt, applyErr = applySlotDomainLeases(ic, &s2, dp2, ireq, leaseDeps)
 			return applyErr
 		})
 		if nsErr != nil {
+			setFull = errors.Is(nsErr, errDomainLeaseSetFull)
 			return egressdns.InstallReceipt{}, nsErr
 		}
 		confirmedLease = receipt.ConfirmedExpiresAt
@@ -250,6 +255,9 @@ func runDomainDNSQuery(
 	}
 	if !deps.clock().Before(req.ExecutionCutoff) {
 		return firecracker.DomainDNSResponse{}, errors.New("sandbox execution cutoff expired")
+	}
+	if setFull {
+		return firecracker.DomainDNSResponse{}, firecracker.ErrDomainSetFull
 	}
 	if len(res.Reply) > 0 {
 		resp := firecracker.DomainDNSResponse{
@@ -276,7 +284,16 @@ func (h *authority) handleDomainDNS(ctx context.Context, id string, slot int, re
 		lockSlot:   h.lockSlot,
 		loadRecord: h.recordFor,
 		isVMMLive:  live,
-		inspectNet: h.inspectNetwork,
+		inspectNet: func(s state) (uint32, error) {
+			_, plan, err := h.inspectNetworkWithInventory(s)
+			if err != nil {
+				return 0, err
+			}
+			if len(plan.DomainSets) == 0 {
+				return 0, errors.New("verified DNS slot has no domain sets")
+			}
+			return plan.DomainSets[0].MaxSize, nil
+		},
 		hostAddrs:  h.hostAddresses,
 		jailConfig: func() firecracker.JailConfig { return h.config },
 		newTransport: func(resolvers []netip.AddrPort) (egressdns.Transport, error) {

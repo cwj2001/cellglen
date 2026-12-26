@@ -43,6 +43,8 @@ func (e *auditAttachmentError) Is(target error) bool {
 func auditReasonFailure(reason string) error {
 	integrity := false
 	switch reason {
+	case "domain_set_full":
+		return ErrDomainSetFull
 	case "network_policy_receipt_invalid", "network_namespace_mismatch",
 		"network_plan_mismatch", "network_enforcement_mismatch",
 		"nft_inspection_unavailable", "egress_restore_incompatible":
@@ -210,6 +212,8 @@ func (e *auditHelperErrors) code() string {
 		return "nft_inspection_unavailable"
 	case "audit reader already attached":
 		return "audit_reader_already_attached"
+	case "domain_set_full":
+		return "domain_set_full"
 	default:
 		return ""
 	}

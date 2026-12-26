@@ -127,6 +127,7 @@ type domainLeaseDeps struct {
 	clock         func() time.Time
 	opID          func() string
 	runNFTTimeout time.Duration
+	setCapacity   uint32 // exact capacity from the verified installed ruleset plan
 }
 
 func (d domainLeaseDeps) validate() (domainLeaseDeps, error) {
@@ -150,6 +151,9 @@ func (d domainLeaseDeps) validate() (domainLeaseDeps, error) {
 	}
 	if d.runNFTTimeout < time.Millisecond || d.runNFTTimeout > maxRunNFTTimeout {
 		return d, fmt.Errorf("runNFTTimeout must be within [1ms, %s]", maxRunNFTTimeout)
+	}
+	if d.setCapacity == 0 {
+		d.setCapacity = egress.MaxDomainSetElements
 	}
 	return d, nil
 }
@@ -307,6 +311,7 @@ func applySlotDomainLeases(
 	}
 	specMap := make(map[string]egress.DomainSetSpec, len(specs))
 	for _, sp := range specs {
+		sp.MaxSize = deps.setCapacity
 		specMap[sp.Name] = sp
 	}
 

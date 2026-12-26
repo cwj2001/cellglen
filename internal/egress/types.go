@@ -20,7 +20,9 @@ const (
 	MaxDomainLength              = 253
 	MinDomainTTL                 = 1
 	MaxDomainTTL                 = 3600
-	MaxDomainSetElements         = 32
+	MaxDomainSetElements         = 256 // Default capacity per domain timeout set.
+	DomainSetElementLimit        = 1024
+	LegacyDomainSetElements      = 32
 	MaxCredentialRoutes          = 64
 	MaxCredentialRouteNameLength = 64
 	MaxCredentialBrokerPorts     = 16
@@ -222,6 +224,7 @@ type Topology struct {
 	PreservePublished     bool
 	LogGroup              uint16
 	DenyEventsPerSecond   uint32
+	MaxDomainSetElements  uint32 // Zero selects the default capacity.
 }
 
 // DomainSetSpec describes one compiler-generated nftables timeout set backing

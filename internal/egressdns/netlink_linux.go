@@ -43,7 +43,7 @@ const (
 	nftaDataValue = 1
 
 	maxNetlinkDumpFrames = 128
-	maxNetlinkElements   = egress.MaxDomainSetElements * 4
+	maxNetlinkElements   = egress.DomainSetElementLimit
 )
 
 var (

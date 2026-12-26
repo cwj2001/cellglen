@@ -49,8 +49,8 @@ func TestProjectDomainSetsAndCompileDomainProjection(t *testing.T) {
 		t.Fatalf("unexpected domain plan: sets=%d digest=%q", len(plan.DomainSets), plan.Digest)
 	}
 	for _, required := range []string{
-		" set cg_d4_0000 {\n  type ipv4_addr\n  flags timeout\n  size 32\n }",
-		" set cg_dp4_0000 {\n  type ipv4_addr\n  flags timeout\n  size 32\n }",
+		" set cg_d4_0000 {\n  type ipv4_addr\n  flags timeout\n  size 256\n }",
+		" set cg_dp4_0000 {\n  type ipv4_addr\n  flags timeout\n  size 256\n }",
 		"ct direction original ip daddr 172.30.0.1/32 meta l4proto tcp tcp dport { 53 } ct mark set ",
 		"ct direction original ip daddr 172.30.0.1/32 meta l4proto udp udp dport { 53 } ct mark set ",
 		"ct direction original ip daddr @cg_d4_0000 meta l4proto tcp tcp dport { 443, 8443 } ct mark set ",
@@ -232,7 +232,7 @@ func TestProjectDomainSetsDualStackIPv6AndNumericEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(plan.NamespaceNFT, " set cg_d6_0000 {\n  type ipv6_addr\n  flags timeout\n  size 32\n }") ||
+	if !strings.Contains(plan.NamespaceNFT, " set cg_d6_0000 {\n  type ipv6_addr\n  flags timeout\n  size 256\n }") ||
 		!strings.Contains(plan.NamespaceNFT, "ct direction original ip6 daddr @cg_d6_0000 meta l4proto tcp tcp dport { 443 }") {
 		t.Fatalf("missing IPv6 domain set in:\n%s", plan.NamespaceNFT)
 	}

@@ -603,7 +603,8 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	}
 	s := state{ID: id, Index: n, Policy: &input.Policy, Restore: input.Restore, HostStoragePorts: locals, CredentialBrokerPorts: brokerPorts,
 		PublishedTCP: published, PublishedTCPRanges: input.PublishedTCPRanges, EgressAudit: new(h.config.AuditSettings()),
-		Receipt: firecracker.NetworkReceipt{Version: 1, Birth: rand.Text(), BootID: h.bootID, PolicyDigest: input.Policy.Digest, CompilerVersion: plan.CompilerVersion, PlanDigest: plan.Digest, Generation: 1}}
+		Receipt: firecracker.NetworkReceipt{Version: 1, Birth: rand.Text(), BootID: h.bootID, PolicyDigest: input.Policy.Digest, CompilerVersion: plan.CompilerVersion, Generation: 1}}
+	s.recordNetworkPlan(plan)
 	if useWarm {
 		s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode = warm.nsDev, warm.nsIno
 	} else {
@@ -748,7 +749,7 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	s.DomainLeases = nil
 	s.Receipt.Generation = nextGen
 	s.Receipt.PolicyDigest = input.Policy.Digest
-	s.Receipt.PlanDigest = plan.Digest
+	s.recordNetworkPlan(plan)
 	return h.issueNetworkReceipt(&s, out, namespaceProjection{})
 }
 

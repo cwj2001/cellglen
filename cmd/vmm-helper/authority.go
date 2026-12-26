@@ -442,6 +442,7 @@ type state struct {
 	PublishedTCPRanges      []egress.PortRange             `json:"publishedTCPRanges,omitempty"`
 	Audit                   firecracker.RunIdentity        `json:"audit"`
 	EgressAudit             *firecracker.EgressAuditConfig `json:"egressAudit,omitempty"`
+	MaxDomainSetElements    uint32                         `json:"maxDomainSetElements,omitempty"`
 	SpawnConfiguration      firecracker.SpawnConfiguration `json:"spawnConfiguration"`
 	SnapshotID              string                         `json:"snapshotID,omitempty"`
 	UFFD                    bool                           `json:"uffd,omitempty"`
