@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -242,7 +243,7 @@ func TestControllerOutboxRetainsFailedHTTPDelivery(t *testing.T) {
 	}))
 	t.Cleanup(endpoint.Close)
 	f := newControllerHTTPFixtureConfigured(t, nil, 1, 1, func(c *Config) {
-		c.EventSink = &EventSinkConfig{HTTPEndpoint: endpoint.URL, OutboxDir: t.TempDir()}
+		c.EventSink = &EventSinkConfig{HTTPEndpoint: endpoint.URL, OutboxDir: filepath.Join(t.TempDir(), "outbox")}
 	})
 	id := f.create(http.StatusCreated)["sandboxID"].(string)
 	select {

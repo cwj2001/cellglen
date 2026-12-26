@@ -6,24 +6,25 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	randv2 "math/rand/v2"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
+	"golang.org/x/sys/unix"
 )
 
 const (
 	MaxOutboxEvents = 100_000
 	MaxOutboxBytes  = 64 << 20
 	outboxBatchSize = 128
+	outboxFile      = "event-outbox.sqlite"
 )
 
 // Payloads are immutable. Reconcile usage on open, then maintain both limits
@@ -68,36 +69,68 @@ type DurableOutboxBackend struct {
 	evicted atomic.Uint64
 }
 
+// SQLite manages its own WAL, shared memory and rollback journal. Inspect all
+// existing entries without following links before giving SQLite the directory.
+func prepareOutboxFiles(dirfd int) error {
+	uid := uint32(os.Geteuid())
+	var st unix.Stat_t
+	ownedRegular := func() bool {
+		return st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink == 1 && st.Uid == uid
+	}
+	for _, name := range []string{outboxFile + "-wal", outboxFile + "-shm", outboxFile + "-journal"} {
+		err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if errors.Is(err, unix.ENOENT) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !ownedRegular() || st.Mode&0o077 != 0 {
+			return fmt.Errorf("%s must be an owned private single-link regular file", name)
+		}
+	}
+	fd, err := unix.Openat(dirfd, outboxFile, unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if !ownedRegular() {
+		return errors.New("event outbox must be an owned single-link regular file")
+	}
+	if st.Mode&0o7777 != 0o600 {
+		return unix.Fchmod(fd, 0o600)
+	}
+	return nil
+}
+
 // NewDurableOutboxBackend resumes delivery of unacknowledged events and takes
 // ownership of inner on success. Timestamps in SQLite are Unix milliseconds.
-func NewDurableOutboxBackend(dir string, inner Backend) (*DurableOutboxBackend, error) {
+func NewDurableOutboxBackend(dir string, inner Backend) (_ *DurableOutboxBackend, err error) {
 	if dir == "" || inner == nil {
 		return nil, errors.New("event outbox requires a directory and a backend")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	path, err := filepath.Abs(filepath.Join(dir, "event-outbox.sqlite"))
+	path, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	// Create privately before SQLite can create the database or its sidecars.
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	root, err := openTelemetryDir(path, true)
 	if err != nil {
 		return nil, err
 	}
-	info, err := f.Stat()
-	if err == nil && (!info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1) {
-		err = errors.New("event outbox must be a single-link regular file")
-	}
-	if err == nil && info.Mode().Perm() != 0o600 {
-		err = f.Chmod(0o600)
-	}
-	if err := errors.Join(err, f.Close()); err != nil {
+	defer func() {
+		if err != nil {
+			root.Close()
+		}
+	}()
+	if err := prepareOutboxFiles(int(root.Fd())); err != nil {
 		return nil, err
 	}
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000&_txlock=immediate"}
-	db, err := sql.Open("sqlite3", dsn.String())
+	// Keep the directory pinned for the pool's lifetime, including reopens.
+	dsn := fmt.Sprintf("file:/proc/self/fd/%d/%s?mode=rw&_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000&_txlock=immediate", root.Fd(), outboxFile)
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +147,7 @@ func NewDurableOutboxBackend(dir string, inner Backend) (*DurableOutboxBackend, 
 	b.close = sync.OnceValue(func() error {
 		cancel()
 		<-b.done
-		return errors.Join(db.Close(), inner.Close())
+		return errors.Join(db.Close(), root.Close(), inner.Close())
 	})
 	b.notify <- struct{}{} // startup replay does not require a new event
 	go b.run(ctx)
@@ -228,10 +261,15 @@ func (b *DurableOutboxBackend) run(ctx context.Context) {
 			if err == nil && n > 0 {
 				// Never hold rows or a transaction across a downstream write.
 				retry = b.inner.Write(context.WithValue(ctx, outboxBatchKey{}, rand.Text()), events[:n]) != nil
-				if ctx.Err() != nil {
-					return
+				if !retry {
+					// Close cancels delivery, not an ACK already earned by a
+					// successful write. Bound the final local transaction.
+					ack, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					err = b.finish(ack, seqs[:n], false)
+					cancel()
+				} else if ctx.Err() == nil {
+					err = b.finish(ctx, seqs[:n], true)
 				}
-				err = b.finish(ctx, seqs[:n], retry)
 			}
 			clear(events[:n])
 			if err != nil && ctx.Err() == nil {

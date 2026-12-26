@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func waitForOutbox(t *testing.T, condition func() bool) {
@@ -31,6 +33,125 @@ func waitForOutbox(t *testing.T, condition func() bool) {
 		case <-timeout:
 			t.Fatal("timed out waiting for outbox delivery state")
 		}
+	}
+}
+
+func TestDurableOutboxRejectsUnsafePaths(t *testing.T) {
+	for _, kind := range []string{
+		"directory symlink", "ancestor symlink", "permissive directory", "writable ancestor",
+		"database symlink", "database hard link", "database FIFO",
+		"wal symlink", "shm symlink", "journal symlink", "wal FIFO", "shm hard link",
+	} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "outbox")
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(root, "target")
+			if err := os.WriteFile(target, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "event-outbox.sqlite")
+			var err error
+			switch kind {
+			case "directory symlink":
+				link := filepath.Join(root, "alias")
+				err = os.Symlink(dir, link)
+				dir = link
+			case "ancestor symlink":
+				link := filepath.Join(root, "alias")
+				err = os.Symlink(root, link)
+				dir = filepath.Join(link, "missing", "outbox")
+			case "permissive directory":
+				err = os.Chmod(dir, 0o750)
+			case "writable ancestor":
+				err = os.Chmod(root, 0o770)
+			case "database symlink":
+				err = os.Symlink(target, path)
+			case "database hard link":
+				err = os.Link(target, path)
+			case "database FIFO":
+				err = unix.Mkfifo(path, 0o600)
+			case "wal symlink", "shm symlink", "journal symlink":
+				err = os.Symlink(target, path+"-"+strings.TrimSuffix(kind, " symlink"))
+			case "wal FIFO":
+				err = unix.Mkfifo(path+"-wal", 0o600)
+			case "shm hard link":
+				err = os.Link(target, path+"-shm")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b, err := NewDurableOutboxBackend(dir, eventSinkTestBackend{}); err == nil {
+				b.Close()
+				t.Fatal("opened an unsafe outbox")
+			}
+			if info, err := os.Stat(target); err != nil || info.Size() != 0 || info.Mode().Perm() != 0o600 {
+				t.Fatalf("modified unrelated file: %v, %v", info, err)
+			}
+			if _, err := os.Stat(filepath.Join(root, "missing")); !os.IsNotExist(err) {
+				t.Fatalf("created a directory through a symlink: %v", err)
+			}
+		})
+	}
+}
+
+func TestDurableOutboxCloseSettlesAcknowledgedBatch(t *testing.T) {
+	for _, acknowledged := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ack=%t", acknowledged), func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "nested", "outbox")
+			started := make(chan struct{})
+			b, err := NewDurableOutboxBackend(dir, eventSinkTestBackend{write: func(ctx context.Context, _ []RuntimeEvent) error {
+				close(started)
+				<-ctx.Done() // Close races with the downstream's final result.
+				if acknowledged {
+					return nil
+				}
+				return ctx.Err()
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer b.Close()
+			if err := b.Write(t.Context(), []RuntimeEvent{{EventID: "in-flight"}}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("delivery did not start")
+			}
+			if err := b.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			var delivered []string
+			reopened, err := NewDurableOutboxBackend(dir, eventSinkTestBackend{write: func(_ context.Context, events []RuntimeEvent) error {
+				for _, ev := range events {
+					delivered = append(delivered, ev.EventID)
+				}
+				return nil
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			if err := reopened.Write(t.Context(), []RuntimeEvent{{EventID: "next"}}); err != nil {
+				t.Fatal(err)
+			}
+			waitForOutbox(t, func() bool { return reopened.depth.Load() == 0 })
+			if err := reopened.Close(); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"next"}
+			if !acknowledged {
+				want = []string{"in-flight", "next"}
+			}
+			if !slices.Equal(delivered, want) {
+				t.Fatalf("delivered after restart: %v, want %v", delivered, want)
+			}
+		})
 	}
 }
 
@@ -141,7 +262,7 @@ func TestDurableOutboxProcessRestart(t *testing.T) {
 
 func TestDurableOutboxBackoffAndDeferredRows(t *testing.T) {
 	var failed atomic.Bool
-	b, err := NewDurableOutboxBackend(t.TempDir(), eventSinkTestBackend{write: func(_ context.Context, events []RuntimeEvent) error {
+	b, err := NewDurableOutboxBackend(filepath.Join(t.TempDir(), "outbox"), eventSinkTestBackend{write: func(_ context.Context, events []RuntimeEvent) error {
 		if !failed.Swap(true) {
 			return errors.New("offline")
 		}
@@ -209,7 +330,7 @@ func TestDurableOutboxEvictsOldest(t *testing.T) {
 		{"bytes", MaxOutboxBytes / block, block, []RuntimeEvent{{EventID: "a", SandboxID: strings.Repeat("界", 24000)}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b, err := NewDurableOutboxBackend(t.TempDir(), eventSinkTestBackend{write: func(ctx context.Context, _ []RuntimeEvent) error {
+			b, err := NewDurableOutboxBackend(filepath.Join(t.TempDir(), "outbox"), eventSinkTestBackend{write: func(ctx context.Context, _ []RuntimeEvent) error {
 				<-ctx.Done()
 				return ctx.Err()
 			}})
@@ -247,7 +368,7 @@ func TestDurableOutboxEvictsOldest(t *testing.T) {
 func TestDurableOutboxAtomicAppendDuringDelivery(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	var delivered []string
-	b, err := NewDurableOutboxBackend(t.TempDir(), eventSinkTestBackend{write: func(ctx context.Context, events []RuntimeEvent) error {
+	b, err := NewDurableOutboxBackend(filepath.Join(t.TempDir(), "outbox"), eventSinkTestBackend{write: func(ctx context.Context, events []RuntimeEvent) error {
 		if len(delivered) == 0 {
 			close(started)
 			select {
