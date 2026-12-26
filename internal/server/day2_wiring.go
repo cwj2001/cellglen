@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"math"
 	"time"
 
@@ -27,8 +28,17 @@ func (s *Server) newDay2Ops() (*Day2OpsHandler, error) {
 	if err != nil {
 		return nil, err
 	}
+	var events observability.ClusterEventStore
+	if db := s.policy.db.PostgresDB(); db != nil {
+		events, err = NewPostgresClusterEventStore(context.Background(), db, s.cfg.PostgresSchema)
+		if err != nil {
+			return nil, fmt.Errorf("initialize cluster events: %w", err)
+		}
+	} else {
+		events = &observability.ClusterEventLog{}
+	}
 	return NewDay2OpsHandler(Day2OpsConfig{
-		Events: &observability.ClusterEventLog{}, Evictor: evictor,
+		Events: events, Evictor: evictor,
 		LookupNode: s.lookupDrain, BeginDrain: s.beginDrain, ListSandboxes: s.drainSandboxes,
 		ReadyNode: func(ctx context.Context, id string, expected uint64) (uint64, error) {
 			return s.readyNode(ctx, store.NodePolicyActionRequest{NodeID: id, State: core.NodeReady, ExpectedRevision: expected})
