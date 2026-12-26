@@ -112,7 +112,7 @@ func TestRegistryCredentialsArePrivateAndErrorsRedacted(t *testing.T) {
 			opts.CredentialsFile = p
 			c, err := NewClient(opts)
 			if err == nil {
-				defer c.http.CloseIdleConnections()
+				defer c.CloseIdleConnections()
 				switch tc {
 				case "public", "symlink", "malformed", "bad-ca":
 					t.Fatal("invalid client file accepted")
@@ -162,6 +162,7 @@ func TestRegistryRedirectAndIssuerDoNotInheritCredentials(t *testing.T) {
 		f.serve(w, r)
 	})
 	opts.CredentialsFile = registryCredentials(t, host)
+	opts.CAHosts = []string{host, other}
 	_, err := testClient(t, opts).Pull(t.Context(), host+"/team/app", t.TempDir())
 	if err != nil || tokenHits.Load() != 1 || blobHits.Load() != 1 {
 		t.Fatalf("cross-origin pull: %v, token=%d, blob=%d", err, tokenHits.Load(), blobHits.Load())

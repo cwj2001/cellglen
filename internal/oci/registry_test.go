@@ -39,7 +39,7 @@ func tlsRegistry(t *testing.T, handler http.HandlerFunc) (host string, opts Opti
 	srv := httptest.NewTLSServer(handler)
 	t.Cleanup(srv.Close)
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
-	return strings.TrimPrefix(srv.URL, "https://"), Options{CAFile: testFile(t, ca, 0600)}
+	return strings.TrimPrefix(srv.URL, "https://"), Options{CAFile: testFile(t, ca, 0600), AllowPrivateNetworks: true}
 }
 
 func testClient(t *testing.T, opts Options) *Client {
@@ -48,7 +48,7 @@ func testClient(t *testing.T, opts Options) *Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(c.http.CloseIdleConnections)
+	t.Cleanup(c.CloseIdleConnections)
 	return c
 }
 
@@ -139,7 +139,7 @@ func TestPullBearerIndexAndPinnedManifest(t *testing.T) {
 	for _, docker := range []bool{false, true} {
 		t.Run(fmt.Sprintf("docker=%t", docker), func(t *testing.T) {
 			f := registryImage(t, docker, "amd64")
-			var tokens, tags, layers atomic.Int32
+			var tokens, tags, manifests, configs, layers atomic.Int32
 			host, opts := tlsRegistry(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/token" {
 					tokens.Add(1)
@@ -158,6 +158,12 @@ func TestPullBearerIndexAndPinnedManifest(t *testing.T) {
 				if strings.HasSuffix(r.URL.Path, "/latest") {
 					tags.Add(1)
 				}
+				if strings.HasSuffix(r.URL.Path, f.child.Digest) {
+					manifests.Add(1)
+				}
+				if strings.HasSuffix(r.URL.Path, f.config.Digest) {
+					configs.Add(1)
+				}
 				if strings.HasSuffix(r.URL.Path, f.layer.Digest) {
 					layers.Add(1)
 				}
@@ -169,13 +175,13 @@ func TestPullBearerIndexAndPinnedManifest(t *testing.T) {
 				t.Fatalf("resolve: %+v, %v", resolved, err)
 			}
 			rootfs := t.TempDir()
-			pulled, err := c.Pull(t.Context(), resolved.Reference.String(), rootfs)
-			if err != nil || !reflect.DeepEqual(resolved, pulled) {
+			pulled, err := c.PullResolved(t.Context(), resolved, rootfs)
+			if err != nil || resolved.Reference != pulled.Reference || !reflect.DeepEqual(resolved.Runtime, pulled.Runtime) {
 				t.Fatalf("pull: %+v, %v", pulled, err)
 			}
 			data, err := os.ReadFile(filepath.Join(rootfs, "app/widget"))
-			if err != nil || string(data) != "verified" || tokens.Load() != 2 || tags.Load() != 1 || layers.Load() != 1 {
-				t.Fatalf("unexpected layer or requests: %s, %v, %d tokens, %d tags, %d layers", data, err, tokens.Load(), tags.Load(), layers.Load())
+			if err != nil || string(data) != "verified" || tokens.Load() != 1 || tags.Load() != 1 || manifests.Load() != 1 || configs.Load() != 1 || layers.Load() != 1 {
+				t.Fatalf("unexpected layer or requests: %s, %v, tokens=%d tags=%d manifests=%d configs=%d layers=%d", data, err, tokens.Load(), tags.Load(), manifests.Load(), configs.Load(), layers.Load())
 			}
 			r, err := os.OpenRoot(rootfs)
 			if err != nil {
