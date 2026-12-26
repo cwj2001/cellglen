@@ -288,6 +288,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/sandboxes/{id}/suspend", s.api(s.measure(observability.OpHibernate, s.suspend)))
 	mux.HandleFunc("POST /v1/sandboxes/{id}/resume", s.api(s.measure(observability.OpRestore, s.resume)))
 	s.registerCheckpointRoutes(mux)
+	s.registerCheckpointCleanupRoutes(mux)
 	s.registerRewindRoutes(mux)
 	s.registerVolumeRoutes(mux)
 	s.registerDiagnosticRoutes(mux)

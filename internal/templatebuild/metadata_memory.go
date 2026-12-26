@@ -26,12 +26,37 @@ func (m *memoryMetadata) ReserveTemplate(_ context.Context, rec BuildRecord) err
 	return nil
 }
 
+func (m *memoryMetadata) HeartbeatTemplate(ctx context.Context, templateID, buildID, status string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	rec := m.names[templateID]
+	if rec == nil || rec.Spec.TemplateID != templateID || rec.BuildID != buildID || rec.Status != status ||
+		(status == StatusDeleting && !m.deletingActive[templateID]) {
+		return ErrConflict
+	}
+	if now.After(rec.UpdatedAt) {
+		rec.UpdatedAt = now
+	}
+	return nil
+}
+
+func (*memoryMetadata) FailStaleTemplateBuild(context.Context, string, string, time.Time, time.Time) (bool, error) {
+	// All builds in this private namespace have the same owner.
+	return false, nil
+}
+
 func (m *memoryMetadata) UpdateTemplateBuild(_ context.Context, rec BuildRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	current := m.names[rec.Spec.TemplateID]
 	if current == nil || current.BuildID != rec.BuildID || current.Status != StatusBuilding {
 		return ErrConflict
+	}
+	if current.UpdatedAt.After(rec.UpdatedAt) {
+		rec.UpdatedAt = current.UpdatedAt
 	}
 	*current = rec
 	return nil

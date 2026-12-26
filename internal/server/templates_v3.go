@@ -349,6 +349,27 @@ func (s *sandboxGateway) listManagedTemplates(ctx context.Context) ([]templatebu
 	if err != nil {
 		return nil, err
 	}
+	// Reconcile using the replica's metadata store and lease clock, even
+	// when this replica does not run a builder. The periodic refresh takes
+	// this same path without waiting for a placement or build status request.
+	if refresher, ok := s.templateMetadata.(interface {
+		RefreshStaleTemplateBuilds(context.Context, []templatebuild.BuildRecord) (bool, error)
+	}); ok {
+		reread, err := refresher.RefreshStaleTemplateBuilds(ctx, records)
+		if err != nil {
+			return nil, err
+		}
+		if reread {
+			// A successful local CAS may itself have notified this cache.
+			s.managedNamesMu.RLock()
+			start = s.managedNamesSeq
+			s.managedNamesMu.RUnlock()
+			records, err = s.templateMetadata.ListManagedTemplates(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	s.managedNamesMu.Lock()
 	defer s.managedNamesMu.Unlock()
 	// A late snapshot must not resurrect a deletion or mask a newer publish.

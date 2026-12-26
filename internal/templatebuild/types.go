@@ -30,6 +30,11 @@ const (
 	StatusDeleting = "deleting"
 )
 
+const (
+	DefaultTemplateLeaseHeartbeat = 30 * time.Second
+	DefaultTemplateLeaseStaleTTL  = 2 * time.Minute
+)
+
 // MetadataReader exposes the shared namespace, including unpublished reservations.
 type MetadataReader interface {
 	LookupTemplate(ctx context.Context, name string) (BuildRecord, error)
@@ -41,6 +46,8 @@ type MetadataReader interface {
 type MetadataStore interface {
 	MetadataReader
 	ReserveTemplate(context.Context, BuildRecord) error
+	HeartbeatTemplate(ctx context.Context, templateID, buildID, status string, now time.Time) error
+	FailStaleTemplateBuild(ctx context.Context, templateID, buildID string, staleBefore, now time.Time) (bool, error)
 	UpdateTemplateBuild(context.Context, BuildRecord) error
 	BeginTemplateDelete(ctx context.Context, templateID string) (BuildRecord, error)
 	AbortTemplateDelete(context.Context, BuildRecord) error
@@ -87,6 +94,8 @@ type Config struct {
 	MaxDiskSizeMB       int                     `json:"maxDiskSizeMB,omitempty"`
 	AutoSyncNodes       *bool                   `json:"autoSyncNodes,omitempty"`
 	Builder             Builder                 `json:"-"` // Explicit Go injection, never a wire option.
+	HeartbeatInterval   time.Duration           `json:"-"`
+	Clock               func() time.Time        `json:"-"`
 }
 
 type BuildSpec struct {

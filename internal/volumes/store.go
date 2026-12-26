@@ -25,6 +25,10 @@ type Store interface {
 	ReattachOnResume(ctx context.Context, spec ReattachSpec, now time.Time) (Volume, Attachment, error)
 	DetachVolume(ctx context.Context, volumeID, sandboxID string, fenceToken uint64, now time.Time) (Volume, error)
 	ForceEvictExpired(ctx context.Context, now time.Time) ([]EvictedAttachment, error)
+	// Force release includes suspended-bound leases and advances each affected
+	// volume's fence exactly once. The caller must verify node authority first.
+	ForceReleaseVolumeAttachments(ctx context.Context, volumeID, nodeID, sandboxID string, now time.Time) ([]EvictedAttachment, error)
+	ForceReleaseNodeAttachments(ctx context.Context, nodeID string, now time.Time) ([]EvictedAttachment, error)
 	GetAttachment(ctx context.Context, volumeID, sandboxID string) (Attachment, error)
 	ListAttachments(ctx context.Context, volumeID string) ([]Attachment, error)
 	ListNodeAttachments(ctx context.Context, nodeID string) ([]Attachment, error)

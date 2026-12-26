@@ -203,6 +203,14 @@ func (m *Manager) ForceEvictExpiredAt(ctx context.Context, now time.Time) ([]Evi
 	return m.store.ForceEvictExpired(ctx, now.UTC())
 }
 
+func (m *Manager) ForceReleaseVolumeAttachments(ctx context.Context, volumeID, nodeID, sandboxID string) ([]EvictedAttachment, error) {
+	return m.store.ForceReleaseVolumeAttachments(ctx, volumeID, nodeID, sandboxID, m.now())
+}
+
+func (m *Manager) ForceReleaseNodeAttachments(ctx context.Context, nodeID string) ([]EvictedAttachment, error) {
+	return m.store.ForceReleaseNodeAttachments(ctx, nodeID, m.now())
+}
+
 func (m *Manager) activeLease(token uint64, read func() ([]Attachment, error)) (Attachment, error) {
 	if token == 0 {
 		return Attachment{}, ErrStaleFenceToken

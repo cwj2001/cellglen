@@ -20,9 +20,11 @@ Manage writable ext4 volumes on a controller with volumes.enabled set to true.
   list [--limit 1..500] [--cursor CURSOR] [--state STATE] [--label KEY=VALUE]...
   get ID
   delete ID [--expected-revision N]
+  force-detach ID [--node NODE_ID] [--sandbox SANDBOX_ID]
 
 The default mount path is /workspace. List returns up to 50 volumes by default.
 Use --expected-revision to delete only the revision returned by get or list.
+Force-detach requires the owning node to be fenced or removed from the cluster.
 
 Examples:
   cellglen volumes create cache --size-mib 128 --mount-path /mnt/cache --label team=dev
@@ -31,7 +33,7 @@ Examples:
 
 func volumeRequest(args []string) (method, path string, body []byte, err error) {
 	if len(args) == 0 {
-		return "", "", nil, hintErr("usage: cellglen volumes create|list|get|delete")
+		return "", "", nil, hintErr("usage: cellglen volumes create|list|get|delete|force-detach")
 	}
 	const base = "/v2/volumes"
 	fs := flags("volumes " + args[0])
@@ -84,6 +86,31 @@ func volumeRequest(args []string) (method, path string, body []byte, err error) 
 			q.Add("label", label)
 		}
 		return http.MethodGet, base + "?" + q.Encode(), nil, nil
+	case "force-detach":
+		usage := hintErr("usage: cellglen volumes force-detach ID [--node NODE_ID] [--sandbox SANDBOX_ID]")
+		if len(args) < 2 || volumes.ValidateVolumeID(args[1]) != nil {
+			return "", "", nil, usage
+		}
+		var req struct {
+			NodeID    string `json:"nodeID,omitempty"`
+			SandboxID string `json:"sandboxID,omitempty"`
+		}
+		fs.Func("node", "", func(value string) error {
+			req.NodeID = value
+			return volumes.ValidateNodeID(value)
+		})
+		fs.Func("sandbox", "", func(value string) error {
+			req.SandboxID = value
+			return volumes.ValidateSandboxID(value)
+		})
+		if err := fs.Parse(args[2:]); err != nil {
+			return "", "", nil, flagParseHint(err)
+		}
+		if fs.NArg() != 0 {
+			return "", "", nil, usage
+		}
+		body, err := json.Marshal(req)
+		return http.MethodPost, "/v1/volumes/" + url.PathEscape(args[1]) + "/force-detach", body, err
 	case "get", "delete":
 		if len(args) < 2 || volumes.ValidateVolumeID(args[1]) != nil {
 			return "", "", nil, hintErr("usage: cellglen volumes " + args[0] + " ID")

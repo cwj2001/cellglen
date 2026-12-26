@@ -5,11 +5,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
+	"sync"
+	"time"
+
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mattn/go-sqlite3"
-	"os"
-	"sync"
 )
 
 var (
@@ -25,6 +27,9 @@ type Store struct {
 	// OnTemplateChange observes committed local transitions. Set before use.
 	// An empty status means the reservation was removed.
 	OnTemplateChange func(templatebuild.BuildRecord)
+	// Set before use to override the template lease clock and stale threshold.
+	Now              func() time.Time
+	StaleTemplateTTL time.Duration
 
 	db         *sql.DB
 	owner      *os.File

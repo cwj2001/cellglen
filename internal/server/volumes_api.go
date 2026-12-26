@@ -149,6 +149,8 @@ func (s *Server) registerVolumeRoutes(mux *http.ServeMux) {
 		mux.HandleFunc("GET /v2/volumes/{id}", s.api(s.volumes.get))
 		mux.HandleFunc("DELETE /v2/volumes/{id}", s.writeAPI(s.volumes.delete))
 	}
+	mux.HandleFunc("POST /v1/volumes/{id}/force-detach", s.writeAPI(s.forceDetachVolume))
+	mux.HandleFunc("POST /v2/volumes/{id}/force-detach", s.writeAPI(s.forceDetachVolume))
 	live := func(next http.HandlerFunc) http.HandlerFunc {
 		if s.volumes != nil {
 			return next

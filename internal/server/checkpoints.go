@@ -20,6 +20,7 @@ import (
 )
 
 var checkpointCursor = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+var checkpointUnpinSandboxID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
 func (s *sandboxGateway) registerCheckpointRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/snapshots/{id}/publish", s.api(s.publishCheckpoint))
@@ -28,6 +29,65 @@ func (s *sandboxGateway) registerCheckpointRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /v1/checkpoints/{id}", s.api(s.deleteCheckpoint))
 	mux.HandleFunc("POST /v1/checkpoints/{id}/plan", s.api(s.planCheckpoint))
 	mux.HandleFunc("POST /v1/checkpoints/{id}/restore", s.sandboxWriteAPI(observability.OpRestore, s.restoreCheckpoint))
+}
+
+func (s *Server) registerCheckpointCleanupRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /v1/checkpoints/{id}/unpin", s.writeAPI(s.unpinCheckpoint))
+}
+
+func (s *Server) unpinCheckpoint(w http.ResponseWriter, r *http.Request) {
+	if s.checkpoints == nil {
+		reject(w, http.StatusNotImplemented, "shared checkpoints are not configured")
+		return
+	}
+	var req struct {
+		SandboxID string `json:"sandboxID"`
+		NodeID    string `json:"nodeID"`
+		Force     bool   `json:"force"`
+	}
+	if r.URL.ForceQuery || r.URL.RawQuery != "" ||
+		decodeNodeCleanupRequest(w, r, &req, false, "sandboxID", "nodeID", "force") != nil ||
+		!checkpointUnpinSandboxID.MatchString(req.SandboxID) {
+		reject(w, http.StatusBadRequest, "invalid checkpoint unpin request")
+		return
+	}
+	ctx, id := r.Context(), r.PathValue("id")
+	pins, err := s.checkpoints.ListPins(ctx, id)
+	if err != nil {
+		checkpointStoreError(w, err)
+		return
+	}
+	for _, pin := range pins {
+		if pin.SandboxID != req.SandboxID {
+			continue
+		}
+		if req.NodeID != "" && pin.NodeID != req.NodeID {
+			rejectNodeCleanupConflict(w, "pin_owner_mismatch", "checkpoint pin belongs to a different node")
+			return
+		}
+		if !req.Force {
+			switch err := s.verifyNodeFencedOrAbsent(ctx, pin.NodeID); {
+			case errors.Is(err, errOwningNodeNotFenced):
+				rejectNodeCleanupConflict(w, "pin_owner_not_fenced", "checkpoint pin owner must be fenced or removed from the cluster, or force must be true")
+				return
+			case err != nil:
+				reject(w, http.StatusServiceUnavailable, "node registry unavailable")
+				return
+			}
+		}
+		if err := s.checkpoints.DeletePin(ctx, id, req.SandboxID); err != nil {
+			checkpointStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			CheckpointID string `json:"checkpointID"`
+			SandboxID    string `json:"sandboxID"`
+			NodeID       string `json:"nodeID"`
+			Unpinned     bool   `json:"unpinned"`
+		}{id, req.SandboxID, pin.NodeID, true})
+		return
+	}
+	reject(w, http.StatusNotFound, "checkpoint pin not found")
 }
 
 func checkpointQuery(raw string) (url.Values, bool) {

@@ -127,6 +127,7 @@ Use the management API key. Enable volumes and build the template with enough `-
 | `POST /v2/sandboxes/{id}/volumes/attach` | `{"volumeID":"work","mountPath":"/mnt/work","readOnly":false}` → `201` with the attachment and slot. The default mount path is `/workspace`. |
 | `GET /v2/sandboxes/{id}/volumes` | `200` with `{"volumes":[...]}` in slot order. |
 | `POST /v2/sandboxes/{id}/volumes/detach` | `{"volumeID":"work"}` → `200` with `{"detached":true}`. Detaching does not delete the volume. |
+| `POST /v1/volumes/{id}/force-detach` (also `/v2/volumes/{id}/force-detach`) | Admin recovery: `{"nodeID":"node-a","sandboxID":"..."}`. Omit `sandboxID` to evict all bindings for this owner, or `nodeID` when unambiguous. Returns `200` with `evictedCount` and `newFenceToken`. A registered, unfenced owner returns `409` even if its heartbeat expired. |
 
 Close open files before detaching. Busy mounts and conflicting leases return `409`. A disabled or unsupported live-volume service returns `501`.
 
@@ -370,6 +371,7 @@ The CellGlen-specific API uses separate paths and response fields:
 | `GET /v1/checkpoints` | Optional query `limit` (`1..200`, default `50`), `cursor` (checkpoint ID) | `200` `{items: [...], nextCursor?}` (`id`, `version`, `manifestSHA256`, `archiveBytes`, optional `baseArchiveBytes`, `totalBytes`, `createdAt`, optional `parentCheckpointID`, `pinnedCount`, `pinned`) |
 | `GET /v1/checkpoints/{id}` | Required query `manifestSHA256`; optional `nodeID`, `manifestVersion` (`1` or `2`, default `1`) | `200` `{id, version?, parentCheckpointID?, baseArchiveBytes?, baseArchiveSHA256?, templateID, guestPorts?, runtime, archiveBytes, archiveSHA256}` |
 | `DELETE /v1/checkpoints/{id}` | Empty body | `200` `{id, manifestSHA256, deletedAt, state: "tombstoned"}`; `409` if pinned by an active remote-hibernated sandbox; `404` if not published |
+| `POST /v1/checkpoints/{id}/unpin` | `{"sandboxID":"...","nodeID":"node-a"}`; optional `nodeID` must match the pin | `200` removes that pin only. `404` if missing, `409` unless the owner is fenced or absent. `force: true` bypasses the owner-state check, not the identity check. |
 | `POST /v1/checkpoints/{id}/plan` | Required `manifestSHA256`; optional `manifestVersion` (`1` or `2`, default `1`), `nodeID`, `templateID`, `templateManifestSHA256` | `200` `{nodeID, templateID, fidelity, reasons, downgradeReason}` |
 | `POST /v1/checkpoints/{id}/restore` | Same receipt and target fields, optional `timeout`, `credentialRoutes`, `operationID` (`<=180` B), `minFidelity`, `allowDowngrade`, or saved `202` descriptor | `201` new sandbox with `fidelity` and `downgradeReason`, or `202` unknown descriptor |
 

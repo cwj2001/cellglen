@@ -50,8 +50,22 @@ const managedTemplateColumns = `template_id,alias,build_id,status,spec_json,mani
 func (s *Store) recoverInterruptedTemplates(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE managed_templates SET status='error',
  error_message=CASE status WHEN 'building' THEN 'build interrupted by controller restart' ELSE 'template deletion interrupted by controller restart' END,
- updated_at=$1,finished_at=$1 WHERE owner_controller=$2 AND status IN ('building','deleting')`, time.Now().UnixNano(), s.controller)
+  updated_at=$1,finished_at=$1 WHERE owner_controller=$2 AND status IN ('building','deleting')`, s.templateNow().UnixNano(), s.controller)
 	return databaseError(err)
+}
+
+func (s *Store) templateNow() time.Time {
+	if s.Now != nil {
+		return s.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Store) templateStaleTTL() time.Duration {
+	if s.StaleTemplateTTL > 0 {
+		return s.StaleTemplateTTL
+	}
+	return templatebuild.DefaultTemplateLeaseStaleTTL
 }
 
 func (s *Store) templateChanged(rec templatebuild.BuildRecord, status string, err error) error {
@@ -63,6 +77,24 @@ func (s *Store) templateChanged(rec templatebuild.BuildRecord, status string, er
 }
 
 func (s *Store) ReserveTemplate(ctx context.Context, rec templatebuild.BuildRecord) error {
+	err := s.reserveTemplate(ctx, rec)
+	if !errors.Is(err, templatebuild.ErrConflict) {
+		return err
+	}
+	// Reconcile a conflict after the reservation transaction is rolled back.
+	// Both names stay reserved until the failed build is explicitly deleted.
+	for i, name := range [...]string{rec.Spec.TemplateID, rec.Spec.Alias} {
+		if i == 1 && name == rec.Spec.TemplateID {
+			break
+		}
+		if _, refreshErr := s.LookupTemplate(ctx, name); refreshErr != nil && !errors.Is(refreshErr, templatebuild.ErrNotFound) {
+			err = errors.Join(err, refreshErr)
+		}
+	}
+	return err
+}
+
+func (s *Store) reserveTemplate(ctx context.Context, rec templatebuild.BuildRecord) error {
 	spec, err := json.Marshal(rec.Spec)
 	if err != nil {
 		return err
@@ -99,6 +131,44 @@ func reservationError(err error) error {
 	return err
 }
 
+func (s *Store) HeartbeatTemplate(ctx context.Context, templateID, buildID, status string, now time.Time) error {
+	// Publication and heartbeat can sample the clock before either update
+	// commits. Never replace a newer heartbeat with the earlier sample.
+	return templateMutation(s.db.ExecContext(ctx, `UPDATE managed_templates
+ SET updated_at=CASE WHEN updated_at<$1 THEN $1 ELSE updated_at END
+ WHERE template_id=$2 AND build_id=$3 AND status=$4 AND owner_controller=$5`,
+		now.UnixNano(), templateID, buildID, status, s.controller))
+}
+
+func (s *Store) FailStaleTemplateBuild(ctx context.Context, templateID, buildID string, staleBefore, now time.Time) (bool, error) {
+	rec, owner, err := scanManagedTemplate(s.db.QueryRowContext(ctx, `SELECT `+managedTemplateColumns+` FROM managed_templates
+ WHERE template_id=$1 AND build_id=$2 AND status='building'`, templateID, buildID))
+	if errors.Is(err, templatebuild.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if owner == s.controller || rec.UpdatedAt.After(staleBefore) {
+		return false, nil
+	}
+	return s.failStaleTemplateBuild(ctx, rec, owner, now.UTC())
+}
+
+const abandonedTemplateBuild = "template build abandoned by unresponsive controller"
+
+func (s *Store) failStaleTemplateBuild(ctx context.Context, rec templatebuild.BuildRecord, owner string, now time.Time) (bool, error) {
+	err := templateMutation(s.db.ExecContext(ctx, `UPDATE managed_templates
+ SET status='error',error_message=$1,updated_at=$2,finished_at=$2
+ WHERE template_id=$3 AND build_id=$4 AND status='building' AND owner_controller=$5 AND updated_at=$6`,
+		abandonedTemplateBuild, now.UnixNano(), rec.Spec.TemplateID, rec.BuildID, owner, rec.UpdatedAt.UnixNano()))
+	if errors.Is(err, templatebuild.ErrConflict) {
+		return false, nil
+	}
+	rec.UpdatedAt, rec.FinishedAt, rec.Error = now, now, abandonedTemplateBuild
+	return err == nil, s.templateChanged(rec, templatebuild.StatusError, err)
+}
+
 // UpdateTemplateBuild records publication before sync and the final result
 // afterwards. Neither update may resurrect a deleted or superseded build.
 func (s *Store) UpdateTemplateBuild(ctx context.Context, rec templatebuild.BuildRecord) error {
@@ -117,7 +187,8 @@ func (s *Store) UpdateTemplateBuild(ctx context.Context, rec templatebuild.Build
 	// Builder diagnostics can contain arbitrary bytes; PostgreSQL TEXT cannot.
 	message := strings.ToValidUTF8(strings.ReplaceAll(rec.Error, "\x00", ""), "�")
 	err = templateMutation(s.db.ExecContext(ctx, `UPDATE managed_templates SET status=$1,manifest_sha256=$2,bundle_sha256=$3,bundle_bytes=$4,
- synced_nodes_json=$5,sync_errors_json=$6,error_message=$7,updated_at=$8,finished_at=$9
+ synced_nodes_json=$5,sync_errors_json=$6,error_message=$7,
+ updated_at=CASE WHEN updated_at<$8 THEN $8 ELSE updated_at END,finished_at=$9
  WHERE template_id=$10 AND build_id=$11 AND status='building' AND owner_controller=$12`,
 		rec.Status, rec.ManifestSHA256, rec.BundleSHA256, rec.BundleBytes, string(nodes), string(failures), message,
 		rec.UpdatedAt.UnixNano(), finished, rec.Spec.TemplateID, rec.BuildID, s.controller))
@@ -163,9 +234,41 @@ func scanManagedTemplate(row scanner) (templatebuild.BuildRecord, string, error)
 }
 
 func (s *Store) LookupTemplate(ctx context.Context, name string) (templatebuild.BuildRecord, error) {
-	rec, _, err := scanManagedTemplate(s.db.QueryRowContext(ctx, `SELECT `+managedTemplateColumns+` FROM managed_templates
- WHERE template_id=(SELECT template_id FROM managed_template_names WHERE name=$1)`, name))
+	query := `SELECT ` + managedTemplateColumns + ` FROM managed_templates
+ WHERE template_id=(SELECT template_id FROM managed_template_names WHERE name=$1)`
+	rec, owner, err := scanManagedTemplate(s.db.QueryRowContext(ctx, query, name))
+	if err != nil || rec.Status != templatebuild.StatusBuilding || owner == s.controller {
+		return rec, err
+	}
+	now := s.templateNow()
+	if rec.UpdatedAt.After(now.Add(-s.templateStaleTTL())) {
+		return rec, nil
+	}
+	if _, err := s.failStaleTemplateBuild(ctx, rec, owner, now); err != nil {
+		return templatebuild.BuildRecord{}, err
+	}
+	// A heartbeat, publication, or replacement may have won the CAS.
+	rec, _, err = scanManagedTemplate(s.db.QueryRowContext(ctx, query, name))
 	return rec, err
+}
+
+// RefreshStaleTemplateBuilds processes an observed list, without holding its
+// query or relying on a local builder. A true result calls for a fresh list
+// even if another controller won the CAS.
+func (s *Store) RefreshStaleTemplateBuilds(ctx context.Context, records []templatebuild.BuildRecord) (bool, error) {
+	now := s.templateNow()
+	cutoff := now.Add(-s.templateStaleTTL())
+	var reread bool
+	for _, rec := range records {
+		if rec.Status != templatebuild.StatusBuilding || rec.UpdatedAt.After(cutoff) {
+			continue
+		}
+		reread = true
+		if _, err := s.FailStaleTemplateBuild(ctx, rec.Spec.TemplateID, rec.BuildID, cutoff, now); err != nil {
+			return false, err
+		}
+	}
+	return reread, nil
 }
 
 func (s *Store) ListManagedTemplates(ctx context.Context) ([]templatebuild.BuildRecord, error) {
@@ -196,27 +299,54 @@ func (s *Store) BeginTemplateDelete(ctx context.Context, id string) (templatebui
 	if err != nil {
 		return templatebuild.BuildRecord{}, err
 	}
+	now := s.templateNow()
+	fresh := rec.UpdatedAt.After(now.Add(-s.templateStaleTTL()))
 	switch rec.Status {
 	case templatebuild.StatusBuilding:
-		return templatebuild.BuildRecord{}, templatebuild.ErrBuildInProgress
+		if owner == s.controller || fresh {
+			return templatebuild.BuildRecord{}, templatebuild.ErrBuildInProgress
+		}
 	case templatebuild.StatusDeleting:
-		if owner != "" {
+		if owner != "" && (owner == s.controller || fresh) {
 			return templatebuild.BuildRecord{}, templatebuild.ErrConflict
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE managed_templates SET status='deleting',updated_at=$1,owner_controller=$2 WHERE template_id=$3`, time.Now().UnixNano(), s.controller, id); err != nil {
-		return templatebuild.BuildRecord{}, databaseError(err)
+	const takenOver = "stale template build taken over for deletion"
+	err = templateMutation(tx.ExecContext(ctx, `UPDATE managed_templates
+ SET status='deleting',updated_at=$1,owner_controller=$2,
+ error_message=CASE WHEN status='building' THEN $3 ELSE error_message END
+ WHERE template_id=$4 AND build_id=$5 AND status=$6 AND owner_controller=$7 AND updated_at=$8`,
+		now.UnixNano(), s.controller, takenOver, id, rec.BuildID, rec.Status, owner, rec.UpdatedAt.UnixNano()))
+	if err != nil {
+		return templatebuild.BuildRecord{}, err
 	}
-	return rec, s.templateChanged(rec, templatebuild.StatusDeleting, databaseError(tx.Commit()))
+	updated := rec
+	updated.UpdatedAt = now
+	if rec.Status == templatebuild.StatusBuilding {
+		updated.Error = takenOver
+	}
+	return rec, s.templateChanged(updated, templatebuild.StatusDeleting, databaseError(tx.Commit()))
 }
 
 func (s *Store) AbortTemplateDelete(ctx context.Context, rec templatebuild.BuildRecord) error {
+	const abandonedDuringDelete = "stale template build aborted during delete"
 	owner := s.controller
-	if rec.Status == templatebuild.StatusDeleting {
+	now := s.templateNow()
+	abandonedBuild := rec.Status == templatebuild.StatusBuilding
+	switch rec.Status {
+	case templatebuild.StatusBuilding:
+		rec.Status, rec.FinishedAt = templatebuild.StatusError, now
+		rec.Error = abandonedDuringDelete
+	case templatebuild.StatusDeleting:
 		owner = ""
 	}
-	err := templateMutation(s.db.ExecContext(ctx, `UPDATE managed_templates SET status=$1,updated_at=$2,owner_controller=$3
- WHERE template_id=$4 AND build_id=$5 AND status='deleting' AND owner_controller=$6`, rec.Status, time.Now().UnixNano(), owner, rec.Spec.TemplateID, rec.BuildID, s.controller))
+	rec.UpdatedAt = now
+	err := templateMutation(s.db.ExecContext(ctx, `UPDATE managed_templates
+ SET status=$1,updated_at=$2,owner_controller=$3,
+ finished_at=CASE WHEN $4 THEN $2 ELSE finished_at END,
+ error_message=CASE WHEN $4 THEN $5 ELSE error_message END
+ WHERE template_id=$6 AND build_id=$7 AND status='deleting' AND owner_controller=$8`,
+		rec.Status, now.UnixNano(), owner, abandonedBuild, abandonedDuringDelete, rec.Spec.TemplateID, rec.BuildID, s.controller))
 	return s.templateChanged(rec, rec.Status, err)
 }
 
