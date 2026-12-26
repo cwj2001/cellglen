@@ -62,7 +62,7 @@ func (e *export) pinGrant(subPath string, readOnly bool) (grant, error) {
 	}
 	fd, err := unix.Openat2(e.root, subPath, &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_BENEATH | noLinks | unix.RESOLVE_NO_XDEV,
+		Resolve: beneath | unix.RESOLVE_NO_SYMLINKS,
 	})
 	if err != nil {
 		return grant{}, err
@@ -125,8 +125,8 @@ func (e *export) checkOverlap(other *export, retiring bool) error {
 	return nil
 }
 
-// Every guest path starts at the pinned root, even for descendants found
-// while scanning. Disallow nested mounts as well as symlinks and magic links.
+// Strict pin for scans, individual link-walk steps and reopens. Never let
+// a concurrently substituted symlink redirect an already checked path.
 func (g *grant) openAt(p string, flags int, mode uint32) (int, error) {
 	if !validPath(p) {
 		return -1, unix.EINVAL
@@ -140,12 +140,12 @@ func (g *grant) openAt(p string, flags int, mode uint32) (int, error) {
 	}
 	return unix.Openat2(g.root, p, &unix.OpenHow{
 		Flags: uint64(flags | unix.O_CLOEXEC), Mode: uint64(mode & 0777),
-		Resolve: unix.RESOLVE_BENEATH | noLinks | unix.RESOLVE_NO_XDEV,
+		Resolve: beneath | unix.RESOLVE_NO_SYMLINKS,
 	})
 }
 
-// mkdirat/unlinkat/renameat2 have no resolve flags. Pin their parent with
-// openat2 and give the *at syscall only a single, non-special leaf component.
+// Return the pinned parent and the resolved grant-relative child path. Pass
+// only its final, non-special component to *at calls without resolve flags.
 func (g *grant) parent(p string) (int, string, error) {
 	if g.prefixLen+len(p) >= MaxPathSize {
 		return -1, "", unix.ENAMETOOLONG
@@ -153,8 +153,20 @@ func (g *grant) parent(p string) (int, string, error) {
 	if !validPath(p) || p == "." {
 		return -1, "", unix.EINVAL
 	}
-	fd, err := g.openAt(path.Dir(p), unix.O_PATH|unix.O_DIRECTORY, 0)
-	return fd, path.Base(p), err
+	dir := path.Dir(p)
+	fd, err := g.openAt(dir, unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err == unix.ELOOP {
+		e, resolveErr := g.lookup(dir, true, 0)
+		if resolveErr != nil {
+			return -1, "", resolveErr
+		}
+		p = path.Join(e.path, path.Base(p))
+		if g.prefixLen+len(p) >= MaxPathSize {
+			return -1, "", unix.ENAMETOOLONG
+		}
+		fd, err = g.openAt(e.path, unix.O_PATH|unix.O_DIRECTORY, 0)
+	}
+	return fd, p, err
 }
 
 // Scan existing names at their prospective depth and path length. A rename
@@ -217,10 +229,14 @@ func dirDepth(p string) int {
 	return strings.Count(p, "/") + 1
 }
 
-func (g *grant) checkMove(from, to string, mode uint32) error {
-	if mode&unix.S_IFMT != unix.S_IFDIR {
+func (g *grant) checkMove(src entry, to string) error {
+	if src.target != "" {
+		return g.checkTarget(to, src.target)
+	}
+	if src.st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return nil
 	}
+	from := src.path
 	depth, growth := dirDepth(to), len(to)-len(from)
 	if depth <= dirDepth(from) && growth <= 0 {
 		return nil
@@ -241,8 +257,8 @@ func statFD(fd int) (unix.Stat_t, error) {
 		return st, err
 	}
 	switch st.Mode & unix.S_IFMT {
-	case unix.S_IFREG:
-		// An existing hard link could alias a file outside the export.
+	case unix.S_IFREG, unix.S_IFLNK:
+		// An existing hard link could alias a file outside the grant.
 		if st.Nlink > 1 {
 			return st, unix.EPERM
 		}
@@ -253,32 +269,13 @@ func statFD(fd int) (unix.Stat_t, error) {
 	return st, nil
 }
 
-func (g *grant) stat(p string, expectedInode uint64) (unix.Stat_t, error) {
-	fd, err := g.openAt(p, unix.O_PATH, 0)
-	if err != nil {
-		return unix.Stat_t{}, err
-	}
-	defer unix.Close(fd)
-	st, err := statFD(fd)
-	if err != nil {
-		return st, err
-	}
-	if st.Mode&unix.S_IFMT == unix.S_IFDIR && g.depth+dirDepth(p) > maxDirDepth {
-		return st, unix.EOVERFLOW
-	}
-	if expectedInode != 0 && st.Ino != expectedInode {
-		return st, unix.ESTALE
-	}
-	return st, nil
-}
-
 func attr(st *unix.Stat_t) Attr {
 	return Attr{Ino: st.Ino, Size: st.Size, Blocks: st.Blocks, Mode: st.Mode &^ 07000,
 		Nlink: uint32(st.Nlink), BlockSize: uint32(st.Blksize),
 		Atime: st.Atim.Nano(), Mtime: st.Mtim.Nano(), Ctime: st.Ctim.Nano()}
 }
 
-// stat checked the guest inode on an O_PATH fd. Recheck that identity on
+// lookup checked the guest inode on an O_PATH fd. Recheck that identity on
 // the I/O fd itself before any mutation, including truncation, or publication.
 func (g *grant) openExisting(p string, flags int, expected *unix.Stat_t) (int, error) {
 	fd, err := g.openAt(p, flags|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_NOFOLLOW, 0)
@@ -379,7 +376,7 @@ func (s *Server) serve(conn net.Conn) error {
 func (c *stream) dispatch(r request, b *message) error {
 	if c.readOnly {
 		switch r.op {
-		case opCreate, opMkdir, opUnlink, opRmdir, opRename, opWrite, opSetattr:
+		case opCreate, opMkdir, opSymlink, opUnlink, opRmdir, opRename, opWrite, opSetattr:
 			return unix.EROFS
 		case opOpen:
 			if r.flags&(OpenFlagAccessMode|OpenFlagTrunc|OpenFlagCreate|OpenFlagAppend) != 0 {
@@ -392,13 +389,26 @@ func (c *stream) dispatch(r request, b *message) error {
 		return unix.EBADF
 	}
 	switch r.op {
+	case opSymlink:
+		return c.symlink(r, b)
+	case opReadlink:
+		e, err := c.lookup(r.path, false, r.ExpectedInode)
+		if err != nil {
+			return err
+		}
+		if e.target == "" {
+			return unix.EINVAL
+		}
+		b.text(e.target)
 	case opLookup, opGetattr, opSetattr:
 		var st unix.Stat_t
 		var err error
 		if ok {
 			st, err = statFD(h.fd)
 		} else {
-			st, err = c.stat(r.path, r.ExpectedInode)
+			var e entry
+			e, err = c.lookup(r.path, r.op == opSetattr, r.ExpectedInode)
+			r.path, st = e.path, e.st
 		}
 		if err != nil {
 			return err
@@ -448,7 +458,7 @@ func (c *stream) dispatch(r request, b *message) error {
 		if typ := r.mode & unix.S_IFMT; typ != 0 && typ != unix.S_IFDIR {
 			return unix.EPERM
 		}
-		fd, name, err := c.parent(r.path)
+		fd, p, err := c.parent(r.path)
 		if err != nil {
 			return err
 		}
@@ -456,18 +466,18 @@ func (c *stream) dispatch(r request, b *message) error {
 		if err := c.quota.check(0, 1); err != nil {
 			return err
 		}
-		if c.depth+dirDepth(r.path) > maxDirDepth {
+		if c.depth+dirDepth(p) > maxDirDepth {
 			return unix.EOVERFLOW
 		}
-		if err := unix.Mkdirat(fd, name, r.mode&0777); err != nil {
+		if err := unix.Mkdirat(fd, path.Base(p), r.mode&0777); err != nil {
 			return err
 		}
 		c.quota.inodes++
-		st, err := c.stat(r.path, 0)
+		e, err := c.lstat(p)
 		if err != nil {
 			return err
 		}
-		b.fixed(attr(&st))
+		b.fixed(attr(&e.st))
 	case opUnlink, opRmdir, opRename:
 		return c.changeName(r)
 	case opFsync:
@@ -534,14 +544,15 @@ func (c *stream) open(r request, b *message) error {
 	if c.quota.openFiles >= c.cfg.MaxOpenFiles {
 		return unix.EMFILE
 	}
-	st, err := c.stat(r.path, r.ExpectedInode)
+	e, err := c.lookup(r.path, !create || r.flags&OpenFlagExcl == 0, r.ExpectedInode)
+	st := e.st
 	var fd int
 	switch {
-	case create && errors.Is(err, unix.ENOENT):
+	case create && errors.Is(err, unix.ENOENT) && e.path != "":
 		if err := c.quota.check(0, 1); err != nil {
 			return err
 		}
-		fd, err = c.openAt(r.path, openFlags|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, r.mode)
+		fd, err = c.openAt(e.path, openFlags|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, r.mode)
 		if err != nil {
 			return err
 		}
@@ -554,7 +565,7 @@ func (c *stream) open(r request, b *message) error {
 	case st.Mode&unix.S_IFMT == unix.S_IFDIR && r.flags&OpenFlagDirectory == 0:
 		return unix.EISDIR
 	default:
-		fd, err = c.openExisting(r.path, openFlags, &st)
+		fd, err = c.openExisting(e.path, openFlags, &st)
 		if err != nil {
 			return err
 		}
@@ -660,12 +671,12 @@ func (c *stream) setattr(r request, h handle, st unix.Stat_t) (unix.Stat_t, erro
 }
 
 func (c *stream) changeName(r request) error {
-	parent, name, err := c.parent(r.path)
+	parent, from, err := c.parent(r.path)
 	if err != nil {
 		return err
 	}
 	defer unix.Close(parent)
-	st, err := c.stat(r.path, 0)
+	src, err := c.lstat(from)
 	if err != nil {
 		return err
 	}
@@ -674,37 +685,40 @@ func (c *stream) changeName(r request) error {
 		if r.op == opRmdir {
 			flags = unix.AT_REMOVEDIR
 		}
-		if err := unix.Unlinkat(parent, name, flags); err != nil {
+		if err := unix.Unlinkat(parent, path.Base(from), flags); err != nil {
 			return err
 		}
-		c.quota.remove(st.Ino, fileBytes(&st))
+		c.quota.remove(src.st.Ino, fileBytes(&src.st))
 		return nil
 	}
 	if r.flags != 0 && r.flags != unix.RENAME_NOREPLACE && r.flags != unix.RENAME_EXCHANGE {
 		return unix.EINVAL
 	}
-	to, leaf, err := c.parent(r.target)
+	dest, to, err := c.parent(r.target)
 	if err != nil {
 		return err
 	}
-	defer unix.Close(to)
-	replaced, statErr := c.stat(r.target, 0)
+	defer unix.Close(dest)
+	replaced, statErr := c.lstat(to)
 	if statErr != nil && !errors.Is(statErr, unix.ENOENT) {
 		return statErr
 	}
-	if err := c.checkMove(r.path, r.target, st.Mode); err != nil {
+	if err := c.checkMove(src, to); err != nil {
 		return err
 	}
 	if r.flags == unix.RENAME_EXCHANGE {
-		if err := c.checkMove(r.target, r.path, replaced.Mode); err != nil {
+		if statErr != nil {
+			return statErr
+		}
+		if err := c.checkMove(replaced, from); err != nil {
 			return err
 		}
 	}
-	if err := unix.Renameat2(parent, name, to, leaf, uint(r.flags)); err != nil {
+	if err := unix.Renameat2(parent, path.Base(from), dest, path.Base(to), uint(r.flags)); err != nil {
 		return err
 	}
-	if statErr == nil && st.Ino != replaced.Ino && r.flags != unix.RENAME_EXCHANGE {
-		c.quota.remove(replaced.Ino, fileBytes(&replaced))
+	if statErr == nil && src.st.Ino != replaced.st.Ino && r.flags != unix.RENAME_EXCHANGE {
+		c.quota.remove(replaced.st.Ino, fileBytes(&replaced.st))
 	}
 	return nil
 }
@@ -735,7 +749,7 @@ func readDir(fd int, offset int64, size uint32, b *message) error {
 			entry := p[:length]
 			p = p[length:]
 			typ := entry[18]
-			if typ != unix.DT_REG && typ != unix.DT_DIR && typ != unix.DT_UNKNOWN {
+			if typ != unix.DT_REG && typ != unix.DT_DIR && typ != unix.DT_LNK && typ != unix.DT_UNKNOWN {
 				continue
 			}
 			end := bytes.IndexByte(entry[19:], 0)
