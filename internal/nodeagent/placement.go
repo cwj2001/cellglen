@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -222,16 +223,24 @@ func remainingNonNegative(pool, committed int64) int64 {
 	return pool - committed
 }
 
+func validCatalogTemplateID(t TemplateInfo) bool {
+	if t.Managed != nil && *t.Managed {
+		return templatebuild.ValidTemplateID(t.TemplateID)
+	}
+	return core.ValidStaticTemplateID(t.TemplateID)
+}
+
 // ValidateTemplateCatalog validates a node's advertised template catalog and
 // ready template set independently of capacity placement.
 func ValidateTemplateCatalog(info NodeInfo) error {
 	invalid := errors.New("invalid node template catalog")
-	if len(info.TemplateCatalog) > PlacementMaxCatalogEntries || len(info.Heartbeat.ReadyTemplates) > PlacementMaxCatalogEntries {
+	if len(info.TemplateCatalog) > PlacementMaxCatalogEntries || len(info.Heartbeat.ReadyTemplates) > PlacementMaxCatalogEntries ||
+		info.Heartbeat.TemplateID != "" && !core.ValidStaticTemplateID(info.Heartbeat.TemplateID) {
 		return invalid
 	}
 	defaultFound := false
 	for n, t := range info.TemplateCatalog {
-		if !identifier.MatchString(t.TemplateID) || n > 0 && info.TemplateCatalog[n-1].TemplateID >= t.TemplateID || t.Profile.CPUCount < 1 || t.Profile.CPUCount > 255 || t.Profile.MemoryMB < 1 || int64(t.Profile.MemoryMB) > (1<<43)-1 || t.Profile.DiskSizeMB < 1 {
+		if !validCatalogTemplateID(t) || n > 0 && info.TemplateCatalog[n-1].TemplateID >= t.TemplateID || t.Profile.CPUCount < 1 || t.Profile.CPUCount > 255 || t.Profile.MemoryMB < 1 || int64(t.Profile.MemoryMB) > (1<<43)-1 || t.Profile.DiskSizeMB < 1 {
 			return invalid
 		}
 		if t.LoadError != "" {
@@ -254,10 +263,10 @@ func ValidateTemplateCatalog(info NodeInfo) error {
 	// Both lists are strictly ordered. A heartbeat may advertise a subset.
 	catalog := info.TemplateCatalog
 	for n, id := range info.Heartbeat.ReadyTemplates {
-		if !identifier.MatchString(id) || n > 0 && info.Heartbeat.ReadyTemplates[n-1] >= id {
+		if n > 0 && info.Heartbeat.ReadyTemplates[n-1] >= id {
 			return invalid
 		}
-		if info.TemplateCatalog == nil && id == info.Heartbeat.TemplateID {
+		if info.TemplateCatalog == nil && id != "" && id == info.Heartbeat.TemplateID {
 			continue
 		}
 		for len(catalog) > 0 && catalog[0].TemplateID < id {
@@ -648,7 +657,7 @@ func (a *Agent) routineInfo(ctx context.Context) response {
 }
 
 func validateInfoResponse(r response, size int) error {
-	if r.Info == nil || size > PlacementMaxInfoBytes || r.Info.Placement == nil && size > 2<<20 {
+	if r.Info == nil || size > PlacementMaxInfoBytes {
 		return errors.New("invalid Info response envelope")
 	}
 	return ValidatePlacementInfo(*r.Info)

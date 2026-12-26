@@ -251,7 +251,7 @@ func validCommand(q command) bool {
 		return q.ID == "" && q.Key == "" && q.Checkpoint != nil && q.Create == nil && q.Catalog == nil && q.Policy == nil
 	case "checkpointPlan":
 		return q.ID == "" && q.Key == "" && q.Checkpoint != nil && q.Create == nil && q.Catalog == nil && q.Policy == nil &&
-			q.PlanTarget != nil && (q.PlanTarget.TemplateID == "" || identifier.MatchString(q.PlanTarget.TemplateID)) &&
+			q.PlanTarget != nil && (q.PlanTarget.TemplateID == "" || core.ValidStaticTemplateID(q.PlanTarget.TemplateID)) &&
 			(q.PlanTarget.TemplateManifestSHA256 == "" || validCheckpointDigest(q.PlanTarget.TemplateManifestSHA256))
 	case "checkpointRestore":
 		return q.ID == "" && q.Checkpoint != nil && q.Create != nil && q.Create.OperationID != "" && q.Key == "checkpointRestore:"+q.Create.OperationID && q.Catalog == nil && q.Policy == nil && len(q.Key) > 0 && len(q.Key) <= 256 && !strings.ContainsAny(q.Key, "\r\n\x00")

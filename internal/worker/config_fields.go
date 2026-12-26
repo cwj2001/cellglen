@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
-	"regexp"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
@@ -13,10 +12,8 @@ import (
 
 const maxFirecrackerVCPUs = 32
 
-var templateIdentifier = regexp.MustCompile(`^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}|tpl-[0-9a-f]{64})$`)
-
 func validTemplateID(id string) bool {
-	return templateIdentifier.MatchString(id) && !core.IsSnapshotID(id)
+	return core.ValidStaticTemplateID(id)
 }
 
 // ValidateConfigFields checks a worker declaration without opening its files

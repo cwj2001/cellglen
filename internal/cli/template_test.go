@@ -211,7 +211,7 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 	var out, diag bytes.Buffer
 	code := Run(context.Background(), []string{
 		"-o", "json", "template", "build",
-		"--id", "python-312",
+		"--id", "python-3.12",
 		"--image", "python:3.12-alpine",
 		"--out", outDir,
 		"--helper", helperFile,
@@ -239,7 +239,7 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
 		t.Fatalf("decode dry-run json: %v", err)
 	}
-	if !env.Data.DryRun || env.Data.BaseImage != "python:3.12-alpine" || env.Data.WorkerTemplate.ID != "python-312" ||
+	if !env.Data.DryRun || env.Data.BaseImage != "python:3.12-alpine" || env.Data.WorkerTemplate.ID != "python-3.12" ||
 		env.Data.VolumeSlots != 2 || !env.Data.Balloon {
 		t.Fatalf("unexpected dry-run result: %+v", env.Data)
 	}
@@ -249,7 +249,7 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 	diag.Reset()
 	code = Run(context.Background(), []string{
 		"-o", "json", "template", "build",
-		"--id", "python-312",
+		"--id", "python-3.12",
 		"--image", "python:3.12-alpine",
 		"--out", outDir,
 		"--helper", helperFile,
@@ -285,7 +285,7 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 	diag.Reset()
 	code = Run(context.Background(), []string{
 		"-o", "json", "template", "build",
-		"--id", "python-312",
+		"--id", "python-3.12",
 		"--out", outDir,
 		"--helper", helperFile,
 		"--envd", envdFile,

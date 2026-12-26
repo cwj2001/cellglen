@@ -73,8 +73,8 @@ func TestSandboxMetricsSweepUsesOnlyOwnedLiveBindings(t *testing.T) {
 	}
 	text := renderNodeSandboxMetrics(t, r)
 	for _, line := range []string{
-		`cellglen_sandbox_active{template_id="template-a",node_id="node-a"} 2`,
-		`cellglen_sandbox_cpu_seconds_total{template_id="template-a",node_id="node-a"} 3`,
+		`cellglen_sandbox_active{template_id="template.v1",node_id="node-a"} 2`,
+		`cellglen_sandbox_cpu_seconds_total{template_id="template.v1",node_id="node-a"} 3`,
 		`cellglen_sandbox_metrics_dropped_total 1`,
 	} {
 		if !strings.Contains(text, "\n"+line+"\n") {
@@ -90,7 +90,7 @@ func TestSandboxMetricsSweepUsesOnlyOwnedLiveBindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.sweep(t.Context(), source)
-	if got := renderNodeSandboxMetrics(t, r); !strings.Contains(got, "\n"+`cellglen_sandbox_active{template_id="template-a",node_id="node-a"} 0`+"\n") {
+	if got := renderNodeSandboxMetrics(t, r); !strings.Contains(got, "\n"+`cellglen_sandbox_active{template_id="template.v1",node_id="node-a"} 0`+"\n") {
 		t.Fatalf("retired runs still counted active: %s", got)
 	}
 }
@@ -216,7 +216,7 @@ func sandboxMetricsTestSource(t *testing.T) (sandboxMetricsSource, func()) {
 
 func insertSandboxMetricsBinding(t *testing.T, db *sql.DB, sid, phase, node, incarnation, payloadID string) {
 	t.Helper()
-	payload, err := json.Marshal(instanceDTO{ID: payloadID, TemplateID: "template-a", AccessToken: "private-token", Metadata: map[string]string{"name": "private-metadata"}, EnvVars: map[string]string{"SECRET": "private-variable"}, Owner: core.ExecutionOwner{NodeID: node, Incarnation: incarnation, Generation: 1}})
+	payload, err := json.Marshal(instanceDTO{ID: payloadID, TemplateID: "template.v1", AccessToken: "private-token", Metadata: map[string]string{"name": "private-metadata"}, EnvVars: map[string]string{"SECRET": "private-variable"}, Owner: core.ExecutionOwner{NodeID: node, Incarnation: incarnation, Generation: 1}})
 	if err != nil {
 		t.Fatal(err)
 	}

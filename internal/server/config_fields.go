@@ -127,7 +127,7 @@ func validateSchedulingConfig(cfg Config) error {
 }
 
 func validRemoteProfile(node core.NodeConfig, template string, profile imagespec.Profile) bool {
-	return (node.TemplateID == "" || identifier.MatchString(node.TemplateID)) &&
+	return (node.TemplateID == "" || core.ValidStaticTemplateID(node.TemplateID)) &&
 		(template == "" || node.TemplateID == "" || node.TemplateID == template) &&
 		node.CPUCount >= 1 && node.CPUCount <= 255 && node.MemoryMB >= 128 && node.MemoryMB < 1<<43 && node.DiskSizeMB >= 1 &&
 		(template == "" || node.TemplateID != template || (node.CPUCount == profile.CPUCount && node.MemoryMB == profile.MemoryMB && node.DiskSizeMB == profile.DiskSizeMB)) &&
@@ -328,7 +328,7 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	}
 	cfg.Worker.Templates = worker.NormalizeTemplates(cfg.Worker.Templates)
 	if cfg.TemplateID != "" {
-		if !identifier.MatchString(cfg.TemplateID) {
+		if !core.ValidStaticTemplateID(cfg.TemplateID) {
 			return cfg, errors.New("invalid configured templateId")
 		}
 		if len(cfg.Worker.Templates) > 0 {

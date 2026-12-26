@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -64,7 +65,7 @@ func buildAgentTemplateCatalog(c Config, e worker.Engine) (map[string]TemplateIn
 		}
 		byID := make(map[string]worker.TemplateMetadata, len(meta))
 		for _, entry := range meta {
-			if !identifier.MatchString(entry.ID) || !validCheckpointDigest(entry.ManifestSHA256) {
+			if !core.ValidStaticTemplateID(entry.ID) || !validCheckpointDigest(entry.ManifestSHA256) {
 				return nil, nil, false, errors.New("engine reported invalid template catalog entry")
 			}
 			if _, dup := byID[entry.ID]; dup {

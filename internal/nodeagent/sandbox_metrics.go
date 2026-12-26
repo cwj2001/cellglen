@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -120,7 +121,7 @@ func (r *sandboxMetricsRuntime) sweep(ctx context.Context, source sandboxMetrics
 			if ctx.Err() != nil {
 				return
 			}
-			if !identifier.MatchString(b.sid) || !identifier.MatchString(b.template) {
+			if !identifier.MatchString(b.sid) || !core.ValidStaticTemplateID(b.template) {
 				r.metrics.Drop()
 				continue
 			}

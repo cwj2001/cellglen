@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -80,8 +79,6 @@ func lookupTemplatePreset(name string) (templatePreset, error) {
 	}, nil
 }
 
-var templateIDPattern = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}|tpl-[0-9a-f]{64})$`)
-
 type templateBuildOptions struct {
 	id                  string
 	out                 string
@@ -123,10 +120,6 @@ type templateBuildResult struct {
 	ManifestSchema   string                `json:"manifestSchema,omitempty"`
 	ManifestIdentity string                `json:"manifestIdentity,omitempty"`
 	WorkerTemplate   worker.TemplateConfig `json:"workerTemplate"`
-}
-
-func validTemplateID(id string) bool {
-	return templateIDPattern.MatchString(id) && !core.IsSnapshotID(id)
 }
 
 func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, error) {
@@ -255,7 +248,7 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 	if o.manifestVersion != 2 && o.manifestVersion != 3 {
 		return o, helpNone, hintErr("--manifest-version must be 2 or 3")
 	}
-	if !validTemplateID(o.id) {
+	if !core.ValidStaticTemplateID(o.id) {
 		return o, helpNone, hintErr("--id must be a valid template identifier")
 	}
 	if !isCanonicalAbs(o.out) {

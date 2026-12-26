@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -102,19 +103,78 @@ func TestNodeAgentMultiTemplateConfigValidation(t *testing.T) {
 	}
 }
 
+func TestNodeAgentStaticTemplateIDValidation(t *testing.T) {
+	snapshot, err := core.ExecutionIDForOperation("aaaaaaa", true, "template-test")
+	mustOK(t, err)
+	profile := imagespec.Profile{CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256}
+	base := Config{
+		ID: "node-a", ClusterID: "cluster-a", PortMin: 40000, PortMax: 40010,
+		Worker: worker.Config{CPUCount: profile.CPUCount, MemoryMB: profile.MemoryMB, DiskSizeMB: profile.DiskSizeMB},
+	}
+	for _, tc := range []struct {
+		name, id string
+		valid    bool
+	}{
+		{"dotted", "python.3.12", true},
+		{"maximum-alias", strings.Repeat("a", 63) + ".", true},
+		{"canonical", "tpl-" + strings.Repeat("a", 64), true},
+		{"long-alias", strings.Repeat("a", 65), false},
+		{"noncanonical", "tpl-" + strings.Repeat("A", 64), false},
+		{"traversal", "../template", false},
+		{"snapshot", snapshot, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			cfg.TemplateID = tc.id
+			if _, err := NormalizeConfigFields(cfg, true); (err == nil) != tc.valid {
+				t.Fatalf("single template %q: %v (want valid=%v)", tc.id, err, tc.valid)
+			}
+			cfg.Worker.Templates = []worker.TemplateConfig{
+				{ID: tc.id, CPUCount: profile.CPUCount, MemoryMB: profile.MemoryMB, DiskSizeMB: profile.DiskSizeMB},
+			}
+			if _, err := NormalizeConfigFields(cfg, true); (err == nil) != tc.valid {
+				t.Fatalf("configured catalog template %q: %v (want valid=%v)", tc.id, err, tc.valid)
+			}
+			info := NodeInfo{
+				Heartbeat: core.NodeHeartbeat{
+					TemplateID: tc.id, ReadyTemplates: []string{tc.id},
+					CPUCount: profile.CPUCount, MemoryMB: profile.MemoryMB, DiskSizeMB: profile.DiskSizeMB,
+				},
+			}
+			if err := ValidateTemplateCatalog(info); (err == nil) != tc.valid {
+				t.Fatalf("legacy catalog template %q: %v (want valid=%v)", tc.id, err, tc.valid)
+			}
+			// Catalog-only nodes exercise entry validation without the default ID.
+			info.Heartbeat.TemplateID = ""
+			info.TemplateCatalog = []TemplateInfo{
+				{TemplateID: tc.id, Ready: true, Profile: profile, Managed: new(false), ManifestSHA256: strings.Repeat("a", 64)},
+			}
+			if err := ValidateTemplateCatalog(info); (err == nil) != tc.valid {
+				t.Fatalf("advertised catalog template %q: %v (want valid=%v)", tc.id, err, tc.valid)
+			}
+		})
+	}
+
+	base.TemplateID, base.ID = "python.3.12", "node.a"
+	if _, err := NormalizeConfigFields(base, true); err == nil {
+		t.Fatal("static template grammar broadened the node ID grammar")
+	}
+}
+
 func TestNodeAgentTwoTemplatesOnSameNode(t *testing.T) {
 	resources, err := worker.NewNodeResources(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPoolBytes: 1 << 30})
 	mustOK(t, err)
 	t.Cleanup(func() { resources.Close() })
 
+	const alphaID, betaID = "alpha.v1", "beta.v2"
 	h := newHarnessConfig(t, resources, 41000, 41020)
-	h.cfg.TemplateID = "alpha"
+	h.cfg.TemplateID = alphaID
 	h.cfg.Worker.CPUCount = 1
 	h.cfg.Worker.MemoryMB = 128
 	h.cfg.Worker.DiskSizeMB = 256
 	h.cfg.Worker.Templates = []worker.TemplateConfig{
-		{ID: "beta", CPUCount: 2, MemoryMB: 256, DiskSizeMB: 512},
-		{ID: "alpha", CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256},
+		{ID: betaID, CPUCount: 2, MemoryMB: 256, DiskSizeMB: 512},
+		{ID: alphaID, CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256},
 	}
 	h.engine.cfg = h.cfg.Worker
 
@@ -124,8 +184,8 @@ func TestNodeAgentTwoTemplatesOnSameNode(t *testing.T) {
 	}
 
 	catalog := []worker.TemplateMetadata{
-		{ID: "alpha", ManifestSHA256: testTemplateDigest("alpha-v1"), Profile: imagespec.Profile{CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256}},
-		{ID: "beta", ManifestSHA256: testTemplateDigest("beta-v1"), Profile: imagespec.Profile{CPUCount: 2, MemoryMB: 256, DiskSizeMB: 512}},
+		{ID: alphaID, ManifestSHA256: testTemplateDigest("alpha-v1"), Profile: imagespec.Profile{CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256}},
+		{ID: betaID, ManifestSHA256: testTemplateDigest("beta-v1"), Profile: imagespec.Profile{CPUCount: 2, MemoryMB: 256, DiskSizeMB: 512}},
 	}
 	// Mismatched engine profile must be refused.
 	badCatalog := slices.Clone(catalog)
@@ -149,10 +209,10 @@ func TestNodeAgentTwoTemplatesOnSameNode(t *testing.T) {
 	for _, svc := range []Service{h.agent, h.client} {
 		info, err := svc.Info(ctx)
 		mustOK(t, err)
-		if !slices.Equal(info.Heartbeat.ReadyTemplates, []string{"alpha", "beta"}) {
+		if !slices.Equal(info.Heartbeat.ReadyTemplates, []string{alphaID, betaID}) {
 			t.Fatalf("unexpected ReadyTemplates: %v", info.Heartbeat.ReadyTemplates)
 		}
-		if len(info.TemplateCatalog) != 2 || info.TemplateCatalog[0].TemplateID != "alpha" || info.TemplateCatalog[1].TemplateID != "beta" {
+		if len(info.TemplateCatalog) != 2 || info.TemplateCatalog[0].TemplateID != alphaID || info.TemplateCatalog[1].TemplateID != betaID {
 			t.Fatalf("unexpected TemplateCatalog: %+v", info.TemplateCatalog)
 		}
 		if info.TemplateCatalog[0].ManifestSHA256 != catalog[0].ManifestSHA256 || info.TemplateCatalog[1].ManifestSHA256 != catalog[1].ManifestSHA256 {
@@ -168,19 +228,30 @@ func TestNodeAgentTwoTemplatesOnSameNode(t *testing.T) {
 
 	// Create sandboxes from BOTH templates on the same node.
 	reqAlpha := h.request()
-	reqAlpha.TemplateID = "alpha"
+	reqAlpha.TemplateID = alphaID
 	alphaInst, err := h.client.Create(ctx, reqAlpha)
 	mustOK(t, err)
-	if alphaInst.TemplateID != "alpha" || alphaInst.CPUCount != 1 || alphaInst.MemoryMB != 128 || alphaInst.DiskSizeMB != 256 {
+	if alphaInst.TemplateID != alphaID || alphaInst.CPUCount != 1 || alphaInst.MemoryMB != 128 || alphaInst.DiskSizeMB != 256 {
 		t.Fatalf("alpha instance geometry wrong: %+v", alphaInst)
 	}
 
 	reqBeta := h.request()
-	reqBeta.TemplateID = "beta"
+	reqBeta.TemplateID = betaID
 	betaInst, err := h.client.Create(ctx, reqBeta)
 	mustOK(t, err)
-	if betaInst.TemplateID != "beta" || betaInst.CPUCount != 2 || betaInst.MemoryMB != 256 || betaInst.DiskSizeMB != 512 {
+	if betaInst.TemplateID != betaID || betaInst.CPUCount != 2 || betaInst.MemoryMB != 256 || betaInst.DiskSizeMB != 512 {
 		t.Fatalf("beta instance geometry wrong: %+v", betaInst)
+	}
+
+	extended, err := h.client.SetTimeout(ctx, TimeoutRequest{ID: betaInst.ID, OperationID: "extend-beta", TimeoutSeconds: 7200})
+	mustOK(t, err)
+	if extended.TemplateID != betaID || !extended.ExpiresAt.After(betaInst.ExpiresAt) {
+		t.Fatal("lease extension lost the template identity or new deadline")
+	}
+	observed, err := h.client.Diagnostics(ctx, diagnostics.Query{Kind: "sandbox", SandboxID: betaInst.ID})
+	mustOK(t, err)
+	if observed.Sandbox == nil || observed.Sandbox.TemplateID != betaID {
+		t.Fatal("diagnostics lost the instance template identity")
 	}
 
 	// Unknown template must be refused cleanly without admission leak.
@@ -196,7 +267,7 @@ func TestNodeAgentTwoTemplatesOnSameNode(t *testing.T) {
 	snap, err := h.client.Capture(ctx, betaInst.ID, "cap-beta-op")
 	mustOK(t, err)
 	crossRestore := h.request()
-	crossRestore.TemplateID = "alpha"
+	crossRestore.TemplateID = alphaID
 	if _, err := h.client.RestoreSandbox(ctx, snap.ID, crossRestore); !errors.As(err, &refusal) || refusal.Code != "snapshot_binding_mismatch" {
 		t.Fatalf("cross-template restore was not refused: %v", err)
 	}
@@ -204,7 +275,7 @@ func TestNodeAgentTwoTemplatesOnSameNode(t *testing.T) {
 	restoreReq.TemplateID = ""
 	restored, err := h.client.RestoreSandbox(ctx, snap.ID, restoreReq)
 	mustOK(t, err)
-	if restored.TemplateID != "beta" || restored.CPUCount != 2 || restored.MemoryMB != 256 || restored.DiskSizeMB != 512 {
+	if restored.TemplateID != betaID || restored.CPUCount != 2 || restored.MemoryMB != 256 || restored.DiskSizeMB != 512 {
 		t.Fatalf("restored beta instance lost template or geometry: %+v", restored)
 	}
 }
@@ -337,6 +408,13 @@ func TestValidateTemplateCatalogRejectsMalformedEntries(t *testing.T) {
 			c := slices.Clone(i.TemplateCatalog)
 			c[1].ManifestSHA256 = ""
 			i.TemplateCatalog = c
+		}},
+		{"dotted-managed-template", func(i *NodeInfo) {
+			c := slices.Clone(i.TemplateCatalog)
+			c[1].TemplateID = "beta.v2"
+			c[1].Managed = new(true)
+			i.TemplateCatalog = c
+			i.Heartbeat.ReadyTemplates = []string{"alpha", "beta.v2"}
 		}},
 		{"ready-template-unknown", func(i *NodeInfo) {
 			i.Heartbeat.ReadyTemplates = []string{"alpha", "beta", "gamma"}

@@ -369,7 +369,7 @@ func (a *Agent) diagnosticSandbox(ctx context.Context, conn *sql.Conn, id string
  'createdAt',substr(json_extract(payload,'$.createdAt'),1,64),'expiresAt',substr(json_extract(payload,'$.expiresAt'),1,64)) END
  FROM bindings WHERE id=? AND kind='instance'`, id).Scan(&phase, &raw)
 	var s diagnostics.Sandbox
-	if err == nil && (!raw.Valid || json.Unmarshal([]byte(raw.String), &s) != nil || s.ID != id || !identifier.MatchString(s.Owner.NodeID) || !identifier.MatchString(s.Owner.Incarnation) || (s.TemplateID != "" && !identifier.MatchString(s.TemplateID))) {
+	if err == nil && (!raw.Valid || json.Unmarshal([]byte(raw.String), &s) != nil || s.ID != id || !identifier.MatchString(s.Owner.NodeID) || !identifier.MatchString(s.Owner.Incarnation) || (s.TemplateID != "" && !core.ValidStaticTemplateID(s.TemplateID))) {
 		err = errors.New("diagnostic binding unavailable")
 	}
 	return s, phase, err

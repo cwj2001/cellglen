@@ -174,6 +174,14 @@ func pendingCheckpointTarget(a *Agent, id string) response {
 	out.Instance = &instanceDTO{ID: id, Owner: a.owner(1)}
 	return out
 }
+func checkpointTemplatePinRefusal(err error) response {
+	var remote *Error
+	if errors.As(err, &remote) && remote != nil && remote.Code != "" {
+		return refused(remote.Code)
+	}
+	return refused("template_unavailable")
+}
+
 func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backend checkpointBackend) (out response) {
 	request := q.Create
 	if request == nil || !a.acceptsID(request.ID, false) || request.TimeoutSeconds < 1 || request.TimeoutSeconds > 86400 || request.OperationID == "" {
@@ -244,7 +252,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		tpl, release, pinErr := a.ensureTemplateResidentAndPin(ctx, request.TemplateID, lazy)
 		if pinErr != nil {
 			if lazy != nil {
-				return refused(pinErr.(*Error).Code)
+				return checkpointTemplatePinRefusal(pinErr)
 			}
 			// A legacy replay can succeed without an installed template
 			// when it only reports a settled result.
@@ -394,7 +402,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if admission == "" && !pinnedTemplate.Ready && selectedTemplate != "" {
 		info, release, err := a.ensureTemplateResidentAndPin(ctx, selectedTemplate, nil)
 		if err != nil {
-			return refused(err.(*Error).Code)
+			return checkpointTemplatePinRefusal(err)
 		}
 		defer release()
 		tpl, ready = info, true

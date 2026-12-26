@@ -33,7 +33,7 @@ func validTimeoutRequest(q TimeoutRequest) bool {
 
 func validLifetimeResponse(q TimeoutRequest, r response) bool {
 	i := r.Instance
-	return r.Code == "" && !r.Pending && i != nil && i.ID == q.ID && i.Owner == r.Owner && i.Owner.Generation != 0 && identifier.MatchString(i.Owner.NodeID) && identifier.MatchString(i.Owner.Incarnation) && identifier.MatchString(i.TemplateID) && !i.CreatedAt.IsZero() && !i.ExpiresAt.IsZero() && len(i.AccessToken) >= 32 && i.CPUCount > 0 && i.MemoryMB > 0 && i.DiskSizeMB > 0 && core.ValidateGuestPortMappings(i.Ports) == nil && (i.StorageMode == "" || core.ValidateStorageMode(i.StorageMode, i.StorageBindingID) == nil)
+	return r.Code == "" && !r.Pending && i != nil && i.ID == q.ID && i.Owner == r.Owner && i.Owner.Generation != 0 && identifier.MatchString(i.Owner.NodeID) && identifier.MatchString(i.Owner.Incarnation) && core.ValidStaticTemplateID(i.TemplateID) && !i.CreatedAt.IsZero() && !i.ExpiresAt.IsZero() && len(i.AccessToken) >= 32 && i.CPUCount > 0 && i.MemoryMB > 0 && i.DiskSizeMB > 0 && core.ValidateGuestPortMappings(i.Ports) == nil && (i.StorageMode == "" || core.ValidateStorageMode(i.StorageMode, i.StorageBindingID) == nil)
 }
 
 func (a *Agent) instanceExpired(i core.Instance) bool { return a.instanceExpiredAt(i, a.wallTime()) }
