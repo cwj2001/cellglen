@@ -428,11 +428,12 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	if a.balloon != nil {
 		a.wg.Go(a.balloonLoop)
 	}
-	// The controller sweeps shared PostgreSQL and embedded catalogs once,
-	// not on every execution node. Standalone local catalogs belong here.
-	if m := a.volumeMgr; m != nil && a.local && a.ownsLocalVolumeCatalog {
+	// A remote worker may own a local lease catalog, never the object prefix.
+	if m := a.volumeMgr; m != nil && a.ownsLocalVolumeCatalog {
 		a.wg.Go(func() { m.RunLeaseCleanup(ctx) })
-		a.wg.Go(func() { m.RunObjectSweep(ctx) })
+		if a.local {
+			a.wg.Go(func() { m.RunObjectSweep(ctx) })
+		}
 	}
 	a.expiryWheel.Start(a.lifeCtx)
 	a.wg.Add(1)

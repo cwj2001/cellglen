@@ -177,6 +177,36 @@ func TestVolumeLeaseCleanup(t *testing.T) {
 	})
 }
 
+func TestRemoteAgentCleansUpItsLocalLeasesOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _ := autoPauseHarness(t, 13000, 13009)
+		h.cfg.Volumes = &VolumeNodeConfig{Backend: "local"}
+		a, err := New(h.cfg, h.engine, h.resources)
+		mustOK(t, err)
+		h.agent = a
+		ctx := t.Context()
+		for _, id := range []string{"expired", "sleeping"} {
+			_, err := a.volumeStore.CreateVolume(ctx, volumes.Volume{ID: id, Name: id, SizeMiB: 1})
+			mustOK(t, err)
+			_, b, err := a.volumeMgr.Attach(ctx, volumes.AttachSpec{VolumeID: id, SandboxID: id, NodeID: a.cfg.ID, LeaseTTL: time.Second})
+			mustOK(t, err)
+			if id == "sleeping" {
+				_, _, err = a.volumeMgr.PrepareSuspend(ctx, id, id, b.FenceToken)
+				mustOK(t, err)
+			}
+		}
+		time.Sleep(time.Minute + time.Second)
+		synctest.Wait()
+		if _, err := a.volumeStore.GetAttachment(ctx, "expired", "expired"); !errors.Is(err, volumes.ErrAttachmentNotFound) {
+			t.Fatalf("remote worker retained expired local lease: %v", err)
+		}
+		b, err := a.volumeStore.GetAttachment(ctx, "sleeping", "sleeping")
+		if err != nil || b.State != volumes.AttachmentStateSuspendedBound {
+			t.Fatalf("cleanup evicted suspended lease: %+v %v", b, err)
+		}
+	})
+}
+
 func TestAgentConfiguredVolumeStore(t *testing.T) {
 	h, e := autoPauseHarness(t, 13000, 13009)
 	h.cfg.Volumes = &VolumeNodeConfig{MaxTotalBytes: 1 << 20}
