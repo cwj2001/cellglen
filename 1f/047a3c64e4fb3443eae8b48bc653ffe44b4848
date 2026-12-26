@@ -1,0 +1,29 @@
+internal/server/live_policy.go
+  s_a50aa8ebe7fbb7::t_75c33dbe2ad9ee 145-153,201-211,254-266,295-296
+internal/server/live_policy_test.go
+  s_69b135d830de74::t_87db2f5a6d748e 1-196
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1f047a3c64e4fb3443eae8b48bc653ffe44b4848",
+  "prompts": {},
+  "sessions": {
+    "s_69b135d830de74": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f0347d18-2f29-4b9b-8c92-53973ed08ebf",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a50aa8ebe7fbb7": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "eddcbdd2-7714-40a5-a2de-e08dc69bbe60",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
