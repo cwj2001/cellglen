@@ -20,7 +20,10 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const objectChunkConcurrency = 8
+const (
+	objectChunkConcurrency = 8
+	minObjectChunkSize     = 4096
+)
 
 type ObjectStoreDriverConfig struct {
 	Client     ObjectClient
@@ -74,7 +77,13 @@ type ChunkDescriptor struct {
 }
 
 func validChunkSize(size int64) bool {
-	return size > 0 && (size&(size-1) == 0 || size%4096 == 0)
+	return size >= minObjectChunkSize && size <= 64*mib && (size&(size-1) == 0 || size%minObjectChunkSize == 0)
+}
+
+// Budget for a header and one descriptor per possible chunk, without
+// trusting the manifest's chunk size or exceeding what sweep can inspect.
+func manifestByteLimit(size int64) int64 {
+	return min(objectSweepMaxManifest, max(mib, (size/minObjectChunkSize+1)*512+4096))
 }
 
 func NewObjectStoreDriver(cfg ObjectStoreDriverConfig) (*ObjectStoreDriver, error) {
@@ -150,11 +159,7 @@ func (d *ObjectStoreDriver) readHead(ctx context.Context, id string) (VolumeHead
 }
 
 func (d *ObjectStoreDriver) readManifest(ctx context.Context, head VolumeHead) (*VolumeManifest, error) {
-	return d.readManifestLimit(ctx, head, max(mib, head.SizeBytes))
-}
-
-func (d *ObjectStoreDriver) readManifestLimit(ctx context.Context, head VolumeHead, limit int64) (*VolumeManifest, error) {
-	data, _, err := d.get(ctx, head.ManifestKey, limit)
+	data, _, err := d.get(ctx, head.ManifestKey, manifestByteLimit(head.SizeBytes))
 	if errors.Is(err, ErrNotFound) {
 		return nil, fmt.Errorf("%w: missing manifest", ErrCorrupt)
 	}
@@ -552,6 +557,10 @@ func (d *ObjectStoreDriver) putManifest(ctx context.Context, p *objectPublicatio
 	if p.manifest == nil {
 		return nil
 	}
+	limit := manifestByteLimit(p.head.SizeBytes)
+	if int64(len(p.manifest)) > limit {
+		return fmt.Errorf("%w: oversized manifest", ErrCorrupt)
+	}
 	create := PutOptions{ContentType: "application/json", IfNoneMatch: "*"}
 	key := p.head.ManifestKey
 	_, err := d.cfg.Client.PutObject(ctx, key, bytes.NewReader(p.manifest), int64(len(p.manifest)), create)
@@ -559,7 +568,7 @@ func (d *ObjectStoreDriver) putManifest(ctx context.Context, p *objectPublicatio
 		if !errors.Is(err, ErrPreconditionFailed) {
 			return err
 		}
-		existing, _, readErr := d.get(ctx, key, max(mib, p.head.SizeBytes))
+		existing, _, readErr := d.get(ctx, key, limit)
 		if readErr != nil {
 			return errors.Join(err, readErr)
 		}
