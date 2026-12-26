@@ -79,8 +79,8 @@ func TestLivePublishedPortsReplaceAndPreserve(t *testing.T) {
 		t.Fatal("net-up dropped application ranges")
 	}
 	var script string
-	h.netOps.updateSlotNS = func(_ int, projection string) error {
-		script = projection
+	h.netOps.updateSlotNS = func(_ int, plan egress.RulesetPlan, nat namespaceNATIR) error {
+		script = namespacePlanScript(plan, nat)
 		_, err := parseNamespaceNFTScript(script)
 		return err
 	}

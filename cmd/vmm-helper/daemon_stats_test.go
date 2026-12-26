@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
@@ -260,8 +261,8 @@ func TestHelperStatsTracksWarmPrepareUpdateAndCustody(t *testing.T) {
 	record, err := h.load(1)
 	uffdMust(t, err)
 	requireNFTInspection(t, h, record)
-	h.netOps.updateSlotNS = func(_ int, script string) error {
-		_, err := parseNamespaceNFTScript(script)
+	h.netOps.updateSlotNS = func(_ int, plan egress.RulesetPlan, nat namespaceNATIR) error {
+		_, err := lowerNamespaceIRNetlink(plan.IR, nat)
 		return err
 	}
 	uffdMust(t, h.updateNet("first", 1, plan, io.Discard))

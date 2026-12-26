@@ -182,7 +182,7 @@ func testNetlinkSlot(t *testing.T, warm, ipv6 bool) {
 	if ipv6 {
 		nftRequire(t, h.configureHostIPv6(n))
 	}
-	projection, err := h.configureSlotNS(s, warm, host, peer, vmUID, scenario.script, true)
+	projection, err := h.configureSlotNS(s, warm, host, peer, vmUID, scenario.plan, scenario.nat, true)
 	nftRequire(t, err)
 	nftRequire(t, h.upHostNAT(true, s, host))
 	fused, err := h.finishNetlinkDigest(s, projection)

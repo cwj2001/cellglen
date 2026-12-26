@@ -253,14 +253,14 @@ type DomainSetGrant struct {
 // routes/NAT. Infrastructure translation belongs to the helper after this
 // pre-DNAT classification has succeeded.
 type RulesetPlan struct {
-	CompilerVersion int
-	PolicyDigest    string
-	Digest          string
-	NamespaceNFT    string
-	// The helper reuses the filter's canonical dport expression for address-only DNAT.
+	CompilerVersion   int
+	PolicyDigest      string
+	Digest            string
+	NamespaceNFT      string
 	PublishedTCPMatch string `json:",omitempty"`
 	Rules             []RuleIdentity
 	DomainSets        []DomainSetSpec `json:",omitempty"`
+	IR                *NamespaceIR    `json:"-"` // In-process only; not part of the receipt digest.
 }
 
 type RuleIdentity struct {

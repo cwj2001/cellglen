@@ -12,6 +12,8 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -76,7 +78,7 @@ func TestNetworkReceiptBackendSwitch(t *testing.T) {
 				}
 				return cli, nil
 			}
-			h.netOps.updateSlotNS = func(int, string) error {
+			h.netOps.updateSlotNS = func(int, egress.RulesetPlan, namespaceNATIR) error {
 				installed++
 				return nil
 			}
@@ -147,8 +149,25 @@ func nftRequire(t *testing.T, err error) {
 }
 
 type nftScenario struct {
-	script string
-	slot   state
+	plan egress.RulesetPlan
+	nat  namespaceNATIR
+	slot state
+}
+
+func (s nftScenario) script() string { return namespacePlanScript(s.plan, s.nat) }
+
+func (s nftScenario) alterAllowRule(t *testing.T, alter func(*egress.AllowRuleIR) bool) nftScenario {
+	t.Helper()
+	ir := *s.plan.IR
+	ir.Guest.AllowRules = slices.Clone(ir.Guest.AllowRules)
+	for i := range ir.Guest.AllowRules {
+		if alter(&ir.Guest.AllowRules[i]) {
+			s.plan = ir.ToRulesetPlan()
+			return s
+		}
+	}
+	t.Fatal("missing allow rule to alter")
+	return s
 }
 
 func compileNFTScenario(t *testing.T, cfg firecracker.JailConfig, req firecracker.NetworkRequest, broker []uint16, generation uint32) nftScenario {
@@ -162,9 +181,9 @@ func compileNFTScenario(t *testing.T, cfg firecracker.JailConfig, req firecracke
 	nftRequire(t, err)
 	host, peer, err := addresses(1)
 	nftRequire(t, err)
-	script, err := namespaceNATScript(rules, host, peer, published, plan.HostStoragePorts, broker, plan.Policy)
+	nat, err := buildNamespaceNATIR(rules, host, peer, published, plan.HostStoragePorts, broker, plan.Policy)
 	nftRequire(t, err)
-	return nftScenario{script, state{
+	return nftScenario{rules, nat, state{
 		Index: 1, Policy: &plan.Policy, HostStoragePorts: plan.HostStoragePorts, PublishedTCP: published,
 		Receipt: firecracker.NetworkReceipt{Generation: generation, PolicyDigest: plan.Policy.Digest, PlanDigest: rules.Digest},
 	}}
@@ -180,9 +199,9 @@ func domainNFTScenario(t *testing.T, generation uint32) (nftScenario, *egress.Do
 	nftRequire(t, err)
 	host, peer, err := addresses(1)
 	nftRequire(t, err)
-	script, err := namespaceNATScript(plan, host, peer, top.PublishedTCP, nil, nil, *s.Policy)
+	nat, err := buildNamespaceNATIR(plan, host, peer, top.PublishedTCP, nil, nil, *s.Policy)
 	nftRequire(t, err)
-	return nftScenario{script, s}, dp
+	return nftScenario{plan, nat, s}, dp
 }
 
 func publishedNFTScenario(t *testing.T, cfg firecracker.JailConfig, ranges []egress.PortRange) nftScenario {
@@ -196,10 +215,78 @@ func publishedNFTScenario(t *testing.T, cfg firecracker.JailConfig, ranges []egr
 	nftRequire(t, err)
 	host, peer, err := addresses(1)
 	nftRequire(t, err)
-	script, err := namespaceNATScript(rules, host, peer, published, nil, nil, plan.Policy)
+	nat, err := buildNamespaceNATIR(rules, host, peer, published, nil, nil, plan.Policy)
 	nftRequire(t, err)
-	return nftScenario{script, state{Index: 1, Policy: &plan.Policy, PublishedTCP: published, PublishedTCPRanges: ranges,
+	return nftScenario{rules, nat, state{Index: 1, Policy: &plan.Policy, PublishedTCP: published, PublishedTCPRanges: ranges,
 		Receipt: firecracker.NetworkReceipt{Generation: 2, PolicyDigest: plan.Policy.Digest, PlanDigest: rules.Digest}}}
+}
+
+func TestNamespaceIRGoldenAndNetlinkEquivalence(t *testing.T) {
+	v4 := networkConfig()
+	v4.Egress.Mode = egress.Allow
+	v4.Egress.DNSServers = []netip.Addr{netip.MustParseAddr("192.0.2.53")}
+	v4.Egress.Infrastructure = []egress.Rule{endpointRule(guestHostAlias, 8443), endpointRule(hostStorageTarget, 8443)}
+	direct := firecracker.NetworkRequest{
+		Request: egress.Request{Internet: new(true)},
+		Storage: []firecracker.StorageEndpoint{{Address: "host", Port: 8443}},
+	}
+	v6 := networkConfig()
+	v6.Egress.IPv6.Enabled = true
+	v6.NetworkIPv6 = &firecracker.RoutedIPv6{
+		GuestPrefix: netip.MustParsePrefix("2001:db8:100::/48"), UplinkPrefix: netip.MustParsePrefix("2001:db8:200::/112"),
+	}
+	v6.Egress.Mode = egress.Allowlist
+	v6.Egress.DNSServers = v4.Egress.DNSServers
+	v6.Egress.Rules = []egress.Rule{
+		{CIDR: netip.MustParsePrefix("2001:db8:300::/65"), Protocol: egress.UDP, Ports: []egress.PortRange{{2000, 2010}, {65530, 65535}}},
+	}
+	v6.Egress.Domains = []egress.DomainRule{
+		{Domain: "*.example.com", Protocol: egress.TCP, Ports: []egress.PortRange{{443, 443}, {8443, 8443}}},
+	}
+	dual := firecracker.NetworkRequest{Request: egress.Request{
+		Native: &egress.Selection{Mode: egress.Allowlist, Rules: v6.Egress.Rules, Domains: v6.Egress.Domains},
+	}}
+	brokerConfig := brokerTestJailConfig()
+	broker := firecracker.NetworkRequest{Request: egress.Request{
+		Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: brokerConfig.Egress.CredentialRoutes},
+	}}
+
+	for _, tc := range []struct {
+		name string
+		make func(*testing.T) nftScenario
+	}{
+		{"IPv4InfrastructureAndDirectDNS", func(t *testing.T) nftScenario { return compileNFTScenario(t, v4, direct, nil, 1) }},
+		{"RouteIPv6AndBothDomainFamilies", func(t *testing.T) nftScenario { return compileNFTScenario(t, v6, dual, nil, 1) }},
+		{"ProtectedDomainSetsAndPreservePublished", func(t *testing.T) nftScenario { s, _ := domainNFTScenario(t, 2); return s }},
+		{"BrokerPortsAndDNSProxy", func(t *testing.T) nftScenario {
+			return compileNFTScenario(t, brokerConfig, broker, []uint16{19443, 443}, 1)
+		}},
+		{"AllPorts", func(t *testing.T) nftScenario {
+			return publishedNFTScenario(t, v4, []egress.PortRange{{1, 65535}})
+		}},
+		{"DualStackMixedPublications", func(t *testing.T) nftScenario {
+			return publishedNFTScenario(t, v6, []egress.PortRange{{3000, 3010}, {3005, 3020}, {65534, 65535}})
+		}},
+		{"RangeWithOnePort", func(t *testing.T) nftScenario {
+			return publishedNFTScenario(t, v4, []egress.PortRange{{49983, 49983}})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := tc.make(t)
+			want, err := parseNamespaceNFTScript(s.script())
+			nftRequire(t, err)
+			got, err := lowerNamespaceIRNetlink(s.plan.IR, s.nat)
+			nftRequire(t, err)
+			if !reflect.DeepEqual(got, want) {
+				for i := range min(len(got.rules), len(want.rules)) {
+					if !reflect.DeepEqual(got.rules[i], want.rules[i]) {
+						t.Fatalf("netlink rule %d in %s differs from the version 1 script", i, want.rules[i].Chain.Name)
+					}
+				}
+				t.Fatalf("netlink spec differs from the version 1 script (tables/chains/sets/counters or rule count)")
+			}
+		})
+	}
 }
 
 func TestPublishedTCPNamespaceRanges(t *testing.T) {
@@ -210,7 +297,7 @@ func TestPublishedTCPNamespaceRanges(t *testing.T) {
 		{[]egress.PortRange{{1, 65535}}, "1-65535"},
 		{[]egress.PortRange{{9000, 9001}, {8080, 8080}, {9001, 9100}, {65535, 65535}}, "{ 8080, 9000-9100, 49983, 65535 }"},
 	} {
-		script := publishedNFTScenario(t, networkConfig(), tc.ranges).script
+		script := publishedNFTScenario(t, networkConfig(), tc.ranges).script()
 		if strings.Count(script, "tcp dport "+tc.match) != 2 || !strings.Contains(script, "tcp dport "+tc.match+" dnat ip to 172.30.0.2;") {
 			t.Fatalf("filter and DNAT do not share one port-preserving match: %s", script)
 		}
@@ -245,7 +332,8 @@ func TestPublishedTCPNamespaceRanges(t *testing.T) {
 
 func TestNamespaceNFTParserFailsClosed(t *testing.T) {
 	fixture, _ := domainNFTScenario(t, 1)
-	_, err := parseNamespaceNFTScript(fixture.script)
+	script := fixture.script()
+	_, err := parseNamespaceNFTScript(script)
 	nftRequire(t, err)
 	for _, mutation := range [][2]string{
 		{"add table inet cellglen_egress", "add table inet unknown"},
@@ -268,16 +356,16 @@ func TestNamespaceNFTParserFailsClosed(t *testing.T) {
 		{"dnat ip to", "snat ip to"},
 		{"masquerade;", "masquerade; accept;"},
 	} {
-		changed := strings.Replace(fixture.script, mutation[0], mutation[1], 1)
-		if changed == fixture.script {
+		changed := strings.Replace(script, mutation[0], mutation[1], 1)
+		if changed == script {
 			t.Fatalf("missing fixture: %s", mutation[0])
 		}
 		if _, err := parseNamespaceNFTScript(changed); err == nil {
 			t.Errorf("accepted mutation %q", mutation)
 		}
 	}
-	for _, script := range []string{"", "flush ruleset\n" + fixture.script, fixture.script + "unexpected\n", fixture.script + fixture.script, strings.TrimSuffix(fixture.script, "}\n")} {
-		if _, err := parseNamespaceNFTScript(script); err == nil {
+	for _, bad := range []string{"", "flush ruleset\n" + script, script + "unexpected\n", script + script, strings.TrimSuffix(script, "}\n")} {
+		if _, err := parseNamespaceNFTScript(bad); err == nil {
 			t.Error("accepted malformed transaction")
 		}
 	}
@@ -336,7 +424,7 @@ func TestNamespaceInstallWireOperations(t *testing.T) {
 		{"fresh-conflict", true, true, []tableOp{{unix.NFT_MSG_NEWTABLE, request | netlink.Excl}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			spec, err := parseNamespaceNFTScript(scenario.script)
+			spec, err := lowerNamespaceIRNetlink(scenario.plan.IR, scenario.nat)
 			nftRequire(t, err)
 			batches := 0
 			conn, err := nftables.New(nftables.WithTestDial(func(msgs []netlink.Message) ([]netlink.Message, error) {
@@ -506,7 +594,7 @@ func testNFTFreshTableCollisions(t *testing.T) {
 				nftRequire(t, nft("flush ruleset\nadd table "+table+"\nadd chain "+table+" untouched\n"))
 				before, err := observeNFT("ruleset")
 				nftRequire(t, err)
-				if err := InstallFreshNamespace(scenario.script, native); err == nil || native && !errors.Is(err, unix.EEXIST) {
+				if err := InstallFreshNamespacePlan(scenario.plan, scenario.nat, native); err == nil || native && !errors.Is(err, unix.EEXIST) {
 					t.Fatalf("fresh install did not reject preexisting %s: %v", table, err)
 				}
 				after, err := observeNFT("ruleset")
@@ -523,20 +611,20 @@ func testNFTRulesetParity(t *testing.T) {
 	check := func(t *testing.T, scenario nftScenario, fresh bool) {
 		t.Helper()
 		conn := nftTestReader(t)
-		t.Setenv(nftBackendEnv, "netlink")
+		nativePlan := scenario.plan
+		nativePlan.NamespaceNFT, nativePlan.PublishedTCPMatch = "", ""
 		if fresh {
-			nftRequire(t, InstallFreshNamespace(scenario.script, true))
+			nftRequire(t, InstallFreshNamespacePlan(nativePlan, scenario.nat, true))
 		} else {
-			nftRequire(t, replaceNamespacePolicy("", scenario.script))
+			nftRequire(t, replaceNamespacePlan(nativePlan, scenario.nat, true))
 		}
 		native := canonicalRuleset(t, scenario.slot)
 		observed := nftNamespaceObservation(t, conn, scenario.slot)
 		nftRequire(t, nft("flush ruleset\n"))
-		t.Setenv(nftBackendEnv, "cli")
 		if fresh {
-			nftRequire(t, InstallFreshNamespace(scenario.script, false))
+			nftRequire(t, InstallFreshNamespacePlan(scenario.plan, scenario.nat, false))
 		} else {
-			nftRequire(t, replaceNamespacePolicy("", scenario.script))
+			nftRequire(t, replaceNamespacePlan(scenario.plan, scenario.nat, false))
 		}
 		sameNFTBytes(t, native, canonicalRuleset(t, scenario.slot))
 		if cli := nftNamespaceObservation(t, conn, scenario.slot); !bytes.Equal(observed, cli) {
@@ -569,11 +657,13 @@ func testNFTRulesetParity(t *testing.T) {
 	fresh("Allowlist", numeric)
 	// Real admission subtracts protected space from /0. Exercise the raw
 	// /0 compiler construct in isolation as well, without broadening a plan.
-	zero := numeric
-	zero.script = strings.Replace(numeric.script, "203.0.113.0/25", "0.0.0.0/0", 1)
-	if zero.script == numeric.script {
-		t.Fatal("missing /25 fixture")
-	}
+	zero := numeric.alterAllowRule(t, func(r *egress.AllowRuleIR) bool {
+		if r.CIDR != netip.MustParsePrefix("203.0.113.0/25") {
+			return false
+		}
+		r.CIDR = netip.MustParsePrefix("0.0.0.0/0")
+		return true
+	})
 	fresh("ZeroPrefix", zero)
 	domain, _ := domainNFTScenario(t, 1)
 	fresh("Domain", domain)
@@ -595,7 +685,7 @@ func testNFTRulesetParity(t *testing.T) {
 	fresh("DualStackDomain", compileNFTScenario(t, v6, firecracker.NetworkRequest{Request: egress.Request{Internet: new(true), AllowDomains: []string{"api.example.com"}}}, nil, 1))
 	t.Run("LiveGen1ToGen2", func(t *testing.T) {
 		nftRequire(t, nft("flush ruleset\n"))
-		nftRequire(t, InstallFreshNamespace(domain.script, true))
+		nftRequire(t, InstallFreshNamespacePlan(domain.plan, domain.nat, true))
 		nftRequire(t, applyDomainLeaseScriptNetlink(t.Context(), leaseScript(t, "cg_d4_0000", "198.51.100.10", time.Minute)))
 		nftRequire(t, nft("add chain inet cellglen_egress stale\nadd counter inet cellglen_egress stale\nadd set inet cellglen_egress stale { type ipv4_addr; }\n"))
 		if len(readNFTLeaseSet(t, "cg_d4_0000", "ipv4")) == 0 {
@@ -604,7 +694,7 @@ func testNFTRulesetParity(t *testing.T) {
 		updated, _ := domainNFTScenario(t, 2)
 		// Force the very last NAT rule to fail at commit. Earlier table
 		// replacements must roll back, including all active Gen 1 leases.
-		spec, err := parseNamespaceNFTScript(updated.script)
+		spec, err := lowerNamespaceIRNetlink(updated.plan.IR, updated.nat)
 		nftRequire(t, err)
 		spec.rules[len(spec.rules)-1].Chain = &nftables.Chain{Name: "missing"}
 		writer, err := newNFTWriter()
@@ -879,7 +969,7 @@ func testNFTDomainLeaseTransactions(t *testing.T) {
 	const name, first, sibling = "cg_d4_0000", "198.51.100.10", "198.51.100.20"
 	scenario, dp := domainNFTScenario(t, 1)
 	nftRequire(t, nft("flush ruleset\n"))
-	nftRequire(t, InstallFreshNamespace(scenario.script, true))
+	nftRequire(t, InstallFreshNamespacePlan(scenario.plan, scenario.nat, true))
 	installTestLeases(t, &scenario.slot, dp, 45*time.Second, first, sibling)
 	before := readNFTLeaseSet(t, name, "ipv4")
 	installTestLeases(t, &scenario.slot, dp, 13215*time.Millisecond, first)
@@ -968,7 +1058,7 @@ add counter inet cellglen_egress allowed_flows
 func testNFTEnforcement(t *testing.T) {
 	nftRequire(t, nft("flush ruleset\n"))
 	scenario, dp := domainNFTScenario(t, 1)
-	nftRequire(t, InstallFreshNamespace(scenario.script, true))
+	nftRequire(t, InstallFreshNamespacePlan(scenario.plan, scenario.nat, true))
 	conn := nftTestReader(t)
 	baseline := nftNamespaceObservation(t, conn, scenario.slot)
 	reject := func(slot state, want string) {
@@ -991,12 +1081,12 @@ func testNFTEnforcement(t *testing.T) {
 	overdue.DomainLeases = cloneDomainLeaseJournal(scenario.slot.DomainLeases)
 	overdue.DomainLeases.Committed[0].Timeout = 20 * time.Second
 	reject(overdue, "intent deadline")
-	nftRequire(t, replaceNamespacePolicy("", scenario.script))
+	nftRequire(t, replaceNamespacePlan(scenario.plan, scenario.nat, true))
 	nftRequire(t, nft("add table ip rogue\n"))
 	reject(scenario.slot, "installed network policy mismatch")
 	nftRequire(t, nft("delete table ip rogue\ndelete table arp cellglen_egress\n"))
 	reject(scenario.slot, "nft projection inspection unavailable")
-	nftRequire(t, replaceNamespacePolicy("", scenario.script))
+	nftRequire(t, replaceNamespacePlan(scenario.plan, scenario.nat, true))
 	if !bytes.Equal(baseline, nftNamespaceObservation(t, conn, scenario.slot)) {
 		t.Fatal("replacement changed identity")
 	}
@@ -1004,18 +1094,25 @@ func testNFTEnforcement(t *testing.T) {
 	if bytes.Equal(baseline, nftNamespaceObservation(t, conn, scenario.slot)) {
 		t.Fatal("extra rule not detected")
 	}
-	nftRequire(t, replaceNamespacePolicy("", strings.Replace(scenario.script, "443, 8443", "443, 8444", 1)))
+	tampered := scenario.alterAllowRule(t, func(r *egress.AllowRuleIR) bool {
+		if !slices.Equal(r.Ports, []egress.PortRange{{443, 443}, {8443, 8443}}) {
+			return false
+		}
+		r.Ports = []egress.PortRange{{443, 443}, {8444, 8444}}
+		return true
+	})
+	nftRequire(t, replaceNamespacePlan(tampered.plan, tampered.nat, true))
 	if bytes.Equal(baseline, nftNamespaceObservation(t, conn, scenario.slot)) {
 		t.Fatal("anonymous port set tampering not detected")
 	}
 	nftRequire(t, nft("add set inet cellglen_egress cg_d4_9999 { type ipv4_addr; flags timeout; size 32; }\n"))
 	reject(scenario.slot, "unrecorded generated")
-	nftRequire(t, nft("flush ruleset\n"+strings.Replace(scenario.script, "size 32", "size 31", 1)))
+	nftRequire(t, nft("flush ruleset\n"+strings.Replace(scenario.script(), "size 32", "size 31", 1)))
 	reject(scenario.slot, "metadata mismatch")
 	noDomains := compileNFTScenario(t, networkConfig(), firecracker.NetworkRequest{}, nil, 1)
-	nftRequire(t, replaceNamespacePolicy("", noDomains.script))
+	nftRequire(t, replaceNamespacePlan(noDomains.plan, noDomains.nat, true))
 	reject(scenario.slot, "missing expected generated")
-	nftRequire(t, replaceNamespacePolicy("", scenario.script))
+	nftRequire(t, replaceNamespacePlan(scenario.plan, scenario.nat, true))
 	nftRequire(t, nft("add set inet cellglen_egress extra { type ipv4_addr; }\n"))
 	empty := nftNamespaceObservation(t, conn, scenario.slot)
 	nftRequire(t, nft("add element inet cellglen_egress extra { 198.51.100.50 }\n"))
@@ -1049,7 +1146,9 @@ func testNFTDigestCache(t *testing.T) {
 	install := func() {
 		t.Helper()
 		nftRequire(t, createNetNSNative(name))
-		nftRequire(t, inNetworkNamespace(name, func() error { return InstallFreshNamespace(scenario.script, true) }))
+		nftRequire(t, inNetworkNamespace(name, func() error {
+			return InstallFreshNamespacePlan(scenario.plan, scenario.nat, true)
+		}))
 	}
 	install()
 	defer deleteNetNSNative(name)
@@ -1183,7 +1282,9 @@ func testNFTDigestCache(t *testing.T) {
 		if got := observe(s, 1, false); got == baseline || entry().nsNFTGen == before.nsNFTGen {
 			t.Fatal("slot rule mutation did not change generation and enforcement digest")
 		}
-		nftRequire(t, inNetworkNamespace(name, func() error { return replaceNamespacePolicy("", scenario.script) }))
+		nftRequire(t, inNetworkNamespace(name, func() error {
+			return replaceNamespacePlan(scenario.plan, scenario.nat, true)
+		}))
 		unchanged(1)
 		unchanged(0)
 	})

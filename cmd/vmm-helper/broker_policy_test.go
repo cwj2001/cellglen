@@ -50,10 +50,11 @@ func TestTransparentBrokerPlanCompileAndMultiPortNATDNAT(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compileNetwork non-broker: %v", err)
 	}
-	nonBrokerScript, err := namespaceNATScript(nonBrokerNFT, host, peer, []uint16{49983}, nonBrokerPlan.HostStoragePorts, nil, nonBrokerPlan.Policy)
+	nonBrokerNAT, err := buildNamespaceNATIR(nonBrokerNFT, host, peer, []uint16{49983}, nonBrokerPlan.HostStoragePorts, nil, nonBrokerPlan.Policy)
 	if err != nil {
 		t.Fatal(err)
 	}
+	nonBrokerScript := namespacePlanScript(nonBrokerNFT, nonBrokerNAT)
 	if strings.Contains(nonBrokerScript, "18080") || strings.Contains(nonBrokerScript, "dport 53") {
 		t.Fatalf("non-broker netns script unexpectedly referenced broker/DNS DNAT:\n%s", nonBrokerScript)
 	}
@@ -83,10 +84,11 @@ func TestTransparentBrokerPlanCompileAndMultiPortNATDNAT(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	brokerScript, err := namespaceNATScript(brokerNFT, host, peer, []uint16{49983}, brokerPlan.HostStoragePorts, brokerPorts, brokerPlan.Policy)
+	brokerNAT, err := buildNamespaceNATIR(brokerNFT, host, peer, []uint16{49983}, brokerPlan.HostStoragePorts, brokerPorts, brokerPlan.Policy)
 	if err != nil {
 		t.Fatal(err)
 	}
+	brokerScript := namespacePlanScript(brokerNFT, brokerNAT)
 	for _, want := range []string{
 		`iifname "tap0" ip daddr 172.30.0.1 udp dport 53 dnat ip to ` + host + `:15353;`,
 		`iifname "tap0" ip daddr 172.30.0.1 tcp dport 53 dnat ip to ` + host + `:15353;`,
@@ -123,11 +125,11 @@ func TestTransparentBrokerPlanCompileAndMultiPortNATDNAT(t *testing.T) {
 	if _, err := compileNetwork(cfg, 1, conflictPlan, inv, []uint16{49983}); err == nil {
 		t.Fatal("compileNetwork accepted host storage port 19443 colliding with credentialBrokerPorts")
 	}
-	if _, err := namespaceNATScript(brokerNFT, host, peer, nil, []uint16{19443}, []uint16{443, 19443}, brokerPlan.Policy); err == nil {
-		t.Fatal("namespaceNATScript accepted host storage port colliding with broker port")
+	if _, err := buildNamespaceNATIR(brokerNFT, host, peer, []uint16{49983}, []uint16{19443}, []uint16{443, 19443}, brokerPlan.Policy); err == nil {
+		t.Fatal("NAT IR accepted host storage port colliding with broker port")
 	}
-	if _, err := namespaceNATScript(brokerNFT, host, peer, nil, nil, []uint16{53}, brokerPlan.Policy); err == nil {
-		t.Fatal("namespaceNATScript accepted broker port 53 colliding with slot DNS proxy")
+	if _, err := buildNamespaceNATIR(brokerNFT, host, peer, []uint16{49983}, nil, []uint16{53}, brokerPlan.Policy); err == nil {
+		t.Fatal("NAT IR accepted broker port 53 colliding with slot DNS proxy")
 	}
 
 	// 5. Dynamic names are accepted by default, but explicit opt-out restores

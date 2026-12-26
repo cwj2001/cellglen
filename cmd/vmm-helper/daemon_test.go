@@ -1285,11 +1285,11 @@ func TestPartitionNamespaceRulesetKernelParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s compileNetwork: %v", label, err)
 		}
-		script, err := namespaceNATScript(compiled, host, peer, []uint16{8080}, netPlan.HostStoragePorts, nil, netPlan.Policy)
+		nat, err := buildNamespaceNATIR(compiled, host, peer, []uint16{8080}, netPlan.HostStoragePorts, nil, netPlan.Policy)
 		if err != nil {
-			t.Fatalf("%s namespaceNATScript: %v", label, err)
+			t.Fatalf("%s buildNamespaceNATIR: %v", label, err)
 		}
-		if err := nft("flush ruleset\n" + script); err != nil {
+		if err := nft("flush ruleset\n" + namespacePlanScript(compiled, nat)); err != nil {
 			t.Fatalf("%s install real namespace nft ruleset: %v", label, err)
 		}
 

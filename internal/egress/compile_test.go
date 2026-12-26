@@ -1,6 +1,9 @@
 package egress
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"os"
@@ -21,21 +24,55 @@ func compiled(t *testing.T, c Ceiling, policy Captured, top Topology) RulesetPla
 	return p
 }
 
-func TestCompileDenyGolden(t *testing.T) {
+func TestNamespaceIRGoldenAndNetlinkEquivalence(t *testing.T) {
 	c := ceiling(Deny)
 	captured := resolved(t, c, Request{})
-	p := compiled(t, c, captured, topology())
+	top := topology()
 	golden, err := os.ReadFile("testdata/deny.nft")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.NamespaceNFT != string(golden) {
-		t.Fatalf("unexpected ruleset:\n%s", p.NamespaceNFT)
+	// Hash the checked-in golden using the v1 receipt's original wire shape,
+	// independently of the current RulesetPlan type and digest implementation.
+	legacy := struct {
+		CompilerVersion int
+		PolicyDigest    string
+		Digest          string
+		NamespaceNFT    string
+		Rules           []RuleIdentity
+	}{1, captured.Digest, "", string(golden), []RuleIdentity{{0, "terminal-deny", "deny"}}}
+	wire, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if p.PolicyDigest != captured.Digest || !validDigest(p.Digest) || p.CompilerVersion != CompilerVersion || len(p.Rules) != 1 || p.Rules[0].Class != "deny" {
-		t.Fatalf("invalid plan identity: %+v", p)
+	h := sha256.Sum256(wire)
+	legacy.Digest = hex.EncodeToString(h[:])
+
+	ir, err := CompileIR(c, captured, top)
+	if err != nil {
+		t.Fatal(err)
 	}
-	again := compiled(t, c, captured, topology())
+	reconstructedIR, err := ReconstructIR(captured, top)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconstructedPlan, err := Reconstruct(captured, top)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := compiled(t, c, captured, top)
+	for _, plan := range []RulesetPlan{p, reconstructedPlan, ir.ToRulesetPlan(), reconstructedIR.ToRulesetPlan()} {
+		if plan.IR == nil || plan.IR.RenderNFT() != string(golden) || plan.NamespaceNFT != string(golden) {
+			t.Fatalf("unexpected ruleset:\n%s", plan.NamespaceNFT)
+		}
+		if plan.PolicyDigest != captured.Digest || plan.Digest != legacy.Digest || plan.CompilerVersion != 1 || len(plan.Rules) != 1 || plan.Rules[0].Class != "deny" {
+			t.Fatalf("invalid v1 plan identity: %+v", plan)
+		}
+		if !same(legacy, plan) {
+			t.Fatal("IR changed the v1 JSON projection")
+		}
+	}
+	again := compiled(t, c, captured, top)
 	if !same(p, again) {
 		t.Fatal("nondeterministic plan")
 	}
