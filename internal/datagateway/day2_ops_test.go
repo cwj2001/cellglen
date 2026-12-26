@@ -131,7 +131,7 @@ func TestGatewayTLSWatchRejectsInvalidKeys(t *testing.T) {
 		defer cancel()
 		hup := make(chan os.Signal, 1)
 		failures := 0
-		go g.WatchTLS(ctx, time.Minute, hup, func(error) { failures++ })
+		go g.WatchCredentials(ctx, "", time.Minute, hup, func(error) { failures++ })
 		synctest.Wait()
 		first, _ := g.tls.GetCertificate(nil)
 		client, _ := g.clientCert.GetClientCertificate(nil)

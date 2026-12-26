@@ -481,6 +481,10 @@ func coordinated(r *Result, c server.Config, nodes []nodeagent.Config, g datagat
 			r.reject("node", i, "role_or_cluster_mismatch")
 			continue
 		}
+		if len(n.StreamVerifyKeys) != 0 && n.StreamVerifyKeys[c.StreamSigningKeyID] == "" {
+			r.reject("node", i, "stream_signer_mismatch")
+			continue
+		}
 		management, managementPort, _ := origin(n.ControlPlaneURL)
 		if controllerOrigin == "" {
 			controllerOrigin = management
@@ -545,7 +549,8 @@ func coordinated(r *Result, c server.Config, nodes []nodeagent.Config, g datagat
 		return
 	}
 	if controllerDirectory {
-		if c.StreamSigningKeyFile == "" || !controlstreams.AllowsName(c.DataGatewayIdentities, g.GatewayIdentity) ||
+		if c.StreamSigningKeyFile == "" || g.StreamVerifyKeys[c.StreamSigningKeyID] == "" ||
+			!controlstreams.AllowsName(c.DataGatewayIdentities, g.GatewayIdentity) ||
 			!trustsController(g.ControllerIdentities, c.ControllerIdentity, controllers) {
 			r.reject("gateway", 0, "gateway_directory_mismatch")
 			return

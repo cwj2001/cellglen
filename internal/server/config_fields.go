@@ -218,12 +218,17 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	var err error
 	cfg.defaultControllerIdentity()
 	if cfg.StreamSigningKeyFile != "" {
-		if cfg.ClusterID == "" || cfg.TLS == nil || len(cfg.ControlPlaneURLs) == 0 || !filepath.IsAbs(cfg.StreamSigningKeyFile) || filepath.Clean(cfg.StreamSigningKeyFile) != cfg.StreamSigningKeyFile {
+		if cfg.ClusterID == "" || cfg.TLS == nil || len(cfg.ControlPlaneURLs) == 0 || !filepath.IsAbs(cfg.StreamSigningKeyFile) || filepath.Clean(cfg.StreamSigningKeyFile) != cfg.StreamSigningKeyFile || cfg.StreamSigningKeyFile == "/" {
 			return cfg, errors.New("stream signing requires TLS, clusterId, controlPlaneUrls and a private absolute key file")
 		}
 		if cfg.StreamSigningKeyID == "" {
-			cfg.StreamSigningKeyID = "default"
+			cfg.StreamSigningKeyID = controlstreams.DefaultSignerKeyID
 		}
+		if err := controlstreams.ValidateSigner(cfg.StreamSigningKeyID, cfg.PreviousStreamVerifyKeys); err != nil {
+			return cfg, err
+		}
+	} else if cfg.StreamSigningKeyID != "" || len(cfg.PreviousStreamVerifyKeys) != 0 {
+		return cfg, errors.New("stream signer options require streamSigningKeyFile")
 	}
 	if cfg.SecretsKeyFile != "" && (!filepath.IsAbs(cfg.SecretsKeyFile) || filepath.Clean(cfg.SecretsKeyFile) != cfg.SecretsKeyFile || cfg.SecretsKeyFile == "/") {
 		return cfg, errors.New("secretsKeyFile must be a canonical absolute path")

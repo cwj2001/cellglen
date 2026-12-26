@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -30,7 +31,24 @@ type identityStream struct {
 	mu       sync.Mutex
 	current  atomic.Pointer[signedMembership]
 	unsigned atomic.Pointer[controlstreams.IdentityTopologySnapshot]
-	key      ed25519.PrivateKey
+	signer   *streamSigner // Protected by mu, including private key destruction.
+	closed   bool
+}
+
+type streamSigner struct {
+	key        ed25519.PrivateKey
+	id, path   string
+	verifyKeys map[string]string
+}
+
+func (stream *identityStream) close() {
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	stream.closed = true
+	if stream.signer != nil {
+		clear(stream.signer.key)
+		stream.signer = nil
+	}
 }
 
 func identityConfig(cfg *Config) controlstreams.IdentityTopologySnapshot {
@@ -38,7 +56,7 @@ func identityConfig(cfg *Config) controlstreams.IdentityTopologySnapshot {
 		SchemaVersion: 1, ClusterID: cfg.ClusterID, ControlPlaneURLs: cfg.ControlPlaneURLs,
 		ControllerIdentities:  controlstreams.Controllers(cfg.ControllerIdentity, cfg.ControllerIdentities),
 		DataGatewayIdentities: cfg.DataGatewayIdentities, MetricsIdentity: cfg.MetricsIdentity,
-		RevokedSerials: cfg.RevokedSerials, SignerKeyID: cfg.StreamSigningKeyID,
+		RevokedSerials: cfg.RevokedSerials,
 	}
 }
 
@@ -97,27 +115,48 @@ func (s *Server) streamPeer(r *http.Request, directory bool) (string, bool) {
 	return id, ok
 }
 
-func loadStreamSigningKey(path string) (ed25519.PrivateKey, error) {
-	b, err := core.ReadPrivateReloadFile(path)
+// ReadStreamSigningSeed loads an owned 0600 raw or base64 Ed25519 seed.
+// The caller must clear the returned bytes after use.
+func ReadStreamSigningSeed(path string) ([]byte, error) {
+	raw, err := core.ReadPrivateReloadFile(path)
 	if err != nil {
 		return nil, errors.New("cannot read private stream signing key")
 	}
-	defer clear(b)
-	if len(b) != ed25519.SeedSize {
-		b, err = base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
-		defer clear(b)
+	if len(raw) == ed25519.SeedSize {
+		return raw, nil
 	}
-	if err != nil || len(b) != ed25519.SeedSize {
+	defer clear(raw)
+	encoded := bytes.TrimSpace(raw)
+	seed := make([]byte, base64.StdEncoding.DecodedLen(len(encoded)))
+	n, err := base64.StdEncoding.Decode(seed, encoded)
+	if err != nil || n != ed25519.SeedSize {
+		clear(seed)
 		return nil, errors.New("stream signing key must be an Ed25519 seed")
 	}
-	return ed25519.NewKeyFromSeed(b), nil
+	return seed[:n], nil
+}
+
+func loadStreamSigner(cfg *Config) (*streamSigner, error) {
+	seed, err := ReadStreamSigningSeed(cfg.StreamSigningKeyFile)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(seed)
+	key := ed25519.NewKeyFromSeed(seed)
+	keys, err := controlstreams.SignerVerifyKeys(cfg.StreamSigningKeyID, key.Public().(ed25519.PublicKey), cfg.PreviousStreamVerifyKeys)
+	if err != nil {
+		clear(key)
+		return nil, err
+	}
+	return &streamSigner{key: key, id: cfg.StreamSigningKeyID, path: cfg.StreamSigningKeyFile, verifyKeys: keys}, nil
 }
 
 // Hash only the mounted authority declaration. Roles and serials are sets;
 // endpoint order matters for failover. Never include the clock, live directory,
 // accumulated revocations or signer bytes in this restart comparison.
-func bootstrapDigest(cfg *Config) (string, error) {
+func bootstrapDigest(cfg *Config, legacySignerID string) (string, error) {
 	canonical := identityConfig(cfg)
+	canonical.SignerKeyID = legacySignerID
 	byIdentity := func(a, b controlstreams.RoleIdentity) int {
 		if n := strings.Compare(a.CommonName, b.CommonName); n != 0 {
 			return n
@@ -139,32 +178,66 @@ func bootstrapDigest(cfg *Config) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func (s *Server) initIdentityStream(ctx context.Context) error {
-	if s.cfg.StreamSigningKeyFile == "" {
+// Stage the entire signer off-lock. Only a verified, committed head can make
+// the candidate live. Credential ticks must not reapply the mounted roles.
+func (s *Server) reloadIdentity(ctx context.Context, cfg *Config, applyRoles bool) error {
+	stream := &s.identityStream
+	if (cfg.StreamSigningKeyFile == "") != (s.cfg.StreamSigningKeyFile == "") {
+		return errors.New("enabling or disabling stream signing requires restart")
+	}
+	if cfg.StreamSigningKeyFile == "" {
+		if applyRoles {
+			next := identityConfig(cfg)
+			stream.unsigned.Store(&next)
+		}
 		return nil
 	}
-	key, err := loadStreamSigningKey(s.cfg.StreamSigningKeyFile)
+	candidate, err := loadStreamSigner(cfg)
 	if err != nil {
 		return err
 	}
-	s.identityStream.key = key
-	return s.refreshIdentity(ctx, &s.cfg)
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	defer func() {
+		if stream.signer != candidate {
+			clear(candidate.key)
+		}
+	}()
+	if stream.closed {
+		return errors.New("identity stream closed")
+	}
+	active := stream.signer
+	if active != nil && candidate.id == active.id && candidate.path == active.path && maps.Equal(candidate.verifyKeys, active.verifyKeys) {
+		if !applyRoles {
+			return nil
+		}
+		return s.refreshIdentityLocked(ctx, cfg, active)
+	}
+	if !applyRoles {
+		cfg = nil
+	}
+	return s.refreshIdentityLocked(ctx, cfg, candidate)
 }
 
 // Membership has a distinct store, writer lock and wakeup channel. A slow or
 // rejected governance change never delays fence publication. Directory entries
 // come only from authenticated owners and the versioned registry snapshot.
 func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
+	if cfg != nil {
+		return s.reloadIdentity(ctx, cfg, true)
+	}
 	stream := &s.identityStream
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	if stream.key == nil {
-		if cfg != nil {
-			next := identityConfig(cfg)
-			stream.unsigned.Store(&next)
-		}
+	if stream.signer == nil {
 		return nil
 	}
+	return s.refreshIdentityLocked(ctx, nil, stream.signer)
+}
+
+func (s *Server) refreshIdentityLocked(ctx context.Context, cfg *Config, signer *streamSigner) error {
+	stream := &s.identityStream
+	rotating := stream.signer != nil && signer != stream.signer
 	previous := stream.current.Load()
 	var directory *NodeDirectorySnapshot
 	if s.directory != nil {
@@ -174,7 +247,7 @@ func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
 	if directory != nil {
 		dirRev = directory.Revision
 	}
-	if cfg == nil && previous != nil && previous.full.DirectoryRevision == dirRev {
+	if cfg == nil && !rotating && previous != nil && previous.full.DirectoryRevision == dirRev {
 		return nil
 	}
 	stored, err := s.policy.db.IdentityHead(ctx, s.cfg.ClusterID)
@@ -182,8 +255,7 @@ func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
 		return err
 	}
 	if stored.Revision > 0 {
-		public := stream.key.Public().(ed25519.PublicKey)
-		if err := stored.Verify(map[string]string{stored.SignerKeyID: base64.StdEncoding.EncodeToString(public)}, s.cfg.ClusterID); err != nil {
+		if err := stored.Verify(signer.verifyKeys, s.cfg.ClusterID); err != nil {
 			return err
 		}
 	}
@@ -194,7 +266,7 @@ func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
 	var record bool
 	applyConfig := cfg != nil
 	if cfg != nil && previous == nil {
-		digest, err = bootstrapDigest(cfg)
+		digest, err = bootstrapDigest(cfg, "")
 		if err != nil {
 			return err
 		}
@@ -204,6 +276,19 @@ func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
 			applyConfig, record, err = s.policy.db.IdentityBootstrap(ctx, s.cfg.ClusterID, digest)
 			if err != nil {
 				return err
+			}
+			// v0.8 included the signer ID in this per-replica marker.
+			// Migrate an unchanged mount without undoing a newer live role
+			// declaration just because the signing key was rotated.
+			if applyConfig {
+				legacy, err := bootstrapDigest(cfg, stored.SignerKeyID)
+				if err != nil {
+					return err
+				}
+				applyConfig, _, err = s.policy.db.IdentityBootstrap(ctx, s.cfg.ClusterID, legacy)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -225,7 +310,9 @@ func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
 	} else {
 		s.populateIdentityDirectory(&next, directory, dirRev)
 	}
-	same := stored.Revision != 0 && stored.DirectoryRevision == next.DirectoryRevision &&
+	// The previous signer may authenticate a stored head, never a new write.
+	next.SignerKeyID = signer.id
+	same := !rotating && stored.Revision != 0 && stored.DirectoryRevision == next.DirectoryRevision &&
 		slices.Equal(stored.NodeDirectory, next.NodeDirectory) && maps.Equal(stored.FencedIncarnations, next.FencedIncarnations) &&
 		slices.Equal(stored.ControlPlaneURLs, next.ControlPlaneURLs) && slices.Equal(stored.ControllerIdentities, next.ControllerIdentities) &&
 		slices.Equal(stored.DataGatewayIdentities, next.DataGatewayIdentities) && slices.Equal(stored.RevokedSerials, next.RevokedSerials) &&
@@ -235,7 +322,7 @@ func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
 	} else {
 		next.Revision = stored.Revision + 1
 		next.IssuedAt = time.Now().UTC()
-		if err := next.Sign(stream.key); err != nil {
+		if err := next.Sign(signer.key); err != nil {
 			return err
 		}
 	}
@@ -247,7 +334,7 @@ func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	return stream.install(next)
+	return stream.install(next, signer)
 }
 
 func (s *Server) populateIdentityDirectory(next *controlstreams.IdentityTopologySnapshot, directory *NodeDirectorySnapshot, dirRev uint64) {
@@ -274,17 +361,23 @@ func (s *Server) populateIdentityDirectory(next *controlstreams.IdentityTopology
 
 // install is serialized with the CAS writer. The directory projection gets
 // its own signature; omitting fields from a full signed response is not safe.
-func (stream *identityStream) install(next controlstreams.IdentityTopologySnapshot) error {
+func (stream *identityStream) install(next controlstreams.IdentityTopologySnapshot, signer *streamSigner) error {
 	previous := stream.current.Load()
 	if previous != nil && previous.full.Revision >= next.Revision {
 		return nil
 	}
 	slim := next
 	slim.ControlPlaneURLs, slim.ControllerIdentities, slim.DataGatewayIdentities, slim.MetricsIdentity, slim.RevokedSerials = nil, nil, nil, nil, nil
-	if err := slim.Sign(stream.key); err != nil {
+	slim.SignerKeyID = signer.id
+	if err := slim.Sign(signer.key); err != nil {
 		return err
 	}
+	old := stream.signer
+	stream.signer = signer
 	stream.current.Store(&signedMembership{full: next, directory: slim, changed: make(chan struct{})})
+	if old != nil && old != signer {
+		clear(old.key)
+	}
 	if previous != nil {
 		close(previous.changed)
 	}
@@ -298,13 +391,15 @@ func (s *Server) syncIdentityHead(ctx context.Context) error {
 	if err != nil || next.Revision == 0 {
 		return err
 	}
-	public := stream.key.Public().(ed25519.PublicKey)
-	if err := next.Verify(map[string]string{next.SignerKeyID: base64.StdEncoding.EncodeToString(public)}, s.cfg.ClusterID); err != nil {
-		return err
-	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
-	return stream.install(next)
+	if stream.closed || next.Revision <= stream.current.Load().full.Revision {
+		return nil
+	}
+	if err := next.Verify(stream.signer.verifyKeys, s.cfg.ClusterID); err != nil {
+		return err
+	}
+	return stream.install(next, stream.signer)
 }
 
 func equalMetricsRole(a, b *controlstreams.RoleIdentity) bool {

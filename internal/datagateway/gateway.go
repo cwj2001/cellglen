@@ -138,10 +138,22 @@ func New(cfg Config) (*Gateway, error) {
 	return g, nil
 }
 
-// WatchTLS refreshes the listener, node transports and optional scrape token
-// on the same signal and timer. Each credential reloads independently.
-func (g *Gateway) WatchTLS(ctx context.Context, interval time.Duration, hup <-chan os.Signal, onError func(error)) {
-	core.WatchReload(ctx, interval, hup, g.reloadTLS, onError)
+// WatchCredentials refreshes TLS, the optional scrape token and the controller
+// stream verification keys on the same signal and timer. No other fields from
+// the local configuration file are applied by this watcher.
+func (g *Gateway) WatchCredentials(ctx context.Context, path string, interval time.Duration, hup <-chan os.Signal, onError func(error)) {
+	reload := g.reloadTLS
+	if g.control != nil {
+		reload = func() error {
+			tlsErr := g.reloadTLS()
+			cfg, err := Load(path)
+			if err != nil {
+				return errors.Join(tlsErr, err)
+			}
+			return errors.Join(tlsErr, g.ReloadStreamVerifyKeys(cfg))
+		}
+	}
+	core.WatchReload(ctx, interval, hup, reload, onError)
 }
 
 func (g *Gateway) reloadTLS() error {

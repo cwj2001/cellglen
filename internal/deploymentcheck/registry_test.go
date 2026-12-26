@@ -1,6 +1,7 @@
 package deploymentcheck_test
 
 import (
+	"crypto/ed25519"
 	"encoding/base64"
 	"fmt"
 	"testing"
@@ -36,6 +37,15 @@ func TestDeploymentCheckLargeInventory(t *testing.T) {
 }
 
 func TestDeploymentCheckRegistryAndSignedGatewayWithNoStaticPins(t *testing.T) {
+	public := func() string {
+		pub, priv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(priv)
+		return base64.StdEncoding.EncodeToString(pub)
+	}
+	k1, k2 := public(), public()
 	for _, tc := range []struct {
 		name   string
 		change func(*deploymentFixture)
@@ -56,6 +66,16 @@ func TestDeploymentCheckRegistryAndSignedGatewayWithNoStaticPins(t *testing.T) {
 		{"untrusted gateway", func(f *deploymentFixture) { f.controller.DataGatewayIdentities = nil }, false},
 		{"missing signing key", func(f *deploymentFixture) { f.controller.StreamSigningKeyFile = "" }, false},
 		{"missing verification keys", func(f *deploymentFixture) { f.gateway.StreamVerifyKeys = nil }, false},
+		{"dual trust during signing rollover", func(f *deploymentFixture) {
+			f.controller.StreamSigningKeyID = "next"
+			f.controller.PreviousStreamVerifyKeys = map[string]string{"default": k1}
+			f.gateway.StreamVerifyKeys["next"] = k2
+			f.nodes[0].StreamVerifyKeys = f.gateway.StreamVerifyKeys
+		}, true},
+		{"gateway lacks active signer", func(f *deploymentFixture) { f.controller.StreamSigningKeyID = "next" }, false},
+		{"node lacks active signer", func(f *deploymentFixture) {
+			f.nodes[0].StreamVerifyKeys = map[string]string{"next": k2}
+		}, false},
 		{"postgres not mounted", func(f *deploymentFixture) { f.gateway.DirectoryMode = "postgres" }, false},
 		{"controller directory rejects postgres", func(f *deploymentFixture) { f.gateway.PostgresDSNFile = "/private/catalog-dsn" }, false},
 	} {
@@ -74,7 +94,7 @@ func TestDeploymentCheckRegistryAndSignedGatewayWithNoStaticPins(t *testing.T) {
 			f.gateway.DirectoryMode = "controller"
 			f.gateway.ControlPlaneURLs = f.controller.ControlPlaneURLs
 			f.gateway.ControllerIdentities = f.nodes[0].ControllerIdentities
-			f.gateway.StreamVerifyKeys = map[string]string{"default": base64.StdEncoding.EncodeToString(make([]byte, 32))}
+			f.gateway.StreamVerifyKeys = map[string]string{"default": k1}
 			tc.change(&f)
 			if result := checkFixture(t, f); result.OK != tc.ok {
 				t.Fatalf("want acceptance %t, got %+v", tc.ok, result)

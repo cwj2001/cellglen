@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -32,7 +33,7 @@ type controllerStreams struct {
 	transport *http.Transport
 	urls      []string
 	roles     []controlstreams.RoleIdentity
-	keys      map[string]string
+	keys      atomic.Pointer[map[string]string]
 	lkgDir    string
 	base      HandlerOptions
 	tcpBase   string
@@ -49,8 +50,10 @@ func (g *Gateway) configureControllerStreams(cfg Config, base HandlerOptions, tc
 	base.AllowedWebSocketOrigins = g.data.policy.AllowedWebSocketOrigins
 	g.control = &controllerStreams{
 		transport: transport, urls: slices.Clone(cfg.ControlPlaneURLs), roles: slices.Clone(cfg.ControllerIdentities),
-		keys: maps.Clone(cfg.StreamVerifyKeys), lkgDir: cfg.LKGDir, base: base, tcpBase: tcpBase,
+		lkgDir: cfg.LKGDir, base: base, tcpBase: tcpBase,
 	}
+	keys := maps.Clone(cfg.StreamVerifyKeys)
+	g.control.keys.Store(&keys)
 	if cfg.LKGDir == "" {
 		return nil
 	}
@@ -128,8 +131,39 @@ func (g *Gateway) controllerMatches(cert *x509.Certificate) bool {
 	return false
 }
 
+// ReloadStreamVerifyKeys refreshes local trust without changing the directory
+// mode, controller topology, or the active identity snapshot.
+func (g *Gateway) ReloadStreamVerifyKeys(cfg Config) error {
+	if cfg.ClusterID != g.clientConfig.ClusterID || cfg.GatewayIdentity != g.clientConfig.GatewayIdentity {
+		return errors.New("wrong gateway reload target")
+	}
+	if (g.control != nil) != (cfg.DirectoryMode == "controller") || g.control == nil && len(cfg.StreamVerifyKeys) != 0 {
+		return errors.New("changing signed identity stream mode requires restart")
+	}
+	if g.control == nil {
+		return nil
+	}
+	if err := controlstreams.ValidateVerifyKeys(cfg.StreamVerifyKeys); err != nil {
+		return err
+	}
+	// Trust changes and signed directory installs share one serialization point.
+	g.directoryMu.Lock()
+	defer g.directoryMu.Unlock()
+	if !maps.Equal(*g.control.keys.Load(), cfg.StreamVerifyKeys) {
+		keys := maps.Clone(cfg.StreamVerifyKeys)
+		g.control.keys.Store(&keys)
+	}
+	return nil
+}
+
 func (g *Gateway) installIdentity(snapshot controlstreams.IdentityTopologySnapshot, persist bool) error {
-	if err := snapshot.Verify(g.control.keys, g.clientConfig.ClusterID); err != nil {
+	g.directoryMu.Lock()
+	defer g.directoryMu.Unlock()
+	old := g.directory.Load()
+	if old == nil {
+		return errors.New("gateway is closed")
+	}
+	if err := snapshot.Verify(*g.control.keys.Load(), g.clientConfig.ClusterID); err != nil {
 		return err
 	}
 	if err := validateGatewayControllers(snapshot.ControlPlaneURLs, snapshot.ControllerIdentities, g.clientConfig.GatewayIdentity); err != nil {
@@ -142,13 +176,6 @@ func (g *Gateway) installIdentity(snapshot controlstreams.IdentityTopologySnapsh
 	next, err := validateNodes(nil, nodes, g.clientConfig.ClusterID, g.clientConfig.GatewayIdentity)
 	if err != nil {
 		return err
-	}
-
-	g.directoryMu.Lock()
-	defer g.directoryMu.Unlock()
-	old := g.directory.Load()
-	if old == nil {
-		return errors.New("gateway is closed")
 	}
 	if old.identity != nil && snapshot.Revision <= old.identity.Revision {
 		return errors.New("stale gateway identity revision")
