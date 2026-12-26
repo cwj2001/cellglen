@@ -1,24 +1,34 @@
 package checkpointstore
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
+	"log/slog"
 	"math"
-	"sort"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/minio/minio-go/v7"
+	"golang.org/x/sync/errgroup"
 )
 
-const DefaultGCGracePeriod = 24 * time.Hour
-const defaultGCLeaseDuration = 5 * time.Minute
+const (
+	DefaultGCGracePeriod   = 24 * time.Hour
+	DefaultGCLeaseDuration = 5 * time.Minute
+	DefaultGCConcurrency   = 16
+	MaxGCConcurrency       = 64
+)
 
 type GCOptions struct {
 	DryRun        bool
 	GracePeriod   time.Duration
 	LeaseDuration time.Duration
-	Now           func() time.Time
+	RenewInterval time.Duration    // Zero uses a bounded fraction of LeaseDuration.
+	Concurrency   int              // Zero uses DefaultGCConcurrency; capped at MaxGCConcurrency.
+	Now           func() time.Time // Optional clock, which must be safe for concurrent calls.
 }
 
 type GCReport struct {
@@ -41,6 +51,20 @@ type GCReport struct {
 	AbortedMultipartUploads int           `json:"abortedMultipartUploads"`
 	ReclaimableBytes        int64         `json:"reclaimableBytes"`
 	ReclaimedBytes          int64         `json:"reclaimedBytes"`
+	SkippedCorruptObjects   int           `json:"skippedCorruptObjects,omitempty"`
+	CorruptManifests        int           `json:"corruptManifests,omitempty"`
+	BlobSweepSkipped        bool          `json:"blobSweepSkipped,omitempty"`
+	LeaseRenewals           int           `json:"leaseRenewals,omitempty"`
+}
+
+func (r *GCReport) skipMalformedKey(ctx context.Context, category string) {
+	r.SkippedCorruptObjects++
+	slog.WarnContext(ctx, "checkpoint GC skipped malformed key", "category", category)
+}
+
+func (r *GCReport) skipCorruptObject(ctx context.Context, category string) {
+	r.SkippedCorruptObjects++
+	slog.WarnContext(ctx, "checkpoint GC skipped corrupt metadata", "category", category)
 }
 
 const gcLeaseName = "lease.json"
@@ -67,78 +91,171 @@ func leaseSafetyMargin(lease time.Duration) time.Duration {
 }
 
 // RunGC completes the entire mark phase before removing any checkpoint content.
-func (s *Store) RunGC(ctx context.Context, opts GCOptions) (GCReport, error) {
-	if opts.GracePeriod < 0 || opts.LeaseDuration < 0 {
+func (s *Store) RunGC(ctx context.Context, opts GCOptions) (report GCReport, err error) {
+	if opts.GracePeriod < 0 || opts.LeaseDuration < 0 || opts.RenewInterval < 0 || opts.Concurrency < 0 {
 		return GCReport{}, ErrInvalid
 	}
-	if opts.GracePeriod == 0 {
-		opts.GracePeriod = DefaultGCGracePeriod
-	}
-	if opts.LeaseDuration == 0 {
-		opts.LeaseDuration = defaultGCLeaseDuration
-	}
+	opts.GracePeriod = cmp.Or(opts.GracePeriod, DefaultGCGracePeriod)
+	opts.LeaseDuration = cmp.Or(opts.LeaseDuration, DefaultGCLeaseDuration)
 	if !opts.DryRun && (opts.GracePeriod <= immutableRefreshAge || opts.LeaseDuration > opts.GracePeriod/5) {
 		return GCReport{}, ErrInvalid
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	report := GCReport{DryRun: opts.DryRun, GracePeriod: opts.GracePeriod, ScannedAt: opts.Now().UTC()}
-	var lease gcLease
-	if !opts.DryRun {
-		var err error
-		lease, err = s.acquireGCLease(ctx, opts.Now, opts.LeaseDuration)
-		if err != nil {
-			return report, err
-		}
-		defer s.releaseGCLease(ctx, opts.Now, lease)
-	}
-	plan, err := s.markGC(ctx, &report)
-	if err != nil || opts.DryRun {
+	workers := min(MaxGCConcurrency, cmp.Or(opts.Concurrency, DefaultGCConcurrency))
+	report = GCReport{DryRun: opts.DryRun, GracePeriod: opts.GracePeriod, ScannedAt: opts.Now().UTC()}
+	if opts.DryRun {
+		_, err = s.markGC(ctx, workers, &report)
 		return report, err
 	}
-	deadline := lease.ExpiresAt.Add(-leaseSafetyMargin(opts.LeaseDuration))
-	remaining := deadline.Sub(opts.Now())
-	if remaining <= 0 {
-		return report, ErrGCLeaseHeld
+
+	margin := leaseSafetyMargin(opts.LeaseDuration)
+	initialSafety := time.Now().Add(opts.LeaseDuration - margin)
+	lease, etag, err := s.acquireGCLease(ctx, opts.Now, opts.LeaseDuration)
+	if err != nil {
+		return report, err
 	}
-	// Bound SDK retries too, using a relative timeout for injected clocks.
-	ctx, cancel := context.WithTimeout(ctx, remaining)
-	defer cancel()
-	err = s.sweepGC(ctx, plan, &report, func() error {
-		if !opts.Now().Before(deadline) {
-			return ErrGCLeaseHeld
+	runCtx, cancelRun := context.WithCancel(ctx)
+	guard := &gcLeaseGuard{
+		lease: lease, etag: etag, margin: margin, duration: opts.LeaseDuration,
+		now: opts.Now, cancelRun: cancelRun,
+	}
+	interval := cmp.Or(opts.RenewInterval, min(max(opts.LeaseDuration/3, 50*time.Millisecond), 30*time.Second))
+	renewDone := make(chan struct{})
+	go func() {
+		defer close(renewDone)
+		s.renewGCLease(runCtx, guard, interval, min(interval, time.Until(initialSafety)))
+	}()
+	defer func() {
+		cancelRun()
+		<-renewDone
+		report.LeaseRenewals = guard.renewals
+		if guard.lostErr != nil {
+			err = guard.lostErr // Prefer lease loss to cancellation from the renewer.
 		}
-		return ctx.Err()
-	})
+		s.releaseGCLease(ctx, opts.Now, guard.currentLease())
+	}()
+	plan, err := s.markGC(runCtx, workers, &report)
+	if err == nil {
+		check := func() error { return guard.check(runCtx) }
+		if err = check(); err == nil {
+			err = s.sweepGC(runCtx, plan, &report, check)
+		}
+	}
 	return report, err
 }
 
-func (s *Store) acquireGCLease(ctx context.Context, now func() time.Time, duration time.Duration) (gcLease, error) {
+type gcLeaseGuard struct {
+	mu        sync.Mutex
+	lease     gcLease
+	etag      string
+	margin    time.Duration
+	duration  time.Duration
+	now       func() time.Time
+	renewals  int
+	lostErr   error
+	cancelRun context.CancelFunc
+}
+
+func (g *gcLeaseGuard) currentLease() gcLease {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.lease
+}
+
+func (g *gcLeaseGuard) check(ctx context.Context) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.lostErr != nil || !g.now().Before(g.lease.ExpiresAt.Add(-g.margin)) {
+		return ErrGCLeaseHeld
+	}
+	return ctx.Err()
+}
+
+func (g *gcLeaseGuard) lose() {
+	g.mu.Lock()
+	g.lostErr = ErrGCLeaseHeld
+	g.mu.Unlock()
+	g.cancelRun()
+}
+
+func (s *Store) renewGCLease(ctx context.Context, g *gcLeaseGuard, interval, initialDelay time.Duration) {
+	timer := time.NewTimer(initialDelay)
+	defer timer.Stop()
+	key := s.key("gc", gcLeaseName)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		g.mu.Lock()
+		lease, etag := g.lease, g.etag
+		g.mu.Unlock()
+		stamp := g.now()
+		deadline := lease.ExpiresAt.Add(-g.margin)
+		remaining := deadline.Sub(stamp)
+		if remaining <= 0 {
+			g.lose()
+			return
+		}
+		next := gcLease{Holder: lease.Holder, ExpiresAt: stamp.Add(g.duration).UTC()}
+		renewCtx, cancel := context.WithTimeout(ctx, remaining)
+		nextETag, err := s.putLifecycleJSONWithETag(renewCtx, key, next, etag)
+		cancel()
+		switch {
+		case err == nil && validETag(nextETag):
+			g.mu.Lock()
+			g.lease, g.etag = next, nextETag
+			g.renewals++
+			g.mu.Unlock()
+			deadline = next.ExpiresAt.Add(-g.margin)
+		case err == ErrConflict || err == ErrCorrupt || err == nil:
+			g.lose()
+			return
+		case ctx.Err() != nil:
+			return
+		default:
+			slog.WarnContext(ctx, "checkpoint GC lease renewal failed", "error", err)
+		}
+		// Wake by the current safety deadline, even if the next normal tick
+		// would be later. A stalled renewal itself shares this deadline.
+		timer.Reset(min(interval, deadline.Sub(g.now())))
+	}
+}
+
+func (s *Store) acquireGCLease(ctx context.Context, now func() time.Time, duration time.Duration) (gcLease, string, error) {
 	key := s.key("gc", gcLeaseName)
 	lease := gcLease{Holder: rand.Text(), ExpiresAt: now().Add(duration).UTC()}
-	if err := s.putLifecycleJSON(ctx, key, lease, ""); err != ErrConflict {
-		return lease, err
-	}
-	current, etag, err := s.readGCLease(ctx, key)
-	if err == ErrNotFound {
-		return gcLease{}, ErrGCLeaseHeld // The lease changed while contending for it.
-	}
-	if err != nil {
-		return gcLease{}, err
-	}
-	stamp := now()
-	if current.ExpiresAt.After(stamp) {
-		return gcLease{}, ErrGCLeaseHeld
-	}
-	lease.ExpiresAt = stamp.Add(duration).UTC()
-	if err := s.putLifecycleJSON(ctx, key, lease, etag); err != nil {
-		if err == ErrConflict {
-			return gcLease{}, ErrGCLeaseHeld
+	etag, err := s.putLifecycleJSONWithETag(ctx, key, lease, "")
+	if err == ErrConflict {
+		current, currentETag, readErr := s.readGCLease(ctx, key)
+		if readErr == ErrNotFound {
+			return gcLease{}, "", ErrGCLeaseHeld // The lease changed while contending for it.
 		}
-		return gcLease{}, err
+		if readErr != nil {
+			return gcLease{}, "", readErr
+		}
+		stamp := now()
+		if current.ExpiresAt.After(stamp) {
+			return gcLease{}, "", ErrGCLeaseHeld
+		}
+		lease.ExpiresAt = stamp.Add(duration).UTC()
+		etag, err = s.putLifecycleJSONWithETag(ctx, key, lease, currentETag)
+		if err == ErrConflict {
+			return gcLease{}, "", ErrGCLeaseHeld
+		}
+		if err != nil {
+			return gcLease{}, "", err
+		}
+	} else if err != nil {
+		return gcLease{}, "", err
 	}
-	return lease, nil
+	if !validETag(etag) {
+		return gcLease{}, "", ErrCorrupt
+	}
+	return lease, etag, nil
 }
 
 func (s *Store) readGCLease(ctx context.Context, key string) (gcLease, string, error) {
@@ -173,63 +290,153 @@ func (s *Store) releaseGCLease(ctx context.Context, now func() time.Time, lease 
 	}
 }
 
-func (s *Store) markGC(ctx context.Context, report *GCReport) (gcSweep, error) {
-	var plan gcSweep
-	cutoff := report.ScannedAt.Add(-report.GracePeriod)
-	objects, err := s.listCheckpointObjects(ctx, "manifests", "")
-	if err != nil {
-		return plan, err
+func gcReadPool(ctx context.Context, count, workers int, read func(context.Context, int) error) error {
+	if count == 0 {
+		return ctx.Err()
 	}
-	tombstones, err := s.listCheckpointObjects(ctx, "tombstones", ".json")
-	if err != nil {
-		return plan, err
+	group, ctx := errgroup.WithContext(ctx)
+	jobs := make(chan int)
+	for range min(workers, count) {
+		group.Go(func() error {
+			for i := range jobs {
+				if err := read(ctx, i); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 	}
-	pins, err := s.countPins(ctx)
-	if err != nil {
-		return plan, err
-	}
-	expired := make(map[string]string)
-	for id := range tombstones {
-		if pins[id] > 0 {
-			continue
+	group.Go(func() error {
+		defer close(jobs)
+		for i := range count {
+			select {
+			case jobs <- i:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
+		return nil
+	})
+	return group.Wait()
+}
+
+func (s *Store) expiredGCTombstones(ctx context.Context, ids []string, workers int, cutoff time.Time, report *GCReport) (map[string]string, error) {
+	type result struct {
+		sha     string
+		corrupt bool
+	}
+	results := make([]result, len(ids))
+	if err := gcReadPool(ctx, len(ids), workers, func(ctx context.Context, i int) error {
+		id := ids[i]
 		data, err := s.readObject(ctx, s.key("tombstones", id+".json"), maxLifecycleBytes)
-		if err == ErrCorrupt || err == ErrNotFound {
-			continue // Unreadable content must not authorize deletion.
-		}
-		if err != nil {
-			return plan, err
+		switch err {
+		case ErrNotFound:
+			return nil
+		case ErrCorrupt:
+			results[i].corrupt = true
+			return nil
+		case nil:
+		default:
+			return err
 		}
 		var t Tombstone
-		if decodeStrict(data, &t) == nil && t.Version == lifecycleVersion && t.ID == id && sha256Hex.MatchString(t.ManifestSHA256) && !t.DeletedAt.IsZero() && t.DeletedAt.Before(cutoff) {
-			expired[id] = t.ManifestSHA256
+		if decodeStrict(data, &t) != nil || t.Version != lifecycleVersion || t.ID != id ||
+			!sha256Hex.MatchString(t.ManifestSHA256) || t.DeletedAt.IsZero() {
+			results[i].corrupt = true
+		} else if t.DeletedAt.Before(cutoff) {
+			results[i].sha = t.ManifestSHA256
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	expired := make(map[string]string)
+	for i, result := range results {
+		if result.corrupt {
+			report.skipCorruptObject(ctx, "tombstones")
+		} else if result.sha != "" {
+			expired[ids[i]] = result.sha
 		}
 	}
-	manifests := make(map[string]manifest, len(objects))
-	for id := range objects {
-		m, sha, err := s.readManifest(ctx, id)
-		if err != nil {
-			return plan, err
-		}
-		manifests[id] = m
-		if sha != expired[id] {
-			// An expired tombstone for different bytes is not proof of deletion.
-			delete(expired, id)
-		}
+	return expired, nil
+}
+
+func (s *Store) markGC(ctx context.Context, workers int, report *GCReport) (gcSweep, error) {
+	var plan gcSweep
+	cutoff := report.ScannedAt.Add(-report.GracePeriod)
+	objects, err := s.listCheckpointObjectsForGC(ctx, "manifests", "", report)
+	if err != nil {
+		return plan, err
 	}
+	tombstones, err := s.listCheckpointObjectsForGC(ctx, "tombstones", ".json", report)
+	if err != nil {
+		return plan, err
+	}
+	pins, err := s.countPinsForGC(ctx, report)
+	if err != nil {
+		return plan, err
+	}
+	tombstones = slices.DeleteFunc(tombstones, func(id string) bool { return pins[id] > 0 })
+	slices.Sort(tombstones)
+	expired, err := s.expiredGCTombstones(ctx, tombstones, workers, cutoff, report)
+	if err != nil {
+		return plan, err
+	}
+
+	type manifestRead struct {
+		manifest manifest
+		sha      string
+		corrupt  bool
+	}
+	slices.Sort(objects)
+	manifests := make([]manifestRead, len(objects))
+	if err := gcReadPool(ctx, len(objects), workers, func(ctx context.Context, i int) error {
+		m, sha, err := s.readManifest(ctx, objects[i])
+		switch err {
+		case ErrNotFound:
+		case ErrCorrupt:
+			manifests[i].corrupt = true
+		case nil:
+			manifests[i] = manifestRead{manifest: m, sha: sha}
+		default:
+			return err
+		}
+		return nil
+	}); err != nil {
+		return plan, err
+	}
+
 	archives, specs := make(map[string]struct{}), make(map[string]struct{})
 	mark := func(m manifest) {
 		archives[m.Archive.SHA256] = struct{}{}
 		specs[m.Spec.SHA256] = struct{}{}
 	}
-	for id, m := range manifests {
-		if _, dead := expired[id]; dead {
+	corruptManifest := func() {
+		report.skipCorruptObject(ctx, "manifests")
+		report.CorruptManifests++
+		report.BlobSweepSkipped = true
+	}
+	for i, result := range manifests {
+		id := objects[i]
+		if result.sha == "" {
+			// A listed manifest disappeared or was unreadable. Do not clear its
+			// tombstone based on that race (unlisted orphans can still be swept).
+			delete(expired, id)
+			if result.corrupt {
+				corruptManifest()
+			}
+			continue
+		}
+		if result.sha == expired[id] {
 			report.ExpiredManifests++
 			if !report.DryRun {
 				plan.manifests = append(plan.manifests, id)
 			}
 			continue
 		}
+		// An expired tombstone for different bytes is not proof of deletion.
+		delete(expired, id)
+		m := result.manifest
 		report.LiveManifests++
 		if pins[id] > 0 {
 			report.PinnedManifests++
@@ -237,29 +444,32 @@ func (s *Store) markGC(ctx context.Context, report *GCReport) (gcSweep, error) {
 		mark(m)
 		if m.BaseArchive != nil {
 			archives[m.BaseArchive.SHA256] = struct{}{}
-			if parent, found := manifests[m.ParentCheckpointID]; found {
-				if parent.Version != manifestVersionV1 || parent.Archive != *m.BaseArchive {
-					return plan, ErrCorrupt
-				}
+			if j, found := slices.BinarySearch(objects, m.ParentCheckpointID); found && manifests[j].sha != "" {
+				parent := manifests[j].manifest
 				mark(parent)
+				if parent.Version != manifestVersionV1 || parent.Archive != *m.BaseArchive {
+					corruptManifest()
+				}
 			}
 		}
 	}
 	if !report.DryRun {
-		for id := range expired {
-			plan.tombstones = append(plan.tombstones, id)
+		for _, id := range tombstones {
+			if _, dead := expired[id]; dead {
+				plan.tombstones = append(plan.tombstones, id)
+			}
 		}
-		sort.Strings(plan.manifests)
-		sort.Strings(plan.tombstones)
 	}
-	if plan.archives, err = s.findReclaimableBlobs(ctx, "archives", cutoff, archives, &report.ReclaimableArchives, report); err != nil {
-		return plan, err
-	}
-	if plan.specs, err = s.findReclaimableBlobs(ctx, "specs", cutoff, specs, &report.ReclaimableSpecs, report); err != nil {
-		return plan, err
-	}
-	if plan.rangeChunks, err = s.findReclaimableBlobs(ctx, "uffd", cutoff, archives, &report.ReclaimableRangeChunks, report); err != nil {
-		return plan, err
+	if !report.BlobSweepSkipped {
+		if plan.archives, err = s.findReclaimableBlobs(ctx, "archives", cutoff, archives, &report.ReclaimableArchives, report); err != nil {
+			return plan, err
+		}
+		if plan.specs, err = s.findReclaimableBlobs(ctx, "specs", cutoff, specs, &report.ReclaimableSpecs, report); err != nil {
+			return plan, err
+		}
+		if plan.rangeChunks, err = s.findReclaimableBlobs(ctx, "uffd", cutoff, archives, &report.ReclaimableRangeChunks, report); err != nil {
+			return plan, err
+		}
 	}
 	plan.uploads, err = s.findStaleUploads(ctx, cutoff, report)
 	return plan, err
@@ -274,7 +484,8 @@ func (s *Store) findReclaimableBlobs(ctx context.Context, kind string, cutoff ti
 		}
 		sha := strings.TrimPrefix(obj.Key, prefix)
 		if !sha256Hex.MatchString(sha) || obj.LastModified.IsZero() || obj.Size < 0 {
-			return nil, ErrCorrupt
+			report.skipMalformedKey(ctx, kind)
+			continue
 		}
 		if _, live := marked[sha]; live {
 			continue
@@ -284,7 +495,8 @@ func (s *Store) findReclaimableBlobs(ctx context.Context, kind string, cutoff ti
 			continue
 		}
 		if obj.Size > math.MaxInt64-report.ReclaimableBytes {
-			return nil, ErrCorrupt
+			report.skipCorruptObject(ctx, kind)
+			continue
 		}
 		(*count)++
 		report.ReclaimableBytes += obj.Size
@@ -309,7 +521,8 @@ func (s *Store) findStaleUploads(ctx context.Context, cutoff time.Time, report *
 		}
 		for _, upload := range page.Uploads {
 			if !strings.HasPrefix(upload.Key, prefix) || upload.Key == prefix || upload.UploadID == "" || upload.Initiated.IsZero() {
-				return nil, ErrCorrupt
+				report.skipCorruptObject(ctx, "multipart")
+				continue
 			}
 			if upload.Initiated.Before(cutoff) {
 				report.StaleMultipartUploads++
@@ -372,6 +585,10 @@ func (s *Store) sweepGC(ctx context.Context, plan gcSweep, report *GCReport, che
 					continue
 				}
 				return err
+			}
+			if info.LastModified.IsZero() || info.Size < 0 {
+				report.skipCorruptObject(ctx, "blob")
+				continue
 			}
 			if !info.LastModified.Before(cutoff) {
 				continue

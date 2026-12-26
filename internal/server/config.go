@@ -50,6 +50,7 @@ type Config struct {
 	PreviousAPIKeySHA256         string                              `json:"previousApiKeySha256,omitempty"`
 	StorageBindings              []core.StorageBinding               `json:"storageBindings"`
 	CheckpointStore              *checkpointstore.Config             `json:"checkpointStore,omitempty"`
+	CheckpointGC                 *CheckpointGCConfig                 `json:"checkpointGC,omitempty"`
 	TemplateBuild                *templatebuild.Config               `json:"templateBuild,omitempty"`
 	EgressBroker                 *egressbroker.Config                `json:"egressBroker,omitempty"`
 	DefaultStorageBindingID      string                              `json:"defaultStorageBindingID"`

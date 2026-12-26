@@ -42,6 +42,7 @@ type s3Fixture struct {
 	ifMatches             map[string]int
 	listPageSize          int
 	beforePut             func(context.Context, string)
+	beforeObjectRequest   func(*http.Request, string)
 	failKind              string
 	corruptUploadKind     string
 	truncateArchiveStream bool
@@ -84,13 +85,16 @@ func (f *s3Fixture) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.mu.Lock()
-	multipart, beforePut := f.multipart, f.beforePut
+	multipart, beforePut, beforeObjectRequest := f.multipart, f.beforePut, f.beforeObjectRequest
 	f.mu.Unlock()
 	query := r.URL.Query()
 	if multipart != nil && multipart.serve(w, r, query) {
 		return
 	}
 	key := strings.TrimPrefix(r.URL.Path, "/private-checkpoints/")
+	if beforeObjectRequest != nil {
+		beforeObjectRequest(r, key)
+	}
 	if r.Method == http.MethodPut && beforePut != nil {
 		beforePut(r.Context(), key)
 	}
@@ -547,7 +551,7 @@ func TestPublishRefreshesBlobsMarkedForGC(t *testing.T) {
 	f.objects[specKey], f.lastMod[specKey] = data, old
 	f.objects[gone], f.lastMod[gone] = []byte("gone"), old
 	f.mu.Unlock()
-	plan, err := s.markGC(ctx, &report)
+	plan, err := s.markGC(ctx, DefaultGCConcurrency, &report)
 	if err != nil || report.ReclaimableArchives != 2 || report.ReclaimableSpecs != 1 {
 		t.Fatalf("mark: %+v (%v)", report, err)
 	}

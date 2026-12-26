@@ -270,14 +270,21 @@ func TestRunGCMarksAndSweepsRangeChunks(t *testing.T) {
 	}
 }
 
-func TestRunGCRejectsInvalidRangeChunkKey(t *testing.T) {
+func TestRunGCSkipsInvalidRangeChunkKey(t *testing.T) {
 	f := newS3Fixture(t)
 	s := f.open(t)
+	key := s.key("uffd", "not-a-digest")
 	f.mu.Lock()
-	f.putObject(s.key("uffd", "not-a-digest"), []byte("companion"))
+	f.putObject(key, []byte("companion"))
+	f.lastMod[key] = time.Now().Add(-2 * DefaultGCGracePeriod)
 	f.mu.Unlock()
-	if _, err := s.RunGC(t.Context(), GCOptions{DryRun: true}); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("malformed range chunk key: %v", err)
+	if got, err := s.RunGC(t.Context(), GCOptions{}); err != nil || got.SkippedCorruptObjects != 1 || got.DeletedRangeChunks != 0 {
+		t.Fatalf("malformed range chunk key: %+v (%v)", got, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.objects[key] == nil {
+		t.Fatal("GC deleted an unrecognized range chunk key")
 	}
 }
 
@@ -497,25 +504,45 @@ func TestRunGCInvalidMetadataFailsClosed(t *testing.T) {
 	f.mu.Unlock()
 	opts := GCOptions{Now: func() time.Time { return now }}
 	got, err := s.RunGC(ctx, opts)
-	if err != nil || got.LiveManifests != 1 || got.ReclaimableArchives != 0 || got.DeletedTombstones != 0 {
+	if err != nil || got.SkippedCorruptObjects != 1 || got.LiveManifests != 1 || got.ReclaimableArchives != 0 || got.DeletedTombstones != 0 {
 		t.Fatalf("invalid tombstone did not protect the live checkpoint: %+v (%v)", got, err)
 	}
 
 	orphan := []byte("another orphan")
 	orphanKey := s.key("archives", digest(orphan))
 	f.mu.Lock()
-	f.objects[orphanKey], f.lastMod[orphanKey] = orphan, old
-	// A failure in the final mark step must preserve even known dead objects.
 	fixture.uploads["bad-initiation-time"] = &multipartSession{key: orphanKey}
 	f.mu.Unlock()
-	if got, err := s.RunGC(ctx, opts); !errors.Is(err, ErrCorrupt) || got.ReclaimableArchives != 1 || got.DeletedArchives != 0 {
-		t.Fatalf("incomplete mark was allowed to sweep: %+v (%v)", got, err)
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.objects[archiveKey] == nil || f.objects[orphanKey] == nil || f.objects[tombstoneKey] == nil {
-		t.Fatal("invalid metadata caused checkpoint content deletion")
-	}
+	t.Run("malformed upload does not block valid cleanup", func(t *testing.T) {
+		f.mu.Lock()
+		f.objects[orphanKey], f.lastMod[orphanKey] = orphan, old
+		f.mu.Unlock()
+		got, err := s.RunGC(ctx, opts)
+		if err != nil || got.SkippedCorruptObjects != 2 || got.ReclaimableArchives != 1 || got.DeletedArchives != 1 || got.AbortedMultipartUploads != 0 {
+			t.Fatalf("malformed multipart upload blocked safe cleanup: %+v (%v)", got, err)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.objects[archiveKey] == nil || f.objects[orphanKey] != nil || f.objects[tombstoneKey] == nil ||
+			fixture.uploads["bad-initiation-time"] == nil {
+			t.Fatal("GC failed to distinguish unknown metadata from an orphaned archive")
+		}
+	})
+	t.Run("corrupt live manifest blocks the blob sweep", func(t *testing.T) {
+		f.mu.Lock()
+		f.objects[orphanKey], f.lastMod[orphanKey] = orphan, old
+		f.putObject(s.key("manifests", "broken"), []byte(`{"invalid":true}`))
+		f.mu.Unlock()
+		got, err := s.RunGC(ctx, opts)
+		if err != nil || !got.BlobSweepSkipped || got.CorruptManifests != 1 || got.SkippedCorruptObjects != 3 || got.DeletedArchives != 0 {
+			t.Fatalf("unknown blob references did not block blob cleanup: %+v (%v)", got, err)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.objects[orphanKey] == nil {
+			t.Fatal("GC deleted a blob potentially referenced by a corrupt manifest")
+		}
+	})
 }
 
 func seedGCTombstone(t *testing.T, f *s3Fixture, s *Store, receipt Receipt, deletedAt time.Time) {

@@ -174,6 +174,9 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if cfg.NodeFailover != nil && cfg.CheckpointStore == nil && (cfg.NodeFailover.Observer == nil || cfg.NodeFailover.Relocator == nil) {
 		return cfg, errors.New("nodeFailover requires a shared checkpointStore")
 	}
+	if cfg.CheckpointGC, err = normalizeCheckpointGC(cfg.CheckpointGC, cfg.CheckpointStore != nil); err != nil {
+		return cfg, err
+	}
 	if cfg.PlacementProfile != "" && cfg.PlacementProfile != "capacity-v1" {
 		return cfg, errors.New("placementProfile must be empty or capacity-v1")
 	}
