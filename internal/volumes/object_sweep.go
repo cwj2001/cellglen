@@ -296,7 +296,7 @@ func (d *ObjectStoreDriver) SweepOrphanedObjects(ctx context.Context, authority 
 	if head.SizeBytes/mib != v.SizeMiB || head.FenceToken > v.FenceToken {
 		return "", 0, ErrCorrupt
 	}
-	m, err := d.readManifestLimit(ctx, head, min(objectSweepMaxManifest, max(mib, head.SizeBytes)))
+	m, err := d.readManifest(ctx, head)
 	if err != nil {
 		return "", 0, err
 	}
