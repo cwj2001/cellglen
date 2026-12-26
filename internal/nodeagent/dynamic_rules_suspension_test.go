@@ -247,8 +247,10 @@ func TestDynamicRulesKeyHotReload(t *testing.T) {
 	mustOK(t, a.sealSuspensionRoutes(i.ID, &stillCurrent))
 	checkActiveKey("current", stillCurrent.SealedDynamicRoutes)
 
-	replaceFile(current)
-	mustOK(t, os.WriteFile(staged, keyFile("next", "retained", "current", "next"), 0600))
+	// Publish the next file before releasing the readers. Renaming over an
+	// already opened file can unlink it before fstat, which the private-file
+	// reader must reject. Race the in-memory rotation with seal/restore instead.
+	replaceFile(keyFile("next", "retained", "current", "next"))
 	var workers sync.WaitGroup
 	start := make(chan struct{})
 	for range 4 {
@@ -277,11 +279,7 @@ func TestDynamicRulesKeyHotReload(t *testing.T) {
 		})
 	}
 	close(start)
-	renameErr := os.Rename(staged, path)
-	reloadErr := a.ReloadDynamicRulesKey()
 	workers.Wait()
-	mustOK(t, renameErr)
-	mustOK(t, reloadErr)
 	latest := suspensionRecord{Origin: "ready"}
 	mustOK(t, a.sealSuspensionRoutes(i.ID, &latest))
 	checkActiveKey("next", latest.SealedDynamicRoutes)
