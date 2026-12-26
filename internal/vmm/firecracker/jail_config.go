@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/cwj2001/cellglen/internal/egress"
 	"golang.org/x/sys/unix"
@@ -117,6 +118,16 @@ func DecodeJailConfig(data []byte) (JailConfig, error) {
 	}
 	slices.Sort(c.CredentialBrokerPorts)
 	c.CredentialBrokerPorts = slices.Compact(c.CredentialBrokerPorts)
+	for _, backend := range []string{c.NetBackend, c.NFTBackend} {
+		switch strings.ToLower(strings.TrimSpace(backend)) {
+		case "", "netlink", "cli":
+		default:
+			return JailConfig{}, errors.New("netBackend and nftBackend must be netlink, cli or empty")
+		}
+	}
+	if path := c.JailerPath; path != "" && (!filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" || strings.ContainsRune(path, 0)) {
+		return JailConfig{}, errors.New("jailerPath must be a canonical absolute file path")
+	}
 	if c.WarmPool != nil && *c.WarmPool < 0 {
 		return JailConfig{}, errors.New("warmPool must not be negative")
 	}
