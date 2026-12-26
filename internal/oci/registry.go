@@ -6,20 +6,18 @@ package oci
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -27,58 +25,42 @@ import (
 // Client can be shared by concurrent pulls. Authentication state is local
 // to each resolution, and all connections bypass environment proxies.
 type Client struct {
-	http        *http.Client
-	credentials credentials
-	limits      Limits
+	http, privateHTTP *http.Client
+	caHosts           map[string]bool
+	credentials       map[string]credentials
+	limits            Limits
+}
+
+func (l Limits) withDefaults(base Limits) (Limits, error) {
+	if l.MaxLayerBytes == 0 {
+		l.MaxLayerBytes = base.MaxLayerBytes
+	}
+	if l.MaxTotalBytes == 0 {
+		l.MaxTotalBytes = base.MaxTotalBytes
+	}
+	if l.MaxFiles == 0 {
+		l.MaxFiles = base.MaxFiles
+	}
+	if l.MaxLayerBytes < 0 || l.MaxLayerBytes == math.MaxInt64 || l.MaxTotalBytes < 0 || l.MaxFiles < 0 {
+		return Limits{}, errors.New("invalid OCI extraction limits")
+	}
+	return l, nil
 }
 
 func NewClient(opts Options) (*Client, error) {
-	limits := opts.Limits
-	if limits.MaxLayerBytes == 0 {
-		limits.MaxLayerBytes = 4 << 30
-	}
-	if limits.MaxTotalBytes == 0 {
-		limits.MaxTotalBytes = 16 << 30
-	}
-	if limits.MaxFiles == 0 {
-		limits.MaxFiles = 1_000_000
-	}
-	if limits.MaxLayerBytes < 0 || limits.MaxLayerBytes == math.MaxInt64 || limits.MaxTotalBytes < 0 || limits.MaxFiles < 0 {
-		return nil, errors.New("invalid OCI extraction limits")
-	}
-	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if opts.CAFile != "" {
-		f, err := os.Open(opts.CAFile)
-		if err != nil {
-			return nil, errors.New("cannot open registry CA file")
-		}
-		pem, err := readBounded(f, maxMetadataBytes)
-		f.Close()
-		if err != nil {
-			return nil, errors.New("cannot read registry CA file")
-		}
-		cfg.RootCAs, err = x509.SystemCertPool()
-		if err != nil || !cfg.RootCAs.AppendCertsFromPEM(pem) {
-			return nil, errors.New("invalid registry CA file")
-		}
+	limits, err := opts.Limits.withDefaults(Limits{MaxLayerBytes: 4 << 30, MaxTotalBytes: 16 << 30, MaxFiles: 1_000_000})
+	if err != nil {
+		return nil, err
 	}
 	c := &Client{limits: limits}
 	if opts.CredentialsFile != "" {
-		var err error
 		c.credentials, err = loadCredentials(opts.CredentialsFile)
 		if err != nil {
 			return nil, err
 		}
 	}
-	c.http = &http.Client{
-		Transport: &http.Transport{
-			Proxy: nil, TLSClientConfig: cfg, DisableCompression: true,
-			DialContext:         (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 30 * time.Second,
-			MaxResponseHeaderBytes: 128 << 10, IdleConnTimeout: 90 * time.Second,
-		},
-		Timeout:       15 * time.Minute,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	if err := c.configureHTTP(opts); err != nil {
+		return nil, err
 	}
 	return c, nil
 }
@@ -94,6 +76,7 @@ func readBounded(r io.Reader, limit int64) ([]byte, error) {
 type manifest struct {
 	SchemaVersion int          `json:"schemaVersion"`
 	MediaType     string       `json:"mediaType"`
+	ArtifactType  string       `json:"artifactType,omitempty"`
 	Manifests     []descriptor `json:"manifests"`
 	Config        descriptor   `json:"config"`
 	Layers        []descriptor `json:"layers"`
@@ -129,71 +112,109 @@ func (s *session) metadata(ctx context.Context, kind, key string, expected descr
 	return data, digest, strings.TrimSpace(media), nil
 }
 
-func (s *session) resolve(ctx context.Context) (Image, []descriptor, error) {
+var errNoPlatform = errors.New("index lacks a valid linux/amd64 descriptor")
+
+// Never treat an attestation as a candidate just because it describes
+// linux/amd64. Only a nested index can omit platform information.
+func (d descriptor) priority() int {
+	if !d.valid(maxMetadataBytes) || d.ArtifactType != "" || d.Annotations["vnd.docker.reference.type"] == "attestation-manifest" {
+		return -1
+	}
+	if d.Platform != nil && !d.Platform.supported() {
+		return -1
+	}
+	switch strings.ToLower(d.MediaType) {
+	case manifestType, dockerManifest:
+		if d.Platform != nil {
+			return 0
+		}
+	case indexType, dockerList:
+		if d.Platform != nil {
+			return 1
+		}
+		return 2
+	}
+	return -1
+}
+
+// Bound both nesting and fan-out. Only a missing platform permits trying
+// another branch: integrity, transport and format errors are terminal.
+func (s *session) imageManifest(ctx context.Context, key string, expected descriptor, depth int, remaining *int) (manifest, string, error) {
+	if depth >= 4 || *remaining == 0 {
+		return manifest{}, "", errors.New("OCI index traversal limit exceeded")
+	}
+	*remaining--
+	data, digest, media, err := s.metadata(ctx, "manifests", key, expected)
+	if err != nil {
+		return manifest{}, "", err
+	}
+	var m manifest
+	if json.Unmarshal(data, &m) != nil || m.SchemaVersion != 2 || m.ArtifactType != "" {
+		return manifest{}, "", errors.New("invalid OCI image manifest")
+	}
+	if m.MediaType == "" {
+		m.MediaType = media
+	}
+	if expected.MediaType != "" && !strings.EqualFold(expected.MediaType, m.MediaType) ||
+		media != "" && !strings.EqualFold(media, m.MediaType) {
+		return manifest{}, "", errors.New("inconsistent OCI manifest media type")
+	}
+	switch strings.ToLower(m.MediaType) {
+	case manifestType, dockerManifest:
+		return m, digest, nil
+	case indexType, dockerList:
+		for rank := range 3 {
+			for _, child := range m.Manifests {
+				if child.priority() != rank {
+					continue
+				}
+				selected, pin, err := s.imageManifest(ctx, child.Digest, child, depth+1, remaining)
+				if !errors.Is(err, errNoPlatform) {
+					return selected, pin, err
+				}
+			}
+		}
+		return manifest{}, "", errNoPlatform
+	default:
+		return manifest{}, "", errors.New("unsupported OCI manifest media type")
+	}
+}
+
+func (s *session) resolve(ctx context.Context, limits Limits) error {
 	key := s.ref.Tag
 	if s.ref.Digest != "" {
 		key = s.ref.Digest
 	}
-	expected := descriptor{Digest: s.ref.Digest}
-	for range 4 {
-		data, digest, media, err := s.metadata(ctx, "manifests", key, expected)
-		if err != nil {
-			return Image{}, nil, err
-		}
-		var m manifest
-		if json.Unmarshal(data, &m) != nil || m.SchemaVersion != 2 {
-			return Image{}, nil, errors.New("invalid OCI manifest")
-		}
-		if m.MediaType == "" {
-			m.MediaType = media
-		}
-		if expected.MediaType != "" && expected.MediaType != m.MediaType || media != "" && media != m.MediaType {
-			return Image{}, nil, errors.New("inconsistent OCI manifest media type")
-		}
-		switch m.MediaType {
-		case indexType, dockerList:
-			var selected descriptor
-			for _, entry := range m.Manifests {
-				if entry.Platform != nil && entry.Platform.supported() {
-					selected = entry
-					break
-				}
-			}
-			if !selected.valid(maxMetadataBytes) || selected.MediaType == "" {
-				return Image{}, nil, errors.New("index lacks a valid linux/amd64 descriptor")
-			}
-			key, expected = selected.Digest, selected
-		case manifestType, dockerManifest:
-			if err := m.validate(s.client.limits); err != nil {
-				return Image{}, nil, err
-			}
-			config, _, _, err := s.metadata(ctx, "blobs", m.Config.Digest, m.Config)
-			if err != nil {
-				return Image{}, nil, err
-			}
-			spec, err := ParseImageConfig(config)
-			if err != nil {
-				return Image{}, nil, err
-			}
-			ref := s.ref
-			ref.Tag, ref.Digest = "", digest
-			return Image{Reference: ref, Runtime: spec}, m.Layers, nil
-		default:
-			return Image{}, nil, errors.New("unsupported OCI manifest media type")
-		}
+	remaining := 16
+	m, digest, err := s.imageManifest(ctx, key, descriptor{Digest: s.ref.Digest}, 0, &remaining)
+	if err != nil {
+		return err
 	}
-	return Image{}, nil, errors.New("too many nested OCI indexes")
-}
-
-func (m *manifest) validate(limits Limits) error {
 	if !m.Config.valid(maxMetadataBytes) || m.Config.MediaType != configType && m.Config.MediaType != dockerConfig {
 		return errors.New("invalid OCI config descriptor")
 	}
-	if m.Layers == nil || len(m.Layers) > maxLayers {
+	if err := validateLayers(m.Layers, limits); err != nil {
+		return err
+	}
+	config, _, _, err := s.metadata(ctx, "blobs", m.Config.Digest, m.Config)
+	if err != nil {
+		return err
+	}
+	s.runtime, err = ParseImageConfig(config)
+	if err != nil {
+		return err
+	}
+	s.ref.Tag, s.ref.Digest = "", digest
+	s.layers = m.Layers
+	return nil
+}
+
+func validateLayers(layers []descriptor, limits Limits) error {
+	if layers == nil || len(layers) > maxLayers {
 		return errors.New("invalid OCI layer count")
 	}
 	remaining := limits.MaxTotalBytes
-	for _, layer := range m.Layers {
+	for _, layer := range layers {
 		if !layer.valid(min(remaining, limits.MaxLayerBytes)) {
 			return errors.New("invalid or oversized OCI layer descriptor")
 		}
@@ -207,15 +228,27 @@ func (m *manifest) validate(limits Limits) error {
 	return nil
 }
 
-// Resolve verifies metadata without downloading layers. Pass Reference.String()
-// to Pull to keep a later download pinned even if a registry tag moves.
+// Resolve verifies metadata without downloading layers. The result can be
+// passed to PullResolved on this client without repeating negotiation or GETs.
 func (c *Client) Resolve(ctx context.Context, image string) (Image, error) {
 	s, err := c.session(image)
 	if err != nil {
 		return Image{}, err
 	}
-	resolved, _, err := s.resolve(ctx)
-	return resolved, err
+	if err := s.resolve(ctx, c.limits); err != nil {
+		return Image{}, err
+	}
+	return Image{Reference: s.ref, Runtime: s.runtime.clone(), plan: s}, nil
+}
+
+// A caller can modify the visible defaults without changing the verified
+// plan used for extraction, including concurrent pulls from the same plan.
+func (spec ImageRuntimeSpec) clone() ImageRuntimeSpec {
+	spec.Env = maps.Clone(spec.Env)
+	spec.Entrypoint = slices.Clone(spec.Entrypoint)
+	spec.Cmd = slices.Clone(spec.Cmd)
+	spec.ExposedPorts = maps.Clone(spec.ExposedPorts)
+	return spec
 }
 
 func (s *session) layer(ctx context.Context, e *extractor, d descriptor) error {
@@ -244,10 +277,36 @@ func (s *session) layer(ctx context.Context, e *extractor, d descriptor) error {
 // Pull downloads and verifies each blob once. The destination must be absent
 // or an empty directory on the same filesystem as its parent. Publication is
 // atomic: no unverified layer or incomplete runtime handoff becomes visible.
-func (c *Client) Pull(ctx context.Context, image, rootfs string) (Image, error) {
+func (c *Client) Pull(ctx context.Context, image, rootfs string, opts ...PullOptions) (Image, error) {
 	s, err := c.session(image)
 	if err != nil {
 		return Image{}, err
+	}
+	return s.pull(ctx, rootfs, opts)
+}
+
+// PullResolved uses the original verified manifest and auth scope, not
+// mutable fields or a new lookup of the tag. An expired token may refresh.
+func (c *Client) PullResolved(ctx context.Context, resolved Image, rootfs string, opts ...PullOptions) (Image, error) {
+	s := resolved.plan
+	if s == nil || s.client != c || s.ref != resolved.Reference {
+		return Image{}, errors.New("invalid OCI resolution for this client")
+	}
+	return s.pull(ctx, rootfs, opts)
+}
+
+// Copy the session by value so that authorization refresh is local to a pull.
+func (s session) pull(ctx context.Context, rootfs string, opts []PullOptions) (Image, error) {
+	limits := s.client.limits
+	if len(opts) > 1 {
+		return Image{}, errors.New("expected at most one set of OCI pull options")
+	}
+	if len(opts) == 1 {
+		var err error
+		limits, err = opts[0].Limits.withDefaults(limits)
+		if err != nil {
+			return Image{}, err
+		}
 	}
 	rootfs = filepath.Clean(rootfs)
 	if rootfs == "." || rootfs == "/" || filepath.Base(rootfs) == ".." {
@@ -269,9 +328,15 @@ func (c *Client) Pull(ctx context.Context, image, rootfs string) (Image, error) 
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Image{}, err
 	}
-	resolved, layers, err := s.resolve(ctx)
-	if err != nil {
-		return Image{}, err
+	if s.layers == nil {
+		if err := s.resolve(ctx, limits); err != nil {
+			return Image{}, err
+		}
+	} else {
+		if err := validateLayers(s.layers, limits); err != nil {
+			return Image{}, err
+		}
+		s.runtime = s.runtime.clone()
 	}
 	stage, err := os.MkdirTemp(filepath.Dir(rootfs), ".cellglen-oci-*")
 	if err != nil {
@@ -283,7 +348,7 @@ func (c *Client) Pull(ctx context.Context, image, rootfs string) (Image, error) 
 		return Image{}, err
 	}
 	defer root.Close()
-	e := extractor{root: root, limits: c.limits}
+	e := extractor{root: root, limits: limits}
 	published := false
 	defer func() {
 		if !published {
@@ -294,7 +359,7 @@ func (c *Client) Pull(ctx context.Context, image, rootfs string) (Image, error) 
 			_ = os.Remove(stage)
 		}
 	}()
-	for i, d := range layers {
+	for i, d := range s.layers {
 		if err := s.layer(ctx, &e, d); err != nil {
 			return Image{}, fmt.Errorf("layer %d: %w", i, err)
 		}
@@ -302,7 +367,14 @@ func (c *Client) Pull(ctx context.Context, image, rootfs string) (Image, error) 
 	if err := ctx.Err(); err != nil {
 		return Image{}, err
 	}
-	if err := writeRuntimeSpec(root, resolved.Runtime); err != nil {
+	if err := writeRuntimeSpec(root, s.runtime); err != nil {
+		return Image{}, err
+	}
+	if err := e.restoreRootModTime(); err != nil {
+		return Image{}, err
+	}
+	ownership := e.ownershipManifest()
+	if err := ctx.Err(); err != nil {
 		return Image{}, err
 	}
 	if err := os.Chmod(stage, 0o755); err != nil {
@@ -313,5 +385,5 @@ func (c *Client) Pull(ctx context.Context, image, rootfs string) (Image, error) 
 		return Image{}, err
 	}
 	published = true
-	return resolved, nil
+	return Image{Reference: s.ref, Runtime: s.runtime, Ownership: ownership}, nil
 }

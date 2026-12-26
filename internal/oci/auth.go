@@ -12,9 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/sys/unix"
 )
 
@@ -26,40 +26,56 @@ var (
 )
 
 type credentials struct {
-	registry, tokenHost, basic string
+	tokenHost, basic string
 }
 
-func loadCredentials(path string) (credentials, error) {
+type credentialRecord struct {
+	TokenHost string `json:"tokenHost"`
+	Username  string `json:"username"`
+	Password  string `json:"password"`
+}
+
+func loadCredentials(path string) (map[string]credentials, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return credentials{}, errCredentials
+		return nil, errCredentials
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || st.Mode() != 0o600 {
-		return credentials{}, errCredentials
+		return nil, errCredentials
 	}
 	data, err := readBounded(f, maxAuthBytes)
 	defer clear(data)
 	var raw struct {
-		Registry  string `json:"registry"`
-		TokenHost string `json:"tokenHost"`
-		Username  string `json:"username"`
-		Password  string `json:"password"`
+		credentialRecord
+		Registry   string                      `json:"registry"`
+		Registries map[string]credentialRecord `json:"registries"`
 	}
-	if err != nil || json.Unmarshal(data, &raw) != nil || raw.Username == "" || raw.Password == "" || strings.ContainsAny(raw.Username, ":\r\n\x00") {
-		return credentials{}, errCredentials
+	if err != nil || json.Unmarshal(data, &raw) != nil {
+		return nil, errCredentials
 	}
-	host, err := registryName(raw.Registry)
-	if err != nil {
-		return credentials{}, errCredentials
+	if raw.Registries == nil {
+		raw.Registries = map[string]credentialRecord{raw.Registry: raw.credentialRecord}
+	} else if len(raw.Registries) == 0 || raw.Registry != "" || raw.credentialRecord != (credentialRecord{}) {
+		return nil, errCredentials
 	}
-	if raw.TokenHost != "" {
-		if _, err := registryName(raw.TokenHost); err != nil {
-			return credentials{}, errCredentials
+
+	out := make(map[string]credentials, len(raw.Registries))
+	for name, entry := range raw.Registries {
+		host, err := registryName(name)
+		if err != nil || out[host].basic != "" || entry.Username == "" || entry.Password == "" || strings.ContainsAny(entry.Username, ":\r\n\x00") {
+			return nil, errCredentials
 		}
+		if entry.TokenHost != "" {
+			entry.TokenHost, err = canonicalAuthority(entry.TokenHost)
+			if err != nil {
+				return nil, errCredentials
+			}
+		}
+		out[host] = credentials{tokenHost: entry.TokenHost, basic: "Basic " + base64.StdEncoding.EncodeToString([]byte(entry.Username+":"+entry.Password))}
 	}
-	return credentials{registry: host, tokenHost: strings.ToLower(raw.TokenHost), basic: "Basic " + base64.StdEncoding.EncodeToString([]byte(raw.Username+":"+raw.Password))}, nil
+	return out, nil
 }
 
 // A pull owns its challenge state. Never cache a token across repositories,
@@ -69,6 +85,8 @@ type session struct {
 	ref           Reference
 	host          string
 	authorization string
+	layers        []descriptor
+	runtime       ImageRuntimeSpec
 }
 
 func (c *Client) session(raw string) (*session, error) {
@@ -83,92 +101,140 @@ func (c *Client) session(raw string) (*session, error) {
 	return &session{client: c, ref: ref, host: host}, nil
 }
 
-// A comma can separate parameters, challenges, or occur inside a quoted
-// value (notably scope). Prefer Bearer when both schemes are offered.
-func challenge(headers []string) (string, map[string]string, error) {
-	var basic bool
+// authItem splits only at commas outside HTTP quoted strings. A quoted-pair
+// consumes the next byte, including a quote or comma.
+func authItem(text string) (item, rest string) {
+	quoted := false
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '"':
+			quoted = !quoted
+		case '\\':
+			if quoted {
+				i++
+			}
+		case ',':
+			if !quoted {
+				return strings.TrimSpace(text[:i]), text[i+1:]
+			}
+		}
+	}
+	return strings.TrimSpace(text), ""
+}
+
+// RFC 9110 §5.6.4: backslash quotes a single visible, whitespace or
+// obs-text byte. It never introduces a Go string escape.
+func authValue(raw string) (string, bool) {
+	if !strings.HasPrefix(raw, `"`) {
+		return raw, httpguts.ValidHeaderFieldName(raw)
+	}
+	var buf strings.Builder
+	start := 1
+	for i := 1; i < len(raw); i++ {
+		switch raw[i] {
+		case '"':
+			if start == 1 {
+				return raw[1:i], i == len(raw)-1
+			}
+			buf.WriteString(raw[start:i])
+			return buf.String(), i == len(raw)-1
+		case '\\':
+			buf.WriteString(raw[start:i])
+			i++
+			if i == len(raw) {
+				return "", false
+			}
+			start = i
+		}
+		if raw[i] < ' ' && raw[i] != '\t' || raw[i] == 0x7f {
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// A syntactically sound challenge can still have an unusable issuer. Don't
+// let that hide another registry scheme later in the response.
+func bearerRealm(scheme string, params map[string]string) *url.URL {
+	if scheme != "bearer" || params["realm"] == "" {
+		return nil
+	}
+	u, err := url.Parse(params["realm"])
+	if err != nil || !secureEndpoint(u) {
+		return nil
+	}
+	u.Host, err = canonicalAuthority(u.Host)
+	if err != nil {
+		return nil
+	}
+	return u
+}
+
+// A nil realm with no error selects Basic authentication.
+func challenge(headers []string) (*url.URL, map[string]string, error) {
+	basic := false
 	for _, header := range headers {
 		var scheme string
 		var params map[string]string
-		for rest := strings.TrimSpace(header); rest != ""; {
-			n := strings.IndexAny(rest, " \t,=")
+		for header != "" {
+			var item string
+			item, header = authItem(header)
+			if item == "" {
+				continue
+			}
+			n := strings.IndexAny(item, " \t=")
 			if n < 0 {
-				n = len(rest)
+				n = len(item)
 			}
-			if n == 0 {
-				return "", nil, errChallenge
-			}
-			word := strings.ToLower(rest[:n])
-			rest = strings.TrimSpace(rest[n:])
+			rest := strings.TrimSpace(item[n:])
 			if !strings.HasPrefix(rest, "=") {
-				if scheme == "bearer" {
-					return scheme, params, nil
+				// A scheme starts a new challenge, even when preceded by
+				// an unrecognized token68 or malformed parameters.
+				if realm := bearerRealm(scheme, params); realm != nil {
+					return realm, params, nil
 				}
-				scheme = word
 				basic = basic || scheme == "basic"
+				scheme = strings.ToLower(item[:n])
+				params = nil
+				item = rest
+			}
+			if item == "" || scheme != "bearer" && scheme != "basic" {
+				continue
+			}
+			key, raw, ok := strings.Cut(item, "=")
+			key = strings.ToLower(strings.TrimSpace(key))
+			value, valid := authValue(strings.TrimSpace(raw))
+			if _, duplicate := params[key]; !ok || !valid || duplicate || !httpguts.ValidHeaderFieldName(key) {
+				scheme = ""
+				continue
+			}
+			if params == nil {
 				params = make(map[string]string)
-				if !strings.HasPrefix(rest, ",") {
-					continue
-				}
-			} else {
-				if scheme == "" {
-					return "", nil, errChallenge
-				}
-				rest = strings.TrimSpace(rest[1:])
-				var value string
-				if strings.HasPrefix(rest, `"`) {
-					quoted, err := strconv.QuotedPrefix(rest)
-					if err != nil {
-						return "", nil, errChallenge
-					}
-					value, err = strconv.Unquote(quoted)
-					if err != nil {
-						return "", nil, errChallenge
-					}
-					rest = strings.TrimSpace(rest[len(quoted):])
-				} else {
-					value, _, _ = strings.Cut(rest, ",")
-					rest = rest[len(value):]
-					value = strings.TrimSpace(value)
-				}
-				if _, duplicate := params[word]; duplicate {
-					return "", nil, errChallenge
-				}
-				params[word] = value
 			}
-			if rest != "" && rest[0] != ',' {
-				return "", nil, errChallenge
-			}
-			rest = strings.TrimSpace(strings.TrimPrefix(rest, ","))
+			params[key] = value
 		}
-		if scheme == "bearer" {
-			return scheme, params, nil
+		if realm := bearerRealm(scheme, params); realm != nil {
+			return realm, params, nil
 		}
+		basic = basic || scheme == "basic"
 	}
 	if basic {
-		return "basic", nil, nil
+		return nil, nil, nil
 	}
-	return "", nil, errChallenge
+	return nil, nil, errChallenge
 }
 
 func (s *session) authenticate(ctx context.Context, headers []string) (string, error) {
-	scheme, params, err := challenge(headers)
+	realm, params, err := challenge(headers)
 	if err != nil {
 		return "", err
 	}
-	creds := s.client.credentials
-	if creds.registry != s.ref.Registry {
-		creds = credentials{}
-	}
-	if scheme == "basic" {
+	creds := s.client.credentials[s.ref.Registry]
+	if realm == nil {
 		if creds.basic == "" {
 			return "", errors.New("registry requires Basic credentials")
 		}
 		return creds.basic, nil
-	}
-	realm, err := url.Parse(params["realm"])
-	if err != nil || !secureEndpoint(realm) {
-		return "", errChallenge
 	}
 	q := realm.Query()
 	if service := params["service"]; service != "" {
@@ -178,17 +244,16 @@ func (s *session) authenticate(ctx context.Context, headers []string) (string, e
 	q.Set("scope", "repository:"+s.ref.Repository+":pull")
 	realm.RawQuery = q.Encode()
 	var basic string
-	if strings.EqualFold(realm.Host, s.host) || strings.EqualFold(realm.Host, creds.tokenHost) ||
-		(s.ref.Registry == "docker.io" && strings.EqualFold(realm.Host, "auth.docker.io")) {
+	if realm.Host == s.host || realm.Host == creds.tokenHost || s.ref.Registry == "docker.io" && realm.Host == "auth.docker.io" {
 		basic = creds.basic
 	}
-	resp, err := s.client.get(ctx, realm, "application/json", basic)
+	resp, err := s.get(ctx, realm, "application/json", basic)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("registry token exchange: HTTP %d", resp.StatusCode)
+		return "", errors.New("registry token exchange failed")
 	}
 	body, err := readBounded(resp.Body, maxAuthBytes)
 	defer clear(body)
@@ -213,7 +278,20 @@ func secureEndpoint(u *url.URL) bool {
 	return u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Fragment == ""
 }
 
-func (c *Client) get(ctx context.Context, u *url.URL, accept, auth string) (*http.Response, error) {
+func (s *session) get(ctx context.Context, u *url.URL, accept, auth string) (*http.Response, error) {
+	// Compare canonical authorities but keep signed blob URLs intact.
+	target := u.Host
+	if target != s.host {
+		var err error
+		target, err = canonicalAuthority(target)
+		if err != nil {
+			return nil, errDestination
+		}
+	}
+	client, err := s.httpFor(target)
+	if err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, errors.New("invalid registry endpoint")
@@ -222,7 +300,7 @@ func (c *Client) get(ctx context.Context, u *url.URL, accept, auth string) (*htt
 	if auth != "" {
 		req.Header.Set("Authorization", auth)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		// url.Error can contain a signed blob URL or opaque token query.
 		if ctx.Err() != nil {
@@ -239,7 +317,7 @@ func (s *session) fetch(ctx context.Context, kind, key string) (*http.Response, 
 	if kind == "manifests" {
 		accept = manifestType + ", " + dockerManifest + ", " + indexType + ", " + dockerList
 	}
-	resp, err := s.client.get(ctx, endpoint, accept, s.authorization)
+	resp, err := s.get(ctx, endpoint, accept, s.authorization)
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +327,7 @@ func (s *session) fetch(ctx context.Context, kind, key string) (*http.Response, 
 		if err != nil {
 			return nil, err
 		}
-		resp, err = s.client.get(ctx, endpoint, accept, s.authorization)
+		resp, err = s.get(ctx, endpoint, accept, s.authorization)
 		if err != nil {
 			return nil, err
 		}
@@ -262,13 +340,16 @@ func (s *session) fetch(ctx context.Context, kind, key string) (*http.Response, 
 		if err != nil || !secureEndpoint(next) {
 			return nil, errors.New("invalid registry blob redirect")
 		}
-		resp, err = s.client.get(ctx, next, accept, "")
+		resp, err = s.get(ctx, next, accept, "")
 		if err != nil {
 			return nil, err
 		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
+		if resp.Request.URL.Host != s.host {
+			return nil, errors.New("registry blob redirect failed")
+		}
 		return nil, fmt.Errorf("registry %s: HTTP %d", kind, resp.StatusCode)
 	}
 	return resp, nil
