@@ -170,6 +170,9 @@ func (api *volumeAPI) nodeLease(ctx context.Context, node, op string, q nodeagen
 		if q.Publication == nil {
 			return out, volumes.ErrInvalidInput
 		}
+		if api.manager == nil {
+			return out, volumes.ErrUnsupportedState
+		}
 		if err := api.manager.PublishHead(ctx, node, id, sandbox, token, *q.Publication); err != nil {
 			return out, err
 		}

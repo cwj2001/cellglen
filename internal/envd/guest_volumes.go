@@ -35,15 +35,17 @@ func guestVolumeHostPeer(r *http.Request) bool {
 		return err == nil && cid == "2" // VMADDR_CID_HOST
 	}
 	peer, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err != nil || peer.Addr().IsLoopback() || peer.Addr().IsUnspecified() {
+	addr := peer.Addr().Unmap()
+	if err != nil || addr.IsLoopback() || addr.IsUnspecified() {
 		return false
 	}
 	local, err := net.InterfaceAddrs()
 	if err != nil {
 		return false
 	}
-	for _, addr := range local {
-		if network, ok := addr.(*net.IPNet); ok && network.IP.Equal(peer.Addr().AsSlice()) {
+	ip := addr.AsSlice()
+	for _, localAddr := range local {
+		if network, ok := localAddr.(*net.IPNet); ok && network.IP.Equal(ip) {
 			return false
 		}
 	}

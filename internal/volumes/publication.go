@@ -60,7 +60,7 @@ func (m *Manager) PublishHead(ctx context.Context, node, id, sandbox string, tok
 		if err != nil {
 			return err
 		}
-		if manifest.ParentManifestKey != parent.ManifestKey || manifest.CreatedAt.IsZero() {
+		if manifest.ChunkSize != d.cfg.ChunkSize || manifest.ParentManifestKey != parent.ManifestKey || manifest.CreatedAt.IsZero() {
 			return ErrCorrupt
 		}
 		head.UpdatedAt = manifest.CreatedAt

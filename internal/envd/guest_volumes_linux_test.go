@@ -288,6 +288,30 @@ func TestGuestVolumeResumeChecksIdentityAndMode(t *testing.T) {
 	}
 }
 
+func TestGuestVolumeQuiesceSyncsWritableMountDespiteReadOnlyRequest(t *testing.T) {
+	root := t.TempDir()
+	req := guestvolume.Request{MountPath: "/mnt/data", ReadOnly: true}
+	pin, err := pinGuestVolumeTarget(root, req.MountPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := guestVolumeMountID(pin.target)
+	pin.close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops := linuxGuestVolumes{
+		inspect: func(string, string) (guestVolumeMounts, error) {
+			return guestVolumeMounts{targetCount: 1, deviceCount: 1, matchingMountID: id, writable: true}, nil
+		},
+		sync: func(int) error { return unix.EIO },
+	}
+	err = ops.quiesceGuestVolumeDevice(t.Context(), root, req, testGuestVolumeDevice(t), false)
+	if !errors.Is(err, unix.EIO) {
+		t.Fatalf("read-only request hid a writable mount's sync error: %v", err)
+	}
+}
+
 func TestGuestVolumeAbsentUnmountRequiresExclusiveFlush(t *testing.T) {
 	for _, tc := range []struct {
 		name           string

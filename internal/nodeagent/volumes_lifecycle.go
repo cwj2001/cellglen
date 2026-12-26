@@ -313,9 +313,6 @@ func (a *Agent) recoverVolumeSlots(ctx context.Context, id string, set *sandboxV
 		return err
 	}
 	var used [volumes.MaxVolumesPerSandbox]bool
-	if len(set.bindings) > len(used) {
-		return errors.New("too many recovered volumes")
-	}
 	for n := range set.bindings {
 		b := &set.bindings[n]
 		p, ok := positions[b.VolumeID]
@@ -335,17 +332,43 @@ func (a *Agent) recoverVolumeSlots(ctx context.Context, id string, set *sandboxV
 		b.slot, b.detached, b.abort = p.Slot, p.Detached, p.Abort || b.State == volumes.AttachmentStateAttaching
 		used[p.Slot] = true
 	}
-	// Legacy boot sets are dense. A reservation interrupted before slot
-	// publication can only occupy a hole, never an already pinned slot.
+	// Only legacy boot drives need dense slots. An interrupted reservation
+	// with no live intent never occupied a guest drive.
 	for n := range set.bindings {
 		b := &set.bindings[n]
-		if b.slot < 0 {
+		if b.slot < 0 && !(b.detached && b.abort) {
 			b.slot = slices.Index(used[:], false)
+			if b.slot < 0 {
+				return errors.New("too many recovered volumes")
+			}
 			used[b.slot] = true
 		}
 	}
 	slices.SortFunc(set.bindings, func(a, b volumeBinding) int { return cmp.Compare(a.slot, b.slot) })
 	return nil
+}
+
+// An abort alone is not proof of native detach. Keep ambiguous live mounts
+// fenced until a verified detach or VM removal, even across restarts.
+func (a *Agent) reclaimAbortedVolumes(ctx context.Context, id string, set *sandboxVolumes) error {
+	reclaimed := false
+	for n := range set.bindings {
+		b := &set.bindings[n]
+		if !b.detached || !b.abort {
+			continue
+		}
+		one := sandboxVolumes{manager: set.manager, bindings: set.bindings[n : n+1]}
+		if err := a.retryStartupVolumeCatalog(ctx, func(attempt context.Context) error {
+			return a.releaseBindings(attempt, &one, volumeRelease{abort: true}, nil)
+		}); err != nil {
+			return fmt.Errorf("abort recovered volume %s: %w", b.VolumeID, err)
+		}
+		reclaimed = true
+	}
+	if !reclaimed {
+		return nil
+	}
+	return a.pruneReleasedVolumes(ctx, id, set)
 }
 
 // Startup still owns the journal and no operation can create a stage yet.
@@ -408,6 +431,13 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 		set := &entry.set
 		if err := a.recoverVolumeSlots(ctx, id, set); err != nil {
 			return fmt.Errorf("recover volume slots for %s: %w", id, err)
+		}
+		if err := a.reclaimAbortedVolumes(ctx, id, set); err != nil {
+			return fmt.Errorf("reclaim aborted volumes for %s: %w", id, err)
+		}
+		if len(set.bindings) == 0 {
+			delete(a.volumeState.byID, id)
+			continue
 		}
 		entry.summary = set.summary()
 		if a.rebootDetected {
@@ -946,8 +976,12 @@ func (a *Agent) releaseVolumeSet(ctx context.Context, id string, mode volumeRele
 	if err != nil {
 		return err
 	}
+	return a.pruneReleasedVolumes(cleanup, id, set)
+}
+
+func (a *Agent) pruneReleasedVolumes(ctx context.Context, id string, set *sandboxVolumes) error {
 	set.bindings = slices.DeleteFunc(set.bindings, func(b volumeBinding) bool { return b.FenceToken == 0 })
-	if err := a.saveVolumeSlots(cleanup, id, set); err != nil {
+	if err := a.saveVolumeSlots(ctx, id, set); err != nil {
 		return err
 	}
 	if len(set.bindings) == 0 {

@@ -37,6 +37,7 @@ type linuxGuestVolumes struct {
 	getBlockMode func(int, uint) (uint32, error)
 	mount        func(string, string, string, uintptr, string) error
 	unmount      func(string, int) error
+	sync         func(int) error
 	inspect      func(string, string) (guestVolumeMounts, error)
 }
 
@@ -48,6 +49,7 @@ func newGuestVolumeControl() guestVolumeControl {
 		getBlockMode: unix.IoctlGetUint32,
 		mount:        unix.Mount,
 		unmount:      unix.Unmount,
+		sync:         syncGuestVolume,
 		inspect:      readGuestVolumeMounts,
 	}
 }
@@ -497,8 +499,8 @@ func (v linuxGuestVolumes) quiesceGuestVolumeDevice(ctx context.Context, root st
 	if err := mounts.verifyTarget(p.target); err != nil {
 		return err
 	}
-	if mounts.writable && !req.ReadOnly {
-		if err := syncGuestVolume(p.target); err != nil {
+	if mounts.writable {
+		if err := v.sync(p.target); err != nil {
 			return err
 		}
 	}

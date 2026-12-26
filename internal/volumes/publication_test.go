@@ -1,7 +1,9 @@
 package volumes
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"path/filepath"
@@ -173,6 +175,92 @@ func TestBrokeredPublicationRequiresCurrentBindingAndParent(t *testing.T) {
 	requireOK(t, err)
 	if got != parent || gotETag != etag {
 		t.Fatal("rejected publication changed the head")
+	}
+}
+
+func TestBrokeredPublicationRejectsWrongChunkSize(t *testing.T) {
+	ctx := t.Context()
+	client := NewMemoryObjectClient()
+	d := objectForTest(t, client)
+	m, _ := testManager(t, openTestSQLite(t), d)
+	v := createTestVolume(t, m)
+	_, a, err := m.Attach(ctx, AttachSpec{VolumeID: v.ID, SandboxID: "box", NodeID: "owner"})
+	requireOK(t, err)
+	parent, etag, err := d.readHead(ctx, v.ID)
+	requireOK(t, err)
+	manifest, err := d.readManifest(ctx, parent)
+	requireOK(t, err)
+	manifest.FenceToken, manifest.Generation, manifest.ParentManifestKey = a.FenceToken, parent.Generation+1, parent.ManifestKey
+	key := manifestKey(d.prefix(v.ID), a.FenceToken, manifest.Generation)
+	for _, size := range []int64{1, d.cfg.ChunkSize * 2} {
+		manifest.ChunkSize = size
+		data, err := json.Marshal(manifest)
+		requireOK(t, err)
+		_, err = client.PutObject(ctx, key, bytes.NewReader(data), int64(len(data)), PutOptions{})
+		requireOK(t, err)
+		err = m.PublishHead(ctx, a.NodeID, v.ID, a.SandboxID, a.FenceToken, HeadPublication{
+			ExpectedHeadETag: etag, BaseGeneration: parent.Generation, ManifestSHA256: shaHex(data), ImageSHA256: manifest.ImageSHA256,
+		})
+		requireError(t, err, ErrCorrupt)
+	}
+}
+
+type oversizedManifestClient struct {
+	*MemoryObjectClient
+	size int64
+	body *strings.Reader
+}
+
+func (c *oversizedManifestClient) GetObject(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
+	if strings.Contains(key, "/manifests/") {
+		c.body = strings.NewReader("must not be read")
+		return io.NopCloser(c.body), ObjectInfo{Key: key, Size: c.size}, nil
+	}
+	return c.MemoryObjectClient.GetObject(ctx, key)
+}
+
+func TestBrokeredPublicationBoundsManifest(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		open     func(*testing.T) Store
+		sizeMiB  int64
+		maxBytes int64
+	}{
+		{"small", openTestSQLite, 4, mib},
+		{"1TiB", openTestSQLite, 1 << 20, 32 * mib},
+		{"1TiB-postgres", openTestPostgres, 1 << 20, 32 * mib},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			// Seed metadata only: even the largest volume needs no image I/O on the broker.
+			store := tc.open(t)
+			catalog, _ := testManager(t, store, nil)
+			v, err := catalog.Create(ctx, VolumeSpec{Name: "project", SizeMiB: tc.sizeMiB})
+			requireOK(t, err)
+			_, a, err := catalog.Attach(ctx, AttachSpec{VolumeID: v.ID, SandboxID: "box", NodeID: "owner"})
+			requireOK(t, err)
+			client := &oversizedManifestClient{MemoryObjectClient: NewMemoryObjectClient(), size: tc.maxBytes + 1}
+			d, err := NewObjectStoreDriver(ObjectStoreDriverConfig{Client: client, ChunkSize: 4096})
+			requireOK(t, err)
+			m, _ := testManager(t, store, d)
+			parent := VolumeHead{Version: 1, VolumeID: v.ID, Generation: 1, SizeBytes: v.SizeMiB * mib,
+				ManifestKey: manifestKey(d.prefix(v.ID), 0, 1), ManifestSHA256: shaHex(nil), ImageSHA256: shaHex(nil)}
+			requireOK(t, d.putHead(ctx, parent, ""))
+			_, etag, err := d.readHead(ctx, v.ID)
+			requireOK(t, err)
+			err = m.PublishHead(ctx, a.NodeID, v.ID, a.SandboxID, a.FenceToken, HeadPublication{
+				ExpectedHeadETag: etag, BaseGeneration: parent.Generation, ManifestSHA256: shaHex(nil), ImageSHA256: parent.ImageSHA256,
+			})
+			requireError(t, err, ErrCorrupt)
+			if client.body == nil || int64(client.body.Len()) != client.body.Size() {
+				t.Fatal("broker did not reject the oversized manifest at the GET headers")
+			}
+			_, current, err := d.readHead(ctx, v.ID)
+			requireOK(t, err)
+			if current != etag {
+				t.Fatal("oversized manifest changed the published head")
+			}
+		})
 	}
 }
 

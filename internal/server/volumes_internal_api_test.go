@@ -355,6 +355,14 @@ func TestControllerVolumeRPCIsolatesNodeBindings(t *testing.T) {
 	}
 }
 
+func TestPublishHeadWithoutVolumeManager(t *testing.T) {
+	api := &volumeAPI{}
+	q := nodeagent.VolumeLeaseRequest{VolumeID: "work", SandboxID: "box", FenceToken: 1, Publication: &volumes.HeadPublication{}}
+	if _, err := api.nodeLease(t.Context(), "node-a", "publish-head", q); !errors.Is(err, volumes.ErrUnsupportedState) {
+		t.Fatalf("publish without manager: %v", err)
+	}
+}
+
 func TestInternalVolumeErrorsAreStructuredAndSanitized(t *testing.T) {
 	for _, tc := range []struct {
 		err    error

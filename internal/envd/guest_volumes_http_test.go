@@ -40,7 +40,7 @@ func TestGuestVolumeRejectsGuestOriginEvenWithToken(t *testing.T) {
 	server, handler, _ := newTestServer(t)
 	server.initialized.Store(true)
 	server.tokens.Set([]byte(testTokenA))
-	for _, remote := range []string{"[::1]:4333", "4:1000", "2:1000"} {
+	for _, remote := range []string{"[::1]:4333", "[::ffff:0.0.0.0]:4333", "4:1000", "2:1000"} {
 		req := httptest.NewRequest(http.MethodPost, guestvolume.MountPath, strings.NewReader(validGuestVolumeJSON))
 		req.RemoteAddr = remote
 		req.Header.Set(accessTokenHeader, testTokenA)

@@ -386,6 +386,19 @@ func readJSON[T any](t *testing.T, c ObjectClient, key string) T {
 
 const testPrefix = "test/volumes/vol_test/"
 
+func TestValidChunkSize(t *testing.T) {
+	for _, size := range []int64{-1, 0, 1, 2, 2048, 4097, 128 * mib} {
+		if validChunkSize(size) {
+			t.Errorf("accepted chunk size %d", size)
+		}
+	}
+	for _, size := range []int64{4096, 3 * 4096, 64 * mib} {
+		if !validChunkSize(size) {
+			t.Errorf("rejected chunk size %d", size)
+		}
+	}
+}
+
 func TestObjectParallelChunks(t *testing.T) {
 	// A serial implementation cannot finish its first request before the deadline.
 	overlap := func() func(context.Context, string) error {
