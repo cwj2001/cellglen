@@ -205,6 +205,12 @@ controller:
   streamSigningKey:
     existingSecret: ""
     key: "stream-signing.key"
+  # Controller-only spawn capability signing key (32 raw bytes, staged 0600).
+  # All controller replicas must use the same keys; the previous key only verifies.
+  spawnCapabilityKey:
+    existingSecret: ""
+    key: "spawn-capability.key"
+    previousKey: "" # Optional entry in the same Secret for rotation.
   # Optional JSON object of OTLP headers, staged as a private file.
   otlpHeaders:
     existingSecret: ""
@@ -243,6 +249,10 @@ controller:
     metricsIdentity: null  # RoleIdentity object, e.g. {commonName: metrics}
     streamSigningKeyFile: "" # Alternatively use streamSigningKey.existingSecret above.
     streamSigningKeyId: ""
+    # Use canonical absolute paths to 0600 key files instead of spawnCapabilityKey above.
+    spawnCapabilityKeyFile: ""
+    previousSpawnCapabilityKeyFile: ""
+    egress: null  # Spawn egress ceiling; omitted means deny.
     # See the telemetry section of the chart README.
     otlp: null
     sandboxMetrics: null

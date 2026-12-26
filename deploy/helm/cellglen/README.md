@@ -94,6 +94,16 @@ first URL. Set `controller.config.tcpPublicPort` when the externally advertised
 TCP port differs from the controller listener, or when exposing a separate
 gateway listener with `controller.config.tcpDomain`.
 
+**Scoped orchestrators.** To enable spawn capabilities, set
+`controller.spawnCapabilityKey.existingSecret` to a Secret containing a
+32-byte raw signing key (`key: spawn-capability.key`). For rotation, set
+`previousKey` to the verification-only entry in the same Secret. Roll out all
+controllers after changing keys. Alternatively, set `controller.config.spawnCapabilityKeyFile`
+and optionally `controller.config.previousSpawnCapabilityKeyFile` to existing
+absolute paths. Use single-link `0600` files owned by the controller user.
+`controller.config.egress` sets the controller's delegation ceiling using the
+helper egress format, including `allowCredentialBroker`. Omission denies egress.
+
 **Persistence and failover.** `controller.persistence.enabled` uses one PVC per
 PostgreSQL replica, retaining each private `data/postgres-state.json` and lock
 across replacement. Do not share or clone claims. Use `existingClaim` only for
@@ -350,6 +360,8 @@ Bearer-authenticated controller or gateway ServiceMonitor.
 | `controller.postgres.tlsPolicy` | PostgreSQL TLS policy (`strict`, `verify-ca`, `insecure`) | `"strict"` |
 | `controller.tls.existingSecret` | Pre-created Secret holding controller role TLS cert, key, and CA | `"cellglen-controller-tls"` |
 | `controller.secretsKey.existingSecret` | Pre-created Secret holding shared AES-256-GCM vault key | `"cellglen-vault-key"` |
+| `controller.spawnCapabilityKey.existingSecret` | Optional controller-only Secret for spawn signing and verification | `""` |
+| `controller.config.egress` | Additional egress ceiling for spawned sandboxes | `null` (deny) |
 | `controller.apiKey.existingSecret` | Current and previous management key digests | `cellglen-api-keys` |
 | `controller.persistence.enabled` | Private PVC per controller; required for building templates | `false` |
 | `controller.nodes` | Pinned remote KVM execution node directory | 1 example node |
