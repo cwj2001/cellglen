@@ -94,6 +94,7 @@ type Server struct {
 	directory         *NodeDirectoryWatcher
 	handler           http.Handler
 	closeOnce         sync.Once
+	shuttingDown      atomic.Bool
 	diagnosticSlots   chan struct{}
 	volumes           *volumeAPI
 }
@@ -328,9 +329,15 @@ func (s *Server) routes() http.Handler {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.handler.ServeHTTP(w, r) }
+
+// BeginShutdown withdraws readiness without closing the listener or cutting
+// off requests while the load balancer propagates endpoint removal.
+func (s *Server) BeginShutdown() { s.shuttingDown.Store(true) }
+
 func (s *Server) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
+		s.BeginShutdown()
 		s.meterMu.Lock()
 		s.cancel()
 		s.meterMu.Unlock()
@@ -398,8 +405,15 @@ func (s *sandboxGateway) managementInput(next http.HandlerFunc) http.HandlerFunc
 		next(w, managementjson.WithAllowance(r, allowance))
 	}
 }
+func (s *Server) readiness() readinessStatus {
+	if s.shuttingDown.Load() {
+		return readinessStatus{Reason: "shutting_down"}
+	}
+	return s.router.readiness()
+}
+
 func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
-	status := s.router.readiness()
+	status := s.readiness()
 	code := http.StatusOK
 	if !status.Ready {
 		code = http.StatusServiceUnavailable

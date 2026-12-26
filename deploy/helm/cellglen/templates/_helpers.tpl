@@ -229,6 +229,22 @@ Controller Service FQDN URL for in-cluster node-agent controlPlaneUrl default.
 {{- end -}}
 {{- end -}}
 
+{{- define "cellglen.drainLifecycle" -}}
+{{- $c := .role -}}
+{{- if ge (add $c.preStopSleepSeconds $c.shutdownDrainDelaySeconds) (int64 $c.terminationGracePeriodSeconds) -}}
+  {{- fail (printf "%s.preStopSleepSeconds + %s.shutdownDrainDelaySeconds must be less than %s.terminationGracePeriodSeconds" .name .name .name) -}}
+{{- end -}}
+{{- if gt (int $c.preStopSleepSeconds) 0 -}}
+lifecycle:
+  preStop:
+    exec:
+      command:
+        - cellglen
+        - drain-wait
+        - {{ printf "--duration=%vs" $c.preStopSleepSeconds | quote }}
+{{- end -}}
+{{- end -}}
+
 {{- define "cellglen.controller.configJson" -}}
 {{- $c := .Values.controller -}}
 {{- $cfg := $c.config -}}
@@ -263,7 +279,7 @@ Controller Service FQDN URL for in-cluster node-agent controlPlaneUrl default.
 {{- range $key := list "defaultStorageMode" "placementProfile" "placementP2C" "nodeLabels" "nodeTaints" "phaseTrace" "maxAsyncQueued" "maxConcurrentCreates" -}}
   {{- with index $cfg $key }}{{- $_ := set $out $key . -}}{{- end -}}
 {{- end -}}
-{{- range $key := list "burstPressure" "writeGuard" "nodeFailover" "eventSink" "volumes" -}}
+{{- range $key := list "burstPressure" "writeGuard" "nodeFailover" "checkpointGC" "eventSink" "volumes" -}}
   {{- if kindIs "map" (index $cfg $key) }}{{- $_ := set $out $key (index $cfg $key) -}}{{- end -}}
 {{- end -}}
 {{- if and $cfg.volumes $cfg.volumes.enabled -}}
@@ -271,6 +287,7 @@ Controller Service FQDN URL for in-cluster node-agent controlPlaneUrl default.
   {{- if and (eq $cfg.volumes.backend "object") (not $c.checkpointStore.enabled) }}{{- fail "object volumes require controller.checkpointStore" -}}{{- end -}}
 {{- end -}}
 {{- if and (kindIs "map" $cfg.nodeFailover) (not $c.checkpointStore.enabled) }}{{- fail "nodeFailover requires controller.checkpointStore" -}}{{- end -}}
+{{- if and $cfg.checkpointGC $cfg.checkpointGC.enabled (not $c.checkpointStore.enabled) }}{{- fail "checkpointGC requires controller.checkpointStore" -}}{{- end -}}
 {{- if $c.checkpointStore.enabled -}}
   {{- $_ := set $out "checkpointStore" (include "cellglen.checkpointStoreJson" (dict "cfg" $c.checkpointStore "kind" "checkpoint") | fromJson) -}}
 {{- end -}}
@@ -345,10 +362,10 @@ Controller Service FQDN URL for in-cluster node-agent controlPlaneUrl default.
   {{- if kindIs "map" (index $cfg $key) }}{{- $_ := set $out $key (index $cfg $key) -}}{{- end -}}
 {{- end -}}
 {{- if kindIs "map" $cfg.volumes -}}
-  {{- $vol := pick $cfg.volumes "backend" "maxTotalBytes" "objectPrefix" -}}
+  {{- $vol := pick $cfg.volumes "backend" "catalogMode" "maxTotalBytes" "objectPrefix" -}}
   {{- if eq $vol.backend "object" -}}
     {{- if not $n.checkpointStore.enabled }}{{- fail "object volumes require nodeAgent.checkpointStore" -}}{{- end -}}
-    {{- include "cellglen.postgres" (dict "root" . "role" $n "out" $vol) -}}
+    {{- $_ := set $vol "catalogMode" (default "controller" $vol.catalogMode) -}}
   {{- end -}}
   {{- $_ := set $out "volumes" $vol -}}
 {{- end -}}

@@ -177,6 +177,9 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	if args[0] == "secret-sync" {
 		return runSecretSync(ctx, args[1:], out, diag)
 	}
+	if args[0] == "drain-wait" {
+		return runDrainWait(ctx, args[1:], out, diag)
+	}
 
 	gf, a, parseErr := extractGlobalFlags(args)
 	mode := gf.mode

@@ -81,6 +81,7 @@
     },
     "nonNegative": { "type": "integer", "minimum": 0 },
     "duration": { "oneOf": [{ "$ref": "#/definitions/nonNegative" }, { "type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|μs|ms|s|m|h))+$|^0$" }] },
+    "rolloutDelaySeconds": { "type": "integer", "minimum": 0, "maximum": 30 },
     "queueBound": { "type": "integer", "minimum": 0, "maximum": 4096 },
     "percent": { "type": "number", "minimum": 0, "maximum": 100 },
     "nodeTaint": {
@@ -308,6 +309,29 @@
         {
           "if": { "properties": { "enabled": { "const": true }, "postgres": { "properties": { "enabled": { "const": false } } } } },
           "then": { "properties": { "replicas": { "const": 1 }, "nodes": { "maxItems": 0 } } }
+        },
+        {
+          "if": {
+            "required": ["config"],
+            "properties": {
+              "config": {
+                "required": ["checkpointGC"],
+                "properties": {
+                  "checkpointGC": {
+                    "type": "object",
+                    "required": ["enabled"],
+                    "properties": { "enabled": { "const": true } }
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": ["checkpointStore"],
+            "properties": {
+              "checkpointStore": { "required": ["enabled"], "properties": { "enabled": { "const": true } } }
+            }
+          }
         }
       ],
       "properties": {
@@ -316,6 +340,8 @@
         "identity": { "$ref": "#/definitions/identifier" },
         "port": { "$ref": "#/definitions/portNumber" },
         "terminationGracePeriodSeconds": { "type": "integer", "minimum": 30 },
+        "preStopSleepSeconds": { "$ref": "#/definitions/rolloutDelaySeconds" },
+        "shutdownDrainDelaySeconds": { "$ref": "#/definitions/rolloutDelaySeconds" },
         "pdb": { "$ref": "#/definitions/pdbConfig" },
         "livenessProbe": { "$ref": "#/definitions/probeHttpConfig" },
         "readinessProbe": { "$ref": "#/definitions/probeHttpConfig" },
@@ -456,6 +482,16 @@
                 "fencedIncarnations": { "type": "object", "additionalProperties": { "type": "string" } }
               }
             },
+            "checkpointGC": {
+              "type": ["object", "null"], "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "interval": { "$ref": "#/definitions/duration" },
+                "gracePeriod": { "$ref": "#/definitions/duration" },
+                "leaseDuration": { "$ref": "#/definitions/duration" },
+                "concurrency": { "type": "integer", "minimum": 1, "maximum": 64 }
+              }
+            },
             "phaseTrace": { "type": "boolean" },
             "sandboxDomain": { "type": "string", "maxLength": 253 },
             "publicAppPorts": { "$ref": "#/definitions/guestPortList" },
@@ -537,6 +573,8 @@
         "identity": { "$ref": "#/definitions/identifier" },
         "port": { "$ref": "#/definitions/portNumber" },
         "terminationGracePeriodSeconds": { "type": "integer", "minimum": 30 },
+        "preStopSleepSeconds": { "$ref": "#/definitions/rolloutDelaySeconds" },
+        "shutdownDrainDelaySeconds": { "$ref": "#/definitions/rolloutDelaySeconds" },
         "pdb": { "$ref": "#/definitions/pdbConfig" },
         "livenessProbe": { "$ref": "#/definitions/probeHttpConfig" },
         "readinessProbe": { "$ref": "#/definitions/probeHttpConfig" },
@@ -600,7 +638,6 @@
         "terminationGracePeriodSeconds": { "type": "integer", "minimum": 31 },
         "livenessProbe": { "$ref": "#/definitions/probeTcpConfig" },
         "readinessProbe": { "$ref": "#/definitions/probeTcpConfig" },
-        "postgres": { "$ref": "#/definitions/postgres" },
         "templateStore": { "$ref": "#/definitions/templateStore" },
         "vmmHelper": {
           "type": "object",
@@ -658,6 +695,7 @@
               "type": ["object", "null"], "additionalProperties": false,
               "properties": {
                 "backend": { "enum": ["object", "local"] },
+                "catalogMode": { "enum": ["controller", "local-sqlite"] },
                 "maxTotalBytes": { "$ref": "#/definitions/nonNegative" },
                 "objectPrefix": { "type": "string" }
               }

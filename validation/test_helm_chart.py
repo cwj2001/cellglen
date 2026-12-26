@@ -28,6 +28,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 CHART_DIR = ROOT / "deploy" / "helm" / "cellglen"
 PROFILES = ROOT / "internal" / "deploymentcheck" / "testdata" / "helm"
+KUBE_VERSION = "1.29.0"
 
 
 def deep_merge(base: dict, override: dict) -> dict:
@@ -82,18 +83,22 @@ class HelmChartValidationTests(unittest.TestCase):
         cls.default_values = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
         cls.values_schema = json.loads((CHART_DIR / "values.schema.json").read_text(encoding="utf-8"))
 
-    def render_chart(self, overrides: dict | None = None) -> list[dict]:
+    def helm_template(self, overrides: dict | None = None, kube_version: str = KUBE_VERSION) -> subprocess.CompletedProcess:
         helm = shutil.which("helm")
         if not helm:
             self.skipTest("Helm 3 required to render chart")
         # Exercise Helm's own merge rules, schema validation and Sprig functions.
-        proc = subprocess.run(
-            [helm, "template", "cellglen", str(CHART_DIR), "--namespace", "cellglen-system", "-f", "-"],
+        return subprocess.run(
+            [helm, "template", "cellglen", str(CHART_DIR), "--namespace", "cellglen-system",
+             "--kube-version", kube_version, "-f", "-"],
             input=json.dumps(overrides or {}),
             capture_output=True,
             text=True,
             timeout=30,
         )
+
+    def render_chart(self, overrides: dict | None = None) -> list[dict]:
+        proc = self.helm_template(overrides)
         self.assertEqual(proc.returncode, 0, f"template render failed:\n{proc.stderr}")
         return [doc for doc in yaml.safe_load_all(proc.stdout) if doc is not None]
 
@@ -133,7 +138,17 @@ class HelmChartValidationTests(unittest.TestCase):
             ("replicated SQLite", {"controller": {"postgres": {"enabled": False}, "nodes": [], "replicas": 2}}),
             ("failover without checkpoints", {"controller": {"replicas": 1, "config": {"nodeFailover": {}}}}),
             ("nodeLeaseSeconds out of range", {"controller": {"config": {"nodeLeaseSeconds": 2}}}),
+            ("scheduled GC without checkpoint store", {"controller": {"config": {"checkpointGC": {"enabled": True}}}}),
+            ("out-of-range GC concurrency", {"controller": {"config": {"checkpointGC": {"concurrency": 65}}}}),
+            ("zero GC concurrency", {"controller": {"config": {"checkpointGC": {"concurrency": 0}}}}),
+            ("misspelled GC option", {"controller": {"config": {"checkpointGC": {"leaseDurtion": "5m"}}}}),
+            ("invalid GC duration", {"controller": {"config": {"checkpointGC": {"interval": "every hour"}}}}),
+            ("direct PostgreSQL volume catalog", {"nodeAgent": {"config": {"volumes": {"backend": "object", "catalogMode": "postgres"}}}}),
         ]
+        for role in ("controller", "gateway"):
+            for key in ("preStopSleepSeconds", "shutdownDrainDelaySeconds"):
+                for bad in (-1, 31, 1.5, "5s"):
+                    invalid_cases.append((f"{role}.{key}={bad}", {role: {key: bad}}))
         for label, bad_override in invalid_cases:
             with self.subTest(case=label):
                 candidate = deep_merge(self.default_values, bad_override)
@@ -173,14 +188,16 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertFalse(any(kind == "NetworkPolicy" for kind, _ in kinds))
 
         controller = self.extract_configmap_json(docs, "-controller-config", "controller.json")
-        for field in ("nodeLabels", "burstPressure", "writeGuard", "nodeFailover", "phaseTrace"):
+        for field in ("nodeLabels", "burstPressure", "writeGuard", "nodeFailover", "checkpointGC", "phaseTrace"):
             self.assertNotIn(field, controller)
 
         # Controller probes, replicas, security context, CLI args, vault key env.
         ctrl_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-controller")
         self.assertEqual(ctrl_dep["spec"]["replicas"], 2)
         ctrl_c = ctrl_dep["spec"]["template"]["spec"]["containers"][0]
-        self.assertEqual(ctrl_c["args"], ["serve", "controller", "-config", "/run/cellglen-runtime/config/controller.json"])
+        self.assertEqual(ctrl_c["args"], ["serve", "controller", "-config",
+                                         "/run/cellglen-runtime/config/controller.json", "-shutdown-drain-delay=3s"])
+        self.assertEqual(ctrl_c["lifecycle"]["preStop"]["exec"]["command"], ["cellglen", "drain-wait", "--duration=5s"])
         self.assertEqual(ctrl_c["livenessProbe"]["httpGet"]["path"], "/healthz")
         self.assertEqual(ctrl_c["livenessProbe"]["httpGet"]["scheme"], "HTTPS")
         self.assertEqual(ctrl_c["readinessProbe"]["httpGet"]["path"], "/readyz")
@@ -197,6 +214,7 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertNotIn("hostPID", na_pod)
         self.assertNotIn("hostNetwork", na_pod)
         self.assertNotIn("vmm-helper", {c["name"] for c in na_pod["containers"]})
+        self.assertNotIn("vmm-helper", {c["name"] for c in na_pod["initContainers"]})
         na_c = na_pod["containers"][0]
         self.assertEqual(na_c["args"], ["serve", "node-agent", "-config", "/run/cellglen-runtime/config/node.json"])
         self.assertFalse(na_c["securityContext"]["allowPrivilegeEscalation"])
@@ -208,7 +226,8 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertNotIn("CELLGLEN_FC_MEM_BACKEND", na_env)
         vols = {v["name"]: v for v in na_pod["volumes"]}
         self.assertEqual(vols["dev-kvm"]["hostPath"], {"path": "/dev/kvm", "type": "CharDevice"})
-        self.assertEqual(vols["vmm-helper-socket"]["hostPath"], {"path": "/run/cellglen/vmm-helper.sock", "type": "Socket"})
+        self.assertEqual(vols["vmm-helper-socket"]["hostPath"], {"path": "/run/cellglen", "type": "Directory"})
+        self.assertIn({"name": "vmm-helper-socket", "mountPath": "/run/cellglen", "readOnly": True}, na_c["volumeMounts"])
         self.assertEqual(vols["vmm-state-dir"]["hostPath"]["path"], "/var/lib/cellglen-vmm")
         self.assertEqual(vols["vmm-helper-policy"]["hostPath"]["type"], "File")
         self.assertNotIn("cgroup-root", vols)
@@ -258,6 +277,8 @@ class HelmChartValidationTests(unittest.TestCase):
                          "items": [{"key": "previousApiKeySha256", "path": "previous-api-key-sha256"}]},
                     ])
                     self.assertEqual(inputs["private/postgres.dsn"], "ha-writer")
+                if role == "node-agent":
+                    self.assertNotIn("private/postgres.dsn", inputs)
                 if role == "gateway":
                     self.assertEqual(inputs["private/postgres.dsn"], "registry-reader")
                     self.assertIn("private/role-tls/tls.key", inputs)
@@ -302,6 +323,64 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertEqual(volume["hostPath"], {"path": "/sys/fs/cgroup", "type": "Directory"})
         self.assertIn({"name": "cgroup-root", "mountPath": "/sys/fs/cgroup", "readOnly": True},
                       agent["volumeMounts"])
+        raw = next(v["projected"] for v in pod["volumes"] if v["name"] == "projected")
+        paths = {i["path"] for s in raw["sources"] if "secret" in s for i in s["secret"]["items"]}
+        self.assertNotIn("private/postgres.dsn", paths)
+        node_cfg = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+        self.assertEqual(node_cfg["volumes"]["catalogMode"], "controller")
+        self.assertNotIn("postgresDsnFile", node_cfg["volumes"])
+        controller_cfg = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+        self.assertEqual(controller_cfg["checkpointGC"], {
+            "enabled": True, "interval": "15m", "gracePeriod": 172800000000000,
+            "leaseDuration": "6m", "concurrency": 8,
+        })
+        egress = {d["metadata"]["labels"]["app.kubernetes.io/component"]: d["spec"]["egress"]
+                  for d in docs if d["kind"] == "NetworkPolicy"}
+        pg = {"ports": [{"protocol": "TCP", "port": 15432}], "to": [{"ipBlock": {"cidr": "192.0.2.9/32"}}]}
+        self.assertIn(pg, egress["controller"])
+        self.assertEqual({(p["protocol"], p["port"]) for rule in egress["node-agent"] for p in rule["ports"]},
+                         {("UDP", 53), ("TCP", 53), ("TCP", 443), ("TCP", 8443)})
+
+    def test_node_volume_catalog_override_and_host_socket_override(self) -> None:
+        profile = yaml.safe_load((PROFILES / "volumes-sharedfs.yaml").read_text())
+        docs = self.render_chart(deep_merge(profile, {"nodeAgent": {
+            "config": {"volumes": {"catalogMode": "local-sqlite"}},
+            "vmmHelper": {"hostSocketType": "Socket"},
+        }}))
+        node_cfg = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+        self.assertEqual(node_cfg["volumes"]["catalogMode"], "local-sqlite")
+        pod = next(d for d in docs if d["kind"] == "DaemonSet")["spec"]["template"]["spec"]
+        vol = next(v for v in pod["volumes"] if v["name"] == "vmm-helper-socket")
+        self.assertEqual(vol["hostPath"], {"path": "/run/cellglen/vmm-helper.sock", "type": "Socket"})
+
+    def test_rollout_delay_bounds_and_disable(self) -> None:
+        for delay in (0, 30):
+            with self.subTest(delay=delay):
+                config = {"preStopSleepSeconds": delay, "shutdownDrainDelaySeconds": delay,
+                          "terminationGracePeriodSeconds": 61}
+                docs = self.render_chart({
+                    "controller": {**config, "config": {"checkpointGC": {"enabled": False}}},
+                    "gateway": {**config, "enabled": True},
+                })
+                cfg = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+                self.assertEqual(cfg["checkpointGC"], {"enabled": False})
+                for role in ("controller", "gateway"):
+                    app = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-" + role)
+                    pod = app["spec"]["template"]["spec"]
+                    main = next(c for c in pod["containers"] if c["name"] == role)
+                    if delay == 0:
+                        self.assertNotIn("lifecycle", main)
+                        self.assertFalse(any(a.startswith("-shutdown-drain-delay") for a in main["args"]))
+                    else:
+                        self.assertIn("-shutdown-drain-delay=30s", main["args"])
+                        self.assertEqual(main["lifecycle"]["preStop"]["exec"]["command"],
+                                         ["cellglen", "drain-wait", "--duration=30s"])
+        for role in ("controller", "gateway"):
+            with self.subTest(role=role):
+                proc = self.helm_template({role: {"enabled": True, "preStopSleepSeconds": 30,
+                                                  "shutdownDrainDelaySeconds": 15, "terminationGracePeriodSeconds": 45}})
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(f"must be less than {role}.terminationGracePeriodSeconds", proc.stderr)
 
     def test_monitor_secret_selectors_and_failover_endpoints(self) -> None:
         docs = self.render_chart(yaml.safe_load((PROFILES / "servicemonitor.yaml").read_text()))
@@ -343,7 +422,9 @@ class HelmChartValidationTests(unittest.TestCase):
         })
         gw_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-gateway")
         gw_c = gw_dep["spec"]["template"]["spec"]["containers"][0]
-        self.assertEqual(gw_c["args"], ["serve", "gateway", "-config", "/run/cellglen-runtime/config/gateway.json"])
+        self.assertEqual(gw_c["args"], ["serve", "gateway", "-config",
+                                       "/run/cellglen-runtime/config/gateway.json", "-shutdown-drain-delay=3s"])
+        self.assertEqual(gw_c["lifecycle"]["preStop"]["exec"]["command"], ["cellglen", "drain-wait", "--duration=5s"])
         self.assertEqual(gw_c["livenessProbe"]["httpGet"]["path"], "/healthz")
         self.assertEqual(gw_c["readinessProbe"]["httpGet"]["path"], "/readyz")
 
@@ -370,6 +451,7 @@ class HelmChartValidationTests(unittest.TestCase):
                     "mode": "sidecar",
                     "nftBackend": "netlink",
                     "warmPool": "16",
+                    "sidecar": {"image": {"repository": "registry.example.test/helper", "tag": "test"}},
                 },
             },
         })
@@ -379,15 +461,25 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertTrue(na_pod["hostNetwork"])
         self.assertEqual(na_pod["dnsPolicy"], "ClusterFirstWithHostNet")
         containers = {c["name"]: c for c in na_pod["containers"]}
-        self.assertIn("vmm-helper", containers)
-        helper_c = containers["vmm-helper"]
+        self.assertNotIn("vmm-helper", containers)
+        init = na_pod["initContainers"]
+        names = [c["name"] for c in init]
+        stage_i = names.index("stage-helper-policy")
+        self.assertEqual(names[stage_i + 1], "vmm-helper")
+        helper_c = init[stage_i + 1]
+        self.assertEqual(helper_c["image"], "registry.example.test/helper:test")
+        self.assertEqual(helper_c["restartPolicy"], "Always")
+        self.assertEqual(helper_c["startupProbe"], {
+            "exec": {"command": [helper_c["command"][0], "socket-check", "--socket=/run/cellglen/vmm-helper.sock"]},
+            "periodSeconds": 1, "timeoutSeconds": 2, "failureThreshold": 30,
+        })
         self.assertTrue(helper_c["securityContext"]["privileged"])
         self.assertTrue(helper_c["securityContext"]["readOnlyRootFilesystem"])
         helper_mount = next(m for m in helper_c["volumeMounts"] if m["mountPath"] == "/etc/cellglen")
         self.assertFalse(helper_mount.get("readOnly", False))
         volumes = {v["name"]: v for v in na_pod["volumes"]}
         self.assertIn("emptyDir", volumes[helper_mount["name"]])
-        stage = next(c for c in na_pod["initContainers"] if c["name"] == "stage-helper-policy")
+        stage = init[stage_i]
         self.assertIn(helper_mount, stage["volumeMounts"])
         self.assertEqual(stage["securityContext"]["runAsUser"], 0)
         agent_mount = next(m for m in containers["node-agent"]["volumeMounts"] if m["mountPath"] == "/etc/cellglen/vmm-helper.json")
@@ -708,10 +800,13 @@ class HelmChartValidationTests(unittest.TestCase):
             self.skipTest("Helm 3 required to lint chart")
         lint = subprocess.run([helm, "lint", str(CHART_DIR)], capture_output=True, text=True, timeout=60)
         self.assertEqual(lint.returncode, 0, f"helm lint failed:\n{lint.stdout}\n{lint.stderr}")
-        tpl = subprocess.run([helm, "template", "cellglen", str(CHART_DIR)], capture_output=True, text=True, timeout=60)
+        tpl = self.helm_template()
         self.assertEqual(tpl.returncode, 0, f"helm template failed:\n{tpl.stderr}")
         docs = [d for d in yaml.safe_load_all(tpl.stdout) if d is not None]
         self.assertGreater(len(docs), 0)
+        unsupported = self.helm_template(kube_version="1.28.0")
+        self.assertNotEqual(unsupported.returncode, 0)
+        self.assertIn("kubeVersion", unsupported.stderr)
 
 
 if __name__ == "__main__":

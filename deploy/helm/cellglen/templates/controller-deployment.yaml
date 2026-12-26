@@ -82,6 +82,10 @@ spec:
             - controller
             - -config
             - /run/cellglen-runtime/config/controller.json
+            {{- if gt (int $c.shutdownDrainDelaySeconds) 0 }}
+            - {{ printf "-shutdown-drain-delay=%vs" $c.shutdownDrainDelaySeconds | quote }}
+            {{- end }}
+          {{- include "cellglen.drainLifecycle" (dict "role" $c "name" "controller") | nindent 10 }}
           securityContext:
             {{- toYaml .Values.controller.securityContext | nindent 12 }}
           ports:

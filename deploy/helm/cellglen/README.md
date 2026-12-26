@@ -4,13 +4,13 @@ Official Helm v3 chart for deploying **CellGlen** on Kubernetes:
 
 - **Controller** (`cellglen serve controller`): PostgreSQL HA `Deployment` (default `2` replicas) or a persistent `StatefulSet`, `PodDisruptionBudget`, `Service`, optional `Ingress`, strict `controller.json` `ConfigMap`, `/healthz` + `/readyz` HTTPS probes.
 - **Standalone Data Gateway** (`cellglen serve gateway`, optional): `Deployment`, `PodDisruptionBudget`, `Service`, wildcard `*.sandboxDomain` `Ingress` with WebSocket/streaming annotations, separate public TLS and upstream role mTLS mounts.
-- **Execution Node Agent** (`cellglen serve node-agent`): `DaemonSet` targeting KVM execution nodes (`cellglen.io/kvm: "true"`), mounting `/dev/kvm`, `/var/lib/cellglen-vmm`, host `vmm-helper` socket (`/run/cellglen/vmm-helper.sock`), and persistent node state.
+- **Execution Node Agent** (`cellglen serve node-agent`): `DaemonSet` targeting KVM execution nodes (`cellglen.io/kvm: "true"`), mounting `/dev/kvm`, `/var/lib/cellglen-vmm`, the host `vmm-helper` socket directory (`/run/cellglen`), and persistent node state.
 - **Optional Observability & Isolation**: Prometheus Operator `ServiceMonitor`, `prometheus.io/*` scrape annotations, and strict per-role `NetworkPolicy` manifests.
 
 ## Prerequisites
 
-1. **Kubernetes 1.26+** and **Helm 3.12+**.
-2. **PostgreSQL 16+** reachable from controller pods (`sslmode=verify-full` required under the default `strict` TLS policy). Use role images with the `cellglen` entrypoint and `secret-sync` command (v0.8.0+). No shell or utility image is needed.
+1. **Kubernetes 1.29+** and **Helm 3.12+**. Privileged helper sidecar mode needs the `SidecarContainers` feature (default on from 1.29, stable from 1.33).
+2. **PostgreSQL 16+** reachable from controller pods (`sslmode=verify-full` required under the default `strict` TLS policy). Use role images with the `cellglen` entrypoint, `secret-sync`, and `drain-wait` (v0.8.0+). No shell or utility image is needed.
 3. **KVM execution node pool**:
    - Label KVM worker nodes:
      ```sh
@@ -129,6 +129,11 @@ atomic file replacement. Sidecar mode instead derives `nodeUID`, paths and cgrou
 root from chart values and pins one immutable `vmm-helper.json` for both processes.
 A root init stages a `0600` daemon copy in a writable `0700` emptyDir so the
 helper can create its lock; the unprivileged agent has only a read-only file.
+The helper starts as a restartable init container after policy staging. Its
+startup probe runs `vmm-helper socket-check` from the helper image, so the
+node-agent starts only once the socket is listening. During Pod termination the
+helper stays running until the node-agent exits. For custom sidecar images,
+make sure the configured helper binary supports `socket-check`.
 Replace `nodeAgent.vmmHelper.controlAddresses`/`controlCIDRs` with the full
 numeric control-plane inventory. Loopback is for examples only. Egress defaults
 to deny. Drain before changing policy or helper mode; never run two helpers on
@@ -156,7 +161,7 @@ the controller (TCP 8443), not the optional TCP tunnel listener.
 
 ### Live credentials without symlink exceptions
 
-Kubernetes 1.26+ uses the same pattern: `cellglen secret-sync --once` initializes
+`cellglen secret-sync --once` initializes
 the volume, then a regular sidecar watches the kubelet `..data` revision every
 10 seconds. Only the sync containers mount the raw projection. They publish
 owned, single-link `0600` regular files by atomic rename in private directories
@@ -190,11 +195,25 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
   at least one positive `readBPS`, `writeBPS`, `readIOPS` or `writeIOPS`.
   `runtimeCPU.scaleByVcpu` scales ceilings for new runs. With only
   `nodeAgent.config.psi.enabled`, the agent mounts host cgroups read-only.
-- PostgreSQL volumes require `controller.config.volumes: {enabled: true, backend: object}`,
-  `nodeAgent.config.volumes: {backend: object}`, matching checkpoint stores and
-  a shared PG catalog (`nodeAgent.postgres` overrides controller settings).
+- Object volumes require `controller.config.volumes: {enabled: true, backend: object}`,
+  `nodeAgent.config.volumes: {backend: object}`, and matching checkpoint stores.
+  The node-agent uses `catalogMode: controller` by default for object volumes
+  and brokers leases through the controller's mTLS API. The chart does not mount
+  a PostgreSQL DSN or grant PostgreSQL egress to node-agent Pods. Remove obsolete
+  `nodeAgent.postgres` settings. For a new registry identity, first start the
+  node without object volumes and register its identity with the controller;
+  then enable the brokered volumes. On restarts, bring controllers up before
+  restarting nodes that need to recover volume leases.
   Set `nodeAgent.worker.sharedFS.enabled` and explicitly grant prepared export
   directories with `exports[].hostPath`; mounts default to read-only.
+- To schedule checkpoint GC, enable `controller.checkpointStore` and set
+  `controller.config.checkpointGC: {enabled: true}`. Optional `interval`,
+  `gracePeriod`, and `leaseDuration` accept Go durations (e.g. `24h`) or
+  nanoseconds. Defaults are `1h`, `24h`, and `5m`; the interval must be at least
+  `5m`, the grace period greater than `1h`, and the lease at most one fifth of
+  the grace period. `concurrency` defaults to 16 (range 1–64). HA controllers
+  coordinate using a PostgreSQL lease; the bucket lease also coordinates with
+  manual CLI runs.
 - The controller's template store is **`controller.templateBuild.store`**;
   configure `nodeAgent.templateStore` for the same local directory or S3 prefix.
   Set `existingCredentialsSecret` on each S3 store. Use shared storage across
@@ -207,9 +226,17 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
 
 | Component | Port | Liveness Probe | Readiness Probe | Notes |
 | --- | --- | --- | --- | --- |
-| Controller | `8443` (HTTPS) | `HTTPS GET /healthz` (`204`) | `HTTPS GET /readyz` (`200`/`503`) | `/readyz` stays `200` (`admitting: false`) when all nodes are draining so live sandboxes stay manageable. Keep `/internal/*` private. |
+| Controller | `8443` (HTTPS) | `HTTPS GET /healthz` (`204`) | `HTTPS GET /readyz` (`200`/`503`) | `/readyz` can stay `200` (`admitting: false`) when all nodes are draining, but returns `503` during controller shutdown. Keep `/internal/*` private. |
 | Data Gateway | `8444` (HTTPS) | `HTTPS GET /healthz` (`204`) | `HTTPS GET /readyz` (`200`/`503`) | Requires a nonempty routing directory. |
 | Node Agent | `9443` (mTLS) | `TCP :9443` | `TCP :9443` | Listener enforces TLS 1.3 `RequireAndVerifyClientCert`; health and admission status flow over mTLS heartbeats to controller `/readyz`. |
+
+During controller and gateway Pod termination, the `preStop` hook runs
+`cellglen drain-wait` to allow endpoint changes to propagate before SIGTERM.
+After SIGTERM, `/readyz` returns `503` immediately and `/healthz` stays live
+while the process keeps serving for `shutdownDrainDelaySeconds`. Then graceful
+HTTP shutdown starts. Both delays accept `0` (off) through `30` seconds. Their
+sum must be less than `terminationGracePeriodSeconds`; leave enough time
+afterwards for requests to finish.
 
 The controller serves `/v1/diagnostics/red/metrics`, `/v1/diagnostics/failover/metrics`
 (only with failover), and `/v1/diagnostics/nodes/{nodeID}/metrics`. Use
@@ -256,6 +283,10 @@ Allow Prometheus via `networkPolicy.controllerIngressFrom` and, when restricted,
 | `controller.persistence.enabled` | Private PVC per controller; required for building templates | `false` |
 | `controller.nodes` | Pinned remote KVM execution node directory | 1 example node |
 | `controller.templateBuild.enabled` | Enable online OCI/Dockerfile template builder (`POST /v3/templates`) | `false` |
+| `controller.config.checkpointGC` | Optional scheduled checkpoint GC | `null` |
+| `controller.preStopSleepSeconds` / `gateway.preStopSleepSeconds` | Delay before SIGTERM | `5` |
+| `controller.shutdownDrainDelaySeconds` / `gateway.shutdownDrainDelaySeconds` | Keep serving after readiness fails on SIGTERM | `3` |
+| `controller.terminationGracePeriodSeconds` / `gateway.terminationGracePeriodSeconds` | Total Pod termination budget, including both delays | `45` / `60` |
 | `gateway.enabled` | Deploy standalone `data-gateway` | `false` |
 | `gateway.ingress.enabled` | Create gateway + wildcard `*.sandboxDomain` Ingress with WebSocket annotations | `false` |
 | `gateway.publicTls.existingSecret` | Public TLS Secret presented to SDK clients | `"cellglen-gateway-public-tls"` |
@@ -264,7 +295,7 @@ Allow Prometheus via `networkPolicy.controllerIngressFrom` and, when restricted,
 | `nodeAgent.nodeSelector` | Node selector targeting KVM hosts | `{"cellglen.io/kvm": "true"}` |
 | `nodeAgent.vmmHelper.mode` | `host-systemd` (recommended unprivileged) or `sidecar` (privileged) | `"host-systemd"` |
 | `nodeAgent.vmmHelper.socketPath` | `vmm-helper daemon` Unix socket path | `"/run/cellglen/vmm-helper.sock"` |
-| `nodeAgent.vmmHelper.hostSocketType` | `hostPath` type in `host-systemd` mode (`Socket` or `Directory`) | `"Socket"` |
+| `nodeAgent.vmmHelper.hostSocketType` | `hostPath` type in `host-systemd` mode; `Directory` follows socket replacement on helper restart | `"Directory"` |
 | `nodeAgent.vmmHelper.nftBackend` | `CELLGLEN_VMM_HELPER_NFT_BACKEND` (`netlink` or `cli`) | `"netlink"` |
 | `nodeAgent.worker.memBackend` | Snapshot restore backend (`file`, `uffd`, or `auto`) | `"auto"` |
 | `nodeAgent.terminationGracePeriodSeconds` | Graceful drain window before SIGKILL | `120` |

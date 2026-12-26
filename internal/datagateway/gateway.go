@@ -37,6 +37,8 @@ type Gateway struct {
 	directory     atomic.Pointer[nodeDirectory]
 	scrape        *gatewayScrape
 	revokeTunnels context.CancelFunc
+	shuttingDown  atomic.Bool
+	drainDelay    time.Duration
 }
 
 func New(cfg Config) (*Gateway, error) {
@@ -104,7 +106,9 @@ func New(cfg Config) (*Gateway, error) {
 				nodeagent.WriteProbe(w, r, map[string]bool{"process": true})
 				return
 			case "/readyz":
-				nodeagent.WriteProbe(w, r, map[string]bool{"nodes": len(g.currentNodes()) > 0})
+				nodeagent.WriteProbe(w, r, map[string]bool{
+					"nodes": len(g.currentNodes()) > 0, "accepting": !g.shuttingDown.Load(),
+				})
 				return
 			case "/metrics":
 				if g.scrape != nil {
@@ -143,9 +147,17 @@ func (g *Gateway) resolve(id string) (DataTarget, error) {
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) { g.handler.ServeHTTP(w, r) }
 
+// BeginShutdown withdraws readiness without closing the serving listeners.
+func (g *Gateway) BeginShutdown() { g.shuttingDown.Store(true) }
+
+// SetShutdownDrainDelay configures the endpoint propagation interval. Call it
+// before starting the serving listeners.
+func (g *Gateway) SetShutdownDrainDelay(delay time.Duration) { g.drainDelay = delay }
+
 // Close releases outbound idle connections; the caller closes the public HTTP
 // server first so active streams receive normal shutdown/cancellation semantics.
 func (g *Gateway) Close() error {
+	g.BeginShutdown()
 	g.directoryMu.Lock()
 	defer g.directoryMu.Unlock()
 	if current := g.directory.Swap(nil); current != nil {
@@ -171,7 +183,7 @@ func (g *Gateway) ServeListener(ctx context.Context, listener net.Listener) erro
 	defer g.Close()
 	defer listener.Close()
 	if g.tcpListen == "" {
-		return g.serveHTTPS(ctx, listener)
+		return g.serveHTTPS(ctx, listener, nil)
 	}
 	tcp, err := net.Listen("tcp", g.tcpListen)
 	if err != nil {
@@ -179,17 +191,22 @@ func (g *Gateway) ServeListener(ctx context.Context, listener net.Listener) erro
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	tcpCtx, stopTCP := ctx, cancel
+	if g.drainDelay > 0 {
+		// Keep the TCP listener open through readiness propagation too.
+		tcpCtx, stopTCP = context.WithCancel(context.WithoutCancel(ctx))
+	}
 	done := make(chan error, 1)
 	go func() {
-		done <- g.ServeTCPTLSListener(ctx, tcp)
+		done <- g.ServeTCPTLSListener(tcpCtx, tcp)
 		cancel()
 	}()
-	httpsErr := g.serveHTTPS(ctx, listener)
-	cancel()
+	httpsErr := g.serveHTTPS(ctx, listener, stopTCP)
+	stopTCP()
 	return errors.Join(httpsErr, <-done)
 }
 
-func (g *Gateway) serveHTTPS(ctx context.Context, listener net.Listener) error {
+func (g *Gateway) serveHTTPS(ctx context.Context, listener net.Listener, stopTCP context.CancelFunc) error {
 	server := &http.Server{Handler: g, TLSConfig: g.tls.Clone(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10}
 	defer server.Close()
 	done := make(chan error, 1)
@@ -201,6 +218,22 @@ func (g *Gateway) serveHTTPS(ctx context.Context, listener net.Listener) error {
 		}
 		return errors.New("gateway listener stopped")
 	case <-ctx.Done():
+		g.BeginShutdown()
+		if g.drainDelay > 0 {
+			timer := time.NewTimer(g.drainDelay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case err := <-done:
+				if errors.Is(err, http.ErrServerClosed) {
+					return nil
+				}
+				return errors.New("gateway listener stopped")
+			}
+		}
+		if stopTCP != nil {
+			stopTCP()
+		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if server.Shutdown(shutdownCtx) != nil {

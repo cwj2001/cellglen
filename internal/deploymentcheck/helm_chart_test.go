@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/cli"
@@ -29,7 +30,7 @@ func helmTemplate(t *testing.T, profile string, extra ...string) ([]byte, error)
 	if err != nil {
 		t.Skip("Helm 3 not installed")
 	}
-	args := []string{"template", "cellglen", "../../deploy/helm/cellglen", "--kube-version", "1.26.0"}
+	args := []string{"template", "cellglen", "../../deploy/helm/cellglen", "--kube-version", "1.29.0"}
 	if profile != "default" {
 		args = append(args, "-f", filepath.Join("testdata", "helm", profile+".yaml"))
 	}
@@ -164,10 +165,16 @@ func TestHelmProfiles(t *testing.T) {
 					t.Fatal("host credential or helper authority was overridden")
 				}
 			case "volumes-sharedfs":
-				if c.Volumes == nil || !c.Volumes.Enabled || c.Volumes.Backend != "object" || n.Volumes == nil || n.Volumes.PostgresDSNFile == "" ||
+				if c.Volumes == nil || !c.Volumes.Enabled || c.Volumes.Backend != "object" || n.Volumes == nil || n.Volumes.PostgresDSNFile != "" ||
+					n.Volumes.CatalogMode != nodeagent.VolumeCatalogController ||
 					n.Volumes.MaxTotalBytes != 8<<30 || n.Worker.SharedFS == nil || !n.Worker.SharedFS.Enabled || len(n.Worker.SharedFS.Exports) != 2 ||
 					!n.Worker.SharedFS.Exports[0].ReadOnly || n.Worker.SharedFS.Exports[1].ReadOnly || len(c.NodeTaints[n.ID]) != 1 {
 					t.Fatal("volume catalog, export permissions or taints lost")
+				}
+				gc := c.CheckpointGC
+				if gc == nil || !gc.Enabled || gc.Interval != 15*time.Minute || gc.GracePeriod != 48*time.Hour ||
+					gc.LeaseDuration != 6*time.Minute || gc.Concurrency != 8 {
+					t.Fatalf("scheduled GC configuration did not reach controller: %+v", gc)
 				}
 				if n.MaxAsyncQueued != 96 || n.MaxConcurrentGuestRequests != 48 || n.SharedChunkCacheBytes != 128<<20 || !n.EnableRangeUFFDRestore ||
 					n.AutoPauseRetentionSeconds != 900 || n.PSI == nil || !n.PSI.Enabled || n.TieredDemotion == nil || n.BalloonReclaim == nil ||
@@ -198,6 +205,8 @@ func TestHelmRejectsInvalidProfiles(t *testing.T) {
 		{"networkPolicy.enabled=true,nodeAgent.vmmHelper.mode=sidecar", "networkPolicy.nodeCIDRs"},
 		{"networkPolicy.enabled=true,nodeAgent.enabled=false", "networkPolicy.nodeCIDRs"},
 		{"controller.config.placementP2C=true", "capacity-v1"},
+		{"controller.config.checkpointGC.enabled=true", "checkpointStore"},
+		{"controller.config.checkpointGC.concurrency=65", "concurrency"},
 		{"controller.postgres.enabled=false", "replicas"},
 		{"nodeAgent.nodeResources.diskIO.readIOPS=20", "runtimeCPU"},
 		{"nodeAgent.config.publicAppPorts[0]=8080", "httpPorts"},

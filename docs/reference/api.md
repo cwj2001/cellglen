@@ -511,11 +511,11 @@ Unknown fields or invalid inputs return `400`, a missing node returns `404`, and
 
 ## Health and readiness
 
-Both probes are unauthenticated and take no parameters:
+Probes are unauthenticated:
 
 | Route | Response |
 | --- | --- |
 | `GET /healthz` | Controller and gateway: `204` process liveness. Does not inspect execution nodes. |
 | `GET /readyz` | Controller: `200` when ready, `503` otherwise. JSON: `{ready, admitting, totalNodes, eligibleNodes, reason?}`. |
 
-Readiness uses current node observations without synchronous database or node requests. A ready controller can return `admitting: false` when all nodes are draining. When not ready, `reason` is `configuration_superseded` or `no_eligible_nodes`.
+The controller checks current node observations and, when configured, PostgreSQL (`?exclude=pg` omits that check). A ready controller can return `admitting: false` when all nodes are draining. On shutdown, controller and gateway readiness immediately return `503` while liveness remains available during `--shutdown-drain-delay`. Controller reasons include `configuration_superseded`, `no_eligible_nodes`, `pg_unavailable`, and `shutting_down`.

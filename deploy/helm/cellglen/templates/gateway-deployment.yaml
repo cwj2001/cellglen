@@ -54,6 +54,10 @@ spec:
             - gateway
             - -config
             - /run/cellglen-runtime/config/gateway.json
+            {{- if gt (int $g.shutdownDrainDelaySeconds) 0 }}
+            - {{ printf "-shutdown-drain-delay=%vs" $g.shutdownDrainDelaySeconds | quote }}
+            {{- end }}
+          {{- include "cellglen.drainLifecycle" (dict "role" $g "name" "gateway") | nindent 10 }}
           securityContext:
             {{- toYaml .Values.gateway.securityContext | nindent 12 }}
           ports:

@@ -112,6 +112,37 @@ func runServe(ctx context.Context, args []string, out, diag io.Writer) int {
 	}
 }
 
+func runDrainWait(ctx context.Context, args []string, out, diag io.Writer) int {
+	if len(args) == 1 && isHelpToken(args[0]) {
+		return writeHelp(out, drainWaitHelp)
+	}
+	fs := flags("drain-wait")
+	duration := fs.Duration("duration", 5*time.Second, "wait duration")
+	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return writeHelp(out, drainWaitHelp)
+	} else if err != nil || fs.NArg() != 0 {
+		_ = writeDiagError(diag, "invalid_arguments", "run 'cellglen drain-wait --help'")
+		return 2
+	}
+	delay := min(max(*duration, 0), time.Minute)
+	if delay > 0 && ctx.Err() == nil {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+	}
+	return 0
+}
+
+func checkShutdownDrainDelay(delay time.Duration) error {
+	if delay < 0 || delay > 30*time.Second {
+		return errors.New("--shutdown-drain-delay must be between 0 and 30s")
+	}
+	return nil
+}
+
 func controllerHTTPServer(app http.Handler, tlsConfig *tls.Config) *http.Server {
 	return &http.Server{
 		Handler:           app,
@@ -130,6 +161,7 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 	version := fs.Bool("version", false, "print compiled build identity and exit")
 	publish := fs.Bool("publish-config", false, "publish remote cluster configuration and exit without serving")
 	expected := fs.Uint64("expected-revision", 0, "observed configuration revision; required with --publish-config")
+	drainDelay := fs.Duration("shutdown-drain-delay", 0, "time to keep serving after readiness fails (0–30s)")
 	if err := buildinfo.CheckVersionArgs(fs, args); err != nil {
 		return err
 	}
@@ -144,6 +176,9 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 	}
 	if *configPath == "" {
 		return errors.New("--config is required")
+	}
+	if err := checkShutdownDrainDelay(*drainDelay); err != nil {
+		return err
 	}
 	expectedSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -173,12 +208,25 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 	if err != nil {
 		return err
 	}
-	app, err := server.New(ctx, cfg)
+	lifetime := ctx
+	var stopStartup func() bool
+	if *drainDelay > 0 {
+		// Keep owner routing, wake and TCP serving alive through HTTP drain.
+		// During startup the caller's cancellation must still reach Server.New.
+		var cancel context.CancelFunc
+		lifetime, cancel = context.WithCancel(context.WithoutCancel(ctx))
+		defer cancel()
+		stopStartup = context.AfterFunc(ctx, cancel)
+	}
+	app, err := server.New(lifetime, cfg)
+	if stopStartup != nil {
+		stopStartup()
+	}
 	if err != nil {
 		return err
 	}
 	defer app.Close()
-	defer watchHostConfig(ctx, logger, hot.Reload, app.ReloadLocalConfig)()
+	defer watchHostConfig(lifetime, logger, hot.Reload, app.ReloadLocalConfig)()
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
@@ -205,6 +253,19 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 		}
 		return err
 	case <-ctx.Done():
+		app.BeginShutdown()
+		if *drainDelay > 0 {
+			timer := time.NewTimer(*drainDelay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case err := <-done:
+				if errors.Is(err, http.ErrServerClosed) {
+					return nil
+				}
+				return err
+			}
+		}
 		shutdownCtx, stop := context.WithTimeout(context.Background(), 30*time.Second)
 		defer stop()
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
@@ -283,6 +344,7 @@ func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slo
 	fs.SetOutput(io.Discard)
 	configPath := fs.String("config", "", "private immutable data gateway configuration JSON")
 	version := fs.Bool("version", false, "print compiled build identity and exit")
+	drainDelay := fs.Duration("shutdown-drain-delay", 0, "time to keep serving after readiness fails (0–30s)")
 	if err := buildinfo.CheckVersionArgs(fs, args); err != nil {
 		return err
 	}
@@ -295,6 +357,9 @@ func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slo
 	if *configPath == "" || fs.NArg() != 0 {
 		return errors.New("--config is required")
 	}
+	if err := checkShutdownDrainDelay(*drainDelay); err != nil {
+		return err
+	}
 	cfg, err := datagateway.Load(*configPath)
 	if err != nil {
 		return err
@@ -304,7 +369,13 @@ func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slo
 		return err
 	}
 	defer app.Close()
-	defer watchCredentials(ctx, logger, app.WatchTLS)()
+	app.SetShutdownDrainDelay(*drainDelay)
+	lifetime := ctx
+	if *drainDelay > 0 {
+		// Keep registry and TLS refresh active until the serving listeners drain.
+		lifetime = context.WithoutCancel(ctx)
+	}
+	defer watchCredentials(lifetime, logger, app.WatchTLS)()
 
 	registry := cfg.NodeRegistry
 	if registry == nil || !registry.Enabled {
@@ -341,7 +412,7 @@ func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slo
 	if err != nil {
 		return errors.New("cannot bind gateway listener")
 	}
-	watcher.Start(ctx)
+	watcher.Start(lifetime)
 	defer watcher.Stop()
 	logger.Info("gateway listening", "address", listener.Addr().String())
 	return app.ServeListener(ctx, listener)

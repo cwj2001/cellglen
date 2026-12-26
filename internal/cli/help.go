@@ -106,15 +106,23 @@ supervision). Handles SIGINT and SIGTERM cleanly. Leaf certificates and
 controller key hashes reload on SIGHUP and every minute.
 
 Roles:
-  serve controller -config FILE [--version] [--publish-config --expected-revision N]
+  serve controller -config FILE [--version] [--publish-config --expected-revision N] [--shutdown-drain-delay DURATION]
   serve node-agent -config FILE [--version]
-  serve gateway    -config FILE [--version]
+  serve gateway    -config FILE [--version] [--shutdown-drain-delay DURATION]
+
+The shutdown drain delay (0–30s) keeps the listener open after readiness fails.
 
 Examples:
   cellglen serve controller -config /srv/cellglen/config/sandboxd.json
   cellglen serve node-agent -config /srv/cellglen-node/config/node-agent.json
   cellglen serve gateway    -config /srv/cellglen-gateway/config/data-gateway.json
   cellglen serve controller --version
+`
+
+const drainWaitHelp = `Usage: cellglen drain-wait [--duration DURATION]
+
+Wait before container termination (default 5s, clamped to 0–60s).
+SIGINT or SIGTERM ends the wait immediately.
 `
 
 const secretSyncHelp = `Usage: cellglen secret-sync --source ABS_DIR --destination ABS_DIR [OPTIONS]

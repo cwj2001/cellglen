@@ -53,7 +53,8 @@ Install a root-owned, node-readable {{ .Values.nodeAgent.vmmHelper.policyHostPat
 {{- if and .Values.nodeAgent.enabled (eq .Values.nodeAgent.vmmHelper.mode "sidecar") }}
 
 SECURITY WARNING: nodeAgent.vmmHelper.mode is set to "sidecar".
-This runs a privileged root container with hostPID and hostNetwork inside the node-agent DaemonSet.
+This runs a privileged native sidecar with hostPID and hostNetwork inside the node-agent DaemonSet.
+The helper binary must support socket-check so the node-agent waits for its daemon to listen.
 Prefer mode: "host-systemd" (host cellglen-vmm-helper.service over /run/cellglen/vmm-helper.sock) whenever possible.
 {{- end }}
 {{- if and .Values.controller.enabled .Values.controller.ingress.enabled }}

@@ -4,6 +4,7 @@ cluster:
 controller:
   config:
     volumes: {enabled: true, backend: object}
+    checkpointGC: {enabled: true, interval: 15m, gracePeriod: 172800000000000, leaseDuration: 6m, concurrency: 8}
     nodeTaints:
       node-a: [{key: gpu, value: reserved, effect: PreferNoSchedule}]
   checkpointStore: &store
@@ -14,7 +15,6 @@ controller:
     prefix: prod
     existingCredentialsSecret: volume-access
 nodeAgent:
-  postgres: {existingSecret: node-volumes}
   checkpointStore: *store
   config:
     httpPorts: [8080, 9000]
@@ -40,3 +40,5 @@ gateway:
   enabled: true
 networkPolicy:
   enabled: true
+  postgresCIDRs: ["192.0.2.9/32"]
+  postgresPort: 15432
