@@ -48,9 +48,24 @@ type DynamicBundleTemplateEngine interface {
 var _ DynamicBundleTemplateEngine = (*Firecracker)(nil)
 
 var (
-	ErrTemplateBundleNotResident = errors.New("Firecracker template bundle is not resident")
-	ErrTemplateBundleCorrupt     = errors.New("invalid resident Firecracker template bundle")
+	ErrTemplateBundleNotResident    = errors.New("Firecracker template bundle is not resident")
+	ErrTemplateBundleCorrupt        = errors.New("invalid resident Firecracker template bundle")
+	ErrTemplateBundleCacheAdmission = errors.New("insufficient Firecracker template cache")
 )
+
+// PreparedTemplateBundle owns a verified cache pin. StagePublication reserves
+// the alias change without exposing it. Keep the pin until the change has
+// settled. Release can reclaim files and must run outside publication locks.
+type PreparedTemplateBundle interface {
+	Metadata() TemplateMetadata
+	StagePublication() (TemplateAliasUpdate, error)
+	Release()
+}
+
+// TemplateAliasUpdate settles a staged alias change exactly once. The caller
+// passes true only after authority has committed. Staging and settling modify
+// worker memory only; any returned cleanup must run outside publication locks.
+type TemplateAliasUpdate func(committed bool) (cleanup func())
 
 // TemplateBundleCacheBytes is the physical reservation for one identity, not
 // one registration. Actual bytes include both metadata files; inode bounds
@@ -101,9 +116,8 @@ func (l fcBundleLayout) cacheBytes() int64 {
 	return bytes
 }
 
-// TemplateBundleResident is a cheap placement hint, not an integrity proof.
-// Production admission serializes eviction and uses this to avoid evicting the
-// very identity it is about to alias. Installation rechecks the artifact set.
+// TemplateBundleResident reports directory presence, not integrity or quota
+// custody. Preparation independently verifies the artifact set.
 func (f *Firecracker) TemplateBundleResident(identity string) bool {
 	if !validSHA256(identity) {
 		return false
@@ -120,40 +134,56 @@ func (f *Firecracker) templateBundleDir(identity string) string {
 // publishing its logical ID. Hold the returned pin through the catalog and
 // authority commit. unpack must authenticate the written bundle bytes and sync
 // its files before returning; it runs only on misses, outside registry locks.
-func (f *Firecracker) PrepareTemplateBundle(ctx context.Context, src TemplateBundleSource, unpack func(context.Context, string) error) (func(), error) {
-	entry, err := f.prepareTemplateBundle(ctx, src, unpack)
+func (f *Firecracker) PrepareTemplateBundle(ctx context.Context, src TemplateBundleSource, maxDynamicBytes int64, unpack func(context.Context, string) error) (PreparedTemplateBundle, error) {
+	entry, err := f.prepareTemplateBundle(ctx, src, maxDynamicBytes, unpack)
 	if err != nil {
 		return nil, err
 	}
-	return sync.OnceFunc(func() { f.releaseTemplate(entry.cache) }), nil
+	return &fcPreparedTemplateBundle{worker: f, entry: entry}, nil
+}
+
+type fcPreparedTemplateBundle struct {
+	worker *Firecracker
+	entry  fcValidatedTemplate
+	once   sync.Once
+}
+
+func (p *fcPreparedTemplateBundle) Metadata() TemplateMetadata {
+	return fcTemplateMetadata(p.entry)
+}
+
+func (p *fcPreparedTemplateBundle) StagePublication() (TemplateAliasUpdate, error) {
+	return p.worker.stageTemplateAlias(p.entry.id, &p.entry)
+}
+
+func (p *fcPreparedTemplateBundle) Release() {
+	p.once.Do(func() { p.worker.releaseTemplate(p.entry.cache) })
 }
 
 // InstallTemplateBundle adopts an existing cache when unpack is nil. Callers
 // can instead supply an authenticated unpacker to install and register in one
 // operation. An existing identity is never overwritten, even on corruption.
 func (f *Firecracker) InstallTemplateBundle(ctx context.Context, src TemplateBundleSource, unpack func(context.Context, string) error) (TemplateMetadata, error) {
-	entry, err := f.prepareTemplateBundle(ctx, src, unpack)
+	prepared, err := f.PrepareTemplateBundle(ctx, src, 0, unpack)
 	if err != nil {
 		return TemplateMetadata{}, err
 	}
-	defer f.releaseTemplate(entry.cache)
-	f.tplUpdateMu.Lock()
-	if err = ctx.Err(); err == nil {
-		err = f.checkTemplateCatalogSlot(src.ID)
-	}
+	defer prepared.Release()
+	update, err := prepared.StagePublication()
 	if err != nil {
-		f.tplUpdateMu.Unlock()
 		return TemplateMetadata{}, err
 	}
-	f.tplMu.Lock()
-	retire := f.registerTemplateLocked(entry)
-	f.tplMu.Unlock()
-	f.tplUpdateMu.Unlock()
-	f.reclaimTemplate(retire)
-	return fcTemplateMetadata(entry), nil
+	err = ctx.Err()
+	if cleanup := update(err == nil); cleanup != nil {
+		cleanup()
+	}
+	if err != nil {
+		return TemplateMetadata{}, err
+	}
+	return prepared.Metadata(), nil
 }
 
-func (f *Firecracker) prepareTemplateBundle(ctx context.Context, src TemplateBundleSource, unpack func(context.Context, string) error) (fcValidatedTemplate, error) {
+func (f *Firecracker) prepareTemplateBundle(ctx context.Context, src TemplateBundleSource, maxDynamicBytes int64, unpack func(context.Context, string) error) (fcValidatedTemplate, error) {
 	if !validTemplateID(src.ID) || !validSHA256(src.ManifestSHA256) ||
 		src.LegacyDir != "" && (!filepath.IsAbs(src.LegacyDir) || filepath.Clean(src.LegacyDir) != src.LegacyDir || src.LegacyDir == "/") {
 		return fcValidatedTemplate{}, errors.New("invalid Firecracker template bundle source")
@@ -162,8 +192,8 @@ func (f *Firecracker) prepareTemplateBundle(ctx context.Context, src TemplateBun
 		return fcValidatedTemplate{}, errors.New("cannot replace a static Firecracker template")
 	}
 	layout := templateBundleLayout(src.Files)
-	if layout.cacheBytes() < 0 {
-		return fcValidatedTemplate{}, errors.New("invalid Firecracker template bundle file list")
+	if layout.cacheBytes() < 0 || maxDynamicBytes < 0 {
+		return fcValidatedTemplate{}, errors.New("invalid Firecracker template bundle cache bounds")
 	}
 	entry := fcValidatedTemplate{id: src.ID, identity: src.ManifestSHA256, cacheDir: f.templateBundleDir(src.ManifestSHA256)}
 	for {
@@ -172,15 +202,16 @@ func (f *Firecracker) prepareTemplateBundle(ctx context.Context, src TemplateBun
 		}
 		f.tplUpdateMu.Lock()
 		f.tplMu.Lock()
-		if cache := f.templateCaches[entry.identity]; cache != nil && cache.preparing != nil {
-			done := cache.preparing
-			f.tplMu.Unlock()
-			f.tplUpdateMu.Unlock()
-			select {
-			case <-ctx.Done():
-				return fcValidatedTemplate{}, ctx.Err()
-			case <-done:
-				continue
+		if cache := f.templateCaches[entry.identity]; cache != nil {
+			if done := cache.busy(); done != nil {
+				f.tplMu.Unlock()
+				f.tplUpdateMu.Unlock()
+				select {
+				case <-ctx.Done():
+					return fcValidatedTemplate{}, ctx.Err()
+				case <-done:
+					continue
+				}
 			}
 		}
 		cache := f.templateCacheLocked(entry.identity, 0)
@@ -190,11 +221,12 @@ func (f *Firecracker) prepareTemplateBundle(ctx context.Context, src TemplateBun
 		f.tplMu.Unlock()
 		f.tplUpdateMu.Unlock()
 
-		err := f.materializeTemplateBundle(ctx, &entry, src, layout, unpack)
+		err := f.materializeTemplateBundle(ctx, &entry, src, layout, maxDynamicBytes, unpack)
+		absent := err != nil && templatePathAbsent(entry.cacheDir)
 		f.tplMu.Lock()
 		if err != nil {
 			cache.activePins--
-			if cache.idle() && !f.TemplateBundleResident(entry.identity) {
+			if cache.idle() && cache.bytes == 0 && absent {
 				delete(f.templateCaches, entry.identity)
 			}
 		}
@@ -208,8 +240,8 @@ func (f *Firecracker) prepareTemplateBundle(ctx context.Context, src TemplateBun
 	}
 }
 
-func (f *Firecracker) materializeTemplateBundle(ctx context.Context, entry *fcValidatedTemplate, src TemplateBundleSource, layout fcBundleLayout, unpack func(context.Context, string) error) error {
-	home, resources := f.w.config.Home, f.w.resources
+func (f *Firecracker) materializeTemplateBundle(ctx context.Context, entry *fcValidatedTemplate, src TemplateBundleSource, layout fcBundleLayout, maxDynamicBytes int64, unpack func(context.Context, string) error) error {
+	resources := f.w.resources
 	parent, err := lockFCTemplateParent(filepath.Dir(entry.cacheDir), unix.LOCK_SH)
 	if err != nil {
 		return err
@@ -218,7 +250,7 @@ func (f *Firecracker) materializeTemplateBundle(ctx context.Context, entry *fcVa
 
 	_, err = os.Lstat(entry.cacheDir)
 	if err == nil {
-		return f.adoptTemplateBundle(ctx, entry, src, layout, parent)
+		return f.adoptTemplateBundle(ctx, entry, src, layout, maxDynamicBytes, parent)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -226,13 +258,10 @@ func (f *Firecracker) materializeTemplateBundle(ctx context.Context, entry *fcVa
 	if unpack == nil && src.LegacyDir == "" {
 		return ErrTemplateBundleNotResident
 	}
-	claim, err := resources.reservePhysicalTemplateCache(ctx, home, entry.identity, layout.cacheBytes())
+	claim, err := f.reserveBundleCache(ctx, entry.cache, layout.cacheBytes(), maxDynamicBytes)
 	if err != nil {
 		return err
 	}
-	f.tplMu.Lock()
-	entry.cache.bytes = max(entry.cache.bytes, claim.bytes)
-	f.tplMu.Unlock()
 	stage := ""
 	created, committed := false, false
 	defer func() {
@@ -245,8 +274,12 @@ func (f *Firecracker) materializeTemplateBundle(ctx context.Context, entry *fcVa
 		if created {
 			_ = os.RemoveAll(entry.cacheDir)
 		}
-		if templatePathAbsent(stage) && templatePathAbsent(entry.cacheDir) && parent.Sync() == nil {
-			_ = claim.Release()
+		if templatePathAbsent(stage) && templatePathAbsent(entry.cacheDir) && parent.Sync() == nil && claim.Release() == nil {
+			if !claim.reused {
+				f.tplMu.Lock()
+				entry.cache.bytes = 0
+				f.tplMu.Unlock()
+			}
 		} else {
 			_ = claim.MarkUnknown("template-cache-publish-incomplete")
 		}
@@ -313,7 +346,7 @@ func (f *Firecracker) materializeTemplateBundle(ctx context.Context, entry *fcVa
 	return nil
 }
 
-func (f *Firecracker) adoptTemplateBundle(ctx context.Context, entry *fcValidatedTemplate, src TemplateBundleSource, layout fcBundleLayout, parent *os.File) error {
+func (f *Firecracker) adoptTemplateBundle(ctx context.Context, entry *fcValidatedTemplate, src TemplateBundleSource, layout fcBundleLayout, maxDynamicBytes int64, parent *os.File) error {
 	dir := entry.cacheDir
 	app := layout.appFile()
 	appDir := dir
@@ -359,13 +392,10 @@ func (f *Firecracker) adoptTemplateBundle(ctx context.Context, entry *fcValidate
 			return errors.New("Firecracker template footprint overflows int64")
 		}
 	}
-	claim, err := f.w.resources.reservePhysicalTemplateCache(ctx, f.w.config.Home, entry.identity, physicalBytes)
+	claim, err := f.reserveBundleCache(ctx, entry.cache, physicalBytes, maxDynamicBytes)
 	if err != nil {
 		return err
 	}
-	f.tplMu.Lock()
-	entry.cache.bytes = max(entry.cache.bytes, claim.bytes)
-	f.tplMu.Unlock()
 	committed := false
 	defer func() {
 		if !committed {

@@ -3,8 +3,10 @@ package nodeagent
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"maps"
 
 	"github.com/cwj2001/cellglen/internal/templatebuild"
@@ -18,9 +20,9 @@ type templatePinner interface {
 type templateBundleEngine interface {
 	worker.DynamicBundleTemplateEngine
 	templatePinner
-	PrepareTemplateBundle(context.Context, worker.TemplateBundleSource, func(context.Context, string) error) (func(), error)
-	TemplateBundleResident(string) bool
-	EvictIdleTemplates(int64, int64, func([]string) bool) ([]string, int64, error)
+	PrepareTemplateBundle(context.Context, worker.TemplateBundleSource, int64, func(context.Context, string) error) (worker.PreparedTemplateBundle, error)
+	EvictIdleTemplatesForBundle(worker.TemplateBundleSource, int64, func([]string) bool) ([]string, error)
+	StageTemplateWithdrawal(string) (worker.TemplateAliasUpdate, error)
 }
 
 func (q TemplateSyncRequest) valid() bool {
@@ -46,10 +48,13 @@ func templateBundleSource(b templatebuild.BundleManifest) worker.TemplateBundleS
 }
 
 type templatePull struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
 	done    chan struct{}
+	drained chan struct{}
+	cleaned chan struct{}
 	waiters int
-	out     response
-	release func() // Protects the published identity until every waiter can take its own pin.
+	out     response // Published by closing done.
 }
 
 func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) response {
@@ -62,7 +67,7 @@ func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) respo
 	return out
 }
 
-func (a *Agent) pullTemplate(ctx context.Context, req TemplateSyncRequest, pin bool) (response, func()) {
+func (a *Agent) pullTemplate(ctx context.Context, req TemplateSyncRequest, pin bool) (out response, release func()) {
 	if !req.valid() {
 		return refused("invalid_request"), nil
 	}
@@ -75,57 +80,110 @@ func (a *Agent) pullTemplate(ctx context.Context, req TemplateSyncRequest, pin b
 		a.mu.Unlock()
 		return refused(code), nil
 	}
+	if ctx.Err() != nil || a.templateCtx.Err() != nil {
+		a.mu.Unlock()
+		return refused("request_cancelled"), nil
+	}
 	// An admission may be waiting for the journal writer. Reject a conflicting
 	// replacement without needing that writer; the final check also reads WAL.
 	if old := a.dynamicTemplateDirs[req.TemplateID]; old.Bundle.BuildID != "" && old.Bundle.BundleSHA256 != req.BundleSHA256 && a.templateAdmissionPendingLocked(req.TemplateID) {
 		a.mu.Unlock()
 		return refused("template_in_use"), nil
 	}
-	a.wg.Add(1)
-	defer a.wg.Done()
+	a.templatePullMu.Lock()
 	flight := a.templatePulls[req]
 	if flight == nil {
-		flight = &templatePull{done: make(chan struct{}), waiters: 1}
+		run, cancel := context.WithCancel(a.templateCtx)
+		flight = &templatePull{ctx: run, cancel: cancel, done: make(chan struct{}), drained: make(chan struct{}), cleaned: make(chan struct{})}
 		if a.templatePulls == nil {
 			a.templatePulls = make(map[TemplateSyncRequest]*templatePull)
 		}
 		a.templatePulls[req] = flight
-		a.mu.Unlock()
-		var out response
-		var release func()
-		if bundle, ok := dyn.(templateBundleEngine); ok {
-			out, release = a.syncBundleTemplate(ctx, bundle, req)
-		} else if _, bundleOnly := dyn.(worker.DynamicBundleTemplateEngine); bundleOnly {
-			out = refused("template_sync_unsupported")
-		} else {
-			out = a.syncLegacyTemplate(ctx, dyn, req)
-		}
-		a.mu.Lock()
-		flight.out, flight.release = out, release
-		close(flight.done)
-		delete(a.templatePulls, req)
-	} else {
-		flight.waiters++
-		a.mu.Unlock()
-		select {
-		case <-flight.done:
-		case <-ctx.Done():
-		}
-		a.mu.Lock()
+		a.wg.Go(func() { a.runTemplatePull(dyn, req, flight) })
 	}
-	out := flight.out
-	var release func()
-	if ctx.Err() != nil && (pin || out.Template == nil) {
-		out = refused("request_cancelled")
-	} else if pin && out.Template != nil {
-		out, release = a.pinResidentTemplateLocked(req.TemplateID, &req)
-	}
-	flight.waiters--
-	if flight.waiters == 0 && flight.release != nil {
-		flight.release()
-	}
+	flight.waiters++
+	a.templatePullMu.Unlock()
 	a.mu.Unlock()
+	defer func() {
+		if a.leaveTemplatePull(req, flight) && out.Template != nil && !pin {
+			// Once a successful final waiter returns its temporary pin
+			// has normally been released. A departing request is still
+			// free to leave while cleanup is blocked.
+			select {
+			case <-flight.cleaned:
+			case <-ctx.Done():
+			case <-a.templateCtx.Done():
+			}
+			if ctx.Err() != nil || a.templateCtx.Err() != nil {
+				out = refused("request_cancelled")
+			}
+		}
+	}()
+
+	select {
+	case <-flight.done:
+	case <-ctx.Done():
+		return refused("request_cancelled"), nil
+	case <-flight.ctx.Done():
+		return refused("request_cancelled"), nil
+	}
+	if ctx.Err() != nil || flight.ctx.Err() != nil {
+		return refused("request_cancelled"), nil
+	}
+	if !pin || flight.out.Template == nil {
+		return flight.out, nil
+	}
+	a.mu.Lock()
+	if ctx.Err() != nil || flight.ctx.Err() != nil {
+		a.mu.Unlock()
+		return refused("request_cancelled"), nil
+	}
+	out, release = a.pinResidentTemplateLocked(req.TemplateID, &req)
+	a.mu.Unlock()
+	if out.Template == nil && release != nil {
+		release()
+		release = nil
+	}
 	return out, release
+}
+
+func (a *Agent) runTemplatePull(dyn worker.DynamicTemplateEngine, req TemplateSyncRequest, flight *templatePull) {
+	var release func()
+	if bundle, ok := dyn.(templateBundleEngine); ok {
+		flight.out, release = a.syncBundleTemplate(flight.ctx, bundle, req)
+	} else if _, bundleOnly := dyn.(worker.DynamicBundleTemplateEngine); bundleOnly {
+		flight.out = refused("template_sync_unsupported")
+	} else {
+		flight.out = a.syncLegacyTemplate(flight.ctx, dyn, req)
+	}
+	a.templatePullMu.Lock()
+	if a.templatePulls[req] == flight {
+		delete(a.templatePulls, req)
+	}
+	close(flight.done)
+	a.templatePullMu.Unlock()
+	// The flight owns the temporary pin and its cleanup. Departing waiters
+	// never need to wait for a worker lock, reclaim disk, or run journal I/O.
+	<-flight.drained
+	if release != nil {
+		release()
+	}
+	close(flight.cleaned)
+}
+
+func (a *Agent) leaveTemplatePull(req TemplateSyncRequest, flight *templatePull) bool {
+	a.templatePullMu.Lock()
+	defer a.templatePullMu.Unlock()
+	flight.waiters--
+	if flight.waiters == 0 {
+		if a.templatePulls[req] == flight {
+			delete(a.templatePulls, req)
+		}
+		flight.cancel()
+		close(flight.drained)
+		return true
+	}
+	return false
 }
 
 // Call without a.mu. A worker pin is acquired while the admitted catalog
@@ -151,6 +209,9 @@ func (a *Agent) ensureTemplateResidentAndPin(ctx context.Context, templateID str
 		}
 	}
 	if out.Template == nil {
+		if release != nil {
+			release()
+		}
 		return TemplateInfo{}, nil, remoteError(out)
 	}
 	return *out.Template, release, nil
@@ -178,71 +239,41 @@ func (a *Agent) pinResidentTemplateLocked(id string, hint *TemplateSyncRequest) 
 			return refused("template_unavailable"), nil
 		}
 		if meta.ManifestSHA256 != info.ManifestSHA256 || meta.Profile != info.Profile {
-			release()
-			return refused("template_manifest_mismatch"), nil
+			return refused("template_manifest_mismatch"), release
 		}
 		return response{Template: &info}, release
 	}
 	return response{Template: &info}, func() {}
 }
 
-type templatePreparation struct {
-	bytes int64 // Not yet counted by the worker's LRU.
-	users int
-}
-
-func (a *Agent) prepareBundleTemplate(ctx context.Context, dyn templateBundleEngine, req TemplateSyncRequest, src worker.TemplateBundleSource, unpack func(context.Context, string) error) (func(), string) {
-	a.templateMu.Lock()
-	a.mu.Lock()
-	code := a.bundlePublicationRefusalLocked(ctx, req)
-	p, preparing := a.templatePreparing[src.ManifestSHA256]
-	if code == "" && !preparing && !dyn.TemplateBundleResident(src.ManifestSHA256) {
-		bytes := worker.TemplateBundleCacheBytes(src.Files)
-		needed := bytes
-		for _, pending := range a.templatePreparing {
-			needed += pending.bytes
-		}
-		if err := a.evictLRUTemplatesLocked(ctx, dyn, needed); err != nil {
-			code = templateInstallCode(ctx, err)
-		} else {
-			p.bytes = bytes
-		}
-	}
-	a.mu.Unlock()
-	if code != "" {
-		a.templateMu.Unlock()
+func (a *Agent) prepareBundleTemplate(ctx context.Context, dyn templateBundleEngine, req TemplateSyncRequest, src worker.TemplateBundleSource, unpack func(context.Context, string) error) (worker.PreparedTemplateBundle, string) {
+	if code := a.templateRetirementRefusal(ctx, req); code != "" {
 		return nil, code
 	}
-	if a.templatePreparing == nil {
-		a.templatePreparing = make(map[string]templatePreparation)
+	a.mu.Lock()
+	old := a.dynamicTemplateDirs[req.TemplateID]
+	a.mu.Unlock()
+	// Avoid downloading a known in-use replacement. Publication repeats
+	// the removal proof with admissions frozen; this read needs no mutex.
+	if old.Bundle.BuildID != "" && old.Bundle.BundleSHA256 != req.BundleSHA256 {
+		if code := a.templateBindingRemovalRefusal(ctx, req.TemplateID); code != "" {
+			return nil, code
+		}
 	}
-	p.users++
-	a.templatePreparing[src.ManifestSHA256] = p
-	a.templateMu.Unlock()
-
-	// Before unpack starts, the worker has admitted the bytes under its own
-	// locks. Remove the interim agent reservation before any network I/O.
-	release, err := dyn.PrepareTemplateBundle(ctx, src, func(ctx context.Context, dir string) error {
-		a.templateMu.Lock()
-		p := a.templatePreparing[src.ManifestSHA256]
-		p.bytes = 0
-		a.templatePreparing[src.ManifestSHA256] = p
-		a.templateMu.Unlock()
-		return unpack(ctx, dir)
-	})
-	a.templateMu.Lock()
-	p = a.templatePreparing[src.ManifestSHA256]
-	p.users--
-	if p.users == 0 {
-		delete(a.templatePreparing, src.ManifestSHA256)
-	} else {
-		a.templatePreparing[src.ManifestSHA256] = p
+	limit := a.cfg.TemplateCacheMaxBytes
+	prepared, err := dyn.PrepareTemplateBundle(ctx, src, limit, unpack)
+	if ctx.Err() == nil && errors.Is(err, worker.ErrTemplateBundleCacheAdmission) {
+		// Only admission failures can trigger reclamation and retry. This
+		// happens before creating staging files or opening the bundle stream.
+		if code := a.evictForBundle(ctx, dyn, req, src); code != "" {
+			return nil, code
+		}
+		prepared, err = dyn.PrepareTemplateBundle(ctx, src, limit, unpack)
 	}
-	a.templateMu.Unlock()
 	if err != nil {
 		return nil, templateInstallCode(ctx, err)
 	}
-	return release, ""
+	return prepared, ""
 }
 
 func (a *Agent) syncBundleTemplate(ctx context.Context, dyn templateBundleEngine, req TemplateSyncRequest) (response, func()) {
@@ -280,74 +311,109 @@ func (a *Agent) syncBundleTemplate(ctx context.Context, dyn templateBundleEngine
 		}
 		return refused(code), nil
 	}
-	keepPrepared := false
-	defer func() {
-		if !keepPrepared {
-			prepared()
-		}
-	}()
+	meta := prepared.Metadata()
+	reg := templateRegistration{Bundle: b, Launch: meta.Launch}
+	if !reg.matches(meta) {
+		prepared.Release()
+		return refused("template_registration_failed"), nil
+	}
+	raw, err := json.Marshal(reg)
+	if err != nil {
+		prepared.Release()
+		return refused("template_registration_failed"), nil
+	}
+	out, old, cleanup := a.publishBundleTemplate(ctx, req, reg, raw, prepared)
+	if cleanup != nil {
+		cleanup()
+	}
+	if old.Dir != "" {
+		_ = a.cleanupTemplateSource(old, false)
+	}
+	if out.Template == nil {
+		prepared.Release()
+		return out, nil
+	}
+	return out, prepared.Release
+}
 
+func (a *Agent) publishBundleTemplate(ctx context.Context, req TemplateSyncRequest, reg templateRegistration, raw []byte, prepared worker.PreparedTemplateBundle) (response, templateRegistration, func()) {
 	a.templateMu.Lock()
 	defer a.templateMu.Unlock()
+	if code := a.templateRetirementRefusal(ctx, req); code != "" {
+		return refused(code), templateRegistration{}, nil
+	}
 	a.mu.Lock()
-	code = a.bundlePublicationRefusalLocked(ctx, req)
-	if code != "" {
-		a.mu.Unlock()
-		return refused(code), nil
+	defer a.mu.Unlock()
+	if code := a.bundlePublicationRefusalLocked(ctx, req); code != "" {
+		return refused(code), templateRegistration{}, nil
 	}
 	old := a.dynamicTemplateDirs[req.TemplateID]
 	if req.matches(old.Bundle) && a.templateReady(req.TemplateID) {
-		a.mu.Unlock()
-		keepPrepared = true
 		info := old.info()
-		return response{Template: &info}, prepared
+		return response{Template: &info}, templateRegistration{}, nil
 	}
-	// The preceding preparation performs all download and validation I/O.
-	// The old pin allows reverting the in-memory alias if the journal fails.
-	_, releaseOld, wasResident := dyn.AcquireTemplatePin(req.TemplateID)
-	if wasResident {
-		defer releaseOld()
+
+	replacing := old.Bundle.BuildID != "" && old.Bundle.BundleSHA256 != req.BundleSHA256
+	if replacing && a.templateAdmissionPendingLocked(req.TemplateID) {
+		return refused("template_in_use"), templateRegistration{}, nil
 	}
-	meta, err := dyn.InstallTemplateBundle(ctx, src, nil)
+	update, err := prepared.StagePublication()
 	if err != nil {
-		a.mu.Unlock()
-		return refused(templateInstallCode(ctx, err)), nil
+		return refused(templateInstallCode(ctx, err)), templateRegistration{}, nil
 	}
-	reg := templateRegistration{Bundle: b, Launch: meta.Launch}
-	if !reg.matches(meta) || a.saveTemplate(ctx, reg) != nil {
-		if wasResident {
-			_, _ = adoptTemplateRegistration(context.Background(), dyn, old)
-		} else {
-			_ = dyn.UnregisterTemplate(req.TemplateID)
+	unfence := a.fenceTemplatePublicationLocked(req.TemplateID)
+	a.mu.Unlock()
+	var code string
+	if replacing {
+		code = a.templateBindingRemovalRefusal(ctx, req.TemplateID)
+	}
+	if code == "" {
+		err = a.saveTemplateRegistration(ctx, req.TemplateID, raw)
+		if err != nil {
+			code = templateInstallCode(ctx, err)
 		}
-		a.mu.Unlock()
-		if ctx.Err() != nil {
-			return refused("request_cancelled"), nil
-		}
-		return refused("template_registration_failed"), nil
+	}
+	a.mu.Lock()
+	cleanup := update(code == "")
+	unfence(code == "")
+	if code != "" {
+		return refused(code), templateRegistration{}, nil
 	}
 	a.dynamicTemplateDirs[req.TemplateID] = reg
 	info := reg.info()
 	next := maps.Clone(a.templates)
 	next[req.TemplateID] = info
 	a.updateTemplateCatalogLocked(next)
-	a.mu.Unlock()
-	if old.Dir != "" {
-		_ = a.cleanupTemplateSource(old, false)
+	return response{Template: &info}, old, cleanup
+}
+
+// Serialize under templateMu, and hold mu only while installing/removing the
+// fence. Catalog lookups and final admission checks must not select the old
+// generation while this ID's authority write is outstanding. The advertised
+// catalog/list and revision stay unchanged until the commit actually succeeds.
+func (a *Agent) fenceTemplatePublicationLocked(id string) func(committed bool) {
+	before := a.catalogSnap.Load()
+	a.templatePublication = id
+	if _, serving := before.byID[id]; serving {
+		fenced := *before
+		fenced.byID = maps.Clone(before.byID)
+		delete(fenced.byID, id)
+		a.catalogSnap.Store(&fenced)
 	}
-	keepPrepared = true
-	return response{Template: &info}, prepared
+	return func(committed bool) {
+		if !committed {
+			a.catalogSnap.Store(before)
+		}
+		a.templatePublication = ""
+	}
 }
 
 func (a *Agent) bundlePublicationRefusalLocked(ctx context.Context, req TemplateSyncRequest) string {
 	if code := a.templateSyncRefusalLocked(req.TemplateID); code != "" {
 		return code
 	}
-	if code := a.templateRetirementRefusal(ctx, req); code != "" {
-		return code
-	}
-	if old := a.dynamicTemplateDirs[req.TemplateID]; old.Bundle.BuildID != "" && old.Bundle.BundleSHA256 != req.BundleSHA256 {
-		return a.templateRemovalRefusalLocked(ctx, req.TemplateID)
+	if ctx.Err() != nil {
+		return "request_cancelled"
 	}
 	return ""
 }
@@ -356,7 +422,7 @@ func templateInstallCode(ctx context.Context, err error) string {
 	switch {
 	case ctx.Err() != nil:
 		return "request_cancelled"
-	case errors.Is(err, worker.ErrResourceUnavailable):
+	case errors.Is(err, worker.ErrResourceUnavailable), errors.Is(err, worker.ErrTemplateBundleCacheAdmission):
 		return "node_capacity"
 	case errors.Is(err, worker.ErrTemplateBundleCorrupt):
 		return "template_cache_invalid"
@@ -376,36 +442,56 @@ func templateStoreCode(ctx context.Context, err error) string {
 	}
 }
 
-// Called with templateMu -> mu held. The worker predicate consults a single
-// snapshot of WAL dependencies and never takes an agent lock. Invalid or
-// incomplete custody conservatively blocks the entire eviction pass.
-func (a *Agent) evictLRUTemplatesLocked(ctx context.Context, dyn templateBundleEngine, needed int64) error {
-	if a.cfg.TemplateCacheMaxBytes == 0 && !a.resources.DiskQuotaEnabled() {
-		return nil
+func (a *Agent) evictForBundle(ctx context.Context, dyn templateBundleEngine, req TemplateSyncRequest, src worker.TemplateBundleSource) string {
+	a.templateMu.Lock()
+	defer a.templateMu.Unlock()
+	if code := a.templateRetirementRefusal(ctx, req); code != "" {
+		return code
 	}
-	// Snapshot journal custody before taking either worker lock. The callback
-	// must never wait for SQLite, a sync.Once or another agent lock.
+	a.mu.Lock()
+	if code := a.bundlePublicationRefusalLocked(ctx, req); code != "" {
+		a.mu.Unlock()
+		return code
+	}
+	if old := a.dynamicTemplateDirs[req.TemplateID]; old.Bundle.BuildID != "" && old.Bundle.BundleSHA256 != req.BundleSHA256 {
+		if code := a.templateRemovalRefusalLocked(ctx, req.TemplateID); code != "" {
+			a.mu.Unlock()
+			return code
+		}
+	}
+	// Snapshot custody with admissions frozen before taking either worker
+	// lock. The predicate never waits for SQLite or takes an agent lock.
 	deps, known := a.templateEvictionDependenciesLocked(ctx)
-	ids, _, err := dyn.EvictIdleTemplates(needed, a.cfg.TemplateCacheMaxBytes, func(ids []string) bool {
-		return known && a.canEvictTemplateAliasesLocked(ids, deps)
+	if !known {
+		a.mu.Unlock()
+		return templateInstallCode(ctx, worker.ErrResourceUnavailable)
+	}
+	ids, err := dyn.EvictIdleTemplatesForBundle(src, a.cfg.TemplateCacheMaxBytes, func(ids []string) bool {
+		return a.canEvictTemplateAliasesLocked(ids, deps)
 	})
 	if len(ids) == 0 {
-		return err
+		a.mu.Unlock()
+	} else {
+		next := maps.Clone(a.templates)
+		for _, id := range ids {
+			reg := a.dynamicTemplateDirs[id]
+			reg.Evicted = true
+			a.dynamicTemplateDirs[id] = reg
+			delete(next, id)
+		}
+		// Even partial eviction removes native aliases. Publish every
+		// withdrawal before reopening admissions, and journal it under
+		// templateMu so no template operation can race the authority update.
+		a.updateTemplateCatalogLocked(next)
+		a.mu.Unlock()
+		if persistErr := a.persistTemplateEvictions(context.WithoutCancel(ctx), ids); persistErr != nil {
+			err = persistErr
+		}
 	}
-	next := maps.Clone(a.templates)
-	for _, id := range ids {
-		reg := a.dynamicTemplateDirs[id]
-		reg.Evicted = true
-		a.dynamicTemplateDirs[id] = reg
-		delete(next, id)
+	if err != nil {
+		return templateInstallCode(ctx, err)
 	}
-	// Even a partial eviction (including pressure that remains unsatisfied)
-	// removes native aliases. Publish and journal every evicted ID.
-	a.updateTemplateCatalogLocked(next)
-	if persistErr := a.persistTemplateEvictions(context.WithoutCancel(ctx), ids); persistErr != nil {
-		return persistErr
-	}
-	return err
+	return ""
 }
 
 func (a *Agent) templateEvictionDependenciesLocked(ctx context.Context) (map[string]struct{}, bool) {
@@ -415,27 +501,43 @@ func (a *Agent) templateEvictionDependenciesLocked(ctx context.Context) (map[str
 		FROM bindings b LEFT JOIN forks f ON f.id=b.id
 		WHERE b.phase NOT IN ('removed','cancelled') AND NOT (b.kind='instance' AND b.phase='remote-hibernated')`)
 	if err != nil {
+		logTemplateDependencyError(ctx, err)
 		return nil, false
 	}
 	defer rows.Close()
 	deps := make(map[string]struct{})
 	for rows.Next() {
-		var id string
-		if rows.Scan(&id) != nil || id == "" {
+		var id sql.NullString
+		if err := rows.Scan(&id); err != nil {
+			logTemplateDependencyError(ctx, err)
 			return nil, false
 		}
-		deps[id] = struct{}{}
+		if !id.Valid || id.String == "" {
+			slog.Warn("template eviction blocked by a binding without a template dependency")
+			return nil, false
+		}
+		deps[id.String] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		logTemplateDependencyError(ctx, err)
+		return nil, false
 	}
 	for _, admission := range a.journal.admittingKeys {
 		deps[admission.templateID] = struct{}{}
 	}
-	return deps, rows.Err() == nil
+	return deps, true
+}
+
+func logTemplateDependencyError(ctx context.Context, err error) {
+	if ctx.Err() == nil {
+		slog.Warn("template eviction custody query failed", "error", err)
+	}
 }
 
 func (a *Agent) canEvictTemplateAliasesLocked(ids []string, dependencies map[string]struct{}) bool {
 	for _, id := range ids {
 		_, used := dependencies[id]
-		if reg, known := a.dynamicTemplateDirs[id]; used || !known || reg.Dir != "" || a.templatePreparing[reg.Bundle.ManifestSHA256].users != 0 {
+		if reg, known := a.dynamicTemplateDirs[id]; used || !known || reg.Dir != "" {
 			return false
 		}
 	}

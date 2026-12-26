@@ -32,13 +32,17 @@ type residencyTestCache struct {
 	seq       int
 	aliases   map[string]string
 	entries   map[string]*residencyTestEntry
+	onStage   func(string)
+	onRelease func(string)
 }
 
 type residencyTestEntry struct {
-	bytes int64
-	pins  int
-	seq   int
-	plan  *imagespec.RuntimePlan
+	bytes     int64
+	pins      int
+	seq       int
+	plan      *imagespec.RuntimePlan
+	manifest  fctemplate.Manifest
+	preparing chan struct{}
 }
 
 func (e *residencyTestCache) path(id string) string {
@@ -50,41 +54,96 @@ func (e *residencyTestCache) TemplateBundleResident(id string) bool {
 	return err == nil
 }
 
-func (e *residencyTestCache) PrepareTemplateBundle(ctx context.Context, s worker.TemplateBundleSource, unpack func(context.Context, string) error) (func(), error) {
-	e.mu.Lock()
-	entry := e.entries[s.ManifestSHA256]
-	if entry == nil {
-		path := e.path(s.ManifestSHA256)
-		bytes := worker.TemplateBundleCacheBytes(s.Files)
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			if unpack == nil && s.LegacyDir == "" {
-				e.mu.Unlock()
-				return nil, worker.ErrTemplateBundleNotResident
-			}
-			// The node-agent can call locked cache administration while a pull
-			// is in flight. Mirror the worker's callback lock boundary.
+func (e *residencyTestCache) PrepareTemplateBundle(ctx context.Context, s worker.TemplateBundleSource, limit int64, unpack func(context.Context, string) error) (worker.PreparedTemplateBundle, error) {
+	for {
+		e.mu.Lock()
+		entry := e.entries[s.ManifestSHA256]
+		if entry != nil && entry.preparing != nil {
+			done := entry.preparing
 			e.mu.Unlock()
-			if err := e.install(ctx, s, bytes, unpack); err != nil {
-				return nil, err
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
-			e.mu.Lock()
 		}
-		entry = &residencyTestEntry{bytes: bytes}
-		if raw, err := os.ReadFile(filepath.Join(path, "manifest.json")); err == nil {
-			var manifest imagespec.Manifest
-			if err := json.Unmarshal(raw, &manifest); err != nil {
+		if entry == nil {
+			size := worker.TemplateBundleCacheBytes(s.Files)
+			if limit > 0 && size+e.cacheBytesLocked() > limit {
 				e.mu.Unlock()
+				return nil, errors.Join(worker.ErrTemplateBundleCacheAdmission, worker.ErrResourceUnavailable)
+			}
+			entry = &residencyTestEntry{bytes: size, preparing: make(chan struct{}), pins: 1}
+			e.entries[s.ManifestSHA256] = entry
+			e.mu.Unlock()
+			err := e.materialize(ctx, s, entry, unpack)
+			e.mu.Lock()
+			close(entry.preparing)
+			entry.preparing = nil
+			if err != nil {
+				delete(e.entries, s.ManifestSHA256)
+				e.mu.Unlock()
+				if errors.Is(err, worker.ErrResourceUnavailable) {
+					err = errors.Join(worker.ErrTemplateBundleCacheAdmission, err)
+				}
 				return nil, err
 			}
-			entry.plan = manifest.Launch
+			entry.pins--
 		}
-		e.entries[s.ManifestSHA256] = entry
+		e.seq++
+		entry.seq = e.seq
+		entry.pins++
+		meta := worker.TemplateMetadata{ID: s.ID, ManifestSHA256: s.ManifestSHA256, Profile: s.Profile, Manifest: entry.manifest, Launch: entry.plan}
+		e.mu.Unlock()
+		return &residencyPreparedBundle{cache: e, meta: meta}, nil
 	}
-	e.seq++
-	entry.seq = e.seq
-	entry.pins++
-	e.mu.Unlock()
-	return func() { e.unpin(s.ManifestSHA256) }, nil
+}
+
+func (e *residencyTestCache) materialize(ctx context.Context, s worker.TemplateBundleSource, entry *residencyTestEntry, unpack func(context.Context, string) error) error {
+	path := e.path(s.ManifestSHA256)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		if unpack == nil && s.LegacyDir == "" {
+			return worker.ErrTemplateBundleNotResident
+		}
+		if err := e.install(ctx, s, entry.bytes, unpack); err != nil {
+			return err
+		}
+	}
+	m, err := fctemplate.Read(path)
+	if err != nil {
+		return err
+	}
+	entry.manifest = m
+	if raw, err := os.ReadFile(filepath.Join(path, "manifest.json")); err == nil {
+		var manifest imagespec.Manifest
+		if err := json.Unmarshal(raw, &manifest); err != nil {
+			return err
+		}
+		entry.plan = manifest.Launch
+	}
+	return nil
+}
+
+type residencyPreparedBundle struct {
+	cache *residencyTestCache
+	meta  worker.TemplateMetadata
+}
+
+func (p *residencyPreparedBundle) Metadata() worker.TemplateMetadata { return p.meta }
+
+func (p *residencyPreparedBundle) StagePublication() (worker.TemplateAliasUpdate, error) {
+	if p.cache.onStage != nil {
+		p.cache.onStage(p.meta.ManifestSHA256)
+	}
+	return p.cache.stageAlias(p.meta.ID, p.meta.ManifestSHA256), nil
+}
+
+func (p *residencyPreparedBundle) Release() {
+	if p.cache.onRelease != nil {
+		p.cache.onRelease(p.meta.ManifestSHA256)
+	}
+	p.cache.unpin(p.meta.ManifestSHA256)
 }
 
 func (e *residencyTestCache) install(ctx context.Context, s worker.TemplateBundleSource, bytes int64, unpack func(context.Context, string) error) error {
@@ -123,15 +182,15 @@ func (e *residencyTestCache) install(ctx context.Context, s worker.TemplateBundl
 }
 
 func (e *residencyTestCache) InstallTemplateBundle(ctx context.Context, s worker.TemplateBundleSource, unpack func(context.Context, string) error) (worker.TemplateMetadata, error) {
-	release, err := e.PrepareTemplateBundle(ctx, s, unpack)
+	prepared, err := e.PrepareTemplateBundle(ctx, s, 0, unpack)
 	if err != nil {
 		return worker.TemplateMetadata{}, err
 	}
-	defer release()
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.aliases[s.ID] = s.ManifestSHA256
-	return worker.TemplateMetadata{ID: s.ID, Profile: s.Profile, ManifestSHA256: s.ManifestSHA256, Launch: e.entries[s.ManifestSHA256].plan}, nil
+	defer prepared.Release()
+	if cleanup := e.stageAlias(s.ID, s.ManifestSHA256)(true); cleanup != nil {
+		cleanup()
+	}
+	return prepared.Metadata(), nil
 }
 
 func (e *residencyTestCache) RegisterTemplate(context.Context, worker.TemplateConfig) (worker.TemplateMetadata, error) {
@@ -139,11 +198,42 @@ func (e *residencyTestCache) RegisterTemplate(context.Context, worker.TemplateCo
 }
 
 func (e *residencyTestCache) UnregisterTemplate(id string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	identity := e.aliases[id]
-	delete(e.aliases, id)
-	return e.reclaimUnreferenced(identity)
+	update, err := e.StageTemplateWithdrawal(id)
+	if err != nil {
+		return err
+	}
+	if cleanup := update(true); cleanup != nil {
+		cleanup()
+	}
+	return nil
+}
+
+func (e *residencyTestCache) StageTemplateWithdrawal(id string) (worker.TemplateAliasUpdate, error) {
+	return e.stageAlias(id, ""), nil
+}
+
+func (e *residencyTestCache) stageAlias(id, identity string) worker.TemplateAliasUpdate {
+	return func(committed bool) func() {
+		if !committed {
+			return nil
+		}
+		e.mu.Lock()
+		old := e.aliases[id]
+		if identity == "" {
+			delete(e.aliases, id)
+		} else {
+			e.aliases[id] = identity
+		}
+		e.mu.Unlock()
+		if old == "" || old == identity {
+			return nil
+		}
+		return func() {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			_ = e.reclaimUnreferenced(old)
+		}
+	}
 }
 
 func (e *residencyTestCache) unpin(identity string) {
@@ -176,30 +266,37 @@ func (e *residencyTestCache) AcquireTemplatePin(id string) (worker.TemplateMetad
 	if !ok {
 		return worker.TemplateMetadata{}, nil, false
 	}
-	m, err := fctemplate.Read(e.path(identity))
-	if err != nil {
-		return worker.TemplateMetadata{}, nil, false
-	}
+	entry := e.entries[identity]
+	m := entry.manifest
 	e.seq++
-	e.entries[identity].seq = e.seq
-	e.entries[identity].pins++
-	meta := worker.TemplateMetadata{ID: id, ManifestSHA256: identity, Profile: imagespec.Profile{CPUCount: m.VCPUs, MemoryMB: m.MemMiB, DiskSizeMB: m.DiskSizeMB}, Launch: e.entries[identity].plan}
+	entry.seq = e.seq
+	entry.pins++
+	meta := worker.TemplateMetadata{ID: id, ManifestSHA256: identity, Profile: imagespec.Profile{CPUCount: m.VCPUs, MemoryMB: m.MemMiB, DiskSizeMB: m.DiskSizeMB}, Manifest: m, Launch: entry.plan}
 	return meta, func() { e.unpin(identity) }, true
 }
 
-func (e *residencyTestCache) EvictIdleTemplates(needed, max int64, allowed func([]string) bool) (ids []string, freed int64, err error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+func (e *residencyTestCache) cacheBytesLocked() int64 {
 	var bytes int64
 	for _, x := range e.entries {
 		bytes += x.bytes
+	}
+	return bytes
+}
+
+func (e *residencyTestCache) EvictIdleTemplatesForBundle(s worker.TemplateBundleSource, max int64, allowed func([]string) bool) (ids []string, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	bytes := e.cacheBytesLocked()
+	needed := worker.TemplateBundleCacheBytes(s.Files)
+	if entry := e.entries[s.ManifestSHA256]; entry != nil {
+		needed -= entry.bytes
 	}
 	for max > 0 && needed+bytes > max {
 		var oldest int
 		var victim string
 		var aliases []string
 		for identity, x := range e.entries {
-			if x.pins != 0 || victim != "" && x.seq >= oldest {
+			if identity == s.ManifestSHA256 || x.pins != 0 || victim != "" && x.seq >= oldest {
 				continue
 			}
 			var candidates []string
@@ -213,18 +310,18 @@ func (e *residencyTestCache) EvictIdleTemplates(needed, max int64, allowed func(
 			}
 		}
 		if victim == "" {
-			return ids, freed, worker.ErrResourceUnavailable
+			return ids, worker.ErrResourceUnavailable
 		}
 		size := e.entries[victim].bytes
 		for _, id := range aliases {
 			delete(e.aliases, id)
 		}
 		if err := e.reclaimUnreferenced(victim); err != nil {
-			return ids, freed, err
+			return ids, err
 		}
-		ids, freed, bytes = append(ids, aliases...), freed+size, bytes-size
+		ids, bytes = append(ids, aliases...), bytes-size
 	}
-	return ids, freed, nil
+	return ids, nil
 }
 
 type residencyTestEngine struct {
@@ -467,10 +564,10 @@ func TestTemplateLRUEvictionAndLazyRestoreWake(t *testing.T) {
 	defer joined.Stop()
 	timeout := time.After(5 * time.Second)
 	for {
-		f.agent.mu.Lock()
+		f.agent.templatePullMu.Lock()
 		flight := f.agent.templatePulls[remote]
 		bothWaiting := flight != nil && flight.waiters == 2
-		f.agent.mu.Unlock()
+		f.agent.templatePullMu.Unlock()
 		if bothWaiting {
 			break
 		}
