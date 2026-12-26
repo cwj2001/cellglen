@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -37,7 +38,7 @@ func pinExport(c ExportConfig, check func(*export) error) (*export, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &export{root: root, cfg: c}
+	e := &export{root: root, cfg: c, pread: unix.Pread, pwrite: unix.Pwrite}
 	if err := check(e); err != nil {
 		return nil, errors.Join(err, e.close())
 	}
@@ -45,7 +46,7 @@ func pinExport(c ExportConfig, check func(*export) error) (*export, error) {
 		e.quota = &QuotaTracker{maxBytes: c.MaxBytes, maxInodes: c.MaxInodes, external: c.QuotaMode == "external"}
 	}
 	if !c.ReadOnly {
-		e.quota.open = make(map[uint64]int)
+		e.quota.open = make(map[uint64]*openInode)
 		if e.quota.external {
 			return e, nil
 		}
@@ -302,13 +303,15 @@ type handle struct {
 	fd         int
 	ino        uint64
 	appendMode bool
+	inFlight   sync.WaitGroup
+	dirMu      sync.Mutex // Seek and getdents share the directory cursor.
 }
 
 // A connection chooses exactly one grant in Hello. Handles are local to
 // this stream and can never refer to a file from another grant or session.
 type stream struct {
 	grant
-	handles map[uint64]handle
+	handles map[uint64]*handle
 	next    uint64
 }
 
@@ -316,16 +319,8 @@ func (s *Server) serve(conn net.Conn) error {
 	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return err
 	}
-	c := stream{handles: make(map[uint64]handle)}
-	defer func() {
-		if c.export != nil {
-			c.quota.mu.Lock()
-			defer c.quota.mu.Unlock()
-			for h := range c.handles {
-				c.release(h)
-			}
-		}
-	}()
+	c := stream{handles: make(map[uint64]*handle)}
+	defer c.closeHandles()
 	for {
 		op, d, err := readFrame(conn)
 		if err == io.EOF {
@@ -359,9 +354,7 @@ func (s *Server) serve(conn net.Conn) error {
 			case op == opHello:
 				err = unix.EALREADY
 			default:
-				c.quota.mu.Lock()
 				err = c.dispatch(r, &b)
-				c.quota.mu.Unlock()
 			}
 		}
 		if err != nil {
@@ -388,10 +381,18 @@ func (c *stream) dispatch(r request, b *message) error {
 			}
 		}
 	}
-	h, ok := c.handles[r.handle]
-	if !ok && (r.handle != 0 || r.op == opRead || r.op == opWrite || r.op == opReaddir || r.op == opFsync || r.op == opRelease) {
-		return unix.EBADF
+	switch r.op {
+	case opRead, opWrite, opReaddir, opFsync:
+		return c.handleIO(r, b)
+	case opRelease:
+		return c.release(r.handle)
+	case opStatfs:
+		if c.cfg.QuotaMode == "external" {
+			return c.storageStats(b)
+		}
 	}
+	c.quota.mu.Lock()
+	defer c.quota.mu.Unlock()
 	switch r.op {
 	case opSymlink:
 		return c.symlink(r, b)
@@ -405,59 +406,20 @@ func (c *stream) dispatch(r request, b *message) error {
 		}
 		b.text(e.target)
 	case opLookup, opGetattr, opSetattr:
-		var st unix.Stat_t
-		var err error
-		if ok {
-			st, err = statFD(h.fd)
-		} else {
-			var e entry
-			e, err = c.lookup(r.path, r.op == opSetattr, r.ExpectedInode)
-			r.path, st = e.path, e.st
-		}
+		e, err := c.target(r)
 		if err != nil {
 			return err
 		}
 		if r.op == opSetattr {
-			st, err = c.setattr(r, h, st)
+			r.path = e.path
+			e.st, err = c.setattr(r, e.st)
 			if err != nil {
 				return err
 			}
 		}
-		b.fixed(attr(&st))
+		b.fixed(attr(&e.st))
 	case opOpen, opCreate:
 		return c.open(r, b)
-	case opRead:
-		buf := make(message, headerSize+int(r.size))
-		copy(buf, *b)
-		n, err := unix.Pread(h.fd, buf[headerSize:], r.offset)
-		if err != nil {
-			return err
-		}
-		*b = buf[:headerSize+n]
-	case opReaddir:
-		return readDir(h.fd, r.offset, r.size, b)
-	case opWrite:
-		st, err := statFD(h.fd)
-		if err != nil {
-			return err
-		}
-		if h.appendMode {
-			r.offset = st.Size
-		}
-		if r.size > 0 {
-			growth := r.offset - st.Size + int64(r.size)
-			if err := c.quota.check(max(0, growth), 0); err != nil {
-				return err
-			}
-		}
-		n, err := unix.Pwrite(h.fd, r.data, r.offset)
-		if err != nil {
-			return err
-		}
-		if n > 0 {
-			c.quota.charge(max(0, r.offset+int64(n)-st.Size), 0)
-		}
-		b.u32(uint32(n))
 	case opMkdir:
 		if typ := r.mode & unix.S_IFMT; typ != 0 && typ != unix.S_IFDIR {
 			return unix.EPERM
@@ -484,15 +446,8 @@ func (c *stream) dispatch(r request, b *message) error {
 		b.fixed(attr(&e.st))
 	case opUnlink, opRmdir, opRename:
 		return c.changeName(r)
-	case opFsync:
-		return unix.Fsync(h.fd)
 	case opStatfs:
-		if c.cfg.QuotaMode == "external" {
-			return c.storageStats(b)
-		}
 		b.fixed(c.quota.statfs(c.readOnly))
-	case opRelease:
-		return c.release(r.handle)
 	default:
 		return unix.ENOSYS
 	}
@@ -525,8 +480,8 @@ func (g *grant) storageStats(b *message) error {
 	return nil
 }
 
-// Creation, truncation and append are separate transactions under quota.mu.
-// In particular, never pass O_TRUNC to openat2, even for unchecked opens.
+// Never pass O_TRUNC to openat2, even for unchecked opens. The checked fd
+// must participate in the same size transaction as outstanding writes.
 func hostOpenFlags(flags uint32, create bool) (int, error) {
 	allowed := OpenFlagAccessMode | OpenFlagAppend | OpenFlagTrunc | OpenFlagSync | OpenFlagDSync
 	if create {
@@ -554,6 +509,11 @@ func hostOpenFlags(flags uint32, create bool) (int, error) {
 	if flags&OpenFlagDirectory != 0 {
 		host |= unix.O_DIRECTORY
 	}
+	if flags&OpenFlagAppend != 0 {
+		// Linux pwrite honors O_APPEND. In particular this also serializes
+		// appends on externally managed exports at the filesystem.
+		host |= unix.O_APPEND
+	}
 	if flags&OpenFlagSync != 0 {
 		host |= unix.O_SYNC
 	}
@@ -561,6 +521,35 @@ func hostOpenFlags(flags uint32, create bool) (int, error) {
 		host |= unix.O_DSYNC
 	}
 	return host, nil
+}
+
+// Resolve under the namespace lock, revalidating both the name and expected
+// inode if a conflicting size transaction made us drop it. No side effects
+// (including allocating an open slot) have happened at this point.
+func (c *stream) target(r request) (entry, error) {
+	follow := r.op == opOpen || r.op == opSetattr || r.op == opCreate && r.flags&OpenFlagExcl == 0
+	resize := r.flags&OpenFlagTrunc != 0 || r.changes.Valid&SetSize != 0
+	for {
+		// Check this grant's own limit against the shared count, including
+		// after a wait. The lock reserves the slot until publication.
+		if (r.op == opOpen || r.op == opCreate) && c.quota.openFiles >= c.cfg.MaxOpenFiles {
+			return entry{}, unix.EMFILE
+		}
+		var e entry
+		var err error
+		if r.handle == 0 {
+			e, err = c.lookup(r.path, follow, r.ExpectedInode)
+		} else {
+			h := c.handles[r.handle]
+			if h == nil {
+				return entry{}, unix.EBADF
+			}
+			e.st, err = statFD(h.fd)
+		}
+		if err != nil || !resize || !c.quota.waitWriter(e.st.Ino) {
+			return e, err
+		}
+	}
 }
 
 func (c *stream) open(r request, b *message) error {
@@ -572,12 +561,7 @@ func (c *stream) open(r request, b *message) error {
 	if err != nil {
 		return err
 	}
-	// Compare the tree's shared count against this grant's original policy.
-	// The quota lock reserves the slot until publication.
-	if c.quota.openFiles >= c.cfg.MaxOpenFiles {
-		return unix.EMFILE
-	}
-	e, err := c.lookup(r.path, !create || r.flags&OpenFlagExcl == 0, r.ExpectedInode)
+	e, err := c.target(r)
 	st := e.st
 	var fd int
 	switch {
@@ -614,9 +598,14 @@ func (c *stream) open(r request, b *message) error {
 		return err
 	}
 	c.next++
-	c.handles[c.next] = handle{fd: fd, ino: st.Ino, appendMode: r.flags&OpenFlagAppend != 0}
+	c.handles[c.next] = &handle{fd: fd, ino: st.Ino, appendMode: r.flags&OpenFlagAppend != 0}
 	if c.quota.open != nil && !c.quota.external {
-		c.quota.open[st.Ino]++
+		f := c.quota.open[st.Ino]
+		if f == nil {
+			f = &openInode{}
+			c.quota.open[st.Ino] = f
+		}
+		f.refs++
 	}
 	c.quota.openFiles++
 	b.u64(c.next)
@@ -624,23 +613,6 @@ func (c *stream) open(r request, b *message) error {
 		b.fixed(attr(&st))
 	}
 	return nil
-}
-
-func (c *stream) release(id uint64) error {
-	h := c.handles[id]
-	delete(c.handles, id)
-	q := c.quota
-	q.openFiles--
-	if q.open != nil && !q.external {
-		q.open[h.ino]--
-		if q.open[h.ino] == 0 {
-			delete(q.open, h.ino)
-			if st, err := statFD(h.fd); err == nil && st.Nlink == 0 {
-				q.remove(st.Ino, fileBytes(&st))
-			}
-		}
-	}
-	return unix.Close(h.fd)
 }
 
 func (c *stream) truncate(fd int, old, size int64) error {
@@ -657,13 +629,15 @@ func (c *stream) truncate(fd int, old, size int64) error {
 	return nil
 }
 
-func (c *stream) setattr(r request, h handle, st unix.Stat_t) (unix.Stat_t, error) {
+func (c *stream) setattr(r request, st unix.Stat_t) (unix.Stat_t, error) {
 	v := r.changes
 	if v.Valid&^validChanges != 0 {
 		return st, unix.EPERM
 	}
-	fd := h.fd
-	if r.handle == 0 {
+	var fd int
+	if r.handle != 0 {
+		fd = c.handles[r.handle].fd
+	} else {
 		flags := unix.O_RDONLY
 		if v.Valid&SetSize != 0 {
 			flags = unix.O_WRONLY
