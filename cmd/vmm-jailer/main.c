@@ -7,6 +7,7 @@
 #include <grp.h>
 #include <limits.h>
 #include <sched.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -71,9 +72,10 @@ struct open_how { uint64_t flags, mode, resolve; };
 #define RESOLVE_NO_MAGICLINKS 0x02
 #endif
 
-// VMMJ v1: network byte order, ID and path bytes, optional volumes, optional RO drives,
-// optional sharedfs socket fd, EOF.
+// VMMJ v2: network byte order, ID and path bytes, optional volumes, optional RO drives,
+// optional sharedfs socket fd, EOF. The reserved byte must be zero.
 // Keep in sync with encodeJailSpecBinary in cmd/vmm-helper/lifecycle.go.
+#define JAIL_VERSION 2
 #define JAIL_FLAG_UFFD (1U << 0)
 #define JAIL_FLAG_MEMORY_MERGE (1U << 1)
 #define JAIL_FLAG_VOLUMES (1U << 2)
@@ -82,16 +84,35 @@ struct open_how { uint64_t flags, mode, resolve; };
 #define JAIL_FLAG_RO_DRIVES (1U << 5)
 #define JAIL_FLAG_DEV_DIR (1U << 6)
 #define JAIL_FLAG_SHAREDFS (1U << 7)
+#define JAIL_KNOWN_FLAGS (JAIL_FLAG_UFFD | JAIL_FLAG_MEMORY_MERGE | JAIL_FLAG_VOLUMES | \
+                          JAIL_FLAG_AIR_GAPPED | JAIL_FLAG_VSOCK | JAIL_FLAG_RO_DRIVES | \
+                          JAIL_FLAG_DEV_DIR | JAIL_FLAG_SHAREDFS)
 #define MAX_VOLUME_SLOTS 8
 #define MAX_RO_DRIVES 2
 struct header {
     char magic[4];
-    uint8_t version, flags;
+    uint8_t version, reserved;
     uint16_t id_len;
-    uint32_t path_len, uid;
+    uint32_t flags, path_len, uid;
     uint32_t root, out, disk, binary, kernel, backend, state, netns, devices[4];
 };
-_Static_assert(sizeof(struct header) == 64, "unexpected wire layout");
+_Static_assert(sizeof(struct header) == 68, "unexpected VMMJ header size");
+_Static_assert(offsetof(struct header, magic) == 0 &&
+               offsetof(struct header, version) == 4 &&
+               offsetof(struct header, reserved) == 5 &&
+               offsetof(struct header, id_len) == 6 &&
+               offsetof(struct header, flags) == 8 &&
+               offsetof(struct header, path_len) == 12 &&
+               offsetof(struct header, uid) == 16, "unexpected VMMJ header offsets");
+_Static_assert(offsetof(struct header, root) == 20 &&
+               offsetof(struct header, out) == 24 &&
+               offsetof(struct header, disk) == 28 &&
+               offsetof(struct header, binary) == 32 &&
+               offsetof(struct header, kernel) == 36 &&
+               offsetof(struct header, backend) == 40 &&
+               offsetof(struct header, state) == 44 &&
+               offsetof(struct header, netns) == 48 &&
+               offsetof(struct header, devices) == 52, "unexpected VMMJ descriptor offsets");
 
 struct jail_spec {
     uid_t uid;
@@ -174,24 +195,29 @@ static void read_spec(struct jail_spec *s)
 {
     struct header h;
     read_exact(&h, sizeof(h));
-    if (memcmp(h.magic, "VMMJ", 4) || h.version != 1)
+    if (memcmp(h.magic, "VMMJ", 4) || h.version != JAIL_VERSION)
         fail("invalid request header");
+    if (h.reserved)
+        fail("nonzero request reserved byte");
+    uint32_t flags = ntohl(h.flags);
+    if (flags & ~JAIL_KNOWN_FLAGS)
+        fail("unknown request flags");
     size_t id_len = ntohs(h.id_len), path_len = ntohl(h.path_len);
     if (!id_len || id_len >= sizeof(s->id) || !path_len || path_len >= sizeof(s->root_path))
         fail("invalid request lengths");
     s->uid = ntohl(h.uid);
     if (!s->uid || s->uid == UINT32_MAX) // -1 would leave credentials unchanged
         fail("invalid jail uid");
-    s->uffd = !!(h.flags & JAIL_FLAG_UFFD);
-    s->memory_merge = !!(h.flags & JAIL_FLAG_MEMORY_MERGE);
+    s->uffd = !!(flags & JAIL_FLAG_UFFD);
+    s->memory_merge = !!(flags & JAIL_FLAG_MEMORY_MERGE);
     s->root = required_fd(h.root);
     s->out = required_fd(h.out);
     s->disk = required_fd(h.disk);
     s->binary = required_fd(h.binary);
     s->kernel = h.state && !h.kernel ? 0 : required_fd(h.kernel);
-    s->dev_dir = !!(h.flags & JAIL_FLAG_DEV_DIR);
-    s->air_gapped = !!(h.flags & JAIL_FLAG_AIR_GAPPED);
-    s->vsock = !!(h.flags & JAIL_FLAG_VSOCK);
+    s->dev_dir = !!(flags & JAIL_FLAG_DEV_DIR);
+    s->air_gapped = !!(flags & JAIL_FLAG_AIR_GAPPED);
+    s->vsock = !!(flags & JAIL_FLAG_VSOCK);
     if (s->air_gapped && (!s->vsock || h.devices[1]))
         fail("invalid air-gapped network descriptors");
     // Only a no-NIC child born with CLONE_NEWNET may omit setns.
@@ -212,7 +238,7 @@ static void read_spec(struct jail_spec *s)
 
     read_exact(s->id, id_len);
     read_exact(s->root_path, path_len);
-    if (h.flags & JAIL_FLAG_VOLUMES) {
+    if (flags & JAIL_FLAG_VOLUMES) {
         uint32_t placeholders[MAX_VOLUME_SLOTS], images[MAX_VOLUME_SLOTS];
         read_exact(placeholders, sizeof(placeholders));
         read_exact(images, sizeof(images));
@@ -226,13 +252,13 @@ static void read_spec(struct jail_spec *s)
             s->images[i] = images[i] ? required_fd(images[i]) : 0;
         }
     }
-    if (h.flags & JAIL_FLAG_RO_DRIVES) {
+    if (flags & JAIL_FLAG_RO_DRIVES) {
         uint32_t drives[MAX_RO_DRIVES];
         read_exact(drives, sizeof(drives));
         s->ro_drives[0] = required_fd(drives[0]);
         s->ro_drives[1] = drives[1] ? required_fd(drives[1]) : 0;
     }
-    if (h.flags & JAIL_FLAG_SHAREDFS) {
+    if (flags & JAIL_FLAG_SHAREDFS) {
         uint32_t socket;
         if (!s->vsock)
             fail("sharedfs requires vsock");
