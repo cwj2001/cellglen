@@ -26,7 +26,7 @@ func (s scriptedVolumeRenewal) RenewLease(ctx context.Context, _, _ string, toke
 
 func renewalTestAgent(ctx context.Context, now time.Time) *Agent {
 	return &Agent{cfg: Config{ID: "node-a"}, journal: &journal{incarnation: "inc-a"}, lifeCtx: ctx,
-		diagnosticSlots: make(chan struct{}, 1), sandboxLocks: NewShardedSandboxLocks(1), sandboxShards: make([]sandboxShard, 1),
+		diagnosticSlots: make(chan struct{}, 1), sandboxLocks: NewShardedSandboxLocks(1),
 		expiryWheel: NewTimerWheel(TimerWheelConfig{StartTime: now, TickInterval: time.Millisecond})}
 }
 
@@ -60,9 +60,10 @@ func TestVolumeRenewalWheelReportsFailureThenRecovery(t *testing.T) {
 	}}
 	manager, err := volumes.NewManager(volumes.ManagerConfig{Store: catalog, Clock: a.wallTime})
 	mustOK(t, err)
-	set := &sandboxVolumes{manager: manager, bindings: []volumeBinding{{Attachment: lease}}}
-	a.shard(id).volumes = map[string]*sandboxVolumes{id: set}
+	set, unlock := a.lockVolumes(id)
+	*set = sandboxVolumes{manager: manager, bindings: []volumeBinding{{Attachment: lease}}}
 	a.scheduleVolumeRenewal(id, set)
+	unlock()
 	advance := func(d time.Duration) {
 		t.Helper()
 		now = now.Add(d)
@@ -89,11 +90,11 @@ func TestVolumeRenewalWheelReportsFailureThenRecovery(t *testing.T) {
 	if attempts != 1 || status == nil || !status.FenceRisk || status.ConsecutiveFailures != 1 || status.LastErrorCode != "catalog_transient" || !status.LastFailureAt.Equal(now) {
 		t.Fatalf("first failure not visible immediately: attempts=%d status=%+v", attempts, status)
 	}
-	if unlock, ok := a.sandboxLocks.TryLock(id); !ok {
-		t.Fatal("sandbox lock held during renewal backoff")
-	} else {
-		unlock()
+	entry := a.volumeState.byID[id]
+	if !entry.op.TryLock() {
+		t.Fatal("volume lock held during renewal backoff")
 	}
+	entry.op.Unlock()
 	advance(volumeRenewalRetryBase - time.Millisecond)
 	if attempts != 1 {
 		t.Fatal("renewal ignored backoff")
@@ -119,7 +120,7 @@ func TestVolumeRenewalWheelReportsFailureThenRecovery(t *testing.T) {
 	}
 	now = now.Add(volumes.MaxLeaseTTL / 2)
 	setWallTime(a, now)
-	unlock := a.sandboxLocks.Lock(id)
+	set, unlock = a.lockVolumes(id)
 	nodeFenced, triggers := a.renew(ctx, id, set, false)
 	a.scheduleVolumeRenewal(id, set)
 	unlock()
@@ -127,8 +128,10 @@ func TestVolumeRenewalWheelReportsFailureThenRecovery(t *testing.T) {
 	if nodeFenced || len(triggers) != 1 || attempts != 5 || !status.FenceRisk || status.LastErrorCode != "lease_authority_lost" || a.expiryWheel.Len() != 0 {
 		t.Fatalf("fenced lease silently retried or disappeared: attempts=%d status=%+v", attempts, status)
 	}
+	set, unlock = a.lockVolumes(id)
 	set.bindings = nil
 	a.scheduleVolumeRenewal(id, set)
+	unlock()
 	if summary() != nil {
 		t.Fatal("detached sandbox still contributes renewal risk")
 	}
@@ -284,9 +287,10 @@ func TestVolumeRenewalCancellationDoesNotRetryOrReportShutdown(t *testing.T) {
 	}}
 	m, err := volumes.NewManager(volumes.ManagerConfig{Store: catalog, Clock: a.wallTime})
 	mustOK(t, err)
-	set := &sandboxVolumes{manager: m, bindings: []volumeBinding{{Attachment: lease}}}
-	a.shard(lease.SandboxID).volumes = map[string]*sandboxVolumes{lease.SandboxID: set}
+	set, unlock := a.lockVolumes(lease.SandboxID)
+	*set = sandboxVolumes{manager: m, bindings: []volumeBinding{{Attachment: lease}}}
 	a.scheduleVolumeRenewal(lease.SandboxID, set)
+	unlock()
 	a.expiryWheel.Advance(now)
 	if !errors.Is(ctx.Err(), context.Canceled) || a.expiryWheel.Len() != 0 || a.volumeRenewals.snapshot(lease.SandboxID) != nil {
 		t.Fatal("shutdown was retried or reported as lease risk")

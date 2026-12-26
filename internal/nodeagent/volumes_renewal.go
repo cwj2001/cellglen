@@ -90,7 +90,10 @@ func volumeRenewalFailure(err error) (code string, retry bool) {
 }
 
 func (b *volumeBinding) renewable() bool {
-	return b.FenceToken != 0 && b.State == volumes.AttachmentStateAttached
+	// An unconfirmed live attach may still have the disk open. Keep its
+	// lease fenced until a verified detach or native teardown.
+	return b.FenceToken != 0 && (b.State == volumes.AttachmentStateAttached ||
+		b.State == volumes.AttachmentStateAttaching && !b.detached && b.staged != nil)
 }
 
 func (b *volumeBinding) renewalDue() time.Time {
@@ -302,9 +305,8 @@ func (a *Agent) scheduleVolumeRenewal(id string, set *sandboxVolumes) {
 		return
 	}
 	a.expiryWheel.Schedule(key, next, func() {
-		unlock := a.sandboxLocks.Lock(id)
-		current := a.shard(id).volumes[id]
-		if current == nil || a.lifeCtx.Err() != nil || a.selfFenced.Load() {
+		current, unlock := a.lockVolumes(id)
+		if len(current.bindings) == 0 || a.lifeCtx.Err() != nil || a.selfFenced.Load() {
 			unlock()
 			return
 		}

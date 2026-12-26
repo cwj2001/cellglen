@@ -1090,8 +1090,8 @@ func TestLiveVolumeRollbackAndObjectPublication(t *testing.T) {
 			t.Fatalf("stage leaked: %v %v", entries, err)
 		}
 	}
-	if len(e.attached) != 1 {
-		t.Fatalf("unconfirmed image reached engine: %+v", e.attached)
+	if len(e.attached) != 2 || len(e.detached) != 1 || e.detached[0] != e.attached[0] {
+		t.Fatalf("confirmation failure did not roll back the mounted drive: attached=%+v detached=%+v", e.attached, e.detached)
 	}
 	e.attachErr = worker.ErrLiveVolumeRollback
 	if _, err := h.agent.AttachSandboxVolume(ctx, attach); !errors.Is(err, worker.ErrLiveVolumeRollback) {
@@ -1100,7 +1100,7 @@ func TestLiveVolumeRollbackAndObjectPublication(t *testing.T) {
 	retained := e.attached[len(e.attached)-1]
 	held, err := store.GetAttachment(ctx, "work", i.ID)
 	mustOK(t, err)
-	if held.FenceToken != retained.FenceToken || !h.agent.hasVolumesAttached(i.ID) {
+	if held.State != volumes.AttachmentStateAttaching || held.FenceToken != retained.FenceToken || !h.agent.hasVolumesAttached(i.ID) {
 		t.Fatalf("uncertain attach lost custody: %+v", held)
 	}
 	if _, err := os.Stat(retained.HostPath); err != nil {
@@ -1108,6 +1108,9 @@ func TestLiveVolumeRollbackAndObjectPublication(t *testing.T) {
 	}
 	e.attachErr = nil
 	mustOK(t, h.agent.DetachSandboxVolume(ctx, detach))
+	if e.detached[len(e.detached)-1] != retained {
+		t.Fatal("uncertain attaching lease discarded without a verified native detach")
+	}
 	_, err = h.agent.AttachSandboxVolume(ctx, attach)
 	mustOK(t, err)
 	stage := e.attached[len(e.attached)-1]

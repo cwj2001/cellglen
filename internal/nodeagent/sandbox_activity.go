@@ -11,15 +11,12 @@ type sandboxActivity struct {
 	inflight     int
 }
 
-// Each map is protected by the corresponding sandboxLocks shard. Activity
-// uses the authorized stream's lifetime, including response bodies and upgrades.
-type sandboxShard struct {
-	activity map[string]sandboxActivity
-	volumes  map[string]*sandboxVolumes
-}
-
-func (a *Agent) shard(id string) *sandboxShard {
-	return &a.sandboxShards[a.sandboxLocks.ShardIndex(id)]
+func (a *Agent) sandboxActivity(id string) sandboxActivity {
+	defer a.sandboxLocks.RLock(id)()
+	if entry, ok := a.activities.Load(id); ok {
+		return *entry.(*sandboxActivity)
+	}
+	return sandboxActivity{}
 }
 
 func (a *Agent) recordActivity(id string, delta int) {
@@ -27,22 +24,23 @@ func (a *Agent) recordActivity(id string, delta int) {
 		return
 	}
 	defer a.sandboxLocks.Lock(id)()
-	s := a.shard(id)
-	entry, ok := s.activity[id]
-	if !ok && delta < 0 { // Removal revoked an outstanding stream.
-		return
+	value, ok := a.activities.Load(id)
+	if !ok {
+		if delta < 0 { // Removal revoked an outstanding stream.
+			return
+		}
+		value = new(sandboxActivity)
+		a.activities.Store(id, value)
 	}
-	if s.activity == nil {
-		s.activity = make(map[string]sandboxActivity)
-	}
+	entry := value.(*sandboxActivity)
 	entry.inflight += delta
 	entry.lastActiveAt = a.wallTime()
-	s.activity[id] = entry
 }
 
 func (a *Agent) forgetActivity(id string) {
-	defer a.sandboxLocks.Lock(id)()
-	delete(a.shard(id).activity, id)
+	// Admission retires the entry under Agent.mu. Never wait on a shard
+	// here; in-flight updates to the retired pointer cannot reinsert it.
+	a.activities.Delete(id)
 }
 
 // Read one WAL snapshot without holding the admission lock over a fleet scan.
@@ -70,9 +68,7 @@ func (a *Agent) visitResourceCandidates(ctx context.Context, running bool, visit
 		if !now.Before(i.ExpiresAt) {
 			continue
 		}
-		unlock := a.sandboxLocks.RLock(i.ID)
-		activity := a.shard(i.ID).activity[i.ID]
-		unlock()
+		activity := a.sandboxActivity(i.ID)
 		if activity.lastActiveAt.IsZero() {
 			activity.lastActiveAt = i.CreatedAt
 		}

@@ -321,6 +321,8 @@ func batchStatus(err error) (int, string) {
 		return http.StatusNotFound, "step or sandbox not found"
 	case errors.Is(err, nodeagent.ErrRewindVolumesAttached):
 		return http.StatusConflict, nodeagent.ErrRewindVolumesAttached.Error()
+	case errors.Is(err, nodeagent.ErrRewindVolumeMismatch):
+		return http.StatusConflict, nodeagent.ErrRewindVolumeMismatch.Error()
 	case errors.Is(err, nodeagent.ErrStepExists), errors.Is(err, nodeagent.ErrRewindInProgress):
 		return http.StatusConflict, "step already exists or sandbox is busy"
 	default:
