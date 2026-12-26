@@ -8,9 +8,20 @@
 <a id="v010-current-release"></a>
 <a id="v020-next"></a>
 
+<a id="v090-current-release"></a>
 <a id="v080-current-release"></a>
 <a id="v071-current-release"></a>
 <a id="v070-current-release"></a>
+
+## v0.9.0 — Shipped (2026-12-27): OCI-First Templates, Fleet Scale, Relocatable Failover & Production Hardening
+
+- **OCI-first templates & fleet scale:** Shipped end-to-end pure-Go OCI image pulls, unprivileged ext4 rootfs construction, and a static multi-call guest PID-1 init for distroless images alongside remote KVM builder pools, single-copy LRU template caching, and scaling well beyond the legacy 32-template limit.
+- **Relocatable S3 object-volume failover:** Enabled automated dead-node failover for sandboxes with S3 object workspace volumes using coordinated PostgreSQL handoffs, monotonic fencing, freeze-cut volume commits, and verified mount adoption.
+- **SharedFS, egress broker & scoped orchestration:** Added confined relative symlinks, per-sandbox subdirectories, same-export multi-mounts, and external quota delegation for SharedFS; extended dynamic egress broker routes to HTTP/2, WebSockets, compressed responses, and multi-placeholder credentials; shipped scoped `SpawnCapability` delegation and opt-in browser preview cookies.
+- **Throughput Wave 2, durability & SDK/ops polish:** Shipped UFFD demand-fault prioritization with Range hydration fallback, typed Netlink egress lowering, durable SQLite metering outbox, multi-replica PostgreSQL cluster events, node-indexed checkpoint pins, dynamic policy/secret CLI and live Ed25519 stream key rotation, and native streaming tar downloads plus management primitives in the Python SDK (`0.9.0`).
+- **End-to-end production hardening:** Closed all post-`v0.8.0` security, volume custody, runtime, SharedFS, GC, and Helm GA audit gaps across self-fencing, signed identity expiry, full policy rollback, broker redaction, native `envd` volume mounts, and KVM Helm scheduling.
+
+See the [release notes](CHANGELOG.md#090---2026-12-27) and [project status and limits](docs/reference/limits.md).
 
 ## v0.8.0 — Shipped (2026-12-26): Production Hardening, Dynamic Fleet Ops & Developer DX
 
@@ -42,15 +53,6 @@ See the [release notes](CHANGELOG.md#071---2026-12-24), [project status and limi
 See the [release notes](CHANGELOG.md#070---2026-12-22), [project status and limits](docs/reference/limits.md), and [live KVM results](docs/operations/benchmarks.md#v070-live-kvm).
 
 CellGlen remains a microVM infrastructure layer. Calling platforms own tenant accounts, scoped tenant API keys, quotas, and billing, using CellGlen's metering and audit events.
-
-## v0.9.0 — OCI-First Templates, Throughput Wave 2 & Fleet Scale
-
-- **One-pass OCI-first template pipeline & fleet template scale (`T01`, `T03`):** Decouple KVM template builders from stateless controllers (`T01`), unify double-staged template cache copies into single-copy storage, and lift the fixed `MaxTemplates = 32` cap across all four controller/node-agent/worker call sites (`T03`) with a bounded disk-budget LRU cache that lazily pulls evicted templates on checkpoint restore or failover wake. Ship a complete, distro-agnostic, offline-capable OCI image import workflow in one pass: replace shell-dependent `init.sh` with a static multi-call `cellglen-init` (booting Alpine, Debian, RHEL/Rocky, slim, or distroless OCI images with numeric UID synthesis when `/etc/passwd` is absent, symlink/RHEL `/etc/pki/tls/certs/ca-bundle.crt` support in `broker_ca.go`, and zero guest package-manager/internet requirements); pull directly via pure-Go OCI Registry HTTP v2 with private registry credentials (Harbor/ECR/ACR/custom CA); inherit OCI `ENV`/`WORKDIR`/`USER` (and optional `Entrypoint`/`Cmd`) without overriding CellGlen CA/proxy trust variables; key cached FC templates by immutable `(manifestDigest, arch, geometry)` via `cellglen template pull <oci-image>` and cache-hit-default `image`-based sandbox creates (`<120 ms` restore on hit; opt-in `autoImport` singleflight `202` on miss), optionally pairing with an immutable `ro1` repo/dependency ext4 layer without runtime `overlaybd`/`ublk` daemons.
-- **Scoped orchestrator sandboxes (`SpawnCapability`):** Support safe "sandbox-creating-sandbox" workflows without ever injecting global cluster-admin `X-API-KEY` credentials into a sandbox: mint controller-signed HMAC `SpawnCapability` tokens encoding `{parentID, remainingDepth, maxChildren, parentExpiresAt, allowedTemplates, networkCeiling}`, enforced inside controller handlers (preventing cross-tenant access, privilege escalation, and fork-bombs), while keeping cross-sandbox traffic strictly on token-scoped `data-gateway` endpoints or `virtio-vsock` `sharedDirs`.
-- **Throughput Wave 2:** Prioritize demand faults over proactive UFFD reads (startup working-set fault profiling + bounded bulk `UFFDIO_COPY` prefill), compile egress through a typed intermediate representation, narrow cgroup cleanup proofs without weakening custody, and scope PostgreSQL `Idempotency-Key` `WriteGuard` gating narrowly around `claimPostgres` `INSERT` rather than full VM startup RPCs.
-- **SharedFS, broker & browser preview:** Support safe relative symlinks confined to each sandbox's authorized directory boundary (`V03`), per-sandbox subdirectory scoping under shared storage roots, external-quota delegation and improved concurrent I/O scaling for network-backed shared directories, and progressive lifecycle controls (in-place per-mount downgrade/revocation, pre-resume directory identity verification, and explicit re-authorization of shared directories and TCP ports on checkpoint restore). Extend dynamic broker routes to keep-alive, compressed responses, HTTP/2 and WebSockets (`N03`), bound dynamic-route response redaction so short non-secret headers cannot cause false-positive body redaction, and add windowed `dns_refused` audit records to `egressaudit`. On both static and dynamic routes, let distinct inbound request placeholders select different host-managed credentials for the same sandbox, origin/URL and HTTP method, keeping raw keys out of the guest. Add opt-in browser/iframe `v2_` port-token preview cookie bootstrap (`SameSite=Lax` default, `Referrer-Policy: no-referrer`, never accepting master `AccessToken`).
-- **Metering & cluster events:** Add a durable `eventSink` outbox for replay after delivery failures or restarts (`O02`) and make `GET /v2/cluster/events` multi-replica consistent (eliminating single-controller in-memory ring pagination skew behind a load balancer).
-- **Relocatable object-volume failover:** Built on `v0.8.0` node self-fencing, support automated dead-node failover for sandboxes with S3 `ObjectStoreDriver` workspace volumes using explicit PostgreSQL volume-lease `FenceToken` fencing and crash-consistent committed snapshot recovery.
 
 <a id="v10-production-scale"></a>
 
