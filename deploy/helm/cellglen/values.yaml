@@ -1,7 +1,6 @@
 # Default values for CellGlen Helm chart.
-# All sensitive inputs (PostgreSQL DSN, mTLS private keys, public TLS keys,
-# secret vault key, S3 credentials) must be provided via pre-created Kubernetes
-# Secrets. Never store real credentials in values.yaml.
+# Supply sensitive inputs through Kubernetes Secrets, not values.yaml.
+# When enabled, cert-manager creates separate TLS Secrets for each role.
 
 nameOverride: ""
 fullnameOverride: ""
@@ -202,6 +201,17 @@ controller:
     certKey: tls.crt
     keyKey: tls.key
 
+  # Controller-only signer; all controller replicas use the same Ed25519 seed.
+  streamSigningKey:
+    existingSecret: ""
+    key: "stream-signing.key"
+  # Optional JSON object of OTLP headers, staged as a private file.
+  otlpHeaders:
+    existingSecret: ""
+    key: "headers.json"
+  # Merge non-secret server.Config JSON here after the chart-generated config.
+  extraConfig: {}
+
   # Controller runtime limits and placement settings (`server.Config`).
   config:
     dataDir: "/var/lib/cellglen/controller"
@@ -218,9 +228,22 @@ controller:
     # E.g. "0.0.0.0:8445"; renders tcpTlsListen and a raw TCP Service port.
     tcpListenAddr: ""
     tcpDomain: ""
+    # Advertised TCP port; may differ from the listener or refer to a separate gateway.
+    tcpPublicPort: 0
     nodeRegistry:
       enabled: false
       pollIntervalSeconds: 5
+    # Topology bootstrap/stream metadata. With a signing key, empty URLs and
+    # controller identities default to the in-cluster Service and controller.identity.
+    controlPlaneUrls: []
+    controllerIdentities: []
+    dataGatewayIdentities: []
+    metricsIdentity: null  # RoleIdentity object, e.g. {commonName: metrics}
+    streamSigningKeyFile: "" # Alternatively use streamSigningKey.existingSecret above.
+    streamSigningKeyId: ""
+    # See the telemetry section of the chart README.
+    otlp: null
+    sandboxMetrics: null
     # For PostgreSQL use {enabled: true, backend: object} and checkpointStore.
     volumes: null
     # Exactly one of jsonlPath (under dataDir) or httpEndpoint.
@@ -238,7 +261,7 @@ controller:
     burstPressure: null
     writeGuard: null
     # PostgreSQL automatically supplies distributed leases. Requires a shared
-    # checkpointStore. Use nanoseconds; fence only exact, drained incarnations.
+    # checkpointStore. Use duration strings such as "30s"; fence only exact, drained incarnations.
     nodeFailover: null
     # Optional scheduled checkpoint GC. Enabling requires checkpointStore.enabled.
     # Defaults: interval 1h (min 5m), gracePeriod 24h (>1h), leaseDuration 5m
@@ -469,9 +492,15 @@ gateway:
     keyKey: "tls.key"
     caKey: "ca.crt"
 
-  # Mounted only when nodeRegistry.enabled. Empty overrides inherit the
-  # controller DSN Secret, schema and TLS policy; prefer a read-only DSN.
+  # Mounted only in postgres directory mode. Overrides inherit the controller
+  # DSN Secret, schema and TLS policy; prefer a read-only DSN.
   postgres: {}
+  nodeRegistry:
+    # "", static, postgres, or controller. Empty uses legacy config.nodeRegistry.enabled.
+    # controller uses a signed directory over mTLS; it never mounts a PostgreSQL Secret.
+    mode: ""
+  # Merge non-secret datagateway.Config JSON here after the chart-generated config.
+  extraConfig: {}
   tcpTls:
     existingSecret: ""
     certKey: tls.crt
@@ -481,6 +510,10 @@ gateway:
     nodeRegistry:
       enabled: false
       pollIntervalSeconds: 5
+    # Controller mode only. Empty URLs/roles inherit the controller bootstrap.
+    controlPlaneUrls: []
+    controllerIdentities: []
+    streamVerifyKeys: {}  # Signer key ID -> base64 Ed25519 public key.
     allowedWebSocketOrigins: []
     maxConcurrentTCPTunnels: 0
     tcpListenAddr: ""
@@ -656,11 +689,25 @@ nodeAgent:
     # The agent needs read access for PSI and write access for runtimeCPU.
     cgroupRoot: "/sys/fs/cgroup"
 
+  # Optional JSON object of OTLP headers, staged as a private file.
+  otlpHeaders:
+    existingSecret: ""
+    key: "headers.json"
+  # Merge non-secret nodeagent.Config JSON here after the chart-generated config.
+  extraConfig: {}
+
   # Node agent configuration (`nodeagent.Config`).
   config:
     # Optional explicit controlPlaneUrl; empty auto-computes the in-cluster
     # HTTPS controller Service URL.
     controlPlaneUrl: ""
+    # If both forms are set, controlPlaneUrl must match the first URL in this list.
+    controlPlaneUrls: []
+    controllerIdentities: []
+    streamVerifyKeys: {}  # Signer key ID -> base64 Ed25519 public key.
+    metricsIdentity: ""  # CN of the client certificate allowed to scrape this node.
+    otlp: null
+    sandboxMetrics: null
     # Additional mTLS gateway identities allowed on /v1/executions/* data routes.
     # When empty and gateway.enabled is true, automatically includes gateway.identity.
     dataGatewayIdentities: []
@@ -679,7 +726,7 @@ nodeAgent:
     # {backend: object, catalogMode: controller, maxTotalBytes: 0, objectPrefix: ...}
     # or {backend: local}. Object volume leases go through the controller's mTLS API.
     volumes: null
-    # Optional nodeagent.Config objects; use integer nanoseconds for durations.
+    # Optional nodeagent.Config objects; use duration strings such as "500ms" or "1m".
     # psi: {enabled: true, cgroupRoot: /sys/fs/cgroup, memoryHighEnter: 6}
     psi: null
     tieredDemotion: null
@@ -801,6 +848,26 @@ nodeAgent:
   extraEnv: []
 
 # ------------------------------------------------------------------------------
+# Optional PKI (cert-manager CRDs must already be installed)
+# ------------------------------------------------------------------------------
+certManager:
+  enabled: false
+  # Leave empty to bootstrap a release-local CA. For an existing/rotated CA
+  # supply its tls.crt/tls.key Secret; the chart never projects the CA key.
+  existingCASecret: ""
+  # Generate a separate gateway HTTPS leaf for internal use. Set false to keep
+  # the externally trusted gateway.publicTls Secret.
+  manageGatewayPublicTLS: true
+  # Generated node credential: schedule only on this Kubernetes node name.
+  # Empty defaults to nodeAgent.nodeId. For multiple nodes use nodeAgent.tls.hostTlsDir.
+  nodeName: ""
+  metricsIdentity: "metrics"
+  # Extra certificate names beyond the standard Service DNS names.
+  controllerSANs: {dnsNames: [], ipAddresses: []}
+  gatewayPublicSANs: {dnsNames: [], ipAddresses: []}
+  nodeAgentSANs: {dnsNames: [], ipAddresses: []}
+
+# ------------------------------------------------------------------------------
 # Observability & Monitoring
 # ------------------------------------------------------------------------------
 monitoring:
@@ -818,7 +885,8 @@ monitoring:
     labels: {}
     interval: "30s"
     scrapeTimeout: "10s"
-    # Optional explicit list of node IDs to scrape; defaults to controller.nodes[].id.
+    # Explicit node IDs override discovery. Empty uses the aggregate endpoint in
+    # registry mode or controller.nodes[].id for a static inventory.
     nodeIds: []
     # TLS config for scraping HTTPS controller endpoints (set ca/serverName in prod).
     tlsConfig:

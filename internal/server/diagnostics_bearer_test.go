@@ -58,6 +58,7 @@ func TestControllerPrometheusBearerAuth(t *testing.T) {
 		{red, "sandbox_operation_duration_seconds histogram"},
 		{"/v1/diagnostics/failover/metrics", "cellglen_failover_relocations_attempted_total counter"},
 		{"/v1/diagnostics/nodes/node-a/metrics", "sandbox_node_diagnostic_observed_timestamp_seconds gauge"},
+		{"/v1/diagnostics/nodes/metrics", "sandbox_node_diagnostic_scrape_success gauge"},
 	} {
 		t.Run(route.path, func(t *testing.T) {
 			for _, attempt := range []struct {

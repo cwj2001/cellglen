@@ -1,0 +1,87 @@
+{{- if .Values.certManager.enabled }}
+{{- $cm := .Values.certManager }}
+{{- $bootstrap := include "cellglen.certName" (dict "root" . "suffix" "selfsigned") }}
+{{- $issuer := include "cellglen.certName" (dict "root" . "suffix" "issuer") }}
+{{- $ca := include "cellglen.certName" (dict "root" . "suffix" "ca") }}
+{{- $metrics := include "cellglen.metricsIdentity" . }}
+{{- $roleNames := list .Values.controller.identity .Values.gateway.identity .Values.nodeAgent.nodeId $metrics }}
+{{- if ne (len (uniq $roleNames)) (len $roleNames) }}
+  {{- fail "cert-manager controller, gateway, node-agent, and metrics Common Names must be distinct" }}
+{{- end }}
+{{- if not $cm.existingCASecret }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $bootstrap }}
+  labels:
+    {{- include "cellglen.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $ca }}
+  labels:
+    {{- include "cellglen.labels" . | nindent 4 }}
+spec:
+  isCA: true
+  commonName: {{ $ca | quote }}
+  secretName: {{ $ca }}
+  duration: 87600h
+  renewBefore: 720h
+  usages:
+    - cert sign
+    - crl sign
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Never
+  issuerRef:
+    name: {{ $bootstrap }}
+    kind: Issuer
+    group: cert-manager.io
+{{- end }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $issuer }}
+  labels:
+    {{- include "cellglen.labels" . | nindent 4 }}
+spec:
+  ca:
+    secretName: {{ default $ca $cm.existingCASecret | quote }}
+{{- if .Values.controller.enabled }}
+{{- include "cellglen.leafCertificate" (dict "root" . "issuer" $issuer "role" "controller" "name" .Values.controller.identity "service" "controller" "sans" $cm.controllerSANs "config" .Values.controller.config "usages" (list "server auth" "client auth")) }}
+{{- end }}
+{{- if .Values.gateway.enabled }}
+{{- include "cellglen.leafCertificate" (dict "root" . "issuer" $issuer "role" "gateway-role" "name" .Values.gateway.identity "usages" (list "client auth")) }}
+{{- if $cm.manageGatewayPublicTLS }}
+{{- include "cellglen.leafCertificate" (dict "root" . "issuer" $issuer "role" "gateway-public" "service" "gateway" "sans" $cm.gatewayPublicSANs "config" .Values.gateway.config "usages" (list "server auth")) }}
+{{- end }}
+{{- end }}
+{{- if and .Values.nodeAgent.enabled (not .Values.nodeAgent.tls.hostTlsDir) }}
+{{- $sans := deepCopy $cm.nodeAgentSANs }}
+{{- $origins := list }}
+{{- range .Values.controller.nodes }}
+  {{- if eq .id $.Values.nodeAgent.nodeId }}{{- $origins = append $origins .address }}{{- end }}
+{{- end }}
+{{- range .Values.gateway.nodes }}
+  {{- if and $.Values.gateway.enabled (eq .identity $.Values.nodeAgent.nodeId) }}{{- $origins = append $origins .url }}{{- end }}
+{{- end }}
+{{- range $origins }}
+  {{- $host := (urlParse .).hostname }}
+  {{- if or (contains ":" $host) (regexMatch `^[0-9.]+$` $host) }}
+    {{- $_ := set $sans "ipAddresses" (append $sans.ipAddresses $host) }}
+  {{- else }}
+    {{- $_ := set $sans "dnsNames" (append $sans.dnsNames $host) }}
+  {{- end }}
+{{- end }}
+{{- include "cellglen.leafCertificate" (dict "root" . "issuer" $issuer "role" "node-agent" "name" .Values.nodeAgent.nodeId "service" "node-agent" "sans" $sans "usages" (list "server auth" "client auth")) }}
+{{- end }}
+{{- $uris := list }}
+{{- with (get (default dict .Values.controller.config.metricsIdentity) "spiffeSan") }}{{- $uris = list . }}{{- end }}
+{{- include "cellglen.leafCertificate" (dict "root" . "issuer" $issuer "role" "metrics" "name" $metrics "uris" $uris "usages" (list "client auth")) }}
+{{- end }}

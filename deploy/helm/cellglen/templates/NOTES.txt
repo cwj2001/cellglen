@@ -27,20 +27,35 @@ CellGlen ({{ .Chart.AppVersion }}) has been rendered for release {{ .Release.Nam
 {{- if not .Values.controller.apiKeySha256 }}
    - API key digests:     {{ .Values.controller.apiKey.existingSecret }}
 {{- end }}
+{{- if not .Values.certManager.enabled }}
    - Controller role TLS: {{ .Values.controller.tls.existingSecret }}
+{{- end }}
+{{- if .Values.controller.streamSigningKey.existingSecret }}
+   - Stream signing key: {{ .Values.controller.streamSigningKey.existingSecret }} (key: {{ .Values.controller.streamSigningKey.key }})
+{{- end }}
 {{- if .Values.controller.secretsKey.enabled }}
    - Shared vault key:    {{ .Values.controller.secretsKey.existingSecret }} (key: {{ .Values.controller.secretsKey.key }})
 {{- end }}
 {{- end }}
 {{- if .Values.gateway.enabled }}
+{{- if not (and .Values.certManager.enabled .Values.certManager.manageGatewayPublicTLS) }}
    - Gateway public TLS:  {{ .Values.gateway.publicTls.existingSecret }}
+{{- end }}
+{{- if not .Values.certManager.enabled }}
    - Gateway role TLS:    {{ .Values.gateway.roleTls.existingSecret }}
-{{- if .Values.gateway.config.nodeRegistry.enabled }}
+{{- end }}
+{{- if eq (include "cellglen.gatewayDirectoryMode" .) "postgres" }}
    - Gateway registry DSN: {{ default .Values.controller.postgres.existingSecret .Values.gateway.postgres.existingSecret }}
 {{- end }}
 {{- end }}
-{{- if and .Values.nodeAgent.enabled (not .Values.nodeAgent.tls.hostTlsDir) }}
+{{- if and .Values.nodeAgent.enabled (not .Values.nodeAgent.tls.hostTlsDir) (not .Values.certManager.enabled) }}
    - Node-agent role TLS: {{ .Values.nodeAgent.tls.existingSecret }}
+{{- end }}
+{{- if .Values.certManager.enabled }}
+2. Ensure cert-manager CRDs and controllers are installed and Certificate resources become Ready.
+{{- with .Values.certManager.existingCASecret }}
+   - Issuer CA Secret: {{ . }}
+{{- end }}
 {{- end }}
 {{- if and .Values.controller.enabled (not .Values.controller.persistence.enabled) }}
 

@@ -42,15 +42,22 @@
 {{- end -}}
 
 {{- define "cellglen.projectTLS" -}}
+{{- $tls := .tls -}}
+{{- if .managed -}}
+  {{- $tls = dict "existingSecret" (include "cellglen.managedTLSSecret" .) "certKey" "tls.crt" "keyKey" "tls.key" -}}
+  {{- if ne .role "gateway-public" }}{{- $_ := set $tls "caKey" "ca.crt" -}}{{- end -}}
+{{- else if and .root.Values.certManager.enabled .root.Values.certManager.existingCASecret (eq .tls.existingSecret .root.Values.certManager.existingCASecret) -}}
+  {{- fail "certManager.existingCASecret must be separate from role TLS Secrets" -}}
+{{- end -}}
 - secret:
-    name: {{ .tls.existingSecret | quote }}
+    name: {{ $tls.existingSecret | quote }}
     items:
-      - key: {{ .tls.certKey | quote }}
+      - key: {{ $tls.certKey | quote }}
         path: private/{{ .dir }}/tls.crt
-      - key: {{ .tls.keyKey | quote }}
+      - key: {{ $tls.keyKey | quote }}
         path: private/{{ .dir }}/tls.key
-      {{- if .tls.caKey }}
-      - key: {{ .tls.caKey | quote }}
+      {{- if $tls.caKey }}
+      - key: {{ $tls.caKey | quote }}
         path: private/{{ .dir }}/ca.crt
       {{- end }}
 {{- end -}}
@@ -66,6 +73,7 @@
 {{- define "cellglen.runtimeVolumes" -}}
 {{- $r := .role -}}
 {{- $sm := .root.Values.monitoring.serviceMonitor -}}
+{{- $cm := .root.Values.certManager -}}
 - name: runtime-private
   emptyDir:
     medium: Memory
@@ -80,18 +88,18 @@
             - key: {{ .config }}.json
               path: config/{{ .config }}.json
       {{- if and $r.tls (not $r.tls.hostTlsDir) }}
-      {{- include "cellglen.projectTLS" (dict "tls" $r.tls "dir" "tls") | nindent 6 }}
+      {{- include "cellglen.projectTLS" (dict "root" .root "role" .component "managed" $cm.enabled "tls" $r.tls "dir" "tls") | nindent 6 }}
       {{- end }}
       {{- if and $r.tcpTls $r.tcpTls.existingSecret }}
-      {{- include "cellglen.projectTLS" (dict "tls" $r.tcpTls "dir" "tcp-tls") | nindent 6 }}
+      {{- include "cellglen.projectTLS" (dict "root" .root "tls" $r.tcpTls "dir" "tcp-tls") | nindent 6 }}
       {{- end }}
       {{- if and .postgres (ne .component "node-agent") }}
       {{- $pg := merge (dict) $r.postgres .root.Values.controller.postgres }}
       {{- include "cellglen.projectKey" (dict "name" $pg.existingSecret "key" $pg.dsnKey "path" "postgres.dsn") | nindent 6 }}
       {{- end }}
       {{- if eq .component "gateway" }}
-      {{- include "cellglen.projectTLS" (dict "tls" $r.publicTls "dir" "public-tls") | nindent 6 }}
-      {{- include "cellglen.projectTLS" (dict "tls" $r.roleTls "dir" "role-tls") | nindent 6 }}
+      {{- include "cellglen.projectTLS" (dict "root" .root "role" "gateway-public" "managed" (and $cm.enabled $cm.manageGatewayPublicTLS) "tls" $r.publicTls "dir" "public-tls") | nindent 6 }}
+      {{- include "cellglen.projectTLS" (dict "root" .root "role" "gateway-role" "managed" $cm.enabled "tls" $r.roleTls "dir" "role-tls") | nindent 6 }}
       {{- if $sm.enabled }}
       {{- include "cellglen.projectKey" (dict "name" $sm.gatewayTokenSecret.name "key" $sm.gatewayTokenSecret.key "path" "metrics-token") | nindent 6 }}
       {{- end }}
@@ -115,8 +123,14 @@
       {{- if $r.secretsKey.enabled }}
       {{- include "cellglen.projectKey" (dict "name" $r.secretsKey.existingSecret "key" $r.secretsKey.key "path" "secrets.key") | nindent 6 }}
       {{- end }}
+      {{- if $r.streamSigningKey.existingSecret }}
+      {{- include "cellglen.projectKey" (dict "name" $r.streamSigningKey.existingSecret "key" $r.streamSigningKey.key "path" "stream-signing.key") | nindent 6 }}
+      {{- end }}
       {{- else if $r.dynamicRulesKey.existingSecret }}
       {{- include "cellglen.projectKey" (dict "name" $r.dynamicRulesKey.existingSecret "key" $r.dynamicRulesKey.key "path" "rules.key") | nindent 6 }}
+      {{- end }}
+      {{- if and $r.otlpHeaders $r.otlpHeaders.existingSecret }}
+      {{- include "cellglen.projectKey" (dict "name" $r.otlpHeaders.existingSecret "key" $r.otlpHeaders.key "path" "otlp-headers.json") | nindent 6 }}
       {{- end }}
       {{- if and $r.checkpointStore $r.checkpointStore.enabled }}
       {{- include "cellglen.projectKey" (dict "name" $r.checkpointStore.existingCredentialsSecret "key" $r.checkpointStore.credentialsKey "path" "checkpoint-store-credentials.json") | nindent 6 }}

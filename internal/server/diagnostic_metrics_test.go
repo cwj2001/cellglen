@@ -102,6 +102,67 @@ func TestDiagnosticMetricsHTTPRealSummaryContract(t *testing.T) {
 	}
 }
 
+func TestFleetDiagnosticMetricsHTTPSelectsCurrentUnfencedNodes(t *testing.T) {
+	f := newControllerHTTPFixtureWithCapacity(t, nil, 3, 1)
+	probe := installDiagnosticProbe(t, f, "node-b")
+	const path = "/v1/diagnostics/nodes/metrics"
+	diagnosticHTTP(t, f, path+"?nodeId=node-b", f.key, http.StatusBadRequest)
+	if probe.calls.Load() != 0 {
+		t.Fatal("malformed aggregate scrape reached a node")
+	}
+	raw, headers := diagnosticHTTP(t, f, path, f.key, http.StatusOK)
+	if headers.Get("Content-Length") != strconv.Itoa(len(raw)) {
+		t.Fatal("aggregate scrape lost fixed-length framing")
+	}
+	families := parseDiagnosticMetrics(t, raw)
+	byNode := func(name string) map[string]float64 {
+		t.Helper()
+		out := make(map[string]float64)
+		family := families["sandbox_node_"+name]
+		if family == nil {
+			t.Fatalf("missing metric family %s", name)
+		}
+		for _, sample := range family.Metric {
+			if len(sample.Label) != 1 || sample.Label[0].GetName() != "node_id" {
+				t.Fatalf("expected only a pinned node ID label for %s", name)
+			}
+			id := sample.Label[0].GetValue()
+			if _, duplicate := out[id]; duplicate {
+				t.Fatalf("duplicate sample for %s", id)
+			}
+			out[id] = sample.GetGauge().GetValue()
+		}
+		return out
+	}
+	if timestamps := byNode("diagnostic_observed_timestamp_seconds"); len(timestamps) != 3 || timestamps["node-a"] <= 0 || timestamps["node-b"] <= 0 || timestamps["node-c"] <= 0 {
+		t.Fatalf("aggregate lost observations: %v", timestamps)
+	}
+	for name := range families {
+		if bytes.Count(raw, []byte("# HELP "+name+" ")) != 1 || bytes.Count(raw, []byte("# TYPE "+name+" ")) != 1 {
+			t.Fatalf("duplicate metadata for %s", name)
+		}
+	}
+
+	probe.mutate = func(_ diagnostics.Query, n *diagnostics.Node) { n.Owner.Incarnation = "wrong-owner" }
+	fenced := installDiagnosticProbe(t, f, "node-c")
+	f.app.router.mu.Lock()
+	f.app.router.byID["node-c"].registryFencedAt = time.Now()
+	f.app.router.mu.Unlock()
+	raw, _ = diagnosticHTTP(t, f, path, f.key, http.StatusOK)
+	families = parseDiagnosticMetrics(t, raw)
+	success := byNode("diagnostic_scrape_success")
+	b, hasB := success["node-b"]
+	if len(success) != 2 || success["node-a"] != 1 || !hasB || b != 0 || fenced.calls.Load() != 0 {
+		t.Fatalf("invalid or fenced owner treated as successful: %v", success)
+	}
+	if timestamps := byNode("diagnostic_observed_timestamp_seconds"); len(timestamps) != 1 || timestamps["node-a"] <= 0 {
+		t.Fatalf("unvalidated owner observations were exported: %v", timestamps)
+	}
+	if bytes.Contains(raw, []byte("wrong-owner")) {
+		t.Fatal("scrape exported private incarnation")
+	}
+}
+
 func TestDiagnosticMetricsHTTPDenialsAndOwnerValidation(t *testing.T) {
 	f := newControllerHTTPFixture(t)
 	id := f.heartbeats[0].ID
@@ -247,7 +308,7 @@ func TestDiagnosticMetricsHTTPMixedSlotsCancellationAndRelease(t *testing.T) {
 			t.Fatal("diagnostic did not acquire a shared slot")
 		}
 	}
-	for _, path := range []string{"/v1/diagnostics/nodes/node-a", "/v1/diagnostics/nodes/node-a/metrics"} {
+	for _, path := range []string{"/v1/diagnostics/nodes/node-a", "/v1/diagnostics/nodes/node-a/metrics", "/v1/diagnostics/nodes/metrics"} {
 		before := probe.calls.Load()
 		diagnosticHTTP(t, f, path, f.key, 503)
 		if probe.calls.Load() != before {

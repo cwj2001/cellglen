@@ -45,6 +45,15 @@ spec:
         - protocol: TCP
           port: {{ include "cellglen.tcpPort" .Values.controller }}
         {{- end }}
+    {{- if and .Values.gateway.enabled (eq (include "cellglen.gatewayDirectoryMode" .) "controller") }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "gateway") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.controller.port }}
+    {{- end }}
     {{- if $nodeCIDRPeers }}
     - from:
         {{- $nodeCIDRPeers | nindent 8 }}
@@ -124,8 +133,17 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    {{- if .Values.gateway.config.nodeRegistry.enabled }}
+    {{- $mode := include "cellglen.gatewayDirectoryMode" . }}
+    {{- if eq $mode "postgres" }}
     {{- include "cellglen.postgresEgress" .Values.networkPolicy | nindent 4 }}
+    {{- else if eq $mode "controller" }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "controller") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.controller.port }}
     {{- end }}
 {{- end }}
 {{- if .Values.nodeAgent.enabled }}

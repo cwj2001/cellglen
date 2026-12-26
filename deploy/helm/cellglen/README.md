@@ -46,7 +46,7 @@ Official Helm v3 chart for deploying **CellGlen** on Kubernetes:
      --from-file=tls.key=/private/node-key.pem \
      --from-file=ca.crt=/private/role-ca.pem
    ```
-   When enabling `gateway.enabled: true`, also create `cellglen-gateway-public-tls` (`tls.crt`, `tls.key`) and `cellglen-gateway-role-tls` (`tls.crt`, `tls.key`, `ca.crt`).
+   When enabling `gateway.enabled: true`, also create `cellglen-gateway-public-tls` (`tls.crt`, `tls.key`) and `cellglen-gateway-role-tls` (`tls.crt`, `tls.key`, `ca.crt`). Skip manually creating any leaf Secrets managed by the optional cert-manager setup below.
 
 ## Installation & Upgrade
 
@@ -60,13 +60,39 @@ helm upgrade --install cellglen deploy/helm/cellglen \
   -f my-cluster-values.yaml
 ```
 
-Set real static pins (including the gateway's persisted node incarnation), or enable
-`controller.config.nodeRegistry.enabled` and `gateway.config.nodeRegistry.enabled` and
-set the corresponding `nodes: []` for registry-only discovery. Register nodes before
-routing traffic. The gateway needs a PostgreSQL DSN in registry mode. Set
-`gateway.postgres.existingSecret`, `dsnKey`, `schema` and `tlsPolicy` as needed;
-omitted fields inherit `controller.postgres`. Prefer a dedicated read-only account.
-`pollIntervalSeconds` belongs inside each `config.nodeRegistry`.
+Set real static pins (including each gateway node's persisted incarnation), or
+enable `controller.config.nodeRegistry.enabled` and set `controller.nodes: []`
+for registry-only discovery. Register nodes before routing traffic. Choose the
+gateway's directory with `gateway.nodeRegistry.mode`:
+
+- `static`: use `gateway.nodes`; no PostgreSQL access.
+- `postgres`: use the registry directly. Set `gateway.nodes: []` for registry-only
+  discovery or supply real pinned origins alongside it.
+  `gateway.postgres` inherits omitted fields from `controller.postgres`; prefer
+  a dedicated read-only Secret. `gateway.config.nodeRegistry.pollIntervalSeconds`
+  controls polling. Existing `gateway.config.nodeRegistry.enabled: true` still
+  selects PostgreSQL when no explicit mode is given.
+- `controller`: use the controller's signed directory over mTLS. The gateway
+  gets neither static pins nor PostgreSQL credentials. Provide
+  `gateway.config.streamVerifyKeys`, keyed by the controller's
+  `controller.config.streamSigningKeyId` (`default` if omitted). Supply the
+  signing seed through `controller.streamSigningKey.existingSecret`; the
+  controller accepts a raw 32-byte or base64 Ed25519 seed. Its private key is
+  mounted only in the controller. The gateway's `config.controlPlaneUrls` and
+  `config.controllerIdentities` inherit the controller's settings or default to
+  its in-cluster Service and role CN. Provide those values explicitly when the
+  controller is outside the release. The signed topology must include the
+  gateway role in `controller.config.dataGatewayIdentities`; the chart defaults
+  this to the deployed gateway role when a controller signer is configured.
+
+Register role identities as objects such as `{commonName: controller}` or
+`{spiffeSan: spiffe://cluster/role/controller}`. For bootstrap rotation,
+`nodeAgent.config.controllerIdentities`, `controlPlaneUrls`, and
+`streamVerifyKeys` can carry the same public trust inputs as the gateway.
+The node's legacy `controlPlaneUrl`, if supplied with the list, must match its
+first URL. Set `controller.config.tcpPublicPort` when the externally advertised
+TCP port differs from the controller listener, or when exposing a separate
+gateway listener with `controller.config.tcpDomain`.
 
 **Persistence and failover.** `controller.persistence.enabled` uses one PVC per
 PostgreSQL replica, retaining each private `data/postgres-state.json` and lock
@@ -239,8 +265,12 @@ sum must be less than `terminationGracePeriodSeconds`; leave enough time
 afterwards for requests to finish.
 
 The controller serves `/v1/diagnostics/red/metrics`, `/v1/diagnostics/failover/metrics`
-(only with failover), and `/v1/diagnostics/nodes/{nodeID}/metrics`. Use
-`monitoring.serviceMonitor.nodeIds` for registry-only nodes. The Operator
+(only with failover), and `/v1/diagnostics/nodes/{nodeID}/metrics`. With the
+registry enabled, the `ServiceMonitor` defaults to `/v1/diagnostics/nodes/metrics`.
+The aggregate labels series by the stable `node_id`, excludes fenced nodes,
+and emits `sandbox_node_diagnostic_scrape_success` for collection failures
+without inventing capacity samples. Set `monitoring.serviceMonitor.nodeIds`
+to use explicit per-node endpoints instead. The Operator
 `ServiceMonitor` uses `authorization.credentials` (Bearer), not unsupported
 custom headers. Set `apiKeySecret` to a Secret selector holding the **raw**
 management API key, not its hash. Only these metrics GETs accept the bearer
@@ -259,6 +289,47 @@ namespace. Set `tlsConfig` and `gatewayTlsConfig`
 with the appropriate CA and certificate `serverName` (targets are Pod IPs).
 Allow Prometheus via `networkPolicy.controllerIngressFrom` and, when restricted,
 `gatewayIngressFrom`. Do not route scrapes through public guest Ingress.
+
+### OTLP, sandbox metrics, and extra config
+
+`controller.config` and `nodeAgent.config` expose `otlp` and `sandboxMetrics`.
+For OTLP authentication, put the JSON object of headers in a Secret and select
+it with `controller.otlpHeaders` or `nodeAgent.otlpHeaders`; do not inline
+credentials in values or ConfigMaps. `nodeAgent.config.metricsIdentity` is the
+client certificate CN for direct node scrapes, distinct from the controller's
+ServiceMonitor API key. `controller.config.metricsIdentity` is a role object
+that can publish the same metrics identity through the signed topology.
+
+`controller.extraConfig`, `gateway.extraConfig`, and `nodeAgent.extraConfig`
+deep-merge non-secret runtime JSON over the chart defaults. Use the exact
+runtime JSON spellings; the daemon still rejects unknown fields. This only
+changes config JSON and does not create mounts, listeners, or credentials.
+`extraConfig` cannot enable PostgreSQL volume access on a node or override
+an explicit `gateway.nodeRegistry.mode: controller` with a different mode.
+
+### Optional cert-manager TLS
+
+Install cert-manager before enabling `certManager.enabled`. The release can
+bootstrap its own CA or use a CA Secret supplied as `certManager.existingCASecret`.
+No workload gets the CA private key. The controller, gateway role, gateway
+HTTPS server, node-agent, and metrics client get distinct keys with role-specific
+usages. The generated gateway HTTPS certificate is for clients that trust the
+private CA; set `certManager.manageGatewayPublicTLS: false` to keep using
+`gateway.publicTls.existingSecret` for externally trusted HTTPS. Use the
+`certManager.*SANs` values for additional DNS names and IP addresses.
+
+A chart-issued node cert pins its DaemonSet to `certManager.nodeName` (defaults
+to `nodeAgent.nodeId`). For multiple KVM hosts, give each host a distinct key
+and matching CN through `nodeAgent.tls.hostTlsDir` and
+`useKubeNodeNameAsId`, using a CA trusted by the controller and gateway.
+Configure existing CA trust and certificate rotation deliberately before enabling
+this option on running clusters. For generated serving certificates the
+`ServiceMonitor` defaults `serverName` to the service DNS name. Distribute
+the public CA separately in the monitor namespace and point `tlsConfig.ca`
+and `gatewayTlsConfig.ca` at the CA-only ConfigMap; do not give the monitoring
+stack access to any serving or CA private-key Secret.
+The metrics client certificate is for direct mTLS node scrapes, not the
+Bearer-authenticated controller or gateway ServiceMonitor.
 
 ### Clean Node Drain & Upgrades
 
@@ -312,6 +383,8 @@ Run from the repository root with Helm 3, Go, PyYAML and jsonschema installed:
 
 ```sh
 helm lint deploy/helm/cellglen
+helm template cellglen deploy/helm/cellglen --set monitoring.serviceMonitor.enabled=true \
+  --set certManager.enabled=true --set gateway.nodeRegistry.mode=controller >/dev/null
 go test ./internal/deploymentcheck -run Helm
-python3 -m unittest discover -s validation -p 'test_helm_chart.py' -v
+python3 validation/test_helm_chart.py
 ```
