@@ -70,6 +70,45 @@ func TestJailCredentialBrokerBoundsAndLegacyDigest(t *testing.T) {
 	}
 }
 
+func TestDecodeJailConfigRuntimeSettings(t *testing.T) {
+	base := policyConfig()
+	base.Egress = egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Deny}
+	decode := func(c JailConfig) error {
+		t.Helper()
+		raw, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = DecodeJailConfig(raw)
+		return err
+	}
+	for _, backend := range []string{"", " ", "cli", " NETLink ", "\tCLI\n"} {
+		c := base
+		c.NetBackend, c.NFTBackend, c.JailerPath = backend, backend, "/usr/local/bin/jailer"
+		if err := decode(c); err != nil {
+			t.Errorf("valid backend %q: %v", backend, err)
+		}
+	}
+	for _, backend := range []string{"auto", "ip", " nft ", "cli\x00", "Net Link"} {
+		c := base
+		c.NetBackend = backend
+		if decode(c) == nil {
+			t.Errorf("accepted netBackend %q", backend)
+		}
+		c.NetBackend, c.NFTBackend = "", backend
+		if decode(c) == nil {
+			t.Errorf("accepted nftBackend %q", backend)
+		}
+	}
+	for _, path := range []string{"jailer", "./jailer", "/", "/bin/../jailer", "/opt//jailer", "/bin/jailer/", "/bin/\x00jailer"} {
+		c := base
+		c.JailerPath = path
+		if decode(c) == nil {
+			t.Errorf("accepted unsafe jailerPath %q", path)
+		}
+	}
+}
+
 func TestJailControlInventory(t *testing.T) {
 	c := policyConfig()
 	c.ControlAddresses = nil
