@@ -4,14 +4,17 @@
 {{- $n := .Values.nodeAgent -}}
 {{- $h := $n.vmmHelper -}}
 {{- if not (or $h.controlAddresses $h.controlCIDRs) }}{{- fail "vmmHelper requires controlAddresses or controlCIDRs" -}}{{- end -}}
-{{- $policy := pick $h "uidBase" "slots" "maxCaptureMiB" "maxDomainSetElements" "controlAddresses" "controlCIDRs" -}}
+{{- $policy := pick $h "uidBase" "slots" "maxCaptureMiB" "maxDomainSetElements" "controlAddresses" "controlCIDRs" "nftBackend" "jailerMemoryMerge" -}}
+{{/* Omission preserves the helper's defaults; false and zero are explicit opt-outs. */}}
+{{- if kindIs "bool" $h.allowCredentialBroker }}{{- $_ := set $policy "allowCredentialBroker" $h.allowCredentialBroker -}}{{- end -}}
+{{- if ne (toString $h.warmPool) "" }}{{- $_ := set $policy "warmPool" (atoi (toString $h.warmPool)) -}}{{- end -}}
 {{- $_ := set $policy "nodeUID" (default $n.podSecurityContext.runAsUser $n.securityContext.runAsUser) -}}
 {{- $_ := set $policy "home" $n.worker.home -}}
 {{- $_ := set $policy "firecracker" $n.worker.firecracker -}}
 {{- $_ := set $policy "kernel" $n.worker.kernel -}}
 {{- $_ := set $policy "stateDir" $n.hostPaths.vmmStateDir -}}
 {{- $_ := set $policy "cgroupRoot" $n.nodeResources.runtimeCPU.root -}}
-{{- range $key := list "egress" "networkIPv6" "egressAudit" -}}
+{{- range $key := list "egress" "networkIPv6" "egressAudit" "credentialBrokerPorts" "netBackend" "jailerPath" -}}
   {{- with index $h $key }}{{- $_ := set $policy $key . -}}{{- end -}}
 {{- end -}}
 {{- toPrettyJson $policy -}}

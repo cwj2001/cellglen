@@ -45,14 +45,13 @@ spec:
       priorityClassName: {{ .Values.nodeAgent.priorityClassName | quote }}
       {{- end }}
       terminationGracePeriodSeconds: {{ .Values.nodeAgent.terminationGracePeriodSeconds }}
-      {{- if $sidecar }}
-      # SECURITY WARNING: Privileged vmm-helper sidecar mode requires hostPID
-      # and hostNetwork so vmm-helper can manage host netns, TAPs, nf_tables,
-      # and Firecracker jails. Prefer host-systemd mode whenever possible.
+      # Even with host-systemd the agent must read host Firecracker /proc/<pid>/stat,
+      # prove cgroup leader membership, dial host veth peers and bind egressBroker
+      # and egressdns where guest DNAT can reach them. Only the helper sidecar
+      # needs a privileged container; sharing namespaces does not grant capabilities.
       hostPID: true
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
-      {{- end }}
       securityContext:
         {{- toYaml .Values.nodeAgent.podSecurityContext | nindent 8 }}
       initContainers:
@@ -111,7 +110,7 @@ spec:
           env:
             - name: CELLGLEN_VMM_HELPER_NFT_BACKEND
               value: {{ $n.vmmHelper.nftBackend | quote }}
-            {{- if $n.vmmHelper.warmPool }}
+            {{- if ne (toString $n.vmmHelper.warmPool) "" }}
             - name: CELLGLEN_VMM_HELPER_WARM_POOL
               value: {{ $n.vmmHelper.warmPool | quote }}
             {{- end }}

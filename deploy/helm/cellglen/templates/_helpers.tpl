@@ -234,9 +234,8 @@ spec:
 
 {{/* Host-network and external agents cannot rely on pod selectors. */}}
 {{- define "cellglen.nodeCIDRPeers" -}}
-{{- $n := .Values.nodeAgent -}}
-{{- if and (not .Values.networkPolicy.nodeCIDRs) (or (eq $n.vmmHelper.mode "sidecar") (not $n.enabled)) -}}
-  {{- fail "networkPolicy.nodeCIDRs is required for sidecar or external nodes when networkPolicy.enabled is true" -}}
+{{- if not .Values.networkPolicy.nodeCIDRs -}}
+  {{- fail "networkPolicy.nodeCIDRs is required for host-network or external nodes when networkPolicy.enabled is true" -}}
 {{- end -}}
 {{- range .Values.networkPolicy.nodeCIDRs }}
 - ipBlock:
@@ -262,8 +261,13 @@ spec:
 {{- end -}}
 {{- end -}}
 
+{{/* Execution roles use the same helper socket as their host mount and environment.
+     A remote controller has only workerProfile, not a local execution socket. */}}
 {{- define "cellglen.worker" -}}
-{{- $w := pick . "firecracker" "kernel" "helper" "home" "cpuCount" "memoryMB" "diskSizeMB" "operationTimeoutSeconds" "baseStoreDir" "memBackend" -}}
+{{- with (default .workerProfile .worker) -}}
+{{- $w := pick . "firecracker" "kernel" "helper" "home" "cpuCount" "memoryMB" "diskSizeMB" "operationTimeoutSeconds" "baseStoreDir" "memBackend" "sharedMemfd" -}}
+{{- if kindIs "bool" .uffdHotset }}{{- $_ := set $w "uffdHotset" .uffdHotset -}}{{- end -}}
+{{- with $.vmmHelper }}{{- $_ := set $w "helperSocket" .socketPath -}}{{- end -}}
 {{- if .templates -}}
   {{- $_ := set $w "templates" .templates -}}
 {{- else -}}
@@ -272,6 +276,7 @@ spec:
 {{- with .balloon }}{{- $_ := set $w "balloon" . -}}{{- end -}}
 {{- if and .sharedFS .sharedFS.enabled }}{{- $_ := set $w "sharedFS" .sharedFS -}}{{- end -}}
 {{- toJson $w -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "cellglen.nodeResources" -}}
@@ -444,12 +449,12 @@ lifecycle:
   {{- if not (or $c.nodes $cfg.nodeRegistry.enabled) }}{{- fail "PostgreSQL controllers need static nodes or nodeRegistry.enabled" -}}{{- end -}}
   {{- include "cellglen.postgres" (dict "root" . "role" $c "out" $out) -}}
   {{- $_ := set $out "nodes" $c.nodes -}}
-  {{- $_ := set $out "worker" (include "cellglen.worker" $c.workerProfile | fromJson) -}}
+  {{- $_ := set $out "worker" (include "cellglen.worker" $c | fromJson) -}}
 {{- else -}}
   {{- if or (ne (int $c.replicas) 1) $c.nodes $cfg.nodeRegistry.enabled $n.enabled .Values.gateway.enabled (ne $n.vmmHelper.mode "host-systemd") -}}
     {{- fail "embedded SQLite requires replicas: 1, controller.nodes: [], no registry, gateway or nodeAgent, and host-systemd" -}}
   {{- end -}}
-  {{- $_ := set $out "worker" (include "cellglen.worker" $n.worker | fromJson) -}}
+  {{- $_ := set $out "worker" (include "cellglen.worker" $n | fromJson) -}}
   {{- $_ := set $out "nodeResources" (include "cellglen.nodeResources" $n | fromJson) -}}
   {{- $_ := set $out "httpPorts" $n.config.httpPorts -}}
   {{- $_ := set $out "maxConcurrentGuestRequests" $n.config.maxConcurrentGuestRequests -}}
@@ -559,7 +564,7 @@ lifecycle:
 {{- include "cellglen.telemetryConfig" (dict "role" $n "out" $out) -}}
 {{- $_ := set $out "clusterId" .Values.cluster.id -}}
 {{- $_ := set $out "templateId" .Values.cluster.defaultTemplateId -}}
-{{- $_ := set $out "worker" (include "cellglen.worker" $n.worker | fromJson) -}}
+{{- $_ := set $out "worker" (include "cellglen.worker" $n | fromJson) -}}
 {{- $_ := set $out "nodeResources" (include "cellglen.nodeResources" $n | fromJson) -}}
 {{- $tls := include "cellglen.roleTLS" "tls" | fromJson -}}
 {{- if $n.tls.hostTlsDir -}}

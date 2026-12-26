@@ -41,6 +41,14 @@ def deep_merge(base: dict, override: dict) -> dict:
     return merged
 
 
+def helm_profile(name: str) -> dict:
+    profile = yaml.safe_load((PROFILES / name).read_text(encoding="utf-8"))
+    # Supply the site's KVM address inventory alongside the runtime profile.
+    if profile.get("networkPolicy", {}).get("enabled"):
+        profile["networkPolicy"].setdefault("nodeCIDRs", ["192.0.2.7/32"])
+    return profile
+
+
 def parse_go_struct_json_fields(go_file: Path, struct_name: str) -> set[str]:
     """Extract JSON field names from a Go struct definition."""
     text = go_file.read_text(encoding="utf-8")
@@ -121,13 +129,35 @@ class HelmChartValidationTests(unittest.TestCase):
 
     def test_values_schema_is_valid_and_rejects_bad_inputs(self) -> None:
         jsonschema.Draft7Validator.check_schema(self.values_schema)
-        jsonschema.validate(instance=self.default_values, schema=self.values_schema)
+        validator = jsonschema.Draft7Validator(self.values_schema)
+        validator.validate(self.default_values)
+        for path in sorted(PROFILES.glob("*.yaml")):
+            with self.subTest(profile=path.name):
+                validator.validate(deep_merge(self.default_values, helm_profile(path.name)))
 
         invalid_cases = [
             ("zero managementBodyTimeoutSeconds", {"controller": {"config": {"managementBodyTimeoutSeconds": 0}}}),
             ("invalid vmmHelper mode", {"nodeAgent": {"vmmHelper": {"mode": "sudo"}}}),
             ("node address without prefix", {"networkPolicy": {"nodeCIDRs": ["192.0.2.1"]}}),
             ("invalid node prefix", {"networkPolicy": {"nodeCIDRs": ["192.0.2.1/33"]}}),
+            ("empty host peer", {"networkPolicy": {"enabled": True, "nodeCIDRs": [""]}}),
+            ("invalid node address", {"networkPolicy": {"nodeCIDRs": ["256.0.2.1/32"]}}),
+            ("invalid IPv6 prefix", {"networkPolicy": {"nodeCIDRs": ["2001:db8::/129"]}}),
+            ("privileged agent", {"nodeAgent": {"securityContext": {"privileged": True}}}),
+            ("root agent", {"nodeAgent": {"podSecurityContext": {"runAsUser": 0}}}),
+            ("noncanonical socket", {"nodeAgent": {"vmmHelper": {"socketPath": "/run/../helper.sock"}}}),
+            ("invalid compressed IPv6", {"networkPolicy": {"nodeCIDRs": ["2001:::db8/64"]}}),
+            ("multiple IPv6 prefixes", {"networkPolicy": {"nodeCIDRs": ["2001:db8::/64/64"]}}),
+            ("invalid netBackend", {"nodeAgent": {"vmmHelper": {"netBackend": "auto"}}}),
+            ("string broker switch", {"nodeAgent": {"vmmHelper": {"allowCredentialBroker": "false"}}}),
+            ("string KSM switch", {"nodeAgent": {"vmmHelper": {"jailerMemoryMerge": "true"}}}),
+            ("negative warm pool", {"nodeAgent": {"vmmHelper": {"warmPool": -1}}}),
+            ("invalid warm pool", {"nodeAgent": {"vmmHelper": {"warmPool": "many"}}}),
+            ("misspelled helper key", {"nodeAgent": {"vmmHelper": {"jailPath": "/opt/jailer"}}}),
+            ("KSM on worker", {"nodeAgent": {"worker": {"jailerMemoryMerge": True}}}),
+            ("invalid sharedMemfd", {"nodeAgent": {"worker": {"sharedMemfd": True}}}),
+            ("invalid controller sharedMemfd", {"controller": {"workerProfile": {"sharedMemfd": "always"}}}),
+            ("string uffdHotset", {"nodeAgent": {"worker": {"uffdHotset": "off"}}}),
             ("invalid nftBackend", {"nodeAgent": {"vmmHelper": {"nftBackend": "iptables"}}}),
             ("string node phaseTrace", {"nodeAgent": {"config": {"phaseTrace": "false"}}}),
             ("non-object helper egress", {"nodeAgent": {"vmmHelper": {"egress": []}}}),
@@ -162,6 +192,9 @@ class HelmChartValidationTests(unittest.TestCase):
                 "sidecar": {"resources": {"requests": {"cpu": True}}},
             }}}),
             ("non-list controller peers", {"networkPolicy": {"controllerIngressFrom": {"podSelector": {}}}}),
+            ("empty metrics peer", {"networkPolicy": {"metricsIngressFrom": [{}]}}),
+            ("invalid metrics CIDR", {"networkPolicy": {"metricsIngressFrom": [{"ipBlock": {"cidr": "bad"}}]}}),
+            ("misspelled policy key", {"networkPolicy": {"metricIngressFrom": []}}),
             ("numeric controller selector label", {"networkPolicy": {
                 "controllerIngressFrom": [{"podSelector": {"matchLabels": {"app": 123}}}],
             }}),
@@ -195,6 +228,19 @@ class HelmChartValidationTests(unittest.TestCase):
             ("invalid advertised TCP port", {"controller": {"config": {"tcpPublicPort": 65536}}}),
             ("inline OTLP authorization", {"controller": {"config": {"otlp": {"headers": {"Authorization": "inline"}}}}}),
         ]
+        for path in ("jailer", "/", "/opt/../jailer", "/opt//jailer", "/opt/jailer/"):
+            invalid_cases.append((f"jailerPath={path}", {"nodeAgent": {"vmmHelper": {"jailerPath": path}}}))
+        for port in (0, 53, 65536, "443", True):
+            invalid_cases.append((f"broker port={port}", {"nodeAgent": {"vmmHelper": {"credentialBrokerPorts": [port]}}}))
+        destination = [{"ipBlock": {"cidr": "198.51.100.12/32"}}]
+        for rule in (
+            {"ports": [{"port": 9000}]}, {"to": destination}, {"to": [], "ports": [{"port": 9000}]},
+            {"to": destination, "ports": []}, {"to": destination, "ports": [{"protocol": "TCP"}]},
+            {"to": destination, "ports": [{"port": 9000, "protocol": "http"}]},
+            {"to": [{"ipBlock": {"cidr": "not-a-cidr"}}], "ports": [{"port": 9000}]},
+            *({"to": destination, "ports": [{"port": p}]} for p in (0, 65536, 1.5, "9000", True)),
+        ):
+            invalid_cases.append((f"egress rule={rule}", {"networkPolicy": {"extraEgressRules": [rule]}}))
         for role in ("controller", "gateway"):
             for key in ("preStopSleepSeconds", "shutdownDrainDelaySeconds"):
                 for bad in (-1, 31, 1.5, "5s"):
@@ -203,7 +249,7 @@ class HelmChartValidationTests(unittest.TestCase):
             with self.subTest(case=label):
                 candidate = deep_merge(self.default_values, bad_override)
                 with self.assertRaises(jsonschema.ValidationError):
-                    jsonschema.validate(instance=candidate, schema=self.values_schema)
+                    validator.validate(candidate)
 
     def test_zero_hardcoded_secrets_or_private_hosts(self) -> None:
         forbidden_patterns = [
@@ -244,7 +290,11 @@ class HelmChartValidationTests(unittest.TestCase):
         # Controller probes, replicas, security context, CLI args, vault key env.
         ctrl_dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-controller")
         self.assertEqual(ctrl_dep["spec"]["replicas"], 2)
-        ctrl_c = ctrl_dep["spec"]["template"]["spec"]["containers"][0]
+        ctrl_pod = ctrl_dep["spec"]["template"]["spec"]
+        self.assertIs(ctrl_pod["hostPID"], False)
+        self.assertIs(ctrl_pod["hostNetwork"], False)
+        self.assertNotEqual(ctrl_pod.get("dnsPolicy"), "ClusterFirstWithHostNet")
+        ctrl_c = ctrl_pod["containers"][0]
         self.assertEqual(ctrl_c["args"], ["serve", "controller", "-config",
                                          "/run/cellglen-runtime/config/controller.json", "-shutdown-drain-delay=3s"])
         self.assertEqual(ctrl_c["lifecycle"]["preStop"]["exec"]["command"], ["cellglen", "drain-wait", "--duration=5s"])
@@ -264,8 +314,15 @@ class HelmChartValidationTests(unittest.TestCase):
         na_pod = na_ds["spec"]["template"]["spec"]
         self.assertEqual(na_pod["nodeSelector"], {"cellglen.io/kvm": "true"})
         self.assertEqual(na_pod["terminationGracePeriodSeconds"], 120)
-        self.assertNotIn("hostPID", na_pod)
-        self.assertNotIn("hostNetwork", na_pod)
+        self.assertIs(na_pod["hostPID"], True)
+        self.assertIs(na_pod["hostNetwork"], True)
+        self.assertEqual(na_pod["dnsPolicy"], "ClusterFirstWithHostNet")
+        for container in na_pod["initContainers"] + na_pod["containers"]:
+            security = {**na_pod["securityContext"], **container["securityContext"]}
+            self.assertIs(security["runAsNonRoot"], True)
+            self.assertEqual(security["runAsUser"], 10001)
+            self.assertIs(security["privileged"], False)
+            self.assertEqual(security["capabilities"]["drop"], ["ALL"])
         self.assertNotIn("vmm-helper", {c["name"] for c in na_pod["containers"]})
         self.assertNotIn("vmm-helper", {c["name"] for c in na_pod["initContainers"]})
         na_c = na_pod["containers"][0]
@@ -275,6 +332,8 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertEqual(na_c["readinessProbe"]["tcpSocket"]["port"], "https")
         na_env = {e["name"]: e["value"] for e in na_c["env"]}
         self.assertEqual(na_env["CELLGLEN_VMM_HELPER_SOCKET"], "/run/cellglen/vmm-helper.sock")
+        self.assertEqual(node["worker"]["helperSocket"], na_env["CELLGLEN_VMM_HELPER_SOCKET"])
+        self.assertNotIn("uffdHotset", node["worker"])
         self.assertEqual(na_env["CELLGLEN_VMM_HELPER_NFT_BACKEND"], "netlink")
         self.assertNotIn("CELLGLEN_FC_MEM_BACKEND", na_env)
         vols = {v["name"]: v for v in na_pod["volumes"]}
@@ -346,8 +405,49 @@ class HelmChartValidationTests(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn(message, proc.stderr)
 
+    def test_node_headless_service_and_probes_follow_host_listener(self) -> None:
+        docs = self.render_chart({"nodeAgent": {"port": 19443}})
+        ds = next(d for d in docs if d["kind"] == "DaemonSet")
+        service = next(d["spec"] for d in docs if d["kind"] == "Service" and d["metadata"]["name"].endswith("-node-agent"))
+        self.assertEqual(service["clusterIP"], "None")
+        self.assertEqual(service["selector"], ds["spec"]["selector"]["matchLabels"])
+        agent = next(c for c in ds["spec"]["template"]["spec"]["containers"] if c["name"] == "node-agent")
+        port = next(p for p in agent["ports"] if p["name"] == "https")
+        self.assertEqual(port["containerPort"], 19443)
+        self.assertEqual(port.get("hostPort", port["containerPort"]), 19443)
+        self.assertEqual(service["ports"][0]["port"], 19443)
+        self.assertEqual(service["ports"][0].get("targetPort", 19443), 19443)
+        for probe in ("livenessProbe", "readinessProbe"):
+            self.assertEqual(agent[probe]["tcpSocket"], {"port": port["name"]})
+        self.assertEqual(self.extract_configmap_json(docs, "-node-agent-config", "node.json")["listen"], "0.0.0.0:19443")
+        mismatch = self.helm_template({"nodeAgent": {"service": {"port": 19443}}})
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn("nodeAgent.service.port", mismatch.stderr)
+
+    def test_controller_host_namespaces_only_for_kvm(self) -> None:
+        local = {"controller": {"postgres": {"enabled": False}, "replicas": 1, "nodes": []},
+                 "nodeAgent": {"enabled": False, "worker": {"sharedMemfd": "on", "uffdHotset": False}}}
+        for mode in ("embedded", "firecracker", "fake"):
+            with self.subTest(mode=mode):
+                values = local if mode == "embedded" else {"controller": {
+                    "persistence": {"enabled": True},
+                    "templateBuild": {"enabled": True, "backend": mode, "store": {"localDir": "/srv/bundles"}},
+                }}
+                docs = self.render_chart(values)
+                app = next(d for d in docs if d["kind"] in ("Deployment", "StatefulSet"))
+                pod = app["spec"]["template"]["spec"]
+                self.assertIs(pod["hostPID"], mode != "fake")
+                self.assertIs(pod["hostNetwork"], mode != "fake")
+                self.assertEqual(pod.get("dnsPolicy", "ClusterFirst"),
+                                 "ClusterFirst" if mode == "fake" else "ClusterFirstWithHostNet")
+                if mode == "embedded":
+                    worker = self.extract_configmap_json(docs, "-controller-config", "controller.json")["worker"]
+                    self.assertEqual(worker["sharedMemfd"], "on")
+                    self.assertIs(worker["uffdHotset"], False)
+                    self.assertEqual(worker["helperSocket"], "/run/cellglen/vmm-helper.sock")
+
     def test_projected_runtime_and_private_owner_volumes(self) -> None:
-        profile = yaml.safe_load((PROFILES / "ha-pg-registry.yaml").read_text())
+        profile = helm_profile("ha-pg-registry.yaml")
         docs = self.render_chart(profile)
         apps = {d["metadata"]["labels"]["app.kubernetes.io/component"]: d for d in docs
                 if d["kind"] in ("StatefulSet", "DaemonSet", "Deployment")}
@@ -409,7 +509,7 @@ class HelmChartValidationTests(unittest.TestCase):
                     self.assertIn({"containerPort": 9444, "name": port["targetPort"], "protocol": "TCP"}, containers[role]["ports"])
 
     def test_storage_and_memory_profiles(self) -> None:
-        docs = self.render_chart(yaml.safe_load((PROFILES / "host-systemd.yaml").read_text()))
+        docs = self.render_chart(helm_profile("host-systemd.yaml"))
         node = next(d for d in docs if d["kind"] == "DaemonSet")["spec"]["template"]["spec"]
         agent = next(c for c in node["containers"] if c["name"] == "node-agent")
         self.assertNotIn("memory", agent["resources"]["limits"])
@@ -449,7 +549,7 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertEqual(cfg["worker"]["sharedFS"]["exports"], [export])
 
     def test_psi_only_mounts_host_cgroups_read_only(self) -> None:
-        docs = self.render_chart(yaml.safe_load((PROFILES / "volumes-sharedfs.yaml").read_text()))
+        docs = self.render_chart(helm_profile("volumes-sharedfs.yaml"))
         pod = next(d for d in docs if d["kind"] == "DaemonSet")["spec"]["template"]["spec"]
         agent = next(c for c in pod["containers"] if c["name"] == "node-agent")
         volume = next(v for v in pod["volumes"] if v["name"] == "cgroup-root")
@@ -491,7 +591,7 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertIn("outboxDir", invalid.stderr)
 
     def test_node_volume_catalog_override_and_host_socket_override(self) -> None:
-        profile = yaml.safe_load((PROFILES / "volumes-sharedfs.yaml").read_text())
+        profile = helm_profile("volumes-sharedfs.yaml")
         docs = self.render_chart(deep_merge(profile, {"nodeAgent": {
             "config": {"volumes": {"catalogMode": "local-sqlite"}},
             "vmmHelper": {"hostSocketType": "Socket"},
@@ -532,7 +632,13 @@ class HelmChartValidationTests(unittest.TestCase):
                 self.assertIn(f"must be less than {role}.terminationGracePeriodSeconds", proc.stderr)
 
     def test_monitor_secret_selectors_and_failover_endpoints(self) -> None:
-        docs = self.render_chart(yaml.safe_load((PROFILES / "servicemonitor.yaml").read_text()))
+        profile = helm_profile("servicemonitor.yaml")
+        docs = self.render_chart(profile)
+        ingress = next(d["spec"]["ingress"] for d in docs
+                       if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cellglen-controller")
+        self.assertNotIn("prometheus-operator", json.dumps(ingress))
+        self.assertTrue(any(peer in rule["from"] and {"port": 8443, "protocol": "TCP"} in rule["ports"]
+                            for rule in ingress for peer in profile["networkPolicy"]["controllerIngressFrom"]))
         controller = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-controller")
         self.assertEqual(controller["spec"]["strategy"]["type"], "RollingUpdate")
         endpoints = {e["path"]: e for d in docs if d["kind"] == "ServiceMonitor" for e in d["spec"]["endpoints"]}
@@ -611,7 +717,7 @@ class HelmChartValidationTests(unittest.TestCase):
                 "extraConfig": {"nodeResources": {"memoryPoolBytes": 1073741824}},
             },
             "monitoring": {"serviceMonitor": {"enabled": True}},
-            "networkPolicy": {"enabled": True, "postgresCIDRs": ["192.0.2.1/32"]},
+            "networkPolicy": {"enabled": True, "nodeCIDRs": ["192.0.2.7/32"], "postgresCIDRs": ["192.0.2.1/32"]},
         }
         forbidden = self.helm_template(deep_merge(overrides, {"gateway": {"extraConfig": {"postgresDsnFile": "/mounted/secret"}}}))
         self.assertNotEqual(forbidden.returncode, 0)
@@ -683,6 +789,17 @@ class HelmChartValidationTests(unittest.TestCase):
             ), f"controller directory blocked by {source} {direction}")
         for role in ("gateway", "node-agent"):
             self.assertFalse(any(p["port"] == 5432 for rule in policies[f"cellglen-{role}"]["egress"] for p in rule["ports"]))
+
+        # A directory served by a Firecracker builder has host-IP endpoints.
+        builder = self.render_chart(deep_merge(overrides, {"controller": {
+            "persistence": {"enabled": True},
+            "templateBuild": {"enabled": True, "store": {"localDir": "/srv/bundles"}},
+        }}))
+        for rendered, expected in ((docs, False), (builder, True)):
+            gateway = next(d["spec"] for d in rendered
+                           if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cellglen-gateway")
+            directory = next(rule for rule in gateway["egress"] if rule["ports"] == [{"protocol": "TCP", "port": 8443}])
+            self.assertEqual({"ipBlock": {"cidr": "192.0.2.7/32"}} in directory["to"], expected)
 
         if shutil.which("go"):
             with tempfile.TemporaryDirectory(prefix="cellglen-cfgcheck-directory-") as d:
@@ -836,10 +953,15 @@ class HelmChartValidationTests(unittest.TestCase):
         audit = {"group": 43, "deniedEventsPerSecond": 50}
         docs = self.render_chart({
             "nodeAgent": {
-                "worker": {"memBackend": "uffd"},
+                "worker": {"memBackend": "uffd", "sharedMemfd": "auto", "uffdHotset": False},
                 "vmmHelper": {
                     "mode": "sidecar",
+                    "allowCredentialBroker": False,
+                    "credentialBrokerPorts": [443, 19443],
+                    "netBackend": "cli",
                     "nftBackend": "netlink",
+                    "jailerPath": "/opt/cellglen/vmm-jailer",
+                    "jailerMemoryMerge": True,
                     "warmPool": "16",
                     "egress": ceiling,
                     "maxDomainSetElements": 1024,
@@ -876,6 +998,8 @@ class HelmChartValidationTests(unittest.TestCase):
             "limits": {"cpu": 2, "memory": "768Mi"},
         })
         self.assertTrue(helper_c["securityContext"]["privileged"])
+        self.assertEqual([c["name"] for c in init + na_pod["containers"] if c["securityContext"].get("privileged")],
+                         ["vmm-helper"])
         self.assertTrue(helper_c["securityContext"]["readOnlyRootFilesystem"])
         helper_mount = next(m for m in helper_c["volumeMounts"] if m["mountPath"] == "/etc/cellglen")
         self.assertFalse(helper_mount.get("readOnly", False))
@@ -890,6 +1014,15 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertTrue(policy["immutable"])
         self.assertEqual(volumes[agent_mount["name"]]["configMap"]["name"], policy["metadata"]["name"])
         helper_config = json.loads(policy["data"]["vmm-helper.json"])
+        jail_fields = parse_go_struct_json_fields(ROOT / "internal/vmm/firecracker/jail_config.go", "JailConfig")
+        self.assertFalse(helper_config.keys() - jail_fields)
+        self.assertIs(helper_config["allowCredentialBroker"], False)
+        self.assertEqual(helper_config["credentialBrokerPorts"], [443, 19443])
+        self.assertEqual(helper_config["netBackend"], "cli")
+        self.assertEqual(helper_config["nftBackend"], "netlink")
+        self.assertEqual(helper_config["warmPool"], 16)
+        self.assertEqual(helper_config["jailerPath"], "/opt/cellglen/vmm-jailer")
+        self.assertIs(helper_config["jailerMemoryMerge"], True)
         self.assertEqual(helper_config["egress"], ceiling)
         self.assertEqual(helper_config["maxDomainSetElements"], 1024)
         self.assertEqual(helper_config["networkIPv6"], ipv6)
@@ -900,7 +1033,25 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertEqual(helper_env["CELLGLEN_VMM_HELPER_WARM_POOL"], "16")
         na_env = {e["name"]: e["value"] for e in containers["node-agent"]["env"]}
         self.assertNotIn("CELLGLEN_FC_MEM_BACKEND", na_env)
-        self.assertEqual(self.extract_configmap_json(docs, "-node-agent-config", "node.json")["worker"]["memBackend"], "uffd")
+        worker = self.extract_configmap_json(docs, "-node-agent-config", "node.json")["worker"]
+        self.assertEqual(worker["memBackend"], "uffd")
+        self.assertEqual(worker["sharedMemfd"], "auto")
+        self.assertIs(worker["uffdHotset"], False)
+        self.assertNotIn("jailerMemoryMerge", worker)
+
+    def test_sidecar_omitted_defaults_and_explicit_zero(self) -> None:
+        profile = helm_profile("sidecar.yaml")
+        docs = self.render_chart(profile)
+        policy = json.loads(next(d["data"]["vmm-helper.json"] for d in docs if "vmm-helper.json" in d.get("data", {})))
+        self.assertNotIn("allowCredentialBroker", policy)
+        self.assertNotIn("warmPool", policy)
+        docs = self.render_chart(deep_merge(profile, {"nodeAgent": {"vmmHelper": {
+            "allowCredentialBroker": True, "warmPool": 0,
+        }}}))
+        updated = json.loads(next(d["data"]["vmm-helper.json"] for d in docs if "vmm-helper.json" in d.get("data", {})))
+        self.assertIs(updated["allowCredentialBroker"], True)
+        self.assertEqual(updated["warmPool"], 0)
+        self.assertEqual(updated["nodeUID"], 12001)
 
     def test_profile_monitoring_and_networkpolicy(self) -> None:
         docs = self.render_chart({
@@ -914,6 +1065,7 @@ class HelmChartValidationTests(unittest.TestCase):
             },
             "networkPolicy": {
                 "enabled": True,
+                "nodeCIDRs": ["192.0.2.7/32"],
                 "postgresCIDRs": ["192.0.2.10/32"],
             },
         })
@@ -934,6 +1086,43 @@ class HelmChartValidationTests(unittest.TestCase):
         nps = {d["metadata"]["name"]: d for d in docs if d["kind"] == "NetworkPolicy"}
         self.assertEqual(set(nps.keys()), {"cellglen-controller", "cellglen-gateway", "cellglen-node-agent"})
         self.assertNotIn("from", nps["cellglen-gateway"]["spec"]["ingress"][0])
+        prometheus = {"namespaceSelector": {}, "podSelector": {"matchLabels": {
+            "app.kubernetes.io/name": "prometheus", "app.kubernetes.io/managed-by": "prometheus-operator",
+        }}}
+        self.assertIn({"from": [prometheus], "ports": [{"protocol": "TCP", "port": 8443}]},
+                      nps["cellglen-controller"]["spec"]["ingress"])
+
+    def test_network_policy_metrics_and_external_egress(self) -> None:
+        metrics = [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}},
+                    "podSelector": {"matchLabels": {"app": "collector"}}}]
+        rules = [
+            {"to": [{"ipBlock": {"cidr": "198.51.100.12/32"}}], "ports": [{"protocol": "TCP", "port": 9000}]},
+            {"to": [{"podSelector": {"matchLabels": {"app": "otel"}}}],
+             "ports": [{"protocol": "TCP", "port": p} for p in (4317, 4318)]},
+        ]
+        for monitor in (False, True):
+            with self.subTest(monitor=monitor):
+                docs = self.render_chart({
+                    "monitoring": {"serviceMonitor": {"enabled": monitor}},
+                    "controller": {"port": 18443, "config": {"tcpListenAddr": "0.0.0.0:9444", "tcpDomain": "tcp.example.test"}},
+                    "gateway": {"enabled": True},
+                    "networkPolicy": {
+                        "enabled": True, "nodeCIDRs": ["192.0.2.7/32"], "metricsIngressFrom": metrics,
+                        "gatewayIngressFrom": [{"podSelector": {"matchLabels": {"app": "edge"}}}],
+                        "allowExternalHTTPS": False, "extraEgressRules": rules,
+                    },
+                })
+                policies = {d["metadata"]["labels"]["app.kubernetes.io/component"]: d["spec"]
+                            for d in docs if d["kind"] == "NetworkPolicy"}
+                for role, port in (("controller", 18443), ("gateway", 8444)):
+                    scrape = [rule for rule in policies[role]["ingress"] if any(p in metrics for p in rule.get("from", []))]
+                    expected = [{"from": metrics, "ports": [{"protocol": "TCP", "port": port}]}]
+                    self.assertEqual(scrape, expected if monitor or role == "controller" else [])
+                self.assertNotIn("prometheus-operator", json.dumps(policies))
+                for role, policy in policies.items():
+                    external = [rule for rule in policy["egress"] if any(
+                        p["port"] in (443, 9000, 4317, 4318) for p in rule["ports"])]
+                    self.assertEqual(external, [] if role == "gateway" else rules)
 
     def test_network_policy_custom_ingress_peers(self) -> None:
         controller_peers = [
@@ -950,6 +1139,7 @@ class HelmChartValidationTests(unittest.TestCase):
             "gateway": {"enabled": True},
             "networkPolicy": {
                 "enabled": True,
+                "nodeCIDRs": ["192.0.2.7/32"],
                 "controllerIngressFrom": controller_peers,
                 "gatewayIngressFrom": gateway_peers,
             },
@@ -962,6 +1152,13 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertEqual(node_peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"], "node-agent")
         self.assertEqual(operator_peers, controller_peers)
         self.assertEqual(ingress["gateway"], {"ports": [{"protocol": "TCP", "port": 8444}], "from": gateway_peers})
+
+    def test_network_policy_requires_host_inventory(self) -> None:
+        for node in ({}, {"vmmHelper": {"mode": "sidecar"}}, {"enabled": False}):
+            with self.subTest(node=node):
+                proc = self.helm_template({"nodeAgent": node, "networkPolicy": {"enabled": True}})
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("networkPolicy.nodeCIDRs", proc.stderr)
 
     def test_network_policy_node_cidrs_are_limited_to_management_ports(self) -> None:
         cidrs = ["192.0.2.7/32", "2001:db8:1::/64"]
@@ -1070,6 +1267,7 @@ class HelmChartValidationTests(unittest.TestCase):
             },
             "controller": {
                 "apiKeySha256": sha256_valid,
+                "workerProfile": {"sharedMemfd": "off", "uffdHotset": False},
                 "replicas": 2,
                 "persistence": {"enabled": True},
                 "config": {
@@ -1109,6 +1307,7 @@ class HelmChartValidationTests(unittest.TestCase):
                 ],
             },
             "nodeAgent": {
+                "worker": {"sharedMemfd": "auto", "uffdHotset": True},
                 "config": {
                     "httpPorts": [8080],
                 },
@@ -1161,6 +1360,10 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertTrue(set(na_cfg.keys()).issubset(node_fields), f"unknown node keys: {set(na_cfg) - node_fields}")
         self.assertTrue(set(ctrl_cfg["worker"]).issubset(worker_fields))
         self.assertTrue(set(na_cfg["worker"]).issubset(worker_fields))
+        for worker, profile in ((ctrl_cfg["worker"], rich_overrides["controller"]["workerProfile"]),
+                                (na_cfg["worker"], rich_overrides["nodeAgent"]["worker"])):
+            self.assertEqual(worker["sharedMemfd"], profile["sharedMemfd"])
+            self.assertIs(worker["uffdHotset"], profile["uffdHotset"])
         self.assertTrue(set(na_cfg["nodeResources"]).issubset(res_fields))
         self.assertTrue(set(ctrl_cfg["checkpointStore"]).issubset(cs_fields))
         self.assertTrue(set(na_cfg["checkpointStore"]).issubset(cs_fields))

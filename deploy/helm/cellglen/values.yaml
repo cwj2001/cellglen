@@ -293,6 +293,7 @@ controller:
 
   # Baseline worker profile metadata validated by the controller (`worker.Config`).
   # In remote cluster mode, worker.templates must remain empty on the controller.
+  # Supports the same sharedMemfd and uffdHotset options as nodeAgent.worker.
   workerProfile:
     firecracker: "/opt/cellglen/firecracker"
     kernel: "/opt/cellglen/vmlinux"
@@ -595,18 +596,22 @@ nodeAgent:
       type: RuntimeDefault
 
   securityContext:
+    privileged: false
+    runAsNonRoot: true
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
     capabilities:
       drop:
         - ALL
 
+  # Bound on the KVM host in both helper modes.
   port: 9443
 
   # Headless Service for private mTLS node-agent discovery (never expose publicly).
   service:
     enabled: true
-    port: 9443
+    # Follows nodeAgent.port. An explicit value must match it.
+    port: null
     annotations: {}
 
   # node-agent enforces TLS 1.3 mutual authentication (RequireAndVerifyClientCert)
@@ -646,12 +651,13 @@ nodeAgent:
     # When set, overrides existingSecret so each DaemonSet pod uses its node's identity.
     hostTlsDir: ""
 
-  # vmm-helper daemon integration mode:
+  # Both helper modes require hostPID and hostNetwork for host Firecracker
+  # accounting, guest veth access and broker/DNS listeners.
   # - "host-systemd" (RECOMMENDED): Connects to the host's root-owned
   #   cellglen-vmm-helper.service over /run/cellglen/vmm-helper.sock via hostPath.
-  #   Keeps every Kubernetes pod unprivileged (runAsNonRoot: true).
-  # - "sidecar" (PRIVILEGED — USE WITH CAUTION): Runs vmm-helper as a native
-  #   sidecar with hostPID and hostNetwork. Only use without host systemd.
+  #   Keeps all containers non-root and unprivileged.
+  # - "sidecar" (PRIVILEGED — USE WITH CAUTION): Runs vmm-helper as a
+  #   privileged native sidecar. Only use without host systemd.
   vmmHelper:
     mode: "host-systemd"
     socketPath: "/run/cellglen/vmm-helper.sock"
@@ -672,6 +678,12 @@ nodeAgent:
     # maxDomainSetElements: 256  # Per domain timeout set, 1..1024.
     controlAddresses: ["127.0.0.1"]
     controlCIDRs: []
+    # Root helper authority, not part of the nested egress ceiling.
+    allowCredentialBroker: null  # omit for the helper default; false opts out
+    credentialBrokerPorts: []    # optional DNAT bounds; never include DNS port 53
+    netBackend: ""               # netlink or cli; empty uses the helper default
+    jailerPath: ""               # canonical absolute path to the trusted jailer
+    jailerMemoryMerge: false     # opt in to KSM on supported hosts only
     egress: null  # omitted means deny
     networkIPv6: null
     egressAudit: null
@@ -763,6 +775,8 @@ nodeAgent:
     templates: []
     baseStoreDir: ""
     memBackend: auto  # file, uffd or auto; no environment override
+    sharedMemfd: "off"  # "off", "auto" or "on" for UFFD restores
+    uffdHotset: null    # omit for the runtime default (enabled); false disables
     balloon: null  # {amount_mib: 0, deflate_on_oom: true, stats_polling_interval_s: 5}
     sharedFS:
       enabled: false
@@ -924,13 +938,21 @@ networkPolicy:
   enabled: false
   # Optional peer selectors allowed to reach the controller API (:8443) externally.
   controllerIngressFrom: []
+  # HTTPS only. With ServiceMonitor and neither controller nor metrics peers,
+  # allow Prometheus Operator server pods by label across namespaces.
+  metricsIngressFrom: []
   # Optional peer selectors allowed to reach the data gateway (:8444) externally.
   gatewayIngressFrom: []
-  # KVM host management CIDRs. Required for sidecar or external nodes when
-  # policies are enabled; pod selectors alone cannot identify host IPs.
+  # Required when policies are enabled, including host-systemd. Include the
+  # management addresses of KVM agents and Firecracker builder hosts.
   nodeCIDRs: []
   # Optional PostgreSQL CIDR ranges and port reachable from the controller and registry gateway.
   postgresPort: 5432
   postgresCIDRs: []
   # Allow outbound HTTPS (443) for S3 checkpoint/template stores and OCI registries.
   allowExternalHTTPS: true
+  # Additional controller and node-agent NetworkPolicy rules, independent of
+  # allowExternalHTTPS. Each must specify destinations and numeric ports.
+  extraEgressRules: []
+  # - to: [{ipBlock: {cidr: "198.51.100.12/32"}}]
+  #   ports: [{protocol: TCP, port: 9000}]

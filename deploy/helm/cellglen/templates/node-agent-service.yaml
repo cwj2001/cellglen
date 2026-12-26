@@ -1,4 +1,7 @@
 {{- if and .Values.nodeAgent.enabled .Values.nodeAgent.service.enabled }}
+{{- if and .Values.nodeAgent.service.port (ne (int .Values.nodeAgent.service.port) (int .Values.nodeAgent.port)) }}
+{{- fail "nodeAgent.service.port must match nodeAgent.port: a headless Service cannot translate ports" }}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -18,8 +21,7 @@ spec:
   clusterIP: None
   ports:
     - name: https
-      port: {{ .Values.nodeAgent.service.port }}
-      targetPort: https
+      port: {{ .Values.nodeAgent.port }}
       protocol: TCP
   selector:
     {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "node-agent") | nindent 4 }}

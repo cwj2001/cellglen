@@ -17,7 +17,8 @@ Official Helm v3 chart for deploying **CellGlen** on Kubernetes:
      kubectl label node <kvm-node> cellglen.io/kvm=true
      ```
    - Install pinned Firecracker, guest kernel, and `vmm-helper` binaries under `/opt/cellglen`, prepare the `/var/lib/cellglen-vmm` `nosuid,noexec` bind mount, configure root-owned `/etc/cellglen/vmm-helper.json` (with `nodeUID` matching `nodeAgent.podSecurityContext.runAsUser`, default `10001`), and install pristine templates under `/var/lib/cellglen/templates/`.
-   - **Recommended (`vmmHelper.mode: "host-systemd"`)**: Run `cellglen-vmm-helper.service` (`vmm-helper daemon --socket /run/cellglen/vmm-helper.sock`) via host systemd (`sudo cellglen host setup ... --install-systemd`). This keeps every Kubernetes pod unprivileged (`runAsNonRoot: true`, `capabilities.drop: ["ALL"]`).
+   - **Recommended (`vmmHelper.mode: "host-systemd"`)**: Run `cellglen-vmm-helper.service` (`vmm-helper daemon --socket /run/cellglen/vmm-helper.sock`) via host systemd (`sudo cellglen host setup ... --install-systemd`). The agent and its sync containers remain non-root (UID `10001` by default), unprivileged, with all capabilities dropped.
+   - Allow `hostPID`, `hostNetwork` and the required `hostPath` mounts on dedicated KVM hosts. These Pods do **not** meet Kubernetes Baseline or Restricted Pod Security Standards, even without a privileged container. Restrict who can deploy to these hosts.
 4. **Pre-created Kubernetes Secrets** (never embed raw keys or DSNs in `values.yaml`):
    ```sh
    kubectl create namespace cellglen
@@ -125,6 +126,23 @@ no registry and a host-systemd helper. This embeds the worker in the controller,
 uses `nodeAgent.worker`, `nodeAgent.resources` and `nodeAgent.nodeResources`,
 and enforces Recreate. Enable persistence and pin the controller to that host.
 
+**Host namespaces and ports.** Both agent modes, embedded controllers and
+Firecracker template builders use `hostPID: true`, `hostNetwork: true` and
+`dnsPolicy: ClusterFirstWithHostNet`. Remote-only controllers and gateways
+keep Pod namespaces. The worker reads the host Firecracker `/proc/<pid>/stat`,
+checks cgroup leader membership, dials guest veth peers and binds `egressBroker`
+and `egressdns` where guest traffic can reach them. Cluster DNS still resolves
+Service names.
+
+Reserve `nodeAgent.port` (TCP `9443` by default) on each execution host and
+the controller HTTPS and optional TCP listener ports on each builder or
+embedded host. Plan one builder replica per available host port. Kubernetes
+defaults `hostPort` to the declared `containerPort` with host networking.
+The agent's TCP probes use named port `https` on the Pod IP (now the node IP).
+The headless Service publishes those addresses without port translation;
+omit `nodeAgent.service.port` or match `nodeAgent.port`. Keep node origins
+and certificate SANs consistent with the addresses clients use.
+
 ### 2. Standalone Data Gateway + wildcard `*.sandboxDomain` Ingress
 
 ```sh
@@ -157,7 +175,7 @@ helm upgrade --install cellglen deploy/helm/cellglen \
   --set nodeAgent.vmmHelper.nftBackend=netlink
 ```
 
-> **Security Warning**: `nodeAgent.vmmHelper.mode=sidecar` runs a privileged `root` container with `hostPID: true` and `hostNetwork: true` inside the node-agent DaemonSet. Prefer `host-systemd` whenever the host OS supports systemd.
+> **Security Warning**: Only `nodeAgent.vmmHelper.mode=sidecar` runs a privileged root `vmm-helper` container in the Pod. The agent itself remains unprivileged in both modes. Prefer `host-systemd` whenever available.
 
 `host-systemd` mounts the installed root-owned policy file read-only. Make it
 readable by the worker (e.g. root and its group, `0640`); restart the pod after
@@ -176,6 +194,17 @@ to deny. Drain before changing policy or helper mode; never run two helpers on
 the same host. Pre-provision the authority directories, devices and delegated
 cgroup root even in sidecar mode.
 
+Set sidecar policy under `nodeAgent.vmmHelper`, not inside `egress` or
+`worker`. Omit `allowCredentialBroker` to retain the helper default; `false`
+opts out of broker authority beyond the legacy named routes. A nonempty
+`credentialBrokerPorts` bounds broker DNAT to those ports (never DNS port
+`53` or a conflicting storage port). `netBackend` and `nftBackend` select
+`netlink` or `cli` independently. An empty `warmPool` uses the daemon default;
+`0` disables prewarming. Set `jailerPath` only to a trusted canonical absolute
+file visible in the helper container. `jailerMemoryMerge: true` opts the jailer
+into KSM on supported hosts. For `host-systemd`, configure these policy fields
+in the **host** file instead.
+
 ### 4. Monitoring & NetworkPolicy
 
 ```sh
@@ -186,12 +215,52 @@ helm upgrade --install cellglen deploy/helm/cellglen \
   --set networkPolicy.enabled=true
 ```
 
-Set `networkPolicy.nodeCIDRs` to the KVM management IP ranges visible to your
-CNI, for example `["192.0.2.7/32", "2001:db8:1::/64"]`. These are required
-with NetworkPolicy in sidecar mode or when `nodeAgent.enabled: false`. Use them
-also for host-IP routes that pod selectors do not cover. They allow controller
-and gateway connections to agents (TCP 9443) and agent connections back to
-the controller (TCP 8443), not the optional TCP tunnel listener.
+**Before upgrading with NetworkPolicy enabled**, add `networkPolicy.nodeCIDRs`
+to `my-cluster-values.yaml`, including for `host-systemd`. Supply the KVM
+management addresses visible to your CNI, including external agents and
+Firecracker builder hosts. Use the narrowest possible ranges. The chart allows
+controller and gateway traffic to agents (TCP `9443`), agent traffic back to
+controller HTTPS (TCP `8443`) and controller-directory gateway traffic to
+builders, not the optional TCP tunnel port. Many CNIs treat host-network Pods
+as node traffic and do not enforce Pod policies on them. Protect the listeners
+with host firewall rules as well as TLS and application authentication.
+
+Example values (replace the addresses and labels with your inventory):
+
+```yaml
+networkPolicy:
+  enabled: true
+  nodeCIDRs: ["192.0.2.7/32", "2001:db8:1::/64"]
+  metricsIngressFrom:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: monitoring}
+      podSelector:
+        matchLabels: {app.kubernetes.io/name: prometheus}
+  extraEgressRules:
+    - to: [{ipBlock: {cidr: "198.51.100.12/32"}}]
+      ports: [{protocol: TCP, port: 9000}]
+    - to: [{ipBlock: {cidr: "203.0.113.20/32"}}]
+      ports: [{protocol: TCP, port: 4318}, {protocol: TCP, port: 4317}]
+```
+
+`metricsIngressFrom` grants controller HTTPS access even without a
+ServiceMonitor. It also admits ServiceMonitor scrapes on a restricted gateway.
+NetworkPolicy cannot distinguish metrics paths from other HTTPS routes.
+If both `metricsIngressFrom` and `controllerIngressFrom` are empty, enabling
+ServiceMonitor admits pods labeled `app.kubernetes.io/name: prometheus` **and**
+`app.kubernetes.io/managed-by: prometheus-operator` from any namespace. The
+ServiceMonitor namespace is not necessarily the scraper namespace. Pod labels
+are not credentials: pin both namespace and pod selectors in production.
+An explicit `controllerIngressFrom` replaces this automatic allowance; include
+the scraper there or set `metricsIngressFrom` separately.
+
+`extraEgressRules` adds Kubernetes `to` peers and numeric `ports` for
+controllers and agents only. Include both in every rule. Use `ipBlock` for
+external destinations or namespace/pod selectors for in-cluster services.
+These rules are independent of `allowExternalHTTPS`, which allows TCP `443`
+to any destination by default. Set it to `false` to allow only explicit
+external destinations. Configure the actual S3, OTLP or webhook destination
+ports seen by the CNI; the chart does not infer them from URLs.
 
 ## Architecture & Security Notes
 
@@ -226,6 +295,10 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
   check namespace defaults, ancestor limits and actual headroom. Drain before
   resizing a persisted pool. `nodeAgent.worker.memBackend` selects `auto`, `file`
   or `uffd`; use `file` where UFFD is not supported.
+  For UFFD restores, `sharedMemfd` accepts `"off"` (default), `"auto"` or
+  `"on"`; quote these strings in YAML. `uffdHotset: false` disables startup
+  hotsets (enabled by default). Both fields also work in `controller.workerProfile`.
+  The execution worker's `helperSocket` follows `nodeAgent.vmmHelper.socketPath`.
 - Use `controller.config.placementProfile: capacity-v1` for `placementP2C`.
   `nodeAgent.nodeResources.diskIO` requires delegated `runtimeCPU.enabled` and
   at least one positive `readBPS`, `writeBPS`, `readIOPS` or `writeIOPS`.
@@ -297,8 +370,8 @@ reload denies scrapes until a valid replacement is loaded. Put scrape Secrets
 in the ServiceMonitor namespace and the gateway Secret also in the workload
 namespace. Set `tlsConfig` and `gatewayTlsConfig`
 with the appropriate CA and certificate `serverName` (targets are Pod IPs).
-Allow Prometheus via `networkPolicy.controllerIngressFrom` and, when restricted,
-`gatewayIngressFrom`. Do not route scrapes through public guest Ingress.
+Use `networkPolicy.metricsIngressFrom` to restrict scrape sources as described
+above. Do not route scrapes through public guest Ingress.
 
 ### OTLP, sandbox metrics, and extra config
 
@@ -387,7 +460,9 @@ Bearer-authenticated controller or gateway ServiceMonitor.
 | `monitoring.serviceMonitor.enabled` | Create Prometheus Operator `ServiceMonitor` | `false` |
 | `monitoring.scrapeAnnotations.enabled` | Add `prometheus.io/*` annotations to controller Service | `false` |
 | `networkPolicy.enabled` | Create per-role `NetworkPolicy` manifests | `false` |
-| `networkPolicy.nodeCIDRs` | KVM management networks for host-network or external nodes | `[]` |
+| `networkPolicy.nodeCIDRs` | KVM management networks, required when policies are enabled | `[]` |
+| `networkPolicy.metricsIngressFrom` | Scraper peers for HTTPS, not the tunnel listener | `[]` |
+| `networkPolicy.extraEgressRules` | Additional destination and port rules for controllers and agents | `[]` |
 
 ## Local Validation
 

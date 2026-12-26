@@ -10,8 +10,25 @@
     {{- end }}
   {{- end }}
 {{- end -}}
+{{/* Store, telemetry and webhook traffic originates on controllers and agents only. */}}
+{{- define "cellglen.externalEgress" -}}
+{{- if .allowExternalHTTPS }}
+- ports:
+    - protocol: TCP
+      port: 443
+{{- end }}
+{{- with .extraEgressRules }}
+{{ toYaml . }}
+{{- end }}
+{{- end -}}
 {{- if .Values.networkPolicy.enabled }}
 {{- $nodeCIDRPeers := include "cellglen.nodeCIDRPeers" . | trim }}
+{{- $metrics := .Values.networkPolicy.metricsIngressFrom }}
+{{- if and .Values.monitoring.serviceMonitor.enabled (not $metrics) (not .Values.networkPolicy.controllerIngressFrom) }}
+{{/* A ServiceMonitor's namespace need not be the namespace running Prometheus. */}}
+{{- $labels := dict "app.kubernetes.io/name" "prometheus" "app.kubernetes.io/managed-by" "prometheus-operator" }}
+{{- $metrics = list (dict "namespaceSelector" (dict) "podSelector" (dict "matchLabels" $labels)) }}
+{{- end }}
 {{- if .Values.controller.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -45,6 +62,13 @@ spec:
         - protocol: TCP
           port: {{ include "cellglen.tcpPort" .Values.controller }}
         {{- end }}
+    {{- with $metrics }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.controller.port }}
+    {{- end }}
     {{- if and .Values.gateway.enabled (eq (include "cellglen.gatewayDirectoryMode" .) "controller") }}
     - from:
         - podSelector:
@@ -54,21 +78,17 @@ spec:
         - protocol: TCP
           port: {{ .Values.controller.port }}
     {{- end }}
-    {{- if $nodeCIDRPeers }}
     - from:
         {{- $nodeCIDRPeers | nindent 8 }}
       ports:
         - protocol: TCP
           port: {{ .Values.controller.port }}
-    {{- end }}
   egress:
     - to:
         - podSelector:
             matchLabels:
               {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "node-agent") | nindent 14 }}
-        {{- with $nodeCIDRPeers }}
-        {{- . | nindent 8 }}
-        {{- end }}
+        {{- $nodeCIDRPeers | nindent 8 }}
       ports:
         - protocol: TCP
           port: {{ .Values.nodeAgent.port }}
@@ -80,11 +100,7 @@ spec:
     {{- if .Values.controller.postgres.enabled }}
     {{- include "cellglen.postgresEgress" .Values.networkPolicy | nindent 4 }}
     {{- end }}
-    {{- if .Values.networkPolicy.allowExternalHTTPS }}
-    - ports:
-        - protocol: TCP
-          port: 443
-    {{- end }}
+    {{- include "cellglen.externalEgress" .Values.networkPolicy | nindent 4 }}
 {{- end }}
 {{- if .Values.gateway.enabled }}
 ---
@@ -117,14 +133,19 @@ spec:
       from:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+    {{- if and .Values.networkPolicy.gatewayIngressFrom .Values.monitoring.serviceMonitor.enabled $metrics }}
+    - from:
+        {{- toYaml $metrics | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.gateway.port }}
+    {{- end }}
   egress:
     - to:
         - podSelector:
             matchLabels:
               {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "node-agent") | nindent 14 }}
-        {{- with $nodeCIDRPeers }}
-        {{- . | nindent 8 }}
-        {{- end }}
+        {{- $nodeCIDRPeers | nindent 8 }}
       ports:
         - protocol: TCP
           port: {{ .Values.nodeAgent.port }}
@@ -141,6 +162,9 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "cellglen.componentSelectorLabels" (dict "root" . "component" "controller") | nindent 14 }}
+        {{- if and .Values.controller.enabled .Values.controller.templateBuild.enabled (eq .Values.controller.templateBuild.backend "firecracker") }}
+        {{- $nodeCIDRPeers | nindent 8 }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.controller.port }}
@@ -191,10 +215,6 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    {{- if .Values.networkPolicy.allowExternalHTTPS }}
-    - ports:
-        - protocol: TCP
-          port: 443
-    {{- end }}
+    {{- include "cellglen.externalEgress" .Values.networkPolicy | nindent 4 }}
 {{- end }}
 {{- end }}
