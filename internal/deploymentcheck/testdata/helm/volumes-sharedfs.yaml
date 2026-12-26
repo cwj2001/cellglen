@@ -42,3 +42,4 @@ networkPolicy:
   enabled: true
   postgresCIDRs: ["192.0.2.9/32"]
   postgresPort: 15432
+  nodeCIDRs: ["198.51.100.0/24"]

@@ -19,5 +19,6 @@ monitoring:
     nodeIds: [node-a, node-b]
 networkPolicy:
   enabled: true
+  nodeCIDRs: ["198.51.100.0/24"]
   controllerIngressFrom:
     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
