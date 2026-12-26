@@ -413,7 +413,7 @@ func (m *Manager) newServerLocked(id string, specs []firecracker.SharedDirMountS
 		}
 		g.sandboxID = s.id
 		e.refs++
-		s.grants[spec.Name] = g
+		s.grants[spec.GrantKey()] = g
 	}
 	if m.servers == nil {
 		m.servers = make(map[string]*Server)

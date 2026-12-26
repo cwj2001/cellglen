@@ -112,6 +112,39 @@ func TestReloadSharedFSAdmissionAndRetainedGrant(t *testing.T) {
 	}
 }
 
+func TestSharedDirSameExportReplay(t *testing.T) {
+	h := peerAdmissionHarness(t)
+	root := t.TempDir()
+	for _, dir := range []string{"source", "docs"} {
+		mustOK(t, os.Mkdir(root+"/"+dir, 0700))
+	}
+	export := sharedfs.DefaultExportConfig("projects", root)
+	export.ReadOnly = false
+	h.cfg.Worker.SharedFS = &sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{export}}
+	h.engine.cfg = h.cfg.Worker
+	h.start()
+
+	q := createIntentRequest(h)
+	q.SharedDirs = []firecracker.SharedDirMountSpec{
+		{Name: "projects", GuestPath: "/workspace", SubPath: "source"},
+		{Name: "projects", GuestPath: "/documents", SubPath: "docs", ReadOnly: true},
+	}
+	first, err := h.agent.Create(t.Context(), q)
+	mustOK(t, err)
+	if q.SharedDirs[0].MountID != "" || q.SharedDirs[1].MountID != "" {
+		t.Fatal("admission modified the caller's grants")
+	}
+	lookupCreateResult(t, h.client, q, true, "accepted", "ready")
+	q.SharedDirs[0].MountID, q.SharedDirs[1].MountID = "m1", "m2"
+	replay, err := h.client.Create(t.Context(), q)
+	mustOK(t, err)
+	if replay.ID != first.ID || replay.AccessToken != first.AccessToken {
+		t.Fatal("explicit equivalent grant keys did not replay the original admission")
+	}
+	q.SharedDirs[0].MountID = "different"
+	requireCreateResultConflict(t, h.client, q)
+}
+
 func TestSharedDirAuthorityOverMTLS(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		h := peerAdmissionHarness(t)

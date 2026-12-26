@@ -618,7 +618,14 @@ func TestSharedFSBootstrapGuards(t *testing.T) {
 	post(http.MethodPost, testTokenB, "root", valid, 401)
 	post(http.MethodPost, testTokenA, "", valid, 401)
 	post(http.MethodPost, testTokenA, "user", valid, 401)
-	for _, body := range []string{"null", "{}", valid + valid, `{"mounts":[]}`, `{"mounts":[{"hostPath":"/var","name":"x","guestPath":"/mnt"}]}`, `{"mounts":[{"name":"x","guestPath":"/etc/x"}]}`} {
+	for _, body := range []string{
+		"null", "{}", valid + valid, `{"mounts":[]}`,
+		`{"mounts":[{"hostPath":"/var","name":"x","guestPath":"/mnt"}]}`,
+		`{"mounts":[{"name":"x","guestPath":"/etc/x"}]}`,
+		`{"mounts":[{"name":"x","guestPath":"/mnt","subPath":"host-only"}]}`,
+		`{"mounts":[{"name":"x","mountID":"a","guestPath":"/x"},{"name":"x","mountID":"a","guestPath":"/y"}]}`,
+		`{"mounts":[{"name":"x","mountID":"a","guestPath":"/x"},{"name":"x","mountID":"b","guestPath":"/x/y"}]}`,
+	} {
 		post(http.MethodPost, testTokenA, "root", body, 400)
 	}
 	post(http.MethodPost, testTokenA, "root", strings.Repeat("x", 512<<10+1), 413)
@@ -637,6 +644,92 @@ type sharedMountProbe struct {
 func (m *sharedMountProbe) Close() error {
 	m.closed++
 	return m.client.Close()
+}
+
+func postSharedFS(t *testing.T, handler http.Handler, body string, want int) {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/bootstrap/sharedfs-v1", strings.NewReader(body))
+	r.Header.Set(accessTokenHeader, testTokenA)
+	r.SetBasicAuth("root", "")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if w.Code != want {
+		t.Fatalf("sharedfs bootstrap: got %d, want %d", w.Code, want)
+	}
+}
+
+func TestSharedFSSameExportBootstrapAndReconnect(t *testing.T) {
+	specs := []firecracker.SharedDirMountSpec{
+		{Name: "projects", MountID: "src", GuestPath: "/workspace", SubPath: "team/source"},
+		{Name: "projects", MountID: "docs", GuestPath: "/documents", SubPath: "team/documents", ReadOnly: true},
+	}
+	root := t.TempDir()
+	for _, spec := range specs {
+		dir := root + "/" + spec.SubPath
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dir+"/"+spec.MountID, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manager, err := sharedfs.NewManager(sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{{Name: "projects", HostPath: root}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { manager.Close() })
+	host, err := manager.NewServer("vm", specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, handler, user := newTestServer(t, func(c *Config) { c.VsockPort = firecracker.DefaultEnvdVsockPort })
+	initTestServer(t, handler, testTokenA, user, t.TempDir(), nil)
+
+	// Replace only the device mount and VSOCK transport, not Hello or rebind.
+	dial := func(context.Context) (net.Conn, error) {
+		conn, guest := net.Pipe()
+		go host.ServeConn(conn)
+		return guest, nil
+	}
+	var probes []*sharedMountProbe
+	attach := func(ctx context.Context, spec firecracker.SharedDirMountSpec) (sharedMount, error) {
+		m := &sharedFuseMount{spec: spec, dial: dial}
+		client, ro, err := m.openClient(ctx)
+		if err != nil {
+			return nil, err
+		}
+		m.client, m.fs = client, newSharedFuse(client, ro)
+		probe := &sharedMountProbe{sharedFuseMount: m}
+		probes = append(probes, probe)
+		return probe, nil
+	}
+	bootstrap := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.handleBootstrapSharedFS(w, r, attach)
+	})
+	const mounts = `"mounts":[{"name":"projects","mountID":"src","guestPath":"/workspace"},{"name":"projects","mountID":"docs","guestPath":"/documents","readOnly":true}]}`
+	const reconnect = `{"reconnect":true,` + mounts
+	postSharedFS(t, bootstrap, "{"+mounts, http.StatusNoContent)
+	if len(probes) != len(specs) {
+		t.Fatalf("attached %d mounts, want %d", len(probes), len(specs))
+	}
+	check := func() {
+		t.Helper()
+		for i, m := range probes {
+			if _, err := m.fs.client.Lookup(specs[i].MountID); err != nil || m.fs.readOnly != specs[i].ReadOnly {
+				t.Fatalf("%s: read-only=%v lookup=%v", specs[i].GuestPath, m.fs.readOnly, err)
+			}
+		}
+	}
+	check()
+	old := []*sharedfs.Client{probes[0].client, probes[1].client}
+	postSharedFS(t, handler, strings.Replace(reconnect, `"src"`, `"other"`, 1), http.StatusConflict)
+	postSharedFS(t, handler, reconnect, http.StatusNoContent)
+	check()
+	for _, c := range old {
+		if _, err := c.Statfs(); err == nil {
+			t.Fatal("reconnect left an old stream active")
+		}
+	}
 }
 
 func TestSharedFSHandlerRebindsOnlyOriginalGrants(t *testing.T) {
@@ -664,27 +757,16 @@ func TestSharedFSHandlerRebindsOnlyOriginalGrants(t *testing.T) {
 		specs:  []firecracker.SharedDirMountSpec{spec},
 		mounts: []sharedMount{mount},
 	}
-	post := func(body string, want int) {
-		t.Helper()
-		r := httptest.NewRequest(http.MethodPost, "/bootstrap/sharedfs-v1", strings.NewReader(body))
-		r.Header.Set(accessTokenHeader, testTokenA)
-		r.SetBasicAuth("root", "")
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		if w.Code != want {
-			t.Fatalf("rebind: got %d, want %d", w.Code, want)
-		}
-	}
 	const mounts = `"mounts":[{"name":"data","guestPath":"/mnt/data","readOnly":true}]}`
 	for _, change := range [][2]string{{"\"data\"", "\"other\""}, {"/mnt/data", "/mnt/other"}, {"true", "false"}} {
-		post("{"+strings.Replace(mounts, change[0], change[1], 1), http.StatusConflict)
+		postSharedFS(t, handler, "{"+strings.Replace(mounts, change[0], change[1], 1), http.StatusConflict)
 	}
 	if dials != 0 {
 		t.Fatal("changed grants reached transport")
 	}
 	for n, body := range []string{"{" + mounts, "{" + mounts, `{"reconnect":true,` + mounts} {
 		previous := mount.client
-		post(body, http.StatusNoContent)
+		postSharedFS(t, handler, body, http.StatusNoContent)
 		if dials != n+1 || mount.closed != 0 {
 			t.Fatalf("dials=%d unmounts=%d", dials, mount.closed)
 		}

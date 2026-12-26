@@ -41,6 +41,10 @@ func (g *sharedMountGroup) close() error {
 
 // HandleBootstrapSharedFS handles POST /bootstrap/sharedfs-v1 after /init.
 func (s *Server) HandleBootstrapSharedFS(w http.ResponseWriter, r *http.Request) {
+	s.handleBootstrapSharedFS(w, r, mountSharedFS)
+}
+
+func (s *Server) handleBootstrapSharedFS(w http.ResponseWriter, r *http.Request, attach func(context.Context, firecracker.SharedDirMountSpec) (sharedMount, error)) {
 	defer r.Body.Close()
 	w.Header().Set("Cache-Control", "no-store")
 	fail := func(status int) { writeJSONError(w, status, "sharedfs bootstrap refused") }
@@ -66,7 +70,7 @@ func (s *Server) HandleBootstrapSharedFS(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req BootstrapSharedFSRequest
-	if !decodeStrictJSON(body, &req) || len(req.Mounts) == 0 || firecracker.ValidateSharedDirMounts(req.Mounts) != nil {
+	if !decodeStrictJSON(body, &req) || len(req.Mounts) == 0 || firecracker.ValidateGuestSharedDirMounts(req.Mounts) != nil {
 		fail(http.StatusBadRequest)
 		return
 	}
@@ -117,7 +121,7 @@ func (s *Server) HandleBootstrapSharedFS(w http.ResponseWriter, r *http.Request)
 	}
 	group := &sharedMountGroup{specs: req.Mounts}
 	for _, spec := range req.Mounts {
-		mount, err := mountSharedFS(ctx, spec)
+		mount, err := attach(ctx, spec)
 		if err != nil {
 			group.close()
 			fail(http.StatusServiceUnavailable)

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -66,6 +67,24 @@ type CreateRequest struct {
 	// MinFidelity is an explicitly authorized floor for a shared import.
 	// RestoreFidelity remains the exact private grant / resolved inner tier.
 	MinFidelity checkpointstore.RestoreFidelity `json:"minFidelity,omitempty"`
+}
+
+// Direct node callers may omit IDs too. Use the same command identity for
+// admission and result lookups without rewriting caller-owned grants.
+func (r *CreateRequest) withSharedDirIDs() (*CreateRequest, error) {
+	if r == nil || len(r.SharedDirs) < 2 {
+		return r, nil
+	}
+	mounts, err := firecracker.NormalizeSharedDirMounts(r.SharedDirs)
+	if err != nil {
+		return nil, err
+	}
+	if slices.Equal(mounts, r.SharedDirs) {
+		return r, nil
+	}
+	out := *r
+	out.SharedDirs = mounts
+	return &out, nil
 }
 
 // withRollout never writes through a caller's or a checkpoint's maps.
