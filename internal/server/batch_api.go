@@ -227,7 +227,7 @@ func serveBatch(w http.ResponseWriter, r *http.Request, management bool, execute
 				if err := execute(r, item, body.Deterministic, result); err != nil {
 					result.Status, result.Error = batchStatus(err)
 					var failure *batchOperationError
-					if errors.As(err, &failure) && (failure.ErrorCode == "image_not_cached" || failure.ErrorCode == "image_import_in_progress") {
+					if errors.As(err, &failure) && (failure.ErrorCode == "image_not_cached" || failure.ErrorCode == "image_not_found" || failure.ErrorCode == "image_import_in_progress") {
 						result.ErrorCode, result.Hint = failure.ErrorCode, failure.Hint
 						result.TemplateID, result.BuildID = failure.TemplateID, failure.BuildID
 					}

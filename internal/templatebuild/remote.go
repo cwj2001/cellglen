@@ -25,13 +25,14 @@ import (
 )
 
 const (
-	builderStatusPath   = "/internal/v1/status"
-	builderBuildsPath   = "/internal/v1/builds"
-	builderContentType  = "application/x-ndjson"
-	builderProbeTimeout = 2 * time.Second
-	maxBuilderRequest   = 2 << 20
-	maxBuilderStatus    = 4 << 10
-	maxBuilderEvent     = maxBundleManifestBytes + 16<<10
+	builderStatusPath    = "/internal/v1/status"
+	builderProfileHeader = "X-CellGlen-Builder-Profile"
+	builderBuildsPath    = "/internal/v1/builds"
+	builderContentType   = "application/x-ndjson"
+	builderProbeTimeout  = 2 * time.Second
+	maxBuilderRequest    = 2 << 20
+	maxBuilderStatus     = 4 << 10
+	maxBuilderEvent      = maxBundleManifestBytes + 16<<10
 )
 
 type RemoteBuilderTLSConfig struct {
@@ -47,11 +48,26 @@ type RemoteBuilderPoolConfig struct {
 	TLS       RemoteBuilderTLSConfig `json:"tls"`
 }
 
+// BuilderProfile is the subset of producer capabilities that changes an
+// image's content address. Slot availability is deliberately not part of it.
+type BuilderProfile struct {
+	Arch        string
+	OCINative   bool
+	VolumeSlots int
+	Balloon     bool
+	Vsock       bool
+}
+
 type BuilderStatusResponse struct {
 	BuilderID      string `json:"builderID"`
 	TotalSlots     int    `json:"totalSlots"`
 	AvailableSlots int    `json:"availableSlots"`
 	Draining       bool   `json:"draining"`
+	Arch           string `json:"arch,omitempty"`
+	OCINative      bool   `json:"ociNative,omitempty"`
+	VolumeSlots    int    `json:"volumeSlots,omitempty"`
+	Balloon        bool   `json:"balloon,omitempty"`
+	Vsock          bool   `json:"vsock,omitempty"`
 }
 
 type RemoteBuildWireRequest struct {
@@ -154,6 +170,12 @@ func (c RemoteBuilderPoolConfig) validate() error {
 type RemotePoolBuilder struct {
 	endpoints []string
 	client    *http.Client
+	profile   atomic.Pointer[profileObservation]
+}
+
+type profileObservation struct {
+	profile BuilderProfile
+	at      time.Time
 }
 
 var _ PublishedBuilder = (*RemotePoolBuilder)(nil)
@@ -185,35 +207,39 @@ func NewRemotePoolBuilder(cfg RemoteBuilderPoolConfig) (*RemotePoolBuilder, erro
 	}}, nil
 }
 
-func (b *RemotePoolBuilder) probe(ctx context.Context, endpoint string) int {
+func (b *RemotePoolBuilder) probe(ctx context.Context, endpoint string) BuilderStatusResponse {
 	ctx, cancel := context.WithTimeout(ctx, builderProbeTimeout)
 	defer cancel()
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+builderStatusPath, nil)
 	if err != nil {
-		return 0
+		return BuilderStatusResponse{}
 	}
+	r.Header.Set(builderProfileHeader, "1")
 	res, err := b.client.Do(r)
 	if err != nil {
-		return 0
+		return BuilderStatusResponse{}
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return 0
+		return BuilderStatusResponse{}
 	}
 	var status BuilderStatusResponse
-	if err := decodeBuilderJSON(res.Body, maxBuilderStatus, &status); err != nil || status.Draining ||
-		!ValidBuildID(status.BuilderID) || status.AvailableSlots < 1 || status.AvailableSlots > status.TotalSlots {
-		return 0
+	if err := decodeBuilderJSON(res.Body, maxBuilderStatus, &status); err != nil ||
+		!ValidBuildID(status.BuilderID) || status.TotalSlots < 1 || status.AvailableSlots < 0 || status.AvailableSlots > status.TotalSlots {
+		return BuilderStatusResponse{}
 	}
-	return status.AvailableSlots
+	if status.Draining {
+		status.AvailableSlots = 0
+	}
+	return status
 }
 
 type builderCandidate struct {
 	endpoint string
-	slots    int
+	status   BuilderStatusResponse
 }
 
-func (b *RemotePoolBuilder) BuildAndPublish(ctx context.Context, req BuildRequest, logf func(string)) (BundleManifest, error) {
+func (b *RemotePoolBuilder) probePool(ctx context.Context) []builderCandidate {
 	candidates := make([]builderCandidate, len(b.endpoints))
 	var probes sync.WaitGroup
 	for i, endpoint := range b.endpoints {
@@ -222,11 +248,65 @@ func (b *RemotePoolBuilder) BuildAndPublish(ctx context.Context, req BuildReques
 		})
 	}
 	probes.Wait()
+	return candidates
+}
+
+// Include full and draining builders: availability can change between a
+// lookup and dispatch. Legacy daemons can still run ordinary builds, but
+// guessing their architecture or disk recipe would poison image identities.
+func (b *RemotePoolBuilder) recordProfile(candidates []builderCandidate) (BuilderProfile, error) {
+	var profile BuilderProfile
+	for _, c := range candidates {
+		s := c.status
+		if s.BuilderID == "" {
+			continue
+		}
+		p := BuilderProfile{Arch: s.Arch, OCINative: s.OCINative, VolumeSlots: s.VolumeSlots, Balloon: s.Balloon, Vsock: s.Vsock}
+		if p.Arch == "" || p.VolumeSlots < 0 || p.VolumeSlots > 8 || profile.Arch != "" && profile != p {
+			b.profile.Store(nil)
+			return BuilderProfile{}, errors.New("remote builders have missing or conflicting image profiles")
+		}
+		profile = p
+	}
+	if profile.Arch == "" {
+		return BuilderProfile{}, errors.New("remote builder profile unavailable")
+	}
+	b.profile.Store(&profileObservation{profile: profile, at: time.Now()})
+	return profile, nil
+}
+
+// BuilderProfile reuses recent status observations on the create hot path.
+// BuildAndPublish always checks fresh observations before sending a job.
+func (b *RemotePoolBuilder) BuilderProfile(ctx context.Context) (BuilderProfile, error) {
+	if p := b.profile.Load(); p != nil && time.Since(p.at) < 5*time.Second {
+		return p.profile, nil
+	}
+	candidates := b.probePool(ctx)
+	if err := ctx.Err(); err != nil {
+		return BuilderProfile{}, err
+	}
+	return b.recordProfile(candidates)
+}
+
+func (b *RemotePoolBuilder) BuildAndPublish(ctx context.Context, req BuildRequest, logf func(string)) (BundleManifest, error) {
+	candidates := b.probePool(ctx)
 	if err := ctx.Err(); err != nil {
 		return BundleManifest{}, err
 	}
+	profile, profileErr := b.recordProfile(candidates)
+	spec := req.Spec
+	_, digest, pinned := strings.Cut(spec.BaseImage, "@")
+	if pinned && spec.Alias == spec.TemplateID && len(spec.TemplateID) == len("tpl-")+64 && strings.HasPrefix(spec.TemplateID, "tpl-") {
+		if profileErr != nil {
+			return BundleManifest{}, profileErr
+		}
+		id, err := ComputeOCITemplateID(profile.ImageKey(spec, digest))
+		if err != nil || id != spec.TemplateID {
+			return BundleManifest{}, errors.New("remote image builder profile changed before dispatch")
+		}
+	}
 	rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
-	slices.SortStableFunc(candidates, func(a, b builderCandidate) int { return b.slots - a.slots })
+	slices.SortStableFunc(candidates, func(a, b builderCandidate) int { return b.status.AvailableSlots - a.status.AvailableSlots })
 	payload, err := json.Marshal(RemoteBuildWireRequest{BuildID: req.BuildID, Spec: req.Spec})
 	if err != nil {
 		return BundleManifest{}, err
@@ -235,7 +315,7 @@ func (b *RemotePoolBuilder) BuildAndPublish(ctx context.Context, req BuildReques
 		return BundleManifest{}, fmt.Errorf("%w: remote build request exceeds size limit", ErrInvalidSpec)
 	}
 	for _, candidate := range candidates {
-		if candidate.slots == 0 {
+		if candidate.status.AvailableSlots == 0 {
 			break
 		}
 		manifest, retry, err := b.dispatch(ctx, candidate.endpoint, req, payload, logf)

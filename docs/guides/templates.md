@@ -103,7 +103,13 @@ Building a template does not register it. Configure the complete `worker.templat
 
 ## Online template builds & live cluster sync
 
-To build custom OCI/Dockerfile templates through the API without restarting execution nodes, enable `templateBuild` on the controller and configure `templateStore` + `templateCacheDir` on execution nodes ([configuration reference](../reference/configuration.md#controller-server-config)):
+Enable `templateBuild` on the controller and configure `templateStore` + `templateCacheDir` on execution nodes ([configuration reference](../reference/configuration.md#controller-server-config)). To import an image, send `POST /v3/templates/pull` with `{"image":"alpine:latest"}`. Tags and multi-platform indexes resolve to the verified `linux/amd64` manifest. Creating from a cached image does not contact the registry. Pull the tag again to refresh it.
+
+For a plain image, the Firecracker builder defaults to daemonless OCI when no runtime or layered base directory is selected. Install `mkfs.ext4` and `debugfs` from e2fsprogs and supply a static Linux amd64 `envd` binary. Set `firecracker.containerRuntime` to `oci` for image-only builds without a recipe source. Presets, Dockerfiles, build arguments, S3FS and application commands require a container recipe; leave the runtime unset for automatic selection or choose `docker`, `podman` or `buildah`.
+
+Configure registry trust once under `templateBuild.oci` or `templateBuild.firecracker.oci`, not both. `caFile` selects private CA roots; `caHosts` limits them to listed HTTPS authorities. `credentialsFile` names a private mode-0600 JSON file with `registry`, `username`, `password` and optional `tokenHost`. Use absolute canonical paths. Private networks are denied by default; prefer specific masked `allowedCIDRs` over `allowPrivateNetworks`. `maxLayerBytes`, `maxTotalBytes` and `maxFiles` cap extraction. Remote builders need their own registry settings and must agree on architecture, image recipe and devices.
+
+For a custom template:
 
 1. Submit `POST /v3/templates` (`X-API-KEY`) with a `baseImage` and/or `dockerfile`, optional `buildArgs`, `startCmd`/`readyCmd`, and geometry (`cpuCount`, `memoryMB`, `diskSizeMB`).
 2. Poll `GET /v3/templates/{templateID}/builds/{buildID}/status` (with `?logsOffset=N`) to track build logs, `manifestSHA256`/`bundleSHA256`, and `syncedNodes`/`syncErrors`.

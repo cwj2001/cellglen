@@ -33,6 +33,7 @@ type BuilderDaemonConfig struct {
 	Listen              string                 `json:"listen"`
 	WorkDir             string                 `json:"workDir"`
 	Store               StoreConfig            `json:"store"` // Use a shared S3 store in multi-host deployments.
+	OCI                 *OCIRegistryConfig     `json:"oci,omitempty"`
 	Firecracker         FirecrackerBuildConfig `json:"firecracker"`
 	TLS                 RemoteBuilderTLSConfig `json:"tls"`
 	MaxConcurrentBuilds int                    `json:"maxConcurrentBuilds,omitempty"`
@@ -45,11 +46,14 @@ type BuilderServer struct {
 	id, workDir, controllerIdentity string
 	tls                             *tls.Config
 	limits                          Config
+	profile                         BuilderProfile
 	builder                         Builder
 	baseStore                       *BaseStore
 	pinScope                        string
 	store                           ArtifactStore
 	total                           int
+	ctx                             context.Context
+	cancel                          context.CancelFunc
 
 	mu       sync.Mutex
 	active   int
@@ -61,7 +65,9 @@ func NewBuilderServer(cfg BuilderDaemonConfig) (*BuilderServer, error) {
 	return newBuilderServer(cfg, nil)
 }
 
-func newBuilderServer(cfg BuilderDaemonConfig, builder Builder) (*BuilderServer, error) {
+// The optional injected builder is a test seam; on success the daemon owns a
+// concrete FirecrackerBuilder and joins all its work before closing it.
+func newBuilderServer(cfg BuilderDaemonConfig, builder Builder) (_ *BuilderServer, err error) {
 	if !ValidBuildID(cfg.ID) {
 		return nil, errors.New("invalid builder daemon ID")
 	}
@@ -70,7 +76,7 @@ func newBuilderServer(cfg BuilderDaemonConfig, builder Builder) (*BuilderServer,
 		return nil, errors.New("builder listen address must be host:port")
 	}
 	limits, err := NormalizeConfigFields(Config{
-		Enabled: true, Backend: "firecracker", WorkDir: cfg.WorkDir, Store: cfg.Store, Firecracker: &cfg.Firecracker,
+		Enabled: true, Backend: "firecracker", WorkDir: cfg.WorkDir, Store: cfg.Store, OCI: cfg.OCI, Firecracker: &cfg.Firecracker,
 		MaxConcurrentBuilds: cfg.MaxConcurrentBuilds, BuildTimeoutSeconds: cfg.BuildTimeoutSeconds,
 		// The controller can impose narrower limits. The daemon must accept
 		// the full supported domain of already-normalized controller specs.
@@ -98,10 +104,16 @@ func newBuilderServer(cfg BuilderDaemonConfig, builder Builder) (*BuilderServer,
 		if dev, err := os.Stat("/dev/kvm"); err != nil || dev.Mode()&charDevice != charDevice {
 			return nil, errors.New("Firecracker builder requires a /dev/kvm character device")
 		}
-		fc, err := newFirecrackerBuilder(*limits.Firecracker)
+		var fc *FirecrackerBuilder
+		fc, err = newFirecrackerBuilder(*limits.Firecracker)
 		if err != nil {
 			return nil, err
 		}
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, fc.Close())
+			}
+		}()
 		total = min(total, cap(fc.slots))
 		builder = fc
 	}
@@ -118,9 +130,12 @@ func newBuilderServer(cfg BuilderDaemonConfig, builder Builder) (*BuilderServer,
 	if err := recoverBuilderWorkspaces(work, bases, scope); err != nil {
 		return nil, fmt.Errorf("recover builder workspaces: %w", err)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &BuilderServer{
 		id: cfg.ID, workDir: cfg.WorkDir, controllerIdentity: cfg.TLS.ControllerIdentity,
-		tls: tlsConfig, limits: limits, builder: builder, baseStore: bases, pinScope: scope, store: store, total: total,
+		tls: tlsConfig, limits: limits, profile: limits.Firecracker.builderProfile(),
+		builder: builder, baseStore: bases, pinScope: scope, store: store, total: total,
+		ctx: ctx, cancel: cancel,
 	}, nil
 }
 
@@ -316,6 +331,18 @@ func (b *BuilderServer) Drain() {
 	b.mu.Unlock()
 }
 
+// Close stops accepting jobs, cancels and joins active jobs, and releases the
+// daemon's own registry client.
+func (b *BuilderServer) Close() error {
+	b.Drain()
+	b.cancel()
+	b.jobs.Wait()
+	if fc, ok := b.builder.(*FirecrackerBuilder); ok {
+		return fc.Close()
+	}
+	return nil
+}
+
 // Serve owns listener and cancels/joins all accepted work on shutdown.
 func (b *BuilderServer) Serve(ctx context.Context, listener net.Listener) error {
 	srv := &http.Server{
@@ -334,15 +361,17 @@ func (b *BuilderServer) Serve(ctx context.Context, listener net.Listener) error 
 		b.Drain()
 		_ = srv.Close()
 		<-done
+	case <-b.ctx.Done():
+		_ = srv.Close()
+		<-done
 	case err = <-done:
 		b.Drain()
 		_ = srv.Close()
 	}
-	b.jobs.Wait()
 	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+		err = nil
 	}
-	return err
+	return errors.Join(err, b.Close())
 }
 
 func (b *BuilderServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -360,6 +389,13 @@ func (b *BuilderServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		status := BuilderStatusResponse{BuilderID: b.id, TotalSlots: b.total, AvailableSlots: b.total - b.active, Draining: b.draining}
 		b.mu.Unlock()
+		// Older controllers disallow unknown JSON fields. Only send the
+		// extended status to probes that explicitly understand the profile.
+		if r.Header.Get(builderProfileHeader) == "1" {
+			status.Arch, status.OCINative = b.profile.Arch, b.profile.OCINative
+			status.VolumeSlots, status.Balloon, status.Vsock = b.profile.VolumeSlots, b.profile.Balloon, b.profile.Vsock
+		}
+		w.Header().Set("Vary", builderProfileHeader)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(status)
 	case builderBuildsPath:
@@ -411,6 +447,10 @@ func (b *BuilderServer) serveBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer b.release()
+	streamCtx, cancelStream := context.WithCancel(r.Context())
+	defer cancelStream()
+	stop := context.AfterFunc(b.ctx, cancelStream)
+	defer stop()
 
 	w.Header().Set("Content-Type", builderContentType)
 	w.Header().Set("Cache-Control", "no-store")
@@ -431,7 +471,6 @@ func (b *BuilderServer) serveBuild(w http.ResponseWriter, r *http.Request) {
 	}
 	tick := time.NewTicker(builderHeartbeatInterval)
 	defer tick.Stop()
-	streamCtx, cancelStream := context.WithCancel(r.Context())
 	ctx, cancel := context.WithTimeout(streamCtx, time.Duration(b.limits.BuildTimeoutSeconds)*time.Second)
 	done := make(chan struct{})
 	events := make(chan RemoteBuildStreamEvent, 16)
@@ -461,7 +500,7 @@ func (b *BuilderServer) serveBuild(w http.ResponseWriter, r *http.Request) {
 	}()
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-streamCtx.Done():
 			return
 		case <-tick.C:
 			if err := write(heartbeat); err != nil {

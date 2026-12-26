@@ -2,10 +2,15 @@ package templatebuild
 
 import (
 	"errors"
+	"math"
+	"net/netip"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/oci"
 )
 
 func TestBuildSpecValidation(t *testing.T) {
@@ -137,6 +142,143 @@ COPY ["\u002e\u002e/host", "/app"]`, "FROM alpine\nCOPY \"/root/file\" /app", "F
 	}
 	if _, err := ValidateSpec(BuildSpec{TemplateID: "app", Dockerfile: "FROM alpine"}, Config{MaxDockerfileBytes: 10}); !errors.Is(err, ErrInvalidSpec) {
 		t.Error("ignored Dockerfile byte limit")
+	}
+}
+
+func TestOCIRegistryConfigValidationAndOptions(t *testing.T) {
+	var absent *OCIRegistryConfig
+	if got, err := absent.ToOCIOptions(); err != nil || !reflect.DeepEqual(got, oci.Options{}) {
+		t.Fatalf("nil registry config = %+v, %v", got, err)
+	}
+	root := t.TempDir()
+	config := OCIRegistryConfig{
+		CAFile: filepath.Join(root, "missing-ca.pem"), CAHosts: []string{"registry.example:5000"},
+		CredentialsFile: filepath.Join(root, "missing-auth.json"), AllowPrivateNetworks: true,
+		AllowedCIDRs: []string{"192.168.1.0/24", "fd01::/64"}, MaxLayerBytes: 10, MaxTotalBytes: 20, MaxFiles: 30,
+	}
+	got, err := config.ToOCIOptions()
+	want := oci.Options{
+		CAFile: config.CAFile, CAHosts: config.CAHosts,
+		CredentialsFile: config.CredentialsFile, AllowPrivateNetworks: true,
+		AllowedCIDRs: []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24"), netip.MustParsePrefix("fd01::/64")},
+		Limits:       oci.Limits{MaxLayerBytes: 10, MaxTotalBytes: 20, MaxFiles: 30},
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("OCI options = %+v, %v; want %+v", got, err, want)
+	}
+	for name, config := range map[string]OCIRegistryConfig{
+		"relative CA":           {CAFile: "ca.pem"},
+		"noncanonical CA":       {CAFile: "/pki/../ca.pem"},
+		"root credentials path": {CredentialsFile: "/"},
+		"NUL credentials path":  {CredentialsFile: "/secret\x00"},
+		"missing CA file":       {CAHosts: []string{"registry.example"}},
+		"blank CA host":         {CAFile: "/ca.pem", CAHosts: []string{"registry.example", "  "}},
+		"invalid CIDR":          {AllowedCIDRs: []string{"10.1.1.0/99"}},
+		"unmasked CIDR":         {AllowedCIDRs: []string{"10.1.1.2/24"}},
+		"mapped IPv4 CIDR":      {AllowedCIDRs: []string{"::ffff:192.0.2.0/120"}},
+		"negative layer limit":  {MaxLayerBytes: -1},
+		"negative total limit":  {MaxTotalBytes: -1},
+		"negative file limit":   {MaxFiles: -1},
+		"overflow layer limit":  {MaxLayerBytes: math.MaxInt64},
+		"overflow total limit":  {MaxTotalBytes: math.MaxInt64},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := config.Validate(); err == nil {
+				t.Fatal("validation accepted invalid OCI config")
+			}
+			if _, err := config.ToOCIOptions(); err == nil {
+				t.Fatal("options conversion accepted invalid OCI config")
+			}
+		})
+	}
+}
+
+func TestNormalizeOCIRegistryConfigPrecedence(t *testing.T) {
+	registry := &OCIRegistryConfig{CAFile: "/nonexistent/registry-ca.pem", CredentialsFile: "/nonexistent/credentials.json"}
+	firecracker := FirecrackerBuildConfig{Helper: "/helper", Envd: "/envd", ContainerRuntime: "oci"}
+	base := Config{Enabled: true, Backend: "firecracker", WorkDir: "/work", Store: StoreConfig{LocalDir: "/bundles"}}
+	for _, tc := range []struct {
+		name        string
+		top, nested *OCIRegistryConfig
+		ambiguous   bool
+	}{
+		{name: "top level", top: registry},
+		{name: "nested", nested: registry},
+		{name: "ambiguous even when identical", top: registry, nested: registry, ambiguous: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			fc := firecracker
+			fc.OCI, cfg.OCI, cfg.Firecracker = tc.nested, tc.top, &fc
+			got, err := NormalizeConfigFieldsForWorker(cfg, 4)
+			if tc.ambiguous {
+				if err == nil {
+					t.Fatal("accepted ambiguous OCI config")
+				}
+				return
+			}
+			if err != nil || got.OCI != nil || !reflect.DeepEqual(got.Firecracker.OCI, registry) {
+				t.Fatalf("normalized OCI config = %+v / %+v, %v", got.OCI, got.Firecracker, err)
+			}
+			if cfg.OCI != tc.top || cfg.Firecracker.OCI != tc.nested {
+				t.Fatal("normalization mutated operator input")
+			}
+			twice, err := NormalizeConfigFields(got)
+			if err != nil || !reflect.DeepEqual(got, twice) {
+				t.Fatalf("repeat normalization = %+v, %v; want %+v", twice, err, got)
+			}
+		})
+	}
+	t.Run("controller-only OCI options retained", func(t *testing.T) {
+		cfg := base
+		cfg.Backend, cfg.OCI = "fake", registry
+		got, err := NormalizeConfigFields(cfg)
+		if err != nil || !reflect.DeepEqual(got.OCI, registry) {
+			t.Fatalf("controller OCI config = %+v, %v", got.OCI, err)
+		}
+	})
+	t.Run("legacy source remains required", func(t *testing.T) {
+		cfg := base
+		fc := firecracker
+		fc.ContainerRuntime = ""
+		cfg.Firecracker = &fc
+		if _, err := NormalizeConfigFields(cfg); err == nil {
+			t.Fatal("accepted no legacy recipe source")
+		}
+	})
+	t.Run("explicit OCI rejects layered rootfs", func(t *testing.T) {
+		cfg := base
+		fc := firecracker
+		fc.BaseRootfsDir, fc.BaseImageDiskPath, fc.BaseStoreDir = "/rootfs", "/base.ext4", "/bases"
+		cfg.Firecracker = &fc
+		if _, err := NormalizeConfigFields(cfg); err == nil {
+			t.Fatal("accepted an explicit OCI layered rootfs configuration")
+		}
+	})
+}
+
+func TestValidateSpecExplicitOCIRejectsLegacyRecipeOptions(t *testing.T) {
+	cfg := Config{Firecracker: &FirecrackerBuildConfig{ContainerRuntime: "oci"}}
+	spec := BuildSpec{TemplateID: "app", BaseImage: "alpine"}
+	if _, err := ValidateSpec(spec, cfg); err != nil {
+		t.Fatalf("explicit OCI plain image: %v", err)
+	}
+	for name, change := range map[string]func(*BuildSpec){
+		"Dockerfile":  func(s *BuildSpec) { s.Dockerfile = "FROM alpine\n" },
+		"build args":  func(s *BuildSpec) { s.BuildArgs = map[string]string{"LANG": "C"} },
+		"s3fs":        func(s *BuildSpec) { s.WithS3FS = true },
+		"start cmd":   func(s *BuildSpec) { s.StartCmd = "/app" },
+		"ready cmd":   func(s *BuildSpec) { s.ReadyCmd = "/health" },
+		"browser":     func(s *BuildSpec) { s.BaseImage, s.Preset = "", "browser" },
+		"interpreter": func(s *BuildSpec) { s.BaseImage, s.Preset = "", "code-interpreter" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			extras := spec
+			change(&extras)
+			if _, err := ValidateSpec(extras, cfg); !errors.Is(err, ErrInvalidSpec) {
+				t.Fatalf("explicit OCI accepted legacy recipe options: %v", err)
+			}
+		})
 	}
 }
 

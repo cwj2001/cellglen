@@ -85,6 +85,16 @@ func NormalizeConfigFields(c Config) (Config, error) {
 // NormalizeConfigFieldsForWorker reserves the low slots for a colocated
 // sandbox worker. With no known worker, prefer the top of the jail range.
 func NormalizeConfigFieldsForWorker(c Config, liveSlots int) (Config, error) {
+	if c.Firecracker != nil && c.Firecracker.OCI != nil {
+		if c.OCI != nil {
+			return c, errors.New("configure OCI registry settings at either oci or firecracker.oci, not both")
+		}
+		if err := c.Firecracker.OCI.Validate(); err != nil {
+			return c, err
+		}
+	} else if err := c.OCI.Validate(); err != nil {
+		return c, err
+	}
 	if !c.Enabled {
 		return c, nil
 	}
@@ -124,6 +134,9 @@ func NormalizeConfigFieldsForWorker(c Config, liveSlots int) (Config, error) {
 	}
 	if c.Firecracker != nil {
 		fc := *c.Firecracker
+		if c.OCI != nil {
+			fc.OCI, c.OCI = c.OCI, nil
+		}
 		if fc.SlotMin == 0 && fc.SlotMax == 0 || fc.autoSlots && liveSlots > 0 {
 			if liveSlots > 0 {
 				if liveSlots >= 32767 {
@@ -134,12 +147,18 @@ func NormalizeConfigFieldsForWorker(c Config, liveSlots int) (Config, error) {
 				fc.SlotMin, fc.SlotMax, fc.autoSlots = 32768-c.MaxConcurrentBuilds, 32767, true
 			}
 		}
-		if fc.SlotMin < 1 || fc.SlotMin <= liveSlots || fc.SlotMax < fc.SlotMin || fc.SlotMax > 32767 || !canonicalPath(fc.Helper) || !canonicalPath(fc.Envd) || !canonicalPath(fc.Source) ||
+		validSource := canonicalPath(fc.Source) || fc.Source == "" && fc.ContainerRuntime == "oci"
+		if fc.SlotMin < 1 || fc.SlotMin <= liveSlots || fc.SlotMax < fc.SlotMin || fc.SlotMax > 32767 || !canonicalPath(fc.Helper) || !canonicalPath(fc.Envd) || !validSource ||
 			fc.Group != "" && (!filepath.IsLocal(fc.Group) || filepath.Clean(fc.Group) != fc.Group || strings.ContainsRune(fc.Group, 0)) {
 			return c, errors.New("invalid Firecracker builder paths, group or slot range")
 		}
-		if fc.BaseRootfsDir != "" && fc.BaseImageDiskPath == "" {
-			return c, errors.New("Firecracker baseRootfsDir requires baseImageDiskPath")
+		if fc.BaseRootfsDir != "" {
+			if fc.ContainerRuntime == "oci" {
+				return c, errors.New("Firecracker containerRuntime oci does not support baseRootfsDir")
+			}
+			if fc.BaseImageDiskPath == "" {
+				return c, errors.New("Firecracker baseRootfsDir requires baseImageDiskPath")
+			}
 		}
 		if fc.BaseRootfsDir != "" && !canonicalPath(fc.BaseRootfsDir) {
 			return c, errors.New("Firecracker baseRootfsDir must be an absolute canonical non-root path")
@@ -179,7 +198,11 @@ func ValidateSpec(spec BuildSpec, cfg Config) (BuildSpec, error) {
 		spec.MemoryMB = defaultInt(spec.MemoryMB, cfg.DefaultMemoryMB)
 		spec.DiskSizeMB = defaultInt(spec.DiskSizeMB, cfg.DefaultDiskSizeMB)
 	}
-	o, err := buildOptions(BuildRequest{Spec: spec})
+	var fc FirecrackerBuildConfig
+	if cfg.Firecracker != nil && cfg.Backend != "fake" {
+		fc = *cfg.Firecracker
+	}
+	o, err := buildOptions(BuildRequest{Spec: spec}, fc, nil)
 	if err != nil {
 		return BuildSpec{}, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
 	}

@@ -33,7 +33,7 @@ func TestOCITemplatePullAndImageCreateSingleflight(t *testing.T) {
 		var builds atomic.Int32
 		f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{OnBuild: func(templatebuild.BuildRequest) { builds.Add(1) }}}, 1)
 		resolver := new(countingImageResolver)
-		f.app.cfg.OCIImageResolver = resolver
+		f.app.cfg.OCIImageResolver = templatebuild.DigestImageResolver{}
 		if err := f.app.initTemplateCache(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -56,6 +56,7 @@ func TestOCITemplatePullAndImageCreateSingleflight(t *testing.T) {
 			t.Fatalf("submitted pull: %v", first)
 		}
 		awaitOnlineTemplate(t, f, first, "ready")
+		f.app.cfg.OCIImageResolver = resolver
 		hit := f.request(f.public, "POST", "/v3/templates/pull", pull, nil, 200)
 		if hit["templateID"] != first["templateID"] || hit["buildID"] != first["buildID"] || hit["cacheHit"] != true {
 			t.Fatalf("digest hit: %v", hit)

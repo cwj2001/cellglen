@@ -344,6 +344,7 @@ All routes require `X-API-KEY`. `GET /v3/templates` is a read-only catalog query
 | Method and path | Request / Query | Response |
 | --- | --- | --- |
 | `GET /v3/templates` | No body | `200` array of observed and managed templates |
+| `POST /v3/templates/pull` | `{image, alias?, cpuCount?, memoryMB?, diskSizeMB?}` | `202` building or `200` ready. Returns `templateID`, `buildID`, `manifestDigest`, `status` and `cacheHit`. A registry miss returns `404 image_not_found`, distinct from `404 image_not_cached` on a create without automatic import. |
 | `POST /v3/templates` | `{templateID?, alias\|name?, baseImage\|fromImage\|image?, dockerfile?, buildArgs?, cpuCount?, memoryMB?, diskSizeMB?, startCmd?, readyCmd?, withS3FS?, tags?}` | `202` `{templateID, buildID, status, alias, aliases, names, cpuCount, memoryMB, diskSizeMB, createdAt}`; `409` on ID/alias conflict |
 | `POST /v3/templates/{templateID}/builds/{buildID}` | Empty or JSON object | `202` build-trigger acknowledgment for the queued build (`404` if unknown) |
 | `GET /v3/templates/{templateID}/builds/{buildID}/status` | Optional `?logsOffset=N` | `200` build info plus `logs`, `logEntries`, `logsOffset`, `manifestSHA256`, `bundleSHA256`, `bundleBytes`, `syncedNodes`, `syncErrors`, `updatedAt`, `finishedAt`, and optional `error`/`reason` |

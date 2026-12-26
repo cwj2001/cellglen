@@ -4,16 +4,151 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
+
+func TestBuilderServerOCIConfigAndStatus(t *testing.T) {
+	cfg, _ := builderRecoveryFixture(t)
+	registry := &OCIRegistryConfig{CredentialsFile: filepath.Join(cfg.WorkDir, "not-opened.json")}
+	cfg.Firecracker.VolumeSlots = 2
+	cfg.Firecracker.Balloon = &firecracker.BalloonConfig{AmountMiB: 64}
+	cfg.Firecracker.Vsock = true
+	for _, tc := range []struct {
+		name        string
+		runtime     string
+		top, nested *OCIRegistryConfig
+		native      bool
+	}{
+		{name: "default native", top: registry, native: true},
+		{name: "explicit native", runtime: "oci", nested: registry, native: true},
+		{name: "legacy docker", runtime: "docker", nested: registry},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := cfg
+			config.Firecracker.ContainerRuntime = tc.runtime
+			config.OCI, config.Firecracker.OCI = tc.top, tc.nested
+			daemon := startRecoveryBuilder(t, config, FakeBuilder{})
+			if got := daemon.limits; got.OCI != nil || got.Firecracker.OCI != registry {
+				t.Fatalf("effective daemon OCI config = %+v / %+v", got.OCI, got.Firecracker.OCI)
+			}
+			req := authorizedBuilderRequest(t.Context(), http.MethodGet, builderStatusPath, nil)
+			legacy := httptest.NewRecorder()
+			daemon.ServeHTTP(legacy, req)
+			var old struct {
+				BuilderID                  string
+				TotalSlots, AvailableSlots int
+				Draining                   bool
+			}
+			if err := decodeBuilderJSON(legacy.Body, maxBuilderStatus, &old); err != nil || old.BuilderID != cfg.ID {
+				t.Fatalf("legacy status decoder: %+v, %v", old, err)
+			}
+			resp := httptest.NewRecorder()
+			req.Header.Set(builderProfileHeader, "1")
+			daemon.ServeHTTP(resp, req)
+			if resp.Code != http.StatusOK {
+				t.Fatalf("status = %d: %s", resp.Code, resp.Body)
+			}
+			var got BuilderStatusResponse
+			if err := json.Unmarshal(resp.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			want := BuilderStatusResponse{
+				BuilderID: cfg.ID, TotalSlots: 2, AvailableSlots: 2,
+				Arch: runtime.GOARCH, OCINative: tc.native, VolumeSlots: 2, Balloon: true, Vsock: true,
+			}
+			if got != want {
+				t.Fatalf("daemon status = %+v, want %+v", got, want)
+			}
+		})
+	}
+	cfg.OCI, cfg.Firecracker.OCI = registry, registry
+	if _, err := newBuilderServer(cfg, FakeBuilder{}); err == nil {
+		t.Fatal("daemon accepted ambiguous OCI config")
+	}
+}
+
+func TestBuilderServerCloseClosesIdleRegistryConnection(t *testing.T) {
+	cfg, _ := builderRecoveryFixture(t)
+	registry, image, idle, closed := builderOCIRegistry(t)
+	cfg.Firecracker.OCI = registry
+	cfg.Firecracker.SlotMin, cfg.Firecracker.SlotMax = 1, 1
+	fc, err := newFirecrackerBuilderInJail(cfg.Firecracker, firecracker.JailConfig{Slots: 1}, buildVMInventory{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fc.Close()
+	daemon := startRecoveryBuilder(t, cfg, fc)
+	makeBuilderRegistryConnectionIdle(t, fc, image, idle)
+	if err := daemon.Close(); err != nil {
+		t.Fatal(err)
+	}
+	awaitBuilderSignal(t, closed, "daemon registry connection close")
+}
+
+func TestBuilderServerCloseCancelsAndJoinsAcceptedBuild(t *testing.T) {
+	cfg, _ := builderRecoveryFixture(t)
+	started, finished := make(chan struct{}), make(chan struct{})
+	daemon := startRecoveryBuilder(t, cfg, lifecycleBuilderFunc(func(ctx context.Context, _ BuildRequest, _ func(string)) (BuildArtifact, error) {
+		close(started)
+		<-ctx.Done()
+		close(finished)
+		return BuildArtifact{}, ctx.Err()
+	}))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	const request = `{"buildID":"job","spec":{"templateID":"app","baseImage":"alpine"}}`
+	handlerDone := make(chan struct{})
+	go func() {
+		defer close(handlerDone)
+		daemon.ServeHTTP(httptest.NewRecorder(), authorizedBuilderRequest(ctx, http.MethodPost, builderBuildsPath, strings.NewReader(request)))
+	}()
+	awaitBuilderSignal(t, started, "daemon build start")
+	closed := make(chan struct{})
+	var closeErr error
+	go func() {
+		defer close(closed)
+		closeErr = daemon.Close()
+	}()
+	awaitBuilderSignal(t, closed, "daemon close")
+	if closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	select {
+	case <-finished:
+	default:
+		t.Fatal("daemon Close returned before joining its accepted build")
+	}
+	awaitBuilderSignal(t, handlerDone, "returned build handler")
+	resp := httptest.NewRecorder()
+	daemon.ServeHTTP(resp, authorizedBuilderRequest(t.Context(), http.MethodPost, builderBuildsPath, strings.NewReader(request)))
+	if resp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("build after daemon close = %d: %s", resp.Code, resp.Body)
+	}
+}
+
+func authorizedBuilderRequest(ctx context.Context, method, path string, body io.Reader) *http.Request {
+	req := httptest.NewRequestWithContext(ctx, method, path, body)
+	peer := &x509.Certificate{Subject: pkix.Name{CommonName: "controller"}}
+	req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{peer}}, PeerCertificates: []*x509.Certificate{peer}}
+	return req
+}
 
 func TestBuilderServerRecoversLegacyWorkspaces(t *testing.T) {
 	cfg, bases := builderRecoveryFixture(t)
@@ -203,6 +338,11 @@ func startRecoveryBuilder(t *testing.T, cfg BuilderDaemonConfig, builder Builder
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := daemon.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	return daemon
 }
 

@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/oci"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 )
 
@@ -62,7 +64,25 @@ func (s *sandboxGateway) ociNow() time.Time {
 	return time.Now()
 }
 
-func (s *sandboxGateway) imageLookup(req TemplatePullRequest) (ociLookup, error) {
+func (s *Server) initOCIResolver(cfg templatebuild.Config) error {
+	registry := cfg.OCI
+	if cfg.Firecracker != nil && cfg.Firecracker.OCI != nil {
+		registry = cfg.Firecracker.OCI
+	}
+	opts, err := registry.ToOCIOptions()
+	if err != nil {
+		return err
+	}
+	client, err := oci.NewClient(opts)
+	if err != nil {
+		return fmt.Errorf("configure OCI resolver: %w", err)
+	}
+	s.ownedOCIClient = client
+	s.cfg.OCIImageResolver = templatebuild.NewClientOCIResolver(client)
+	return nil
+}
+
+func (s *sandboxGateway) imageLookup(ctx context.Context, req TemplatePullRequest) (ociLookup, error) {
 	image, err := templatebuild.NormalizeOCIImage(req.Image)
 	if err != nil {
 		return ociLookup{}, err
@@ -77,40 +97,57 @@ func (s *sandboxGateway) imageLookup(req TemplatePullRequest) (ociLookup, error)
 	if err != nil {
 		return ociLookup{}, err
 	}
-	_, digest, _ := strings.Cut(image, "@")
-	key := templatebuild.OCITemplateKey{Version: 1, ManifestDigest: digest, Arch: runtime.GOARCH, CPUCount: spec.CPUCount, MemoryMB: spec.MemoryMB, DiskSizeMB: spec.DiskSizeMB}
-	if fc := cfg.Firecracker; fc != nil {
-		key.VolumeSlots, key.Balloon, key.Vsock = fc.VolumeSlots, fc.Balloon != nil, fc.Vsock
+	profile := templatebuild.BuilderProfile{Arch: runtime.GOARCH}
+	if s.templateBuilds != nil {
+		profile, err = s.templateBuilds.BuilderProfile(ctx)
+		if err != nil {
+			return ociLookup{}, err
+		}
+	} else if fc := cfg.Firecracker; fc != nil {
+		profile.VolumeSlots, profile.Balloon, profile.Vsock = fc.VolumeSlots, fc.Balloon != nil, fc.Vsock
+		profile.OCINative = fc.OCINative()
 	}
-	return ociLookup{image, key}, nil
+	_, digest, _ := strings.Cut(image, "@")
+	return ociLookup{image, profile.ImageKey(spec, digest)}, nil
 }
 
 // A tag is never resolved on the create hot path. The durable mapping is a
 // hint only: its computed key and current managed publication must both match.
 func (s *sandboxGateway) cachedImage(ctx context.Context, ref ociLookup) (templatebuild.BuildRecord, error) {
 	key := ref.key
-	var mapped string
-	var observed time.Time
-	if key.ManifestDigest == "" {
-		observed = s.ociNow()
-		s.managedNamesMu.RLock()
-		cached := s.ociRefsCache[ref]
-		s.managedNamesMu.RUnlock()
-		if observed.Before(cached.observed.Add(ociRefTTL)) {
-			key.ManifestDigest = cached.digest
-		}
-		if key.ManifestDigest == "" {
-			metadata, ok := s.templateMetadata.(ociMetadata)
-			if !ok {
-				return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
-			}
-			var err error
-			key.ManifestDigest, mapped, err = metadata.LookupOCIRef(ctx, ref.image, key.Arch, key.GeometryKey())
-			if err != nil {
-				return templatebuild.BuildRecord{}, err
-			}
+	if key.ManifestDigest != "" {
+		// A platform manifest is already its own cache key. An index pin
+		// instead needs the same verified child mapping as a tag.
+		rec, err := s.cachedImageBuild(ctx, key, "")
+		if !errors.Is(err, templatebuild.ErrNotFound) {
+			return rec, err
 		}
 	}
+	observed := s.ociNow()
+	s.managedNamesMu.RLock()
+	cached := s.ociRefsCache[ref]
+	s.managedNamesMu.RUnlock()
+	if cached.digest != "" && observed.Before(cached.observed.Add(ociRefTTL)) {
+		key.ManifestDigest = cached.digest
+		return s.cachedImageBuild(ctx, key, "")
+	}
+	metadata, ok := s.templateMetadata.(ociMetadata)
+	if !ok {
+		return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
+	}
+	digest, mapped, err := metadata.LookupOCIRef(ctx, ref.image, key.Arch, key.GeometryKey())
+	if err != nil {
+		return templatebuild.BuildRecord{}, err
+	}
+	key.ManifestDigest = digest
+	rec, err := s.cachedImageBuild(ctx, key, mapped)
+	if err == nil {
+		s.cacheImageRef(ref, digest, observed)
+	}
+	return rec, err
+}
+
+func (s *sandboxGateway) cachedImageBuild(ctx context.Context, key templatebuild.OCITemplateKey, mapped string) (templatebuild.BuildRecord, error) {
 	id, err := templatebuild.ComputeOCITemplateID(key)
 	if err != nil || mapped != "" && mapped != id {
 		return templatebuild.BuildRecord{}, templatebuild.ErrConflict
@@ -122,20 +159,18 @@ func (s *sandboxGateway) cachedImage(ctx context.Context, ref ociLookup) (templa
 	if !matchesImageBuild(rec, id, key) {
 		return templatebuild.BuildRecord{}, templatebuild.ErrConflict
 	}
-	if mapped != "" {
-		s.cacheImageRef(ref, key.ManifestDigest, observed)
-	}
 	return rec, nil
 }
 
 func matchesImageBuild(rec templatebuild.BuildRecord, id string, k templatebuild.OCITemplateKey) bool {
 	p := rec.Spec
 	return p.TemplateID == id && p.Alias == id && p.CPUCount == k.CPUCount && p.MemoryMB == k.MemoryMB && p.DiskSizeMB == k.DiskSizeMB &&
-		strings.HasSuffix(p.BaseImage, "@"+k.ManifestDigest) && p.Preset == "" && p.Dockerfile == "" && len(p.BuildArgs) == 0 && !p.WithS3FS
+		strings.HasSuffix(p.BaseImage, "@"+k.ManifestDigest) && p.Preset == "" && p.Dockerfile == "" && len(p.BuildArgs) == 0 && !p.WithS3FS &&
+		p.StartCmd == "" && p.ReadyCmd == ""
 }
 
 func (s *sandboxGateway) cacheImageRef(ref ociLookup, digest string, observed time.Time) {
-	if !s.cacheTemplates || ref.key.ManifestDigest != "" {
+	if !s.cacheTemplates || ref.key.ManifestDigest == digest {
 		return
 	}
 	s.managedNamesMu.Lock()
@@ -172,8 +207,11 @@ func (s *sandboxGateway) importImage(ctx context.Context, ref ociLookup, refresh
 		var rec templatebuild.BuildRecord
 		resolve := func() error {
 			var err error
-			if !refresh {
+			if !refresh || ref.key.ManifestDigest != "" {
 				rec, err = s.cachedImage(work, ref)
+				if err == nil && refresh && rec.Status != templatebuild.StatusBuilding {
+					return rec.PublicationError()
+				}
 				if !errors.Is(err, templatebuild.ErrNotFound) {
 					return err
 				}
@@ -203,11 +241,19 @@ func (s *sandboxGateway) importImage(ctx context.Context, ref ociLookup, refresh
 func (s *sandboxGateway) pullImage(ctx context.Context, metadata ociMetadata, ref ociLookup) (templatebuild.BuildRecord, error) {
 	key, pinned := ref.key, ref.image
 	var err error
-	if key.ManifestDigest == "" {
-		resolver := s.cfg.OCIImageResolver
-		if resolver == nil {
-			resolver = templatebuild.DigestImageResolver{}
-		}
+	resolver := s.cfg.OCIImageResolver
+	registry := true
+	switch resolver.(type) {
+	case nil:
+		resolver = templatebuild.DigestImageResolver{}
+		registry = false
+	case templatebuild.DigestImageResolver, *templatebuild.DigestImageResolver:
+		registry = false
+	}
+	if (registry || key.Recipe != "") && key.Arch != "amd64" {
+		return templatebuild.BuildRecord{}, fmt.Errorf("%w: OCI registry resolution currently supports linux/amd64 only", templatebuild.ErrInvalidSpec)
+	}
+	if key.ManifestDigest == "" || registry {
 		// Bound registry I/O separately from waiting for the advisory lock
 		// and committing the shared reservation.
 		resolveCtx, cancel := context.WithTimeout(ctx, ociResolutionTimeout)
@@ -271,7 +317,7 @@ func (s *sandboxGateway) templatePull(w http.ResponseWriter, r *http.Request) {
 		templateBuildError(w, templatebuild.ErrInvalidSpec)
 		return
 	}
-	ref, err := s.imageLookup(req)
+	ref, err := s.imageLookup(r.Context(), req)
 	if err != nil {
 		templateBuildError(w, err)
 		return
@@ -331,7 +377,7 @@ func (r *createRequest) imageConflict() string {
 }
 
 func (s *sandboxGateway) resolveCreateImage(w http.ResponseWriter, ctx context.Context, request *createRequest) (templatebuild.BuildRecord, bool) {
-	ref, err := s.imageLookup(TemplatePullRequest{Image: request.Image, CPUCount: request.CPUCount, MemoryMB: request.MemoryMB, DiskSizeMB: request.DiskSizeMB})
+	ref, err := s.imageLookup(ctx, TemplatePullRequest{Image: request.Image, CPUCount: request.CPUCount, MemoryMB: request.MemoryMB, DiskSizeMB: request.DiskSizeMB})
 	if err != nil {
 		templateBuildError(w, err)
 		return templatebuild.BuildRecord{}, false
