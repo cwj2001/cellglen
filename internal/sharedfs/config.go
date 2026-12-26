@@ -127,10 +127,11 @@ type export struct {
 
 type grant struct {
 	*export
-	root     int // Borrowed export root or an owned, pinned subdirectory.
-	depth    int
-	prefix   string // Export-relative, with trailing slash; only for limit accounting under quota.mu.
-	readOnly bool
+	root      int // Borrowed export root or an owned, pinned subdirectory.
+	depth     int
+	prefix    string // Export-relative, with trailing slash; only for limit accounting under quota.mu.
+	readOnly  bool
+	sandboxID string // Trusted server identity, never parsed from a request.
 }
 
 // A Manager pins the operator's exports. All sandboxes granted the same
@@ -410,6 +411,7 @@ func (m *Manager) newServerLocked(id string, specs []firecracker.SharedDirMountS
 		if err != nil {
 			return nil, errors.Join(err, m.removeServerLocked(s))
 		}
+		g.sandboxID = s.id
 		e.refs++
 		s.grants[spec.Name] = g
 	}
@@ -460,6 +462,28 @@ func (m *Manager) SandboxActive(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.conns != nil && !s.paused
+}
+
+// SandboxPaused reports whether a registered sandbox has a live listener
+// with admission paused and all streams drained.
+func (m *Manager) SandboxPaused(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.servers[id]
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.paused || s.conns == nil || len(s.conns) != 0 || s.acceptDone == nil {
+		return false
+	}
+	select {
+	case <-s.acceptDone:
+		return false
+	default:
+		return true
+	}
 }
 
 func (m *Manager) StopSandbox(id string) error {

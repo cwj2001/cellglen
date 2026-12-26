@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -423,7 +424,7 @@ func TestCheckedOpenAndSetattrAfterReplacement(t *testing.T) {
 
 func TestOpenLimitSharedAcrossSandboxesNotExports(t *testing.T) {
 	m := manager(t, ExportConfig{Name: "data", HostPath: t.TempDir(), MaxOpenFiles: 1},
-		ExportConfig{Name: "other", HostPath: t.TempDir(), MaxOpenFiles: 2})
+		ExportConfig{Name: "other", HostPath: t.TempDir(), MaxOpenFiles: 3})
 	s, err := m.NewServer("one", append(grantFor("data", false), firecracker.SharedDirMountSpec{Name: "other", GuestPath: "/other"}))
 	must(t, err)
 	a, other := pipeClient(t, s), pipeClient(t, s)
@@ -450,6 +451,146 @@ func TestOpenLimitSharedAcrossSandboxesNotExports(t *testing.T) {
 	must(t, m.StopSandbox("two"))
 	_, err = a.Open("file", OpenFlagRdOnly)
 	must(t, err)
+}
+
+func TestSandboxOpenLimitAcrossStreamsAndSubPathReload(t *testing.T) {
+	root := t.TempDir()
+	must(t, os.Mkdir(root+"/scope", 0700))
+	cfg := ExportConfig{Name: "data", HostPath: root, MaxOpenFiles: 4}
+	m := manager(t, cfg)
+	noisy, err := m.NewServer("noisy", scopedGrant("data", "scope", false))
+	must(t, err)
+	a := pipeClient(t, noisy)
+	_, err = a.Hello("data")
+	must(t, err)
+
+	// Wait for this individual stream's teardown without stopping its sandbox.
+	host, guest := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- noisy.ServeConn(host) }()
+	other := NewClient(guest)
+	defer other.Close()
+	_, err = other.Hello("data")
+	must(t, err)
+	_, err = other.Open("missing", OpenFlagRdOnly)
+	wantErr(t, err, unix.ENOENT)
+	h, _, err := a.Create("seed", OpenFlagRdWr, 0600)
+	must(t, err)
+	_, err = other.Open(".", OpenFlagDirectory)
+	must(t, err)
+	_, _, err = a.Create("over", OpenFlagRdWr, 0600)
+	wantErr(t, err, unix.EMFILE)
+	_, err = a.Lookup("over")
+	wantErr(t, err, unix.ENOENT)
+
+	must(t, m.Reload(Config{}))
+	must(t, m.Reload(enabledExports(cfg)))
+	readOnly := cfg
+	readOnly.ReadOnly = true
+	must(t, m.Reload(enabledExports(readOnly)))
+	sibling := mount(t, m, "sibling", true)
+	r, err := sibling.Open("scope/seed", OpenFlagRdOnly)
+	must(t, err)
+	r2, err := sibling.Open("scope", OpenFlagDirectory)
+	must(t, err)
+	third := mount(t, m, "third", true)
+	_, err = third.Open("scope/seed", OpenFlagRdOnly)
+	wantErr(t, err, unix.EMFILE)
+
+	must(t, sibling.Release(r2))
+	_, err = a.Open("seed", OpenFlagRdOnly)
+	wantErr(t, err, unix.EMFILE) // The export has room; this sandbox does not.
+	must(t, other.Close())
+	must(t, <-done)
+	h2, err := a.Open("seed", OpenFlagRdOnly)
+	must(t, err)
+	must(t, a.Release(h2))
+	must(t, a.Release(h))
+	h, err = a.Open("seed", OpenFlagRdOnly)
+	must(t, err)
+	h2, err = a.Open("seed", OpenFlagRdOnly)
+	must(t, err)
+	must(t, m.StopSandbox("noisy")) // Releases both handles and this identity's count.
+	replacement := mount(t, m, "noisy", true)
+	_, err = replacement.Open("scope/seed", OpenFlagRdOnly)
+	must(t, err)
+	_, err = replacement.Open("scope/seed", OpenFlagRdOnly)
+	must(t, err)
+	must(t, sibling.Release(r))
+}
+
+func TestGuestModeFloorSurvivesHostUmaskAndRepin(t *testing.T) {
+	// Linux umask is process-wide; an isolated copy of this test binary can
+	// exercise a real restrictive umask without changing it for the suite.
+	const child = "CELLGLEN_SHAREDFS_TEST_MODE_UMASK"
+	if os.Getenv(child) == "" {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGuestModeFloorSurvivesHostUmaskAndRepin$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("restrictive umask subprocess: %v\n%s", err, out)
+		}
+		return
+	}
+
+	root := t.TempDir()
+	cfg := ExportConfig{Name: "data", HostPath: root}
+	m := manager(t, cfg)
+	c := mount(t, m, "vm", false)
+	checkMode := func(p string, got Attr, want uint32) {
+		t.Helper()
+		st, err := os.Stat(filepath.Join(root, p))
+		must(t, err)
+		if got.Mode&0777 != want || uint32(st.Mode().Perm()) != want {
+			t.Fatalf("%q permissions: guest %#o, host %#o, want %#o", p, got.Mode&0777, st.Mode().Perm(), want)
+		}
+	}
+
+	oldMask := unix.Umask(0777)
+	defer unix.Umask(oldMask)
+	rootAttr, err := c.Setattr(".", 0, Changes{Valid: SetMode, Mode: 0})
+	must(t, err)
+	checkMode(".", rootAttr, 0700)
+	dir, err := c.Mkdir("dir", 0011)
+	must(t, err)
+	checkMode("dir", dir, 0700)
+	leaf, err := c.Mkdir("dir/leaf", 0)
+	must(t, err)
+	checkMode("dir/leaf", leaf, 0700)
+	h, file, err := c.Create("dir/leaf/file", OpenFlagRdWr, 0)
+	must(t, err)
+	checkMode("dir/leaf/file", file, 0600)
+	file, err = c.Setattr("", h, Changes{Valid: SetMode, Mode: 0})
+	must(t, err)
+	checkMode("dir/leaf/file", file, 0600)
+	_, err = c.Write(h, 0, []byte("kept"))
+	must(t, err)
+	must(t, c.Release(h))
+
+	scoped, err := m.NewServer("scope", scopedGrant("data", "dir/leaf", false))
+	must(t, err)
+	view := pipeClient(t, scoped)
+	_, err = view.Hello("data")
+	must(t, err)
+	dir, err = c.Setattr("dir", 0, Changes{Valid: SetMode, Mode: 0}, dir.Ino)
+	must(t, err)
+	checkMode("dir", dir, 0700)
+	leaf, err = view.Setattr(".", 0, Changes{Valid: SetMode, Mode: 0}, leaf.Ino)
+	must(t, err)
+	checkMode("dir/leaf", leaf, 0700)
+	must(t, m.Close())
+
+	repinned := manager(t, cfg) // Re-scan the export and pin the same nested scope.
+	s, err := repinned.NewServer("scope", scopedGrant("data", "dir/leaf", false))
+	must(t, err)
+	view = pipeClient(t, s)
+	_, err = view.Hello("data")
+	must(t, err)
+	h, err = view.Open("file", OpenFlagRdWr, file.Ino)
+	must(t, err)
+	checkRead(t, view, h, "kept")
+	must(t, view.Release(h))
 }
 
 func TestRuntimeDepthAndInodeLimitsSurviveRestart(t *testing.T) {
@@ -537,6 +678,38 @@ func TestSessionIsolationLimitsAndDisconnect(t *testing.T) {
 	host, guest := net.Pipe()
 	defer guest.Close()
 	wantErr(t, s.ServeConn(host), unix.EMFILE)
+}
+
+func TestSandboxPausedRequiresLiveListener(t *testing.T) {
+	m := manager(t, ExportConfig{Name: "data", HostPath: t.TempDir()})
+	_, err := m.NewServer("grant", grantFor("data", false))
+	must(t, err)
+	if !m.SandboxActive("grant") {
+		t.Fatal("running grant lost active status")
+	}
+	must(t, m.SetSandboxPaused("grant", true))
+	if m.SandboxPaused("grant") {
+		t.Fatal("a grant without a listener is not pause proof")
+	}
+
+	_, err = m.ServeSandbox(t.Context(), "vm", filepath.Join(t.TempDir(), "sock"), grantFor("data", false))
+	must(t, err)
+	if m.SandboxPaused("vm") {
+		t.Fatal("running listener reported paused")
+	}
+	must(t, m.SetSandboxPaused("vm", true))
+	if !m.SandboxPaused("vm") || m.SandboxActive("vm") {
+		t.Fatal("live paused listener did not report paused")
+	}
+	must(t, m.SetSandboxPaused("vm", false))
+	if m.SandboxPaused("vm") || !m.SandboxActive("vm") {
+		t.Fatal("resumed listener still reported paused")
+	}
+	must(t, m.SetSandboxPaused("vm", true))
+	must(t, m.StopSandbox("vm"))
+	if m.SandboxPaused("vm") {
+		t.Fatal("stopped listener still reported paused")
+	}
 }
 
 func TestRawSocketLifetime(t *testing.T) {

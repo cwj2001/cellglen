@@ -180,7 +180,10 @@ func (f *Firecracker) ProveResidentPaused(ctx context.Context, i core.Instance) 
 	if record == nil || record.Run != run || (record.Phase != "paused" && record.Phase != "capture-intent" && record.Phase != "captured") {
 		return errors.New("platform-owned Firecracker pause ACK is not proven")
 	}
-	return f.fcVMState(ctx, i, "Paused")
+	if err := f.fcVMState(ctx, i, "Paused"); err != nil {
+		return err
+	}
+	return f.proveSharedFS(i.ID, record)
 }
 
 func (f *Firecracker) ProveResidentRunning(ctx context.Context, i core.Instance) error {
@@ -195,7 +198,7 @@ func (f *Firecracker) ProveResidentRunning(ctx context.Context, i core.Instance)
 	if err := f.fcVMState(ctx, i, "Running"); err != nil {
 		return err
 	}
-	if err := f.proveSharedFS(i.ID); err != nil {
+	if err := f.proveSharedFS(i.ID, nil); err != nil {
 		return err
 	}
 	return f.w.expect(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, http.StatusNoContent)

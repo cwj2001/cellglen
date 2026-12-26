@@ -103,6 +103,7 @@ func TestOverlappingSubPathsSharePolicyAndKeepTheirPins(t *testing.T) {
 	must(t, os.Mkdir(root+"/team/app/reports", 0700))
 	must(t, os.WriteFile(root+"/team/app/reports/out", []byte("replaced"), 0600))
 	must(t, m.Reload(enabledExports(cfg)))
+	must(t, reports.Release(h))
 	fresh, err := reports.Open("out", OpenFlagRdOnly)
 	must(t, err)
 	checkRead(t, reports, fresh, "ok")

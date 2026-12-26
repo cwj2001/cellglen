@@ -126,12 +126,22 @@ func (f *Firecracker) sharedFSActive(id string) bool {
 	return m != nil && m.SandboxActive(id)
 }
 
-func (f *Firecracker) proveSharedFS(id string) error {
+func (f *Firecracker) proveSharedFS(id string, paused *suspensionWitness) error {
 	n, err := f.readNetwork(id)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if len(n.SharedDirs) != 0 && !f.sharedFSActive(id) {
+	if paused != nil && (!slices.Equal(n.SharedDirs, paused.SharedDirs) ||
+		len(n.SharedDirs) != 0 && n.Index != paused.SharedFSSlot) {
+		return errors.New("Firecracker paused shared directory grants changed")
+	}
+	if len(n.SharedDirs) == 0 {
+		return nil
+	}
+	// A paused listener must still own the jail's socket, but must not
+	// admit streams. Never unpause it just to prove residency.
+	m := f.sharedFS.Load()
+	if m == nil || paused != nil && !m.SandboxPaused(id) || paused == nil && !m.SandboxActive(id) {
 		return errors.New("Firecracker shared directory listener unavailable")
 	}
 	return nil

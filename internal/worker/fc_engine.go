@@ -1881,7 +1881,7 @@ func (f *Firecracker) ProveInstance(ctx context.Context, i core.Instance, s core
 	if !ok {
 		return errors.New("Firecracker instance is absent")
 	}
-	if e = f.proveSharedFS(i.ID); e != nil {
+	if e = f.proveSharedFS(i.ID, nil); e != nil {
 		return e
 	}
 	if e = f.w.expect(ctx, i, http.MethodGet, "/health", i.AccessToken, nil, 204); e != nil {

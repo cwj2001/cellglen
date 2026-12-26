@@ -117,6 +117,32 @@ func TestBootstrapSharedFSOmitsHostSubPath(t *testing.T) {
 	}
 }
 
+func TestPausedSharedFSRequiresRetainedListener(t *testing.T) {
+	ctx := t.Context()
+	f, _, i := fcCycleFixture(t)
+	n, err := f.readNetwork(i.ID)
+	fcMust(t, err)
+	n.SharedDirs = []firecracker.SharedDirMountSpec{{Name: "data", GuestPath: "/mnt/data", ReadOnly: true}}
+	fcMust(t, f.writeNetwork(i.ID, n))
+	cfg := sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{sharedfs.DefaultExportConfig("data", t.TempDir())}}
+	fcMust(t, f.ReloadSharedFS(cfg))
+	defer f.CloseSharedFS()
+	fcMust(t, f.startSharedFSForVM(ctx, i.ID, n.SharedDirs))
+	fcMust(t, f.PauseResident(ctx, i, SuspensionIntent{Origin: "ready", FreezeKey: "pause", OperationKey: "pause"}))
+	fcMust(t, f.ProveResidentPaused(ctx, i))
+	if f.sharedFSActive(i.ID) {
+		t.Fatal("proof reopened a paused listener")
+	}
+
+	// Restarting the manager restores the export, not the socket inode
+	// bind-mounted in this VMM's jail.
+	fcMust(t, f.CloseSharedFS())
+	fcMust(t, f.ReloadSharedFS(cfg))
+	if err := f.ProveResidentPaused(ctx, i); err == nil || !strings.Contains(err.Error(), "listener unavailable") {
+		t.Fatalf("proved resident with a dead listener: %v", err)
+	}
+}
+
 func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 	for _, tc := range []struct {
 		name                         string
