@@ -24,6 +24,11 @@ const noLinks = unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS
 
 const maxDirDepth = firecracker.MaxSharedDirDepth // The export root is depth zero.
 
+const (
+	ownerDirMode  = 0700
+	ownerFileMode = 0600
+)
+
 // Only trusted, canonical configuration paths are absolute. Never fall back
 // to openat on kernels without openat2, including during the initial scan.
 func pinDir(p string) (int, error) {
@@ -470,15 +475,33 @@ func (c *stream) dispatch(r request, b *message) error {
 		if c.depth+dirDepth(p) > maxDirDepth {
 			return unix.EOVERFLOW
 		}
-		if err := unix.Mkdirat(fd, path.Base(p), r.mode&0777); err != nil {
+		name := path.Base(p)
+		if err := unix.Mkdirat(fd, name, r.mode&0777|ownerDirMode); err != nil {
 			return err
 		}
 		c.quota.charge(0, 1)
-		e, err := c.lstat(p, false)
+		dir, err := openPinned(fd, name, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 		if err != nil {
 			return err
 		}
-		b.fixed(attr(&e.st))
+		defer unix.Close(dir)
+		st, err := statFD(dir)
+		if err != nil {
+			return err
+		}
+		if st.Mode&ownerDirMode != ownerDirMode {
+			// The host umask (or an inherited ACL) can mask owner bits.
+			// Use the pin even if permissions prevent opening an I/O fd;
+			// fchmodat with AT_EMPTY_PATH requires a newer Linux kernel.
+			if err := unix.Chmod(fmt.Sprintf("/proc/self/fd/%d", dir), st.Mode&07777|ownerDirMode); err != nil {
+				return err
+			}
+			st, err = statFD(dir)
+			if err != nil {
+				return err
+			}
+		}
+		b.fixed(attr(&st))
 	case opUnlink, opRmdir, opRename:
 		return c.changeName(r)
 	case opStatfs:
@@ -580,10 +603,11 @@ func (c *stream) target(r request) (entry, error) {
 	}
 	resize := r.flags&OpenFlagTrunc != 0 || r.changes.Valid&SetSize != 0
 	for {
-		// Check this grant's own limit against the shared count, including
-		// after a wait. The lock reserves the slot until publication.
-		if (r.op == opOpen || r.op == opCreate) && c.quota.openFiles >= c.cfg.MaxOpenFiles {
-			return entry{}, unix.EMFILE
+		// A wait drops the lock, so check both limits again on retry.
+		if r.op == opOpen || r.op == opCreate {
+			if err := c.quota.checkOpen(c.sandboxID, c.cfg.MaxOpenFiles); err != nil {
+				return entry{}, err
+			}
 		}
 		var e entry
 		var err error
@@ -619,12 +643,18 @@ func (c *stream) open(r request, b *message) error {
 		if err := c.quota.check(0, 1); err != nil {
 			return err
 		}
-		fd, err = c.openAt(e.path, openFlags|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, r.mode)
+		fd, err = c.openAt(e.path, openFlags|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, r.mode|ownerFileMode)
 		if err != nil {
 			return err
 		}
 		c.quota.charge(0, 1)
 		st, err = statFD(fd)
+		if err == nil && st.Mode&ownerFileMode != ownerFileMode {
+			// Restore only the owner floor after the host umask or ACL.
+			if err = unix.Fchmod(fd, st.Mode&0777|ownerFileMode); err == nil {
+				st, err = statFD(fd)
+			}
+		}
 	case err != nil:
 		return err
 	case create && r.flags&OpenFlagExcl != 0:
@@ -657,7 +687,7 @@ func (c *stream) open(r request, b *message) error {
 		}
 		f.refs++
 	}
-	c.quota.openFiles++
+	c.quota.opened(c.sandboxID)
 	b.u64(c.next)
 	if create {
 		b.fixed(attr(&st))
@@ -751,7 +781,11 @@ func (c *stream) setattr(r request, st unix.Stat_t) (unix.Stat_t, error) {
 		}
 	}
 	if v.Valid&SetMode != 0 {
-		if err := unix.Fchmod(fd, v.Mode&0777); err != nil {
+		minimum := uint32(ownerFileMode)
+		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			minimum = ownerDirMode
+		}
+		if err := unix.Fchmod(fd, v.Mode&0777|minimum); err != nil {
 			return st, err
 		}
 	}

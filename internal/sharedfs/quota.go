@@ -15,6 +15,7 @@ type QuotaTracker struct {
 	bytes, inodes       int64
 	maxBytes, maxInodes int64
 	openFiles           int
+	openFilesBySandbox  map[string]int
 	// An unlinked file still consumes storage until its last handle closes.
 	open   map[uint64]*openInode
 	scopes map[*grant]struct{} // Subdirectory pins whose depth can change on rename.
@@ -42,6 +43,33 @@ func (q *QuotaTracker) waitWriter(ino uint64) bool {
 		f.idle.Wait()
 	}
 	return true
+}
+
+// A single sandbox can use at most half the export's handles, rounded up so
+// that even a one-handle export remains usable. Every policy checks against
+// the shared counts, including on live read-only views after a reload.
+func (q *QuotaTracker) checkOpen(sandboxID string, exportLimit int) error {
+	if q.openFiles >= exportLimit || q.openFilesBySandbox[sandboxID] >= exportLimit/2+exportLimit%2 {
+		return syscall.EMFILE
+	}
+	return nil
+}
+
+func (q *QuotaTracker) opened(sandboxID string) {
+	if q.openFilesBySandbox == nil {
+		q.openFilesBySandbox = make(map[string]int)
+	}
+	q.openFilesBySandbox[sandboxID]++
+	q.openFiles++
+}
+
+func (q *QuotaTracker) closed(sandboxID string) {
+	if n := q.openFilesBySandbox[sandboxID]; n == 1 {
+		delete(q.openFilesBySandbox, sandboxID)
+	} else {
+		q.openFilesBySandbox[sandboxID] = n - 1
+	}
+	q.openFiles--
 }
 
 func (q *QuotaTracker) check(bytes, inodes int64) error {

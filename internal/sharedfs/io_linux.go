@@ -145,7 +145,7 @@ func (c *stream) closeHandle(h *handle) error {
 	q.mu.Unlock()
 	err := unix.Close(h.fd)
 	q.mu.Lock()
-	q.openFiles--
+	q.closed(c.sandboxID)
 	q.mu.Unlock()
 	return err
 }
