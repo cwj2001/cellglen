@@ -55,6 +55,9 @@ func ipBatch(commands string) error {
 	return nil
 }
 func nft(script string) error {
+	if script == "" {
+		return errors.New("refusing empty nftables transaction")
+	}
 	c := exec.Command("nft", "-f", "-")
 	c.Stdin = strings.NewReader(script)
 	out, err := c.CombinedOutput()
