@@ -286,9 +286,12 @@ func (h Handler) resolveSelected(w http.ResponseWriter, id string) (DataTarget, 
 		return node, true
 	}
 	var refusal *guestproxy.Error
-	if errors.As(err, &refusal) && refusal.Status == http.StatusNotFound {
+	switch {
+	case errors.Is(err, errIdentityUnavailable):
+		reject(w, errIdentityUnavailable.Status, errIdentityUnavailable.Message)
+	case errors.As(err, &refusal) && refusal.Status == http.StatusNotFound:
 		reject(w, http.StatusNotFound, "sandbox not found")
-	} else {
+	default:
 		reject(w, http.StatusUnauthorized, "invalid sandbox credentials")
 	}
 	return nil, false

@@ -2,6 +2,7 @@ package datagateway
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -11,8 +12,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
@@ -22,6 +25,40 @@ func nodeSandboxID(t *testing.T, cluster string, n Node) string {
 	id, err := core.NewExecutionID(core.ExecutionRouteTag(n.ID, n.Incarnation, cluster), false)
 	must(t, err)
 	return id
+}
+
+func TestNonStreamDirectoriesDoNotExpire(t *testing.T) {
+	for _, mode := range []string{"static", "postgres"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg, _, _ := gatewayConfig(t)
+				cfg.DirectoryMode = mode
+				if mode == "postgres" {
+					cfg.PostgresDSNFile = filepath.Join(t.TempDir(), "not-read-by-gateway.dsn")
+				}
+				g, err := New(cfg)
+				must(t, err)
+				defer g.Close()
+				id := nodeSandboxID(t, cfg.ClusterID, cfg.Nodes[0])
+				target, err := g.resolve(id)
+				must(t, err)
+				time.Sleep(2 * controlstreams.MaxIdentitySnapshotTTL)
+				got, err := g.resolve(id)
+				if err != nil || got != target {
+					t.Fatalf("%s directory lost its configured route: %v", mode, err)
+				}
+				res := httptest.NewRecorder()
+				g.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/readyz?verbose", nil))
+				var probe struct {
+					Checks map[string]bool `json:"checks"`
+				}
+				must(t, json.Unmarshal(res.Body.Bytes(), &probe))
+				if _, streamCheck := probe.Checks["identity"]; res.Code != http.StatusOK || streamCheck {
+					t.Fatalf("%s readiness changed: %d %v", mode, res.Code, probe.Checks)
+				}
+			})
+		})
+	}
 }
 
 func TestSetNodesRouteRefresh(t *testing.T) {

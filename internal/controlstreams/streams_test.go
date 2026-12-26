@@ -61,6 +61,89 @@ func TestSignedIdentityRotationAndIsolation(t *testing.T) {
 	}
 }
 
+func TestVerifyFreshIdentityExpiry(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]string{"k": base64.StdEncoding.EncodeToString(pub)}
+	issued := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	expires := issued.Add(MaxIdentitySnapshotTTL)
+	s := IdentityTopologySnapshot{SchemaVersion: 1, ClusterID: "c", Revision: 7, IssuedAt: issued, ExpiresAt: &expires, SignerKeyID: "k"}
+	if err := s.Sign(priv); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		now  time.Time
+		want error
+	}{
+		{"future beyond skew", issued.Add(-MaxClockSkew - time.Nanosecond), ErrIdentitySnapshotNotYetValid},
+		{"future at skew bound", issued.Add(-MaxClockSkew), nil},
+		{"just before expiry", expires.Add(-time.Nanosecond), nil},
+		{"at expiry", expires, ErrIdentitySnapshotExpired},
+		{"within skew after expiry", expires.Add(time.Nanosecond), ErrIdentitySnapshotExpired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := s.VerifyFresh(keys, "c", tc.now, MaxClockSkew, IdentitySnapshotTTL); !errors.Is(err, tc.want) {
+				t.Fatalf("VerifyFresh: got %v, want %v", err, tc.want)
+			}
+		})
+	}
+	for _, badExpiry := range []time.Time{issued.Add(-time.Nanosecond), issued, expires.Add(time.Nanosecond)} {
+		bad := s
+		bad.ExpiresAt = &badExpiry
+		if err := bad.Sign(priv); err == nil {
+			t.Errorf("signed invalid expiry %s", badExpiry)
+		}
+		// Even an authenticated publisher cannot bypass the structure checks.
+		bad.Signature = nil
+		wire, err := json.Marshal(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bad.Signature = ed25519.Sign(priv, wire)
+		if err := bad.Verify(keys, "c"); err == nil {
+			t.Errorf("verified invalid expiry %s", badExpiry)
+		}
+	}
+	for _, tamperedExpiry := range []*time.Time{nil, new(expires.Add(-time.Second))} {
+		tampered := s
+		tampered.ExpiresAt = tamperedExpiry
+		if err := tampered.VerifyFresh(keys, "c", issued, MaxClockSkew, IdentitySnapshotTTL); err == nil {
+			t.Error("expiry was removed or changed without invalidating the signature")
+		}
+	}
+}
+
+func TestLegacySignedIdentityWireAndFreshness(t *testing.T) {
+	const legacy = `{"directoryRevision":3,"schemaVersion":1,"clusterId":"c","revision":8,"issuedAt":"2026-01-01T00:00:00Z","controlPlaneUrls":["https://controller.example"],"controllerIdentities":[{"commonName":"controller"}],"nodeDirectory":null,"fencedIncarnations":{"worker":"old-inc"},"revokedSerials":["7"],"signerKeyId":"k"}`
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s IdentityTopologySnapshot
+	if err := json.Unmarshal([]byte(legacy), &s); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(s)
+	if err != nil || string(wire) != legacy {
+		t.Fatalf("legacy bytes changed: %s (%v)", wire, err)
+	}
+	s.Signature = ed25519.Sign(priv, []byte(legacy))
+	keys := map[string]string{"k": base64.StdEncoding.EncodeToString(pub)}
+	if err := s.Verify(keys, "c"); err != nil {
+		t.Fatalf("legacy signed LKG is unreadable: %v", err)
+	}
+	bound := s.IssuedAt.Add(IdentitySnapshotTTL)
+	if err := s.VerifyFresh(keys, "c", bound.Add(-time.Nanosecond), MaxClockSkew, IdentitySnapshotTTL); err != nil {
+		t.Fatalf("legacy snapshot within its TTL rejected: %v", err)
+	}
+	if err := s.VerifyFresh(keys, "c", bound, MaxClockSkew, IdentitySnapshotTTL); !errors.Is(err, ErrIdentitySnapshotExpired) {
+		t.Fatalf("legacy replay at TTL accepted: %v", err)
+	}
+}
+
 func TestPolicyOverlayClearsListsAndRetainsBounds(t *testing.T) {
 	h := Heads{}
 	for i, raw := range []string{`{"scope":{"kind":"cluster"},"dataPlane":{"publicAppPorts":[8080]},"governance":{"maxInstances":100,"maxTimeoutSeconds":900}}`, `{"scope":{"kind":"canary","selector":{"zone":"west"}},"dataPlane":{"publicAppPorts":[]},"governance":{"maxInstances":4}}`, `{"scope":{"kind":"node","nodeId":"a"},"governance":{"maxInstances":2}}`} {

@@ -15,7 +15,17 @@ import (
 	"time"
 )
 
-const DefaultSignerKeyID = "default"
+const (
+	DefaultSignerKeyID     = "default"
+	IdentitySnapshotTTL    = 5 * time.Minute
+	MaxIdentitySnapshotTTL = time.Hour
+	MaxClockSkew           = 30 * time.Second
+)
+
+var (
+	ErrIdentitySnapshotNotYetValid = errors.New("identity snapshot issued in the future")
+	ErrIdentitySnapshotExpired     = errors.New("identity snapshot expired")
+)
 
 var name = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$`)
 
@@ -203,6 +213,9 @@ func (s IdentityTopologySnapshot) signingBytes() ([]byte, error) {
 	if s.SchemaVersion != 1 || s.ClusterID == "" || s.Revision == 0 || s.IssuedAt.IsZero() || !name.MatchString(s.SignerKeyID) {
 		return nil, errors.New("invalid identity stream envelope")
 	}
+	if s.ExpiresAt != nil && (!s.ExpiresAt.After(s.IssuedAt) || s.ExpiresAt.Sub(s.IssuedAt) > MaxIdentitySnapshotTTL) {
+		return nil, errors.New("invalid identity stream expiry")
+	}
 	if err := s.ValidateRoles(); err != nil {
 		return nil, err
 	}
@@ -222,6 +235,7 @@ func (s *IdentityTopologySnapshot) Sign(key ed25519.PrivateKey) error {
 	return nil
 }
 
+// Verify checks authenticity and structure without applying a freshness policy.
 func (s IdentityTopologySnapshot) Verify(keys map[string]string, cluster string) error {
 	key, err := base64.StdEncoding.DecodeString(keys[s.SignerKeyID])
 	if s.ClusterID != cluster || err != nil || len(key) != ed25519.PublicKeySize {
@@ -230,6 +244,28 @@ func (s IdentityTopologySnapshot) Verify(keys map[string]string, cluster string)
 	b, err := s.signingBytes()
 	if err != nil || !ed25519.Verify(key, b, s.Signature) {
 		return errors.New("invalid identity stream signature")
+	}
+	return nil
+}
+
+// EffectiveExpiresAt falls back to the signed issuance time for legacy snapshots.
+func (s IdentityTopologySnapshot) EffectiveExpiresAt(legacyTTL time.Duration) time.Time {
+	if s.ExpiresAt != nil {
+		return *s.ExpiresAt
+	}
+	return s.IssuedAt.Add(legacyTTL)
+}
+
+// VerifyFresh authenticates a network snapshot and checks its validity at now.
+func (s IdentityTopologySnapshot) VerifyFresh(keys map[string]string, cluster string, now time.Time, maxSkew, legacyTTL time.Duration) error {
+	if err := s.Verify(keys, cluster); err != nil {
+		return err
+	}
+	if s.IssuedAt.After(now.Add(maxSkew)) {
+		return ErrIdentitySnapshotNotYetValid
+	}
+	if !now.Before(s.EffectiveExpiresAt(legacyTTL)) {
+		return ErrIdentitySnapshotExpired
 	}
 	return nil
 }

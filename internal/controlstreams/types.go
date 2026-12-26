@@ -22,6 +22,7 @@ type IdentityTopologySnapshot struct {
 	ClusterID             string             `json:"clusterId"`
 	Revision              uint64             `json:"revision"` // Monotonic, strictly increasing.
 	IssuedAt              time.Time          `json:"issuedAt"`
+	ExpiresAt             *time.Time         `json:"expiresAt,omitempty"`
 	ControlPlaneURLs      []string           `json:"controlPlaneUrls,omitempty"`
 	ControllerIdentities  []RoleIdentity     `json:"controllerIdentities,omitempty"` // Dual-identity rotation / SPIFFE SAN.
 	DataGatewayIdentities []RoleIdentity     `json:"dataGatewayIdentities,omitempty"`

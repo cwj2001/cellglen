@@ -6,14 +6,19 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
+	"maps"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -292,6 +297,10 @@ func (c streamTestController) handler(t *testing.T, ctx context.Context, cfg Con
 		}
 		select {
 		case v := <-p.reply:
+			if status, ok := v.(int); ok {
+				w.WriteHeader(status)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(v)
 		case <-ctx.Done():
@@ -333,6 +342,7 @@ func directoryRevision(t *testing.T, cfg Config, key ed25519.PrivateKey, revisio
 		DataGatewayIdentities: []controlstreams.RoleIdentity{{CommonName: cfg.GatewayIdentity}},
 		NodeDirectory:         []controlstreams.NodeDirectoryRow{{NodeID: node.ID, Identity: node.Identity, Incarnation: node.Incarnation, URL: node.URL}},
 	}
+	s.ExpiresAt = new(s.IssuedAt.Add(controlstreams.IdentitySnapshotTTL))
 	must(t, s.Sign(key))
 	return s
 }
@@ -347,6 +357,283 @@ func streamResponse(t *testing.T, client *http.Client, r *http.Request, want int
 	if res.StatusCode != want {
 		body, _ := io.ReadAll(res.Body)
 		t.Fatalf("got HTTP %d, want %d (%s)", res.StatusCode, want, body)
+	}
+}
+
+func checkGatewayIdentityReadiness(t *testing.T, g *Gateway, status int, fresh bool) {
+	t.Helper()
+	res := httptest.NewRecorder()
+	g.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/readyz?verbose", nil))
+	var probe struct {
+		Checks map[string]bool `json:"checks"`
+	}
+	must(t, json.Unmarshal(res.Body.Bytes(), &probe))
+	identity, present := probe.Checks["identity"]
+	if res.Code != status || !present || identity != fresh {
+		t.Fatalf("readiness = %d %v, want %d identity=%t", res.Code, probe.Checks, status, fresh)
+	}
+}
+
+func checkExpiredGatewayHTTP(t *testing.T, g *Gateway, id string) {
+	t.Helper()
+	res := httptest.NewRecorder()
+	g.ServeHTTP(res, dataRequest(t, t.Context(), http.MethodGet, "https://gateway.example/health", id))
+	if res.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unfresh gateway HTTP route returned %d: %s", res.Code, res.Body)
+	}
+}
+
+func TestGatewayExpiredIdentityBootRetainsReconnectMetadata(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "signed expiry"
+		if legacy {
+			name = "legacy TTL"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg, _, key := controllerGatewayConfig(t)
+			node := Node{ID: "worker", Identity: "worker", Incarnation: "inc", URL: "https://worker.example"}
+			id := nodeSandboxID(t, cfg.ClusterID, node)
+			cached := directoryRevision(t, cfg, key, 8, node)
+			cached.IssuedAt = time.Now().Add(-2 * controlstreams.IdentitySnapshotTTL)
+			if legacy {
+				cached.ExpiresAt = nil
+			} else {
+				cached.ExpiresAt = new(cached.IssuedAt.Add(controlstreams.IdentitySnapshotTTL))
+			}
+			cached.ControlPlaneURLs = []string{"https://rotated.example"}
+			cached.ControllerIdentities = []controlstreams.RoleIdentity{{CommonName: "rotated-controller"}}
+			cached.RevokedSerials = []string{"2"}
+			must(t, cached.Sign(key))
+			must(t, controlstreams.SaveLKG(cfg.LKGDir, identityLKG, cached))
+
+			g, err := New(cfg)
+			must(t, err)
+			defer g.Close()
+			checkGatewayIdentityReadiness(t, g, http.StatusServiceUnavailable, false)
+			checkExpiredGatewayHTTP(t, g, id)
+			if len(g.directory.Load().nodes) != 0 || !slices.Equal(g.controllerURLs(), cached.ControlPlaneURLs) || g.identityRevision() != 8 {
+				t.Fatal("stale boot did not isolate routes from the reconnect cursor and origins")
+			}
+			controller := &x509.Certificate{Subject: pkix.Name{CommonName: "rotated-controller"}, SerialNumber: big.NewInt(1)}
+			if !g.controllerMatches(controller) {
+				t.Fatal("lost rotated controller role on stale boot")
+			}
+			controller.SerialNumber = big.NewInt(2)
+			if g.controllerMatches(controller) {
+				t.Fatal("stale boot ignored the cached controller revocation")
+			}
+
+			replay := cached
+			replay.Revision++
+			must(t, replay.Sign(key))
+			if err := g.installIdentity(replay, true); !errors.Is(err, controlstreams.ErrIdentitySnapshotExpired) {
+				t.Fatalf("expired network replay: got %v", err)
+			}
+			future := directoryRevision(t, cfg, key, 9, node)
+			future.IssuedAt = time.Now().Add(time.Minute)
+			future.ExpiresAt = new(future.IssuedAt.Add(controlstreams.IdentitySnapshotTTL))
+			must(t, future.Sign(key))
+			if err := g.installIdentity(future, true); !errors.Is(err, controlstreams.ErrIdentitySnapshotNotYetValid) {
+				t.Fatalf("future-issued network snapshot: got %v", err)
+			}
+			var saved controlstreams.IdentityTopologySnapshot
+			must(t, controlstreams.LoadLKG(cfg.LKGDir, identityLKG, &saved))
+			if saved.Revision != 8 || g.identityRevision() != 8 {
+				t.Fatal("rejected snapshot advanced the reconnect cursor")
+			}
+
+			fresh := directoryRevision(t, cfg, key, 9, node)
+			must(t, g.installIdentity(fresh, true))
+			checkGatewayIdentityReadiness(t, g, http.StatusOK, true)
+			_, err = g.resolve(id)
+			must(t, err)
+		})
+	}
+}
+
+func TestGatewayIdentityExpiryDuringWatchAndRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, ca, key := controllerGatewayConfig(t)
+		cfg.ControlPlaneURLs, cfg.LKGDir = []string{"https://controller"}, ""
+		cfg.TCPDomain, cfg.TCPTLSListen = "tcp.example", "127.0.0.1:0"
+		leaf := ca.identity("*.tcp.example")
+		cfg.TCPTLS = &PublicTLS{CertFile: leaf.CertFile, KeyFile: leaf.KeyFile}
+		g, err := New(cfg)
+		must(t, err)
+		defer g.Close()
+
+		controller := streamTestController{identity: make(chan controllerPoll), policy: make(chan controllerPoll)}
+		listener := &drainTestListener{incoming: make(chan net.Conn), closed: make(chan struct{})}
+		controllerTLS, err := nodeagent.ServerTLS(ca.identity("controller"))
+		must(t, err)
+		controllerTLS.ClientAuth = tls.RequireAndVerifyClientCert
+		server := &http.Server{Handler: controller.handler(t, t.Context(), cfg), TLSConfig: controllerTLS}
+		defer server.Close()
+		go server.ServeTLS(listener, "", "")
+		g.control.transport.DialContext = listener.dial
+		ctx, cancel := context.WithCancel(t.Context())
+		var streams sync.WaitGroup
+		defer func() {
+			cancel()
+			streams.Wait()
+		}()
+		g.startControllerStreams(ctx, &streams)
+
+		node := Node{ID: "worker", Identity: "worker", Incarnation: "inc", URL: "https://worker.example"}
+		id := nodeSandboxID(t, cfg.ClusterID, node)
+		checkTCP := func(want error) {
+			t.Helper()
+			// Synctest's clock starts before the TCP-SNI wire epoch.
+			exp := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+			host, err := guestproxy.MintTCPSNIHost("owner-token", id, 6379, cfg.TCPDomain, exp)
+			must(t, err)
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			done := make(chan error, 1)
+			go func() {
+				defer serverConn.Close()
+				_, _, _, err := g.data.handshakeTCP(ctx, serverConn, func() string { return cfg.TCPDomain }, &tls.Config{GetCertificate: g.tcpCert.GetCertificate, MinVersion: tls.VersionTLS13})
+				done <- err
+			}()
+			client := tls.Client(clientConn, &tls.Config{RootCAs: ca.roots, ServerName: host, MinVersion: tls.VersionTLS13})
+			clientErr, serverErr := client.HandshakeContext(ctx), <-done
+			if !errors.Is(serverErr, want) || (clientErr == nil) != (want == nil) {
+				t.Fatalf("TCP TLS route: client %v, gateway %v, want gateway %v", clientErr, serverErr, want)
+			}
+		}
+		checkGatewayIdentityReadiness(t, g, http.StatusServiceUnavailable, false)
+		checkExpiredGatewayHTTP(t, g, id)
+		initial := directoryRevision(t, cfg, key, 1, node)
+		initial.ExpiresAt = new(initial.IssuedAt.Add(3 * time.Second))
+		must(t, initial.Sign(key))
+		awaitControllerPoll(t, controller.identity, "0").reply <- initial
+		poll := awaitControllerPoll(t, controller.identity, "1")
+		checkGatewayIdentityReadiness(t, g, http.StatusOK, true)
+		checkTCP(nil)
+		target, err := g.resolve(id)
+		must(t, err)
+		tunnel := target.(*nodeagent.DataClient).TCPRouteContext()
+		old := g.directory.Load()
+
+		renewed := directoryRevision(t, cfg, key, 2, node)
+		renewed.ExpiresAt = new(renewed.IssuedAt.Add(15 * time.Second))
+		must(t, renewed.Sign(key))
+		poll.reply <- renewed
+		poll = awaitControllerPoll(t, controller.identity, "2")
+		time.Sleep(time.Until(*initial.ExpiresAt))
+		g.expireIdentity(old) // The old timer could already have been dispatched when stopped.
+		got, err := g.resolve(id)
+		if err != nil || got != target || tunnel.Err() != nil {
+			t.Fatalf("earlier timer invalidated an uninterrupted renewal: target=%v err=%v revoked=%v", got != nil, err, tunnel.Err())
+		}
+
+		time.Sleep(time.Until(*renewed.ExpiresAt) - 2*time.Second)
+		poll.reply <- http.StatusNotModified
+		poll = awaitControllerPoll(t, controller.identity, "2")
+		checkGatewayIdentityReadiness(t, g, http.StatusOK, true)
+		// Expiration must retire the route even while a directory writer is busy.
+		func() {
+			g.directoryMu.Lock()
+			defer g.directoryMu.Unlock()
+			time.Sleep(time.Until(*renewed.ExpiresAt))
+			synctest.Wait()
+			if tunnel.Err() == nil {
+				t.Fatal("expired identity left the active TCP route open")
+			}
+		}()
+		checkGatewayIdentityReadiness(t, g, http.StatusServiceUnavailable, false)
+		checkExpiredGatewayHTTP(t, g, id)
+		checkTCP(errIdentityUnavailable)
+		if len(g.directory.Load().nodes) != 0 {
+			t.Fatal("expiry did not retire cached node clients")
+		}
+
+		poll.reply <- directoryRevision(t, cfg, key, 3, node)
+		awaitControllerPoll(t, controller.identity, "3")
+		checkGatewayIdentityReadiness(t, g, http.StatusOK, true)
+		checkTCP(nil)
+		got, err = g.resolve(id)
+		if err != nil || got == target || got.(*nodeagent.DataClient).TCPRouteContext().Err() != nil {
+			t.Fatalf("recovery reused the expired route: %v", err)
+		}
+	})
+}
+
+func TestGatewayPublicationRacingExpiryRebuildsRetiredClient(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, _, key := controllerGatewayConfig(t)
+		g, err := New(cfg)
+		must(t, err)
+		defer g.Close()
+		node := Node{ID: "worker", Identity: "worker", Incarnation: "inc", URL: "https://worker.example"}
+		id := nodeSandboxID(t, cfg.ClusterID, node)
+		initial := directoryRevision(t, cfg, key, 1, node)
+		initial.ExpiresAt = new(initial.IssuedAt.Add(time.Second))
+		must(t, initial.Sign(key))
+		must(t, g.installIdentity(initial, true))
+		target, err := g.resolve(id)
+		must(t, err)
+		old := g.directory.Load()
+
+		// The candidate borrowed the current client, but expiry won while
+		// installation was still busy persisting its snapshot.
+		renewed := directoryRevision(t, cfg, key, 2, node)
+		candidate := &directoryState{identity: &renewed, expiresAt: *renewed.ExpiresAt, nodes: maps.Clone(old.nodes)}
+		func() {
+			g.directoryMu.Lock()
+			defer g.directoryMu.Unlock()
+			time.Sleep(time.Until(*initial.ExpiresAt))
+			synctest.Wait()
+			must(t, g.publishIdentity(old, candidate, nodePeerPolicy(renewed)))
+		}()
+		got, err := g.resolve(id)
+		if err != nil || got == target || got.(*nodeagent.DataClient).TCPRouteContext().Err() != nil {
+			t.Fatalf("publication retained an expired route: %v", err)
+		}
+	})
+}
+
+func TestGatewayIdentityExpiryLetsHTTPDownloadFinish(t *testing.T) {
+	cfg, ca, key := controllerGatewayConfig(t)
+	finish := make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	origin := startStreamTestPeer(t, ca.identity("worker"), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "first")
+		w.(http.Flusher).Flush()
+		select {
+		case <-finish:
+			_, _ = io.WriteString(w, "last")
+		case <-r.Context().Done():
+		}
+	}))
+	defer origin.Close()
+	defer release()
+	node := Node{ID: "worker", Identity: "worker", Incarnation: "inc", URL: origin.URL}
+	id := nodeSandboxID(t, cfg.ClusterID, node)
+	g, err := New(cfg)
+	must(t, err)
+	defer g.Close()
+	must(t, g.installIdentity(directoryRevision(t, cfg, key, 1, node), true))
+
+	gateway := httptest.NewServer(g)
+	defer gateway.Close()
+	client := gateway.Client()
+	client.Timeout = 5 * time.Second
+	stream, err := client.Do(dataRequest(t, t.Context(), http.MethodGet, gateway.URL+"/files", id))
+	must(t, err)
+	defer stream.Body.Close()
+	if stream.StatusCode != http.StatusOK {
+		t.Fatalf("download returned %d before expiry", stream.StatusCode)
+	}
+	var prefix [5]byte
+	if _, err := io.ReadFull(stream.Body, prefix[:]); err != nil || string(prefix[:]) != "first" {
+		t.Fatalf("download did not start: %q (%v)", prefix, err)
+	}
+	g.expireIdentity(g.directory.Load())
+	checkExpiredGatewayHTTP(t, g, id)
+	release()
+	if rest, err := io.ReadAll(stream.Body); err != nil || string(rest) != "last" {
+		t.Fatalf("expiry interrupted the download: %q (%v)", rest, err)
 	}
 }
 
@@ -461,7 +748,7 @@ func TestGatewayControllerDirectoryRotatesAndRetainsRevocation(t *testing.T) {
 	}
 	initial := awaitControllerPoll(t, bootstrap.identity, "0")
 	oldPolicy := awaitControllerPoll(t, bootstrap.policy, "0")
-	streamResponse(t, client, request(base), http.StatusUnauthorized)
+	streamResponse(t, client, request(base), http.StatusServiceUnavailable)
 
 	next := cfg
 	next.ControlPlaneURLs = []string{rotated.origin}
