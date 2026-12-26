@@ -541,6 +541,8 @@ type fcDigestKey struct {
 type fcDigestCache struct {
 	mu      sync.RWMutex
 	entries map[fcDigestKey]string
+	order   [256]fcDigestKey
+	next    int
 }
 
 func (c *fcDigestCache) load(stamp fcFileStamp, chunked bool) (string, bool) {
@@ -551,15 +553,22 @@ func (c *fcDigestCache) load(stamp fcFileStamp, chunked bool) (string, bool) {
 }
 
 func (c *fcDigestCache) store(stamp fcFileStamp, chunked bool, digest string) {
-	const maxEntries = 256
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = make(map[fcDigestKey]string)
-	} else if len(c.entries) >= maxEntries {
-		clear(c.entries)
 	}
-	c.entries[fcDigestKey{stamp, chunked}] = digest
+	// Evict one old witness, never the whole cache: a rollover partway
+	// through a bundle must not discard the first files of that same bundle.
+	key := fcDigestKey{stamp, chunked}
+	if _, known := c.entries[key]; !known {
+		if len(c.entries) == len(c.order) {
+			delete(c.entries, c.order[c.next])
+		}
+		c.order[c.next] = key
+		c.next = (c.next + 1) % len(c.order)
+	}
+	c.entries[key] = digest
 }
 
 var fcVerifiedDigestCache fcDigestCache

@@ -35,6 +35,26 @@ func packWorkerTemplate(t *testing.T, spec TemplateConfig) (TemplateBundleSource
 	}
 }
 
+func TestTemplateDigestCacheRolloverKeepsRecentArtifacts(t *testing.T) {
+	var cache fcDigestCache
+	for bundle := range len(cache.order) {
+		chunked := bundle%2 != 0
+		stamps := [3]fcFileStamp{}
+		for i := range stamps {
+			stamps[i].ino = uint64(bundle*len(stamps) + i + 1)
+			cache.store(stamps[i], chunked, fmt.Sprint(stamps[i].ino))
+		}
+		for _, stamp := range stamps {
+			if digest, ok := cache.load(stamp, chunked); !ok || digest != fmt.Sprint(stamp.ino) {
+				t.Fatalf("alias would rehash an artifact just verified for bundle %d", bundle)
+			}
+		}
+	}
+	if _, ok := cache.load(fcFileStamp{ino: 1}, false); ok {
+		t.Fatal("old verification witnesses outlived the bounded cache")
+	}
+}
+
 func TestFirecrackerBundleSingleCopyAndPhysicalQuota(t *testing.T) {
 	for _, schema := range []string{fctemplate.Schema, fctemplate.SchemaV3} {
 		t.Run(schema[len(schema)-1:], func(t *testing.T) {
