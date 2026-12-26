@@ -123,7 +123,7 @@ type REDMetrics struct {
 	now              func() time.Time
 }
 
-// SetEventSink exposes the sink's live rejection count without taking ownership.
+// SetEventSink exposes live queue and outbox metrics without taking ownership.
 func (m *REDMetrics) SetEventSink(sink *AsyncEventSink) {
 	m.eventSink.Store(sink)
 }
@@ -246,6 +246,10 @@ func (m *REDMetrics) WritePrometheus(w io.Writer) error {
 	}
 	if sink := m.eventSink.Load(); sink != nil {
 		scalar("cellglen_event_sink_dropped_total", "counter", "Runtime events rejected by the asynchronous event sink.", strconv.FormatUint(sink.DroppedCount(), 10))
+		if b := sink.outbox; b != nil {
+			scalar("cellglen_event_outbox_depth", "gauge", "Runtime events pending delivery in the durable outbox.", strconv.FormatInt(b.depth.Load(), 10))
+			scalar("cellglen_event_outbox_evicted_total", "counter", "Runtime events evicted to keep the durable outbox bounded.", strconv.FormatUint(b.evicted.Load(), 10))
+		}
 	}
 	scalar("sandbox_shared_chunk_cache_hit_ratio", "gauge", "Fraction of shared chunk cache lookups that hit.", formatFloat(math.Float64frombits(m.cacheHitRatio.Load())))
 	scalar("sandbox_balloon_reclaimed_bytes", "gauge", "Bytes currently reclaimed by ballooning.", strconv.FormatUint(m.reclaimedBytes.Load(), 10))

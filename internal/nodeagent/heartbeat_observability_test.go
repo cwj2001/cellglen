@@ -296,11 +296,18 @@ func TestAgentObservabilityOperations(t *testing.T) {
 }
 
 func TestAgentObservabilitySinkOwnershipAndValidation(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { testAgentEventSink(t, "") })
+	t.Run("durable", func(t *testing.T) { testAgentEventSink(t, t.TempDir()) })
+}
+
+func testAgentEventSink(t *testing.T, outboxDir string) {
 	h, base := autoPauseHarness(t, 12000, 12003)
 	cache := t.TempDir()
 	for _, sink := range []EventSinkConfig{
 		{JSONLPath: "/log", HTTPEndpoint: "https://example.test"}, {HTTPEndpoint: "file:///events"}, {HTTPEndpoint: "http://"},
 		{JSONLPath: "./events"}, {JSONLPath: "/bad/../path"}, {JSONLPath: filepath.Join(cache, "log")},
+		{OutboxDir: "/outbox"}, {HTTPEndpoint: "https://example.test", OutboxDir: "./outbox"},
+		{HTTPEndpoint: "https://example.test", OutboxDir: filepath.Join(cache, "outbox")},
 		{MaxBytes: -1}, {MaxBackups: -1}, {QueueSize: -1}, {BatchSize: -1}, {FlushIntervalMs: -1},
 	} {
 		cfg := h.cfg
@@ -324,7 +331,7 @@ func TestAgentObservabilitySinkOwnershipAndValidation(t *testing.T) {
 	}))
 	defer server.Close()
 	defer close(release)
-	h.cfg.EventSink = &EventSinkConfig{HTTPEndpoint: server.URL, BatchSize: 1}
+	h.cfg.EventSink = &EventSinkConfig{HTTPEndpoint: server.URL, BatchSize: 1, OutboxDir: outboxDir}
 	s := startSuspensionHarness(t, h, base, true)
 	owned := h.agent.EventSink()
 	ctx := t.Context()
@@ -336,8 +343,11 @@ func TestAgentObservabilitySinkOwnershipAndValidation(t *testing.T) {
 	}()
 	select {
 	case ev := <-arrived:
-		if ev.SandboxID != request.ID || ev.Type != observability.EventSandboxCreated {
+		if ev.EventID == "" || ev.SandboxID != request.ID || ev.Type != observability.EventSandboxCreated {
 			t.Fatal("HTTP sink missed creation")
+		}
+		if outboxDir != "" {
+			checkAgentMetrics(t, h.agent.REDMetrics(), "cellglen_event_outbox_depth 1", "cellglen_event_outbox_evicted_total 0")
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("HTTP delivery stalled")

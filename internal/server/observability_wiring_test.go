@@ -226,11 +226,47 @@ func TestEventSinkHTTPFlushOnClose(t *testing.T) {
 	}
 }
 
+func TestControllerOutboxRetainsFailedHTTPDelivery(t *testing.T) {
+	received := make(chan observability.RuntimeEvent, 1)
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch struct{ Events []observability.RuntimeEvent }
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil || len(batch.Events) != 1 {
+			t.Error("expected one runtime event")
+		} else {
+			select {
+			case received <- batch.Events[0]:
+			default:
+			}
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(endpoint.Close)
+	f := newControllerHTTPFixtureConfigured(t, nil, 1, 1, func(c *Config) {
+		c.EventSink = &EventSinkConfig{HTTPEndpoint: endpoint.URL, OutboxDir: t.TempDir()}
+	})
+	id := f.create(http.StatusCreated)["sandboxID"].(string)
+	select {
+	case ev := <-received:
+		if ev.EventID == "" || ev.Type != observability.EventSandboxCreated || ev.SandboxID != id {
+			t.Fatalf("incorrect outbox payload: %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("controller did not attempt event delivery")
+	}
+	body, _ := diagnosticHTTP(t, f, controllerREDMetrics, f.key, http.StatusOK)
+	for _, metric := range []string{"cellglen_event_outbox_depth 1", "cellglen_event_outbox_evicted_total 0"} {
+		if !strings.Contains(string(body), "\n"+metric+"\n") {
+			t.Errorf("controller missing %s", metric)
+		}
+	}
+}
+
 func TestEventSinkConfig(t *testing.T) {
 	cfg := registryControllerConfig(t, newControllerCA(t))
 	for _, bad := range []EventSinkConfig{
 		{}, {JSONLPath: "events.jsonl", HTTPEndpoint: "https://events.example"},
 		{JSONLPath: "  "}, {JSONLPath: "events.jsonl", MaxBytes: -1}, {JSONLPath: "events.jsonl", MaxBackups: -1},
+		{JSONLPath: "events.jsonl", OutboxDir: "outbox"}, {HTTPEndpoint: "https://events.example", OutboxDir: "  "},
 		{HTTPEndpoint: "file:///tmp/events"}, {HTTPEndpoint: "http://"}, {HTTPEndpoint: "https://events.example", MaxBytes: 1},
 	} {
 		cfg.EventSink = &bad

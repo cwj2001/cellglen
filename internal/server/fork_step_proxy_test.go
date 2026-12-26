@@ -13,7 +13,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -290,8 +289,8 @@ func checkStepForkEvents(t *testing.T, app *Server, backend *sandboxEventBackend
 			Resources: observability.ResourceCounters{VCPUs: 1, MemoryMB: 512, DiskMB: 1024},
 		}
 		event := backend.events[i]
-		event.Time = time.Time{}
-		if !reflect.DeepEqual(event, want) {
+		want.EventID, want.Time = event.EventID, event.Time
+		if event.EventID == "" || event.Time.IsZero() || !reflect.DeepEqual(event, want) {
 			t.Fatalf("step fork event %d did not identify only surviving branch %q and its owner and template", i, id)
 		}
 	}

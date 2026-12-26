@@ -196,6 +196,9 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 		if path := s.JSONLPath; path != "" && (!filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" || strings.ContainsRune(path, 0)) {
 			return c, errors.New("event sink jsonlPath must be a canonical absolute file path")
 		}
+		if dir := s.OutboxDir; dir != "" && (s.HTTPEndpoint == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" || strings.ContainsRune(dir, 0)) {
+			return c, errors.New("event sink outboxDir requires HTTP and a canonical absolute directory path")
+		}
 		if s.HTTPEndpoint != "" {
 			u, err := url.Parse(s.HTTPEndpoint)
 			if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
@@ -291,7 +294,7 @@ func validateTemplateCacheDir(c Config, cache string, localPaths bool) error {
 	paths := []string{c.StateDir, c.Worker.Home, c.Worker.TemplateDir, c.Worker.BaseStoreDir, c.NodeResources.StateDir,
 		c.Worker.Firecracker, c.Worker.Kernel, c.Worker.Helper, c.TLS.KeyFile, c.TLS.CertFile, c.TLS.CAFile, c.DynamicRulesKeyFile}
 	if c.EventSink != nil {
-		paths = append(paths, c.EventSink.JSONLPath)
+		paths = append(paths, c.EventSink.JSONLPath, c.EventSink.OutboxDir)
 	}
 	if c.SandboxMetrics != nil {
 		paths = append(paths, c.SandboxMetrics.JSONLPath)

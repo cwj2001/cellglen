@@ -4,6 +4,7 @@ package observability
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,6 +40,7 @@ const (
 
 // RuntimeEvent describes one observation at the given time.
 type RuntimeEvent struct {
+	EventID    string           `json:"eventId,omitempty"`
 	Type       EventType        `json:"type"`
 	Time       time.Time        `json:"time"`
 	SandboxID  string           `json:"sandboxID"`
@@ -47,6 +49,12 @@ type RuntimeEvent struct {
 	VolumeID   string           `json:"volumeID,omitempty"`
 	Egress     *EgressAuditInfo `json:"egress,omitempty"`
 	Resources  ResourceCounters `json:"resources,omitzero"`
+}
+
+func (ev *RuntimeEvent) ensureID() {
+	if ev.EventID == "" {
+		ev.EventID = rand.Text()
+	}
 }
 
 // EgressAuditInfo records request metadata and the decision, not headers or bodies.
@@ -92,8 +100,9 @@ type AsyncSinkOptions struct {
 
 // AsyncEventSink forwards accepted events in order through one worker.
 type AsyncEventSink struct {
-	queue *batchQueue[RuntimeEvent]
-	file  *JSONLFileBackend
+	queue  *batchQueue[RuntimeEvent]
+	file   *JSONLFileBackend
+	outbox *DurableOutboxBackend
 }
 
 // NewAsyncEventSink starts a worker and takes ownership of backend.
@@ -115,7 +124,12 @@ func NewAsyncEventSink(backend Backend, opts AsyncSinkOptions) *AsyncEventSink {
 		return err
 	}
 	file, _ := backend.(*JSONLFileBackend)
-	return &AsyncEventSink{queue: newBatchQueue(opts.QueueSize, opts.BatchSize, opts.FlushInterval, write, backend.Close), file: file}
+	outbox, _ := backend.(*DurableOutboxBackend)
+	return &AsyncEventSink{
+		queue:  newBatchQueue(opts.QueueSize, opts.BatchSize, opts.FlushInterval, write, backend.Close),
+		file:   file,
+		outbox: outbox,
+	}
 }
 
 // PrepareJSONLReload creates a separate queue for the same pinned destination.
@@ -141,9 +155,10 @@ func (s *AsyncEventSink) PrepareJSONLReload(maxBytes int64, maxBackups int, opts
 }
 
 // Emit queues a snapshot without waiting for space, shutdown, or the backend.
-// It supplies the current UTC time when ev.Time is zero.
+// It supplies a stable ID and the current UTC time when omitted.
 func (s *AsyncEventSink) Emit(ev RuntimeEvent) bool {
 	return s.queue.offerPrepared(func() RuntimeEvent {
+		ev.ensureID()
 		if ev.Time.IsZero() {
 			ev.Time = time.Now().UTC()
 		}
@@ -323,6 +338,9 @@ func (b *HTTPBatchBackend) Write(ctx context.Context, batch []RuntimeEvent) erro
 		}
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if id, ok := ctx.Value(outboxBatchKey{}).(string); ok {
+		req.Header.Set("X-CellGlen-Outbox-Batch", id)
+	}
 	resp, err := b.client.Do(req)
 	if err != nil {
 		return err

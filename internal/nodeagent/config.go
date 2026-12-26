@@ -55,6 +55,7 @@ type EventSinkConfig struct {
 	MaxBytes        int64  `json:"maxBytes,omitempty"`
 	MaxBackups      int    `json:"maxBackups,omitempty"`
 	HTTPEndpoint    string `json:"httpEndpoint,omitempty"`
+	OutboxDir       string `json:"outboxDir,omitempty"`
 	QueueSize       int    `json:"queueSize,omitempty"`
 	BatchSize       int    `json:"batchSize,omitempty"`
 	FlushIntervalMs int    `json:"flushIntervalMs,omitempty"`
@@ -65,14 +66,17 @@ func (c *EventSinkConfig) open() (*observability.AsyncEventSink, error) {
 		return nil, nil
 	}
 	var backend observability.Backend
+	var err error
 	if c.JSONLPath != "" {
-		file, err := observability.NewJSONLFileBackend(c.JSONLPath, c.MaxBytes, c.MaxBackups)
-		if err != nil {
-			return nil, err
-		}
-		backend = file
+		backend, err = observability.NewJSONLFileBackend(c.JSONLPath, c.MaxBytes, c.MaxBackups)
 	} else {
 		backend = observability.NewHTTPBatchBackend(c.HTTPEndpoint, nil, nil)
+		if c.OutboxDir != "" {
+			backend, err = observability.NewDurableOutboxBackend(c.OutboxDir, backend)
+		}
+	}
+	if err != nil {
+		return nil, err
 	}
 	return observability.NewAsyncEventSink(backend, observability.AsyncSinkOptions{
 		QueueSize: c.QueueSize, BatchSize: c.BatchSize, FlushInterval: time.Duration(c.FlushIntervalMs) * time.Millisecond,
