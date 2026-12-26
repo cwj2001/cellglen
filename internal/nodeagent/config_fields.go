@@ -102,14 +102,10 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 		cloned.Exports = slices.Clone(cfg.Exports)
 		c.Worker.SharedFS = &cloned
 	}
-	if len(c.Worker.Templates) == 0 {
-		if !identifier.MatchString(c.TemplateID) {
-			return c, errors.New("invalid node agent identity or profile")
-		}
-	} else if c.TemplateID != "" {
-		if !identifier.MatchString(c.TemplateID) {
-			return c, errors.New("invalid node agent identity or profile")
-		}
+	if (len(c.Worker.Templates) == 0 || c.TemplateID != "") && !core.ValidStaticTemplateID(c.TemplateID) {
+		return c, errors.New("invalid node agent identity or profile")
+	}
+	if len(c.Worker.Templates) != 0 && c.TemplateID != "" {
 		found := false
 		for _, t := range c.Worker.Templates {
 			if t.ID == c.TemplateID {

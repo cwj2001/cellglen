@@ -770,7 +770,7 @@ func (d *executionRouter) observe(h core.NodeHeartbeat, conditions ...NodeCondit
 	}
 	catalog := n.info.TemplateCatalog
 	for index, id := range h.ReadyTemplates {
-		if !identifier.MatchString(id) || (index > 0 && h.ReadyTemplates[index-1] >= id) {
+		if !core.ValidStaticTemplateID(id) || (index > 0 && h.ReadyTemplates[index-1] >= id) {
 			return errors.New("node heartbeat template catalog invalid")
 		}
 		if len(n.info.TemplateCatalog) == 0 && id == n.config.TemplateID {

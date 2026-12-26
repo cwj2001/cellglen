@@ -514,8 +514,8 @@ func TestPlacementInfoActualEnvelopeOverflowAndTrailingData(t *testing.T) {
 	}{
 		{"v1-exact", PlacementMaxInfoBytes, false, "", true},
 		{"v1-overflow", PlacementMaxInfoBytes + 1, false, "", false},
-		{"legacy-exact", 2 << 20, true, "", true},
-		{"legacy-overflow", (2 << 20) + 1, true, "", false},
+		{"legacy-exact", PlacementMaxInfoBytes, true, "", true},
+		{"legacy-overflow", PlacementMaxInfoBytes + 1, true, "", false},
 		{"v1-trailing-value", 0, false, "{}", false},
 		{"legacy-trailing-value", 0, true, "{}", false},
 		{"numeric-overflow", 0, false, "numeric-overflow", false},
@@ -610,23 +610,45 @@ func TestPlacementUnsupportedStaticProfilesRemainExplicitlyLegacy(t *testing.T) 
 	}
 }
 
+// Match the JSON envelope including the producer's trailing newline.
+func infoResponseAtSize(t *testing.T, info NodeInfo, size int) response {
+	t.Helper()
+	info.RouteTag = ""
+	out := response{Owner: info.Owner, Info: &info}
+	body, err := json.Marshal(out)
+	mustOK(t, err)
+	info.RouteTag = strings.Repeat("a", size-len(body)-1)
+	return out
+}
+
 func TestPlacementLocalAdapterRejectsMalformedAndOversizedInfo(t *testing.T) {
 	h := protocolHarness(t)
-	baseline, err := h.agent.Info(context.Background())
+	ctx := t.Context()
+	baseline, err := h.agent.Info(ctx)
 	mustOK(t, err)
-	for _, kind := range []string{"malformed", "oversized"} {
-		t.Run(kind, func(t *testing.T) {
-			methods := serviceMethods{invoke: func(context.Context, command) (response, error) {
-				info := *h.agent.routineInfo(context.Background()).Info
-				if kind == "malformed" {
-					info.Placement.CreateGate = &PlacementCreateGate{State: "open"}
-				} else {
-					info.RouteTag = strings.Repeat("a", PlacementMaxInfoBytes)
-				}
-				return response{Owner: baseline.Owner, Info: &info}, nil
-			}}
-			if _, err := methods.Info(context.Background()); err == nil {
-				t.Fatal("local Info adapter bypassed shared semantic/envelope validation")
+	localInfo := func(out response) error {
+		methods := serviceMethods{invoke: func(context.Context, command) (response, error) { return out, nil }}
+		_, err := methods.Info(ctx)
+		return err
+	}
+	t.Run("malformed", func(t *testing.T) {
+		info := baseline
+		placement := *info.Placement
+		placement.CreateGate = &PlacementCreateGate{State: "open"}
+		info.Placement = &placement
+		if err := localInfo(response{Owner: info.Owner, Info: &info}); err == nil {
+			t.Fatal("local Info adapter bypassed shared semantic validation")
+		}
+	})
+	for _, name := range []string{"placement", "legacy"} {
+		t.Run(name, func(t *testing.T) {
+			info := baseline
+			if name == "legacy" {
+				info.Placement = nil
+			}
+			mustOK(t, localInfo(infoResponseAtSize(t, info, PlacementMaxInfoBytes)))
+			if err := localInfo(infoResponseAtSize(t, info, PlacementMaxInfoBytes+1)); err == nil {
+				t.Fatal("local Info adapter accepted a byte over the limit")
 			}
 		})
 	}
@@ -643,26 +665,23 @@ func TestPlacementAnswerRejectsOversizedInfoBeforePublishingSuccess(t *testing.T
 		t.Fatal("fixture did not obtain the genuine legacy full-inventory proof envelope")
 	}
 	for _, test := range []struct {
-		name     string
-		info     NodeInfo
-		overflow int
+		name string
+		info NodeInfo
 	}{
-		{"placement", placement, PlacementMaxInfoBytes},
-		{"legacy-proof", proof, 2 << 20},
+		{"placement", placement},
+		{"legacy-proof", proof},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			small := httptest.NewRecorder()
-			answer(small, response{Owner: h.agent.owner(1), Info: &test.info})
+			exact := httptest.NewRecorder()
+			answer(exact, infoResponseAtSize(t, test.info, PlacementMaxInfoBytes))
 			var accepted response
-			if small.Code != http.StatusOK || json.Unmarshal(small.Body.Bytes(), &accepted) != nil || accepted.Info == nil || accepted.Info.Owner != test.info.Owner || accepted.Info.Quiescent != test.info.Quiescent {
-				t.Fatal("valid producer envelope did not reach the JSON consumer")
+			if exact.Code != http.StatusOK || exact.Body.Len() != PlacementMaxInfoBytes || json.Unmarshal(exact.Body.Bytes(), &accepted) != nil || accepted.Info == nil || accepted.Info.Owner != test.info.Owner || accepted.Info.Quiescent != test.info.Quiescent {
+				t.Fatal("producer did not accept an Info envelope at the exact wire limit")
 			}
-			oversized := test.info
-			oversized.RouteTag = strings.Repeat("a", test.overflow)
 			recorded := httptest.NewRecorder()
 			// Exercise the production encoder itself, not corruption middleware
 			// after a previously successful encoder/HTTP status commitment.
-			answer(recorded, response{Owner: h.agent.owner(1), Info: &oversized})
+			answer(recorded, infoResponseAtSize(t, test.info, PlacementMaxInfoBytes+1))
 			var rejected response
 			decoded := json.Unmarshal(recorded.Body.Bytes(), &rejected)
 			if recorded.Code != http.StatusInternalServerError || decoded == nil && rejected.Info != nil {

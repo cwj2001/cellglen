@@ -92,7 +92,7 @@ func ValidateDiagnosticResult(q diagnostics.Query, n diagnostics.Node) bool {
 			return false
 		}
 	case "sandbox", "logs":
-		if n.Capacity != nil || n.Sandbox == nil || len(n.Operations) > limit || n.Sandbox.ID != q.SandboxID || n.Sandbox.Owner != n.Owner || (n.Sandbox.TemplateID != "" && !identifier.MatchString(n.Sandbox.TemplateID)) {
+		if n.Capacity != nil || n.Sandbox == nil || len(n.Operations) > limit || n.Sandbox.ID != q.SandboxID || n.Sandbox.Owner != n.Owner || (n.Sandbox.TemplateID != "" && !core.ValidStaticTemplateID(n.Sandbox.TemplateID)) {
 			return false
 		}
 		if q.Kind == "logs" && (n.Truncated || len(n.Operations) != 0 || n.Logs.State != n.Sandbox.State || !n.Logs.Valid(q)) {

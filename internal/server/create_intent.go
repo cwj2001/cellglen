@@ -117,7 +117,7 @@ func decodeCreateIntent(raw json.RawMessage) (createIntentRequest, error) {
 	spec, err := createIntentObject(values["spec"], "templateID", "storageBindingID", "storageMode", "timeout", "volumes", "metadata", "envVars", "allow_internet_access", "network", "egress")
 	if err != nil || !createIntentRequired(spec, "templateID", &request.Spec.TemplateID) ||
 		!createIntentRequired(spec, "timeout", &request.Spec.TimeoutSeconds) ||
-		!identifier.MatchString(request.Spec.TemplateID) || request.Spec.TimeoutSeconds < 1 || request.Spec.TimeoutSeconds > 86400 {
+		!core.ValidStaticTemplateID(request.Spec.TemplateID) || request.Spec.TimeoutSeconds < 1 || request.Spec.TimeoutSeconds > 86400 {
 		return request, errCreateIntentShape
 	}
 	if raw, ok := spec["volumes"]; ok {

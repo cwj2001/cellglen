@@ -3,6 +3,7 @@ package nodeagent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -14,6 +15,28 @@ import (
 	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
+
+func TestCheckpointTemplatePinRefusal(t *testing.T) {
+	generic := errors.New("internal pin error")
+	typed := &Error{Code: "template_manifest_mismatch"}
+	for _, tc := range []struct {
+		name string
+		err  error
+		code string
+	}{
+		{"generic", generic, "template_unavailable"},
+		{"wrapped-generic", fmt.Errorf("pin failed: %w", generic), "template_unavailable"},
+		{"typed", typed, typed.Code},
+		{"wrapped-typed", fmt.Errorf("pin failed: %w", typed), typed.Code},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := checkpointTemplatePinRefusal(tc.err)
+			if out.Code != tc.code || !out.CleanupConfirmed || out.Pending || out.NativeStarted {
+				t.Fatalf("pin error was not a sanitized pre-admission refusal: %+v", out)
+			}
+		})
+	}
+}
 
 func TestCheckpointReplayOnlyRequiresAcceptedImport(t *testing.T) {
 	ctx := t.Context()
@@ -28,11 +51,14 @@ func TestCheckpointReplayOnlyRequiresAcceptedImport(t *testing.T) {
 	source, _ := checkpointHarness(t, store, "source")
 	target, model := checkpointHarness(t, store, "receiver")
 	_, _, receipt := capturePublished(t, source)
+	// An absent dotted ID must get as far as catalog lookup on the remote node.
+	_, err := target.client.PlanCheckpointRestore(ctx, receipt, CheckpointPlanTarget{TemplateID: "missing.v1", StaticOnly: true})
+	requireTemplateCode(t, err, "checkpoint_incompatible")
 	request := target.request()
 	request.OperationID = "saved-operation"
 	db := target.agent.journal.db
 	// Lose the first attempt before the admission transaction can commit.
-	_, err := db.Exec(`CREATE TRIGGER refuse_import BEFORE INSERT ON checkpoint_imports
+	_, err = db.Exec(`CREATE TRIGGER refuse_import BEFORE INSERT ON checkpoint_imports
 		BEGIN SELECT RAISE(ABORT, 'admission unavailable'); END`)
 	mustOK(t, err)
 	_, err = target.client.RestoreCheckpoint(ctx, receipt, request)
