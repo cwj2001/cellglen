@@ -4,18 +4,150 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
 )
+
+func TestAdmitRoutesProjectsOneSnapshotAcrossReloads(t *testing.T) {
+	tokFile := writeSecretFile(t, t.TempDir(), "token", "fixture-token", 0600)
+	local := CredentialRouteConfig{
+		Name: "local", Origin: "https://local.example.test", SecretFile: tokFile, HeaderName: "Authorization",
+		EnvVar: "LOCAL_KEY", RequirePlaceholder: "local-placeholder",
+	}
+	b, err := NewBroker(Config{Routes: []CredentialRouteConfig{local}}, Options{
+		StreamCredentialProvider: routeTestProvider(func(context.Context, CredentialRequest) (Credential, error) {
+			return Credential{}, errors.New("admission must not resolve credentials")
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Close)
+	old := CredentialRouteConfig{
+		Name: "remote", Origin: "https://REMOTE.example.test:443", HeaderName: "Authorization",
+		SecretRef: "old-key", EnvVar: "OLD_KEY", RequirePlaceholder: "old-placeholder",
+	}
+	next := old
+	next.Origin, next.SecretRef, next.EnvVar, next.RequirePlaceholder = "https://remote.example.test:8443", "new-key", "NEW_KEY", "new-placeholder"
+	publish := func(r CredentialRouteConfig) error {
+		return b.ReplaceDynamicRoutes([]CredentialRouteConfig{r})
+	}
+	if err := publish(old); err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"remote", "local"}
+	check := func(a RouteAdmission) {
+		t.Helper()
+		localGrant := egress.CredentialRouteGrant{Name: "local", Origin: "https://local.example.test"}
+		if len(a.Grants) != 2 || a.Grants[0] != localGrant ||
+			a.Placeholders["local"] != "local-placeholder" || a.EnvVars["LOCAL_KEY"] != "local-placeholder" {
+			t.Fatalf("bad local projection (or projected a SecretFile): %+v", a)
+		}
+		g := a.Grants[1]
+		switch g.Origin {
+		case "https://remote.example.test":
+			if g.Name == "remote" && g.SecretRef == "old-key" && slices.Equal(a.Ports, []uint16{443}) &&
+				a.Placeholders["remote"] == "old-placeholder" && a.EnvVars["OLD_KEY"] == "old-placeholder" && len(a.EnvVars) == 2 {
+				return
+			}
+		case "https://remote.example.test:8443":
+			if g.Name == "remote" && g.SecretRef == "new-key" && slices.Equal(a.Ports, []uint16{443, 8443}) &&
+				a.Placeholders["remote"] == "new-placeholder" && a.EnvVars["NEW_KEY"] == "new-placeholder" && len(a.EnvVars) == 2 {
+				return
+			}
+		}
+		t.Fatalf("admission mixed route-table generations: %+v", a)
+	}
+
+	captured, err := b.AdmitRoutes(names)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(captured)
+	joined := make(chan error, 1)
+	go func() {
+		for range 32 {
+			for _, r := range []CredentialRouteConfig{old, next} {
+				if err := publish(r); err != nil {
+					joined <- err
+					return
+				}
+			}
+		}
+		joined <- nil
+	}()
+	t.Cleanup(func() {
+		if err := <-joined; err != nil {
+			t.Error(err)
+		}
+	})
+	for range 64 {
+		a, err := b.AdmitRoutes(names)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(a)
+	}
+	check(captured)
+	if _, err := b.AdmitRoutes([]string{"local", "missing"}); err == nil {
+		t.Fatal("partial selection succeeded for a missing route")
+	}
+}
+
+func TestAdmitRoutesRejectsConflictingProjections(t *testing.T) {
+	b, err := NewBroker(Config{}, Options{
+		AllowEmptyRoutes: true,
+		StreamCredentialProvider: routeTestProvider(func(context.Context, CredentialRequest) (Credential, error) {
+			return Credential{}, errors.New("admission must not resolve credentials")
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Close)
+	routes := make([]CredentialRouteConfig, egress.MaxCredentialBrokerPorts+1)
+	names := make([]string, len(routes))
+	for i := range routes {
+		names[i] = fmt.Sprintf("route-%d", i)
+		routes[i] = CredentialRouteConfig{
+			Name: names[i], Origin: fmt.Sprintf("https://api.example.test:%d", 8443+i),
+			SecretRef: "vault-key", HeaderName: "Authorization",
+		}
+	}
+	routes[0].EnvVar, routes[1].EnvVar = "COLLISION", "COLLISION"
+	if err := b.ReplaceDynamicRoutes(routes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.AdmitRoutes(names[:2]); err == nil {
+		t.Fatal("admission accepted conflicting guest environment mappings")
+	}
+	routes[1].EnvVar = "OTHER_KEY"
+	if err := b.ReplaceDynamicRoutes(routes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.AdmitRoutes(names); err == nil {
+		t.Fatal("admission accepted too many distinct origin ports")
+	}
+	g, err := b.AdmitRoutes(names[:2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ph := g.Placeholders[names[0]]; !strings.HasPrefix(ph, PlaceholderPrefix) || ph != g.EnvVars["COLLISION"] || ph == g.EnvVars["OTHER_KEY"] {
+		t.Fatal("admission did not project independent generated placeholders to the guest")
+	}
+}
 
 func TestStreamRouteProviderScope(t *testing.T) {
 	const localHost, streamHost, sandboxHost = "local.example.test", "stream.example.test", "sandbox.example.test"
@@ -33,10 +165,10 @@ func TestStreamRouteProviderScope(t *testing.T) {
 	pins := []netip.Prefix{netip.MustParsePrefix(fixtureUpstreamIP + "/32")}
 	local := CredentialRouteConfig{
 		Name: "local", Origin: "https://" + net.JoinHostPort(localHost, itoaPort(port)), CAPEM: string(pem),
-		HeaderName: "Authorization", SecretRef: "local-key", AllowPrivateUpstream: true, AllowedPrivateCIDRs: pins,
+		HeaderName: "Authorization", SecretRef: "Local-Key", AllowPrivateUpstream: true, AllowedPrivateCIDRs: pins,
 	}
 	stream := local
-	stream.Name, stream.Origin, stream.SecretRef = "stream", "https://"+net.JoinHostPort(streamHost, itoaPort(port)), "stream-key"
+	stream.Name, stream.Origin, stream.SecretRef = "stream", "https://"+net.JoinHostPort(streamHost, itoaPort(port)), "Stream-Key"
 
 	for _, tc := range []struct {
 		name          string
@@ -80,12 +212,15 @@ func TestStreamRouteProviderScope(t *testing.T) {
 			if err := b.ReplaceDynamicRoutes([]CredentialRouteConfig{stream}); err != nil {
 				t.Fatal(err)
 			}
+			grant := admitTestGrant(t, b, AuthGrant{
+				SandboxID: "sandbox", Owner: core.ExecutionOwner{Generation: 1}, ExpiresAt: time.Now().Add(time.Minute),
+				AllowedRoutes: []string{"local", "stream"},
+				DynamicRoutes: []DynamicRoute{{Host: sandboxHost, Port: 443, ProviderRoute: "sandbox-key"}},
+			})
 			handler := b.HandlerForSlot(func(context.Context) (AuthGrant, error) {
-				return AuthGrant{
-					SandboxID: "sandbox", Owner: core.ExecutionOwner{Generation: 1}, ExpiresAt: time.Now().Add(time.Minute),
-					AllowedRoutes: []string{"local", "stream"},
-					DynamicRoutes: []DynamicRoute{{Host: sandboxHost, Port: 443, ProviderRoute: "sandbox-key"}},
-				}, nil
+				live := grant
+				live.DynamicRoutes = CloneDynamicRoutes(grant.DynamicRoutes)
+				return live, nil
 			})
 			request := func(host, port string, status int) {
 				t.Helper()
@@ -108,7 +243,7 @@ func TestStreamRouteProviderScope(t *testing.T) {
 			wantLocal := []string{"local-key", "sandbox-key"}
 			var wantStream []string
 			if tc.streamEnabled {
-				wantStream = []string{"stream-key"}
+				wantStream = []string{"Stream-Key"}
 			} else {
 				wantLocal = append(wantLocal, "stream-key")
 			}
@@ -305,12 +440,11 @@ func TestRetiredRouteTransportIdleCleanup(t *testing.T) {
 			r.TLS = &tls.ConnectionState{HandshakeComplete: true, ServerName: host}
 			w := httptest.NewRecorder()
 			finished := make(chan struct{})
+			grant := admitTestGrant(t, b, AuthGrant{SandboxID: "sandbox", Owner: core.ExecutionOwner{Generation: 1},
+				AllowedRoutes: []string{route.Name}, ExpiresAt: time.Now().Add(time.Minute)})
 			go func() {
 				defer close(finished)
-				b.HandlerForSlot(func(context.Context) (AuthGrant, error) {
-					return AuthGrant{SandboxID: "sandbox", Owner: core.ExecutionOwner{Generation: 1},
-						AllowedRoutes: []string{route.Name}, ExpiresAt: time.Now().Add(time.Minute)}, nil
-				}).ServeHTTP(w, r)
+				b.HandlerForSlot(func(context.Context) (AuthGrant, error) { return grant, nil }).ServeHTTP(w, r)
 			}()
 			defer func() { cancel(); <-finished }()
 			select {

@@ -351,7 +351,14 @@ func effectiveBrokerPorts(policy egress.Captured, requested []uint16) ([]uint16,
 		}
 		return nil, nil
 	}
+	var boundPorts []uint16
+	if len(policy.CredentialRouteGrants) > 0 {
+		boundPorts = policy.CredentialBrokerPorts()
+	}
 	if len(requested) == 0 {
+		if len(boundPorts) > 0 {
+			return boundPorts, nil
+		}
 		return []uint16{443}, nil
 	}
 	if len(requested) > egress.MaxCredentialBrokerPorts {
@@ -364,7 +371,11 @@ func effectiveBrokerPorts(policy egress.Captured, requested []uint16) ([]uint16,
 		}
 	}
 	slices.Sort(ports)
-	return slices.Compact(ports), nil
+	ports = slices.Compact(ports)
+	if len(boundPorts) > 0 && !slices.Equal(ports, boundPorts) {
+		return nil, errors.New("credential broker ports differ from captured route grants")
+	}
+	return ports, nil
 }
 
 func prepareNetwork(c firecracker.JailConfig, index int, request firecracker.NetworkRequest, inventory []netip.Addr) (firecracker.NetworkPlan, error) {

@@ -19,6 +19,71 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 )
 
+// RouteAdmission owns a sandbox's immutable grants, required ports and guest
+// placeholder projections, all selected from the same route-table generation.
+type RouteAdmission struct {
+	Grants       []egress.CredentialRouteGrant
+	Ports        []uint16
+	Placeholders map[string]string
+	EnvVars      map[string]string
+}
+
+// AdmitRoutes selects named routes for a new or explicitly reauthorized sandbox.
+func (b *Broker) AdmitRoutes(names []string) (RouteAdmission, error) {
+	names, err := egress.NormalizeCredentialRoutes(names)
+	if err != nil || len(names) == 0 {
+		return RouteAdmission{}, err
+	}
+	routes := b.table.Load().routes
+	out := RouteAdmission{
+		Grants: make([]egress.CredentialRouteGrant, 0, len(names)),
+		Ports:  make([]uint16, 0, len(names)),
+	}
+	for _, name := range names {
+		r := routes[name]
+		if r == nil {
+			return RouteAdmission{}, errors.New("unknown credential route")
+		}
+		out.Grants = append(out.Grants, r.credentialGrant())
+		out.Ports = append(out.Ports, r.origin.portNum)
+		if err := out.addPlaceholder(r); err != nil {
+			return RouteAdmission{}, err
+		}
+	}
+	out.Ports, err = normalizeRoutePorts(out.Ports)
+	if err != nil {
+		return RouteAdmission{}, err
+	}
+	return out, nil
+}
+
+func (a *RouteAdmission) addPlaceholder(r *compiledRoute) error {
+	ph := r.requirePlaceholder
+	if ph == "" && r.envVar != "" {
+		var err error
+		ph, err = GeneratePlaceholder()
+		if err != nil {
+			return err
+		}
+	}
+	if ph != "" {
+		if a.Placeholders == nil {
+			a.Placeholders = make(map[string]string)
+		}
+		a.Placeholders[r.name] = ph
+	}
+	if r.envVar != "" {
+		if _, exists := a.EnvVars[r.envVar]; exists {
+			return errors.New("conflicting envVar across granted credential routes")
+		}
+		if a.EnvVars == nil {
+			a.EnvVars = make(map[string]string)
+		}
+		a.EnvVars[r.envVar] = ph
+	}
+	return nil
+}
+
 type routeTable struct {
 	routes           map[string]*compiledRoute
 	routesByHostPort map[hostPortKey][]*compiledRoute
@@ -194,7 +259,7 @@ func (b *Broker) prepareDynamicRouteSwap(routes []CredentialRouteConfig) (func()
 // published routes. If the Stream 2 routes have changed and conflict by commit
 // time, the commit publishes nothing.
 func (b *Broker) PrepareLocalRoutes(routes []CredentialRouteConfig) (commit func(), err error) {
-	norm, err := normalizeCredentialRoutes(routes, b.provider != nil)
+	norm, err := normalizeCredentialRoutes(routes, b.provider != nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -341,6 +406,12 @@ func (b *Broker) protectControl(prefixes []netip.Prefix, hosts []string) {
 	}
 	b.control.Store(&next)
 	b.closeRouteIdleConnections()
+}
+
+func (r *compiledRoute) credentialGrant() egress.CredentialRouteGrant {
+	return egress.CredentialRouteGrant{
+		Name: r.name, Origin: r.origin.canonical, Secretless: r.secretless, SecretRef: r.secretRef,
+	}
 }
 
 func (r *compiledRoute) hasPlaceholder() bool {

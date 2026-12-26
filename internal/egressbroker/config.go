@@ -13,15 +13,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
-	"net/url"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/cwj2001/cellglen/internal/egress"
 )
@@ -197,54 +194,25 @@ type hostPortKey struct {
 }
 
 func parseHTTPSOrigin(raw string) (parsedOrigin, error) {
-	if raw == "" || len(raw) > 512 || hasASCIIControl(raw) || strings.TrimSpace(raw) != raw {
-		return parsedOrigin{}, errors.New("invalid credential route origin")
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" ||
-		u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return parsedOrigin{}, errors.New("credential route origin must be an exact https:// origin with no path, query, fragment, or userinfo")
-	}
-	host := u.Hostname()
-	if host == "" || strings.ContainsAny(host, "%/\\") {
-		return parsedOrigin{}, errors.New("invalid credential route origin host")
-	}
-	port := u.Port()
-	if strings.HasSuffix(u.Host, ":") {
-		return parsedOrigin{}, errors.New("invalid credential route origin port")
-	}
-	explicitPort := port != ""
-	portNum := uint16(443)
-	if port == "" {
-		port = "443"
-	} else {
-		n, err := strconv.Atoi(port)
-		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
-			return parsedOrigin{}, errors.New("invalid credential route origin port")
-		}
-		if n == 53 {
-			return parsedOrigin{}, errors.New("credential route origin port 53 conflicts with slot DNS proxy")
-		}
-		portNum = uint16(n)
-	}
-	if _, err := netip.ParseAddr(strings.ToLower(host)); err == nil {
-		return parsedOrigin{}, errors.New("credential route origin host must be a DNS hostname, not a raw IP literal")
-	}
-	lowerHost, err := egress.CanonicalDomainName(host)
+	canonical, err := egress.CanonicalCredentialOrigin(raw)
 	if err != nil {
-		return parsedOrigin{}, errors.New("credential route origin host must be a canonical DNS hostname")
+		return parsedOrigin{}, err
 	}
-	hostPort := net.JoinHostPort(lowerHost, port)
-	requestHost := lowerHost
-	if explicitPort && port != "443" {
-		requestHost = hostPort
+	requestHost := strings.TrimPrefix(canonical, "https://")
+	host, port, explicit := strings.Cut(requestHost, ":")
+	hostPort := requestHost
+	n := 443
+	if explicit {
+		n, _ = strconv.Atoi(port) // Canonical origin already validated.
+	} else {
+		port = "443"
+		hostPort += ":443"
 	}
-	canonical := "https://" + requestHost
 	return parsedOrigin{
 		canonical:   canonical,
-		host:        lowerHost,
+		host:        host,
 		port:        port,
-		portNum:     portNum,
+		portNum:     uint16(n),
 		hostPort:    hostPort,
 		requestHost: requestHost,
 	}, nil
@@ -409,14 +377,14 @@ func normalizeConfig(cfg Config, opts Options) (Config, error) {
 		cfg.DynamicAllowedPrivateCIDRs = dynPriv
 	}
 
-	cfg.Routes, err = normalizeCredentialRoutes(cfg.Routes, hasProvider)
+	cfg.Routes, err = normalizeCredentialRoutes(cfg.Routes, hasProvider, false)
 	if err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
 }
 
-func normalizeCredentialRoutes(input []CredentialRouteConfig, hasProvider bool) ([]CredentialRouteConfig, error) {
+func normalizeCredentialRoutes(input []CredentialRouteConfig, hasProvider, fromStream bool) ([]CredentialRouteConfig, error) {
 	if len(input) > egress.MaxCredentialRoutes {
 		return nil, fmt.Errorf("egressBroker routes exceed limit (%d)", egress.MaxCredentialRoutes)
 	}
@@ -453,10 +421,12 @@ func normalizeCredentialRoutes(input []CredentialRouteConfig, hasProvider bool) 
 				return nil, errors.New("secretless credential route cannot declare injection fields")
 			}
 		case r.SecretRef != "":
-			if !hasProvider || r.SecretFile != "" || !validSecretRef(r.SecretRef) {
+			if !hasProvider || r.SecretFile != "" || !egress.ValidCredentialSecretRef(r.SecretRef) {
 				return nil, errors.New("credential route secretRef requires a provider and a valid secret name")
 			}
-			r.SecretRef = strings.ToLower(r.SecretRef)
+			if !fromStream {
+				r.SecretRef = strings.ToLower(r.SecretRef)
+			}
 		case (r.SecretFile != "" || !hasProvider) && !isCanonicalAbsPath(r.SecretFile):
 			return nil, errors.New("credential route secretFile must be a canonical absolute host path")
 		}
@@ -517,11 +487,6 @@ func normalizeCredentialRoutes(input []CredentialRouteConfig, hasProvider bool) 
 	return routes, nil
 }
 
-func validSecretRef(ref string) bool {
-	return len(ref) <= 128 && utf8.ValidString(ref) && !hasASCIIControl(ref) &&
-		!strings.ContainsAny(ref, " {}/\\") && !strings.HasPrefix(strings.ToLower(ref), "sec_")
-}
-
 func normalizePolicyRoutes(routes []CredentialRouteConfig, hasProvider bool) ([]CredentialRouteConfig, error) {
 	for _, r := range routes {
 		if r.SecretFile != "" || r.CAFile != "" {
@@ -531,7 +496,7 @@ func normalizePolicyRoutes(routes []CredentialRouteConfig, hasProvider bool) ([]
 			return nil, errors.New("dynamic credential route requires secretless or secretRef")
 		}
 	}
-	return normalizeCredentialRoutes(routes, hasProvider)
+	return normalizeCredentialRoutes(routes, hasProvider, true)
 }
 
 // ValidateStreamRoutes checks publishable route fields without files, DNS, or a credential provider.

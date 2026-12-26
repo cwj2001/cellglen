@@ -182,6 +182,77 @@ func TestCapturedStrictCodec(t *testing.T) {
 	}
 }
 
+func TestCapturedCredentialGrantsStrictCodec(t *testing.T) {
+	// A pre-H2 name-only capture with its original JSON identity.
+	const legacy = `{"version":1,"protectionVersion":1,"compilerVersion":1,"request":{"egress":{"mode":"deny","credentialRoutes":["github"]}},"effective":null,"credentialRoutes":["github"],"dns":null,"infrastructure":null,"protectedAllow":null,"ipv6":false,"ceilingDigest":"1111111111111111111111111111111111111111111111111111111111111111","digest":"e10c544b0ea103b6a703e5dc5ec363da3079df27b84aefb8c7301f8d882bd09b"}`
+	c, err := DecodeCaptured([]byte(legacy))
+	if err != nil {
+		t.Fatalf("legacy name-only capture became unreadable: %v", err)
+	}
+	raw, err := json.Marshal(c)
+	if err != nil || string(raw) != legacy {
+		t.Fatalf("legacy capture's encoding changed: %s, %v", raw, err)
+	}
+
+	c = resolved(t, ceiling(Deny), Request{Native: &Selection{Mode: Deny, CredentialRoutes: []string{"github", "logs"}}})
+	want := []CredentialRouteGrant{{Name: "github", Origin: "https://api.github.test", SecretRef: "Repo-Token"}, {Name: "logs", Origin: "https://logs.example.test", Secretless: true}}
+	bound, err := WithCredentialRouteGrants(c, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := bound
+	tampered.CredentialRouteGrants = append([]CredentialRouteGrant(nil), want...)
+	tampered.CredentialRouteGrants[0].Origin = "https://different.example.test"
+	raw, err = json.Marshal(tampered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeCaptured(raw); err == nil {
+		t.Error("accepted an edited origin under the old capture digest")
+	}
+	for name, mutate := range map[string]func(*Captured){
+		"omitted binding": func(c *Captured) { c.CredentialRouteGrants = c.CredentialRouteGrants[:1] },
+		"unexpected name": func(c *Captured) { c.CredentialRouteGrants[0].Name = "different" },
+		"duplicate name":  func(c *Captured) { c.CredentialRouteGrants[1].Name = "github" },
+		"out of order": func(c *Captured) {
+			c.CredentialRouteGrants[0], c.CredentialRouteGrants[1] = c.CredentialRouteGrants[1], c.CredentialRouteGrants[0]
+		},
+		"noncanonical URL": func(c *Captured) { c.CredentialRouteGrants[0].Origin += ":443" },
+		"incompatible ref": func(c *Captured) { c.CredentialRouteGrants[1].SecretRef = "repo-token" },
+		"host file as ref": func(c *Captured) { c.CredentialRouteGrants[0].SecretRef = "/root/private-key" },
+		"oversized ref":    func(c *Captured) { c.CredentialRouteGrants[0].SecretRef = strings.Repeat("a", MaxJSONBytes) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := bound
+			c.CredentialRouteGrants = append([]CredentialRouteGrant(nil), want...)
+			mutate(&c)
+			// A valid hash alone does not authorize an invalid grant set.
+			c.Digest = ""
+			c.Digest = digest(c)
+			encoded, err := json.Marshal(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := DecodeCaptured(encoded); err == nil {
+				t.Error("accepted invalid immutable grants")
+			}
+		})
+	}
+
+	raw, err = json.Marshal(bound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, grantName := range []string{
+		`"Name":"github"`, `"name":"github","name":"github"`, `"name":"github","secretFile":"/host/key"`,
+	} {
+		wire := strings.Replace(string(raw), `"name":"github"`, grantName, 1)
+		if _, err := DecodeCaptured([]byte(wire)); err == nil {
+			t.Errorf("accepted unsupported or duplicate grant field: %s", grantName)
+		}
+	}
+}
+
 func FuzzDecodeRequest(f *testing.F) {
 	for _, s := range []string{`{}`, `{"network":{"allowOut":["203.0.113.1","2001:db8::1"]}}`, `{"egress":{"mode":"deny"}}`, `{"network":{"allowOut":[],"allowOut":[]}}`} {
 		f.Add(s)

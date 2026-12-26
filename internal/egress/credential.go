@@ -3,7 +3,11 @@ package egress
 import (
 	"fmt"
 	"net/netip"
+	"net/url"
 	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 )
 
 // CanonicalCredentialRouteName validates a canonical lowercase credential route
@@ -23,6 +27,58 @@ func CanonicalCredentialRouteName(raw string) (string, error) {
 		}
 	}
 	return raw, nil
+}
+
+// CanonicalCredentialOrigin returns the exact HTTPS origin used for named
+// routes. It accepts only DNS hosts and omits the default port. Port 53 is
+// reserved by the slot DNS proxy.
+func CanonicalCredentialOrigin(raw string) (string, error) {
+	if raw == "" || len(raw) > 512 || strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, "?#") {
+		return "", fmt.Errorf("invalid credential route origin")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.Path != "" {
+		return "", fmt.Errorf("credential route origin must be an exact https:// origin with no path, query, fragment, or userinfo")
+	}
+	if strings.ContainsAny(u.Host, "[]") {
+		return "", fmt.Errorf("credential route origin host must be a DNS hostname")
+	}
+	host, err := CanonicalDomainName(u.Hostname())
+	if err != nil {
+		return "", fmt.Errorf("credential route origin host must be a DNS hostname")
+	}
+	port := u.Port()
+	if strings.HasSuffix(u.Host, ":") {
+		return "", fmt.Errorf("invalid credential route origin port")
+	}
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+			return "", fmt.Errorf("invalid credential route origin port")
+		}
+		if n == 53 {
+			return "", fmt.Errorf("credential route origin port 53 conflicts with slot DNS proxy")
+		}
+		if n != 443 {
+			return "https://" + host + ":" + port, nil
+		}
+	}
+	return "https://" + host, nil
+}
+
+// ValidCredentialSecretRef reports whether ref names a logical provider secret
+// rather than a host path or an opaque secret value.
+func ValidCredentialSecretRef(ref string) bool {
+	if ref == "" || len(ref) > 128 || !utf8.ValidString(ref) ||
+		strings.ContainsAny(ref, " {}/\\") || len(ref) >= 4 && strings.EqualFold(ref[:4], "sec_") {
+		return false
+	}
+	for i := range len(ref) {
+		if ref[i] < ' ' || ref[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // NormalizeCredentialRoutes validates, sorts, and deduplicates credential route
@@ -58,6 +114,7 @@ func StripCredentialRoutes(c Captured) (Captured, error) {
 	}
 	out := c
 	out.CredentialRoutes = nil
+	out.CredentialRouteGrants = nil
 	out.BrokerHosts = nil
 	out.Request.CredentialRoutes = nil
 	if out.Request.Native != nil {
@@ -104,6 +161,68 @@ func WithCredentialRoutes(base Captured, routes []string) (Captured, error) {
 		return Captured{}, err
 	}
 	return out, nil
+}
+
+// WithCredentialRouteGrants binds grants to the already-selected route names.
+// It does not replace the requested names or affect dynamic broker hosts.
+func WithCredentialRouteGrants(c Captured, grants []CredentialRouteGrant) (Captured, error) {
+	if err := ValidateCaptured(c); err != nil {
+		return Captured{}, err
+	}
+	if len(grants) != len(c.CredentialRoutes) {
+		return Captured{}, fmt.Errorf("credential route grants differ from selected routes")
+	}
+	if len(grants) == 0 {
+		return c, nil
+	}
+	c.CredentialRouteGrants = slices.Clone(grants)
+	for i := range c.CredentialRouteGrants {
+		g := &c.CredentialRouteGrants[i]
+		origin, err := CanonicalCredentialOrigin(g.Origin)
+		if err != nil {
+			return Captured{}, err
+		}
+		g.Origin = origin
+	}
+	slices.SortFunc(c.CredentialRouteGrants, func(a, b CredentialRouteGrant) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	c.Digest = ""
+	c.Digest = digest(c)
+	if err := ValidateCaptured(c); err != nil {
+		return Captured{}, err
+	}
+	return c, nil
+}
+
+// CredentialBrokerPorts returns the sorted unique origin ports of validated
+// grants, plus 443 for dynamic broker hosts. Legacy name-only routes provide
+// no immutable port and must retain their original port selection.
+func (c Captured) CredentialBrokerPorts() []uint16 {
+	n := len(c.CredentialRouteGrants)
+	if len(c.BrokerHosts) > 0 {
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	return c.appendCredentialBrokerPorts(make([]uint16, 0, n))
+}
+
+func (c Captured) appendCredentialBrokerPorts(ports []uint16) []uint16 {
+	if len(c.BrokerHosts) > 0 {
+		ports = append(ports, 443)
+	}
+	for _, g := range c.CredentialRouteGrants {
+		port := uint16(443)
+		if _, explicit, ok := strings.Cut(strings.TrimPrefix(g.Origin, "https://"), ":"); ok {
+			p, _ := strconv.Atoi(explicit) // Canonical origin already validated.
+			port = uint16(p)
+		}
+		ports = append(ports, port)
+	}
+	slices.Sort(ports)
+	return slices.Compact(ports)
 }
 
 // SameBasePolicy reports whether a and b represent the exact same underlying

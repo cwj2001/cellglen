@@ -327,6 +327,8 @@ func TestBrokerSplitResponseRedaction(t *testing.T) {
 				if framing == "content-length" {
 					w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 				}
+				w.Header().Set("X-"+strings.ToUpper(secret), "unexpected")
+				w.Header().Set("X-Redact-Value", secret)
 				switch r.URL.Path {
 				case "/encoded":
 					w.Header().Set("Content-Encoding", "gzip")
@@ -392,6 +394,10 @@ func TestBrokerSplitResponseRedaction(t *testing.T) {
 			if resp.StatusCode != http.StatusOK || resp.ContentLength != -1 || !reflect.DeepEqual(resp.TransferEncoding, []string{"chunked"}) {
 				t.Fatalf("unexpected response framing: status=%d length=%d encoding=%v", resp.StatusCode, resp.ContentLength, resp.TransferEncoding)
 			}
+			if resp.Header.Get("X-"+secret) != "" || resp.Header.Get("X-Redact-Value") != "[REDACTED]" {
+				t.Fatal("HTTP response header redaction failed")
+			}
+
 			// The upstream cannot finish until the guest receives the safe prefix.
 			prefix := make([]byte, len("prefix:"))
 			if _, err := io.ReadFull(resp.Body, prefix); err != nil || string(prefix) != "prefix:" {

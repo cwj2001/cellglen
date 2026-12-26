@@ -23,10 +23,33 @@ func boundedRedactionPatterns(values []string) []string {
 }
 
 func redactHeaders(h http.Header, secrets []string) {
+	if len(secrets) == 0 || len(h) == 0 {
+		return
+	}
+	var patterns [MaxRedactPatternsPerRoute]string
+	lowerSecrets := patterns[:0]
 	for _, secret := range secrets {
-		for _, values := range h {
-			for i, value := range values {
-				values[i] = strings.ReplaceAll(value, secret, "[REDACTED]")
+		if secret != "" {
+			lowerSecrets = append(lowerSecrets, strings.ToLower(secret))
+		}
+	}
+	if len(lowerSecrets) == 0 {
+		return
+	}
+headers:
+	for k, values := range h {
+		lower := strings.ToLower(k)
+		for _, secret := range lowerSecrets {
+			if strings.Contains(lower, secret) {
+				delete(h, k)
+				continue headers
+			}
+		}
+		for _, secret := range secrets {
+			if secret != "" {
+				for i, value := range values {
+					values[i] = strings.ReplaceAll(value, secret, "[REDACTED]")
+				}
 			}
 		}
 	}

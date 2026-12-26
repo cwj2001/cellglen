@@ -163,26 +163,36 @@ func (r Request) HasCredentialRoutes() bool {
 	return len(r.RequestedCredentialRoutes()) > 0
 }
 
+// CredentialRouteGrant binds a named route to its immutable upstream and
+// credential identity. SecretRef is a logical provider name, never a host path.
+type CredentialRouteGrant struct {
+	Name       string `json:"name"`
+	Origin     string `json:"origin"`
+	Secretless bool   `json:"secretless,omitempty"`
+	SecretRef  string `json:"secretRef,omitempty"`
+}
+
 // Captured contains no mutable configuration paths. Digest covers all fields
 // except Digest itself; CeilingDigest identifies the accepting node declaration.
 // ValidateCaptured rejects noncanonical encodings as well as digest tampering.
 type Captured struct {
-	Version              int          `json:"version"`
-	ProtectionVersion    int          `json:"protectionVersion"`
-	CompilerVersion      int          `json:"compilerVersion"`
-	Request              Request      `json:"request"`
-	Effective            []Rule       `json:"effective"`
-	Domains              []DomainRule `json:"domains,omitempty"`
-	DomainDeny           []string     `json:"domainDeny,omitempty"`
-	DomainProtectedAllow []Rule       `json:"domainProtectedAllow,omitempty"`
-	CredentialRoutes     []string     `json:"credentialRoutes,omitempty"`
-	BrokerHosts          []string     `json:"brokerHosts,omitempty"`
-	DNS                  []Rule       `json:"dns"`
-	Infrastructure       []Rule       `json:"infrastructure"`
-	ProtectedAllow       []Rule       `json:"protectedAllow"`
-	IPv6                 bool         `json:"ipv6"`
-	CeilingDigest        string       `json:"ceilingDigest"`
-	Digest               string       `json:"digest"`
+	Version               int                    `json:"version"`
+	ProtectionVersion     int                    `json:"protectionVersion"`
+	CompilerVersion       int                    `json:"compilerVersion"`
+	Request               Request                `json:"request"`
+	Effective             []Rule                 `json:"effective"`
+	Domains               []DomainRule           `json:"domains,omitempty"`
+	DomainDeny            []string               `json:"domainDeny,omitempty"`
+	DomainProtectedAllow  []Rule                 `json:"domainProtectedAllow,omitempty"`
+	CredentialRoutes      []string               `json:"credentialRoutes,omitempty"`
+	CredentialRouteGrants []CredentialRouteGrant `json:"credentialRouteGrants,omitempty"`
+	BrokerHosts           []string               `json:"brokerHosts,omitempty"`
+	DNS                   []Rule                 `json:"dns"`
+	Infrastructure        []Rule                 `json:"infrastructure"`
+	ProtectedAllow        []Rule                 `json:"protectedAllow"`
+	IPv6                  bool                   `json:"ipv6"`
+	CeilingDigest         string                 `json:"ceilingDigest"`
+	Digest                string                 `json:"digest"`
 }
 
 // HasDomains reports whether the captured policy carries any domain intent.

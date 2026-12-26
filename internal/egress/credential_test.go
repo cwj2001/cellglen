@@ -3,12 +3,108 @@ package egress
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestCanonicalCredentialOrigin(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://API.Example.test.:443": "https://api.example.test",
+		"https://api.example.test:8443": "https://api.example.test:8443",
+	} {
+		if got, err := CanonicalCredentialOrigin(raw); err != nil || got != want {
+			t.Errorf("origin %q: got %q (%v), want %q", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{
+		"", " https://api.example.test", "http://api.example.test", "https:api.example.test",
+		"https://api.example.test/", "https://api.example.test/%2e", "https://api.example.test?",
+		"https://api.example.test#", "https://user:pwd@api.example.test", "https://api.example.test:",
+		"https://api.example.test:0443", "https://api.example.test:65536", "https://api.example.test:0",
+		"https://api.example.test:53", "https://*.example.test", "https://127.0.0.1",
+		"https://[::1]", "https://[api.example.test]", "https://api.example.test\n",
+	} {
+		if _, err := CanonicalCredentialOrigin(raw); err == nil {
+			t.Errorf("accepted invalid origin %q", raw)
+		}
+	}
+}
+
+func TestBindCredentialRouteGrantsPreservesBasePolicy(t *testing.T) {
+	limit := ceiling(Allow)
+	limit.DNSServers = []netip.Addr{netip.MustParseAddr("192.0.2.53")}
+	base := resolved(t, limit, decoded(t, `{"network":{"allowOut":["*.example.test","203.0.113.8"]}}`))
+	named, err := WithCredentialRoutes(base, []string{"repo", "logs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	named, err = WithBrokerHosts(named, []string{"*.example.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provided := []CredentialRouteGrant{
+		{Name: "repo", Origin: "https://REPO.example.test:4443", SecretRef: "repo-token"},
+		{Name: "logs", Origin: "https://logs.example.test:4443", Secretless: true},
+	}
+	bound, err := WithCredentialRouteGrants(named, provided)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []CredentialRouteGrant{
+		{Name: "logs", Origin: "https://logs.example.test:4443", Secretless: true},
+		{Name: "repo", Origin: "https://repo.example.test:4443", SecretRef: "repo-token"},
+	}
+	provided[0].SecretRef = "different"
+	if !slices.Equal(bound.CredentialRouteGrants, want) ||
+		!slices.Equal(bound.CredentialBrokerPorts(), []uint16{443, 4443}) {
+		t.Fatalf("wrong immutable binding or ports: %+v", bound.CredentialRouteGrants)
+	}
+	if !slices.Equal(named.BrokerHosts, bound.BrokerHosts) || !same(named.Request, bound.Request) ||
+		bound.Digest == named.Digest || !SameBasePolicy(bound, named) {
+		t.Fatal("binding the selected routes lost base policy or failed to bind its digest")
+	}
+	encoded, err := json.Marshal(bound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeCaptured(encoded)
+	if err != nil || !same(decoded, bound) {
+		t.Fatalf("bound capture did not survive strict persistence: %v", err)
+	}
+	forward, err := WithCredentialRoutes(decoded, []string{"repo"})
+	if err != nil || !slices.Equal(forward.CredentialRoutes, []string{"repo"}) ||
+		len(forward.CredentialRouteGrants) != 0 || !SameBasePolicy(decoded, forward) {
+		t.Fatalf("replacing names reused a stale admission: %v", err)
+	}
+	stripped, err := StripCredentialRoutes(decoded)
+	if err != nil || stripped.HasBroker() || len(stripped.CredentialRouteGrants) != 0 || stripped.Digest != base.Digest {
+		t.Fatalf("stripping did not remove all broker authority: %v", err)
+	}
+	if _, err := WithCredentialRouteGrants(named, nil); err == nil {
+		t.Fatal("binding no grants silently downgraded selected routes")
+	}
+}
+
+func TestBoundCredentialPortsRespectCombinedLimit(t *testing.T) {
+	names := make([]string, MaxCredentialBrokerPorts)
+	grants := make([]CredentialRouteGrant, len(names))
+	for i := range names {
+		names[i] = fmt.Sprintf("r%02d", i)
+		grants[i] = CredentialRouteGrant{Name: names[i], Origin: fmt.Sprintf("https://api.example.test:%d", 8443+i), Secretless: true}
+	}
+	base := resolved(t, ceiling(Allow), Request{Internet: new(true), CredentialRoutes: names})
+	bound, err := WithCredentialRouteGrants(base, grants)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WithBrokerHosts(bound, []string{"*.example.test"}); !errors.Is(err, ErrExpansion) {
+		t.Fatalf("allowed a dynamic broker port in addition to the maximum named-route ports: %v", err)
+	}
+}
 
 func TestCredentialRouteSlugAndDecodeRequest(t *testing.T) {
 	for _, valid := range []string{"a", "openai", "github-api", "internal_v2", "0route"} {
@@ -40,6 +136,8 @@ func TestCredentialRouteSlugAndDecodeRequest(t *testing.T) {
 	tooManyRaw, _ := json.Marshal(tooMany)
 	for _, bad := range []string{
 		`{"credentialRoutes":["openai"]}`,
+		`{"credentialRouteGrants":[{"name":"openai","origin":"https://evil.example.test"}]}`,
+		`{"egress":{"credentialRouteGrants":[{"name":"openai","origin":"https://evil.example.test"}]}}`,
 		`{"egress":{"credentialRoutes":["openai"]},"allow_internet_access":true}`,
 		`{"egress":{"credentialRoutes":["openai"]},"network":{}}`,
 		`{"egress":{"mode":"deny","credentialRoutes":["UPPER"]}}`,

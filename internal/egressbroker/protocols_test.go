@@ -394,7 +394,7 @@ func TestWebSocketHandshakeAndRevocation(t *testing.T) {
 				if mode == "bad-upstream" {
 					upgrade = "other"
 				}
-				fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: %s\r\nX-Echo: %s\r\n\r\n", upgrade, secret)
+				fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: %s\r\nX-Echo: %s\r\nX-FiXTuRe-VaLuE: unexpected\r\n\r\n", upgrade, secret)
 				rw.Flush()
 				io.Copy(c, rw.Reader)
 			}), true)
@@ -448,7 +448,8 @@ func TestWebSocketHandshakeAndRevocation(t *testing.T) {
 				}
 				return
 			}
-			if resp.StatusCode != 101 || resp.Header.Get("X-Echo") != "[REDACTED]" || resp.Header.Get("Upgrade") != "websocket" {
+			if resp.StatusCode != 101 || resp.Header.Get("X-Echo") != "[REDACTED]" ||
+				resp.Header.Get("X-Fixture-Value") != "" || resp.Header.Get("Upgrade") != "websocket" {
 				t.Fatalf("invalid upgrade status or leaked handshake: %d", resp.StatusCode)
 			}
 			if mode == "named" {

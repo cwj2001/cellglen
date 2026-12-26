@@ -61,10 +61,7 @@ func TestSharedOriginPlaceholderSelectionAcrossReload(t *testing.T) {
 	}
 	g := protocolGrant()
 	g.AllowedRoutes = b.RouteNames()
-	g.Placeholders, _, err = b.GenerateSandboxPlaceholders(g.AllowedRoutes)
-	if err != nil {
-		t.Fatal(err)
-	}
+	g = admitTestGrant(t, b, g)
 	handler := b.HandlerForSlot(func(context.Context) (AuthGrant, error) {
 		grant := g
 		grant.DynamicRoutes = CloneDynamicRoutes(g.DynamicRoutes)

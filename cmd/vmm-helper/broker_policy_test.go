@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -30,6 +32,57 @@ func brokerTestJailConfig() firecracker.JailConfig {
 				{CIDR: netip.MustParsePrefix("127.0.0.1/32"), Protocol: egress.TCP, Ports: []egress.PortRange{{53, 53}, {443, 443}, {19443, 19443}}},
 			},
 		},
+	}
+}
+
+func TestBoundBrokerPlanRoundTripKeepsReceiptAndPorts(t *testing.T) {
+	cfg := brokerTestJailConfig()
+	inv := []netip.Addr{netip.MustParseAddr("198.51.100.2")}
+	input, err := prepareNetwork(cfg, 1, firecracker.NetworkRequest{
+		Request: egress.Request{Native: &egress.Selection{Mode: egress.Deny, CredentialRoutes: []string{"github"}}},
+	}, inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Policy, err = egress.WithCredentialRouteGrants(input.Policy, []egress.CredentialRouteGrant{
+		{Name: "github", Origin: "https://api.github.test:19443", SecretRef: "repo-token"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := firecracker.DecodeNetworkPlan(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nft, err := compileNetwork(cfg, 1, decoded, inv, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ports, err := effectiveBrokerPorts(decoded.Policy, decoded.CredentialBrokerPorts)
+	if err != nil || !slices.Equal(ports, []uint16{19443}) {
+		t.Fatalf("immutable origin's port was not restored: %v (%v)", ports, err)
+	}
+	s := state{
+		ID: "sbx-broker-1", Index: 1, Policy: &decoded.Policy, CredentialBrokerPorts: ports,
+		Receipt: firecracker.NetworkReceipt{
+			Version: 1, Birth: "birth-broker-1", BootID: "01234567-89ab-cdef-0123-456789abcdef",
+			NamespaceDevice: 1, NamespaceInode: 1001, PolicyDigest: input.Policy.Digest,
+			CompilerVersion: nft.CompilerVersion, PlanDigest: nft.Digest, EnforcementDigest: strings.Repeat("a", 64), Generation: 1,
+		},
+	}
+	recompiled, err := recordedNetworkPlan(cfg, s, inv)
+	if err != nil || recompiled.Digest != nft.Digest {
+		t.Fatalf("receipt cannot reconstruct the bound policy: %v", err)
+	}
+	for _, wrong := range [][]uint16{{443}, {443, 19443}} {
+		decoded.CredentialBrokerPorts = wrong
+		if _, err := compileNetwork(cfg, 1, decoded, inv, nil); err == nil {
+			t.Errorf("helper accepted port override %v against bound origin", wrong)
+		}
 	}
 }
 

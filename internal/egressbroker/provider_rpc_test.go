@@ -451,6 +451,53 @@ func TestRemoteCredentialProviderSingleflight(t *testing.T) {
 	})
 }
 
+func TestRemoteCredentialProviderSeparatesConcurrentRouteIdentities(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{})
+		var calls atomic.Int32
+		p := rpcTestProvider(t, RemoteCredentialProviderConfig{
+			SocketPath: "/unused",
+			transport: rpcTestTransport(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				var q CredentialRequest
+				if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+					return nil, err
+				}
+				calls.Add(1)
+				<-gate
+				w := httptest.NewRecorder()
+				fmt.Fprintf(w, `{"headerName":"Authorization","headerValue":"%s-%d","expiresAt":"%s"}`,
+					q.RouteName, q.Port, rpcTestExpiry.Format(time.RFC3339))
+				return w.Result(), nil
+			}),
+		})
+		one := rpcTestRequest
+		one.RouteName, one.Port = "one", 443
+		two, three := one, one
+		two.RouteName = "two"
+		three.Port = 8443
+		var wg sync.WaitGroup
+		for _, tc := range []struct {
+			request CredentialRequest
+			want    string
+		}{{one, "one-443"}, {two, "two-443"}, {three, "one-8443"}} {
+			wg.Go(func() {
+				c, err := p.Resolve(t.Context(), tc.request)
+				defer clear(c.HeaderValue)
+				if err != nil || string(c.HeaderValue) != tc.want {
+					t.Errorf("credential crossing for route %s on port %d: %v", tc.request.RouteName, tc.request.Port, err)
+				}
+			})
+		}
+		synctest.Wait()
+		close(gate)
+		wg.Wait()
+		if calls.Load() != 3 {
+			t.Errorf("different named origins shared an RPC: %d", calls.Load())
+		}
+	})
+}
+
 func TestRemoteCredentialProviderResponses(t *testing.T) {
 	const limit = 16 << 10
 	atLimit := rpcTestReply + strings.Repeat(" ", limit-len(rpcTestReply))
