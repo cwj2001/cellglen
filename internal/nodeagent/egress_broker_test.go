@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -296,6 +297,113 @@ func buildTestDNSQuery(t *testing.T, id uint16, name string, qtype dnsmessage.Ty
 	raw, err := b.Finish()
 	mustOK(t, err)
 	return raw
+}
+
+type brokerPoolTestConn struct {
+	net.Conn
+	onClose func()
+}
+
+func (c *brokerPoolTestConn) Close() error {
+	err := c.Conn.Close()
+	c.onClose()
+	return err
+}
+
+func TestDynamicBrokerPoolRetiredOnRevocation(t *testing.T) {
+	for _, action := range []string{"resident-pause", "timerfd-expiry"} {
+		t.Run(action, func(t *testing.T) {
+			const host = "api.example.com"
+			upstream, ca, _ := newBrokerTestHTTPSUpstream(t, t.TempDir(), []string{host}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Api-Key") != rulesSecret {
+					t.Error("dynamic credential missing")
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			oldResolver, oldDial := defaultEgressBrokerResolver, defaultEgressBrokerDial
+			t.Cleanup(func() { defaultEgressBrokerResolver, defaultEgressBrokerDial = oldResolver, oldDial })
+			defaultEgressBrokerResolver = egressbroker.IPResolverFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("203.0.113.7")}, nil
+			})
+			closed := make(chan struct{})
+			var dials atomic.Int32
+			defaultEgressBrokerDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				conn, err := (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
+				if err != nil {
+					return nil, err
+				}
+				if dials.Add(1) == 1 {
+					return &brokerPoolTestConn{conn, sync.OnceFunc(func() { close(closed) })}, nil
+				}
+				return conn, nil
+			}
+
+			h, engine := autoPauseHarness(t, 12000, 12001)
+			h.cfg.EgressBroker = &egressbroker.Config{DynamicCAFile: ca}
+			s := startRemoteSuspensionHarness(t, h, &struct {
+				*suspensionStateEngine
+				rulesPolicy
+			}{engine, rulesPolicy{}}, true)
+			a := h.agent
+			q := rulesRequest(h)
+			if action == "timerfd-expiry" {
+				q.TimeoutSeconds = 2
+			}
+			i, err := s.Create(t.Context(), q)
+			mustOK(t, err)
+			// Hold the reaper back: only CLOCK_REALTIME may expire the grant.
+			setWallTime(a, i.CreatedAt)
+			const slot, birth = 1, "pool-birth"
+			mustOK(t, a.BindEgressReceipt(i.ID, slot, domainTestReceipt(birth, i.Egress.Digest)))
+			authorize := func(ctx context.Context) (egressbroker.AuthGrant, error) {
+				return a.authorizeEgressBroker(ctx, slot, birth, true)
+			}
+			handler := a.egressBroker.broker.HandlerForSlot(authorize)
+			for range 2 {
+				r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+				r.Host = host
+				r.TLS = &tls.ConnectionState{HandshakeComplete: true, ServerName: host}
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				if w.Code != http.StatusNoContent {
+					t.Fatalf("broker request: %d", w.Code)
+				}
+			}
+			if dials.Load() != 1 {
+				t.Fatal("upstream connection was not reused")
+			}
+			select {
+			case <-closed:
+				t.Fatal("normal request completion retired the pool")
+			default:
+			}
+
+			if action == "resident-pause" {
+				// No active stream remains to close the pool via the timer waiter.
+				_, err := a.Suspend(t.Context(), i.ID, "resident", "pool-pause")
+				mustOK(t, err)
+			} else {
+				// Keep a live registration but no request on the upstream socket.
+				grant, err := authorize(t.Context())
+				mustOK(t, err)
+				defer grant.Finish()
+				defer egressbroker.ClearDynamicRoutes(grant.DynamicRoutes)
+				select {
+				case <-grant.StreamCtx.Done():
+					if context.Cause(grant.StreamCtx) != errDataStreamExpired {
+						t.Fatalf("unexpected stream termination: %v", context.Cause(grant.StreamCtx))
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("lease timer did not fire")
+				}
+			}
+			select {
+			case <-closed:
+			case <-time.After(time.Second):
+				t.Fatal("idle upstream socket survived revocation")
+			}
+		})
+	}
 }
 
 func TestTransparentEgressBrokerLifecycleSyntheticDNSAuditAndFence(t *testing.T) {
