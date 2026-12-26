@@ -120,6 +120,25 @@ func TestSpawnCapabilityKeyFiles(t *testing.T) {
 			t.Fatal("accepted invalid previous key file")
 		}
 	}
+	previous := filepath.Join(dir, "previous")
+	if err := os.WriteFile(previous, key[:], 0600); err != nil {
+		t.Fatal(err)
+	}
+	if keys, err := loadSpawnCapabilityKeys(path, previous); err != nil || keys.previous == nil || *keys.previous != key {
+		t.Fatalf("load singly linked previous key: %v", err)
+	}
+	hardlink := filepath.Join(dir, "hardlink")
+	if err := os.Link(previous, hardlink); err != nil {
+		t.Fatal(err)
+	}
+	for _, linked := range []string{previous, hardlink} {
+		if _, err := loadSpawnCapabilityKeys(linked, ""); err == nil {
+			t.Fatalf("accepted hardlinked current key %s", filepath.Base(linked))
+		}
+		if _, err := loadSpawnCapabilityKeys(path, linked); err == nil {
+			t.Fatalf("accepted hardlinked previous key %s", filepath.Base(linked))
+		}
+	}
 	if err := os.Chmod(path, 0644); err != nil {
 		t.Fatal(err)
 	}

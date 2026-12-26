@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -91,6 +92,9 @@ func readSpawnKey(path string) ([sha256.Size]byte, error) {
 	}
 	if info.Mode() != 0600 || info.Size() != int64(len(key)) {
 		return key, errors.New("expected a 0600 regular file containing exactly 32 raw bytes")
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Nlink != 1 || st.Uid != uint32(os.Geteuid()) {
+		return key, errors.New("expected a singly linked file owned by the effective user")
 	}
 	if _, err := io.ReadFull(file, key[:]); err != nil {
 		clear(key[:])
