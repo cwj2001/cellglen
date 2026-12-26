@@ -37,7 +37,7 @@ const doctorHelp = `Usage: cellglen doctor [OPTIONS]
 
 Run unprivileged read-only host and deployment readiness checks.
 Automatically adapts to the role detected in --dir:
-  - local (sandboxd.json) & node-agent (node-agent.json): jailed /dev/kvm access,
+  - local (sandboxd.json) & node-agent (node-agent.json): service and jailed /dev/kvm access,
     RAM pool, disk quota compatibility, nftables, fs.protected_hardlinks,
     reflink CoW, vmm-helper policy, nosuid/noexec stateDir, delegated cgroup v2,
     pinned Firecracker/vmlinux/envd, host FORWARD policy, and offline config validation.
@@ -101,6 +101,7 @@ type doctorEnv struct {
 	readFile             func(string) ([]byte, error)
 	readVaultKey         func(string) ([]byte, error)
 	getenv               func(string) string
+	accessRW             func(string) error
 	readKVMACL           func() ([]byte, error)
 	lookTool             func(string) (string, error)
 	probeReflink         func(string) error
@@ -125,6 +126,7 @@ func defaultDoctorEnv() doctorEnv {
 		readFile:     os.ReadFile,
 		readVaultKey: store.ReadPrivateSecretsKeyBytes,
 		getenv:       os.Getenv,
+		accessRW:     func(p string) error { return unix.Access(p, unix.R_OK|unix.W_OK) },
 		readKVMACL:   readKVMAccessACL,
 		lookTool:     locateSystemTool,
 		probeReflink: osProbeReflink,
@@ -1373,9 +1375,18 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 
 	// The CLI/service user's groups are not inherited by jailed Firecracker.
 	kvmMeta, kvmCheck := checkDoctorKVMDevice(env.lstat)
-	add(kvmCheck)
-	if kvmCheck.Status == "pass" && jailSlots > 0 {
+	if kvmCheck.Status == "pass" {
+		if err := env.accessRW(kvmDevicePath); err != nil {
+			kvmCheck.Status = "fail"
+			kvmCheck.Detail = "/dev/kvm exists but the current user lacks R/W access"
+			kvmCheck.Fix = `sudo setfacl -m "u:$USER:rw" /dev/kvm`
+		} else {
+			kvmCheck.Detail = "/dev/kvm present and R/W accessible"
+		}
+		add(kvmCheck)
 		add(checkDoctorKVMJailAccess(kvmMeta, jailUIDBase, jailSlots, env.readKVMACL))
+	} else {
+		add(kvmCheck)
 	}
 
 	var nodeResources worker.NodeResourceConfig

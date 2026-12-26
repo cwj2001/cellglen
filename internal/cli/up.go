@@ -571,7 +571,7 @@ func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer,
 		res.Steps = []upStepResult{
 			{Step: "artifacts_fetch", RunAs: "root", Status: "planned", Detail: "download and SHA-256 verify pinned Firecracker and guest kernel (skips already-verified files)", Command: artifactsCmd},
 			{Step: "init", RunAs: targetUser.Username, Status: "planned", Detail: fmt.Sprintf("initialize deployment in %s (skips if config/sandboxd.json exists)", deployDir), Command: initCmd},
-			{Step: "kvm_preflight", RunAs: "root", Status: "planned", Detail: "verify /dev/kvm R/W permissions for all jailed Firecracker UIDs"},
+			{Step: "kvm_preflight", RunAs: "root", Status: "planned", Detail: "verify /dev/kvm R/W permissions for the service user and all jailed Firecracker UIDs"},
 			{Step: "host_setup", RunAs: "root", Status: "planned", Detail: "configure hardlinks, vmm state dir, cgroups, sudoers (vmm-helper only), helper policy, and systemd unit", Command: hostCmd},
 			{Step: "doctor", RunAs: targetUser.Username, Status: "planned", Detail: "verify host and deployment readiness", Command: doctorCmd},
 			{Step: "template_build", RunAs: "root+" + targetUser.Username, Status: "planned", Detail: fmt.Sprintf("build %q rootfs (%s) as root and capture VM snapshot as %s in %s (skips if template.json exists)", opts.preset, preset.baseImage, targetUser.Username, templateDir), Command: templateCmd},
@@ -638,9 +638,14 @@ func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer,
 		res.Steps = append(res.Steps, preflight)
 		return res, "invalid_helper_config", preflight.Detail, 2
 	}
+	if jail.NodeUID != targetUser.UID {
+		preflight.Detail = fmt.Sprintf("helper nodeUID %d differs from service UID %d; pass --user for the configured service account", jail.NodeUID, targetUser.UID)
+		res.Steps = append(res.Steps, preflight)
+		return res, "invalid_helper_config", preflight.Detail, 2
+	}
 	kvmMeta, kvmCheck := checkDoctorKVMDevice(env.lstat)
 	if kvmCheck.Status == "pass" {
-		kvmCheck = checkDoctorKVMJailAccess(kvmMeta, jail.UIDBase, jail.Slots, env.readKVMACL)
+		kvmCheck = checkKVMAccess(kvmMeta, jail.UIDBase, jail.Slots, env.readKVMACL, &targetUser)
 	}
 	preflight.Detail = kvmCheck.Detail
 	if kvmCheck.Status != "pass" {

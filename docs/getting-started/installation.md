@@ -65,7 +65,7 @@ sudo setfacl -m "u:${SERVICE_USER}:rw" /dev/kvm
 seq -f 'u:%.0f:rw' 2000001 2000064 | sudo setfacl -M - /dev/kvm
 ```
 
-Persist these ACLs in the host's device provisioning or udev rules so they survive a reboot. Membership in the service user's `kvm` group does not grant access to the jailed UIDs. `up` checks the device and its effective ACL mask; it never changes its permissions.
+Persist these ACLs in the host's device provisioning or udev rules so they survive a reboot. Membership in the service user's `kvm` group does not grant access to the jailed UIDs. `up` checks the service account and every jail slot before host setup; it never changes device permissions. Run `doctor` as the service user to check both `kvm` and `kvm_jail_access`. Without a jail policy, the default range is advisory only.
 
 Bootstrap CellGlen (state defaults to `cellglen-local` under `$SERVICE_USER`'s home directory; add `--enable-disk-quota` for XFS/ext4 disk quotas or `--with-s3fs` for read-only S3 `/dataset` bindings):
 
