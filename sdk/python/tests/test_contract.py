@@ -1,6 +1,8 @@
 import json
+import re
 import struct
 from collections import deque
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 
@@ -8,8 +10,8 @@ import httpx
 import pytest
 
 from cellglen import (
-    AuthenticationError, CellGlenClient, CellGlenError, NotFoundError, PendingOperation,
-    ProtocolError, RateLimitError, UnavailableError, UnsupportedError,
+    AuthenticationError, CellGlenClient, CellGlenError, HTTPError, NotFoundError, PendingOperation,
+    ProtocolError, RateLimitError, TransportError, UnavailableError, UnsupportedError,
 )
 
 API = "https://api.example.test"
@@ -264,6 +266,70 @@ def test_error_code_hint_and_logs_route(status, error):
     assert (exc.value.status_code, exc.value.error_code, exc.value.hint) == (status, "stable", "try another way")
 
 
+def preview_handler(status):
+    def handler(req):
+        if req.url.path == V2 + "/connect":
+            return httpx.Response(200, json=DESCRIPTOR)
+        if req.url.path == V2 + "/ports/8080/token":
+            return httpx.Response(200, json=TOKEN)
+        assert str(req.url) == DATA + "/app"
+        assert req.headers["X-Access-Token"] == "scoped"
+        headers = {"ETag": '"app-version"'}
+        if status == 302:
+            headers["Location"] = "https://somewhere.example.test/redirect"
+        return httpx.Response(status, headers=headers, content=b"app error" if status == 418 else b"")
+
+    return handler
+
+
+def assert_preview_response(response, status):
+    assert response.status_code == status
+    assert response.headers["ETag"] == '"app-version"'
+    if status == 302:
+        assert response.headers["Location"] == "https://somewhere.example.test/redirect"
+    if status == 418:
+        assert response.content == b"app error"
+
+
+@pytest.mark.parametrize("status", [302, 304, 418])
+def test_connect_port_preserves_app_responses(status):
+    with client(preview_handler(status)) as cg:
+        box = cg.connect(SID)
+        if status == 418:
+            with pytest.raises(HTTPError) as exc:
+                box.connect_port(8080, "/app")
+            assert_preview_response(exc.value.response, status)
+        else:
+            assert_preview_response(box.connect_port(8080, "/app"), status)
+
+
+def test_management_redirect_remains_an_http_error():
+    with client(lambda _: httpx.Response(307, headers={"Location": "/other"})) as cg:
+        with pytest.raises(HTTPError) as exc:
+            cg.get(SID)
+    assert exc.value.response.headers["Location"] == "/other"
+
+
+@pytest.mark.parametrize("method, args, payload", [
+    ("get", (SID,), []),
+    ("get", (SID,), {}),
+    ("get_checkpoint", ("cp", "digest"), []),
+    ("batch", ([],), {"results": None}),
+    ("batch", ([],), {"results": [{}], "succeeded": 0, "failed": 1}),
+    ("exec", (["true"],), {**EXEC, "stdout": "!invalid!"}),
+    ("exec", (["true"],), {**EXEC, "stderr": 42}),
+])
+def test_malformed_models_raise_protocol_error(method, args, payload):
+    def handler(req):
+        body = DESCRIPTOR if req.url.path == V2 + "/connect" else payload
+        return httpx.Response(200, json=body)
+
+    with client(handler) as cg:
+        target = cg.connect(SID) if method == "exec" else cg
+        with pytest.raises(ProtocolError, match="Malformed API response payload"):
+            getattr(target, method)(*args)
+
+
 def test_checkpoint_restore_replays_pending_continuation():
     saved = {"state": "unknown", "version": 1, "manifestVersion": 2, "manifestSHA256": "digest", "nodeID": "one",
              "checkpointID": "cp", "sandboxID": SID, "operationID": "op", "timeout": 30, "allowDowngrade": False}
@@ -301,13 +367,30 @@ def assert_tar_request(req):
     assert "X-API-KEY" not in req.headers
     flag, length = struct.unpack("!BI", req.content[:5])
     assert (flag, length) == (0, len(req.content) - 5)
-    assert json.loads(req.content[5:]) == {"process": {"cmd": "tar", "args": ["-cf", "-", "-C", "/tmp", "--", "-project"]},
-                                          "stdin": False}
+    payload = json.loads(req.content[5:])
+    tag = payload.pop("tag")
+    assert re.fullmatch(r"cellglen-pull-[0-9a-f]{32}", tag)
+    assert payload == {"process": {"cmd": "tar", "args": ["-cf", "-", "-C", "/tmp", "--", "-project"]},
+                       "stdin": False}
+    return tag
+
+
+def assert_tar_cancel(req, tag):
+    assert tag is not None
+    assert (req.method, str(req.url)) == ("POST", DATA + "/process.Process/SendSignal")
+    assert req.headers["Content-Type"] == "application/json"
+    assert req.headers["Authorization"] == "Basic Z3Vlc3Q6"
+    assert req.headers["X-Access-Token"] == "guest-token"
+    assert req.headers["E2b-Sandbox-Id"] == SID
+    assert req.headers["E2b-Sandbox-Port"] == "49983"
+    assert "X-API-KEY" not in req.headers
+    assert json.loads(req.content) == {"process": {"tag": tag}, "signal": "SIGNAL_SIGKILL"}
 
 
 class Chunks(httpx.SyncByteStream):
-    def __init__(self, chunks):
+    def __init__(self, chunks, *, timeout=False):
         self.chunks = chunks
+        self.timeout = timeout
         self.delivered = 0
         self.closed = False
 
@@ -315,6 +398,8 @@ class Chunks(httpx.SyncByteStream):
         for chunk in self.chunks:
             self.delivered += 1
             yield chunk
+        if self.timeout:
+            raise httpx.ReadTimeout("tar stream stalled")
 
     def close(self):
         self.closed = True
@@ -348,17 +433,89 @@ def test_tar_push_stream_and_pull_incremental():
     assert response_stream.closed
 
 
-@pytest.mark.parametrize("ending, error", [((), ProtocolError), ((frame({}, 2),), ProtocolError),
-                        ((frame({"error": {"code": "internal", "message": "broken"}}, 2),), CellGlenError),
-                        ((frame({"event": {"end": {"exited": True, "exitCode": 2}}}),), CellGlenError)])
-def test_pull_fails_on_truncated_or_failed_commands(ending, error):
+@pytest.mark.parametrize("ending, error, should_cancel", [
+    ((), ProtocolError, True),
+    ((frame({}, 2),), ProtocolError, True),
+    ((frame({"error": {"code": "internal", "message": "broken"}}, 2),), CellGlenError, True),
+    ((frame({"event": {"end": {"exited": True, "exitCode": 2}}}),), CellGlenError, False),
+])
+def test_pull_fails_on_truncated_or_failed_commands(ending, error, should_cancel):
     stream = Chunks(TAR_FRAMES[:2] + ending)
+    tag, cancelled = None, False
 
     def handler(req):
-        return httpx.Response(200, json=DESCRIPTOR) if req.url.path.endswith("/connect") else httpx.Response(200, stream=stream)
+        nonlocal tag, cancelled
+        if req.url.path == V2 + "/connect":
+            return httpx.Response(200, json=DESCRIPTOR)
+        if req.url.path == "/process.Process/SendSignal":
+            assert_tar_cancel(req, tag)
+            cancelled = True
+            return httpx.Response(404)
+        tag = assert_tar_request(req)
+        return httpx.Response(200, stream=stream)
 
-    with client(handler) as cg, cg.connect(SID).pull("/tmp/-project") as chunks:
-        assert next(chunks) == b"\0\xff"
-        with pytest.raises(error):
+    with client(handler) as cg, pytest.raises(error):
+        with cg.connect(SID).pull("/tmp/-project", username="guest") as chunks:
+            assert next(chunks) == b"\0\xff"
             list(chunks)
     assert stream.closed
+    assert cancelled == should_cancel
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_tar_pull_signals_on_early_close_or_timeout(timeout):
+    stream = Chunks(TAR_FRAMES[:2], timeout=timeout)
+    tag = None
+    signals = []
+
+    def handler(req):
+        nonlocal tag
+        if req.url.path == V2 + "/connect":
+            return httpx.Response(200, json=DESCRIPTOR)
+        if req.url.path == "/process.Process/SendSignal":
+            assert stream.closed
+            assert_tar_cancel(req, tag)
+            signals.append(tag)
+            return httpx.Response(404)  # Already exited; do not replace the original outcome.
+        tag = assert_tar_request(req)
+        return httpx.Response(200, stream=stream)
+
+    with client(handler) as cg:
+        box = cg.connect(SID)
+        with (pytest.raises(TransportError) if timeout else nullcontext()):
+            with box.pull("/tmp/-project", username="guest") as chunks:
+                assert next(chunks) == b"\0\xff"
+                if timeout:
+                    next(chunks)
+    assert stream.closed and signals == [tag]
+
+
+@pytest.mark.parametrize("path", ["~", "~/project"])
+def test_tar_pull_rejects_home_expansion_without_guest_requests(path):
+    def handler(req):
+        assert req.url.path == V2 + "/connect"
+        return httpx.Response(200, json=DESCRIPTOR)
+
+    with client(handler) as cg:
+        box = cg.connect(SID)
+        with pytest.raises(ValueError, match="does not expand"), box.pull(path):
+            pytest.fail("invalid path started a guest tar")
+
+
+@pytest.mark.parametrize("details, message, code", [
+    ({"message": {"internal": True}, "code": 9}, "Tar command failed", None),
+    ({"message": "guest error", "code": "internal"}, "guest error", "internal"),
+])
+def test_tar_end_stream_error_only_exposes_string_fields(details, message, code):
+    def handler(req):
+        if req.url.path == V2 + "/connect":
+            return httpx.Response(200, json=DESCRIPTOR)
+        if req.url.path == "/process.Process/SendSignal":
+            return httpx.Response(404)
+        assert_tar_request(req)
+        return httpx.Response(200, stream=Chunks([frame({"error": details}, 2)]))
+
+    with client(handler) as cg, pytest.raises(CellGlenError, match=message) as exc:
+        with cg.connect(SID).pull("/tmp/-project", username="guest") as chunks:
+            list(chunks)
+    assert exc.value.error_code == code

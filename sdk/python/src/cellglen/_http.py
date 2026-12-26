@@ -33,7 +33,13 @@ class ProtocolError(CellGlenError):
 
 
 class HTTPError(CellGlenError):
-    pass
+    """An HTTP failure with the original response, when available."""
+
+    def __init__(self, message: str, *, status_code: int | None = None,
+                 error_code: str | None = None, hint: str | None = None,
+                 response: httpx.Response | None = None) -> None:
+        super().__init__(message, status_code=status_code, error_code=error_code, hint=hint)
+        self.response = response
 
 
 class BadRequestError(HTTPError):
@@ -93,7 +99,7 @@ def _http_error(response: httpx.Response) -> HTTPError:
     return _ERRORS.get(status, HTTPError)(
         message if isinstance(message, str) else f"HTTP {status} {response.reason_phrase}",
         status_code=status, error_code=code if isinstance(code, str) else None,
-        hint=hint if isinstance(hint, str) else None,
+        hint=hint if isinstance(hint, str) else None, response=response,
     )
 
 
@@ -104,8 +110,15 @@ def json_body(response: httpx.Response) -> Any:
         raise ProtocolError("Expected a JSON response", status_code=response.status_code) from exc
 
 
-def checkpoint_result(response: httpx.Response) -> dict[str, Any]:
+def json_object(response: httpx.Response) -> dict[str, Any]:
     body = json_body(response)
+    if not isinstance(body, dict):
+        raise ProtocolError("Malformed API response payload")
+    return body
+
+
+def checkpoint_result(response: httpx.Response) -> dict[str, Any]:
+    body = json_object(response)
     if response.status_code == 202:
         raise PendingOperation(body)
     return body
@@ -161,12 +174,12 @@ class HTTP(_HTTPBase):
 
     @contextmanager
     def stream(self, method: str, path: str, *, data: bool = False, retry: bool = False,
-               headers: dict[str, str] | None = None, **kwargs: Any):
+               accept_redirects: bool = False, headers: dict[str, str] | None = None, **kwargs: Any):
         url, headers = self._target(path, data, headers)
         try:
             for attempt in range(self.max_retries + 1):
                 with self.client.stream(method, url, headers=headers, **kwargs) as response:
-                    if response.is_success:
+                    if response.is_success or (accept_redirects and response.is_redirect):
                         yield response
                         return
                     delay = self._delay(response, attempt, retry)
@@ -194,12 +207,12 @@ class AsyncHTTP(_HTTPBase):
 
     @asynccontextmanager
     async def stream(self, method: str, path: str, *, data: bool = False, retry: bool = False,
-                     headers: dict[str, str] | None = None, **kwargs: Any):
+                     accept_redirects: bool = False, headers: dict[str, str] | None = None, **kwargs: Any):
         url, headers = self._target(path, data, headers)
         try:
             for attempt in range(self.max_retries + 1):
                 async with self.client.stream(method, url, headers=headers, **kwargs) as response:
-                    if response.is_success:
+                    if response.is_success or (accept_redirects and response.is_redirect):
                         yield response
                         return
                     delay = self._delay(response, attempt, retry)

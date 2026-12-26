@@ -10,8 +10,11 @@ from typing import Any, Generic, TypeVar
 
 from typing_extensions import Self
 
+from ._http import ProtocolError
+
 JSON = dict[str, Any]
 T = TypeVar("T")
+_PAYLOAD_ERRORS = (KeyError, TypeError, AttributeError, ValueError)
 
 
 def wire(name: str, *, secret: bool = False) -> Any:
@@ -27,7 +30,10 @@ class Model:
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> Self:
         names = _field_names(cls)
-        return cls(**{names[k]: v for k, v in payload.items() if k in names})
+        try:
+            return cls(**{names[k]: v for k, v in payload.items() if k in names})
+        except _PAYLOAD_ERRORS as exc:
+            raise ProtocolError("Malformed API response payload") from exc
 
 
 @dataclass(frozen=True)
@@ -172,8 +178,11 @@ class BatchResult:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> Self:
-        return cls([BatchItemResult.from_dict(item) for item in payload["results"]],
-                   payload["succeeded"], payload["failed"])
+        try:
+            return cls([BatchItemResult.from_dict(item) for item in payload["results"]],
+                       payload["succeeded"], payload["failed"])
+        except _PAYLOAD_ERRORS as exc:
+            raise ProtocolError("Malformed API response payload") from exc
 
 
 @dataclass(frozen=True)
@@ -201,7 +210,12 @@ class ExecResult:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> Self:
-        return cls(b64decode(payload["stdout"] or ""), b64decode(payload["stderr"] or ""),
-                   payload["exitCode"], payload["timedOut"], payload["stdoutTruncated"],
-                   payload["stderrTruncated"], payload["stdoutDroppedBytes"],
-                   payload["stderrDroppedBytes"])
+        try:
+            stdout, stderr = payload["stdout"], payload["stderr"]
+            return cls(b64decode(stdout, validate=True) if stdout is not None else b"",
+                       b64decode(stderr, validate=True) if stderr is not None else b"",
+                       payload["exitCode"], payload["timedOut"], payload["stdoutTruncated"],
+                       payload["stderrTruncated"], payload["stdoutDroppedBytes"],
+                       payload["stderrDroppedBytes"])
+        except _PAYLOAD_ERRORS as exc:
+            raise ProtocolError("Malformed API response payload") from exc

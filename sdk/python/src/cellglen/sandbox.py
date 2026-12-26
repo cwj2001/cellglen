@@ -7,7 +7,7 @@ import posixpath
 import struct
 from base64 import b64decode
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 from uuid import uuid4
@@ -38,12 +38,14 @@ def _process(argv: Sequence[str], cwd: str | None = None, envs: dict[str, str] |
     return present(cmd=argv[0], args=list(argv[1:]), cwd=cwd, envs=envs)
 
 
-def _tar_request(path: str) -> bytes:
+def _tar_request(path: str, tag: str) -> bytes:
     if not path:
         raise ValueError("A remote path is required")
+    if path == "~" or path.startswith("~/"):
+        raise ValueError("pull() does not expand '~'; use a guest-relative or absolute path")
     parent, name = posixpath.split(path.rstrip("/") or "/")
     argv = ("tar", "-cf", "-", "-C", parent or ".", "--", name or ".")
-    body = json.dumps({"process": _process(argv), "stdin": False}).encode()
+    body = json.dumps({"process": _process(argv), "stdin": False, "tag": tag}).encode()
     return struct.pack("!BI", 0, len(body)) + body
 
 
@@ -71,7 +73,11 @@ class _TarStream:
                 if flags == 2:
                     self.stream_ended = True
                     if error := frame.get("error"):
-                        raise CellGlenError(error.get("message", "Tar command failed"), error_code=error.get("code"))
+                        message, code = error.get("message"), error.get("code")
+                        raise CellGlenError(
+                            message if isinstance(message, str) else "Tar command failed",
+                            error_code=code if isinstance(code, str) else None,
+                        )
                     continue
                 event = frame["event"]
                 if data := event.get("data"):
@@ -80,9 +86,10 @@ class _TarStream:
                     if stdout := data.get("stdout"):
                         yield b64decode(stdout, validate=True)
                 if result := event.get("end"):
+                    exited, code, error = result.get("exited"), result.get("exitCode", 0), result.get("error")
                     self.process_ended = True
-                    if not result.get("exited") or result.get("exitCode", 0) != 0 or result.get("error"):
-                        raise CellGlenError(f"Guest tar command failed ({result.get('exitCode')})")
+                    if not exited or code != 0 or error:
+                        raise CellGlenError(f"Guest tar command failed ({code})")
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 raise ProtocolError("Invalid tar command Connect payload") from exc
         del self.buffer[:offset]
@@ -118,10 +125,14 @@ class _Sandbox:
             raise CellGlenError("Sandbox has no guest access token; connect first")
         return {"E2b-Sandbox-Id": self.id, "E2b-Sandbox-Port": str(port), "X-Access-Token": token}
 
-    def _tar_options(self, path: str, username: str | None) -> JSON:
-        return dict(data=True, content=_tar_request(path), auth=_auth(username), headers={
+    def _tar_options(self, path: str, username: str | None, tag: str) -> JSON:
+        return dict(data=True, content=_tar_request(path, tag), auth=_auth(username), headers={
             **self._headers(), "Content-Type": "application/connect+json", "Connect-Protocol-Version": "1",
         })
+
+    def _tar_cancel_options(self, username: str | None, tag: str) -> JSON:
+        return dict(data=True, auth=_auth(username), headers=self._headers(),
+                    json={"process": {"tag": tag}, "signal": "SIGNAL_SIGKILL"})
 
 
 def _auth(username: str | None) -> httpx.BasicAuth | None:
@@ -185,7 +196,7 @@ class Sandbox(_Sandbox):
         if token.port != port:
             raise ValueError("Preview token was issued for a different port")
         return self._http.request(method, path, data=True, headers=self._headers(port, token.token),
-                                        content=content, retry=False)
+                                  content=content, retry=False, accept_redirects=True, follow_redirects=False)
 
     def logs(self) -> Any:
         return self._client.logs(self.id)
@@ -236,8 +247,16 @@ class Sandbox(_Sandbox):
     @contextmanager
     def pull(self, path: str, *, username: str | None = None) -> Iterator[Iterator[bytes]]:
         """Stream a tar archive from guest tar stdout; consume it inside the context."""
-        with self._http.stream("POST", "/process.Process/Start", **self._tar_options(path, username)) as r:
-            yield _tar_chunks(r)
+        tag = f"cellglen-pull-{uuid4().hex}"
+        options = self._tar_options(path, username, tag)
+        decoder = _TarStream()
+        try:
+            with self._http.stream("POST", "/process.Process/Start", **options) as r:
+                yield _tar_chunks(r, decoder)
+        finally:
+            if not decoder.process_ended:
+                with suppress(CellGlenError):
+                    self._http.request("POST", "/process.Process/SendSignal", **self._tar_cancel_options(username, tag))
 
 
 class AsyncSandbox(_Sandbox):
@@ -297,7 +316,7 @@ class AsyncSandbox(_Sandbox):
         if token.port != port:
             raise ValueError("Preview token was issued for a different port")
         return await self._http.request(method, path, data=True, headers=self._headers(port, token.token),
-                                        content=content, retry=False)
+                                        content=content, retry=False, accept_redirects=True, follow_redirects=False)
 
     async def logs(self) -> Any:
         return await self._client.logs(self.id)
@@ -348,19 +367,25 @@ class AsyncSandbox(_Sandbox):
     @asynccontextmanager
     async def pull(self, path: str, *, username: str | None = None) -> AsyncIterator[AsyncIterator[bytes]]:
         """Stream a tar archive from guest tar stdout; consume it inside the context."""
-        async with self._http.stream("POST", "/process.Process/Start", **self._tar_options(path, username)) as r:
-            yield _atar_chunks(r)
+        tag = f"cellglen-pull-{uuid4().hex}"
+        options = self._tar_options(path, username, tag)
+        decoder = _TarStream()
+        try:
+            async with self._http.stream("POST", "/process.Process/Start", **options) as r:
+                yield _atar_chunks(r, decoder)
+        finally:
+            if not decoder.process_ended:
+                with suppress(CellGlenError):
+                    await self._http.request("POST", "/process.Process/SendSignal", **self._tar_cancel_options(username, tag))
 
 
-def _tar_chunks(response: httpx.Response) -> Iterator[bytes]:
-    decoder = _TarStream()
+def _tar_chunks(response: httpx.Response, decoder: _TarStream) -> Iterator[bytes]:
     for chunk in response.iter_bytes():
         yield from decoder.feed(chunk)
     decoder.finish()
 
 
-async def _atar_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
-    decoder = _TarStream()
+async def _atar_chunks(response: httpx.Response, decoder: _TarStream) -> AsyncIterator[bytes]:
     async for chunk in response.aiter_bytes():
         for payload in decoder.feed(chunk):
             yield payload
