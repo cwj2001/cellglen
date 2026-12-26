@@ -110,6 +110,11 @@ func TestRewindProxy(t *testing.T) {
 				t.Errorf("rewind body: %s", b)
 			}
 			name := req["step"]
+			if name == "volume-mismatch" {
+				w.WriteHeader(http.StatusConflict)
+				io.WriteString(w, `{"error":"rewind_volume_mismatch"}`)
+				return
+			}
 			if name == "volumes" || name == "oversized" {
 				w.WriteHeader(http.StatusConflict)
 				io.WriteString(w, `{"error":"rewind_volumes_attached"}`)
@@ -188,6 +193,15 @@ func TestRewindProxy(t *testing.T) {
 		got := call(key, "POST", id+"/rewind", fmt.Sprintf(`{"step":%q}`, name), 409)
 		rewindAPITestJSON(t, got, fmt.Sprintf(`{"code":409,"message":%q}`, message))
 	}
+	mismatch := call(key, "POST", id+"/rewind", `{"step":"volume-mismatch"}`, 409)
+	rewindAPITestJSON(t, mismatch, `{"code":409,"message":"step volume identity does not match or cannot be verified"}`)
+	if !strings.Contains(mismatch, `"error_code":"rewind_volume_mismatch"`) {
+		t.Fatalf("remote volume mismatch lost its stable error code: %s", mismatch)
+	}
+	batch := fmt.Sprintf(`{"items":[{"op":"rewind","sandboxID":%q,"step":"volume-mismatch"}]}`, id)
+	rewindAPITestJSON(t, call(key, "POST", "batch", batch, 200), `{"results":[
+		{"index":0,"op":"rewind","status":409,"error":"step volume identity does not match or cannot be verified"}
+	],"succeeded":0,"failed":1}`)
 	for name, status := range map[string]int{"bad": 400, "missing": 404, "outage": 503, "changed": 503} {
 		call(key, "POST", id+"/rewind", fmt.Sprintf(`{"step":%q}`, name), status)
 	}

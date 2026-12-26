@@ -436,8 +436,8 @@ func (d *LocalDriver) recoverStage(ctx context.Context, v Volume, a Attachment, 
 	}
 	h := staged.stage
 	err = d.locked(ctx, v.ID, func(dir *os.File, m localMeta) error {
-		// An attaching lease may have crashed before initializing the file.
-		// It cannot have reached guest I/O, and will only be aborted.
+		// An attaching lease may have crashed before initializing the file
+		// or after a live mount. It will only be aborted, never published.
 		if a.State != AttachmentStateAttaching {
 			info, err := h.file.Stat()
 			if err != nil {

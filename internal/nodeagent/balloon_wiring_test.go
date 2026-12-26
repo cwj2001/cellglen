@@ -243,10 +243,7 @@ func TestAgentActivityCoversLocalAndRelayedResponseBodies(t *testing.T) {
 	relay, err := budgetDataRequest(t, t.Context(), remote, i, "/files")
 	mustOK(t, err)
 	defer relay.Body.Close()
-	activity := func() sandboxActivity {
-		defer a.sandboxLocks.RLock(i.ID)()
-		return a.shard(i.ID).activity[i.ID]
-	}
+	activity := func() sandboxActivity { return a.sandboxActivity(i.ID) }
 	if got := activity(); got.inflight != 2 || got.lastActiveAt.Before(i.CreatedAt) {
 		t.Fatalf("incomplete live traffic sample: %+v", got)
 	}

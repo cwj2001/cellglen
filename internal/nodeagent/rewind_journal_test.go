@@ -62,7 +62,7 @@ func requireStepCatalogInstallation(t *testing.T, j *journal, installed bool) {
 		return
 	}
 	mustOK(t, err)
-	if tables != 2 || format != "1" {
+	if tables != 2 || format != stepCatalogCurrentFormat {
 		t.Fatalf("named step has %d schema objects and format %q", tables, format)
 	}
 }
@@ -258,6 +258,112 @@ func TestAgentRewindPublicationFailureStaysPendingAcrossRestart(t *testing.T) {
 	mustOK(t, h.client.Remove(ctx, i.ID))
 }
 
+func TestAgentRewindPendingVolumeIdentityAcrossRestart(t *testing.T) {
+	ctx := t.Context()
+	h, _ := autoPauseHarness(t, 12000, 12003)
+	e := &nativeStepEngine{stateEngine: h.engine}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	t.Cleanup(h.stop)
+	i, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	ro := rewindTestReadOnlyBinding(i, 3, "workspace-ro", "/workspace")
+	setRewindTestBindings(h.agent, i.ID, ro)
+	step := rewindTestCapture(t, h.agent.rewind, rewindIdentity(i), "target")
+	req := RewindRequest{Identity: rewindIdentity(i), Step: step.Name}
+	_, err = h.agent.journal.db.Exec(`CREATE TRIGGER fail_step_completion BEFORE UPDATE OF generation ON step_catalogs
+		WHEN NEW.generation>OLD.generation BEGIN SELECT RAISE(ABORT,'private rewind publication fault'); END`)
+	mustOK(t, err)
+	if _, err := h.agent.rewind.Rewind(ctx, req); err == nil || e.restored != step.Artifact.Meta["snapshotID"] {
+		t.Fatalf("test did not leave a native replacement pending: %v", err)
+	}
+	_, err = h.agent.journal.db.Exec("DROP TRIGGER fail_step_completion")
+	mustOK(t, err)
+	setRewindTestBindings(h.agent, i.ID)
+	h.stop()
+
+	s = startRemoteSuspensionHarness(t, h, e, true)
+	e.restored = ""
+	changed := *ro.staged
+	changed.Generation++
+	binding := ro
+	binding.staged = &changed
+	setRewindTestBindings(h.agent, i.ID, binding)
+	if _, err := h.agent.rewind.Rewind(ctx, req); !errors.Is(err, ErrRewindVolumeMismatch) || e.restored != "" {
+		t.Fatalf("pending rewind reached replacement with changed volume: restored=%q err=%v", e.restored, err)
+	}
+	_, phase, err := h.agent.journal.instance(i.ID)
+	mustOK(t, err)
+	if phase != "rewind-pending" {
+		t.Fatalf("unverified replacement no longer pending: %q", phase)
+	}
+
+	setRewindTestBindings(h.agent, i.ID, ro)
+	result, err := h.agent.rewind.Rewind(ctx, req)
+	mustOK(t, err)
+	if result.Generation != 1 || e.restored != step.Artifact.Meta["snapshotID"] {
+		t.Fatalf("matching retry did not complete the original rewind: generation=%d restored=%q", result.Generation, e.restored)
+	}
+	setRewindTestBindings(h.agent, i.ID)
+	mustOK(t, s.Remove(ctx, i.ID))
+}
+
+func TestAgentRewindLegacyVolumeCatalogAcrossRestart(t *testing.T) {
+	ctx := t.Context()
+	h, _ := autoPauseHarness(t, 12000, 12003)
+	e := &nativeStepEngine{stateEngine: h.engine}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	t.Cleanup(h.stop)
+	i, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	id := rewindIdentity(i)
+	clean := rewindTestCapture(t, h.agent.rewind, id, "clean")
+	ro := rewindTestReadOnlyBinding(i, 2, "workspace-ro", "/workspace")
+	setRewindTestBindings(h.agent, i.ID, ro)
+	attached := rewindTestCapture(t, h.agent.rewind, id, "attached")
+	setRewindTestBindings(h.agent, i.ID)
+	// Recreate the old schema and data as written by the preceding agent.
+	_, err = h.agent.journal.db.Exec(`ALTER TABLE step_checkpoints RENAME TO previous_step_checkpoints;
+		CREATE TABLE step_checkpoints(
+			sandbox_id TEXT NOT NULL REFERENCES step_catalogs(sandbox_id) ON DELETE CASCADE,
+			sequence INTEGER NOT NULL CHECK(sequence>0), name TEXT NOT NULL,
+			snapshot_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
+			size_bytes INTEGER NOT NULL CHECK(size_bytes>=0), egress BLOB NOT NULL,
+			volumes_attached INTEGER NOT NULL CHECK(volumes_attached IN (0,1)),
+			PRIMARY KEY(sandbox_id,sequence), UNIQUE(sandbox_id,name));
+		INSERT INTO step_checkpoints SELECT sandbox_id,sequence,name,snapshot_id,created_at,size_bytes,egress,volumes_attached FROM previous_step_checkpoints;
+		DROP TABLE previous_step_checkpoints;
+		UPDATE authority SET value='1' WHERE key=?`, stepCatalogFormatKey)
+	mustOK(t, err)
+	h.stop()
+
+	for restart := range 2 {
+		s = startRemoteSuspensionHarness(t, h, e, true)
+		a := h.agent
+		e.restored = ""
+		reject := func(step StepCheckpoint) {
+			t.Helper()
+			if _, err := a.rewind.Rewind(ctx, RewindRequest{Identity: id, Step: step.Name}); !errors.Is(err, ErrRewindVolumeMismatch) || e.restored != "" {
+				t.Fatalf("legacy step %q restored without exact volume identity: restored=%q err=%v", step.Name, e.restored, err)
+			}
+		}
+		setRewindTestBindings(a, i.ID, ro)
+		reject(clean)
+		reject(attached)
+		setRewindTestBindings(a, i.ID)
+		reject(attached)
+
+		result, err := a.rewind.Rewind(ctx, RewindRequest{Identity: id, Step: clean.Name})
+		mustOK(t, err)
+		if result.Generation != uint64(restart+1) || e.restored != clean.Artifact.Meta["snapshotID"] {
+			t.Fatalf("legacy volume-free step did not rewind: generation=%d restored=%q", result.Generation, e.restored)
+		}
+		if restart == 0 {
+			h.stop()
+		}
+	}
+	mustOK(t, s.Remove(ctx, i.ID))
+}
+
 func TestAgentFailedStepCatalogCommitKeepsOverwrittenStep(t *testing.T) {
 	h := protocolHarness(t)
 	ctx := t.Context()
@@ -397,7 +503,9 @@ func TestAgentStepCatalogRefusesInvalidRestartAuthority(t *testing.T) {
 		{"incomplete-schema", "DROP TABLE step_checkpoints"},
 		{"marked-schema-absent", "DROP TABLE step_checkpoints; DROP TABLE step_catalogs"},
 		{"schema-without-marker", "DELETE FROM authority WHERE key='step-catalog-format'"},
-		{"unknown-format", "UPDATE authority SET value='2' WHERE key='step-catalog-format'"},
+		{"unknown-format", "UPDATE authority SET value='99' WHERE key='step-catalog-format'"},
+		{"format-schema-mismatch", "UPDATE authority SET value='1' WHERE key='step-catalog-format'"},
+		{"inconsistent-volume-identity", "UPDATE step_checkpoints SET volumes_attached=1"},
 		{"pending-without-target", `DROP TABLE step_checkpoints; DROP TABLE step_catalogs;
 			DELETE FROM authority WHERE key='step-catalog-format'; UPDATE bindings SET phase='rewind-pending' WHERE kind='instance'`},
 		{"missing-snapshot-owner", "DELETE FROM authority WHERE key GLOB 'step:*'"},

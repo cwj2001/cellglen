@@ -63,14 +63,10 @@ func (a *Agent) captureRecordContext(ctx context.Context, snapshot core.Snapshot
 }
 
 // First capture holds a.mu and reserves this SID against live volume changes.
-// The shard also covers a prior lease manager and pending detach cleanup. A
+// The index also covers a prior lease manager and pending detach cleanup. A
 // failed catalog read must not prevent hibernation or certify an empty set.
 func (a *Agent) captureWorkspaceLeases(ctx context.Context, id string) checkpointstore.WorkspaceLeases {
-	unlock := a.sandboxLocks.RLock(id)
-	set := a.shard(id).volumes[id]
-	bound := set != nil && len(set.bindings) != 0
-	unlock()
-	if bound {
+	if a.volumeSummary(id).bound {
 		return checkpointstore.WorkspaceLeased
 	}
 	if a.volumeMgr == nil {

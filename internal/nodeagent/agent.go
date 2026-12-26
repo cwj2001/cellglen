@@ -57,7 +57,8 @@ type Agent struct {
 	checkpoints                  *checkpointstore.Store
 	rangeReaders                 sync.Map // sandbox ID -> *checkpointstore.RangeChunkReader
 	sandboxLocks                 *ShardedSandboxLocks
-	sandboxShards                []sandboxShard
+	activities                   sync.Map // sandbox ID -> *sandboxActivity; fields guarded by sandboxLocks
+	volumeState                  volumeState
 	expiryWheel                  *TimerWheel
 	volumeMgr                    *volumes.Manager
 	volumeStore                  volumes.Store
@@ -239,7 +240,6 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	a.starts.init(c)
 	a.redMetrics.Store(&observability.REDMetrics{})
 	a.sandboxLocks = NewShardedSandboxLocks(DefaultSandboxLockShards)
-	a.sandboxShards = make([]sandboxShard, a.sandboxLocks.Shards())
 	a.expiryWheel = NewTimerWheel(TimerWheelConfig{TickInterval: 100 * time.Millisecond, Now: a.wallTime})
 	a.rewind, err = NewRewindManager(agentRewindBackend{a}, RewindConfig{Clock: a.wallTime})
 	if err != nil {

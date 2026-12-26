@@ -249,6 +249,12 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 			a.mu.Unlock()
 			return refused("operation_conflict")
 		}
+		// An unconfirmed live mount must be detached or the guest removed.
+		// It cannot be turned into a suspended-bound lease after capture.
+		if q.Operation != "resume" && a.volumeSummary(i.ID).uncertain {
+			a.mu.Unlock()
+			return refused("volumes_unavailable")
+		}
 		if q.Operation == "resume" && phase != "paused" && (!a.hasBrokerRoutes(i.Egress.CredentialRoutes) || a.checkEgressRestore(ctx, i.ID, i.Egress, i.StorageMode, storage) != nil) {
 			a.mu.Unlock()
 			return refused("egress_restore_incompatible")

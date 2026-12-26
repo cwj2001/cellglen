@@ -314,8 +314,8 @@ func TestFencePreservesAllStagesUntilNativeRemovalRetry(t *testing.T) {
 			if fence == "node" {
 				a.selfFenceNode(ErrorCodeNodeIncarnationFenced)
 			} else {
-				unlock := a.sandboxLocks.Lock(i.ID)
-				nodeFenced, triggers := a.renew(ctx, i.ID, a.shard(i.ID).volumes[i.ID], true)
+				set, unlock := a.lockVolumes(i.ID)
+				nodeFenced, triggers := a.renew(ctx, i.ID, set, true)
 				unlock()
 				if nodeFenced || len(triggers) != 1 || triggers[0].volumeID != "lost" {
 					t.Fatalf("unexpected renewal fence: node=%t triggers=%+v", nodeFenced, triggers)
@@ -328,12 +328,10 @@ func TestFencePreservesAllStagesUntilNativeRemovalRetry(t *testing.T) {
 			if !running {
 				t.Fatal("failed native removal did not leave the sandbox running")
 			}
-			unlock := a.sandboxLocks.Lock(i.ID)
+			set, unlock := a.lockVolumes(i.ID)
 			aborting := make(map[string]bool)
-			if set := a.shard(i.ID).volumes[i.ID]; set != nil {
-				for _, b := range set.bindings {
-					aborting[b.VolumeID] = b.abort && b.staged != nil
-				}
+			for _, b := range set.bindings {
+				aborting[b.VolumeID] = b.abort && b.staged != nil
 			}
 			unlock()
 			if !aborting["lost"] || !aborting["other"] {
@@ -415,8 +413,7 @@ func TestVolumeLeaseAuthorityLostKillsOwningSandboxOnly(t *testing.T) {
 			setWallTime(a, now)
 			expires := now.Add(2 * time.Second)
 			for _, id := range []string{loser.ID, winner.ID} {
-				unlock := a.sandboxLocks.Lock(id)
-				set := a.shard(id).volumes[id]
+				set, unlock := a.lockVolumes(id)
 				set.bindings[0].renewal.next = now
 				if id == loser.ID && tc.name == "transient_until_expiry" {
 					set.bindings[0].LeaseExpiresAt = expires
@@ -516,7 +513,7 @@ func TestControllerFenceSignalCancelsAndReclaimsLateStartup(t *testing.T) {
 		}
 	}
 	wait(engine.entered, "native startup")
-	unlock := a.sandboxLocks.Lock(req.ID)
+	_, unlock := a.lockVolumes(req.ID)
 	a.signalControllerFence()
 	unlock()
 	wait(engine.removed, "initial fence teardown")

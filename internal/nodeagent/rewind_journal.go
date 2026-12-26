@@ -22,34 +22,64 @@ var stepAgentSchema = map[string]string{
 		generation INTEGER NOT NULL CHECK(generation>=0),
 		active_sequence INTEGER NOT NULL CHECK(active_sequence BETWEEN 1 AND sequence),
 		pending_sequence INTEGER CHECK(pending_sequence BETWEEN 1 AND sequence))`,
-	"step_checkpoints": `CREATE TABLE step_checkpoints(
+	"step_checkpoints": stepCheckpointsSchemaV2,
+}
+
+const (
+	stepCatalogFormatKey     = "step-catalog-format"
+	stepCatalogCurrentFormat = "2"
+	stepCheckpointsColumns   = `CREATE TABLE step_checkpoints(
 		sandbox_id TEXT NOT NULL REFERENCES step_catalogs(sandbox_id) ON DELETE CASCADE,
 		sequence INTEGER NOT NULL CHECK(sequence>0), name TEXT NOT NULL,
 		snapshot_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
 		size_bytes INTEGER NOT NULL CHECK(size_bytes>=0), egress BLOB NOT NULL,
-		volumes_attached INTEGER NOT NULL CHECK(volumes_attached IN (0,1)),
-		PRIMARY KEY(sandbox_id,sequence), UNIQUE(sandbox_id,name))`,
-}
+		volumes_attached INTEGER NOT NULL CHECK(volumes_attached IN (0,1)),`
+	stepCheckpointsConstraints = `PRIMARY KEY(sandbox_id,sequence), UNIQUE(sandbox_id,name))`
+	stepCheckpointsSchemaV1    = stepCheckpointsColumns + stepCheckpointsConstraints
+	stepCheckpointsSchemaV2    = stepCheckpointsColumns +
+		`volume_fingerprint TEXT CHECK(volume_fingerprint IS NULL OR
+			(length(volume_fingerprint)=64 AND volume_fingerprint NOT GLOB '*[^0-9a-f]*')),` + stepCheckpointsConstraints
+)
 
-const stepCatalogFormatKey = "step-catalog-format"
+func validLegacyStepSchema(name, statement string) bool {
+	return name == "step_checkpoints" && normalizedSchema(statement) == normalizedSchema(stepCheckpointsSchemaV1)
+}
 
 var errInvalidStepCatalog = errors.New("invalid journal step catalog authority")
 
 func stepCatalogInstalled(ctx context.Context, reader agentSchemaReader) (bool, error) {
+	format, err := stepCatalogFormat(ctx, reader)
+	return format != "", err
+}
+
+func stepCatalogFormat(ctx context.Context, reader agentSchemaReader) (string, error) {
 	var tables int
-	var format sql.NullString
+	var format, schema sql.NullString
 	if err := reader.QueryRowContext(ctx, `SELECT
 		(SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('step_catalogs','step_checkpoints')),
-		(SELECT COALESCE(value,'') FROM authority WHERE key=?)`, stepCatalogFormatKey).Scan(&tables, &format); err != nil {
-		return false, err
+		(SELECT COALESCE(value,'') FROM authority WHERE key=?),
+		(SELECT sql FROM sqlite_master WHERE type='table' AND name='step_checkpoints')`, stepCatalogFormatKey).Scan(&tables, &format, &schema); err != nil {
+		return "", err
 	}
 	if tables == 0 && !format.Valid {
-		return false, nil
+		return "", nil
 	}
-	if tables != len(stepAgentSchema) || !format.Valid || format.String != "1" {
-		return false, errInvalidStepCatalog
+	if tables != len(stepAgentSchema) || !format.Valid || !schema.Valid {
+		return "", errInvalidStepCatalog
 	}
-	return true, nil
+	var expected string
+	switch format.String {
+	case "1":
+		expected = stepCheckpointsSchemaV1
+	case stepCatalogCurrentFormat:
+		expected = stepCheckpointsSchemaV2
+	default:
+		return "", errInvalidStepCatalog
+	}
+	if normalizedSchema(schema.String) != normalizedSchema(expected) {
+		return "", errInvalidStepCatalog
+	}
+	return format.String, nil
 }
 
 // Only called in an IMMEDIATE transaction that will publish a named step.
@@ -65,18 +95,52 @@ func installStepCatalog(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 	}
-	_, err = tx.Exec("INSERT INTO authority VALUES(?, '1')", stepCatalogFormatKey)
+	_, err = tx.Exec("INSERT INTO authority VALUES(?,?)", stepCatalogFormatKey, stepCatalogCurrentFormat)
 	return err
+}
+
+// Keep missing identities missing. A migration cannot prove what was in the
+// guest's page cache, even if the original volume is no longer attached.
+func (a *Agent) upgradeStepCatalog(ctx context.Context) error {
+	tx, err := a.journal.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	format, err := stepCatalogFormat(ctx, tx)
+	if err != nil || format != "1" {
+		return err
+	}
+	const legacyColumns = "sandbox_id,sequence,name,snapshot_id,created_at,size_bytes,egress,volumes_attached"
+	for _, statement := range []string{
+		"ALTER TABLE step_checkpoints RENAME TO old_step_checkpoints",
+		stepCheckpointsSchemaV2,
+		"INSERT INTO step_checkpoints (" + legacyColumns + ") SELECT " + legacyColumns + " FROM old_step_checkpoints",
+		"DROP TABLE old_step_checkpoints",
+	} {
+		if _, err := tx.Exec(statement); err != nil {
+			return err
+		}
+	}
+	if err := expectStepRow(tx.Exec("UPDATE authority SET value=? WHERE key=? AND value='1'", stepCatalogCurrentFormat, stepCatalogFormatKey)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func stepOwnershipKey(sid, snapshotID string) string { return "step:" + sid + ":" + snapshotID }
 
 func insertStepCheckpoint(tx *sql.Tx, step StepCheckpoint) error {
 	meta := step.Artifact.Meta
+	attached := meta["volumesAttached"] == "true"
+	value, recorded := meta[rewindVolumeFingerprintKey]
+	if recorded && !validRewindVolumeFingerprint(value, attached) {
+		return errInvalidStepCatalog
+	}
 	_, err := tx.Exec(`INSERT INTO step_checkpoints
-		(sandbox_id,sequence,name,snapshot_id,created_at,size_bytes,egress,volumes_attached) VALUES(?,?,?,?,?,?,?,?)`,
+		(sandbox_id,sequence,name,snapshot_id,created_at,size_bytes,egress,volumes_attached,volume_fingerprint) VALUES(?,?,?,?,?,?,?,?,?)`,
 		step.SandboxID, step.Sequence, step.Name, meta["snapshotID"], step.CreatedAt.UTC().Format(time.RFC3339Nano),
-		step.Artifact.SizeBytes, []byte(meta["egress"]), meta["volumesAttached"] == "true")
+		step.Artifact.SizeBytes, []byte(meta["egress"]), attached, sql.NullString{String: value, Valid: recorded})
 	return err
 }
 
@@ -95,6 +159,9 @@ func expectStepRow(result sql.Result, err error) error {
 }
 
 func (b agentRewindBackend) commitStep(ctx context.Context, step, removed StepCheckpoint) error {
+	if _, recorded := step.Artifact.Meta[rewindVolumeFingerprintKey]; !recorded {
+		return errInvalidStepCatalog
+	}
 	tx, err := b.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -326,6 +393,9 @@ func (a *Agent) stepCatalogInstance(ctx context.Context, sid string) (core.Insta
 }
 
 func (a *Agent) recoverSteps(ctx context.Context) error {
+	if err := a.upgradeStepCatalog(ctx); err != nil {
+		return err
+	}
 	rows, err := a.journal.reader().QueryContext(ctx, "SELECT key,value FROM authority WHERE key GLOB 'step:*' OR key GLOB 'rewind:*' ORDER BY key")
 	if err != nil {
 		return err
@@ -416,7 +486,7 @@ func (a *Agent) readStepCatalogs(ctx context.Context, owned map[string]ownedStep
 		return make(map[string]*rewindSandbox), nil, nil
 	}
 	rows, err := db.QueryContext(ctx, `SELECT c.sandbox_id,c.sequence,c.generation,c.active_sequence,c.pending_sequence,
-		s.sequence,s.name,s.snapshot_id,s.created_at,s.size_bytes,s.egress,s.volumes_attached,
+		s.sequence,s.name,s.snapshot_id,s.created_at,s.size_bytes,s.egress,s.volumes_attached,s.volume_fingerprint,
 		EXISTS(SELECT 1 FROM bindings AS b WHERE b.id=s.snapshot_id AND b.phase NOT IN ('removed','cancelled'))
 		FROM step_catalogs AS c LEFT JOIN step_checkpoints AS s USING(sandbox_id) ORDER BY c.sandbox_id,s.sequence`)
 	if err != nil {
@@ -435,11 +505,12 @@ func (a *Agent) readStepCatalogs(ctx context.Context, owned map[string]ownedStep
 	for rows.Next() {
 		var sid, snapshotID, created, policy string
 		var volumes, conflictingBinding bool
+		var fingerprint sql.NullString
 		var sequence, generation, activeSequence uint64
 		var pendingSequence sql.NullInt64
 		var step StepCheckpoint
 		if err := rows.Scan(&sid, &sequence, &generation, &activeSequence, &pendingSequence, &step.Sequence, &step.Name,
-			&snapshotID, &created, &step.Artifact.SizeBytes, &policy, &volumes, &conflictingBinding); err != nil {
+			&snapshotID, &created, &step.Artifact.SizeBytes, &policy, &volumes, &fingerprint, &conflictingBinding); err != nil {
 			return nil, nil, errInvalidStepCatalog
 		}
 		if current == nil || current.identity.SandboxID != sid {
@@ -474,6 +545,12 @@ func (a *Agent) readStepCatalogs(ctx context.Context, owned map[string]ownedStep
 		step.Artifact.Meta = map[string]string{"snapshotID": snapshotID, "engineRef": owner.ref, "egress": policy}
 		if volumes {
 			step.Artifact.Meta["volumesAttached"] = "true"
+		}
+		if fingerprint.Valid {
+			if !validRewindVolumeFingerprint(fingerprint.String, volumes) {
+				return nil, nil, errInvalidStepCatalog
+			}
+			step.Artifact.Meta[rewindVolumeFingerprintKey] = fingerprint.String
 		}
 		if step.Sequence == active {
 			current.active = step.Name

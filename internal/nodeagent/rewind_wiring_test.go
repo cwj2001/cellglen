@@ -277,6 +277,7 @@ func TestRewindCaptureIntentSurvivesCrash(t *testing.T) {
 type nativeStepEngine struct {
 	*stateEngine
 	captured, restored string
+	restoredDrives     []worker.FCVolumeDrive
 }
 
 func (e *nativeStepEngine) CaptureStepInPlace(ctx context.Context, i core.Instance, id string) (string, int64, error) {
@@ -290,6 +291,7 @@ func (e *nativeStepEngine) RestoreStepInPlace(ctx context.Context, i core.Instan
 		return errors.New("lost captured binding")
 	}
 	e.restored = snap.ID
+	e.restoredDrives = worker.VolumeDrivesFromContext(ctx)
 	return e.ProveSnapshot(ctx, snap)
 }
 
@@ -380,6 +382,7 @@ func TestAgentRewindOnlyFallsBackForMissingEgressMetadata(t *testing.T) {
 			i, err := h.agent.Create(ctx, h.request())
 			mustOK(t, err)
 			legacy := rewindTestCapture(t, h.agent.rewind, rewindIdentity(i), "old")
+			delete(legacy.Artifact.Meta, rewindVolumeFingerprintKey)
 			rewindTestCapture(t, h.agent.rewind, rewindIdentity(i), "unrecoverable-name")
 			if malformed {
 				legacy.Artifact.Meta["egress"] = `{}`
@@ -422,9 +425,10 @@ func TestAgentRewindOnlyFallsBackForMissingEgressMetadata(t *testing.T) {
 func TestRewindStepConflicts(t *testing.T) {
 	attached := errors.Join(ErrRewindVolumesAttached, errors.New("private"))
 	for err, want := range map[error]string{
-		attached:            "rewind_volumes_attached",
-		ErrStepExists:       "Conflict",
-		ErrRewindInProgress: "Conflict",
+		attached:                "rewind_volumes_attached",
+		ErrRewindVolumeMismatch: "rewind_volume_mismatch",
+		ErrStepExists:           "Conflict",
+		ErrRewindInProgress:     "Conflict",
 	} {
 		w := httptest.NewRecorder()
 		writeStepError(w, err)
@@ -434,18 +438,37 @@ func TestRewindStepConflicts(t *testing.T) {
 	}
 }
 
+func setRewindTestBindings(a *Agent, id string, bindings ...volumeBinding) {
+	set, unlock := a.lockVolumes(id)
+	defer unlock()
+	set.bindings = bindings
+}
+
+func rewindTestReadOnlyBinding(i core.Instance, slot int, id, mount string) volumeBinding {
+	const fence = 1
+	return volumeBinding{
+		Attachment: volumes.Attachment{
+			VolumeID: id, MountPath: mount, SandboxID: i.ID, NodeID: i.Owner.NodeID, ReadOnly: true,
+			FenceToken: fence, State: volumes.AttachmentStateAttached, LeaseExpiresAt: i.ExpiresAt,
+		},
+		staged: &volumes.StagedVolume{
+			VolumeID: id, FenceToken: fence, HostPath: "/staged/" + id, ReadOnly: true,
+			SizeBytes: 1 << 20, Generation: 1, ImageSHA256: strings.Repeat("1", 64),
+		},
+		slot: slot,
+	}
+}
+
 func TestAgentStepRewindWritableVolumes(t *testing.T) {
 	h, _ := autoPauseHarness(t, 12000, 12003)
 	e := &nativeStepEngine{stateEngine: h.engine}
 	s := startRemoteSuspensionHarness(t, h, e, true)
+	t.Cleanup(h.stop)
 	ctx := t.Context()
 	i, err := s.Create(ctx, h.request())
 	mustOK(t, err)
 	a, id := h.agent, rewindIdentity(i)
-	attach := func(bindings ...volumeBinding) {
-		defer a.sandboxLocks.Lock(i.ID)()
-		a.shard(i.ID).volumes = map[string]*sandboxVolumes{i.ID: {bindings: bindings}}
-	}
+	attach := func(bindings ...volumeBinding) { setRewindTestBindings(a, i.ID, bindings...) }
 	noIntent := func(key string) {
 		t.Helper()
 		var exists bool
@@ -454,8 +477,9 @@ func TestAgentStepRewindWritableVolumes(t *testing.T) {
 			t.Fatalf("rejected operation left journal entry %q", key)
 		}
 	}
-	ro := volumeBinding{Attachment: volumes.Attachment{ReadOnly: true}, staged: &volumes.StagedVolume{}}
-	rw := volumeBinding{staged: &volumes.StagedVolume{}}
+	ro := rewindTestReadOnlyBinding(i, 2, "workspace-ro", "/workspace")
+	rw := rewindTestReadOnlyBinding(i, 3, "workspace-rw", "/data")
+	rw.ReadOnly, rw.staged.ReadOnly = false, false
 	req := CaptureStepRequest{Identity: id, Step: "one"}
 	attach(ro, rw)
 	if _, err := a.rewind.CaptureStep(ctx, req); !errors.Is(err, ErrRewindVolumesAttached) || e.captured != "" {
@@ -493,14 +517,116 @@ func TestAgentStepRewindWritableVolumes(t *testing.T) {
 	if _, err := a.rewind.Rewind(ctx, rewind); !errors.Is(err, ErrRewindVolumesAttached) || e.restored != "" {
 		t.Fatalf("rewind with writable volume: restored=%q err=%v", e.restored, err)
 	}
-	noIntent("rewind:" + i.ID)
-
-	attach(ro)
-	_, err = a.rewind.Rewind(ctx, rewind)
+	_, phase, err := a.journal.instance(i.ID)
 	mustOK(t, err)
-	if e.restored != e.captured {
-		t.Fatal("read-only rewind did not restore the captured step")
+	if phase != "ready" {
+		t.Fatalf("writable-volume rejection changed phase to %q", phase)
 	}
+	attach()
+	mustOK(t, s.Remove(ctx, i.ID))
+}
+
+func TestAgentRewindReadOnlyVolumeIdentityAcrossRestart(t *testing.T) {
+	h, _ := autoPauseHarness(t, 12000, 12003)
+	e := &nativeStepEngine{stateEngine: h.engine}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	t.Cleanup(h.stop)
+	ctx := t.Context()
+	i, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	a, id := h.agent, rewindIdentity(i)
+	clean := rewindTestCapture(t, a.rewind, id, "clean")
+	ro := rewindTestReadOnlyBinding(i, 0, "workspace-ro", "/workspace")
+	other := rewindTestReadOnlyBinding(i, 5, "data-ro", "/data")
+	setRewindTestBindings(a, i.ID, ro, other)
+	step := rewindTestCapture(t, a.rewind, id, "one")
+	setRewindTestBindings(a, i.ID)
+	h.stop()
+
+	s = startRemoteSuspensionHarness(t, h, e, true)
+	a = h.agent
+	a.mu.Lock()
+	stream, finish, err := a.registerDataStreamLocked(ctx, i)
+	a.mu.Unlock()
+	mustOK(t, err)
+	defer finish()
+	withChange := func(change func(*volumeBinding)) []volumeBinding {
+		binding, stage := ro, *ro.staged
+		binding.staged = &stage
+		change(&binding)
+		return []volumeBinding{binding, other}
+	}
+	for _, test := range []struct {
+		name     string
+		target   string
+		bindings []volumeBinding
+	}{
+		{"detached", step.Name, nil},
+		{"attached-after-capture", clean.Name, []volumeBinding{ro, other}},
+		{"swapped-same-slot", step.Name, withChange(func(b *volumeBinding) {
+			b.VolumeID, b.staged.VolumeID = "replacement", "replacement"
+		})},
+		{"path-change", step.Name, withChange(func(b *volumeBinding) { b.MountPath = "/mnt/workspace" })},
+		{"slot-change", step.Name, withChange(func(b *volumeBinding) { b.slot++ })},
+		{"digest-change", step.Name, withChange(func(b *volumeBinding) { b.staged.ImageSHA256 = strings.Repeat("2", 64) })},
+		{"generation-change", step.Name, withChange(func(b *volumeBinding) { b.staged.Generation++ })},
+		{"size-change", step.Name, withChange(func(b *volumeBinding) { b.staged.SizeBytes *= 2 })},
+		{"unavailable-stage", step.Name, withChange(func(b *volumeBinding) { b.staged = nil })},
+		{"unavailable-digest", step.Name, withChange(func(b *volumeBinding) { b.staged.ImageSHA256 = "" })},
+		{"uncertain-attachment", step.Name, withChange(func(b *volumeBinding) { b.abort = true })},
+		{"overlapping-mounts", step.Name, withChange(func(b *volumeBinding) { b.MountPath = "/data/other" })},
+		{"duplicate-slot", step.Name, withChange(func(b *volumeBinding) { b.slot = other.slot })},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			setRewindTestBindings(a, i.ID, test.bindings...)
+			_, err := a.rewind.Rewind(t.Context(), RewindRequest{Identity: id, Step: test.target})
+			if !errors.Is(err, ErrRewindVolumeMismatch) || e.restored != "" {
+				t.Fatalf("rewind accepted changed volumes: restored=%q err=%v", e.restored, err)
+			}
+			_, phase, err := a.journal.instance(i.ID)
+			mustOK(t, err)
+			if phase != "ready" || stream.Err() != nil {
+				t.Fatalf("rejected rewind changed phase or invalidated a live stream: phase=%q stream=%v", phase, stream.Err())
+			}
+		})
+	}
+
+	t.Run("unrecovered-slot", func(t *testing.T) {
+		setRewindTestBindings(a, i.ID)
+		key := "volume-slots:" + i.ID
+		_, err := a.journal.db.Exec("INSERT INTO authority VALUES(?, ?)", key, `{"workspace-ro":{"slot":0,"fenceToken":1}}`)
+		mustOK(t, err)
+		defer func() {
+			_, err := a.journal.db.Exec("DELETE FROM authority WHERE key=?", key)
+			mustOK(t, err)
+		}()
+		if _, err := a.rewind.Rewind(t.Context(), RewindRequest{Identity: id, Step: clean.Name}); !errors.Is(err, ErrRewindVolumeMismatch) ||
+			e.restored != "" || stream.Err() != nil {
+			t.Fatalf("unrecovered slot treated as volume-free: restored=%q stream=%v err=%v", e.restored, stream.Err(), err)
+		}
+	})
+
+	invalid := withChange(func(b *volumeBinding) { b.staged.Generation = 0 })
+	setRewindTestBindings(a, i.ID, invalid...)
+	if _, err := a.rewind.CaptureStep(ctx, CaptureStepRequest{Identity: id, Step: "unverifiable"}); !errors.Is(err, ErrRewindVolumeMismatch) ||
+		e.captured != step.Artifact.Meta["snapshotID"] {
+		t.Fatalf("capture reached the VM without an image identity: captured=%q err=%v", e.captured, err)
+	}
+
+	// The same image may be restaged with a different host path and fence.
+	// Input iteration order must not affect which sparse slots match.
+	matching := withChange(func(b *volumeBinding) {
+		b.FenceToken++
+		b.staged.FenceToken, b.staged.HostPath = b.FenceToken, "/restaged/image"
+	})
+	setRewindTestBindings(a, i.ID, matching[1], matching[0])
+	result, err := a.rewind.Rewind(ctx, RewindRequest{Identity: id, Step: step.Name})
+	mustOK(t, err)
+	if result.Generation != 1 || e.restored != step.Artifact.Meta["snapshotID"] ||
+		!slices.Equal(e.restoredDrives, []worker.FCVolumeDrive{matching[0].drive(), matching[1].drive()}) {
+		t.Fatalf("matching rewind did not restore the captured step and both slots: result=%+v drives=%+v", result, e.restoredDrives)
+	}
+	setRewindTestBindings(a, i.ID)
 	mustOK(t, s.Remove(ctx, i.ID))
 }
 
