@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/templatebuild"
@@ -88,6 +89,54 @@ func (s *Store) UpsertOCIRef(ctx context.Context, image, arch, geometry, digest,
 		image, arch, geometry, digest, s.templateNow().UnixNano(), id))
 }
 
+// The advisory transaction occupies a connection while the reservation
+// needs another. Pool policy can be tightened after Store.Open, so count
+// holders against the live limit rather than replacing a channel on resize.
+type ociImportGate struct {
+	mu      sync.Mutex
+	active  int
+	changed chan struct{}
+}
+
+func (g *ociImportGate) acquire(ctx context.Context, db *sql.DB) error {
+	for {
+		maxOpen := db.Stats().MaxOpenConnections
+		if maxOpen == 1 {
+			return errors.New("tag imports require at least two PostgreSQL connections")
+		}
+		limit := DefaultPostgresMaxOpenConns / 4
+		if maxOpen > 1 {
+			limit = min(limit, max(1, (maxOpen-1)/2))
+		}
+		g.mu.Lock()
+		if g.active < limit {
+			g.active++
+			g.mu.Unlock()
+			return nil
+		}
+		if g.changed == nil {
+			g.changed = make(chan struct{})
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
+}
+
+func (g *ociImportGate) release() {
+	g.mu.Lock()
+	g.active--
+	if g.changed != nil {
+		close(g.changed)
+		g.changed = nil
+	}
+	g.mu.Unlock()
+}
+
 // Serialize tag misses across controllers before the digest (and therefore
 // the primary key) is known. Never hold a transaction through VM execution.
 // The caller rechecks the mapping after winning; digest pulls need no lock.
@@ -95,14 +144,10 @@ func (s *Store) WithOCIImportLock(ctx context.Context, key string, resolve func(
 	if s.local {
 		return resolve() // one controller, already coalesced by its singleflight
 	}
-	// Every lock holder needs a second connection for the normal manager
-	// reservation. Never let a burst of unrelated tags seize the whole pool.
-	select {
-	case s.ociImports <- struct{}{}:
-		defer func() { <-s.ociImports }()
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := s.ociImports.acquire(ctx, s.db); err != nil {
+		return err
 	}
+	defer s.ociImports.release()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return databaseError(err)
@@ -493,7 +538,7 @@ func (s *Store) RecordTemplateInstall(ctx context.Context, rec templatebuild.Bui
 	id := rec.Spec.TemplateID
 	var build string
 	err = tx.QueryRowContext(ctx, `SELECT build_id FROM managed_templates
- WHERE template_id=$1 AND build_id=$2 AND (manifest_sha256=$3 OR $4)
+ WHERE template_id=$1 AND build_id=$2 AND (manifest_sha256=$3 OR (status='building' AND $4))
  AND status IN ('building','ready')`+s.forUpdate(), id, rec.BuildID, rec.ManifestSHA256, rec.Status == templatebuild.StatusBuilding && rec.ManifestSHA256 == "").Scan(&build)
 	if errors.Is(err, sql.ErrNoRows) {
 		return templatebuild.ErrConflict
@@ -506,6 +551,36 @@ func (s *Store) RecordTemplateInstall(ctx context.Context, rec templatebuild.Bui
 		return databaseError(err)
 	}
 	return databaseError(tx.Commit())
+}
+
+// TemplateInstallHistory returns only the current generation of each template
+// already offered to this node. A retired name can be reused by a later build.
+func (s *Store) TemplateInstallHistory(ctx context.Context, node string) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT w.template_id,w.build_id FROM managed_template_node_work w
+ JOIN managed_templates t ON t.template_id=w.template_id AND t.build_id=w.build_id
+ WHERE w.node_id=$1 AND NOT w.remove_pending`, node)
+	if err != nil {
+		return nil, databaseError(err)
+	}
+	defer rows.Close()
+	history := make(map[string]string)
+	for rows.Next() {
+		var id, build string
+		if err := rows.Scan(&id, &build); err != nil {
+			return nil, databaseError(err)
+		}
+		history[id] = build
+	}
+	return history, databaseError(rows.Err())
+}
+
+// LookupTemplateInstall recovers the immutable publication recorded before
+// dispatch. Neither a mutable tag nor a new build of the same ID can match.
+func (s *Store) LookupTemplateInstall(ctx context.Context, node, build string) (templatebuild.BuildRecord, error) {
+	rec, _, err := scanManagedTemplate(s.db.QueryRowContext(ctx, `SELECT `+managedTemplateColumns+` FROM managed_templates t
+ WHERE t.build_id=$1 AND EXISTS (SELECT 1 FROM managed_template_node_work w
+ WHERE w.node_id=$2 AND w.template_id=t.template_id AND w.build_id=t.build_id AND NOT w.remove_pending)`, build, node))
+	return rec, err
 }
 
 // RecordTemplateRemovals converts skipped nodes to durable replay work while

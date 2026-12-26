@@ -241,6 +241,7 @@ func testManagedTemplates(t *testing.T, a, b *Store) {
 	if _, err := b.BeginTemplateDelete(ctx, id); !errors.Is(err, templatebuild.ErrBuildInProgress) {
 		t.Fatalf("delete during build: %v", err)
 	}
+	unpublished := rec
 	rec.ManifestSHA256, rec.BundleSHA256, rec.BundleBytes = strings.Repeat("a", 64), strings.Repeat("b", 64), 54321
 	rec.UpdatedAt = time.Now().UTC()
 	if err := a.UpdateTemplateBuild(ctx, rec); err != nil {
@@ -248,6 +249,9 @@ func testManagedTemplates(t *testing.T, a, b *Store) {
 	}
 	if got, err := b.LookupTemplate(ctx, alias); err != nil || !reflect.DeepEqual(got, rec) {
 		t.Fatalf("published identity unavailable during sync: %+v, %v", got, err)
+	}
+	if err := b.RecordTemplateInstall(ctx, unpublished, "waiting"); err != nil {
+		t.Fatalf("building generation should accept an existing queue waiter: %v", err)
 	}
 	rec.Status, rec.SyncedNodes, rec.SyncErrors = "ready", []string{"node-a"}, map[string]string{"node-b": "offline"}
 	rec.UpdatedAt = time.Now().UTC()
@@ -257,6 +261,18 @@ func testManagedTemplates(t *testing.T, a, b *Store) {
 	}
 	if list, err := b.ListManagedTemplates(ctx); err != nil || !reflect.DeepEqual(list, []templatebuild.BuildRecord{rec}) {
 		t.Fatalf("finished build not visible: %+v, %v", list, err)
+	}
+	if err := b.RecordTemplateInstall(ctx, unpublished, "late"); !errors.Is(err, templatebuild.ErrConflict) {
+		t.Fatalf("empty-manifest building record authorized a ready publication: %v", err)
+	}
+	if err := b.RecordTemplateInstall(ctx, rec, "ready"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.TemplateInstallHistory(ctx, "late"); err != nil || len(got) != 0 {
+		t.Fatalf("stale record became delivery history: %v %v", got, err)
+	}
+	if got, err := a.LookupTemplateInstall(ctx, "waiting", rec.BuildID); err != nil || !reflect.DeepEqual(got, rec) {
+		t.Fatalf("queued delivery lost its generation: %+v, %v", got, err)
 	}
 	previous, err := b.BeginTemplateDelete(ctx, id)
 	if err != nil || !reflect.DeepEqual(previous, rec) {
