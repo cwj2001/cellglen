@@ -362,6 +362,9 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		}
 		return runTCP(ctx, a[1:], func() (profile, error) { return loadProfile(gf.config, gf.profile) }, input, mode, out, diag)
 	}
+	if a[0] == "policy" {
+		return runPolicyAdmin(ctx, a[1:], input, gf, out, diag)
+	}
 	if mode == "jsonl" {
 		return emit(nil, 0, "unsupported_output", 2)
 	}

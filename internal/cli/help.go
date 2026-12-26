@@ -31,13 +31,13 @@ Sandboxes & Templates:
 
 Operations & Diagnostics:
   node              Explain node readiness, cordon, evacuate, quiesce, or ready workers
+  policy            Publish, roll back, and inspect policy revisions
   secret            Manage write-only encrypted secrets for E2B network.rules
   egress            Inspect kernel-enforced sandbox egress audit records
   diagnostics       Inspect node, sandbox, backlog, operation, and metrics diagnostics
   debug bundle      Write a redacted diagnostic archive
   config            Validate client profiles and deployment configurations
   version           Print compiled build identity
-
 Global Flags:
   --config FILE, --profile NAME   Client settings (env: CELLGLEN_CONFIG, CELLGLEN_PROFILE)
   -o FORMAT         Output format: table | json | raw | jsonl
@@ -936,6 +936,68 @@ Subcommands:
   operation recover --receipt FILE   Replay exact idempotent operation identity for supported verbs
 `
 
+const policyPrimaryHelp = `Usage: cellglen policy <subcommand> [flags]
+
+Manage the cluster's versioned policy stream. Uses the profile's management API
+key, or operator mTLS if the profile has no management key. Supports -o table
+(default) and -o json.
+
+Subcommands:
+  publish --file PATH|-   Publish a declaration; optionally override its scope
+  rollback --revision N   Republish the declaration at revision N as a new revision
+  revisions               List revision history and node acknowledgments
+
+Examples:
+  cellglen policy publish --file policy.json
+  cellglen policy revisions -o json
+  cellglen policy rollback --revision 3
+`
+
+const policyPublishHelp = `Usage: ` + policyPublishUsage + `
+
+Publish one policy bundle JSON object (up to 2 MiB). Use '-' to read stdin.
+Set schemaVersion to 1, clusterId to the selected profile's cluster, and scope
+to {"kind":"cluster"}, {"kind":"node","nodeId":"NODE_ID"} or
+{"kind":"canary","selector":{"LABEL":"VALUE"}}. Omit the server-assigned
+revision, parentRevision and issuedAt fields.
+
+To supply or replace the entire scope, choose one of:
+  --scope cluster
+  --scope node --node-id ID
+  --scope canary --selector KEY=VALUE [--selector KEY=VALUE ...]
+
+Examples:
+  cellglen policy publish --file policy.json
+  cellglen policy publish --file - --scope node --node-id worker-a < policy.json
+`
+
+const policyRollbackHelp = `Usage: cellglen policy rollback --revision N
+
+Republish the declaration at positive revision N as a new revision. Use
+'cellglen policy revisions' to find the target revision.
+
+Examples:
+  cellglen policy rollback --revision 3 -o json
+`
+
+const policyRevisionsHelp = `Usage: cellglen policy revisions
+
+List policy revision metadata and each node's latest acknowledgment.
+
+Examples:
+  cellglen policy revisions -o json
+`
+
+const secretRewrapHelp = `Usage: cellglen secret rewrap
+
+Re-encrypt stored secrets under the current vault key without changing their
+values, versions, or metadata. Requires the profile's management API key.
+Reports only the count of rewrapped records. Supports -o table and -o json.
+
+Examples:
+  cellglen secret rewrap -o json
+`
+
 func isHelpToken(s string) bool {
 	return s == "--help" || s == "-h" || s == "--help-advanced"
 }
@@ -1114,7 +1176,21 @@ func helpTextForCommand(cmd []string, advanced bool) string {
 		return nodePrimaryHelp
 	case "volumes":
 		return volumesHelp
+	case "policy":
+		switch sub {
+		case "publish":
+			return policyPublishHelp
+		case "rollback":
+			return policyRollbackHelp
+		case "revisions":
+			return policyRevisionsHelp
+		default:
+			return policyPrimaryHelp
+		}
 	case "secret":
+		if sub == "rewrap" {
+			return secretRewrapHelp
+		}
 		return secretPrimaryHelp
 	case "egress":
 		return egressPrimaryHelp
