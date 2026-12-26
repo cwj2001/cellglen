@@ -1,0 +1,75 @@
+internal/cli/help.go
+  s_821536a29bc6db::t_264c3f40edd53b 947,962,976-977
+internal/cli/stream_admin.go
+  s_821536a29bc6db::t_ee37981ae8754d 160,162
+internal/cli/stream_admin_test.go
+  s_821536a29bc6db::t_3df3558688083e 238
+internal/controlstreams/policy.go
+  s_a89da1666f69a0::t_c964f08390ce09 57-59,62,68-69,71-79,90-133,186-188
+internal/controlstreams/policy_log_test.go
+  s_493a16cbb7fa2e::t_56bb88536fbc90 1-68
+internal/controlstreams/types.go
+  s_821536a29bc6db::t_8ab218bbc54719 56
+internal/server/live_policy.go
+  s_a89da1666f69a0::t_1ae1d14b7e3e12 192-193,290
+internal/server/policy_replay.go
+  s_493a16cbb7fa2e::t_a1aa62291efbb5 1-74
+internal/server/policy_replay_test.go
+  s_cc55a8363366d1::t_ce9d23cee840e6 1-283
+internal/server/policy_stream.go
+  s_a89da1666f69a0::t_153a296f233263 26-38,63-72,74,77-81,84-88,92,97,101-103,140-148,301,312,316-317,320-321,324-327,350,353,356,359,362-374,377-381,385,390,393,395,400,408
+internal/server/scoped_policy.go
+  s_a89da1666f69a0::t_c0f4e6e47ac21c 27-30,33,48,156-168,170-171,173-186,189-193,208,222-228
+internal/store/control_streams.go
+  s_493a16cbb7fa2e::t_c26c0ee8b1c41f 122,140-141,149
+internal/store/control_streams_test.go
+  s_2642dc7763829f::t_4f8883d338a54c 40,59-65,69
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f5b176a9326e6447d473ced963150870189cc97d",
+  "prompts": {},
+  "sessions": {
+    "s_2642dc7763829f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "5803a160-589f-45e8-baec-603849e621a3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_493a16cbb7fa2e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2b387-2a7f-74bb-b432-b697f1312d0d",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_821536a29bc6db": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ab8222e7-2047-48df-9e6b-4d518649708c",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_cc55a8363366d1": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "4ff9d365-3b47-432f-bbed-3889e0e09a65",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
