@@ -1,0 +1,272 @@
+import asyncio
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from test_async import client as async_client
+from test_contract import API, DATA, DESCRIPTOR, SID, V2, client
+
+from cellglen import (
+    CellGlenError,
+    ConflictError,
+    ForkStepResult,
+    HTTPError,
+    NotFoundError,
+    PortToken,
+    ProtocolError,
+    TransportError,
+)
+
+
+@pytest.fixture(params=["sync", "async"])
+def invoke(request):
+    def call(handler, action):
+        async def run():
+            async with async_client(handler) as cg:
+                return await action(cg)
+
+        if request.param == "async":
+            return asyncio.run(run())
+        with client(handler) as cg:
+            return action(cg)
+
+    return call
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    sleeps = []
+
+    async def sleep(delay):
+        sleeps.append(delay)
+
+    # Leave the event loop's own monotonic clock alone.
+    timer = SimpleNamespace(monotonic=lambda: 100 + sum(sleeps), sleep=sleeps.append)
+    for module in ("_http", "sandbox", "client"):
+        monkeypatch.setattr(f"cellglen.{module}.time", timer)
+    for module in ("_http", "async_client"):
+        monkeypatch.setattr(f"cellglen.{module}.asyncio", SimpleNamespace(sleep=sleep))
+    return sleeps
+
+
+@pytest.mark.parametrize("partial,expected", [("true", True), ("1", True), ("false", False)])
+def test_partial_sandbox_pages(invoke, partial, expected):
+    headers = [("x-cellglen-partial", partial), ("X-CellGlen-Unreachable-Nodes", "a, b, "),
+               ("X-CellGlen-Unreachable-Nodes", "c"), ("X-Next-Token", "after")]
+    page = invoke(lambda _: httpx.Response(200, headers=headers, json=[{"sandboxID": SID}]), lambda cg: cg.list())
+    assert page.items[0].sandbox_id == SID and page.next_token == "after"
+    assert page.partial is expected and page.unreachable_nodes == ("a", "b", "c")
+
+
+def test_secret_pages_ignore_sandbox_headers(invoke):
+    headers = {"X-CellGlen-Partial": "true", "X-CellGlen-Unreachable-Nodes": "missing"}
+    page = invoke(lambda _: httpx.Response(200, headers=headers, json=[]), lambda cg: cg.list_secrets())
+    assert (page.items, page.next_token, page.partial, page.unreachable_nodes) == ([], None, False, ())
+
+
+def test_rollback_preserves_survivors_without_printing_credentials(invoke):
+    partial = {"sourceSandboxID": SID, "created": 1, "failed": 2, "branches": [
+        {"branch": 0, "sandboxID": "survivor", "accessToken": "private", "error": "rollback_failed"},
+        {"branch": 1, "rolledBack": True}, {"branch": 2, "error": "spawn_failed"},
+    ]}
+
+    def handler(req):
+        assert (req.method, req.url.path) == ("POST", V2 + "/checkpoints/step/fork")
+        assert json.loads(req.content) == {"step": "one", "count": 3, "rollbackOnError": True}
+        return httpx.Response(500, json=partial)
+
+    with pytest.raises(HTTPError) as exc:
+        invoke(handler, lambda cg: cg.fork_step(SID, "one", count=3, rollback_on_error=True))
+    error = exc.value
+    assert error.status_code == 500 and error.body == partial == error.response.json()
+    result = ForkStepResult.from_dict(error.body)
+    assert result.branches[0].sandbox_id == "survivor" and result.branches[0].access_token == "private"
+    assert result.branches[1].rolled_back and result.branches[1].access_token is None
+    assert "private" not in repr(result) and "private" not in str(error)
+
+
+@pytest.mark.parametrize("action,message", [
+    (lambda cg: cg.fork_step(SID, "one", rollback_on_error=True), "step fork rolled back"),
+    (lambda cg: cg.update_network(SID, allow_out=[]), "immutable_network_mode"),
+    (lambda cg: cg.create_secret("demo", "sample"), "secret name already exists"),
+])
+def test_management_conflict(invoke, action, message):
+    with pytest.raises(ConflictError, match=message) as exc:
+        invoke(lambda _: httpx.Response(409, json={"message": message}), action)
+    assert exc.value.status_code == 409
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("source", ["admission", "get", "connect"])
+def test_wait_refreshes_handle_and_guest_credentials(mode, source, clock):
+    states = iter(["queued", "starting", "running"])
+    connects = []
+
+    def handler(req):
+        if req.url.path == "/v2/sandboxes":
+            assert req.method == "POST" and req.headers["Prefer"] == "respond-async"
+            accepted = {"sandboxID": SID, "state": "queued"}
+            if source == "admission":
+                accepted["envdAccessToken"] = "retained"
+            return httpx.Response(202, json=accepted)
+        if req.url.path == V2:
+            assert req.method == "GET" and req.headers["X-API-KEY"] == "key"
+            state = next(states)
+            info: dict[str, object] = {"sandboxID": SID, "state": state}
+            if state == "running":
+                info.update(envdVersion="ready", metadata={"stage": "test"})
+                if source == "get":
+                    info["envdAccessToken"] = "refreshed"
+            return httpx.Response(200, json=info)
+        if req.url.path == V2 + "/connect":
+            connects.append(req.method)
+            assert json.loads(req.content) == {}  # no lease extension
+            return httpx.Response(200, json=DESCRIPTOR)
+        assert str(req.url) == DATA + "/files?path=log"
+        assert req.headers["X-Access-Token"] == {"admission": "retained", "get": "refreshed",
+                                                 "connect": "guest-token"}[source]
+        return httpx.Response(200, content=b"up")
+
+    async def run():
+        async with async_client(handler) as cg:
+            box = await cg.create("base", respond_async=True)
+            info = await box.wait_ready(poll_interval=0.25)
+            assert info is box.info and await box.get_file("log") == b"up"
+            return info
+
+    if mode == "async":
+        info = asyncio.run(run())
+    else:
+        with client(handler) as cg:
+            box = cg.create("base", respond_async=True)
+            info = box.wait_ready(poll_interval=0.25)
+            assert info is box.info and box.get_file("log") == b"up"
+    assert info.state == "running" and info.envd_version == "ready" and info.metadata == {"stage": "test"}
+    assert clock == [0.25, 0.25] and connects == (["POST"] if source == "connect" else [])
+
+
+@pytest.mark.parametrize("details,message", [
+    ({"state": "failed", "errorCode": "boot_failed"}, "failed: boot_failed"),
+    ({"state": "failed", "failureReason": "out of memory"}, "out of memory"),
+    ({"state": "failed", "error": "startup refused"}, "startup refused"),
+    ({"state": "stopped"}, "stopped"), ({"state": "terminated"}, "terminated"),
+    ({"state": "paused"}, "paused"), ({"state": "hibernated"}, "hibernated"),
+    ({"state": "paused", "cellglenState": "remote-hibernated"}, "remote-hibernated"),
+    ({"state": "remote-hibernated"}, "remote-hibernated"),
+])
+def test_wait_rejects_terminal_or_suspended_states_immediately(invoke, clock, details, message):
+    def handler(req):
+        assert (req.method, str(req.url)) == ("GET", API + V2)
+        return httpx.Response(200, json={"sandboxID": SID, **details})
+
+    with pytest.raises(CellGlenError, match=message) as exc:
+        invoke(handler, lambda cg: cg.wait_ready(SID))
+    assert exc.value.error_code == details.get("errorCode") and not clock
+
+
+def test_deleted_during_startup(invoke, clock):
+    replies = iter([httpx.Response(200, json={"sandboxID": SID, "state": "starting"}),
+                    httpx.Response(404, json={"message": "sandbox deleted"})])
+    with pytest.raises(NotFoundError, match="sandbox deleted"):
+        invoke(lambda _: next(replies), lambda cg: cg.wait_ready(SID))
+    assert clock == [0.5]
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_wait_limits_poll_and_retry_sleep_to_remaining_deadline(invoke, clock, status):
+    calls = []
+
+    def handler(req):
+        calls.append(req.extensions["timeout"]["read"])
+        return httpx.Response(status, headers={"Retry-After": "1"}, json={"sandboxID": SID, "state": "queued"})
+
+    with pytest.raises(TimeoutError):
+        invoke(handler, lambda cg: cg.wait_ready(SID, timeout=0.125))
+    assert clock == [0.125] and calls == [0.125]
+
+
+def test_wait_deadline_during_request(invoke, clock):
+    def handler(req):
+        clock.append(req.extensions["timeout"]["read"])
+        raise httpx.ReadTimeout("slow owner")
+
+    with pytest.raises(TimeoutError):
+        invoke(handler, lambda cg: cg.wait_ready(SID, timeout=1))
+    assert clock == [1]
+
+
+def test_wait_invalid_state_and_interval(invoke):
+    with pytest.raises(ProtocolError, match="Missing sandbox state"):
+        invoke(lambda _: httpx.Response(200, json={"sandboxID": SID}), lambda cg: cg.wait_ready(SID))
+    with pytest.raises(ValueError, match="poll interval"):
+        invoke(lambda _: pytest.fail("invalid poll"), lambda cg: cg.wait_ready(SID, poll_interval=-1))
+
+
+def test_wait_requires_credentials_after_connect():
+    def handler(req):
+        if req.url.path == "/v2/sandboxes":
+            return httpx.Response(202, json={"sandboxID": SID, "state": "starting"})
+        return httpx.Response(200, json={"sandboxID": SID, "state": "running"})
+
+    with client(handler) as cg, pytest.raises(ProtocolError, match="Missing guest access token"):
+        cg.create(respond_async=True).wait_ready()
+
+
+def test_non_json_success_and_error(invoke):
+    with pytest.raises(ProtocolError, match="Expected a JSON response"):
+        invoke(lambda _: httpx.Response(200, content=b"invalid"), lambda cg: cg.list_secrets())
+    with pytest.raises(HTTPError) as exc:
+        invoke(lambda _: httpx.Response(500, content=b"unavailable"), lambda cg: cg.get_secret("demo"))
+    assert exc.value.body == b"unavailable"
+
+
+def test_request_transport_error(invoke):
+    def handler(_):
+        raise httpx.ConnectError("unreachable")
+
+    with pytest.raises(TransportError) as exc:
+        invoke(handler, lambda cg: cg.list())
+    assert isinstance(exc.value.__cause__, httpx.ConnectError)
+
+
+def test_invalid_identifiers_and_retry_limits(invoke):
+    with pytest.raises(ValueError, match="dot segment"):
+        invoke(lambda _: pytest.fail("invalid ID"), lambda cg: cg.delete_secret(".."))
+    with pytest.raises(ValueError, match="Retry limits"):
+        client(lambda _: pytest.fail("invalid retries"), max_retries=-1)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_invalid_guest_requests_do_not_reach_gateway(mode):
+    def handler(req):
+        assert req.url.path == "/v2/sandboxes"
+        return httpx.Response(202, json={"sandboxID": SID, "state": "starting"})
+
+    token = PortToken("scoped", 8090, "later")
+
+    async def run():
+        async with async_client(handler) as cg:
+            box = await cg.create(respond_async=True)
+            with pytest.raises(ValueError, match="absolute path"):
+                await box.connect_port(8080, "//invalid")
+            with pytest.raises(ValueError, match="different port"):
+                await box.connect_port(8080, token=token)
+            with pytest.raises(ValueError, match="argument vector"):
+                await box.exec("echo")
+            with pytest.raises(CellGlenError, match="no guest access token"):
+                await box.get_file("file")
+
+    if mode == "async":
+        asyncio.run(run())
+    else:
+        with client(handler) as cg:
+            box = cg.create(respond_async=True)
+            with pytest.raises(ValueError, match="absolute path"):
+                box.connect_port(8080, "//invalid")
+            with pytest.raises(ValueError, match="different port"):
+                box.connect_port(8080, token=token)
+            with pytest.raises(ValueError, match="argument vector"):
+                box.exec("echo")
+            with pytest.raises(CellGlenError, match="no guest access token"):
+                box.get_file("file")

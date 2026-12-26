@@ -1,13 +1,28 @@
 import asyncio
-from contextlib import nullcontext
 
 import httpx
 import pytest
-
-from cellglen import AsyncCellGlenClient, ConflictError, HTTPError, PendingOperation, ProtocolError, TransportError, UnsupportedError
 from test_contract import (
-    API, CASES, DATA, DESCRIPTOR, PAUSED, SID, TAR_FRAMES, V1, V2, assert_preview_response,
-    assert_tar_cancel, assert_tar_request, contract_handler, preview_handler,
+    API,
+    CASES,
+    DATA,
+    DESCRIPTOR,
+    PAUSED,
+    SID,
+    V1,
+    V2,
+    assert_preview_response,
+    contract_handler,
+    preview_handler,
+)
+
+from cellglen import (
+    AsyncCellGlenClient,
+    ConflictError,
+    HTTPError,
+    PendingOperation,
+    ProtocolError,
+    UnsupportedError,
 )
 
 
@@ -110,85 +125,26 @@ def test_async_malformed_model_raises_protocol_error():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("path", ["~", "~/project"])
-def test_async_tar_pull_rejects_home_expansion_without_guest_requests(path):
-    async def handler(req):
-        assert req.url.path == V2 + "/connect"
-        return httpx.Response(200, json=DESCRIPTOR)
-
-    async def run():
-        async with client(handler) as cg:
-            box = await cg.connect(SID)
-            with pytest.raises(ValueError, match="does not expand"):
-                async with box.pull(path):
-                    pytest.fail("invalid path started a guest tar")
-
-    asyncio.run(run())
-
-
-class Chunks(httpx.AsyncByteStream):
-    def __init__(self, mode):
-        self.mode = mode
-        self.delivered = 0
-        self.closed = False
-
-    async def __aiter__(self):
-        for chunk in (TAR_FRAMES[0][:3], TAR_FRAMES[0][3:] + TAR_FRAMES[1], *TAR_FRAMES[2:]):
-            if self.delivered == 2 and self.mode == "timeout":
-                raise httpx.ReadTimeout("tar stream stalled")
-            self.delivered += 1
-            yield chunk
-
-    async def aclose(self):
-        self.closed = True
-
-
-@pytest.mark.parametrize("mode", ["complete", "early", "timeout", "cancelled"])
-def test_async_tar_streaming_and_early_close(mode):
-    reply = Chunks(mode)
-    tag = None
-    signals = []
-
+@pytest.mark.parametrize("compressed", [False, True])
+def test_async_tar_push_stream(compressed):
     async def upload():
         yield b"\0\xff"
         yield b"tar"
 
     async def handler(req):
-        nonlocal tag
         if req.url.path == V2 + "/connect":
             return httpx.Response(200, json=DESCRIPTOR)
-        if req.url.path == "/process.Process/SendSignal":
-            assert reply.closed
-            assert_tar_cancel(req, tag)
-            signals.append(tag)
-            return httpx.Response(404)
-        if req.url.path == "/files":
-            assert req.content == b"\0\xfftar"
-            assert req.headers["Transfer-Encoding"] == "chunked"
-            assert req.headers["Content-Type"] == "application/x-tar"
-            assert req.url.params["extract"] == "tar" and req.url.params["path"] == "/tmp/project"
-            return httpx.Response(200, json=[{"path": "/tmp/project"}])
-        tag = assert_tar_request(req)
-        return httpx.Response(200, stream=reply)
+        assert (req.method, req.url.path) == ("POST", "/files")
+        assert req.content == b"\0\xfftar"
+        assert req.headers["Transfer-Encoding"] == "chunked"
+        assert req.headers["Content-Type"] == "application/x-tar"
+        assert req.headers.get("Content-Encoding") == ("gzip" if compressed else None)
+        assert dict(req.url.params) == {"extract": "tar", "path": "/tmp/project"}
+        return httpx.Response(200, json=[{"path": "/tmp/project"}])
 
     async def run():
         async with client(handler) as cg:
             box = await cg.connect(SID)
-            assert (await box.push("/tmp/project", upload()))[0]["path"] == "/tmp/project"
-            error = {"timeout": TransportError, "cancelled": asyncio.CancelledError}.get(mode)
-            with (pytest.raises(error) if error else nullcontext()):
-                async with box.pull("/tmp/-project", username="guest") as chunks:
-                    assert reply.delivered == 0
-                    assert await anext(chunks) == b"\0\xff" and reply.delivered == 2
-                    if mode == "complete":
-                        assert [chunk async for chunk in chunks] == [b"tar"]
-                    elif mode == "timeout":
-                        await anext(chunks)
-                    elif mode == "cancelled":
-                        asyncio.current_task().cancel()
-                        await asyncio.sleep(0)
-            assert reply.closed
-        assert reply.delivered == (5 if mode == "complete" else 2)
-        assert signals == ([] if mode == "complete" else [tag])
+            assert (await box.push("/tmp/project", upload(), gzip=compressed))[0]["path"] == "/tmp/project"
 
     asyncio.run(run())

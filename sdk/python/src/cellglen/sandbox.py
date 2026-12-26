@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
-import json
-import posixpath
-import struct
-from base64 import b64decode
+import math
+import time
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, closing, contextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
 
-from ._http import CellGlenError, ProtocolError, json_body
-from .models import ExecResult, JSON, PortToken, SandboxInfo, VolumeAttachment
+from ._http import CellGlenError, ProtocolError, json_body, remaining
+from ._tar import TarDownload
+from .models import (
+    JSON,
+    ExecResult,
+    ForkStepResult,
+    Page,
+    PortToken,
+    SandboxInfo,
+    VolumeAttachment,
+)
 
 if TYPE_CHECKING:
     from .async_client import AsyncCellGlenClient
@@ -38,65 +46,34 @@ def _process(argv: Sequence[str], cwd: str | None = None, envs: dict[str, str] |
     return present(cmd=argv[0], args=list(argv[1:]), cwd=cwd, envs=envs)
 
 
-def _tar_request(path: str, tag: str) -> bytes:
-    if not path:
-        raise ValueError("A remote path is required")
-    if path == "~" or path.startswith("~/"):
-        raise ValueError("pull() does not expand '~'; use a guest-relative or absolute path")
-    parent, name = posixpath.split(path.rstrip("/") or "/")
-    argv = ("tar", "-cf", "-", "-C", parent or ".", "--", name or ".")
-    body = json.dumps({"process": _process(argv), "stdin": False, "tag": tag}).encode()
-    return struct.pack("!BI", 0, len(body)) + body
+def sandbox_page(response: httpx.Response) -> Page[SandboxInfo]:
+    headers = response.headers
+    nodes = headers.get("X-CellGlen-Unreachable-Nodes", "").split(",")
+    return Page([SandboxInfo.from_dict(item) for item in json_body(response)], headers.get("X-Next-Token"),
+                partial=headers.get("X-CellGlen-Partial", "").strip().lower() in ("true", "1"),
+                unreachable_nodes=tuple(node.strip() for node in nodes if node.strip()))
 
 
-class _TarStream:
-    """Decode bounded Connect envelopes; never retain the full guest archive."""
+def ready_deadline(timeout: float, poll_interval: float) -> float:
+    if not math.isfinite(timeout) or not math.isfinite(poll_interval) or poll_interval < 0:
+        raise ValueError("Expected a finite timeout and a finite, non-negative poll interval")
+    return time.monotonic() + timeout
 
-    def __init__(self) -> None:
-        self.buffer = bytearray()
-        self.process_ended = False
-        self.stream_ended = False
 
-    def feed(self, chunk: bytes) -> Iterator[bytes]:
-        self.buffer.extend(chunk)
-        offset = 0
-        while len(self.buffer) - offset >= 5:
-            flags, size = struct.unpack_from("!BI", self.buffer, offset)
-            if flags not in (0, 2) or size > 4 * 1024 * 1024 or self.stream_ended:
-                raise ProtocolError("Invalid tar command Connect envelope")
-            end = offset + 5 + size
-            if end > len(self.buffer):
-                break
-            try:
-                frame = json.loads(self.buffer[offset + 5:end])
-                offset = end
-                if flags == 2:
-                    self.stream_ended = True
-                    if error := frame.get("error"):
-                        message, code = error.get("message"), error.get("code")
-                        raise CellGlenError(
-                            message if isinstance(message, str) else "Tar command failed",
-                            error_code=code if isinstance(code, str) else None,
-                        )
-                    continue
-                event = frame["event"]
-                if data := event.get("data"):
-                    if self.process_ended:
-                        raise ProtocolError("Received tar output after process exit")
-                    if stdout := data.get("stdout"):
-                        yield b64decode(stdout, validate=True)
-                if result := event.get("end"):
-                    exited, code, error = result.get("exited"), result.get("exitCode", 0), result.get("error")
-                    self.process_ended = True
-                    if not exited or code != 0 or error:
-                        raise CellGlenError(f"Guest tar command failed ({code})")
-            except (ValueError, KeyError, TypeError, AttributeError) as exc:
-                raise ProtocolError("Invalid tar command Connect payload") from exc
-        del self.buffer[:offset]
-
-    def finish(self) -> None:
-        if self.buffer or not self.process_ended or not self.stream_ended:
-            raise ProtocolError("Tar command stream ended without successful completion")
+def ready_delay(info: SandboxInfo, deadline: float, poll_interval: float) -> float | None:
+    budget = remaining(deadline)
+    if info.state == "running":
+        return None
+    if info.state in ("queued", "starting"):
+        return min(poll_interval, budget)
+    if not info.state:
+        raise ProtocolError("Missing sandbox state while waiting for readiness")
+    state = info.cellglen_state or info.state
+    message = f"Sandbox {info.sandbox_id} is {state}"
+    detail = info.failure_reason or info.error or info.error_code
+    if detail:
+        message += f": {detail}"
+    raise CellGlenError(message, error_code=info.error_code)
 
 
 class _Sandbox:
@@ -125,18 +102,18 @@ class _Sandbox:
             raise CellGlenError("Sandbox has no guest access token; connect first")
         return {"E2b-Sandbox-Id": self.id, "E2b-Sandbox-Port": str(port), "X-Access-Token": token}
 
-    def _tar_options(self, path: str, username: str | None, tag: str) -> JSON:
-        return dict(data=True, content=_tar_request(path, tag), auth=_auth(username), headers={
-            **self._headers(), "Content-Type": "application/connect+json", "Connect-Protocol-Version": "1",
-        })
+    def _pull_options(self, path: str, username: str | None, gzip: bool) -> JSON:
+        if not path:
+            raise ValueError("A remote path is required")
+        headers = {**self._headers(), "Accept-Encoding": "gzip" if gzip else "identity"}
+        return {"data": True, "headers": headers, "params": present(path=path, username=username, format="tar")}
 
-    def _tar_cancel_options(self, username: str | None, tag: str) -> JSON:
-        return dict(data=True, auth=_auth(username), headers=self._headers(),
-                    json={"process": {"tag": tag}, "signal": "SIGNAL_SIGKILL"})
-
-
-def _auth(username: str | None) -> httpx.BasicAuth | None:
-    return None if username is None else httpx.BasicAuth(username, "")
+    def _ready(self, info: SandboxInfo, token: str | None) -> SandboxInfo:
+        if not token:
+            raise ProtocolError("Missing guest access token after connect")
+        if not info.envd_access_token:
+            info = replace(info, envd_access_token=token)
+        return self._update(info)
 
 
 class Sandbox(_Sandbox):
@@ -149,6 +126,24 @@ class Sandbox(_Sandbox):
 
     def refresh(self) -> SandboxInfo:
         return self._update(self._client.get(self.id))
+
+    def wait_ready(self, *, timeout: float = 60.0, poll_interval: float = 0.5) -> SandboxInfo:
+        """Wait for startup and refresh this handle without losing its admission token."""
+        deadline = ready_deadline(timeout, poll_interval)
+        info = self._client._wait_ready(self.id, deadline, poll_interval)
+        token = info.envd_access_token or self._access_token
+        if not token:
+            token = self._client._connect_info(self.id, deadline=deadline).envd_access_token
+        return self._ready(info, token)
+
+    def update_network(self, *, allow_internet_access: bool | None = None,
+                       allow_out: list[str] | None = None, deny_out: list[str] | None = None,
+                       rules: dict[str, list[JSON]] | None = None, egress: JSON | None = None,
+                       operation_id: str | None = None) -> None:
+        """Replace the live policy. Omitted selectors and rules are cleared."""
+        self._client.update_network(self.id, allow_internet_access=allow_internet_access,
+                                    allow_out=allow_out, deny_out=deny_out, rules=rules,
+                                    egress=egress, operation_id=operation_id)
 
     def delete(self) -> None:
         self._client.delete(self.id)
@@ -174,6 +169,13 @@ class Sandbox(_Sandbox):
     def step(self, name: str, *, overwrite: bool = False) -> JSON:
         r = self._http.request("POST", f"{self._path}/checkpoints/step", json={"step": name, "overwrite": overwrite})
         return json_body(r)
+
+    def fork_step(self, step: str, *, count: int = 1, concurrency: int | None = None,
+                  rollback_on_error: bool | None = None, deterministic: JSON | None = None,
+                  timeout: float | None = None) -> ForkStepResult:
+        return self._client.fork_step(self.id, step, count=count, concurrency=concurrency,
+                                      rollback_on_error=rollback_on_error, deterministic=deterministic,
+                                      timeout=timeout)
 
     def list_steps(self) -> JSON:
         r = self._http.request("GET", f"{self._path}/checkpoints/steps")
@@ -245,18 +247,13 @@ class Sandbox(_Sandbox):
         return json_body(r)
 
     @contextmanager
-    def pull(self, path: str, *, username: str | None = None) -> Iterator[Iterator[bytes]]:
-        """Stream a tar archive from guest tar stdout; consume it inside the context."""
-        tag = f"cellglen-pull-{uuid4().hex}"
-        options = self._tar_options(path, username, tag)
-        decoder = _TarStream()
-        try:
-            with self._http.stream("POST", "/process.Process/Start", **options) as r:
-                yield _tar_chunks(r, decoder)
-        finally:
-            if not decoder.process_ended:
-                with suppress(CellGlenError):
-                    self._http.request("POST", "/process.Process/SendSignal", **self._tar_cancel_options(username, tag))
+    def pull(self, path: str, *, username: str | None = None, gzip: bool = False) -> Iterator[Iterator[bytes]]:
+        """Stream the directory's contents as tar. gzip compresses only the HTTP transfer."""
+        with (
+            self._http.stream("GET", "/files", **self._pull_options(path, username, gzip)) as response,
+            closing(TarDownload(response).chunks()) as chunks,
+        ):
+            yield chunks
 
 
 class AsyncSandbox(_Sandbox):
@@ -269,6 +266,24 @@ class AsyncSandbox(_Sandbox):
 
     async def refresh(self) -> SandboxInfo:
         return self._update(await self._client.get(self.id))
+
+    async def wait_ready(self, *, timeout: float = 60.0, poll_interval: float = 0.5) -> SandboxInfo:
+        """Wait for startup and refresh this handle without losing its admission token."""
+        deadline = ready_deadline(timeout, poll_interval)
+        info = await self._client._wait_ready(self.id, deadline, poll_interval)
+        token = info.envd_access_token or self._access_token
+        if not token:
+            token = (await self._client._connect_info(self.id, deadline=deadline)).envd_access_token
+        return self._ready(info, token)
+
+    async def update_network(self, *, allow_internet_access: bool | None = None,
+                             allow_out: list[str] | None = None, deny_out: list[str] | None = None,
+                             rules: dict[str, list[JSON]] | None = None, egress: JSON | None = None,
+                             operation_id: str | None = None) -> None:
+        """Replace the live policy. Omitted selectors and rules are cleared."""
+        await self._client.update_network(self.id, allow_internet_access=allow_internet_access,
+                                          allow_out=allow_out, deny_out=deny_out, rules=rules,
+                                          egress=egress, operation_id=operation_id)
 
     async def delete(self) -> None:
         await self._client.delete(self.id)
@@ -294,6 +309,13 @@ class AsyncSandbox(_Sandbox):
     async def step(self, name: str, *, overwrite: bool = False) -> JSON:
         r = await self._http.request("POST", f"{self._path}/checkpoints/step", json={"step": name, "overwrite": overwrite})
         return json_body(r)
+
+    async def fork_step(self, step: str, *, count: int = 1, concurrency: int | None = None,
+                        rollback_on_error: bool | None = None, deterministic: JSON | None = None,
+                        timeout: float | None = None) -> ForkStepResult:
+        return await self._client.fork_step(self.id, step, count=count, concurrency=concurrency,
+                                            rollback_on_error=rollback_on_error, deterministic=deterministic,
+                                            timeout=timeout)
 
     async def list_steps(self) -> JSON:
         r = await self._http.request("GET", f"{self._path}/checkpoints/steps")
@@ -365,28 +387,11 @@ class AsyncSandbox(_Sandbox):
         return json_body(r)
 
     @asynccontextmanager
-    async def pull(self, path: str, *, username: str | None = None) -> AsyncIterator[AsyncIterator[bytes]]:
-        """Stream a tar archive from guest tar stdout; consume it inside the context."""
-        tag = f"cellglen-pull-{uuid4().hex}"
-        options = self._tar_options(path, username, tag)
-        decoder = _TarStream()
-        try:
-            async with self._http.stream("POST", "/process.Process/Start", **options) as r:
-                yield _atar_chunks(r, decoder)
-        finally:
-            if not decoder.process_ended:
-                with suppress(CellGlenError):
-                    await self._http.request("POST", "/process.Process/SendSignal", **self._tar_cancel_options(username, tag))
-
-
-def _tar_chunks(response: httpx.Response, decoder: _TarStream) -> Iterator[bytes]:
-    for chunk in response.iter_bytes():
-        yield from decoder.feed(chunk)
-    decoder.finish()
-
-
-async def _atar_chunks(response: httpx.Response, decoder: _TarStream) -> AsyncIterator[bytes]:
-    async for chunk in response.aiter_bytes():
-        for payload in decoder.feed(chunk):
-            yield payload
-    decoder.finish()
+    async def pull(self, path: str, *, username: str | None = None,
+                   gzip: bool = False) -> AsyncIterator[AsyncIterator[bytes]]:
+        """Stream the directory's contents as tar. gzip compresses only the HTTP transfer."""
+        async with (
+            self._http.stream("GET", "/files", **self._pull_options(path, username, gzip)) as response,
+            aclosing(TarDownload(response).achunks()) as chunks,
+        ):
+            yield chunks
