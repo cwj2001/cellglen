@@ -143,6 +143,29 @@ func VolumeDrivesFromContext(ctx context.Context) []FCVolumeDrive {
 	return slices.Clone(drives)
 }
 
+// VolumeMountMode selects how to handle guest mounts at startup.
+type VolumeMountMode uint8
+
+const (
+	MountFresh VolumeMountMode = iota
+	MountResumeExisting
+	MountRequireExisting
+)
+
+type volumeMountModeKey struct{}
+
+// WithVolumeMountMode selects the guest mount protocol. In particular,
+// MountRequireExisting verifies mounts restored in memory without mounting.
+func WithVolumeMountMode(ctx context.Context, mode VolumeMountMode) context.Context {
+	return context.WithValue(ctx, volumeMountModeKey{}, mode)
+}
+
+// VolumeMountModeFromContext returns the explicitly requested mode, or MountFresh.
+func VolumeMountModeFromContext(ctx context.Context) VolumeMountMode {
+	mode, _ := ctx.Value(volumeMountModeKey{}).(VolumeMountMode)
+	return mode
+}
+
 // SupportsVolumeDrives reports whether the validated template can accept the
 // requested images. The guest sets the access mode on each slot before mount.
 func (f *Firecracker) SupportsVolumeDrives(templateID string, count int, _ bool) bool {
@@ -219,7 +242,7 @@ func (f *Firecracker) AttachLiveVolume(ctx context.Context, i core.Instance, dri
 	}
 	err = ctx.Err()
 	if err == nil {
-		err = f.requestGuestVolume(ctx, i, guestvolume.MountPath, drive, false)
+		err = f.requestGuestVolume(ctx, i, guestvolume.MountPath, drive, MountFresh)
 		if err == nil {
 			return nil
 		}
@@ -230,7 +253,7 @@ func (f *Firecracker) AttachLiveVolume(ctx context.Context, i core.Instance, dri
 	// Only 422 certifies that a failed mount left the device unused and
 	// flushed. Otherwise it might still be mounted even if the caller canceled.
 	if !errors.Is(err, fcGuestVolumeStatus(http.StatusUnprocessableEntity)) {
-		if err := f.requestGuestVolume(rollbackCtx, i, guestvolume.UnmountPath, drive, false); err != nil {
+		if err := f.requestGuestVolume(rollbackCtx, i, guestvolume.UnmountPath, drive, MountFresh); err != nil {
 			return fmt.Errorf("%w: %w; verify guest unmount: %w", ErrLiveVolumeRollback, mountErr, err)
 		}
 	}
@@ -246,7 +269,7 @@ func (f *Firecracker) DetachLiveVolume(ctx context.Context, i core.Instance, dri
 	if err != nil {
 		return err
 	}
-	if err := f.requestGuestVolume(ctx, i, guestvolume.UnmountPath, drive, false); err != nil {
+	if err := f.requestGuestVolume(ctx, i, guestvolume.UnmountPath, drive, MountFresh); err != nil {
 		return fmt.Errorf("%w: unmount Firecracker volume in guest: %w", volumes.ErrVolumeBusy, err)
 	}
 	if err := driver.DetachVolume(ctx, i.ID, drive.Slot); err != nil {
@@ -261,10 +284,10 @@ func (s fcGuestVolumeStatus) Error() string {
 	return fmt.Sprintf("internal envd volume operation refused (HTTP %d)", s)
 }
 
-func (f *Firecracker) requestGuestVolume(ctx context.Context, i core.Instance, path string, drive FCVolumeDrive, resumeExisting bool) error {
+func (f *Firecracker) requestGuestVolume(ctx context.Context, i core.Instance, path string, drive FCVolumeDrive, mode VolumeMountMode) error {
 	req := guestvolume.Request{
 		Device: drive.GuestDev, MountPath: drive.MountPath, SizeBytes: drive.SizeBytes,
-		ReadOnly: drive.ReadOnly, ResumeExisting: resumeExisting,
+		ReadOnly: drive.ReadOnly, ResumeExisting: mode == MountResumeExisting, RequireExisting: mode == MountRequireExisting,
 	}
 	// As with other authenticated bootstrap calls, don't follow redirects
 	// carrying the guest token, or accept a different endpoint's response.
@@ -283,14 +306,14 @@ func (f *Firecracker) requestGuestVolume(ctx context.Context, i core.Instance, p
 	}
 }
 
-// MountGuestVolumeDrives creates the guest mount points and mounts the disks.
-func (f *Firecracker) MountGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive, resumeExisting bool) error {
+// MountGuestVolumeDrives mounts or verifies the disks using the selected mode.
+func (f *Firecracker) MountGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive, mode VolumeMountMode) error {
 	drives, err := ValidateFCVolumeDrives(drives)
 	if err != nil {
 		return err
 	}
 	for _, drive := range drives {
-		if err := f.requestGuestVolume(ctx, i, guestvolume.MountPath, drive, resumeExisting); err != nil {
+		if err := f.requestGuestVolume(ctx, i, guestvolume.MountPath, drive, mode); err != nil {
 			return err
 		}
 	}
@@ -304,7 +327,7 @@ func (f *Firecracker) MountGuestVolumeDrive(ctx context.Context, i core.Instance
 	if err != nil {
 		return err
 	}
-	return f.requestGuestVolume(ctx, i, guestvolume.MountPath, drive, false)
+	return f.requestGuestVolume(ctx, i, guestvolume.MountPath, drive, MountFresh)
 }
 
 // UnmountGuestVolumeDrive flushes and unmounts the specified guest device.
@@ -314,7 +337,7 @@ func (f *Firecracker) UnmountGuestVolumeDrive(ctx context.Context, i core.Instan
 	if err != nil {
 		return err
 	}
-	return f.requestGuestVolume(ctx, i, guestvolume.UnmountPath, drive, false)
+	return f.requestGuestVolume(ctx, i, guestvolume.UnmountPath, drive, MountFresh)
 }
 
 // UnmountGuestVolumeDrives flushes and unmounts the disks in reverse order.
@@ -337,7 +360,7 @@ func (f *Firecracker) quiesceGuestVolumeDrives(ctx context.Context, i core.Insta
 	}
 	var result error
 	for _, drive := range slices.Backward(drives) {
-		if err := f.requestGuestVolume(ctx, i, path, drive, false); err != nil {
+		if err := f.requestGuestVolume(ctx, i, path, drive, MountFresh); err != nil {
 			result = errors.Join(result, err)
 		}
 	}

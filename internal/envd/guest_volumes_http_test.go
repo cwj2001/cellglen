@@ -117,6 +117,45 @@ func TestGuestVolumeHTTPStrictAuthAndJSON(t *testing.T) {
 	}
 }
 
+func TestGuestVolumeHTTPRequireExisting(t *testing.T) {
+	server, handler, _ := newTestServer(t)
+	server.initialized.Store(true)
+	server.tokens.Set([]byte(testTokenA))
+	for _, tc := range []struct {
+		name, path, fields string
+		err                error
+		code               int
+	}{
+		{"exact", guestvolume.MountPath, `,"requireExisting":true`, nil, 204},
+		{"conflict", guestvolume.MountPath, `,"requireExisting":true`, errGuestVolumeBusy, 409},
+		{"both-flags", guestvolume.MountPath, `,"requireExisting":true,"resumeExisting":true`, nil, 400},
+		{"on-unmount", guestvolume.UnmountPath, `,"requireExisting":true`, nil, 400},
+		{"on-sync", guestvolume.SyncPath, `,"requireExisting":true`, nil, 400},
+		{"null", guestvolume.MountPath, `,"requireExisting":null`, nil, 400},
+		{"duplicate", guestvolume.MountPath, `,"requireExisting":true,"requireExisting":false`, nil, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			server.guestVolumes = testGuestVolumeControl{mount: func(req guestvolume.Request) error {
+				calls++
+				if !req.RequireExisting || req.ResumeExisting {
+					t.Fatalf("incorrect mode: %+v", req)
+				}
+				return tc.err
+			}}
+			body := strings.TrimSuffix(validGuestVolumeJSON, "}") + tc.fields + "}"
+			rec := doReq(t, handler, http.MethodPost, tc.path, testTokenA, strings.NewReader(body), nil)
+			wantCalls := 1
+			if tc.code == http.StatusBadRequest {
+				wantCalls = 0
+			}
+			if rec.Code != tc.code || calls != wantCalls {
+				t.Fatalf("status = %d, mount handler calls = %d, want %d and %d", rec.Code, calls, tc.code, wantCalls)
+			}
+		})
+	}
+}
+
 func TestGuestVolumeHTTPProofStatuses(t *testing.T) {
 	server, handler, _ := newTestServer(t)
 	server.initialized.Store(true)

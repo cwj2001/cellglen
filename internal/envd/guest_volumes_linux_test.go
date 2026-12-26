@@ -288,6 +288,85 @@ func TestGuestVolumeResumeChecksIdentityAndMode(t *testing.T) {
 	}
 }
 
+func TestGuestVolumeRequireExistingIsVerifyOnly(t *testing.T) {
+	root := t.TempDir()
+	const path = "/mnt/data"
+	pin, err := pinGuestVolumeTarget(root, path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := guestVolumeMountID(pin.target)
+	pin.close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := testGuestVolumeDevice(t)
+	entry := func(mountID uint64, device, target, mountMode, fs, superMode string) string {
+		return fmt.Sprintf("%d 2 %s / %s %s - %s /dev/vdb %s\n", mountID, device, target, mountMode, fs, superMode)
+	}
+	ro := entry(id, dev.number, path, "ro", "ext4", "ro")
+	rw := entry(id, dev.number, path, "rw", "ext4", "rw")
+	for _, tc := range []struct {
+		name, target, info string
+		readOnly           bool
+		blockRO            uint32
+		wantModeQuery      bool
+		wantConflict       bool
+	}{
+		{"read-only", path, ro, true, 1, true, false},
+		{"writable", path, rw, false, 0, true, false},
+		{"missing-target", "/mnt/absent/vol", "", false, 0, false, true},
+		{"unmounted", path, "", false, 0, false, true},
+		{"wrong-device", path, entry(id, "0:1", path, "rw", "ext4", "rw"), false, 0, false, true},
+		{"wrong-fs", path, entry(id, dev.number, path, "rw", "xfs", "rw"), false, 0, false, true},
+		{"hidden-mount", path, entry(id+1, dev.number, path, "rw", "ext4", "rw"), false, 0, false, true},
+		{"stacked", path, rw + entry(id+1, "0:1", path, "rw", "tmpfs", "rw"), false, 0, false, true},
+		{"device-alias", path, rw + entry(id+1, dev.number, "/mnt/alias", "rw", "ext4", "rw"), false, 0, false, true},
+		{"submount", path, rw + entry(id+1, "0:1", path+"/sub", "rw", "tmpfs", "rw"), false, 0, false, true},
+		{"wrong-mount-mode", path, rw, true, 1, false, true},
+		{"wrong-superblock-mode", path, entry(id, dev.number, path, "rw", "ext4", "ro"), false, 0, false, true},
+		{"read-only-block-for-rw", path, rw, false, 1, true, true},
+		{"writable-block-for-ro", path, ro, true, 0, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			modeQueries := 0
+			ops := linuxGuestVolumes{
+				inspect: func(target, device string) (guestVolumeMounts, error) {
+					return parseGuestVolumeMounts(strings.NewReader(tc.info), target, device)
+				},
+				openBlock: func(path string, flags int, _ uint32) (int, error) {
+					if path != fdPath(dev.fd) || flags != unix.O_RDONLY|unix.O_CLOEXEC {
+						t.Fatalf("verify-only opened block device %q with %#x", path, flags)
+					}
+					return unix.Dup(dev.fd)
+				},
+				getBlockMode: func(_ int, code uint) (uint32, error) {
+					if code != unix.BLKROGET {
+						t.Fatalf("unexpected ioctl %#x", code)
+					}
+					modeQueries++
+					return tc.blockRO, nil
+				},
+				mount: func(string, string, string, uintptr, string) error {
+					t.Fatal("verify-only attempted to mount a device")
+					return nil
+				},
+			}
+			req := guestvolume.Request{Device: "/dev/vdb", MountPath: tc.target, SizeBytes: 1048576, ReadOnly: tc.readOnly, RequireExisting: true}
+			err := ops.mountGuestVolumeDevice(t.Context(), t.Context(), root, req, dev)
+			if tc.wantConflict && !errors.Is(err, errGuestVolumeBusy) || !tc.wantConflict && err != nil {
+				t.Fatalf("verify-only result = %v; want conflict=%t", err, tc.wantConflict)
+			}
+			if modeQueries > 1 || (modeQueries == 1) != tc.wantModeQuery {
+				t.Fatalf("queried block mode %d times; want query=%t", modeQueries, tc.wantModeQuery)
+			}
+			if _, err := os.Stat(filepath.Join(root, "mnt", "absent")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("verify-only created missing target: %v", err)
+			}
+		})
+	}
+}
+
 func TestGuestVolumeQuiesceSyncsWritableMountDespiteReadOnlyRequest(t *testing.T) {
 	root := t.TempDir()
 	req := guestvolume.Request{MountPath: "/mnt/data", ReadOnly: true}
