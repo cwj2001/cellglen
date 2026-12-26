@@ -584,7 +584,7 @@ func TestControllerHTTPSOwnerLifecycle(t *testing.T) {
 	f.request(f.public, "DELETE", "/v1/snapshots/"+sid, "", nil, 204)
 	f.request(f.public, "DELETE", "/sandboxes/"+rid, "", nil, 204)
 	f.request(f.public, "DELETE", "/sandboxes/"+bid, "", nil, 204)
-	active, err := f.app.router.catalog(context.Background())
+	active, err := f.app.router.catalog(context.Background(), false)
 	if err != nil || len(active) != 0 {
 		t.Fatalf("owned cleanup retained running instances: %d %v", len(active), err)
 	}

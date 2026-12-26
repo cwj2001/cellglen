@@ -88,6 +88,7 @@ type fileMeta struct {
 	IsLink bool
 	Mode   os.FileMode
 	UID    uint32
+	GID    uint32
 	Nlink  uint64
 	Size   int64
 }
@@ -107,6 +108,7 @@ type doctorEnv struct {
 	checkDeploy          func(deploymentcheck.Options) deploymentcheck.Result
 	inspectForwardPolicy func() (string, bool)
 	readPostgresConfig   func(path, policy string) error
+	sysctlConfPath       string
 }
 
 func defaultDoctorEnv() doctorEnv {
@@ -133,6 +135,7 @@ func defaultDoctorEnv() doctorEnv {
 		executable:           os.Executable,
 		checkDeploy:          deploymentcheck.Check,
 		inspectForwardPolicy: osInspectForwardPolicy,
+		sysctlConfPath:       hostSysctlConfPath,
 		readPostgresConfig: func(path, policy string) error {
 			_, err := store.ReadPostgresConfigWithPolicy(path, policy)
 			return err
@@ -196,10 +199,10 @@ func osLstatMeta(path string) (fileMeta, error) {
 		}
 		return fileMeta{}, err
 	}
-	var uid uint32
+	var uid, gid uint32
 	var nlink uint64
 	if raw, ok := st.Sys().(*syscall.Stat_t); ok {
-		uid = raw.Uid
+		uid, gid = raw.Uid, raw.Gid
 		nlink = uint64(raw.Nlink)
 	}
 	mode := st.Mode()
@@ -212,6 +215,7 @@ func osLstatMeta(path string) (fileMeta, error) {
 		IsLink: mode&os.ModeSymlink != 0,
 		Mode:   mode.Perm(),
 		UID:    uid,
+		GID:    gid,
 		Nlink:  nlink,
 		Size:   st.Size(),
 	}, nil
@@ -695,9 +699,7 @@ func checkDoctorNeighborTable(maxInstances int, env doctorEnv) doctorCheck {
 	// netns veth, and guest tap); default gc_thresh3=1024 overflows around ~340 VMs.
 	needed := maxInstances*3 + 128
 	if thresh3 < needed {
-		t1 := max(1024, needed/2)
-		t2 := max(2048, needed)
-		t3 := max(4096, needed*2)
+		t1, t2, t3 := neighborSysctlFloors(maxInstances)
 		return doctorCheck{
 			Name:     "arp_neighbor_table",
 			Status:   "warn",
@@ -1518,6 +1520,12 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 	// 12. Host FORWARD policy warning (Issue #158: Docker sets FORWARD DROP), IPv4 forwarding, sudo probe_interfaces, and resident vmm-helper daemon check
 	add(checkDoctorForwardPolicy(env))
 	add(checkDoctorIPForward(env))
+	maxInstances := initSandboxd.MaxInstances
+	if hasInitNode {
+		maxInstances = initNode.MaxInstances
+	}
+	add(checkDoctorConntrackMax(maxInstances, hostSetupFix, env))
+	add(checkDoctorSysctlPersistence(maxInstances, hostSetupFix, env))
 	add(checkDoctorSudoProbeInterfaces(hostSetupFix, env))
 	add(checkDoctorVMMHelperDaemon(env))
 

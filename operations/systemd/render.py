@@ -190,7 +190,7 @@ def render_units(values):
             "Description=Cellglen " + role + "\n"
             "Wants=network-online.target\n"
             "After=network-online.target\n"
-            "StartLimitIntervalSec=infinity\n"
+            "StartLimitIntervalSec=300s\n"
             "StartLimitBurst=" + values["--start-limit"] + "\n"
             "CollectMode=inactive\n"
             "\n"
@@ -199,6 +199,8 @@ def render_units(values):
             "User=" + values["--uid"] + "\n"
             "UMask=0077\n"
             "LimitCORE=0\n"
+            "LimitNOFILE=1048576\n"
+            "TasksMax=infinity\n"
             + privilege_policy(role) +
             "ExecStart=" + command + "\n"
             "ExecReload=/bin/kill -HUP $MAINPID\n"

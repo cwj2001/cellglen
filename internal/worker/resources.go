@@ -59,6 +59,9 @@ type NodeResourceConfig struct {
 	// RuntimeCPU opts into a persistent, CPU-aware pool policy. Nil preserves
 	// the legacy schema; an enrolled pool cannot be reopened without its policy.
 	RuntimeCPU *RuntimeCPUConfig `json:"runtimeCPU,omitempty"`
+	// AllowCrashRebootRebind lets startup retire CPU receipts from an earlier
+	// boot without releasing the memory/disk reservations that still own files.
+	AllowCrashRebootRebind bool `json:"-"`
 	// Disk opts into hard per-sandbox and node-wide physical disk byte & inode
 	// protection. Nil preserves legacy behavior (reporting "disk" unsupported).
 	Disk *DiskQuotaConfig `json:"disk,omitempty"`
@@ -1658,6 +1661,11 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string) (
 				return err
 			}
 			if _, err = tx.Exec("DELETE FROM disk_resident WHERE sid=?", sid); err != nil {
+				return err
+			}
+		}
+		if n.runtimeCPU != nil {
+			if _, err = tx.Exec("DELETE FROM metadata WHERE key=?", runtimeCPURebootKey+sid); err != nil {
 				return err
 			}
 		}

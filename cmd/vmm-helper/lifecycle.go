@@ -931,9 +931,16 @@ func main() {
 	}
 }
 func mainErr() error {
-	// Administrative publication is deliberately absent from the node sudo target.
-	if len(os.Args) > 1 && os.Args[1] == "policy-replace" {
-		return fmt.Errorf("unknown verb %q", os.Args[1])
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "socket-check":
+			return socketCheck(os.Args[2:])
+		case "boot-prepare":
+			return bootPrepare(os.Args[2:])
+		case "policy-replace":
+			// Administrative publication is absent from the node sudo target.
+			return fmt.Errorf("unknown verb %q", os.Args[1])
+		}
 	}
 	if os.Geteuid() != 0 {
 		return errors.New("vmm-helper requires root")
@@ -1048,8 +1055,12 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	sharedMemfd := f.Bool("shared-memfd", false, "")
 	noNIC := f.Bool("no-nic", false, "")
 	rewind := f.Bool("rewind", false, "")
-	pid := f.Int("pid", 0, "")
-	startTicks := f.Uint64("start-ticks", 0, "")
+	var pid int
+	var startTicks uint64
+	if verb == "kill" {
+		f.IntVar(&pid, "pid", 0, "")
+		f.Uint64Var(&startTicks, "start-ticks", 0, "")
+	}
 	group := f.String("group", "", "")
 	mode := f.String("mode", "", "")
 	var guestPorts, legacyHostPorts stringsFlag
@@ -1233,11 +1244,11 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	case "resume":
 		return h.withID(*id, *slot, func(s state) error { return h.resume(ctx, s) })
 	case "kill":
-		if guardedKill && (*slot <= 0 || *pid <= 0 || *startTicks == 0) {
+		if guardedKill && (*slot <= 0 || pid <= 0 || startTicks == 0) {
 			return errors.New("incomplete UFFD kill identity")
 		}
 		return h.withID(*id, *slot, func(s state) error {
-			if guardedKill && (!s.UFFD || s.VMM.PID != *pid || s.VMM.StartTicks != *startTicks) {
+			if guardedKill && (!s.UFFD || s.VMM.PID != pid || s.VMM.StartTicks != startTicks) {
 				return errors.New("UFFD run changed before kill")
 			}
 			if s.VMM.PID == 0 {

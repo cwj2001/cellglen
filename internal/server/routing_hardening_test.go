@@ -504,7 +504,7 @@ func TestControllerCatalogDeadlineExcludesIncompleteOwnerPages(t *testing.T) {
 				defer cancel()
 			}
 			started := time.Now()
-			items, err := f.app.router.catalog(ctx)
+			items, err := f.app.router.catalog(ctx, false)
 			elapsed := time.Since(started)
 			if err != nil || len(items) != 0 {
 				t.Fatal("an incomplete owner contributed partial catalog rows")
@@ -593,7 +593,7 @@ func TestCatalogBoundsOfflineLeaseExpiredNodeLatency(t *testing.T) {
 	id := created["sandboxID"].(string)
 
 	started := time.Now()
-	items, err := f.app.router.catalog(context.Background())
+	items, err := f.app.router.catalog(context.Background(), false)
 	elapsed := time.Since(started)
 	if err != nil {
 		t.Fatalf("catalog returned error: %v", err)

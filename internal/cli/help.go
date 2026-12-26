@@ -17,6 +17,7 @@ Setup & Cluster:
   service           Manage CellGlen systemd services (status, start, stop, restart, logs)
   serve             Run a foreground CellGlen daemon role (controller, node-agent, gateway)
   doctor            Verify host, kernel, and deployment readiness
+  upgrade preflight Check for upgrade blockers without changing the deployment
 
 Sandboxes & Templates:
   template          Build and list Firecracker VM templates
@@ -38,8 +39,7 @@ Operations & Diagnostics:
   version           Print compiled build identity
 
 Global Flags:
-  --config FILE     Client config.json path (env: CELLGLEN_CONFIG)
-  --profile NAME    Named profile from config.json (env: CELLGLEN_PROFILE)
+  --config FILE, --profile NAME   Client settings (env: CELLGLEN_CONFIG, CELLGLEN_PROFILE)
   -o FORMAT         Output format: table | json | raw | jsonl
 Run 'cellglen <command> --help' for command usage, or '--help-advanced' for low-level flags.
 `
@@ -418,6 +418,7 @@ local, node-agent, controller, or data-gateway deployment directories.
 Subcommands:
   host setup --dir DEPLOY_DIR [--install-systemd] [--replace] [--dry-run]
   host policy-apply --file FILE [--initial] [--dry-run]
+  host boot-verify -config CONFIG_PATH
 
 Options:
   --dir DEPLOY_DIR    Deployment directory from 'init' or 'cluster join' (required for setup)
@@ -432,6 +433,19 @@ Examples:
   sudo cellglen host setup --dir /srv/cellglen --install-systemd
 
 Run 'cellglen host --help-advanced' for --sudoers-file and --skip-sudoers.
+`
+
+const upgradePreflightHelp = `Usage: cellglen upgrade preflight [--dir DEPLOY_DIR] [--url ORIGIN] [-o table|json]
+
+Read-only checks for queued or starting sandboxes, node custody and fences,
+and persisted schema compatibility. Supply a deployment directory, a controller
+URL, or a configured client profile. Use operator mTLS for node diagnostics.
+
+Exit status: 0 ready, 4 upgrade blocked, 2 invalid arguments or configuration.
+
+Examples:
+  cellglen upgrade preflight --dir /srv/cellglen -o json
+  cellglen upgrade preflight --profile production
 `
 
 const doctorPrimaryHelp = `Usage: cellglen doctor [OPTIONS]
@@ -1004,6 +1018,8 @@ func helpTextForCommand(cmd []string, advanced bool) string {
 		return hostPrimaryHelp
 	case "service":
 		return servicePrimaryHelp
+	case "upgrade":
+		return upgradePreflightHelp
 	case "doctor":
 		if advanced {
 			return doctorHelp

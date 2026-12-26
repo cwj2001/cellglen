@@ -17,6 +17,13 @@ type listCursor struct {
 	Order   string `json:"order"`
 }
 
+func catalogTimestamp(created time.Time) int64 {
+	if created.IsZero() {
+		return 0 // Startup inventory is ordered by ID and has no public timestamps.
+	}
+	return created.UnixNano()
+}
+
 func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	for key := range query {
@@ -48,12 +55,18 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 	if text := query.Get("state"); text != "" {
 		states = make(map[string]bool, 4)
 		for _, state := range strings.Split(text, ",") {
-			if state != "running" && state != "paused" && state != "hibernated" && state != "remote-hibernated" {
+			if state != "running" && state != "paused" && state != "hibernated" && state != "remote-hibernated" && state != "queued" && state != "starting" {
 				reject(w, 400, "invalid state filter")
 				return
 			}
 			states[state] = true
 		}
+	}
+	startsOnly := states["queued"] || states["starting"]
+	if startsOnly && (states["running"] || states["paused"] || states["hibernated"] || states["remote-hibernated"] ||
+		query.Has("metadata") || query.Has("template") || query.Has("startedAfter")) {
+		reject(w, 400, "startup inventory supports only queued and starting states, order and pagination")
+		return
 	}
 	var after time.Time
 	if text := query.Get("startedAfter"); text != "" {
@@ -102,9 +115,13 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	instances, err := s.router.catalog(r.Context())
+	instances, err := s.router.catalog(r.Context(), startsOnly)
 	if err != nil {
-		s.instanceError(w, err)
+		if startsOnly {
+			reject(w, http.StatusServiceUnavailable, "incomplete startup inventory")
+		} else {
+			s.instanceError(w, err)
+		}
 		return
 	}
 	if order == "asc" {
@@ -119,9 +136,6 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 	var nextToken string
 	templateFilter := query.Get("template")
 	for _, instance := range instances {
-		if instance.State != "running" && instance.State != "paused" && instance.State != "hibernated" && instance.State != "remote-hibernated" {
-			continue
-		}
 		if !states[instance.State] || (!after.IsZero() && instance.CreatedAt.Before(after)) || (templateFilter != "" && templateFilter != instance.TemplateID) {
 			continue
 		}
@@ -139,7 +153,7 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 			total++
 		}
 		if cursor != nil {
-			timestamp := instance.CreatedAt.UnixNano()
+			timestamp := catalogTimestamp(instance.CreatedAt)
 			if order == "desc" && (timestamp > cursor.Created || (timestamp == cursor.Created && instance.ID <= cursor.ID)) {
 				continue
 			}
@@ -157,10 +171,15 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if !hasNext {
-				encoded, _ := json.Marshal(listCursor{Created: last.CreatedAt.UnixNano(), ID: last.ID, Order: order})
+				encoded, _ := json.Marshal(listCursor{Created: catalogTimestamp(last.CreatedAt), ID: last.ID, Order: order})
 				nextToken = base64.RawURLEncoding.EncodeToString(encoded)
 				hasNext = true
 			}
+			continue
+		}
+		if startsOnly {
+			output = append(output, map[string]any{"sandboxID": instance.ID, "state": instance.State})
+			last = instance
 			continue
 		}
 		details, ok := s.descriptor(instance, true)

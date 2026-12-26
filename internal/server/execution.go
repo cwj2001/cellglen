@@ -875,7 +875,7 @@ func (d *executionRouter) close() {
 // Owners whose lease has expired receive a shorter probe budget so a dead or
 // hung node still listed in controller.json cannot stall every list call for
 // the full observation timeout.
-func (d *executionRouter) catalog(ctx context.Context) ([]core.Instance, error) {
+func (d *executionRouter) catalog(ctx context.Context, startsOnly bool) ([]core.Instance, error) {
 	ctx, cancel := context.WithTimeout(ctx, observationTimeout)
 	defer cancel()
 	type catalogTarget struct {
@@ -923,14 +923,28 @@ func (d *executionRouter) catalog(ctx context.Context) ([]core.Instance, error) 
 						reqCtx, pageCancel = context.WithTimeout(ctx, offlineCatalogProbeTimeout)
 					}
 					var page nodeagent.InstancePage
-					page, err = n.service.Instances(reqCtx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 1000})
+					page, err = n.service.Instances(reqCtx, nodeagent.CatalogRequest{Cursor: cursor, Limit: 1000, Drain: startsOnly})
 					if pageCancel != nil {
 						pageCancel()
 					}
 					if err != nil {
 						break
 					}
-					items = append(items, page.Items...)
+					if startsOnly {
+						// The read-only drain inventory includes unexpired and
+						// unsettled starts without exposing provisional secrets.
+						for i := range page.Items {
+							item := &page.Items[i]
+							switch item.State {
+							case nodeagent.DrainAsyncStarting:
+								items = append(items, core.Instance{ID: item.ID, State: "starting"})
+							case "queued", "starting":
+								items = append(items, core.Instance{ID: item.ID, State: item.State})
+							}
+						}
+					} else {
+						items = append(items, page.Items...)
+					}
 					// Complete describes this observation, not exhaustion while
 					// a continuation cursor is present. Byte-bounded pages may
 					// advertise continuation independently of row count.
@@ -977,10 +991,15 @@ collect:
 			completed++
 			if r.err == nil {
 				out = append(out, r.items...)
+			} else if startsOnly {
+				return nil, r.err
 			}
 		case <-ctx.Done():
 			break collect
 		}
+	}
+	if startsOnly && completed != len(targets) {
+		return nil, errors.New("incomplete startup inventory")
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt.Equal(out[j].CreatedAt) {

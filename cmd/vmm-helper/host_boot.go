@@ -1,0 +1,111 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/helperpolicy"
+	"github.com/cwj2001/cellglen/internal/hostboot"
+	"golang.org/x/sys/unix"
+)
+
+func socketCheck(args []string) error {
+	// The K8s probe runs directly; a delegated helper invocation must not
+	// open arbitrary sockets with root credentials on the node's behalf.
+	if os.Geteuid() == 0 && os.Getenv("SUDO_UID") != "" {
+		return errors.New("socket-check does not accept delegated sudo")
+	}
+	f := flag.NewFlagSet("socket-check", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	path := f.String("socket", "", "")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if *path == "" || f.NArg() != 0 {
+		return errors.New("socket-check requires --socket PATH")
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(*path, &st); err != nil {
+		return fmt.Errorf("stat helper socket: %w", err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		return errors.New("helper socket path is not a Unix socket")
+	}
+	conn, err := net.DialTimeout("unix", *path, time.Second)
+	if err != nil {
+		return fmt.Errorf("connect to helper socket: %w", err)
+	}
+	return conn.Close()
+}
+
+func bootPrepare(args []string) error {
+	// sudo grants the node only the helper binary; never let such an
+	// invocation choose a privileged host preparation policy or mutate it.
+	if err := requireBootAdministrator(os.Getuid(), os.Geteuid(), os.Getenv("SUDO_UID")); err != nil {
+		return err
+	}
+	f := flag.NewFlagSet("boot-prepare", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	policyPath := f.String("policy", "", "")
+	bootPath := f.String("boot-config", "", "")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if *policyPath == "" || f.NArg() != 0 {
+		return errors.New("boot-prepare requires --policy PATH [--boot-config PATH]")
+	}
+	if err := hostboot.CheckPolicyParent(*policyPath); err != nil {
+		return err
+	}
+	// Pin publication while reading the policy and restoring its paths.
+	lock, err := helperpolicy.Lock(*policyPath, true)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	policy, err := hostboot.ReadPolicy(*policyPath)
+	if err != nil {
+		return fmt.Errorf("read helper policy: %w", err)
+	}
+	path := *bootPath
+	if path == "" {
+		path = filepath.Join(filepath.Dir(*policyPath), filepath.Base(hostboot.ConfigPath))
+	}
+	cfg, err := hostboot.ReadConfig(path)
+	if *bootPath == "" && errors.Is(err, os.ErrNotExist) {
+		cfg = hostboot.Config{Version: 1, ParentQuotaUS: uint64(policy.Slots) * 100000, PeriodUS: 100000}
+	} else if err != nil {
+		return fmt.Errorf("read host boot config: %w", err)
+	}
+	if err := hostboot.CheckKVM(false); err != nil {
+		return err
+	}
+	if _, err := hostboot.PrepareState(policy.StateDir); err != nil {
+		return fmt.Errorf("prepare VMM state: %w", err)
+	}
+	gid := policy.NodeUID
+	if u, err := user.LookupId(strconv.Itoa(policy.NodeUID)); err == nil {
+		if g, err := strconv.Atoi(u.Gid); err == nil && g > 0 {
+			gid = g
+		}
+	}
+	if _, err := hostboot.PrepareCgroup(policy.CgroupRoot, policy.NodeUID, gid, cfg); err != nil {
+		return fmt.Errorf("prepare workload cgroup: %w", err)
+	}
+	return nil
+}
+
+func requireBootAdministrator(uid, euid int, sudoUID string) error {
+	if uid != 0 || euid != 0 || (sudoUID != "" && sudoUID != "0") {
+		return errors.New("boot-prepare requires direct root execution (not delegated sudo)")
+	}
+	return nil
+}

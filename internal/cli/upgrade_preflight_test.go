@@ -1,0 +1,351 @@
+package cli
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/cwj2001/cellglen/internal/store"
+	"github.com/cwj2001/cellglen/internal/testpg"
+)
+
+func TestUpgradePreflight(t *testing.T) {
+	for _, tc := range []struct {
+		name, queued, node, registry, backlog, detail string
+		version, exit                                 int
+	}{
+		{name: "clean", version: 8},
+		{name: "queued on subsequent page", queued: "queued", version: 8, exit: 4, detail: "1 queued or starting sandboxes"},
+		{name: "starting on subsequent page", queued: "starting", version: 8, exit: 4, detail: "1 queued or starting sandboxes"},
+		{name: "stale and registry fenced", node: `{"id":"nd","leaseFresh":false}`, registry: `{"revision":9,"nodes":[{"nodeId":"nd","fencedIncarnation":"old"}]}`, version: 8, exit: 4, detail: "has a fenced incarnation"},
+		{name: "pending policy", node: `{"id":"nd","leaseFresh":true,"pendingPolicy":true}`, version: 8, exit: 4, detail: "has unfinished policy actions"},
+		{name: "node degraded", node: `{"id":"nd","leaseFresh":true,"conditions":[{"type":"StorageUnreachable","status":"True"}]}`, version: 8, exit: 4, detail: "reports StorageUnreachable"},
+		{name: "unsettled backlog on subsequent page", backlog: `{"availability":"available","backlog":[{"source":"operations","phase":"pending"}]}`, version: 8, exit: 4, detail: "has 2 unsettled backlog entries"},
+		{name: "future sqlite journal", version: 99, exit: 4, detail: "user_version 99 is unsupported"},
+		{name: "version zero journal", version: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.ContentLength != 0 {
+					t.Errorf("non-read-only request: %s %s", r.Method, r.URL.Path)
+				}
+				role := strings.HasPrefix(r.URL.Path, "/internal/")
+				if role && (len(r.TLS.VerifiedChains) == 0 || r.Header.Get("X-API-KEY") != "") ||
+					!role && (len(r.TLS.PeerCertificates) != 0 || r.Header.Get("X-API-KEY") != "ops-management-secret") {
+					t.Errorf("did not isolate management and role credentials for %s", r.URL.Path)
+				}
+				switch r.URL.Path {
+				case "/v2/sandboxes":
+					if r.URL.Query().Get("state") != "queued,starting" || r.URL.Query().Get("limit") == "" {
+						t.Error("missing async state filter or page limit")
+					}
+					if r.URL.Query().Get("nextToken") == "" {
+						w.Header().Set("X-Next-Token", "page+2@")
+						io.WriteString(w, `[]`)
+						return
+					}
+					if r.URL.Query().Get("nextToken") != "page+2@" {
+						t.Error("sandbox pagination token lost")
+					}
+					if tc.queued == "" {
+						io.WriteString(w, `[]`)
+					} else {
+						fmt.Fprintf(w, `[{"sandboxID":"sb","state":%q}]`, tc.queued)
+					}
+				case "/internal/nodes":
+					node := tc.node
+					if node == "" {
+						node = `{"id":"nd","leaseFresh":true}`
+					}
+					fmt.Fprint(w, "[", node, "]")
+				case "/internal/nodes/registry":
+					if tc.registry == "" {
+						http.NotFound(w, r)
+					} else {
+						io.WriteString(w, tc.registry)
+					}
+				case "/v1/diagnostics/nodes/nd/backlog":
+					if tc.backlog == "" {
+						io.WriteString(w, `{"availability":"available","backlog":null}`)
+					} else if r.URL.Query().Get("cursor") == "" {
+						io.WriteString(w, `{"availability":"available","backlog":[{"source":"operations"}],"truncated":true,"nextCursor":"page+2@"}`)
+					} else {
+						if r.URL.Query().Get("cursor") != "page+2@" {
+							t.Error("backlog cursor lost")
+						}
+						io.WriteString(w, tc.backlog)
+					}
+				default:
+					t.Errorf("unexpected path: %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			})
+			dir := filepath.Join(h.dir, "deployment")
+			createUpgradeSQLiteDeployment(t, dir, tc.version, false)
+			before := snapshotUpgradeFiles(t, h.dir)
+			exit, env, diag := h.runJSON("upgrade", "preflight", "--dir", dir, "--url", h.server.URL)
+			b, _ := json.Marshal(env)
+			text := string(b)
+			if exit != tc.exit || env["command"] != upgradePreflightCommand || !strings.Contains(text, fmt.Sprintf(`"ready":%t`, tc.exit == 0)) ||
+				!strings.Contains(text, tc.detail) || tc.exit == 4 && !strings.Contains(text, `"code":"upgrade_blocked"`) || diag != "" {
+				t.Fatalf("exit=%d, env=%s, diag=%q", exit, text, diag)
+			}
+			if tc.name == "stale and registry fenced" && !strings.Contains(text, "has a stale lease") {
+				t.Fatalf("stale lease not detected: %s", text)
+			}
+			assertUpgradeFilesUnchanged(t, h.dir, before)
+		})
+	}
+}
+
+func TestUpgradePreflightLegacySandboxList(t *testing.T) {
+	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/sandboxes":
+			switch r.URL.Query().Get("state") {
+			case "queued,starting":
+				http.Error(w, "invalid state filter", http.StatusBadRequest)
+			case "":
+				io.WriteString(w, `[{"state":"running"}]`)
+			default:
+				t.Error("unexpected sandbox state filter")
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		case "/internal/nodes":
+			io.WriteString(w, `[{"id":"legacy","leaseFresh":true}]`)
+		case "/internal/nodes/registry":
+			http.NotFound(w, r)
+		case "/v1/diagnostics/nodes/legacy/backlog":
+			io.WriteString(w, `{"availability":"available","backlog":[{"source":"operations","phase":"queued"}]}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	exit, env, _ := h.runJSON("upgrade", "preflight")
+	out, _ := json.Marshal(env)
+	if exit != 4 || !bytes.Contains(out, []byte("has 1 unsettled backlog entries")) {
+		t.Fatalf("legacy sandbox list lost queued work: exit=%d out=%s", exit, out)
+	}
+}
+
+func TestUpgradePreflightInvalidConfig(t *testing.T) {
+	dir := t.TempDir()
+	setUpgradeNoProfile(t, dir)
+	for _, tc := range []struct {
+		args []string
+		code string
+	}{
+		{nil, "invalid_arguments"},
+		{[]string{"--dir", ""}, "invalid_arguments"},
+		{[]string{"--url", "https://username:secret@host.example/"}, "invalid_arguments"},
+		{[]string{"--dir", dir}, "invalid_init_config"},
+		{[]string{"--config", filepath.Join(dir, "missing")}, "invalid_profile"},
+	} {
+		var out, diag bytes.Buffer
+		exit := Run(t.Context(), append([]string{"upgrade", "preflight", "-o", "json"}, tc.args...), nil, &out, &diag)
+		if exit != 2 || !strings.Contains(out.String(), `"`+tc.code+`"`) || strings.Contains(out.String()+diag.String(), "secret") {
+			t.Fatalf("exit=%d out=%s diag=%s", exit, &out, &diag)
+		}
+	}
+}
+
+func TestUpgradePreflightSQLiteCustodyAndSidecars(t *testing.T) {
+	for _, tc := range []struct{ name, detail string }{
+		{"resident", "resources.sqlite has 1 resident custody blockers"},
+		{"wal-without-shm", "agent.sqlite has recovery sidecar state"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			setUpgradeNoProfile(t, root)
+			dir := filepath.Join(root, "deploy")
+			agent := createUpgradeSQLiteDeployment(t, dir, 8, tc.name == "resident")
+			if tc.name == "wal-without-shm" {
+				// Produce a real committed WAL that carries a different version
+				// from the main file, then copy only main/WAL as after a crash.
+				writer, err := sql.Open("sqlite3", filepath.Join(root, "live.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer writer.Close()
+				if _, err := writer.Exec(`PRAGMA journal_mode=WAL; PRAGMA user_version=8; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA user_version=99`); err != nil {
+					t.Fatal(err)
+				}
+				for _, suffix := range []string{"", "-wal"} {
+					b, err := os.ReadFile(filepath.Join(root, "live.sqlite") + suffix)
+					if err != nil {
+						t.Fatal(err)
+					}
+					writeUpgradeFile(t, agent+suffix, b)
+				}
+			}
+			before := snapshotUpgradeFiles(t, dir)
+			var out, diag bytes.Buffer
+			exit := Run(t.Context(), []string{"upgrade", "preflight", "--dir", dir, "-o", "table"}, nil, &out, &diag)
+			if exit != 4 || !strings.Contains(out.String(), tc.detail) || !strings.Contains(out.String(), "Ready: false") || !strings.Contains(diag.String(), "upgrade_blocked") {
+				t.Fatalf("exit=%d, out=%q, diag=%q", exit, &out, &diag)
+			}
+			assertUpgradeFilesUnchanged(t, dir, before)
+		})
+	}
+}
+
+func TestUpgradePreflightPostgres(t *testing.T) {
+	fixture := testpg.New(t)
+	setUpgradeNoProfile(t, fixture.DataDir)
+	cfg, err := store.ReadPostgresConfig(fixture.DSNFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pgx.ConnectConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(t.Context())
+	schema := pgx.Identifier{fixture.Schema}.Sanitize()
+	exec := func(query string) {
+		t.Helper()
+		if _, err := conn.Exec(t.Context(), query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`CREATE SCHEMA ` + schema + `; CREATE TABLE ` + schema + `.schema_version (singleton integer PRIMARY KEY, version integer NOT NULL); INSERT INTO ` + schema + `.schema_version VALUES (1,99)`)
+	dir := filepath.Join(fixture.DataDir, "deploy")
+	configPath := filepath.Join(dir, "config", "controller.json")
+	b, err := json.Marshal(map[string]string{"postgresDsnFile": fixture.DSNFile, "postgresSchema": fixture.Schema})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeUpgradeFile(t, configPath, b)
+	before := snapshotUpgradeFiles(t, dir)
+	run := func(wantExit int, want string) {
+		t.Helper()
+		var out, diag bytes.Buffer
+		exit := Run(t.Context(), []string{"upgrade", "preflight", "--dir", dir, "-o", "json"}, nil, &out, &diag)
+		if exit != wantExit || !strings.Contains(out.String(), want) {
+			t.Fatalf("exit=%d, out=%q, diag=%q; want exit %d and %q", exit, &out, &diag, wantExit, want)
+		}
+		assertUpgradeFilesUnchanged(t, dir, before)
+	}
+	run(4, "PostgreSQL schema_version 99 is unsupported")
+	var version int
+	if err := conn.QueryRow(t.Context(), `SELECT version FROM `+schema+`.schema_version WHERE singleton=1`).Scan(&version); err != nil || version != 99 {
+		t.Fatalf("preflight changed PostgreSQL schema version: version=%d err=%v", version, err)
+	}
+	exec(`UPDATE ` + schema + `.schema_version SET version=2`)
+	run(0, "one-way PostgreSQL migration from schema version 2 to 7")
+	// The view reports an artificial busy template if preflight forgets to
+	// enter a read-only transaction. A normal PG7 read should report ready.
+	exec(`UPDATE ` + schema + `.schema_version SET version=7; CREATE VIEW ` + schema + `.managed_templates AS SELECT 'building'::text AS status WHERE current_setting('transaction_read_only') <> 'on'`)
+	run(0, `"ready":true`)
+	exec(`DROP VIEW ` + schema + `.managed_templates; CREATE TABLE ` + schema + `.managed_templates (status text); INSERT INTO ` + schema + `.managed_templates VALUES ('ready'),('building'),('deleting')`)
+	run(4, "2 managed templates building or deleting")
+	var count int
+	if err := conn.QueryRow(t.Context(), `SELECT COUNT(*) FROM `+schema+`.managed_templates WHERE status IN ('building','deleting')`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("preflight changed managed templates: count=%d err=%v", count, err)
+	}
+}
+
+func setUpgradeNoProfile(t *testing.T, root string) {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "empty-config"))
+	t.Setenv("CELLGLEN_CONFIG", "")
+	t.Setenv("CELLGLEN_PROFILE", "")
+}
+
+func createUpgradeSQLiteDeployment(t *testing.T, dir string, version int, custody bool) string {
+	t.Helper()
+	state, resources := filepath.Join(dir, "state"), filepath.Join(dir, "resources")
+	b, err := json.Marshal(map[string]any{"stateDir": state, "nodeResources": map[string]string{"stateDir": resources}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeUpgradeFile(t, filepath.Join(dir, "config", "node-agent.json"), b)
+	agent, ledger := filepath.Join(state, "agent.sqlite"), filepath.Join(resources, "resources.sqlite")
+	setup := func(path, query string) {
+		t.Helper()
+		writeUpgradeFile(t, path, nil)
+		db, err := sql.Open("sqlite3", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(query); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setup(agent, fmt.Sprintf(`PRAGMA journal_mode=WAL; PRAGMA user_version=%d`, version))
+	ledgerSQL := `PRAGMA journal_mode=WAL; CREATE TABLE policy (id INTEGER PRIMARY KEY, mode TEXT NOT NULL, pool INTEGER NOT NULL); INSERT INTO policy VALUES(1,'guaranteed',2147483648); CREATE TABLE resident (sid TEXT PRIMARY KEY, reason TEXT NOT NULL); INSERT INTO resident VALUES('healthy','');`
+	if custody {
+		ledgerSQL += `INSERT INTO resident VALUES('uncertain','original custody unknown')`
+	}
+	setup(ledger, ledgerSQL)
+	return agent
+}
+
+func writeUpgradeFile(t *testing.T, path string, b []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type upgradeFileSnapshot struct {
+	mode   fs.FileMode
+	mtime  time.Time
+	digest [32]byte
+}
+
+func snapshotUpgradeFiles(t *testing.T, dir string) map[string]upgradeFileSnapshot {
+	t.Helper()
+	files := make(map[string]upgradeFileSnapshot)
+	if err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		snap := upgradeFileSnapshot{mode: info.Mode(), mtime: info.ModTime()}
+		if !entry.IsDir() {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			snap.digest = sha256.Sum256(b)
+		}
+		files[path] = snap
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func assertUpgradeFilesUnchanged(t *testing.T, dir string, before map[string]upgradeFileSnapshot) {
+	t.Helper()
+	after := snapshotUpgradeFiles(t, dir)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("preflight changed files: before=%v, after=%v", before, after)
+	}
+}

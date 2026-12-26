@@ -143,7 +143,7 @@ def budget_terminal(state, budget, original_main_pid, expected_exit):
             state.get("ExecMainCode") == "1" and state.get("ExecMainStatus") == str(expected_exit) and
             state.get("CollectMode") == "inactive" and state.get("Restart") == "on-failure" and
             state.get("StartLimitBurst") == str(budget) and
-            state.get("StartLimitIntervalUSec") == "infinity" and state.get("DropInPaths") == "")
+            state.get("StartLimitIntervalUSec") in ("5min", "300s") and state.get("DropInPaths") == "")
 
 
 def manager_receipt_result(receipt, unit):

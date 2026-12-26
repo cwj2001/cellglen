@@ -84,6 +84,8 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | --- | --- |
 | `host setup --dir DEPLOY_DIR [OPTIONS]` | Provision VMM state mount, cgroups, scoped `vmm-helper` sudo rule (`!fqdn, !syslog, !pam_session, !use_pty`), host-wide `/etc/sudo.conf` (`Set probe_interfaces false`, skipped with `--skip-sudoers`), helper policy, and systemd units (installs `cellglen-vmm-helper.service` alongside `local`/`node-agent` with `--install-systemd`, `--sudoers-file`, `--replace`, `--dry-run`; skips KVM on controllers/gateways). |
 | `host policy-apply --file FILE [--initial] [--dry-run]` | Validate and atomically install `/etc/cellglen/vmm-helper.json` as root. `--dry-run` checks custody and reports `live`, `drain-required`, or `rejected` and any blocker without installing. |
+| `host boot-verify -config FILE` | Check KVM access, VMM mount flags and delegated cgroup ownership as the service user. Generated KVM units run this before serving. |
+| `upgrade preflight [--dir DEPLOY_DIR] [--url ORIGIN] [-o table\|json]` | Read-only checks for queued starts, node custody, fences and persisted formats. Supply a directory, profile, or URL; operator mTLS enables node checks. Exit `4` means the upgrade is blocked. |
 | `doctor [--dir DEPLOY_DIR] [OPTIONS]` | Role-specific host (including `vmm_helper_daemon` socket check) and offline config checks without changing deployment state (`--helper`, `--helper-config`, `--firecracker`, `--kernel`, `--envd`). Separate controller/cluster dirs also check cert expiry and vault keys ([vault key](configuration.md#secret-vault-key)); single-host `sandboxd.json` runs offline config + host checks only. |
 | `service status\|start\|stop\|restart\|reload\|logs [--name UNIT]` | Manage installed `cellglen-{local,controller,node-agent,data-gateway,vmm-helper}.service` (`start --enable`; `logs [-n 100] [-f]`; pass `--name` when multiple units exist). `reload` asks systemd to send `SIGHUP` via the generated unit's `ExecReload`; it does not restart the process or reload static settings. |
 | `template build --out ABS_DIR (--preset NAME \| --image IMAGE) [OPTIONS]` | Build a pristine Firecracker template (`base\|python\|node\|code-interpreter` or custom OCI image; see complete flags in [Templates](../guides/templates.md#build-a-template)). |
@@ -202,7 +204,7 @@ Config resolution: `--config FILE` → `CELLGLEN_CONFIG` → `$XDG_CONFIG_HOME/c
 | `1` | Local/internal error (server may already have acted). |
 | `2` | Usage, argument, profile, or input-file error (also non-root live `up`). |
 | `3` | Authorization failure or root required. |
-| `4` | Resource not found (or `gc_lease_held` on `checkpoint gc`). |
+| `4` | Resource not found, `gc_lease_held` on `checkpoint gc`, or `upgrade_blocked` on `upgrade preflight`. |
 | `5` | Definite refusal or conflict. |
 | `6` | Operation outcome unresolved — inspect original identity/receipt. |
 | `7` | Unsupported command or capability. |

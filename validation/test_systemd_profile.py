@@ -129,6 +129,9 @@ class SystemdProfile(unittest.TestCase):
             unit = configparser.ConfigParser(interpolation=None)
             unit.read(self.output / ('cellglen-' + role + '.service'))
             service = unit['Service']
+            self.assertEqual(unit['Unit']['StartLimitIntervalSec'], '300s')
+            self.assertEqual(service['LimitNOFILE'], '1048576')
+            self.assertEqual(service['TasksMax'], 'infinity')
             self.assertIn(f'"serve" "{subcommand}" "-config"', service['ExecStart'])
             self.assertEqual(service['ExecReload'], '/bin/kill -HUP $MAINPID')
             self.assertEqual(service['AmbientCapabilities'], '')
@@ -390,13 +393,16 @@ class ManagerAdmissionState(unittest.TestCase):
                                NRestarts="3", ExecMainPID="123", ExecMainCode="1",
                                ExecMainStatus=str(expected_exit), Result="exit-code",
                                CollectMode="inactive", Restart="on-failure", StartLimitBurst="3",
-                               StartLimitIntervalUSec="infinity", DropInPaths="")
+                               StartLimitIntervalUSec="5min", DropInPaths="")
             self.assertTrue(PROCESS_ACCEPTANCE.budget_terminal(state, 3, 123, expected_exit))
+            self.assertTrue(PROCESS_ACCEPTANCE.budget_terminal(
+                {**state, "StartLimitIntervalUSec": "300s"}, 3, 123, expected_exit))
             for changes in ({"Job": "42"}, {"MainPID": "124"}, {"NRestarts": "2"},
                             {"SubState": "auto-restart"}, {"ExecMainPID": "124"},
                             {"ExecMainCode": "2"}, {"ExecMainStatus": "9"},
                             {"CollectMode": "inactive-or-failed"}, {"Restart": "always"},
                             {"StartLimitBurst": "4"}, {"StartLimitIntervalUSec": "10s"},
+                            {"StartLimitIntervalUSec": "infinity"},
                             {"DropInPaths": "/foreign/override.conf"}):
                 with self.subTest(expected_exit=expected_exit, changes=changes):
                     self.assertFalse(PROCESS_ACCEPTANCE.budget_terminal(
@@ -411,7 +417,7 @@ class ManagerAdmissionState(unittest.TestCase):
                               NRestarts="3", ExecMainPID="123", ExecMainCode="1",
                               ExecMainStatus="24", Result="exit-code", CollectMode="inactive",
                               Restart="on-failure", StartLimitBurst="3",
-                              StartLimitIntervalUSec="infinity", DropInPaths="")
+                              StartLimitIntervalUSec="5min", DropInPaths="")
         receipt = {"version": 1, "kind": "manager_job_removed", "unit": "owned.service",
                    "job": "/org/freedesktop/systemd1/job/9", "id": 9, "result": "failed"}
         PROCESS_ACCEPTANCE.assess_excess_start_refusal(

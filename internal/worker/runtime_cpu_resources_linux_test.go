@@ -201,6 +201,129 @@ func runtimeCPUSQLIntentWithQuota(t *testing.T, n *NodeResources, sid string, qu
 	return r
 }
 
+func TestRuntimeCPUCrashRebindPreservesDiskAndResidentCustody(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "resources")
+	n := runtimeCPUSQLAuthority(t, dir)
+	runtimeCPUEnrollSQL(t, n)
+	_, err := n.db.Exec("CREATE TABLE " + diskResidentDefinition)
+	fcMust(t, err)
+	const (
+		diskBytes  = int64(1 << 30)
+		diskInodes = int64(2048)
+		allocated  = diskBytes / 2
+	)
+	for _, sid := range []string{"retained", "reused"} {
+		runtimeCPUSQLReservation(t, n, sid)
+		runtimeCPUSQLIntent(t, n, sid)
+		_, err = n.db.Exec("UPDATE resident SET phase='resident',pid=321,start_ticks=42,uid=1000 WHERE sid=?", sid)
+		fcMust(t, err)
+		_, err = n.db.Exec(`INSERT INTO disk_resident(sid,owner,disk_bytes,disk_inodes,allocated_bytes,allocated_inodes,phase)
+			VALUES(?,'/owned/home',?,?,?,?, 'resident')`, sid, diskBytes, diskInodes, allocated, 16)
+		fcMust(t, err)
+	}
+	boot := n.runtimeCPU.receipt
+	boot.BootID = "12345678-1234-4234-8234-123456789abd"
+	boot.Root.Device, boot.Root.Inode = 40, 50
+	n.runtimeCPU.receipt = boot
+	n.cfg.AllowCrashRebootRebind = true
+	fcMust(t, n.withPolicyTx(n.prepareRuntimeCPUPolicy))
+
+	// Another crash after the policy transaction must not erase the proof
+	// that only these prior runs were retired by reboot.
+	fcMust(t, n.db.Close())
+	n = runtimeCPUSQLAuthority(t, dir)
+	n.runtimeCPU.receipt = boot
+	n.cfg.AllowCrashRebootRebind = true
+	fcMust(t, n.withPolicyTx(n.prepareRuntimeCPUPolicy))
+	fcMust(t, n.verifyRuntimeCPUPolicy())
+	var phase string
+	var runCount, pid, charge, bytes, inodes, allocatedBytes int64
+	fcMust(t, n.db.QueryRow("SELECT COUNT(*) FROM runtime_cpu_run").Scan(&runCount))
+	fcMust(t, n.db.QueryRow(`SELECT r.phase,r.pid,r.charged,d.disk_bytes,d.disk_inodes,d.allocated_bytes
+		FROM resident r JOIN disk_resident d USING(sid) WHERE r.sid='retained'`).
+		Scan(&phase, &pid, &charge, &bytes, &inodes, &allocatedBytes))
+	if runCount != 0 || phase != "resident" || pid != 321 || charge != 1<<30 || bytes != diskBytes || inodes != diskInodes || allocatedBytes != allocated {
+		t.Fatalf("rebind changed durable custody: runs=%d phase=%q pid=%d ram=%d bytes=%d inodes=%d allocated=%d", runCount, phase, pid, charge, bytes, inodes, allocatedBytes)
+	}
+
+	n.cfg.Disk = testDiskConfig(dir)
+	n.committed, n.committedDiskBytes, n.committedDiskInodes = 2*charge, 2*diskBytes, 2*diskInodes
+	n.unconsumedDiskBytes, n.unconsumedDiskInodes = 2*(diskBytes-allocated), 2*(diskInodes-16)
+	fcMust(t, n.ConfirmAbsent("retained", "/owned/home"))
+	var remaining int
+	fcMust(t, n.db.QueryRow(`SELECT (SELECT count(*) FROM resident WHERE sid='retained')
+		+(SELECT count(*) FROM disk_resident WHERE sid='retained')+(SELECT count(*) FROM metadata WHERE key=?)`, runtimeCPURebootKey+"retained").Scan(&remaining))
+	if remaining != 0 || n.committed != charge || n.committedDiskBytes != diskBytes || n.committedDiskInodes != diskInodes {
+		t.Fatalf("native absence did not settle precisely one previous run: rows=%d ram=%d disk=%d/%d", remaining, n.committed, n.committedDiskBytes, n.committedDiskInodes)
+	}
+
+	// Starting a new current-boot group consumes its old reboot exemption.
+	runtimeCPUSQLIntent(t, n, "reused")
+	_, err = n.db.Exec("DELETE FROM runtime_cpu_run WHERE sid='reused'")
+	fcMust(t, err)
+	if err := n.ConfirmAbsent("reused", "/owned/home"); err == nil {
+		t.Fatal("same-boot missing run receipt inherited the previous boot's exemption")
+	}
+	fcMust(t, n.db.QueryRow("SELECT count(*) FROM resident WHERE sid='reused'").Scan(&remaining))
+	if remaining != 1 {
+		t.Fatal("same-boot unknown custody lost its resident")
+	}
+}
+
+func TestRuntimeCPUCrashRebindRejectsUnsafePolicyChanges(t *testing.T) {
+	for _, change := range []string{"not opted in", "same boot", "root path", "quota", "period", "weight",
+		"parent limit", "invalid old boot ID", "invalid old inode", "old child receipt"} {
+		t.Run(change, func(t *testing.T) {
+			n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "resources"))
+			runtimeCPUEnrollSQL(t, n)
+			runtimeCPUSQLReservation(t, n, "retained")
+			runtimeCPUSQLIntent(t, n, "retained")
+			old := n.runtimeCPU.receipt
+			n.cfg.AllowCrashRebootRebind = true
+			n.runtimeCPU.receipt.BootID = "12345678-1234-4234-8234-123456789abd"
+			n.runtimeCPU.receipt.Root.Inode++
+			switch change {
+			case "not opted in":
+				n.cfg.AllowCrashRebootRebind = false
+			case "same boot":
+				n.runtimeCPU.receipt.BootID = old.BootID
+			case "root path":
+				n.cfg.RuntimeCPU.Root = "/different/path"
+				n.runtimeCPU.receipt.RootPath = n.cfg.RuntimeCPU.Root
+			case "quota":
+				n.cfg.RuntimeCPU.QuotaUS++
+			case "period":
+				n.cfg.RuntimeCPU.PeriodUS++
+			case "weight":
+				n.cfg.RuntimeCPU.Weight++
+			case "parent limit":
+				n.runtimeCPU.receipt.ParentLimit.QuotaUS++
+			case "invalid old boot ID":
+				old.BootID = "not-a-boot-id"
+			case "invalid old inode":
+				old.Root.Inode = 0
+			case "old child receipt":
+				old.Created = true
+			}
+			encoded, err := runtimeCPUEncodeReceipt(old)
+			fcMust(t, err)
+			_, err = n.db.Exec("UPDATE policy SET cpu_root_receipt=?", encoded)
+			fcMust(t, err)
+			if err := n.withPolicyTx(n.prepareRuntimeCPUPolicy); !errors.Is(err, errRuntimeCPUPolicyMismatch) {
+				t.Fatalf("rebind error = %v, want policy mismatch", err)
+			}
+			var root string
+			var runs, residents, retirements int64
+			fcMust(t, n.db.QueryRow(`SELECT cpu_root_receipt,(SELECT count(*) FROM runtime_cpu_run),
+				(SELECT count(*) FROM resident),(SELECT count(*) FROM metadata WHERE key=?) FROM policy`,
+				runtimeCPURebootKey+"retained").Scan(&root, &runs, &residents, &retirements))
+			if root != encoded || runs != 1 || residents != 1 || retirements != 0 {
+				t.Fatalf("rejected rebind changed custody: runs=%d residents=%d retirements=%d", runs, residents, retirements)
+			}
+		})
+	}
+}
+
 func TestRuntimeCPUDurableIntentPrecedesBoundedCreateGate(t *testing.T) {
 	for cpus, want := range map[int]int{1: 4, 16: 4, 24: 6, 31: 7, 32: 8, 128: 8} {
 		if got := runtimeCPUCreateParallelism(cpus); got != want {

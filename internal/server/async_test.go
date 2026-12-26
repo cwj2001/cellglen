@@ -128,6 +128,17 @@ func TestAsyncCreateHTTPProgressAndConnect(t *testing.T) {
 					t.Fatalf("want %s: %v", want, got)
 				}
 			}
+			checkStartupInventory := func(want string) {
+				t.Helper()
+				items := suspensionList(t, f, "?state=queued,starting")
+				if len(items) != 1 || items[0]["sandboxID"] != id || items[0]["state"] != want || len(items[0]) != 2 {
+					t.Fatalf("wrong preflight inventory for %s: %v", want, items)
+				}
+				if normal := suspensionList(t, f, ""); len(normal) != 0 {
+					t.Fatalf("provisional guest leaked to normal list: %v", normal)
+				}
+			}
+			checkStartupInventory("queued")
 			check("/v2/sandboxes/", "queued")
 			release()
 			select {
@@ -139,6 +150,7 @@ func TestAsyncCreateHTTPProgressAndConnect(t *testing.T) {
 				t.Fatal("no native start")
 			}
 			check("/sandboxes/", "starting")
+			checkStartupInventory("starting")
 			connected := make(chan *httptest.ResponseRecorder, 1)
 			go func() { connected <- submitAsync(f, "/v2/sandboxes/"+id+"/connect", "", "", `{"timeout":400}`) }()
 			select {

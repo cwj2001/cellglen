@@ -217,6 +217,8 @@ func (n *NodeResources) assignRuntimeCPUPool(tx *sql.Tx) error {
 
 var errRuntimeCPUPolicyMismatch = errors.New("runtimeCPU policy, boot, root identity or parent limit differs; original custody retained")
 
+const runtimeCPURebootKey = "runtime_cpu_reboot:"
+
 // Only exclusive reopen may repair a mismatch. Live custody and launch checks
 // must compare the policy without adopting or overwriting a changed ledger.
 func (n *NodeResources) verifyRuntimeCPUPolicy() error {
@@ -257,6 +259,7 @@ func (n *NodeResources) checkRuntimeCPUPolicy(db policyDB, allowDrainedChange bo
 		return errRuntimeCPUPolicyMismatch
 	}
 	sameParentLimit := true
+	var previousBootID string
 	if root != expected {
 		var original RuntimeCPUReceipt
 		if err := json.Unmarshal([]byte(root), &original); err != nil {
@@ -264,13 +267,14 @@ func (n *NodeResources) checkRuntimeCPUPolicy(db policyDB, allowDrainedChange bo
 		}
 		canonical, err := runtimeCPUEncodeReceipt(original)
 		if err != nil || canonical != root || !runtimeCPUCanonicalBootID(original.BootID) ||
-			original.Root.Inode == 0 || !runtimeCPUValidLimit(original.ParentLimit) {
+			original.RootPath != p.Root || original.Root.Inode == 0 || original.Created || !runtimeCPUValidLimit(original.ParentLimit) {
 			return errRuntimeCPUPolicyMismatch
 		}
 		// Only a reboot may change the root device and inode. Parent capacity
 		// may change on the same boot, but the path and all other fields must match.
 		current := n.runtimeCPU.receipt
 		if original.BootID != current.BootID {
+			previousBootID = original.BootID
 			original.BootID, original.Root = current.BootID, current.Root
 		}
 		sameParentLimit = original.ParentLimit == current.ParentLimit
@@ -283,6 +287,35 @@ func (n *NodeResources) checkRuntimeCPUPolicy(db policyDB, allowDrainedChange bo
 		return err
 	}
 	if err := n.validateRuntimeCPUCeiling(); err != nil {
+		return err
+	}
+	if n.cfg.AllowCrashRebootRebind && previousBootID != "" && sameLimits && sameParentLimit {
+		// Exclusive startup holds the original authority and an IMMEDIATE
+		// policy transaction. Linux destroyed every old-boot group, but its
+		// artifacts still require the full resident and disk charge until
+		// the agent authenticates their removal.
+		result, err := db.Exec(`UPDATE policy SET cpu_root_receipt=?
+			WHERE id=1 AND version=2 AND cpu_root_receipt=? AND cpu_authority_receipt=?`,
+			expected, root, authority)
+		if err != nil {
+			return err
+		}
+		if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+			return errRuntimeCPUPolicyMismatch
+		}
+		// Record the specific native custody that the reboot retired. If
+		// the agent crashes again before ConfirmAbsent, it must still be
+		// able to distinguish these SIDs from missing/corrupt run receipts.
+		if _, err = db.Exec(`INSERT INTO metadata(key,value)
+			SELECT ?||c.sid,c.owner FROM runtime_cpu_run c JOIN resident r ON r.sid=c.sid AND r.owner=c.owner
+			WHERE json_extract(c.receipt,'$.BootID')=? AND json_extract(c.receipt,'$.RootPath')=?
+			AND json_extract(c.receipt,'$.Root')=json_extract(?,'$.Root')
+			AND json_extract(c.receipt,'$.Spec.Home')=c.owner AND json_extract(c.receipt,'$.Spec.OperationID')=c.operation
+			AND json_extract(c.receipt,'$.Spec.PoolID')=(SELECT value FROM metadata WHERE key='pool_uuid')`,
+			runtimeCPURebootKey, previousBootID, p.Root, root); err != nil {
+			return err
+		}
+		_, err = db.Exec("DELETE FROM runtime_cpu_run")
 		return err
 	}
 	// A zero pool is interrupted first enrollment, not a drained assignment.
@@ -597,6 +630,9 @@ func (n *NodeResources) persistRuntimeCPUIntent(ctx context.Context, sid, owner,
 		if _, err := tx.Exec("DELETE FROM runtime_cpu_run WHERE sid=? AND state='retired'", sid); err != nil {
 			return err
 		}
+		if _, err := tx.Exec("DELETE FROM metadata WHERE key=?", runtimeCPURebootKey+sid); err != nil {
+			return err
+		}
 		if _, err := tx.Exec("INSERT INTO runtime_cpu_run(sid,owner,operation,receipt,state) VALUES(?,?,?,?,'intent')", sid, owner, operation, encoded); err != nil {
 			return err
 		}
@@ -720,12 +756,23 @@ func (n *NodeResources) retireRuntimeCPURun(sid string) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		var phase string
 		var previous RunIdentity
-		err = n.readHandle().QueryRow("SELECT phase,pid,start_ticks,uid FROM resident WHERE sid=?", sid).Scan(&phase, &previous.PID, &previous.StartTicks, &previous.UID)
+		var rebootRetired bool
+		err = n.readHandle().QueryRow(`SELECT phase,pid,start_ticks,uid,
+			EXISTS(SELECT 1 FROM metadata WHERE key=? AND value=resident.owner)
+			FROM resident WHERE sid=?`, runtimeCPURebootKey+sid, sid).
+			Scan(&phase, &previous.PID, &previous.StartTicks, &previous.UID, &rebootRetired)
 		if errors.Is(err, sql.ErrNoRows) || err == nil && phase == "reserved" && previous == (RunIdentity{}) {
 			return nil
 		}
 		if err == nil {
-			err = errors.New("native runtimeCPU intent has no original durable operation")
+			if rebootRetired && n.cfg.AllowCrashRebootRebind {
+				err = n.verifyRuntimeCPUPolicy()
+				if err == nil {
+					return nil
+				}
+			} else {
+				err = errors.New("native runtimeCPU intent has no original durable operation")
+			}
 		}
 	}
 	if err != nil {
