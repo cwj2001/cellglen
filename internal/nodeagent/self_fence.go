@@ -204,16 +204,31 @@ func (a *Agent) cancelFencedStartupsLocked() map[string]<-chan struct{} {
 }
 
 func (a *Agent) killFencedSandbox(ctx context.Context, id string) {
-	// Catalog reachability must not consume the termination budget. A
-	// pending detach can be settled by the normal cancellation reaper.
-	abortCtx, cancelAbort := context.WithTimeout(ctx, volumeRenewalAttemptTimeout)
-	volumeErr := a.releaseSandboxVolumes(abortCtx, id, false, true)
-	cancelAbort()
+	// Prevent publication on every retry, but keep the working images until
+	// native removal succeeds. The sandbox lock must not cover native I/O.
+	unlock := a.sandboxLocks.Lock(id)
+	if set := a.shard(id).volumes[id]; set != nil {
+		for n := range set.bindings {
+			set.bindings[n].abort = true
+		}
+	}
+	unlock()
+	a.retireSandboxBrokerSession(id)
+
 	i, _, err := a.journal.instanceContext(ctx, id)
 	if err != nil {
 		i = core.Instance{ID: id}
 	}
-	if nativeErr := a.engine.Remove(ctx, i); volumeErr != nil || nativeErr != nil {
+	nativeErr := a.engine.Remove(ctx, i)
+	var volumeErr error
+	if nativeErr == nil {
+		// Bound catalog cleanup independently so it cannot delay native death.
+		// The cancellation reaper can settle a pending detach.
+		abortCtx, cancelAbort := context.WithTimeout(ctx, volumeRenewalAttemptTimeout)
+		volumeErr = a.releaseSandboxVolumes(abortCtx, id, false, true)
+		cancelAbort()
+	}
+	if nativeErr != nil || volumeErr != nil {
 		slog.ErrorContext(ctx, "fenced sandbox teardown incomplete", "nodeID", a.cfg.ID, "sandboxID", id,
 			"volumeReleaseFailed", volumeErr != nil, "nativeRemoveFailed", nativeErr != nil)
 	}

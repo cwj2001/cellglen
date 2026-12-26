@@ -140,14 +140,10 @@ func (a *Agent) renewBinding(ctx context.Context, id string, set *sandboxVolumes
 	slog.WarnContext(ctx, "volume lease renewal failed", "nodeID", a.cfg.ID, "sandboxID", id, "volumeID", b.VolumeID,
 		"errorCode", code, "consecutiveFailures", state.failures, "fenceRisk", true, "leaseExpiresAt", b.LeaseExpiresAt)
 	if state.fenced {
-		// No other binding on this sandbox may publish a pre-fence copy
-		// while the termination worker waits for the sandbox lock.
+		// Invalidate every pre-fence copy immediately, but leave the images
+		// in place until the termination worker confirms native removal.
 		for i := range set.bindings {
 			set.bindings[i].abort = true
-		}
-		if b.staged != nil {
-			_ = set.manager.AbortStage(context.WithoutCancel(ctx), b.staged)
-			b.staged = nil
 		}
 		return err, volumeFenceTrigger{volumeID: b.VolumeID, code: code}
 	}
