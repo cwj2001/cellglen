@@ -80,8 +80,11 @@ func New(cfg Config) (*Gateway, error) {
 	}
 	base := HandlerOptions{
 		SandboxDomain: cfg.SandboxDomain, PublicAppPorts: cfg.PublicAppPorts,
-		AllowedWebSocketOrigins: cfg.AllowedWebSocketOrigins,
-		MaxConcurrentTCPTunnels: cfg.MaxConcurrentTCPTunnels,
+		AllowedWebSocketOrigins:  cfg.AllowedWebSocketOrigins,
+		AllowScopedPortCookie:    cfg.AllowScopedPortCookie,
+		ScopedPortCookieSameSite: cfg.ScopedPortCookieSameSite,
+		ScopedPortCookieInsecure: cfg.ScopedPortCookieInsecure,
+		MaxConcurrentTCPTunnels:  cfg.MaxConcurrentTCPTunnels,
 	}
 	data := NewHandlerWithOptions(g.resolve, base)
 	data.tunnelCtx, g.revokeTunnels = context.WithCancel(context.Background())

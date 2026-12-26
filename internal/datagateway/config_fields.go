@@ -52,7 +52,17 @@ func (cfg *Config) metricsDigest() (*[sha256.Size]byte, error) {
 	return nil, errors.New("metricsApiKeySha256 must be a SHA256 hex digest")
 }
 
+func (cfg *Config) normalizeScopedPortCookie() error {
+	site, err := guestproxy.NormalizeScopedPortCookieSameSite(cfg.ScopedPortCookieSameSite,
+		cfg.PublicTLS.CertFile != "" && cfg.PublicTLS.KeyFile != "" && !cfg.ScopedPortCookieInsecure)
+	cfg.ScopedPortCookieSameSite = site
+	return err
+}
+
 func normalizeGatewayConfig(cfg *Config) (nodeDirectory, error) {
+	if err := cfg.normalizeScopedPortCookie(); err != nil {
+		return nil, err
+	}
 	var err error
 	if cfg.ManagementBodyTimeoutSeconds, err = managementjson.NormalizeAllowanceSeconds(cfg.ManagementBodyTimeoutSeconds); err != nil {
 		return nil, err

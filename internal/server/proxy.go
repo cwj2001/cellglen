@@ -13,6 +13,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 )
 
 var errFencedDataTarget = errors.Join(nodeagent.ErrNotFound, &guestproxy.Error{
@@ -47,13 +48,20 @@ func (s *sandboxGateway) isDataRequest(r *http.Request) bool {
 	return guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, s.liveConfig().SandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r)
 }
 
+func (cfg *Config) dataHandlerOptions(otlp *observability.OTLPExporter) datagateway.HandlerOptions {
+	return datagateway.HandlerOptions{
+		SandboxDomain: cfg.SandboxDomain, PublicAppPorts: cfg.PublicAppPorts,
+		AllowedWebSocketOrigins:  cfg.AllowedWebSocketOrigins,
+		AllowScopedPortCookie:    cfg.AllowScopedPortCookie,
+		ScopedPortCookieSameSite: cfg.ScopedPortCookieSameSite,
+		ScopedPortCookieInsecure: cfg.ScopedPortCookieInsecure,
+		MaxConcurrentTCPTunnels:  cfg.MaxConcurrentTCPTunnels,
+		OTLP:                     otlp,
+	}
+}
+
 func (s *sandboxGateway) initDataHandler() *datagateway.Handler {
-	h := datagateway.NewHandlerWithOptions(s.resolveDataTarget, datagateway.HandlerOptions{
-		SandboxDomain: s.cfg.SandboxDomain, PublicAppPorts: s.cfg.PublicAppPorts,
-		AllowedWebSocketOrigins: s.cfg.AllowedWebSocketOrigins,
-		MaxConcurrentTCPTunnels: s.cfg.MaxConcurrentTCPTunnels,
-		OTLP:                    s.otlp,
-	})
+	h := datagateway.NewHandlerWithOptions(s.resolveDataTarget, s.cfg.dataHandlerOptions(s.otlp))
 	if s.dataHandler.CompareAndSwap(nil, &h) {
 		return &h
 	}

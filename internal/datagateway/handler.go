@@ -56,6 +56,7 @@ var strippedGatewayHeaders = [...]string{
 	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderGeneration),
 	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderClusterID),
 	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderPublicApp),
+	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderPortTokenAuth),
 	nodeagent.HeaderPublicHost,
 }
 
@@ -98,11 +99,14 @@ func (s *proxyState) Value(key any) any {
 func NewHandler(resolve Resolver) Handler { return NewHandlerWithOptions(resolve, HandlerOptions{}) }
 
 type HandlerOptions struct {
-	SandboxDomain           string
-	PublicAppPorts          []int
-	AllowedWebSocketOrigins []string `json:"allowedWebSocketOrigins,omitempty"`
-	MaxConcurrentTCPTunnels int
-	OTLP                    *observability.OTLPExporter
+	SandboxDomain            string
+	PublicAppPorts           []int
+	AllowedWebSocketOrigins  []string `json:"allowedWebSocketOrigins,omitempty"`
+	AllowScopedPortCookie    bool     `json:"allowScopedPortCookie,omitempty"`
+	ScopedPortCookieSameSite string   `json:"scopedPortCookieSameSite,omitempty"`
+	ScopedPortCookieInsecure bool     `json:"-"`
+	MaxConcurrentTCPTunnels  int
+	OTLP                     *observability.OTLPExporter
 }
 
 type Handler struct {
@@ -132,12 +136,16 @@ func NewHandlerWithOptions(resolve Resolver, opts HandlerOptions) Handler {
 func (h Handler) WithPolicy(opts HandlerOptions) Handler {
 	domain, domainErr := guestproxy.NormalizeSandboxDomain(opts.SandboxDomain)
 	ports, portsErr := guestproxy.NormalizePublicAppPorts(opts.PublicAppPorts)
+	site, cookieErr := guestproxy.NormalizeScopedPortCookieSameSite(opts.ScopedPortCookieSameSite, !opts.ScopedPortCookieInsecure)
 	h.policy = guestproxy.InspectOptions{
 		SandboxDomain: domain, PublicAppPorts: ports,
-		AllowedWebSocketOrigins: slices.Clone(opts.AllowedWebSocketOrigins),
+		AllowedWebSocketOrigins:  slices.Clone(opts.AllowedWebSocketOrigins),
+		AllowScopedPortCookie:    opts.AllowScopedPortCookie,
+		ScopedPortCookieSameSite: site,
+		ScopedPortCookieInsecure: opts.ScopedPortCookieInsecure,
 	}
 	h.otlp = opts.OTLP
-	h.invalid = domainErr != nil || portsErr != nil || ValidateWebSocketOrigins(opts.AllowedWebSocketOrigins) != nil
+	h.invalid = domainErr != nil || portsErr != nil || cookieErr != nil || ValidateWebSocketOrigins(opts.AllowedWebSocketOrigins) != nil
 	return h
 }
 
@@ -151,6 +159,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.invalid {
 		reject(w, http.StatusServiceUnavailable, "invalid gateway configuration")
+		return
+	}
+	if h.policy.IsPortCookieBootstrap(r) {
+		h.servePortCookieBootstrap(w, r)
 		return
 	}
 	var validated guestproxy.ValidatedRequest
@@ -182,14 +194,8 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusUpgradeRequired, "websocket upgrade requires HTTP/1.1")
 		return
 	}
-	node, err := h.resolve(selection.ID)
-	if err != nil {
-		var refusal *guestproxy.Error
-		if errors.As(err, &refusal) && refusal.Status == http.StatusNotFound {
-			reject(w, http.StatusNotFound, "sandbox not found")
-		} else {
-			reject(w, http.StatusUnauthorized, "invalid sandbox credentials")
-		}
+	node, ok := h.resolveSelected(w, selection.ID)
+	if !ok {
 		return
 	}
 	if tcp {
@@ -223,7 +229,9 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			defer stop()
 		}
 	}
-	if selection.SignedFile != nil {
+	if selection.CookieToken {
+		targetCtx = guestproxy.WithPortCookieAuth(targetCtx, false)
+	} else if selection.SignedFile != nil {
 		targetCtx = guestproxy.WithSignedFileAuth(targetCtx, *selection.SignedFile)
 	} else if selection.PublicApp {
 		targetCtx = guestproxy.WithPublicAppAccess(targetCtx)
@@ -272,6 +280,20 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	completed = true
 }
 
+func (h Handler) resolveSelected(w http.ResponseWriter, id string) (DataTarget, bool) {
+	node, err := h.resolve(id)
+	if err == nil {
+		return node, true
+	}
+	var refusal *guestproxy.Error
+	if errors.As(err, &refusal) && refusal.Status == http.StatusNotFound {
+		reject(w, http.StatusNotFound, "sandbox not found")
+	} else {
+		reject(w, http.StatusUnauthorized, "invalid sandbox credentials")
+	}
+	return nil, false
+}
+
 func rewriteProxyRequest(request *httputil.ProxyRequest) {
 	state := request.In.Context().Value(proxyStateKey{}).(*proxyState)
 	target, selection := state.target, state.binding.Request()
@@ -299,6 +321,8 @@ func rewriteProxyRequest(request *httputil.ProxyRequest) {
 	out.Host = target.Host
 	guestproxy.StripPrivateHeaders(out.Header, strippedGatewayHeaders[:])
 	guestproxy.StripPrivateHeaders(out.Trailer, strippedGatewayHeaders[:])
+	guestproxy.StripScopedPortCookies(out.Header)
+	guestproxy.StripScopedPortCookies(out.Trailer)
 	if selection.GuestPort != core.EnvdPort {
 		guestproxy.RewriteAppForwarding(out, request.In, "")
 		if target.Path != "" {

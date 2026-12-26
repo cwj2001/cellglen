@@ -106,8 +106,19 @@ func dataTarget(ctx context.Context, base url.URL, transport, upgradeTransport *
 		base: base, transport: transport, upgradeTransport: upgradeTransport,
 		node: node, inc: inc, cluster: cluster, generation: generation,
 		id: id, token: token, guestPort: guestPort, prefix: base.Path,
-		signedFile: selected.SignedFile, publicApp: selected.PublicApp,
+		signedFile: selected.SignedFile, publicApp: selected.PublicApp, portTokenAuth: portTokenAuthMode(selected),
 	}, nil
+}
+
+func portTokenAuthMode(selected guestproxy.Request) string {
+	switch {
+	case selected.BootstrapPortCookie:
+		return portTokenAuthBootstrap
+	case selected.CookieToken:
+		return portTokenAuthCookie
+	default:
+		return ""
+	}
 }
 
 // Unlike an HTTP proxy, the signed transport can send only a bodyless upgrade

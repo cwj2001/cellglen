@@ -17,23 +17,26 @@ import (
 )
 
 type Request struct {
-	ID              string
-	Token           string
-	GuestPort       int
-	Path            string
-	RawPath         string
-	SignedFile      *SignedFileAuth
-	WebSocket       bool
-	PublicApp       bool
-	webSocketOrigin string
-	tcp             *tcpBinding
-	tcpSNI          *TCPSNIAuth
+	ID                  string
+	Token               string
+	GuestPort           int
+	Path                string
+	RawPath             string
+	SignedFile          *SignedFileAuth
+	WebSocket           bool
+	PublicApp           bool
+	BootstrapPortCookie bool
+	CookieToken         bool
+	webSocketOrigin     string
+	tcp                 *tcpBinding
+	tcpSNI              *TCPSNIAuth
 }
 
 // TargetSelection recovers the authentication mode pinned by the gateway.
 // A supplied token never falls back to a signed file or public app grant.
 func TargetSelection(ctx context.Context, id, token string, guestPort int) Request {
 	selected := Request{ID: id, Token: token, GuestPort: guestPort}
+	selected.pinPortCookieAuth(ctx)
 	if s, ok := ctx.Value(streamIOKey{}).(*streamIO); ok {
 		selected.tcp = s.tcp
 	}
@@ -71,6 +74,9 @@ func (r *Request) checkAccess(i *core.Instance, publicAppPorts []int, direct, al
 	}
 	var authorized bool
 	switch {
+	case r.BootstrapPortCookie || r.CookieToken:
+		authorized = r.tcp == nil && validSandboxHTTPPort(r.GuestPort) &&
+			strings.HasPrefix(r.Token, "v2_") && VerifyScopedPortToken(i.AccessToken, r.Token, r.ID, r.GuestPort, time.Now()) == nil
 	case r.tcpSNI != nil:
 		auth := *r.tcpSNI
 		authorized = r.tcp != nil && r.Token == "" && auth.SandboxID == i.ID && int(auth.Port) == r.GuestPort &&
@@ -105,11 +111,14 @@ func (r *Request) checkAccess(i *core.Instance, publicAppPorts []int, direct, al
 }
 
 type InspectOptions struct {
-	SandboxDomain           string
-	PublicAppPorts          []int // Sorted, excluding envd.
-	AllowedWebSocketOrigins []string
-	AllowPublicAppHeader    bool // Only for the authenticated node relay protocol and its pinned client.
-	Now                     func() time.Time
+	SandboxDomain            string
+	PublicAppPorts           []int // Sorted, excluding envd.
+	AllowedWebSocketOrigins  []string
+	AllowPublicAppHeader     bool // Only for the authenticated node relay protocol and its pinned client.
+	Now                      func() time.Time
+	AllowScopedPortCookie    bool   `json:"allowScopedPortCookie,omitempty"`
+	ScopedPortCookieSameSite string `json:"scopedPortCookieSameSite,omitempty"`
+	ScopedPortCookieInsecure bool   `json:"-"`
 }
 
 func invalidCredentials() *Error {
@@ -194,6 +203,9 @@ func InspectValidated(r *http.Request, escapedPath string) (ValidatedRequest, *E
 
 func InspectWithOptions(r *http.Request, escapedPath string, opts InspectOptions) (Request, *Error) {
 	if IsTCPTunnelUpgrade(r) {
+		if r.Context().Value(portCookieAuthKey{}) != nil {
+			return Request{}, invalidCredentials()
+		}
 		// The pinned data client strips all private headers before installing
 		// its selectors. Restore only the version already checked at ingress.
 		if s, ok := r.Context().Value(streamIOKey{}).(*streamIO); ok && s.tcp != nil {
@@ -225,10 +237,12 @@ func InspectValidatedWithOptions(r *http.Request, escapedPath string, opts Inspe
 func inspectValidated(r *http.Request, escapedPath string, opts InspectOptions, relay bool) (ValidatedRequest, *Error) {
 	ids, hasID := r.Header["E2b-Sandbox-Id"]
 	ports, hasPort := r.Header["E2b-Sandbox-Port"]
-	tokens, hasToken := r.Header["X-Access-Token"]
-	req := Request{ID: singleHeader(ids), Token: singleHeader(tokens), GuestPort: parseStrictPort(singleHeader(ports))}
+	token, hasToken := strictHeader(r.Header, "X-Access-Token")
+	req := Request{ID: singleHeader(ids), Token: token, GuestPort: parseStrictPort(singleHeader(ports))}
+	var appHost bool
 	if opts.SandboxDomain != "" {
 		if port, id, ok := ParseSandboxHost(r.Host, opts.SandboxDomain); ok {
+			appHost = validSandboxHTTPPort(port)
 			if !hasID {
 				req.ID = id
 			} else if req.ID != id {
@@ -241,7 +255,32 @@ func inspectValidated(r *http.Request, escapedPath string, opts InspectOptions, 
 			}
 		}
 	}
+	if relay {
+		req.pinPortCookieAuth(r.Context())
+	} else if opts.AllowScopedPortCookie && appHost {
+		req.BootstrapPortCookie = escapedPath == PortCookieBootstrapPath
+		if req.BootstrapPortCookie {
+			if r.Method != http.MethodGet && r.Method != http.MethodPost {
+				return ValidatedRequest{}, &Error{http.StatusMethodNotAllowed, "method not allowed for sandbox authentication"}
+			}
+			if !hasToken {
+				var problem *Error
+				req.Token, problem = bootstrapFormToken(r)
+				if problem != nil {
+					return ValidatedRequest{}, problem
+				}
+			}
+		} else if !hasToken {
+			if c, _ := r.Cookie(opts.portCookieName()); c != nil && c.Value != "" {
+				req.Token, req.CookieToken = c.Value, true
+			}
+		}
+	}
 	req, err := inspect(r, req, escapedPath, opts, hasToken, relay)
+	if err == nil && (req.BootstrapPortCookie || req.CookieToken) &&
+		opts.ScopedPortCookieSameSite == "none" && (opts.ScopedPortCookieInsecure || r.TLS == nil) {
+		return ValidatedRequest{}, &Error{http.StatusForbidden, "sandbox authentication cookie requires secure TLS"}
+	}
 	return ValidatedRequest{req: req, verified: err == nil}, err
 }
 
@@ -257,12 +296,21 @@ func InspectWithTargetOptions(r *http.Request, id, token string, guestPort int, 
 		s.tcp.target = r.URL
 		return TargetSelection(r.Context(), id, token, guestPort), nil
 	}
-	_, hasToken := r.Header["X-Access-Token"]
-	return inspect(r, Request{ID: id, Token: token, GuestPort: guestPort}, escapedPath, opts, hasToken, false)
+	_, hasToken := strictHeader(r.Header, "X-Access-Token")
+	req := Request{ID: id, Token: token, GuestPort: guestPort}
+	req.pinPortCookieAuth(r.Context())
+	return inspect(r, req, escapedPath, opts, hasToken, false)
 }
 
 func inspect(r *http.Request, req Request, escapedPath string, opts InspectOptions, hasToken, relay bool) (Request, *Error) {
 	req.WebSocket = HasUpgradeIntent(r)
+	if (req.BootstrapPortCookie || req.CookieToken) && !strings.HasPrefix(req.Token, "v2_") {
+		return Request{}, invalidCredentials()
+	}
+	if req.BootstrapPortCookie && (escapedPath != PortCookieBootstrapPath || req.WebSocket ||
+		r.Method != http.MethodGet && r.Method != http.MethodPost) {
+		return Request{}, &Error{http.StatusForbidden, "invalid sandbox authentication request"}
+	}
 	if r.Method == http.MethodConnect || req.WebSocket && (req.GuestPort == core.EnvdPort || !inspectWebSocketUpgrade(r, &req, opts, relay)) {
 		return Request{}, &Error{http.StatusForbidden, "sandbox tunnels and upgrades are not exposed"}
 	}
@@ -276,9 +324,6 @@ func inspect(r *http.Request, req Request, escapedPath string, opts InspectOptio
 		// Presence pins token authentication, even for empty or repeated
 		// headers. Never downgrade bad credentials to a weaker mechanism.
 		if hasToken {
-			return Request{}, invalidCredentials()
-		}
-		if _, present := strictHeader(r.Header, "X-Access-Token"); present {
 			return Request{}, invalidCredentials()
 		}
 		if req.GuestPort != core.EnvdPort {

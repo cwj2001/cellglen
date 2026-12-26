@@ -274,7 +274,7 @@ func (s *Server) prepareControllerPolicy(p controlstreams.PolicyBundle, local *C
 	if data == nil {
 		data = s.initDataHandler()
 	}
-	next := data.WithPolicy(datagateway.HandlerOptions{SandboxDomain: cfg.SandboxDomain, PublicAppPorts: cfg.PublicAppPorts, AllowedWebSocketOrigins: cfg.AllowedWebSocketOrigins, MaxConcurrentTCPTunnels: cfg.MaxConcurrentTCPTunnels, OTLP: state.otlp})
+	next := data.WithPolicy(cfg.dataHandlerOptions(state.otlp))
 	state.data = &next
 	if s.routeHandler != nil {
 		state.handler = s.WithHealthProbes(state.otlp.HTTPHandler(s.routeHandler, true))

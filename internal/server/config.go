@@ -45,6 +45,9 @@ type Config struct {
 	TCPTLS                       *datagateway.PublicTLS              `json:"tcpTls,omitempty"`
 	PublicAppPorts               []int                               `json:"publicAppPorts,omitempty"`
 	AllowedWebSocketOrigins      []string                            `json:"allowedWebSocketOrigins,omitempty"`
+	AllowScopedPortCookie        bool                                `json:"allowScopedPortCookie,omitempty"`
+	ScopedPortCookieSameSite     string                              `json:"scopedPortCookieSameSite,omitempty"`
+	ScopedPortCookieInsecure     bool                                `json:"-"`
 	Worker                       worker.Config                       `json:"worker"`
 	NodeResources                worker.NodeResourceConfig           `json:"nodeResources"`
 	APIKeySHA256                 string                              `json:"apiKeySha256"`

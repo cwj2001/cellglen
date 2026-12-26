@@ -352,6 +352,8 @@ spec:
 {{- with $domain }}{{- $_ := set $out "sandboxDomain" . -}}{{- end -}}
 {{- with (default .root.Values.cluster.publicAppPorts $cfg.publicAppPorts) }}{{- $_ := set $out "publicAppPorts" . -}}{{- end -}}
 {{- with $cfg.allowedWebSocketOrigins }}{{- $_ := set $out "allowedWebSocketOrigins" . -}}{{- end -}}
+{{- with $cfg.allowScopedPortCookie }}{{- $_ := set $out "allowScopedPortCookie" . -}}{{- end -}}
+{{- with $cfg.scopedPortCookieSameSite }}{{- $_ := set $out "scopedPortCookieSameSite" . -}}{{- end -}}
 {{- with $cfg.maxConcurrentTCPTunnels }}{{- $_ := set $out "maxConcurrentTCPTunnels" . -}}{{- end -}}
 {{- if $cfg.nodeRegistry.enabled }}{{- $_ := set $out "nodeRegistry" $cfg.nodeRegistry -}}{{- end -}}
 {{- if $cfg.tcpListenAddr -}}

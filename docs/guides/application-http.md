@@ -42,6 +42,15 @@ Send one value for each header:
 - The relay preserves public `Host` and application `Authorization`, strips routing, token, API key and internal headers, and **replaces** `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto` with the immediate peer IP, public authority and ingress scheme. It does not trust an incoming proxy chain. Port `49983` keeps its private host and [restricted `envd` routes](../reference/api.md#envd-target-port-49983).
 - WebSocket upgrades require a valid RFC 6455 handshake. The Origin port may differ from the public listener only for the same `<port>-<sandboxID>.<sandboxDomain>` hostname and scheme. Other subdomains do not get this exception. Use `allowedWebSocketOrigins` to explicitly allow another origin.
 
+## Browser previews
+
+Enable `allowScopedPortCookie` on the controller or standalone gateway serving your HTTPS sandbox domain. This reserves `/_cellglen/auth` on application subdomains only. Mint a [scoped port token](../reference/api.md#declared-application-http-httpports) and send it to that subdomain:
+
+- Prefer `POST /_cellglen/auth` with the token in `X-Access-Token` or a `token` form field. Success returns `204`. Never send the master sandbox token.
+- For a browser link, `GET /_cellglen/auth?token=<encoded-token>&next=/preview` returns `303` to a local path (default `/`). Redact query strings in ingress and access logs; URLs can also persist in browser history. Bootstrap replies use `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+- The node verifies the live lease, sandbox and port without contacting the guest. The host-only `__Host-cellglen_port_token` cookie uses `HttpOnly; Secure; Path=/; SameSite=Lax`. For cross-site iframes use `scopedPortCookieSameSite: none` with TLS. Browser third-party cookie restrictions may still apply.
+- Subsequent requests use the cookie only when `X-Access-Token` is absent. Its authority ends with the scoped token or sandbox lease. The gateway removes the platform cookie before forwarding and leaves application cookies intact.
+
 ## Example request
 
 Keep `X-Access-Token` out of shell arguments and logs by placing headers in a private `0600` curl config file (replace the origin, CA path, and sandbox values; `/health` is the guest app's own route):

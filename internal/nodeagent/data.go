@@ -216,7 +216,7 @@ func (a *Agent) waitStartupLocked(ctx context.Context, start *sandboxStartup) *g
 func (a *Agent) guestTarget(ctx context.Context, selected guestproxy.Request, owner core.ExecutionOwner, envdHealth bool) (*localDataTransport, *guestproxy.Error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if start := a.starts.byID[selected.ID]; start != nil && !envdHealth && !a.closed && !a.selfFenced.Load() {
+	if start := a.starts.byID[selected.ID]; start != nil && !selected.BootstrapPortCookie && !envdHealth && !a.closed && !a.selfFenced.Load() {
 		_, phase, problem := a.trafficInstanceLocked(selected, owner)
 		if problem != nil {
 			return nil, problem
@@ -234,17 +234,20 @@ func (a *Agent) guestTarget(ctx context.Context, selected guestproxy.Request, ow
 	if e != nil {
 		return nil, e
 	}
-	host, e := a.guestTargetHostLocked(i, selected.GuestPort)
+	t := &localDataTransport{
+		agent: a, id: selected.ID, token: selected.Token, guestPort: selected.GuestPort, signedFile: selected.SignedFile,
+		owner: i.Owner, target: url.URL{Scheme: "http"}, portTokenAuth: portTokenAuthMode(selected),
+	}
+	if selected.BootstrapPortCookie {
+		return t, nil
+	}
+	t.target.Host, e = a.guestTargetHostLocked(i, selected.GuestPort)
 	if e != nil {
 		return nil, e
 	}
 	// Both relay and DataTarget reach this point only after authorization.
 	if a.balloon != nil {
 		a.balloon.MarkSandboxActive(i.ID, a.wallTime())
-	}
-	t := &localDataTransport{
-		agent: a, id: selected.ID, token: selected.Token, guestPort: selected.GuestPort, signedFile: selected.SignedFile,
-		owner: i.Owner, target: url.URL{Scheme: "http", Host: host},
 	}
 	if selected.GuestPort == core.EnvdPort && i.Metadata["cellglen.io/rollout-seed"] != "" {
 		t.rollout = map[string]string{
@@ -267,7 +270,9 @@ func (a *Agent) DataTarget(ctx context.Context, id, token string, guestPort int)
 	if e != nil {
 		return url.URL{}, nil, e
 	}
-	a.recordActivity(id, 0)
+	if !selected.BootstrapPortCookie {
+		a.recordActivity(id, 0)
+	}
 	if auth, signed := guestproxy.TCPSNIAuthFromContext(ctx); signed {
 		return t.target, &localSNITunnel{local: t, auth: auth}, nil
 	}
@@ -311,14 +316,15 @@ func (s *localSNITunnel) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type localDataTransport struct {
-	agent      *Agent
-	id, token  string
-	guestPort  int
-	signedFile *guestproxy.SignedFileAuth
-	owner      core.ExecutionOwner
-	target     url.URL
-	rollout    map[string]string
-	relay      bool
+	agent         *Agent
+	id, token     string
+	guestPort     int
+	signedFile    *guestproxy.SignedFileAuth
+	portTokenAuth string
+	owner         core.ExecutionOwner
+	target        url.URL
+	rollout       map[string]string
+	relay         bool
 }
 
 func (t *localDataTransport) validateTargetLocked(selected guestproxy.Request, envdHealth bool) (core.Instance, error) {
@@ -331,6 +337,9 @@ func (t *localDataTransport) validateTargetLocked(selected guestproxy.Request, e
 	}
 	if selected.ID != t.id || selected.GuestPort != t.guestPort || t.target.Scheme != "http" {
 		return core.Instance{}, errors.New("execution target changed")
+	}
+	if selected.BootstrapPortCookie {
+		return i, nil
 	}
 	host, e := t.agent.guestTargetHostLocked(i, selected.GuestPort)
 	if e != nil {
@@ -402,6 +411,7 @@ var strippedLocalDataHeaders = [...]string{
 	textproto.CanonicalMIMEHeaderKey(HeaderGeneration),
 	textproto.CanonicalMIMEHeaderKey(HeaderClusterID),
 	textproto.CanonicalMIMEHeaderKey(HeaderPublicApp),
+	textproto.CanonicalMIMEHeaderKey(HeaderPortTokenAuth),
 	HeaderPublicHost,
 	textproto.CanonicalMIMEHeaderKey("X-API-KEY"),
 	textproto.CanonicalMIMEHeaderKey("E2b-Sandbox-Id"),
@@ -422,6 +432,18 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 		if t.signedFile != nil && (selected.SignedFile == nil || *selected.SignedFile != *t.signedFile) {
 			return nil, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
 		}
+	}
+	if portTokenAuthMode(selected) != t.portTokenAuth {
+		return nil, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
+	}
+	if selected.BootstrapPortCookie {
+		t.agent.mu.Lock()
+		_, err := t.validateTargetLocked(selected, false)
+		t.agent.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Request: r}, nil
 	}
 	envdHealth := r.Method == http.MethodGet && selected.GuestPort == core.EnvdPort && selected.Path == "/health"
 	ctx, accessToken, finishStream, err := t.registerStream(r.Context(), selected, envdHealth)
@@ -474,6 +496,8 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	out.URL.RawPath = selected.RawPath
 	guestproxy.StripPrivateHeaders(out.Header, strippedLocalDataHeaders[:])
 	guestproxy.StripPrivateHeaders(out.Trailer, strippedLocalDataHeaders[:])
+	guestproxy.StripScopedPortCookies(out.Header)
+	guestproxy.StripScopedPortCookies(out.Trailer)
 	if selected.GuestPort == core.EnvdPort {
 		out.Host = t.target.Host
 		if out.Header == nil {
