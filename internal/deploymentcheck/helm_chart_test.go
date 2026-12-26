@@ -3,6 +3,7 @@ package deploymentcheck_test
 import (
 	"bytes"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/cli"
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/deploymentcheck"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/helperpolicy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/server"
@@ -126,6 +128,9 @@ func TestHelmProfiles(t *testing.T) {
 			}
 			switch profile {
 			case "default":
+				if n.PhaseTrace != nil {
+					t.Fatal("default node phase tracing overrides authenticated request opt-in")
+				}
 				if n.Worker.MemBackend != "auto" || n.NodeResources.MemoryPoolBytes != 0 || c.PostgresDSNFile == "" {
 					t.Fatal("default worker sizing, memory backend or controller storage changed")
 				}
@@ -188,6 +193,72 @@ func TestHelmProfiles(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHelmNodePolicyOverrides(t *testing.T) {
+	files := helmConfigs(t, "default",
+		"--set", "nodeAgent.config.phaseTrace=false,nodeAgent.vmmHelper.mode=sidecar",
+		"--set-json", `nodeAgent.vmmHelper.controlAddresses=["127.0.0.1","198.51.100.19"]`,
+		"--set-json", `nodeAgent.vmmHelper.egress={
+			"version":1, "mode":"allowlist", "ipv6":{"enabled":true},
+			"rules":[
+				{"cidr":"198.51.100.0/24","protocol":"tcp","ports":[[443,443]]},
+				{"cidr":"2001:db8::/32","protocol":"tcp","ports":[[443,443]]}
+			]
+		}`,
+		"--set-json", `nodeAgent.vmmHelper.networkIPv6={"guestPrefix":"2001:db8:100::/48","uplinkPrefix":"2001:db8:200::/112"}`,
+		"--set-json", `nodeAgent.vmmHelper.egressAudit={"group":61,"deniedEventsPerSecond":75}`,
+	)
+	node, err := nodeagent.Load(files["node.json"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node.PhaseTrace == nil || *node.PhaseTrace {
+		t.Fatal("explicit false must disable node phase tracing, not inherit request opt-in")
+	}
+
+	raw, err := os.ReadFile(files["vmm-helper.json"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	jail, err := firecracker.DecodeJailConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topology, err := jail.NetworkTopology(1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if topology.LogGroup != 61 || topology.DenyEventsPerSecond != 75 {
+		t.Fatal("runtime topology ignored the configured audit group or budget")
+	}
+	if !netip.MustParsePrefix("2001:db8:100::/48").Contains(topology.Guest6) ||
+		!netip.MustParsePrefix("2001:db8:200::/112").Contains(topology.UplinkHost6) {
+		t.Fatal("runtime topology did not derive IPv6 interfaces from the configured prefixes")
+	}
+	policy, err := egress.Resolve(jail.BoundCeiling(topology), egress.Request{
+		Native: &egress.Selection{Mode: egress.Allow},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		address netip.Addr
+		port    uint16
+		allowed bool
+	}{
+		{netip.MustParseAddr("198.51.100.18"), 443, true},
+		{netip.MustParseAddr("198.51.100.18"), 8443, false},
+		{netip.MustParseAddr("198.51.100.19"), 443, false}, // protected control-plane address
+		{netip.MustParseAddr("203.0.113.18"), 443, false},  // outside the ceiling
+		{netip.MustParseAddr("2001:db8:300::20"), 443, true},
+		{topology.Guest6, 443, false}, // reserved slot range, even inside the permitted CIDR
+		{topology.UplinkHost6, 443, false},
+	} {
+		if got := egress.EffectiveAllowsIP(policy.Effective, tc.address, egress.TCP, tc.port); got != tc.allowed {
+			t.Errorf("egress to %s: TCP port %d allowed = %t, want %t", tc.address, tc.port, got, tc.allowed)
+		}
 	}
 }
 
