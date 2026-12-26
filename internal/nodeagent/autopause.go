@@ -144,6 +144,70 @@ func (a *Agent) MaybeWakeForTraffic(ctx context.Context, selected guestproxy.Req
 	}
 }
 
+// autoPauseExtend renews only the ready lease cycle seen by the
+// authenticated caller. The reaper serializes admission on the same mutex;
+// if it won, join its suspension rather than overwriting the settlement lease.
+func (a *Agent) autoPauseExtend(ctx context.Context, q command, expected core.Instance) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	id := q.ID
+	if a.closed || a.selfFenced.Load() || a.egressIntegrityFencedLocked(id) {
+		return false, ErrConflict
+	}
+	tx, err := a.journal.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var payload []byte
+	var phase string
+	if err := tx.QueryRowContext(ctx, "SELECT payload,phase FROM bindings WHERE id=? AND kind='instance'", id).Scan(&payload, &phase); err != nil {
+		return false, err
+	}
+	if phase != "ready" || a.active[id] {
+		return false, nil
+	}
+	var dto instanceDTO
+	if err := json.Unmarshal(payload, &dto); err != nil {
+		return false, err
+	}
+	i := dto.core()
+	if !i.TrafficAutoResume() || i.AutoPauseTimeoutSeconds < 1 ||
+		i.Owner != a.owner(i.Owner.Generation) || !sameInstanceIdentity(i, expected) {
+		return false, ErrConflict
+	}
+	now := a.wallTime()
+	if q.Key != "ap-extend:"+id+":"+apOpID(i.ExpiresAt) || !a.instanceExpiredAt(i, now) {
+		return false, nil
+	}
+	ports, err := readBindingPorts(tx, id)
+	if err != nil || !a.matchesPortReservationLocked(id, i.Ports, ports) {
+		return false, ErrConflict
+	}
+	i.ExpiresAt = now.Add(time.Duration(i.AutoPauseTimeoutSeconds) * time.Second).UTC()
+	dto.ExpiresAt = i.ExpiresAt
+	payload, err = json.Marshal(dto)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE bindings SET payload=? WHERE id=? AND kind='instance'", payload, id); err != nil {
+		return false, err
+	}
+	if err := putSuspensionDeadline(tx, i); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		a.invalidateDataStreamsLocked(id)
+		return false, err
+	}
+	// The SQLite update hook invalidates the previous cache entry. Repopulate
+	// it before another relay can recheck the lease under a.mu.
+	a.scheduleExpiry(id, i.ExpiresAt)
+	a.extendDataStreamsLocked(id, i)
+	_, _, err = a.journal.cachedInstance(id)
+	return true, err
+}
+
 func (a *Agent) wakeForTraffic(ctx context.Context, selected guestproxy.Request, owner core.ExecutionOwner) error {
 	id := selected.ID
 	if d := a.tieredDemoter(); d != nil {
@@ -160,20 +224,34 @@ func (a *Agent) wakeForTraffic(ctx context.Context, selected guestproxy.Request,
 			a.mu.Unlock()
 			return problem
 		}
-		if !i.TrafficAutoResume() || a.closed || a.egressIntegrityFencedLocked(id) {
+		if !i.TrafficAutoResume() || a.closed || a.selfFenced.Load() || a.egressIntegrityFencedLocked(id) {
 			a.mu.Unlock()
 			return ErrConflict
 		}
 		expired, busy := a.instanceExpired(i), a.active[id]
 		var expiry command
 		if phase == "ready" && expired && !busy {
-			expiry = a.autoPauseCommandLocked(i)
+			if i.AutoPauseTimeoutSeconds > 0 {
+				expiry = command{Operation: "autoPauseExtend", ID: id, Key: "ap-extend:" + id + ":" + apOpID(i.ExpiresAt)}
+			} else {
+				expiry = a.autoPauseCommandLocked(i)
+			}
 		}
 		a.mu.Unlock()
 
 		switch {
 		case busy || phase == "suspension-pending":
 			// Wait for the accepted operation, never redeliver its effects.
+		case expiry.Operation == "autoPauseExtend":
+			extended, err := a.autoPauseExtend(ctx, expiry, i)
+			if err != nil {
+				return err
+			}
+			if !extended {
+				continue
+			}
+			a.deflateForWake(ctx, id)
+			return nil
 		case expiry.expiry:
 			// Traffic can beat the reaper. Use the same admission and operation
 			// ID; never forward under an expired or a retention-only lease.

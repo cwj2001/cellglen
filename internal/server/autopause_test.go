@@ -252,10 +252,10 @@ func TestAutoPauseTrafficBeforeReaper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		checkTransitions := func(want int32) {
+		requireNoTransitions := func() {
 			t.Helper()
-			if pauses, restores := engine.pauses.Load(), engine.restores.Load(); pauses != want || restores != want {
-				t.Fatalf("pauses=%d restores=%d, want %d of each", pauses, restores, want)
+			if pauses, restores := engine.pauses.Load(), engine.restores.Load(); pauses != 0 || restores != 0 {
+				t.Fatalf("pre-reaper wake paused %d times, restored %d times", pauses, restores)
 			}
 		}
 		time.Sleep(time.Until(i.ExpiresAt) + 5*time.Millisecond)
@@ -263,11 +263,11 @@ func TestAutoPauseTrafficBeforeReaper(t *testing.T) {
 		if _, err := f.app.owned(t.Context(), id); !errors.As(err, &expired) || expired.Code != "expired" {
 			t.Fatalf("expected pre-reaper expiry, got %v", err)
 		}
-		checkTransitions(0)
+		requireNoTransitions()
 		if status, _, err := autoPauseHTTPData(f, id, "wrong", "GET", "seed", ""); err != nil || status != 401 {
 			t.Fatalf("bad credentials: status=%d err=%v", status, err)
 		}
-		checkTransitions(0)
+		requireNoTransitions()
 		status, body, err := autoPauseHTTPData(f, id, token, "GET", "seed", "")
 		if err != nil || status != 200 || body != "retained" {
 			t.Fatalf("data after expiry: %d %q %v", status, body, err)
@@ -276,7 +276,7 @@ func TestAutoPauseTrafficBeforeReaper(t *testing.T) {
 		if err != nil || awake.State != "running" || !awake.ExpiresAt.After(i.ExpiresAt) {
 			t.Fatalf("expected fresh running lease: state=%s end=%s err=%v", awake.State, awake.ExpiresAt, err)
 		}
-		checkTransitions(1)
+		requireNoTransitions()
 		select {
 		case err := <-engine.reaperDone:
 			t.Fatalf("reaper left the blocker before traffic woke the target: %v", err)
