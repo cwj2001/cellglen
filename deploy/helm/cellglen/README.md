@@ -200,10 +200,10 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
   The node-agent uses `catalogMode: controller` by default for object volumes
   and brokers leases through the controller's mTLS API. The chart does not mount
   a PostgreSQL DSN or grant PostgreSQL egress to node-agent Pods. Remove obsolete
-  `nodeAgent.postgres` settings. For a new registry identity, first start the
-  node without object volumes and register its identity with the controller;
-  then enable the brokered volumes. On restarts, bring controllers up before
-  restarting nodes that need to recover volume leases.
+  `nodeAgent.postgres` settings. A fresh node with no local recovery state can
+  start before the controller is listening. Register its identity before using
+  volumes. On restarts, bring controllers up before restarting nodes that need
+  to recover volume leases.
   Set `nodeAgent.worker.sharedFS.enabled` and explicitly grant prepared export
   directories with `exports[].hostPath`; mounts default to read-only.
 - To schedule checkpoint GC, enable `controller.checkpointStore` and set

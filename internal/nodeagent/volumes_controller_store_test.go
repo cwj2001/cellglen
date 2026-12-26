@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/volumes"
@@ -42,6 +44,102 @@ func TestVolumeCatalogAuthorityResolution(t *testing.T) {
 			_, mode, err := resolveVolumeCatalogMode(tc.cfg, tc.local)
 			if (err != nil) != (tc.want == "") || mode != tc.want {
 				t.Fatalf("catalog=%q err=%v, want %q", mode, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestControllerVolumeColdStartBeforeControllerIsListening(t *testing.T) {
+	offline := httptest.NewTLSServer(http.NotFoundHandler())
+	offline.Close()
+	synctest.Test(t, func(t *testing.T) {
+		h, _ := autoPauseHarness(t, 13000, 13009)
+		h.cfg.ControlPlaneURL = offline.URL
+		h.cfg.Volumes = &VolumeNodeConfig{Backend: "object", ObjectClient: volumes.NewMemoryObjectClient()}
+		started := time.Now()
+		a, err := New(h.cfg, h.engine, h.resources)
+		mustOK(t, err)
+		h.agent = a
+		if elapsed := time.Since(started); elapsed < startupVolumeRecoveryBudget || elapsed > startupVolumeRecoveryBudget+time.Second {
+			t.Fatalf("cold start did not respect the recovery window: %v", elapsed)
+		}
+		info, err := a.Info(t.Context())
+		mustOK(t, err)
+		if info.Owner.Incarnation == "" || info.Owner.NodeID != h.cfg.ID || a.selfFenced.Load() || a.ownsLocalVolumeCatalog {
+			t.Fatalf("new worker not discoverable with controller authority: %+v", info.Owner)
+		}
+		if _, err := os.Lstat(filepath.Join(h.cfg.StateDir, "volume-data", "volumes.sqlite")); !os.IsNotExist(err) {
+			t.Fatalf("started with a local catalog: %v", err)
+		}
+		if _, err := a.volumeMgr.CanAttach(t.Context(), "work", "box", false); err == nil {
+			t.Fatal("bootstrap granted offline access to leases")
+		}
+	})
+}
+
+type unavailableVolumeInventory struct {
+	volumes.Store
+	err error
+}
+
+func (s unavailableVolumeInventory) ListNodeAttachments(context.Context, string) ([]volumes.Attachment, error) {
+	return nil, s.err
+}
+
+func TestControllerVolumeBootstrapRequiresProofOfEmptyState(t *testing.T) {
+	offline := &controllerVolumeRPCError{StatusCode: 503, Transient: true}
+	for _, tc := range []struct {
+		name, mode, sql, stage string
+		err                    error
+		start                  bool
+	}{
+		{name: "empty", err: offline, start: true},
+		{name: "empty stage directory", stage: "empty", err: context.DeadlineExceeded, start: true},
+		{name: "only snapshots and terminal guests", sql: `INSERT INTO bindings VALUES('snap','snapshot','','ready'),('gone','instance','','removed'),('cancel','instance','','cancelled')`, err: offline, start: true},
+		{name: "running instance", sql: `INSERT INTO bindings VALUES('box','instance','','ready')`, err: offline},
+		{name: "suspended instance", sql: `INSERT INTO bindings VALUES('box','instance','','hibernated')`, err: context.DeadlineExceeded},
+		{name: "slot receipt", sql: `INSERT INTO authority VALUES('volume-slots:box','{}')`, err: offline},
+		{name: "staging remains", stage: "nonempty", err: offline},
+		{name: "untrusted staging symlink", stage: "symlink", err: offline},
+		{name: "unreadable inventory", sql: `DROP TABLE bindings`, err: offline},
+		{name: "other catalog", mode: VolumeCatalogPostgres, err: offline},
+		{name: "access denied", err: &controllerVolumeRPCError{StatusCode: 403}},
+		{name: "lease lost", err: volumes.ErrStaleFenceToken},
+		{name: "node fenced", err: errors.Join(errControllerNodeFenced, offline)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := autoPauseHarness(t, 13000, 13009)
+			cfg := h.cfg
+			cfg.Volumes = &VolumeNodeConfig{Backend: "object", CatalogMode: VolumeCatalogController}
+			if tc.mode != "" {
+				cfg.Volumes.CatalogMode = tc.mode
+			}
+			j, err := openJournal(cfg, h.resources.Identity())
+			mustOK(t, err)
+			defer j.close()
+			if tc.sql != "" {
+				_, err := j.db.Exec(tc.sql)
+				mustOK(t, err)
+			}
+			root := filepath.Join(cfg.StateDir, volumeStageDirectory)
+			switch tc.stage {
+			case "empty":
+				mustOK(t, os.Mkdir(root, 0700))
+			case "nonempty":
+				mustOK(t, os.MkdirAll(filepath.Join(root, "box"), 0700))
+			case "symlink":
+				mustOK(t, os.Symlink(t.TempDir(), root))
+			}
+			m, err := volumes.NewManager(volumes.ManagerConfig{Store: unavailableVolumeInventory{err: tc.err}})
+			mustOK(t, err)
+			a := &Agent{cfg: cfg, journal: j, volumeMgr: m, volumeRecoveryBudget: 10 * time.Millisecond}
+			err = a.recoverVolumes(t.Context())
+			if tc.start && err != nil || !tc.start && !errors.Is(err, tc.err) {
+				t.Fatalf("recovery error %v, want start=%v or original catalog error %v", err, tc.start, tc.err)
+			}
+			if tc.stage == "nonempty" {
+				_, err := os.Stat(filepath.Join(root, "box"))
+				mustOK(t, err)
 			}
 		})
 	}

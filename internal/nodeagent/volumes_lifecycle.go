@@ -339,6 +339,16 @@ func (a *Agent) recoverVolumeSlots(ctx context.Context, id string, set *sandboxV
 	return nil
 }
 
+// Startup still owns the journal and no operation can create a stage yet.
+// Even a hibernated sandbox can have a suspended lease with no local image.
+func (a *Agent) noVolumeRecoveryState(ctx context.Context) bool {
+	var retained bool
+	err := a.journal.reader().QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM bindings WHERE kind='instance' AND phase NOT IN ('removed','cancelled'))
+		OR EXISTS(SELECT 1 FROM authority WHERE key GLOB 'volume-slots:*')`).Scan(&retained)
+	return err == nil && !retained && a.proveEmptyStagingDir(ctx, volumeStageDirectory) == nil
+}
+
 // recoverVolumes runs before serving or reconciling operations. The leases
 // identify the exact staged files, including suspended and sparse bindings.
 func (a *Agent) recoverVolumes(ctx context.Context) error {
@@ -353,6 +363,14 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 		return err
 	})
 	if err != nil {
+		code, _ := volumeRenewalFailure(err)
+		if cfg := a.cfg.Volumes; cfg != nil && cfg.CatalogMode == VolumeCatalogController &&
+			!errors.Is(err, errControllerNodeFenced) && !a.selfFenced.Load() &&
+			(code == "catalog_transient" || code == "renewal_timeout") && a.noVolumeRecoveryState(ctx) {
+			slog.WarnContext(ctx, "volume controller unavailable; starting with no local volume state to recover",
+				"nodeID", a.cfg.ID, "errorCode", code)
+			return nil
+		}
 		return err
 	}
 	for _, lease := range leases {

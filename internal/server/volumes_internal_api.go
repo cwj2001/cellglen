@@ -19,13 +19,23 @@ func (s *Server) registerInternalVolumeRoutes(mux *http.ServeMux) {
 				reject(w, http.StatusNotImplemented, "persistent workspace volumes are disabled")
 				return
 			}
-			node := s.authenticateNodeVolumeRPC(w, r)
+			node, installed := s.authenticateNodeVolumeRPC(w, r, op)
 			if node == "" {
 				return
 			}
 			var q nodeagent.VolumeLeaseRequest
 			if r.URL.RawQuery != "" || decode(w, r, &q) != nil {
 				writeInternalVolumeError(w, volumes.ErrInvalidInput)
+				return
+			}
+			if !installed {
+				// A new agent needs to expose its incarnation before it can
+				// be registered. Never read a prior owner's leases by name.
+				if q.NodeID != node {
+					writeInternalVolumeError(w, volumes.ErrAttachmentOwner)
+					return
+				}
+				writeJSON(w, http.StatusOK, nodeagent.VolumeLeaseResponse{Attachments: &[]volumes.Attachment{}})
 				return
 			}
 			out, err := s.volumes.nodeLease(r.Context(), node, op, q)
@@ -45,12 +55,14 @@ func oneHeader(r *http.Request, key string) string {
 	return ""
 }
 
-func (s *Server) authenticateNodeVolumeRPC(w http.ResponseWriter, r *http.Request) string {
+// Only list-node-attachments can authenticate an uninstalled identity. An
+// empty node means the request was rejected and the response already sent.
+func (s *Server) authenticateNodeVolumeRPC(w http.ResponseWriter, r *http.Request, op string) (nodeID string, installed bool) {
 	node, inc := oneHeader(r, nodeagent.HeaderNodeID), oneHeader(r, nodeagent.HeaderIncarnation)
 	if node == "" || inc == "" || node == s.cfg.ControllerIdentity || !verifiedRole(r, node) ||
 		oneHeader(r, nodeagent.HeaderClusterID) != s.cfg.ClusterID || oneHeader(r, nodeagent.HeaderGeneration) != "0" {
 		reject(w, http.StatusForbidden, "node identity mismatch")
-		return ""
+		return "", false
 	}
 	observability.MarkTraceAuthorized(r.Context())
 	for polled := false; ; polled = true {
@@ -61,25 +73,30 @@ func (s *Server) authenticateNodeVolumeRPC(w http.ResponseWriter, r *http.Reques
 		if n != nil {
 			current = n.info.Owner.Incarnation
 			fenced = fenced || current == inc && !n.registryFencedAt.IsZero()
+		} else if s.cfg.NodeFailover != nil && s.cfg.NodeFailover.FencedIncarnations[node] == inc {
+			fenced = true
 		}
 		s.router.mu.RUnlock()
 		if fenced {
 			writeJSON(w, http.StatusConflict, nodeagent.VolumeLeaseError{Code: http.StatusConflict,
 				ErrorCode: nodeagent.ErrorCodeNodeIncarnationFenced, VolumeError: "stale_fence_token",
 				Message: "node incarnation is fenced", NodeID: node, FencedIncarnation: inc})
-			return ""
+			return "", false
 		}
 		if current == inc {
-			return node
+			return node, true
 		}
 		// A new identity may have reached a different controller first. A
 		// failed refresh is never evidence of lost authority.
 		if !polled && s.directory != nil {
 			if _, err := s.directory.PollOnce(r.Context()); err != nil {
 				writeInternalVolumeError(w, err)
-				return ""
+				return "", false
 			}
 			continue
+		}
+		if n == nil && op == "list-node-attachments" {
+			return node, false
 		}
 		if current != "" {
 			writeJSON(w, http.StatusConflict, nodeagent.VolumeLeaseError{Code: http.StatusConflict,
@@ -87,7 +104,7 @@ func (s *Server) authenticateNodeVolumeRPC(w http.ResponseWriter, r *http.Reques
 		} else {
 			reject(w, http.StatusServiceUnavailable, "node directory unavailable")
 		}
-		return ""
+		return "", false
 	}
 }
 

@@ -67,7 +67,7 @@ Always use `cellglen checkpoint` (or the [checkpoint API](../guides/checkpoints.
 ## Bring a multi-node cluster back in order
 
 1. **Restore control data (traffic closed)**: restore PostgreSQL, controller state/config, and the matching original vault key.
-2. **Prepare workers**: never clone an execution identity. For fresh remote workers, onboard a **new node ID** ([worker onboarding](day-two.md#add-or-remove-execution-nodes)) and prepare templates and datasets. Register or publish the new identity before enabling controller-backed object volumes.
+2. **Prepare workers**: never clone an execution identity. For fresh remote workers, onboard a **new node ID** ([worker onboarding](day-two.md#add-or-remove-execution-nodes)) and prepare templates and datasets. A new worker can start with controller-backed object volumes configured. Register or publish its identity before using any volumes.
 3. **Start & refresh in order**: make a controller with the published roster available before workers recover object leases. Then start gateways. After any roster or incarnation change, refresh replica and gateway bundles ([bundle updates](day-two.md#restart-certificate-renewal-and-directory-refresh)), verify gateway incarnation pins, `service status`, `/readyz`, and fresh leases (`node list -o json`), then run `cellglen node ready NODE_ID` and restore checkpoints.
 4. **Canary before reopening**: with external LB still closed, run a [canary](deployment.md#verify-before-opening-admission), verify its ID appears in `cellglen node sandboxes node-a` before deleting it, then reopen external traffic.
 
