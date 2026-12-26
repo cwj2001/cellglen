@@ -43,6 +43,7 @@ var (
 	errSecretNotFound     = errors.New("secret not found")
 	errSecretConflict     = errors.New("secret name already exists")
 	errSecretLimitReached = errors.New("secret limit reached")
+	errSecretVaultClosed  = errors.New("secret vault closed")
 )
 
 // SecretInfo is the strictly write-only public metadata view of a secret.
@@ -62,9 +63,12 @@ type secretRecord struct {
 }
 
 type secretVault struct {
-	mu       sync.Mutex
+	// Hold mu before keyMu. Rotation, rewrap and Close take mu exclusively
+	// so reads and writes cannot cross key generations before they finish.
+	mu       sync.RWMutex
 	keyMu    sync.RWMutex
 	keyring  *keyring.Ring
+	keyFile  string // startup-resolved path; empty for an ephemeral vault
 	db       *sql.DB
 	ownsDB   bool
 	postgres bool
@@ -89,11 +93,13 @@ func openSecretVaultWithDB(ctx context.Context, cfg Config, sharedPG *sql.DB) (*
 
 	var err error
 	var missingKey bool
-	switch override := ConfiguredSecretsKeyFile(cfg.SecretsKeyFile); {
-	case override != "":
-		v.keyring, err = readVaultKeyring(override)
+	v.keyFile = ConfiguredSecretsKeyFile(cfg.SecretsKeyFile)
+	switch {
+	case v.keyFile != "":
+		v.keyring, err = readVaultKeyring(v.keyFile)
 	case cfg.DataDir != "":
-		v.keyring, err = readVaultKeyring(filepath.Join(cfg.DataDir, "secrets.key"))
+		v.keyFile = filepath.Join(cfg.DataDir, "secrets.key")
+		v.keyring, err = readVaultKeyring(v.keyFile)
 		if errors.Is(err, os.ErrNotExist) {
 			missingKey, err = true, nil
 		}
@@ -161,7 +167,7 @@ func openSecretVaultWithDB(ctx context.Context, cfg Config, sharedPG *sql.DB) (*
 		if err != nil {
 			return nil, err
 		}
-		v.keyring, err = readVaultKeyring(filepath.Join(cfg.DataDir, "secrets.key"))
+		v.keyring, err = readVaultKeyring(v.keyFile)
 		if err != nil {
 			return nil, err
 		}
@@ -243,6 +249,38 @@ func readVaultKeyring(path string) (*keyring.Ring, error) {
 	}
 	defer clear(raw)
 	return store.ParseSecretsKeyring(raw)
+}
+
+// ReloadKeyring rereads the startup-selected key file without changing the
+// live keyring on failure. An ephemeral vault has no key file to reload.
+func (v *secretVault) ReloadKeyring() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.reloadKeyringLocked()
+}
+
+// The caller holds mu exclusively through the swap and any subsequent rewrap.
+func (v *secretVault) reloadKeyringLocked() error {
+	if v.closed {
+		return errSecretVaultClosed
+	}
+	if v.keyFile == "" {
+		return nil
+	}
+	next, err := readVaultKeyring(v.keyFile)
+	if err != nil {
+		return err
+	}
+	v.keyMu.Lock()
+	defer v.keyMu.Unlock()
+	if v.keyring.Equal(next) {
+		next.Clear()
+		return nil
+	}
+	old := v.keyring
+	v.keyring = next
+	old.Clear()
+	return nil
 }
 
 // ReadPrivateSecretsKeyFileInDir reads the validated default key file or
@@ -526,6 +564,16 @@ func (v *secretVault) Create(ctx context.Context, rawName string, value []byte, 
 	}
 	secretID := "sec_" + hex.EncodeToString(idBytes)
 	now := time.Now().UTC().Format(secretTimestampLayout)
+	if v.postgres {
+		v.mu.RLock()
+		defer v.mu.RUnlock()
+	} else {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+	}
+	if v.closed {
+		return SecretInfo{}, errSecretVaultClosed
+	}
 	ct, err := v.encrypt(secretID, name, 1, value)
 	if err != nil {
 		return SecretInfo{}, err
@@ -540,11 +588,6 @@ func (v *secretVault) Create(ctx context.Context, rawName string, value []byte, 
 	}
 
 	if v.db == nil {
-		v.mu.Lock()
-		defer v.mu.Unlock()
-		if v.closed {
-			return SecretInfo{}, errors.New("secret vault closed")
-		}
 		if _, dup := v.memName[name]; dup {
 			return SecretInfo{}, errSecretConflict
 		}
@@ -592,8 +635,6 @@ func (v *secretVault) Create(ctx context.Context, rawName string, value []byte, 
 		}
 		return info, nil
 	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
 	var count int
 	if err := v.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cluster_secrets").Scan(&count); err != nil {
 		return SecretInfo{}, errors.New("secret vault unavailable")
@@ -684,9 +725,14 @@ func (v *secretVault) Update(ctx context.Context, selector string, value []byte,
 	}
 	now := time.Now().UTC().Format(secretTimestampLayout)
 
-	if v.db == nil {
+	if v.postgres {
+		v.mu.RLock()
+		defer v.mu.RUnlock()
+	} else {
 		v.mu.Lock()
 		defer v.mu.Unlock()
+	}
+	if v.db == nil {
 		var rec *secretRecord
 		if col == "secret_id" {
 			rec = v.mem[val]
@@ -713,10 +759,6 @@ func (v *secretVault) Update(ctx context.Context, selector string, value []byte,
 		return out, nil
 	}
 
-	if !v.postgres {
-		v.mu.Lock()
-		defer v.mu.Unlock()
-	}
 	tx, err := v.db.BeginTx(ctx, nil)
 	if err != nil {
 		return SecretInfo{}, errors.New("secret vault unavailable")
@@ -888,26 +930,14 @@ func (v *secretVault) Resolve(ctx context.Context, rawName string) ([]byte, erro
 	if err != nil {
 		return nil, errSecretNotFound
 	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
 	if v.db == nil {
-		v.mu.Lock()
-		id, ok := v.memName[name]
-		var rec *secretRecord
-		if ok {
-			rec = v.mem[id]
-		}
-		var secretID string
-		var version int64
-		var ct []byte
-		if rec != nil {
-			secretID = rec.info.SecretID
-			version = rec.info.CurrentVersion
-			ct = append([]byte(nil), rec.ciphertext...)
-		}
-		v.mu.Unlock()
+		rec := v.mem[v.memName[name]]
 		if rec == nil {
 			return nil, errSecretNotFound
 		}
-		return v.decrypt(secretID, name, version, ct)
+		return v.decrypt(rec.info.SecretID, name, rec.info.CurrentVersion, rec.ciphertext)
 	}
 	var secretID string
 	var version int64
