@@ -15,8 +15,8 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
-// Up to eight PATH_MAX mount paths, including JSON escaping.
-const maxSharedFSMetadataBytes = 256 << 10
+// Each mount can carry both a guest path and a subPath, including JSON escaping.
+const maxSharedFSMetadataBytes = 512 << 10
 
 type sharedDirMountsKey struct{}
 

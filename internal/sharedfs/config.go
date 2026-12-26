@@ -115,7 +115,10 @@ type export struct {
 
 type grant struct {
 	*export
-	readOnly bool
+	root      int // Borrowed export root or an owned, pinned subdirectory.
+	depth     int
+	prefixLen int // Export-relative prefix, including the separating slash.
+	readOnly  bool
 }
 
 // A Manager pins the operator's exports. All sandboxes granted the same
@@ -229,6 +232,9 @@ func (m *Manager) removeServerLocked(s *Server) error {
 	delete(m.servers, s.id)
 	var err error
 	for _, g := range s.grants {
+		if closeErr := g.close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
 		g.refs--
 		if closeErr := m.closeUnusedLocked(g.export); closeErr != nil {
 			err = errors.Join(err, closeErr)
@@ -245,7 +251,24 @@ func (m *Manager) ValidateMounts(specs []firecracker.SharedDirMountSpec) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.validateMountsLocked(specs, true)
+	if err := m.validateMountsLocked(specs, true); err != nil {
+		return err
+	}
+	// Reject unavailable subdirectories before provisioning. Admission is
+	// not authority: the server re-pins each directory for its own lifetime.
+	for _, spec := range specs {
+		if spec.SubPath == "" {
+			continue
+		}
+		g, err := m.exports[spec.Name].pinGrant(spec.SubPath, spec.ReadOnly)
+		if err != nil {
+			return err
+		}
+		if err := g.close(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *Manager) validateMountsLocked(specs []firecracker.SharedDirMountSpec, strict bool) error {
@@ -371,8 +394,12 @@ func (m *Manager) newServerLocked(id string, specs []firecracker.SharedDirMountS
 	s := &Server{owner: m, id: id, grants: make(map[string]grant, len(specs)), conns: make(map[net.Conn]struct{})}
 	for _, spec := range specs {
 		e := m.exports[spec.Name]
+		g, err := e.pinGrant(spec.SubPath, spec.ReadOnly)
+		if err != nil {
+			return nil, errors.Join(err, m.removeServerLocked(s))
+		}
 		e.refs++
-		s.grants[spec.Name] = grant{e, spec.ReadOnly || e.cfg.ReadOnly}
+		s.grants[spec.Name] = g
 	}
 	if m.servers == nil {
 		m.servers = make(map[string]*Server)
