@@ -241,7 +241,7 @@ func TestDeadNodeCleanupUsesFreshRegistryNotCachedAbsenceOrFence(t *testing.T) {
 			}
 			want, code := http.StatusConflict, "pin_owner_not_fenced"
 			if status == "registry unavailable" {
-				want, code = http.StatusServiceUnavailable, ""
+				want, code = http.StatusServiceUnavailable, "unavailable"
 			}
 			data := cleanupRequest(t, f.public, http.MethodPost, f.server.URL+"/v1/checkpoints/"+r.ID+"/unpin", `{"sandboxID":"box"}`, map[string]string{"X-API-KEY": f.key}, want)
 			requireCleanupCode(t, data, want, code)
