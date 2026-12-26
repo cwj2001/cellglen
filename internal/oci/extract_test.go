@@ -12,8 +12,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -24,6 +28,10 @@ type layerTestEntry struct {
 	data   string
 	target string
 	mode   int64
+	uid    int
+	gid    int
+	format tar.Format
+	mtime  time.Time
 }
 
 var layerTestLimits = Limits{MaxLayerBytes: 1 << 20, MaxTotalBytes: 4 << 20, MaxFiles: 128}
@@ -42,7 +50,10 @@ func layerTestTar(t *testing.T, entries ...layerTestEntry) []byte {
 				e.mode = 0o755
 			}
 		}
-		h := &tar.Header{Typeflag: e.typ, Name: e.name, Mode: e.mode, Linkname: e.target, Size: int64(len(e.data))}
+		h := &tar.Header{
+			Typeflag: e.typ, Name: e.name, Mode: e.mode, Linkname: e.target, Size: int64(len(e.data)),
+			Uid: e.uid, Gid: e.gid, Format: e.format, ModTime: e.mtime,
+		}
 		if err := w.WriteHeader(h); err != nil {
 			t.Fatal(err)
 		}
@@ -219,7 +230,7 @@ func TestLayerExtractRejectsUnsafePaths(t *testing.T) {
 		{name: ".wh..wh.hidden"},
 		{name: ".wh.target", data: "not empty"},
 		{typ: tar.TypeSymlink, name: ".wh.target", target: "kept"},
-		{typ: tar.TypeSymlink, name: "link", target: "/outside"},
+		{typ: tar.TypeSymlink, name: "link", target: `/outside\file`},
 		{typ: tar.TypeSymlink, name: "a/link", target: "../../outside"},
 		{typ: tar.TypeSymlink, name: "link", target: "link"},
 		{typ: tar.TypeLink, name: "hard", target: "../outside"},
@@ -251,9 +262,347 @@ func TestLayerExtractRejectsUnsafePaths(t *testing.T) {
 func TestLayerExtractRejectsEscapeCreatedByLaterSymlink(t *testing.T) {
 	e := layerTestRoot(t, layerTestLimits)
 	layerTestApply(t, e, layerTestEntry{typ: tar.TypeSymlink, name: "indirect", target: "a/jump/../outside"})
-	archive := layerTestTar(t, layerTestEntry{typ: tar.TypeSymlink, name: "a/jump", target: ".."})
-	if err := e.apply(t.Context(), bytes.NewReader(archive), layerTar); err == nil {
-		t.Fatal("accepted a symlink chain that now escapes the root")
+	archive := layerTestTar(t, layerTestEntry{typ: tar.TypeSymlink, name: "a/jump", target: "/"})
+	if err := e.apply(t.Context(), bytes.NewReader(archive), layerTar); err == nil || !strings.Contains(err.Error(), "escapes layer root") {
+		t.Fatalf("later-layer escape error = %v", err)
+	}
+}
+
+func TestLayerExtractNormalizesDistroSymlinks(t *testing.T) {
+	type distroLink struct{ name, target, stored string }
+	cases := []struct {
+		name, file string
+		links      []distroLink
+	}{
+		{"Alpine loader", "lib/libc.musl-x86_64.so.1", []distroLink{
+			{"lib/ld-musl-x86_64.so.1", "/lib/libc.musl-x86_64.so.1", "libc.musl-x86_64.so.1"},
+		}},
+		{"Debian Ubuntu loader", "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", []distroLink{
+			{"lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", "../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"},
+		}},
+		{"Debian Ubuntu alternatives", "usr/bin/vim.basic", []distroLink{
+			{"usr/bin/editor", "/etc/alternatives/editor", "../../etc/alternatives/editor"},
+			{"etc/alternatives/editor", "/usr/bin/vim.basic", "../../usr/bin/vim.basic"},
+		}},
+		{"RHEL CA bundle", "etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", []distroLink{
+			{"etc/pki/tls/certs/ca-bundle.crt", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "../../ca-trust/extracted/pem/tls-ca-bundle.pem"},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := layerTestRoot(t, layerTestLimits)
+			entries := []layerTestEntry{{name: tc.file, data: tc.name}}
+			for _, link := range tc.links {
+				entries = append(entries, layerTestEntry{typ: tar.TypeSymlink, name: link.name, target: link.target})
+			}
+			layerTestApply(t, e, entries...)
+			for _, link := range tc.links {
+				if got, err := e.root.Readlink(link.name); err != nil || got != link.stored {
+					t.Fatalf("readlink %q = %q, %v; want %q", link.name, got, err, link.stored)
+				}
+				layerTestContents(t, e, link.name, tc.name)
+				if got, err := os.ReadFile(filepath.Join(e.root.Name(), link.name)); err != nil || string(got) != tc.name {
+					t.Fatalf("host read through %q = %q, %v", link.name, got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLayerExtractAbsoluteSymlinksClampAtRoot(t *testing.T) {
+	e := layerTestRoot(t, layerTestLimits)
+	layerTestApply(t, e,
+		layerTestEntry{name: "payload", data: "guest root"},
+		layerTestEntry{typ: tar.TypeSymlink, name: "root", target: "/"},
+		layerTestEntry{typ: tar.TypeSymlink, name: "a/b/root", target: "//../.././"},
+		layerTestEntry{typ: tar.TypeSymlink, name: "a/b/parent", target: "/a"},
+		layerTestEntry{typ: tar.TypeSymlink, name: "a/b/current", target: "/a/b"},
+		layerTestEntry{typ: tar.TypeSymlink, name: "a/b/file", target: "/../..//other/../payload"},
+	)
+	for name, want := range map[string]string{
+		"root": ".", "a/b/root": "../..", "a/b/parent": "..", "a/b/current": ".", "a/b/file": "../../payload",
+	} {
+		if got, err := e.root.Readlink(name); err != nil || got != want {
+			t.Fatalf("readlink %q = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	layerTestContents(t, e, "root/payload", "guest root")
+	layerTestContents(t, e, "a/b/root/payload", "guest root")
+	layerTestContents(t, e, "a/b/file", "guest root")
+}
+
+func TestLayerExtractSymlinkHopLimit(t *testing.T) {
+	for _, repeated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("repeated=%t", repeated), func(t *testing.T) {
+			e := layerTestRoot(t, layerTestLimits)
+			entries := []layerTestEntry{{name: "payload", data: "kept"}}
+			end := "last"
+			if repeated {
+				entries = append(entries,
+					layerTestEntry{typ: tar.TypeSymlink, name: "bounce", target: "."},
+					layerTestEntry{typ: tar.TypeSymlink, name: end, target: strings.Repeat("bounce/", 39) + "payload"},
+				)
+			} else {
+				target := "payload"
+				for i := range 40 {
+					end = fmt.Sprintf("link%02d", i)
+					entries = append(entries, layerTestEntry{typ: tar.TypeSymlink, name: end, target: target})
+					target = end
+				}
+			}
+			layerTestApply(t, e, entries...)
+			if got, err := os.ReadFile(filepath.Join(e.root.Name(), end)); err != nil || string(got) != "kept" {
+				t.Fatalf("read through 40 hops = %q, %v", got, err)
+			}
+			archive := layerTestTar(t, layerTestEntry{typ: tar.TypeSymlink, name: "extra", target: "/" + end})
+			if err := e.apply(t.Context(), bytes.NewReader(archive), layerTar); err == nil || !strings.Contains(err.Error(), "too many hops") {
+				t.Fatalf("41-hop resolution error = %v", err)
+			}
+		})
+	}
+}
+
+func TestLayerExtractRejectsCycleCreatedByLaterSymlinks(t *testing.T) {
+	e := layerTestRoot(t, layerTestLimits)
+	layerTestApply(t, e, layerTestEntry{typ: tar.TypeSymlink, name: "first", target: "/dir/second"})
+	archive := layerTestTar(t,
+		layerTestEntry{typ: tar.TypeSymlink, name: "dir/second", target: "/third"},
+		layerTestEntry{typ: tar.TypeSymlink, name: "third", target: "first"},
+	)
+	if err := e.apply(t.Context(), bytes.NewReader(archive), layerTar); err == nil || !strings.Contains(err.Error(), "loop") {
+		t.Fatalf("later-layer cycle error = %v", err)
+	}
+}
+
+func layerTestOwnership(t *testing.T, e *extractor, want ...FileOwnership) {
+	t.Helper()
+	if got := e.ownershipManifest(); !slices.Equal(got, want) {
+		t.Fatalf("ownership = %+v; want %+v", got, want)
+	}
+}
+
+func TestLayerExtractOwnershipAcrossLayers(t *testing.T) {
+	e := layerTestRoot(t, layerTestLimits)
+	layerTestOwnership(t, e, FileOwnership{Path: ".", Mode: 0o755}, FileOwnership{Path: RuntimeSpecFile, Mode: 0o600})
+	layerTestApply(t, e,
+		layerTestEntry{typ: tar.TypeDir, name: "./", uid: 31, gid: 32, mode: 0o7770},
+		layerTestEntry{typ: tar.TypeDir, name: "opaque", uid: 41, gid: 42, mode: 0o1775},
+		layerTestEntry{name: "opaque/old", uid: 43, gid: 44},
+		layerTestEntry{name: "leaf", data: "old inode", uid: 51, gid: 52, mode: 0o6751},
+		layerTestEntry{typ: tar.TypeLink, name: "alias", target: "leaf", uid: 99, gid: 98},
+		layerTestEntry{name: "implicit/lower", uid: 61, gid: 62},
+		layerTestEntry{name: "replace/child", uid: 71, gid: 72},
+		layerTestEntry{typ: tar.TypeSymlink, name: "dead", target: "/leaf", uid: 81, gid: 82},
+	)
+	layerTestApply(t, e,
+		layerTestEntry{name: "opaque/.wh..wh..opq"},
+		layerTestEntry{name: "implicit/.wh.lower"},
+		layerTestEntry{name: ".wh.dead"},
+		layerTestEntry{name: "opaque/new", uid: 91, gid: 92},
+		layerTestEntry{typ: tar.TypeLink, name: "alias2", target: "alias"},
+		layerTestEntry{name: "leaf", data: "new inode", uid: 101, gid: 102, mode: 0o664},
+		layerTestEntry{name: "implicit/upper", uid: 4294967294, gid: 4294967294, format: tar.FormatPAX},
+		layerTestEntry{typ: tar.TypeSymlink, name: "replace", target: "/alias", uid: 111, gid: 112, mode: 0o7640},
+	)
+	layerTestOwnership(t, e,
+		FileOwnership{Path: ".", UID: 31, GID: 32, Mode: os.ModeSticky | 0o770},
+		FileOwnership{Path: RuntimeSpecFile, Mode: 0o600},
+		FileOwnership{Path: "alias", UID: 51, GID: 52, Mode: 0o751},
+		FileOwnership{Path: "alias2", UID: 51, GID: 52, Mode: 0o751},
+		FileOwnership{Path: "implicit", Mode: 0o755},
+		FileOwnership{Path: "implicit/upper", UID: 4294967294, GID: 4294967294, Mode: 0o644},
+		FileOwnership{Path: "leaf", UID: 101, GID: 102, Mode: 0o664},
+		FileOwnership{Path: "opaque", UID: 41, GID: 42, Mode: os.ModeSticky | 0o775},
+		FileOwnership{Path: "opaque/new", UID: 91, GID: 92, Mode: 0o644},
+		FileOwnership{Path: "replace", UID: 111, GID: 112, Mode: 0o640},
+	)
+	for _, name := range []string{"alias", "alias2", "replace"} {
+		layerTestContents(t, e, name, "old inode")
+	}
+	info, err := e.root.Lstat("implicit/upper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	if st.Uid != uint32(os.Geteuid()) || st.Gid != uint32(os.Getegid()) {
+		t.Fatalf("host UID:GID changed to %d:%d", st.Uid, st.Gid)
+	}
+
+	layerTestApply(t, e, layerTestEntry{name: ".wh..wh..opq"}, layerTestEntry{name: "last"})
+	layerTestOwnership(t, e,
+		FileOwnership{Path: ".", UID: 31, GID: 32, Mode: os.ModeSticky | 0o770},
+		FileOwnership{Path: RuntimeSpecFile, Mode: 0o600},
+		FileOwnership{Path: "last", Mode: 0o644},
+	)
+}
+
+func TestLayerExtractRejectsInvalidOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		entry layerTestEntry
+	}{
+		{"negative UID", layerTestEntry{name: "regular", uid: -1, format: tar.FormatGNU}},
+		{"negative PAX GID", layerTestEntry{typ: tar.TypeDir, name: ".", gid: -2, format: tar.FormatPAX}},
+		{"reserved UID", layerTestEntry{typ: tar.TypeSymlink, name: "link", target: "file", uid: 4294967295, format: tar.FormatGNU}},
+		{"reserved PAX GID", layerTestEntry{name: "f", gid: 4294967295, format: tar.FormatPAX}},
+		{"oversized PAX UID", layerTestEntry{name: "f", uid: 4294967296, format: tar.FormatPAX}},
+		{"oversized PAX GID", layerTestEntry{typ: tar.TypeFifo, name: "fifo", gid: 8589934593, format: tar.FormatPAX}},
+		{"overflowing PAX UID", layerTestEntry{name: "f", uid: 4611686018427387904, format: tar.FormatPAX}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := layerTestRoot(t, layerTestLimits)
+			archive := layerTestTar(t, tc.entry)
+			if tc.name == "overflowing PAX UID" {
+				// Only the PAX payload changes (no header checksum or sizes change).
+				record := []byte("uid=4611686018427387904\n")
+				offset := bytes.Index(archive, record)
+				if offset < 0 {
+					t.Fatal("missing PAX fixture record")
+				}
+				copy(archive[offset:], "uid=9999999999999999999\n")
+			}
+			if err := e.apply(t.Context(), bytes.NewReader(archive), layerTar); err == nil {
+				t.Fatal("accepted out-of-range owner")
+			}
+			layerTestAbsent(t, e, "regular", "link", "f", "fifo")
+		})
+	}
+}
+
+func TestLayerExtractSpecialEntriesRemoveWithoutCreatingParents(t *testing.T) {
+	e := layerTestRoot(t, layerTestLimits)
+	layerTestApply(t, e,
+		layerTestEntry{name: "stable", data: "keep"},
+		layerTestEntry{name: "stale"},
+		layerTestEntry{typ: tar.TypeSymlink, name: "link", target: "stable"},
+		layerTestEntry{typ: tar.TypeDir, name: "tree", mode: 0o555},
+		layerTestEntry{name: "tree/child"},
+	)
+	layerTestApply(t, e,
+		layerTestEntry{typ: tar.TypeChar, name: "stale"},
+		layerTestEntry{typ: tar.TypeBlock, name: "link"},
+		layerTestEntry{typ: tar.TypeFifo, name: "tree"},
+		layerTestEntry{typ: tar.TypeFifo, name: "missing/parent/fifo"},
+		layerTestEntry{typ: tar.TypeFifo, name: "stable/fifo"},
+		layerTestEntry{name: "new", data: "removed in replay order"},
+		layerTestEntry{typ: tar.TypeChar, name: "new"},
+		layerTestEntry{typ: tar.TypeBlock, name: "restored"},
+		layerTestEntry{name: "restored", data: "after special entry"},
+	)
+	layerTestAbsent(t, e, "stale", "link", "tree", "missing", "new")
+	layerTestContents(t, e, "stable", "keep")
+	layerTestContents(t, e, "restored", "after special entry")
+	layerTestOwnership(t, e,
+		FileOwnership{Path: ".", Mode: 0o755},
+		FileOwnership{Path: RuntimeSpecFile, Mode: 0o600},
+		FileOwnership{Path: "restored", Mode: 0o644},
+		FileOwnership{Path: "stable", Mode: 0o644},
+	)
+}
+
+func TestLayerExtractSpecialEntriesRejectSymlinkAncestors(t *testing.T) {
+	for _, typ := range []byte{tar.TypeChar, tar.TypeBlock, tar.TypeFifo} {
+		t.Run(string(typ), func(t *testing.T) {
+			e := layerTestRoot(t, layerTestLimits)
+			layerTestApply(t, e,
+				layerTestEntry{name: "dir/kept", data: "keep"},
+				layerTestEntry{typ: tar.TypeSymlink, name: "alias", target: "/dir"},
+			)
+			archive := layerTestTar(t, layerTestEntry{typ: typ, name: "alias/kept"})
+			if err := e.apply(t.Context(), bytes.NewReader(archive), layerTar); err == nil || !strings.Contains(err.Error(), "not a plain directory") {
+				t.Fatalf("special entry through symlink error = %v", err)
+			}
+			layerTestContents(t, e, "dir/kept", "keep")
+		})
+	}
+}
+
+func layerTestModTime(t *testing.T, e *extractor, name string, want time.Time) {
+	t.Helper()
+	info, err := e.root.Lstat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.ModTime(); !got.Equal(want) {
+		t.Fatalf("modtime of %q = %v; want %v", name, got, want)
+	}
+}
+
+func TestLayerExtractPreservesModTimes(t *testing.T) {
+	e := layerTestRoot(t, layerTestLimits)
+	rootTime := time.Unix(1500000000, 123456789)
+	parentTime := rootTime.Add(time.Second)
+	childTime := rootTime.Add(2 * time.Second)
+	fileTime := rootTime.Add(3 * time.Second)
+	oldTime := rootTime.Add(4 * time.Second)
+	layerTestApply(t, e,
+		layerTestEntry{typ: tar.TypeDir, name: ".", mtime: rootTime, format: tar.FormatPAX},
+		layerTestEntry{typ: tar.TypeDir, name: "parent", mode: 0o555, mtime: parentTime, format: tar.FormatPAX},
+		layerTestEntry{typ: tar.TypeDir, name: "parent/child", mtime: childTime, format: tar.FormatPAX},
+		layerTestEntry{name: "parent/child/old", mtime: oldTime, format: tar.FormatPAX},
+		layerTestEntry{name: "payload", mtime: fileTime, format: tar.FormatPAX},
+		layerTestEntry{typ: tar.TypeDir, name: "replaced", mtime: oldTime, format: tar.FormatPAX},
+	)
+	layerTestModTime(t, e, ".", rootTime)
+	layerTestModTime(t, e, "parent", parentTime)
+	layerTestModTime(t, e, "parent/child", childTime)
+	layerTestModTime(t, e, "parent/child/old", oldTime)
+	layerTestModTime(t, e, "payload", fileTime)
+	layerTestApply(t, e,
+		layerTestEntry{name: "parent/child/.wh..wh..opq"},
+		layerTestEntry{name: "parent/child/new", mtime: oldTime, format: tar.FormatPAX},
+		layerTestEntry{name: "parent/sibling"},
+		layerTestEntry{typ: tar.TypeSymlink, name: "replaced", target: "/payload", mtime: oldTime, format: tar.FormatPAX},
+		layerTestEntry{typ: tar.TypeLink, name: "hard", target: "payload", mtime: oldTime, format: tar.FormatPAX},
+	)
+	layerTestModTime(t, e, ".", rootTime)
+	layerTestModTime(t, e, "parent", parentTime)
+	layerTestModTime(t, e, "parent/child", childTime)
+	layerTestModTime(t, e, "parent/child/new", oldTime)
+	layerTestModTime(t, e, "payload", fileTime)
+	layerTestModTime(t, e, "hard", fileTime)
+	layerTestAbsent(t, e, "parent/child/old")
+
+	layerTestApply(t, e,
+		layerTestEntry{typ: tar.TypeDir, name: "parent", mtime: oldTime, format: tar.FormatPAX},
+		layerTestEntry{typ: tar.TypeDir, name: "parent/child", mtime: oldTime, format: tar.FormatPAX},
+	)
+	layerTestModTime(t, e, "parent", oldTime)
+	layerTestModTime(t, e, "parent/child", oldTime)
+	if err := writeRuntimeSpec(e.root, ImageRuntimeSpec{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.restoreRootModTime(); err != nil {
+		t.Fatal(err)
+	}
+	layerTestModTime(t, e, ".", rootTime)
+}
+
+func TestLayerExtractRejectsReservedRootPaths(t *testing.T) {
+	for _, name := range []string{RuntimeSpecFile, OwnershipFile} {
+		for _, bad := range []layerTestEntry{
+			{name: name},
+			{typ: tar.TypeDir, name: "./" + name + "//."},
+			{typ: tar.TypeSymlink, name: "./" + name, target: "file"},
+			{name: "./" + name + "/./child"},
+			{name: ".//.wh." + name},
+			{name: name + "/.wh..wh..opq"},
+			{name: name + "/.wh.child"},
+		} {
+			t.Run(bad.name, func(t *testing.T) {
+				e := layerTestRoot(t, layerTestLimits)
+				archive := layerTestTar(t, bad)
+				if err := e.apply(t.Context(), bytes.NewReader(archive), layerTar); err == nil || !strings.Contains(err.Error(), "reserved rootfs path") {
+					t.Fatalf("reserved path error = %v", err)
+				}
+				layerTestAbsent(t, e, name)
+			})
+		}
+		e := layerTestRoot(t, layerTestLimits)
+		layerTestApply(t, e, layerTestEntry{name: "dir/" + name, data: "not at root"})
+		layerTestContents(t, e, "dir/"+name, "not at root")
+		layerTestApply(t, e, layerTestEntry{name: "dir/.wh." + name})
+		layerTestAbsent(t, e, "dir/"+name)
 	}
 }
 

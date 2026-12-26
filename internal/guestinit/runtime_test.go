@@ -40,11 +40,12 @@ func runtimeRoot(t *testing.T) *os.Root {
 
 func TestImageDefaultsProtectBootTrust(t *testing.T) {
 	root := runtimeRoot(t)
-	spec := oci.ImageRuntimeSpec{User: "65532:1000", WorkingDir: "/app", Env: map[string]string{
-		"A": "image", "PATH": "/app/bin", "BASH_ENV": "/untrusted", "no_proxy": "*", "E2B_SANDBOX": "override",
+	spec := oci.ImageRuntimeSpec{User: "65532:1000", WorkingDir: "../out", Env: map[string]string{
+		"A": "image", "PATH": "/app/bin", "EMPTY": "", "BASH_ENV": "/untrusted", "no_proxy": "*",
+		"E2B_SANDBOX": "override", "aws_ca_bundle": "/untrusted",
 	}}
-	inherited := []string{"A=kernel", "B=boot=default", "PATH=/bin", "MALFORMED"}
-	protected := []string{"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "NO_PROXY"}
+	inherited := []string{"A=kernel", "B=boot=default", "PATH=/bin", "EMPTY=boot", "MALFORMED"}
+	protected := []string{"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "AWS_CA_BUNDLE", "GIT_SSL_CAINFO", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "NO_PROXY"}
 	for _, key := range protected {
 		inherited = append(inherited, key+"=platform")
 		spec.Env[key] = "untrusted"
@@ -60,7 +61,7 @@ func TestImageDefaultsProtectBootTrust(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.User != spec.User || got.WorkingDir != spec.WorkingDir || got.Env["A"] != "image" || got.Env["B"] != "boot=default" || got.Env["PATH"] != "/app/bin" || got.Env["BASH_ENV"] != "/run/cellglen-rollout.sh" {
+	if got.User != spec.User || got.WorkingDir != "/out" || got.Env["A"] != "image" || got.Env["B"] != "boot=default" || got.Env["PATH"] != "/app/bin" || got.Env["EMPTY"] != "" || got.Env["BASH_ENV"] != "/run/cellglen-rollout.sh" {
 		t.Fatalf("incorrect workload defaults: %+v", got)
 	}
 	for _, key := range protected {
@@ -68,7 +69,7 @@ func TestImageDefaultsProtectBootTrust(t *testing.T) {
 			t.Errorf("protected %s overridden", key)
 		}
 	}
-	for _, key := range []string{"MALFORMED", "E2B_SANDBOX", "no_proxy"} {
+	for _, key := range []string{"MALFORMED", "E2B_SANDBOX", "no_proxy", "aws_ca_bundle"} {
 		if _, exists := got.Env[key]; exists {
 			t.Errorf("image injected %s", key)
 		}
@@ -91,11 +92,11 @@ func TestLegacyAndScratchDefaults(t *testing.T) {
 	if err != nil || spec.User != "" || spec.WorkingDir != "" {
 		t.Fatalf("legacy boot supplanted worker defaults: %+v, %v", spec, err)
 	}
-	if err := root.WriteFile(oci.RuntimeSpecFile, []byte(`{}`), 0600); err != nil {
+	if err := root.WriteFile(oci.RuntimeSpecFile, []byte(`{"entrypoint":null,"cmd":null,"env":null}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	spec, err = Defaults(root, nil)
-	if err != nil || spec.User != "0" || spec.WorkingDir != "/" {
+	if err != nil || spec.User != "0" || spec.WorkingDir != "/" || spec.Entrypoint != nil || spec.Cmd != nil {
 		t.Fatalf("OCI defaults: %+v, %v", spec, err)
 	}
 }
@@ -116,7 +117,12 @@ func TestRejectInvalidGuestHandoff(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, invalid := range []string{`{"workingDir":"../out"}`, `{"env":{"broken=key":"bad"}}`, `{`} {
+	for _, invalid := range []string{
+		`{"workingDir":"/a\u0000/.."}`, `{"workingDir":"relative\tpath"}`,
+		`{"user":"1000:+1"}`, `{"user":"4294967295"}`, `{"exposedPorts":{"65536/tcp":{}}}`,
+		`{"entrypoint":["run", null]}`, `{"cmd":[null]}`, `{"env":{"K":null}}`,
+		`{"env":{"broken=key":"bad"}}`, `{`,
+	} {
 		if err := root.WriteFile(oci.RuntimeSpecFile, []byte(invalid), 0600); err != nil {
 			t.Fatal(err)
 		}

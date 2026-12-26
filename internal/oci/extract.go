@@ -12,19 +12,22 @@ import (
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
 
 const (
 	// .wh.* names are reserved in OCI; archive entries cannot use this as a directory.
-	layerScratch  = ".wh.cellglen-layer"
-	layerMaxDepth = 128
-	layerMaxPath  = 4095 // Linux PATH_MAX excludes the terminating NUL here.
-	layerWindow   = 64 << 20
+	layerScratch        = ".wh.cellglen-layer"
+	layerMaxDepth       = 128
+	layerMaxPath        = 4095 // Linux PATH_MAX excludes the terminating NUL here.
+	layerMaxSymlinkHops = 40
+	layerWindow         = 64 << 20
 )
 
 var (
@@ -40,6 +43,35 @@ type extractor struct {
 	totalBytes int64
 	files      int
 	symlinks   map[string]string
+	ownership  map[string]layerOwnership
+	dirTimes   map[string]time.Time
+}
+
+type layerOwnership struct {
+	uid, gid uint32
+	mode     os.FileMode
+}
+
+// ownershipManifest describes the published rootfs, including the runtime
+// spec added by the caller. It records guest metadata without host chowns.
+func (e *extractor) ownershipManifest() []FileOwnership {
+	manifest := make([]FileOwnership, 0, len(e.ownership)+2)
+	if _, explicit := e.ownership["."]; !explicit {
+		manifest = append(manifest, FileOwnership{Path: ".", Mode: 0o755})
+	}
+	manifest = append(manifest, FileOwnership{Path: RuntimeSpecFile, Mode: 0o600})
+	for name, owner := range e.ownership {
+		manifest = append(manifest, FileOwnership{Path: name, UID: owner.uid, GID: owner.gid, Mode: owner.mode})
+	}
+	slices.SortFunc(manifest, func(a, b FileOwnership) int { return strings.Compare(a.Path, b.Path) })
+	return manifest
+}
+
+func (e *extractor) restoreRootModTime() error {
+	if mtime, ok := e.dirTimes["."]; ok {
+		return e.root.Chtimes(".", mtime, mtime)
+	}
+	return nil
 }
 
 func (e *extractor) apply(ctx context.Context, blob io.Reader, mediaType string) (err error) {
@@ -142,7 +174,8 @@ type layerEntry struct {
 	name   string
 	target string
 	kind   byte
-	mode   os.FileMode
+	owner  layerOwnership
+	mtime  time.Time
 }
 
 type layerWhiteout struct {
@@ -228,6 +261,14 @@ func (l *layerChanges) readEntry(raw *layerByteReader, archive *tar.Reader, h *t
 	if h.Typeflag != tar.TypeDir && (name == "." || strings.HasSuffix(h.Name, "/")) {
 		return errors.New("invalid non-directory path")
 	}
+	uid, err := layerID(h.Uid, h.PAXRecords["uid"])
+	if err != nil {
+		return fmt.Errorf("invalid UID: %w", err)
+	}
+	gid, err := layerID(h.Gid, h.PAXRecords["gid"])
+	if err != nil {
+		return fmt.Errorf("invalid GID: %w", err)
+	}
 	parent, leaf := path.Split(name)
 	if strings.HasPrefix(leaf, ".wh.") {
 		if h.Typeflag != tar.TypeReg || h.Size != 0 {
@@ -238,33 +279,39 @@ func (l *layerChanges) readEntry(raw *layerByteReader, archive *tar.Reader, h *t
 			leaf = ""
 		} else if leaf == "" || leaf == "." || leaf == ".." || strings.HasPrefix(leaf, ".wh.") {
 			return errors.New("invalid whiteout target")
+		} else if parent == "" && reservedLayerPath(leaf) {
+			return errors.New("whiteout targets a reserved rootfs path")
 		}
 		l.whiteouts = append(l.whiteouts, layerWhiteout{strings.TrimSuffix(parent, "/"), leaf})
 		return nil
 	}
 
-	entry := layerEntry{name: name, kind: h.Typeflag, mode: os.FileMode(h.Mode) & os.ModePerm}
+	entry := layerEntry{
+		name:  name,
+		kind:  h.Typeflag,
+		owner: layerOwnership{uid: uid, gid: gid, mode: os.FileMode(h.Mode).Perm()},
+	}
 	if entry.kind != tar.TypeReg && entry.kind != tar.TypeGNUSparse && h.Size != 0 {
 		return errors.New("non-regular entry has a data size")
 	}
 	switch entry.kind {
 	case tar.TypeDir:
-		if name == "." {
-			return nil // The caller's root itself remains private.
-		}
+		entry.mtime = h.ModTime
 		if h.Mode&0o1000 != 0 {
-			entry.mode |= os.ModeSticky
+			entry.owner.mode |= os.ModeSticky
 		}
-		if l.explicitDirs == nil {
-			l.explicitDirs = make(map[string]struct{})
+		if name != "." {
+			if l.explicitDirs == nil {
+				l.explicitDirs = make(map[string]struct{})
+			}
+			l.explicitDirs[name] = struct{}{}
 		}
-		l.explicitDirs[name] = struct{}{}
 	case tar.TypeSymlink:
-		if err := layerSymlinkTarget(name, h.Linkname); err != nil {
+		entry.target, err = layerSymlinkTarget(name, h.Linkname)
+		if err != nil {
 			return err
 		}
-		entry.target = h.Linkname
-		if h.PAXRecords["linkpath"] != "" {
+		if h.PAXRecords["linkpath"] != "" && entry.target == h.Linkname {
 			entry.target = strings.Clone(entry.target)
 		}
 	case tar.TypeLink:
@@ -283,12 +330,12 @@ func (l *layerChanges) readEntry(raw *layerByteReader, archive *tar.Reader, h *t
 		// Copy the logical data rather than using an optimized sparse-file seek:
 		// all logically expanded bytes, including holes, must fit the budget.
 		before := raw.remaining
-		if err := l.stageFile(archive, entry.mode, buf); err != nil {
+		if err := l.stageFile(archive, entry.owner.mode, h.ModTime, buf); err != nil {
 			return err
 		}
 		raw.remaining -= h.Size - (before - raw.remaining)
 	case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
-		return nil // Never materialize special files.
+		// Replay only the removal of any old node at this path.
 	default:
 		return fmt.Errorf("unsupported tar entry type %q", h.Typeflag)
 	}
@@ -296,7 +343,24 @@ func (l *layerChanges) readEntry(raw *layerByteReader, archive *tar.Reader, h *t
 	return nil
 }
 
-func (l *layerChanges) stageFile(archive *tar.Reader, mode os.FileMode, buf []byte) error {
+func layerID(id int, pax string) (uint32, error) {
+	n := int64(id)
+	if pax != "" {
+		// archive/tar casts the parsed PAX value to int. Validate the
+		// original number rather than relying on that conversion.
+		var err error
+		n, err = strconv.ParseInt(pax, 10, 64)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if n < 0 || n >= 1<<32-1 {
+		return 0, errors.New("out of range")
+	}
+	return uint32(n), nil
+}
+
+func (l *layerChanges) stageFile(archive *tar.Reader, mode os.FileMode, mtime time.Time, buf []byte) error {
 	if !l.staging {
 		if err := l.root.Mkdir(layerScratch, 0o700); err != nil {
 			return err
@@ -306,7 +370,8 @@ func (l *layerChanges) stageFile(archive *tar.Reader, mode os.FileMode, buf []by
 		}
 		l.staging = true
 	}
-	f, err := l.root.OpenFile(layerTempFile(len(l.entries)), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	name := layerTempFile(len(l.entries))
+	f, err := l.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -319,7 +384,11 @@ func (l *layerChanges) stageFile(archive *tar.Reader, mode os.FileMode, buf []by
 	if err != nil {
 		return err
 	}
-	return closeErr
+	if closeErr != nil {
+		return closeErr
+	}
+	// Update the newly created regular file while it is still in scratch.
+	return l.root.Chtimes(name, mtime, mtime)
 }
 
 func layerTempFile(i int) string { return layerScratch + "/" + strconv.Itoa(i) }
@@ -342,6 +411,9 @@ func layerPath(name string) (string, error) {
 		}
 	}
 	name = path.Clean(name)
+	if reservedLayerPath(name) {
+		return "", errors.New("reserved rootfs path")
+	}
 	parent, _ := path.Split(name)
 	for part := range strings.SplitSeq(parent, "/") {
 		if strings.HasPrefix(part, ".wh.") {
@@ -351,9 +423,23 @@ func layerPath(name string) (string, error) {
 	return name, nil
 }
 
-func layerSymlinkTarget(name, target string) error {
-	if target == "" || len(target) > layerMaxPath || strings.HasPrefix(target, "/") || strings.ContainsAny(target, "\x00\\") {
-		return errors.New("invalid symlink target")
+func reservedLayerPath(name string) bool {
+	first, _, _ := strings.Cut(name, "/")
+	return first == RuntimeSpecFile || first == OwnershipFile
+}
+
+func layerSymlinkTarget(name, target string) (string, error) {
+	if target == "" || len(target) > layerMaxPath || strings.ContainsAny(target, "\x00\\") {
+		return "", errors.New("invalid symlink target")
+	}
+	if strings.HasPrefix(target, "/") {
+		// Clean in guest-root coordinates (so '..' clamps at '/') and
+		// encode the result relative to the link's real parent directory.
+		var err error
+		target, err = filepath.Rel("/"+path.Dir(name), path.Clean("/"+target))
+		if err != nil || len(target) > layerMaxPath {
+			return "", errors.New("invalid rebased symlink target")
+		}
 	}
 	depth := strings.Count(name, "/")
 	for part := range strings.SplitSeq(target, "/") {
@@ -362,13 +448,13 @@ func layerSymlinkTarget(name, target string) error {
 		case "..":
 			depth--
 			if depth < 0 {
-				return errors.New("symlink escapes layer root")
+				return "", errors.New("symlink escapes layer root")
 			}
 		default:
 			depth++
 		}
 	}
-	return nil
+	return target, nil
 }
 
 func (l *layerChanges) replay() error {
@@ -379,6 +465,9 @@ func (l *layerChanges) replay() error {
 	// deletions run first so a nested whiteout never traverses a removed path.
 	slices.SortFunc(l.whiteouts, func(a, b layerWhiteout) int { return strings.Compare(a.parent, b.parent) })
 	l.dirs = make(map[string]os.FileMode)
+	if l.ownership == nil {
+		l.ownership = make(map[string]layerOwnership)
+	}
 	for _, w := range l.whiteouts {
 		if err := l.whiteout(w); err != nil {
 			return fmt.Errorf("whiteout %q: %w", path.Join(w.parent, w.leaf), err)
@@ -411,7 +500,10 @@ func (l *layerChanges) replay() error {
 			return err
 		}
 	}
-	return l.restoreModes()
+	if err := l.restoreDirectories(); err != nil {
+		return err
+	}
+	return l.restoreRootModTime()
 }
 
 func (l *layerChanges) whiteout(w layerWhiteout) error {
@@ -447,14 +539,33 @@ func (l *layerChanges) whiteout(w layerWhiteout) error {
 }
 
 func (l *layerChanges) install(i int, e layerEntry) error {
+	switch e.kind {
+	case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
+		if err := l.parents(e.name, false); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		return l.remove(e.name)
+	}
 	if err := l.parents(e.name, true); err != nil {
 		return err
 	}
 	if e.kind == tar.TypeDir {
-		if err := l.directory(e.name, true, true); err != nil {
-			return err
+		// The staging root remains private; only its guest ownership and
+		// mode are recorded here.
+		if e.name != "." {
+			if err := l.directory(e.name, true, true); err != nil {
+				return err
+			}
+			l.dirs[e.name] = e.owner.mode
 		}
-		l.dirs[e.name] = e.mode
+		if l.dirTimes == nil {
+			l.dirTimes = make(map[string]time.Time)
+		}
+		l.dirTimes[e.name] = e.mtime
+		l.ownership[e.name] = e.owner
 		return nil
 	}
 	if e.kind == tar.TypeLink {
@@ -468,15 +579,20 @@ func (l *layerChanges) install(i int, e layerEntry) error {
 		if !info.Mode().IsRegular() {
 			return errors.New("hardlink target is not a regular file")
 		}
+		e.owner = l.ownership[e.target]
 	}
 	if err := l.remove(e.name); err != nil {
 		return err
 	}
 	switch e.kind {
 	case tar.TypeReg:
-		return l.root.Rename(layerTempFile(i), e.name)
+		if err := l.root.Rename(layerTempFile(i), e.name); err != nil {
+			return err
+		}
 	case tar.TypeLink:
-		return l.root.Link(e.target, e.name)
+		if err := l.root.Link(e.target, e.name); err != nil {
+			return err
+		}
 	case tar.TypeSymlink:
 		if err := l.root.Symlink(e.target, e.name); err != nil {
 			return err
@@ -487,6 +603,7 @@ func (l *layerChanges) install(i int, e layerEntry) error {
 		l.symlinks[e.name] = e.target
 		l.linksChanged = true
 	}
+	l.ownership[e.name] = e.owner
 	return nil
 }
 
@@ -552,6 +669,7 @@ func (l *layerChanges) directory(name string, create, replace bool) error {
 		return err
 	}
 	l.dirs[name] = 0o755
+	l.ownership[name] = layerOwnership{mode: 0o755}
 	return nil
 }
 
@@ -574,11 +692,16 @@ func (l *layerChanges) remove(name string) error {
 			return err
 		}
 		delete(l.dirs, name)
+		delete(l.dirTimes, name)
 	} else if info.Mode()&os.ModeSymlink != 0 {
 		delete(l.symlinks, name)
 		l.linksChanged = true
 	}
-	return l.root.Remove(name)
+	if err := l.root.Remove(name); err != nil {
+		return err
+	}
+	delete(l.ownership, name)
+	return nil
 }
 
 func (l *layerChanges) removeChildren(name string) error {
@@ -606,10 +729,10 @@ func (l *layerChanges) removeChildren(name string) error {
 	}
 }
 
-func (l *layerChanges) restoreModes() error {
+func (l *layerChanges) restoreDirectories() error {
 	var changed []string
 	for name, mode := range l.dirs {
-		if mode != os.ModeDir {
+		if _, timed := l.dirTimes[name]; timed || mode != os.ModeDir {
 			changed = append(changed, name)
 		}
 	}
@@ -618,55 +741,92 @@ func (l *layerChanges) restoreModes() error {
 		if err := l.ctx.Err(); err != nil {
 			return err
 		}
-		if err := l.root.Chmod(name, l.dirs[name]); err != nil {
+		// The cache contains only checked plain directories and removal
+		// invalidates it before any replacement. No symlinks are followed.
+		if mtime, ok := l.dirTimes[name]; ok {
+			if err := l.root.Chtimes(name, mtime, mtime); err != nil {
+				return err
+			}
+		}
+		if mode := l.dirs[name]; mode != os.ModeDir {
+			if err := l.root.Chmod(name, mode); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// A missing cache entry is unseen, zero hops is visiting, and positive hops
+// is resolved. A resolved entry counts every traversal, including reuse.
+type layerLinkResolution struct {
+	path string
+	hops int
+}
+
+func (l *layerChanges) validateSymlinks() error {
+	if len(l.symlinks) == 0 {
+		return nil
+	}
+	cache := make(map[string]layerLinkResolution, len(l.symlinks))
+	for name, target := range l.symlinks {
+		if _, err := l.resolveSymlink(cache, name, target, 1); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (l *layerChanges) validateSymlinks() error {
-	for name, target := range l.symlinks {
-		if err := l.ctx.Err(); err != nil {
-			return err
-		}
-		dir := path.Dir(name)
-		followed := 1
-		for target != "" {
-			part, rest, _ := strings.Cut(target, "/")
-			target = rest
-			switch part {
-			case "", ".":
-				continue
-			case "..":
-				if dir == "." {
-					return fmt.Errorf("symlink %q escapes layer root", name)
-				}
-				dir = path.Dir(dir)
-				continue
-			}
-			next := part
-			if dir != "." {
-				next = dir + "/" + part
-			}
-			if len(next) > layerMaxPath {
-				return fmt.Errorf("symlink %q resolves to an overlong path", name)
-			}
-			link, ok := l.symlinks[next]
-			if !ok {
-				dir = next
-				continue
-			}
-			followed++
-			if followed > 40 {
-				return fmt.Errorf("symlink %q has a loop or too many hops", name)
-			}
-			// Expand links before processing '..' in the unresolved suffix.
-			if target != "" {
-				link += "/" + target
-			}
-			target = link
-		}
+func (l *layerChanges) resolveSymlink(cache map[string]layerLinkResolution, name, target string, depth int) (layerLinkResolution, error) {
+	if err := l.ctx.Err(); err != nil {
+		return layerLinkResolution{}, err
 	}
-	return nil
+	// Bound recursion even before any traversal counts have been memoized.
+	if depth > layerMaxSymlinkHops {
+		return layerLinkResolution{}, fmt.Errorf("symlink %q has too many hops", name)
+	}
+	if result, ok := cache[name]; ok {
+		if result.hops == 0 {
+			return layerLinkResolution{}, fmt.Errorf("symlink %q has a loop", name)
+		}
+		return result, nil
+	}
+	cache[name] = layerLinkResolution{}
+	result := layerLinkResolution{path: path.Dir(name), hops: 1}
+	for part := range strings.SplitSeq(target, "/") {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			if result.path == "." {
+				return layerLinkResolution{}, fmt.Errorf("symlink %q escapes layer root", name)
+			}
+			result.path = path.Dir(result.path)
+			continue
+		}
+		next := part
+		if result.path != "." {
+			next = result.path + "/" + part
+		}
+		if len(next) > layerMaxPath {
+			return layerLinkResolution{}, fmt.Errorf("symlink %q resolves to an overlong path", name)
+		}
+		link, ok := l.symlinks[next]
+		if !ok {
+			result.path = next
+			continue
+		}
+		// Resolve the link before applying any '..' in this target's suffix.
+		child, err := l.resolveSymlink(cache, next, link, depth+1)
+		if err != nil {
+			return layerLinkResolution{}, err
+		}
+		result.hops += child.hops
+		if result.hops > layerMaxSymlinkHops {
+			return layerLinkResolution{}, fmt.Errorf("symlink %q has too many hops", name)
+		}
+		result.path = child.path
+	}
+	cache[name] = result
+	return result, nil
 }
