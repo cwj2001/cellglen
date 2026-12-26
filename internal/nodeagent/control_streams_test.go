@@ -8,6 +8,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -245,7 +246,62 @@ func TestNodeIdentityWatchDoesNotImportTrust(t *testing.T) {
 	unknown.Revision, unknown.SignerKeyID = 2, "unknown"
 	mustOK(t, unknown.Sign(unknownKey))
 	await("1").reply <- unknown
-	await("1")
+	for _, tc := range []struct {
+		issuedAt  time.Time
+		expiresAt *time.Time
+	}{
+		{issuedAt: time.Now().Add(-10 * time.Minute)},
+		{issuedAt: time.Now().Add(2 * controlstreams.MaxClockSkew)},
+		{issuedAt: time.Now().Add(-10 * time.Minute), expiresAt: new(time.Now().Add(-9 * time.Minute))},
+	} {
+		stale := trusted
+		stale.Revision, stale.IssuedAt, stale.ExpiresAt = 2, tc.issuedAt, tc.expiresAt
+		stale.FencedIncarnations = map[string]string{h.cfg.ID: h.agent.Incarnation()}
+		mustOK(t, stale.Sign(trustedKey))
+		await("1").reply <- stale
+	}
+	fresh := trusted
+	fresh.Revision, fresh.ExpiresAt = 2, new(trusted.IssuedAt.Add(controlstreams.IdentitySnapshotTTL))
+	mustOK(t, fresh.Sign(trustedKey))
+	await("1").reply <- fresh
+	await("2")
+	if h.agent.selfFenced.Load() {
+		t.Fatal("a stale or future wire snapshot fenced the current incarnation")
+	}
+}
+
+func TestNodeHonorsExpiredSignedLKGFenceAtBoot(t *testing.T) {
+	h := streamHarness(t)
+	pub, key, err := ed25519.GenerateKey(nil)
+	mustOK(t, err)
+	h.cfg.StreamVerifyKeys = map[string]string{"primary": base64.StdEncoding.EncodeToString(pub)}
+	h.start()
+	waitBalloonCapacity(t, h.agent)
+	i, err := h.agent.Create(t.Context(), h.request())
+	mustOK(t, err)
+	snapshot := controlstreams.IdentityTopologySnapshot{
+		SchemaVersion: 1, ClusterID: h.cfg.ClusterID, Revision: 1,
+		IssuedAt: time.Now().Add(-10 * time.Minute), ExpiresAt: new(time.Now().Add(-9 * time.Minute)),
+		ControlPlaneURLs:     []string{h.cfg.ControlPlaneURL},
+		ControllerIdentities: []controlstreams.RoleIdentity{{CommonName: h.cfg.ControllerIdentity}},
+		FencedIncarnations:   map[string]string{h.cfg.ID: h.agent.Incarnation()},
+		SignerKeyID:          "primary",
+	}
+	mustOK(t, snapshot.Sign(key))
+	lkg := h.agent.cfg.LKGDir
+	h.stop()
+	mustOK(t, controlstreams.SaveLKG(lkg, identityFile, snapshot))
+
+	reopened, err := New(h.cfg, h.engine, h.resources)
+	if reopened != nil {
+		reopened.Close()
+	}
+	if !errors.Is(err, errControllerNodeFenced) {
+		t.Fatalf("expected durable fence from expired authenticated LKG, got %v", err)
+	}
+	if alive, err := h.engine.IsRunning(t.Context(), i); alive || err != nil {
+		t.Fatalf("expired authenticated LKG fence retained its VM: alive=%v err=%v", alive, err)
+	}
 }
 
 func TestNodeStreamVerifyKeysCannotEnableOnReload(t *testing.T) {

@@ -168,7 +168,7 @@ func (a *Agent) refreshBrokerCA(ctx context.Context, b *egressBrokerRuntime, s *
 	// Authorize against the live slot and READY lease under the same lock as
 	// data-stream custody, not just a SID or a stale listener snapshot.
 	binding := s.caBinding
-	if a.closed || b.closed || ctx.Err() != nil || b.sessions[s.sandboxID] != s || binding == nil || binding.caAttempt != nil ||
+	if a.closed || a.selfFenced.Load() || b.closed || ctx.Err() != nil || b.sessions[s.sandboxID] != s || binding == nil || binding.caAttempt != nil ||
 		b.listeners[binding.receipt.Birth] != binding || a.active[s.sandboxID] || a.egressIntegrityFencedLocked(s.sandboxID) {
 		b.mu.Unlock()
 		a.mu.Unlock()

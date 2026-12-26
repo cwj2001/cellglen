@@ -79,6 +79,7 @@ type asyncCreate struct {
 	imported        *checkpointImport
 	storage         core.Storage
 	credentials     []egressbroker.DynamicRoute
+	brokerAdmission *egressbroker.RouteAdmission
 	build           *templateBuildWait
 	releaseSlot     func()
 	releaseTemplate func()
@@ -435,6 +436,7 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 	a.foregroundCreates.Add(1)
 	defer a.foregroundCreates.Add(-1)
 	i.State = "starting"
+	q.brokerAdmission = job.brokerAdmission
 	out := a.runAdmitted(ctx, q, i, job.snapshot, admittedOperation{
 		storage: job.storage, imported: job.imported, credentials: job.credentials,
 		related: job.snapshot.ID, accepted: pending(), demand: job.startupDemand,

@@ -47,9 +47,13 @@ func (a *Agent) suspension(id string) (suspensionRecord, error) {
 }
 
 func (a *Agent) suspensionContext(ctx context.Context, id string) (suspensionRecord, error) {
+	return readSuspension(ctx, a.journal.reader(), id)
+}
+
+func readSuspension(ctx context.Context, db *sql.DB, id string) (suspensionRecord, error) {
 	var raw []byte
 	var r suspensionRecord
-	err := a.journal.db.QueryRowContext(ctx, "SELECT value FROM authority WHERE key=?", "suspension:"+id).Scan(&raw)
+	err := db.QueryRowContext(ctx, "SELECT value FROM authority WHERE key=?", "suspension:"+id).Scan(&raw)
 	if err == nil {
 		r, err = decodeSuspensionAuthority(raw)
 	}
@@ -122,7 +126,7 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		a.mu.Unlock()
 		return refused("closed")
 	}
-	if reason := a.effectiveAdmissionFenceLocked(); q.Operation == "resume" && (reason == AdmissionFenceNodeFenced || reason == AdmissionFenceBootVerify) {
+	if reason := a.effectiveAdmissionFenceLocked(); reason == AdmissionFenceNodeFenced || q.Operation == "resume" && reason == AdmissionFenceBootVerify {
 		a.mu.Unlock()
 		return refused(reason)
 	}
@@ -181,6 +185,20 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		a.mu.Unlock()
 		return suspensionResponse(i, "suspension-pending")
 	}
+	parent := ctx
+	ctx, op := a.beginFencedOpLocked(ctx, i.ID)
+	if op == nil {
+		a.mu.Unlock()
+		return refused(AdmissionFenceNodeFenced)
+	}
+	defer func() {
+		a.finishFencedOp(i.ID, op)
+		// Best-effort backing retirement starts a separate claim only after
+		// this operation's exclusive lifetime is complete.
+		if q.Operation == "resume" && resp.Instance != nil && resp.Instance.State == "running" && !a.selfFenced.Load() {
+			a.releaseUnreferencedBackingsForInstance(parent, i.ID)
+		}
+	}()
 	r, recordErr := a.suspension(i.ID)
 	if recordErr != nil && !errors.Is(recordErr, sql.ErrNoRows) {
 		a.mu.Unlock()
@@ -188,7 +206,7 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 	}
 	var dg, operationPhase string
 	var originalIntent []byte
-	err = a.journal.db.QueryRow("SELECT o.digest,o.phase,i.payload FROM operations o LEFT JOIN intents i ON i.key=o.key WHERE o.key=?", q.Key).Scan(&dg, &operationPhase, &originalIntent)
+	err = a.journal.reader().QueryRowContext(ctx, "SELECT o.digest,o.phase,i.payload FROM operations o LEFT JOIN intents i ON i.key=o.key WHERE o.key=?", q.Key).Scan(&dg, &operationPhase, &originalIntent)
 	if err == nil {
 		original, valid := acceptedCommand(originalIntent, dg, q)
 		if !valid || r.Key != q.Key || r.Digest != dg {
@@ -203,7 +221,7 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 			}
 			var raw []byte
 			var out response
-			err = a.journal.db.QueryRow("SELECT result FROM operations WHERE key=?", q.Key).Scan(&raw)
+			err = a.journal.reader().QueryRowContext(ctx, "SELECT result FROM operations WHERE key=?", q.Key).Scan(&raw)
 			if err != nil || json.Unmarshal(raw, &out) != nil {
 				out = pending()
 			}
@@ -309,7 +327,7 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 			a.mu.Unlock()
 			return refused("operation_conflict")
 		}
-		tx, e := a.journal.db.Begin()
+		tx, e := a.journal.db.BeginTx(ctx, nil)
 		if e != nil {
 			a.mu.Unlock()
 			return pending()
@@ -353,6 +371,9 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		if markSuspensionPending(tx, i, settling) != nil {
 			return abort()
 		}
+		if a.selfFenced.Load() {
+			return abort()
+		}
 		a.invalidateDataStreamsLocked(i.ID)
 		commitErr := error(nil)
 		if a.journal.commitAdmission == nil {
@@ -382,20 +403,17 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 			a.reservedSnapshots[r.SnapshotID] = true
 		}
 	}
-	a.active[i.ID] = true
 	if q.Operation == "resume" {
 		ctx = a.withPublishedTCPRangesLocked(ctx)
 	}
 	a.mu.Unlock()
 	defer func() {
-		if q.Operation == "resume" && resp.Instance != nil && resp.Instance.State == "running" {
+		if q.Operation == "resume" && resp.Instance != nil && resp.Instance.State == "running" && !a.selfFenced.Load() {
 			a.deflateForWake(ctx, i.ID)
 		}
-		a.mu.Lock()
-		delete(a.active, i.ID)
-		a.mu.Unlock()
-		if q.Operation == "resume" && resp.Instance != nil && resp.Instance.State == "running" {
-			a.releaseUnreferencedBackingsForInstance(ctx, i.ID)
+		if a.selfFenced.Load() {
+			a.retireSandboxBrokerSession(i.ID)
+			resp = suspensionResponse(i, "suspension-pending")
 		}
 	}()
 	run, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
@@ -456,6 +474,9 @@ func logSuspensionFailure(ctx context.Context, i core.Instance, key, stage, reas
 func (a *Agent) suspensionStage(ctx context.Context, q command, i core.Instance, r *suspensionRecord, stage string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.selfFenced.Load() {
+		return errControllerNodeFenced
+	}
 	current, err := a.suspension(i.ID)
 	var phase string
 	reason := ""
@@ -463,7 +484,7 @@ func (a *Agent) suspensionStage(ctx context.Context, q command, i core.Instance,
 		reason = "stage-authority-read"
 	} else if current.Key != q.Key || current.Digest != digest(q) || current.PreviousKey != r.PreviousKey {
 		reason = "stage-cycle-conflict"
-	} else if err = a.journal.db.QueryRow("SELECT phase FROM bindings WHERE id=?", i.ID).Scan(&phase); err != nil {
+	} else if err = a.journal.reader().QueryRowContext(ctx, "SELECT phase FROM bindings WHERE id=?", i.ID).Scan(&phase); err != nil {
 		reason = "stage-binding-read"
 	} else if phase == "cancelling" || phase == "removed" || phase == "removing" || phase == "cancelled" {
 		reason = "stage-cancelled-or-terminal"
@@ -484,7 +505,7 @@ func (a *Agent) suspensionStage(ctx context.Context, q command, i core.Instance,
 			return err
 		}
 	}
-	tx, err := a.journal.db.Begin()
+	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		logSuspensionFailure(ctx, i, q.Key, stage, "stage-transaction-begin", err)
 		return err
@@ -507,6 +528,9 @@ func (a *Agent) suspensionStage(ctx context.Context, q command, i core.Instance,
 		logSuspensionFailure(ctx, i, q.Key, stage, "stage-authority-write", err)
 		return err
 	}
+	if a.selfFenced.Load() {
+		return errControllerNodeFenced
+	}
 	if err = tx.Commit(); err == nil {
 		*r = next
 	} else {
@@ -521,7 +545,10 @@ func (a *Agent) finishSuspension(ctx context.Context, q command, i core.Instance
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	tx, err := a.journal.db.Begin()
+	if a.selfFenced.Load() {
+		return suspensionResponse(i, "suspension-pending")
+	}
+	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		logSuspensionFailure(ctx, i, q.Key, phase, "finish-transaction-begin", err)
 		return pending()
@@ -586,6 +613,9 @@ func (a *Agent) finishSuspension(ctx context.Context, q command, i core.Instance
 	if err != nil {
 		return pending()
 	}
+	if a.selfFenced.Load() {
+		return suspensionResponse(i, "suspension-pending")
+	}
 	if err = tx.Commit(); err != nil {
 		logSuspensionFailure(ctx, i, q.Key, phase, "finish-commit", err)
 		return pending()
@@ -630,6 +660,17 @@ func (a *Agent) proveSuspensionAbsent(ctx context.Context, i core.Instance) bool
 		ProveInstanceAbsent(context.Context, string) error
 	})
 	return ok && proof.ProveInstanceAbsent(ctx, i.ID) == nil && a.resources.ConfirmAbsent(i.ID, a.entityHome(i.ID)) == nil
+}
+
+// The sealed session is a live publication even when native restore has not
+// yet started. The tracked caller retires it if fencing races the publication.
+func (a *Agent) restoreSuspensionBrokerSession(i core.Instance, sealed []byte) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.selfFenced.Load() {
+		return errControllerNodeFenced
+	}
+	return a.restoreSealedDynamicRoutes(i.ID, i.Egress.CredentialRoutes, sealed)
 }
 
 func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instance, r suspensionRecord, backend worker.SuspensionEngine, mutate bool) response {
@@ -714,6 +755,8 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 				// the paused VM and restore its binding before releasing wake.
 				run, stop := context.WithTimeout(a.lifeCtx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
 				defer stop()
+				run, stopFence := a.withFenceCancellation(run)
+				defer stopFence()
 				bounded, cancel := a.suspensionBoundedContext(run, i)
 				defer cancel()
 				if out, ok := a.unwindPreCaptureHibernate(bounded, q, i, r, backend, storage, "execution_failed"); ok {
@@ -783,6 +826,9 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 				var stop context.CancelFunc
 				ctx, stop = context.WithDeadline(context.WithoutCancel(ctx), deadline)
 				defer stop()
+				var stopFence context.CancelFunc
+				ctx, stopFence = a.withFenceCancellation(ctx)
+				defer stopFence()
 			}
 			ref, err := backend.CaptureSuspended(ctx, i, r.SnapshotID, intent)
 			if err != nil || ref != "platform-"+r.SnapshotID+":capture" {
@@ -860,7 +906,7 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 				return unknown()
 			}
 			if r.Origin == "paused" {
-				if err := a.restoreSealedDynamicRoutes(i.ID, i.Egress.CredentialRoutes, r.SealedDynamicRoutes); err != nil {
+				if err := a.restoreSuspensionBrokerSession(i, r.SealedDynamicRoutes); err != nil {
 					return a.finishSuspension(ctx, q, i, r, "paused", true)
 				}
 				if !stage("resume-intent") {
@@ -874,7 +920,7 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 				if !ok || !a.proveCheckpointArtifact(ctx, s) {
 					return unknown()
 				}
-				if err := a.restoreSealedDynamicRoutes(i.ID, i.Egress.CredentialRoutes, r.SealedDynamicRoutes); err != nil {
+				if err := a.restoreSuspensionBrokerSession(i, r.SealedDynamicRoutes); err != nil {
 					return a.finishSuspension(ctx, q, i, r, "hibernated", true)
 				}
 				restore, err := a.resumeVolumes(ctx, i.ID)
@@ -882,7 +928,13 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 					a.retireSandboxBrokerSession(i.ID)
 					return a.finishSuspension(ctx, q, i, r, "hibernated", true)
 				}
+				if restore.Err() != nil || a.selfFenced.Load() {
+					return unknown()
+				}
 				if err = backend.RestoreSuspended(restore, i, storage, s, intent); err != nil {
+					if a.selfFenced.Load() {
+						return unknown()
+					}
 					var cleanup interface{ CleanupComplete() bool }
 					if errors.As(err, &cleanup) && cleanup.CleanupComplete() && a.proveSuspensionAbsent(ctx, i) && a.releaseSandboxVolumes(ctx, i.ID, true, true) == nil {
 						a.retireSandboxBrokerSession(i.ID)
@@ -894,6 +946,9 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 		}
 		if r.Stage == "resume-intent" {
 			if mutate {
+				if ctx.Err() != nil || a.selfFenced.Load() {
+					return unknown()
+				}
 				if err := backend.ResumeResident(ctx, i, storage, intent); err != nil {
 					logSuspensionFailure(ctx, i, q.Key, r.Stage, "worker-resume", err)
 					return unknown()
@@ -979,10 +1034,11 @@ func (a *Agent) unwindPreCaptureHibernate(ctx context.Context, q command, i core
 		// expired or cancelled sandbox is never resumed and abandoned running.
 		a.mu.Lock()
 		var curPhase string
-		curErr := a.journal.db.QueryRow("SELECT phase FROM bindings WHERE id=?", i.ID).Scan(&curPhase)
+		curErr := a.journal.reader().QueryRowContext(ctx, "SELECT phase FROM bindings WHERE id=?", i.ID).Scan(&curPhase)
 		expired := a.instanceExpired(i)
+		fenced := a.selfFenced.Load()
 		a.mu.Unlock()
-		if curErr != nil || curPhase == "cancelling" || curPhase == "removing" || curPhase == "removed" || curPhase == "cancelled" || expired {
+		if curErr != nil || curPhase == "cancelling" || curPhase == "removing" || curPhase == "removed" || curPhase == "cancelled" || expired || fenced {
 			return response{}, false
 		}
 		unwindKey := "resume:" + i.ID + ":unwind-" + digestPayload([]byte(q.Key))[:16]
@@ -1028,12 +1084,15 @@ func (a *Agent) unwindPreCaptureHibernate(ctx context.Context, q command, i core
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.selfFenced.Load() {
+		return response{}, false
+	}
 	current, err := a.suspension(i.ID)
 	var phase string
 	if err != nil || current.Key != q.Key || current.Digest != digest(q) || current.PreviousKey != r.PreviousKey {
 		return response{}, false
 	}
-	if a.journal.db.QueryRow("SELECT phase FROM bindings WHERE id=?", i.ID).Scan(&phase) != nil || phase == "cancelling" || phase == "removing" || phase == "removed" || phase == "cancelled" || a.instanceExpired(i) {
+	if a.journal.reader().QueryRowContext(ctx, "SELECT phase FROM bindings WHERE id=?", i.ID).Scan(&phase) != nil || phase == "cancelling" || phase == "removing" || phase == "removed" || phase == "cancelled" || a.instanceExpired(i) {
 		return response{}, false
 	}
 	payload, _ := json.Marshal(next)
@@ -1042,7 +1101,7 @@ func (a *Agent) unwindPreCaptureHibernate(ctx context.Context, q command, i core
 		logSuspensionFailure(ctx, i, q.Key, targetPhase, "pre-capture-witness-write", err)
 		return response{}, false
 	}
-	tx, err := a.journal.db.Begin()
+	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return response{}, false
 	}
@@ -1070,6 +1129,9 @@ func (a *Agent) unwindPreCaptureHibernate(ctx context.Context, q command, i core
 	}
 	outRaw, _ := json.Marshal(out)
 	if _, err = tx.Exec("UPDATE operations SET result=?,phase='done' WHERE key=? AND digest=? AND phase='pending'", outRaw, q.Key, digest(q)); err != nil {
+		return response{}, false
+	}
+	if a.selfFenced.Load() {
 		return response{}, false
 	}
 	if err = tx.Commit(); err != nil {
@@ -1105,7 +1167,7 @@ func (a *Agent) retireSuspensionArtifact(ctx context.Context, id string, mutate 
 	if err := a.retireSuspensionBackings(ctx, id, mutate); err != nil {
 		return err
 	}
-	return a.finalizeSuspensionSourceRetirement(id)
+	return a.finalizeSuspensionSourceRetirement(ctx, id)
 }
 
 func (a *Agent) retireCurrentSuspensionArtifact(ctx context.Context, id string, mutate bool) error {
@@ -1176,7 +1238,7 @@ func (a *Agent) retireLocalSuspensionSource(ctx context.Context, id string, r su
 	if err != nil || !sameRecoveredSuspensionAuthority(current, r, r.Stage) {
 		return errors.New("suspension source changed during retirement")
 	}
-	tx, err := a.journal.db.Begin()
+	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -1190,6 +1252,9 @@ func (a *Agent) retireLocalSuspensionSource(ctx context.Context, id string, r su
 	setSuspensionAuthorityFormat(&r)
 	if err = putSuspension(tx, id, r); err != nil {
 		return err
+	}
+	if a.fencedOps[id] != nil && a.selfFenced.Load() {
+		return errControllerNodeFenced
 	}
 	if err = tx.Commit(); err == nil {
 		a.releaseAdmission(s.ID, "snapshot")

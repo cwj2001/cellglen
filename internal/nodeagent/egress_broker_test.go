@@ -871,10 +871,19 @@ func TestEgressBrokerForkRestoreNoImplicitInheritanceAndExplicitRegrant(t *testi
 		t.Fatalf("parent missing credentialRoutes: %+v", parent.Egress)
 	}
 
+	checkGrant := func(c egress.Captured, name, origin string) {
+		t.Helper()
+		want := []egress.CredentialRouteGrant{{Name: name, Origin: origin}}
+		if !slices.Equal(c.CredentialRouteGrants, want) {
+			t.Fatalf("grant did not bind the requested local origin: %+v", c.CredentialRouteGrants)
+		}
+	}
+	checkGrant(parent.Egress, "openai", brokerCfg.Routes[0].Origin)
+
 	// 2. Capture snapshot -> ZERO secrets, ZERO secretFile paths, ZERO parent credentialRoutes!
 	snap, err := sourceH.client.Capture(ctx, parent.ID, "broker-snap-1")
 	mustOK(t, err)
-	if len(snap.Egress.CredentialRoutes) != 0 || snap.Egress.HasCredentialRoutes() {
+	if len(snap.Egress.CredentialRoutes) != 0 || snap.Egress.HasCredentialRoutes() || len(snap.Egress.CredentialRouteGrants) != 0 {
 		t.Fatalf("snapshot retained parent credentialRoutes: %+v", snap.Egress)
 	}
 	var forkRaw []byte
@@ -904,6 +913,7 @@ func TestEgressBrokerForkRestoreNoImplicitInheritanceAndExplicitRegrant(t *testi
 	if !slices.Equal(regrantedFork.Egress.CredentialRoutes, []string{"github"}) {
 		t.Fatalf("explicitly regranted local fork got unexpected routes: %+v", regrantedFork.Egress.CredentialRoutes)
 	}
+	checkGrant(regrantedFork.Egress, "github", brokerCfg.Routes[1].Origin)
 	mustOK(t, sourceH.client.Remove(ctx, regrantedFork.ID))
 
 	// 5. Local restore with unauthorized route fails closed before execution!
@@ -951,6 +961,7 @@ func TestEgressBrokerForkRestoreNoImplicitInheritanceAndExplicitRegrant(t *testi
 	if !slices.Equal(ckptRegranted.Egress.CredentialRoutes, []string{"github"}) {
 		t.Fatalf("shared checkpoint explicit regrant got unexpected routes: %+v", ckptRegranted.Egress.CredentialRoutes)
 	}
+	checkGrant(ckptRegranted.Egress, "github", brokerCfg.Routes[1].Origin)
 	mustOK(t, targetH.client.Remove(ctx, ckptRegranted.ID))
 
 	// 9. Shared checkpoint restore with unauthorized route fails closed BEFORE import!
@@ -1088,7 +1099,8 @@ func TestEgressBrokerRemoteHibernateCheckpointRestoreAndRecovery(t *testing.T) {
 
 	resumed, err := sourceSvc.(SuspensionService).Resume(ctx, parent.ID, "remote-wake-broker-1")
 	mustOK(t, err)
-	if !slices.Equal(resumed.Egress.CredentialRoutes, []string{"openai"}) {
+	if !slices.Equal(resumed.Egress.CredentialRoutes, []string{"openai"}) ||
+		!slices.Equal(resumed.Egress.CredentialRouteGrants, parent.Egress.CredentialRouteGrants) || resumed.Egress.Digest != parent.Egress.Digest {
 		t.Fatalf("same-identity remote resume lost original credentialRoutes: %+v", resumed.Egress)
 	}
 	mustOK(t, sourceSvc.Remove(ctx, parent.ID))

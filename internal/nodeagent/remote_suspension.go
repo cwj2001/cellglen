@@ -35,8 +35,8 @@ func primitiveSuspensionIntent(q command, r suspensionRecord) worker.SuspensionI
 	return worker.SuspensionIntent{Origin: origin, OperationKey: q.Key, FreezeKey: r.FreezeKey}
 }
 
-// Caller holds a.mu. Serialize only this SID while performing readonly native
-// provenance checks; unrelated admissions never wait on the remote/native probe.
+// Caller holds a.mu and the sandbox operation reservation. Unrelated
+// admissions never wait on the read-only native provenance probe.
 func (a *Agent) proveRemoteAdmissionLocked(ctx context.Context, i core.Instance, phase string, r suspensionRecord, backend worker.RemoteSuspensionEngine) error {
 	if backend == nil {
 		return worker.ErrSuspensionPortableUnavailable
@@ -49,7 +49,6 @@ func (a *Agent) proveRemoteAdmissionLocked(ctx context.Context, i core.Instance,
 	if remaining <= 0 {
 		return errors.New("original frozen-source lifetime expired or changed")
 	}
-	a.active[i.ID] = true
 	a.mu.Unlock()
 	probe, cancel := context.WithTimeout(ctx, remaining)
 	err := backend.ProvePortableSuspension(probe, i, intent)
@@ -58,8 +57,7 @@ func (a *Agent) proveRemoteAdmissionLocked(ctx context.Context, i core.Instance,
 	}
 	cancel()
 	a.mu.Lock()
-	delete(a.active, i.ID)
-	current, currentPhase, readErr := a.journal.instance(i.ID)
+	current, currentPhase, readErr := a.journal.instanceContext(ctx, i.ID)
 	if readErr != nil || currentPhase != phase || !sameInstanceIdentity(current, i) || !current.CreatedAt.Equal(i.CreatedAt) || !current.ExpiresAt.Equal(i.ExpiresAt) || a.instanceExpired(current) || ctx.Err() != nil {
 		return errors.New("remote suspension preflight was cancelled or superseded")
 	}
@@ -98,13 +96,16 @@ func (a *Agent) retainSuspendedCapture(ctx context.Context, q command, i core.In
 	if err != nil {
 		return err
 	}
-	tx, err := a.journal.db.Begin()
+	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	if err = putCapturedCheckpoint(tx, snapshot.ID, record); err != nil {
 		return err
+	}
+	if a.selfFenced.Load() {
+		return errControllerNodeFenced
 	}
 	return tx.Commit()
 }
@@ -336,7 +337,7 @@ func (a *Agent) retireRemoteLocalSource(ctx context.Context, i core.Instance, r 
 	if err != nil || current.Key != r.Key || current.Digest != r.Digest || !sameRecoveredSuspensionAuthority(expected, *r, r.Stage) {
 		return errors.New("remote source changed during retirement")
 	}
-	tx, err := a.journal.db.Begin()
+	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -356,6 +357,9 @@ func (a *Agent) retireRemoteLocalSource(ctx context.Context, i core.Instance, r 
 	next.Remote = &source
 	if err = putSuspension(tx, i.ID, next); err != nil {
 		return err
+	}
+	if a.fencedOps[i.ID] != nil && a.selfFenced.Load() {
+		return errControllerNodeFenced
 	}
 	if err = tx.Commit(); err != nil {
 		return err
@@ -387,7 +391,10 @@ func (a *Agent) reserveRemoteImport(ctx context.Context, q command, i core.Insta
 	if a.snapshotCount >= a.policy.MaxSnapshots {
 		return errors.New("remote import snapshot capacity unavailable")
 	}
-	changed, err := a.journal.db.Exec("UPDATE bindings SET phase='starting' WHERE id=? AND kind='snapshot' AND phase='removed'", r.SnapshotID)
+	if a.selfFenced.Load() {
+		return errControllerNodeFenced
+	}
+	changed, err := a.journal.db.ExecContext(ctx, "UPDATE bindings SET phase='starting' WHERE id=? AND kind='snapshot' AND phase='removed'", r.SnapshotID)
 	if err != nil {
 		return err
 	}
@@ -604,15 +611,22 @@ func (a *Agent) advanceRemoteResume(ctx context.Context, q command, i core.Insta
 			a.finishRangeRestore(i.ID, reader, err)
 			return a.finishSuspension(ctx, q, i, r, "remote-hibernated", true)
 		}
-		if err = a.restoreSealedDynamicRoutes(i.ID, i.Egress.CredentialRoutes, r.SealedDynamicRoutes); err != nil {
+		if err = a.restoreSuspensionBrokerSession(i, r.SealedDynamicRoutes); err != nil {
 			a.finishRangeRestore(i.ID, reader, err)
 			if a.releaseSandboxVolumes(ctx, i.ID, true, true) != nil {
 				return unknown()
 			}
 			return a.finishSuspension(ctx, q, i, r, "remote-hibernated", true)
 		}
+		if restore.Err() != nil || a.selfFenced.Load() {
+			a.finishRangeRestore(i.ID, reader, context.Canceled)
+			return unknown()
+		}
 		err = portable.RestoreSuspendedCheckpoint(restore, i, storage, snapshot, captured.Spec.Runtime, intent)
 		a.finishRangeRestore(i.ID, reader, err)
+		if a.selfFenced.Load() {
+			return unknown()
+		}
 		if err != nil {
 			var cleanup interface{ CleanupComplete() bool }
 			if errors.As(err, &cleanup) && cleanup.CleanupComplete() && a.proveSuspensionAbsent(ctx, i) && a.releaseSandboxVolumes(ctx, i.ID, true, true) == nil {
@@ -721,7 +735,7 @@ func (a *Agent) retireRemoteSuspensionArtifact(ctx context.Context, i core.Insta
 	if err != nil || current.Key != r.Key || current.Digest != r.Digest || !sameRecoveredSuspensionAuthority(current, r, r.Stage) {
 		return errors.New("remote artifact authority changed during cleanup")
 	}
-	tx, err := a.journal.db.Begin()
+	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -736,6 +750,9 @@ func (a *Agent) retireRemoteSuspensionArtifact(ctx context.Context, i core.Insta
 	setSuspensionAuthorityFormat(&r)
 	if err = putSuspension(tx, i.ID, r); err != nil {
 		return err
+	}
+	if a.fencedOps[i.ID] != nil && a.selfFenced.Load() {
+		return errControllerNodeFenced
 	}
 	if err = tx.Commit(); err != nil {
 		return err

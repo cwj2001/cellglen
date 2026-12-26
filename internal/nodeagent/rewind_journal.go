@@ -159,9 +159,16 @@ func expectStepRow(result sql.Result, err error) error {
 }
 
 func (b agentRewindBackend) commitStep(ctx context.Context, step, removed StepCheckpoint) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.selfFenced.Load() {
+		return errControllerNodeFenced
+	}
 	if _, recorded := step.Artifact.Meta[rewindVolumeFingerprintKey]; !recorded {
 		return errInvalidStepCatalog
 	}
+	ctx, cancel := b.withFenceCancellation(ctx)
+	defer cancel()
 	tx, err := b.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -196,19 +203,28 @@ func (b agentRewindBackend) commitStep(ctx context.Context, step, removed StepCh
 	if err := insertStepCheckpoint(tx, step); err != nil {
 		return err
 	}
+	if b.selfFenced.Load() {
+		return errControllerNodeFenced
+	}
 	return tx.Commit()
 }
 
-func (b agentRewindBackend) rewindAvailable(i core.Instance) bool {
-	return b.lifeCtx.Err() == nil && !b.selfFenced.Load() && !b.egressAudit.fenced(i.ID) && !b.instanceExpired(i)
+func (b agentRewindBackend) checkRewindAvailable(i core.Instance) error {
+	if b.selfFenced.Load() {
+		return errControllerNodeFenced
+	}
+	if b.lifeCtx.Err() != nil || b.egressAudit.fenced(i.ID) || b.instanceExpired(i) {
+		return ErrRewindBackendUnavailable
+	}
+	return nil
 }
 
 // Both rewind transitions atomically update the binding phase and its target.
 // The manager and active reservation serialize the sandbox, not the SQLite
 // writer. Never acquire Agent.mu while waiting for or holding this transaction.
 func (b agentRewindBackend) recordRewind(ctx context.Context, i core.Instance, step StepCheckpoint, generation uint64, complete bool) error {
-	if !b.rewindAvailable(i) {
-		return ErrRewindBackendUnavailable
+	if err := b.checkRewindAvailable(i); err != nil {
+		return err
 	}
 	tx, err := b.journal.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -243,8 +259,8 @@ func (b agentRewindBackend) recordRewind(ctx context.Context, i core.Instance, s
 	}
 	// Availability may have changed while waiting for the writer. Check
 	// again without Agent.mu, which a concurrent fence may already hold.
-	if !b.rewindAvailable(i) {
-		return ErrRewindBackendUnavailable
+	if err := b.checkRewindAvailable(i); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

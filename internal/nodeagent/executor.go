@@ -318,7 +318,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		return refused("invalid_request")
 	}
 	switch q.Operation {
-	case "create", "restore", "resume":
+	case "create", "restore", "checkpointRestore", "resume", "updateNetwork":
 		if a.selfFenced.Load() {
 			return refused(AdmissionFenceNodeFenced)
 		}
@@ -816,10 +816,6 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				a.mu.Unlock()
 				return refused("invalid_request")
 			}
-			if !a.hasBrokerRoutes(restoreGrantRoutes) {
-				a.mu.Unlock()
-				return refused("egress_not_permitted")
-			}
 		}
 		if !a.canAllocatePortsLocked(count) {
 			a.mu.Unlock()
@@ -921,6 +917,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			if a.checkEgressRestore(ctx, req.ID, captured, req.StorageMode, storage) != nil {
 				return refused("egress_not_permitted")
 			}
+		}
+
+		captured, q.brokerAdmission, policyErr = a.admitBrokerRoutes(captured, q.brokerAdmission)
+		if policyErr != nil || acceptedImport && !slices.Equal(imported.RouteGrants, captured.CredentialRouteGrants) {
+			return refused("egress_not_permitted")
 		}
 
 		// Prepare request-only data off-lock. The second pass still rechecks
@@ -1069,10 +1070,6 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				a.mu.Unlock()
 				return refused(code)
 			}
-		}
-		if !a.hasBrokerRoutes(captured.CredentialRoutes) {
-			a.mu.Unlock()
-			return refused("egress_not_permitted")
 		}
 		ceilingErr := a.checkAdmissionCeilingLocked(ceilingDigest)
 		reason := a.effectiveAdmissionFenceLocked()
@@ -1380,6 +1377,9 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	}
 	stmtsOK := false
 	writeAdmission := func(tx *sql.Tx) error {
+		if starting && a.selfFenced.Load() {
+			return context.Canceled
+		}
 		var err error
 		switch q.Operation {
 		case "create", "restore":
@@ -1529,6 +1529,20 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		a.mu.Unlock()
 		return accepted
 	}
+	if starting && a.selfFenced.Load() {
+		// The writer may have crossed the fence while mu was released. No
+		// worker may inherit this reservation; keep uncertain custody.
+		a.starts.releaseVolumes(q.Create.Volumes)
+		a.clearActiveLocked(sid, related, q.Operation == "restore")
+		if async {
+			a.releaseQueuedLocked(demand)
+			a.cancelQueuedLocked(i, "instance_cancelled", 0)
+		} else {
+			a.queueCancellation(sid, "instance")
+		}
+		a.mu.Unlock()
+		return accepted
+	}
 	if starting {
 		start := &sandboxStartup{readyCh: make(chan struct{}), expiresAt: i.ExpiresAt, volumes: slices.Clone(q.Create.Volumes)}
 		a.starts.byID[sid] = start
@@ -1537,7 +1551,8 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				trace: phasetrace.FromContext(ctx),
 				id:    sid, key: q.Key, digest: dg, startupDemand: demand,
 				snapshot: s, imported: imported, storage: storage,
-				credentials: validatedDynamicCreds, releaseSlot: releaseStartupSlot, releaseTemplate: releaseTemplatePin,
+				credentials: validatedDynamicCreds, brokerAdmission: q.brokerAdmission,
+				releaseSlot: releaseStartupSlot, releaseTemplate: releaseTemplatePin,
 			}
 			if q.Create.AwaitTemplateBuildID != "" {
 				job.build = &templateBuildWait{
@@ -1589,6 +1604,11 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	}
 	starting := q.Operation == "create" || q.Operation == "restore"
 	removing := q.Operation == "remove" || q.Operation == "removeSnapshot"
+	if starting {
+		var stop context.CancelFunc
+		ctx, stop = a.withFenceCancellation(ctx)
+		defer stop()
+	}
 	var err error
 	run, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
 	defer cancel()
@@ -1625,11 +1645,21 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			err = errStartupExpired
 			break
 		}
-		if len(validatedDynamicCreds) > 0 {
-			if _, sessErr := a.setSandboxBrokerSession(i.ID, i.Egress.CredentialRoutes, validatedDynamicCreds); sessErr != nil {
+		if i.Egress.HasBroker() {
+			staged, sessErr := a.stageSandboxBrokerSession(i.ID, i.Egress.CredentialRoutes, q.brokerAdmission, validatedDynamicCreds)
+			if sessErr != nil {
 				err = sessErr
 				break
 			}
+			a.mu.Lock()
+			if a.selfFenced.Load() || run.Err() != nil {
+				a.mu.Unlock()
+				a.abortSandboxBrokerSession(i.ID, staged)
+				err = context.Canceled
+				break
+			}
+			a.commitSandboxBrokerSession(i.ID, staged)
+			a.mu.Unlock()
 		}
 		if len(q.Create.SharedDirs) != 0 {
 			run = worker.WithSharedDirMounts(run, q.Create.SharedDirs)
@@ -1654,8 +1684,8 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			err = errStartupExpired
 			break
 		}
-		if run.Err() != nil {
-			err = run.Err()
+		if run.Err() != nil || a.selfFenced.Load() {
+			err = context.Canceled
 			break
 		}
 		if q.Operation == "create" {
@@ -1795,6 +1825,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			}
 		}
 	}
+	if starting && dispatched && a.selfFenced.Load() {
+		out = pending()
+	}
 	if imported != nil && q.Operation == "restore" && out.CleanupConfirmed && a.releaseCheckpointPin(run, i.ID) != nil {
 		a.mu.Lock()
 		a.queueCancellation(i.ID, "instance")
@@ -1893,6 +1926,14 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		cancelled := currentPhase == "cancelling"
 		switch q.Operation {
 		case "create", "restore":
+			// The writer runs without mu. A fence can win while this
+			// operation is waiting behind another SQLite transaction.
+			if dispatched && a.selfFenced.Load() {
+				out = pending()
+				out.Instance = finishedInstance
+				dbErr = markCancelling(tx, i.ID, "instance")
+				break
+			}
 			if cancelled && q.Create.Async {
 				userCancelled, readErr := startupCancelled(tx, i.ID)
 				if readErr != nil {
@@ -2030,7 +2071,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			_ = a.adoptCompletionLifetime(context.Background(), q, w)
 		}
 	}
-	ready := starting && finalErr == nil && err == nil && phase == "ready"
+	ready := starting && finalErr == nil && err == nil && phase == "ready" && !a.selfFenced.Load()
 	if ready {
 		if q.Operation != "restore" || ctx.Value(forkEventSinkKey{}) != a.EventSink() {
 			a.emitSandboxEvent(observability.EventSandboxCreated, i)
@@ -2039,7 +2080,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if ready {
+	if ready && !a.selfFenced.Load() {
 		a.scheduleExpiry(i.ID, i.ExpiresAt)
 	}
 	a.clearActiveLocked(sid, op.related, q.Operation == "restore")
@@ -2056,7 +2097,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		}
 		delete(a.removals, q.Key)
 	}
-	if finalErr != nil {
+	if finalErr != nil || starting && dispatched && a.selfFenced.Load() {
 		return accepted
 	}
 	if starting && err != nil && out.CleanupConfirmed {

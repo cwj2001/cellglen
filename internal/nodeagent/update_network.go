@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -40,10 +41,16 @@ func validUpdateNetworkRequest(q UpdateNetworkRequest) bool {
 // and RAM-only dynamic credential transform routes. DynamicCredentials never
 // enter SQLite intents, operations, bindings, or logs and are wiped from RAM
 // on exit/retirement.
-func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
+func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) (result response) {
 	if q.UpdateNetwork == nil {
 		return refused("invalid_request")
 	}
+	var op *fencedOp
+	defer func() {
+		if op != nil {
+			a.finishFencedOp(q.ID, op)
+		}
+	}()
 	rawCreds := q.UpdateNetwork.DynamicCredentials
 	defer egressbroker.ClearDynamicRoutes(rawCreds)
 
@@ -95,16 +102,15 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
 		a.mu.Unlock()
 		return refused("network_update_unsupported")
 	}
-	a.active[i.ID] = true
+	ctx, op = a.beginFencedOpLocked(ctx, i.ID)
+	if op == nil {
+		a.mu.Unlock()
+		return refused(AdmissionFenceNodeFenced)
+	}
 	storage := a.storageBindings[i.StorageBindingID]
 	helper := a.cfg.Worker.Helper
 	hadBrokerBefore := i.Egress.HasBroker()
 	a.mu.Unlock()
-	defer func() {
-		a.mu.Lock()
-		delete(a.active, i.ID)
-		a.mu.Unlock()
-	}()
 
 	captured, policyErr := a.resolveEgress(ctx, i.ID, q.UpdateNetwork.Egress, i.StorageMode, storage)
 	if policyErr != nil {
@@ -120,7 +126,8 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
 			return refused("egress_not_permitted")
 		}
 	}
-	if !a.hasBrokerRoutes(captured.CredentialRoutes) {
+	captured, admission, policyErr := a.admitBrokerRoutes(captured, nil)
+	if policyErr != nil {
 		return refused("egress_not_permitted")
 	}
 
@@ -137,26 +144,30 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
 	var brokerInit worker.BrokerInitData
 	if captured.HasBroker() {
 		var sessErr error
-		staged, sessErr = a.stageSandboxBrokerSession(i.ID, captured.CredentialRoutes, validatedDyn)
-		if sessErr != nil || staged == nil || staged.ca == nil {
+		staged, sessErr = a.stageSandboxBrokerSession(i.ID, captured.CredentialRoutes, admission, validatedDyn)
+		if sessErr != nil {
 			return refused("egress_not_permitted")
 		}
-		var envCopy map[string]string
-		if len(staged.envVars) > 0 {
-			envCopy = make(map[string]string, len(staged.envVars))
-			for k, v := range staged.envVars {
-				envCopy[k] = v
-			}
-		}
-		brokerInit = worker.BrokerInitData{
-			CAPEM:   staged.ca.CertPEMString(),
-			EnvVars: envCopy,
-		}
+		defer func() { a.abortSandboxBrokerSession(i.ID, staged) }()
+		brokerInit = worker.BrokerInitData{CAPEM: staged.ca.CertPEMString(), EnvVars: maps.Clone(staged.envVars)}
 	}
 
+	if runCtx.Err() != nil || a.selfFenced.Load() {
+		return refused("execution_failed")
+	}
 	slot, receipt, err := engine.UpdateNetwork(runCtx, i, captured, brokerInit)
+	defer func() {
+		// A fence can also cross a late helper or listener return. Never
+		// report confirmed cleanup for an operation which reached native I/O.
+		if a.selfFenced.Load() {
+			if receipt.Birth != "" {
+				a.DetachEgressAudit(slot, receipt.Birth)
+			}
+			a.retireSandboxBrokerSession(i.ID)
+			result = pending()
+		}
+	}()
 	if err != nil {
-		a.abortSandboxBrokerSession(i.ID, staged)
 		integrityFailure := errors.Is(err, firecracker.ErrNetworkIntegrity)
 		var immutable *worker.ImmutableNetworkModeError
 		if !integrityFailure && errors.As(err, &immutable) {
@@ -182,71 +193,18 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
 		return out
 	}
 
-	// Atomically persist updated non-secret captured egress and slot receipt.
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		a.abortSandboxBrokerSession(i.ID, staged)
-		return refused("closed")
-	}
+	// The operation remains active through publication, not just through
+	// COMMIT. No listener may observe the new receipt with the old session.
 	i.Egress = captured
-	tx, dbErr := a.journal.db.Begin()
-	if dbErr != nil {
+	a.mu.Lock()
+	if a.closed || a.selfFenced.Load() || a.persistNetworkUpdateLocked(runCtx, i, slot, receipt) != nil || a.selfFenced.Load() {
 		a.mu.Unlock()
-		a.abortSandboxBrokerSession(i.ID, staged)
 		return pending()
 	}
-	rawInst, mErr := json.Marshal(instanceWire(i))
-	if mErr != nil {
-		tx.Rollback()
-		a.mu.Unlock()
-		a.abortSandboxBrokerSession(i.ID, staged)
-		return pending()
-	}
-	if _, dbErr = tx.Exec("UPDATE bindings SET payload=? WHERE id=? AND kind='instance'", rawInst, i.ID); dbErr != nil {
-		tx.Rollback()
-		a.mu.Unlock()
-		a.abortSandboxBrokerSession(i.ID, staged)
-		return pending()
-	}
-	if slot >= 1 && slot <= 32767 && receipt.Validate() == nil {
-		encodedBinding, bErr := json.Marshal(egressSlotBinding{
-			Version:   1,
-			SandboxID: i.ID,
-			Owner:     i.Owner,
-			Receipt:   receipt,
-		})
-		if bErr != nil {
-			tx.Rollback()
-			a.mu.Unlock()
-			a.abortSandboxBrokerSession(i.ID, staged)
-			return pending()
-		}
-		if _, dbErr = tx.Exec("INSERT INTO authority(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", "egressSlot:"+strconv.Itoa(slot), encodedBinding); dbErr != nil {
-			tx.Rollback()
-			a.mu.Unlock()
-			a.abortSandboxBrokerSession(i.ID, staged)
-			return pending()
-		}
-	}
-	if tx.Commit() != nil {
-		a.mu.Unlock()
-		a.abortSandboxBrokerSession(i.ID, staged)
-		return pending()
-	}
+	a.commitSandboxBrokerSession(i.ID, staged)
+	staged = nil // The live session now owns these resources.
 	desc := a.descriptorInstance(i)
 	a.mu.Unlock()
-
-	// Commit the staged broker session (cancelling any previous broker streams
-	// immediately). When the sandbox stays broker-enabled, forcibly drop all
-	// active/idle TLS connections in-place instead of closing and rebinding the
-	// listening socket so no revoked keep-alive socket survives and concurrent
-	// subprocess forks cannot trigger a transient bind EADDRINUSE.
-	if captured.HasBroker() {
-		a.commitSandboxBrokerSession(i.ID, staged)
-	} else {
-		a.commitSandboxBrokerSession(i.ID, nil)
-	}
 
 	var listenerErr error
 	var listenerStage string
@@ -260,6 +218,9 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
 		} else {
 			a.detachEgressDNS(slot, receipt.Birth)
 		}
+		if a.selfFenced.Load() {
+			return pending()
+		}
 		if captured.HasBroker() {
 			if hadBrokerBefore {
 				a.dropEgressBrokerConnections(slot, receipt)
@@ -270,6 +231,9 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
 			}
 		} else {
 			a.detachEgressBroker(slot, receipt.Birth)
+		}
+		if a.selfFenced.Load() {
+			return pending()
 		}
 		// A prior listener availability failure must not mask an integrity fence.
 		if lerr := a.reattachEgressAudit(runCtx, helper, i.ID, slot, receipt); lerr != nil && (listenerErr == nil || errors.Is(lerr, firecracker.ErrNetworkIntegrity)) {
@@ -288,4 +252,33 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) response {
 		return response{Code: "execution_failed", Pending: true, NativeStarted: true}
 	}
 	return response{Owner: i.Owner, Instance: &desc}
+}
+
+// Caller holds a.mu. Cancellation also interrupts waiting for the writer.
+func (a *Agent) persistNetworkUpdateLocked(ctx context.Context, i core.Instance, slot int, receipt firecracker.NetworkReceipt) error {
+	tx, err := a.journal.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	raw, err := json.Marshal(instanceWire(i))
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE bindings SET payload=? WHERE id=? AND kind='instance'", raw, i.ID); err != nil {
+		return err
+	}
+	if slot >= 1 && slot <= 32767 && receipt.Validate() == nil {
+		binding, err := json.Marshal(egressSlotBinding{Version: 1, SandboxID: i.ID, Owner: i.Owner, Receipt: receipt})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO authority(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", "egressSlot:"+strconv.Itoa(slot), binding); err != nil {
+			return err
+		}
+	}
+	if a.selfFenced.Load() {
+		return context.Canceled
+	}
+	return tx.Commit()
 }

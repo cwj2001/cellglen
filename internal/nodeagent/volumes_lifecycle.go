@@ -961,6 +961,10 @@ func (a *Agent) releaseVolumeSet(ctx context.Context, id string, mode volumeRele
 	}
 	set, unlock := a.lockVolumes(id)
 	defer unlock()
+	return a.releaseVolumeSetLocked(ctx, id, set, mode)
+}
+
+func (a *Agent) releaseVolumeSetLocked(ctx context.Context, id string, set *sandboxVolumes, mode volumeRelease) error {
 	if len(set.bindings) == 0 {
 		return nil
 	}

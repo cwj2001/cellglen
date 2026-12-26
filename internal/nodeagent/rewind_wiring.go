@@ -97,7 +97,7 @@ func (a *Agent) rewindInstanceLocked(id string, restore bool) (core.Instance, er
 		return core.Instance{}, ErrClosed
 	}
 	if a.selfFenced.Load() {
-		return core.Instance{}, ErrRewindBackendUnavailable
+		return core.Instance{}, errControllerNodeFenced
 	}
 	i, phase, err := a.journal.instance(id)
 	if a.active[id] {
@@ -134,22 +134,24 @@ func (b agentRewindBackend) VerifySandboxState(ctx context.Context, id SandboxId
 	return err
 }
 
-func (b agentRewindBackend) beginLocked(id SandboxIdentity, restore bool) (core.Instance, error) {
+func (b agentRewindBackend) begin(ctx context.Context, id SandboxIdentity, restore bool) (core.Instance, context.Context, *fencedOp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	i, err := b.rewindInstanceLocked(id.SandboxID, restore)
 	if err != nil {
-		return i, err
+		return i, ctx, nil, err
 	}
 	if !rewindIdentity(i).Equal(id) {
-		return i, ErrRewindIdentityMismatch
+		return i, ctx, nil, ErrRewindIdentityMismatch
 	}
-	b.active[i.ID] = true
-	return i, nil
-}
-
-func (b agentRewindBackend) end(id string) {
-	b.mu.Lock()
-	delete(b.active, id)
-	b.mu.Unlock()
+	ctx, op := b.beginFencedOpLocked(ctx, i.ID)
+	if op == nil {
+		return i, ctx, nil, errControllerNodeFenced
+	}
+	if restore {
+		ctx = b.withPublishedTCPRangesLocked(ctx)
+	}
+	return i, ctx, op, nil
 }
 
 // Native inventory must recognize a capture intent even before its name is
@@ -269,13 +271,11 @@ func verifyRewindVolumeFingerprint(meta map[string]string, current string) error
 }
 
 func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity, step string) (StepArtifact, error) {
-	b.mu.Lock()
-	i, err := b.beginLocked(id, false)
-	b.mu.Unlock()
+	i, ctx, op, err := b.begin(ctx, id, false)
 	if err != nil {
 		return StepArtifact{}, err
 	}
-	defer b.end(i.ID)
+	defer b.finishFencedOp(i.ID, op)
 	set, unlock := b.lockVolumes(i.ID)
 	defer unlock()
 	fingerprint, err := b.rewindVolumeFingerprint(ctx, i.ID, set)
@@ -296,7 +296,14 @@ func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity,
 		return StepArtifact{}, err
 	}
 	// An empty value reserves the native name before any file can appear.
-	if _, err = b.journal.db.ExecContext(ctx, "INSERT INTO authority VALUES(?, '')", stepOwnershipKey(i.ID, snapID)); err != nil {
+	b.mu.Lock()
+	if b.selfFenced.Load() {
+		b.mu.Unlock()
+		return StepArtifact{}, errControllerNodeFenced
+	}
+	_, err = b.journal.db.ExecContext(ctx, "INSERT INTO authority VALUES(?, '')", stepOwnershipKey(i.ID, snapID))
+	b.mu.Unlock()
+	if err != nil {
 		return StepArtifact{}, err
 	}
 	var ref string
@@ -305,6 +312,9 @@ func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity,
 		ref, size, err = sr.CaptureStepInPlace(ctx, i, snapID)
 	} else {
 		ref, err = b.engine.Capture(ctx, i, snapID)
+	}
+	if b.selfFenced.Load() {
+		err = remoteError(pending())
 	}
 	if err == nil && (ref != stepEngineRef(snapID) || size < 0) {
 		err = ErrRewindBackendUnavailable
@@ -379,21 +389,13 @@ func (b agentRewindBackend) DestroyFork(ctx context.Context, id SandboxIdentity)
 }
 
 func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdentity, artifact StepArtifact) (SandboxIdentity, error) {
-	b.mu.Lock()
-	i, err := b.beginLocked(id, true)
+	i, ctx, op, err := b.begin(ctx, id, true)
 	if err != nil {
-		b.mu.Unlock()
 		return SandboxIdentity{}, err
 	}
-	ctx = b.withPublishedTCPRangesLocked(ctx)
-	b.mu.Unlock()
-	defer b.end(i.ID)
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(b.lifeCtx, cancel)
+	defer b.finishFencedOp(i.ID, op)
+	stop := context.AfterFunc(b.lifeCtx, op.cancel)
 	defer stop()
-	stopOnFence := context.AfterFunc(b.volumePublishCtx, cancel)
-	defer stopOnFence()
 	set, unlock := b.lockVolumes(i.ID)
 	defer unlock()
 	fingerprint, err := b.rewindVolumeFingerprint(ctx, i.ID, set)
@@ -461,10 +463,13 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	}
 	b.mu.Lock()
 	b.invalidateDataStreamsLocked(i.ID)
-	available := !b.closed && b.rewindAvailable(i)
+	closed := b.closed
 	b.mu.Unlock()
-	if !available {
+	if closed {
 		return SandboxIdentity{}, ErrRewindBackendUnavailable
+	}
+	if err := b.checkRewindAvailable(i); err != nil {
+		return SandboxIdentity{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return SandboxIdentity{}, err
@@ -473,10 +478,16 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	if native {
 		err = sr.RestoreStepInPlace(ctx, i, storage, snap)
 	} else if err = b.engine.Remove(ctx, i); err == nil {
-		// Generic fork restores require a new token; preserve the journal identity.
-		_, err = b.engine.Provision(ctx, i, storage)
+		err = ctx.Err()
+		if err == nil && !b.selfFenced.Load() {
+			// Generic fork restores require a new token; preserve the journal identity.
+			_, err = b.engine.Provision(ctx, i, storage)
+		}
 	}
 	b.guestTransport.Evict(i.ID)
+	if b.selfFenced.Load() {
+		return SandboxIdentity{}, remoteError(pending())
+	}
 	if err != nil {
 		return SandboxIdentity{}, err
 	}
@@ -490,6 +501,9 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	}
 	if !running {
 		return SandboxIdentity{}, ErrSandboxNotFound
+	}
+	if b.selfFenced.Load() {
+		return SandboxIdentity{}, remoteError(pending())
 	}
 	if err := b.recordRewind(ctx, i, target, generation, true); err != nil {
 		return SandboxIdentity{}, err

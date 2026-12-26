@@ -1264,12 +1264,10 @@ func TestLiveVolumeSandboxFences(t *testing.T) {
 	e.slots = 1
 	check(h.request().ID, ErrNotFound)
 	rewind := agentRewindBackend{h.agent}
-	rewind.mu.Lock()
-	_, err = rewind.beginLocked(rewindIdentity(i), false)
-	rewind.mu.Unlock()
+	_, _, op, err := rewind.begin(ctx, rewindIdentity(i), false)
 	mustOK(t, err)
 	check(i.ID, ErrConflict)
-	rewind.end(i.ID)
+	rewind.finishFencedOp(i.ID, op)
 	setWallTime(h.agent, i.ExpiresAt)
 	check(i.ID, ErrNotFound)
 	h.agent.wallNow.Store(nil)
