@@ -14,12 +14,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
 
 const noLinks = unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS
 
-const maxDirDepth = 128 // The export root is depth zero.
+const maxDirDepth = firecracker.MaxSharedDirDepth // The export root is depth zero.
 
 // Only trusted, canonical configuration paths are absolute. Never fall back
 // to openat on kernels without openat2, including during the initial scan.
@@ -44,7 +45,8 @@ func pinExport(c ExportConfig, check func(*export) error) (*export, error) {
 	}
 	if !c.ReadOnly {
 		e.quota.open = make(map[uint64]int)
-		if err := e.scan(".", 0, 0, true); err != nil {
+		tree := grant{export: e, root: e.root}
+		if err := tree.scan(".", 0, 0, true); err != nil {
 			return nil, errors.Join(err, e.close())
 		}
 	}
@@ -52,6 +54,29 @@ func pinExport(c ExportConfig, check func(*export) error) (*export, error) {
 }
 
 func (e *export) close() error { return unix.Close(e.root) }
+
+func (e *export) pinGrant(subPath string, readOnly bool) (grant, error) {
+	g := grant{export: e, root: e.root, readOnly: readOnly || e.cfg.ReadOnly}
+	if subPath == "" {
+		return g, nil
+	}
+	fd, err := unix.Openat2(e.root, subPath, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | noLinks | unix.RESOLVE_NO_XDEV,
+	})
+	if err != nil {
+		return grant{}, err
+	}
+	g.root, g.depth, g.prefixLen = fd, dirDepth(subPath), len(subPath)+1
+	return g, nil
+}
+
+func (g grant) close() error {
+	if g.root == g.export.root {
+		return nil
+	}
+	return unix.Close(g.root)
+}
 
 func (e *export) checkOverlap(other *export, retiring bool) error {
 	if e.cfg.ReadOnly && other.cfg.ReadOnly && other.quota.open == nil && e.quota == nil {
@@ -102,15 +127,18 @@ func (e *export) checkOverlap(other *export, retiring bool) error {
 
 // Every guest path starts at the pinned root, even for descendants found
 // while scanning. Disallow nested mounts as well as symlinks and magic links.
-func (e *export) openAt(p string, flags int, mode uint32) (int, error) {
+func (g *grant) openAt(p string, flags int, mode uint32) (int, error) {
 	if !validPath(p) {
 		return -1, unix.EINVAL
 	}
+	if p != "." && g.prefixLen+len(p) >= MaxPathSize {
+		return -1, unix.ENAMETOOLONG
+	}
 	// Files can be one component deeper than the deepest directory.
-	if depth := dirDepth(p); depth > maxDirDepth+1 || depth > maxDirDepth && flags&unix.O_DIRECTORY != 0 {
+	if depth := g.depth + dirDepth(p); depth > maxDirDepth+1 || depth > maxDirDepth && flags&unix.O_DIRECTORY != 0 {
 		return -1, unix.EOVERFLOW
 	}
-	return unix.Openat2(e.root, p, &unix.OpenHow{
+	return unix.Openat2(g.root, p, &unix.OpenHow{
 		Flags: uint64(flags | unix.O_CLOEXEC), Mode: uint64(mode & 0777),
 		Resolve: unix.RESOLVE_BENEATH | noLinks | unix.RESOLVE_NO_XDEV,
 	})
@@ -118,24 +146,24 @@ func (e *export) openAt(p string, flags int, mode uint32) (int, error) {
 
 // mkdirat/unlinkat/renameat2 have no resolve flags. Pin their parent with
 // openat2 and give the *at syscall only a single, non-special leaf component.
-func (e *export) parent(p string) (int, string, error) {
-	if len(p) >= MaxPathSize {
+func (g *grant) parent(p string) (int, string, error) {
+	if g.prefixLen+len(p) >= MaxPathSize {
 		return -1, "", unix.ENAMETOOLONG
 	}
 	if !validPath(p) || p == "." {
 		return -1, "", unix.EINVAL
 	}
-	fd, err := e.openAt(path.Dir(p), unix.O_PATH|unix.O_DIRECTORY, 0)
+	fd, err := g.openAt(path.Dir(p), unix.O_PATH|unix.O_DIRECTORY, 0)
 	return fd, path.Base(p), err
 }
 
 // Scan existing names at their prospective depth and path length. A rename
 // preflight must not count the subtree a second time against the export.
-func (e *export) scan(dir string, depth, pathDelta int, account bool) error {
+func (g *grant) scan(dir string, depth, pathDelta int, account bool) error {
 	if depth > maxDirDepth {
 		return unix.EOVERFLOW
 	}
-	fd, err := e.openAt(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	fd, err := g.openAt(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return err
 	}
@@ -154,11 +182,11 @@ func (e *export) scan(dir string, depth, pathDelta int, account bool) error {
 			if dir != "." {
 				p = dir + "/" + name
 			}
-			if len(p)+pathDelta >= MaxPathSize {
+			if g.prefixLen+len(p)+pathDelta >= MaxPathSize {
 				return unix.ENAMETOOLONG
 			}
 			// O_PATH|O_NOFOLLOW counts a symlink itself, never its target.
-			child, err := e.openAt(p, unix.O_PATH|unix.O_NOFOLLOW, 0)
+			child, err := g.openAt(p, unix.O_PATH|unix.O_NOFOLLOW, 0)
 			if err != nil {
 				return err
 			}
@@ -169,12 +197,12 @@ func (e *export) scan(dir string, depth, pathDelta int, account bool) error {
 				return err
 			}
 			if account {
-				if err := e.quota.scanEntry(fileBytes(&st)); err != nil {
+				if err := g.quota.scanEntry(fileBytes(&st)); err != nil {
 					return err
 				}
 			}
 			if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-				if err := e.scan(p, depth+1, pathDelta, account); err != nil {
+				if err := g.scan(p, depth+1, pathDelta, account); err != nil {
 					return err
 				}
 			}
@@ -189,7 +217,7 @@ func dirDepth(p string) int {
 	return strings.Count(p, "/") + 1
 }
 
-func (e *export) checkMove(from, to string, mode uint32) error {
+func (g *grant) checkMove(from, to string, mode uint32) error {
 	if mode&unix.S_IFMT != unix.S_IFDIR {
 		return nil
 	}
@@ -197,7 +225,7 @@ func (e *export) checkMove(from, to string, mode uint32) error {
 	if depth <= dirDepth(from) && growth <= 0 {
 		return nil
 	}
-	return e.scan(from, depth, growth, false)
+	return g.scan(from, g.depth+depth, growth, false)
 }
 
 func fileBytes(st *unix.Stat_t) int64 {
@@ -225,8 +253,8 @@ func statFD(fd int) (unix.Stat_t, error) {
 	return st, nil
 }
 
-func (e *export) stat(p string, expectedInode uint64) (unix.Stat_t, error) {
-	fd, err := e.openAt(p, unix.O_PATH, 0)
+func (g *grant) stat(p string, expectedInode uint64) (unix.Stat_t, error) {
+	fd, err := g.openAt(p, unix.O_PATH, 0)
 	if err != nil {
 		return unix.Stat_t{}, err
 	}
@@ -235,7 +263,7 @@ func (e *export) stat(p string, expectedInode uint64) (unix.Stat_t, error) {
 	if err != nil {
 		return st, err
 	}
-	if st.Mode&unix.S_IFMT == unix.S_IFDIR && dirDepth(p) > maxDirDepth {
+	if st.Mode&unix.S_IFMT == unix.S_IFDIR && g.depth+dirDepth(p) > maxDirDepth {
 		return st, unix.EOVERFLOW
 	}
 	if expectedInode != 0 && st.Ino != expectedInode {
@@ -252,8 +280,8 @@ func attr(st *unix.Stat_t) Attr {
 
 // stat checked the guest inode on an O_PATH fd. Recheck that identity on
 // the I/O fd itself before any mutation, including truncation, or publication.
-func (e *export) openExisting(p string, flags int, expected *unix.Stat_t) (int, error) {
-	fd, err := e.openAt(p, flags|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_NOFOLLOW, 0)
+func (g *grant) openExisting(p string, flags int, expected *unix.Stat_t) (int, error) {
+	fd, err := g.openAt(p, flags|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return -1, err
 	}
@@ -428,7 +456,7 @@ func (c *stream) dispatch(r request, b *message) error {
 		if err := c.quota.check(0, 1); err != nil {
 			return err
 		}
-		if dirDepth(r.path) > maxDirDepth {
+		if c.depth+dirDepth(r.path) > maxDirDepth {
 			return unix.EOVERFLOW
 		}
 		if err := unix.Mkdirat(fd, name, r.mode&0777); err != nil {

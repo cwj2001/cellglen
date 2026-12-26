@@ -15,6 +15,7 @@ const (
 	SharedFSSocketName        = "sharedfs.sock"
 	JailSharedFSSock          = JailVsockSock + "_49984"
 	MaxSharedDirMounts        = 8
+	MaxSharedDirDepth         = 128
 )
 
 // HostSharedFSUDSPath is the worker-owned listener mounted at JailSharedFSSock
@@ -36,16 +37,20 @@ type SharedDirMountSpec struct {
 	Name      string `json:"name"`
 	GuestPath string `json:"guestPath"`
 	ReadOnly  bool   `json:"readOnly"`
+	SubPath   string `json:"subPath,omitempty"` // Empty selects the export root.
 }
 
 func (s *SharedDirMountSpec) UnmarshalJSON(data []byte) error {
-	if _, err := objectFields(data, "name", "guestPath", "readOnly"); err != nil {
+	if _, err := objectFields(data, "name", "guestPath", "readOnly", "subPath"); err != nil {
 		return err
 	}
 	type mountSpec SharedDirMountSpec
 	var decoded mountSpec
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
+	}
+	if !validSharedDirSubPath(decoded.SubPath) {
+		return errors.New("invalid shared directory subpath")
 	}
 	*s = SharedDirMountSpec(decoded)
 	return nil
@@ -72,6 +77,28 @@ func canonicalSharedPath(p string) bool {
 	return true
 }
 
+func validSharedDirSubPath(p string) bool {
+	if p == "" {
+		return true
+	}
+	if len(p) >= 4096 || !utf8.ValidString(p) {
+		return false
+	}
+	depth := 0
+	for component := range strings.SplitSeq(p, "/") {
+		depth++
+		if depth > MaxSharedDirDepth || len(component) > 255 || component == "" || component == "." || component == ".." {
+			return false
+		}
+	}
+	for _, r := range p {
+		if r == '\\' || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func ValidateSharedDirMounts(specs []SharedDirMountSpec) error {
 	if len(specs) > MaxSharedDirMounts {
 		return errors.New("too many shared directories")
@@ -79,6 +106,9 @@ func ValidateSharedDirMounts(specs []SharedDirMountSpec) error {
 	for i, s := range specs {
 		if !ValidSharedDirName(s.Name) || !canonicalSharedPath(s.GuestPath) {
 			return errors.New("invalid shared directory name or mount path")
+		}
+		if !validSharedDirSubPath(s.SubPath) {
+			return errors.New("invalid shared directory subpath")
 		}
 		first, _, _ := strings.Cut(s.GuestPath[1:], "/")
 		switch first {

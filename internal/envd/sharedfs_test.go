@@ -466,7 +466,7 @@ func TestSharedFSBootstrapGuards(t *testing.T) {
 	for _, body := range []string{"null", "{}", valid + valid, `{"mounts":[]}`, `{"mounts":[{"hostPath":"/var","name":"x","guestPath":"/mnt"}]}`, `{"mounts":[{"name":"x","guestPath":"/etc/x"}]}`} {
 		post(http.MethodPost, testTokenA, "root", body, 400)
 	}
-	post(http.MethodPost, testTokenA, "root", strings.Repeat("x", 256<<10+1), 413)
+	post(http.MethodPost, testTokenA, "root", strings.Repeat("x", 512<<10+1), 413)
 	post(http.MethodPost, testTokenA, "root", valid, 409) // no VSOCK
 	if err := s.ShutdownSharedFS(); err != nil {
 		t.Fatal(err)
