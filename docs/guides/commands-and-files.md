@@ -18,6 +18,18 @@ cellglen file info "$SID" /tmp/input.bin -o json
 - **Interactive terminal**: `cellglen sandbox shell "$SID"` attaches to an HTTP PTY with terminal resizing. `--detach` starts the shell and prints its ID without attaching.
 - See [CLI reference](../reference/cli.md#exec-and-files) for `exec attach`, `exec stdin`, `exec kill`, and `file list`/`mkdir`/`remove`.
 
+## Directory downloads with the CellGlen Python SDK
+
+With a running `box` from the [CellGlen Python SDK](https://github.com/cwj2001/cellglen/blob/main/sdk/python/README.md), stream a directory directly from envd. No `tar` program is needed in the image.
+
+```python
+with box.pull("/workspace/results", gzip=True) as chunks, open("results.tar", "xb") as output:
+    for chunk in chunks:
+        output.write(chunk)
+```
+
+The archive contains the directory's contents. `gzip=True` compresses the HTTP transfer, not the saved tar file. Use `async with` and `async for` with `AsyncSandbox`. Read to EOF and discard incomplete output on error or early exit. The examples below use the separate E2B SDKs.
+
 ## Initialize a reusable client
 
 Requires **Node.js 22+** (`npm install e2b@2.55.0`) or **Python 3.11+** (`pip install e2b==2.55.0`). Trust your deployment CA via `NODE_EXTRA_CA_CERTS` (Node.js) or `SSL_CERT_FILE` + `SSL_CERT_DIR=""` (Python), and disable automatic create retries (`retries: 0`; in Python also set `E2B_CONNECTION_RETRIES=0` before importing `e2b`):

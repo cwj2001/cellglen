@@ -164,6 +164,7 @@ Send `Prefer: respond-async` or append `?async=true` to `POST /v2/sandboxes`, `P
 
 - **Sandbox create:** `202 Accepted` means the owning execution node committed admission to its SQLite journal, not that the guest is ready. The response includes `sandboxID`, `envdAccessToken`, `state`, provisional timestamps, and `Location: /v2/sandboxes/{id}`. It can omit `envdVersion` before readiness. Accepted responses carry `Retry-After: 1`; the header form also returns `Preference-Applied: respond-async`.
 - **Wait or poll:** Call `POST /v2/sandboxes/{id}/connect` with the management key, or send the first exec request with the sandbox access token. The owner waits on startup in `queued` or `starting` and rechecks readiness before serving the request. The same behavior applies through the local data path, controller relay, and standalone data gateway. Waiters are limited per node and time out after at most `30 s`; disconnecting releases the waiter, not the create. Guest `GET /health` bypasses the wait. To poll without waiting, use `GET /sandboxes/{id}` or `GET /v2/sandboxes/{id}`.
+- **CellGlen Python SDK:** use `box = cg.create("python", respond_async=True)` then `box.wait_ready()` (await both calls with the async client). `cg.wait_ready(sandbox_id)` polls without connecting. Failed startup details include `errorCode`, exposed as `.error_code`.
 - **Cancel:** `DELETE /sandboxes/{id}` can cancel a queued or starting sandbox. A `204` confirms removal; a subsequent details request returns `404`, not `state: failed`. Interrupted queued work is retired on node recovery rather than restarted.
 - **Batch and create intents:** Batch returns per-item admission results (see [batch operations](#batch-sandbox-operations)). Async create intents return the existing intent envelope with `acceptance: "accepted"` and `state: "pending"` on initial admission, with no provisional access token. Follow the intent `Location` to read the outcome and obtain the ready descriptor.
 
@@ -174,7 +175,7 @@ Workload egress defaults to **deny**. Choose **either** the E2B selector fields 
 - **E2B selectors**: `allow_internet_access` (`bool`) and/or `network: {"allowOut": [...], "denyOut": [...], "allowPublicTraffic": false}`.
   - Entries accept numeric IP/CIDRs and canonical exact FQDNs (`api.example.com`) or subdomain wildcards (`*.cdn.example.com`, at least two suffix labels—`*` and `*.com` are rejected). URLs, ports, and zone IDs return `400`.
   - Requested set is `(baseline - denyOut) union allowOut`, where `baseline` is all TCP/UDP only when `allow_internet_access: true` (otherwise empty).
-  - `allowPublicTraffic` accepts only `false`. If specifying a Python SDK create network object, set `allow_public_traffic=False`. Unsupported fields include `egressProxy`, `maskRequestHost`, and `httpsPorts`.
+  - `allowPublicTraffic` accepts only `false`. In an E2B Python SDK create network object, set `allow_public_traffic=False`; the CellGlen Python SDK takes wire keys inside `network`, e.g. `network={"allowPublicTraffic": False}`. Unsupported fields include `egressProxy`, `maskRequestHost`, and `httpsPorts`.
   - `network.rules` maps HTTPS host patterns to arrays of `{"transform":{"headers":{...}}}`. Header values can reference `${e2b.secrets.<name>}`; the controller resolves references and rejects unknown secrets with `400`. Use placeholders rather than putting credential values in rules.
 - **Native `egress` selector** (for per-transport/port precision and [credential brokering](../guides/credentials.md)):
   ```json
@@ -193,6 +194,7 @@ Workload egress defaults to **deny**. Choose **either** the E2B selector fields 
 ### Update a running sandbox
 
 - **Replace semantics**: `PUT /sandboxes/{id}/network` **replaces** the policy (`allow_internet_access`, `allowOut`, `denyOut`, and `rules` at top level, or native `egress`); omitted fields are cleared, and `{}` resets egress to deny and removes broker grants (storage access is separate).
+- **CellGlen Python SDK**: `box.update_network(allow_out=["api.example.org"])` or `cg.update_network(box.id, ...)`. Live updates do not accept `allowPublicTraffic` or `maskRequestHost`.
 - **Status & vault updates**: returns `204` on success, `400` on invalid/empty intersection or disallowed route, `404` if missing/expired, `409` if suspended, and `501` if unsupported. An air-gapped `vsock` guest has no NIC: updates return `409` (`immutable_network_mode`). Create a networked sandbox instead. Reapply the complete network policy after updating `/secrets`.
 
 ### Creation and connect response
@@ -262,6 +264,7 @@ Names, capture order, generation and the active step survive a node-agent restar
 
 - `step` and `count` (`1..64`) are required. Omit `concurrency` or use `0` for the default of `8`, capped at `count`. Negative concurrency returns `400`. Omit `deterministic` for ordinary rollouts; when supplied, branch `i` uses `seed + i` and the shared Unix clock value in seconds.
 - The result is `{sourceSandboxID, step, artifactRef, created, failed, branches}`. Entries are ordered by zero-based `branch` and can include `sandboxID`, `accessToken`, `error`, and `rolledBack`.
+- In the CellGlen Python SDK, `box.fork_step("s1", count=4)` returns a `ForkStepResult`. For partial rollback failures, inspect `HTTPError.body` privately for surviving branches. The optional `timeout=` sets an HTTP timeout and isn't sent in the request body.
 - By default, successful branches survive another branch's failure. With `rollbackOnError: true`, complete rollback returns `409` (`step fork rolled back`). If cleanup leaves live branches, the controller returns `500` with the result above when the node reports survivors. Check `branches` and retain the surviving IDs and credentials before retrying. `rolledBack: true` means the branch was destroyed; `created` counts only live branches. An embedded node without step-fork support returns `503`.
 
 ### Batch sandbox operations
@@ -344,6 +347,8 @@ When `autoSyncNodes` is enabled (default), completed bundles are pushed to execu
 ## Secrets
 
 The vault never returns secret values after write. Each metadata record contains `secretID`, `name`, `currentVersion`, `metadata`, `createdAt`, and `updatedAt`. The `{secretID}` parameter accepts the generated ID or the secret name.
+
+Both CellGlen Python clients expose `create_secret`, `list_secrets`, `get_secret`, `update_secret` and `delete_secret`. `list_secrets()` returns a page of `Secret` records; pass `.next_token` as `next_token=` to continue.
 
 | Method and path | Input | Response |
 | --- | --- | --- |
@@ -459,6 +464,7 @@ Only these normalized paths are forwarded. Guest bootstrap, broker CA, identity 
 
 - **Reconnectable PTY**: create or list shells at `/pty`; select one with `?shell_id=...` for attach, input, resize and delete. Attach accepts `replay=true`.
 - **Directory transfers**: stream tar with `GET /files?path=DIR&format=tar` or `POST /files?path=DIR&extract=tar`. Use the sandbox token, not a signed single-file URL. The default limits are 4096 entries, 256 MiB total, 64 MiB per file, and 32 path components. Traversal, escaping symlinks and special devices are refused.
+- **Directory downloads**: `Accept-Encoding: gzip` requests HTTP compression. The response is `application/x-tar`; failures after streaming starts leave the archive unfinished and set the `X-Cellglen-Tar-Error` trailer. Consume the [Python SDK download](../guides/commands-and-files.md#directory-downloads-with-the-cellglen-python-sdk) to EOF to check for an incomplete archive.
 - **Workspace files**: `POST /workspace/checkpoints` with `{"name":"save"}` returns `201` with `name`, `createdAt`, `copyMode` (`reflink` or `full_copy`) and `approxBytesUsed` (copied file payload, not future copy-on-write blocks). Use `rootPath` in the body to select a directory under `/workspace`, and in the query for list, restore and delete. Restore and delete return `204`. Both create and restore reject unsafe mount boundaries with `409` before copying or replacing files.
 - **Workspace copy budget**: Default ext4 guests use `full_copy`. The `256 MiB` budget is shared across roots and includes both retained checkpoints and temporary staging. With no other copies, **`128 MiB` is the largest restorable single checkpoint**: restore needs another `128 MiB` while the saved copy still exists. Other checkpoints or low disk space reduce that limit. The guest reserves 1/16 of the filesystem (up to `64 MiB`) as free space; insufficient budget or space returns `507`. The `<10 ms` `FICLONE` result applies only to reflink-capable filesystems.
 

@@ -1,6 +1,6 @@
 # CellGlen Python SDK
 
-Install with `pip install cellglen==0.8.0` (or `pip install ./sdk/python` from this checkout). Python 3.10+ is supported. Use your controller's HTTPS URL and API key. Pass `data_url=` if guest traffic uses a separate data gateway; otherwise both use the controller URL. For a private CA, set `SSL_CERT_FILE` to the trusted CA bundle.
+Install this checkout with `pip install ./sdk/python` from the repository root. Python 3.10+ is supported. Use your controller's HTTPS URL and API key. Pass `data_url=` if guest traffic uses a separate data gateway; otherwise both use the controller URL. For a private CA, set `SSL_CERT_FILE` to the trusted CA bundle.
 
 ## Quickstart
 
@@ -37,6 +37,23 @@ asyncio.run(main())
 
 Closing a client closes its HTTP connections; it does **not** delete sandboxes. Use `cg.connect(sandbox_id)` to obtain a guest-capable handle for an existing sandbox; connecting can wake a suspended sandbox. `cg.get()` and `cg.list()` return token-free descriptors. List results expose `.items` and `.next_token`; pass that token back as `next_token=` for sandboxes or `cursor=` for volumes and checkpoints. `SandboxInfo.state` retains the exact server value: servers with E2B state projection can report `paused` there and `hibernated` in `.cellglen_state`. Clients also accept servers that report the native state directly. Optional `.lifecycle` holds server lifecycle details when present.
 
+## Asynchronous creation and readiness
+
+`respond_async=True` requests admission without waiting for boot. This works with either client; using the async Python client alone does **not** change the server's creation mode.
+
+```python
+box = cg.create("python", respond_async=True, timeout=120)
+try:
+    info = box.wait_ready(timeout=60, poll_interval=0.5)
+    print(info.state, info.envd_version)
+finally:
+    box.delete()
+```
+
+Use `await box.wait_ready()` with `AsyncSandbox`. The handle keeps its admission token across token-free polls and connects once if credentials are missing at readiness. `cg.wait_ready(sandbox_id)` only polls; it doesn't wake a suspended sandbox. Both methods wait through `queued` and `starting`, return `SandboxInfo` on `running`, and raise `CellGlenError` for other states or a missing sandbox. Inspect `.error_code` on a failed startup. The wait timeout raises `TimeoutError` without cancelling creation or changing the lease.
+
+On servers supporting image creation, use `cg.create(image="registry.example.org/team/runtime:latest")`. Other create options still use the server's JSON names. On a distributed listing, check `page.partial` and `page.unreachable_nodes` before treating missing sandboxes as deleted. Older servers default to `False` and `()`.
+
 ## CellGlen extensions
 
 These examples use an open `cg` and a running `box`. Extensions must be enabled and supported by the deployment and selected template.
@@ -48,9 +65,35 @@ These examples use an open `cg` and a running `box`. Extensions must be enabled 
 - **Batch:** `result = cg.batch([{"op": "create", "templateID": "python", "timeoutSeconds": 120}, {"op": "rewind", "sandboxID": box.id, "step": "before-change"}])`. Inspect each item's `.status`, `.error` and `.sandbox_id`; a successful HTTP response can contain failed items. Added sandboxes must be cleaned up by ID. Bulk writes are not automatically replayed.
 - **Logs:** `box.logs()` calls the reserved sandbox log route. The server in this release returns `501` (`UnsupportedError`); use `box.exec(...).stdout` and `.stderr` for command output. Managed template build logs are available through `cg.template_build_status(template_id, build_id, logs_offset=0)` as `.logs`, `.log_entries` and `.logs_offset`.
 
+### Fork a named step
+
+`result = box.fork_step("before-change", count=4, concurrency=2)` creates independent branches without rewinding the source. `cg.fork_step(box.id, "before-change", ...)` is equivalent. The count is 1–64; `timeout=` sets the HTTP timeout, not a branch lease. Optionally pass `deterministic={"seed": 1, "fixedClockUnix": 0}`.
+
+Check `result.created`, `result.failed`, and each entry in `result.branches` even after HTTP success. Each branch has `.branch`, `.sandbox_id`, `.access_token`, `.error`, and `.rolled_back`. Clean up live children by ID. With `rollback_on_error=True`, complete rollback returns `409`. A `500` can still contain **live children**: inspect `exc.body["branches"]` when present before retrying. Keep the body private; it can contain credentials.
+
+### Vault and running network policy
+
+```python
+secret = cg.create_secret("service", os.environ["SERVICE_VALUE"], metadata={"team": "demo"})
+page = cg.list_secrets(limit=10)  # pass next_token=page.next_token for the next page
+info = cg.get_secret(secret.secret_id)
+cg.update_secret(info.name, os.environ["ROTATED_VALUE"])
+box.update_network(
+    allow_internet_access=False,
+    allow_out=["api.example.org"],
+    rules={"api.example.org": [{"transform": {"headers": {"X-Service": "${e2b.secrets.service}"}}}]},
+)
+```
+
+The vault returns `Secret` metadata, including `.current_version`, never the value. Get, update, and `cg.delete_secret(secret.secret_id)` accept an ID or name. Updating requires a new value; omit `metadata` to keep it or pass `{}` to clear it.
+
+`box.update_network(...)` or `cg.update_network(box.id, ...)` **replaces** the running policy. Omitted fields are cleared. Use `allow_internet_access`, `allow_out`, `deny_out` and `rules`, or a native `egress` object instead of the allow/deny selectors. Reapply the complete policy to activate a rotated value or remove a grant; deleting a vault entry alone does not revoke a live rule. All these calls have `await` equivalents on the async client and handle.
+
 ### Stream a tar archive
 
-`push` takes raw tar bytes or an iterable of byte chunks (an async iterable for `AsyncSandbox`). Set `gzip=True` for a gzip-compressed input. `pull` runs the guest's `tar` binary and streams the archive; it does not extract anything on the client. Treat a partial output as invalid if iteration fails. Consume the context to EOF to verify guest process completion.
+`push` takes raw tar bytes or an iterable of byte chunks (an async iterable for `AsyncSandbox`). Set `gzip=True` for gzip-compressed input. `pull` streams the **contents** of a directory directly from envd (`GET /files?format=tar`), without a guest `tar` binary or client-side extraction. On pull, `gzip=True` requests HTTP compression; the iterator still yields plain tar bytes in chunks of at most 64 KiB. For a single file use `get_file()`.
+
+Read to EOF to verify completion. Leaving the context early closes the download without draining it. Discard partial output after an error or early exit.
 
 ```python
 with open("upload.tar", "rb") as src:
@@ -67,4 +110,4 @@ When extracting guest-generated archives on the host, pass `filter="data"` to `t
 
 ### HTTP errors and retries
 
-Catch `CellGlenError` for SDK errors; errors from the server expose `.status_code`, `.error_code` and `.hint` where available. GETs, read-only checkpoint plans, and creates with an explicit `idempotency_key=` retry `429` and `503` at most twice by default. A valid `Retry-After` is honored up to the configured delay budget; a longer one makes the call fail without retrying early. If the header is missing or invalid, the SDK uses bounded exponential backoff. Streaming uploads, commands, and other mutations are not automatically replayed. Set `max_retries=0` to disable retries.
+Catch `CellGlenError` for SDK errors; HTTP failures expose `.status_code`, `.error_code`, `.hint` and `.body` (parsed JSON or raw bytes). Ordinary GETs, read-only checkpoint plans, and creates with an explicit `idempotency_key=` retry `429` and `503` at most twice by default. A valid `Retry-After` is honored up to the configured delay budget; a longer one makes the call fail without retrying early. If the header is missing or invalid, the SDK uses bounded exponential backoff. Streaming transfers, commands, and other mutations are not automatically replayed. Set `max_retries=0` to disable retries.
