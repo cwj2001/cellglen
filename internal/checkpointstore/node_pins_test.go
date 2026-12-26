@@ -177,6 +177,7 @@ func TestIndexedNodePinsReadsOnlyScopedAuthoritativePeers(t *testing.T) {
 	f.listPageSize = 1
 	// A node-index body is only a hint; authoritative bytes come from pins/.
 	f.putObject("operator/v1/node-pins/test-node/ck/a.json", []byte(`invalid`))
+	delete(f.objects, "operator/v1/node-pins/test-node/ck/a-b.json")
 	f.putObject("operator/v1/tombstones/retired.json", []byte(`{}`))
 	f.beforeObjectRequest = func(r *http.Request, key string) {
 		if r.Method != http.MethodGet {
@@ -206,7 +207,7 @@ func TestIndexedNodePinsReadsOnlyScopedAuthoritativePeers(t *testing.T) {
 	}
 	wireMu.Lock()
 	wantLists := map[string]int{
-		"operator/v1/node-pins/test-node/": 4, "operator/v1/pins/ck/": 3, "operator/v1/pins/ck-extended/": 1,
+		"operator/v1/node-pins/test-node/": 3, "operator/v1/pins/ck/": 3, "operator/v1/pins/ck-extended/": 1,
 	}
 	wantReads := map[string]int{
 		"operator/v1/manifests/ck": 1, "operator/v1/manifests/ck-extended": 1,
@@ -270,19 +271,19 @@ func TestNodePinPrimaryFirstCrashAndOrphanGC(t *testing.T) {
 	const restoredIndex = "operator/v1/node-pins/elsewhere/restored/sandbox.json"
 	var failDelete atomic.Bool
 	var gcWire atomic.Bool
-	var liveHeads, orphanHeads atomic.Int32
+	var liveReads, orphanReads atomic.Int32
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := strings.TrimPrefix(r.URL.Path, "/private-checkpoints/")
 		if r.Method == http.MethodDelete && key == index && failDelete.Load() {
 			s3Error(w, http.StatusForbidden, "AccessDenied")
 			return
 		}
-		if gcWire.Load() && r.Method == http.MethodHead {
+		if gcWire.Load() && r.Method == http.MethodGet {
 			switch key {
 			case livePrimary, liveIndex:
-				liveHeads.Add(1)
+				liveReads.Add(1)
 			case orphanPrimary:
-				orphanHeads.Add(1)
+				orphanReads.Add(1)
 			case restoredPrimary:
 				// A writer repinned after the mark phase listed primaries.
 				f.mu.Lock()
@@ -366,8 +367,8 @@ func TestNodePinPrimaryFirstCrashAndOrphanGC(t *testing.T) {
 	}
 	gcWire.Store(true)
 	report, err := s.RunGC(ctx, GCOptions{})
-	if err != nil || report.ReclaimableNodePins != 2 || report.DeletedNodePins != 1 || orphanHeads.Load() != 1 || liveHeads.Load() != 0 {
-		t.Fatalf("orphan sweep: %+v, %v (live HEADs %d, orphan HEADs %d)", report, err, liveHeads.Load(), orphanHeads.Load())
+	if err != nil || report.ReclaimableNodePins != 2 || report.DeletedNodePins != 1 || orphanReads.Load() != 1 || liveReads.Load() != 1 {
+		t.Fatalf("orphan sweep: %+v, %v (live GETs %d, orphan GETs %d)", report, err, liveReads.Load(), orphanReads.Load())
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -378,5 +379,231 @@ func TestNodePinPrimaryFirstCrashAndOrphanGC(t *testing.T) {
 	}
 	if f.objects[orphanIndex] != nil {
 		t.Error("GC did not remove the orphan node index")
+	}
+}
+
+func TestDeleteCorruptPrimaryPinUnblocksCheckpointGC(t *testing.T) {
+	f := newS3Fixture(t)
+	const primary = "operator/v1/pins/corrupt/sandbox.json"
+	const index = "operator/v1/node-pins/test-node/corrupt/sandbox.json"
+	var denyRead, denyRemove atomic.Bool
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/private-checkpoints/"+primary &&
+			(r.Method == http.MethodGet && denyRead.Load() || r.Method == http.MethodDelete && denyRemove.Load()) {
+			s3Error(w, http.StatusForbidden, "AccessDenied")
+			return
+		}
+		f.serve(w, r)
+	}))
+	server.TLS = f.server.TLS.Clone()
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	f.config.Endpoint = server.URL
+	s := f.open(t)
+	ctx := t.Context()
+	r, err := s.Publish(ctx, "corrupt", privateArchive(t, []byte("archive")), forkSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := checkpointTestPin(r, "sandbox")
+	if err := s.PutPin(ctx, pin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Delete(ctx, r.ID); !errors.Is(err, ErrPinned) {
+		t.Fatalf("Delete with live pin: %v", err)
+	}
+	// Structurally valid JSON with the wrong identity must not supply a node
+	// for unpin. Even the index under the apparent node must be left to GC.
+	badPin := pin
+	badPin.NodeID, badPin.SandboxID = "wrong-node", "wrong-sandbox"
+	badJSON, err := json.Marshal(badPin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const guessedIndex = "operator/v1/node-pins/wrong-node/corrupt/sandbox.json"
+	f.mu.Lock()
+	f.putObject(primary, badJSON)
+	f.putObject(guessedIndex, badJSON)
+	f.mu.Unlock()
+	if _, err := s.Delete(ctx, r.ID); !errors.Is(err, ErrPinned) {
+		t.Fatalf("Delete with corrupt primary: %v", err)
+	}
+	if report, err := s.RunGC(ctx, GCOptions{DryRun: true}); err != nil || report.ReclaimableNodePins != 0 || report.PinnedManifests != 1 {
+		t.Fatalf("GC with a corrupt primary must protect both hints and the manifest: %+v, %v", report, err)
+	}
+	deletePin := func() error { return s.DeletePin(ctx, r.ID, pin.SandboxID) }
+	denyRead.Store(true)
+	if err := deletePin(); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("DeletePin with unreadable backend: %v", err)
+	}
+	denyRead.Store(false)
+	denyRemove.Store(true)
+	if err := deletePin(); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("DeletePin with unavailable primary removal: %v", err)
+	}
+	denyRemove.Store(false)
+	if err := deletePin(); err != nil {
+		t.Fatalf("DeletePin with corrupt primary: %v", err)
+	}
+	f.mu.Lock()
+	deletes := append([]string(nil), f.deletes...)
+	primaryRemoved, indexesRetained := f.objects[primary] == nil, f.objects[index] != nil && f.objects[guessedIndex] != nil
+	f.mu.Unlock()
+	if !primaryRemoved || !indexesRetained || !reflect.DeepEqual(deletes, []string{primary}) {
+		t.Fatalf("unpin deletes %v, primary removed=%t, indexes retained=%t", deletes, primaryRemoved, indexesRetained)
+	}
+	tombstone, err := s.Delete(ctx, r.ID)
+	if err != nil {
+		t.Fatalf("Delete after corrupt primary unpin: %v", err)
+	}
+	now := tombstone.DeletedAt.Add(2 * DefaultGCGracePeriod)
+	report, err := s.RunGC(ctx, GCOptions{Now: func() time.Time { return now }})
+	if err != nil || report.DeletedManifests != 1 || report.DeletedTombstones != 1 || report.DeletedNodePins != 2 {
+		t.Fatalf("GC after corrupt primary unpin: %+v, %v", report, err)
+	}
+}
+
+func TestWrongNodeHintCleanupAndUnindexedSibling(t *testing.T) {
+	f := newS3Fixture(t)
+	s := f.open(t)
+	ctx := t.Context()
+	if err := s.BackfillNodePins(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Publish(ctx, "handoff", privateArchive(t, []byte("archive")), forkSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved, sibling := checkpointTestPin(r, "moved"), checkpointTestPin(r, "sibling")
+	oldNode := moved.NodeID
+	moved.NodeID = "new-node"
+	for _, pin := range []Pin{moved, sibling} {
+		if err := s.PutPin(ctx, pin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	movedPrimary := s.key("pins", pinPath(r.ID, moved.SandboxID))
+	movedIndex := s.nodePinKey(moved.NodeID, r.ID, moved.SandboxID)
+	siblingPrimary := s.key("pins", pinPath(r.ID, sibling.SandboxID))
+	staleIndex := s.nodePinKey(oldNode, r.ID, moved.SandboxID)
+	secondStaleIndex := s.nodePinKey("older-node", r.ID, moved.SandboxID)
+	f.mu.Lock()
+	// Only a wrong-node hint remains for the old node, but it still leads to
+	// the valid sibling through the authoritative checkpoint directory.
+	delete(f.objects, s.nodePinKey(oldNode, r.ID, sibling.SandboxID))
+	f.putObject(staleIndex, []byte(`{}`))
+	f.mu.Unlock()
+	got, err := s.ListNodePins(ctx, oldNode)
+	if err != nil || len(got) != 1 || got[0].Pin != sibling || !reflect.DeepEqual(got[0].Peers, []Pin{moved, sibling}) {
+		t.Fatalf("discovery through stale hint: %+v, %v", got, err)
+	}
+	assertObjects := func(absent, present []string) {
+		t.Helper()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, key := range absent {
+			if f.objects[key] != nil {
+				t.Errorf("stale hint %s still exists", key)
+			}
+		}
+		for _, key := range present {
+			if f.objects[key] == nil {
+				t.Errorf("lost authoritative pin or valid index %s", key)
+			}
+		}
+	}
+	valid := []string{movedPrimary, movedIndex, siblingPrimary}
+	assertObjects([]string{staleIndex}, valid)
+
+	var movedReads, siblingReads atomic.Int32
+	f.mu.Lock()
+	f.putObject(staleIndex, []byte(`{}`))
+	f.putObject(secondStaleIndex, []byte(`{}`))
+	f.beforeObjectRequest = func(r *http.Request, key string) {
+		if r.Method == http.MethodGet {
+			switch key {
+			case movedPrimary:
+				movedReads.Add(1)
+			case siblingPrimary:
+				siblingReads.Add(1)
+			}
+		}
+	}
+	f.mu.Unlock()
+	stale := []string{staleIndex, secondStaleIndex}
+	report, err := s.RunGC(ctx, GCOptions{DryRun: true})
+	if err != nil || report.ReclaimableNodePins != 2 || report.DeletedNodePins != 0 || movedReads.Load() != 1 || siblingReads.Load() != 0 {
+		t.Fatalf("dry-run wrong-node cleanup: %+v, %v (moved GETs %d, unindexed GETs %d)", report, err, movedReads.Load(), siblingReads.Load())
+	}
+	assertObjects(nil, append(valid, stale...))
+	report, err = s.RunGC(ctx, GCOptions{})
+	if err != nil || report.ReclaimableNodePins != 2 || report.DeletedNodePins != 2 || report.PinnedManifests != 1 {
+		t.Fatalf("GC wrong-node cleanup: %+v, %v", report, err)
+	}
+	assertObjects(stale, valid)
+}
+
+func TestNodePinCleanupRechecksPrimaryOwner(t *testing.T) {
+	for _, gc := range []bool{false, true} {
+		operation := "list"
+		if gc {
+			operation = "gc"
+		}
+		for _, corrupt := range []bool{false, true} {
+			change := "repinned"
+			if corrupt {
+				change = "corrupt"
+			}
+			t.Run(operation+"/"+change, func(t *testing.T) {
+				f := newS3Fixture(t)
+				s := f.open(t)
+				ctx := t.Context()
+				if err := s.BackfillNodePins(ctx); err != nil {
+					t.Fatal(err)
+				}
+				pin := checkpointTestPin(Receipt{ID: "moving", ManifestSHA256: digest([]byte("manifest"))}, "sandbox")
+				index := s.nodePinKey(pin.NodeID, pin.CheckpointID, pin.SandboxID)
+				primary := s.key("pins", pinPath(pin.CheckpointID, pin.SandboxID))
+				repinned, err := json.Marshal(pin)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if corrupt {
+					repinned = []byte(`{}`)
+				}
+				moved := pin
+				moved.NodeID = "new-node"
+				movedJSON, err := json.Marshal(moved)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var reads atomic.Int32
+				f.mu.Lock()
+				f.putObject(primary, movedJSON)
+				f.putObject(index, []byte(`{}`))
+				f.beforeObjectRequest = func(r *http.Request, key string) {
+					if r.Method == http.MethodGet && key == primary && reads.Add(1) == 2 {
+						// Change the primary exactly at the cleanup recheck.
+						f.mu.Lock()
+						f.putObject(primary, repinned)
+						f.mu.Unlock()
+					}
+				}
+				f.mu.Unlock()
+				if gc {
+					report, err := s.RunGC(ctx, GCOptions{})
+					if err != nil || report.ReclaimableNodePins != 1 || report.DeletedNodePins != 0 {
+						t.Fatalf("GC did not revalidate the stale hint: %+v, %v", report, err)
+					}
+				} else if got, err := s.ListNodePins(ctx, pin.NodeID); err != nil || len(got) != 0 {
+					t.Fatalf("discovery before recheck: %+v, %v", got, err)
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if reads.Load() != 2 || f.objects[index] == nil || !bytes.Equal(f.objects[primary], repinned) {
+					t.Fatalf("changed primary or hint was lost after %d reads", reads.Load())
+				}
+			})
+		}
 	}
 }
