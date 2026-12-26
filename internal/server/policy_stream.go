@@ -23,10 +23,19 @@ import (
 )
 
 type policySnapshot struct {
-	canaries map[string][]uint64
-	heads    controlstreams.Heads
-	revision uint64
-	changed  chan struct{}
+	canaries       map[string]canaryAssignment
+	heads          controlstreams.Heads
+	revision       uint64
+	issuedAt       time.Time
+	parentRevision uint64
+	changed        chan struct{}
+}
+
+func (s *Server) newPolicySnapshot(heads controlstreams.Heads, publication controlstreams.PolicyBundle) *policySnapshot {
+	return &policySnapshot{
+		heads: heads, revision: publication.Revision, issuedAt: publication.IssuedAt, parentRevision: publication.ParentRevision,
+		canaries: s.canaryAssignments(heads),
+	}
 }
 
 type policyStream struct {
@@ -51,33 +60,47 @@ func (s *Server) syncPolicyStream(ctx context.Context) error {
 	defer p.writer.Unlock()
 	old := p.current.Load()
 	var heads controlstreams.Heads
-	var rev uint64
-	err := s.policy.db.VisitPolicies(ctx, s.cfg.ClusterID, old.revision, func(bundle controlstreams.PolicyBundle) error {
-		if heads == nil {
-			heads = maps.Clone(old.heads)
+	var publication controlstreams.PolicyBundle
+	err := s.policy.db.VisitPolicies(ctx, s.cfg.ClusterID, old.revision, func(entry controlstreams.PolicyLogEntry) error {
+		if entry.RollbackToRevision != 0 {
+			return errPolicyFullReplay
 		}
-		heads.Put(bundle)
-		rev = bundle.Revision
+		if !entry.RefreshOnly {
+			if heads == nil {
+				heads = maps.Clone(old.heads)
+			}
+			heads.Put(entry.PolicyBundle)
+		}
+		publication = entry.PolicyBundle
 		return nil
 	})
-	if err != nil || heads == nil {
+	if errors.Is(err, errPolicyFullReplay) {
+		// VisitPolicies has closed the suffix cursor. SQLite only has one connection.
+		heads, publication, err = s.replayStoredPolicies(ctx, 0)
+	}
+	if err != nil || publication.Revision == 0 {
 		return err
 	}
-	cluster := heads.Effective("", nil)
+	if heads == nil {
+		heads = old.heads
+	}
+	next := s.newPolicySnapshot(heads, publication)
+	cluster := s.policyForLabels(next, "", nil)
 	if err := validateStreamBundle(cluster); err != nil {
 		return err
 	}
-	commit, _, err := s.prepareControllerPolicy(cluster, nil, heads)
+	commit, _, err := s.prepareControllerPolicy(cluster, nil, next)
 	if err != nil {
 		return err
 	}
 	commit()
-	p.install(heads, rev, s.canaryAssignments(heads))
+	p.install(next)
 	return nil
 }
 
-func (p *policyStream) install(heads controlstreams.Heads, rev uint64, canaries map[string][]uint64) {
-	old := p.current.Swap(&policySnapshot{heads: heads, revision: rev, changed: make(chan struct{}), canaries: canaries})
+func (p *policyStream) install(next *policySnapshot) {
+	next.changed = make(chan struct{})
+	old := p.current.Swap(next)
 	close(old.changed)
 	select {
 	case p.push <- struct{}{}:
@@ -114,7 +137,15 @@ func (s *Server) effectivePolicy(snap *policySnapshot, id string) controlstreams
 		labels = s.router.effectiveNodeLabels(n, s.cfg.NodeLabels[id])
 	}
 	s.router.mu.RUnlock()
-	return snap.heads.Effective(id, labels)
+	return s.policyForLabels(snap, id, labels)
+}
+
+func (s *Server) policyForLabels(snap *policySnapshot, id string, labels map[string]string) controlstreams.PolicyBundle {
+	out := snap.heads.Effective(id, labels)
+	out.SchemaVersion, out.ClusterID = 1, s.cfg.ClusterID
+	out.Revision, out.IssuedAt, out.ParentRevision = snap.revision, snap.issuedAt, snap.parentRevision
+	out.RollbackToRevision = 0
+	return out
 }
 
 func (s *Server) pushPolicies(ctx context.Context) {
@@ -267,7 +298,7 @@ func (s *Server) publishPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, err := controlstreams.DecodePolicy(raw, true)
-	if err != nil || p.ClusterID != s.cfg.ClusterID || p.Revision != 0 || p.ParentRevision != 0 || !p.IssuedAt.IsZero() {
+	if err != nil || p.ClusterID != s.cfg.ClusterID || p.Revision != 0 || p.ParentRevision != 0 || p.RollbackToRevision != 0 || !p.IssuedAt.IsZero() {
 		reject(w, 400, "invalid policy declaration")
 		return
 	}
@@ -278,21 +309,22 @@ func (s *Server) rollbackPolicy(w http.ResponseWriter, r *http.Request) {
 	var q struct {
 		TargetRevision uint64 `json:"targetRevision"`
 	}
-	if decode(w, r, &q) != nil || q.TargetRevision == 0 {
+	if decode(w, r, &q) != nil {
 		reject(w, 400, "targetRevision required")
 		return
 	}
-	p, err := s.policy.db.PolicyRevision(r.Context(), s.cfg.ClusterID, q.TargetRevision)
-	if errors.Is(err, store.ErrNotFound) {
-		reject(w, 404, "policy revision not found")
-		return
-	}
-	if err != nil {
+	if err := s.syncPolicyStream(r.Context()); err != nil {
 		reject(w, 503, "policy history unavailable")
 		return
 	}
-	p.ParentRevision = q.TargetRevision
-	s.appendPolicy(w, r, p)
+	if q.TargetRevision == 0 || q.TargetRevision > s.policyStream.current.Load().revision {
+		reject(w, 400, "targetRevision outside policy history")
+		return
+	}
+	s.appendPolicy(w, r, controlstreams.PolicyBundle{
+		SchemaVersion: 1, ClusterID: s.cfg.ClusterID, Scope: controlstreams.PolicyScope{Kind: controlstreams.ScopeCluster},
+		ParentRevision: q.TargetRevision, RollbackToRevision: q.TargetRevision,
+	})
 }
 
 func (s *Server) appendPolicy(w http.ResponseWriter, r *http.Request, bundle controlstreams.PolicyBundle) {
@@ -315,42 +347,57 @@ func (s *Server) commitPolicy(ctx context.Context, bundle controlstreams.PolicyB
 	stream := &s.policyStream
 	stream.writer.Lock()
 	defer stream.writer.Unlock()
-	return s.commitPolicyLocked(ctx, bundle)
+	return s.commitPolicyLocked(ctx, controlstreams.PolicyLogEntry{PolicyBundle: bundle})
 }
 
-func (s *Server) commitPolicyLocked(ctx context.Context, bundle controlstreams.PolicyBundle) (uint64, string, error) {
+func (s *Server) commitPolicyLocked(ctx context.Context, entry controlstreams.PolicyLogEntry) (uint64, string, error) {
 	stream := &s.policyStream
 	old := stream.current.Load()
+	bundle := &entry.PolicyBundle
 	bundle.Revision = old.revision + 1
 	bundle.IssuedAt = time.Now().UTC()
-	if bundle.ClusterID != s.cfg.ClusterID || validateStreamBundle(bundle) != nil {
+	if bundle.ClusterID != s.cfg.ClusterID || validateStreamBundle(*bundle) != nil {
 		return 0, "", errInvalidBundle
 	}
-	heads := old.heads.With(bundle)
-	snapshot := &policySnapshot{heads: heads, revision: bundle.Revision}
+	heads := old.heads
+	if target := bundle.RollbackToRevision; target != 0 {
+		if target != old.revision {
+			var err error
+			heads, _, err = s.replayStoredPolicies(ctx, target)
+			if err != nil {
+				return 0, "", err
+			}
+		}
+	} else if !entry.RefreshOnly {
+		heads = heads.With(*bundle)
+	}
+	next := s.newPolicySnapshot(heads, *bundle)
 	// A valid fragment can still violate the inherited timeout or data-plane
 	// constraints. Validate the resolved values before accepting the revision.
-	cluster := heads.Effective("", nil)
-	commit, abort, err := s.prepareControllerPolicy(cluster, nil, heads)
+	cluster := s.policyForLabels(next, "", nil)
+	if err := validateStreamBundle(cluster); err != nil {
+		return 0, "", errInvalidBundle
+	}
+	commit, abort, err := s.prepareControllerPolicy(cluster, nil, next)
 	if err != nil {
 		return 0, "", errInvalidBundle
 	}
-	if err := s.policy.db.AppendPolicy(ctx, bundle); err != nil {
+	if err := s.policy.db.AppendPolicy(ctx, entry); err != nil {
 		abort()
 		return 0, "", err
 	}
 	commit()
-	stream.install(heads, bundle.Revision, s.canaryAssignments(heads))
+	stream.install(next)
 	effective := cluster
 	if bundle.Scope.Kind == controlstreams.ScopeNode {
-		effective = s.effectivePolicy(snapshot, bundle.Scope.NodeID)
+		effective = s.effectivePolicy(next, bundle.Scope.NodeID)
 	} else if bundle.Scope.Kind == controlstreams.ScopeCanary {
-		effective = heads.Effective("", bundle.Scope.Selector)
+		effective = s.policyForLabels(next, "", bundle.Scope.Selector)
 	}
 	return bundle.Revision, bundleDigest(effective), nil
 }
 
-func bundleDigest(p controlstreams.PolicyBundle) string {
+func bundleDigest(p any) string {
 	b, _ := json.Marshal(p)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
@@ -358,7 +405,7 @@ func bundleDigest(p controlstreams.PolicyBundle) string {
 
 func (s *Server) listPolicyRevisions(w http.ResponseWriter, r *http.Request) {
 	revisions := make([]map[string]any, 0)
-	err := s.policy.db.VisitPolicies(r.Context(), s.cfg.ClusterID, 0, func(p controlstreams.PolicyBundle) error {
+	err := s.policy.db.VisitPolicies(r.Context(), s.cfg.ClusterID, 0, func(p controlstreams.PolicyLogEntry) error {
 		revisions = append(revisions, map[string]any{"revision": p.Revision, "parentRevision": p.ParentRevision, "issuedAt": p.IssuedAt, "scope": p.Scope, "digest": bundleDigest(p)})
 		return nil
 	})

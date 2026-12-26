@@ -235,6 +235,7 @@ func TestStreamAdminCLIValidatesBeforeHTTPSAndHelpIsOffline(t *testing.T) {
 		strings.Replace(adminDeclaration, `"publicAppPorts":[]`, `"storageBindings":[{"ID":"binding"}]`, 1),
 		strings.Replace(adminDeclaration, `"publicAppPorts":[]`, `"secret":"`+adminLeak+`"`, 1),
 		strings.Replace(adminDeclaration, `"schemaVersion":1`, `"schemaVersion":1,"parentRevision":1`, 1),
+		strings.Replace(adminDeclaration, `"schemaVersion":1`, `"schemaVersion":1,"rollbackToRevision":1`, 1),
 		strings.Replace(adminDeclaration, `"schemaVersion":1`, `"schemaVersion":1,"revision":0`, 1),
 		strings.Replace(adminDeclaration, "cluster-ops", "other-cluster", 1),
 		strings.Replace(adminDeclaration, `"kind":"canary"`, `"kind":"cluster"`, 1),

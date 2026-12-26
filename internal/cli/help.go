@@ -946,7 +946,7 @@ key, or operator mTLS if the profile has no management key. Supports -o table
 
 Subcommands:
   publish --file PATH|-   Publish a declaration; optionally override its scope
-  rollback --revision N   Republish the declaration at revision N as a new revision
+  rollback --revision N   Restore all policy scopes as of revision N
   revisions               List revision history and node acknowledgments
 
 Examples:
@@ -961,7 +961,7 @@ Publish one policy bundle JSON object (up to 2 MiB). Use '-' to read stdin.
 Set schemaVersion to 1, clusterId to the selected profile's cluster, and scope
 to {"kind":"cluster"}, {"kind":"node","nodeId":"NODE_ID"} or
 {"kind":"canary","selector":{"LABEL":"VALUE"}}. Omit the server-assigned
-revision, parentRevision and issuedAt fields.
+revision, parentRevision, rollbackToRevision and issuedAt fields.
 
 To supply or replace the entire scope, choose one of:
   --scope cluster
@@ -975,7 +975,8 @@ Examples:
 
 const policyRollbackHelp = `Usage: cellglen policy rollback --revision N
 
-Republish the declaration at positive revision N as a new revision. Use
+Restore the cluster, canary and node declarations in effect at positive
+revision N. This appends a new revision without erasing history. Use
 'cellglen policy revisions' to find the target revision.
 
 Examples:

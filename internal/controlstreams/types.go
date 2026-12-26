@@ -53,6 +53,7 @@ type PolicyBundle struct {
 	ClusterID          string                     `json:"clusterId"`
 	Revision           uint64                     `json:"revision"` // Immutable revision ID.
 	ParentRevision     uint64                     `json:"parentRevision,omitempty"`
+	RollbackToRevision uint64                     `json:"rollbackToRevision,omitempty"`
 	Scope              PolicyScope                `json:"scope"`
 	IssuedAt           time.Time                  `json:"issuedAt"`
 	DataPlane          *DataPlanePolicy           `json:"dataPlane,omitempty"`

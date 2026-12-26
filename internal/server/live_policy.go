@@ -189,8 +189,8 @@ func closeReplacedTelemetry(oldOTLP, newOTLP *observability.OTLPExporter, oldSin
 
 // Construct every fallible resource before appending the revision. Static
 // credentials and listener configuration are not part of the overlay.
-func (s *Server) prepareControllerPolicy(p controlstreams.PolicyBundle, local *Config, heads controlstreams.Heads) (func(), func(), error) {
-	targets, err := s.scopedAdmissions(heads, p)
+func (s *Server) prepareControllerPolicy(p controlstreams.PolicyBundle, local *Config, snap *policySnapshot) (func(), func(), error) {
+	targets, err := s.scopedAdmissions(snap, p)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -287,7 +287,7 @@ func (s *Server) prepareControllerPolicy(p controlstreams.PolicyBundle, local *C
 				s.router.burst = NewBurstPressureTracker(*cfg.BurstPressure)
 			}
 		}
-		if heads != nil {
+		if snap != nil {
 			s.router.scoped = targets
 		}
 		n := s.router.byID["local"]

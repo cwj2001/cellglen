@@ -54,23 +54,29 @@ func checkFields(d *json.Decoder, depth int) error {
 	return err
 }
 
-// DecodePolicy is strict at operator ingress. Wire and disk readers may accept
-// additive fields but must enforce the same deny list and envelope grammar.
-func DecodePolicy(raw []byte, strict bool) (PolicyBundle, error) {
-	var p PolicyBundle
+type policyFields PolicyBundle
+
+func decodePolicy(raw []byte, strict bool, dst any) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	if err := checkFields(d, 0); err != nil {
-		return p, err
+		return err
 	}
 	d = json.NewDecoder(bytes.NewReader(raw))
 	if strict {
 		d.DisallowUnknownFields()
 	}
-	type fields PolicyBundle
-	if d.Decode((*fields)(&p)) != nil || d.Decode(new(any)) != io.EOF {
-		return p, errors.New("invalid policy JSON")
+	if d.Decode(dst) != nil || d.Decode(new(any)) != io.EOF {
+		return errors.New("invalid policy JSON")
 	}
-	return p, nil
+	return nil
+}
+
+// DecodePolicy is strict at operator ingress. Wire and disk readers may accept
+// additive fields but must enforce the same deny list and envelope grammar.
+func DecodePolicy(raw []byte, strict bool) (PolicyBundle, error) {
+	var p PolicyBundle
+	err := decodePolicy(raw, strict, (*policyFields)(&p))
+	return p, err
 }
 
 func (p *PolicyBundle) UnmarshalJSON(raw []byte) error {
@@ -79,6 +85,50 @@ func (p *PolicyBundle) UnmarshalJSON(raw []byte) error {
 		*p = next
 	}
 	return err
+}
+
+// PolicyLogEntry is stored in the controller's journal, not sent to consumers.
+// A refresh only republishes the effective policy after node labels change.
+type PolicyLogEntry struct {
+	PolicyBundle
+	RefreshOnly bool
+}
+
+type policyLogFields struct {
+	policyFields
+	RefreshOnly bool `json:"refreshOnly,omitempty"`
+}
+
+func (p PolicyLogEntry) validateRefresh() error {
+	if !p.RefreshOnly {
+		return nil
+	}
+	if p.Revision <= 1 || p.Scope.Kind != ScopeCluster || p.ParentRevision != 0 ||
+		p.RollbackToRevision != 0 || p.DataPlane != nil || p.EgressBrokerRoutes != nil ||
+		p.Governance != nil || p.Observability != nil {
+		return errors.New("invalid policy refresh")
+	}
+	return ValidatePolicy(p.PolicyBundle)
+}
+
+func (p PolicyLogEntry) MarshalJSON() ([]byte, error) {
+	if err := p.validateRefresh(); err != nil {
+		return nil, err
+	}
+	return json.Marshal(policyLogFields{policyFields(p.PolicyBundle), p.RefreshOnly})
+}
+
+func (p *PolicyLogEntry) UnmarshalJSON(raw []byte) error {
+	var fields policyLogFields
+	if err := decodePolicy(raw, false, &fields); err != nil {
+		return err
+	}
+	next := PolicyLogEntry{PolicyBundle: PolicyBundle(fields.policyFields), RefreshOnly: fields.RefreshOnly}
+	if err := next.validateRefresh(); err != nil {
+		return err
+	}
+	*p = next
+	return nil
 }
 
 func (p PolicyBundle) Routes() []egressbroker.CredentialRouteConfig {
@@ -133,7 +183,9 @@ func (s PolicyScope) Matches(id string, labels map[string]string) bool {
 }
 
 func ValidatePolicy(p PolicyBundle) error {
-	if p.SchemaVersion != 1 || p.ClusterID == "" || p.Revision == 0 || p.ParentRevision >= p.Revision || !p.Scope.Valid() {
+	if p.SchemaVersion != 1 || p.ClusterID == "" || p.Revision == 0 || p.ParentRevision >= p.Revision ||
+		p.RollbackToRevision != 0 && (p.RollbackToRevision >= p.Revision || p.ParentRevision != p.RollbackToRevision) ||
+		!p.Scope.Valid() {
 		return errors.New("invalid policy envelope")
 	}
 	if d := p.DataPlane; d != nil {
