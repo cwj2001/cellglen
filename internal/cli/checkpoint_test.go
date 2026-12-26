@@ -159,6 +159,92 @@ func TestCheckpointGCStandaloneConfigAndFlags(t *testing.T) {
 	}
 }
 
+func TestCheckpointUnpinThroughController(t *testing.T) {
+	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SandboxID, NodeID string
+			Force             bool
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/checkpoints/pinned/unpin" ||
+			r.Header.Get("X-API-KEY") != "ops-management-secret" || json.NewDecoder(r.Body).Decode(&req) != nil ||
+			req.SandboxID != "box" || req.NodeID != "node-a" || req.Force {
+			t.Errorf("unexpected unpin request: %s %s %+v", r.Method, r.URL, req)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		io.WriteString(w, `{"checkpointID":"pinned","sandboxID":"box","nodeID":"node-a","unpinned":true}`)
+	})
+	exit, env, diag := h.runJSON("checkpoint", "unpin", "pinned", "--sandbox", "box", "--node", "node-a")
+	if exit != 0 || env["command"] != "checkpoint unpin" || env["httpStatus"] != float64(http.StatusOK) ||
+		env["data"].(map[string]any)["unpinned"] != true {
+		t.Fatalf("unpin: exit=%d env=%v diagnostics=%s", exit, env, diag)
+	}
+}
+
+func TestCheckpointUnpinDirectS3RequiresForceAndMatchingNode(t *testing.T) {
+	s3 := checkpointtest.New(t)
+	store, err := checkpointstore.Open(s3.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := checkpointtest.Publish(t, store, "pinned", []byte("checkpoint"), nil)
+	put := func() {
+		t.Helper()
+		pin := checkpointstore.Pin{
+			Version: 1, CheckpointID: r.ID, ManifestSHA256: r.ManifestSHA256,
+			SandboxID: "box", NodeID: "node-a", PinnedAt: time.Now().UTC(),
+		}
+		if err := store.PutPin(t.Context(), pin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want bool) {
+		t.Helper()
+		if exists, err := store.HasPin(t.Context(), r.ID, "box"); err != nil || exists != want {
+			t.Fatalf("pin exists = %t, want %t (%v)", exists, want, err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"checkpointStore config", []string{"--config", writeCheckpointCLIConfig(t, map[string]any{"checkpointStore": s3.Config})}},
+		{"explicit S3 flags", []string{
+			"--direct-s3", "--endpoint", s3.Config.Endpoint, "--bucket", s3.Config.Bucket, "--region", s3.Config.Region,
+			"--credentials-file", s3.Config.CredentialsFile, "--ca-file", s3.Config.CAFile, "--prefix", s3.Config.Prefix,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			put()
+			run := func(extra ...string) (int, string, string) {
+				t.Helper()
+				return runCheckpointCLI(t, append(append([]string{"checkpoint", "unpin", r.ID, "--sandbox", "box", "-o", "json"}, tc.args...), extra...)...)
+			}
+			if exit, _, diag := run(); exit != 2 || !strings.Contains(diag, "requires --force") {
+				t.Fatalf("direct unpin without force: exit=%d diagnostics=%s", exit, diag)
+			}
+			check(true)
+			if exit, _, diag := run("--force", "--node", "wrong"); exit != 5 || !strings.Contains(diag, "pin_owner_mismatch") {
+				t.Fatalf("direct unpin of another node: exit=%d diagnostics=%s", exit, diag)
+			}
+			check(true)
+			exit, out, diag := run("--force", "--node", "node-a")
+			var result struct {
+				Command string
+				Data    struct {
+					CheckpointID, SandboxID, NodeID string
+					Unpinned                        bool
+				}
+			}
+			if exit != 0 || json.Unmarshal([]byte(out), &result) != nil || result.Command != "checkpoint unpin" ||
+				!result.Data.Unpinned || result.Data.CheckpointID != r.ID || result.Data.SandboxID != "box" || result.Data.NodeID != "node-a" {
+				t.Fatalf("direct unpin: exit=%d out=%s diagnostics=%s", exit, out, diag)
+			}
+			check(false)
+		})
+	}
+}
+
 func TestCheckpointGCLeaseConflict(t *testing.T) {
 	s3 := checkpointtest.New(t)
 	lease := fmt.Appendf(nil, `{"holder":"other-runner","expiresAt":%q}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))

@@ -22,12 +22,13 @@ const nodeRegistryHelp = `  node registry
   node label ID --revision N (--label KEY=VALUE ... | --clear)
   node taints ID --revision N (--taint KEY[=VALUE]:EFFECT ... | --clear)
   node fence ID --incarnation INC
-  node remove ID --revision N
+  node remove ID --revision N [--force]
 
 Register requires the certificate common name to match ID. Use --revision
 with the node's current revision to update its registration. Taint effects are
 NoSchedule and PreferNoSchedule. Label and taint updates replace only their own
-fields; use --clear to remove all labels or taints, respectively.`
+fields; use --clear to remove all labels or taints, respectively.
+Remove requires a fenced node or an expired heartbeat lease unless --force is supplied.`
 
 func registryName(s string, limit int) bool {
 	return len(s) <= limit && identifier(s) && s[0] != '.' && s[0] != '_'
@@ -56,7 +57,7 @@ func nodeRegistryRequest(args []string) (method, path string, body []byte, err e
 	}
 	fs := flags("node " + verb)
 	var labels, taints stringListFlag
-	var clear bool
+	var clear, force bool
 	if verb == "register" || verb == "label" {
 		fs.Var(&labels, "label", "")
 	}
@@ -87,6 +88,7 @@ func nodeRegistryRequest(args []string) (method, path string, body []byte, err e
 		method, path = http.MethodPost, path+"/fence"
 	case "remove":
 		method = http.MethodDelete
+		fs.BoolVar(&force, "force", false, "")
 	}
 	if err := fs.Parse(args[2:]); err != nil {
 		return "", "", nil, flagParseHint(err)
@@ -153,6 +155,9 @@ func nodeRegistryRequest(args []string) (method, path string, body []byte, err e
 		if !registryName(req.Incarnation, 101) {
 			return "", "", nil, hintErr("usage: cellglen node fence NODE_ID --incarnation INC")
 		}
+	}
+	if force {
+		path += "?force=true"
 	}
 	body, err = json.Marshal(req)
 	return method, path, body, err

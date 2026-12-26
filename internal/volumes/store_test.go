@@ -47,6 +47,7 @@ func testStoreContract(t *testing.T, open func(*testing.T) Store) {
 		{"CASAndUnavailableStates", testCASAndUnavailableStates},
 		{"ReadOnlyExclusionAndFences", testReadOnlyExclusionAndFences},
 		{"EvictionBoundaryAndSuspend", testEvictionBoundaryAndSuspend},
+		{"ForceReleaseAttachments", testForceReleaseAttachments},
 		{"ConcurrentWritableAttach", testConcurrentWritableAttach},
 		{"StaleFence", testStaleFence},
 		{"NodeDriveOrder", testNodeDriveOrder},
@@ -55,6 +56,71 @@ func testStoreContract(t *testing.T, open func(*testing.T) Store) {
 	}
 	t.Run("ManagerLifecycle", func(t *testing.T) { testManagerLifecycle(t, open) })
 	t.Run("ManagerSplitBrain", func(t *testing.T) { testManagerSplitBrain(t, open) })
+}
+
+func testForceReleaseAttachments(t *testing.T, s Store) {
+	ctx := t.Context()
+	m, now := testManager(t, s, nil)
+	create := func(id string) Volume {
+		t.Helper()
+		v, err := m.Create(ctx, VolumeSpec{ID: id, Name: id, SizeMiB: 1})
+		requireOK(t, err)
+		return v
+	}
+	attach := func(volume, sandbox, node string, suspend bool) Attachment {
+		t.Helper()
+		_, a, err := m.Attach(ctx, AttachSpec{VolumeID: volume, SandboxID: sandbox, NodeID: node, ReadOnly: true})
+		requireOK(t, err)
+		if suspend {
+			_, a, err = m.PrepareSuspend(ctx, volume, sandbox, a.FenceToken)
+			requireOK(t, err)
+		}
+		return a
+	}
+	shared, other := create("a-shared"), create("z-exclusive")
+	bound := attach(shared.ID, "first", "dead", true)
+	remaining := attach(shared.ID, "second", "dead", true)
+	third := attach(shared.ID, "third", "dead", false)
+	survivor := attach(shared.ID, "fourth", "live", false)
+	exclusive := attach(other.ID, "fifth", "dead", true)
+	got, err := s.ForceReleaseVolumeAttachments(ctx, shared.ID, "live", bound.SandboxID, *now)
+	requireError(t, err, ErrAttachmentNotFound)
+	if len(got) != 0 {
+		t.Fatalf("non-matching owner removed bindings: %+v", got)
+	}
+	got, err = m.ForceReleaseVolumeAttachments(ctx, shared.ID, "dead", bound.SandboxID)
+	requireOK(t, err)
+	if want := []EvictedAttachment{{Attachment: bound, NewFenceToken: survivor.FenceToken + 1}}; !slices.Equal(got, want) {
+		t.Fatalf("scoped removal = %+v, want %+v", got, want)
+	}
+	_, _, err = m.ReattachOnResume(ctx, ReattachSpec{VolumeID: shared.ID, SandboxID: bound.SandboxID, NodeID: bound.NodeID, FenceToken: bound.FenceToken})
+	requireError(t, err, ErrStaleFenceToken)
+
+	got, err = m.ForceReleaseNodeAttachments(ctx, "dead")
+	requireOK(t, err)
+	want := []EvictedAttachment{
+		{Attachment: remaining, NewFenceToken: survivor.FenceToken + 2},
+		{Attachment: third, NewFenceToken: survivor.FenceToken + 2},
+		{Attachment: exclusive, NewFenceToken: exclusive.FenceToken + 1},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("node removal = %+v, want %+v", got, want)
+	}
+	left, err := s.ListAttachments(ctx, shared.ID)
+	requireOK(t, err)
+	if !slices.Equal(left, []Attachment{survivor}) {
+		t.Fatalf("unrelated reader was changed: %+v", left)
+	}
+	shared, err = m.Get(ctx, shared.ID)
+	requireOK(t, err)
+	other, err = m.Get(ctx, other.ID)
+	requireOK(t, err)
+	if shared.State != VolumeStateAttached || shared.FenceToken != survivor.FenceToken+2 ||
+		other.State != VolumeStateAvailable || other.FenceToken != exclusive.FenceToken+1 {
+		t.Fatalf("wrong parent states or fences after removal: shared=%+v other=%+v", shared, other)
+	}
+	_, err = m.RenewLease(ctx, shared.ID, survivor.SandboxID, survivor.FenceToken, time.Hour)
+	requireOK(t, err)
 }
 
 func testStaleFence(t *testing.T, s Store) {

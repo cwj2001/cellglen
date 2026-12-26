@@ -41,8 +41,9 @@ type Manager struct {
 	cancel    context.CancelFunc
 	jobs      sync.WaitGroup
 
-	mu   sync.Mutex
-	logs map[string]*buildLogs // local diagnostics only; fenced by build ID
+	mu      sync.Mutex
+	logs    map[string]*buildLogs // local diagnostics only; fenced by build ID
+	deletes map[string]struct{}   // at most one in-flight attempt per controller
 }
 
 type buildLogs struct {
@@ -66,6 +67,12 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 	}
 	if !*cfg.AutoSyncNodes {
 		onReady = nil
+	}
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = DefaultTemplateLeaseHeartbeat
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = time.Now
 	}
 	builder := cfg.Builder
 	if builder == nil {
@@ -101,7 +108,7 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 	}
 	m := &Manager{
 		cfg: cfg, builder: builder, baseStore: baseStore, store: store, metadata: metadata, onReady: onReady, onDelete: onDelete,
-		slots: make(chan struct{}, cfg.MaxConcurrentBuilds), logs: make(map[string]*buildLogs),
+		slots: make(chan struct{}, cfg.MaxConcurrentBuilds), logs: make(map[string]*buildLogs), deletes: make(map[string]struct{}),
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), metadataTimeout)
 	defer cancel()
@@ -165,7 +172,7 @@ func (m *Manager) StartBuild(ctx context.Context, spec BuildSpec) (BuildRecord, 
 	if _, err := rand.Read(id[:]); err != nil {
 		return BuildRecord{}, fmt.Errorf("allocate template build ID: %w", err)
 	}
-	now := time.Now().UTC()
+	now := m.cfg.Clock().UTC()
 	rec := BuildRecord{
 		Spec: cloneBuildSpec(spec), BuildID: "build-" + hex.EncodeToString(id[:]), Status: StatusBuilding, CreatedAt: now, UpdatedAt: now,
 	}
@@ -186,21 +193,67 @@ func (m *Manager) StartBuild(ctx context.Context, spec BuildSpec) (BuildRecord, 
 
 func (m *Manager) runBuild(rec BuildRecord, logs *buildLogs) {
 	defer m.jobs.Done()
+	lease, cancelLease := context.WithCancelCause(m.ctx)
+	defer cancelLease(nil)
+	// A queued reservation needs to stay alive too, but the build timeout
+	// starts only after a slot is acquired.
+	stopHeartbeat := m.startLeaseHeartbeat(lease, cancelLease, rec.Spec.TemplateID, rec.BuildID, StatusBuilding)
+	var err error
 	select {
 	case m.slots <- struct{}{}:
 		defer func() { <-m.slots }()
-	case <-m.ctx.Done():
-		m.finishBuild(rec, logs, m.ctx.Err())
+		ctx, cancel := context.WithTimeout(lease, time.Duration(m.cfg.BuildTimeoutSeconds)*time.Second)
+		err = m.build(ctx, &rec, logs)
+		if err == nil {
+			err = ctx.Err()
+		}
+		cancel()
+	case <-lease.Done():
+		err = context.Cause(lease)
+	}
+	stopHeartbeat()
+	if cause := context.Cause(lease); templateLeaseLost(cause) {
+		m.logBuild(logs, cause.Error())
 		return
 	}
-
-	ctx, cancel := context.WithTimeout(m.ctx, time.Duration(m.cfg.BuildTimeoutSeconds)*time.Second)
-	defer cancel()
-	err := m.build(ctx, &rec, logs)
-	if err == nil {
-		err = ctx.Err()
-	}
 	m.finishBuild(rec, logs, err)
+}
+
+func templateLeaseLost(err error) bool {
+	return errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound)
+}
+
+// Stopping the heartbeat joins the last metadata call without canceling the
+// operation. Only a definitive loss of its lease cancels the operation here.
+func (m *Manager) startLeaseHeartbeat(ctx context.Context, cancelWork context.CancelCauseFunc, templateID, buildID, status string) func() {
+	ctx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(m.cfg.HeartbeatInterval)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				hb, cancel := context.WithTimeout(ctx, metadataTimeout)
+				err := m.metadata.HeartbeatTemplate(hb, templateID, buildID, status, m.cfg.Clock().UTC())
+				cancel()
+				if templateLeaseLost(err) {
+					cancelWork(fmt.Errorf("template %s lease lost: %w", status, err))
+					return
+				}
+				if err != nil && ctx.Err() == nil {
+					slog.Warn("cannot renew template lease", "buildID", buildID, "status", status, "error", err)
+				}
+			}
+		}
+	}()
+	return func() {
+		stop()
+		<-done
+	}
 }
 
 func (m *Manager) build(ctx context.Context, rec *BuildRecord, logs *buildLogs) (err error) {
@@ -267,7 +320,7 @@ func (m *Manager) build(ctx context.Context, rec *BuildRecord, logs *buildLogs) 
 		return fmt.Errorf("publish template bundle: %w", err)
 	}
 	rec.ManifestSHA256, rec.BundleSHA256, rec.BundleBytes = manifest.ManifestSHA256, manifest.BundleSHA256, manifest.BundleBytes
-	rec.UpdatedAt = time.Now().UTC()
+	rec.UpdatedAt = m.cfg.Clock().UTC()
 	// Record the committed artifact before any node can register it. Publication
 	// does not authorize placement until the sync result is durable too.
 	if err := m.metadata.UpdateTemplateBuild(ctx, *rec); err != nil {
@@ -291,7 +344,7 @@ func (m *Manager) finishBuild(rec BuildRecord, logs *buildLogs, err error) {
 		rec.Status, rec.Error = StatusError, err.Error()
 		m.logBuild(logs, rec.Error)
 	}
-	rec.FinishedAt = time.Now().UTC()
+	rec.FinishedAt = m.cfg.Clock().UTC()
 	rec.UpdatedAt = rec.FinishedAt
 	// A canceled or timed-out builder still owes a terminal transition.
 	ctx, cancel := context.WithTimeout(context.Background(), metadataTimeout)
@@ -439,9 +492,24 @@ func (m *Manager) DeleteTemplate(ctx context.Context, templateID string) error {
 		return err
 	}
 	defer m.jobs.Done()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(m.ctx, cancel)
+	// The metadata owner identifies this controller, not an individual
+	// attempt. Do not reacquire a name while a prior local attempt can run.
+	m.mu.Lock()
+	if _, active := m.deletes[templateID]; active {
+		m.mu.Unlock()
+		return ErrConflict
+	}
+	m.deletes[templateID] = struct{}{}
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.deletes, templateID)
+		m.mu.Unlock()
+	}()
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stop := context.AfterFunc(m.ctx, func() { cancel(context.Cause(m.ctx)) })
 	defer stop()
 
 	rec, err := m.metadata.BeginTemplateDelete(ctx, templateID)
@@ -453,6 +521,7 @@ func (m *Manager) DeleteTemplate(ctx context.Context, templateID string) error {
 		}
 		return err
 	}
+	stopHeartbeat := m.startLeaseHeartbeat(ctx, cancel, templateID, rec.BuildID, StatusDeleting)
 	restorePrevious := false
 	holder := buildBaseHolder(templateID, rec.BuildID)
 	if m.baseStore != nil {
@@ -472,6 +541,10 @@ func (m *Manager) DeleteTemplate(ctx context.Context, templateID string) error {
 			err = fmt.Errorf("delete template bundle: %w", err)
 		}
 	}
+	stopHeartbeat()
+	if cause := context.Cause(ctx); templateLeaseLost(cause) {
+		return cause
+	}
 	// Do not strand the reservation if the client disconnected during removal.
 	finish, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), metadataTimeout)
 	defer cancelFinish()
@@ -479,9 +552,10 @@ func (m *Manager) DeleteTemplate(ctx context.Context, templateID string) error {
 		err = m.metadata.CompleteTemplateDelete(finish, rec)
 	}
 	if err != nil {
-		// Once removal may have started, release only the active lease. A
-		// retry can finish cleanup, but cannot republish a partial build.
-		if !restorePrevious {
+		// Once removal may have started, do not republish a partial build.
+		// An abandoned builder is never republishable; the store needs its
+		// original status to fail it rather than leaving it in progress.
+		if !restorePrevious && rec.Status != StatusBuilding {
 			rec.Status = StatusDeleting
 		}
 		return errors.Join(err, m.metadata.AbortTemplateDelete(finish, rec))

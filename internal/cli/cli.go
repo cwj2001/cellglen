@@ -244,6 +244,9 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	if checkpointGC {
 		return runCheckpointGC(ctx, a[2:], gf.config, mode, gf.modeExplicit, out, diag)
 	}
+	if len(a) >= 2 && a[0] == "checkpoint" && a[1] == "unpin" {
+		return runCheckpointUnpin(ctx, a[2:], gf, out, diag)
+	}
 	if a[0] == "version" {
 		if len(a) != 1 {
 			return emitHint(nil, 0, "invalid_arguments", "usage: cellglen version", 2)

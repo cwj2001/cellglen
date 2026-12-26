@@ -720,6 +720,7 @@ Subcommands:
   checkpoint restore CHECKPOINT_ID --manifest-sha256 HEX [--template ID] [--node ID] [--timeout N] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME]
   checkpoint list    [--limit N] [--cursor CHECKPOINT_ID]
   checkpoint delete  CHECKPOINT_ID
+  checkpoint unpin   CHECKPOINT_ID --sandbox SANDBOX_ID [--node NODE_ID] [--force]
   checkpoint gc      [--dry-run] [--grace DURATION] [--config FILE]
 
 Examples:
@@ -743,12 +744,21 @@ Subcommands:
   checkpoint restore CHECKPOINT_ID [--manifest-sha256 HEX] [--template ID] [--node ID] [--timeout N] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--operation-id ID] [--request-file FILE] [--receipt NEW_FILE]
   checkpoint list [--limit N] [--cursor CHECKPOINT_ID | --next-token CHECKPOINT_ID]
   checkpoint delete CHECKPOINT_ID [--receipt NEW_FILE]
+  checkpoint unpin CHECKPOINT_ID --sandbox SANDBOX_ID [--node NODE_ID] [--force] [--direct-s3]
   checkpoint gc [--config FILE] [--dry-run] [--grace DURATION] [-o table|json]
 
 List returns up to 200 checkpoints per page (default 50). Use the next cursor
 as --cursor to continue. Delete tombstones a checkpoint; pinned checkpoints
 cannot be deleted. To reclaim expired data, run GC directly against the object
 store without a controller profile. See 'cellglen checkpoint gc --help' for S3 flags.
+`
+
+const checkpointUnpinHelp = `Usage: cellglen checkpoint unpin CHECKPOINT_ID --sandbox SANDBOX_ID [--node NODE_ID] [--force] [--direct-s3]
+
+Remove a specific pin through the controller. The owner must be fenced or absent
+unless --force is given. Use --node to require a matching pin owner.
+Offline recovery with a checkpoint-store --config or the S3 flags described in
+'cellglen checkpoint gc --help' requires --force: it cannot check cluster state.
 `
 
 const checkpointGCHelp = `Usage: cellglen checkpoint gc [OPTIONS]
@@ -1031,6 +1041,9 @@ func helpTextForCommand(cmd []string, advanced bool) string {
 	case "checkpoint":
 		if sub == "gc" {
 			return checkpointGCHelp
+		}
+		if sub == "unpin" {
+			return checkpointUnpinHelp
 		}
 		if advanced {
 			return checkpointHelp

@@ -291,52 +291,68 @@ func (s *sqlStore) DetachVolume(ctx context.Context, id, sandbox string, token u
 }
 
 func (s *sqlStore) ForceEvictExpired(ctx context.Context, now time.Time) ([]EvictedAttachment, error) {
+	const expired = `lease_expires_at_ns<=$1 AND state IN ('attaching','attached','detaching')`
+	return s.evictMatchingAttachments(ctx, expired, now.UnixNano(), now)
+}
+
+func (s *sqlStore) ForceReleaseNodeAttachments(ctx context.Context, nodeID string, now time.Time) ([]EvictedAttachment, error) {
+	if err := ValidateNodeID(nodeID); err != nil {
+		return nil, err
+	}
+	return s.evictMatchingAttachments(ctx, `node_id=$1`, nodeID, now)
+}
+
+func (s *sqlStore) ForceReleaseVolumeAttachments(ctx context.Context, volumeID, nodeID, sandboxID string, now time.Time) ([]EvictedAttachment, error) {
+	if err := ValidateVolumeID(volumeID); err != nil {
+		return nil, err
+	}
+	if err := ValidateNodeID(nodeID); err != nil {
+		return nil, err
+	}
+	q := `SELECT ` + attachmentColumns + ` FROM volume_attachments WHERE node_id=$1 AND volume_id=$2`
+	args := []any{nodeID, volumeID}
+	if sandboxID != "" {
+		if err := ValidateSandboxID(sandboxID); err != nil {
+			return nil, err
+		}
+		q += ` AND sandbox_id=$3`
+		args = append(args, sandboxID)
+	}
+
 	var evicted []EvictedAttachment
 	err := s.write(ctx, func(tx *sql.Tx) error {
-		// Lock parents in a stable order, then recheck expiry: a renewal or
-		// suspension may have committed while we waited for the lock.
-		const expired = `lease_expires_at_ns<=$1 AND state IN ('attaching','attached','detaching')`
-		q := `SELECT ` + volumeColumns + ` FROM ` + s.catalog + ` WHERE id IN
- (SELECT volume_id FROM volume_attachments WHERE ` + expired + `) ORDER BY id`
-		if s.postgres {
-			q += ` FOR UPDATE`
-		}
-		rows, err := tx.QueryContext(ctx, q, now.UnixNano())
+		v, err := s.loadVolume(ctx, tx, volumeID, 0)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		var parents []Volume
-		for rows.Next() {
-			v, err := scanVolume(rows)
-			if err != nil {
-				return err
-			}
-			parents = append(parents, v)
+		evicted, err = s.evictAttachmentsLocked(ctx, tx, &v, now, nil, q+` ORDER BY sandbox_id`, args...)
+		if err == nil && len(evicted) == 0 {
+			return ErrAttachmentNotFound
 		}
-		if err := rows.Err(); err != nil {
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return evicted, nil
+}
+
+// predicate is an internal SQL fragment with one bound parameter. The query
+// finds all parents before modifying bindings; every writer locks the parent
+// before touching a lease, and multi-volume writers take parents in ID order.
+func (s *sqlStore) evictMatchingAttachments(ctx context.Context, predicate string, value any, now time.Time) ([]EvictedAttachment, error) {
+	var evicted []EvictedAttachment
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		parents, err := s.lockAttachmentParents(ctx, tx, predicate, value)
+		if err != nil {
 			return err
 		}
-		for _, v := range parents {
-			rows, err := tx.QueryContext(ctx, `SELECT `+attachmentColumns+` FROM volume_attachments WHERE `+expired+` AND volume_id=$2 ORDER BY sandbox_id`, now.UnixNano(), v.ID)
+		q := `SELECT ` + attachmentColumns + ` FROM volume_attachments WHERE ` + predicate + ` AND volume_id=$2 ORDER BY sandbox_id`
+		for i := range parents {
+			// Recheck the predicate after locking, since a renewal, transfer
+			// or suspension may have committed while we waited for the lock.
+			evicted, err = s.evictAttachmentsLocked(ctx, tx, &parents[i], now, evicted, q, value, parents[i].ID)
 			if err != nil {
-				return err
-			}
-			leases, err := collectAttachments(rows)
-			if err != nil {
-				return err
-			}
-			if len(leases) == 0 {
-				continue
-			}
-			v.FenceToken++
-			for i := range leases {
-				if err := deleteBinding(ctx, tx, &leases[i]); err != nil {
-					return err
-				}
-				evicted = append(evicted, EvictedAttachment{Attachment: leases[i], NewFenceToken: v.FenceToken})
-			}
-			if err := s.updateAfterRemoval(ctx, tx, &v, now); err != nil {
 				return err
 			}
 		}
@@ -346,4 +362,48 @@ func (s *sqlStore) ForceEvictExpired(ctx context.Context, now time.Time) ([]Evic
 		return nil, err
 	}
 	return evicted, nil
+}
+
+func (s *sqlStore) lockAttachmentParents(ctx context.Context, tx *sql.Tx, predicate string, value any) ([]Volume, error) {
+	q := `SELECT ` + volumeColumns + ` FROM ` + s.catalog + ` WHERE id IN
+ (SELECT volume_id FROM volume_attachments WHERE ` + predicate + `) ORDER BY id`
+	if s.postgres {
+		q += ` FOR UPDATE`
+	}
+	rows, err := tx.QueryContext(ctx, q, value)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var parents []Volume
+	for rows.Next() {
+		v, err := scanVolume(rows)
+		if err != nil {
+			return nil, err
+		}
+		parents = append(parents, v)
+	}
+	return parents, rows.Err()
+}
+
+func (s *sqlStore) evictAttachmentsLocked(ctx context.Context, tx *sql.Tx, v *Volume, now time.Time, evicted []EvictedAttachment, q string, args ...any) ([]EvictedAttachment, error) {
+	rows, err := tx.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	leases, err := collectAttachments(rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(leases) == 0 {
+		return evicted, nil
+	}
+	v.FenceToken++
+	for i := range leases {
+		if err := deleteBinding(ctx, tx, &leases[i]); err != nil {
+			return nil, err
+		}
+		evicted = append(evicted, EvictedAttachment{Attachment: leases[i], NewFenceToken: v.FenceToken})
+	}
+	return evicted, s.updateAfterRemoval(ctx, tx, v, now)
 }

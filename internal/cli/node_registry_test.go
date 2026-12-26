@@ -31,6 +31,7 @@ func TestNodeRegistryCLI(t *testing.T) {
 		{"taints n.1 --revision 8 --clear", "PUT /internal/nodes/n.1/taints", `{"expectedRevision":8,"taints":[]}`, 200, `{` + fields + labels + `,"revision":9}`, "rack=r1,zone=west -"},
 		{"fence n.1 --incarnation boot.2", "POST /internal/nodes/n.1/fence", `{"incarnation":"boot.2"}`, 200, `{` + fields + `,"fencedIncarnation":"boot.2","revision":8}`, "boot.2 boot.2"},
 		{"remove n.1 --revision 9223372036854775807", "DELETE /internal/nodes/n.1", `{"expectedRevision":9223372036854775807}`, 204, "", "Removed node n.1"},
+		{"remove n.1 --revision 7 --force", "DELETE /internal/nodes/n.1?force=true", `{"expectedRevision":7}`, 204, "", "Removed node n.1"},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {

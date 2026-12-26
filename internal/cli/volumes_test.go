@@ -33,6 +33,13 @@ func TestVolumesCLI(t *testing.T) {
 			io.WriteString(w, `{"volumes":[`+volume+`],"next_cursor":"page2"}`)
 		case "GET /v2/volumes/vol_a":
 			io.WriteString(w, volume)
+		case "POST /v1/volumes/vol_a/force-detach":
+			var req map[string]string
+			if r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(r.Body).Decode(&req) != nil ||
+				len(req) != 2 || req["nodeID"] != "node-a" || req["sandboxID"] != "box" {
+				t.Errorf("bad force-detach request: %+v", req)
+			}
+			io.WriteString(w, `{"volumeID":"vol_a","nodeID":"node-a","evictedCount":1,"newFenceToken":4}`)
 		case "DELETE /v2/volumes/vol_a":
 			if r.URL.Query().Get("expectedRevision") != "7" {
 				t.Error("missing revision")
@@ -65,7 +72,14 @@ func TestVolumesCLI(t *testing.T) {
 	if exit, _, _ := h.runJSON("volumes", "get", "missing"); exit != 4 {
 		t.Fatalf("missing volume exit=%d", exit)
 	}
-	for _, args := range [][]string{{"create", "bad"}, {"get", "../bad"}, {"delete", "vol_a", "--expected-revision", "0"}, {"list", "--limit", "501"}} {
+	exit, got, message := h.runJSON("volumes", "force-detach", "vol_a", "--node", "node-a", "--sandbox", "box")
+	if exit != 0 || got["httpStatus"] != float64(http.StatusOK) || got["data"].(map[string]any)["newFenceToken"] != float64(4) {
+		t.Fatalf("force detach: exit=%d result=%v diag=%s", exit, got, message)
+	}
+	for _, args := range [][]string{
+		{"create", "bad"}, {"get", "../bad"}, {"delete", "vol_a", "--expected-revision", "0"}, {"list", "--limit", "501"},
+		{"force-detach", "vol_a", "--node", ""}, {"force-detach", "vol_a", "--sandbox", "../box"},
+	} {
 		if exit, _, _ := h.runJSON(append([]string{"volumes"}, args...)...); exit != 2 {
 			t.Errorf("%v: got exit %d", args, exit)
 		}
