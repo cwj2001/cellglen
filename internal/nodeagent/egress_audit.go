@@ -710,13 +710,17 @@ func (r *egressAuditRuntime) pollEgressCounterOnce(ctx context.Context, tracker 
 		stop := context.AfterFunc(s.life, cancel)
 		defer stop()
 	}
-	snapshot, err := read(call, helper, s.id, s.slot, *s.receipt.Load())
+	receipt := s.receipt.Load()
+	snapshot, err := read(call, helper, s.id, s.slot, *receipt)
 	cancel()
 	<-r.counterSlots
 	if err != nil {
 		r.store.Loss("counter_unavailable", 0, time.Now())
 		return false
 	}
+	// The helper verified the full receipt. Counter objects live for the
+	// filter epoch, including across published-port receipt advances.
+	snapshot.Generation = receipt.FilterGeneration()
 	denied, suppressed, unknown := tracker.Delta(snapshot)
 	if unknown {
 		r.store.Loss("counter_discontinuity", 0, snapshot.ObservedAt)

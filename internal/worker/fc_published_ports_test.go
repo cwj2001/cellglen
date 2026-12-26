@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -94,6 +95,7 @@ printf '%s' "$PUB_RESULT"
 	if plan := readPlan("net-up"); !slices.Equal(plan.PublishedTCPRanges, []egress.PortRange{{1, 65535}}) {
 		t.Fatalf("lost any_app on boot: %v", plan.PublishedTCPRanges)
 	}
+	receipt.EgressGeneration = receipt.Generation
 	receipt.Generation++
 	respond()
 	var observed firecracker.NetworkReceipt
@@ -113,5 +115,11 @@ printf '%s' "$PUB_RESULT"
 	n, err := f.readNetwork(i.ID)
 	if err != nil || n.Receipt != receipt || observed != receipt || n.Guest.Slot != 1 {
 		t.Fatalf("receipt not refreshed: %v %+v", err, n.Receipt)
+	}
+	receipt.Generation++
+	receipt.EgressGeneration = 0
+	respond()
+	if err := f.UpdatePublishedPorts(ctx, i, ports, nil); !errors.Is(err, firecracker.ErrNetworkIntegrity) {
+		t.Fatalf("accepted unexpected filter rotation during publication: %v", err)
 	}
 }

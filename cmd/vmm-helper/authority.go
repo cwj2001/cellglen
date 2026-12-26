@@ -449,6 +449,7 @@ type state struct {
 	Pager                   firecracker.RunIdentity        `json:"pager,omitzero"`
 	ExecutionStarted        bool                           `json:"executionStarted,omitempty"`
 	DomainLeases            *domainLeaseJournal            `json:"domainLeases,omitempty"`
+	PendingNetwork          *networkUpdateIntent           `json:"pendingNetwork,omitempty"`
 }
 
 // The NFLOG group and rate are part of the installed plan digest. Tuning
@@ -473,8 +474,15 @@ func slotStamp(st unix.Stat_t) slotFileStamp {
 	return slotFileStamp{dev: uint64(st.Dev), ino: st.Ino, size: st.Size, mtim: st.Mtim, ctim: st.Ctim}
 }
 
+// load settles interrupted namespace transactions under the slot lock.
+// Index scans and teardown use loadSlot: they must neither issue receipts
+// without the lock nor depend on a working nft backend for process custody.
 func (h *authority) load(n int) (state, error) {
-	return h.loadSlot(n, nil)
+	s, err := h.loadSlot(n, nil)
+	if err == nil && s.PendingNetwork != nil {
+		err = h.recoverNetworkUpdate(&s)
+	}
+	return s, err
 }
 
 func (h *authority) loadSlot(n int, stamp *slotFileStamp) (state, error) {
@@ -845,7 +853,7 @@ func (h *authority) publishReservation(s state, tmp string, stamp slotFileStamp)
 		return err
 	}
 	if found {
-		existing, e := h.load(existingSlot)
+		existing, e := h.loadSlot(existingSlot, nil)
 		if e == nil && existing.ID == s.ID {
 			return errors.New("id already owns a slot")
 		}
@@ -901,7 +909,15 @@ func (h *authority) acquireSlotLock(n int, nonblock bool) (func(), bool, error) 
 }
 
 func (h *authority) recordFor(id string, n int) (state, error) {
-	s, err := h.load(n)
+	s, err := h.custodyFor(id, n)
+	if err == nil && s.PendingNetwork != nil {
+		err = h.recoverNetworkUpdate(&s)
+	}
+	return s, err
+}
+
+func (h *authority) custodyFor(id string, n int) (state, error) {
+	s, err := h.loadSlot(n, nil)
 	if err != nil {
 		return s, err
 	}
@@ -931,6 +947,17 @@ func requireDead(s state) error {
 // withID finds custody, takes the same lock as spawn/net-up, then reloads: a
 // concurrent net-down/reassignment must never turn an observation into authority.
 func (h *authority) withID(id string, slot int, fn func(state) error) error {
+	return h.withCustody(id, slot, func(s state) error {
+		if s.PendingNetwork != nil {
+			if err := h.recoverNetworkUpdate(&s); err != nil {
+				return err
+			}
+		}
+		return fn(s)
+	})
+}
+
+func (h *authority) withCustody(id string, slot int, fn func(state) error) error {
 	if !identifier.MatchString(id) {
 		return errors.New("invalid id")
 	}
@@ -940,7 +967,7 @@ func (h *authority) withID(id string, slot int, fn func(state) error) error {
 			return err
 		}
 		defer unlock()
-		s, err := h.recordFor(id, slot)
+		s, err := h.custodyFor(id, slot)
 		if err != nil {
 			return err
 		}
@@ -958,7 +985,7 @@ func (h *authority) withID(id string, slot int, fn func(state) error) error {
 		if err != nil {
 			return err
 		}
-		s, err := h.recordFor(id, n)
+		s, err := h.custodyFor(id, n)
 		if err != nil {
 			unlock()
 			if errors.Is(err, os.ErrNotExist) || err.Error() == "slot belongs to another id" {

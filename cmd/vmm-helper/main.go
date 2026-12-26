@@ -4,6 +4,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -79,7 +80,8 @@ type netOps struct {
 	configureHostIPv6   func(int) error
 	setupBlankNS        func(n int, host, peer string, vmUID int) error
 	configureSlotNS     func(n int, warm bool, host, peer string, vmUID int, ipv6 bool, plan egress.RulesetPlan, nat namespaceNATIR) error
-	updateSlotNS        func(n int, plan egress.RulesetPlan, nat namespaceNATIR) error
+	updateSlotNS        func(n int, update namespaceUpdate) error
+	slotNFTRevision     func(n int, marker string) (uint32, error)
 	enableRouteLocalnet func(int) error
 	runHostNFT          func(string) error
 	computeDigest       func(s state, native bool) (string, error)
@@ -378,12 +380,12 @@ func (h *authority) configureSlotNS(s state, warm bool, host, peer string, vmUID
 	return p, err
 }
 
-func (h *authority) updateSlotNS(n int, plan egress.RulesetPlan, nat namespaceNATIR, native bool) error {
+func (h *authority) updateSlotNS(n int, update namespaceUpdate, native bool) error {
 	if h.netOps != nil && h.netOps.updateSlotNS != nil {
-		return h.netOps.updateSlotNS(n, plan, nat)
+		return h.netOps.updateSlotNS(n, update)
 	}
 	return inNetworkNamespace(namespace(n), func() error {
-		return replaceNamespacePlan(plan, nat, native)
+		return update.apply(native)
 	})
 }
 
@@ -395,7 +397,7 @@ func (h *authority) enableRouteLocalnet(n int) error {
 }
 
 func (h *authority) down(id string, n int) error {
-	s, err := h.recordFor(id, n)
+	s, err := h.custodyFor(id, n)
 	if err != nil {
 		if t := h.telemetry; t != nil {
 			t.teardown.Add(1)
@@ -563,7 +565,7 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	if !identifier.MatchString(id) {
 		return errors.New("invalid id")
 	}
-	if s, e := h.load(n); e == nil {
+	if s, e := h.loadSlot(n, nil); e == nil {
 		return fmt.Errorf("index already owned by %s", s.ID)
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
@@ -672,10 +674,8 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	return h.issueNetworkReceipt(&s, out, projection)
 }
 
-// updateNet atomically replaces an existing live slot's egress ruleset and NAT
-// inside its network namespace, incrementing Receipt.Generation so revoked
-// outbound connections are severed immediately. Established inbound connections
-// survive even when the set of ports open to new connections changes.
+// updateNet always advances the receipt. Only an egress or broker change
+// revokes outbound flows and their DNS grants.
 func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, out io.Writer) error {
 	if t := h.telemetry; t != nil {
 		t.netUpdate.Add(1)
@@ -691,11 +691,11 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	if !identifier.MatchString(id) {
 		return errors.New("invalid id")
 	}
-	s, err := h.load(n)
+	s, err := h.recordFor(id, n)
 	if err != nil {
 		return err
 	}
-	if s.ID != id || s.Policy == nil {
+	if s.Policy == nil {
 		return errors.New("slot ownership mismatch")
 	}
 	if err := receiptBootMatches(s, h.bootID); err != nil {
@@ -707,27 +707,42 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	if input.Policy.IPv6 != s.Policy.IPv6 {
 		return errors.New("cannot toggle IPv6 routing on a live sandbox")
 	}
-	inventory, _, err := h.inspectNetworkWithInventory(s)
+	inventory, installed, err := h.inspectNetworkWithInventory(s)
 	if err != nil {
 		return err
 	}
 	input.HostStoragePorts = s.HostStoragePorts
 	input.Restore = false
-	if input.PublishedTCP == nil && input.PublishedTCPRanges == nil {
+	publishing := input.PublishedTCP != nil || input.PublishedTCPRanges != nil
+	if !publishing {
 		// Egress-only updates must not drop a dynamically published port.
 		input.PublishedTCP, input.PublishedTCPRanges = s.PublishedTCP, s.PublishedTCPRanges
 	} else if input.Policy.Digest == s.Policy.Digest {
 		// Republish the existing capture without changing its broker listeners
 		// or treating a restored workload as a new egress admission.
-		input.CredentialBrokerPorts = s.CredentialBrokerPorts
+		if len(input.CredentialBrokerPorts) == 0 {
+			input.CredentialBrokerPorts = s.CredentialBrokerPorts
+		}
 		input.Restore = s.Restore
 	}
 	brokerPorts, err := effectiveBrokerPorts(input.Policy, input.CredentialBrokerPorts)
 	if err != nil {
 		return err
 	}
-	nextGen := s.Receipt.Generation + 1
-	plan, err := compileNetworkForGen(s.withInstalledAudit(h.config), n, input, inventory, input.PublishedTCP, nextGen)
+	input.CredentialBrokerPorts = brokerPorts
+	intent := &networkUpdateIntent{Input: input, Marker: "update_" + rand.Text(), Native: native}
+	cfg := s.withInstalledAudit(h.config)
+	if !publishing && len(installed.DomainSets) != 0 {
+		// Reapplying the same egress policy can explicitly resize its sets.
+		intent.ResizeDomainSets = installed.DomainSets[0].MaxSize != cmp.Or(cfg.MaxDomainSetElements, egress.MaxDomainSetElements)
+	}
+	next := intent.nextState(s)
+	publicationOnly := next.Receipt.EgressGeneration != 0
+	if publicationOnly && len(installed.DomainSets) != 0 {
+		// Only the verified plan distinguishes legacy 32- and 256-entry sets.
+		cfg.MaxDomainSetElements = installed.DomainSets[0].MaxSize
+	}
+	plan, err := compileNetworkForGen(cfg, n, input, inventory, input.PublishedTCP, next.Receipt.FilterGeneration())
 	if err != nil {
 		return err
 	}
@@ -735,22 +750,24 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	if err != nil {
 		return err
 	}
-	// Inspection can cache the old generation, even when the new receipt
-	// will use the uncached CLI projection.
-	h.invalidateDigestCache(n)
-	if err := h.updateSlotNS(n, plan, nat, native); err != nil {
+	next.recordNetworkPlan(plan)
+	intent.PlanDigest, intent.MaxDomainSetElements = plan.Digest, next.MaxDomainSetElements
+	intent.Revision, err = h.slotNFTRevision(n, "")
+	if err != nil {
 		return err
 	}
-	s.Policy = &input.Policy
-	s.PublishedTCP, s.PublishedTCPRanges = input.PublishedTCP, input.PublishedTCPRanges
-	s.CredentialBrokerPorts = brokerPorts
-	// Flushed cellglen_egress cleared every kernel domain set; discard prior
-	// leases so net-dns starts from a clean generation without stale entries.
-	s.DomainLeases = nil
-	s.Receipt.Generation = nextGen
-	s.Receipt.PolicyDigest = input.Policy.Digest
-	s.recordNetworkPlan(plan)
-	return h.issueNetworkReceipt(&s, out, namespaceProjection{})
+	s.PendingNetwork = intent
+	if err := h.save(s); err != nil {
+		return err
+	}
+	// The same transaction installs the marker and the rules. Even an
+	// error can mean the ACK was lost, so leave the intent for readback.
+	h.invalidateDigestCache(n)
+	update := namespaceUpdate{plan: plan, nat: nat, marker: intent.Marker, publicationOnly: publicationOnly}
+	if err := h.updateSlotNS(n, update, native); err != nil {
+		return err
+	}
+	return h.issueNetworkReceipt(&next, out, namespaceProjection{})
 }
 
 // Only issuance selects the configured backend. Persist the projection format

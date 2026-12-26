@@ -214,6 +214,18 @@ func (ir *NamespaceIR) RenderNFT() string {
 	return script
 }
 
+// RenderForwardUpdate replaces only the forward hook's rules. The rest of
+// the installed table, in particular its live timeout sets, stays in place.
+func (ir *NamespaceIR) RenderForwardUpdate() string {
+	if ir.ValidateHeader() != nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("flush chain inet cellglen_egress forward\ntable inet cellglen_egress {\n")
+	ir.Forward.renderNFT(&b, ir.IPv6, ir.publishedMatch())
+	return b.String()
+}
+
 func (ir *NamespaceIR) renderNFT() (script, publishedMatch string) {
 	if err := ir.ValidateHeader(); err != nil {
 		return "", ""

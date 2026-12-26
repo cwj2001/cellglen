@@ -78,7 +78,7 @@ func TestNetworkReceiptBackendSwitch(t *testing.T) {
 				}
 				return cli, nil
 			}
-			h.netOps.updateSlotNS = func(int, egress.RulesetPlan, namespaceNATIR) error {
+			h.netOps.updateSlotNS = func(int, namespaceUpdate) error {
 				installed++
 				return nil
 			}
@@ -544,6 +544,7 @@ func TestNFTNetlinkKernel(t *testing.T) {
 	t.Run("FreshTableCollisions", testNFTFreshTableCollisions)
 	t.Run("HostNAT", testNFTHostNAT)
 	t.Run("DomainLeases", testNFTDomainLeases)
+	t.Run("UpdateRecovery", testNFTUpdateRecovery)
 	t.Run("Counters", testNFTCounters)
 	t.Run("Enforcement", testNFTEnforcement)
 	t.Run("NamespaceIsolation", testNFTNamespaceIsolation)
@@ -613,6 +614,15 @@ func testNFTFreshTableCollisions(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The parity fixture also installs into an empty namespace, unlike a
+// live net-update which requires the three previously attested tables.
+func replaceNamespacePlan(plan egress.RulesetPlan, nat namespaceNATIR, native bool) error {
+	if native {
+		return ApplyNamespacePlanNetlink(plan, nat, false)
+	}
+	return nft(namespacePlanScript(plan, nat))
 }
 
 func testNFTRulesetParity(t *testing.T) {
@@ -910,6 +920,69 @@ func installTestLeases(t *testing.T, s *state, dp *egress.DomainDestinationPolic
 	}
 }
 
+func testNFTUpdateRecovery(t *testing.T) {
+	for _, backend := range []string{"netlink", "cli"} {
+		t.Run(backend, func(t *testing.T) {
+			t.Setenv(nftBackendEnv, backend)
+			h := nftKernelAuthority(t)
+			warmNFTSlot(t, h, 1)
+			h.config.MaxDomainSetElements = 1024
+			plan := nftDomainPlan(t, h)
+			nftRequire(t, upSlot(h, "tenant", plan, io.Discard))
+			h.config.MaxDomainSetElements = 513
+			s, err := h.load(1)
+			nftRequire(t, err)
+			inv, err := h.listHostAddresses()
+			nftRequire(t, err)
+			dp, err := buildSlotDomainPolicy(h.config, s, inv)
+			nftRequire(t, err)
+			nftRequire(t, inNetworkNamespace(namespace(1), func() error {
+				installTestLeases(t, &s, dp, time.Minute, "198.51.100.10")
+				return nil
+			}))
+			nftRequire(t, h.save(s))
+			// Compare the two persisted journals; time.Time's monotonic
+			// component does not cross the slot JSON boundary.
+			s, err = h.load(1)
+			nftRequire(t, err)
+			lost := errors.New("lost nft acknowledgement")
+			h.netOps = &netOps{updateSlotNS: func(n int, u namespaceUpdate) error {
+				if err := inNetworkNamespace(namespace(n), func() error { return u.apply(backend == "netlink") }); err != nil {
+					return err
+				}
+				return lost
+			}}
+			plan.PublishedTCPRanges = []egress.PortRange{{8000, 8010}}
+			if err := h.updateNet(s.ID, 1, plan, io.Discard); !errors.Is(err, lost) {
+				t.Fatalf("publishing: %v", err)
+			}
+			updated, err := h.load(1)
+			nftRequire(t, err)
+			requireNFTInspection(t, h, updated)
+			if updated.Receipt.Generation != 2 || updated.MaxDomainSetElements != 1024 || !reflect.DeepEqual(updated.DomainLeases, s.DomainLeases) {
+				t.Fatalf("recovered generation %d, leases %+v; want generation 2 and %+v", updated.Receipt.Generation, updated.DomainLeases, s.DomainLeases)
+			}
+			nftRequire(t, inNetworkNamespace(namespace(1), func() error {
+				if len(readNFTLeaseSet(t, "cg_d4_0000", "ipv4")) != 1 {
+					return errors.New("publication lost a live kernel element")
+				}
+				return nil
+			}))
+			deny, err := prepareNetwork(h.config, 1, firecracker.NetworkRequest{Request: egress.Request{Internet: new(false)}}, inv)
+			nftRequire(t, err)
+			if err := h.updateNet(s.ID, 1, deny, io.Discard); !errors.Is(err, lost) {
+				t.Fatalf("changing egress: %v", err)
+			}
+			revoked, err := h.load(1)
+			nftRequire(t, err)
+			requireNFTInspection(t, h, revoked)
+			if revoked.Receipt.FilterGeneration() != 3 || revoked.DomainLeases != nil {
+				t.Fatal("egress recovery failed to revoke domain grants")
+			}
+		})
+	}
+}
+
 func testNFTDomainLeases(t *testing.T) {
 	t.Run("Dispatch", testNFTDomainLeaseDispatch)
 	t.Run("Transactions", testNFTDomainLeaseTransactions)
@@ -970,6 +1043,22 @@ func testNFTDomainLeaseDispatch(t *testing.T) {
 			t.Fatalf("backend %q: unexpected installed lease: %+v", backend, elems)
 		}
 		requireNFTInspection(t, h, s)
+		plan.PublishedTCPRanges = []egress.PortRange{{8080, 8090}}
+		nftRequire(t, h.updateNet(s.ID, s.Index, plan, io.Discard))
+		s, err = h.load(s.Index)
+		nftRequire(t, err)
+		requireNFTInspection(t, h, s)
+		if !reflect.DeepEqual(s.DomainLeases, j) || s.Receipt.Generation != saved.Receipt.Generation+1 || s.Receipt.FilterGeneration() != 1 {
+			t.Fatal("publication lost domain lease custody")
+		}
+		nftRequire(t, inNetworkNamespace(namespace(s.Index), func() error {
+			after, err := egressdns.ReadSetElementsNetlink(t.Context(), egressdns.NFTTableName, "cg_d4_0000", "ipv4")
+			if err == nil && (len(after) != 1 || after[0].Address != addr || after[0].Timeout != elems[0].Timeout ||
+				after[0].Expiration <= 0 || after[0].Expiration > elems[0].Expiration) {
+				return errors.New("publication removed or extended a live kernel lease")
+			}
+			return err
+		}))
 	}
 }
 
@@ -1078,7 +1167,10 @@ func testNFTEnforcement(t *testing.T) {
 	if bytes.Equal(baseline, nftNamespaceObservation(t, conn, scenario.slot)) {
 		t.Fatal("legacy capacity must be accepted but remain bound to the observed digest")
 	}
-	nftRequire(t, replaceNamespacePlan(scenario.plan, scenario.nat, false))
+	resize := namespaceUpdate{plan: scenario.plan, nat: scenario.nat, marker: "update_resize"}
+	nftRequire(t, resize.apply(false))
+	// Compare with the pre-update projection, which had no intent marker.
+	nftRequire(t, nft("delete chain inet cellglen_vmm "+resize.marker+"\n"))
 	if !bytes.Equal(baseline, nftNamespaceObservation(t, conn, scenario.slot)) {
 		t.Fatal("CLI replacement retained the legacy domain set capacity")
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress/nflog"
 	"github.com/cwj2001/cellglen/internal/egressaudit"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sys/unix"
 )
 
@@ -190,7 +191,7 @@ func (d *nodeAuditDaemon) serveAuditRPC(t *testing.T, conn *net.UnixConn) {
 	}
 }
 
-func attachNodeAudit(t *testing.T, refresh func() string) (*Agent, *egressAuditStream, *nodeAuditDaemon) {
+func serveNodeAuditDaemon(t *testing.T, d *nodeAuditDaemon) {
 	t.Helper()
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_NETFILTER)
 	if err == unix.EPERM || err == unix.EAFNOSUPPORT {
@@ -209,12 +210,6 @@ func attachNodeAudit(t *testing.T, refresh func() string) (*Agent, *egressAuditS
 	t.Cleanup(func() { auditTestServerUID = prev })
 	t.Setenv(firecracker.HelperDaemonSocketEnv, path)
 
-	h := recoveryHarness(t)
-	instance, err := h.client.Create(t.Context(), h.request())
-	mustOK(t, err)
-	receipt := domainTestReceipt("audit-birth", instance.Egress.Digest)
-	d := &nodeAuditDaemon{id: instance.ID, refresh: refresh, counters: make(chan firecracker.NetworkReceipt, 1)}
-	d.receipt.Store(&receipt)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -230,10 +225,21 @@ func attachNodeAudit(t *testing.T, refresh func() string) (*Agent, *egressAuditS
 		}
 	}()
 	t.Cleanup(func() {
-		h.stop()
 		_ = ln.Close()
 		<-done
 	})
+}
+
+func attachNodeAudit(t *testing.T, refresh func() string) (*Agent, *egressAuditStream, *nodeAuditDaemon) {
+	t.Helper()
+	h := recoveryHarness(t)
+	instance, err := h.client.Create(t.Context(), h.request())
+	mustOK(t, err)
+	receipt := domainTestReceipt("audit-birth", instance.Egress.Digest)
+	d := &nodeAuditDaemon{id: instance.ID, refresh: refresh, counters: make(chan firecracker.NetworkReceipt, 1)}
+	d.receipt.Store(&receipt)
+	serveNodeAuditDaemon(t, d)
+	t.Cleanup(h.stop)
 	a := h.agent
 	a.mu.Lock()
 	a.cfg.Worker.Helper = "/helper"
@@ -256,6 +262,87 @@ func attachNodeAudit(t *testing.T, refresh func() string) (*Agent, *egressAuditS
 		t.Fatal("missing in-process stream")
 	}
 	return a, entry, d
+}
+
+func TestPublishedReceiptRefreshRoutesAuditAndDNS(t *testing.T) {
+	ctx := t.Context()
+	queries := make(chan firecracker.DomainDNSRequest, 2)
+	installLoopbackDNSHooks(t, func(_ context.Context, _ string, _ string, _ int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
+		queries <- req
+		return firecracker.DomainDNSResponse{
+			Version:        1,
+			Reply:          makeDNSAReplyBytes(req.Query, [4]byte{198, 51, 100, 10}),
+			LeaseExpiresAt: time.Now().Add(time.Minute),
+		}, nil
+	})
+	h := peerAdmissionHarness(t)
+	model := &domainLifecycleEngine{
+		suspensionStateEngine: &suspensionStateEngine{stateEngine: h.engine},
+		ceiling:               domainTestCeiling(),
+		slots:                 make(map[string]int),
+		births:                make(map[string]string),
+	}
+	a, err := New(h.cfg, model, h.resources)
+	mustOK(t, err)
+	h.agent = a
+	// The lifecycle fixture never calls a native network helper; this test
+	// attaches the same network receipt callbacks the worker uses.
+	mustOK(t, model.SetEgressAuditObserver(nil, nil))
+	create := h.request()
+	create.Egress.Internet = new(true)
+	i, err := a.Create(ctx, create)
+	mustOK(t, err)
+	first := domainTestReceipt("published-birth", i.Egress.Digest)
+	daemon := &nodeAuditDaemon{id: i.ID, refresh: func() string { return "" }, counters: make(chan firecracker.NetworkReceipt, 1)}
+	daemon.receipt.Store(&first)
+	serveNodeAuditDaemon(t, daemon)
+	t.Cleanup(h.stop)
+	const helper, slot = "/helper", 30
+	mustOK(t, a.AttachEgressAudit(ctx, helper, i.ID, slot, first))
+	a.egressAudit.mu.Lock()
+	reader := a.egressAudit.streams[first.Birth]
+	a.egressAudit.mu.Unlock()
+	a.egressDNS.mu.Lock()
+	dns := a.egressDNS.listeners[first.Birth]
+	a.egressDNS.mu.Unlock()
+	if reader == nil || dns == nil {
+		t.Fatal("initial receipt did not attach audit and DNS")
+	}
+	query := func(qid uint16, expected firecracker.NetworkReceipt) {
+		t.Helper()
+		hdr := sendLoopbackUDP(t, dns.listener.UDPAddr(), makeDNSQueryBytes(t, qid, "api.example.com"))
+		if hdr.ID != qid || hdr.RCode != dnsmessage.RCodeSuccess {
+			t.Fatalf("DNS failed with generation %d: %+v", expected.Generation, hdr)
+		}
+		select {
+		case req := <-queries:
+			if req.Receipt != expected || !req.ExecutionCutoff.Equal(i.ExpiresAt) {
+				t.Fatalf("DNS helper got wrong generation or execution cutoff: generation=%d", req.Receipt.Generation)
+			}
+		default:
+			t.Fatal("DNS reused a cached response from the prior receipt generation")
+		}
+	}
+	query(1, first)
+	next := first
+	next.Generation++
+	next.PlanDigest = strings.Repeat("c", 64)
+	next.EnforcementDigest = strings.Repeat("d", 64)
+	daemon.receipt.Store(&next)
+	// The worker first binds the new receipt and then invokes the
+	// publication observer to refresh the audit rules in place.
+	mustOK(t, a.AttachEgressAudit(ctx, helper, i.ID, slot, next))
+	mustOK(t, a.reattachEgressAudit(ctx, helper, i.ID, slot, next))
+	query(2, next)
+	a.egressAudit.mu.Lock()
+	current := a.egressAudit.streams[first.Birth]
+	a.egressAudit.mu.Unlock()
+	a.egressDNS.mu.Lock()
+	currentDNS := a.egressDNS.listeners[first.Birth]
+	a.egressDNS.mu.Unlock()
+	if current != reader || *reader.receipt.Load() != next || daemon.opens.Load() != 1 || currentDNS != dns {
+		t.Fatal("receipt refresh lost the live audit reader or DNS listener")
+	}
 }
 
 func TestReattachEgressAuditInPlaceAndFence(t *testing.T) {
@@ -471,6 +558,8 @@ func TestEgressCounterActivityAcceleratesThenReturnsToIdle(t *testing.T) {
 			}
 		}
 		check(30, 1) // baseline
+		// A port-only update must not discard the intervening counter delta.
+		s.receipt.Store(&firecracker.NetworkReceipt{Birth: "test", Generation: 2, EgressGeneration: 1})
 		s.offer(collector, firecracker.AuditMessage{Kind: "packet", Verdict: "allow"})
 		check(30, 1)
 		denied.Store(5)
