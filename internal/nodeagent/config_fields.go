@@ -22,6 +22,10 @@ func (c Config) validateTelemetry() error {
 	if err := c.SandboxMetrics.Validate(); err != nil {
 		return err
 	}
+	if m, s := c.SandboxMetrics, c.EventSink; m != nil && s != nil && m.JSONLPath != "" && s.OutboxDir != "" &&
+		filepath.Dir(filepath.Clean(m.JSONLPath)) == filepath.Clean(s.OutboxDir) {
+		return errors.New("sandboxMetrics and eventSink outboxDir require separate directories")
+	}
 	if m := c.SandboxMetrics; m != nil && m.Enabled {
 		if c.NodeResources.RuntimeCPU == nil {
 			return errors.New("sandboxMetrics requires delegated nodeResources.runtimeCPU")

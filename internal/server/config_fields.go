@@ -62,6 +62,10 @@ func (cfg Config) validateTelemetry() error {
 	if err := cfg.SandboxMetrics.Validate(); err != nil {
 		return err
 	}
+	if m, s := cfg.SandboxMetrics, cfg.EventSink; m != nil && s != nil && m.JSONLPath != "" && s.OutboxDir != "" &&
+		filepath.Dir(filepath.Clean(m.JSONLPath)) == filepath.Clean(s.OutboxDir) {
+		return errors.New("sandboxMetrics and eventSink outboxDir require separate directories")
+	}
 	if m := cfg.SandboxMetrics; m != nil && m.Enabled {
 		if len(cfg.Nodes) != 0 || cfg.NodeRegistry.enabled() {
 			return errors.New("configure sandboxMetrics on each remote execution node")

@@ -130,21 +130,29 @@ func TestTelemetryConfigRoundTripAndRedaction(t *testing.T) {
 
 func TestTelemetryConfigJSONLSinkDirectories(t *testing.T) {
 	for _, tc := range []struct {
-		name, metricsPath, eventPath string
-		enabled, conflict            bool
+		name, metricsPath, eventPath, outboxDir string
+		enabled, conflict                       bool
 	}{
-		{"same-directory", "/var/log/cellglen/sandbox.jsonl", "/var/log/cellglen/events.jsonl", true, true},
-		{"cleaned-directory", "/var/log/cellglen/sandbox.jsonl", "/var/log/cellglen/nested/../events.jsonl", true, true},
-		{"separate-directories", "/var/log/cellglen/metrics/sandbox.jsonl", "/var/log/cellglen/events/events.jsonl", true, false},
-		{"disabled-metrics", "/var/log/cellglen/sandbox.jsonl", "/var/log/cellglen/events.jsonl", false, false},
-		{"aggregate-only-metrics", "", "/var/log/cellglen/events.jsonl", true, false},
+		{"same-directory", "/var/log/cellglen/sandbox.jsonl", "/var/log/cellglen/events.jsonl", "", true, true},
+		{"cleaned-directory", "/var/log/cellglen/sandbox.jsonl", "/var/log/cellglen/nested/../events.jsonl", "", true, true},
+		{"separate-directories", "/var/log/cellglen/metrics/sandbox.jsonl", "/var/log/cellglen/events/events.jsonl", "", true, false},
+		{"disabled-metrics", "/var/log/cellglen/sandbox.jsonl", "/var/log/cellglen/events.jsonl", "", false, false},
+		{"aggregate-only-metrics", "", "/var/log/cellglen/events.jsonl", "", true, false},
+		{"outbox-same-directory", "/var/log/cellglen/sandbox.jsonl", "", "/var/log/cellglen", true, true},
+		{"outbox-cleaned-directory", "/var/log/cellglen/sandbox.jsonl", "", "/var/log/cellglen/nested/..", true, true},
+		{"outbox-separate-directory", "/var/log/cellglen/metrics/sandbox.jsonl", "", "/var/log/cellglen/events", true, false},
+		{"outbox-aggregate-only", "", "", "/var/log/cellglen/events", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			controller, node := telemetryConfigFixtures()
 			metrics := &observability.SandboxMetricsConfig{Enabled: tc.enabled, JSONLPath: tc.metricsPath}
 			controller.SandboxMetrics, node.SandboxMetrics = metrics, metrics
-			controller.EventSink = &server.EventSinkConfig{JSONLPath: tc.eventPath}
-			node.EventSink = &nodeagent.EventSinkConfig{JSONLPath: tc.eventPath}
+			var endpoint string
+			if tc.outboxDir != "" {
+				endpoint = "https://events.example.test"
+			}
+			controller.EventSink = &server.EventSinkConfig{JSONLPath: tc.eventPath, HTTPEndpoint: endpoint, OutboxDir: tc.outboxDir}
+			node.EventSink = &nodeagent.EventSinkConfig{JSONLPath: tc.eventPath, HTTPEndpoint: endpoint, OutboxDir: tc.outboxDir}
 			for _, cfg := range []struct {
 				name      string
 				value     any
