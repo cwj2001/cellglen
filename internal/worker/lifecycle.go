@@ -35,6 +35,10 @@ func envdVersionHeader(header http.Header) string {
 }
 
 func (w *Worker) response(ctx context.Context, i core.Instance, method, path, token string, body any) (envdResponse, error) {
+	return w.responseWithClient(ctx, w.client, i, method, path, token, body)
+}
+
+func (w *Worker) responseWithClient(ctx context.Context, client *http.Client, i core.Instance, method, path, token string, body any) (envdResponse, error) {
 	baseURL, err := w.envdURL(i)
 	if err != nil {
 		return envdResponse{}, err
@@ -62,7 +66,7 @@ func (w *Worker) response(ctx context.Context, i core.Instance, method, path, to
 	if body != nil {
 		r.Header.Set("Content-Type", "application/json")
 	}
-	res, err := w.client.Do(r)
+	res, err := client.Do(r)
 	if err != nil {
 		if ctx.Err() != nil {
 			if path == "/health" {

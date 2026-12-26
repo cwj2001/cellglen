@@ -15,6 +15,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/guestvolume"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -311,7 +312,7 @@ func TestFCStepRewindRollsBackLaunchedReplacementBeforeThaw(t *testing.T) {
 	for _, tc := range []struct{ failure, lastRequest string }{
 		{"registration", ""},
 		{"health", "/health"},
-		{"mount", "/process.Process/Start"},
+		{"mount", guestvolume.MountPath},
 		{"storage", "/files"},
 		{"inline-preparation", "/health"},
 		{"legacy-fallback", "/bootstrap/runtime-sync-v1"},

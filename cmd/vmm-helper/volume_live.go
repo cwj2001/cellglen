@@ -329,7 +329,12 @@ func switchVolume(s state, slot int, path string, api firstExecutionAPI, mount f
 			// open. Switch back before removing the attachment mount.
 			reset = patch(firecracker.JailVolumePlaceholder(slot))
 		}
-		if undo := errors.Join(reset, mount(false)); undo != nil {
+		if reset != nil {
+			// The monitor may still hold the attachment. Keep both its
+			// mount and the durable slot record until a proven detach.
+			return errors.Join(firecracker.ErrVolumeChangeUnknown, err, reset)
+		}
+		if undo := mount(false); undo != nil {
 			return errors.Join(firecracker.ErrVolumeChangeUnknown, err, undo)
 		}
 		if restore := save(s); restore != nil {
