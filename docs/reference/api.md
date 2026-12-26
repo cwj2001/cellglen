@@ -21,13 +21,13 @@ Do not apply retry rules across route families: `200` and `202` carry route-spec
 
 ### Public management (`X-API-KEY`)
 
-Public management routes require **exactly one** nonempty header:
+Public management routes require **exactly one** nonempty admin header, except for the [scoped orchestrator](#scoped-orchestrators) operations below:
 
 ```http
 X-API-KEY: <raw management API key>
 ```
 
-- **Key verification**: matches `apiKeySha256` or optional `previousApiKeySha256` during rotation. Missing, duplicate, or invalid keys return `401`; cookies and Bearer tokens are not used.
+- **Key verification**: matches `apiKeySha256` or optional `previousApiKeySha256` during rotation. Duplicate, empty or invalid keys return `401`, even if a valid spawn token is also present. Cookies and Bearer tokens never grant admin access.
 - **Bodies & responses**: send `Content-Type: application/json` with a single strict JSON object (`<= 64 KiB` unless noted, bounded by `managementBodyTimeoutSeconds`; empty body allowed on routes like pause/connect). JSON replies include `Cache-Control: no-store`; `204` has no body.
 - **Handle tokens as secrets**: create, connect, restore, and resume replies include `envdAccessToken`. Batch creates and step forks use `accessToken` in individual results.
 
@@ -91,8 +91,28 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 | `POST /v1/sandboxes/{id}/storage/refresh` | Empty or `{}` | `204` (`409` if mount busy or `storageMode: "none"`) |
 | `PUT /sandboxes/{id}/network` | [Replacement network policy](#update-a-running-sandbox) | `204` for a running sandbox |
 
-- Details, timeout, and delete use unversioned `/sandboxes/{id}` paths. The unversioned `/fork` captures a temporary full snapshot and creates new IDs on the source node; the step fork uses an existing named checkpoint.
+- Create, list, details, timeout and delete also accept the corresponding `/sandboxes` or `/v2/sandboxes` path. The unversioned `/fork` captures a temporary full snapshot and creates new IDs on the source node; the step fork uses an existing named checkpoint.
 - Metrics samples return `timestamp` (RFC3339), `timestampUnix`, `cpuCount`, `cpuUsedPct`, `memTotal`, `memUsed`, `memCache`, `diskTotal`, and `diskUsed`.
+
+### Scoped orchestrators
+
+With `spawnCapabilityKeyFile` configured, an admin can request a token for a running parent with `POST /v2/sandboxes/{id}/spawn-capability`:
+
+```json
+{
+  "depth": 2,
+  "maxChildren": 4,
+  "allowedTemplates": ["base"],
+  "networkCeiling": {"version": 1, "mode": "deny"}
+}
+```
+
+The `201` response contains `spawnCapability`. Alternatively, pass the same options as `spawnCapability` on a synchronous fresh admin `POST /v2/sandboxes`. Deliver the returned token privately to the orchestrator. Never give it the admin key. Send **either** `X-CellGlen-Spawn-Token: <token>` **or** `Authorization: Bearer <token>` without `X-API-KEY`.
+
+- The parent must remain running and unexpired. Access is limited to creating and listing direct children, and reading, deleting or setting timeouts on those children. Other IDs return `404`; startup inventory is unavailable. The `cellglen.spawn.` metadata prefix is reserved.
+- Specify both an alias and its resolved template ID when using an alias. Omitted template grants allow no templates. Only synchronous fresh sandboxes without storage attachments, shared directories, deterministic execution, auto-pause or credential transforms are eligible. A request exceeding either the controller or delegated network ceiling returns `403` rather than silently dropping destinations.
+- Creation timeouts are capped at the parent's deadline. Timeout extensions beyond it are rejected. `maxChildren` is `1..64` per parent; a tree may spawn at most `128` descendants. Deleting children or minting a replacement token does not refund quota. Exhaustion returns `429`.
+- Children receive no token by default. To delegate, include `subSpawn` with the same option shape. Depth (`1..4`) decreases by at least one; child count, templates, network and lifetime cannot expand. A depth of `1` permits creation but not delegation.
 
 ### Create request
 
@@ -116,7 +136,7 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 - **`deterministic`**: optional `{"seed":1,"fixedClockUnix":0}`. The node supplies `CELLGLEN_ROLLOUT_SEED` and `CELLGLEN_FIXED_CLOCK_UNIX` to the workload and records both values in sandbox metadata. Unknown options return `400`.
 - **`tolerations`**: optional array of up to 32 rules, for example `[{"key":"pool","value":"gpu","effect":"NoSchedule"}]`. A node must match a toleration for every `NoSchedule` taint. `PreferNoSchedule` lowers preference instead. The default operator is `Equal`; `Exists` matches any value and requires the value to be omitted or empty. Tolerations do not override unhealthy node conditions.
 - **`metadata` / `envVars`**: up to `64` entries each; keys `1..128` bytes (`envVars` keys match `[A-Za-z_][A-Za-z0-9_]{0,127}`), values up to `4096` bytes without NUL.
-- **`autoPause`**: optional boolean (`false` by default). When `true`, lease expiry automatically hibernates the sandbox (falling back to resident `paused` if `maxSnapshots` is full) for `autoPauseRetentionSeconds` (default 30 days) instead of deleting it, and incoming authenticated data-plane traffic wakes it via a `singleflight`-coalesced same-identity resume.
+- **`autoPause`**: optional boolean (`false` by default). When `true`, lease expiry automatically hibernates the sandbox (falling back to resident `paused` if `maxSnapshots` is full) for `autoPauseRetentionSeconds` (default 30 days) instead of deleting it. With traffic wake enabled, authenticated traffic arriving before suspension starts renews the original timeout in place. If suspension has started, callers wait for it to settle and share one same-identity resume.
 - **`tcpPorts`**: optional array of distinct guest ports (`1..65535`, excluding `49983`) exposed through the authenticated [raw TCP tunnel](#raw-tcp-tunnels-tcpports). The grant is bound to the new sandbox ID: snapshots and forks do not inherit it, and snapshot restore cannot set it (`400`).
 - **E2B SDK fields**: `secure` and `autoPauseMemory` are accepted. Set `autoResume` to `true` or `{"enabled":true}` with `autoPause: true`. Explicit `false` or `{"enabled":false}` keeps timeout suspension but disables traffic wake; manual resume still works. Non-null `iam` or `mcp`, unsupported options, and enabling auto-resume without auto-pause return `400`. Sandbox details include `lifecycle.onTimeout` (`pause` or `kill`) and `lifecycle.autoResume`.
 - **Retries and `Idempotency-Key`**: without a key, each `POST /sandboxes` or `POST /v2/sandboxes` is independent, so set SDK `retries: 0` and do not retry after a lost reply. With a caller-generated key (`1..128` printable ASCII characters, else `400`), identical request bytes and create mode replay the original `201` or `202` response; a different body or mode returns `409`. Failures are not cached as successful admissions. Controllers sharing a PostgreSQL schema (`postgresDsnFile`) share the replay for `10m`, including across restarts. Without PostgreSQL, the cache is local to one controller process (`10m`, up to `8,192` keys). Do not rely on deduplication after expiry or eviction.
@@ -292,7 +312,9 @@ List query parameters (`GET /v2/sandboxes`):
 | `template` | Exact template ID |
 | `nextToken` | Opaque `X-Next-Token` from the previous page (keep same filters/order) |
 
-`X-Next-Token` is present when another page exists. `X-Total-Running` is returned only when the state selection includes `running` (including the default selection) and counts observed matching running sandboxes before pagination. Unreachable workers are omitted; absence is not confirmation of deletion. A row missing `envdVersion` carries a `warning` instead of failing the page. Pending, unknown, and terminal records are omitted.
+`X-Next-Token` is present when another page exists. `X-Total-Running` is returned only when the state selection includes `running` (including the default selection) and counts observed matching running sandboxes before pagination. A row missing `envdVersion` carries a `warning` instead of failing the page. Pending, unknown, and terminal records are omitted.
+
+A partial inventory still returns `200` with `X-CellGlen-Partial: true` and a sorted, comma-separated `X-CellGlen-Unreachable-Nodes` list. Workers missing any page, including those not reached before the deadline, contribute no rows. `X-Total-Running` is then partial; absence is not confirmation of deletion. Startup-only inventory fails closed instead.
 
 E2B views report both hibernation levels as `state: "paused"` and preserve `hibernated` or `remote-hibernated` in `cellglenState`. Native suspension responses retain the original state. Async `queued` and `starting` are not running.
 
@@ -448,7 +470,8 @@ Only these normalized paths are forwarded. Guest bootstrap, broker CA, identity 
 To share a preview without sharing `envdAccessToken`, call `POST /v2/sandboxes/{id}/ports/{port}/token` with `X-API-KEY`. Set `ttlSeconds` to `10..3600` (default `300`). Pass the returned `v2_` token as `X-Access-Token` on that sandbox and HTTP port only. It does not authorize `envd`, another port, another sandbox or a raw TCP tunnel. Issuance requires a running, unexpired sandbox and an exposed application port. The live lease and node policy still apply.
 
 - When both the node policy and the sandbox allow a guest port (e.g. `8080`), target it via `E2b-Sandbox-Port: 8080` or `Host: 8080-<sandboxID>.<sandboxDomain>`. The relay strips platform headers, preserves public `Host` and application `Authorization`, and replaces `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` with the observed ingress values.
-- **Public application ports**: ports additionally listed in `publicAppPorts` (excluding `49983`) allow unauthenticated access without `X-Access-Token`; all other declared ports require `X-Access-Token`.
+- **Browser previews**: when [scoped cookies](../guides/application-http.md#browser-previews) are enabled, use `POST /_cellglen/auth` on the application subdomain with a scoped token to establish a host-only session.
+- **Public application ports**: ports additionally listed in `publicAppPorts` (excluding `49983`) allow unauthenticated access. All other declared ports require a valid token.
 - **WebSockets**: validated RFC 6455 WebSocket upgrades (`GET`, `Upgrade: websocket`, `Connection: upgrade`, `Sec-WebSocket-Version: 13`, 16-byte base64 `Sec-WebSocket-Key`, no request body) are forwarded on declared `httpPorts`. HTTP `CONNECT` and invalid/non-WebSocket upgrades return `403`.
 - Active HTTP, Connect, and WebSocket streams on both `envd` and app targets follow committed `endAt` and close on expiry, delete, capture, suspension, storage refresh, ambiguous lease commits, or network integrity failures. Data requests wake suspended sandboxes only when created with `autoPause: true`.
 

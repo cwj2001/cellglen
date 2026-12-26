@@ -97,6 +97,9 @@ Controller, node-agent and data-gateway configs accept `managementBodyTimeoutSec
 | `portMin`, `portMax` | Required in local mode | Ordered legacy host-port range (`1024..65535`). Direct peers can change it on restart if all retained host allocations fit. It does not limit Firecracker capacity. Unused in remote mode. |
 | `httpPorts` | Empty: envd-only | Embedded execution only: operator-declared guest HTTP ports, excluding envd `49983`, duplicates and values outside `1..65535`. Remote mode rejects a nonempty top-level list; configure the actual node. See [application HTTP](../guides/application-http.md). |
 | `sandboxDomain` | Empty (disabled) | Optional DNS suffix (never a URL or IP, max 253 chars) returned as `domain` in sandbox descriptors to enable `getHost` routing (`<port>-<sandboxID>.<sandboxDomain>`). |
+| `allowScopedPortCookie`, `scopedPortCookieSameSite` | `false`, `lax` | Enable [browser preview bootstrap](../guides/application-http.md#browser-previews) on sandbox app hosts. `none` requires TLS and a Secure cookie. |
+| `spawnCapabilityKeyFile`, `previousSpawnCapabilityKeyFile` | Disabled without the current key | Canonical absolute paths to regular, nonsymlink `0600` files containing exactly 32 raw bytes each. Use the same keys on all controllers. Rotate by making the old key verification-only until its tokens expire. |
+| `egress` | Deny | Additional network ceiling for [scoped orchestrators](api.md#scoped-orchestrators), using the helper ceiling format. Grant named credentials explicitly. PostgreSQL-backed controllers share quota counts; single-process memory quotas reset on restart. |
 | `tcpTlsListen`, `tcpDomain`, `tcpTls` | Local listener disabled without `tcpTlsListen` | Separate `host:port` listener for [native TLS endpoints](api.md#native-tls-endpoints). `tcpDomain` defaults to `sandboxDomain`. Provide wildcard DNS and a matching certificate for that suffix. Use `tcpTls: {"certFile":"/path/to/cert.pem","keyFile":"/path/to/key.pem"}` for a dedicated reloadable identity. |
 | `tcpPublicPort` | Local `tcpTlsListen` port if configured | Controller-advertised TCP TLS port (`1..65535`); does not start a listener. Without `tcpTlsListen` on the controller, **you must set `tcpDomain` explicitly** to match the standalone data gateway. `sandboxDomain` is not a fallback in this mode. |
 | `publicAppPorts` | Empty (all require `X-Access-Token`) | Optional operator opt-in list of distinct application ports (`1..65535`, excluding `49983`) accessible without `X-Access-Token`. In local mode, every port must be declared in `httpPorts`. |
@@ -212,6 +215,10 @@ The host broker injects approved upstream HTTPS headers on the execution node ([
 | `egressBroker` field | Requirement or default |
 | --- | --- |
 | `routes` | Each requires `name` and exact HTTPS `origin`. Use `headerName` and a private `0600` `secretFile` or a provider. `secretless: true` forbids injection and placeholder fields. Optional: `headerPrefix`, `envVar`, `requirePlaceholder`, `allowedMethods`, `allowedPathPrefixes`, and either local `caFile` or inline `caPem` (up to 1 MiB). Private upstreams need both `allowPrivateUpstream: true` and explicit `allowedPrivateCIDRs`. Host, metadata, control and slot protections cannot be overridden. |
+| `enableDynamicHTTP2` | Off by default. Negotiate HTTP/2 on slot and dynamic upstream TLS connections; each stream consumes one slot request. |
+| `allowDynamicWebSockets`, `routes[].allowWebSockets` | Off by default. Enable WebSocket upgrades for sandbox dynamic rules or individual named routes. Only handshake headers are redacted; subsequent frames are opaque. |
+| `allowCompressedUpstream` | Off by default for credential redaction. Decode one layer of gzip, x-gzip, deflate or zstd before redacting. Stacked or unsupported encodings are rejected. |
+| `maxDecompressedBodyBytes`, `maxDecompressionRatio` | Default `33554432` bytes (maximum `134217728`) and `64` times compressed size, with a `64` KiB allowance for small bodies. Corrupt or oversized responses abort the stream. |
 | `maxInFlightPerSlot` | `16` by default; `1..64`. |
 | `maxRequestBodyBytes` | `10` MiB by default; `1` byte to `64` MiB. |
 | `upstreamTimeoutSeconds` | `30` by default; `1..300`. |
@@ -462,6 +469,7 @@ Firecracker checkpoints store either self-contained `manifest v1` (`FCSPRS2`) sp
 | --- | --- |
 | `listen` | Required public HTTPS listener in `host:port` form. |
 | `sandboxDomain` | Optional DNS suffix enabling `getHost` subdomain routing (`<port>-<sandboxID>.<sandboxDomain>`). |
+| `allowScopedPortCookie`, `scopedPortCookieSameSite` | Enable [browser previews](../guides/application-http.md#browser-previews) on this gateway. Disabled by default; `lax` is the default, `none` requires public TLS. |
 | `publicAppPorts` | Optional operator opt-in list of distinct application ports (`1..65535`, excluding `49983`) forwarded without `X-Access-Token` (must also be permitted on the target execution node). |
 | `publicTls.certFile`, `publicTls.keyFile` | Public server certificate and private `0600` key. Uses TLS 1.3 without requiring public client certificates. |
 | `clusterId` | Required bounded cluster identifier matching the nodes and controller. |
