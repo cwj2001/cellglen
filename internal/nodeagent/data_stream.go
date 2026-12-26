@@ -190,6 +190,7 @@ func (a *Agent) waitDataStreamDeadline(id string, group *dataStreamGroup) {
 	a.detachDataStreamGroupLocked(id, group, cause)
 	a.mu.Unlock()
 	a.guestTransport.Evict(id)
+	a.retireEgressBrokerPool(id)
 }
 
 func (group *dataStreamGroup) close(cause error) {
@@ -264,6 +265,7 @@ func (a *Agent) extendDataStreamsLocked(id string, i core.Instance) {
 func (a *Agent) invalidateDataStreamsLocked(id string) {
 	a.detachDataStreamGroupLocked(id, a.dataStreams[id], errDataStreamRevoked)
 	a.guestTransport.Evict(id)
+	a.retireEgressBrokerPool(id)
 }
 
 func (a *Agent) closeDataStreamsLocked() {

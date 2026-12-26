@@ -730,6 +730,14 @@ func (a *Agent) sandboxBrokerSessionWithCtx(sandboxID string) (*egressbroker.Eph
 	return sess.ca, phCopy, egressbroker.CloneDynamicRoutes(sess.dynamicRoutes), sess.streamCtx
 }
 
+// Resident pause keeps the broker session for resume, but its upstream
+// connections must not outlive the current data grant.
+func (a *Agent) retireEgressBrokerPool(id string) {
+	if b := a.egressBroker; b != nil && b.broker != nil {
+		b.broker.RetireSandbox(id)
+	}
+}
+
 func (a *Agent) retireSandboxBrokerSession(sandboxID string) {
 	b := a.egressBroker
 	if b == nil || sandboxID == "" {
