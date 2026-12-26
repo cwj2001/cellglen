@@ -54,4 +54,4 @@ gateway:
     allowedWebSocketOrigins: [https://ui.example.test]
     tcpListenAddr: "0.0.0.0:9444"
     tcpDomain: tcp.example.test
-networkPolicy: {enabled: true, postgresCIDRs: [192.0.2.8/32]}
+networkPolicy: {enabled: true, postgresCIDRs: [192.0.2.8/32], nodeCIDRs: [198.51.100.0/24]}
