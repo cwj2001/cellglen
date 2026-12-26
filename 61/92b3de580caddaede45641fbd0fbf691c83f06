@@ -1,0 +1,21 @@
+docs/reference/api.md
+  s_e9916e80d167b9::t_d7b6a1ba3f4a49 530-533
+internal/server/policy_stream.go
+  s_e9916e80d167b9::t_e66e9da0d7212d 407-416,418-421
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6192b3de580caddaede45641fbd0fbf691c83f06",
+  "prompts": {},
+  "sessions": {
+    "s_e9916e80d167b9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "eece9b8d-1ebe-4d2a-8923-6af6c86b1c93",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
