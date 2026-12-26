@@ -409,7 +409,7 @@ func prepareNetwork(c firecracker.JailConfig, index int, request firecracker.Net
 	}
 	// Compile adds the full topology independently; passing the bound ceiling
 	// again would double-count controls against the compiler's expansion cap.
-	if _, err = egress.Compile(c.Egress, policy, t); err != nil {
+	if _, err = egress.CompileIR(c.Egress, policy, t); err != nil {
 		return firecracker.NetworkPlan{}, err
 	}
 	slices.Sort(locals)

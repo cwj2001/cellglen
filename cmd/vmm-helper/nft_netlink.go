@@ -18,18 +18,6 @@ func useNFTNetlink(configured string) (bool, error) {
 	return useNetlinkBackend(nftBackendEnv, configured)
 }
 
-// replaceNamespacePolicy updates an installed namespace ruleset.
-func replaceNamespacePolicy(configured, script string) error {
-	native, err := useNFTNetlink(configured)
-	if err != nil {
-		return err
-	}
-	if native {
-		return applyNamespaceScriptNetlink(script, false)
-	}
-	return nft(script)
-}
-
 func configureNFTSocket(c *netlink.Conn) error {
 	// The kernel may clamp these to {r,w}mem_max in a user namespace.
 	// Tuning is best effort; actual I/O errors must still abort the operation.

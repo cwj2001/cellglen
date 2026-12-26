@@ -75,8 +75,8 @@ type netOps struct {
 	createHostVeth      func(n int, host string) error
 	configureHostIPv6   func(int) error
 	setupBlankNS        func(n int, host, peer string, vmUID int) error
-	configureSlotNS     func(n int, warm bool, host, peer string, vmUID int, ipv6 bool, script string) error
-	updateSlotNS        func(n int, script string) error
+	configureSlotNS     func(n int, warm bool, host, peer string, vmUID int, ipv6 bool, plan egress.RulesetPlan, nat namespaceNATIR) error
+	updateSlotNS        func(n int, plan egress.RulesetPlan, nat namespaceNATIR) error
 	enableRouteLocalnet func(int) error
 	runHostNFT          func(string) error
 	computeDigest       func(s state, native bool) (string, error)
@@ -326,11 +326,11 @@ func (h *authority) createBlankSlotNet(n int) (dev, ino uint64, err error) {
 	return h.netnsIdentity(n)
 }
 
-func (h *authority) configureSlotNS(s state, warm bool, host, peer string, vmUID int, script string, nativeNFT bool) (namespaceProjection, error) {
+func (h *authority) configureSlotNS(s state, warm bool, host, peer string, vmUID int, plan egress.RulesetPlan, nat namespaceNATIR, nativeNFT bool) (namespaceProjection, error) {
 	n, ipv6 := s.Index, s.Policy.IPv6
 	var p namespaceProjection
 	if h.netOps != nil && h.netOps.configureSlotNS != nil {
-		return p, h.netOps.configureSlotNS(n, warm, host, peer, vmUID, ipv6, script)
+		return p, h.netOps.configureSlotNS(n, warm, host, peer, vmUID, ipv6, plan, nat)
 	}
 	err := inNetworkNamespace(namespace(n), func() error {
 		var st unix.Stat_t
@@ -364,7 +364,7 @@ func (h *authority) configureSlotNS(s state, warm bool, host, peer string, vmUID
 				return err
 			}
 		}
-		if err := InstallFreshNamespace(script, nativeNFT); err != nil {
+		if err := InstallFreshNamespacePlan(plan, nat, nativeNFT); err != nil {
 			return err
 		}
 		if nativeNFT {
@@ -375,12 +375,12 @@ func (h *authority) configureSlotNS(s state, warm bool, host, peer string, vmUID
 	return p, err
 }
 
-func (h *authority) updateSlotNS(n int, script string) error {
+func (h *authority) updateSlotNS(n int, plan egress.RulesetPlan, nat namespaceNATIR, native bool) error {
 	if h.netOps != nil && h.netOps.updateSlotNS != nil {
-		return h.netOps.updateSlotNS(n, script)
+		return h.netOps.updateSlotNS(n, plan, nat)
 	}
 	return inNetworkNamespace(namespace(n), func() error {
-		return replaceNamespacePolicy(h.config.NFTBackend, script)
+		return replaceNamespacePlan(plan, nat, native)
 	})
 }
 
@@ -509,42 +509,6 @@ func parsePublishedGuestPorts(guestFlags, legacyHostFlags []string) ([]uint16, e
 	return slices.Compact(published), nil
 }
 
-func namespaceNATScript(plan egress.RulesetPlan, host, peer string, published, locals, brokerPorts []uint16, policy egress.Captured) (string, error) {
-	script := plan.NamespaceNFT + "add table inet cellglen_vmm\nflush table inet cellglen_vmm\ntable inet cellglen_vmm {\n chain prerouting { type nat hook prerouting priority dstnat; policy accept;\n"
-	if plan.PublishedTCPMatch != "" {
-		// Translate only the address: the original destination port survives.
-		script += fmt.Sprintf("iifname \"uplink\" ip daddr %s tcp dport %s dnat ip to 172.30.0.2;\n", peer, plan.PublishedTCPMatch)
-	} else {
-		for _, gp := range published {
-			script += fmt.Sprintf("iifname \"uplink\" ip daddr %s tcp dport %d dnat ip to 172.30.0.2:%d;\n", peer, gp, gp)
-		}
-	}
-	// The guest reaches host-local storage at the constant gateway address baked
-	// into the template's /etc/hosts (guestHostAlias), so starts write no alias.
-	for _, p := range locals {
-		script += fmt.Sprintf("iifname \"tap0\" ip daddr %s tcp dport %d dnat ip to %s:%d;\n", guestHostAlias, p, host, p)
-	}
-	if len(policy.Domains) > 0 || policy.HasBroker() {
-		if slices.Contains(locals, 53) {
-			return "", errors.New("host storage port conflicts with slot DNS proxy")
-		}
-		script += fmt.Sprintf("iifname \"tap0\" ip daddr %s tcp dport 53 dnat ip to %s:%d;\n", guestHostAlias, host, firecracker.DomainDNSListenerPort)
-		script += fmt.Sprintf("iifname \"tap0\" ip daddr %s udp dport 53 dnat ip to %s:%d;\n", guestHostAlias, host, firecracker.DomainDNSListenerPort)
-	}
-	ports, err := effectiveBrokerPorts(policy, brokerPorts)
-	if err != nil {
-		return "", err
-	}
-	for _, p := range ports {
-		if slices.Contains(locals, p) {
-			return "", errors.New("host storage port conflicts with slot credential broker")
-		}
-		script += fmt.Sprintf("iifname \"tap0\" ip daddr %s tcp dport %d dnat ip to %s:%d;\n", guestHostAlias, p, host, firecracker.CredentialBrokerPort)
-	}
-	script += "}\n chain postrouting { type nat hook postrouting priority srcnat; policy accept; meta nfproto ipv4 oifname \"uplink\" masquerade; }\n}\n"
-	return script, nil
-}
-
 // A stale entry is not custody. Only remove a broken pair if we can still
 // identify our own namespace; otherwise the cold path must prove absence.
 func (h *authority) claimWarmSlot(n int) (entry warmEntry, hit bool, err error) {
@@ -626,7 +590,7 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	if err != nil {
 		return err
 	}
-	script, err := namespaceNATScript(plan, host, peer, published, locals, brokerPorts, input.Policy)
+	nat, err := buildNamespaceNATIR(plan, host, peer, published, locals, brokerPorts, input.Policy)
 	if err != nil {
 		return err
 	}
@@ -681,7 +645,7 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 			return err
 		}
 	}
-	projection, err := h.configureSlotNS(s, useWarm, host, peer, vmUID, script, native)
+	projection, err := h.configureSlotNS(s, useWarm, host, peer, vmUID, plan, nat, native)
 	if err != nil {
 		return err
 	}
@@ -711,6 +675,10 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, out io.Writer) error {
 	if t := h.telemetry; t != nil {
 		t.netUpdate.Add(1)
+	}
+	native, err := useNFTNetlink(h.config.NFTBackend)
+	if err != nil {
+		return err
 	}
 	host, peer, err := addresses(n)
 	if err != nil {
@@ -759,14 +727,14 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	if err != nil {
 		return err
 	}
-	script, err := namespaceNATScript(plan, host, peer, input.PublishedTCP, s.HostStoragePorts, brokerPorts, input.Policy)
+	nat, err := buildNamespaceNATIR(plan, host, peer, input.PublishedTCP, s.HostStoragePorts, brokerPorts, input.Policy)
 	if err != nil {
 		return err
 	}
 	// Inspection can cache the old generation, even when the new receipt
 	// will use the uncached CLI projection.
 	h.invalidateDigestCache(n)
-	if err := h.updateSlotNS(n, script); err != nil {
+	if err := h.updateSlotNS(n, plan, nat, native); err != nil {
 		return err
 	}
 	s.Policy = &input.Policy

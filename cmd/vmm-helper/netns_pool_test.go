@@ -100,9 +100,9 @@ func (f *fakeSlotNetwork) ops() *netOps {
 		},
 		setupBlankNS:      func(n int, host, peer string, uid int) error { return f.event("baseline") },
 		configureHostIPv6: func(n int) error { return f.event("host6") },
-		configureSlotNS: func(n int, warm bool, host, peer string, uid int, ipv6 bool, script string) error {
-			if !strings.Contains(script, "cellglen_egress") || !strings.Contains(script, "cellglen_vmm") {
-				return errors.New("missing namespace policy or NAT")
+		configureSlotNS: func(n int, warm bool, host, peer string, uid int, ipv6 bool, plan egress.RulesetPlan, nat namespaceNATIR) error {
+			if _, err := lowerNamespaceIRNetlink(plan.IR, nat); err != nil {
+				return err
 			}
 			return f.event(fmt.Sprintf("configure:warm=%t,ipv6=%t", warm, ipv6))
 		},
@@ -572,7 +572,7 @@ func TestWarmUpFallbackAndCustody(t *testing.T) {
 				if tc == "configure failed" {
 					wantErr = "configure failed"
 				}
-				h.netOps.configureSlotNS = func(int, bool, string, string, int, bool, string) error {
+				h.netOps.configureSlotNS = func(int, bool, string, string, int, bool, egress.RulesetPlan, namespaceNATIR) error {
 					if tc == "configure failed" {
 						return errors.New("configure failed")
 					}

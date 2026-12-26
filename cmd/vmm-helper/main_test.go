@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"runtime"
@@ -14,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
 
@@ -320,20 +322,26 @@ func TestNamespaceNATScriptPublishesOnlyGuestTCPPorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	script, err := namespaceNATScript(egress.RulesetPlan{}, "10.200.0.2", "10.200.0.3", published, nil, nil, egress.Captured{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfg := networkConfig()
+	inventory := []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	request, err := prepareNetwork(cfg, 1, firecracker.NetworkRequest{}, inventory)
+	nftRequire(t, err)
+	plan, err := compileNetwork(cfg, 1, request, inventory, published)
+	nftRequire(t, err)
+	host, peer, err := addresses(1)
+	nftRequire(t, err)
+	nat, err := buildNamespaceNATIR(plan, host, peer, published, nil, nil, request.Policy)
+	nftRequire(t, err)
+	script := namespacePlanScript(plan, nat)
 	var got []string
 	for line := range strings.SplitSeq(script, "\n") {
 		if strings.Contains(line, "dnat") {
 			got = append(got, line)
 		}
 	}
-	want := []string{
-		`iifname "uplink" ip daddr 10.200.0.3 tcp dport 443 dnat ip to 172.30.0.2:443;`,
-		`iifname "uplink" ip daddr 10.200.0.3 tcp dport 8080 dnat ip to 172.30.0.2:8080;`,
-		`iifname "uplink" ip daddr 10.200.0.3 tcp dport 49983 dnat ip to 172.30.0.2:49983;`,
+	var want []string
+	for _, p := range []uint16{443, 8080, 49983} {
+		want = append(want, fmt.Sprintf(`iifname "uplink" ip daddr %s tcp dport %d dnat ip to %s:%d;`, peer, p, plan.IR.Forward.Guest4, p))
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("published DNAT rules = %q, want %q", got, want)
