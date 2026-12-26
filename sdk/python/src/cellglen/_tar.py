@@ -11,6 +11,7 @@ import httpx
 from ._http import ProtocolError, TransportError
 
 _CHUNK = 64 * 1024
+_MAX_TAIL = _CHUNK + tarfile.RECORDSIZE
 _ZERO_BLOCK = bytes(tarfile.BLOCKSIZE)
 _ERROR = "X-Cellglen-Tar-Error"
 
@@ -31,8 +32,9 @@ class TarDownload:
         self._header = bytearray()
         self._skip = 0
         self._zero_blocks = 0
+        self._tail = 0
 
-    def _check(self, chunk: bytes) -> None:
+    def _check(self, chunk: bytes) -> Iterator[bytes]:
         # envd only finalizes a successful archive. HTTPX may discard trailers,
         # so recognize the two end blocks at a header boundary, not in file data.
         offset = self._skip
@@ -57,12 +59,23 @@ class TarDownload:
             self._header.clear()
         self._skip = offset - len(chunk)
 
+        if self._zero_blocks:
+            # Streaming readers stop at the first complete zero block. Hold its
+            # completion and all padding until EOF, even if it straddles reads.
+            # A valid tail is all zeros, so only its length needs buffering.
+            trailing = self._zero_blocks * tarfile.BLOCKSIZE + len(self._header)
+            if trailing > _MAX_TAIL:
+                raise ProtocolError("Excessive tar end padding")
+            self._tail += min(trailing, len(chunk))
+            chunk = chunk[:-trailing]
+        if chunk:
+            yield chunk
+
     def _decode(self, chunk: bytes) -> Iterator[bytes]:
         for offset in range(0, len(chunk), _CHUNK):
             data = chunk[offset:offset + _CHUNK]
             if self._gzip is None:
-                self._check(data)
-                yield data
+                yield from self._check(data)
                 continue
             while data:
                 try:
@@ -72,11 +85,10 @@ class TarDownload:
                 if self._gzip.unused_data:
                     raise ProtocolError("Unexpected data after gzip download")
                 if block:
-                    self._check(block)
-                    yield block
+                    yield from self._check(block)
                 data = self._gzip.unconsumed_tail
 
-    def _finish(self) -> None:
+    def _finish(self) -> Iterator[bytes]:
         trailers = httpx.Headers(self._response.extensions.get("trailers"))
         error = trailers.get(_ERROR) or self._response.headers.get(_ERROR)
         if error:
@@ -85,6 +97,8 @@ class TarDownload:
             raise ProtocolError("Incomplete gzip download")
         if self._zero_blocks < 2 or self._header:
             raise ProtocolError("Incomplete tar download")
+        for offset in range(0, self._tail, _CHUNK):
+            yield bytes(min(_CHUNK, self._tail - offset))
 
     def chunks(self) -> Generator[bytes, None, None]:
         source = self._response.iter_raw() if self._gzip else self._response.iter_bytes()
@@ -93,7 +107,7 @@ class TarDownload:
                 yield from self._decode(chunk)
         except httpx.RequestError as exc:
             raise TransportError("Tar download interrupted") from exc
-        self._finish()
+        yield from self._finish()
 
     async def achunks(self) -> AsyncGenerator[bytes, None]:
         source = self._response.aiter_raw() if self._gzip else self._response.aiter_bytes()
@@ -103,4 +117,5 @@ class TarDownload:
                     yield block
         except httpx.RequestError as exc:
             raise TransportError("Tar download interrupted") from exc
-        self._finish()
+        for block in self._finish():
+            yield block

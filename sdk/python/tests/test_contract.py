@@ -28,6 +28,7 @@ DESCRIPTOR = {"sandboxID": SID, "templateID": "base", "envdAccessToken": "guest-
               "envdVersion": "0.10.0+cellglen.native1", "futureField": "ignored"}
 PAUSED = {"sandboxID": SID, "state": "paused", "cellglenState": "hibernated",
           "lifecycle": {"level": "hibernate", "future": 42}}
+LOGS = {"sandboxID": SID, "state": "running", "serialAt": "2026-01-01T00:00:01Z", "serialTail": ["ready"]}
 VOLUME = {"id": "work", "name": "cache", "state": "available", "size_mib": 8,
           "filesystem": "ext4", "labels": None, "mount_path": "/mnt/cache",
           "created_at": "t", "updated_at": "t", "revision": 9, "fence_token": 0,
@@ -52,11 +53,8 @@ CASES = [
     ("create", ("base",), {"timeout": 17, "storageMode": "none", "respond_async": True, "idempotency_key": "id"},
      "POST", "/v2/sandboxes", {"templateID": "base", "timeout": 17, "storageMode": "none"}, 202,
      DESCRIPTOR, lambda r: r.info.envd_version, DESCRIPTOR["envdVersion"]),
-    ("create", (), {"image": "example.org/base:v1", "storageMode": "none"},
-     "POST", "/v2/sandboxes", {"image": "example.org/base:v1", "storageMode": "none"},
-     201, DESCRIPTOR, lambda r: r.id, SID),
-    ("create", ("base",), {"image": "example.org/base:v2", "timeout": 30},
-     "POST", "/v2/sandboxes", {"image": "example.org/base:v2", "templateID": "base", "timeout": 30},
+    ("create", (), {"image": "example.org/base:v1", "storageMode": "none", "timeout": 30},
+     "POST", "/v2/sandboxes", {"image": "example.org/base:v1", "storageMode": "none", "timeout": 30},
      201, DESCRIPTOR, lambda r: r.id, SID),
     ("wait_ready", (SID,), {}, "GET", V2, None, 200, {"sandboxID": SID, "state": "running"},
      lambda r: (r.sandbox_id, r.state, r.envd_access_token), (SID, "running", None)),
@@ -172,7 +170,15 @@ CASES = [
      TOKEN, lambda r: (r.token, r.expires_at, "scoped" in repr(r)), ("scoped", "tomorrow", False)),
     ("box.refresh", (), {}, "GET", V2, None, 200, PAUSED, lambda r: r.cellglen_state, "hibernated"),
     ("box.logs", (), {}, "GET", V2 + "/logs", None, 200,
-     {"lines": ["started"], "next": "cursor"}, lambda r: (r["lines"], r["next"]), (["started"], "cursor")),
+     {"sandboxID": SID, "state": "starting", "serialTail": []}, lambda r: r["serialTail"], []),
+    ("box.logs", (), {"limit": 1, "since": 0}, "GET", V2 + "/logs?limit=1&since=0", None, 200,
+     LOGS, lambda r: (r["sandboxID"], r["state"], r["serialAt"], r["serialTail"]),
+     (SID, "running", "2026-01-01T00:00:01Z", ["ready"])),
+    ("logs", (SID,), {"limit": 10, "since": "2026-01-01T00:00:00Z"}, "GET",
+     V2 + "/logs?limit=10&since=2026-01-01T00%3A00%3A00Z", None, 200,
+     {**LOGS, "state": "stopped", "exit": {"timestamp": "2026-01-01T00:00:02Z", "reason": "exited",
+                                           "exitCode": 1, "oomKilled": False}},
+     lambda r: (r["state"], r["exit"]["exitCode"]), ("stopped", 1)),
     ("box.delete", (), {}, "DELETE", V2, None, 204, None, lambda r: r, None),
     ("box.pause", (), {"operation_id": "op"}, "POST", f"/sandboxes/{SID}/pause", None, 204, None, lambda r: r, None),
     ("box.hibernate", (), {"operation_id": "op"}, "POST", V1 + "/suspend", {"level": "hibernate", "operationID": "op"},
@@ -289,10 +295,22 @@ def test_retry_after_http_date(monkeypatch):
 def test_retry_limits(monkeypatch, header, retries):
     sleeps = []
     monkeypatch.setattr("cellglen._http.time.sleep", sleeps.append)
-    with client(lambda _: httpx.Response(503, headers={"Retry-After": header})) as cg:
-        with pytest.raises(UnavailableError):
-            cg.get(SID)
+    with (
+        client(lambda _: httpx.Response(503, headers={"Retry-After": header})) as cg,
+        pytest.raises(UnavailableError) as exc,
+    ):
+        cg.get(SID)
+    assert exc.value.response is not None and exc.value.response.is_closed
     assert sleeps == [0] * retries
+
+
+@pytest.mark.parametrize("options", [{"template_id": "base"}, {"templateID": "base"}])
+def test_create_rejects_template_and_image_before_sending(options):
+    with (
+        client(lambda _: pytest.fail("invalid create reached the server")) as cg,
+        pytest.raises(ValueError, match="template_id and image are mutually exclusive"),
+    ):
+        cg.create(image="example.org/base:v2", **options)
 
 
 @pytest.mark.parametrize("key", [None, "safe-create-key"])
@@ -316,13 +334,13 @@ def test_create_only_retries_with_stable_key(key):
 
 
 @pytest.mark.parametrize("status, error", [(401, AuthenticationError), (404, NotFoundError), (501, UnsupportedError)])
-def test_error_code_hint_and_logs_route(status, error):
+def test_error_code_and_hint(status, error):
     def handler(req):
-        assert req.url.path == V2 + "/logs"
+        assert req.url.path == V2
         return httpx.Response(status, json={"code": status, "message": "failure", "error_code": "stable", "hint": "try another way"})
 
     with client(handler) as cg, pytest.raises(error, match="failure") as exc:
-        cg.logs(SID)
+        cg.get(SID)
     assert (exc.value.status_code, exc.value.error_code, exc.value.hint) == (status, "stable", "try another way")
 
 
@@ -364,9 +382,12 @@ def test_connect_port_preserves_app_responses(status):
 
 
 def test_management_redirect_remains_an_http_error():
-    with client(lambda _: httpx.Response(307, headers={"Location": "/other"})) as cg:
-        with pytest.raises(HTTPError) as exc:
-            cg.get(SID)
+    with (
+        client(lambda _: httpx.Response(307, headers={"Location": "/other"})) as cg,
+        pytest.raises(HTTPError) as exc,
+    ):
+        cg.get(SID)
+    assert exc.value.response is not None and exc.value.response.is_closed
     assert exc.value.response.headers["Location"] == "/other"
 
 

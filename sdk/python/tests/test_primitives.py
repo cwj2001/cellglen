@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from test_async import client as async_client
-from test_contract import API, DATA, DESCRIPTOR, SID, V2, client
+from test_contract import API, DATA, DESCRIPTOR, EXEC, SID, V2, client
+from test_pull import Body
 
 from cellglen import (
     CellGlenError,
@@ -21,14 +22,14 @@ from cellglen import (
 
 @pytest.fixture(params=["sync", "async"])
 def invoke(request):
-    def call(handler, action):
+    def call(handler, action, **options):
         async def run():
-            async with async_client(handler) as cg:
+            async with async_client(handler, **options) as cg:
                 return await action(cg)
 
         if request.param == "async":
             return asyncio.run(run())
-        with client(handler) as cg:
+        with client(handler, **options) as cg:
             return action(cg)
 
     return call
@@ -79,6 +80,7 @@ def test_rollback_preserves_survivors_without_printing_credentials(invoke):
     with pytest.raises(HTTPError) as exc:
         invoke(handler, lambda cg: cg.fork_step(SID, "one", count=3, rollback_on_error=True))
     error = exc.value
+    assert error.response is not None and error.response.is_closed
     assert error.status_code == 500 and error.body == partial == error.response.json()
     result = ForkStepResult.from_dict(error.body)
     assert result.branches[0].sandbox_id == "survivor" and result.branches[0].access_token == "private"
@@ -173,12 +175,34 @@ def test_deleted_during_startup(invoke, clock):
     assert clock == [0.5]
 
 
-@pytest.mark.parametrize("status", [200, 503])
+@pytest.mark.parametrize("state", ["running", "failed", "queued", "starting"])
+def test_wait_response_at_deadline(invoke, clock, state):
+    def handler(req):
+        clock.append(req.extensions["timeout"]["read"])
+        return httpx.Response(200, json={"sandboxID": SID, "state": state})
+
+    def wait():
+        return invoke(handler, lambda cg: cg.wait_ready(SID, timeout=1))
+
+    if state == "running":
+        assert wait().state == "running"
+    elif state == "failed":
+        with pytest.raises(CellGlenError, match="failed"):
+            wait()
+    else:
+        with pytest.raises(TimeoutError):
+            wait()
+    assert clock == [1]
+
+
+@pytest.mark.parametrize("status", [200, 503, None])
 def test_wait_limits_poll_and_retry_sleep_to_remaining_deadline(invoke, clock, status):
     calls = []
 
     def handler(req):
         calls.append(req.extensions["timeout"]["read"])
+        if status is None:
+            raise httpx.ConnectError("unreachable")
         return httpx.Response(status, headers={"Retry-After": "1"}, json={"sandboxID": SID, "state": "queued"})
 
     with pytest.raises(TimeoutError):
@@ -186,13 +210,14 @@ def test_wait_limits_poll_and_retry_sleep_to_remaining_deadline(invoke, clock, s
     assert clock == [0.125] and calls == [0.125]
 
 
-def test_wait_deadline_during_request(invoke, clock):
+@pytest.mark.parametrize("max_retries", [0, 2])
+def test_wait_deadline_during_request(invoke, clock, max_retries):
     def handler(req):
         clock.append(req.extensions["timeout"]["read"])
         raise httpx.ReadTimeout("slow owner")
 
     with pytest.raises(TimeoutError):
-        invoke(handler, lambda cg: cg.wait_ready(SID, timeout=1))
+        invoke(handler, lambda cg: cg.wait_ready(SID, timeout=1), max_retries=max_retries)
     assert clock == [1]
 
 
@@ -221,13 +246,114 @@ def test_non_json_success_and_error(invoke):
     assert exc.value.body == b"unavailable"
 
 
-def test_request_transport_error(invoke):
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("error,reading", [(httpx.ConnectError, False), (httpx.RemoteProtocolError, False),
+                                           (httpx.RemoteProtocolError, True)])
+def test_transport_retries_require_replayable_request(invoke, clock, retry, error, reading):
+    requests = []
+    key = "stable" if retry else None
+    body = Body(b'{"sandboxID":', error("connection lost"))
+
+    def handler(req):
+        requests.append((req.headers.get("Idempotency-Key"), json.loads(req.content)))
+        if len(requests) == 1:
+            if reading:
+                return httpx.Response(201, stream=body)
+            raise error("connection lost")
+        return httpx.Response(201, json=DESCRIPTOR)
+
+    def create(cg):
+        return cg.create("base", idempotency_key=key)
+
+    if retry:
+        assert invoke(handler, create).id == SID
+        assert clock == [0.25]
+    else:
+        with pytest.raises(TransportError) as exc:
+            invoke(handler, create)
+        assert isinstance(exc.value.__cause__, error) and not clock
+    assert requests == [(key, {"templateID": "base"})] * (2 if retry else 1)
+    if reading:
+        assert body.closed
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_stream_retries_only_before_handoff(mode, clock):
+    calls = []
+    body = Body(b"partial", httpx.RemoteProtocolError("lost body"))
+
+    def handler(req):
+        calls.append(req.url.path)
+        if len(calls) == 1:
+            raise httpx.ConnectError("unreachable")
+        return httpx.Response(200, stream=body)
+
+    async def run():
+        async with async_client(handler) as cg, cg._http.stream("GET", V2, retry=True) as response:
+            await response.aread()
+
+    with pytest.raises(httpx.RemoteProtocolError, match="lost body"):
+        if mode == "async":
+            asyncio.run(run())
+        else:
+            with client(handler) as cg, cg._http.stream("GET", V2, retry=True) as response:
+                response.read()
+    assert calls == [V2, V2] and clock == [0.25] and body.closed
+
+
+def test_request_transport_error(invoke, clock):
     def handler(_):
         raise httpx.ConnectError("unreachable")
 
     with pytest.raises(TransportError) as exc:
         invoke(handler, lambda cg: cg.list())
     assert isinstance(exc.value.__cause__, httpx.ConnectError)
+    assert clock == [0.25, 0.5]
+
+
+def test_transport_and_status_failures_share_retry_budget(invoke, clock):
+    replies = iter([httpx.Response(503), httpx.ConnectError("lost"), httpx.Response(200, json=DESCRIPTOR)])
+
+    def handler(_):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    with pytest.raises(TransportError):
+        invoke(handler, lambda cg: cg.get(SID), max_retries=1, max_retry_delay=0.1)
+    assert clock == [0.1]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("read,timeout_ms,expected", [
+    (60, 60_000, 65), (60, 120_000, 125), (180, 120_000, 180), (None, 120_000, None), (1, 0, 1),
+])
+def test_exec_extends_only_its_own_read_timeout(mode, read, timeout_ms, expected):
+    configured = httpx.Timeout(connect=2, read=read, write=3, pool=4)
+    timeouts = []
+
+    def handler(req):
+        if req.url.path == V2 + "/connect":
+            return httpx.Response(200, json=DESCRIPTOR)
+        assert req.url.path == "/exec"
+        timeouts.append(req.extensions["timeout"])
+        return httpx.Response(200, json={**EXEC, "timedOut": True})
+
+    async def run():
+        async with async_client(handler, timeout=configured) as cg:
+            box = await cg.connect(SID)
+            assert (await box.exec(["sleep", "180"], timeout_ms=timeout_ms)).timed_out
+            await box.exec(["true"])
+
+    if mode == "async":
+        asyncio.run(run())
+    else:
+        with client(handler, timeout=configured) as cg:
+            box = cg.connect(SID)
+            assert box.exec(["sleep", "180"], timeout_ms=timeout_ms).timed_out
+            box.exec(["true"])
+    assert timeouts == [{**configured.as_dict(), "read": expected}, configured.as_dict()]
 
 
 def test_invalid_identifiers_and_retry_limits(invoke):

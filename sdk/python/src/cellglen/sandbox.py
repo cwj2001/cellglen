@@ -40,6 +40,22 @@ def present(**kwargs: Any) -> JSON:
     return {key: value for key, value in kwargs.items() if value is not None}
 
 
+def create_body(template_id: str | None, image: str | None, timeout: int | None, options: JSON) -> JSON:
+    body = {**options, **present(templateID=template_id, image=image, timeout=timeout)}
+    if body.get("templateID") is not None and body.get("image") is not None:
+        raise ValueError("template_id and image are mutually exclusive")
+    return body
+
+
+def _exec_timeout(configured: httpx.Timeout, timeout_ms: int | None) -> httpx.Timeout:
+    if timeout_ms is not None and timeout_ms > 0 and configured.read is not None:
+        # Give envd time to report a timed-out command before the HTTP read expires.
+        read = timeout_ms / 1000.0 + 5.0
+        if read > configured.read:
+            return httpx.Timeout(connect=configured.connect, read=read, write=configured.write, pool=configured.pool)
+    return configured
+
+
 def _process(argv: Sequence[str], cwd: str | None = None, envs: dict[str, str] | None = None) -> JSON:
     if isinstance(argv, (str, bytes)) or not argv or not argv[0]:
         raise ValueError("Pass a nonempty argument vector, not a shell command string")
@@ -61,11 +77,10 @@ def ready_deadline(timeout: float, poll_interval: float) -> float:
 
 
 def ready_delay(info: SandboxInfo, deadline: float, poll_interval: float) -> float | None:
-    budget = remaining(deadline)
     if info.state == "running":
         return None
     if info.state in ("queued", "starting"):
-        return min(poll_interval, budget)
+        return min(poll_interval, remaining(deadline))
     if not info.state:
         raise ProtocolError("Missing sandbox state while waiting for readiness")
     state = info.cellglen_state or info.state
@@ -200,8 +215,8 @@ class Sandbox(_Sandbox):
         return self._http.request(method, path, data=True, headers=self._headers(port, token.token),
                                   content=content, retry=False, accept_redirects=True, follow_redirects=False)
 
-    def logs(self) -> Any:
-        return self._client.logs(self.id)
+    def logs(self, *, limit: int | None = None, since: str | int | None = None) -> JSON:
+        return self._client.logs(self.id, limit=limit, since=since)
 
     def attach_volume(self, volume_id: str, *, mount_path: str | None = None,
                        read_only: bool = False) -> VolumeAttachment:
@@ -222,7 +237,8 @@ class Sandbox(_Sandbox):
         body = present(process=_process(argv, cwd, envs), timeoutMs=timeout_ms,
                        maxStdoutBytes=max_stdout_bytes, maxStderrBytes=max_stderr_bytes)
         r = self._http.request("POST", "/exec", data=True, headers=self._headers(),
-                                     params=present(username=username), json=body)
+                               params=present(username=username), json=body,
+                               timeout=_exec_timeout(self._http.client.timeout, timeout_ms))
         return ExecResult.from_dict(json_body(r))
 
     def get_file(self, path: str, *, username: str | None = None) -> bytes:
@@ -340,8 +356,8 @@ class AsyncSandbox(_Sandbox):
         return await self._http.request(method, path, data=True, headers=self._headers(port, token.token),
                                         content=content, retry=False, accept_redirects=True, follow_redirects=False)
 
-    async def logs(self) -> Any:
-        return await self._client.logs(self.id)
+    async def logs(self, *, limit: int | None = None, since: str | int | None = None) -> JSON:
+        return await self._client.logs(self.id, limit=limit, since=since)
 
     async def attach_volume(self, volume_id: str, *, mount_path: str | None = None,
                        read_only: bool = False) -> VolumeAttachment:
@@ -362,7 +378,8 @@ class AsyncSandbox(_Sandbox):
         body = present(process=_process(argv, cwd, envs), timeoutMs=timeout_ms,
                        maxStdoutBytes=max_stdout_bytes, maxStderrBytes=max_stderr_bytes)
         r = await self._http.request("POST", "/exec", data=True, headers=self._headers(),
-                                     params=present(username=username), json=body)
+                                     params=present(username=username), json=body,
+                                     timeout=_exec_timeout(self._http.client.timeout, timeout_ms))
         return ExecResult.from_dict(json_body(r))
 
     async def get_file(self, path: str, *, username: str | None = None) -> bytes:

@@ -1,5 +1,6 @@
 import asyncio
 import gzip
+import io
 import tarfile
 
 import httpx
@@ -10,6 +11,7 @@ from test_contract import DATA, DESCRIPTOR, SID, V2, client
 from cellglen import (
     AuthenticationError,
     BadRequestError,
+    CellGlenError,
     HTTPError,
     NotFoundError,
     ProtocolError,
@@ -53,9 +55,39 @@ class Body(httpx.SyncByteStream, httpx.AsyncByteStream):
         self.close()
 
 
+def extract_tar(read_chunk):
+    # Read on demand: tarfile must be free to stop after the first zero block.
+    class Reader(io.RawIOBase):
+        pending = memoryview(b"")
+
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            if not self.pending:
+                self.pending = memoryview(read_chunk())
+            target = memoryview(buffer)
+            size = min(len(target), len(self.pending))
+            target[:size] = self.pending[:size]
+            self.pending = self.pending[size:]
+            return size
+
+    files = {}
+    with (
+        io.BufferedReader(Reader(), buffer_size=tarfile.BLOCKSIZE) as stream,
+        tarfile.open(fileobj=stream, mode="r|", bufsize=tarfile.BLOCKSIZE) as archive,
+    ):
+        for member in archive:
+            src = archive.extractfile(member)
+            assert src is not None
+            with src:
+                files[member.name] = src.read()
+    return files
+
+
 @pytest.fixture(params=["sync", "async"])
 def download(request):
-    def run(response, *, path="~/a+b", username=None, compress=False, early=False):
+    def run(response, *, path="~/a+b", username=None, compress=False, early=False, extract=False):
         def handler(req):
             if req.url.path == V2 + "/connect":
                 return httpx.Response(200, json=DESCRIPTOR)
@@ -79,25 +111,37 @@ def download(request):
             async with async_client(handler) as cg:
                 box = await cg.connect(SID)
                 async with box.pull(path, username=username, gzip=compress) as stream:
+                    if extract:
+                        loop = asyncio.get_running_loop()
+
+                        async def read_chunk():
+                            return await anext(stream, b"")
+
+                        def read():
+                            return asyncio.run_coroutine_threadsafe(read_chunk(), loop).result()
+
+                        return await asyncio.to_thread(extract_tar, read)
                     async for chunk in stream:
                         chunks.append(chunk)
                         if early:
                             break
                 assert response.is_closed
                 assert await anext(stream, None) is None
+                return chunks
 
         if request.param == "async":
-            asyncio.run(read_async())
-        else:
-            with client(handler) as cg:
-                box = cg.connect(SID)
-                with box.pull(path, username=username, gzip=compress) as stream:
-                    for chunk in stream:
-                        chunks.append(chunk)
-                        if early:
-                            break
-                assert response.is_closed
-                assert next(stream, None) is None
+            return asyncio.run(read_async())
+        with client(handler) as cg:
+            box = cg.connect(SID)
+            with box.pull(path, username=username, gzip=compress) as stream:
+                if extract:
+                    return extract_tar(lambda: next(stream, b""))
+                for chunk in stream:
+                    chunks.append(chunk)
+                    if early:
+                        break
+            assert response.is_closed
+            assert next(stream, None) is None
         return chunks
 
     return run
@@ -112,6 +156,65 @@ def test_streams_bounded_plain_tar(download, compress):
     chunks = download(httpx.Response(200, headers=headers, stream=body), username="guest", compress=compress)
     assert body.closed and all(0 < len(chunk) <= 64 * 1024 for chunk in chunks)
     assert b"".join(chunks) == data
+
+
+@pytest.mark.parametrize("compress", [False, True])
+def test_streaming_tar_reader_verifies_end_before_stopping(download, compress):
+    wire = gzip.compress(ARCHIVE) if compress else ARCHIVE
+    split = -8 if compress else -tarfile.BLOCKSIZE
+    body = Body(wire[:split], wire[split:])
+    headers = {**TAR, "Content-Encoding": "gzip" if compress else "identity"}
+    response = httpx.Response(200, headers=headers, stream=body)
+    assert download(response, compress=compress, extract=True) == {"item": b"abc"}
+    assert body.closed and body.delivered == 2
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_streaming_tar_reader_rejects_single_end_block(download, interrupted):
+    errors = (httpx.ReadError("connection reset"),) if interrupted else ()
+    body = Body(ARCHIVE[:-tarfile.BLOCKSIZE], *errors)
+    with pytest.raises(TransportError if interrupted else ProtocolError):
+        download(httpx.Response(200, headers=TAR, stream=body), extract=True)
+    assert body.closed
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_streaming_tar_reader_requires_valid_gzip_footer(download, corrupt):
+    wire = gzip.compress(ARCHIVE)
+    footer = bytes([wire[-8] ^ 1]) + wire[-7:] if corrupt else b""
+    body = Body(wire[:-8], footer)
+    response = httpx.Response(200, headers={**TAR, "Content-Encoding": "gzip"}, stream=body)
+    with pytest.raises(ProtocolError, match="Invalid gzip" if corrupt else "Incomplete gzip"):
+        download(response, compress=True, extract=True)
+    assert body.closed
+
+
+def test_streaming_tar_reader_observes_trailer_at_http_eof(download):
+    class WithTrailer(Body):
+        def __iter__(self):
+            yield from super().__iter__()
+            response.extensions["trailers"] = {"X-Cellglen-Tar-Error": "archive limit exceeded"}
+
+    body = WithTrailer(ARCHIVE)
+    response = httpx.Response(200, headers=TAR, stream=body)
+    with pytest.raises(CellGlenError, match="archive limit exceeded"):
+        download(response, extract=True)
+    assert body.closed
+
+
+def test_split_end_marker_and_padding_preserve_archive_bytes(download):
+    data = ARCHIVE + bytes(64 * 1024)
+    body = Body(data[:1535], data[1535:1537], data[1537:])
+    chunks = download(httpx.Response(200, headers=TAR, stream=body))
+    assert b"".join(chunks) == data
+    assert all(0 < len(chunk) <= 64 * 1024 for chunk in chunks)
+
+
+def test_excessive_padding_is_rejected_without_draining(download):
+    body = Body(ARCHIVE, bytes(128 * 1024), httpx.ReadError("unread"))
+    with pytest.raises(ProtocolError, match="padding"):
+        download(httpx.Response(200, headers=TAR, stream=body), extract=True)
+    assert body.closed
 
 
 def test_empty_directory_and_buffered_transport(download):
@@ -139,7 +242,9 @@ def test_async_cancellation_closes_response():
             with pytest.raises(asyncio.CancelledError):
                 async with box.pull("/dir") as chunks:
                     assert await anext(chunks) == ARCHIVE[:512]
-                    asyncio.current_task().cancel()
+                    task = asyncio.current_task()
+                    assert task is not None
+                    task.cancel()
                     await asyncio.sleep(0)
             assert body.closed and body.delivered == 1
 
