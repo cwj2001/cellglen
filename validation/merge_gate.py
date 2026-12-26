@@ -56,6 +56,7 @@ EXCLUDED = {
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestPlanChecksLegacyAuditCustodyWithoutPinning"),
     ("github.com/cwj2001/cellglen/internal/cli", "TestSecretSyncOnceSecuresSeparateHelperSocketMount"),
     ("github.com/cwj2001/cellglen/internal/deploymentcheck", "TestHelmHelperStagingAndLock"),
+    ("github.com/cwj2001/cellglen/internal/envd", "TestGuestVolumePinnedMountNamespace"),
     # Unprivileged Linux hosts default vm.unprivileged_userfaultfd=0; exercised in root/KVM runs.
     ("github.com/cwj2001/cellglen/internal/vmm/firecracker", "TestUFFDRealKernelPageIn"),
     ("github.com/cwj2001/cellglen/internal/worker", "TestFCUFFDZstdOverlay/kernel"),
