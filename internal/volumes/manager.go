@@ -174,6 +174,19 @@ func (m *Manager) ReattachOnResume(ctx context.Context, spec ReattachSpec) (Volu
 	return m.store.ReattachOnResume(ctx, spec, m.now())
 }
 
+// RelocateSuspendedAttachments transfers suspended leases to a replacement
+// owner and fences the previous owner without touching the volume images.
+func (m *Manager) RelocateSuspendedAttachments(ctx context.Context, fromSandboxID, fromNodeID, toSandboxID, toNodeID string, leaseTTL time.Duration) ([]Attachment, error) {
+	r, ok := m.store.(SuspendedAttachmentRelocator)
+	if !ok {
+		return nil, ErrUnsupportedState
+	}
+	if err := validateRelocation(fromSandboxID, fromNodeID, toSandboxID, toNodeID, leaseTTL); err != nil {
+		return nil, err
+	}
+	return r.RelocateSuspendedAttachments(ctx, fromSandboxID, fromNodeID, toSandboxID, toNodeID, cmp.Or(leaseTTL, m.ttl))
+}
+
 func (m *Manager) Detach(ctx context.Context, id, sandbox string, token uint64) (Volume, error) {
 	return m.store.DetachVolume(ctx, id, sandbox, token, m.now())
 }

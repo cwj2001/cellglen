@@ -260,6 +260,103 @@ func (s *sqlStore) ReattachOnResume(ctx context.Context, spec ReattachSpec, now 
 	})
 }
 
+func validateRelocation(fromSandboxID, fromNodeID, toSandboxID, toNodeID string, leaseTTL time.Duration) error {
+	for _, id := range []string{fromSandboxID, toSandboxID} {
+		if err := ValidateSandboxID(id); err != nil {
+			return err
+		}
+	}
+	for _, id := range []string{fromNodeID, toNodeID} {
+		if err := ValidateNodeID(id); err != nil {
+			return err
+		}
+	}
+	if fromSandboxID == toSandboxID && fromNodeID == toNodeID {
+		return invalid("relocation requires distinct source and target owners")
+	}
+	return validateTTL(leaseTTL)
+}
+
+func (s *sqlStore) RelocateSuspendedAttachments(ctx context.Context, fromSandboxID, fromNodeID, toSandboxID, toNodeID string, leaseTTL time.Duration) ([]Attachment, error) {
+	if err := validateRelocation(fromSandboxID, fromNodeID, toSandboxID, toNodeID, leaseTTL); err != nil {
+		return nil, err
+	}
+	const predicate = `(sandbox_id=$1 AND node_id=$2) OR (sandbox_id=$3 AND node_id=$4)`
+	args := []any{fromSandboxID, fromNodeID, toSandboxID, toNodeID}
+	var relocated []Attachment
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		parents, err := s.lockAttachmentParents(ctx, tx, predicate, args...)
+		if err != nil {
+			return err
+		}
+		// Read both owners in one fresh snapshot after waiting for the locks.
+		// A concurrent move or attach may have added a parent to the set. Fail
+		// without writing rather than acquire that lock out of order or ignore it.
+		rows, err := tx.QueryContext(ctx, `SELECT `+attachmentColumns+` FROM volume_attachments WHERE `+predicate+` ORDER BY rowid`, args...)
+		if err != nil {
+			return err
+		}
+		leases, err := collectAttachments(rows)
+		if err != nil || len(leases) == 0 {
+			return err
+		}
+		byID := make(map[string]*Volume, len(parents))
+		for i := range parents {
+			byID[parents[i].ID] = &parents[i]
+		}
+		targetOnly := leases[0].SandboxID == toSandboxID && leases[0].NodeID == toNodeID
+		for _, a := range leases {
+			if byID[a.VolumeID] == nil {
+				return ErrRevisionConflict
+			}
+			if a.SandboxID != leases[0].SandboxID || a.NodeID != leases[0].NodeID {
+				return ErrUnsupportedState // do not merge leases into an occupied target
+			}
+			switch a.State {
+			case AttachmentStateSuspendedBound:
+			case AttachmentStateAttaching, AttachmentStateAttached:
+				if !targetOnly {
+					return ErrUnsupportedState
+				}
+			default:
+				return ErrUnsupportedState
+			}
+		}
+		if targetOnly {
+			relocated = leases // an adopted or still-suspended retry needs no writes
+			return nil
+		}
+
+		now := time.Now().UTC()
+		expiry := now.Add(cmp.Or(leaseTTL, DefaultLeaseTTL))
+		for i := range leases {
+			a := &leases[i]
+			v := byID[a.VolumeID]
+			// The catalog fence is authoritative now; the object head only
+			// advances when the target first syncs its working copy.
+			v.FenceToken++
+			res, err := tx.ExecContext(ctx, `UPDATE volume_attachments
+ SET sandbox_id=$1,node_id=$2,fence_token=$3,state='suspended-bound',lease_expires_at_ns=$4,updated_at_ns=$5
+ WHERE volume_id=$6 AND sandbox_id=$7 AND node_id=$8 AND fence_token=$9`,
+				toSandboxID, toNodeID, v.FenceToken, expiry.UnixNano(), now.UnixNano(), a.VolumeID, fromSandboxID, fromNodeID, a.FenceToken)
+			if err := checkOne(res, err, ErrStaleFenceToken); err != nil {
+				return err
+			}
+			if err := s.saveVolume(ctx, tx, v, now); err != nil {
+				return err
+			}
+			a.SandboxID, a.NodeID, a.FenceToken = toSandboxID, toNodeID, v.FenceToken
+			a.LeaseExpiresAt, a.UpdatedAt = expiry, now
+		}
+		relocated = leases
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return relocated, nil
+}
+
 func deleteBinding(ctx context.Context, tx *sql.Tx, a *Attachment) error {
 	res, err := tx.ExecContext(ctx, `DELETE FROM volume_attachments WHERE volume_id=$1 AND sandbox_id=$2 AND fence_token=$3`,
 		a.VolumeID, a.SandboxID, a.FenceToken)
@@ -364,13 +461,13 @@ func (s *sqlStore) evictMatchingAttachments(ctx context.Context, predicate strin
 	return evicted, nil
 }
 
-func (s *sqlStore) lockAttachmentParents(ctx context.Context, tx *sql.Tx, predicate string, value any) ([]Volume, error) {
+func (s *sqlStore) lockAttachmentParents(ctx context.Context, tx *sql.Tx, predicate string, args ...any) ([]Volume, error) {
 	q := `SELECT ` + volumeColumns + ` FROM ` + s.catalog + ` WHERE id IN
  (SELECT volume_id FROM volume_attachments WHERE ` + predicate + `) ORDER BY id`
 	if s.postgres {
 		q += ` FOR UPDATE`
 	}
-	rows, err := tx.QueryContext(ctx, q, value)
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
