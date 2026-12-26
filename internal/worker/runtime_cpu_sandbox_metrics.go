@@ -33,15 +33,33 @@ func (n *NodeResources) SandboxCgroupMetricsEnabled() bool { return n != nil && 
 // normal race with termination or replacement produces no sample, never a
 // fallback path lookup. Measurements do not participate in admission decisions.
 func (n *NodeResources) SampleSandboxCgroup(ctx context.Context, sid, home string) (SandboxCgroupMetrics, bool, error) {
+	run, receipt, err := n.sandboxRun(ctx, sid, home)
+	if run == nil {
+		return SandboxCgroupMetrics{}, false, err
+	}
+	return run.sampleSandboxCgroup(ctx, receipt)
+}
+
+// SandboxMemoryBytes observes the original run without consuming the interval
+// baselines owned by the telemetry sampler. Missing counters are not zero RSS.
+func (n *NodeResources) SandboxMemoryBytes(ctx context.Context, sid, home string) (uint64, bool) {
+	run, receipt, _ := n.sandboxRun(ctx, sid, home)
+	if run == nil {
+		return 0, false
+	}
+	return run.memoryBytes(receipt)
+}
+
+func (n *NodeResources) sandboxRun(ctx context.Context, sid, home string) (*RuntimeCPURun, RuntimeCPUReceipt, error) {
 	if !n.SandboxCgroupMetricsEnabled() {
-		return SandboxCgroupMetrics{}, false, nil
+		return nil, RuntimeCPUReceipt{}, nil
 	}
 	if !n.mu.TryLock() {
-		return SandboxCgroupMetrics{}, false, errSandboxCgroupSamplerBusy
+		return nil, RuntimeCPUReceipt{}, errSandboxCgroupSamplerBusy
 	}
 	if err := n.beginWorkLocked(); err != nil {
 		n.mu.Unlock()
-		return SandboxCgroupMetrics{}, false, err
+		return nil, RuntimeCPUReceipt{}, err
 	}
 	run := n.runtimeCPU.runs[sid]
 	n.mu.Unlock()
@@ -56,13 +74,13 @@ func (n *NodeResources) SampleSandboxCgroup(ctx context.Context, sid, home strin
 		return n.readRuntimeCPURunContext(ctx, sid)
 	}()
 	if errors.Is(err, sql.ErrNoRows) {
-		return SandboxCgroupMetrics{}, false, nil
+		return nil, RuntimeCPUReceipt{}, nil
 	}
 	if err != nil {
-		return SandboxCgroupMetrics{}, false, err
+		return nil, RuntimeCPUReceipt{}, err
 	}
 	if record.owner != home || record.state != "configured" {
-		return SandboxCgroupMetrics{}, false, nil
+		return nil, RuntimeCPUReceipt{}, nil
 	}
-	return run.sampleSandboxCgroup(ctx, record.receipt)
+	return run, record.receipt, nil
 }

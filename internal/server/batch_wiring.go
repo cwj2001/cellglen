@@ -41,12 +41,15 @@ func (s *batchSandboxService) AuthorizeSandbox(r *http.Request, id string) (node
 
 func (s *batchSandboxService) CreateSandbox(r *http.Request, spec BatchCreateSpec) (nodeagent.SandboxIdentity, string, error) {
 	var id nodeagent.SandboxIdentity
+	var httpPorts *[]int
+	if spec.HTTPPorts != nil {
+		// [] closes every app port; omission retains the node defaults.
+		httpPorts = &spec.HTTPPorts
+	}
 	body, err := json.Marshal(struct {
-		TemplateID    string                              `json:"templateID,omitempty"`
-		Timeout       int                                 `json:"timeout,omitempty"`
-		Metadata      map[string]string                   `json:"metadata,omitempty"`
-		Deterministic *nodeagent.DeterministicRolloutSpec `json:"deterministic,omitempty"`
-	}{spec.TemplateID, spec.TimeoutSeconds, spec.Metadata, spec.Deterministic})
+		BatchCreateSpec
+		HTTPPorts *[]int `json:"httpPorts,omitempty"`
+	}{spec, httpPorts})
 	if err != nil {
 		return id, "", err
 	}

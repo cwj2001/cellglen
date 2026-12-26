@@ -234,8 +234,12 @@ func TestTCPTunnelAutoPauseWake(t *testing.T) {
 					refuse(8080, token, 410)
 				}
 				info := f.request(f.public, "GET", path, "", nil, 200)
-				if info["state"] != tc.state || engine.restores.Load() != restores {
-					t.Fatalf("%s: refused traffic changed state to %v, restores=%d", tc.level, info["state"], engine.restores.Load())
+				var nativeState any
+				if tc.state == "hibernated" {
+					nativeState = tc.state
+				}
+				if info["state"] != "paused" || info["cellglenState"] != nativeState || engine.restores.Load() != restores {
+					t.Fatalf("%s: refused traffic changed state to %v/%v, restores=%d", tc.level, info["state"], info["cellglenState"], engine.restores.Load())
 				}
 				if tc.autoPause {
 					start := make(chan struct{})

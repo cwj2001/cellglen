@@ -28,6 +28,7 @@ const (
 	connectNotFound           = "not_found"
 	connectAlreadyExists      = "already_exists"
 	connectPermissionDenied   = "permission_denied"
+	connectResourceExhausted  = "resource_exhausted"
 	connectFailedPrecondition = "failed_precondition"
 	connectUnimplemented      = "unimplemented"
 	connectInternal           = "internal"
@@ -62,6 +63,8 @@ func connectHTTPStatus(code string) int {
 		return http.StatusConflict
 	case connectPermissionDenied:
 		return http.StatusForbidden
+	case connectResourceExhausted:
+		return http.StatusTooManyRequests
 	case connectFailedPrecondition:
 		return http.StatusPreconditionFailed
 	case connectUnimplemented:

@@ -48,6 +48,7 @@ type CreateRequest struct {
 	AdoptCheckpointPin     bool                             `json:"adoptCheckpointPin,omitempty"`
 	TimeoutSeconds         int                              `json:"timeoutSeconds"`
 	AutoPause              bool                             `json:"autoPause,omitempty"`
+	DisableAutoResume      bool                             `json:"disableAutoResume,omitempty"`
 	Metadata               map[string]string                `json:"metadata,omitempty"`
 	EnvVars                map[string]string                `json:"envVars,omitempty"`
 	Deterministic          *DeterministicRolloutSpec        `json:"deterministic,omitempty"`

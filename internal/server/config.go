@@ -76,6 +76,7 @@ type Config struct {
 	BurstPressure                *BurstPressureConfig                `json:"burstPressure,omitempty"`
 	WriteGuard                   *WriteGuardConfig                   `json:"writeGuard,omitempty"`
 	MaxConcurrentCreates         int                                 `json:"maxConcurrentCreates,omitempty"`
+	MaxForkConcurrency           int                                 `json:"maxForkConcurrency,omitempty"`
 	NodeFailover                 *NodeFailoverConfig                 `json:"nodeFailover,omitempty"`
 	PhaseTrace                   bool                                `json:"phaseTrace,omitempty"`
 	OTLP                         *observability.OTLPConfig           `json:"otlp,omitempty"`

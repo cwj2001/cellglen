@@ -73,6 +73,45 @@ func TestGetFilesRejectsNonRegularFiles(t *testing.T) {
 	}
 }
 
+type growingFileResponse struct {
+	*httptest.ResponseRecorder
+	appendFile func()
+}
+
+func (w growingFileResponse) WriteHeader(status int) {
+	w.ResponseRecorder.WriteHeader(status)
+	w.appendFile()
+}
+
+func TestGetFilesIdentityLengthBoundsGrowingFile(t *testing.T) {
+	_, h, user := newTestServer(t)
+	root := t.TempDir()
+	initTestServer(t, h, testTokenA, user, root, nil)
+	path := filepath.Join(root, "growing")
+	if err := os.WriteFile(path, []byte("abc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := growingFileResponse{httptest.NewRecorder(), func() {
+		if _, err := f.WriteString("def"); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	req := httptest.NewRequest(http.MethodGet, "/files?path=growing", nil)
+	req.Header.Set(accessTokenHeader, testTokenA)
+	req.Header.Set("Accept-Encoding", "identity")
+	h.ServeHTTP(w, req)
+	resp := w.Result()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ContentLength != 3 || w.Body.String() != "abc" {
+		t.Fatalf("GET: status=%d length=%d body=%q; want 200, 3, abc", resp.StatusCode, resp.ContentLength, w.Body.String())
+	}
+}
+
 func TestGetFilesPermissionDenied(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read mode-000 files")

@@ -93,36 +93,9 @@ func readBatch(file string, input io.Reader) ([]byte, error) {
 	}
 	// Check the input schema and bound locally. Forward the original bytes so
 	// the controller can distinguish omitted fields from explicit nulls.
-	var batch struct {
-		Deterministic *nodeagent.DeterministicRolloutSpec `json:"deterministic,omitempty"`
-		Items         []struct {
-			Op             string            `json:"op,omitempty"`
-			TemplateID     string            `json:"templateID,omitempty"`
-			TimeoutSeconds int               `json:"timeoutSeconds,omitempty"`
-			Metadata       map[string]string `json:"metadata,omitempty"`
-			SandboxID      string            `json:"sandboxID,omitempty"`
-			Step           string            `json:"step,omitempty"`
-		} `json:"items,omitempty"`
-	}
-	if strictJSON(body, &batch) != nil || len(batch.Items) < 1 || len(batch.Items) > server.MaxBatchItems {
-		return nil, hintErr(fmt.Sprintf("--file must contain a JSON batch with 1..%d items", server.MaxBatchItems))
-	}
-	for i, item := range batch.Items {
-		switch item.Op {
-		case "create":
-			if item.TemplateID == "" || item.TimeoutSeconds < 0 {
-				return nil, hintErr(fmt.Sprintf("items[%d]: create needs templateID and a nonnegative timeoutSeconds", i))
-			}
-		case "rewind", "delete":
-			if !nodeagent.ValidRewindSandboxID(item.SandboxID) {
-				return nil, hintErr(fmt.Sprintf("items[%d]: invalid sandboxID", i))
-			}
-			if item.Op == "rewind" && !nodeagent.ValidRewindStepName(item.Step) {
-				return nil, hintErr(fmt.Sprintf("items[%d]: rewind needs a valid step", i))
-			}
-		default:
-			return nil, hintErr(fmt.Sprintf("items[%d].op must be create, rewind, or delete", i))
-		}
+	var batch server.BatchRequest
+	if strictJSON(body, &batch) != nil || !batch.Valid() {
+		return nil, hintErr(fmt.Sprintf("--file must contain a JSON batch with 1..%d valid operations", server.MaxBatchItems))
 	}
 	return body, nil
 }

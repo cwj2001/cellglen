@@ -15,7 +15,7 @@ import (
 
 func TestCreateEgressSelectors(t *testing.T) {
 	for _, body := range []string{
-		`{}`, `{"allow_internet_access":false}`, `{"allow_internet_access":true}`,
+		`{}`, `{"allow_internet_access":false}`, `{"allow_internet_access":true}`, `{"allowInternetAccess":false}`,
 		`{"network":{}}`, `{"network":{"allowOut":["203.0.113.1","2001:db8::/32"],"denyOut":["0.0.0.0/0"]}}`,
 		`{"allow_internet_access":false,"network":{"allowOut":["203.0.113.1"]}}`,
 		`{"network":{"allowPublicTraffic":false,"allowOut":["198.18.47.2"]}}`,
@@ -38,6 +38,7 @@ func TestCreateEgressSelectors(t *testing.T) {
 		`{"network":{"rules":[]}}`, `{"network":{"maskRequestHost":true}}`, `{"network":{"httpsPorts":[443]}}`,
 		`{"network":{"allowOut":[],"allowOut":["203.0.113.1"]}}`,
 		`{"allow_internet_access":false,"allow_internet_access":true}`, `{"Network":{}}`,
+		`{"allowInternetAccess":false,"allow_internet_access":false}`, `{"allowInternetAccess":null}`,
 		`{"egress":{"mode":"deny"},"allow_internet_access":false}`,
 		`{"egress":{"mode":"deny","domains":[{"domain":"api.example.com","protocol":"tcp","ports":[[443,443]]}]}}`,
 	} {

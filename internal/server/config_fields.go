@@ -163,6 +163,16 @@ func (cfg *Config) defaultControllerIdentity() {
 	}
 }
 
+const defaultMaxForkConcurrency = 4
+const maxForkConcurrency = 16
+
+func (cfg *Config) forkConcurrency() int {
+	if cfg.MaxForkConcurrency == 0 {
+		return defaultMaxForkConcurrency
+	}
+	return cfg.MaxForkConcurrency
+}
+
 // NormalizeConfigFields applies controller defaults and validates configuration
 // fields without reading referenced files or constructing runtime resources.
 func NormalizeConfigFields(cfg Config) (Config, error) {
@@ -210,6 +220,10 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	}
 	if cfg.PlacementProfile != "" && cfg.PlacementProfile != "capacity-v1" {
 		return cfg, errors.New("placementProfile must be empty or capacity-v1")
+	}
+	cfg.MaxForkConcurrency = cfg.forkConcurrency()
+	if cfg.MaxForkConcurrency < 1 || cfg.MaxForkConcurrency > maxForkConcurrency {
+		return cfg, errors.New("maxForkConcurrency must be between 1 and 16")
 	}
 	if cfg.AutoPauseRetentionSeconds < 0 {
 		return cfg, errors.New("autoPauseRetentionSeconds must not be negative")

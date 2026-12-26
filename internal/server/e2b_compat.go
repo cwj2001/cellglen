@@ -394,7 +394,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		reject(w, 503, "sandbox identity unavailable")
 		return
 	}
-	command.AutoPause = request.AutoPause != nil && *request.AutoPause
+	request.applyLifecycle(&command)
 	command.Placement = request.NodeSelector.requiredPlacement()
 	command.Deterministic = request.Deterministic
 	command.StorageMode = storageMode
@@ -490,10 +490,9 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	const maxForkConcurrency = 2
 	results := make([]map[string]any, count)
 	created := make([]observability.RuntimeEvent, count)
-	sem := make(chan struct{}, min(count, maxForkConcurrency))
+	sem := make(chan struct{}, min(count, s.cfg.forkConcurrency()))
 	var wg sync.WaitGroup
 	for idx := range count {
 		wg.Add(1)
@@ -652,7 +651,7 @@ func (s *sandboxGateway) e2bMetrics(w http.ResponseWriter, r *http.Request) {
 // e2bTemplates implements E2B v2.55.0 GET /v2/templates -> 200 Template[].
 func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 	catalog, builds, err := s.visibleTemplates(r.Context(), true)
-	if err != nil && (len(catalog.Templates) == 0 || r.URL.Path == "/v3/templates") {
+	if err != nil && len(catalog.Templates) == 0 {
 		templateBuildError(w, err)
 		return
 	}

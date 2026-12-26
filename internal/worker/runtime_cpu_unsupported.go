@@ -54,6 +54,8 @@ func (*RuntimeCPURun) Retire() error { return ErrRuntimeCPUUnsupported }
 
 func (*RuntimeCPURun) Close() error { return ErrRuntimeCPUUnsupported }
 
+func (*RuntimeCPURun) memoryBytes(RuntimeCPUReceipt) (uint64, bool) { return 0, false }
+
 func (*RuntimeCPURun) sampleSandboxCgroup(context.Context, RuntimeCPUReceipt) (SandboxCgroupMetrics, bool, error) {
 	return SandboxCgroupMetrics{}, false, ErrRuntimeCPUUnsupported
 }

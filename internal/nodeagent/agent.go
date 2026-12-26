@@ -66,6 +66,7 @@ type Agent struct {
 	stopVolumePublish            context.CancelFunc
 	volumeRenewals               volumeRenewalObservations
 	demoter                      atomic.Pointer[TieredDemoter]
+	demotionUsage                atomic.Pointer[demotionUsageCache]
 	foregroundCreates            atomic.Int64
 	balloon                      *BalloonReclaimController
 	psiMu                        sync.Mutex // Serialize sampling and replacement without blocking admission.

@@ -169,8 +169,8 @@ func (s *sandboxGateway) prewarm(w http.ResponseWriter, r *http.Request) {
 	case !isSuspendedState(i.State) && i.State != "unknown" && i.State != "suspension-pending":
 		s.instanceError(w, nodeagent.ErrConflict)
 		return
-	case !i.AutoPause:
-		reject(w, http.StatusConflict, "sandbox does not have autoPause; resume it explicitly")
+	case !i.TrafficAutoResume():
+		reject(w, http.StatusConflict, "sandbox does not have traffic auto-resume; resume it explicitly")
 		return
 	}
 	_, local := node.service.(trafficWakeService)

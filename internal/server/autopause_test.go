@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -313,12 +314,18 @@ func TestAutoPauseHTTPExpiryAndConcurrentTraffic(t *testing.T) {
 		t.Run(route, func(t *testing.T) {
 			t.Parallel()
 			f, e := autoPauseHTTPFixture(t, route == "/sandboxes")
-			created := f.request(f.public, "POST", route, `{"templateID":"base","autoPause":true,"timeout":2}`, nil, 201)
+			resume := `{"enabled":true}`
+			if route == "/sandboxes" {
+				resume = "true"
+			}
+			created := f.request(f.public, "POST", route, `{"templateID":"base","autoPause":true,"autoResume":`+resume+`,"timeout":2}`, nil, 201)
 			id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
 			path := "/sandboxes/" + id
 			initial := f.request(f.public, "GET", path, "", nil, 200)
 			listed := suspensionList(t, f, "")
-			if initial["autoPause"] != true || initial["state"] != "running" || len(listed) != 1 || listed[0]["sandboxID"] != id || listed[0]["autoPause"] != true {
+			lifecycle, _ := initial["lifecycle"].(map[string]any)
+			if initial["autoPause"] != true || initial["state"] != "running" || lifecycle["onTimeout"] != "pause" || lifecycle["autoResume"] != true ||
+				len(listed) != 1 || listed[0]["sandboxID"] != id || listed[0]["autoPause"] != true || !reflect.DeepEqual(listed[0]["lifecycle"], lifecycle) {
 				t.Fatal("autoPause not exposed by info and list")
 			}
 			waitHTTPAutoPause(t, f, id, "hibernated")
@@ -329,7 +336,7 @@ func TestAutoPauseHTTPExpiryAndConcurrentTraffic(t *testing.T) {
 				}
 			}
 			hib := f.request(f.public, "GET", path, "", nil, 200)
-			if hib["state"] != "hibernated" || hib["autoPause"] != true || e.restores.Load() != 0 {
+			if hib["state"] != "paused" || hib["cellglenState"] != "hibernated" || hib["autoPause"] != true || e.restores.Load() != 0 {
 				t.Fatal("unauthorized request woke the retained sandbox")
 			}
 			start := make(chan struct{})
@@ -405,8 +412,12 @@ func TestAutoPauseGetHostWebSocketAndSignedFiles(t *testing.T) {
 			suspend := func(op string) {
 				t.Helper()
 				paused := f.request(f.public, "POST", "/v1/sandboxes/"+id+"/suspend", `{"level":"hibernate","operationID":"`+op+`"}`, nil, 200)
-				if paused["state"] != "hibernated" || paused["domain"] != domain || paused["autoPause"] != true {
-					t.Fatal("hibernated descriptor lost routing or wake policy")
+				if paused["state"] != "hibernated" || paused["cellglenState"] != nil {
+					t.Fatal("native suspend did not preserve authoritative hibernation state")
+				}
+				info := f.request(f.public, "GET", "/v2/sandboxes/"+id, "", nil, 200)
+				if info["state"] != "paused" || info["cellglenState"] != "hibernated" || info["domain"] != domain || info["autoPause"] != true {
+					t.Fatal("hibernated SDK descriptor lost routing or wake policy")
 				}
 			}
 			suspend("upload")
@@ -560,7 +571,9 @@ func TestAutoPauseHTTPDisabledExpiryAndManualPause(t *testing.T) {
 			paused := f.request(f.public, "POST", "/v1"+path+"/suspend", `{"level":"resident","operationID":"manual"}`, nil, 200)
 			status, body, err := autoPauseHTTPData(f, id, created["envdAccessToken"].(string), "GET", "seed", "")
 			info := f.request(f.public, "GET", path, "", nil, 200)
-			if err != nil || status != 502 || !strings.Contains(body, "sandbox was not found") || paused["autoPause"] != false || info["autoPause"] != false || info["state"] != "paused" {
+			lifecycle, _ := info["lifecycle"].(map[string]any)
+			if err != nil || status != 502 || !strings.Contains(body, "sandbox was not found") || paused["autoPause"] != false || info["autoPause"] != false || info["state"] != "paused" ||
+				lifecycle["onTimeout"] != "kill" || lifecycle["autoResume"] != false {
 				t.Fatalf("disabled sandbox woke on traffic: status=%d err=%v", status, err)
 			}
 			resumed := f.request(f.public, "POST", "/v1"+path+"/resume", `{"operationID":"explicit"}`, nil, 200)
@@ -592,17 +605,28 @@ func TestAutoPauseHTTPRestoreAndDeleteHibernation(t *testing.T) {
 				result := f.request(f.public, "POST", route, body, nil, 201)
 				f.request(f.public, "DELETE", "/sandboxes/"+result["sandboxID"].(string), "", nil, 204)
 			}
-			for _, param := range []string{`"autoResume":true`, `"autoPauseMemory":"true"`, `"autoPauseMemory":1`, `"iam":{}`, `"mcp":{}`} {
+			for _, param := range []string{`"autoResume":{"enabled":true,"other":1}`, `"autoPauseMemory":"true"`, `"autoPauseMemory":1`, `"iam":{}`, `"mcp":{}`} {
 				f.request(f.public, "POST", route, `{"templateID":"`+template+`","autoPause":true,`+param+`}`, nil, 400)
 			}
 		}
 	}
+	wakeEnabled := f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"`+id+`","autoPause":true,"autoResume":{"enabled":true}}`, nil, 201)
+	wakePath := "/sandboxes/" + wakeEnabled["sandboxID"].(string)
+	wakeInfo := f.request(f.public, "GET", wakePath, "", nil, 200)
+	wakeLifecycle, _ := wakeInfo["lifecycle"].(map[string]any)
+	if wakeLifecycle["autoResume"] != true {
+		t.Fatal("snapshot restore did not accept explicit auto-resume")
+	}
+	f.request(f.public, "DELETE", wakePath, "", nil, 204)
 	restored := f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"`+id+`","autoPause":true,"autoResume":{"enabled":false}}`, nil, 201)
 	path = "/sandboxes/" + restored["sandboxID"].(string)
 	f.request(f.public, "DELETE", "/v1/snapshots/"+id, "", nil, 204)
-	hib := f.request(f.public, "POST", "/v1"+path+"/suspend", `{"level":"hibernate","operationID":"explicit"}`, nil, 200)
-	if hib["autoPause"] != true || hib["state"] != "hibernated" {
-		t.Fatal("restored instance lost autoPause")
+	native := f.request(f.public, "POST", "/v1"+path+"/suspend", `{"level":"hibernate","operationID":"explicit"}`, nil, 200)
+	hib := f.request(f.public, "GET", path, "", nil, 200)
+	lifecycle, _ := hib["lifecycle"].(map[string]any)
+	if native["state"] != "hibernated" || hib["autoPause"] != true || hib["state"] != "paused" || hib["cellglenState"] != "hibernated" ||
+		lifecycle["onTimeout"] != "pause" || lifecycle["autoResume"] != false {
+		t.Fatal("restored instance lost its lifecycle or hibernation state")
 	}
 	f.request(f.public, "DELETE", path, "", nil, 204)
 	f.request(f.public, "GET", path, "", nil, 404)

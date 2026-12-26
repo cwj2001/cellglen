@@ -16,6 +16,12 @@ func decodeEgressFields(fields map[string]json.RawMessage) (egress.Request, erro
 			projection[key] = raw
 		}
 	}
+	if raw, ok := fields["allowInternetAccess"]; ok {
+		if _, duplicate := projection["allow_internet_access"]; duplicate {
+			return egress.Request{}, errCreateIntentShape
+		}
+		projection["allow_internet_access"] = raw
+	}
 	raw, err := json.Marshal(projection)
 	if err != nil {
 		return egress.Request{}, err
@@ -24,12 +30,19 @@ func decodeEgressFields(fields map[string]json.RawMessage) (egress.Request, erro
 }
 
 func (r *createRequest) UnmarshalJSON(data []byte) error {
-	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "sharedDirs", "httpPorts", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations", "deterministic")
+	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "sharedDirs", "httpPorts", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "allowInternetAccess", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations", "deterministic")
 	if err != nil {
 		return err
 	}
+	return r.decodeFields(data, fields)
+}
+
+func (r *createRequest) decodeFields(data []byte, fields map[string]json.RawMessage) error {
 	type value createRequest
-	var decoded value
+	var decoded struct {
+		value
+		AllowInternetAccess *bool `json:"allowInternetAccess"`
+	}
 	// Never turn a misspelled constraint or rollout option into a default.
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
@@ -50,6 +63,7 @@ func (r *createRequest) UnmarshalJSON(data []byte) error {
 			decoded.NodeSelector = nil
 		}
 	}
+	var err error
 	if _, present := fields["httpPorts"]; present {
 		if _, conflict := decoded.Metadata[guestproxy.HTTPPortsMetadata]; conflict || decoded.HTTPPorts == nil {
 			return errCreateIntentShape
@@ -86,9 +100,12 @@ func (r *createRequest) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
+	if decoded.AllowInternetAccess != nil {
+		decoded.AllowInternet = decoded.AllowInternetAccess
+	}
 	decoded.egress = policy
 	decoded.networkRules = networkRules
-	*r = createRequest(decoded)
+	*r = createRequest(decoded.value)
 	return nil
 }
 

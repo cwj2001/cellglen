@@ -1165,9 +1165,9 @@ func TestMissingVersionHTTPRefusesWithoutMutationOrCredentialDisclosure(t *testi
 	f.request(f.public, "GET", "/sandboxes/"+accepted.ID, "", nil, 404)
 }
 
-func TestMissingVersionListRefusesBeforePaginationOrPartialOutput(t *testing.T) {
+func TestMissingVersionListKeepsHealthyPage(t *testing.T) {
 	f := newControllerHTTPFixtureWithCapacity(t, nil, 1, 2)
-	f.create(201)
+	ready := f.create(201)
 	f.engines[0].mu.Lock()
 	f.engines[0].version = ""
 	f.engines[0].mu.Unlock()
@@ -1179,9 +1179,11 @@ func TestMissingVersionListRefusesBeforePaginationOrPartialOutput(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
-	var result map[string]any
-	if err = json.NewDecoder(response.Body).Decode(&result); err != nil || response.StatusCode != 409 || result["code"] != float64(409) || response.Header.Get("X-Next-Token") != "" || response.Header.Get("X-Total-Running") != "" {
-		t.Fatalf("list emitted a partial descriptor page: status=%d result=%+v err=%v", response.StatusCode, result, err)
+	var rows []map[string]any
+	if err = json.NewDecoder(response.Body).Decode(&rows); err != nil || response.StatusCode != 200 || len(rows) != 1 ||
+		rows[0]["sandboxID"] != ready["sandboxID"] || rows[0]["envdVersion"] != ready["envdVersion"] ||
+		response.Header.Get("X-Next-Token") == "" || response.Header.Get("X-Total-Running") != "2" {
+		t.Fatalf("healthy page was lost: status=%d rows=%+v err=%v", response.StatusCode, rows, err)
 	}
 }
 
@@ -1243,114 +1245,66 @@ func TestMissingRestoreVersionRefusesDescriptorWithoutUndoingNativeSuccess(t *te
 
 func TestAutoResumeUnsupported(t *testing.T) {
 	for _, tc := range []struct {
-		raw  string
-		want bool
+		option               string
+		autoPause, supported bool
+		disable              bool
 	}{
-		{"", false},
-		{"null", false},
-		{"false", false},
-		{`{"enabled":false}`, false},
-		{` { "enabled" : false } `, false},
-		{"true", true},
-		{`{"enabled":true}`, true},
-		{`{"ENABLED":false}`, true},
-		{`{"enabled":true,"enabled":false}`, true},
-		{`{"enabled":null}`, true},
-		{`{"enabled":false,"extra":1}`, true},
-		{`{}`, true},
-		{`"false"`, true},
-		{`{"enabled":false}{}`, true},
+		{"null", false, true, false},
+		{"false", false, true, false},
+		{`{"enabled":false}`, false, true, false},
+		{` { "enabled" : false } `, true, true, true},
+		{"false", true, true, true},
+		{"true", true, true, false},
+		{`{"enabled":true}`, true, true, false},
+		{"true", false, false, false},
+		{`{"enabled":true}`, false, false, false},
+		{`{"ENABLED":false}`, true, false, false},
+		{`{"enabled":true,"enabled":false}`, true, false, false},
+		{`{"enabled":null}`, true, false, false},
+		{`{"enabled":false,"extra":1}`, true, false, false},
+		{`{}`, true, false, false},
+		{`"false"`, true, false, false},
 	} {
-		if got := autoResumeUnsupported(json.RawMessage(tc.raw)); got != tc.want {
-			t.Fatalf("autoResumeUnsupported(%q) = %v, want %v", tc.raw, got, tc.want)
+		var req createRequest
+		body := fmt.Sprintf(`{"autoPause":%t,"autoResume":%s}`, tc.autoPause, tc.option)
+		supported := json.Unmarshal([]byte(body), &req) == nil && !req.unsupportedOverrides()
+		if supported != tc.supported {
+			t.Errorf("%s: supported=%t, want %t", body, supported, tc.supported)
 		}
-	}
-	var req createRequest
-	if err := json.Unmarshal([]byte(`{"templateID":"base","timeout":60,"autoPause":false,"autoResume":{"enabled":false}}`), &req); err != nil {
-		t.Fatalf("createRequest unmarshal failed: %v", err)
-	}
-	if (req.AutoPause != nil && *req.AutoPause) || autoResumeUnsupported(req.AutoResume) {
-		t.Fatalf("expected no-op autoPause/autoResume false to be accepted")
-	}
-
-	// Postgres-free HTTP handler verification against POST /v2/sandboxes.
-	node, _ := startLocalMultiTemplateNode(t, "local", "local-autoresume", "base", []worker.TemplateConfig{
-		{ID: "base", CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256},
-	}, 43200, 4)
-	router := newExecutionRouter(time.Minute)
-	router.cluster = "local-autoresume"
-	if err := router.install(node); err != nil {
-		t.Fatal(err)
-	}
-	start, ok := router.beginObservation(node)
-	if !ok || !router.recordObservation(node, node.info, router.cluster, start) {
-		t.Fatal("failed to record local node observation")
-	}
-	gateway := &sandboxGateway{
-		cfg: Config{
-			ManagementBodyTimeoutSeconds: 2,
-			ClusterID:                    "local-autoresume",
-			TemplateID:                   "base",
-			DefaultStorageMode:           "none",
-			DefaultTimeoutSeconds:        300,
-			MaxTimeoutSeconds:            600,
-		},
-		router:   router,
-		bindings: map[string]core.Storage{},
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v2/sandboxes", gateway.managementInput(gateway.create))
-	mux.HandleFunc("DELETE /sandboxes/{id}", gateway.kill)
-	for _, body := range []string{
-		`{"templateID":"base","timeout":60,"envVars":{"PRIVATE":"retained"},"autoPause":false,"autoResume":{"enabled":false}}`,
-		`{"templateID":"base","timeout":60,"envVars":{"PRIVATE":"retained"},"autoResume":false}`,
-		`{"templateID":"base","timeout":60,"envVars":{"PRIVATE":"retained"},"autoResume":null}`,
-	} {
-		created := gatewayRequestJSON(t, mux, http.MethodPost, "/v2/sandboxes", body, http.StatusCreated)
-		id, _ := created["sandboxID"].(string)
-		if id == "" {
-			t.Fatalf("expected sandboxID for %s, got %v", body, created)
+		if supported {
+			var command nodeagent.CreateRequest
+			req.applyLifecycle(&command)
+			if command.AutoPause != tc.autoPause || command.DisableAutoResume != tc.disable {
+				t.Errorf("%s: pause=%t disableAutoResume=%t", body, command.AutoPause, command.DisableAutoResume)
+			}
 		}
-		gatewayRequestJSON(t, mux, http.MethodDelete, "/sandboxes/"+id, "", http.StatusNoContent)
-	}
-	for _, body := range []string{
-		`{"templateID":"base","timeout":60,"autoResume":{"enabled":true}}`,
-		`{"templateID":"base","timeout":60,"autoResume":true}`,
-		`{"templateID":"base","timeout":60,"autoResume":{"ENABLED":false}}`,
-		`{"templateID":"base","timeout":60,"autoResume":{"enabled":true,"enabled":false}}`,
-		`{"templateID":"base","timeout":60,"autoResume":{"enabled":null}}`,
-		`{"templateID":"base","timeout":60,"autoResume":{"enabled":false,"extra":1}}`,
-		`{"templateID":"base","timeout":60,"autoResume":{}}`,
-		`{"templateID":"base","timeout":60,"autoResume":"false"}`,
-	} {
-		gatewayRequestJSON(t, mux, http.MethodPost, "/v2/sandboxes", body, http.StatusBadRequest)
 	}
 }
 
-func TestCreateAcceptsNoOpAutoResumeFalseAndRejectsEnabled(t *testing.T) {
-	f := newControllerHTTPFixtureWithCapacity(t, nil, 1, 2)
-	for _, body := range []string{
-		`{"templateID":"test","timeout":60,"envVars":{"PRIVATE":"retained"},"autoPause":false,"autoResume":{"enabled":false}}`,
-		`{"templateID":"test","timeout":60,"envVars":{"PRIVATE":"retained"},"autoResume":false}`,
-		`{"templateID":"test","timeout":60,"envVars":{"PRIVATE":"retained"},"autoResume":null}`,
-	} {
-		created := f.request(f.public, "POST", "/v2/sandboxes", body, nil, 201)
-		id, _ := created["sandboxID"].(string)
-		if id == "" {
-			t.Fatalf("expected sandboxID for %s, got %v", body, created)
-		}
-		f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
-	}
-	for _, body := range []string{
-		`{"templateID":"test","timeout":60,"autoResume":{"enabled":true}}`,
-		`{"templateID":"test","timeout":60,"autoResume":true}`,
-		`{"templateID":"test","timeout":60,"autoResume":{"ENABLED":false}}`,
-		`{"templateID":"test","timeout":60,"autoResume":{"enabled":true,"enabled":false}}`,
-		`{"templateID":"test","timeout":60,"autoResume":{"enabled":null}}`,
-		`{"templateID":"test","timeout":60,"autoResume":{"enabled":false,"extra":1}}`,
-		`{"templateID":"test","timeout":60,"autoResume":{}}`,
-		`{"templateID":"test","timeout":60,"autoResume":"false"}`,
-	} {
-		f.request(f.public, "POST", "/v2/sandboxes", body, nil, 400)
+func TestAutoResumeFalseDoesNotWakeSuspendedSandbox(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remote=%t", remote), func(t *testing.T) {
+			t.Parallel()
+			f, engine := autoPauseHTTPFixture(t, remote)
+			created := f.request(f.public, "POST", "/v2/sandboxes", `{"autoPause":true,"autoResume":{"enabled":false},"timeout":2}`, nil, 201)
+			id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
+			waitHTTPAutoPause(t, f, id, "hibernated")
+
+			status, _, err := autoPauseHTTPData(f, id, token, "GET", "seed", "")
+			if err != nil || status < 400 || engine.restores.Load() != 0 {
+				t.Fatalf("disabled traffic resumed the sandbox: status=%d, restores=%d, err=%v", status, engine.restores.Load(), err)
+			}
+			f.request(f.public, "POST", "/v2/sandboxes/"+id+"/prewarm", "", nil, 409)
+			info := f.request(f.public, "GET", "/v2/sandboxes/"+id, "", nil, 200)
+			lifecycle, _ := info["lifecycle"].(map[string]any)
+			if info["state"] != "paused" || info["cellglenState"] != "hibernated" || info["autoPause"] != true ||
+				lifecycle["onTimeout"] != "pause" || lifecycle["autoResume"] != false {
+				t.Fatalf("disabled traffic policy was not reflected after expiry: %v", info)
+			}
+			resumed := f.request(f.public, "POST", "/v1/sandboxes/"+id+"/resume", `{"operationID":"manual-resume"}`, nil, 200)
+			if resumed["state"] != "running" || resumed["envdAccessToken"] != token {
+				t.Fatal("disabling traffic wake prevented an explicit resume")
+			}
+		})
 	}
 }

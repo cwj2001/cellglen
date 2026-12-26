@@ -113,7 +113,7 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 - **`metadata` / `envVars`**: up to `64` entries each; keys `1..128` bytes (`envVars` keys match `[A-Za-z_][A-Za-z0-9_]{0,127}`), values up to `4096` bytes without NUL.
 - **`autoPause`**: optional boolean (`false` by default). When `true`, lease expiry automatically hibernates the sandbox (falling back to resident `paused` if `maxSnapshots` is full) for `autoPauseRetentionSeconds` (default 30 days) instead of deleting it, and incoming authenticated data-plane traffic wakes it via a `singleflight`-coalesced same-identity resume.
 - **`tcpPorts`**: optional array of distinct guest ports (`1..65535`, excluding `49983`) exposed through the authenticated [raw TCP tunnel](#raw-tcp-tunnels-tcpports). The grant is bound to the new sandbox ID: snapshots and forks do not inherit it, and snapshot restore cannot set it (`400`).
-- **E2B SDK fields**: `secure` and `autoPauseMemory` are accepted. Non-null `iam` or `mcp` and enabled or malformed `autoResume` (no-op `false`, `null`, and `{"enabled": false}` are accepted) return `400`.
+- **E2B SDK fields**: `secure` and `autoPauseMemory` are accepted. Set `autoResume` to `true` or `{"enabled":true}` with `autoPause: true`. Explicit `false` or `{"enabled":false}` keeps timeout suspension but disables traffic wake; manual resume still works. Non-null `iam` or `mcp`, unsupported options, and enabling auto-resume without auto-pause return `400`. Sandbox details include `lifecycle.onTimeout` (`pause` or `kill`) and `lifecycle.autoResume`.
 - **Retries and `Idempotency-Key`**: without a key, each `POST /sandboxes` or `POST /v2/sandboxes` is independent, so set SDK `retries: 0` and do not retry after a lost reply. With a caller-generated key (`1..128` printable ASCII characters, else `400`), identical request bytes and create mode replay the original `201` or `202` response; a different body or mode returns `409`. Failures are not cached as successful admissions. Controllers sharing a PostgreSQL schema (`postgresDsnFile`) share the replay for `10m`, including across restarts. Without PostgreSQL, the cache is local to one controller process (`10m`, up to `8,192` keys). Do not rely on deduplication after expiry or eviction.
 
 If a keyed create timed out after selecting an owner, retry the same bytes and key to reach that owner. Unresolved bindings expire after the longer of one hour or twice the worker operation timeout. Under pressure a local cache evicts settled entries before refusing new keys. Never treat an expired key as proof the original guest is absent.
@@ -254,7 +254,8 @@ Names, capture order, generation and the active step survive a node-agent restar
 }
 ```
 
-- `create` requires `templateID`; `timeoutSeconds` (nonnegative) and string-valued `metadata` are optional. `rewind` requires `sandboxID` and `step`. `delete` requires `sandboxID`. Do not target the same sandbox twice.
+- `create` requires `templateID`. Optional fields are `timeoutSeconds` (nonnegative), `metadata`, `envVars`, `egress`, `network`, `allowInternetAccess` (or `allow_internet_access`, not both), `volumes`, `sharedDirs`, `httpPorts`, `tcpPorts`, `nodeSelector`, `tolerations`, and `autoPause`. The same create constraints apply; for example, an explicit `httpPorts: []` closes every app port.
+- `rewind` requires `sandboxID` and `step`. `delete` requires `sandboxID`. Do not target the same sandbox twice.
 - Invalid input returns `400` before any item runs. Valid items run concurrently (up to `16` at a time), **not** as a transaction. The response contains `{results, succeeded, failed}` in input order. It returns `202` if at least one create item was accepted asynchronously; otherwise it returns `200`, even if some items failed.
 - Each result has `index` (zero-based), `op`, and HTTP `status`. A successful create (`201` synchronous or `202` asynchronous) returns `sandboxID`, `templateID`, `envdPort`, and `accessToken`. An async result also returns the state supplied by the create response, including on replay; it does not imply readiness. Rewind (`200`) returns `sandboxID`, `step`, and `generation`; delete (`204`) returns `sandboxID`. Failed items carry `error`. Check per-item outcomes before retrying.
 - A batch `Idempotency-Key` scopes replay by create-item index, not to the entire batch. Keep create items in the same positions on replay; rewind and delete are not covered by the key.
@@ -286,7 +287,9 @@ List query parameters (`GET /v2/sandboxes`):
 | `template` | Exact template ID |
 | `nextToken` | Opaque `X-Next-Token` from the previous page (keep same filters/order) |
 
-`X-Next-Token` is present when another page exists. `X-Total-Running` is returned only when the state selection includes `running` (including the default selection) and counts observed matching running sandboxes before pagination. In multi-node clusters, `GET /v2/sandboxes` omits workers whose catalogs are unreachable (so absence from a list is not confirmation of deletion), while a matching running sandbox missing `envdVersion` rejects the entire list with `409`. Pending, unknown, and terminal records are omitted.
+`X-Next-Token` is present when another page exists. `X-Total-Running` is returned only when the state selection includes `running` (including the default selection) and counts observed matching running sandboxes before pagination. Unreachable workers are omitted; absence is not confirmation of deletion. A row missing `envdVersion` carries a `warning` instead of failing the page. Pending, unknown, and terminal records are omitted.
+
+E2B views report both hibernation levels as `state: "paused"` and preserve `hibernated` or `remote-hibernated` in `cellglenState`. Native suspension responses retain the original state. Async `queued` and `starting` are not running.
 
 ## Template discovery
 
@@ -299,7 +302,7 @@ List query parameters (`GET /v2/sandboxes`):
 
 ## Online template builds
 
-Requires `templateBuild.enabled: true` on the controller (returns `501` when disabled). All routes require `X-API-KEY`.
+All routes require `X-API-KEY`. `GET /v3/templates` is a read-only catalog query even with builds disabled. Build and delete operations require `templateBuild.enabled: true` on the controller (`501` otherwise).
 
 | Method and path | Request / Query | Response |
 | --- | --- | --- |

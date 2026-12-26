@@ -150,6 +150,30 @@ func fcHibernationCacheBytes(diskMB, memMB int) (int64, error) {
 	return mem + fcDiffMaxStateBytes + bound(mem) + bound(disk) + fcCompressedLimit(fcDiffMaxStateBytes) + 4*fcDiffMaxMetaBytes, nil
 }
 
+// SandboxLocalBytes reports allocated, not logical, storage. Once hibernated,
+// the private compact capture replaces the live writable rootfs.
+func SandboxLocalBytes(home, sid, snapshotID string) (int64, bool) {
+	if !filepath.IsAbs(home) || !identifier.MatchString(sid) {
+		return 0, false
+	}
+	if snapshotID != "" {
+		if !identifier.MatchString(snapshotID) {
+			return 0, false
+		}
+		dir := filepath.Join(home, "snapshots", snapshotID)
+		if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+			return 0, false
+		}
+		size := fcSnapshotActualBytes(dir)
+		return size, size >= 0
+	}
+	var st unix.Stat_t
+	if unix.Lstat(filepath.Join(home, "vms", sid, "rootfs.ext4"), &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Blocks < 0 {
+		return 0, false
+	}
+	return st.Blocks * 512, true
+}
+
 // No published compact member is a reflink. Include block rounding and the
 // directory itself; a failed measurement must never release the reservation.
 func fcSnapshotActualBytes(dir string) int64 {

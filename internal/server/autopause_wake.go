@@ -79,7 +79,7 @@ func (t *tcpWakeTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 
 	// Release the relay connection before waiting, retaining the bounded
-	// refusal for callers whose sandbox has autoPause disabled.
+	// refusal for callers whose sandbox has traffic auto-resume disabled.
 	var body bytes.Buffer
 	if resp.Body != nil {
 		io.Copy(&body, io.LimitReader(resp.Body, 4096))
@@ -202,7 +202,7 @@ func (w wakeDataTarget) maybeWake(ctx context.Context, selected guestproxy.Reque
 		}
 		return false, nil
 	}
-	if !i.AutoPause || (!isSuspendedState(i.State) && i.State != "unknown" && i.State != "suspension-pending" && i.State != "running") {
+	if !i.TrafficAutoResume() || (!isSuspendedState(i.State) && i.State != "unknown" && i.State != "suspension-pending" && i.State != "running") {
 		return false, nil
 	}
 	ch := w.s.wakeGroup.DoChan(selected.ID, func() (any, error) {
@@ -240,7 +240,7 @@ func (w wakeDataTarget) resumeForTraffic(ctx context.Context, selected guestprox
 		if current.State == "running" {
 			return nil
 		}
-		if !current.AutoPause || !isSuspendedState(current.State) {
+		if !current.TrafficAutoResume() || !isSuspendedState(current.State) {
 			return nodeagent.ErrConflict
 		}
 		break

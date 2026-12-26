@@ -15,8 +15,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -302,10 +304,93 @@ func TestProcessStartSubscriberBackpressure(t *testing.T) {
 			}
 			total += len(ev.Data.Stdout)
 		}
-		if len(observer.queue) != capacity+1 || observer.queue[capacity].End == nil {
-			t.Fatal("slow Connect subscriber was not bounded or lost End")
+		if _, ok, err := observer.Next(t.Context()); ok || !errors.Is(err, errSubscriberOverflow) {
+			t.Fatalf("slow Connect subscriber: event=%v, err=%v; want overflow", ok, err)
 		}
 	})
+}
+
+func TestProcessConnectOverflowSendsErrorFrame(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		proc := &managedProcess{pid: 1, doneCh: make(chan struct{}), subscribers: make(map[*eventSubscriber]struct{})}
+		sub, _ := proc.subscribe()
+		go func() {
+			for range maxSubscriberQueueEvents + 1 {
+				proc.broadcast(ProcessEvent{KeepAlive: &KeepAliveEvent{}})
+			}
+			proc.finish(&ProcessEndEvent{Exited: true})
+		}()
+		synctest.Wait()
+		select {
+		case <-proc.doneCh:
+		default:
+			t.Fatal("overflowed subscriber blocked the process")
+		}
+
+		w := httptest.NewRecorder()
+		(&Server{}).streamProcessEvents(t.Context(), newConnectStreamWriter(w, codecJSON), proc.pid, sub, nil)
+		events, trailer := readAllConnectJSONFrames(t, w.Body)
+		streamErr, _ := trailer["error"].(map[string]any)
+		if len(events) != 1 || events[0].Event.Start == nil || streamErr["code"] != connectResourceExhausted {
+			t.Fatalf("events=%+v trailer=%+v; want Start followed by a Connect overflow error", events, trailer)
+		}
+	})
+}
+
+func TestProcessSIGTERMSignalsProcessGroup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+
+	leader := exec.CommandContext(ctx, "/bin/sleep", "30")
+	leader.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := leader.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer leader.Wait()
+	defer leader.Process.Kill()
+
+	child := exec.CommandContext(ctx, "/bin/sleep", "30")
+	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: leader.Process.Pid}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	defer func() {
+		if !waited {
+			_ = child.Process.Kill()
+			_ = child.Wait()
+		}
+	}()
+
+	proc := &managedProcess{pid: uint32(leader.Process.Pid), ownPgrp: true}
+	if err := proc.sendSignal(unix.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	err := child.Wait()
+	waited = true
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != unix.SIGTERM {
+		t.Fatalf("child wait = %v; want SIGTERM", err)
+	}
+}
+
+func TestProcessSIGTERMFallsBackToPIDWithoutGroup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	proc := &managedProcess{pid: uint32(cmd.Process.Pid), ownPgrp: true}
+	if err := proc.sendSignal(unix.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal(err)
+	}
+	var exit *exec.ExitError
+	if err := cmd.Wait(); !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != unix.SIGTERM {
+		t.Fatalf("wait = %v; want SIGTERM", err)
+	}
 }
 
 func TestProcessLeakedGrandchildTerminatesWithinStallTimeout(t *testing.T) {
@@ -377,7 +462,8 @@ func TestProcessExitInterruptsBlockedStdinWrite(t *testing.T) {
 	}
 	srv.procs.pipeDrain = pipeDrainConfig{stallTimeout: 75 * time.Millisecond, hardCap: 200 * time.Millisecond}
 	// Save stdin explicitly: a background job otherwise gets /dev/null.
-	// Keep it open even after the output drain closes the stdout reader.
+	// The grandchild must ignore group TERM and keep stdin open even after
+	// the output drain closes the stdout reader.
 	proc, sub, err := srv.procs.startProcess(startProcessOpts{
 		user:        u,
 		defaultDirs: t.TempDir(),
@@ -386,7 +472,7 @@ func TestProcessExitInterruptsBlockedStdinWrite(t *testing.T) {
 			Args: []string{"-c", `
 trap 'exit 0' TERM
 exec 3<&0
-(trap '' PIPE; while printf x; do sleep 0.02; done; exec sleep 30) <&3 3<&- 2>/dev/null &
+(trap '' PIPE TERM; while printf x; do sleep 0.02; done; exec sleep 30) <&3 3<&- 2>/dev/null &
 wait
 `},
 		}},

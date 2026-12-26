@@ -268,7 +268,7 @@ func TestSuspensionHTTPRemoteRefusesActualLocalHibernationAsSuccess(t *testing.T
 		t.Fatal("local substitution was reported as safe failure or disclosed a token")
 	}
 	info := f.request(f.public, "GET", "/sandboxes/"+id, "", nil, 200)
-	if info["state"] != "hibernated" || info["envdAccessToken"] != nil {
+	if info["state"] != "paused" || info["cellglenState"] != "hibernated" || info["envdAccessToken"] != nil {
 		t.Fatal("unknown remote outcome hid the actual local source")
 	}
 	if len(suspensionList(t, f, "?state=remote-hibernated")) != 0 || len(suspensionList(t, f, "?state=hibernated")) != 1 {
@@ -344,8 +344,10 @@ func TestSuspensionHTTPOriginalIdentityStatesAndNonwakingConnect(t *testing.T) {
 		for step, level := range levels {
 			op := []string{"first", "second", "third"}[cycle] + []string{"-a", "-b"}[step]
 			state := "paused"
+			var cellglenState any
 			if level == "hibernate" {
 				state = "hibernated"
+				cellglenState = state
 			}
 			body := `{"level":"` + level + `","operationID":"` + op + `"}`
 			for range 2 {
@@ -359,11 +361,11 @@ func TestSuspensionHTTPOriginalIdentityStatesAndNonwakingConnect(t *testing.T) {
 				f.request(f.public, "POST", path+"/resume", `{"operationID":"`+previous+`"}`, nil, 409)
 			}
 			info := f.request(f.public, "GET", "/sandboxes/"+id, "", nil, 200)
-			if info["state"] != state || info["startedAt"] != before["startedAt"] || info["endAt"] != before["endAt"] || info["envdAccessToken"] != nil {
+			if info["state"] != "paused" || info["cellglenState"] != cellglenState || info["startedAt"] != before["startedAt"] || info["endAt"] != before["endAt"] || info["envdAccessToken"] != nil {
 				t.Fatal("suspension changed original public identity or lease")
 			}
 			rows := suspensionList(t, f, "?state="+state)
-			if len(rows) != 1 || rows[0]["sandboxID"] != id || rows[0]["state"] != state || rows[0]["envdAccessToken"] != nil || len(suspensionList(t, f, "?state=running")) != 0 || len(suspensionList(t, f, "")) != 1 {
+			if len(rows) != 1 || rows[0]["sandboxID"] != id || rows[0]["state"] != "paused" || rows[0]["cellglenState"] != cellglenState || rows[0]["envdAccessToken"] != nil || len(suspensionList(t, f, "?state=running")) != 0 || len(suspensionList(t, f, "")) != 1 {
 				t.Fatal("suspension list projection or filter lost state")
 			}
 			f.request(f.public, "GET", "/files?path=suspension-retained", "", data, 502)
@@ -553,7 +555,7 @@ func TestSuspensionHTTPRemoteDetailsWithoutVersionDoNotGrantConnectionOrWake(t *
 	node.service = authority
 	for range 2 {
 		info := f.request(f.public, http.MethodGet, "/sandboxes/"+id, "", nil, http.StatusOK)
-		if info["state"] != "remote-hibernated" {
+		if info["state"] != "paused" || info["cellglenState"] != "remote-hibernated" {
 			t.Fatal("remote metadata did not retain authoritative stopped state")
 		}
 		for _, field := range []string{"clientID", "sandboxID", "templateID", "cpuCount", "memoryMB", "diskSizeMB", "startedAt", "endAt", "metadata", "allowInternetAccess"} {

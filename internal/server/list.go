@@ -136,7 +136,10 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 	var nextToken string
 	templateFilter := query.Get("template")
 	for _, instance := range instances {
-		if !states[instance.State] || (!after.IsZero() && instance.CreatedAt.Before(after)) || (templateFilter != "" && templateFilter != instance.TemplateID) {
+		// The SDK's paused filter includes both hibernated states. Native
+		// callers can still select either hibernation state explicitly.
+		matchesState := states[instance.State] || states["paused"] && isSuspendedState(instance.State)
+		if !matchesState || (!after.IsZero() && instance.CreatedAt.Before(after)) || (templateFilter != "" && templateFilter != instance.TemplateID) {
 			continue
 		}
 		matches := true
@@ -162,14 +165,6 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if len(output) == limit {
-			// Validate even rows beyond this page without allocating descriptors
-			// that will not be returned.
-			if instance.State == "running" {
-				if _, ok := instance.EnvdVersion(); !ok {
-					reject(w, http.StatusConflict, versionUnavailableMessage(instance, ""))
-					return
-				}
-			}
 			if !hasNext {
 				encoded, _ := json.Marshal(listCursor{Created: catalogTimestamp(last.CreatedAt), ID: last.ID, Order: order})
 				nextToken = base64.RawURLEncoding.EncodeToString(encoded)
@@ -182,12 +177,11 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 			last = instance
 			continue
 		}
-		details, ok := s.descriptor(instance, true)
-		if !ok {
-			reject(w, http.StatusConflict, versionUnavailableMessage(instance, ""))
-			return
+		row := s.e2bDetails(instance)
+		if instance.State == "running" && row["envdVersion"] == nil {
+			row["warning"] = "runtime_version_unavailable"
 		}
-		output = append(output, details)
+		output = append(output, row)
 		last = instance
 	}
 	if hasNext {

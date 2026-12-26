@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,12 +15,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 type e2bCompatMockService struct {
@@ -327,6 +330,11 @@ var _ nodeagent.SuspensionService = (*e2bCompatMockService)(nil)
 
 func newE2BCompatServer(t *testing.T) (*httptest.Server, *e2bCompatMockService, string) {
 	t.Helper()
+	return newE2BCompatServerWithForkLimit(t, 0)
+}
+
+func newE2BCompatServerWithForkLimit(t *testing.T, forkLimit int) (*httptest.Server, *e2bCompatMockService, string) {
+	t.Helper()
 	apiKey := "test-key"
 	hash := sha256.Sum256([]byte(apiKey))
 	clusterID := "e2b-compat"
@@ -352,6 +360,7 @@ func newE2BCompatServer(t *testing.T) (*httptest.Server, *e2bCompatMockService, 
 			DefaultStorageMode:           "none",
 			DefaultTimeoutSeconds:        300,
 			MaxTimeoutSeconds:            3600,
+			MaxForkConcurrency:           forkLimit,
 			ManagementBodyTimeoutSeconds: 10,
 			APIKeySHA256:                 hex.EncodeToString(hash[:]),
 		},
@@ -590,7 +599,7 @@ func TestE2BCompatCoreRoutes(t *testing.T) {
 	}
 	for _, override := range []string{
 		`"metadata":{"key":"value"}`, `"envVars":{"A":"b"}`, `"allow_internet_access":false`,
-		`"allow_internet_access":true`, `"network":{"allowOut":["1.1.1.1"]}`, `"egress":{"mode":"deny"}`,
+		`"allow_internet_access":true`, `"allowInternetAccess":false`, `"network":{"allowOut":["1.1.1.1"]}`, `"egress":{"mode":"deny"}`,
 		`"egress":{"credentialRoutes":["example"]}`,
 	} {
 		resp, raw = doE2BReq(t, srv, apiKey, http.MethodPost, "/v2/sandboxes", `{"templateID":"`+snapInfo.SnapshotID+`",`+override+`}`)
@@ -765,6 +774,70 @@ func TestAnonymousCreateFailureAndAbortReclaimsOrphan(t *testing.T) {
 			} else if len(removed) != 0 {
 				t.Fatalf("unexpected reclaim for %s: removed=%v", tc.name, removed)
 			}
+		})
+	}
+}
+
+func TestE2BForkConcurrency(t *testing.T) {
+	// Block all restores before the first one completes to measure the
+	// per-request limit without relying on response timing.
+	for _, tc := range []struct{ configured, want int }{{0, 4}, {1, 1}, {16, 16}, {-1, 0}, {17, 0}} {
+		t.Run(fmt.Sprint(tc.configured), func(t *testing.T) {
+			cfg, err := NormalizeConfigFields(Config{
+				Listen: "127.0.0.1:0", ManagementBodyTimeoutSeconds: 2, TemplateID: "base",
+				DefaultTimeoutSeconds: 300, MaxTimeoutSeconds: 600,
+				MaxInstances: 1, PortMin: 40000, PortMax: 40000, APIKeySHA256: strings.Repeat("a", 64),
+				MaxForkConcurrency: tc.configured,
+				Worker:             worker.Config{CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, OperationTimeoutSeconds: 2},
+			})
+			if tc.want == 0 {
+				if err == nil || !strings.Contains(err.Error(), "maxForkConcurrency") {
+					t.Fatalf("out-of-range concurrency: %v", err)
+				}
+				return
+			}
+			if err != nil || cfg.MaxForkConcurrency != tc.want {
+				t.Fatalf("fork limit=%d want=%d: %v", cfg.MaxForkConcurrency, tc.want, err)
+			}
+			srv, svc, key := newE2BCompatServerWithForkLimit(t, cfg.MaxForkConcurrency)
+			resp, raw := doE2BReq(t, srv, key, "POST", "/v2/sandboxes", `{"templateID":"base"}`)
+			var source struct{ SandboxID string }
+			if resp.StatusCode != 201 || json.Unmarshal(raw, &source) != nil || source.SandboxID == "" {
+				t.Fatalf("create source: %d %s", resp.StatusCode, raw)
+			}
+
+			synctest.Test(t, func(t *testing.T) {
+				const count = 20
+				entered := make(chan struct{}, count)
+				release := make(chan struct{})
+				svc.mu.Lock()
+				svc.onRestore = func(context.Context) error {
+					entered <- struct{}{}
+					<-release
+					return nil
+				}
+				svc.mu.Unlock()
+				req := httptest.NewRequest("POST", "/sandboxes/"+source.SandboxID+"/fork", strings.NewReader(`{"count":20}`))
+				req.Header.Set("X-API-KEY", key)
+				req.Header.Set("Content-Type", "application/json")
+				w := &createDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+				go srv.Config.Handler.ServeHTTP(w, req)
+				synctest.Wait()
+				if got := len(entered); got != tc.want {
+					t.Errorf("fork started %d concurrent restores, want %d", got, tc.want)
+				}
+				close(release)
+				synctest.Wait()
+				var results []struct{ Sandbox struct{ SandboxID string } }
+				if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &results) != nil || len(results) != count {
+					t.Fatalf("fork: %d %s", w.Code, w.Body)
+				}
+				for _, child := range results {
+					if child.Sandbox.SandboxID == "" {
+						t.Fatal("fork did not return every restored child")
+					}
+				}
+			})
 		})
 	}
 }

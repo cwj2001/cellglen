@@ -90,6 +90,7 @@ Controller, node-agent and data-gateway configs accept `managementBodyTimeoutSec
 | `maxTimeoutSeconds` | Required, at most `86400` | Maximum **per-request** timeout in seconds, not a command deadline or a total age limit. Repeated lease extensions can keep a sandbox running longer than this interval from creation. Must be positive and at least `defaultTimeoutSeconds`. |
 | `maxInstances` | Required, positive | Instance ceiling. RAM, CPU, slots, and optional disk quotas remain separate admission limits. |
 | `maxSnapshots` | `32` when zero | Positive snapshot limit used by the local execution authority and administrative snapshot policy. |
+| `maxForkConcurrency` | `4` when omitted or zero | Maximum concurrent creates for one E2B fork request (`1..16`). |
 | `maxAsyncQueued` | Local mode: `max(64, 4 * min(1024, maxInstances))` when omitted or zero | `0..4096`. Bounds queued async creates on the embedded execution node. For remote workers, configure the node field instead. |
 | `maxConcurrentGuestRequests` | Local mode: `256` when omitted or zero | Shared live node-to-guest HTTP request limit passed to the embedded Agent. Negative values are invalid; any positive integer is accepted. Remote mode rejects any nonzero value: configure the actual node instead. |
 | `autoPauseRetentionSeconds` | Local mode: `2592000` (30 days) when zero | Retention window in seconds for `autoPause` sandboxes after automatic hibernation/pause at lease expiry (`>= 0`). Remote mode rejects a nonzero value: configure on each execution node. |

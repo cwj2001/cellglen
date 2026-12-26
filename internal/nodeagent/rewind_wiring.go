@@ -232,7 +232,8 @@ func (b agentRewindBackend) SpawnFromStep(ctx context.Context, spec ForkSpawnSpe
 		ID: spec.SandboxID, OperationID: "stepfork:" + spec.SandboxID, TemplateID: src.TemplateID,
 		StorageMode: src.StorageMode, StorageBindingID: src.StorageBindingID,
 		TimeoutSeconds: min(86400, max(1, ttl, src.AutoPauseTimeoutSeconds)), AutoPause: src.AutoPause,
-		EnvVars: src.EnvVars, Metadata: src.Metadata, Deterministic: spec.Deterministic,
+		DisableAutoResume: src.DisableAutoResume,
+		EnvVars:           src.EnvVars, Metadata: src.Metadata, Deterministic: spec.Deterministic,
 	}
 	q := command{Operation: "restore", Key: "restore:" + req.OperationID, ID: snapID, Create: req.withRollout(&spec.Branch)}
 	out := b.executeWithStep(ctx, q, &stepRestore{source: src, engineRef: ref, accessToken: spec.AccessToken})

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
@@ -286,6 +287,7 @@ func TestBatchValidation(t *testing.T) {
 		{"create sandbox", `{"items":[{"op":"create","templateID":"base","sandboxID":"sb"}]}`},
 		{"create step", `{"items":[{"op":"create","templateID":"base","step":"s"}]}`},
 		{"negative timeout", `{"items":[{"op":"create","templateID":"base","timeoutSeconds":-1}]}`},
+		{"null timeout", `{"items":[{"op":"create","templateID":"base","timeoutSeconds":null}]}`},
 		{"missing step", `{"items":[{"op":"rewind","sandboxID":"sb"}]}`},
 		{"invalid step", `{"items":[{"op":"rewind","sandboxID":"sb","step":".bad"}]}`},
 		{"invalid rewind ID", `{"items":[{"op":"rewind","sandboxID":"a/b","step":"s"}]}`},
@@ -298,6 +300,20 @@ func TestBatchValidation(t *testing.T) {
 		{"delete metadata", `{"items":[{"op":"delete","sandboxID":"sb","metadata":{"k":"v"}}]}`},
 		{"delete null metadata", `{"items":[{"op":"delete","sandboxID":"sb","metadata":null}]}`},
 		{"delete timeout", `{"items":[{"op":"delete","sandboxID":"sb","timeoutSeconds":1}]}`},
+		{"conflicting internet aliases", `{"items":[{"op":"create","templateID":"base","allowInternetAccess":false,"allow_internet_access":true}]}`},
+		{"null internet access", `{"items":[{"op":"create","templateID":"base","allowInternetAccess":null}]}`},
+		{"invalid env var", `{"items":[{"op":"create","templateID":"base","envVars":{"bad-key":"v"}}]}`},
+		{"invalid network", `{"items":[{"op":"create","templateID":"base","network":{"allowOut":["*.com"]}}]}`},
+		{"invalid egress", `{"items":[{"op":"create","templateID":"base","egress":{"mode":"unknown"}}]}`},
+		{"invalid volume mount", `{"items":[{"op":"create","templateID":"base","volumes":[{"volumeId":"work","mountPath":"/"}]}]}`},
+		{"invalid shared mount", `{"items":[{"op":"create","templateID":"base","sharedDirs":[{"name":"data","guestPath":"/proc"}]}]}`},
+		{"null HTTP ports", `{"items":[{"op":"create","templateID":"base","httpPorts":null}]}`},
+		{"invalid TCP port", `{"items":[{"op":"create","templateID":"base","tcpPorts":[0]}]}`},
+		{"unknown selector field", `{"items":[{"op":"create","templateID":"base","nodeSelector":{"require":{"arch":"arm"}}}]}`},
+		{"invalid toleration", `{"items":[{"op":"create","templateID":"base","tolerations":[{"key":"zone","operator":"Exists","value":"east"}]}]}`},
+		{"invalid autoPause", `{"items":[{"op":"create","templateID":"base","autoPause":"true"}]}`},
+		{"delete create options", `{"items":[{"op":"create","templateID":"base"},{"op":"delete","sandboxID":"sb","autoPause":false}]}`},
+		{"rewind create options", `{"items":[{"op":"rewind","sandboxID":"sb","step":"a","sharedDirs":null}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) { invalid(t, batchPost(tc.body)) })
 	}
@@ -308,6 +324,32 @@ func TestBatchValidation(t *testing.T) {
 	}
 	f := &batchFake{}
 	batchHTTP(t, f.mux(), batchPost(valid+strings.Repeat(" ", (256<<10)-len(valid))), 200)
+}
+
+func TestBatchCreateSchedulingAndMountOptions(t *testing.T) {
+	for _, internetSpelling := range []string{"allowInternetAccess", "allow_internet_access"} {
+		f := &batchFake{}
+		body := `{"items":[{"op":"create","templateID":"base","` + internetSpelling + `":false,
+			"network":{"allowOut":["198.51.100.1"]},
+			"volumes":[{"volumeId":"work","mountPath":"/mnt/work","readOnly":true}],
+			"sharedDirs":[{"name":"data","guestPath":"/mnt/share","readOnly":true}],
+			"httpPorts":[],"tcpPorts":[9000],
+			"nodeSelector":{"matchLabels":{"zone":"east"}},
+			"tolerations":[{"key":"zone","value":"east"}],"autoPause":true}]}`
+		batchHTTP(t, f.mux(), batchPost(body), http.StatusOK)
+		if len(f.creates) != 1 {
+			t.Fatalf("valid options with %s did not create a sandbox", internetSpelling)
+		}
+		spec := f.creates[0]
+		if spec.AllowInternetAccess == nil || *spec.AllowInternetAccess || string(spec.Network) != `{"allowOut":["198.51.100.1"]}` ||
+			spec.AutoPause == nil || !*spec.AutoPause || spec.HTTPPorts == nil || len(spec.HTTPPorts) != 0 || !slices.Equal(spec.TCPPorts, []uint16{9000}) ||
+			spec.NodeSelector == nil || spec.NodeSelector.MatchLabels["zone"] != "east" ||
+			len(spec.Tolerations) != 1 || spec.Tolerations[0].Key != "zone" || spec.Tolerations[0].Value != "east" ||
+			len(spec.Volumes) != 1 || spec.Volumes[0] != (nodeagent.VolumeAttachmentRequest{VolumeID: "work", MountPath: "/mnt/work", ReadOnly: true}) ||
+			len(spec.SharedDirs) != 1 || spec.SharedDirs[0].Name != "data" || spec.SharedDirs[0].GuestPath != "/mnt/share" || !spec.SharedDirs[0].ReadOnly {
+			t.Fatalf("create operation lost validated options for %s: %+v", internetSpelling, spec)
+		}
+	}
 }
 
 func TestBatchConcurrency(t *testing.T) {
@@ -353,7 +395,7 @@ func TestBatchRoute(t *testing.T) {
 	path := "/v2/sandboxes/" + source + "/checkpoints/"
 	f.request(f.public, "POST", path+"step", `{"step":"s1"}`, nil, 201)
 	got := post(f.key, fmt.Sprintf(`{"items":[
-		{"op":"create","templateID":"base","timeoutSeconds":47,"metadata":{"run":"a"}},
+		{"op":"create","templateID":"base","timeoutSeconds":47,"metadata":{"run":"a"},"envVars":{"TEST_BATCH":"retained"},"egress":{"mode":"deny"},"httpPorts":[]},
 		{"op":"rewind","sandboxID":%q,"step":"s1"},
 		{"op":"delete","sandboxID":%q}
 	]}`, source, remove), 200)
@@ -362,7 +404,9 @@ func TestBatchRoute(t *testing.T) {
 		t.Fatalf("batch failed: %s", got)
 	}
 	created, err := f.app.owned(t.Context(), response.Results[0].SandboxID)
-	if err != nil || created.Metadata["run"] != "a" || created.ExpiresAt.Sub(created.CreatedAt) != 47*time.Second || created.AccessToken == "" {
+	if err != nil || created.Metadata["run"] != "a" || created.EnvVars["TEST_BATCH"] != "retained" ||
+		created.Metadata[guestproxy.HTTPPortsMetadata] != "[]" || len(created.Egress.Effective) != 0 ||
+		created.ExpiresAt.Sub(created.CreatedAt) != 47*time.Second || created.AccessToken == "" {
 		t.Fatalf("batch creation lost its options or identity: %v", err)
 	}
 	rewindAPITestJSON(t, got, fmt.Sprintf(`{"results":[
