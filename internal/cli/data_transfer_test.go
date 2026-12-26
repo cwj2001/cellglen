@@ -142,6 +142,46 @@ func TestCLIFilePutRefusesLinksAndSpecialFiles(t *testing.T) {
 	}
 }
 
+func TestCLIFilePullRejectsErrorTrailerAfterCompleteTar(t *testing.T) {
+	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-tar")
+		w.Header().Set("Trailer", "X-Cellglen-Tar-Error")
+		tw := tar.NewWriter(w)
+		if err := tw.WriteHeader(&tar.Header{Name: "entry", Mode: 0600, Size: 2}); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := tw.Write([]byte("ok")); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := tw.Close(); err != nil {
+			t.Error(err)
+			return
+		}
+		if r.URL.Query().Get("path") == "failed" {
+			w.Header().Set("X-Cellglen-Tar-Error", "archive failed")
+		}
+	})
+	handle := transferTestHandle(t, h)
+	for _, remote := range []string{"failed", "complete"} {
+		dir := filepath.Join(h.dir, remote)
+		exit, result, diag := h.runJSON("file", "pull", transferSandbox, remote, dir, "--handle", handle)
+		if got, err := os.ReadFile(filepath.Join(dir, "entry")); err != nil || string(got) != "ok" {
+			t.Fatalf("archive not extracted: %q, %v", got, err)
+		}
+		data, _ := result["data"].(map[string]any)
+		problem, _ := result["error"].(map[string]any)
+		if remote == "failed" {
+			if exit != 8 || problem["code"] != "archive_download_incomplete" || data["partialOutput"] != dir {
+				t.Fatalf("error trailer not reported: exit=%d result=%v diag=%s", exit, result, diag)
+			}
+		} else if exit != 0 || data["output"] != dir {
+			t.Fatalf("complete archive refused: exit=%d result=%v diag=%s", exit, result, diag)
+		}
+	}
+}
+
 func TestCLIFilePullRejectsUnsafeOrIncompleteArchives(t *testing.T) {
 	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
