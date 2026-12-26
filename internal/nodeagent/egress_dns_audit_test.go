@@ -148,6 +148,55 @@ func TestEgressDNSRefusalAuditReasonsAndDetach(t *testing.T) {
 	}
 }
 
+func TestEgressDNSRefusalAuditAfterNetworkUpdate(t *testing.T) {
+	h, base := autoPauseHarness(t, 12000, 12001)
+	engine := &updateNetworkTestEngine{domainLifecycleEngine: &domainLifecycleEngine{}, genByID: make(map[string]uint32)}
+	s := startRemoteSuspensionHarness(t, h, &struct {
+		*suspensionStateEngine
+		rulesPolicy
+		networkUpdateEngine
+	}{base, rulesPolicy{}, engine}, true)
+	a := h.agent
+	a.egressDNS.listen = loopbackDNSListen
+	i, err := s.Create(t.Context(), h.request())
+	mustOK(t, err)
+	update := func(name string) core.Instance {
+		t.Helper()
+		next, err := a.UpdateNetwork(t.Context(), UpdateNetworkRequest{
+			ID: i.ID, OperationID: name, Egress: egress.Request{NetworkPresent: true, AllowDomains: []string{name}},
+		})
+		mustOK(t, err)
+		return next
+	}
+	first := update("one.example.com")
+	birth := "birth-" + i.ID
+	a.egressDNS.mu.Lock()
+	addr := a.egressDNS.listeners[birth].listener.UDPAddr()
+	a.egressDNS.mu.Unlock()
+	next := update("two.example.com")
+	if first.Egress.Digest == next.Egress.Digest {
+		t.Fatal("network update did not change policy")
+	}
+
+	// Lose journal custody before detach. The original listener must refuse
+	// the query and attribute it to the last applied receipt, not the first.
+	_, err = a.journal.db.Exec("DELETE FROM authority WHERE key='egressSlot:1'")
+	mustOK(t, err)
+	if got := sendLoopbackUDP(t, addr, makeDNSQueryBytes(t, 42, "two.example.com")); got.RCode != dnsmessage.RCodeRefused {
+		t.Fatalf("unauthorized DNS response: %v", got.RCode)
+	}
+	a.detachEgressDNS(1, birth)
+	page, err := a.egressAudit.store.Query(t.Context(), i.ID, "", 10)
+	mustOK(t, err)
+	if len(page.Records) != 1 {
+		t.Fatalf("got %d DNS records, want one refusal", len(page.Records))
+	}
+	r := page.Records[0]
+	if r.DNS == nil || r.DNS.Reason != "unauthorized" || r.Birth != birth || r.Generation != 3 || r.PolicyDigest != next.Egress.Digest {
+		t.Fatalf("refusal attributed to the wrong network generation: %+v", r)
+	}
+}
+
 func newDNSAuditRecorder(t *testing.T) (*Agent, *egressaudit.Store) {
 	t.Helper()
 	dir := t.TempDir()

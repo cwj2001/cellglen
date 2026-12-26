@@ -29,7 +29,7 @@ type egressDNSBinding struct {
 	birth    string
 	helper   string
 	listener slotDNSListener
-	audit    dnsAuditIdentity
+	audit    dnsAuditIdentity // guarded by egressDNSRuntime.mu, including during drain
 }
 
 type egressDNSAuth struct {
@@ -340,18 +340,15 @@ func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, help
 	}
 	identity := a.dnsIdentity(auth.id, auth.owner, slot, auth.receipt)
 	if auth.id == "" {
-		// A listener can still be draining after the live receipt and map
-		// entry were removed. Its attached identity remains authoritative
-		// for refused observations, never for issuing new leases.
-		if len(attached) != 0 {
+		// Only for auditing refusals, never for issuing leases. The callback
+		// retains the same binding through listener publication and drain.
+		d.mu.Lock()
+		if entry := d.listeners[birth]; entry != nil && entry.slot == slot {
+			identity = entry.audit
+		} else if len(attached) != 0 {
 			identity = *attached[0]
-		} else {
-			d.mu.Lock()
-			if entry := d.listeners[birth]; entry != nil && entry.slot == slot {
-				identity = entry.audit
-			}
-			d.mu.Unlock()
 		}
+		d.mu.Unlock()
 	}
 	q, parseErr := egressdns.ParseQuery(wire, tcp)
 	a.recordDNSRefusal(identity, tcp, q, parseErr, "unauthorized")
@@ -565,6 +562,7 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 		return ErrClosed
 	}
 	if existing, ok := d.listeners[receipt.Birth]; ok && existing.id == id && existing.slot == slot {
+		existing.audit = a.dnsIdentity(id, instance.Owner.NodeID, slot, receipt)
 		d.mu.Unlock()
 		return nil
 	}
@@ -590,9 +588,12 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 	}
 
 	birth := receipt.Birth
-	identity := a.dnsIdentity(id, instance.Owner.NodeID, slot, receipt)
+	binding := &egressDNSBinding{
+		id: id, slot: slot, birth: birth, helper: helper,
+		audit: a.dnsIdentity(id, instance.Owner.NodeID, slot, receipt),
+	}
 	ln, err := listenFn(slot, func(qctx context.Context, wire []byte, tcp bool) ([]byte, error) {
-		return a.handleEgressDNSQuery(qctx, slot, birth, helper, wire, tcp, &identity)
+		return a.handleEgressDNSQuery(qctx, slot, birth, helper, wire, tcp, &binding.audit)
 	})
 	if err != nil {
 		return err
@@ -605,21 +606,19 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 		return ErrClosed
 	}
 	if existing, ok := d.listeners[birth]; ok {
+		same := existing.id == id && existing.slot == slot
+		if same && existing.audit.generation < receipt.Generation {
+			existing.audit = binding.audit
+		}
 		d.mu.Unlock()
 		_ = ln.Close()
-		if existing.id == id && existing.slot == slot {
+		if same {
 			return nil
 		}
 		return errors.Join(firecracker.ErrNetworkIntegrity, errors.New("duplicate egress DNS birth"))
 	}
-	d.listeners[birth] = &egressDNSBinding{
-		id:       id,
-		slot:     slot,
-		birth:    birth,
-		helper:   helper,
-		listener: ln,
-		audit:    identity,
-	}
+	binding.listener = ln
+	d.listeners[birth] = binding
 	d.mu.Unlock()
 	return nil
 }
