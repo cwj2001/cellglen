@@ -1,0 +1,76 @@
+internal/worker/native_controller_actor_operator_test.go
+  s_db3ed4c52bc238::t_c73cfdcd27ff23 116-136
+  s_db3ed4c52bc238::t_d0f6111dc762a5 1-115
+  s_db3ed4c52bc238::t_d5ebb714f51de2 137-139
+operations/staging-profile.md
+  s_0a9554fa6c93f7::t_f4c03e7fc497c3 475-476,485-518
+  s_0a9554fa6c93f7::t_c674e750d5a2ce 519
+internal/worker/native_worker.go
+  s_db3ed4c52bc238::t_0796abed4e3041 291,294-304
+  s_db3ed4c52bc238::t_b37ca9dd200962 252,270-276
+  s_db3ed4c52bc238::t_3443b9743b6374 277-279
+  s_db3ed4c52bc238::t_b12eb761ab61a6 305-307
+internal/worker/native_controller_actor_full.go
+  s_db3ed4c52bc238::t_9e83c5ca919dfa 1-37
+  s_db3ed4c52bc238::t_39d985a4f63f37 38-40
+internal/worker/native_controller_actor_test.go
+  s_db3ed4c52bc238::t_d9427a9fda4249 144-177
+  s_db3ed4c52bc238::t_a3a5b0ae50de03 1-143
+  s_db3ed4c52bc238::t_309bf3f30c05a3 178-180
+internal/worker/native_controller_actor.go
+  s_db3ed4c52bc238::t_617765d086426b 1-115,129-144,148-150,156-180,183
+  s_db3ed4c52bc238::t_7e96288d941e2d 116-128,145-147,151-155
+  s_db3ed4c52bc238::t_de04e878b002be 181-182
+  s_db3ed4c52bc238::t_6e8f64a5f4b913 184-186
+internal/worker/native_controller_actor_metadata.go
+  s_db3ed4c52bc238::t_409783481bbe9c 1-19,21-22,25-27,32-34,37-40
+  s_db3ed4c52bc238::t_1343decf7f54d4 20,23-24,35-36
+  s_db3ed4c52bc238::t_2848ab827fd265 28-29
+  s_db3ed4c52bc238::t_0730950b97048f 30-31
+  s_db3ed4c52bc238::t_286568ec68a7d5 41-43
+internal/worker/native_guest.go
+  s_db3ed4c52bc238::t_71e3933cf89148 130-148,151-155,162
+internal/worker/checkpoint_runtime.go
+  s_db3ed4c52bc238::t_1fcac325f2d58d 141,145-166,172
+  s_db3ed4c52bc238::t_28448ae75074f8 167-171
+internal/worker/native_controller_actor_copy.go
+  s_db3ed4c52bc238::t_3c88b0ecd67173 45-47,53,56
+  s_db3ed4c52bc238::t_755919da9f8e97 1-19,25,27-44,51-52,54-55,57-66
+  s_db3ed4c52bc238::t_f99b50c1fee573 20-24,26,48-50
+  s_db3ed4c52bc238::t_aa427a92bfbde5 67-69
+internal/worker/native_controller_actor_types.go
+  s_db3ed4c52bc238::t_e4190c49c82008 68-70,72,74-75
+  s_db3ed4c52bc238::t_17be0c6ba79980 29
+  s_db3ed4c52bc238::t_f6781f7e6f44fd 71,73
+  s_db3ed4c52bc238::t_639998ae6c773e 1-28,30-67,76-130
+  s_db3ed4c52bc238::t_92e809b7f9d855 131-133
+internal/worker/native_controller_actor_fd_test.go
+  s_db3ed4c52bc238::t_23ed408ea02d41 1-54
+  s_db3ed4c52bc238::t_e55554b9df294e 55-57
+internal/worker/disk.go
+  s_db3ed4c52bc238::t_c12f73f397fa64 27-31,34,86
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bed2a0b0e5241ba25842eb025b72ef642172fbf7",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_db3ed4c52bc238": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c90-8366-723b-b4e9-fe07f7f5b432",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

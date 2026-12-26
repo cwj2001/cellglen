@@ -1,0 +1,19 @@
+internal/server/capacity_placement_native_test.go
+  s_42e6fedded1019::t_861c37828ca945 327-337
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "46d40787660ad042dbc5576b1acbe5b7caed6405",
+  "prompts": {},
+  "sessions": {
+    "s_42e6fedded1019": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1859b-9b29-72c3-8aab-15593c65d209",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

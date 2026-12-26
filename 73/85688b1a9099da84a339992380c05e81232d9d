@@ -1,0 +1,21 @@
+internal/oci/types.go
+  s_a89da1666f69a0::t_23ce9546f4845a 150-156
+internal/server/templates_oci.go
+  s_a89da1666f69a0::t_07f820d5581527 246,250-255
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7385688b1a9099da84a339992380c05e81232d9d",
+  "prompts": {},
+  "sessions": {
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

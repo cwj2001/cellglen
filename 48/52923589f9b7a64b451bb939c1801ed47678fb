@@ -1,0 +1,24 @@
+operations/placement-contract.md
+  s_e2f46a0a0a3652::t_4895670ba8a4aa 1-13,15-36,38-64,66-70,72-86,88,92-93,95,97-117,119-134,136-139
+  s_e2f46a0a0a3652::t_3b75ae90a33cb7 14,37,65,71,87,89-90,94,96,135
+  s_e2f46a0a0a3652::t_45daafe9f47add 91
+  s_e2f46a0a0a3652::t_b0c5660c202931 118
+SANDBOX_PLAN.md
+  s_e2f46a0a0a3652::t_85345ff4c5e75f 3783-3784
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4852923589f9b7a64b451bb939c1801ed47678fb",
+  "prompts": {},
+  "sessions": {
+    "s_e2f46a0a0a3652": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16e1f-e83b-777a-bdab-8e9a0e449ff7",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,37 @@
+validation/gateway-redundancy/systemd_execution.py
+  s_b9c148be40918d::t_dc8a4514e0dda7 62-68
+  s_b9c148be40918d::t_03673c8fc292a8 73-96,141-142,159-161
+  s_b9c148be40918d::t_6135ebefcf7dfd 59-61
+  s_b9c148be40918d::t_e0ee76e96cc4f8 69-72
+  s_b9c148be40918d::t_6ca23d40d14d08 26-58,179,361-362,373,385,485,526-531,533-538,545,556-557,573-574,833
+validation/gateway-redundancy/window_verifier.py
+  s_b9c148be40918d::t_50446844fbc5ed 215-222,234
+operations/systemd/README.md
+  s_b9c148be40918d::t_515a12e1938a42 265,280-286,379-388
+validation/gateway-redundancy/test_systemd_execution.py
+  s_b9c148be40918d::t_7cf2b1d84d93ce 3,8,38-120
+  s_b9c148be40918d::t_c801481122f50a 228-231
+  s_b9c148be40918d::t_7230275d298436 133-135,148,163-174,206,212-214,377-389
+  s_b9c148be40918d::t_d5ea35eeed3290 121-122
+  s_b9c148be40918d::t_b4e031c470d4ab 390
+validation/gateway-redundancy/core_window.py
+  s_b9c148be40918d::t_b3f67120bffcbc 465,1662
+validation/gateway-redundancy/test_core_window.py
+  s_b9c148be40918d::t_45e7bd5ed1f7c8 599-600,602-603,1198-1216
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d39c37258354e98b93b975a88a895733d9fe14b3",
+  "prompts": {},
+  "sessions": {
+    "s_b9c148be40918d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19bab-8316-72f3-ae75-145cff21cfbe",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

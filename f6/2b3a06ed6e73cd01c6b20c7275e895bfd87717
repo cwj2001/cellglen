@@ -1,0 +1,23 @@
+internal/cli/host.go
+  s_f3efe19c63afa7::t_5689127384cd23 539-549,551,554-567,684-693,695,759-779,783-784,790,800,803-804,807-809,812-813,816-820,822-863
+internal/cli/ops_host_test.go
+  s_f3efe19c63afa7::t_b71acbe70016e6 293,299-305,309-312,348-365,396-398,594,597-599,601,609-629,633-682,690
+internal/cli/doctor.go
+  s_f3efe19c63afa7::t_ee7043aa66b96d 348-394,463,477,511,520,525,543-544,546-547,682-686,691-692
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f62b3a06ed6e73cd01c6b20c7275e895bfd87717",
+  "prompts": {},
+  "sessions": {
+    "s_f3efe19c63afa7": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ee6d6d59-5ea3-4670-a0e2-42cac2166a4a",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

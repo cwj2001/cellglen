@@ -1,0 +1,18 @@
+BENCHMARK_REPORT.md
+  h_80542e13e8372a 520-591
+PROJECT_POSITIONING.md
+  h_80542e13e8372a 204,207,219-222
+SANDBOX_PLAN.md
+  h_80542e13e8372a 2556-2599
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bb82c883ec7d363bd1b342587a0459d6466d02e5",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

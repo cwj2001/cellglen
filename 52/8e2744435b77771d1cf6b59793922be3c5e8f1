@@ -1,0 +1,77 @@
+operations/diagnostics.md
+  s_19e432ce10211b::t_dea61e81128fff 9,17-18,24,71,127,166,182,185
+docs/reference/api.md
+  s_19e432ce10211b::t_aa46d42ab52d8e 104,130,132,134,136,138,140,142,144,165-166,171,173,180,278,280,294,296,300,305,309-310
+docs/guides/templates.md
+  s_fdb61a8c3594c9::t_622c68efb4926e 1,3-6,8-10,12,14-19,21-24,26,28-31,34-41,44-51,53-56,58-60,64-65,67,71-76,81-86,88-90,94-96
+docs/reference/compatibility.md
+  s_19e432ce10211b::t_23bdd346878fad 3,7,9-17,19,21,23,25,29,31,33,37,39-45,47,49-51,53,55,57,59
+operations/cache-budget-contract.md
+  s_19e432ce10211b::t_b86bdeb891a1b4 1,5,7,11-16,18,22,24,26,30,32,34,38,40,42,46,48,50,52,54,58,62,64,66,68
+docs/operations/upgrades.md
+  s_19e432ce10211b::t_7c039c38603941 3,5,9,11-14,16,18,22,24-28,30,34,36-40,42,46,57,63,67,71,73,77,81,83,87,89-93,95,99,103,105-109,111,115,117,121-124
+operations/README.md
+  s_19e432ce10211b::t_bd39cdd35d3947 3,5,9,11-15,17,25,29,33,35,37,40,42,45,47,49,51,58-63,65,69,71,75-78,85,89,93-98,100,104,106,108-111,113,115,117,119,121,123,125-126,128,130,132,134,138,142,146,150,152,154,156,158
+docs/operations/backup-and-recovery.md
+  s_fdb61a8c3594c9::t_fa02c3ea8f564e 3-23,25-28,30-34,36-38,42-99,103-107,111-118,120-122,126-129,131,133-135
+operations/sdk-support.md
+  s_19e432ce10211b::t_a3ae3ecbba2133 1,3,7-10,12,14,16,18,20,24,26,28-48,52,54
+operations/envd-version-contract.md
+  s_19e432ce10211b::t_5446c02eb4ec5a 5,7,11,17,21-25,27,29,33,35-45,49,51,53,55,57,61,65,67
+operations/placement-contract.md
+  s_19e432ce10211b::t_1ee791cdfc1f81 5,7,11,13,17,19,23-30,32,36,39,41,45,47,49,51,53,55,57,59-61,63,65,67,69,71,73
+operations/controller-host-capacity-contract.md
+  s_19e432ce10211b::t_6427cb3ff23c6c 1,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35
+docs/concepts/lifecycle.md
+  s_fdb61a8c3594c9::t_efd50f14c40029 36,59,62,66,68,99-100,108,112,114
+docs/development/contributing.md
+  s_fdb61a8c3594c9::t_53123f6bd8c848 28
+docs/guides/commands-and-files.md
+  s_fdb61a8c3594c9::t_35b41beb690154 87,109,214
+docs/operations/security.md
+  s_fdb61a8c3594c9::t_1a8ea35fc0bd15 23,51,59,61,71,141,152
+docs/operations/troubleshooting.md
+  s_fdb61a8c3594c9::t_8039faec97429b 7,14-15,22,27,31,41,52,94,124,158,162,164-166,168,170-175,177,180-181,184-187,189-190,193-194,197-200,204,206-210,212-213,217-220,222-223,233-236
+operations/node-policy.md
+  s_fdb61a8c3594c9::t_94c5ec2286dd87 128,130,132,134,136,138
+docs/examples/controller.example.json
+  s_555e8fc7285b47::t_21e61eed05c8b4 13-17
+docs/examples/node.example.json
+  s_555e8fc7285b47::t_e35df2525ff455 16-20,29
+operations/controller-ha-contract.md
+  s_19e432ce10211b::t_987390a6249dad 35,82
+operations/release-chain-trust.md
+  s_19e432ce10211b::t_76b6a3ae8db772 47,64-70,77,119,142
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "528e2744435b77771d1cf6b59793922be3c5e8f1",
+  "prompts": {},
+  "sessions": {
+    "s_19e432ce10211b": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bb37-652f-7087-8952-58f809fdc65f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_555e8fc7285b47": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bb1d-ba39-70d3-bd8a-49274505ab16",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,33 @@
+internal/cli/ops_host_test.go
+  s_e6f2c3b0f119e2::t_dcfe225b0ed085 843
+  s_e6f2c3b0f119e2::t_8ad5882ab7ba28 314-317,331,334-335,344-345,352,356-381,835-842,844-994
+  s_e6f2c3b0f119e2::t_2fe84959246430 995
+internal/cli/host.go
+  s_e6f2c3b0f119e2::t_05b1fd30757106 22-23,26,31-32,36,44-45,74,384-419,426-437,439-502,524-579,581-586,588-590,592,596-625,639,642,648,659,663,699,713-714,1000
+  s_e6f2c3b0f119e2::t_53f96aed06bde9 438,580,999
+internal/cli/cli.go
+  s_e6f2c3b0f119e2::t_bdb86d87d3e83b 25-29,31-32,191-194,223-228
+internal/cli/doctor.go
+  s_e6f2c3b0f119e2::t_3ae2714b1bf799 4,18,22,24,27,32-39,42,69,89-99,120-123,127-174,352-440,443,450-608,610-666,669-691,693-702,704-716,733-734,737-755,757-776,1001-1004,1006-1028,1031-1050,1055
+  s_e6f2c3b0f119e2::t_58aaa1f41c58dd 6,441-442,444-449,609,667-668,692
+cmd/cellglen/main_test.go
+  s_e6f2c3b0f119e2::t_5acc24e5e1db9d 99-101
+internal/cli/init.go
+  s_e6f2c3b0f119e2::t_f972d80cc1b076 843
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3a06b82200e71dc9812d9b7f33a171c9a1bec957",
+  "prompts": {},
+  "sessions": {
+    "s_e6f2c3b0f119e2": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "63fc7bd9-4264-4a1f-bd27-a5efc4e03bc4",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

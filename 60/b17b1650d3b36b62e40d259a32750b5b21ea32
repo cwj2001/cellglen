@@ -1,0 +1,16 @@
+internal/worker/window_native_c04_qualification_test.go
+  h_80542e13e8372a 203,227
+validation/native-state-proof/acceptance.py
+  h_80542e13e8372a 414
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "60b17b1650d3b36b62e40d259a32750b5b21ea32",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

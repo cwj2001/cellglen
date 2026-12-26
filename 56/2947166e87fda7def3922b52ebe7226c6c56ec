@@ -1,0 +1,27 @@
+internal/worker/resident_control_linux_test.go
+  s_1e1327e6e5fb99::t_90787b841c13aa 12,225-241,248-353
+  s_1e1327e6e5fb99::t_730c37dfcbc5aa 242-247
+  s_1e1327e6e5fb99::t_cc88f8477de7a4 354
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_d948090b8d07ba 4251-4254,4269,4345-4378
+  s_1e1327e6e5fb99::t_f9cfed30d6707c 4316-4322
+  s_1e1327e6e5fb99::t_c9557515ec1398 4379
+internal/worker/resources.go
+  s_1e1327e6e5fb99::t_f82d99d0df1405 840-841,850,852
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "562947166e87fda7def3922b52ebe7226c6c56ec",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

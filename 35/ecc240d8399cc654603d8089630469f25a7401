@@ -1,0 +1,24 @@
+validation/native/explicit-suspension.py
+  s_b3e1203eb5b7d7::t_172ba6a19c4c32 53-56,1333-1374,1395-1402,1404-1405,1422
+validation/native/test_explicit_suspension_remote_observer.py
+  s_b3e1203eb5b7d7::t_c4cca57e778b33 14,583-651,653-678,680-691,693-722,729-736,738-760
+  s_b3e1203eb5b7d7::t_e3aa165a32df80 723-728
+  s_b3e1203eb5b7d7::t_962b194fbac53f 652,679,692,737
+  s_b3e1203eb5b7d7::t_3fdea8e9b1facf 761
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "35ecc240d8399cc654603d8089630469f25a7401",
+  "prompts": {},
+  "sessions": {
+    "s_b3e1203eb5b7d7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1901a-8f5d-7077-9e4c-13b471297d89",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
