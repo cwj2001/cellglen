@@ -215,6 +215,158 @@ func TestHeartbeatTransient5xxNetworkAndNonFence409NeverKillVMs(t *testing.T) {
 	}
 }
 
+type blockingFenceDetachStore struct {
+	*volumes.SQLiteStore
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingFenceDetachStore) DetachVolume(ctx context.Context, id, sid string, token uint64, now time.Time) (volumes.Volume, error) {
+	s.once.Do(func() { close(s.started) })
+	select {
+	case <-s.release:
+		return s.SQLiteStore.DetachVolume(ctx, id, sid, token, now)
+	case <-ctx.Done():
+		return volumes.Volume{}, ctx.Err()
+	}
+}
+
+func TestFenceRemovesNativeSandboxBeforeBlockedVolumeDetach(t *testing.T) {
+	ctx := t.Context()
+	h, engine := fenceTestHarness(t)
+	store := &blockingFenceDetachStore{started: make(chan struct{}), release: make(chan struct{})}
+	manager, catalog, objects := fenceTestObjectVolumes(t, func(s *volumes.SQLiteStore) volumes.Store {
+		store.SQLiteStore = s
+		return store
+	}, "work")
+	h.cfg.Volumes = &VolumeNodeConfig{Manager: manager}
+	startRemoteSuspensionHarness(t, h, engine, false)
+	a := h.agent
+	waitBalloonCapacity(t, a)
+	req := h.request()
+	req.Volumes = []VolumeAttachmentRequest{{VolumeID: "work"}}
+	i, err := a.Create(ctx, req)
+	mustOK(t, err)
+	stage := engine.drives[0].HostPath
+	writeVolumeMarker(t, stage, "must not publish while fencing")
+	before := objects.puts.Load()
+
+	release := sync.OnceFunc(func() { close(store.release) })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.selfFenceNode(ErrorCodeNodeIncarnationFenced)
+	}()
+	defer func() {
+		release()
+		<-done
+	}()
+
+	select {
+	case <-store.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fence did not reach detach")
+	}
+	running, err := engine.IsRunning(ctx, i)
+	mustOK(t, err)
+	if running {
+		t.Fatal("detach reached the catalog before native removal")
+	}
+	if _, err := catalog.GetAttachment(ctx, "work", i.ID); err != nil {
+		t.Fatalf("blocked detach did not retain the attachment: %v", err)
+	}
+	release()
+	<-done
+	if _, err := catalog.GetAttachment(ctx, "work", i.ID); !errors.Is(err, volumes.ErrAttachmentNotFound) {
+		t.Fatalf("detach did not return the fenced attachment: %v", err)
+	}
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) || objects.puts.Load() != before {
+		t.Fatalf("fence did not discard the dirty stage: stat=%v puts=%d", err, objects.puts.Load()-before)
+	}
+}
+
+func TestFencePreservesAllStagesUntilNativeRemovalRetry(t *testing.T) {
+	for _, fence := range []string{"node", "lease"} {
+		t.Run(fence, func(t *testing.T) {
+			ctx := t.Context()
+			h, engine := fenceTestHarness(t)
+			manager, catalog, objects := fenceTestObjectVolumes(t, func(s *volumes.SQLiteStore) volumes.Store {
+				return fenceRenewalStore{SQLiteStore: s, err: volumes.ErrStaleFenceToken}
+			}, "lost", "other")
+			h.cfg.Volumes = &VolumeNodeConfig{Manager: manager}
+			startRemoteSuspensionHarness(t, h, engine, false)
+			a := h.agent
+			waitBalloonCapacity(t, a)
+			req := h.request()
+			req.Volumes = []VolumeAttachmentRequest{{VolumeID: "lost"}, {VolumeID: "other", MountPath: "/data"}}
+			i, err := a.Create(ctx, req)
+			mustOK(t, err)
+			drives := engine.drives
+			for _, drive := range drives {
+				writeVolumeMarker(t, drive.HostPath, "uncommitted "+drive.VolumeID)
+			}
+			before := objects.puts.Load()
+			engine.mu.Lock()
+			engine.removeErr = true
+			engine.mu.Unlock()
+
+			if fence == "node" {
+				a.selfFenceNode(ErrorCodeNodeIncarnationFenced)
+			} else {
+				unlock := a.sandboxLocks.Lock(i.ID)
+				nodeFenced, triggers := a.renew(ctx, i.ID, a.shard(i.ID).volumes[i.ID], true)
+				unlock()
+				if nodeFenced || len(triggers) != 1 || triggers[0].volumeID != "lost" {
+					t.Fatalf("unexpected renewal fence: node=%t triggers=%+v", nodeFenced, triggers)
+				}
+				a.terminateVolumeFencedSandbox(i.ID, triggers[0].volumeID, triggers[0].code)
+			}
+
+			running, err := engine.IsRunning(ctx, i)
+			mustOK(t, err)
+			if !running {
+				t.Fatal("failed native removal did not leave the sandbox running")
+			}
+			unlock := a.sandboxLocks.Lock(i.ID)
+			aborting := make(map[string]bool)
+			if set := a.shard(i.ID).volumes[i.ID]; set != nil {
+				for _, b := range set.bindings {
+					aborting[b.VolumeID] = b.abort && b.staged != nil
+				}
+			}
+			unlock()
+			if !aborting["lost"] || !aborting["other"] {
+				t.Fatalf("failed native removal lost a stage or its abort flag: %v", aborting)
+			}
+			for _, drive := range drives {
+				checkVolumeMarker(t, drive.HostPath, "uncommitted "+drive.VolumeID)
+				if _, err := catalog.GetAttachment(ctx, drive.VolumeID, i.ID); err != nil {
+					t.Fatalf("failed native removal detached %s: %v", drive.VolumeID, err)
+				}
+			}
+
+			engine.mu.Lock()
+			engine.removeErr = false
+			engine.mu.Unlock()
+			waitIdlePhase(t, a, i.ID, "removed", time.Now().Add(3*time.Second))
+			running, err = engine.IsRunning(ctx, i)
+			mustOK(t, err)
+			if running || objects.puts.Load() != before {
+				t.Fatalf("cancellation retry kept the sandbox alive or published dirty writes: running=%t puts=%d", running, objects.puts.Load()-before)
+			}
+			for _, drive := range drives {
+				if _, err := os.Stat(drive.HostPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("successful retry retained stage for %s: %v", drive.VolumeID, err)
+				}
+				if _, err := catalog.GetAttachment(ctx, drive.VolumeID, i.ID); !errors.Is(err, volumes.ErrAttachmentNotFound) {
+					t.Fatalf("successful retry retained attachment for %s: %v", drive.VolumeID, err)
+				}
+			}
+		})
+	}
+}
+
 type fenceRenewalStore struct {
 	*volumes.SQLiteStore
 	err error
