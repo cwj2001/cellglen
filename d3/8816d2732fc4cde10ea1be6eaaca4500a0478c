@@ -1,0 +1,21 @@
+cmd/vmm-helper/nft_ir.go
+  s_d3867ae626d215::t_4af1b93cbdf3bb 33-45,120-122,126-130,154-155,166-170,185-187,189-191,241-244,248,250,257,271,323-327,340-342,349-352,359,392-402,405,407,410-412,415-417,422,434,437-441,447-450,456
+internal/egress/ir.go
+  s_d3867ae626d215::t_db9c18a3c7a6ab 78-155,157-158,160-163,171,207-208,210-211,214-217,223-231,233-234,237,247-249,264,268,277,296-300,307-310,321
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d38816d2732fc4cde10ea1be6eaaca4500a0478c",
+  "prompts": {},
+  "sessions": {
+    "s_d3867ae626d215": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "310c3d1d-739d-4b76-b36f-5687154ef48a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
