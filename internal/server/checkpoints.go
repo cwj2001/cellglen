@@ -650,6 +650,9 @@ func (s *sandboxGateway) checkpointError(w http.ResponseWriter, err error) {
 		case "checkpoint_runtime_unproven":
 			reject(w, 409, "artifact lacks capture-time runtime evidence")
 			return
+		case "checkpoint_not_finalized":
+			reject(w, 409, "checkpoint workspace volume capture is not finalized")
+			return
 		case "checkpoint_not_found":
 			reject(w, 404, "checkpoint is not published")
 			return

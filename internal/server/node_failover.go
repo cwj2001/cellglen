@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/configjson"
 	"github.com/cwj2001/cellglen/internal/core"
 )
@@ -36,17 +37,18 @@ const (
 // ObservedNodeHealth separates loss of reachability from positive fencing
 // evidence. UnhealthySince never starts the fence grace period.
 type ObservedNodeHealth struct {
-	NodeID               string
-	Incarnation          string
-	Healthy              bool
-	Fenced               bool
-	FencedAt             time.Time
-	UnhealthySince       time.Time
-	Draining             bool
-	Templates            []string
-	SupportsTemplateSync bool
-	Labels               map[string]string
-	AvailableSlots       int // Positive capacity is required; zero is not unlimited.
+	NodeID                     string
+	Incarnation                string
+	Healthy                    bool
+	Fenced                     bool
+	FencedAt                   time.Time
+	UnhealthySince             time.Time
+	Draining                   bool
+	Templates                  []string
+	SupportsTemplateSync       bool
+	SupportsRelocatableVolumes bool
+	Labels                     map[string]string
+	AvailableSlots             int // Positive capacity is required; zero is not unlimited.
 }
 
 type FailoverSandbox struct {
@@ -58,11 +60,15 @@ type FailoverSandbox struct {
 	PinnedCheckpointID    string
 	PinnedManifestVersion int
 	PinnedManifestSHA256  string
-	// A previous restore may have reached this receiver without an ACK.
+	// The S3 replacement pin may exist even if the receiver has not run.
 	PendingReplacementID string
-	CheckpointPinned     bool
-	Metadata             map[string]string
-	recovery             *recoveryHead
+	// A durable PostgreSQL intent can precede creation of the S3 pin.
+	PendingHandoffNodeID    string
+	PendingHandoffSandboxID string
+	WorkspaceVolumes        []checkpointstore.WorkspaceVolumeRef
+	CheckpointPinned        bool
+	Metadata                map[string]string
+	recovery                *recoveryHead
 }
 
 // NodeHealthObserver returns immutable snapshots, one entry per node or
@@ -172,6 +178,7 @@ func (sb FailoverSandbox) requiredSelector() LabelSelector {
 // slots, then node ID. The receiver still enforces capacity at restore time.
 type DefaultRelocationTargetSelector struct {
 	canLazySync func(templateID string) bool
+	avoidNodeID string
 }
 
 func (s DefaultRelocationTargetSelector) SelectTarget(ctx context.Context, sandbox FailoverSandbox, candidates []ObservedNodeHealth) (ObservedNodeHealth, error) {
@@ -182,7 +189,8 @@ func (s DefaultRelocationTargetSelector) SelectTarget(ctx context.Context, sandb
 	selector := sandbox.requiredSelector()
 	for i := range candidates {
 		n := &candidates[i]
-		if n.NodeID == "" || n.NodeID == sandbox.SourceNodeID || !n.Healthy || n.Fenced || n.Draining || n.AvailableSlots <= 0 || !selector.Matches(n.Labels) {
+		if n.NodeID == "" || n.NodeID == sandbox.SourceNodeID || n.NodeID == s.avoidNodeID || !n.Healthy || n.Fenced || n.Draining || n.AvailableSlots <= 0 ||
+			!selector.Matches(n.Labels) || len(sandbox.WorkspaceVolumes) != 0 && !n.SupportsRelocatableVolumes {
 			continue
 		}
 		target := &warm
@@ -230,6 +238,7 @@ type PinUpdate struct {
 	OldNodeID            string
 	NewNodeID            string
 	LeaseToken           string
+	workspaceHandoff     bool
 	recovery             *recoveryHead
 }
 
@@ -339,10 +348,16 @@ func (cfg *NodeFailoverConfig) UnmarshalJSON(data []byte) error {
 }
 
 type relocationBackoff struct {
-	delay         time.Duration
-	nextRetryAt   time.Time
-	refusedDigest string // Permanent for this receipt, not a subsequent hibernation.
+	digest      string
+	delay       time.Duration
+	nextRetryAt time.Time
+	refused     bool // Permanent for this receipt, not a subsequent hibernation.
 }
+
+// A complete pin scan can isolate invalid or unavailable recovery heads.
+type partialFailoverListingError struct{ error }
+
+func (e partialFailoverListingError) Unwrap() error { return e.error }
 
 type failoverFence struct {
 	incarnation string
@@ -469,9 +484,9 @@ nodesLoop:
 		sandboxes, err := c.cfg.Observer.ListNodeSandboxes(ctx, n.NodeID)
 		if err != nil {
 			report(fmt.Errorf("list sandboxes on %s: %w", n.NodeID, err))
-			// Discovery omits ambiguous histories. Independent, unambiguous
-			// sandboxes from the same completed scan can still be recovered.
-			if !errors.Is(err, ErrAmbiguousRecoveryHead) {
+			// Independent sandboxes from a completed scan can still be
+			// recovered when discovery isolated a failed history.
+			if _, partial := errors.AsType[partialFailoverListingError](err); !partial && !errors.Is(err, ErrAmbiguousRecoveryHead) {
 				continue
 			}
 		}
@@ -507,8 +522,11 @@ func (c *NodeFailoverController) relocate(ctx context.Context, nodes []ObservedN
 	fence.mu.Lock()
 	retry := fence.retries[sb.SandboxID]
 	fence.mu.Unlock()
+	if retry.digest != sb.PinnedManifestSHA256 {
+		retry = relocationBackoff{digest: sb.PinnedManifestSHA256}
+	}
 	started := c.cfg.Now()
-	if retry.refusedDigest != "" && retry.refusedDigest == sb.PinnedManifestSHA256 || started.Before(retry.nextRetryAt) || ctx.Err() != nil {
+	if retry.refused || started.Before(retry.nextRetryAt) || ctx.Err() != nil {
 		return nil
 	}
 	lease, acquired, err := c.cfg.Leases.TryAcquireRelocationLease(ctx, sb.SandboxID, sb.SourceNodeID, c.cfg.ControllerID, c.cfg.LeaseTTL)
@@ -536,8 +554,8 @@ func (c *NodeFailoverController) relocate(ctx context.Context, nodes []ObservedN
 		return nil
 	}
 	c.metrics.RelocationsFailed.Add(1)
-	if errors.Is(err, ErrNonRelocatableStorage) {
-		retry = relocationBackoff{refusedDigest: sb.PinnedManifestSHA256}
+	if errors.Is(err, ErrNonRelocatableStorage) || errors.Is(err, ErrVolumeHandoffDrift) {
+		retry.refused = true
 	} else {
 		// Saturate before multiplying so even a large configured cap cannot wrap.
 		switch {
@@ -548,7 +566,6 @@ func (c *NodeFailoverController) relocate(ctx context.Context, nodes []ObservedN
 		default:
 			retry.delay *= 2
 		}
-		retry.refusedDigest = ""
 		retry.nextRetryAt = c.cfg.Now().Add(retry.delay)
 	}
 	fence.mu.Lock()
@@ -560,12 +577,28 @@ func (c *NodeFailoverController) relocate(ctx context.Context, nodes []ObservedN
 	return err
 }
 
+func pendingHandoffTarget(sb FailoverSandbox, nodes []ObservedNodeHealth) (ObservedNodeHealth, error) {
+	for _, n := range nodes {
+		if n.NodeID == sb.PendingHandoffNodeID && n.NodeID != sb.SourceNodeID && n.Healthy && !n.Fenced && n.SupportsRelocatableVolumes &&
+			sb.requiredSelector().Matches(n.Labels) && (sb.recovery == nil || sb.recovery.handoffIncarnation == "" || sb.recovery.handoffIncarnation == n.Incarnation) {
+			return n, nil
+		}
+	}
+	return ObservedNodeHealth{}, ErrNoHealthyTarget
+}
+
 // Debit the sweep's private snapshot until the next observation. Even an
 // unacknowledged restore may already have consumed its receiver's last slot.
 func (c *NodeFailoverController) reserveTarget(ctx context.Context, sb FailoverSandbox, nodes []ObservedNodeHealth) (ObservedNodeHealth, error) {
 	c.targetMu.Lock()
 	defer c.targetMu.Unlock()
-	target, err := c.cfg.Selector.SelectTarget(ctx, sb, nodes)
+	var target ObservedNodeHealth
+	var err error
+	if sb.PendingHandoffNodeID != "" {
+		target, err = pendingHandoffTarget(sb, nodes)
+	} else {
+		target, err = c.cfg.Selector.SelectTarget(ctx, sb, nodes)
+	}
 	if err != nil {
 		return ObservedNodeHealth{}, err
 	}
@@ -574,9 +607,12 @@ func (c *NodeFailoverController) reserveTarget(ctx context.Context, sb FailoverS
 		if n.NodeID != target.NodeID || n.NodeID == "" || n.NodeID == sb.SourceNodeID {
 			continue
 		}
+		if len(sb.WorkspaceVolumes) != 0 && !n.SupportsRelocatableVolumes {
+			return ObservedNodeHealth{}, ErrNoHealthyTarget
+		}
 		if n.AvailableSlots > 0 {
 			n.AvailableSlots--
-		} else if sb.PendingReplacementID == "" {
+		} else if sb.PendingHandoffNodeID == "" && (len(sb.WorkspaceVolumes) != 0 || sb.PendingReplacementID == "") {
 			return ObservedNodeHealth{}, ErrNoHealthyTarget
 		}
 		return target, nil
@@ -636,6 +672,7 @@ func (c *NodeFailoverController) restore(ctx context.Context, nodes []ObservedNo
 		SandboxID: sb.SandboxID, ReplacementSandboxID: cmp.Or(result.ReplacementSandboxID, sb.SandboxID),
 		CheckpointID: sb.PinnedCheckpointID, ManifestSHA256: sb.PinnedManifestSHA256,
 		OldNodeID: sb.SourceNodeID, NewNodeID: target.NodeID, LeaseToken: lease.Token, recovery: sb.recovery,
+		workspaceHandoff: len(sb.WorkspaceVolumes) != 0,
 	})
 }
 

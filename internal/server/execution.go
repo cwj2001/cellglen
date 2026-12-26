@@ -623,6 +623,7 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 	d.acceptPlacement(n, info, start, time.Now())
 	n.info.Diagnostics = info.Diagnostics
 	n.info.RemoteHibernate = info.RemoteHibernate
+	n.info.SupportsRelocatableVolumes = info.SupportsRelocatableVolumes
 	now := time.Now()
 	d.templateObserved(n, now)
 	n.capabilityObserved = true
@@ -687,6 +688,7 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	}
 	n.info.Diagnostics = info.Diagnostics
 	n.info.RemoteHibernate = info.RemoteHibernate
+	n.info.SupportsRelocatableVolumes = info.SupportsRelocatableVolumes
 	n.capabilityObserved = true
 	// Info cannot prove the Draining payload or resolve unknown policy. Only
 	// policy application updates applied evidence; delayed Info cannot roll it

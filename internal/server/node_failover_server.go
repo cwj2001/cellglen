@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,6 +20,16 @@ import (
 type serverFailover struct {
 	*Server
 	leases HoldVerifier
+}
+
+// The built-in volume path uses the same PostgreSQL store as the hold lease.
+// Custom or in-memory lease stores without atomic handoff cannot relocate volumes.
+type volumeHandoffStore interface {
+	BeginVolumeHandoff(context.Context, RelocationLease, VolumeHandoff) (VolumeHandoff, HandoffResult, error)
+	PendingVolumeHandoff(context.Context, string, string) (VolumeHandoff, bool, error)
+	RolledBackVolumeHandoff(context.Context, string, string) (VolumeHandoff, bool, error)
+	RollbackVolumeHandoff(context.Context, RelocationLease, VolumeHandoff) error
+	CompleteVolumeHandoff(context.Context, string, string, string) error
 }
 
 func (s *Server) newNodeFailover(ctx context.Context, cfg NodeFailoverConfig) (*NodeFailoverController, error) {
@@ -79,7 +90,8 @@ func (a *serverFailover) ObserveNodes(ctx context.Context) ([]ObservedNodeHealth
 		v := a.nodeView(n)
 		h := ObservedNodeHealth{NodeID: v.ID, Incarnation: v.Incarnation, Healthy: v.LeaseFresh,
 			Draining: n.draining, Fenced: a.fenced(n), FencedAt: n.registryFencedAt, Templates: v.ReadyTemplates,
-			Labels: a.router.effectiveNodeLabels(n, a.cfg.NodeLabels[v.ID])}
+			Labels:                     a.router.effectiveNodeLabels(n, a.cfg.NodeLabels[v.ID]),
+			SupportsRelocatableVolumes: n.info.SupportsRelocatableVolumes}
 		_, h.SupportsTemplateSync = n.service.(nodeagent.TemplateSyncService)
 		if v.LeaseFresh && v.Accepting && a.router.allowsScheduling(n, nil) {
 			h.AvailableSlots = max(0, v.MaxInstances-v.ActiveInstances)
@@ -125,9 +137,12 @@ func (a *serverFailover) pendingReplacement(source checkpointstore.Pin, pins []c
 // Only immutable, non-secret evidence travels with a relocation. Do not put
 // the private fork (including credentials and guest environment) in a listing.
 type recoveryHead struct {
-	receipt       checkpointstore.Receipt
-	unsafeStorage bool
-	superseded    []checkpointstore.Pin
+	receipt             checkpointstore.Receipt
+	unsafeStorage       bool
+	hasWorkspaceVolumes bool
+	handoffIncarnation  string
+	rolledBackNodeID    string
+	superseded          []checkpointstore.Pin
 }
 
 type recoveryCandidate struct {
@@ -140,6 +155,7 @@ type recoveryCandidate struct {
 	adopted      bool
 	capturedHere bool
 	unsafe       bool
+	volumes      []checkpointstore.WorkspaceVolumeRef
 }
 
 // A timestamp alone is not proof of lineage. A previous import can also
@@ -189,8 +205,11 @@ func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) (
 	}
 	histories := make(map[string][]recoveryCandidate)
 	var order []string
-	var lastID string
+	var lastReceipt checkpointstore.Receipt
 	var spec checkpointstore.ForkSpec
+	var inspectErr error
+	var failures []error
+	handoffs, _ := a.leases.(volumeHandoffStore)
 	for _, p := range pins {
 		n, err := a.router.resolve(p.SandboxID)
 		if err != nil || n.config.ID != nodeID {
@@ -210,13 +229,20 @@ func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) (
 		if !seen {
 			order = append(order, p.SandboxID)
 		}
-		if lastID != p.CheckpointID {
-			r := checkpointstore.Receipt{ID: p.CheckpointID, Version: p.ManifestVersion, ManifestSHA256: p.ManifestSHA256}
-			_, spec, err = a.checkpoints.InspectFork(ctx, r)
-			if err != nil {
-				return nil, err
+		r := checkpointstore.Receipt{ID: p.CheckpointID, Version: p.ManifestVersion, ManifestSHA256: p.ManifestSHA256}
+		if lastReceipt != r {
+			_, spec, inspectErr = a.checkpoints.InspectFork(ctx, r)
+			lastReceipt = r
+		}
+		if inspectErr != nil {
+			if !errors.Is(inspectErr, checkpointstore.ErrCorrupt) {
+				return nil, inspectErr
 			}
-			lastID = p.CheckpointID
+			// A fork this reader cannot decode is not evidence that an
+			// older checkpoint is authoritative for this sandbox.
+			histories[p.SandboxID] = nil
+			failures = append(failures, fmt.Errorf("inspect recovery checkpoint for %s: %w", p.SandboxID, inspectErr))
+			continue
 		}
 		// The immutable fork still names A after A -> B -> C. Authenticate
 		// the last hop against C's exact ID; old pins can prove only A -> B.
@@ -224,11 +250,10 @@ func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) (
 		histories[p.SandboxID] = append(history, recoveryCandidate{
 			pin: p.Pin, parent: p.ParentCheckpointID, pending: pending, manifest: p.ManifestVersion,
 			template: spec.TemplateID, placement: spec.Placement(), unsafe: !a.relocatableStorage(spec), adopted: adopted == p.SandboxID,
-			capturedHere: spec.SourceID == p.SandboxID && spec.Origin.NodeID == nodeID,
+			capturedHere: spec.SourceID == p.SandboxID && spec.Origin.NodeID == nodeID, volumes: spec.WorkspaceVolumes,
 		})
 	}
 	result := make([]FailoverSandbox, 0, len(order))
-	var failures []error
 	for _, id := range order {
 		history := histories[id]
 		if history == nil {
@@ -242,8 +267,15 @@ func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) (
 		sb := FailoverSandbox{SandboxID: id, SourceNodeID: nodeID, CheckpointPinned: true,
 			RequiredLabels: head.placement.Labels, RequiredExpressions: head.placement.Expressions,
 			PinnedCheckpointID: head.pin.CheckpointID, PinnedManifestVersion: head.manifest,
-			PinnedManifestSHA256: head.pin.ManifestSHA256, PendingReplacementID: head.pending, TemplateID: head.template}
-		sb.recovery = &recoveryHead{receipt: sb.receipt(), unsafeStorage: head.unsafe}
+			PinnedManifestSHA256: head.pin.ManifestSHA256, PendingReplacementID: head.pending, TemplateID: head.template,
+			WorkspaceVolumes: head.volumes}
+		sb.recovery = &recoveryHead{receipt: sb.receipt(), unsafeStorage: head.unsafe, hasWorkspaceVolumes: len(head.volumes) != 0}
+		if handoffs != nil && sb.recovery.hasWorkspaceVolumes {
+			if err := discoverVolumeHandoff(ctx, handoffs, &sb); err != nil {
+				failures = append(failures, fmt.Errorf("discover volume handoff for %s: %w", id, err))
+				continue
+			}
+		}
 		for i := range history {
 			if &history[i] != head {
 				sb.recovery.superseded = append(sb.recovery.superseded, history[i].pin)
@@ -251,14 +283,48 @@ func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) (
 		}
 		result = append(result, sb)
 	}
-	return result, errors.Join(failures...)
+	if len(failures) != 0 {
+		return result, partialFailoverListingError{errors.Join(failures...)}
+	}
+	return result, nil
+}
+
+func discoverVolumeHandoff(ctx context.Context, store volumeHandoffStore, sb *FailoverSandbox) error {
+	pending, ok, err := store.PendingVolumeHandoff(ctx, sb.SandboxID, sb.PinnedManifestSHA256)
+	if err != nil {
+		return err
+	}
+	if ok {
+		if pending.SourceNodeID != sb.SourceNodeID || sb.PendingReplacementID != "" && sb.PendingReplacementID != pending.TargetSandboxID {
+			return ErrVolumeHandoffConflict
+		}
+		sb.PendingHandoffNodeID = pending.TargetNodeID
+		sb.PendingHandoffSandboxID = pending.TargetSandboxID
+		sb.recovery.handoffIncarnation = pending.TargetIncarnation
+		return nil
+	}
+	previous, ok, err := store.RolledBackVolumeHandoff(ctx, sb.SandboxID, sb.PinnedManifestSHA256)
+	if err != nil {
+		return err
+	}
+	if sb.PendingReplacementID != "" && (!ok || previous.SourceNodeID != sb.SourceNodeID || previous.TargetSandboxID != sb.PendingReplacementID) {
+		// A replacement pin alone cannot prove that a volume handoff was
+		// rolled back or that its receiver never admitted the import.
+		return ErrVolumeHandoffConflict
+	}
+	if ok {
+		sb.recovery.rolledBackNodeID = previous.TargetNodeID
+	}
+	return nil
 }
 
 // Neither user metadata nor an empty controller catalog can speak for a
 // remote agent. Only pre-workspace, unversioned bases with no execution
 // source are intrinsically lease-free; a sandbox capture needs evidence.
 func (a *serverFailover) relocatableStorage(spec checkpointstore.ForkSpec) bool {
-	if spec.WorkspaceLeases != checkpointstore.WorkspaceFree {
+	leasedObjectCapture := spec.WorkspaceLeases == checkpointstore.WorkspaceLeased && len(spec.WorkspaceVolumes) != 0 &&
+		a.volumes != nil && a.cfg.Volumes != nil && a.cfg.Volumes.Backend == "object" && a.cfg.PostgresDSNFile != ""
+	if spec.WorkspaceLeases != checkpointstore.WorkspaceFree && !leasedObjectCapture {
 		if _, execution := core.ExecutionIDTag(spec.SourceID); execution || spec.Version != 0 {
 			return false
 		}
@@ -325,7 +391,8 @@ func (a *serverFailover) verifyRecoveryFork(ctx context.Context, sb FailoverSand
 		return err
 	}
 	selector := sb.requiredSelector()
-	if desc.TemplateID != sb.TemplateID || ValidateLabelSelector(selector) != nil || !spec.Placement().Equal(selector.requiredPlacement()) {
+	if desc.TemplateID != sb.TemplateID || ValidateLabelSelector(selector) != nil || !spec.Placement().Equal(selector.requiredPlacement()) ||
+		!slices.Equal(spec.WorkspaceVolumes, sb.WorkspaceVolumes) {
 		return checkpointstore.ErrConflict
 	}
 	if !a.relocatableStorage(spec) {
@@ -335,11 +402,24 @@ func (a *serverFailover) verifyRecoveryFork(ctx context.Context, sb FailoverSand
 }
 
 func (a *serverFailover) SelectTarget(ctx context.Context, sb FailoverSandbox, nodes []ObservedNodeHealth) (ObservedNodeHealth, error) {
-	if sb.PendingReplacementID == "" {
+	if sb.PendingHandoffNodeID != "" {
+		return pendingHandoffTarget(sb, nodes)
+	}
+	if sb.PendingReplacementID == "" || len(sb.WorkspaceVolumes) != 0 {
 		selector := DefaultRelocationTargetSelector{canLazySync: func(id string) bool {
 			rec, err := a.lookupManagedTemplate(ctx, id)
 			return err == nil && rec.Status == templatebuild.StatusReady && rec.Spec.TemplateID == id
 		}}
+		if sb.recovery != nil && sb.recovery.rolledBackNodeID != "" {
+			// The failed receiver may have retired this deterministic SID.
+			// Prefer a different receiver, but allow transient refusals to
+			// retry on the same node when there is no alternative.
+			selector.avoidNodeID = sb.recovery.rolledBackNodeID
+			if target, err := selector.SelectTarget(ctx, sb, nodes); !errors.Is(err, ErrNoHealthyTarget) {
+				return target, err
+			}
+			selector.avoidNodeID = ""
+		}
 		return selector.SelectTarget(ctx, sb, nodes)
 	}
 	// A successful but unacknowledged import can occupy the last free slot.
@@ -357,21 +437,21 @@ func (a *serverFailover) SelectTarget(ctx context.Context, sb FailoverSandbox, n
 
 func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationRestoreRequest) (RelocationResult, error) {
 	sb := req.Sandbox
-	held, err := a.leases.CheckLease(ctx, sb.SandboxID, sb.SourceNodeID, req.Lease.Token)
-	if err != nil {
+	if err := a.requireRelocationHold(ctx, sb.SandboxID, sb.SourceNodeID, req.Lease.Token); err != nil {
 		return RelocationResult{}, err
-	}
-	if !held {
-		return RelocationResult{}, ErrRelocationLeaseHeld
 	}
 	if strings.TrimSpace(sb.Metadata["volumes"]) != "" || sb.recovery != nil && sb.recovery.unsafeStorage {
 		return RelocationResult{}, ErrNonRelocatableStorage
 	}
-	if sb.recovery == nil || sb.recovery.receipt != sb.receipt() {
-		// A custom observer cannot attest to the immutable storage binding.
+	if sb.recovery == nil || sb.recovery.receipt != sb.receipt() || sb.recovery.hasWorkspaceVolumes || len(sb.WorkspaceVolumes) != 0 {
+		// A custom observer cannot attest to the immutable storage binding
+		// or provide the inventory used for the lease move.
 		if err := a.verifyRecoveryFork(ctx, sb); err != nil {
 			return RelocationResult{}, err
 		}
+	}
+	if len(sb.WorkspaceVolumes) != 0 {
+		return a.restoreVolumeSandbox(ctx, req)
 	}
 	// Additional veto for live or suspended-bound leases known locally,
 	// including attachments acquired after the immutable capture.
@@ -404,50 +484,12 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 	if err != nil || sb.PendingReplacementID != "" && sb.PendingReplacementID != id {
 		return RelocationResult{}, ErrNoHealthyTarget
 	}
-	template, manifest, err := a.resolveTemplate(ctx, sb.TemplateID)
+	command, err := a.failoverRestoreCommand(ctx, n, sb, id, req.Lease, sb.PendingReplacementID != "")
 	if err != nil {
 		return RelocationResult{}, err
 	}
-	tpl, ok := a.router.nodeTemplate(n, template)
-	if template != sb.TemplateID || ok && !matchesPublication(tpl, manifest) {
-		return RelocationResult{}, ErrNoHealthyTarget
-	}
-	command := nodeagent.CreateRequest{ID: id, OperationID: id, TemplateID: template, TemplateManifestSHA256: tpl.ManifestSHA256, TimeoutSeconds: a.liveConfig().DefaultTimeoutSeconds, AdoptCheckpointPin: true}
-	var publication templatebuild.BuildRecord
-	if !ok {
-		if manifest == "" {
-			return RelocationResult{}, ErrNoHealthyTarget
-		}
-		publication, err = a.readyPublication(ctx, template, manifest)
-		if err != nil {
-			return RelocationResult{}, err
-		}
-		command.TemplateManifestSHA256 = publication.ManifestSHA256
-	} else if manifest == "" {
-		command.CheckpointAdmission = nodeagent.CheckpointStaticOnly
-	}
-	if !a.router.admits(n) {
-		if sb.PendingReplacementID == "" {
-			return RelocationResult{}, ErrNoHealthyTarget
-		}
-		command.CheckpointAdmission = nodeagent.CheckpointReplayOnly
-	}
-	// Recheck after inspecting the source and looking up a cold publication.
-	if held, err = a.leases.CheckLease(ctx, sb.SandboxID, sb.SourceNodeID, req.Lease.Token); err != nil {
-		return RelocationResult{}, err
-	} else if !held {
-		return RelocationResult{}, ErrRelocationLeaseHeld
-	}
-	if !ok && command.CheckpointAdmission != nodeagent.CheckpointReplayOnly {
-		if err := a.recordLazyInstall(ctx, n, publication); err != nil {
-			return RelocationResult{}, err
-		}
-		command.LazyTemplateSync = syncRequest(publication)
-	}
 	if sb.PendingReplacementID == "" {
-		pin := checkpointstore.Pin{Version: 1, CheckpointID: sb.PinnedCheckpointID, ManifestSHA256: sb.PinnedManifestSHA256,
-			SandboxID: id, NodeID: req.TargetNodeID, PinnedAt: time.Now().UTC(), AdoptedFrom: sb.SandboxID}
-		if err := a.checkpoints.PutPin(ctx, pin); err != nil {
+		if err := a.putReplacementPin(ctx, sb, req.TargetNodeID, id); err != nil {
 			return RelocationResult{}, err
 		}
 	}
@@ -458,10 +500,195 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 		}
 		return RelocationResult{}, err
 	}
-	if instance.ID != id || instance.Owner != n.info.Owner || instance.State != "running" || instance.TemplateID != template {
+	if !matchesFailoverInstance(instance, n.info.Owner, command) {
 		return RelocationResult{}, checkpointstore.ErrConflict
 	}
 	return RelocationResult{ReplacementSandboxID: id, TargetNodeID: req.TargetNodeID}, nil
+}
+
+func (a *serverFailover) requireRelocationHold(ctx context.Context, sandboxID, sourceNodeID, token string) error {
+	held, err := a.leases.CheckLease(ctx, sandboxID, sourceNodeID, token)
+	if err == nil && !held {
+		return ErrRelocationLeaseHeld
+	}
+	return err
+}
+
+func (a *serverFailover) failoverRestoreCommand(ctx context.Context, n *executionNode, sb FailoverSandbox, id string, lease RelocationLease, replay bool) (nodeagent.CreateRequest, error) {
+	templateID := sb.TemplateID
+	template, manifest, err := a.resolveTemplate(ctx, templateID)
+	if err != nil {
+		return nodeagent.CreateRequest{}, err
+	}
+	tpl, ok := a.router.nodeTemplate(n, template)
+	if template != templateID || ok && !matchesPublication(tpl, manifest) {
+		return nodeagent.CreateRequest{}, ErrNoHealthyTarget
+	}
+	command := nodeagent.CreateRequest{ID: id, OperationID: id, TemplateID: template, TemplateManifestSHA256: tpl.ManifestSHA256, TimeoutSeconds: a.liveConfig().DefaultTimeoutSeconds, AdoptCheckpointPin: true}
+	var publication templatebuild.BuildRecord
+	if !ok {
+		if manifest == "" {
+			return nodeagent.CreateRequest{}, ErrNoHealthyTarget
+		}
+		publication, err = a.readyPublication(ctx, template, manifest)
+		if err != nil {
+			return nodeagent.CreateRequest{}, err
+		}
+		command.TemplateManifestSHA256 = publication.ManifestSHA256
+	} else if manifest == "" {
+		command.CheckpointAdmission = nodeagent.CheckpointStaticOnly
+	}
+	if !a.router.admits(n) {
+		if !replay {
+			return nodeagent.CreateRequest{}, ErrNoHealthyTarget
+		}
+		command.CheckpointAdmission = nodeagent.CheckpointReplayOnly
+	}
+	// Recheck after inspecting the source and looking up a cold publication.
+	if err := a.requireRelocationHold(ctx, sb.SandboxID, sb.SourceNodeID, lease.Token); err != nil {
+		return nodeagent.CreateRequest{}, err
+	}
+	if !ok && command.CheckpointAdmission != nodeagent.CheckpointReplayOnly {
+		if err := a.recordLazyInstall(ctx, n, publication); err != nil {
+			return nodeagent.CreateRequest{}, err
+		}
+		command.LazyTemplateSync = syncRequest(publication)
+	}
+	return command, nil
+}
+
+func (a *serverFailover) putReplacementPin(ctx context.Context, sb FailoverSandbox, nodeID, sandboxID string) error {
+	return a.checkpoints.PutPin(ctx, checkpointstore.Pin{Version: 1, CheckpointID: sb.PinnedCheckpointID, ManifestSHA256: sb.PinnedManifestSHA256,
+		SandboxID: sandboxID, NodeID: nodeID, PinnedAt: time.Now().UTC(), AdoptedFrom: sb.SandboxID})
+}
+
+func matchesFailoverInstance(i core.Instance, owner core.ExecutionOwner, command nodeagent.CreateRequest) bool {
+	return i.ID == command.ID && i.Owner == owner && i.State == "running" && i.TemplateID == command.TemplateID
+}
+
+func (a *serverFailover) volumeHandoffReceiver(sb FailoverSandbox, nodeID string) (*executionNode, core.ExecutionOwner, string, error) {
+	a.router.mu.RLock()
+	defer a.router.mu.RUnlock()
+	n := a.router.byID[nodeID]
+	if n == nil || nodeID == sb.SourceNodeID || !n.info.SupportsRelocatableVolumes ||
+		n.info.Owner.Incarnation == "" || a.fenced(n) || n.seen.IsZero() || time.Since(n.seen) >= a.router.lease ||
+		!sb.requiredSelector().Matches(a.router.effectiveNodeLabels(n, a.cfg.NodeLabels[nodeID])) {
+		return nil, core.ExecutionOwner{}, "", ErrNoHealthyTarget
+	}
+	id, err := replacementID(n.info.RouteTag, sb.SandboxID, sb.PinnedManifestSHA256)
+	return n, n.info.Owner, id, err
+}
+
+func (a *serverFailover) restoreVolumeSandbox(ctx context.Context, req RelocationRestoreRequest) (RelocationResult, error) {
+	sb := req.Sandbox
+	handoffs, ok := a.leases.(volumeHandoffStore)
+	if !ok {
+		return RelocationResult{}, ErrNonRelocatableStorage
+	}
+	if err := a.checkSource(ctx, sb); err != nil {
+		return RelocationResult{}, err
+	}
+	desired, pending, err := handoffs.PendingVolumeHandoff(ctx, sb.SandboxID, sb.PinnedManifestSHA256)
+	if err != nil {
+		return RelocationResult{}, err
+	}
+	receiver, owner, id, err := a.volumeHandoffReceiver(sb, req.TargetNodeID)
+	if err != nil {
+		return RelocationResult{}, err
+	}
+	if pending {
+		if desired.SourceNodeID != sb.SourceNodeID || desired.TargetNodeID != req.TargetNodeID ||
+			desired.TargetIncarnation != owner.Incarnation || desired.TargetSandboxID != id ||
+			sb.PendingReplacementID != "" && sb.PendingReplacementID != id {
+			return RelocationResult{}, ErrVolumeHandoffConflict
+		}
+	} else {
+		command, err := a.failoverRestoreCommand(ctx, receiver, sb, id, req.Lease, false)
+		if err != nil {
+			return RelocationResult{}, err
+		}
+		command.AdoptVolumeLeases = true
+		if sb.PendingReplacementID != "" {
+			// A crash after rollback committed can leave the old S3 pin.
+			// Prove its exact prior target under this hold before removing
+			// it, and finish removal before beginning the next attempt.
+			previous, rolledBack, err := handoffs.RolledBackVolumeHandoff(ctx, sb.SandboxID, sb.PinnedManifestSHA256)
+			if err != nil {
+				return RelocationResult{}, err
+			}
+			if !rolledBack || previous.SourceNodeID != sb.SourceNodeID || previous.TargetSandboxID != sb.PendingReplacementID {
+				return RelocationResult{}, ErrVolumeHandoffConflict
+			}
+			if err := a.requireRelocationHold(ctx, sb.SandboxID, sb.SourceNodeID, req.Lease.Token); err != nil {
+				return RelocationResult{}, err
+			}
+			if err := a.checkpoints.DeletePin(ctx, sb.PinnedCheckpointID, previous.TargetSandboxID); err != nil {
+				return RelocationResult{}, err
+			}
+		}
+		desired = VolumeHandoff{
+			SourceSandboxID: sb.SandboxID, CheckpointDigest: sb.PinnedManifestSHA256, SourceNodeID: sb.SourceNodeID,
+			TargetSandboxID: id, TargetNodeID: req.TargetNodeID, TargetIncarnation: owner.Incarnation,
+			RestoreCommand: command, ExpectedVolumes: sb.WorkspaceVolumes,
+		}
+	}
+	handoff, result, err := handoffs.BeginVolumeHandoff(ctx, req.Lease, desired)
+	if err != nil {
+		return RelocationResult{}, err
+	}
+	switch result {
+	case HandoffMoved, HandoffReplay:
+	case HandoffCompleted:
+		// A completed generation has no source work left to dispatch.
+		return RelocationResult{}, ErrUnpinnedCheckpoint
+	default:
+		return RelocationResult{}, ErrVolumeHandoffConflict
+	}
+	command := handoff.RestoreCommand
+	if handoff.TargetNodeID != req.TargetNodeID || handoff.TargetSandboxID != id || handoff.TargetIncarnation != owner.Incarnation ||
+		!slices.Equal(handoff.ExpectedVolumes, sb.WorkspaceVolumes) || command.ID != id ||
+		command.TemplateID != sb.TemplateID || !command.AdoptVolumeLeases {
+		return RelocationResult{}, ErrVolumeHandoffConflict
+	}
+	if err := a.requireRelocationHold(ctx, sb.SandboxID, sb.SourceNodeID, req.Lease.Token); err != nil {
+		return RelocationResult{}, err
+	}
+	// Replay creates a missing pin after a crash between PG commit and S3.
+	// PutPin also repairs a missing node index if the primary had committed.
+	if err := a.putReplacementPin(ctx, sb, handoff.TargetNodeID, id); err != nil {
+		return RelocationResult{}, err
+	}
+	current, currentOwner, currentID, err := a.volumeHandoffReceiver(sb, handoff.TargetNodeID)
+	if err != nil {
+		return RelocationResult{}, err
+	}
+	if current != receiver || currentOwner != owner || currentID != id {
+		return RelocationResult{}, ErrNoHealthyTarget
+	}
+	if !a.router.admits(receiver) {
+		// Admission is a delivery-only hint, excluded from the operation
+		// digest. Do not freshly admit on a now-ineligible receiver.
+		command.CheckpointAdmission = nodeagent.CheckpointReplayOnly
+	}
+	if err := a.requireRelocationHold(ctx, sb.SandboxID, sb.SourceNodeID, req.Lease.Token); err != nil {
+		return RelocationResult{}, err
+	}
+	instance, err := receiver.service.RestoreCheckpoint(ctx, sb.receipt(), command)
+	if err != nil {
+		remote, _ := errors.AsType[*nodeagent.Error](err)
+		if nodeagent.NotAccepted(err) || remote != nil && remote.Cleaned && !remote.Pending && remote.VolumesAbortedSuspended {
+			if rollbackErr := handoffs.RollbackVolumeHandoff(ctx, req.Lease, handoff); rollbackErr != nil {
+				return RelocationResult{}, errors.Join(err, fmt.Errorf("rollback volume handoff: %w", rollbackErr))
+			}
+			return RelocationResult{}, errors.Join(err, a.checkpoints.DeletePin(ctx, sb.PinnedCheckpointID, id))
+		}
+		// An indeterminate receiver must retain both its leases and pin.
+		return RelocationResult{}, err
+	}
+	if !matchesFailoverInstance(instance, owner, command) {
+		return RelocationResult{}, checkpointstore.ErrConflict
+	}
+	return RelocationResult{ReplacementSandboxID: id, TargetNodeID: handoff.TargetNodeID}, nil
 }
 
 func (a *serverFailover) UpdateActivePin(ctx context.Context, update PinUpdate) error {
@@ -470,15 +697,21 @@ func (a *serverFailover) UpdateActivePin(ctx context.Context, update PinUpdate) 
 	if err := a.checkSource(ctx, sb); err != nil {
 		return err
 	}
-	checkLease := func() error {
-		held, err := a.leases.CheckLease(ctx, sb.SandboxID, sb.SourceNodeID, update.LeaseToken)
+	checkLease := func() error { return a.requireRelocationHold(ctx, sb.SandboxID, sb.SourceNodeID, update.LeaseToken) }
+	var handoffs volumeHandoffStore
+	if update.workspaceHandoff {
+		var ok bool
+		handoffs, ok = a.leases.(volumeHandoffStore)
+		if !ok {
+			return ErrNonRelocatableStorage
+		}
+		pending, ok, err := handoffs.PendingVolumeHandoff(ctx, sb.SandboxID, sb.PinnedManifestSHA256)
 		if err != nil {
 			return err
 		}
-		if !held {
-			return ErrRelocationLeaseHeld
+		if !ok || pending.SourceNodeID != sb.SourceNodeID || pending.TargetSandboxID != update.ReplacementSandboxID || pending.TargetNodeID != update.NewNodeID {
+			return ErrVolumeHandoffConflict
 		}
-		return nil
 	}
 	// Remove superseded source pins first, after the receiver's ACK. A
 	// partial cleanup must leave the head and its pending handoff intact;
@@ -503,5 +736,19 @@ func (a *serverFailover) UpdateActivePin(ctx context.Context, update PinUpdate) 
 	}
 	// Deleting the original is the commit point; the replacement already
 	// protects the archive and remains discoverable if the reply is lost.
-	return a.checkpoints.DeletePin(ctx, sb.PinnedCheckpointID, sb.SandboxID)
+	if err := a.checkpoints.DeletePin(ctx, sb.PinnedCheckpointID, sb.SandboxID); err != nil {
+		if handoffs == nil {
+			return err
+		}
+		// The primary may already be absent even when deletion of its
+		// node index or the response failed. Only the primary holds custody.
+		held, verifyErr := a.checkpoints.HasPin(ctx, sb.PinnedCheckpointID, sb.SandboxID)
+		if held || verifyErr != nil {
+			return errors.Join(err, verifyErr)
+		}
+	}
+	if handoffs != nil {
+		return handoffs.CompleteVolumeHandoff(ctx, sb.SandboxID, sb.PinnedManifestSHA256, update.ReplacementSandboxID)
+	}
+	return nil
 }
