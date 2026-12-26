@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/keyring"
@@ -140,6 +141,146 @@ func TestRulesEnvelopeInvalidParameters(t *testing.T) {
 	}
 	reject(key, "", "sandbox")
 	reject(key, "cluster", "")
+}
+
+func TestBrokerReloadEnvelopeKeyring(t *testing.T) {
+	const cluster, sandbox = "cluster", "sandbox"
+	makeRing := func(active string) *keyring.Ring {
+		t.Helper()
+		raw := []byte(`{"activeKeyId":"` + active + `","keys":{"old":"` + strings.Repeat("01", 32) + `","next":"` + strings.Repeat("02", 32) + `"}}`)
+		defer clear(raw)
+		ring, err := keyring.Parse(raw, bytes.TrimSpace, 256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ring.Clear)
+		return ring
+	}
+	old, next := makeRing("old"), makeRing("next")
+	b, err := NewBroker(Config{}, Options{
+		AllowEmptyRoutes: true, ClusterID: cluster, EnvelopeKey: bytes.Repeat([]byte{1}, RulesEnvelopeKeySize),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Close)
+	routes := []DynamicRoute{{Host: "api.example.test", Port: 443, Headers: map[string][]byte{"X-Token": []byte("fixture")}}}
+	defer ClearDynamicRoutes(routes)
+	seal := func() []byte {
+		t.Helper()
+		envelope, err := b.SealDynamicRoutes(sandbox, routes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return envelope
+	}
+	checkOpen := func(envelope []byte) bool {
+		t.Helper()
+		got, err := b.OpenDynamicRoutes(sandbox, envelope)
+		defer ClearDynamicRoutes(got)
+		if err != nil || !reflect.DeepEqual(got, routes) {
+			t.Errorf("rules envelope did not round-trip: %v", err)
+			return false
+		}
+		return true
+	}
+
+	legacyEnvelope, retiredLegacy := seal(), b.envelopeKey
+	callerRing := old.Clone()
+	b.ReloadEnvelopeKeyring(callerRing)
+	callerRing.Clear()
+	if !bytes.Equal(retiredLegacy, make([]byte, RulesEnvelopeKeySize)) {
+		t.Fatal("reload left retired legacy key bytes intact")
+	}
+	oldEnvelope := seal()
+	if !bytes.HasPrefix(oldEnvelope, []byte("CGKR1:3:old:")) || !checkOpen(legacyEnvelope) {
+		t.Fatal("reload did not install an independently owned ring that can read legacy envelopes")
+	}
+	retired := b.envelopeKeyring
+	b.ReloadEnvelopeKeyring(next)
+	nextEnvelope := seal()
+	if !bytes.HasPrefix(nextEnvelope, []byte("CGKR1:4:next:")) || !checkOpen(oldEnvelope) {
+		t.Fatal("rotation failed to switch the write key or retain old reads")
+	}
+	if got, err := OpenDynamicRoutesWithKeyring(retired, cluster, sandbox, oldEnvelope); err == nil {
+		ClearDynamicRoutes(got)
+		t.Fatal("the retired broker ring still decrypts envelopes")
+	}
+
+	start := make(chan struct{})
+	var users sync.WaitGroup
+	for range 4 {
+		users.Go(func() {
+			<-start
+			for range 32 {
+				envelope, err := b.SealDynamicRoutes(sandbox, routes)
+				if err != nil {
+					t.Errorf("seal during rotation: %v", err)
+					return
+				}
+				if !checkOpen(envelope) {
+					return
+				}
+			}
+		})
+	}
+	users.Go(func() {
+		<-start
+		for range 32 {
+			b.ReloadEnvelopeKeyring(old)
+			b.ReloadEnvelopeKeyring(next)
+		}
+	})
+	close(start)
+	users.Wait()
+
+	assertDisabled := func() {
+		t.Helper()
+		if b.HasEnvelopeKey() {
+			t.Error("disabled broker reports an envelope key")
+		}
+		if _, err := b.SealDynamicRoutes(sandbox, routes); err == nil {
+			t.Error("disabled broker sealed an envelope")
+		}
+		if got, err := b.OpenDynamicRoutes(sandbox, nextEnvelope); err == nil {
+			ClearDynamicRoutes(got)
+			t.Error("disabled broker opened an envelope")
+		}
+	}
+	b.ReloadEnvelopeKeyring(nil)
+	assertDisabled()
+	b.ReloadEnvelopeKeyring(next)
+
+	closing := make(chan struct{})
+	users.Go(func() {
+		<-closing
+		for range 32 {
+			b.ReloadEnvelopeKeyring(next)
+		}
+	})
+	users.Go(func() {
+		<-closing
+		for range 32 {
+			// Either operation may fail once Close has cleared the keyring.
+			_, _ = b.SealDynamicRoutes(sandbox, routes)
+			got, _ := b.OpenDynamicRoutes(sandbox, nextEnvelope)
+			ClearDynamicRoutes(got)
+		}
+	})
+	users.Go(func() {
+		<-closing
+		b.Close()
+	})
+	close(closing)
+	users.Wait()
+
+	b.ReloadEnvelopeKeyring(next)
+	assertDisabled()
+	got, err := OpenDynamicRoutesWithKeyring(next, cluster, sandbox, nextEnvelope)
+	defer ClearDynamicRoutes(got)
+	if err != nil {
+		t.Fatal("closing the broker cleared the caller-owned ring")
+	}
 }
 
 func TestRulesEnvelopeTamperingAndTruncation(t *testing.T) {

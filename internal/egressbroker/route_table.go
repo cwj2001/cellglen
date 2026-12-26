@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/cwj2001/cellglen/internal/egress"
 )
@@ -44,7 +45,7 @@ func (table *routeTable) add(r *compiledRoute) {
 	table.routeList = append(table.routeList, r.name)
 }
 
-func (b *Broker) compileRouteTable(routes []CredentialRouteConfig) (*routeTable, error) {
+func (b *Broker) compileRouteTable(routes []CredentialRouteConfig, fromStream bool) (*routeTable, error) {
 	table := newRouteTable(len(routes))
 	for _, r := range routes {
 		origin, err := parseHTTPSOrigin(r.Origin)
@@ -55,6 +56,7 @@ func (b *Broker) compileRouteTable(routes []CredentialRouteConfig) (*routeTable,
 		if err != nil {
 			return nil, err
 		}
+		compiled.fromStream = fromStream
 		table.add(compiled)
 	}
 	return table, nil // Normalization already sorted routes by name.
@@ -143,7 +145,16 @@ func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLa
 // PrepareDynamicRoutes validates and compiles a replacement Stream 2 route set
 // without mutating live state. Invoke the returned commit after the matching
 // LKG bundle is durable. Policy callers serialize prepare/persist/commit by revision.
+// If the local routes have since changed and conflict, the commit publishes nothing.
 func (b *Broker) PrepareDynamicRoutes(routes []CredentialRouteConfig) (commit func(), err error) {
+	publish, err := b.prepareDynamicRouteSwap(routes)
+	if err != nil {
+		return nil, err
+	}
+	return func() { _ = publish() }, nil
+}
+
+func (b *Broker) prepareDynamicRouteSwap(routes []CredentialRouteConfig) (func() error, error) {
 	norm, err := normalizePolicyRoutes(routes, b.provider != nil || b.streamProvider != nil)
 	if err != nil {
 		return nil, err
@@ -163,18 +174,16 @@ func (b *Broker) PrepareDynamicRoutes(routes []CredentialRouteConfig) (commit fu
 			}
 		}
 	}
-	stream, err := b.compileRouteTable(norm)
+	stream, err := b.compileRouteTable(norm, true)
 	if err != nil {
 		return nil, err
 	}
-	b.routeMu.Lock()
-	local := b.staticTable
-	b.routeMu.Unlock()
-	return b.prepareRouteSwap(local, stream)
+	return b.prepareRouteSwap(stream, true)
 }
 
 // PrepareLocalRoutes stages a trusted local JSON refresh without changing any
-// published routes. The caller serializes this with Stream 2 preparation and commits.
+// published routes. If the Stream 2 routes have changed and conflict by commit
+// time, the commit publishes nothing.
 func (b *Broker) PrepareLocalRoutes(routes []CredentialRouteConfig) (commit func(), err error) {
 	norm, err := normalizeCredentialRoutes(routes, b.provider != nil)
 	if err != nil {
@@ -183,47 +192,71 @@ func (b *Broker) PrepareLocalRoutes(routes []CredentialRouteConfig) (commit func
 	if err := validateRouteFiles(Config{Routes: norm}); err != nil {
 		return nil, err
 	}
-	local, err := b.compileRouteTable(norm)
+	local, err := b.compileRouteTable(norm, false)
 	if err != nil {
 		return nil, err
 	}
-	b.routeMu.Lock()
-	stream := b.streamTable
-	b.routeMu.Unlock()
-	return b.prepareRouteSwap(local, stream)
+	publish, err := b.prepareRouteSwap(local, false)
+	if err != nil {
+		return nil, err
+	}
+	return func() { _ = publish() }, nil
 }
 
-func (b *Broker) prepareRouteSwap(local, stream *routeTable) (func(), error) {
+func (b *Broker) prepareRouteSwap(replacement *routeTable, fromStream bool) (func() error, error) {
+	// Stage one half against an immutable snapshot of the other half.
+	routePair := func() (local, stream *routeTable) {
+		if fromStream {
+			return b.staticTable, replacement
+		}
+		return replacement, b.streamTable
+	}
+	b.routeMu.Lock()
+	local, stream := routePair()
+	b.routeMu.Unlock()
 	next, err := mergeRouteTables(local, stream)
 	if err != nil {
 		return nil, err
 	}
-	return sync.OnceFunc(func() {
+	return sync.OnceValue(func() error {
 		b.routeMu.Lock()
 		defer b.routeMu.Unlock()
-		if b.closed {
-			return
+		if b.closed.Load() {
+			return nil
 		}
-		b.staticTable, b.streamTable = local, stream
-		previous := b.table.Swap(next)
-		for name, r := range previous.routes {
-			if next.routes[name] != r {
-				// In-flight requests keep their table and transport. Only pooled
-				// idle connections are closed; no retirement goroutine is needed.
-				r.transport.CloseIdleConnections()
+		currentLocal, currentStream := routePair()
+		if currentLocal != local || currentStream != stream {
+			var err error
+			next, err = mergeRouteTables(currentLocal, currentStream)
+			if err != nil {
+				return err
 			}
 		}
+		b.staticTable, b.streamTable = currentLocal, currentStream
+		previous := b.table.Swap(next)
+		b.retiredTransports = slices.DeleteFunc(b.retiredTransports, func(ref weak.Pointer[http.Transport]) bool {
+			return ref.Value() == nil
+		})
+		for name, r := range previous.routes {
+			if next.routes[name] != r {
+				r.transport.CloseIdleConnections()
+				// A request that already selected this route may still open a
+				// connection after retirement. Track its pool without keeping
+				// otherwise unreachable transports alive.
+				b.retiredTransports = append(b.retiredTransports, weak.Make(r.transport))
+			}
+		}
+		return nil
 	}), nil
 }
 
-// ReplaceDynamicRoutes atomically replaces all Stream 2 routes, retaining startup routes.
+// ReplaceDynamicRoutes atomically replaces all Stream 2 routes, retaining local routes.
 func (b *Broker) ReplaceDynamicRoutes(routes []CredentialRouteConfig) error {
-	commit, err := b.PrepareDynamicRoutes(routes)
+	commit, err := b.prepareDynamicRouteSwap(routes)
 	if err != nil {
 		return err
 	}
-	commit()
-	return nil
+	return commit()
 }
 
 type controlInventory struct {
@@ -296,9 +329,22 @@ func (b *Broker) protectControl(prefixes []netip.Prefix, hosts []string) {
 		return
 	}
 	b.control.Store(&next)
+	b.closeRouteIdleConnections()
+}
+
+// closeRouteIdleConnections flushes active and retired pools. The caller holds routeMu.
+func (b *Broker) closeRouteIdleConnections() {
 	for _, r := range b.table.Load().routes {
 		r.transport.CloseIdleConnections()
 	}
+	b.retiredTransports = slices.DeleteFunc(b.retiredTransports, func(ref weak.Pointer[http.Transport]) bool {
+		tr := ref.Value()
+		if tr == nil {
+			return true
+		}
+		tr.CloseIdleConnections()
+		return false
+	})
 }
 
 // doUpstream guards reused connections as well as new TCP dials. The callback

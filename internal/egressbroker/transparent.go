@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+	"weak"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -102,6 +103,7 @@ type Options struct {
 
 type compiledRoute struct {
 	name                string
+	fromStream          bool
 	origin              parsedOrigin
 	headerName          string
 	headerPrefix        string
@@ -125,7 +127,8 @@ type Broker struct {
 	staticTable       *routeTable
 	streamTable       *routeTable
 	routeMu           sync.Mutex
-	closed            bool
+	retiredTransports []weak.Pointer[http.Transport]
+	closed            atomic.Bool
 	control           controlDeny
 	hardDeny          []netip.Prefix
 	topologyProtected []netip.Prefix
@@ -190,7 +193,7 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 		nodeID:            opts.NodeID,
 	}
 	b.dialDeps = dialDependencies{connect: opts.DialContext, control: &b.control}
-	b.staticTable, err = b.compileRouteTable(norm.Routes)
+	b.staticTable, err = b.compileRouteTable(norm.Routes, false)
 	if err != nil {
 		return nil, err
 	}
@@ -408,23 +411,39 @@ func (b *Broker) OpenDynamicRoutes(sandboxID string, envelope []byte) ([]Dynamic
 	return OpenDynamicRoutes(b.envelopeKey, b.clusterID, sandboxID, envelope)
 }
 
+// ReloadEnvelopeKeyring replaces the rules key source with a broker-owned clone.
+// A nil ring disables envelope operations. A closed broker stays disabled.
+func (b *Broker) ReloadEnvelopeKeyring(ring *keyring.Ring) {
+	b.envelopeMu.Lock()
+	defer b.envelopeMu.Unlock()
+	if b.closed.Load() {
+		return
+	}
+	b.replaceEnvelopeKeyring(ring)
+}
+
+// replaceEnvelopeKeyring requires envelopeMu to be held for writing.
+func (b *Broker) replaceEnvelopeKeyring(ring *keyring.Ring) {
+	next := ring.Clone()
+	clear(b.envelopeKey)
+	b.envelopeKey = nil
+	b.envelopeKeyring.Clear()
+	b.envelopeKeyring = next
+}
+
 // Close wipes the rules key and closes the broker's provider and idle connections.
 func (b *Broker) Close() {
 	b.closeOnce.Do(func() {
 		b.envelopeMu.Lock()
-		clear(b.envelopeKey)
-		b.envelopeKey = nil
-		b.envelopeKeyring.Clear()
-		b.envelopeKeyring = nil
+		b.closed.Store(true)
+		b.replaceEnvelopeKeyring(nil)
 		b.envelopeMu.Unlock()
 		if b.ownedProvider != nil {
 			_ = b.ownedProvider.Close()
 		}
 		b.routeMu.Lock()
-		b.closed = true
-		for _, r := range b.table.Load().routes {
-			r.transport.CloseIdleConnections()
-		}
+		b.closeRouteIdleConnections()
+		b.retiredTransports = nil
 		b.routeMu.Unlock()
 		if b.dynamicTransport != nil {
 			b.dynamicTransport.CloseIdleConnections()
@@ -1095,7 +1114,7 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		redactSecrets = append(redactSecrets, injectValue)
 	} else if staticGranted && !route.secretless || !staticGranted && dynRoute.ProviderRoute != "" {
 		provider := b.provider
-		if staticGranted && route.secretRef != "" && provider == nil {
+		if staticGranted && route.fromStream && b.streamProvider != nil {
 			provider = b.streamProvider
 		}
 		if provider == nil {
