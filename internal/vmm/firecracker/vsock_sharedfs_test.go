@@ -3,6 +3,7 @@ package firecracker
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -29,6 +30,10 @@ func TestSharedDirMountJSONRejectsAmbiguousGrants(t *testing.T) {
 		`{"name":"data","guestPath":"/data","readOnly":true,"readOnly":false}`,
 		`{"name":"data","guestPath":"/data","ReadOnly":true}`,
 		`{"name":"data","guestPath":"/data","readOnly":null}`,
+		`{"name":"data","guestPath":"/data","mountID":null}`,
+		`{"name":"data","guestPath":"/data","mountId":"other"}`,
+		`{"name":"data","guestPath":"/data","mountID":"a","mountID":"b"}`,
+		`{"name":"data","guestPath":"/data","mountID":"../other"}`,
 		`{"name":"data","guestPath":"/data","hostPath":"/private"}`,
 		`null`,
 	} {
@@ -41,6 +46,103 @@ func TestSharedDirMountJSONRejectsAmbiguousGrants(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"name":"data","guestPath":"/data"}`), &mount); err != nil ||
 		mount != (SharedDirMountSpec{Name: "data", GuestPath: "/data"}) {
 		t.Fatalf("omitted readOnly must default to false: %+v (%v)", mount, err)
+	}
+	legacy, err := NormalizeSharedDirMounts([]SharedDirMountSpec{mount})
+	if err != nil || len(legacy) != 1 || legacy[0].MountID != "" || legacy[0].GrantKey() != "data" {
+		t.Fatalf("changed single grant: %+v (%v)", legacy, err)
+	}
+}
+
+func TestSharedDirSameExport(t *testing.T) {
+	specs := []SharedDirMountSpec{
+		{Name: "projects", MountID: "Source_1", GuestPath: "/workspace", SubPath: "team/source"},
+		{Name: "projects", MountID: "deps", GuestPath: "/dependencies", SubPath: "team/dependencies", ReadOnly: true},
+		{Name: "projects", MountID: "reports", GuestPath: "/reports", SubPath: "team/reports"},
+		{Name: "projects", MountID: strings.Repeat("D", 64), GuestPath: "/documents", SubPath: "team/documents", ReadOnly: true},
+	}
+	if err := ValidateSharedDirMounts(specs); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded []SharedDirMountSpec
+	if err := json.Unmarshal(raw, &decoded); err != nil || !slices.Equal(decoded, specs) {
+		t.Fatalf("explicit IDs did not round-trip: %s (%v)", raw, err)
+	}
+
+	for i := range specs {
+		specs[i].MountID = ""
+	}
+	if err := ValidateSharedDirMounts(specs); err == nil {
+		t.Fatal("ambiguous Hello keys accepted without normalization")
+	}
+	got, err := NormalizeSharedDirMounts(specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, key := range []string{"m1", "m2", "m3", "m4"} {
+		if got[i].MountID != key || got[i].GrantKey() != key || specs[i].MountID != "" {
+			t.Fatalf("grant %d: %+v (input %+v)", i, got[i], specs[i])
+		}
+	}
+	for _, input := range [][]SharedDirMountSpec{specs, got} {
+		again, err := NormalizeSharedDirMounts(input)
+		if err != nil || !slices.Equal(again, got) {
+			t.Fatalf("unstable grants: %+v (%v)", again, err)
+		}
+	}
+}
+
+func TestSharedDirGrantKeyCollisions(t *testing.T) {
+	specs := []SharedDirMountSpec{
+		{Name: "projects", GuestPath: "/workspace", SubPath: "team/src"},
+		{Name: "projects", GuestPath: "/copy", SubPath: "team/src-old"},
+		{Name: "projects", GuestPath: "/docs", SubPath: "docs", MountID: "m2"},
+		{Name: "m1", GuestPath: "/legacy"},
+		{Name: "extra", GuestPath: "/extra", MountID: "m4"},
+	}
+	got, err := NormalizeSharedDirMounts(specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, key := range []string{"m3", "m5", "m2", "m1", "m4"} {
+		if got[i].GrantKey() != key {
+			t.Fatalf("grant %d: got %q, want %q", i, got[i].GrantKey(), key)
+		}
+	}
+	if raw, err := json.Marshal(got[3]); err != nil || string(raw) != `{"name":"m1","guestPath":"/legacy","readOnly":false}` {
+		t.Fatalf("changed legacy wire format: %s (%v)", raw, err)
+	}
+	for _, duplicate := range []string{"m1", "m2", "m4"} {
+		specs[0].MountID = duplicate
+		if _, err := NormalizeSharedDirMounts(specs); err == nil {
+			t.Errorf("accepted duplicate grant key %q", duplicate)
+		}
+	}
+}
+
+func TestSharedDirInvalidMounts(t *testing.T) {
+	a := SharedDirMountSpec{Name: "projects", MountID: "source", GuestPath: "/workspace", SubPath: "team/source"}
+	b := SharedDirMountSpec{Name: "projects", MountID: "docs", GuestPath: "/docs", ReadOnly: true}
+	for _, subPath := range []string{"", "team", "team/source", "team/source/docs"} {
+		b.SubPath = subPath
+		for _, pair := range [][]SharedDirMountSpec{{a, b}, {b, a}} {
+			if err := ValidateSharedDirMounts(pair); err == nil {
+				t.Errorf("accepted overlapping subpaths: %+v", pair)
+			}
+		}
+	}
+	b.Name, b.SubPath = "other", a.SubPath
+	if err := ValidateSharedDirMounts([]SharedDirMountSpec{a, b}); err != nil {
+		t.Fatalf("separate exports with identical subpaths: %v", err)
+	}
+	for _, id := range []string{"-x", "_x", ".", "..", "a.b", "a/b", `a\b`, "a b", "a\x00", "a\n", "é", strings.Repeat("a", 65)} {
+		a.MountID = id
+		if err := ValidateSharedDirMounts([]SharedDirMountSpec{a}); err == nil {
+			t.Errorf("accepted mountID %q", id)
+		}
 	}
 }
 

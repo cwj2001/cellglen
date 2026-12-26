@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http/httptest"
@@ -41,6 +42,136 @@ func (e *sharedDirEngine) Provision(ctx context.Context, i core.Instance, storag
 	return result, nil
 }
 
+func awaitSharedDirServer(t *testing.T, started <-chan *sharedfs.Server) *sharedfs.Server {
+	t.Helper()
+	select {
+	case s := <-started:
+		return s
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing shared directory service")
+		return nil
+	}
+}
+
+func connectSharedDirGuest(t *testing.T, s *sharedfs.Server) *sharedfs.Client {
+	t.Helper()
+	host, guest := net.Pipe()
+	go s.ServeConn(host)
+	c := sharedfs.NewClient(guest)
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+type sharedDirAPIMount struct {
+	Name      string `json:"name"`
+	GuestPath string `json:"guestPath"`
+	SubPath   string `json:"subPath"`
+	ReadOnly  bool   `json:"readOnly"`
+	MountID   string `json:"mountID,omitempty"`
+}
+
+func testSharedDirMultiMount(t *testing.T, f *controllerHTTPFixture, e *sharedDirEngine, route, root string, mounts []sharedDirAPIMount) {
+	t.Helper()
+	encodeMounts := func(explicit bool) string {
+		t.Helper()
+		specs := mounts
+		if !explicit {
+			specs = append([]sharedDirAPIMount(nil), mounts...)
+			for i := range specs {
+				specs[i].MountID = ""
+			}
+		}
+		b, err := json.Marshal(specs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	omitted, explicit := encodeMounts(false), encodeMounts(true)
+	autoKeys := [...]string{"m1", "m2", "m3", "m4"}
+	requirePrivate := func(label string, response map[string]any) {
+		t.Helper()
+		if _, found := response["sharedDirs"]; found {
+			t.Fatalf("%s leaked sharedDirs", label)
+		}
+	}
+
+	for _, mode := range []string{"implicit", "explicit", "batch"} {
+		var created map[string]any
+		if mode == "batch" {
+			batch := f.request(f.public, "POST", batchTestPath+"?async=true",
+				`{"items":[{"op":"create","templateID":"base-vsock","sharedDirs":`+omitted+`}]}`,
+				map[string]string{"Content-Type": "application/json"}, 202)
+			requirePrivate("batch response", batch)
+			results, ok := batch["results"].([]any)
+			if !ok || len(results) != 1 || batch["succeeded"] != float64(1) {
+				t.Fatalf("expected one successful batch item, got %d results, %v succeeded", len(results), batch["succeeded"])
+			}
+			created, ok = results[0].(map[string]any)
+			if !ok || created["status"] != float64(202) {
+				t.Fatalf("batch create status: %v", created["status"])
+			}
+		} else {
+			body := omitted
+			if mode == "explicit" {
+				body = explicit
+			}
+			created = f.request(f.public, "POST", route, `{"sharedDirs":`+body+`}`, nil, 201)
+		}
+		requirePrivate(mode+" create", created)
+		id, ok := created["sandboxID"].(string)
+		if !ok || id == "" {
+			t.Fatalf("%s create did not return a sandbox ID", mode)
+		}
+		if mode == "batch" {
+			waitHTTPAutoPause(t, f, id, "running")
+		}
+		requirePrivate(mode+" GET", f.request(f.public, "GET", route+"/"+id, "", nil, 200))
+
+		s := awaitSharedDirServer(t, e.started)
+		if _, err := connectSharedDirGuest(t, s).Hello("projects"); !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("%s: export name authorized as a guest key: %v", mode, err)
+		}
+		for i, mount := range mounts {
+			key := autoKeys[i]
+			if mode == "explicit" {
+				key = mount.MountID
+			}
+			c := connectSharedDirGuest(t, s)
+			if ro, err := c.Hello(key); err != nil || ro != mount.ReadOnly {
+				t.Fatalf("%s %s key %q: read-only=%v, want %v: %v", mode, mount.GuestPath, key, ro, mount.ReadOnly, err)
+			}
+			h, err := c.Open("marker", uint32(os.O_RDONLY))
+			if err != nil {
+				t.Fatalf("%s key %q open: %v", mode, key, err)
+			}
+			if b, err := c.Read(h, 0, 64); err != nil || string(b) != mount.SubPath {
+				t.Fatalf("%s key %q marker: got %q, want %q: %v", mode, key, b, mount.SubPath, err)
+			}
+			h, _, err = c.Create(mode, uint32(os.O_RDWR), 0600)
+			if mount.ReadOnly {
+				if !errors.Is(err, syscall.EROFS) {
+					t.Fatalf("%s key %q read-only create: %v", mode, key, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("%s key %q writable create: %v", mode, key, err)
+			}
+			if _, err := c.Write(h, 0, []byte(key)); err != nil {
+				t.Fatalf("%s key %q write: %v", mode, key, err)
+			}
+			if b, err := os.ReadFile(filepath.Join(root, mount.SubPath, mode)); err != nil || string(b) != key {
+				t.Fatalf("%s key %q host write: got %q: %v", mode, key, b, err)
+			}
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		f.request(f.public, "DELETE", route+"/"+id, "", nil, 204)
+	}
+}
+
 func TestSharedDirCreate(t *testing.T) {
 	const route = "/v2/sandboxes"
 	const read = `{"sharedDirs":[{"name":"data","guestPath":"/mnt/share","readOnly":true}]}`
@@ -52,7 +183,13 @@ func TestSharedDirCreate(t *testing.T) {
 			cfg, state := newJournalHTTPNode(t, "base-vsock", 5)
 			cfg.PortMin, cfg.PortMax, cfg.MaxInstances = 31000, 31003, 4
 			var exports sharedfs.Config
-			var dataRoot string
+			var dataRoot, projectsRoot string
+			projectMounts := []sharedDirAPIMount{
+				{Name: "projects", GuestPath: "/workspace", SubPath: "team/source", MountID: "Source_RW"},
+				{Name: "projects", GuestPath: "/dependencies", SubPath: "team/dependencies", ReadOnly: true, MountID: "deps-ro"},
+				{Name: "projects", GuestPath: "/reports", SubPath: "team/reports", MountID: "reports_rw"},
+				{Name: "projects", GuestPath: "/documents", SubPath: "team/documents", ReadOnly: true, MountID: "docs-ro"},
+			}
 			if enabled {
 				dataRoot = t.TempDir()
 				for _, dir := range []string{"projects/team", "projects/sibling"} {
@@ -65,8 +202,19 @@ func TestSharedDirCreate(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				projectsRoot = t.TempDir()
+				for _, mount := range projectMounts {
+					dir := filepath.Join(projectsRoot, mount.SubPath)
+					if err := os.MkdirAll(dir, 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(dir, "marker"), []byte(mount.SubPath), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
 				exports = sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{
 					{Name: "data", HostPath: dataRoot}, sharedfs.DefaultExportConfig("docs", t.TempDir()),
+					{Name: "projects", HostPath: projectsRoot},
 				}}
 				cfg.Worker.SharedFS = &exports
 				state.cfg = cfg.Worker
@@ -87,6 +235,9 @@ func TestSharedDirCreate(t *testing.T) {
 				`{"sharedDirs":[{"name":"data","guestPath":"/work","subPath":null}]}`,
 				`{"sharedDirs":[{"name":"data","guestPath":"/work","subPath":"one","subPath":"two"}]}`,
 				`{"sharedDirs":[{"name":"data","guestPath":"/work"},{"name":"docs","guestPath":"/work/docs","readOnly":true}]}`,
+				`{"sharedDirs":[{"name":"projects","guestPath":"/workspace","subPath":"team/source","mountID":"bad/id"}]}`,
+				`{"sharedDirs":[{"name":"projects","guestPath":"/workspace","subPath":"team/source","mountID":"same"},{"name":"projects","guestPath":"/reports","subPath":"team/reports","mountID":"same"}]}`,
+				`{"sharedDirs":[{"name":"projects","guestPath":"/workspace","subPath":"team"},{"name":"projects","guestPath":"/reports","subPath":"team/reports"}]}`,
 			} {
 				f.request(f.public, "POST", route, body, nil, 400)
 			}
@@ -104,6 +255,7 @@ func TestSharedDirCreate(t *testing.T) {
 			}
 			f.request(f.public, "POST", route, strings.Replace(read, "data", "missing", 1), nil, 409)
 			f.request(f.public, "POST", route+"?async=true", `{"sharedDirs":[{"name":"docs","guestPath":"/mnt/share"}]}`, nil, 409)
+			testSharedDirMultiMount(t, f, e, route, projectsRoot, projectMounts)
 			connect := func(body, name string, async, wantRO bool) *sharedfs.Client {
 				t.Helper()
 				path, status := route, 201
@@ -115,16 +267,7 @@ func TestSharedDirCreate(t *testing.T) {
 				if async {
 					waitHTTPAutoPause(t, f, id, "running")
 				}
-				var s *sharedfs.Server
-				select {
-				case s = <-e.started:
-				case <-time.After(2 * time.Second):
-					t.Fatal("missing shared directory service")
-				}
-				host, guest := net.Pipe()
-				go s.ServeConn(host)
-				c := sharedfs.NewClient(guest)
-				t.Cleanup(func() { c.Close() })
+				c := connectSharedDirGuest(t, awaitSharedDirServer(t, e.started))
 				if ro, err := c.Hello(name); err != nil || ro != wantRO {
 					t.Fatalf("%s read-only=%v: %v", name, ro, err)
 				}

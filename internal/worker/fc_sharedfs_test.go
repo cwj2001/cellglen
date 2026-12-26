@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -79,41 +80,62 @@ func TestFirecrackerReloadSharedFSFromDisabled(t *testing.T) {
 	}
 }
 
-func TestBootstrapSharedFSOmitsHostSubPath(t *testing.T) {
-	mounts := []firecracker.SharedDirMountSpec{
-		{Name: "data", GuestPath: "/mnt/data", SubPath: "org/tenant", ReadOnly: true},
-		{Name: "scratch", GuestPath: "/mnt/work", SubPath: "private/work"},
+func projectSharedFSMounts() []firecracker.SharedDirMountSpec {
+	return []firecracker.SharedDirMountSpec{
+		{Name: "projects", MountID: "source", GuestPath: "/workspace", SubPath: "team/source"},
+		{Name: "projects", MountID: "dependencies", GuestPath: "/dependencies", SubPath: "team/dependencies", ReadOnly: true},
+		{Name: "projects", MountID: "reports", GuestPath: "/reports", SubPath: "team/reports"},
+		{Name: "projects", MountID: "documents", GuestPath: "/documents", SubPath: "team/documents", ReadOnly: true},
 	}
-	original := slices.Clone(mounts)
+}
+
+func TestBootstrapSharedFSRedactsHostSubPaths(t *testing.T) {
 	i := core.Instance{Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}}, AccessToken: strings.Repeat("a", 64)}
-	for _, reconnect := range []bool{false, true} {
-		// Older envd templates reject any field outside this guest schema.
-		var req struct {
-			Mounts []struct {
-				Name, GuestPath string
-				ReadOnly        bool
+	for _, tc := range []struct {
+		name   string
+		mounts []firecracker.SharedDirMountSpec
+	}{
+		{name: "legacy", mounts: []firecracker.SharedDirMountSpec{
+			{Name: "data", GuestPath: "/mnt/data", SubPath: "org/tenant", ReadOnly: true},
+			{Name: "scratch", GuestPath: "/mnt/work", SubPath: "private/work"},
+		}},
+		{name: "same-export", mounts: projectSharedFSMounts()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := slices.Clone(tc.mounts)
+			for _, reconnect := range []bool{false, true} {
+				var req struct {
+					Mounts    []map[string]any `json:"mounts"`
+					Reconnect bool             `json:"reconnect"`
+				}
+				w := Worker{client: &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
+					if r.Method != http.MethodPost || r.URL.Path != "/bootstrap/sharedfs-v1" {
+						t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+					}
+					d := json.NewDecoder(r.Body)
+					d.DisallowUnknownFields()
+					fcMust(t, d.Decode(&req))
+					return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+				})}}
+				fcMust(t, w.bootstrapSharedFS(t.Context(), i, tc.mounts, reconnect))
+				if !slices.Equal(tc.mounts, original) {
+					t.Fatalf("bootstrap changed host grants: got %+v, want %+v", tc.mounts, original)
+				}
+				if req.Reconnect != reconnect || len(req.Mounts) != len(original) {
+					t.Fatalf("bootstrap with reconnect=%t sent %+v", reconnect, req)
+				}
+				for j, grant := range original {
+					// Older envd templates reject unknown fields, including an empty mountID.
+					want := map[string]any{"name": grant.Name, "guestPath": grant.GuestPath, "readOnly": grant.ReadOnly}
+					if grant.MountID != "" {
+						want["mountID"] = grant.MountID
+					}
+					if got := req.Mounts[j]; !maps.Equal(got, want) {
+						t.Fatalf("guest grant %d with reconnect=%t: got %v, want %v", j, reconnect, got, want)
+					}
+				}
 			}
-			Reconnect bool
-		}
-		w := Worker{client: &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
-			if r.Method != http.MethodPost || r.URL.Path != "/bootstrap/sharedfs-v1" {
-				t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
-			}
-			d := json.NewDecoder(r.Body)
-			d.DisallowUnknownFields()
-			fcMust(t, d.Decode(&req))
-			return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
-		})}}
-		fcMust(t, w.bootstrapSharedFS(t.Context(), i, mounts, reconnect))
-		if !slices.Equal(mounts, original) || req.Reconnect != reconnect || len(req.Mounts) != len(mounts) {
-			t.Fatalf("bootstrap changed grants or reconnect state: %+v, %+v", mounts, req)
-		}
-		for j, got := range req.Mounts {
-			want := original[j]
-			if got.Name != want.Name || got.GuestPath != want.GuestPath || got.ReadOnly != want.ReadOnly {
-				t.Fatalf("wrong guest grant %d: %+v", j, got)
-			}
-		}
+		})
 	}
 }
 
@@ -123,12 +145,14 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 		airGapped                    bool
 		spawnError, bootstrapRefusal bool
 		lostThawACK                  bool
+		mounts                       []firecracker.SharedDirMountSpec
 	}{
 		{name: "networked"},
 		{name: "air-gapped", airGapped: true},
 		{name: "spawn-failure", spawnError: true},
 		{name: "bootstrap-refusal", bootstrapRefusal: true},
 		{name: "lost-restore-thaw-ack", lostThawACK: true},
+		{name: "same-export", mounts: projectSharedFSMounts()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -137,15 +161,39 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 			fcMust(t, os.Truncate(os.Getenv("N1_CALLS"), 0))
 			f.validatedTemplate.Vsock = tc.airGapped
 			f.maxSlots = 11
-			cfg := sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{sharedfs.DefaultExportConfig("data", t.TempDir())}}
-			manager, err := sharedfs.NewManager(cfg)
+			mounts := tc.mounts
+			if len(mounts) == 0 {
+				mounts = []firecracker.SharedDirMountSpec{{Name: "data", GuestPath: "/workspace/shared", ReadOnly: true}}
+			}
+			export := sharedfs.DefaultExportConfig(mounts[0].Name, t.TempDir())
+			guestMounts := slices.Clone(mounts)
+			for j, grant := range mounts {
+				if grant.SubPath != "" {
+					fcMust(t, os.MkdirAll(filepath.Join(export.HostPath, grant.SubPath), 0700))
+					guestMounts[j].SubPath = ""
+				}
+				export.ReadOnly = export.ReadOnly && grant.ReadOnly
+			}
+			manager, err := sharedfs.NewManager(sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{export}})
 			fcMust(t, err)
 			fcMust(t, f.SetSharedFSManager(manager))
 			t.Cleanup(func() { fcMust(t, f.CloseSharedFS()) })
-			mounts := []firecracker.SharedDirMountSpec{{Name: "data", GuestPath: "/workspace/shared", ReadOnly: true}}
 			path := filepath.Join(f.w.config.Home, "vms", i.ID, "sharedfs.sock")
 			spawnSocket := path
-			var sessions []*sharedfs.Client
+			var sessions [][]*sharedfs.Client
+			connectGrants := func(socket string) []*sharedfs.Client {
+				t.Helper()
+				clients := make([]*sharedfs.Client, 0, len(mounts))
+				for _, grant := range mounts {
+					client := dialSharedFSTest(t, socket)
+					ro, err := client.Hello(grant.GrantKey())
+					if err != nil || ro != grant.ReadOnly {
+						t.Fatalf("grant %q unusable or wrong access: readOnly=%t, want %t, error=%v", grant.GrantKey(), ro, grant.ReadOnly, err)
+					}
+					clients = append(clients, client)
+				}
+				return clients
+			}
 			var capturedCID uint32
 			driver := &fcSharedFSTestDriver{fcRewindDriver: &fcRewindDriver{fcCycleDriver: cycle}}
 			driver.beforeStart = func(socket string, vsock *firecracker.VsockConfig, n fcNetwork) {
@@ -159,12 +207,7 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 				} else if vsock.GuestCID != capturedCID {
 					t.Fatal("restore chose a different CID than the captured machine")
 				}
-				client := dialSharedFSTest(t, socket)
-				ro, err := client.Hello("data")
-				if !ro || err != nil {
-					t.Fatalf("grant must be usable and read-only before spawn: %t, %v", ro, err)
-				}
-				sessions = append(sessions, client)
+				sessions = append(sessions, connectGrants(socket))
 			}
 			if tc.spawnError {
 				driver.bootErr = errors.New("spawn refused after binding listener")
@@ -192,7 +235,7 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 					fcMust(t, json.NewDecoder(r.Body).Decode(&req))
 					user, _, basic := r.BasicAuth()
 					if !initialized || !basic || user != "root" || r.Method != http.MethodPost ||
-						r.Header.Get("X-Access-Token") != i.AccessToken || !slices.Equal(req.Mounts, mounts) || req.Reconnect != (bootstraps != 0) {
+						r.Header.Get("X-Access-Token") != i.AccessToken || !slices.Equal(req.Mounts, guestMounts) || req.Reconnect != (bootstraps != 0) {
 						t.Fatalf("unexpected shared directory bootstrap: %+v", req)
 					}
 					bootstraps++
@@ -205,10 +248,12 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 				return guest.RoundTrip(r)
 			})
 			_, err = f.Provision(WithSharedDirMounts(ctx, mounts), i, core.Storage{})
-			assertClosed := func(client *sharedfs.Client) {
+			assertClosed := func(clients []*sharedfs.Client) {
 				t.Helper()
-				if _, err := client.Statfs(); err == nil {
-					t.Fatal("retired session retained access to its export")
+				for j, client := range clients {
+					if _, err := client.Statfs(); err == nil {
+						t.Fatalf("retired session retained access to grant %q", mounts[j].GrantKey())
+					}
 				}
 			}
 			assertNoSocket := func() {
@@ -253,13 +298,11 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 			fcMust(t, f.PauseResident(ctx, i, p))
 			assertClosed(sessions[0])
 			blocked := dialSharedFSTest(t, path)
-			if _, err := blocked.Hello("data"); err == nil {
+			if _, err := blocked.Hello(mounts[0].GrantKey()); err == nil {
 				t.Fatal("paused sandbox admitted a new shared directory session")
 			}
 			fcMust(t, f.ResumeResident(ctx, i, core.Storage{}, SuspensionIntent{Origin: "paused", FreezeKey: p.FreezeKey, OperationKey: "wake-shared"}))
-			resident := dialSharedFSTest(t, path)
-			_, err = resident.Hello("data")
-			fcMust(t, err)
+			resident := connectGrants(path)
 
 			step := fcCycleSnapshot(i, "shared-step")
 			_, _, err = f.CaptureStepInPlace(ctx, i, step.ID)
@@ -279,9 +322,17 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 			if _, err := f.Restore(ctx, fork, core.Storage{}, snap); err == nil || !strings.Contains(err.Error(), "shared directory grants") {
 				t.Fatalf("fork imported the source grants: %v", err)
 			}
-			mismatch := []firecracker.SharedDirMountSpec{{Name: "data", GuestPath: "/workspace/different", ReadOnly: true}}
+			mismatch := slices.Clone(mounts)
+			mismatch[0].GuestPath = "/workspace/different"
 			if _, err := f.Restore(WithSharedDirMounts(ctx, mismatch), fork, core.Storage{}, snap); err == nil || !strings.Contains(err.Error(), "shared directory grants") {
 				t.Fatalf("fork accepted incompatible paths: %v", err)
+			}
+			if len(mounts) > 1 {
+				copy(mismatch, mounts)
+				mismatch[0].MountID, mismatch[1].MountID = mismatch[1].MountID, mismatch[0].MountID
+				if _, err := f.Restore(WithSharedDirMounts(ctx, mismatch), fork, core.Storage{}, snap); err == nil || !strings.Contains(err.Error(), "shared directory grants") {
+					t.Fatalf("fork accepted reassigned mount IDs: %v", err)
+				}
 			}
 			dropThawACK = tc.lostThawACK
 			err = f.RestoreSuspended(ctx, i, core.Storage{}, snap, intent)
@@ -290,11 +341,11 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 				if !errors.As(err, &failure) || failure.CleanupComplete() || !failure.NativeStarted() || cycle.process == nil || !f.sharedFSActive(i.ID) {
 					t.Fatalf("thaw uncertainty must retain the VM and its listener: %v", err)
 				}
-				_, err = sessions[2].Statfs()
-				fcMust(t, err)
-				reconnected := dialSharedFSTest(t, path)
-				_, err = reconnected.Hello("data")
-				fcMust(t, err)
+				for _, client := range sessions[2] {
+					_, err = client.Statfs()
+					fcMust(t, err)
+				}
+				reconnected := connectGrants(path)
 				fcMust(t, f.Remove(ctx, i))
 				assertClosed(reconnected)
 				assertNoSocket()

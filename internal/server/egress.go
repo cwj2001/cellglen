@@ -61,8 +61,12 @@ func (r *createRequest) decodeFields(data []byte, fields map[string]json.RawMess
 	if fields["image"] != nil && decoded.Image == "" || decoded.CPUCount < 0 || decoded.MemoryMB < 0 || decoded.DiskSizeMB < 0 {
 		return errCreateIntentShape
 	}
-	if _, present := fields["sharedDirs"]; present && (decoded.SharedDirs == nil || firecracker.ValidateSharedDirMounts(decoded.SharedDirs) != nil) {
-		return errCreateIntentShape
+	var err error
+	if _, present := fields["sharedDirs"]; present {
+		decoded.SharedDirs, err = firecracker.NormalizeSharedDirMounts(decoded.SharedDirs)
+		if err != nil || decoded.SharedDirs == nil {
+			return errCreateIntentShape
+		}
 	}
 	if err := ValidateTolerations(decoded.Tolerations); err != nil {
 		return err
@@ -75,7 +79,6 @@ func (r *createRequest) decodeFields(data []byte, fields map[string]json.RawMess
 			decoded.NodeSelector = nil
 		}
 	}
-	var err error
 	if _, present := fields["httpPorts"]; present {
 		if _, conflict := decoded.Metadata[guestproxy.HTTPPortsMetadata]; conflict || decoded.HTTPPorts == nil {
 			return errCreateIntentShape

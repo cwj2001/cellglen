@@ -41,6 +41,7 @@ export default defineConfig({
         { text: 'Create intents', link: '/guides/create-intents' },
         { text: 'Templates', link: '/guides/templates' },
         { text: 'Storage bindings', link: '/guides/storage' },
+        { text: 'Shared directories', link: '/guides/shared-directories' },
         { text: 'Checkpoints and restore', link: '/guides/checkpoints' },
         { text: 'Egress policy and DNS proxy', link: '/guides/egress' },
         { text: 'Credential brokering', link: '/guides/credentials' },

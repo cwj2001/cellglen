@@ -307,6 +307,13 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		}
 		q.Operation = "remove"
 	}
+	if q.Create != nil {
+		req, err := q.Create.withSharedDirIDs()
+		if err != nil {
+			return refused("invalid_request")
+		}
+		q.Create = req
+	}
 	if !validCommand(q) {
 		return refused("invalid_request")
 	}
@@ -442,7 +449,12 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return refused(code)
 		}
-		lookup.Expected = lookup.Expected.withRollout(nil)
+		expected, err := lookup.Expected.withSharedDirIDs()
+		if err != nil {
+			a.mu.Unlock()
+			return refused("invalid_request")
+		}
+		lookup.Expected = expected.withRollout(nil)
 		out := a.createResultLocked(lookup)
 		a.mu.Unlock()
 		return out

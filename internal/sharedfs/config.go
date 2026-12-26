@@ -411,7 +411,7 @@ func (m *Manager) newServerLocked(id string, specs []firecracker.SharedDirMountS
 			return nil, errors.Join(err, m.removeServerLocked(s))
 		}
 		e.refs++
-		s.grants[spec.Name] = g
+		s.grants[spec.GrantKey()] = g
 	}
 	if m.servers == nil {
 		m.servers = make(map[string]*Server)
