@@ -352,6 +352,10 @@ func TestManifestBootstrapIdentityCompatibility(t *testing.T) {
 	if m.Bootstrap != (BootstrapCapabilities{}) || m.Bootstrap.DirectInit() {
 		t.Fatalf("legacy manifest enabled direct init: %+v", m.Bootstrap)
 	}
+	const legacyArgs = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/init.sh quiet"
+	if m.Init != "" || m.BootArgs() != legacyArgs {
+		t.Fatalf("legacy manifest changed boot args: %q", m.BootArgs())
+	}
 	sum := sha256.Sum256([]byte(legacy))
 	id, err := m.Identity()
 	if err != nil || id != hex.EncodeToString(sum[:]) {
@@ -386,6 +390,48 @@ func TestManifestBootstrapIdentityCompatibility(t *testing.T) {
 	} {
 		if b.DirectInit() {
 			t.Errorf("incomplete or unsupported bootstrap enabled direct init: %+v", b)
+		}
+	}
+}
+
+func TestManifestOCIInitRoundTrip(t *testing.T) {
+	const initPath = "/.cellglen-envd"
+	const args = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/.cellglen-envd quiet"
+	dir, m := templateArtifacts(t)
+	m, err := m.Measure(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyID, err := m.Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Init = initPath
+	encoded, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(encoded, []byte(`"init":"/.cellglen-envd"`)) {
+		t.Fatalf("manifest didn't publish init: %s", encoded)
+	}
+	path := filepath.Join(dir, "template.json")
+	if err := os.WriteFile(path, encoded, 0600); err != nil {
+		t.Fatal(err)
+	}
+	read, err := Read(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read.Init != initPath || read.BootArgs() != args {
+		t.Fatalf("manifest lost OCI init: init=%q boot args=%q", read.Init, read.BootArgs())
+	}
+	if got, err := read.Identity(); err != nil || got == legacyID {
+		t.Fatalf("OCI init not bound to template identity: %q, %v", got, err)
+	}
+	for _, invalid := range []string{"/init.sh", "/bin/sh", ".cellglen-envd", "/.cellglen-envd init=/bin/sh"} {
+		read.Init = invalid
+		if err := read.Validate(); err == nil {
+			t.Errorf("validated unsupported init %q", invalid)
 		}
 	}
 }

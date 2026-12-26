@@ -46,9 +46,18 @@ type fcCheckpointDescriptor struct {
 	MemMiB          int                           `json:"memMiB,omitempty"`
 	Sizes           map[string]int64              `json:"sizes"`
 	LifecycleHooks  fctemplate.LifecycleHooksJSON `json:"lifecycleHooks,omitempty"`
+	Init            string                        `json:"init,omitempty"`
 }
 
 const fcDescriptorName = "descriptor.json"
+
+func validFCInit(init string) bool {
+	return init == "" || init == fctemplate.OCIInit
+}
+
+func bootArgsForInit(init string) string {
+	return (fctemplate.Manifest{Init: init}).BootArgs()
+}
 
 func (d fcCheckpointDescriptor) valid() bool {
 	if d.Schema != fcCheckpointFormat || !identifier.MatchString(d.SourceID) || len(d.CaptureID) != 32 || (d.TemplateID != "" && !validTemplateID(d.TemplateID)) || len(d.Sizes) != len(fcCheckpointFiles) {
@@ -59,7 +68,7 @@ func (d fcCheckpointDescriptor) valid() bool {
 			return false
 		}
 	}
-	if d.BaseImageSHA256 != "" && !validSHA256(d.BaseImageSHA256) {
+	if !validFCInit(d.Init) || d.BaseImageSHA256 != "" && !validSHA256(d.BaseImageSHA256) {
 		return false
 	}
 	if d.SharedFSGrant != "" {
@@ -130,6 +139,13 @@ func (f *Firecracker) publishCaptureDescriptor(dir string, i core.Instance, d fc
 	}
 	d.SourceID, d.TemplateID = i.ID, i.TemplateID
 	d.BaseImageSHA256, d.Vsock = slot.BaseImageSHA256, slot.Vsock
+	if slot.RootfsInit != nil {
+		d.Init = *slot.RootfsInit
+	} else {
+		// Older custody records did not pin the rootfs boot contract.
+		t, _ := f.snapshotTemplate(i.TemplateID)
+		d.Init = t.Init
+	}
 	if len(slot.SharedDirs) != 0 {
 		d.SharedFSSlot, d.SharedFSGrant = slot.Index, sharedDirGrantDigest(slot.SharedDirs)
 	}
@@ -517,7 +533,7 @@ func (f *Firecracker) ExportTemplateBaseCheckpoint(ctx context.Context, baseSnap
 	}
 	d := fcCheckpointDescriptor{
 		Schema: fcCheckpointFormat, SourceID: baseSnapshotID, TemplateID: templateID,
-		BaseImageSHA256: t.BaseImageSHA256, Vsock: t.Vsock,
+		BaseImageSHA256: t.BaseImageSHA256, Vsock: t.Vsock, Init: t.Init,
 		CaptureID: baseSnapshotID[len(fcTemplateBasePrefix) : len(fcTemplateBasePrefix)+32],
 		Sizes: map[string]int64{
 			"rootfs.ext4": t.RootfsBytes, "snapshot.mem": t.SnapshotMemBytes, "snapshot.state": t.SnapshotStateBytes,

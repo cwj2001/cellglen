@@ -440,14 +440,13 @@ func (f *Firecracker) CaptureCheckpoint(ctx context.Context, i core.Instance, sn
 }
 
 type fcColdBootDriver interface {
-	Boot(context.Context, string, firecracker.Machine, string, fcNetwork, RuntimeCPUPlacement) (fcRun, error)
+	Boot(context.Context, string, firecracker.Machine, string, fcNetwork, RuntimeCPUPlacement, string) (fcRun, error)
 }
 
 type checkpointColdBootKey struct{}
 
-func checkpointColdBoot(ctx context.Context) checkpointstore.RestoreFidelity {
-	tier, _ := ctx.Value(checkpointColdBootKey{}).(checkpointstore.RestoreFidelity)
-	return tier
+type fcCheckpointColdBoot struct {
+	rootfs *fcCheckpointDescriptor // nil for volumes-only
 }
 
 // CheckpointRestoreABI describes the selected template and the cold boot
@@ -538,6 +537,7 @@ func (f *Firecracker) RestoreCheckpointCold(ctx context.Context, i core.Instance
 		return core.LifecycleResult{}, err
 	}
 	var rootfs *core.Snapshot
+	var boot fcCheckpointColdBoot
 	switch tier {
 	case checkpointstore.FidelityRootfs:
 		d, err := f.proveRootfsCheckpoint(snap.ID, graph)
@@ -547,7 +547,7 @@ func (f *Firecracker) RestoreCheckpointCold(ctx context.Context, i core.Instance
 		if d.SourceID != snap.SourceID || !d.matchesDisk(i.DiskSizeMB) {
 			return core.LifecycleResult{}, errors.New("saved rootfs does not match restore source or target geometry")
 		}
-		rootfs = &snap
+		rootfs, boot.rootfs = &snap, &d
 	case checkpointstore.FidelityVolumesOnly:
 		if len(graph.Members) != 0 || f.ProveCheckpointGraphAbsent(ctx, snap.ID) != nil {
 			return core.LifecycleResult{}, errors.New("volumes-only restore must not have a native checkpoint graph")
@@ -555,7 +555,7 @@ func (f *Firecracker) RestoreCheckpointCold(ctx context.Context, i core.Instance
 	default:
 		return core.LifecycleResult{}, errors.New("unknown checkpoint cold boot fidelity")
 	}
-	return f.start(context.WithValue(ctx, checkpointColdBootKey{}, tier), i, storage, rootfs, nil)
+	return f.start(context.WithValue(ctx, checkpointColdBootKey{}, boot), i, storage, rootfs, nil)
 }
 
 // RestoreCheckpoint starts a new sandbox (fork) from an imported capture.

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/oci"
 	"github.com/cwj2001/cellglen/internal/startup"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
@@ -65,6 +66,8 @@ type BuildOptions struct {
 	Stderr              io.Writer
 
 	ContainerRuntime  string
+	UseOCI            bool        `json:"-"` // Selected before any preset expands to a base image.
+	OCIClient         *oci.Client `json:"-"`
 	DockerfileContent string
 	Browser           *BrowserPresetSpec
 	BuildArgs         map[string]string
@@ -90,6 +93,18 @@ func ValidBaseImageRef(ref string) bool {
 
 var buildArgName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
 
+func (o BuildOptions) usesOCI() bool { return o.UseOCI || o.ContainerRuntime == "oci" }
+
+func (o BuildOptions) validateExecution() error {
+	if err := ValidateBuildOptions(o); err != nil {
+		return err
+	}
+	if o.usesOCI() && (o.BaseImage == "" || o.OCIClient == nil) {
+		return errors.New("OCI build requires a base image and registry client")
+	}
+	return nil
+}
+
 // ValidateBuildOptions validates both the fixed VM geometry and optional build inputs.
 func ValidateBuildOptions(o BuildOptions) error {
 	if o.ManifestVersion != 0 && o.ManifestVersion != 2 && o.ManifestVersion != 3 {
@@ -111,6 +126,10 @@ func ValidateBuildOptions(o BuildOptions) error {
 	}
 	if !ValidBaseImageRef(o.BaseImage) {
 		return errors.New("invalid base-image container reference")
+	}
+	if o.usesOCI() && (o.DockerfileContent != "" || o.Browser != nil || o.WithS3FS || o.WithCodeInterpreter ||
+		len(o.BuildArgs) != 0 || o.StartCmd != "" || o.ReadyCmd != "" || o.Rootfs != "" || o.BaseRootfsDir != "") {
+		return errors.New("OCI builds require a plain base image without a container recipe, application commands or prebuilt rootfs")
 	}
 	if p := o.Browser; p != nil {
 		if o.BaseImage != "" || o.Rootfs != "" || o.DockerfileContent != "" || len(o.BuildArgs) != 0 || o.WithCodeInterpreter || o.WithS3FS {
@@ -154,9 +173,9 @@ func ValidateBuildOptions(o BuildOptions) error {
 		}
 	}
 	switch o.ContainerRuntime {
-	case "", "docker", "podman", "buildah":
+	case "", "docker", "podman", "buildah", "oci":
 	default:
-		return errors.New("container runtime must be docker, podman or buildah")
+		return errors.New("container runtime must be docker, podman, buildah or oci")
 	}
 	if len(o.DockerfileContent) > 256<<10 || strings.IndexByte(o.DockerfileContent, 0) >= 0 {
 		return errors.New("inline Dockerfile exceeds 256 KiB or contains a NUL")
@@ -260,11 +279,10 @@ func copyFile(src, dst string) error {
 	return errors.Join(e, b.Close())
 }
 
-// BuildRootfs builds the guest container image, accesses its filesystem, and
-// writes a populated ext4 image to diskPath. When already real+effective root,
-// container/tar/mkfs commands run directly; otherwise sudo -n is used.
+// BuildRootfs writes a populated ext4 image to diskPath. Only the legacy
+// container recipes need privileged container and filesystem commands.
 func BuildRootfs(ctx context.Context, o BuildOptions, diskPath string) error {
-	if err := ValidateBuildOptions(o); err != nil {
+	if err := o.validateExecution(); err != nil {
 		return err
 	}
 	if !filepath.IsAbs(diskPath) || filepath.Clean(diskPath) != diskPath {
@@ -273,6 +291,22 @@ func BuildRootfs(ctx context.Context, o BuildOptions, diskPath string) error {
 	if !filepath.IsAbs(o.Envd) {
 		return errors.New("envd must be an absolute path")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, err := buildRootfs(ctx, o, diskPath)
+	return err
+}
+
+// The OCI recipe measures envd during injection; never reopen its source.
+func buildRootfs(ctx context.Context, o BuildOptions, diskPath string) (string, error) {
+	if o.usesOCI() {
+		return buildOCIRootfs(ctx, o, diskPath)
+	}
+	return "", buildContainerRootfs(ctx, o, diskPath)
+}
+
+func buildContainerRootfs(ctx context.Context, o BuildOptions, diskPath string) error {
 	stdout := o.Stdout
 	if stdout == nil {
 		stdout = os.Stdout
@@ -280,9 +314,6 @@ func BuildRootfs(ctx context.Context, o BuildOptions, diskPath string) error {
 	stderr := o.Stderr
 	if stderr == nil {
 		stderr = os.Stderr
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 	useSudo := os.Getuid() != 0 || os.Geteuid() != 0
 
@@ -345,6 +376,18 @@ func PublishLayeredRootfs(ctx context.Context, baseDir, templateDir, baseSHA256,
 	return m, WriteLayeredRootfsManifest(outDir, m)
 }
 
+func createSparseDisk(diskPath string, size int64) error {
+	f, err := os.OpenFile(diskPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(f.Truncate(size), f.Close()); err != nil {
+		_ = os.Remove(diskPath)
+		return err
+	}
+	return nil
+}
+
 func buildContainerDisk(ctx context.Context, stdout, stderr io.Writer, useSudo bool, o BuildOptions, work, diskPath string) error {
 	runtime := o.ContainerRuntime
 	unique := strings.ToLower(rand.Text())
@@ -389,16 +432,10 @@ func buildContainerDisk(ctx context.Context, stdout, stderr io.Writer, useSudo b
 			return err
 		}
 	}
-	f, e := os.OpenFile(diskPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if e != nil {
-		return e
+	if err := createSparseDisk(diskPath, int64(o.DiskMiB)*MiB); err != nil {
+		return err
 	}
-	e = errors.Join(f.Truncate(int64(o.DiskMiB)*MiB), f.Close())
-	if e != nil {
-		_ = os.Remove(diskPath)
-		return e
-	}
-	e = runMaybeSudo(ctx, stdout, stderr, useSudo, "mkfs.ext4", "-q", "-F", "-d", tree, diskPath)
+	e := runMaybeSudo(ctx, stdout, stderr, useSudo, "mkfs.ext4", "-q", "-F", "-d", tree, diskPath)
 	if e == nil && o.BaseRootfsDir != "" && o.Out != "" {
 		var baseSHA string
 		baseSHA, e = hashFile(ctx, o.BaseImageDiskPath)
@@ -481,7 +518,7 @@ func BuildVerified(ctx context.Context, o BuildOptions) (*MeasuredTemplate, erro
 }
 
 func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err error) {
-	if err := ValidateBuildOptions(o); err != nil {
+	if err := o.validateExecution(); err != nil {
 		return err
 	}
 	stdout := o.Stdout
@@ -526,6 +563,7 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 		return e
 	}
 
+	meta := Manifest{Schema: o.ManifestSchema(), VCPUs: o.VCPUs, MemMiB: o.Memory, DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk, VolumeSlots: o.VolumeSlots, Vsock: o.Vsock}
 	disk := o.Rootfs
 	if disk == "" {
 		diskDir, e := os.MkdirTemp(filepath.Dir(o.Out), "template-disk-")
@@ -534,8 +572,11 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 		}
 		defer os.RemoveAll(diskDir)
 		disk = filepath.Join(diskDir, "rootfs.ext4")
-		if e = BuildRootfs(ctx, o, disk); e != nil {
+		if meta.EnvdSHA256, e = buildRootfs(ctx, o, disk); e != nil {
 			return e
+		}
+		if o.usesOCI() {
+			meta.Init = OCIInit
 		}
 	} else {
 		st, statErr := os.Lstat(disk)
@@ -612,7 +653,7 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 		defer cancel()
 		err = errors.Join(err, d.KillSlot(cleanupCtx, id, o.Slot))
 	}()
-	if _, e = d.Boot(ctx, id, machine, disk, n, firecracker.Placement{Name: o.Group}, BootArgs); e != nil {
+	if _, e = d.Boot(ctx, id, machine, disk, n, firecracker.Placement{Name: o.Group}, meta.BootArgs()); e != nil {
 		return e
 	}
 	defer tr.CloseIdleConnections()
@@ -640,7 +681,7 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 	if e = d.CreateSnapshot(ctx, id, capture); e != nil {
 		return e
 	}
-	meta := Manifest{Schema: o.ManifestSchema(), VCPUs: o.VCPUs, MemMiB: o.Memory, DiskSizeMB: o.DiskMiB, DrivePath: firecracker.JailDisk, VolumeSlots: o.VolumeSlots, Vsock: o.Vsock, Bootstrap: bootstrap}
+	meta.Bootstrap = bootstrap
 	assets := []struct {
 		path   string
 		digest *string
@@ -650,7 +691,7 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 	}
 	if e = startup.Check(len(assets), len(assets), func(i int) error {
 		asset := assets[i]
-		if asset.path == "" {
+		if asset.path == "" || *asset.digest != "" {
 			return nil
 		}
 		digest, err := hashFile(ctx, asset.path)

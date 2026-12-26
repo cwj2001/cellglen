@@ -9,6 +9,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/klauspost/compress/zstd"
 )
@@ -147,6 +148,7 @@ func TestFirecrackerTemplateBaseExportAndLocalBaseImport(t *testing.T) {
 	fcPut(t, filepath.Join(source, "rootfs.ext4"), page, []byte("retained disk bytes"))
 	mem := bytes.Repeat([]byte("m"), 2*page)
 	fcMust(t, os.WriteFile(filepath.Join(source, "snapshot.mem"), mem, 0600))
+	manifest.Init = fctemplate.OCIInit
 	manifest, err := manifest.Measure(source)
 	fcMust(t, err)
 	writeFCTemplateManifest(t, source, manifest)
@@ -174,7 +176,7 @@ func TestFirecrackerTemplateBaseExportAndLocalBaseImport(t *testing.T) {
 	decoded := t.TempDir()
 	d, _, err := fcReadArchive(ctx, openArchive(t, baseArchive), runtime, decoded)
 	fcMust(t, err)
-	if d.SourceID != baseID || d.TemplateID != templateID || d.CaptureID != loaded[0].identity[:32] {
+	if d.SourceID != baseID || d.TemplateID != templateID || d.CaptureID != loaded[0].identity[:32] || d.Init != fctemplate.OCIInit {
 		t.Fatalf("wrong template base descriptor: %+v", d)
 	}
 	for _, name := range fcCheckpointFiles {
@@ -199,7 +201,7 @@ func TestFirecrackerTemplateBaseExportAndLocalBaseImport(t *testing.T) {
 	clear(mem[:page])
 	fcMust(t, os.WriteFile(filepath.Join(target, "snapshot.mem"), mem, 0600))
 	fcMust(t, os.WriteFile(filepath.Join(target, "snapshot.state"), []byte("replacement state"), 0600))
-	fcMust(t, writeFCTemplateDescriptor(target, instance.ID, templateID))
+	fcMust(t, (fcCheckpointDescriptor{SourceID: instance.ID, TemplateID: templateID, Init: manifest.Init}).write(target))
 	descriptor := fcBytes(t, filepath.Join(target, fcDescriptorName))
 	var members []checkpointstore.DiffSourceMember
 	for _, name := range fcCheckpointFiles {

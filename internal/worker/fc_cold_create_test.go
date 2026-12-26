@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
@@ -99,6 +100,59 @@ esac
 				t.Fatalf("accepted a replaced template: %v", err)
 			}
 		})
+	}
+}
+
+func TestFirecrackerNetworkedVsockTemplateColdBoots(t *testing.T) {
+	f, _, i := fcCycleFixture(t)
+	ctx := t.Context()
+	fcMust(t, f.Remove(ctx, i))
+	driver := new(fcCheckpointColdDriver)
+	f.driver = driver
+	f.validatedTemplate.Init, f.validatedTemplate.Vsock = fctemplate.OCIInit, true
+	// An application port requires a NIC even though the template has none.
+	i.Ports = []core.PortMapping{{GuestPort: 8080}, {GuestPort: core.EnvdPort}}
+	if f.AirGappedEligible(i) {
+		t.Fatal("fixture must require a network")
+	}
+	if _, err := f.Provision(ctx, i, core.Storage{}); !errors.Is(err, errColdBootFixture) {
+		t.Fatalf("networked vsock template didn't reach cold boot: %v", err)
+	}
+	if len(driver.bootArgs) != 1 || driver.bootArgs[0] != fctemplate.OCIBootArgs {
+		t.Fatalf("networked vsock template boot args = %q, want OCI kernel arguments", driver.bootArgs)
+	}
+}
+
+func TestFirecrackerColdDriverPassesBootArgsToHelper(t *testing.T) {
+	home, bin := t.TempDir(), t.TempDir()
+	fcMust(t, os.WriteFile(filepath.Join(bin, "sudo"), []byte(`#!/bin/sh
+case "$3" in
+spawn) /bin/cat >"$FC_SPAWN_BODY"; printf '{"PID":123,"StartTicks":456}';;
+boot) exit 0;;
+*) exit 1;;
+esac
+`), 0700))
+	t.Setenv("PATH", bin)
+	t.Setenv(firecracker.HelperDaemonSocketEnv, "off")
+	body := filepath.Join(bin, "spawn.json")
+	t.Setenv("FC_SPAWN_BODY", body)
+	d := fcDriverAdapter{&firecracker.Driver{Root: home, Helper: "/helper"}}
+	for _, tc := range []struct {
+		id, args string
+	}{
+		{"oci", fctemplate.OCIBootArgs},
+		{"legacy", fctemplate.BootArgs},
+	} {
+		disk := filepath.Join(home, "vms", tc.id, "rootfs.ext4")
+		fcMust(t, os.MkdirAll(filepath.Dir(disk), 0700))
+		fcSparseDisk(t, disk, fctemplate.MiB)
+		_, err := d.Boot(t.Context(), tc.id, firecracker.Machine{VCPUs: 1, MemoryMiB: 128}, disk, fcNetwork{Namespace: "cgvm-1"}, RuntimeCPUPlacement{}, tc.args)
+		fcMust(t, err)
+		var spawn firecracker.SpawnConfiguration
+		fcMust(t, json.Unmarshal(fcBytes(t, body), &spawn))
+		if spawn.BootArgs != tc.args {
+			t.Errorf("%s helper boot args = %q, want %q", tc.id, spawn.BootArgs, tc.args)
+		}
 	}
 }
 

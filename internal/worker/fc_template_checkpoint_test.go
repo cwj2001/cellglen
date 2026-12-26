@@ -1,10 +1,13 @@
 package worker
 
 import (
+	"bytes"
 	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 )
 
 func TestFirecrackerDynamicTemplateCheckpointRoundTrip(t *testing.T) {
@@ -23,6 +26,10 @@ func TestFirecrackerDynamicTemplateCheckpointRoundTrip(t *testing.T) {
 			})
 			f.driver = &fcCycleDriver{state: "Running", ram: make([]byte, fcSparsePageSize)}
 			spec, m := dynamicFCTemplate(t, f, "online")
+			if mode == "multi" {
+				m.Init = fctemplate.OCIInit
+				writeFCTemplateManifest(t, spec.Dir, m)
+			}
 			meta, err := f.RegisterTemplate(ctx, spec)
 			fcMust(t, err)
 			i := dynamicFCInstance(spec)
@@ -44,6 +51,11 @@ func TestFirecrackerDynamicTemplateCheckpointRoundTrip(t *testing.T) {
 			fcMust(t, os.Chmod(exports, 0700))
 			path := filepath.Join(exports, "archive")
 			fcMust(t, f.ExportCheckpoint(ctx, s, capture, path))
+			d, encoded, _, err := fcReadArchiveDescriptor(ctx, openArchive(t, path))
+			fcMust(t, err)
+			if d.Init != m.Init || m.Init == "" && bytes.Contains(encoded, []byte(`"init"`)) {
+				t.Fatalf("capture archive lost the template init or changed legacy bytes: %s", encoded)
+			}
 			file, err := os.Open(path)
 			fcMust(t, err)
 			defer file.Close()

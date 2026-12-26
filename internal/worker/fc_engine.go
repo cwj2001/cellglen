@@ -39,6 +39,7 @@ type fcNetwork struct {
 	Vsock           bool                             `json:"vsock,omitempty"`
 	SharedDirs      []firecracker.SharedDirMountSpec `json:"sharedDirs,omitempty"`
 	BaseImageSHA256 string                           `json:"baseImageSHA256,omitempty"`
+	RootfsInit      *string                          `json:"rootfsInit,omitempty"` // nil for records predating init tracking
 	Namespace       string                           `json:"namespace"`
 	TapName         string                           `json:"tap"`
 	GuestMAC        string                           `json:"guestMAC"`
@@ -712,7 +713,7 @@ func (f *Firecracker) readNetwork(id string) (fcNetwork, error) {
 	if err := readFCJSONLimit(f.netPath(id), &n, maxSharedFSMetadataBytes); err != nil {
 		return fcNetwork{}, err
 	}
-	if n.Index < 1 || n.Index > 32767 || firecracker.ValidateSharedDirMounts(n.SharedDirs) != nil {
+	if n.Index < 1 || n.Index > 32767 || firecracker.ValidateSharedDirMounts(n.SharedDirs) != nil || n.RootfsInit != nil && !validFCInit(*n.RootfsInit) {
 		return fcNetwork{}, errors.New("invalid network ownership record")
 	}
 	return n, nil
@@ -1123,7 +1124,9 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	// A snapshot cannot gain or lose a NIC at load time. A networked
 	// provision from a no-NIC template needs a fresh machine on the same disk.
 	airGapped := tpl.manifest.Vsock && f.AirGappedEligible(i)
-	cold := checkpointColdBoot(ctx) != "" || snap == nil && (mode == BootModeCold || tpl.manifest.Vsock && !airGapped || len(specs) != 0)
+	coldRestore, restoringCold := ctx.Value(checkpointColdBootKey{}).(fcCheckpointColdBoot)
+	cold := restoringCold || snap == nil && (mode == BootModeCold || tpl.manifest.Vsock && !airGapped || len(specs) != 0)
+	rootfsInit := tpl.manifest.Init
 	if cold && cont != nil && len(specs) != 0 {
 		err = errors.New("shared directory continuation requires captured guest memory")
 		return
@@ -1217,10 +1220,18 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		if compact, err = readFCHibernation(source); err != nil {
 			return
 		}
-		d, _, derr := readFCDescriptor(source)
-		if derr != nil && (compact != nil || !errors.Is(derr, os.ErrNotExist)) {
-			err = derr
-			return
+		d := coldRestore.rootfs // already bound to the approved graph for a rootfs-only restore
+		if d != nil {
+			rootfsInit = d.Init
+		} else {
+			desc, _, derr := readFCDescriptor(source)
+			d = &desc
+			if derr == nil {
+				rootfsInit = d.Init
+			} else if compact != nil || !errors.Is(derr, os.ErrNotExist) {
+				err = derr
+				return
+			}
 		}
 		if d.BaseImageSHA256 != tpl.manifest.BaseImageSHA256 || !cold && d.TemplateID != "" && d.TemplateID != i.TemplateID {
 			err = errors.New("snapshot template mismatch")
@@ -1248,7 +1259,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			return
 		}
 		if compact != nil {
-			if !compact.matches(d) || !d.matchesDisk(i.DiskSizeMB) {
+			if !compact.matches(*d) || !d.matchesDisk(i.DiskSizeMB) {
 				err = errors.New("hibernation descriptor or disk size mismatch")
 				return
 			}
@@ -1389,22 +1400,21 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	}
 	// A same-base replacement inherits the existing pin without a GC window.
 	baseID := tpl.manifest.BaseImageSHA256
-	if baseID != n.BaseImageSHA256 {
+	baseChanged := baseID != n.BaseImageSHA256
+	if baseChanged {
 		if err = f.unpinSnapshotBase(n.BaseImageSHA256, "vm:"+i.ID); err != nil {
 			return
 		}
-		n.BaseImageSHA256 = baseID
-		n.SharedDirs = specs
+	}
+	if baseChanged || !slices.Equal(n.SharedDirs, specs) || n.RootfsInit == nil || *n.RootfsInit != rootfsInit {
+		n.BaseImageSHA256, n.SharedDirs, n.RootfsInit = baseID, specs, &rootfsInit
 		if err = f.writeNetwork(i.ID, n); err != nil {
 			return
 		}
-		// A live fork can outlast both its template and its source snapshot.
+	}
+	// A live fork can outlast both its template and its source snapshot.
+	if baseChanged {
 		if err = f.pinSnapshotBase(baseID, "vm:"+i.ID); err != nil {
-			return
-		}
-	} else if !slices.Equal(n.SharedDirs, specs) {
-		n.SharedDirs = specs
-		if err = f.writeNetwork(i.ID, n); err != nil {
 			return
 		}
 	}
@@ -1487,7 +1497,13 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			VolumeSlots: input.VolumeSlots, VolumePaths: input.VolumePaths, ReadOnlyDrives: input.ReadOnlyDrives, Vsock: input.Vsock,
 			SharedFSSock: input.SharedFSSock,
 		}
-		run, err = boot.Boot(ctx, i.ID, machine, disk, n, placement)
+		var bootArgs string
+		if coldRestore.rootfs != nil {
+			bootArgs = bootArgsForInit(rootfsInit)
+		} else {
+			bootArgs = tpl.manifest.BootArgs()
+		}
+		run, err = boot.Boot(ctx, i.ID, machine, disk, n, placement, bootArgs)
 	} else if memBackend == firecracker.MemBackendUffd {
 		run, err = f.restoreWithUFFD(ctx, i.ID, input, disk, n, placement, overlay, remote)
 		remote = nil // restoreWithUFFD consumes the backing even on failure.
