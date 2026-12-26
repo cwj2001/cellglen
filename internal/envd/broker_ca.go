@@ -16,6 +16,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/cwj2001/cellglen/internal/oci"
 )
 
 const (
@@ -35,6 +37,7 @@ var brokerCAEnvKeys = []string{
 	"CURL_CA_BUNDLE",
 	"NODE_EXTRA_CA_CERTS",
 	"GIT_SSL_CAINFO",
+	"AWS_CA_BUNDLE",
 }
 
 // systemCABundle selects the first distro bundle path that resolves safely
@@ -367,18 +370,6 @@ func (s *Server) ensureBrokerCADir() error {
 	return nil
 }
 
-func (s *Server) brokerCAEnvMap() map[string]string {
-	caPath := filepath.Join(s.brokerCADir, "ca.pem")
-	bundlePath := filepath.Join(s.brokerCADir, "ca-bundle.pem")
-	return map[string]string{
-		"SSL_CERT_FILE":       bundlePath,
-		"REQUESTS_CA_BUNDLE":  bundlePath,
-		"CURL_CA_BUNDLE":      bundlePath,
-		"NODE_EXTRA_CA_CERTS": caPath,
-		"GIT_SSL_CAINFO":      bundlePath,
-	}
-}
-
 func (s *Server) installBrokerCA(caPEM []byte, extraEnvs map[string]string) error {
 	if err := s.ensureBrokerCADir(); err != nil {
 		return err
@@ -454,14 +445,17 @@ func (s *Server) installBrokerCA(caPEM []byte, extraEnvs map[string]string) erro
 	}
 	s.brokerEnvKeys = make(map[string]struct{}, len(extraEnvs))
 	for k, v := range extraEnvs {
-		if _, protected := s.protectedEnvs[k]; protected {
-			continue
+		if !oci.IsProtectedEnv(k) {
+			s.defEnvs[k] = v
+			s.brokerEnvKeys[k] = struct{}{}
 		}
-		s.defEnvs[k] = v
-		s.brokerEnvKeys[k] = struct{}{}
 	}
-	for k, v := range s.brokerCAEnvMap() {
-		s.defEnvs[k] = v
+	for _, k := range brokerCAEnvKeys {
+		if k == "NODE_EXTRA_CA_CERTS" {
+			s.defEnvs[k] = caPath
+		} else {
+			s.defEnvs[k] = bundlePath
+		}
 	}
 	s.defaultsMu.Unlock()
 	return nil
@@ -497,7 +491,11 @@ func (s *Server) removeBrokerCA() error {
 
 	s.defaultsMu.Lock()
 	for _, k := range brokerCAEnvKeys {
-		delete(s.defEnvs, k)
+		if v, ok := s.brokerCAEnvDefaults[k]; ok {
+			s.defEnvs[k] = v
+		} else {
+			delete(s.defEnvs, k)
+		}
 	}
 	for oldKey := range s.brokerEnvKeys {
 		delete(s.defEnvs, oldKey)
