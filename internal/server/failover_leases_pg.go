@@ -16,7 +16,8 @@ import (
 type PostgresFailoverLeaseStore struct {
 	db                      *sql.DB
 	ownsDB                  bool
-	table                   string
+	table, handoffTable     string
+	catalog, attachments    string
 	Now                     func() time.Time
 	acquire, check, release string
 }
@@ -67,7 +68,9 @@ func NewPostgresFailoverLeaseStore(ctx context.Context, db *sql.DB, schema strin
 	if _, err := tx.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS "`+schema+`"`); err != nil {
 		return nil, err
 	}
-	table := `"` + schema + `".cellglen_failover_leases`
+	prefix := `"` + schema + `".`
+	table := prefix + "cellglen_failover_leases"
+	handoffs := prefix + "cellglen_failover_volume_handoffs"
 	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+table+` (
 		sandbox_id TEXT PRIMARY KEY,
 		source_node_id TEXT NOT NULL,
@@ -75,6 +78,23 @@ func NewPostgresFailoverLeaseStore(ctx context.Context, db *sql.DB, schema strin
 		token TEXT NOT NULL,
 		acquired_at TIMESTAMPTZ NOT NULL,
 		expires_at TIMESTAMPTZ NOT NULL
+	)`); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+handoffs+` (
+		source_sandbox_id TEXT NOT NULL,
+		checkpoint_digest TEXT NOT NULL,
+		source_node_id TEXT NOT NULL,
+		target_sandbox_id TEXT NOT NULL,
+		target_node_id TEXT NOT NULL,
+		target_incarnation TEXT NOT NULL,
+		attempt_epoch BIGINT NOT NULL DEFAULT 1,
+		phase TEXT NOT NULL CHECK (phase IN ('relocated', 'rolled_back', 'completed')),
+		restore_command JSONB NOT NULL,
+		expected_volumes JSONB NOT NULL,
+		relocated_tokens JSONB NOT NULL,
+		updated_at_ns BIGINT NOT NULL,
+		PRIMARY KEY (source_sandbox_id, checkpoint_digest)
 	)`); err != nil {
 		return nil, err
 	}
@@ -86,7 +106,8 @@ func NewPostgresFailoverLeaseStore(ctx context.Context, db *sql.DB, schema strin
 		stamps, clock = `$5, $6`, `$4`
 	}
 	return &PostgresFailoverLeaseStore{
-		db: db, Now: now, table: table,
+		db: db, Now: now, table: table, handoffTable: handoffs,
+		catalog: prefix + "volume_catalog", attachments: prefix + "volume_attachments",
 		acquire: `INSERT INTO ` + table + ` (sandbox_id, source_node_id, controller_id, token, acquired_at, expires_at)
 			VALUES ($1, $2, $3, $4, ` + stamps + `)
 			ON CONFLICT (sandbox_id) DO UPDATE SET
