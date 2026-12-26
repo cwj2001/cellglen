@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
+	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 )
 
@@ -65,6 +67,16 @@ func TestHeartbeatCatalog4096(t *testing.T) {
 type coldCheckpointReceiver struct {
 	*checkpointHTTPAuthority
 	nodeagent.TemplateSyncService
+}
+
+type failoverInstallLog struct {
+	*store.Store
+	calls int
+}
+
+func (l *failoverInstallLog) RecordTemplateInstall(ctx context.Context, rec templatebuild.BuildRecord, node string) error {
+	l.calls++
+	return l.Store.RecordTemplateInstall(ctx, rec, node)
 }
 
 func TestTemplateLazyCheckpointAndFencedFailover(t *testing.T) {
@@ -121,8 +133,23 @@ func TestTemplateLazyCheckpointAndFencedFailover(t *testing.T) {
 	}
 	defer f.a.failover.cfg.Leases.ReleaseRelocationLease(ctx, lease)
 	req.Lease = lease
-	if _, err := f.a.RestoreSandbox(ctx, req); err != nil {
+	log := &failoverInstallLog{Store: builder.app.policy.db}
+	f.a.templateMetadata = log
+	target.draining = true
+	if _, err := f.a.RestoreSandbox(ctx, req); !errors.Is(err, ErrNoHealthyTarget) {
+		t.Fatalf("new relocation to draining target: %v", err)
+	}
+	replay := req
+	replay.Sandbox.PendingReplacementID, err = replacementID(target.info.RouteTag, sb.SandboxID, sb.PinnedManifestSHA256)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := f.a.RestoreSandbox(ctx, replay); !nodeagent.NotAccepted(err) || log.calls != 0 {
+		t.Fatalf("refused or replay-only restore recorded an install: %d, %v", log.calls, err)
+	}
+	target.draining = false
+	if _, err := f.a.RestoreSandbox(ctx, req); err != nil || log.calls != 1 {
+		t.Fatalf("admitted cold relocation: installs=%d err=%v", log.calls, err)
 	}
 	if len(f.target.accepted) != 3 {
 		t.Fatalf("expected 2 checkpoint restores and a relocation, got %d", len(f.target.accepted))
