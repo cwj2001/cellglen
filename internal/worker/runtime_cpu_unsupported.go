@@ -52,6 +52,8 @@ func (*RuntimeCPURun) Status() (RuntimeCPUStatus, error) {
 
 func (*RuntimeCPURun) Retire() error { return ErrRuntimeCPUUnsupported }
 
+func (*RuntimeCPURun) verifyRetirementCustody() error { return ErrRuntimeCPUUnsupported }
+
 func (*RuntimeCPURun) Close() error { return ErrRuntimeCPUUnsupported }
 
 func (*RuntimeCPURun) memoryBytes(RuntimeCPUReceipt) (uint64, bool) { return 0, false }

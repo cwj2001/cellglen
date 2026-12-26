@@ -248,23 +248,20 @@ type NodeResources struct {
 	ownerClosed             bool
 }
 
-// Called under mu or during exclusive recovery. A storage failure must never
-// make an already structural failure recoverable.
+// Called under mu or during exclusive recovery. A transient failure must never
+// make an already structural failure recoverable, or hide a storage-full cause.
 func (n *NodeResources) latchLedgerErrLocked(err error) {
 	if err == nil {
 		return
 	}
 	n.ledgerErrSeq++
-	full := IsStorageFullError(err)
+	retryable := IsStorageFullError(err) || n.runtimeCPU != nil && isSQLiteContentionError(err)
 	if n.ledgerErr == nil {
 		slog.Warn("node resource ledger unavailable; admission fenced", "error", err)
-		n.ledgerErrRecoverable = full
-	} else if !full {
-		n.ledgerErrRecoverable = false
-	} else if !n.ledgerErrRecoverable {
+	} else if retryable && (!n.ledgerErrRecoverable || isSQLiteContentionError(err)) {
 		return
 	}
-	n.ledgerErr = err
+	n.ledgerErr, n.ledgerErrRecoverable = err, retryable
 }
 
 // SetBackingDeviceResolver overrides backing-device discovery for new runs.
@@ -836,6 +833,9 @@ func (n *NodeResources) observe() {
 }
 
 func (n *NodeResources) observeSample() {
+	if n.runtimeCPU != nil {
+		n.retryRuntimeCPUSettlements()
+	}
 	n.mu.Lock()
 	select {
 	case <-n.stop:
@@ -846,7 +846,7 @@ func (n *NodeResources) observeSample() {
 	runs := maps.Clone(n.starting)
 	seq, bytes, inodes := n.diskCommitSeq, n.diskCommitBytes, n.diskCommitInodes
 	ledgerSeq := n.ledgerErrSeq
-	checkWriter := n.ledgerErrRecoverable && len(n.claims) == 0 && len(n.removing) == 0
+	checkWriter := n.ledgerErrRecoverable && n.ledgerCanRecoverLocked()
 	n.mu.Unlock()
 
 	frame := n.reader.sample(time.Now(), runs)
@@ -877,9 +877,9 @@ func (n *NodeResources) observeSample() {
 			if !isSQLiteContentionError(recoveryErr) {
 				n.latchLedgerErrLocked(recoveryErr)
 			}
-		} else if checkWriter && len(n.claims) == 0 && len(n.removing) == 0 && charges.coveredBy(n) {
+		} else if checkWriter && n.ledgerCanRecoverLocked() && charges.coveredBy(n) {
 			n.ledgerErr, n.ledgerErrRecoverable = nil, false
-			slog.Info("node resource ledger recovered after disk space reclaimed; admission reopened")
+			slog.Info("node resource ledger writer recovered; admission reopened")
 		}
 	}
 	n.publishCapacityLocked()
@@ -892,6 +892,11 @@ func (n *NodeResources) observeSample() {
 	n.drainStartupLocked()
 	n.startupMu.Unlock()
 	n.mu.Unlock()
+}
+
+func (n *NodeResources) ledgerCanRecoverLocked() bool {
+	return len(n.claims) == 0 && len(n.removing) == 0 &&
+		(n.runtimeCPU == nil || len(n.runtimeCPU.pendingRetirementCharges) == 0)
 }
 
 type ledgerCharges struct {
@@ -1408,7 +1413,8 @@ type StartupClaim struct {
 	finished                        bool
 	startAttempted                  bool
 	runtimeCPUUnknown               bool
-	runtimeCPURetireBusy            bool
+	runtimeCPURetirementPending     bool
+	retryFinish                     bool // no native effect; claims[sid] still excludes other work
 	runtimeCPUOperation             string
 }
 
@@ -1452,7 +1458,7 @@ func (c *StartupClaim) BeginNative() error {
 	}
 	defer c.endOperation()
 	n := c.node
-	if c.finished || c.nativeIntent || c.runtimeCPURetireBusy {
+	if c.finished || c.nativeIntent || c.runtimeCPURetirementPending || c.runtimeCPUUnknown {
 		n.mu.Unlock()
 		return errors.New("startup native intent already entered or finished")
 	}
@@ -1491,9 +1497,10 @@ func (c *StartupClaim) BeginNative() error {
 	if err == nil {
 		c.nativeIntent = true
 		c.pendingGuestInodes = 0
-	} else if errors.Is(err, errRuntimeCPURetireBusy) {
-		// The previous run already has a durable full charge, not a new intent.
-		c.runtimeCPURetireBusy = true
+	} else if _, pending := errors.AsType[*runtimeCPURetirementPendingError](err); pending {
+		// Preserve the full charge (or its deferred promotion) for the previous
+		// original run. This claim did not enter its own native intent.
+		c.runtimeCPURetirementPending = true
 	} else if err != errPreviousRun {
 		n.latchLedgerErrLocked(err)
 	}
@@ -1593,23 +1600,30 @@ func (c *StartupClaim) Finish(owned, ready bool) error {
 // finishLocked consumes the resource lock and returns with it unlocked.
 func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	n := c.node
+	ctx := context.Background()
 	if c.finished {
-		n.mu.Unlock()
-		return nil
-	}
-	c.finished = true
-	if starting := n.starting[c.sid]; starting != nil {
-		delete(n.startingIdentities, starting.identity)
-		delete(n.starting, c.sid)
-	}
-	if n.frame.current != nil {
-		if _, credited := n.frame.current.runs[c.sid]; credited {
-			n.frame = n.frame.withoutDepartedRuns(n.starting, nil)
+		if !c.retryFinish {
+			n.mu.Unlock()
+			return nil
 		}
+		// Only no-effect cleanup is retried, with the original disposition.
+		owned, ready = false, false
+	} else {
+		ctx = c.writeContext()
+		c.finished = true
+		if starting := n.starting[c.sid]; starting != nil {
+			delete(n.startingIdentities, starting.identity)
+			delete(n.starting, c.sid)
+		}
+		if n.frame.current != nil {
+			if _, credited := n.frame.current.runs[c.sid]; credited {
+				n.frame = n.frame.withoutDepartedRuns(n.starting, nil)
+			}
+		}
+		n.releasePendingLocked(c)
+		// Keep claims[sid] as the exclusion token until durable settlement.
+		n.publishCapacityLocked()
 	}
-	n.releasePendingLocked(c)
-	// Keep claims[sid] as the exclusion token until durable settlement.
-	n.publishCapacityLocked()
 	n.mu.Unlock()
 
 	if c.runtimeCPUUnknown {
@@ -1621,11 +1635,12 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	var chargeDelta int64
 	var err error
 	if remove {
-		removed, err = n.removeResident(c.writeContext(), c.sid, "")
-	} else if !c.runtimeCPURetireBusy {
-		// A busy previous run was already promoted by BeginNative. Do not
-		// overwrite its retirement reason with generic startup cleanup.
+		removed, err = n.removeResident(ctx, c.sid, "")
+	} else if !c.runtimeCPURetirementPending {
 		charge, phase, reason := max(c.memory, c.previous.charge), "unknown", "startup-cleanup-pending"
+		if c.runtimeCPUUnknown {
+			reason = runtimeCPUCustodyUnknownReason
+		}
 		if ready {
 			phase, reason = "resident", ""
 			if n.cfg.MemoryPolicy == MeasuredHeadroom {
@@ -1637,7 +1652,8 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 			charge, phase, reason = c.previous.charge, c.previous.phase, c.previous.reason
 			diskPhase, diskReason = c.previous.diskPhase, c.previous.diskReason
 		}
-		err = n.batcher.Do(c.writeContext(), n.db, func(tx *sql.Tx) error {
+		var writesComplete bool
+		err = n.batcher.Do(ctx, n.db, func(tx *sql.Tx) error {
 			var declared, old int64
 			err := tx.QueryRow("SELECT bytes,charged FROM resident WHERE sid=?", c.sid).Scan(&declared, &old)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -1654,13 +1670,22 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 			if err == nil && n.cfg.Disk != nil {
 				_, err = tx.Exec("UPDATE disk_resident SET phase=?,reason=?,guest_inodes=COALESCE(NULLIF(?,0),guest_inodes) WHERE sid=?", diskPhase, diskReason, c.pendingGuestInodes, c.sid)
 			}
+			writesComplete = err == nil
 			return err
 		})
+		if n.runtimeCPU != nil {
+			err = runtimeCPUCommitOutcome(err, writesComplete)
+		}
 	}
 	n.mu.Lock()
-	delete(n.claims, c.sid)
+	_, retirementPending := errors.AsType[*runtimeCPURetirementPendingError](err)
+	_, custodyUnknown := errors.AsType[*runtimeCPUCustodyUnknownError](err)
+	c.retryFinish = n.runtimeCPU != nil && !retain && !retirementPending && !custodyUnknown && isRetryableLedgerError(err)
+	if !c.retryFinish {
+		delete(n.claims, c.sid)
+	}
 	if err != nil {
-		if !errors.Is(err, errRuntimeCPURetireBusy) {
+		if !retirementPending {
 			n.latchLedgerErrLocked(err)
 		}
 	} else if remove {
@@ -1688,6 +1713,7 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string) (
 			return r, err
 		}
 	}
+	var writesComplete bool
 	err := n.batcher.Do(ctx, n.db, func(tx *sql.Tx) error {
 		var actual string
 		err := tx.QueryRow("SELECT owner,charged FROM resident WHERE sid=?", sid).Scan(&actual, &r.charge)
@@ -1732,8 +1758,12 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string) (
 			}
 		}
 		_, err = tx.Exec("DELETE FROM resident WHERE sid=?", sid)
+		writesComplete = err == nil
 		return err
 	})
+	if n.runtimeCPU != nil {
+		err = runtimeCPUCommitOutcome(err, writesComplete)
+	}
 	if errors.Is(err, errRuntimeCPUDeleteReceiptChanged) {
 		return r, n.runtimeCPUUnknown(sid, err)
 	}
@@ -1752,6 +1782,9 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string) (
 
 func (n *NodeResources) forgetResidentLocked(sid string, r residentReservation) {
 	delete(n.knownResidents, sid)
+	if n.runtimeCPU != nil {
+		delete(n.runtimeCPU.pendingRetirementCharges, sid)
+	}
 	n.adjustCommitmentLocked(-r.charge, -r.diskBytes, -r.diskInodes, -r.allocatedBytes, -r.allocatedInodes)
 	// A FIFO head may have probed this row before absence was proved.
 	if len(n.queue) != 0 && n.queue[0].sid == sid {
@@ -2044,7 +2077,7 @@ func (n *NodeResources) ConfirmAbsent(sid, owner string) error {
 	delete(n.removing, sid)
 	if err == nil {
 		n.forgetResidentLocked(sid, removed)
-	} else if err != errResidentOwner && !errors.Is(err, errRuntimeCPURetireBusy) {
+	} else if _, pending := errors.AsType[*runtimeCPURetirementPendingError](err); err != errResidentOwner && !pending {
 		n.latchLedgerErrLocked(err)
 	}
 	n.publishCapacityLocked()
