@@ -69,6 +69,12 @@ spec:
       priorityClassName: {{ .Values.controller.priorityClassName | quote }}
       {{- end }}
       terminationGracePeriodSeconds: {{ .Values.controller.terminationGracePeriodSeconds }}
+      # Embedded workers and Firecracker builders share the host helper's PIDs and veths.
+      hostPID: {{ or $local $builder }}
+      hostNetwork: {{ or $local $builder }}
+      {{- if or $local $builder }}
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
       securityContext:
         {{- toYaml .Values.controller.podSecurityContext | nindent 8 }}
       initContainers:

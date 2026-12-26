@@ -42,6 +42,8 @@ The gateway caches the digest and reloads the file every minute or on SIGHUP. A 
 
 The Helm chart's Prometheus Operator `ServiceMonitor` uses Bearer `authorization.credentials`. Set `monitoring.serviceMonitor.apiKeySecret` to the raw controller key's Secret selector and `monitoring.serviceMonitor.gatewayTokenSecret` to a separate gateway token selector. Scrape annotations alone do not supply credentials.
 
+With Helm NetworkPolicy enabled, supply the KVM management ranges in `networkPolicy.nodeCIDRs` even for `host-systemd`. Set `networkPolicy.metricsIngressFrom` to the Prometheus namespace and pod selectors. Otherwise, if `controllerIngressFrom` is also empty, ServiceMonitor enables HTTPS access for pods with the Prometheus Operator server labels in any namespace. This is a port rule, not a metrics-path restriction. Use `networkPolicy.extraEgressRules` to allow collector destinations and ports other than TCP `443`.
+
 ### Execution-node and sandbox metrics
 
 All node summary families are gauges. Names in the table take the `sandbox_node_` prefix.

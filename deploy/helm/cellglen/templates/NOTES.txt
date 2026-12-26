@@ -79,6 +79,10 @@ SECURITY REMINDER: Controller Ingress is enabled. Block /internal/* at your Ingr
 {{- if and .Values.monitoring.serviceMonitor.enabled }}
 
 OBSERVABILITY NOTE: Configure TLS trust and the ServiceMonitor bearer Secrets in its namespace.
+{{- if and .Values.networkPolicy.enabled .Values.controller.enabled (not .Values.networkPolicy.metricsIngressFrom) (not .Values.networkPolicy.controllerIngressFrom) }}
+  WARNING: Prometheus Operator pod labels in any namespace are allowed on controller HTTPS.
+  Set networkPolicy.metricsIngressFrom to restrict the scraper namespace and pods.
+{{- end }}
 {{- if .Values.controller.enabled }}
   - Controller: {{ .Values.monitoring.serviceMonitor.apiKeySecret.name }} (raw management key)
 {{- end }}

@@ -17,6 +17,10 @@
       "type": "string",
       "pattern": "^(|/[^\\x00]*)$"
     },
+    "absoluteFilePath": {
+      "type": "string", "pattern": "^(/[^/\\x00]+)+$",
+      "not": { "pattern": "/\\.{1,2}(/|$)" }
+    },
     "portNumber": {
       "type": "integer",
       "minimum": 1,
@@ -172,6 +176,22 @@
       "type": "object",
       "additionalProperties": { "type": ["string", "number"] }
     },
+    "networkCIDR": {
+      "type": "string",
+      "anyOf": [
+        { "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([0-9]|[12][0-9]|3[0-2])$" },
+        {
+          "pattern": "^[0-9a-fA-F:]+/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$",
+          "anyOf": [
+            { "pattern": "^([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}/" },
+            {
+              "pattern": "^(([0-9a-fA-F]{1,4}:)*[0-9a-fA-F]{1,4})?::([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4})*)?/",
+              "not": { "pattern": "[0-9a-fA-F]+(:+[0-9a-fA-F]+){7}" }
+            }
+          ]
+        }
+      ]
+    },
     "networkPolicyLabelSelector": {
       "type": "object",
       "additionalProperties": false,
@@ -203,13 +223,29 @@
           "ipBlock": {
             "type": "object", "required": ["cidr"], "additionalProperties": false,
             "properties": {
-              "cidr": { "type": "string", "minLength": 1 },
-              "except": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+              "cidr": { "$ref": "#/definitions/networkCIDR" },
+              "except": { "type": "array", "items": { "$ref": "#/definitions/networkCIDR" } }
             }
           }
         },
         "if": { "required": ["ipBlock"] },
         "then": { "maxProperties": 1 }
+      }
+    },
+    "networkPolicyEgressRule": {
+      "type": "object", "required": ["to", "ports"], "additionalProperties": false,
+      "properties": {
+        "to": { "allOf": [{ "$ref": "#/definitions/networkPolicyPeers" }, { "minItems": 1 }] },
+        "ports": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {
+            "type": "object", "required": ["port"], "additionalProperties": false,
+            "properties": {
+              "port": { "$ref": "#/definitions/portNumber" },
+              "protocol": { "enum": ["TCP", "UDP", "SCTP"] }
+            }
+          }
+        }
       }
     },
     "streamKeyId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$" },
@@ -407,7 +443,7 @@
       }
     },
     "workerProfileConfig": {
-      "type": "object",
+      "type": "object", "additionalProperties": false,
       "required": ["firecracker", "kernel", "helper", "home", "cpuCount", "memoryMB", "diskSizeMB", "operationTimeoutSeconds"],
       "properties": {
         "firecracker": { "$ref": "#/definitions/absolutePath" },
@@ -416,6 +452,8 @@
         "templateDir": { "$ref": "#/definitions/optionalAbsolutePath" },
         "baseStoreDir": { "$ref": "#/definitions/optionalAbsolutePath" },
         "memBackend": { "enum": ["auto", "file", "uffd"] },
+        "sharedMemfd": { "enum": ["off", "auto", "on"] },
+        "uffdHotset": { "type": ["boolean", "null"] },
         "sharedFS": { "$ref": "#/definitions/sharedFS" },
         "balloon": {
           "type": ["object", "null"], "additionalProperties": false,
@@ -923,11 +961,32 @@
         "nodeSelector": { "type": "object" },
         "podAnnotations": { "type": "object" },
         "podLabels": { "type": "object" },
-        "podSecurityContext": { "type": "object" },
+        "podSecurityContext": {
+          "type": "object",
+          "properties": {
+            "runAsNonRoot": { "const": true },
+            "runAsUser": { "type": "integer", "minimum": 1 }
+          }
+        },
         "priorityClassName": { "type": "string" },
         "resources": { "type": "object" },
-        "securityContext": { "type": "object" },
-        "service": { "type": "object" },
+        "securityContext": {
+          "type": "object",
+          "properties": {
+            "privileged": { "const": false },
+            "runAsNonRoot": { "const": true },
+            "runAsUser": { "type": "integer", "minimum": 1 },
+            "allowPrivilegeEscalation": { "const": false }
+          }
+        },
+        "service": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "port": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/portNumber" }] },
+            "annotations": { "type": "object" }
+          }
+        },
         "tls": { "type": "object" },
         "tolerations": { "type": "array" },
         "updateStrategy": { "type": "object" },
@@ -942,14 +1001,22 @@
         "readinessProbe": { "$ref": "#/definitions/probeTcpConfig" },
         "templateStore": { "$ref": "#/definitions/templateStore" },
         "vmmHelper": {
-          "type": "object",
-          "required": ["mode", "socketPath", "nftBackend"],
+          "type": "object", "additionalProperties": false,
+          "required": ["mode", "socketPath", "nftBackend", "warmPool"],
           "properties": {
             "mode": { "type": "string", "enum": ["host-systemd", "sidecar"] },
-            "socketPath": { "$ref": "#/definitions/absolutePath" },
+            "socketPath": { "$ref": "#/definitions/absoluteFilePath" },
             "hostSocketType": { "type": "string", "enum": ["Socket", "Directory"] },
             "nftBackend": { "type": "string", "enum": ["netlink", "cli"] },
-            "warmPool": { "type": ["string", "integer"] },
+            "warmPool": { "oneOf": [{ "type": "string", "pattern": "^[0-9]*$" }, { "$ref": "#/definitions/nonNegative" }] },
+            "netBackend": { "enum": ["", "netlink", "cli"] },
+            "jailerPath": { "oneOf": [{ "const": "" }, { "$ref": "#/definitions/absoluteFilePath" }] },
+            "jailerMemoryMerge": { "type": "boolean" },
+            "allowCredentialBroker": { "type": ["boolean", "null"] },
+            "credentialBrokerPorts": {
+              "type": "array", "uniqueItems": true,
+              "items": { "allOf": [{ "$ref": "#/definitions/portNumber" }, { "not": { "const": 53 } }] }
+            },
             "policyHostPath": { "$ref": "#/definitions/absolutePath" },
             "uidBase": { "type": "integer", "minimum": 100000 },
             "slots": { "type": "integer", "minimum": 1, "maximum": 32767 },
@@ -1244,25 +1311,17 @@
       }
     },
     "networkPolicy": {
-      "type": "object",
+      "type": "object", "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
         "controllerIngressFrom": { "$ref": "#/definitions/networkPolicyPeers" },
+        "metricsIngressFrom": { "$ref": "#/definitions/networkPolicyPeers" },
         "gatewayIngressFrom": { "$ref": "#/definitions/networkPolicyPeers" },
-        "nodeCIDRs": {
-          "type": "array",
-          "uniqueItems": true,
-          "items": {
-            "type": "string",
-            "pattern": "^(([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])|[0-9a-fA-F]*:[0-9a-fA-F:.]*:[0-9a-fA-F:.]*/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))$"
-          }
-        },
+        "nodeCIDRs": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/definitions/networkCIDR" } },
         "postgresPort": { "$ref": "#/definitions/portNumber" },
-        "postgresCIDRs": {
-          "type": "array",
-          "items": { "type": "string" }
-        },
-        "allowExternalHTTPS": { "type": "boolean" }
+        "postgresCIDRs": { "type": "array", "items": { "$ref": "#/definitions/networkCIDR" } },
+        "allowExternalHTTPS": { "type": "boolean" },
+        "extraEgressRules": { "type": "array", "items": { "$ref": "#/definitions/networkPolicyEgressRule" } }
       }
     }
   }
