@@ -275,8 +275,12 @@ func (a *Agent) runtimeSettings(p controlstreams.PolicyBundle, local *Config) (*
 			}
 			if o.EventSink != nil {
 				c.EventSink = v.EventSink
-				if c.EventSink != nil && c.EventSink.HTTPEndpoint == "" && a.cfg.EventSink != nil {
-					c.EventSink.JSONLPath = a.cfg.EventSink.JSONLPath
+				// Stream 2 can tune delivery, but only startup selects host paths.
+				if next, pinned := c.EventSink, a.cfg.EventSink; next != nil && pinned != nil {
+					next.OutboxDir = pinned.OutboxDir
+					if next.HTTPEndpoint == "" {
+						next.JSONLPath, next.HTTPEndpoint = pinned.JSONLPath, pinned.HTTPEndpoint
+					}
 				}
 			}
 		}

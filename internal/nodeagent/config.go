@@ -61,6 +61,12 @@ type EventSinkConfig struct {
 	FlushIntervalMs int    `json:"flushIntervalMs,omitempty"`
 }
 
+func (c *EventSinkConfig) asyncOptions() observability.AsyncSinkOptions {
+	return observability.AsyncSinkOptions{
+		QueueSize: c.QueueSize, BatchSize: c.BatchSize, FlushInterval: time.Duration(c.FlushIntervalMs) * time.Millisecond,
+	}
+}
+
 func (c *EventSinkConfig) open() (*observability.AsyncEventSink, error) {
 	if c == nil || c.JSONLPath == "" && c.HTTPEndpoint == "" {
 		return nil, nil
@@ -78,9 +84,7 @@ func (c *EventSinkConfig) open() (*observability.AsyncEventSink, error) {
 	if err != nil {
 		return nil, err
 	}
-	return observability.NewAsyncEventSink(backend, observability.AsyncSinkOptions{
-		QueueSize: c.QueueSize, BatchSize: c.BatchSize, FlushInterval: time.Duration(c.FlushIntervalMs) * time.Millisecond,
-	}), nil
+	return observability.NewAsyncEventSink(backend, c.asyncOptions()), nil
 }
 
 type Config struct {

@@ -25,8 +25,17 @@ func (a *Agent) validateRuntimeTelemetry(c Config) error {
 			}
 		}
 	}
-	if s := c.EventSink; s != nil && s.JSONLPath != "" && (a.cfg.EventSink == nil || s.JSONLPath != a.cfg.EventSink.JSONLPath) {
-		return errors.New("reload cannot change pinned eventSink jsonlPath")
+	if s := c.EventSink; s != nil {
+		var jsonlPath, outboxDir string
+		if pinned := a.cfg.EventSink; pinned != nil {
+			jsonlPath, outboxDir = pinned.JSONLPath, pinned.OutboxDir
+		}
+		if s.JSONLPath != "" && s.JSONLPath != jsonlPath {
+			return errors.New("reload cannot change pinned eventSink jsonlPath")
+		}
+		if s.OutboxDir != outboxDir {
+			return errors.New("reload cannot change pinned eventSink outboxDir")
+		}
 	}
 	if s := c.SandboxMetrics; s != nil {
 		if s.JSONLPath != "" && (a.cfg.SandboxMetrics == nil || s.JSONLPath != a.cfg.SandboxMetrics.JSONLPath) {
@@ -70,11 +79,17 @@ func (a *Agent) prepareRuntimeTelemetry(old, next *Config) (commit, abort func()
 		a.mu.Lock()
 		oldSink, owned := a.eventSink.Load(), a.ownsEventSink
 		a.mu.Unlock()
-		if owned && old.EventSink != nil && c.JSONLPath != "" && c.JSONLPath == old.EventSink.JSONLPath {
-			events, commitEvents, err = oldSink.PrepareJSONLReload(c.MaxBytes, c.MaxBackups, observability.AsyncSinkOptions{
-				QueueSize: c.QueueSize, BatchSize: c.BatchSize, FlushInterval: time.Duration(c.FlushIntervalMs) * time.Millisecond,
-			})
-		} else {
+		switch {
+		case c.OutboxDir != "":
+			var previous *observability.AsyncEventSink
+			if owned && old.EventSink != nil && old.EventSink.OutboxDir != "" {
+				previous = oldSink
+			}
+			events, commitEvents, err = observability.PrepareOutboxReload(previous, c.OutboxDir,
+				observability.NewHTTPBatchBackend(c.HTTPEndpoint, nil, nil), c.asyncOptions())
+		case owned && old.EventSink != nil && c.JSONLPath != "" && c.JSONLPath == old.EventSink.JSONLPath:
+			events, commitEvents, err = oldSink.PrepareJSONLReload(c.MaxBytes, c.MaxBackups, c.asyncOptions())
+		default:
 			events, err = c.open()
 		}
 		if err != nil {

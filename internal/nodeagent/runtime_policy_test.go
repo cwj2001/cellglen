@@ -269,6 +269,7 @@ func TestRuntimePolicyRejectsHostFilesAndInvalidNodeTypes(t *testing.T) {
 		`{"governance":{"tieredDemotion":{"sweepInterval":"invalid"}}}`,
 		`{"governance":{"startupOverflow":{"mode":"queue","maxQueued":2,"maxQueued":1}}}`,
 		`{"observability":{"eventSink":{"jsonlPath":"/some/file"}}}`,
+		`{"observability":{"eventSink":{"outboxDir":"/some/dir","httpEndpoint":"https://example.test"}}}`,
 		`{"observability":{"eventSink":{"queueSize":99999999}}}`,
 		`{"observability":{"sandboxMetrics":{"enabled":true,"jsonlPath":"/some/file"}}}`,
 		`{"observability":{"otlp":{"enabled":true,"endpoint":"https://example.test","headersFile":"/some/file"}}}`,
