@@ -1089,6 +1089,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		if req.AutoPause {
 			i.AutoPause = true
 			i.AutoPauseTimeoutSeconds = req.TimeoutSeconds
+			i.DisableAutoResume = req.DisableAutoResume
 		}
 		i.CreatedAt = time.Now().UTC()
 		i.Egress = captured

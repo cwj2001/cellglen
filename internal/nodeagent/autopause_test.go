@@ -155,6 +155,27 @@ func TestAutoPauseExpiryRevokesBusyStreamAndCyclesAcrossReopen(t *testing.T) {
 	requireAutoPauseReclaimed(t, h, i.ID)
 }
 
+func TestAutoPauseWithoutTrafficWakeSurvivesReopen(t *testing.T) {
+	h, engine := autoPauseHarness(t, 12000, 12001)
+	s := startSuspensionHarness(t, h, engine, true)
+	q := h.request()
+	q.AutoPause, q.DisableAutoResume = true, true
+	i, err := s.Create(t.Context(), q)
+	mustOK(t, err)
+	h.stop()
+	startSuspensionHarness(t, h, engine, true)
+	setWallTime(h.agent, i.ExpiresAt)
+	hib := waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
+	if !hib.AutoPause || hib.TrafficAutoResume() {
+		t.Fatal("expiry or reopen lost the explicit auto-resume opt-out")
+	}
+	woke, problem := h.agent.MaybeWakeForTraffic(t.Context(), guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner)
+	if woke || problem != nil {
+		t.Fatalf("unexpected automatic wake: %v, %v", woke, problem)
+	}
+	waitAutoPausePhase(t, h.agent, i.ID, "hibernated")
+}
+
 func TestAutoPauseBoundedRetentionAndLegacyExpiry(t *testing.T) {
 	t.Parallel()
 	h, e := autoPauseHarness(t, 12000, 12001)

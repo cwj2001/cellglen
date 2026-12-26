@@ -83,7 +83,12 @@ type Instance struct {
 
 	AutoPause               bool `json:"autoPause,omitempty"`
 	AutoPauseTimeoutSeconds int  `json:"-"`
+	DisableAutoResume       bool `json:"-"`
 }
+
+// TrafficAutoResume preserves the original wake-on-traffic behavior for
+// auto-paused sandboxes unless the caller explicitly opted out.
+func (s Instance) TrafficAutoResume() bool { return s.AutoPause && !s.DisableAutoResume }
 
 func (s Instance) RawURL() string {
 	port, ok := s.HostPort(EnvdPort)

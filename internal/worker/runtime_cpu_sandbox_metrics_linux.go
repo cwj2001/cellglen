@@ -97,6 +97,41 @@ func (r *RuntimeCPURun) pinSandboxCgroup(receipt RuntimeCPUReceipt) (*RuntimeCPU
 	return &RuntimeCPURun{root: os.NewFile(uintptr(root), "runtime CPU root"), child: os.NewFile(uintptr(child), "runtime CPU child"), receipt: receipt}, nil
 }
 
+func (r *RuntimeCPURun) memoryBytes(receipt RuntimeCPUReceipt) (uint64, bool) {
+	pinned, err := r.pinSandboxCgroup(receipt)
+	if err != nil || pinned == nil {
+		return 0, false
+	}
+	defer pinned.root.Close()
+	defer pinned.child.Close()
+	if pinned.verify() != nil {
+		return 0, false
+	}
+	for _, name := range []string{"memory.current", "memory.anon"} {
+		if raw, err := runtimeCPUReadAt(pinned.child, name); err == nil {
+			if value, err := runtimeCPUUint(strings.TrimSpace(raw)); err == nil {
+				return value, true
+			}
+		}
+	}
+	// Stock cgroup v2 reports anonymous memory as "anon" in memory.stat.
+	return memoryCounter(pinned.child, "memory.stat", "anon")
+}
+
+func memoryCounter(dir *os.File, name, key string) (uint64, bool) {
+	raw, err := runtimeCPUReadAt(dir, name)
+	if err != nil {
+		return 0, false
+	}
+	for line := range strings.SplitSeq(raw, "\n") {
+		if value, ok := strings.CutPrefix(line, key+" "); ok {
+			n, err := runtimeCPUUint(strings.TrimSpace(value))
+			return n, err == nil
+		}
+	}
+	return 0, false
+}
+
 func (r *RuntimeCPURun) readSandboxCgroup(ctx context.Context) (sample SandboxCgroupMetrics, counters sandboxCgroupCounters, populated bool, err error) {
 	if err = ctx.Err(); err != nil {
 		return

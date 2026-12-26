@@ -436,6 +436,11 @@ func TestWriteGuardIsolatesCreatesFromMetadata(t *testing.T) {
 	}
 	defer release(0, nil)
 	f.request(f.public, "GET", "/v2/cluster/events", "", nil, 200)
+	raw, _ := diagnosticHTTP(t, f, "/v3/templates", f.key, http.StatusOK)
+	var catalog []templateCatalogEntry
+	if json.Unmarshal(raw, &catalog) != nil || len(catalog) != 1 || catalog[0].TemplateID != cfg.TemplateID {
+		t.Fatalf("disabled or saturated builder hid static templates: %s", raw)
+	}
 	for _, path := range []string{"/secrets", "/v3/templates", "/v2/volumes", "/v2/nodes/node-a/drain"} {
 		if got := f.request(f.public, "POST", path, `{}`, nil, 503); got["reason"] != "concurrency" {
 			t.Fatalf("%s not protected by metadata guard: %v", path, got)

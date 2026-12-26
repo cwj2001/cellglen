@@ -33,6 +33,8 @@ const (
 	maxSubscriberQueueBytes  = 4 << 20
 )
 
+var errSubscriberOverflow = newConnectError(connectResourceExhausted, "process subscriber queue overflow")
+
 type eventSubscriber struct {
 	mu          sync.Mutex
 	cond        *sync.Cond
@@ -40,6 +42,7 @@ type eventSubscriber struct {
 	queuedBytes int
 	primary     bool
 	closed      bool
+	overflowed  bool
 }
 
 func newEventSubscriber(primary bool) *eventSubscriber {
@@ -61,6 +64,11 @@ func (s *eventSubscriber) Push(ev ProcessEvent) {
 	defer s.mu.Unlock()
 	for !s.closed && ev.End == nil && (len(s.queue) >= maxSubscriberQueueEvents || s.queuedBytes+n > maxSubscriberQueueBytes) {
 		if !s.primary {
+			s.overflowed = true
+			s.closed = true
+			s.queue = nil
+			s.queuedBytes = 0
+			s.cond.Broadcast()
 			return
 		}
 		s.cond.Wait()
@@ -93,6 +101,9 @@ func (s *eventSubscriber) Next(ctx context.Context) (ProcessEvent, bool, error) 
 	defer s.mu.Unlock()
 	for len(s.queue) == 0 && !s.closed && ctx.Err() == nil {
 		s.cond.Wait()
+	}
+	if s.overflowed {
+		return ProcessEvent{}, false, errSubscriberOverflow
 	}
 	if len(s.queue) > 0 {
 		ev := s.queue[0]
@@ -256,20 +267,17 @@ func (p *managedProcess) resize(cols, rows uint32) error {
 
 func (p *managedProcess) sendSignal(sig syscall.Signal) error {
 	target := int(p.pid)
-	if sig == syscall.SIGKILL && p.ownPgrp {
-		target = -int(p.pid)
+	if (sig == syscall.SIGKILL || sig == syscall.SIGTERM) && p.ownPgrp {
+		target = -target
 	}
-	if err := unix.Kill(target, sig); err != nil {
-		if target < 0 && !errors.Is(err, unix.ESRCH) {
-			if err2 := unix.Kill(int(p.pid), sig); err2 == nil {
-				return nil
-			} else if errors.Is(err2, unix.ESRCH) {
-				return newConnectError(connectNotFound, "process not found")
-			}
-		}
-		if errors.Is(err, unix.ESRCH) {
-			return newConnectError(connectNotFound, "process not found")
-		}
+	err := unix.Kill(target, sig)
+	if target < 0 && errors.Is(err, unix.ESRCH) {
+		err = unix.Kill(int(p.pid), sig)
+	}
+	if errors.Is(err, unix.ESRCH) {
+		return newConnectError(connectNotFound, "process not found")
+	}
+	if err != nil {
 		return newConnectError(connectInternal, "failed to signal process")
 	}
 	return nil
@@ -1379,8 +1387,11 @@ func (s *Server) streamProcessEvents(ctx context.Context, sw *connectStreamWrite
 				return
 			}
 			if res.err != nil {
-				if errors.Is(res.err, context.DeadlineExceeded) {
+				switch {
+				case errors.Is(res.err, context.DeadlineExceeded):
 					_ = sw.End(newConnectError(connectDeadlineExceeded, "process stream deadline exceeded"))
+				case errors.Is(res.err, errSubscriberOverflow):
+					_ = sw.End(res.err)
 				}
 				return
 			}

@@ -31,7 +31,7 @@ func TestSandboxCreateAutoPause(t *testing.T) {
 		want    any
 	}{
 		{"", []string{"--template", "base", "--auto-pause"}, true},
-		{`{"templateID":"base","timeout":80}`, []string{"--auto-pause"}, true},
+		{`{"templateID":"base","timeout":80,"autoResume":{"enabled":false}}`, []string{"--auto-pause"}, true},
 		{`{"templateID":"base","autoPause":false}`, nil, false},
 		{"", []string{"--template", "base"}, nil},
 	} {
@@ -46,6 +46,12 @@ func TestSandboxCreateAutoPause(t *testing.T) {
 			t.Fatalf("sandbox create failed: %s", diag)
 		}
 		body := <-bodies
+		if strings.Contains(tc.request, "autoResume") {
+			option, _ := body["autoResume"].(map[string]any)
+			if option["enabled"] != false {
+				t.Fatalf("merging --auto-pause lost the traffic wake opt-out: %v", body)
+			}
+		}
 		if body["autoPause"] != tc.want || body["templateID"] != "base" || strings.Contains(tc.request, "timeout") && body["timeout"] != float64(80) {
 			t.Fatalf("unexpected create request: %v", body)
 		}

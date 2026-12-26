@@ -25,10 +25,10 @@ func (s *sandboxGateway) registerTemplateV3Routes(mux *http.ServeMux) {
 		}
 		mux.HandleFunc(pattern, s.writeAPI(handler))
 	}
-	register("GET /v3/templates", s.e2bTemplates)
+	mux.HandleFunc("GET /v3/templates", s.api(s.e2bTemplates))
+	mux.HandleFunc("GET /v3/templates/{templateID}/builds/{buildID}/status", s.api(s.templateBuildStatusV3))
 	register("POST /v3/templates", s.createTemplateV3)
 	register("POST /v3/templates/{templateID}/builds/{buildID}", s.triggerTemplateBuildV3)
-	register("GET /v3/templates/{templateID}/builds/{buildID}/status", s.templateBuildStatusV3)
 	register("DELETE /v3/templates/{templateID}", s.deleteTemplateV3)
 }
 
@@ -178,7 +178,16 @@ func (s *sandboxGateway) templateBuildStatusV3(w http.ResponseWriter, r *http.Re
 		reject(w, http.StatusBadRequest, "logsOffset must be a non-negative integer")
 		return
 	}
-	rec, err := s.templateBuilds.GetBuild(r.Context(), r.PathValue("templateID"), r.PathValue("buildID"), int(offset))
+	templateID, buildID := r.PathValue("templateID"), r.PathValue("buildID")
+	var rec templatebuild.BuildRecord
+	if s.templateBuilds != nil {
+		rec, err = s.templateBuilds.GetBuild(r.Context(), templateID, buildID, int(offset))
+	} else {
+		rec, err = s.lookupManagedTemplate(r.Context(), templateID)
+		if err == nil && (rec.Spec.TemplateID != templateID || rec.BuildID != buildID) {
+			err = templatebuild.ErrNotFound
+		}
+	}
 	if err != nil {
 		templateBuildError(w, err)
 		return

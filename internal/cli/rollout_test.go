@@ -14,7 +14,8 @@ import (
 func TestSandboxRolloutCLI(t *testing.T) {
 	const batch = `{
   "deterministic":{"seed":1,"fixedClockUnix":0},
-  "items":[{"op":"create","templateID":"base","timeoutSeconds":300,"metadata":{"k":"v"}},
+  "items":[{"op":"create","templateID":"base","timeoutSeconds":300,"metadata":{"k":"v"},
+            "envVars":{"RUN":"local"},"httpPorts":[],"tcpPorts":[9000],"allowInternetAccess":false,"autoPause":true},
            {"op":"rewind","sandboxID":"sb1","step":"s1"},
            {"op":"delete","sandboxID":"old"}]
 }`

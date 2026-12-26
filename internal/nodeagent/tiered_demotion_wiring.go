@@ -1,6 +1,11 @@
 package nodeagent
 
-import "context"
+import (
+	"context"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/worker"
+)
 
 var _ DemotionExecutor = (*Agent)(nil)
 
@@ -143,7 +148,66 @@ func (a *Agent) ListCandidates(ctx context.Context) ([]DemotionCandidate, error)
 			RSSMiB: int64(i.MemoryMB), LocalDiskMiB: int64(i.DiskSizeMB), ForegroundTargeted: activity.inflight != 0,
 		})
 	})
-	return candidates, err
+	if err != nil || len(candidates) == 0 {
+		return candidates, err
+	}
+	// Release the WAL reader before any cgroup, disk, or suspension reads.
+	// Replacing a complete sweep bounds the cache by the live candidate set.
+	now := time.Now()
+	cache := a.demotionUsage.Load()
+	var next *demotionUsageCache
+	if cache == nil || !now.Before(cache.expires) {
+		cache = nil
+		next = &demotionUsageCache{expires: now.Add(2 * time.Second), byID: make(map[string]demotionUsage, len(candidates))}
+	}
+	for idx := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c := &candidates[idx]
+		if cache != nil {
+			if u, ok := cache.byID[c.SandboxID]; ok && u.tier == c.Tier {
+				c.RSSMiB, c.LocalDiskMiB = u.rss, u.disk
+				continue
+			}
+		}
+		a.measureSandboxCgroupUsage(ctx, c)
+		if next != nil {
+			next.byID[c.SandboxID] = demotionUsage{c.Tier, c.RSSMiB, c.LocalDiskMiB}
+		}
+	}
+	if next != nil {
+		a.demotionUsage.Store(next)
+	}
+	return candidates, nil
+}
+
+type demotionUsageCache struct {
+	expires time.Time
+	byID    map[string]demotionUsage
+}
+
+type demotionUsage struct {
+	tier      DemotionTier
+	rss, disk int64
+}
+
+func (a *Agent) measureSandboxCgroupUsage(ctx context.Context, c *DemotionCandidate) {
+	home := a.cfg.Worker.Home
+	var snapshotID string
+	if c.Tier == DemotionTierHibernated {
+		// A hibernated guest has no resident cgroup or live overlay.
+		record, err := a.suspensionContext(ctx, c.SandboxID)
+		if err != nil || record.SnapshotID == "" {
+			return
+		}
+		snapshotID = record.SnapshotID
+	} else if bytes, ok := a.resources.SandboxMemoryBytes(ctx, c.SandboxID, home); ok {
+		c.RSSMiB = int64(bytes >> 20)
+	}
+	if bytes, ok := worker.SandboxLocalBytes(home, c.SandboxID, snapshotID); ok {
+		c.LocalDiskMiB = bytes >> 20
+	}
 }
 
 func (a *Agent) TryBeginTransition(id string) (func(), bool) {

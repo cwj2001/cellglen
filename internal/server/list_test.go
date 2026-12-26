@@ -269,7 +269,7 @@ func TestSandboxListMixedStatesCountOnlyMatchingRunning(t *testing.T) {
 			wantIDs: []string{runningFirst.ID, paused.ID, hibernated.ID, remote.ID, runningSecond.ID},
 		},
 		{
-			name: "suspended only omits running total", states: "paused,hibernated,remote-hibernated",
+			name: "SDK paused includes both native hibernation states", states: "paused",
 			wantIDs: []string{paused.ID, hibernated.ID, remote.ID},
 		},
 		{
@@ -331,35 +331,38 @@ func TestSandboxListPaginationPreservesTimestampTieOrder(t *testing.T) {
 	}
 }
 
-func TestSandboxListMissingVersionBeyondPageRefusesWithoutPartialOutput(t *testing.T) {
+func TestSandboxListMissingVersionOnlyDegradesItsRow(t *testing.T) {
 	first := listHTTPInstance(t, "version-first", 2*time.Minute)
-	second := listHTTPInstance(t, "version-second", time.Minute)
-	missing := listHTTPInstance(t, "version-missing", 0)
+	last := listHTTPInstance(t, "version-last", 0)
+	missing := listHTTPInstance(t, "version-missing", time.Minute)
 	missing.EnvdObservation = core.EnvdObservation{}
-	server := listHTTPServer(t, second, missing, first)
+	server := listHTTPServer(t, last, missing, first)
 	query := url.Values{
 		"state": {"running"}, "metadata": {url.Values{"group": {"selected"}}.Encode()}, "limit": {"1"},
 	}
+	next := listHTTPPage(t, server, query, "3", []string{first.ID})
+	if next == "" {
+		t.Fatal("missing version behind page hid continuation")
+	}
+	query.Set("nextToken", next)
 	status, headers, body := listHTTPGet(t, server, query)
-	if status != http.StatusConflict {
-		t.Fatalf("missing version beyond page status=%d want=%d body=%s", status, http.StatusConflict, body)
+	var rows []map[string]any
+	if status != http.StatusOK || json.Unmarshal(body, &rows) != nil || len(rows) != 1 {
+		t.Fatalf("missing version inside page: status=%d body=%s", status, body)
 	}
-	for _, header := range []string{"X-Total-Running", "X-Next-Token"} {
-		if values := headers.Values(header); len(values) != 0 {
-			t.Fatalf("refused list included partial %s=%q", header, values)
-		}
+	row := rows[0]
+	if row["sandboxID"] != missing.ID || row["state"] != "running" || row["warning"] != "runtime_version_unavailable" {
+		t.Fatalf("missing version hid execution state: %s", body)
 	}
-	var envelope struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
+	if _, ok := row["envdVersion"]; ok || row["envdAccessToken"] != nil {
+		t.Fatalf("degraded list entry fabricated a version or leaked credentials: %s", body)
 	}
-	if err := json.Unmarshal(body, &envelope); err != nil {
-		t.Fatalf("refused list was not a complete error object: %v body=%s", err, body)
+	next = headers.Get("X-Next-Token")
+	if next == "" || headers.Get("X-Total-Running") != "3" {
+		t.Fatal("degraded list entry hid continuation or changed the matching total")
 	}
-	if envelope.Code != http.StatusConflict || envelope.Message == "" || !strings.Contains(envelope.Message, missing.ID) {
-		t.Fatalf("refused list lacked the missing sandbox's conflict envelope: %s", body)
-	}
-	if strings.Contains(string(body), first.ID) || strings.Contains(string(body), second.ID) || strings.Contains(string(body), `"sandboxID"`) {
-		t.Fatalf("refused list leaked partial sandbox output: %s", body)
+	query.Set("nextToken", next)
+	if next := listHTTPPage(t, server, query, "3", []string{last.ID}); next != "" {
+		t.Fatalf("last page has next token %q", next)
 	}
 }

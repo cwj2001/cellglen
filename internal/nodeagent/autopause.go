@@ -117,7 +117,7 @@ func (a *Agent) MaybeWakeForTraffic(ctx context.Context, selected guestproxy.Req
 	if problem != nil {
 		return false, problem
 	}
-	if !i.AutoPause || ctx.Err() != nil || phase == "queued" || phase == "starting" || phase == "cancelling" || bindingTerminal(phase) {
+	if !i.TrafficAutoResume() || ctx.Err() != nil || phase == "queued" || phase == "starting" || phase == "cancelling" || bindingTerminal(phase) {
 		return false, nil
 	}
 	ch := a.wakeGroup.DoChan(selected.ID, func() (any, error) {
@@ -160,7 +160,7 @@ func (a *Agent) wakeForTraffic(ctx context.Context, selected guestproxy.Request,
 			a.mu.Unlock()
 			return problem
 		}
-		if !i.AutoPause || a.closed || a.egressIntegrityFencedLocked(id) {
+		if !i.TrafficAutoResume() || a.closed || a.egressIntegrityFencedLocked(id) {
 			a.mu.Unlock()
 			return ErrConflict
 		}

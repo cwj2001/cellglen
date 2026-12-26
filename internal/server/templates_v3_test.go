@@ -177,9 +177,18 @@ func onlineTemplateController(t *testing.T, cfg *templatebuild.Config, nodeCount
 func TestOnlineTemplatesDisabled(t *testing.T) {
 	for _, cfg := range []*templatebuild.Config{nil, {Backend: "fake"}} {
 		f := newOnlineTemplateController(t, cfg, 0)
-		for _, req := range []struct{ method, path string }{{"GET", "/v3/templates"}, {"POST", "/v3/templates"}, {"POST", "/v3/templates/id/builds/bid"}, {"GET", "/v3/templates/id/builds/bid/status"}, {"DELETE", "/v3/templates/id"}} {
+		for _, req := range []struct {
+			method, path string
+			status       int
+		}{
+			{"GET", "/v3/templates", 200},
+			{"GET", "/v3/templates/id/builds/bid/status", 404},
+			{"POST", "/v3/templates", 501},
+			{"POST", "/v3/templates/id/builds/bid", 501},
+			{"DELETE", "/v3/templates/id", 501},
+		} {
 			resp, data := doE2BReq(t, f.server, f.key, req.method, req.path, "")
-			if resp.StatusCode != http.StatusNotImplemented {
+			if resp.StatusCode != req.status {
 				t.Errorf("disabled %v: %d %s", req, resp.StatusCode, data)
 			}
 		}

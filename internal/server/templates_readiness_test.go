@@ -46,9 +46,6 @@ func requireTemplateHidden(t *testing.T, f *controllerHTTPFixture, message strin
 		t.Fatalf("fresh create intent bypassed managed state: %v", got)
 	}
 	for _, route := range []string{"/v1/templates", "/v2/templates", "/v3/templates"} {
-		if f.app.templateBuilds == nil && route == "/v3/templates" {
-			continue
-		}
 		resp, raw := doE2BReq(t, f.server, f.key, "GET", route, "")
 		var cat templateCatalogResponse
 		var err error
@@ -472,10 +469,12 @@ func TestOnlineTemplateStalledMetadataAllowsStaticRequests(t *testing.T) {
 
 func requireOnlyStaticTemplate(t *testing.T, f *controllerHTTPFixture) {
 	t.Helper()
-	resp, raw := doE2BReq(t, f.server, f.key, "GET", "/v2/templates", "")
-	var list []templateCatalogEntry
-	if resp.StatusCode != 200 || json.Unmarshal(raw, &list) != nil || len(list) != 1 || list[0].TemplateID != "base" {
-		t.Fatalf("expected only the static template: %d %s", resp.StatusCode, raw)
+	for _, route := range []string{"/v2/templates", "/v3/templates"} {
+		resp, raw := doE2BReq(t, f.server, f.key, "GET", route, "")
+		var list []templateCatalogEntry
+		if resp.StatusCode != 200 || json.Unmarshal(raw, &list) != nil || len(list) != 1 || list[0].TemplateID != "base" {
+			t.Fatalf("%s: expected only the static template: %d %s", route, resp.StatusCode, raw)
+		}
 	}
 }
 
@@ -495,9 +494,14 @@ func TestOnlineTemplateInstalledButUnpublished(t *testing.T) {
 	if _, recorded, err := f.app.router.refreshNode(t.Context(), n, f.app.cfg.ClusterID, false); err != nil || !recorded {
 		t.Fatalf("node catalog not observed: %v", err)
 	}
-	_, publishing := awaitOnlineTemplate(t, f, build, "building")
+	statusPath, publishing := awaitOnlineTemplate(t, f, build, "building")
 	if len(publishing["manifestSHA256"].(string)) != 64 || len(publishing["bundleSHA256"].(string)) != 64 || publishing["bundleBytes"].(float64) <= 0 || publishing["finishedAt"] != nil {
 		t.Fatalf("published identity missing during install: %v", publishing)
+	}
+	peer := readOnlyTemplatePeer(t, f)
+	status := peer.request(peer.public, "GET", statusPath, "", nil, 200)
+	if status["buildID"] != build["buildID"] || status["status"] != "building" || status["manifestSHA256"] != publishing["manifestSHA256"] {
+		t.Fatalf("read-only replica lost persisted build status: %v", status)
 	}
 	// This replica saw the installation but has never read the reservation.
 	cold := readOnlyTemplatePeer(t, f)
@@ -531,7 +535,6 @@ func TestOnlineTemplateInstalledButUnpublished(t *testing.T) {
 		peer.request(peer.public, "POST", "/v2/sandboxes", `{"templateID":"runtime"}`, nil, 503)
 	})
 
-	peer := readOnlyTemplatePeer(t, f)
 	requireTemplateHidden(t, f, "template is not ready")
 	requireTemplateHidden(t, peer, "template is not ready")
 	if got := peer.request(peer.public, "DELETE", "/templates/runtime", "", nil, 501); got["message"] != templatebuild.ErrDisabled.Error() {
@@ -693,9 +696,8 @@ func TestOnlineTemplateMetadataUnavailableFailsClosed(t *testing.T) {
 		}
 	}
 	peer.request(peer.public, "DELETE", "/templates/runtime", "", nil, 503)
-	for _, route := range []string{"/v3/templates", path} {
-		f.request(f.public, "GET", route, "", nil, 503)
-	}
+	// Static discovery above remains readable, not the unavailable build record.
+	f.request(f.public, "GET", path, "", nil, 503)
 	f.request(f.public, "POST", strings.TrimSuffix(path, "/status"), "", nil, 503)
 	f.request(f.public, "DELETE", "/v3/templates/runtime", "", nil, 503)
 }

@@ -610,11 +610,20 @@ type createRequest struct {
 	MCP              *json.RawMessage                    `json:"mcp"`
 	AutoPause        *bool                               `json:"autoPause"`
 	AutoPauseMemory  bool                                `json:"autoPauseMemory"`
-	AutoResume       json.RawMessage                     `json:"autoResume"`
+	AutoResume       autoResumeOption                    `json:"autoResume"`
+}
+
+func (r *createRequest) autoPauseEnabled() bool {
+	return r.AutoPause != nil && *r.AutoPause
 }
 
 func (r *createRequest) unsupportedOverrides() bool {
-	return r.IAM != nil || r.MCP != nil || autoResumeUnsupported(r.AutoResume)
+	return r.IAM != nil || r.MCP != nil || r.AutoResume == autoResumeEnabled && !r.autoPauseEnabled()
+}
+
+func (r *createRequest) applyLifecycle(command *nodeagent.CreateRequest) {
+	command.AutoPause = r.autoPauseEnabled()
+	command.DisableAutoResume = command.AutoPause && r.AutoResume == autoResumeDisabled
 }
 
 func (s *sandboxGateway) timeout(value *int) (int, error) {
@@ -636,47 +645,53 @@ func (s *sandboxGateway) requestForTemplate(node *executionNode, templateID stri
 	return nodeagent.CreateRequest{ID: id, OperationID: id, TemplateID: templateID, TimeoutSeconds: seconds}, err
 }
 
-// descriptor projects runnable SDK descriptors and non-running lifecycle metadata.
 // Missing runtime metadata must not hide authoritative paused/hibernated state.
 func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[string]any, bool) {
-	if details && (instance.State == "paused" || instance.State == "hibernated" || instance.State == "remote-hibernated") {
-		return s.details(instance), true
-	}
 	version, ok := instance.EnvdVersion()
-	if !ok {
+	if !ok && !(details && isSuspendedState(instance.State)) {
 		return nil, false
 	}
-	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "envdVersion": version}
+	if details {
+		return e2bState(s.sandboxDetails(instance, version), instance.State), true
+	}
+	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "envdVersion": version, "envdAccessToken": instance.AccessToken}
 	if domain := s.liveConfig().SandboxDomain; domain != "" {
 		result["domain"] = domain
 	}
 	result["egress"] = effectiveEgress(instance.Egress)
-	if !details {
-		result["envdAccessToken"] = instance.AccessToken
-		return result, true
-	}
-	result["cpuCount"], result["memoryMB"], result["diskSizeMB"] = instance.CPUCount, instance.MemoryMB, instance.DiskSizeMB
-	result["startedAt"], result["endAt"], result["state"] = instance.CreatedAt, instance.ExpiresAt, instance.State
-	result["autoPause"] = instance.AutoPause
-	result["metadata"], result["allowInternetAccess"] = publicMetadata(instance.Metadata), len(instance.Egress.Effective) != 0 || len(instance.Egress.Domains) != 0
-	result["network"] = e2bNetworkView(instance.Egress)
-	if instance.StorageBindingID != "" {
-		result["volumeMounts"] = []volumeMount{{Name: instance.StorageBindingID, Path: "/dataset"}}
-	} else {
-		result["volumeMounts"] = []volumeMount{}
-	}
 	return result, true
 }
 
-// details projects an accepted suspension outcome even when optional runtime
-// metadata is unavailable. Legacy SDK descriptors still require that metadata.
+// Native lifecycle endpoints report the authoritative state even when runtime
+// metadata is unavailable. E2B accepts only "paused" for a stopped sandbox.
 func (s *sandboxGateway) details(instance core.Instance) map[string]any {
-	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "cpuCount": instance.CPUCount, "memoryMB": instance.MemoryMB, "diskSizeMB": instance.DiskSizeMB, "startedAt": instance.CreatedAt, "endAt": instance.ExpiresAt, "state": instance.State, "metadata": publicMetadata(instance.Metadata), "allowInternetAccess": false}
+	version, _ := instance.EnvdVersion()
+	return s.sandboxDetails(instance, version)
+}
+
+func (s *sandboxGateway) e2bDetails(instance core.Instance) map[string]any {
+	return e2bState(s.details(instance), instance.State)
+}
+
+func e2bState(result map[string]any, state string) map[string]any {
+	if state == "hibernated" || state == "remote-hibernated" {
+		result["state"], result["cellglenState"] = "paused", state
+	}
+	return result
+}
+
+func (s *sandboxGateway) sandboxDetails(instance core.Instance, version string) map[string]any {
+	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "cpuCount": instance.CPUCount, "memoryMB": instance.MemoryMB, "diskSizeMB": instance.DiskSizeMB, "startedAt": instance.CreatedAt, "endAt": instance.ExpiresAt, "state": instance.State, "metadata": publicMetadata(instance.Metadata)}
 	if domain := s.liveConfig().SandboxDomain; domain != "" {
 		result["domain"] = domain
 	}
 	result["egress"] = effectiveEgress(instance.Egress)
 	result["autoPause"] = instance.AutoPause
+	onTimeout := "kill"
+	if instance.AutoPause {
+		onTimeout = "pause"
+	}
+	result["lifecycle"] = map[string]any{"onTimeout": onTimeout, "autoResume": instance.TrafficAutoResume()}
 	result["network"] = e2bNetworkView(instance.Egress)
 	result["allowInternetAccess"] = len(instance.Egress.Effective) != 0 || len(instance.Egress.Domains) != 0
 	if instance.StorageBindingID != "" {
@@ -684,7 +699,7 @@ func (s *sandboxGateway) details(instance core.Instance) map[string]any {
 	} else {
 		result["volumeMounts"] = []volumeMount{}
 	}
-	if version, ok := instance.EnvdVersion(); ok {
+	if version != "" {
 		result["envdVersion"] = version
 	}
 	return result
@@ -765,17 +780,35 @@ func (s *sandboxGateway) operationError(w http.ResponseWriter, err error, messag
 	}
 }
 
-func autoResumeUnsupported(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("false")) {
-		return false
+type autoResumeOption uint8
+
+const (
+	autoResumeDefault autoResumeOption = iota
+	autoResumeDisabled
+	autoResumeEnabled
+)
+
+func (o *autoResumeOption) UnmarshalJSON(raw []byte) error {
+	switch string(bytes.TrimSpace(raw)) {
+	case "null":
+		*o = autoResumeDefault
+	case "false":
+		*o = autoResumeDisabled
+	case "true":
+		*o = autoResumeEnabled
+	default:
+		fields, err := createIntentObject(raw, "enabled")
+		var enabled bool
+		if err != nil || !createIntentRequired(fields, "enabled", &enabled) {
+			return errCreateIntentShape
+		}
+		if enabled {
+			*o = autoResumeEnabled
+		} else {
+			*o = autoResumeDisabled
+		}
 	}
-	fields, err := createIntentObject(trimmed, "enabled")
-	if err != nil {
-		return true
-	}
-	var enabled bool
-	return !createIntentRequired(fields, "enabled", &enabled) || enabled
+	return nil
 }
 
 func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
@@ -938,7 +971,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		if len(request.TCPPorts) != 0 {
 			command.Metadata = tcpMetadata(request.Metadata, command.ID, request.TCPPorts)
 		}
-		command.AutoPause = request.AutoPause != nil && *request.AutoPause
+		request.applyLifecycle(&command)
 		command.Egress = request.egress
 		if len(dynCreds) > 0 {
 			command.DynamicCredentials = egressbroker.CloneDynamicRoutes(dynCreds)
@@ -1022,7 +1055,7 @@ func (s *sandboxGateway) info(w http.ResponseWriter, r *http.Request) {
 	instance, err := s.owned(r.Context(), r.PathValue("id"))
 	var failure *nodeagent.Error
 	if instance.State == "failed" && errors.As(err, &failure) {
-		result := s.details(instance)
+		result := s.e2bDetails(instance)
 		result["errorCode"] = failure.Code
 		writeJSON(w, http.StatusOK, result)
 		return
@@ -1032,10 +1065,10 @@ func (s *sandboxGateway) info(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if instance.State == "queued" || instance.State == "starting" || strings.HasPrefix(r.URL.Path, "/v2/") && instance.State == "running" {
-		writeJSON(w, http.StatusOK, s.details(instance))
+		writeJSON(w, http.StatusOK, s.e2bDetails(instance))
 		return
 	}
-	if instance.State != "running" && instance.State != "paused" && instance.State != "hibernated" && instance.State != "remote-hibernated" {
+	if instance.State != "running" && !isSuspendedState(instance.State) {
 		s.instanceError(w, nodeagent.ErrConflict)
 		return
 	}

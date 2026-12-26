@@ -12,6 +12,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 const (
@@ -29,10 +30,21 @@ type BatchSandboxService interface {
 }
 
 type BatchCreateSpec struct {
-	TemplateID     string
-	TimeoutSeconds int
-	Metadata       map[string]string
-	Deterministic  *nodeagent.DeterministicRolloutSpec // Shared read-only across creates.
+	TemplateID          string                              `json:"templateID"`
+	TimeoutSeconds      int                                 `json:"timeout,omitempty"`
+	Metadata            map[string]string                   `json:"metadata,omitempty"`
+	EnvVars             map[string]string                   `json:"envVars,omitempty"`
+	Egress              json.RawMessage                     `json:"egress,omitempty"`
+	Network             json.RawMessage                     `json:"network,omitempty"`
+	AllowInternetAccess *bool                               `json:"allow_internet_access,omitempty"`
+	Volumes             []nodeagent.VolumeAttachmentRequest `json:"volumes,omitempty"`
+	SharedDirs          []firecracker.SharedDirMountSpec    `json:"sharedDirs,omitempty"`
+	HTTPPorts           []int                               `json:"-"`
+	TCPPorts            []uint16                            `json:"tcpPorts,omitempty"`
+	NodeSelector        *LabelSelector                      `json:"nodeSelector,omitempty"`
+	Tolerations         []Toleration                        `json:"tolerations,omitempty"`
+	AutoPause           *bool                               `json:"autoPause,omitempty"`
+	Deterministic       *nodeagent.DeterministicRolloutSpec `json:"deterministic,omitempty"` // Shared read-only across creates.
 }
 
 // BatchHandler runs independent operations concurrently after validating the entire batch.
@@ -51,63 +63,100 @@ func (h *BatchHandler) Register(mux *http.ServeMux) {
 	mux.Handle(batchPattern, h)
 }
 
-type batchRequest struct {
+// BatchRequest is the input schema shared by the HTTP endpoint and CLI.
+type BatchRequest struct {
 	Deterministic *nodeagent.DeterministicRolloutSpec `json:"deterministic"`
 	Items         []batchItem                         `json:"items"`
 }
 
 type batchItem struct {
-	Op             string                        `json:"op"`
-	TemplateID     batchField[string]            `json:"templateID"`
-	TimeoutSeconds int                           `json:"timeoutSeconds"`
-	Metadata       batchField[map[string]string] `json:"metadata"`
-	SandboxID      batchField[string]            `json:"sandboxID"`
-	Step           batchField[string]            `json:"step"`
+	Op        string
+	SandboxID string
+	Step      string
+	create    BatchCreateSpec
 }
 
-// A field forbidden for an operation is invalid even when explicitly empty or null.
-type batchField[T any] struct {
-	value T
-	set   bool
+func (item *batchItem) UnmarshalJSON(data []byte) error {
+	fields, err := createIntentObject(data, "op", "sandboxID", "step", "timeoutSeconds",
+		"templateID", "metadata", "envVars", "egress", "network", "allowInternetAccess", "allow_internet_access",
+		"volumes", "sharedDirs", "httpPorts", "tcpPorts", "nodeSelector", "tolerations", "autoPause")
+	if err != nil || !createIntentRequired(fields, "op", &item.Op) {
+		return errCreateIntentShape
+	}
+	delete(fields, "op")
+	var timeout int
+	if raw, ok := fields["timeoutSeconds"]; ok {
+		if !createIntentRequired(fields, "timeoutSeconds", &timeout) || timeout < 0 {
+			return errCreateIntentShape
+		}
+		// Zero has always meant omitted, including in mixed batches
+		// serialized by clients that set it on every item.
+		delete(fields, "timeoutSeconds")
+		if timeout != 0 {
+			fields["timeout"] = raw
+		}
+	}
+	switch item.Op {
+	case "create":
+		if _, hasID := fields["sandboxID"]; hasID {
+			return errCreateIntentShape
+		}
+		if _, hasStep := fields["step"]; hasStep {
+			return errCreateIntentShape
+		}
+		return item.decodeCreate(fields, timeout)
+	case "rewind":
+		if !createIntentRequired(fields, "step", &item.Step) || !nodeagent.ValidRewindStepName(item.Step) {
+			return errCreateIntentShape
+		}
+		delete(fields, "step")
+	case "delete":
+	default:
+		return errCreateIntentShape
+	}
+	if len(fields) != 1 || !createIntentRequired(fields, "sandboxID", &item.SandboxID) || !nodeagent.ValidRewindSandboxID(item.SandboxID) {
+		return errCreateIntentShape
+	}
+	return nil
 }
 
-func (f *batchField[T]) UnmarshalJSON(data []byte) error {
-	f.set = true
-	return json.Unmarshal(data, &f.value)
+func (item *batchItem) decodeCreate(fields map[string]json.RawMessage, timeout int) error {
+	data, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	var request createRequest
+	if err := request.decodeFields(data, fields); err != nil {
+		return err
+	}
+	if request.TemplateID == "" || !mapsValid(request.Metadata, false) || !mapsValid(request.EnvVars, true) {
+		return errCreateIntentShape
+	}
+	item.create = BatchCreateSpec{
+		TemplateID: request.TemplateID, TimeoutSeconds: timeout,
+		Metadata: request.Metadata, EnvVars: request.EnvVars,
+		Egress: request.Egress, Network: request.Network, AllowInternetAccess: request.AllowInternet,
+		Volumes: request.Volumes, SharedDirs: request.SharedDirs, HTTPPorts: request.HTTPPorts, TCPPorts: request.TCPPorts,
+		NodeSelector: request.NodeSelector, Tolerations: request.Tolerations, AutoPause: request.AutoPause,
+	}
+	return nil
 }
 
-func (b *batchRequest) valid() bool {
+// Valid checks the cross-item bounds after decoding individual operations.
+func (b *BatchRequest) Valid() bool {
 	if len(b.Items) == 0 || len(b.Items) > MaxBatchItems {
 		return false
 	}
 	seen := make(map[string]bool)
 	for i := range b.Items {
 		item := &b.Items[i]
-		switch item.Op {
-		case "create":
-			if item.TemplateID.value == "" || item.SandboxID.set || item.Step.set || item.TimeoutSeconds < 0 {
-				return false
-			}
+		if item.Op == "create" {
 			continue
-		case "rewind":
-			if !nodeagent.ValidRewindStepName(item.Step.value) {
-				return false
-			}
-		case "delete":
-			if item.Step.set {
-				return false
-			}
-		default:
+		}
+		if seen[item.SandboxID] {
 			return false
 		}
-		if item.TemplateID.set || item.Metadata.set || item.TimeoutSeconds != 0 {
-			return false
-		}
-		id := item.SandboxID.value
-		if !nodeagent.ValidRewindSandboxID(id) || seen[id] {
-			return false
-		}
-		seen[id] = true
+		seen[item.SandboxID] = true
 	}
 	return true
 }
@@ -136,7 +185,7 @@ func (h *BatchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	serveBatch(w, r, false, h.execute)
 }
 
-func (b *batchRequest) decode(w http.ResponseWriter, r *http.Request, management bool) bool {
+func (b *BatchRequest) decode(w http.ResponseWriter, r *http.Request, management bool) bool {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		return false
@@ -150,8 +199,8 @@ func (b *batchRequest) decode(w http.ResponseWriter, r *http.Request, management
 }
 
 func serveBatch(w http.ResponseWriter, r *http.Request, management bool, execute func(*http.Request, *batchItem, *nodeagent.DeterministicRolloutSpec, *batchResult) error) {
-	var body batchRequest
-	if !body.decode(w, r, management) || !body.valid() {
+	var body BatchRequest
+	if !body.decode(w, r, management) || !body.Valid() {
 		reject(w, http.StatusBadRequest, "invalid batch request")
 		return
 	}
@@ -202,10 +251,8 @@ func (h *BatchHandler) execute(r *http.Request, item *batchItem, deterministic *
 		if h.sandboxes == nil {
 			return nodeagent.ErrRewindBackendUnavailable
 		}
-		id, state, err := h.sandboxes.CreateSandbox(r, BatchCreateSpec{
-			TemplateID: item.TemplateID.value, TimeoutSeconds: item.TimeoutSeconds,
-			Metadata: item.Metadata.value, Deterministic: deterministic,
-		})
+		item.create.Deterministic = deterministic
+		id, state, err := h.sandboxes.CreateSandbox(r, item.create)
 		if err != nil {
 			return err
 		}
@@ -220,11 +267,11 @@ func (h *BatchHandler) execute(r *http.Request, item *batchItem, deterministic *
 	if h.auth == nil || (item.Op == "rewind" && h.rewind == nil) || (item.Op == "delete" && h.sandboxes == nil) {
 		return nodeagent.ErrRewindBackendUnavailable
 	}
-	id, err := h.auth.AuthorizeSandbox(r, item.SandboxID.value)
+	id, err := h.auth.AuthorizeSandbox(r, item.SandboxID)
 	if err != nil {
 		return err
 	}
-	if id.SandboxID != item.SandboxID.value {
+	if id.SandboxID != item.SandboxID {
 		return ErrRewindSandboxNotFound
 	}
 	if err := ctx.Err(); err != nil {
@@ -236,11 +283,11 @@ func (h *BatchHandler) execute(r *http.Request, item *batchItem, deterministic *
 		}
 		result.Status = http.StatusNoContent
 	} else {
-		restored, err := h.rewind.Rewind(ctx, nodeagent.RewindRequest{Identity: id, Step: item.Step.value})
+		restored, err := h.rewind.Rewind(ctx, nodeagent.RewindRequest{Identity: id, Step: item.Step})
 		if err != nil {
 			return err
 		}
-		result.Status, result.Step, result.Generation = http.StatusOK, item.Step.value, restored.Generation
+		result.Status, result.Step, result.Generation = http.StatusOK, item.Step, restored.Generation
 	}
 	result.SandboxID = id.SandboxID
 	return nil

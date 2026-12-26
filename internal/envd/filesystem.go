@@ -711,8 +711,9 @@ func (s *Server) handleGetFiles(w http.ResponseWriter, r *http.Request) {
 		_ = gz.Close()
 		return
 	}
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, f)
+	_, _ = io.Copy(w, io.LimitReader(f, info.Size()))
 }
 
 func (s *Server) writeUploadedStream(resolved string, u UserInfo, src io.Reader, meta map[string]string) (restFileEntry, int, error) {
