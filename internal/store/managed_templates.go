@@ -55,6 +55,104 @@ CREATE TABLE IF NOT EXISTS managed_template_node_work (
 CREATE INDEX IF NOT EXISTS managed_template_node_work_build ON managed_template_node_work(template_id, build_id);
 `
 
+const managedOCIRefSchema = `
+CREATE TABLE IF NOT EXISTS managed_oci_refs (
+ image_ref TEXT NOT NULL,
+ arch TEXT NOT NULL,
+ geometry_key TEXT NOT NULL,
+ manifest_digest TEXT NOT NULL,
+ template_id TEXT NOT NULL REFERENCES managed_templates(template_id) ON DELETE CASCADE,
+ updated_at BIGINT NOT NULL,
+ PRIMARY KEY (image_ref,arch,geometry_key)
+);
+CREATE INDEX IF NOT EXISTS managed_oci_refs_template ON managed_oci_refs(template_id);
+`
+
+func (s *Store) LookupOCIRef(ctx context.Context, image, arch, geometry string) (digest, id string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT manifest_digest,template_id FROM managed_oci_refs
+ WHERE image_ref=$1 AND arch=$2 AND geometry_key=$3`, image, arch, geometry).Scan(&digest, &id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", templatebuild.ErrNotFound
+	}
+	return digest, id, databaseError(err)
+}
+
+func (s *Store) UpsertOCIRef(ctx context.Context, image, arch, geometry, digest, id string) error {
+	defer s.lockLocalWrite()()
+	return templateMutation(s.db.ExecContext(ctx, `INSERT INTO managed_oci_refs
+ (image_ref,arch,geometry_key,manifest_digest,template_id,updated_at)
+ SELECT $1,$2,$3,$4,template_id,$5 FROM managed_templates
+ WHERE template_id=$6 AND status IN ('building','ready')
+ ON CONFLICT(image_ref,arch,geometry_key) DO UPDATE SET
+ manifest_digest=excluded.manifest_digest,template_id=excluded.template_id,updated_at=excluded.updated_at`,
+		image, arch, geometry, digest, s.templateNow().UnixNano(), id))
+}
+
+// Serialize tag misses across controllers before the digest (and therefore
+// the primary key) is known. Never hold a transaction through VM execution.
+// The caller rechecks the mapping after winning; digest pulls need no lock.
+func (s *Store) WithOCIImportLock(ctx context.Context, key string, resolve func() error) error {
+	if s.local {
+		return resolve() // one controller, already coalesced by its singleflight
+	}
+	// Every lock holder needs a second connection for the normal manager
+	// reservation. Never let a burst of unrelated tags seize the whole pool.
+	select {
+	case s.ociImports <- struct{}{}:
+		defer func() { <-s.ociImports }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return databaseError(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':oci:' || $1, 0))`, key); err != nil {
+		return databaseError(err)
+	}
+	return resolve()
+}
+
+// A canonical ID always owns its own name. Upserting a different alias never
+// mutates the immutable build specification or managed_templates.alias.
+func (s *Store) UpsertTemplateAlias(ctx context.Context, alias, id string) error {
+	if !templatebuild.ValidTemplateID(alias) || !templatebuild.ValidTemplateID(id) {
+		return templatebuild.ErrInvalidSpec
+	}
+	defer s.lockLocalWrite()()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return databaseError(err)
+	}
+	defer tx.Rollback()
+	err = templateMutation(tx.ExecContext(ctx, `INSERT INTO managed_template_names(name,template_id)
+ SELECT $1,template_id FROM managed_templates WHERE template_id=$2 AND status IN ('building','ready')
+ ON CONFLICT(name) DO UPDATE SET template_id=excluded.template_id
+ WHERE managed_template_names.name<>managed_template_names.template_id OR managed_template_names.template_id=excluded.template_id`, alias, id))
+	if err != nil {
+		return err
+	}
+	return databaseError(tx.Commit())
+}
+
+func (s *Store) ListTemplateAliases(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT name,template_id FROM managed_template_names WHERE name<>template_id`)
+	if err != nil {
+		return nil, databaseError(err)
+	}
+	defer rows.Close()
+	aliases := make(map[string]string)
+	for rows.Next() {
+		var name, id string
+		if err := rows.Scan(&name, &id); err != nil {
+			return nil, databaseError(err)
+		}
+		aliases[name] = id
+	}
+	return aliases, databaseError(rows.Err())
+}
+
 const managedTemplateColumns = `template_id,alias,build_id,status,spec_json,manifest_sha256,bundle_sha256,bundle_bytes,
  synced_nodes_json,sync_errors_json,error_message,created_at,updated_at,finished_at,owner_controller`
 
@@ -395,7 +493,8 @@ func (s *Store) RecordTemplateInstall(ctx context.Context, rec templatebuild.Bui
 	id := rec.Spec.TemplateID
 	var build string
 	err = tx.QueryRowContext(ctx, `SELECT build_id FROM managed_templates
- WHERE template_id=$1 AND build_id=$2 AND manifest_sha256=$3 AND status IN ('building','ready')`+s.forUpdate(), id, rec.BuildID, rec.ManifestSHA256).Scan(&build)
+ WHERE template_id=$1 AND build_id=$2 AND (manifest_sha256=$3 OR $4)
+ AND status IN ('building','ready')`+s.forUpdate(), id, rec.BuildID, rec.ManifestSHA256, rec.Status == templatebuild.StatusBuilding && rec.ManifestSHA256 == "").Scan(&build)
 	if errors.Is(err, sql.ErrNoRows) {
 		return templatebuild.ErrConflict
 	}

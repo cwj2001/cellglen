@@ -422,7 +422,7 @@ func TestConfigurationPublicationSchemaThreeUpgradeRetainsActionsAndCustody(t *t
 	if err := s.db.QueryRowContext(ctx, "SELECT identity_token FROM schema_version WHERE singleton=1").Scan(&identity); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(ctx, "DROP TABLE managed_template_names, managed_templates, configuration_publications; UPDATE schema_version SET version=3 WHERE singleton=1"); err != nil {
+	if _, err := s.db.ExecContext(ctx, "DROP TABLE managed_oci_refs, managed_template_names, managed_templates, configuration_publications; UPDATE schema_version SET version=3 WHERE singleton=1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := migrate(ctx, s.db, cfg.Schema); err != nil {
