@@ -1,0 +1,105 @@
+internal/nodeagent/agent.go
+  s_44eb63c1c79373::t_e51c77c910ef28 43-47,87-89,339,375,432,1080
+internal/nodeagent/async.go
+  s_a89da1666f69a0::t_c1ee2a576eae68 82,415
+internal/nodeagent/catalog.go
+  s_a89da1666f69a0::t_e61218ff011341 395
+internal/nodeagent/checkpoint_import.go
+  s_a89da1666f69a0::t_083ed92b4974d3 11,18,33-34,208,214,420-422,476-478,502-505,722-724,774-776
+internal/nodeagent/control_streams.go
+  s_a89da1666f69a0::t_2e2c70b8674d63 108-115,161,455
+internal/nodeagent/control_streams_test.go
+  s_baad4dce4685b8::t_80245fca5abb1d 11,249-304
+internal/nodeagent/egress_audit.go
+  s_a89da1666f69a0::t_2490f531a069d9 291-294,319,331,353,355,358-360,362,376,438-443,459,461,463,469,475,478,496,545,547-550,552,559
+internal/nodeagent/egress_binding.go
+  s_a89da1666f69a0::t_31e77d34ebcbb4 27-29,31-33
+internal/nodeagent/egress_broker.go
+  s_2642dc7763829f::t_237adb4937b8ef 8,18,424-432,434-443,445-446,527,571-574,586,593,596-600,602-604,609-618,751,756-760,764-768,770,785,851-856,882,910,949,951,953,959,970
+internal/nodeagent/egress_broker_renewal.go
+  s_a89da1666f69a0::t_264e2bbe5c383f 171
+internal/nodeagent/egress_broker_test.go
+  s_a89da1666f69a0::t_4a22d0c4e4b273 874-882,886,916,964,1102-1103
+internal/nodeagent/egress_dns.go
+  s_a89da1666f69a0::t_aa8759e0a47c06 273,542,602,604,606,616,626
+internal/nodeagent/envd_observation.go
+  s_cc55a8363366d1::t_ce689475158763 73-75
+internal/nodeagent/executor.go
+  s_a89da1666f69a0::t_424df7022343c9 314,902-906,1351-1353,1503-1516,1525,1570-1574,1611-1613,1617-1625,1650-1651,1791-1793,1892-1899,2037,2046,2063
+internal/nodeagent/remote_range.go
+  s_a89da1666f69a0::t_e4bb8e7d519df0 41-51
+internal/nodeagent/remote_suspension.go
+  s_a89da1666f69a0::t_25fd7a86017786 38-39,60,99,107-109,340,361-363,394-397,601,608-611,614-616,725,741-743
+internal/nodeagent/rewind_journal.go
+  s_a89da1666f69a0::t_2f3e6cb340f36a 98-104,139-141,148-150,182-184
+internal/nodeagent/rewind_wiring.go
+  s_a89da1666f69a0::t_5641427c6f2e6f 66-68,104,109,112,114-118,155,159,177-184,194-196,270,274,343-347,350-352,369-371
+internal/nodeagent/self_fence.go
+  s_a89da1666f69a0::t_3c1229a17f7276 49-50,52-65,72-73,79-81,87-171,219-220,225,231-312,314-324,326-330,332-333,335-346,349-355,357-434,437-439,441-447,449-451,453-454,456-471,473-474,476
+internal/nodeagent/self_fence_test.go
+  s_baad4dce4685b8::t_c8a1c8e1fd9efd 5,18,543-905
+internal/nodeagent/suspension.go
+  s_cc55a8363366d1::t_caa266282aaca0 50-53,56,129,188-201,209,224,324,368-370,402,405-407,468-470,478,499,522-524,539-542,607-609,656-666,749-750,820-822,900,914,922-924,926-928,940-942,1028,1030,1032,1078-1080,1086,1095,1125-1127,1161,1232,1247-1249
+internal/nodeagent/suspension_backing.go
+  s_a89da1666f69a0::t_9302aece305374 160,182-184,297,299-302,383,395,479,489,510-512,525,542,552-554
+internal/nodeagent/suspension_recovery.go
+  s_a89da1666f69a0::t_3fbda25f3926d7 115,117-120,128,178-185
+internal/nodeagent/update_network.go
+  s_a89da1666f69a0::t_b66c802ccce53b 9,44,48-53,105-109,129-130,147-148,151-152,155-157,159-169,196-197,199-200,204-205,221-223,235-237,256-284
+internal/nodeagent/update_network_fence_test.go
+  s_a89da1666f69a0::t_a5d691da0ec349 1-175
+internal/nodeagent/volumes_lifecycle.go
+  s_a89da1666f69a0::t_14d409650358de 934-937
+internal/nodeagent/volumes_lifecycle_test.go
+  s_a89da1666f69a0::t_0a80b771ad69c1 1164,1167
+internal/nodeagent/wire.go
+  s_2642dc7763829f::t_322224b594ac14 13,130-150
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1020b44f158fe5d9b53f29c6fb8c2defaa93fe1f",
+  "prompts": {},
+  "sessions": {
+    "s_2642dc7763829f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "5803a160-589f-45e8-baec-603849e621a3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_44eb63c1c79373": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "a961c20f-b401-4130-bb27-e3cb4f85b30d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_baad4dce4685b8": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2b387-2a30-70d0-a4d4-74c4b23b8b00",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_cc55a8363366d1": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "4ff9d365-3b47-432f-bbed-3889e0e09a65",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
