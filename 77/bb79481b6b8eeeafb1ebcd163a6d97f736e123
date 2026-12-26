@@ -1,0 +1,23 @@
+deploy/container/README.md
+  s_312d43f734ff42::t_703bb8a2c1ad3f 93-98
+internal/deploymentobserve/observe.go
+  s_312d43f734ff42::t_066f3c1a8a3630 130,145
+internal/deploymentobserve/types.go
+  s_312d43f734ff42::t_67449684843233 22-28
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "77bb79481b6b8eeeafb1ebcd163a6d97f736e123",
+  "prompts": {},
+  "sessions": {
+    "s_312d43f734ff42": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1980a-72c1-7188-b6ba-222e3effb27e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

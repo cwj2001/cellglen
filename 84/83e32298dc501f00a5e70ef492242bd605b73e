@@ -1,0 +1,80 @@
+internal/worker/suspension_test.go
+  s_1e1327e6e5fb99::t_a11d6ce1a98a88 1369-1414
+  s_1e1327e6e5fb99::t_1724ffdde5a528 1272-1275,1278
+  s_1e1327e6e5fb99::t_ad9cf90ffffde1 16,43,57,115,122,750,1182,1304,1310
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_d9ff5c99f52aa1 4529-4550
+validation/sdk/canonical-port-mappings.mjs
+  s_1e1327e6e5fb99::t_0ed5e99f7680c4 1-16
+validation/native/test_suspension_boundaries.py
+  s_1e1327e6e5fb99::t_befff9282d896e 126-150
+  s_1e1327e6e5fb99::t_1c8cf5c5cf8890 32,157,168
+internal/nodeagent/suspension_test.go
+  s_1e1327e6e5fb99::t_fc7209efb42a53 1133-1190
+  s_1e1327e6e5fb99::t_2fbce38746ab1c 1191-1199,1201-1236
+  s_1e1327e6e5fb99::t_1c348d457e6c12 1200
+  s_1e1327e6e5fb99::t_2f29d06b49e572 15,158,238,288,323,424,447,608
+validation/sdk/explicit-suspension-none.test.mjs
+  s_1e1327e6e5fb99::t_8f8bc08bb6fbaa 91,102,105-112
+  s_1e1327e6e5fb99::t_00abbfc1566d79 90
+  s_1e1327e6e5fb99::t_3ed34650dc0939 87
+internal/worker/suspension.go
+  s_1e1327e6e5fb99::t_e8536b416206a6 76-91,97,99-107,115,134,145-149,154,176-180
+  s_1e1327e6e5fb99::t_ffd8be390f3560 75,325
+validation/native/test_suspension_pressure.py
+  s_1e1327e6e5fb99::t_fe4ac197345656 1192-1193,1197-1198,1249,1251
+internal/nodeagent/suspension_native_test.go
+  s_ab4906b5726335::t_bfb5e15e99abbf 9,153,492,527
+internal/worker/resident_control_linux_test.go
+  s_1e1327e6e5fb99::t_408f272df53a0d 293,295
+validation/native/explicit-suspension.py
+  s_daa5349e14e18f::t_4881097d4b6dd6 267-284,523-524,672,674
+validation/native/suspension-boundaries.py
+  s_daa5349e14e18f::t_d20b161d686de7 75,134
+validation/sdk/explicit-suspension-none.mjs
+  s_daa5349e14e18f::t_b4dc3c631d529e 33,43
+internal/nodeagent/suspension.go
+  s_1e1327e6e5fb99::t_f1b94648dcabe8 139-140,142-143,147,205
+internal/nodeagent/suspension_recovery.go
+  s_1e1327e6e5fb99::t_e7632652ac4781 128,135,138,141
+internal/server/suspension_test.go
+  s_1e1327e6e5fb99::t_049c75bd647602 9,84,106,115,235
+validation/native/suspension-pressure.py
+  s_1e1327e6e5fb99::t_68c6f552328fb4 282,887,1504
+validation/native/test_explicit_suspension.py
+  s_1e1327e6e5fb99::t_43a517beb66842 222
+validation/sdk/explicit-suspension-pressure.mjs
+  s_1e1327e6e5fb99::t_a89f01f6fa9af2 37,228
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8483e32298dc501f00a5e70ef492242bd605b73e",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_ab4906b5726335": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17c00-f69b-72c8-b49d-e394e01b833e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_daa5349e14e18f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17c65-bf55-7367-a7eb-62b556f0fe55",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

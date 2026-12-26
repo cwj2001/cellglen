@@ -1,0 +1,31 @@
+internal/observability/event_sink.go
+  s_61cf02964dd59b::t_e3e4bcf2a4941c 110-113,133
+internal/observability/outbox.go
+  s_61cf02964dd59b::t_8206e1b85ebdd6 62,65-66,68-70,114-142,150-162,172-176,187,195,199-238,241-257,287-291,365
+internal/observability/outbox_test.go
+  s_a50aa8ebe7fbb7::t_5d056e3a8f21e0 158-315
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3fa3452cd56ddc729fb715ce21a0e7b7b95c834c",
+  "prompts": {},
+  "sessions": {
+    "s_61cf02964dd59b": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "8ee56ded-879f-4a6d-acf4-6bb0914f477d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a50aa8ebe7fbb7": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "eddcbdd2-7714-40a5-a2de-e08dc69bbe60",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

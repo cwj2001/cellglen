@@ -1,0 +1,38 @@
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_16bbb3433e2f2c 3656-3669
+  s_1e1327e6e5fb99::t_572161265d4fdd 3593-3655
+validation/native/suspension-pressure.py
+  s_1e1327e6e5fb99::t_a108a95dbc17d5 1809-1810
+  s_c972fdaa63c6a0::t_8ef6ac7d13ad0a 2040
+  s_c972fdaa63c6a0::t_67625f5e3b9059 2039
+  s_1e1327e6e5fb99::t_30ea9c15638b68 28-31,88,134,147-154,214-217,864-868,876-877,1078,1101-1102,1819,1904,1907,1912-1913,1934,2043-2045
+validation/native/test_suspension_pressure.py
+  s_c972fdaa63c6a0::t_f84764dd3154be 36-37,64,143-197,224-235,861-862,865-867,869,871-873,879-915,917-923,928-932,935,944-980
+  s_c972fdaa63c6a0::t_109e09857fce35 981
+validation/sdk/explicit-suspension-pressure.mjs
+  s_c972fdaa63c6a0::t_f016c188e50399 22-24,186,684,718,746,776-777,799
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1574d921a4190d67d3c97e8bc2a9ddd4ab3cd267",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_c972fdaa63c6a0": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15fb0-48e2-719d-95fd-78fe6ab0cae2",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

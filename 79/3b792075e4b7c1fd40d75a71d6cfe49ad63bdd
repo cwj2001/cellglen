@@ -1,0 +1,375 @@
+internal/worker/suspension_test.go
+  s_7203b3f2421333::t_e1ca0bbcc8df84 425,433-434,438,472,474,510-520
+  s_7203b3f2421333::t_7d4103a8b27ffa 5-6,8,10-11,15,17-18,23,341-424,426-432,435-437,439-471,473,475-509,521-527
+internal/nodeagent/suspension_test.go
+  s_7203b3f2421333::t_75c92d0e2f453d 653,655,678,692,740,743-746,748,750,752-755,762,909-956
+  s_7203b3f2421333::t_a92a60f39ce9a6 13,698,700-701,705,711,714-715,717-718,720,725,727-728,731,734-735,764-875,878-908
+  s_7203b3f2421333::t_4d30284848772b 659-677,876-877
+  s_7203b3f2421333::t_28a840a032a8a5 650-652
+  s_7203b3f2421333::t_1d41ed51591d11 654
+  s_7203b3f2421333::t_13b9ea2fdeb717 656-658
+  s_7203b3f2421333::t_1fef643351273a 679-681,689-691
+  s_7203b3f2421333::t_a8f0dd692ea0e0 693-697
+  s_7203b3f2421333::t_01b875d671e62c 699
+  s_7203b3f2421333::t_5831a144677784 702-704
+  s_7203b3f2421333::t_3f0a598bc75e99 706-710
+  s_7203b3f2421333::t_f5ddf1c74ff7cf 712-713
+  s_7203b3f2421333::t_8e68d34516ce02 716
+  s_7203b3f2421333::t_f17311fd8daca4 719
+  s_7203b3f2421333::t_a0cec8c1f0f89c 721-724
+  s_7203b3f2421333::t_00a4e2c5a43eb2 726
+  s_7203b3f2421333::t_eb257bb5abbb9b 729-730
+  s_7203b3f2421333::t_5b8b076cc4d4bb 732-733
+  s_7203b3f2421333::t_66150a5e39e533 736-739
+  s_7203b3f2421333::t_c54720af9b83f9 741-742
+  s_7203b3f2421333::t_39eabe77390709 747
+  s_7203b3f2421333::t_4facdf05b884a0 749
+  s_7203b3f2421333::t_f4c7a6ecefa554 751
+  s_7203b3f2421333::t_9c445351095f19 756-761
+  s_7203b3f2421333::t_40f62f1d130276 763
+  s_1e1327e6e5fb99::t_777b61a33f7e64 10,15-16,210,639-649,682-688
+validation/sdk/explicit-suspension.mjs
+  s_1e1327e6e5fb99::t_fa2db6a3d35f84 16,26-37,263-264,266-267,270,302,314
+  s_1e1327e6e5fb99::t_f85d9e8436b572 179-193,206,221,254-255
+internal/nodeagent/diagnostics_test.go
+  s_035c4754592cb1::t_c69f7ba084034f 30,33,35,37,39,41,43,45-47,49-51,53-55,57-59,61-63,65-67,69-676
+  s_035c4754592cb1::t_bcba965446ba94 27-29
+  s_035c4754592cb1::t_c40a8858299554 31-32
+  s_035c4754592cb1::t_177ea2434ddd9f 34
+  s_035c4754592cb1::t_7adbcdeb273a59 36
+  s_035c4754592cb1::t_e67b2118d294db 38
+  s_035c4754592cb1::t_3e1b9272515724 40
+  s_035c4754592cb1::t_48b1e981f7de36 42
+  s_035c4754592cb1::t_af58755ea846ff 44
+  s_035c4754592cb1::t_0bd256895c6494 48
+  s_035c4754592cb1::t_34e4457e49d0a9 52
+  s_035c4754592cb1::t_2499a7657c9390 56
+  s_035c4754592cb1::t_0559f619483feb 60
+  s_035c4754592cb1::t_3ba8b3a383cb41 64
+  s_035c4754592cb1::t_98768045f524c7 68
+  s_035c4754592cb1::t_9bdb869f2e4bca 677
+  s_1e1327e6e5fb99::t_dba5cf8ea050e0 1-26
+internal/nodeagent/diagnostics_backlog_test.go
+  s_035c4754592cb1::t_63f9862db22ee9 261-264
+  s_035c4754592cb1::t_305f800ba63e01 24,29,34,42,46,51,53,65,71,88,91,96,98-100,102,111,129,133,136,139,151,154,166-167,169-171,175,177,180,183,188,190-191,194,197,210,220,223-260,265-272,276-282,291,304,316,321-338,340-370
+  s_035c4754592cb1::t_05cd8c3b9944b1 273-275,283-290,292-303,305-315,317-320
+  s_035c4754592cb1::t_db42c2ebfad76f 21-23
+  s_035c4754592cb1::t_4da24413a5096e 25-28
+  s_035c4754592cb1::t_49678209c9f120 30-33
+  s_035c4754592cb1::t_a4f1e3aa579fcc 35-37,39-41
+  s_035c4754592cb1::t_3aec1b6d471bdc 43-45
+  s_035c4754592cb1::t_6d2e459a515e54 47-50
+  s_035c4754592cb1::t_3d05a31e374022 52
+  s_035c4754592cb1::t_ae2ed42fd32bc3 54-56,62-64
+  s_035c4754592cb1::t_329813ed49a71a 66-70
+  s_035c4754592cb1::t_e493249a8f2a01 72-74,85-87
+  s_035c4754592cb1::t_b2f3947b65397b 89-90
+  s_035c4754592cb1::t_95458af91d9b46 92-95
+  s_035c4754592cb1::t_e7d9dccc9fb123 97
+  s_035c4754592cb1::t_122d204970f762 101
+  s_035c4754592cb1::t_bd647e25a06938 103-105,108-110
+  s_035c4754592cb1::t_48b2906231d962 112-114,126-128
+  s_035c4754592cb1::t_1ec9e018a5ff3d 130-132
+  s_035c4754592cb1::t_3b312e138df0fa 134-135
+  s_035c4754592cb1::t_5bf4e4c9f740cc 137-138
+  s_035c4754592cb1::t_e8871143c27c27 140-142,148-150
+  s_035c4754592cb1::t_b27f769d5921df 152-153
+  s_035c4754592cb1::t_a75d83228797b6 155-157,163-165
+  s_035c4754592cb1::t_ed349498580049 168
+  s_035c4754592cb1::t_6013699eafc594 172-174
+  s_035c4754592cb1::t_59e9071afe4442 176
+  s_035c4754592cb1::t_2a8db1b287dfa1 178-179
+  s_035c4754592cb1::t_fabf84d9892728 181-182
+  s_035c4754592cb1::t_e538df35801917 184-187
+  s_035c4754592cb1::t_609697d9eb8735 189
+  s_035c4754592cb1::t_61562fd1a1ae8b 192-193
+  s_035c4754592cb1::t_4b233dd8148f15 195-196
+  s_035c4754592cb1::t_9dd9f43aa28f26 198-200,207-209
+  s_035c4754592cb1::t_d57c1069acc2f0 211-213,217-219
+  s_035c4754592cb1::t_06c51db871af6f 221-222
+  s_035c4754592cb1::t_652d9fd60b7365 339
+  s_035c4754592cb1::t_3480a01bf986c0 1-20,38,57-61,75-84,106-107,115-125,143-147,158-162,201-206,214-216
+internal/worker/suspension.go
+  s_7203b3f2421333::t_53f2b210720946 367-376
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_48b12e3fa10799 4128-4161
+  s_732e17047ccc19::t_6fc3ffe63b2059 3016-3043,3136-3221,3246-3247,3308-3581,4079-4127
+.github/pull_request_template.md
+  s_1e1327e6e5fb99::t_678e3498ed7619 1-43
+.github/workflows/regression.yml
+  s_1e1327e6e5fb99::t_cb7de5ecb417a6 1-86
+AGENTS.md
+  s_1e1327e6e5fb99::t_0df2ca296d724d 43,73
+MERGE_POLICY.md
+  s_1e1327e6e5fb99::t_c59bd6df8498ac 1-252
+cmd/node-agent/main.go
+  s_1e1327e6e5fb99::t_586bd80220a104 41
+cmd/node-agent/recovery.go
+  s_1e1327e6e5fb99::t_795cc1f1a35ff3 134
+cmd/qualification-fixture/main.go
+  s_1e1327e6e5fb99::t_2e235a7df87a89 12,15,27-28,38,76-116,137-140,163-166,185,227-228,353,364,380
+cmd/qualification-fixture/postgres_test.go
+  s_1e1327e6e5fb99::t_1ac5eff657e986 41-45,58-77
+cmd/qualification-fixture/process.go
+  s_1e1327e6e5fb99::t_ede9b25eaae64f 78,115
+cmd/qualification-fixture/readiness.go
+  s_1e1327e6e5fb99::t_f6a873238556f5 31-32
+cmd/qualification-fixture/storage.go
+  s_1e1327e6e5fb99::t_9834e2ef76c103 23-26,31,34-37,42,168,186
+cmd/qualification-fixture/storage_port_test.go
+  s_1e1327e6e5fb99::t_503c5dff7afda1 1-88
+internal/checkpointstore/store.go
+  s_1e1327e6e5fb99::t_f7de39826c7440 213-214,224
+internal/checkpointstore/store_test.go
+  s_1e1327e6e5fb99::t_e5eacd85d9c06e 19,269,273-277,282,310-337,344-365,367-372
+internal/checkpointstore/types.go
+  s_1e1327e6e5fb99::t_08329a38c282fd 65-67
+internal/core/model.go
+  s_1e1327e6e5fb99::t_5f4df61b7e87cc 77-79,90-99
+internal/diagnostics/model.go
+  s_1e1327e6e5fb99::t_601e92f99ff5da 1-120
+internal/imagedeploy/builder.go
+  s_1e1327e6e5fb99::t_26010411e2f05f 1-372
+internal/imagedeploy/builder_test.go
+  s_1e1327e6e5fb99::t_47ae8c4381fdf4 1-575
+internal/imagedeploy/custody.go
+  s_1e1327e6e5fb99::t_0c576eaad654dd 1-67
+internal/imagedeploy/diagnostics.go
+  s_1e1327e6e5fb99::t_3a97e75a38cc55 1-80
+internal/imagedeploy/diagnostics_test.go
+  s_1e1327e6e5fb99::t_f9ecd72b901aa4 1-213
+internal/imagedeploy/manager.go
+  s_1e1327e6e5fb99::t_201241fff534d1 1-662
+internal/imagedeploy/manager_test.go
+  s_1e1327e6e5fb99::t_7ec0fa0798f265 1-604
+internal/imagedeploy/model.go
+  s_1e1327e6e5fb99::t_465db2861b6d57 1-155
+internal/imagedeploy/process.go
+  s_1e1327e6e5fb99::t_45283f50625a2f 1-110
+internal/imagedeploy/reference.go
+  s_1e1327e6e5fb99::t_5489f4d3317176 1-59
+internal/imagespec/spec.go
+  s_1e1327e6e5fb99::t_f8be6fabb8ca23 1-108
+internal/nodeagent/agent.go
+  s_1e1327e6e5fb99::t_335e2e9d00e982 27-28,55-56,81,84-86,109,159-168,170-171,173,184-192,269-277,295-317,324-326
+internal/nodeagent/application_proof.go
+  s_1e1327e6e5fb99::t_fc50a324e0fcaa 1-25
+internal/nodeagent/catalog.go
+  s_1e1327e6e5fb99::t_f6564e5c3eb177 24-34,54-64,338
+internal/nodeagent/checkpoint_cleanup.go
+  s_1e1327e6e5fb99::t_964273123b0858 104,107,251
+internal/nodeagent/checkpoint_cleanup_test.go
+  s_1e1327e6e5fb99::t_0582a27bb2c631 130
+internal/nodeagent/checkpoint_import.go
+  s_1e1327e6e5fb99::t_37f4bc27da61c6 45,149-156,163
+internal/nodeagent/checkpoint_manifest.go
+  s_1e1327e6e5fb99::t_2c1c5fabc82ace 15,29-34
+internal/nodeagent/checkpoint_schema.go
+  s_1e1327e6e5fb99::t_60263a504c1b35 22-39,87-91
+internal/nodeagent/checkpoint_schema_test.go
+  s_1e1327e6e5fb99::t_d8ecfe08541aea 125-185
+internal/nodeagent/client.go
+  s_1e1327e6e5fb99::t_ecebb2ca58eebc 12,64-69,95,99-104,108-111,114,117,120-138
+internal/nodeagent/completion_lifetime.go
+  s_1e1327e6e5fb99::t_2bc3e1cd4ea988 17
+internal/nodeagent/completion_witness.go
+  s_1e1327e6e5fb99::t_cf96b0abaaa7a9 89,139
+internal/nodeagent/config.go
+  s_1e1327e6e5fb99::t_6d290597ec95f6 37
+internal/nodeagent/data.go
+  s_1e1327e6e5fb99::t_42ad9237d65823 24-31
+internal/nodeagent/diagnostic_validation.go
+  s_360fbcc44c21a6::t_54829da6fbbaaa 1-263
+internal/nodeagent/diagnostics.go
+  s_360fbcc44c21a6::t_13ccf86509395b 1-367
+internal/nodeagent/diagnostics_backlog.go
+  s_360fbcc44c21a6::t_f8dbed58006ec1 1-158
+internal/nodeagent/executor.go
+  s_1e1327e6e5fb99::t_f9113b5de93647 110-112,197,202-204,268-272,307,598-601
+internal/nodeagent/fencing_test.go
+  s_1e1327e6e5fb99::t_00bc4669b4e5a8 4,6,8,12,17-20,25,41,49-51,152-194
+internal/nodeagent/import_proof.go
+  s_1e1327e6e5fb99::t_cf1f3bf49e6db3 6,39-41,58-66
+internal/nodeagent/journal.go
+  s_1e1327e6e5fb99::t_7fde333fa2cbc4 12,18,30-37,135-143,151,154-178,183-188,190
+internal/nodeagent/paired_checkpoint.go
+  s_1e1327e6e5fb99::t_31627a1ae4e193 31-35,205-210,280,287-289,301,305-307
+internal/nodeagent/paired_restore.go
+  s_1e1327e6e5fb99::t_c370700564915b 87
+internal/nodeagent/paired_scope.go
+  s_1e1327e6e5fb99::t_cf57394ca37a67 26-32,37-39
+internal/nodeagent/quiescence.go
+  s_1e1327e6e5fb99::t_a0f989b8c30a91 7-19
+internal/nodeagent/reconcile.go
+  s_1e1327e6e5fb99::t_1e517521a19577 45,372
+internal/nodeagent/recovery.go
+  s_1e1327e6e5fb99::t_ad0bdfe2c05e05 122
+internal/nodeagent/template_checkpoint.go
+  s_1e1327e6e5fb99::t_ee09938e05687b 1-97
+internal/nodeagent/template_delivery_native_test.go
+  s_1e1327e6e5fb99::t_44afa464ecf484 1-327
+internal/nodeagent/template_routing.go
+  s_1e1327e6e5fb99::t_298f7c2020b5ee 1-335
+internal/nodeagent/templates.go
+  s_1e1327e6e5fb99::t_b84fa65cb11089 1-480
+internal/nodeagent/templates_test.go
+  s_1e1327e6e5fb99::t_85539bc92949a8 1-464
+internal/nodeagent/wire.go
+  s_1e1327e6e5fb99::t_f9d8b54b7789d7 8,66-75,79-84,89-96,147-150,153-157,160-166,182,188-210
+internal/server/checkpoints.go
+  s_1e1327e6e5fb99::t_61123d617031ad 130,155-159,162-175,183-186
+internal/server/config.go
+  s_1e1327e6e5fb99::t_c17665e346f5e9 36
+internal/server/controller_http_test.go
+  s_1e1327e6e5fb99::t_083d6a56dd35d1 228,243-266,285,327-331,352,395,580
+internal/server/diagnostics.go
+  s_1e1327e6e5fb99::t_6a2c87528748f7 1-208
+internal/server/diagnostics_test.go
+  s_1e1327e6e5fb99::t_9eb455f57d97b0 1-1000
+internal/server/execution.go
+  s_1e1327e6e5fb99::t_9cce2c7b411054 33-44,64-80,84,122-167,169,171-172,174-177,188-189,195,198,220-222,231-233
+internal/server/image_deployments.go
+  s_1e1327e6e5fb99::t_60af7c6a9de6c1 1-350
+internal/server/image_deployments_test.go
+  s_1e1327e6e5fb99::t_91b5fa9afc21ec 1-565
+internal/server/nodes.go
+  s_1e1327e6e5fb99::t_45e41b8cf7699f 126-131,136,211,233-235,312-337
+internal/server/routing_hardening_test.go
+  s_1e1327e6e5fb99::t_5032cd974a014c 214,220,356
+internal/server/server.go
+  s_1e1327e6e5fb99::t_241ed2f5758dd8 19,27,36,41-47,65,68-70,142-147,161-162,180-182,319-327,351-354,524-526
+internal/store/nodes.go
+  s_1e1327e6e5fb99::t_004851f98a8fc0 66
+internal/store/store_test.go
+  s_1e1327e6e5fb99::t_e9e88f301e1af8 131-164
+internal/testpg/testpg.go
+  s_1e1327e6e5fb99::t_b319d58b7a0f85 5-6,13-14,72-76,83-86,91-146
+internal/testpg/testpg_test.go
+  s_1e1327e6e5fb99::t_7d41eb95905785 1-252
+internal/worker/admission_test.go
+  s_1e1327e6e5fb99::t_42c271dc99c096 407
+internal/worker/application.go
+  s_1e1327e6e5fb99::t_f7d95e3f2ef1e4 1-243
+internal/worker/application_test.go
+  s_1e1327e6e5fb99::t_cc29cd19d9b62b 1-303
+internal/worker/config.go
+  s_1e1327e6e5fb99::t_6e7bf10d4dee6a 6-37
+internal/worker/native.go
+  s_1e1327e6e5fb99::t_af51cf647055ff 23,29-34,49-59,71,81-82,111-114,116-138,141-146,149,152
+internal/worker/native_socket_linux.go
+  s_1e1327e6e5fb99::t_cc290bee38e68f 15-16
+internal/worker/native_socket_linux_test.go
+  s_1e1327e6e5fb99::t_0644e9fad5f1cb 44,50-92
+internal/worker/proof_worker.go
+  s_1e1327e6e5fb99::t_7cc294e000cd7d 8-11,18
+internal/worker/resource_diagnostics.go
+  s_1e1327e6e5fb99::t_4a80136b99f282 1-72
+internal/worker/resource_diagnostics_test.go
+  s_1e1327e6e5fb99::t_086a1cf286bb6c 1-188
+internal/worker/resources_empty_test.go
+  s_1e1327e6e5fb99::t_d18fd3f628aa4b 1-55
+internal/worker/storage_test.go
+  s_1e1327e6e5fb99::t_5c2a40861437d4 27
+internal/worker/template_install.go
+  s_1e1327e6e5fb99::t_828e15b583ec92 1-295
+internal/worker/template_install_test.go
+  s_1e1327e6e5fb99::t_d7c0788f4b80a6 1-629
+internal/worker/template_runtime_test.go
+  s_1e1327e6e5fb99::t_b4f40e073fb619 1-178
+internal/worker/template_source.go
+  s_1e1327e6e5fb99::t_5aa79be5a744d0 1-363
+internal/worker/template_source_test.go
+  s_1e1327e6e5fb99::t_1740a946730d1a 1-294
+operations/cache-budget-contract.md
+  s_1e1327e6e5fb99::t_528e26fb6c0d14 1-215
+operations/diagnostics.md
+  s_1e1327e6e5fb99::t_6d27fded733831 1-113
+scripts/merge-gate.sh
+  s_1e1327e6e5fb99::t_545c51d07933ec 1-50
+scripts/prepare-sdk-s3-template.py
+  s_1e1327e6e5fb99::t_4c7470b676ba39 2,7-33,44-47,58-59,68-92,251-254,258,260,338-827,840,842-857,859-879,881-896,898-911,913-932,934-1041,1043-1051,1053-1059,1066-1072,1078-1087,1089-1092,1097-1111,1114-1115,1118,1120,1126
+scripts/test_prepare_sdk_s3_template.py
+  s_1e1327e6e5fb99::t_baa508f1f31939 1-906
+validation/image-deployments/acceptance.py
+  s_1e1327e6e5fb99::t_7559ab4467316f 1-912
+validation/image-deployments/application.py
+  s_1e1327e6e5fb99::t_c8cb4502b62faf 1-48
+validation/image-deployments/registry.py
+  s_1e1327e6e5fb99::t_460c71f2309753 1-131
+validation/image-deployments/test_acceptance.py
+  s_1e1327e6e5fb99::t_018fdf7bec627e 1-110
+validation/merge_gate.py
+  s_1e1327e6e5fb99::t_0937ffe2242e9b 1-89
+validation/release-compatibility.py
+  s_1e1327e6e5fb99::t_eb50be1a570814 1-320
+validation/release_compatibility_test.py
+  s_1e1327e6e5fb99::t_7be8e89c3b097d 1-189
+validation/sdk/image-deployments.mjs
+  s_1e1327e6e5fb99::t_727f1dfe6b4ba9 1-103
+validation/templates/acceptance.py
+  s_1e1327e6e5fb99::t_72efc6fdbab116 1-151
+validation/test_merge_gate.py
+  s_1e1327e6e5fb99::t_0af29cb714538a 1-100
+PROJECT_POSITIONING.md
+  s_7203b3f2421333::t_a2aebce8714d3f 207,214,217
+internal/nodeagent/diagnostic_validation_test.go
+  s_1e1327e6e5fb99::t_f71df3938edb16 1-205
+internal/nodeagent/service.go
+  s_7203b3f2421333::t_035245e34a362a 9-11,23-33,44-45,74-79,82-84
+internal/nodeagent/suspension.go
+  s_7203b3f2421333::t_82a8606c2a3b69 75-84,86-90,105-109,350
+internal/nodeagent/suspension_recovery.go
+  s_7203b3f2421333::t_30855034bfa74e 61-65,107-109,179
+internal/worker/lifecycle.go
+  s_7203b3f2421333::t_172f8f845d1490 220,233-236,247,263-265,307-315,441-444
+operations/README.md
+  s_7203b3f2421333::t_3804d8c454e96c 5-6,49,252
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "793b792075e4b7c1fd40d75a71d6cfe49ad63bdd",
+  "prompts": {},
+  "sessions": {
+    "s_035c4754592cb1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a161f2-b3bd-70f9-ad46-48600cbd68ca",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_360fbcc44c21a6": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e25-5dee-75cd-9cef-a31a822e039f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_7203b3f2421333": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a161f2-b3a1-776b-a9f1-e5a13d3cae9f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,24 @@
+validation/native/test_suspension_boundaries.py
+  s_cac23895a187fd::t_7bfbf2bde8a64f 1,4-5,10-11,13-15,18-19,21,45-118
+  s_cac23895a187fd::t_ce715e0f246435 119-120
+validation/native/suspension-boundaries.py
+  s_cac23895a187fd::t_8f3fb57699fca8 376-378,383
+operations/README.md
+  s_cac23895a187fd::t_f3eb580a0e9f29 690-693
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e28c5a1768a431f21256ad5f41dc51819c2e5b8c",
+  "prompts": {},
+  "sessions": {
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

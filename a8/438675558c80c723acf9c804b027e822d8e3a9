@@ -1,0 +1,22 @@
+operations/envd-version-contract.md
+  s_82b21f6cc9ed00::t_333864a8701c73 1-150
+operations/release-chain-trust.md
+  s_82b21f6cc9ed00::t_a6b236f0de89d3 11
+  s_82b21f6cc9ed00::t_d9cdce2827128d 1-10,12-158
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a8438675558c80c723acf9c804b027e822d8e3a9",
+  "prompts": {},
+  "sessions": {
+    "s_82b21f6cc9ed00": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f94-ee2f-765e-8e7f-e6ea9eac4b02",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

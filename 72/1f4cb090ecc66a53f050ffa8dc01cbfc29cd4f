@@ -1,0 +1,73 @@
+validation/sdk-python/test_watch_async.py
+  s_5ddb77c2236090::t_e3526e4e1a3913 99-106,134,201-208
+validation/sdk-python/case-plan.json
+  s_52f217c9b03f86::t_3cb26fbb49266b 15
+validation/sdk-python/watch.mjs
+  s_5ddb77c2236090::t_d653826c2ede41 208,213,218,221,247,264,284,287,289,291-293
+  s_5ddb77c2236090::t_5fa5f5f399182b 11-19,72,149,160-171,176-207,210-212
+  s_5ddb77c2236090::t_22f87f7923acb4 253,255-256,290,301-302
+  s_5ddb77c2236090::t_16928a1a16a2c0 172-175
+  s_5ddb77c2236090::t_f9c8a9d0673892 294
+  s_5ddb77c2236090::t_be85326413d4ca 303
+validation/sdk-python/README.md
+  s_52f217c9b03f86::t_43dbf64efe5879 238-247
+validation/sdk-python/watch_resources.py
+  s_5ddb77c2236090::t_b0c147d4693895 328-333
+  s_5ddb77c2236090::t_49bbb4944dec49 58,68-73,82,92-97
+  s_5ddb77c2236090::t_3ba20572dc1bb0 340-341
+  s_5ddb77c2236090::t_50f5af3e6db1d1 278-279,303-305,314-316,334-335,377-378,380-381
+  s_5ddb77c2236090::t_05e72ae793572d 14-15,19-57,59-67,74-81,83-91,127-128,130-138,327,336-339,342-351,355,362,366-369,379,441-442
+validation/sdk-python/test_watch_resources.py
+  s_5ddb77c2236090::t_b2a5b6efd67a1b 498-547
+  s_5ddb77c2236090::t_f2befb61c1468c 462-481,486-496
+  s_5ddb77c2236090::t_20e38a2ab536ed 24-25,44-45
+  s_5ddb77c2236090::t_7537040fbd20bb 482-485
+  s_5ddb77c2236090::t_e84901c3f15866 73-85,90-91,98-100
+  s_5ddb77c2236090::t_b65c17b69395f8 12-13,309-379
+  s_5ddb77c2236090::t_5a5c7d95ad7e73 11,423-461
+  s_5ddb77c2236090::t_34851b6bceafe9 380
+  s_5ddb77c2236090::t_f87b31d7ca0c7a 497
+validation/sdk-python/source-evidence.json
+  s_52f217c9b03f86::t_1130a754e61c3a 157
+validation/sdk-python/test_observer.py
+  s_5ddb77c2236090::t_80fa55cdfefb32 846-935
+  s_5ddb77c2236090::t_65a3cc350f9c31 965-972
+  s_5ddb77c2236090::t_cb67ddf4c7bfef 677-679
+  s_5ddb77c2236090::t_957d2ef503330b 984-1036
+validation/sdk-python/watch.py
+  s_5ddb77c2236090::t_24d104986dc750 84,89-90,94,98-99,103,106,120,123,147,158,179,183,187-188,207,232,251,257,259,265
+  s_5ddb77c2236090::t_f4950de2cd02ec 153,220,222-223,260,268-269,271-272
+  s_5ddb77c2236090::t_023264af933d53 11-13,72,87-88,91,96-97,100
+  s_5ddb77c2236090::t_c75e80c8843fbb 270
+  s_5ddb77c2236090::t_c5c0602685e72c 261-263,401-406,408-411,415-417,440,451-452,472,477,481,485,488,493
+  s_5ddb77c2236090::t_04935ce2210131 78-83,381,494
+  s_5ddb77c2236090::t_dafda8467971b0 502-507,509-537
+  s_5ddb77c2236090::t_cf597be61adc14 189
+  s_5ddb77c2236090::t_60d5fa2d6b0cdc 264
+  s_5ddb77c2236090::t_12197b0510384e 273
+  s_5ddb77c2236090::t_726db2f98e76fd 407
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "721f4cb090ecc66a53f050ffa8dc01cbfc29cd4f",
+  "prompts": {},
+  "sessions": {
+    "s_52f217c9b03f86": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17294-7ef3-75c2-bde2-3d24b44401cf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_5ddb77c2236090": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19beb-66e3-73ef-9e2e-99423bd2ae91",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

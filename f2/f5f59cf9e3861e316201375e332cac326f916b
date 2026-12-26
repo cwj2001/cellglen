@@ -1,0 +1,70 @@
+validation/test_sdk_python.py
+  s_52f217c9b03f86::t_05a5d6c5193554 1-8
+validation/sdk-python/test_observer.py
+  s_b95ff73709dedc::t_09fba0ff8dca52 25-32,121-125,242-263
+  s_b95ff73709dedc::t_d417146eaf2284 9-10,265,268-283,286-289,291-292,297-305
+  s_b95ff73709dedc::t_582245f75c711f 1-8,11-24,33-120,126-241,264,266-267,284-285,290,293-296,306-315
+validation/sdk-python/README.md
+  s_52f217c9b03f86::t_086dead9d96250 18-19,24-30
+  s_b95ff73709dedc::t_a4010bd8fe830b 79-83,120
+  s_b95ff73709dedc::t_f40235097118d3 40-41,85-93,131-134,137-140,180-197
+  s_b95ff73709dedc::t_48d13befa72f3f 1-17,20-23,31-39,42-78,84,94-119,121-130,135-136,141-179,198-202
+validation/sdk-python/requirements.txt
+  s_b95ff73709dedc::t_e3ce5bfe80b8a1 1-2
+validation/sdk-python/source-evidence.json
+  s_b95ff73709dedc::t_a6179dd689e124 68,70-80
+  s_b95ff73709dedc::t_8bd5017de4da49 69
+  s_b95ff73709dedc::t_13ea29cf7572e0 1-67,81-83
+  s_b95ff73709dedc::t_fdcaf67837e105 84-86
+  s_52f217c9b03f86::t_9e3691e25bb95f 87-89
+validation/sdk-python/case-plan.json
+  s_b95ff73709dedc::t_ca49a35dba840e 29
+  s_b95ff73709dedc::t_a994b3a6be89be 1-20,22-25,27-28,30-31
+  s_b95ff73709dedc::t_c883f626d02eca 21,26
+validation/sdk-python/bridge.mjs
+  s_b95ff73709dedc::t_dcdb24b489aa4f 34,37,57,60-82,109-114,136,138-139
+  s_b95ff73709dedc::t_cc2bc0f21f4378 1-33,35-36,38-56,58-59,83-108,115-135,137,140-146
+validation/sdk-python/official.py
+  s_b95ff73709dedc::t_d9bb4616ef4d40 29,52-53,120-139,164,170-171,188-193,201-202,212
+  s_b95ff73709dedc::t_ec521167df35de 112-113,220-221
+  s_b95ff73709dedc::t_e1604999d07b94 151-153,209-210,246-247
+  s_b95ff73709dedc::t_edb6275b4d9636 1-13,15-28,30-51,54-81,83-88,90-94,96-99,101-111,114-119,140-150,154-163,165-169,172-187,194-200,203-208,211,213-219,222-225,232-238,241-245,248-261,265-279,283-285,292-295,298-301,303-306,309-315,319-323,331,343-354,356-358
+  s_b95ff73709dedc::t_70124bc685389c 82,89,95,100
+  s_b95ff73709dedc::t_a0da83f905bfae 14,226-231,239-240,262-264,280-282,286-291,296-297,302,307-308,316-318,324-330,332-342,355
+validation/sdk-python/run.py
+  s_b95ff73709dedc::t_d59334dfdf774b 1-4,6-83,85-86,88-96,98-100,105-112,133-145,149,151-208,224-229,231,233-235,248-250,258-259,273-278,281-289,291-374,382-387,389
+  s_b95ff73709dedc::t_dd983d81d753c5 279-280,290
+  s_b95ff73709dedc::t_4b4940342717c6 128-129,388
+  s_b95ff73709dedc::t_1275f5ce097548 97,146-148,150
+  s_b95ff73709dedc::t_690dc84c930d75 239-240
+  s_b95ff73709dedc::t_359a54e57f335a 84,87,101-104
+  s_b95ff73709dedc::t_475a4a61cdf7e1 5,113-127,130-132,375-381
+  s_b95ff73709dedc::t_57859695a965ec 209-223
+  s_b95ff73709dedc::t_eb73bfef1b5815 230,232,236-238,241-247,251-257,260-272
+validation/sdk-python/requirements-linux-py314.lock
+  s_52f217c9b03f86::t_526d031cd88807 1-153
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f2f5f59cf9e3861e316201375e332cac326f916b",
+  "prompts": {},
+  "sessions": {
+    "s_52f217c9b03f86": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17294-7ef3-75c2-bde2-3d24b44401cf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_b95ff73709dedc": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a172c9-5d2b-747c-8a92-039876251b51",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

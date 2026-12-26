@@ -1,0 +1,14 @@
+internal/cli/init_test.go
+  h_ccf8ab871ccace 359-366
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f32b8812501f072b1b701203b0c2bba87cb83fef",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

@@ -1,0 +1,33 @@
+internal/worker/resources_admission_test.go
+  s_776967299817c9::t_be608a98516cc2 13-110
+docs/reference/configuration.md
+  s_fdb61a8c3594c9::t_0b75d40234576b 264
+internal/worker/resource_capacity_test.go
+  s_fdb61a8c3594c9::t_e14e4d03472dc3 5,12-33
+internal/worker/resources.go
+  s_fdb61a8c3594c9::t_c4c7361c323936 258,267-270,277-279
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e86f3ad40e1e49cb9d6966ce96bb79bd02f850a1",
+  "prompts": {},
+  "sessions": {
+    "s_776967299817c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bec1-cc79-72c9-a8bb-45694e777540",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,65 @@
+internal/deploymenthost/startup_readiness_test.go
+  s_a2c0d66d5d68b7::t_256ef1f08e156c 107,121,165-167
+  s_a2c0d66d5d68b7::t_eb5bb8d689a8aa 195-207,211,217-219
+  s_a2c0d66d5d68b7::t_031a0af1e932c4 208,223,235-240
+  s_a2c0d66d5d68b7::t_440e58205c9120 245-246
+  s_a2c0d66d5d68b7::t_5c664d39ba75d1 1-65,69,72-106,108-113,116-120,122-138,140,143-145,147-149,152-164,169-194,241-244,249-260
+  s_a2c0d66d5d68b7::t_fa4216dbaeb2bd 66-68
+  s_a2c0d66d5d68b7::t_4362f4a649c65f 70-71
+  s_a2c0d66d5d68b7::t_f712b57af88cab 114-115
+  s_a2c0d66d5d68b7::t_5013b43678d5e3 139
+  s_a2c0d66d5d68b7::t_7d36dcd87483b6 141-142
+  s_a2c0d66d5d68b7::t_4b06875a87ae93 146
+  s_a2c0d66d5d68b7::t_8fa8834b75c986 150-151
+  s_a2c0d66d5d68b7::t_1414e59aa47e10 168
+  s_a2c0d66d5d68b7::t_60606b0009b03f 209-210
+  s_a2c0d66d5d68b7::t_2156f56917cf32 212-216
+  s_a2c0d66d5d68b7::t_0ab7040cf7b5e9 220-222
+  s_a2c0d66d5d68b7::t_10389954a36d77 224-226,232-234
+  s_a2c0d66d5d68b7::t_641054b3c0f335 247-248
+  s_a2c0d66d5d68b7::t_dc089a8679a3c5 261-263
+  s_a2c0d66d5d68b7::t_86a0e0eee33f1b 227-231,264-294
+internal/deploymenthost/service_linux.go
+  s_a2c0d66d5d68b7::t_749ca02bc184f0 8,85-99,109-112,116,124,126
+  s_a2c0d66d5d68b7::t_3a37157721322e 119-123,125,127-151
+internal/deploymenthost/startup_readiness_linux.go
+  s_a2c0d66d5d68b7::t_12dd55e43e20f8 1-71,76-90,96-108
+  s_a2c0d66d5d68b7::t_ad70f742993be1 72-75,91-95
+  s_de0d02a53d7492::t_0a65b6a948912d 109-110
+internal/deploymenthost/host_test.go
+  s_a2c0d66d5d68b7::t_373af4477e8b23 23,29-30,92,96-105,112-113,127,188,192-193
+  s_a2c0d66d5d68b7::t_a0ab5b084ef0d8 20-22
+  s_a2c0d66d5d68b7::t_cd042ff4f0d374 189-191
+  s_a2c0d66d5d68b7::t_8f0bf538881d49 194-196
+  s_a2c0d66d5d68b7::t_8f93e34bf55672 197
+deploy/README.md
+  s_a2c0d66d5d68b7::t_5878060a0026c4 92-106
+internal/deploymenthost/gateway_linux.go
+  s_a2c0d66d5d68b7::t_64dc402a2a81ed 114
+internal/deploymenthost/host_linux.go
+  s_a2c0d66d5d68b7::t_52f46d431d191b 310
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c9c005d4f98045d1a2959397b313171bf2a80e2c",
+  "prompts": {},
+  "sessions": {
+    "s_a2c0d66d5d68b7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1aaa2-4754-7331-a71b-ed4cdeb906f9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_de0d02a53d7492": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18f96-8f85-7086-a7ff-af9b6a6f75e4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

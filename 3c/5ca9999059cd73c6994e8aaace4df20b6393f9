@@ -1,0 +1,21 @@
+validation/qualification/README.md
+  s_0a9554fa6c93f7::t_c3de7fdecd21ca 70-77
+validation/qualification/run.py
+  s_0a9554fa6c93f7::t_a39a8ba4b74d28 25-30
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3c5ca9999059cd73c6994e8aaace4df20b6393f9",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

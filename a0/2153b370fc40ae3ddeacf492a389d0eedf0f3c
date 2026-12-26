@@ -1,0 +1,19 @@
+operations/README.md
+  s_08e64f74a8288f::t_9a125a693ea963 220-223,260,335-350
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a02153b370fc40ae3ddeacf492a389d0eedf0f3c",
+  "prompts": {},
+  "sessions": {
+    "s_08e64f74a8288f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1785e-8c62-778d-a2dc-ae9bef93925d",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

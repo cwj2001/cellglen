@@ -1,0 +1,36 @@
+scripts/build-envd-rotation.sh
+  s_52f217c9b03f86::t_2172f03d2ba83c 24,52-59,77-81,92,94
+validation/sdk-python/README.md
+  s_52f217c9b03f86::t_2cbc69c9fefb7b 65-78
+patches/envd-health-version.patch
+  s_5d9e6a58c20602::t_cc942c5a1f020e 1-41,43-72
+  s_5d9e6a58c20602::t_05da406da07973 42
+validation/sdk-python/source-evidence.json
+  s_52f217c9b03f86::t_a151cd3cc9a3ba 6,8,10-11
+validation/sdk-python/test_version_profile.py
+  s_52f217c9b03f86::t_80854b8fca5682 42,48,64
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "af79250ba4b7e100a442cb24dddf5e6b5485cdfe",
+  "prompts": {},
+  "sessions": {
+    "s_52f217c9b03f86": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17294-7ef3-75c2-bde2-3d24b44401cf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_5d9e6a58c20602": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17bfd-8918-7134-b4d7-4bfcccfc8e64",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

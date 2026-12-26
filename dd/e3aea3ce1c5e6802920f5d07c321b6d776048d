@@ -1,0 +1,29 @@
+README.md
+  s_deb394f1426d96::t_9cc76042120ebb 7-10
+docs/development/documentation-design.md
+  s_deb394f1426d96::t_bad838db30c62c 51-52
+docs/public/readme/checks.svg
+  s_deb394f1426d96::t_b70336cc0b5643 1,3-6
+docs/public/readme/isolation-badge.svg
+  s_deb394f1426d96::t_65ee25b3bde577 1,3-6
+docs/public/readme/sdk-badge.svg
+  s_deb394f1426d96::t_4a8a8bb4b86621 1,3-6
+docs/public/readme/stage.svg
+  s_deb394f1426d96::t_8865ffd6b12a5b 1,3-6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "dde3aea3ce1c5e6802920f5d07c321b6d776048d",
+  "prompts": {},
+  "sessions": {
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

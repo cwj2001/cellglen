@@ -1,0 +1,25 @@
+docs/operations/day-two.md
+  s_e734453cfc2144::t_18057cc6b28341 99,101
+docs/reference/cli.md
+  s_e734453cfc2144::t_9ebec3957cb926 27,128,131-132
+docs/getting-started/installation.md
+  s_e734453cfc2144::t_4b3ec60e18299a 128,131-133,137,142
+docs/getting-started/configuration.md
+  s_e734453cfc2144::t_1612302d848854 37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "806c734930200451ca545afcfa1603133ffa0eb7",
+  "prompts": {},
+  "sessions": {
+    "s_e734453cfc2144": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "e610011c-cc24-4207-a742-f89729160f44",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

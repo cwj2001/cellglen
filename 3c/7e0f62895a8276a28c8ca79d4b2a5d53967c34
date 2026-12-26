@@ -1,0 +1,24 @@
+internal/cli/cluster_ops_test.go
+  s_3777bc3fb64912::t_4c10e763e6fb8d 244,255-261
+internal/cli/ux_ergonomics_test.go
+  s_3777bc3fb64912::t_b0107df6732b04 113-131,427-436
+  s_3777bc3fb64912::t_86475277715f58 437
+internal/cli/cluster_ops.go
+  s_3777bc3fb64912::t_41b5de5e9428d0 604-610
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3c7e0f62895a8276a28c8ca79d4b2a5d53967c34",
+  "prompts": {},
+  "sessions": {
+    "s_3777bc3fb64912": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "e3475b4b-d29f-4e8b-9e63-b0e0be9a4cee",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

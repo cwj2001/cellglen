@@ -1,0 +1,145 @@
+internal/deploymenthost/host_test.go
+  s_a2c0d66d5d68b7::t_6b70f03fbc3f4d 9-10,97-98,113,115-117,133-136,165
+  s_a2c0d66d5d68b7::t_c5f0d1209e3c53 85-91,93,96,99-100
+  s_a2c0d66d5d68b7::t_4c8cb5ecaf5032 95
+  s_a2c0d66d5d68b7::t_a961b2647f2b09 188-354
+  s_a2c0d66d5d68b7::t_a6ab24d1aad2ec 1-8,12-37,41-43,53-84,92,94,101-112,114,121-132,154-164,171-173,178-187
+  s_a2c0d66d5d68b7::t_dab4cb0a98e2da 38-40,118-120,149-153
+  s_a2c0d66d5d68b7::t_ebef2113dcb6aa 44-52,137-148,166-170,174-177
+  s_a2c0d66d5d68b7::t_bc1f4be42aae00 11
+internal/deploymenthost/parent.go
+  s_a2c0d66d5d68b7::t_8e4ebbc77c8f22 1-29
+  s_a2c0d66d5d68b7::t_06e11ba9f6db0b 30-115
+cmd/deploy-host/main_test.go
+  s_a2c0d66d5d68b7::t_e936ef0c2a6b95 1-11
+  s_a2c0d66d5d68b7::t_2cd7cbab98a8d7 12-57
+internal/deploymenthost/open_linux.go
+  s_a2c0d66d5d68b7::t_7df7c33028ab95 1-18
+  s_a2c0d66d5d68b7::t_73e0a1ab34d0bb 19-33
+internal/deploymenthost/material.go
+  s_a2c0d66d5d68b7::t_723c851ba14618 1-9
+  s_a2c0d66d5d68b7::t_38eaafef049c5f 10-14
+internal/deploymenthost/effect.go
+  s_a2c0d66d5d68b7::t_fe8815eac64de5 14-17,21-23
+  s_a2c0d66d5d68b7::t_fb4f910a62821a 19-20
+  s_a2c0d66d5d68b7::t_1440573612145b 1-13,18,24-25
+  s_a2c0d66d5d68b7::t_56d24ca942f963 26-85
+internal/deploymenthost/lock_linux.go
+  s_a2c0d66d5d68b7::t_b939145127cb28 1-10,18
+  s_a2c0d66d5d68b7::t_7b2d2a72545325 11-17
+  s_a2c0d66d5d68b7::t_7f61a4abb5cb13 19-61
+internal/deploymenthost/custody_linux.go
+  s_a2c0d66d5d68b7::t_8db6c704808bef 1-32
+  s_a2c0d66d5d68b7::t_9813a12c27c587 33-99
+internal/deploymenthost/properties.go
+  s_a2c0d66d5d68b7::t_206e7630ae51b5 1-12
+  s_a2c0d66d5d68b7::t_22bc65495849e1 13-31
+internal/deploymenthost/apply.go
+  s_a2c0d66d5d68b7::t_82225734426381 1-22
+  s_a2c0d66d5d68b7::t_06e2f372a306fa 23-70
+internal/deploymenthost/artifact_linux.go
+  s_a2c0d66d5d68b7::t_3a7c212742f167 16-19,23-24,26-27,31
+  s_a2c0d66d5d68b7::t_6192eae4184619 1-3,5-15,20-22,30,32
+  s_a2c0d66d5d68b7::t_1a8b81309d5697 4,25,28-29,33-34
+  s_a2c0d66d5d68b7::t_1e1e50ade0f4b4 35-101
+internal/deploymenthost/types.go
+  s_a2c0d66d5d68b7::t_fdc5d0e7f4b83f 66
+  s_a2c0d66d5d68b7::t_7f7cf6ad29ede9 85-96
+  s_a2c0d66d5d68b7::t_34cf4d291a8c42 75-76,111-113
+  s_a2c0d66d5d68b7::t_a9d54cc2f2cc22 83
+  s_a2c0d66d5d68b7::t_c70e6f7b767e84 1-15,27,30-53,59-65,67-69,72,77-82,84,97-110
+  s_a2c0d66d5d68b7::t_ddb65777820588 16,21-26,28-29,54,56-58,70-71,73-74
+  s_a2c0d66d5d68b7::t_1f320c23697475 17-20
+  s_a2c0d66d5d68b7::t_894f9808631454 55
+  s_a2c0d66d5d68b7::t_a64cbff7115bea 114-218
+cmd/deploy-host/main.go
+  s_a2c0d66d5d68b7::t_f6eee647c9efd9 8,20-27,33-37,56-71,100-109
+  s_a2c0d66d5d68b7::t_b7bb1f8176ba55 16
+  s_a2c0d66d5d68b7::t_e86935f0352cdd 38-43,77-88
+  s_a2c0d66d5d68b7::t_b26ef5c7bcd1df 1-7,9-14,18-19,28-32,44-55,72-76,89-99,110
+  s_a2c0d66d5d68b7::t_17b3df1c12cb8b 15
+  s_a2c0d66d5d68b7::t_5cc67c31781b38 17
+internal/deploymenthost/receipt_linux.go
+  s_a2c0d66d5d68b7::t_104b72ab9a5c16 1-13
+  s_a2c0d66d5d68b7::t_861e2d5c3c8763 14-33
+internal/deploymenthost/material_linux.go
+  s_a2c0d66d5d68b7::t_49e12a438a424c 1-10,12-13
+  s_a2c0d66d5d68b7::t_eb6636ad5d66d9 11
+  s_a2c0d66d5d68b7::t_6c51f678dc8acf 14-46
+internal/deploymenthost/journal.go
+  s_a2c0d66d5d68b7::t_4ede60d22b830d 14-16,18-19
+  s_a2c0d66d5d68b7::t_5bcf98156c9565 1-13,17,20-22
+  s_a2c0d66d5d68b7::t_7e0e2f7d920a9b 23-69
+internal/deploymenthost/host_linux.go
+  s_a2c0d66d5d68b7::t_1321c99224e47c 67-69,78,82-83,86
+  s_a2c0d66d5d68b7::t_0d1df344b5ab63 49,51,54,57,61-62
+  s_a2c0d66d5d68b7::t_d64f7ce2a6247f 23,30
+  s_a2c0d66d5d68b7::t_6e249b99963751 24
+  s_a2c0d66d5d68b7::t_06f651739ae1be 40,50
+  s_a2c0d66d5d68b7::t_1dc0b9b23cba1e 72
+  s_a2c0d66d5d68b7::t_38208babf3ab71 93,96-97,100,103-104
+  s_a2c0d66d5d68b7::t_7de35a17da58ec 34
+  s_a2c0d66d5d68b7::t_305cf46a124524 53,74-76
+  s_a2c0d66d5d68b7::t_df6d342edb1db7 25,60
+  s_a2c0d66d5d68b7::t_6ab9fd92d3a879 20
+  s_a2c0d66d5d68b7::t_01f2ac3b9042c2 79-81,84
+  s_a2c0d66d5d68b7::t_e525476f469bab 71,73,77
+  s_a2c0d66d5d68b7::t_afea50d3627bec 95
+  s_a2c0d66d5d68b7::t_f344c410d3659e 1-16,18-19,21-22,26-29,31-33,35-36,45,65
+  s_a2c0d66d5d68b7::t_8c9957d4475ef4 37-39,41-44,46
+  s_a2c0d66d5d68b7::t_4a739683bdf219 17,47,70,87-92,98-99,101-102,105
+  s_a2c0d66d5d68b7::t_2fcf615c5e23eb 85,94
+  s_a2c0d66d5d68b7::t_1c38bdc9d47b0f 48,52,55-56,58-59,63-64,66
+  s_a2c0d66d5d68b7::t_ed218a0863e7b5 106-489
+internal/deploymenthost/effect_test.go
+  s_a2c0d66d5d68b7::t_6c1f953b692467 1-18
+  s_a2c0d66d5d68b7::t_19f27d96400f14 19-68
+internal/deploymenthost/process_linux.go
+  s_a2c0d66d5d68b7::t_4feaa8d1cdad2c 1-18
+  s_a2c0d66d5d68b7::t_5bb0113b083035 19-43
+internal/deploymenthost/gateway_linux.go
+  s_a2c0d66d5d68b7::t_1e009ba36b5fe4 1-12,14-17,19-22,24-27
+  s_a2c0d66d5d68b7::t_de95bdcb7c3c8e 13,18,23
+  s_a2c0d66d5d68b7::t_7f4a51de02ad31 28-115
+internal/deploymenthost/files_test.go
+  s_a2c0d66d5d68b7::t_f370e953de78f8 1-5,7-12,14-17
+  s_a2c0d66d5d68b7::t_0ba90da37aced8 6,13
+  s_a2c0d66d5d68b7::t_7c3d36f0e41b4e 18-31
+  s_a2c0d66d5d68b7::t_b66786cdc9f124 32-150
+internal/deploymenthost/files_linux.go
+  s_a2c0d66d5d68b7::t_71271f3c94a360 21,46-50
+  s_a2c0d66d5d68b7::t_2ffe8b8649dab5 34,38
+  s_a2c0d66d5d68b7::t_9e0054eb99b592 1-13,19-20,22,26-28,33
+  s_a2c0d66d5d68b7::t_70d35494f3586b 24,51
+  s_a2c0d66d5d68b7::t_2bc22c18657732 39-45
+  s_a2c0d66d5d68b7::t_92b0ce297d7390 14-18,25,29-31
+  s_a2c0d66d5d68b7::t_46de1f939ea99a 36-37
+  s_a2c0d66d5d68b7::t_6986cccca91820 32
+  s_a2c0d66d5d68b7::t_59eb48b020d9bf 52
+  s_a2c0d66d5d68b7::t_e8f25116bbc608 35
+  s_a2c0d66d5d68b7::t_afafe32bd3dc40 23
+  s_a2c0d66d5d68b7::t_077c8f313ab695 53-216
+internal/deploymenthost/inventory_linux.go
+  s_a2c0d66d5d68b7::t_f268469cda045e 10-11
+  s_a2c0d66d5d68b7::t_6bbdae78032463 1-9,12-16
+  s_a2c0d66d5d68b7::t_b02834777aea2a 17-60
+internal/deploymenthost/service_linux.go
+  s_a2c0d66d5d68b7::t_8701daa2c9961a 1-26
+  s_a2c0d66d5d68b7::t_4b2ad2e42ae5ab 27-110
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ff21a0bf938c9163f90616d62e197c0b97388cc9",
+  "prompts": {},
+  "sessions": {
+    "s_a2c0d66d5d68b7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1aaa2-4754-7331-a71b-ed4cdeb906f9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

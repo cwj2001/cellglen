@@ -1,0 +1,26 @@
+deploy/README.md
+  s_7c097b05ac056f::t_80c37ee3d020be 68-77
+internal/deployment/controller_materials_test.go
+  s_7c097b05ac056f::t_5e06fe23549bd2 86-95
+  s_7c097b05ac056f::t_2e930fcc0593dc 1-85,96-119
+internal/deployment/materials.go
+  s_7c097b05ac056f::t_15beaf1d2c0911 10-18,37
+internal/deployment/storage.go
+  s_7c097b05ac056f::t_bb1282e2802cb2 83
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "60632918b5311fcb6a8bfc1c0028bea546f6c359",
+  "prompts": {},
+  "sessions": {
+    "s_7c097b05ac056f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1aa7d-a1d6-7291-868f-734a9bf798d9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

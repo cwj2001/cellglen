@@ -1,0 +1,90 @@
+cmd/deployment-check/multi_template_test.go
+  h_80542e13e8372a 1-122
+docs/guides/templates.md
+  h_80542e13e8372a 8-12,23,25-33,80-140
+docs/reference/configuration.md
+  h_80542e13e8372a 50,146,164,176-177,198,247-252
+internal/core/model.go
+  h_80542e13e8372a 151-155
+internal/deploymentcheck/checker.go
+  h_80542e13e8372a 290-297,336,362-363,369-380,390-392
+internal/nodeagent/agent.go
+  h_80542e13e8372a 60-63,93,96-99,128-131
+internal/nodeagent/application_proof.go
+  h_80542e13e8372a 18-29
+internal/nodeagent/catalog.go
+  h_80542e13e8372a 28-30,236-237
+internal/nodeagent/checkpoint_import.go
+  h_80542e13e8372a 169-170,173-175
+internal/nodeagent/checkpoint_protocol.go
+  h_80542e13e8372a 64-72
+internal/nodeagent/config_fields.go
+  h_80542e13e8372a 18,21-46
+internal/nodeagent/executor.go
+  h_80542e13e8372a 361-370
+internal/nodeagent/journal.go
+  h_80542e13e8372a 172
+internal/nodeagent/multi_template_test.go
+  h_80542e13e8372a 1-305
+internal/nodeagent/placement.go
+  h_80542e13e8372a 108-147,227,244-245,286-288,290,297-299,309,317-320,345-362,364
+internal/nodeagent/remote_suspension.go
+  h_80542e13e8372a 413
+internal/nodeagent/templates.go
+  h_80542e13e8372a 4,6-7,12,16-90,103-108,112-125
+internal/server/checkpoints.go
+  h_80542e13e8372a 8,126,132-151,155,170,183
+internal/server/config_fields.go
+  h_80542e13e8372a 46-72,117-122
+internal/server/controller_http_test.go
+  h_80542e13e8372a 344-345
+internal/server/create_intent.go
+  h_80542e13e8372a 398-403
+internal/server/execution.go
+  h_80542e13e8372a 35,119-230,234,248-253,260-264,267,276-280,282-288,290-291,293-310,315-349,363,366,402-409,424-428,466,478,489-491,495,531-533,538-540,582-604,607
+internal/server/execution_capacity.go
+  h_80542e13e8372a 44,59-64,74-93,178-201,235-248,252-253
+internal/server/multi_template_test.go
+  h_80542e13e8372a 1-654
+internal/server/nodes.go
+  h_80542e13e8372a 194-196,201-202,298
+internal/server/server.go
+  h_80542e13e8372a 89,219-221,223,323-331,335-343,364,372,378
+internal/server/templates.go
+  h_80542e13e8372a 1-94
+internal/worker/application.go
+  h_80542e13e8372a 73-77,81,85-88,181-185,205
+internal/worker/config.go
+  h_80542e13e8372a 3-26,28-34,37-97
+internal/worker/config_fields.go
+  h_80542e13e8372a 5,7-8,15-54
+internal/worker/fc_checkpoint.go
+  h_80542e13e8372a 39-43,49,70-76,81,99-108,116-133,141-157,161-174,182-190,192-195,202-205,215-217,224-226,228-262,300,356
+internal/worker/fc_checkpoint_import.go
+  h_80542e13e8372a 44,48-67,170,182,188,197,244,266,287
+internal/worker/fc_driver.go
+  h_80542e13e8372a 27-29,47-48,53-64,67
+internal/worker/fc_engine.go
+  h_80542e13e8372a 11,24,56-60,64,67,70,75-136,139-167,377,383-398,412-420,422,572-576,581,666
+internal/worker/fc_envd.go
+  h_80542e13e8372a 193
+internal/worker/fc_multi_template_test.go
+  h_80542e13e8372a 1-387
+internal/worker/fc_snapshot.go
+  h_80542e13e8372a 13,74
+internal/worker/fc_suspension.go
+  h_80542e13e8372a 83,109,146,150,168,187,249,288,328,401
+internal/worker/fc_template.go
+  h_80542e13e8372a 8,14,18-26,31,33,35-44,46-50,52-77,81-88,90-91,93-117,132-135,140,160
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c2911dace7b50bd25a92d3cedac309665cdda890",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

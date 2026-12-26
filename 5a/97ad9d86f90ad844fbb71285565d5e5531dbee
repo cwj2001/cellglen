@@ -1,0 +1,48 @@
+internal/imagedeploy/builder.go
+  s_2a758646f43b18::t_29259218f45393 134,162-169,172-179
+  s_2a758646f43b18::t_8dadd2e2105bf2 180
+internal/imagedeploy/custody.go
+  s_2a758646f43b18::t_00315414c6cf35 1-54,57
+  s_2a758646f43b18::t_6f892d6b9aecf2 55-56
+  s_2a758646f43b18::t_bf04c7da99cecb 58-60
+internal/imagedeploy/process.go
+  s_2a758646f43b18::t_0ccf5340134134 1-69
+  s_2a758646f43b18::t_3b813847430d9d 70-72
+scripts/prepare-sdk-s3-template.py
+  s_5b54b60414c0f3::t_280e3ac818c716 87,437-440,442,444-460,466,473,475,480
+scripts/test_prepare_sdk_s3_template.py
+  s_5b54b60414c0f3::t_54eecc1f24e968 329-368
+internal/imagedeploy/manager_test.go
+  s_2a758646f43b18::t_701ddbd7b5ec55 477-512
+  s_2a758646f43b18::t_169e6f4d75e493 513-515
+internal/imagedeploy/builder_test.go
+  s_2a758646f43b18::t_27948f9649d18a 5,9,14,144-159,167,179-193
+  s_2a758646f43b18::t_8f1174e73b0d0d 194-196
+internal/imagedeploy/manager.go
+  s_2a758646f43b18::t_09e9b142a68dd2 55-56,123,130,378-382,385,393-407,444,460-473,491,494-497,510,542-544,587-597
+  s_2a758646f43b18::t_f4542ef9cbc330 598-599
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5a97ad9d86f90ad844fbb71285565d5e5531dbee",
+  "prompts": {},
+  "sessions": {
+    "s_2a758646f43b18": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15d55-a120-72a2-ab7c-0bcc12a15d84",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_5b54b60414c0f3": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15d55-a152-7547-b5c0-706caae5327e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

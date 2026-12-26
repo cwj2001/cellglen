@@ -1,0 +1,35 @@
+docs/operations/upgrades.md
+  s_de0d02a53d7492::t_8e7693a93677c0 27-29,38-39,45-55
+validation/paired-compatibility-plan.json
+  s_de0d02a53d7492::t_1c6050c18607fa 2-20,22-25,29-30,32-33,36-37,39,41-46,49-54,58-73,78,81-82,84-86,90-92
+validation/release_compatibility_test.py
+  s_de0d02a53d7492::t_6a117e05fa435a 262,291,294-296,299,462-685
+validation/paired-schema-compat.py
+  s_f60b55fb9ff2de::t_d2b8bb54dcc8cd 7-8,53-64,81-87,109-110,232-256,348,355-356,375-376,378-379,478-479,631-633,681,688-689,692-693,876-877,879-882,895,905,907,910-912,919,921-924,926-934,941-944,959-965,967-971
+validation/release-compatibility.py
+  s_f60b55fb9ff2de::t_ca922542977d1e 32-35,44-48,62-80,83,97-98,100-102,119-132,135-167,296,299-321,324-327,333,335-338,396,400-402,405-406,410-423,430-436,441-442,454,463-464,472,480,488-496,522-526,538,541-544,546-552,570,572,581,583-586
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "56d7459c066c464651c963159082ba83cff4ab79",
+  "prompts": {},
+  "sessions": {
+    "s_de0d02a53d7492": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18f96-8f85-7086-a7ff-af9b6a6f75e4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_f60b55fb9ff2de": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19886-7e5b-7275-99a0-7d2b4fd0e3d3",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

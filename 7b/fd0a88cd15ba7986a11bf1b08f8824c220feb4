@@ -1,0 +1,58 @@
+validation/qualification/test_run.py
+  s_ba1b4fddd621fb::t_bb1ccefd30d34c 7
+  s_ba1b4fddd621fb::t_7cac7af2a76015 44-53
+SECURITY.md
+  s_29d528287f82dc::t_f5f3e58d972641 1-33
+CONTRIBUTING.md
+  s_29d528287f82dc::t_23e4d672c5fc67 28
+NOTICE
+  s_29d528287f82dc::t_bd6eb2ea836ac6 31-32
+docs/getting-started/installation.md
+  s_29d528287f82dc::t_5885010cd5fb0f 71,89,98-113,187-196
+docs/guides/templates.md
+  s_29d528287f82dc::t_22a65f512836d3 37-39,41-51,54
+docs/operations/security.md
+  s_29d528287f82dc::t_ee88deef1ecfb1 145
+docs/reference/api.md
+  s_29d528287f82dc::t_bdd2bd2bc134bf 78
+operations/release-chain-trust.md
+  s_29d528287f82dc::t_b00d45e4c7d66a 63
+operations/release-identity.md
+  s_29d528287f82dc::t_5eab2205dfa579 52
+validation/create-intents/case-plan.json
+  s_29d528287f82dc::t_ae6f1a461dc631 32
+validation/qualification/README.md
+  s_ba1b4fddd621fb::t_f36fae4baf5010 104-116
+validation/qualification/ci_pg_gate.py
+  s_ba1b4fddd621fb::t_64965d878301e4 290
+validation/qualification/run.py
+  s_ba1b4fddd621fb::t_6e25cbd68cf383 21-22
+validation/qualification/test_ci_pg_gate.py
+  s_ba1b4fddd621fb::t_6c4ea3c8d5250d 134-148
+validation/sdk-python/README.md
+  s_29d528287f82dc::t_6287bf21c915dc 31-33,38,94,340,391
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7bfd0a88cd15ba7986a11bf1b08f8824c220feb4",
+  "prompts": {},
+  "sessions": {
+    "s_29d528287f82dc": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c445-0e53-7469-a31c-cc18a40d7c28",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_ba1b4fddd621fb": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c445-0e53-7466-a490-765cce71ce9a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

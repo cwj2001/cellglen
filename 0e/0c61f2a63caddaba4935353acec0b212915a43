@@ -1,0 +1,203 @@
+internal/server/config.go
+  s_de0d02a53d7492::t_815257f1e8a5fc 39
+README.md
+  s_de0d02a53d7492::t_68f8a5b304c77d 9,41,86-92
+cmd/metadata-migrate/main_test.go
+  s_de0d02a53d7492::t_814476dafde114 212-219
+docs/.vitepress/theme/Home.vue
+  s_de0d02a53d7492::t_f02795c201b8ca 24-25,29,32
+docs/concepts/architecture.md
+  s_de0d02a53d7492::t_b1bf01e97287c8 72,120-125
+docs/concepts/lifecycle.md
+  s_de0d02a53d7492::t_e304795ff93771 94-98,104-120
+docs/getting-started/configuration.md
+  s_de0d02a53d7492::t_8fa05a1037fe7f 7,15,24-25,31,33
+docs/getting-started/installation.md
+  s_de0d02a53d7492::t_65435a303e6059 57,59,75,77,107
+docs/getting-started/overview.md
+  s_de0d02a53d7492::t_955f0e53708e7d 70
+docs/getting-started/quickstart.md
+  s_de0d02a53d7492::t_f8166b5071d499 3,5,10-11,14,28,33,57,91,152
+docs/guides/application-http.md
+  s_de0d02a53d7492::t_741492168b580b 116,137
+docs/guides/checkpoints.md
+  s_de0d02a53d7492::t_c247a57e80e1fe 35,55,59,61,161-163
+docs/guides/commands-and-files.md
+  s_de0d02a53d7492::t_082670768d3d76 214,337
+docs/guides/create-intents.md
+  s_de0d02a53d7492::t_28ea914b38d75b 121,163
+docs/guides/pty-and-watch.md
+  s_de0d02a53d7492::t_158c844b9ac801 5
+docs/guides/templates.md
+  s_de0d02a53d7492::t_f31e8c902a840d 48,79,177,214
+docs/operations/backup-and-recovery.md
+  s_de0d02a53d7492::t_475afea215b95f 79,84,86,90
+docs/operations/day-two.md
+  s_de0d02a53d7492::t_b9fa3030018f67 5,131,145,148,151,164,166-167,169-171,175,177,179,181,183
+docs/operations/deployment.md
+  s_de0d02a53d7492::t_3f640369bbcd0a 9,97,101,143
+docs/operations/security.md
+  s_de0d02a53d7492::t_2ec4918b701eaa 7,53
+docs/operations/troubleshooting.md
+  s_de0d02a53d7492::t_9d5f995965bbc7 27,58,61-62,267,277,281,283,285,287,289
+docs/operations/upgrades.md
+  s_de0d02a53d7492::t_b464ca016d4ec2 9,292,330
+docs/public/readme/sdk-badge.svg
+  s_de0d02a53d7492::t_c87c0d2537f531 1-2
+docs/reference/api.md
+  s_de0d02a53d7492::t_5d688fe662f95e 185-186,193-198,438-440,445
+docs/reference/compatibility.md
+  s_de0d02a53d7492::t_8414657af55de8 3,5,9,11-15,17,25,27,29,36-47,59,61,63,69,72,99-102
+docs/reference/configuration.md
+  s_de0d02a53d7492::t_854cca1fd89db9 178
+docs/reference/limits.md
+  s_de0d02a53d7492::t_8209d1b9abeb36 3,12-13,39,43,57,59
+docs/reference/operational-contracts.md
+  s_de0d02a53d7492::t_341cb8be8de0b4 14,17,32,37
+internal/imagedeploy/manager.go
+  s_de0d02a53d7492::t_c8406535d1eed4 360
+internal/imagedeploy/manager_test.go
+  s_de0d02a53d7492::t_a789574a7db2ec 109
+internal/imagedeploy/model.go
+  s_de0d02a53d7492::t_a5f7eaa879d998 86-91,97
+internal/legacymetadata/export.go
+  s_de0d02a53d7492::t_02bb8f053d3ec6 267-268
+internal/nodeagent/agent.go
+  s_de0d02a53d7492::t_0032f1e128d6bd 67-68,191-199,246-254,289-307,423,428-431
+internal/nodeagent/catalog.go
+  s_de0d02a53d7492::t_cbf2126bae2138 14-16,258
+internal/nodeagent/client.go
+  s_de0d02a53d7492::t_3f93f7ffb3041a 49,100,114-119
+internal/nodeagent/data.go
+  s_de0d02a53d7492::t_390f6de66f8acf 21-41
+internal/nodeagent/executor.go
+  s_de0d02a53d7492::t_47847a6e2048ae 109-111,162,164
+internal/nodeagent/methods.go
+  s_de0d02a53d7492::t_7782ee6038e600 10-12,23-27
+internal/nodeagent/placement.go
+  s_de0d02a53d7492::t_3108547eaf9f02 1-345
+internal/nodeagent/placement_observation_test.go
+  s_de0d02a53d7492::t_7c713b4fc14931 1-540
+internal/nodeagent/service.go
+  s_de0d02a53d7492::t_e1acad9ef1ad5c 75
+internal/nodeagent/templates.go
+  s_de0d02a53d7492::t_e64a5c994aa493 44-52,69,79,136-137,217-222,224-226,283-284,333,360-361,481-530
+internal/server/capacity_placement_native_test.go
+  s_de0d02a53d7492::t_98254f3d0c005e 1-1842
+internal/server/controller_http_test.go
+  s_de0d02a53d7492::t_6c92a19e0caafe 446,453,482
+internal/server/diagnostics_test.go
+  s_de0d02a53d7492::t_086f455f14d372 364
+internal/server/execution.go
+  s_de0d02a53d7492::t_25a54e11bb31cd 14-15,25-45,48-72,79-80,95-109,112-117,119,132-136,140,146-157,161,251-256,342-347,349-353,355,360,404-411,414-416,418,420,426-427,441-450,456,467-469,472,474,476-479,486-497,501-503,507-512,554,562-593,595,599-600,603-605,607,610-619,621-624
+internal/server/execution_capacity.go
+  s_de0d02a53d7492::t_a9838b49340a35 1-536
+internal/server/execution_capacity_test.go
+  s_de0d02a53d7492::t_e14e38334e530d 1-1349
+internal/server/image_deployments.go
+  s_de0d02a53d7492::t_944b85665faafb 197-198
+internal/server/image_deployments_test.go
+  s_de0d02a53d7492::t_754962035d3d96 72,106,720,726,735
+internal/server/node_observer.go
+  s_de0d02a53d7492::t_922691bb7e41b7 60,68-72
+internal/server/node_observer_native_fixture_test.go
+  s_de0d02a53d7492::t_32623ed3a61170 687-691,718
+internal/server/node_policy_actions.go
+  s_de0d02a53d7492::t_0e6182503ddbca 1-269
+internal/server/node_policy_actions_test.go
+  s_de0d02a53d7492::t_228aa0e7c69a4d 1-884
+internal/server/node_policy_revision_test.go
+  s_de0d02a53d7492::t_50b3b36a80546e 61-66,68,166-171,173,235,245,251-256,504-518,529-551,577-589,631,635,638,642,645,648-720,726,755-757
+internal/server/nodes.go
+  s_de0d02a53d7492::t_1a135930c43b84 6,14,61-63,153-158,162,211,216-222,230,237,245-250,255-257,323-327,331-332,336,422,425-427,430-434,436-437,440
+internal/server/outstanding_selection_native_test.go
+  s_de0d02a53d7492::t_450e6b40e561d2 486
+internal/server/outstanding_selection_test.go
+  s_de0d02a53d7492::t_c27508d1c448e4 35,45,55,75,82,96,102,119,129,139,368,420,438,449,553,573,624,645,654,666
+internal/server/routing_hardening_test.go
+  s_de0d02a53d7492::t_f5472e55adebca 137
+internal/store/node_policy_actions.go
+  s_de0d02a53d7492::t_4c2978a79897d2 1-186
+internal/store/node_policy_actions_test.go
+  s_de0d02a53d7492::t_cf42abf6268e0d 1-692
+internal/store/node_policy_cas_test.go
+  s_de0d02a53d7492::t_98ab0fcc989c41 6,16-18,35,42,44-47,49-52,62-63,75,79-80,82-84,91-96,98-109,113-123,127,131,137-138,140,144-145,147,152-153,155-162,166,169-171,173,175-176,179,183,186-187,191-192,198-199,201-203,205-208,212,215,222-223,225-231,234-241,247-248,250,254-255,259-261,263-264,266,269,271-275
+internal/store/nodes.go
+  s_de0d02a53d7492::t_22f5fea053e78e 32,34-39,239,243
+internal/store/postgres_test.go
+  s_de0d02a53d7492::t_7543fc9bc98398 6,271-293
+internal/store/schema.go
+  s_de0d02a53d7492::t_7045457ccfb7e3 35,93,101-126,135
+internal/store/store.go
+  s_de0d02a53d7492::t_6dd3e86b0c00e4 15-23,48
+internal/store/store_test.go
+  s_de0d02a53d7492::t_450f4b47458968 6,58-60,63,136-138,152-153,175-215
+internal/worker/placement_capacity.go
+  s_de0d02a53d7492::t_a7cd9b3cd62196 1-26
+internal/worker/placement_capacity_test.go
+  s_de0d02a53d7492::t_d13c5ced5875b5 1-257
+internal/worker/placement_runtime_test.go
+  s_de0d02a53d7492::t_564c96d54f02d7 1-11
+internal/worker/resource_capacity.go
+  s_de0d02a53d7492::t_bfab78f299f0d0 6,19-37,50-58,60,64,68,82-83,103-143
+internal/worker/resources.go
+  s_de0d02a53d7492::t_62275981101192 82-83,134-137,139
+operations/README.md
+  s_de0d02a53d7492::t_89389a89e396e4 3,5-15,404,409,1065-1090
+operations/controller-ha-contract.md
+  s_de0d02a53d7492::t_fad09621bb9ef7 11,18,116,120,123
+operations/diagnostics.md
+  s_de0d02a53d7492::t_59306e8ff819e2 5,7
+operations/node-policy.md
+  s_de0d02a53d7492::t_b9545345e46bf7 5,36,39,42,44-46,51,54,56-57,59-75,77,79-81,95,103,119-127
+operations/placement-contract.md
+  s_de0d02a53d7492::t_e811582983bd87 3,5,7,9,11,13-15,17-31,33,35,37,39,41,43,45,49-64,68,73,77,79,81,83,85,87,89,91,93,95,97,99,101,103-108,110,112,121,134,136,138-148,150,152,154,156,158
+operations/sdk-support.md
+  s_de0d02a53d7492::t_2c79797881c300 3-26,277-329
+validation/node-policy/acceptance.py
+  s_de0d02a53d7492::t_02a68d1992044e 14-18,20-23,41,45,278-279,290,300-314,317,319-320,327,344-350,353-354,359,365-406,417-433,435-453,455-471,473,475-476
+validation/node-policy/test_acceptance.py
+  s_de0d02a53d7492::t_7c2a502c3bfb71 150,152-187
+validation/sdk-command-contract/acceptance.mjs
+  s_de0d02a53d7492::t_91fb6a4f14ce1b 5-7,14-24,77,82,375-557,722-772
+validation/sdk-command-contract/connect-json.mjs
+  s_de0d02a53d7492::t_cae9322c643fff 1-134
+validation/sdk-command-contract/connect-json.test.mjs
+  s_de0d02a53d7492::t_d7e245f48166c9 1-54
+validation/sdk-file-contract/consumer.mjs
+  s_de0d02a53d7492::t_d278ef4cab25d8 30-34,42,56-66,72-73,189,194,203,207,274-416,499,555,577-580
+validation/sdk-file-contract/source-evidence.json
+  s_de0d02a53d7492::t_d88950e636e811 107-165
+validation/sdk-interactions/run.mjs
+  s_de0d02a53d7492::t_9b97ed0d6fe88d 18-23,47-78,180,240-243
+validation/sdk-interactions/run.test.mjs
+  s_de0d02a53d7492::t_bdd564c54d2a27 10,184-230
+validation/sdk-python/README.md
+  s_de0d02a53d7492::t_cf9542de823c9c 3-23,31-33,63-65,71-76
+validation/sdk-watch-contract/acceptance.mjs
+  s_de0d02a53d7492::t_89e5f17f24e8b3 10,12-16,19-20,62,85-86,88-101,104-106,162-165,178-179,226,228,283-538,642-643,651
+validation/sdk-watch-contract/acceptance.test.mjs
+  s_de0d02a53d7492::t_cce14a65b6d4f8 1-32
+validation/sdk/package.json
+  s_de0d02a53d7492::t_2d7c1bc5068a82 10
+internal/server/config_fields.go
+  s_de0d02a53d7492::t_5f61c9d48f85cd 10,20-25,72-74
+internal/server/server.go
+  s_de0d02a53d7492::t_1f365b7f73dfcc 110,358,360-367
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0e0c61f2a63caddaba4935353acec0b212915a43",
+  "prompts": {},
+  "sessions": {
+    "s_de0d02a53d7492": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18f96-8f85-7086-a7ff-af9b6a6f75e4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

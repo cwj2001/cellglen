@@ -1,0 +1,23 @@
+internal/vmm/firecracker/vsock_sharedfs.go
+  s_24b6006ea1a237::t_3d421a7153e831 34-35
+internal/worker/fc_sharedfs.go
+  s_24b6006ea1a237::t_2c6330e8b3b21a 152-156,160
+internal/worker/fc_sharedfs_test.go
+  s_24b6006ea1a237::t_db68101e774852 82-119
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "052df14ee7a9e53c90fc5011c1610d4e2cc972a8",
+  "prompts": {},
+  "sessions": {
+    "s_24b6006ea1a237": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "0f88cb89-ffd6-46bf-bd6c-488a4c5c6c5d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

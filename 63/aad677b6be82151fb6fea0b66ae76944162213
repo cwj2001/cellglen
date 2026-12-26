@@ -1,0 +1,27 @@
+internal/deploymenthost/host_test.go
+  s_a2c0d66d5d68b7::t_d4abd6d1405782 19-20,123-129,510
+  s_a2c0d66d5d68b7::t_1d3231c45c5701 133,460-509
+  s_a2c0d66d5d68b7::t_2920b4912d20b0 130-132,172-173,511-553
+deploy/README.md
+  s_a2c0d66d5d68b7::t_6690f3b89e9bad 202-208
+internal/deploymenthost/effect.go
+  s_a2c0d66d5d68b7::t_35eaf01b5befd0 76
+internal/deploymenthost/host_linux.go
+  s_a2c0d66d5d68b7::t_1586e0b122affb 477,518,534-539
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "63aad677b6be82151fb6fea0b66ae76944162213",
+  "prompts": {},
+  "sessions": {
+    "s_a2c0d66d5d68b7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1aaa2-4754-7331-a71b-ed4cdeb906f9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

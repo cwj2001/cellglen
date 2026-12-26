@@ -1,0 +1,19 @@
+SANDBOX_PLAN.md
+  s_0a9554fa6c93f7::t_53bb92f509dfc6 1628-1629
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7d07ada8e948e585e94031e8b2f53647e71c78f5",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}

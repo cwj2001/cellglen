@@ -1,0 +1,21 @@
+internal/worker/fc_uffd_range_linux.go
+  s_d3867ae626d215::t_233914fcc56470 138,341-342,344,353,361-382,400-402,438,461,463-468,503-510,521,530-536,649-652
+internal/worker/fc_uffd_range_linux_test.go
+  s_d3867ae626d215::t_fc6ff1ae3a3783 601-783
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cbef0a3c872ceb7c2ebc7ea36b5a5f97ea562587",
+  "prompts": {},
+  "sessions": {
+    "s_d3867ae626d215": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "310c3d1d-739d-4b76-b36f-5687154ef48a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

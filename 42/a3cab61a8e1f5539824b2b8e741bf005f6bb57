@@ -1,0 +1,101 @@
+internal/worker/native_exec_artifact_types.go
+  s_7a49b6e09bc234::t_6ae30f48dbeebf 196,199-206,210,212
+  s_7a49b6e09bc234::t_b342c7d9888b42 1-9,12-159,161-183,187-195,197-198,207-209,211,213-226
+  s_7a49b6e09bc234::t_56559de6d3ad39 10-11,160,184-186
+  s_7a49b6e09bc234::t_ca7cc31ac7f88a 227-229
+internal/worker/native_export_reader.go
+  s_7a49b6e09bc234::t_62cd6280e4b249 101-113,125,132,134-136,139-161,164-165,168
+  s_7a49b6e09bc234::t_1b703875680d9f 167
+  s_7a49b6e09bc234::t_daaeb2aaec8bc2 169-171
+internal/worker/native_exec_artifact_projection_operator_test.go
+  s_7a49b6e09bc234::t_009f4618dc4f26 1-13,31-32,38-39,44-46,48-51,60-61,63-73,76,91-92,103
+  s_7a49b6e09bc234::t_4a904be52a4e90 33-37,40-42
+  s_7a49b6e09bc234::t_5893b483a56ac0 14-30,43,47,52-59,62,74-75,77-90,93-102
+  s_7a49b6e09bc234::t_cbef9655740aed 104-106
+internal/worker/staging_native_exec_artifact.go
+  s_7a49b6e09bc234::t_eb160897ddb41d 1-150
+  s_7a49b6e09bc234::t_efa38074781569 151-153
+internal/worker/native_exec_artifact_reconcile.go
+  s_7a49b6e09bc234::t_d9856290a7b06d 1-113
+  s_7a49b6e09bc234::t_7edce7dcb9f6ec 114-116
+internal/worker/native_exec_artifact.go
+  s_7a49b6e09bc234::t_83729f24121bb8 1-3,5-125,127-133,137-148,150-151,156-163,169,171,174-186,202-203,205-220,223-228,230,235-243,245-248,250-256,269-272,333
+  s_0a9554fa6c93f7::t_ba91a283923a25 126,164-167,221-222
+  s_7a49b6e09bc234::t_531a76b2fa430a 4,152,155,172,194,196,200,204,229,231-234,263,265,268,277,282,288,292-332
+  s_7a49b6e09bc234::t_5f7d0112731959 134-136
+  s_7a49b6e09bc234::t_d32d3e6c52869d 149
+  s_7a49b6e09bc234::t_3987858ddb001b 153-154
+  s_7a49b6e09bc234::t_106da47f360d5e 170
+  s_7a49b6e09bc234::t_eea1ecc46e616f 173
+  s_7a49b6e09bc234::t_3f44190b2ce913 187-189,191-193
+  s_7a49b6e09bc234::t_3c36c777758fc9 195
+  s_7a49b6e09bc234::t_c13c17f64ae1a6 197-199
+  s_7a49b6e09bc234::t_f63a53fae3de72 201
+  s_7a49b6e09bc234::t_3228feaec2fdd7 244
+  s_7a49b6e09bc234::t_6d49eab765cd0c 249
+  s_7a49b6e09bc234::t_5cbd4ea91036b7 257-262
+  s_7a49b6e09bc234::t_f52d0f92bb99b7 264
+  s_7a49b6e09bc234::t_9f41a680b563b7 266-267
+  s_7a49b6e09bc234::t_78641cfed8379d 273-276
+  s_7a49b6e09bc234::t_26d179a52978a5 278-281
+  s_7a49b6e09bc234::t_e5cb9e17cfe8dd 283-287
+  s_7a49b6e09bc234::t_bb20898c88be99 289-291
+internal/worker/native_exec_artifact_test.go
+  s_7a49b6e09bc234::t_60d48c50b31950 1-24,26-42,44-78,80-115,117,119-188,190-195,197-198,214-220
+  s_7a49b6e09bc234::t_791fdb33d2719c 25,196,199-213
+  s_7a49b6e09bc234::t_f282ec45b30cb6 221-263
+  s_7a49b6e09bc234::t_86722466a16c92 43
+  s_7a49b6e09bc234::t_a5ee78cbe28a78 79
+  s_7a49b6e09bc234::t_a6e020e30800e6 116
+  s_7a49b6e09bc234::t_464398566290bc 118
+  s_7a49b6e09bc234::t_a525b1399107ce 189
+internal/worker/staging_native_output_linux.go
+  s_7a49b6e09bc234::t_2cda36f27a5504 1-80
+  s_7a49b6e09bc234::t_8b4ba8a32efe45 81-83
+internal/worker/native_exec_artifact_reader_test.go
+  s_7a49b6e09bc234::t_097d9ed60a5c30 1-67
+  s_7a49b6e09bc234::t_ebf341e115d932 68-70
+internal/worker/native_exec_artifact_reader.go
+  s_7a49b6e09bc234::t_f05f142ae5a6d1 1-35
+  s_7a49b6e09bc234::t_26a77d05ff3f44 36-38
+operations/staging-profile.md
+  s_7a49b6e09bc234::t_94005c43bb83dd 358-411,431-439
+  s_7a49b6e09bc234::t_0b5f2c18b494e7 417-429
+  s_7a49b6e09bc234::t_961cf8071a9db5 412-416
+  s_7a49b6e09bc234::t_f8a296e2c04c6d 430
+internal/worker/staging_native_export_linux.go
+  s_7a49b6e09bc234::t_e3f9e61bcabe5f 52,55-63,67,71,75,83,89,92,96,98-103,105
+  s_7a49b6e09bc234::t_1b3a01c67ce1f4 106-108
+internal/worker/native_operation.go
+  s_7a49b6e09bc234::t_1d4d03db0da61c 304
+internal/worker/native_settlement.go
+  s_7a49b6e09bc234::t_67b50a7b8c4cb6 39-41
+internal/worker/staging_native_epoch_client_linux.go
+  s_7a49b6e09bc234::t_0ed261b4361eaa 205-212
+internal/worker/staging_native_types.go
+  s_7a49b6e09bc234::t_e3f34cf0e06e04 286,579,621,626-631
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "42a3cab61a8e1f5539824b2b8e741bf005f6bb57",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_7a49b6e09bc234": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c37-be3a-7745-b044-b1f6bd65abb1",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

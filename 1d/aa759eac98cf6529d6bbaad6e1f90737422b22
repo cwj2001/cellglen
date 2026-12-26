@@ -1,0 +1,43 @@
+internal/worker/checkpoint_runtime.go
+  s_3eab746bfad563::t_cc71805707a70e 36-37,46
+  s_3eab746bfad563::t_1f052dc7a6d6dd 151
+  s_0a9554fa6c93f7::t_188db78cb76208 35
+internal/worker/checkpoint_archive_test.go
+  s_3eab746bfad563::t_985cc6de1d39c0 29-31
+  s_0a9554fa6c93f7::t_78135b1a7228b3 33,37
+internal/worker/checkpoint_header.go
+  s_3eab746bfad563::t_192d754d8eb34b 1-73,75-77,83-87,89-91,94-97,100-101,107-108
+  s_3eab746bfad563::t_e3686b68599a44 78-82
+  s_3eab746bfad563::t_2450ded3755e88 74,88,92-93,98,102-106
+  s_3eab746bfad563::t_245f6c2f2d47dd 99
+  s_0a9554fa6c93f7::t_8c932ed02f73a0 109-325
+internal/worker/checkpoint_header_test.go
+  s_3eab746bfad563::t_37ac89d799450e 1-54,58-65,67,69,75-100,102-208,221
+  s_3eab746bfad563::t_9038ceafc52cae 55-57,71-72,74,209-213,215-220
+  s_3eab746bfad563::t_485bba2b2e64ac 66,101,214
+  s_0a9554fa6c93f7::t_8f4bcc297720d0 68,70,73,222-225
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1daa759eac98cf6529d6bbaad6e1f90737422b22",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_3eab746bfad563": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a158e3-c4f3-7201-a56b-7b80afbd5cb9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

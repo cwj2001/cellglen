@@ -1,0 +1,24 @@
+internal/worker/staging_qualification_suite_test.go
+  s_1693a6ab7de11f::t_4b298017ffd09a 434
+internal/worker/staging_qualification_test.go
+  s_1693a6ab7de11f::t_4dea0a23fe0689 84-90
+internal/worker/staging_qualification_directory_test.go
+  s_1693a6ab7de11f::t_2a45bd1a1bef26 1-50
+  s_1693a6ab7de11f::t_f1918fe1c1c13b 51-53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "09ca8b49afcd4d174f6ae6ce184759766bc4d434",
+  "prompts": {},
+  "sessions": {
+    "s_1693a6ab7de11f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16176-72cf-7317-bcf8-7366fb6a432f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
