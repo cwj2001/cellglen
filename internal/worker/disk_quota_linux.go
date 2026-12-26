@@ -16,7 +16,9 @@ type diskDomainMonitor struct {
 	sameFS  bool
 }
 
-func supportedDiskFilesystem(fsType int64) bool {
+// SupportedDiskFilesystem reports whether the node can enforce disk quotas
+// on this statfs filesystem type.
+func SupportedDiskFilesystem(fsType int64) bool {
 	switch fsType {
 	case unix.XFS_SUPER_MAGIC, unix.EXT4_SUPER_MAGIC, unix.TMPFS_MAGIC:
 		return true
@@ -48,7 +50,7 @@ func inspectPinnedDir(fd int, path string) (diskFSIdentity, int64, int64, int64,
 		return id, 0, 0, 0, 0, errors.New("cannot statfs backing storage directory")
 	}
 	fsType := int64(fs.Type)
-	if !supportedDiskFilesystem(fsType) {
+	if !SupportedDiskFilesystem(fsType) {
 		return id, 0, 0, 0, 0, errors.New("unsupported backing filesystem for physical disk/inode quota")
 	}
 	unit := fs.Frsize

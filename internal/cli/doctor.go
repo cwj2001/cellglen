@@ -1399,10 +1399,8 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 	if nodeResources.MemoryPoolBytes > 0 {
 		add(checkDoctorMemoryPool(nodeResources.MemoryPoolBytes, templateMemoryMB, readMemTotal(env.readFile)))
 	}
-	if nodeResources.Disk != nil {
-		if check, warn := checkDoctorDiskQuotaFS(nodeResources, env.statfsType); warn {
-			add(check)
-		}
+	if check, failed := checkDoctorDiskQuotaFS(nodeResources, env.statfsType); failed {
+		add(check)
 	}
 
 	// 2. nft binary
@@ -1933,15 +1931,27 @@ func checkDoctorMemoryPool(poolBytes int64, templateMB int, memTotal uint64) doc
 }
 
 func checkDoctorDiskQuotaFS(cfg worker.NodeResourceConfig, statfsType func(string) (int64, error)) (doctorCheck, bool) {
+	if cfg.Disk == nil {
+		return doctorCheck{}, false
+	}
 	for _, path := range [...]string{cfg.Disk.Root, cfg.StateDir} {
-		if fsType, err := statfsType(path); err == nil && fsType == unix.BTRFS_SUPER_MAGIC {
-			return doctorCheck{
-				Name:   "disk_quota_filesystem",
-				Status: "warn",
-				Detail: "disk quota is enabled, but " + path + " is on unsupported btrfs",
-				Fix:    "Move the disk pool and resource state directories to XFS or ext4, or disable disk quota",
-			}, true
+		fsType, err := statfsType(path)
+		if err == nil && worker.SupportedDiskFilesystem(fsType) {
+			continue
 		}
+		check := doctorCheck{Name: "disk_quota_filesystem", Status: "fail", Required: true}
+		if err != nil {
+			check.Detail = "cannot verify disk quota filesystem at " + path + ": " + err.Error()
+			check.Fix = "Ensure both quota directories exist and are accessible to the service user"
+		} else {
+			name := fmt.Sprintf("filesystem type %#x", fsType)
+			if fsType == unix.BTRFS_SUPER_MAGIC {
+				name = "btrfs"
+			}
+			check.Detail = "disk quota is enabled, but " + path + " is on unsupported " + name
+			check.Fix = "Move the disk pool and resource state directories to XFS, ext4 or tmpfs, or disable disk quota"
+		}
+		return check, true
 	}
 	return doctorCheck{}, false
 }

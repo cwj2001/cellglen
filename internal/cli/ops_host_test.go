@@ -375,6 +375,10 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 	}
 	var probedNoDir string
 	envNoDir, _, _, _ := healthyDoctorEnv(t, initDir)
+	envNoDir.statfsType = func(path string) (int64, error) {
+		t.Fatalf("probed disk quota without a configured disk pool: %s", path)
+		return 0, nil
+	}
 	envNoDir.probeReflink = func(dir string) error {
 		probedNoDir = dir
 		return nil
@@ -473,20 +477,65 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 		t.Fatalf("expected friendly reflink sparse-copy warn check in %+v", resExt4.Checks)
 	}
 
-	// CoW capability does not make btrfs a supported disk quota filesystem.
-	envBtrfs, _, _, _ := healthyDoctorEnv(t, initDir)
-	envBtrfs.statfsType = func(path string) (int64, error) {
-		if path == filepath.Join(initDir, "resources") {
-			return unix.BTRFS_SUPER_MAGIC, nil
+	// Both storage roots must be supported, independently of reflink support.
+	for _, tc := range []struct {
+		name, dir string
+		fs        int64
+		err       error
+		allowed   bool
+	}{
+		{"xfs", "home", unix.XFS_SUPER_MAGIC, nil, true},
+		{"ext4", "resources", unix.EXT4_SUPER_MAGIC, nil, true},
+		{"tmpfs", "resources", unix.TMPFS_MAGIC, nil, true},
+		{"btrfs", "resources", unix.BTRFS_SUPER_MAGIC, nil, false},
+		{"overlay", "home", unix.OVERLAYFS_SUPER_MAGIC, nil, false},
+		{"unknown", "resources", 0x12345678, nil, false},
+		{"unreadable", "home", 0, os.ErrPermission, false},
+	} {
+		t.Run("disk quota on "+tc.name, func(t *testing.T) {
+			env, _, _, _ := healthyDoctorEnv(t, initDir)
+			target := filepath.Join(initDir, tc.dir)
+			env.statfsType = func(path string) (int64, error) {
+				if path == target {
+					return tc.fs, tc.err
+				}
+				return unix.EXT4_SUPER_MAGIC, nil
+			}
+			res := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, env)
+			if res.OK != tc.allowed || !tc.allowed && !slices.ContainsFunc(res.Checks, func(c doctorCheck) bool {
+				return c.Name == "disk_quota_filesystem" && c.Required && c.Status == "fail" && c.Fix != "" &&
+					strings.Contains(c.Detail, target) && (tc.name != "btrfs" || strings.Contains(c.Detail, "btrfs"))
+			}) {
+				t.Fatalf("quota readiness for %s: %+v", tc.name, res)
+			}
+		})
+	}
+
+	t.Run("unsupported quota stops up before template build", func(t *testing.T) {
+		doctor, _, _, _ := healthyDoctorEnv(t, initDir)
+		doctor.statfsType = func(string) (int64, error) { return unix.OVERLAYFS_SUPER_MAGIC, nil }
+		up, st := newFakeUpEnv(0, "alice")
+		st.metas[filepath.Join(initDir, "config", "sandboxd.json")] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: 1001}
+		up.runAsUser = func(_ context.Context, _ upServiceUser, _ string, args []string, _, _ io.Writer) error {
+			if args[0] != "doctor" {
+				t.Fatalf("unexpected step %v", args)
+			}
+			opts, _, err := parseDoctorArgs(args[1:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !executeDoctor(opts, doctor).OK {
+				return errors.New("host not ready")
+			}
+			return nil
 		}
-		return unix.EXT4_SUPER_MAGIC, nil
-	}
-	resBtrfs := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, envBtrfs)
-	if !slices.ContainsFunc(resBtrfs.Checks, func(c doctorCheck) bool {
-		return c.Name == "disk_quota_filesystem" && c.Status == "warn" && strings.Contains(c.Detail, "btrfs")
-	}) {
-		t.Fatalf("doctor missed disk quota on btrfs: %+v", resBtrfs.Checks)
-	}
+		var out bytes.Buffer
+		exit := runUpWithEnv(t.Context(), []string{"--dir", initDir, "--enable-disk-quota"}, "json", &out, io.Discard, up)
+		if exit != 1 || !strings.Contains(out.String(), "doctor_failed") ||
+			!slices.Equal(st.rootCalls, []string{"artifacts:/opt/cellglen", "host:" + initDir}) {
+			t.Fatalf("unsupported quota proceeded to build: exit=%d steps=%v output=%s", exit, st.rootCalls, out.String())
+		}
+	})
 
 	// 3. Individual required failure cases set OK=false with actionable fix.
 	for _, tc := range []struct {
