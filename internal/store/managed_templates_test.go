@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +57,97 @@ func TestManagedTemplateTransactions(t *testing.T) {
 			t.Fatalf("another controller's restart interrupted a live build: %+v, %v", got, err)
 		}
 	})
+}
+
+func TestManagedTemplateRemovalWorkSurvivesRestartAndNameReuse(t *testing.T) {
+	t.Run("SQLite", func(t *testing.T) {
+		dir := localTestDir(t)
+		open := func() *Store {
+			db, err := OpenLocal(t.Context(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { db.Close() })
+			return db
+		}
+		db := open()
+		testTemplateRemovalWork(t, db, func() *Store {
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return open()
+		})
+	})
+	t.Run("PostgreSQL", func(t *testing.T) {
+		db, cfg := privateStore(t)
+		testTemplateRemovalWork(t, db, func() *Store {
+			cfg.DataDir = localTestDir(t)
+			peer, err := Open(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { peer.Close() })
+			return peer
+		})
+	})
+}
+
+func testTemplateRemovalWork(t *testing.T, db *Store, open func() *Store) {
+	t.Helper()
+	ctx := t.Context()
+	rec := templateReservation("runtime", "python")
+	rec.Status, rec.ManifestSHA256 = templatebuild.StatusReady, strings.Repeat("a", 64)
+	rec.SyncedNodes = []string{"legacy-decommissioned"}
+	if err := db.ReserveTemplate(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateTemplateBuild(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []string{"joined-later", "online"} {
+		if err := db.RecordTemplateInstall(ctx, rec, node); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deleting, err := db.BeginTemplateDelete(ctx, rec.Spec.TemplateID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordTemplateInstall(ctx, rec, "late-stale-sync"); !errors.Is(err, templatebuild.ErrConflict) {
+		t.Fatalf("install started after delete took ownership: %v", err)
+	}
+	pending, err := db.RecordTemplateRemovals(ctx, deleting, map[string]bool{"online": true}, []string{"fenced"})
+	slices.Sort(pending)
+	if err != nil || !slices.Equal(pending, []string{"fenced", "joined-later", "legacy-decommissioned"}) {
+		t.Fatalf("wrong removal work set: %v, %v", pending, err)
+	}
+	if err := db.CompleteTemplateDelete(ctx, deleting); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	replacement := rec
+	replacement.BuildID = "replacement"
+	if err := db.ReserveTemplate(ctx, replacement); err != nil {
+		t.Fatal(err)
+	}
+	want := templatebuild.TemplateRemoval{TemplateID: rec.Spec.TemplateID, BuildID: rec.BuildID}
+	for _, node := range pending {
+		work, err := db.PendingTemplateRemovals(ctx, node)
+		if err != nil || !slices.Equal(work, []templatebuild.TemplateRemoval{want}) {
+			t.Fatalf("reopened replay for %s != %v: %v, %v", node, want, work, err)
+		}
+	}
+	if err := db.AcknowledgeTemplateRemoval(ctx, "fenced", want); err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []string{"fenced", "online", "late-stale-sync"} {
+		if work, err := db.PendingTemplateRemovals(ctx, node); err != nil || len(work) != 0 {
+			t.Fatalf("unexpected replay work for %s: %v, %v", node, work, err)
+		}
+	}
+	if got, err := db.LookupTemplate(ctx, replacement.Spec.Alias); err != nil || got.BuildID != replacement.BuildID {
+		t.Fatalf("old replay affected replacement reservation: %+v %v", got, err)
+	}
 }
 
 func testManagedTemplates(t *testing.T, a, b *Store) {

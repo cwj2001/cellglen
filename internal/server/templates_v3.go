@@ -469,6 +469,9 @@ func (s *sandboxGateway) visibleTemplates(ctx context.Context, includeUninstalle
 	}
 	s.managedNamesMu.RLock()
 	catalog.Templates = slices.DeleteFunc(catalog.Templates, func(entry templateCatalogEntry) bool {
+		if entry.degradedOnly && !includeUninstalled {
+			return true
+		}
 		rec := builds[entry.TemplateID]
 		if rec != nil {
 			return rec.Status != templatebuild.StatusReady || rec.Spec.TemplateID != entry.TemplateID || rec.ManifestSHA256 != entry.ManifestSHA256
@@ -547,16 +550,46 @@ func (s *sandboxGateway) refreshNodeCatalog(ctx context.Context, n *executionNod
 		if matched {
 			return nil
 		}
-		if !superseded || installed == nil {
+		if !superseded {
 			break
 		}
 	}
 	return nodeagent.ErrConflict
 }
 
+func (s *sandboxGateway) syncTemplateOnNode(ctx context.Context, n *executionNode, service nodeagent.TemplateSyncService, rec templatebuild.BuildRecord) string {
+	if metadata, ok := s.templateMetadata.(templateNodeWorkStore); ok {
+		if err := metadata.RecordTemplateInstall(ctx, rec, n.config.ID); err != nil {
+			return "template_publication_unavailable"
+		}
+	}
+	req := nodeagent.TemplateSyncRequest{TemplateID: rec.Spec.TemplateID, BuildID: rec.BuildID, ManifestSHA256: rec.ManifestSHA256, BundleSHA256: rec.BundleSHA256}
+	installed, err := service.SyncTemplate(ctx, req)
+	if err != nil {
+		var refusal *nodeagent.Error
+		if errors.As(err, &refusal) {
+			return refusal.Code
+		}
+		return "template_sync_failed"
+	}
+	if installed.TemplateID != req.TemplateID || installed.ManifestSHA256 != req.ManifestSHA256 {
+		return "template_catalog_mismatch"
+	}
+	if err := s.refreshNodeCatalog(ctx, n, &installed); err != nil {
+		return "template_catalog_unavailable"
+	}
+	observed, ok := s.router.nodeTemplate(n, req.TemplateID)
+	if !ok || !installed.Equal(observed) {
+		return "template_catalog_mismatch"
+	}
+	return ""
+}
+
 func (s *sandboxGateway) syncTemplateToCluster(ctx context.Context, rec templatebuild.BuildRecord) ([]string, map[string]string, error) {
 	nodes := s.router.nodes()
-	req := nodeagent.TemplateSyncRequest{TemplateID: rec.Spec.TemplateID, BuildID: rec.BuildID, ManifestSHA256: rec.ManifestSHA256, BundleSHA256: rec.BundleSHA256}
+	s.router.mu.RLock()
+	nodes = slices.DeleteFunc(nodes, func(n *executionNode) bool { return s.skipTemplateNode(n) })
+	s.router.mu.RUnlock()
 	failures := make([]string, len(nodes))
 	startup.For(len(nodes), 4, func(i int) {
 		n := nodes[i]
@@ -565,27 +598,23 @@ func (s *sandboxGateway) syncTemplateToCluster(ctx context.Context, rec template
 			failures[i] = "template_sync_unsupported"
 			return
 		}
-		installed, err := service.SyncTemplate(ctx, req)
+		ctx, unlock, err := s.router.lockTemplateNode(ctx, n)
 		if err != nil {
-			failures[i] = "template_sync_failed"
-			var refusal *nodeagent.Error
-			if errors.As(err, &refusal) {
-				failures[i] = refusal.Code
+			failures[i] = "template_node_unavailable"
+			return
+		}
+		defer unlock()
+		s.router.mu.RLock()
+		job, replay := templateCatchupJob{n, n.templateCatchup.generation}, n.templateCatchup.replay
+		s.router.mu.RUnlock()
+		if replay {
+			metadata := s.templateMetadata.(templateNodeWorkStore)
+			if err := s.replayManagedTemplateRemovals(ctx, metadata, job); err != nil {
+				failures[i] = "template_removal_replay_pending"
+				return
 			}
-			return
 		}
-		if installed.TemplateID != req.TemplateID || installed.ManifestSHA256 != req.ManifestSHA256 {
-			failures[i] = "template_catalog_mismatch"
-			return
-		}
-		if err := s.refreshNodeCatalog(ctx, n, &installed); err != nil {
-			failures[i] = "template_catalog_unavailable"
-			return
-		}
-		observed, ok := s.router.nodeTemplate(n, req.TemplateID)
-		if !ok || !installed.Equal(observed) {
-			failures[i] = "template_catalog_mismatch"
-		}
+		failures[i] = s.syncTemplateOnNode(ctx, n, service, rec)
 	})
 	synced := make([]string, 0, len(nodes))
 	syncErrors := make(map[string]string)
@@ -648,50 +677,86 @@ func (s *sandboxGateway) skipTemplateNode(n *executionNode) bool {
 func (s *sandboxGateway) removeTemplateFromCluster(ctx context.Context, rec templatebuild.BuildRecord) error {
 	id := rec.Spec.TemplateID
 	nodes := s.router.nodes()
-	targets := make([]nodeagent.TemplateSyncService, len(nodes))
-	// The aggregate list intentionally tolerates partial outages. Deletion
-	// requires a complete page chain from every node before the first removal.
-	err := startup.Check(len(nodes), 4, func(i int) error {
+	type preflight struct {
+		err     error
+		service nodeagent.TemplateSyncService
+		skipped bool
+	}
+	checks := make([]preflight, len(nodes))
+	// Require a complete page chain from every unfenced owner before the
+	// first removal. Pin each preflight and mutation to the same transport.
+	startup.For(len(nodes), 4, func(i int) {
 		n := nodes[i]
-		instances, err := s.router.nodeCatalog(ctx, n.config.ID)
+		s.router.mu.RLock()
+		skip := s.skipTemplateNode(n)
+		s.router.mu.RUnlock()
+		if skip {
+			checks[i].skipped = true
+			return
+		}
+		checks[i].service, checks[i].err = s.preflightTemplateRemoval(ctx, n, rec)
+	})
+	reachable := make(map[string]bool, len(nodes))
+	var skipped []string
+	s.router.mu.RLock()
+	for i, n := range nodes {
+		if checks[i].skipped || s.skipTemplateNode(n) {
+			skipped = append(skipped, n.config.ID)
+			checks[i].service = nil
+		} else if checks[i].err != nil {
+			s.router.mu.RUnlock()
+			return templatebuild.MarkDeleteNoEffect(checks[i].err)
+		} else {
+			reachable[n.config.ID] = true
+		}
+	}
+	s.router.mu.RUnlock()
+
+	var mutated atomic.Bool
+	if metadata, ok := s.templateMetadata.(templateNodeWorkStore); ok {
+		pending, err := metadata.RecordTemplateRemovals(ctx, rec, reachable, skipped)
+		if err != nil {
+			return err // A canceled commit can be ambiguous; do not republish.
+		}
+		if len(pending) > 0 {
+			mutated.Store(true)
+			s.router.mu.Lock()
+			for _, node := range pending {
+				if n := s.router.byID[node]; n != nil {
+					s.router.queueManagedTemplates(n)
+					s.router.updateEligible(n)
+				}
+			}
+			s.router.mu.Unlock()
+		}
+	} else if len(skipped) > 0 {
+		return templatebuild.MarkDeleteNoEffect(errors.New("cannot record fenced template removals"))
+	}
+
+	err := startup.Check(len(nodes), 4, func(i int) error {
+		service := checks[i].service
+		if service == nil {
+			return nil
+		}
+		n := nodes[i]
+		ctx, unlock, err := s.router.lockTemplateNode(ctx, n)
 		if err != nil {
 			return err
 		}
-		for _, instance := range instances {
-			if instance.TemplateID == id {
-				return templatebuild.ErrTemplateInUse
-			}
-		}
-		if err := s.refreshNodeCatalog(ctx, n, nil); err != nil {
-			return err
-		}
-		// A missing cache can hide a registration and its retained forks
-		// from Info. Only the node's journal can prove absence.
-		if service, ok := n.service.(nodeagent.TemplateSyncService); ok {
-			targets[i] = service
-			return nil
-		}
-		s.router.mu.RLock()
-		present := slices.ContainsFunc(n.info.TemplateCatalog, func(t nodeagent.TemplateInfo) bool {
-			return t.TemplateID == id
-		})
-		s.router.mu.RUnlock()
-		if present || slices.Contains(rec.SyncedNodes, n.config.ID) {
-			return errors.New("node does not support template removal")
-		}
-		return nil
-	})
-	if err != nil {
-		return templatebuild.MarkDeleteNoEffect(err)
-	}
-	var mutated atomic.Bool
-	err = startup.Check(len(nodes), 4, func(i int) error {
-		if targets[i] == nil {
-			return nil
-		}
+		defer unlock()
 		// The node checks its journal again under the admission lock, closing
 		// the race with a new sandbox after the controller preflight.
-		err := targets[i].RemoveTemplate(ctx, id)
+		if exact, ok := service.(nodeagent.TemplateBuildRemovalService); ok {
+			err = exact.RemoveTemplateBuild(ctx, id, rec.BuildID)
+			var refusal *nodeagent.Error
+			if errors.As(err, &refusal) && refusal.Code == "invalid_request" {
+				// The deleting reservation still owns the ID. Unlike replay,
+				// an older node can safely remove by name during this phase.
+				err = service.RemoveTemplate(ctx, id)
+			}
+		} else {
+			err = service.RemoveTemplate(ctx, id)
+		}
 		if errors.Is(err, nodeagent.ErrNotFound) {
 			return nil
 		}
@@ -705,10 +770,40 @@ func (s *sandboxGateway) removeTemplateFromCluster(ctx context.Context, rec temp
 			}
 			return err
 		}
-		return s.refreshNodeCatalog(ctx, nodes[i], nil)
+		return s.refreshNodeCatalog(ctx, n, nil)
 	})
 	if err != nil && !mutated.Load() {
 		return templatebuild.MarkDeleteNoEffect(err)
 	}
 	return err
+}
+
+func (s *sandboxGateway) preflightTemplateRemoval(ctx context.Context, n *executionNode, rec templatebuild.BuildRecord) (nodeagent.TemplateSyncService, error) {
+	id := rec.Spec.TemplateID
+	instances, err := n.instanceCatalog(ctx, nodeagent.CatalogRequest{Limit: 1000})
+	if err != nil {
+		return nil, err
+	}
+	for _, instance := range instances {
+		if instance.TemplateID == id {
+			return nil, templatebuild.ErrTemplateInUse
+		}
+	}
+	if err := s.refreshNodeCatalog(ctx, n, nil); err != nil {
+		return nil, err
+	}
+	// A missing cache can hide a registration and its retained forks
+	// from Info. Only the node's journal can prove absence.
+	if service, ok := n.service.(nodeagent.TemplateSyncService); ok {
+		return service, nil
+	}
+	s.router.mu.RLock()
+	present := slices.ContainsFunc(n.info.TemplateCatalog, func(t nodeagent.TemplateInfo) bool {
+		return t.TemplateID == id
+	})
+	s.router.mu.RUnlock()
+	if present || slices.Contains(rec.SyncedNodes, n.config.ID) {
+		return nil, errors.New("node does not support template removal")
+	}
+	return nil, nil
 }

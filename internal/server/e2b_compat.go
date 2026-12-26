@@ -658,7 +658,11 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	out := make([]map[string]any, 0, len(catalog.Templates))
+	v3 := r.URL.Path == "/v3/templates"
 	for _, entry := range catalog.Templates {
+		if entry.degradedOnly && !v3 {
+			continue
+		}
 		buildID, alias := entry.ManifestSHA256, entry.TemplateID
 		created, updated := now, now
 		if build, ok := builds[entry.TemplateID]; ok && build.ManifestSHA256 == entry.ManifestSHA256 {
@@ -668,7 +672,7 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 		if buildID == "" {
 			buildID = entry.TemplateID
 		}
-		out = append(out, map[string]any{
+		row := map[string]any{
 			"templateID":    entry.TemplateID,
 			"buildID":       buildID,
 			"cpuCount":      entry.CPUCount,
@@ -686,7 +690,15 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 			"buildCount":    1,
 			"buildStatus":   "uploaded",
 			"envdVersion":   "0.10.0+cellglen.native1",
-		})
+		}
+		if v3 && entry.LoadError != "" {
+			row["loadError"] = entry.LoadError
+			row["unavailableNodes"] = entry.UnavailableNodes
+			if entry.degradedOnly {
+				row["buildStatus"] = "error"
+			}
+		}
+		out = append(out, row)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -714,7 +726,7 @@ func (s *sandboxGateway) e2bTemplateAlias(w http.ResponseWriter, r *http.Request
 		alias = rec.Spec.TemplateID
 	}
 	for _, entry := range catalog.Templates {
-		if entry.TemplateID == alias {
+		if entry.TemplateID == alias && !entry.degradedOnly {
 			writeJSON(w, http.StatusOK, map[string]any{"templateID": entry.TemplateID, "public": true, "readyNodes": entry.ReadyNodes})
 			return
 		}

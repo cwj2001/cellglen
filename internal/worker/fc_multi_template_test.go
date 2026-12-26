@@ -261,6 +261,35 @@ func TestFirecrackerLoadMultipleTemplatesAndPreEffectRefusal(t *testing.T) {
 	}
 }
 
+func TestFirecrackerIsolatesCorruptStaticTemplate(t *testing.T) {
+	cfg, _, _ := multiTemplateConfigFixture(t)
+	corrupt := cfg.Templates[0]
+	if err := os.WriteFile(filepath.Join(corrupt.Dir, "snapshot.state"), []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	load := loadFCJailConfig
+	t.Cleanup(func() { loadFCJailConfig = load })
+	loadFCJailConfig = func(string) (firecracker.JailConfig, error) {
+		return firecracker.JailConfig{Home: cfg.Home, Firecracker: cfg.Firecracker, Kernel: cfg.Kernel, NodeUID: os.Getuid(), StateDir: cfg.Home, Slots: 1}, nil
+	}
+	engine, err := NewFirecracker(cfg, &NodeResources{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, failed := engine.TemplateCatalog(), engine.FailedStaticTemplates()
+	if len(entries) != 1 || entries[0].ID != "small" || len(failed) != 1 || failed[0] != corrupt.ID {
+		t.Fatalf("good/bad template isolation failed: ready=%+v failed=%v", entries, failed)
+	}
+	if _, ok := engine.registeredTemplate(corrupt.ID); ok {
+		t.Fatal("corrupt template became a valid provisioning source")
+	}
+	cfg.TemplateDir, cfg.Templates = corrupt.Dir, nil
+	cfg.CPUCount, cfg.MemoryMB, cfg.DiskSizeMB = corrupt.CPUCount, corrupt.MemoryMB, corrupt.DiskSizeMB
+	if _, err := NewFirecracker(cfg, &NodeResources{}); err == nil {
+		t.Fatal("single-template startup accepted corrupt restore artifacts")
+	}
+}
+
 func TestFirecrackerMultiTemplateValidationOrder(t *testing.T) {
 	c, small, _ := multiTemplateConfigFixture(t)
 	loaded, err := loadFCTemplates(c)

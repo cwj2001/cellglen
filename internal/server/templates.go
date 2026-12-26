@@ -6,17 +6,21 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
 type templateCatalogEntry struct {
-	TemplateID     string `json:"templateID"`
-	Default        bool   `json:"default,omitempty"`
-	CPUCount       int    `json:"cpuCount"`
-	MemoryMB       int    `json:"memoryMB"`
-	DiskSizeMB     int    `json:"diskSizeMB"`
-	ManifestSHA256 string `json:"manifestSHA256,omitempty"`
-	ReadyNodes     int    `json:"readyNodes"`
-	managed        bool
+	TemplateID       string `json:"templateID"`
+	Default          bool   `json:"default,omitempty"`
+	CPUCount         int    `json:"cpuCount"`
+	MemoryMB         int    `json:"memoryMB"`
+	DiskSizeMB       int    `json:"diskSizeMB"`
+	ManifestSHA256   string `json:"manifestSHA256,omitempty"`
+	ReadyNodes       int    `json:"readyNodes"`
+	LoadError        string `json:"loadError,omitempty"`
+	UnavailableNodes int    `json:"unavailableNodes,omitempty"`
+	managed          bool
+	degradedOnly     bool
 }
 
 type templateCatalogResponse struct {
@@ -36,11 +40,27 @@ func (d *executionRouter) templateCatalog(defaultTemplateID string) templateCata
 	complete := true
 	now := time.Now()
 	entries := make(map[key]*templateCatalogEntry)
+	type loadFailures struct {
+		count    int
+		reported bool
+	}
+	var degraded map[key]loadFailures
 	for _, n := range d.byID {
 		if !n.capabilityObserved {
 			complete = false
 		}
 		eligible := n.capabilityObserved && n.schedulingReady() && !n.seen.IsZero() && now.Sub(n.seen) < d.lease && n.heartbeat.Accepting
+		for _, t := range n.info.TemplateCatalog {
+			if t.LoadError != "" {
+				if degraded == nil {
+					degraded = make(map[key]loadFailures)
+				}
+				k := key{templateID: t.TemplateID, profile: t.Profile}
+				count := degraded[k]
+				count.count++
+				degraded[k] = count
+			}
+		}
 		for _, t := range n.templates() {
 			k := key{templateID: t.TemplateID, manifestSHA256: t.ManifestSHA256, profile: t.Profile}
 			entry := entries[k]
@@ -62,8 +82,22 @@ func (d *executionRouter) templateCatalog(defaultTemplateID string) templateCata
 		}
 	}
 	out := make([]templateCatalogEntry, 0, len(entries))
-	for _, entry := range entries {
+	for k, entry := range entries {
+		k.manifestSHA256 = ""
+		if failures, ok := degraded[k]; ok && !entry.managed {
+			entry.LoadError, entry.UnavailableNodes = nodeagent.TemplateArtifactsInvalid, failures.count
+			failures.reported = true
+			degraded[k] = failures
+		}
 		out = append(out, *entry)
+	}
+	for k, failures := range degraded {
+		if !failures.reported {
+			out = append(out, templateCatalogEntry{
+				TemplateID: k.templateID, CPUCount: k.profile.CPUCount, MemoryMB: k.profile.MemoryMB, DiskSizeMB: k.profile.DiskSizeMB,
+				LoadError: nodeagent.TemplateArtifactsInvalid, UnavailableNodes: failures.count, degradedOnly: true,
+			})
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].TemplateID != out[j].TemplateID {

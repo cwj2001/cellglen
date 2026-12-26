@@ -1,0 +1,180 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
+)
+
+type catchupGatedNode struct {
+	nodeagent.Service
+	nodeagent.TemplateSyncService
+	nodeagent.TemplateBuildRemovalService
+	replayStarted chan<- templatebuild.TemplateRemoval
+	syncStarted   chan<- nodeagent.TemplateSyncRequest
+	allowReplay   <-chan struct{}
+	allowSync     <-chan struct{}
+}
+
+func (n *catchupGatedNode) RemoveTemplateBuild(ctx context.Context, id, buildID string) error {
+	select {
+	case n.replayStarted <- templatebuild.TemplateRemoval{TemplateID: id, BuildID: buildID}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-n.allowReplay:
+		return n.TemplateBuildRemovalService.RemoveTemplateBuild(ctx, id, buildID)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (n *catchupGatedNode) SyncTemplate(ctx context.Context, req nodeagent.TemplateSyncRequest) (nodeagent.TemplateInfo, error) {
+	select {
+	case n.syncStarted <- req:
+	case <-ctx.Done():
+		return nodeagent.TemplateInfo{}, ctx.Err()
+	}
+	select {
+	case <-n.allowSync:
+		return n.TemplateSyncService.SyncTemplate(ctx, req)
+	case <-ctx.Done():
+		return nodeagent.TemplateInfo{}, ctx.Err()
+	}
+}
+
+func receiveTemplateEvent[T any](t *testing.T, events <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-events:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for template work")
+		var zero T
+		return zero
+	}
+}
+
+func TestFencedTemplateDeletionReplaysBeforeSchedulingAndReconnectCatchesUp(t *testing.T) {
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	for _, id := range []string{"retired", "wanted"} {
+		build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"`+id+`","image":"alpine"}`, nil, 202)
+		awaitOnlineTemplate(t, f, build, "ready")
+	}
+	app, d := f.app, f.app.router
+	n := d.nodes()[0]
+	syncer := n.service.(nodeagent.TemplateSyncService)
+	if err := syncer.RemoveTemplate(t.Context(), "wanted"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.nodeTemplate(n, "wanted"); !ok {
+		t.Fatal("fixture must retain the stale pre-disconnect catalog")
+	}
+	d.mu.Lock()
+	n.registryFencedAt = time.Now()
+	d.updateEligible(n)
+	d.mu.Unlock()
+	retired, err := app.templateBuilds.GetTemplate(t.Context(), "retired")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.request(f.public, "DELETE", "/v3/templates/retired", "", nil, 204)
+	if _, ok := d.nodeTemplate(n, "retired"); !ok {
+		t.Fatal("deletion contacted fenced owner instead of recording replay")
+	}
+	metadata := app.policy.db
+	pending, err := metadata.PendingTemplateRemovals(t.Context(), n.config.ID)
+	if err != nil || len(pending) != 1 || pending[0].BuildID != retired.BuildID {
+		t.Fatalf("missing durable work after successful deletion: %v %v", pending, err)
+	}
+
+	replayStarted, allowReplay := make(chan templatebuild.TemplateRemoval), make(chan struct{})
+	syncStarted, allowSync := make(chan nodeagent.TemplateSyncRequest), make(chan struct{})
+	gated := &catchupGatedNode{
+		Service: n.service, TemplateSyncService: syncer, TemplateBuildRemovalService: n.service.(nodeagent.TemplateBuildRemovalService),
+		replayStarted: replayStarted, syncStarted: syncStarted, allowReplay: allowReplay, allowSync: allowSync,
+	}
+	d.mu.Lock()
+	n.service = gated
+	d.mu.Unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); app.background.Wait() })
+	app.startManagedTemplateCatchup(ctx)
+
+	// Model transport reconnection without first delivering a new Info catalog.
+	d.mu.Lock()
+	n.registryFencedAt = time.Time{}
+	n.seen = time.Now().Add(-2 * d.lease)
+	h := n.heartbeat
+	d.mu.Unlock()
+	if err := d.observe(h); err != nil {
+		t.Fatal(err)
+	}
+	if item := receiveTemplateEvent(t, replayStarted); item != pending[0] {
+		t.Fatalf("replayed wrong removal: %+v", item)
+	}
+	if d.admits(n) {
+		t.Fatal("reconnecting node could schedule before acknowledging replay")
+	}
+	close(allowReplay)
+	if req := receiveTemplateEvent(t, syncStarted); req.TemplateID != "wanted" || req.ManifestSHA256 == "" {
+		t.Fatalf("reconnect did not pull missing publication: %+v", req)
+	}
+	if !d.admits(n) {
+		t.Fatal("a blocked active-template download prevented unrelated scheduling")
+	}
+	if _, found := d.nodeTemplate(n, "retired"); found {
+		t.Fatal("retired template is still in the scheduling catalog")
+	}
+	if work, err := metadata.PendingTemplateRemovals(t.Context(), n.config.ID); err != nil || len(work) != 0 {
+		t.Fatalf("successful replay was not acknowledged: %v %v", work, err)
+	}
+	close(allowSync)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, found := d.nodeTemplate(n, "wanted"); found {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pulled template was never admitted into the catalog")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestV3TemplateListSurfacesStaticDegradation(t *testing.T) {
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 0)
+	d, nodes := capacityTestRouter(t, 1)
+	f.app.router = d
+	n := nodes[0]
+	capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+		info.Placement = nil
+		info.TemplateCatalog = []nodeagent.TemplateInfo{
+			{TemplateID: "corrupt", Profile: d.defaultProfile, LoadError: nodeagent.TemplateArtifactsInvalid, Managed: new(false)},
+			{TemplateID: "test", Profile: imagespec.Profile{CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256}, ManifestSHA256: strings.Repeat("a", 64), Ready: true, Managed: new(false)},
+		}
+		info.Heartbeat.ReadyTemplates = []string{"test"}
+		info.Conditions = []nodeagent.NodeConditionReport{{Type: nodeagent.NodeConditionTemplateDegraded, Status: nodeagent.ConditionTrue, Reason: nodeagent.TemplateArtifactsInvalid}}
+	})
+	resp, raw := doE2BReq(t, f.server, f.key, "GET", "/v3/templates", "")
+	var entries []templateCatalogEntry
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &entries) != nil || len(entries) != 2 ||
+		entries[0].TemplateID != "corrupt" || entries[0].ReadyNodes != 0 || entries[0].UnavailableNodes != 1 || entries[0].LoadError != nodeagent.TemplateArtifactsInvalid ||
+		entries[1].TemplateID != "test" || entries[1].ReadyNodes != 1 {
+		t.Fatalf("unexpected catalog: %d %s", resp.StatusCode, raw)
+	}
+	if !d.admits(n) {
+		t.Fatal("isolated static failure blocked admission on the otherwise healthy node")
+	}
+	if _, ok := d.nodeTemplate(n, "corrupt"); ok {
+		t.Fatal("a corrupt template remained eligible for placement")
+	}
+}

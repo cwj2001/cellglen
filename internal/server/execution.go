@@ -23,29 +23,31 @@ const maxCreateAttempts = 2
 // executionRouter has no policy-store dependency. Its pinned owner directory
 // is a locator, never an authorization or lifecycle cache.
 type executionRouter struct {
-	mu               sync.RWMutex
-	byID             map[string]*executionNode
-	byTag            map[string]*executionNode
-	onInstall        func(*executionNode)
-	eligible         []*executionNode
-	next             uint64
-	lease            time.Duration
-	selections       []selectionHint
-	selectionIndex   map[uint64]int
-	nextSelection    uint64
-	placementProfile string
-	p2cDraw          func(int) int
-	nodeTaints       map[string][]NodeTaint
-	burst            *BurstPressureTracker
-	scoped           map[string]*scopedAdmission
-	defaultTemplate  string
-	defaultProfile   imagespec.Profile
-	placementOwners  []*executionNode
-	placementNext    int
-	cluster          string
-	closeOnce        sync.Once
-	closeCh          chan struct{}
-	closed           bool
+	mu                  sync.RWMutex
+	byID                map[string]*executionNode
+	byTag               map[string]*executionNode
+	onInstall           func(*executionNode)
+	eligible            []*executionNode
+	next                uint64
+	lease               time.Duration
+	selections          []selectionHint
+	selectionIndex      map[uint64]int
+	nextSelection       uint64
+	placementProfile    string
+	p2cDraw             func(int) int
+	nodeTaints          map[string][]NodeTaint
+	templateCatchupWake chan struct{}
+	templateSyncWake    chan struct{}
+	burst               *BurstPressureTracker
+	scoped              map[string]*scopedAdmission
+	defaultTemplate     string
+	defaultProfile      imagespec.Profile
+	placementOwners     []*executionNode
+	placementNext       int
+	cluster             string
+	closeOnce           sync.Once
+	closeCh             chan struct{}
+	closed              bool
 }
 type nodeRefreshFlight struct {
 	done      chan struct{}
@@ -86,6 +88,8 @@ type executionNode struct {
 	catalogGeneration      uint64 // last catalog validated by recordObservation
 	refreshFlight          *nodeRefreshFlight
 	catalogRefresh         chan struct{}
+	templateMutation       chan struct{}
+	templateCatchup        templateCatchupState
 	placement              placementObservation
 	placementOrdinal       int
 	cooldownUntil          time.Time
@@ -133,6 +137,7 @@ func (d *executionRouter) install(n *executionNode) error {
 	}
 	n.slot = -1
 	n.catalogRefresh = make(chan struct{}, 1)
+	n.templateMutation = make(chan struct{}, 1)
 	d.byID[n.config.ID], d.byTag[n.info.RouteTag] = n, n
 	if source, ok := n.service.(interface {
 		SetPlacementHintObserver(func(*nodeagent.PlacementCapacityHint, time.Duration))
@@ -150,6 +155,7 @@ func (d *executionRouter) install(n *executionNode) error {
 		n.setInfoConditions(n.info.Conditions)
 		n.info.Conditions = nil
 	}
+	d.queueManagedTemplates(n)
 	d.updateEligible(n)
 	if old != n && d.onInstall != nil {
 		d.onInstall(n)
@@ -169,7 +175,7 @@ func (n *executionNode) policyCustodyMatches(info *nodeagent.NodeInfo) bool {
 }
 
 func (n *executionNode) hasAnyTemplate() bool {
-	if n.config.TemplateID != "" {
+	if n.config.TemplateID != "" && len(n.info.TemplateCatalog) == 0 {
 		return true
 	}
 	for _, t := range n.info.TemplateCatalog {
@@ -606,11 +612,13 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 	d.acceptPlacement(n, info, start, time.Now())
 	n.info.Diagnostics = info.Diagnostics
 	n.info.RemoteHibernate = info.RemoteHibernate
+	now := time.Now()
+	d.templateObserved(n, now)
 	n.capabilityObserved = true
 	n.heartbeat = observedHeartbeat(h)
 	n.projectHardware(n.heartbeat.Hardware)
 	n.setInfoConditions(info.Conditions)
-	n.seen = time.Now()
+	n.seen = now
 	d.updateEligible(n)
 	return n.slot >= 0 && h.Accepting
 }
@@ -650,14 +658,16 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	if catalogChanged {
 		n.info.TemplateCatalog = slices.Clone(info.TemplateCatalog)
 	}
-	d.acceptPlacement(n, info, start, time.Now())
+	now := time.Now()
+	d.acceptPlacement(n, info, start, now)
+	d.templateObserved(n, now)
 	if info.PolicyVersion == n.info.PolicyVersion && info.PolicyVersion == n.policyVersion &&
 		info.DurableMaxInstances() == n.config.MaxInstances && info.MaxSnapshots == n.maxSnapshots {
 		if n.seen == start.seen && n.capabilityObserved == start.capabilityObserved {
 			n.heartbeat = observedHeartbeat(info.Heartbeat)
 			n.projectHardware(n.heartbeat.Hardware)
 			n.setInfoConditions(info.Conditions)
-			n.seen = time.Now()
+			n.seen = now
 		} else if catalogChanged {
 			// Preserve newer coarse admission evidence while replacing the ID
 			// projection together with its validated catalog.
@@ -772,9 +782,24 @@ func (d *executionRouter) observe(h core.NodeHeartbeat, conditions ...NodeCondit
 			return errors.New("node heartbeat advertises unknown template")
 		}
 	}
+	now := time.Now()
+	d.templateObserved(n, now)
 	n.heartbeat = observedHeartbeat(h)
+	n.projectHardware(n.heartbeat.Hardware)
+	// Template degradation comes from the authenticated Info catalog; older
+	// controllers reject new condition kinds on the unnegotiated push path.
+	var templateCondition NodeCondition
+	for _, condition := range n.conditions {
+		if condition.Type == NodeConditionTemplateDegraded {
+			templateCondition = condition
+			break
+		}
+	}
 	n.conditions = slices.Clone(conditions)
-	n.seen = time.Now()
+	if templateCondition.Type != "" && !slices.ContainsFunc(n.conditions, func(c NodeCondition) bool { return c.Type == NodeConditionTemplateDegraded }) {
+		n.conditions = append(n.conditions, templateCondition)
+	}
+	n.seen = now
 	d.updateEligible(n)
 	return nil
 }

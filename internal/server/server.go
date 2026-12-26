@@ -86,6 +86,7 @@ type Server struct {
 	cancel            context.CancelFunc
 	observeDone       chan struct{}
 	background        sync.WaitGroup
+	publicationMu     sync.Mutex
 	policyPublication *store.ConfigurationPublication
 	policyDone        chan struct{}
 	failover          *NodeFailoverController
@@ -236,6 +237,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if tcpListener != nil {
 		s.background.Go(func() { s.runTCPTLSListener(loopCtx, tcpListener, tcpConfig) })
 	}
+	s.startManagedTemplateCatchup(loopCtx)
 	go s.observeNodes(loopCtx)
 	s.background.Go(func() { s.refreshManagedTemplates(loopCtx) })
 	if s.volumes != nil {
@@ -308,6 +310,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /readyz", s.readyz)
 	mux.HandleFunc("POST /internal/nodes/heartbeat", s.managementInput(s.heartbeat))
 	mux.HandleFunc("GET /internal/nodes", s.adminNodes)
+	mux.HandleFunc("POST /internal/admin/publish-config", s.managementInput(s.publishConfig))
 	if s.registryAPI != nil {
 		s.registryAPI.RegisterRoutes(mux)
 	}

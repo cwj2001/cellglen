@@ -364,7 +364,161 @@ func (s *Store) AbortTemplateDelete(ctx context.Context, rec templatebuild.Build
 }
 
 func (s *Store) CompleteTemplateDelete(ctx context.Context, rec templatebuild.BuildRecord) error {
-	err := templateMutation(s.db.ExecContext(ctx, `DELETE FROM managed_templates
- WHERE template_id=$1 AND build_id=$2 AND status='deleting' AND owner_controller=$3`, rec.Spec.TemplateID, rec.BuildID, s.controller))
-	return s.templateChanged(rec, "", err)
+	defer s.lockLocalWrite()()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return databaseError(err)
+	}
+	defer tx.Rollback()
+	id := rec.Spec.TemplateID
+	if _, err := tx.ExecContext(ctx, `DELETE FROM managed_template_node_work
+ WHERE template_id=$1 AND build_id=$2 AND NOT remove_pending`, id, rec.BuildID); err != nil {
+		return databaseError(err)
+	}
+	if err := templateMutation(tx.ExecContext(ctx, `DELETE FROM managed_templates
+ WHERE template_id=$1 AND build_id=$2 AND status='deleting' AND owner_controller=$3`, id, rec.BuildID, s.controller)); err != nil {
+		return err
+	}
+	return s.templateChanged(rec, "", databaseError(tx.Commit()))
+}
+
+// RecordTemplateInstall pins an attempted installation before contacting the
+// node. It remembers nodes decommissioned after catch-up, and refuses stale work
+// once a delete or replacement owns the canonical name.
+func (s *Store) RecordTemplateInstall(ctx context.Context, rec templatebuild.BuildRecord, nodeID string) error {
+	defer s.lockLocalWrite()()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return databaseError(err)
+	}
+	defer tx.Rollback()
+	id := rec.Spec.TemplateID
+	var build string
+	err = tx.QueryRowContext(ctx, `SELECT build_id FROM managed_templates
+ WHERE template_id=$1 AND build_id=$2 AND manifest_sha256=$3 AND status IN ('building','ready')`+s.forUpdate(), id, rec.BuildID, rec.ManifestSHA256).Scan(&build)
+	if errors.Is(err, sql.ErrNoRows) {
+		return templatebuild.ErrConflict
+	}
+	if err != nil {
+		return databaseError(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO managed_template_node_work(node_id,template_id,build_id,remove_pending)
+ VALUES($1,$2,$3,false) ON CONFLICT(node_id,template_id,build_id) DO NOTHING`, nodeID, id, build); err != nil {
+		return databaseError(err)
+	}
+	return databaseError(tx.Commit())
+}
+
+// RecordTemplateRemovals converts skipped nodes to durable replay work while
+// the deleting build still owns the name. Already decommissioned nodes are
+// recovered from installation attempts and pre-upgrade sync receipts.
+func (s *Store) RecordTemplateRemovals(ctx context.Context, rec templatebuild.BuildRecord, reachable map[string]bool, skipped []string) ([]string, error) {
+	defer s.lockLocalWrite()()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, databaseError(err)
+	}
+	defer tx.Rollback()
+	id := rec.Spec.TemplateID
+	var owner string
+	err = tx.QueryRowContext(ctx, `SELECT owner_controller FROM managed_templates
+ WHERE template_id=$1 AND build_id=$2 AND status='deleting'`+s.forUpdate(), id, rec.BuildID).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && owner != s.controller {
+		return nil, templatebuild.ErrConflict
+	}
+	if err != nil {
+		return nil, databaseError(err)
+	}
+
+	pending := make(map[string]struct{}, len(skipped))
+	for _, node := range skipped {
+		pending[node] = struct{}{}
+	}
+	add := func(node string) {
+		if !reachable[node] {
+			pending[node] = struct{}{}
+		}
+	}
+	for _, node := range rec.SyncedNodes {
+		add(node)
+	}
+	for node := range rec.SyncErrors {
+		add(node)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT node_id,remove_pending FROM managed_template_node_work WHERE template_id=$1 AND build_id=$2`, id, rec.BuildID)
+	if err != nil {
+		return nil, databaseError(err)
+	}
+	for rows.Next() {
+		var node string
+		var alreadyPending bool
+		if err := rows.Scan(&node, &alreadyPending); err != nil {
+			rows.Close()
+			return nil, databaseError(err)
+		}
+		if alreadyPending {
+			pending[node] = struct{}{}
+		} else {
+			add(node)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, databaseError(err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, databaseError(err)
+	}
+	nodes := make([]string, 0, len(pending))
+	for node := range pending {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO managed_template_node_work(node_id,template_id,build_id,remove_pending)
+ VALUES($1,$2,$3,true) ON CONFLICT(node_id,template_id,build_id) DO UPDATE SET remove_pending=true`, node, id, rec.BuildID); err != nil {
+			return nil, databaseError(err)
+		}
+		nodes = append(nodes, node)
+	}
+	return nodes, databaseError(tx.Commit())
+}
+
+// PendingTemplateNodes avoids a per-node startup query and a temporary
+// scheduling outage for owners that have no outstanding deletion work.
+func (s *Store) PendingTemplateNodes(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT node_id FROM managed_template_node_work WHERE remove_pending`)
+	if err != nil {
+		return nil, databaseError(err)
+	}
+	defer rows.Close()
+	pending := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, databaseError(err)
+		}
+		pending[id] = true
+	}
+	return pending, databaseError(rows.Err())
+}
+
+func (s *Store) PendingTemplateRemovals(ctx context.Context, nodeID string) ([]templatebuild.TemplateRemoval, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT template_id,build_id FROM managed_template_node_work
+ WHERE node_id=$1 AND remove_pending ORDER BY template_id,build_id`, nodeID)
+	if err != nil {
+		return nil, databaseError(err)
+	}
+	defer rows.Close()
+	var work []templatebuild.TemplateRemoval
+	for rows.Next() {
+		var item templatebuild.TemplateRemoval
+		if err := rows.Scan(&item.TemplateID, &item.BuildID); err != nil {
+			return nil, databaseError(err)
+		}
+		work = append(work, item)
+	}
+	return work, databaseError(rows.Err())
+}
+
+func (s *Store) AcknowledgeTemplateRemoval(ctx context.Context, nodeID string, item templatebuild.TemplateRemoval) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM managed_template_node_work
+ WHERE node_id=$1 AND template_id=$2 AND build_id=$3 AND remove_pending`, nodeID, item.TemplateID, item.BuildID)
+	return databaseError(err)
 }

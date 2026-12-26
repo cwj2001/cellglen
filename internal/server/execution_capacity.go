@@ -56,6 +56,7 @@ func (d *executionRouter) observationFailed(n *executionNode, start nodeObservat
 	defer d.mu.Unlock()
 	if d.byID[n.config.ID] == n && n.observationGeneration == start.generation {
 		n.placement.info = nil
+		n.templateCatchup.disconnected = true
 	}
 }
 

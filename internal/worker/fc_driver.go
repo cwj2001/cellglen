@@ -141,7 +141,7 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 		return nil, e
 	}
 	c = c.normalized()
-	loaded, e := loadFCTemplatesWithQuota(c, resources)
+	loaded, e := loadFCStartupTemplates(c, resources, true)
 	if e != nil {
 		return nil, e
 	}
@@ -174,6 +174,9 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 		}
 	}
 	for _, entry := range loaded {
+		if entry.loadFailed {
+			continue
+		}
 		if _, err := f.sharedDrive(context.Background(), entry.manifest.BaseImageSHA256); err != nil {
 			return nil, err
 		}
@@ -187,6 +190,10 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 		f.templates = make(map[string]fcValidatedTemplate, len(loaded))
 		f.templateOrder = make([]string, 0, len(loaded))
 		for _, entry := range loaded {
+			if entry.loadFailed {
+				f.failedStaticTemplates = append(f.failedStaticTemplates, entry.id)
+				continue
+			}
 			f.templates[entry.id] = entry
 			f.templateOrder = append(f.templateOrder, entry.id)
 		}

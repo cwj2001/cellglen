@@ -327,7 +327,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		return a.syncTemplate(ctx, *q.TemplateSync)
 	}
 	if q.Operation == "templateRemove" {
-		return a.removeTemplate(ctx, q.ID)
+		return a.removeTemplate(ctx, q.ID, "")
+	}
+	if q.Operation == "templateRemoveBuild" {
+		return a.removeTemplate(ctx, q.ID, q.Key)
 	}
 	if q.Operation == "lifetimeSet" {
 		out := a.executeLifetime(ctx, q)

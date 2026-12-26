@@ -148,6 +148,8 @@ func (s *Server) applyNodeDirectory(ctx context.Context, snapshot NodeDirectoryS
 			n.registryFencedAt = time.Time{}
 			if fenced {
 				n.registryFencedAt = row.UpdatedAt
+			} else {
+				d.queueManagedTemplates(n)
 			}
 			d.updateEligible(n)
 		}
