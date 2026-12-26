@@ -273,7 +273,7 @@ func (a *Agent) runtimeSettings(p controlstreams.PolicyBundle, local *Config) (*
 					c.SandboxMetrics.JSONLPath = a.cfg.SandboxMetrics.JSONLPath
 				}
 			}
-			if o.EventSink != nil {
+			if o.EventSink != nil && !(a.local && a.cfg.EventSink == nil) {
 				c.EventSink = v.EventSink
 				// Stream 2 can tune delivery, but only startup selects host paths.
 				if next, pinned := c.EventSink, a.cfg.EventSink; next != nil && pinned != nil {
