@@ -25,8 +25,8 @@ func TestSandboxMetricsOffWithoutOptIn(t *testing.T) {
 	a := new(Agent)
 	for _, config := range []*observability.SandboxMetricsConfig{nil, {}, {JSONLPath: "/unused/private/samples.jsonl"}} {
 		a.cfg.SandboxMetrics = config
-		if err := a.startSandboxMetrics(); err != nil || a.sandboxMetrics != nil {
-			t.Fatalf("disabled telemetry initialized a sampler or writer: %v, %v", a.sandboxMetrics, err)
+		if err := a.startSandboxMetrics(); err != nil || a.runtimePolicy.sandboxMetrics.Load() != nil {
+			t.Fatalf("disabled telemetry initialized a sampler: %v", err)
 		}
 	}
 	a.cfg.SandboxMetrics = &observability.SandboxMetricsConfig{Enabled: true}

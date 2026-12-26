@@ -97,25 +97,10 @@ func normalizeResourceFields(c *NodeResourceConfig) error {
 		}
 		c.DiskIO = &limits
 	}
-	if c.StartupOverflow != nil {
-		p := *c.StartupOverflow
-		c.StartupOverflow = &p
-		if p.Mode == "" {
-			p.Mode = "queue"
-		}
-		if p.MaxWaitSeconds == 0 {
-			p.MaxWaitSeconds = 30
-		}
-		if p.Mode != "queue" && p.Mode != "reject" {
-			return errors.New("startupOverflow.mode must be queue or reject")
-		}
-		if p.MaxQueued < 0 || p.MaxQueued > 10000 || p.Mode == "queue" && p.MaxQueued == 0 {
-			return errors.New("startupOverflow.maxQueued must be between 0 and 10000, and positive in queue mode")
-		}
-		if p.MaxWaitSeconds < 1 || p.MaxWaitSeconds > 300 {
-			return errors.New("startupOverflow.maxWaitSeconds must be between 1 and 300")
-		}
-		*c.StartupOverflow = p
+	var err error
+	c.StartupOverflow, err = NormalizeStartupOverflow(c.StartupOverflow)
+	if err != nil {
+		return err
 	}
 	if c.StartupCPUMilliPerVCPU == 0 {
 		c.StartupCPUMilliPerVCPU = 1000

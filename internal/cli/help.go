@@ -102,8 +102,8 @@ Examples:
 const servePrimaryHelp = `Usage: cellglen serve ROLE -config FILE [OPTIONS]
 
 Run a foreground CellGlen daemon role (used by systemd units and direct foreground
-supervision). Handles SIGINT and SIGTERM cleanly. Leaf certificates and
-controller key hashes reload on SIGHUP and every minute.
+supervision). Handles SIGINT and SIGTERM cleanly. TLS and controller key
+hashes reload on SIGHUP and every minute. SIGHUP also reloads local policy.
 
 Roles:
   serve controller -config FILE [--version] [--publish-config --expected-revision N] [--shutdown-drain-delay DURATION]

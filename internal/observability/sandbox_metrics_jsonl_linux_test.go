@@ -79,6 +79,58 @@ func TestSandboxMetricsJSONLRetentionAndPrivateOutput(t *testing.T) {
 	}
 }
 
+func TestSandboxMetricsJSONLReloadSharesRotationCustody(t *testing.T) {
+	path := filepath.Join(sandboxMetricsTestDir(t), "samples.jsonl")
+	c := &SandboxMetricsConfig{Enabled: true, JSONLPath: path, MaxBytes: 256, MaxBackups: 2}
+	first, err := OpenSandboxMetricsSink(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	defer first.Close(ctx)
+
+	rejected := *c
+	rejected.MaxBytes = 32
+	discard, _, abort, err := first.PrepareJSONLReload(&rejected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abort()
+	if err := discard.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first.Emit(SandboxMetricsSample{SandboxID: "accepted-before-reload", TemplateID: "template"})
+
+	replacement := *c
+	replacement.MaxBytes = 512
+	next, commit, _, err := first.PrepareJSONLReload(&replacement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit()
+	defer next.Close(ctx)
+	if err := first.Close(ctx); err != nil || first.DroppedCount() != 0 {
+		t.Fatalf("old queue lost an accepted sample: %v, drops=%d", err, first.DroppedCount())
+	}
+	largeID := strings.Repeat("x", 240)
+	next.Emit(SandboxMetricsSample{SandboxID: largeID, TemplateID: "template"})
+	if err := next.Close(ctx); err != nil || next.DroppedCount() != 0 {
+		t.Fatalf("replacement did not take new retention settings: %v, drops=%d", err, next.DroppedCount())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), largeID) {
+		t.Fatalf("replacement did not write the pinned destination: %q, %v", data, err)
+	}
+	reopened, err := OpenSandboxMetricsSink(&replacement)
+	if err != nil {
+		t.Fatalf("closing both queues did not release directory custody: %v", err)
+	}
+	if err := reopened.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSandboxMetricsJSONLOversizedLineIsDroppedWithoutWriting(t *testing.T) {
 	path := filepath.Join(sandboxMetricsTestDir(t), "samples.jsonl")
 	sink, err := OpenSandboxMetricsSink(&SandboxMetricsConfig{Enabled: true, JSONLPath: path, MaxBytes: 32})

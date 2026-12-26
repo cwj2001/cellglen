@@ -18,3 +18,7 @@ func (*sandboxMetricsJSONL) write(context.Context, []SandboxMetricsSample) error
 }
 
 func (*sandboxMetricsJSONL) close() error { return nil }
+
+func (*sandboxMetricsJSONL) prepareReload(int64, int) (func(), func(), error) {
+	return nil, nil, errors.New("sandbox metrics JSONL requires Linux")
+}

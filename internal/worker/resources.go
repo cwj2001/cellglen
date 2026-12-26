@@ -76,6 +76,31 @@ type StartupOverflowConfig struct {
 	MaxWaitSeconds int    `json:"maxWaitSeconds"`
 }
 
+// NormalizeStartupOverflow checks an operator declaration without observing
+// the node. Nil selects the automatic queue.
+func NormalizeStartupOverflow(config *StartupOverflowConfig) (*StartupOverflowConfig, error) {
+	if config == nil {
+		return nil, nil
+	}
+	p := *config
+	if p.Mode == "" {
+		p.Mode = "queue"
+	}
+	if p.MaxWaitSeconds == 0 {
+		p.MaxWaitSeconds = 30
+	}
+	if p.Mode != "queue" && p.Mode != "reject" {
+		return nil, errors.New("startupOverflow.mode must be queue or reject")
+	}
+	if p.MaxQueued < 0 || p.MaxQueued > 10000 || p.Mode == "queue" && p.MaxQueued == 0 {
+		return nil, errors.New("startupOverflow.maxQueued must be between 0 and 10000, and positive in queue mode")
+	}
+	if p.MaxWaitSeconds < 1 || p.MaxWaitSeconds > 300 {
+		return nil, errors.New("startupOverflow.maxWaitSeconds must be between 1 and 300")
+	}
+	return &p, nil
+}
+
 // MaxSojourn is the wait limit after normalization. Only the automatic queue
 // keeps MaxWaitSeconds at zero to select the default limit and sojourn target.
 func (p StartupOverflowConfig) MaxSojourn() time.Duration {
@@ -193,6 +218,7 @@ type NodeResources struct {
 	committed, pending, cpu int64
 	startupMu               sync.Mutex
 	startupSnapshot         atomic.Pointer[startupPressure]
+	startupOverflow         atomic.Pointer[StartupOverflowConfig]
 	startupActive           int64
 	startupActiveCPU        int64
 	startupCapacity         int64
@@ -280,7 +306,33 @@ func StartupMemoryDemand(declaredBytes int64, percent int) int64 {
 func (n *NodeResources) StartupMemoryPercent() int { return n.cfg.StartupMemoryPercent }
 
 // StartupOverflow returns the normalized node-authoritative queue policy.
-func (n *NodeResources) StartupOverflow() StartupOverflowConfig { return *n.cfg.StartupOverflow }
+func (n *NodeResources) StartupOverflow() StartupOverflowConfig {
+	if p := n.startupOverflow.Load(); p != nil {
+		return *p
+	}
+	return *n.cfg.StartupOverflow
+}
+
+// PrepareStartupOverflow validates a replacement without changing either
+// queue. Existing waiters keep the time budget under which they were admitted.
+func (n *NodeResources) PrepareStartupOverflow(config *StartupOverflowConfig, override bool) (func(), error) {
+	var p *StartupOverflowConfig
+	if override {
+		var err error
+		p, err = NormalizeStartupOverflow(config)
+		if err != nil {
+			return nil, err
+		}
+		if p == nil {
+			p = n.automaticStartupOverflow()
+		}
+	}
+	return func() { n.startupOverflow.Store(p) }, nil
+}
+
+func (n *NodeResources) automaticStartupOverflow() *StartupOverflowConfig {
+	return &StartupOverflowConfig{Mode: "queue", MaxQueued: min(10000, defaultStartupQueueWaves*n.MaxConcurrentStarts())}
+}
 
 // MaxConcurrentStarts is the pipeline limit for one-vCPU starts. The pipeline
 // is independent of the authoritative FIFO for actual resource reservations.
@@ -307,9 +359,9 @@ func (n *NodeResources) AcquireStartupSlot(ctx context.Context, cpuMilli int64) 
 		return nil, err
 	}
 	perCPU := max(1, n.cfg.StartupCPUMilliPerVCPU)
-	policy := *n.cfg.StartupOverflow
 	n.startupMu.Lock()
 	defer n.startupMu.Unlock()
+	policy := n.StartupOverflow()
 	n.startupCapacity = n.capacitySnapshot.Load().capacity
 	select {
 	case <-n.stop:
@@ -550,10 +602,7 @@ func openNodeResources(c NodeResourceConfig, reader resourceReader, cadence time
 		}
 	}
 	if n.cfg.StartupOverflow == nil {
-		n.cfg.StartupOverflow = &StartupOverflowConfig{
-			Mode:      "queue",
-			MaxQueued: min(10000, defaultStartupQueueWaves*n.MaxConcurrentStarts()),
-		}
+		n.cfg.StartupOverflow = n.automaticStartupOverflow()
 	}
 	n.readDB, err = OpenSQLiteWALReader(u)
 	if err != nil {
@@ -985,7 +1034,7 @@ func (n *NodeResources) acquireWithDisk(ctx context.Context, sid, owner string, 
 			return nil, fmt.Errorf("%w: demand exceeds assigned node disk or inode pool", ErrResourceUnavailable)
 		}
 	}
-	policy := n.cfg.StartupOverflow
+	policy := n.StartupOverflow()
 	if policy.Mode == "queue" && (len(n.queue) >= policy.MaxQueued || len(n.queue) > 0 && policy.overTarget(n.queue[0].deadline)) {
 		n.mu.Unlock()
 		return nil, fmt.Errorf("%w: startup queue full", ErrResourceUnavailable)
@@ -1713,7 +1762,8 @@ func (n *NodeResources) AdmissionWithDisk(cpuMilli, memoryBytes, rootfsBytes, di
 		return ResourceAdmission{Reason: "invalid node resource demand"}
 	}
 	s := n.capacitySnapshot.Load()
-	queue := n.cfg.StartupOverflow.Mode == "queue" && cpuMilli <= s.capacity
+	policy := n.StartupOverflow()
+	queue := policy.Mode == "queue" && cpuMilli <= s.capacity
 	if queue {
 		cpuMilli = 0 // CPU headroom can become available while queued.
 	}
@@ -1721,7 +1771,7 @@ func (n *NodeResources) AdmissionWithDisk(cpuMilli, memoryBytes, rootfsBytes, di
 	if s.diskEnabled && rootfsBytes > s.diskConfig.MaxSandboxDiskBytes {
 		a.Accepting = false
 		a.Reason = "sandbox disk demand exceeds configured maxSandboxDiskBytes"
-	} else if queue && a.Accepting && s.waiting >= n.cfg.StartupOverflow.MaxQueued {
+	} else if queue && a.Accepting && s.waiting >= policy.MaxQueued {
 		a.Accepting = false
 		a.Reason = "startup queue full"
 	}

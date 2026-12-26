@@ -43,20 +43,36 @@ func mergeNodeTrace(rec *phasetrace.Recorder, headers []string) {
 	}
 }
 
+func (a *Agent) serveTracedHTTP(w http.ResponseWriter, r *http.Request) {
+	if exporter := a.runtimePolicy.otlp.Load(); exporter != nil {
+		exporter.HTTPHandler(http.HandlerFunc(a.serveHTTP), false).ServeHTTP(w, r)
+		return
+	}
+	a.serveHTTP(w, r)
+}
+
+func (a *Agent) phaseTraceEnabled() bool {
+	configured := a.cfg.PhaseTrace
+	if p := a.runtimePolicy.current.Load(); p != nil {
+		configured = p.limits.PhaseTrace
+	}
+	return configured == nil || *configured
+}
+
 // Only authenticated management requests opt in. Unwrap preserves the
 // response controller's read-deadline support during bounded JSON ingestion.
 func (a *Agent) traceManagement(w http.ResponseWriter, r *http.Request, op string) (http.ResponseWriter, *http.Request) {
 	observability.MarkTraceAuthorized(r.Context())
-	if one(r, phaseTraceHeader) != "1" {
+	if !a.phaseTraceEnabled() || one(r, phaseTraceHeader) != "1" {
 		return w, r
 	}
-	rec := a.otlp.PhaseRecorder(r.Context(), op, 256, true)
+	rec := a.runtimePolicy.otlp.Load().PhaseRecorder(r.Context(), op, 256, true)
 	return &traceResponse{w, rec, rec.Start("nodeagent", op)}, r.WithContext(phasetrace.WithRecorder(r.Context(), rec))
 }
 
 // Only allowlisted operations become span names; never copy command bodies,
 // keys, sandbox secrets, or error strings into telemetry.
-func (a *Agent) traceCommand(ctx context.Context, op string) (context.Context, observability.Span) {
+func traceCommand(exporter *observability.OTLPExporter, ctx context.Context, op string) (context.Context, observability.Span) {
 	var name string
 	switch op {
 	case "create":
@@ -70,9 +86,9 @@ func (a *Agent) traceCommand(ctx context.Context, op string) (context.Context, o
 	default:
 		return ctx, observability.Span{}
 	}
-	ctx, span := a.otlp.Start(ctx, name)
+	ctx, span := exporter.Start(ctx, name)
 	if phasetrace.FromContext(ctx) == nil && (name == "create" || name == "resume" || name == "pause") {
-		ctx = phasetrace.WithRecorder(ctx, a.otlp.PhaseRecorder(ctx, name, 256, false))
+		ctx = phasetrace.WithRecorder(ctx, exporter.PhaseRecorder(ctx, name, 256, false))
 	}
 	return ctx, span
 }

@@ -468,6 +468,13 @@ func (s *sandboxGateway) routeCheckpointRestore(w http.ResponseWriter, r *http.R
 		})
 		return
 	}
+	seconds, done, permitted := s.admitScopedCreate(w, r.Context(), node, request.Timeout, seconds)
+	if !permitted {
+		return
+	}
+	if done != nil {
+		defer done()
+	}
 	command := nodeagent.CreateRequest{TemplateID: selectedTemplate, TimeoutSeconds: seconds}
 	if request.SandboxID != "" {
 		command.ID = request.SandboxID

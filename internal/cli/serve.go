@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/buildinfo"
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/server"
@@ -333,8 +334,12 @@ func serveNodeAgentConfig(ctx context.Context, path string) error {
 
 func reloadNodeSharedFS(path string, startup nodeagent.Config, agent *nodeagent.Agent) error {
 	cfg, err := nodeagent.Load(path)
-	if err != nil || cfg.ID != startup.ID || cfg.ClusterID != startup.ClusterID || cfg.ControllerIdentity != startup.ControllerIdentity {
+	if err != nil || cfg.ID != startup.ID || cfg.ClusterID != startup.ClusterID ||
+		cfg.ControllerIdentity != startup.ControllerIdentity && !controlstreams.AllowsName(startup.ControllerIdentities, cfg.ControllerIdentity) {
 		return errors.New("invalid node reload configuration")
+	}
+	if err := agent.ReloadLocalPolicy(cfg); err != nil {
+		return err
 	}
 	return agent.ReloadSharedFS(cfg.Worker.SharedFS)
 }
@@ -378,8 +383,12 @@ func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slo
 	defer watchCredentials(lifetime, logger, app.WatchTLS)()
 
 	registry := cfg.NodeRegistry
-	if registry == nil || !registry.Enabled {
+	if cfg.DirectoryMode == "controller" || cfg.DirectoryMode != "postgres" && (registry == nil || !registry.Enabled) {
 		return app.Serve(ctx)
+	}
+	var pollInterval time.Duration
+	if registry != nil {
+		pollInterval = time.Duration(registry.PollIntervalSeconds) * time.Second
 	}
 
 	if cfg.PostgresTLSPolicy == store.PostgresTLSInsecure {
@@ -393,7 +402,7 @@ func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slo
 	registryStore.ClusterID = cfg.ClusterID
 	watcher, err := server.NewNodeDirectoryWatcher(server.NodeDirectoryWatcherConfig{
 		Store:        registryStore,
-		PollInterval: time.Duration(registry.PollIntervalSeconds) * time.Second,
+		PollInterval: pollInterval,
 		OnUpdate:     server.GatewayDirectoryUpdater(app),
 		OnError: func(err error) {
 			if !errors.Is(err, context.Canceled) {

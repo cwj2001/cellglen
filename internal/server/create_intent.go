@@ -348,7 +348,7 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 		s.writeCreateIntent(w, true, locator, before, false)
 		return
 	}
-	if s.cfg.MaxConcurrentCreates > 0 {
+	if s.liveConfig().MaxConcurrentCreates > 0 {
 		if !s.acquireCreateSlot(w) {
 			return
 		}
@@ -366,6 +366,21 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 		}
 		s.writeCreateIntentStatus(w, locator, result, status)
 		return
+	}
+
+	s.router.mu.RLock()
+	selected := s.router.byID[locator.Owner.NodeID]
+	s.router.mu.RUnlock()
+	if selected == nil || selected.info.Owner != locator.Owner {
+		s.writeCreateIntentStatus(w, locator, nodeagent.CreateResult{Acceptance: "unknown", State: "unknown", Code: "owner_mismatch"}, http.StatusConflict)
+		return
+	}
+	_, done, allowed := s.admitScopedCreate(w, r.Context(), selected, &command.TimeoutSeconds, command.TimeoutSeconds)
+	if !allowed {
+		return
+	}
+	if done != nil {
+		defer done()
 	}
 
 	// Pin only the submission. Both result lookups compare the client's
@@ -436,10 +451,10 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 // Current controller policy applies only to a proven new admission. It must not
 // reinterpret accepted history or merge mutable template/environment defaults.
 func (s *sandboxGateway) createIntentAdmission(ctx context.Context, owner core.ExecutionOwner, command nodeagent.CreateRequest) (string, int, string) {
-	if _, exists := s.bindings[command.StorageBindingID]; command.StorageMode != "none" && !exists {
+	if _, exists := s.currentBindings()[command.StorageBindingID]; command.StorageMode != "none" && !exists {
 		return "", http.StatusBadRequest, "storage_binding_missing"
 	}
-	if command.TimeoutSeconds > s.cfg.MaxTimeoutSeconds {
+	if command.TimeoutSeconds > s.liveConfig().MaxTimeoutSeconds {
 		return "", http.StatusBadRequest, "invalid_request"
 	}
 	id, manifest, err := s.resolveTemplate(ctx, command.TemplateID)

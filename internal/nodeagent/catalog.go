@@ -43,6 +43,7 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 	}
 	a.mu.Lock()
 	policy := a.policy
+	maxInstances, demotionSource := a.maxInstancesLocked(), a.tieredDemotionSourceLocked()
 	admissionReason := a.effectiveAdmissionFenceLocked()
 	activeInstances := a.instanceCount
 	accepting := a.placementSlotsLocked() > 0
@@ -52,7 +53,10 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 		pool = 0
 	}
 	h := core.NodeHeartbeat{ID: a.cfg.ID, Incarnation: a.Incarnation(), TemplateID: a.cfg.TemplateID, CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB, Accepting: profileAccepting && accepting, CPUCapacityMilli: ad.CapacityCPU, MemoryPoolBytes: uint64(pool), ActiveInstances: activeInstances}
-	info := NodeInfo{Owner: a.owner(1), Heartbeat: h, RouteTag: a.routeTag, PoolIdentity: a.resources.Identity(), NativeHomeIdentity: a.nativeHomeIdentity, PortMin: a.cfg.PortMin, PortMax: a.cfg.PortMax, MaxInstances: policy.MaxInstances, MaxSnapshots: policy.MaxSnapshots, PolicyVersion: policy.Version, Diagnostics: true}
+	info := NodeInfo{Owner: a.owner(1), Heartbeat: h, RouteTag: a.routeTag, PoolIdentity: a.resources.Identity(), NativeHomeIdentity: a.nativeHomeIdentity, PortMin: a.cfg.PortMin, PortMax: a.cfg.PortMax, MaxInstances: maxInstances, MaxSnapshots: policy.MaxSnapshots, PolicyVersion: policy.Version, Diagnostics: true}
+	if info.MaxInstances != policy.MaxInstances {
+		info.PolicyMaxInstances = policy.MaxInstances
+	}
 	info.AdmissionReasonCode = admissionReason
 	info.Conditions = a.observeNodeConditions(a.resources.ObserveCapacity(ctx), admissionReason)
 	catalog := a.templateCatalog()
@@ -68,7 +72,7 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 	info.HTTPPorts = append([]int(nil), a.cfg.HTTPPorts...)
 	info.DynamicHTTPPorts = a.directPeer != nil
 	info.HTTPPortPolicy = policy.HTTPPortPolicy.clone()
-	info.TieredDemotionSource = policy.tieredDemotionSource()
+	info.TieredDemotionSource = demotionSource
 	info.SharedFSExports = maps.Clone(a.sharedFSExports)
 	if prove {
 		a.mu.Lock()
@@ -431,8 +435,11 @@ func (a *Agent) policyLocked(ctx context.Context, p *NodePolicy) response {
 		}
 		return refused("policy_version_conflict")
 	}
+	if next.TieredDemotion != nil && next.TieredDemotion.Validate() != nil {
+		return refused("invalid_policy")
+	}
 	var replacement *TieredDemoter
-	replaceDemoter := !reflect.DeepEqual(a.policy.TieredDemotion, next.TieredDemotion)
+	replaceDemoter := !reflect.DeepEqual(a.effectiveTieredDemotion(a.policy), a.effectiveTieredDemotion(next))
 	if replaceDemoter {
 		replacement, err = a.newDemoter(a.effectiveTieredDemotion(next))
 		if err != nil {
@@ -468,10 +475,7 @@ func (a *Agent) policyLocked(ctx context.Context, p *NodePolicy) response {
 		a.revokeDisallowedPortsLocked()
 	}
 	if replaceDemoter {
-		if replacement != nil {
-			replacement.Start(a.lifeCtx)
-		}
-		a.demoter.Store(replacement)
+		a.replaceRuntimeDemoterLocked(replacement)
 	}
 	a.cacheInfoEnvelope()
 	return a.reconcilePublishedPortsLocked(ctx)

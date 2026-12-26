@@ -114,8 +114,10 @@ type BalloonReclaimMetrics struct {
 }
 
 type BalloonReclaimController struct {
-	driver BalloonDriver
-	cfg    BalloonReclaimConfig
+	driver   BalloonDriver
+	policyMu sync.RWMutex
+	cfg      BalloonReclaimConfig
+	disabled bool
 
 	// mu protects membership and entry fields. Never wait for opMu or a
 	// driver call with mu held. Metrics readers need neither lock.
@@ -154,6 +156,13 @@ func NewBalloonReclaimController(driver BalloonDriver, cfg BalloonReclaimConfig)
 	if driver == nil {
 		return nil, errors.New("balloon reclaim requires a driver")
 	}
+	if err := cfg.normalize(); err != nil {
+		return nil, err
+	}
+	return &BalloonReclaimController{driver: driver, cfg: cfg, entries: make(map[string]*balloonEntry)}, nil
+}
+
+func (cfg *BalloonReclaimConfig) normalize() error {
 	cfg.MinGuestHeadroomMiB = cmp.Or(cfg.MinGuestHeadroomMiB, 128)
 	cfg.MaxReclaimRatio = cmp.Or(cfg.MaxReclaimRatio, 0.50)
 	cfg.MinStepMiB = cmp.Or(cfg.MinStepMiB, 16)
@@ -168,17 +177,29 @@ func NewBalloonReclaimController(driver BalloonDriver, cfg BalloonReclaimConfig)
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	if cfg.MinGuestHeadroomMiB < 0 || cfg.MinStepMiB < 0 || cfg.IdleDwellTime < 0 || cfg.Cooldown < 0 ||
-		cfg.StatsPollingIntervalS < 0 || cfg.MaxConcurrency < 0 || cfg.PerVMTimeout < 0 {
-		return nil, errors.New("negative balloon reclaim limit or interval")
+	if cfg.MinGuestHeadroomMiB < 0 || cfg.MinStepMiB < 0 || cfg.MinStepMiB > math.MaxInt64/2 || cfg.IdleDwellTime < 0 || cfg.Cooldown < 0 ||
+		cfg.StatsPollingIntervalS < 0 || cfg.MaxConcurrency < 0 || cfg.PerVMTimeout < 0 ||
+		cfg.SweepIntervalSeconds < 0 || int64(cfg.SweepIntervalSeconds) > math.MaxInt64/int64(time.Second) {
+		return errors.New("invalid balloon reclaim limit or interval")
 	}
 	if !(0 < cfg.MaxReclaimRatio && cfg.MaxReclaimRatio < 1) {
-		return nil, errors.New("balloon reclaim ratio must be between zero and one")
+		return errors.New("balloon reclaim ratio must be between zero and one")
 	}
 	if !(0 < cfg.PressureLowWatermark && cfg.PressureLowWatermark < cfg.PressureHighWatermark && cfg.PressureHighWatermark < 1) {
-		return nil, errors.New("balloon pressure watermarks must satisfy 0 < low < high < 1")
+		return errors.New("balloon pressure watermarks must satisfy 0 < low < high < 1")
 	}
-	return &BalloonReclaimController{driver: driver, cfg: cfg, entries: make(map[string]*balloonEntry)}, nil
+	return nil
+}
+
+// Retain live target and wake state across changes. A disabled controller
+// still returns memory already reclaimed, including uncertain PATCHes.
+func (c *BalloonReclaimController) applyPolicy(cfg *BalloonReclaimConfig) {
+	c.policyMu.Lock()
+	defer c.policyMu.Unlock()
+	c.disabled = cfg == nil
+	if cfg != nil {
+		c.cfg = *cfg
+	}
 }
 
 // SetPSI supplies pressure for standalone sweeps without an agent sample.
@@ -215,7 +236,12 @@ func (c *BalloonReclaimController) hardMaxMiB(assigned int64) int64 {
 }
 
 func (c *BalloonReclaimController) ConfigureSandboxDefault(ctx context.Context, sandboxID string, assignedMemoryMiB int64) (worker.FCBalloonConfigureResult, error) {
-	return c.ConfigureSandbox(ctx, sandboxID, assignedMemoryMiB, worker.FCBalloonConfig{
+	c.policyMu.RLock()
+	defer c.policyMu.RUnlock()
+	if c.disabled {
+		return worker.FCBalloonConfigureResult{}, nil
+	}
+	return c.configureSandbox(ctx, sandboxID, assignedMemoryMiB, worker.FCBalloonConfig{
 		DeflateOnOOM:          true,
 		StatsPollingIntervalS: c.cfg.StatsPollingIntervalS,
 		FreePageReporting:     c.cfg.EnableFreePageReporting,
@@ -223,6 +249,15 @@ func (c *BalloonReclaimController) ConfigureSandboxDefault(ctx context.Context, 
 }
 
 func (c *BalloonReclaimController) ConfigureSandbox(ctx context.Context, sandboxID string, assignedMemoryMiB int64, cfg worker.FCBalloonConfig) (worker.FCBalloonConfigureResult, error) {
+	c.policyMu.RLock()
+	defer c.policyMu.RUnlock()
+	if c.disabled {
+		return worker.FCBalloonConfigureResult{}, nil
+	}
+	return c.configureSandbox(ctx, sandboxID, assignedMemoryMiB, cfg)
+}
+
+func (c *BalloonReclaimController) configureSandbox(ctx context.Context, sandboxID string, assignedMemoryMiB int64, cfg worker.FCBalloonConfig) (worker.FCBalloonConfigureResult, error) {
 	if !identifier.MatchString(sandboxID) || assignedMemoryMiB <= 0 || cfg.AmountMiB < 0 || cfg.AmountMiB > c.hardMaxMiB(assignedMemoryMiB) || cfg.StatsPollingIntervalS < 0 {
 		c.errors.Add(1)
 		return worker.FCBalloonConfigureResult{}, errors.New("invalid sandbox or unsafe initial balloon configuration")
@@ -319,13 +354,20 @@ func (c *BalloonReclaimController) MarkSandboxActive(sandboxID string, at time.T
 }
 
 func (c *BalloonReclaimController) DeflateForWake(ctx context.Context, sandboxID string) error {
+	c.policyMu.RLock()
+	defer c.policyMu.RUnlock()
 	if !identifier.MatchString(sandboxID) {
 		c.errors.Add(1)
 		return errors.New("invalid sandbox ID for balloon wake")
 	}
 	now := c.cfg.Now()
 	c.mu.Lock()
-	e := c.entryLocked(sandboxID)
+	e := c.entries[sandboxID]
+	if c.disabled && (e == nil || e.targetMiB == 0 && !e.patchUncertain) {
+		c.mu.Unlock()
+		return nil
+	}
+	e = c.entryLocked(sandboxID)
 	e.markActiveLocked(now)
 	c.mu.Unlock()
 	return c.deflate(ctx, e)
@@ -344,6 +386,21 @@ func (c *BalloonReclaimController) deflate(ctx context.Context, e *balloonEntry)
 }
 
 func (c *BalloonReclaimController) DeflateOnPressureDrop(ctx context.Context) error {
+	c.policyMu.RLock()
+	defer c.policyMu.RUnlock()
+	return c.deflateAll(ctx)
+}
+
+func (c *BalloonReclaimController) deflateIfDisabled(ctx context.Context) (bool, error) {
+	c.policyMu.RLock()
+	defer c.policyMu.RUnlock()
+	if !c.disabled {
+		return false, nil
+	}
+	return true, c.deflateAll(ctx)
+}
+
+func (c *BalloonReclaimController) deflateAll(ctx context.Context) error {
 	c.mu.Lock()
 	var inflated []*balloonEntry
 	for _, e := range c.entries {
@@ -354,7 +411,10 @@ func (c *BalloonReclaimController) DeflateOnPressureDrop(ctx context.Context) er
 	c.mu.Unlock()
 	var errs []error
 	for _, e := range inflated {
-		if err := c.deflate(ctx, e); err != nil {
+		attempt, cancel := context.WithTimeout(ctx, c.cfg.PerVMTimeout)
+		err := c.deflate(attempt, e)
+		cancel()
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -642,6 +702,11 @@ func (c *BalloonReclaimController) runPlans(plans []balloonPlan, run func(*ballo
 // Reconcile samples eligible guests, shares one host deficit, then applies
 // still-current plans. A failed guest does not prevent work on its siblings.
 func (c *BalloonReclaimController) Reconcile(ctx context.Context, pressure HostMemoryPressure, candidates []SandboxBalloonCandidate) (BalloonReconcileReport, error) {
+	c.policyMu.RLock()
+	defer c.policyMu.RUnlock()
+	if c.disabled {
+		return BalloonReconcileReport{}, c.deflateAll(ctx)
+	}
 	if pressure.TotalBytes <= 0 {
 		c.errors.Add(1)
 		return BalloonReconcileReport{Errors: 1}, errors.New("host memory total must be positive")

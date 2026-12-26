@@ -37,6 +37,7 @@ type executionRouter struct {
 	p2cDraw          func(int) int
 	nodeTaints       map[string][]NodeTaint
 	burst            *BurstPressureTracker
+	scoped           map[string]*scopedAdmission
 	defaultTemplate  string
 	defaultProfile   imagespec.Profile
 	placementOwners  []*executionNode
@@ -61,6 +62,8 @@ type executionNode struct {
 	revokeRoute      context.CancelFunc
 	heartbeat        core.NodeHeartbeat
 	conditions       []NodeCondition
+	labelHardware    *core.NodeHardwareFingerprint
+	hardwareLabels   map[string]string
 	seen             time.Time
 	draining         bool
 	registered       bool
@@ -143,6 +146,7 @@ func (d *executionRouter) install(n *executionNode) error {
 	n.info.Placement = nil
 	n.recordPortCapabilities(n.info, true)
 	if n.capabilityObserved {
+		n.projectHardware(n.heartbeat.Hardware)
 		n.setInfoConditions(n.info.Conditions)
 		n.info.Conditions = nil
 	}
@@ -374,7 +378,7 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 					d.mu.Unlock()
 					return n, nil, nil
 				}
-				if tracked && n.outstanding == 0 && labels == nil && d.burst == nil && d.softTaints(n, tolerations) == 0 {
+				if tracked && n.outstanding == 0 && labels == nil && d.burst == nil && d.scoped[n.config.ID] == nil && d.softTaints(n, tolerations) == 0 {
 					complete, err := d.trackSelection(n)
 					d.mu.Unlock()
 					if err != nil {
@@ -579,7 +583,7 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 		info.NativeHomeIdentity == "" || (n.info.NativeHomeIdentity != "" && info.NativeHomeIdentity != n.info.NativeHomeIdentity) ||
 		info.PortMin != n.config.PortMin || info.PortMax != n.config.PortMax ||
 		(!info.DynamicHTTPPorts && !slices.Equal(info.HTTPPorts, n.info.HTTPPorts)) ||
-		info.PolicyVersion != n.policyVersion || info.MaxInstances != n.config.MaxInstances || info.MaxSnapshots != n.maxSnapshots {
+		info.PolicyVersion != n.policyVersion || info.DurableMaxInstances() != n.config.MaxInstances || info.MaxSnapshots != n.maxSnapshots {
 		n.placement.info = nil
 		return false
 	}
@@ -604,6 +608,7 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 	n.info.RemoteHibernate = info.RemoteHibernate
 	n.capabilityObserved = true
 	n.heartbeat = observedHeartbeat(h)
+	n.projectHardware(n.heartbeat.Hardware)
 	n.setInfoConditions(info.Conditions)
 	n.seen = time.Now()
 	d.updateEligible(n)
@@ -634,6 +639,9 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	// an observation never replaces an existing owner, pool or native home.
 	n.info.PoolIdentity = info.PoolIdentity
 	n.info.NativeHomeIdentity = info.NativeHomeIdentity
+	if n.labelHardware == nil {
+		n.projectHardware(nodeagent.SanitizeHardware(info.Heartbeat.Hardware))
+	}
 	n.recordPortCapabilities(info, !n.capabilityObserved || info.PolicyVersion == n.info.PolicyVersion)
 	if info.TemplateCatalog != nil {
 		n.catalogGeneration = start.generation
@@ -644,9 +652,10 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	}
 	d.acceptPlacement(n, info, start, time.Now())
 	if info.PolicyVersion == n.info.PolicyVersion && info.PolicyVersion == n.policyVersion &&
-		info.MaxInstances == n.config.MaxInstances && info.MaxSnapshots == n.maxSnapshots {
+		info.DurableMaxInstances() == n.config.MaxInstances && info.MaxSnapshots == n.maxSnapshots {
 		if n.seen == start.seen && n.capabilityObserved == start.capabilityObserved {
 			n.heartbeat = observedHeartbeat(info.Heartbeat)
+			n.projectHardware(n.heartbeat.Hardware)
 			n.setInfoConditions(info.Conditions)
 			n.seen = time.Now()
 		} else if catalogChanged {
@@ -729,11 +738,16 @@ func (n *executionNode) setInfoConditions(reports []nodeagent.NodeConditionRepor
 	}
 }
 
+var errNodeFenced = errors.New("node incarnation fenced")
+
 func (d *executionRouter) observe(h core.NodeHeartbeat, conditions ...NodeCondition) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n := d.byID[h.ID]
-	if n == nil || !n.registryFencedAt.IsZero() || !n.policyCustodyMatches(&n.info) || h.Incarnation != n.info.Owner.Incarnation || h.TemplateID != n.config.TemplateID || h.CPUCount != n.config.CPUCount || h.MemoryMB != n.config.MemoryMB || h.DiskSizeMB != n.config.DiskSizeMB || h.ActiveInstances < 0 {
+	if n != nil && h.Incarnation == n.info.Owner.Incarnation && !n.registryFencedAt.IsZero() {
+		return errNodeFenced
+	}
+	if n == nil || !n.policyCustodyMatches(&n.info) || h.Incarnation != n.info.Owner.Incarnation || h.TemplateID != n.config.TemplateID || h.CPUCount != n.config.CPUCount || h.MemoryMB != n.config.MemoryMB || h.DiskSizeMB != n.config.DiskSizeMB || h.ActiveInstances < 0 {
 		return errors.New("node identity or profile mismatch")
 	}
 	if len(h.ReadyTemplates) > nodeagent.PlacementMaxCatalogEntries {

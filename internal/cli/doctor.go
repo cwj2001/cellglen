@@ -1142,7 +1142,7 @@ func executeGatewayDoctor(dir, cfgPath, unitName string, env doctorEnv) doctorRe
 	}
 	add(tlsChk)
 
-	if cfg.NodeRegistry != nil && cfg.NodeRegistry.Enabled {
+	if cfg.DirectoryMode == "postgres" {
 		readPG := env.readPostgresConfig
 		if readPG == nil {
 			readPG = func(path, policy string) error {
@@ -1181,7 +1181,9 @@ func executeGatewayDoctor(dir, cfgPath, unitName string, env doctorEnv) doctorRe
 		})
 	} else {
 		detail := fmt.Sprintf("%d pinned node incarnation(s) configured", len(cfg.Nodes))
-		if cfg.NodeRegistry != nil && cfg.NodeRegistry.Enabled {
+		if cfg.DirectoryMode == "controller" {
+			detail = "signed controller directory configured; live membership is not checked offline"
+		} else if cfg.DirectoryMode == "postgres" {
 			detail += "; dynamic registry entries are not checked offline"
 		}
 		add(doctorCheck{Name: "gateway_nodes", Status: "pass", Required: true, Detail: detail})

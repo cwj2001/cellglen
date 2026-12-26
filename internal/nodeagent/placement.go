@@ -230,7 +230,14 @@ func ValidateTemplateCatalog(info NodeInfo) error {
 	}
 	defaultFound := false
 	for n, t := range info.TemplateCatalog {
-		if !identifier.MatchString(t.TemplateID) || n > 0 && info.TemplateCatalog[n-1].TemplateID >= t.TemplateID || t.Profile.CPUCount < 1 || t.Profile.CPUCount > 255 || t.Profile.MemoryMB < 1 || int64(t.Profile.MemoryMB) > (1<<43)-1 || t.Profile.DiskSizeMB < 1 || t.ManifestSHA256 == "" && (t.TemplateID != info.Heartbeat.TemplateID || info.Heartbeat.TemplateID == "") || t.ManifestSHA256 != "" && !validCheckpointDigest(t.ManifestSHA256) {
+		if !identifier.MatchString(t.TemplateID) || n > 0 && info.TemplateCatalog[n-1].TemplateID >= t.TemplateID || t.Profile.CPUCount < 1 || t.Profile.CPUCount > 255 || t.Profile.MemoryMB < 1 || int64(t.Profile.MemoryMB) > (1<<43)-1 || t.Profile.DiskSizeMB < 1 {
+			return invalid
+		}
+		if t.LoadError != "" {
+			if t.LoadError != TemplateArtifactsInvalid || t.Ready || !t.IsStatic() || t.ManifestSHA256 != "" {
+				return invalid
+			}
+		} else if t.ManifestSHA256 == "" && (t.TemplateID != info.Heartbeat.TemplateID || info.Heartbeat.TemplateID == "") || t.ManifestSHA256 != "" && !validCheckpointDigest(t.ManifestSHA256) {
 			return invalid
 		}
 		if info.Heartbeat.TemplateID != "" && t.TemplateID == info.Heartbeat.TemplateID {
@@ -451,7 +458,7 @@ func (a *Agent) placementSlotsLocked() int {
 	if a.policy.Draining || a.effectiveAdmissionFenceLocked() != "" {
 		return 0
 	}
-	slots := a.policy.MaxInstances - a.instanceCount
+	slots := a.maxInstancesLocked() - a.instanceCount
 	if a.directPeer == nil {
 		slots = min(slots, len(a.freePorts)/(len(a.cfg.HTTPPorts)+1))
 	}
@@ -478,7 +485,10 @@ func (info *NodeInfo) portsFitPlacement() bool {
 
 func (a *Agent) cacheInfoEnvelope() {
 	p := a.cfg.Worker
-	info := NodeInfo{Owner: a.owner(1), Heartbeat: core.NodeHeartbeat{ID: a.cfg.ID, Incarnation: a.Incarnation(), TemplateID: a.cfg.TemplateID, CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB}, RouteTag: a.routeTag, PoolIdentity: a.resources.Identity(), NativeHomeIdentity: a.nativeHomeIdentity, PortMin: a.cfg.PortMin, PortMax: a.cfg.PortMax, HTTPPorts: append([]int(nil), a.cfg.HTTPPorts...), MaxInstances: a.policy.MaxInstances, MaxSnapshots: a.policy.MaxSnapshots, PolicyVersion: a.policy.Version, Diagnostics: true}
+	info := NodeInfo{Owner: a.owner(1), Heartbeat: core.NodeHeartbeat{ID: a.cfg.ID, Incarnation: a.Incarnation(), TemplateID: a.cfg.TemplateID, CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB}, RouteTag: a.routeTag, PoolIdentity: a.resources.Identity(), NativeHomeIdentity: a.nativeHomeIdentity, PortMin: a.cfg.PortMin, PortMax: a.cfg.PortMax, HTTPPorts: append([]int(nil), a.cfg.HTTPPorts...), MaxInstances: a.maxInstancesLocked(), MaxSnapshots: a.policy.MaxSnapshots, PolicyVersion: a.policy.Version, Diagnostics: true}
+	if info.MaxInstances != a.policy.MaxInstances {
+		info.PolicyMaxInstances = a.policy.MaxInstances
+	}
 
 	if prev := a.infoEnvelope.current.Load(); prev != nil {
 		info.Heartbeat.Hardware = prev.info.Heartbeat.Hardware
@@ -498,11 +508,17 @@ func (a *Agent) cacheInfoEnvelope() {
 	info.SharedFSExports = a.sharedFSExports
 	info.DynamicHTTPPorts = a.directPeer != nil
 	info.HTTPPortPolicy = a.policy.HTTPPortPolicy
-	info.TieredDemotionSource = a.policy.tieredDemotionSource()
-	if info.portsFitPlacement() && len(a.storageBindings) <= PlacementMaxStorageBindings && len(info.TemplateCatalog) <= PlacementMaxCatalogEntries {
-		ids := make([]string, 0, len(a.storageBindings))
+	info.TieredDemotionSource = a.tieredDemotionSourceLocked()
+	bindingCount := len(a.storageBindings)
+	if p := a.runtimePolicy.current.Load(); p != nil && p.bindings != nil {
+		bindingCount = len(p.bindings)
+	}
+	if info.portsFitPlacement() && bindingCount <= PlacementMaxStorageBindings && len(info.TemplateCatalog) <= PlacementMaxCatalogEntries {
+		ids := make([]string, 0, bindingCount)
 		for id := range a.storageBindings {
-			ids = append(ids, id)
+			if a.storageAdmissionAllowed(id) {
+				ids = append(ids, id)
+			}
 		}
 		sort.Strings(ids)
 		info.Placement = &PlacementInfo{Version: PlacementVersion, Storage: &PlacementStorage{None: true, Bindings: ids, Complete: true}}

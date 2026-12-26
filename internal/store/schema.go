@@ -118,6 +118,12 @@ UPDATE schema_version SET version=7 WHERE singleton=1;`); err != nil {
 			return databaseError(err)
 		}
 	}
+	if _, err = tx.ExecContext(ctx, controlStreamSchema); err != nil {
+		return databaseError(err)
+	}
+	if _, err = tx.ExecContext(ctx, managedTemplateDeletionSchema); err != nil {
+		return databaseError(err)
+	}
 	for _, query := range []string{
 		"SELECT " + policyNodeColumns + " FROM cluster_nodes LIMIT 0",
 		"SELECT key,value FROM cluster_policy_metadata LIMIT 0",

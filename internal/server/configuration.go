@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -45,7 +46,19 @@ func (s *Server) joinDirectory(ctx context.Context) error {
 			return fmt.Errorf("node %s has no published registration: %w", n.ID, store.ErrConfigurationConflict)
 		}
 	}
-	publication, err := s.policy.db.JoinConfiguration(ctx, clusterConfiguration(s.cfg))
+	joining := clusterConfiguration(s.cfg)
+	if roles := s.cfg.ControllerIdentities; len(roles) != 0 {
+		saved, err := s.policy.db.Configuration(ctx)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if controlstreams.AllowsName(roles, joining.ControllerIdentity) && controlstreams.AllowsName(roles, saved.Configuration.ControllerIdentity) {
+			// The explicit ring authorizes certificate rotation, not a
+			// change to any other field in the persisted configuration.
+			joining.ControllerIdentity = saved.Configuration.ControllerIdentity
+		}
+	}
+	publication, err := s.policy.db.JoinConfiguration(ctx, joining)
 	if err != nil {
 		return err
 	}

@@ -80,6 +80,10 @@ func (s *sandboxGateway) setTimeout(w http.ResponseWriter, r *http.Request) {
 		s.instanceError(w, err)
 		return
 	}
+	if _, ok := s.router.scope(node).timeout(request.Timeout, *request.Timeout); !ok {
+		reject(w, 400, "timeout outside configured limits")
+		return
+	}
 	operation, ok := lifetimeOperation(w, r, node)
 	if !ok {
 		return
@@ -123,6 +127,12 @@ func (s *sandboxGateway) connect(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.instanceError(w, err)
 		return
+	}
+	if request.Timeout != nil {
+		if _, ok := s.router.scope(node).timeout(request.Timeout, *request.Timeout); !ok {
+			reject(w, 400, "timeout outside configured limits")
+			return
+		}
 	}
 	// Check current state first so suspended sandboxes auto-resume per E2B v2.55.0
 	// (returning 201 Created), while running sandboxes retain the exact 200 OK path.
@@ -205,7 +215,7 @@ func (s *sandboxGateway) autoResumeConnect(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	call := trace.Start("connect", "node_resume")
-	ctx, span := s.otlp.Start(r.Context(), "resume")
+	ctx, span := s.currentOTLP().Start(r.Context(), "resume")
 	resumed, err := service.Resume(ctx, id, operation)
 	span.End(err == nil && completedSuspension(resumed, id, "running", node.info.Owner))
 	call.End()

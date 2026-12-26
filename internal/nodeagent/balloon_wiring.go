@@ -76,15 +76,27 @@ func (a *Agent) balloonController() *BalloonReclaimController {
 }
 
 func (a *Agent) balloonLoop() {
-	interval := cmp.Or(a.cfg.BalloonReclaim.SweepIntervalSeconds, 5)
-	ticker := time.NewTicker(time.Duration(interval) * time.Second)
-	defer ticker.Stop()
+	interval := func() time.Duration {
+		cfg := a.cfg.BalloonReclaim
+		if p := a.runtimePolicy.current.Load(); p != nil {
+			cfg = p.limits.BalloonReclaim
+		}
+		if cfg != nil {
+			return time.Duration(cmp.Or(cfg.SweepIntervalSeconds, 5)) * time.Second
+		}
+		return 5 * time.Second
+	}
+	timer := time.NewTimer(interval())
+	defer timer.Stop()
 	for {
 		select {
 		case <-a.lifeCtx.Done():
 			return
-		case <-ticker.C:
+		case <-a.runtimePolicy.balloonNotify:
+			timer.Reset(interval())
+		case <-timer.C:
 			_, _ = a.ReconcileBalloon(a.lifeCtx)
+			timer.Reset(interval())
 		}
 	}
 }
@@ -93,6 +105,10 @@ func (a *Agent) ReconcileBalloon(ctx context.Context) (BalloonReconcileReport, e
 	controller := a.balloonController()
 	if controller == nil {
 		return BalloonReconcileReport{}, nil
+	}
+	if disabled, err := controller.deflateIfDisabled(ctx); disabled {
+		syncBalloonGauge(a.redMetrics.Load(), controller)
+		return BalloonReconcileReport{}, err
 	}
 	pressure, ok := HostMemoryPressureFromResources(ctx, a.resources)
 	if !ok {

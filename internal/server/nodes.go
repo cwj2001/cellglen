@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
@@ -106,6 +107,7 @@ func (s *Server) configureExecution(ctx context.Context) error {
 				SandboxMetrics:             s.cfg.SandboxMetrics,
 				CheckpointStore:            s.cfg.CheckpointStore,
 				EgressBroker:               s.cfg.EgressBroker,
+				StreamCredentialProvider:   embeddedBrokerCredentials{s},
 				StorageBindings:            s.cfg.StorageBindings,
 				PortMin:                    cfg.PortMin,
 				PortMax:                    cfg.PortMax,
@@ -347,8 +349,20 @@ func verifiedRole(r *http.Request, identity string) bool {
 	return identity != "" && r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.PeerCertificates) > 0 && r.TLS.PeerCertificates[0].Subject.CommonName == identity
 }
 
+func (s *Server) nodePeer(r *http.Request, id string) bool {
+	if !verifiedRole(r, id) || id == s.cfg.ControllerIdentity || s.reservedStreamIdentity(id) {
+		return false
+	}
+	// A node CN does not override another role carried in the leaf's URI SAN.
+	cert := r.TLS.PeerCertificates[0]
+	m := s.membership()
+	return !m.Revoked(cert) && !controlstreams.Matches(m.ControllerIdentities, cert) &&
+		!controlstreams.Matches(m.DataGatewayIdentities, cert) &&
+		(m.MetricsIdentity == nil || !m.MetricsIdentity.Matches(cert))
+}
+
 func (s *Server) controllerAuthorized(r *http.Request) bool {
-	if !verifiedRole(r, s.cfg.ControllerIdentity) {
+	if !s.controllerPeer(r) {
 		return false
 	}
 	observability.MarkTraceAuthorized(r.Context())
@@ -356,6 +370,13 @@ func (s *Server) controllerAuthorized(r *http.Request) bool {
 }
 
 func (s *Server) isIncarnationFenced(nodeID, incarnation string) bool {
+	s.router.mu.RLock()
+	defer s.router.mu.RUnlock()
+	return s.isIncarnationFencedLocked(nodeID, incarnation, s.router.byID[nodeID])
+}
+
+// The caller holds s.router.mu and n is the current router entry for nodeID.
+func (s *Server) isIncarnationFencedLocked(nodeID, incarnation string, n *executionNode) bool {
 	if nodeID == "" || incarnation == "" {
 		return false
 	}
@@ -365,14 +386,8 @@ func (s *Server) isIncarnationFenced(nodeID, incarnation string) bool {
 			return true
 		}
 	}
-	s.router.mu.RLock()
-	defer s.router.mu.RUnlock()
-	n := s.router.byID[nodeID]
-	if n == nil {
-		return false
-	}
 	staticFence := s.cfg.NodeFailover != nil && s.cfg.NodeFailover.FencedIncarnations[nodeID] == incarnation
-	if n.info.Owner.Incarnation != incarnation {
+	if n == nil || n.info.Owner.Incarnation != incarnation {
 		return staticFence
 	}
 	return !n.registryFencedAt.IsZero() || n.draining && staticFence
@@ -391,13 +406,14 @@ func rejectFencedHeartbeat(w http.ResponseWriter, nodeID, incarnation string) {
 func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	var h struct {
 		core.NodeHeartbeat
-		Conditions []NodeCondition `json:"conditions,omitempty"`
+		Conditions   []NodeCondition           `json:"conditions,omitempty"`
+		StreamPolicy *controlstreams.PolicyACK `json:"streamPolicy,omitempty"`
 	}
 	if decode(w, r, &h) != nil || len(h.Conditions) > 0 && ValidateNodeConditions(h.Conditions) != nil {
 		reject(w, 400, "invalid node heartbeat")
 		return
 	}
-	if (len(s.cfg.Nodes) == 0 && s.directory == nil) || !verifiedRole(r, h.ID) || h.ID == s.cfg.ControllerIdentity {
+	if (len(s.cfg.Nodes) == 0 && s.directory == nil) || !s.nodePeer(r, h.ID) {
 		reject(w, 403, "node certificate required")
 		return
 	}
@@ -408,15 +424,17 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	observability.MarkTraceAuthorized(r.Context())
-	if s.isIncarnationFenced(h.ID, h.Incarnation) {
-		rejectFencedHeartbeat(w, h.ID, h.Incarnation)
-		return
-	}
 	// A heartbeat may announce a newly pulled template, but only Info on the
 	// pinned transport can establish its manifest identity and geometry.
 	s.router.mu.RLock()
 	node := s.router.byID[h.ID]
-	needsCapability := node != nil && (!node.capabilityObserved || node.unknownReadyTemplate(h.ReadyTemplates))
+	if s.isIncarnationFencedLocked(h.ID, h.Incarnation, node) {
+		s.router.mu.RUnlock()
+		rejectFencedHeartbeat(w, h.ID, h.Incarnation)
+		return
+	}
+	needsCapability := node != nil && h.Incarnation == node.info.Owner.Incarnation &&
+		(!node.capabilityObserved || node.unknownReadyTemplate(h.ReadyTemplates))
 	s.router.mu.RUnlock()
 	if needsCapability {
 		if err := s.refreshNodeCatalog(r.Context(), node, nil); err != nil {
@@ -431,7 +449,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.router.observe(h.NodeHeartbeat, h.Conditions...); err != nil {
-		if s.isIncarnationFenced(h.ID, h.Incarnation) {
+		if errors.Is(err, errNodeFenced) || s.isIncarnationFenced(h.ID, h.Incarnation) {
 			rejectFencedHeartbeat(w, h.ID, h.Incarnation)
 		} else {
 			reject(w, 409, "node heartbeat rejected")
@@ -443,19 +461,19 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	// storage configuration. Stable heartbeats have no PostgreSQL dependency.
 	s.router.mu.RLock()
 	n := s.router.byID[h.ID]
+	// The fence may have landed while applying pending policy.
+	if s.isIncarnationFencedLocked(h.ID, h.Incarnation, n) {
+		s.router.mu.RUnlock()
+		rejectFencedHeartbeat(w, h.ID, h.Incarnation)
+		return
+	}
 	if n == nil || n != node {
 		s.router.mu.RUnlock()
 		reject(w, 409, "node ownership changed")
 		return
 	}
-	// The fence may have landed while applying pending policy.
-	if !n.registryFencedAt.IsZero() || n.draining && s.cfg.NodeFailover != nil &&
-		s.cfg.NodeFailover.FencedIncarnations[h.ID] == h.Incarnation {
-		s.router.mu.RUnlock()
-		rejectFencedHeartbeat(w, h.ID, h.Incarnation)
-		return
-	}
 	out := s.nodeView(n)
+	s.recordStreamAck(h.ID, h.StreamPolicy)
 	s.router.mu.RUnlock()
 	writeJSON(w, 200, out)
 }

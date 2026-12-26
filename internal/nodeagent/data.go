@@ -81,9 +81,9 @@ func (a *Agent) trafficInstanceLocked(selected guestproxy.Request, owner core.Ex
 	}
 	var problem *guestproxy.Error
 	if a.directPeer != nil && selected.GuestPort != core.EnvdPort {
-		problem = selected.CheckDirectAccess(&i, a.cfg.PublicAppPorts, a.allowsAppPortLocked(selected.GuestPort))
+		problem = selected.CheckDirectAccess(&i, a.publicAppPorts(), a.allowsAppPortLocked(selected.GuestPort))
 	} else {
-		problem = selected.CheckAccess(&i, a.cfg.PublicAppPorts)
+		problem = selected.CheckAccess(&i, a.publicAppPorts())
 	}
 	if problem != nil {
 		return core.Instance{}, "", problem
@@ -370,11 +370,11 @@ func (t *localDataTransport) registerStream(ctx context.Context, selected guestp
 		var streamCtx context.Context
 		var finish func()
 		if group != nil {
-			streamCtx, finish = a.attachDataStreamLocked(ctx, i.ID, group, t.guestPort)
+			streamCtx, finish = a.attachDataStreamLocked(ctx, i.ID, group, t.guestPort, selected.PublicApp)
 		} else if attempts == 2 {
 			// Two successive extensions raced preparation. Make progress
 			// under the lock using the same path as broker admission.
-			streamCtx, finish, err = a.registerPortStreamLocked(ctx, i, t.guestPort)
+			streamCtx, finish, err = a.registerPortStreamLocked(ctx, i, t.guestPort, selected.PublicApp)
 		}
 		a.mu.Unlock()
 
@@ -413,7 +413,7 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	selected, validated := guestproxy.MatchValidatedOutbound(r, t.id, t.token, t.guestPort)
 	if !validated {
 		var e *guestproxy.Error
-		selected, e = guestproxy.InspectWithTargetOptions(r, t.id, t.token, t.guestPort, r.URL.EscapedPath(), guestproxy.InspectOptions{PublicAppPorts: t.agent.cfg.PublicAppPorts})
+		selected, e = guestproxy.InspectWithTargetOptions(r, t.id, t.token, t.guestPort, r.URL.EscapedPath(), guestproxy.InspectOptions{PublicAppPorts: t.agent.publicAppPorts()})
 		if e != nil {
 			return nil, e
 		}

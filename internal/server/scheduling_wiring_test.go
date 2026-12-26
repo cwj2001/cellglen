@@ -63,7 +63,7 @@ func TestSchedulingConfig(t *testing.T) {
 		{`{"placementP2C":true}`, "capacity-v1"},
 		{`{"maxConcurrentCreates":-1}`, "maxConcurrentCreates"},
 		{`{"nodeTaints":{"absent":[]}}`, "nodeTaints"},
-		{`{"nodeRegistry":{"enabled":true},"nodeTaints":{"local":[]}}`, "nodeTaints[local]"},
+		{`{"nodeRegistry":{"enabled":true},"nodeTaints":{"worker":[]}}`, "nodeRegistry"},
 		{`{"nodeTaints":{"local":[{"key":"pool","effect":"bogus"}]}}`, "nodeTaints[local]"},
 	} {
 		invalid := legacy

@@ -26,15 +26,16 @@ type Gateway struct {
 	tls           *tls.Config
 	publicCert    *core.CertReloader
 	tcpListen     string
-	tcpDomain     string
 	tcpCert       *core.CertReloader
 	data          Handler
+	policy        atomic.Pointer[gatewayPolicy]
+	control       *controllerStreams
 	clientCert    *core.CertReloader
 	handler       http.Handler
 	clientConfig  nodeagent.DataClientConfig
 	staticPins    []Node
 	directoryMu   sync.Mutex
-	directory     atomic.Pointer[nodeDirectory]
+	directory     atomic.Pointer[directoryState]
 	scrape        *gatewayScrape
 	revokeTunnels context.CancelFunc
 	shuttingDown  atomic.Bool
@@ -42,6 +43,7 @@ type Gateway struct {
 }
 
 func New(cfg Config) (*Gateway, error) {
+	tcpPolicyBase := cfg.TCPDomain
 	initial, err := normalizeGatewayConfig(&cfg)
 	if err != nil {
 		return nil, err
@@ -65,7 +67,7 @@ func New(cfg Config) (*Gateway, error) {
 		},
 	}
 	if cfg.TCPTLSListen != "" {
-		g.tcpListen, g.tcpDomain, g.tcpCert = cfg.TCPTLSListen, cfg.TCPDomain, public
+		g.tcpListen, g.tcpCert = cfg.TCPTLSListen, public
 		if cfg.TCPTLS != nil {
 			g.tcpCert, err = core.NewServiceCertReloader(cfg.TCPTLS.CertFile, cfg.TCPTLS.KeyFile, nil)
 			if err != nil {
@@ -73,23 +75,34 @@ func New(cfg Config) (*Gateway, error) {
 			}
 		}
 	}
-	if cfg.NodeRegistry != nil && cfg.NodeRegistry.Enabled {
+	if cfg.DirectoryMode == "postgres" {
 		g.staticPins = slices.Clone(cfg.Nodes)
 	}
-	if err := g.installNodes(nil, initial); err != nil {
-		return nil, err
-	}
-	data := NewHandlerWithOptions(g.resolve, HandlerOptions{
+	base := HandlerOptions{
 		SandboxDomain: cfg.SandboxDomain, PublicAppPorts: cfg.PublicAppPorts,
 		AllowedWebSocketOrigins: cfg.AllowedWebSocketOrigins,
 		MaxConcurrentTCPTunnels: cfg.MaxConcurrentTCPTunnels,
-	})
+	}
+	data := NewHandlerWithOptions(g.resolve, base)
 	data.tunnelCtx, g.revokeTunnels = context.WithCancel(context.Background())
 	if scrape != nil {
 		data.metrics = &scrape.traffic
 	}
 	g.data = data
+	g.policy.Store(&gatewayPolicy{data: data, tcpDomain: cfg.TCPDomain})
+	if err := g.prepareNodes(nil, initial, nil); err != nil {
+		g.revokeTunnels()
+		return nil, err
+	}
+	g.directory.Store(&directoryState{nodes: initial})
+	if cfg.DirectoryMode == "controller" {
+		if err := g.configureControllerStreams(cfg, base, tcpPolicyBase); err != nil {
+			g.Close()
+			return nil, err
+		}
+	}
 	g.handler = observability.TraceparentMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data := &g.policy.Load().data
 		if guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, data.policy.SandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r) {
 			if g.scrape != nil {
 				g.scrape.dataRequests.Add(1)
@@ -162,7 +175,10 @@ func (g *Gateway) Close() error {
 	defer g.directoryMu.Unlock()
 	if current := g.directory.Swap(nil); current != nil {
 		g.revokeTunnels()
-		current.closeExcept(nil)
+		current.nodes.closeExcept(nil)
+		if g.control != nil {
+			g.control.transport.CloseIdleConnections()
+		}
 	}
 	return nil
 }
@@ -182,15 +198,33 @@ func (g *Gateway) Serve(ctx context.Context) error {
 func (g *Gateway) ServeListener(ctx context.Context, listener net.Listener) error {
 	defer g.Close()
 	defer listener.Close()
-	if g.tcpListen == "" {
-		return g.serveHTTPS(ctx, listener, nil)
-	}
-	tcp, err := net.Listen("tcp", g.tcpListen)
-	if err != nil {
-		return errors.New("cannot bind gateway TCP TLS listener")
+	var tcp net.Listener
+	if g.tcpListen != "" {
+		var err error
+		tcp, err = net.Listen("tcp", g.tcpListen)
+		if err != nil {
+			return errors.New("cannot bind gateway TCP TLS listener")
+		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if g.control != nil {
+		watchCtx := ctx
+		if g.drainDelay > 0 {
+			// Membership, revocations and policy still apply while serving.
+			watchCtx = context.WithoutCancel(ctx)
+		}
+		watchCtx, stopWatches := context.WithCancel(watchCtx)
+		var streams sync.WaitGroup
+		defer func() {
+			stopWatches()
+			streams.Wait()
+		}()
+		g.startControllerStreams(watchCtx, &streams)
+	}
+	if tcp == nil {
+		return g.serveHTTPS(ctx, listener, nil)
+	}
 	tcpCtx, stopTCP := ctx, cancel
 	if g.drainDelay > 0 {
 		// Keep the TCP listener open through readiness propagation too.

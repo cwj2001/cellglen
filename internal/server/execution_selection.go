@@ -64,10 +64,9 @@ nodes:
 			continue
 		}
 		candidates++
-		labels := s.cfg.NodeLabels[n.config.ID]
 		if selector == nil {
 			scores[n] = 0
-		} else if selector.Matches(labels) {
+		} else if labels := s.router.effectiveNodeLabels(n, s.cfg.NodeLabels[n.config.ID]); selector.Matches(labels) {
 			scores[n] = selector.PreferenceScore(labels)
 		}
 	}
@@ -83,8 +82,8 @@ func (scores labelScores) allows(n *executionNode) bool {
 }
 
 func (d *executionRouter) nodePressure(n *executionNode, base uint64, now time.Time) uint64 {
-	if d.burst != nil {
-		return ComposeBps(base, d.burst.BurstPenaltyBps(n.config.ID, now))
+	if tracker := d.nodeBurst(n); tracker != nil {
+		return ComposeBps(base, tracker.BurstPenaltyBps(n.config.ID, now))
 	}
 	return base
 }
@@ -99,7 +98,7 @@ func (d *executionRouter) betterSelection(n, best *executionNode, labels labelSc
 	if labels[n] != labels[best] {
 		return labels[n] > labels[best]
 	}
-	if d.burst != nil {
+	if d.nodeBurst(n) != nil || d.nodeBurst(best) != nil {
 		pressure := func(node *executionNode) uint64 {
 			base := pressureBasisPoints(int64(node.outstanding), int64(max(1, node.config.MaxInstances)))
 			return d.nodePressure(node, base, now)
@@ -115,8 +114,8 @@ func (d *executionRouter) betterSelection(n, best *executionNode, labels labelSc
 }
 
 func (d *executionRouter) createOnNode(ctx context.Context, id string, service nodeagent.Service, command nodeagent.CreateRequest) (core.Instance, error) {
-	if d.burst != nil {
-		defer d.burst.Acquire(id, time.Now())()
+	if tracker := d.burstTracker(id); tracker != nil {
+		defer tracker.Acquire(id, time.Now())()
 	}
 	return service.Create(ctx, command)
 }

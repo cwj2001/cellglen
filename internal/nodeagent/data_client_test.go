@@ -2,6 +2,8 @@ package nodeagent
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDataGatewayTLSRoleAndOwnerEnforcement(t *testing.T) {
@@ -33,6 +36,9 @@ func TestDataGatewayTLSRoleAndOwnerEnforcement(t *testing.T) {
 	gateway := h.ca.identity(t, "data-gateway")
 	other := h.ca.identity(t, "other-role")
 	h.stop()
+	pub, key, err := ed25519.GenerateKey(nil)
+	mustOK(t, err)
+	h.cfg.StreamVerifyKeys = map[string]string{"primary": base64.StdEncoding.EncodeToString(pub)}
 	h.cfg.DataGatewayIdentities = []string{"data-gateway"}
 	h.start()
 	i, err := h.client.Create(context.Background(), h.request())
@@ -92,9 +98,11 @@ func TestDataGatewayTLSRoleAndOwnerEnforcement(t *testing.T) {
 		}
 	}
 	// An empty allowlist denies a CA-valid gateway even with correct owner.
-	h.agent.mu.Lock()
-	h.agent.cfg.DataGatewayIdentities = nil
-	h.agent.mu.Unlock()
+	revoked := bootstrapIdentity(h.agent.cfg)
+	revoked.SchemaVersion, revoked.Revision, revoked.IssuedAt, revoked.SignerKeyID = 1, 1, time.Now().UTC(), "primary"
+	revoked.DataGatewayIdentities = nil
+	mustOK(t, revoked.Sign(key))
+	mustOK(t, h.agent.installIdentity(t.Context(), revoked, true))
 	res, err = relay.RoundTrip(req)
 	mustOK(t, err)
 	res.Body.Close()

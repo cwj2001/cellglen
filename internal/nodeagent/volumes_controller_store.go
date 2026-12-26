@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/volumes"
@@ -47,21 +48,16 @@ type VolumeLeaseError struct {
 // transport. Closing the agent releases its shared heartbeat connections.
 type controllerVolumeStore struct {
 	agent  *Agent
-	base   string
 	client http.Client
 }
 
 var _ volumes.Store = (*controllerVolumeStore)(nil)
 
 func newControllerVolumeStore(a *Agent) (*controllerVolumeStore, error) {
-	u, err := endpoint(a.cfg.ControlPlaneURL)
-	if err != nil {
-		return nil, err
-	}
-	if a.heartbeatTransport == nil {
+	if a.heartbeatTransport == nil || a.streams == nil || len(a.streams.identity.Load().ControlPlaneURLs) == 0 {
 		return nil, errors.New("controller catalog requires the node mTLS transport")
 	}
-	return &controllerVolumeStore{agent: a, base: u.String() + "/internal/volumes/", client: http.Client{
+	return &controllerVolumeStore{agent: a, client: http.Client{
 		Transport: a.heartbeatTransport, Timeout: 10 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
@@ -76,7 +72,12 @@ func (s *controllerVolumeStore) call(ctx context.Context, op string, q VolumeLea
 	if err != nil {
 		return out, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.base+op, bytes.NewReader(body))
+	// Follow signed controller rotation and heartbeat failover. A dropped
+	// lease mutation may already have committed; never replay it here.
+	streams := s.agent.streams
+	urls := streams.identity.Load().ControlPlaneURLs
+	base := strings.TrimSuffix(urls[streams.verifiedURL.Load()%uint64(len(urls))], "/")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/internal/volumes/"+op, bytes.NewReader(body))
 	if err != nil {
 		return out, err
 	}
@@ -88,6 +89,9 @@ func (s *controllerVolumeStore) call(ctx context.Context, op string, q VolumeLea
 		return out, &controllerVolumeRPCError{Transient: true, Cause: err}
 	}
 	defer res.Body.Close()
+	if res.TLS == nil || len(res.TLS.PeerCertificates) == 0 || !streams.controllerMatches(res.TLS.PeerCertificates[0]) {
+		return out, &controllerVolumeRPCError{Cause: errTLSPeerRoleMismatch}
+	}
 	if res.StatusCode != http.StatusOK {
 		return out, s.rpcError(res)
 	}

@@ -222,7 +222,7 @@ func (a *Agent) endStarting(d startupDemand) {
 
 func (a *Agent) asyncCapacityLocked(ctx context.Context, t TemplateInfo) (startupDemand, bool) {
 	s := &a.starts
-	if s.queued >= a.cfg.MaxAsyncQueued {
+	if s.queued >= a.maxAsyncQueued() {
 		return startupDemand{}, false
 	}
 	r := a.resources
@@ -262,9 +262,23 @@ func (a *Agent) enqueueLocked(start *sandboxStartup, job *asyncCreate) {
 	a.scheduleExpiry(job.id, start.expiresAt)
 	job.element = s.fifo.PushBack(job)
 	if s.limit == 0 {
-		s.limit = min(64, a.cfg.MaxInstances, max(1, a.resources.MaxConcurrentStarts()/a.cfg.Worker.CPUCount))
+		s.limit = a.startupWorkerLimitLocked()
 	}
 	if s.workers < s.limit {
+		s.workers++
+		a.wg.Go(a.drainAsync)
+	}
+}
+
+func (a *Agent) startupWorkerLimitLocked() int {
+	return min(64, a.maxInstancesLocked(), max(1, a.resources.MaxConcurrentStarts()/a.cfg.Worker.CPUCount))
+}
+
+func (a *Agent) refreshStartupWorkersLocked() {
+	s := &a.starts
+	s.limit = a.startupWorkerLimitLocked()
+	s.maxWaiters = min(4096, max(128, a.maxAsyncQueued()))
+	for range min(s.limit-s.workers, s.fifo.Len()) {
 		s.workers++
 		a.wg.Go(a.drainAsync)
 	}
@@ -274,7 +288,7 @@ func (a *Agent) drainAsync() {
 	for {
 		a.mu.Lock()
 		front := a.starts.fifo.Front()
-		if a.closed || a.selfFenced.Load() || front == nil {
+		if a.closed || a.selfFenced.Load() || front == nil || a.starts.workers > a.starts.limit {
 			a.starts.workers--
 			a.mu.Unlock()
 			return

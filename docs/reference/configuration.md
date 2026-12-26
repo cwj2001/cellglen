@@ -83,6 +83,7 @@ Controller, node-agent and data-gateway configs accept `managementBodyTimeoutSec
 | `postgresDsnFile` | Optional in local mode (`nodes` empty); required in remote mode | Absolute path to a private `0600` DSN file inside an owned `0700` directory. When omitted in single-host local mode (`nodes` empty), `cellglen serve controller` automatically opens an embedded private SQLite policy store at `dataDir/policy.sqlite` (`postgresSchema` must be empty when `postgresDsnFile` is omitted). Multi-node clusters require PostgreSQL. |
 | `postgresTlsPolicy` | `strict` when omitted | External PostgreSQL TLS policy: `strict` (default — remote DBs require `sslmode=verify-full`; `disable` allowed only on loopback or private Unix socket), `verify-ca` (accepts `verify-ca`/`verify-full` for private LAN CAs), or `insecure` (temporary LAN tests only, logs a warning). Private file and secret-redaction guards always stay active. |
 | `postgresSchema` | `cellglen` (when `postgresDsnFile` is set) | PostgreSQL schema matching `[a-z_][a-z0-9_]{0,62}`. Must be omitted when using local SQLite policy mode. |
+| PostgreSQL failover | Explicit URI hosts | A private DSN can list multiple hosts, e.g. `postgres://operator@pg-a:5432,pg-b:5432/cellglen?sslmode=verify-full&target_session_attrs=read-write`. Every host must satisfy the TLS policy. Replace the file atomically to rotate the password for new connections; endpoint or policy changes require reconfiguration. |
 | `templateId` | Required for local single-template mode; optional default in remote or multi-template mode | Logical default template ID in the controller's bounded identifier form. Requests to `POST /v2/sandboxes` that omit `templateID` use this default when configured, and are refused with `400` when omitted and no default is set. In local multi-template mode, a nonempty `templateId` must appear in `worker.templates` with matching baseline `worker` geometry. |
 | `managementBodyTimeoutSeconds` | `10` when omitted or zero | Whole-second management JSON [input allowance](#management-json-input-allowance). |
 | `defaultTimeoutSeconds` | Required, positive | Default lifetime for requests that start a new sandbox and omit `timeout`. Must not exceed `maxTimeoutSeconds`. |
@@ -125,11 +126,11 @@ The controller uses an AES-256-GCM key for values written to [`/secrets`](api.md
 
 | Setting | Behavior |
 | --- | --- |
-| `CELLGLEN_SECRETS_KEY_FILE` | Optional controller environment variable with a canonical absolute path to an existing private key file. Set it in the controller service environment. There is no `secretsKeyFile` JSON field. |
+| `secretsKeyFile` | Canonical absolute path to a private vault key or keyring. A nonempty `CELLGLEN_SECRETS_KEY_FILE` overrides this path. |
 | `dataDir/secrets.key` | Default key file when the environment override is unset. A controller can initialize the key for an empty vault; it refuses to start with a populated vault and a missing key. |
 
-- **Key file rules**: private file (`0600`, 32 raw bytes or 64 hex digits, max 256 bytes).
-- **Replicas & backups**: every controller sharing one database must use the same original key (replacing a file never re-encrypts existing records). `cluster controller-bundle` packages `dataDir/secrets.key`, not `CELLGLEN_SECRETS_KEY_FILE`. Back up privately.
+- **Key file rules**: private `0600` file, either 32 raw bytes, 64 hexadecimal digits, or a JSON object with `activeKeyId` and a `keys` object mapping key IDs to 64 hexadecimal digits. The same formats apply to each worker's `dynamicRulesKeyFile`; use different keys for the two purposes.
+- **Rotation**: distribute a ring containing the previous and new keys to every replica before switching `activeKeyId`. Roll controllers with the new ring, then call `POST /internal/admin/secrets/rewrap` with the management API key. Retain old keys for backups, any not-yet-rewrapped rows, and pending worker envelopes. Replacing a file is not a migration. `cluster controller-bundle` packages `dataDir/secrets.key`, not overrides. Back up privately.
 
 ### Remote `nodes[]`
 
@@ -153,8 +154,9 @@ The controller learns and pins the incarnation of an initialized node; you do no
 | `id` | Required | Node identifier matching `[A-Za-z0-9][A-Za-z0-9_-]{0,100}` (up to `64` chars when provisioned via `cellglen cluster`). Must match controller `nodes[].id` and role cert CN. |
 | `stateDir` | Required | Canonical absolute `0700` journal directory owned by the effective UID. Preserve its incarnation, profile and accepted-operation records across restarts. |
 | `listen` | Required in remote mode | Private node-agent listener. Do not expose it as the SDK `sandboxUrl`. |
-| `controlPlaneUrl` | Required in remote mode | Fixed HTTPS controller origin without userinfo, query, fragment or a non-root path. |
-| `controllerIdentity` | Required in remote mode | Allowed controller role, distinct from the node `id`. |
+| `controlPlaneUrls` | Required in remote mode unless using `controlPlaneUrl` | Ordered HTTPS origins without userinfo, query, fragment or a non-root path. A legacy `controlPlaneUrl` must agree with the first entry. Heartbeats fail over on transport errors and 502/503/504, not on authorization failures. |
+| `controllerIdentity`, `controllerIdentities` | Required in remote mode | Pin one controller CN, or declare a rotation set of `commonName` or `spiffeSan` roles with optional Unix `notAfter`. Keep these disjoint from gateway, metrics and worker identities. |
+| `streamVerifyKeys`, `lkgDir` | Optional | Ed25519 public keys (base64 by signer ID). The private `0700` last-known-good directory defaults to `stateDir/lkg`. See [control streams](#control-streams). |
 | `dataGatewayIdentities` | Empty | Additional distinct roles allowed to use **data** handlers only. Entries cannot be empty, duplicated or equal to the controller or node role. |
 | `clusterId` | Required | Cluster identity matching the controller and gateway. |
 | `templateId` | Required with `worker.templateDir`; optional default with `worker.templates` | Logical default template ID on this node. When `worker.templates` is nonempty and `templateId` is set, it must appear in `worker.templates` with geometry matching `worker.cpuCount` / `worker.memoryMB` / `worker.diskSizeMB`. Leave empty for a catalog-only node whose templates are all declared in `worker.templates`. |
@@ -188,18 +190,27 @@ The controller learns and pins the incarnation of an initialized node; you do no
 - **TLS 1.3 role verification**: leaf CN must match the configured role identity, and server SANs must cover the dialed hostname/IP independently of the role CN. Controllers/nodes need server + client usages; gateways use client usage upstream and a separate `publicTls` server cert for clients.
 - **Role isolation**: sharing a CA never makes controller, node, and data-gateway roles interchangeable; keep role certificates away from SDK clients (which need only the public CA chain).
 
+## Control streams
+
+Set controller `controlPlaneUrls`, `streamSigningKeyFile` (owned `0600` Ed25519 seed), `streamSigningKeyId` (default `default`), `controllerIdentities`, `dataGatewayIdentities` and optional `metricsIdentity`. Roles are objects such as `{"commonName":"gateway"}`. `revokedSerials` uses decimal certificate serial strings. Distribute the corresponding public `streamVerifyKeys` separately to nodes and edge gateways. Keep the **same signing key and membership configuration on every replica**. Changing policy cannot roll membership back.
+
+- Verified mTLS peers read `/internal/streams/identity` or long-poll `/internal/streams/identity/watch?since=REV`. Gateway-only `/internal/streams/node-directory` returns the signed directory without role lists. Fenced owners are not routes.
+- Publish operator policy with an API key or controller certificate to `POST /internal/admin/policy`. For example: `{"schemaVersion":1,"clusterId":"production","scope":{"kind":"canary","selector":{"zone":"west"}},"governance":{"maxAsyncQueued":32}}`. Supply a complete declaration per scope. `cluster` defaults are overlaid by matching `canary` selectors and finally `{"kind":"node","nodeId":"worker-1"}`. Use `[]` to remove an inherited list.
+- Peers receive a push or fetch `/internal/streams/policy?nodeId=ID&since=REV`. Invalid updates keep the last working runtime and private on-disk copy. `GET /internal/admin/policy/revisions` shows immutable history and acknowledgements. `POST /internal/admin/policy/rollback` with `{"targetRevision":1}` republishes that declaration under a new revision.
+- Stream policy contains metadata and limits, **never host paths, private keys or cleartext secrets**. Local `SIGHUP` reloads supported runtime fields and node-local `worker.sharedFS`, not hardware, listeners or native execution authority. Registry clients can select observed `hw.cellglen.io/` labels (`arch`, `cpu-model`, `ram-gib`, `kernel`, `state-fs`, `kvm`, `vhost-vsock`) but cannot set them.
+
 ## Egress credential broker
 
 The host broker injects approved upstream HTTPS headers on the execution node ([request flow](../guides/credentials.md), [network updates](api.md#update-a-running-sandbox)):
 
-- **Static routes**: operator defines `routes[]` here and allows route names in `/etc/cellglen/vmm-helper.json` (`egress.credentialRoutes`); apps grant them via native `egress.credentialRoutes` or `--credential`.
+- **Named routes**: define local `routes[]` or publish `egressBrokerRoutes` over the policy stream. Apps still need an explicit `egress.credentialRoutes` or `--credential` grant. A streamed route uses `secretless: true` or `secretRef` plus a header. The worker resolves the reference through its configured provider, or through the controller vault over the existing management channel. The controller checks the worker, live sandbox grant, upstream host and method before releasing a short-lived header. Streamed routes cannot shadow local grants.
 - **Dynamic vault rules**: apps reference `/secrets` entries via `network.rules` or live `PUT /sandboxes/{id}/network` (no `egressBroker` object required for standard public HTTPS upstreams; node ceiling still applies).
 - **RAM-only dynamic sessions**: updating `/secrets` does not alter running sandboxes — reapply the full network policy. After a restart or hibernation loss that clears worker RAM, brokered destinations fail closed until reapplied ([security boundaries](../operations/security.md#brokered-api-credentials)).
 - **Guest trust**: the broker renews the sandbox's ephemeral CA before expiry and retries delivery of the public certificate to the running guest. The private key stays in host memory. This is independent of rotation of the cluster's role CA.
 
 | `egressBroker` field | Requirement or default |
 | --- | --- |
-| `routes` | Static route entries. Each requires `name`, `origin` (HTTPS), `headerName`, and `secretFile` (absolute private `0600` file). Optional: `headerPrefix`, `envVar`, `requirePlaceholder`, `allowedMethods`, `allowedPathPrefixes`, `caFile`, `allowPrivateUpstream`, and `allowedPrivateCIDRs`. Private upstreams require both `allowPrivateUpstream: true` and explicit CIDRs. |
+| `routes` | Each requires `name` and exact HTTPS `origin`. Use `headerName` and a private `0600` `secretFile` or a provider. `secretless: true` forbids injection and placeholder fields. Optional: `headerPrefix`, `envVar`, `requirePlaceholder`, `allowedMethods`, `allowedPathPrefixes`, and either local `caFile` or inline `caPem` (up to 1 MiB). Private upstreams need both `allowPrivateUpstream: true` and explicit `allowedPrivateCIDRs`. Host, metadata, control and slot protections cannot be overridden. |
 | `maxInFlightPerSlot` | `16` by default; `1..64`. |
 | `maxRequestBodyBytes` | `10` MiB by default; `1` byte to `64` MiB. |
 | `upstreamTimeoutSeconds` | `30` by default; `1..300`. |
@@ -221,6 +232,7 @@ Schema: [`internal/worker/config.go`](https://github.com/cwj2001/cellglen/blob/m
 | `firecracker` | Required | Pinned Firecracker binary. Its SHA-256 must equal `firecrackerSHA256` in the template's `template.json`. |
 | `kernel` | Required | Guest kernel image. Its SHA-256 must equal the template's `kernelSHA256`. |
 | `helper` | Required | Root-owned `vmm-helper`. Connects to the resident `vmm-helper daemon` at `/run/cellglen/vmm-helper.sock` by default (`0` hot-path `sudo`, `0` per-VM helpers) with automatic legacy `sudo -n` fallback when absent. Owns network namespaces, TAPs, nft rules, and the VMM jail. |
+| `helperSocket`, `sharedMemfd`, `uffdHotset` | Optional | Configure the helper socket (absolute path or `off`), shared memory (`off`, `auto`, `on`) and UFFD hotset (boolean, default `true`). Nonempty `CELLGLEN_VMM_HELPER_SOCKET`, `CELLGLEN_FC_SHARED_MEMFD` and `CELLGLEN_UFFD_HOTSET` override JSON. |
 | `templateDir` | Required when `templates` is omitted; must be empty when `templates` is set | Single-template mode: operator-built pristine template directory from `cellglen template build` (`template.json`, `rootfs.ext4`, `snapshot.mem`, `snapshot.state`, and optional `manifest.json`). Mutually exclusive with `templates`. |
 | `templates` | Optional (`1..32` entries); mutually exclusive with `templateDir` | Multi-template catalog (`{id, dir, cpuCount, memoryMB, diskSizeMB}`; local mode or each worker, rejected on remote controllers). Validates every template's hashes, geometry, and disk/inode ceilings at startup before materializing into `home/snapshots/template-<identity>`. |
 | `home` | Required | Private runtime home (`0700`) for VM directories, captures, network records, and suspension records. Must not be `/` or alias any template directory. |
@@ -230,7 +242,7 @@ Schema: [`internal/worker/config.go`](https://github.com/cwj2001/cellglen/blob/m
 | `diskSizeMB` | Required | Positive raw root-device capacity in MiB matching `rootfsBytes / 1048576` of the template (or default entry). Usable filesystem space is lower; requires `nodeResources.disk` to enforce physical host disk and ext4 inode quotas. |
 | `operationTimeoutSeconds` | Required | `1..3600`. Bounds one engine operation (not sandbox lifetime); must match between controller and worker in coordinated `config check`. A timeout leaves the operation outcome uncertain rather than rolling it back. |
 
-Keep runtime paths in operator configuration, not create requests. Configure the complete `worker.templates` catalog before the node's first start. The execution journal refuses to reopen with a changed catalog; see [how to provision a replacement](../guides/templates.md#multiple-templates-on-one-node).
+Keep runtime paths in operator configuration, not create requests. In a multi-template catalog, a corrupt template is marked unavailable without disabling healthy peers. A corrupt single-template installation still fails startup. Catalog edits must respect live and retained snapshot pins; see [how to provision a replacement](../guides/templates.md#multiple-templates-on-one-node).
 
 ### Firecracker runtime environment
 
@@ -375,6 +387,8 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 
 #### Runtime & `vmm-helper daemon` environment variables
 
+`vmm-helper.json` accepts `netBackend`, `nftBackend`, `warmPool`, `jailerPath` and `jailerMemoryMerge`. Nonempty service environment variables override these values. `allowCredentialBroker` defaults to `true` without changing the legacy ceiling digest; explicit `false` retains the legacy route-name ceiling. Optional `credentialBrokerPorts` limits broker DNAT ports. Port 53 and storage ports are reserved. Narrowing a live ceiling requires a drain. The root helper never downloads streams or stores policy history.
+
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `CELLGLEN_VMM_HELPER_SOCKET` | Unset (auto-discover `/run/cellglen/vmm-helper.sock`) | Set on `cellglen` (`local`/`node-agent`). When unset, installed helpers dial `/run/cellglen/vmm-helper.sock` and fall back automatically to `sudo -n vmm-helper` if absent (`ENOENT`/`ECONNREFUSED`). Setting a canonical absolute path requires that socket and **fails closed** if unreachable; setting `off`, `disabled`, `none`, or empty forces legacy `sudo -n`. |
@@ -426,7 +440,8 @@ Use the exact capitalized field names below for `checkpointStore`; they follow t
 | `Endpoint` | Required origin without userinfo, query, fragment, opaque URL, or non-root path. Strictly requires `https://` (TLS 1.2+, negotiating TLS 1.3 when supported) by default; `http://` is permitted only with explicit `allowInsecureHttp: true`. |
 | `Bucket`, `Region` | Required private artifact bucket and explicit region. Provision the bucket and ACLs separately; `Open` does not create or change them. |
 | `Prefix` | Optional. Each slash-separated component must be a nonempty checkpoint ID matching `[A-Za-z0-9][A-Za-z0-9_-]{0,127}`. No leading, trailing or doubled slash. |
-| `CredentialsFile` | Required private `0600` JSON `{ "accessKey": "...", "secretKey": "..." }` (<= 16 KiB). Use a host-side artifact principal, never the guest dataset principal. |
+| `CredentialsFile` | Static mode: private `0600` JSON `{ "accessKey": "...", "secretKey": "..." }` (<= 16 KiB). Use a host-side artifact principal, never the guest dataset principal. |
+| `authMode`, `roleArn`, `webIdentityTokenFile` | `static` is inferred only when a credentials file is supplied. Use `iam` for instance credentials or provide an IRSA role/token pair via JSON or `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE`. Checkpoint and template artifact clients refresh temporary credentials. These settings do not grant credentials to guests. |
 | `CAFile` | Optional CA PEM file, at most 1 MiB, added to system roots. Accepts `0644` regular single-link files owned by caller or root (including `/etc/ssl/certs/`) while rejecting symlinks, hardlinks, and group/world-writable paths. Forbidden when `Endpoint` uses `http://`. |
 | `allowInsecureHttp` | Optional boolean (`false` by default). Note lower-camel JSON key. When explicitly `true`, allows `http://` endpoints (forbidding `CAFile`, retaining strict scheme+host pinning and anti-redirect protection, and logging a startup `slog.Warn`). |
 | `Addresses` | Optional numeric IP pins; an empty set uses DNS. TLS still verifies the `Endpoint` hostname, and redirects cannot send credentials to another host. |
@@ -450,9 +465,10 @@ Firecracker checkpoints store either self-contained `manifest v1` (`FCSPRS2`) sp
 | `clusterId` | Required bounded cluster identifier matching the nodes and controller. |
 | `gatewayIdentity` | Required distinct bounded data-role identity. Must match the private client certificate and appear in node `dataGatewayIdentities`. |
 | `tls.certFile`, `tls.keyFile`, `tls.caFile` | Private upstream role mTLS, configured separately from `publicTls`. A public listener certificate does not grant a control role. |
-| `nodes` | Static owner pins. At least one is required unless `nodeRegistry.enabled` is true. Node IDs, role identities, normalized origins and route tags must be unique across both directories. |
+| `nodes` | Static owner pins. Required only for static mode. Node IDs, role identities, normalized origins and route tags must be unique. |
+| `directoryMode` | `static`, `postgres`, or `controller`. For a zero-PostgreSQL edge, choose `controller`, supply `controlPlaneUrls`, `controllerIdentities` and `streamVerifyKeys`, and omit all PostgreSQL settings. Use a durable private `lkgDir` to retain state across restarts. |
 | `nodeRegistry` | Disabled by default. Set `{"enabled":true,"pollIntervalSeconds":2}` to watch the controller's PostgreSQL registry. Omitted or zero interval means `2` seconds. |
-| `postgresDsnFile` | Required with the registry. Absolute path to a private DSN file for the same database as the controller. Static-only gateways need no database access. |
+| `postgresDsnFile` | Required only in PostgreSQL registry mode. Absolute path to a private DSN file for the same database as the controller. |
 | `postgresSchema`, `postgresTlsPolicy` | Schema (default `cellglen`) and TLS policy (default `strict`), as for the controller. Set only with `postgresDsnFile`. |
 | `nodes[].id` | Stable node ID. |
 | `nodes[].incarnation` | Actual persisted node incarnation. Do not copy an example value or infer it from sandbox metadata. |

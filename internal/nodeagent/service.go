@@ -124,12 +124,16 @@ type CreateResult struct {
 	Instance   *core.Instance
 }
 
+// TemplateArtifactsInvalid is a sanitized static-template load failure.
+const TemplateArtifactsInvalid = "TemplateArtifactsInvalid"
+
 type TemplateInfo struct {
 	TemplateID     string            `json:"templateID"`
 	ManifestSHA256 string            `json:"manifestSHA256"`
 	Profile        imagespec.Profile `json:"profile"`
 	Ready          bool              `json:"ready"`
 	Managed        *bool             `json:"managed,omitempty"`
+	LoadError      string            `json:"loadError,omitempty"`
 }
 
 // Older agents omit managed even for dynamically installed templates.
@@ -139,7 +143,7 @@ func (t TemplateInfo) IsStatic() bool {
 
 func (t TemplateInfo) Equal(other TemplateInfo) bool {
 	return t.TemplateID == other.TemplateID && t.ManifestSHA256 == other.ManifestSHA256 &&
-		t.Profile == other.Profile && t.Ready == other.Ready &&
+		t.Profile == other.Profile && t.Ready == other.Ready && t.LoadError == other.LoadError &&
 		(t.Managed == other.Managed || t.Managed != nil && other.Managed != nil && *t.Managed == *other.Managed)
 }
 
@@ -156,14 +160,24 @@ type NodeInfo struct {
 	HTTPPortPolicy             *HTTPPortPolicy `json:"httpPortPolicy,omitempty"`
 	TieredDemotionSource       string          `json:"tieredDemotionSource,omitempty"`
 	MaxInstances, MaxSnapshots int
-	PolicyVersion              uint64
-	Quiescent                  bool
-	Diagnostics                bool            `json:"diagnostics"`
-	RemoteHibernate            bool            `json:"remoteHibernate,omitempty"`
-	TemplateCatalog            []TemplateInfo  `json:"templateCatalog"`
-	Placement                  *PlacementInfo  `json:"placement,omitempty"`
-	AdmissionReasonCode        string          `json:"admissionReasonCode,omitempty"`
-	SharedFSExports            map[string]bool `json:"sharedFSExports,omitempty"`
+	// PolicyMaxInstances retains the independently versioned CAS limit when a
+	// runtime overlay changes the effective admission window.
+	PolicyMaxInstances  int `json:"policyMaxInstances,omitempty"`
+	PolicyVersion       uint64
+	Quiescent           bool
+	Diagnostics         bool            `json:"diagnostics"`
+	RemoteHibernate     bool            `json:"remoteHibernate,omitempty"`
+	TemplateCatalog     []TemplateInfo  `json:"templateCatalog"`
+	Placement           *PlacementInfo  `json:"placement,omitempty"`
+	AdmissionReasonCode string          `json:"admissionReasonCode,omitempty"`
+	SharedFSExports     map[string]bool `json:"sharedFSExports,omitempty"`
+}
+
+func (i *NodeInfo) DurableMaxInstances() int {
+	if i.PolicyMaxInstances != 0 {
+		return i.PolicyMaxInstances
+	}
+	return i.MaxInstances
 }
 
 var hardwareToken = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)

@@ -47,6 +47,7 @@ type sandboxGateway struct {
 	cfg              Config
 	router           *executionRouter
 	dataHandler      atomic.Pointer[datagateway.Handler]
+	runtime          atomic.Pointer[controllerRuntime]
 	checkpoints      *checkpointstore.Store
 	templateBuilds   *templatebuild.Manager
 	templateMetadata templatebuild.MetadataReader
@@ -93,6 +94,9 @@ type Server struct {
 	registryAPI       *NodeRegistryAPI
 	directory         *NodeDirectoryWatcher
 	handler           http.Handler
+	routeHandler      http.Handler
+	identityStream    identityStream
+	policyStream      policyStream
 	closeOnce         sync.Once
 	shuttingDown      atomic.Bool
 	diagnosticSlots   chan struct{}
@@ -114,19 +118,8 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	}
 	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, bindings: make(map[string]core.Storage, len(cfg.StorageBindings))}, observeDone: make(chan struct{})}
 	s.idempotency.boundTTL = boundIdempotencyRetention(cfg.Worker.OperationTimeoutSeconds)
-	if cfg.WriteGuard != nil {
-		sandboxWrites := *cfg.WriteGuard
-		if sandboxWrites.Mode == "aimd" && sandboxWrites.TargetRTT == 0 {
-			// This slot spans VM startup, not just a metadata transaction.
-			sandboxWrites.TargetRTT = 1500 * time.Millisecond
-		}
-		s.writeGuard, err = newControllerWriteGuard(sandboxWrites)
-		if err == nil {
-			s.metadataGuard, err = newControllerWriteGuard(*cfg.WriteGuard)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("writeGuard: %w", err)
-		}
+	if s.writeGuard, s.metadataGuard, err = guards(cfg.WriteGuard); err != nil {
+		return nil, fmt.Errorf("writeGuard: %w", err)
 	}
 	if cfg.CheckpointStore != nil {
 		s.checkpoints, err = checkpointstore.Open(*cfg.CheckpointStore)
@@ -192,15 +185,23 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		err = s.configureNodeRegistry(ctx)
 	}
 	if err == nil {
+		err = s.initIdentityStream(ctx)
+	}
+	if err == nil {
 		s.day2, err = s.newDay2Ops()
 		if err == nil {
-			s.day2.otlp = s.otlp
+			s.day2.trace = s.traceHandler
 			s.day2.cfg.ListSandboxes = s.listDrainTargets
 			s.day2.cfg.Evictor.cfg.Backend = startupDrainBackend{NodeAgentDrainBackend{ResolveNode: s.router.drainingOwner}}
 		}
 	}
 	if err == nil && cfg.TemplateBuild != nil && cfg.TemplateBuild.Enabled {
 		s.templateBuilds, err = templatebuild.NewManager(*cfg.TemplateBuild, s.policy.db, s.syncTemplateToCluster, s.removeTemplateFromCluster)
+	}
+	if err == nil {
+		s.routeHandler = s.routes()
+		s.handler = s.WithHealthProbes(s.otlp.HTTPHandler(s.routeHandler, true))
+		err = s.initPolicyStream(ctx)
 	}
 	var tcpListener net.Listener
 	var tcpConfig tcpTLSConfig
@@ -228,10 +229,13 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	}
 	s.cancel = cancel
 	s.wakeBaseCtx = loopCtx
+	s.background.Go(func() { s.runPolicyStream(loopCtx) })
+	if s.identityStream.key != nil {
+		s.background.Go(func() { s.watchIdentity(loopCtx) })
+	}
 	if tcpListener != nil {
 		s.background.Go(func() { s.runTCPTLSListener(loopCtx, tcpListener, tcpConfig) })
 	}
-	s.handler = s.WithHealthProbes(s.otlp.HTTPHandler(s.routes(), true))
 	go s.observeNodes(loopCtx)
 	s.background.Go(func() { s.refreshManagedTemplates(loopCtx) })
 	if s.volumes != nil {
@@ -294,6 +298,8 @@ func (s *Server) routes() http.Handler {
 	s.registerRewindRoutes(mux)
 	s.registerVolumeRoutes(mux)
 	s.registerDiagnosticRoutes(mux)
+	s.registerStreamRoutes(mux)
+	mux.HandleFunc("POST /internal/broker/v1/credentials/resolve", s.managementInput(s.resolveStreamCredential))
 	if s.day2 != nil {
 		s.day2.RegisterRoutes(mux, s.api, s.drainWriteAPI)
 	}
@@ -308,7 +314,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /internal/nodes/{id}/sandboxes", s.adminNodeSandboxes)
 	mux.HandleFunc("GET /internal/nodes/{id}/policy", s.adminNodePolicy)
 	mux.HandleFunc("POST /internal/nodes/{id}/policy", s.managementInput(s.adminNodePolicyUpdate))
-	mux.HandleFunc("POST /internal/nodes/{id}/drain", s.managementInput(s.otlp.TraceHandler("node.drain", s.adminNodeState)))
+	mux.HandleFunc("POST /internal/nodes/{id}/drain", s.managementInput(s.traceHandler("node.drain", s.adminNodeState)))
 	mux.HandleFunc("POST /internal/nodes/{id}/ready", s.managementInput(s.adminNodeState))
 	mux.HandleFunc("GET /internal/node-policy-actions/{actionID}", s.adminNodePolicyAction)
 	// Explicit 501 for known E2B endpoints intentionally deferred past v0.1.0.
@@ -329,12 +335,17 @@ func (s *Server) routes() http.Handler {
 	})
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.handler.ServeHTTP(w, r) }
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if current := s.runtime.Load(); current != nil && current.handler != nil {
+		current.handler.ServeHTTP(w, r)
+		return
+	}
+	s.handler.ServeHTTP(w, r)
+}
 
 // BeginShutdown withdraws readiness without closing the listener or cutting
 // off requests while the load balancer propagates endpoint removal.
 func (s *Server) BeginShutdown() { s.shuttingDown.Store(true) }
-
 func (s *Server) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
@@ -359,6 +370,7 @@ func (s *Server) Close() error {
 		}
 		<-s.observeDone
 		s.background.Wait()
+		clear(s.identityStream.key)
 		if s.policyDone != nil {
 			<-s.policyDone
 		}
@@ -437,7 +449,7 @@ func (s *sandboxGateway) validAPIKey(values []string) bool {
 func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var entered time.Time
-		if s.cfg.PhaseTrace && r.Header.Get(phaseTraceHeader) == "1" {
+		if s.liveConfig().PhaseTrace && r.Header.Get(phaseTraceHeader) == "1" {
 			entered = time.Now()
 		}
 		if !s.validAPIKey(r.Header.Values("X-API-KEY")) {
@@ -453,7 +465,7 @@ func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *sandboxGateway) writeAPI(next http.HandlerFunc) http.HandlerFunc {
-	return s.api(s.guardWrite(s.metadataGuard, next))
+	return s.api(s.guardWrite(true, next))
 }
 
 // Idempotent creates replay the captured status and body, not transient headers.
@@ -468,16 +480,15 @@ func (w keyedCreateWriter) WriteHeader(status int) {
 func (s *sandboxGateway) createAPI() http.HandlerFunc {
 	// Only the idempotency owner starts a sandbox. PostgreSQL claims and
 	// replays still need write admission, but never consume a create slot.
-	create := s.create
-	if s.cfg.MaxConcurrentCreates > 0 {
-		create = s.createGuard
+	create := func(w http.ResponseWriter, r *http.Request) {
+		if s.liveConfig().MaxConcurrentCreates > 0 {
+			s.createGuard(w, r)
+			return
+		}
+		s.create(w, r)
 	}
-	write := s.guardWrite(s.writeGuard, s.withCreateIdempotency(create))
-	dbFree := write
-	// Keep static policies and explicitly fixed windows, not DB latency feedback.
-	if g := s.cfg.WriteGuard; g != nil && g.Mode == "aimd" && (g.MaxLimit == 0 || g.MinLimit != g.MaxLimit) {
-		dbFree = s.withCreateIdempotency(s.createGuard)
-	}
+	write := s.guardWrite(false, s.withCreateIdempotency(create))
+	dbFree := s.withCreateIdempotency(s.createGuard)
 	return s.api(s.measure(observability.OpCreate, func(w http.ResponseWriter, r *http.Request) {
 		if _, keyed := r.Header["Idempotency-Key"]; keyed {
 			w = keyedCreateWriter{w}
@@ -486,12 +497,17 @@ func (s *sandboxGateway) createAPI() http.HandlerFunc {
 				return
 			}
 		}
-		dbFree(w, r)
+		// Keep static policies and fixed windows, not DB latency feedback.
+		if g := s.liveConfig().WriteGuard; g != nil && g.Mode == "aimd" && (g.MaxLimit == 0 || g.MinLimit != g.MaxLimit) {
+			dbFree(w, r)
+			return
+		}
+		write(w, r)
 	}))
 }
 
 func (s *sandboxGateway) acquireCreateSlot(w http.ResponseWriter) bool {
-	limit := s.cfg.MaxConcurrentCreates
+	limit := s.liveConfig().MaxConcurrentCreates
 	if limit == 0 {
 		limit = s.router.createLimit()
 	}
@@ -517,20 +533,31 @@ func (s *sandboxGateway) sandboxWriteAPI(op observability.Operation, next http.H
 		next = func(w http.ResponseWriter, r *http.Request) {
 			// Both fork routes meter only surviving children after the
 			// aggregate outcome is known. Remote agents own separate sinks.
-			if s.eventSink != nil && r.PathValue("id") != "" {
-				r = r.WithContext(nodeagent.WithForkEventSink(r.Context(), s.eventSink))
+			if sink := s.currentSink(); sink != nil && r.PathValue("id") != "" {
+				r = r.WithContext(nodeagent.WithForkEventSink(r.Context(), sink))
 			}
 			create(w, r)
 		}
 	}
-	return s.api(s.measure(op, s.guardWrite(s.writeGuard, next)))
+	return s.api(s.measure(op, s.guardWrite(false, next)))
 }
 
-func (s *sandboxGateway) guardWrite(guard controllerWriteGuard, next http.HandlerFunc) http.HandlerFunc {
-	if guard == nil {
-		return next
+func (s *sandboxGateway) guardWrite(metadata bool, next http.HandlerFunc) http.HandlerFunc {
+	onShed := func() { s.red.IncRejection(string(observability.RejectWriteGuard)) }
+	return func(w http.ResponseWriter, r *http.Request) {
+		write, meta := s.writeGuard, s.metadataGuard
+		if live := s.runtime.Load(); live != nil {
+			write, meta = live.writes, live.metadata
+		}
+		if metadata {
+			write = meta
+		}
+		if write == nil {
+			next(w, r)
+			return
+		}
+		write.wrapWriteHandler(next, onShed)(w, r)
 	}
-	return guard.wrapWriteHandler(next, func() { s.red.IncRejection(string(observability.RejectWriteGuard)) })
 }
 
 func newSecret(prefix string, n int) (string, error) {
@@ -585,11 +612,12 @@ func (r *createRequest) unsupportedOverrides() bool {
 }
 
 func (s *sandboxGateway) timeout(value *int) (int, error) {
-	seconds := s.cfg.DefaultTimeoutSeconds
+	cfg := s.liveConfig()
+	seconds := cfg.DefaultTimeoutSeconds
 	if value != nil {
 		seconds = *value
 	}
-	if seconds < 1 || seconds > s.cfg.MaxTimeoutSeconds {
+	if seconds < 1 || seconds > cfg.MaxTimeoutSeconds {
 		return 0, errors.New("timeout outside configured limits")
 	}
 	return seconds, nil
@@ -613,8 +641,8 @@ func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[s
 		return nil, false
 	}
 	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "envdVersion": version}
-	if s.cfg.SandboxDomain != "" {
-		result["domain"] = s.cfg.SandboxDomain
+	if domain := s.liveConfig().SandboxDomain; domain != "" {
+		result["domain"] = domain
 	}
 	result["egress"] = effectiveEgress(instance.Egress)
 	if !details {
@@ -638,8 +666,8 @@ func (s *sandboxGateway) descriptor(instance core.Instance, details bool) (map[s
 // metadata is unavailable. Legacy SDK descriptors still require that metadata.
 func (s *sandboxGateway) details(instance core.Instance) map[string]any {
 	result := map[string]any{"clientID": s.cfg.ClusterID, "sandboxID": instance.ID, "templateID": instance.TemplateID, "cpuCount": instance.CPUCount, "memoryMB": instance.MemoryMB, "diskSizeMB": instance.DiskSizeMB, "startedAt": instance.CreatedAt, "endAt": instance.ExpiresAt, "state": instance.State, "metadata": publicMetadata(instance.Metadata), "allowInternetAccess": false}
-	if s.cfg.SandboxDomain != "" {
-		result["domain"] = s.cfg.SandboxDomain
+	if domain := s.liveConfig().SandboxDomain; domain != "" {
+		result["domain"] = domain
 	}
 	result["egress"] = effectiveEgress(instance.Egress)
 	result["autoPause"] = instance.AutoPause
@@ -878,8 +906,16 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			complete()
 			break
 		}
-		command, err := s.createRequestFor(r, node, templateID, seconds)
+		scopedSeconds, release, allowed := s.admitScopedCreate(w, r.Context(), node, request.Timeout, seconds)
+		if !allowed {
+			complete()
+			return
+		}
+		command, err := s.createRequestFor(r, node, templateID, scopedSeconds)
 		if err != nil {
+			if release != nil {
+				release()
+			}
 			complete()
 			recordWriteError(w, err)
 			reject(w, 503, "sandbox identity unavailable")
@@ -903,6 +939,9 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		}
 		call := trace.Start(phasetrace.CategoryCreate, "node_create")
 		instance, err := s.router.createOnNode(r.Context(), node.config.ID, node.service, command)
+		if release != nil {
+			release()
+		}
 		call.End()
 		egressbroker.ClearDynamicRoutes(command.DynamicCredentials)
 		command.DynamicCredentials = nil
@@ -957,7 +996,7 @@ func (s *sandboxGateway) selectFreshStorage(mode, bindingID string) (string, str
 		return "", "", err
 	}
 	if mode != "none" {
-		if _, ok := s.bindings[bindingID]; !ok {
+		if _, ok := s.currentBindings()[bindingID]; !ok {
 			return "", "", errors.New("unknown storage binding")
 		}
 	}
@@ -1005,8 +1044,8 @@ func (s *sandboxGateway) kill(w http.ResponseWriter, r *http.Request) {
 		s.instanceError(w, err)
 		return
 	}
-	if s.eventSink != nil && !s.sharesEventSink(node) {
-		s.eventSink.Emit(observability.RuntimeEvent{Type: observability.EventSandboxDeleted, SandboxID: r.PathValue("id"), NodeID: node.config.ID})
+	if sink := s.currentSink(); sink != nil && !s.sharesEventSink(node) {
+		sink.Emit(observability.RuntimeEvent{Type: observability.EventSandboxDeleted, SandboxID: r.PathValue("id"), NodeID: node.config.ID})
 	}
 	w.WriteHeader(204)
 }
@@ -1094,6 +1133,13 @@ func (s *sandboxGateway) restore(w http.ResponseWriter, r *http.Request) {
 	if !s.router.admits(node) {
 		s.rejectCapacity(w, "no accepting execution node")
 		return
+	}
+	seconds, done, allowed := s.admitScopedCreate(w, r.Context(), node, request.Timeout, seconds)
+	if !allowed {
+		return
+	}
+	if done != nil {
+		defer done()
 	}
 	command, err := s.requestFor(node, seconds)
 	if err != nil {

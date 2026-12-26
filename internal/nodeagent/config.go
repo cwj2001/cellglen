@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/keyring"
@@ -85,6 +86,9 @@ type Config struct {
 	ControlPlaneURL              string                              `json:"controlPlaneUrl"`
 	ControlPlaneURLs             []string                            `json:"controlPlaneUrls,omitempty"`
 	ControllerIdentity           string                              `json:"controllerIdentity"`
+	ControllerIdentities         []controlstreams.RoleIdentity       `json:"controllerIdentities,omitempty"`
+	StreamVerifyKeys             map[string]string                   `json:"streamVerifyKeys,omitempty"`
+	LKGDir                       string                              `json:"lkgDir,omitempty"`
 	DataGatewayIdentities        []string                            `json:"dataGatewayIdentities,omitempty"`
 	MetricsIdentity              string                              `json:"metricsIdentity,omitempty"`
 	ClusterID                    string                              `json:"clusterId"`
@@ -102,6 +106,7 @@ type Config struct {
 	BalloonReclaim               *BalloonReclaimConfig               `json:"balloonReclaim,omitempty"`
 	PSI                          *PSIConfig                          `json:"psi,omitempty"`
 	Conditions                   *NodeConditionConfig                `json:"conditions,omitempty"`
+	PhaseTrace                   *bool                               `json:"phaseTrace,omitempty"`
 	EventSink                    *EventSinkConfig                    `json:"eventSink,omitempty"`
 	OTLP                         *observability.OTLPConfig           `json:"otlp,omitempty"`
 	SandboxMetrics               *observability.SandboxMetricsConfig `json:"sandboxMetrics,omitempty"`
@@ -110,6 +115,7 @@ type Config struct {
 	EgressBroker                 *egressbroker.Config                `json:"egressBroker,omitempty"`
 	DynamicRulesKeyFile          string                              `json:"dynamicRulesKeyFile,omitempty"`
 	DynamicRulesKey              []byte                              `json:"-"`
+	StreamCredentialProvider     egressbroker.CredentialProvider     `json:"-"`
 	HeartbeatIntervalSeconds     int                                 `json:"heartbeatIntervalSeconds"`
 	ManagementBodyTimeoutSeconds int                                 `json:"managementBodyTimeoutSeconds"`
 	PortMin                      int                                 `json:"portMin"`

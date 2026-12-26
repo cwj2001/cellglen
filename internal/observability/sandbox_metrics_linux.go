@@ -12,11 +12,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
 
 type sandboxMetricsJSONL struct {
+	mu         sync.Mutex
+	refs       int
 	dir        *os.File
 	file       *os.File
 	name       string
@@ -49,7 +52,7 @@ func openSandboxMetricsJSONL(path string, maxBytes int64, maxBackups int) (_ *sa
 			fd = next
 		}
 	}
-	b := &sandboxMetricsJSONL{dir: os.NewFile(uintptr(fd), parent), name: name, maxBytes: maxBytes, maxBackups: maxBackups}
+	b := &sandboxMetricsJSONL{refs: 1, dir: os.NewFile(uintptr(fd), parent), name: name, maxBytes: maxBytes, maxBackups: maxBackups}
 	defer func() {
 		if resultErr != nil {
 			_ = b.close()
@@ -140,6 +143,8 @@ func (b *sandboxMetricsJSONL) open(exclusive bool) error {
 }
 
 func (b *sandboxMetricsJSONL) write(ctx context.Context, batch []SandboxMetricsSample) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.closed {
 		return os.ErrClosed
 	}
@@ -215,9 +220,47 @@ func (b *sandboxMetricsJSONL) rotate() error {
 	return errors.Join(err, b.open(true))
 }
 
+// A stricter policy must fit the existing files. Pin the exact validation
+// result through commit: the old worker cannot append or rotate in between.
+func (b *sandboxMetricsJSONL) prepareReload(maxBytes int64, maxBackups int) (func(), func(), error) {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil, nil, os.ErrClosed
+	}
+	for i := 0; i <= b.maxBackups; i++ {
+		name := b.name
+		if i != 0 {
+			name += "." + strconv.Itoa(i)
+		}
+		st, err := b.stat(name)
+		if errors.Is(err, unix.ENOENT) {
+			continue
+		}
+		if err == nil && (st.Size > maxBytes || i > maxBackups) {
+			err = errors.New("existing sandbox metrics files exceed requested retention")
+		}
+		if err != nil {
+			b.mu.Unlock()
+			return nil, nil, err
+		}
+	}
+	b.refs++
+	return func() {
+		b.maxBytes, b.maxBackups = maxBytes, maxBackups
+		b.mu.Unlock()
+	}, b.mu.Unlock, nil
+}
+
 func (b *sandboxMetricsJSONL) close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.closed {
 		return os.ErrClosed
+	}
+	b.refs--
+	if b.refs != 0 {
+		return nil
 	}
 	b.closed = true
 	var err error

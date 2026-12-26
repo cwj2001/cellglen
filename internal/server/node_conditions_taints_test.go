@@ -81,7 +81,7 @@ func TestNodeConditionsValidation(t *testing.T) {
 	if err := ValidateNodeConditions([]NodeCondition{blocker}); err != nil {
 		t.Fatalf("valid reason and message at byte limits: %v", err)
 	}
-	tooMany := slices.Repeat([]NodeCondition{blocker}, 6)
+	tooMany := slices.Repeat([]NodeCondition{blocker}, len(nodeConditionOrder)+1)
 	if allowed, reason := NodeConditionsAllowScheduling(tooMany); allowed || reason != "invalid node conditions" {
 		t.Errorf("oversized report returned (%t, %q)", allowed, reason)
 	}

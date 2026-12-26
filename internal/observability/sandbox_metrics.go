@@ -142,6 +142,7 @@ type SandboxMetricsSample struct {
 // SandboxMetricsSink asynchronously streams samples, retaining only a bounded queue.
 type SandboxMetricsSink struct {
 	queue *batchQueue[SandboxMetricsSample]
+	file  *sandboxMetricsJSONL
 }
 
 // OpenSandboxMetricsSink opens the configured private rotating JSONL sink, if enabled.
@@ -157,13 +158,31 @@ func OpenSandboxMetricsSink(c *SandboxMetricsConfig) (*SandboxMetricsSink, error
 	if err != nil {
 		return nil, fmt.Errorf("sandboxMetrics JSONL: %w", err)
 	}
-	queueSize := c.QueueSize
+	return newSandboxMetricsSink(b, c.QueueSize), nil
+}
+
+func newSandboxMetricsSink(b *sandboxMetricsJSONL, queueSize int) *SandboxMetricsSink {
 	if queueSize == 0 {
 		queueSize = sandboxMetricsDefaultQueueSize
 	}
 	// JSONL commits one line at a time. Keeping one record per write makes
 	// failures count exactly the lost record, not a partially written batch.
-	return &SandboxMetricsSink{queue: newBatchQueue(queueSize, 1, 250*time.Millisecond, b.write, b.close)}, nil
+	return &SandboxMetricsSink{queue: newBatchQueue(queueSize, 1, 250*time.Millisecond, b.write, b.close), file: b}
+}
+
+// PrepareJSONLReload retains the already pinned output directory while
+// preparing new queue and retention settings. Exactly one of commit or abort
+// must be called, before closing either sink.
+func (s *SandboxMetricsSink) PrepareJSONLReload(c *SandboxMetricsConfig) (next *SandboxMetricsSink, commit, abort func(), err error) {
+	if err := c.Validate(); err != nil {
+		return nil, nil, nil, err
+	}
+	maxBytes, maxBackups := c.retention()
+	commit, abort, err = s.file.prepareReload(maxBytes, maxBackups)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return newSandboxMetricsSink(s.file, c.QueueSize), commit, abort, nil
 }
 
 // Emit does not wait for the backend. Samples contain only fixed-size values and

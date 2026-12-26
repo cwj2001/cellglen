@@ -6,6 +6,7 @@ import (
 	"log/slog"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
@@ -58,6 +59,13 @@ type Config struct {
 	DefaultStorageMode           string                              `json:"defaultStorageMode,omitempty"`
 	ClusterID                    string                              `json:"clusterId,omitempty"`
 	ControllerIdentity           string                              `json:"controllerIdentity,omitempty"`
+	ControllerIdentities         []controlstreams.RoleIdentity       `json:"controllerIdentities,omitempty"`
+	ControlPlaneURLs             []string                            `json:"controlPlaneUrls,omitempty"`
+	DataGatewayIdentities        []controlstreams.RoleIdentity       `json:"dataGatewayIdentities,omitempty"`
+	MetricsIdentity              *controlstreams.RoleIdentity        `json:"metricsIdentity,omitempty"`
+	RevokedSerials               []string                            `json:"revokedSerials,omitempty"`
+	StreamSigningKeyFile         string                              `json:"streamSigningKeyFile,omitempty"`
+	StreamSigningKeyID           string                              `json:"streamSigningKeyId,omitempty"`
 	TLS                          *nodeagent.TLSFiles                 `json:"tls,omitempty"`
 	Nodes                        []core.NodeConfig                   `json:"nodes,omitempty"`
 	NodeLeaseSeconds             int                                 `json:"nodeLeaseSeconds,omitempty"`

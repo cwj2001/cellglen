@@ -104,11 +104,11 @@ func (a *Agent) applicableObservationFromBindingAt(ctx context.Context, i, curre
 		!a.sameObservationLifetimeBinding(current.core(), canonical) {
 		return false
 	}
-	if a.cfg.MaxInstances > 0 {
+	if limit := a.maxInstancesLocked(); limit > 0 {
 		if a.observationProofs == nil {
 			a.observationProofs = make(map[string][32]byte)
 		}
-		if _, present := a.observationProofs[sid]; !present && len(a.observationProofs) >= a.cfg.MaxInstances {
+		if _, present := a.observationProofs[sid]; !present && len(a.observationProofs) >= limit {
 			for id := range a.observationProofs {
 				delete(a.observationProofs, id)
 				break

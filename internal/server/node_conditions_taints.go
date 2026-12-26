@@ -24,6 +24,8 @@ const (
 	NodeConditionHelperDegraded NodeConditionType = "HelperDegraded"
 	// NodeConditionStorageUnreachable reports loss of storage connectivity.
 	NodeConditionStorageUnreachable NodeConditionType = "StorageUnreachable"
+	// NodeConditionTemplateDegraded reports an isolated static template failure.
+	NodeConditionTemplateDegraded NodeConditionType = "TemplateDegraded"
 )
 
 // ConditionStatus describes whether a node condition is present.
@@ -53,6 +55,7 @@ var nodeConditionOrder = [...]NodeConditionType{
 	NodeConditionMemoryPressure,
 	NodeConditionDiskPressure,
 	NodeConditionHelperDegraded,
+	NodeConditionTemplateDegraded,
 }
 
 var nodeConditionReason = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
@@ -100,7 +103,7 @@ func NodeConditionsAllowScheduling(conditions []NodeCondition) (bool, string) {
 		return false, "invalid node conditions"
 	}
 	for _, c := range ordered {
-		if c == nil || c.Status == ConditionFalse {
+		if c == nil || c.Status == ConditionFalse || c.Type == NodeConditionTemplateDegraded {
 			continue
 		}
 		if c.Status == ConditionUnknown && c.Type != NodeConditionKVMUnavailable && c.Type != NodeConditionStorageUnreachable {

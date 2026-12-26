@@ -20,9 +20,6 @@ type sandboxMetricsRuntime struct {
 
 func (a *Agent) startSandboxMetrics() error {
 	cfg := a.cfg.SandboxMetrics
-	if err := cfg.Validate(); err != nil {
-		return err
-	}
 	if cfg == nil || !cfg.Enabled {
 		return nil
 	}
@@ -33,13 +30,18 @@ func (a *Agent) startSandboxMetrics() error {
 	if err != nil {
 		return err
 	}
+	r, start := a.prepareSandboxMetrics(sink, cfg.SampleInterval())
+	a.runtimePolicy.sandboxMetrics.Store(r)
+	start()
+	return nil
+}
+
+func (a *Agent) prepareSandboxMetrics(sink *observability.SandboxMetricsSink, interval time.Duration) (*sandboxMetricsRuntime, func()) {
 	ctx, cancel := context.WithCancel(a.lifeCtx)
 	r := &sandboxMetricsRuntime{metrics: observability.NewSandboxMetrics(a.cfg.ID, sink), sink: sink, cancel: cancel, done: make(chan struct{})}
-	a.sandboxMetrics = r
 	source := sandboxMetricsSource{journal: a.journal.reader(), node: a.cfg.ID, incarnation: a.Incarnation(), home: a.cfg.Worker.Home, sample: a.resources.SampleSandboxCgroup}
 	// Close joins the sampler with a deadline rather than holding up a.wg on host reads.
-	go r.run(ctx, source, cfg.SampleInterval())
-	return nil
+	return r, func() { go r.run(ctx, source, interval) }
 }
 
 func (r *sandboxMetricsRuntime) Close(ctx context.Context) error {

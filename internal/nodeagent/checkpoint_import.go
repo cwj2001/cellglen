@@ -315,8 +315,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		a.mu.Unlock()
 		return refused("invalid_request")
 	}
-	if lookupErr != nil && a.egressAdmissionFence != "" {
-		reason := a.egressAdmissionFence
+	if reason := a.effectiveAdmissionFenceLocked(); lookupErr != nil && reason != "" {
 		a.mu.Unlock()
 		return refused(reason)
 	}
@@ -324,7 +323,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		a.mu.Unlock()
 		return refused("egress_audit_persistence_unavailable")
 	}
-	if lookupErr != nil && (a.policy.Draining || a.snapshotCount >= a.policy.MaxSnapshots || a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(1)) {
+	if lookupErr != nil && (a.policy.Draining || a.snapshotCount >= a.policy.MaxSnapshots || a.instanceCount >= a.maxInstancesLocked() || !a.canAllocatePortsLocked(1)) {
 		a.mu.Unlock()
 		return refused("node_capacity")
 	}
@@ -394,7 +393,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 			return refused("template_manifest_mismatch")
 		}
 	}
-	if !ok || binding.Endpoint != spec.Endpoint || binding.Bucket != spec.Bucket || (request.StorageMode != "" && request.StorageMode != spec.StorageMode) || (request.StorageBindingID != "" && request.StorageBindingID != spec.StorageBindingID) {
+	if !ok || lookupErr != nil && !a.storageAdmissionAllowed(spec.StorageBindingID) || binding.Endpoint != spec.Endpoint || binding.Bucket != spec.Bucket || (request.StorageMode != "" && request.StorageMode != spec.StorageMode) || (request.StorageBindingID != "" && request.StorageBindingID != spec.StorageBindingID) {
 		return refused("snapshot_binding_mismatch")
 	}
 	var captured egress.Captured
@@ -423,7 +422,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if lookupErr != nil {
 		a.mu.Lock()
 		custodyErr := a.loadEgressCustody(ctx)
-		reason := a.egressAdmissionFence
+		reason := a.effectiveAdmissionFenceLocked()
 		a.mu.Unlock()
 		if custodyErr != nil {
 			return refused("egress_ceiling_unavailable")
@@ -678,7 +677,8 @@ func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, s
 	if current, ok := a.templateInfo(record.targetTemplate()); !ok || !current.Equal(selected) {
 		return errors.New("checkpoint template changed during download")
 	}
-	if a.closed || a.egressAdmissionFence != "" || a.snapshotCount >= a.policy.MaxSnapshots {
+	if a.closed || a.effectiveAdmissionFenceLocked() != "" || a.snapshotCount >= a.policy.MaxSnapshots ||
+		!a.storageAdmissionAllowed(record.Snapshot.StorageBindingID) {
 		return errors.New("checkpoint admission unavailable")
 	}
 	if _, _, e := a.journal.instance(record.TargetSID); e == nil {

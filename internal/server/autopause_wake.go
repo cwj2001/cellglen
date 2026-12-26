@@ -165,9 +165,9 @@ func (w wakeDataTarget) wakeInstance(ctx context.Context, selected guestproxy.Re
 		w.s.router.mu.RLock()
 		allowed := w.node.info.AllowsHTTPPort(selected.GuestPort)
 		w.s.router.mu.RUnlock()
-		problem = selected.CheckDirectAccess(&i, w.s.cfg.PublicAppPorts, allowed)
+		problem = selected.CheckDirectAccess(&i, w.s.liveConfig().PublicAppPorts, allowed)
 	} else {
-		problem = selected.CheckAccess(&i, w.s.cfg.PublicAppPorts)
+		problem = selected.CheckAccess(&i, w.s.liveConfig().PublicAppPorts)
 	}
 	if problem != nil {
 		return core.Instance{}, problem
@@ -257,7 +257,7 @@ func (w wakeDataTarget) resumeForTraffic(ctx context.Context, selected guestprox
 		return nodeagent.ErrConflict
 	}
 	if resumed.AutoPauseTimeoutSeconds == 0 && !resumed.ExpiresAt.After(time.Now().Add(time.Second)) {
-		_, err = w.node.service.SetTimeout(ctx, nodeagent.TimeoutRequest{ID: id, OperationID: op + ":t", TimeoutSeconds: w.s.cfg.DefaultTimeoutSeconds, ExtendOnly: true})
+		_, err = w.node.service.SetTimeout(ctx, nodeagent.TimeoutRequest{ID: id, OperationID: op + ":t", TimeoutSeconds: w.s.liveConfig().DefaultTimeoutSeconds, ExtendOnly: true})
 	}
 	return err
 }

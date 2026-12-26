@@ -32,16 +32,22 @@ type guestTransport struct {
 }
 
 func newGuestTransport(limit int) *guestTransport {
-	if limit == 0 {
-		limit = defaultMaxConcurrentGuestRequests
-	}
-	return &guestTransport{
+	t := &guestTransport{
 		Transport:       firecracker.NewSlotPeerHTTPTransport(),
-		limit:           int64(limit),
-		perSandbox:      min(limit, max(4, limit/4)),
 		activeBySandbox: make(map[string]int),
 		sandboxes:       make(map[string]*http.Transport),
 	}
+	t.setLimit(limit)
+	return t
+}
+
+func (t *guestTransport) setLimit(limit int) {
+	if limit == 0 {
+		limit = defaultMaxConcurrentGuestRequests
+	}
+	t.mu.Lock()
+	t.limit, t.perSandbox = int64(limit), min(limit, max(4, limit/4))
+	t.mu.Unlock()
 }
 
 func (t *guestTransport) acquire(sandboxID string) (*http.Transport, error) {

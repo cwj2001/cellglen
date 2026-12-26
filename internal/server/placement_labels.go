@@ -58,6 +58,11 @@ func ValidateNodeLabels(labels map[string]string) error {
 	if len(labels) > MaxNodeLabels {
 		return fmt.Errorf("node may have at most %d labels", MaxNodeLabels)
 	}
+	for key := range labels {
+		if strings.HasPrefix(key, hardwareLabelPrefix) {
+			return fmt.Errorf("%s: hardware labels are read-only", key)
+		}
+	}
 	return validateLabelPairs(labels)
 }
 

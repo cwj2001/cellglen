@@ -377,11 +377,15 @@ func TestGatewayDoctorRegistryOnlyChecksDSNOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.PostgresDSNFile = filepath.Join(dir, "pg.dsn")
-	path := writeGatewayServeConfig(t, dir, cfg)
 	for _, tc := range []struct {
 		mode   string
 		status string
 	}{{"disable", "pass"}, {"require", "fail"}} {
+		if tc.mode == "require" {
+			cfg.DirectoryMode = "postgres"
+			cfg.NodeRegistry = nil
+		}
+		path := writeGatewayServeConfig(t, dir, cfg)
 		t.Run(tc.mode, func(t *testing.T) {
 			if err := os.WriteFile(cfg.PostgresDSNFile, []byte("postgres://gateway:private-value@127.0.0.1:1/cluster?sslmode="+tc.mode), 0600); err != nil {
 				t.Fatal(err)

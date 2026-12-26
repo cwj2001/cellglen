@@ -76,7 +76,7 @@ func (p *prewarmTracker) close() {
 // control plane. A request that names a guest by sandbox header or host is
 // still data traffic, whatever its path.
 func (s *sandboxGateway) isPrewarmRequest(r *http.Request) bool {
-	if r.Method != http.MethodPost || guestproxy.HasHostSelection(r, s.cfg.SandboxDomain) {
+	if r.Method != http.MethodPost || guestproxy.HasHostSelection(r, s.liveConfig().SandboxDomain) {
 		return false
 	}
 	rest, ok := strings.CutPrefix(r.URL.Path, "/v2/sandboxes/")
@@ -155,7 +155,7 @@ func (s *sandboxGateway) prewarm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if problem := selected.CheckAccess(&i, s.cfg.PublicAppPorts); problem != nil {
+	if problem := selected.CheckAccess(&i, s.liveConfig().PublicAppPorts); problem != nil {
 		reject(w, problem.Status, problem.Message)
 		return
 	}

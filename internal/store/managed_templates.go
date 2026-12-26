@@ -42,6 +42,19 @@ CREATE TABLE IF NOT EXISTS managed_template_names (
 CREATE INDEX IF NOT EXISTS managed_template_names_owner ON managed_template_names(template_id);
 `
 
+// Additive (no schema version bump): old readers and writers can continue to
+// use managed_templates. Removal work must survive release of the template ID.
+const managedTemplateDeletionSchema = `
+CREATE TABLE IF NOT EXISTS managed_template_node_work (
+ node_id TEXT NOT NULL,
+ template_id TEXT NOT NULL,
+ build_id TEXT NOT NULL,
+ remove_pending BOOLEAN NOT NULL,
+ PRIMARY KEY(node_id, template_id, build_id)
+);
+CREATE INDEX IF NOT EXISTS managed_template_node_work_build ON managed_template_node_work(template_id, build_id);
+`
+
 const managedTemplateColumns = `template_id,alias,build_id,status,spec_json,manifest_sha256,bundle_sha256,bundle_bytes,
  synced_nodes_json,sync_errors_json,error_message,created_at,updated_at,finished_at,owner_controller`
 
