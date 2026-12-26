@@ -1,0 +1,14 @@
+internal/nodeagent/volumes_controller_store_test.go
+  h_ccf8ab871ccace 332-334,522-523,529,554
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ff5cc32f32f9599566218452c248dca930a03bea",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
