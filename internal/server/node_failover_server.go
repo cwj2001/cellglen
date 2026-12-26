@@ -570,8 +570,10 @@ func (a *serverFailover) volumeHandoffReceiver(sb FailoverSandbox, nodeID string
 	a.router.mu.RLock()
 	defer a.router.mu.RUnlock()
 	n := a.router.byID[nodeID]
+	// Replay may bypass capacity or drain, never an incarnation fence. The
+	// stricter source-death predicate is not a receiver admission check.
 	if n == nil || nodeID == sb.SourceNodeID || !n.info.SupportsRelocatableVolumes ||
-		n.info.Owner.Incarnation == "" || a.fenced(n) || n.seen.IsZero() || time.Since(n.seen) >= a.router.lease ||
+		n.info.Owner.Incarnation == "" || n.fenced(a.cfg.NodeFailover) || n.seen.IsZero() || time.Since(n.seen) >= a.router.lease ||
 		!sb.requiredSelector().Matches(a.router.effectiveNodeLabels(n, a.cfg.NodeLabels[nodeID])) {
 		return nil, core.ExecutionOwner{}, "", ErrNoHealthyTarget
 	}

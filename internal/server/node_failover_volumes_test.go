@@ -257,6 +257,15 @@ func TestFailoverVolumeHandoffReplaysAfterPinCrash(t *testing.T) {
 	}
 	f.restartController(t)
 	b.info.SupportsRelocatableVolumes = true
+	// An operator fence can precede observation of drain on this replica.
+	// Even replay-only traffic must not reach the retired incarnation.
+	f.a.cfg.NodeFailover.FencedIncarnations = map[string]string{b.config.ID: b.info.Owner.Incarnation}
+	if err := f.a.failover.ReconcileOnce(ctx); !errors.Is(err, ErrNoHealthyTarget) || f.target.contacts != 0 || other.contacts != 0 {
+		t.Fatalf("replayed or redirected a fenced handoff: %v, B=%d C=%d", err, f.target.contacts, other.contacts)
+	}
+	f.assertBindings(t, "node-b", bid, tokens, 1, volumes.AttachmentStateSuspendedBound)
+	f.a.cfg.NodeFailover.FencedIncarnations = nil
+	f.restartController(t)
 	b.heartbeat.ReadyTemplates = []string{"other-template"}
 	f.a.cfg.DefaultTimeoutSeconds = 180
 	f.a.failover.cfg.Selector = workspaceFailoverSelector(func(_ context.Context, _ FailoverSandbox, _ []ObservedNodeHealth) (ObservedNodeHealth, error) {
