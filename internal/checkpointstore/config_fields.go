@@ -21,6 +21,12 @@ func checkpointConfigField(config *Config, key string) any {
 		return &config.Prefix
 	case "CredentialsFile", "credentialsFile":
 		return &config.CredentialsFile
+	case "authMode":
+		return &config.AuthMode
+	case "roleArn":
+		return &config.RoleARN
+	case "webIdentityTokenFile":
+		return &config.WebIdentityTokenFile
 	case "CAFile", "caFile":
 		return &config.CAFile
 	case "Addresses", "addresses":
@@ -56,13 +62,11 @@ func configFieldsEndpoint(config Config) (*url.URL, error) {
 	if _, err := resolveArchiveZstdWorkers(config.ParallelZstdWorkers); err != nil {
 		return nil, err
 	}
-	// These are lexical checks only. The opening path still revalidates every
-	// held inode and parent at use time; no configured material is opened here.
-	for index, path := range []string{config.CredentialsFile, config.CAFile} {
-		if index == 1 && path == "" {
-			continue
-		}
-		if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+	if err := validateS3Auth(config); err != nil {
+		return nil, err
+	}
+	for _, path := range [...]string{config.CredentialsFile, config.CAFile, config.WebIdentityTokenFile} {
+		if path != "" && !absoluteS3File(path) {
 			return nil, ErrPrivatePath
 		}
 	}
@@ -79,4 +83,8 @@ func configFieldsEndpoint(config Config) (*url.URL, error) {
 		}
 	}
 	return u, nil
+}
+
+func absoluteS3File(path string) bool {
+	return filepath.IsAbs(path) && filepath.Clean(path) == path && path != "/" && !strings.ContainsRune(path, 0)
 }

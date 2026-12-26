@@ -16,7 +16,8 @@ import (
 )
 
 // Config is host-only operator configuration, never guest business storage.
-// CredentialsFile is owned single-link 0600 JSON {"accessKey":...,"secretKey":...}.
+// Static auth uses an owned single-link 0600 JSON CredentialsFile.
+// IAM auth uses an EC2 instance role or STS with an IRSA web identity token.
 // CAFile is a non-writable single-link PEM certificate (0644/0600, caller or root owned).
 // Endpoint must be HTTPS by default (TLS 1.2+); setting AllowInsecureHTTP permits
 // explicit plaintext HTTP endpoints without CAFile while retaining host pinning.
@@ -24,6 +25,9 @@ import (
 // hostname. MaxArchiveBytes is required.
 type Config struct {
 	Endpoint, Bucket, Region, Prefix, CredentialsFile, CAFile string
+	AuthMode                                                  string `json:"authMode,omitempty"`
+	RoleARN                                                   string `json:"roleArn,omitempty"`
+	WebIdentityTokenFile                                      string `json:"webIdentityTokenFile,omitempty"`
 	Addresses                                                 []string
 	MaxArchiveBytes                                           int64
 	// PreallocateMaterializedArchive allocates the verified archive length plus

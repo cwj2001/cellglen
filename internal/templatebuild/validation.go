@@ -27,16 +27,23 @@ func canonicalPath(path string) bool {
 }
 
 func (c StoreConfig) Validate() error {
+	if err := c.validateLayout(); err != nil {
+		return err
+	}
+	if c.S3 != nil {
+		return checkpointstore.ValidateConfigFields(*c.S3)
+	}
+	return nil
+}
+
+func (c StoreConfig) validateLayout() error {
 	if (c.LocalDir == "") == (c.S3 == nil) {
 		return errors.New("configure exactly one template store: localDir or s3")
 	}
 	if c.Prefix != "" && !prefixPattern.MatchString(c.Prefix) {
 		return errors.New("invalid template store prefix")
 	}
-	if c.S3 != nil {
-		return checkpointstore.ValidateConfigFields(*c.S3)
-	}
-	if !canonicalPath(c.LocalDir) {
+	if c.LocalDir != "" && !canonicalPath(c.LocalDir) {
 		return errors.New("template store localDir must be an absolute canonical non-root path")
 	}
 	return nil

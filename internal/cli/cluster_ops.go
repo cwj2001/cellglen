@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -161,7 +160,7 @@ func readClusterPGStatus(ctx context.Context, cfg server.Config) (clusterPGSnaps
 		defer cancel()
 	}
 
-	db := stdlib.OpenDB(*connCfg)
+	db := store.OpenRotatingDB(connCfg, cfg.PostgresDSNFile, policy)
 	defer db.Close()
 	store.ConfigurePostgresPool(db, 2, 1)
 

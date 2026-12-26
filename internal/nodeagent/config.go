@@ -2,14 +2,15 @@ package nodeagent
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/keyring"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
@@ -37,9 +39,8 @@ type TLSFiles struct {
 }
 
 type tlsIdentity struct {
-	cert   *core.CertReloader
-	roots  *x509.CertPool
-	verify func(*tls.Certificate) error
+	cert *core.CertReloader
+	own  string
 }
 
 type PSIConfig struct {
@@ -168,33 +169,28 @@ func privateFile(name string) (*os.File, error) {
 	return f, nil
 }
 
-func loadDynamicRulesKey(c Config) ([]byte, error) {
+func loadDynamicRulesKey(c Config) (*keyring.Ring, error) {
 	if c.DynamicRulesKeyFile == "" {
-		return bytes.Clone(c.DynamicRulesKey), nil
+		if len(c.DynamicRulesKey) == 0 {
+			return nil, nil
+		}
+		return keyring.Legacy(c.DynamicRulesKey)
 	}
 	f, err := privateFile(c.DynamicRulesKeyFile)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	const size = egressbroker.RulesEnvelopeKeySize
-	// Leave room for CRLF and one byte to detect oversized inputs.
-	raw, err := io.ReadAll(io.LimitReader(f, 2*size+3))
+	raw, err := io.ReadAll(io.LimitReader(f, keyring.FileLimit+1))
 	defer clear(raw)
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) == size { // Raw keys may themselves end in a newline.
-		return bytes.Clone(raw), nil
+	ring, err := keyring.Parse(raw, func(b []byte) []byte { return bytes.TrimRight(b, "\r\n") }, 2*keyring.KeySize+2)
+	if err != nil {
+		return nil, errors.New("dynamic rules key file must contain 32 raw bytes, 64 hex characters or a valid JSON keyring")
 	}
-	if text := bytes.TrimRight(raw, "\r\n"); len(raw) <= 2*size+2 && len(text) == 2*size {
-		key := make([]byte, size)
-		if _, err := hex.Decode(key, text); err == nil {
-			return key, nil
-		}
-		clear(key)
-	}
-	return nil, errors.New("dynamic rules key must be 32 raw bytes or 64 hexadecimal characters")
+	return ring, nil
 }
 
 func Load(path string) (Config, error) {
@@ -242,8 +238,8 @@ func endpoint(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// NewReloaderTLS binds one identity to all copies of files before constructing
-// listeners or transports. Trust roots and the exact role are pinned at startup.
+// NewReloaderTLS binds a reloadable identity and trust bundle to files before
+// callers copy it into TLS listeners or transports.
 func NewReloaderTLS(files *TLSFiles, own string, usages ...x509.ExtKeyUsage) (*core.CertReloader, error) {
 	if own == "" {
 		return nil, errors.New("TLS identity required")
@@ -251,7 +247,22 @@ func NewReloaderTLS(files *TLSFiles, own string, usages ...x509.ExtKeyUsage) (*c
 	if len(usages) == 0 {
 		usages = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
 	}
-	id, err := loadTLSIdentity(*files, own, usages)
+	return bindTLSIdentity(files, own, exactTLSRole(own), usages)
+}
+
+// NewReloaderTLSWithRoles requires both controller roles on a single serving
+// and dial-out certificate. A credential matching only one role is not used.
+func NewReloaderTLSWithRoles(files *TLSFiles, own string, serverMatch, clientMatch func(*x509.Certificate) bool) (*core.CertReloader, error) {
+	if own == "" || serverMatch == nil || clientMatch == nil {
+		return nil, errors.New("TLS identity and both role matchers required")
+	}
+	return bindTLSIdentity(files, own, func(cert *x509.Certificate) bool {
+		return serverMatch(cert) && clientMatch(cert)
+	}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth})
+}
+
+func bindTLSIdentity(files *TLSFiles, own string, match func(*x509.Certificate) bool, usages []x509.ExtKeyUsage) (*core.CertReloader, error) {
+	id, err := loadTLSIdentity(*files, own, match, usages)
 	if err != nil {
 		return nil, err
 	}
@@ -259,17 +270,16 @@ func NewReloaderTLS(files *TLSFiles, own string, usages ...x509.ExtKeyUsage) (*c
 	return id.cert, nil
 }
 
-func loadTLSIdentity(c TLSFiles, own string, usages []x509.ExtKeyUsage) (*tlsIdentity, error) {
-	data, err := os.ReadFile(c.CAFile)
-	if err != nil {
-		return nil, errors.New("cannot load node TLS trust")
+func exactTLSRole(own string) func(*x509.Certificate) bool {
+	return func(cert *x509.Certificate) bool {
+		cn := cert.Subject.CommonName
+		return cn != "" && (own == "" || cn == own)
 	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(data) {
-		return nil, errors.New("invalid node TLS trust")
-	}
-	verify := func(pair *tls.Certificate) error {
-		if cn := pair.Leaf.Subject.CommonName; cn == "" || own != "" && cn != own {
+}
+
+func loadTLSIdentity(c TLSFiles, own string, match func(*x509.Certificate) bool, usages []x509.ExtKeyUsage) (*tlsIdentity, error) {
+	verify := func(pair *tls.Certificate, roots *x509.CertPool) error {
+		if pair.Leaf.IsCA || !match(pair.Leaf) {
 			return errors.New("TLS certificate role identity mismatch")
 		}
 		opts := x509.VerifyOptions{Roots: roots}
@@ -283,7 +293,7 @@ func loadTLSIdentity(c TLSFiles, own string, usages []x509.ExtKeyUsage) (*tlsIde
 				opts.Intermediates.AddCert(issuer)
 			}
 		}
-		// Verify accepts any listed usage; a dual-role leaf must support both.
+		// Verify accepts any listed usage; verify each required usage separately.
 		for _, usage := range usages {
 			opts.KeyUsages = []x509.ExtKeyUsage{usage}
 			if _, err := pair.Leaf.Verify(opts); err != nil {
@@ -292,35 +302,49 @@ func loadTLSIdentity(c TLSFiles, own string, usages []x509.ExtKeyUsage) (*tlsIde
 		}
 		return nil
 	}
-	cert, err := core.NewServiceCertReloader(c.CertFile, c.KeyFile, verify)
+	cert, err := core.NewTrustedServiceCertReloader(c.CertFile, c.KeyFile, c.CAFile, verify)
 	if err != nil {
 		return nil, err
 	}
-	return &tlsIdentity{cert: cert, roots: roots, verify: verify}, nil
+	return &tlsIdentity{cert: cert, own: own}, nil
 }
 
 func tlsMaterial(c TLSFiles, own string) (*tls.Config, error) {
 	id := c.live
 	if id == nil {
 		var err error
-		id, err = loadTLSIdentity(c, own, nil)
+		id, err = loadTLSIdentity(c, own, exactTLSRole(own), nil)
 		if err != nil {
 			return nil, err
 		}
-	}
-	cert, err := id.cert.GetCertificate(nil)
-	if err != nil || own != "" && cert.Leaf.Subject.CommonName != own {
+	} else if own != "" && own != id.own {
 		return nil, errors.New("TLS certificate role identity mismatch")
 	}
+	cert, roots := id.cert.TLSMaterial()
 	tc := &tls.Config{
-		MinVersion: tls.VersionTLS13, RootCAs: id.roots, ClientCAs: id.roots,
+		MinVersion: tls.VersionTLS13, RootCAs: roots, ClientCAs: roots,
 		ClientAuth:     tls.RequireAndVerifyClientCert,
 		GetCertificate: id.cert.GetCertificate, GetClientCertificate: id.cert.GetClientCertificate,
 	}
-	// Offline callers inspect the leaf. Live listeners must leave Certificates
-	// empty so that even IP clients without SNI consult GetCertificate.
+	// Offline callers inspect the leaf; they do not have a reload owner.
 	if c.live == nil {
 		tc.Certificates = []tls.Certificate{*cert}
+		return tc, nil
+	}
+	// Keep server ALPN off the reusable template. A plain HTTP/1 client may
+	// also clone it for its pinned trust pool.
+	tc.SessionTicketsDisabled = true // A resumed session must not bypass CA removal.
+	tc.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		cert, roots := id.cert.TLSMaterial()
+		next := tc.Clone()
+		if next.NextProtos == nil {
+			next.NextProtos = []string{"h2", "http/1.1"}
+		}
+		next.GetConfigForClient = nil
+		next.GetCertificate = nil
+		next.Certificates = []tls.Certificate{*cert}
+		next.ClientCAs, next.RootCAs = roots, roots
+		return next, nil
 	}
 	return tc, nil
 }
@@ -339,7 +363,13 @@ func ClientTLS(c TLSFiles, ownIdentity string) (*tls.Config, error) {
 	if ownIdentity == "" {
 		return nil, errors.New("TLS identity required")
 	}
-	return tlsMaterial(c, ownIdentity)
+	tc, err := tlsMaterial(c, ownIdentity)
+	if err != nil {
+		return nil, err
+	}
+	tc.GetConfigForClient = nil
+	tc.NextProtos = nil // The client transport sets ALPN for the protocols it supports.
+	return tc, nil
 }
 
 var errTLSPeerRoleMismatch = errors.New("TLS peer role mismatch")
@@ -355,31 +385,86 @@ func InjectTraceparent(r *http.Request) {
 }
 
 func transport(c TLSFiles, own, peer string) (*http.Transport, error) {
-	// Validate against the pinned roots and roles without publishing a
-	// rotation outside the service's reload transaction.
-	if c.live != nil {
-		if _, err := core.NewServiceCertReloader(c.CertFile, c.KeyFile, c.live.verify); err != nil {
+	if peer == "" {
+		return nil, errTLSPeerRoleMismatch
+	}
+	return ControllerTransport(c, own, exactTLSRole(peer))
+}
+
+// ControllerTransport dials a specific peer role over HTTPS. Each new TLS
+// handshake gets the live local identity and roots, while standard TLS chain,
+// hostname (including IP SAN), and key-usage validation remain enabled.
+func ControllerTransport(files TLSFiles, own string, match func(*x509.Certificate) bool) (*http.Transport, error) {
+	if match == nil {
+		return nil, errTLSPeerRoleMismatch
+	}
+	// Reject invalid pending files without publishing a rotation.
+	if files.live != nil {
+		if err := files.live.cert.ValidateFiles(); err != nil {
 			return nil, err
 		}
 	}
-	tc, e := ClientTLS(c, own)
-	if e != nil {
-		return nil, e
+	tc, err := ClientTLS(files, own)
+	if err != nil {
+		return nil, err
 	}
 	tc.VerifyConnection = func(s tls.ConnectionState) error {
-		if len(s.VerifiedChains) == 0 || len(s.PeerCertificates) == 0 || s.PeerCertificates[0].Subject.CommonName != peer {
+		if len(s.VerifiedChains) == 0 || len(s.PeerCertificates) == 0 || s.PeerCertificates[0].IsCA || !match(s.PeerCertificates[0]) {
 			return errTLSPeerRoleMismatch
 		}
 		return nil
 	}
-	// A custom TLS config needs ForceAttemptHTTP2. The server's SETTINGS,
-	// not the transport's idle connection pool, determine the stream limit.
-	return &http.Transport{
+	tr := &http.Transport{
 		TLSClientConfig: tc, ForceAttemptHTTP2: true,
 		// Retire idle connections before peers close them, especially for non-retryable creates.
 		MaxIdleConns: 128, MaxIdleConnsPerHost: 64, IdleConnTimeout: 30 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
-	}, nil
+	}
+	configureLiveTransport(files, tr)
+	return tr, nil
+}
+
+// Bind the actual transport, not a base transport whose clone may have been
+// configured for a different ALPN list (e.g. HTTP/1.1 upgrades).
+func configureLiveTransport(files TLSFiles, tr *http.Transport) {
+	if files.live == nil {
+		return
+	}
+	id := files.live
+	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		dial := tr.DialContext
+		if dial == nil {
+			dial = (&net.Dialer{}).DialContext
+		}
+		raw, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		cert, roots := id.cert.TLSMaterial()
+		next := tr.TLSClientConfig.Clone()
+		if next.ServerName == "" {
+			next.ServerName = host
+		}
+		next.RootCAs = roots
+		next.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return cert, nil }
+		if tr.TLSHandshakeTimeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, tr.TLSHandshakeTimeout)
+			defer cancel()
+		}
+		conn := tls.Client(raw, next)
+		err = conn.HandshakeContext(ctx)
+		if err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+	id.cert.TrackTransport(tr)
 }
 
 // Resolve the longest existing prefix, including dangling symlinks (which

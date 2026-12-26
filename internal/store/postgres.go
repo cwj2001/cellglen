@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,16 +14,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/stdlib"
 )
 
 const (
-	PostgresTLSStrict   = "strict"
-	PostgresTLSVerifyCA = "verify-ca"
-	PostgresTLSInsecure = "insecure"
-
 	DefaultPostgresMaxOpenConns    = 16
 	DefaultPostgresMaxIdleConns    = 4
 	DefaultPostgresConnMaxLifetime = 30 * time.Minute
@@ -50,19 +42,6 @@ type Config struct {
 }
 
 var schemaIdentifier = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
-
-// NormalizeTLSPolicy validates the external PostgreSQL TLS policy and defaults
-// empty values to "strict".
-func NormalizeTLSPolicy(policy string) (string, error) {
-	switch policy {
-	case "", PostgresTLSStrict:
-		return PostgresTLSStrict, nil
-	case PostgresTLSVerifyCA, PostgresTLSInsecure:
-		return policy, nil
-	default:
-		return "", errors.New("postgresTlsPolicy must be strict, verify-ca, or insecure")
-	}
-}
 
 // NormalizeSchemaName applies the policy namespace default and validates only
 // its identifier, without opening configuration files or contacting PostgreSQL.
@@ -95,112 +74,6 @@ func privateDirectory(dir string, create bool) error {
 	return nil
 }
 
-// ReadPostgresConfig reads only a private regular non-symlink file using the
-// default strict TLS policy. Remote connections must verify CA and hostname;
-// explicit sslmode=disable is a local loopback/private Unix test exception.
-func ReadPostgresConfig(path string) (*pgx.ConnConfig, error) {
-	return ReadPostgresConfigWithPolicy(path, PostgresTLSStrict)
-}
-
-// ReadPostgresConfigWithPolicy reads a private regular non-symlink PostgreSQL
-// DSN file and enforces file privacy plus the configured TLS policy:
-//   - strict (default): remote requires sslmode=verify-full; disable is local-only.
-//   - verify-ca: remote accepts sslmode=verify-full or verify-ca; disable is local-only.
-//   - insecure: explicit opt-in for temporary LAN testing; accepts verify-full,
-//     verify-ca, require, or disable while preserving all file/URI privacy guards.
-func ReadPostgresConfigWithPolicy(path, policy string) (*pgx.ConnConfig, error) {
-	normPolicy, err := NormalizeTLSPolicy(policy)
-	if err != nil {
-		return nil, err
-	}
-	if !filepath.IsAbs(path) {
-		return nil, errors.New("PostgreSQL DSN file must be absolute")
-	}
-	parent, err := os.Lstat(filepath.Dir(path))
-	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 || parent.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
-		return nil, errors.New("PostgreSQL DSN file must be in a caller-owned private directory")
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, errors.New("cannot open PostgreSQL DSN file")
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) || info.Size() > 65536 {
-		return nil, errors.New("PostgreSQL DSN file must be caller-owned regular file (0600)")
-	}
-	data := make([]byte, info.Size())
-	if _, err = f.ReadAt(data, 0); err != nil {
-		return nil, errors.New("cannot read PostgreSQL DSN file")
-	}
-	text := strings.TrimSpace(string(data))
-	u, err := url.Parse(text)
-	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.User == nil || u.User.Username() == "" || u.Path == "" || u.Path == "/" || u.Fragment != "" {
-		return nil, errors.New("PostgreSQL DSN file must contain an explicit PostgreSQL URI with user, database, host and sslmode")
-	}
-	q := u.Query()
-	for _, values := range q {
-		if len(values) != 1 {
-			return nil, errors.New("ambiguous PostgreSQL DSN option")
-		}
-	}
-	for _, key := range []string{"service", "servicefile", "passfile", "sslpassword", "hostaddr", "user", "password", "dbname"} {
-		if q.Has(key) {
-			return nil, errors.New("unsupported PostgreSQL DSN option")
-		}
-	}
-	host := u.Hostname()
-	if q.Has("host") {
-		if host != "" {
-			return nil, errors.New("ambiguous PostgreSQL host")
-		}
-		host = q.Get("host")
-	}
-	local := host == "127.0.0.1" || host == "::1"
-	if filepath.IsAbs(host) {
-		st, e := os.Stat(host)
-		local = e == nil && st.IsDir() && st.Mode().Perm()&0077 == 0 && st.Sys().(*syscall.Stat_t).Uid == uint32(os.Getuid())
-	}
-	mode := q.Get("sslmode")
-	if host == "" || strings.Contains(host, ",") {
-		return nil, errors.New("PostgreSQL DSN must specify a single valid host")
-	}
-	switch normPolicy {
-	case PostgresTLSStrict:
-		if mode != "verify-full" && !(local && mode == "disable") {
-			return nil, errors.New("PostgreSQL remote TLS requires sslmode=verify-full; disable is local-only")
-		}
-	case PostgresTLSVerifyCA:
-		if mode != "verify-full" && mode != "verify-ca" && !(local && mode == "disable") {
-			return nil, errors.New("PostgreSQL verify-ca TLS policy requires sslmode=verify-full or sslmode=verify-ca; disable is local-only")
-		}
-	case PostgresTLSInsecure:
-		if mode != "verify-full" && mode != "verify-ca" && mode != "require" && mode != "disable" {
-			return nil, errors.New("PostgreSQL insecure TLS policy requires explicit sslmode (verify-full, verify-ca, require, or disable)")
-		}
-	}
-	cfg, err := pgx.ParseConfig(text)
-	if err != nil {
-		return nil, errors.New("invalid PostgreSQL connection configuration")
-	}
-	// Do not inherit a password or fallback endpoint from ambient PG variables.
-	cfg.Password, _ = u.User.Password()
-	cfg.Fallbacks = nil
-	if mode == "verify-full" && (cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify || cfg.TLSConfig.ServerName == "") {
-		return nil, errors.New("PostgreSQL TLS must verify CA and hostname")
-	}
-	if mode == "verify-ca" && (cfg.TLSConfig == nil || cfg.TLSConfig.VerifyPeerCertificate == nil) {
-		return nil, errors.New("PostgreSQL TLS must verify CA certificate")
-	}
-	if mode == "require" && cfg.TLSConfig == nil {
-		return nil, errors.New("PostgreSQL TLS required")
-	}
-	if mode == "disable" {
-		cfg.TLSConfig = nil
-	}
-	return cfg, nil
-}
-
 func connectPostgres(ctx context.Context, cfg Config) (*sql.DB, string, error) {
 	schema, err := NormalizeSchemaName(cfg.Schema)
 	if err != nil {
@@ -218,7 +91,7 @@ func connectPostgres(ctx context.Context, cfg Config) (*sql.DB, string, error) {
 		slog.Warn("connecting to PostgreSQL with insecure TLS policy; not recommended for production", "postgresTlsPolicy", policy)
 	}
 	conn.RuntimeParams["search_path"] = `"` + schema + `"`
-	db := stdlib.OpenDB(*conn)
+	db := OpenRotatingDB(conn, cfg.DSNFile, policy)
 	ConfigurePostgresPool(db, DefaultPostgresMaxOpenConns, DefaultPostgresMaxIdleConns)
 	if err = db.PingContext(ctx); err != nil {
 		db.Close()

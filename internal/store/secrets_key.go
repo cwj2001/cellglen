@@ -11,18 +11,20 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/cwj2001/cellglen/internal/keyring"
 	"golang.org/x/sys/unix"
 )
 
 const (
 	// SecretsKeyFileLimit is the maximum on-disk size of a vault key file.
-	SecretsKeyFileLimit  = 256
-	secretsKeyTempPrefix = ".cellglen-secrets-key-tmp-"
+	SecretsKeyFileLimit   = keyring.FileLimit
+	legacySecretsKeyLimit = 256
+	secretsKeyTempPrefix  = ".cellglen-secrets-key-tmp-"
 )
 
 // DecodeSecretsKeyBytes accepts 32 raw bytes or 64 hex digits with surrounding whitespace.
 func DecodeSecretsKeyBytes(data []byte, key *[32]byte) bool {
-	if len(data) > SecretsKeyFileLimit {
+	if len(data) > legacySecretsKeyLimit {
 		return false
 	}
 	if len(data) == len(key) {
@@ -38,12 +40,16 @@ func DecodeSecretsKeyBytes(data []byte, key *[32]byte) bool {
 	return false
 }
 
+// ParseSecretsKeyring accepts both the legacy key file and the JSON keyring.
+func ParseSecretsKeyring(data []byte) (*keyring.Ring, error) {
+	return keyring.Parse(data, bytes.TrimSpace, legacySecretsKeyLimit)
+}
+
 // ValidSecretsKeyBytes checks the on-disk key format without retaining the key.
 func ValidSecretsKeyBytes(data []byte) bool {
-	var key [32]byte
-	valid := DecodeSecretsKeyBytes(data, &key)
-	clear(key[:])
-	return valid
+	ring, err := ParseSecretsKeyring(data)
+	ring.Clear()
+	return err == nil
 }
 
 // ReadPrivateSecretsKeyBytes reads the bounded contents of a private key file.
@@ -69,7 +75,7 @@ func ReadPrivateSecretsKeyBytes(path string) ([]byte, error) {
 		return nil, errors.New("secret vault key file must be a regular single-link 0600 file owned by the current user")
 	}
 	if info.Size() > SecretsKeyFileLimit {
-		return nil, errors.New("secret vault key file exceeds 256 bytes")
+		return nil, errors.New("secret vault key file exceeds 8 KiB")
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, SecretsKeyFileLimit+1))
 	if err != nil {
@@ -78,7 +84,7 @@ func ReadPrivateSecretsKeyBytes(path string) ([]byte, error) {
 	}
 	if len(raw) > SecretsKeyFileLimit {
 		clear(raw)
-		return nil, errors.New("secret vault key file exceeds 256 bytes")
+		return nil, errors.New("secret vault key file exceeds 8 KiB")
 	}
 	return raw, nil
 }

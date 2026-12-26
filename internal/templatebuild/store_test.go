@@ -501,6 +501,28 @@ func TestS3ArtifactStoreRejectsUnsafeConfigAndCredentials(t *testing.T) {
 	})
 }
 
+func TestS3ArtifactStoreIAMDoesNotFallBackToAmbientKeys(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "ambient-access")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "ambient-secret")
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("template store contacted S3 without valid IAM credentials")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer s3.Close()
+	cfg := checkpointstore.Config{
+		Endpoint: s3.URL, Bucket: "private-artifacts", Region: "us-east-1", MaxArchiveBytes: 1,
+		AllowInsecureHTTP: true, AuthMode: "iam", RoleARN: "arn:aws:iam::123456789012:role/template-artifacts",
+		WebIdentityTokenFile: filepath.Join(t.TempDir(), "not-yet-projected"),
+	}
+	store, err := OpenStore(StoreConfig{S3: &cfg})
+	if err != nil {
+		t.Fatalf("artifact store did not accept on-demand IRSA credentials: %v", err)
+	}
+	if _, err := store.GetManifest(t.Context(), "template", "build"); !errors.Is(err, checkpointstore.ErrUnavailable) {
+		t.Fatalf("template request with missing identity did not fail closed: %v", err)
+	}
+}
+
 func TestS3ArtifactStorePinsTLSNameAndRejectsRedirect(t *testing.T) {
 	wire, cfg := newArtifactS3Fixture(t)
 	u, err := url.Parse(cfg.Endpoint)

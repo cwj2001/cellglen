@@ -31,7 +31,7 @@ type ArtifactStore interface {
 type LocalArtifactStore struct{ root string }
 
 func OpenStore(cfg StoreConfig) (ArtifactStore, error) {
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.validateLayout(); err != nil {
 		return nil, err
 	}
 	if cfg.LocalDir != "" {

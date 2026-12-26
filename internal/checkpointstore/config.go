@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/minio/minio-go/v7"
-	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
 var checkpointID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
@@ -126,20 +125,23 @@ func endpointURL(value string, allowInsecureHTTP bool) (*url.URL, bool) {
 // It does not probe/create buckets or change ACLs. Provision a private bucket
 // and an operator credential outside this module; guest IAM is never loaded.
 func Open(config Config) (*Store, error) {
+	client, err := OpenS3Client(config)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{client: client, config: config}, nil
+}
+
+// OpenS3Client builds the host-only client shared by checkpoint, volume and
+// template artifacts. Credential discovery happens on demand, not at startup.
+func OpenS3Client(config Config) (*minio.Client, error) {
 	u, err := configFieldsEndpoint(config)
 	if err != nil {
 		return nil, err
 	}
-	secret, err := readPrivate(config.CredentialsFile, 16*1024)
+	creds, err := s3Credentials(config)
 	if err != nil {
 		return nil, err
-	}
-	var credential struct {
-		AccessKey string `json:"accessKey"`
-		SecretKey string `json:"secretKey"`
-	}
-	if decodeStrict(secret, &credential) != nil || credential.AccessKey == "" || credential.SecretKey == "" {
-		return nil, ErrInvalid
 	}
 	secure := u.Scheme == "https"
 	var tlsConfig *tls.Config
@@ -159,7 +161,7 @@ func Open(config Config) (*Store, error) {
 		}
 		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: u.Hostname()}
 	} else {
-		slog.Warn("opening checkpoint store over insecure HTTP; not recommended for production", "endpointHost", u.Host, "bucket", config.Bucket)
+		slog.Warn("opening S3 store over insecure HTTP; not recommended for production", "endpointHost", u.Host, "bucket", config.Bucket)
 	}
 	addresses := append([]string(nil), config.Addresses...)
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
@@ -199,12 +201,11 @@ func Open(config Config) (*Store, error) {
 			return nil, ErrUnavailable
 		},
 	}
-	client, err := minio.New(u.Host, &minio.Options{Creds: credentials.NewStaticV4(credential.AccessKey, credential.SecretKey, ""), Secure: secure, Region: config.Region, BucketLookup: minio.BucketLookupPath, Transport: endpointTransport{base: transport, scheme: u.Scheme, host: u.Host}, MaxRetries: 1})
+	client, err := minio.New(u.Host, &minio.Options{Creds: creds, Secure: secure, Region: config.Region, BucketLookup: minio.BucketLookupPath, Transport: endpointTransport{base: transport, scheme: u.Scheme, host: u.Host}, MaxRetries: 1})
 	if err != nil {
 		return nil, ErrInvalid
 	}
-	config.Addresses = addresses
-	return &Store{client: client, config: config}, nil
+	return client, nil
 }
 
 // MinIO redirects/region responses cannot redirect operator credentials to an

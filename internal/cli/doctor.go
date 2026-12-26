@@ -117,7 +117,7 @@ func defaultDoctorEnv() doctorEnv {
 		lstat:        osLstatMeta,
 		statfsFlags:  osStatfsFlags,
 		readFile:     os.ReadFile,
-		readVaultKey: server.ReadPrivateSecretsKey,
+		readVaultKey: store.ReadPrivateSecretsKeyBytes,
 		getenv:       os.Getenv,
 		accessRW:     func(p string) error { return unix.Access(p, unix.R_OK|unix.W_OK) },
 		lookTool:     locateSystemTool,
@@ -888,7 +888,7 @@ func checkDoctorControllerDataDir(path string, env doctorEnv) doctorCheck {
 	return check
 }
 
-func checkDoctorSecretsVaultKey(dir, dataDir string, env doctorEnv) doctorCheck {
+func checkDoctorSecretsVaultKey(dir, dataDir, configured string, env doctorEnv) doctorCheck {
 	const keyEnv = "CELLGLEN_SECRETS_KEY_FILE"
 	getenv := env.getenv
 	if getenv == nil {
@@ -897,18 +897,24 @@ func checkDoctorSecretsVaultKey(dir, dataDir string, env doctorEnv) doctorCheck 
 	override := strings.TrimSpace(getenv(keyEnv))
 	path := override
 	if path == "" {
+		path = configured
+	}
+	explicit := path != ""
+	if !explicit {
 		path = filepath.Join(dataDir, "secrets.key")
 	}
 	check := doctorCheck{
 		Name: "secrets_vault_key", Status: "fail", Required: true,
-		Fix: "Restore the original vault key as an owned 0600 file. HA controllers must share one key.",
+		Fix: "Restore the original vault key or keyring as an owned 0600 file. HA controllers must share it.",
 	}
 	label := path
 	if override != "" {
 		label = keyEnv
-		check.Fix = "Set " + keyEnv + " to the original private key and configure the same variable in the controller's systemd service"
+		check.Fix = "Set " + keyEnv + " to the original private key or keyring and configure the same variable in the controller's systemd service"
+	} else if configured != "" {
+		label = "secretsKeyFile"
 	}
-	if !isCanonicalAbs(path) || (override == "" && !isCanonicalAbs(dataDir)) {
+	if !isCanonicalAbs(path) || (!explicit && !isCanonicalAbs(dataDir)) {
 		check.Detail = label + " must use a canonical absolute path"
 		return check
 	}
@@ -918,7 +924,7 @@ func checkDoctorSecretsVaultKey(dir, dataDir string, env doctorEnv) doctorCheck 
 		check.Detail = label + " cannot be inspected"
 	case !m.Exists:
 		check.Detail = label + " missing"
-		if override != "" {
+		if explicit {
 			break
 		}
 		for _, marker := range []string{filepath.Join(dir, "bundle-manifest.json"), filepath.Join(dataDir, "postgres-state.json")} {
@@ -929,8 +935,8 @@ func checkDoctorSecretsVaultKey(dir, dataDir string, env doctorEnv) doctorCheck 
 			}
 		}
 		check.Status, check.Required = "warn", false
-		check.Detail += "; startup can auto-generate it only for an empty vault when " + keyEnv + " is unset"
-		check.Fix = "HA replicas must share one vault key via cluster controller-bundle or " + keyEnv
+		check.Detail += "; startup can auto-generate it only for an empty vault when secretsKeyFile and " + keyEnv + " are unset"
+		check.Fix = "HA replicas must share one vault key or keyring via cluster controller-bundle, secretsKeyFile, or " + keyEnv
 	case !m.IsReg || m.IsLink || m.Nlink > 1 || m.Mode != 0600 || m.UID != uint32(env.geteuid()):
 		check.Detail = label + " must be a single-link regular 0600 file owned by the current user"
 	case m.Size > store.SecretsKeyFileLimit:
@@ -938,20 +944,17 @@ func checkDoctorSecretsVaultKey(dir, dataDir string, env doctorEnv) doctorCheck 
 	default:
 		readKey := env.readVaultKey
 		// The default environment uses the runtime's bounded, no-follow reader.
-		var decoded bool
 		if readKey == nil {
 			readKey = env.readFile
-		} else {
-			decoded = true
 		}
 		raw, err := readKey(path)
 		defer clear(raw)
-		if err != nil || (!decoded && server.ValidateSecretsKeyBytes(raw) != nil) {
-			check.Detail = label + " unreadable or not a valid 256-bit AES key"
+		if err != nil || server.ValidateSecretsKeyBytes(raw) != nil {
+			check.Detail = label + " unreadable or not a valid 256-bit AES key or keyring"
 			break
 		}
 		check.Status, check.Fix = "pass", ""
-		check.Detail = label + " valid (private 0600, 256-bit AES key)"
+		check.Detail = label + " valid (private 0600, 256-bit AES key or keyring)"
 		if override != "" {
 			check.Detail += "; ensure the controller's systemd service has the same " + keyEnv
 		}
@@ -1006,7 +1009,7 @@ func executeControllerDoctor(dir, cfgPath, unitName string, env doctorEnv) docto
 	})
 
 	add(checkDoctorControllerDataDir(cfg.DataDir, env))
-	add(checkDoctorSecretsVaultKey(dir, cfg.DataDir, env))
+	add(checkDoctorSecretsVaultKey(dir, cfg.DataDir, cfg.SecretsKeyFile, env))
 
 	if cfg.TLS == nil {
 		add(doctorCheck{Name: "tls_material", Status: "fail", Required: true, Detail: "controller.json missing tls section", Fix: "Configure TLS in controller.json"})
