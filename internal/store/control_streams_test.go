@@ -37,7 +37,7 @@ func TestPolicyHistoryCASAndReopen(t *testing.T) {
 				return db
 			}
 			db := open()
-			p := controlstreams.PolicyBundle{ClusterID: "c", SchemaVersion: 1, Revision: 1, Scope: controlstreams.PolicyScope{Kind: controlstreams.ScopeCluster}, IssuedAt: time.Now().UTC(), Governance: &controlstreams.GovernancePolicy{MaxInstances: new(3)}}
+			p := controlstreams.PolicyLogEntry{PolicyBundle: controlstreams.PolicyBundle{ClusterID: "c", SchemaVersion: 1, Revision: 1, Scope: controlstreams.PolicyScope{Kind: controlstreams.ScopeCluster}, IssuedAt: time.Now().UTC(), Governance: &controlstreams.GovernancePolicy{MaxInstances: new(3)}}}
 			if err := db.AppendPolicy(ctx, p); err != nil {
 				t.Fatal(err)
 			}
@@ -56,12 +56,17 @@ func TestPolicyHistoryCASAndReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			db = open()
-			first, err := db.PolicyRevision(ctx, "c", 1)
-			if err != nil || *first.Governance.MaxInstances != 3 {
+			var first controlstreams.PolicyLogEntry
+			if err := db.VisitPolicies(ctx, "c", 0, func(p controlstreams.PolicyLogEntry) error {
+				if p.Revision == 1 {
+					first = p
+				}
+				return nil
+			}); err != nil || first.Governance == nil || *first.Governance.MaxInstances != 3 {
 				t.Fatal("history mutated", err)
 			}
 			var last uint64
-			if err := db.VisitPolicies(ctx, "c", 1, func(p controlstreams.PolicyBundle) error { last = p.Revision; return nil }); err != nil || last != 2 {
+			if err := db.VisitPolicies(ctx, "c", 1, func(p controlstreams.PolicyLogEntry) error { last = p.Revision; return nil }); err != nil || last != 2 {
 				t.Fatalf("suffix: %d %v", last, err)
 			}
 		})

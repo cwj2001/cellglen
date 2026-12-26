@@ -119,7 +119,7 @@ func putIdentity(ctx context.Context, db interface {
 	return nil
 }
 
-func (s *Store) AppendPolicy(ctx context.Context, p controlstreams.PolicyBundle) error {
+func (s *Store) AppendPolicy(ctx context.Context, p controlstreams.PolicyLogEntry) error {
 	b, err := json.Marshal(p)
 	if err != nil || len(b) > controlstreams.MaxBytes || p.Revision == 0 {
 		return errors.New("invalid policy revision")
@@ -137,9 +137,8 @@ func (s *Store) AppendPolicy(ctx context.Context, p controlstreams.PolicyBundle)
 	return nil
 }
 
-// VisitPolicies streams an ordered suffix so a replica retains only the
-// newest declaration per scope and never caches old CA bundles indefinitely.
-func (s *Store) VisitPolicies(ctx context.Context, cluster string, since uint64, visit func(controlstreams.PolicyBundle) error) error {
+// VisitPolicies streams an ordered suffix without retaining old declarations.
+func (s *Store) VisitPolicies(ctx context.Context, cluster string, since uint64, visit func(controlstreams.PolicyLogEntry) error) error {
 	rows, err := s.db.QueryContext(ctx, `SELECT revision,bundle FROM policy_governance_stream WHERE cluster_id=$1 AND revision>$2 ORDER BY revision`, cluster, since)
 	if err != nil {
 		return databaseError(err)
@@ -147,7 +146,7 @@ func (s *Store) VisitPolicies(ctx context.Context, cluster string, since uint64,
 	defer rows.Close()
 	for rows.Next() {
 		var raw string
-		var p controlstreams.PolicyBundle
+		var p controlstreams.PolicyLogEntry
 		var rev uint64
 		if err := rows.Scan(&rev, &raw); err != nil {
 			return databaseError(err)
@@ -161,20 +160,4 @@ func (s *Store) VisitPolicies(ctx context.Context, cluster string, since uint64,
 		since = rev
 	}
 	return databaseError(rows.Err())
-}
-
-func (s *Store) PolicyRevision(ctx context.Context, cluster string, rev uint64) (controlstreams.PolicyBundle, error) {
-	var p controlstreams.PolicyBundle
-	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT bundle FROM policy_governance_stream WHERE cluster_id=$1 AND revision=$2`, cluster, rev).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return p, ErrNotFound
-	}
-	if err != nil {
-		return p, databaseError(err)
-	}
-	if json.Unmarshal([]byte(raw), &p) != nil || p.Revision != rev || p.ClusterID != cluster {
-		return p, errors.New("invalid policy history")
-	}
-	return p, nil
 }

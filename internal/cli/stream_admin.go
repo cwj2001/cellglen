@@ -157,9 +157,9 @@ func readPolicyDeclaration(file string, input io.Reader, override json.RawMessag
 		return nil, "", hintErr("--file must contain one valid policy bundle JSON object")
 	}
 	if p.SchemaVersion != 1 || p.ClusterID == "" || (override == nil && !p.Scope.Valid()) ||
-		fields["revision"] != nil || fields["parentRevision"] != nil || fields["issuedAt"] != nil {
+		fields["revision"] != nil || fields["parentRevision"] != nil || fields["rollbackToRevision"] != nil || fields["issuedAt"] != nil {
 		clear(raw)
-		return nil, "", hintErr("declare schemaVersion 1, clusterId, and a valid scope (or use --scope); omit revision, parentRevision, and issuedAt")
+		return nil, "", hintErr("declare schemaVersion 1, clusterId, and a valid scope (or use --scope); omit revision, parentRevision, rollbackToRevision, and issuedAt")
 	}
 	if override != nil {
 		// Replace scope as a unit without re-encoding the other fields from
