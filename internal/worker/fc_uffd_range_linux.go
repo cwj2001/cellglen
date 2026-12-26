@@ -225,10 +225,6 @@ func NewRangeChunkUFFDBacking(ctx context.Context, reader *checkpointstore.Range
 		copy(b.ends, b.offsets[1:])
 		b.ends[last] = end
 	}
-	if b.nonZeroCount == 0 {
-		b.fullyHydrated.Store(true)
-		_ = b.closeReader()
-	}
 	if b.hydrateDir != "" {
 		if err := b.StartHydration(b.hydrateDir); err != nil {
 			return nil, errors.Join(err, b.Close())
@@ -243,6 +239,11 @@ func (b *RangeChunkUFFDBacking) StartHydration(vmDir string) error {
 	defer b.hydrateMu.Unlock()
 	if b.ctx.Err() != nil {
 		return os.ErrClosed
+	}
+	if b.nonZeroCount == 0 {
+		b.fullyHydrated.Store(true)
+		_ = b.closeReader()
+		return nil
 	}
 	if b.hydrateFile != nil {
 		return nil
@@ -267,7 +268,7 @@ func (b *RangeChunkUFFDBacking) StartHydration(vmDir string) error {
 	return nil
 }
 
-func (b *RangeChunkUFFDBacking) IsRemoteBacking() bool    { return !b.fullyHydrated.Load() }
+func (b *RangeChunkUFFDBacking) IsRemoteBacking() bool    { return !b.fullyHydrated.Load() && b.nonZeroCount > 0 }
 func (b *RangeChunkUFFDBacking) HydratedDataBytes() int64 { return b.nonZeroBytes }
 func (b *RangeChunkUFFDBacking) Size() int64              { return b.logicalSize }
 
