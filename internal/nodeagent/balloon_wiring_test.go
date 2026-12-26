@@ -4,10 +4,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 type balloonEngine struct {
@@ -83,6 +86,95 @@ func TestAgentBalloonReadyTrafficWakeAndForget(t *testing.T) {
 	if c.entries[i.ID] != nil || c.Metrics().CurrentReclaimedBytes != 0 {
 		t.Fatal("removed guest still consumes a balloon entry")
 	}
+}
+
+type balloonMemoryObservation struct {
+	free atomic.Int64
+}
+
+func (s *balloonMemoryObservation) Observe(now time.Time) (worker.ResourceObservation, error) {
+	return worker.ResourceObservation{CPUTime: now, CPUCount: 4, MemoryAvailableBytes: s.free.Load(), MemoryTotalBytes: 14 << 30}, nil
+}
+
+func TestGuaranteedPolicyBalloonFeedbackClosesLoopOnPhysicalReclaim(t *testing.T) {
+	const pool = int64(10 << 30)
+	const reserve = int64(4 << 30)
+	physical := &balloonMemoryObservation{}
+	physical.free.Store(reserve + pool)
+	r, err := worker.NewNodeResourcesWithObservationSource(worker.NodeResourceConfig{
+		StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPolicy: worker.Guaranteed, MemoryPoolBytes: pool,
+	}, physical)
+	mustOK(t, err)
+	t.Cleanup(func() { mustOK(t, r.Close()) })
+	h := newHarnessConfig(t, r, 12000, 12003)
+	h.cfg.Worker.MemoryMB = 2048
+	h.engine.cfg = h.cfg.Worker
+	h.start()
+	a, ctx := h.agent, t.Context()
+	waitBalloonCapacity(t, a)
+
+	req := h.request()
+	lab := newBalloonLab(t, BalloonReclaimConfig{}, req.ID)
+	a.SetBalloonController(lab.BalloonReclaimController)
+	a.SetPSIController(nil, "")
+	i, err := a.Create(ctx, req)
+	mustOK(t, err)
+	claim, err := r.Acquire(ctx, "other-residents", h.cfg.Worker.Home, 1000, pool*9/10)
+	mustOK(t, err)
+	mustOK(t, claim.Finish(true, true))
+
+	vm := lab.vms[i.ID]
+	waitPressure := func(free int64) {
+		t.Helper()
+		physical.free.Store(reserve + free)
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			observation, ok := r.ObservePhysicalMemory(ctx)
+			if ok && observation.TotalAllocatableBytes == pool && observation.AvailableBytes == free {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("did not publish physical free=%d: %+v, valid=%t", free, observation, ok)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if c := r.ObserveCapacity(ctx); c.AvailableMemoryBytes != pool/10 || c.CommittedMemoryBytes != pool*9/10 {
+			t.Fatalf("physical reclaim changed durable commitments: %+v", c)
+		}
+	}
+
+	lab.advance(i.CreatedAt.Sub(lab.now()) + time.Minute)
+	setWallTime(a, lab.now())
+	waitPressure(pool * 3 / 20) // 85% physical usage
+	report, err := a.ReconcileBalloon(ctx)
+	mustOK(t, err)
+	if report.Inflated != 1 || len(report.Decisions) != 1 {
+		t.Fatalf("idle resident not inflated under physical pressure: %+v", report)
+	}
+	initial := report.Decisions[0].NewTargetMiB
+	if initial <= 0 || initial >= lab.hardMaxMiB(int64(i.MemoryMB)) {
+		t.Fatalf("first sweep did not leave scope for further inflation: %+v", report)
+	}
+
+	lab.advance(time.Minute)
+	setWallTime(a, lab.now())
+	waitPressure(pool / 4) // 75%: stay between the watermarks
+	report, err = a.ReconcileBalloon(ctx)
+	mustOK(t, err)
+	if report.Inflated != 0 || report.Deflated != 0 {
+		t.Fatalf("balloon moved between the physical watermarks: %+v", report)
+	}
+	checkBalloonPatches(t, vm, initial)
+
+	lab.advance(time.Minute)
+	setWallTime(a, lab.now())
+	waitPressure(pool * 9 / 20) // 55%: release the balloon
+	report, err = a.ReconcileBalloon(ctx)
+	mustOK(t, err)
+	if report.Deflated != 1 {
+		t.Fatalf("balloon did not release after physical reclaim: %+v", report)
+	}
+	checkBalloonPatches(t, vm, initial, 0)
 }
 
 func TestAgentActivityCoversLocalAndRelayedResponseBodies(t *testing.T) {

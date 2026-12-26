@@ -255,6 +255,8 @@ Linux `>= 6.4` exposes KSM `PR_SET_MEMORY_MERGE`. Set `CELLGLEN_VMM_JAILER_MEMOR
 
 ## Node resource pools: `nodeResources`
 
+Even without disk quotas, new starts stop below 64 MiB free or 1,024 free inodes on the state filesystem (where inode totals are reported). Free space and let the ledger verify a successful write before retrying. A corrupt ledger still requires operator recovery. Balloon pressure uses observed physical and cgroup headroom above the system reserve, not the unallocated share of guaranteed reservations.
+
 See the source for [pool rules](https://github.com/cwj2001/cellglen/blob/main/internal/worker/resources.go), [running CPU limits](https://github.com/cwj2001/cellglen/blob/main/internal/worker/runtime_cpu_resources.go), and [disk and inode quotas](https://github.com/cwj2001/cellglen/blob/main/internal/worker/disk_quota.go).
 
 | Field | Default / constraint | Purpose |

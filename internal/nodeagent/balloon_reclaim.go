@@ -71,14 +71,11 @@ type HostMemoryPressure struct {
 }
 
 func HostMemoryPressureFromResources(ctx context.Context, res *worker.NodeResources) (HostMemoryPressure, bool) {
-	if res == nil {
+	obs, ok := res.ObservePhysicalMemory(ctx)
+	if !ok {
 		return HostMemoryPressure{}, false
 	}
-	capacity := res.ObserveCapacity(ctx)
-	if capacity.Availability != "available" || capacity.MemoryPoolBytes <= 0 {
-		return HostMemoryPressure{}, false
-	}
-	return HostMemoryPressure{TotalBytes: capacity.MemoryPoolBytes, AvailableBytes: capacity.AvailableMemoryBytes}, true
+	return HostMemoryPressure{TotalBytes: obs.TotalAllocatableBytes, AvailableBytes: obs.AvailableBytes}, true
 }
 
 type SandboxBalloonCandidate struct {

@@ -112,6 +112,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		}
 	}
 	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, bindings: make(map[string]core.Storage, len(cfg.StorageBindings))}, observeDone: make(chan struct{})}
+	s.idempotency.boundTTL = boundIdempotencyRetention(cfg.Worker.OperationTimeoutSeconds)
 	if cfg.WriteGuard != nil {
 		sandboxWrites := *cfg.WriteGuard
 		if sandboxWrites.Mode == "aimd" && sandboxWrites.TargetRTT == 0 {

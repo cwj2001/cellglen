@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -42,10 +43,52 @@ type linuxResourceReader struct {
 	runtimeCPUPaths []runtimeCPUAccountingPath
 	memberships     map[string]sampledMembership // sampler-owned, like previous
 	disk            *diskDomainMonitor
+	stateFD         *os.File
 }
 
 func (r *linuxResourceReader) configureDiskMonitor(m *diskDomainMonitor) {
 	r.disk = m
+}
+
+func (r *linuxResourceReader) configureStateDir(path string) error {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("pin node resource state directory: %w", err)
+	}
+	r.stateFD = os.NewFile(uintptr(fd), path)
+	return nil
+}
+
+func (r *linuxResourceReader) closeStateDir() error {
+	if r.stateFD == nil {
+		return nil
+	}
+	return r.stateFD.Close()
+}
+
+func (r *linuxResourceReader) sampleStateDir(frame *resourceFrame) error {
+	if r.stateFD == nil {
+		return nil // bare readers also serve accounting tests without a ledger
+	}
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(int(r.stateFD.Fd()), &fs); err != nil {
+		return errors.New("state filesystem observation unavailable")
+	}
+	unit := fs.Frsize
+	if unit <= 0 {
+		unit = fs.Bsize
+	}
+	if unit <= 0 || fs.Bavail > fs.Blocks || fs.Bavail > uint64(math.MaxInt64)/uint64(unit) ||
+		fs.Files > math.MaxInt64 || fs.Files != 0 && fs.Ffree > fs.Files {
+		return errors.New("invalid state filesystem counters")
+	}
+	frame.stateAvailBytes = int64(fs.Bavail * uint64(unit))
+	frame.stateTotalInodes = int64(fs.Files)
+	if fs.Files != 0 {
+		frame.stateFreeInodes = int64(fs.Ffree)
+	}
+	frame.stateObserved = true
+	return nil
 }
 
 func newLinuxResourceReader() (*linuxResourceReader, error) {
@@ -525,6 +568,9 @@ func (r *linuxResourceReader) readStartingCounters(frame *resourceFrame, runs ma
 func (r *linuxResourceReader) sample(now time.Time, runs map[string]*startingRun) resourceFrame {
 	frame := resourceFrame{at: now, capacity: int64(len(r.cpus)) * 1000}
 	invalid := func(reason string) resourceFrame { frame.err = errors.New(reason); r.previous = nil; return frame }
+	if err := r.sampleStateDir(&frame); err != nil {
+		return invalid(err.Error())
+	}
 	if err := r.validateSelfScope(); err != nil {
 		return invalid(err.Error())
 	}

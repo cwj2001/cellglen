@@ -116,6 +116,8 @@ Create-intent responses use an envelope with an optional string `code`; accepted
 - **E2B SDK fields**: `secure` and `autoPauseMemory` are accepted. Non-null `iam` or `mcp` and enabled or malformed `autoResume` (no-op `false`, `null`, and `{"enabled": false}` are accepted) return `400`.
 - **Retries and `Idempotency-Key`**: without a key, each `POST /sandboxes` or `POST /v2/sandboxes` is independent, so set SDK `retries: 0` and do not retry after a lost reply. With a caller-generated key (`1..128` printable ASCII characters, else `400`), identical request bytes and create mode replay the original `201` or `202` response; a different body or mode returns `409`. Failures are not cached as successful admissions. Controllers sharing a PostgreSQL schema (`postgresDsnFile`) share the replay for `10m`, including across restarts. Without PostgreSQL, the cache is local to one controller process (`10m`, up to `8,192` keys). Do not rely on deduplication after expiry or eviction.
 
+If a keyed create timed out after selecting an owner, retry the same bytes and key to reach that owner. Unresolved bindings expire after the longer of one hour or twice the worker operation timeout. Under pressure a local cache evicts settled entries before refusing new keys. Never treat an expired key as proof the original guest is absent.
+
 ### Live workspace volumes
 
 Use the management API key. Enable volumes and build the template with enough `--volume-slots` before starting the sandbox.

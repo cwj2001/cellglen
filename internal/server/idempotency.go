@@ -21,6 +21,13 @@ import (
 
 var errIdempotencyConflict = errors.New("Idempotency-Key already used with a different request body")
 
+const minBoundIdempotencyRetention = time.Hour
+
+func boundIdempotencyRetention(operationTimeoutSeconds int) time.Duration {
+	opTimeout := time.Duration(operationTimeoutSeconds) * time.Second
+	return max(minBoundIdempotencyRetention, 2*opTimeout)
+}
+
 func validIdempotencyKey(values []string) bool {
 	if len(values) != 1 || len(values[0]) > 128 || strings.TrimSpace(values[0]) == "" {
 		return false
@@ -75,8 +82,8 @@ func (w *createCapture) WriteHeader(status int)         { w.status = status }
 func (*createCapture) SetReadDeadline(time.Time) error  { return nil }
 func (*createCapture) SetWriteDeadline(time.Time) error { return nil }
 
-// An unresolved dispatch outlives the flight that sent it. Never expire it
-// with a worker lease or evict it to make room for unrelated requests.
+// An unresolved dispatch can be replayed at its original owner while retained,
+// even after the flight or its controller claim lease ends.
 type createOwner struct {
 	ownerNodeID, ownerIncarnation string
 	sandboxID, operationID        string
@@ -96,6 +103,7 @@ type createEntry struct {
 	cancel      context.CancelFunc
 	canceled    bool
 	expires     time.Time
+	fifoElem    *list.Element
 	status      int
 	body        []byte
 	trace       string
@@ -103,16 +111,23 @@ type createEntry struct {
 }
 
 type idempotencyStore struct {
-	pg         *sql.DB
-	mu         sync.Mutex
-	entries    map[string]*createEntry
-	completed  list.List // FIFO by completion, never by last replay.
-	now        func() time.Time
-	maxEntries int
+	pg           *sql.DB
+	mu           sync.Mutex
+	entries      map[string]*createEntry
+	completed    list.List // FIFO by completion, never by last replay.
+	pendingBound list.List // Only settled flights; a retry unlinks its predecessor.
+	now          func() time.Time
+	maxEntries   int
+	boundTTL     time.Duration
 }
 
-func (c *idempotencyStore) evictOldest() {
-	old := c.completed.Remove(c.completed.Front()).(*createEntry)
+func (c *idempotencyStore) boundRetention() time.Duration {
+	return max(minBoundIdempotencyRetention, c.boundTTL)
+}
+
+func (c *idempotencyStore) evictOldest(fifo *list.List) {
+	old := fifo.Remove(fifo.Front()).(*createEntry)
+	old.fifoElem = nil
 	delete(c.entries, old.key)
 }
 
@@ -132,8 +147,10 @@ func (c *idempotencyStore) join(ctx context.Context, key string, fingerprint [sh
 	var owner createOwner
 	for {
 		now := c.now()
-		for front := c.completed.Front(); front != nil && !now.Before(front.Value.(*createEntry).expires); front = c.completed.Front() {
-			c.evictOldest()
+		for _, fifo := range [...]*list.List{&c.completed, &c.pendingBound} {
+			for front := fifo.Front(); front != nil && !now.Before(front.Value.(*createEntry).expires); front = fifo.Front() {
+				c.evictOldest(fifo)
+			}
 		}
 		e := c.entries[key]
 		if e == nil {
@@ -155,6 +172,8 @@ func (c *idempotencyStore) join(ctx context.Context, key string, fingerprint [sh
 			if e.cancel == nil && !e.completed() {
 				// Previous waiters may still be reading the failed response.
 				// Give the retry a new flight, not a mutable copy of its result.
+				c.pendingBound.Remove(e.fifoElem)
+				e.fifoElem = nil
 				owner = e.createOwner
 				break
 			}
@@ -167,10 +186,14 @@ func (c *idempotencyStore) join(ctx context.Context, key string, fingerprint [sh
 	}
 	defer c.mu.Unlock()
 	if owner.ownerNodeID == "" && len(c.entries) >= c.maxEntries {
-		if c.completed.Len() == 0 {
+		switch {
+		case c.completed.Len() != 0:
+			c.evictOldest(&c.completed)
+		case c.pendingBound.Len() != 0:
+			c.evictOldest(&c.pendingBound)
+		default:
 			return nil, nil
 		}
-		c.evictOldest()
 	}
 	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	e := &createEntry{createOwner: owner, key: key, fingerprint: fingerprint, done: make(chan struct{}), waiters: 1, cancel: cancel}
@@ -220,11 +243,15 @@ func (s *sandboxGateway) runKeyedCreate(e *createEntry, r *http.Request, next ht
 	c := &s.idempotency
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e.completed() {
+	switch {
+	case e.completed():
 		e.expires = c.now().Add(10 * time.Minute)
-		c.completed.PushBack(e)
-	} else if e.ownerNodeID == "" {
+		e.fifoElem = c.completed.PushBack(e)
+	case e.ownerNodeID == "":
 		delete(c.entries, e.key)
+	default:
+		e.expires = c.now().Add(c.boundRetention())
+		e.fifoElem = c.pendingBound.PushBack(e)
 	}
 	e.cancel = nil // Do not retain the request context in the replay cache.
 	close(e.done)

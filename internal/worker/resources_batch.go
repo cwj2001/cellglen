@@ -249,6 +249,13 @@ func (b *SQLiteBatcher) execute(db *sql.DB, batch []*batchOp) {
 			}
 			opErr := op.fn(tx)
 			if opErr != nil {
+				// SQLite can roll back the entire transaction on SQLITE_FULL.
+				// Preserve that cause for every uncommitted writer rather
+				// than replacing it with a missing-savepoint error.
+				if IsStorageFullError(opErr) {
+					err = opErr
+					break
+				}
 				if _, err = tx.Exec("ROLLBACK TO SAVEPOINT cg_write"); err != nil {
 					break
 				}
