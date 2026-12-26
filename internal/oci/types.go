@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -40,12 +41,42 @@ type Limits struct {
 }
 
 type Options struct {
-	CAFile string
-	// CredentialsFile is a mode-0600 JSON file with registry, username and
-	// password strings. tokenHost optionally authorizes a separate HTTPS
-	// issuer to receive Basic credentials in a Bearer exchange.
+	// CAHosts lists exact HTTPS authorities (including non-default ports)
+	// that use CAFile instead of the system roots. A cross-origin request
+	// can use private roots only if both endpoints are listed. With no list,
+	// CAFile is used only for the original registry, never a foreign host.
+	CAFile  string
+	CAHosts []string
+
+	// A nonempty list grants only the listed private networks, even when
+	// AllowPrivateNetworks is true. Neither can grant slot or metadata IPs.
+	AllowPrivateNetworks bool
+	AllowedCIDRs         []netip.Prefix
+
+	// CredentialsFile is mode-0600 JSON: {registry,username,password,tokenHost?}
+	// or {"registries":{"host[:port]":{username,password,tokenHost?}}}.
+	// tokenHost authorizes a separate HTTPS issuer to receive Basic credentials.
 	CredentialsFile string
 	Limits          Limits
+}
+
+// PullOptions overrides nonzero limits for a single build, never the client.
+type PullOptions struct {
+	Limits Limits
+}
+
+// OwnershipFile is reserved for builders serializing Image.Ownership. The
+// registry never supplies either this manifest or the runtime handoff.
+const OwnershipFile = ".cellglen-ownership.json"
+
+// FileOwnership describes the guest inode, not the unprivileged host staging
+// account. Path is root-relative ("." denotes the root); Mode contains
+// permissions and the directory sticky bit, never set-id or file type bits.
+type FileOwnership struct {
+	Path string      `json:"path"`
+	UID  uint32      `json:"uid"`
+	GID  uint32      `json:"gid"`
+	Mode os.FileMode `json:"mode"`
 }
 
 type Reference struct {
@@ -68,13 +99,20 @@ func (r Reference) String() string {
 type Image struct {
 	Reference Reference
 	Runtime   ImageRuntimeSpec
+	// Ownership is populated only after extraction and sorted by Path.
+	Ownership []FileOwnership
+	// Only Resolve returns a reusable plan. Its verified descriptors,
+	// runtime and credentials are never caller-controlled or serialized.
+	plan *session
 }
 
 type descriptor struct {
-	MediaType string    `json:"mediaType"`
-	Size      int64     `json:"size"`
-	Digest    string    `json:"digest"`
-	Platform  *platform `json:"platform,omitempty"`
+	MediaType    string            `json:"mediaType"`
+	Size         int64             `json:"size"`
+	Digest       string            `json:"digest"`
+	Platform     *platform         `json:"platform,omitempty"`
+	ArtifactType string            `json:"artifactType,omitempty"`
+	Annotations  map[string]string `json:"annotations,omitempty"`
 }
 
 type platform struct {
@@ -95,13 +133,14 @@ var (
 	errReference  = errors.New("invalid OCI image reference")
 )
 
-func registryName(raw string) (string, error) {
+// canonicalAuthority preserves actual origin boundaries. Docker's registry
+// aliases apply to image names, not to credential issuers or TLS redirects.
+func canonicalAuthority(raw string) (string, error) {
 	host := strings.ToLower(raw)
-	switch host {
-	case "index.docker.io", "registry-1.docker.io":
-		return "docker.io", nil
+	if host == "" {
+		return "", errReference
 	}
-	name := host
+	name, suffix := host, ""
 	if strings.Contains(host, ":") && !strings.HasSuffix(host, "]") {
 		var port string
 		var err error
@@ -110,13 +149,18 @@ func registryName(raw string) (string, error) {
 		if err != nil || parseErr != nil || n == 0 {
 			return "", errReference
 		}
+		if n != 443 {
+			suffix = ":" + strconv.FormatUint(n, 10)
+		}
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		name = host[1 : len(host)-1]
 	}
 	if strings.HasPrefix(host, "[") {
-		ip, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(name, "["), "]"))
-		if err != nil || !ip.Is6() || ip.Zone() != "" {
+		ip, err := netip.ParseAddr(name)
+		if err != nil || !ip.Is6() || ip.Is4In6() || ip.Zone() != "" {
 			return "", errReference
 		}
-		return host, nil
+		return "[" + ip.String() + "]" + suffix, nil
 	}
 	if len(name) > 253 {
 		return "", errReference
@@ -126,7 +170,15 @@ func registryName(raw string) (string, error) {
 			return "", errReference
 		}
 	}
-	return host, nil
+	return name + suffix, nil
+}
+
+func registryName(raw string) (string, error) {
+	host, err := canonicalAuthority(raw)
+	if host == "index.docker.io" || host == "registry-1.docker.io" {
+		return "docker.io", nil
+	}
+	return host, err
 }
 
 // ParseReference applies Docker Hub shorthand and prefers a digest over a
