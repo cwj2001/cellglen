@@ -4,7 +4,7 @@ import (
 	"errors"
 	"math"
 	"net/netip"
-	"strings"
+	"slices"
 
 	"github.com/cwj2001/cellglen/internal/oci"
 )
@@ -38,7 +38,7 @@ func (c *OCIRegistryConfig) ToOCIOptions() (oci.Options, error) {
 		return oci.Options{}, err
 	}
 	return oci.Options{
-		CAFile: c.CAFile, CAHosts: c.CAHosts, CredentialsFile: c.CredentialsFile,
+		CAFile: c.CAFile, CAHosts: slices.Clone(c.CAHosts), CredentialsFile: c.CredentialsFile,
 		AllowPrivateNetworks: c.AllowPrivateNetworks, AllowedCIDRs: networks,
 		Limits: oci.Limits{MaxLayerBytes: c.MaxLayerBytes, MaxTotalBytes: c.MaxTotalBytes, MaxFiles: c.MaxFiles},
 	}, nil
@@ -58,8 +58,8 @@ func (c *OCIRegistryConfig) validate(networks []netip.Prefix) error {
 		return errors.New("OCI caHosts requires caFile")
 	}
 	for _, host := range c.CAHosts {
-		if host == "" || strings.TrimSpace(host) != host {
-			return errors.New("OCI caHosts entries must be non-empty authorities without surrounding whitespace")
+		if err := oci.ValidateAuthority(host); err != nil {
+			return errors.New("OCI caHosts entries must be valid HTTPS authorities")
 		}
 	}
 	for i, raw := range c.AllowedCIDRs {

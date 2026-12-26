@@ -243,11 +243,16 @@ func (s *sandboxGateway) pullImage(ctx context.Context, metadata ociMetadata, re
 	var err error
 	resolver := s.cfg.OCIImageResolver
 	registry := true
-	switch resolver.(type) {
+	switch r := resolver.(type) {
 	case nil:
 		resolver = templatebuild.DigestImageResolver{}
 		registry = false
-	case templatebuild.DigestImageResolver, *templatebuild.DigestImageResolver:
+	case templatebuild.DigestImageResolver:
+		registry = false
+	case *templatebuild.DigestImageResolver:
+		if r == nil {
+			resolver = templatebuild.DigestImageResolver{}
+		}
 		registry = false
 	}
 	if (registry || key.Recipe != "") && key.Arch != "amd64" {

@@ -313,7 +313,7 @@ func readExt4Metadata(ctx context.Context, disk string, owners []oci.FileOwnersh
 		}
 		return fs.directory(&raw, func(child uint32, name string) error {
 			if ino == 2 {
-				if name == "lost+found" && child == 11 {
+				if name == "lost+found" && child == 11 && pending["lost+found"] == nil {
 					return nil
 				}
 				return walk(child, name)
