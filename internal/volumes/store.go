@@ -34,3 +34,9 @@ type Store interface {
 	ListNodeAttachments(ctx context.Context, nodeID string) ([]Attachment, error)
 	Close() error
 }
+
+// SuspendedAttachmentRelocator is the server-side capability for moving a
+// suspended sandbox's leases atomically. It is not part of the node Store.
+type SuspendedAttachmentRelocator interface {
+	RelocateSuspendedAttachments(ctx context.Context, fromSandboxID, fromNodeID, toSandboxID, toNodeID string, leaseTTL time.Duration) ([]Attachment, error)
+}
