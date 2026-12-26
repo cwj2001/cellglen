@@ -43,7 +43,8 @@ func TestHeartbeatReturns409FencedOnlyForFencedIncarnation(t *testing.T) {
 	d.mu.RUnlock()
 	invalid := h
 	invalid.MemoryMB++
-	requireCleanupCode(t, post(client, invalid, http.StatusConflict), http.StatusConflict, "")
+	// A generic conflict must never carry the incarnation-fenced code.
+	requireCleanupCode(t, post(client, invalid, http.StatusConflict), http.StatusConflict, "conflict")
 
 	fenced := cleanupFence(t, f, n)
 	if f.app.directory.AppliedRevision() != fenced.Revision {
@@ -61,7 +62,7 @@ func TestHeartbeatReturns409FencedOnlyForFencedIncarnation(t *testing.T) {
 	}
 	wrong := h
 	wrong.Incarnation = "not-explicitly-fenced"
-	requireCleanupCode(t, post(client, wrong, http.StatusConflict), http.StatusConflict, "")
+	requireCleanupCode(t, post(client, wrong, http.StatusConflict), http.StatusConflict, "conflict")
 	if err := d.observe(h); err == nil {
 		t.Fatal("router accepted a fenced heartbeat")
 	}

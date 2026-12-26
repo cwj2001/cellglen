@@ -113,7 +113,7 @@ func TestExactFencedHeartbeatRefusedWithoutCapabilityProbe(t *testing.T) {
 			if reply.ErrorCode != nodeagent.ErrorCodeNodeIncarnationFenced || reply.NodeID != h.ID || reply.FencedIncarnation != tc.birth {
 				t.Fatalf("fence omitted exact owner: %+v", reply)
 			}
-		} else if reply.ErrorCode != "" || reply.FencedIncarnation != "" {
+		} else if reply.ErrorCode != "conflict" || reply.NodeID != "" || reply.FencedIncarnation != "" {
 			t.Fatalf("wrong incarnation received fence authority: %+v", reply)
 		}
 		if n.service.(*capacityTestService).calls.Load() != 0 {
