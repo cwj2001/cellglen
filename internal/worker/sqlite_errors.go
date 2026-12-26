@@ -11,24 +11,39 @@ import (
 // An aggregate with any other failure does not authorize emergency cleanup
 // or automatic reopening of the ledger.
 func IsStorageFullError(err error) bool {
+	return matchSQLiteErrorCauses(err, func(e sqlite3.Error) bool {
+		return e.Code == sqlite3.ErrFull || e.Code == sqlite3.ErrIoErr && (e.SystemErrno == unix.ENOSPC || e.SystemErrno == unix.EDQUOT)
+	}, func(err error) bool {
+		return errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT)
+	})
+}
+
+func isSQLiteContentionError(err error) bool {
+	return matchSQLiteErrorCauses(err, func(e sqlite3.Error) bool {
+		return e.Code == sqlite3.ErrBusy || e.Code == sqlite3.ErrLocked
+	}, nil)
+}
+
+// Match every cause so a transient SQLite error cannot hide a structural one.
+func matchSQLiteErrorCauses(err error, sqliteMatch func(sqlite3.Error) bool, otherMatch func(error) bool) bool {
 	switch e := err.(type) {
 	case nil:
 		return false
 	case sqlite3.Error:
-		return e.Code == sqlite3.ErrFull || e.Code == sqlite3.ErrIoErr && (e.SystemErrno == unix.ENOSPC || e.SystemErrno == unix.EDQUOT)
+		return sqliteMatch(e)
 	case *sqlite3.Error:
-		return e != nil && IsStorageFullError(*e)
+		return e != nil && sqliteMatch(*e)
 	case interface{ Unwrap() []error }:
 		errs := e.Unwrap()
 		for _, cause := range errs {
-			if !IsStorageFullError(cause) {
+			if !matchSQLiteErrorCauses(cause, sqliteMatch, otherMatch) {
 				return false
 			}
 		}
 		return len(errs) != 0
 	case interface{ Unwrap() error }:
-		return IsStorageFullError(e.Unwrap())
+		return matchSQLiteErrorCauses(e.Unwrap(), sqliteMatch, otherMatch)
 	default:
-		return errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT)
+		return otherMatch != nil && otherMatch(err)
 	}
 }
