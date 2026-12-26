@@ -118,7 +118,9 @@ func TestAsyncEventSinkCloseDrainsInOrder(t *testing.T) {
 			{Type: EventEgressAudit, Egress: &EgressAuditInfo{Host: "original"}},
 			{Type: EventSandboxDeleted},
 		}
-		for i, ev := range want {
+		for i := range want {
+			want[i].EventID = strconv.Itoa(i)
+			ev := want[i]
 			if !sink.Emit(ev) {
 				t.Errorf("event %d rejected", i)
 			}

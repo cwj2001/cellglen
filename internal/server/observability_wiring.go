@@ -20,6 +20,7 @@ type EventSinkConfig struct {
 	MaxBytes     int64  `json:"maxBytes,omitempty"`
 	MaxBackups   int    `json:"maxBackups,omitempty"`
 	HTTPEndpoint string `json:"httpEndpoint,omitempty"`
+	OutboxDir    string `json:"outboxDir,omitempty"`
 }
 
 func (c *EventSinkConfig) validate() error {
@@ -28,6 +29,9 @@ func (c *EventSinkConfig) validate() error {
 	}
 	if (c.JSONLPath == "") == (c.HTTPEndpoint == "") {
 		return errors.New("eventSink requires exactly one of jsonlPath or httpEndpoint")
+	}
+	if c.OutboxDir != "" && (c.HTTPEndpoint == "" || strings.TrimSpace(c.OutboxDir) == "" || strings.ContainsRune(c.OutboxDir, 0)) {
+		return errors.New("eventSink.outboxDir requires an HTTP endpoint and a valid directory path")
 	}
 	if c.MaxBytes < 0 || c.MaxBackups < 0 {
 		return errors.New("eventSink maxBytes and maxBackups must be non-negative")
@@ -53,14 +57,17 @@ func (c *EventSinkConfig) open() (*observability.AsyncEventSink, error) {
 		return nil, nil
 	}
 	var backend observability.Backend
+	var err error
 	if c.JSONLPath != "" {
-		file, err := observability.NewJSONLFileBackend(c.JSONLPath, c.MaxBytes, c.MaxBackups)
-		if err != nil {
-			return nil, fmt.Errorf("eventSink: %w", err)
-		}
-		backend = file
+		backend, err = observability.NewJSONLFileBackend(c.JSONLPath, c.MaxBytes, c.MaxBackups)
 	} else {
 		backend = observability.NewHTTPBatchBackend(c.HTTPEndpoint, nil, nil)
+		if c.OutboxDir != "" {
+			backend, err = observability.NewDurableOutboxBackend(c.OutboxDir, backend)
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("eventSink: %w", err)
 	}
 	return observability.NewAsyncEventSink(backend, eventSinkOptions()), nil
 }
