@@ -126,6 +126,13 @@
       {{- if $r.streamSigningKey.existingSecret }}
       {{- include "cellglen.projectKey" (dict "name" $r.streamSigningKey.existingSecret "key" $r.streamSigningKey.key "path" "stream-signing.key") | nindent 6 }}
       {{- end }}
+      {{- $spawnKey := default dict $r.spawnCapabilityKey }}
+      {{- if $spawnKey.existingSecret }}
+      {{- include "cellglen.projectKey" (dict "name" $spawnKey.existingSecret "key" $spawnKey.key "path" "spawn-capability.key") | nindent 6 }}
+      {{- if $spawnKey.previousKey }}
+      {{- include "cellglen.projectKey" (dict "name" $spawnKey.existingSecret "key" $spawnKey.previousKey "path" "previous-spawn-capability.key") | nindent 6 }}
+      {{- end }}
+      {{- end }}
       {{- else if $r.dynamicRulesKey.existingSecret }}
       {{- include "cellglen.projectKey" (dict "name" $r.dynamicRulesKey.existingSecret "key" $r.dynamicRulesKey.key "path" "rules.key") | nindent 6 }}
       {{- end }}

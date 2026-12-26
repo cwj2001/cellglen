@@ -139,9 +139,14 @@ class HelmChartValidationTests(unittest.TestCase):
             ("non-boolean egress IPv6", {"nodeAgent": {"vmmHelper": {
                 "egress": {"version": 1, "mode": "deny", "ipv6": {"enabled": 1}},
             }}}),
-            ("broker authority inside egress", {"nodeAgent": {"vmmHelper": {
-                "egress": {"version": 1, "mode": "deny", "allowCredentialBroker": True},
+            ("non-boolean helper broker authority", {"nodeAgent": {"vmmHelper": {
+                "egress": {"version": 1, "mode": "deny", "allowCredentialBroker": "true"},
             }}}),
+            ("non-boolean controller broker authority", {"controller": {"config": {
+                "egress": {"version": 1, "mode": "deny", "allowCredentialBroker": 1},
+            }}}),
+            ("relative spawn capability key path", {"controller": {"config": {"spawnCapabilityKeyFile": "key"}}}),
+            ("invalid previous spawn Secret key", {"controller": {"spawnCapabilityKey": {"previousKey": "key/old"}}}),
             ("non-string routed IPv6 prefix", {"nodeAgent": {"vmmHelper": {
                 "networkIPv6": {"guestPrefix": 48, "uplinkPrefix": "2001:db8:200::/112"},
             }}}),
@@ -279,6 +284,67 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertEqual(vols["vmm-state-dir"]["hostPath"]["path"], "/var/lib/cellglen-vmm")
         self.assertEqual(vols["vmm-helper-policy"]["hostPath"]["type"], "File")
         self.assertNotIn("cgroup-root", vols)
+
+    def test_controller_spawn_capability_config_and_projection(self) -> None:
+        ceiling = {
+            "version": 1, "mode": "allowlist", "allowCredentialBroker": True,
+            "domains": [{"domain": "example.com", "protocol": "tcp", "ports": [[443, 443]]}],
+        }
+        current = "spawnCapabilityKeyFile"
+        previous = "previousSpawnCapabilityKeyFile"
+        fields = (current, previous, "egress")
+        runtime = "/run/cellglen-runtime"
+        current_item = {"key": "active-key", "path": "private/spawn-capability.key"}
+        previous_item = {"key": "retired-key", "path": "private/previous-spawn-capability.key"}
+        secret = {"existingSecret": "spawn-signer", "key": current_item["key"]}
+        for label, controller, expected, items in (
+            ("disabled", {}, {}, []),
+            ("direct", {"config": {current: "/keys/current", previous: "/keys/old", "egress": ceiling}},
+             {current: "/keys/current", previous: "/keys/old", "egress": ceiling}, []),
+            ("projected", {"spawnCapabilityKey": secret, "config": {"egress": ceiling}},
+             {current: f"{runtime}/private/spawn-capability.key", "egress": ceiling}, [current_item]),
+            ("rotation", {"spawnCapabilityKey": {**secret, "previousKey": previous_item["key"]}},
+             {current: f"{runtime}/private/spawn-capability.key",
+              previous: f"{runtime}/private/previous-spawn-capability.key"}, [current_item, previous_item]),
+        ):
+            with self.subTest(case=label):
+                docs = self.render_chart({"controller": controller, "gateway": {"enabled": True}})
+                for role, config in (("controller", "controller"), ("gateway", "gateway"), ("node-agent", "node")):
+                    cfg = self.extract_configmap_json(docs, f"-{role}-config", f"{config}.json")
+                    self.assertEqual({field: cfg[field] for field in fields if field in cfg},
+                                     expected if role == "controller" else {})
+                    app = next(d for d in docs if d["kind"] in ("StatefulSet", "Deployment", "DaemonSet")
+                               and d["metadata"]["name"] == f"cellglen-{role}")
+                    pod = app["spec"]["template"]["spec"]
+                    projected = next(v["projected"] for v in pod["volumes"] if v["name"] == "projected")
+                    spawn_sources = [
+                        source["secret"] for source in projected["sources"] if "secret" in source
+                        and (source["secret"]["name"] == secret["existingSecret"] or any(
+                            item["path"] in (current_item["path"], previous_item["path"])
+                            for item in source["secret"]["items"]
+                        ))
+                    ]
+                    self.assertCountEqual(spawn_sources, [
+                        {"name": secret["existingSecret"], "items": [item]} for item in items
+                    ] if role == "controller" else [])
+
+    def test_controller_spawn_capability_rejects_orphan_and_conflicting_keys(self) -> None:
+        secret = {"existingSecret": "spawn-signer"}
+        current = "spawnCapabilityKeyFile"
+        previous = "previousSpawnCapabilityKeyFile"
+        for override, message in (
+            ({"config": {previous: "/keys/old"}}, "previousSpawnCapabilityKeyFile requires spawnCapabilityKeyFile"),
+            ({"extraConfig": {previous: "/keys/old"}}, "previousSpawnCapabilityKeyFile requires spawnCapabilityKeyFile"),
+            ({"spawnCapabilityKey": {"previousKey": "retired-key"}}, "previousKey requires controller.spawnCapabilityKey.existingSecret"),
+            ({"spawnCapabilityKey": secret, "config": {current: "/keys/current"}}, "cannot be combined with direct spawn capability key paths"),
+            ({"spawnCapabilityKey": secret, "config": {previous: "/keys/old"}}, "cannot be combined with direct spawn capability key paths"),
+            ({"spawnCapabilityKey": secret, "extraConfig": {current: "/keys/current"}}, "cannot be combined with direct spawn capability key paths"),
+            ({"config": {current: "/keys/current"}, "extraConfig": {current: "/keys/other"}}, "in only one of controller.config or controller.extraConfig"),
+        ):
+            with self.subTest(override=override):
+                proc = self.helm_template({"controller": override})
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(message, proc.stderr)
 
     def test_projected_runtime_and_private_owner_volumes(self) -> None:
         profile = yaml.safe_load((PROFILES / "ha-pg-registry.yaml").read_text())
@@ -762,6 +828,7 @@ class HelmChartValidationTests(unittest.TestCase):
     def test_profile_privileged_sidecar_vmm_helper(self) -> None:
         ceiling = {
             "version": 1, "mode": "allowlist", "ipv6": {"enabled": True},
+            "allowCredentialBroker": True,
             "rules": [{"cidr": "198.51.100.0/24", "protocol": "tcp", "ports": [[443, 443]]}],
             "domains": [{"domain": "*.example.test", "protocol": "tcp", "ports": [[443, 443]]}],
             "dnsServers": ["192.0.2.53"],

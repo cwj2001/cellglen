@@ -111,6 +111,7 @@
           "type": ["array", "null"], "maxItems": 64,
           "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" }
         },
+        "allowCredentialBroker": { "type": "boolean" },
         "dnsServers": {
           "type": ["array", "null"], "maxItems": 16,
           "items": { "type": "string", "minLength": 1 }
@@ -613,6 +614,9 @@
             "metricsIdentity": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/roleIdentity" }] },
             "streamSigningKeyFile": { "$ref": "#/definitions/optionalAbsolutePath" },
             "streamSigningKeyId": { "oneOf": [{ "const": "" }, { "$ref": "#/definitions/streamKeyId" }] },
+            "spawnCapabilityKeyFile": { "$ref": "#/definitions/optionalAbsolutePath" },
+            "previousSpawnCapabilityKeyFile": { "$ref": "#/definitions/optionalAbsolutePath" },
+            "egress": { "$ref": "#/definitions/helperEgressCeiling" },
             "otlp": { "$ref": "#/definitions/otlp" },
             "sandboxMetrics": { "$ref": "#/definitions/sandboxMetrics" },
             "maxAsyncQueued": { "$ref": "#/definitions/queueBound" },
@@ -709,6 +713,15 @@
         },
         "workerProfile": { "$ref": "#/definitions/workerProfileConfig" },
         "streamSigningKey": { "$ref": "#/definitions/existingSecretFile" },
+        "spawnCapabilityKey": {
+          "type": "object", "additionalProperties": false,
+          "required": ["existingSecret", "key"],
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "key": { "$ref": "#/definitions/secretKey" },
+            "previousKey": { "oneOf": [{ "const": "" }, { "$ref": "#/definitions/secretKey" }] }
+          }
+        },
         "otlpHeaders": { "$ref": "#/definitions/existingSecretFile" },
         "nodes": {
           "type": "array",

@@ -406,7 +406,8 @@ lifecycle:
 {{- with $c.previousApiKeySha256 }}{{- $_ := set $out "previousApiKeySha256" . -}}{{- end -}}
 {{- include "cellglen.publicConfig" (dict "root" . "role" $c "out" $out) -}}
 {{- include "cellglen.telemetryConfig" (dict "role" $c "out" $out) -}}
-{{- range $key := list "controlPlaneUrls" "controllerIdentities" "dataGatewayIdentities" "metricsIdentity" "streamSigningKeyFile" "streamSigningKeyId" -}}
+{{- range $key := list "controlPlaneUrls" "controllerIdentities" "dataGatewayIdentities" "metricsIdentity" "streamSigningKeyFile" "streamSigningKeyId"
+                       "spawnCapabilityKeyFile" "previousSpawnCapabilityKeyFile" -}}
   {{- with index $cfg $key }}{{- $_ := set $out $key . -}}{{- end -}}
 {{- end -}}
 {{- if $c.streamSigningKey.existingSecret -}}
@@ -419,6 +420,22 @@ lifecycle:
   {{- if and (not $out.dataGatewayIdentities) .Values.gateway.enabled -}}
     {{- $_ := set $out "dataGatewayIdentities" (list (dict "commonName" .Values.gateway.identity)) -}}
   {{- end -}}
+{{- end -}}
+{{- $spawnKey := default dict $c.spawnCapabilityKey -}}
+{{- $directSpawnPaths := or $cfg.spawnCapabilityKeyFile $cfg.previousSpawnCapabilityKeyFile -}}
+{{- $extraSpawnPaths := or (hasKey $c.extraConfig "spawnCapabilityKeyFile") (hasKey $c.extraConfig "previousSpawnCapabilityKeyFile") -}}
+{{- if $spawnKey.existingSecret -}}
+  {{- if or $directSpawnPaths $extraSpawnPaths -}}
+    {{- fail "controller.spawnCapabilityKey.existingSecret cannot be combined with direct spawn capability key paths" -}}
+  {{- end -}}
+  {{- $_ := set $out "spawnCapabilityKeyFile" "/run/cellglen-runtime/private/spawn-capability.key" -}}
+  {{- if $spawnKey.previousKey -}}
+    {{- $_ := set $out "previousSpawnCapabilityKeyFile" "/run/cellglen-runtime/private/previous-spawn-capability.key" -}}
+  {{- end -}}
+{{- else if $spawnKey.previousKey -}}
+  {{- fail "controller.spawnCapabilityKey.previousKey requires controller.spawnCapabilityKey.existingSecret" -}}
+{{- else if and $directSpawnPaths $extraSpawnPaths -}}
+  {{- fail "configure spawn capability key paths in only one of controller.config or controller.extraConfig" -}}
 {{- end -}}
 {{- if and .Values.certManager.enabled (not $out.metricsIdentity) -}}
   {{- $_ := set $out "metricsIdentity" (dict "commonName" (include "cellglen.metricsIdentity" .)) -}}
@@ -442,7 +459,7 @@ lifecycle:
 {{- range $key := list "defaultStorageMode" "placementProfile" "placementP2C" "nodeLabels" "nodeTaints" "phaseTrace" "maxAsyncQueued" "maxConcurrentCreates" -}}
   {{- with index $cfg $key }}{{- $_ := set $out $key . -}}{{- end -}}
 {{- end -}}
-{{- range $key := list "burstPressure" "writeGuard" "nodeFailover" "checkpointGC" "eventSink" "volumes" -}}
+{{- range $key := list "burstPressure" "writeGuard" "nodeFailover" "checkpointGC" "eventSink" "volumes" "egress" -}}
   {{- if kindIs "map" (index $cfg $key) }}{{- $_ := set $out $key (index $cfg $key) -}}{{- end -}}
 {{- end -}}
 {{- if and $cfg.volumes $cfg.volumes.enabled -}}
@@ -468,7 +485,11 @@ lifecycle:
   {{- end -}}
   {{- $_ := set $out "templateBuild" $tb -}}
 {{- end -}}
-{{- mustMergeOverwrite $out (deepCopy $c.extraConfig) | toPrettyJson -}}
+{{- $out = mustMergeOverwrite $out (deepCopy $c.extraConfig) -}}
+{{- if and $out.previousSpawnCapabilityKeyFile (not $out.spawnCapabilityKeyFile) -}}
+  {{- fail "controller previousSpawnCapabilityKeyFile requires spawnCapabilityKeyFile" -}}
+{{- end -}}
+{{- toPrettyJson $out -}}
 {{- end -}}
 
 {{- define "cellglen.gateway.configJson" -}}
