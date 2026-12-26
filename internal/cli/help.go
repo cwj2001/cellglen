@@ -817,7 +817,7 @@ JSON file, or specify the S3 settings explicitly. No controller profile is used.
 
 Options:
   --dry-run                 Report what would be reclaimed without changing S3
-  --grace DURATION          Minimum age for reclamation (default 24h)
+  --grace DURATION          Minimum age for reclamation (default 24h; at least 2h without --dry-run)
   --output table|json       Alias for -o
   --endpoint URL            S3 endpoint (HTTPS by default)
   --bucket NAME             Private S3 bucket

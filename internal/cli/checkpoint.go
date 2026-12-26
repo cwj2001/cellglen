@@ -58,6 +58,9 @@ func runCheckpointGC(ctx context.Context, args []string, configPath, mode string
 	if *grace <= 0 {
 		return fail("invalid_arguments", "--grace must be a positive duration, such as 24h", 2)
 	}
+	if !*dryRun && *grace < checkpointstore.MinGCGracePeriod {
+		return fail("invalid_arguments", "--grace must be at least "+checkpointstore.MinGCGracePeriod.String()+" unless --dry-run is set", 2)
+	}
 	if configPath == "" && (!supplied["endpoint"] || !supplied["bucket"]) {
 		return fail("invalid_arguments", "supply --config FILE or set --endpoint and --bucket with the required S3 flags; see 'cellglen checkpoint gc --help'", 2)
 	}

@@ -15,6 +15,9 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// MinGCGracePeriod is the minimum grace period for a destructive sweep.
+const MinGCGracePeriod = 2 * immutableRefreshAge
+
 const (
 	DefaultGCGracePeriod   = 24 * time.Hour
 	DefaultGCLeaseDuration = 5 * time.Minute
@@ -113,7 +116,7 @@ func (s *Store) RunGC(ctx context.Context, opts GCOptions) (report GCReport, err
 	}
 	opts.GracePeriod = cmp.Or(opts.GracePeriod, DefaultGCGracePeriod)
 	opts.LeaseDuration = cmp.Or(opts.LeaseDuration, DefaultGCLeaseDuration)
-	if !opts.DryRun && (opts.GracePeriod <= immutableRefreshAge || opts.LeaseDuration > opts.GracePeriod/5) {
+	if !opts.DryRun && (opts.GracePeriod < MinGCGracePeriod || opts.LeaseDuration > opts.GracePeriod/5) {
 		return GCReport{}, ErrInvalid
 	}
 	if opts.Now == nil {
@@ -127,10 +130,16 @@ func (s *Store) RunGC(ctx context.Context, opts GCOptions) (report GCReport, err
 	}
 
 	margin := leaseSafetyMargin(opts.LeaseDuration)
-	initialSafety := time.Now().Add(opts.LeaseDuration - margin)
 	lease, etag, err := s.acquireGCLease(ctx, opts.Now, opts.LeaseDuration)
 	if err != nil {
 		return report, err
+	}
+	// Measure from the acquired lease: a slow write can consume its safety
+	// window, while a successful takeover can start a new one.
+	initialSafety := lease.ExpiresAt.Add(-margin)
+	if !opts.Now().Before(initialSafety) {
+		s.releaseGCLease(ctx, opts.Now, lease)
+		return report, ErrGCLeaseHeld
 	}
 	runCtx, cancelRun := context.WithCancel(ctx)
 	guard := &gcLeaseGuard{
@@ -141,7 +150,7 @@ func (s *Store) RunGC(ctx context.Context, opts GCOptions) (report GCReport, err
 	renewDone := make(chan struct{})
 	go func() {
 		defer close(renewDone)
-		s.renewGCLease(runCtx, guard, interval, min(interval, time.Until(initialSafety)))
+		s.renewGCLease(runCtx, guard, interval, min(interval, initialSafety.Sub(opts.Now())))
 	}()
 	defer func() {
 		cancelRun()

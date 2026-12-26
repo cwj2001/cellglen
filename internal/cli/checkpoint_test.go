@@ -87,8 +87,8 @@ func TestCheckpointGCDryRunAndSweep(t *testing.T) {
 	cfg := writeCheckpointCLIConfig(t, map[string]any{"controllerIdentity": "controller", "checkpointStore": s3.Config})
 	wantBytes := desc.ArchiveBytes + int64(len(orphanSpec))
 
-	dry := checkpointGCTestReport(t, "checkpoint", "gc", "--config", cfg, "--dry-run", "--grace", "24h", "-o", "json")
-	if !dry.DryRun || dry.GracePeriod != 24*time.Hour || dry.LiveManifests != 1 || dry.ExpiredManifests != 1 ||
+	dry := checkpointGCTestReport(t, "checkpoint", "gc", "--config", cfg, "--dry-run", "--grace", "1s", "-o", "json")
+	if !dry.DryRun || dry.GracePeriod != time.Second || dry.LiveManifests != 1 || dry.ExpiredManifests != 1 ||
 		dry.ReclaimableArchives != 1 || dry.ReclaimableSpecs != 1 || dry.ReclaimableBytes != wantBytes ||
 		dry.DeletedManifests != 0 || dry.DeletedTombstones != 0 || dry.DeletedArchives != 0 || dry.DeletedSpecs != 0 || dry.ReclaimedBytes != 0 {
 		t.Fatalf("unexpected dry-run report: %+v; want %d reclaimable bytes", dry, wantBytes)
@@ -105,8 +105,8 @@ func TestCheckpointGCDryRunAndSweep(t *testing.T) {
 		t.Fatal("dry run modified checkpoint objects")
 	}
 
-	live := checkpointGCTestReport(t, "checkpoint", "gc", "--config", cfg, "--output", "json")
-	if live.DryRun || live.DeletedManifests != 1 || live.DeletedTombstones != 1 || live.DeletedArchives != 1 || live.DeletedSpecs != 1 || live.ReclaimedBytes != wantBytes {
+	live := checkpointGCTestReport(t, "checkpoint", "gc", "--config", cfg, "--grace", "2h", "--output", "json")
+	if live.DryRun || live.GracePeriod != 2*time.Hour || live.DeletedManifests != 1 || live.DeletedTombstones != 1 || live.DeletedArchives != 1 || live.DeletedSpecs != 1 || live.ReclaimedBytes != wantBytes {
 		t.Fatalf("unexpected sweep report: %+v; want %d reclaimed bytes", live, wantBytes)
 	}
 	for _, key := range []string{archiveKey, manifestKey, tombstoneKey, specKey} {
@@ -152,7 +152,7 @@ func TestCheckpointGCStandaloneConfigAndFlags(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			report := checkpointGCTestReport(t, append([]string{"checkpoint", "gc", "--dry-run", "--output=json", "-o", "json"}, tc.args...)...)
-			if !report.DryRun || report.ReclaimableArchives != 1 || report.ReclaimableBytes != 6 {
+			if !report.DryRun || report.GracePeriod != 24*time.Hour || report.ReclaimableArchives != 1 || report.ReclaimableBytes != 6 {
 				t.Fatalf("unexpected report: %+v", report)
 			}
 		})
@@ -284,6 +284,7 @@ func TestCheckpointCLIValidatesArgumentsBeforeConfig(t *testing.T) {
 		{"missing configuration", []string{"gc"}, "supply --config FILE"},
 		{"invalid grace", []string{"gc", "--config", missing, "--grace", "long"}, "grace"},
 		{"zero grace", []string{"gc", "--config", missing, "--grace", "0s"}, "positive duration"},
+		{"unsafe sweep grace", []string{"gc", "--config", missing, "--grace", "7199999999999ns"}, "--grace must be at least 2h"},
 		{"invalid output alias", []string{"gc", "--config", missing, "--output", "yaml"}, "--output must be table or json"},
 		{"empty output alias", []string{"gc", "--config", missing, "--output="}, "--output must be table or json"},
 		{"conflicting output", []string{"gc", "--config", missing, "--output", "json", "-o", "table"}, "conflicts with -o"},

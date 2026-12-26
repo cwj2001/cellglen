@@ -56,8 +56,8 @@ func normalizeCheckpointGC(c *CheckpointGCConfig, hasStore bool) (*CheckpointGCC
 	switch {
 	case cfg.Interval < 5*time.Minute:
 		return nil, errors.New("checkpointGC.interval must be at least 5m")
-	case cfg.GracePeriod <= time.Hour:
-		return nil, errors.New("checkpointGC.gracePeriod must be greater than 1h")
+	case cfg.GracePeriod < checkpointstore.MinGCGracePeriod:
+		return nil, fmt.Errorf("checkpointGC.gracePeriod must be at least %s", checkpointstore.MinGCGracePeriod)
 	case cfg.LeaseDuration < 15*time.Second || cfg.LeaseDuration > cfg.GracePeriod/5:
 		return nil, errors.New("checkpointGC.leaseDuration must be at least 15s and at most gracePeriod/5")
 	case cfg.Concurrency < 1 || cfg.Concurrency > checkpointstore.MaxGCConcurrency:
