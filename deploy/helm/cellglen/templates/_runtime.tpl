@@ -70,6 +70,10 @@
         path: private/{{ .path }}
 {{- end -}}
 
+{{- define "cellglen.ociFiles" -}}
+{{- dict "caFile" "oci-registry-ca.pem" "credentialsFile" "oci-registry-credentials.json" | toJson -}}
+{{- end -}}
+
 {{- define "cellglen.runtimeVolumes" -}}
 {{- $r := .role -}}
 {{- $sm := .root.Values.monitoring.serviceMonitor -}}
@@ -131,6 +135,18 @@
       {{- include "cellglen.projectKey" (dict "name" $spawnKey.existingSecret "key" $spawnKey.key "path" "spawn-capability.key") | nindent 6 }}
       {{- if $spawnKey.previousKey }}
       {{- include "cellglen.projectKey" (dict "name" $spawnKey.existingSecret "key" $spawnKey.previousKey "path" "previous-spawn-capability.key") | nindent 6 }}
+      {{- end }}
+      {{- end }}
+      {{- if $r.templateBuild.enabled }}
+      {{- $oci := default dict $r.templateBuild.oci }}
+      {{- if and (eq $r.templateBuild.backend "firecracker") (hasKey $r.templateBuild.firecracker "oci") }}
+      {{- $oci = $r.templateBuild.firecracker.oci }}
+      {{- end }}
+      {{- range $field, $file := include "cellglen.ociFiles" . | fromJson }}
+      {{- $ref := index $oci $field }}
+      {{- if kindIs "map" $ref }}
+      {{- include "cellglen.projectKey" (dict "name" $ref.existingSecret "key" $ref.key "path" $file) | nindent 6 }}
+      {{- end }}
       {{- end }}
       {{- end }}
       {{- else if $r.dynamicRulesKey.existingSecret }}

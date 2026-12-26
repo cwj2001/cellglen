@@ -69,6 +69,33 @@
         "key": { "$ref": "#/definitions/secretKey" }
       }
     },
+    "ociFile": {
+      "oneOf": [
+        { "const": "" },
+        { "$ref": "#/definitions/absoluteFilePath" },
+        {
+          "allOf": [
+            { "$ref": "#/definitions/existingSecretFile" },
+            { "properties": { "existingSecret": { "minLength": 1 } } }
+          ]
+        }
+      ]
+    },
+    "ociRegistry": {
+      "type": "object", "additionalProperties": false,
+      "if": { "required": ["caHosts"], "properties": { "caHosts": { "minItems": 1 } } },
+      "then": { "required": ["caFile"], "properties": { "caFile": { "not": { "const": "" } } } },
+      "properties": {
+        "caFile": { "$ref": "#/definitions/ociFile" },
+        "caHosts": { "type": "array", "items": { "type": "string", "pattern": "^\\S+$" } },
+        "allowPrivateNetworks": { "type": "boolean" },
+        "allowedCIDRs": { "type": "array", "items": { "$ref": "#/definitions/networkCIDR" } },
+        "credentialsFile": { "$ref": "#/definitions/ociFile" },
+        "maxLayerBytes": { "$ref": "#/definitions/nonNegative" },
+        "maxTotalBytes": { "$ref": "#/definitions/nonNegative" },
+        "maxFiles": { "$ref": "#/definitions/nonNegative" }
+      }
+    },
     "extraConfig": { "type": "object", "additionalProperties": true },
     "helperEgressPorts": {
       "type": "array",
@@ -824,6 +851,10 @@
         "checkpointStore": { "$ref": "#/definitions/checkpointStoreConfig" },
         "templateBuild": {
           "type": "object", "additionalProperties": false,
+          "not": {
+            "required": ["oci", "firecracker"],
+            "properties": { "firecracker": { "required": ["oci"] } }
+          },
           "allOf": [
             {
               "if": { "required": ["backend"], "properties": { "backend": { "const": "remote" } } },
@@ -838,19 +869,36 @@
                 "properties": { "enabled": { "const": true }, "backend": { "const": "remote" } }
               },
               "then": { "required": ["remote"] }
+            },
+            {
+              "if": { "required": ["backend"], "properties": { "backend": { "enum": ["fake", "remote"] } } },
+              "then": { "properties": { "firecracker": { "not": { "required": ["oci"] } } } }
             }
           ],
           "properties": {
+            "oci": { "$ref": "#/definitions/ociRegistry" },
             "firecracker": {
               "type": "object", "additionalProperties": false,
+              "if": { "required": ["containerRuntime"], "properties": { "containerRuntime": { "const": "oci" } } },
+              "then": {
+                "properties": {
+                  "source": { "oneOf": [{ "const": "" }, { "$ref": "#/definitions/absoluteFilePath" }] },
+                  "baseRootfsDir": { "const": "" }
+                }
+              },
+              "else": {
+                "required": ["source"],
+                "properties": { "source": { "$ref": "#/definitions/absoluteFilePath" } }
+              },
               "properties": {
+                "oci": { "$ref": "#/definitions/ociRegistry" },
                 "helper": { "$ref": "#/definitions/absolutePath" },
                 "envd": { "$ref": "#/definitions/absolutePath" },
-                "source": { "$ref": "#/definitions/absolutePath" },
+                "source": { "type": "string" },
                 "baseImageDiskPath": { "$ref": "#/definitions/optionalAbsolutePath" },
                 "baseRootfsDir": { "$ref": "#/definitions/optionalAbsolutePath" },
                 "baseStoreDir": { "$ref": "#/definitions/optionalAbsolutePath" },
-                "containerRuntime": { "type": "string" },
+                "containerRuntime": { "enum": ["", "docker", "podman", "buildah", "oci"] },
                 "slotMin": { "type": "integer", "minimum": 0, "maximum": 32767 },
                 "slotMax": { "type": "integer", "minimum": 0, "maximum": 32767 },
                 "group": { "type": "string" },

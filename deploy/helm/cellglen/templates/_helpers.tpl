@@ -485,14 +485,20 @@ lifecycle:
   {{- if and (not $c.persistence.enabled) (not (and $c.postgres.enabled $remote)) -}}
     {{- fail "templateBuild requires controller.persistence.enabled to recover interrupted builds, except with the remote backend and PostgreSQL" -}}
   {{- end -}}
-  {{- $tb := omit $build "firecracker" "remote" "store" "workDir" -}}
+  {{- $tb := omit $build "firecracker" "oci" "remote" "store" "workDir" -}}
   {{- $_ := set $tb "store" (include "cellglen.templateStore" $build.store | fromJson) -}}
+  {{- if hasKey $build "oci" -}}
+    {{- include "cellglen.ociConfig" (dict "cfg" $build.oci "out" $tb) -}}
+  {{- end -}}
   {{- with $build.workDir }}{{- $_ := set $tb "workDir" . -}}{{- end -}}
   {{- if $remote -}}
     {{- $_ := set $tb "remote" $build.remote -}}
   {{- else if eq $build.backend "firecracker" -}}
-    {{- $fc := omit $build.firecracker "balloon" -}}
+    {{- $fc := omit $build.firecracker "balloon" "oci" -}}
     {{- with $build.firecracker.balloon }}{{- $_ := set $fc "balloon" . -}}{{- end -}}
+    {{- if hasKey $build.firecracker "oci" -}}
+      {{- include "cellglen.ociConfig" (dict "cfg" $build.firecracker.oci "out" $fc) -}}
+    {{- end -}}
     {{- $_ := set $tb "firecracker" $fc -}}
   {{- end -}}
   {{- $_ := set $out "templateBuild" $tb -}}
@@ -502,6 +508,16 @@ lifecycle:
   {{- fail "controller previousSpawnCapabilityKeyFile requires spawnCapabilityKeyFile" -}}
 {{- end -}}
 {{- toPrettyJson $out -}}
+{{- end -}}
+
+{{- define "cellglen.ociConfig" -}}
+{{- $cfg := deepCopy .cfg -}}
+{{- range $field, $file := include "cellglen.ociFiles" . | fromJson -}}
+  {{- if kindIs "map" (index $cfg $field) -}}
+    {{- $_ := set $cfg $field (printf "/run/cellglen-runtime/private/%s" $file) -}}
+  {{- end -}}
+{{- end -}}
+{{- $_ := set .out "oci" $cfg -}}
 {{- end -}}
 
 {{- define "cellglen.gateway.configJson" -}}
