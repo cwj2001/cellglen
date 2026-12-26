@@ -1,0 +1,196 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/controlstreams"
+	"github.com/cwj2001/cellglen/internal/observability"
+)
+
+func controllerOutboxReceiver(t *testing.T, status int) (string, <-chan []observability.RuntimeEvent) {
+	t.Helper()
+	batches := make(chan []observability.RuntimeEvent, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Events []observability.RuntimeEvent }
+		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil || r.Header.Get("X-CellGlen-Outbox-Batch") == "" {
+			t.Error("expected a durable outbox POST")
+		}
+		select {
+		case batches <- body.Events:
+		default:
+			t.Error("outbox receiver got more batches than the test consumed")
+		}
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, batches
+}
+
+func awaitControllerOutboxIDs(t *testing.T, batches <-chan []observability.RuntimeEvent, ids ...string) {
+	t.Helper()
+	pending := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		pending[id] = true
+	}
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for len(pending) > 0 {
+		select {
+		case batch := <-batches:
+			for _, event := range batch {
+				delete(pending, event.EventID)
+			}
+		case <-deadline.C:
+			t.Fatalf("outbox receiver missing event IDs: %v", pending)
+		}
+	}
+}
+
+func emitControllerOutboxIDs(t *testing.T, app *Server, ids ...string) {
+	t.Helper()
+	sink := app.currentSink()
+	for _, id := range ids {
+		if sink == nil || !sink.Emit(observability.RuntimeEvent{Type: observability.EventSandboxCreated, EventID: id, SandboxID: id}) {
+			t.Fatalf("could not enqueue event %q", id)
+		}
+	}
+}
+
+func TestControllerStreamPolicyKeepsOutboxPin(t *testing.T) {
+	oldURL, oldBatches := controllerOutboxReceiver(t, http.StatusNoContent)
+	newURL, newBatches := controllerOutboxReceiver(t, http.StatusNoContent)
+	cfg := registryControllerConfig(t, newControllerCA(t))
+	dir := filepath.Join(t.TempDir(), "outbox")
+	cfg.EventSink = &EventSinkConfig{HTTPEndpoint: oldURL, OutboxDir: dir}
+	path := filepath.Join(t.TempDir(), "controller.json")
+	writeReloadConfig(t, path, cfg)
+	if _, err := NewServerHotReloader(path, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	app, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { app.Close() })
+	publish := func(sink string, want int) {
+		t.Helper()
+		body := `{"schemaVersion":1,"clusterId":"test","scope":{"kind":"cluster"},"observability":{"eventSink":` + sink + `}}`
+		resp := day2Request(app, http.MethodPost, "/internal/admin/policy", body, "test-key")
+		if resp.Code != want {
+			t.Fatalf("publish eventSink %s: status %d, want %d: %s", sink, resp.Code, want, resp.Body)
+		}
+	}
+
+	publish(`{"outboxDir":"untrusted"}`, http.StatusBadRequest)
+	publish(`{"jsonlPath":"untrusted"}`, http.StatusBadRequest)
+	publish(`{"batchSize":1,"queueSize":16}`, http.StatusCreated)
+	emitControllerOutboxIDs(t, app, "omitted-endpoint")
+	awaitControllerOutboxIDs(t, oldBatches, "omitted-endpoint")
+
+	endpoint := `{"httpEndpoint":"` + newURL + `"}`
+	publish(endpoint, http.StatusCreated)
+	if live := app.liveConfig().EventSink; live == nil || live.OutboxDir != dir {
+		t.Fatalf("effective sink did not keep its outbox: %+v", live)
+	}
+	emitControllerOutboxIDs(t, app, "new-endpoint")
+	awaitControllerOutboxIDs(t, newBatches, "new-endpoint")
+
+	publish(`null`, http.StatusCreated)
+	if app.currentSink() != nil {
+		t.Fatal("eventSink:null left a live sink")
+	}
+	publish(endpoint, http.StatusCreated)
+	emitControllerOutboxIDs(t, app, "reenabled-endpoint")
+	awaitControllerOutboxIDs(t, newBatches, "reenabled-endpoint")
+
+	// SIGHUP selects the startup endpoint again, without replacing the outbox.
+	if err := app.ReloadLocalConfig(); err != nil {
+		t.Fatal(err)
+	}
+	emitControllerOutboxIDs(t, app, "local-reload")
+	awaitControllerOutboxIDs(t, oldBatches, "local-reload")
+}
+
+func TestControllerSignalReloadRejectsOutboxPinChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name, initial, next string
+	}{
+		{"add", "", "outbox"},
+		{"move", "outbox", "other"},
+		{"clear with HTTP enabled", "outbox", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := registryControllerConfig(t, newControllerCA(t))
+			root := t.TempDir()
+			path := func(name string) string {
+				if name == "" {
+					return ""
+				}
+				return filepath.Join(root, name)
+			}
+			cfg.EventSink = &EventSinkConfig{HTTPEndpoint: "https://events.example.test", OutboxDir: path(tc.initial)}
+			configFile := filepath.Join(root, "controller.json")
+			writeReloadConfig(t, configFile, cfg)
+			if _, err := NewServerHotReloader(configFile, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			app, err := New(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer app.Close()
+
+			cfg.EventSink = &EventSinkConfig{HTTPEndpoint: cfg.EventSink.HTTPEndpoint, OutboxDir: path(tc.next)}
+			writeReloadConfig(t, configFile, cfg)
+			if err := app.ReloadLocalConfig(); err == nil || !strings.Contains(err.Error(), "pinned event outbox") {
+				t.Fatalf("want pinned outbox rejection, got %v", err)
+			}
+		})
+	}
+}
+
+func TestControllerOutboxReloadAbortThenCommitReplaysPending(t *testing.T) {
+	oldURL, oldBatches := controllerOutboxReceiver(t, http.StatusServiceUnavailable)
+	newURL, newBatches := controllerOutboxReceiver(t, http.StatusNoContent)
+	cfg := registryControllerConfig(t, newControllerCA(t))
+	dir := filepath.Join(t.TempDir(), "outbox")
+	cfg.EventSink = &EventSinkConfig{HTTPEndpoint: oldURL, OutboxDir: dir}
+	app, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { app.Close() })
+
+	cfg.EventSink = &EventSinkConfig{HTTPEndpoint: newURL, OutboxDir: dir}
+	app.policyStream.writer.Lock()
+	defer app.policyStream.writer.Unlock()
+	_, abort, err := app.prepareControllerPolicy(controlstreams.PolicyBundle{}, &cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abort()
+	commit, abort, err := app.prepareControllerPolicy(controlstreams.PolicyBundle{}, &cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			abort()
+		}
+	}()
+
+	// Admit only after prepare: the pending rows must flow through the shared
+	// worker, not a second worker's startup snapshot of the outbox.
+	emitControllerOutboxIDs(t, app, "pending-a", "pending-b")
+	awaitControllerOutboxIDs(t, oldBatches, "pending-a", "pending-b")
+	commit()
+	committed = true
+	awaitControllerOutboxIDs(t, newBatches, "pending-a", "pending-b")
+}

@@ -142,10 +142,15 @@ func overlayController(c *Config, p controlstreams.PolicyBundle) error {
 			if err := json.Unmarshal(o.EventSink, &c.EventSink); err != nil {
 				return err
 			}
-			if pinned != nil && c.EventSink != nil && c.EventSink.HTTPEndpoint == "" {
-				c.EventSink.JSONLPath = pinned.JSONLPath
-				if c.EventSink.JSONLPath == "" {
-					c.EventSink.HTTPEndpoint = pinned.HTTPEndpoint
+			if next := c.EventSink; next != nil {
+				if next.JSONLPath != "" || next.OutboxDir != "" {
+					return errors.New("eventSink policy cannot supply host paths")
+				}
+				if pinned != nil {
+					next.OutboxDir = pinned.OutboxDir
+					if next.HTTPEndpoint == "" {
+						next.JSONLPath, next.HTTPEndpoint = pinned.JSONLPath, pinned.HTTPEndpoint
+					}
 				}
 			}
 		}
@@ -193,8 +198,17 @@ func (s *Server) prepareControllerPolicy(p controlstreams.PolicyBundle, local *C
 	cfg := s.cfg
 	s.router.mu.RUnlock()
 	if local != nil {
-		if v := local.EventSink; v != nil && v.JSONLPath != "" && (cfg.EventSink == nil || v.JSONLPath != cfg.EventSink.JSONLPath) {
-			return nil, nil, errors.New("reload cannot change pinned event path")
+		if v := local.EventSink; v != nil {
+			if v.JSONLPath != "" && (cfg.EventSink == nil || v.JSONLPath != cfg.EventSink.JSONLPath) {
+				return nil, nil, errors.New("reload cannot change pinned event path")
+			}
+			pinnedOutbox := ""
+			if cfg.EventSink != nil {
+				pinnedOutbox = cfg.EventSink.OutboxDir
+			}
+			if v.OutboxDir != pinnedOutbox {
+				return nil, nil, errors.New("reload cannot change pinned event outbox directory")
+			}
 		}
 		if v := local.OTLP; v != nil && (len(v.Headers) > 0 || v.CAFile != "" || v.HeadersFile != "") && (cfg.OTLP == nil || v.Endpoint != cfg.OTLP.Endpoint || v.CAFile != cfg.OTLP.CAFile || v.HeadersFile != cfg.OTLP.HeadersFile || !reflect.DeepEqual(v.Headers, cfg.OTLP.Headers)) {
 			return nil, nil, errors.New("reload cannot redirect pinned telemetry credentials")
@@ -237,12 +251,19 @@ func (s *Server) prepareControllerPolicy(p controlstreams.PolicyBundle, local *C
 			return nil, nil, err
 		}
 	}
-	var updateRotation func()
-	if !reflect.DeepEqual(old.EventSink, cfg.EventSink) {
-		if old.EventSink != nil && cfg.EventSink != nil && old.EventSink.JSONLPath != "" && old.EventSink.JSONLPath == cfg.EventSink.JSONLPath {
-			state.sink, updateRotation, err = oldSink.PrepareJSONLReload(cfg.EventSink.MaxBytes, cfg.EventSink.MaxBackups, eventSinkOptions())
-		} else {
-			state.sink, err = cfg.EventSink.open()
+	var commitSink func()
+	if v := cfg.EventSink; !reflect.DeepEqual(old.EventSink, v) {
+		switch {
+		case v != nil && v.OutboxDir != "":
+			var previous *observability.AsyncEventSink
+			if old.EventSink != nil && old.EventSink.OutboxDir == v.OutboxDir {
+				previous = oldSink
+			}
+			state.sink, commitSink, err = observability.PrepareOutboxReload(previous, v.OutboxDir, observability.NewHTTPBatchBackend(v.HTTPEndpoint, nil, nil), eventSinkOptions())
+		case v != nil && v.JSONLPath != "" && old.EventSink != nil && old.EventSink.JSONLPath == v.JSONLPath:
+			state.sink, commitSink, err = oldSink.PrepareJSONLReload(v.MaxBytes, v.MaxBackups, eventSinkOptions())
+		default:
+			state.sink, err = v.open()
 		}
 		if err != nil {
 			abort()
@@ -271,8 +292,8 @@ func (s *Server) prepareControllerPolicy(p controlstreams.PolicyBundle, local *C
 		}
 		n := s.router.byID["local"]
 		s.router.mu.Unlock()
-		if updateRotation != nil {
-			updateRotation()
+		if commitSink != nil {
+			commitSink()
 		}
 		s.runtime.Store(state)
 		s.red.SetEventSink(state.sink)
