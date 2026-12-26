@@ -71,6 +71,7 @@ func TestInitBrokerCAInstallAndRotationAndRemoval(t *testing.T) {
 		IsNotFC:            true,
 		BrokerCADir:        brokerDir,
 		SystemCABundlePath: sysBundle,
+		DefaultEnvs:        map[string]string{},
 	})
 	defer srv.Close()
 	h := srv.Handler()
@@ -87,7 +88,7 @@ func TestInitBrokerCAInstallAndRotationAndRemoval(t *testing.T) {
 		t.Fatal("server marked initialized after invalid brokerCA")
 	}
 
-	// Valid /init with brokerCA + brokerEnvVars installs files, all 5 CA env vars,
+	// Valid /init with brokerCA + brokerEnvVars installs files and CA env vars,
 	// authoritatively sets broker placeholders (overriding stale user value), and preserves user env vars.
 	openaiPH := "cg_ph_" + strings.Repeat("a", 24)
 	githubPH := "cg_ph_" + strings.Repeat("b", 24)
@@ -128,7 +129,7 @@ func TestInitBrokerCAInstallAndRotationAndRemoval(t *testing.T) {
 		t.Fatal("system CA bundle was not updated atomically")
 	}
 
-	// Verify /envs exposes all 5 broker CA env vars (overriding untrusted user SSL_CERT_FILE) + OPENAI_API_KEY.
+	// Verify /envs exposes broker CA env vars (overriding untrusted user SSL_CERT_FILE) + OPENAI_API_KEY.
 	envResp := doReq(t, h, http.MethodGet, "/envs", testTokenA, nil, nil)
 	if envResp.Code != http.StatusOK {
 		t.Fatalf("/envs failed: %d", envResp.Code)
@@ -143,6 +144,7 @@ func TestInitBrokerCAInstallAndRotationAndRemoval(t *testing.T) {
 		"CURL_CA_BUNDLE":      bundlePath,
 		"NODE_EXTRA_CA_CERTS": caPath,
 		"GIT_SSL_CAINFO":      bundlePath,
+		"AWS_CA_BUNDLE":       bundlePath,
 		"OPENAI_API_KEY":      openaiPH,
 		"USER_VAR":            "keep-me",
 	}
@@ -163,7 +165,9 @@ func TestInitBrokerCAInstallAndRotationAndRemoval(t *testing.T) {
 
 	// POST /broker/ca auth enforcement: missing token, wrong token, missing Basic root, non-root Basic, GET method, unknown fields.
 	// Rotate from OPENAI_API_KEY to a DIFFERENT route env var (GITHUB_TOKEN) to verify stale placeholder removal!
-	rotPayload, _ := json.Marshal(map[string]any{"caPem": ca2PEM, "envVars": map[string]string{"GITHUB_TOKEN": githubPH}})
+	rotEnvs := untrustedBootstrapEnvs("/untrusted/broker-rotation")
+	rotEnvs["GITHUB_TOKEN"] = githubPH
+	rotPayload, _ := json.Marshal(map[string]any{"caPem": ca2PEM, "envVars": rotEnvs})
 	if rr := doReq(t, h, http.MethodGet, "/broker/ca", testTokenA, nil, map[string]string{"Authorization": "Basic cm9vdDo="}); rr.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 on GET /broker/ca, got %d", rr.Code)
 	}
@@ -194,7 +198,7 @@ func TestInitBrokerCAInstallAndRotationAndRemoval(t *testing.T) {
 	}
 	refreshedEnvs := doReq(t, h, http.MethodGet, "/envs", testTokenA, nil, nil)
 	var refreshed map[string]string
-	if err := json.Unmarshal(refreshedEnvs.Body.Bytes(), &refreshed); err != nil || refreshed["OPENAI_API_KEY"] != openaiPH || refreshed["USER_VAR"] != "keep-me" {
+	if err := json.Unmarshal(refreshedEnvs.Body.Bytes(), &refreshed); err != nil || refreshed["OPENAI_API_KEY"] != openaiPH || refreshed["USER_VAR"] != "keep-me" || refreshed["AWS_CA_BUNDLE"] != bundlePath {
 		t.Fatal("background renewal changed the broker placeholder or unrelated process defaults")
 	}
 
@@ -218,16 +222,11 @@ func TestInitBrokerCAInstallAndRotationAndRemoval(t *testing.T) {
 	if string(gotSys2) != string(gotBundle2) {
 		t.Fatal("system CA bundle mismatch after rotation")
 	}
-	// Verify rotation deleted stale OPENAI_API_KEY, installed GITHUB_TOKEN, and preserved USER_VAR!
-	envRot := doReq(t, h, http.MethodGet, "/envs", testTokenA, nil, nil)
-	var envsRot map[string]string
-	_ = json.Unmarshal(envRot.Body.Bytes(), &envsRot)
-	if _, stale := envsRot["OPENAI_API_KEY"]; stale {
-		t.Fatalf("stale OPENAI_API_KEY survived CA rotation: %+v", envsRot)
-	}
-	if envsRot["GITHUB_TOKEN"] != githubPH || envsRot["USER_VAR"] != "keep-me" {
-		t.Fatalf("unexpected envs after rotation: %+v", envsRot)
-	}
+	// Rotation must preserve protected defaults even when its payload includes other spellings.
+	delete(wantEnvs, "OPENAI_API_KEY")
+	wantEnvs["GITHUB_TOKEN"] = githubPH
+	wantEnvs["E2B_SANDBOX"] = "false"
+	assertDefaultEnvs(t, h, wantEnvs)
 
 	// Remove CA via POST /broker/ca {"caPem":""} (simulating snapshot restore without credentials).
 	remResp := doReq(t, h, http.MethodPost, "/broker/ca", testTokenA, strings.NewReader(`{"caPem":""}`), map[string]string{
@@ -247,15 +246,5 @@ func TestInitBrokerCAInstallAndRotationAndRemoval(t *testing.T) {
 	if string(gotSysRestored) != sysPEM {
 		t.Fatal("system CA bundle was not restored to pristine backup on removal")
 	}
-	envAfter := doReq(t, h, http.MethodGet, "/envs", testTokenA, nil, nil)
-	var envsAfter map[string]string
-	_ = json.Unmarshal(envAfter.Body.Bytes(), &envsAfter)
-	for _, k := range append(append([]string{}, brokerCAEnvKeys...), "OPENAI_API_KEY", "GITHUB_TOKEN") {
-		if _, exists := envsAfter[k]; exists {
-			t.Fatalf("broker env var %s still present after removal", k)
-		}
-	}
-	if envsAfter["USER_VAR"] != "keep-me" {
-		t.Fatalf("user env var lost on broker CA removal: %+v", envsAfter)
-	}
+	assertDefaultEnvs(t, h, map[string]string{"USER_VAR": "keep-me", "E2B_SANDBOX": "false"})
 }

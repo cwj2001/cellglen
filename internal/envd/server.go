@@ -27,6 +27,8 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	"golang.org/x/sys/unix"
+
+	"github.com/cwj2001/cellglen/internal/oci"
 )
 
 const (
@@ -91,12 +93,12 @@ type Server struct {
 	tokens         tokenStore
 	restoreHook    atomic.Pointer[restoreHook]
 
-	defaultsMu    sync.RWMutex
-	defUser       string
-	defWorkdir    string
-	defEnvs       map[string]string
-	protectedEnvs map[string]struct{}
-	brokerEnvKeys map[string]struct{}
+	defaultsMu          sync.RWMutex
+	defUser             string
+	defWorkdir          string
+	defEnvs             map[string]string
+	brokerEnvKeys       map[string]struct{}
+	brokerCAEnvDefaults map[string]string // inherited values restored when no broker CA is installed
 
 	users    userDB
 	cgroups  *cgroupManager
@@ -175,9 +177,14 @@ func NewServer(cfg Config) *Server {
 		delete(initialEnvs, key)
 	}
 	initialEnvs["E2B_SANDBOX"] = strconv.FormatBool(!cfg.IsNotFC)
-	protected := map[string]struct{}{"E2B_SANDBOX": {}}
+	var brokerCAEnvDefaults map[string]string
 	for _, key := range brokerCAEnvKeys {
-		protected[key] = struct{}{}
+		if value, ok := initialEnvs[key]; ok {
+			if brokerCAEnvDefaults == nil {
+				brokerCAEnvDefaults = make(map[string]string)
+			}
+			brokerCAEnvDefaults[key] = value
+		}
 	}
 	defaultUser := cfg.DefaultUser
 	if defaultUser == "" {
@@ -209,7 +216,7 @@ func NewServer(cfg Config) *Server {
 		defUser:              defaultUser,
 		defWorkdir:           cfg.DefaultWorkdir,
 		defEnvs:              initialEnvs,
-		protectedEnvs:        protected,
+		brokerCAEnvDefaults:  brokerCAEnvDefaults,
 		users:                uDB,
 		cgroups:              cg,
 		metrics:              mc,
@@ -682,10 +689,9 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 		s.defWorkdir = *req.DefaultWorkdir
 	}
 	for k, v := range req.EnvVars {
-		if _, protected := s.protectedEnvs[k]; protected {
-			continue
+		if !oci.IsProtectedEnv(k) {
+			s.defEnvs[k] = v
 		}
-		s.defEnvs[k] = v
 	}
 	s.defaultsMu.Unlock()
 

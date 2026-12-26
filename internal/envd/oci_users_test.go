@@ -4,14 +4,18 @@
 package envd
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -21,7 +25,7 @@ func TestNumericUserWithoutAccountDatabase(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		uid, gid uint32
-	}{{"1000", 1000, 1000}, {"1000:1000", 1000, 1000}, {"65532:42", 65532, 42}, {"0:0", 0, 0}} {
+	}{{"1000", 1000, 1000}, {"1000:1000", 1000, 1000}, {"65532:42", 65532, 42}, {"0", 0, 0}, {"0:0", 0, 0}} {
 		u, err := db.lookupUser(tc.name)
 		if err != nil || u.UID != tc.uid || u.GID != tc.gid || u.Username != fmt.Sprint(tc.uid) || u.HomeDir != "/" || !slices.Equal(u.Groups, []uint32{tc.gid}) {
 			t.Errorf("lookupUser(%q) = %+v, %v", tc.name, u, err)
@@ -33,8 +37,86 @@ func TestNumericUserWithoutAccountDatabase(t *testing.T) {
 		}
 	}
 	db.passwdPath = dir
-	if _, err := db.lookupUser("1000:1000"); err == nil {
-		t.Fatal("synthesized through a passwd I/O error")
+	for _, name := range []string{"1000:1000", "root", "root:root", "root:0"} {
+		if _, err := db.lookupUser(name); !errors.Is(err, syscall.EISDIR) {
+			t.Errorf("lookupUser(%q) through a passwd I/O error: %v", name, err)
+		}
+	}
+}
+
+func TestNamedRootAccountResolution(t *testing.T) {
+	dir := t.TempDir()
+	db := userDB{passwdPath: filepath.Join(dir, "passwd"), groupPath: filepath.Join(dir, "group")}
+	rootSelectors := []string{"root", "root:root", "root:0"}
+	if err := os.WriteFile(db.groupPath, []byte("root:x:55:\nextra:x:88:root\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range rootSelectors {
+		u, err := db.lookupUser(name)
+		if err != nil || u.UID != 0 || u.GID != 0 || u.Username != "root" || u.HomeDir != "/root" || !slices.Equal(u.Groups, []uint32{0}) {
+			t.Errorf("lookupUser(%q) without passwd = %+v, %v", name, u, err)
+		}
+	}
+	for _, name := range []string{"Root", "root:extra", "root:55", "root:00", "root:"} {
+		if _, err := db.lookupUser(name); err == nil {
+			t.Errorf("synthesized unsupported selector %q", name)
+		}
+	}
+
+	if err := os.WriteFile(db.passwdPath, []byte("app:x:1000:1000::/app:/bin/sh\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range rootSelectors {
+		if _, err := db.lookupUser(name); err == nil {
+			t.Errorf("synthesized %q despite an existing passwd file", name)
+		}
+	}
+
+	if err := os.WriteFile(db.passwdPath, []byte("root:x:0:77::/custom-root:/bin/sh\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		groups []uint32
+	}{{"root", []uint32{77, 88}}, {"root:root", []uint32{55}}, {"root:0", []uint32{0}}, {"root:extra", []uint32{88}}} {
+		u, err := db.lookupUser(tc.name)
+		if err != nil || u.UID != 0 || u.GID != tc.groups[0] || u.Username != "root" || u.HomeDir != "/custom-root" || u.Shell != "/bin/sh" || !slices.Equal(u.Groups, tc.groups) {
+			t.Errorf("lookupUser(%q) with real root = %+v, %v", tc.name, u, err)
+		}
+	}
+}
+
+func TestSupplementalGroupDatabaseErrors(t *testing.T) {
+	dir := t.TempDir()
+	db := userDB{passwdPath: filepath.Join(dir, "passwd"), groupPath: filepath.Join(dir, "group")}
+	if err := os.WriteFile(db.passwdPath, []byte("app:x:1000:77::/app:/bin/sh\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := db.lookupUser("app"); err != nil || !slices.Equal(u.Groups, []uint32{77}) {
+		t.Fatalf("missing group file: %+v, %v", u, err)
+	}
+
+	if err := os.WriteFile(db.groupPath, []byte("extra:x:88:app\n"+strings.Repeat("x", bufio.MaxScanTokenSize)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := db.lookupUser("app"); !errors.Is(err, bufio.ErrTooLong) || len(u.Groups) != 0 {
+		t.Errorf("scanner failure leaked partial membership: %+v, %v", u, err)
+	}
+	if u, err := db.lookupUser("app:99"); err != nil || !slices.Equal(u.Groups, []uint32{99}) {
+		t.Errorf("explicit numeric group required a supplemental scan: %+v, %v", u, err)
+	}
+
+	db.groupPath = dir
+	if u, err := db.lookupUser("app"); !errors.Is(err, syscall.EISDIR) || len(u.Groups) != 0 {
+		t.Errorf("group read failure: %+v, %v", u, err)
+	}
+	db.groupPath = filepath.Join(dir, "group-loop")
+	if err := os.Symlink("group-loop", db.groupPath); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := db.lookupUser("app"); !errors.Is(err, syscall.ELOOP) || len(u.Groups) != 0 {
+		t.Errorf("group open failure: %+v, %v", u, err)
 	}
 }
 
@@ -44,7 +126,7 @@ func TestImageUserWithPasswdAndExplicitGroup(t *testing.T) {
 	if err := os.WriteFile(db.passwdPath, []byte("1000:x:0:0::/root:/bin/sh\napp:x:1000:77::/srv:/bin/false\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(db.groupPath, []byte("extra:x:88:app\nteam:x:99:\n"), 0600); err != nil {
+	if err := os.WriteFile(db.groupPath, []byte("invalid:x:4294967295:app\nextra:x:88:app\nteam:x:99:\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -62,6 +144,36 @@ func TestImageUserWithPasswdAndExplicitGroup(t *testing.T) {
 	}
 	if u, err := db.lookupUser("5000"); err != nil || u.UID != 5000 || u.GID != 5000 {
 		t.Fatalf("missing numeric entry: %+v, %v", u, err)
+	}
+}
+
+func TestDistrolessRootExecAfterWorkerInit(t *testing.T) {
+	dir := t.TempDir()
+	s := NewServer(Config{
+		IsNotFC: true, DefaultUser: "root", DefaultEnvs: map[string]string{},
+		PasswdPath: filepath.Join(dir, "passwd"), GroupPath: filepath.Join(dir, "group"),
+		CgroupRoot: dir,
+	})
+	defer s.Close()
+	h := s.Handler()
+	const initBody = `{"accessToken":"` + testTokenA + `","defaultUser":"user","defaultWorkdir":"/home/user"}`
+	if r := doReq(t, h, http.MethodPost, "/init", "", strings.NewReader(initBody), nil); r.Code != http.StatusNoContent {
+		t.Fatalf("/init: status=%d result=%s", r.Code, r.Body)
+	}
+
+	const body = `{"process":{"cmd":"/bin/sh","args":["-c","printf '%s:%s' \"$USER\" \"$HOME\""],"cwd":"/"}}`
+	for _, name := range []string{"", "root", "root:root", "root:0"} {
+		r := doReq(t, h, http.MethodPost, "/exec?username="+url.QueryEscape(name), testTokenA, strings.NewReader(body), nil)
+		var result CommandOutputResult
+		if r.Code != http.StatusOK || json.Unmarshal(r.Body.Bytes(), &result) != nil || result.ExitCode != 0 || string(result.Stdout) != "root:/root" {
+			t.Errorf("/exec as %q: status=%d result=%s", name, r.Code, r.Body)
+		}
+	}
+	for _, name := range []string{"missing", "root:99"} {
+		r := doReq(t, h, http.MethodPost, "/exec?username="+url.QueryEscape(name), testTokenA, strings.NewReader(body), nil)
+		if r.Code != http.StatusUnauthorized {
+			t.Errorf("/exec as %q: status=%d result=%s", name, r.Code, r.Body)
+		}
 	}
 }
 

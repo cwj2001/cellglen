@@ -47,7 +47,14 @@ func (db userDB) lookupUser(selector string) (UserInfo, error) {
 	uid, numeric := parseUint32Strict(name)
 	u, found, err := db.passwdEntry(name, uid, numeric)
 	if err != nil {
-		return UserInfo{}, err
+		if err != os.ErrNotExist {
+			return UserInfo{}, err
+		}
+		// Scratch-like images can select root without an account database.
+		switch selector {
+		case "root", "root:root", "root:0":
+			return UserInfo{Username: "root", HomeDir: "/root", Groups: []uint32{0}}, nil
+		}
 	}
 	if !found {
 		// A numeric OCI USER does not require NSS or a passwd entry. Avoid
@@ -64,7 +71,10 @@ func (db userDB) lookupUser(selector string) (UserInfo, error) {
 		}
 	}
 	if found && !explicit {
-		u.Groups = db.lookupSupplementalGroups(u.Username, u.GID)
+		u.Groups, err = db.lookupSupplementalGroups(u.Username, u.GID)
+		if err != nil {
+			return UserInfo{}, err
+		}
 	} else {
 		// OCI user:group selects only that group, not memberships of a
 		// possibly same-named account.
@@ -76,7 +86,7 @@ func (db userDB) lookupUser(selector string) (UserInfo, error) {
 func (db userDB) passwdEntry(name string, numericUID uint32, numeric bool) (UserInfo, bool, error) {
 	f, err := os.Open(db.passwdPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return UserInfo{}, false, nil
+		return UserInfo{}, false, os.ErrNotExist
 	}
 	if err != nil {
 		return UserInfo{}, false, fmt.Errorf("read passwd: %w", err)
@@ -137,14 +147,18 @@ func (db userDB) groupID(group string) (uint32, error) {
 	return 0, fmt.Errorf("unknown group %q", group)
 }
 
-func (db userDB) lookupSupplementalGroups(username string, primaryGID uint32) []uint32 {
-	groups := []uint32{primaryGID}
-	seen := map[uint32]struct{}{primaryGID: {}}
+func (db userDB) lookupSupplementalGroups(username string, primaryGID uint32) ([]uint32, error) {
 	f, err := os.Open(db.groupPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return []uint32{primaryGID}, nil
+	}
 	if err != nil {
-		return groups
+		return nil, fmt.Errorf("read group: %w", err)
 	}
 	defer f.Close()
+
+	groups := []uint32{primaryGID}
+	seen := map[uint32]struct{}{primaryGID: {}}
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -155,22 +169,24 @@ func (db userDB) lookupSupplementalGroups(username string, primaryGID uint32) []
 		if len(fields) < 4 || fields[3] == "" {
 			continue
 		}
-		gid, err := strconv.ParseUint(fields[2], 10, 32)
-		if err != nil {
+		gid, ok := parseUint32Strict(fields[2])
+		if !ok || gid == ^uint32(0) {
 			continue
 		}
 		for _, member := range strings.Split(fields[3], ",") {
 			if strings.TrimSpace(member) == username {
-				g := uint32(gid)
-				if _, ok := seen[g]; !ok {
-					seen[g] = struct{}{}
-					groups = append(groups, g)
+				if _, ok := seen[gid]; !ok {
+					seen[gid] = struct{}{}
+					groups = append(groups, gid)
 				}
 				break
 			}
 		}
 	}
-	return groups
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read group: %w", err)
+	}
+	return groups, nil
 }
 
 func (db userDB) lookupUIDName(uid uint32) string {

@@ -6,6 +6,8 @@ package envd
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -246,6 +248,18 @@ func TestBrokerCASystemStoreRetargetedAfterInstall(t *testing.T) {
 	assertSystemCAFixture(t, target, pristine, 0o640)
 }
 
+func assertDefaultEnvs(t *testing.T, h http.Handler, want map[string]string) {
+	t.Helper()
+	resp := doReq(t, h, http.MethodGet, "/envs", testTokenA, nil, nil)
+	var got map[string]string
+	if err := json.Unmarshal(resp.Body.Bytes(), &got); resp.Code != http.StatusOK || err != nil {
+		t.Fatalf("/envs returned %d: %s (%v)", resp.Code, resp.Body.String(), err)
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("default environment = %q, want %q", got, want)
+	}
+}
+
 func TestSystemCABundleDefaultAndPreference(t *testing.T) {
 	root := t.TempDir()
 	debian := filepath.Join(root, defaultSystemCABundlePath)
@@ -259,7 +273,21 @@ func TestSystemCABundleDefaultAndPreference(t *testing.T) {
 	}
 }
 
-func TestInitProtectsBrokerCAEnvKeys(t *testing.T) {
+func untrustedBootstrapEnvs(value string) map[string]string {
+	envs := make(map[string]string)
+	for _, key := range []string{
+		"BASH_ENV", "E2B_SANDBOX", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+		"CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "PIP_CERT", "AWS_CA_BUNDLE",
+		"GIT_SSL_NO_VERIFY", "NODE_TLS_REJECT_UNAUTHORIZED", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY",
+	} {
+		envs[key] = value
+		envs[strings.ToLower(key)] = value
+		envs[key[:1]+strings.ToLower(key[1:])] = value
+	}
+	return envs
+}
+
+func TestInitProtectsBootstrapEnvKeys(t *testing.T) {
 	for _, broker := range []bool{false, true} {
 		name := "without-broker-ca"
 		if broker {
@@ -269,25 +297,26 @@ func TestInitProtectsBrokerCAEnvKeys(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
 			brokerDir := filepath.Join(root, "broker")
-			srv := NewServer(Config{IsNotFC: true, BrokerCADir: brokerDir, SystemCABundlePath: filepath.Join(root, "missing.crt")})
+			inherited := map[string]string{
+				"E2B_SANDBOX": "true", "BASH_ENV": "/image/rollout.sh", "Aws_ca_bundle": "/image/mixed.pem",
+				"NO_PROXY": "localhost", "https_proxy": "http://proxy.invalid", "PIP_CERT": "/image/pip.pem",
+				"SSL_CERT_DIR": "/image/certs", "SSL_CERT_FILE": "", "AWS_CA_BUNDLE": "/image/aws.pem",
+			}
+			srv := NewServer(Config{
+				IsNotFC: true, BrokerCADir: brokerDir, SystemCABundlePath: filepath.Join(root, "missing.crt"),
+				DefaultEnvs: inherited, DefaultUser: fmt.Sprintf("%d:%d", os.Geteuid(), os.Getegid()),
+				PasswdPath: filepath.Join(root, "passwd"), GroupPath: filepath.Join(root, "group"), CgroupRoot: root,
+			})
 			defer srv.Close()
 			h := srv.Handler()
-			untrusted := map[string]string{"E2B_SANDBOX": "untrusted", "CUSTOM_INIT_VAR": "ok"}
-			inherited := make(map[string]string)
-			for _, key := range brokerCAEnvKeys {
-				untrusted[key] = "/untrusted/ca.pem"
-				if v, ok := srv.defEnvs[key]; ok {
-					inherited[key] = v
-				}
-			}
+			untrusted := untrustedBootstrapEnvs("/untrusted/init")
+			untrusted["CUSTOM_INIT_VAR"] = "ok"
 			body := map[string]any{"accessToken": testTokenA, "envVars": untrusted}
 			if broker {
 				ca, _ := generateTestCAPEM(t, "Broker CA")
 				body["brokerCA"] = ca
-				extra := map[string]string{"E2B_SANDBOX": "untrusted extra", "CUSTOM_BROKER_VAR": "broker"}
-				for _, key := range brokerCAEnvKeys {
-					extra[key] = "/untrusted/extra.pem"
-				}
+				extra := untrustedBootstrapEnvs("/untrusted/broker")
+				extra["CUSTOM_BROKER_VAR"] = "broker"
 				body["brokerEnvVars"] = extra
 			}
 			payload, err := json.Marshal(body)
@@ -298,30 +327,36 @@ func TestInitProtectsBrokerCAEnvKeys(t *testing.T) {
 			if resp.Code != http.StatusNoContent {
 				t.Fatalf("/init returned %d: %s", resp.Code, resp.Body.String())
 			}
-			resp = doReq(t, h, http.MethodGet, "/envs", testTokenA, nil, nil)
-			var envs map[string]string
-			if err := json.Unmarshal(resp.Body.Bytes(), &envs); resp.Code != http.StatusOK || err != nil {
-				t.Fatalf("/envs returned %d: %s (%v)", resp.Code, resp.Body.String(), err)
-			}
-			if envs["E2B_SANDBOX"] != "false" || envs["CUSTOM_INIT_VAR"] != "ok" {
-				t.Fatal("/init lost the protected sandbox flag or the unrelated user default")
-			}
-			if broker && envs["CUSTOM_BROKER_VAR"] != "broker" {
-				t.Fatal("/init did not install unreserved broker environment variables")
-			}
-			for _, key := range brokerCAEnvKeys {
-				want, exists := inherited[key]
-				if broker {
-					name := "ca-bundle.pem"
-					if key == "NODE_EXTRA_CA_CERTS" {
-						name = "ca.pem"
-					}
-					want, exists = filepath.Join(brokerDir, name), true
+			base := maps.Clone(inherited)
+			base["E2B_SANDBOX"] = "false"
+			base["CUSTOM_INIT_VAR"] = "ok"
+			want := maps.Clone(base)
+			if broker {
+				for _, key := range []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "AWS_CA_BUNDLE"} {
+					want[key] = filepath.Join(brokerDir, "ca-bundle.pem")
 				}
-				if got, ok := envs[key]; ok != exists || got != want {
-					t.Fatalf("%s = %q (exists: %t), want %q (exists: %t)", key, got, ok, want, exists)
+				want["NODE_EXTRA_CA_CERTS"] = filepath.Join(brokerDir, "ca.pem")
+				want["CUSTOM_BROKER_VAR"] = "broker"
+			}
+			assertDefaultEnvs(t, h, want)
+
+			for _, tc := range []struct {
+				clear bool
+				flag  string
+			}{{false, "false"}, {true, "unset"}} {
+				body := fmt.Sprintf(`{"process":{"cmd":"/bin/sh","args":["-c","printf '%%s:%%s:%%s' \"$BASH_ENV\" \"$AWS_CA_BUNDLE\" \"${E2B_SANDBOX-unset}\""],"envs":{"BASH_ENV":"/process/rollout.sh","AWS_CA_BUNDLE":"/process/aws.pem"},"clearEnv":%t,"cwd":"/"}}`, tc.clear)
+				r := doReq(t, h, http.MethodPost, "/exec", testTokenA, strings.NewReader(body), nil)
+				var result CommandOutputResult
+				if r.Code != http.StatusOK || json.Unmarshal(r.Body.Bytes(), &result) != nil || result.ExitCode != 0 || string(result.Stdout) != "/process/rollout.sh:/process/aws.pem:"+tc.flag {
+					t.Errorf("explicit /exec envs (clearEnv=%t): %d %s", tc.clear, r.Code, r.Body)
 				}
 			}
+
+			resp = doReq(t, h, http.MethodPost, "/broker/ca", testTokenA, strings.NewReader(`{"caPem":""}`), map[string]string{"Authorization": "Basic cm9vdDo="})
+			if resp.Code != http.StatusNoContent {
+				t.Fatalf("/broker/ca removal returned %d: %s", resp.Code, resp.Body.String())
+			}
+			assertDefaultEnvs(t, h, base)
 		})
 	}
 }
