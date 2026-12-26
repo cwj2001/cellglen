@@ -178,7 +178,7 @@ func (c *stream) symlink(r request, b *message) error {
 	if err := unix.Symlinkat(r.target, fd, path.Base(p)); err != nil {
 		return err
 	}
-	c.quota.inodes++
+	c.quota.charge(0, 1)
 	e, err := c.lstat(p)
 	if err != nil {
 		return err

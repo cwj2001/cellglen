@@ -55,12 +55,13 @@ type ExportConfig struct {
 	MaxBytes     int64  `json:"maxBytes"`
 	MaxInodes    int64  `json:"maxInodes"`
 	MaxOpenFiles int    `json:"maxOpenFiles"`
+	QuotaMode    string `json:"quotaMode,omitempty"` // "local" (default) or storage-enforced "external".
 }
 
 // DefaultExportConfig makes writes an explicit choice. A programmatic
 // ExportConfig literal with ReadOnly: false requests a writable export.
 func DefaultExportConfig(name, hostPath string) ExportConfig {
-	return ExportConfig{Name: name, HostPath: hostPath, ReadOnly: true, MaxBytes: DefaultMaxBytes, MaxInodes: DefaultMaxInodes, MaxOpenFiles: DefaultMaxOpenFiles}
+	return ExportConfig{Name: name, HostPath: hostPath, ReadOnly: true, MaxBytes: DefaultMaxBytes, MaxInodes: DefaultMaxInodes, MaxOpenFiles: DefaultMaxOpenFiles, QuotaMode: "local"}
 }
 
 func (c *ExportConfig) UnmarshalJSON(data []byte) error {
@@ -79,13 +80,21 @@ func (c ExportConfig) validate() error {
 	if !firecracker.ValidSharedDirName(c.Name) || !canonical(c.HostPath) {
 		return errors.New("invalid sharedfs export name or host path")
 	}
-	if c.MaxBytes < 0 || c.MaxInodes < 0 || c.MaxInodes > maxExportInodes || c.MaxOpenFiles < 0 {
+	switch c.QuotaMode {
+	case "", "local", "external":
+	default:
+		return errors.New("invalid sharedfs quota mode")
+	}
+	if c.MaxBytes < 0 || c.MaxInodes < 0 || c.MaxInodes > maxExportInodes && c.QuotaMode != "external" || c.MaxOpenFiles < 0 {
 		return errors.New("invalid sharedfs limit")
 	}
 	return nil
 }
 
 func (c ExportConfig) withDefaults() ExportConfig {
+	if c.QuotaMode == "" {
+		c.QuotaMode = "local"
+	}
 	if c.MaxBytes == 0 {
 		c.MaxBytes = DefaultMaxBytes
 	}

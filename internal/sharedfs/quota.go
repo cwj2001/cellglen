@@ -11,6 +11,7 @@ import (
 // accounting as one transaction across every session, not network I/O.
 type QuotaTracker struct {
 	mu                  sync.Mutex
+	external            bool // Storage enforces space limits; still share namespace and handle policy.
 	bytes, inodes       int64
 	maxBytes, maxInodes int64
 	openFiles           int
@@ -19,6 +20,9 @@ type QuotaTracker struct {
 }
 
 func (q *QuotaTracker) check(bytes, inodes int64) error {
+	if q.external {
+		return nil
+	}
 	if bytes > q.maxBytes-q.bytes || inodes > q.maxInodes-q.inodes {
 		return syscall.ENOSPC
 	}
@@ -32,19 +36,20 @@ func (q *QuotaTracker) scanEntry(size int64) error {
 	if err := q.check(size, 1); err != nil {
 		return err
 	}
-	q.bytes += size
-	q.inodes++
+	q.charge(size, 1)
 	return nil
 }
 
-func (q *QuotaTracker) resize(old, next int64) {
-	q.bytes += next - old
+func (q *QuotaTracker) charge(bytes, inodes int64) {
+	if !q.external {
+		q.bytes += bytes
+		q.inodes += inodes
+	}
 }
 
 func (q *QuotaTracker) remove(ino uint64, size int64) {
 	if q.open[ino] == 0 {
-		q.bytes -= size
-		q.inodes--
+		q.charge(-size, -1)
 	}
 }
 
