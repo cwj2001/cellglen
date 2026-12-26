@@ -119,8 +119,8 @@ func TestLifetimeHTTPSExtendConnectAndReplay(t *testing.T) {
 	if err != nil || !unchanged.ExpiresAt.Equal(extended.ExpiresAt) {
 		t.Fatal("short/omitted connect changed expiry")
 	}
-	active, err := f.app.router.catalog(context.Background(), false)
-	if err != nil || len(active) != 1 {
+	active, err := f.app.router.catalogWithStatus(context.Background(), false)
+	if err != nil || len(active.Instances) != 1 {
 		t.Fatal("lifetime changes allocated or hid the running SID")
 	}
 	header = lifetimeHTTP(t, f, path, `{"timeout":1}`, nil, 204)

@@ -115,7 +115,7 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	instances, err := s.router.catalog(r.Context(), startsOnly)
+	catalog, err := s.router.catalogWithStatus(r.Context(), startsOnly)
 	if err != nil {
 		if startsOnly {
 			reject(w, http.StatusServiceUnavailable, "incomplete startup inventory")
@@ -124,6 +124,11 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if !startsOnly && len(catalog.UnreachableNodes) != 0 {
+		w.Header().Set("X-CellGlen-Partial", "true")
+		w.Header().Set("X-CellGlen-Unreachable-Nodes", strings.Join(catalog.UnreachableNodes, ","))
+	}
+	instances := catalog.Instances
 	if order == "asc" {
 		for i, j := 0, len(instances)-1; i < j; i, j = i+1, j-1 {
 			instances[i], instances[j] = instances[j], instances[i]

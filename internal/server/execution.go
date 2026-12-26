@@ -908,13 +908,18 @@ func (d *executionRouter) close() {
 	}
 }
 
-// catalog has a single overall observation deadline and fixed worker count.
+type catalogResult struct {
+	Instances        []core.Instance
+	UnreachableNodes []string
+}
+
+// catalogWithStatus has a single overall observation deadline and fixed worker count.
 // As before the authority cutover, only fully observed owners contribute to
 // this non-linearizable list. An unknown page never proves an object absent.
 // Owners whose lease has expired receive a shorter probe budget so a dead or
 // hung node still listed in controller.json cannot stall every list call for
 // the full observation timeout.
-func (d *executionRouter) catalog(ctx context.Context, startsOnly bool) ([]core.Instance, error) {
+func (d *executionRouter) catalogWithStatus(ctx context.Context, startsOnly bool) (catalogResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, observationTimeout)
 	defer cancel()
 	type catalogTarget struct {
@@ -934,6 +939,7 @@ func (d *executionRouter) catalog(ctx context.Context, startsOnly bool) ([]core.
 	sort.Slice(targets, func(i, j int) bool { return targets[i].node.config.ID < targets[j].node.config.ID })
 	jobs := make(chan catalogTarget)
 	type result struct {
+		id    string
 		items []core.Instance
 		err   error
 	}
@@ -1003,7 +1009,7 @@ func (d *executionRouter) catalog(ctx context.Context, startsOnly bool) ([]core.
 						break
 					}
 				}
-				results <- result{items, err}
+				results <- result{n.config.ID, items, err}
 			}
 		}()
 	}
@@ -1019,6 +1025,7 @@ func (d *executionRouter) catalog(ctx context.Context, startsOnly bool) ([]core.
 	}()
 	go func() { workers.Wait(); close(results) }()
 	var out []core.Instance
+	succeeded := make(map[string]bool, len(targets))
 	completed := 0
 collect:
 	for completed < len(targets) {
@@ -1029,16 +1036,17 @@ collect:
 			}
 			completed++
 			if r.err == nil {
+				succeeded[r.id] = true
 				out = append(out, r.items...)
 			} else if startsOnly {
-				return nil, r.err
+				return catalogResult{}, r.err
 			}
 		case <-ctx.Done():
 			break collect
 		}
 	}
 	if startsOnly && completed != len(targets) {
-		return nil, errors.New("incomplete startup inventory")
+		return catalogResult{}, errors.New("incomplete startup inventory")
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
@@ -1046,7 +1054,17 @@ collect:
 		}
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
-	return out, nil
+	res := catalogResult{Instances: out}
+	// A deadline can stop dispatch before some targets even reach a worker.
+	// Only fully collected owners count as reachable, including empty ones.
+	for _, target := range targets {
+		id := target.node.config.ID
+		if !succeeded[id] && identifier.MatchString(id) {
+			res.UnreachableNodes = append(res.UnreachableNodes, id)
+		}
+	}
+	res.UnreachableNodes = slices.Compact(res.UnreachableNodes) // targets are sorted by ID
+	return res, nil
 }
 
 // nodeCatalog fetches the bounded instance list from a single configured node.
