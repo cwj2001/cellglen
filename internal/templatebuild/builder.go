@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/oci"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -27,6 +29,7 @@ type Builder interface {
 // Firecracker slot per build. Configure it through NewManager.
 type FirecrackerBuilder struct {
 	config    FirecrackerBuildConfig
+	ociClient *oci.Client
 	slots     chan int
 	baseStore *BaseStore
 	driver    buildVMDriver
@@ -37,6 +40,18 @@ type FirecrackerBuilder struct {
 }
 
 var errBuilderSlotCleanup = errors.New("Firecracker builder unavailable after slot cleanup failure")
+
+// OCINative reports whether the configured builder uses OCI for pure image specs.
+func (fc FirecrackerBuildConfig) OCINative() bool {
+	return fc.BaseRootfsDir == "" && (fc.ContainerRuntime == "" || fc.ContainerRuntime == "oci")
+}
+
+func (fc FirecrackerBuildConfig) builderProfile() BuilderProfile {
+	return BuilderProfile{
+		Arch: runtime.GOARCH, OCINative: fc.OCINative(),
+		VolumeSlots: fc.VolumeSlots, Balloon: fc.Balloon != nil, Vsock: fc.Vsock,
+	}
+}
 
 func builderSlots(cfg FirecrackerBuildConfig, slots int) (FirecrackerBuildConfig, error) {
 	if cfg.autoSlots {
@@ -100,10 +115,28 @@ func newFirecrackerBuilderInJail(cfg FirecrackerBuildConfig, jail firecracker.Ja
 			return nil, fmt.Errorf("open Firecracker base store: %w", err)
 		}
 	}
+	if cfg.OCINative() {
+		options, err := cfg.OCI.ToOCIOptions()
+		if err != nil {
+			return nil, err
+		}
+		b.ociClient, err = oci.NewClient(options)
+		if err != nil {
+			return nil, fmt.Errorf("configure Firecracker builder OCI registry: %w", err)
+		}
+	}
 	for slot := cfg.SlotMin; slot <= cfg.SlotMax; slot++ {
 		b.slots <- slot
 	}
 	return b, nil
+}
+
+// Close releases idle registry connections after the owner has joined its builds.
+func (b *FirecrackerBuilder) Close() error {
+	if b.ociClient != nil {
+		return b.ociClient.Close()
+	}
+	return nil
 }
 
 func reapBuildVM(ctx context.Context, driver buildVMDriver, home, helper string, entry firecracker.ListEntry) error {
@@ -153,7 +186,8 @@ func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf f
 }
 
 func (b *FirecrackerBuilder) build(ctx context.Context, req BuildRequest, holder string, logf func(string)) (BuildArtifact, error) {
-	o, err := buildOptions(req)
+	cfg := b.config
+	o, err := buildOptions(req, cfg, b.ociClient)
 	if err != nil {
 		return BuildArtifact{}, err
 	}
@@ -174,12 +208,11 @@ func (b *FirecrackerBuilder) build(ctx context.Context, req BuildRequest, holder
 	if err := ctx.Err(); err != nil {
 		return BuildArtifact{}, err
 	}
-	cfg := b.config
 	stdout, stderr := lineWriter{logf: logf}, lineWriter{logf: logf}
 	defer stdout.flush()
 	defer stderr.flush()
 	o.Helper, o.Envd, o.Source = cfg.Helper, cfg.Envd, cfg.Source
-	o.ContainerRuntime, o.Slot, o.Group = cfg.ContainerRuntime, slot, cfg.Group
+	o.Slot, o.Group = slot, cfg.Group
 	o.VolumeSlots, o.Balloon, o.Vsock = cfg.VolumeSlots, cfg.Balloon, cfg.Vsock
 	o.BaseRootfsDir = cfg.BaseRootfsDir
 	o.Stdout, o.Stderr = &stdout, &stderr
@@ -289,18 +322,26 @@ func (b *FirecrackerBuilder) withBaseImage(ctx context.Context, holder string, b
 	return artifact, nil
 }
 
-func buildOptions(req BuildRequest) (fctemplate.BuildOptions, error) {
+func buildOptions(req BuildRequest, cfg FirecrackerBuildConfig, client *oci.Client) (fctemplate.BuildOptions, error) {
 	spec := req.Spec
 	o := fctemplate.BuildOptions{
 		Out: req.OutDir, BaseImage: spec.BaseImage, DockerfileContent: spec.Dockerfile,
 		BuildArgs: spec.BuildArgs, StartCmd: spec.StartCmd, ReadyCmd: spec.ReadyCmd,
 		WithS3FS: spec.WithS3FS, VCPUs: spec.CPUCount, Memory: spec.MemoryMB, DiskMiB: spec.DiskSizeMB,
+		ContainerRuntime: cfg.ContainerRuntime,
 	}
 	if spec.Preset != fctemplate.BrowserPresetName && (spec.ShmMiB != 0 || len(spec.ChromiumFlags) != 0) {
 		return o, errors.New("shmMiB and chromiumFlags require the browser preset")
 	}
 	if spec.Preset == "" {
+		if client != nil && cfg.OCINative() && spec.BaseImage != "" && spec.Dockerfile == "" &&
+			len(spec.BuildArgs) == 0 && !spec.WithS3FS && spec.StartCmd == "" && spec.ReadyCmd == "" {
+			o.UseOCI, o.OCIClient = true, client
+		}
 		return o, nil
+	}
+	if cfg.ContainerRuntime == "oci" {
+		return o, errors.New("container runtime oci requires a plain base image and does not support presets")
 	}
 	if o.BaseImage != "" || o.DockerfileContent != "" {
 		return o, errors.New("preset conflicts with baseImage or Dockerfile")
@@ -386,7 +427,7 @@ func (b FakeBuilder) Build(ctx context.Context, req BuildRequest, logf func(stri
 	if err := ctx.Err(); err != nil {
 		return BuildArtifact{}, err
 	}
-	o, err := buildOptions(req)
+	o, err := buildOptions(req, FirecrackerBuildConfig{}, nil)
 	if err != nil {
 		return BuildArtifact{}, err
 	}

@@ -3,15 +3,21 @@ package templatebuild
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/oci"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -238,7 +244,7 @@ func TestBrowserBuildRecipeFromOnlineSpec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o, err := buildOptions(BuildRequest{Spec: spec})
+	o, err := buildOptions(BuildRequest{Spec: spec}, FirecrackerBuildConfig{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,13 +274,151 @@ func TestOnlineStockPresetBuildOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o, err := buildOptions(BuildRequest{Spec: spec})
+	o, err := buildOptions(BuildRequest{Spec: spec}, FirecrackerBuildConfig{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if o.Browser != nil || o.DockerfileContent != "" || o.BaseImage != "python:3.12-slim" ||
 		!o.WithCodeInterpreter || !o.WithS3FS || o.VCPUs != 1 || o.Memory != 1024 || o.DiskMiB != 2048 {
 		t.Fatalf("stock recipe options = %+v", o)
+	}
+}
+
+func TestFirecrackerOCIRecipeSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cfg    FirecrackerBuildConfig
+		change func(*BuildSpec)
+		native bool
+		useOCI bool
+	}{
+		{name: "automatic pure image", native: true, useOCI: true},
+		{name: "explicit pure image", cfg: FirecrackerBuildConfig{ContainerRuntime: "oci"}, native: true, useOCI: true},
+		{name: "shared read-only image drive", cfg: FirecrackerBuildConfig{BaseImageDiskPath: "/base.ext4"}, native: true, useOCI: true},
+		{name: "layered base rootfs", cfg: FirecrackerBuildConfig{BaseRootfsDir: "/rootfs"}},
+		{name: "explicit docker", cfg: FirecrackerBuildConfig{ContainerRuntime: "docker"}},
+		{name: "explicit podman", cfg: FirecrackerBuildConfig{ContainerRuntime: "podman"}},
+		{name: "explicit buildah", cfg: FirecrackerBuildConfig{ContainerRuntime: "buildah"}},
+		{name: "Dockerfile", native: true, change: func(s *BuildSpec) { s.Dockerfile = "FROM alpine\n" }},
+		{name: "Dockerfile only", native: true, change: func(s *BuildSpec) { s.BaseImage, s.Dockerfile = "", "FROM alpine\n" }},
+		{name: "build args", native: true, change: func(s *BuildSpec) { s.BuildArgs = map[string]string{"LANG": "C"} }},
+		{name: "s3fs", native: true, change: func(s *BuildSpec) { s.WithS3FS = true }},
+		{name: "start command", native: true, change: func(s *BuildSpec) { s.StartCmd = "/app" }},
+		{name: "ready command", native: true, change: func(s *BuildSpec) { s.ReadyCmd = "/ready" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			cfg.SlotMin, cfg.SlotMax = 1, 1
+			if cfg.OCINative() != tc.native {
+				t.Fatalf("configured OCI capability = %t, want %t", cfg.OCINative(), tc.native)
+			}
+			if !tc.native {
+				// Unused registry settings must not read any registry files.
+				cfg.OCI = &OCIRegistryConfig{CredentialsFile: filepath.Join(t.TempDir(), "missing")}
+			}
+			builder, err := newFirecrackerBuilderInJail(cfg, firecracker.JailConfig{Slots: 1}, buildVMInventory{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer builder.Close()
+			spec := BuildSpec{BaseImage: "alpine:3.23"}
+			if tc.change != nil {
+				tc.change(&spec)
+			}
+			o, err := buildOptions(BuildRequest{Spec: spec}, builder.config, builder.ociClient)
+			if err != nil || o.UseOCI != tc.useOCI || (o.OCIClient != nil) != tc.useOCI {
+				t.Fatalf("native recipe and client = (%t, %t), err = %v; want %t", o.UseOCI, o.OCIClient != nil, err, tc.useOCI)
+			}
+		})
+	}
+}
+
+func TestFirecrackerOCIDoesNotInheritPresetImages(t *testing.T) {
+	cfg := FirecrackerBuildConfig{SlotMin: 1, SlotMax: 1}
+	builder, err := newFirecrackerBuilderInJail(cfg, firecracker.JailConfig{Slots: 1}, buildVMInventory{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer builder.Close()
+	for preset, image := range map[string]string{"base": "alpine:3.23", "python": "python:3.12-alpine", "node": "node:22-alpine"} {
+		t.Run(preset, func(t *testing.T) {
+			req := BuildRequest{Spec: BuildSpec{TemplateID: preset, Preset: preset}}
+			o, err := buildOptions(req, cfg, builder.ociClient)
+			if err != nil || o.UseOCI || o.OCIClient != nil || o.BaseImage != image {
+				t.Fatalf("preset %q no longer uses the legacy %q recipe: %+v, %v", preset, image, o, err)
+			}
+			explicit := cfg
+			explicit.ContainerRuntime = "oci"
+			_, err = ValidateSpec(req.Spec, Config{Firecracker: &explicit})
+			if !errors.Is(err, ErrInvalidSpec) {
+				t.Fatalf("explicit OCI accepted preset %q: %v", preset, err)
+			}
+		})
+	}
+}
+
+func TestFirecrackerBuilderCloseClosesIdleRegistryConnection(t *testing.T) {
+	cfg, image, idle, closed := builderOCIRegistry(t)
+	builder, err := newFirecrackerBuilderInJail(FirecrackerBuildConfig{SlotMin: 1, SlotMax: 1, OCI: cfg}, firecracker.JailConfig{Slots: 1}, buildVMInventory{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer builder.Close()
+	makeBuilderRegistryConnectionIdle(t, builder, image, idle)
+	if err := builder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	awaitBuilderSignal(t, closed, "registry connection close")
+}
+
+func builderOCIRegistry(t *testing.T) (cfg *OCIRegistryConfig, image string, idle, closed <-chan struct{}) {
+	t.Helper()
+	idleSignal, closedSignal := make(chan struct{}, 1), make(chan struct{}, 1)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		var signal chan struct{}
+		switch state {
+		case http.StateIdle:
+			signal = idleSignal
+		case http.StateClosed:
+			signal = closedSignal
+		}
+		select {
+		case signal <- struct{}{}:
+		default:
+		}
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	caFile := filepath.Join(t.TempDir(), "registry.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return &OCIRegistryConfig{CAFile: caFile, AllowPrivateNetworks: true}, strings.TrimPrefix(srv.URL, "https://") + "/alpine:latest", idleSignal, closedSignal
+}
+
+func makeBuilderRegistryConnectionIdle(t *testing.T, b *FirecrackerBuilder, image string, idle <-chan struct{}) {
+	t.Helper()
+	o, err := buildOptions(BuildRequest{Spec: BuildSpec{BaseImage: image}}, b.config, b.ociClient)
+	if err != nil || !o.UseOCI || o.OCIClient == nil {
+		t.Fatalf("test image cannot use native builder OCI: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if _, err := o.OCIClient.Resolve(ctx, image); !errors.Is(err, oci.ErrNotFound) {
+		t.Fatalf("builder registry response = %v, want not found", err)
+	}
+	awaitBuilderSignal(t, idle, "registry connection idle")
+}
+
+func awaitBuilderSignal(t *testing.T, signal <-chan struct{}, name string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", name)
 	}
 }
 

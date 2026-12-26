@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -36,6 +37,22 @@ type remoteFixtureBuilder func(context.Context, templatebuild.BuildRequest, func
 
 func (f remoteFixtureBuilder) Build(ctx context.Context, req templatebuild.BuildRequest, logf func(string)) (templatebuild.BuildArtifact, error) {
 	return f(ctx, req, logf)
+}
+
+func TestRemoteManagerNegotiatesBuilderProfile(t *testing.T) {
+	serverTLS, clientTLS := remoteTLSFixture(t)
+	artifacts := templatebuild.StoreConfig{LocalDir: t.TempDir()}
+	daemon := remoteDaemon(t, "producer", 1, serverTLS, artifacts, templatebuild.FakeBuilder{})
+	endpoint := remoteWrappedDaemon(t, daemon, daemon)
+	m, err := templatebuild.NewManager(remoteManagerConfig(artifacts, clientTLS, endpoint.URL), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	p, err := m.BuilderProfile(t.Context())
+	if err != nil || p.Arch != runtime.GOARCH || !p.OCINative {
+		t.Fatalf("remote image profile: %+v, %v", p, err)
+	}
 }
 
 func TestRemoteBuilderPoolFailoverAndLeaseCancellation(t *testing.T) {

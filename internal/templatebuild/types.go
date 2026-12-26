@@ -77,6 +77,7 @@ type FirecrackerBuildConfig struct {
 	BaseRootfsDir     string                     `json:"baseRootfsDir,omitempty"`
 	BaseStoreDir      string                     `json:"baseStoreDir,omitempty"`
 	ContainerRuntime  string                     `json:"containerRuntime,omitempty"`
+	OCI               *OCIRegistryConfig         `json:"oci,omitempty"`
 	SlotMin           int                        `json:"slotMin,omitempty"`
 	SlotMax           int                        `json:"slotMax,omitempty"`
 	Group             string                     `json:"group,omitempty"`
@@ -91,6 +92,7 @@ type Config struct {
 	Backend             string                   `json:"backend"`           // firecracker, remote or fake
 	WorkDir             string                   `json:"workDir,omitempty"` // optional for remote
 	Store               StoreConfig              `json:"store"`
+	OCI                 *OCIRegistryConfig       `json:"oci,omitempty"`
 	Firecracker         *FirecrackerBuildConfig  `json:"firecracker,omitempty"`
 	Remote              *RemoteBuilderPoolConfig `json:"remote,omitempty"`
 	MaxConcurrentBuilds int                      `json:"maxConcurrentBuilds,omitempty"`

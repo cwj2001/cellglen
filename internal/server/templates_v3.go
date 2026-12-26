@@ -224,6 +224,8 @@ func templateBuildError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, templatebuild.ErrInvalidSpec):
 		reject(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, templatebuild.ErrImageNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error_code": "image_not_found", "message": templatebuild.ErrImageNotFound.Error()})
 	case errors.Is(err, templatebuild.ErrNotFound):
 		reject(w, http.StatusNotFound, templatebuild.ErrNotFound.Error())
 	case errors.Is(err, templatebuild.ErrConflict), errors.Is(err, templatebuild.ErrBuildInProgress), errors.Is(err, templatebuild.ErrTemplateInUse),

@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 type lifecycleBuilderFunc func(context.Context, BuildRequest, func(string)) (BuildArtifact, error)
@@ -63,6 +66,52 @@ func requireEmptyBuildWorkspace(t *testing.T, cfg Config) {
 	entries, err := os.ReadDir(cfg.WorkDir)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("build workspace contains %v, %v", entries, err)
+	}
+}
+
+func TestManagerLocalBuilderProfileAndRegistryClose(t *testing.T) {
+	home := t.TempDir()
+	original := LoadBuilderJailConfig
+	t.Cleanup(func() { LoadBuilderJailConfig = original })
+	LoadBuilderJailConfig = func(string) (firecracker.JailConfig, error) {
+		return firecracker.JailConfig{Home: home, Slots: 8, NodeUID: os.Getuid()}, nil
+	}
+	t.Setenv(firecracker.HelperDaemonSocketEnv, "off")
+	t.Setenv("PATH", home)
+	if err := os.WriteFile(filepath.Join(home, "sudo"), []byte("#!/bin/sh\n[ \"$*\" = '-n /builder-helper list' ] || exit 1\nprintf '[]\\n'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	registry, image, idle, closed := builderOCIRegistry(t)
+	cfg := lifecycleConfig(t, nil)
+	cfg.Backend, cfg.OCI = "firecracker", registry
+	cfg.Firecracker = &FirecrackerBuildConfig{
+		Helper: "/builder-helper", Envd: "/envd", Source: "/recipe",
+		VolumeSlots: 2, Balloon: &firecracker.BalloonConfig{}, Vsock: true,
+	}
+	m := newLifecycleManager(t, cfg, nil)
+	profile, err := m.BuilderProfile(t.Context())
+	want := BuilderProfile{Arch: runtime.GOARCH, OCINative: true, VolumeSlots: 2, Balloon: true, Vsock: true}
+	if err != nil || profile != want {
+		t.Fatalf("local Firecracker profile = %+v, %v; want %+v", profile, err, want)
+	}
+	makeBuilderRegistryConnectionIdle(t, m.builder.(*FirecrackerBuilder), image, idle)
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	awaitBuilderSignal(t, closed, "manager registry connection close")
+}
+
+func TestManagerFakeBuilderDoesNotAdvertiseFirecrackerProfile(t *testing.T) {
+	cfg := lifecycleConfig(t, nil)
+	cfg.Backend = "fake"
+	cfg.Firecracker = &FirecrackerBuildConfig{
+		Helper: "/builder-helper", Envd: "/envd", Source: "/recipe",
+		VolumeSlots: 2, Balloon: &firecracker.BalloonConfig{}, Vsock: true,
+	}
+	m := newLifecycleManager(t, cfg, nil)
+	got, err := m.BuilderProfile(t.Context())
+	if want := (BuilderProfile{Arch: runtime.GOARCH}); err != nil || got != want {
+		t.Fatalf("fake builder profile = %+v, %v; want %+v", got, err, want)
 	}
 }
 

@@ -177,7 +177,7 @@ func TestOCITagResolutionDeadline(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 		start := time.Now()
-		_, err := s.pullImage(ctx, nil, ociLookup{image: "python:stable"})
+		_, err := s.pullImage(ctx, nil, ociLookup{image: "python:stable", key: templatebuild.OCITemplateKey{Arch: "amd64"}})
 		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || time.Since(start) > 5*time.Second {
 			t.Fatalf("tag resolution occupied the whole import budget: %v, %s", err, time.Since(start))
 		}

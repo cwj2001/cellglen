@@ -53,7 +53,7 @@ func serveBuilder(ctx context.Context, path string) error {
 	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", config.Listen)
 	if err != nil {
-		return err
+		return errors.Join(err, builder.Close())
 	}
 	return builder.Serve(ctx, listener)
 }

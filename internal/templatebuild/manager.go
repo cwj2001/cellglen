@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -29,18 +30,19 @@ type OnReadyFunc func(context.Context, BuildRecord) (syncedNodes []string, syncE
 // Manager owns running jobs and their bounded logs. Only MetadataStore can
 // authorize a build, resolve a template or grant deletion authority.
 type Manager struct {
-	cfg       Config
-	builder   Builder
-	remote    *RemotePoolBuilder
-	baseStore *BaseStore
-	store     ArtifactStore
-	metadata  MetadataStore
-	onReady   OnReadyFunc
-	onDelete  func(context.Context, BuildRecord) error
-	slots     chan struct{}
-	ctx       context.Context
-	cancel    context.CancelFunc
-	jobs      sync.WaitGroup
+	cfg          Config
+	builder      Builder
+	ownedBuilder *FirecrackerBuilder
+	remote       *RemotePoolBuilder
+	baseStore    *BaseStore
+	store        ArtifactStore
+	metadata     MetadataStore
+	onReady      OnReadyFunc
+	onDelete     func(context.Context, BuildRecord) error
+	slots        chan struct{}
+	ctx          context.Context
+	cancel       context.CancelFunc
+	jobs         sync.WaitGroup
 
 	mu      sync.Mutex
 	logs    map[string]*buildLogs // local diagnostics only; fenced by build ID
@@ -58,11 +60,11 @@ type buildLog struct {
 	at   time.Time
 }
 
-func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelete func(context.Context, BuildRecord) error) (*Manager, error) {
+func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelete func(context.Context, BuildRecord) error) (_ *Manager, err error) {
 	if !cfg.Enabled {
 		return nil, ErrDisabled
 	}
-	cfg, err := NormalizeConfigFields(cfg)
+	cfg, err = NormalizeConfigFields(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -76,14 +78,21 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 		cfg.Clock = time.Now
 	}
 	builder := cfg.Builder
+	var ownedBuilder *FirecrackerBuilder
 	var remote *RemotePoolBuilder
 	if builder == nil {
 		switch cfg.Backend {
 		case "firecracker":
-			builder, err = newFirecrackerBuilder(*cfg.Firecracker)
+			ownedBuilder, err = newFirecrackerBuilder(*cfg.Firecracker)
 			if err != nil {
 				return nil, err
 			}
+			defer func() {
+				if err != nil {
+					err = errors.Join(err, ownedBuilder.Close())
+				}
+			}()
+			builder = ownedBuilder
 		case "fake":
 			builder = FakeBuilder{}
 		case "remote":
@@ -116,7 +125,8 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 		metadata = &memoryMetadata{names: make(map[string]*BuildRecord), deletingActive: make(map[string]bool)}
 	}
 	m := &Manager{
-		cfg: cfg, builder: builder, remote: remote, baseStore: baseStore, store: store, metadata: metadata, onReady: onReady, onDelete: onDelete,
+		cfg: cfg, builder: builder, ownedBuilder: ownedBuilder, remote: remote, baseStore: baseStore, store: store,
+		metadata: metadata, onReady: onReady, onDelete: onDelete,
 		slots: make(chan struct{}, cfg.MaxConcurrentBuilds), logs: make(map[string]*buildLogs), deletes: make(map[string]struct{}),
 	}
 	if cfg.WorkDir != "" {
@@ -128,6 +138,19 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 	}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	return m, nil
+}
+
+// BuilderProfile reports the builder capabilities relevant to pure image builds.
+func (m *Manager) BuilderProfile(ctx context.Context) (BuilderProfile, error) {
+	if m.remote != nil {
+		return m.remote.BuilderProfile(ctx)
+	}
+	if fc, ok := m.builder.(*FirecrackerBuilder); ok {
+		p := fc.config.builderProfile()
+		p.OCINative = p.OCINative && fc.ociClient != nil
+		return p, nil
+	}
+	return BuilderProfile{Arch: runtime.GOARCH}, nil
 }
 
 // The holder includes the build ID so recovery cannot clear a replacement
@@ -622,6 +645,9 @@ func (m *Manager) Close() error {
 	m.jobs.Wait()
 	if m.remote != nil {
 		m.remote.client.CloseIdleConnections()
+	}
+	if m.ownedBuilder != nil {
+		return m.ownedBuilder.Close()
 	}
 	return nil
 }

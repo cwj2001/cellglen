@@ -19,8 +19,7 @@ type OCIImageResolver interface {
 	ResolveManifestDigest(ctx context.Context, image, arch string) (resolvedImage, manifestDigest string, err error)
 }
 
-// DigestImageResolver is the registry-free default. A controller with a
-// registry client can supply its resolver for mutable tags instead.
+// DigestImageResolver explicitly selects registry-free digest passthrough.
 type DigestImageResolver struct{}
 
 func (DigestImageResolver) ResolveManifestDigest(ctx context.Context, image, arch string) (string, string, error) {
@@ -93,6 +92,21 @@ func NormalizeOCIImage(image string) (string, error) {
 	return ref, nil
 }
 
+const ociRecipeV1 = "oci-v1"
+
+// ImageKey uses the producer's platform and devices, not the controller's.
+func (p BuilderProfile) ImageKey(spec BuildSpec, digest string) OCITemplateKey {
+	k := OCITemplateKey{
+		Version: 1, Arch: p.Arch, ManifestDigest: digest,
+		CPUCount: spec.CPUCount, MemoryMB: spec.MemoryMB, DiskSizeMB: spec.DiskSizeMB,
+		VolumeSlots: p.VolumeSlots, Balloon: p.Balloon, Vsock: p.Vsock,
+	}
+	if p.OCINative {
+		k.Recipe = ociRecipeV1
+	}
+	return k
+}
+
 type OCITemplateKey struct {
 	Version        int    `json:"v"`
 	ManifestDigest string `json:"manifestDigest"`
@@ -103,19 +117,25 @@ type OCITemplateKey struct {
 	VolumeSlots    int    `json:"volumeSlots,omitempty"`
 	Balloon        bool   `json:"balloon,omitempty"`
 	Vsock          bool   `json:"vsock,omitempty"`
+	Recipe         string `json:"recipe,omitempty"`
 }
 
 func (k OCITemplateKey) GeometryKey() string {
-	return fmt.Sprintf("%d:%d:%d:%d:%t:%t", k.CPUCount, k.MemoryMB, k.DiskSizeMB, k.VolumeSlots, k.Balloon, k.Vsock)
+	geometry := fmt.Sprintf("%d:%d:%d:%d:%t:%t", k.CPUCount, k.MemoryMB, k.DiskSizeMB, k.VolumeSlots, k.Balloon, k.Vsock)
+	if k.Recipe != "" {
+		geometry += ":" + k.Recipe
+	}
+	return geometry
 }
 
 func ComputeOCITemplateID(key OCITemplateKey) (string, error) {
-	if key.Version != 1 || !ociDigest.MatchString(key.ManifestDigest) || key.Arch != "amd64" && key.Arch != "arm64" ||
+	if key.Version != 1 || key.Recipe != "" && key.Recipe != ociRecipeV1 ||
+		!ociDigest.MatchString(key.ManifestDigest) || key.Arch != "amd64" && key.Arch != "arm64" ||
 		key.CPUCount < 1 || key.CPUCount > 32 || key.MemoryMB < 128 || key.MemoryMB > 1<<20 ||
 		key.DiskSizeMB < 1 || key.DiskSizeMB > 1<<20 || key.VolumeSlots < 0 || key.VolumeSlots > 8 {
 		return "", fmt.Errorf("%w: invalid OCI template key", ErrInvalidSpec)
 	}
-	// This versioned struct fixes field order and omits only zero device options.
+	// Preserve the exact v1 encoding when no native recipe is selected.
 	canonical, err := json.Marshal(key)
 	if err != nil {
 		return "", err

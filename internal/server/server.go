@@ -32,6 +32,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
+	"github.com/cwj2001/cellglen/internal/oci"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
@@ -88,6 +89,7 @@ type Server struct {
 	*sandboxGateway
 	policy            *clusterPolicy
 	localResources    io.Closer
+	ownedOCIClient    *oci.Client
 	cancel            context.CancelFunc
 	observeDone       chan struct{}
 	background        sync.WaitGroup
@@ -215,7 +217,12 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		}
 	}
 	if err == nil && cfg.TemplateBuild != nil && cfg.TemplateBuild.Enabled {
-		s.templateBuilds, err = templatebuild.NewManager(*cfg.TemplateBuild, s.policy.db, s.syncTemplateToCluster, s.removeTemplateFromCluster)
+		if cfg.OCIImageResolver == nil {
+			err = s.initOCIResolver(*cfg.TemplateBuild)
+		}
+		if err == nil {
+			s.templateBuilds, err = templatebuild.NewManager(*cfg.TemplateBuild, s.policy.db, s.syncTemplateToCluster, s.removeTemplateFromCluster)
+		}
 	}
 	if err == nil {
 		s.routeHandler = s.routes()
@@ -239,6 +246,9 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		}
 		if s.templateBuilds != nil {
 			_ = s.templateBuilds.Close()
+		}
+		if s.ownedOCIClient != nil {
+			_ = s.ownedOCIClient.Close()
 		}
 		s.closeExecution()
 		if s.volumes != nil {
@@ -391,6 +401,9 @@ func (s *Server) Close() error {
 		s.prewarms.close()
 		if s.templateBuilds != nil {
 			err = errors.Join(err, s.templateBuilds.Close())
+		}
+		if s.ownedOCIClient != nil {
+			err = errors.Join(err, s.ownedOCIClient.Close())
 		}
 		<-s.observeDone
 		s.background.Wait()
