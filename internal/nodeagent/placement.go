@@ -19,10 +19,11 @@ import (
 
 const (
 	PlacementVersion            = 1
-	PlacementMaxCatalogEntries  = 32
+	PlacementMaxCatalogEntries  = worker.MaxTemplates
 	PlacementMaxStorageBindings = 64
 	PlacementMaxHTTPPorts       = 16
-	PlacementMaxInfoBytes       = 64 << 10
+	PlacementMaxInfoBytes       = 4 << 20
+	MaxHeartbeatBytes           = 512 << 10
 )
 
 type PlacementInfo struct {
@@ -250,18 +251,19 @@ func ValidateTemplateCatalog(info NodeInfo) error {
 	if info.Heartbeat.TemplateID != "" && len(info.TemplateCatalog) > 0 && !defaultFound {
 		return invalid
 	}
+	// Both lists are strictly ordered. A heartbeat may advertise a subset.
+	catalog := info.TemplateCatalog
 	for n, id := range info.Heartbeat.ReadyTemplates {
 		if !identifier.MatchString(id) || n > 0 && info.Heartbeat.ReadyTemplates[n-1] >= id {
 			return invalid
 		}
-		found := info.TemplateCatalog == nil && id == info.Heartbeat.TemplateID
-		for _, t := range info.TemplateCatalog {
-			if t.TemplateID == id && t.Ready {
-				found = true
-				break
-			}
+		if info.TemplateCatalog == nil && id == info.Heartbeat.TemplateID {
+			continue
 		}
-		if !found {
+		for len(catalog) > 0 && catalog[0].TemplateID < id {
+			catalog = catalog[1:]
+		}
+		if len(catalog) == 0 || catalog[0].TemplateID != id || !catalog[0].Ready {
 			return invalid
 		}
 	}
@@ -646,11 +648,8 @@ func (a *Agent) routineInfo(ctx context.Context) response {
 }
 
 func validateInfoResponse(r response, size int) error {
-	if size > 2<<20 || r.Info == nil {
+	if r.Info == nil || size > PlacementMaxInfoBytes || r.Info.Placement == nil && size > 2<<20 {
 		return errors.New("invalid Info response envelope")
-	}
-	if r.Info.Placement != nil && size > PlacementMaxInfoBytes {
-		return errors.New("capacity placement response too large")
 	}
 	return ValidatePlacementInfo(*r.Info)
 }

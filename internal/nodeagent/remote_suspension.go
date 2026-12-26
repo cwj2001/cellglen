@@ -566,6 +566,19 @@ func (a *Agent) advanceRemoteResume(ctx context.Context, q command, i core.Insta
 		if a.checkEgressRestore(ctx, i.ID, i.Egress, i.StorageMode, storage) != nil {
 			return unknown()
 		}
+		// An explicit wake can re-pull the retained generation before any
+		// local reservation or restore effect. Keep it pinned until native
+		// restore owns an origin, or a failure retains remote custody.
+		if mutate {
+			_, release, err := a.ensureTemplateResidentAndPin(ctx, i.TemplateID, nil)
+			if err != nil {
+				if r.Stage == "accepted" {
+					return a.finishSuspension(ctx, q, i, r, "remote-hibernated", true)
+				}
+				return unknown()
+			}
+			defer release()
+		}
 		if r.Stage == "accepted" {
 			if !mutate || a.suspensionStage(ctx, q, i, &r, "remote-materialize-intent") != nil {
 				return unknown()

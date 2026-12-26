@@ -12,6 +12,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/store"
@@ -408,7 +409,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		Conditions   []NodeCondition           `json:"conditions,omitempty"`
 		StreamPolicy *controlstreams.PolicyACK `json:"streamPolicy,omitempty"`
 	}
-	if decode(w, r, &h) != nil || len(h.Conditions) > 0 && ValidateNodeConditions(h.Conditions) != nil {
+	if managementjson.Decode(w, r, &h, nodeagent.MaxHeartbeatBytes) != nil || len(h.Conditions) > 0 && ValidateNodeConditions(h.Conditions) != nil {
 		reject(w, 400, "invalid node heartbeat")
 		return
 	}
@@ -433,7 +434,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	needsCapability := node != nil && h.Incarnation == node.info.Owner.Incarnation &&
-		(!node.capabilityObserved || node.unknownReadyTemplate(h.ReadyTemplates))
+		(!node.capabilityObserved || node.readyTemplatesChanged(h.ReadyTemplates))
 	s.router.mu.RUnlock()
 	if needsCapability {
 		if err := s.refreshNodeCatalog(r.Context(), node, nil); err != nil {

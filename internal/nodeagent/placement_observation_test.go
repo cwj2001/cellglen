@@ -647,7 +647,7 @@ func TestPlacementAnswerRejectsOversizedInfoBeforePublishingSuccess(t *testing.T
 		info     NodeInfo
 		overflow int
 	}{
-		{"placement", placement, 64 << 10},
+		{"placement", placement, PlacementMaxInfoBytes},
 		{"legacy-proof", proof, 2 << 20},
 	} {
 		t.Run(test.name, func(t *testing.T) {

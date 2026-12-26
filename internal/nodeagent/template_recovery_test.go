@@ -52,6 +52,11 @@ func TestTemplateCacheConfigIsolation(t *testing.T) {
 	c.Worker.TemplateDir = filepath.Join(base, "static", "base")
 	c.TemplateStore = &templatebuild.StoreConfig{LocalDir: filepath.Join(base, "storage", "bundles")}
 	c.NodeResources.StateDir = filepath.Join(base, "quota", "pool")
+	invalid := c
+	invalid.TemplateCacheMaxBytes = -1
+	if _, err := NormalizeConfigFields(invalid, true); err == nil {
+		t.Fatal("accepted a negative template cache budget")
+	}
 	normalized, err := NormalizeConfigFields(c, true)
 	mustOK(t, err)
 	if normalized.TemplateCacheDir != filepath.Join(c.StateDir, "template-cache") {

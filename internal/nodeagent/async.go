@@ -79,7 +79,9 @@ type asyncCreate struct {
 	imported        *checkpointImport
 	storage         core.Storage
 	credentials     []egressbroker.DynamicRoute
+	build           *templateBuildWait
 	releaseSlot     func()
+	releaseTemplate func()
 	element         *list.Element
 }
 
@@ -251,7 +253,6 @@ func (a *Agent) asyncCapacityLocked(ctx context.Context, t TemplateInfo) (startu
 }
 
 func (a *Agent) enqueueLocked(start *sandboxStartup, job *asyncCreate) {
-	s := &a.starts
 	start.job = job
 	if a.closed {
 		// Close raced the admission COMMIT. No execution is authorized;
@@ -260,6 +261,22 @@ func (a *Agent) enqueueLocked(start *sandboxStartup, job *asyncCreate) {
 		return
 	}
 	a.scheduleExpiry(job.id, start.expiresAt)
+	if job.build != nil {
+		// At most MaxAsyncQueued node-owned waits; they count toward all
+		// queue budgets without blocking unrelated native startup workers.
+		ctx, cancel := context.WithCancel(a.lifeCtx)
+		start.cancel = cancel
+		a.wg.Go(func() {
+			defer cancel()
+			a.waitQueuedTemplate(ctx, job, start)
+		})
+		return
+	}
+	a.enqueueBootLocked(job)
+}
+
+func (a *Agent) enqueueBootLocked(job *asyncCreate) {
+	s := &a.starts
 	job.element = s.fifo.PushBack(job)
 	if s.limit == 0 {
 		s.limit = a.startupWorkerLimitLocked()
@@ -298,15 +315,15 @@ func (a *Agent) drainAsync() {
 		ctx, cancel := context.WithCancel(a.lifeCtx)
 		start := a.starts.byID[job.id]
 		start.cancel = cancel
-		release := job.releaseSlot
-		job.releaseSlot = nil
+		release, releaseTemplate := job.releaseSlot, job.releaseTemplate
+		job.releaseSlot, job.releaseTemplate = nil, nil
 		if release == nil {
 			job.waitingSlot = true
 			a.starts.slotWaiters++
 			a.publishPlacementGateLocked()
 		}
 		a.mu.Unlock()
-		a.runAsync(ctx, job, start, release)
+		a.runAsync(ctx, job, start, release, releaseTemplate)
 		cancel()
 	}
 }
@@ -330,17 +347,24 @@ func (a *Agent) asyncStartupSlot(ctx context.Context, cpu int64, expires time.Ti
 	}
 }
 
-func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxStartup, release func()) {
+func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxStartup, release, releaseTemplate func()) {
 	if job.trace != nil {
 		ctx = phasetrace.WithRecorder(ctx, job.trace)
 		defer job.trace.Start("nodeagent", "async_startup").End()
 	}
 	var slotErr error
 	if release == nil {
-		release, slotErr = a.asyncStartupSlot(ctx, job.cpu, start.expiresAt)
+		if a.resources.StartupOverflow().Mode == "reject" {
+			release, slotErr = a.resources.AcquireStartupSlot(ctx, job.cpu)
+		} else {
+			release, slotErr = a.asyncStartupSlot(ctx, job.cpu, start.expiresAt)
+		}
 	}
 	started := false
 	defer func() {
+		if releaseTemplate != nil {
+			releaseTemplate()
+		}
 		if release != nil {
 			release()
 		}
@@ -505,6 +529,9 @@ func (a *Agent) dropQueuedLocked(job *asyncCreate) {
 	if job.releaseSlot != nil {
 		job.releaseSlot()
 	}
+	if job.releaseTemplate != nil {
+		job.releaseTemplate()
+	}
 	if stop := a.starts.byID[job.id].cancel; stop != nil {
 		stop()
 	}
@@ -641,7 +668,7 @@ func (a *Agent) asyncFailureLocked(ctx context.Context, i core.Instance) respons
 		return pending()
 	}
 	switch code {
-	case "execution_failed", "node_capacity", "storage_busy", "expired":
+	case "execution_failed", templateBuildFailed, "node_capacity", "storage_busy", "expired":
 	default:
 		return refused("not_found")
 	}

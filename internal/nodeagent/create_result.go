@@ -77,7 +77,8 @@ func (a *Agent) createResultLocked(q CreateResultRequest) response {
 	key := "create:" + q.OperationID
 	expectedDigest := ""
 	if q.Expected != nil {
-		raw, err := json.Marshal(command{Operation: "create", Key: key, Create: q.Expected})
+		expected := q.Expected.withoutLazyTemplateSync()
+		raw, err := json.Marshal(command{Operation: "create", Key: key, Create: expected})
 		if err != nil || len(raw) > 1<<20 {
 			return refused("invalid_request")
 		}

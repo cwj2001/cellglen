@@ -172,6 +172,9 @@ func validCommand(q command) bool {
 	if q.Create != nil && q.Create.TemplateManifestSHA256 != "" && !validCheckpointDigest(q.Create.TemplateManifestSHA256) {
 		return false
 	}
+	if q.Create != nil && !validTemplateStartup(q.Operation, q.Create) {
+		return false
+	}
 	if q.Create != nil && len(q.Create.SharedDirs) != 0 && (q.Operation != "create" && q.Operation != "restore" || firecracker.ValidateSharedDirMounts(q.Create.SharedDirs) != nil) {
 		return false
 	}
@@ -197,7 +200,7 @@ func validCommand(q command) bool {
 	}
 	if q.CreateResult != nil {
 		expected := q.CreateResult.Expected
-		if q.Operation != "createResult" || expected != nil && (expected.AdoptCheckpointPin || expected.CheckpointAdmission != "" || expected.TemplateManifestSHA256 != "" && !validCheckpointDigest(expected.TemplateManifestSHA256)) {
+		if q.Operation != "createResult" || expected != nil && (expected.AdoptCheckpointPin || expected.CheckpointAdmission != "" || expected.TemplateManifestSHA256 != "" && !validCheckpointDigest(expected.TemplateManifestSHA256) || !validTemplateStartup("create", expected)) {
 			return false
 		}
 	}

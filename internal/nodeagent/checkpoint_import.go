@@ -181,13 +181,18 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	}
 	// Admission and pin adoption apply to the checkpoint RPC. The import's
 	// identity and its inner restore command do not depend on either.
-	admission, adoptPin := request.CheckpointAdmission, request.AdoptCheckpointPin
-	if admission != "" || adoptPin {
+	admission, adoptPin, lazy := request.CheckpointAdmission, request.AdoptCheckpointPin, request.LazyTemplateSync
+	if admission != "" || adoptPin || lazy != nil {
 		original := *request
 		original.CheckpointAdmission = ""
 		original.AdoptCheckpointPin = false
+		original.LazyTemplateSync = nil
 		request = &original
 		q.Create = request
+	}
+	if lazy != nil && (!lazy.valid() || lazy.TemplateID != request.TemplateID ||
+		request.TemplateManifestSHA256 != "" && lazy.ManifestSHA256 != request.TemplateManifestSHA256) {
+		return refused("invalid_request")
 	}
 	switch request.RestoreFidelity {
 	case "", checkpointstore.FidelityMemory, checkpointstore.FidelityRootfs, checkpointstore.FidelityVolumesOnly:
@@ -231,6 +236,22 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 			}
 		}
 		return res
+	}
+	// The hint is delivery-only. A replay without it names the same
+	// operation, and replay-only recovery cannot pull an unadmitted build.
+	var pinnedTemplate TemplateInfo
+	if admission == "" && request.TemplateID != "" {
+		tpl, release, pinErr := a.ensureTemplateResidentAndPin(ctx, request.TemplateID, lazy)
+		if pinErr != nil {
+			if lazy != nil {
+				return refused(pinErr.(*Error).Code)
+			}
+			// A legacy replay can succeed without an installed template
+			// when it only reports a settled result.
+		} else {
+			pinnedTemplate = tpl
+			defer release()
+		}
 	}
 	operationDigest := digest(q)
 	a.mu.Lock()
@@ -315,6 +336,10 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		a.mu.Unlock()
 		return refused("invalid_request")
 	}
+	if pinnedTemplate.Ready && !pinnedTemplate.Equal(a.templates[request.TemplateID]) {
+		a.mu.Unlock()
+		return refused("template_manifest_mismatch")
+	}
 	if reason := a.effectiveAdmissionFenceLocked(); lookupErr != nil && reason != "" {
 		a.mu.Unlock()
 		return refused(reason)
@@ -366,6 +391,16 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	}
 	binding, ok := a.selectedStorage(spec.StorageMode, spec.StorageBindingID)
 	tpl, ready := a.templateInfo(selectedTemplate)
+	if admission == "" && !pinnedTemplate.Ready && selectedTemplate != "" {
+		info, release, err := a.ensureTemplateResidentAndPin(ctx, selectedTemplate, nil)
+		if err != nil {
+			return refused(err.(*Error).Code)
+		}
+		defer release()
+		tpl, ready = info, true
+	} else if pinnedTemplate.Ready && !pinnedTemplate.Equal(tpl) {
+		return refused("template_manifest_mismatch")
+	}
 	if request.TemplateManifestSHA256 != "" && tpl.ManifestSHA256 != request.TemplateManifestSHA256 {
 		return refused("template_manifest_mismatch")
 	}
