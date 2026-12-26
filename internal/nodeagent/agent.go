@@ -884,7 +884,9 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		if selection.GuestPort == core.EnvdPort {
 			p.Out.Host = transport.target.Host
 		} else {
-			guestproxy.RewriteAppForwarding(p.Out, p.In, one(p.In, HeaderPublicHost))
+			// If the pin is empty, net/http uses the guest URL's Host on the
+			// wire; the original empty authority stays in X-Forwarded-Host.
+			guestproxy.RewriteAppForwardingPinned(p.Out, p.In, one(p.In, HeaderPublicHost), len(p.In.Header.Values(HeaderPublicHost)) == 1)
 		}
 		p.Out.Header.Del(HeaderPublicHost)
 		guestproxy.PrepareStreamRequest(p.Out)
