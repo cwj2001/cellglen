@@ -169,6 +169,45 @@ func TestS3IRSARefreshReadsProjectedTokenAndFailsClosed(t *testing.T) {
 	}
 }
 
+func TestS3IRSARefreshRetriesMalformedFutureCredentials(t *testing.T) {
+	start := time.Now().UTC().Truncate(time.Second)
+	firstExpiry := start.Add(time.Hour)
+	clock := start
+	calls := 0
+	client := newCredentialHTTPClient()
+	client.Transport = s3CredentialRoundTripper(func(*http.Request) (*http.Response, error) {
+		calls++
+		token := "<SessionToken>sts-session</SessionToken>"
+		expiry := firstExpiry
+		if calls > 1 {
+			expiry = firstExpiry.Add(time.Hour)
+		}
+		if calls == 2 {
+			token = "" // The SDK accepts the response and sets its future expiry.
+		}
+		return s3CredentialResponse(http.StatusOK, fmt.Sprintf(`<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>sts-key-%d</AccessKeyId><SecretAccessKey>sts-secret</SecretAccessKey>%s<Expiration>%s</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`, calls, token, expiry.Format(time.RFC3339))), nil
+	})
+	creds := credentials.New(stsProvider{&credentials.STSWebIdentity{
+		Client: client, STSEndpoint: credentials.DefaultSTSRoleEndpoint, RoleARN: exampleRoleARN,
+		Expiry: credentials.Expiry{CurrentTime: func() time.Time { return clock }},
+		GetWebIDTokenExpiry: func() (*credentials.WebIdentityToken, error) {
+			return &credentials.WebIdentityToken{Token: "fixture-token"}, nil
+		},
+	}})
+	if v, err := creds.Get(); err != nil || v.AccessKeyID != "sts-key-1" {
+		t.Fatalf("initial credentials not loaded: %v", err)
+	}
+	clock = firstExpiry
+	if v, err := creds.Get(); !errors.Is(err, ErrUnavailable) || v != (credentials.Value{}) {
+		t.Fatalf("malformed refresh did not fail closed: %v", err)
+	}
+	// Retry without forcing expiry: the malformed response must not make the
+	// old cached credentials look current.
+	if v, err := creds.Get(); err != nil || v.AccessKeyID != "sts-key-3" || v.SessionToken != "sts-session" {
+		t.Fatalf("next retrieval did not refresh credentials (STS calls %d): %v", calls, err)
+	}
+}
+
 func TestS3IMDSv2RequiresTokenAndRefreshesRole(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "http://proxy.invalid")
 	t.Setenv("HTTPS_PROXY", "http://proxy.invalid")
