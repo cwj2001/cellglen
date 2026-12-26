@@ -83,7 +83,7 @@ class HelmChartValidationTests(unittest.TestCase):
         cls.default_values = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
         cls.values_schema = json.loads((CHART_DIR / "values.schema.json").read_text(encoding="utf-8"))
 
-    def helm_template(self, overrides: dict | None = None, kube_version: str = KUBE_VERSION) -> subprocess.CompletedProcess:
+    def helm_template(self, overrides: dict | None = None, kube_version: str = KUBE_VERSION) -> subprocess.CompletedProcess[str]:
         helm = shutil.which("helm")
         if not helm:
             self.skipTest("Helm 3 required to render chart")
@@ -144,6 +144,13 @@ class HelmChartValidationTests(unittest.TestCase):
             ("misspelled GC option", {"controller": {"config": {"checkpointGC": {"leaseDurtion": "5m"}}}}),
             ("invalid GC duration", {"controller": {"config": {"checkpointGC": {"interval": "every hour"}}}}),
             ("direct PostgreSQL volume catalog", {"nodeAgent": {"config": {"volumes": {"backend": "object", "catalogMode": "postgres"}}}}),
+            ("invalid gateway directory mode", {"gateway": {"nodeRegistry": {"mode": "redis"}}}),
+            ("typo outside extraConfig", {"gateway": {"nodeRegstry": {"mode": "static"}}}),
+            ("non-object extraConfig", {"nodeAgent": {"extraConfig": []}}),
+            ("malformed stream public key", {"gateway": {"config": {"streamVerifyKeys": {"e1": "not-a-key"}}}}),
+            ("invalid metrics identity shape", {"controller": {"config": {"metricsIdentity": "metrics"}}}),
+            ("invalid advertised TCP port", {"controller": {"config": {"tcpPublicPort": 65536}}}),
+            ("inline OTLP authorization", {"controller": {"config": {"otlp": {"headers": {"Authorization": "inline"}}}}}),
         ]
         for role in ("controller", "gateway"):
             for key in ("preStopSleepSeconds", "shutdownDrainDelaySeconds"):
@@ -399,6 +406,228 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertIn({"secret": {"name": "gateway-scrape", "items": [{"key": "gateway-token", "path": "private/metrics-token"}]}},
                       projected["sources"])
         self.assertNotIn("controller-scrape", str(projected))
+
+    def test_gateway_directory_modes_preserve_legacy_postgres(self) -> None:
+        for mode, legacy in (("static", False), ("postgres", False), ("", True)):
+            with self.subTest(mode=mode, legacy=legacy):
+                docs = self.render_chart({
+                    "gateway": {
+                        "enabled": True,
+                        "nodeRegistry": {"mode": mode},
+                        "config": {"nodeRegistry": {"enabled": legacy, "pollIntervalSeconds": 19}},
+                        "postgres": {"existingSecret": "registry-reader", "dsnKey": "readonly.dsn"},
+                    }
+                })
+                cfg = self.extract_configmap_json(docs, "-gateway-config", "gateway.json")
+                gateway = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-gateway")
+                projected = next(v["projected"] for v in gateway["spec"]["template"]["spec"]["volumes"] if v["name"] == "projected")
+                self.assertEqual(cfg.get("directoryMode", ""), mode)
+                reader = {"secret": {"name": "registry-reader", "items": [{"key": "readonly.dsn", "path": "private/postgres.dsn"}]}}
+                if mode == "static":
+                    self.assertTrue(cfg["nodes"])
+                    self.assertNotIn("nodeRegistry", cfg)
+                    self.assertNotIn("postgresDsnFile", cfg)
+                    self.assertNotIn(reader, projected["sources"])
+                else:
+                    self.assertEqual(cfg["nodeRegistry"], {"enabled": True, "pollIntervalSeconds": 19})
+                    self.assertEqual(cfg["postgresDsnFile"], "/run/cellglen-runtime/private/postgres.dsn")
+                    self.assertIn(reader, projected["sources"])
+
+    def test_controller_directory_aggregate_monitor_and_strict_configs(self) -> None:
+        public_keys = {"e1": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="}
+        urls = ["https://cellglen-controller.cellglen-system.svc.cluster.local:8443", "https://standby.example.test"]
+        controllers = [{"commonName": "controller"}, {"commonName": "controller-next"}]
+        tiers = {"enabled": False, "intervalSeconds": 12}
+        overrides = {
+            "controller": {
+                "nodes": [],
+                "streamSigningKey": {"existingSecret": "directory-signer", "key": "seed"},
+                "otlpHeaders": {"existingSecret": "controller-otlp", "key": "headers.json"},
+                "config": {
+                    "nodeRegistry": {"enabled": True},
+                    "controlPlaneUrls": urls,
+                    "controllerIdentities": controllers,
+                    "dataGatewayIdentities": [{"commonName": "data-gateway"}],
+                    "metricsIdentity": {"commonName": "collector"},
+                    "streamSigningKeyId": "e1",
+                    "sandboxMetrics": tiers,
+                    "otlp": {"enabled": False, "queueSize": 20},
+                    "tcpDomain": "tcp.example.test",
+                    "tcpPublicPort": 9445,
+                },
+                "extraConfig": {"otlp": {"queueSize": 32}},
+            },
+            "gateway": {
+                "enabled": True,
+                "nodeRegistry": {"mode": "controller"},
+                "postgres": {"existingSecret": "do-not-mount"},
+                "config": {"nodeRegistry": {"enabled": True}, "streamVerifyKeys": public_keys},
+                "extraConfig": {"managementBodyTimeoutSeconds": 22},
+            },
+            "nodeAgent": {
+                "config": {"metricsIdentity": "collector", "streamVerifyKeys": public_keys, "sandboxMetrics": tiers},
+                "extraConfig": {"nodeResources": {"memoryPoolBytes": 1073741824}},
+            },
+            "monitoring": {"serviceMonitor": {"enabled": True}},
+            "networkPolicy": {"enabled": True, "postgresCIDRs": ["192.0.2.1/32"]},
+        }
+        forbidden = self.helm_template(deep_merge(overrides, {"gateway": {"extraConfig": {"postgresDsnFile": "/mounted/secret"}}}))
+        self.assertNotEqual(forbidden.returncode, 0)
+        self.assertIn("controller-backed gateway cannot render", forbidden.stderr)
+        conflicting = self.helm_template(deep_merge(overrides, {"gateway": {"extraConfig": {"directoryMode": "postgres"}}}))
+        self.assertNotEqual(conflicting.returncode, 0)
+        self.assertIn("controller-backed gateway", conflicting.stderr)
+        for volume in ({"catalogMode": "postgres"}, {"postgresDsnFile": "/mounted/secret"}):
+            with self.subTest(extra_volume=volume):
+                direct = self.helm_template(deep_merge(overrides, {"nodeAgent": {"extraConfig": {"volumes": volume}}}))
+                self.assertNotEqual(direct.returncode, 0)
+                self.assertIn("node-agent volumes cannot use direct PostgreSQL", direct.stderr)
+        docs = self.render_chart(overrides)
+        c = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+        g = self.extract_configmap_json(docs, "-gateway-config", "gateway.json")
+        n = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+        self.assertEqual(g["directoryMode"], "controller")
+        self.assertEqual(g["nodes"], [])
+        self.assertFalse({"postgresDsnFile", "postgresSchema", "postgresTlsPolicy", "nodeRegistry"} & g.keys())
+        self.assertEqual(c["controlPlaneUrls"], urls)
+        self.assertEqual(c["controllerIdentities"], controllers)
+        self.assertEqual(c["dataGatewayIdentities"], [{"commonName": "data-gateway"}])
+        self.assertEqual(c["metricsIdentity"], {"commonName": "collector"})
+        self.assertEqual(c["streamSigningKeyFile"], "/run/cellglen-runtime/private/stream-signing.key")
+        self.assertEqual(c["streamSigningKeyId"], "e1")
+        self.assertEqual(c["otlp"], {"enabled": False, "queueSize": 32, "headersFile": "/run/cellglen-runtime/private/otlp-headers.json"})
+        self.assertEqual(c["sandboxMetrics"], tiers)
+        self.assertEqual(c["tcpPublicPort"], 9445)
+        self.assertNotIn("tcpTlsListen", c)
+        self.assertEqual(g["managementBodyTimeoutSeconds"], 22)
+        self.assertEqual(n["controlPlaneUrl"], urls[0])
+        self.assertEqual(n["metricsIdentity"], "collector")
+        self.assertEqual(n["sandboxMetrics"], tiers)
+        self.assertEqual(n["nodeResources"]["memoryPoolBytes"], 1073741824)
+        for cfg in (g, n):
+            self.assertEqual(cfg["controlPlaneUrls"], urls)
+            self.assertEqual(cfg["controllerIdentities"], controllers)
+            self.assertEqual(cfg["streamVerifyKeys"], public_keys)
+        for d in docs:
+            if d["kind"] not in ("Deployment", "StatefulSet", "DaemonSet"):
+                continue
+            pod = d["spec"]["template"]["spec"]
+            projected = next(v["projected"] for v in pod["volumes"] if v["name"] == "projected")
+            sources = {s["secret"]["name"] for s in projected["sources"] if "secret" in s}
+            name = d["metadata"]["name"]
+            self.assertEqual("directory-signer" in sources, name == "cellglen-controller")
+            self.assertEqual("controller-otlp" in sources, name == "cellglen-controller")
+            if name in {"cellglen-gateway", "cellglen-node-agent"}:
+                self.assertNotIn("do-not-mount", sources)
+                self.assertNotIn("cellglen-postgres-dsn", sources)
+                self.assertNotIn("postgres.dsn", json.dumps(projected))
+        monitor = next(d for d in docs if d["kind"] == "ServiceMonitor" and d["metadata"]["name"] == "cellglen-controller")
+        paths = {e["path"] for e in monitor["spec"]["endpoints"]}
+        self.assertEqual(paths, {"/v1/diagnostics/red/metrics", "/v1/diagnostics/nodes/metrics"})
+        self.assertNotIn("http_sd_configs", json.dumps(monitor))
+        pinned = self.render_chart(deep_merge(overrides, {"monitoring": {"serviceMonitor": {"nodeIds": ["node-b"]}}}))
+        monitor = next(d for d in pinned if d["kind"] == "ServiceMonitor" and d["metadata"]["name"] == "cellglen-controller")
+        self.assertEqual({e["path"] for e in monitor["spec"]["endpoints"]},
+                         {"/v1/diagnostics/red/metrics", "/v1/diagnostics/nodes/node-b/metrics"})
+        policies = {d["metadata"]["name"]: d["spec"] for d in docs if d["kind"] == "NetworkPolicy"}
+        for direction, field, source, peer in (("ingress", "from", "controller", "gateway"),
+                                                ("egress", "to", "gateway", "controller")):
+            rules = policies[f"cellglen-{source}"][direction]
+            self.assertTrue(any(
+                rule["ports"] == [{"protocol": "TCP", "port": 8443}]
+                and any(sel.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component") == peer
+                        for sel in rule.get(field, []))
+                for rule in rules
+            ), f"controller directory blocked by {source} {direction}")
+        for role in ("gateway", "node-agent"):
+            self.assertFalse(any(p["port"] == 5432 for rule in policies[f"cellglen-{role}"]["egress"] for p in rule["ports"]))
+
+        if shutil.which("go"):
+            with tempfile.TemporaryDirectory(prefix="cellglen-cfgcheck-directory-") as d:
+                cmd = ["go", "run", "./cmd/cellglen", "config", "check", "-o", "json"]
+                for role, payload in (("controller", c), ("node", n), ("gateway", g)):
+                    path = Path(d) / f"{role}.json"
+                    path.write_text(json.dumps(payload), encoding="utf-8")
+                    path.chmod(0o600)
+                    cmd += [f"--{role}", str(path)]
+                proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=120)
+                self.assertEqual(proc.returncode, 0, f"config check failed:\n{proc.stdout}\n{proc.stderr}")
+                self.assertTrue(json.loads(proc.stdout)["data"]["ok"])
+
+    def test_cert_manager_credentials_are_role_separated(self) -> None:
+        public_ca = {"ca": {"configMap": {"name": "cellglen-public-ca", "key": "ca.crt"}}}
+        docs = self.render_chart({
+            "certManager": {"enabled": True, "nodeName": "kvm-worker-1",
+                            "controllerSANs": {"dnsNames": ["api.example.test"]}},
+            "gateway": {"enabled": True},
+            "nodeAgent": {"config": {"metricsIdentity": "prometheus"}},
+            "monitoring": {"serviceMonitor": {
+                "enabled": True, "tlsConfig": public_ca, "gatewayTlsConfig": public_ca,
+            }},
+        })
+        certs = {d["spec"]["secretName"]: d["spec"] for d in docs if d["kind"] == "Certificate"}
+        ca = next(secret for secret, spec in certs.items() if spec.get("isCA"))
+        self.assertEqual(set(certs[ca]["usages"]), {"cert sign", "crl sign"})
+        self.assertEqual({(spec.get("commonName"), tuple(sorted(set(spec.get("usages", [])) - {"digital signature"})))
+                          for spec in certs.values() if not spec.get("isCA")}, {
+            ("controller", ("client auth", "server auth")),
+            ("data-gateway", ("client auth",)),
+            (None, ("server auth",)),
+            ("node-a", ("client auth", "server auth")),
+            ("prometheus", ("client auth",)),
+        })
+        issuers = {d["metadata"]["name"]: d["spec"] for d in docs if d["kind"] == "Issuer"}
+        for spec in certs.values():
+            if not spec.get("isCA"):
+                self.assertEqual(issuers[spec["issuerRef"]["name"]], {"ca": {"secretName": ca}})
+        self.assertIn("api.example.test", certs["cellglen-controller-cert"]["dnsNames"])
+        self.assertIn("node-a.cellglen.example.test", certs["cellglen-node-agent-cert"]["dnsNames"])
+        roles = {
+            "cellglen-controller": {"cellglen-controller-cert"},
+            "cellglen-gateway": {"cellglen-gateway-role-cert", "cellglen-gateway-public-cert"},
+            "cellglen-node-agent": {"cellglen-node-agent-cert"},
+        }
+        for d in docs:
+            if d["kind"] not in ("Deployment", "DaemonSet", "StatefulSet"):
+                continue
+            pod = d["spec"]["template"]["spec"]
+            sources = next(v["projected"]["sources"] for v in pod["volumes"] if v["name"] == "projected")
+            projected = {s["secret"]["name"] for s in sources if "secret" in s}
+            self.assertEqual(projected & certs.keys(), roles[d["metadata"]["name"]])
+            if d["kind"] == "DaemonSet":
+                required = pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+                self.assertEqual(required["nodeSelectorTerms"], [{"matchFields": [
+                    {"key": "metadata.name", "operator": "In", "values": ["kvm-worker-1"]}
+                ]}])
+        for d in docs:
+            if d["kind"] == "ServiceMonitor":
+                role = ("cellglen-controller-cert" if d["metadata"]["name"].endswith("controller")
+                        else "cellglen-gateway-public-cert")
+                for endpoint in d["spec"]["endpoints"]:
+                    tls = endpoint["tlsConfig"]
+                    self.assertEqual(tls["ca"], public_ca["ca"])
+                    self.assertIn(tls["serverName"], certs[role]["dnsNames"])
+        c = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+        n = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+        self.assertEqual(c["metricsIdentity"], {"commonName": "prometheus"})
+        self.assertEqual(n["metricsIdentity"], "prometheus")
+
+    def test_cert_manager_preserves_host_scoped_node_keys(self) -> None:
+        docs = self.render_chart({
+            "certManager": {"enabled": True, "existingCASecret": "existing-ca", "manageGatewayPublicTLS": False},
+            "nodeAgent": {"tls": {"hostTlsDir": "/etc/cellglen/pki"}, "useKubeNodeNameAsId": True},
+            "gateway": {"enabled": True},
+        })
+        cert_specs = [d["spec"] for d in docs if d["kind"] == "Certificate"]
+        self.assertFalse(any(c.get("isCA") or c.get("commonName") == "node-a" or not c.get("commonName") for c in cert_specs))
+        self.assertEqual([d["spec"] for d in docs if d["kind"] == "Issuer"], [{"ca": {"secretName": "existing-ca"}}])
+        node = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+        self.assertEqual(node["tls"]["keyFile"], "/mnt/node-tls/tls.key")
+        pods = {d["metadata"]["name"]: d["spec"]["template"]["spec"] for d in docs
+                if d["kind"] in ("Deployment", "DaemonSet", "StatefulSet")}
+        self.assertNotIn("affinity", pods["cellglen-node-agent"])
+        gateway_sources = next(v["projected"]["sources"] for v in pods["cellglen-gateway"]["volumes"] if v["name"] == "projected")
+        self.assertIn("cellglen-gateway-public-tls", {s["secret"]["name"] for s in gateway_sources if "secret" in s})
 
     def test_profile_gateway_and_wildcard_ingress(self) -> None:
         docs = self.render_chart({
@@ -800,7 +1029,15 @@ class HelmChartValidationTests(unittest.TestCase):
             self.skipTest("Helm 3 required to lint chart")
         lint = subprocess.run([helm, "lint", str(CHART_DIR)], capture_output=True, text=True, timeout=60)
         self.assertEqual(lint.returncode, 0, f"helm lint failed:\n{lint.stdout}\n{lint.stderr}")
-        tpl = self.helm_template()
+        default = self.helm_template()
+        self.assertEqual(default.returncode, 0, f"helm template failed:\n{default.stderr}")
+        tpl = subprocess.run(
+            [helm, "template", "cellglen", str(CHART_DIR), "--kube-version", KUBE_VERSION,
+             "--set", "monitoring.serviceMonitor.enabled=true",
+             "--set", "certManager.enabled=true",
+             "--set", "gateway.nodeRegistry.mode=controller"],
+            capture_output=True, text=True, timeout=60,
+        )
         self.assertEqual(tpl.returncode, 0, f"helm template failed:\n{tpl.stderr}")
         docs = [d for d in yaml.safe_load_all(tpl.stdout) if d is not None]
         self.assertGreater(len(docs), 0)

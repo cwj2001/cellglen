@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -65,9 +67,13 @@ func (s *Server) prometheusAPI(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 	s.diagnosticSlots = make(chan struct{}, diagnosticConcurrency)
-	metrics := func(pattern string, render func(context.Context, io.Writer) error) {
+	metrics := func(pattern string, noQuery bool, render func(context.Context, io.Writer) error) {
 		mux.HandleFunc(pattern, s.prometheusAPI(func(w http.ResponseWriter, r *http.Request) {
 			if rejectDiagnosticMetricsBody(w, r, true) {
+				return
+			}
+			if noQuery && r.URL.RawQuery != "" {
+				reject(w, http.StatusBadRequest, "invalid diagnostic query")
 				return
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), diagnosticTimeout)
@@ -102,12 +108,12 @@ func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 			local, _ = n.service.(*nodeagent.Agent)
 		}
 	}
-	metrics("GET /v1/diagnostics/red/metrics", func(ctx context.Context, w io.Writer) error {
+	metrics("GET /v1/diagnostics/red/metrics", false, func(ctx context.Context, w io.Writer) error {
 		if err := s.red.WritePrometheus(redWriter{Writer: w}); err != nil {
 			return err
 		}
-		if s.otlp != nil {
-			if err := s.otlp.WritePrometheus(w); err != nil {
+		if otlp := s.currentOTLP(); otlp != nil {
+			if err := otlp.WritePrometheus(w); err != nil {
 				return err
 			}
 		}
@@ -122,10 +128,11 @@ func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 		return local.WriteRuntimeMetrics(ctx, w)
 	})
 	if s.failover != nil {
-		metrics("GET /v1/diagnostics/failover/metrics", func(_ context.Context, w io.Writer) error {
+		metrics("GET /v1/diagnostics/failover/metrics", false, func(_ context.Context, w io.Writer) error {
 			return s.failover.Metrics().WritePrometheus(w)
 		})
 	}
+	metrics("GET /v1/diagnostics/nodes/metrics", true, s.writeFleetDiagnosticMetrics)
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}", s.api(s.diagnosticHandler("summary")))
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/metrics", s.prometheusAPI(s.diagnosticHandler("metrics")))
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/operations", s.api(s.diagnosticHandler("operations")))
@@ -134,6 +141,68 @@ func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/diagnostics/sandboxes/{sandboxID}", s.api(s.diagnosticHandler("sandbox")))
 	mux.HandleFunc("GET /v1/diagnostics/sandboxes/{sandboxID}/egress", s.api(s.egressAuditHandler))
 	mux.HandleFunc("GET /v1/diagnostics/sandboxes/{sandboxID}/egress/metrics", s.api(s.egressAuditHandler))
+}
+
+func (s *Server) writeFleetDiagnosticMetrics(ctx context.Context, w io.Writer) error {
+	// Leave time to encode and deliver the scrape even when some nodes time out.
+	const workers = 8
+	collect, cancel := context.WithTimeout(ctx, diagnosticTimeout-500*time.Millisecond)
+	defer cancel()
+	router := s.router
+	nodes := router.nodes()
+	observations := make([]diagnostics.FleetObservation, len(nodes))
+	var next atomic.Int64
+	var group sync.WaitGroup
+	for range min(workers, len(nodes)) {
+		group.Go(func() {
+			for collect.Err() == nil {
+				i := int(next.Add(1) - 1)
+				if i >= len(nodes) {
+					return
+				}
+				observations[i].Summary = router.scrapeDiagnosticNode(collect, nodes[i])
+			}
+		})
+	}
+	group.Wait()
+
+	// Do not publish samples from an owner removed/fenced during collection.
+	router.mu.RLock()
+	kept := observations[:0]
+	for i, n := range nodes {
+		if router.byID[n.config.ID] != n || !n.registryFencedAt.IsZero() {
+			continue
+		}
+		obs := observations[i]
+		obs.NodeID = n.config.ID
+		if obs.Summary != nil && obs.Summary.Owner != n.info.Owner {
+			obs.Summary = nil
+		}
+		kept = append(kept, obs)
+	}
+	router.mu.RUnlock()
+	return diagnostics.WriteFleetMetrics(w, kept)
+}
+
+func (d *executionRouter) scrapeDiagnosticNode(ctx context.Context, n *executionNode) *diagnostics.Node {
+	d.mu.RLock()
+	reader, ok := n.service.(nodeagent.DiagnosticService)
+	owner := n.info.Owner
+	eligible := d.byID[n.config.ID] == n && n.registryFencedAt.IsZero() && n.capabilityObserved && n.info.Diagnostics
+	d.mu.RUnlock()
+	if !ok || !eligible {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	stop := context.AfterFunc(n.routeCtx, cancel)
+	defer stop()
+	query := diagnostics.Query{Kind: "summary"}
+	result, err := reader.Diagnostics(ctx, query)
+	if err != nil || ctx.Err() != nil || result.Owner != owner || !nodeagent.ValidateDiagnosticResult(query, result) {
+		return nil
+	}
+	return &result
 }
 
 func diagnosticQuery(r *http.Request, kind string) (diagnostics.Query, error) {

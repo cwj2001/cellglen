@@ -101,7 +101,7 @@ spec:
               readOnly: true
         {{- include "cellglen.sync" (dict "root" . "role" $g) | nindent 8 }}
       volumes:
-        {{- include "cellglen.runtimeVolumes" (dict "root" . "role" $g "component" "gateway" "config" "gateway" "postgres" $g.config.nodeRegistry.enabled) | nindent 8 }}
+        {{- include "cellglen.runtimeVolumes" (dict "root" . "role" $g "component" "gateway" "config" "gateway" "postgres" (eq (include "cellglen.gatewayDirectoryMode" .) "postgres")) | nindent 8 }}
       {{- with .Values.gateway.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

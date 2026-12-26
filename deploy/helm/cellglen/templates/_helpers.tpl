@@ -93,8 +93,144 @@ Resolve container imagePullPolicy.
 Controller Service FQDN URL for in-cluster node-agent controlPlaneUrl default.
 */}}
 {{- define "cellglen.controllerDefaultURL" -}}
-{{- printf "https://%s-controller.%s.svc.cluster.local:%v" (include "cellglen.fullname" .) .Release.Namespace .Values.controller.service.port -}}
+{{- printf "https://%s:%v" (include "cellglen.serviceFQDN" (dict "root" . "component" "controller")) .Values.controller.service.port -}}
 {{- end }}
+
+{{- define "cellglen.serviceFQDN" -}}
+{{- printf "%s-%s.%s.svc.cluster.local" (include "cellglen.fullname" .root) .component .root.Release.Namespace -}}
+{{- end -}}
+
+{{/* Keep the legacy config.nodeRegistry.enabled spelling for existing installs. */}}
+{{- define "cellglen.gatewayDirectoryMode" -}}
+{{- $g := .Values.gateway -}}
+{{- if and (eq $g.nodeRegistry.mode "controller") (hasKey $g.extraConfig "directoryMode") (ne $g.extraConfig.directoryMode "controller") -}}
+  {{- fail "controller-backed gateway cannot render a conflicting extraConfig.directoryMode" -}}
+{{- end -}}
+{{- default (default (ternary "postgres" "static" $g.config.nodeRegistry.enabled) $g.nodeRegistry.mode) $g.extraConfig.directoryMode -}}
+{{- end -}}
+
+{{- define "cellglen.controllerIdentities" -}}
+{{- default (list (dict "commonName" .Values.controller.identity)) .Values.controller.config.controllerIdentities | toJson -}}
+{{- end -}}
+
+{{- define "cellglen.controlPlaneURLs" -}}
+{{- default (list (include "cellglen.controllerDefaultURL" .)) .Values.controller.config.controlPlaneUrls | toJson -}}
+{{- end -}}
+
+{{- define "cellglen.metricsIdentity" -}}
+{{- $controllerName := get (default dict .Values.controller.config.metricsIdentity) "commonName" -}}
+{{- $nodeName := .Values.nodeAgent.config.metricsIdentity -}}
+{{- if and .Values.certManager.enabled $controllerName $nodeName (ne $controllerName $nodeName) -}}
+  {{- fail "cert-manager metrics Common Name must match controller.config.metricsIdentity and nodeAgent.config.metricsIdentity" -}}
+{{- end -}}
+{{- default (default .Values.certManager.metricsIdentity $controllerName) $nodeName -}}
+{{- end -}}
+
+{{- define "cellglen.telemetryConfig" -}}
+{{- range $key := list "otlp" "sandboxMetrics" -}}
+  {{- if kindIs "map" (index $.role.config $key) -}}
+    {{- $_ := set $.out $key (deepCopy (index $.role.config $key)) -}}
+  {{- end -}}
+{{- end -}}
+{{- if .role.otlpHeaders.existingSecret -}}
+  {{- if not (kindIs "map" .out.otlp) }}{{- fail "otlpHeaders.existingSecret requires config.otlp" -}}{{- end -}}
+  {{- if .out.otlp.headersFile }}{{- fail "configure only one of otlpHeaders.existingSecret or config.otlp.headersFile" -}}{{- end -}}
+  {{- $_ := set .out.otlp "headersFile" "/run/cellglen-runtime/private/otlp-headers.json" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cellglen.certName" -}}
+{{- $limit := int (sub 62 (len .suffix)) -}}
+{{- printf "%s-%s" (include "cellglen.fullname" .root | trunc $limit | trimSuffix "-") .suffix -}}
+{{- end -}}
+
+{{- define "cellglen.managedTLSSecret" -}}
+{{- include "cellglen.certName" (dict "root" .root "suffix" (printf "%s-cert" .role)) -}}
+{{- end -}}
+
+{{- define "cellglen.leafCertificate" -}}
+{{- $secret := include "cellglen.managedTLSSecret" . -}}
+{{- if eq .root.Values.certManager.existingCASecret $secret -}}
+  {{- fail "certManager.existingCASecret must be separate from role TLS Secrets" -}}
+{{- end -}}
+{{- $sans := default dict .sans -}}
+{{- $dns := default (list) $sans.dnsNames -}}
+{{- if .service -}}
+  {{- $fqdn := include "cellglen.serviceFQDN" (dict "root" .root "component" .service) -}}
+  {{- $svc := printf "%s-%s" (include "cellglen.fullname" .root) .service -}}
+  {{- $dns = concat $dns (list $svc (printf "%s.%s" $svc .root.Release.Namespace) (trimSuffix ".cluster.local" $fqdn) $fqdn) -}}
+{{- end -}}
+{{- with .config -}}
+  {{- $domain := default $.root.Values.cluster.sandboxDomain .sandboxDomain -}}
+  {{- with $domain }}{{- $dns = append $dns (printf "*.%s" .) -}}{{- end -}}
+  {{- if .tcpListenAddr -}}
+    {{- with .tcpDomain }}{{- $dns = append $dns (printf "*.%s" .) -}}{{- end -}}
+  {{- end -}}
+{{- end }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $secret }}
+  labels:
+    {{- include "cellglen.labels" .root | nindent 4 }}
+spec:
+  secretName: {{ $secret }}
+  {{- with .name }}
+  {{- if gt (len .) 64 }}{{- fail "cert-manager Common Names must be at most 64 characters" }}{{- end }}
+  commonName: {{ . | quote }}
+  {{- end }}
+  {{- if $dns }}
+  dnsNames:
+    {{- uniq $dns | toYaml | nindent 4 }}
+  {{- end }}
+  {{- with $sans.ipAddresses }}
+  ipAddresses:
+    {{- uniq . | toYaml | nindent 4 }}
+  {{- end }}
+  {{- with .uris }}
+  uris:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    {{- prepend .usages "digital signature" | toYaml | nindent 4 }}
+  issuerRef:
+    name: {{ .issuer }}
+    kind: Issuer
+    group: cert-manager.io
+{{- end -}}
+
+{{/* A release-issued node key belongs to exactly one Kubernetes node. Add the
+     name constraint to every existing term (terms are ORed by Kubernetes). */}}
+{{- define "cellglen.nodeAffinity" -}}
+{{- $n := .Values.nodeAgent -}}
+{{- $affinity := deepCopy $n.affinity -}}
+{{- if and .Values.certManager.enabled (not $n.tls.hostTlsDir) -}}
+  {{- $name := default $n.nodeId .Values.certManager.nodeName -}}
+  {{- if and $n.useKubeNodeNameAsId (ne $name $n.nodeId) -}}
+    {{- fail "certManager.nodeName must match nodeAgent.nodeId when useKubeNodeNameAsId is enabled" -}}
+  {{- end -}}
+  {{- $node := default dict $affinity.nodeAffinity -}}
+  {{- $required := default dict $node.requiredDuringSchedulingIgnoredDuringExecution -}}
+  {{- $pin := dict "key" "metadata.name" "operator" "In" "values" (list $name) -}}
+  {{- if hasKey $required "nodeSelectorTerms" -}}
+    {{- range $term := $required.nodeSelectorTerms -}}
+      {{- if or $term.matchFields $term.matchExpressions -}}
+        {{- $_ := set $term "matchFields" (append (default (list) $term.matchFields) $pin) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- else -}}
+    {{- $_ := set $required "nodeSelectorTerms" (list (dict "matchFields" (list $pin))) -}}
+  {{- end -}}
+  {{- $_ := set $node "requiredDuringSchedulingIgnoredDuringExecution" $required -}}
+  {{- $_ := set $affinity "nodeAffinity" $node -}}
+{{- end -}}
+{{- toYaml $affinity -}}
+{{- end -}}
 
 {{/* Host-network and external agents cannot rely on pod selectors. */}}
 {{- define "cellglen.nodeCIDRPeers" -}}
@@ -224,8 +360,15 @@ Controller Service FQDN URL for in-cluster node-agent controlPlaneUrl default.
   {{- if .role.tcpTls.existingSecret -}}
     {{- $_ := set $out "tcpTls" (omit (include "cellglen.roleTLS" "tcp-tls" | fromJson) "caFile") -}}
   {{- end -}}
-{{- else if or $cfg.tcpDomain .role.tcpTls.existingSecret -}}
-  {{- fail "tcpDomain and tcpTls require tcpListenAddr" -}}
+{{- else if .role.tcpTls.existingSecret -}}
+  {{- fail "tcpTls requires tcpListenAddr" -}}
+{{- else if $cfg.tcpPublicPort -}}
+  {{- $_ := set $out "tcpDomain" (required "tcpPublicPort requires tcpDomain or sandboxDomain" (default $domain $cfg.tcpDomain)) -}}
+{{- else if $cfg.tcpDomain -}}
+  {{- fail "tcpDomain requires tcpListenAddr or tcpPublicPort" -}}
+{{- end -}}
+{{- with $cfg.tcpPublicPort -}}
+  {{- $_ := set $out "tcpPublicPort" . -}}
 {{- end -}}
 {{- end -}}
 
@@ -260,6 +403,24 @@ lifecycle:
 {{- $_ := set $out "apiKeySha256" (default (repeat 64 "0") $c.apiKeySha256) -}}
 {{- with $c.previousApiKeySha256 }}{{- $_ := set $out "previousApiKeySha256" . -}}{{- end -}}
 {{- include "cellglen.publicConfig" (dict "root" . "role" $c "out" $out) -}}
+{{- include "cellglen.telemetryConfig" (dict "role" $c "out" $out) -}}
+{{- range $key := list "controlPlaneUrls" "controllerIdentities" "dataGatewayIdentities" "metricsIdentity" "streamSigningKeyFile" "streamSigningKeyId" -}}
+  {{- with index $cfg $key }}{{- $_ := set $out $key . -}}{{- end -}}
+{{- end -}}
+{{- if $c.streamSigningKey.existingSecret -}}
+  {{- if $cfg.streamSigningKeyFile }}{{- fail "configure only one of controller.streamSigningKey.existingSecret or controller.config.streamSigningKeyFile" -}}{{- end -}}
+  {{- $_ := set $out "streamSigningKeyFile" "/run/cellglen-runtime/private/stream-signing.key" -}}
+{{- end -}}
+{{- if $out.streamSigningKeyFile -}}
+  {{- $_ := set $out "controlPlaneUrls" (include "cellglen.controlPlaneURLs" . | fromJsonArray) -}}
+  {{- $_ := set $out "controllerIdentities" (include "cellglen.controllerIdentities" . | fromJsonArray) -}}
+  {{- if and (not $out.dataGatewayIdentities) .Values.gateway.enabled -}}
+    {{- $_ := set $out "dataGatewayIdentities" (list (dict "commonName" .Values.gateway.identity)) -}}
+  {{- end -}}
+{{- end -}}
+{{- if and .Values.certManager.enabled (not $out.metricsIdentity) -}}
+  {{- $_ := set $out "metricsIdentity" (dict "commonName" (include "cellglen.metricsIdentity" .)) -}}
+{{- end -}}
 {{- if $c.postgres.enabled -}}
   {{- if not (or $c.nodes $cfg.nodeRegistry.enabled) }}{{- fail "PostgreSQL controllers need static nodes or nodeRegistry.enabled" -}}{{- end -}}
   {{- include "cellglen.postgres" (dict "root" . "role" $c "out" $out) -}}
@@ -305,24 +466,44 @@ lifecycle:
   {{- end -}}
   {{- $_ := set $out "templateBuild" $tb -}}
 {{- end -}}
-{{- toPrettyJson $out -}}
+{{- mustMergeOverwrite $out (deepCopy $c.extraConfig) | toPrettyJson -}}
 {{- end -}}
 
 {{- define "cellglen.gateway.configJson" -}}
 {{- $g := .Values.gateway -}}
+{{- $mode := include "cellglen.gatewayDirectoryMode" . -}}
 {{- $out := dict "listen" (printf "0.0.0.0:%v" $g.port) "clusterId" .Values.cluster.id "gatewayIdentity" $g.identity
                 "publicTls" (omit (include "cellglen.roleTLS" "public-tls" | fromJson) "caFile")
                 "tls" (include "cellglen.roleTLS" "role-tls" | fromJson) "nodes" $g.nodes -}}
 {{- include "cellglen.publicConfig" (dict "root" . "role" $g "out" $out) -}}
-{{- if $g.config.nodeRegistry.enabled -}}
+{{- $_ := unset $out "nodeRegistry" -}}
+{{- with $g.nodeRegistry.mode }}{{- $_ := set $out "directoryMode" . -}}{{- end -}}
+{{- if eq $mode "postgres" -}}
   {{- include "cellglen.postgres" (dict "root" . "role" $g "out" $out) -}}
-{{- else if not $g.nodes -}}
-  {{- fail "gateway needs static nodes or nodeRegistry.enabled" -}}
+  {{- $_ := set $out "nodeRegistry" (mustMergeOverwrite (deepCopy $g.config.nodeRegistry) (dict "enabled" true)) -}}
+{{- else if eq $mode "controller" -}}
+  {{- $_ := set $out "nodes" (list) -}}
+  {{- $_ := set $out "controlPlaneUrls" (default (include "cellglen.controlPlaneURLs" . | fromJsonArray) $g.config.controlPlaneUrls) -}}
+  {{- $_ := set $out "controllerIdentities" (default (include "cellglen.controllerIdentities" . | fromJsonArray) $g.config.controllerIdentities) -}}
+  {{- $_ := set $out "streamVerifyKeys" $g.config.streamVerifyKeys -}}
+{{- else if ne $mode "static" -}}
+  {{- fail "gateway directory mode must be static, postgres, or controller" -}}
 {{- end -}}
 {{- if .Values.monitoring.serviceMonitor.enabled -}}
   {{- $sm := .Values.monitoring.serviceMonitor -}}
   {{- if eq $sm.apiKeySecret.name $sm.gatewayTokenSecret.name }}{{- fail "use a separate gateway metrics Secret, never the controller API key" -}}{{- end -}}
   {{- $_ := set $out "metricsTokenFile" "/run/cellglen-runtime/private/metrics-token" -}}
+{{- end -}}
+{{- $out = mustMergeOverwrite $out (deepCopy $g.extraConfig) -}}
+{{- if eq $mode "controller" -}}
+  {{- if or $out.nodes (hasKey $out "nodeRegistry") (hasKey $out "postgresDsnFile") (hasKey $out "postgresSchema") (hasKey $out "postgresTlsPolicy") -}}
+    {{- fail "controller-backed gateway cannot render static nodes, nodeRegistry, or PostgreSQL configuration" -}}
+  {{- end -}}
+  {{- if not (and $out.streamVerifyKeys $out.controlPlaneUrls $out.controllerIdentities) -}}
+    {{- fail "controller-backed gateway requires controlPlaneUrls, controllerIdentities, and streamVerifyKeys" -}}
+  {{- end -}}
+{{- else if and (eq $mode "static") (not $out.nodes) -}}
+  {{- fail "static gateway requires gateway.nodes" -}}
 {{- end -}}
 {{- toPrettyJson $out -}}
 {{- end -}}
@@ -333,8 +514,26 @@ lifecycle:
 {{- $out := pick $cfg "stateDir" "storageBindings" "heartbeatIntervalSeconds" "managementBodyTimeoutSeconds" "portMin" "portMax" "maxInstances" "maxSnapshots" -}}
 {{- $_ := set $out "id" $n.nodeId -}}
 {{- $_ := set $out "listen" (printf "0.0.0.0:%v" $n.port) -}}
-{{- $_ := set $out "controlPlaneUrl" (default (include "cellglen.controllerDefaultURL" .) $cfg.controlPlaneUrl) -}}
+{{- $urls := $cfg.controlPlaneUrls -}}
+{{- if not $cfg.controlPlaneUrl -}}
+  {{- $urls = default .Values.controller.config.controlPlaneUrls $urls -}}
+{{- end -}}
+{{- if $urls -}}
+  {{- $_ := set $out "controlPlaneUrls" $urls -}}
+  {{- if and $cfg.controlPlaneUrl (ne $cfg.controlPlaneUrl (first $urls)) -}}
+    {{- fail "nodeAgent.config.controlPlaneUrl must match the first controlPlaneUrls entry" -}}
+  {{- end -}}
+  {{- $_ := set $out "controlPlaneUrl" (first $urls) -}}
+{{- else -}}
+  {{- $_ := set $out "controlPlaneUrl" (default (include "cellglen.controllerDefaultURL" .) $cfg.controlPlaneUrl) -}}
+{{- end -}}
 {{- $_ := set $out "controllerIdentity" .Values.controller.identity -}}
+{{- with (default .Values.controller.config.controllerIdentities $cfg.controllerIdentities) }}{{- $_ := set $out "controllerIdentities" . -}}{{- end -}}
+{{- with $cfg.streamVerifyKeys }}{{- $_ := set $out "streamVerifyKeys" . -}}{{- end -}}
+{{- if or $cfg.metricsIdentity .Values.certManager.enabled -}}
+  {{- $_ := set $out "metricsIdentity" (include "cellglen.metricsIdentity" .) -}}
+{{- end -}}
+{{- include "cellglen.telemetryConfig" (dict "role" $n "out" $out) -}}
 {{- $_ := set $out "clusterId" .Values.cluster.id -}}
 {{- $_ := set $out "templateId" .Values.cluster.defaultTemplateId -}}
 {{- $_ := set $out "worker" (include "cellglen.worker" $n.worker | fromJson) -}}
@@ -382,5 +581,11 @@ lifecycle:
   {{- $_ := set $out "egressBroker" $broker -}}
 {{- end -}}
 {{- if $n.dynamicRulesKey.existingSecret }}{{- $_ := set $out "dynamicRulesKeyFile" "/run/cellglen-runtime/private/rules.key" -}}{{- end -}}
+{{- $out = mustMergeOverwrite $out (deepCopy $n.extraConfig) -}}
+{{- with $out.volumes -}}
+  {{- if or (eq .catalogMode "postgres") (hasKey . "postgresDsnFile") (hasKey . "postgresSchema") (hasKey . "postgresTlsPolicy") -}}
+    {{- fail "node-agent volumes cannot use direct PostgreSQL access; use the controller catalog" -}}
+  {{- end -}}
+{{- end -}}
 {{- toPrettyJson $out -}}
 {{- end -}}

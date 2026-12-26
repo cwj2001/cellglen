@@ -5,20 +5,27 @@
 {{- if $role.enabled }}
 {{- $paths := list "/metrics" }}
 {{- $secret := $sm.gatewayTokenSecret }}
-{{- $tls := $sm.gatewayTlsConfig }}
+{{- $tls := deepCopy $sm.gatewayTlsConfig }}
 {{- if eq $component "controller" }}
   {{- $secret = $sm.apiKeySecret }}
-  {{- $tls = $sm.tlsConfig }}
+  {{- $tls = deepCopy $sm.tlsConfig }}
   {{- $paths = list "/v1/diagnostics/red/metrics" }}
   {{- if kindIs "map" $role.config.nodeFailover }}
     {{- $paths = append $paths "/v1/diagnostics/failover/metrics" }}
   {{- end }}
   {{- $ids := $sm.nodeIds }}
-  {{- if not $ids }}
+  {{- if and (not $ids) $role.config.nodeRegistry.enabled }}
+    {{- $paths = append $paths "/v1/diagnostics/nodes/metrics" }}
+  {{- else if not $ids }}
     {{- if not $role.postgres.enabled }}{{- $ids = list "local" }}{{- end }}
     {{- range $role.nodes }}{{- $ids = append $ids .id }}{{- end }}
   {{- end }}
   {{- range $ids }}{{- $paths = append $paths (printf "/v1/diagnostics/nodes/%s/metrics" .) }}{{- end }}
+{{- end }}
+{{- if and $.Values.certManager.enabled (or (eq $component "controller") $.Values.certManager.manageGatewayPublicTLS) }}
+  {{- if not $tls.serverName }}
+    {{- $_ := set $tls "serverName" (include "cellglen.serviceFQDN" (dict "root" $ "component" $component)) }}
+  {{- end }}
 {{- end }}
 ---
 apiVersion: monitoring.coreos.com/v1

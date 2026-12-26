@@ -2,6 +2,8 @@ package diagnostics
 
 import (
 	"errors"
+	"io"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +16,52 @@ import (
 // No partial text is returned on failure, including an encoded response over 64 KiB.
 func RenderMetrics(n Node) (string, error) {
 	w := metricsWriter{}
+	renderMetrics(&w, n)
+	if w.invalid {
+		return "", errors.New("metrics observation unavailable")
+	}
+	return w.text.String(), nil
+}
+
+// FleetObservation joins a validated summary to its controller-pinned node ID.
+// A nil summary indicates that the controller could not collect this node.
+type FleetObservation struct {
+	NodeID  string
+	Summary *Node
+}
+
+// WriteFleetMetrics emits contiguous metric families and one metadata header
+// per family, while only adding the controller's stable node ID as a label.
+func WriteFleetMetrics(out io.Writer, observations []FleetObservation) error {
+	if len(observations) == 0 {
+		return nil
+	}
+	const maxFleetMetricBytes = 16 << 20
+	w := metricsWriter{families: make(map[string]*strings.Builder)}
+	for _, obs := range observations {
+		w.nodeLabel = "node_id=" + strconv.Quote(obs.NodeID)
+		w.gauge("diagnostic_scrape_success", "Whether the controller collected a valid summary from this node.", "", boolNumber(obs.Summary != nil))
+		if obs.Summary != nil {
+			renderMetrics(&w, *obs.Summary)
+		}
+		if w.invalid || w.written > maxFleetMetricBytes {
+			return errors.New("fleet metrics observation unavailable")
+		}
+	}
+	names := make([]string, 0, len(w.families))
+	for name := range w.families {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if _, err := io.WriteString(out, w.families[name].String()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func renderMetrics(w *metricsWriter, n Node) {
 	if n.Version != Version || n.ObservedAt.IsZero() {
 		w.invalid = true
 	}
@@ -110,10 +158,6 @@ func RenderMetrics(n Node) (string, error) {
 	} else {
 		w.state("capacity_availability", "Availability of the capacity projection, not admission authorization.", "", "unavailable", "available", "partial", "unavailable")
 	}
-	if w.invalid {
-		return "", errors.New("metrics observation unavailable")
-	}
-	return w.text.String(), nil
 }
 
 func boolNumber(value bool) int64 {
@@ -124,38 +168,65 @@ func boolNumber(value bool) int64 {
 }
 
 type metricsWriter struct {
-	text    strings.Builder
-	name    string
-	invalid bool
+	text      strings.Builder
+	families  map[string]*strings.Builder // nil for an individual node scrape
+	current   *strings.Builder
+	name      string
+	nodeLabel string
+	written   int
+	invalid   bool
+}
+
+func (w *metricsWriter) reserve(n int) bool {
+	if w.invalid || w.families == nil && n > MaxResponseBytes-w.written {
+		w.invalid = true
+		return false
+	}
+	w.written += n
+	return true
 }
 
 func (w *metricsWriter) write(parts ...string) {
-	if w.invalid {
-		return
-	}
 	for _, part := range parts {
-		if len(part) > MaxResponseBytes-w.text.Len() {
-			w.invalid = true
+		if !w.reserve(len(part)) {
 			return
 		}
-		w.text.WriteString(part)
+		w.current.WriteString(part)
 	}
 }
 
 func (w *metricsWriter) writeBytes(value []byte) {
-	if w.invalid {
-		return
+	if w.reserve(len(value)) {
+		w.current.Write(value)
 	}
-	if len(value) > MaxResponseBytes-w.text.Len() {
-		w.invalid = true
-		return
-	}
-	w.text.Write(value)
 }
 
 func (w *metricsWriter) family(name, help string) {
 	w.name = name
+	if w.families == nil {
+		w.current = &w.text
+	} else {
+		if prior := w.families[name]; prior != nil {
+			w.current = prior
+			return
+		}
+		w.current = new(strings.Builder)
+		w.families[name] = w.current
+	}
 	w.write("# HELP sandbox_node_", name, " ", help, "\n# TYPE sandbox_node_", name, " gauge\n")
+}
+
+func (w *metricsWriter) sampleName(labels string) {
+	w.write("sandbox_node_", w.name)
+	switch {
+	case w.nodeLabel == "":
+		w.write(labels)
+	case labels == "":
+		w.write("{", w.nodeLabel, "}")
+	default:
+		w.write("{", w.nodeLabel, ",", labels[1:])
+	}
+	w.write(" ")
 }
 func (w *metricsWriter) gauge(name, help, labels string, value int64) {
 	w.family(name, help)
@@ -167,7 +238,7 @@ func (w *metricsWriter) sample(labels string, value int64) {
 		return
 	}
 	var buf [20]byte
-	w.write("sandbox_node_", w.name, labels, " ")
+	w.sampleName(labels)
 	w.writeBytes(strconv.AppendInt(buf[:0], value, 10))
 	w.write("\n")
 }
@@ -206,7 +277,7 @@ func (w *metricsWriter) timeSample(labels string, value time.Time) {
 	}
 	var buf [32]byte
 	encoded := strconv.AppendFloat(buf[:0], float64(value.Unix())+float64(value.Nanosecond())/1e9, 'f', -1, 64)
-	w.write("sandbox_node_", w.name, labels, " ")
+	w.sampleName(labels)
 	w.writeBytes(encoded)
 	w.write("\n")
 }
