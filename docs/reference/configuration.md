@@ -130,7 +130,7 @@ The controller uses an AES-256-GCM key for values written to [`/secrets`](api.md
 | `dataDir/secrets.key` | Default key file when the environment override is unset. A controller can initialize the key for an empty vault; it refuses to start with a populated vault and a missing key. |
 
 - **Key file rules**: private `0600` file, either 32 raw bytes, 64 hexadecimal digits, or a JSON object with `activeKeyId` and a `keys` object mapping key IDs to 64 hexadecimal digits. The same formats apply to each worker's `dynamicRulesKeyFile`; use different keys for the two purposes.
-- **Rotation**: distribute a ring containing the previous and new keys to every replica before switching `activeKeyId`. Roll controllers with the new ring, then call `POST /internal/admin/secrets/rewrap` with the management API key. Retain old keys for backups, any not-yet-rewrapped rows, and pending worker envelopes. Replacing a file is not a migration. `cluster controller-bundle` packages `dataDir/secrets.key`, not overrides. Back up privately.
+- **Rotation**: distribute a ring containing the previous and new keys to every replica before switching `activeKeyId`. Atomically replace each `0600` file at its original path. Controllers and workers pick up keyrings every minute or on `SIGHUP`; a failed reload leaves the working ring in service. Call `POST /internal/admin/secrets/rewrap` with the management API key to reread the vault ring and migrate stored values. The endpoint uses the normal write admission limits. Retain old keys for backups, any not-yet-rewrapped rows, and pending worker envelopes. Replacing a file is not a migration. `cluster controller-bundle` packages `dataDir/secrets.key`, not overrides. Back up privately.
 
 ### Remote `nodes[]`
 

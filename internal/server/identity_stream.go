@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/x509"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
 type signedMembership struct {
@@ -24,9 +27,10 @@ type signedMembership struct {
 }
 
 type identityStream struct {
-	mu      sync.Mutex
-	current atomic.Pointer[signedMembership]
-	key     ed25519.PrivateKey
+	mu       sync.Mutex
+	current  atomic.Pointer[signedMembership]
+	unsigned atomic.Pointer[controlstreams.IdentityTopologySnapshot]
+	key      ed25519.PrivateKey
 }
 
 func identityConfig(cfg *Config) controlstreams.IdentityTopologySnapshot {
@@ -41,6 +45,9 @@ func identityConfig(cfg *Config) controlstreams.IdentityTopologySnapshot {
 func (s *Server) membership() controlstreams.IdentityTopologySnapshot {
 	if p := s.identityStream.current.Load(); p != nil {
 		return p.full
+	}
+	if m := s.identityStream.unsigned.Load(); m != nil {
+		return *m
 	}
 	return identityConfig(&s.cfg)
 }
@@ -106,6 +113,32 @@ func loadStreamSigningKey(path string) (ed25519.PrivateKey, error) {
 	return ed25519.NewKeyFromSeed(b), nil
 }
 
+// Hash only the mounted authority declaration. Roles and serials are sets;
+// endpoint order matters for failover. Never include the clock, live directory,
+// accumulated revocations or signer bytes in this restart comparison.
+func bootstrapDigest(cfg *Config) (string, error) {
+	canonical := identityConfig(cfg)
+	byIdentity := func(a, b controlstreams.RoleIdentity) int {
+		if n := strings.Compare(a.CommonName, b.CommonName); n != 0 {
+			return n
+		}
+		return strings.Compare(a.SPIFFESAN, b.SPIFFESAN)
+	}
+	canonical.ControllerIdentities = slices.Clone(canonical.ControllerIdentities)
+	canonical.DataGatewayIdentities = slices.Clone(canonical.DataGatewayIdentities)
+	slices.SortFunc(canonical.ControllerIdentities, byIdentity)
+	slices.SortFunc(canonical.DataGatewayIdentities, byIdentity)
+	canonical.RevokedSerials = slices.Clone(canonical.RevokedSerials)
+	slices.Sort(canonical.RevokedSerials)
+	canonical.RevokedSerials = slices.Compact(canonical.RevokedSerials)
+	raw, err := json.Marshal(canonical)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 func (s *Server) initIdentityStream(ctx context.Context) error {
 	if s.cfg.StreamSigningKeyFile == "" {
 		return nil
@@ -126,6 +159,10 @@ func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 	if stream.key == nil {
+		if cfg != nil {
+			next := identityConfig(cfg)
+			stream.unsigned.Store(&next)
+		}
 		return nil
 	}
 	previous := stream.current.Load()
@@ -153,14 +190,25 @@ func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
 	if previous != nil && stored.Revision < previous.full.Revision {
 		return errors.New("identity stream rollback")
 	}
-	if dirRev < stored.DirectoryRevision && s.cfg.PostgresDSNFile != "" {
-		return stream.install(stored)
+	var digest string
+	var record bool
+	applyConfig := cfg != nil
+	if cfg != nil && previous == nil {
+		digest, err = bootstrapDigest(cfg)
+		if err != nil {
+			return err
+		}
+		if stored.Revision == 0 {
+			record = true
+		} else {
+			applyConfig, record, err = s.policy.db.IdentityBootstrap(ctx, s.cfg.ClusterID, digest)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	next := stored
-	// A newly restarted replica must not overwrite newer controller roles
-	// with its possibly stale bootstrap file. Only an explicit local signal
-	// may replace the persisted role set.
-	if cfg != nil && (stored.Revision == 0 || previous != nil) {
+	if applyConfig {
 		next = identityConfig(cfg)
 		// A controller rollout must not undo a revocation merely because an
 		// older replica still has the previous bootstrap JSON.
@@ -168,6 +216,41 @@ func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
 		slices.Sort(next.RevokedSerials)
 		next.RevokedSerials = slices.Compact(next.RevokedSerials)
 	}
+	if dirRev < stored.DirectoryRevision && s.cfg.PostgresDSNFile != "" {
+		// The registry poll can lag another replica's published fence.
+		// Apply the new roles without ever reconstructing an older directory.
+		next.DirectoryRevision = stored.DirectoryRevision
+		next.NodeDirectory = stored.NodeDirectory
+		next.FencedIncarnations = stored.FencedIncarnations
+	} else {
+		s.populateIdentityDirectory(&next, directory, dirRev)
+	}
+	same := stored.Revision != 0 && stored.DirectoryRevision == next.DirectoryRevision &&
+		slices.Equal(stored.NodeDirectory, next.NodeDirectory) && maps.Equal(stored.FencedIncarnations, next.FencedIncarnations) &&
+		slices.Equal(stored.ControlPlaneURLs, next.ControlPlaneURLs) && slices.Equal(stored.ControllerIdentities, next.ControllerIdentities) &&
+		slices.Equal(stored.DataGatewayIdentities, next.DataGatewayIdentities) && slices.Equal(stored.RevokedSerials, next.RevokedSerials) &&
+		stored.SignerKeyID == next.SignerKeyID && equalMetricsRole(stored.MetricsIdentity, next.MetricsIdentity)
+	if same {
+		next = stored
+	} else {
+		next.Revision = stored.Revision + 1
+		next.IssuedAt = time.Now().UTC()
+		if err := next.Sign(stream.key); err != nil {
+			return err
+		}
+	}
+	if record {
+		err = s.policy.db.RecordIdentityBootstrap(ctx, next, digest, !same)
+	} else if !same {
+		err = s.policy.db.PutIdentity(ctx, next)
+	}
+	if err != nil {
+		return err
+	}
+	return stream.install(next)
+}
+
+func (s *Server) populateIdentityDirectory(next *controlstreams.IdentityTopologySnapshot, directory *NodeDirectorySnapshot, dirRev uint64) {
 	next.DirectoryRevision = dirRev
 	next.NodeDirectory = nil
 	next.FencedIncarnations = make(map[string]string)
@@ -187,20 +270,6 @@ func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
 	}
 	s.router.mu.RUnlock()
 	slices.SortFunc(next.NodeDirectory, func(a, b controlstreams.NodeDirectoryRow) int { return strings.Compare(a.NodeID, b.NodeID) })
-	same := stored.Revision != 0 && stored.DirectoryRevision == next.DirectoryRevision && slices.Equal(stored.NodeDirectory, next.NodeDirectory) && maps.Equal(stored.FencedIncarnations, next.FencedIncarnations) && slices.Equal(stored.ControlPlaneURLs, next.ControlPlaneURLs) && slices.Equal(stored.ControllerIdentities, next.ControllerIdentities) && slices.Equal(stored.DataGatewayIdentities, next.DataGatewayIdentities) && slices.Equal(stored.RevokedSerials, next.RevokedSerials) && stored.SignerKeyID == next.SignerKeyID && equalMetricsRole(stored.MetricsIdentity, next.MetricsIdentity)
-	if same {
-		next = stored
-	} else {
-		next.Revision = stored.Revision + 1
-		next.IssuedAt = time.Now().UTC()
-		if err := next.Sign(stream.key); err != nil {
-			return err
-		}
-		if err := s.policy.db.PutIdentity(ctx, next); err != nil {
-			return err
-		}
-	}
-	return stream.install(next)
 }
 
 // install is serialized with the CAS writer. The directory projection gets
@@ -313,7 +382,18 @@ func (s *Server) getIdentity(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func controllerMatcher(cfg *Config) func(*x509.Certificate) bool {
-	m := identityConfig(cfg)
-	return m.ControllerMatches
+// BindControllerTLS makes one-shot clients and non-watched servers use the
+// same role checks as the live reloader, including a URI-only SPIFFE leaf.
+// The caller supplies a normalized configuration.
+func (cfg *Config) BindControllerTLS() error {
+	if cfg.TLS == nil || cfg.hot != nil || len(cfg.ControllerIdentities) == 0 {
+		return nil
+	}
+	files := *cfg.TLS
+	match := identityConfig(cfg).ControllerMatches
+	if _, err := nodeagent.NewReloaderTLSWithRoles(&files, cfg.ControllerIdentity, match, match); err != nil {
+		return err
+	}
+	cfg.TLS = &files
+	return nil
 }

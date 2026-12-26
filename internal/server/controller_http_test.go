@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -192,12 +193,18 @@ func newControllerCA(t *testing.T) *controllerCA {
 }
 func (c *controllerCA) identity(t *testing.T, name string) nodeagent.TLSFiles {
 	t.Helper()
+	return c.issueIdentity(t, name, nil)
+}
+
+func (c *controllerCA) issueIdentity(t *testing.T, name string, uris []*url.URL) nodeagent.TLSFiles {
+	t.Helper()
 	c.serial++
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cert := &x509.Certificate{SerialNumber: big.NewInt(c.serial), Subject: pkix.Name{CommonName: name}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
+	cert.URIs = uris
 	der, err := x509.CreateCertificate(rand.Reader, cert, c.cert, &key.PublicKey, c.key)
 	if err != nil {
 		t.Fatal(err)

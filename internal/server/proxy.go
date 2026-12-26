@@ -85,7 +85,8 @@ func (s *Server) tcpTLSConfig() (tcpTLSConfig, error) {
 		cert, err = core.NewServiceCertReloader(files.CertFile, files.KeyFile, nil)
 	} else if s.cfg.TLS != nil {
 		files := *s.cfg.TLS
-		cert, err = nodeagent.NewReloaderTLS(&files, s.cfg.ControllerIdentity)
+		match := identityConfig(&s.cfg).ControllerMatches
+		cert, err = nodeagent.NewReloaderTLSWithRoles(&files, s.cfg.ControllerIdentity, match, match)
 	} else {
 		return tcpTLSConfig{}, errors.New("colocated TCP listener requires a TLS identity")
 	}

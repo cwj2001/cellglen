@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/startup"
@@ -238,7 +239,7 @@ func (s *Server) publishConfig(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusBadRequest, "invalid online publication request")
 		return
 	}
-	if request.ClusterID != s.cfg.ClusterID || request.Controller != s.cfg.ControllerIdentity {
+	if request.ClusterID != s.cfg.ClusterID || !controlstreams.AllowsName(s.membership().ControllerIdentities, request.Controller) {
 		reject(w, http.StatusConflict, "publication cluster or controller identity mismatch")
 		return
 	}

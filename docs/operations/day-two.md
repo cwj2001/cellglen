@@ -192,7 +192,7 @@ Use `cellglen serve controller --config "$CONFIG" --publish-config --expected-re
 
 ## Certificate renewal, live reload, and directory refresh
 
-Serving roles reload TLS leaves and cluster CA trust, and controllers reload management API key hashes, every 60 seconds or immediately on `SIGHUP`. New connections use the new trust bundle; in-flight requests can finish. `SIGHUP` also reloads [runtime policy](../reference/configuration.md#control-streams) and local `worker.sharedFS` exports. Static listener, filesystem and hardware changes still require a planned restart.
+Serving roles reload TLS leaves and cluster CA trust every 60 seconds or immediately on `SIGHUP`. The same cycle refreshes controller API key hashes, vault keys, and worker `dynamicRulesKeyFile` keyrings from their startup paths. New connections use the new trust bundle; in-flight requests can finish. `SIGHUP` also reloads [runtime policy](../reference/configuration.md#control-streams) and local `worker.sharedFS` exports. Static listener, filesystem and hardware changes still require a planned restart.
 
 1. **Drain & isolate (only when restarting or rotating the cluster CA)**: for leaf-only renewal you can replace files in place without draining; for restarts or CA rotation, drain affected nodes ([verify zero active/unresolved work](#drain-and-ready-a-node)) and remove affected endpoints from external load balancers.
 2. **Renew leaf certificates**:
