@@ -23,7 +23,7 @@ func TestVolumeInvalidBackend(t *testing.T) {
 	for _, backend := range []string{"object", "unknown"} {
 		t.Run(backend, func(t *testing.T) {
 			cfg := Config{DataDir: t.TempDir(), Volumes: &VolumesConfig{Enabled: true, Backend: backend}}
-			api, err := openVolumes(t.Context(), &cfg)
+			api, err := openVolumes(t.Context(), &cfg, nil)
 			if err == nil {
 				api.store.Close()
 				t.Fatalf("accepted backend %q without a checkpoint store", backend)
@@ -36,7 +36,7 @@ func TestVolumeObjectBackend(t *testing.T) {
 	ctx := t.Context()
 	bucket := checkpointtest.New(t)
 	cfg := Config{DataDir: t.TempDir(), Volumes: &VolumesConfig{Enabled: true, Backend: "object", ObjectSweep: true}, CheckpointStore: &bucket.Config}
-	api, err := openVolumes(ctx, &cfg)
+	api, err := openVolumes(ctx, &cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestVolumeObjectBackend(t *testing.T) {
 func TestVolumePostgresRequiresObject(t *testing.T) {
 	for _, backend := range []string{"", "local"} {
 		cfg := Config{DataDir: filepath.Join(t.TempDir(), "data"), PostgresDSNFile: "unused", Volumes: &VolumesConfig{Enabled: true, Backend: backend}}
-		if _, err := openVolumes(t.Context(), &cfg); err == nil || !strings.Contains(err.Error(), `volumes.backend "object"`) {
+		if _, err := openVolumes(t.Context(), &cfg, nil); err == nil || !strings.Contains(err.Error(), `volumes.backend "object"`) {
 			t.Fatalf("backend %q: expected shared storage error, got %v", backend, err)
 		}
 		if _, err := os.Lstat(cfg.DataDir); !errors.Is(err, os.ErrNotExist) {
@@ -84,7 +84,7 @@ func TestVolumePostgresStore(t *testing.T) {
 		Volumes: &VolumesConfig{Enabled: true, Backend: "object"}, CheckpointStore: &checkpointtest.New(t).Config}
 	open := func() *volumeAPI {
 		t.Helper()
-		api, err := openVolumes(ctx, &cfg)
+		api, err := openVolumes(ctx, &cfg, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -123,7 +123,7 @@ func TestVolumePostgresStore(t *testing.T) {
 	}
 	// Neither a corrupt catalog nor a failed lookup (dataDir is a file) is absence.
 	for _, cfg.DataDir = range []string{pg.DataDir, sqlitePath} {
-		if api, err := openVolumes(ctx, &cfg); err == nil {
+		if api, err := openVolumes(ctx, &cfg, nil); err == nil {
 			api.store.Close()
 			t.Fatalf("ignored invalid local catalog under %s", cfg.DataDir)
 		}
@@ -142,7 +142,7 @@ func TestVolumePostgresRejectsLegacyData(t *testing.T) {
 	defer legacy.Close()
 	check := func() {
 		t.Helper()
-		if _, err := openVolumes(ctx, &cfg); err == nil || !strings.Contains(err.Error(), "unmigrated local volumes.sqlite") {
+		if _, err := openVolumes(ctx, &cfg, nil); err == nil || !strings.Contains(err.Error(), "unmigrated local volumes.sqlite") {
 			t.Fatalf("expected migration error, got %v", err)
 		}
 	}
@@ -171,7 +171,7 @@ func (volumeHTTPWorker) SupportsVolumeDrives(string, int, bool) bool { return tr
 
 func TestVolumeAttachmentsCreateAndRestore(t *testing.T) {
 	ctx := t.Context()
-	api, err := openVolumes(ctx, &Config{DataDir: t.TempDir(), Volumes: &VolumesConfig{Enabled: true}})
+	api, err := openVolumes(ctx, &Config{DataDir: t.TempDir(), Volumes: &VolumesConfig{Enabled: true}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestVolumesAPI(t *testing.T) {
 		app := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, apiKeyHash: sha256.Sum256([]byte(key))}, policy: policy, cancel: cancel, observeDone: make(chan struct{})}
 		close(app.observeDone)
 		t.Cleanup(func() { app.Close() })
-		app.volumes, err = openVolumes(ctx, &cfg)
+		app.volumes, err = openVolumes(ctx, &cfg, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -24,7 +24,7 @@ func (s *Server) newNodeFailover(ctx context.Context, cfg NodeFailoverConfig) (*
 	cfg.ControllerID = cmp.Or(cfg.ControllerID, s.cfg.ControllerIdentity, "local")
 	if cfg.Leases == nil {
 		if s.cfg.PostgresDSNFile != "" {
-			pgLeases, err := OpenPostgresFailoverLeaseStore(ctx, s.cfg.PostgresDSNFile, s.cfg.PostgresSchema, s.cfg.PostgresTLSPolicy, cfg.Now)
+			pgLeases, err := NewPostgresFailoverLeaseStore(ctx, s.policy.db.PostgresDB(), s.cfg.PostgresSchema, cfg.Now)
 			if err != nil {
 				return nil, err
 			}

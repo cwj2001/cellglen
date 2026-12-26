@@ -44,7 +44,16 @@ CREATE INDEX IF NOT EXISTS idx_volume_attachments_node ON volume_attachments(nod
 
 // OpenPostgresStore takes ownership of db and migrates the current search_path schema.
 func OpenPostgresStore(ctx context.Context, db *sql.DB) (*PostgresStore, error) {
-	s := &PostgresStore{sqlStore{db: db, catalog: "volume_catalog", postgres: true}}
+	return openPostgresStore(ctx, db, true)
+}
+
+// NewPostgresStore migrates the current schema on a borrowed controller pool.
+func NewPostgresStore(ctx context.Context, db *sql.DB) (*PostgresStore, error) {
+	return openPostgresStore(ctx, db, false)
+}
+
+func openPostgresStore(ctx context.Context, db *sql.DB, ownsDB bool) (*PostgresStore, error) {
+	s := &PostgresStore{sqlStore{db: db, catalog: "volume_catalog", postgres: true, ownsDB: ownsDB}}
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		// current_schema() is NULL on first use of a new, single-schema search_path.
 		var schema string
@@ -62,7 +71,7 @@ func OpenPostgresStore(ctx context.Context, db *sql.DB) (*PostgresStore, error) 
 		return err
 	})
 	if err != nil {
-		db.Close()
+		_ = s.Close()
 		return nil, err
 	}
 	return s, nil

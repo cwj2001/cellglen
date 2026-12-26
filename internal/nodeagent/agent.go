@@ -420,7 +420,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	}
 	// The controller sweeps shared PostgreSQL and embedded catalogs once,
 	// not on every execution node. Standalone local catalogs belong here.
-	if m := a.volumeMgr; m != nil && c.Volumes.Manager == nil && c.Volumes.PostgresDSNFile == "" {
+	if m := a.volumeMgr; m != nil && a.local && a.ownsLocalVolumeCatalog {
 		a.wg.Go(func() { m.RunLeaseCleanup(ctx) })
 		a.wg.Go(func() { m.RunObjectSweep(ctx) })
 	}

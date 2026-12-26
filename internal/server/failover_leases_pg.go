@@ -16,6 +16,8 @@ import (
 // The clock is fixed at construction; nil uses PostgreSQL time on every replica.
 type PostgresFailoverLeaseStore struct {
 	db                      *sql.DB
+	ownsDB                  bool
+	table                   string
 	Now                     func() time.Time
 	acquire, check, release string
 }
@@ -34,8 +36,7 @@ func OpenPostgresFailoverLeaseStore(ctx context.Context, dsnFile, schema, tlsPol
 	}
 	pgCfg.RuntimeParams["search_path"] = `"` + normSchema + `"`
 	db := stdlib.OpenDB(*pgCfg)
-	db.SetMaxOpenConns(8)
-	db.SetMaxIdleConns(2)
+	store.ConfigurePostgresPool(db, 8, 2)
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("connect PostgreSQL failover leases: %w", err)
@@ -43,11 +44,13 @@ func OpenPostgresFailoverLeaseStore(ctx context.Context, dsnFile, schema, tlsPol
 	s, err := NewPostgresFailoverLeaseStore(ctx, db, normSchema, now)
 	if err != nil {
 		db.Close()
+		return nil, err
 	}
-	return s, err
+	s.ownsDB = true
+	return s, nil
 }
 
-// NewPostgresFailoverLeaseStore takes ownership of db on success. Qualify the
+// NewPostgresFailoverLeaseStore borrows db from the caller. Qualify the
 // table explicitly so a caller-supplied pool need not set search_path.
 func NewPostgresFailoverLeaseStore(ctx context.Context, db *sql.DB, schema string, now func() time.Time) (*PostgresFailoverLeaseStore, error) {
 	schema, err := store.NormalizeSchemaName(schema)
@@ -84,7 +87,7 @@ func NewPostgresFailoverLeaseStore(ctx context.Context, db *sql.DB, schema strin
 		stamps, clock = `$5, $6`, `$4`
 	}
 	return &PostgresFailoverLeaseStore{
-		db: db, Now: now,
+		db: db, Now: now, table: table,
 		acquire: `INSERT INTO ` + table + ` (sandbox_id, source_node_id, controller_id, token, acquired_at, expires_at)
 			VALUES ($1, $2, $3, $4, ` + stamps + `)
 			ON CONFLICT (sandbox_id) DO UPDATE SET
@@ -101,7 +104,12 @@ func NewPostgresFailoverLeaseStore(ctx context.Context, db *sql.DB, schema strin
 	}, nil
 }
 
-func (s *PostgresFailoverLeaseStore) Close() error { return s.db.Close() }
+func (s *PostgresFailoverLeaseStore) Close() error {
+	if s.ownsDB {
+		return s.db.Close()
+	}
+	return nil
+}
 
 func (s *PostgresFailoverLeaseStore) TryAcquireRelocationLease(ctx context.Context, sandboxID, sourceNodeID, controllerID string, ttl time.Duration) (RelocationLease, bool, error) {
 	if sandboxID == "" || sourceNodeID == "" || controllerID == "" || ttl <= 0 {

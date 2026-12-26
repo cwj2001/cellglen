@@ -76,7 +76,7 @@ func OpenSQLiteStore(ctx context.Context, path string) (*SQLiteStore, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	s := &SQLiteStore{sqlStore: sqlStore{db: db, catalog: "volumes"}, objectLockDir: path + ".object-locks"}
+	s := &SQLiteStore{sqlStore: sqlStore{db: db, catalog: "volumes", ownsDB: true}, objectLockDir: path + ".object-locks"}
 	if err := s.init(ctx); err != nil {
 		db.Close()
 		return nil, err
