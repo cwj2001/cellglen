@@ -127,10 +127,10 @@ type export struct {
 
 type grant struct {
 	*export
-	root      int // Borrowed export root or an owned, pinned subdirectory.
-	depth     int
-	prefixLen int // Export-relative prefix, including the separating slash.
-	readOnly  bool
+	root     int // Borrowed export root or an owned, pinned subdirectory.
+	depth    int
+	prefix   string // Export-relative, with trailing slash; only for limit accounting under quota.mu.
+	readOnly bool
 }
 
 // A Manager pins the operator's exports. All sandboxes granted the same
@@ -310,7 +310,7 @@ func (m *Manager) validateMountsLocked(specs []firecracker.SharedDirMountSpec, s
 type Server struct {
 	owner  *Manager
 	id     string
-	grants map[string]grant
+	grants map[string]*grant
 
 	pauseMu       sync.Mutex
 	mu            sync.Mutex
@@ -403,7 +403,7 @@ func (m *Manager) newServerLocked(id string, specs []firecracker.SharedDirMountS
 	if m.servers[id] != nil {
 		return nil, syscall.EBUSY
 	}
-	s := &Server{owner: m, id: id, grants: make(map[string]grant, len(specs)), conns: make(map[net.Conn]struct{})}
+	s := &Server{owner: m, id: id, grants: make(map[string]*grant, len(specs)), conns: make(map[net.Conn]struct{})}
 	for _, spec := range specs {
 		e := m.exports[spec.Name]
 		g, err := e.pinGrant(spec.SubPath, spec.ReadOnly)
