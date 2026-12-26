@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +19,7 @@ import (
 
 func TestVersionFlag(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	if err := run(context.Background(), []string{"-version"}, &stdout, &stderr); err != nil {
+	if err := run(context.Background(), []string{"cellglen-envd", "-version"}, &stdout, &stderr); err != nil {
 		t.Fatalf("run(-version): %v", err)
 	}
 	got := strings.TrimSpace(stdout.String())
@@ -27,6 +28,21 @@ func TestVersionFlag(t *testing.T) {
 	}
 	if !core.ValidEnvdVersion(got) {
 		t.Fatalf("version %q rejected by core.ValidEnvdVersion", got)
+	}
+}
+
+func TestInitAliasRefusesNonPID1BeforeListening(t *testing.T) {
+	if os.Getpid() == 1 {
+		t.Skip("requires a non-init test process")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, name := range []string{"/init", "/usr/local/bin/cellglen-init"} {
+		var stdout, stderr bytes.Buffer
+		err := run(ctx, []string{name, "-port=0"}, &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "PID 1") {
+			t.Errorf("%s: expected PID 1 refusal, got %v", name, err)
+		}
 	}
 }
 
@@ -86,7 +102,7 @@ func TestListenFirstServeAndGracefulShutdown(t *testing.T) {
 	done := make(chan error, 1)
 	var stdout, stderr bytes.Buffer
 	go func() {
-		done <- run(ctx, []string{"-isnotfc", "-port", fmt.Sprintf("%d", port), "-cgroup-root", t.TempDir()}, &stdout, &stderr)
+		done <- run(ctx, []string{"envd", "-isnotfc", "-port", fmt.Sprintf("%d", port), "-cgroup-root", t.TempDir()}, &stdout, &stderr)
 	}()
 
 	client := &http.Client{Timeout: time.Second}

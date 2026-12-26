@@ -18,6 +18,7 @@ import (
 	"syscall"
 
 	"github.com/cwj2001/cellglen/internal/envd"
+	"github.com/cwj2001/cellglen/internal/guestinit"
 )
 
 // version is overridable at build time with -ldflags "-X main.version=...".
@@ -66,8 +67,8 @@ func parseArgs(args []string) (cliOptions, error) {
 	return opts, nil
 }
 
-func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	opts, err := parseArgs(args)
+func run(ctx context.Context, argv []string, stdout, stderr io.Writer) error {
+	opts, err := parseArgs(argv[1:])
 	if err != nil {
 		return err
 	}
@@ -76,26 +77,64 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	cfg := envd.Config{
+		Version:         version,
+		VsockPort:       uint32(opts.vsockPort),
+		VsockOnly:       opts.vsockOnly,
+		IsNotFC:         opts.isNotFC,
+		CgroupRoot:      opts.cgroupRoot,
+		Debug:           opts.debug,
+		NetworkIPRunner: guestinit.RunGuestIP,
+	}
+	initMode := guestinit.IsInit(os.Getpid(), argv[0])
+	if initMode {
+		if err := guestinit.Boot(); err != nil {
+			return err
+		}
+		root, err := os.OpenRoot("/")
+		if err != nil {
+			return err
+		}
+		spec, err := guestinit.Defaults(root, os.Environ())
+		root.Close()
+		if err != nil {
+			return fmt.Errorf("guest image defaults: %w", err)
+		}
+		cfg.DefaultUser, cfg.DefaultWorkdir, cfg.DefaultEnvs = spec.User, spec.WorkingDir, spec.Env
+		cfg.IsNotFC = true // Match init.sh: no dependency on cloud MMDS.
+	}
+
 	// Bind every requested socket before starting any background work.
-	listeners, err := envd.OpenListeners(fmt.Sprintf(":%d", opts.port), uint32(opts.vsockPort), opts.vsockOnly)
+	listeners, err := envd.OpenListeners(fmt.Sprintf(":%d", opts.port), cfg.VsockPort, cfg.VsockOnly)
 	if err != nil {
 		return err
 	}
+	if initMode && cfg.VsockPort == 0 {
+		// The device can be present without a usable AF_VSOCK transport.
+		if _, err := os.Stat("/dev/vsock"); err == nil {
+			ln, available, err := envd.TryListenVsock(envd.DefaultVsockPort)
+			if err != nil {
+				for _, bound := range listeners {
+					bound.Close()
+				}
+				return err
+			}
+			if available {
+				listeners = append(listeners, ln)
+				cfg.VsockPort = envd.DefaultVsockPort
+			}
+		}
+	}
 
-	srv := envd.NewServer(envd.Config{
-		Version:    version,
-		VsockPort:  uint32(opts.vsockPort),
-		VsockOnly:  opts.vsockOnly,
-		IsNotFC:    opts.isNotFC,
-		CgroupRoot: opts.cgroupRoot,
-		Debug:      opts.debug,
-	})
+	// Hand off in-process. envd remains PID 1 and its spawn-aware reaper
+	// never races a second wait loop for managed child exit statuses.
+	srv := envd.NewServer(cfg)
 	defer srv.Close()
 
 	if opts.debug {
 		logger := log.New(stderr, "cellglen-envd: ", log.LstdFlags)
 		for _, ln := range listeners {
-			logger.Printf("listening on %s (version=%s, isnotfc=%t)", ln.Addr().String(), version, opts.isNotFC)
+			logger.Printf("listening on %s (version=%s, isnotfc=%t)", ln.Addr().String(), version, cfg.IsNotFC)
 		}
 	}
 	return srv.Serve(ctx, listeners...)
@@ -105,7 +144,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+	if err := run(ctx, os.Args, os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
