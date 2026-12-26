@@ -43,7 +43,7 @@ func TestCheckpointGCConfig(t *testing.T) {
 	for _, tc := range []struct {
 		field, value string
 	}{
-		{"interval", `"299s"`}, {"gracePeriod", `"1h"`}, {"leaseDuration", `"-1s"`},
+		{"interval", `"299s"`}, {"gracePeriod", `"1h"`}, {"gracePeriod", `7199999999999`}, {"leaseDuration", `"-1s"`},
 		{"leaseDuration", `14999999999`}, {"leaseDuration", `"5h"`}, {"concurrency", `-1`}, {"concurrency", `65`},
 	} {
 		decoded, err := DecodeConfig([]byte(`{"checkpointGC":{"enabled":true,"` + tc.field + `":` + tc.value + `}}`))

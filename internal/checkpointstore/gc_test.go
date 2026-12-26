@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"testing"
 	"time"
@@ -26,19 +27,65 @@ func TestRunGCGracePeriod(t *testing.T) {
 	s := newS3Fixture(t).open(t)
 	for _, opts := range []GCOptions{
 		{GracePeriod: 5*time.Hour - 1, LeaseDuration: time.Hour},
-		{GracePeriod: time.Hour},
-		{GracePeriod: time.Hour - 1},
+		{GracePeriod: 2*time.Hour - time.Nanosecond},
+		{GracePeriod: time.Second},
 	} {
 		if _, err := s.RunGC(t.Context(), opts); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("unsafe sweep %+v: %v", opts, err)
 		}
 		opts.DryRun = true
-		if _, err := s.RunGC(t.Context(), opts); err != nil {
-			t.Fatalf("dry run %+v: %v", opts, err)
+		if r, err := s.RunGC(t.Context(), opts); err != nil || r.GracePeriod != opts.GracePeriod {
+			t.Fatalf("dry run %+v: %+v (%v)", opts, r, err)
 		}
 	}
-	if _, err := s.RunGC(t.Context(), GCOptions{GracePeriod: 5 * time.Hour, LeaseDuration: time.Hour}); err != nil {
-		t.Fatalf("grace equal to five leases: %v", err)
+	for _, opts := range []GCOptions{
+		{GracePeriod: 2 * time.Hour},
+		{GracePeriod: 5 * time.Hour, LeaseDuration: time.Hour},
+	} {
+		if _, err := s.RunGC(t.Context(), opts); err != nil {
+			t.Fatalf("valid sweep %+v: %v", opts, err)
+		}
+	}
+}
+
+func TestRunGCLeaseAcquisitionUsesInjectedClock(t *testing.T) {
+	f := newS3Fixture(t)
+	s := f.open(t)
+	const duration = time.Minute
+	start := time.Date(2040, 1, 2, 3, 4, 5, 0, time.FixedZone("fixture", 3600))
+	// The acquisition consumed all but the 15-second safety margin.
+	acquired := start.Add(45 * time.Second)
+	leaseKey := s.key("gc", gcLeaseName)
+	var listRequests int
+	f.mu.Lock()
+	f.beforeObjectRequest = func(r *http.Request, _ string) {
+		if r.URL.Query().Get("list-type") == "2" {
+			f.mu.Lock()
+			listRequests++
+			f.mu.Unlock()
+		}
+	}
+	f.mu.Unlock()
+	now := func() time.Time {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.puts[leaseKey] != 0 {
+			return acquired
+		}
+		return start
+	}
+	report, err := s.RunGC(t.Context(), GCOptions{LeaseDuration: duration, Now: now})
+	if !errors.Is(err, ErrGCLeaseHeld) || report.ScannedAt != start.UTC() {
+		t.Fatalf("lease aged during acquisition: %+v (%v)", report, err)
+	}
+	lease, _, err := s.readGCLease(t.Context(), leaseKey)
+	if err != nil || !lease.ExpiresAt.Equal(acquired) {
+		t.Fatalf("release did not use the injected clock: %+v (%v)", lease, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if listRequests != 0 {
+		t.Fatalf("GC started marking with no safe lease window: %d lists", listRequests)
 	}
 }
 
@@ -457,8 +504,17 @@ func TestRunGCStopsSweepingWhenLeaseExpires(t *testing.T) {
 			f := newS3Fixture(t)
 			s := f.open(t)
 			now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-			lease := s.key("gc", gcLeaseName)
+			marked := false
 			f.mu.Lock()
+			f.beforeObjectRequest = func(r *http.Request, _ string) {
+				// Multipart listing is the final mark step. Advance the clock
+				// no earlier than this, so the lease was safe at acquisition.
+				if r.URL.Query().Has("uploads") {
+					f.mu.Lock()
+					marked = true
+					f.mu.Unlock()
+				}
+			}
 			for _, data := range [][]byte{[]byte("first orphan"), []byte("second orphan")} {
 				key := s.key("archives", digest(data))
 				f.objects[key], f.lastMod[key] = data, now.Add(-2*DefaultGCGracePeriod)
@@ -467,7 +523,7 @@ func TestRunGCStopsSweepingWhenLeaseExpires(t *testing.T) {
 			r, err := s.RunGC(t.Context(), GCOptions{LeaseDuration: time.Minute, Now: func() time.Time {
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				if f.puts[lease] > 0 && len(f.deletes) >= tc.deleted {
+				if marked && len(f.deletes) >= tc.deleted {
 					return now.Add(tc.elapsed)
 				}
 				return now
@@ -477,7 +533,7 @@ func TestRunGCStopsSweepingWhenLeaseExpires(t *testing.T) {
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			if len(f.deletes) != tc.deleted || tc.elapsed == time.Minute && f.puts[lease] != 1 {
+			if len(f.deletes) != tc.deleted || tc.elapsed == time.Minute && f.puts[s.key("gc", gcLeaseName)] != 1 {
 				t.Fatal("expired lease was released or sweep continued past its deadline")
 			}
 		})
