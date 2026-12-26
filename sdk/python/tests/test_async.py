@@ -7,6 +7,7 @@ from test_contract import (
     CASES,
     DATA,
     DESCRIPTOR,
+    LOGS,
     PAUSED,
     SID,
     V1,
@@ -22,7 +23,6 @@ from cellglen import (
     HTTPError,
     PendingOperation,
     ProtocolError,
-    UnsupportedError,
 )
 
 
@@ -63,7 +63,17 @@ def test_async_retry_and_error_details(monkeypatch):
     assert sleeps == [1, 0]
 
 
-def test_async_resume_rotates_data_token_and_logs_report_501():
+@pytest.mark.parametrize("options", [{"template_id": "base"}, {"templateID": "base"}])
+def test_async_create_rejects_template_and_image_before_sending(options):
+    async def run():
+        async with client(lambda _: pytest.fail("invalid create reached the server")) as cg:
+            with pytest.raises(ValueError, match="template_id and image are mutually exclusive"):
+                await cg.create(image="example.org/base:v2", **options)
+
+    asyncio.run(run())
+
+
+def test_async_resume_rotates_data_token_and_exposes_diagnostics():
     def handler(req):
         if req.url.path == V2 + "/connect":
             return httpx.Response(200, json=DESCRIPTOR)
@@ -72,7 +82,8 @@ def test_async_resume_rotates_data_token_and_logs_report_501():
         if req.url.path == V1 + "/resume":
             return httpx.Response(200, json={**DESCRIPTOR, "envdAccessToken": "rotated"})
         if req.url.path == V2 + "/logs":
-            return httpx.Response(501, json={"code": 501, "message": "endpoint is not implemented in this CellGlen version"})
+            assert req.url.query == b"limit=1"
+            return httpx.Response(200, json=LOGS)
         assert req.url.path == "/files"
         assert req.headers["X-Access-Token"] == "rotated"
         return httpx.Response(200, content=b"restored")
@@ -83,8 +94,7 @@ def test_async_resume_rotates_data_token_and_logs_report_501():
             await box.hibernate()
             await box.resume()
             assert await box.get_file("/tmp/check") == b"restored"
-            with pytest.raises(UnsupportedError):
-                await box.logs()
+            assert (await box.logs(limit=1))["serialTail"] == ["ready"]
 
     asyncio.run(run())
 

@@ -52,7 +52,7 @@ finally:
 
 Use `await box.wait_ready()` with `AsyncSandbox`. The handle keeps its admission token across token-free polls and connects once if credentials are missing at readiness. `cg.wait_ready(sandbox_id)` only polls; it doesn't wake a suspended sandbox. Both methods wait through `queued` and `starting`, return `SandboxInfo` on `running`, and raise `CellGlenError` for other states or a missing sandbox. Inspect `.error_code` on a failed startup. The wait timeout raises `TimeoutError` without cancelling creation or changing the lease.
 
-On servers supporting image creation, use `cg.create(image="registry.example.org/team/runtime:latest")`. Other create options still use the server's JSON names. On a distributed listing, check `page.partial` and `page.unreachable_nodes` before treating missing sandboxes as deleted. Older servers default to `False` and `()`.
+On servers supporting image creation, use `cg.create(image="registry.example.org/team/runtime:latest")` **instead of** passing `template_id`. Combining `image` with `template_id` or `templateID` raises `ValueError` before sending a request. Other create options still use the server's JSON names. On a distributed listing, check `page.partial` and `page.unreachable_nodes` before treating missing sandboxes as deleted. Older servers default to `False` and `()`.
 
 ## CellGlen extensions
 
@@ -63,7 +63,7 @@ These examples use an open `cg` and a running `box`. Extensions must be enabled 
 - **Suspension and rewind:** `box.pause()` keeps a resident VM; `box.hibernate()` releases it; `box.resume()` refreshes the data token. Supply an `operation_id=` to reuse the same native suspension or resume identity after a lost reply. For rollout steps, use `box.step("before-change")`, `box.list_steps()` and `box.rewind("before-change")`. Writable attached volumes can prevent step capture and rewind.
 - **HTTP app-port tokens:** `grant = box.port_token(8080, ttl_seconds=60)`; `response = box.connect_port(8080, "/health", token=grant)`. The app must be listening and the port must be permitted by the deployment. Don't log tokens or send the management key to the data gateway.
 - **Batch:** `result = cg.batch([{"op": "create", "templateID": "python", "timeoutSeconds": 120}, {"op": "rewind", "sandboxID": box.id, "step": "before-change"}])`. Inspect each item's `.status`, `.error` and `.sandbox_id`; a successful HTTP response can contain failed items. Added sandboxes must be cleaned up by ID. Bulk writes are not automatically replayed.
-- **Logs:** `box.logs()` calls the reserved sandbox log route. The server in this release returns `501` (`UnsupportedError`); use `box.exec(...).stdout` and `.stderr` for command output. Managed template build logs are available through `cg.template_build_status(template_id, build_id, logs_offset=0)` as `.logs`, `.log_entries` and `.logs_offset`.
+- **Logs:** `box.logs()` or `cg.logs(box.id)` returns sandbox diagnostics: `sandboxID`, `state`, a list of redacted diagnostic messages in `serialTail`, and, when available, `exit` and `serialAt`. Use `box.logs(limit=10, since="2026-01-01T00:00:00Z")` to limit the serial tail and filter observations by time. `since` accepts an RFC 3339 timestamp or Unix seconds and applies to the serial snapshot as a whole, not individual lines. For command output, use `box.exec(...).stdout` and `.stderr`. Managed template build logs are available through `cg.template_build_status(template_id, build_id, logs_offset=0)` as `.logs`, `.log_entries` and `.logs_offset`.
 
 ### Fork a named step
 
@@ -93,7 +93,7 @@ The vault returns `Secret` metadata, including `.current_version`, never the val
 
 `push` takes raw tar bytes or an iterable of byte chunks (an async iterable for `AsyncSandbox`). Set `gzip=True` for gzip-compressed input. `pull` streams the **contents** of a directory directly from envd (`GET /files?format=tar`), without a guest `tar` binary or client-side extraction. On pull, `gzip=True` requests HTTP compression; the iterator still yields plain tar bytes in chunks of at most 64 KiB. For a single file use `get_file()`.
 
-Read to EOF to verify completion. Leaving the context early closes the download without draining it. Discard partial output after an error or early exit.
+Read to EOF to verify completion. Streaming tar readers can stop at the first end marker: `pull` verifies the response, gzip footer (if compressed), and any reported trailer error before releasing that marker. Leaving the context mid-archive closes the download without draining it. Discard partial output after an error or early exit.
 
 ```python
 with open("upload.tar", "rb") as src:
@@ -104,10 +104,10 @@ with box.pull("/tmp/project") as chunks, open("download.tar", "wb") as dst:
         dst.write(chunk)
 ```
 
-Use `async with box.pull(...) as chunks:` and `async for chunk in chunks:` in async code. File and exec calls accept `username=`; the image's envd default is used when omitted.
+Use `async with box.pull(...) as chunks:` and `async for chunk in chunks:` in async code. File and exec calls accept `username=`; the image's envd default is used when omitted. For a positive `exec(timeout_ms=...)`, the SDK allows at least the command timeout plus five seconds for the HTTP read so envd can return `timed_out=True`. Longer or unlimited read timeouts are preserved.
 
 When extracting guest-generated archives on the host, pass `filter="data"` to `tarfile.TarFile.extractall()`.
 
 ### HTTP errors and retries
 
-Catch `CellGlenError` for SDK errors; HTTP failures expose `.status_code`, `.error_code`, `.hint` and `.body` (parsed JSON or raw bytes). Ordinary GETs, read-only checkpoint plans, and creates with an explicit `idempotency_key=` retry `429` and `503` at most twice by default. A valid `Retry-After` is honored up to the configured delay budget; a longer one makes the call fail without retrying early. If the header is missing or invalid, the SDK uses bounded exponential backoff. Streaming transfers, commands, and other mutations are not automatically replayed. Set `max_retries=0` to disable retries.
+Catch `CellGlenError` for SDK errors; HTTP failures expose `.status_code`, `.error_code`, `.hint` and `.body` (parsed JSON or raw bytes). Ordinary GETs, read-only checkpoint plans, and creates with an explicit `idempotency_key=` retry transport failures (including interrupted buffered reads), `429`, and `503` at most twice in total by default. A valid `Retry-After` is honored up to the configured delay budget; a longer one makes the call fail without retrying early. If the header is missing or invalid, the SDK uses bounded exponential backoff. Streaming transfers, commands, and other mutations are not automatically replayed. Set `max_retries=0` to disable retries.

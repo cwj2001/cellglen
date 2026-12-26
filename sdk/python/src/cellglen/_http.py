@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -172,10 +172,13 @@ class _HTTPBase:
             return self.data_url + path, headers or {}
         return self.base_url + path, {"X-API-KEY": self.api_key, **(headers or {})}
 
-    def _delay(self, response: httpx.Response, attempt: int, retry: bool, deadline: float | None) -> float | None:
-        if not retry or attempt >= self.max_retries or response.status_code not in (429, 503):
+    def _delay(self, response: httpx.Response | None, attempt: int, retry: bool,
+               deadline: float | None) -> float | None:
+        if not retry or attempt >= self.max_retries:
             return None
-        delay = _retry_after(response.headers.get("Retry-After"))
+        if response is not None and response.status_code not in (429, 503):
+            return None
+        delay = _retry_after(response.headers.get("Retry-After")) if response is not None else None
         if delay is not None:
             if delay > self.max_retry_delay:
                 return None  # Do not retry earlier than the server allows.
@@ -195,30 +198,38 @@ class HTTP(_HTTPBase):
     @contextmanager
     def stream(self, method: str, path: str, *, data: bool = False, retry: bool = False,
                accept_redirects: bool = False, headers: dict[str, str] | None = None,
-               deadline: float | None = None, **kwargs: Any):
+               deadline: float | None = None, buffered: bool = False, **kwargs: Any):
         url, headers = self._target(path, data, headers)
-        try:
+        # Keep the successful response open, but never retry once handed to the caller.
+        with ExitStack() as stack:
             attempt = 0
             while True:
                 if deadline is not None:
                     kwargs["timeout"] = _bounded_timeout(self.client.timeout, deadline)
-                with self.client.stream(method, url, headers=headers, **kwargs) as response:
+                try:
+                    response = stack.enter_context(self.client.stream(method, url, headers=headers, **kwargs))
                     if response.is_success or (accept_redirects and response.is_redirect):
-                        yield response
-                        return
+                        if buffered:
+                            response.read()
+                        break
                     delay = self._delay(response, attempt, retry, deadline)
                     if delay is None:
+                        retry = False  # A failed error-body read must not bypass Retry-After.
                         response.read()
                         raise _http_error(response)
+                except httpx.RequestError as exc:
+                    delay = self._delay(None, attempt, retry, deadline)
+                    if delay is None:
+                        raise _transport_error(exc, deadline) from exc
+                stack.close()
                 attempt += 1
                 time.sleep(delay)
-        except httpx.RequestError as exc:
-            raise _transport_error(exc, deadline) from exc
+            yield response
 
     def request(self, method: str, path: str, *, retry: bool | None = None,
                 **kwargs: Any) -> httpx.Response:
-        with self.stream(method, path, retry=method == "GET" if retry is None else retry, **kwargs) as response:
-            response.read()
+        retry = method == "GET" if retry is None else retry
+        with self.stream(method, path, retry=retry, buffered=True, **kwargs) as response:
             return response
 
 
@@ -233,28 +244,35 @@ class AsyncHTTP(_HTTPBase):
     @asynccontextmanager
     async def stream(self, method: str, path: str, *, data: bool = False, retry: bool = False,
                      accept_redirects: bool = False, headers: dict[str, str] | None = None,
-                     deadline: float | None = None, **kwargs: Any):
+                     deadline: float | None = None, buffered: bool = False, **kwargs: Any):
         url, headers = self._target(path, data, headers)
-        try:
+        async with AsyncExitStack() as stack:
             attempt = 0
             while True:
                 if deadline is not None:
                     kwargs["timeout"] = _bounded_timeout(self.client.timeout, deadline)
-                async with self.client.stream(method, url, headers=headers, **kwargs) as response:
+                try:
+                    response = await stack.enter_async_context(self.client.stream(method, url, headers=headers, **kwargs))
                     if response.is_success or (accept_redirects and response.is_redirect):
-                        yield response
-                        return
+                        if buffered:
+                            await response.aread()
+                        break
                     delay = self._delay(response, attempt, retry, deadline)
                     if delay is None:
+                        retry = False
                         await response.aread()
                         raise _http_error(response)
+                except httpx.RequestError as exc:
+                    delay = self._delay(None, attempt, retry, deadline)
+                    if delay is None:
+                        raise _transport_error(exc, deadline) from exc
+                await stack.aclose()
                 attempt += 1
                 await asyncio.sleep(delay)
-        except httpx.RequestError as exc:
-            raise _transport_error(exc, deadline) from exc
+            yield response
 
     async def request(self, method: str, path: str, *, retry: bool | None = None,
                       **kwargs: Any) -> httpx.Response:
-        async with self.stream(method, path, retry=method == "GET" if retry is None else retry, **kwargs) as response:
-            await response.aread()
+        retry = method == "GET" if retry is None else retry
+        async with self.stream(method, path, retry=retry, buffered=True, **kwargs) as response:
             return response

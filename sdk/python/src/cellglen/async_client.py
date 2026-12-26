@@ -20,7 +20,14 @@ from .models import (
     TemplateInfo,
     Volume,
 )
-from .sandbox import AsyncSandbox, ready_deadline, ready_delay, sandbox_page, segment
+from .sandbox import (
+    AsyncSandbox,
+    create_body,
+    ready_deadline,
+    ready_delay,
+    sandbox_page,
+    segment,
+)
 from .sandbox import present as _present
 
 
@@ -46,7 +53,7 @@ class AsyncCellGlenClient:
                 idempotency_key: str | None = None, respond_async: bool = False,
                 **options: Any) -> AsyncSandbox:
         """Create a sandbox. Extra options use the server's exact JSON keys."""
-        body = {**options, **_present(templateID=template_id, image=image, timeout=timeout)}
+        body = create_body(template_id, image, timeout, options)
         headers = _present(**{"Idempotency-Key": idempotency_key,
                               "Prefer": "respond-async" if respond_async else None})
         r = await self._http.request("POST", "/v2/sandboxes", json=body, headers=headers,
@@ -263,6 +270,7 @@ class AsyncCellGlenClient:
         r = await self._http.request("POST", path, json=_present(ttlSeconds=ttl_seconds))
         return PortToken.from_dict(json_body(r))
 
-    async def logs(self, sandbox_id: str) -> Any:
-        r = await self._http.request("GET", f"/v2/sandboxes/{segment(sandbox_id)}/logs")
-        return json_body(r)
+    async def logs(self, sandbox_id: str, *, limit: int | None = None, since: str | int | None = None) -> JSON:
+        r = await self._http.request("GET", f"/v2/sandboxes/{segment(sandbox_id)}/logs",
+                                     params=_present(limit=limit, since=since))
+        return json_object(r)
