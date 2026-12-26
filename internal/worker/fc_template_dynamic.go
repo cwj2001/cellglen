@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 )
@@ -17,12 +16,7 @@ type DynamicTemplateEngine interface {
 	UnregisterTemplate(id string) error
 }
 
-var _ DynamicTemplateEngine = (*Firecracker)(nil)
-
 func (f *Firecracker) RegisterTemplate(ctx context.Context, spec TemplateConfig) (TemplateMetadata, error) {
-	if len(spec.ID) > 64 || core.IsSnapshotID(spec.ID) {
-		return TemplateMetadata{}, errors.New("invalid Firecracker template identifier")
-	}
 	if err := ValidateTemplatesFields(Config{Templates: []TemplateConfig{spec}}, true); err != nil {
 		return TemplateMetadata{}, err
 	}
@@ -80,38 +74,64 @@ func (f *Firecracker) RegisterTemplate(ctx context.Context, spec TemplateConfig)
 	f.tplUpdateMu.Lock()
 	defer func() {
 		f.tplUpdateMu.Unlock()
-		f.releaseTemplate(retire)
+		f.reclaimTemplate(retire)
 	}()
 	if err := ctx.Err(); err != nil {
 		return TemplateMetadata{}, err
 	}
-	f.tplMu.RLock()
-	_, replacing := f.dynamicTemplates[spec.ID]
-	count := len(f.dynamicTemplates) + len(c.Templates)
-	if len(c.Templates) == 0 && f.template != "" {
-		count++
-	}
-	f.tplMu.RUnlock()
-	if !replacing && count >= MaxTemplates {
-		return TemplateMetadata{}, errors.New("Firecracker template catalog is full")
+	if err := f.checkTemplateCatalogSlot(spec.ID); err != nil {
+		return TemplateMetadata{}, err
 	}
 	if err = publishFCTemplateDirWithQuota(c.Home, spec.Dir, &entry, resources); err != nil {
 		return TemplateMetadata{}, err
 	}
 	f.tplMu.Lock()
-	entry.cache = f.referenceTemplateLocked(entry)
+	size, _ := fcTemplateCacheBytes(entry.manifest)
+	entry.cache = f.templateCacheLocked(entry.identity, size)
 	if err = ctx.Err(); err != nil {
 		retire = entry.cache
 		f.tplMu.Unlock()
 		return TemplateMetadata{}, err
 	}
-	retire = f.dynamicTemplates[spec.ID].cache
+	retire = f.registerTemplateLocked(entry)
+	f.tplMu.Unlock()
+	return fcTemplateMetadata(entry), nil
+}
+
+// checkTemplateCatalogSlot is called with tplUpdateMu held.
+func (f *Firecracker) checkTemplateCatalogSlot(id string) error {
+	f.tplMu.RLock()
+	defer f.tplMu.RUnlock()
+	_, replacing := f.dynamicTemplates[id]
+	count := len(f.dynamicTemplates) + len(f.w.config.Templates)
+	if len(f.w.config.Templates) == 0 && f.template != "" {
+		count++
+	}
+	if !replacing && count >= MaxTemplates {
+		return errors.New("Firecracker template catalog is full")
+	}
+	return nil
+}
+
+func (f *Firecracker) registerTemplateLocked(entry fcValidatedTemplate) *fcTemplateCache {
 	if f.dynamicTemplates == nil {
 		f.dynamicTemplates = make(map[string]fcValidatedTemplate)
 	}
-	f.dynamicTemplates[spec.ID] = entry
-	f.tplMu.Unlock()
-	return fcTemplateMetadata(entry), nil
+	old := f.dynamicTemplates[entry.id].cache
+	f.dynamicTemplates[entry.id] = entry
+	if entry.cache.aliases == nil {
+		entry.cache.aliases = make(map[string]struct{})
+	}
+	entry.cache.aliases[entry.id] = struct{}{}
+	f.touchTemplateLocked(entry.cache)
+	if old == nil || old == entry.cache {
+		return nil
+	}
+	delete(old.aliases, entry.id)
+	if old.idle() {
+		return old
+	}
+	return nil
 }
 
 func (f *Firecracker) UnregisterTemplate(id string) error {
@@ -121,13 +141,20 @@ func (f *Firecracker) UnregisterTemplate(id string) error {
 	f.tplUpdateMu.Lock()
 	f.tplMu.Lock()
 	entry, ok := f.dynamicTemplates[id]
-	delete(f.dynamicTemplates, id)
+	var retire *fcTemplateCache
+	if ok {
+		delete(f.dynamicTemplates, id)
+		delete(entry.cache.aliases, id)
+		if entry.cache.idle() {
+			retire = entry.cache
+		}
+	}
 	f.tplMu.Unlock()
 	f.tplUpdateMu.Unlock()
 	if !ok {
 		return errors.New("unknown Firecracker template")
 	}
-	f.releaseTemplate(entry.cache)
+	f.reclaimTemplate(retire)
 	return nil
 }
 
@@ -139,14 +166,10 @@ func (f *Firecracker) RetireTemplateCache(identity string) {
 	if !validSHA256(identity) {
 		return
 	}
-	entry := fcValidatedTemplate{
-		identity: identity,
-		cacheDir: filepath.Join(f.w.config.Home, "snapshots", fcTemplateBasePrefix+identity),
-	}
 	f.tplMu.Lock()
-	cache := f.referenceTemplateLocked(entry)
+	cache := f.templateCacheLocked(identity, 0)
 	f.tplMu.Unlock()
-	f.releaseTemplate(cache)
+	f.reclaimTemplate(cache)
 }
 
 func (f *Firecracker) registeredTemplate(id string) (fcValidatedTemplate, bool) {

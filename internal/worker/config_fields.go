@@ -5,11 +5,19 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"regexp"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 )
 
 const maxFirecrackerVCPUs = 32
+
+var templateIdentifier = regexp.MustCompile(`^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}|tpl-[0-9a-f]{64})$`)
+
+func validTemplateID(id string) bool {
+	return templateIdentifier.MatchString(id) && !core.IsSnapshotID(id)
+}
 
 // ValidateConfigFields checks a worker declaration without opening its files
 // or resource authority.
@@ -42,7 +50,7 @@ func ValidateTemplatesFields(c Config, requirePaths bool) error {
 	seenIDs := make(map[string]bool, len(c.Templates))
 	seenDirs := make(map[string]bool, len(c.Templates))
 	for _, t := range c.Templates {
-		if !identifier.MatchString(t.ID) {
+		if !validTemplateID(t.ID) {
 			return errors.New("invalid Firecracker template identifier")
 		}
 		if seenIDs[t.ID] {

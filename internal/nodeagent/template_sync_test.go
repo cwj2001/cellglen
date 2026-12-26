@@ -525,6 +525,7 @@ func TestTemplateSyncV3CacheIntegrity(t *testing.T) {
 	_, err = templatebuild.UnpackBundle(ctx, rc, bundle, dir)
 	mustOK(t, errors.Join(err, rc.Close()))
 	mustOK(t, validateCachedTemplate(ctx, dir, bundle))
+	mustOK(t, os.Chmod(filepath.Join(dir, "rootfs.ext4"), 0600))
 	root, err := os.OpenFile(filepath.Join(dir, "rootfs.ext4"), os.O_WRONLY, 0)
 	mustOK(t, err)
 	_, err = root.WriteAt([]byte{1}, 4096)
@@ -549,6 +550,7 @@ func TestTemplateSyncRevalidatesExistingCache(t *testing.T) {
 	mustOK(t, err)
 	altered := slices.Clone(original)
 	altered[len(altered)/2] ^= 1
+	mustOK(t, os.Chmod(app, 0600))
 	mustOK(t, os.WriteFile(app, altered, 0600))
 	_, err = f.agent.SyncTemplate(ctx, req)
 	requireTemplateCode(t, err, "template_cache_invalid")

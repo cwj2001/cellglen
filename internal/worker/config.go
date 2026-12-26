@@ -15,7 +15,7 @@ import (
 
 // MaxTemplates caps the number of validated templates a single node may hold,
 // matching nodeagent.PlacementMaxCatalogEntries.
-const MaxTemplates = 32
+const MaxTemplates = 4096
 
 // TemplateConfig declares one operator-built pristine Firecracker template on a
 // node. ID is the logical template identifier; Dir is a canonical absolute path

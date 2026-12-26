@@ -51,7 +51,7 @@ type fcCheckpointDescriptor struct {
 const fcDescriptorName = "descriptor.json"
 
 func (d fcCheckpointDescriptor) valid() bool {
-	if d.Schema != fcCheckpointFormat || !identifier.MatchString(d.SourceID) || len(d.CaptureID) != 32 || (d.TemplateID != "" && !identifier.MatchString(d.TemplateID)) || len(d.Sizes) != len(fcCheckpointFiles) {
+	if d.Schema != fcCheckpointFormat || !identifier.MatchString(d.SourceID) || len(d.CaptureID) != 32 || (d.TemplateID != "" && !validTemplateID(d.TemplateID)) || len(d.Sizes) != len(fcCheckpointFiles) {
 		return false
 	}
 	if d.LifecycleHooks != "" {
@@ -229,9 +229,7 @@ func (f *Firecracker) pinTemplateForBase(baseSnapshotID, templateID string, runt
 		}
 		digest, err := entry.manifest.Identity()
 		if err == nil && digest == identity {
-			if entry.cache != nil {
-				entry.cache.refs++
-			}
+			f.pinTemplateCacheLocked(entry.cache)
 			return entry, true
 		}
 	}

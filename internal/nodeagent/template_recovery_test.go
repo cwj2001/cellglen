@@ -394,8 +394,10 @@ func TestTemplateRecoveryIsolatesLostOrCorruptCachesAndReplaysReplacement(t *tes
 			mustOK(t, err)
 			mustOK(t, os.RemoveAll(dir))
 		case "corrupt":
+			mustOK(t, os.Chmod(filepath.Join(dir, "snapshot.mem"), 0600))
 			mustOK(t, os.WriteFile(filepath.Join(dir, "snapshot.mem"), []byte("damaged"), 0600))
 		case "launch":
+			mustOK(t, os.Chmod(filepath.Join(dir, "manifest.json"), 0600))
 			mustOK(t, os.WriteFile(filepath.Join(dir, "manifest.json"), []byte("{}"), 0600))
 		case "kept":
 			replacement = req

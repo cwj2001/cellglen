@@ -556,6 +556,17 @@ func validDiskCacheKey(key string) bool {
 // Re-reserving an already-committed template key with identical owner/kind/bounds
 // is idempotent and does not double-charge the cache budget.
 func (n *NodeResources) ReserveCache(ctx context.Context, key string, kind DiskCacheKind, owner string, bytes, inodes int64) (*DiskCacheClaim, error) {
+	return n.reserveCache(ctx, key, kind, owner, bytes, inodes, false)
+}
+
+// Physical template caches retain their original quota key on upgrade. The
+// optional launch manifest can increase its metadata overhead, but another
+// alias must never shrink or double-charge the existing cache.
+func (n *NodeResources) reservePhysicalTemplateCache(ctx context.Context, home, identity string, bytes int64) (*DiskCacheClaim, error) {
+	return n.reserveCache(ctx, "template:"+identity, DiskCacheTemplate, home, bytes, DefaultTemplateCacheHostInodes, true)
+}
+
+func (n *NodeResources) reserveCache(ctx context.Context, key string, kind DiskCacheKind, owner string, bytes, inodes int64, physicalTemplate bool) (*DiskCacheClaim, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -579,14 +590,20 @@ func (n *NodeResources) ReserveCache(ctx context.Context, key string, kind DiskC
 	// Idempotent reuse check for already-committed immutable entries (e.g. template cache on restart).
 	var existingKind, existingOwner, existingPhase string
 	var existingBytes, existingInodes int64
+	demandBytes, demandInodes := bytes, inodes
+	grow := false
 	err := n.db.QueryRow("SELECT kind,owner,bytes,inodes,phase FROM disk_cache WHERE key=?", key).Scan(&existingKind, &existingOwner, &existingBytes, &existingInodes, &existingPhase)
 	if err == nil {
-		if kind == DiskCacheTemplate && existingPhase == "committed" && existingKind == string(kind) && existingOwner == owner && existingBytes == bytes && existingInodes == inodes {
-			return &DiskCacheClaim{node: n, key: key, kind: kind, owner: owner, bytes: bytes, inodes: inodes, reused: true, committed: true}, nil
+		reusable := kind == DiskCacheTemplate && existingPhase == "committed" && existingKind == string(kind) && existingOwner == owner && existingInodes == inodes
+		if reusable && (existingBytes == bytes || physicalTemplate && existingBytes > bytes) {
+			return &DiskCacheClaim{node: n, key: key, kind: kind, owner: owner, bytes: existingBytes, inodes: inodes, reused: true, committed: true}, nil
 		}
-		return nil, fmt.Errorf("%w: disk cache key %q already has active or unsettled custody (%s)", ErrResourceUnavailable, key, existingPhase)
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+		if !reusable || !physicalTemplate {
+			return nil, fmt.Errorf("%w: disk cache key %q already has active or unsettled custody (%s)", ErrResourceUnavailable, key, existingPhase)
+		}
+		grow = true
+		demandBytes, demandInodes = bytes-existingBytes, 0
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		n.latchLedgerErrLocked(err)
 		return nil, err
 	}
@@ -613,21 +630,26 @@ func (n *NodeResources) ReserveCache(ctx context.Context, key string, kind DiskC
 		return nil, fmt.Errorf("%w: cache request exceeds configured host cache budget", ErrResourceUnavailable)
 	}
 	availBytes, availInodes := prospectiveCacheBudget(n.cfg.Disk, n.frame.disk, n.committedCacheBytes, n.committedCacheInodes, n.unconsumedDiskBytes, n.unconsumedDiskInodes)
-	if bytes > availBytes {
+	if demandBytes > availBytes {
 		return nil, fmt.Errorf("%w: insufficient host cache or physical disk byte budget", ErrResourceUnavailable)
 	}
-	if inodes > availInodes {
+	if demandInodes > availInodes {
 		return nil, fmt.Errorf("%w: insufficient host cache or physical inode budget", ErrResourceUnavailable)
 	}
-	if _, err = n.db.Exec("INSERT INTO disk_cache(key,kind,owner,bytes,inodes,allocated_bytes,allocated_inodes,phase,reason) VALUES(?,?,?,?,?,0,0,'reserving','')", key, string(kind), owner, bytes, inodes); err != nil {
+	if grow {
+		_, err = n.db.Exec("UPDATE disk_cache SET bytes=? WHERE key=?", bytes, key)
+	} else {
+		_, err = n.db.Exec("INSERT INTO disk_cache(key,kind,owner,bytes,inodes,allocated_bytes,allocated_inodes,phase,reason) VALUES(?,?,?,?,?,0,0,'reserving','')", key, string(kind), owner, bytes, inodes)
+	}
+	if err != nil {
 		n.latchLedgerErrLocked(err)
 		return nil, err
 	}
-	n.committedCacheBytes = saturatingAdd(n.committedCacheBytes, bytes)
-	n.committedCacheInodes = saturatingAdd(n.committedCacheInodes, inodes)
-	n.unconsumedDiskBytes = saturatingAdd(n.unconsumedDiskBytes, bytes)
-	n.unconsumedDiskInodes = saturatingAdd(n.unconsumedDiskInodes, inodes)
-	return &DiskCacheClaim{node: n, key: key, kind: kind, owner: owner, bytes: bytes, inodes: inodes}, nil
+	n.committedCacheBytes = saturatingAdd(n.committedCacheBytes, demandBytes)
+	n.committedCacheInodes = saturatingAdd(n.committedCacheInodes, demandInodes)
+	n.unconsumedDiskBytes = saturatingAdd(n.unconsumedDiskBytes, demandBytes)
+	n.unconsumedDiskInodes = saturatingAdd(n.unconsumedDiskInodes, demandInodes)
+	return &DiskCacheClaim{node: n, key: key, kind: kind, owner: owner, bytes: bytes, inodes: inodes, reused: grow, committed: grow}, nil
 }
 
 // Shrink lowers the cache byte reservation to the actual footprint (at least one

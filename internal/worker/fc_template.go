@@ -201,31 +201,106 @@ func validateFCCache(dir string, expected fctemplate.Manifest) error {
 	if actual != expected {
 		return errors.New("Firecracker cached template identity mismatch")
 	}
-	// Reuse the artifact validation hashes only for the same settled inodes.
-	files := [...]struct {
-		path, digest string
-		before       fcFileStamp
-		cacheable    bool
-	}{
-		{path: filepath.Join(dir, "snapshot.mem"), digest: expected.SnapshotMemSHA256},
-		{path: filepath.Join(dir, "rootfs.ext4"), digest: expected.RootfsSHA256},
+	return validateTemplateArtifacts(context.Background(), dir, expected)
+}
+
+type fcTemplateArtifact struct {
+	name   string
+	bytes  int64
+	digest string
+}
+
+func templateRestoreArtifacts(m fctemplate.Manifest) [3]fcTemplateArtifact {
+	return [3]fcTemplateArtifact{
+		{"rootfs.ext4", m.RootfsBytes, m.RootfsSHA256},
+		{"snapshot.mem", m.SnapshotMemBytes, m.SnapshotMemSHA256},
+		{"snapshot.state", m.SnapshotStateBytes, m.SnapshotStateSHA256},
 	}
-	stamp := func(path string) (fcFileStamp, bool) {
-		var s unix.Stat_t
-		if unix.Lstat(path, &s) != nil {
-			return fcFileStamp{}, false
+}
+
+func templateFileStamp(path string) (fcFileStamp, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return fcFileStamp{}, &os.PathError{Op: "lstat", Path: path, Err: err}
+	}
+	stamp, ok := fcStampFromStat(&st)
+	if !ok {
+		return fcFileStamp{}, fmt.Errorf("invalid Firecracker template artifact %q", filepath.Base(path))
+	}
+	return stamp, nil
+}
+
+type fcTemplateArtifactStamps [3]fcFileStamp
+
+func templateArtifactStamps(dir string, m fctemplate.Manifest) (fcTemplateArtifactStamps, error) {
+	var stamps fcTemplateArtifactStamps
+	for i, a := range templateRestoreArtifacts(m) {
+		stamp, err := templateFileStamp(filepath.Join(dir, a.name))
+		if err != nil {
+			return stamps, err
 		}
-		return fcStampFromStat(&s)
+		if stamp.size != a.bytes || stamp.uid != uint32(os.Geteuid()) || stamp.mode&0022 != 0 {
+			return stamps, fmt.Errorf("invalid Firecracker template artifact %q", a.name)
+		}
+		stamps[i] = stamp
 	}
-	for i := range files {
-		files[i].before, files[i].cacheable = stamp(files[i].path)
-	}
-	if err := expected.ValidateArtifacts(dir); err != nil {
+	return stamps, nil
+}
+
+func validateTemplateArtifacts(ctx context.Context, dir string, m fctemplate.Manifest) error {
+	stamps, err := templateArtifactStamps(dir, m)
+	if err != nil {
 		return err
 	}
-	for _, file := range files {
-		if after, ok := stamp(file.path); ok && file.cacheable && file.before == after && fcStampSettled(after, time.Now()) {
-			fcVerifiedDigestCache.store(after, expected.Schema == fctemplate.SchemaV3, file.digest)
+	chunked := m.Schema == fctemplate.SchemaV3
+	for i, a := range templateRestoreArtifacts(m) {
+		if digest, ok := fcVerifiedDigestCache.load(stamps[i], chunked); !ok || digest != a.digest {
+			if err := m.ValidateArtifactsContext(ctx, dir); err != nil {
+				return err
+			}
+			return rememberTemplateStamps(dir, m, stamps)
+		}
+	}
+	return nil
+}
+
+// Start the cache witness at the post-chmod inode. Waiting out the kernel's
+// timestamp resolution here lets the very first alias skip an artifact reread.
+func settleTemplateStamps(ctx context.Context, stamps fcTemplateArtifactStamps) error {
+	now := time.Now()
+	var wait time.Duration
+	for _, s := range stamps {
+		for _, stamp := range [...]time.Time{time.Unix(s.mtimSec, s.mtimNs), time.Unix(s.ctimSec, s.ctimNs)} {
+			if !stamp.After(now) {
+				wait = max(wait, fcDigestCacheMinAge-now.Sub(stamp))
+			}
+		}
+	}
+	if wait <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
+}
+
+func rememberTemplateStamps(dir string, m fctemplate.Manifest, before fcTemplateArtifactStamps) error {
+	after, err := templateArtifactStamps(dir, m)
+	if err != nil {
+		return err
+	}
+	if before != after {
+		return errors.New("Firecracker template artifacts changed during validation")
+	}
+	chunked, now := m.Schema == fctemplate.SchemaV3, time.Now()
+	for i, a := range templateRestoreArtifacts(m) {
+		if fcStampSettled(after[i], now) {
+			fcVerifiedDigestCache.store(after[i], chunked, a.digest)
 		}
 	}
 	return nil
@@ -370,11 +445,14 @@ func reconcileFCTemplateCache(home string, specs []TemplateConfig, static []fcVa
 			}
 		}
 		if err == nil {
-			bytes, err := fcTemplateCacheBytes(manifest)
-			if err != nil || bytes != claim.bytes || claim.inodes != DefaultTemplateCacheHostInodes {
+			bytes, inodes, err := fcPublishedTemplateFootprint(path, manifest)
+			if err != nil || claim.bytes < bytes || claim.inodes != DefaultTemplateCacheHostInodes {
 				return errors.New("interrupted Firecracker cache reservation does not match template")
 			}
-			if err := claim.Commit(0, fcTemplateAllocatedInodes); err != nil {
+			if err := clearFCPublishedStageMarker(path); err != nil {
+				return err
+			}
+			if err := claim.Commit(0, inodes); err != nil {
 				return err
 			}
 			continue
@@ -399,6 +477,56 @@ func reconcileFCTemplateCache(home string, specs []TemplateConfig, static []fcVa
 		}
 	}
 	return nil
+}
+
+func fcPublishedTemplateFootprint(dir string, m fctemplate.Manifest) (bytes, inodes int64, err error) {
+	inodes = fcTemplateAllocatedInodes
+	for _, a := range templateRestoreArtifacts(m) {
+		var ok bool
+		bytes, ok = addInt64Checked(bytes, a.bytes)
+		if !ok {
+			return 0, 0, errors.New("Firecracker template footprint overflows int64")
+		}
+	}
+	for _, name := range [...]string{"template.json", "manifest.json"} {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if name == "manifest.json" && os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return 0, 0, err
+		}
+		if !info.Mode().IsRegular() {
+			return 0, 0, errors.New("invalid Firecracker cache metadata")
+		}
+		var ok bool
+		bytes, ok = addInt64Checked(bytes, info.Size())
+		if !ok {
+			return 0, 0, errors.New("Firecracker template footprint overflows int64")
+		}
+		if name == "manifest.json" {
+			inodes++
+		}
+	}
+	return bytes, inodes, nil
+}
+
+func clearFCPublishedStageMarker(dir string) error {
+	path := filepath.Join(dir, fcTemplateStageMarker)
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != 0 {
+		return errors.New("invalid Firecracker template stage marker")
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	return syncFCPath(dir)
 }
 
 type fcTemplatePublication struct {
@@ -429,7 +557,7 @@ func publishFCTemplatesWithQuota(home string, jobs []fcTemplatePublication, reso
 			var size int64
 			size, reserveErr = fcTemplateCacheBytes(t.manifest)
 			if reserveErr == nil {
-				jobs[i].claim, reserveErr = resources.ReserveCache(context.Background(), "template:"+t.identity, DiskCacheTemplate, home, size, DefaultTemplateCacheHostInodes)
+				jobs[i].claim, reserveErr = resources.reservePhysicalTemplateCache(context.Background(), home, t.identity, size)
 			}
 			if reserveErr != nil {
 				jobs = jobs[:i]
@@ -499,15 +627,8 @@ func (job *fcTemplatePublication) publish(dir *os.File, resources *NodeResources
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	staging, err = os.MkdirTemp(parent, fcTemplateStagePrefix)
+	staging, err = newFCTemplateStage(parent)
 	if err != nil {
-		return err
-	}
-	if err = os.WriteFile(filepath.Join(staging, fcTemplateStageMarker), nil, 0600); err != nil {
-		_ = os.Remove(staging) // No marker to reclaim an empty directory if creation failed.
-		return err
-	}
-	if err = syncFCPath(staging); err != nil {
 		return err
 	}
 	for _, name := range []string{"rootfs.ext4", "snapshot.mem", "snapshot.state"} {
@@ -564,7 +685,7 @@ func (job *fcTemplatePublication) publish(dir *os.File, resources *NodeResources
 		created = true
 		staging = ""
 		// Keep the marker until the staging name is gone.
-		if err = os.Remove(filepath.Join(dest, fcTemplateStageMarker)); err != nil {
+		if err = clearFCPublishedStageMarker(dest); err != nil {
 			return err
 		}
 	}
