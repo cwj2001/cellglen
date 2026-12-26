@@ -297,7 +297,7 @@ func TestAgentObservabilityOperations(t *testing.T) {
 
 func TestAgentObservabilitySinkOwnershipAndValidation(t *testing.T) {
 	t.Run("direct", func(t *testing.T) { testAgentEventSink(t, "") })
-	t.Run("durable", func(t *testing.T) { testAgentEventSink(t, t.TempDir()) })
+	t.Run("durable", func(t *testing.T) { testAgentEventSink(t, filepath.Join(t.TempDir(), "outbox")) })
 }
 
 func testAgentEventSink(t *testing.T, outboxDir string) {

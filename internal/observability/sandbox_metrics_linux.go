@@ -30,40 +30,20 @@ type sandboxMetricsJSONL struct {
 }
 
 func openSandboxMetricsJSONL(path string, maxBytes int64, maxBackups int) (_ *sandboxMetricsJSONL, resultErr error) {
-	// Pin the directory without traversing a symlink, including in ancestors.
-	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	dir, err := openTelemetryDir(filepath.Dir(path), false)
 	if err != nil {
 		return nil, err
 	}
-	parent, name := filepath.Split(path)
-	var st unix.Stat_t
-	uid := uint32(os.Geteuid())
-	if parent != "/" {
-		for _, component := range strings.Split(strings.Trim(parent, "/"), "/") {
-			if unix.Fstat(fd, &st) != nil || st.Uid != 0 && st.Uid != uid || st.Mode&0022 != 0 && st.Mode&unix.S_ISVTX == 0 {
-				unix.Close(fd)
-				return nil, errors.New("sandbox metrics requires trusted ancestor directory ownership and permissions")
-			}
-			next, openErr := unix.Openat(fd, component, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-			unix.Close(fd)
-			if openErr != nil {
-				return nil, openErr
-			}
-			fd = next
-		}
-	}
-	b := &sandboxMetricsJSONL{refs: 1, dir: os.NewFile(uintptr(fd), parent), name: name, maxBytes: maxBytes, maxBackups: maxBackups}
+	name := filepath.Base(path)
+	b := &sandboxMetricsJSONL{refs: 1, dir: dir, name: name, maxBytes: maxBytes, maxBackups: maxBackups}
 	defer func() {
 		if resultErr != nil {
 			_ = b.close()
 		}
 	}()
-	if unix.Fstat(fd, &st) != nil || st.Mode&0777 != 0700 || st.Uid != uid {
-		return nil, errors.New("sandbox metrics requires an owned private directory with mode 0700")
-	}
 	// Rotation spans multiple entries. Lock the directory for the sink's whole
 	// lifetime so another local writer cannot invalidate the retention bound.
-	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return nil, err
 	}
 	prefix := name + "."
