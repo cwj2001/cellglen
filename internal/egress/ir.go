@@ -75,18 +75,100 @@ type ARPChainIR struct {
 	Gateway4 netip.Addr
 }
 
+func isNFTIPv6(a netip.Addr) bool {
+	return a.Is6() && !a.Is4In6() && a.Zone() == ""
+}
+
+// ValidateHeader checks the compiler version and addresses read by either
+// adapter. Each adapter checks sets and allow rules as it walks them.
+func (ir *NamespaceIR) ValidateHeader() error {
+	if ir == nil {
+		return fmt.Errorf("missing compiled namespace IR")
+	}
+	if ir.CompilerVersion != CompilerVersion {
+		return fmt.Errorf("unsupported namespace compiler version %d", ir.CompilerVersion)
+	}
+	if !ir.Guest.Guest4.Is4() {
+		return fmt.Errorf("namespace guest requires an IPv4 address")
+	}
+	if !ir.ARP.Guest4.Is4() || !ir.ARP.Gateway4.Is4() {
+		return fmt.Errorf("namespace ARP requires IPv4 guest and gateway addresses")
+	}
+	if ir.IPv6 {
+		if !isNFTIPv6(ir.Guest.Guest6) {
+			return fmt.Errorf("namespace guest requires an IPv6 address")
+		}
+		for _, n := range []struct {
+			name     string
+			neighbor *NeighborChainIR
+		}{
+			{"guest", ir.Neighbor},
+			{"uplink", ir.UplinkNeighbor},
+		} {
+			if n.neighbor == nil {
+				return fmt.Errorf("missing namespace %s neighbor chain", n.name)
+			}
+			if !isNFTIPv6(n.neighbor.Source) || !isNFTIPv6(n.neighbor.Gateway) || !isNFTIPv6(n.neighbor.Multicast) {
+				return fmt.Errorf("namespace %s neighbor chain requires IPv6 addresses", n.name)
+			}
+		}
+	}
+	f := &ir.Forward
+	if len(f.PublishedRanges) != 0 || len(f.PublishedSingleTCP) != 0 {
+		if !f.Guest4.Is4() {
+			return fmt.Errorf("namespace forward chain requires an IPv4 guest address")
+		}
+		if ir.IPv6 && (!isNFTIPv6(f.Guest6) || !isNFTIPv6(f.UplinkHost6)) {
+			return fmt.Errorf("namespace forward chain requires IPv6 guest and uplink addresses")
+		}
+	}
+	return nil
+}
+
+// ValidateNFT checks the fields needed to declare the domain set.
+func (s *DomainSetSpec) ValidateNFT() error {
+	if s.Family != "ipv4" && s.Family != "ipv6" {
+		return fmt.Errorf("namespace domain set %q has invalid family %q", s.Name, s.Family)
+	}
+	if s.MaxSize == 0 {
+		return fmt.Errorf("namespace domain set %q has zero capacity", s.Name)
+	}
+	return nil
+}
+
+// ValidateNFT checks the rule fields; adapters check the family of the
+// referenced set in their own domain set lookup.
+func (r *AllowRuleIR) ValidateNFT() error {
+	if r.DomainSet == "" {
+		addr := r.CIDR.Addr()
+		if !r.CIDR.IsValid() || (r.IPv6 && !isNFTIPv6(addr)) || (!r.IPv6 && !addr.Is4()) {
+			return fmt.Errorf("namespace allow rule %d has invalid CIDR for its family", r.Number)
+		}
+	} else if r.CIDR.IsValid() {
+		return fmt.Errorf("namespace allow rule %d has both a domain set and CIDR", r.Number)
+	}
+	if r.Protocol != TCP && r.Protocol != UDP {
+		return fmt.Errorf("namespace allow rule %d has unsupported protocol %q", r.Number, r.Protocol)
+	}
+	return nil
+}
+
 // ToRulesetPlan preserves the version 1 receipt's text and JSON projection.
-// The plan and the IR share read-only domain set specifications.
+// It returns an empty plan for malformed IR. A valid plan and its IR share
+// read-only domain set specifications.
 func (ir *NamespaceIR) ToRulesetPlan() RulesetPlan {
+	script, match := ir.renderNFT()
+	if script == "" {
+		return RulesetPlan{}
+	}
 	identities := make([]RuleIdentity, 1, 1+len(ir.Guest.AllowRules))
 	identities[0] = RuleIdentity{0, "terminal-deny", "deny"}
 	for _, r := range ir.Guest.AllowRules {
 		identities = append(identities, RuleIdentity{int(r.Number), r.ID, r.Class})
 	}
-	match := ir.publishedMatch()
 	plan := RulesetPlan{
 		CompilerVersion: ir.CompilerVersion, PolicyDigest: ir.PolicyDigest,
-		NamespaceNFT: ir.renderNFT(match), PublishedTCPMatch: match,
+		NamespaceNFT: script, PublishedTCPMatch: match,
 		Rules: identities, DomainSets: ir.DomainSets, IR: ir,
 	}
 	plan.Digest = digest(plan)
@@ -122,22 +204,37 @@ func (ir *NamespaceIR) publishedMatch() string {
 	return b.String()
 }
 
-// RenderNFT renders the byte-stable version 1 nft transaction.
+// RenderNFT renders the byte-stable version 1 nft transaction, or no script
+// for malformed IR.
 func (ir *NamespaceIR) RenderNFT() string {
-	return ir.renderNFT(ir.publishedMatch())
+	script, _ := ir.renderNFT()
+	return script
 }
 
-func (ir *NamespaceIR) renderNFT(publishedMatch string) string {
+func (ir *NamespaceIR) renderNFT() (script, publishedMatch string) {
+	if err := ir.ValidateHeader(); err != nil {
+		return "", ""
+	}
 	var b strings.Builder
 	fmt.Fprintln(&b, "add table inet cellglen_egress\nflush table inet cellglen_egress\ntable inet cellglen_egress {")
 	for _, name := range ir.Counters {
 		fmt.Fprintf(&b, " counter %s {}\n", name)
 	}
-	for _, ds := range ir.DomainSets {
+	var domainIPv6 map[string]bool
+	if len(ir.DomainSets) != 0 {
+		domainIPv6 = make(map[string]bool, len(ir.DomainSets))
+	}
+	for i := range ir.DomainSets {
+		ds := &ir.DomainSets[i]
+		if err := ds.ValidateNFT(); err != nil {
+			return "", ""
+		}
 		nftType := "ipv4_addr"
-		if ds.Family == "ipv6" {
+		ipv6 := ds.Family == "ipv6"
+		if ipv6 {
 			nftType = "ipv6_addr"
 		}
+		domainIPv6[ds.Name] = ipv6
 		fmt.Fprintf(&b, " set %s {\n  type %s\n  flags timeout\n  size %d\n }\n", ds.Name, nftType, ds.MaxSize)
 	}
 	if ir.IPv6 {
@@ -147,7 +244,9 @@ func (ir *NamespaceIR) renderNFT(publishedMatch string) string {
 	d := ir.Denied
 	fmt.Fprintf(&b, " chain denied_log {\n  limit rate %d/second burst %d packets log prefix \"cg1:%d:0\" group %d snaplen 128 queue-threshold 1 return\n  counter name %s\n }\n", d.RatePerSecond, d.Burst, d.Generation, d.LogGroup, ir.Counters[1])
 	fmt.Fprintf(&b, " chain denied {\n  counter name %s jump denied_log\n  drop\n }\n", ir.Counters[0])
-	ir.Guest.renderNFT(&b, ir.IPv6, ir.Counters[2])
+	if !ir.Guest.renderNFT(&b, ir.IPv6, ir.Counters[2], domainIPv6) {
+		return "", ""
+	}
 	fmt.Fprintln(&b, " chain prerouting {\n  type filter hook prerouting priority -150; policy accept;")
 	// Reject expectations that might inherit their master's authorization mark.
 	fmt.Fprintln(&b, "  ct status expected jump denied")
@@ -162,10 +261,11 @@ func (ir *NamespaceIR) renderNFT(publishedMatch string) string {
 	}
 	fmt.Fprintf(&b, "  iifname \"tap0\" ct direction original ct mark & 0xffff0000 == 0x%08x ct mark & 0x0000ffff != 0xffff accept\n", ir.Guest.GenerationMark)
 	fmt.Fprintln(&b, "  iifname \"tap0\" jump denied\n  iifname \"lo\" accept\n }")
+	publishedMatch = ir.publishedMatch()
 	ir.Forward.renderNFT(&b, ir.IPv6, publishedMatch)
 	fmt.Fprintln(&b, "add table arp cellglen_egress\nflush table arp cellglen_egress\ntable arp cellglen_egress {\n chain input {\n  type filter hook input priority 0; policy drop;\n  iifname != \"tap0\" accept")
 	fmt.Fprintf(&b, "  arp operation { request, reply } arp saddr ip %s arp daddr ip %s accept\n }\n}\n", ir.ARP.Guest4, ir.ARP.Gateway4)
-	return b.String()
+	return b.String(), publishedMatch
 }
 
 func (n *NeighborChainIR) renderNFT(b *strings.Builder) {
@@ -174,7 +274,7 @@ func (n *NeighborChainIR) renderNFT(b *strings.Builder) {
 	fmt.Fprintf(b, "  ip6 saddr %s ip6 daddr %s ip6 hoplimit 255 icmpv6 type nd-neighbor-advert icmpv6 code 0 @th,64,128 0x%x accept\n }\n", n.Source, n.Gateway, n.Source.As16())
 }
 
-func (g *GuestChainIR) renderNFT(b *strings.Builder, ipv6 bool, allowedCounter string) {
+func (g *GuestChainIR) renderNFT(b *strings.Builder, ipv6 bool, allowedCounter string, domainIPv6 map[string]bool) bool {
 	fmt.Fprintln(b, " chain guest {")
 	fmt.Fprintln(b, "  ct state { invalid, untracked } jump denied")
 	fmt.Fprintf(b, "  meta nfproto ipv4 ip saddr != %s jump denied\n", g.Guest4)
@@ -193,13 +293,21 @@ func (g *GuestChainIR) renderNFT(b *strings.Builder, ipv6 bool, allowedCounter s
 		fmt.Fprintln(b, "  ct direction reply ct mark & 0x0000ffff == 0x0000ffff accept")
 	}
 	fmt.Fprintf(b, "  ct direction original ct mark & 0xffff0000 == 0x%08x ct mark & 0x0000ffff != 0xffff accept\n", g.GenerationMark)
-	for _, r := range g.AllowRules {
+	for i := range g.AllowRules {
+		r := &g.AllowRules[i]
+		if len(r.Ports) == 0 || r.ValidateNFT() != nil {
+			return false
+		}
 		family := "ip"
 		if r.IPv6 {
 			family = "ip6"
 		}
 		fmt.Fprintf(b, "  ct direction original %s daddr ", family)
 		if r.DomainSet != "" {
+			setIPv6, ok := domainIPv6[r.DomainSet]
+			if !ok || setIPv6 != r.IPv6 {
+				return false
+			}
 			b.WriteByte('@')
 			b.WriteString(r.DomainSet)
 		} else {
@@ -210,6 +318,7 @@ func (g *GuestChainIR) renderNFT(b *strings.Builder, ipv6 bool, allowedCounter s
 		fmt.Fprintf(b, " } ct mark set 0x%08x counter name %s log prefix \"%s\" group %d snaplen 128 queue-threshold 1 accept\n", r.Mark, allowedCounter, r.LogPrefix, r.LogGroup)
 	}
 	fmt.Fprintln(b, "  jump denied\n }")
+	return true
 }
 
 func (f *ForwardChainIR) renderNFT(b *strings.Builder, ipv6 bool, publishedMatch string) {

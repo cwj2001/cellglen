@@ -30,6 +30,19 @@ type namespaceNATIR struct {
 	Prerouting []namespaceDNATRuleIR
 }
 
+func (r *namespaceDNATRuleIR) validate() error {
+	if !r.Dest4.Is4() || !r.TargetAddr.Is4() {
+		return errors.New("DNAT requires IPv4 destination and target addresses")
+	}
+	if r.Protocol != unix.IPPROTO_TCP && r.Protocol != unix.IPPROTO_UDP {
+		return fmt.Errorf("unsupported DNAT protocol %d", r.Protocol)
+	}
+	if r.TargetPort == 0 && len(r.PublishedPorts) == 0 {
+		return errors.New("address-only DNAT requires published ports")
+	}
+	return nil
+}
+
 func buildNamespaceNATIR(plan egress.RulesetPlan, host, peer string, published, locals, brokerPorts []uint16, policy egress.Captured) (namespaceNATIR, error) {
 	if plan.IR == nil {
 		return namespaceNATIR{}, errors.New("missing compiled namespace IR")
@@ -104,10 +117,17 @@ func buildNamespaceNATIR(plan egress.RulesetPlan, host, peer string, published, 
 
 // namespacePlanScript is the CLI adapter. Native installation does not call it.
 func namespacePlanScript(plan egress.RulesetPlan, nat namespaceNATIR) string {
+	if plan.NamespaceNFT == "" {
+		return ""
+	}
 	var b strings.Builder
 	b.WriteString(plan.NamespaceNFT)
 	b.WriteString("add table inet cellglen_vmm\nflush table inet cellglen_vmm\ntable inet cellglen_vmm {\n chain prerouting { type nat hook prerouting priority dstnat; policy accept;\n")
-	for _, r := range nat.Prerouting {
+	for i := range nat.Prerouting {
+		r := &nat.Prerouting[i]
+		if err := r.validate(); err != nil {
+			return ""
+		}
 		proto := "tcp"
 		if r.Protocol == unix.IPPROTO_UDP {
 			proto = "udp"
@@ -131,8 +151,8 @@ type namespaceLowerer struct {
 }
 
 func lowerNamespaceIRNetlink(ir *egress.NamespaceIR, nat namespaceNATIR) (*namespaceRulesetSpec, error) {
-	if ir == nil {
-		return nil, errors.New("missing compiled namespace IR")
+	if err := ir.ValidateHeader(); err != nil {
+		return nil, err
 	}
 	b := namespaceLowerer{}
 	b.startTable(nftables.TableFamilyINet, egressdns.NFTTableName)
@@ -143,7 +163,11 @@ func lowerNamespaceIRNetlink(ir *egress.NamespaceIR, nat namespaceNATIR) (*names
 	if len(ir.DomainSets) != 0 {
 		domains = make(map[string]*nftables.Set, len(ir.DomainSets))
 	}
-	for _, ds := range ir.DomainSets {
+	for i := range ir.DomainSets {
+		ds := &ir.DomainSets[i]
+		if err := ds.ValidateNFT(); err != nil {
+			return nil, err
+		}
 		key := nftables.TypeIPAddr
 		if ds.Family == "ipv6" {
 			key = nftables.TypeIP6Addr
@@ -158,9 +182,13 @@ func lowerNamespaceIRNetlink(ir *egress.NamespaceIR, nat namespaceNATIR) (*names
 	if err := b.guest(ir, domains); err != nil {
 		return nil, err
 	}
-	b.filterHooks(ir)
+	if err := b.filterHooks(ir); err != nil {
+		return nil, err
+	}
 	b.arp(ir.ARP)
-	b.nat(nat)
+	if err := b.nat(nat); err != nil {
+		return nil, err
+	}
 	return &b.spec, nil
 }
 
@@ -210,20 +238,23 @@ func (b *namespaceLowerer) values(key nftables.SetDatatype, values ...[]byte) *n
 	return b.anonymous(key, false, elements)
 }
 
-func (b *namespaceLowerer) ports(r nftExprs, ports []egress.PortRange) nftExprs {
+func (b *namespaceLowerer) ports(r nftExprs, ports []egress.PortRange) (nftExprs, error) {
+	if len(ports) == 0 {
+		return nil, errors.New("namespace port match has no ports")
+	}
 	if len(ports) == 1 {
 		p := ports[0]
 		if p[0] == p[1] {
-			return r.eq(be16(p[0]))
+			return r.eq(be16(p[0])), nil
 		}
-		return r.cmp(expr.CmpOpGte, be16(p[0])).cmp(expr.CmpOpLte, be16(p[1]))
+		return r.cmp(expr.CmpOpGte, be16(p[0])).cmp(expr.CmpOpLte, be16(p[1])), nil
 	}
 	if !slices.ContainsFunc(ports, func(p egress.PortRange) bool { return p[0] != p[1] }) {
 		elements := make([]nftables.SetElement, len(ports))
 		for i, p := range ports {
 			elements[i].Key = be16(p[0])
 		}
-		return r.lookup(b.anonymous(nftables.TypeInetService, false, elements), false)
+		return r.lookup(b.anonymous(nftables.TypeInetService, false, elements), false), nil
 	}
 	// nft intervals are half-open. Include a leading outside boundary and
 	// coalesce adjacent runs; the final run can reach uint16 max.
@@ -237,7 +268,7 @@ func (b *namespaceLowerer) ports(r nftExprs, ports []egress.PortRange) nftExprs 
 			elements = append(elements, nftables.SetElement{Key: be16(p[1] + 1), IntervalEnd: true})
 		}
 	}
-	return r.lookup(b.anonymous(nftables.TypeInetService, true, elements), false)
+	return r.lookup(b.anonymous(nftables.TypeInetService, true, elements), false), nil
 }
 
 func (b *namespaceLowerer) neighbor(n *egress.NeighborChainIR) {
@@ -289,7 +320,11 @@ func (b *namespaceLowerer) guest(ir *egress.NamespaceIR, domains map[string]*nft
 	b.emit(nftExprs{}.transport(2, 2).eq(be16(0)).jump("denied"))
 	b.emit(nftExprs{}.reply().published(g.GenerationMark, g.PreservePublished).accept())
 	b.emit(nftExprs{}.originalGeneration(g.GenerationMark).accept())
-	for _, allow := range g.AllowRules {
+	for i := range g.AllowRules {
+		allow := &g.AllowRules[i]
+		if err := allow.ValidateNFT(); err != nil {
+			return err
+		}
 		family, offset, width := byte(unix.NFPROTO_IPV4), uint32(16), uint32(4)
 		if allow.IPv6 {
 			family, offset, width = unix.NFPROTO_IPV6, 24, 16
@@ -302,20 +337,26 @@ func (b *namespaceLowerer) guest(ir *egress.NamespaceIR, domains map[string]*nft
 			if set == nil {
 				return fmt.Errorf("unknown namespace domain set %q", allow.DomainSet)
 			}
+			if (set.KeyType == nftables.TypeIP6Addr) != allow.IPv6 {
+				return fmt.Errorf("namespace domain set %q does not match allow rule %d address family", allow.DomainSet, allow.Number)
+			}
 			r = r.network(offset, width).lookup(set, false)
 		}
 		proto := byte(unix.IPPROTO_TCP)
 		if allow.Protocol == egress.UDP {
 			proto = unix.IPPROTO_UDP
 		}
-		r = b.ports(r.l4proto(proto).transport(2, 2), allow.Ports)
+		r, err := b.ports(r.l4proto(proto).transport(2, 2), allow.Ports)
+		if err != nil {
+			return err
+		}
 		b.emit(r.setMark(allow.Mark).counter(ir.Counters[2]).log(allow.LogPrefix, allow.LogGroup).accept())
 	}
 	b.emit(nftExprs{}.jump("denied"))
 	return nil
 }
 
-func (b *namespaceLowerer) filterHooks(ir *egress.NamespaceIR) {
+func (b *namespaceLowerer) filterHooks(ir *egress.NamespaceIR) error {
 	b.filterChain("prerouting", nftables.ChainHookPrerouting, nftables.ChainPriorityMangle, nftables.ChainPolicyAccept)
 	b.emit(nftExprs{}.ct(expr.CtKeySTATUS).mask(native32(1)).cmp(expr.CmpOpNeq, native32(0)).jump("denied"))
 	if ir.IPv6 {
@@ -348,25 +389,37 @@ func (b *namespaceLowerer) filterHooks(ir *egress.NamespaceIR) {
 		icmp6 := b.values(nftables.TypeICMP6Type, []byte{1}, []byte{2}, []byte{3}, []byte{4})
 		b.emit(related().l4proto(unix.IPPROTO_ICMPV6).transport(0, 1).lookup(icmp6, false).accept())
 	}
-	publish := func(ports []egress.PortRange) {
-		match := func(r nftExprs) nftExprs {
-			r = r.original().state(expr.CtStateBitNEW).l4proto(unix.IPPROTO_TCP).transport(2, 2)
-			return b.ports(r, ports).setMark(mark | 65535).accept()
+	match := func(r nftExprs, ports []egress.PortRange) error {
+		r, err := b.ports(r.original().state(expr.CtStateBitNEW).l4proto(unix.IPPROTO_TCP).transport(2, 2), ports)
+		if err != nil {
+			return err
 		}
-		b.emit(match(in().nfproto(unix.NFPROTO_IPV4).network(16, 4).eq(f.Guest4.AsSlice())))
+		b.emit(r.setMark(mark | 65535).accept())
+		return nil
+	}
+	publish := func(ports []egress.PortRange) error {
+		if err := match(in().nfproto(unix.NFPROTO_IPV4).network(16, 4).eq(f.Guest4.AsSlice()), ports); err != nil {
+			return err
+		}
 		if ir.IPv6 {
-			b.emit(match(in().nfproto(unix.NFPROTO_IPV6).network(8, 16).eq(f.UplinkHost6.AsSlice()).network(24, 16).eq(f.Guest6.AsSlice())))
+			return match(in().nfproto(unix.NFPROTO_IPV6).network(8, 16).eq(f.UplinkHost6.AsSlice()).network(24, 16).eq(f.Guest6.AsSlice()), ports)
 		}
+		return nil
 	}
 	if len(f.PublishedRanges) != 0 {
-		publish(f.PublishedRanges)
+		if err := publish(f.PublishedRanges); err != nil {
+			return err
+		}
 	} else {
 		for _, p := range f.PublishedSingleTCP {
-			publish([]egress.PortRange{{p, p}})
+			if err := publish([]egress.PortRange{{p, p}}); err != nil {
+				return err
+			}
 		}
 	}
 	b.emit(in().original().published(mark, f.PreservePublished).state(expr.CtStateBitESTABLISHED).accept())
 	b.emit(nftExprs{}.iif("tap0").jump("denied"))
+	return nil
 }
 
 func (b *namespaceLowerer) arp(a egress.ARPChainIR) {
@@ -378,19 +431,27 @@ func (b *namespaceLowerer) arp(a egress.ARPChainIR) {
 	b.emit(nftExprs{}.network(6, 2).lookup(ops, false).network(14, 4).eq(a.Guest4.AsSlice()).network(24, 4).eq(a.Gateway4.AsSlice()).accept())
 }
 
-func (b *namespaceLowerer) nat(nat namespaceNATIR) {
+func (b *namespaceLowerer) nat(nat namespaceNATIR) error {
 	b.startTable(nftables.TableFamilyINet, vmmTableName)
 	b.addChain(natChain(b.table, "prerouting", nftables.ChainHookPrerouting, nftables.ChainPriorityNATDest))
-	for _, d := range nat.Prerouting {
+	for i := range nat.Prerouting {
+		d := &nat.Prerouting[i]
+		if err := d.validate(); err != nil {
+			return fmt.Errorf("namespace prerouting rule %d: %w", i+1, err)
+		}
 		if d.TargetPort != 0 {
 			b.emit(dnatExprs(d.InIf, d.Dest4, d.Protocol, d.SinglePort, netip.AddrPortFrom(d.TargetAddr, d.TargetPort)))
 			continue
 		}
 		r := nftExprs{}.iif(d.InIf).nfproto(unix.NFPROTO_IPV4).network(16, 4).eq(d.Dest4.AsSlice()).l4proto(d.Protocol).transport(2, 2)
-		r = b.ports(r, d.PublishedPorts)
+		r, err := b.ports(r, d.PublishedPorts)
+		if err != nil {
+			return err
+		}
 		b.emit(append(r, &expr.Immediate{Register: 1, Data: d.TargetAddr.AsSlice()},
 			&expr.NAT{Type: expr.NATTypeDestNAT, Family: unix.NFPROTO_IPV4, RegAddrMin: 1}))
 	}
 	b.addChain(natChain(b.table, "postrouting", nftables.ChainHookPostrouting, nftables.ChainPriorityNATSource))
 	b.emit(append(nftExprs{}.nfproto(unix.NFPROTO_IPV4).oif("uplink"), &expr.Masq{}))
+	return nil
 }
