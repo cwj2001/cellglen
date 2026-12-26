@@ -2,17 +2,18 @@ package nodeagent
 
 import (
 	"context"
-	"github.com/cwj2001/cellglen/internal/guestproxy"
-	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
-const defaultMaxConcurrentGuestRequests = 64
+const defaultMaxConcurrentGuestRequests = 256
 
 // Admission is bounded per node and per sandbox. Idle connections must not
 // follow a reused slot address from one sandbox to another.
@@ -22,9 +23,10 @@ type guestTransport struct {
 		VsockTransport(string) (*http.Transport, error)
 		EvictVsock(string)
 	}
-	limit      int64
-	perSandbox int
-	active     atomic.Int64
+	limit         int64
+	perSandbox    int
+	healthReserve int
+	active        atomic.Int64
 
 	mu              sync.RWMutex
 	activeBySandbox map[string]int
@@ -46,14 +48,21 @@ func (t *guestTransport) setLimit(limit int) {
 		limit = defaultMaxConcurrentGuestRequests
 	}
 	t.mu.Lock()
-	t.limit, t.perSandbox = int64(limit), min(limit, max(4, limit/4))
+	t.limit = int64(limit)
+	t.perSandbox = min(limit, 64)
+	t.healthReserve = max(8, limit/16)
 	t.mu.Unlock()
 }
 
-func (t *guestTransport) acquire(sandboxID string) (*http.Transport, error) {
+func (t *guestTransport) acquire(sandboxID string, useReserve bool) (*http.Transport, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.active.Load() >= t.limit || sandboxID != "" && t.activeBySandbox[sandboxID] >= t.perSandbox {
+	reserve := 0
+	if useReserve {
+		reserve = t.healthReserve
+	}
+	// Subtract to avoid overflowing an explicitly configured large limit.
+	if t.active.Load()-t.limit >= int64(reserve) || sandboxID != "" && t.activeBySandbox[sandboxID] >= t.perSandbox+reserve {
 		return nil, nil
 	}
 	if sandboxID == "" {
@@ -136,15 +145,35 @@ func (t *guestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func (t *guestTransport) RoundTripFor(sandboxID string, r *http.Request) (*http.Response, error) {
-	return t.roundTripFor(sandboxID, r, nil)
+	return t.roundTripFor(sandboxID, r, nil, false)
 }
 
-func (t *guestTransport) roundTripFor(sandboxID string, r *http.Request, rollout map[string]string) (*http.Response, error) {
+// Use the validated envd route, never an app endpoint or client-supplied
+// priority header. Exec, file transfers, PTY attach/input and streaming RPCs
+// cannot borrow these permits, even if their request body is empty.
+func shortEnvdUnary(r *http.Request) bool {
+	if r.ContentLength < 0 || r.ContentLength > 64<<10 || len(r.TransferEncoding) != 0 {
+		return false
+	}
+	switch r.URL.Path {
+	case "/health", "/envs":
+		return r.Method == http.MethodGet && r.ContentLength == 0
+	case "/pty":
+		return r.Method == http.MethodPost || r.ContentLength == 0 && (r.Method == http.MethodGet || r.Method == http.MethodDelete)
+	case "/pty/resize",
+		"/process.Process/List", "/process.Process/Update", "/process.Process/SendSignal", "/process.Process/CloseStdin",
+		"/filesystem.Filesystem/Stat":
+		return r.Method == http.MethodPost
+	}
+	return false
+}
+
+func (t *guestTransport) roundTripFor(sandboxID string, r *http.Request, rollout map[string]string, reserve bool) (*http.Response, error) {
 	if err := r.Context().Err(); err != nil {
 		closeRefusedRequest(r)
 		return nil, err
 	}
-	transport, err := t.acquire(sandboxID)
+	transport, err := t.acquire(sandboxID, reserve)
 	if err != nil {
 		closeRefusedRequest(r)
 		return nil, err
@@ -161,6 +190,7 @@ func (t *guestTransport) roundTripFor(sandboxID string, r *http.Request, rollout
 			Header: http.Header{
 				"Content-Type":   {"text/plain; charset=utf-8"},
 				"Cache-Control":  {"no-store"},
+				"Retry-After":    {"1"},
 				"Content-Length": {strconv.Itoa(len(message))},
 			},
 			Body:          io.NopCloser(strings.NewReader(message)),

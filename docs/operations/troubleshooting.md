@@ -63,7 +63,7 @@ cellglen --config "$CLIENT_CFG" -o json egress audit "$SID"
 | `node drain` or `node ready` returns `409` | `cellglen node policy get <id>` and `cellglen node list` | Inspect stale `expectedRevision`, reused `actionId`, or stale lease (for `ready`). Start a new decision after checking current policy. |
 | `node drain` or `node ready` times out (`exit 6` / `503`) | `cellglen node action <actionId>` | Read durable `decision`, `application`, and `relevance` before taking any new action—never auto-compensate. |
 | `egress_ceiling_changed_requires_drain` | `cellglen node sandboxes`, `cellglen snapshot list`, `cellglen diagnostics backlog --node <id>` | Keep the node drained, clear remaining sandboxes/snapshots/backlog, do a same-boot restart if the restriction persists, then run `cellglen node ready <id>` ([node ceiling procedure](../guides/egress.md#configure-the-node-ceiling)). |
-| Guest forwarding returns `503` | Check `maxConcurrentGuestRequests` (default `64`) and long-lived open response bodies across sandboxes | Close finished streams cleanly; distinguish node forwarding-budget `503` (pre-guest) from an application-generated `503` (post-effect). |
+| Guest forwarding returns `503` | Check `maxConcurrentGuestRequests` (default `256`) and long-lived open response bodies across sandboxes | Close finished streams cleanly; distinguish node forwarding-budget `503` (`Retry-After: 1`, pre-guest) from an application-generated `503` (post-effect). |
 
 ## Lost responses, streams, and timeouts
 

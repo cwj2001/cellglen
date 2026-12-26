@@ -71,16 +71,18 @@ func TestWebSocketUpgradeOriginPolicy(t *testing.T) {
 	const host = "8080-sbx-owned.apps.example"
 	const same = "https://" + host
 	for _, tc := range []struct {
-		name              string
-		h                 http.Header
-		allow             []string
-		defaultOK, wantOK bool
+		name                        string
+		h                           http.Header
+		allow                       []string
+		defaultOK, wantOK, mappedOK bool
 	}{
 		{name: "absent", defaultOK: true, wantOK: true},
 		{name: "same", h: http.Header{"Origin": {same}}, defaultOK: true, wantOK: true},
 		{name: "same default listener", h: http.Header{"Origin": {same + ":443"}}, defaultOK: true, wantOK: true},
 		{name: "mismatched", h: http.Header{"Origin": {"https://evil.example"}}},
-		{name: "wrong listener", h: http.Header{"Origin": {same + ":8443"}}},
+		{name: "mapped listener", h: http.Header{"Origin": {same + ":8443"}}, mappedOK: true},
+		{name: "wrong scheme even on mapped listener", h: http.Header{"Origin": {"http://" + host + ":8443"}}},
+		{name: "same domain but different sandbox", h: http.Header{"Origin": {"https://8080-sbx-other.apps.example:8443"}}},
 		{name: "duplicate", h: http.Header{"Origin": {same, same}}},
 		{name: "combined", h: http.Header{"Origin": {same + ", " + same}}},
 		{name: "noncanonical duplicate", h: http.Header{"Origin": {same}, "origin": {"https://evil.example"}}},
@@ -108,7 +110,7 @@ func TestWebSocketUpgradeOriginPolicy(t *testing.T) {
 					t.Errorf("default upgrade allowed=%t, want %t", got, tc.defaultOK)
 				}
 				v, problem := InspectValidatedWithOptions(r, "/echo", opts)
-				if tc.wantOK {
+				if tc.wantOK || hostSelection && tc.mappedOK {
 					selected := v.Request()
 					if problem != nil || !selected.WebSocket || selected.ID != "sbx-owned" || r.Header.Get("Origin") != tc.h.Get("Origin") {
 						t.Errorf("valid Origin or selection lost: %+v, %v", selected, problem)
@@ -116,6 +118,43 @@ func TestWebSocketUpgradeOriginPolicy(t *testing.T) {
 				} else if problem == nil || problem.Status != 403 {
 					t.Errorf("invalid Origin allowed: %v", problem)
 				}
+			}
+		})
+	}
+}
+
+func TestWebSocketOriginUsesConnectionSchemeAndSandboxSuffix(t *testing.T) {
+	for _, tc := range []struct {
+		name, host, origin string
+		cleartext, allow   bool
+		want               bool
+	}{
+		{"both ports mapped", "8080-sbx-owned.apps.example:9443", "https://8080-sbx-owned.apps.example:8443", false, false, true},
+		{"no relaxation outside suffix", "foreign.example", "https://foreign.example:8443", false, false, false},
+		{"no relaxation for suffix lookalike", "foreignapps.example", "https://foreignapps.example:8443", false, false, false},
+		{"no relaxation at suffix apex", "apps.example", "https://apps.example:8443", false, false, false},
+		{"different guest port subdomain", "8080-sbx-owned.apps.example", "https://8081-sbx-owned.apps.example:8443", false, false, false},
+		{"TLS request cannot use cleartext origin", "8080-sbx-owned.apps.example", "http://8080-sbx-owned.apps.example", false, false, false},
+		{"cleartext cannot use TLS origin", "8080-sbx-owned.apps.example", "https://8080-sbx-owned.apps.example:8443", true, false, false},
+		{"explicit cross-scheme origin", "8080-sbx-owned.apps.example", "https://8080-sbx-owned.apps.example:8443", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := handshakeRequest()
+			r.Host = tc.host
+			r.Header.Set("Origin", tc.origin)
+			if tc.cleartext {
+				// An absolute-form request target or forwarded header cannot
+				// change the connection scheme used by ingress policy.
+				r.TLS = nil
+				r.Header.Set("X-Forwarded-Proto", "https")
+			}
+			opts := InspectOptions{SandboxDomain: "Apps.Example"}
+			if tc.allow {
+				opts.AllowedWebSocketOrigins = []string{tc.origin}
+			}
+			_, problem := InspectValidatedWithOptions(r, "/echo", opts)
+			if (problem == nil) != tc.want {
+				t.Fatalf("allowed=%t, want %t (%v)", problem == nil, tc.want, problem)
 			}
 		})
 	}

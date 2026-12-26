@@ -38,8 +38,9 @@ Send one value for each header:
 | `E2b-Sandbox-Port` | Declared guest port as decimal digits without leading zeros, for example `8080` |
 | `X-Access-Token` | Current `envdAccessToken` for that sandbox |
 
-- Any of these three headers (or a `Host` matching `<port>-<sandboxID>.<sandboxDomain>`) routes the request to the sandbox data path before management/health routes (even if empty/invalid). The owning node validates ownership, token (unless the port is in `publicAppPorts`), running state, `endAt`, and port mapping on every call. Sandboxes created with `autoPause: true` wake automatically on valid traffic; other suspended sandboxes return `409`.
-- The relay forwards method, path, query, and validated RFC 6455 WebSocket upgrades (`GET`, `Upgrade: websocket`, `Connection: upgrade`, `Sec-WebSocket-Version: 13`, 16-byte base64 `Sec-WebSocket-Key`, no request body), rewrites `Host` to the private peer address and guest port, strips the 3 routing/token headers + `X-API-KEY` + internal node headers, and passes end-to-end `Authorization` through to your app. Port `49983` instead uses [restricted `envd` routes](../reference/api.md#envd-target-port-49983) (including `v1_`/`v2_` signed `/files` URLs).
+- Any of these three headers (or a `Host` matching `<port>-<sandboxID>.<sandboxDomain>`) routes the request to the sandbox data path before management/health routes (even if empty/invalid). The owning node validates ownership, token (unless the port is in `publicAppPorts`), running state, `endAt`, and port mapping on every call. Valid traffic wakes auto-paused sandboxes unless traffic wake is disabled.
+- The relay preserves public `Host` and application `Authorization`, strips routing, token, API key and internal headers, and **replaces** `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto` with the immediate peer IP, public authority and ingress scheme. It does not trust an incoming proxy chain. Port `49983` keeps its private host and [restricted `envd` routes](../reference/api.md#envd-target-port-49983).
+- WebSocket upgrades require a valid RFC 6455 handshake. An Origin under `sandboxDomain` may have a different port from the public listener if the hostname and scheme match. A different sandbox or scheme requires an explicit `allowedWebSocketOrigins` entry.
 
 ## Example request
 
@@ -74,7 +75,7 @@ Guest application status codes pass through, so the status alone does not identi
 | `502` | Forwarding failed, for example because the node or guest listener is unreachable; the application may already have received the request |
 | `503` | Node unavailable or forwarding capacity exhausted |
 
-- **Forwarding cap**: `maxConcurrentGuestRequests` (default `64`/node, shared across sandboxes) rejects excess calls immediately with `503` (`sandbox guest request capacity exhausted`, no queueing). Slots remain held until the upstream response body closes. Note that the guest application itself can return `503` after handling a request.
+- **Forwarding cap**: `maxConcurrentGuestRequests` defaults to `256` per node, with up to `64` per sandbox. A bounded reserve serves guest health and short control requests. Excess calls receive `503` with `Retry-After: 1` before guest contact, without queueing. Slots remain held until the upstream response body closes. An application can also return `503` after handling a request.
 - **Stream revocation**: active streams follow committed `endAt` (updated by confirmed lease extensions) and close on expiry, delete, snapshot, suspend, storage refresh, uncertain lease update, or network integrity failure. Once headers are sent, revocation resets the stream rather than sending a replacement status; closing a stream does not terminate the guest process.
 
 ## Capture and restore of declared ports

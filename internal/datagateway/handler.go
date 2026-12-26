@@ -56,6 +56,7 @@ var strippedGatewayHeaders = [...]string{
 	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderGeneration),
 	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderClusterID),
 	textproto.CanonicalMIMEHeaderKey(nodeagent.HeaderPublicApp),
+	nodeagent.HeaderPublicHost,
 }
 
 var sharedProxy = httputil.ReverseProxy{
@@ -297,6 +298,14 @@ func rewriteProxyRequest(request *httputil.ProxyRequest) {
 	out.URL.ForceQuery = request.In.URL.ForceQuery
 	out.Host = target.Host
 	guestproxy.StripPrivateHeaders(out.Header, strippedGatewayHeaders[:])
+	guestproxy.StripPrivateHeaders(out.Trailer, strippedGatewayHeaders[:])
+	if selection.GuestPort != core.EnvdPort {
+		guestproxy.RewriteAppForwarding(out, request.In, "")
+		if target.Path != "" {
+			out.Header.Set(nodeagent.HeaderPublicHost, out.Host)
+			out.Host = target.Host
+		}
+	}
 	if selection.GuestPort != core.EnvdPort || selection.SignedFile != nil {
 		delete(out.Header, "X-Access-Token")
 	} else if cur := out.Header["X-Access-Token"]; len(cur) != 1 || cur[0] != selection.Token {
@@ -305,6 +314,8 @@ func rewriteProxyRequest(request *httputil.ProxyRequest) {
 	guestproxy.PrepareStreamRequest(out)
 	if target.Path == "" {
 		state.binding.Bind(out)
+	} else if selection.GuestPort != core.EnvdPort {
+		state.binding.BindAppRelay(out)
 	}
 }
 

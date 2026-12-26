@@ -226,7 +226,7 @@ func TestApplicationHTTPForwardingPreservesPathsAndStripsPrivateCredentials(t *t
 						http.Error(w, "application reached envd", 500)
 						return
 					}
-					for _, key := range []string{"E2b-Sandbox-Id", "E2b-Sandbox-Port", "X-Access-Token", "X-API-KEY", HeaderNodeID, HeaderIncarnation, HeaderClusterID, HeaderGeneration} {
+					for _, key := range []string{"E2b-Sandbox-Id", "E2b-Sandbox-Port", "X-Access-Token", "X-API-KEY", HeaderNodeID, HeaderIncarnation, HeaderClusterID, HeaderGeneration, HeaderPublicHost} {
 						if len(r.Header.Values(key)) != 0 {
 							t.Errorf("private header reached application: %s", key)
 							http.Error(w, "private credentials", 500)
@@ -248,7 +248,8 @@ func TestApplicationHTTPForwardingPreservesPathsAndStripsPrivateCredentials(t *t
 					var operation struct {
 						Increment int `json:"increment"`
 					}
-					if json.NewDecoder(r.Body).Decode(&operation) != nil || r.Method != http.MethodPatch || r.RequestURI != guestURI || r.Header.Get("Authorization") != "Bearer application-only" {
+					if json.NewDecoder(r.Body).Decode(&operation) != nil || r.Method != http.MethodPatch || r.RequestURI != guestURI ||
+						r.Host != "application.example:8443" || r.Header.Get("X-Forwarded-Host") != r.Host || r.Header.Get("Authorization") != "Bearer application-only" {
 						http.Error(w, "application input changed", 400)
 						return
 					}
@@ -266,7 +267,9 @@ func TestApplicationHTTPForwardingPreservesPathsAndStripsPrivateCredentials(t *t
 			mustOK(t, err)
 			request, err := http.NewRequestWithContext(runCtx, http.MethodPatch, target.String()+guestURI, strings.NewReader(`{"increment":4}`))
 			mustOK(t, err)
+			request.Host = "application.example:8443"
 			request.Header.Set("Authorization", "Bearer application-only")
+			request.Header.Set(HeaderPublicHost, "fake.example")
 			for _, key := range []string{"X-API-KEY", HeaderNodeID, HeaderIncarnation, HeaderClusterID, HeaderGeneration} {
 				request.Header.Set(key, "must-not-reach-application")
 			}

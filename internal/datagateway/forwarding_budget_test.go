@@ -33,6 +33,7 @@ func refusalGateway(t *testing.T, status int) (*httptest.Server, *atomic.Int32) 
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if status == 503 {
+			w.Header().Set("Retry-After", "1")
 			// The observer produces an early response without waiting for its
 			// own withheld input. The public handler must independently close
 			// the original client input, not this backend request body.
@@ -75,7 +76,7 @@ func TestPublicHandlerPreserves503AndClosesWithheldHTTP1Upload(t *testing.T) {
 			body, err := io.ReadAll(response.Body)
 			must(t, err)
 			response.Body.Close()
-			if response.StatusCode != 503 || string(body) != "origin result\n" || response.Header.Get("X-Origin") != "guest-response" || response.Header.Get("Cache-Control") != "no-store" || !response.Close || calls.Load() != 1 {
+			if response.StatusCode != 503 || response.Header.Get("Retry-After") != "1" || string(body) != "origin result\n" || response.Header.Get("X-Origin") != "guest-response" || response.Header.Get("Cache-Control") != "no-store" || !response.Close || calls.Load() != 1 {
 				t.Fatal("public handler changed 503 or waited for withheld upload")
 			}
 			if _, err := reader.ReadByte(); err != io.EOF {
@@ -167,7 +168,7 @@ func TestPublicHandlerGuest503DelayedBodySurvivesWithheldUpload(t *testing.T) {
 			response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodPost})
 			must(t, err)
 			defer response.Body.Close()
-			if response.StatusCode != 503 || response.Header.Get("X-Origin") != "delayed-guest-response" {
+			if response.StatusCode != 503 || response.Header.Get("X-Origin") != "delayed-guest-response" || response.Header.Get("Retry-After") != "" {
 				t.Fatal("public handler reclassified real early guest 503")
 			}
 			releaseBody <- struct{}{}

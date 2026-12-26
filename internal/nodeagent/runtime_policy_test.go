@@ -56,7 +56,7 @@ func TestRuntimePolicyDataAndAdmissionPersistWithoutDisconnect(t *testing.T) {
 	}
 	// Both transport budgets are live, including already-held permits.
 	for range 2 {
-		transport, err := a.guestTransport.acquire("")
+		transport, err := a.guestTransport.acquire("", false)
 		mustOK(t, err)
 		if transport == nil {
 			t.Fatal("startup transport capacity unavailable")
@@ -80,12 +80,25 @@ func TestRuntimePolicyDataAndAdmissionPersistWithoutDisconnect(t *testing.T) {
 	if _, problem := a.guestTarget(ctx, app, owner, false); problem != nil {
 		t.Fatalf("retiring public access also revoked authenticated traffic: %v", problem)
 	}
-	if transport, err := a.guestTransport.acquire(""); err != nil || transport != nil {
+	if transport, err := a.guestTransport.acquire("", false); err != nil || transport != nil {
 		t.Fatalf("budget shrink ignored existing traffic: %v", err)
 	}
 	a.guestTransport.release("")
-	if transport, err := a.guestTransport.acquire(""); err != nil || transport != nil {
+	if transport, err := a.guestTransport.acquire("", false); err != nil || transport != nil {
 		t.Fatalf("budget admitted at the limit: %v", err)
+	}
+	// The live limit shrank from the default to one. Existing traffic
+	// stays charged, but the health reserve must also resize from 16 to 8.
+	for range 8 {
+		if transport, err := a.guestTransport.acquire(i.ID, true); err != nil || transport == nil {
+			t.Fatalf("live policy starved reserved calls: %v", err)
+		}
+	}
+	if transport, err := a.guestTransport.acquire(i.ID, true); err != nil || transport != nil {
+		t.Fatalf("live policy retained stale health headroom: %v", err)
+	}
+	for range 8 {
+		a.guestTransport.release(i.ID)
 	}
 	info, err := h.client.Info(ctx)
 	mustOK(t, err)

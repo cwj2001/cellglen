@@ -24,6 +24,7 @@ const (
 	HeaderGeneration  = "X-CellGlen-Generation"
 	HeaderClusterID   = "X-CellGlen-Cluster-ID"
 	HeaderPublicApp   = "X-CellGlen-Public-App"
+	HeaderPublicHost  = "X-Cellglen-Public-Host"
 	// Older command clients reject unknown response fields.
 	headerPlacementHint = "X-CellGlen-Placement-Hint"
 )

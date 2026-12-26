@@ -45,6 +45,7 @@ func (e *forwardPeerEngine) setPeer(peer netip.Addr, err error) {
 func TestDirectPeerForwarding(t *testing.T) {
 	const appPort = 8080
 	const path = "/files?raw=a%2Fb"
+	const callerHost = "caller.example:8443"
 	peer := netip.MustParseAddr("10.200.0.3")
 	moved := netip.MustParseAddr("10.200.0.5")
 	appHost := netip.AddrPortFrom(peer, appPort).String()
@@ -69,13 +70,18 @@ func TestDirectPeerForwarding(t *testing.T) {
 		if r.RequestURI != path {
 			t.Errorf("guest request URI = %q", r.RequestURI)
 		}
-		for _, name := range []string{HeaderNodeID, HeaderIncarnation, HeaderClusterID, HeaderGeneration, "X-API-KEY", "E2b-Sandbox-Id", "E2b-Sandbox-Port"} {
+		for _, name := range []string{HeaderNodeID, HeaderIncarnation, HeaderClusterID, HeaderGeneration, HeaderPublicHost, "X-API-KEY", "E2b-Sandbox-Id", "E2b-Sandbox-Port"} {
 			if len(r.Header.Values(name)) != 0 {
 				t.Errorf("private header %s reached guest", name)
 			}
 		}
 		switch r.Host {
-		case appHost:
+		case callerHost:
+			if r.Header.Get("X-Forwarded-Host") != callerHost || r.Header.Get("X-Forwarded-For") == "192.0.2.9" ||
+				r.Header.Get("X-Forwarded-Proto") == "fake" || r.Header.Get("Forwarded") != "" {
+				t.Errorf("direct forwarding trusted client metadata: forwarded Host %q, peer %q, scheme %q",
+					r.Header.Get("X-Forwarded-Host"), r.Header.Get("X-Forwarded-For"), r.Header.Get("X-Forwarded-Proto"))
+			}
 			if len(r.Header.Values("X-Access-Token")) != 0 || r.Header.Get("Authorization") != "Bearer application-only" {
 				t.Error("application credentials changed or sandbox token leaked")
 			}
@@ -118,9 +124,14 @@ func TestDirectPeerForwarding(t *testing.T) {
 		q.Header.Set("E2b-Sandbox-Id", i.ID)
 		q.Header.Set("E2b-Sandbox-Port", strconv.Itoa(port))
 		q.Header.Set("X-Access-Token", accessToken)
+		q.Host = callerHost
 		q.Header.Set("X-API-KEY", "must-not-leak")
 		if port == appPort {
 			q.Header.Set("Authorization", "Bearer application-only")
+			q.Header.Set("X-Forwarded-Host", "fake.example")
+			q.Header.Set("X-Forwarded-Proto", "fake")
+			q.Header.Set("X-Forwarded-For", "192.0.2.9")
+			q.Header.Set("Forwarded", "for=192.0.2.9")
 		}
 		return q
 	}
@@ -146,10 +157,14 @@ func TestDirectPeerForwarding(t *testing.T) {
 		if target.Scheme != "http" || target.Host != host {
 			t.Fatalf("target = %s, want http://%s", target.String(), host)
 		}
+		expectedHost := host
+		if port == appPort {
+			expectedHost = callerHost
+		}
 		r, err := local.RoundTrip(request(target.String()+path, port, token))
-		checkResponse(r, err, http.StatusAccepted, host)
+		checkResponse(r, err, http.StatusAccepted, expectedHost)
 		r, err = relay(port, token)
-		checkResponse(r, err, http.StatusAccepted, host)
+		checkResponse(r, err, http.StatusAccepted, expectedHost)
 	}
 
 	target, local, err := a.DataTarget(ctx, i.ID, token, appPort)

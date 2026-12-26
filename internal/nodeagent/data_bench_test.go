@@ -81,7 +81,7 @@ func newLocalDataGuest(t testing.TB, port int, handler http.HandlerFunc) (nodeag
 }
 
 var privateGatewayHeaders = [...]string{
-	"X-API-KEY", nodeagent.HeaderNodeID, nodeagent.HeaderIncarnation, nodeagent.HeaderGeneration, nodeagent.HeaderClusterID,
+	"X-API-KEY", nodeagent.HeaderNodeID, nodeagent.HeaderIncarnation, nodeagent.HeaderGeneration, nodeagent.HeaderClusterID, nodeagent.HeaderPublicHost,
 }
 
 func gatewayRequest(i core.Instance, port int, path string) *http.Request {
@@ -147,7 +147,7 @@ func TestLocalDataRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			check := func(t *testing.T, resp *http.Response, auth string) {
+			check := func(t *testing.T, resp *http.Response, auth, host string) {
 				t.Helper()
 				defer resp.Body.Close()
 				body, err := io.ReadAll(resp.Body)
@@ -155,7 +155,10 @@ func TestLocalDataRoundTrip(t *testing.T) {
 					t.Fatalf("guest response changed: status=%d body=%q error=%v", resp.StatusCode, body, err)
 				}
 				r := <-seen
-				if r.RequestURI != tc.guestURI || r.Host != target.Host || r.Header.Get("Authorization") != auth {
+				if tc.port == core.EnvdPort {
+					host = target.Host
+				}
+				if r.RequestURI != tc.guestURI || r.Host != host || r.Header.Get("Authorization") != auth {
 					t.Errorf("guest URI, host or authorization changed: %s %s", r.Host, r.RequestURI)
 				}
 				for _, key := range append(privateGatewayHeaders[:], "E2b-Sandbox-Id", "E2b-Sandbox-Port") {
@@ -191,7 +194,7 @@ func TestLocalDataRoundTrip(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				check(t, resp, tc.auth)
+				check(t, resp, tc.auth, r.Host)
 				if r.Host != before.Host || *r.URL != *before.URL || !reflect.DeepEqual(r.Header, before.Header) {
 					t.Error("standalone transport modified the caller's host, URL or headers")
 				}
@@ -201,7 +204,7 @@ func TestLocalDataRoundTrip(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					check(t, resp, "")
+					check(t, resp, "", r.Host)
 					if r.Header != nil {
 						t.Error("standalone transport populated the caller's nil header")
 					}
@@ -219,7 +222,7 @@ func TestLocalDataRoundTrip(t *testing.T) {
 				before := r.Clone(r.Context())
 				w := httptest.NewRecorder()
 				h.ServeHTTP(w, r)
-				check(t, w.Result(), tc.auth)
+				check(t, w.Result(), tc.auth, r.Host)
 				if r.Host != before.Host || *r.URL != *before.URL || !reflect.DeepEqual(r.Header, before.Header) {
 					t.Error("gateway modified the inbound request")
 				}

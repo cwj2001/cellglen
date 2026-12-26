@@ -318,6 +318,7 @@ type localDataTransport struct {
 	owner      core.ExecutionOwner
 	target     url.URL
 	rollout    map[string]string
+	relay      bool
 }
 
 func (t *localDataTransport) validateTargetLocked(selected guestproxy.Request, envdHealth bool) (core.Instance, error) {
@@ -401,6 +402,7 @@ var strippedLocalDataHeaders = [...]string{
 	textproto.CanonicalMIMEHeaderKey(HeaderGeneration),
 	textproto.CanonicalMIMEHeaderKey(HeaderClusterID),
 	textproto.CanonicalMIMEHeaderKey(HeaderPublicApp),
+	HeaderPublicHost,
 	textproto.CanonicalMIMEHeaderKey("X-API-KEY"),
 	textproto.CanonicalMIMEHeaderKey("E2b-Sandbox-Id"),
 	textproto.CanonicalMIMEHeaderKey("E2b-Sandbox-Port"),
@@ -470,9 +472,10 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	}
 	out.URL.Path = selected.Path
 	out.URL.RawPath = selected.RawPath
-	out.Host = t.target.Host
 	guestproxy.StripPrivateHeaders(out.Header, strippedLocalDataHeaders[:])
+	guestproxy.StripPrivateHeaders(out.Trailer, strippedLocalDataHeaders[:])
 	if selected.GuestPort == core.EnvdPort {
+		out.Host = t.target.Host
 		if out.Header == nil {
 			out.Header = make(http.Header, 1)
 		}
@@ -481,8 +484,12 @@ func (t *localDataTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 		}
 	} else {
 		delete(out.Header, "X-Access-Token")
+		if !t.relay && !validated && !guestproxy.HasValidatedAppForwarding(r, t.id, t.guestPort) {
+			guestproxy.RewriteAppForwarding(out, r, "")
+		}
 	}
-	response, err := t.agent.guestTransport.roundTripFor(t.id, out, t.rollout)
+	reserve := selected.GuestPort == core.EnvdPort && shortEnvdUnary(out)
+	response, err := t.agent.guestTransport.roundTripFor(t.id, out, t.rollout, reserve)
 	if err != nil {
 		return nil, err
 	}

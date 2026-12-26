@@ -378,6 +378,12 @@ func (t *dataTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		out.Header = make(http.Header)
 	}
 	guestproxy.StripPrivateHeaders(out.Header, strippedLocalDataHeaders[:])
+	guestproxy.StripPrivateHeaders(out.Trailer, strippedLocalDataHeaders[:])
+	if guestproxy.HasValidatedAppForwarding(r, t.id, t.guestPort) {
+		if host := one(r, HeaderPublicHost); host != "" {
+			out.Header.Set(HeaderPublicHost, host)
+		}
+	}
 	headers(out, t.node, t.inc, t.cluster, t.generation)
 	out.Header.Set("E2b-Sandbox-Id", t.id)
 	out.Header.Set("E2b-Sandbox-Port", strconv.Itoa(t.guestPort))

@@ -444,7 +444,7 @@ Choose `uffd` for burst creation, lazy diff-hibernation restore, or S3 range res
 
 ### Guest forwarding limit
 
-Default `maxConcurrentGuestRequests` is `64` per node. On high-core hosts serving hundreds of concurrent commands or transfers, raise it in `node-agent.json` or `sandboxd.json` (e.g., `1024–4096`; `v0.2.0` on 32 vCPU nested KVM used `4096` and sustained `4,493.1 ops/s` `exec` and `220.6 MiB/s` file RT at `c=1,000`, while `v0.1.0` on 104-vCPU bare metal hit `2,592.4 ops/s` with `0.0%` errors through `c=2,048`) after measuring latency and refusal rates under your own workload.
+Default `maxConcurrentGuestRequests` is `256` per node. On high-core hosts serving hundreds of concurrent commands or transfers, raise it in `node-agent.json` or `sandboxd.json` (e.g., `1024–4096`; `v0.2.0` on 32 vCPU nested KVM used `4096` and sustained `4,493.1 ops/s` `exec` and `220.6 MiB/s` file RT at `c=1,000`, while `v0.1.0` on 104-vCPU bare metal hit `2,592.4 ops/s` with `0.0%` errors through `c=2,048`) after measuring latency and refusal rates under your own workload.
 
 ### Network and host settings for dense hosts
 
