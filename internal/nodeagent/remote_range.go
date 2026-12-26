@@ -38,8 +38,17 @@ func (a *Agent) finishRangeRestore(id string, holder *worker.RemoteRangeReaderHo
 		reader.Close()
 		return
 	}
-	// Retain custody only for engines that did not take the reader.
-	a.rangeReaders.Store(id, reader)
+	// Retain custody only for engines that did not take the reader. The
+	// convergence pass must not race a late publication after native removal.
+	a.mu.Lock()
+	if !a.selfFenced.Load() {
+		a.rangeReaders.Store(id, reader)
+		reader = nil
+	}
+	a.mu.Unlock()
+	if reader != nil {
+		reader.Close()
+	}
 }
 
 func (a *Agent) closeRemoteRangeReader(id string) {

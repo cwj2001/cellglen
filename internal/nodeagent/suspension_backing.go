@@ -157,7 +157,7 @@ func (a *Agent) pinSuspensionBacking(ctx context.Context, q command, i core.Inst
 			return errors.New("restored backing was already transferred")
 		}
 	}
-	tx, err := a.journal.db.Begin()
+	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -178,6 +178,9 @@ func (a *Agent) pinSuspensionBacking(ctx context.Context, q command, i core.Inst
 	setSuspensionAuthorityFormat(&next)
 	if err = putSuspension(tx, i.ID, next); err != nil {
 		return err
+	}
+	if a.selfFenced.Load() {
+		return errControllerNodeFenced
 	}
 	if err = tx.Commit(); err != nil {
 		return err
@@ -291,9 +294,12 @@ func (a *Agent) releaseExportBacking(ctx context.Context, id, snapshotID string)
 		a.mu.Unlock()
 		return
 	}
-	a.active[id] = true
+	ctx, op := a.beginFencedOpLocked(ctx, id)
 	a.mu.Unlock()
-	defer func() { a.mu.Lock(); delete(a.active, id); a.mu.Unlock() }()
+	if op == nil {
+		return
+	}
+	defer a.finishFencedOp(id, op)
 
 	referenced, err := indep.BackingStillReferenced(ctx, i.ID, r.SnapshotID, snapshotID)
 	if err != nil || referenced || r.Backings[idx].Kind == "imported" && !a.proveSuspensionAbsent(ctx, i) {
@@ -374,7 +380,7 @@ func (a *Agent) retireBackingEntry(ctx context.Context, i core.Instance, r *susp
 		return errors.New("native backing custody is no longer exclusive")
 	}
 	if !b.Retiring {
-		if err := a.updateBackingRetirementLocked(i.ID, r, idx, false); err != nil {
+		if err := a.updateBackingRetirementLocked(ctx, i.ID, r, idx, false); err != nil {
 			a.mu.Unlock()
 			return err
 		}
@@ -386,7 +392,7 @@ func (a *Agent) retireBackingEntry(ctx context.Context, i core.Instance, r *susp
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.updateBackingRetirementLocked(i.ID, r, idx, true)
+	return a.updateBackingRetirementLocked(ctx, i.ID, r, idx, true)
 }
 
 func (a *Agent) removeBackingArtifact(ctx context.Context, i core.Instance, snapshot core.Snapshot, b suspensionBacking, mutate bool) error {
@@ -470,7 +476,7 @@ func (a *Agent) backingEntryRetirementEligibleLocked(ctx context.Context, id str
 
 // Both transitions compare the exact serialized entry, not just its ID. Never
 // overwrite a different graph or another cycle with an earlier projection.
-func (a *Agent) updateBackingRetirementLocked(id string, r *suspensionRecord, idx int, removed bool) error {
+func (a *Agent) updateBackingRetirementLocked(ctx context.Context, id string, r *suspensionRecord, idx int, removed bool) error {
 	current, err := a.suspension(id)
 	if err != nil || current.Key != r.Key || current.Digest != r.Digest || current.SnapshotID != r.SnapshotID || idx >= len(current.Backings) {
 		return errors.New("native backing authority changed during retirement")
@@ -480,7 +486,7 @@ func (a *Agent) updateBackingRetirementLocked(id string, r *suspensionRecord, id
 	if expectedErr != nil || actualErr != nil || !bytes.Equal(actual, expected) {
 		return errors.New("native backing changed during retirement")
 	}
-	tx, err := a.journal.db.Begin()
+	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -501,6 +507,9 @@ func (a *Agent) updateBackingRetirementLocked(id string, r *suspensionRecord, id
 	if err = putSuspension(tx, id, current); err != nil {
 		return err
 	}
+	if a.fencedOps[id] != nil && a.selfFenced.Load() {
+		return errControllerNodeFenced
+	}
 	if err = tx.Commit(); err != nil {
 		return err
 	}
@@ -513,7 +522,7 @@ func (a *Agent) updateBackingRetirementLocked(id string, r *suspensionRecord, id
 
 // Keep the current child's source encodable until every older dependency has
 // physically retired and its journal projection has committed.
-func (a *Agent) finalizeSuspensionSourceRetirement(id string) error {
+func (a *Agent) finalizeSuspensionSourceRetirement(ctx context.Context, id string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	r, err := a.suspension(id)
@@ -530,7 +539,7 @@ func (a *Agent) finalizeSuspensionSourceRetirement(id string) error {
 	if err != nil || phase != "removed" && phase != "cancelled" {
 		return errors.New("current child source retirement is unconfirmed")
 	}
-	tx, err := a.journal.db.Begin()
+	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -539,6 +548,9 @@ func (a *Agent) finalizeSuspensionSourceRetirement(id string) error {
 	setSuspensionAuthorityFormat(&r)
 	if err = putSuspension(tx, id, r); err != nil {
 		return err
+	}
+	if a.fencedOps[id] != nil && a.selfFenced.Load() {
+		return errControllerNodeFenced
 	}
 	return tx.Commit()
 }

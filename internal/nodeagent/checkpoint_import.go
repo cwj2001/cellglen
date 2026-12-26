@@ -8,12 +8,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -28,6 +30,8 @@ type checkpointImport struct {
 	Snapshot         snapshotDTO                       `json:"snapshot"`
 	Fence            worker.CheckpointImportFence      `json:"fence"`
 	DowngradeReasons []checkpointstore.DowngradeReason `json:"downgradeReasons,omitempty"`
+	// Target authority only. The reusable imported snapshot remains stripped.
+	RouteGrants []egress.CredentialRouteGrant `json:"credentialRouteGrants,omitempty"`
 }
 
 func checkpointDownloadSize(d checkpointstore.Descriptor) (bytes, inodes int64) {
@@ -214,15 +218,13 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if routeErr != nil {
 		return refused("invalid_request")
 	}
-	if !a.hasBrokerRoutes(restoreGrantRoutes) {
-		return refused("egress_not_permitted")
-	}
+	var brokerAdmission *egressbroker.RouteAdmission
 	artifactID, err := core.ExecutionIDForOperation(a.routeTag, true, "checkpoint-import:"+request.OperationID)
 	if err != nil {
 		return refused("invalid_request")
 	}
 	runImportedRestore := func(record checkpointImport) response {
-		res := a.execute(ctx, command{Operation: "restore", ID: artifactID, Key: "restore:" + request.OperationID, Create: &record.RestoreRequest})
+		res := a.execute(ctx, command{Operation: "restore", ID: artifactID, Key: "restore:" + request.OperationID, Create: &record.RestoreRequest, brokerAdmission: brokerAdmission})
 		if res.Code == "" && !res.Pending {
 			// Use the admitted tier on replay, never re-plan an accepted import.
 			res.CheckpointPlan = &checkpointstore.RestorePlan{
@@ -458,7 +460,9 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		if grantErr != nil {
 			return refused("invalid_request")
 		}
-		if a.checkEgressRestore(ctx, request.ID, candidate, spec.StorageMode, binding) != nil {
+		candidate, brokerAdmission, grantErr = a.admitBrokerRoutes(candidate, nil)
+		if grantErr != nil || lookupErr == nil && !slices.Equal(record.RouteGrants, candidate.CredentialRouteGrants) ||
+			a.checkEgressRestore(ctx, request.ID, candidate, spec.StorageMode, binding) != nil {
 			return refused("egress_not_permitted")
 		}
 	}
@@ -512,6 +516,9 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		}
 		record = checkpointImport{ID: artifactID, TargetSID: request.ID, Receipt: *q.Checkpoint, Spec: spec, Graph: graph, Snapshot: snapshot, Fence: fence, OperationKey: q.Key, RestoreRequest: inner}
 		record.DowngradeReasons = plan.Reasons
+		if brokerAdmission != nil {
+			record.RouteGrants = brokerAdmission.Grants
+		}
 		if a.acceptCheckpointImport(record, operationDigest, tpl, adoptPin) != nil {
 			return pendingCheckpointTarget(a, request.ID)
 		}
@@ -535,6 +542,10 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		}
 	}
 	a.mu.Lock()
+	if a.selfFenced.Load() {
+		a.mu.Unlock()
+		return pendingCheckpointTarget(a, request.ID)
+	}
 	var currentTargetPhase string
 	targetReadErr := a.journal.db.QueryRow("SELECT phase FROM bindings WHERE id=?", request.ID).Scan(&currentTargetPhase)
 	if targetReadErr != nil && !errors.Is(targetReadErr, sql.ErrNoRows) {
@@ -751,6 +762,9 @@ func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, s
 			return err
 		}
 	}
+	if a.selfFenced.Load() {
+		return ErrClosed
+	}
 	// Reserve in memory before commit acknowledgement; uncertainty retains it.
 	a.snapshotCount++
 	a.reservedSnapshots[record.ID] = true
@@ -799,6 +813,9 @@ func (a *Agent) finishCheckpointImport(ctx context.Context, record checkpointImp
 	rows, _ := changed.RowsAffected()
 	if rows != 1 {
 		return errors.New("checkpoint import effect fence missing")
+	}
+	if a.selfFenced.Load() {
+		return ErrClosed
 	}
 	if record.RestoreRequest.RestoreFidelity != "" {
 		return tx.Commit() // Lower tiers are not publishable full captures.

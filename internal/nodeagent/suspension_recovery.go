@@ -112,9 +112,12 @@ func (a *Agent) reconcileSuspension(ctx context.Context, q command) bool {
 		a.mu.Unlock()
 		return false
 	}
-	a.active[q.ID] = true
+	ctx, op := a.beginFencedOpLocked(ctx, q.ID)
 	a.mu.Unlock()
-	defer func() { a.mu.Lock(); delete(a.active, q.ID); a.mu.Unlock() }()
+	if op == nil {
+		return false
+	}
+	defer a.finishFencedOp(q.ID, op)
 	r = a.recoverSuspensionStage(q, r)
 	var out response
 	if r.Remote != nil && r.Origin == "remote-hibernated" && q.Operation == "resume" {
@@ -122,7 +125,7 @@ func (a *Agent) reconcileSuspension(ctx context.Context, q command) bool {
 	} else {
 		out = a.advanceSuspension(ctx, q, i, r, backend, false)
 	}
-	return !out.Pending && out.Code == ""
+	return !a.selfFenced.Load() && !out.Pending && out.Code == ""
 }
 
 func (a *Agent) recoverSuspended(ctx context.Context) error {
@@ -172,7 +175,14 @@ func (a *Agent) recoverSuspended(ctx context.Context) error {
 				proved = a.proveRemoteSuspension(ctx, dto.core(), r, backend)
 			}
 			if !proved {
-				if _, err = a.journal.db.Exec("UPDATE bindings SET phase='suspension-unknown' WHERE id=? AND phase=?", e.id, e.phase); err != nil {
+				a.mu.Lock()
+				if a.selfFenced.Load() {
+					a.mu.Unlock()
+					return errControllerNodeFenced
+				}
+				_, err = a.journal.db.ExecContext(ctx, "UPDATE bindings SET phase='suspension-unknown' WHERE id=? AND phase=?", e.id, e.phase)
+				a.mu.Unlock()
+				if err != nil {
 					return err
 				}
 			}

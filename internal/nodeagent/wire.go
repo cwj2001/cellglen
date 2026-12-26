@@ -10,6 +10,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"io"
@@ -126,26 +127,27 @@ type createResultDTO struct {
 }
 
 type command struct {
-	Key            string                       `json:"key,omitempty"`
-	Operation      string                       `json:"operation"`
-	ID             string                       `json:"id,omitempty"`
-	Create         *CreateRequest               `json:"create,omitempty"`
-	WaitReady      bool                         `json:"waitReady,omitempty"`
-	AcceptedEgress *egress.Captured             `json:"acceptedEgress,omitempty"`
-	Catalog        *CatalogRequest              `json:"catalog,omitempty"`
-	Policy         *NodePolicy                  `json:"policy,omitempty"`
-	StreamPolicy   *controlstreams.PolicyBundle `json:"streamPolicy,omitempty"`
-	Checkpoint     *checkpointstore.Receipt     `json:"checkpoint,omitempty"`
-	PlanTarget     *CheckpointPlanTarget        `json:"planTarget,omitempty"`
-	Diagnostic     *diagnostics.Query           `json:"diagnostic,omitempty"`
-	CreateResult   *CreateResultRequest         `json:"createResult,omitempty"`
-	Timeout        *TimeoutRequest              `json:"timeout,omitempty"`
-	UpdateNetwork  *UpdateNetworkRequest        `json:"updateNetwork,omitempty"`
-	TemplateSync   *TemplateSyncRequest         `json:"templateSync,omitempty"`
-	Audit          *EgressAuditQuery            `json:"egressAudit,omitempty"`
-	expiry         bool
-	startupCleanup bool // Local only; the startup worker must not join its own teardown.
-	demotion       bool // Local only; reject a stale tier observation before admission.
+	Key             string                       `json:"key,omitempty"`
+	Operation       string                       `json:"operation"`
+	ID              string                       `json:"id,omitempty"`
+	Create          *CreateRequest               `json:"create,omitempty"`
+	WaitReady       bool                         `json:"waitReady,omitempty"`
+	AcceptedEgress  *egress.Captured             `json:"acceptedEgress,omitempty"`
+	Catalog         *CatalogRequest              `json:"catalog,omitempty"`
+	Policy          *NodePolicy                  `json:"policy,omitempty"`
+	StreamPolicy    *controlstreams.PolicyBundle `json:"streamPolicy,omitempty"`
+	Checkpoint      *checkpointstore.Receipt     `json:"checkpoint,omitempty"`
+	PlanTarget      *CheckpointPlanTarget        `json:"planTarget,omitempty"`
+	Diagnostic      *diagnostics.Query           `json:"diagnostic,omitempty"`
+	CreateResult    *CreateResultRequest         `json:"createResult,omitempty"`
+	Timeout         *TimeoutRequest              `json:"timeout,omitempty"`
+	UpdateNetwork   *UpdateNetworkRequest        `json:"updateNetwork,omitempty"`
+	TemplateSync    *TemplateSyncRequest         `json:"templateSync,omitempty"`
+	Audit           *EgressAuditQuery            `json:"egressAudit,omitempty"`
+	expiry          bool
+	startupCleanup  bool                         // Local only; the startup worker must not join its own teardown.
+	demotion        bool                         // Local only; reject a stale tier observation before admission.
+	brokerAdmission *egressbroker.RouteAdmission // RAM-only, never part of the wire intent.
 
 	RequiredDrainPolicyVersion uint64 `json:"requiredDrainPolicyVersion,omitempty"`
 

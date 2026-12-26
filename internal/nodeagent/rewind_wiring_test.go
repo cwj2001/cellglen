@@ -932,7 +932,12 @@ func TestAgentRewindSQLiteCommitsDoNotBlockAgentOrOwnership(t *testing.T) {
 					t.Fatal("Close could not cancel rewind while the writer was blocked")
 				}
 			}
-			mustOK(t, writer.Commit())
+			// A node fence must cancel the waiting rewind without a writer.
+			// Hold the writer until we inspect the rollback so independent
+			// teardown cannot advance the binding to cancelling first.
+			if tc.name != "node_fence_during_completion" {
+				mustOK(t, writer.Commit())
+			}
 			select {
 			case err := <-result:
 				if (err == nil) != tc.success {

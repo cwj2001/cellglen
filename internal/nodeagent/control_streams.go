@@ -105,8 +105,14 @@ func (a *Agent) installIdentity(ctx context.Context, next controlstreams.Identit
 	if keys == nil {
 		return errors.New("signed identity stream is disabled")
 	}
-	if err := next.Verify(*keys, a.cfg.ClusterID); err != nil {
-		return err
+	var verifyErr error
+	if persist {
+		verifyErr = next.VerifyFresh(*keys, a.cfg.ClusterID, time.Now(), controlstreams.MaxClockSkew, controlstreams.IdentitySnapshotTTL)
+	} else {
+		verifyErr = next.Verify(*keys, a.cfg.ClusterID)
+	}
+	if verifyErr != nil {
+		return verifyErr
 	}
 	if next.Revision <= s.identity.Load().Revision || len(next.ControllerIdentities) == 0 || len(next.ControlPlaneURLs) == 0 || controlstreams.AllowsName(next.ControllerIdentities, a.cfg.ID) || controlstreams.AllowsName(next.DataGatewayIdentities, a.cfg.ID) || next.MetricsIdentity != nil && next.MetricsIdentity.CommonName == a.cfg.ID {
 		return errors.New("stale or invalid identity snapshot")
@@ -152,6 +158,7 @@ func (a *Agent) restoreStreamGrants(ctx context.Context) error {
 		return err
 	}
 	if fenced == a.Incarnation() {
+		a.fencedPersisted.Store(true)
 		a.selfFenceNode(ErrorCodeNodeIncarnationFenced)
 		return errControllerNodeFenced
 	}
@@ -445,11 +452,7 @@ func (a *Agent) sendHeartbeat(parent context.Context, body []byte) {
 	}
 }
 
-// Signed membership and heartbeat fences share the native teardown path.
-// Persist after revocation so a blocked journal writer cannot delay the kill.
+// All controller fence sources share teardown and retryable persistence.
 func (a *Agent) selfFence() {
 	a.selfFenceNode(ErrorCodeNodeIncarnationFenced)
-	if _, err := a.journal.db.Exec(`INSERT INTO authority(key,value) VALUES('fenced_incarnation',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, a.Incarnation()); err != nil {
-		slog.Error("cannot persist incarnation fence")
-	}
 }

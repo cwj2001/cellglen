@@ -2,6 +2,7 @@ package nodeagent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -533,6 +535,369 @@ func TestControllerFenceSignalCancelsAndReclaimsLateStartup(t *testing.T) {
 		t.Fatalf("native launch crossed node fence: %v", ids)
 	}
 	assertFenceAdmission(t, h, AdmissionFenceNodeFenced)
+}
+
+func awaitFenceEvent(t *testing.T, done <-chan struct{}, event string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("no %s", event)
+	}
+}
+
+type blockingFenceRemoveEngine struct {
+	*stateEngine
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (e *blockingFenceRemoveEngine) Remove(ctx context.Context, i core.Instance) error {
+	e.once.Do(func() { close(e.entered) })
+	<-e.release
+	return e.stateEngine.Remove(ctx, i)
+}
+
+func TestFencePersistsBeforeNativeTeardownSettles(t *testing.T) {
+	h, _ := fenceTestHarness(t)
+	e := &blockingFenceRemoveEngine{stateEngine: h.engine, entered: make(chan struct{}), release: make(chan struct{})}
+	s := startRemoteSuspensionHarness(t, h, e, false)
+	a := h.agent
+	waitBalloonCapacity(t, a)
+	_, err := s.Create(t.Context(), h.request())
+	mustOK(t, err)
+
+	release := sync.OnceFunc(func() { close(e.release) })
+	defer release()
+	a.signalControllerFence()
+	awaitFenceEvent(t, e.entered, "native removal")
+	a.joinFencePersistence()
+	var incarnation string
+	mustOK(t, a.journal.reader().QueryRow("SELECT value FROM authority WHERE key='fenced_incarnation'").Scan(&incarnation))
+	if incarnation != a.Incarnation() {
+		t.Fatalf("durable fence = %q, want %q", incarnation, a.Incarnation())
+	}
+	release()
+}
+
+func TestFenceKillsWithWriterBlockedAndJoinsPersistenceOnClose(t *testing.T) {
+	h, e := fenceTestHarness(t)
+	s := startRemoteSuspensionHarness(t, h, e, false)
+	a := h.agent
+	waitBalloonCapacity(t, a)
+	i, err := s.Create(t.Context(), h.request())
+	mustOK(t, err)
+
+	writer, err := a.journal.db.BeginTx(t.Context(), nil)
+	mustOK(t, err)
+	defer writer.Rollback()
+	_, err = writer.Exec("UPDATE authority SET value=value")
+	mustOK(t, err)
+	fenced := make(chan struct{})
+	go func() {
+		a.selfFence()
+		close(fenced)
+	}()
+	awaitFenceEvent(t, fenced, "bounded fence return with locked journal writer")
+	if alive, err := e.IsRunning(t.Context(), i); alive || err != nil {
+		t.Fatalf("locked writer prevented native removal: alive=%v err=%v", alive, err)
+	}
+	closed := make(chan struct{})
+	go func() {
+		a.Close()
+		close(closed)
+	}()
+	awaitFenceEvent(t, a.lifeCtx.Done(), "node shutdown")
+	mustOK(t, writer.Commit())
+	awaitFenceEvent(t, closed, "joined shutdown")
+	h.stop()
+
+	reopened, err := New(h.cfg, e, h.resources)
+	if reopened != nil {
+		reopened.Close()
+	}
+	if !errors.Is(err, errControllerNodeFenced) {
+		t.Fatalf("joining close failed to preserve the fence: %v", err)
+	}
+}
+
+func TestFenceDrainRetriesFailedPersistence(t *testing.T) {
+	h, e := fenceTestHarness(t)
+	startRemoteSuspensionHarness(t, h, e, false)
+	a := h.agent
+	_, err := a.journal.db.Exec(`CREATE TRIGGER reject_fence BEFORE INSERT ON authority
+		WHEN NEW.key='fenced_incarnation' BEGIN SELECT RAISE(ABORT,'temporary fence write failure'); END`)
+	mustOK(t, err)
+	a.selfFence()
+	var incarnation string
+	if err := a.journal.reader().QueryRow("SELECT value FROM authority WHERE key='fenced_incarnation'").Scan(&incarnation); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected injected fence write failure, got marker %q, error %v", incarnation, err)
+	}
+	_, err = a.journal.db.Exec("DROP TRIGGER reject_fence")
+	mustOK(t, err)
+	a.drainControllerFence()
+	a.joinFencePersistence()
+	mustOK(t, a.journal.reader().QueryRow("SELECT value FROM authority WHERE key='fenced_incarnation'").Scan(&incarnation))
+	if incarnation != a.Incarnation() {
+		t.Fatalf("drain did not retry the exact incarnation: %q", incarnation)
+	}
+}
+
+type lateFenceEffect struct {
+	entered, cancelled, release chan struct{}
+}
+
+func newLateFenceEffect() *lateFenceEffect {
+	return &lateFenceEffect{entered: make(chan struct{}), cancelled: make(chan struct{}), release: make(chan struct{})}
+}
+
+// Model a process start/thaw that is already dispatched to the native helper
+// when cancellation arrives but whose effect is not observed until later.
+func (e *lateFenceEffect) launch(ctx context.Context, engine *stateEngine, i core.Instance) error {
+	close(e.entered)
+	<-ctx.Done()
+	close(e.cancelled)
+	<-e.release
+	engine.mu.Lock()
+	engine.live[i.ID] = i
+	engine.mu.Unlock()
+	return nil
+}
+
+func TestFenceInitialWaveOutrunsBlockedOperationSettlement(t *testing.T) {
+	h, _ := fenceTestHarness(t)
+	startRemoteSuspensionHarness(t, h, h.engine, true)
+	a := h.agent
+	// More unresolved operations than teardown workers. Each represents a
+	// dispatch with an unacknowledged effect, even after its VM is removed.
+	ops := make(map[string]*fencedOp, 12)
+	finish := sync.OnceFunc(func() {
+		for id, op := range ops {
+			a.finishFencedOp(id, op)
+		}
+	})
+	defer finish()
+	for range 12 {
+		id, err := a.newID(false)
+		mustOK(t, err)
+		a.mu.Lock()
+		_, op := a.beginFencedOpLocked(t.Context(), id)
+		a.mu.Unlock()
+		h.engine.mu.Lock()
+		h.engine.live[id] = core.Instance{ID: id}
+		h.engine.mu.Unlock()
+		ops[id] = op
+	}
+	fenced := make(chan struct{})
+	go func() {
+		a.selfFence()
+		close(fenced)
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for {
+		live, err := h.engine.RunningIDs(ctx)
+		mustOK(t, err)
+		if len(live) == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("initial kill was blocked on settlement; survivors: %v", live)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	finish()
+	awaitFenceEvent(t, fenced, "operation settlement")
+}
+
+type lateFenceStepEngine struct {
+	*nativeStepEngine
+	effect *lateFenceEffect
+}
+
+func (e *lateFenceStepEngine) RestoreStepInPlace(ctx context.Context, i core.Instance, _ core.Storage, _ core.Snapshot) error {
+	return e.effect.launch(ctx, e.stateEngine, i)
+}
+
+type lateFenceSuspensionEngine struct {
+	*remoteSuspensionEngine
+	effect *lateFenceEffect
+}
+
+func (e *lateFenceSuspensionEngine) ResumeResident(ctx context.Context, i core.Instance, _ core.Storage, _ worker.SuspensionIntent) error {
+	return e.effect.launch(ctx, e.stateEngine, i)
+}
+
+func (e *lateFenceSuspensionEngine) RestoreSuspended(ctx context.Context, i core.Instance, _ core.Storage, _ core.Snapshot, _ worker.SuspensionIntent) error {
+	return e.effect.launch(ctx, e.stateEngine, i)
+}
+
+func (e *lateFenceSuspensionEngine) RestoreSuspendedCheckpoint(ctx context.Context, i core.Instance, _ core.Storage, _ core.Snapshot, _ checkpointstore.RuntimeIdentity, _ worker.SuspensionIntent) error {
+	return e.effect.launch(ctx, e.stateEngine, i)
+}
+
+func verifyConvergedFence(t *testing.T, h *harness, effect *lateFenceEffect, result <-chan error, target, unrelated core.Instance) {
+	t.Helper()
+	a := h.agent
+	release := sync.OnceFunc(func() { close(effect.release) })
+	defer release()
+	awaitFenceEvent(t, effect.entered, "native operation dispatch")
+	fenced := make(chan struct{})
+	go func() {
+		a.selfFence()
+		close(fenced)
+	}()
+	awaitFenceEvent(t, effect.cancelled, "native operation context cancellation")
+
+	// The operation is still blocked. Initial removal must reach the other
+	// execution and cannot discharge the target's custody prematurely.
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for {
+		ids, err := h.engine.RunningIDs(ctx)
+		mustOK(t, err)
+		if !ids[target.ID] && !ids[unrelated.ID] {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("initial kill waited on a blocked operation: %v", ids)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	select {
+	case <-fenced:
+		t.Fatal("fence returned while the operation could still start a VM")
+	default:
+	}
+	release()
+	select {
+	case err := <-result:
+		requirePending(t, err)
+	case <-ctx.Done():
+		t.Fatal("fenced operation did not return")
+	}
+	awaitFenceEvent(t, fenced, "second native removal")
+	ids, err := h.engine.RunningIDs(t.Context())
+	mustOK(t, err)
+	if ids[target.ID] || ids[unrelated.ID] {
+		t.Fatalf("fenced operation escaped native convergence: %v", ids)
+	}
+}
+
+func TestFenceConvergesAfterLateRewind(t *testing.T) {
+	h, _ := fenceTestHarness(t)
+	e := &lateFenceStepEngine{nativeStepEngine: &nativeStepEngine{stateEngine: h.engine}, effect: newLateFenceEffect()}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	waitBalloonCapacity(t, h.agent)
+	i, err := s.Create(t.Context(), h.request())
+	mustOK(t, err)
+	unrelated, err := s.Create(t.Context(), h.request())
+	mustOK(t, err)
+	id := rewindIdentity(i)
+	a := h.agent
+	step := rewindTestCapture(t, a.rewind, id, "fence")
+	result := make(chan error, 1)
+	go func() {
+		_, err := a.rewind.Rewind(t.Context(), RewindRequest{Identity: id, Step: step.Name})
+		result <- err
+	}()
+	verifyConvergedFence(t, h, e.effect, result, i, unrelated)
+}
+
+func TestFenceConvergesAfterLateSuspensionRestore(t *testing.T) {
+	for _, mode := range []string{"resident", "hibernate", "remote"} {
+		t.Run(mode, func(t *testing.T) {
+			h, base := fenceTestHarness(t)
+			if mode != "resident" {
+				store := remoteSuspensionS3(t)
+				h.cfg.CheckpointStore = &store.config
+				h.cfg.HTTPPorts = []int{8080, 3000}
+			}
+			model := newCheckpointModel(h.engine)
+			model.poolUUID = h.resources.Identity()
+			remote := &remoteSuspensionEngine{
+				suspensionStateEngine: base.suspensionStateEngine, checkpointBackend: model, model: model,
+				portable: map[string]string{}, restoreIntents: map[string]worker.SuspensionIntent{},
+			}
+			e := &lateFenceSuspensionEngine{remoteSuspensionEngine: remote, effect: newLateFenceEffect()}
+			s := startRemoteSuspensionHarness(t, h, e, true)
+			waitBalloonCapacity(t, h.agent)
+			i, err := s.Create(t.Context(), h.request())
+			mustOK(t, err)
+			unrelated, err := s.Create(t.Context(), h.request())
+			mustOK(t, err)
+			ext := s.(SuspensionService)
+			_, err = ext.Suspend(t.Context(), i.ID, mode, "cut")
+			mustOK(t, err)
+			result := make(chan error, 1)
+			go func() {
+				_, err := ext.Resume(t.Context(), i.ID, "fenced")
+				result <- err
+			}()
+			verifyConvergedFence(t, h, e.effect, result, i, unrelated)
+		})
+	}
+}
+
+type fenceRecoveryEngine struct {
+	*suspensionStateEngine
+	proof      *lateFenceEffect
+	recovering atomic.Bool
+}
+
+func (e *fenceRecoveryEngine) ProveSuspensionRunning(ctx context.Context, _ core.Instance, _ core.Storage, _ worker.SuspensionIntent) (core.LifecycleResult, error) {
+	if !e.recovering.Load() {
+		return core.LifecycleResult{}, errors.New("thaw completion probe unavailable")
+	}
+	close(e.proof.entered)
+	<-ctx.Done()
+	close(e.proof.cancelled)
+	<-e.proof.release
+	// The in-flight proof can return a running observation from before kill.
+	return core.LifecycleResult{}, nil
+}
+
+func TestFenceCancelsSuspensionRecoveryBeforeReadyCommit(t *testing.T) {
+	h, base := fenceTestHarness(t)
+	e := &fenceRecoveryEngine{suspensionStateEngine: base.suspensionStateEngine, proof: newLateFenceEffect()}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	a := h.agent
+	waitBalloonCapacity(t, a)
+	i, err := s.Create(t.Context(), h.request())
+	mustOK(t, err)
+	ext := s.(SuspensionService)
+	_, err = ext.Suspend(t.Context(), i.ID, "resident", "freeze")
+	mustOK(t, err)
+	_, err = ext.Resume(t.Context(), i.ID, "thaw")
+	requirePending(t, err)
+
+	type outcome struct {
+		report ReconcileReport
+		err    error
+	}
+	done := make(chan outcome, 1)
+	e.recovering.Store(true)
+	go func() {
+		report, err := s.Reconcile(t.Context(), "resume:"+i.ID+":thaw")
+		done <- outcome{report, err}
+	}()
+	release := sync.OnceFunc(func() { close(e.proof.release) })
+	defer release()
+	awaitFenceEvent(t, e.proof.entered, "in-flight recovery proof")
+	a.signalControllerFence()
+	awaitFenceEvent(t, e.proof.cancelled, "recovery proof cancellation")
+	release()
+	select {
+	case out := <-done:
+		mustOK(t, out.err)
+		if out.report.Recovered != 0 || len(out.report.Unknown) != 1 || out.report.Unknown[0].Entity != i.ID {
+			t.Fatalf("fenced recovery advertised ready or lost uncertainty: %+v", out.report)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("fenced recovery did not settle")
+	}
 }
 
 // Ensure the fencing wire helper cannot mistake an incomplete response for

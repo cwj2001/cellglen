@@ -70,7 +70,9 @@ func (a *Agent) applicableObservationFromBindingAt(ctx context.Context, i, curre
 	// (Stage=="running", Origin=="ready", PreviousKey=="") never started a new
 	// cycle, so the original create/restore witness remains authoritative.
 	if auth.hasSuspension {
-		r, rErr := a.suspensionContext(ctx, i.ID)
+		// As for resume below, serialize the final proof with pending
+		// suspension commits; a WAL snapshot may still show the old cycle.
+		r, rErr := readSuspension(ctx, a.journal.db, i.ID)
 		if rErr != nil || r.Stage != "running" || r.Origin != "ready" || r.PreviousKey != "" {
 			return false
 		}

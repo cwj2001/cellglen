@@ -270,7 +270,7 @@ func (a *Agent) authorizeEgressDNSQuery(slot int, birth string) (egressDNSAuth, 
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.closed {
+	if a.closed || a.selfFenced.Load() {
 		return egressDNSAuth{}, false
 	}
 	var raw []byte
@@ -539,7 +539,7 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 		return err
 	}
 	a.mu.Lock()
-	closed := a.closed
+	closed := a.closed || a.selfFenced.Load()
 	instance, phase, readErr := a.journal.cachedInstance(id)
 	fenced := a.egressIntegrityFencedLocked(id)
 	a.mu.Unlock()
@@ -599,9 +599,11 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 		return err
 	}
 
+	a.mu.Lock()
 	d.mu.Lock()
-	if d.closed {
+	if d.closed || a.closed || a.selfFenced.Load() {
 		d.mu.Unlock()
+		a.mu.Unlock()
 		_ = ln.Close()
 		return ErrClosed
 	}
@@ -611,6 +613,7 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 			existing.audit = binding.audit
 		}
 		d.mu.Unlock()
+		a.mu.Unlock()
 		_ = ln.Close()
 		if same {
 			return nil
@@ -620,6 +623,7 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 	binding.listener = ln
 	d.listeners[birth] = binding
 	d.mu.Unlock()
+	a.mu.Unlock()
 	return nil
 }
 

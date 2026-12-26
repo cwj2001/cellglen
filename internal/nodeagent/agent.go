@@ -40,6 +40,11 @@ type Agent struct {
 	egressAdmissionFence         string
 	selfFenced                   atomic.Bool
 	selfFenceOnce                sync.Once
+	fenceCtx                     context.Context
+	fenceCancel                  context.CancelFunc
+	fencePersistMu               sync.Mutex // Serializes persistence attempts, never native teardown.
+	persistFenceDone             chan struct{}
+	fencedPersisted              atomic.Bool
 	controllerFence              chan struct{}
 	bootID                       string // Immutable host boot identity for this agent lifetime.
 	bootFencePending             bool   // Guarded by mu after publication.
@@ -80,6 +85,9 @@ type Agent struct {
 	stepForker                   *StepForker
 	mu                           sync.Mutex
 	active                       map[string]bool
+	fencedOps                    map[string]*fencedOp // Reserved together with active, under mu.
+	fencePending                 map[string]*fenceTarget
+	fenceInventoryPending        bool
 	starts                       startupQueue            // Admissions, native handoff and readiness are serialized by mu.
 	removals                     map[string]*removalWait // Under mu; nil entry until the first exact replay.
 	restoreRefs                  map[string]int
@@ -337,6 +345,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	ctx, cancel := context.WithCancel(context.Background())
 	a.expiryCancel = cancel
 	a.lifeCtx = ctx
+	a.fenceCtx, a.fenceCancel = context.WithCancel(context.Background())
 	a.volumePublishCtx, a.stopVolumePublish = context.WithCancel(context.WithoutCancel(ctx))
 	a.controllerFence = make(chan struct{}, 1)
 	if !local {
@@ -372,6 +381,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		cancel()
 		a.stopVolumePublish()
 		a.stopEgressBroker()
+		a.joinFencePersistence()
 		j.close()
 		if t != nil {
 			t.CloseIdleConnections()
@@ -428,6 +438,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		}
 		cancel()
 		a.stopEgressAudit()
+		a.joinFencePersistence()
 		j.close()
 		if t != nil {
 			t.CloseIdleConnections()
@@ -1075,6 +1086,7 @@ func (a *Agent) Close() error {
 			a.stopVolumePublish()
 		}
 		a.drainControllerFence()
+		a.joinFencePersistence()
 		a.rangeReaders.Range(func(id, _ any) bool {
 			a.closeRemoteRangeReader(id.(string))
 			return true

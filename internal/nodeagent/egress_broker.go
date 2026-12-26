@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egress/nflog"
 	"github.com/cwj2001/cellglen/internal/egressaudit"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
@@ -419,16 +421,29 @@ func (a *Agent) hasBrokerRoutes(routes []string) bool {
 		return true
 	}
 	b := a.egressBroker
-	if b == nil || b.broker == nil || !b.broker.HasAllRoutes(routes) {
-		return false
+	return b != nil && b.broker != nil && b.broker.HasAllRoutes(routes)
+}
+
+// Select the immutable authority and RAM-only placeholder projection together.
+// A checkpoint import can supply its already selected generation to the nested
+// restore; neither the import nor an async handoff re-resolves names.
+func (a *Agent) admitBrokerRoutes(c egress.Captured, admission *egressbroker.RouteAdmission) (egress.Captured, *egressbroker.RouteAdmission, error) {
+	if !c.HasCredentialRoutes() {
+		return c, nil, nil
 	}
-	if _, err := b.broker.PortsForRoutes(routes); err != nil {
-		return false
+	if admission == nil {
+		b := a.egressBroker
+		if b == nil || b.broker == nil {
+			return egress.Captured{}, nil, egress.ErrNotPermitted
+		}
+		selected, err := b.broker.AdmitRoutes(c.CredentialRoutes)
+		if err != nil {
+			return egress.Captured{}, nil, err
+		}
+		admission = &selected
 	}
-	if _, _, err := b.broker.GenerateSandboxPlaceholders(routes); err != nil {
-		return false
-	}
-	return true
+	bound, err := egress.WithCredentialRouteGrants(c, admission.Grants)
+	return bound, admission, err
 }
 
 func (a *Agent) brokerRouteNames() []string {
@@ -490,10 +505,6 @@ func (a *Agent) ensureSandboxBrokerSession(sandboxID string, routes []string) (*
 	return a.ensureSandboxBrokerSessionState(sandboxID, routes, nil, true, false)
 }
 
-func (a *Agent) setSandboxBrokerSession(sandboxID string, routes []string, dynamicRoutes []egressbroker.DynamicRoute) (*sandboxBrokerSession, error) {
-	return a.ensureSandboxBrokerSessionState(sandboxID, routes, dynamicRoutes, false, false)
-}
-
 func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []string, dynamicRoutes []egressbroker.DynamicRoute, preserveDynamic bool, allowEmptyCA bool) (*sandboxBrokerSession, error) {
 	b := a.egressBroker
 	if b == nil || b.broker == nil {
@@ -513,7 +524,7 @@ func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []strin
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed {
+	if b.closed || a.selfFenced.Load() {
 		egressbroker.ClearDynamicRoutes(validatedDyn)
 		return nil, ErrClosed
 	}
@@ -557,6 +568,10 @@ func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []strin
 		streamCtx:     sCtx,
 		streamCancel:  sCancel,
 	}
+	if a.selfFenced.Load() {
+		sess.close()
+		return nil, ErrClosed
+	}
 	b.sessions[sandboxID] = sess
 	if prev != nil {
 		a.bindBrokerCARenewalLocked(b, sess, prev.caBinding, true)
@@ -568,73 +583,39 @@ func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []strin
 // stageSandboxBrokerSession prepares a replacement broker session without
 // mutating or closing the currently active session, so a failed UpdateNetwork
 // preserves existing static CAs and cg_ph_ placeholders untouched.
-func (a *Agent) stageSandboxBrokerSession(sandboxID string, routes []string, dynamicRoutes []egressbroker.DynamicRoute) (*sandboxBrokerSession, error) {
+func (a *Agent) stageSandboxBrokerSession(sandboxID string, routes []string, admission *egressbroker.RouteAdmission, dynamicRoutes []egressbroker.DynamicRoute) (*sandboxBrokerSession, error) {
 	b := a.egressBroker
 	if b == nil || b.broker == nil {
 		return nil, errors.New("egress broker runtime unavailable")
 	}
-	validatedDyn, err := egressbroker.ValidateDynamicRoutes(dynamicRoutes)
-	if err != nil {
-		return nil, err
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed {
-		egressbroker.ClearDynamicRoutes(validatedDyn)
+	if b.closed || a.selfFenced.Load() {
 		return nil, ErrClosed
 	}
-	sCtx, sCancel := context.WithCancel(b.ctx)
-	if existing := b.sessions[sandboxID]; existing != nil && existing.ca != nil && slices.Equal(existing.routes, routes) {
-		var phCopy, envCopy map[string]string
-		if len(existing.placeholders) > 0 {
-			phCopy = make(map[string]string, len(existing.placeholders))
-			for k, v := range existing.placeholders {
-				phCopy[k] = v
-			}
-		}
-		if len(existing.envVars) > 0 {
-			envCopy = make(map[string]string, len(existing.envVars))
-			for k, v := range existing.envVars {
-				envCopy[k] = v
-			}
-		}
-		return &sandboxBrokerSession{
-			sandboxID:     sandboxID,
-			routes:        slices.Clone(routes),
-			dynamicRoutes: validatedDyn,
-			ca:            existing.ca,
-			placeholders:  phCopy,
-			envVars:       envCopy,
-			streamCtx:     sCtx,
-			streamCancel:  sCancel,
-		}, nil
+	// Only a previously installed CA may be shared. Even when names have
+	// not changed, placeholders and env keys come from this admission.
+	var ca *egressbroker.EphemeralCA
+	if existing := b.sessions[sandboxID]; existing != nil && slices.Equal(existing.routes, routes) {
+		ca = existing.ca
 	}
-	ca, err := egressbroker.GenerateEphemeralCAWithClock(sandboxID, a.wallTime)
-	if err != nil {
-		sCancel()
-		egressbroker.ClearDynamicRoutes(validatedDyn)
-		return nil, err
-	}
-	var placeholders, envVars map[string]string
-	if len(routes) > 0 {
-		placeholders, envVars, err = b.broker.GenerateSandboxPlaceholders(routes)
+	if ca == nil {
+		var err error
+		ca, err = egressbroker.GenerateEphemeralCAWithClock(sandboxID, a.wallTime)
 		if err != nil {
-			sCancel()
-			ca.Close()
-			egressbroker.ClearDynamicRoutes(validatedDyn)
 			return nil, err
 		}
 	}
-	return &sandboxBrokerSession{
-		sandboxID:     sandboxID,
-		routes:        slices.Clone(routes),
-		dynamicRoutes: validatedDyn,
-		ca:            ca,
-		placeholders:  placeholders,
-		envVars:       envVars,
-		streamCtx:     sCtx,
-		streamCancel:  sCancel,
-	}, nil
+	sCtx, sCancel := context.WithCancel(b.ctx)
+	sess := &sandboxBrokerSession{
+		sandboxID: sandboxID, routes: slices.Clone(routes), ca: ca,
+		dynamicRoutes: egressbroker.CloneDynamicRoutes(dynamicRoutes),
+		streamCtx:     sCtx, streamCancel: sCancel,
+	}
+	if admission != nil {
+		sess.placeholders, sess.envVars = admission.Placeholders, admission.EnvVars
+	}
+	return sess, nil
 }
 
 // commitSandboxBrokerSession installs staged as the active session, cancelling
@@ -767,40 +748,26 @@ func (a *Agent) BrokerPortsFor(routes []string) ([]uint16, error) {
 
 // BrokerInitFor implements worker.BrokerProvider for fresh sandbox creation.
 func (a *Agent) BrokerInitFor(sandboxID string, routes []string) (worker.BrokerInitData, error) {
-	sess, err := a.ensureSandboxBrokerSessionState(sandboxID, routes, nil, true, false)
-	if err != nil || sess == nil {
-		return worker.BrokerInitData{}, err
-	}
-	var envCopy map[string]string
-	if len(sess.envVars) > 0 {
-		envCopy = make(map[string]string, len(sess.envVars))
-		for k, v := range sess.envVars {
-			envCopy[k] = v
-		}
-	}
-	return worker.BrokerInitData{
-		CAPEM:   sess.ca.CertPEMString(),
-		EnvVars: envCopy,
-	}, nil
+	return a.brokerInit(sandboxID, routes, false)
 }
 
 // BrokerRestoreFor implements worker.BrokerProvider for restored sandboxes.
 func (a *Agent) BrokerRestoreFor(sandboxID string, routes []string) (worker.BrokerInitData, error) {
-	sess, err := a.ensureSandboxBrokerSessionState(sandboxID, routes, nil, true, true)
+	return a.brokerInit(sandboxID, routes, true)
+}
+
+func (a *Agent) brokerInit(sandboxID string, routes []string, restore bool) (worker.BrokerInitData, error) {
+	sess, err := a.ensureSandboxBrokerSessionState(sandboxID, routes, nil, true, restore)
 	if err != nil || sess == nil {
 		return worker.BrokerInitData{}, err
 	}
-	var envCopy map[string]string
-	if len(sess.envVars) > 0 {
-		envCopy = make(map[string]string, len(sess.envVars))
-		for k, v := range sess.envVars {
-			envCopy[k] = v
-		}
+	b := a.egressBroker
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sessions[sandboxID] != sess || a.selfFenced.Load() {
+		return worker.BrokerInitData{}, ErrClosed
 	}
-	return worker.BrokerInitData{
-		CAPEM:   sess.ca.CertPEMString(),
-		EnvVars: envCopy,
-	}, nil
+	return worker.BrokerInitData{CAPEM: sess.ca.CertPEMString(), EnvVars: maps.Clone(sess.envVars)}, nil
 }
 
 // authorizeEgressBroker checks live journal identity, execution generation,
@@ -815,7 +782,7 @@ func (a *Agent) authorizeEgressBroker(reqCtx context.Context, slot int, birth st
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.closed {
+	if a.closed || a.selfFenced.Load() {
 		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
 	}
 	var raw []byte
@@ -881,6 +848,12 @@ func (a *Agent) authorizeEgressBroker(reqCtx context.Context, slot int, birth st
 		grant.Finish = finish
 	}
 	grant.AllowedRoutes = slices.Clone(instance.Egress.CredentialRoutes)
+	if grants := instance.Egress.CredentialRouteGrants; len(grants) != 0 {
+		grant.RouteGrants = make(map[string]egress.CredentialRouteGrant, len(grants))
+		for _, g := range grants {
+			grant.RouteGrants[g.Name] = g
+		}
+	}
 	grant.Placeholders = placeholders
 	grant.DynamicRoutes = dynamicRoutes
 	grant.AllowedDomains = slices.Clone(instance.Egress.Domains)
@@ -906,7 +879,7 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 		return err
 	}
 	a.mu.Lock()
-	closed := a.closed
+	closed := a.closed || a.selfFenced.Load()
 	instance, phase, readErr := a.journal.cachedInstance(id)
 	fenced := a.egressIntegrityFencedLocked(id)
 	a.mu.Unlock()
@@ -934,7 +907,7 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 	}
 
 	b.mu.Lock()
-	if b.closed {
+	if b.closed || a.selfFenced.Load() {
 		b.mu.Unlock()
 		return ErrClosed
 	}
@@ -973,14 +946,17 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 		return err
 	}
 
+	a.mu.Lock()
 	b.mu.Lock()
-	if b.closed {
+	if b.closed || a.closed || a.selfFenced.Load() {
 		b.mu.Unlock()
+		a.mu.Unlock()
 		_ = ln.Close()
 		return ErrClosed
 	}
 	if existing, ok := b.listeners[birth]; ok {
 		b.mu.Unlock()
+		a.mu.Unlock()
 		_ = ln.Close()
 		if existing.id == id && existing.slot == slot {
 			return nil
@@ -991,6 +967,7 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 	b.listeners[birth] = entry
 	a.bindBrokerCARenewalLocked(b, b.sessions[id], entry, phase == "ready" || phase == "paused")
 	b.mu.Unlock()
+	a.mu.Unlock()
 	return nil
 }
 

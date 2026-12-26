@@ -38,16 +38,34 @@ func (a *Agent) lockVolumes(id string) (*sandboxVolumes, func()) {
 	state.mu.Unlock()
 
 	entry.op.Lock()
-	return &entry.set, func() {
-		state.mu.Lock()
-		entry.summary = entry.set.summary()
-		entry.users--
-		if entry.users == 0 && len(entry.set.bindings) == 0 {
-			delete(state.byID, id)
-		}
-		state.mu.Unlock()
-		entry.op.Unlock()
+	return &entry.set, func() { state.unlock(id, entry) }
+}
+
+// Fence teardown retries busy sandboxes instead of waiting for volume I/O.
+// A missing entry needs no cleanup; only contention returns false.
+func (state *volumeState) tryLockExisting(id string) (*volumeEntry, bool) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	entry := state.byID[id]
+	if entry == nil {
+		return nil, true
 	}
+	if !entry.op.TryLock() {
+		return nil, false
+	}
+	entry.users++
+	return entry, true
+}
+
+func (state *volumeState) unlock(id string, entry *volumeEntry) {
+	state.mu.Lock()
+	entry.summary = entry.set.summary()
+	entry.users--
+	if entry.users == 0 && len(entry.set.bindings) == 0 {
+		delete(state.byID, id)
+	}
+	state.mu.Unlock()
+	entry.op.Unlock()
 }
 
 type volumeSummary struct {

@@ -288,6 +288,10 @@ func (a *Agent) AttachEgressAudit(ctx context.Context, helper, id string, slot i
 		return errors.New("egress audit unavailable")
 	}
 	a.mu.Lock()
+	if a.closed || a.selfFenced.Load() {
+		a.mu.Unlock()
+		return ErrClosed
+	}
 	_, phase, readErr := a.journal.instance(id)
 	a.mu.Unlock()
 	reattaching := readErr == nil && (phase == "ready" || phase == "paused")
@@ -312,7 +316,7 @@ func (a *Agent) AttachEgressAudit(ctx context.Context, helper, id string, slot i
 	}
 	key := receipt.Birth
 	r.mu.Lock()
-	if r.closed {
+	if r.closed || a.selfFenced.Load() {
 		r.mu.Unlock()
 		return ErrClosed
 	}
@@ -324,7 +328,7 @@ func (a *Agent) AttachEgressAudit(ctx context.Context, helper, id string, slot i
 	if prev := r.attaching[key]; prev != nil {
 		prev.cancel()
 	}
-	life, cancel := context.WithCancel(a.cfg.Worker.HelperContext(r.ctx))
+	life, cancel := a.withFenceCancellation(a.cfg.Worker.HelperContext(r.ctx))
 	token := &egressAuditAttach{cancel: cancel}
 	r.attaching[key] = token
 	r.mu.Unlock()
@@ -346,11 +350,16 @@ func (a *Agent) AttachEgressAudit(ctx context.Context, helper, id string, slot i
 		}
 		return err
 	}
+	a.mu.Lock()
 	r.mu.Lock()
-	if r.closed || r.attaching[key] != token || life.Err() != nil {
+	if a.closed || a.selfFenced.Load() || r.closed || r.attaching[key] != token || life.Err() != nil {
 		_, alreadyActive := r.streams[key]
 		anotherAttaching := r.attaching[key] != nil && r.attaching[key] != token
+		if r.attaching[key] == token {
+			delete(r.attaching, key)
+		}
 		r.mu.Unlock()
+		a.mu.Unlock()
 		cancel()
 		_ = stream.Close()
 		if alreadyActive || anotherAttaching {
@@ -364,6 +373,7 @@ func (a *Agent) AttachEgressAudit(ctx context.Context, helper, id string, slot i
 	}
 	a.startEgressAuditStreamLocked(life, cancel, helper, id, slot, receipt, stream)
 	r.mu.Unlock()
+	a.mu.Unlock()
 	return nil
 }
 
@@ -425,6 +435,12 @@ func (a *Agent) reattachEgressAudit(ctx context.Context, helper, id string, slot
 		return nil
 	}
 	key := receipt.Birth
+	a.mu.Lock()
+	if a.closed || a.selfFenced.Load() {
+		a.mu.Unlock()
+		return ErrClosed
+	}
+	a.mu.Unlock()
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -440,21 +456,26 @@ func (a *Agent) reattachEgressAudit(ctx context.Context, helper, id string, slot
 		if errors.Is(err, firecracker.ErrNetworkIntegrity) {
 			return err
 		}
+		a.mu.Lock()
 		r.mu.Lock()
-		if r.closed {
+		if r.closed || a.closed || a.selfFenced.Load() {
 			r.mu.Unlock()
+			a.mu.Unlock()
 			return ErrClosed
 		}
 		if err == nil && r.streams[key] == old && !old.stopping {
 			if uerr := old.stream.UpdateReceipt(receipt, rules); uerr != nil {
 				r.mu.Unlock()
+				a.mu.Unlock()
 				return uerr
 			}
 			old.receipt.Store(&receipt)
 			delete(r.degraded, id)
 			r.mu.Unlock()
+			a.mu.Unlock()
 			return nil
 		}
+		a.mu.Unlock()
 		old = r.streams[key]
 		_, degraded = r.degraded[id]
 	}
@@ -472,7 +493,7 @@ func (a *Agent) reattachEgressAudit(ctx context.Context, helper, id string, slot
 	}
 	// Reserve the replacement before unlocking so a concurrent detach can
 	// cancel it even while we wait for the old group to be unbound.
-	life, cancel := context.WithCancel(a.cfg.Worker.HelperContext(r.ctx))
+	life, cancel := a.withFenceCancellation(a.cfg.Worker.HelperContext(r.ctx))
 	token := &egressAuditAttach{cancel: cancel}
 	r.attaching[key] = token
 	r.mu.Unlock()
@@ -521,15 +542,21 @@ func (a *Agent) reattachEgressAudit(ctx context.Context, helper, id string, slot
 		}
 		return err
 	}
+	a.mu.Lock()
 	r.mu.Lock()
-	if r.closed || r.attaching[key] != token || life.Err() != nil {
+	if a.closed || a.selfFenced.Load() || r.closed || r.attaching[key] != token || life.Err() != nil {
+		if r.attaching[key] == token {
+			delete(r.attaching, key)
+		}
 		r.mu.Unlock()
+		a.mu.Unlock()
 		cancel()
 		_ = stream.Close()
 		return errors.New("egress audit detached during reattach")
 	}
 	a.startEgressAuditStreamLocked(life, cancel, helper, id, slot, receipt, stream)
 	r.mu.Unlock()
+	a.mu.Unlock()
 	return nil
 }
 

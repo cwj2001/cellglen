@@ -24,7 +24,13 @@ func (a *Agent) BindEgressReceipt(id string, slot int, receipt firecracker.Netwo
 	if slot < 1 || slot > 32767 || receipt.Validate() != nil {
 		return errors.Join(firecracker.ErrNetworkIntegrity, errors.New("invalid egress receipt"))
 	}
+	if a.selfFenced.Load() {
+		return ErrClosed
+	}
 	return a.journal.batcher.Do(context.Background(), a.journal.db, func(tx *sql.Tx) error {
+		if a.selfFenced.Load() {
+			return ErrClosed
+		}
 		var raw []byte
 		var phase string
 		var instance instanceDTO

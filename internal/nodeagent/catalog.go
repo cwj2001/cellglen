@@ -392,6 +392,7 @@ func detachCatalogEgress(c *egress.Captured) {
 	c.DomainDeny = slices.Clone(c.DomainDeny)
 	c.DomainProtectedAllow = rules(c.DomainProtectedAllow)
 	c.CredentialRoutes = slices.Clone(c.CredentialRoutes)
+	c.CredentialRouteGrants = slices.Clone(c.CredentialRouteGrants)
 	c.BrokerHosts = slices.Clone(c.BrokerHosts)
 	c.DNS = rules(c.DNS)
 	c.Infrastructure = rules(c.Infrastructure)
