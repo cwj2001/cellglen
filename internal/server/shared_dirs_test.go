@@ -172,6 +172,46 @@ func testSharedDirMultiMount(t *testing.T, f *controllerHTTPFixture, e *sharedDi
 	}
 }
 
+func testSharedDirNestedMounts(t *testing.T, f *controllerHTTPFixture, e *sharedDirEngine, route string) {
+	t.Helper()
+	for _, tc := range []struct {
+		parentRO, childRO bool
+		status            int
+	}{
+		{parentRO: true, childRO: false, status: 201},
+		{parentRO: true, childRO: true, status: 201},
+		{parentRO: false, childRO: true, status: 400},
+	} {
+		mounts := [...]sharedDirAPIMount{
+			{Name: "projects", GuestPath: "/repo", SubPath: "demo", ReadOnly: tc.parentRO},
+			{Name: "projects", GuestPath: "/work", SubPath: "demo/modules/search", ReadOnly: tc.childRO},
+		}
+		body, err := json.Marshal(mounts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		created := f.request(f.public, "POST", route, `{"sharedDirs":`+string(body)+`}`, nil, tc.status)
+		if tc.status == 400 {
+			continue
+		}
+		id, ok := created["sandboxID"].(string)
+		if !ok || id == "" {
+			t.Fatal("nested mount create did not return a sandbox ID")
+		}
+		s := awaitSharedDirServer(t, e.started)
+		for i, key := range [...]string{"m1", "m2"} {
+			c := connectSharedDirGuest(t, s)
+			if ro, err := c.Hello(key); err != nil || ro != mounts[i].ReadOnly {
+				t.Fatalf("nested mount %s key %q: read-only=%v, want %v: %v", mounts[i].GuestPath, key, ro, mounts[i].ReadOnly, err)
+			}
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		f.request(f.public, "DELETE", route+"/"+id, "", nil, 204)
+	}
+}
+
 func TestSharedDirCreate(t *testing.T) {
 	const route = "/v2/sandboxes"
 	const read = `{"sharedDirs":[{"name":"data","guestPath":"/mnt/share","readOnly":true}]}`
@@ -203,6 +243,9 @@ func TestSharedDirCreate(t *testing.T) {
 					}
 				}
 				projectsRoot = t.TempDir()
+				if err := os.MkdirAll(filepath.Join(projectsRoot, "demo/modules/search"), 0700); err != nil {
+					t.Fatal(err)
+				}
 				for _, mount := range projectMounts {
 					dir := filepath.Join(projectsRoot, mount.SubPath)
 					if err := os.MkdirAll(dir, 0700); err != nil {
@@ -256,6 +299,7 @@ func TestSharedDirCreate(t *testing.T) {
 			f.request(f.public, "POST", route, strings.Replace(read, "data", "missing", 1), nil, 409)
 			f.request(f.public, "POST", route+"?async=true", `{"sharedDirs":[{"name":"docs","guestPath":"/mnt/share"}]}`, nil, 409)
 			testSharedDirMultiMount(t, f, e, route, projectsRoot, projectMounts)
+			testSharedDirNestedMounts(t, f, e, route)
 			connect := func(body, name string, async, wantRO bool) *sharedfs.Client {
 				t.Helper()
 				path, status := route, 201

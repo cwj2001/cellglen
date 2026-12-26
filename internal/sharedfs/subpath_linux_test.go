@@ -242,6 +242,137 @@ func TestSameExportSubPathGrants(t *testing.T) {
 	checkExportFDs(t, replacement)
 }
 
+func TestNestedSameExportSubPathGrants(t *testing.T) {
+	const childDir = "modules/search"
+	const repoIndex = childDir + "/index.ts"
+	for _, tc := range []struct {
+		name           string
+		childReadOnly  bool
+		exportReadOnly bool
+	}{
+		{name: "read-write-child"},
+		{name: "read-only-child", childReadOnly: true},
+		{name: "read-only-export", exportReadOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			repoDir := root + "/demo"
+			workDir := repoDir + "/" + childDir
+			must(t, os.MkdirAll(workDir, 0700))
+			must(t, os.WriteFile(repoDir+"/README", []byte("repo"), 0600))
+			must(t, os.WriteFile(workDir+"/index.ts", []byte("old"), 0600))
+			m := manager(t, ExportConfig{
+				Name: "projects", HostPath: root, ReadOnly: tc.exportReadOnly,
+				MaxBytes: 10, MaxInodes: 6, MaxOpenFiles: 1,
+			})
+			mounts := []firecracker.SharedDirMountSpec{
+				{Name: "projects", MountID: "repo", SubPath: "demo", GuestPath: "/repo", ReadOnly: true},
+				{Name: "projects", MountID: "work", SubPath: "demo/" + childDir, GuestPath: "/work", ReadOnly: tc.childReadOnly},
+			}
+			if tc.childReadOnly {
+				mounts[0], mounts[1] = mounts[1], mounts[0]
+			}
+			socket := t.TempDir() + "/vm.sock"
+			var s *Server
+			var err error
+			if tc.exportReadOnly {
+				wantErr(t, m.ValidateMounts(mounts), unix.EROFS)
+				_, err = m.ServeSandbox(t.Context(), "vm", socket, mounts)
+				wantErr(t, err, unix.EROFS)
+				s, err = m.NewServer("vm", mounts)
+			} else {
+				must(t, m.ValidateMounts(mounts))
+				s, err = m.ServeSandbox(t.Context(), "vm", socket, mounts)
+			}
+			must(t, err)
+			e := m.exports["projects"]
+			if e.refs != 2 {
+				t.Fatalf("export refs with two grants = %d, want 2", e.refs)
+			}
+			checkExportFDs(t, root, root, repoDir, workDir)
+
+			connect := func(key string, readOnly bool) *Client {
+				t.Helper()
+				c := pipeClient(t, s)
+				ro, err := c.Hello(key)
+				must(t, err)
+				if ro != readOnly {
+					t.Fatalf("read-only = %v, want %v", ro, readOnly)
+				}
+				return c
+			}
+			workReadOnly := tc.childReadOnly || tc.exportReadOnly
+			repo, work := connect("repo", true), connect("work", workReadOnly)
+			checkRO := func(c *Client, path, contents string) {
+				t.Helper()
+				h, err := c.Open(path, OpenFlagRdOnly)
+				must(t, err)
+				checkRead(t, c, h, contents)
+				_, err = c.Write(h, 0, []byte("no"))
+				wantErr(t, err, unix.EROFS)
+				must(t, c.Release(h))
+
+				_, err = c.Open(path, OpenFlagRdWr)
+				wantErr(t, err, unix.EROFS)
+				_, _, err = c.Create(path+".new", OpenFlagRdWr, 0600)
+				wantErr(t, err, unix.EROFS)
+				wantErr(t, c.Rename(path, path+".new", 0), unix.EROFS)
+				wantErr(t, c.Unlink(path), unix.EROFS)
+			}
+			checkRO(repo, "README", "repo")
+			checkRO(repo, repoIndex, "old")
+
+			if workReadOnly {
+				a, err := repo.Lookup(repoIndex)
+				must(t, err)
+				b, err := work.Lookup("index.ts")
+				must(t, err)
+				if a.Ino != b.Ino {
+					t.Fatalf("index.ts inode differs: /repo has %d, /work has %d", a.Ino, b.Ino)
+				}
+				checkRO(work, "index.ts", "old")
+			} else {
+				checkQuota := func(freeBytes int64) {
+					t.Helper()
+					st, err := work.Statfs()
+					must(t, err)
+					if st.FreeBytes != freeBytes || st.FreeInodes != 1 {
+						t.Fatalf("statfs %+v, want %d free bytes and 1 free inode", st, freeBytes)
+					}
+				}
+				checkQuota(3)
+				h, err := repo.Open("README", OpenFlagRdOnly)
+				must(t, err)
+				_, err = work.Open("index.ts", OpenFlagRdWr)
+				wantErr(t, err, unix.EMFILE)
+				must(t, repo.Release(h))
+
+				h, err = work.Open("index.ts", OpenFlagRdWr)
+				must(t, err)
+				const updated = "newest"
+				_, err = work.Write(h, 0, []byte(updated))
+				must(t, err)
+				_, err = work.Write(h, int64(len(updated)), []byte("!"))
+				wantErr(t, err, unix.ENOSPC)
+				checkQuota(0)
+				must(t, work.Fsync(h))
+				must(t, work.Release(h))
+
+				h, err = repo.Open(repoIndex, OpenFlagRdOnly)
+				must(t, err)
+				checkRead(t, repo, h, updated)
+				must(t, repo.Release(h))
+			}
+
+			must(t, s.Close())
+			if e.refs != 0 {
+				t.Fatalf("export refs after close = %d, want 0", e.refs)
+			}
+			checkExportFDs(t, root, root)
+		})
+	}
+}
+
 func TestSameExportSubPathPartialGrantRollsBack(t *testing.T) {
 	root := t.TempDir()
 	must(t, os.Mkdir(root+"/first", 0700))

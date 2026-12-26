@@ -123,18 +123,52 @@ func TestSharedDirGrantKeyCollisions(t *testing.T) {
 	}
 }
 
-func TestSharedDirInvalidMounts(t *testing.T) {
-	a := SharedDirMountSpec{Name: "projects", MountID: "source", GuestPath: "/workspace", SubPath: "team/source"}
-	b := SharedDirMountSpec{Name: "projects", MountID: "docs", GuestPath: "/docs", ReadOnly: true}
-	for _, subPath := range []string{"", "team", "team/source", "team/source/docs"} {
-		b.SubPath = subPath
-		for _, pair := range [][]SharedDirMountSpec{{a, b}, {b, a}} {
-			if err := ValidateSharedDirMounts(pair); err == nil {
-				t.Errorf("accepted overlapping subpaths: %+v", pair)
+func TestSharedDirNestedMounts(t *testing.T) {
+	mount := func(id, subPath string, ro bool) SharedDirMountSpec {
+		return SharedDirMountSpec{Name: "projects", MountID: id, GuestPath: "/" + id, SubPath: subPath, ReadOnly: ro}
+	}
+	check := func(valid bool, specs ...SharedDirMountSpec) {
+		t.Helper()
+		for range 2 {
+			if err := ValidateSharedDirMounts(specs); (err == nil) != valid {
+				t.Errorf("validate %+v: %v, want valid=%v", specs, err, valid)
+			}
+			slices.Reverse(specs)
+		}
+	}
+
+	for _, paths := range []struct{ parent, child string }{
+		{"demo", "demo/modules/search"},
+		{"", "modules/search"},
+	} {
+		for _, parentRO := range []bool{false, true} {
+			parent := mount("repo", paths.parent, parentRO)
+			for _, childRO := range []bool{false, true} {
+				check(parentRO, parent, mount("work", paths.child, childRO))
+				check(false, parent, mount("work", paths.parent, childRO))
 			}
 		}
 	}
-	b.Name, b.SubPath = "other", a.SubPath
+
+	repo := mount("repo", "demo", true)
+	a, b := mount("a", "demo/a", false), mount("b", "demo/b", false)
+	check(true, repo, a, b)
+	sub := mount("sub", "demo/a/sub", false)
+	check(false, repo, a, sub)
+	a.ReadOnly = true
+	check(true, repo, a, b)
+	check(true, repo, a, sub)
+
+	work := mount("work", "demo/modules/search", false)
+	for _, guestPath := range []string{"/repo", "/repo/work"} {
+		work.GuestPath = guestPath
+		check(false, repo, work)
+	}
+}
+
+func TestSharedDirInvalidMounts(t *testing.T) {
+	a := SharedDirMountSpec{Name: "projects", MountID: "source", GuestPath: "/workspace", SubPath: "team/source"}
+	b := SharedDirMountSpec{Name: "other", MountID: "docs", GuestPath: "/docs", SubPath: a.SubPath, ReadOnly: true}
 	if err := ValidateSharedDirMounts([]SharedDirMountSpec{a, b}); err != nil {
 		t.Fatalf("separate exports with identical subpaths: %v", err)
 	}

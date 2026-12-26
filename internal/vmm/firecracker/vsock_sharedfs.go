@@ -171,8 +171,12 @@ func ValidateGuestSharedDirMounts(specs []SharedDirMountSpec) error {
 	return validateSharedDirMounts(specs, true)
 }
 
-func sharedDirPathsOverlap(a, b string) bool {
-	return a == "" || b == "" || a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+func sharedDirAncestor(parent, child string) bool {
+	if parent == "" { // The export root contains every nonempty subpath.
+		return child != ""
+	}
+	rest, ok := strings.CutPrefix(child, parent)
+	return ok && strings.HasPrefix(rest, "/")
 }
 
 func validateSharedDirMounts(specs []SharedDirMountSpec, guest bool) error {
@@ -198,11 +202,18 @@ func validateSharedDirMounts(specs []SharedDirMountSpec, guest bool) error {
 			if prev.GrantKey() == s.GrantKey() {
 				return errors.New("duplicate shared directory grant key")
 			}
-			if sharedDirPathsOverlap(prev.GuestPath, s.GuestPath) {
+			if prev.GuestPath == s.GuestPath || sharedDirAncestor(prev.GuestPath, s.GuestPath) || sharedDirAncestor(s.GuestPath, prev.GuestPath) {
 				return errors.New("overlapping shared directory mount paths")
 			}
-			if !guest && prev.Name == s.Name && sharedDirPathsOverlap(prev.SubPath, s.SubPath) {
-				return errors.New("overlapping shared directory subpaths")
+			if guest || prev.Name != s.Name {
+				continue
+			}
+			if prev.SubPath == s.SubPath {
+				return errors.New("duplicate shared directory subpath")
+			}
+			if !prev.ReadOnly && sharedDirAncestor(prev.SubPath, s.SubPath) ||
+				!s.ReadOnly && sharedDirAncestor(s.SubPath, prev.SubPath) {
+				return errors.New("nested shared directory subpaths require a read-only parent")
 			}
 		}
 	}
