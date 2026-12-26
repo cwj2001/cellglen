@@ -128,7 +128,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	}
 	// Recovery runs under the DataDir owner lock and only recognizes this
 	// writer's private uncommitted marker temporaries.
-	s := &Store{db: db, owner: owner}
+	s := &Store{db: db, owner: owner, ociImports: make(chan struct{}, DefaultPostgresMaxOpenConns/4)}
 	if err = s.bindPostgresDirectory(ctx, cfg.DataDir, schema); err != nil {
 		return nil, err
 	}

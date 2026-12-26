@@ -347,6 +347,7 @@ func TestPostgresFreshSchemaTables(t *testing.T) {
 		"configuration_publications",
 		"identity_bootstrap",
 		"identity_topology_stream",
+		"managed_oci_refs",
 		"managed_template_names",
 		"managed_template_node_work",
 		"managed_templates",
@@ -363,7 +364,7 @@ func TestPostgresFreshSchemaTables(t *testing.T) {
 func TestPostgresSchemaFourUpgradeRetainsPolicyAndPublications(t *testing.T) {
 	s, cfg, n, request := policyActionFixture(t)
 	ctx := t.Context()
-	if _, err := s.db.ExecContext(ctx, "DROP TABLE managed_template_names, managed_templates"); err != nil {
+	if _, err := s.db.ExecContext(ctx, "DROP TABLE managed_oci_refs, managed_template_names, managed_templates"); err != nil {
 		t.Fatal(err)
 	}
 	var identity string

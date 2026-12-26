@@ -59,6 +59,49 @@ func TestManagedTemplateTransactions(t *testing.T) {
 	})
 }
 
+func testOCIRefRepoint(t *testing.T, a, b *Store) {
+	t.Helper()
+	ctx := t.Context()
+	geometry := "1:128:32:0:false:false"
+	for _, name := range []string{"one", "two"} {
+		rec := templateReservation(name, name)
+		if err := a.ReserveTemplate(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		rec.Status, rec.ManifestSHA256 = templatebuild.StatusReady, strings.Repeat("a", 64)
+		if err := a.UpdateTemplateBuild(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.UpsertOCIRef(ctx, "image:latest", "amd64", geometry, "digest-"+name, name); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.UpsertTemplateAlias(ctx, "stable", name); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := a.LookupTemplate(ctx, "stable"); err != nil || got.Spec.TemplateID != name || got.Spec.Alias != name {
+			t.Fatalf("mutable name did not follow immutable build: %+v %v", got, err)
+		}
+	}
+	if err := b.UpsertTemplateAlias(ctx, "one", "two"); !errors.Is(err, templatebuild.ErrConflict) {
+		t.Fatalf("replaced a canonical ID: %v", err)
+	}
+	if digest, id, err := b.LookupOCIRef(ctx, "image:latest", "amd64", geometry); err != nil || digest != "digest-two" || id != "two" {
+		t.Fatalf("wrong ref %q/%q: %v", digest, id, err)
+	}
+	for _, id := range []string{"one", "two"} {
+		rec, err := b.BeginTemplateDelete(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.CompleteTemplateDelete(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := a.LookupOCIRef(ctx, "image:latest", "amd64", geometry); !errors.Is(err, templatebuild.ErrNotFound) {
+		t.Fatalf("deleted build retained its OCI mapping: %v", err)
+	}
+}
+
 func TestManagedTemplateRemovalWorkSurvivesRestartAndNameReuse(t *testing.T) {
 	t.Run("SQLite", func(t *testing.T) {
 		dir := localTestDir(t)
@@ -153,6 +196,7 @@ func testTemplateRemovalWork(t *testing.T, db *Store, open func() *Store) {
 func testManagedTemplates(t *testing.T, a, b *Store) {
 	t.Helper()
 	ctx := t.Context()
+	testOCIRefRepoint(t, a, b)
 	// Reverse the ID/alias order: each claimant needs both of the same names.
 	start := make(chan struct{})
 	results := make(chan error, 2)

@@ -1,0 +1,119 @@
+package templatebuild
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/cwj2001/cellglen/internal/fctemplate"
+)
+
+// OCIImageResolver resolves a tag to the platform-specific manifest, not the
+// digest of a multi-platform index. The returned image must be digest-pinned.
+type OCIImageResolver interface {
+	ResolveManifestDigest(ctx context.Context, image, arch string) (resolvedImage, manifestDigest string, err error)
+}
+
+// DigestImageResolver is the registry-free default. A controller with a
+// registry client can supply its resolver for mutable tags instead.
+type DigestImageResolver struct{}
+
+func (DigestImageResolver) ResolveManifestDigest(ctx context.Context, image, arch string) (string, string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	normalized, err := NormalizeOCIImage(image)
+	if err != nil {
+		return "", "", err
+	}
+	_, digest, pinned := strings.Cut(normalized, "@")
+	if !pinned {
+		return "", "", fmt.Errorf("%w: tag resolution is not configured; supply a digest-pinned image", ErrInvalidSpec)
+	}
+	return normalized, digest, nil
+}
+
+var (
+	ociDigest     = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	ociRegistry   = regexp.MustCompile(`^[a-z0-9]+(?:[.-][a-z0-9-]+)*(?::[0-9]{1,5})?$`)
+	ociRepository = regexp.MustCompile(`^[a-z0-9]+(?:(?:[._/]|__|-+)[a-z0-9]+)*$`)
+)
+
+// NormalizeOCIImage expands the Docker short forms. A tag accompanying a
+// digest is only a human-readable annotation and cannot change the pin.
+func NormalizeOCIImage(image string) (string, error) {
+	bad := fmt.Errorf("%w: invalid OCI image reference", ErrInvalidSpec)
+	if image == "" || !fctemplate.ValidBaseImageRef(image) {
+		return "", bad
+	}
+	name, digest, pinned := strings.Cut(image, "@")
+	if pinned && !ociDigest.MatchString(digest) {
+		return "", bad
+	}
+	tag := "latest"
+	if colon := strings.LastIndexByte(name, ':'); colon > strings.LastIndexByte(name, '/') {
+		name, tag = name[:colon], name[colon+1:]
+		if !tagPattern.MatchString(tag) {
+			return "", bad
+		}
+	}
+	registry, repo, qualified := strings.Cut(name, "/")
+	if !qualified || !strings.ContainsAny(registry, ".:") && registry != "localhost" {
+		registry, repo = "docker.io", name
+	}
+	registry = strings.ToLower(registry)
+	if registry == "index.docker.io" {
+		registry = "docker.io"
+	}
+	if !ociRegistry.MatchString(registry) || !ociRepository.MatchString(repo) {
+		return "", bad
+	}
+	if registry == "docker.io" && !strings.Contains(repo, "/") {
+		repo = "library/" + repo
+	}
+	ref := registry + "/" + repo
+	if pinned {
+		ref += "@" + digest
+	} else {
+		ref += ":" + tag
+	}
+	if !fctemplate.ValidBaseImageRef(ref) {
+		return "", bad
+	}
+	return ref, nil
+}
+
+type OCITemplateKey struct {
+	Version        int    `json:"v"`
+	ManifestDigest string `json:"manifestDigest"`
+	Arch           string `json:"arch"`
+	CPUCount       int    `json:"cpuCount"`
+	MemoryMB       int    `json:"memoryMB"`
+	DiskSizeMB     int    `json:"diskSizeMB"`
+	VolumeSlots    int    `json:"volumeSlots,omitempty"`
+	Balloon        bool   `json:"balloon,omitempty"`
+	Vsock          bool   `json:"vsock,omitempty"`
+}
+
+func (k OCITemplateKey) GeometryKey() string {
+	return fmt.Sprintf("%d:%d:%d:%d:%t:%t", k.CPUCount, k.MemoryMB, k.DiskSizeMB, k.VolumeSlots, k.Balloon, k.Vsock)
+}
+
+func ComputeOCITemplateID(key OCITemplateKey) (string, error) {
+	if key.Version != 1 || !ociDigest.MatchString(key.ManifestDigest) || key.Arch != "amd64" && key.Arch != "arm64" ||
+		key.CPUCount < 1 || key.CPUCount > 32 || key.MemoryMB < 128 || key.MemoryMB > 1<<20 ||
+		key.DiskSizeMB < 1 || key.DiskSizeMB > 1<<20 || key.VolumeSlots < 0 || key.VolumeSlots > 8 {
+		return "", fmt.Errorf("%w: invalid OCI template key", ErrInvalidSpec)
+	}
+	// This versioned struct fixes field order and omits only zero device options.
+	canonical, err := json.Marshal(key)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canonical)
+	return "tpl-" + hex.EncodeToString(sum[:]), nil
+}

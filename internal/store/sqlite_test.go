@@ -261,7 +261,7 @@ func TestOpenLocalLifecyclePolicyAndRestart(t *testing.T) {
 	}
 
 	// Reopen the existing policy as a v1 database, without the template tables.
-	if _, err := s.db.ExecContext(ctx, `DROP TABLE managed_template_names; DROP TABLE managed_templates;
+	if _, err := s.db.ExecContext(ctx, `DROP TABLE managed_oci_refs; DROP TABLE managed_template_names; DROP TABLE managed_templates;
 ALTER TABLE node_policy DROP COLUMN http_port_policy;
 ALTER TABLE node_policy_actions DROP COLUMN request_http_port_policy;
 ALTER TABLE node_policy_actions DROP COLUMN policy_http_port_policy;

@@ -36,6 +36,7 @@ type Store struct {
 	controller string // stable identity of this exclusively locked data directory
 	local      bool
 	localMu    sync.Mutex
+	ociImports chan struct{} // PostgreSQL advisory locks; leave pool capacity for reservations
 	closeOnce  sync.Once
 	closeErr   error
 }

@@ -230,7 +230,7 @@ UPDATE schema_version SET version=4 WHERE singleton=1;`); err != nil {
 	if _, err = tx.ExecContext(ctx, controlStreamSchema); err != nil {
 		return databaseError(err)
 	}
-	if _, err = tx.ExecContext(ctx, managedTemplateDeletionSchema); err != nil {
+	if _, err = tx.ExecContext(ctx, managedTemplateDeletionSchema+managedOCIRefSchema); err != nil {
 		return databaseError(err)
 	}
 	for _, query := range []string{
@@ -240,6 +240,7 @@ UPDATE schema_version SET version=4 WHERE singleton=1;`); err != nil {
 		"SELECT " + policyActionColumns + " FROM node_policy_actions a LIMIT 0",
 		"SELECT " + managedTemplateColumns + " FROM managed_templates LIMIT 0",
 		"SELECT name,template_id FROM managed_template_names LIMIT 0",
+		"SELECT image_ref,arch,geometry_key,manifest_digest,template_id,updated_at FROM managed_oci_refs LIMIT 0",
 	} {
 		rows, err := tx.QueryContext(ctx, query)
 		if err != nil {
