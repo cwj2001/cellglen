@@ -75,7 +75,7 @@ var upPrimaryHelp = `Usage: cellglen up [OPTIONS]
 Bootstrap a single-host local CellGlen deployment end-to-end in 7 idempotent steps:
   1. artifacts fetch  (root)   Download and SHA-256 verify Firecracker + guest kernel
   2. init             (user)   Initialize deployment config, PKI, and default client profile
-  3. KVM preflight    (root)   Verify jailed UIDs can open /dev/kvm
+  3. KVM preflight    (root)   Verify service and jailed UIDs can open /dev/kvm
   4. host setup       (root)   Configure hardlinks, vmm state dir, cgroups, sudoers, helper policy, systemd
   5. doctor           (user)   Verify host and deployment readiness
   6. template build   (user)   Build pristine Firecracker VM template from preset

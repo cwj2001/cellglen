@@ -340,6 +340,7 @@ func healthyDoctorEnv(t *testing.T, initDir string) (doctorEnv, map[string]fileM
 			return nil, os.ErrNotExist
 		},
 		statfsType:   func(string) (int64, error) { return unix.EXT4_SUPER_MAGIC, nil },
+		accessRW:     func(string) error { return nil },
 		readKVMACL:   func() ([]byte, error) { return nil, nil },
 		lookTool:     func(name string) (string, error) { return "/usr/sbin/" + name, nil },
 		probeReflink: func(dir string) error { return nil },
@@ -390,6 +391,36 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 	if err := writeDoctorTable(&tbl, res); err != nil || !strings.Contains(tbl.String(), fmt.Sprintf("%d passed, 0 warnings, 0 failed", len(res.Checks))) {
 		t.Fatalf("unexpected doctor table: %v\n%s", err, tbl.String())
 	}
+
+	t.Run("service user denied despite allowed jail", func(t *testing.T) {
+		env, _, _, _ := healthyDoctorEnv(t, initDir)
+		env.accessRW = func(path string) error {
+			if path != kvmDevicePath {
+				t.Fatalf("unexpected access check: %s", path)
+			}
+			return os.ErrPermission
+		}
+		res := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, env)
+		if res.OK || !slices.ContainsFunc(res.Checks, func(c doctorCheck) bool {
+			return c.Name == "kvm" && c.Required && c.Status == "fail" &&
+				strings.Contains(c.Fix, `sudo setfacl -m "u:$USER:rw" /dev/kvm`) && !strings.Contains(c.Fix, "usermod")
+		}) {
+			t.Fatalf("missing service-user ACL remediation: %+v", res.Checks)
+		}
+	})
+
+	t.Run("unknown jail uses advisory default range", func(t *testing.T) {
+		env, metas, _, _ := healthyDoctorEnv(t, initDir)
+		delete(metas, "/etc/cellglen/vmm-helper.json")
+		metas[kvmDevicePath] = fileMeta{Exists: true, IsChar: true, Mode: 0660, GID: 108}
+		res := executeDoctor(doctorOptions{helperConfig: "/etc/cellglen/vmm-helper.json"}, env)
+		if !slices.ContainsFunc(res.Checks, func(c doctorCheck) bool {
+			return c.Name == "kvm_jail_access" && !c.Required && c.Status == "warn" &&
+				strings.Contains(c.Fix, "2000001 2000064") && strings.Contains(c.Fix, "setfacl")
+		}) {
+			t.Fatalf("missing advisory default jail range: %+v", res.Checks)
+		}
+	})
 
 	// 1b. Host FORWARD DROP policy emits non-fatal warning referencing Issue #158 (still OK=true).
 	envDrop, _, _, _ := healthyDoctorEnv(t, initDir)
