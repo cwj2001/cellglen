@@ -70,9 +70,9 @@ func TestKubectlStyleHelpAndAdvancedHelp(t *testing.T) {
 		t.Fatalf("--help-advanced failed: exit=%d out=%s", exit, out.String())
 	}
 
-	// 3. All 18 primary command groups return clean per-group help with Examples and zero config reads.
+	// 3. Primary command groups return clean per-group help with Examples and zero config reads.
 	groups := []string{
-		"up", "serve", "cluster", "service", "host", "doctor", "artifacts", "init",
+		"up", "serve", "cluster", "service", "host", "doctor", "artifacts", "init", "upgrade",
 		"template", "sandbox", "exec", "file", "snapshot", "checkpoint",
 		"node", "egress", "diagnostics", "config",
 	}

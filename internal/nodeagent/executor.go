@@ -60,11 +60,13 @@ func (a *Agent) loadAuthority(ctx context.Context) error {
 	if err = a.loadAdmission(); err != nil {
 		return err
 	}
-	if err = a.validateStartupOwnership(ctx); err != nil {
-		return err
-	}
-	if err = a.recoverQueued(ctx); err != nil {
-		return err
+	if !a.rebootDetected {
+		if err = a.validateStartupOwnership(ctx); err != nil {
+			return err
+		}
+		if err = a.recoverQueued(ctx); err != nil {
+			return err
+		}
 	}
 	return a.loadEgressCustody(ctx)
 }

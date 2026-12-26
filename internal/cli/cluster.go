@@ -878,58 +878,6 @@ func serveSubcommandForRole(role string) string {
 	}
 }
 
-func renderRoleSystemdUnit(role, description, binPath, configPath string, uid, stopTimeout int) []byte {
-	sub := serveSubcommandForRole(role)
-	execLine := ":" + quoteSystemdArg(binPath) + " " + quoteSystemdArg("serve") + " " + quoteSystemdArg(sub) + " " + quoteSystemdArg("-config") + " " + quoteSystemdArg(configPath)
-	wants := "network-online.target"
-	after := "network-online.target"
-	privPolicy := "NoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\n"
-	killMode := "process"
-	switch role {
-	case "node-agent":
-		wants = "network-online.target cellglen-vmm-helper.service"
-		after = "network-online.target cellglen-vmm-helper.service"
-		privPolicy = "NoNewPrivileges=no\n" +
-			"CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL CAP_AUDIT_WRITE\n" +
-			"AmbientCapabilities=\n"
-		killMode = "process"
-	case "data-gateway":
-		killMode = "mixed"
-	}
-	unit := "[Unit]\n" +
-		"Description=" + description + "\n" +
-		"Wants=" + wants + "\n" +
-		"After=" + after + "\n" +
-		"StartLimitIntervalSec=infinity\n" +
-		"StartLimitBurst=3\n" +
-		"CollectMode=inactive\n" +
-		"\n" +
-		"[Service]\n" +
-		"Type=exec\n" +
-		"User=" + strconv.Itoa(uid) + "\n" +
-		"UMask=0077\n" +
-		"LimitCORE=0\n" +
-		"LimitNOFILE=1048576\n" +
-		"TasksMax=infinity\n" +
-		privPolicy +
-		"ExecStart=" + execLine + "\n" +
-		systemdHUPReload +
-		"Restart=on-failure\n" +
-		"RestartSec=2s\n" +
-		"TimeoutStopSec=" + strconv.Itoa(stopTimeout) + "s\n" +
-		"KillSignal=SIGTERM\n" +
-		"SendSIGKILL=yes\n" +
-		"KillMode=" + killMode + "\n" +
-		"OOMPolicy=continue\n" +
-		"StandardOutput=journal\n" +
-		"StandardError=journal\n" +
-		"SyslogIdentifier=cellglen-" + role + "\n" +
-		"\n" +
-		"[Install]\n" +
-		"WantedBy=multi-user.target\n"
-	return []byte(unit)
-}
-
 func parseClusterInitArgs(args []string) (clusterInitOptions, helpKind, error) {
 	var o clusterInitOptions
 	if h := checkSubHelp(args); h != helpNone {
@@ -2814,7 +2762,7 @@ func validateAndRenderBundledSystemdUnit(unitBytes []byte, role, expectedOldCfgP
 		seenKeys[fullKey] = true
 		switch fullKey {
 		case "[Unit].Description":
-			if len(v) == 0 || len(v) > 256 {
+			if len(v) == 0 || len(v) > 256 || strings.HasSuffix(v, `\`) {
 				return nil, errors.New("invalid unit description")
 			}
 			for _, r := range v {
@@ -2849,6 +2797,9 @@ func validateAndRenderBundledSystemdUnit(unitBytes []byte, role, expectedOldCfgP
 	}
 
 	sub := serveSubcommandForRole(role)
+	if role == "local" {
+		sub = "controller"
+	}
 	if sub == "" {
 		return nil, errors.New("unsupported systemd role")
 	}
@@ -2862,10 +2813,20 @@ func validateAndRenderBundledSystemdUnit(unitBytes []byte, role, expectedOldCfgP
 		return nil, errors.New("invalid ExecStart binary")
 	}
 
-	// Byte-for-byte equality against canonical renderRoleSystemdUnit blocks all injected/unknown directives.
+	// Accept the current canonical unit and the exact pre-boot-preparation
+	// format emitted into existing deployment directories and join bundles.
 	expectedOriginal := renderRoleSystemdUnit(role, description, binPath, expectedOldCfgPath, uid, stopTimeout)
 	if !bytes.Equal(unitBytes, expectedOriginal) {
-		return nil, errors.New("systemd unit contains unexpected or modified directives")
+		previous := bytes.Replace(expectedOriginal, []byte("StartLimitIntervalSec=300s\n"), []byte("StartLimitIntervalSec=infinity\n"), 1)
+		if role == "local" || role == "node-agent" {
+			previous = bytes.Replace(previous, []byte("Wants=network-online.target\nRequires="+vmmHelperSystemdUnitName+"\n"),
+				[]byte("Wants=network-online.target "+vmmHelperSystemdUnitName+"\n"), 1)
+			pre := systemdCommand(binPath, "host", "boot-verify", "-config", expectedOldCfgPath)
+			previous = bytes.Replace(previous, []byte("ExecStartPre="+pre+"\n"), nil, 1)
+		}
+		if !bytes.Equal(unitBytes, previous) {
+			return nil, errors.New("systemd unit contains unexpected or modified directives")
+		}
 	}
 	if newCfgPath == expectedOldCfgPath {
 		return expectedOriginal, nil

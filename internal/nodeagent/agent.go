@@ -340,7 +340,11 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		}
 		return nil, err
 	}
-	if err = a.loadAuthority(startup); err != nil {
+	storedBootID, currentBootID, err := a.loadBootIdentity(startup)
+	if err == nil {
+		err = a.loadAuthority(startup)
+	}
+	if err != nil {
 		cancel()
 		a.stopVolumePublish()
 		a.stopEgressBroker()
@@ -373,8 +377,14 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 			err = a.recoverVolumes(startup)
 		}
 	}
+	if err == nil && a.rebootDetected {
+		err = a.recoverBootIDChange(startup, currentBootID)
+	}
 	if err == nil {
 		err = a.recoverAuthority(startup)
+	}
+	if err == nil && storedBootID == "" {
+		err = a.persistBootID(startup, currentBootID)
 	}
 	if err == nil {
 		a.otlp, err = c.OTLP.Open("cellglen-node-agent")

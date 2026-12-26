@@ -241,6 +241,7 @@ func serveNodeAgentConfig(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	c.NodeResources.AllowCrashRebootRebind = true
 	resources, err := worker.NewNodeResources(c.NodeResources)
 	if err != nil {
 		return fmt.Errorf("cannot initialize node resource authority: %w", err)

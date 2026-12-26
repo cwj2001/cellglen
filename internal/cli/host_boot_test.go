@@ -1,0 +1,120 @@
+package cli
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+)
+
+func TestHostBootVerifyUsesUnitConfigFlag(t *testing.T) {
+	var diag bytes.Buffer
+	// A missing service file must reach verification, not be mistaken for
+	// a profile and rejected as a missing subcommand argument.
+	code := Run(t.Context(), []string{"host", "boot-verify", "-config", filepath.Join(t.TempDir(), "node.json")}, nil, io.Discard, &diag)
+	if code != 1 || !strings.Contains(diag.String(), "boot_verification_failed") {
+		t.Fatalf("systemd pre-start did not reach verification: %d %s", code, &diag)
+	}
+}
+
+func TestHostBootVerifyRunsAsNodeAndFailsBeforeServe(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "deploy")
+	var diag bytes.Buffer
+	if code := Run(t.Context(), []string{"init", "--dir", dir, "--node-uid", "2050"}, nil, io.Discard, &diag); code != 0 {
+		t.Fatalf("init: %s", &diag)
+	}
+	env, fs := newFakeHostEnv(t, dir, 2050)
+	path := filepath.Join(dir, "config", "sandboxd.json")
+	jail, err := firecracker.DecodeJailConfig(fs.files[filepath.Join(dir, "config", "vmm-helper.json")])
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.readBootPolicy = func(p string) (firecracker.JailConfig, error) {
+		if p != firecracker.JailConfigPath {
+			return firecracker.JailConfig{}, errors.New("not installed policy")
+		}
+		return jail, nil
+	}
+	var hostErr error
+	env.verifyBoot = func(c firecracker.JailConfig, uid int) error {
+		if c.StateDir != jail.StateDir || c.CgroupRoot != jail.CgroupRoot || uid != jail.NodeUID {
+			return errors.New("verification used the wrong installed custody")
+		}
+		return hostErr
+	}
+	env.writeFile = func(string, []byte, os.FileMode) error {
+		t.Fatal("boot-verify wrote a file")
+		return nil
+	}
+	run := func(want int, issue string) {
+		t.Helper()
+		diag.Reset()
+		if code := runHostWithEnv(t.Context(), []string{"boot-verify", "-config", path}, "table", io.Discard, &diag, env); code != want || !strings.Contains(diag.String(), issue) {
+			t.Fatalf("boot verification code=%d diag=%q, expected %d %q", code, diag.String(), want, issue)
+		}
+	}
+	run(0, "")
+	hostErr = errors.New("state mount lacks nosuid,noexec")
+	run(1, "nosuid,noexec")
+	hostErr = nil
+	env.geteuid = func() int { return jail.NodeUID + 1 }
+	run(1, "installed helper policy")
+	env.geteuid = func() int { return 0 }
+	run(1, "unprivileged node service user")
+	env.geteuid = func() int { return jail.NodeUID }
+	fs.files[path] = bytes.ReplaceAll(fs.files[path], []byte(strconv.Quote(jail.CgroupRoot)), []byte(`"/sys/fs/cgroup/mismatched"`))
+	run(1, "does not match")
+}
+
+func TestHostSysctlsPersistDensityAndKeepHigherLiveSettings(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "deploy")
+	var diag bytes.Buffer
+	if code := Run(t.Context(), []string{"init", "--dir", dir}, nil, io.Discard, &diag); code != 0 {
+		t.Fatalf("init: %s", &diag)
+	}
+	env, fs := newFakeHostEnv(t, dir, 0)
+	const instances = 1500
+	const expected = `# Managed by cellglen host setup — persistent KVM host kernel parameters
+fs.protected_hardlinks = 1
+net.ipv4.ip_forward = 1
+net.ipv4.neigh.default.gc_thresh1 = 2314
+net.ipv4.neigh.default.gc_thresh2 = 4628
+net.ipv4.neigh.default.gc_thresh3 = 9256
+net.netfilter.nf_conntrack_max = 1536000
+`
+	fs.files[procSysctl(neighbor3Sysctl)] = []byte("10240\n")
+	fs.files[procSysctl(conntrackSysctl)] = []byte("1800000\n")
+	apply := func(status string) hostStepResult {
+		t.Helper()
+		var res hostSetupResult
+		if code, exit := installHostSysctls(env, instances, &res); code != "" || exit != 0 {
+			t.Fatalf("apply sysctls: code=%s exit=%d steps=%+v", code, exit, res.Steps)
+		}
+		return hostStep(t, res, "sysctl", status)
+	}
+	apply("applied")
+	if m := fs.metas[hostSysctlConfPath]; !m.IsReg || m.UID != 0 || m.GID != 0 || m.Mode != 0644 {
+		t.Errorf("unsafe persistent sysctl config: %+v", m)
+	}
+	if got := string(fs.files[hostSysctlConfPath]); got != expected {
+		t.Errorf("unexpected persistent host sysctls:\n%s", got)
+	}
+	for key, want := range map[string]string{hardlinksSysctl: "1", ipForwardSysctl: "1", neighbor1Sysctl: "2314", neighbor2Sysctl: "4628", neighbor3Sysctl: "10240", conntrackSysctl: "1800000"} {
+		if got := strings.TrimSpace(string(fs.files[procSysctl(key)])); got != want {
+			t.Errorf("live %s=%s, want %s", key, got, want)
+		}
+	}
+	apply("skipped")
+	delete(fs.files, hostSysctlConfPath)
+	delete(fs.metas, hostSysctlConfPath)
+	delete(fs.files, procSysctl(conntrackSysctl))
+	if step := apply("applied"); !strings.Contains(step.Detail, "when nf_conntrack is loaded") || string(fs.files[hostSysctlConfPath]) != expected {
+		t.Fatalf("absent conntrack module must not prevent persistence: %+v", step)
+	}
+}

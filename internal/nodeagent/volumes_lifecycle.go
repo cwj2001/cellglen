@@ -388,6 +388,15 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 			if err := a.recoverVolumeSlots(ctx, id, set); err != nil {
 				return fmt.Errorf("recover volume slots for %s: %w", id, err)
 			}
+			if a.rebootDetected {
+				dead, err := a.bootVolatile(ctx, id)
+				if err != nil {
+					return err
+				}
+				if dead {
+					continue // Reboot recovery aborts the local images rather than extending dead leases.
+				}
+			}
 			if err := a.renewRecoveredVolumes(ctx, id, set); err != nil {
 				return fmt.Errorf("renew recovered sandbox volumes for %s: %w", id, err)
 			}

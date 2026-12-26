@@ -24,7 +24,7 @@ The v0.8.0 workload changes build on the [v0.7.1 qualification results](../opera
 ## Current limits
 
 - **Platforms:** Linux `x86_64` with `/dev/kvm` only. macOS, Windows, and ARM64 execution nodes are not supported.
-- **Host reboots (`runtimeCPU`):** Default provisioning (`cellglen init` and `cellglen cluster node-bundle`) enables `runtimeCPU`. Only fully drained nodes (`0` active reservations/runs) can reopen their CPU ledger across boots. Publish checkpoints before planned reboots (see [restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).
+- **Host reboots (`runtimeCPU`):** Default provisioning enables `runtimeCPU`. Crash-reboot recovery can reclaim dead residents with unchanged CPU policy, delegated path and parent limit. It cannot restore volatile guests. Drain and publish checkpoints before planned reboots (see [restore limits](../operations/backup-and-recovery.md#restore-node-metadata)).
 - **Filesystems:** Disk quota enrollment (`nodeResources.disk`) supports XFS, ext4, and tmpfs, not btrfs. Reflink support speeds up template copies independently of disk quotas.
 - **Workspace checkpoints:** Default ext4 guests use `full_copy`. A single `128 MiB` payload needs the entire `256 MiB` budget to restore: half for the saved files and half for staging. Retained copies on other roots count too. The `<10 ms` `FICLONE` measurement applies only to reflink-capable mounts. Check `copyMode` and `approxBytesUsed` before planning a restore.
 - **Storage:** [Live volume attachment](api.md#live-workspace-volumes) requires a free template drive slot. Step capture and rewind are refused (`409`) while writable volumes are attached. Shared directories require a named export on the execution node.

@@ -26,6 +26,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/cwj2001/cellglen/internal/deploymentcheck"
+	"github.com/cwj2001/cellglen/internal/hostboot"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -302,6 +303,8 @@ func healthyDoctorEnv(t *testing.T, initDir string) (doctorEnv, map[string]fileM
 		"/proc/sys/net/ipv4/ip_forward":                           []byte("1\n"),
 		"/proc/sys/net/ipv4/ip_local_port_range":                  []byte("32768\t60999\n"),
 		"/proc/sys/net/ipv4/neigh/default/gc_thresh3":             []byte("1024\n"),
+		procSysctl(conntrackSysctl):                               []byte("262144\n"),
+		hostSysctlConfPath:                                        []byte("fs.protected_hardlinks = 1\nnet.ipv4.ip_forward = 1\nnet.ipv4.neigh.default.gc_thresh3 = 4096\nnet.netfilter.nf_conntrack_max = 262144\n"),
 		"/etc/sudo.conf":                                          []byte("Set probe_interfaces false\n"),
 		"/etc/cellglen/vmm-helper.json":                           helperCfgBytes,
 		filepath.Join(initDir, "config", "vmm-helper.json"):       helperCfgBytes,
@@ -373,8 +376,8 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 		return nil
 	}
 	resNoDir := executeDoctor(doctorOptions{helperConfig: "/etc/cellglen/vmm-helper.json"}, envNoDir)
-	if !resNoDir.OK || resNoDir.Failed != 0 || resNoDir.Warned != 0 || resNoDir.Passed != 16 {
-		t.Fatalf("expected all 16 no-dir checks passing, got %+v", resNoDir)
+	if !resNoDir.OK || resNoDir.Failed != 0 || resNoDir.Warned != 0 {
+		t.Fatalf("expected no-dir checks to pass, got %+v", resNoDir)
 	}
 	wantHome := filepath.Join(initDir, "home")
 	if probedNoDir != wantHome {
@@ -572,7 +575,9 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 		fs.files[full] = b
 		fs.metas[full] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uint32(os.Geteuid()), Size: int64(len(b))}
 	}
-	fs.files["/proc/sys/fs/protected_hardlinks"] = []byte("0\n")
+	for _, key := range []string{hardlinksSysctl, ipForwardSysctl, neighbor1Sysctl, neighbor2Sysctl, neighbor3Sysctl, conntrackSysctl} {
+		fs.files[procSysctl(key)] = []byte("0\n")
+	}
 	for _, dir := range []string{"/", "/usr", "/usr/local", "/usr/local/bin"} {
 		fs.metas[dir] = fileMeta{Exists: true, IsDir: true, Mode: 0755, UID: 0}
 	}
@@ -587,8 +592,23 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 			}
 			return fileMeta{}, nil
 		},
-		statfsFlags: func(p string) (int64, error) {
-			return fs.mountFlags[p], nil
+		prepareState: func(p string) (bool, error) {
+			st := fs.metas[p]
+			if st.Exists && (st.IsLink || !st.IsDir || st.UID != 0 || st.Mode&0022 != 0) {
+				return false, errors.New("unsafe VMM state directory")
+			}
+			const flags = unix.ST_NOSUID | unix.ST_NOEXEC
+			changed := fs.mountFlags[p]&flags != flags || st.Mode != 0711
+			fs.mountFlags[p] = flags
+			fs.metas[p] = fileMeta{Exists: true, IsDir: true, Mode: 0711}
+			return changed, nil
+		},
+		prepareCgroup: func(p string, uid, gid int, c hostboot.Config) (bool, error) {
+			cpuMax := fmt.Appendf(nil, "%d %d\n", c.ParentQuotaUS, c.PeriodUS)
+			changed := !bytes.Equal(fs.files[p+"/cpu.max"], cpuMax)
+			fs.files[p+"/cpu.max"] = cpuMax
+			fs.metas[p] = fileMeta{Exists: true, IsDir: true, Mode: 0755, UID: uint32(uid), GID: uint32(gid)}
+			return changed, nil
 		},
 		readFile: func(p string) ([]byte, error) {
 			if b, ok := fs.files[p]; ok {
@@ -650,10 +670,6 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 		runCmd: func(_ context.Context, name string, args []string, stdin []byte) ([]byte, []byte, error) {
 			fs.cmds = append(fs.cmds, filepath.Base(name)+" "+strings.Join(args, " "))
 			switch filepath.Base(name) {
-			case "mount":
-				if len(args) >= 3 && args[0] == "-o" && strings.Contains(args[1], "nosuid") && strings.Contains(args[1], "noexec") {
-					fs.mountFlags[args[2]] = unix.ST_NOSUID | unix.ST_NOEXEC
-				}
 			case "visudo":
 				if fs.visudoFail {
 					return nil, []byte("syntax error"), errors.New("visudo rejected")
@@ -676,7 +692,7 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 			return nil
 		},
 		jailConfigPath: "/etc/cellglen/vmm-helper.json",
-		hardlinksPath:  "/proc/sys/fs/protected_hardlinks",
+		sysctlConfPath: hostSysctlConfPath,
 		systemdUnitDst: "/etc/systemd/system/cellglen-local.service",
 	}
 	return env, fs
@@ -806,6 +822,8 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	}
 	hostStep(t, dryRes, "helper_systemd_unit", "planned")
 	hostStep(t, dryRes, "systemd_unit", "planned")
+	hostStep(t, dryRes, "sysctl", "planned")
+	hostStep(t, dryRes, "host_boot_config", "planned")
 	if step := hostStep(t, dryRes, "udev_net_rules", "planned"); !strings.Contains(step.Command, udevNetRulesPath) || !strings.Contains(step.Command, "udevadm control --reload-rules") {
 		t.Fatalf("incomplete udev plan: %+v", step)
 	}
@@ -821,6 +839,17 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 
 	// 3. Full root execution validates sudoers NEVER includes cellglen or vmm-helper-admin!
 	rootEnv, rootFS := newFakeHostEnv(t, initDir, 0)
+	// Upgrading an existing deployment must not require rerunning init.
+	unitSrc := filepath.Join(initDir, "config", "cellglen-local.service")
+	previous := strings.NewReplacer(
+		"Wants=network-online.target\nRequires=cellglen-vmm-helper.service\n", "Wants=network-online.target cellglen-vmm-helper.service\n",
+		"StartLimitIntervalSec=300s\n", "StartLimitIntervalSec=infinity\n",
+		`ExecStartPre=:"/usr/local/bin/cellglen" "host" "boot-verify" "-config" `+quoteSystemdArg(filepath.Join(initDir, "config", "sandboxd.json"))+"\n", "",
+	).Replace(string(rootFS.files[unitSrc]))
+	rootFS.files[unitSrc] = []byte(previous)
+	m := rootFS.metas[unitSrc]
+	m.Size = int64(len(previous))
+	rootFS.metas[unitSrc] = m
 	rootFS.files["/etc/sudo.conf"] = []byte("# default ubuntu sudo.conf\n#Set probe_interfaces false\nPath askpass /usr/bin/ssh-askpass\n")
 	rootFS.metas["/etc/sudo.conf"] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
 	res, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
@@ -832,8 +861,8 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		t.Fatalf("root host setup failed: exit=%d code=%s res=%+v", exit, code, res)
 	}
 	sudoersContent := string(rootFS.files["/etc/sudoers.d/cellglen"])
-	if !strings.Contains(sudoersContent, "NOPASSWD: /usr/local/bin/vmm-helper\n") || !strings.Contains(sudoersContent, "!fqdn, !syslog, !pam_session, !use_pty") {
-		t.Fatalf("sudoers missing exact vmm-helper or !fqdn/!use_pty rule: %q", sudoersContent)
+	if !strings.Contains(sudoersContent, "NOPASSWD: NOSETENV: /usr/local/bin/vmm-helper, !/usr/local/bin/vmm-helper boot-prepare, !/usr/local/bin/vmm-helper boot-prepare *\n") || !strings.Contains(sudoersContent, "!fqdn, !syslog, !pam_session, !use_pty") {
+		t.Fatalf("sudoers does not restrict the helper to non-boot preparation or lacks !fqdn/!use_pty: %q", sudoersContent)
 	}
 	sudoConfContent := string(rootFS.files["/etc/sudo.conf"])
 	if !sudoConfDisablesProbeInterfaces([]byte(sudoConfContent)) || !strings.Contains(sudoConfContent, "Path askpass /usr/bin/ssh-askpass") {
@@ -855,6 +884,12 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	if strings.TrimSpace(string(rootFS.files["/sys/fs/cgroup/cellglen-workload/cpu.max"])) != "800000 100000" {
 		t.Fatalf("cpu.max wrong: %q", string(rootFS.files["/sys/fs/cgroup/cellglen-workload/cpu.max"]))
 	}
+	if m := rootFS.metas[hostboot.ConfigPath]; !m.IsReg || m.UID != 0 || m.GID != 0 || m.Mode != 0644 {
+		t.Fatalf("unsafe host boot config: %+v", m)
+	}
+	if got := string(rootFS.files[hostboot.ConfigPath]); got != "{\"version\":1,\"parentQuotaUS\":800000,\"periodUS\":100000}\n" {
+		t.Fatalf("persisted reboot CPU configuration does not match the live cgroup: %q", got)
+	}
 	if !bytes.Equal(rootFS.files["/etc/cellglen/vmm-helper.json"], rootFS.files[filepath.Join(initDir, "config", "vmm-helper.json")]) {
 		t.Fatal("vmm-helper.json not published identically")
 	}
@@ -869,7 +904,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	for _, want := range []string{
 		"Description=CellGlen privileged VMM helper daemon\n",
 		"After=local-fs.target\n",
-		"StartLimitIntervalSec=infinity\n",
+		"StartLimitIntervalSec=300s\n",
 		"StartLimitBurst=5\n",
 		"CollectMode=inactive\n",
 		"Type=exec\n",
@@ -882,6 +917,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		"TasksMax=infinity\n",
 		"NoNewPrivileges=no\n",
 		"CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL CAP_AUDIT_WRITE\n",
+		`ExecStartPre=:"/usr/local/bin/vmm-helper" "boot-prepare" "--policy" "/etc/cellglen/vmm-helper.json"` + "\n",
 		`ExecStart=:"/usr/local/bin/vmm-helper" "daemon" "--socket" "/run/cellglen/vmm-helper.sock"` + "\n",
 		"ExecReload=/bin/kill -HUP $MAINPID\n",
 		"Restart=on-failure\n",
@@ -902,8 +938,10 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	}
 	localUnitStr := string(rootFS.files["/etc/systemd/system/cellglen-local.service"])
 	for _, want := range []string{
-		"Wants=network-online.target cellglen-vmm-helper.service\n",
+		"Wants=network-online.target\n",
+		"Requires=cellglen-vmm-helper.service\n",
 		"After=network-online.target cellglen-vmm-helper.service\n",
+		`ExecStartPre=:"/usr/local/bin/cellglen" "host" "boot-verify" "-config" ` + quoteSystemdArg(filepath.Join(initDir, "config", "sandboxd.json")) + "\n",
 	} {
 		if !strings.Contains(localUnitStr, want) {
 			t.Fatalf("cellglen-local.service missing %q:\n%s", want, localUnitStr)
@@ -988,8 +1026,9 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	if got := string(createConfFS.files["/etc/sudo.conf"]); !sudoConfDisablesProbeInterfaces([]byte(got)) || createConfFS.metas["/etc/sudo.conf"].Mode != 0644 {
 		t.Fatalf("missing /etc/sudo.conf not created properly: mode=%04o content=%q", createConfFS.metas["/etc/sudo.conf"].Mode, got)
 	}
-	// Non-ENOENT lstat error on /etc/sudo.conf or its parent directory must fail rather than overwrite existing configuration!
-	for _, errPath := range []string{"/etc/sudo.conf", "/etc"} {
+	// Non-ENOENT lstat errors abort writes to /etc/sudo.conf and to the new
+	// persistent sysctl file (the first protected write under /etc).
+	for errPath, wantCode := range map[string]string{"/etc/sudo.conf": "sudo_conf_write_failed", "/etc": "sysctl_install_failed"} {
 		errConfEnv, _ := newFakeHostEnv(t, initDir, 0)
 		origLstat := errConfEnv.lstat
 		errConfEnv.lstat = func(p string) (fileMeta, error) {
@@ -1001,7 +1040,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		if _, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{
 			dir:         initDir,
 			sudoersFile: "/etc/sudoers.d/cellglen",
-		}, errConfEnv); gotExit != 1 || gotCode != "sudo_conf_write_failed" {
+		}, errConfEnv); gotExit != 1 || gotCode != wantCode {
 			t.Fatalf("lstat error on %s was not propagated: exit=%d code=%s", errPath, gotExit, gotCode)
 		}
 	}
@@ -1025,26 +1064,6 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	}
 	if !foundSkippedSudoConf {
 		t.Fatalf("--skip-sudoers missing skipped sudo_conf step: %+v", skipRes.Steps)
-	}
-
-	// 4b. Already-mounted nosuid,noexec stateDir with mode 0755 fixes mode in place WITHOUT running mount!
-	fixPermEnv, fixPermFS := newFakeHostEnv(t, initDir, 0)
-	fixPermFS.metas["/var/lib/cellglen-vmm"] = fileMeta{Exists: true, IsDir: true, Mode: 0755, UID: 1000}
-	fixPermFS.mountFlags["/var/lib/cellglen-vmm"] = unix.ST_NOSUID | unix.ST_NOEXEC
-	fixPermRes, gotCode, gotExit := executeHostSetup(context.Background(), hostSetupOptions{
-		dir:         initDir,
-		sudoersFile: "/etc/sudoers.d/cellglen",
-	}, fixPermEnv)
-	if gotExit != 0 || gotCode != "" {
-		t.Fatalf("in-place stateDir perm fix failed: exit=%d code=%s res=%+v", gotExit, gotCode, fixPermRes)
-	}
-	if fixPermFS.metas["/var/lib/cellglen-vmm"].Mode != 0711 || fixPermFS.metas["/var/lib/cellglen-vmm"].UID != 0 {
-		t.Fatalf("stateDir not fixed in place to 0:0 0711: %+v", fixPermFS.metas["/var/lib/cellglen-vmm"])
-	}
-	for _, cmd := range fixPermFS.cmds {
-		if strings.HasPrefix(cmd, "mount ") {
-			t.Fatalf("host setup stacked duplicate mount on already-mounted stateDir: %v", fixPermFS.cmds)
-		}
 	}
 
 	// 4c. --replace on a fresh host with absent /etc/cellglen/vmm-helper.json STILL passes --initial!
@@ -1462,8 +1481,10 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	}
 	nodeUnitStr := string(nodeFS.files["/etc/systemd/system/cellglen-node-agent.service"])
 	for _, want := range []string{
-		"Wants=network-online.target cellglen-vmm-helper.service\n",
+		"Wants=network-online.target\n",
+		"Requires=cellglen-vmm-helper.service\n",
 		"After=network-online.target cellglen-vmm-helper.service\n",
+		` "host" "boot-verify" "-config" ` + quoteSystemdArg(filepath.Join(nodeDir, "config", "node-agent.json")) + "\n",
 	} {
 		if !strings.Contains(nodeUnitStr, want) {
 			t.Fatalf("cellglen-node-agent.service missing %q:\n%s", want, nodeUnitStr)

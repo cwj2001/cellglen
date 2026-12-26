@@ -37,8 +37,8 @@ Also retain in your private inventory:
 
 Keep `stateDir`, `nodeResources.stateDir`, and `worker.home` in place with matching config for a same-boot daemon restart. Never start the original node and a restored copy in parallel.
 
-- **`runtimeCPU` recovery**: both `cellglen init` and `cluster node-bundle` enable `runtimeCPU` by default. Preserve the original `resources.sqlite` and `authority.lock` files and CPU policy. Any remaining reservations or CPU runs require the original Linux boot and delegated cgroups. Disk quotas independently check backing mount identities.
-- **Host reboots & replacements**: publish checkpoints and fully drain the node before rebooting. An empty `runtimeCPU` ledger can reopen on the new boot; metadata backups do not restore running VMs. If original state cannot reopen, preserve it for inspection and [restore checkpoints](#recover-a-committed-full-checkpoint) onto a compatible node with fresh state.
+- **`runtimeCPU` recovery**: keep `resources.sqlite`, `authority.lock`, and the CPU policy. On a changed Linux boot ID, the node can rebind the delegated root if the path and limits are unchanged. Disk quotas independently check backing mount identities.
+- **Host reboots & replacements**: publish checkpoints and drain before planned reboots. After a crash reboot, the node discards volatile guests and dirty stages, reclaims their charges, and preserves snapshots and hibernated guests. A remote node waits for controller verification before admitting starts. If recovery fails, preserve the state for inspection and [restore checkpoints](#recover-a-committed-full-checkpoint) on a compatible node.
 
 ## Recover a committed full checkpoint
 
@@ -67,8 +67,8 @@ Always use `cellglen checkpoint` (or the [checkpoint API](../guides/checkpoints.
 ## Bring a multi-node cluster back in order
 
 1. **Restore control data (traffic closed)**: restore PostgreSQL, controller state/config, and the matching original vault key.
-2. **Prepare workers**: reuse execution state only for same-boot daemon restarts or a fully drained reboot. For fresh remote workers, onboard a **new node ID** ([worker onboarding](day-two.md#add-or-remove-execution-nodes)), prepare templates/datasets, start `node-agent`, publish with the primary stopped (`cellglen cluster publish`), verify via `cluster status`, and retire old workers separately.
-3. **Start & refresh in order**: start execution nodes → controllers → optional data gateways. After any roster or incarnation change, refresh replica and gateway bundles ([bundle updates](day-two.md#restart-certificate-renewal-and-directory-refresh)), verify gateway incarnation pins, `service status`, `/readyz`, and fresh leases (`node list -o json`), then run `cellglen node ready NODE_ID` and restore checkpoints.
+2. **Prepare workers**: never clone an execution identity. For fresh remote workers, onboard a **new node ID** ([worker onboarding](day-two.md#add-or-remove-execution-nodes)) and prepare templates and datasets. Register or publish the new identity before enabling controller-backed object volumes.
+3. **Start & refresh in order**: make a controller with the published roster available before workers recover object leases. Then start gateways. After any roster or incarnation change, refresh replica and gateway bundles ([bundle updates](day-two.md#restart-certificate-renewal-and-directory-refresh)), verify gateway incarnation pins, `service status`, `/readyz`, and fresh leases (`node list -o json`), then run `cellglen node ready NODE_ID` and restore checkpoints.
 4. **Canary before reopening**: with external LB still closed, run a [canary](deployment.md#verify-before-opening-admission), verify its ID appears in `cellglen node sandboxes node-a` before deleting it, then reopen external traffic.
 
 ## Retention notes

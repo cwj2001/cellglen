@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -83,7 +84,9 @@ func (s *Server) configureExecution(ctx context.Context) error {
 		}
 		var service nodeagent.Service
 		if cfg.Address == "" {
-			resources, e := worker.NewNodeResources(s.cfg.NodeResources)
+			nodeResources := s.cfg.NodeResources
+			nodeResources.AllowCrashRebootRebind = true
+			resources, e := worker.NewNodeResources(nodeResources)
 			if e != nil {
 				return e
 			}
@@ -99,7 +102,7 @@ func (s *Server) configureExecution(ctx context.Context) error {
 				ControllerIdentity:         s.cfg.ControllerIdentity,
 				TemplateID:                 cfg.TemplateID,
 				Worker:                     s.cfg.Worker,
-				NodeResources:              s.cfg.NodeResources,
+				NodeResources:              nodeResources,
 				SandboxMetrics:             s.cfg.SandboxMetrics,
 				CheckpointStore:            s.cfg.CheckpointStore,
 				EgressBroker:               s.cfg.EgressBroker,
@@ -473,10 +476,22 @@ func (s *Server) adminNodes(w http.ResponseWriter, r *http.Request) {
 		reject(w, 403, "controller certificate required")
 		return
 	}
+	type adminNode struct {
+		core.Node
+		Conditions        []NodeCondition `json:"conditions,omitempty"`
+		FencedIncarnation string          `json:"fencedIncarnation,omitempty"`
+		PendingPolicy     bool            `json:"pendingPolicy,omitempty"`
+	}
 	s.router.mu.RLock()
-	nodes := make([]core.Node, 0, len(s.router.byID))
+	nodes := make([]adminNode, 0, len(s.router.byID))
 	for _, n := range s.router.byID {
-		nodes = append(nodes, s.nodeView(n))
+		view := adminNode{Node: s.nodeView(n), Conditions: slices.Clone(n.conditions),
+			PendingPolicy: n.applyingPolicy || n.policyUnknown || n.policyDirectoryInvalid || n.info.PolicyVersion != n.policyVersion}
+		if s.isNodeFencedLocked(n) {
+			view.FencedIncarnation = view.Incarnation
+			view.Accepting = false
+		}
+		nodes = append(nodes, view)
 	}
 	s.router.mu.RUnlock()
 	writeJSON(w, 200, nodes)

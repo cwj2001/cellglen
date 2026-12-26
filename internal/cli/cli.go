@@ -90,6 +90,12 @@ func extractGlobalFlags(args []string) (globalFlags, []string, error) {
 			break
 		}
 		if name, val, hasEq, matched := matchGlobalFlag(tok); matched {
+			// The unit supplies the service configuration here, not a
+			// client profile. Preserve the subcommand's flag spelling.
+			if name == "config" && len(rest) >= 2 && rest[0] == "host" && rest[1] == "boot-verify" {
+				rest = append(rest, tok)
+				continue
+			}
 			if !hasEq {
 				if i+1 >= len(args) {
 					return gf, nil, hintErr("flag needs an argument: " + tok)
@@ -266,6 +272,12 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	}
 	if a[0] == "init" {
 		return runInit(a[1:], mode, out, diag)
+	}
+	if a[0] == "upgrade" {
+		if len(a) < 2 || a[1] != "preflight" {
+			return emitHint(nil, 0, "invalid_arguments", "usage: cellglen upgrade preflight [--dir DEPLOY_DIR] [--url ORIGIN]", 2)
+		}
+		return runUpgradePreflight(ctx, a[2:], gf, out, diag)
 	}
 	if a[0] == "doctor" {
 		return runDoctor(ctx, a[1:], mode, out, diag)

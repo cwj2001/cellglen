@@ -90,6 +90,7 @@ type Config struct {
 	TLS                          TLSFiles                            `json:"tls"`
 	Worker                       worker.Config                       `json:"worker"`
 	NodeResources                worker.NodeResourceConfig           `json:"nodeResources"`
+	BootIDReader                 func() (string, error)              `json:"-"`
 	StorageBindings              []core.StorageBinding               `json:"storageBindings"`
 	CheckpointStore              *checkpointstore.Config             `json:"checkpointStore,omitempty"`
 	EnableRangeUFFDRestore       bool                                `json:"enableRangeUffdRestore,omitempty"`

@@ -280,7 +280,7 @@ List query parameters (`GET /v2/sandboxes`):
 | --- | --- |
 | `limit` | Integer `1..1000` (default `100`) |
 | `order` | `desc` (default) or `asc` |
-| `state` | Comma-separated `running`, `paused`, `hibernated`, `remote-hibernated` (default: all four) |
+| `state` | Comma-separated `running`, `paused`, `hibernated`, `remote-hibernated` (default: all four). For upgrade checks, request `state=queued,starting` separately. This returns only `sandboxID` and `state`, supports order and pagination, and returns `503` if a worker cannot be inspected. |
 | `metadata` | URL-query-encoded `k=v&...` filter inside the parameter value |
 | `startedAfter` | RFC3339Nano timestamp |
 | `template` | Exact template ID |
