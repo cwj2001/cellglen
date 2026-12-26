@@ -4,6 +4,10 @@ This page records **`v0.7.1`** live KVM controlled ablations, 24-hour multi-node
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
 
+## Firecracker v1.19.x SharedMemfd qualification
+
+Use the [live KVM runbook](https://github.com/cwj2001/cellglen/blob/main/validation/qualification/README.md#firecracker-v119x-sharedmemfd-live-kvm) to compare `off` and `auto`, confirm the `on` path, and verify the unsafe-THP refusal on Linux < 6.4. No live v1.19.x measurements are recorded here yet. When recording a run, include the pinned binary digest, kernel and THP policy, template, completed cycles, cold-restore P50/P99, per-process RSS, and canary and cleanup outcomes.
+
 <a id="v071-live-kvm"></a>
 
 ## v0.7.1 controlled ablation, 24-hour chaos soak, and 1,000-VM RAM cliff

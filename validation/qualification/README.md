@@ -80,3 +80,68 @@ outside the checkout), `--source-commit` (the expected checkout commit), and
 checks and writes a `public/summary.json` and, on success, filtered Go events
 and the source commit. Share only the files in `public/`. The DSN, raw output,
 and runner inputs in `private/` are not for upload.
+
+## Firecracker v1.19.x SharedMemfd (live KVM)
+
+Run [`qualify_fc_v119_shared_memfd.sh`](qualify_fc_v119_shared_memfd.sh) only on
+a dedicated, disposable Linux execution node. It launches a local controller,
+creates and destroys real VMs, and restarts that controller between modes.
+It does not install binaries, start the system service, change host THP settings,
+or drain a live node.
+
+1. Pin a stable `v1.19.x` build and obtain its SHA-256 from a trusted release
+   manifest. Keep one VMM version on the test node. For a fleet rollout,
+   qualify separately before using the node cordon/evacuate workflow.
+2. Provision a single-host deployment using the
+   [manual setup](../../docs/getting-started/installation.md). Use a prebuilt
+   Firecracker snapshot template with native envd, at least 8 MiB of free
+   `/dev/shm`, and guest `dd`, `test`, and `sha256sum`. Prepare a loopback
+   controller configuration as `WORKDIR/controller.json` and its matching
+   API key as `WORKDIR/api-key`, both mode `0600`. Use a service-user-owned
+   `WORKDIR` with mode `0700` and keep the controller `dataDir` and `worker.home`
+   inside it. Set both `worker.firecracker` and the active VMM helper config's
+   `firecracker` to the pinned binary, and use the same worker/helper home.
+   Keep the configured VMM helper available, but stop any other controller and
+   remove test workloads before running. The script will not touch their state.
+3. Install Python 3.10+, the SDK dependencies (`pip install ./sdk/python`), and
+   the `zstd` CLI. The service user needs the prepared helper/KVM/UFFD access
+   and visibility of the test VMM's `/proc/<pid>/cmdline` and `status`. For
+   HTTPS, provide the trusted CA via `SSL_CERT_FILE`; the certificate must
+   cover the configured loopback address. Check that the selected filesystem
+   and template can produce compact diff captures.
+4. Run the safe-host matrix as the configured service user:
+
+   ```sh
+   FC_BIN=/absolute/firecracker CELLGLEN_BIN=/absolute/cellglen \
+     FC_SHA256="$TRUSTED_FC_SHA256" WORKDIR=/absolute/private/qualification \
+     validation/qualification/qualify_fc_v119_shared_memfd.sh matrix
+   ```
+
+   It checks two cold restores per VM (including capture after the first
+   restore), verifies `FCSDC1` RAM and `FCSDF1` rootfs payload headers,
+   validates guest RAM and disk canaries, and checks that new sandboxes
+   cannot see the previous sandbox's canaries. It checks for a guest-sized
+   RAM memfd in the controller after each shared restore and for its
+   retirement after hibernate/delete. The defaults are 100 cycles each for
+   `off` and `auto`, plus one explicit `on` cycle. A lower `CYCLES` is a smoke
+   run only. `TEMPLATE_ID` overrides the controller default.
+5. On a **separate disposable Linux < 6.4 host** with an incompatible
+   `shmem_enabled` policy, repeat with `unsafe-thp`. It checks that `on`
+   refuses a UFFD start, leaves no running VMM, and that `auto` succeeds via
+   legacy UFFD on the same host. On Linux >= 6.4 the incompatible-policy
+   guard is not applicable; the script refuses to report a negative result
+   there. Do not change a shared host's THP settings to run this check.
+
+Each run records a private `summary.json` on success, per-cycle JSONL,
+controller logs, and a resource journal. Failed runs also retain partial
+evidence. If interrupted or a create reply is lost, use the journal's
+sandbox ID or create key and qualification metadata to reconcile before
+reusing the deployment. Check for remaining Firecracker processes and
+unresolved controller state; do not delete a deployment directory to
+force cleanup. Only publish derived metrics and qualification outcomes.
+
+Report the exact binary digest, kernel, THP policy, template, completed
+cycles, RSS, and restore P50/P99 in [Benchmarks](../../docs/operations/benchmarks.md).
+RSS counts resident pages in each process, including shared pages; do not
+sum the two RSS values as physical host memory. Canary and custody checks
+detect these tested isolation regressions, not all possible memory leaks.
