@@ -824,7 +824,7 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 		return fcRun{}, err
 	}
 	size := backing.Size()
-	h, sock, err := f.listenUFFD(id, backing, firecracker.UFFDOptions{ExpectSharedMemfd: shared})
+	h, sock, err := f.listenUFFD(id, backing, firecracker.UFFDOptions{ExpectSharedMemfd: shared, PrefillMaxBytes: fcMaxPrefillBytes})
 	if err != nil {
 		return fcRun{}, errors.Join(err, backing.Close())
 	}
@@ -985,6 +985,9 @@ func (f *Firecracker) sealTemplateHotSet(id string) *firecracker.UFFDHandler {
 	f.uffd.mu.Lock()
 	reg := f.uffd.handlers[id]
 	f.uffd.mu.Unlock()
+	if reg.handler != nil {
+		reg.handler.SealPrefill()
+	}
 	if reg.startup != nil {
 		reg.startup.sealStartup()
 	}

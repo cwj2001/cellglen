@@ -158,7 +158,7 @@ func TestFCUFFDPrefetchYieldsAndJoins(t *testing.T) {
 					file, err := os.Open(path)
 					fcMust(t, err)
 					// Hold the launch gate until the foreground operation is blocked.
-					gate := func(b *fcChunkPager) { b.demandInFlight.Add(1) }
+					gate := func(b *fcChunkPager) { b.beginDemand() }
 					var b *fcChunkPager
 					if layered {
 						l, err := NewLayeredChunkUFFDBacking(held, []LayeredDiffLayer{{File: file, Payload: p}}, fcChunkTestSize,

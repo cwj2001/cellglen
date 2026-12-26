@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 const (
@@ -121,12 +123,12 @@ type fcChunkPrefetch struct {
 	hot            []uint64
 	prefetchBudget int
 	demandInFlight atomic.Int32
-	idle           chan struct{}
 	stop           chan struct{}
 	wg             sync.WaitGroup
 }
 
 func (p *fcChunkPrefetch) beginDemand() time.Time {
+	firecracker.AcquireUFFDDemand()
 	p.demandInFlight.Add(1)
 	return time.Now()
 }
@@ -138,32 +140,19 @@ func (p *fcChunkPrefetch) recordDemand(off int64) {
 }
 
 func (p *fcChunkPrefetch) endDemand() {
-	if p.demandInFlight.Add(-1) == 0 && p.idle != nil {
-		select {
-		case p.idle <- struct{}{}:
-		default:
-		}
-	}
+	p.demandInFlight.Add(-1)
+	firecracker.ReleaseUFFDDemand()
 }
 
-// The buffered notification closes the load-to-select race. A stale signal
-// is harmless: only the counter, never the signal, authorizes another read.
+// The global gate brackets the per-pager counter. Its idle transition
+// therefore wakes local and sibling speculative readers together.
 func (p *fcChunkPrefetch) waitIdle() bool {
-	for {
-		select {
-		case <-p.stop:
-			return false
-		default:
-		}
+	for firecracker.WaitUFFDDemandIdle(p.stop) {
 		if p.demandInFlight.Load() == 0 {
 			return true
 		}
-		select {
-		case <-p.stop:
-			return false
-		case <-p.idle:
-		}
 	}
+	return false
 }
 
 func (b *fcChunkPager) start() {
@@ -180,7 +169,6 @@ func (b *fcChunkPager) start() {
 			if len(b.layers[i].entries) != 0 {
 				b.hot = fcHotChunks(b.hot, b.Size())
 				b.stop = make(chan struct{})
-				b.idle = make(chan struct{}, 1)
 				b.wg.Go(b.prefetch)
 				return
 			}

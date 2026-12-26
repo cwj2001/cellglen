@@ -120,7 +120,7 @@ func (c *SharedChunkCache) load(key SharedChunkKey, b *fcChunkPager, prefetch bo
 			}
 			data, prefetched = flight.data, &flight.prefetched
 		} else {
-			if prefetch && b.demandInFlight.Load() > 0 {
+			if prefetch && (b.demandInFlight.Load() > 0 || firecracker.UFFDDemandActive()) {
 				s.mu.Unlock()
 				continue
 			}

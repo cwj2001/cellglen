@@ -1702,6 +1702,8 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			rec.AddCounter(phasetrace.CategoryUFFD, "pages_copied", int64(st.PagesCopied))
 			rec.AddCounter(phasetrace.CategoryUFFD, "pages_zeroed", int64(st.PagesZeroed))
 			rec.AddCounter(phasetrace.CategoryUFFD, "prefetch_pages", int64(st.PrefetchPages))
+			rec.AddCounter(phasetrace.CategoryUFFD, "prefill_pages", int64(st.PrefillPages))
+			rec.AddCounter(phasetrace.CategoryUFFD, "prefill_ioctls", int64(st.PrefillIoctls))
 			uffdReady = fmt.Sprintf(" uffd_faults=%d uffd_copy_ioctls=%d uffd_zero_ioctls=%d uffd_pages_copied=%d uffd_pages_zeroed=%d uffd_prefetch_pages=%d",
 				st.Faults, st.CopyIoctls, st.ZeroIoctls, st.PagesCopied, st.PagesZeroed, st.PrefetchPages)
 		}

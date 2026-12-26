@@ -3,31 +3,118 @@
 package firecracker
 
 import (
+	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
-	UFFDHotChunkSize    = 64 << 10
-	uffdDefaultPrefetch = 64 << 10
-	uffdHotPrefetch     = uffdDefaultPrefetch
+	UFFDHotChunkSize            = 64 << 10
+	UFFDDefaultPrefillMaxBytes  = 8 << 20
+	UFFDMaxPrefillBatchBytes    = 256 << 10
+	UFFDPrefillCoalesceGapBytes = 16 << 10
+	uffdDefaultPrefetch         = 64 << 10
+	uffdHotPrefetch             = uffdDefaultPrefetch
 )
 
-// TemplateHotSet shares one immutable table across restores. Eviction drops
-// the bytes even for running VMs; only an in-progress copy retains its view.
+// Only local demand participates. Allocate a broadcast channel lazily: a
+// foreground read with no speculative waiters needs no channel allocation.
+var uffdDemand struct {
+	active atomic.Int32
+	mu     sync.Mutex
+	idle   chan struct{}
+}
+
+func AcquireUFFDDemand() { uffdDemand.active.Add(1) }
+
+func ReleaseUFFDDemand() {
+	if uffdDemand.active.Add(-1) == 0 {
+		uffdDemand.mu.Lock()
+		if uffdDemand.idle != nil {
+			close(uffdDemand.idle)
+			uffdDemand.idle = nil
+		}
+		uffdDemand.mu.Unlock()
+	}
+}
+
+func UFFDDemandActive() bool { return uffdDemand.active.Load() != 0 }
+
+// WaitUFFDDemandIdle returns false on cancellation, even when already idle.
+func WaitUFFDDemandIdle(stop <-chan struct{}) bool {
+	for {
+		select {
+		case <-stop:
+			return false
+		default:
+		}
+		if !UFFDDemandActive() {
+			return true
+		}
+		uffdDemand.mu.Lock()
+		if !UFFDDemandActive() {
+			uffdDemand.mu.Unlock()
+			continue
+		}
+		if uffdDemand.idle == nil {
+			uffdDemand.idle = make(chan struct{})
+		}
+		idle := uffdDemand.idle
+		uffdDemand.mu.Unlock()
+		select {
+		case <-stop:
+			return false
+		case <-idle:
+		}
+	}
+}
+
+// UFFDHotSpan maps a page-aligned interval of guest backing to the profile slab.
+type UFFDHotSpan struct {
+	Offset int64
+	Length int64
+	SlabAt int
+}
+
+type uffdHotProfile struct {
+	chunks       uffdHotChunks
+	slab         []byte
+	prefillSpans []UFFDHotSpan
+	prefillBytes int64
+}
+
+// TemplateHotSet publishes reactive and startup data as one immutable view.
+// A running copy or prefill window may pin the old view across eviction.
 type TemplateHotSet struct {
-	chunks atomic.Pointer[uffdHotChunks]
+	profile atomic.Pointer[uffdHotProfile]
 }
 
 // Publish transfers ownership of complete UFFDHotChunkSize windows (the last
 // one may end at EOF), keyed by chunk number. A nil table evicts the set.
 func (s *TemplateHotSet) Publish(chunks map[uint64][]byte) {
-	if chunks == nil {
-		s.chunks.Store(nil)
+	s.PublishProfile(chunks, nil, nil)
+}
+
+// PublishProfile takes ownership of the chunks, aligned slab and fault order.
+// An unusable speculative profile must not invalidate reactive reads.
+func (s *TemplateHotSet) PublishProfile(chunks map[uint64][]byte, slab []byte, spans []UFFDHotSpan) {
+	if chunks == nil && len(spans) == 0 {
+		s.profile.Store(nil)
 		return
 	}
-	table := uffdHotChunks(chunks)
-	s.chunks.Store(&table)
+	p := &uffdHotProfile{chunks: chunks, slab: slab, prefillSpans: spans}
+	for _, span := range spans {
+		if !validUFFDWindow(int64(len(slab)), int64(span.SlabAt), span.Length, 4096) ||
+			span.Offset < 0 || span.Offset%4096 != 0 || span.Length > UFFDMaxPrefillBatchBytes {
+			p.slab, p.prefillSpans, p.prefillBytes = nil, nil, 0
+			break
+		}
+		p.prefillBytes += span.Length
+	}
+	s.profile.Store(p)
 }
 
 type uffdHotChunks map[uint64][]byte
@@ -84,8 +171,8 @@ func (b *HotSetUFFDBacking) PlanBatch(off, n, page int64) (int64, bool, error) {
 
 func (b *HotSetUFFDBacking) hotChunks() uffdHotChunks {
 	if b.Hot != nil {
-		if table := b.Hot.chunks.Load(); table != nil {
-			return *table
+		if profile := b.Hot.profile.Load(); profile != nil {
+			return profile.chunks
 		}
 	}
 	return nil
@@ -117,4 +204,143 @@ func (b *HotSetUFFDBacking) ReadAt(dst []byte, off int64) error {
 		return err
 	}
 	return b.SparseFileUFFDBacking.ReadAt(dst, off)
+}
+
+// Except for sealed, the cursor and the region bitmaps belong to run.
+type uffdPrefillState struct {
+	profile  *uffdHotProfile
+	spanIdx  int
+	spanDone int64
+	copied   int64
+	budget   int64
+	sealed   atomic.Bool
+}
+
+// SealPrefill ends speculative copies without stopping demand service.
+func (h *UFFDHandler) SealPrefill() {
+	p := h.poller
+	p.mu.Lock()
+	if l := p.sessions[h.id]; l != nil && l.options.PrefillMaxBytes != 0 {
+		if _, hot := l.backing.(*HotSetUFFDBacking); hot && !l.prefill.sealed.Swap(true) {
+			p.signal()
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (l *uffdSession) startPrefill() {
+	b, ok := l.backing.(*HotSetUFFDBacking)
+	budget := l.options.PrefillMaxBytes
+	if !ok || b.Hot == nil || budget == 0 || l.prefill.sealed.Load() {
+		return
+	}
+	profile := b.Hot.profile.Load()
+	if profile == nil || profile.prefillBytes == 0 {
+		return
+	}
+	if budget < 0 {
+		budget = UFFDDefaultPrefillMaxBytes
+	}
+	l.prefill.profile = profile
+	l.prefill.budget = min(budget, profile.prefillBytes)
+	l.poller.prefilling[l] = struct{}{}
+}
+
+func (l *uffdSession) stopPrefill() {
+	delete(l.poller.prefilling, l)
+	l.prefill.profile = nil
+}
+
+// prefillTurn issues at most one COPY before returning to epoll. Never
+// borrow the demand scratch buffer or retry cursor for speculative data.
+func (l *uffdSession) prefillTurn() (yield bool, err error) {
+	s := &l.prefill
+	span := s.profile.prefillSpans[s.spanIdx]
+	off := uint64(span.Offset + s.spanDone)
+	var r *uffdRegion
+	for i := range l.regions {
+		candidate := &l.regions[i]
+		if off >= candidate.offset && off-candidate.offset < candidate.end-candidate.base {
+			r = candidate
+			break
+		}
+	}
+	defer func() {
+		if s.spanDone == span.Length {
+			s.spanIdx++
+			s.spanDone = 0
+		}
+		if s.spanIdx == len(s.profile.prefillSpans) || s.copied >= s.budget || s.sealed.Load() || l.closing.Load() {
+			l.stopPrefill()
+		}
+	}()
+	if r == nil || off%r.pageSize != 0 || r.pageSize > UFFDMaxPrefillBatchBytes {
+		s.spanDone = span.Length
+		return true, nil
+	}
+	page := int64(r.pageSize)
+	addr := r.base + off - r.offset
+	idx := (addr - r.base) / r.pageSize
+	limit := min(span.Length-s.spanDone, s.budget-s.copied, int64(r.end-addr)) / page
+	if limit == 0 {
+		s.spanDone = span.Length
+		return true, nil
+	}
+	// A removed or already resident page may split a span in the middle.
+	for limit > 0 && (r.has(idx) || r.isRemoved(idx)) {
+		idx++
+		addr += r.pageSize
+		s.spanDone += page
+		limit--
+	}
+	if limit == 0 {
+		return true, nil
+	}
+	n := int64(1)
+	for n < limit && !r.has(idx+uint64(n)) && !r.isRemoved(idx+uint64(n)) {
+		n++
+	}
+	at := int64(span.SlabAt) + s.spanDone
+	data := s.profile.slab[at : at+n*page]
+	if s.sealed.Load() || l.closing.Load() || UFFDDemandActive() {
+		return false, nil
+	}
+	l.stats.copyIoctls.Add(1)
+	l.stats.prefillIoctls.Add(1)
+	count, err := l.ops.copy(l.fd, addr, data)
+	if count > 0 {
+		if count > int64(len(data)) || count%page != 0 {
+			return false, errors.New("invalid UFFD prefill progress")
+		}
+		pages := uint64(count / page)
+		for i := idx; i < idx+pages; i++ {
+			r.loaded[i/64] |= 1 << (i % 64)
+		}
+		l.stats.pagesCopied.Add(pages)
+		l.stats.prefillPages.Add(pages)
+		s.spanDone += count
+		s.copied += count
+		addr += uint64(count)
+		idx += pages
+	}
+	switch err {
+	case unix.EEXIST:
+		l.stats.eexistCount.Add(1)
+		if count < int64(len(data)) {
+			r.loaded[idx/64] |= 1 << (idx % 64)
+			s.spanDone += page
+			return true, l.wake(addr, r.pageSize)
+		}
+	case unix.EAGAIN, unix.EINTR:
+		// Drain any queued balloon events before retrying the suffix.
+		return count > 0, nil
+	case unix.ESRCH, unix.EBADF:
+		return false, errUFFDStopped
+	default:
+		if err != nil || count <= 0 {
+			// An unsupported speculative copy must not fail a live VM.
+			s.sealed.Store(true)
+		}
+	}
+	return true, nil
 }
