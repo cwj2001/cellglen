@@ -973,6 +973,9 @@ func TestClusterJoinRejectsMaliciousAndMalformedBundles(t *testing.T) {
 		if exit := runCluster(context.Background(), args, "table", &out, &diag); exit != 0 || !strings.Contains(out.String(), "Usage: cellglen cluster") {
 			t.Fatalf("cluster %v failed: exit=%d out=%q", args, exit, out.String())
 		}
+		if args[0] == "init" && !strings.Contains(out.String(), bundledStreamSigningKey) {
+			t.Fatal("cluster init help omitted the controller signing key location")
+		}
 	}
 	out.Reset()
 	if exit := runCluster(context.Background(), []string{"unknown"}, "json", &out, &diag); exit != 7 {
@@ -1731,7 +1734,7 @@ func TestClusterControllerBundleRoundTripLiveMTLSAndTamperRejection(t *testing.T
 	out.Reset()
 	diag.Reset()
 	exit = runCluster(context.Background(), []string{"join", "--bundle", ctrl2Bundle, "--dir", ctrl2Dir}, "table", &out, &diag)
-	if exit != 0 || !strings.Contains(out.String(), "controller role:") {
+	if exit != 0 || !strings.Contains(out.String(), "controller role:") || !strings.Contains(out.String(), bundledStreamSigningKey+": installed") {
 		t.Fatalf("controller join failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
 	}
 

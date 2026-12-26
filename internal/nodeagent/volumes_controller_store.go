@@ -64,19 +64,51 @@ func newControllerVolumeStore(a *Agent) (*controllerVolumeStore, error) {
 }
 
 func (s *controllerVolumeStore) call(ctx context.Context, op string, q VolumeLeaseRequest) (VolumeLeaseResponse, error) {
+	body, err := json.Marshal(q)
+	if err != nil {
+		return VolumeLeaseResponse{}, err
+	}
+	streams := s.agent.streams
+	urls := streams.identity.Load().ControlPlaneURLs
+	start := streams.verifiedURL.Load()
+	// Only reads can move to another controller within a call. A dropped
+	// mutation may already have committed.
+	attempts := 1
+	switch op {
+	case "list-node-attachments", "inspect-node-volume", "can-attach":
+		attempts = len(urls)
+	}
+	if _, ok := ctx.Deadline(); !ok && attempts > 1 && s.client.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.client.Timeout)
+		defer cancel()
+	}
+	for i := 0; ; i++ {
+		index := (start + uint64(i)) % uint64(len(urls))
+		remaining := attempts - i
+		out, err := s.callURL(ctx, urls[index], op, q, body, remaining)
+		if err == nil {
+			streams.verifiedURL.Store(index)
+			return out, nil
+		}
+		if remaining == 1 || ctx.Err() != nil || !transientControllerVolumeRPC(err) {
+			return out, err
+		}
+	}
+}
+
+func (s *controllerVolumeStore) callURL(ctx context.Context, base, op string, q VolumeLeaseRequest, body []byte, remaining int) (VolumeLeaseResponse, error) {
 	var out VolumeLeaseResponse
 	if s.agent.selfFenced.Load() {
 		return out, errors.Join(errControllerNodeFenced, volumes.ErrStaleFenceToken)
 	}
-	body, err := json.Marshal(q)
-	if err != nil {
-		return out, err
+	// Reserve time for the other origins, sharing any unused time on failure.
+	if deadline, ok := ctx.Deadline(); ok && remaining > 1 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(remaining))
+		defer cancel()
 	}
-	// Follow signed controller rotation and heartbeat failover. A dropped
-	// lease mutation may already have committed; never replay it here.
-	streams := s.agent.streams
-	urls := streams.identity.Load().ControlPlaneURLs
-	base := strings.TrimSuffix(urls[streams.verifiedURL.Load()%uint64(len(urls))], "/")
+	base = strings.TrimSuffix(base, "/")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/internal/volumes/"+op, bytes.NewReader(body))
 	if err != nil {
 		return out, err
@@ -86,10 +118,10 @@ func (s *controllerVolumeStore) call(ctx context.Context, op string, q VolumeLea
 	headers(req, a.cfg.ID, a.Incarnation(), a.cfg.ClusterID, 0)
 	res, err := s.client.Do(req)
 	if err != nil {
-		return out, &controllerVolumeRPCError{Transient: true, Cause: err}
+		return out, &controllerVolumeRPCError{Transient: !errors.Is(err, errTLSPeerRoleMismatch), Cause: err}
 	}
 	defer res.Body.Close()
-	if res.TLS == nil || len(res.TLS.PeerCertificates) == 0 || !streams.controllerMatches(res.TLS.PeerCertificates[0]) {
+	if res.TLS == nil || len(res.TLS.PeerCertificates) == 0 || !a.streams.controllerMatches(res.TLS.PeerCertificates[0]) {
 		return out, &controllerVolumeRPCError{Cause: errTLSPeerRoleMismatch}
 	}
 	if res.StatusCode != http.StatusOK {

@@ -42,6 +42,11 @@ func (e *controllerVolumeRPCError) Error() string {
 }
 func (e *controllerVolumeRPCError) Unwrap() error { return e.Cause }
 
+func transientControllerVolumeRPC(err error) bool {
+	var rpcErr *controllerVolumeRPCError
+	return errors.As(err, &rpcErr) && rpcErr.Transient
+}
+
 type volumeFenceTrigger struct {
 	volumeID string
 	code     string
@@ -68,8 +73,7 @@ func volumeRenewalFailure(err error) (code string, retry bool) {
 	case errors.Is(err, errVolumeLeaseExpired):
 		return "lease_expired", false
 	}
-	var rpcErr *controllerVolumeRPCError
-	if errors.As(err, &rpcErr) && rpcErr.Transient {
+	if transientControllerVolumeRPC(err) {
 		return "catalog_transient", true
 	}
 	var pg *pgconn.PgError
@@ -216,6 +220,12 @@ func (a *Agent) retryStartupVolumeCatalog(ctx context.Context, op func(context.C
 		code, _ := volumeRenewalFailure(err)
 		if code != "catalog_transient" && code != "renewal_timeout" {
 			return err
+		}
+		// Run's heartbeat loop isn't active yet. A timed-out renewBinding
+		// can return just the attempt deadline, without the transport error.
+		_, controller := a.volumeStore.(*controllerVolumeStore)
+		if a.streams != nil && (transientControllerVolumeRPC(err) || controller && code == "renewal_timeout") {
+			a.streams.verifiedURL.Add(1)
 		}
 		jitter := delay / 5
 		timer := time.NewTimer(min(capDelay, delay-jitter+rand.N(2*jitter+1)))
