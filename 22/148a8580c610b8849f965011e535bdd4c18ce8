@@ -1,0 +1,51 @@
+internal/controlstreams/identity.go
+  s_a89da1666f69a0::t_29bf51e9924634 18-28,216-218,238,250-271
+internal/controlstreams/streams_test.go
+  s_a89da1666f69a0::t_b497eb673daa3e 64-146
+internal/controlstreams/types.go
+  s_821536a29bc6db::t_b7e4b428af8865 25
+internal/datagateway/controller_streams.go
+  s_a89da1666f69a0::t_93d9a937237f28 16,160-163,171-177,179,182,188-211,215,219-264
+internal/datagateway/controller_streams_test.go
+  s_a89da1666f69a0::t_a43aabc5e4ea35 9,12,14-15,21,300-303,345,363-639,751
+internal/datagateway/directory.go
+  s_a89da1666f69a0::t_69c46b08156169 6,17-19,28,62-64
+internal/datagateway/directory_test.go
+  s_a89da1666f69a0::t_e1c8983873379d 5,15,18,30-63
+internal/datagateway/gateway.go
+  s_9009dc59399e5f::t_38d2c284b160ba 25-43,126-134,174-175,177-182,204
+internal/datagateway/handler.go
+  s_a89da1666f69a0::t_5f7a556d9552ec 289-292,294
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "22148a8580c610b8849f965011e535bdd4c18ce8",
+  "prompts": {},
+  "sessions": {
+    "s_821536a29bc6db": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ab8222e7-2047-48df-9e6b-4d518649708c",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_9009dc59399e5f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2b391-183c-71ea-9dc1-bbc47a53d146",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
