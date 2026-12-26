@@ -40,7 +40,7 @@ Send one value for each header:
 
 - Any of these three headers (or a `Host` matching `<port>-<sandboxID>.<sandboxDomain>`) routes the request to the sandbox data path before management/health routes (even if empty/invalid). The owning node validates ownership, token (unless the port is in `publicAppPorts`), running state, `endAt`, and port mapping on every call. Valid traffic wakes auto-paused sandboxes unless traffic wake is disabled.
 - The relay preserves public `Host` and application `Authorization`, strips routing, token, API key and internal headers, and **replaces** `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto` with the immediate peer IP, public authority and ingress scheme. It does not trust an incoming proxy chain. Port `49983` keeps its private host and [restricted `envd` routes](../reference/api.md#envd-target-port-49983).
-- WebSocket upgrades require a valid RFC 6455 handshake. An Origin under `sandboxDomain` may have a different port from the public listener if the hostname and scheme match. A different sandbox or scheme requires an explicit `allowedWebSocketOrigins` entry.
+- WebSocket upgrades require a valid RFC 6455 handshake. The Origin port may differ from the public listener only for the same `<port>-<sandboxID>.<sandboxDomain>` hostname and scheme. Other subdomains do not get this exception. Use `allowedWebSocketOrigins` to explicitly allow another origin.
 
 ## Example request
 

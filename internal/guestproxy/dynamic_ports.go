@@ -170,7 +170,7 @@ func ValidateWebSocketOrigin(origin string, allowedOrigins []string, sandboxHost
 }
 
 // ValidateWebSocketOriginWithDomain compares the ingress scheme and authority.
-// Only the same hostname below sandboxDomain may differ in listener port.
+// Only the same valid sandbox hostname may differ in listener port.
 // sandboxScheme can be empty when only a bare authority is available.
 func ValidateWebSocketOriginWithDomain(origin string, allowedOrigins []string, sandboxHost, sandboxDomain, sandboxScheme string) error {
 	if origin == "" {
@@ -197,8 +197,13 @@ func ValidateWebSocketOriginWithDomain(origin string, allowedOrigins []string, s
 	}
 	if sandboxHost != "" && (sandboxScheme == "" || scheme == sandboxScheme) {
 		h, p := webSocketOriginHost(sandboxHost, defaultPort)
-		if h == host && (p == port || sandboxDomain != "" && strings.HasSuffix(host, "."+strings.ToLower(sandboxDomain))) {
-			return nil
+		if h == host {
+			if p == port {
+				return nil
+			}
+			if _, _, ok := ParseSandboxHost(host, sandboxDomain); ok {
+				return nil
+			}
 		}
 	}
 	for _, allowed := range allowedOrigins {
