@@ -33,14 +33,18 @@ func (a *Agent) egressIntegrityFenced(id string) bool {
 	return a.egressIntegrityFencedLocked(id)
 }
 
-// a.mu is held by callers. Audit runtime state remains bounded by live bindings.
+// a.mu is held by callers that check fencing alongside other agent state.
 func (a *Agent) egressIntegrityFencedLocked(id string) bool {
-	if a.egressAudit == nil {
+	return a.egressAudit.fenced(id)
+}
+
+func (r *egressAuditRuntime) fenced(id string) bool {
+	if r == nil {
 		return false
 	}
-	a.egressAudit.mu.Lock()
-	fenced := a.egressAudit.integrity[id]
-	a.egressAudit.mu.Unlock()
+	r.mu.Lock()
+	fenced := r.integrity[id]
+	r.mu.Unlock()
 	return fenced
 }
 

@@ -1161,7 +1161,9 @@ func TestLiveVolumeSandboxFences(t *testing.T) {
 	e.slots = 1
 	check(h.request().ID, ErrNotFound)
 	rewind := agentRewindBackend{h.agent}
-	_, err = rewind.begin(rewindIdentity(i), false)
+	rewind.mu.Lock()
+	_, err = rewind.beginLocked(rewindIdentity(i), false)
+	rewind.mu.Unlock()
 	mustOK(t, err)
 	check(i.ID, ErrConflict)
 	rewind.end(i.ID)

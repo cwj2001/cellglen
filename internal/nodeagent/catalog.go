@@ -459,11 +459,12 @@ func (a *Agent) policyLocked(ctx context.Context, p *NodePolicy) response {
 		return pending()
 	}
 	if native && changed {
-		// Queued guests have no namespace yet. They pick up this policy at
-		// dispatch, as do hibernated guests on their next network start.
+		// A queued or unsettled binding can return to service after this
+		// commit. Hibernated bindings have no slot and take the current
+		// policy when they next start a namespace.
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO authority(key,value)
 			SELECT 'publishTCP:' || id, '' FROM bindings WHERE kind='instance'
-			AND phase NOT IN ('queued','removed','cancelled','removing','cancelling','hibernated','remote-hibernated')`); err != nil {
+			AND phase NOT IN ('removed','cancelled','hibernated','remote-hibernated')`); err != nil {
 			return pending()
 		}
 	}

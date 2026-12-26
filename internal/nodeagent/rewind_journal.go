@@ -132,9 +132,17 @@ func (b agentRewindBackend) commitStep(ctx context.Context, step, removed StepCh
 	return tx.Commit()
 }
 
-// Both rewind transitions atomically update the non-serving binding phase and
-// its target. Only the verified native completion advances the catalog.
-func (b agentRewindBackend) recordRewind(ctx context.Context, step StepCheckpoint, generation uint64, complete bool) error {
+func (b agentRewindBackend) rewindAvailable(i core.Instance) bool {
+	return b.lifeCtx.Err() == nil && !b.selfFenced.Load() && !b.egressAudit.fenced(i.ID) && !b.instanceExpired(i)
+}
+
+// Both rewind transitions atomically update the binding phase and its target.
+// The manager and active reservation serialize the sandbox, not the SQLite
+// writer. Never acquire Agent.mu while waiting for or holding this transaction.
+func (b agentRewindBackend) recordRewind(ctx context.Context, i core.Instance, step StepCheckpoint, generation uint64, complete bool) error {
+	if !b.rewindAvailable(i) {
+		return ErrRewindBackendUnavailable
+	}
 	tx, err := b.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -144,11 +152,11 @@ func (b agentRewindBackend) recordRewind(ctx context.Context, step StepCheckpoin
 	phase, next := "ready", "rewind-pending"
 	if complete {
 		phase, next = next, phase
-		err = expectStepRow(tx.Exec(`UPDATE step_catalogs SET generation=?,active_sequence=?,pending_sequence=NULL
+		err = expectStepRow(tx.ExecContext(ctx, `UPDATE step_catalogs SET generation=?,active_sequence=?,pending_sequence=NULL
 			WHERE sandbox_id=? AND generation=? AND pending_sequence=?`, generation+1, step.Sequence, sid, generation, step.Sequence))
 	} else {
 		var pending sql.NullInt64
-		if err = tx.QueryRow("SELECT pending_sequence FROM step_catalogs WHERE sandbox_id=?", sid).Scan(&pending); err != nil {
+		if err = tx.QueryRowContext(ctx, "SELECT pending_sequence FROM step_catalogs WHERE sandbox_id=?", sid).Scan(&pending); err != nil {
 			return err
 		}
 		if pending.Valid {
@@ -157,14 +165,19 @@ func (b agentRewindBackend) recordRewind(ctx context.Context, step StepCheckpoin
 			}
 			phase = "rewind-pending"
 		}
-		err = expectStepRow(tx.Exec(`UPDATE step_catalogs SET pending_sequence=? WHERE sandbox_id=? AND generation=?`,
+		err = expectStepRow(tx.ExecContext(ctx, `UPDATE step_catalogs SET pending_sequence=? WHERE sandbox_id=? AND generation=?`,
 			step.Sequence, sid, generation))
 	}
 	if err != nil {
 		return err
 	}
-	if err := expectStepRow(tx.Exec("UPDATE bindings SET phase=? WHERE id=? AND kind='instance' AND phase=?", next, sid, phase)); err != nil {
+	if err := expectStepRow(tx.ExecContext(ctx, "UPDATE bindings SET phase=? WHERE id=? AND kind='instance' AND phase=?", next, sid, phase)); err != nil {
 		return err
+	}
+	// Availability may have changed while waiting for the writer. Check
+	// again without Agent.mu, which a concurrent fence may already hold.
+	if !b.rewindAvailable(i) {
+		return ErrRewindBackendUnavailable
 	}
 	return tx.Commit()
 }
@@ -453,7 +466,10 @@ func (a *Agent) readStepCatalogs(ctx context.Context, owned map[string]ownedStep
 			current = &rewindSandbox{identity: rewindIdentity(i), sequence: sequence, generation: generation}
 			active, pending, pendingFound = activeSequence, pendingSequence, false
 			if phase != "removing" && phase != "cancelling" {
-				if (phase == "rewind-pending") != pending.Valid {
+				// The independent integrity fence can supersede either
+				// rewind phase without retiring the named snapshots.
+				fenced := phase == egressIntegrityUnknownPhase && a.egressAudit.fenced(sid)
+				if !fenced && (phase == "rewind-pending") != pending.Valid {
 					return nil, nil, errInvalidStepCatalog
 				}
 				catalogs[sid] = current

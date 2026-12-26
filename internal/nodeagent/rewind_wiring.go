@@ -63,6 +63,9 @@ func (a *Agent) rewindInstanceLocked(id string, restore bool) (core.Instance, er
 	if a.closed {
 		return core.Instance{}, ErrClosed
 	}
+	if a.selfFenced.Load() {
+		return core.Instance{}, ErrRewindBackendUnavailable
+	}
 	i, phase, err := a.journal.instance(id)
 	if a.active[id] {
 		return i, ErrRewindInProgress
@@ -98,9 +101,7 @@ func (b agentRewindBackend) VerifySandboxState(ctx context.Context, id SandboxId
 	return err
 }
 
-func (b agentRewindBackend) begin(id SandboxIdentity, restore bool) (core.Instance, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+func (b agentRewindBackend) beginLocked(id SandboxIdentity, restore bool) (core.Instance, error) {
 	i, err := b.rewindInstanceLocked(id.SandboxID, restore)
 	if err != nil {
 		return i, err
@@ -126,7 +127,7 @@ func (a *Agent) ownsStepSnapshot(ref string) bool {
 		return false
 	}
 	var count int
-	return a.journal.db.QueryRow("SELECT COUNT(*) FROM authority WHERE key GLOB ? AND value IN ('',?)", "step:*:"+id, ref).Scan(&count) == nil && count == 1
+	return a.journal.reader().QueryRow("SELECT COUNT(*) FROM authority WHERE key GLOB ? AND value IN ('',?)", "step:*:"+id, ref).Scan(&count) == nil && count == 1
 }
 
 func (b agentRewindBackend) ownsCapturedStep(ctx context.Context, sid, snapshotID, ref string) bool {
@@ -152,7 +153,9 @@ func (b agentRewindBackend) rewindVolumes(id string) ([]worker.FCVolumeDrive, er
 }
 
 func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity, step string) (StepArtifact, error) {
-	i, err := b.begin(id, false)
+	b.mu.Lock()
+	i, err := b.beginLocked(id, false)
+	b.mu.Unlock()
 	if err != nil {
 		return StepArtifact{}, err
 	}
@@ -257,11 +260,21 @@ func (b agentRewindBackend) DestroyFork(ctx context.Context, id SandboxIdentity)
 }
 
 func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdentity, artifact StepArtifact) (SandboxIdentity, error) {
-	i, err := b.begin(id, true)
+	b.mu.Lock()
+	i, err := b.beginLocked(id, true)
 	if err != nil {
+		b.mu.Unlock()
 		return SandboxIdentity{}, err
 	}
+	ctx = b.withPublishedTCPRangesLocked(ctx)
+	b.mu.Unlock()
 	defer b.end(i.ID)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(b.lifeCtx, cancel)
+	defer stop()
+	stopOnFence := context.AfterFunc(b.volumePublishCtx, cancel)
+	defer stopOnFence()
 	drives, err := b.rewindVolumes(i.ID)
 	if err != nil {
 		return SandboxIdentity{}, err
@@ -317,13 +330,19 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	if target.Sequence == 0 {
 		return SandboxIdentity{}, ErrStepNotFound
 	}
-	b.mu.Lock()
-	err = b.recordRewind(ctx, target, generation, false)
-	if err == nil {
-		b.invalidateDataStreamsLocked(i.ID)
+	// The active reservation blocks new streams across both commits. Existing
+	// streams are revoked only after the intent commits, before native restore.
+	if err := b.recordRewind(ctx, i, target, generation, false); err != nil {
+		return SandboxIdentity{}, err
 	}
+	b.mu.Lock()
+	b.invalidateDataStreamsLocked(i.ID)
+	available := !b.closed && b.rewindAvailable(i)
 	b.mu.Unlock()
-	if err != nil {
+	if !available {
+		return SandboxIdentity{}, ErrRewindBackendUnavailable
+	}
+	if err := ctx.Err(); err != nil {
 		return SandboxIdentity{}, err
 	}
 	i.State = "running"
@@ -348,14 +367,11 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	if !running {
 		return SandboxIdentity{}, ErrSandboxNotFound
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.closed || b.egressIntegrityFencedLocked(i.ID) || b.instanceExpired(i) {
-		return SandboxIdentity{}, ErrRewindBackendUnavailable
-	}
-	if err := b.recordRewind(ctx, target, generation, true); err != nil {
+	if err := b.recordRewind(ctx, i, target, generation, true); err != nil {
 		return SandboxIdentity{}, err
 	}
+	// After the durable transition the manager must advance its generation.
+	// Close, fencing and expiry still gate data access independently of phase.
 	return id, nil
 }
 
