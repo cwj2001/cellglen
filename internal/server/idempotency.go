@@ -18,6 +18,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 )
 
 var errIdempotencyConflict = errors.New("Idempotency-Key already used with a different request body")
@@ -319,6 +320,64 @@ func (e *createEntry) recordRefusal(err error) {
 	} else if !e.replaying {
 		e.createOwner = createOwner{}
 	}
+}
+
+// Build IDs can contain hyphens. Strip the fixed key fingerprint from the
+// right rather than splitting on a delimiter inside the immutable build ID.
+func (e *createEntry) importBuildID() string {
+	rest, ok := strings.CutPrefix(e.operationID, "import-")
+	if !ok {
+		return ""
+	}
+	key := sha256.Sum256([]byte(e.key))
+	build, ok := strings.CutSuffix(rest, "-"+hex.EncodeToString(key[:]))
+	if !ok || !templatebuild.ValidBuildID(build) {
+		return ""
+	}
+	return build
+}
+
+// The delivery record was written before the owner binding. Reconstruct the
+// original command even if the first controller died before sending it. If a
+// rebuild has retired that generation, only a read of the original owner is
+// permitted; there is no publication left to authorize a new admission.
+func (s *sandboxGateway) boundImport(w http.ResponseWriter, r *http.Request, e *createEntry, build string) (templatebuild.BuildRecord, bool) {
+	if build == "" {
+		reject(w, http.StatusConflict, "invalid bound import identity")
+		return templatebuild.BuildRecord{}, false
+	}
+	if metadata, ok := s.templateMetadata.(interface {
+		LookupTemplateInstall(context.Context, string, string) (templatebuild.BuildRecord, error)
+	}); ok {
+		rec, err := metadata.LookupTemplateInstall(r.Context(), e.ownerNodeID, build)
+		if err == nil && rec.BuildID == build && (rec.Status == templatebuild.StatusReady || rec.Status == templatebuild.StatusBuilding) {
+			return rec, true
+		}
+		if err != nil && !errors.Is(err, templatebuild.ErrNotFound) {
+			templateBuildError(w, err)
+			return templatebuild.BuildRecord{}, false
+		}
+	}
+	node, release, err := s.router.boundCreateNode(e)
+	if err != nil {
+		s.creationError(w, err)
+		return templatebuild.BuildRecord{}, false
+	}
+	defer release()
+	id, err := core.ExecutionIDForOperation(node.info.RouteTag, false, e.operationID+":"+hex.EncodeToString(e.fingerprint[:]))
+	if err != nil || id != e.sandboxID {
+		reject(w, http.StatusConflict, "invalid bound sandbox identity")
+		return templatebuild.BuildRecord{}, false
+	}
+	instance, err := node.service.Instance(r.Context(), id)
+	if err != nil {
+		s.creationError(w, err)
+	} else if instance.ID != id || instance.Owner != node.info.Owner {
+		reject(w, http.StatusConflict, "bound import owner changed")
+	} else {
+		s.writeCreateResponse(w, r, instance, "create:"+e.operationID, build)
+	}
+	return templatebuild.BuildRecord{}, false
 }
 
 // Both ordinary creates and snapshot creates pass here before node I/O. Sync

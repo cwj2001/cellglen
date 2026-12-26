@@ -55,7 +55,7 @@ type sandboxGateway struct {
 	managedNamesMu   sync.RWMutex
 	managedNamesSeq  uint64
 	managedNames     map[string]*templatebuild.BuildRecord
-	ociRefsCache     map[ociLookup]string // guarded by managedNamesMu
+	ociRefsCache     map[ociLookup]ociRefEntry // guarded by managedNamesMu
 	ociImportGroup   singleflight.Group
 	cacheTemplates   bool
 	bindings         map[string]core.Storage
@@ -992,14 +992,21 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	awaitBuild := ""
 	if request.Image != "" {
 		var ok bool
-		publication, ok = s.resolveCreateImage(w, r.Context(), &request)
+		if entry != nil && entry.replaying && strings.HasPrefix(entry.operationID, "import-") {
+			// A pending owner binding predates the current tag. Do not resolve
+			// (or start importing) whatever the tag happens to point at now.
+			awaitBuild = entry.importBuildID()
+			publication, ok = s.boundImport(w, r, entry, awaitBuild)
+		} else {
+			publication, ok = s.resolveCreateImage(w, r.Context(), &request)
+			if publication.Status == templatebuild.StatusBuilding {
+				awaitBuild = publication.BuildID
+			}
+		}
 		if !ok {
 			return
 		}
 		templateID, manifest = publication.Spec.TemplateID, publication.ManifestSHA256
-		if publication.Status == templatebuild.StatusBuilding || entry != nil && entry.replaying && strings.HasPrefix(entry.operationID, "import-") {
-			awaitBuild = publication.BuildID
-		}
 	}
 	var lastErr error
 	var tried [maxCreateAttempts]*executionNode
