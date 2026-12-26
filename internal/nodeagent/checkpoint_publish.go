@@ -224,6 +224,10 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 			return response{Checkpoint: &record.Receipt}
 		}
 	}
+	if fresh && a.selfFenced.Load() {
+		a.mu.Unlock()
+		return refused(AdmissionFenceNodeFenced)
+	}
 	if a.closed || a.active[q.ID] {
 		a.mu.Unlock()
 		return pending()

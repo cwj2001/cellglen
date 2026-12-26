@@ -116,6 +116,35 @@ func assertFenceRefusal(t *testing.T, reason string, err error) {
 	}
 }
 
+func TestSelfFenceRefusesSnapshotAndLifecycleMutations(t *testing.T) {
+	ctx := t.Context()
+	h, backend := checkpointHarness(t, checkpointS3(t), "source-node")
+	i, err := h.client.Create(ctx, h.request())
+	mustOK(t, err)
+	snap, err := h.client.Capture(ctx, i.ID, "before-fence")
+	mustOK(t, err)
+	h.agent.selfFence()
+
+	_, err = h.client.Capture(ctx, i.ID, "after-fence")
+	assertFenceRefusal(t, AdmissionFenceNodeFenced, err)
+	_, err = h.client.RefreshStorage(ctx, i.ID, "after-fence")
+	assertFenceRefusal(t, AdmissionFenceNodeFenced, err)
+	_, err = h.client.PublishCheckpoint(ctx, snap.ID, "after-fence")
+	assertFenceRefusal(t, AdmissionFenceNodeFenced, err)
+	_, err = h.client.SetTimeout(ctx, TimeoutRequest{ID: i.ID, OperationID: "after-fence", TimeoutSeconds: 60})
+	assertFenceRefusal(t, AdmissionFenceNodeFenced, err)
+	for _, level := range []string{"resident", "hibernate", "remote"} {
+		_, err = h.client.Suspend(ctx, i.ID, level, "after-fence")
+		assertFenceRefusal(t, AdmissionFenceNodeFenced, err)
+	}
+	_, err = h.client.SyncTemplate(ctx, TemplateSyncRequest{TemplateID: "after-fence"})
+	assertFenceRefusal(t, AdmissionFenceNodeFenced, err)
+
+	// Remote hibernation can enter publication directly after command admission.
+	q := command{Operation: "checkpointPublish", ID: snap.ID, Key: "publish:internal"}
+	assertFenceRefusal(t, AdmissionFenceNodeFenced, remoteError(h.agent.publishCheckpoint(ctx, q, backend)))
+}
+
 func TestHeartbeat409FencedTerminatesLocalVMsAndClosesAdmission(t *testing.T) {
 	ctx := t.Context()
 	h, engine := fenceTestHarness(t)
@@ -618,6 +647,34 @@ func TestFenceKillsWithWriterBlockedAndJoinsPersistenceOnClose(t *testing.T) {
 	}
 	if !errors.Is(err, errControllerNodeFenced) {
 		t.Fatalf("joining close failed to preserve the fence: %v", err)
+	}
+}
+
+func TestFenceRetryPersistsAfterTeardownConverged(t *testing.T) {
+	// Drive the retry tick directly, without a second fence signal or shutdown.
+	a := &Agent{journal: newCacheJournal(t)}
+	a.markSelfFenced()
+	_, err := a.journal.db.Exec(`CREATE TRIGGER reject_fence BEFORE INSERT ON authority
+		WHEN NEW.key='fenced_incarnation' BEGIN SELECT RAISE(ABORT,'temporary fence write failure'); END`)
+	mustOK(t, err)
+	awaitFenceEvent(t, a.persistFence(), "initial fence write")
+	_, err = a.journal.db.Exec("DROP TRIGGER reject_fence")
+	mustOK(t, err)
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	a.retryFencedTeardown(cancelled)
+	a.joinFencePersistence()
+	var incarnation string
+	if err := a.journal.reader().QueryRow("SELECT value FROM authority WHERE key='fenced_incarnation'").Scan(&incarnation); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unexpected durable marker before live retry: %q, %v", incarnation, err)
+	}
+
+	a.retryFencedTeardown(t.Context())
+	a.joinFencePersistence()
+	mustOK(t, a.journal.reader().QueryRow("SELECT value FROM authority WHERE key='fenced_incarnation'").Scan(&incarnation))
+	if incarnation != a.Incarnation() {
+		t.Fatalf("retry persisted %q, want %q", incarnation, a.Incarnation())
 	}
 }
 

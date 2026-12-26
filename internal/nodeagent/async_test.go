@@ -599,6 +599,36 @@ func TestQueuedPlacementCountsWorkerWaitOnce(t *testing.T) {
 	mustOK(t, h.client.Remove(ctx, i.ID))
 }
 
+func TestFenceDropsAsyncStartupSlotWaiter(t *testing.T) {
+	h := asyncHarness(t, 41324, 41325)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	release, err := h.resources.AcquireStartupSlot(ctx, 100000)
+	mustOK(t, err)
+	defer release()
+	q := createIntentRequest(h)
+	q.Async = true
+	a := h.agent
+	_, err = a.Create(ctx, q)
+	mustOK(t, err)
+	for h.resources.ObservePlacementCapacity(ctx).Capacity.Waiting != 1 {
+		if ctx.Err() != nil {
+			t.Fatal("worker did not reach the planning FIFO")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	a.mu.Lock()
+	job := a.starts.byID[q.ID].job
+	a.mu.Unlock()
+	a.selfFence()
+	lookupCreateResult(t, a, q, true, "accepted", "gone")
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if job.waitingSlot || a.starts.slotWaiters != 0 || a.starts.queued != 0 {
+		t.Fatalf("cancelled startup still waiting=%t, waiters=%d queued=%d", job.waitingSlot, a.starts.slotWaiters, a.starts.queued)
+	}
+}
+
 func TestQueuedJournalTransitionsReleaseAgentLock(t *testing.T) {
 	for _, path := range []string{"claim/delete", "cancel/claim", "claim/close", "claim/failure", "cancel/failure"} {
 		t.Run(path, func(t *testing.T) {

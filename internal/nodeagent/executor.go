@@ -318,7 +318,8 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		return refused("invalid_request")
 	}
 	switch q.Operation {
-	case "create", "restore", "checkpointRestore", "resume", "updateNetwork":
+	case "create", "restore", "checkpointRestore", "resume", "updateNetwork",
+		"capture", "refresh", "checkpointPublish", "lifetimeSet", "pause", "hibernate", "remoteHibernate", "templateSync":
 		if a.selfFenced.Load() {
 			return refused(AdmissionFenceNodeFenced)
 		}
