@@ -449,6 +449,10 @@ Read-only checks for queued or starting sandboxes, node custody and fences,
 and persisted schema compatibility. Supply a deployment directory, a controller
 URL, or a configured client profile. Use operator mTLS for node diagnostics.
 
+For local --dir checks, stop the SQLite writer cleanly first. To stay read-only,
+preflight opens the database in immutable mode and refuses nonempty -wal or
+-journal files rather than ignoring pending changes. Do not delete these files.
+
 Exit status: 0 ready, 4 upgrade blocked, 2 invalid arguments or configuration.
 
 Examples:

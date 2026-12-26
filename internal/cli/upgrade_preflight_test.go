@@ -163,6 +163,54 @@ func TestUpgradePreflightInvalidConfig(t *testing.T) {
 	}
 }
 
+func TestUpgradePreflightExplainsAndPreservesLiveWAL(t *testing.T) {
+	root := t.TempDir()
+	setUpgradeNoProfile(t, root)
+	var out, diag bytes.Buffer
+	run := func(want int, args ...string) string {
+		t.Helper()
+		out.Reset()
+		diag.Reset()
+		if exit := Run(t.Context(), append([]string{"upgrade", "preflight"}, args...), nil, &out, &diag); exit != want {
+			t.Fatalf("exit=%d, want %d: %s %s", exit, want, &out, &diag)
+		}
+		return out.String()
+	}
+	help := run(0, "--help")
+	for _, phrase := range []string{"--dir", "stop", "SQLite", "-wal", "read-only"} {
+		if !strings.Contains(help, phrase) {
+			t.Errorf("preflight help omits %q: %s", phrase, help)
+		}
+	}
+
+	dir := filepath.Join(root, "deploy")
+	agent := createUpgradeSQLiteDeployment(t, dir, 8, false)
+	writer, err := sql.Open("sqlite3", agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := writer.Exec("CREATE TABLE live_write(id INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotUpgradeFiles(t, dir)
+	if info, err := os.Stat(agent + "-wal"); err != nil || info.Size() == 0 {
+		t.Fatalf("fixture has no live WAL: %v", err)
+	}
+	if msg := run(4, "--dir", dir); !strings.Contains(msg, "stop its writer cleanly") {
+		t.Fatalf("missing actionable blocker: %s", msg)
+	}
+	assertUpgradeFilesUnchanged(t, dir, before)
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before = snapshotUpgradeFiles(t, dir)
+	if msg := run(0, "--dir", dir); !strings.Contains(msg, "Ready: true") {
+		t.Fatalf("clean shutdown did not resolve WAL blocker: %s", msg)
+	}
+	assertUpgradeFilesUnchanged(t, dir, before)
+}
+
 func TestUpgradePreflightSQLiteCustodyAndSidecars(t *testing.T) {
 	for _, tc := range []struct{ name, detail string }{
 		{"resident", "resources.sqlite has 1 resident custody blockers"},

@@ -50,6 +50,8 @@ Require the entire chain to succeed before installing (if anything fails, discar
 
 Run `cellglen upgrade preflight --dir "$DEPLOYMENT_DIR" -o json` with the candidate binary. Include a controller profile with operator mTLS for remote checks. Resolve queued starts, stale or fenced nodes, outstanding template jobs, and incompatible persisted formats before proceeding. Exit `4` indicates blockers; preflight never migrates state.
 
+For local SQLite checks, stop the writer cleanly before using `--dir`. Preflight refuses nonempty `-wal` or `-journal` files because its read-only, immutable view would miss pending changes. Do not delete sidecars to clear a blocker.
+
 For object volumes, upgrade the controller first. Switch remote workers to `volumes.catalogMode: "controller"` and remove their PostgreSQL DSN, secret projection and database access. Keep the original catalog and S3 prefix. An explicit `postgresDsnFile` still selects legacy PostgreSQL mode if `catalogMode` is omitted. Never use `local-sqlite` as a substitute for an unavailable shared catalog.
 
 - **Back up the stopped controller policy store.** The first upgraded start migrates PostgreSQL and local SQLite policy history. Restore a pre-upgrade backup rather than starting older controllers on the upgraded store.
