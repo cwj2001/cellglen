@@ -49,6 +49,11 @@ func TestEntrypoint(t *testing.T) {
 				t.Error("public credential separation")
 			}
 		}
+		switch {
+		case r.Method == http.MethodDelete && r.URL.Path == "/v3/templates/tpl-demo":
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		switch r.URL.Query().Get("key") {
 		case "redirect":
 			http.Redirect(w, r, "https://example.invalid", 307)
@@ -116,7 +121,8 @@ func TestEntrypoint(t *testing.T) {
 		call(tc.exit, "diagnostics", "operation", "--node", "node-a", "--key", tc.key)
 	}
 	call(0, "template", "list")
-	call(7, "template", "delete")
+	call(2, "template", "delete")
+	call(0, "template", "delete", "tpl-demo")
 	call(2, "diagnostics", "node", "../escape")
 	// Secret-free config.json is accepted at 0644, while group-writable config.json
 	// and non-0600 secret key files remain strictly rejected before dispatch.
