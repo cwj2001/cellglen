@@ -112,7 +112,7 @@ func (m *sharedFuseMount) openClient(ctx context.Context) (*sharedfs.Client, boo
 	}
 	client := sharedfs.NewClient(conn)
 	stop := context.AfterFunc(ctx, func() { client.Close() })
-	ro, err := client.Hello(m.spec.Name)
+	ro, err := client.Hello(m.spec.GrantKey())
 	if !stop() {
 		err = ctx.Err()
 	}
