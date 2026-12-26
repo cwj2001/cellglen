@@ -179,6 +179,7 @@ int main(void) {
            s.id, s.root_path, s.uid, s.uffd, s.memory_merge, s.root, s.out, s.disk, s.binary,
            s.kernel, s.backend, s.state, s.netns, s.devices[0], s.devices[1], s.devices[2], s.devices[3],
            s.air_gapped, s.vsock, s.ro_drives[0], s.ro_drives[1], s.sharedfs);
+    printf(" %d %d", s.placeholders[0], s.images[0]);
     return 0;
 }`)
 	for _, mode := range []string{"boot", "file", "uffd", "merge-boot", "merge-uffd", "vsock", "airgap", "shared-uffd"} {
@@ -214,11 +215,62 @@ int main(void) {
 		cmd := exec.Command(decoder)
 		cmd.ExtraFiles = []*os.File{jailerRequest(t, data)}
 		out, err := cmd.CombinedOutput()
-		want := fmt.Sprintf("%s %s %d %d %d 4 5 6 7 8 %d %d %d 10 %d 12 13 %d %d %d %d %d", s.ID, s.RootPath, s.UID, btoi(s.UFFD), btoi(merge), s.Backend, s.State,
-			s.NetNS, s.Devices[1], btoi(s.AirGapped), btoi(s.Vsock), s.ReadOnlyDrives[0], s.ReadOnlyDrives[1], s.SharedFSSock)
+		want := fmt.Sprintf("%s %s %d %d %d 4 5 6 7 8 %d %d %d 10 %d 12 13 %d %d %d %d %d %d %d", s.ID, s.RootPath, s.UID, btoi(s.UFFD), btoi(merge), s.Backend, s.State,
+			s.NetNS, s.Devices[1], btoi(s.AirGapped), btoi(s.Vsock), s.ReadOnlyDrives[0], s.ReadOnlyDrives[1], s.SharedFSSock, s.Placeholders[0], s.VolumeImages[0])
 		if err != nil || string(out) != want {
 			t.Fatalf("%s round trip: %v: got %q want %q", mode, err, out, want)
 		}
+	}
+}
+
+func TestJailerProtocolRejectsInvalidHeader(t *testing.T) {
+	// Exercise the production parser without requiring root or namespaces.
+	decoder := compileJailer(t, `
+#define main jailer_main
+#include "main.c"
+#undef main
+int main(void) {
+    struct jail_spec s = {0};
+    read_spec(&s);
+    puts(s.id);
+    return 0;
+}`)
+	decode := func(t *testing.T, data []byte) ([]byte, error) {
+		t.Helper()
+		cmd := exec.Command(decoder)
+		cmd.ExtraFiles = []*os.File{jailerRequest(t, data)}
+		return cmd.CombinedOutput()
+	}
+	s := testJailSpec()
+	valid, err := encodeJailSpecBinary(s, false)
+	uffdMust(t, err)
+	if out, err := decode(t, valid); err != nil || string(out) != s.ID+"\n" {
+		t.Fatalf("valid v2 request: %v: got %q", err, out)
+	}
+	// Recreate the v1 header from the same spec: flags were at byte 5 and
+	// the four bytes at offset 8 did not exist.
+	v1 := append(bytes.Clone(valid[:8]), valid[12:]...)
+	v1[4], v1[5] = 1, valid[11]
+	for _, tc := range []struct {
+		name, reason string
+		wire         []byte
+		offset       int
+		value        byte
+	}{
+		{"v1", "invalid request header", v1, 4, 1},
+		{"v1-version", "invalid request header", valid, 4, 1},
+		{"unknown-low-flag", "unknown request flags", valid, 10, 1},    // bit 8
+		{"unknown-high-flag", "unknown request flags", valid, 8, 0x80}, // bit 31
+		{"reserved", "nonzero request reserved byte", valid, 5, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := bytes.Clone(tc.wire)
+			wire[tc.offset] = tc.value
+			out, err := decode(t, wire)
+			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || string(out) != "vmm-jailer: "+tc.reason+"\n" {
+				t.Fatalf("want rejection %q, got %v: %q", tc.reason, err, out)
+			}
+		})
 	}
 }
 
@@ -289,16 +341,16 @@ int main(void) {
 					}
 					bad := s
 					bad.Kernel = fd
-					reject(bad, 32, fd)
+					reject(bad, 36, fd)
 				}
 				bad := s
 				bad.Devices[0] = 0
-				reject(bad, 48, 0)
+				reject(bad, 52, 0)
 				if tree {
 					for i := 1; i < 4; i++ {
 						bad := s
 						bad.Devices[i] = 12
-						reject(bad, 48+4*i, 12)
+						reject(bad, 52+4*i, 12)
 					}
 				}
 			}
@@ -335,14 +387,23 @@ int main(void) {
 	}
 }
 
-func TestJailSpecLegacyBinaryVolumes(t *testing.T) {
+func TestJailSpecBinaryLayout(t *testing.T) {
 	s := testJailSpec()
 	s.Placeholders[0], s.VolumeImages[0] = 16, 17
-	data, err := encodeJailSpecBinary(s, false)
+	data, err := encodeJailSpecBinary(s, true)
 	uffdMust(t, err)
-	volumes := data[64+len(s.ID)+len(s.RootPath):]
-	if data[5] != 1|4 || len(volumes) != 64 || binary.BigEndian.Uint32(volumes) != 16 || binary.BigEndian.Uint32(volumes[32:]) != 17 {
-		t.Fatalf("legacy jail flags=%#x volumes=%x", data[5], volumes)
+	const header = "VMMJ\x02\x00\x00\x06" + // magic, version, reserved, ID length
+		"\x00\x00\x00\x07\x00\x00\x00\x18\x00\x01\x02\x03" + // flags, path length, UID
+		"\x00\x00\x00\x04\x00\x00\x00\x05\x00\x00\x00\x06\x00\x00\x00\x07" + // root, out, disk, binary
+		"\x00\x00\x00\x08\x00\x00\x00\x0e\x00\x00\x00\x0f\x00\x00\x00\x09" + // kernel, backend, state, netns
+		"\x00\x00\x00\x0a\x00\x00\x00\x0b\x00\x00\x00\x0c\x00\x00\x00\x0d" // devices
+	const prefix = header + "vm_a-7/var/lib/vms/vm_a-7/root"
+	if len(data) < len(prefix) || string(data[:len(prefix)]) != prefix {
+		t.Fatalf("VMMJ request %x does not start with %x", data, prefix)
+	}
+	volumes := data[len(prefix):]
+	if len(volumes) != 64 || binary.BigEndian.Uint32(volumes) != 16 || binary.BigEndian.Uint32(volumes[32:]) != 17 {
+		t.Fatalf("unexpected VMMJ volume descriptors: %x", volumes)
 	}
 }
 
@@ -387,14 +448,14 @@ func TestJailerMemoryMergeFlag(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		uffd, merge bool
-		flags       byte
+		flags       uint32
 	}{{false, false, 0}, {true, false, 1}, {false, true, 2}, {true, true, 3}} {
 		s := testJailSpec()
 		s.UFFD = tc.uffd
 		data, err := encodeJailSpecBinary(s, tc.merge)
 		uffdMust(t, err)
-		if data[5] != tc.flags {
-			t.Errorf("uffd=%t merge=%t: flags %#x want %#x", tc.uffd, tc.merge, data[5], tc.flags)
+		if flags := binary.BigEndian.Uint32(data[8:]); flags != tc.flags {
+			t.Errorf("uffd=%t merge=%t: flags %#x want %#x", tc.uffd, tc.merge, flags, tc.flags)
 		}
 	}
 }
@@ -540,7 +601,7 @@ func TestJailerProcess(t *testing.T) {
 		valid, err := encodeJailSpecBinary(testJailSpec(), false)
 		uffdMust(t, err)
 		run(t, jailerRequest(t, valid), true, "jail requires PID namespace")
-		for _, n := range []int{0, 63, 64, len(valid) - 1} {
+		for _, n := range []int{0, 67, 68, len(valid) - 1} {
 			run(t, jailerRequest(t, valid[:n]), true, "truncated request")
 		}
 		run(t, jailerRequest(t, append(bytes.Clone(valid), 1)), true, "trailing request data")
@@ -549,22 +610,22 @@ func TestJailerProcess(t *testing.T) {
 			value  byte
 			reason string
 		}{
-			{0, 'X', "invalid request header"}, {4, 2, "invalid request header"},
-			{5, jailFlagUFFD | jailFlagSharedFS, "sharedfs requires vsock"},
-			{5, jailFlagUFFD | jailFlagSharedFS | jailFlagVsock, "truncated request"},
-			{5, jailFlagAirGapped | jailFlagVsock, "invalid air-gapped network descriptors"},
-			{7, 0, "invalid request lengths"}, {7, 65, "invalid request lengths"}, {8, 1, "invalid request lengths"},
-			{64, '/', "invalid jail id"}, {65, 0, "invalid jail id"}, {64 + len(testJailSpec().ID), 'x', "invalid jail path"},
-			{len(valid) - 1, 0, "invalid jail path"}, {39, 0, "invalid restore descriptors"}, {43, 0, "invalid restore descriptors"},
+			{0, 'X', "invalid request header"}, {4, 1, "invalid request header"},
+			{11, byte(jailFlagUFFD | jailFlagSharedFS), "sharedfs requires vsock"},
+			{11, byte(jailFlagUFFD | jailFlagSharedFS | jailFlagVsock), "truncated request"},
+			{11, byte(jailFlagAirGapped | jailFlagVsock), "invalid air-gapped network descriptors"},
+			{7, 0, "invalid request lengths"}, {7, 65, "invalid request lengths"}, {12, 1, "invalid request lengths"},
+			{68, '/', "invalid jail id"}, {69, 0, "invalid jail id"}, {68 + len(testJailSpec().ID), 'x', "invalid jail path"},
+			{len(valid) - 1, 0, "invalid jail path"}, {43, 0, "invalid restore descriptors"}, {47, 0, "invalid restore descriptors"},
 		} {
 			data := bytes.Clone(valid)
 			data[tc.offset] = tc.value
 			run(t, jailerRequest(t, data), true, tc.reason)
 		}
-		for offset := 12; offset < 64; offset += 4 {
+		for offset := 16; offset < 68; offset += 4 {
 			data := bytes.Clone(valid)
 			binary.BigEndian.PutUint32(data[offset:], math.MaxUint32)
-			if offset == 12 {
+			if offset == 16 {
 				run(t, jailerRequest(t, data), true, "invalid jail uid")
 			} else {
 				run(t, jailerRequest(t, data), true, "invalid inherited fd")

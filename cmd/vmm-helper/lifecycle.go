@@ -263,19 +263,22 @@ func jailCommand(exe string, jailer *os.File, files []*os.File) *exec.Cmd {
 	return c
 }
 
-// VMMJ v1: 64-byte big-endian header (magic, version, flags, ID length,
-// path length, UID, 12 descriptors), then raw ID and root path bytes.
-// Optional descriptors follow in order: placeholders, volume images, RO drives,
-// sharedfs socket.
+// VMMJ v2: 68-byte big-endian header (magic, version byte, zero reserved byte,
+// ID length, uint32 flags, path length, UID, 12 descriptors), then raw ID and
+// root path bytes. Optional descriptors follow in order: placeholders, volume
+// images, RO drives, sharedfs socket. See cmd/vmm-jailer/main.c.
 const (
-	jailFlagUFFD        = 1 << 0
-	jailFlagMemoryMerge = 1 << 1
-	jailFlagVolumes     = 1 << 2
-	jailFlagAirGapped   = 1 << 3
-	jailFlagVsock       = 1 << 4
-	jailFlagRODrives    = 1 << 5
-	jailFlagDevDir      = 1 << 6
-	jailFlagSharedFS    = 1 << 7
+	jailVersion    = 2
+	jailHeaderSize = 68
+
+	jailFlagUFFD        uint32 = 1 << 0
+	jailFlagMemoryMerge uint32 = 1 << 1
+	jailFlagVolumes     uint32 = 1 << 2
+	jailFlagAirGapped   uint32 = 1 << 3
+	jailFlagVsock       uint32 = 1 << 4
+	jailFlagRODrives    uint32 = 1 << 5
+	jailFlagDevDir      uint32 = 1 << 6
+	jailFlagSharedFS    uint32 = 1 << 7
 )
 
 // jailerMemoryMerge reports the operator opt-in to process-wide KSM.
@@ -297,7 +300,7 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 	if err := s.validateDescriptors(); err != nil {
 		return nil, err
 	}
-	size := 64 + len(s.ID) + len(s.RootPath)
+	size := jailHeaderSize + len(s.ID) + len(s.RootPath)
 	if s.Placeholders[0] != 0 {
 		size += 8 * len(s.Placeholders)
 	}
@@ -309,36 +312,37 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 	if s.SharedFSSock != 0 {
 		size += 4
 	}
-	buf := make([]byte, 64, size)
+	buf := make([]byte, jailHeaderSize, size)
 	copy(buf, "VMMJ")
-	buf[4] = 1
+	buf[4] = jailVersion
+	var flags uint32
 	if s.UFFD {
-		buf[5] |= jailFlagUFFD
+		flags |= jailFlagUFFD
 	}
 	if memoryMerge {
-		buf[5] |= jailFlagMemoryMerge
+		flags |= jailFlagMemoryMerge
 	}
 	if s.AirGapped {
-		buf[5] |= jailFlagAirGapped
+		flags |= jailFlagAirGapped
 	}
 	if s.Vsock {
-		buf[5] |= jailFlagVsock
+		flags |= jailFlagVsock
 	}
 	if s.DevDir {
-		buf[5] |= jailFlagDevDir
+		flags |= jailFlagDevDir
 	}
 	binary.BigEndian.PutUint16(buf[6:], uint16(len(s.ID)))
-	binary.BigEndian.PutUint32(buf[8:], uint32(len(s.RootPath)))
-	binary.BigEndian.PutUint32(buf[12:], uint32(s.UID))
+	binary.BigEndian.PutUint32(buf[12:], uint32(len(s.RootPath)))
+	binary.BigEndian.PutUint32(buf[16:], uint32(s.UID))
 	fds := [...]int{s.Root, s.Out, s.Disk, s.Binary, s.Kernel, s.Backend, s.State, s.NetNS,
 		s.Devices[0], s.Devices[1], s.Devices[2], s.Devices[3]}
 	for i, fd := range fds {
-		binary.BigEndian.PutUint32(buf[16+4*i:], uint32(fd))
+		binary.BigEndian.PutUint32(buf[20+4*i:], uint32(fd))
 	}
 	buf = append(buf, s.ID...)
 	buf = append(buf, s.RootPath...)
 	if s.Placeholders[0] != 0 {
-		buf[5] |= jailFlagVolumes
+		flags |= jailFlagVolumes
 		for _, fds := range [2][firecracker.MaxVolumeSlots]int{s.Placeholders, s.VolumeImages} {
 			for _, fd := range fds {
 				if fd != 0 && (fd < 4 || fd > math.MaxInt32) {
@@ -349,7 +353,7 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 		}
 	}
 	if s.ReadOnlyDrives[0] != 0 {
-		buf[5] |= jailFlagRODrives
+		flags |= jailFlagRODrives
 		for _, fd := range s.ReadOnlyDrives {
 			if fd != 0 && (fd < 4 || fd > math.MaxInt32) {
 				return nil, errors.New("invalid inherited read-only drive fd")
@@ -358,9 +362,10 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 		}
 	}
 	if s.SharedFSSock != 0 {
-		buf[5] |= jailFlagSharedFS
+		flags |= jailFlagSharedFS
 		buf = binary.BigEndian.AppendUint32(buf, uint32(s.SharedFSSock))
 	}
+	binary.BigEndian.PutUint32(buf[8:], flags)
 	return buf, nil
 }
 
