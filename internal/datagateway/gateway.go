@@ -22,24 +22,25 @@ import (
 // Gateway owns only data transports and a snapshot of the node directory. New
 // does not contact any node, controller or database; authorization is always live.
 type Gateway struct {
-	listen        string
-	tls           *tls.Config
-	publicCert    *core.CertReloader
-	tcpListen     string
-	tcpCert       *core.CertReloader
-	data          Handler
-	policy        atomic.Pointer[gatewayPolicy]
-	control       *controllerStreams
-	clientCert    *core.CertReloader
-	handler       http.Handler
-	clientConfig  nodeagent.DataClientConfig
-	staticPins    []Node
-	directoryMu   sync.Mutex
-	directory     atomic.Pointer[directoryState]
-	scrape        *gatewayScrape
-	revokeTunnels context.CancelFunc
-	shuttingDown  atomic.Bool
-	drainDelay    time.Duration
+	listen         string
+	tls            *tls.Config
+	publicCert     *core.CertReloader
+	tcpListen      string
+	tcpCert        *core.CertReloader
+	data           Handler
+	policy         atomic.Pointer[gatewayPolicy]
+	control        *controllerStreams
+	clientCert     *core.CertReloader
+	handler        http.Handler
+	clientConfig   nodeagent.DataClientConfig
+	staticPins     []Node
+	directoryMu    sync.Mutex
+	directory      atomic.Pointer[directoryState]
+	identityExpiry *time.Timer // guarded by directoryMu
+	scrape         *gatewayScrape
+	revokeTunnels  context.CancelFunc
+	shuttingDown   atomic.Bool
+	drainDelay     time.Duration
 }
 
 func New(cfg Config) (*Gateway, error) {
@@ -122,9 +123,15 @@ func New(cfg Config) (*Gateway, error) {
 				nodeagent.WriteProbe(w, r, map[string]bool{"process": true})
 				return
 			case "/readyz":
-				nodeagent.WriteProbe(w, r, map[string]bool{
-					"nodes": len(g.currentNodes()) > 0, "accepting": !g.shuttingDown.Load(),
-				})
+				directory := g.directory.Load()
+				fresh := g.identityFresh(directory)
+				checks := map[string]bool{
+					"nodes": fresh && directory != nil && len(directory.nodes) > 0, "accepting": !g.shuttingDown.Load(),
+				}
+				if g.control != nil {
+					checks["identity"] = fresh
+				}
+				nodeagent.WriteProbe(w, r, checks)
 				return
 			case "/metrics":
 				if g.scrape != nil {
@@ -164,9 +171,15 @@ func (g *Gateway) reloadTLS() error {
 	return errors.Join(g.publicCert.Reload(), g.clientCert.Reload(), tcpErr, g.scrape.reloadToken())
 }
 
+var errIdentityUnavailable = &guestproxy.Error{Status: http.StatusServiceUnavailable, Message: "gateway identity snapshot unavailable"}
+
 func (g *Gateway) resolve(id string) (DataTarget, error) {
-	if tag, managed := core.ExecutionIDTag(id); managed {
-		if client := g.currentNodes()[tag].client; client != nil {
+	directory := g.directory.Load()
+	if !g.identityFresh(directory) {
+		return nil, errIdentityUnavailable
+	}
+	if tag, managed := core.ExecutionIDTag(id); managed && directory != nil {
+		if client := directory.nodes[tag].client; client != nil {
 			return client, nil
 		}
 	}
@@ -188,6 +201,7 @@ func (g *Gateway) Close() error {
 	g.BeginShutdown()
 	g.directoryMu.Lock()
 	defer g.directoryMu.Unlock()
+	g.stopIdentityExpiry()
 	if current := g.directory.Swap(nil); current != nil {
 		g.revokeTunnels()
 		current.nodes.closeExcept(nil)

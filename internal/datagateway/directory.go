@@ -3,6 +3,7 @@ package datagateway
 import (
 	"crypto/x509"
 	"errors"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -13,8 +14,9 @@ import (
 type nodeDirectory map[string]nodeEntry
 
 type directoryState struct {
-	nodes    nodeDirectory
-	identity *controlstreams.IdentityTopologySnapshot
+	nodes     nodeDirectory
+	identity  *controlstreams.IdentityTopologySnapshot
+	expiresAt time.Time // zero for non-stream or metadata-only directories
 }
 
 type nodeEntry struct {
@@ -23,7 +25,7 @@ type nodeEntry struct {
 }
 
 func (g *Gateway) currentNodes() nodeDirectory {
-	if d := g.directory.Load(); d != nil {
+	if d := g.directory.Load(); d != nil && g.identityFresh(d) {
 		return d.nodes
 	}
 	return nil
@@ -57,6 +59,9 @@ func (g *Gateway) SetNodes(nodes []Node) error {
 func (g *Gateway) prepareNodes(old, next nodeDirectory, allowed func(*x509.Certificate) bool) error {
 	cfg := g.clientConfig
 	for tag, entry := range next {
+		if entry.client != nil {
+			continue
+		}
 		if prev, ok := old[tag]; ok && prev.node == entry.node {
 			next[tag] = prev
 			continue

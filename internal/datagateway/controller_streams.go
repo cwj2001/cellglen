@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -156,6 +157,10 @@ func (g *Gateway) ReloadStreamVerifyKeys(cfg Config) error {
 	return nil
 }
 
+func (g *Gateway) identityFresh(state *directoryState) bool {
+	return g.control == nil || state != nil && state.identity != nil && time.Now().Before(state.expiresAt)
+}
+
 func (g *Gateway) installIdentity(snapshot controlstreams.IdentityTopologySnapshot, persist bool) error {
 	g.directoryMu.Lock()
 	defer g.directoryMu.Unlock()
@@ -163,39 +168,100 @@ func (g *Gateway) installIdentity(snapshot controlstreams.IdentityTopologySnapsh
 	if old == nil {
 		return errors.New("gateway is closed")
 	}
-	if err := snapshot.Verify(*g.control.keys.Load(), g.clientConfig.ClusterID); err != nil {
+	keys, cluster := *g.control.keys.Load(), g.clientConfig.ClusterID
+	now := time.Now()
+	var err error
+	if persist {
+		err = snapshot.VerifyFresh(keys, cluster, now, controlstreams.MaxClockSkew, controlstreams.IdentitySnapshotTTL)
+	} else {
+		err = snapshot.Verify(keys, cluster)
+	}
+	if err != nil {
 		return err
 	}
 	if err := validateGatewayControllers(snapshot.ControlPlaneURLs, snapshot.ControllerIdentities, g.clientConfig.GatewayIdentity); err != nil {
 		return err
 	}
-	nodes := make([]Node, 0, len(snapshot.NodeDirectory))
-	for _, row := range snapshot.NodeDirectory {
-		nodes = append(nodes, Node{ID: row.NodeID, Incarnation: row.Incarnation, Identity: row.Identity, URL: row.URL})
-	}
-	next, err := validateNodes(nil, nodes, g.clientConfig.ClusterID, g.clientConfig.GatewayIdentity)
-	if err != nil {
-		return err
-	}
 	if old.identity != nil && snapshot.Revision <= old.identity.Revision {
 		return errors.New("stale gateway identity revision")
 	}
-	reuse := old.nodes
-	if !sameNodePeerPolicy(old.identity, &snapshot) {
-		// Retire cached TLS connections and revoke active tunnels for routes
-		// whose peer authorization may have changed, even for an unchanged URL.
-		reuse = nil
-	}
-	if err := g.prepareNodes(reuse, next, nodePeerPolicy(snapshot)); err != nil {
-		return err
-	}
-	if persist && g.control.lkgDir != "" {
-		if err := controlstreams.SaveLKG(g.control.lkgDir, identityLKG, snapshot); err != nil {
-			next.closeExcept(old.nodes)
+
+	next := &directoryState{identity: &snapshot}
+	var allowed func(*x509.Certificate) bool
+	// An authentic LKG may still supply reconnect metadata after its
+	// routing authority expires or if the local clock has moved backwards.
+	expiry := snapshot.EffectiveExpiresAt(controlstreams.IdentitySnapshotTTL)
+	if !snapshot.IssuedAt.After(now.Add(controlstreams.MaxClockSkew)) && now.Before(expiry) {
+		next.expiresAt = expiry
+		nodes := make([]Node, 0, len(snapshot.NodeDirectory))
+		for _, row := range snapshot.NodeDirectory {
+			nodes = append(nodes, Node{ID: row.NodeID, Incarnation: row.Incarnation, Identity: row.Identity, URL: row.URL})
+		}
+		next.nodes, err = validateNodes(nil, nodes, cluster, g.clientConfig.GatewayIdentity)
+		if err != nil {
+			return err
+		}
+		reuse := old.nodes
+		if !g.identityFresh(old) || !sameNodePeerPolicy(old.identity, &snapshot) {
+			reuse = nil
+		}
+		allowed = nodePeerPolicy(snapshot)
+		if err := g.prepareNodes(reuse, next.nodes, allowed); err != nil {
 			return err
 		}
 	}
-	g.publishNodes(old.nodes, &directoryState{nodes: next, identity: &snapshot})
+	if persist && g.control.lkgDir != "" {
+		if err := controlstreams.SaveLKG(g.control.lkgDir, identityLKG, snapshot); err != nil {
+			next.nodes.closeExcept(old.nodes)
+			return err
+		}
+	}
+	return g.publishIdentity(old, next, allowed)
+}
+
+// Expiration never waits on TLS material or the LKG write. The CAS prevents an
+// old timer from clearing a newer directory even when its callback has started.
+func (g *Gateway) expireIdentity(state *directoryState) {
+	if g.directory.Load() == state && g.directory.CompareAndSwap(state, &directoryState{identity: state.identity}) {
+		state.nodes.closeExcept(nil)
+	}
+}
+
+func (g *Gateway) stopIdentityExpiry() {
+	if g.identityExpiry != nil {
+		g.identityExpiry.Stop()
+		g.identityExpiry = nil
+	}
+}
+
+// installIdentity holds directoryMu; the expiry callback is the only concurrent
+// publisher. A client retired during installation must not be reused.
+func (g *Gateway) publishIdentity(old, next *directoryState, allowed func(*x509.Certificate) bool) error {
+	if !next.expiresAt.IsZero() && !g.identityFresh(next) {
+		next.nodes.closeExcept(old.nodes)
+		next.nodes, next.expiresAt = nil, time.Time{}
+	}
+	if !old.expiresAt.IsZero() && !g.identityFresh(old) {
+		g.expireIdentity(old)
+	}
+	if !g.directory.CompareAndSwap(old, next) {
+		for tag, entry := range next.nodes {
+			if entry.client == old.nodes[tag].client {
+				entry.client = nil
+				next.nodes[tag] = entry
+			}
+		}
+		if err := g.prepareNodes(nil, next.nodes, allowed); err != nil {
+			return err
+		}
+		g.directory.Store(next)
+	} else {
+		old.nodes.closeExcept(next.nodes)
+	}
+	g.stopIdentityExpiry()
+	if !next.expiresAt.IsZero() {
+		g.identityExpiry = time.AfterFunc(time.Until(next.expiresAt), func() { g.expireIdentity(next) })
+	}
 	return nil
 }
 
