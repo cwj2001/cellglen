@@ -426,6 +426,39 @@ func TestSharedFSFUSESymlinkRoundTrip(t *testing.T) {
 	k.call(1, 1, []byte("seed\x00"), 0)
 }
 
+func TestSharedFSFUSESymlinkTimestamps(t *testing.T) {
+	k := newFuseKernel(t, false)
+	k.init()
+	before, err := os.Stat(k.root + "/seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"seed", "missing"} {
+		name := "link-" + target
+		link := k.call(fuseSymlink, fuseRoot, []byte(name+"\x00"+target+"\x00"), 0)
+		id, ino := fuseABI.Uint64(link), fuseABI.Uint64(link[40:])
+		set := make([]byte, 88)
+		fuseABI.PutUint32(set, sharedfs.SetAtime|sharedfs.SetMtime)
+		fuseABI.PutUint64(set[32:], 123)
+		fuseABI.PutUint64(set[40:], 456)
+		fuseABI.PutUint32(set[60:], 789)
+		attr := k.call(fuseSetattr, id, set, 0)
+		if fuseABI.Uint64(attr[16:]) != ino || fuseABI.Uint32(attr[76:])&unix.S_IFMT != unix.S_IFLNK {
+			t.Fatalf("SETATTR returned the wrong inode for %s: %x", name, attr)
+		}
+		var st unix.Stat_t
+		if err := unix.Lstat(k.root+"/"+name, &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.Atim.Nano() != 123e9 || st.Mtim.Nano() != 456e9+789 {
+			t.Fatalf("%s timestamps: atime=%v mtime=%v", name, st.Atim, st.Mtim)
+		}
+	}
+	if after, err := os.Stat(k.root + "/seed"); err != nil || !before.ModTime().Equal(after.ModTime()) {
+		t.Fatalf("symlink SETATTR changed seed: %v, %v", after, err)
+	}
+}
+
 func TestSharedFSFUSEReadlinkStaleInode(t *testing.T) {
 	k := newFuseKernel(t, false)
 	k.init()

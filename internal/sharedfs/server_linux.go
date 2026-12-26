@@ -51,7 +51,7 @@ func pinExport(c ExportConfig, check func(*export) error) (*export, error) {
 			return e, nil
 		}
 		tree := grant{export: e, root: e.root}
-		if err := tree.scan(".", 0, 0, true); err != nil {
+		if err := tree.scan(e.root, ".", "", 0, true); err != nil {
 			return nil, errors.Join(err, e.close())
 		}
 	}
@@ -172,7 +172,11 @@ func (g *grant) openAt(p string, flags int, mode uint32) (int, error) {
 	if depth := g.depth + dirDepth(p); depth > maxDirDepth+1 || depth > maxDirDepth && flags&unix.O_DIRECTORY != 0 {
 		return -1, unix.EOVERFLOW
 	}
-	return unix.Openat2(g.root, p, &unix.OpenHow{
+	return openPinned(g.root, p, flags, mode)
+}
+
+func openPinned(parent int, p string, flags int, mode uint32) (int, error) {
+	return unix.Openat2(parent, p, &unix.OpenHow{
 		Flags: uint64(flags | unix.O_CLOEXEC), Mode: uint64(mode & 0777),
 		Resolve: beneath | unix.RESOLVE_NO_SYMLINKS,
 	})
@@ -190,7 +194,7 @@ func (g *grant) parent(p string) (int, string, error) {
 	dir := path.Dir(p)
 	fd, err := g.openAt(dir, unix.O_PATH|unix.O_DIRECTORY, 0)
 	if err == unix.ELOOP {
-		e, resolveErr := g.lookup(dir, true, 0)
+		e, resolveErr := g.lookup(dir, followLink, 0)
 		if resolveErr != nil {
 			return -1, "", resolveErr
 		}
@@ -203,13 +207,13 @@ func (g *grant) parent(p string) (int, string, error) {
 	return fd, p, err
 }
 
-// Scan existing names at their prospective depth and path length. A rename
-// preflight must not count the subtree a second time against the export.
-func (g *grant) scan(dir string, depth, pathDelta int, account bool) error {
+// Walk the source by pinned dirfds. At startup charge each entry once; on
+// rename check the prospective grant-relative prefix without charging again.
+func (g *grant) scan(parent int, dir, dstPrefix string, depth int, account bool) error {
 	if depth > maxDirDepth {
 		return unix.EOVERFLOW
 	}
-	fd, err := g.openAt(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	fd, err := openPinned(parent, dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
@@ -224,20 +228,22 @@ func (g *grant) scan(dir string, depth, pathDelta int, account bool) error {
 			return err
 		}
 		for _, name := range names {
-			p := name
-			if dir != "." {
-				p = dir + "/" + name
-			}
-			if len(g.prefix)+len(p)+pathDelta >= MaxPathSize {
+			if len(g.prefix)+len(dstPrefix)+len(name) >= MaxPathSize {
 				return unix.ENAMETOOLONG
 			}
-			// O_PATH|O_NOFOLLOW counts a symlink itself, never its target.
-			child, err := g.openAt(p, unix.O_PATH|unix.O_NOFOLLOW, 0)
+			if !validPath(name) {
+				return unix.EINVAL
+			}
+			child, err := openPinned(fd, name, unix.O_PATH|unix.O_NOFOLLOW, 0)
 			if err != nil {
 				return err
 			}
 			var st unix.Stat_t
 			err = unix.Fstat(child, &st)
+			var target string
+			if err == nil && !account && st.Mode&unix.S_IFMT == unix.S_IFLNK {
+				target, err = readLinkFD(child)
+			}
 			unix.Close(child)
 			if err != nil {
 				return err
@@ -247,8 +253,13 @@ func (g *grant) scan(dir string, depth, pathDelta int, account bool) error {
 					return err
 				}
 			}
+			if target != "" {
+				if err := g.checkTarget(dstPrefix+name, target); err != nil {
+					return err
+				}
+			}
 			if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-				if err := g.scan(p, depth+1, pathDelta, account); err != nil {
+				if err := g.scan(fd, name, dstPrefix+name+"/", depth+1, account); err != nil {
 					return err
 				}
 			}
@@ -270,12 +281,7 @@ func (g *grant) checkMove(src entry, to string) error {
 	if src.st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return nil
 	}
-	from := src.path
-	depth, growth := dirDepth(to), len(to)-len(from)
-	if depth <= dirDepth(from) && growth <= 0 {
-		return nil
-	}
-	return g.scan(from, g.depth+depth, growth, false)
+	return g.scan(g.root, src.path, to+"/", g.depth+dirDepth(to), false)
 }
 
 func fileBytes(st *unix.Stat_t) int64 {
@@ -426,7 +432,7 @@ func (c *stream) dispatch(r request, b *message) error {
 	case opSymlink:
 		return c.symlink(r, b)
 	case opReadlink:
-		e, err := c.lookup(r.path, false, r.ExpectedInode)
+		e, err := c.lookup(r.path, inspectLink, r.ExpectedInode)
 		if err != nil {
 			return err
 		}
@@ -468,7 +474,7 @@ func (c *stream) dispatch(r request, b *message) error {
 			return err
 		}
 		c.quota.charge(0, 1)
-		e, err := c.lstat(p)
+		e, err := c.lstat(p, false)
 		if err != nil {
 			return err
 		}
@@ -556,7 +562,22 @@ func hostOpenFlags(flags uint32, create bool) (int, error) {
 // inode if a conflicting size transaction made us drop it. No side effects
 // (including allocating an open slot) have happened at this point.
 func (c *stream) target(r request) (entry, error) {
-	follow := r.op == opOpen || r.op == opSetattr || r.op == opCreate && r.flags&OpenFlagExcl == 0
+	mode := inspectLink
+	switch r.op {
+	case opOpen:
+		mode = followLink
+	case opCreate:
+		if r.flags&OpenFlagExcl == 0 {
+			mode = followLink
+		}
+	case opSetattr:
+		// FUSE identifies the inode itself. Only unchecked path-based
+		// chmod/truncate retain the original follow-by-name semantics.
+		mode = linkMetadata
+		if r.ExpectedInode == 0 && r.changes.Valid&(SetMode|SetSize) != 0 {
+			mode = followLink
+		}
+	}
 	resize := r.flags&OpenFlagTrunc != 0 || r.changes.Valid&SetSize != 0
 	for {
 		// Check this grant's own limit against the shared count, including
@@ -567,7 +588,7 @@ func (c *stream) target(r request) (entry, error) {
 		var e entry
 		var err error
 		if r.handle == 0 {
-			e, err = c.lookup(r.path, follow, r.ExpectedInode)
+			e, err = c.lookup(r.path, mode, r.ExpectedInode)
 		} else {
 			h := c.handles[r.handle]
 			if h == nil {
@@ -658,10 +679,56 @@ func (c *stream) truncate(fd int, old, size int64) error {
 	return nil
 }
 
+func changeTimes(v Changes) []unix.Timespec {
+	ts := func(bit, now uint32, ns int64) unix.Timespec {
+		if v.Valid&now != 0 {
+			return unix.Timespec{Nsec: unix.UTIME_NOW}
+		}
+		if v.Valid&bit == 0 {
+			return unix.Timespec{Nsec: unix.UTIME_OMIT}
+		}
+		return unix.NsecToTimespec(ns)
+	}
+	return []unix.Timespec{ts(SetAtime, SetAtimeNow, v.Atime), ts(SetMtime, SetMtimeNow, v.Mtime)}
+}
+
+func (g *grant) setattrLink(p string, expected unix.Stat_t, v Changes) (unix.Stat_t, error) {
+	if v.Valid&(SetMode|SetSize) != 0 {
+		return expected, unix.EOPNOTSUPP
+	}
+	parent, p, err := g.parent(p)
+	if err != nil {
+		return expected, err
+	}
+	defer unix.Close(parent)
+	base := path.Base(p)
+	var st unix.Stat_t
+	stat := func() error {
+		if err := unix.Fstatat(parent, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return err
+		}
+		if st.Dev != expected.Dev || st.Ino != expected.Ino || st.Mode&unix.S_IFMT != unix.S_IFLNK || st.Nlink != 1 {
+			return unix.ESTALE
+		}
+		return nil
+	}
+	if err := stat(); err != nil {
+		return st, err
+	}
+	if err := unix.UtimesNanoAt(parent, base, changeTimes(v), unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return st, err
+	}
+	err = stat()
+	return st, err
+}
+
 func (c *stream) setattr(r request, st unix.Stat_t) (unix.Stat_t, error) {
 	v := r.changes
 	if v.Valid&^validChanges != 0 {
 		return st, unix.EPERM
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return c.setattrLink(r.path, st, v)
 	}
 	var fd int
 	if r.handle != 0 {
@@ -689,17 +756,7 @@ func (c *stream) setattr(r request, st unix.Stat_t) (unix.Stat_t, error) {
 		}
 	}
 	if v.Valid&(SetAtime|SetMtime|SetAtimeNow|SetMtimeNow) != 0 {
-		ts := func(bit, now uint32, ns int64) unix.Timespec {
-			if v.Valid&now != 0 {
-				return unix.Timespec{Nsec: unix.UTIME_NOW}
-			}
-			if v.Valid&bit == 0 {
-				return unix.Timespec{Nsec: unix.UTIME_OMIT}
-			}
-			return unix.NsecToTimespec(ns)
-		}
-		times := []unix.Timespec{ts(SetAtime, SetAtimeNow, v.Atime), ts(SetMtime, SetMtimeNow, v.Mtime)}
-		if err := unix.UtimesNanoAt(fd, "", times, unix.AT_EMPTY_PATH); err != nil {
+		if err := unix.UtimesNanoAt(fd, "", changeTimes(v), unix.AT_EMPTY_PATH); err != nil {
 			return st, err
 		}
 	}
@@ -712,7 +769,7 @@ func (c *stream) changeName(r request) error {
 		return err
 	}
 	defer unix.Close(parent)
-	src, err := c.lstat(from)
+	src, err := c.lstat(from, r.op == opRename)
 	if err != nil {
 		return err
 	}
@@ -735,7 +792,7 @@ func (c *stream) changeName(r request) error {
 		return err
 	}
 	defer unix.Close(dest)
-	replaced, statErr := c.lstat(to)
+	replaced, statErr := c.lstat(to, r.flags == unix.RENAME_EXCHANGE)
 	if statErr != nil && !errors.Is(statErr, unix.ENOENT) {
 		return statErr
 	}

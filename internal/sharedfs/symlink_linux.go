@@ -20,9 +20,17 @@ type entry struct {
 	target string // Only set for a symlink.
 }
 
-// lstat never traverses a link. Read the text from the very same pinned inode,
-// not a potentially replaced directory entry.
-func (g *grant) lstat(p string) (entry, error) {
+// Read from the pinned link itself, never a potentially replaced name.
+func readLinkFD(fd int) (string, error) {
+	var buf [MaxPathSize]byte
+	n, err := unix.Readlinkat(fd, "", buf[:])
+	if err != nil {
+		return "", err
+	}
+	return string(buf[:n]), nil
+}
+
+func (g *grant) lstat(p string, readTarget bool) (entry, error) {
 	e := entry{path: p}
 	fd, err := g.openAt(p, unix.O_PATH|unix.O_NOFOLLOW, 0)
 	if err != nil {
@@ -39,22 +47,27 @@ func (g *grant) lstat(p string) (entry, error) {
 			return e, unix.EOVERFLOW
 		}
 	case unix.S_IFLNK:
-		var buf [MaxPathSize]byte
-		n, err := unix.Readlinkat(fd, "", buf[:])
-		if err != nil {
-			return e, err
+		if readTarget {
+			e.target, err = readLinkFD(fd)
 		}
-		e.target = string(buf[:n])
 	}
-	return e, nil
+	return e, err
 }
 
-// The kernel checks the complete, uncleaned traversal against this grant, not
-// the parent export. O_PATH does not open devices or block on a FIFO. Missing
-// targets are allowed for dangling links, but never retry a confinement error.
+func hasParentStep(p string) bool {
+	for part := range strings.SplitSeq(p, "/") {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// The kernel checks traversal against this grant, not the parent export.
+// Never treat a missing component before an unresolved parent step as safe.
 func (g *grant) checkTraversal(p string) error {
 	fd, err := unix.Openat2(g.root, p, &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: beneath})
-	if err == unix.ENOENT {
+	if err == unix.ENOENT && !hasParentStep(p) {
 		return nil
 	}
 	if err != nil {
@@ -65,22 +78,36 @@ func (g *grant) checkTraversal(p string) error {
 	return err
 }
 
+type linkMode uint8
+
+const (
+	inspectLink linkMode = iota // Validate the target before exposing it to the guest.
+	followLink
+	linkMetadata // Neither read the link (which changes atime) nor visit its target.
+)
+
 // The common case needs just one O_PATH lookup. For links we also need the
 // resolved name: depth, rename preflight and exclusive creation must operate
 // on the actual directory, not the possibly much shorter alias. Every pin in
 // the walk and subsequent reopen forbids implicit link traversal.
-func (g *grant) lookup(p string, follow bool, expected uint64) (entry, error) {
-	e, err := g.lstat(p)
-	if err == unix.ELOOP || err == nil && e.target != "" {
+func (g *grant) lookup(p string, mode linkMode, expected uint64) (entry, error) {
+	e, err := g.lstat(p, mode != linkMetadata)
+	if err == unix.ELOOP && mode == linkMetadata {
+		dir, resolveErr := g.lookup(path.Dir(p), followLink, 0)
+		if resolveErr != nil {
+			return entry{}, resolveErr
+		}
+		e, err = g.lstat(path.Join(dir.path, path.Base(p)), false)
+	} else if err == unix.ELOOP || err == nil && e.target != "" {
 		if check := g.checkTraversal(p); check != nil {
 			return entry{}, check
 		}
 		if err == unix.ELOOP {
-			e, err = g.walk(".", p, 0, follow)
+			e, err = g.walk(".", p, 0, mode == followLink)
 			if err == nil && e.target != "" {
 				err = safeLinkTarget(p, e.target)
 			}
-		} else if err = safeLinkTarget(p, e.target); err == nil && follow {
+		} else if err = safeLinkTarget(p, e.target); err == nil && mode == followLink {
 			e, err = g.walk(path.Dir(p), e.target, 1, true)
 		}
 	}
@@ -106,9 +133,12 @@ func (g *grant) walk(dir, rest string, hops int, follow bool) (entry, error) {
 			if dir != "." {
 				p = dir + "/" + part
 			}
-			e, err := g.lstat(p)
+			e, err := g.lstat(p, true)
 			if err != nil {
 				if more {
+					if err == unix.ENOENT && hasParentStep(tail) {
+						return entry{}, unix.EXDEV
+					}
 					return entry{}, err // A missing ancestor is not a creatable leaf.
 				}
 				return e, err
@@ -143,7 +173,7 @@ func (g *grant) walk(dir, rest string, hops int, follow bool) (entry, error) {
 			dir = p
 		}
 		if !more {
-			return g.lstat(dir)
+			return g.lstat(dir, true)
 		}
 	}
 }
@@ -153,7 +183,9 @@ func (g *grant) checkTarget(p, target string) error {
 		return err
 	}
 	dir := path.Dir(p)
-	if err := g.checkTraversal(dir + "/" + target); err != nil {
+	// The parent is resolved and all ".." steps are leading. Apply them
+	// before the kernel lookup: a moved directory may not exist here yet.
+	if err := g.checkTraversal(path.Join(dir, target)); err != nil {
 		return err
 	}
 	_, err := g.walk(dir, target, 1, true)
@@ -179,7 +211,7 @@ func (c *stream) symlink(r request, b *message) error {
 		return err
 	}
 	c.quota.charge(0, 1)
-	e, err := c.lstat(p)
+	e, err := c.lstat(p, false)
 	if err != nil {
 		return err
 	}

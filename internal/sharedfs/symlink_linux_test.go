@@ -129,6 +129,103 @@ func TestLinksNeverEscapeGrant(t *testing.T) {
 	wantErr(t, c.Rename("nested/up", "up", 0), unix.EXDEV)
 }
 
+func TestDirectoryMoveChecksConfinedLinks(t *testing.T) {
+	root := t.TempDir()
+	must(t, os.Mkdir(root+"/tenant", 0700))
+	m := manager(t, ExportConfig{Name: "data", HostPath: root})
+	s, err := m.NewServer("narrow", scopedGrant("data", "tenant", false))
+	must(t, err)
+	c := pipeClient(t, s)
+	_, err = c.Hello("data")
+	must(t, err)
+	wide := mount(t, m, "wide", true)
+	for _, dir := range []string{"a", "a/b", "swap"} {
+		_, err := c.Mkdir(dir, 0700)
+		must(t, err)
+	}
+	_, err = c.Symlink("a/b/escape", "../../secret")
+	must(t, err)
+	wantErr(t, c.Rename("a/b", "b", 0), unix.EXDEV)
+	wantErr(t, c.Rename("a/b", "swap", unix.RENAME_EXCHANGE), unix.EXDEV)
+	wantErr(t, c.Rename("swap", "a/b", unix.RENAME_EXCHANGE), unix.EXDEV)
+	for _, p := range []string{"tenant/b", "tenant/swap/escape"} {
+		_, err := wide.Lookup(p)
+		wantErr(t, err, unix.ENOENT)
+	}
+	// The same link remains confined at equal depth. Moving an ancestor
+	// up a level must still find the link below the immediate children.
+	must(t, c.Rename("a", "other", 0))
+	_, err = c.Mkdir("other/b/nested", 0700)
+	must(t, err)
+	must(t, c.Unlink("other/b/escape"))
+	_, err = c.Symlink("other/b/nested/escape", "../../../secret")
+	must(t, err)
+	wantErr(t, c.Rename("other/b", "b", unix.RENAME_NOREPLACE), unix.EXDEV)
+	target, err := c.Readlink("other/b/nested/escape")
+	must(t, err)
+	if target != "../../../secret" {
+		t.Fatalf("rejected move changed link: %q", target)
+	}
+}
+
+func TestLinkCannotAscendAfterReplaceableComponent(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+			root := t.TempDir()
+			must(t, os.MkdirAll(root+"/a/b", 0700))
+			c := mount(t, manager(t, ExportConfig{Name: "data", HostPath: root}), "vm", false)
+			const jump = "a/b/jump"
+			if existing {
+				_, err := c.Mkdir(jump, 0700)
+				must(t, err)
+			}
+			for _, target := range []string{"jump/../../secret", "jump/../bar", "jump/./../bar"} {
+				_, err := c.Symlink("a/b/escape", target)
+				wantErr(t, err, unix.EXDEV)
+			}
+			if existing {
+				must(t, c.Rmdir(jump))
+			}
+			_, err := c.Symlink(jump, "../..")
+			must(t, err)
+			_, err = os.Lstat(root + "/a/b/escape")
+			wantErr(t, err, unix.ENOENT)
+			// Missing descendants without a later parent step are harmless.
+			_, err = c.Symlink("a/b/tool", "../../bin/python3")
+			must(t, err)
+		})
+	}
+}
+
+func TestSymlinkSetattrByName(t *testing.T) {
+	root := t.TempDir()
+	must(t, os.WriteFile(root+"/target", []byte("data"), 0600))
+	c := mount(t, manager(t, ExportConfig{Name: "data", HostPath: root}), "vm", false)
+	link, err := c.Symlink("link", "target")
+	must(t, err)
+	_, err = c.Symlink("here", ".")
+	must(t, err)
+	before, err := c.Lookup("target")
+	must(t, err)
+	change := Changes{Valid: SetMtime, Mtime: 123456789}
+	_, err = c.Setattr("link", 0, change, before.Ino)
+	wantErr(t, err, unix.ESTALE)
+	got, err := c.Setattr("here/link", 0, change)
+	must(t, err)
+	if got.Ino != link.Ino || got.Mtime != change.Mtime || got.Atime != link.Atime {
+		t.Fatalf("unchecked timestamp followed link: %+v", got)
+	}
+	for _, valid := range []uint32{SetSize, SetMode} {
+		_, err := c.Setattr("link", 0, Changes{Valid: valid | SetMtime}, link.Ino)
+		wantErr(t, err, unix.EOPNOTSUPP)
+	}
+	after, err := c.Lookup("target")
+	must(t, err)
+	if after != before {
+		t.Fatalf("setattr modified link target: before=%+v after=%+v", before, after)
+	}
+}
+
 func TestLinkLimitsAndHardlinks(t *testing.T) {
 	root := t.TempDir()
 	must(t, os.WriteFile(root+"/f", []byte("ok"), 0600))
