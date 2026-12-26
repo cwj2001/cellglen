@@ -259,6 +259,9 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 		}
 		bindings[binding.ID] = true
 	}
+	if c.TemplateCacheMaxBytes < 0 {
+		return c, errors.New("templateCacheMaxBytes must not be negative")
+	}
 	if c.TemplateStore != nil {
 		if err := c.TemplateStore.Validate(); err != nil {
 			return c, err

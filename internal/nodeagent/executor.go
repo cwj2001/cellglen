@@ -391,6 +391,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	if q.Operation == "create" {
 		q.Create = q.Create.withRollout(nil)
 	}
+	var lazyTemplateSync *TemplateSyncRequest
+	if (q.Operation == "create" || q.Operation == "restore") && q.Create != nil {
+		lazyTemplateSync = q.Create.LazyTemplateSync
+		q.Create = q.Create.withoutLazyTemplateSync()
+	}
 	encodedCommand, err := json.Marshal(q)
 	if err != nil || len(encodedCommand) > 1<<20 {
 		return refused("invalid_request")
@@ -601,12 +606,15 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	var phase string
 	var storage core.Storage
 	var validatedDynamicCreds []egressbroker.DynamicRoute
-	var releaseStartupSlot func()
+	var releaseStartupSlot, releaseTemplatePin func()
 	var demand startupDemand
 	defer func() {
 		egressbroker.ClearDynamicRoutes(validatedDynamicCreds)
 		if releaseStartupSlot != nil {
 			releaseStartupSlot()
+		}
+		if releaseTemplatePin != nil {
+			releaseTemplatePin()
 		}
 	}()
 	related := ""
@@ -630,29 +638,24 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return refused("invalid_request")
 		}
-		// Select once, including when a restore inherits its template from the
-		// fork. A replacement can fit the same startup slot but change artifacts.
-		var tpl TemplateInfo
-		checkTemplate := func(unavailable string) string {
-			current, ok := a.templateInfo(req.TemplateID)
-			if req.TemplateManifestSHA256 != "" && current.ManifestSHA256 != req.TemplateManifestSHA256 {
-				return "template_manifest_mismatch"
-			}
-			if !ok || !current.Ready {
-				return unavailable
-			}
-			if !tpl.Ready {
-				tpl = current
-			} else if current != tpl {
-				return unavailable
-			}
-			return ""
-		}
-		if q.Operation == "create" || req.TemplateID != "" {
-			if code := checkTemplate("invalid_request"); code != "" {
+		awaitBuild := req.AwaitTemplateBuildID != ""
+		if awaitBuild {
+			if _, supported := a.engine.(worker.DynamicTemplateEngine); a.templateStore == nil || !supported {
 				a.mu.Unlock()
-				return refused(code)
+				return refused("template_sync_unsupported")
 			}
+			if a.staticTemplates[req.TemplateID] {
+				a.mu.Unlock()
+				return refused("template_static_conflict")
+			}
+		}
+		if !awaitBuild && lazyTemplateSync == nil && (q.Operation == "create" || req.TemplateID != "") &&
+			!a.templateReady(req.TemplateID) && !a.dynamicTemplateDirs[req.TemplateID].Evicted {
+			a.mu.Unlock()
+			if req.TemplateManifestSHA256 != "" {
+				return refused("template_manifest_mismatch")
+			}
+			return refused("invalid_request")
 		}
 		if _, supported := a.engine.(worker.SuspensionEngine); req.AutoPause && !supported {
 			a.mu.Unlock()
@@ -740,10 +743,6 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			}
 			if req.TemplateID == "" {
 				req.TemplateID = source.TemplateID
-				if code := checkTemplate("template_unavailable"); code != "" {
-					a.mu.Unlock()
-					return refused(code)
-				}
 			}
 			if !checks.validRestoreSource(s, source) {
 				a.mu.Unlock()
@@ -782,22 +781,9 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return refused("shared_dirs_unavailable")
 		}
-		if len(req.Volumes) > 0 {
-			if a.starts.volumesReserved(req.Volumes) {
-				a.mu.Unlock()
-				return refused("volumes_unavailable")
-			}
-			driver, ok := a.engine.(interface {
-				SupportsVolumeDrives(templateID string, count int, readOnly bool) bool
-			})
-			var readOnly bool
-			for _, mount := range req.Volumes {
-				readOnly = readOnly || mount.ReadOnly
-			}
-			if !ok || !driver.SupportsVolumeDrives(req.TemplateID, len(req.Volumes), readOnly) {
-				a.mu.Unlock()
-				return refused("volumes_unavailable")
-			}
+		if a.starts.volumesReserved(req.Volumes) {
+			a.mu.Unlock()
+			return refused("volumes_unavailable")
 		}
 		var ok bool
 		storage, ok = a.selectedStorage(req.StorageMode, req.StorageBindingID)
@@ -829,14 +815,36 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		}
 		a.foregroundCreates.Add(1)
 		defer a.foregroundCreates.Add(-1)
-		cpu := a.resources.StartupCPUDemand(tpl.Profile.CPUCount)
 		volumeMgr := a.volumeMgr
 		direct := a.directPeer != nil
 		a.mu.Unlock()
 
-		// The durable queue absorbs pipeline waits, not a reject policy or a
-		// physical refusal. Only a bounded worker may wait for a startup slot.
-		if !async || a.resources.StartupOverflow().Mode == "reject" {
+		var tpl TemplateInfo
+		if awaitBuild {
+			// This geometry is admission-only. The exact built template must
+			// prove it before native work can claim this reservation.
+			tpl = TemplateInfo{TemplateID: req.TemplateID, Profile: *req.ProfileHint}
+		} else {
+			var pinErr error
+			tpl, releaseTemplatePin, pinErr = a.ensureTemplateResidentAndPin(ctx, req.TemplateID, lazyTemplateSync)
+			if pinErr != nil {
+				var refusal *Error
+				if errors.As(pinErr, &refusal) {
+					return refused(refusal.Code)
+				}
+				return refused("template_unavailable")
+			}
+			if req.TemplateManifestSHA256 != "" && tpl.ManifestSHA256 != req.TemplateManifestSHA256 {
+				return refused("template_manifest_mismatch")
+			}
+			if !supportsStartupVolumes(a.engine, req.TemplateID, req.Volumes) {
+				return refused("volumes_unavailable")
+			}
+		}
+		cpu := a.resources.StartupCPUDemand(tpl.Profile.CPUCount)
+		// A build waiter reserves queue budget but never a physical startup
+		// slot. Once eligible, it enters the same bounded native pipeline.
+		if !awaitBuild && (!async || a.resources.StartupOverflow().Mode == "reject") {
 			var slotErr error
 			releaseStartupSlot, slotErr = a.resources.AcquireStartupSlot(ctx, cpu)
 			if slotErr != nil {
@@ -848,12 +856,12 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				}
 				return refused("closed")
 			}
+			if code := a.templateStartupRefusal(tpl, req.TemplateManifestSHA256); code != "" {
+				return refused(code)
+			}
 		}
 		if async && !availableVolumes(ctx, volumeMgr, req.ID, req.Volumes) {
 			return refused("volumes_unavailable")
-		}
-		if code := checkTemplate("template_unavailable"); code != "" {
-			return refused(code)
 		}
 		if a.checkEgressAuditPersistence(ctx) != nil {
 			return refused("egress_audit_persistence_unavailable")
@@ -992,7 +1000,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			return refused("storage_binding_missing")
 		}
 		if async {
-			if releaseStartupSlot == nil && a.resources.StartupOverflow().Mode == "reject" {
+			if !awaitBuild && releaseStartupSlot == nil && a.resources.StartupOverflow().Mode == "reject" {
 				a.mu.Unlock()
 				return refused("node_capacity")
 			}
@@ -1036,10 +1044,13 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				return pending()
 			}
 		}
-		// Planning ran outside mu. Recheck before reserving the binding.
-		if code := checkTemplate("template_unavailable"); code != "" {
-			a.mu.Unlock()
-			return refused(code)
+		// Legacy engines need not expose a physical pin. Do not switch
+		// generations between planning and authoritative admission.
+		if !awaitBuild {
+			if code := a.templateStartupRefusal(tpl, req.TemplateManifestSHA256); code != "" {
+				a.mu.Unlock()
+				return refused(code)
+			}
 		}
 		if !a.hasBrokerRoutes(captured.CredentialRoutes) {
 			a.mu.Unlock()
@@ -1508,9 +1519,16 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				trace: phasetrace.FromContext(ctx),
 				id:    sid, key: q.Key, digest: dg, startupDemand: demand,
 				snapshot: s, imported: imported, storage: storage,
-				credentials: validatedDynamicCreds, releaseSlot: releaseStartupSlot,
+				credentials: validatedDynamicCreds, releaseSlot: releaseStartupSlot, releaseTemplate: releaseTemplatePin,
 			}
-			validatedDynamicCreds, releaseStartupSlot = nil, nil
+			if q.Create.AwaitTemplateBuildID != "" {
+				job.build = &templateBuildWait{
+					templateID: q.Create.TemplateID, buildID: q.Create.AwaitTemplateBuildID,
+					profile: *q.Create.ProfileHint, manifest: q.Create.TemplateManifestSHA256,
+					expiresAt: i.CreatedAt.Add(templateBuildTimeout(q.Create.TemplateBuildTimeoutSeconds)),
+				}
+			}
+			validatedDynamicCreds, releaseStartupSlot, releaseTemplatePin = nil, nil, nil
 			a.enqueueLocked(start, job)
 			a.mu.Unlock()
 			return response{Instance: accepted.Instance}

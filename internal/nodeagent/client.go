@@ -288,6 +288,8 @@ func (c *Client) call(ctx context.Context, q command) (response, error) {
 	maxBytes := int64(2<<20) + 1
 	liveVolume := isLiveVolumeOperation(q.Operation)
 	switch {
+	case q.Operation == "info" || q.Operation == "proof":
+		maxBytes = PlacementMaxInfoBytes + 1
 	case liveVolume:
 		maxBytes = maxLiveVolumeResponseBytes + 1
 	case q.Operation == "diagnostics" || q.Operation == "egressAudit":

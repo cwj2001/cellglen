@@ -21,7 +21,7 @@ func diagnosticOperationKind(kind string) bool {
 
 func diagnosticOperationCode(code string) bool {
 	switch code {
-	case "", "execution_failed", "storage_busy", "operation_pending", "request_cancelled", "operation_conflict", "instance_cancelled", "snapshot_cancelled", "not_found", "expired", "node_draining", "node_capacity", "snapshot_capacity", "checkpoint_unavailable", "checkpoint_invalid", "checkpoint_store_unavailable":
+	case "", "execution_failed", templateBuildFailed, "storage_busy", "operation_pending", "request_cancelled", "operation_conflict", "instance_cancelled", "snapshot_cancelled", "not_found", "expired", "node_draining", "node_capacity", "snapshot_capacity", "checkpoint_unavailable", "checkpoint_invalid", "checkpoint_store_unavailable":
 		return true
 	}
 	return false

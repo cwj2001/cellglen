@@ -48,27 +48,7 @@ func templateRetirementKey(id, buildID string) string {
 	return retiredTemplateBuildKey + id + ":" + buildID
 }
 
-func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) response {
-	if !templatebuild.ValidTemplateID(req.TemplateID) || !templatebuild.ValidBuildID(req.BuildID) ||
-		!validCheckpointDigest(req.ManifestSHA256) || !validCheckpointDigest(req.BundleSHA256) {
-		return refused("invalid_request")
-	}
-	dyn, ok := a.engine.(worker.DynamicTemplateEngine)
-	if a.templateStore == nil || !ok {
-		return refused("template_sync_unsupported")
-	}
-	a.mu.Lock()
-	refusal := a.templateSyncRefusalLocked(req.TemplateID)
-	// Refuse a replacement before staging needs the journal writer that
-	// admission is waiting for. Recheck under mu at registration after the pull.
-	if refusal == "" && a.templateAdmissionPendingLocked(req.TemplateID) && a.dynamicTemplateDirs[req.TemplateID].Bundle.BundleSHA256 != req.BundleSHA256 {
-		refusal = "template_in_use"
-	}
-	a.mu.Unlock()
-	if refusal != "" {
-		return refused(refusal)
-	}
-
+func (a *Agent) syncLegacyTemplate(ctx context.Context, dyn worker.DynamicTemplateEngine, req TemplateSyncRequest) response {
 	rc, bundle, err := a.templateStore.OpenBundle(ctx, req.TemplateID, req.BuildID)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -80,8 +60,7 @@ func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) respo
 		return refused("template_bundle_unavailable")
 	}
 	defer rc.Close()
-	if bundle.TemplateID != req.TemplateID || bundle.BuildID != req.BuildID ||
-		bundle.ManifestSHA256 != req.ManifestSHA256 || bundle.BundleSHA256 != req.BundleSHA256 {
+	if !req.matches(bundle) {
 		return refused("template_bundle_mismatch")
 	}
 
@@ -139,11 +118,8 @@ func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) respo
 	if ctx.Err() != nil {
 		return refused("request_cancelled")
 	}
-	var retired int
-	if err := a.journal.db.QueryRowContext(ctx, "SELECT 1 FROM authority WHERE key=?", templateRetirementKey(req.TemplateID, req.BuildID)).Scan(&retired); err == nil {
-		return refused("not_found")
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return refused("template_registration_failed")
+	if code := a.templateRetirementRefusal(ctx, req); code != "" {
+		return refused(code)
 	}
 	// The inode follows the rename. Persist it before either name can be
 	// the only surviving copy, without granting custody of a losing target.
@@ -158,7 +134,7 @@ func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) respo
 			}
 			return refused("template_cache_invalid")
 		}
-		if old := a.dynamicTemplateDirs[req.TemplateID]; old.Dir == reg.Dir && a.templateReady(req.TemplateID) {
+		if old := a.dynamicTemplateDirs[req.TemplateID]; req.matches(old.Bundle) && a.templateReady(req.TemplateID) {
 			// The existing directory and its original claim remain authoritative.
 			info := old.info()
 			return response{Template: &info}
@@ -185,6 +161,21 @@ func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) respo
 		}
 	}
 	return out
+}
+
+func (a *Agent) templateRetirementRefusal(ctx context.Context, req TemplateSyncRequest) string {
+	var retired int
+	err := a.journal.reader().QueryRowContext(ctx, "SELECT 1 FROM authority WHERE key=?", templateRetirementKey(req.TemplateID, req.BuildID)).Scan(&retired)
+	switch {
+	case err == nil:
+		return "not_found"
+	case ctx.Err() != nil:
+		return "request_cancelled"
+	case !errors.Is(err, sql.ErrNoRows):
+		return "template_registration_failed"
+	default:
+		return ""
+	}
 }
 
 func (a *Agent) templateSyncRefusalLocked(id string) string {
@@ -263,13 +254,13 @@ func (a *Agent) removeTemplate(ctx context.Context, id, buildID string) response
 	var reg templateRegistration
 	out := a.unregisterTemplateLocked(ctx, id, buildID, &reg)
 	a.mu.Unlock()
-	if out.Code != "" || reg.Dir == "" {
+	if out.Code != "" || reg.Bundle.ManifestSHA256 == "" {
 		return out
 	}
 	if !installed {
 		a.retireTemplateCache(reg.Bundle.ManifestSHA256)
 	}
-	if a.cleanupTemplateSource(reg, false) != nil {
+	if reg.Dir != "" && a.cleanupTemplateSource(reg, false) != nil {
 		_ = a.resources.MarkCacheUnknown(reg.CacheKey, a.cfg.Worker.Home, "template-source-cleanup-failed")
 		// Unregistration committed, but cleanup did not complete.
 		return response{Code: "template_cache_cleanup_failed", NativeStarted: true}
@@ -285,7 +276,7 @@ func (a *Agent) retireTemplateCache(identity string) {
 		return
 	}
 	for _, reg := range a.dynamicTemplateDirs {
-		if reg.Bundle.ManifestSHA256 == identity {
+		if !reg.Evicted && reg.Bundle.ManifestSHA256 == identity {
 			return
 		}
 	}
@@ -339,13 +330,22 @@ func (a *Agent) unregisterTemplateLocked(ctx context.Context, id, buildID string
 		if !ok {
 			return refused("template_sync_unsupported")
 		}
+		if reg.Dir == "" {
+			if pinner, ok := a.engine.(templatePinner); ok {
+				_, release, pinned := pinner.AcquireTemplatePin(id)
+				if !pinned {
+					return refused("template_unregistration_failed")
+				}
+				defer release()
+			}
+		}
 		if err := dyn.UnregisterTemplate(id); err != nil {
 			return refused("template_unregistration_failed")
 		}
 	}
 	if err := a.deleteTemplateRegistration(ctx, id, buildID); err != nil {
 		if installed {
-			_, _ = dyn.RegisterTemplate(context.Background(), reg.spec())
+			_, _ = adoptTemplateRegistration(context.Background(), dyn, *reg)
 		}
 		return response{Code: "template_unregistration_failed", NativeStarted: true}
 	}
@@ -423,9 +423,10 @@ const (
 // from directory contents: a crash can leave an unpublished or retired copy.
 type templateRegistration struct {
 	Bundle   templatebuild.BundleManifest `json:"bundle"`
-	Dir      string                       `json:"dir"`
-	CacheKey string                       `json:"cacheKey"`
+	Dir      string                       `json:"dir,omitempty"`
+	CacheKey string                       `json:"cacheKey,omitempty"`
 	Launch   *imagespec.RuntimePlan       `json:"launch,omitempty"`
+	Evicted  bool                         `json:"evicted,omitempty"`
 }
 
 func templateSourceName(b templatebuild.BundleManifest) string {
@@ -437,8 +438,13 @@ func (a *Agent) templateDir(b templatebuild.BundleManifest) string {
 }
 
 func decodeTemplateRegistration(raw []byte, id string, reg *templateRegistration) bool {
-	return json.Unmarshal(raw, reg) == nil && reg.Bundle.Validate() == nil && reg.Bundle.TemplateID == id &&
-		filepath.IsAbs(reg.Dir) && filepath.Clean(reg.Dir) == reg.Dir && filepath.Base(reg.Dir) == templateSourceName(reg.Bundle) &&
+	if json.Unmarshal(raw, reg) != nil || reg.Bundle.Validate() != nil || reg.Bundle.TemplateID != id {
+		return false
+	}
+	if reg.Dir == "" {
+		return reg.CacheKey == ""
+	}
+	return !reg.Evicted && filepath.IsAbs(reg.Dir) && filepath.Clean(reg.Dir) == reg.Dir && filepath.Base(reg.Dir) == templateSourceName(reg.Bundle) &&
 		(strings.HasPrefix(reg.CacheKey, templateStageKeyPrefix) || strings.HasPrefix(reg.CacheKey, legacyTemplateSourcePrefix))
 }
 
@@ -684,7 +690,9 @@ func (a *Agent) restoreTemplates(ctx context.Context) error {
 			unknownRegistration = true
 			continue
 		}
-		ownedDirs[reg.Dir], ownedKeys[reg.CacheKey] = true, true
+		if reg.Dir != "" {
+			ownedDirs[reg.Dir], ownedKeys[reg.CacheKey] = true, true
+		}
 		a.dynamicTemplateDirs[id] = reg
 		ids = append(ids, id)
 	}
@@ -694,14 +702,41 @@ func (a *Agent) restoreTemplates(ctx context.Context) error {
 	if a.templateStore == nil {
 		return nil
 	}
-	if err := a.resources.VerifyStoragePath(a.cfg.TemplateCacheDir); err != nil {
-		return err
+	bundleEngine, singleCopy := a.engine.(worker.DynamicBundleTemplateEngine)
+	_, cacheErr := os.Lstat(a.cfg.TemplateCacheDir)
+	if !singleCopy || !errors.Is(cacheErr, os.ErrNotExist) {
+		if err := a.resources.VerifyStoragePath(a.cfg.TemplateCacheDir); err != nil {
+			return err
+		}
+		root, err := a.openTemplateCache(a.cfg.TemplateCacheDir, "")
+		if err != nil {
+			return err
+		}
+		root.Close()
 	}
-	root, err := a.openTemplateCache(a.cfg.TemplateCacheDir, "")
-	if err != nil {
-		return err
+
+	if singleCopy && !unknownRegistration {
+		keys, err := a.resources.ListCacheKeys(a.cfg.Worker.Home, "template:")
+		if err != nil {
+			return err
+		}
+		owned := make(map[string]struct{}, len(ids))
+		for _, reg := range a.dynamicTemplateDirs {
+			if !reg.Evicted {
+				owned[reg.Bundle.ManifestSHA256] = struct{}{}
+			}
+		}
+		// Canonical worker claims belong to this home. The worker reaper
+		// still checks static references and durable backings before unlink.
+		if reaper, ok := bundleEngine.(interface{ RetireTemplateCache(string) }); ok {
+			for _, key := range keys {
+				identity := strings.TrimPrefix(key, "template:")
+				if _, active := owned[identity]; !active {
+					reaper.RetireTemplateCache(identity)
+				}
+			}
+		}
 	}
-	root.Close()
 
 	// Never infer absence from a ledger prefix. Entries in a different root
 	// (or from an upgrade without a path witness) retain their full charge.
@@ -725,7 +760,18 @@ func (a *Agent) restoreTemplates(ctx context.Context) error {
 	}
 	for _, id := range ids {
 		reg := a.dynamicTemplateDirs[id]
-		if reg.Dir != a.templateDir(reg.Bundle) || a.templateSyncRefusalLocked(id) != "" {
+		if reg.Evicted || a.templateSyncRefusalLocked(id) != "" {
+			continue
+		}
+		if reg.Dir == "" {
+			if singleCopy {
+				if err := a.restoreBundleTemplate(ctx, bundleEngine, reg); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if reg.Dir != a.templateDir(reg.Bundle) || a.templateCacheID == "" {
 			continue
 		}
 		source, tracked := sources[reg.CacheKey]
@@ -761,6 +807,12 @@ func (a *Agent) restoreTemplates(ctx context.Context) error {
 				return err
 			}
 		}
+		if singleCopy {
+			if err := a.migrateTemplateSource(ctx, bundleEngine, reg, source); err != nil {
+				return err
+			}
+			continue
+		}
 		meta, err := dyn.RegisterTemplate(ctx, reg.spec())
 		if err != nil {
 			continue
@@ -787,6 +839,10 @@ func (a *Agent) updateTemplateCatalogLocked(next map[string]TemplateInfo) {
 	a.catalogRevision++
 	a.publishTemplateCatalog()
 	a.cacheInfoEnvelope()
+	if a.templateNotify != nil {
+		close(a.templateNotify)
+		a.templateNotify = make(chan struct{})
+	}
 }
 
 // The Firecracker manifest identity covers the three VM artifacts, but not the

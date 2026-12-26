@@ -36,6 +36,13 @@ func (b *observedBundle) Read(p []byte) (int, error) {
 
 func newQuotaTemplateFixture(t *testing.T) templateSyncFixture {
 	t.Helper()
+	f := quotaTemplateHarness(t)
+	f.restart(t, nil)
+	return f
+}
+
+func quotaTemplateHarness(t *testing.T) templateSyncFixture {
+	t.Helper()
 	base := t.TempDir()
 	_, _, resources, _ := openDiskCheckpointTestAgent(t, base, 4<<20)
 	h := newHarnessConfig(t, resources, 21000, 21010)
@@ -43,9 +50,7 @@ func newQuotaTemplateFixture(t *testing.T) templateSyncFixture {
 	h.cfg.TemplateStore = &templatebuild.StoreConfig{LocalDir: filepath.Join(base, "bundles")}
 	store, err := templatebuild.OpenStore(*h.cfg.TemplateStore)
 	mustOK(t, err)
-	f := templateSyncFixture{harness: h, store: store}
-	f.restart(t, nil)
-	return f
+	return templateSyncFixture{harness: h, store: store}
 }
 
 func TestTemplateSyncQuotaBeforeExpansionAndCleanup(t *testing.T) {

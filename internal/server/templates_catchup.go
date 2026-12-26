@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"slices"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -230,9 +229,8 @@ func (s *sandboxGateway) syncManagedTemplatesToNode(ctx context.Context, job tem
 			continue
 		}
 		s.router.mu.RLock()
-		installed := slices.ContainsFunc(n.info.TemplateCatalog, func(t nodeagent.TemplateInfo) bool {
-			return t.TemplateID == rec.Spec.TemplateID && t.Ready && t.ManifestSHA256 == rec.ManifestSHA256
-		})
+		t, ok := n.templateFor(rec.Spec.TemplateID)
+		installed := ok && t.ManifestSHA256 == rec.ManifestSHA256
 		s.router.mu.RUnlock()
 		if installed {
 			continue

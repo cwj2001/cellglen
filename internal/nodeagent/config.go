@@ -119,7 +119,8 @@ type Config struct {
 	OTLP                         *observability.OTLPConfig           `json:"otlp,omitempty"`
 	SandboxMetrics               *observability.SandboxMetricsConfig `json:"sandboxMetrics,omitempty"`
 	TemplateStore                *templatebuild.StoreConfig          `json:"templateStore,omitempty"`
-	TemplateCacheDir             string                              `json:"templateCacheDir,omitempty"`
+	TemplateCacheDir             string                              `json:"templateCacheDir,omitempty"`      // Legacy extraction root; Firecracker stores new bundles in Worker.Home.
+	TemplateCacheMaxBytes        int64                               `json:"templateCacheMaxBytes,omitempty"` // Zero uses the disk quota cache budget, if enabled.
 	EgressBroker                 *egressbroker.Config                `json:"egressBroker,omitempty"`
 	DynamicRulesKeyFile          string                              `json:"dynamicRulesKeyFile,omitempty"`
 	DynamicRulesKey              []byte                              `json:"-"`
@@ -235,6 +236,9 @@ func decodeNodeConfig(source io.Reader) (Config, error) {
 	}
 	if c.SharedChunkCacheBytes < 0 {
 		return c, errors.New("sharedChunkCacheBytes must not be negative")
+	}
+	if c.TemplateCacheMaxBytes < 0 {
+		return c, errors.New("templateCacheMaxBytes must not be negative")
 	}
 	if c.MaxConcurrentGuestRequests < 0 {
 		return c, errors.New("invalid maximum concurrent guest requests")

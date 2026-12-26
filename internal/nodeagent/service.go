@@ -34,20 +34,24 @@ type VolumeAttachmentRequest struct {
 }
 
 type CreateRequest struct {
-	Placement              core.Placement                  `json:"placement,omitzero"`
-	Async                  bool                            `json:"async,omitempty"`
-	Egress                 egress.Request                  `json:"egress"`
-	DynamicCredentials     []egressbroker.DynamicRoute     `json:"dynamicCredentials,omitempty"`
-	ID                     string                          `json:"id,omitempty"`
-	OperationID            string                          `json:"operationId,omitempty"`
-	StorageBindingID       string                          `json:"storageBindingId"`
-	StorageMode            string                          `json:"storageMode,omitempty"`
-	TemplateID             string                          `json:"templateId"`
-	TemplateManifestSHA256 string                          `json:"templateManifestSHA256,omitempty"`
-	CheckpointAdmission    CheckpointAdmission             `json:"checkpointAdmission,omitempty"`
-	RestoreFidelity        checkpointstore.RestoreFidelity `json:"restoreFidelity,omitempty"`
-	AdoptCheckpointPin     bool                            `json:"adoptCheckpointPin,omitempty"`
-	TimeoutSeconds         int                             `json:"timeoutSeconds"`
+	Placement                   core.Placement                  `json:"placement,omitzero"`
+	Async                       bool                            `json:"async,omitempty"`
+	Egress                      egress.Request                  `json:"egress"`
+	DynamicCredentials          []egressbroker.DynamicRoute     `json:"dynamicCredentials,omitempty"`
+	ID                          string                          `json:"id,omitempty"`
+	OperationID                 string                          `json:"operationId,omitempty"`
+	StorageBindingID            string                          `json:"storageBindingId"`
+	StorageMode                 string                          `json:"storageMode,omitempty"`
+	TemplateID                  string                          `json:"templateId"`
+	TemplateManifestSHA256      string                          `json:"templateManifestSHA256,omitempty"`
+	LazyTemplateSync            *TemplateSyncRequest            `json:"lazyTemplateSync,omitempty"`
+	AwaitTemplateBuildID        string                          `json:"awaitTemplateBuildId,omitempty"`
+	ProfileHint                 *imagespec.Profile              `json:"profileHint,omitempty"`
+	TemplateBuildTimeoutSeconds int                             `json:"templateBuildTimeoutSeconds,omitempty"`
+	CheckpointAdmission         CheckpointAdmission             `json:"checkpointAdmission,omitempty"`
+	RestoreFidelity             checkpointstore.RestoreFidelity `json:"restoreFidelity,omitempty"`
+	AdoptCheckpointPin          bool                            `json:"adoptCheckpointPin,omitempty"`
+	TimeoutSeconds              int                             `json:"timeoutSeconds"`
 	// Spawn grants are absolute even when startup delays the ready-time lease.
 	ExpiresNoLaterThan  time.Time                        `json:"expiresNoLaterThan,omitzero"`
 	SpawnNetworkCeiling *egress.Ceiling                  `json:"spawnNetworkCeiling,omitempty"`

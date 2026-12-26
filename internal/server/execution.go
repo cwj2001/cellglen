@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -188,45 +189,45 @@ func (n *executionNode) hasAnyTemplate() bool {
 
 // The caller holds the router lock. A legacy node may advertise its configured
 // default without an explicit catalog.
-func (n *executionNode) unknownReadyTemplate(ids []string) bool {
+func (n *executionNode) readyTemplatesChanged(ids []string) bool {
 	if len(ids) > nodeagent.PlacementMaxCatalogEntries {
 		return false // observe will reject this without a capability RPC.
 	}
-	for _, id := range ids {
-		if len(n.info.TemplateCatalog) == 0 && id == n.config.TemplateID {
+	if len(n.info.TemplateCatalog) == 0 {
+		return len(ids) > 1 || len(ids) == 1 && ids[0] != n.config.TemplateID
+	}
+	// Detect evictions as well as additions, including removal of the last ID.
+	for _, t := range n.info.TemplateCatalog {
+		if !t.Ready {
 			continue
 		}
-		if !slices.ContainsFunc(n.info.TemplateCatalog, func(t nodeagent.TemplateInfo) bool {
-			return t.TemplateID == id && t.Ready
-		}) {
+		if len(ids) == 0 || ids[0] != t.TemplateID {
 			return true
 		}
+		ids = ids[1:]
 	}
-	return false
+	return len(ids) != 0
 }
 
 func (n *executionNode) templateFor(templateID string) (nodeagent.TemplateInfo, bool) {
 	if templateID == "" {
 		return nodeagent.TemplateInfo{}, false
 	}
-	if len(n.info.TemplateCatalog) > 0 {
-		for _, t := range n.info.TemplateCatalog {
-			if t.TemplateID == templateID {
-				if !t.Ready {
-					return nodeagent.TemplateInfo{}, false
-				}
-				if len(n.heartbeat.ReadyTemplates) > 0 && !slices.Contains(n.heartbeat.ReadyTemplates, templateID) {
-					return nodeagent.TemplateInfo{}, false
-				}
-				return t, true
-			}
-		}
-		return nodeagent.TemplateInfo{}, false
-	}
-	if n.config.TemplateID != "" && templateID == n.config.TemplateID {
-		if len(n.heartbeat.ReadyTemplates) > 0 && !slices.Contains(n.heartbeat.ReadyTemplates, templateID) {
+	if len(n.heartbeat.ReadyTemplates) > 0 {
+		if _, ok := slices.BinarySearch(n.heartbeat.ReadyTemplates, templateID); !ok {
 			return nodeagent.TemplateInfo{}, false
 		}
+	}
+	if len(n.info.TemplateCatalog) > 0 {
+		i, ok := slices.BinarySearchFunc(n.info.TemplateCatalog, templateID, func(t nodeagent.TemplateInfo, id string) int {
+			return strings.Compare(t.TemplateID, id)
+		})
+		if !ok || !n.info.TemplateCatalog[i].Ready {
+			return nodeagent.TemplateInfo{}, false
+		}
+		return n.info.TemplateCatalog[i], true
+	}
+	if n.config.TemplateID != "" && templateID == n.config.TemplateID {
 		return nodeagent.TemplateInfo{
 			TemplateID: n.config.TemplateID,
 			Profile:    imagespec.Profile{CPUCount: n.config.CPUCount, MemoryMB: n.config.MemoryMB, DiskSizeMB: n.config.DiskSizeMB},
@@ -240,8 +241,12 @@ func (n *executionNode) templateFor(templateID string) (nodeagent.TemplateInfo, 
 func (n *executionNode) templates() []nodeagent.TemplateInfo {
 	if len(n.info.TemplateCatalog) > 0 {
 		out := make([]nodeagent.TemplateInfo, 0, len(n.info.TemplateCatalog))
+		ids := n.heartbeat.ReadyTemplates
 		for _, t := range n.info.TemplateCatalog {
-			if t.Ready && (len(n.heartbeat.ReadyTemplates) == 0 || slices.Contains(n.heartbeat.ReadyTemplates, t.TemplateID)) {
+			for len(ids) > 0 && ids[0] < t.TemplateID {
+				ids = ids[1:]
+			}
+			if t.Ready && (len(n.heartbeat.ReadyTemplates) == 0 || len(ids) != 0 && ids[0] == t.TemplateID) {
 				out = append(out, t)
 			}
 		}
@@ -763,22 +768,18 @@ func (d *executionRouter) observe(h core.NodeHeartbeat, conditions ...NodeCondit
 	if len(h.ReadyTemplates) > nodeagent.PlacementMaxCatalogEntries {
 		return errors.New("node heartbeat template catalog exceeds bound")
 	}
+	catalog := n.info.TemplateCatalog
 	for index, id := range h.ReadyTemplates {
 		if !identifier.MatchString(id) || (index > 0 && h.ReadyTemplates[index-1] >= id) {
 			return errors.New("node heartbeat template catalog invalid")
 		}
-		if len(n.info.TemplateCatalog) > 0 {
-			found := false
-			for _, t := range n.info.TemplateCatalog {
-				if t.TemplateID == id && t.Ready {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return errors.New("node heartbeat advertises unknown template")
-			}
-		} else if n.config.TemplateID == "" || id != n.config.TemplateID {
+		if len(n.info.TemplateCatalog) == 0 && id == n.config.TemplateID {
+			continue
+		}
+		for len(catalog) > 0 && catalog[0].TemplateID < id {
+			catalog = catalog[1:]
+		}
+		if len(catalog) == 0 || catalog[0].TemplateID != id || !catalog[0].Ready {
 			return errors.New("node heartbeat advertises unknown template")
 		}
 	}

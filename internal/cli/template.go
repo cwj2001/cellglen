@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -78,7 +79,7 @@ func lookupTemplatePreset(name string) (templatePreset, error) {
 	}, nil
 }
 
-var templateIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+var templateIDPattern = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}|tpl-[0-9a-f]{64})$`)
 
 type templateBuildOptions struct {
 	id                  string
@@ -124,7 +125,7 @@ type templateBuildResult struct {
 }
 
 func validTemplateID(id string) bool {
-	return templateIDPattern.MatchString(id)
+	return templateIDPattern.MatchString(id) && !core.IsSnapshotID(id)
 }
 
 func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, error) {

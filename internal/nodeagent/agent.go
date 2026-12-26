@@ -118,7 +118,10 @@ type Agent struct {
 	templateCacheID        string
 	templateCtx            context.Context
 	stopTemplates          context.CancelFunc
-	templateMu             sync.Mutex // Serializes cache publication/removal; acquired before mu.
+	templateMu             sync.Mutex                            // Serializes cache publication/removal; acquired before mu.
+	templatePulls          map[TemplateSyncRequest]*templatePull // Guarded by mu.
+	templatePreparing      map[string]templatePreparation        // Guarded by templateMu.
+	templateNotify         chan struct{}                         // Guarded by mu; closed on catalog publication.
 	templates              map[string]TemplateInfo
 	templateList           []TemplateInfo
 	catalogSnap            atomic.Pointer[agentTemplateCatalog]
@@ -180,13 +183,18 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	if err != nil {
 		return nil, err
 	}
+	if quota, enabled := r.DiskQuota(); c.TemplateCacheMaxBytes == 0 && enabled {
+		c.TemplateCacheMaxBytes = quota.CacheBudgetBytes
+	}
 	var templateStore templatebuild.ArtifactStore
 	if c.TemplateStore != nil {
 		if err = validateTemplateCacheDir(c, c.TemplateCacheDir, true); err != nil {
 			return nil, err
 		}
-		if err = protectedDir(c.TemplateCacheDir); err != nil {
-			return nil, errors.New("nodeagent templateCacheDir requires an owned private directory")
+		if _, singleCopy := e.(worker.DynamicBundleTemplateEngine); !singleCopy {
+			if err = protectedDir(c.TemplateCacheDir); err != nil {
+				return nil, errors.New("nodeagent templateCacheDir requires an owned private directory")
+			}
 		}
 		templateStore, err = templatebuild.OpenStore(*c.TemplateStore)
 		if err != nil {
@@ -944,7 +952,7 @@ func (a *Agent) heartbeat(ctx context.Context) {
 		return
 	}
 	b, err := json.Marshal(HeartbeatPayload{NodeHeartbeat: info.Info.Heartbeat, Conditions: heartbeatWireConditions(info.Info.Conditions), StreamPolicy: a.streams.ack.Load()})
-	if err != nil || len(b) > 64<<10 {
+	if err != nil || len(b) > MaxHeartbeatBytes {
 		return
 	}
 	a.sendHeartbeat(observability.WithUnsampledTrace(ctx), b)
