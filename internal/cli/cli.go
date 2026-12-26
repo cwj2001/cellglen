@@ -178,6 +178,9 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 	if len(args) > 0 && args[0] == "serve" {
 		return runServe(ctx, args[1:], out, diag)
 	}
+	if args[0] == "builder" {
+		return runBuilder(ctx, args[1:], out, diag)
+	}
 	if args[0] == "secret-sync" {
 		return runSecretSync(ctx, args[1:], out, diag)
 	}

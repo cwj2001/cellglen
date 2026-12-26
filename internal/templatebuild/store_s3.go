@@ -76,9 +76,24 @@ func (s *S3ArtifactStore) Publish(ctx context.Context, templateID, buildID strin
 	if after.Size != before.Size || after.Mtim != before.Mtim || after.Ctim != before.Ctim || after.Nlink != 1 {
 		return errors.New("template bundle changed during upload")
 	}
-	manifestOpts := minio.PutObjectOptions{ContentType: "application/json", DisableMultipart: true}
-	manifestOpts.SetMatchETagExcept("*")
-	_, err = s.client.PutObject(ctx, s.bucket, s.key(templateID, buildID, bundleManifestName), bytes.NewReader(data), int64(len(data)), manifestOpts)
+	return s.putManifest(ctx, templateID, buildID, data)
+}
+
+func (s *S3ArtifactStore) markBuildFailed(ctx context.Context, templateID, buildID string) error {
+	if err := checkBundleAddress(templateID, buildID); err != nil {
+		return err
+	}
+	data, err := json.Marshal(failedBuildManifest(templateID, buildID))
+	if err != nil {
+		return err
+	}
+	return s.putManifest(ctx, templateID, buildID, data)
+}
+
+func (s *S3ArtifactStore) putManifest(ctx context.Context, templateID, buildID string, data []byte) error {
+	opts := minio.PutObjectOptions{ContentType: "application/json", DisableMultipart: true}
+	opts.SetMatchETagExcept("*")
+	_, err := s.client.PutObject(ctx, s.bucket, s.key(templateID, buildID, bundleManifestName), bytes.NewReader(data), int64(len(data)), opts)
 	return artifactS3Error(ctx, err)
 }
 

@@ -17,6 +17,7 @@ import (
 const (
 	bundleObjectName       = "bundle.tar.zst"
 	bundleManifestName     = "bundle.json"
+	buildFailedSchema      = "cellglen.template.build-failed/1"
 	bundleEnvelopeBytes    = 64 << 10 // File metadata and other fields outside templateManifest.
 	maxBundleManifestBytes = fctemplate.MaxManifestBytes + bundleEnvelopeBytes
 )
@@ -26,6 +27,16 @@ type ArtifactStore interface {
 	GetManifest(ctx context.Context, templateID, buildID string) (BundleManifest, error)
 	OpenBundle(ctx context.Context, templateID, buildID string) (io.ReadCloser, BundleManifest, error)
 	Delete(ctx context.Context, templateID, buildID string) error
+}
+
+// artifactFailureStore publishes a generation-scoped terminal marker to wake
+// execution nodes that are waiting for an archive which will never arrive.
+type artifactFailureStore interface {
+	markBuildFailed(ctx context.Context, templateID, buildID string) error
+}
+
+func failedBuildManifest(templateID, buildID string) BundleManifest {
+	return BundleManifest{Schema: buildFailedSchema, TemplateID: templateID, BuildID: buildID}
 }
 
 type LocalArtifactStore struct{ root string }
@@ -87,6 +98,9 @@ func readPublishedManifest(ctx context.Context, r io.Reader, templateID, buildID
 		}
 		return BundleManifest{}, errors.New("trailing data or size limit exceeded in template bundle manifest")
 	}
+	if m.Equal(failedBuildManifest(templateID, buildID)) {
+		return BundleManifest{}, errors.Join(ErrNotFound, ErrBuildFailed)
+	}
 	if err := checkPublishedManifest(m, templateID, buildID, limit); err != nil {
 		return BundleManifest{}, err
 	}
@@ -129,6 +143,29 @@ func (s *LocalArtifactStore) Publish(ctx context.Context, templateID, buildID st
 		return err
 	}
 	defer source.Close()
+	return s.publish(ctx, templateID, buildID, func(staging *os.File) error {
+		if err := writeBundleFile(staging, bundleObjectName, func(w io.Writer) error { return copyVerifiedBundle(ctx, w, source, m) }); err != nil {
+			return err
+		}
+		return writeBundleFile(staging, bundleManifestName, func(w io.Writer) error { return json.NewEncoder(w).Encode(m) })
+	})
+}
+
+func (s *LocalArtifactStore) markBuildFailed(ctx context.Context, templateID, buildID string) error {
+	if err := checkBundleAddress(templateID, buildID); err != nil {
+		return err
+	}
+	return s.publish(ctx, templateID, buildID, func(staging *os.File) error {
+		return writeBundleFile(staging, bundleManifestName, func(w io.Writer) error {
+			return json.NewEncoder(w).Encode(failedBuildManifest(templateID, buildID))
+		})
+	})
+}
+
+func (s *LocalArtifactStore) publish(ctx context.Context, templateID, buildID string, write func(*os.File) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	root, err := openBundleDirectory(s.root, false, nil)
 	if err != nil {
 		return err
@@ -165,10 +202,7 @@ func (s *LocalArtifactStore) Publish(ctx context.Context, templateID, buildID st
 		}
 		staging.Close()
 	}()
-	if err := writeBundleFile(staging, bundleObjectName, func(w io.Writer) error { return copyVerifiedBundle(ctx, w, source, m) }); err != nil {
-		return err
-	}
-	if err := writeBundleFile(staging, bundleManifestName, func(w io.Writer) error { return json.NewEncoder(w).Encode(m) }); err != nil {
+	if err := write(staging); err != nil {
 		return err
 	}
 	if err := staging.Sync(); err != nil {

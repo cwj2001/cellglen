@@ -31,6 +31,7 @@ type OnReadyFunc func(context.Context, BuildRecord) (syncedNodes []string, syncE
 type Manager struct {
 	cfg       Config
 	builder   Builder
+	remote    *RemotePoolBuilder
 	baseStore *BaseStore
 	store     ArtifactStore
 	metadata  MetadataStore
@@ -75,6 +76,7 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 		cfg.Clock = time.Now
 	}
 	builder := cfg.Builder
+	var remote *RemotePoolBuilder
 	if builder == nil {
 		switch cfg.Backend {
 		case "firecracker":
@@ -84,6 +86,11 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 			}
 		case "fake":
 			builder = FakeBuilder{}
+		case "remote":
+			remote, err = NewRemotePoolBuilder(*cfg.Remote)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	var baseStore *BaseStore
@@ -100,20 +107,24 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 	if err != nil {
 		return nil, fmt.Errorf("open template artifact store: %w", err)
 	}
-	if err := os.MkdirAll(cfg.WorkDir, 0700); err != nil {
-		return nil, fmt.Errorf("create template build work directory: %w", err)
+	if cfg.WorkDir != "" {
+		if err := os.MkdirAll(cfg.WorkDir, 0700); err != nil {
+			return nil, fmt.Errorf("create template build work directory: %w", err)
+		}
 	}
 	if metadata == nil {
 		metadata = &memoryMetadata{names: make(map[string]*BuildRecord), deletingActive: make(map[string]bool)}
 	}
 	m := &Manager{
-		cfg: cfg, builder: builder, baseStore: baseStore, store: store, metadata: metadata, onReady: onReady, onDelete: onDelete,
+		cfg: cfg, builder: builder, remote: remote, baseStore: baseStore, store: store, metadata: metadata, onReady: onReady, onDelete: onDelete,
 		slots: make(chan struct{}, cfg.MaxConcurrentBuilds), logs: make(map[string]*buildLogs), deletes: make(map[string]struct{}),
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), metadataTimeout)
-	defer cancel()
-	if err := m.recoverBasePins(ctx, ""); err != nil {
-		return nil, fmt.Errorf("recover Firecracker base pins: %w", err)
+	if cfg.WorkDir != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), metadataTimeout)
+		defer cancel()
+		if err := m.recoverBasePins(ctx, ""); err != nil {
+			return nil, fmt.Errorf("recover Firecracker base pins: %w", err)
+		}
 	}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	return m, nil
@@ -261,65 +272,63 @@ func (m *Manager) build(ctx context.Context, rec *BuildRecord, logs *buildLogs) 
 		return err
 	}
 	id, spec := rec.BuildID, rec.Spec
-	workspace, err := os.MkdirTemp(m.cfg.WorkDir, id+"-")
-	if err != nil {
-		return fmt.Errorf("create build workspace: %w", err)
-	}
-	defer func() {
-		if cleanupErr := os.RemoveAll(workspace); cleanupErr != nil {
-			err = errors.Join(err, fmt.Errorf("remove build workspace: %w", cleanupErr))
+	req := BuildRequest{Spec: cloneBuildSpec(spec), BuildID: id}
+	logf := func(msg string) { m.logBuild(logs, msg) }
+	var manifest BundleManifest
+	if m.remote != nil {
+		manifest, err = m.remote.BuildAndPublish(ctx, req, logf)
+		if err != nil {
+			return fmt.Errorf("build and publish remote template: %w", err)
 		}
-	}()
-
-	artifact, err := m.builder.Build(ctx, BuildRequest{
-		Spec: cloneBuildSpec(spec), BuildID: id, OutDir: filepath.Join(workspace, "template"),
-	}, func(msg string) { m.logBuild(logs, msg) })
-	if err != nil {
-		return fmt.Errorf("build template: %w", err)
-	}
-	actual := artifact.Manifest
-	if baseID := actual.BaseImageSHA256; baseID != "" {
-		if m.baseStore == nil {
-			return errors.New("built template needs a shared base but no base store is configured")
+	} else {
+		workspace, workspaceErr := os.MkdirTemp(m.cfg.WorkDir, id+"-")
+		if workspaceErr != nil {
+			return fmt.Errorf("create build workspace: %w", workspaceErr)
 		}
-		holder := buildBaseHolder(spec.TemplateID, id)
 		defer func() {
-			if rec.ManifestSHA256 == "" {
-				if releaseErr := m.baseStore.setPin(baseID, templateBuildPinKind, holder, false); releaseErr != nil {
-					err = errors.Join(err, fmt.Errorf("release unpublished template base: %w", releaseErr))
-				}
+			if cleanupErr := os.RemoveAll(workspace); cleanupErr != nil {
+				err = errors.Join(err, fmt.Errorf("remove build workspace: %w", cleanupErr))
 			}
 		}()
-		if err := m.baseStore.requireBuildPin(baseID, holder); err != nil {
-			return fmt.Errorf("check template base pin: %w", err)
+
+		req.OutDir = filepath.Join(workspace, "template")
+		artifact, buildErr := m.builder.Build(ctx, req, logf)
+		if buildErr != nil {
+			return fmt.Errorf("build template: %w", buildErr)
+		}
+		if baseID := artifact.Manifest.BaseImageSHA256; baseID != "" {
+			if m.baseStore == nil {
+				return errors.New("built template needs a shared base but no base store is configured")
+			}
+			holder := buildBaseHolder(spec.TemplateID, id)
+			defer func() {
+				if rec.ManifestSHA256 == "" {
+					if releaseErr := m.baseStore.setPin(baseID, templateBuildPinKind, holder, false); releaseErr != nil {
+						err = errors.Join(err, fmt.Errorf("release unpublished template base: %w", releaseErr))
+					}
+				}
+			}()
+			if err := m.baseStore.requireBuildPin(baseID, holder); err != nil {
+				return fmt.Errorf("check template base pin: %w", err)
+			}
+		}
+		manifest, err = packAndPublishBuild(ctx, m.store, spec, id, workspace, artifact)
+		if err != nil {
+			return err
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	stored, err := m.store.GetManifest(ctx, spec.TemplateID, id)
+	if err != nil {
+		return fmt.Errorf("verify published template manifest: %w", err)
 	}
-	if actual.VCPUs != spec.CPUCount || actual.MemMiB != spec.MemoryMB || actual.DiskSizeMB != spec.DiskSizeMB {
-		return errors.New("built artifact geometry does not match the build specification")
+	if !stored.Equal(manifest) {
+		return errors.New("published template manifest does not match the builder result")
+	}
+	if !matchesBuildGeometry(spec, stored) {
+		return errors.New("published template geometry does not match the build specification")
 	}
 
-	bundlePath := filepath.Join(workspace, "bundle.tar.zst")
-	bundle, err := os.OpenFile(bundlePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return fmt.Errorf("create template bundle: %w", err)
-	}
-	manifest, packErr := PackBundle(ctx, spec.TemplateID, id, artifact.Dir, bundle)
-	if err := errors.Join(packErr, bundle.Close()); err != nil {
-		return fmt.Errorf("pack template bundle: %w", err)
-	}
-	if manifest.TemplateManifest != actual {
-		return errors.New("packed template manifest does not match the built artifact")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := m.store.Publish(ctx, spec.TemplateID, id, manifest, bundlePath); err != nil {
-		return fmt.Errorf("publish template bundle: %w", err)
-	}
-	rec.ManifestSHA256, rec.BundleSHA256, rec.BundleBytes = manifest.ManifestSHA256, manifest.BundleSHA256, manifest.BundleBytes
+	rec.ManifestSHA256, rec.BundleSHA256, rec.BundleBytes = stored.ManifestSHA256, stored.BundleSHA256, stored.BundleBytes
 	rec.UpdatedAt = m.cfg.Clock().UTC()
 	// Record the committed artifact before any node can register it. Publication
 	// does not authorize placement until the sync result is durable too.
@@ -351,6 +360,34 @@ func (m *Manager) finishBuild(rec BuildRecord, logs *buildLogs, err error) {
 	defer cancel()
 	if err := m.metadata.UpdateTemplateBuild(ctx, rec); err != nil {
 		slog.Error("cannot persist template build result", "buildID", rec.BuildID, "error", err)
+		return
+	}
+	if rec.Status == StatusError && rec.ManifestSHA256 == "" {
+		m.publishBuildFailure(ctx, rec.Spec.TemplateID, rec.BuildID)
+	}
+}
+
+func (m *Manager) publishBuildFailure(ctx context.Context, templateID, buildID string) {
+	store, ok := m.store.(artifactFailureStore)
+	if !ok {
+		return
+	}
+	// The fenced terminal transition already won. Do not write this marker
+	// on lease loss or replace a committed archive's immutable manifest.
+	if err := store.markBuildFailed(ctx, templateID, buildID); err != nil {
+		if !errors.Is(err, ErrConflict) {
+			slog.Warn("cannot publish template build failure", "buildID", buildID, "error", err)
+		}
+		return
+	}
+	// Another replica may have removed this exact build after the fenced
+	// transition but before the marker landed. Do not leave a late marker
+	// behind or touch whichever new build might now own the template name.
+	current, err := m.metadata.LookupTemplate(ctx, templateID)
+	if errors.Is(err, ErrNotFound) || err == nil && (current.BuildID != buildID || current.Status == StatusDeleting) {
+		if err := m.store.Delete(ctx, templateID, buildID); err != nil {
+			slog.Warn("cannot reclaim removed template build marker", "buildID", buildID, "error", err)
+		}
 	}
 }
 
@@ -583,5 +620,8 @@ func (m *Manager) Close() error {
 	m.cancel()
 	m.mu.Unlock()
 	m.jobs.Wait()
+	if m.remote != nil {
+		m.remote.client.CloseIdleConnections()
+	}
 	return nil
 }

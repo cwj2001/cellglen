@@ -1,10 +1,11 @@
 // Package templatebuild builds immutable Firecracker templates and publishes
-// verified bundles for execution nodes. Only the controller runs builders.
+// verified bundles for execution nodes.
 package templatebuild
 
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
@@ -17,6 +18,7 @@ var (
 	ErrNotFound        = errors.New("template or build not found")
 	ErrConflict        = errors.New("template ID or alias already in use")
 	ErrBuildInProgress = errors.New("template build in progress")
+	ErrBuildFailed     = errors.New("template build failed")
 	ErrNotReady        = errors.New("template is not ready")
 	ErrDeleting        = errors.New("template deletion in progress")
 	ErrTemplateInUse   = errors.New("template in use")
@@ -85,24 +87,25 @@ type FirecrackerBuildConfig struct {
 }
 
 type Config struct {
-	Enabled             bool                    `json:"enabled"`
-	Backend             string                  `json:"backend"`
-	WorkDir             string                  `json:"workDir"`
-	Store               StoreConfig             `json:"store"`
-	Firecracker         *FirecrackerBuildConfig `json:"firecracker,omitempty"`
-	MaxConcurrentBuilds int                     `json:"maxConcurrentBuilds,omitempty"`
-	BuildTimeoutSeconds int                     `json:"buildTimeoutSeconds,omitempty"`
-	MaxDockerfileBytes  int                     `json:"maxDockerfileBytes,omitempty"`
-	DefaultCPUCount     int                     `json:"defaultCPUCount,omitempty"`
-	DefaultMemoryMB     int                     `json:"defaultMemoryMB,omitempty"`
-	DefaultDiskSizeMB   int                     `json:"defaultDiskSizeMB,omitempty"`
-	MaxCPUCount         int                     `json:"maxCPUCount,omitempty"`
-	MaxMemoryMB         int                     `json:"maxMemoryMB,omitempty"`
-	MaxDiskSizeMB       int                     `json:"maxDiskSizeMB,omitempty"`
-	AutoSyncNodes       *bool                   `json:"autoSyncNodes,omitempty"`
-	Builder             Builder                 `json:"-"` // Explicit Go injection, never a wire option.
-	HeartbeatInterval   time.Duration           `json:"-"`
-	Clock               func() time.Time        `json:"-"`
+	Enabled             bool                     `json:"enabled"`
+	Backend             string                   `json:"backend"`           // firecracker, remote or fake
+	WorkDir             string                   `json:"workDir,omitempty"` // optional for remote
+	Store               StoreConfig              `json:"store"`
+	Firecracker         *FirecrackerBuildConfig  `json:"firecracker,omitempty"`
+	Remote              *RemoteBuilderPoolConfig `json:"remote,omitempty"`
+	MaxConcurrentBuilds int                      `json:"maxConcurrentBuilds,omitempty"`
+	BuildTimeoutSeconds int                      `json:"buildTimeoutSeconds,omitempty"`
+	MaxDockerfileBytes  int                      `json:"maxDockerfileBytes,omitempty"`
+	DefaultCPUCount     int                      `json:"defaultCPUCount,omitempty"`
+	DefaultMemoryMB     int                      `json:"defaultMemoryMB,omitempty"`
+	DefaultDiskSizeMB   int                      `json:"defaultDiskSizeMB,omitempty"`
+	MaxCPUCount         int                      `json:"maxCPUCount,omitempty"`
+	MaxMemoryMB         int                      `json:"maxMemoryMB,omitempty"`
+	MaxDiskSizeMB       int                      `json:"maxDiskSizeMB,omitempty"`
+	AutoSyncNodes       *bool                    `json:"autoSyncNodes,omitempty"`
+	Builder             Builder                  `json:"-"` // Explicit Go injection, never a wire option.
+	HeartbeatInterval   time.Duration            `json:"-"`
+	Clock               func() time.Time         `json:"-"`
 }
 
 type BuildSpec struct {
@@ -129,6 +132,12 @@ type BuildRequest struct {
 	OutDir  string
 }
 
+// PublishedBuilder builds and publishes to the shared artifact store without
+// sending the bundle through the controller.
+type PublishedBuilder interface {
+	BuildAndPublish(ctx context.Context, req BuildRequest, logf func(string)) (BundleManifest, error)
+}
+
 type BuildArtifact struct {
 	Dir      string
 	Manifest fctemplate.Manifest
@@ -152,4 +161,12 @@ type BuildRecord struct {
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
 	FinishedAt     time.Time
+}
+
+// Equal compares all published fields, including file order and the creation instant.
+func (m BundleManifest) Equal(other BundleManifest) bool {
+	return m.Schema == other.Schema && m.TemplateID == other.TemplateID && m.BuildID == other.BuildID &&
+		m.ManifestSHA256 == other.ManifestSHA256 && m.CreatedAt.Equal(other.CreatedAt) &&
+		m.Profile == other.Profile && m.TemplateManifest == other.TemplateManifest &&
+		slices.Equal(m.Files, other.Files) && m.BundleBytes == other.BundleBytes && m.BundleSHA256 == other.BundleSHA256
 }
