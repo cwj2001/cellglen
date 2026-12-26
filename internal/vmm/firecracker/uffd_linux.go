@@ -255,6 +255,11 @@ type UFFDBacking interface {
 	Close() error
 }
 
+// UFFDRemoteBacking keeps network waits out of local demand admission.
+type UFFDRemoteBacking interface {
+	IsRemoteBacking() bool
+}
+
 // UFFDFastBacking can serve a read on the poller. A miss returns false, nil
 // and the worker will overwrite the entire destination with ReadAt.
 type UFFDFastBacking interface {
@@ -583,11 +588,13 @@ func (linuxUFFDOps) wake(fd int, addr, length uint64) error {
 type UFFDStats struct {
 	Faults, PagesServed, PagesCopied, PagesZeroed              uint64
 	CopyIoctls, ZeroIoctls, PrefetchPages, EExistCount, Errors uint64
+	PrefillPages, PrefillIoctls                                uint64
 }
 
 type uffdCounters struct {
 	faults, pagesCopied, pagesZeroed                           atomic.Uint64
 	copyIoctls, zeroIoctls, prefetchPages, eexistCount, errors atomic.Uint64
+	prefillPages, prefillIoctls                                atomic.Uint64
 }
 
 // UFFDOptions configures the handler before the listener is published.
@@ -596,7 +603,8 @@ type UFFDOptions struct {
 	ExpectSharedMemfd bool
 	// KeepPollerWarm reuses an idle shard's descriptors while another
 	// opted-in handler is registered. The last one closes all idle shards.
-	KeepPollerWarm bool
+	KeepPollerWarm  bool
+	PrefillMaxBytes int64 // Zero disables; negative selects UFFDDefaultPrefillMaxBytes.
 }
 
 type UFFDHandler struct {
@@ -655,6 +663,7 @@ func (h *UFFDHandler) Stats() UFFDStats {
 		Faults: s.faults.Load(), PagesServed: copied + zeroed, PagesCopied: copied, PagesZeroed: zeroed,
 		CopyIoctls: s.copyIoctls.Load(), ZeroIoctls: s.zeroIoctls.Load(), PrefetchPages: s.prefetchPages.Load(),
 		EExistCount: s.eexistCount.Load(), Errors: s.errors.Load(),
+		PrefillPages: s.prefillPages.Load(), PrefillIoctls: s.prefillIoctls.Load(),
 	}
 }
 
@@ -821,9 +830,13 @@ type uffdPoller struct {
 	waiting         map[*uffdSession]struct{} // handshakes and pending closes
 	retries         map[*uffdSession]struct{} // poller only
 
-	workers   int
-	queue     []*uffdSession
-	completed map[*uffdSession]error
+	workers            int
+	localWorkersActive atomic.Int32
+	queue              []*uffdSession
+	remoteWorkers      int
+	remoteQueue        []*uffdSession
+	completed          map[*uffdSession]error
+	prefilling         map[*uffdSession]struct{} // poller only
 }
 
 func uffdActivePollerShards() int {
@@ -885,6 +898,7 @@ func (p *uffdPoller) start() error {
 		p.waiting = make(map[*uffdSession]struct{})
 		p.retries = make(map[*uffdSession]struct{})
 		p.completed = make(map[*uffdSession]error)
+		p.prefilling = make(map[*uffdSession]struct{})
 	}
 	return nil
 }
@@ -961,6 +975,7 @@ type uffdSession struct {
 	pending        []uffdPendingFault
 	pendingHead    int
 	retry          uffdRetry
+	prefill        uffdPrefillState
 	reading        []byte // borrowed from scratch until the worker hands it back
 	readOff        int64
 	muted, peerEOF bool
@@ -1076,6 +1091,7 @@ func (p *uffdPoller) finish(l *uffdSession, err error) bool {
 	}
 	l.watchMu.Unlock()
 	delete(p.retries, l)
+	l.stopPrefill()
 	keepWarm := err == errUFFDStopped && l.options.KeepPollerWarm
 	if err == errUFFDStopped {
 		err = nil
@@ -1099,6 +1115,9 @@ func (p *uffdPoller) finish(l *uffdSession, err error) bool {
 	if running {
 		if i := slices.Index(p.queue, l); i >= 0 {
 			p.queue = slices.Delete(p.queue, i, i+1)
+			running = false
+		} else if i := slices.Index(p.remoteQueue, l); i >= 0 {
+			p.remoteQueue = slices.Delete(p.remoteQueue, i, i+1)
 			running = false
 		}
 	}
@@ -1138,22 +1157,44 @@ func (l *uffdSession) complete() {
 	l.phase = uffdPhaseClosed
 }
 
-// Keep at most four reads in flight per shard. A queued session owns just
-// one request, and the last worker exits as soon as the FIFO is empty.
+// Classify once per request. Hydration may finish while a remote request is
+// queued; it must still leave by the same lane, never borrowing a local slot.
+func (p *uffdPoller) lane(remote bool) (*int, *[]*uffdSession) {
+	if remote {
+		return &p.remoteWorkers, &p.remoteQueue
+	}
+	return &p.workers, &p.queue
+}
+
 func (p *uffdPoller) queueRead(l *uffdSession) {
+	b, ok := l.backing.(UFFDRemoteBacking)
+	remote := ok && b.IsRemoteBacking()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.workers < 4 {
-		p.workers++
-		go p.readWorker(l)
+	workers, queue := p.lane(remote)
+	if *workers < 4 {
+		*workers++
+		if !remote {
+			p.localWorkersActive.Store(int32(*workers))
+		}
+		go p.readWorker(l, remote)
 	} else {
-		p.queue = append(p.queue, l)
+		*queue = append(*queue, l)
 	}
 }
 
-func (p *uffdPoller) readWorker(l *uffdSession) {
+func (l *uffdSession) readDemand(remote bool) error {
+	if !remote {
+		AcquireUFFDDemand()
+		defer ReleaseUFFDDemand()
+	}
+	return l.backing.ReadAt(l.reading, l.readOff)
+}
+
+func (p *uffdPoller) readWorker(l *uffdSession, remote bool) {
+	workers, queue := p.lane(remote)
 	for {
-		err := l.backing.ReadAt(l.reading, l.readOff)
+		err := l.readDemand(remote)
 		p.mu.Lock()
 		if p.sessions[l.id] == l {
 			p.completed[l] = err
@@ -1164,13 +1205,16 @@ func (p *uffdPoller) readWorker(l *uffdSession) {
 			l.complete()
 			p.mu.Lock()
 		}
-		if len(p.queue) == 0 {
-			p.workers--
+		if len(*queue) == 0 {
+			*workers--
+			if !remote {
+				p.localWorkersActive.Store(int32(*workers))
+			}
 			p.mu.Unlock()
 			return
 		}
-		l, p.queue[0] = p.queue[0], nil
-		p.queue = p.queue[1:]
+		l, (*queue)[0] = (*queue)[0], nil
+		*queue = (*queue)[1:]
 		p.mu.Unlock()
 	}
 }
@@ -1204,7 +1248,7 @@ func (l *uffdSession) stopReason() error {
 func (p *uffdPoller) run() {
 	var events [64]unix.EpollEvent
 	var mapping [64<<10 + 1]byte
-	yielded := false
+	yielded, prefillYield := false, false
 	for {
 		ms, expired := p.next()
 		if expired != nil {
@@ -1212,16 +1256,16 @@ func (p *uffdPoller) run() {
 				return
 			}
 		}
-		if yielded {
-			ms = 0 // pending input is runnable; first give siblings an epoll turn
-		} else if len(p.retries) != 0 && (ms < 0 || ms > 1) {
-			ms = 1 // wake on new input, but don't spin on persistent EAGAIN
+		if yielded || prefillYield {
+			ms = 0 // Give arriving faults priority before any more speculative work.
+		} else if (len(p.retries) != 0 || len(p.prefilling) != 0) && (ms < 0 || ms > 1) {
+			ms = 1 // Avoid spinning on EAGAIN or local demand on another shard.
 		}
 		n, err := unix.EpollWait(p.epollFD, events[:], ms)
 		if err == unix.EINTR {
 			continue
 		}
-		yielded = false
+		yielded, prefillYield = false, false
 		if err != nil {
 			// Failure of the shared wait affects every registered descriptor.
 			for {
@@ -1293,6 +1337,31 @@ func (p *uffdPoller) run() {
 			if err != nil && p.finish(l, err) {
 				return
 			}
+		}
+		if len(p.prefilling) == 0 || len(p.retries) != 0 {
+			continue
+		}
+		// A full input read may leave more messages on the descriptor.
+		// Require an empty epoll turn, including after receiving mappings.
+		for l := range p.prefilling {
+			if l.prefill.sealed.Load() || l.closing.Load() || l.peerEOF {
+				l.stopPrefill()
+				continue
+			}
+			if l.hasPending() || p.localWorkersActive.Load() != 0 || UFFDDemandActive() {
+				break
+			}
+			if n != 0 {
+				prefillYield = true
+				break
+			}
+			prefillYield, err = l.prefillTurn()
+			if err == errUFFDRetry {
+				p.retries[l] = struct{}{}
+			} else if err != nil && p.finish(l, err) {
+				return
+			}
+			break // at most one speculative COPY between epoll turns
 		}
 	}
 }
@@ -1418,6 +1487,7 @@ func (l *uffdSession) receiveMappings(buf []byte) error {
 	if err := l.advance(fd, uffdPhaseServing); err != nil {
 		return err
 	}
+	l.startPrefill()
 	p := l.poller
 	p.mu.Lock()
 	if !l.closing.Load() {
@@ -1545,6 +1615,11 @@ func (l *uffdSession) invalidate(msg uffdMsg) {
 	start, end := msg.removeRange()
 	// UNMAP cancels faults; REMOVE keeps the mapping but discards its data.
 	unmap := msg.event == UFFD_EVENT_UNMAP
+	if unmap && l.prefill.profile != nil {
+		// UNMAP invalidates the mapping itself. Only a subsequent demand
+		// fault can vouch for the new mapping, not the old startup plan.
+		l.stopPrefill()
+	}
 	l.regionsMu.Lock()
 	for i := range l.regions {
 		l.regions[i].invalidate(start, end, !unmap)

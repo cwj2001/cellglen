@@ -4,9 +4,11 @@ package worker
 
 import (
 	"container/list"
+	"context"
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -15,7 +17,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const fcMaxTemplateHotChunks = 384 // 24 MiB, independent of the diff hint budget.
+const (
+	fcMaxTemplateHotChunks = 384 // 24 MiB, independent of the diff hint budget.
+	fcMaxTemplateHotSpans  = 512
+	fcMaxPrefillBytes      = firecracker.UFFDDefaultPrefillMaxBytes
+)
 
 var fcNodeTemplateHotSets = fcTemplateHotCache{maxBytes: 256 << 20}
 
@@ -131,6 +137,7 @@ type fcTemplateLearner struct {
 	cache *fcTemplateHotCache
 	entry *fcTemplateHotEntry
 	hint  HotChunkHint
+	pages fcPageSpanOrder
 	once  sync.Once
 }
 
@@ -149,6 +156,7 @@ func (b *fcTemplateLearner) ReadAt(dst []byte, off int64) error {
 		return err
 	}
 	if len(dst) != 0 && !b.hint.sealed.Load() {
+		b.pages.record(b.SparseFileUFFDBacking, off, int64(len(dst)))
 		b.hint.record(off, fcMaxTemplateHotChunks)
 		if b.hint.sealed.Load() {
 			b.sealStartup()
@@ -165,7 +173,12 @@ func (b *fcTemplateLearner) Close() error {
 // Do not queue speculative I/O behind other fills or keep a worker alive when idle.
 func (b *fcTemplateLearner) seal() {
 	c, e := b.cache, b.entry
-	hot := b.hint.seal(c.maxBytes / fcDiffChunkSize)
+	limit := min(fcMaxTemplateHotChunks, c.maxBytes/fcDiffChunkSize)
+	hot := b.hint.seal(limit)
+	pages := b.pages.seal()
+	// A demand starting mid-chunk can reach the next window. Retain those
+	// tails only after reserving every higher-priority reactive hint.
+	hot = fcIncludePageTails(hot, pages, limit)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer c.releaseLearner(e)
@@ -194,8 +207,16 @@ func (b *fcTemplateLearner) seal() {
 	c.bytes += cost
 	c.loading++
 	c.wg.Go(func() {
-		chunks := fcReadTemplateHotSet(&image, hot)
+		// A fill outlives the learning VM, but sustained demand must not
+		// retain a duplicate descriptor and an in-flight reservation forever.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		chunks, slab := fcReadTemplateHotSet(&image, hot, ctx.Done())
+		cancel()
 		image.Close()
+		var spans []firecracker.UFFDHotSpan
+		if chunks != nil {
+			spans = fcTemplatePrefillSpans(b.SparseFileUFFDBacking, pages, hot, slab)
+		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.loading--
@@ -204,31 +225,36 @@ func (b *fcTemplateLearner) seal() {
 			c.bytes -= cost
 			return
 		}
-		e.set.Publish(chunks)
+		e.set.PublishProfile(chunks, slab, spans)
 		e.elem = c.lru.PushFront(e)
 	})
 }
 
-func fcReadTemplateHotSet(image *fcImage, hot []uint64) map[uint64][]byte {
+func fcReadTemplateHotSet(image *fcImage, hot []uint64, stop <-chan struct{}) (map[uint64][]byte, []byte) {
+	// Physical order makes adjacent chunks contiguous in the same charged
+	// slab. The separate page order determines which spans run first.
+	slices.Sort(hot)
 	chunks := make(map[uint64][]byte, len(hot))
 	// Keep the immutable chunks in Go-managed memory so eviction cannot
 	// invalidate a view borrowed by an in-flight UFFDIO_COPY.
 	align := os.Getpagesize()
 	slab := make([]byte, len(hot)*fcDiffChunkSize+align-1)
 	start := -uintptr(unsafe.Pointer(unsafe.SliceData(slab))) & uintptr(align-1)
-	slab = slab[start:]
-	for _, idx := range hot {
+	slab = slab[start : int(start)+len(hot)*fcDiffChunkSize]
+	for i, idx := range hot {
+		if !firecracker.WaitUFFDDemandIdle(stop) {
+			return nil, nil
+		}
 		off := int64(idx) * fcDiffChunkSize
 		n := min(fcDiffChunkSize, image.before.Size-off)
-		data := slab[:n:n]
-		slab = slab[fcDiffChunkSize:]
+		data := slab[i*fcDiffChunkSize:][:n:n]
 		if _, err := image.ReadAt(data, off); err != nil {
-			return nil
+			return nil, nil
 		}
 		chunks[idx] = data
 	}
 	if image.unchanged() != nil {
-		return nil
+		return nil, nil
 	}
-	return chunks
+	return chunks, slab
 }
