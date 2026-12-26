@@ -29,13 +29,23 @@ func HasUpgradeIntent(r *http.Request) bool {
 }
 
 // IsValidWebSocketUpgrade checks the RFC 6455 handshake and, when present,
-// requires an Origin matching the request Host. It trusts no relay metadata.
+// requires an Origin matching the request Host and scheme. It trusts no relay metadata.
 func IsValidWebSocketUpgrade(r *http.Request) bool {
 	if !validWebSocketHandshake(r) {
 		return false
 	}
 	origin, valid := webSocketOrigin(r)
-	return valid && ValidateWebSocketOrigin(origin, nil, r.Host) == nil
+	return valid && ValidateWebSocketOriginWithDomain(origin, nil, r.Host, "", webSocketRequestScheme(r)) == nil
+}
+
+// A pinned client also inspects outbound requests before sending them. Only
+// there does URL.Scheme describe the connection rather than an absolute-form
+// request-target supplied by an untrusted HTTP client.
+func webSocketRequestScheme(r *http.Request) string {
+	if r.RequestURI == "" && r.URL != nil && r.URL.Scheme == "https" {
+		return "https"
+	}
+	return ingressScheme(r)
 }
 
 func validWebSocketHandshake(r *http.Request) bool {
@@ -76,7 +86,7 @@ func gatewayWebSocketPin(r *http.Request, req *Request) (*OutboundBinding, bool)
 		b.req.ID == req.ID && b.req.GuestPort == req.GuestPort
 }
 
-func inspectWebSocketUpgrade(r *http.Request, req *Request, allowed []string, relay bool) bool {
+func inspectWebSocketUpgrade(r *http.Request, req *Request, opts InspectOptions, relay bool) bool {
 	if !validWebSocketHandshake(r) {
 		return false
 	}
@@ -96,7 +106,7 @@ func inspectWebSocketUpgrade(r *http.Request, req *Request, allowed []string, re
 			return origin != "" && origin == pinned && ValidateWebSocketOrigin(origin, []string{pinned}, "") == nil
 		}
 	}
-	return ValidateWebSocketOrigin(origin, allowed, r.Host) == nil
+	return ValidateWebSocketOriginWithDomain(origin, opts.AllowedWebSocketOrigins, r.Host, opts.SandboxDomain, webSocketRequestScheme(r)) == nil
 }
 
 func bindRelayWebSocketOrigin(r *http.Request, req *Request, relay bool) {

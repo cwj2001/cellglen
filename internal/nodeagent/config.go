@@ -127,7 +127,7 @@ type Config struct {
 	MaxSnapshots                 int                                 `json:"maxSnapshots"`
 	AutoPauseRetentionSeconds    int                                 `json:"autoPauseRetentionSeconds,omitempty"`
 
-	// MaxConcurrentGuestRequests bounds live node-to-guest requests; zero uses 64.
+	// MaxConcurrentGuestRequests sets normal node-to-guest capacity; zero uses 256.
 	// This transient forwarding limit is not part of durable execution identity.
 	MaxConcurrentGuestRequests int `json:"maxConcurrentGuestRequests,omitempty"`
 }

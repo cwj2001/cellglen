@@ -107,7 +107,7 @@ func TestAgentForwardingBudgetMixedLocalRemote(t *testing.T) {
 		_, err = io.Copy(io.Discard, response.Body)
 		mustOK(t, err)
 		response.Body.Close()
-		if response.StatusCode != 503 || response.Header.Get("Cache-Control") != "no-store" || calls.Load() != 2 {
+		if response.StatusCode != 503 || response.Header.Get("Retry-After") != "1" || response.Header.Get("Cache-Control") != "no-store" || calls.Load() != 2 {
 			t.Fatal("mixed capacity did not refuse without guest contact")
 		}
 	}
@@ -237,12 +237,12 @@ func TestAgentDefaultBudgetAdmitsConcurrentWakeTraffic(t *testing.T) {
 	}))
 	defer guest.Close()
 	h, i, _ := newBudgetAgent(t, guest.URL, 0, false)
-	for n := range 17 {
+	for n := range 65 {
 		resp, err := budgetDataRequest(t, t.Context(), h.agent, i, "/files")
 		mustOK(t, err)
 		defer resp.Body.Close()
 		want := http.StatusOK
-		if n == 16 {
+		if n == 64 {
 			want = http.StatusServiceUnavailable
 		}
 		if resp.StatusCode != want {
@@ -282,7 +282,8 @@ func TestAgentHTTP2StreamsShareForwardingBudget(t *testing.T) {
 			t.Fatal("test did not establish HTTP/2")
 		}
 	}
-	if responses[0].StatusCode != 200 || responses[1].StatusCode != 200 || responses[2].StatusCode != 503 || calls.Load() != 2 {
+	if responses[0].StatusCode != 200 || responses[1].StatusCode != 200 || responses[2].StatusCode != 503 ||
+		responses[2].Header.Get("Retry-After") != "1" || calls.Load() != 2 {
 		t.Fatal("HTTP/2 streams escaped shared request budget")
 	}
 	for _, response := range responses {
@@ -374,7 +375,7 @@ func TestAgentBudget503ClosesWithheldHTTP1Upload(t *testing.T) {
 			_, err = io.ReadAll(response.Body)
 			mustOK(t, err)
 			response.Body.Close()
-			if response.StatusCode != 503 || !response.Close || calls.Load() != 1 {
+			if response.StatusCode != 503 || response.Header.Get("Retry-After") != "1" || !response.Close || calls.Load() != 1 {
 				t.Fatal("withheld upload failed prompt 503 refusal")
 			}
 			if _, err := reader.ReadByte(); err != io.EOF {
@@ -411,7 +412,7 @@ func TestForwardingBudgetConfigurationIsTransient(t *testing.T) {
 	guest := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	defer guest.Close()
 	h, _, _ := newBudgetAgent(t, guest.URL, 0, false)
-	if h.agent.guestTransport.limit != 64 {
+	if h.agent.guestTransport.limit != 256 {
 		t.Fatal("zero did not retain documented default")
 	}
 	inc := h.agent.Incarnation()
@@ -730,8 +731,8 @@ func TestAgentGuest503DelayedBodySurvivesWithheldUpload(t *testing.T) {
 			response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodPost})
 			mustOK(t, err)
 			defer response.Body.Close()
-			if response.StatusCode != 503 {
-				t.Fatal("guest 503 was reclassified")
+			if response.StatusCode != 503 || response.Header.Get("Retry-After") != "" {
+				t.Fatal("guest 503 was reclassified as a retryable refusal")
 			}
 			if h.agent.guestTransport.active.Load() != 1 {
 				t.Error("503 input cleanup terminated upstream before its delayed body")

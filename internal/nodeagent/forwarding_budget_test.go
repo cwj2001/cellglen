@@ -21,16 +21,16 @@ func budgetRequest(t *testing.T, ctx context.Context, rawURL string) *http.Reque
 }
 
 func TestForwardingPerSandboxCap(t *testing.T) {
-	for limit, want := range map[int]int{0: 16, 1: 1, 2: 2, 3: 3, 4: 4, 5: 4, 64: 16, 128: 32, 256: 64, 4096: 1024} {
+	for limit, want := range map[int]int{0: 64, 1: 1, 7: 7, 16: 16, 40: 40, 64: 64, 128: 64, 256: 64, 512: 64, 4096: 64} {
 		tr := newGuestTransport(limit)
 		for i := range want {
-			if got, err := tr.acquire("noisy"); err != nil || got == nil {
+			if got, err := tr.acquire("noisy", false); err != nil || got == nil {
 				t.Fatalf("limit %d refused permit %d", limit, i+1)
 			}
 		}
-		noisy, err := tr.acquire("noisy")
+		noisy, err := tr.acquire("noisy", false)
 		mustOK(t, err)
-		neighbor, err := tr.acquire("neighbor")
+		neighbor, err := tr.acquire("neighbor", false)
 		mustOK(t, err)
 		if noisy != nil || int(tr.limit) > want && neighbor == nil {
 			t.Fatalf("limit %d did not isolate the sandbox at %d requests", limit, want)
@@ -38,12 +38,42 @@ func TestForwardingPerSandboxCap(t *testing.T) {
 	}
 }
 
+func TestForwardingReserveIsBoundedAtBothCaps(t *testing.T) {
+	transport := newGuestTransport(80)
+	defer transport.CloseIdleConnections()
+	acquire := func(sandbox string, reserve, want bool) {
+		t.Helper()
+		tr, err := transport.acquire(sandbox, reserve)
+		mustOK(t, err)
+		if (tr != nil) != want {
+			t.Fatalf("sandbox %s with reserve=%t: admitted=%t, want %t", sandbox, reserve, tr != nil, want)
+		}
+	}
+	for range 64 {
+		acquire("noisy", false, true)
+	}
+	for range 8 {
+		acquire("noisy", true, true)
+	}
+	acquire("noisy", true, false) // node still has capacity; sandbox reserve is bounded
+	for range 8 {
+		acquire("neighbor", false, true)
+	}
+	acquire("neighbor", false, false)
+	for range 8 {
+		acquire("neighbor", true, true)
+	}
+	acquire("neighbor", true, false)
+	transport.release("noisy")
+	acquire("neighbor", true, true)
+}
+
 func TestGuestTransportPerSandboxBudget(t *testing.T) {
 	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")
 	}))
 	defer guest.Close()
-	transport := newGuestTransport(40)
+	transport := newGuestTransport(65)
 	defer transport.CloseIdleConnections()
 	request := func(id string, want int) io.ReadCloser {
 		t.Helper()
@@ -55,7 +85,7 @@ func TestGuestTransportPerSandboxBudget(t *testing.T) {
 		}
 		return resp.Body
 	}
-	var held [10]io.ReadCloser
+	var held [64]io.ReadCloser
 	for i := range held {
 		held[i] = request("noisy", 200)
 	}
@@ -97,7 +127,7 @@ func TestGuestForwardingBudgetHoldsStreamingBody(t *testing.T) {
 		defer response.Body.Close()
 		body, err := io.ReadAll(response.Body)
 		mustOK(t, err)
-		if response.StatusCode != 503 || response.Header.Get("Cache-Control") != "no-store" || !strings.Contains(string(body), "guest request capacity") || calls.Load() != 1 {
+		if response.StatusCode != 503 || response.Header.Get("Retry-After") != "1" || response.Header.Get("Cache-Control") != "no-store" || !strings.Contains(string(body), "guest request capacity") || calls.Load() != 1 {
 			t.Fatal("capacity refusal changed status, cache policy, or contacted guest")
 		}
 	}

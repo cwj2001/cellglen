@@ -166,6 +166,13 @@ func webSocketOriginHost(authority string, defaultPort int) (string, int) {
 // ValidateWebSocketOrigin allows non-browser clients to omit Origin. Any
 // supplied value must be a bare HTTP(S) origin, never a URL with a path.
 func ValidateWebSocketOrigin(origin string, allowedOrigins []string, sandboxHost string) error {
+	return ValidateWebSocketOriginWithDomain(origin, allowedOrigins, sandboxHost, "", "")
+}
+
+// ValidateWebSocketOriginWithDomain compares the ingress scheme and authority.
+// Only the same hostname below sandboxDomain may differ in listener port.
+// sandboxScheme can be empty when only a bare authority is available.
+func ValidateWebSocketOriginWithDomain(origin string, allowedOrigins []string, sandboxHost, sandboxDomain, sandboxScheme string) error {
 	if origin == "" {
 		return nil
 	}
@@ -188,8 +195,11 @@ func ValidateWebSocketOrigin(origin string, allowedOrigins []string, sandboxHost
 		h, p := webSocketOriginHost(raw, defaultPort)
 		return h == host && p == port
 	}
-	if sandboxHost != "" && matches(sandboxHost) {
-		return nil
+	if sandboxHost != "" && (sandboxScheme == "" || scheme == sandboxScheme) {
+		h, p := webSocketOriginHost(sandboxHost, defaultPort)
+		if h == host && (p == port || sandboxDomain != "" && strings.HasSuffix(host, "."+strings.ToLower(sandboxDomain))) {
+			return nil
+		}
 	}
 	for _, allowed := range allowedOrigins {
 		s, raw, ok := strings.Cut(allowed, "://")

@@ -52,10 +52,17 @@ func TestNodeWebSocketLifecycle(t *testing.T) {
 			disconnected := make(chan struct{})
 			app := websocket.Handler(func(ws *websocket.Conn) {
 				defer close(disconnected)
-				for _, key := range []string{"X-Access-Token", "E2b-Sandbox-Id", "E2b-Sandbox-Port", nodeagent.HeaderNodeID, nodeagent.HeaderPublicApp, "X-API-KEY"} {
-					if ws.Request().Header.Values(key) != nil {
+				r := ws.Request()
+				for _, key := range []string{"X-Access-Token", "E2b-Sandbox-Id", "E2b-Sandbox-Port", nodeagent.HeaderNodeID, nodeagent.HeaderPublicApp, nodeagent.HeaderPublicHost, "Forwarded", "X-API-KEY"} {
+					if r.Header.Values(key) != nil {
 						t.Errorf("private app header: %s", key)
 					}
+				}
+				originHost, ok := strings.CutSuffix(strings.TrimPrefix(r.Header.Get("Origin"), "http://"), ":8443")
+				if !ok || r.Host != originHost || r.Header.Get("X-Forwarded-Host") != originHost ||
+					r.Header.Get("X-Forwarded-For") != "127.0.0.1" || r.Header.Get("X-Forwarded-Proto") != "http" {
+					t.Errorf("websocket forwarding changed public authority: Host %q, Origin %q, forwarded Host %q, peer %q, scheme %q",
+						r.Host, r.Header.Get("Origin"), r.Header.Get("X-Forwarded-Host"), r.Header.Get("X-Forwarded-For"), r.Header.Get("X-Forwarded-Proto"))
 				}
 				for {
 					var msg []byte
@@ -73,10 +80,15 @@ func TestNodeWebSocketLifecycle(t *testing.T) {
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(5 * time.Second))
 			host := "8080-" + f.Instance.ID + ".apps.test"
-			cfg, err := websocket.NewConfig("ws://"+host+"/echo", "http://"+host)
+			cfg, err := websocket.NewConfig("ws://"+host+"/echo", "http://"+host+":8443")
 			if err != nil {
 				t.Fatal(err)
 			}
+			cfg.Header.Set(nodeagent.HeaderPublicHost, "fake.example")
+			cfg.Header.Set("X-Forwarded-Host", "fake.example")
+			cfg.Header.Set("X-Forwarded-For", "192.0.2.9")
+			cfg.Header.Set("X-Forwarded-Proto", "https")
+			cfg.Header.Set("Forwarded", "for=192.0.2.9;proto=https")
 			if tc.mode != "gateway" {
 				cfg.Header.Set("X-Access-Token", f.Instance.AccessToken)
 			}

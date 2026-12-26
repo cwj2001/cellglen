@@ -57,7 +57,7 @@ func TestForkGuestProcessEnvironment(t *testing.T) {
 			r.Header.Set("Connect-Content-Encoding", "gzip")
 			r.Header.Set("X-Access-Token", "fork-token")
 			r.SetBasicAuth("root", "")
-			resp, err := tr.roundTripFor("child", r, defaults)
+			resp, err := tr.roundTripFor("child", r, defaults, false)
 			mustOK(t, err)
 			_, err = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()

@@ -736,7 +736,7 @@ nodeAgent:
     conditions: null
     eventSink: null
     autoPauseRetentionSeconds: 0
-    maxConcurrentGuestRequests: 64
+    maxConcurrentGuestRequests: 256
     storageBindings: []
 
   worker:

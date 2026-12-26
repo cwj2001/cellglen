@@ -58,5 +58,5 @@
   "portMax": 24015,
   "maxInstances": 16,
   "maxSnapshots": 16,
-  "maxConcurrentGuestRequests": 64
+  "maxConcurrentGuestRequests": 256
 }

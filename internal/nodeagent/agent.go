@@ -868,6 +868,7 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 	if !selection.PublicApp {
 		observability.MarkTraceAuthorized(r.Context())
 	}
+	transport.relay = true
 	r, finishStreamIO := guestproxy.BindStreamIO(w, r)
 	defer finishStreamIO()
 	if selection.WebSocket {
@@ -879,7 +880,12 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		p.Out.URL.RawPath = selection.RawPath
 		p.Out.URL.RawQuery = p.In.URL.RawQuery
 		p.Out.URL.ForceQuery = p.In.URL.ForceQuery
-		p.Out.Host = transport.target.Host
+		if selection.GuestPort == core.EnvdPort {
+			p.Out.Host = transport.target.Host
+		} else {
+			guestproxy.RewriteAppForwarding(p.Out, p.In, one(p.In, HeaderPublicHost))
+		}
+		p.Out.Header.Del(HeaderPublicHost)
 		guestproxy.PrepareStreamRequest(p.Out)
 	}, Transport: transport, FlushInterval: -1, ModifyResponse: func(response *http.Response) error {
 		if response.StatusCode == http.StatusSwitchingProtocols && (!selection.WebSocket || !strings.EqualFold(response.Header.Get("Upgrade"), "websocket")) {

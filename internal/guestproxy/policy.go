@@ -263,7 +263,7 @@ func InspectWithTargetOptions(r *http.Request, id, token string, guestPort int, 
 
 func inspect(r *http.Request, req Request, escapedPath string, opts InspectOptions, hasToken, relay bool) (Request, *Error) {
 	req.WebSocket = HasUpgradeIntent(r)
-	if r.Method == http.MethodConnect || req.WebSocket && (req.GuestPort == core.EnvdPort || !inspectWebSocketUpgrade(r, &req, opts.AllowedWebSocketOrigins, relay)) {
+	if r.Method == http.MethodConnect || req.WebSocket && (req.GuestPort == core.EnvdPort || !inspectWebSocketUpgrade(r, &req, opts, relay)) {
 		return Request{}, &Error{http.StatusForbidden, "sandbox tunnels and upgrades are not exposed"}
 	}
 	if !isValidIdentifier(req.ID) {
@@ -341,6 +341,7 @@ type OutboundBinding struct {
 	method   string
 	boundURL *url.URL
 	verified bool
+	appRelay bool
 }
 
 func NewOutboundBinding(v ValidatedRequest) OutboundBinding {
@@ -352,9 +353,24 @@ func (b *OutboundBinding) Request() Request { return b.req }
 
 func (b *OutboundBinding) Bind(out *http.Request) {
 	if b.verified && out != nil && out.URL != nil && out.URL.Path == b.req.Path && out.URL.RawPath == b.req.RawPath {
-		b.method = out.Method
-		b.boundURL = out.URL
+		b.method, b.boundURL, b.appRelay = out.Method, out.URL, false
 	}
+}
+
+// BindAppRelay pins the gateway's rewritten request with its private relay
+// path. It carries metadata, not the final guest URL required by Bind.
+func (b *OutboundBinding) BindAppRelay(out *http.Request) {
+	if b.verified && out != nil && out.URL != nil && b.req.GuestPort != core.EnvdPort && !b.req.IsTCPTunnel() {
+		b.method, b.boundURL, b.appRelay = out.Method, out.URL, true
+	}
+}
+
+// HasValidatedAppForwarding reports that this request passed the gateway's
+// ingress inspection and rewrite for the same sandbox application.
+func HasValidatedAppForwarding(r *http.Request, id string, guestPort int) bool {
+	b, _ := r.Context().Value(outboundBindingKey{}).(*OutboundBinding)
+	return b != nil && b.verified && b.boundURL != nil && b.boundURL == r.URL && b.method == r.Method &&
+		b.req.ID == id && b.req.GuestPort == guestPort && guestPort != core.EnvdPort && !b.req.IsTCPTunnel()
 }
 
 func (b *OutboundBinding) ContextValue(key any) (any, bool) {
@@ -368,7 +384,7 @@ func (b *OutboundBinding) ContextValue(key any) (any, bool) {
 // The local transport must still check the origin and authorize the live grant.
 func MatchValidatedOutbound(r *http.Request, id, token string, guestPort int) (Request, bool) {
 	b, _ := r.Context().Value(outboundBindingKey{}).(*OutboundBinding)
-	if b != nil && b.verified && b.boundURL != nil && b.boundURL == r.URL &&
+	if b != nil && b.verified && !b.appRelay && b.boundURL != nil && b.boundURL == r.URL &&
 		b.method == r.Method && r.URL.Path == b.req.Path && r.URL.RawPath == b.req.RawPath &&
 		b.req.ID == id && b.req.GuestPort == guestPort && MatchToken(token, b.req.Token) &&
 		!b.req.WebSocket && b.req.SignedFile == nil && !b.req.PublicApp && len(r.Header["Upgrade"]) == 0 && !connectionUpgrade(r.Header) {

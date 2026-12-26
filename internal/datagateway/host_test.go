@@ -63,6 +63,22 @@ func TestStandaloneHostHealthDispatch(t *testing.T) {
 			http.Error(w, "wrong private relay protocol", 400)
 			return
 		}
+		publicHost := "8080-" + id + ".Apps.Example.:443"
+		for name, want := range map[string]string{
+			nodeagent.HeaderPublicHost: publicHost,
+			"X-Forwarded-Host":         publicHost,
+			"X-Forwarded-For":          "127.0.0.1",
+			"X-Forwarded-Proto":        "https",
+		} {
+			if got := r.Header.Values(name); !slices.Equal(got, []string{want}) {
+				t.Errorf("relay %s = %q, want exactly %q", name, got, want)
+			}
+		}
+		for _, name := range []string{"Forwarded", "X-Forwarded-Port"} {
+			if got := r.Header.Values(name); len(got) != 0 {
+				t.Errorf("untrusted %s reached relay: %q", name, got)
+			}
+		}
 		w.WriteHeader(202)
 	}))
 	relay.TLS, err = nodeagent.ServerTLS(nodeFiles)
@@ -77,6 +93,14 @@ func TestStandaloneHostHealthDispatch(t *testing.T) {
 		must(t, err)
 		r.Host = host
 		r.Header.Set(nodeagent.HeaderPublicApp, "1")
+		r.Header.Add(nodeagent.HeaderPublicHost, "fake.example")
+		r.Header.Add(nodeagent.HeaderPublicHost, "alternate.example")
+		r.Header.Add("X-Forwarded-For", "192.0.2.9")
+		r.Header.Add("X-Forwarded-For", "198.51.100.2")
+		r.Header.Set("X-Forwarded-Host", "fake.example")
+		r.Header.Set("X-Forwarded-Proto", "http")
+		r.Header.Set("X-Forwarded-Port", "80")
+		r.Header.Set("Forwarded", "for=192.0.2.9;proto=http")
 		res, err := client.Do(r)
 		must(t, err)
 		res.Body.Close()
