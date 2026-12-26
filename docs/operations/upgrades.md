@@ -16,6 +16,14 @@ Run CellGlen upgrades inside a stopped maintenance window — mixed-version roll
 | **Helper policy (`/etc/cellglen/vmm-helper.json`)** | Tiered live vs. drain-gated rules since `v0.7.1` | Expanding `slots`/`maxCaptureMiB`, updating `controlAddresses`/`controlCIDRs`, updating `egressAudit`, and monotonic egress ceiling widening can be applied live via `cellglen host policy-apply` without draining active sandboxes (`vmm-helper daemon` detects changes automatically or on `SIGHUP`). Narrowing ceilings or changing `uidBase`, `stateDir`, or `networkIPv6` still requires draining all sandboxes and snapshots first. |
 | **Host reboot, replacement, or resource changes** | Crash recovery across boots requires unchanged `runtimeCPU` policy and parent limits. Changing quotas or shrinking a pool requires a drained node. | Publish checkpoints and drain before planned reboots. See [cluster recovery order](backup-and-recovery.md#bring-a-multi-node-cluster-back-in-order). |
 
+### Workspace volume compatibility
+
+Drain guests using older volume-capable templates before upgrading. Rebuild the templates with the matching `envd` and a guest kernel supporting `openat2` and mount IDs. The worker no longer falls back to shell commands for volume operations.
+
+For `volumes.catalogMode: "controller"`, upgrade every controller before starting the new workers. Only the controller should have permission to update `head.json`; workers need read access to the volume and write access to immutable chunks and manifests. Keep the same catalog and object prefix.
+
+The node upgrades an existing step catalog on startup. Keep a stopped backup for rollback. Steps taken with attached volumes before the upgrade lack the image identity required for rewind; take a new step instead.
+
 ### Updating `/etc/cellglen/vmm-helper.json` safely
 
 Never edit `/etc/cellglen/vmm-helper.json` in place or add `cellglen` to node sudoers. For **live-safe** updates (expanding `slots`/`maxCaptureMiB`, updating `controlAddresses`/`controlCIDRs`, updating `egressAudit`, or monotonically widening egress rules), you may apply directly without draining; for **drain-gated** changes (narrowing egress rules, or modifying `uidBase`, `stateDir`, or `networkIPv6`), drain and confirm slots are empty first. Stage a `0600` candidate and apply as administrator:

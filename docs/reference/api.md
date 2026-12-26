@@ -154,7 +154,9 @@ Use the management API key. Enable volumes and build the template with enough `-
 | `POST /v2/sandboxes/{id}/volumes/detach` | `{"volumeID":"work"}` → `200` with `{"detached":true}`. Detaching does not delete the volume. |
 | `POST /v1/volumes/{id}/force-detach` (also `/v2/volumes/{id}/force-detach`) | Admin recovery: `{"nodeID":"node-a","sandboxID":"..."}`. Omit `sandboxID` to evict all bindings for this owner, or `nodeID` when unambiguous. Returns `200` with `evictedCount` and `newFenceToken`. A registered, unfenced owner returns `409` even if its heartbeat expired. |
 
-Close open files before detaching. Busy mounts and conflicting leases return `409`. A disabled or unsupported live-volume service returns `501`.
+Use a guest image with native `envd` volume support. The mount path must not contain symbolic links. Close open files and release mounts in **all** guest mount namespaces before detaching. Busy mounts and conflicting leases return `409`. A disabled or unsupported live-volume service returns `501`.
+
+If an attach fails and the node cannot verify rollback, it keeps the slot and lease reserved. Retry detach with the original volume ID or remove the sandbox; the list shows only confirmed attachments.
 
 A volume can be shared when **all** attachments request `readOnly: true`. Writable access is exclusive. The same rule applies to synchronous and queued creates.
 
@@ -245,7 +247,8 @@ Names, capture order, generation and the active step survive a node-agent restar
 | `POST /v2/sandboxes/{id}/rewind` | `{"step": "<name>"}` | `200` `{sandboxID, step, generation, previousGeneration, restoredAt, identityPreserved: true, envdPort, templateID, leaseDeadline}` |
 
 - **Names and bounds**: step names match `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`. Each sandbox keeps up to `8` steps by default; capturing past the bound evicts the oldest step and lists it in `evictedSteps`. Bodies are strict JSON (unknown fields return `400`).
-- **Errors**: `400` invalid name or body, `404` unknown step or sandbox, and `409` when the step already exists (pass `"overwrite": true`), another capture or rewind is in progress, or writable volumes are attached (`step checkpoints and rewind are not supported while writable volumes are attached`, on both capture and rewind). Read-only volumes are allowed.
+- **Errors**: `400` invalid name or body, `404` unknown step or sandbox, and `409` when the step already exists (pass `"overwrite": true`), another capture or rewind is in progress, or writable volumes are attached (`step checkpoints and rewind are not supported while writable volumes are attached`, on both capture and rewind).
+- **Read-only volumes**: rewind requires exactly the same volumes, slots, mount paths and image versions as at capture. A missing or changed volume, or an unverifiable identity, returns `409` (`rewind_volume_mismatch`) before the VM changes. Older steps without volume identity can be restored only if no volumes were attached at capture and none are attached now.
 - **Not a clone**: rewind restores live process memory, including userspace random-number generator state (see [limits](limits.md#live-process-entropy-after-fork-and-rewind)).
 
 ### Fork from a step
