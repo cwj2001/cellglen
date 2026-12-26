@@ -31,8 +31,8 @@ func HostSharedFSUDSPath(home, vmID string) (string, error) {
 	return socket, nil
 }
 
-// SharedDirMountSpec is the complete guest-visible grant. Host paths are
-// resolved only by the host's export manager, never supplied by a guest.
+// SharedDirMountSpec is a host-admitted grant. Only Name, GuestPath and
+// ReadOnly are sent to the guest; SubPath selects the host-side directory.
 type SharedDirMountSpec struct {
 	Name      string `json:"name"`
 	GuestPath string `json:"guestPath"`

@@ -79,6 +79,44 @@ func TestFirecrackerReloadSharedFSFromDisabled(t *testing.T) {
 	}
 }
 
+func TestBootstrapSharedFSOmitsHostSubPath(t *testing.T) {
+	mounts := []firecracker.SharedDirMountSpec{
+		{Name: "data", GuestPath: "/mnt/data", SubPath: "org/tenant", ReadOnly: true},
+		{Name: "scratch", GuestPath: "/mnt/work", SubPath: "private/work"},
+	}
+	original := slices.Clone(mounts)
+	i := core.Instance{Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}}, AccessToken: strings.Repeat("a", 64)}
+	for _, reconnect := range []bool{false, true} {
+		// Older envd templates reject any field outside this guest schema.
+		var req struct {
+			Mounts []struct {
+				Name, GuestPath string
+				ReadOnly        bool
+			}
+			Reconnect bool
+		}
+		w := Worker{client: &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodPost || r.URL.Path != "/bootstrap/sharedfs-v1" {
+				t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+			}
+			d := json.NewDecoder(r.Body)
+			d.DisallowUnknownFields()
+			fcMust(t, d.Decode(&req))
+			return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+		})}}
+		fcMust(t, w.bootstrapSharedFS(t.Context(), i, mounts, reconnect))
+		if !slices.Equal(mounts, original) || req.Reconnect != reconnect || len(req.Mounts) != len(mounts) {
+			t.Fatalf("bootstrap changed grants or reconnect state: %+v, %+v", mounts, req)
+		}
+		for j, got := range req.Mounts {
+			want := original[j]
+			if got.Name != want.Name || got.GuestPath != want.GuestPath || got.ReadOnly != want.ReadOnly {
+				t.Fatalf("wrong guest grant %d: %+v", j, got)
+			}
+		}
+	}
+}
+
 func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 	for _, tc := range []struct {
 		name                         string
