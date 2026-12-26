@@ -598,6 +598,189 @@ func TestRangeUFFDSurvivesTransientS3OutageAndHydratesSparseDisk(t *testing.T) {
 	})
 }
 
+func TestRangeUFFDHydrationReadErrorFallsBack(t *testing.T) {
+	const page = fcSparsePageSize
+	for _, mode := range []string{"fast", "foreground"} {
+		t.Run(mode, func(t *testing.T) {
+			chunks := [][]byte{
+				bytes.Repeat([]byte{0x41}, page), make([]byte, page),
+				bytes.Repeat([]byte{0x52}, page), bytes.Repeat([]byte{0x63}, page),
+			}
+			want := bytes.Join(chunks, nil)
+			obj := fcNewFaultRangeObject(t, chunks, page)
+			entered, canceled := make(chan struct{}), make(chan struct{})
+			var calls, lastChunkCalls atomic.Int32
+			obj.onPayload = func(ctx context.Context, off, _ int64) error {
+				calls.Add(1)
+				if off == 2*page && lastChunkCalls.Add(1) == 1 {
+					close(entered)
+					<-ctx.Done()
+					close(canceled)
+					return ctx.Err()
+				}
+				return nil
+			}
+			r := fcOpenFaultRangeReader(t, obj)
+			firecracker.AcquireUFFDDemand()
+			held := true
+			defer func() {
+				if held {
+					firecracker.ReleaseUFFDDemand()
+				}
+			}()
+			b, err := NewRangeChunkUFFDBacking(t.Context(), r, nil, false, WithRangeHydrationDir(t.TempDir()))
+			fcMust(t, err)
+			defer b.Close()
+			// Publish two verified chunks without warming the demand cache.
+			fcMust(t, b.hydrateBatch(t.Context(), []int{0, 2}))
+			fcMust(t, b.hydrateFile.Truncate(2*page)) // idx 2 now fails with EOF; idx 0 is intact
+			firecracker.ReleaseUFFDDemand()
+			held = false
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("background hydration did not start the remaining GET")
+			}
+
+			buf := bytes.Repeat([]byte{0xff}, len(want))
+			before := calls.Load()
+			if mode == "fast" {
+				if ok, err := b.TryReadAt(buf[page:3*page], page); ok || err != nil || calls.Load() != before {
+					t.Fatalf("fast read did not defer the failed disk read without a GET: %t, %v; GETs=%d", ok, err, calls.Load()-before)
+				}
+			}
+			fcMust(t, b.ReadAt(buf[page:3*page], page))
+			if !bytes.Equal(buf[page:3*page], want[page:3*page]) {
+				t.Fatal("foreground fallback did not return the checked payload and sparse zeros")
+			}
+			select {
+			case <-canceled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("disk degradation did not cancel the in-flight background GET")
+			}
+			done := make(chan struct{})
+			go func() {
+				b.hydrateWG.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("background hydration did not stop after a disk read failure")
+			}
+
+			if ok, err := b.TryReadAt(buf[:page], 0); ok || err != nil {
+				t.Fatalf("fast read reused an intact chunk on the failed disk: %t, %v", ok, err)
+			}
+			buf[page] = 0xff
+			if ok, err := b.TryReadAt(buf[page:2*page], page); !ok || err != nil || !bytes.Equal(buf[page:2*page], chunks[1]) {
+				t.Fatalf("sparse-only fast read stopped returning zeros: %t, %v", ok, err)
+			}
+			fcMust(t, b.ReadAt(buf, 0))
+			if stats := b.HydrationStats(); !bytes.Equal(buf, want) || calls.Load()-before != 3 ||
+				!stats.DiskDegraded || stats.FullyHydrated || stats.HydratedChunks != 2 || stats.BackgroundErrors != 0 ||
+				!b.IsRemoteBacking() || b.rangeReader() != r {
+				t.Fatalf("faults did not stay on the pinned reader after degradation: %+v; GETs=%d", stats, calls.Load()-before)
+			}
+		})
+	}
+}
+
+func TestRangeUFFDHydrationReadErrorDuringRemoteFault(t *testing.T) {
+	const page = fcSparsePageSize
+	for _, tc := range []struct {
+		name   string
+		err    error
+		retire bool
+	}{
+		{"retry", context.DeadlineExceeded, false},
+		{"closed GET", os.ErrClosed, false},
+		{"retirement", os.ErrClosed, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				want := bytes.Repeat([]byte{0x35}, page)
+				obj := fcNewFaultRangeObject(t, [][]byte{want, make([]byte, page), bytes.Repeat([]byte{0x46}, page)}, page)
+				entered, release := make(chan struct{}), make(chan struct{})
+				var calls atomic.Int32
+				obj.onPayload = func(ctx context.Context, _, _ int64) error {
+					if calls.Add(1) == 1 {
+						close(entered)
+						select {
+						case <-release:
+							return tc.err
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					return nil
+				}
+				b, err := NewRangeChunkUFFDBacking(t.Context(), fcOpenFaultRangeReader(t, obj), nil, false,
+					WithRangeFaultRetryBudget(time.Second, 250*time.Millisecond))
+				fcMust(t, err)
+				defer b.Close()
+
+				buf := make([]byte, page)
+				result := make(chan error, 1)
+				go func() { result <- b.ReadAt(buf, 0) }()
+				<-entered
+				fcMust(t, b.StartHydration(t.TempDir())) // in-flight demand keeps speculative GETs idle
+				// The background path publishes the same chunk while the
+				// fault is in flight, and can finish before the GET returns.
+				batch := []int{0, 2}
+				if !tc.retire {
+					batch = batch[:1]
+				}
+				fcMust(t, b.hydrateBatch(t.Context(), batch))
+				fcMust(t, b.hydrateFile.Truncate(0))
+				close(release)
+				err = <-result
+				if tc.retire {
+					if stats := b.HydrationStats(); !errors.Is(err, io.EOF) || calls.Load() != 2 ||
+						!stats.FullyHydrated || stats.DiskDegraded || stats.S3FaultRetries != 0 {
+						t.Fatalf("retirement during a GET did not fail closed on a disk error: %v, %+v; GETs=%d", err, stats, calls.Load())
+					}
+					return
+				}
+				fcMust(t, err)
+				if stats := b.HydrationStats(); !bytes.Equal(buf, want) || calls.Load() != 3 ||
+					!stats.DiskDegraded || stats.FullyHydrated || stats.S3FaultRetries != 1 {
+					t.Fatalf("disk read during an in-flight fault missed the remote fallback: %+v; GETs=%d", stats, calls.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestRangeUFFDHydrationReadErrorAfterRetirement(t *testing.T) {
+	const page = fcSparsePageSize
+	want := bytes.Repeat([]byte{0x73}, page)
+	obj := fcNewFaultRangeObject(t, [][]byte{want, make([]byte, page)}, page)
+	var calls atomic.Int32
+	obj.onPayload = func(context.Context, int64, int64) error { calls.Add(1); return nil }
+	r := fcOpenFaultRangeReader(t, obj)
+	firecracker.AcquireUFFDDemand()
+	defer firecracker.ReleaseUFFDDemand()
+	b, err := NewRangeChunkUFFDBacking(t.Context(), r, nil, false, WithRangeHydrationDir(t.TempDir()))
+	fcMust(t, err)
+	defer b.Close()
+	buf := make([]byte, 2*page)
+	fcMust(t, b.ReadAt(buf, 0))
+	if b.IsRemoteBacking() || b.rangeReader() != nil || !bytes.Equal(buf[:page], want) {
+		t.Fatal("fixture did not hydrate and retire the reader")
+	}
+	fcMust(t, b.hydrateFile.Truncate(0))
+	if ok, err := b.TryReadAt(buf, 0); ok || !errors.Is(err, io.EOF) {
+		t.Fatalf("fast read did not fail closed after retirement: %t, %v", ok, err)
+	}
+	if err := b.ReadAt(buf, 0); !errors.Is(err, io.EOF) {
+		t.Fatalf("foreground read did not fail closed after retirement: %v", err)
+	}
+	if stats := b.HydrationStats(); !stats.FullyHydrated || stats.DiskDegraded || calls.Load() != 1 {
+		t.Fatalf("permanent disk error enabled a remote fallback: %+v; GETs=%d", stats, calls.Load())
+	}
+}
+
 func TestRangeUFFDFaultBudgetsAndCancellation(t *testing.T) {
 	const page = fcSparsePageSize
 	for _, mode := range []string{"attempt timeout then success", "total budget", "cancel attempt", "cancel backoff"} {
