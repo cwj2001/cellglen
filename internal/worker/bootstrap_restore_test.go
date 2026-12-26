@@ -19,6 +19,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/envd"
+	"github.com/cwj2001/cellglen/internal/guestvolume"
 )
 
 func frozenRestoreGuest(t *testing.T, token string, fork bool) *handshakeGuest {
@@ -75,8 +76,18 @@ func TestFCRestoreFrozenStorageAndVolumes(t *testing.T) {
 		}
 		calls = append(calls, path+":"+string(frozen))
 		switch path {
+		case guestvolume.MountPath:
+			// Simulate the native block-device operation, not a root process.
+			req, err := decodeFCGuestVolumeRequest(r, oldToken)
+			want := guestvolume.Request{Device: "/dev/vdb", MountPath: "/workspace"}
+			if err != nil || req != want {
+				t.Errorf("invalid frozen volume mount: %+v, %v", req, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 		case "/process.Process/Start":
-			// Only the privileged block mount and s3fs check are simulated.
+			// Only the s3fs check is simulated as a root process.
 			var req envd.StartRequest
 			if _, err := io.CopyN(io.Discard, r.Body, 5); err != nil || json.NewDecoder(r.Body).Decode(&req) != nil ||
 				req.Tag == nil || *req.Tag != "_system" || req.Process == nil || len(req.Process.Args) != 3 {
@@ -84,12 +95,12 @@ func TestFCRestoreFrozenStorageAndVolumes(t *testing.T) {
 				w.WriteHeader(400)
 				return
 			}
-			script := req.Process.Args[2]
-			if strings.Contains(script, "mount -- '/dev/vdb' '/workspace'") {
-				calls[len(calls)-1] = "mount:" + string(frozen)
-			} else if script == storageReady {
-				calls[len(calls)-1] = "storage:" + string(frozen)
+			if req.Process.Args[2] != storageReady {
+				t.Error("unexpected frozen system command")
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
+			calls[len(calls)-1] = "storage:" + string(frozen)
 			resp := guestProcessResponse(0)
 			defer resp.Body.Close()
 			w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
@@ -117,7 +128,7 @@ func TestFCRestoreFrozenStorageAndVolumes(t *testing.T) {
 	fcMust(t, err)
 	mu.Lock()
 	defer mu.Unlock()
-	want := []string{"/health:1", "/bootstrap/network-v1:1", "mount:1", "/run/platform-storage/passwd:1", "storage:1",
+	want := []string{"/health:1", "/bootstrap/network-v1:1", guestvolume.MountPath + ":1", "/run/platform-storage/passwd:1", "storage:1",
 		core.ReadinessPath + ":1", "/bootstrap/restore-v1:1", core.ReadinessPath + ":0", "/health:0"}
 	if !slices.Equal(calls, want) || result.EnvdVersion != envd.DefaultVersion {
 		t.Fatalf("storage restore version=%q, requests=%v, want %v", result.EnvdVersion, calls, want)
