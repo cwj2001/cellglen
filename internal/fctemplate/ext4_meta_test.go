@@ -80,3 +80,31 @@ func TestExt4CommandsOnlyChangeDifferingFields(t *testing.T) {
 		t.Fatalf("unexpected debugfs batch: %q", got)
 	}
 }
+
+func TestExt4LostAndFoundFromOCIImage(t *testing.T) {
+	ext4Tool(t, "mkfs.ext4")
+	ext4Tool(t, "debugfs")
+	o := testOCIOptions(t,
+		tar.Header{Name: "lost+found", Typeflag: tar.TypeDir, Mode: 0700, Uid: 0, Gid: 0},
+		tar.Header{Name: "lost+found/keep", Typeflag: tar.TypeReg, Mode: 0600, Uid: 1000, Gid: 1000},
+	)
+	disk := filepath.Join(t.TempDir(), "disk")
+	if err := BuildRootfs(t.Context(), o, disk); err != nil {
+		t.Fatalf("BuildRootfs with OCI /lost+found failed: %v", err)
+	}
+	want := []oci.FileOwnership{
+		{Path: ".", Mode: 0755},
+		{Path: oci.RuntimeSpecFile, Mode: 0600},
+		{Path: oci.EnvdInitFile, Mode: 0755},
+		{Path: "lost+found", Mode: 0700, UID: 0, GID: 0},
+		{Path: "lost+found/keep", Mode: 0600, UID: 1000, GID: 1000},
+	}
+	inodes, err := readExt4Metadata(t.Context(), disk, want)
+	if err != nil {
+		t.Fatalf("verify ext4 with OCI /lost+found: %v", err)
+	}
+	node := inodes[11]
+	if node == nil || node.current != (ext4Fields{uid: 0, gid: 0, mode: 040700}) {
+		t.Fatalf("lost+found inode 11 metadata mismatch: %+v", node)
+	}
+}

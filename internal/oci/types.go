@@ -147,6 +147,13 @@ var (
 	hostLabel     = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
 
+// ValidateAuthority reports whether raw is a valid HTTPS registry authority
+// accepted by Client options such as CAHosts.
+func ValidateAuthority(raw string) error {
+	_, err := canonicalAuthority(raw)
+	return err
+}
+
 // canonicalAuthority preserves actual origin boundaries. Docker's registry
 // aliases apply to image names, not to credential issuers or TLS redirects.
 func canonicalAuthority(raw string) (string, error) {

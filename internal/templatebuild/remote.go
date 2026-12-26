@@ -296,7 +296,8 @@ func (b *RemotePoolBuilder) BuildAndPublish(ctx context.Context, req BuildReques
 	profile, profileErr := b.recordProfile(candidates)
 	spec := req.Spec
 	_, digest, pinned := strings.Cut(spec.BaseImage, "@")
-	if pinned && spec.Alias == spec.TemplateID && len(spec.TemplateID) == len("tpl-")+64 && strings.HasPrefix(spec.TemplateID, "tpl-") {
+	if pinned && spec.Alias == spec.TemplateID && len(spec.TemplateID) == len("tpl-")+64 && strings.HasPrefix(spec.TemplateID, "tpl-") &&
+		spec.Preset == "" && spec.Dockerfile == "" && len(spec.BuildArgs) == 0 && !spec.WithS3FS && spec.StartCmd == "" && spec.ReadyCmd == "" {
 		if profileErr != nil {
 			return BundleManifest{}, profileErr
 		}
