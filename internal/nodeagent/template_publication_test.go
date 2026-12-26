@@ -217,10 +217,12 @@ func TestTemplatePublishAuthorityFailureLeavesAliasAndAdmissionLocksFree(t *test
 	result := syncTemplateAsync(f.agent, ctx, next)
 	awaitTemplateEvent(t, ctx, staged, "prepared native alias staging")
 	fenced := make(chan string, 1)
+	a := f.agent
 	go func() {
-		f.agent.mu.Lock()
-		fenced <- f.agent.templatePublication
-		f.agent.mu.Unlock()
+		a.mu.Lock()
+		id := a.templatePublication
+		a.mu.Unlock()
+		fenced <- id
 	}()
 	if got := awaitTemplateEvent(t, ctx, fenced, "admission mutex while SQLite is blocked"); got != next.TemplateID {
 		t.Fatalf("authority wait fenced %q, not the replacing alias", got)
@@ -247,13 +249,13 @@ func TestTemplatePublishAuthorityFailureLeavesAliasAndAdmissionLocksFree(t *test
 	assertOldAlias()
 	mustOK(t, conn.Close())
 	awaitTemplateEvent(t, ctx, reclaiming, "failed publication cleanup")
-	unlocked := make(chan struct{}, 1)
+	unlocked := make(chan struct{})
 	go func() {
-		f.agent.templateMu.Lock()
-		f.agent.mu.Lock()
-		unlocked <- struct{}{}
-		f.agent.mu.Unlock()
-		f.agent.templateMu.Unlock()
+		a.templateMu.Lock()
+		a.mu.Lock()
+		a.mu.Unlock()
+		a.templateMu.Unlock()
+		close(unlocked)
 	}()
 	awaitTemplateEvent(t, ctx, unlocked, "agent locks while the failed generation is reclaimed")
 	assertOldAlias()

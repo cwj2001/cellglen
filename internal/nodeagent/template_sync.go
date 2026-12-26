@@ -350,7 +350,7 @@ func (a *Agent) unregisterTemplateLocked(ctx context.Context, id, buildID string
 		}
 		unfence := a.fenceTemplatePublicationLocked(id)
 		a.mu.Unlock()
-		err = a.deleteTemplateRegistration(ctx, id, buildID)
+		err = a.deleteTemplateRegistration(ctx, id, buildID, raw)
 		a.mu.Lock()
 		*cleanup = update(err == nil)
 		unfence(err == nil)
@@ -363,7 +363,7 @@ func (a *Agent) unregisterTemplateLocked(ctx context.Context, id, buildID string
 				return refused("template_unregistration_failed")
 			}
 		}
-		if err := a.deleteTemplateRegistration(ctx, id, buildID); err != nil {
+		if err := a.deleteTemplateRegistration(ctx, id, buildID, raw); err != nil {
 			if installed {
 				_, _ = adoptTemplateRegistration(context.Background(), dyn, *reg)
 			}
@@ -379,14 +379,20 @@ func (a *Agent) unregisterTemplateLocked(ctx context.Context, id, buildID string
 	return response{}
 }
 
-func (a *Agent) deleteTemplateRegistration(ctx context.Context, id, buildID string) error {
+func (a *Agent) deleteTemplateRegistration(ctx context.Context, id, buildID string, expected []byte) error {
 	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, "DELETE FROM authority WHERE key=?", templateKey+id); err != nil {
+	// The initial lookup uses the WAL reader. Require the writer to retire
+	// exactly that row before withdrawing the alias or reclaiming its files.
+	result, err := tx.ExecContext(ctx, "DELETE FROM authority WHERE key=? AND CAST(value AS BLOB)=?", templateKey+id, expected)
+	if err != nil {
 		return err
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return errTemplateCustody
 	}
 	if buildID != "" {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO authority(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING`, templateRetirementKey(id, buildID), ""); err != nil {
