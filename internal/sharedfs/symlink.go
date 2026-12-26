@@ -5,9 +5,9 @@ import (
 	"syscall"
 )
 
-// Both ends check the text handed to the guest VFS. Preserve relative spelling
-// (including ./ and ../); never clean a trip above the grant back into it.
-// The host additionally checks actual resolution, including intervening links.
+// Preserve relative spelling, but allow parent steps only before descending.
+// A missing or ordinary child can later become a link to a shallower directory,
+// changing the meaning of any subsequent ".." without changing this link.
 func safeLinkTarget(linkPath, target string) error {
 	if target == "" || strings.ContainsAny(target, "\x00\\") {
 		return syscall.EINVAL
@@ -19,11 +19,12 @@ func safeLinkTarget(linkPath, target string) error {
 		return syscall.EXDEV
 	}
 	depth := strings.Count(linkPath, "/")
+	descended := false
 	for part := range strings.SplitSeq(target, "/") {
 		switch part {
 		case "", ".":
 		case "..":
-			if depth == 0 {
+			if descended || depth == 0 {
 				return syscall.EXDEV
 			}
 			depth--
@@ -31,7 +32,7 @@ func safeLinkTarget(linkPath, target string) error {
 			if len(part) > 255 {
 				return syscall.ENAMETOOLONG
 			}
-			depth++
+			descended = true
 		}
 	}
 	return nil
