@@ -152,13 +152,22 @@ func (cfg *Config) tcpAdvertisedEndpoint() (string, uint16, error) {
 	return "", 0, nil
 }
 
+func (cfg *Config) defaultControllerIdentity() {
+	if cfg.ControllerIdentity != "" || len(cfg.ControllerIdentities) == 0 {
+		return
+	}
+	role := cfg.ControllerIdentities[0]
+	cfg.ControllerIdentity = role.CommonName
+	if cfg.ControllerIdentity == "" {
+		cfg.ControllerIdentity = role.SPIFFESAN
+	}
+}
+
 // NormalizeConfigFields applies controller defaults and validates configuration
 // fields without reading referenced files or constructing runtime resources.
 func NormalizeConfigFields(cfg Config) (Config, error) {
 	var err error
-	if cfg.ControllerIdentity == "" && len(cfg.ControllerIdentities) != 0 {
-		cfg.ControllerIdentity = cfg.ControllerIdentities[0].CommonName
-	}
+	cfg.defaultControllerIdentity()
 	if cfg.StreamSigningKeyFile != "" {
 		if cfg.ClusterID == "" || cfg.TLS == nil || len(cfg.ControlPlaneURLs) == 0 || !filepath.IsAbs(cfg.StreamSigningKeyFile) || filepath.Clean(cfg.StreamSigningKeyFile) != cfg.StreamSigningKeyFile {
 			return cfg, errors.New("stream signing requires TLS, clusterId, controlPlaneUrls and a private absolute key file")

@@ -215,8 +215,7 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 		}
 		return publishErr
 	}
-	hot, err := server.NewServerHotReloader(*configPath, &cfg)
-	if err != nil {
+	if _, err := server.NewServerHotReloader(*configPath, &cfg); err != nil {
 		return err
 	}
 	lifetime := ctx
@@ -237,7 +236,7 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 		return err
 	}
 	defer app.Close()
-	defer watchHostConfig(lifetime, logger, hot.Reload, app.ReloadLocalConfig)()
+	defer watchHostConfig(lifetime, logger, app.ReloadCredentials, app.ReloadLocalConfig)()
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err

@@ -3,11 +3,14 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/controlstreams"
@@ -16,16 +19,17 @@ import (
 	"github.com/cwj2001/cellglen/internal/sharedfs"
 )
 
-// ServerHotReloader pins the cluster, listener authority and initial role set.
+// ServerHotReloader pins the cluster and listener paths. Each controller
+// identity transition must be authorized by the previous validated role set.
 // Only an explicit signal reloads the local data-plane and governance fields.
 type ServerHotReloader struct {
 	Cert    *core.CertReloader
 	Keys    *core.APIKeySet
 	tcpCert *core.CertReloader
 
-	mu                      sync.Mutex
-	path, cluster, identity string
-	roles                   []controlstreams.RoleIdentity
+	mu            sync.Mutex
+	path, cluster string
+	roles         atomic.Pointer[controlstreams.IdentityTopologySnapshot]
 }
 
 // NewServerHotReloader binds the shared leaf before New constructs the node
@@ -35,13 +39,27 @@ func NewServerHotReloader(path string, cfg *Config) (*ServerHotReloader, error) 
 	if err != nil {
 		return nil, err
 	}
-	if cfg.ControllerIdentity == "" && len(cfg.ControllerIdentities) != 0 {
-		cfg.ControllerIdentity = cfg.ControllerIdentities[0].CommonName
+	cfg.defaultControllerIdentity()
+	roles := identityConfig(cfg)
+	if err := roles.ValidateRoles(); err != nil {
+		return nil, err
 	}
-	h := &ServerHotReloader{Keys: keys, path: path, cluster: cfg.ClusterID, identity: cfg.ControllerIdentity, roles: cfg.ControllerIdentities}
+	if len(roles.ControllerIdentities) > 0 && !controlstreams.AllowsName(roles.ControllerIdentities, cfg.ControllerIdentity) {
+		return nil, errors.New("controllerIdentity must be an allowed controller")
+	}
+	h := &ServerHotReloader{Keys: keys, path: path, cluster: cfg.ClusterID}
+	// The boot Config remains caller-owned. Never share mutable slices
+	// with a matcher that can be called concurrently by client transports.
+	roles.ControllerIdentities = slices.Clone(roles.ControllerIdentities)
+	roles.DataGatewayIdentities = slices.Clone(roles.DataGatewayIdentities)
+	roles.RevokedSerials = slices.Clone(roles.RevokedSerials)
+	if roles.MetricsIdentity != nil {
+		roles.MetricsIdentity = new(*roles.MetricsIdentity)
+	}
+	h.roles.Store(&roles)
 	if cfg.TLS != nil {
 		files := *cfg.TLS
-		match := controllerMatcher(cfg)
+		match := func(cert *x509.Certificate) bool { return h.roles.Load().ControllerMatches(cert) }
 		h.Cert, err = nodeagent.NewReloaderTLSWithRoles(&files, cfg.ControllerIdentity, match, match)
 		if err != nil {
 			return nil, err
@@ -64,7 +82,23 @@ func (h *ServerHotReloader) ValidAPIKey(values []string) bool {
 }
 
 func (h *ServerHotReloader) Reload() error {
-	return h.reload(nil)
+	return h.reload(true, nil)
+}
+
+// ReloadCredentials rotates files selected at startup, without pulling
+// operator policy into the periodic credential watcher.
+func (s *Server) ReloadCredentials() error {
+	if s.cfg.hot == nil {
+		return errors.New("controller hot reload unavailable")
+	}
+	return errors.Join(s.reloadVault(), s.cfg.hot.reload(false, nil))
+}
+
+func (s *Server) reloadVault() error {
+	if s.secrets != nil {
+		return s.secrets.ReloadKeyring()
+	}
+	return nil
 }
 
 // ReloadLocalConfig is the controller's SIGHUP path. Periodic credential
@@ -73,7 +107,7 @@ func (s *Server) ReloadLocalConfig() error {
 	if s.cfg.hot == nil {
 		return errors.New("controller hot reload unavailable")
 	}
-	return s.cfg.hot.reload(func(cfg Config) error {
+	return errors.Join(s.reloadVault(), s.cfg.hot.reload(true, func(cfg Config) error {
 		remote := len(s.cfg.Nodes) != 0 || s.cfg.NodeRegistry.enabled()
 		if remote != (len(cfg.Nodes) != 0 || cfg.NodeRegistry.enabled()) {
 			return errors.New("controller topology change requires explicit publication")
@@ -101,7 +135,7 @@ func (s *Server) ReloadLocalConfig() error {
 		}
 		commit()
 		return identityErr
-	})
+	}))
 }
 
 func (s *Server) reloadSharedFS(cfg *sharedfs.Config) error {
@@ -130,7 +164,7 @@ func (s *Server) reloadSharedFS(cfg *sharedfs.Config) error {
 	return nil
 }
 
-func (h *ServerHotReloader) reload(reloadPolicy func(Config) error) error {
+func (h *ServerHotReloader) reload(rotateRoles bool, reloadPolicy func(Config) error) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	data, err := core.ReadPrivateReloadFile(h.path)
@@ -146,15 +180,22 @@ func (h *ServerHotReloader) reload(reloadPolicy func(Config) error) error {
 	}
 	// Normalize validates both hashes before any credential is published.
 	cfg, err = NormalizeConfigFields(cfg)
-	if err != nil || cfg.ControllerIdentity != h.identity && !controlstreams.AllowsName(h.roles, cfg.ControllerIdentity) {
+	previous := h.roles.Load()
+	if err != nil || (len(previous.ControllerIdentities) != 0 || cfg.ControllerIdentity != "") &&
+		!controlstreams.AllowsName(previous.ControllerIdentities, cfg.ControllerIdentity) {
 		return errors.New("invalid controller reload configuration")
 	}
 	var tcpErr error
 	if h.tcpCert != nil {
 		tcpErr = h.tcpCert.Reload()
 	}
+	if rotateRoles {
+		next := identityConfig(&cfg)
+		h.roles.Store(&next)
+	}
 	if h.Cert != nil {
 		if err := h.Cert.Reload(); err != nil {
+			h.roles.Store(previous)
 			return errors.Join(err, tcpErr)
 		}
 	}

@@ -28,7 +28,10 @@ func (c *NodeRegistryConfig) validate(cfg *Config) error {
 	if c.PollIntervalSeconds < 0 || uint64(c.PollIntervalSeconds) > uint64((1<<63-1)/time.Second) {
 		return errors.New("nodeRegistry.pollIntervalSeconds must be non-negative and representable as a duration")
 	}
-	if c.Enabled && (cfg.TLS == nil || !validNodeRegistryID(cfg.ControllerIdentity) || strings.TrimSpace(cfg.ClusterID) == "") {
+	// Explicit roles are validated by NormalizeConfigFields, including a
+	// SPIFFE-only primary identity. Legacy single-role IDs retain the CN rule.
+	if c.Enabled && (cfg.TLS == nil || cfg.ControllerIdentity == "" ||
+		len(cfg.ControllerIdentities) == 0 && !validNodeRegistryID(cfg.ControllerIdentity) || strings.TrimSpace(cfg.ClusterID) == "") {
 		return errors.New("nodeRegistry requires TLS, a valid controllerIdentity and clusterId")
 	}
 	return nil

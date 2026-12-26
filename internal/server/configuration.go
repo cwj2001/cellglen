@@ -188,6 +188,9 @@ func PublishConfigurationWithOptions(ctx context.Context, cfg Config, expectedRe
 	if len(cfg.Nodes) == 0 {
 		return receipt, errors.New("configuration publication requires remote execution nodes")
 	}
+	if err := cfg.BindControllerTLS(); err != nil {
+		return receipt, err
+	}
 	if _, err = nodeagent.ClientTLS(*cfg.TLS, cfg.ControllerIdentity); err != nil {
 		return receipt, err
 	}

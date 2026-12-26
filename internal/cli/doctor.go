@@ -1014,7 +1014,11 @@ func executeControllerDoctor(dir, cfgPath, unitName string, env doctorEnv) docto
 	if cfg.TLS == nil {
 		add(doctorCheck{Name: "tls_material", Status: "fail", Required: true, Detail: "controller.json missing tls section", Fix: "Configure TLS in controller.json"})
 	} else {
-		add(checkDoctorTLSFiles("tls_material", *cfg.TLS, cfg.ControllerIdentity, env))
+		if err := cfg.BindControllerTLS(); err != nil {
+			add(doctorCheck{Name: "tls_material", Status: "fail", Required: true, Detail: "TLS identity does not match controller roles", Fix: "Check controller CN or SPIFFE URI SAN, key permissions and CA trust"})
+		} else {
+			add(checkDoctorTLSFiles("tls_material", *cfg.TLS, cfg.ControllerIdentity, env))
+		}
 	}
 
 	if cfg.PostgresDSNFile == "" && cfg.NodeRegistry != nil && cfg.NodeRegistry.Enabled && len(cfg.Nodes) == 0 {

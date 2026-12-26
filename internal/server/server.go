@@ -110,6 +110,9 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		return nil, err
 	}
 	if cfg.TLS != nil {
+		if err := cfg.BindControllerTLS(); err != nil {
+			return nil, err
+		}
 		if _, err = nodeagent.ClientTLS(*cfg.TLS, cfg.ControllerIdentity); err != nil {
 			return nil, err
 		}

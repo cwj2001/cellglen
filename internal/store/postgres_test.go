@@ -345,6 +345,7 @@ func TestPostgresFreshSchemaTables(t *testing.T) {
 		"cluster_nodes",
 		"cluster_policy_metadata",
 		"configuration_publications",
+		"identity_bootstrap",
 		"identity_topology_stream",
 		"managed_template_names",
 		"managed_template_node_work",

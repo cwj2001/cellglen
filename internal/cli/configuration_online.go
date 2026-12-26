@@ -41,6 +41,9 @@ func publishControllerConfig(ctx context.Context, cfg server.Config, controllerU
 	if cfg.TLS == nil {
 		return receipt, errors.New("online publication requires controller mTLS credentials")
 	}
+	if err := cfg.BindControllerTLS(); err != nil {
+		return receipt, err
+	}
 	payload, err := server.NewOnlineConfigurationRequest(cfg, expectedRevision)
 	if err != nil {
 		return receipt, err
