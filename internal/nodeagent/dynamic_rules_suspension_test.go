@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/keyring"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -126,9 +129,9 @@ func TestDynamicRulesAutoPauseDemotionAndWake(t *testing.T) {
 				t.Fatal("demotion without RAM credentials changed the frozen envelope")
 			}
 			checkRulesSession(t, h.agent, i.ID, "")
-			loaded := h.agent.dynamicRulesKey
+			broker := h.agent.egressBroker.broker
 			h.stop()
-			if _, err := loaded.Seal(nil, nil); err == nil {
+			if broker.HasEnvelopeKey() {
 				t.Fatal("shutdown left the keyring usable")
 			}
 			// The frozen v1 journal stays usable when the node returns with a
@@ -163,6 +166,145 @@ func TestDynamicRulesAutoPauseDemotionAndWake(t *testing.T) {
 	}
 }
 
+func TestDynamicRulesKeyHotReload(t *testing.T) {
+	ctx := t.Context()
+	h, base := autoPauseHarness(t, 12000, 12003)
+	e := &struct {
+		*suspensionStateEngine
+		rulesPolicy
+	}{base, rulesPolicy{}}
+	path := filepath.Join(t.TempDir(), "rules.key")
+	staged := path + ".next"
+	h.cfg.DynamicRulesKeyFile = path
+	legacy := bytes.Repeat([]byte{0x29}, keyring.KeySize)
+	mustOK(t, os.WriteFile(path, legacy, 0600))
+	startRemoteSuspensionHarness(t, h, e, true)
+	a := h.agent
+	h.cfg.DynamicRulesKeyFile = path + ".other"
+
+	keys := map[string]string{
+		"retained": hex.EncodeToString(legacy),
+		"current":  strings.Repeat("76", keyring.KeySize),
+		"next":     strings.Repeat("ab", keyring.KeySize),
+	}
+	keyFile := func(active string, ids ...string) []byte {
+		selected := make(map[string]string, len(ids))
+		for _, id := range ids {
+			selected[id] = keys[id]
+		}
+		return fixtureJSON(t, map[string]any{"activeKeyId": active, "keys": selected})
+	}
+	replaceFile := func(data []byte) {
+		t.Helper()
+		mustOK(t, os.WriteFile(staged, data, 0600))
+		mustOK(t, os.Rename(staged, path))
+	}
+
+	i, err := a.Create(ctx, rulesRequest(h))
+	mustOK(t, err)
+	checkActiveKey := func(active string, envelope []byte) {
+		t.Helper()
+		only, err := keyring.Parse(keyFile(active, active), bytes.TrimSpace, 2*keyring.KeySize)
+		mustOK(t, err)
+		defer only.Clear()
+		routes, err := egressbroker.OpenDynamicRoutesWithKeyring(only, h.cfg.ClusterID, i.ID, envelope)
+		mustOK(t, err)
+		defer egressbroker.ClearDynamicRoutes(routes)
+		if len(routes) != 1 || string(routes[0].Headers["X-Api-Key"]) != rulesSecret {
+			t.Fatal("new active key did not seal the sandbox's rules")
+		}
+	}
+
+	_, err = a.Suspend(ctx, i.ID, "resident", "legacy-freeze")
+	mustOK(t, err)
+	frozen, err := a.suspension(i.ID)
+	mustOK(t, err)
+	routes, err := egressbroker.OpenDynamicRoutes(legacy, h.cfg.ClusterID, i.ID, frozen.SealedDynamicRoutes)
+	mustOK(t, err)
+	egressbroker.ClearDynamicRoutes(routes)
+
+	current := keyFile("current", "retained", "current")
+	replaceFile(current)
+	mustOK(t, a.ReloadDynamicRulesKey())
+	_, err = a.Resume(ctx, i.ID, "wake-legacy")
+	mustOK(t, err)
+	checkRulesSession(t, a, i.ID, rulesSecret)
+	_, err = a.Suspend(ctx, i.ID, "resident", "current-freeze")
+	mustOK(t, err)
+	frozen, err = a.suspension(i.ID)
+	mustOK(t, err)
+	checkActiveKey("current", frozen.SealedDynamicRoutes)
+
+	const secretMarker = "private-fixture-marker"
+	replaceFile([]byte(`{"activeKeyId":"` + secretMarker + `"}`))
+	if err := a.ReloadDynamicRulesKey(); err == nil || strings.Contains(err.Error(), path) || strings.Contains(err.Error(), secretMarker) {
+		t.Fatal("corrupt key file did not return a redacted error")
+	}
+	_, err = a.Resume(ctx, i.ID, "wake-current")
+	mustOK(t, err)
+	checkRulesSession(t, a, i.ID, rulesSecret)
+	stillCurrent := suspensionRecord{Origin: "ready"}
+	mustOK(t, a.sealSuspensionRoutes(i.ID, &stillCurrent))
+	checkActiveKey("current", stillCurrent.SealedDynamicRoutes)
+
+	replaceFile(current)
+	mustOK(t, os.WriteFile(staged, keyFile("next", "retained", "current", "next"), 0600))
+	var workers sync.WaitGroup
+	start := make(chan struct{})
+	for range 4 {
+		workers.Go(func() {
+			<-start
+			for range 16 {
+				if err := a.ReloadDynamicRulesKey(); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+		workers.Go(func() {
+			<-start
+			for range 16 {
+				r := suspensionRecord{Origin: "ready"}
+				if err := a.sealSuspensionRoutes(i.ID, &r); err != nil || len(r.SealedDynamicRoutes) == 0 {
+					t.Error("concurrent reload lost the active seal key")
+					return
+				}
+				if err := a.restoreSealedDynamicRoutes(i.ID, nil, r.SealedDynamicRoutes); err != nil {
+					t.Error("concurrent reload lost a retained open key")
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	renameErr := os.Rename(staged, path)
+	reloadErr := a.ReloadDynamicRulesKey()
+	workers.Wait()
+	mustOK(t, renameErr)
+	mustOK(t, reloadErr)
+	latest := suspensionRecord{Origin: "ready"}
+	mustOK(t, a.sealSuspensionRoutes(i.ID, &latest))
+	checkActiveKey("next", latest.SealedDynamicRoutes)
+	mustOK(t, a.Remove(ctx, i.ID))
+
+	closing := make(chan struct{})
+	for range 4 {
+		workers.Go(func() {
+			<-closing
+			if err := a.ReloadDynamicRulesKey(); err != nil && !errors.Is(err, net.ErrClosed) {
+				t.Error(err)
+			}
+		})
+	}
+	close(closing)
+	closeErr := a.Close()
+	workers.Wait()
+	mustOK(t, closeErr)
+	if err := a.ReloadDynamicRulesKey(); !errors.Is(err, net.ErrClosed) || a.egressBroker.broker.HasEnvelopeKey() {
+		t.Fatal("reload republished keys after shutdown")
+	}
+}
+
 func TestDynamicRulesWakeFailsClosed(t *testing.T) {
 	for _, tc := range []struct{ level, phase, fault string }{
 		{"resident", "paused", "missing"}, {"hibernate", "hibernated", "missing"},
@@ -178,6 +320,10 @@ func TestDynamicRulesWakeFailsClosed(t *testing.T) {
 			key := bytes.Repeat([]byte{0x42}, 32)
 			h.cfg.DynamicRulesKey = key
 			startRemoteSuspensionHarness(t, h, e, true)
+			if h.agent.cfg.DynamicRulesKey != nil {
+				t.Fatal("agent configuration retained unsealed key material")
+			}
+			mustOK(t, h.agent.ReloadDynamicRulesKey())
 			i, err := h.agent.Create(ctx, rulesRequest(h))
 			mustOK(t, err)
 			_, err = h.agent.Suspend(ctx, i.ID, tc.level, "sleep")

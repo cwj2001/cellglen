@@ -17,6 +17,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress/nflog"
 	"github.com/cwj2001/cellglen/internal/egressaudit"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/keyring"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -332,7 +333,7 @@ func (a *Agent) recordBrokerAuditEvent(ev egressbroker.AuditEvent) {
 	_, _ = ea.store.Put(putCtx, rec)
 }
 
-func (a *Agent) startEgressBroker(parent context.Context) error {
+func (a *Agent) startEgressBroker(parent context.Context, ring *keyring.Ring) error {
 	hardProt, topoProt, err := a.brokerProtected()
 	if err != nil {
 		return err
@@ -358,7 +359,7 @@ func (a *Agent) startEgressBroker(parent context.Context) error {
 		Clock:             a.wallTime,
 		AllowEmptyRoutes:  allowEmpty,
 
-		EnvelopeKeyring:          a.dynamicRulesKey,
+		EnvelopeKeyring:          ring,
 		StreamCredentialProvider: provider,
 	})
 	if err != nil {
@@ -472,10 +473,11 @@ func (a *Agent) restoreSealedDynamicRoutes(sandboxID string, staticRoutes []stri
 	if len(sealed) == 0 {
 		return nil
 	}
-	if a.dynamicRulesKey == nil {
+	b := a.egressBroker
+	if b == nil || b.broker == nil || !b.broker.HasEnvelopeKey() {
 		return errors.New("dynamic rules key unavailable")
 	}
-	dyn, err := egressbroker.OpenDynamicRoutesWithKeyring(a.dynamicRulesKey, a.cfg.ClusterID, sandboxID, sealed)
+	dyn, err := b.broker.OpenDynamicRoutes(sandboxID, sealed)
 	if err != nil {
 		return err
 	}

@@ -9,7 +9,6 @@ import (
 	"github.com/cwj2001/cellglen/internal/dirsync"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
-	"github.com/cwj2001/cellglen/internal/keyring"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/sharedfs"
@@ -44,7 +43,7 @@ type Agent struct {
 	controllerFence              chan struct{}
 	bootFencePending             bool // Guarded by mu after publication.
 	rebootDetected               bool
-	dynamicRulesKey              *keyring.Ring
+	dynamicRulesReloadMu         sync.Mutex // Serializes file reads through publication.
 	conditionMu                  sync.Mutex
 	kvmProbe, helperProbe        func() error
 	conditionSince               map[string]time.Time
@@ -223,7 +222,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	}
 	a := &Agent{cfg: c, engine: e, resources: r, journal: j, storageBindings: bindings, active: make(map[string]bool), restoreRefs: make(map[string]int), heartbeatTransport: t, guestTransport: newGuestTransport(c.MaxConcurrentGuestRequests), templates: templates, templateList: templateList, hasCatalog: hasCatalog}
 	a.streams = streams
-	a.cfg.DynamicRulesKey = nil // The agent retains only its private, wipeable copy.
+	a.cfg.DynamicRulesKey = nil // Only the broker retains a private key copy.
 	a.sharedFSExports = c.sharedFSExports()
 	a.starts.init(c)
 	a.redMetrics.Store(&observability.REDMetrics{})
@@ -331,14 +330,11 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	if templateStore != nil {
 		a.templateCtx, a.stopTemplates = context.WithCancel(ctx)
 	}
-	if a.dynamicRulesKey, err = loadDynamicRulesKey(c); err == nil {
-		err = a.startEgressBroker(ctx)
+	ring, err := loadDynamicRulesKey(c)
+	if err == nil {
+		err = a.startEgressBroker(ctx, ring)
+		ring.Clear()
 	}
-	defer func() {
-		if resultErr != nil {
-			a.dynamicRulesKey.Clear()
-		}
-	}()
 	if err != nil {
 		cancel()
 		a.stopVolumePublish()
@@ -448,6 +444,42 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	a.wg.Add(1)
 	go a.expiry(ctx)
 	return a, nil
+}
+
+// ReloadDynamicRulesKey rereads the startup key file. Without a file, or if
+// loading fails, it leaves the broker's current keys in place.
+func (a *Agent) ReloadDynamicRulesKey() error {
+	path := a.cfg.DynamicRulesKeyFile
+	if path == "" {
+		return nil
+	}
+	// Serialize the read as well as the swap so a slow read cannot publish
+	// an older file after another reload has published its replacement.
+	a.dynamicRulesReloadMu.Lock()
+	defer a.dynamicRulesReloadMu.Unlock()
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return net.ErrClosed
+	}
+	a.wg.Add(1)
+	a.mu.Unlock()
+	defer a.wg.Done()
+
+	ring, err := loadDynamicRulesKey(Config{DynamicRulesKeyFile: path})
+	if err != nil {
+		return errors.New("cannot reload dynamic rules key file")
+	}
+	defer ring.Clear()
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return net.ErrClosed
+	}
+	a.egressBroker.broker.ReloadEnvelopeKeyring(ring)
+	return nil
 }
 
 // ReloadSharedFS publishes only export names and access modes, and only after
@@ -987,7 +1019,6 @@ func (a *Agent) Close() error {
 			a.stopVolumePublish()
 		}
 		a.drainControllerFence()
-		a.dynamicRulesKey.Clear()
 		a.rangeReaders.Range(func(id, _ any) bool {
 			a.closeRemoteRangeReader(id.(string))
 			return true

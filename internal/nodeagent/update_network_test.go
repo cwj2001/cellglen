@@ -131,7 +131,7 @@ func TestDynamicCredentialsAndRuntimeUpdateNetwork(t *testing.T) {
 
 	h.agent.mu.Lock()
 	h.agent.stopEgressBroker()
-	mustOK(t, h.agent.startEgressBroker(h.agent.lifeCtx))
+	mustOK(t, h.agent.startEgressBroker(h.agent.lifeCtx, nil))
 	h.agent.stopEgressDNS()
 	h.agent.egressDNS = newEgressDNSRuntime(h.agent.lifeCtx)
 	h.agent.engine = eng

@@ -336,8 +336,11 @@ func serveNodeAgentConfig(ctx context.Context, path string) error {
 	}
 	defer agent.Close()
 	agent.InitHardware()
-	defer watchHostConfig(ctx, slog.Default(), cert.Reload, func() error {
-		return errors.Join(cert.Reload(), reloadNodeSharedFS(path, c, agent))
+	rotate := func() error {
+		return errors.Join(cert.Reload(), agent.ReloadDynamicRulesKey())
+	}
+	defer watchHostConfig(ctx, slog.Default(), rotate, func() error {
+		return errors.Join(rotate(), reloadNodeSharedFS(path, c, agent))
 	})()
 	return agent.Run(ctx)
 }
