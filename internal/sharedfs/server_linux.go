@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path"
@@ -41,10 +42,13 @@ func pinExport(c ExportConfig, check func(*export) error) (*export, error) {
 		return nil, errors.Join(err, e.close())
 	}
 	if e.quota == nil {
-		e.quota = &QuotaTracker{maxBytes: c.MaxBytes, maxInodes: c.MaxInodes}
+		e.quota = &QuotaTracker{maxBytes: c.MaxBytes, maxInodes: c.MaxInodes, external: c.QuotaMode == "external"}
 	}
 	if !c.ReadOnly {
 		e.quota.open = make(map[uint64]int)
+		if e.quota.external {
+			return e, nil
+		}
 		tree := grant{export: e, root: e.root}
 		if err := tree.scan(".", 0, 0, true); err != nil {
 			return nil, errors.Join(err, e.close())
@@ -451,7 +455,7 @@ func (c *stream) dispatch(r request, b *message) error {
 			return err
 		}
 		if n > 0 {
-			c.quota.resize(st.Size, max(st.Size, r.offset+int64(n)))
+			c.quota.charge(max(0, r.offset+int64(n)-st.Size), 0)
 		}
 		b.u32(uint32(n))
 	case opMkdir:
@@ -472,7 +476,7 @@ func (c *stream) dispatch(r request, b *message) error {
 		if err := unix.Mkdirat(fd, path.Base(p), r.mode&0777); err != nil {
 			return err
 		}
-		c.quota.inodes++
+		c.quota.charge(0, 1)
 		e, err := c.lstat(p)
 		if err != nil {
 			return err
@@ -483,12 +487,41 @@ func (c *stream) dispatch(r request, b *message) error {
 	case opFsync:
 		return unix.Fsync(h.fd)
 	case opStatfs:
+		if c.cfg.QuotaMode == "external" {
+			return c.storageStats(b)
+		}
 		b.fixed(c.quota.statfs(c.readOnly))
 	case opRelease:
 		return c.release(r.handle)
 	default:
 		return unix.ENOSYS
 	}
+	return nil
+}
+
+// Report storage capacity for a delegated quota rather than the unused local
+// limits. Clamp large network filesystem counters to the signed wire fields.
+func (g *grant) storageStats(b *message) error {
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(g.root, &fs); err != nil {
+		return err
+	}
+	if fs.Frsize <= 0 {
+		return unix.EIO
+	}
+	block := uint64(fs.Frsize)
+	capacity := func(blocks uint64) int64 {
+		if blocks > math.MaxInt64/block {
+			return math.MaxInt64
+		}
+		return int64(blocks * block)
+	}
+	stats := StatFS{Bytes: capacity(fs.Blocks), Inodes: int64(min(fs.Files, math.MaxInt64))}
+	if !g.readOnly {
+		stats.FreeBytes = capacity(fs.Bavail)
+		stats.FreeInodes = int64(min(fs.Ffree, math.MaxInt64))
+	}
+	b.fixed(stats)
 	return nil
 }
 
@@ -556,7 +589,7 @@ func (c *stream) open(r request, b *message) error {
 		if err != nil {
 			return err
 		}
-		c.quota.inodes++
+		c.quota.charge(0, 1)
 		st, err = statFD(fd)
 	case err != nil:
 		return err
@@ -582,7 +615,7 @@ func (c *stream) open(r request, b *message) error {
 	}
 	c.next++
 	c.handles[c.next] = handle{fd: fd, ino: st.Ino, appendMode: r.flags&OpenFlagAppend != 0}
-	if c.quota.open != nil {
+	if c.quota.open != nil && !c.quota.external {
 		c.quota.open[st.Ino]++
 	}
 	c.quota.openFiles++
@@ -598,7 +631,7 @@ func (c *stream) release(id uint64) error {
 	delete(c.handles, id)
 	q := c.quota
 	q.openFiles--
-	if q.open != nil {
+	if q.open != nil && !q.external {
 		q.open[h.ino]--
 		if q.open[h.ino] == 0 {
 			delete(q.open, h.ino)
@@ -620,7 +653,7 @@ func (c *stream) truncate(fd int, old, size int64) error {
 	if err := unix.Ftruncate(fd, size); err != nil {
 		return err
 	}
-	c.quota.resize(old, size)
+	c.quota.charge(size-old, 0)
 	return nil
 }
 
