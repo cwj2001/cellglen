@@ -92,6 +92,7 @@ type Agent struct {
 	streams                      *agentStreams
 	runtimePolicy                nodeRuntimePolicy
 	heartbeatTransport           *http.Transport
+	heartbeatWake                chan struct{}
 	guestTransport               *guestTransport
 	expiryCancel                 context.CancelFunc
 	policy                       NodePolicy
@@ -329,6 +330,9 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	a.lifeCtx = ctx
 	a.volumePublishCtx, a.stopVolumePublish = context.WithCancel(context.WithoutCancel(ctx))
 	a.controllerFence = make(chan struct{}, 1)
+	if !local {
+		a.heartbeatWake = make(chan struct{}, 1)
+	}
 	if templateStore != nil {
 		a.templateCtx, a.stopTemplates = context.WithCancel(ctx)
 	}
@@ -946,6 +950,15 @@ func (a *Agent) heartbeat(ctx context.Context) {
 	a.sendHeartbeat(observability.WithUnsampledTrace(ctx), b)
 }
 
+// Renewal runs under a sandbox lock. Let the heartbeat worker verify the
+// next reachable controller without waiting here or replaying the mutation.
+func (a *Agent) wakeHeartbeat() {
+	select {
+	case a.heartbeatWake <- struct{}{}:
+	default:
+	}
+}
+
 func (a *Agent) newHTTPServer() (*http.Server, error) {
 	tc, err := tlsMaterial(a.cfg.TLS, a.cfg.ID)
 	if err != nil {
@@ -988,9 +1001,10 @@ func (a *Agent) Run(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				timer.Reset(interval - interval/10 + rand.N(interval/5+1))
-				a.heartbeat(ctx)
+			case <-a.heartbeatWake:
 			}
+			timer.Reset(interval - interval/10 + rand.N(interval/5+1))
+			a.heartbeat(ctx)
 		}
 	}()
 	done := make(chan error, 1)
