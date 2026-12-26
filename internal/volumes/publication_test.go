@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,7 +26,9 @@ func (b testObjectBroker) InspectNodeVolume(ctx context.Context, id string) (Vol
 	if err != nil {
 		return Volume{}, nil, err
 	}
-	leases, err := b.Store.ListNodeAttachments(ctx, b.node)
+	leases, err := b.Store.ListAttachments(ctx, id)
+	v.FenceToken = 0
+	leases = slices.DeleteFunc(leases, func(a Attachment) bool { return a.NodeID != b.node })
 	return v, leases, err
 }
 
@@ -280,8 +283,12 @@ func TestObjectManifestRetryAcrossRestart(t *testing.T) {
 			requireOK(t, err)
 			writeBlock(t, stage, 0, "pending")
 			client.interrupt = true
-			requireError(t, m.SyncAndRelease(ctx, stage), context.DeadlineExceeded)
-			pending := stage.stage.pending.head
+			var pending ObjectManifestRef
+			_, err = m.CommitStage(ctx, stage, func(ref ObjectManifestRef) error {
+				pending = ref
+				return nil
+			})
+			requireError(t, err, context.DeadlineExceeded)
 			requireOK(t, stage.Close())
 			client.interrupt = false
 			d := objectForTest(t, client)
@@ -289,19 +296,29 @@ func TestObjectManifestRetryAcrossRestart(t *testing.T) {
 			stage, err = restarted.RecoverStage(ctx, a, filepath.Dir(stage.HostPath))
 			requireOK(t, err)
 			defer stage.Release()
+			onPrepared := func(ref ObjectManifestRef) error {
+				if ref != pending {
+					t.Fatalf("retry proposed a different manifest: got %+v, want %+v", ref, pending)
+				}
+				return nil
+			}
 			if changed {
 				writeBlock(t, stage, 0, "different")
-				requireError(t, restarted.SyncAndRelease(ctx, stage), ErrPreconditionFailed)
+				_, err := restarted.CommitStage(ctx, stage, onPrepared)
+				requireError(t, err, ErrPreconditionFailed)
 				checkBlock(t, stage, 0, "different")
 				checkBlock(t, stageImage(t, d, v, a.FenceToken), 0, "\x00")
 				return
 			}
-			requireOK(t, restarted.SyncAndRelease(ctx, stage))
+			ref, err := restarted.CommitStage(ctx, stage, onPrepared)
+			requireOK(t, err)
 			head, _, err := d.readHead(ctx, v.ID)
 			requireOK(t, err)
-			if head != pending {
+			if ref != pending || head.objectRef() != pending {
 				t.Fatal("retry did not reference the original immutable manifest")
 			}
+			checkBlock(t, stage, 0, "pending")
+			requireOK(t, restarted.DiscardStage(ctx, stage))
 			checkBlock(t, stageImage(t, d, v, a.FenceToken), 0, "pending")
 		})
 	}

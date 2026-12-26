@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"slices"
 	"time"
 )
 
@@ -54,6 +55,11 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 }
 
 func (m *Manager) now() time.Time { return m.clock().UTC() }
+
+func (m *Manager) IsObjectStore() bool {
+	_, ok := m.driver.(*ObjectStoreDriver)
+	return ok
+}
 
 func (m *Manager) Create(ctx context.Context, spec VolumeSpec) (Volume, error) {
 	if err := ValidateVolumeSpec(spec); err != nil {
@@ -244,6 +250,23 @@ func (m *Manager) Stage(ctx context.Context, id string, token uint64, targetDir 
 	if m.driver == nil {
 		return nil, ErrUnsupportedState
 	}
+	return m.stage(ctx, id, token, func(v Volume) (*StagedVolume, error) {
+		return m.driver.Stage(ctx, v, token, targetDir)
+	})
+}
+
+// StagePinned creates a working copy only if the current object head matches pin.
+func (m *Manager) StagePinned(ctx context.Context, id string, token uint64, targetDir string, pin PinnedObjectManifest) (*StagedVolume, error) {
+	d, ok := m.driver.(*ObjectStoreDriver)
+	if !ok {
+		return nil, ErrUnsupportedState
+	}
+	return m.stage(ctx, id, token, func(v Volume) (*StagedVolume, error) {
+		return d.StagePinned(ctx, v, token, targetDir, pin)
+	})
+}
+
+func (m *Manager) stage(ctx context.Context, id string, token uint64, create func(Volume) (*StagedVolume, error)) (*StagedVolume, error) {
 	var staged *StagedVolume
 	err := m.withObjectVolume(ctx, id, func(v Volume, read func() ([]Attachment, error)) error {
 		a, err := m.activeLease(token, read)
@@ -253,7 +276,7 @@ func (m *Manager) Stage(ctx context.Context, id string, token uint64, targetDir 
 		if a.State == AttachmentStateDetaching {
 			return ErrUnsupportedState
 		}
-		staged, err = m.driver.Stage(ctx, v, token, targetDir)
+		staged, err = create(v)
 		if err == nil {
 			staged.ReadOnly = a.ReadOnly
 		}
@@ -291,6 +314,103 @@ func (m *Manager) RecoverStage(ctx context.Context, a Attachment, targetDir stri
 	return staged, err
 }
 
+// ReadCommittedHead resolves an uncertain object commit under the exact binding.
+// A broker may redact the volume's fence token; only the attachment is authority.
+func (m *Manager) ReadCommittedHead(ctx context.Context, id, sandboxID, nodeID string, token uint64) (ObjectManifestRef, uint64, error) {
+	d, ok := m.driver.(*ObjectStoreDriver)
+	if !ok {
+		return ObjectManifestRef{}, 0, ErrUnsupportedState
+	}
+	if err := validateBinding(id, sandboxID); err != nil {
+		return ObjectManifestRef{}, 0, err
+	}
+	if err := ValidateNodeID(nodeID); err != nil {
+		return ObjectManifestRef{}, 0, err
+	}
+	if token == 0 {
+		return ObjectManifestRef{}, 0, ErrStaleFenceToken
+	}
+	var head VolumeHead
+	err := m.withObjectVolume(ctx, id, func(v Volume, read func() ([]Attachment, error)) error {
+		leases, err := read()
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(leases, func(a Attachment) bool {
+			return a.VolumeID == id && a.SandboxID == sandboxID && a.NodeID == nodeID && a.FenceToken == token &&
+				(a.State == AttachmentStateSuspendedBound || (a.State == AttachmentStateAttached && a.LeaseExpiresAt.After(m.now())))
+		}) {
+			return ErrStaleFenceToken
+		}
+		head, _, err = d.readHead(ctx, id)
+		if err != nil {
+			return err
+		}
+		if head.SizeBytes != v.SizeMiB*mib {
+			return ErrCorrupt
+		}
+		if head.FenceToken > token {
+			return ErrStaleFenceToken
+		}
+		return nil
+	})
+	if err != nil {
+		return ObjectManifestRef{}, 0, err
+	}
+	return head.objectRef(), head.FenceToken, nil
+}
+
+// CommitStage commits an object-backed working copy without releasing it.
+// Stop guest I/O before calling. onPrepared durably records the proposed reference
+// before any mutable head write; it may be called again on a retry.
+func (m *Manager) CommitStage(ctx context.Context, staged *StagedVolume, onPrepared func(ObjectManifestRef) error) (ObjectManifestRef, error) {
+	d, ok := m.driver.(*ObjectStoreDriver)
+	if !ok {
+		return ObjectManifestRef{}, ErrUnsupportedState
+	}
+	if staged == nil {
+		return ObjectManifestRef{}, invalid("stage")
+	}
+	checked := false
+	var ref ObjectManifestRef
+	err := m.withObjectVolume(ctx, staged.VolumeID, func(_ Volume, read func() ([]Attachment, error)) error {
+		checked = true
+		a, err := m.activeLease(staged.FenceToken, read)
+		if err != nil {
+			return err
+		}
+		if a.State != AttachmentStateAttached {
+			return ErrUnsupportedState
+		}
+		publish := d.putHead
+		if broker, ok := m.store.(ObjectBroker); ok {
+			publish = func(ctx context.Context, head VolumeHead, etag string) error {
+				return broker.PublishHead(ctx, a.VolumeID, a.SandboxID, a.FenceToken, HeadPublication{
+					ExpectedHeadETag: etag, BaseGeneration: head.Generation - 1,
+					ManifestSHA256: head.ManifestSHA256, ImageSHA256: head.ImageSHA256,
+				})
+			}
+		}
+		ref, err = d.commitStage(ctx, staged, a.ReadOnly, onPrepared, publish)
+		return err
+	})
+	if !checked && errors.Is(err, ErrNotFound) {
+		return ObjectManifestRef{}, ErrStaleFenceToken
+	}
+	return ref, err
+}
+
+// DiscardStage removes only the local working copy. For split commit, call it
+// only after durably recording the committed reference or deciding to abort.
+func (m *Manager) DiscardStage(ctx context.Context, staged *StagedVolume) error {
+	if d, ok := m.driver.(interface {
+		AbortStage(context.Context, *StagedVolume) error
+	}); ok {
+		return d.AbortStage(ctx, staged)
+	}
+	return staged.Release()
+}
+
 // SyncAndRelease consumes the working copy, not the lease. A retryable
 // failure leaves the stage intact. Read-only and fenced copies are discarded.
 func (m *Manager) SyncAndRelease(ctx context.Context, staged *StagedVolume) error {
@@ -299,6 +419,13 @@ func (m *Manager) SyncAndRelease(ctx context.Context, staged *StagedVolume) erro
 	}
 	if staged == nil {
 		return invalid("stage")
+	}
+	if m.IsObjectStore() {
+		_, err := m.CommitStage(ctx, staged, nil)
+		if err == nil || errors.Is(err, ErrStaleFenceToken) {
+			return errors.Join(err, m.DiscardStage(ctx, staged))
+		}
+		return err
 	}
 	checked := false
 	err := m.withObjectVolume(ctx, staged.VolumeID, func(_ Volume, read func() ([]Attachment, error)) error {
@@ -313,17 +440,8 @@ func (m *Manager) SyncAndRelease(ctx context.Context, staged *StagedVolume) erro
 		if a.ReadOnly {
 			return m.AbortStage(ctx, staged)
 		}
-		if broker, ok := m.store.(ObjectBroker); ok {
-			d, ok := m.driver.(*ObjectStoreDriver)
-			if !ok {
-				return ErrUnsupportedState
-			}
-			return d.syncAndRelease(ctx, staged, func(ctx context.Context, head VolumeHead, etag string) error {
-				return broker.PublishHead(ctx, a.VolumeID, a.SandboxID, a.FenceToken, HeadPublication{
-					ExpectedHeadETag: etag, BaseGeneration: head.Generation - 1,
-					ManifestSHA256: head.ManifestSHA256, ImageSHA256: head.ImageSHA256,
-				})
-			})
+		if _, brokered := m.store.(ObjectBroker); brokered {
+			return ErrUnsupportedState
 		}
 		return m.driver.SyncAndRelease(ctx, staged)
 	})
@@ -334,10 +452,5 @@ func (m *Manager) SyncAndRelease(ctx context.Context, staged *StagedVolume) erro
 }
 
 func (m *Manager) AbortStage(ctx context.Context, staged *StagedVolume) error {
-	if d, ok := m.driver.(interface {
-		AbortStage(context.Context, *StagedVolume) error
-	}); ok {
-		return d.AbortStage(ctx, staged)
-	}
-	return staged.Release()
+	return m.DiscardStage(ctx, staged)
 }

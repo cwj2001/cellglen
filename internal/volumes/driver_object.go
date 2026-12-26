@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,10 +15,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -53,6 +56,13 @@ type VolumeHead struct {
 	ImageSHA256    string    `json:"image_sha256"`
 	Deleted        bool      `json:"deleted"`
 	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+func (h VolumeHead) objectRef() ObjectManifestRef {
+	return ObjectManifestRef{
+		ManifestKey: h.ManifestKey, ManifestSHA256: h.ManifestSHA256, ImageSHA256: h.ImageSHA256,
+		SizeBytes: h.SizeBytes, Generation: h.Generation,
+	}
 }
 
 type VolumeManifest struct {
@@ -148,7 +158,8 @@ func (d *ObjectStoreDriver) readHead(ctx context.Context, id string) (VolumeHead
 	}
 	var head VolumeHead
 	if json.Unmarshal(data, &head) != nil || etag == "" || head.Version != 1 || head.VolumeID != id || head.Generation == 0 ||
-		head.SizeBytes%mib != 0 || ValidateSizeMiB(head.SizeBytes/mib) != nil || len(head.ImageSHA256) != 64 ||
+		head.SizeBytes%mib != 0 || ValidateSizeMiB(head.SizeBytes/mib) != nil ||
+		!objectDigest(head.ManifestSHA256) || !objectDigest(head.ImageSHA256) ||
 		head.ManifestKey != manifestKey(prefix, head.FenceToken, head.Generation) {
 		return VolumeHead{}, "", fmt.Errorf("%w: invalid head", ErrCorrupt)
 	}
@@ -226,6 +237,20 @@ func (d *ObjectStoreDriver) Provision(ctx context.Context, v Volume) error {
 }
 
 func (d *ObjectStoreDriver) Stage(ctx context.Context, v Volume, token uint64, targetDir string) (*StagedVolume, error) {
+	return d.stage(ctx, v, token, targetDir, nil)
+}
+
+func (d *ObjectStoreDriver) StagePinned(ctx context.Context, v Volume, token uint64, targetDir string, pin PinnedObjectManifest) (*StagedVolume, error) {
+	if !strings.HasPrefix(pin.ManifestKey, d.prefix(v.ID)+"manifests/") ||
+		pin.ManifestKey != path.Clean(pin.ManifestKey) || strings.ContainsRune(pin.ManifestKey, '\\') ||
+		strings.IndexFunc(pin.ManifestKey, unicode.IsControl) >= 0 ||
+		!objectDigest(pin.ManifestSHA256) || !objectDigest(pin.ImageSHA256) || pin.SizeBytes <= 0 || pin.SizeBytes%mib != 0 {
+		return nil, invalid("object manifest pin")
+	}
+	return d.stage(ctx, v, token, targetDir, &pin)
+}
+
+func (d *ObjectStoreDriver) stage(ctx context.Context, v Volume, token uint64, targetDir string, pin *PinnedObjectManifest) (*StagedVolume, error) {
 	dir, err := stageDir(v.ID, token, targetDir)
 	if err != nil {
 		return nil, err
@@ -245,9 +270,20 @@ func (d *ObjectStoreDriver) Stage(ctx context.Context, v Volume, token uint64, t
 	if v.SizeMiB != 0 && v.SizeMiB != head.SizeBytes/mib {
 		return nil, ErrCorrupt
 	}
+	if pin != nil && (head.ManifestKey != pin.ManifestKey || head.ManifestSHA256 != pin.ManifestSHA256 ||
+		head.ImageSHA256 != pin.ImageSHA256 || head.SizeBytes != pin.SizeBytes) {
+		return nil, ErrPreconditionFailed
+	}
 	m, err := d.readManifest(ctx, head)
 	if err != nil {
 		return nil, err
+	}
+	if pin != nil {
+		staged, err := d.restorePinned(ctx, dir, head, etag, m, token)
+		if err == nil {
+			dir = nil // owned by staged
+		}
+		return staged, err
 	}
 	staged, err := openStage(d, dir, v.ID, token, head.SizeBytes, os.O_CREATE|os.O_EXCL)
 	if err != nil {
@@ -256,11 +292,66 @@ func (d *ObjectStoreDriver) Stage(ctx context.Context, v Volume, token uint64, t
 	dir = nil // owned by staged
 	h := staged.stage
 	h.setObjectBase(m, etag)
-	staged.Generation, staged.ImageSHA256 = m.Generation, m.ImageSHA256
+	staged.setObjectRef(head.objectRef())
 	if err := d.restore(ctx, h); err != nil {
 		return nil, errors.Join(err, staged.Release())
 	}
 	return staged, nil
+}
+
+// restorePinned never exposes an incomplete image under the name recovery uses.
+// It takes ownership of dir and the renamed file only on success.
+func (d *ObjectStoreDriver) restorePinned(ctx context.Context, dir *os.File, head VolumeHead, etag string, m *VolumeManifest, token uint64) (*StagedVolume, error) {
+	temp := pinnedStagePrefix + stageStem(m.VolumeID, token) + "-" + rand.Text()
+	f, err := openRegular(dir, temp, os.O_CREATE|os.O_EXCL|os.O_RDWR)
+	if err != nil {
+		return nil, err
+	}
+	fd := int(dir.Fd())
+	keep := false
+	defer func() {
+		if !keep {
+			discardTemp(dir, f)
+		}
+	}()
+	name := stagedImageName(m.VolumeID, token)
+	staged := newStage(d, dir, f, m.VolumeID, name, token, m.SizeBytes)
+	staged.stage.setObjectBase(m, etag)
+	staged.setObjectRef(head.objectRef())
+	if err := d.restore(ctx, staged.stage); err != nil {
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := renameStageNoReplace(fd, temp, name); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, ErrVolumeBusy
+		}
+		return nil, err
+	}
+	if err := dir.Sync(); err != nil {
+		return nil, errors.Join(err, unix.Unlinkat(fd, name, 0))
+	}
+	keep = true
+	return staged, nil
+}
+
+func renameStageNoReplace(fd int, from, to string) error {
+	err := unix.Renameat2(fd, from, fd, to, unix.RENAME_NOREPLACE)
+	if !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.EOPNOTSUPP) {
+		return err
+	}
+	if err := unix.Linkat(fd, from, fd, to, 0); err != nil {
+		return err
+	}
+	if err := unix.Unlinkat(fd, from, 0); err != nil {
+		return errors.Join(err, unix.Unlinkat(fd, to, 0))
+	}
+	return nil
 }
 
 func (d *ObjectStoreDriver) recoverStage(ctx context.Context, v Volume, a Attachment, targetDir string) (*StagedVolume, error) {
@@ -289,7 +380,7 @@ func (d *ObjectStoreDriver) recoverStage(ctx context.Context, v Volume, a Attach
 	}
 	h := staged.stage
 	if h.size == 0 {
-		h.size, staged.SizeBytes = head.SizeBytes, head.SizeBytes
+		h.size = head.SizeBytes
 	}
 	// A partially initialized attaching stage will only be aborted.
 	if a.State != AttachmentStateAttaching {
@@ -304,7 +395,7 @@ func (d *ObjectStoreDriver) recoverStage(ctx context.Context, v Volume, a Attach
 
 	// Rebuild the index without overwriting dirty guest data.
 	h.setObjectBase(m, etag)
-	staged.Generation, staged.ImageSHA256 = m.Generation, m.ImageSHA256
+	staged.setObjectRef(head.objectRef())
 	return staged, nil
 }
 
@@ -406,50 +497,97 @@ func (d *ObjectStoreDriver) downloadChunk(ctx context.Context, c ChunkDescriptor
 }
 
 func (d *ObjectStoreDriver) SyncAndRelease(ctx context.Context, staged *StagedVolume) error {
-	return d.syncAndRelease(ctx, staged, d.putHead)
+	_, err := d.commitStage(ctx, staged, false, nil, d.putHead)
+	if err == nil || errors.Is(err, ErrStaleFenceToken) {
+		return errors.Join(err, staged.Release())
+	}
+	return err
 }
 
-func (d *ObjectStoreDriver) syncAndRelease(ctx context.Context, staged *StagedVolume, publish func(context.Context, VolumeHead, string) error) error {
-	return staged.consume(d, func(h *workingImage) error {
-		head, etag, err := d.readHead(ctx, h.id)
+func (d *ObjectStoreDriver) commitStage(ctx context.Context, staged *StagedVolume, readOnly bool, onPrepared func(ObjectManifestRef) error, publish func(context.Context, VolumeHead, string) error) (ObjectManifestRef, error) {
+	if staged == nil || staged.stage == nil || staged.stage.owner != d {
+		return ObjectManifestRef{}, invalid("stage owner")
+	}
+	h := staged.stage
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.file == nil {
+		return ObjectManifestRef{}, ErrUnsupportedState
+	}
+	if staged.VolumeID != h.id || staged.FenceToken != h.token {
+		return ObjectManifestRef{}, ErrStaleFenceToken
+	}
+	if readOnly || staged.ReadOnly || h.committed {
+		return h.objectRef, nil
+	}
+	ref, err := d.publishStage(ctx, h, onPrepared, publish)
+	if err != nil {
+		return ObjectManifestRef{}, err
+	}
+	h.committed, h.pending = true, nil
+	staged.setObjectRef(ref)
+	return ref, nil
+}
+
+func (d *ObjectStoreDriver) publishStage(ctx context.Context, h *workingImage, onPrepared func(ObjectManifestRef) error, publish func(context.Context, VolumeHead, string) error) (ObjectManifestRef, error) {
+	head, etag, err := d.readHead(ctx, h.id)
+	if err != nil {
+		return ObjectManifestRef{}, err
+	}
+	if head.FenceToken > h.token {
+		return ObjectManifestRef{}, ErrStaleFenceToken
+	}
+	// A previous conditional PUT may have succeeded despite a lost response.
+	if h.pending != nil && head.objectRef() == h.pending.head.objectRef() {
+		return head.objectRef(), nil
+	}
+	// Two copies of the same lease must not silently overwrite each other.
+	if etag != h.headETag || head.Generation != h.base.Generation {
+		return ObjectManifestRef{}, ErrPreconditionFailed
+	}
+	if h.pending == nil {
+		// Keep the stopped guest's image recoverable across a crash before CAS.
+		if err := h.file.Sync(); err != nil {
+			return ObjectManifestRef{}, err
+		}
+		if err := h.dir.Sync(); err != nil {
+			return ObjectManifestRef{}, err
+		}
+		m := VolumeManifest{
+			Version: 1, VolumeID: h.id, FenceToken: h.token, Generation: head.Generation + 1,
+			ParentManifestKey: head.ManifestKey, SizeBytes: h.size, ChunkSize: h.base.ChunkSize,
+		}
+		h.pending, err = d.preparePublication(ctx, h.file, m, h.chunks)
 		if err != nil {
-			return err
+			return ObjectManifestRef{}, err
 		}
-		if head.FenceToken > h.token {
-			return ErrStaleFenceToken
-		}
-		// The previous conditional PUT may have succeeded despite a lost response.
-		if h.pending != nil && head.ManifestSHA256 == h.pending.head.ManifestSHA256 {
-			return nil
-		}
-		// Two copies of the same lease must not silently overwrite each other.
-		if etag != h.headETag || head.Generation != h.base.Generation {
-			return ErrPreconditionFailed
-		}
-		if h.pending == nil {
-			m := VolumeManifest{
-				Version: 1, VolumeID: h.id, FenceToken: h.token, Generation: head.Generation + 1,
-				ParentManifestKey: head.ManifestKey, SizeBytes: h.size, ChunkSize: h.base.ChunkSize,
-			}
-			h.pending, err = d.preparePublication(ctx, h.file, m, h.chunks)
-			if err != nil {
-				return err
+	}
+	err = d.putManifest(ctx, h.pending)
+	ref := h.pending.head.objectRef()
+	if err == nil {
+		if onPrepared != nil {
+			if err := onPrepared(ref); err != nil {
+				return ObjectManifestRef{}, err
 			}
 		}
-		if err = d.putManifest(ctx, h.pending); err == nil {
-			err = publish(ctx, h.pending.head, etag)
+		err = publish(ctx, h.pending.head, etag)
+	}
+	if err == nil {
+		return ref, nil
+	}
+	if errors.Is(err, ErrPreconditionFailed) {
+		current, _, readErr := d.readHead(ctx, h.id)
+		if readErr != nil {
+			return ObjectManifestRef{}, errors.Join(err, readErr)
 		}
-		if errors.Is(err, ErrPreconditionFailed) {
-			current, _, readErr := d.readHead(ctx, h.id)
-			if readErr != nil {
-				return errors.Join(err, readErr)
-			}
-			if current.FenceToken > h.token {
-				return ErrStaleFenceToken
-			}
+		if current.FenceToken > h.token {
+			return ObjectManifestRef{}, ErrStaleFenceToken
 		}
-		return err
-	})
+		if current.objectRef() == ref {
+			return ref, nil
+		}
+	}
+	return ObjectManifestRef{}, err
 }
 
 type objectPublication struct {

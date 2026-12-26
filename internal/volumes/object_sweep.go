@@ -3,7 +3,6 @@ package volumes
 import (
 	"context"
 	"database/sql/driver"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -380,10 +379,14 @@ func (d *ObjectStoreDriver) SweepOrphanedObjects(ctx context.Context, authority 
 }
 
 func objectDigest(digest string) bool {
-	var decoded [32]byte
-	if len(digest) != hex.EncodedLen(len(decoded)) {
+	if len(digest) != 64 {
 		return false
 	}
-	_, err := hex.Decode(decoded[:], []byte(digest))
-	return err == nil
+	for i := range len(digest) {
+		c := digest[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
