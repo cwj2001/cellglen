@@ -68,6 +68,9 @@ func parseArgs(args []string) (cliOptions, error) {
 }
 
 func run(ctx context.Context, argv []string, stdout, stderr io.Writer) error {
+	if len(argv) == 0 {
+		return errors.New("missing program name in argv")
+	}
 	opts, err := parseArgs(argv[1:])
 	if err != nil {
 		return err
@@ -140,12 +143,31 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer) error {
 	return srv.Serve(ctx, listeners...)
 }
 
-func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+func daemonContext(pid int) (context.Context, context.CancelFunc) {
+	ctx := context.Background()
+	if pid == 1 {
+		// Catch and discard rather than using SIG_IGN, which would be
+		// inherited by workloads across exec. Notify never blocks on sends.
+		discard := make(chan os.Signal, 1)
+		signal.Notify(discard, syscall.SIGTERM, syscall.SIGINT)
+		return ctx, func() { signal.Stop(discard) }
+	}
+	return signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+}
+
+func runMain(argv []string, stdout, stderr io.Writer) int {
+	ctx, stop := daemonContext(os.Getpid())
 	defer stop()
 
-	if err := run(ctx, os.Args, os.Stdout, os.Stderr); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	err := run(ctx, argv, stdout, stderr)
+	guestinit.PowerOff(err)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
 	}
+	return 0
+}
+
+func main() {
+	os.Exit(runMain(os.Args, os.Stdout, os.Stderr))
 }

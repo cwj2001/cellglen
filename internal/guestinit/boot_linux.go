@@ -7,10 +7,12 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"golang.org/x/sys/unix"
@@ -20,6 +22,43 @@ const (
 	guestHostname    = "cellglen"
 	storageStageName = "platform-storage"
 )
+
+// PowerOff stops the guest when its PID 1 daemon returns. It does nothing in
+// any other process, including when the daemon was invoked via an init alias.
+func PowerOff(cause error) {
+	powerOff(os.Getpid(), cause, reportGuestFailure, unix.Sync, unix.Reboot, waitForPowerOff)
+}
+
+func powerOff(pid int, cause error, report func(string), sync func(), reboot func(int) error, wait func()) {
+	if pid != 1 {
+		return
+	}
+	if cause != nil {
+		report("cellglen-envd: " + cause.Error() + "\n")
+	}
+	sync()
+	if err := reboot(unix.LINUX_REBOOT_CMD_POWER_OFF); err != nil {
+		report("cellglen-envd: power off guest: " + err.Error() + "\n")
+	}
+	wait()
+}
+
+func waitForPowerOff() {
+	// Returning from PID 1 would panic the kernel. A timer prevents a Go
+	// deadlock panic when boot failed before any background work started.
+	for {
+		time.Sleep(time.Hour)
+	}
+}
+
+func reportGuestFailure(line string) {
+	root, err := openBootDir(unix.AT_FDCWD, "/")
+	if err != nil {
+		return
+	}
+	defer unix.Close(root)
+	_ = writeBootConsole(root, line, true)
+}
 
 // Boot prepares an OCI root filesystem as root PID 1. If the legacy init
 // script has already prepared the guest, Boot leaves its live state alone.
@@ -70,7 +109,11 @@ func Boot() error {
 		return fmt.Errorf("open /proc: %w", err)
 	}
 	defer unix.Close(proc)
-	if err := reportGuestFUSE(root, proc); err != nil {
+	if err := reportGuestFUSE(proc, func(line string) error {
+		// The template builder checks the Firecracker serial log for FUSE.
+		// Stdio may not have a console if Boot itself mounted devtmpfs.
+		return writeBootConsole(root, line, false)
+	}); err != nil {
 		return fmt.Errorf("verify guest FUSE: %w", err)
 	}
 	if err := owner.setupBootFiles(root); err != nil {
@@ -317,7 +360,7 @@ func (o bootOwner) replaceBootFile(dir int, name, content string) error {
 	return err
 }
 
-func reportGuestFUSE(root, proc int) error {
+func reportGuestFUSE(proc int, report func(string) error) error {
 	fd, err := unix.Openat(proc, "filesystems", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
@@ -328,10 +371,7 @@ func reportGuestFUSE(root, proc int) error {
 	for scan.Scan() {
 		line := scan.Text()
 		if strings.TrimSpace(strings.TrimPrefix(line, "nodev\t")) == "fuse" {
-			// The template builder checks serial.log for verified FUSE support.
-			// Open the Firecracker console directly: stdio may not have been
-			// assigned a console if devtmpfs was mounted by Boot itself.
-			return writeBootConsole(root, line+"\n")
+			return report(line + "\n")
 		}
 	}
 	if err := scan.Err(); err != nil {
@@ -340,25 +380,46 @@ func reportGuestFUSE(root, proc int) error {
 	return errors.New("kernel lacks FUSE support")
 }
 
-func writeBootConsole(root int, line string) error {
+func writeBootConsole(root int, line string, fallbackToConsole bool) error {
 	dev, err := openBootDir(root, "dev")
 	if err != nil {
 		return err
 	}
 	defer unix.Close(dev)
-	const name = "ttyS0"
-	var st unix.Stat_t
-	if err := unix.Fstatat(dev, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := checkBootParent(dev, 0); err != nil {
+		return fmt.Errorf("/dev: %w", err)
+	}
+	return writeConsoleLine(dev, line, fallbackToConsole)
+}
+
+func writeConsoleLine(dev int, line string, fallbackToConsole bool) error {
+	err := writeConsoleDevice(dev, "ttyS0", unix.Mkdev(4, 64), line)
+	if err == nil || !fallbackToConsole {
 		return err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFCHR || st.Rdev != unix.Mkdev(4, 64) {
-		return errors.New("unexpected /dev/ttyS0 device")
+	fallbackErr := writeConsoleDevice(dev, "console", unix.Mkdev(5, 1), line)
+	if fallbackErr == nil {
+		return nil
+	}
+	return errors.Join(err, fallbackErr)
+}
+
+func writeConsoleDevice(dev int, name string, rdev uint64, line string) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dev, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fmt.Errorf("stat /dev/%s: %w", name, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFCHR || st.Rdev != rdev {
+		return fmt.Errorf("unexpected /dev/%s device", name)
 	}
 	fd, err := unix.Openat(dev, name, unix.O_WRONLY|unix.O_CLOEXEC|unix.O_NOCTTY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return err
+		return fmt.Errorf("open /dev/%s: %w", name, err)
 	}
-	file := os.NewFile(uintptr(fd), "/dev/ttyS0")
-	_, err = file.WriteString(line)
-	return errors.Join(err, file.Close())
+	// Write directly so the Go poller doesn't wait on a stalled console.
+	n, err := unix.Write(fd, []byte(line))
+	if err == nil && n != len(line) {
+		err = io.ErrShortWrite
+	}
+	return errors.Join(err, unix.Close(fd))
 }

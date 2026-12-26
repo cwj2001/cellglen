@@ -10,7 +10,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -35,14 +38,68 @@ func TestInitAliasRefusesNonPID1BeforeListening(t *testing.T) {
 	if os.Getpid() == 1 {
 		t.Skip("requires a non-init test process")
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
 	for _, name := range []string{"/init", "/usr/local/bin/cellglen-init"} {
 		var stdout, stderr bytes.Buffer
-		err := run(ctx, []string{name, "-port=0"}, &stdout, &stderr)
-		if err == nil || !strings.Contains(err.Error(), "PID 1") {
-			t.Errorf("%s: expected PID 1 refusal, got %v", name, err)
+		code := runMain([]string{name, "-port=0"}, &stdout, &stderr)
+		if code != 1 || !strings.Contains(stderr.String(), "PID 1") {
+			t.Errorf("%s: exit status %d, stderr %q; want PID 1 refusal", name, code, stderr.String())
 		}
+	}
+}
+
+func TestEmptyArgv(t *testing.T) {
+	if os.Getpid() == 1 {
+		t.Skip("requires a non-init test process")
+	}
+	var stdout, stderr bytes.Buffer
+	code := runMain(nil, &stdout, &stderr)
+	if code != 1 || stdout.Len() != 0 || stderr.String() != "missing program name in argv\n" {
+		t.Fatalf("empty argv: exit status %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestDaemonShutdownSignals(t *testing.T) {
+	const signalEnv = "CELLGLEN_TEST_SHUTDOWN_SIGNAL"
+	if value := os.Getenv(signalEnv); value != "" {
+		num, err := strconv.Atoi(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.Getpid() == 1 {
+			t.Fatal("refusing to signal PID 1")
+		}
+		// Exercise actual signal delivery in an isolated subprocess while
+		// selecting PID 1 policy, without invoking mounts or poweroff.
+		initCtx, stopInit := daemonContext(1)
+		if err := syscall.Kill(os.Getpid(), syscall.Signal(num)); err != nil {
+			t.Fatal(err)
+		}
+		stopInit()
+		if initCtx.Err() != nil {
+			t.Fatalf("signal stopped init: %v", initCtx.Err())
+		}
+		ctx, stop := daemonContext(os.Getpid())
+		defer stop()
+		if err := syscall.Kill(os.Getpid(), syscall.Signal(num)); err != nil {
+			t.Fatal(err)
+		}
+		<-ctx.Done()
+		if ctx.Err() != context.Canceled {
+			t.Fatalf("shutdown context: %v", ctx.Err())
+		}
+		return
+	}
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			// A regression may terminate the subprocess, never the test runner.
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDaemonShutdownSignals$")
+			cmd.Env = append(os.Environ(), signalEnv+"="+strconv.Itoa(int(sig)))
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%s did not trigger graceful shutdown: %v\n%s", sig, err, output)
+			}
+		})
 	}
 }
 
