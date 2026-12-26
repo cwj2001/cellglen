@@ -387,6 +387,22 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertEqual({(p["protocol"], p["port"]) for rule in egress["node-agent"] for p in rule["ports"]},
                          {("UDP", 53), ("TCP", 53), ("TCP", 443), ("TCP", 8443)})
 
+    def test_http_event_outboxes_render_per_role(self) -> None:
+        controller = {"httpEndpoint": "https://events.example.test/controller",
+                      "outboxDir": "/var/lib/cellglen/controller/outbox"}
+        node = {"httpEndpoint": "https://events.example.test/node",
+                "outboxDir": "/var/lib/cellglen/node/outbox", "batchSize": 32}
+        docs = self.render_chart({
+            "controller": {"config": {"eventSink": controller}},
+            "nodeAgent": {"config": {"eventSink": node}},
+        })
+        self.assertEqual(self.extract_configmap_json(docs, "-controller-config", "controller.json")["eventSink"],
+                         controller)
+        self.assertEqual(self.extract_configmap_json(docs, "-node-agent-config", "node.json")["eventSink"], node)
+        invalid = self.helm_template({"nodeAgent": {"config": {"eventSink": {**node, "outboxDir": 7}}}})
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("outboxDir", invalid.stderr)
+
     def test_node_volume_catalog_override_and_host_socket_override(self) -> None:
         profile = yaml.safe_load((PROFILES / "volumes-sharedfs.yaml").read_text())
         docs = self.render_chart(deep_merge(profile, {"nodeAgent": {
