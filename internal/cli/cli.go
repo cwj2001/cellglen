@@ -41,6 +41,7 @@ type safeError struct {
 	Code       string `json:"code"`
 	ServerCode any    `json:"serverCode,omitempty"` // JSON number or machine-readable string.
 	Message    string `json:"message,omitempty"`
+	Hint       string `json:"hint,omitempty"`
 }
 type paths []string
 
@@ -149,6 +150,9 @@ func matchGlobalFlag(tok string) (name, val string, hasEq, matched bool) {
 func defaultRawCommand(a []string) bool {
 	if len(a) < 2 {
 		return false
+	}
+	if a[0] == "sandbox" && a[1] == "shell" {
+		return true
 	}
 	if a[0] == "exec" && (a[1] == "run" || a[1] == "attach") {
 		return true
@@ -304,8 +308,15 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		return runCluster(ctx, a[1:], mode, out, diag)
 	}
 	if a[0] == "template" {
-		if len(a) >= 2 && a[1] == "build" {
-			return runTemplateBuild(ctx, a[2:], mode, out, diag)
+		if len(a) >= 2 && (a[1] == "build" || a[1] == "delete") {
+			if a[1] == "build" && !templateBuildIsRemote(a[2:]) {
+				return runTemplateBuild(ctx, a[2:], mode, out, diag)
+			}
+			getProfile := func() (profile, error) { return loadProfile(gf.config, gf.profile) }
+			if a[1] == "delete" {
+				return runTemplateDelete(ctx, a[2:], getProfile, mode, out, diag)
+			}
+			return runRemoteTemplateBuild(ctx, a[2:], getProfile, mode, out, diag)
 		}
 		if len(a) >= 2 && a[1] == "list" {
 			if len(a) != 2 {
@@ -327,6 +338,20 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 			return emitHint(nil, 0, "invalid_profile", errorHint(e), 2)
 		}
 		return runData(ctx, a, p, mode, out, diag)
+	}
+	if len(a) >= 2 && a[0] == "sandbox" && a[1] == "shell" {
+		command = "sandbox shell"
+		if mode != "raw" {
+			return emitHint(nil, 0, "unsupported_output", "sandbox shell requires raw terminal output", 2)
+		}
+		if len(a) < 3 || !identifier(a[2]) {
+			return emitHint(nil, 0, "invalid_arguments", "usage: cellglen sandbox shell SID [--detach]", 2)
+		}
+		p, err := loadProfile(gf.config, gf.profile)
+		if err != nil {
+			return emitHint(nil, 0, "invalid_profile", errorHint(err), 2)
+		}
+		return runShell(ctx, a, p, input, out, diag)
 	}
 	if len(a) >= 2 && a[0] == "sandbox" && a[1] == "volume" {
 		return runSandboxVolumeCommand(ctx, a[2:], gf, out, diag)
@@ -432,7 +457,26 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		r, hint, exit := runLifecycle(ctx, a, p, diag)
 		return renderEnvelopeHint(out, diag, mode, r, hint, exit)
 	}
-	if len(a) >= 2 && a[0] == "node" && (a[1] == "drain" || a[1] == "ready") {
+	if len(a) >= 2 && a[0] == "node" && a[1] == "explain" {
+		command = "node explain"
+		id, asJSON, err := parseNodeExplainArgs(a[2:])
+		if asJSON {
+			mode = "json"
+		}
+		if mode != "table" && mode != "json" {
+			return emit(nil, 0, "unsupported_output", 2)
+		}
+		if err != nil {
+			return emitHint(nil, 0, "invalid_arguments", errorHint(err), 2)
+		}
+		p, err := loadProfile(gf.config, gf.profile)
+		if err != nil {
+			return emitHint(nil, 0, "invalid_profile", errorHint(err), 2)
+		}
+		r, hint, exit := runNodeExplain(ctx, id, p)
+		return renderEnvelopeHint(out, diag, mode, r, hint, exit)
+	}
+	if len(a) >= 2 && a[0] == "node" && slices.Contains([]string{"drain", "ready", "cordon", "evacuate", "quiesce"}, a[1]) {
 		opts, hk, err := parseNodeStateArgs(a[1], a[2:])
 		command = opts.command
 		if opts.json {

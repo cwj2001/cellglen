@@ -27,7 +27,7 @@ Public management routes require **exactly one** nonempty header:
 X-API-KEY: <raw management API key>
 ```
 
-- **Key verification**: matches `apiKeySha256` or optional `previousApiKeySha256` during rotation. Missing, duplicate, or invalid keys return `401` (`{"code":401,"message":"invalid API key"}`); cookies and Bearer tokens are not used.
+- **Key verification**: matches `apiKeySha256` or optional `previousApiKeySha256` during rotation. Missing, duplicate, or invalid keys return `401`; cookies and Bearer tokens are not used.
 - **Bodies & responses**: send `Content-Type: application/json` with a single strict JSON object (`<= 64 KiB` unless noted, bounded by `managementBodyTimeoutSeconds`; empty body allowed on routes like pause/connect). JSON replies include `Cache-Control: no-store`; `204` has no body.
 - **Handle tokens as secrets**: create, connect, restore, and resume replies include `envdAccessToken`. Batch creates and step forks use `accessToken` in individual results.
 
@@ -36,7 +36,12 @@ X-API-KEY: <raw management API key>
 Ordinary public errors return:
 
 ```json
-{ "code": 409, "message": "sandbox operation in progress" }
+{
+  "code": 409,
+  "message": "sandbox operation in progress",
+  "error_code": "conflict",
+  "hint": "Inspect the current resource state before retrying."
+}
 ```
 
 Create-intent responses use an envelope with an optional string `code`; accepted `202` checkpoint descriptors use their own continuation schema.
@@ -392,6 +397,7 @@ All diagnostic routes require `X-API-KEY` and are strictly read-only (never reco
 | GET Path | Query | Response |
 | --- | --- | --- |
 | `/v1/diagnostics/red/metrics` | None | Prometheus text (`0.0.4`): controller operation rate, errors, duration and admission rejections. Resource and cache series come only from the embedded node; missing data is not a zero measurement. |
+| `/v2/sandboxes/{id}/logs` or `/sandboxes/{id}/logs` | `limit` (1–100, default 25), `since` (RFC3339 or Unix seconds) | `sandboxID`, native `state`, optional `exit` (reason, timestamp, OOM evidence, observed exit code or signal) and `serialTail`. Only recognized diagnostic phrases from the last 16 KiB are shown. `since` filters the exit and the serial file's modification time independently. Post-exit observations are node-local, up to 15 minutes and 256 entries. |
 | `/v1/diagnostics/nodes/{nodeID}` | None | Node summary, availability, `admissionReasonCode`, capacity |
 | `/v1/diagnostics/nodes/{nodeID}/metrics` | None (body rejected `400`) | Bounded Prometheus text gauges (`text/plain; version=0.0.4`, `<=64 KiB`) |
 | `/v1/diagnostics/nodes/{nodeID}/operations` | `limit` (`1..100`, default `25`), `cursor` | Paginated node operation records |
@@ -430,6 +436,7 @@ Only these normalized paths are forwarded. Guest bootstrap, broker CA, identity 
 | `DELETE` | `/pty`, `/workspace/checkpoints/{name}` |
 
 - **Reconnectable PTY**: create or list shells at `/pty`; select one with `?shell_id=...` for attach, input, resize and delete. Attach accepts `replay=true`.
+- **Directory transfers**: stream tar with `GET /files?path=DIR&format=tar` or `POST /files?path=DIR&extract=tar`. Use the sandbox token, not a signed single-file URL. The default limits are 4096 entries, 256 MiB total, 64 MiB per file, and 32 path components. Traversal, escaping symlinks and special devices are refused.
 - **Workspace files**: `POST /workspace/checkpoints` with `{"name":"save"}` returns `201` with `name`, `createdAt`, `copyMode` (`reflink` or `full_copy`) and `approxBytesUsed` (copied file payload, not future copy-on-write blocks). Use `rootPath` in the body to select a directory under `/workspace`, and in the query for list, restore and delete. Restore and delete return `204`. Both create and restore reject unsafe mount boundaries with `409` before copying or replacing files.
 - **Workspace copy budget**: Default ext4 guests use `full_copy`. The `256 MiB` budget is shared across roots and includes both retained checkpoints and temporary staging. With no other copies, **`128 MiB` is the largest restorable single checkpoint**: restore needs another `128 MiB` while the saved copy still exists. Other checkpoints or low disk space reduce that limit. The guest reserves 1/16 of the filesystem (up to `64 MiB`) as free space; insufficient budget or space returns `507`. The `<10 ms` `FICLONE` result applies only to reflink-capable filesystems.
 

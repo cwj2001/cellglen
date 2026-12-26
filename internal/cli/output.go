@@ -22,6 +22,9 @@ func writeDiagError(diag io.Writer, code, hint string) error {
 }
 
 func (e *safeError) diagnostic(hint string) string {
+	if hint == "" {
+		hint = e.Hint
+	}
 	detail := e.Message
 	if e.ServerCode != nil {
 		code := fmt.Sprint(e.ServerCode)
@@ -108,10 +111,14 @@ func renderTableData(out io.Writer, command string, data any) (bool, error) {
 		return true, renderCheckpointGCTable(out, report)
 	case "sandbox get":
 		return renderSandboxGetTable(out, data)
+	case "sandbox inspect":
+		return true, renderSandboxInspect(out, data)
 	case "template list":
 		return renderTemplateListTable(out, data)
 	case "node list":
 		return renderNodeListTable(out, data)
+	case "node explain":
+		return renderNodeExplainTable(out, data)
 	case "node registry", "node register", "node label", "node taints", "node fence":
 		return renderRegistryTable(out, data)
 	case "node remove":
@@ -291,6 +298,29 @@ func renderSnapshotListTable(out io.Writer, data any) (bool, error) {
 	}
 	_, err := io.WriteString(out, b.String())
 	return true, err
+}
+
+func renderSandboxInspect(out io.Writer, data any) error {
+	logs, ok := data.(map[string]any)
+	if !ok {
+		return errInput
+	}
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintf(tw, "ID:\t%s\nState:\t%s\n", mapStr(logs, "sandboxID"), mapStr(logs, "state"))
+	if exit, ok := logs["exit"].(map[string]any); ok {
+		fmt.Fprintf(tw, "Last exit:\t%s (%s)\nExit code:\t%s\nSignal:\t%s\nOOM killed:\t%s\n",
+			mapStr(exit, "timestamp"), mapStr(exit, "reason"), orDash(mapStr(exit, "exitCode")),
+			orDash(mapStr(exit, "signal")), mapStr(exit, "oomKilled"))
+	} else {
+		fmt.Fprintln(tw, "Last exit:\tnot observed")
+	}
+	if tail, ok := logs["serialTail"].([]any); ok && len(tail) != 0 {
+		fmt.Fprintf(tw, "Serial tail:\t%s\n", mapStr(logs, "serialAt"))
+		for _, line := range tail {
+			fmt.Fprintf(tw, "\t%q\n", line)
+		}
+	}
+	return tw.Flush()
 }
 
 func renderSandboxGetTable(out io.Writer, data any) (bool, error) {

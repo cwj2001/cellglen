@@ -121,6 +121,10 @@ func TestNodeAndClusterOpsFlagValidation(t *testing.T) {
 		"node drain ../bad --dry-run", "node drain a --dry-run --wait", "node drain a --max-unavailable -1",
 		"node drain a --grace-period -1s", "node drain a --grace-period 500ms", "node drain a --grace-period 9223372037",
 		"node drain a --max-unavailable-percent 101", "node drain a --dry-run --reason maintenance",
+		"node cordon a --max-unavailable 1", "node cordon a --wait",
+		"node evacuate a --reason maintenance", "node evacuate a --wait",
+		"node quiesce a --dry-run", "node quiesce a --wait-timeout 0",
+		"node explain ../bad", "node explain a b",
 		"cluster events --node ../bad", "cluster events --limit 0", "cluster events --limit 1001", "cluster events --after -1",
 	} {
 		var diag bytes.Buffer

@@ -4,6 +4,10 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -164,8 +169,44 @@ func debugOrigin(raw string) *url.URL {
 	return u
 }
 
+type debugNodeSummary struct {
+	NodeRef string `json:"nodeRef"`
+	nodeRuntimeSummary
+}
+
+type debugConfigSummary struct {
+	SchemaVersion    int                `json:"schemaVersion"`
+	ConfigSource     string             `json:"configSource"`
+	ProfileSource    string             `json:"profileSource"`
+	ProfileStatus    string             `json:"profileStatus"`
+	NodeObservations string             `json:"nodeObservations"`
+	Nodes            []debugNodeSummary `json:"nodes,omitempty"`
+}
+
+func debugConfigSource(flag, envName, fallback string) string {
+	if flag != "" {
+		return "flag"
+	}
+	if os.Getenv(envName) != "" {
+		return "env"
+	}
+	return fallback
+}
+
 func appendDebugController(ctx context.Context, entries []debugEntry, gf globalFlags, origin *url.URL) []debugEntry {
 	p, profileErr := loadProfile(gf.config, gf.profile)
+	summary := debugConfigSummary{
+		SchemaVersion:    1,
+		ConfigSource:     debugConfigSource(gf.config, "CELLGLEN_CONFIG", "default"),
+		ProfileSource:    debugConfigSource(gf.profile, "CELLGLEN_PROFILE", "json"),
+		ProfileStatus:    "loaded",
+		NodeObservations: notReported,
+	}
+	if profileErr != nil {
+		summary.ProfileStatus = "unavailable"
+	}
+	entries = append(entries, debugEntry{"effective-config-summary.json", &summary})
+
 	configured := debugOrigin(p.ManagementOrigin)
 	if origin == nil {
 		origin = configured
@@ -199,6 +240,11 @@ func appendDebugController(ctx context.Context, entries []debugEntry, gf globalF
 	defer closeClient(client)
 	client.Timeout = debugRequestTimeout
 	base := origin.String()
+	// Only the configured HTTPS management origin may receive the operator
+	// credential, and only this internal observation request needs it.
+	if profileErr == nil && origin.Scheme == "https" && configured != nil && *origin == *configured && p.OperatorTLS.CertFile != "" {
+		appendDebugNodeObservations(ctx, p, base, &summary)
+	}
 	var ready debugReadiness
 	if getDebugSnapshot(ctx, client, base+"/readyz?verbose", "", &ready) && ready.Ready != nil {
 		entries = append(entries, debugEntry{"readyz.json", ready})
@@ -213,6 +259,39 @@ func appendDebugController(ctx context.Context, entries []debugEntry, gf globalF
 		entries = append(entries, debugEntry{"events.json", events})
 	}
 	return entries
+}
+
+func appendDebugNodeObservations(ctx context.Context, p profile, base string, summary *debugConfigSummary) {
+	client, _, err := newClient(p, "role")
+	if err != nil {
+		return
+	}
+	defer closeClient(client)
+	client.Timeout = debugRequestTimeout
+	var nodes []nodeRuntimeView
+	status, err := readNodeSummary(ctx, client, base+"/internal/nodes", debugResponseLimit, &nodes)
+	if err != nil || status != http.StatusOK || nodes == nil {
+		return
+	}
+	slices.SortFunc(nodes, func(a, b nodeRuntimeView) int { return strings.Compare(a.ID, b.ID) })
+	summary.NodeObservations = "reported"
+	if len(nodes) == 0 {
+		return
+	}
+	// The reference is stable within a bundle without letting someone
+	// recover predictable node IDs by trial hashing.
+	var key [32]byte
+	rand.Read(key[:])
+	mac := hmac.New(sha256.New, key[:])
+	var tag [sha256.Size]byte
+	summary.Nodes = make([]debugNodeSummary, 0, len(nodes))
+	for _, n := range nodes {
+		mac.Reset()
+		_, _ = mac.Write([]byte(n.ID))
+		summary.Nodes = append(summary.Nodes, debugNodeSummary{
+			NodeRef: hex.EncodeToString(mac.Sum(tag[:0])[:12]), nodeRuntimeSummary: explainNodeRuntime(n),
+		})
+	}
 }
 
 func getDebugSnapshot(ctx context.Context, client *http.Client, target, key string, dst any) bool {

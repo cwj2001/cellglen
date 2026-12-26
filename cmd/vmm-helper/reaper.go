@@ -3,8 +3,11 @@ package main
 import (
 	"encoding/binary"
 	"errors"
+	"os"
 	"sync"
+	"time"
 
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
 
@@ -24,22 +27,41 @@ type pidfdReaper struct {
 
 	mu        sync.Mutex
 	closed    bool
-	byFD      map[int]int
+	byFD      map[int]detachedChild
 	closeOnce sync.Once
 
 	done chan struct{}
 }
 
-func fallbackReap(pid int) {
-	go func() {
-		for {
-			var ws unix.WaitStatus
-			_, werr := unix.Wait4(pid, &ws, 0, nil)
-			if !errors.Is(werr, unix.EINTR) {
-				return
-			}
+// Keep the original serial file, never look it up by reusable sandbox ID.
+type detachedChild struct {
+	pid    int
+	serial *os.File
+}
+
+func (c detachedChild) close() {
+	if c.serial != nil {
+		c.serial.Close()
+	}
+}
+
+func (c detachedChild) wait(flags int) bool {
+	var ws unix.WaitStatus
+	for {
+		pid, err := unix.Wait4(c.pid, &ws, flags, nil)
+		if errors.Is(err, unix.EINTR) {
+			continue
 		}
-	}()
+		if pid == 0 && err == nil {
+			return false
+		}
+		if err == nil && pid == c.pid && c.serial != nil {
+			// Missing xattr support must not affect lifecycle custody.
+			_ = firecracker.RecordVMExit(c.serial, ws, time.Now())
+		}
+		c.close()
+		return true
+	}
 }
 
 func newPidfdReaper() (*pidfdReaper, error) {
@@ -63,7 +85,7 @@ func newPidfdReaper() (*pidfdReaper, error) {
 	r := &pidfdReaper{
 		epfd:   epfd,
 		wakefd: wakefd,
-		byFD:   make(map[int]int),
+		byFD:   make(map[int]detachedChild),
 		done:   make(chan struct{}),
 	}
 	go r.loop()
@@ -72,30 +94,35 @@ func newPidfdReaper() (*pidfdReaper, error) {
 
 // Watch registers a detached child PID spawned by this process to be reaped
 // asynchronously as soon as its whole thread group exits.
-func (r *pidfdReaper) Watch(pid int) {
-	if r == nil || pid <= 0 {
+func (r *pidfdReaper) Watch(pid int) { r.watch(detachedChild{pid: pid}) }
+
+func (r *pidfdReaper) watch(child detachedChild) {
+	if r == nil || child.pid <= 0 {
+		child.close()
 		return
 	}
-	pfd, err := unix.PidfdOpen(pid, unix.PIDFD_NONBLOCK)
+	pfd, err := unix.PidfdOpen(child.pid, unix.PIDFD_NONBLOCK)
 	if err != nil {
 		if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.EINVAL) {
 			// Child may already be reaped or invalid; try one non-blocking reap just in case.
-			var ws unix.WaitStatus
-			_, _ = unix.Wait4(pid, &ws, unix.WNOHANG, nil)
+			if !child.wait(unix.WNOHANG) {
+				child.close()
+			}
 			return
 		}
 		// Transient resource error (e.g. EMFILE/ENFILE/ENOSYS): fall back to
 		// targeted blocking reap so this child never lingers as a zombie.
-		fallbackReap(pid)
+		go child.wait(0)
 		return
 	}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		_ = unix.Close(pfd)
+		child.close()
 		return
 	}
-	r.byFD[pfd] = pid
+	r.byFD[pfd] = child
 	err = unix.EpollCtl(r.epfd, unix.EPOLL_CTL_ADD, pfd, &unix.EpollEvent{
 		Events: unix.EPOLLIN,
 		Fd:     int32(pfd),
@@ -105,7 +132,7 @@ func (r *pidfdReaper) Watch(pid int) {
 		r.mu.Unlock()
 		_ = unix.Close(pfd)
 		// Fallback reap for this specific child without leaking a zombie.
-		fallbackReap(pid)
+		go child.wait(0)
 		return
 	}
 	r.mu.Unlock()
@@ -122,7 +149,8 @@ func (r *pidfdReaper) loop() {
 			}
 			r.mu.Lock()
 			r.closed = true
-			for pfd := range r.byFD {
+			for pfd, child := range r.byFD {
+				child.close()
 				_ = unix.Close(pfd)
 				delete(r.byFD, pfd)
 			}
@@ -149,22 +177,10 @@ func (r *pidfdReaper) loop() {
 
 func (r *pidfdReaper) reapFD(pfd int) {
 	r.mu.Lock()
-	pid, ok := r.byFD[pfd]
+	child, ok := r.byFD[pfd]
 	r.mu.Unlock()
-	if !ok {
+	if !ok || !child.wait(unix.WNOHANG) {
 		return
-	}
-	for {
-		var ws unix.WaitStatus
-		wpid, err := unix.Wait4(pid, &ws, unix.WNOHANG, nil)
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
-		if wpid == 0 && err == nil {
-			// Process has not yet transitioned to reapable state; keep watching.
-			return
-		}
-		break
 	}
 	r.mu.Lock()
 	if _, still := r.byFD[pfd]; still {
@@ -194,7 +210,8 @@ func (r *pidfdReaper) Close() {
 		<-r.done
 
 		r.mu.Lock()
-		for pfd := range r.byFD {
+		for pfd, child := range r.byFD {
+			child.close()
 			_ = unix.Close(pfd)
 			delete(r.byFD, pfd)
 		}

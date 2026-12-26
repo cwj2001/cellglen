@@ -30,6 +30,10 @@ Subcommands:
   node list
   node sandboxes ID
   node policy get ID
+  node explain ID [--json]
+  node cordon ID [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]
+  node evacuate ID [--grace-period DURATION] [--max-unavailable N] [--max-unavailable-percent N] [--dry-run] [--json]
+  node quiesce ID [--reason TEXT] [--wait-timeout DURATION] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]
   node drain ID [--grace-period DURATION] [--max-unavailable N] [--max-unavailable-percent N] [--dry-run] [--json]
   node drain ID [--reason TEXT] [--wait] [--wait-timeout DURATION] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]
   node ready ID [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]
@@ -39,11 +43,12 @@ Subcommands:
 Notes:
   - Use the node's revision from 'node registry' for label, taints, and
     remove, not the directory revision or policy revision.
-  - Active drain uses the management API. Operator profiles keep bare drain
-    policy-only; use --dry-run to preview or --max-unavailable N to evict.
-  - When --incarnation/--expected-revision/--max-instances/--max-snapshots are
-    omitted, drain/ready first reads GET /internal/nodes/ID/policy to obtain
-    the current CAS tuple before submitting the 5-field policy action.
+  - Cordon changes desired policy without evicting; quiesce also waits for
+    zero active sandboxes on a fresh lease for the same incarnation.
+  - Evacuate uses the management API to cordon and evict. The legacy drain
+    command remains policy-only when bare with an operator profile.
+  - When the four explicit CAS flags are omitted, policy actions first read
+    GET /internal/nodes/ID/policy for the current CAS tuple.
   - --reason is recorded locally in the private operation receipt and CLI
     output only; it is never sent in the strict 5-field wire action payload.
   - On UNKNOWN (exit 6), inspect the exact action ID with: cellglen node action ACTION_ID
@@ -146,9 +151,13 @@ func parseNodeStateArgs(verb string, args []string) (nodeStateOptions, helpKind,
 	var o nodeStateOptions
 	o.verb = verb
 	o.command = "node " + verb
-	if verb == "drain" {
+	switch verb {
+	case "cordon", "quiesce":
+		o.verb = "drain"
 		o.targetState = "draining"
-	} else {
+	case "drain":
+		o.targetState = "draining"
+	case "ready":
 		o.targetState = "ready"
 	}
 	if hk := checkSubHelp(args); hk != helpNone {
@@ -160,17 +169,29 @@ func parseNodeStateArgs(verb string, args []string) (nodeStateOptions, helpKind,
 	o.nodeID = args[0]
 
 	f := flags(o.command)
-	actionID := f.String("action-id", "", "")
-	incarnation := f.String("incarnation", "", "")
-	expectedRev := f.Uint64("expected-revision", 0, "")
-	maxInstances := f.Int("max-instances", 0, "")
-	maxSnapshots := f.Int("max-snapshots", 0, "")
-	reason := f.String("reason", "", "")
-	receipt := f.String("receipt", "", "")
-	wait := f.Bool("wait", false, "")
-	waitTimeout := f.Duration("wait-timeout", 5*time.Minute, "")
-	var drain activeDrainRequest
+	var (
+		actionID, incarnation, reason, receipt string
+		expectedRev                            uint64
+		maxInstances, maxSnapshots             int
+	)
+	if verb != "evacuate" {
+		f.StringVar(&actionID, "action-id", "", "")
+		f.StringVar(&incarnation, "incarnation", "", "")
+		f.Uint64Var(&expectedRev, "expected-revision", 0, "")
+		f.IntVar(&maxInstances, "max-instances", 0, "")
+		f.IntVar(&maxSnapshots, "max-snapshots", 0, "")
+		f.StringVar(&reason, "reason", "", "")
+		f.StringVar(&receipt, "receipt", "", "")
+	}
+	o.wait = verb == "quiesce"
 	if verb == "drain" {
+		f.BoolVar(&o.wait, "wait", false, "")
+	}
+	if verb == "drain" || verb == "quiesce" {
+		f.DurationVar(&o.waitTimeout, "wait-timeout", 5*time.Minute, "")
+	}
+	var drain activeDrainRequest
+	if verb == "drain" || verb == "evacuate" {
 		f.Func("grace-period", "", drain.setGrace)
 		f.IntVar(&drain.Count, "max-unavailable", 0, "")
 		f.IntVar(&drain.Percent, "max-unavailable-percent", 0, "")
@@ -186,7 +207,7 @@ func parseNodeStateArgs(verb string, args []string) (nodeStateOptions, helpKind,
 	}
 	supplied := map[string]bool{}
 	f.Visit(func(v *flag.Flag) { supplied[v.Name] = true })
-	if verb == "drain" {
+	if verb == "drain" || verb == "evacuate" {
 		var active, policy bool
 		for name := range supplied {
 			switch name {
@@ -210,25 +231,22 @@ func parseNodeStateArgs(verb string, args []string) (nodeStateOptions, helpKind,
 			if drain.Count < 0 || drain.Percent < 0 || drain.Percent > 100 {
 				return o, helpNone, hintErr("--max-unavailable must be non-negative and --max-unavailable-percent must be 0..100")
 			}
-			o.drain, o.bare = &drain, !active
+			o.drain, o.bare = &drain, verb == "drain" && !active
 			return o, helpNone, nil
 		}
 	}
 
-	if (supplied["wait"] || supplied["wait-timeout"]) && verb != "drain" {
-		return o, helpNone, hintErr("--wait and --wait-timeout are only supported for 'node drain'")
-	}
-	if supplied["wait-timeout"] && !*wait {
+	if supplied["wait-timeout"] && !o.wait {
 		return o, helpNone, hintErr("--wait-timeout requires --wait")
 	}
-	if *wait && (*waitTimeout < 50*time.Millisecond || *waitTimeout > 24*time.Hour) {
+	if o.wait && (o.waitTimeout < 50*time.Millisecond || o.waitTimeout > 24*time.Hour) {
 		return o, helpNone, hintErr("--wait-timeout must be between 50ms and 24h")
 	}
 
-	if supplied["action-id"] && !store.ValidNodePolicyActionID(*actionID) {
+	if supplied["action-id"] && !store.ValidNodePolicyActionID(actionID) {
 		return o, helpNone, hintErr("invalid --action-id value")
 	}
-	if !validReason(*reason) {
+	if !validReason(reason) {
 		return o, helpNone, hintErr("invalid --reason value")
 	}
 
@@ -242,23 +260,21 @@ func parseNodeStateArgs(verb string, args []string) (nodeStateOptions, helpKind,
 		return o, helpNone, hintErr("explicit CAS requires all four flags: --incarnation, --expected-revision, --max-instances, --max-snapshots")
 	}
 	if casCount == 4 {
-		if *incarnation == "" || !utf8.ValidString(*incarnation) || strings.ContainsRune(*incarnation, 0) ||
-			*expectedRev == 0 || *expectedRev > math.MaxInt64 ||
-			*maxInstances <= 0 || *maxInstances > math.MaxInt32 ||
-			*maxSnapshots <= 0 || *maxSnapshots > math.MaxInt32 {
+		if incarnation == "" || !utf8.ValidString(incarnation) || strings.ContainsRune(incarnation, 0) ||
+			expectedRev == 0 || expectedRev > math.MaxInt64 ||
+			maxInstances <= 0 || maxInstances > math.MaxInt32 ||
+			maxSnapshots <= 0 || maxSnapshots > math.MaxInt32 {
 			return o, helpNone, hintErr("invalid explicit CAS parameter value")
 		}
 		o.explicitCAS = true
-		o.incarnation = *incarnation
-		o.expectedRevision = *expectedRev
-		o.maxInstances = *maxInstances
-		o.maxSnapshots = *maxSnapshots
+		o.incarnation = incarnation
+		o.expectedRevision = expectedRev
+		o.maxInstances = maxInstances
+		o.maxSnapshots = maxSnapshots
 	}
-	o.actionID = *actionID
-	o.reason = *reason
-	o.receipt = *receipt
-	o.wait = *wait
-	o.waitTimeout = *waitTimeout
+	o.actionID = actionID
+	o.reason = reason
+	o.receipt = receipt
 	return o, helpNone, nil
 }
 
@@ -480,7 +496,19 @@ type nodeWaitView struct {
 	Incarnation     string    `json:"incarnation"`
 	LeaseFresh      *bool     `json:"leaseFresh"`
 	LeaseUntil      time.Time `json:"leaseUntil"`
-	ActiveInstances int       `json:"activeInstances"`
+	ActiveInstances *int      `json:"activeInstances"`
+	Fenced          *bool     `json:"fenced"`
+	PolicyApplied   *bool     `json:"policyApplied"`
+}
+
+func (n nodeWaitView) freshLease() *bool {
+	if n.LeaseFresh != nil {
+		return n.LeaseFresh
+	}
+	if n.LeaseUntil.IsZero() {
+		return nil
+	}
+	return new(time.Now().Before(n.LeaseUntil))
 }
 
 func waitNodeDrained(ctx context.Context, client *http.Client, origin string, opts nodeStateOptions, incarnation string, result envelope, outData map[string]any) (envelope, string, int) {
@@ -517,13 +545,14 @@ func waitNodeDrained(ctx context.Context, client *http.Client, origin string, op
 							continue
 						}
 						found = true
-						lastActive = n.ActiveInstances
-						fresh := !n.LeaseUntil.IsZero() && time.Now().Before(n.LeaseUntil)
-						if n.LeaseFresh != nil {
-							fresh = *n.LeaseFresh
+						fresh := n.freshLease()
+						if fresh != nil {
+							outData["leaseFresh"] = *fresh
 						}
-						outData["activeInstances"] = n.ActiveInstances
-						outData["leaseFresh"] = fresh
+						if n.ActiveInstances != nil && *n.ActiveInstances >= 0 {
+							lastActive = *n.ActiveInstances
+							outData["activeInstances"] = lastActive
+						}
 						if n.State != "" {
 							outData["state"] = n.State
 						}
@@ -540,13 +569,20 @@ func waitNodeDrained(ctx context.Context, client *http.Client, origin string, op
 							result.Error = &safeError{Code: "drain_superseded"}
 							return result, fmt.Sprintf("node %s is no longer draining (current state: %s)", opts.nodeID, n.State), 5
 						}
-						if !fresh {
+						if n.Fenced != nil && *n.Fenced {
+							outData["drained"] = false
+							result.Status = "failed"
+							result.Error = &safeError{Code: "node_fenced_while_draining"}
+							return result, "fencing is not proof that the node has no active sandboxes", 8
+						}
+						if fresh != nil && !*fresh {
 							outData["drained"] = false
 							result.Status = "failed"
 							result.Error = &safeError{Code: "node_offline_while_draining"}
 							return result, fmt.Sprintf("node %s is offline (lease expired); if permanently down, evict with 'cellglen cluster node-remove --cluster-dir <dir> --node-id %s --publish --force-offline'", opts.nodeID, opts.nodeID), 8
 						}
-						if n.State == "draining" && n.ActiveInstances == 0 {
+						if n.Incarnation == incarnation && n.State == "draining" && fresh != nil && *fresh &&
+							n.ActiveInstances != nil && *n.ActiveInstances == 0 && (n.PolicyApplied == nil || *n.PolicyApplied) {
 							outData["drained"] = true
 							result.Data = outData
 							return result, "", 0

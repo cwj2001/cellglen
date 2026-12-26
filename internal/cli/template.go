@@ -24,8 +24,15 @@ Manage and inspect Firecracker templates.
 Subcommands:
   template list
   template build --out ABS_DIR [OPTIONS]
+  template build --remote [--id ID] [--preset NAME | --image IMAGE] [OPTIONS]
+  template delete ID
 
-Build options:
+Remote builds use the active profile's management API and wait for the build
+to become ready. Supported options: --id, --preset, --image, --vcpus, --memory,
+--disk-size-mib, --with-s3fs, and the browser options --shm-mib and
+--chromium-flag. Other build options are local-only.
+
+Local build options:
   --id ID                Logical template identifier (default: preset name, or base)
   --out ABS_DIR          New template output directory; must not already contain template.json (required)
   --manifest-version N   Integrity format: 3 (default, sparse) or 2 (legacy)
@@ -43,7 +50,7 @@ Build options:
   --disk-size-mib N      Raw rootfs device size MiB (default: 1024; code-interpreter: 2048; browser: 4096)
   --shm-mib N            Browser /dev/shm size MiB (default: 1024; 256 to half of memory)
   --chromium-flag FLAG   Override browser's Chromium flags; repeat for each flag
-  --volume-slots N       Writable persistent volume slots captured in the snapshot (default: 0; max: 8)
+  --volume-slots N       Writable persistent volume slots captured in the snapshot (default: 4 with --preset, otherwise 0; max: 8)
   --balloon              Capture a balloon device with OOM deflation and statistics enabled
   --group PATH           Optional leaf cgroup beneath helper cgroupRoot
   --dry-run              Validate inputs, resolve recipe/envd, and print plan without executing
@@ -126,6 +133,7 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 		return o, hk, nil
 	}
 	f := flags("template build")
+	remote := f.Bool("remote", false, "")
 	f.StringVar(&o.id, "id", "", "")
 	f.StringVar(&o.out, "out", "", "")
 	f.IntVar(&o.manifestVersion, "manifest-version", 3, "")
@@ -162,7 +170,10 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 	if f.NArg() != 0 {
 		return o, helpNone, hintErr("unexpected positional argument")
 	}
-	var idSet, presetSet, imageSet, cpuSet, memorySet, diskSet, shmSet bool
+	if *remote {
+		return o, helpNone, hintErr("--remote requires the management API")
+	}
+	var idSet, presetSet, imageSet, cpuSet, memorySet, diskSet, shmSet, slotsSet bool
 	f.Visit(func(fl *flag.Flag) {
 		switch fl.Name {
 		case "id":
@@ -179,8 +190,13 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 			diskSet = true
 		case "shm-mib":
 			shmSet = true
+		case "volume-slots":
+			slotsSet = true
 		}
 	})
+	if presetSet && !slotsSet {
+		o.volumeSlots = 4
+	}
 	if presetSet && imageSet {
 		return o, helpNone, hintErr("--preset and --image cannot be used together")
 	}
@@ -336,6 +352,7 @@ func writeTemplateBuildTable(out io.Writer, res templateBuildResult) error {
 		fmt.Fprintf(&b, "  base image:        %s\n", res.BaseImage)
 	}
 	fmt.Fprintf(&b, "  s3fs-fuse:         %v\n", res.WithS3FS)
+	fmt.Fprintf(&b, "  volume slots:      %d\n", res.VolumeSlots)
 	if res.CodeInterpreter {
 		fmt.Fprintln(&b, "  code-interpreter:  true")
 	}

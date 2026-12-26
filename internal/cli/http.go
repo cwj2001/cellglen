@@ -214,6 +214,9 @@ func remoteJSONError(data any, status int, key string, sensitive []string) *safe
 	if message, ok := fields["message"].(string); ok && result.ServerCode != nil && safeRemoteText(message, data, key, sensitive) {
 		result.Message = message
 	}
+	if hint, ok := fields["hint"].(string); ok && result.ServerCode != nil && safeRemoteText(hint, data, key, sensitive) {
+		result.Hint = hint
+	}
 	return result
 }
 

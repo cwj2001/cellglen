@@ -20,7 +20,7 @@ Setup & Cluster:
   upgrade preflight Check for upgrade blockers without changing the deployment
 
 Sandboxes & Templates:
-  template          Build and list Firecracker VM templates
+  template          Build, list, and delete Firecracker VM templates
   sandbox           Create, inspect, suspend, step, rewind, and delete sandboxes
   exec              Run and manage commands inside a sandbox
   file              Read, write, list, and manage files inside a sandbox
@@ -30,7 +30,7 @@ Sandboxes & Templates:
   volumes           Create, list, inspect, and delete writable volumes
 
 Operations & Diagnostics:
-  node              List nodes, inspect policy, and drain or ready worker nodes
+  node              Explain node readiness, cordon, evacuate, quiesce, or ready workers
   secret            Manage write-only encrypted secrets for E2B network.rules
   egress            Inspect kernel-enforced sandbox egress audit records
   diagnostics       Inspect node, sandbox, backlog, operation, and metrics diagnostics
@@ -211,6 +211,8 @@ const debugHelp = `Usage: cellglen debug bundle [--out PATH] [--url ORIGIN]
 Create a private redacted .tar.gz with build, hardware, kernel, and cgroup
 details. Include readiness and recent cluster events when reachable through
 --url or the selected profile. Only the configured origin receives its API key.
+effective-config-summary.json reports redacted settings and custody blockers
+when available. Node policy inspection uses the matching profile's operator mTLS.
 The output path must not exist. Defaults to cellglen-debug-TIMESTAMP.tar.gz.
 `
 
@@ -542,14 +544,18 @@ var templatePresetHelp = func() string {
 
 var templatePrimaryHelp = `Usage: cellglen template SUBCOMMAND [OPTIONS]
 
-Build and list Firecracker VM templates.
+Build and list Firecracker VM templates. Remote builds require templateBuild
+on the controller. Delete removes a managed template, not a local directory.
 
 Subcommands:
   template list
+  template delete ID
+  template build --remote [--id ID] [--preset NAME | --image IMAGE] [--vcpus N] [--memory N] [--disk-size-mib N] [--with-s3fs] [--shm-mib N] [--chromium-flag FLAG]
   template build --out ABS_DIR [--manifest-version 2|3] [--preset NAME | --image IMAGE] [--id ID] [--with-s3fs] [--vcpus N] [--memory N] [--disk-size-mib N] [--volume-slots N] [--balloon] [--dry-run]
 
 Options (build):
-  --out ABS_DIR        New template output directory (required)
+  --out ABS_DIR        New template output directory (required for local builds)
+  --remote             Submit to the controller and wait for build status
   --manifest-version N Integrity format: 3 (default, sparse) or 2 (legacy)
   --preset NAME        Built-in recipe preset: ` + templatePresetHelp + `
   --id ID              Logical template identifier (default: preset name, or base)
@@ -558,7 +564,7 @@ Options (build):
   --vcpus N            Template vCPUs 1..32 (default: 1)
   --memory N           Template memory MiB 128..1048576 (default: 512; code-interpreter: 1024)
   --disk-size-mib N    Raw rootfs size MiB (default: 1024; code-interpreter: 2048)
-  --volume-slots N     Writable volume slots captured in the snapshot (default: 0; max: 8)
+  --volume-slots N     Local volume slots (default: 4 for built-in presets, 0 otherwise; max: 8)
   --balloon            Capture a balloon device with OOM deflation and statistics enabled
   --dry-run            Validate inputs and print build plan without executing
 
@@ -580,6 +586,8 @@ Subcommands:
   sandbox create    [--template ID] [--storage-mode none|binding] [--storage-binding ID] [--credential NAME] [--auto-pause]
   sandbox list      [--state STATES] [--filter-template ID] [--limit N] [--order asc|desc] [--next-token TOKEN]
   sandbox get       ID
+  sandbox inspect   ID [--limit N] [--since RFC3339_OR_UNIX_SECONDS]
+  sandbox shell     ID [--user USER] [--detach]
   sandbox connect   ID [--seconds N]
   sandbox timeout   ID --seconds N
   sandbox pause     ID
@@ -611,6 +619,8 @@ All sandbox subcommands (including protocol-level create-intent and receipts):
   sandbox intent-get --request-file FILE | --descriptor DESCRIPTOR
   sandbox list [--limit N] [--next-token TOKEN] [--order asc|desc] [--state STATES] [--filter-template ID]
   sandbox get ID
+  sandbox inspect ID [--limit N] [--since RFC3339_OR_UNIX_SECONDS]
+  sandbox shell ID [--handle FILE] [--user USER] [--detach]
   sandbox connect ID [--seconds N] [--receipt NEW_FILE]
   sandbox timeout ID --seconds N [--receipt NEW_FILE]
   sandbox pause ID [--receipt NEW_FILE]
@@ -690,6 +700,8 @@ cached handle from 'sandbox create'/'connect' when --handle is omitted.
 Subcommands:
   file get    SID REMOTE_PATH --out NEW_FILE [--user USER]
   file put    SID REMOTE_PATH --input FILE [--user USER]
+  file push   SID LOCAL_DIR REMOTE_DIR [--user USER]
+  file pull   SID REMOTE_DIR LOCAL_DIR [--user USER]
   file info   SID REMOTE_PATH [--user USER]
   file list   SID REMOTE_PATH [--user USER]
   file mkdir  SID REMOTE_PATH [--user USER]
@@ -708,6 +720,8 @@ const fileAdvancedHelp = `Usage: cellglen file SUBCOMMAND [OPTIONS]
 Subcommands (with explicit handle and receipt overrides):
   file get    SID REMOTE_PATH [--handle FILE] --out NEW_FILE [--user USER]
   file put    SID REMOTE_PATH [--handle FILE] --input FILE [--user USER] [--receipt NEW_FILE]
+  file push   SID LOCAL_DIR REMOTE_DIR [--handle FILE] [--user USER] [--receipt NEW_FILE]
+  file pull   SID REMOTE_DIR LOCAL_DIR [--handle FILE] [--user USER]
   file info   SID REMOTE_PATH [--handle FILE] [--user USER]
   file list   SID REMOTE_PATH [--handle FILE] [--user USER]
   file mkdir  SID REMOTE_PATH [--handle FILE] [--user USER] [--receipt NEW_FILE]
@@ -826,11 +840,18 @@ Subcommands:
   node list
   node sandboxes ID
   node policy get ID
+  node explain ID [--json]
+  node cordon ID [--reason TEXT]
+  node quiesce ID [--reason TEXT] [--wait-timeout DURATION]
+  node evacuate ID [--grace-period DURATION] [--max-unavailable N] [--max-unavailable-percent N] [--dry-run] [--json]
   node drain ID [--grace-period DURATION] [--max-unavailable N] [--max-unavailable-percent N] [--dry-run] [--json]
   node drain ID [--reason TEXT] [--wait] [--wait-timeout DURATION]
   node ready ID [--reason TEXT]
   node action ACTION_ID
 ` + nodeRegistryHelp + `
+
+Cordon stops new placement. Quiesce also waits for the node to empty without
+evicting. Both require operator mTLS. Evacuate explicitly requests eviction.
 
 Active drain uses the management API to cordon and evict. The per-sandbox
 grace period is in whole seconds (e.g. 30s). Without an explicit budget,

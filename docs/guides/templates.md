@@ -63,6 +63,7 @@ cellglen template build --preset base --rootfs /path/to/prepared-rootfs.ext4 \
 | `--manifest-version` | `3` (default, sparse integrity) or `2` (legacy whole-file SHA-256). |
 | `--preset` / `--image` | Built-in preset (`base`, `python`, `node`, `code-interpreter`) or custom OCI image (mutually exclusive). |
 | `--id` | Logical template ID (defaults to preset name or `base`). |
+| `--volume-slots` | Local built-in presets reserve four volume slots by default. Pass `0` to disable or choose up to `8`. Custom images default to `0`. |
 | `--with-s3fs` | Install `s3fs-fuse` for S3 `/dataset` bindings (default off). |
 | `--helper`, `--envd` | Absolute paths to `vmm-helper` (`/usr/local/bin/vmm-helper`) and `cellglen-envd`. |
 | `--rootfs` | Prebuilt ext4 image with guest init + `envd` already installed (skips container build). |

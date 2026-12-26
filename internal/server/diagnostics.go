@@ -139,6 +139,8 @@ func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/backlog", s.api(s.diagnosticHandler("backlog")))
 	mux.HandleFunc("GET /v1/diagnostics/nodes/{nodeID}/operation", s.api(s.diagnosticHandler("operation")))
 	mux.HandleFunc("GET /v1/diagnostics/sandboxes/{sandboxID}", s.api(s.diagnosticHandler("sandbox")))
+	mux.HandleFunc("GET /sandboxes/{sandboxID}/logs", s.api(s.diagnosticHandler("logs")))
+	mux.HandleFunc("GET /v2/sandboxes/{sandboxID}/logs", s.api(s.diagnosticHandler("logs")))
 	mux.HandleFunc("GET /v1/diagnostics/sandboxes/{sandboxID}/egress", s.api(s.egressAuditHandler))
 	mux.HandleFunc("GET /v1/diagnostics/sandboxes/{sandboxID}/egress/metrics", s.api(s.egressAuditHandler))
 }
@@ -236,8 +238,17 @@ func diagnosticQuery(r *http.Request, kind string) (diagnostics.Query, error) {
 				return diagnostics.Query{}, invalid
 			}
 			query.Cursor = entries[0]
+		case "since":
+			if kind != "logs" {
+				return diagnostics.Query{}, invalid
+			}
+			var ok bool
+			query.Since, ok = diagnostics.ParseLogSince(entries[0])
+			if !ok {
+				return diagnostics.Query{}, invalid
+			}
 		case "limit":
-			if kind != "operations" && kind != "sandbox" && kind != "backlog" {
+			if kind != "operations" && kind != "sandbox" && kind != "backlog" && kind != "logs" {
 				return diagnostics.Query{}, invalid
 			}
 			for _, c := range entries[0] {
@@ -333,12 +344,12 @@ func writeDiagnosticMetrics(w http.ResponseWriter, r *http.Request, ctx context.
 
 func (s *Server) diagnosticHandler(kind string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if kind == "metrics" && rejectDiagnosticMetricsBody(w, r, false) {
+		if (kind == "metrics" || kind == "logs") && rejectDiagnosticMetricsBody(w, r, kind == "logs") {
 			return
 		}
 		query, err := diagnosticQuery(r, kind)
 		id := r.PathValue("nodeID")
-		if kind == "sandbox" {
+		if kind == "sandbox" || kind == "logs" {
 			id = r.PathValue("sandboxID")
 			query.SandboxID = id
 		}
@@ -360,7 +371,7 @@ func (s *Server) diagnosticHandler(kind string) http.HandlerFunc {
 			return
 		}
 		var node *executionNode
-		if kind == "sandbox" {
+		if kind == "sandbox" || kind == "logs" {
 			node, err = s.router.resolve(id)
 		} else {
 			s.router.mu.RLock()
@@ -396,6 +407,10 @@ func (s *Server) diagnosticHandler(kind string) http.HandlerFunc {
 		}
 		if ctx.Err() != nil || result.Owner != owner || !nodeagent.ValidateDiagnosticResult(query, result) {
 			reject(w, 503, "diagnostics unavailable")
+			return
+		}
+		if kind == "logs" {
+			writeDiagnosticJSON(w, result.Logs)
 			return
 		}
 		if kind == "metrics" {

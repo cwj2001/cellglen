@@ -96,6 +96,7 @@ type Firecracker struct {
 	ParallelZstdWorkers   int
 	BaseStore             *templatebuild.BaseStore
 	jailStateDir          string
+	diagnostics           diagRing
 	vsocks                map[string]*fcGuestVsock // guarded by netMu; nil entry means evicted
 	sharedFSMu            sync.Mutex               // Manager creation, replacement and shutdown.
 	sharedFS              atomic.Pointer[sharedfs.Manager]
@@ -1804,6 +1805,9 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 			f.auditDetach(n.Index, n.Receipt.Birth)
 		}
 	}
+	// The helper unlinks the original jail on kill. Take its bounded tail
+	// before that cut and publish a terminal observation only after success.
+	logs := f.readVMLogs(ctx, i.ID, true)
 	if d, ok := f.driver.(fcRewindStopper); retained != nil && ok {
 		err = d.StopForRewind(ctx, i.ID, n.Index)
 	} else if sk, ok := f.driver.(fcSlotKiller); networkErr == nil && ok {
@@ -1813,6 +1817,9 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 	}
 	if err != nil {
 		return err
+	}
+	if logs.Exit != nil {
+		f.diagnostics.record(logs)
 	}
 	f.EvictVsock(i.ID)
 	// Retire the stopped run's memory even when rewind keeps its slot.

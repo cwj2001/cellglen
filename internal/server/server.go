@@ -327,7 +327,6 @@ func (s *Server) routes() http.Handler {
 	for _, unimpl := range []string{
 		"/volumes", "/volumes/", "/volumecontent/",
 		"/teams", "/teams/",
-		"GET /sandboxes/{id}/logs", "GET /v2/sandboxes/{id}/logs",
 	} {
 		mux.HandleFunc(unimpl, s.api(s.notImplemented))
 	}
@@ -406,8 +405,42 @@ func retryAfterUnavailable(w http.ResponseWriter, status int) {
 }
 
 func reject(w http.ResponseWriter, status int, message string) {
+	code, hint := rejectionAdvice(status)
+	rejectWithHint(w, status, code, message, hint)
+}
+
+func rejectionAdvice(status int) (string, string) {
+	switch status {
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		return "invalid_request", "Check the request fields and supported options."
+	case http.StatusUnauthorized:
+		return "unauthorized", "Check the credentials for this endpoint."
+	case http.StatusForbidden:
+		return "forbidden", "Check the caller's role and access policy."
+	case http.StatusNotFound:
+		return "not_found", "Verify the resource ID and selected cluster."
+	case http.StatusConflict:
+		return "conflict", "Inspect the current resource state before retrying."
+	case http.StatusRequestEntityTooLarge:
+		return "request_too_large", "Reduce the request size."
+	case http.StatusTooManyRequests:
+		return "rate_limited", "Reduce concurrency and respect Retry-After."
+	case http.StatusNotImplemented:
+		return "unsupported", "Check server capabilities and enabled features."
+	case http.StatusBadGateway:
+		return "bad_gateway", "Check the execution node and inspect the operation outcome before retrying."
+	case http.StatusServiceUnavailable:
+		return "unavailable", "Check node readiness and capacity. Respect Retry-After before retrying safe requests."
+	case http.StatusGatewayTimeout:
+		return "gateway_timeout", "Inspect the operation outcome before retrying."
+	default:
+		return "request_failed", "Check the request and inspect the operation outcome."
+	}
+}
+
+func rejectWithHint(w http.ResponseWriter, status int, code, message, hint string) {
 	retryAfterUnavailable(w, status)
-	writeJSON(w, status, map[string]any{"code": status, "message": message})
+	writeJSON(w, status, map[string]any{"code": status, "message": message, "error_code": code, "hint": hint})
 }
 func decode(w http.ResponseWriter, r *http.Request, value any) error {
 	return managementjson.Decode(w, r, value, 64<<10)
@@ -755,7 +788,7 @@ func (s *sandboxGateway) operationError(w http.ResponseWriter, err error, messag
 	case errors.As(err, &execution) && execution.Code == "template_manifest_mismatch":
 		reject(w, http.StatusConflict, "template generation changed")
 	case errors.Is(err, nodeagent.ErrRewindVolumesAttached):
-		reject(w, http.StatusConflict, "snapshot capture is not supported while writable volumes are attached")
+		rejectWithHint(w, http.StatusConflict, "writable_volumes_attached", "snapshot capture is not supported while writable volumes are attached", writableVolumesHint)
 	case errors.Is(err, nodeagent.ErrConflict):
 		reject(w, 409, "sandbox operation in progress")
 	case errors.As(err, &execution) && execution.Code == "lifetime_unsupported":

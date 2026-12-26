@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/egress"
 )
 
@@ -127,7 +128,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 	group, verb := a[0], a[1]
 	r.command = group + " " + verb
 	switch r.command {
-	case "sandbox create", "sandbox create-intent", "sandbox intent-get", "sandbox get", "sandbox list", "sandbox connect", "sandbox timeout", "sandbox delete", "sandbox suspend", "sandbox pause", "sandbox hibernate", "sandbox resume", "snapshot list", "snapshot create", "snapshot get", "snapshot restore", "snapshot delete", "checkpoint publish", "checkpoint get", "checkpoint restore", "checkpoint list", "checkpoint delete", "operation get", "operation recover":
+	case "sandbox create", "sandbox create-intent", "sandbox intent-get", "sandbox get", "sandbox inspect", "sandbox list", "sandbox connect", "sandbox timeout", "sandbox delete", "sandbox suspend", "sandbox pause", "sandbox hibernate", "sandbox resume", "snapshot list", "snapshot create", "snapshot get", "snapshot restore", "snapshot delete", "checkpoint publish", "checkpoint get", "checkpoint restore", "checkpoint list", "checkpoint delete", "operation get", "operation recover":
 	default:
 		return r, errUnsupported
 	}
@@ -152,6 +153,7 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 	seconds := f.Int("seconds", 0, "")
 	level := f.String("level", "", "")
 	limit := f.Int("limit", 0, "")
+	since := f.String("since", "", "")
 	next := f.String("next-token", "", "")
 	cursor := f.String("cursor", "", "")
 	order := f.String("order", "", "")
@@ -326,6 +328,25 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 		}
 		r.path = "/v1/create-intents/" + url.PathEscape(d)
 		r.intent = true
+	case "sandbox inspect":
+		allow("limit", "since")
+		q := url.Values{}
+		if supplied["limit"] {
+			if *limit < 1 || *limit > diagnostics.MaxLimit {
+				return r, hintErr("--limit must be 1..100")
+			}
+			q.Set("limit", strconv.Itoa(*limit))
+		}
+		if supplied["since"] {
+			if _, ok := diagnostics.ParseLogSince(*since); !ok {
+				return r, hintErr("--since must be an RFC3339 time or Unix seconds")
+			}
+			q.Set("since", *since)
+		}
+		r.path = "/v2/sandboxes/" + id + "/logs"
+		if len(q) != 0 {
+			r.path += "?" + q.Encode()
+		}
 	case "sandbox get", "sandbox delete":
 		r.path = "/sandboxes/" + id
 		if verb == "delete" {

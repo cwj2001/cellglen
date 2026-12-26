@@ -493,7 +493,11 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	if err != nil {
 		return err
 	}
-	defer log.Close()
+	defer func() {
+		if log != nil {
+			log.Close()
+		}
+	}()
 	if err = setOwnerMode(log, h.config.NodeUID, peerGID, 0600); err != nil {
 		return err
 	}
@@ -652,7 +656,8 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 		return err
 	}
 	if h.reaper != nil {
-		h.reaper.Watch(childPID)
+		h.reaper.watch(detachedChild{pid: childPID, serial: log})
+		log = nil // Reaper owns the descriptor until exit or daemon shutdown.
 	}
 	_ = c.Process.Release()
 	ready := false

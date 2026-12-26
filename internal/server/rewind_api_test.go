@@ -118,6 +118,22 @@ func rewindAPITestJSON(t *testing.T, got, want string) {
 	if err := json.Unmarshal([]byte(want), &expected); err != nil {
 		t.Fatal(err)
 	}
+	if problem, ok := expected.(map[string]any); ok && problem["code"] != nil && problem["message"] != nil {
+		reply, ok := actual.(map[string]any)
+		if !ok {
+			t.Fatalf("expected an error response, got %s", got)
+		}
+		code, _ := reply["error_code"].(string)
+		hint, _ := reply["hint"].(string)
+		if code == "" || hint == "" {
+			t.Fatalf("missing error code or hint: %s", got)
+		}
+		if strings.Contains(problem["message"].(string), "writable volumes") && (code != "writable_volumes_attached" || !strings.Contains(hint, "volume detach")) {
+			t.Fatalf("missing writable volume remediation: %s", got)
+		}
+		delete(reply, "error_code")
+		delete(reply, "hint")
+	}
 	if !reflect.DeepEqual(actual, expected) {
 		t.Fatalf("got %s, want %s", got, want)
 	}

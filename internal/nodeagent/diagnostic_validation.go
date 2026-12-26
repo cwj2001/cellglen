@@ -58,6 +58,9 @@ func ValidateDiagnosticResult(q diagnostics.Query, n diagnostics.Node) bool {
 	if !validDiagnosticQuery(q) || n.Version != diagnostics.Version || n.ObservedAt.IsZero() || !diagnosticOwner(n.Owner) || !diagnosticAvailability(n.Availability, n.ReasonCode) || n.Operations == nil || len(n.NextCursor) > diagnostics.MaxCursorBytes || !utf8.ValidString(n.NextCursor) || strings.ContainsAny(n.NextCursor, "\r\n\x00") {
 		return false
 	}
+	if (q.Kind == "logs") != (n.Logs != nil) {
+		return false
+	}
 	if !validEgressAdmissionReason(n.AdmissionReasonCode) || q.Kind != "summary" && n.AdmissionReasonCode != "" {
 		return false
 	}
@@ -88,8 +91,11 @@ func ValidateDiagnosticResult(q diagnostics.Query, n diagnostics.Node) bool {
 		if n.Capacity != nil || n.Sandbox != nil || len(n.Operations) != 0 || n.Backlog == nil || len(n.Backlog) > limit {
 			return false
 		}
-	case "sandbox":
+	case "sandbox", "logs":
 		if n.Capacity != nil || n.Sandbox == nil || len(n.Operations) > limit || n.Sandbox.ID != q.SandboxID || n.Sandbox.Owner != n.Owner || (n.Sandbox.TemplateID != "" && !identifier.MatchString(n.Sandbox.TemplateID)) {
+			return false
+		}
+		if q.Kind == "logs" && (n.Truncated || len(n.Operations) != 0 || n.Logs.State != n.Sandbox.State || !n.Logs.Valid(q)) {
 			return false
 		}
 		phase, state := diagnosticBindingPhase(n.Sandbox.Phase)
