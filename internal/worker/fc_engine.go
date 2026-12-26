@@ -92,27 +92,28 @@ type fcRewindStopper interface {
 // No operation on this backend invokes the msb executable.
 type Firecracker struct {
 	// Set by the node before admitting work. A nil cache uses the process default.
-	SharedChunkCache    *SharedChunkCache
-	ParallelZstdWorkers int
-	BaseStore           *templatebuild.BaseStore
-	jailStateDir        string
-	vsocks              map[string]*fcGuestVsock // guarded by netMu; nil entry means evicted
-	sharedFSMu          sync.Mutex               // Manager creation, replacement and shutdown.
-	sharedFS            atomic.Pointer[sharedfs.Manager]
-	w                   *Worker
-	driver              fcDriver
-	uffd                fcUFFDManager
-	balloon             *FCBalloonClient
-	mountGuestVolumes   bool
-	auditAttach         func(context.Context, string, string, int, firecracker.NetworkReceipt) error
-	auditDetach         func(int, string)
-	broker              BrokerProvider
-	template            string                         // node-materialized pristine snapshot beneath Home (single-template mode)
-	validatedTemplate   fctemplate.Manifest            // immutable identity of the validated cache (single-template mode)
-	validatedIdentity   string                         // canonical manifest SHA-256 (single-template mode)
-	templates           map[string]fcValidatedTemplate // validated templates keyed by logical ID (multi-template mode)
-	templateOrder       []string                       // sorted logical template IDs (multi-template mode)
-	sparse4KProbe       func(string) bool              // optional test override for 4 KiB SEEK_DATA/SEEK_HOLE probe
+	SharedChunkCache      *SharedChunkCache
+	ParallelZstdWorkers   int
+	BaseStore             *templatebuild.BaseStore
+	jailStateDir          string
+	vsocks                map[string]*fcGuestVsock // guarded by netMu; nil entry means evicted
+	sharedFSMu            sync.Mutex               // Manager creation, replacement and shutdown.
+	sharedFS              atomic.Pointer[sharedfs.Manager]
+	w                     *Worker
+	driver                fcDriver
+	uffd                  fcUFFDManager
+	balloon               *FCBalloonClient
+	mountGuestVolumes     bool
+	auditAttach           func(context.Context, string, string, int, firecracker.NetworkReceipt) error
+	auditDetach           func(int, string)
+	broker                BrokerProvider
+	template              string                         // node-materialized pristine snapshot beneath Home (single-template mode)
+	validatedTemplate     fctemplate.Manifest            // immutable identity of the validated cache (single-template mode)
+	validatedIdentity     string                         // canonical manifest SHA-256 (single-template mode)
+	templates             map[string]fcValidatedTemplate // validated templates keyed by logical ID (multi-template mode)
+	templateOrder         []string                       // sorted logical template IDs (multi-template mode)
+	failedStaticTemplates []string                       // immutable after startup
+	sparse4KProbe         func(string) bool              // optional test override for 4 KiB SEEK_DATA/SEEK_HOLE probe
 
 	// Existing checkpoint and snapshot readers rely on the boot catalog above
 	// being immutable. Online changes are kept in a separate registry.
@@ -176,6 +177,11 @@ func (f *Firecracker) Config() Config { return f.w.config.normalized() }
 // SetGuestVolumeMounts controls mounting attached block devices through envd
 // before the application starts or a restored workload thaws.
 func (f *Firecracker) SetGuestVolumeMounts(enabled bool) { f.mountGuestVolumes = enabled }
+
+// FailedStaticTemplates reports configured templates isolated at startup.
+func (f *Firecracker) FailedStaticTemplates() []string {
+	return slices.Clone(f.failedStaticTemplates)
+}
 
 // TemplateCatalog reports the current validated templates held by this
 // Firecracker worker. The legacy entry has an empty ID, which the caller binds

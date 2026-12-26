@@ -184,11 +184,15 @@ See [internal operator routes](../reference/api.md#internal-operator-and-transpo
 
 </details>
 
+### Publish policy without stopping the controller
+
+Use `cellglen serve controller --config "$CONFIG" --publish-config --expected-revision "$REV" --controller-url "$CONTROLLER_URL"` with the controller role certificate. For a static inventory, this changes capacity limits only; keep every node, address, port range and execution profile unchanged. Apply the same receipt to running replicas before their supersession guard latches, or restart them with the published configuration. For registry policy, specify one registered node's `nodeLabels` or `nodeTaints` and use that row's revision. Omit `--controller-url` for offline publication. For label canaries, policy acknowledgements and rollback, see [control streams](../reference/configuration.md#control-streams).
+
 <a id="restart-certificate-renewal-and-directory-refresh"></a>
 
 ## Certificate renewal, live reload, and directory refresh
 
-Running controllers, `node-agent` instances, and `data-gateway` processes automatically hot-reload **leaf TLS certificates** and **management API key hashes** every 60 seconds (or immediately on `SIGHUP`), without dropping in-flight connections (`SIGHUP` on `node-agent` also reloads local `worker.sharedFS` exports). **Cluster CA trust bundle rotation and static config changes still require a planned restart.**
+Serving roles reload TLS leaves and cluster CA trust, and controllers reload management API key hashes, every 60 seconds or immediately on `SIGHUP`. New connections use the new trust bundle; in-flight requests can finish. `SIGHUP` also reloads [runtime policy](../reference/configuration.md#control-streams) and local `worker.sharedFS` exports. Static listener, filesystem and hardware changes still require a planned restart.
 
 1. **Drain & isolate (only when restarting or rotating the cluster CA)**: for leaf-only renewal you can replace files in place without draining; for restarts or CA rotation, drain affected nodes ([verify zero active/unresolved work](#drain-and-ready-a-node)) and remove affected endpoints from external load balancers.
 2. **Renew leaf certificates**:
@@ -199,13 +203,13 @@ Running controllers, `node-agent` instances, and `data-gateway` processes automa
      3. Preview with `cellglen cluster join --bundle "$BUNDLE" --dir "$DEPLOY_DIR" --update --dry-run` (reports filenames/actions, not diffs) and compare incoming bundle JSON against your backup so custom templates, quotas, bindings, broker routes, and `httpPorts` are preserved.
      4. Verify CA trusts (`tls/cluster-ca.crt` must be a subset of the installed cluster CA — `join --update` intentionally rejects new root CAs; for gateways, check the public leaf and SAN against the client-trusted CA). On replicas, check `secretsKeyAction` (`--replace-secrets-key` never re-encrypts vault records; `CELLGLEN_SECRETS_KEY_FILE` still wins).
      5. Apply with `cellglen cluster join --bundle "$BUNDLE" --dir "$DEPLOY_DIR" --update` (does not install `/etc/cellglen/vmm-helper.json` or systemd units — apply helper policy separately via `cellglen host policy-apply`).
-   - **CA rotation**: distribute a combined old + new CA trust bundle out of band, restart all peers before switching leaf certificates, then remove the old CA trust after every peer verifies cleanly.
+   - **CA rotation**: distribute a combined old + new CA trust bundle with `cluster join --update --allow-ca-rotation`. Check the audit receipt and reload all peers before switching leaves. Remove the old CA only after every peer verifies cleanly. The explicit flag requires at least one shared CA; a disjoint replacement is rejected.
 3. **Validate & reload/restart**:
    As the **service user**, run `doctor`:
    ```sh
    cellglen doctor --dir "${DEPLOY_DIR:?Set DEPLOY_DIR}"
    ```
-   For leaf-only cert renewal, send `SIGHUP` (or wait up to 60 s for the automatic watcher) and check logs for successful reload. For config or CA changes, restart the unit as the **administrator**, then verify status and logs as the **service user**:
+   For leaf-only cert renewal, send `SIGHUP` (or wait up to 60 s for the automatic watcher) and check logs for successful reload. For changes to static settings, restart the unit as the **administrator**, then verify status and logs as the **service user**:
    ```sh
    sudo cellglen service restart
    ```

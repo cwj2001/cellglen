@@ -36,6 +36,18 @@ type TemplateSyncService interface {
 	RemoveTemplate(context.Context, string) error
 }
 
+// TemplateBuildRemovalService can remove and retire one build without touching
+// a different build that now uses the same public template ID.
+type TemplateBuildRemovalService interface {
+	RemoveTemplateBuild(ctx context.Context, id, buildID string) error
+}
+
+const retiredTemplateBuildKey = "retired-template-build:"
+
+func templateRetirementKey(id, buildID string) string {
+	return retiredTemplateBuildKey + id + ":" + buildID
+}
+
 func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) response {
 	if !templatebuild.ValidTemplateID(req.TemplateID) || !templatebuild.ValidBuildID(req.BuildID) ||
 		!validCheckpointDigest(req.ManifestSHA256) || !validCheckpointDigest(req.BundleSHA256) {
@@ -126,6 +138,12 @@ func (a *Agent) syncTemplate(ctx context.Context, req TemplateSyncRequest) respo
 	}()
 	if ctx.Err() != nil {
 		return refused("request_cancelled")
+	}
+	var retired int
+	if err := a.journal.db.QueryRowContext(ctx, "SELECT 1 FROM authority WHERE key=?", templateRetirementKey(req.TemplateID, req.BuildID)).Scan(&retired); err == nil {
+		return refused("not_found")
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return refused("template_registration_failed")
 	}
 	// The inode follows the rename. Persist it before either name can be
 	// the only surviving copy, without granting custody of a losing target.
@@ -234,8 +252,8 @@ func (a *Agent) registerTemplate(ctx context.Context, dyn worker.DynamicTemplate
 	return response{Template: &info}, old
 }
 
-func (a *Agent) removeTemplate(ctx context.Context, id string) response {
-	if !templatebuild.ValidTemplateID(id) {
+func (a *Agent) removeTemplate(ctx context.Context, id, buildID string) response {
+	if !templatebuild.ValidTemplateID(id) || buildID != "" && !templatebuild.ValidBuildID(buildID) {
 		return refused("invalid_request")
 	}
 	a.templateMu.Lock()
@@ -243,9 +261,9 @@ func (a *Agent) removeTemplate(ctx context.Context, id string) response {
 	a.mu.Lock()
 	installed := a.templateReady(id)
 	var reg templateRegistration
-	out := a.unregisterTemplateLocked(ctx, id, &reg)
+	out := a.unregisterTemplateLocked(ctx, id, buildID, &reg)
 	a.mu.Unlock()
-	if out.Code != "" {
+	if out.Code != "" || reg.Dir == "" {
 		return out
 	}
 	if !installed {
@@ -274,27 +292,46 @@ func (a *Agent) retireTemplateCache(identity string) {
 	reaper.RetireTemplateCache(identity)
 }
 
-func (a *Agent) unregisterTemplateLocked(ctx context.Context, id string, reg *templateRegistration) response {
+func (a *Agent) unregisterTemplateLocked(ctx context.Context, id, buildID string, reg *templateRegistration) response {
 	if a.closed {
 		return refused("closed")
 	}
 	if ctx.Err() != nil {
 		return refused("request_cancelled")
 	}
-	if a.staticTemplates[id] {
-		return refused("template_static_conflict")
-	}
-	if refusal := a.templateRemovalRefusalLocked(ctx, id); refusal != "" {
-		return refused(refusal)
+	if buildID == "" {
+		if a.staticTemplates[id] {
+			return refused("template_static_conflict")
+		}
+		if refusal := a.templateRemovalRefusalLocked(ctx, id); refusal != "" {
+			return refused(refusal)
+		}
 	}
 	// Neither a disabled store nor a failed restore proves journal absence.
 	var raw []byte
 	err := a.journal.db.QueryRowContext(ctx, "SELECT value FROM authority WHERE key=?", templateKey+id).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) && !a.templateReady(id) {
-		return refused("not_found")
-	}
-	if err != nil || !decodeTemplateRegistration(raw, id, reg) {
+	missing := errors.Is(err, sql.ErrNoRows) && (!a.templateReady(id) || a.staticTemplates[id])
+	if !missing && (err != nil || !decodeTemplateRegistration(raw, id, reg)) {
 		return refused("template_unregistration_failed")
+	}
+	if buildID != "" {
+		if missing || reg.Bundle.BuildID != buildID {
+			*reg = templateRegistration{}
+			// Retire the exact generation even when absent, so a sync RPC
+			// still staging its artifacts cannot subsequently resurrect it.
+			if _, err := a.journal.db.ExecContext(ctx, `INSERT INTO authority(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING`, templateRetirementKey(id, buildID), ""); err != nil {
+				return refused("template_unregistration_failed")
+			}
+			return response{}
+		}
+		if a.staticTemplates[id] {
+			return refused("template_static_conflict")
+		}
+		if refusal := a.templateRemovalRefusalLocked(ctx, id); refusal != "" {
+			return refused(refusal)
+		}
+	} else if missing {
+		return refused("not_found")
 	}
 	dyn, ok := a.engine.(worker.DynamicTemplateEngine)
 	installed := a.templateReady(id)
@@ -306,7 +343,7 @@ func (a *Agent) unregisterTemplateLocked(ctx context.Context, id string, reg *te
 			return refused("template_unregistration_failed")
 		}
 	}
-	if _, err := a.journal.db.Exec("DELETE FROM authority WHERE key=?", templateKey+id); err != nil {
+	if err := a.deleteTemplateRegistration(ctx, id, buildID); err != nil {
 		if installed {
 			_, _ = dyn.RegisterTemplate(context.Background(), reg.spec())
 		}
@@ -319,6 +356,23 @@ func (a *Agent) unregisterTemplateLocked(ctx context.Context, id string, reg *te
 		a.updateTemplateCatalogLocked(next)
 	}
 	return response{}
+}
+
+func (a *Agent) deleteTemplateRegistration(ctx context.Context, id, buildID string) error {
+	tx, err := a.journal.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM authority WHERE key=?", templateKey+id); err != nil {
+		return err
+	}
+	if buildID != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO authority(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING`, templateRetirementKey(id, buildID), ""); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // A batched admission releases mu before its binding is visible to WAL readers.

@@ -55,8 +55,11 @@ func (p *policySweep) close() {
 }
 
 func (s *Server) startPolicyReconciliation(ctx context.Context) {
-	if s.policyPublication == nil {
-		return // Embedded-local execution has no shared publication to reconcile.
+	s.publicationMu.Lock()
+	published := s.policyPublication != nil
+	s.publicationMu.Unlock()
+	if !published {
+		return // Embedded-local and registry-only execution have no static publication.
 	}
 	s.policyDone = make(chan struct{})
 	go func() {
@@ -71,7 +74,7 @@ func (s *Server) startPolicyReconciliation(ctx context.Context) {
 				return
 			case <-tick.C:
 				if err := p.once(ctx); err != nil && ctx.Err() == nil {
-					slog.Warn("controller policy reconciliation unavailable", "configurationRevision", s.policyPublication.Revision, "error", err)
+					slog.Warn("controller policy reconciliation unavailable", "error", err)
 				}
 			}
 		}
@@ -81,9 +84,6 @@ func (s *Server) startPolicyReconciliation(ctx context.Context) {
 // reconcilePoliciesOnce is the same bounded sweep used by the persistent loop.
 // Its result describes the metadata observation, not an all-node application ACK.
 func (s *Server) reconcilePoliciesOnce(ctx context.Context) error {
-	if s.policyPublication == nil {
-		return nil
-	}
 	p := newPolicySweep(ctx, s)
 	defer p.close()
 	return p.once(ctx)
@@ -93,27 +93,17 @@ func (p *policySweep) once(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	d := p.server.router
-	d.mu.RLock()
-	for i, n := range p.nodes {
-		p.targets[i] = captureNodePolicyTarget(n)
+	s := p.server
+	s.publicationMu.Lock()
+	if s.policyPublication == nil {
+		s.publicationMu.Unlock()
+		return nil
 	}
-	d.mu.RUnlock()
-	readCtx, cancel := context.WithTimeout(ctx, observationTimeout)
-	rows, err := p.server.policy.db.ReadConfigurationPolicies(readCtx, *p.server.policyPublication)
-	cancel()
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
+	err := s.readPublicationPolicies(ctx, p.nodes, p.targets, *s.policyPublication)
+	s.publicationMu.Unlock()
 	if err != nil {
-		if errors.Is(err, store.ErrConfigurationConflict) {
-			// This is positive evidence that our publication is no longer the
-			// approved cut. Unavailable PG alone must never cause this guard.
-			d.blockPolicyTargets(p.targets)
-		}
 		return err
 	}
-	d.reconcilePolicyViews(p.targets, rows, *p.server.policyPublication)
 	for _, n := range p.nodes {
 		p.pending.Add(1)
 		select {
@@ -125,6 +115,33 @@ func (p *policySweep) once(ctx context.Context) error {
 		}
 	}
 	p.pending.Wait()
+	return nil
+}
+
+// The caller holds publicationMu so a late snapshot for the previous
+// publication cannot revoke or reproject policy after a live publication.
+func (s *Server) readPublicationPolicies(ctx context.Context, nodes []*executionNode, targets []nodePolicyTarget, publication store.ConfigurationPublication) error {
+	d := s.router
+	d.mu.RLock()
+	for i, n := range nodes {
+		targets[i] = captureNodePolicyTarget(n)
+	}
+	d.mu.RUnlock()
+	readCtx, cancel := context.WithTimeout(ctx, observationTimeout)
+	rows, err := s.policy.db.ReadConfigurationPolicies(readCtx, publication)
+	cancel()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		if errors.Is(err, store.ErrConfigurationConflict) {
+			// Positive evidence of an unapproved cut blocks new admission.
+			// Unavailable PG alone is not evidence of a configuration change.
+			d.blockPolicyTargets(targets)
+		}
+		return err
+	}
+	d.reconcilePolicyViews(targets, rows, publication)
 	return nil
 }
 
@@ -153,7 +170,7 @@ func (d *executionRouter) blockPolicyNode(n *executionNode) {
 func (d *executionRouter) reconcilePolicyViews(targets []nodePolicyTarget, rows []store.NodePolicySnapshot, publication store.ConfigurationPublication) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	index := 0
+	index, configured := 0, 0
 	for _, target := range targets {
 		if !target.matchesOwner(d) {
 			continue
@@ -171,10 +188,14 @@ func (d *executionRouter) reconcilePolicyViews(targets []nodePolicyTarget, rows 
 		}
 		row := rows[index]
 		view := row.Desired
-		if row.Config != target.config || view.NodeID != target.owner.NodeID || target.owner.Generation != 1 ||
+		for configured < len(publication.Configuration.Nodes) && publication.Configuration.Nodes[configured].ID < target.config.ID {
+			configured++
+		}
+		if configured == len(publication.Configuration.Nodes) || row.Config != publication.Configuration.Nodes[configured] ||
+			!target.config.CanRetainRegistration(row.Config) || view.NodeID != target.owner.NodeID || target.owner.Generation != 1 ||
 			view.Incarnation != target.owner.Incarnation || view.PoolIdentity == "" || view.NativeHomeIdentity == "" ||
 			view.PoolIdentity != target.policyPool || view.NativeHomeIdentity != target.policyHome ||
-			view.Policy.MaxInstances != target.config.MaxInstances || view.Policy.MaxSnapshots != publication.Configuration.MaxSnapshots ||
+			view.Policy.MaxInstances != row.Config.MaxInstances || view.Policy.MaxSnapshots != publication.Configuration.MaxSnapshots ||
 			view.Policy.Version == 0 || view.Policy.Version > math.MaxInt64 ||
 			(view.State != core.NodeReady && view.State != core.NodeDraining) || view.Policy.Draining != (view.State == core.NodeDraining) {
 			d.blockPolicyNode(n)
@@ -187,12 +208,13 @@ func (d *executionRouter) reconcilePolicyViews(targets []nodePolicyTarget, rows 
 			continue
 		}
 		if view.Policy.Version == n.policyVersion {
-			if view.Policy.Draining != n.draining || view.Policy.MaxSnapshots != n.maxSnapshots || policyOverrides(view.Policy) != n.overrides {
+			if view.Policy.MaxInstances != n.config.MaxInstances || view.Policy.Draining != n.draining || view.Policy.MaxSnapshots != n.maxSnapshots || policyOverrides(view.Policy) != n.overrides {
 				d.blockPolicyNode(n)
 			}
 			continue
 		}
 		n.policyVersion = view.Policy.Version
+		n.config.MaxInstances = view.Policy.MaxInstances
 		n.draining = view.Policy.Draining
 		n.maxSnapshots = view.Policy.MaxSnapshots
 		n.overrides = policyOverrides(view.Policy)

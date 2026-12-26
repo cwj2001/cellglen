@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +29,7 @@ const parallelTemplates = 4 // each template hashes three large artifacts
 
 type fcValidatedTemplate struct {
 	id          string
+	loadFailed  bool
 	cache       *fcTemplateCache
 	cacheDir    string
 	identity    string
@@ -58,6 +60,11 @@ func loadFCTemplates(c Config) ([]fcValidatedTemplate, error) {
 }
 
 func loadFCTemplatesWithQuota(c Config, resources *NodeResources) ([]fcValidatedTemplate, error) {
+	return loadFCStartupTemplates(c, resources, false)
+}
+
+func loadFCStartupTemplates(c Config, resources *NodeResources, isolateInvalid bool) ([]fcValidatedTemplate, error) {
+	isolateInvalid = isolateInvalid && len(c.Templates) > 0
 	specs := NormalizeTemplates(c.Templates)
 	if len(specs) == 0 {
 		specs = []TemplateConfig{{Dir: c.TemplateDir, CPUCount: c.CPUCount, MemoryMB: c.MemoryMB, DiskSizeMB: c.DiskSizeMB}}
@@ -78,7 +85,7 @@ func loadFCTemplatesWithQuota(c Config, resources *NodeResources) ([]fcValidated
 	}
 
 	validated := make([]fcValidatedTemplate, len(specs))
-	err := startup.Check(len(specs), parallelTemplates, func(idx int) error {
+	validate := func(idx int) error {
 		spec := specs[idx]
 		m, err := fctemplate.Read(spec.Dir)
 		if err != nil {
@@ -117,8 +124,16 @@ func loadFCTemplatesWithQuota(c Config, resources *NodeResources) ([]fcValidated
 			appManifest: appManifest,
 		}
 		return nil
-	})
-	if err != nil {
+	}
+	if err := startup.Check(len(specs), parallelTemplates, func(idx int) error {
+		err := validate(idx)
+		if err == nil || !isolateInvalid {
+			return err
+		}
+		validated[idx] = fcValidatedTemplate{id: specs[idx].ID, loadFailed: true}
+		slog.Warn("static template failed validation", "template", specs[idx].ID, "error", err)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	// worker-private holds suspension witnesses (Worker.suspensionPath).
@@ -143,7 +158,7 @@ func loadFCTemplatesWithQuota(c Config, resources *NodeResources) ([]fcValidated
 	seen := make(map[string]bool, len(validated))
 	for idx := range validated {
 		entry := &validated[idx]
-		if !seen[entry.identity] {
+		if !entry.loadFailed && !seen[entry.identity] {
 			seen[entry.identity] = true
 			jobs = append(jobs, fcTemplatePublication{sourceDir: specs[idx].Dir, entry: entry})
 		}

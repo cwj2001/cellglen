@@ -41,6 +41,13 @@ type MetadataReader interface {
 	ListManagedTemplates(context.Context) ([]BuildRecord, error)
 }
 
+// TemplateRemoval is replayable work for an exact deleted build, not a
+// request to remove whichever build now owns the public template ID.
+type TemplateRemoval struct {
+	TemplateID string
+	BuildID    string
+}
+
 // MetadataStore fences mutations by the canonical template and build IDs.
 // BeginTemplateDelete returns the previous record for removal or rollback.
 type MetadataStore interface {

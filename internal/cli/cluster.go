@@ -1752,7 +1752,7 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 		}
 	}
 	if !replaced {
-		if len(updatedNodes) >= 64 {
+		if len(updatedNodes) >= 1024 && (controllerCfg.NodeRegistry == nil || !controllerCfg.NodeRegistry.Enabled) {
 			return res, "max_nodes_exceeded", 2
 		}
 		updatedNodes = append(updatedNodes, newNodeEntry)

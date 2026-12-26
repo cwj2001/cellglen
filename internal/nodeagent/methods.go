@@ -218,6 +218,11 @@ func (s *serviceMethods) RemoveTemplate(ctx context.Context, id string) error {
 	return err
 }
 
+func (s *serviceMethods) RemoveTemplateBuild(ctx context.Context, id, buildID string) error {
+	_, err := s.invoke(ctx, command{Operation: "templateRemoveBuild", ID: id, Key: buildID})
+	return err
+}
+
 func (s *serviceMethods) RemoveSnapshot(ctx context.Context, id string) error {
 	_, e := s.invoke(ctx, command{Operation: "removeSnapshot", ID: id, Key: "removeSnapshot:" + id})
 	return e

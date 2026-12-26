@@ -10,8 +10,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -20,7 +22,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
-const maxNodes = 64
+const maxNodes = 1024
 
 // Options names the only files that Check may read. References inside those
 // files are configuration values, not additional read permissions.
@@ -68,23 +70,22 @@ func newResult(example bool) Result {
 }
 
 func (r *Result) reject(role string, index int, code string) {
-	// Each of the at most 66 inputs contributes at most one problem per phase.
-	// No error includes a path, JSON member, credential, or raw decoder message.
+	// Bound diagnostics independently of the inventory size. No error includes
+	// a path, JSON member, credential, or raw decoder message.
 	if len(r.Problems) < 128 {
 		r.Problems = append(r.Problems, Problem{Role: role, Index: index, Code: code})
 	}
 }
 
-// Check reads one controller and either its complete remote-node inventory
-// (plus optional gateway) or, when Local is true, a standalone single-host
-// local-mode controller configuration. It does not call any runtime constructor
-// or inspect referenced paths.
+// Check reads one controller, its static node inventory and any supplied
+// registry nodes (plus an optional gateway), or a single-host local profile.
+// It does not call any runtime constructor or inspect referenced paths.
 func Check(options Options) Result {
 	r := newResult(options.AllowExamplePlaceholders)
 	if options.Local {
 		return checkLocal(options, r)
 	}
-	if options.Controller == "" || len(options.Nodes) == 0 || len(options.Nodes) > maxNodes {
+	if options.Controller == "" || len(options.Nodes) > maxNodes {
 		r.reject("arguments", 0, "invalid_inputs")
 		return r
 	}
@@ -275,7 +276,7 @@ func checkLocal(options Options, r Result) Result {
 }
 
 func localControllerFields(c server.Config) string {
-	if len(c.Nodes) != 0 || !absolute(c.DataDir) || c.DataDir == "/" {
+	if len(c.Nodes) != 0 || controllerRegistry(c) || !absolute(c.DataDir) || c.DataDir == "/" {
 		return "local_profile"
 	}
 	if c.TLS != nil && (!tlsPaths(*c.TLS) || c.ControllerIdentity == "") {
@@ -340,13 +341,23 @@ func localControllerFields(c server.Config) string {
 	return ""
 }
 
+func controllerRegistry(c server.Config) bool {
+	return c.NodeRegistry != nil && c.NodeRegistry.Enabled
+}
+
 func controllerFields(c server.Config) string {
-	if len(c.Nodes) == 0 || c.TLS == nil || !tlsPaths(*c.TLS) ||
-		!absolute(c.DataDir) || !absolute(c.PostgresDSNFile) {
+	if len(c.Nodes) > maxNodes || (len(c.Nodes) == 0 && !controllerRegistry(c)) ||
+		c.TLS == nil || !tlsPaths(*c.TLS) || !absolute(c.DataDir) ||
+		((len(c.Nodes) != 0 || c.PostgresDSNFile != "") && !absolute(c.PostgresDSNFile)) {
 		return "remote_profile"
 	}
 	if _, ok := listenPort(c.Listen); !ok {
 		return "listen"
+	}
+	for _, raw := range c.ControlPlaneURLs {
+		if _, _, ok := origin(raw); !ok {
+			return "controller_origin"
+		}
 	}
 	if _, err := store.NormalizeSchemaName(c.PostgresSchema); err != nil {
 		return "postgres_schema"
@@ -377,8 +388,10 @@ func nodeFields(c nodeagent.Config) string {
 	if _, ok := listenPort(c.Listen); !ok {
 		return "listen"
 	}
-	if _, _, ok := origin(c.ControlPlaneURL); !ok {
-		return "controller_origin"
+	for _, raw := range c.ControlPlaneURLs {
+		if _, _, ok := origin(raw); !ok {
+			return "controller_origin"
+		}
 	}
 	if worker.ValidateConfigFields(c.Worker) != nil {
 		return "worker"
@@ -418,11 +431,19 @@ func gatewayFields(c datagateway.Config) string {
 	if _, ok := listenPort(c.Listen); !ok {
 		return "listen"
 	}
+	if c.DirectoryMode == "controller" {
+		for _, raw := range c.ControlPlaneURLs {
+			if _, _, ok := origin(raw); !ok {
+				return "controller_origin"
+			}
+		}
+	}
 	return ""
 }
 
 func coordinated(r *Result, c server.Config, nodes []nodeagent.Config, g datagateway.Config, hasGateway bool) {
-	if len(c.Nodes) != len(nodes) || len(c.Nodes) > maxNodes {
+	registry := controllerRegistry(c)
+	if len(c.Nodes) > len(nodes) || (len(c.Nodes) != len(nodes) && !registry) {
 		r.reject("controller", 0, "node_inventory_mismatch")
 		return
 	}
@@ -439,6 +460,10 @@ func coordinated(r *Result, c server.Config, nodes []nodeagent.Config, g datagat
 	seen := make(map[string]bool, len(nodes))
 	var controllerOrigin string
 	controllerPort, _ := listenPort(c.Listen)
+	if len(c.ControlPlaneURLs) != 0 {
+		controllerOrigin, controllerPort, _ = origin(c.ControlPlaneURLs[0])
+	}
+	controllers := controlstreams.Controllers(c.ControllerIdentity, c.ControllerIdentities)
 	bindings := make(map[string]core.Storage, len(c.StorageBindings))
 	for _, binding := range c.StorageBindings {
 		bindings[binding.ID] = binding.Storage
@@ -446,12 +471,13 @@ func coordinated(r *Result, c server.Config, nodes []nodeagent.Config, g datagat
 	defaultTemplateCovered := c.TemplateID == ""
 	for i, n := range nodes {
 		entry, exists := inventory[n.ID]
-		if !exists || seen[n.ID] {
+		if (!exists && !registry) || seen[n.ID] {
 			r.reject("node", i, "node_inventory_mismatch")
 			continue
 		}
 		seen[n.ID] = true
-		if n.ClusterID != c.ClusterID || n.ControllerIdentity != c.ControllerIdentity || n.ID == c.ControllerIdentity {
+		if n.ClusterID != c.ClusterID || !trustsController(n.ControllerIdentities, c.ControllerIdentity, controllers) ||
+			controlstreams.AllowsName(controllers, n.ID) {
 			r.reject("node", i, "role_or_cluster_mismatch")
 			continue
 		}
@@ -465,14 +491,16 @@ func coordinated(r *Result, c server.Config, nodes []nodeagent.Config, g datagat
 		}
 		_, nodePort, _ := origin(entry.Address)
 		bindPort, _ := listenPort(n.Listen)
-		if nodePort != bindPort {
+		if exists && nodePort != bindPort {
 			r.reject("node", i, "node_origin_mismatch")
 			continue
 		}
 		if (c.TemplateID != "" && n.TemplateID != "" && n.TemplateID != c.TemplateID) ||
 			n.Worker.OperationTimeoutSeconds != c.Worker.OperationTimeoutSeconds ||
-			entry.TemplateID != n.TemplateID || entry.CPUCount != n.Worker.CPUCount ||
-			entry.MemoryMB != n.Worker.MemoryMB || entry.DiskSizeMB != n.Worker.DiskSizeMB {
+			(exists && (entry.TemplateID != n.TemplateID || entry.CPUCount != n.Worker.CPUCount ||
+				entry.MemoryMB != n.Worker.MemoryMB || entry.DiskSizeMB != n.Worker.DiskSizeMB)) ||
+			(!exists && c.TemplateID != "" && n.TemplateID == c.TemplateID && (c.Worker.CPUCount != n.Worker.CPUCount ||
+				c.Worker.MemoryMB != n.Worker.MemoryMB || c.Worker.DiskSizeMB != n.Worker.DiskSizeMB)) {
 			r.reject("node", i, "worker_profile_mismatch")
 			continue
 		}
@@ -488,7 +516,7 @@ func coordinated(r *Result, c server.Config, nodes []nodeagent.Config, g datagat
 				}
 			}
 		}
-		if entry.PortMin != n.PortMin || entry.PortMax != n.PortMax || entry.MaxInstances != n.MaxInstances {
+		if exists && (entry.PortMin != n.PortMin || entry.PortMax != n.PortMax || entry.MaxInstances != n.MaxInstances) {
 			r.reject("node", i, "node_limits_mismatch")
 			continue
 		}
@@ -497,31 +525,68 @@ func coordinated(r *Result, c server.Config, nodes []nodeagent.Config, g datagat
 			continue
 		}
 	}
-	if !defaultTemplateCovered {
+	for id := range inventory {
+		if !seen[id] {
+			r.reject("controller", 0, "node_inventory_mismatch")
+			break
+		}
+	}
+	if !registry && !defaultTemplateCovered {
 		r.reject("controller", 0, "default_template_unavailable")
 	}
 	if !hasGateway {
 		return
 	}
-	if g.ClusterID != c.ClusterID || g.GatewayIdentity == c.ControllerIdentity || len(g.Nodes) != len(nodes) {
+	controllerDirectory := g.DirectoryMode == "controller"
+	postgresDirectory := g.DirectoryMode == "postgres"
+	if g.ClusterID != c.ClusterID || controlstreams.AllowsName(controllers, g.GatewayIdentity) ||
+		(postgresDirectory && !registry) || (!controllerDirectory && len(g.Nodes) != len(inventory)) {
 		r.reject("gateway", 0, "gateway_directory_mismatch")
 		return
 	}
-	gatewayNodes := make(map[string]datagateway.Node, len(g.Nodes))
-	for _, entry := range g.Nodes {
-		gatewayNodes[entry.ID] = entry
-	}
-	for _, n := range nodes {
-		entry, exists := gatewayNodes[n.ID]
-		directory, configured := inventory[n.ID]
-		actual, _, valid := origin(entry.URL)
-		expected, _, _ := origin(directory.Address)
-		if !exists || !configured || !valid || actual != expected || entry.Identity != n.ID || g.GatewayIdentity == n.ID ||
-			!slices.Contains(n.DataGatewayIdentities, g.GatewayIdentity) {
+	if controllerDirectory {
+		if c.StreamSigningKeyFile == "" || !controlstreams.AllowsName(c.DataGatewayIdentities, g.GatewayIdentity) ||
+			!trustsController(g.ControllerIdentities, c.ControllerIdentity, controllers) {
+			r.reject("gateway", 0, "gateway_directory_mismatch")
+			return
+		}
+		management, port, valid := origin(g.ControlPlaneURLs[0])
+		if !valid || port != controllerPort || (controllerOrigin != "" && management != controllerOrigin) {
 			r.reject("gateway", 0, "gateway_directory_mismatch")
 			return
 		}
 	}
+	for _, entry := range g.Nodes {
+		directory, configured := inventory[entry.ID]
+		actual, _, valid := origin(entry.URL)
+		expected, _, _ := origin(directory.Address)
+		if !configured || !valid || actual != expected || entry.Identity != entry.ID {
+			r.reject("gateway", 0, "gateway_directory_mismatch")
+			return
+		}
+	}
+	for _, n := range nodes {
+		_, static := inventory[n.ID]
+		if n.ID == g.GatewayIdentity || ((static || controllerDirectory || postgresDirectory) &&
+			!slices.Contains(n.DataGatewayIdentities, g.GatewayIdentity) &&
+			!(controllerDirectory && len(n.StreamVerifyKeys) != 0)) {
+			r.reject("gateway", 0, "gateway_directory_mismatch")
+			return
+		}
+	}
+}
+
+func trustsController(trusted []controlstreams.RoleIdentity, name string, roles []controlstreams.RoleIdentity) bool {
+	if controlstreams.AllowsName(trusted, name) {
+		return true
+	}
+	now := time.Now().Unix()
+	return slices.ContainsFunc(roles, func(active controlstreams.RoleIdentity) bool {
+		return active.CommonName == name && active.SPIFFESAN != "" && (active.NotAfter == 0 || active.NotAfter > now) &&
+			slices.ContainsFunc(trusted, func(role controlstreams.RoleIdentity) bool {
+				return role.SPIFFESAN == active.SPIFFESAN && (role.NotAfter == 0 || role.NotAfter > now)
+			})
+	})
 }
 
 func sameBindings(expected map[string]core.Storage, actual []core.StorageBinding) bool {

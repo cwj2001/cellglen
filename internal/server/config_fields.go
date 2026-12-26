@@ -91,7 +91,7 @@ func validateSchedulingConfig(cfg Config) error {
 			return errors.New("nodeTaints requires a valid node ID")
 		}
 		local := len(cfg.Nodes) == 0 && !cfg.NodeRegistry.enabled() && id == "local"
-		if !local && !slices.ContainsFunc(cfg.Nodes, func(n core.NodeConfig) bool { return n.ID == id }) {
+		if !local && !cfg.NodeRegistry.enabled() && !slices.ContainsFunc(cfg.Nodes, func(n core.NodeConfig) bool { return n.ID == id }) {
 			return fmt.Errorf("nodeTaints[%s]: unknown execution node", id)
 		}
 		if err := ValidateNodeTaints(taints); err != nil {

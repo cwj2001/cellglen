@@ -236,6 +236,33 @@ func TestTemplateSyncLiveCatalog(t *testing.T) {
 	}
 }
 
+func TestTemplateRemoveBuildCannotRemoveReplacementOrResurrectOldBuild(t *testing.T) {
+	ctx := t.Context()
+	f := newTemplateSyncFixture(t, true, nil)
+	syncer := f.service.(TemplateSyncService)
+	remover := f.service.(TemplateBuildRemovalService)
+	old := f.publish(t, "runtime", "first")
+	next := f.publish(t, old.TemplateID, "second")
+	_, err := syncer.SyncTemplate(ctx, old)
+	mustOK(t, err)
+	mustOK(t, remover.RemoveTemplateBuild(ctx, old.TemplateID, old.BuildID))
+	_, err = syncer.SyncTemplate(ctx, next)
+	mustOK(t, err)
+	mustOK(t, remover.RemoveTemplateBuild(ctx, old.TemplateID, old.BuildID))
+	_, err = syncer.SyncTemplate(ctx, old)
+	requireTemplateCode(t, err, "not_found")
+
+	create := createIntentRequest(f.harness)
+	create.TemplateID, create.TemplateManifestSHA256 = next.TemplateID, next.ManifestSHA256
+	instance, err := f.service.Create(ctx, create)
+	mustOK(t, err)
+	requireTemplateCode(t, remover.RemoveTemplateBuild(ctx, next.TemplateID, next.BuildID), "template_in_use")
+	mustOK(t, f.service.Remove(ctx, instance.ID))
+	mustOK(t, remover.RemoveTemplateBuild(ctx, next.TemplateID, next.BuildID))
+	_, err = syncer.SyncTemplate(ctx, next)
+	requireTemplateCode(t, err, "not_found")
+}
+
 func TestTemplateManifestAdmissionAndReplay(t *testing.T) {
 	ctx := t.Context()
 	f := newTemplateSyncFixture(t, true, nil)

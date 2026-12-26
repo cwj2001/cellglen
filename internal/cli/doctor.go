@@ -1017,7 +1017,9 @@ func executeControllerDoctor(dir, cfgPath, unitName string, env doctorEnv) docto
 		add(checkDoctorTLSFiles("tls_material", *cfg.TLS, cfg.ControllerIdentity, env))
 	}
 
-	if cfg.PostgresDSNFile == "" {
+	if cfg.PostgresDSNFile == "" && cfg.NodeRegistry != nil && cfg.NodeRegistry.Enabled && len(cfg.Nodes) == 0 {
+		add(doctorCheck{Name: "node_registry", Status: "warn", Detail: "in-memory registry is not shared across controllers or persisted across restarts", Fix: "Configure PostgreSQL for a durable multi-controller registry"})
+	} else if cfg.PostgresDSNFile == "" {
 		add(doctorCheck{Name: "postgres_dsn_file", Status: "fail", Required: true, Detail: "controller.json missing postgresDsnFile", Fix: "Set postgresDsnFile in controller.json"})
 	} else {
 		pgPolicy, _ := store.NormalizeTLSPolicy(cfg.PostgresTLSPolicy)

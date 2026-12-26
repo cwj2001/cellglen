@@ -150,7 +150,7 @@ func (d *executionRouter) setNodeTaints(taints map[string][]NodeTaint) {
 
 // Keep taints out of the shared eligible set: tolerations are request-specific.
 func (n *executionNode) schedulingReady() bool {
-	if n.draining || !n.registryFencedAt.IsZero() || n.policyUnknown || n.policyDirectoryInvalid ||
+	if n.draining || !n.registryFencedAt.IsZero() || n.templateCatchup.replay || n.policyUnknown || n.policyDirectoryInvalid ||
 		n.info.PolicyVersion != n.policyVersion || !n.policyCustodyMatches(&n.info) {
 		return false
 	}

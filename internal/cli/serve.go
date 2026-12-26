@@ -161,6 +161,7 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 	configPath := fs.String("config", "", "private operator configuration JSON")
 	version := fs.Bool("version", false, "print compiled build identity and exit")
 	publish := fs.Bool("publish-config", false, "publish remote cluster configuration and exit without serving")
+	controllerURL := fs.String("controller-url", "", "publish against a running HTTPS controller")
 	expected := fs.Uint64("expected-revision", 0, "observed configuration revision; required with --publish-config")
 	drainDelay := fs.Duration("shutdown-drain-delay", 0, "time to keep serving after readiness fails (0–30s)")
 	if err := buildinfo.CheckVersionArgs(fs, args); err != nil {
@@ -187,6 +188,9 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 			expectedSet = true
 		}
 	})
+	if *controllerURL != "" && !*publish {
+		return errors.New("--controller-url requires --publish-config")
+	}
 	if *publish != expectedSet {
 		return errors.New("--publish-config and --expected-revision must be supplied together")
 	}
@@ -196,7 +200,13 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 	}
 	slog.SetDefault(logger)
 	if *publish {
-		receipt, publishErr := server.PublishConfiguration(ctx, cfg, *expected)
+		var receipt store.ConfigurationPublication
+		var publishErr error
+		if *controllerURL != "" {
+			receipt, publishErr = publishControllerConfig(ctx, cfg, *controllerURL, *expected)
+		} else {
+			receipt, publishErr = server.PublishConfiguration(ctx, cfg, *expected)
+		}
 		// A committed publication remains accepted if later registration fails.
 		if receipt.Revision != 0 {
 			if err := json.NewEncoder(out).Encode(receipt); err != nil {

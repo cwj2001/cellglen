@@ -20,10 +20,15 @@ import (
 type catalogStateEngine struct {
 	*stateEngine
 	catalog []worker.TemplateMetadata
+	failed  []string
 }
 
 func (e *catalogStateEngine) TemplateCatalog() []worker.TemplateMetadata {
 	return slices.Clone(e.catalog)
+}
+
+func (e *catalogStateEngine) FailedStaticTemplates() []string {
+	return slices.Clone(e.failed)
 }
 
 func testTemplateDigest(seed string) string {
@@ -245,6 +250,53 @@ func TestNodeAgentCatalogOnlyNoDefaultTemplate(t *testing.T) {
 	if inst.TemplateID != "rust" || inst.CPUCount != 2 || inst.MemoryMB != 256 || inst.DiskSizeMB != 512 {
 		t.Fatalf("unexpected rust instance: %+v", inst)
 	}
+}
+
+func TestNodeAgentReportsIsolatedStaticTemplateFailure(t *testing.T) {
+	resources, err := worker.NewNodeResources(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPoolBytes: 1 << 30})
+	mustOK(t, err)
+	t.Cleanup(func() { resources.Close() })
+	h := newHarnessConfig(t, resources, 41000, 41020)
+	h.cfg.Worker.MemoryMB = 128
+	p := h.cfg.Worker
+	h.cfg.Worker.Templates = []worker.TemplateConfig{
+		{ID: h.cfg.TemplateID, CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB},
+		{ID: "broken", CPUCount: 2, MemoryMB: 256, DiskSizeMB: 512},
+	}
+	h.engine.cfg = h.cfg.Worker
+	engine := &catalogStateEngine{stateEngine: h.engine, failed: []string{"broken"}, catalog: []worker.TemplateMetadata{{
+		ID: h.cfg.TemplateID, ManifestSHA256: testTemplateDigest("good"),
+		Profile: imagespec.Profile{CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB},
+	}}}
+	h.agent, err = New(h.cfg, engine, resources)
+	mustOK(t, err)
+	info, err := h.agent.Info(t.Context())
+	mustOK(t, err)
+	if !slices.Equal(info.Heartbeat.ReadyTemplates, []string{h.cfg.TemplateID}) {
+		t.Fatalf("corrupt template changed ready templates: %v", info.Heartbeat.ReadyTemplates)
+	}
+	mustOK(t, ValidateTemplateCatalog(info))
+	if !slices.ContainsFunc(info.TemplateCatalog, func(v TemplateInfo) bool {
+		return v.TemplateID == "broken" && v.IsStatic() && !v.Ready && v.LoadError == TemplateArtifactsInvalid
+	}) {
+		t.Fatalf("missing unready catalog entry: %+v", info.TemplateCatalog)
+	}
+	if !slices.ContainsFunc(info.Conditions, func(c NodeConditionReport) bool {
+		return c.Type == NodeConditionTemplateDegraded && c.Status == ConditionTrue && c.Reason == TemplateArtifactsInvalid
+	}) {
+		t.Fatalf("missing template degradation condition: %+v", info.Conditions)
+	}
+	legacy := legacyTemplateLoadStatus(response{Info: &info}).Info
+	if len(legacy.TemplateCatalog) != 1 || legacy.TemplateCatalog[0].TemplateID != h.cfg.TemplateID {
+		t.Fatalf("legacy response does not serve the validated subset: %+v", legacy.TemplateCatalog)
+	}
+	if len(legacy.Conditions) >= len(info.Conditions) {
+		t.Fatal("legacy response retained the new condition")
+	}
+	create := createIntentRequest(h)
+	create.TemplateID = "broken"
+	_, err = h.agent.Create(t.Context(), create)
+	requireTemplateCode(t, err, "invalid_request")
 }
 
 func TestValidateTemplateCatalogRejectsMalformedEntries(t *testing.T) {

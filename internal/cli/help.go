@@ -106,7 +106,7 @@ supervision). Handles SIGINT and SIGTERM cleanly. TLS and controller key
 hashes reload on SIGHUP and every minute. SIGHUP also reloads local policy.
 
 Roles:
-  serve controller -config FILE [--version] [--publish-config --expected-revision N] [--shutdown-drain-delay DURATION]
+  serve controller -config FILE [--version] [--publish-config --expected-revision N [--controller-url HTTPS_ORIGIN]] [--shutdown-drain-delay DURATION]
   serve node-agent -config FILE [--version]
   serve gateway    -config FILE [--version] [--shutdown-drain-delay DURATION]
 
