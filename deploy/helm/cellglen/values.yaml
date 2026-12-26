@@ -151,8 +151,9 @@ controller:
       cpu: "2"
       memory: 1Gi
 
-  # Required for template builds. PostgreSQL uses one PVC per StatefulSet
-  # ordinal, never a shared dataDir. An existing claim is single-replica only.
+  # Required for template builds except remote builds with PostgreSQL.
+  # PostgreSQL uses one PVC per StatefulSet ordinal, never a shared dataDir.
+  # An existing claim is single-replica only.
   persistence:
     enabled: false
     existingClaim: ""
@@ -339,9 +340,21 @@ controller:
   # Opt-in online OCI/Dockerfile template builder (`POST /v3/templates`).
   templateBuild:
     enabled: false
-    # "firecracker" requires nodeAgent.vmmHelper.mode: host-systemd; "fake" is for tests.
+    # "firecracker" requires host-systemd, "remote" delegates to a mutual-TLS
+    # builder pool, and "fake" is for tests.
     backend: "firecracker"
+    # Set to "" with the remote backend to omit the workspace volume.
     workDir: "/var/lib/cellglen/template-builds"
+    # Required when remote builds are enabled. Paths below reuse controller
+    # role TLS; set the identities to the client and builder certificate CNs.
+    # remote:
+    #   endpoints: ["https://builder.example.test"]
+    #   tls:
+    #     caFile: "/run/cellglen-runtime/private/tls/ca.crt"
+    #     certFile: "/run/cellglen-runtime/private/tls/tls.crt"
+    #     keyFile: "/run/cellglen-runtime/private/tls/tls.key"
+    #     controllerIdentity: "controller"
+    #     builderIdentity: "builder"
     # Controller templateStore is templateBuild.store on the wire. Share S3
     # with nodeAgent.templateStore; localDir must be a prepared host directory.
     store:
@@ -749,6 +762,8 @@ nodeAgent:
     maxSnapshots: 32
     maxAsyncQueued: 0
     sharedChunkCacheBytes: 0
+    # Local template cache byte limit; zero uses the disk quota cache budget, if enabled.
+    # templateCacheMaxBytes: 0
     enableRangeUffdRestore: false
     # Omitted preserves authenticated request opt-in; false disables it.
     # phaseTrace: false

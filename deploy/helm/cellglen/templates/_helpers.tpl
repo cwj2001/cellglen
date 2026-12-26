@@ -476,16 +476,23 @@ lifecycle:
 {{- if $c.checkpointStore.enabled -}}
   {{- $_ := set $out "checkpointStore" (include "cellglen.checkpointStoreJson" (dict "cfg" $c.checkpointStore "kind" "checkpoint") | fromJson) -}}
 {{- end -}}
-{{- if $c.templateBuild.enabled -}}
-  {{- if and (eq $c.templateBuild.backend "firecracker") (ne $n.vmmHelper.mode "host-systemd") -}}
+{{- $build := $c.templateBuild -}}
+{{- if $build.enabled -}}
+  {{- $remote := eq $build.backend "remote" -}}
+  {{- if and (eq $build.backend "firecracker") (ne $n.vmmHelper.mode "host-systemd") -}}
     {{- fail "Firecracker templateBuild requires nodeAgent.vmmHelper.mode=host-systemd; the controller cannot access a node-agent sidecar socket" -}}
   {{- end -}}
-  {{- if not $c.persistence.enabled }}{{- fail "templateBuild requires controller.persistence.enabled to recover interrupted builds" -}}{{- end -}}
-  {{- $tb := omit $c.templateBuild "firecracker" "store" -}}
-  {{- $_ := set $tb "store" (include "cellglen.templateStore" $c.templateBuild.store | fromJson) -}}
-  {{- if eq $tb.backend "firecracker" -}}
-    {{- $fc := omit $c.templateBuild.firecracker "balloon" -}}
-    {{- with $c.templateBuild.firecracker.balloon }}{{- $_ := set $fc "balloon" . -}}{{- end -}}
+  {{- if and (not $c.persistence.enabled) (not (and $c.postgres.enabled $remote)) -}}
+    {{- fail "templateBuild requires controller.persistence.enabled to recover interrupted builds, except with the remote backend and PostgreSQL" -}}
+  {{- end -}}
+  {{- $tb := omit $build "firecracker" "remote" "store" "workDir" -}}
+  {{- $_ := set $tb "store" (include "cellglen.templateStore" $build.store | fromJson) -}}
+  {{- with $build.workDir }}{{- $_ := set $tb "workDir" . -}}{{- end -}}
+  {{- if $remote -}}
+    {{- $_ := set $tb "remote" $build.remote -}}
+  {{- else if eq $build.backend "firecracker" -}}
+    {{- $fc := omit $build.firecracker "balloon" -}}
+    {{- with $build.firecracker.balloon }}{{- $_ := set $fc "balloon" . -}}{{- end -}}
     {{- $_ := set $tb "firecracker" $fc -}}
   {{- end -}}
   {{- $_ := set $out "templateBuild" $tb -}}
@@ -539,7 +546,7 @@ lifecycle:
 {{- define "cellglen.nodeAgent.configJson" -}}
 {{- $n := .Values.nodeAgent -}}
 {{- $cfg := $n.config -}}
-{{- $out := pick $cfg "stateDir" "storageBindings" "heartbeatIntervalSeconds" "managementBodyTimeoutSeconds" "portMin" "portMax" "maxInstances" "maxSnapshots" "phaseTrace" -}}
+{{- $out := pick $cfg "stateDir" "storageBindings" "heartbeatIntervalSeconds" "managementBodyTimeoutSeconds" "portMin" "portMax" "maxInstances" "maxSnapshots" "phaseTrace" "templateCacheMaxBytes" -}}
 {{- $_ := set $out "id" $n.nodeId -}}
 {{- $_ := set $out "listen" (printf "0.0.0.0:%v" $n.port) -}}
 {{- $urls := $cfg.controlPlaneUrls -}}

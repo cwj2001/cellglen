@@ -29,6 +29,16 @@ ROOT = Path(__file__).resolve().parents[1]
 CHART_DIR = ROOT / "deploy" / "helm" / "cellglen"
 PROFILES = ROOT / "internal" / "deploymentcheck" / "testdata" / "helm"
 KUBE_VERSION = "1.29.0"
+REMOTE_TEMPLATE_BUILDER = {
+    "endpoints": ["https://builder-a.example.test", "https://builder-b.example.test:8443/"],
+    "tls": {
+        "caFile": "/run/cellglen-runtime/private/tls/ca.crt",
+        "certFile": "/run/cellglen-runtime/private/tls/tls.crt",
+        "keyFile": "/run/cellglen-runtime/private/tls/tls.key",
+        "controllerIdentity": "controller",
+        "builderIdentity": "builder",
+    },
+}
 
 
 def deep_merge(base: dict, override: dict) -> dict:
@@ -160,6 +170,11 @@ class HelmChartValidationTests(unittest.TestCase):
             ("string uffdHotset", {"nodeAgent": {"worker": {"uffdHotset": "off"}}}),
             ("invalid nftBackend", {"nodeAgent": {"vmmHelper": {"nftBackend": "iptables"}}}),
             ("string node phaseTrace", {"nodeAgent": {"config": {"phaseTrace": "false"}}}),
+            ("negative template cache limit", {"nodeAgent": {"config": {"templateCacheMaxBytes": -1}}}),
+            ("fractional template cache limit", {"nodeAgent": {"config": {"templateCacheMaxBytes": 1.5}}}),
+            ("string template cache limit", {"nodeAgent": {"config": {"templateCacheMaxBytes": "1024"}}}),
+            ("empty fake workDir", {"controller": {"templateBuild": {"backend": "fake", "workDir": ""}}}),
+            ("empty Firecracker workDir", {"controller": {"templateBuild": {"backend": "firecracker", "workDir": ""}}}),
             ("non-object helper egress", {"nodeAgent": {"vmmHelper": {"egress": []}}}),
             ("truncated egress port range", {"nodeAgent": {"vmmHelper": {"egress": {
                 "version": 1, "mode": "allowlist", "rules": [
@@ -251,6 +266,25 @@ class HelmChartValidationTests(unittest.TestCase):
                 with self.assertRaises(jsonschema.ValidationError):
                     validator.validate(candidate)
 
+    def test_remote_template_build_schema_rejects_bad_inputs(self) -> None:
+        remote = REMOTE_TEMPLATE_BUILDER
+        invalid_builds = [
+            {},
+            {"remote": remote, "workDir": "relative"},
+            {"remote": {**remote, "endpoints": []}},
+            {"remote": {**remote, "endpoints": ["http://builder.example.test"]}},
+            {"remote": {**remote, "endpoints": ["https://builder.example.test/builds"]}},
+            {"remote": {**remote, "endpoints": ["https://user@builder.example.test"]}},
+            {"remote": {**remote, "tls": {"caFile": remote["tls"]["caFile"]}}},
+            {"remote": {**remote, "tls": {**remote["tls"], "keyFile": "relative.key"}}},
+        ]
+        for override in invalid_builds:
+            with self.subTest(override=override):
+                build = {"enabled": True, "backend": "remote", "workDir": "", **override}
+                values = deep_merge(self.default_values, {"controller": {"templateBuild": build}})
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(instance=values, schema=self.values_schema)
+
     def test_zero_hardcoded_secrets_or_private_hosts(self) -> None:
         forbidden_patterns = [
             (r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "embedded private key"),
@@ -308,6 +342,7 @@ class HelmChartValidationTests(unittest.TestCase):
 
         node = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
         self.assertNotIn("phaseTrace", node)
+        self.assertNotIn("templateCacheMaxBytes", node)
 
         # Node-agent DaemonSet in recommended unprivileged host-systemd mode.
         na_ds = next(d for d in docs if d["kind"] == "DaemonSet" and d["metadata"]["name"] == "cellglen-node-agent")
@@ -1182,6 +1217,113 @@ class HelmChartValidationTests(unittest.TestCase):
                     self.assertEqual(cidr_ports(role, "egress", "to"), {(cidr, "TCP", 9443) for cidr in cidrs})
                 self.assertEqual(cidr_ports("controller", "ingress", "from"), {(cidr, "TCP", 8443) for cidr in cidrs})
                 self.assertFalse(cidr_ports("gateway", "ingress", "from"))
+
+    def test_stateless_remote_template_build(self) -> None:
+        docs = self.render_chart({
+            "controller": {
+                "persistence": {"enabled": False},
+                "templateBuild": {
+                    "enabled": True,
+                    "backend": "remote",
+                    "workDir": "",
+                    "remote": REMOTE_TEMPLATE_BUILDER,
+                    "store": {
+                        "s3": {
+                            "enabled": True,
+                            "endpoint": "https://s3.example.test",
+                            "bucket": "cellglen-templates",
+                            "region": "us-east-1",
+                            "existingCredentialsSecret": "template-credentials",
+                        },
+                    },
+                },
+            },
+            "nodeAgent": {"vmmHelper": {"mode": "sidecar"}},
+        })
+        config = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+        build = config["templateBuild"]
+        self.assertIn("postgresDsnFile", config)
+        self.assertEqual(build["backend"], "remote")
+        self.assertEqual(build["remote"], REMOTE_TEMPLATE_BUILDER)
+        self.assertEqual(build["store"]["s3"]["Bucket"], "cellglen-templates")
+        self.assertNotIn("firecracker", build)
+        self.assertNotIn("workDir", build)
+
+        controller = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cellglen-controller")
+        self.assertFalse(any(d["kind"] == "PersistentVolumeClaim" for d in docs))
+        pod = controller["spec"]["template"]["spec"]
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertEqual(volumes["controller-data"], {"name": "controller-data", "emptyDir": {}})
+        self.assertFalse(any("hostPath" in v for v in volumes.values()))
+        self.assertNotIn("template-build-work", volumes)
+        self.assertNotIn("nodeSelector", pod)
+        container = next(c for c in pod["containers"] if c["name"] == "controller")
+        self.assertNotIn("template-build-work", {m["name"] for m in container["volumeMounts"]})
+        self.assertNotIn("CELLGLEN_VMM_HELPER_SOCKET", {e["name"] for e in container.get("env", [])})
+
+    def test_template_build_backend_specific_config(self) -> None:
+        for backend in ("fake", "firecracker", "remote"):
+            with self.subTest(backend=backend):
+                work_dir = "/var/lib/cellglen/build-work"
+                docs = self.render_chart({
+                    "controller": {
+                        "persistence": {"enabled": True},
+                        "templateBuild": {
+                            "enabled": True,
+                            "backend": backend,
+                            "workDir": work_dir,
+                            "remote": REMOTE_TEMPLATE_BUILDER,
+                            "store": {"localDir": "/var/lib/cellglen/template-bundles"},
+                        },
+                    },
+                })
+                build = self.extract_configmap_json(docs, "-controller-config", "controller.json")["templateBuild"]
+                self.assertEqual(build["workDir"], work_dir)
+                self.assertEqual("remote" in build, backend == "remote")
+                self.assertEqual("firecracker" in build, backend == "firecracker")
+
+                controller = next(d for d in docs if d["kind"] == "StatefulSet" and d["metadata"]["name"] == "cellglen-controller")
+                pod = controller["spec"]["template"]["spec"]
+                volumes = {v["name"]: v for v in pod["volumes"]}
+                self.assertEqual(volumes["template-build-work"], {"name": "template-build-work", "emptyDir": {}})
+                container = next(c for c in pod["containers"] if c["name"] == "controller")
+                mounts = {m["name"]: m["mountPath"] for m in container["volumeMounts"]}
+                self.assertEqual(mounts["template-build-work"], work_dir)
+
+    def test_local_template_build_keeps_controller_requirements(self) -> None:
+        for backend in ("fake", "firecracker"):
+            with self.subTest(backend=backend, invalid="persistence"):
+                proc = self.helm_template({
+                    "controller": {"templateBuild": {
+                        "enabled": True,
+                        "backend": backend,
+                        "store": {"localDir": "/var/lib/cellglen/template-bundles"},
+                    }},
+                })
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("templateBuild requires controller.persistence.enabled", proc.stderr)
+
+        proc = self.helm_template({
+            "controller": {
+                "persistence": {"enabled": True},
+                "templateBuild": {
+                    "enabled": True,
+                    "backend": "firecracker",
+                    "store": {"localDir": "/var/lib/cellglen/template-bundles"},
+                },
+            },
+            "nodeAgent": {"vmmHelper": {"mode": "sidecar"}},
+        })
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Firecracker templateBuild requires nodeAgent.vmmHelper.mode=host-systemd", proc.stderr)
+
+    def test_node_agent_template_cache_max_bytes(self) -> None:
+        for limit in (0, 4 << 30):
+            with self.subTest(limit=limit):
+                docs = self.render_chart({"nodeAgent": {"config": {"templateCacheMaxBytes": limit}}})
+                node = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+                self.assertIs(type(node["templateCacheMaxBytes"]), int)
+                self.assertEqual(node["templateCacheMaxBytes"], limit)
 
     def test_profile_advanced_branches_disk_egress_directory_socket(self) -> None:
         docs = self.render_chart({
