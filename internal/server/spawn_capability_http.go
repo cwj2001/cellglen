@@ -188,50 +188,52 @@ func (s *sandboxGateway) mintSpawnCapability(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusCreated, map[string]string{"spawnCapability": token})
 }
 
-func (s *sandboxGateway) authorizeSpawnCreate(w http.ResponseWriter, r *http.Request, p *principalSpawn, q *createRequest, template string) bool {
+func (s *sandboxGateway) authorizeSpawnCreate(w http.ResponseWriter, r *http.Request, p *principalSpawn, q *createRequest, template string) (*egress.Ceiling, *spawnCapabilityOptions) {
 	claims := p.claims
 	if claims.RemainingDepth < 1 || core.IsSnapshotID(template) || !slices.Contains(claims.AllowedTemplates, template) {
 		reject(w, http.StatusForbidden, "template is not permitted by the spawn capability")
-		return false
+		return nil, nil
 	}
 	if q.SpawnCapability != nil || q.SharedDirs != nil || q.Volumes != nil || q.VolumeMounts != nil || q.Deterministic != nil || q.hasNetworkRules ||
 		q.StorageBindingID != "" || q.StorageMode != "" && q.StorageMode != "none" || q.autoPauseEnabled() || q.AutoPauseMemory || asyncRequested(r) {
 		reject(w, http.StatusForbidden, "creation options are not permitted by the spawn capability")
-		return false
+		return nil, nil
 	}
-	if err := egress.CheckSpawnRequest(q.egress, s.cfg.Egress, claims.NetworkCeiling); err != nil {
+	cluster := s.cfg.Egress
+	if err := egress.CheckSpawnRequest(q.egress, cluster, claims.NetworkCeiling); err != nil {
 		reject(w, http.StatusForbidden, "egress is not permitted by the spawn capability")
-		return false
+		return nil, nil
 	}
-	q.StorageMode = "none"
-	if q.SubSpawn != nil {
-		if claims.RemainingDepth <= 1 {
-			reject(w, http.StatusForbidden, "spawn capability depth does not permit delegation")
-			return false
-		}
-		q.SubSpawn.Depth = min(q.SubSpawn.Depth, claims.RemainingDepth-1)
-		q.SubSpawn.MaxChildren = min(q.SubSpawn.MaxChildren, claims.MaxChildren)
-		q.SubSpawn.AllowedTemplates = slices.DeleteFunc(q.SubSpawn.AllowedTemplates, func(template string) bool {
-			return !slices.Contains(claims.AllowedTemplates, template)
-		})
-		if err := q.SubSpawn.constrain(claims.NetworkCeiling); err != nil {
-			reject(w, http.StatusBadRequest, err.Error())
-			return false
-		}
+	if q.SubSpawn != nil && claims.RemainingDepth <= 1 {
+		reject(w, http.StatusForbidden, "spawn capability depth does not permit delegation")
+		return nil, nil
 	}
-	return true
-}
-
-func (s *sandboxGateway) prepareSpawnDispatch(w http.ResponseWriter, ctx context.Context, principal *principalSpawn, command *nodeagent.CreateRequest, remote bool) func(error) {
-	claims := principal.claims
-	// The current controller ceiling can be narrower than it was when the
-	// token was minted. The node must also bind its actual DNS/exception
-	// grants to both ceilings, not merely the request's explicit selectors.
-	bound, err := egress.IntersectSpawnCeilings(s.cfg.Egress, claims.NetworkCeiling)
+	// Bind node grants and delegated tokens to both the signed ceiling and
+	// the current controller policy, which may have narrowed since issuance.
+	bound, err := egress.IntersectSpawnCeilings(cluster, claims.NetworkCeiling)
 	if err != nil {
 		reject(w, http.StatusForbidden, "spawn network ceiling unavailable")
-		return nil
+		return nil, nil
 	}
+	if q.SubSpawn == nil {
+		return &bound, nil
+	}
+	sub := *q.SubSpawn
+	sub.Depth = min(sub.Depth, claims.RemainingDepth-1)
+	sub.MaxChildren = min(sub.MaxChildren, claims.MaxChildren)
+	disallowed := func(template string) bool { return !slices.Contains(claims.AllowedTemplates, template) }
+	if slices.ContainsFunc(sub.AllowedTemplates, disallowed) {
+		sub.AllowedTemplates = slices.DeleteFunc(slices.Clone(sub.AllowedTemplates), disallowed)
+	}
+	if err := sub.constrain(bound); err != nil {
+		reject(w, http.StatusBadRequest, err.Error())
+		return nil, nil
+	}
+	return &bound, &sub
+}
+
+func (s *sandboxGateway) prepareSpawnDispatch(w http.ResponseWriter, ctx context.Context, principal *principalSpawn, bound *egress.Ceiling, command *nodeagent.CreateRequest, remote bool) func(error) {
+	claims := principal.claims
 	release, commit, err := s.spawnQuota.TryReserveChild(ctx, claims)
 	if errors.Is(err, errSpawnQuotaExceeded) {
 		reject(w, http.StatusTooManyRequests, "spawn quota exceeded")
@@ -256,7 +258,7 @@ func (s *sandboxGateway) prepareSpawnDispatch(w http.ResponseWriter, ctx context
 		return nil
 	}
 	command.ExpiresNoLaterThan = deadline.UTC()
-	command.SpawnNetworkCeiling = &bound
+	command.SpawnNetworkCeiling = bound
 	metadata := make(map[string]string, len(command.Metadata)+3)
 	maps.Copy(metadata, command.Metadata)
 	metadata[spawnParentMetadata] = claims.ParentID
