@@ -12,6 +12,7 @@ import (
 )
 
 type templateNodeWorkStore interface {
+	TemplateInstallHistory(context.Context, string) (map[string]string, error)
 	RecordTemplateInstall(context.Context, templatebuild.BuildRecord, string) error
 	RecordTemplateRemovals(context.Context, templatebuild.BuildRecord, map[string]bool, []string) ([]string, error)
 	PendingTemplateRemovals(context.Context, string) ([]templatebuild.TemplateRemoval, error)
@@ -24,6 +25,9 @@ type templateCatchupState struct {
 	backoff      time.Duration
 	disconnected bool
 	replay       bool
+	// Under the node's templateMutation gate. Retry transient failures of
+	// this pass, not every old installation absent from the current LRU.
+	retry map[string]string
 }
 
 func (s *Server) startManagedTemplateCatchup(ctx context.Context) {
@@ -197,10 +201,10 @@ func (s *sandboxGateway) catchUpTemplateNode(ctx context.Context, metadata templ
 	if replay {
 		return s.replayManagedTemplateRemovals(ctx, metadata, job)
 	}
-	return s.syncManagedTemplatesToNode(ctx, job)
+	return s.syncManagedTemplatesToNode(ctx, metadata, job)
 }
 
-func (s *sandboxGateway) syncManagedTemplatesToNode(ctx context.Context, job templateCatchupJob) error {
+func (s *sandboxGateway) syncManagedTemplatesToNode(ctx context.Context, metadata templateNodeWorkStore, job templateCatchupJob) error {
 	n := job.node
 	if cfg := s.cfg.TemplateBuild; cfg != nil && cfg.AutoSyncNodes != nil && !*cfg.AutoSyncNodes {
 		return nil
@@ -211,12 +215,14 @@ func (s *sandboxGateway) syncManagedTemplatesToNode(ctx context.Context, job tem
 	}
 	readCtx, cancel := context.WithTimeout(ctx, observationTimeout)
 	records, err := s.templateMetadata.ListManagedTemplates(readCtx)
+	if err != nil || len(records) == 0 {
+		cancel()
+		return err
+	}
+	history, err := metadata.TemplateInstallHistory(readCtx, n.config.ID)
 	cancel()
 	if err != nil {
 		return err
-	}
-	if len(records) == 0 {
-		return nil
 	}
 	// A successful heartbeat can follow a disconnect without carrying the
 	// authoritative manifest catalog; never skip a pull on that stale view.
@@ -224,8 +230,10 @@ func (s *sandboxGateway) syncManagedTemplatesToNode(ctx context.Context, job tem
 		return err
 	}
 	var syncErr error
+	var retry map[string]string
 	for _, rec := range records {
-		if rec.Status != templatebuild.StatusReady {
+		id := rec.Spec.TemplateID
+		if rec.Status != templatebuild.StatusReady || history[id] == rec.BuildID && n.templateCatchup.retry[id] != rec.BuildID {
 			continue
 		}
 		s.router.mu.RLock()
@@ -242,10 +250,18 @@ func (s *sandboxGateway) syncManagedTemplatesToNode(ctx context.Context, job tem
 		callCtx, cancel := context.WithTimeout(ctx, templateSyncTimeout)
 		code := s.syncTemplateOnNode(callCtx, n, service, rec)
 		cancel()
-		if code != "" && syncErr == nil {
+		// Capacity is a settled eager attempt. Lazy admission will fetch the
+		// exact generation if a later request actually needs it.
+		if code == "" || code == "node_capacity" {
+			continue
+		}
+		if retry == nil {
+			retry = make(map[string]string)
 			syncErr = errors.New(code)
 		}
+		retry[id] = rec.BuildID
 	}
+	n.templateCatchup.retry = retry
 	return syncErr
 }
 

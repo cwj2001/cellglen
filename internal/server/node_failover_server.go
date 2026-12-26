@@ -413,19 +413,16 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 		return RelocationResult{}, ErrNoHealthyTarget
 	}
 	command := nodeagent.CreateRequest{ID: id, OperationID: id, TemplateID: template, TemplateManifestSHA256: tpl.ManifestSHA256, TimeoutSeconds: a.liveConfig().DefaultTimeoutSeconds, AdoptCheckpointPin: true}
+	var publication templatebuild.BuildRecord
 	if !ok {
 		if manifest == "" {
 			return RelocationResult{}, ErrNoHealthyTarget
 		}
-		rec, err := a.readyPublication(ctx, template, manifest)
+		publication, err = a.readyPublication(ctx, template, manifest)
 		if err != nil {
 			return RelocationResult{}, err
 		}
-		if err := a.recordLazyInstall(ctx, n, rec); err != nil {
-			return RelocationResult{}, err
-		}
-		command.TemplateManifestSHA256 = rec.ManifestSHA256
-		command.LazyTemplateSync = syncRequest(rec)
+		command.TemplateManifestSHA256 = publication.ManifestSHA256
 	} else if manifest == "" {
 		command.CheckpointAdmission = nodeagent.CheckpointStaticOnly
 	}
@@ -440,6 +437,12 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 		return RelocationResult{}, err
 	} else if !held {
 		return RelocationResult{}, ErrRelocationLeaseHeld
+	}
+	if !ok && command.CheckpointAdmission != nodeagent.CheckpointReplayOnly {
+		if err := a.recordLazyInstall(ctx, n, publication); err != nil {
+			return RelocationResult{}, err
+		}
+		command.LazyTemplateSync = syncRequest(publication)
 	}
 	if sb.PendingReplacementID == "" {
 		pin := checkpointstore.Pin{Version: 1, CheckpointID: sb.PinnedCheckpointID, ManifestSHA256: sb.PinnedManifestSHA256,

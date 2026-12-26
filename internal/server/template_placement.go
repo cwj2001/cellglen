@@ -35,7 +35,20 @@ func (s *sandboxGateway) recordLazyInstall(ctx context.Context, n *executionNode
 		return templatebuild.ErrNotReady
 	}
 	if metadata, ok := s.templateMetadata.(templateNodeWorkStore); ok {
-		return metadata.RecordTemplateInstall(ctx, rec, n.config.ID)
+		err := metadata.RecordTemplateInstall(ctx, rec, n.config.ID)
+		if !errors.Is(err, templatebuild.ErrConflict) || rec.Status != templatebuild.StatusBuilding || rec.ManifestSHA256 != "" {
+			return err
+		}
+		// Publication can win between queue selection and recording delivery.
+		// Reprove only that exact generation, never today's tag or a rebuild.
+		current, err := s.templateMetadata.LookupTemplate(ctx, rec.Spec.TemplateID)
+		if err != nil {
+			return err
+		}
+		if current.Status != templatebuild.StatusReady || current.Spec.TemplateID != rec.Spec.TemplateID || current.BuildID != rec.BuildID {
+			return templatebuild.ErrConflict
+		}
+		return metadata.RecordTemplateInstall(ctx, current, n.config.ID)
 	}
 	return nil
 }
