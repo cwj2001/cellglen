@@ -101,8 +101,12 @@ func TestExternalQuotaSkipsScanButRetainsEnforcement(t *testing.T) {
 	must(t, err)
 	var fs unix.Statfs_t
 	must(t, unix.Statfs(root, &fs))
-	if stats.Bytes != int64(fs.Blocks)*int64(fs.Frsize) || stats.Inodes != int64(fs.Files) || stats.FreeBytes <= 1 {
-		t.Fatalf("external statfs reported local limits: %+v", stats)
+	// XFS derives total inodes from available space, so even Files can
+	// change between the RPC and the host sample. Compare the stable volume
+	// size, and check the delegated inode counters within the same reply.
+	if stats.Bytes != int64(fs.Blocks)*int64(fs.Frsize) || stats.FreeBytes <= cfg.MaxBytes ||
+		stats.Inodes <= cfg.MaxInodes || stats.FreeInodes > stats.Inodes {
+		t.Fatalf("external statfs reported incorrect capacity: %+v", stats)
 	}
 	stats, err = b.Statfs()
 	must(t, err)
