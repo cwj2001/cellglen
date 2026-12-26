@@ -50,7 +50,7 @@ type queuedResources struct {
 
 type startupDemand struct {
 	cpu, memory, disk, inodes int64
-	waitingSlot, hasSlot      bool
+	hasSlot                   bool
 }
 
 type startupVolumeHolds struct {
@@ -83,6 +83,7 @@ type asyncCreate struct {
 	build           *templateBuildWait
 	releaseSlot     func()
 	releaseTemplate func()
+	waitingSlot     bool
 	element         *list.Element
 }
 
@@ -187,9 +188,6 @@ func (a *Agent) releaseQueuedLocked(d startupDemand) {
 	s.queuedMemoryBytes -= d.memory
 	s.queuedDiskBytes -= d.disk
 	s.queuedInodes -= d.inodes
-	if d.waitingSlot {
-		s.slotWaiters--
-	}
 	if d.hasSlot {
 		s.slottedCPU -= d.cpu
 	}
@@ -525,6 +523,10 @@ func (a *Agent) finishStartupLocked(id string) {
 }
 
 func (a *Agent) dropQueuedLocked(job *asyncCreate) {
+	if job.waitingSlot {
+		job.waitingSlot = false
+		a.starts.slotWaiters--
+	}
 	if job.element != nil {
 		a.starts.fifo.Remove(job.element)
 	}

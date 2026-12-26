@@ -347,6 +347,11 @@ func (a *Agent) convergeFencedTeardown(ctx context.Context, targets map[string]*
 }
 
 func (a *Agent) retryFencedTeardown(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	// Native teardown can converge while the journal writer is still blocked.
+	a.persistFence()
 	a.mu.Lock()
 	targets, incomplete := a.fencePending, a.fenceInventoryPending
 	a.fencePending = nil
