@@ -361,6 +361,25 @@ class HelmChartValidationTests(unittest.TestCase):
         data = next(v for v in local["spec"]["template"]["spec"]["volumes"] if v["name"] == "controller-data")
         self.assertEqual(data["persistentVolumeClaim"]["claimName"], pvc["metadata"]["name"])
 
+    def test_sharedfs_quota_modes(self) -> None:
+        export = {"name": "scratch", "hostPath": "/srv/scratch", "readOnly": False, "maxInodes": 1_000_001}
+        overrides = {"nodeAgent": {"worker": {"sharedFS": {"enabled": True, "exports": [export]}}}}
+        validator = jsonschema.Draft7Validator(self.values_schema)
+        for mode in (None, "", "local"):
+            with self.subTest(quotaMode=mode):
+                if mode is not None:
+                    export["quotaMode"] = mode
+                with self.assertRaises(jsonschema.ValidationError):
+                    validator.validate(deep_merge(self.default_values, overrides))
+                export["maxInodes"] = 1_000_000
+                validator.validate(deep_merge(self.default_values, overrides))
+                export["maxInodes"] = 1_000_001
+        export["quotaMode"] = "external"
+        validator.validate(deep_merge(self.default_values, overrides))
+        docs = self.render_chart(overrides)
+        cfg = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+        self.assertEqual(cfg["worker"]["sharedFS"]["exports"], [export])
+
     def test_psi_only_mounts_host_cgroups_read_only(self) -> None:
         docs = self.render_chart(yaml.safe_load((PROFILES / "volumes-sharedfs.yaml").read_text()))
         pod = next(d for d in docs if d["kind"] == "DaemonSet")["spec"]["template"]["spec"]

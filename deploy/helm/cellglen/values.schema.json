@@ -291,9 +291,12 @@
               "hostPath": { "$ref": "#/definitions/absolutePath" },
               "readOnly": { "type": "boolean" },
               "maxBytes": { "$ref": "#/definitions/nonNegative" },
-              "maxInodes": { "type": "integer", "minimum": 0, "maximum": 1000000 },
-              "maxOpenFiles": { "$ref": "#/definitions/nonNegative" }
-            }
+              "maxInodes": { "$ref": "#/definitions/nonNegative" },
+              "maxOpenFiles": { "$ref": "#/definitions/nonNegative" },
+              "quotaMode": { "type": "string", "enum": ["", "local", "external"] }
+            },
+            "if": { "required": ["quotaMode"], "properties": { "quotaMode": { "const": "external" } } },
+            "else": { "properties": { "maxInodes": { "maximum": 1000000 } } }
           }
         }
       }
