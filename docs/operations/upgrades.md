@@ -7,6 +7,7 @@ Run CellGlen upgrades inside a stopped maintenance window — mixed-version roll
 - **Back up first**: follow [Backup and recovery](backup-and-recovery.md) (vault DB, `data/secrets.key` / `CELLGLEN_SECRETS_KEY_FILE`, broker `secretFile` files, stopped node metadata, committed checkpoint receipts/objects, and S3 datasets).
 - **No automatic state downgrade**: reverting binaries does not roll back persisted state or schema changes. Startup checks journal compatibility on a private copy first — if rejected, preserve it (no in-place migration from older journal formats; finish or recover workloads onto a fresh node).
 - **Dynamic broker sessions**: resolved dynamic credentials live in worker memory only and fail closed after restarts; reapply complete network policies to affected running sandboxes before reopening ([Brokered API credentials](security.md#brokered-api-credentials)).
+- **Upgrading to v0.9.0**: upgrade controllers, node agents, their co-located `vmm-helper` binaries and data gateways together. Existing journals remain readable. Reapply named policy-stream routes with a [network update](../reference/api.md#update-a-running-sandbox) before using them on pre-upgrade sandboxes: the old grants recorded names only and cannot authorize a current route by name alone.
 
 | Change | Compatibility rule | Required action |
 | --- | --- | --- |

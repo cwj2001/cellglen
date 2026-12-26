@@ -547,7 +547,9 @@ Draining preserves existing routes. **Fencing revokes routes and terminates runn
 | `PUT /internal/nodes/{id}/labels` | `{"expectedRevision":7,"labels":{"zone":"east"}}` replaces the entire label map; `{}` as the `labels` value clears it | `200` updated node record |
 | `PUT /internal/nodes/{id}/taints` | `{"expectedRevision":7,"taints":[{"key":"pool","value":"gpu","effect":"NoSchedule"}]}` replaces all taints; `"taints":[]` clears them without changing labels or the fence | `200` updated node record |
 | `POST /internal/nodes/{id}/fence` | `{"incarnation":"boot-1"}` must match the current incarnation | `200` node record with `fencedIncarnation`; repeating the same fence is safe |
-| `DELETE /internal/nodes/{id}` | `{"expectedRevision":8}` or `?expectedRevision=8` with no body. Optional `force=true` in the query or `"force":true` in the body. | `204`; a fresh, unfenced node returns `409 node_active_unfenced` unless forced. Removal is not fencing. |
+| `DELETE /internal/nodes/{id}` | `{"expectedRevision":8}` or `?expectedRevision=8` with no body. Optional `force=true` in the query or `"force":true` in the body. | `204`; an unfenced incarnation returns `409 node_active_unfenced` unless forced, even if no heartbeat was ever received or the lease expired. |
+
+Removing a node (including forced removal) or replacing its incarnation permanently retires that `(nodeId, incarnation)` in PostgreSQL. Register a **new** incarnation; reusing a retired one returns `409`. The development-only in-memory registry loses this history on restart. A retired worker receives `409 node_incarnation_fenced` on heartbeat and volume calls, including attachment discovery. Recent removals also appear in the bounded signed fence list for up to 48 hours. A registry change is not proof that a disconnected host has stopped.
 
 A record contains `nodeId`, `identity` (certificate CN), `address` (fixed HTTPS origin), `incarnation`, `revision`, `updatedAt`, and optional `labels`, `taints`, and `fencedIncarnation`. Use the **record's** revision, not the top-level directory revision or policy revision, as `expectedRevision` for label or taint changes, removal, or replacement registration. Registration also accepts `revision`; if both nonzero values are supplied they must agree.
 
@@ -563,5 +565,6 @@ Probes are unauthenticated:
 | --- | --- |
 | `GET /healthz` | Controller and gateway: `204` process liveness. Does not inspect execution nodes. |
 | `GET /readyz` | Controller: `200` when ready, `503` otherwise. JSON: `{ready, admitting, totalNodes, eligibleNodes, reason?}`. |
+| `GET /readyz` | Controller-backed gateway: `503` with `identity: false` until a fresh signed directory is installed, including after expiry. |
 
 The controller checks current node observations and, when configured, PostgreSQL (`?exclude=pg` omits that check). A ready controller can return `admitting: false` when all nodes are draining. On shutdown, controller and gateway readiness immediately return `503` while liveness remains available during `--shutdown-drain-delay`. Controller reasons include `configuration_superseded`, `no_eligible_nodes`, `pg_unavailable`, and `shutting_down`.

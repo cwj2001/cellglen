@@ -195,7 +195,7 @@ JSON
 cellglen policy revisions -o json
 ```
 
-Compare `.data.nodes` acknowledgements and `appliedRevision` with the published revision. `rejected_lkg` means the node kept its last working policy. To restore a previous declaration, select its revision **in the intended scope** and run `cellglen policy rollback --revision "$REV"`. This appends a revision; it does not erase history, rewind identity or override a more specific scope.
+Compare `.data.nodes` acknowledgements and `appliedRevision` with the published revision. `rejected_lkg` means the node kept its last working policy. To restore **all policy scopes** to their state at a previous revision, run `cellglen policy rollback --revision "$REV"`. This appends a revision without erasing history or rewinding identity. It also removes canary and node overrides added after the target. To change just one scope, publish a new declaration for it instead.
 
 ### Publish controller configuration
 

@@ -102,7 +102,7 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | `config check` | Validate selected client profile offline. Add `--local --controller FILE`, or `--controller FILE --node FILE [--node FILE ...] [--gateway FILE] [--allow-example-placeholders]` for [deployment JSON checks](configuration.md#offline-json-and-consistency-checks). |
 | `policy publish --file PATH` | Publish a [policy bundle](configuration.md#control-streams) (up to 2 MiB; `-` reads stdin). Optional target override: `--scope cluster`, `--scope node --node-id ID`, or `--scope canary --selector KEY=VALUE` (repeatable selectors). |
 | `policy revisions` | List scope, parent, issuance time and digest for each revision, plus node acknowledgements and applied revisions. |
-| `policy rollback --revision N` | Republish the declaration at positive revision `N` as a new revision of its scope. There is no implicit previous target. |
+| `policy rollback --revision N` | Append a new revision restoring **all scopes** as of positive revision `N`. Later cluster, canary and node changes no longer apply. |
 | `template list` | Read observed template catalog (`GET /v1/templates`). |
 | `template build --remote [--id ID] [--preset NAME \| --image IMAGE]` · `template delete ID` | Submit a controller build and wait for terminal status, or delete a managed template. Requires [online template builds](api.md#online-template-builds). |
 | `node explain ID [--json]` | Show effective node policy, observations and custody blockers using operator mTLS. Stream and last-known-good status require a reporting node. |
@@ -114,7 +114,7 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | `node label ID --revision N (--label KEY=VALUE ... \| --clear)` | Replace **all** labels. Repeat `--label` for each label to keep, or use `--clear` to remove all labels. |
 | `node taints ID --revision N (--taint KEY[=VALUE]:EFFECT ... \| --clear)` | Replace all taints using the registry record revision, keeping labels, identity and fence. Effects: `NoSchedule`, `PreferNoSchedule`. |
 | `node fence ID --incarnation INC` | Revoke routes and instruct that exact incarnation to stop its VMs. This is not a drain. |
-| `node remove ID --revision N [--force]` | Remove only the registry record. Fence first or wait until heartbeats stop. `--force` overrides the fresh-heartbeat guard; it does not stop the host. |
+| `node remove ID --revision N [--force]` | Fence the exact incarnation first, even after lease expiry. `--force` skips that check but does not isolate the host. Removal retires the incarnation and prevents reuse. |
 | `volumes force-detach ID [--node NODE_ID] [--sandbox SANDBOX_ID]` | Release a dead owner's leases, including suspended bindings. Requires a fenced or absent owner. Unsynced guest writes are lost. |
 | `node drain ID [--wait [--wait-timeout DURATION]] [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]` | CAS drain (omit all 4 CAS flags to auto-read current revision; `--wait-timeout` requires `--wait`, default `5m`, `50ms`–`24h`; wait failure never undoes drain). |
 | `node ready ID [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]` | CAS re-enable (`--reason` recorded locally; inspect uncertain exit `6` via `node action`). |
