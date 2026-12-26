@@ -897,6 +897,7 @@
             "uidBase": { "type": "integer", "minimum": 100000 },
             "slots": { "type": "integer", "minimum": 1, "maximum": 32767 },
             "maxCaptureMiB": { "type": "integer", "minimum": 1 },
+            "maxDomainSetElements": { "type": "integer", "minimum": 1, "maximum": 1024 },
             "controlAddresses": { "type": "array", "maxItems": 256, "items": { "type": "string" } },
             "controlCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string" } },
             "egress": { "$ref": "#/definitions/helperEgressCeiling" },

@@ -29,10 +29,12 @@ type egressDNSBinding struct {
 	birth    string
 	helper   string
 	listener slotDNSListener
+	audit    dnsAuditIdentity
 }
 
 type egressDNSAuth struct {
 	id               string
+	owner            string
 	receipt          firecracker.NetworkReceipt
 	expiresAt        time.Time
 	hasDomains       bool
@@ -72,14 +74,16 @@ type egressDNSInflight struct {
 }
 
 type egressDNSRuntime struct {
-	mu        sync.Mutex
-	closed    bool
-	listeners map[string]*egressDNSBinding
-	cache     map[egressDNSCacheKey]egressDNSCacheEntry
-	inflight  map[egressDNSCacheKey]*egressDNSInflight
-	wg        sync.WaitGroup
-	ctx       context.Context
-	cancel    context.CancelFunc
+	mu           sync.Mutex
+	closed       bool
+	listeners    map[string]*egressDNSBinding
+	cache        map[egressDNSCacheKey]egressDNSCacheEntry
+	inflight     map[egressDNSCacheKey]*egressDNSInflight
+	wg           sync.WaitGroup
+	ctx          context.Context
+	cancel       context.CancelFunc
+	audit        dnsAuditWindow
+	auditStarted bool
 
 	listen func(slot int, handler egressdns.QueryHandler) (slotDNSListener, error)
 	query  func(ctx context.Context, helper, id string, slot int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error)
@@ -254,6 +258,7 @@ func (a *Agent) stopEgressDNS() {
 		_ = entry.listener.Close()
 	}
 	d.wg.Wait()
+	d.audit.flush(a.dnsAuditStore(), "")
 }
 
 // authorizeEgressDNSQuery checks the live node journal, applied slot receipt,
@@ -280,11 +285,12 @@ func (a *Agent) authorizeEgressDNSQuery(slot int, birth string) (egressDNSAuth, 
 	if err != nil || instance.Owner != binding.Owner || instance.Egress.Digest != binding.Receipt.PolicyDigest || (len(instance.Egress.Domains) == 0 && !instance.Egress.HasBroker()) {
 		return egressDNSAuth{}, false
 	}
+	auth := egressDNSAuth{id: instance.ID, owner: instance.Owner.NodeID, receipt: binding.Receipt}
 	if a.egressIntegrityFencedLocked(instance.ID) {
-		return egressDNSAuth{}, false
+		return auth, false
 	}
 	if instance.ExpiresAt.IsZero() || a.instanceExpired(instance) {
-		return egressDNSAuth{}, false
+		return auth, false
 	}
 	switch phase {
 	case "ready", "starting":
@@ -292,11 +298,11 @@ func (a *Agent) authorizeEgressDNSQuery(slot int, birth string) (egressDNSAuth, 
 	case "suspension-pending":
 		rec, serr := a.suspension(instance.ID)
 		if serr != nil || (rec.Stage != "resume-intent" && rec.Stage != "restore-intent" && rec.Stage != "restored" && rec.Stage != "running") {
-			return egressDNSAuth{}, false
+			return auth, false
 		}
 	default:
 		// Refuse paused, hibernated, removing, cancelling, terminal, or unknown phases.
-		return egressDNSAuth{}, false
+		return auth, false
 	}
 	var directDNS []netip.AddrPort
 	if len(instance.Egress.Domains) == 0 && len(instance.Egress.Effective) > 0 && len(instance.Egress.DNS) > 0 {
@@ -308,8 +314,9 @@ func (a *Agent) authorizeEgressDNSQuery(slot int, birth string) (egressDNSAuth, 
 		}
 	}
 	return egressDNSAuth{
-		id:               instance.ID,
-		receipt:          binding.Receipt,
+		id:               auth.id,
+		owner:            auth.owner,
+		receipt:          auth.receipt,
 		expiresAt:        instance.ExpiresAt,
 		hasDomains:       len(instance.Egress.Domains) > 0,
 		ipv6:             instance.Egress.IPv6,
@@ -321,161 +328,149 @@ func (a *Agent) authorizeEgressDNSQuery(slot int, birth string) (egressDNSAuth, 
 	}, true
 }
 
-func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, helper string, wire []byte, tcp bool) ([]byte, error) {
+func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, helper string, wire []byte, tcp bool, attached ...*dnsAuditIdentity) ([]byte, error) {
 	d := a.egressDNS
 	if d == nil {
 		reply, _ := egressdns.BuildErrorReplyFromWire(wire, tcp, dnsmessage.RCodeServerFailure)
 		return reply, nil
 	}
+	auth, ok := a.authorizeEgressDNSQuery(slot, birth)
+	if ok {
+		return a.handleAuthorizedDNSQuery(qctx, slot, helper, auth, wire, tcp)
+	}
+	identity := a.dnsIdentity(auth.id, auth.owner, slot, auth.receipt)
+	if auth.id == "" {
+		// A listener can still be draining after the live receipt and map
+		// entry were removed. Its attached identity remains authoritative
+		// for refused observations, never for issuing new leases.
+		if len(attached) != 0 {
+			identity = *attached[0]
+		} else {
+			d.mu.Lock()
+			if entry := d.listeners[birth]; entry != nil && entry.slot == slot {
+				identity = entry.audit
+			}
+			d.mu.Unlock()
+		}
+	}
+	q, parseErr := egressdns.ParseQuery(wire, tcp)
+	a.recordDNSRefusal(identity, tcp, q, parseErr, "unauthorized")
+	return dnsRefusedReply(q, wire, dnsmessage.RCodeRefused)
+}
+
+func dnsRefusedReply(q egressdns.Query, wire []byte, code dnsmessage.RCode) ([]byte, error) {
+	if len(wire) < 12 {
+		return nil, nil
+	}
+	if q.ID == 0 {
+		q.ID = binary.BigEndian.Uint16(wire[:2])
+	}
+	return egressdns.BuildEmptyReply(q, code, false)
+}
+
+func (a *Agent) handleAuthorizedDNSQuery(qctx context.Context, slot int, helper string, auth egressDNSAuth, wire []byte, tcp bool) ([]byte, error) {
+	d := a.egressDNS
+	identity := a.dnsIdentity(auth.id, auth.owner, slot, auth.receipt)
+	q, parseErr := egressdns.ParseQuery(wire, tcp)
+	refuse := func(reason string, code dnsmessage.RCode) ([]byte, error) {
+		a.recordDNSRefusal(identity, tcp, q, parseErr, reason)
+		return dnsRefusedReply(q, wire, code)
+	}
+	if parseErr != nil {
+		if errors.Is(parseErr, egressdns.ErrUnsupportedQType) {
+			return refuse("unsupported_qtype", dnsmessage.RCodeRefused)
+		}
+		return refuse("malformed_query", dnsmessage.RCodeFormatError)
+	}
+	if egress.DomainDenied(q.CanonicalName, auth.domains, auth.domainDeny) {
+		return refuse("domain_denied", dnsmessage.RCodeRefused)
+	}
+
+	activeDynHosts := a.activeDynamicBrokerHosts(auth.id)
+	if len(auth.credentialRoutes) > 0 || len(activeDynHosts) > 0 {
+		synthetic := a.brokerSyntheticHostsFor(auth.credentialRoutes, activeDynHosts)
+		if res, matched, _ := egressdns.ResolveSyntheticQuery(wire, tcp, synthetic, egressdns.DefaultSyntheticTTL, false); matched {
+			return res.Reply, nil
+		}
+	}
+	// Persisted BrokerHosts without an active synthetic route never fall
+	// through to unbrokered upstream DNS, including in broker-only policies.
+	for _, pat := range auth.brokerHosts {
+		if egress.DomainMatches(q.CanonicalName, pat) {
+			return refuse("broker_unprovisioned", dnsmessage.RCodeRefused)
+		}
+	}
+	if auth.hasDomains {
+		policy := egress.Captured{Domains: auth.domains, DomainDeny: auth.domainDeny}
+		if _, _, allowed := policy.DomainGrantsForName(q.CanonicalName); !allowed {
+			return refuse("domain_not_permitted", dnsmessage.RCodeRefused)
+		}
+	} else if len(auth.directDNS) == 0 {
+		return refuse("domain_not_permitted", dnsmessage.RCodeRefused)
+	}
+	if q.Type == dnsmessage.TypeAAAA && !auth.ipv6 {
+		return egressdns.BuildEmptyReply(q, dnsmessage.RCodeSuccess, false)
+	}
 	callCtx, cancel := context.WithCancel(qctx)
 	stop := context.AfterFunc(d.ctx, cancel)
 	defer stop()
 	defer cancel()
-
-	auth, ok := a.authorizeEgressDNSQuery(slot, birth)
-	if !ok {
-		reply, _ := egressdns.BuildErrorReplyFromWire(wire, tcp, dnsmessage.RCodeRefused)
-		return reply, nil
-	}
-	activeDynHosts := a.activeDynamicBrokerHosts(auth.id)
-	if len(auth.credentialRoutes) > 0 || len(activeDynHosts) > 0 || len(auth.brokerHosts) > 0 {
-		// Enforce DomainDeny precedence BEFORE synthetic wildcard matching so a
-		// denied subdomain under a wildcard network.rule never resolves to the broker.
-		if len(auth.domainDeny) > 0 {
-			if q, parseErr := egressdns.ParseQuery(wire, tcp); parseErr == nil && egress.DomainDenied(q.CanonicalName, auth.domains, auth.domainDeny) {
-				reply, _ := egressdns.BuildEmptyReply(q, dnsmessage.RCodeRefused, false)
-				return reply, nil
-			}
-		}
-		if len(auth.credentialRoutes) > 0 || len(activeDynHosts) > 0 {
-			synthetic := a.brokerSyntheticHostsFor(auth.credentialRoutes, activeDynHosts)
-			res, matched, _ := egressdns.ResolveSyntheticQuery(wire, tcp, synthetic, egressdns.DefaultSyntheticTTL, !auth.hasDomains && len(auth.directDNS) == 0)
-			if matched {
-				return res.Reply, nil
-			}
-		}
-		// Fail closed for persisted BrokerHosts whose RAM-only dynamic secret
-		// session is absent (for example after hibernate resume or daemon
-		// restart before updateNetwork re-provisions secrets): never fall
-		// through to unbrokered direct upstream DNS.
-		if len(auth.brokerHosts) > 0 {
-			if q, parseErr := egressdns.ParseQuery(wire, tcp); parseErr == nil {
-				for _, pat := range auth.brokerHosts {
-					if egress.DomainMatches(q.CanonicalName, pat) {
-						reply, _ := egressdns.BuildEmptyReply(q, dnsmessage.RCodeRefused, false)
-						return reply, nil
-					}
-				}
-			}
-		}
-	}
 	if !auth.hasDomains {
-		if len(auth.directDNS) > 0 {
-			q, parseErr := egressdns.ParseQuery(wire, tcp)
-			if parseErr != nil {
-				rcode := dnsmessage.RCodeFormatError
-				if errors.Is(parseErr, egressdns.ErrUnsupportedQType) {
-					rcode = dnsmessage.RCodeRefused
-				}
-				reply, _ := egressdns.BuildEmptyReply(q, rcode, false)
-				return reply, nil
-			}
-			if q.Type == dnsmessage.TypeAAAA && !auth.ipv6 {
-				reply, _ := egressdns.BuildEmptyReply(q, dnsmessage.RCodeSuccess, false)
-				return reply, nil
-			}
-			var idBuf [2]byte
-			if _, rerr := rand.Read(idBuf[:]); rerr != nil {
-				reply, _ := egressdns.BuildEmptyReply(q, dnsmessage.RCodeServerFailure, false)
-				return reply, nil
-			}
-			upID := binary.BigEndian.Uint16(idBuf[:])
-			upWire, berr := egressdns.BuildUpstreamQuery(upID, q.CanonicalName, q.Type)
-			if berr != nil {
-				reply, _ := egressdns.BuildEmptyReply(q, dnsmessage.RCodeServerFailure, false)
-				return reply, nil
-			}
-			tr, terr := egressdns.NewNumericTransport(auth.directDNS, egressdns.DefaultUpstreamTimeout)
-			if terr != nil {
-				reply, _ := egressdns.BuildEmptyReply(q, dnsmessage.RCodeServerFailure, false)
-				return reply, nil
-			}
-			respWire, exErr := tr.Exchange(callCtx, upWire)
-			if exErr != nil {
-				if callCtx.Err() != nil {
-					return nil, callCtx.Err()
-				}
-				reply, _ := egressdns.BuildEmptyReply(q, dnsmessage.RCodeServerFailure, false)
-				return reply, nil
-			}
-			if len(respWire) < 12 || binary.BigEndian.Uint16(respWire[:2]) != upID {
-				reply, _ := egressdns.BuildEmptyReply(q, dnsmessage.RCodeServerFailure, false)
-				return reply, nil
-			}
-			if !tcp && len(respWire) > egressdns.MaxUDPResponseBytes {
-				reply, _ := egressdns.BuildEmptyReply(q, dnsmessage.RCodeSuccess, true)
-				return reply, nil
-			}
-			out := slices.Clone(respWire)
-			binary.BigEndian.PutUint16(out[:2], q.ID)
-			return out, nil
-		}
-		reply, _ := egressdns.BuildErrorReplyFromWire(wire, tcp, dnsmessage.RCodeRefused)
-		return reply, nil
+		return forwardNumericDNS(callCtx, q, tcp, auth.directDNS)
 	}
-	parsedQ, parsedErr := egressdns.ParseQuery(wire, tcp)
-	if parsedErr == nil && parsedQ.Type == dnsmessage.TypeAAAA && !auth.ipv6 {
-		reply, _ := egressdns.BuildEmptyReply(parsedQ, dnsmessage.RCodeSuccess, false)
-		return reply, nil
+	cacheKey := egressDNSCacheKey{
+		birth:        auth.receipt.Birth,
+		policyDigest: auth.receipt.PolicyDigest,
+		generation:   auth.receipt.Generation,
+		qname:        q.RawName.String(),
+		qtype:        q.Type,
+		rd:           q.RecursionDesired,
+		tcp:          tcp,
 	}
-	var (
-		cacheKey egressDNSCacheKey
-		leader   *egressDNSInflight
-		follower *egressDNSInflight
-	)
-	if parsedErr == nil {
-		cacheKey = egressDNSCacheKey{
-			birth:        auth.receipt.Birth,
-			policyDigest: auth.receipt.PolicyDigest,
-			generation:   auth.receipt.Generation,
-			qname:        parsedQ.RawName.String(),
-			qtype:        parsedQ.Type,
-			rd:           parsedQ.RecursionDesired,
-			tcp:          tcp,
-		}
-		now := a.wallTime()
-		if cached, expAt, hit := d.cacheLookup(cacheKey, now); hit && len(cached) >= 12 {
-			return clampDNSReplyTTL(cached, parsedQ.ID, expAt, now), nil
-		}
-		// Coalesce concurrent cold queries for the exact same (birth, policy,
-		// generation, qname, qtype, tcp) tuple so bursts do not stampede slotLock.
-		d.mu.Lock()
-		if d.inflight == nil {
-			d.inflight = make(map[egressDNSCacheKey]*egressDNSInflight)
-		}
-		if existing, ok := d.inflight[cacheKey]; ok {
-			follower = existing
-		} else {
-			leader = &egressDNSInflight{done: make(chan struct{})}
-			d.inflight[cacheKey] = leader
-		}
-		d.mu.Unlock()
+	now := a.wallTime()
+	if cached, expAt, hit := d.cacheLookup(cacheKey, now); hit && len(cached) >= 12 {
+		return clampDNSReplyTTL(cached, q.ID, expAt, now), nil
 	}
-	if follower != nil {
-		select {
-		case <-follower.done:
-			if follower.err == nil && len(follower.resp.Reply) >= 12 {
-				return clampDNSReplyTTL(follower.resp.Reply, parsedQ.ID, follower.resp.LeaseExpiresAt, a.wallTime()), nil
-			}
+	// Coalesce cold queries to avoid stampeding slotLock. Each waiting guest
+	// query still receives and records the same refusal independently.
+	finish := func(resp firecracker.DomainDNSResponse, err error, shared bool) ([]byte, error) {
+		if errors.Is(err, firecracker.ErrDomainSetFull) {
+			a.recordDNSRefusal(identity, tcp, q, nil, "domain_set_full")
 			if callCtx.Err() != nil {
 				return nil, callCtx.Err()
 			}
-			reply, _ := egressdns.BuildErrorReplyFromWire(wire, tcp, dnsmessage.RCodeServerFailure)
-			return reply, nil
+			return egressdns.BuildEmptyReply(q, dnsmessage.RCodeRefused, false)
+		}
+		if callCtx.Err() != nil {
+			return nil, callCtx.Err()
+		}
+		if err != nil || (shared && len(resp.Reply) < 12) {
+			return egressdns.BuildEmptyReply(q, dnsmessage.RCodeServerFailure, false)
+		}
+		// The helper's selected-name gate also passed and its strict upstream
+		// parser never passes through REFUSED. Its remaining policy refusal is
+		// an address that cannot receive a lease.
+		if resp.RCode == uint16(dnsmessage.RCodeRefused) {
+			a.recordDNSRefusal(identity, tcp, q, nil, "protected_destination")
+		}
+		if shared {
+			return clampDNSReplyTTL(resp.Reply, q.ID, resp.LeaseExpiresAt, a.wallTime()), nil
+		}
+		return resp.Reply, nil
+	}
+	d.mu.Lock()
+	if follower := d.inflight[cacheKey]; follower != nil {
+		d.mu.Unlock()
+		select {
+		case <-follower.done:
+			return finish(follower.resp, follower.err, true)
 		case <-callCtx.Done():
 			return nil, callCtx.Err()
 		}
 	}
+	leader := &egressDNSInflight{done: make(chan struct{})}
+	d.inflight[cacheKey] = leader
+	d.mu.Unlock()
 	req := firecracker.DomainDNSRequest{
 		Version:         1,
 		Receipt:         auth.receipt,
@@ -484,30 +479,52 @@ func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, help
 		TCP:             tcp,
 	}
 	resp, err := d.query(a.cfg.Worker.HelperContext(callCtx), helper, auth.id, slot, req)
-	if leader != nil {
-		leader.resp = resp
-		leader.err = err
-		d.mu.Lock()
-		delete(d.inflight, cacheKey)
-		d.mu.Unlock()
-		close(leader.done)
+	leader.resp, leader.err = resp, err
+	d.mu.Lock()
+	delete(d.inflight, cacheKey)
+	d.mu.Unlock()
+	close(leader.done)
+	if errors.Is(err, firecracker.ErrNetworkIntegrity) {
+		a.mu.Lock()
+		_ = a.fenceEgressIntegrityLocked(auth.id)
+		a.mu.Unlock()
 	}
-	if err != nil {
-		if errors.Is(err, firecracker.ErrNetworkIntegrity) {
-			a.mu.Lock()
-			_ = a.fenceEgressIntegrityLocked(auth.id)
-			a.mu.Unlock()
-		}
-		if callCtx.Err() != nil {
-			return nil, callCtx.Err()
-		}
-		reply, _ := egressdns.BuildErrorReplyFromWire(wire, tcp, dnsmessage.RCodeServerFailure)
-		return reply, nil
-	}
-	if parsedErr == nil && resp.RCode == 0 && !resp.LeaseExpiresAt.IsZero() && len(resp.Reply) >= 12 {
+	if err == nil && resp.RCode == 0 && !resp.LeaseExpiresAt.IsZero() && len(resp.Reply) >= 12 {
 		d.cacheStore(cacheKey, resp.Reply, resp.LeaseExpiresAt, auth.expiresAt, a.wallTime())
 	}
-	return resp.Reply, nil
+	return finish(resp, err, false)
+}
+
+func forwardNumericDNS(ctx context.Context, q egressdns.Query, tcp bool, resolvers []netip.AddrPort) ([]byte, error) {
+	var idBuf [2]byte
+	if _, err := rand.Read(idBuf[:]); err != nil {
+		return egressdns.BuildEmptyReply(q, dnsmessage.RCodeServerFailure, false)
+	}
+	upID := binary.BigEndian.Uint16(idBuf[:])
+	upWire, err := egressdns.BuildUpstreamQuery(upID, q.CanonicalName, q.Type)
+	if err != nil {
+		return egressdns.BuildEmptyReply(q, dnsmessage.RCodeServerFailure, false)
+	}
+	tr, err := egressdns.NewNumericTransport(resolvers, egressdns.DefaultUpstreamTimeout)
+	if err != nil {
+		return egressdns.BuildEmptyReply(q, dnsmessage.RCodeServerFailure, false)
+	}
+	respWire, err := tr.Exchange(ctx, upWire)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return egressdns.BuildEmptyReply(q, dnsmessage.RCodeServerFailure, false)
+	}
+	if len(respWire) < 12 || binary.BigEndian.Uint16(respWire[:2]) != upID {
+		return egressdns.BuildEmptyReply(q, dnsmessage.RCodeServerFailure, false)
+	}
+	if !tcp && len(respWire) > egressdns.MaxUDPResponseBytes {
+		return egressdns.BuildEmptyReply(q, dnsmessage.RCodeSuccess, true)
+	}
+	out := slices.Clone(respWire)
+	binary.BigEndian.PutUint16(out[:2], q.ID)
+	return out, nil
 }
 
 // attachEgressDNS binds one unprivileged per-slot DNS listener before guest
@@ -559,16 +576,23 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 			d.purgeCacheBirthLocked(otherBirth)
 		}
 	}
+	store := a.dnsAuditStore()
+	d.startDNSAuditLocked(store)
+	// A listener may accept a query before it is published in listeners.
+	// Stop must wait for an in-progress attach to publish or close it.
+	d.wg.Add(1)
 	listenFn := d.listen
 	d.mu.Unlock()
+	defer d.wg.Done()
 
 	for _, prev := range stale {
-		_ = prev.listener.Close()
+		d.closeDNSBinding(store, prev)
 	}
 
 	birth := receipt.Birth
+	identity := a.dnsIdentity(id, instance.Owner.NodeID, slot, receipt)
 	ln, err := listenFn(slot, func(qctx context.Context, wire []byte, tcp bool) ([]byte, error) {
-		return a.handleEgressDNSQuery(qctx, slot, birth, helper, wire, tcp)
+		return a.handleEgressDNSQuery(qctx, slot, birth, helper, wire, tcp, &identity)
 	})
 	if err != nil {
 		return err
@@ -594,6 +618,7 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 		birth:    birth,
 		helper:   helper,
 		listener: ln,
+		audit:    identity,
 	}
 	d.mu.Unlock()
 	return nil
@@ -609,12 +634,14 @@ func (a *Agent) detachEgressDNS(slot int, birth string) {
 	if entry != nil && (slot == 0 || entry.slot == slot) {
 		delete(d.listeners, birth)
 		d.purgeCacheBirthLocked(birth)
+		d.wg.Add(1)
 	} else {
 		entry = nil
 	}
 	d.mu.Unlock()
 	if entry != nil {
-		_ = entry.listener.Close()
+		defer d.wg.Done()
+		d.closeDNSBinding(a.dnsAuditStore(), entry)
 	}
 }
 
@@ -644,10 +671,11 @@ func (a *Agent) retireEgressDNSBindingLocked(id string) {
 	}
 	d.mu.Unlock()
 	if len(removed) > 0 {
+		store := a.dnsAuditStore()
 		go func() {
 			defer d.wg.Done()
 			for _, entry := range removed {
-				_ = entry.listener.Close()
+				d.closeDNSBinding(store, entry)
 			}
 		}()
 	}

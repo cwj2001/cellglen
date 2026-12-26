@@ -4,7 +4,7 @@
 {{- $n := .Values.nodeAgent -}}
 {{- $h := $n.vmmHelper -}}
 {{- if not (or $h.controlAddresses $h.controlCIDRs) }}{{- fail "vmmHelper requires controlAddresses or controlCIDRs" -}}{{- end -}}
-{{- $policy := pick $h "uidBase" "slots" "maxCaptureMiB" "controlAddresses" "controlCIDRs" -}}
+{{- $policy := pick $h "uidBase" "slots" "maxCaptureMiB" "maxDomainSetElements" "controlAddresses" "controlCIDRs" -}}
 {{- $_ := set $policy "nodeUID" (default $n.podSecurityContext.runAsUser $n.securityContext.runAsUser) -}}
 {{- $_ := set $policy "home" $n.worker.home -}}
 {{- $_ := set $policy "firecracker" $n.worker.firecracker -}}

@@ -191,10 +191,13 @@ func DecodeDomainDNSResponse(data []byte) (DomainDNSResponse, error) {
 	return resp, nil
 }
 
+// ErrDomainSetFull means a verified timeout set had no capacity for a new
+// destination. No lease was installed; this is not an integrity failure.
+var ErrDomainSetFull = errors.New("domain_set_full")
+
 // QueryDomainDNS invokes the root helper `net-dns` verb for one verified slot
-// DNS query. Recognized integrity errors from helper stderr map to
-// ErrNetworkIntegrity via the fixed allowlisted vocabulary without leaking raw
-// stderr or paths.
+// DNS query. Recognized errors map through a fixed allowlist without leaking
+// helper stderr or paths.
 func QueryDomainDNS(ctx context.Context, helper, id string, slot int, req DomainDNSRequest) (DomainDNSResponse, error) {
 	if !filepath.IsAbs(helper) || filepath.Clean(helper) != helper || !validID.MatchString(id) || slot < 1 || slot > 32767 {
 		return DomainDNSResponse{}, errors.New("invalid domain DNS helper invocation")

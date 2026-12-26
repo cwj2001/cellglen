@@ -175,8 +175,8 @@ func (h *queryTestHarness) deps() domainQueryDeps {
 		isVMMLive: func(r firecracker.RunIdentity) (bool, error) {
 			return h.vmmLive && r == h.slotState.VMM, nil
 		},
-		inspectNet: func(s state) error {
-			return h.inspectErr
+		inspectNet: func(s state) (uint32, error) {
+			return egress.MaxDomainSetElements, h.inspectErr
 		},
 		hostAddrs: func() ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr("192.0.2.10")}, nil
@@ -296,6 +296,91 @@ func TestRunDomainDNSQueryInstallsLeaseAndReleasesLockDuringUpstream(t *testing.
 	ah, err := p.AnswerHeader()
 	if err != nil || ah.TTL > 20 {
 		t.Fatalf("reply TTL not clamped by executionCutoff: %+v err=%v", ah, err)
+	}
+}
+
+func TestRunDomainDNSQueryDomainSetFull(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		capacity int
+	}{
+		{"current", 256},
+		{"legacy", 32},
+		{"configured", 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newQueryTestHarness(t)
+			const set = "cg_d4_0000"
+			h.slotState.DomainLeases = &domainLeaseJournal{}
+			for i := range tc.capacity - 1 {
+				addr := netip.AddrFrom4([4]byte{198, 51, 100 + byte(i>>8), byte(i)})
+				h.slotState.DomainLeases.Committed = append(h.slotState.DomainLeases.Committed, domainLeaseEntry{
+					SetName: set, Family: "ipv4", Domain: "api.example.com", Address: addr,
+					Timeout: time.Minute, ExpiresAt: h.now.Add(time.Minute),
+				})
+				h.kernel.elems[set][addr] = queryMockKernelRec{timeout: time.Minute, expiry: h.now.Add(time.Minute)}
+			}
+
+			inventory := []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+			top, err := networkTopology(h.cfg, 1, inventory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			top.Generation = h.slotState.Receipt.Generation
+			project := egress.Reconstruct
+			if tc.name == "legacy" {
+				project = egress.ReconstructLegacyDomainSets
+			} else if tc.name == "configured" {
+				top.MaxDomainSetElements = uint32(tc.capacity)
+				h.slotState.MaxDomainSetElements = top.MaxDomainSetElements
+			}
+			want, err := project(*h.slotState.Policy, top)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.slotState.Receipt.PlanDigest = want.Digest
+			h.cfg.MaxDomainSetElements = 512 // Reload must not resize a running generation.
+			deps := h.deps()
+			deps.inspectNet = func(s state) (uint32, error) {
+				plan, err := recordedNetworkPlan(h.cfg, s, inventory)
+				if err != nil {
+					return 0, err
+				}
+				return plan.DomainSets[0].MaxSize, nil
+			}
+
+			req := firecracker.DomainDNSRequest{
+				Version: 1, Receipt: h.slotState.Receipt, ExecutionCutoff: h.now.Add(time.Minute),
+				Query: makeGuestQuery(t, 1, "api.example.com", dnsmessage.TypeA),
+			}
+			ip := [4]byte{203, 0, 113, 25}
+			h.onUpstream = func(query []byte) ([]byte, error) { return makeUpstreamAReply(query, ip, 60), nil }
+			res, err := runDomainDNSQuery(t.Context(), h.slotState.ID, 1, req, deps)
+			if err != nil || res.RCode != 0 || res.LeaseExpiresAt.IsZero() || len(h.kernel.elems[set]) != tc.capacity {
+				t.Fatalf("last slot not usable: reply=%+v leases=%d err=%v", res, len(h.kernel.elems[set]), err)
+			}
+
+			ip[3]++
+			saved := h.saveCount.Load()
+			res, err = runDomainDNSQuery(t.Context(), h.slotState.ID, 1, req, deps)
+			if !errors.Is(err, firecracker.ErrDomainSetFull) || errors.Is(err, firecracker.ErrNetworkIntegrity) ||
+				err.Error() != "domain_set_full" || len(res.Reply) != 0 {
+				t.Fatalf("full set did not return the fixed non-integrity error: reply=%+v err=%v", res, err)
+			}
+			if len(h.kernel.elems[set]) != tc.capacity || h.saveCount.Load() != saved || h.slotState.DomainLeases.Pending != nil {
+				t.Fatal("capacity refusal wrote the journal or touched leases")
+			}
+			ip[3]-- // refresh an existing address while full
+			if _, err := runDomainDNSQuery(t.Context(), h.slotState.ID, 1, req, deps); err != nil {
+				t.Fatalf("full set could not refresh existing lease: %v", err)
+			}
+
+			bad := h.slotState
+			bad.Receipt.PlanDigest = strings.Repeat("f", 64)
+			if _, err := recordedNetworkPlan(h.cfg, bad, inventory); err == nil {
+				t.Fatal("unrecognized legacy/current plan receipt accepted")
+			}
+		})
 	}
 }
 

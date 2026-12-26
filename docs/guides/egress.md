@@ -135,6 +135,10 @@ Even when a sandbox firewall allows a packet, hosts running Docker or another fi
 
 ## Audit storage, retention, and degradation
 
+DNS refusals appear as `dns_refused_window` records with the name, query type, refusal reason and count. One-second windows retain up to 64 distinct keys per sandbox birth; excess names collapse into `_overflow_` and increase the suppressed counter. A full domain timeout set refuses new grants without fencing the sandbox. Watch `sandbox_node_egress_domain_set_full_refusals_total`.
+
+New sets hold 256 addresses by default. Set `maxDomainSetElements` in `vmm-helper.json` (Helm sidecar: `nodeAgent.vmmHelper.maxDomainSetElements`) to choose a capacity from 1 to 1024. Installed sets, including legacy 32-entry sets, keep their capacity until the policy is replaced.
+
 - **Sanitized & bounded**: `vmm-helper daemon` opens each slot's NFLOG netlink socket inside the sandbox namespace and passes the FD over `SCM_RIGHTS` to unprivileged `cellglen` for in-process netpoller multiplexing (legacy `vmm-helper net-audit` fallback drops privileges after binding NFLOG). Audit stores metadata only (no payloads, headers, query strings, or secrets) in `egress-audit.sqlite`, bounded to **24 h, 100,000 rows, and 48 MiB** of SQLite pages (evicting older entries earlier as needed).
 - **Failure modes**: if audit persistence is unavailable, new creates/restores requiring it are refused while existing firewalls remain active. Unverified sandbox policy enforcement blocks sandbox access until deleted by exact ID ([owned-resource release](../operations/troubleshooting.md#owned-resource-release-after-an-uncertain-operation)).
 - **Scope**: audit logs are best-effort and bounded — eviction drops older entries, and an `allow` verdict records firewall admission rather than upstream delivery.

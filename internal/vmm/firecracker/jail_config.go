@@ -44,6 +44,7 @@ type JailConfig struct {
 	Egress                egress.Ceiling     `json:"egress,omitzero"`
 	NetworkIPv6           *RoutedIPv6        `json:"networkIPv6,omitempty"`
 	EgressAudit           *EgressAuditConfig `json:"egressAudit,omitempty"`
+	MaxDomainSetElements  uint32             `json:"maxDomainSetElements,omitempty"`
 	AllowCredentialBroker *bool              `json:"allowCredentialBroker,omitempty"`
 	CredentialBrokerPorts []uint16           `json:"credentialBrokerPorts,omitempty"`
 	NetBackend            string             `json:"netBackend,omitempty"`
@@ -97,7 +98,7 @@ func (c JailConfig) AuditSettings() EgressAuditConfig {
 func DecodeJailConfig(data []byte) (JailConfig, error) {
 	fields, err := objectFields(data, "uidBase", "slots", "nodeUID", "home", "firecracker", "kernel", "cgroupRoot", "stateDir", "maxCaptureMiB",
 		"egress", "networkIPv6", "egressAudit", "controlAddresses", "controlCIDRs", "allowCredentialBroker", "credentialBrokerPorts",
-		"netBackend", "nftBackend", "warmPool", "jailerPath", "jailerMemoryMerge")
+		"maxDomainSetElements", "netBackend", "nftBackend", "warmPool", "jailerPath", "jailerMemoryMerge")
 	if err != nil {
 		return JailConfig{}, err
 	}
@@ -130,6 +131,9 @@ func DecodeJailConfig(data []byte) (JailConfig, error) {
 	}
 	if c.WarmPool != nil && *c.WarmPool < 0 {
 		return JailConfig{}, errors.New("warmPool must not be negative")
+	}
+	if _, ok := fields["maxDomainSetElements"]; ok && c.MaxDomainSetElements == 0 {
+		return JailConfig{}, errors.New("maxDomainSetElements must be positive")
 	}
 	c.Egress = egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Deny}
 	if raw, ok := fields["egress"]; ok {

@@ -11,6 +11,7 @@ var (
 	safeBrokerHost   = regexp.MustCompile(`^[a-z0-9.-]{0,253}$`)
 	safeBrokerMethod = regexp.MustCompile(`^[A-Z]{0,16}$`)
 	safeBrokerReason = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+	safeDNSName      = regexp.MustCompile(`^[a-z0-9._-]{0,253}$`)
 )
 
 func validBrokerObservation(b *BrokerObservation) bool {
@@ -26,6 +27,24 @@ func validBrokerObservation(b *BrokerObservation) bool {
 	return true
 }
 
+func validDNSObservation(d *DNSObservation) bool {
+	if d == nil || !safeDNSName.MatchString(d.QName) {
+		return false
+	}
+	switch d.QType {
+	case "A", "AAAA", "OTHER", "INVALID":
+	default:
+		return false
+	}
+	switch d.Reason {
+	case "domain_not_permitted", "domain_denied", "unsupported_qtype", "protected_destination",
+		"broker_unprovisioned", "domain_set_full", "unauthorized", "malformed_query":
+		return true
+	default:
+		return false
+	}
+}
+
 func digest(s string) bool {
 	if len(s) != 64 {
 		return false
@@ -35,6 +54,15 @@ func digest(s string) bool {
 }
 func ValidRecord(r Record) bool {
 	if !safeIdentity.MatchString(r.SandboxID) || !safeIdentity.MatchString(r.Owner) || !safeIdentity.MatchString(r.Birth) || !safeIdentity.MatchString(r.BootID) || !safeIdentity.MatchString(r.Epoch) || !digest(r.PolicyDigest) || r.Slot < 1 || r.Slot > 32767 || r.Generation == 0 || r.Generation > 65535 || r.First.IsZero() || r.Last.Before(r.First) || r.Count == 0 {
+		return false
+	}
+	if r.Kind == "dns_refused_window" {
+		p := r.Packet
+		return r.Class == "dns" && r.Verdict == "deny" && r.RuleID == "dns:refused" && r.Broker == nil &&
+			validDNSObservation(r.DNS) && p.Family == 4 && (p.Protocol == "udp" || p.Protocol == "tcp") &&
+			p.Ports != nil && p.Ports.Destination == 53 && p.TupleUnavailable == ""
+	}
+	if r.DNS != nil {
 		return false
 	}
 	if r.Kind == "broker_request" {

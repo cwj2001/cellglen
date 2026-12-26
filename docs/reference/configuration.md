@@ -383,6 +383,7 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 | `egress` | Omitted = version-1 deny-all. Explicit: `version: 1`, `mode` (`deny\|allow\|allowlist`), optional `rules`, `domains` (requires `dnsServers`; private-network resolvers also require explicit `protectedAllow` for both TCP and UDP port `53`), `credentialRoutes`, `protectedAllow`, `protected`, and `infrastructure` storage ceiling ([egress](../guides/egress.md), [credentials](../guides/credentials.md)). |
 | `networkIPv6` | Disabled unless `egress.ipv6.enabled: true`. Requires separate masked `guestPrefix` (`/16–/48`) and `uplinkPrefix` (`/64–/112`); assigns `/64` guest + `/127` uplink per slot (no NAT66). |
 | `egressAudit` | Optional NFLOG settings (`group` `1..65535`, default `42`; `deniedEventsPerSecond` `1..10000`, default `100`). Explicit object must provide both. |
+| `maxDomainSetElements` | Addresses per domain timeout set (`1..1024`, default `256`). Applies when a policy is installed or replaced. |
 
 - **Storage infrastructure grants**: numeric external S3 pins require explicit `infrastructure` grants for their address/transport/port; special `host` storage requires both `172.30.0.1/32` and `127.0.0.1/32` on the target TCP port. Use an unused slot for `cellglen template build`.
 

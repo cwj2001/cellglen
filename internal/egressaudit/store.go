@@ -47,6 +47,13 @@ type BrokerObservation struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// DNSObservation contains only a sanitized name and finite refusal metadata.
+type DNSObservation struct {
+	QName  string `json:"qname,omitempty"`
+	QType  string `json:"qtype,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
 // Record contains no packet payload or application identity. Ports are absent
 // when the bounded header cannot establish a tuple.
 type Record struct {
@@ -64,6 +71,7 @@ type Record struct {
 	RuleID       string             `json:"ruleID"`
 	Class        string             `json:"class"`
 	Broker       *BrokerObservation `json:"broker,omitempty"`
+	DNS          *DNSObservation    `json:"dns,omitempty"`
 	First        time.Time          `json:"firstObservedAt"`
 	Last         time.Time          `json:"lastObservedAt"`
 	Count        uint64             `json:"observedCount"`
@@ -90,6 +98,7 @@ type Counters struct {
 	IncompleteSince      *time.Time     `json:"incompleteSince,omitempty"`
 	Intervals            []LossInterval `json:"lossIntervals,omitempty"`
 	DeniedPackets        uint64         `json:"deniedPackets"`
+	DomainSetFull        uint64         `json:"domainSetFullRefusals"`
 }
 
 type Page struct {
@@ -215,6 +224,8 @@ func (s *Store) Loss(reason string, n uint64, at time.Time) {
 		s.counters.Suppressed += n
 	case "denied_packets":
 		s.counters.DeniedPackets += n
+	case "domain_set_full":
+		s.counters.DomainSetFull += n
 	case "dedup":
 		s.counters.Deduplicated += n
 	case "dedup_eviction":

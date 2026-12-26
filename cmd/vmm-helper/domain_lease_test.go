@@ -491,7 +491,7 @@ func TestDomainLeaseSetCapacityRefusedBeforeWAL(t *testing.T) {
 			SetName:   "cg_d4_0000",
 			Family:    "ipv4",
 			Domain:    "api.example.com",
-			Address:   netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)}),
+			Address:   netip.AddrFrom4([4]byte{198, 51, 100, byte(i)}),
 			Timeout:   30 * time.Second,
 			ExpiresAt: now.Add(30 * time.Second),
 		})
@@ -506,7 +506,7 @@ func TestDomainLeaseSetCapacityRefusedBeforeWAL(t *testing.T) {
 	}
 	_, err := applySlotDomainLeases(context.Background(), &slot, dp, egressdns.InstallRequest{
 		Domain: "api.example.com",
-		Leases: []egress.DomainLease{makeLease(t, dp, "api.example.com", "198.51.100.200", now.Add(10*time.Second))},
+		Leases: []egress.DomainLease{makeLease(t, dp, "api.example.com", "192.0.2.12", now.Add(10*time.Second))},
 	}, deps)
 	if !errors.Is(err, errDomainLeaseSetFull) {
 		t.Fatalf("expected errDomainLeaseSetFull, got %v", err)
@@ -563,6 +563,15 @@ func TestStaticEnforcementDigestValidatesDynamicSetsAndSubsecondDeadlines(t *tes
 	baselineCanon, err := canonicalEgressTableNFT([]byte(emptyTableJSON), slot, noElemsReader, clock)
 	if err != nil {
 		t.Fatal(err)
+	}
+	configured := slot
+	configured.MaxDomainSetElements = 1024
+	larger := strings.ReplaceAll(emptyTableJSON, `"size": 32`, `"size": 1024`)
+	if _, err := canonicalEgressTableNFT([]byte(larger), configured, noElemsReader, clock); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := canonicalEgressTableNFT([]byte(emptyTableJSON), configured, noElemsReader, clock); err == nil {
+		t.Fatal("accepted legacy size for a slot with a recorded capacity")
 	}
 
 	slot.DomainLeases = &domainLeaseJournal{

@@ -73,6 +73,9 @@ func topologyProtection(t Topology) ([]netip.Prefix, error) {
 	if t.Generation == 0 || t.Generation > 65535 || t.LogGroup == 0 || t.DenyEventsPerSecond == 0 || t.DenyEventsPerSecond > 10000 {
 		return nil, fmt.Errorf("invalid generation or audit budget")
 	}
+	if t.MaxDomainSetElements > DomainSetElementLimit {
+		return nil, fmt.Errorf("maxDomainSetElements exceeds %d", DomainSetElementLimit)
+	}
 	var ps []netip.Prefix
 	ps = append(ps, netip.PrefixFrom(t.Gateway4, 32))
 	if t.Gateway6.IsValid() {
@@ -187,6 +190,13 @@ func Reconstruct(captured Captured, t Topology) (RulesetPlan, error) {
 	return ir.ToRulesetPlan(), nil
 }
 
+// ReconstructLegacyDomainSets is Reconstruct for existing receipts bound to
+// the original 32-element timeout sets. It must not be used for new installs.
+func ReconstructLegacyDomainSets(captured Captured, t Topology) (RulesetPlan, error) {
+	t.MaxDomainSetElements = LegacyDomainSetElements
+	return Reconstruct(captured, t)
+}
+
 // ReconstructIR is the typed projection of an already applied capture, with
 // the same custody and receipt requirements as Reconstruct.
 func ReconstructIR(captured Captured, t Topology) (NamespaceIR, error) {
@@ -223,6 +233,11 @@ func projectNamespace(captured Captured, t Topology) (NamespaceIR, error) {
 	domainSets, err := ProjectDomainSets(captured)
 	if err != nil {
 		return NamespaceIR{}, err
+	}
+	if t.MaxDomainSetElements != 0 {
+		for i := range domainSets {
+			domainSets[i].MaxSize = t.MaxDomainSetElements
+		}
 	}
 	generation := t.Generation << 16
 	ir := NamespaceIR{

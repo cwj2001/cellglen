@@ -589,7 +589,16 @@ func observeNFT(args ...string) ([]byte, error) {
 	return canonicalNFT(raw)
 }
 
-func validateDomainSetObject(
+// Records predating the capacity field used either the original 32 elements
+// or the 256-element default. Their digests still bind the exact installed size.
+func (s *state) matchesDomainSetSize(size int64) bool {
+	if s.MaxDomainSetElements == 0 {
+		return size == egress.MaxDomainSetElements || size == egress.LegacyDomainSetElements
+	}
+	return size == int64(s.MaxDomainSetElements) && size <= egress.DomainSetElementLimit
+}
+
+func (s *state) validateDomainSetObject(
 	setObj map[string]any,
 	spec egress.DomainSetSpec,
 	allowedByAddr map[netip.Addr]domainLeaseBound,
@@ -618,9 +627,10 @@ func validateDomainSetObject(
 		return errors.New("generated domain set missing size")
 	}
 	sizeVal, err := sizeNum.Int64()
-	if err != nil || sizeVal != int64(spec.MaxSize) {
+	if err != nil || !s.matchesDomainSetSize(sizeVal) {
 		return errors.New("generated domain set size mismatch")
 	}
+	spec.MaxSize = uint32(sizeVal)
 
 	// Validate JSON-reported dynamic elements against recorded committed/pending intents.
 	var jsonCount int
@@ -829,7 +839,7 @@ func canonicalEgressTableNFT(data []byte, s state, readSet egressdns.SetElementR
 				if allowed != nil {
 					allowedByAddr = allowed[name]
 				}
-				if err := validateDomainSetObject(setObj, spec, allowedByAddr, readSet, clock); err != nil {
+				if err := s.validateDomainSetObject(setObj, spec, allowedByAddr, readSet, clock); err != nil {
 					return nil, err
 				}
 				// Strip validated dynamic element values only for expected generated sets.
@@ -1142,6 +1152,16 @@ func enforcementDigest(s state) (string, error) {
 	return current.enforcementDigest(s)
 }
 
+// All domain sets in one generation share the compiler's capacity. Persist it
+// with the digest so a later helper configuration only affects new installs.
+func (s *state) recordNetworkPlan(plan egress.RulesetPlan) {
+	s.Receipt.PlanDigest = plan.Digest
+	s.MaxDomainSetElements = 0
+	if len(plan.DomainSets) != 0 {
+		s.MaxDomainSetElements = plan.DomainSets[0].MaxSize
+	}
+}
+
 func recordedNetworkPlan(c firecracker.JailConfig, s state, inventory []netip.Addr) (egress.RulesetPlan, error) {
 	if s.Policy == nil || s.Receipt.Validate() != nil || s.Receipt.PolicyDigest != s.Policy.Digest {
 		return egress.RulesetPlan{}, errors.New("network policy receipt missing or incompatible")
@@ -1153,6 +1173,7 @@ func recordedNetworkPlan(c firecracker.JailConfig, s state, inventory []netip.Ad
 	t.PublishedTCP, t.CredentialBrokerPorts, t.Generation = s.PublishedTCP, slices.Clone(s.CredentialBrokerPorts), s.Receipt.Generation
 	t.PublishedTCPRanges = s.PublishedTCPRanges
 	t.PreservePublished = s.Receipt.Generation > 1
+	t.MaxDomainSetElements = s.MaxDomainSetElements
 	if !s.Policy.IPv6 {
 		t.Guest6, t.Gateway6, t.UplinkHost6, t.UplinkPeer6 = netip.Addr{}, netip.Addr{}, netip.Addr{}, netip.Addr{}
 	}
@@ -1163,10 +1184,16 @@ func recordedNetworkPlan(c firecracker.JailConfig, s state, inventory []netip.Ad
 	if err != nil {
 		return egress.RulesetPlan{}, err
 	}
-	if plan.Digest != s.Receipt.PlanDigest {
-		return egress.RulesetPlan{}, errors.New("compiled network receipt mismatch")
+	if plan.Digest == s.Receipt.PlanDigest {
+		return plan, nil
 	}
-	return plan, nil
+	if s.MaxDomainSetElements == 0 && len(plan.DomainSets) > 0 {
+		legacy, err := egress.ReconstructLegacyDomainSets(*s.Policy, t)
+		if err == nil && legacy.Digest == s.Receipt.PlanDigest {
+			return legacy, nil
+		}
+	}
+	return egress.RulesetPlan{}, errors.New("compiled network receipt mismatch")
 }
 
 func authorizeSlotBoot(c firecracker.JailConfig, s state, inventory []netip.Addr) error {

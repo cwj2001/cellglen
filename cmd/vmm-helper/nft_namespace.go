@@ -44,7 +44,10 @@ func replaceNamespacePlan(plan egress.RulesetPlan, nat namespaceNATIR, native bo
 	if native {
 		return ApplyNamespacePlanNetlink(plan, nat, false)
 	}
-	return nft(namespacePlanScript(plan, nat))
+	// A flush can retain named timeout sets and their previous capacity.
+	// Replace the egress table atomically, just as the native transaction does.
+	return nft(strings.Replace(namespacePlanScript(plan, nat), "flush table inet cellglen_egress\n",
+		"delete table inet cellglen_egress\nadd table inet cellglen_egress\n", 1))
 }
 
 // ApplyNamespacePlanNetlink installs the compiler's typed projection directly.

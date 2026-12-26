@@ -219,7 +219,7 @@ func (p *namespaceParser) domainSets() {
 		if m == nil {
 			return
 		}
-		size := p.positive(m[1], egress.MaxDomainSetElements)
+		size := p.positive(m[1], egress.DomainSetElementLimit)
 		p.expect("}")
 		p.domains[name] = p.addSet(&nftables.Set{Name: name, KeyType: key, KeyByteOrder: binaryutil.BigEndian, HasTimeout: true, Size: size}, nil)
 	}

@@ -68,7 +68,7 @@ func RenderMetrics(c Counters) string {
 		{"decode_dropped_records_total", "Received audit records rejected during decode.", c.Decode},
 		{"store_dropped_records_total", "Received audit records discarded by storage.", c.Store},
 		{"kernel_sequence_gaps_total", "Reliable missing kernel sequence positions.", c.Kernel},
-		{"suppressed_packet_events_total", "Packet logging candidates suppressed by firewall budget.", c.Suppressed},
+		{"suppressed_packet_events_total", "Observation detail suppressed by firewall or DNS audit budgets.", c.Suppressed},
 		{"evicted_records_total", "Observation records removed by retention.", c.Evicted},
 		{"deduplicated_records_total", "Duplicate observations merged into retained records.", c.Deduplicated},
 		{"dedup_evictions_total", "Bounded dedup state evictions.", c.DedupEvicted},
@@ -79,6 +79,7 @@ func RenderMetrics(c Counters) string {
 		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", n, v.help, n, n, v.value)
 	}
 	fmt.Fprintf(&b, "# HELP sandbox_node_egress_denied_packets_total Observed firewall denied packet deltas after counter baselines.\n# TYPE sandbox_node_egress_denied_packets_total counter\nsandbox_node_egress_denied_packets_total %d\n", c.DeniedPackets)
+	fmt.Fprintf(&b, "# HELP sandbox_node_egress_domain_set_full_refusals_total DNS queries refused because the destination timeout set was full.\n# TYPE sandbox_node_egress_domain_set_full_refusals_total counter\nsandbox_node_egress_domain_set_full_refusals_total %d\n", c.DomainSetFull)
 	available := 0
 	if c.PersistenceAvailable {
 		available = 1

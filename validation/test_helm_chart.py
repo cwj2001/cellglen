@@ -145,6 +145,8 @@ class HelmChartValidationTests(unittest.TestCase):
             ("non-string routed IPv6 prefix", {"nodeAgent": {"vmmHelper": {
                 "networkIPv6": {"guestPrefix": 48, "uplinkPrefix": "2001:db8:200::/112"},
             }}}),
+            ("zero domain set capacity", {"nodeAgent": {"vmmHelper": {"maxDomainSetElements": 0}}}),
+            ("oversized domain set", {"nodeAgent": {"vmmHelper": {"maxDomainSetElements": 1025}}}),
             ("incomplete egress audit", {"nodeAgent": {"vmmHelper": {"egressAudit": {"group": 43}}}}),
             ("string egress audit rate", {"nodeAgent": {"vmmHelper": {
                 "egressAudit": {"group": 43, "deniedEventsPerSecond": "50"},
@@ -774,6 +776,7 @@ class HelmChartValidationTests(unittest.TestCase):
                     "nftBackend": "netlink",
                     "warmPool": "16",
                     "egress": ceiling,
+                    "maxDomainSetElements": 1024,
                     "networkIPv6": ipv6,
                     "egressAudit": audit,
                     "sidecar": {
@@ -822,6 +825,7 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertEqual(volumes[agent_mount["name"]]["configMap"]["name"], policy["metadata"]["name"])
         helper_config = json.loads(policy["data"]["vmm-helper.json"])
         self.assertEqual(helper_config["egress"], ceiling)
+        self.assertEqual(helper_config["maxDomainSetElements"], 1024)
         self.assertEqual(helper_config["networkIPv6"], ipv6)
         self.assertEqual(helper_config["egressAudit"], audit)
         self.assertEqual(helper_c["args"], ["daemon", "--socket", "/run/cellglen/vmm-helper.sock"])

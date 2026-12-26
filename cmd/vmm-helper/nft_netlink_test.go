@@ -256,7 +256,15 @@ func TestNamespaceIRGoldenAndNetlinkEquivalence(t *testing.T) {
 		make func(*testing.T) nftScenario
 	}{
 		{"IPv4InfrastructureAndDirectDNS", func(t *testing.T) nftScenario { return compileNFTScenario(t, v4, direct, nil, 1) }},
-		{"RouteIPv6AndBothDomainFamilies", func(t *testing.T) nftScenario { return compileNFTScenario(t, v6, dual, nil, 1) }},
+		{"RouteIPv6AndBothDomainFamilies", func(t *testing.T) nftScenario {
+			cfg := v6
+			cfg.MaxDomainSetElements = 1024
+			s := compileNFTScenario(t, cfg, dual, nil, 1)
+			if strings.Count(s.script(), "  size 1024\n") != 2 {
+				t.Fatal("configured capacity missing from dual-stack domain sets")
+			}
+			return s
+		}},
 		{"ProtectedDomainSetsAndPreservePublished", func(t *testing.T) nftScenario { s, _ := domainNFTScenario(t, 2); return s }},
 		{"BrokerPortsAndDNSProxy", func(t *testing.T) nftScenario {
 			return compileNFTScenario(t, brokerConfig, broker, []uint16{19443, 443}, 1)
@@ -343,7 +351,7 @@ func TestNamespaceNFTParserFailsClosed(t *testing.T) {
 		{"set cg_d4_0000 {", "set rogue {"},
 		{"type ipv4_addr", "type ipv6_addr"},
 		{"flags timeout", "flags timeout,dynamic"},
-		{"size 32", "size 33"},
+		{"size 256", "size 1025"},
 		{"chain guest {", "chain other {"},
 		{"policy drop;", "policy accept;"},
 		{"jump denied\n", "jump denied\n  accept\n"},
@@ -1061,6 +1069,19 @@ func testNFTEnforcement(t *testing.T) {
 	nftRequire(t, InstallFreshNamespacePlan(scenario.plan, scenario.nat, true))
 	conn := nftTestReader(t)
 	baseline := nftNamespaceObservation(t, conn, scenario.slot)
+	legacy := *scenario.plan.IR
+	legacy.DomainSets = slices.Clone(legacy.DomainSets)
+	for i := range legacy.DomainSets {
+		legacy.DomainSets[i].MaxSize = egress.LegacyDomainSetElements
+	}
+	nftRequire(t, replaceNamespacePlan(legacy.ToRulesetPlan(), scenario.nat, true))
+	if bytes.Equal(baseline, nftNamespaceObservation(t, conn, scenario.slot)) {
+		t.Fatal("legacy capacity must be accepted but remain bound to the observed digest")
+	}
+	nftRequire(t, replaceNamespacePlan(scenario.plan, scenario.nat, false))
+	if !bytes.Equal(baseline, nftNamespaceObservation(t, conn, scenario.slot)) {
+		t.Fatal("CLI replacement retained the legacy domain set capacity")
+	}
 	reject := func(slot state, want string) {
 		t.Helper()
 		_, _, err := observeNamespaceRulesetNetlink(conn, slot, egressdns.ReadSetElementsNetlink, time.Now)
@@ -1107,7 +1128,7 @@ func testNFTEnforcement(t *testing.T) {
 	}
 	nftRequire(t, nft("add set inet cellglen_egress cg_d4_9999 { type ipv4_addr; flags timeout; size 32; }\n"))
 	reject(scenario.slot, "unrecorded generated")
-	nftRequire(t, nft("flush ruleset\n"+strings.Replace(scenario.script(), "size 32", "size 31", 1)))
+	nftRequire(t, nft("flush ruleset\n"+strings.Replace(scenario.script(), "size 256", "size 31", 1)))
 	reject(scenario.slot, "metadata mismatch")
 	noDomains := compileNFTScenario(t, networkConfig(), firecracker.NetworkRequest{}, nil, 1)
 	nftRequire(t, replaceNamespacePlan(noDomains.plan, noDomains.nat, true))
