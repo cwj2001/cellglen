@@ -167,6 +167,9 @@ func (a *Agent) admissionChecksLocked() *Agent {
 // The common case is verification, not a ceiling transition. A change must
 // use the normal drain check, including admissions not yet visible in SQLite.
 func (a *Agent) checkAdmissionCeilingLocked(digest string) error {
+	if reason := a.effectiveAdmissionFenceLocked(); reason == AdmissionFenceNodeFenced || reason == AdmissionFenceBootVerify {
+		return errors.New(reason)
+	}
 	var raw []byte
 	var saved egressCustody
 	err := a.journal.reader().QueryRow("SELECT value FROM authority WHERE key='egressCustody'").Scan(&raw)
@@ -303,6 +306,12 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	if !validCommand(q) {
 		return refused("invalid_request")
 	}
+	switch q.Operation {
+	case "create", "restore", "resume":
+		if a.selfFenced.Load() {
+			return refused(AdmissionFenceNodeFenced)
+		}
+	}
 	async := q.Create != nil && q.Create.Async
 	if out, fenced := a.integrityExecutionFence(q); fenced {
 		return out
@@ -351,7 +360,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			}
 		}
 		if q.Operation == "resume" {
-			ctx = a.withPublishedTCPRanges(ctx)
+			run, cancel := context.WithCancel(ctx)
+			stop := context.AfterFunc(a.volumePublishCtx, cancel)
+			defer stop()
+			defer cancel()
+			ctx = a.withPublishedTCPRanges(run)
 		}
 		return a.suspensionCommand(ctx, q)
 	}
@@ -641,8 +654,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return refused("node_draining")
 		}
-		if a.egressAdmissionFence != "" {
-			reason := a.egressAdmissionFence
+		if reason := a.effectiveAdmissionFenceLocked(); reason != "" {
 			a.mu.Unlock()
 			return refused(reason)
 		}
@@ -992,12 +1004,17 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return refused("egress_not_permitted")
 		}
-		if a.checkAdmissionCeilingLocked(ceilingDigest) != nil {
+		ceilingErr := a.checkAdmissionCeilingLocked(ceilingDigest)
+		reason := a.effectiveAdmissionFenceLocked()
+		if reason == AdmissionFenceNodeFenced || reason == AdmissionFenceBootVerify {
+			a.mu.Unlock()
+			return refused(reason)
+		}
+		if ceilingErr != nil {
 			a.mu.Unlock()
 			return refused("egress_ceiling_unavailable")
 		}
-		if a.egressAdmissionFence != "" {
-			reason := a.egressAdmissionFence
+		if reason != "" {
 			a.mu.Unlock()
 			return refused(reason)
 		}
@@ -1468,6 +1485,16 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	var err error
 	run, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
 	defer cancel()
+	if starting && !q.Create.Async {
+		a.mu.Lock()
+		if start := a.starts.byID[sid]; start != nil {
+			start.fenceCancel = cancel
+		}
+		if a.selfFenced.Load() {
+			cancel()
+		}
+		a.mu.Unlock()
+	}
 	out := response{}
 	ref := ""
 	var captureEvidence *worker.CheckpointCapture
@@ -1476,6 +1503,10 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	var attached, dispatched bool
 	switch q.Operation {
 	case "create", "restore":
+		if run.Err() != nil {
+			err = run.Err()
+			break
+		}
 		if q.Create.Async && a.instanceExpired(i) {
 			err = errStartupExpired
 			break
@@ -1505,15 +1536,13 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			}
 		}
 		run = a.withPublishedTCPRanges(run)
-		if q.Create.Async {
-			if a.instanceExpired(i) {
-				err = errStartupExpired
-				break
-			}
-			if run.Err() != nil {
-				err = run.Err()
-				break
-			}
+		if q.Create.Async && a.instanceExpired(i) {
+			err = errStartupExpired
+			break
+		}
+		if run.Err() != nil {
+			err = run.Err()
+			break
 		}
 		if q.Operation == "create" {
 			dispatched = true
@@ -1597,6 +1626,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		}
 	}
 	if starting {
+		if err == nil && a.selfFenced.Load() {
+			err = context.Canceled
+		}
 		// The engine has returned (or staging failed before dispatch).
 		// Retained residents now belong solely to the worker ledger.
 		a.endStarting(op.demand)
@@ -1627,7 +1659,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			}
 		}
 	}
-	if starting && err != nil && (q.Create.Async || len(q.Create.Volumes) != 0 || imported != nil && a.cfg.EnableRangeUFFDRestore) {
+	if starting && err != nil && (!dispatched || q.Create.Async || len(q.Create.Volumes) != 0 || imported != nil && a.cfg.EnableRangeUFFDRestore) {
 		if !dispatched {
 			out = refused("execution_failed")
 			if err == errStartupExpired {

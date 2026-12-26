@@ -16,6 +16,22 @@ import (
 )
 
 const (
+	ErrorCodeNodeIncarnationFenced = "node_incarnation_fenced"
+	AdmissionFenceNodeFenced       = "node_incarnation_fenced"
+	AdmissionFenceBootVerify       = "boot_fence_verification_pending"
+)
+
+// HeartbeatFenceResponse is sent with HTTP 409 only for an explicitly fenced
+// incarnation. Code and Message retain the ordinary conflict wire format.
+type HeartbeatFenceResponse struct {
+	Code              int    `json:"code"`
+	ErrorCode         string `json:"error_code"`
+	Message           string `json:"message"`
+	NodeID            string `json:"nodeId"`
+	FencedIncarnation string `json:"fencedIncarnation"`
+}
+
+const (
 	NodeConditionMemoryPressure     = "MemoryPressure"
 	NodeConditionDiskPressure       = "DiskPressure"
 	NodeConditionKVMUnavailable     = "KVMUnavailable"
@@ -123,7 +139,7 @@ func (a *Agent) observeNodeConditions(c diagnostics.Capacity, admissionReason st
 		disk = "HighDiskUtilization"
 	}
 	switch {
-	case admissionReason != "":
+	case admissionReason != "" && admissionReason != AdmissionFenceNodeFenced && admissionReason != AdmissionFenceBootVerify:
 		helper = "EgressHelperFenced"
 	case helperProbe != nil && helperProbe() != nil:
 		helper = "HelperProbeFailed"

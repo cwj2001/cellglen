@@ -616,7 +616,7 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.NodeInfo, cluster string, start nodeObservationState) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if start.generation != n.observationGeneration {
+	if !n.registryFencedAt.IsZero() || start.generation != n.observationGeneration {
 		return false
 	}
 	if d.byID[n.config.ID] != n || info.Owner != n.info.Owner || info.RouteTag != n.info.RouteTag ||
@@ -733,7 +733,7 @@ func (d *executionRouter) observe(h core.NodeHeartbeat, conditions ...NodeCondit
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n := d.byID[h.ID]
-	if n == nil || !n.policyCustodyMatches(&n.info) || h.Incarnation != n.info.Owner.Incarnation || h.TemplateID != n.config.TemplateID || h.CPUCount != n.config.CPUCount || h.MemoryMB != n.config.MemoryMB || h.DiskSizeMB != n.config.DiskSizeMB || h.ActiveInstances < 0 {
+	if n == nil || !n.registryFencedAt.IsZero() || !n.policyCustodyMatches(&n.info) || h.Incarnation != n.info.Owner.Incarnation || h.TemplateID != n.config.TemplateID || h.CPUCount != n.config.CPUCount || h.MemoryMB != n.config.MemoryMB || h.DiskSizeMB != n.config.DiskSizeMB || h.ActiveInstances < 0 {
 		return errors.New("node identity or profile mismatch")
 	}
 	if len(h.ReadyTemplates) > nodeagent.PlacementMaxCatalogEntries {

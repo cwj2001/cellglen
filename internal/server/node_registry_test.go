@@ -664,6 +664,12 @@ func TestNodeRegistryAPIMTLSZeroTrustAndStrictJSON(t *testing.T) {
 		{"DELETE", "node-1?expectedRevision=1", `{"expectedRevision":1}`}, {"DELETE", "node-1?expectedRevision=1", " "},
 		{"DELETE", "node-1?expectedRevision=1&other=1", ""}, {"DELETE", "node-1?expectedRevision=1&expectedRevision=2", ""},
 		{"DELETE", "node-1?expectedRevision=0", ""}, {"DELETE", "node-1?expectedRevision=bad", ""},
+		{"DELETE", "node-1?expectedRevision=1&force=1", ""}, {"DELETE", "node-1?force=True", `{"expectedRevision":1}`},
+		{"DELETE", "node-1?expectedRevision=1&force=true&force=false", ""},
+		{"DELETE", "node-1?force=false", `{"expectedRevision":1,"force":true}`},
+		{"DELETE", "node-1", `{"expectedRevision":1,"force":"true"}`},
+		{"DELETE", "node-1", `{"expectedRevision":1,"force":false,"force":true}`},
+		{"DELETE", "node-1", `{"expectedRevision":1,"force":null}`},
 	} {
 		f.request(t, f.controller, r.method, r.path, r.body, 400)
 	}
@@ -787,13 +793,17 @@ func checkRegistrySnapshot(t *testing.T, snap NodeDirectorySnapshot, rev uint64,
 	}
 	wantRoute := datagateway.Node{ID: "node", Identity: "node", Incarnation: "boot-1", URL: "https://node.example"}
 	fences := map[string]string{}
+	wantRoutes := []datagateway.Node{wantRoute}
 	if fence != "" {
 		fences["node"] = fence
+		if fence == wantRoute.Incarnation {
+			wantRoutes = nil
+		}
 	}
 	if len(snap.Nodes) != 1 || snap.Nodes[0].NodeID != "node" || snap.Nodes[0].Revision != rev || snap.Nodes[0].Labels["region"] != region ||
 		len(snap.ByID) != 1 || snap.ByID["node"].Labels["region"] != region || snap.ByID["node"].FencedIncarnation != fence ||
 		len(snap.NodeLabels) != 1 || snap.NodeLabels["node"]["region"] != region || !maps.Equal(snap.FencedIncarnations, fences) ||
-		len(snap.GatewayNodes) != 1 || snap.GatewayNodes[0] != wantRoute {
+		!slices.Equal(snap.GatewayNodes, wantRoutes) {
 		t.Fatalf("directory at %d: %+v, want region %q and fence %q", rev, snap, region, fence)
 	}
 }

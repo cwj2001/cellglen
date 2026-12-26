@@ -435,8 +435,20 @@ type placementEnvelope struct {
 	current atomic.Pointer[placementSnapshot]
 }
 
+// effectiveAdmissionFenceLocked gives cluster authority precedence over the
+// independent egress policy, which can be refreshed without reopening a node.
+func (a *Agent) effectiveAdmissionFenceLocked() string {
+	if a.selfFenced.Load() {
+		return AdmissionFenceNodeFenced
+	}
+	if a.bootFencePending {
+		return AdmissionFenceBootVerify
+	}
+	return a.egressAdmissionFence
+}
+
 func (a *Agent) placementSlotsLocked() int {
-	if a.policy.Draining || a.egressAdmissionFence != "" {
+	if a.policy.Draining || a.effectiveAdmissionFenceLocked() != "" {
 		return 0
 	}
 	slots := a.policy.MaxInstances - a.instanceCount
@@ -454,8 +466,9 @@ func (a *Agent) publishPlacementGateLocked() {
 		return // Initialization publishes the complete envelope after recovery.
 	}
 	slots := a.placementSlotsLocked()
-	if slots != previous.slots || a.instanceCount != previous.activeInstances || a.closed != previous.closed || a.egressAdmissionFence != previous.admissionReason || a.starts.queuedResources != previous.queue {
-		a.infoEnvelope.current.Store(&placementSnapshot{info: previous.info, templates: previous.templates, slots: slots, activeInstances: a.instanceCount, closed: a.closed, admissionReason: a.egressAdmissionFence, queue: a.starts.queuedResources})
+	reason := a.effectiveAdmissionFenceLocked()
+	if slots != previous.slots || a.instanceCount != previous.activeInstances || a.closed != previous.closed || reason != previous.admissionReason || a.starts.queuedResources != previous.queue {
+		a.infoEnvelope.current.Store(&placementSnapshot{info: previous.info, templates: previous.templates, slots: slots, activeInstances: a.instanceCount, closed: a.closed, admissionReason: reason, queue: a.starts.queuedResources})
 	}
 }
 
@@ -497,7 +510,7 @@ func (a *Agent) cacheInfoEnvelope() {
 			info.Placement.Catalog = &PlacementCatalog{Availability: "available", Epoch: a.catalogEpoch, Revision: max(uint64(1), a.catalogRevision), Complete: true}
 		}
 	}
-	a.infoEnvelope.current.Store(&placementSnapshot{info: &info, templates: templates, slots: a.placementSlotsLocked(), activeInstances: a.instanceCount, closed: a.closed, admissionReason: a.egressAdmissionFence, queue: a.starts.queuedResources})
+	a.infoEnvelope.current.Store(&placementSnapshot{info: &info, templates: templates, slots: a.placementSlotsLocked(), activeInstances: a.instanceCount, closed: a.closed, admissionReason: a.effectiveAdmissionFenceLocked(), queue: a.starts.queuedResources})
 }
 
 func (a *Agent) copyInfoEnvelope(snapshot *placementSnapshot) NodeInfo {
@@ -537,10 +550,13 @@ func (a *Agent) routineInfo(ctx context.Context) response {
 		return refused("closed")
 	}
 	info := a.copyInfoEnvelope(snapshot)
-	info.AdmissionReasonCode = snapshot.admissionReason
-	slots := snapshot.slots
+	reason, slots := snapshot.admissionReason, snapshot.slots
+	if a.selfFenced.Load() {
+		reason, slots = AdmissionFenceNodeFenced, 0
+	}
+	info.AdmissionReasonCode = reason
 	c := obs.Capacity
-	info.Conditions = a.observeNodeConditions(c, snapshot.admissionReason)
+	info.Conditions = a.observeNodeConditions(c, reason)
 	info.Heartbeat.CPUCapacityMilli = c.CapacityCPUMilli
 	info.Heartbeat.MemoryPoolBytes = uint64(max(int64(0), c.MemoryPoolBytes))
 	info.Heartbeat.ActiveInstances = snapshot.activeInstances
@@ -574,7 +590,7 @@ func (a *Agent) routineInfo(ctx context.Context) response {
 		if slots > 0 {
 			state = "open"
 		}
-		p.CreateGate = &PlacementCreateGate{State: state, ReasonCode: snapshot.admissionReason, AvailableSlots: &slots, PolicyVersion: &info.PolicyVersion}
+		p.CreateGate = &PlacementCreateGate{State: state, ReasonCode: reason, AvailableSlots: &slots, PolicyVersion: &info.PolicyVersion}
 		if c.Availability == "available" {
 			// All pointers share the owned observation allocation, except Waiting,
 			// whose diagnostic representation is an int rather than an int64.

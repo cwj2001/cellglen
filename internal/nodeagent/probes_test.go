@@ -70,6 +70,12 @@ func TestNodeAgentReadinessProbe(t *testing.T) {
 	check(false, true, false, true, false)
 	a.mu.Lock()
 	a.egressAdmissionFence = ""
+	a.bootFencePending = true
+	a.publishPlacementGateLocked()
+	a.mu.Unlock()
+	check(false, true, false, true, true) // Controller verification is not a helper failure.
+	a.mu.Lock()
+	a.bootFencePending = false
 	a.publishPlacementGateLocked()
 	a.mu.Unlock()
 	check(true, true, true, true, true)

@@ -64,7 +64,13 @@ func (s *Server) configureNodeRegistry(ctx context.Context) error {
 		store = &InMemoryNodeRegistry{ClusterID: s.cfg.ClusterID}
 	}
 	var err error
-	s.registryAPI, err = NewNodeRegistryAPI(NodeRegistryAPIConfig{Store: store, ControllerIdentity: s.cfg.ControllerIdentity})
+	s.registryAPI, err = NewNodeRegistryAPI(NodeRegistryAPIConfig{
+		Store: store, ControllerIdentity: s.cfg.ControllerIdentity,
+		CheckRemoveAllowed: s.checkNodeRemoveAllowed,
+		OnMutation: func(ctx context.Context) {
+			_, _ = s.directory.PollOnce(ctx)
+		},
+	})
 	if err != nil {
 		return err
 	}
@@ -82,6 +88,26 @@ func (s *Server) configureNodeRegistry(ctx context.Context) error {
 	}
 	_, err = s.directory.PollOnce(ctx)
 	return err
+}
+
+func (s *Server) checkNodeRemoveAllowed(_ context.Context, reg RegisteredNode) error {
+	if reg.FencedIncarnation != "" && reg.FencedIncarnation == reg.Incarnation {
+		return nil
+	}
+	s.router.mu.RLock()
+	defer s.router.mu.RUnlock()
+	n := s.router.byID[reg.NodeID]
+	if n == nil || n.seen.IsZero() || time.Since(n.seen) >= s.router.lease {
+		return nil
+	}
+	// Do not use a projected fence from an earlier registry row, even if an
+	// operator removed the owner and then reused the incarnation string.
+	if s.directory != nil && n.info.Owner.Incarnation == reg.Incarnation && !n.registryFencedAt.IsZero() {
+		if snap := s.directory.current.Load(); snap != nil && snap.ByID[reg.NodeID].Revision == reg.Revision {
+			return nil
+		}
+	}
+	return ErrNodeRemoveRequiresFenceOrForce
 }
 
 // PollOnce serializes directory writers. Publish labels, taints and fences

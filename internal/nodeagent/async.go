@@ -59,13 +59,14 @@ type startupVolumeHolds struct {
 }
 
 type sandboxStartup struct {
-	readyCh   chan struct{}
-	expiresAt time.Time
-	cancel    context.CancelFunc
-	cancelled bool         // DELETE, not a boot failure or agent shutdown
-	cleaned   bool         // published to DELETE waiters by closing readyCh
-	job       *asyncCreate // nil once native execution owns the binding
-	volumes   []VolumeAttachmentRequest
+	readyCh     chan struct{}
+	expiresAt   time.Time
+	cancel      context.CancelFunc
+	fenceCancel context.CancelFunc // Synchronous starts are cancellable only by a node fence.
+	cancelled   bool               // DELETE or node fence, not a boot failure or agent shutdown.
+	cleaned     bool               // published to DELETE waiters by closing readyCh
+	job         *asyncCreate       // nil once native execution owns the binding
+	volumes     []VolumeAttachmentRequest
 }
 
 // Keep the command and effective instance in the journal, not in a closure
@@ -273,7 +274,7 @@ func (a *Agent) drainAsync() {
 	for {
 		a.mu.Lock()
 		front := a.starts.fifo.Front()
-		if a.closed || front == nil {
+		if a.closed || a.selfFenced.Load() || front == nil {
 			a.starts.workers--
 			a.mu.Unlock()
 			return
@@ -355,6 +356,8 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 	switch {
 	case err != nil || phase != "queued" || i.Owner != a.owner(1) || i.ID != job.id:
 		code = "execution_failed"
+	case a.selfFenced.Load():
+		code = "instance_cancelled"
 	case a.instanceExpired(i):
 		code = "expired"
 	case slotErr != nil:
@@ -385,7 +388,7 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 	a.releaseQueuedLocked(job.startupDemand)
 	// Close or a port revocation may have crossed the unlocked COMMIT.
 	// Settle the committed start without authorizing native work.
-	if a.closed || a.directPeer != nil && !a.queuedPortsAllowedLocked(i) || a.egressIntegrityFencedLocked(i.ID) {
+	if a.closed || a.selfFenced.Load() || a.directPeer != nil && !a.queuedPortsAllowedLocked(i) || a.egressIntegrityFencedLocked(i.ID) {
 		start.cancel()
 	}
 	a.mu.Unlock()

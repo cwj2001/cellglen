@@ -15,10 +15,30 @@ import (
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
+var errFencedDataTarget = errors.Join(nodeagent.ErrNotFound, &guestproxy.Error{
+	Status: http.StatusNotFound, Message: "sandbox not found",
+})
+
+// isNodeFencedLocked reports whether the current owner may serve data routes.
+// The caller holds s.router.mu.
+func (s *sandboxGateway) isNodeFencedLocked(n *executionNode) bool {
+	return !n.registryFencedAt.IsZero() ||
+		s.cfg.NodeFailover != nil && n.info.Owner.Incarnation != "" &&
+			s.cfg.NodeFailover.FencedIncarnations[n.config.ID] == n.info.Owner.Incarnation
+}
+
 func (s *sandboxGateway) resolveDataTarget(id string) (datagateway.DataTarget, error) {
-	node, err := s.router.resolve(id)
-	if err != nil {
-		return nil, err
+	s.router.mu.RLock()
+	tag, ok := core.ExecutionIDTag(id)
+	node := s.router.byTag[tag]
+	if !ok || node == nil {
+		s.router.mu.RUnlock()
+		return nil, nodeagent.ErrNotFound
+	}
+	fenced := s.isNodeFencedLocked(node)
+	s.router.mu.RUnlock()
+	if fenced {
+		return nil, errFencedDataTarget
 	}
 	return s.wakeableDataTarget(node), nil
 }

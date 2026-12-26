@@ -485,7 +485,9 @@ Node heartbeats can include `conditions`, for example `[{"type":"MemoryPressure"
 
 ### Dynamic node registry
 
-These routes require **controller-role mTLS**. Workers cannot register themselves. Controllers and [standalone gateways](configuration.md#standalone-data-gateway-datagateway-config) watching the same PostgreSQL registry refresh without a restart. Registration describes an endpoint, not a heartbeat or proof of readiness. `identity` must match `nodeId`. Fencing an incarnation blocks new placement independently of operator drain state; neither action removes the route to existing sandboxes.
+These routes require **controller-role mTLS**. Workers cannot register themselves. Controllers and [standalone gateways](configuration.md#standalone-data-gateway-datagateway-config) watching the same PostgreSQL registry refresh without a restart. Registration describes an endpoint, not a heartbeat or proof of readiness. `identity` must match `nodeId`.
+
+Draining preserves existing routes. **Fencing revokes routes and terminates running guests** once the worker receives an authenticated `409` with `error_code: "node_incarnation_fenced"` for its exact identity. A generic conflict, timeout or transient controller error is not a fence. Loss of an individual volume lease, including expiry while attached, stops only the guest using it. Do not rely on a disconnected worker receiving the fence: isolate it independently before recovery.
 
 | Method & Path | Request | Success |
 | --- | --- | --- |
@@ -494,7 +496,7 @@ These routes require **controller-role mTLS**. Workers cannot register themselve
 | `PUT /internal/nodes/{id}/labels` | `{"expectedRevision":7,"labels":{"zone":"east"}}` replaces the entire label map; `{}` as the `labels` value clears it | `200` updated node record |
 | `PUT /internal/nodes/{id}/taints` | `{"expectedRevision":7,"taints":[{"key":"pool","value":"gpu","effect":"NoSchedule"}]}` replaces all taints; `"taints":[]` clears them without changing labels or the fence | `200` updated node record |
 | `POST /internal/nodes/{id}/fence` | `{"incarnation":"boot-1"}` must match the current incarnation | `200` node record with `fencedIncarnation`; repeating the same fence is safe |
-| `DELETE /internal/nodes/{id}` | `{"expectedRevision":8}` or `?expectedRevision=8` with no body | `204` |
+| `DELETE /internal/nodes/{id}` | `{"expectedRevision":8}` or `?expectedRevision=8` with no body. Optional `force=true` in the query or `"force":true` in the body. | `204`; a fresh, unfenced node returns `409 node_active_unfenced` unless forced. Removal is not fencing. |
 
 A record contains `nodeId`, `identity` (certificate CN), `address` (fixed HTTPS origin), `incarnation`, `revision`, `updatedAt`, and optional `labels`, `taints`, and `fencedIncarnation`. Use the **record's** revision, not the top-level directory revision or policy revision, as `expectedRevision` for label or taint changes, removal, or replacement registration. Registration also accepts `revision`; if both nonzero values are supplied they must agree.
 
