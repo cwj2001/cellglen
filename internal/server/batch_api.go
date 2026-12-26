@@ -30,7 +30,12 @@ type BatchSandboxService interface {
 }
 
 type BatchCreateSpec struct {
-	TemplateID          string                              `json:"templateID"`
+	TemplateID          string                              `json:"templateID,omitempty"`
+	Image               string                              `json:"image,omitempty"`
+	AutoImport          bool                                `json:"autoImport,omitempty"`
+	CPUCount            int                                 `json:"cpuCount,omitempty"`
+	MemoryMB            int                                 `json:"memoryMB,omitempty"`
+	DiskSizeMB          int                                 `json:"diskSizeMB,omitempty"`
 	TimeoutSeconds      int                                 `json:"timeout,omitempty"`
 	Metadata            map[string]string                   `json:"metadata,omitempty"`
 	EnvVars             map[string]string                   `json:"envVars,omitempty"`
@@ -78,7 +83,8 @@ type batchItem struct {
 
 func (item *batchItem) UnmarshalJSON(data []byte) error {
 	fields, err := createIntentObject(data, "op", "sandboxID", "step", "timeoutSeconds",
-		"templateID", "metadata", "envVars", "egress", "network", "allowInternetAccess", "allow_internet_access",
+		"templateID", "image", "autoImport", "cpuCount", "memoryMB", "diskSizeMB",
+		"metadata", "envVars", "egress", "network", "allowInternetAccess", "allow_internet_access",
 		"volumes", "sharedDirs", "httpPorts", "tcpPorts", "nodeSelector", "tolerations", "autoPause")
 	if err != nil || !createIntentRequired(fields, "op", &item.Op) {
 		return errCreateIntentShape
@@ -129,11 +135,12 @@ func (item *batchItem) decodeCreate(fields map[string]json.RawMessage, timeout i
 	if err := request.decodeFields(data, fields); err != nil {
 		return err
 	}
-	if request.TemplateID == "" || !mapsValid(request.Metadata, false) || !mapsValid(request.EnvVars, true) {
+	if request.TemplateID == "" && request.Image == "" || request.imageConflict() != "" || !mapsValid(request.Metadata, false) || !mapsValid(request.EnvVars, true) {
 		return errCreateIntentShape
 	}
 	item.create = BatchCreateSpec{
 		TemplateID: request.TemplateID, TimeoutSeconds: timeout,
+		Image: request.Image, AutoImport: request.AutoImport, CPUCount: request.CPUCount, MemoryMB: request.MemoryMB, DiskSizeMB: request.DiskSizeMB,
 		Metadata: request.Metadata, EnvVars: request.EnvVars,
 		Egress: request.Egress, Network: request.Network, AllowInternetAccess: request.AllowInternet,
 		Volumes: request.Volumes, SharedDirs: request.SharedDirs, HTTPPorts: request.HTTPPorts, TCPPorts: request.TCPPorts,
@@ -175,6 +182,9 @@ type batchResult struct {
 	SandboxID   string `json:"sandboxID,omitempty"`
 	EnvdPort    int    `json:"envdPort,omitempty"`
 	TemplateID  string `json:"templateID,omitempty"`
+	BuildID     string `json:"buildID,omitempty"`
+	ErrorCode   string `json:"error_code,omitempty"`
+	Hint        string `json:"hint,omitempty"`
 	AccessToken string `json:"accessToken,omitempty"`
 	Step        string `json:"step,omitempty"`
 	Generation  uint64 `json:"generation,omitempty"`
@@ -216,6 +226,11 @@ func serveBatch(w http.ResponseWriter, r *http.Request, management bool, execute
 				result.Index, result.Op = i, item.Op
 				if err := execute(r, item, body.Deterministic, result); err != nil {
 					result.Status, result.Error = batchStatus(err)
+					var failure *batchOperationError
+					if errors.As(err, &failure) && (failure.ErrorCode == "image_not_cached" || failure.ErrorCode == "image_import_in_progress") {
+						result.ErrorCode, result.Hint = failure.ErrorCode, failure.Hint
+						result.TemplateID, result.BuildID = failure.TemplateID, failure.BuildID
+					}
 				}
 			}
 		})
@@ -257,7 +272,7 @@ func (h *BatchHandler) execute(r *http.Request, item *batchItem, deterministic *
 			return err
 		}
 		result.Status, result.SandboxID = http.StatusCreated, id.SandboxID
-		if asyncRequested(r) {
+		if asyncRequested(r) || item.create.AutoImport && (state == "queued" || state == "starting") {
 			result.Status, result.State = http.StatusAccepted, state
 		}
 		result.EnvdPort, result.TemplateID, result.AccessToken = id.EnvdPort, id.TemplateID, id.AccessToken

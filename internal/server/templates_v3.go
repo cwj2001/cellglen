@@ -28,6 +28,7 @@ func (s *sandboxGateway) registerTemplateV3Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v3/templates", s.api(s.e2bTemplates))
 	mux.HandleFunc("GET /v3/templates/{templateID}/builds/{buildID}/status", s.api(s.templateBuildStatusV3))
 	register("POST /v3/templates", s.createTemplateV3)
+	register("POST /v3/templates/pull", s.templatePull)
 	register("POST /v3/templates/{templateID}/builds/{buildID}", s.triggerTemplateBuildV3)
 	register("DELETE /v3/templates/{templateID}", s.deleteTemplateV3)
 }
@@ -351,6 +352,10 @@ func newerManagedTemplateRead(read, current *templatebuild.BuildRecord) bool {
 }
 
 func (s *sandboxGateway) listManagedTemplates(ctx context.Context) ([]templatebuild.BuildRecord, error) {
+	return s.listManagedNamespace(ctx, nil)
+}
+
+func (s *sandboxGateway) listManagedNamespace(ctx context.Context, names *map[string]string) ([]templatebuild.BuildRecord, error) {
 	s.managedNamesMu.RLock()
 	start := s.managedNamesSeq
 	s.managedNamesMu.RUnlock()
@@ -379,14 +384,36 @@ func (s *sandboxGateway) listManagedTemplates(ctx context.Context) ([]templatebu
 			}
 		}
 	}
+	var aliases map[string]string
+	if provider, ok := s.templateMetadata.(interface {
+		ListTemplateAliases(context.Context) (map[string]string, error)
+	}); ok {
+		aliases, err = provider.ListTemplateAliases(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if names != nil {
+		*names = aliases
+	}
 	s.managedNamesMu.Lock()
 	defer s.managedNamesMu.Unlock()
 	// A late snapshot must not resurrect a deletion or mask a newer publish.
 	if s.managedNamesSeq == start {
 		clear(s.managedNames)
+		clear(s.ociRefsCache)
 		s.managedNamesSeq++
 		for i := range records {
 			s.rememberTemplateLocked(&records[i])
+		}
+		// Only immutable original names can use the publication cache. OCI
+		// aliases are mutable and resolve through managed_template_names.
+		if aliases != nil {
+			for name, rec := range s.managedNames {
+				if name != rec.Spec.TemplateID && aliases[name] != rec.Spec.TemplateID {
+					delete(s.managedNames, name)
+				}
+			}
 		}
 	}
 	return records, nil
@@ -459,10 +486,11 @@ func (s *sandboxGateway) resolveTemplate(ctx context.Context, name string) (id, 
 func (s *sandboxGateway) visibleTemplates(ctx context.Context, includeUninstalled bool) (templateCatalogResponse, map[string]*templatebuild.BuildRecord, error) {
 	catalog := s.router.templateCatalog(s.cfg.TemplateID)
 	var managed []templatebuild.BuildRecord
+	var aliases map[string]string
 	var err error
 	if s.templateMetadata != nil {
 		readCtx, cancel := context.WithTimeout(ctx, templateReadTimeout)
-		managed, err = s.listManagedTemplates(readCtx)
+		managed, err = s.listManagedNamespace(readCtx, &aliases)
 		cancel()
 		if err != nil {
 			catalog.Complete = false
@@ -473,7 +501,15 @@ func (s *sandboxGateway) visibleTemplates(ctx context.Context, includeUninstalle
 		builds = make(map[string]*templatebuild.BuildRecord, len(managed))
 		for i := range managed {
 			rec := &managed[i]
-			builds[rec.Spec.TemplateID], builds[rec.Spec.Alias] = rec, rec
+			builds[rec.Spec.TemplateID] = rec
+			if aliases == nil {
+				builds[rec.Spec.Alias] = rec
+			}
+		}
+		for alias, id := range aliases {
+			if rec := builds[id]; rec != nil {
+				builds[alias] = rec
+			}
 		}
 	}
 	s.managedNamesMu.RLock()

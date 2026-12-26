@@ -58,6 +58,7 @@ type Config struct {
 	CheckpointStore              *checkpointstore.Config             `json:"checkpointStore,omitempty"`
 	CheckpointGC                 *CheckpointGCConfig                 `json:"checkpointGC,omitempty"`
 	TemplateBuild                *templatebuild.Config               `json:"templateBuild,omitempty"`
+	OCIImageResolver             templatebuild.OCIImageResolver      `json:"-"`
 	EgressBroker                 *egressbroker.Config                `json:"egressBroker,omitempty"`
 	DefaultStorageBindingID      string                              `json:"defaultStorageBindingID"`
 	DefaultStorageMode           string                              `json:"defaultStorageMode,omitempty"`

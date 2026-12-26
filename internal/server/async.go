@@ -39,11 +39,15 @@ func acceptedHeaders(w http.ResponseWriter, r *http.Request, location string) {
 
 // Admission supplies credentials and provisional times, never a fabricated
 // envd version. The node publishes its canonical lease and version at ready.
-func (s *sandboxGateway) writeCreateResponse(w http.ResponseWriter, r *http.Request, i core.Instance, operationKey string) {
-	if asyncRequested(r) {
+func (s *sandboxGateway) writeCreateResponse(w http.ResponseWriter, r *http.Request, i core.Instance, operationKey, awaitBuild string) {
+	if asyncRequested(r) || awaitBuild != "" {
 		result := s.details(i)
 		result["envdAccessToken"] = i.AccessToken
 		acceptedHeaders(w, r, "/v2/sandboxes/"+i.ID)
+		if awaitBuild != "" {
+			result["buildID"] = awaitBuild
+			w.Header().Set("Retry-After", "2")
+		}
 		s.meterCreate(&i, true)
 		writeJSON(w, http.StatusAccepted, result)
 		return

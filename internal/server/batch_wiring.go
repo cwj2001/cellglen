@@ -21,7 +21,9 @@ func (s *sandboxGateway) registerBatchRoute(mux *http.ServeMux, create http.Hand
 			create:      create, op: item.Op, index: result.Index,
 		}
 		defer svc.close()
-		return NewBatchHandler(svc, svc, svc).execute(r, item, deterministic, result)
+		err := NewBatchHandler(svc, svc, svc).execute(r, item, deterministic, result)
+		result.BuildID = svc.buildID
+		return err
 	}
 	mux.HandleFunc(batchPattern, s.api(func(w http.ResponseWriter, r *http.Request) {
 		serveBatch(w, r, true, execute)
@@ -30,9 +32,10 @@ func (s *sandboxGateway) registerBatchRoute(mux *http.ServeMux, create http.Hand
 
 type batchSandboxService struct {
 	rewindProxy
-	create http.HandlerFunc
-	op     string
-	index  int
+	create  http.HandlerFunc
+	op      string
+	index   int
+	buildID string
 }
 
 func (s *batchSandboxService) AuthorizeSandbox(r *http.Request, id string) (nodeagent.SandboxIdentity, error) {
@@ -73,10 +76,11 @@ func (s *batchSandboxService) CreateSandbox(r *http.Request, spec BatchCreateSpe
 	if err != nil {
 		return id, "", err
 	}
-	var descriptor struct{ SandboxID, TemplateID, EnvdAccessToken, State string }
+	var descriptor struct{ SandboxID, TemplateID, EnvdAccessToken, State, BuildID string }
 	if err := json.Unmarshal(data, &descriptor); err != nil {
 		return id, "", err
 	}
+	s.buildID = descriptor.BuildID
 	return nodeagent.SandboxIdentity{
 		SandboxID: descriptor.SandboxID, TemplateID: descriptor.TemplateID,
 		AccessToken: descriptor.EnvdAccessToken, EnvdPort: core.EnvdPort,
@@ -94,8 +98,12 @@ func (s *batchSandboxService) DeleteSandbox(r *http.Request, id nodeagent.Sandbo
 
 // Only propagate errors already projected for a single-item API caller.
 type batchOperationError struct {
-	status  int
-	Message string `json:"message,omitempty"`
+	status     int
+	Message    string `json:"message,omitempty"`
+	ErrorCode  string `json:"error_code,omitempty"`
+	Hint       string `json:"hint,omitempty"`
+	TemplateID string `json:"templateID,omitempty"`
+	BuildID    string `json:"buildID,omitempty"`
 }
 
 func (e *batchOperationError) Error() string { return e.Message }
@@ -103,7 +111,7 @@ func (e *batchOperationError) Error() string { return e.Message }
 func batchOperation(handler http.HandlerFunc, r *http.Request, want int) ([]byte, error) {
 	w := &createCapture{header: make(http.Header)}
 	handler(w, r)
-	if w.status == want {
+	if w.status == want || want == http.StatusCreated && w.status == http.StatusAccepted {
 		return w.Bytes(), nil
 	}
 	failure := &batchOperationError{status: w.status}

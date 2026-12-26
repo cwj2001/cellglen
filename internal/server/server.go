@@ -55,6 +55,8 @@ type sandboxGateway struct {
 	managedNamesMu   sync.RWMutex
 	managedNamesSeq  uint64
 	managedNames     map[string]*templatebuild.BuildRecord
+	ociRefsCache     map[ociLookup]string // guarded by managedNamesMu
+	ociImportGroup   singleflight.Group
 	cacheTemplates   bool
 	bindings         map[string]core.Storage
 	secrets          *secretVault
@@ -640,6 +642,11 @@ func mapsValid(values map[string]string, env bool) bool {
 
 type createRequest struct {
 	TemplateID       string                           `json:"templateID"`
+	Image            string                           `json:"image,omitempty"`
+	AutoImport       bool                             `json:"autoImport,omitempty"`
+	CPUCount         int                              `json:"cpuCount,omitempty"`
+	MemoryMB         int                              `json:"memoryMB,omitempty"`
+	DiskSizeMB       int                              `json:"diskSizeMB,omitempty"`
 	StorageBindingID string                           `json:"storageBindingID"`
 	StorageMode      string                           `json:"storageMode,omitempty"`
 	VolumeMounts     []volumeMount                    `json:"volumeMounts,omitempty"`
@@ -877,15 +884,19 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		reject(w, 400, "invalid creation request")
 		return
 	}
+	if msg := request.imageConflict(); msg != "" {
+		reject(w, http.StatusBadRequest, msg)
+		return
+	}
 	templateID := request.TemplateID
-	if templateID == "" {
+	if templateID == "" && request.Image == "" {
 		if s.cfg.TemplateID == "" {
 			reject(w, 400, "templateID is required when no default template is configured")
 			return
 		}
 		templateID = s.cfg.TemplateID
 	}
-	if !identifier.MatchString(templateID) {
+	if request.Image == "" && !identifier.MatchString(templateID) {
 		reject(w, 404, "template not found")
 		return
 	}
@@ -926,25 +937,28 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		s.restoreFromE2BCreate(w, r, templateID, request, trace)
 		return
 	}
-	lookup := trace.Start(phasetrace.CategoryCreate, "template")
-	templateID, manifest, err := s.resolveTemplate(r.Context(), templateID)
-	lookup.End()
-	if err != nil {
-		templateBuildError(w, err)
-		return
-	}
-	if principal != nil && (core.IsSnapshotID(templateID) || !slices.Contains(principal.claims.AllowedTemplates, templateID)) {
-		reject(w, http.StatusForbidden, "resolved template is not permitted by the spawn capability")
-		return
-	}
-	known, complete := s.router.templateStatus(templateID)
-	if !known {
-		if complete {
-			reject(w, 404, "template not found")
-		} else {
-			s.rejectCapacity(w, "no accepting execution node")
+	var manifest string
+	var err error
+	if request.Image == "" {
+		lookup := trace.Start(phasetrace.CategoryCreate, "template")
+		templateID, manifest, err = s.resolveTemplate(r.Context(), templateID)
+		lookup.End()
+		if err != nil {
+			templateBuildError(w, err)
+			return
 		}
-		return
+		if principal != nil && (core.IsSnapshotID(templateID) || !slices.Contains(principal.claims.AllowedTemplates, templateID)) {
+			reject(w, http.StatusForbidden, "resolved template is not permitted by the spawn capability")
+			return
+		}
+		if known, complete := s.router.templateStatus(templateID); !known && manifest == "" {
+			if complete {
+				reject(w, 404, "template not found")
+			} else {
+				s.rejectCapacity(w, "no accepting execution node")
+			}
+			return
+		}
 	}
 	if request.unsupportedOverrides() {
 		reject(w, 400, "IAM, MCP and pause/resume overrides are not supported")
@@ -973,10 +987,28 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		}
 		defer egressbroker.ClearDynamicRoutes(dynCreds)
 	}
+	var publication templatebuild.BuildRecord
+	entry := keyedEntry(r.Context())
+	awaitBuild := ""
+	if request.Image != "" {
+		var ok bool
+		publication, ok = s.resolveCreateImage(w, r.Context(), &request)
+		if !ok {
+			return
+		}
+		templateID, manifest = publication.Spec.TemplateID, publication.ManifestSHA256
+		if publication.Status == templatebuild.StatusBuilding || entry != nil && entry.replaying && strings.HasPrefix(entry.operationID, "import-") {
+			awaitBuild = publication.BuildID
+		}
+	}
 	var lastErr error
 	var tried [maxCreateAttempts]*executionNode
-	async := asyncRequested(r)
-	labels, err := s.placementLabels(templateID, request.NodeSelector, request.HTTPPorts, request.TCPPorts, async, request.SharedDirs)
+	async := asyncRequested(r) || awaitBuild != ""
+	labelTemplate := templateID
+	if manifest != "" || awaitBuild != "" {
+		labelTemplate = "" // include cold receivers; try warm placement first
+	}
+	labels, err := s.placementLabels(labelTemplate, request.NodeSelector, request.HTTPPorts, request.TCPPorts, async, request.SharedDirs)
 	if len(request.SharedDirs) != 0 && len(labels) == 0 {
 		reject(w, http.StatusConflict, "no eligible node permits the requested shared directories")
 		return
@@ -998,13 +1030,13 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		templateID: templateID, labels: labels, tolerations: request.Tolerations, p2c: s.cfg.PlacementP2C,
 		storage: placementStorage{Mode: storageMode, BindingID: bindingID},
 	}
-	entry := keyedEntry(r.Context())
 	if principal != nil && entry != nil && entry.replaying {
 		// A bound but unresolved result cannot establish that the previous
 		// dispatch was charged. Never authorize a new node effect on replay.
 		reject(w, http.StatusConflict, "spawn creation outcome unresolved")
 		return
 	}
+	cold := awaitBuild != ""
 	for attempt := range maxCreateAttempts {
 		if r.Context().Err() != nil {
 			return
@@ -1014,10 +1046,28 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		selection := trace.Start(phasetrace.CategoryCreate, "placement")
 		if entry != nil && entry.replaying {
 			node, complete, err = s.router.boundCreateNode(entry)
-		} else if s.cfg.PlacementProfile == "capacity-v1" {
-			node, complete, err = s.router.capacityCandidate(r.Context(), &placement)
 		} else {
-			node, complete, err = s.router.selectCandidate(r.Context(), templateID, true, tried[:attempt], labels, request.Tolerations)
+			if !cold {
+				if s.cfg.PlacementProfile == "capacity-v1" {
+					node, complete, err = s.router.capacityCandidate(r.Context(), &placement)
+				} else {
+					node, complete, err = s.router.selectCandidate(r.Context(), templateID, true, tried[:attempt], labels, request.Tolerations)
+				}
+				// Never turn a generation mismatch into a cold install of the
+				// invalidated publication on a different node.
+				cold = err != nil && manifest != "" && (attempt == 0 || lastErr != nil)
+			}
+			if cold {
+				if publication.BuildID == "" {
+					publication, err = s.readyPublication(r.Context(), templateID, manifest)
+					if err != nil {
+						selection.End()
+						templateBuildError(w, err)
+						return
+					}
+				}
+				node, complete, err = s.router.candidateForProfile(r.Context(), publication.Spec, &placement, tried[:attempt])
+			}
 		}
 		selection.End()
 		if err != nil {
@@ -1025,10 +1075,26 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		}
 		tried[attempt] = node
 		observed, ok := s.router.nodeTemplate(node, templateID)
-		if !ok || !matchesPublication(observed, manifest) {
+		lazy := !ok && manifest != "" && awaitBuild == ""
+		if lazy && publication.BuildID == "" {
+			publication, err = s.readyPublication(r.Context(), templateID, manifest)
+			if err != nil {
+				complete()
+				templateBuildError(w, err)
+				return
+			}
+		}
+		if awaitBuild == "" && !lazy && (!ok || !matchesPublication(observed, manifest)) {
 			s.invalidateManagedTemplate(templateID, manifest)
 			complete()
 			continue
+		}
+		if lazy || awaitBuild != "" {
+			if err := s.recordLazyInstall(r.Context(), node, publication); err != nil {
+				complete()
+				templateBuildError(w, err)
+				return
+			}
 		}
 		if lastErr == nil {
 			s.retryBudget.Deposit()
@@ -1041,7 +1107,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			complete()
 			return
 		}
-		command, err := s.createRequestFor(r, node, templateID, scopedSeconds)
+		command, err := s.createRequestFor(r, node, templateID, scopedSeconds, awaitBuild)
 		if err != nil {
 			if release != nil {
 				release()
@@ -1051,7 +1117,19 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			reject(w, 503, "sandbox identity unavailable")
 			return
 		}
-		command.TemplateManifestSHA256 = observed.ManifestSHA256
+		switch {
+		case awaitBuild != "":
+			profile := buildProfile(publication.Spec)
+			command.AwaitTemplateBuildID, command.ProfileHint = awaitBuild, &profile
+			if s.cfg.TemplateBuild != nil {
+				command.TemplateBuildTimeoutSeconds = s.cfg.TemplateBuild.BuildTimeoutSeconds
+			}
+		case lazy:
+			command.TemplateManifestSHA256 = manifest
+			command.LazyTemplateSync = syncRequest(publication)
+		default:
+			command.TemplateManifestSHA256 = observed.ManifestSHA256
+		}
 		command.Placement = request.NodeSelector.requiredPlacement()
 		command.StorageBindingID = bindingID
 		command.StorageMode = storageMode
@@ -1103,7 +1181,12 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 				reject(w, http.StatusBadGateway, "sandbox lease exceeded spawn deadline")
 				return
 			}
-			s.spawnCreateResponse(w, r, instance, "create:"+command.OperationID, mint)
+			key := "create:" + command.OperationID
+			if mint != nil {
+				s.spawnCreateResponse(w, r, instance, key, mint)
+			} else {
+				s.writeCreateResponse(w, r, instance, key, awaitBuild)
+			}
 			return
 		}
 		if principal != nil {
@@ -1361,7 +1444,7 @@ func needsOrphanReclaim(reqCtx context.Context, err error) bool {
 			return false
 		}
 		// Node explicitly reported startup failure (not a lost reply to a live VM).
-		if execution.Code == "execution_failed" {
+		if execution.Code == "execution_failed" || execution.Code == "template_build_failed" {
 			return true
 		}
 	}

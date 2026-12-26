@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -228,6 +229,12 @@ func (e *createEntry) respond(w http.ResponseWriter, r *http.Request) {
 	}
 	if e.status == http.StatusAccepted {
 		acceptedHeaders(w, r, e.location)
+		if bytes.Contains(e.body, []byte(`"buildID":`)) {
+			var response struct{ BuildID string }
+			if json.Unmarshal(e.body, &response) == nil && response.BuildID != "" {
+				w.Header().Set("Retry-After", "2")
+			}
+		}
 	}
 	w.WriteHeader(e.status)
 	_, _ = w.Write(e.body)
@@ -305,7 +312,7 @@ func (e *createEntry) recordRefusal(err error) {
 	}
 	// A journaled startup can fail before the native creator is called.
 	// A placement refusal, in contrast, only describes this attempt.
-	if refusal.NativeStarted() || refusal.Code == "execution_failed" || refusal.Code == "storage_busy" ||
+	if refusal.NativeStarted() || refusal.Code == "execution_failed" || refusal.Code == "template_build_failed" || refusal.Code == "storage_busy" ||
 		refusal.Code == "instance_cancelled" || refusal.Code == "expired" || refusal.Code == "not_found" ||
 		!e.replaying && refusal.Code == "operation_conflict" {
 		e.terminal = true
@@ -317,15 +324,16 @@ func (e *createEntry) recordRefusal(err error) {
 // Both ordinary creates and snapshot creates pass here before node I/O. Sync
 // creates retain a unique operation per key lifetime. Async identities also
 // survive a cold controller cache at the same authority.
-func (s *sandboxGateway) createRequestFor(r *http.Request, node *executionNode, templateID string, seconds int) (nodeagent.CreateRequest, error) {
+func (s *sandboxGateway) createRequestFor(r *http.Request, node *executionNode, templateID string, seconds int, awaitBuild string) (nodeagent.CreateRequest, error) {
 	e := keyedEntry(r.Context())
-	async := asyncRequested(r)
+	async := asyncRequested(r) || awaitBuild != ""
 	if e != nil {
 		// A new flight (including PostgreSQL takeover) only inherits identity.
 		e.remote = node.config.Address != ""
 	}
 	if e != nil && e.replaying {
-		if e.ownerNodeID != node.config.ID || e.ownerIncarnation != node.info.Owner.Incarnation {
+		if e.ownerNodeID != node.config.ID || e.ownerIncarnation != node.info.Owner.Incarnation ||
+			awaitBuild != "" && !strings.HasPrefix(e.operationID, "import-"+awaitBuild+"-") {
 			return nodeagent.CreateRequest{}, nodeagent.ErrNotFound
 		}
 		return nodeagent.CreateRequest{ID: e.sandboxID, OperationID: e.operationID, TemplateID: templateID, TimeoutSeconds: seconds, Async: async}, nil
@@ -335,6 +343,9 @@ func (s *sandboxGateway) createRequestFor(r *http.Request, node *executionNode, 
 	if e != nil && async {
 		key := sha256.Sum256([]byte(e.key))
 		op := "async-" + hex.EncodeToString(key[:])
+		if awaitBuild != "" {
+			op = "import-" + awaitBuild + "-" + hex.EncodeToString(key[:])
+		}
 		q = nodeagent.CreateRequest{OperationID: op, TemplateID: templateID, TimeoutSeconds: seconds}
 		q.ID, err = core.ExecutionIDForOperation(node.info.RouteTag, false, op+":"+hex.EncodeToString(e.fingerprint[:]))
 	} else {

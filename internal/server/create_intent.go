@@ -405,7 +405,7 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 	// admission, even while cleanup is pending. Generic pending/transport
 	// errors and admission refusals do not.
 	var execution *nodeagent.Error
-	accepted := createErr == nil || errors.As(createErr, &execution) && execution.Code == "execution_failed"
+	accepted := createErr == nil || errors.As(createErr, &execution) && (execution.Code == "execution_failed" || execution.Code == "template_build_failed")
 	current, lookupErr := service.CreateResult(r.Context(), query)
 	if s.createIntentLookupRejection(w, lookupErr) {
 		return
