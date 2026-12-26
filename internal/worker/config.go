@@ -1,7 +1,11 @@
 package worker
 
 import (
+	"context"
+	"errors"
+	"os"
 	"slices"
+	"strings"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
@@ -48,6 +52,9 @@ type Config struct {
 	DiskSizeMB              int              `json:"diskSizeMB"`
 	OperationTimeoutSeconds int              `json:"operationTimeoutSeconds"`
 	MemBackend              string           `json:"memBackend,omitempty"`
+	SharedMemfd             string           `json:"sharedMemfd,omitempty"`
+	UFFDHotset              *bool            `json:"uffdHotset,omitempty"`
+	HelperSocket            string           `json:"helperSocket,omitempty"`
 	Balloon                 *FCBalloonConfig `json:"balloon,omitempty"`
 	SharedFS                *sharedfs.Config `json:"sharedFS,omitempty"`
 }
@@ -61,8 +68,45 @@ func (f *Firecracker) ConfigureMemBackend() {
 	}
 }
 
+func (c Config) validateRuntimeConfig() error {
+	switch c.MemBackend {
+	case "", "file", "uffd", "auto":
+	default:
+		return errors.New("worker.memBackend must be file, uffd or auto")
+	}
+	switch c.SharedMemfd {
+	case "", "off", "auto", "on":
+	default:
+		return errors.New("worker.sharedMemfd must be off, auto or on")
+	}
+	return firecracker.ValidateHelperSocket(c.HelperSocket)
+}
+
+func (c Config) sharedMemfdSetting() string {
+	if v := os.Getenv(firecracker.SharedMemfdEnv); v != "" {
+		return v
+	}
+	return c.SharedMemfd
+}
+
+func (c Config) uffdHotsetEnabled() bool {
+	if v := os.Getenv("CELLGLEN_UFFD_HOTSET"); v != "" {
+		return !strings.EqualFold(strings.TrimSpace(v), "off")
+	}
+	return c.UFFDHotset == nil || *c.UFFDHotset
+}
+
+// HelperContext carries this engine's daemon setting to host helper calls.
+func (c Config) HelperContext(ctx context.Context) context.Context {
+	return firecracker.WithHelperSocket(ctx, c.HelperSocket)
+}
+
 func (c Config) normalized() Config {
 	c.Templates = NormalizeTemplates(c.Templates)
+	if c.UFFDHotset != nil {
+		hotset := *c.UFFDHotset
+		c.UFFDHotset = &hotset
+	}
 	if c.Balloon != nil {
 		balloon := *c.Balloon
 		c.Balloon = &balloon
@@ -109,6 +153,9 @@ func (c Config) Equal(other Config) bool {
 		c.DiskSizeMB == other.DiskSizeMB &&
 		c.OperationTimeoutSeconds == other.OperationTimeoutSeconds &&
 		c.MemBackend == other.MemBackend &&
+		c.SharedMemfd == other.SharedMemfd &&
+		c.HelperSocket == other.HelperSocket &&
+		(c.UFFDHotset == other.UFFDHotset || c.UFFDHotset != nil && other.UFFDHotset != nil && *c.UFFDHotset == *other.UFFDHotset) &&
 		(c.Balloon == other.Balloon || c.Balloon != nil && other.Balloon != nil && *c.Balloon == *other.Balloon) &&
 		(c.SharedFS == other.SharedFS || c.SharedFS != nil && other.SharedFS != nil &&
 			c.SharedFS.Enabled == other.SharedFS.Enabled && slices.Equal(c.SharedFS.Exports, other.SharedFS.Exports)) &&

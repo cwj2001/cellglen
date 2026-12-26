@@ -192,8 +192,13 @@ func warmPoolWatermark(cfg firecracker.JailConfig) int {
 	if cfg.Slots <= 0 {
 		return 0
 	}
-	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(warmPoolEnvVar))); err == nil && v >= 0 {
-		return min(v, cfg.Slots/2)
+	if raw := os.Getenv(warmPoolEnvVar); raw != "" {
+		if v, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && v >= 0 {
+			return min(v, cfg.Slots/2)
+		}
+		// Preserve the legacy default for malformed emergency overrides.
+	} else if cfg.WarmPool != nil {
+		return min(*cfg.WarmPool, cfg.Slots/2)
 	}
 	return min(256, cfg.Slots/2)
 }

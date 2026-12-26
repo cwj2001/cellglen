@@ -158,6 +158,23 @@ func TestWarmPoolWatermark(t *testing.T) {
 			t.Errorf("slots=%d env=%q: got %d, want %d", tc.slots, tc.env, got, tc.want)
 		}
 	}
+	t.Setenv(warmPoolEnvVar, "")
+	cfg := firecracker.JailConfig{Slots: 32, WarmPool: new(int)}
+	if got := warmPoolWatermark(cfg); got != 0 {
+		t.Fatalf("explicit JSON zero enabled pool: %d", got)
+	}
+	*cfg.WarmPool = 5
+	if got := warmPoolWatermark(cfg); got != 5 {
+		t.Fatalf("JSON warm pool: %d, want 5", got)
+	}
+	*cfg.WarmPool = 17
+	if got := warmPoolWatermark(cfg); got != 16 {
+		t.Fatalf("JSON warm pool exceeded slot bound: %d", got)
+	}
+	t.Setenv(warmPoolEnvVar, "3")
+	if got := warmPoolWatermark(cfg); got != 3 {
+		t.Fatalf("environment did not override JSON warm pool: %d", got)
+	}
 	t.Setenv(warmPoolEnvVar, "0")
 	h, f := slotNetworkFixture(t)
 	p := testWarmPool(h, warmPoolWatermark(h.config))

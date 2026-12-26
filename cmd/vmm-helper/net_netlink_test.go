@@ -24,12 +24,28 @@ func TestNetBackend(t *testing.T) {
 		native bool
 	}{{"", true}, {"netlink", true}, {" NETLINK\t", true}, {"cli", false}, {" CLI ", false}} {
 		t.Setenv(netBackendEnv, tc.value)
-		if native, err := useNetlinkBackend(netBackendEnv); err != nil || native != tc.native {
+		if native, err := useNetlinkBackend(netBackendEnv, ""); err != nil || native != tc.native {
 			t.Fatalf("%q: native=%t, err=%v", tc.value, native, err)
 		}
 	}
+	t.Setenv(netBackendEnv, "")
+	t.Setenv(nftBackendEnv, "")
+	if native, err := useNetlinkBackend(netBackendEnv, "cli"); err != nil || native {
+		t.Fatalf("JSON netBackend=cli: native=%t, err=%v", native, err)
+	}
+	if native, err := useNFTNetlink("cli"); err != nil || native {
+		t.Fatalf("JSON nftBackend=cli: native=%t, err=%v", native, err)
+	}
+	t.Setenv(nftBackendEnv, "netlink")
+	if native, err := useNFTNetlink("cli"); err != nil || !native {
+		t.Fatalf("NFT environment override: native=%t, err=%v", native, err)
+	}
+	t.Setenv(netBackendEnv, "netlink")
+	if native, err := useNetlinkBackend(netBackendEnv, "cli"); err != nil || !native {
+		t.Fatalf("network environment override: native=%t, err=%v", native, err)
+	}
 	t.Setenv(netBackendEnv, "invalid")
-	if _, err := useNetlinkBackend(netBackendEnv); err == nil || !strings.Contains(err.Error(), netBackendEnv) {
+	if _, err := useNetlinkBackend(netBackendEnv, "cli"); err == nil || !strings.Contains(err.Error(), netBackendEnv) {
 		t.Fatalf("bad network backend: %v", err)
 	}
 }
@@ -151,7 +167,7 @@ func testNetlinkSlot(t *testing.T, warm, ipv6 bool) {
 		// Map only the TAP owner; run the real baseline in the real namespace.
 		h.netOps = &netOps{setupBlankNS: func(n int, host, peer string, _ int) error {
 			return inNetworkNamespace(namespace(n), func() error {
-				return writeBlankNetnsBaseline(host, peer, vmUID)
+				return h.writeBlankNetnsBaseline(host, peer, vmUID)
 			})
 		}}
 		dev, ino, err := h.createBlankSlotNet(n)

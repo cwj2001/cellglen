@@ -23,7 +23,7 @@ type fcPreparedCache struct {
 	current fcPreparedSnapshot
 }
 
-func (p *fcPreparedCache) snapshot(helper string) fcPreparedSnapshot {
+func (p *fcPreparedCache) snapshot(cfg Config) fcPreparedSnapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if time.Now().Before(p.current.expires) {
@@ -33,7 +33,7 @@ func (p *fcPreparedCache) snapshot(helper string) fcPreparedSnapshot {
 	// hints; an old or unavailable daemon falls back to ordinary rotation.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	res, used, err := firecracker.CallHelperDaemon(ctx, helper, "net-prepared", nil, nil)
+	res, used, err := firecracker.CallHelperDaemon(cfg.HelperContext(ctx), cfg.Helper, "net-prepared", nil, nil)
 	p.current = fcPreparedSnapshot{}
 	if res.FD != nil {
 		res.FD.Close()

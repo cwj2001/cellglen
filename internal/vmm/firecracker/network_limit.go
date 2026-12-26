@@ -87,7 +87,7 @@ func RunNetworkHelper(ctx context.Context, helper, verb string, stdin io.Reader,
 			return networkNotDispatchedError{err: err}
 		}
 		var fallbackStdin io.Reader = stdin
-		sock, _, resolveErr := ResolveHelperDaemonSocket(helper)
+		sock, _, resolveErr := resolveHelperDaemonSocket(ctx, helper)
 		if resolveErr != nil {
 			return resolveErr
 		}

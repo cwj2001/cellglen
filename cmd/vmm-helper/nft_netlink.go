@@ -14,13 +14,13 @@ import (
 
 const nftBackendEnv = "CELLGLEN_VMM_HELPER_NFT_BACKEND"
 
-func useNFTNetlink() (bool, error) {
-	return useNetlinkBackend(nftBackendEnv)
+func useNFTNetlink(configured string) (bool, error) {
+	return useNetlinkBackend(nftBackendEnv, configured)
 }
 
-// ReplaceNamespacePolicy updates an installed namespace ruleset.
-func ReplaceNamespacePolicy(script string) error {
-	native, err := useNFTNetlink()
+// replaceNamespacePolicy updates an installed namespace ruleset.
+func replaceNamespacePolicy(configured, script string) error {
+	native, err := useNFTNetlink(configured)
 	if err != nil {
 		return err
 	}

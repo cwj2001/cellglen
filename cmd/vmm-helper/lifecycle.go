@@ -216,8 +216,11 @@ func validateJailerStat(dir, file unix.Stat_t, owner uint32) bool {
 
 // A missing or untrusted optional jailer always selects the built-in Go jail.
 // Pin both lookups: even a rename of an ancestor can't change what we execute.
-func resolveJailerBinary(exe string, owner uint32) *os.File {
-	path := os.Getenv("CELLGLEN_VMM_JAILER_PATH")
+func resolveJailerBinary(exe string, owner uint32, configured string) *os.File {
+	path := configured
+	if override := os.Getenv("CELLGLEN_VMM_JAILER_PATH"); override != "" {
+		path = override
+	}
 	if path == "" {
 		path = filepath.Join(filepath.Dir(exe), "vmm-jailer")
 	}
@@ -275,11 +278,12 @@ const (
 	jailFlagSharedFS    = 1 << 7
 )
 
-// jailerMemoryMerge reports the CELLGLEN_VMM_JAILER_MEMORY_MERGE opt-in to
-// process-wide KSM for Firecracker. It is off unless set to 1 or true.
-func jailerMemoryMerge() bool {
-	v := os.Getenv("CELLGLEN_VMM_JAILER_MEMORY_MERGE")
-	return v == "1" || strings.EqualFold(v, "true")
+// jailerMemoryMerge reports the operator opt-in to process-wide KSM.
+func jailerMemoryMerge(configured bool) bool {
+	if v := os.Getenv("CELLGLEN_VMM_JAILER_MEMORY_MERGE"); v != "" {
+		return v == "1" || strings.EqualFold(v, "true")
+	}
+	return configured
 }
 
 func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
@@ -606,11 +610,11 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	if err != nil {
 		return err
 	}
-	jailer := resolveJailerBinary(exe, 0)
+	jailer := resolveJailerBinary(exe, 0, h.config.JailerPath)
 	var payload []byte
 	if jailer != nil {
 		defer jailer.Close()
-		if payload, err = encodeJailSpecBinary(spec, jailerMemoryMerge()); err != nil {
+		if payload, err = encodeJailSpecBinary(spec, jailerMemoryMerge(h.config.JailerMemoryMerge)); err != nil {
 			return err
 		}
 	}

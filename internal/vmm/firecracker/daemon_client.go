@@ -33,6 +33,28 @@ func (e *HelperDaemonError) Error() string {
 	return formatDaemonRPCError(e.Verb, e.Message).Error()
 }
 
+type helperSocketKey struct{}
+
+// WithHelperSocket binds a worker's host-local daemon setting to helper calls
+// without mutating environment or the settings of another worker.
+func WithHelperSocket(ctx context.Context, configured string) context.Context {
+	if configured == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, helperSocketKey{}, configured)
+}
+
+func ValidateHelperSocket(configured string) error {
+	if configured == "" || configured == "off" || canonicalHelperSocket(configured) {
+		return nil
+	}
+	return errors.New("worker.helperSocket must be a canonical absolute path or off")
+}
+
+func canonicalHelperSocket(path string) bool {
+	return filepath.IsAbs(path) && filepath.Clean(path) == path && !strings.ContainsRune(path, 0)
+}
+
 // ResolveHelperDaemonSocket determines whether a helper invocation should use
 // the resident vmm-helper daemon socket.
 //
@@ -43,16 +65,31 @@ func (e *HelperDaemonError) Error() string {
 //   - If unset, returns (daemonAutoSocketPath, false, nil) ONLY when helper is an
 //     installed vmm-helper path (never a temporary fake helper script).
 func ResolveHelperDaemonSocket(helper string) (string, bool, error) {
-	if raw, ok := os.LookupEnv(HelperDaemonSocketEnv); ok {
+	return resolveHelperDaemonSocket(context.Background(), helper)
+}
+
+func resolveHelperDaemonSocket(ctx context.Context, helper string) (string, bool, error) {
+	configured, _ := ctx.Value(helperSocketKey{}).(string)
+	if raw, present := os.LookupEnv(HelperDaemonSocketEnv); raw != "" || present && configured == "" {
 		v := strings.TrimSpace(raw)
 		switch strings.ToLower(v) {
 		case "", "off", "disabled", "none":
 			return "", false, nil
 		}
-		if !filepath.IsAbs(v) || filepath.Clean(v) != v {
+		if !canonicalHelperSocket(v) {
 			return "", true, errors.New("CELLGLEN_VMM_HELPER_SOCKET must be a canonical absolute path or off")
 		}
 		return v, true, nil
+	}
+	if err := ValidateHelperSocket(configured); err != nil {
+		return "", true, err
+	}
+	switch configured {
+	case "off":
+		return "", false, nil
+	case "":
+	default:
+		return configured, true, nil
 	}
 	if !IsInstalledHelperPath(helper) {
 		return "", false, nil
@@ -64,7 +101,7 @@ func ResolveHelperDaemonSocket(helper string) (string, bool, error) {
 // process and authenticate as the helper. It sends no RPC and never runs sudo.
 // Optional auto-discovery retains the normal fallback when the daemon is absent.
 func ProbeHelperDaemon(ctx context.Context, helper string) error {
-	socketPath, required, err := ResolveHelperDaemonSocket(helper)
+	socketPath, required, err := resolveHelperDaemonSocket(ctx, helper)
 	if err != nil || socketPath == "" {
 		return err
 	}
@@ -135,7 +172,7 @@ func dialHelperDaemon(ctx context.Context, socketPath string) (*net.UnixConn, er
 // response, preserving legacy sudo WaitDelay=0 permit and slot ownership
 // semantics until the privileged operation completes.
 func callHelperDaemon(ctx context.Context, helper, verb string, args []string, input []byte, waitAfterDispatch bool) (res HelperDaemonResult, used, dispatched bool, err error) {
-	socketPath, required, err := ResolveHelperDaemonSocket(helper)
+	socketPath, required, err := resolveHelperDaemonSocket(ctx, helper)
 	if err != nil {
 		return HelperDaemonResult{}, true, false, err
 	}

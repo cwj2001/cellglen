@@ -71,7 +71,7 @@ func (f *Firecracker) closeSharedMemfd(id string) error {
 }
 
 func (f *Firecracker) resolveSharedMemfdMode(ctx context.Context) (bool, error) {
-	return firecracker.ResolveSharedMemfdWithSafety(os.Getenv(firecracker.SharedMemfdEnv), func() (string, error) {
+	return firecracker.ResolveSharedMemfdWithSafety(f.w.config.sharedMemfdSetting(), func() (string, error) {
 		if probe, ok := f.driver.(fcVersionDriver); ok {
 			return probe.FirecrackerVersion(ctx)
 		}

@@ -229,6 +229,9 @@ func (old journalCustody) compatible(db *sql.DB, next journalCustody) bool {
 	old.Worker.Balloon = next.Worker.Balloon
 	old.Worker.SharedFS = next.Worker.SharedFS
 	old.Worker.MemBackend = next.Worker.MemBackend
+	old.Worker.SharedMemfd = next.Worker.SharedMemfd
+	old.Worker.UFFDHotset = next.Worker.UFFDHotset
+	old.Worker.HelperSocket = next.Worker.HelperSocket
 	old.PortMin, old.PortMax, old.HTTPPorts = next.PortMin, next.PortMax, next.HTTPPorts
 	if !reflect.DeepEqual(old, next) {
 		return false

@@ -483,7 +483,7 @@ func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, help
 		Query:           wire,
 		TCP:             tcp,
 	}
-	resp, err := d.query(callCtx, helper, auth.id, slot, req)
+	resp, err := d.query(a.cfg.Worker.HelperContext(callCtx), helper, auth.id, slot, req)
 	if leader != nil {
 		leader.resp = resp
 		leader.err = err
