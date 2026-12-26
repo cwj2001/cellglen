@@ -12,6 +12,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -20,6 +21,8 @@ var errColdBootFixture = errors.New("stop after reading the cold boot disk")
 type fcCheckpointColdDriver struct {
 	fcAbsentDriver
 	bootDisks []string
+	bootArgs  []string
+	onBoot    func()
 }
 
 func (d *fcCheckpointColdDriver) CloneRootfs(_ context.Context, src, dst string, _ firecracker.VerifiedRootfs) error {
@@ -36,7 +39,7 @@ func (d *fcCheckpointColdDriver) CloneRootfs(_ context.Context, src, dst string,
 	return errors.Join(err, out.Close())
 }
 
-func (d *fcCheckpointColdDriver) Boot(_ context.Context, _ string, _ firecracker.Machine, disk string, _ fcNetwork, _ RuntimeCPUPlacement) (fcRun, error) {
+func (d *fcCheckpointColdDriver) Boot(_ context.Context, _ string, _ firecracker.Machine, disk string, _ fcNetwork, _ RuntimeCPUPlacement, bootArgs string) (fcRun, error) {
 	file, err := os.Open(disk)
 	if err != nil {
 		return fcRun{}, err
@@ -47,15 +50,30 @@ func (d *fcCheckpointColdDriver) Boot(_ context.Context, _ string, _ firecracker
 		return fcRun{}, err
 	}
 	d.bootDisks = append(d.bootDisks, string(prefix[:]))
+	d.bootArgs = append(d.bootArgs, bootArgs)
+	if d.onBoot != nil {
+		d.onBoot()
+	}
 	return fcRun{}, errColdBootFixture
 }
 
 func TestFirecrackerColdCheckpointUsesOnlyAuthorizedDisk(t *testing.T) {
+	t.Run("OCI disk and legacy template", func(t *testing.T) {
+		testFirecrackerColdCheckpointDisk(t, fctemplate.OCIInit, "", fctemplate.OCIBootArgs, fctemplate.BootArgs)
+	})
+	t.Run("legacy disk and OCI template", func(t *testing.T) {
+		testFirecrackerColdCheckpointDisk(t, "", fctemplate.OCIInit, fctemplate.BootArgs, fctemplate.OCIBootArgs)
+	})
+}
+
+func testFirecrackerColdCheckpointDisk(t *testing.T, sourceInit, targetInit, rootfsArgs, volumesArgs string) {
+	t.Helper()
 	ctx := t.Context()
 	f, old := fcCheckpointFixture(t)
+	f.validatedTemplate.Init = targetInit
 	capture := filepath.Join(f.Config().Home, "snapshots", old.ID)
 	fcMust(t, os.Remove(filepath.Join(capture, fcDescriptorName)))
-	fcMust(t, writeFCTemplateDescriptor(capture, old.SourceID, "original-template"))
+	fcMust(t, (fcCheckpointDescriptor{SourceID: old.SourceID, TemplateID: "original-template", Init: sourceInit}).write(capture))
 	evidence, archive := fcExport(t, f, old)
 	foreign := evidence.Runtime
 	foreign.EngineSHA256 = strings.Repeat("9", 64)
@@ -95,9 +113,24 @@ func TestFirecrackerColdCheckpointUsesOnlyAuthorizedDisk(t *testing.T) {
 		Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}},
 	}
 	snap := core.Snapshot{ID: imported, EngineRef: "platform-" + imported + ":capture", SourceID: old.SourceID, AccessToken: strings.Repeat("b", 64), StorageMode: "none", Egress: policy}
+	driver.onBoot = func() {
+		// Read booted rootfs identity from durable VM custody, as a later
+		// capture would after the worker lost its in-memory VM state.
+		restarted := &Firecracker{w: &Worker{config: f.Config()}, validatedTemplate: f.validatedTemplate}
+		dir := t.TempDir()
+		fcMust(t, restarted.publishCaptureDescriptor(dir, i, fcCheckpointDescriptor{Sizes: map[string]int64{
+			"rootfs.ext4": int64(i.DiskSizeMB) * fctemplate.MiB, "snapshot.mem": 1, "snapshot.state": 1,
+		}}))
+		d, _, err := readFCDescriptor(dir)
+		fcMust(t, err)
+		if d.Init != sourceInit {
+			t.Fatalf("recapture init = %q, want %q from the booted rootfs", d.Init, sourceInit)
+		}
+	}
 	if _, err := f.RestoreCheckpointCold(ctx, i, core.Storage{}, snap, graph, checkpointstore.FidelityRootfs); !errors.Is(err, errColdBootFixture) {
 		t.Fatalf("rootfs cold boot never reached driver: %v", err)
 	}
+	driver.onBoot = nil
 	i.ID = "volumes-fork"
 	snap.ID, snap.EngineRef = "p-volumes-only", "platform-p-volumes-only:capture"
 	if _, err := f.RestoreCheckpointCold(ctx, i, core.Storage{}, snap, CheckpointGraph{}, checkpointstore.FidelityVolumesOnly); !errors.Is(err, errColdBootFixture) {
@@ -105,6 +138,9 @@ func TestFirecrackerColdCheckpointUsesOnlyAuthorizedDisk(t *testing.T) {
 	}
 	if len(driver.bootDisks) != 2 || driver.bootDisks[0] != "disk" || driver.bootDisks[1] != "\x00\x00\x00\x00" {
 		t.Fatalf("cold boot used wrong disk: %q", driver.bootDisks)
+	}
+	if len(driver.bootArgs) != 2 || driver.bootArgs[0] != rootfsArgs || driver.bootArgs[1] != volumesArgs {
+		t.Fatalf("cold boot args = %q, want rootfs %q and volumes-only %q", driver.bootArgs, rootfsArgs, volumesArgs)
 	}
 	fcMust(t, f.RemoveCheckpointGraph(ctx, imported, graph))
 	fcMust(t, f.ProveCheckpointGraphAbsent(ctx, imported))

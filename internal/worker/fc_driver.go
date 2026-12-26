@@ -9,7 +9,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/helperpolicy"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -17,6 +16,7 @@ import (
 
 type fcDriverAdapter struct{ *firecracker.Driver }
 
+var _ fcColdBootDriver = fcDriverAdapter{}
 var _ fcUFFDRestoreDriver = fcDriverAdapter{}
 var _ fcCustodyDriver = fcDriverAdapter{}
 var _ fcRewindStopper = fcDriverAdapter{}
@@ -29,8 +29,8 @@ func (n fcNetwork) driverNetwork() firecracker.Network {
 	return firecracker.Network{Namespace: n.Namespace, TapName: n.TapName, GuestMAC: n.GuestMAC}
 }
 
-func (d fcDriverAdapter) Boot(ctx context.Context, id string, m firecracker.Machine, disk string, n fcNetwork, p RuntimeCPUPlacement) (fcRun, error) {
-	r, err := d.Driver.Boot(ctx, id, m, disk, n.driverNetwork(), firecracker.Placement{Name: p.Name}, fctemplate.BootArgs)
+func (d fcDriverAdapter) Boot(ctx context.Context, id string, m firecracker.Machine, disk string, n fcNetwork, p RuntimeCPUPlacement, bootArgs string) (fcRun, error) {
+	r, err := d.Driver.Boot(ctx, id, m, disk, n.driverNetwork(), firecracker.Placement{Name: p.Name}, bootArgs)
 	return fcRun(r), err
 }
 

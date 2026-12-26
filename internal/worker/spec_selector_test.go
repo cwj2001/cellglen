@@ -10,17 +10,19 @@ import (
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 type fcSpecDriver struct {
 	*fcCycleDriver
-	machine firecracker.Machine
-	disk    string
+	machine  firecracker.Machine
+	disk     string
+	bootArgs string
 }
 
-func (d *fcSpecDriver) Boot(_ context.Context, _ string, m firecracker.Machine, disk string, _ fcNetwork, _ RuntimeCPUPlacement) (fcRun, error) {
-	d.machine, d.disk = m, disk
+func (d *fcSpecDriver) Boot(_ context.Context, _ string, m firecracker.Machine, disk string, _ fcNetwork, _ RuntimeCPUPlacement, bootArgs string) (fcRun, error) {
+	d.machine, d.disk, d.bootArgs = m, disk, bootArgs
 	return d.start()
 }
 
@@ -30,6 +32,7 @@ func TestFirecrackerProvisionCustomGeometryColdBoots(t *testing.T) {
 	fcMust(t, f.Remove(ctx, i))
 	driver := &fcSpecDriver{fcCycleDriver: cycle}
 	f.driver = driver
+	f.validatedTemplate.Init = fctemplate.OCIInit
 	i.CPUCount, i.MemoryMB = 3, 256
 	if _, err := f.Provision(ctx, i, core.Storage{}); !errors.Is(err, ErrUnsupportedSpec) || driver.disk != "" {
 		t.Fatalf("odd vCPU count reached boot: %v", err)
@@ -42,6 +45,9 @@ func TestFirecrackerProvisionCustomGeometryColdBoots(t *testing.T) {
 	fcMust(t, err)
 	if driver.machine.VCPUs != 2 || driver.machine.MemoryMiB != 256 || driver.disk != filepath.Join(f.vmDir(i.ID), "rootfs.ext4") || cycle.process == nil {
 		t.Fatalf("wrong machine: %+v, disk=%q", driver.machine, driver.disk)
+	}
+	if driver.bootArgs != fctemplate.OCIBootArgs {
+		t.Fatalf("custom geometry boot passed %q, want OCI kernel arguments", driver.bootArgs)
 	}
 	if _, err := f.readVMOrigin(i.ID); !os.IsNotExist(err) {
 		t.Fatal("cold boot retained template memory as its origin")

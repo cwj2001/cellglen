@@ -19,6 +19,7 @@ import (
 	"sync"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/oci"
 	"github.com/cwj2001/cellglen/internal/startup"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
@@ -26,6 +27,9 @@ import (
 
 const Schema = "firecracker.template/2"
 const MiB = int64(1 << 20)
+
+const OCIInit = "/" + oci.EnvdInitFile
+const OCIBootArgs = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=" + OCIInit + " quiet"
 
 // Manifest is the complete supported restore artifact and machine identity.
 // Required fields (including those missing in pre-v2 manifests) are never inferred.
@@ -54,6 +58,15 @@ type Manifest struct {
 	SnapshotMemChunks   string                `json:"snapshotMemChunks,omitempty"`
 	SnapshotStateChunks string                `json:"snapshotStateChunks,omitempty"`
 	Bootstrap           BootstrapCapabilities `json:"bootstrap,omitzero"`
+	Init                string                `json:"init,omitempty"`
+}
+
+// BootArgs selects the kernel arguments for a fresh boot of this rootfs.
+func (m Manifest) BootArgs() string {
+	if m.Init == OCIInit {
+		return OCIBootArgs
+	}
+	return BootArgs
 }
 
 // BootstrapCapabilities records the bootstrap support observed on the pristine
@@ -122,6 +135,9 @@ func (m Manifest) validateFields() error {
 	}
 	if m.VolumeSlots < 0 || m.VolumeSlots > firecracker.MaxVolumeSlots {
 		return errors.New("invalid Firecracker template volume slot count")
+	}
+	if m.Init != "" && m.Init != OCIInit {
+		return errors.New("invalid Firecracker template init")
 	}
 	digests := []string{m.FirecrackerSHA256, m.KernelSHA256, m.EnvdSHA256, m.RootfsSHA256, m.SnapshotMemSHA256, m.SnapshotStateSHA256}
 	if m.BaseImageSHA256 != "" {

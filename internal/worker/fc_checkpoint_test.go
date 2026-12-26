@@ -64,6 +64,38 @@ func fcCheckpointFixture(t *testing.T) (*Firecracker, core.Snapshot) {
 	return f, snapshot
 }
 
+func TestFirecrackerCheckpointDescriptorInit(t *testing.T) {
+	const legacy = `{"schema":"firecracker.checkpoint/2","sourceID":"source","captureID":"0123456789abcdef0123456789abcdef","sizes":{"rootfs.ext4":1,"snapshot.mem":1,"snapshot.state":1}}`
+	dir := t.TempDir()
+	path := filepath.Join(dir, fcDescriptorName)
+	fcMust(t, os.WriteFile(path, []byte(legacy), 0600))
+	d, _, err := readFCDescriptor(dir)
+	fcMust(t, err)
+	encoded, err := json.Marshal(d)
+	fcMust(t, err)
+	if d.Init != "" || string(encoded) != legacy {
+		t.Fatalf("legacy descriptor changed: %s", encoded)
+	}
+	for _, tc := range []struct {
+		init string
+		ok   bool
+	}{
+		{"/.cellglen-envd", true},
+		{"/init.sh", false},
+		{"/bin/sh", false},
+		{"/.cellglen-envd init=/bin/sh", false},
+	} {
+		d.Init = tc.init
+		encoded, err := json.Marshal(d)
+		fcMust(t, err)
+		fcMust(t, os.WriteFile(path, encoded, 0600))
+		got, _, err := readFCDescriptor(dir)
+		if tc.ok && (err != nil || got.Init != tc.init) || !tc.ok && err == nil {
+			t.Errorf("reading descriptor init %q: got %q, %v", tc.init, got.Init, err)
+		}
+	}
+}
+
 func TestFirecrackerCheckpointRefusesUnverifiedRawDiskGeometry(t *testing.T) {
 	f, snapshot := fcCheckpointFixture(t)
 	evidence, _, err := f.fcCaptureEvidence(snapshot.SourceID, snapshot.ID)

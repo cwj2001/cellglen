@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/sharedfs"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/volumes"
@@ -39,9 +40,11 @@ type fcSharedFSTestDriver struct {
 	*fcRewindDriver
 	beforeStart func(string, *firecracker.VsockConfig, fcNetwork)
 	bootErr     error
+	bootArgs    string
 }
 
-func (d *fcSharedFSTestDriver) Boot(_ context.Context, _ string, machine firecracker.Machine, _ string, n fcNetwork, _ RuntimeCPUPlacement) (fcRun, error) {
+func (d *fcSharedFSTestDriver) Boot(_ context.Context, _ string, machine firecracker.Machine, _ string, n fcNetwork, _ RuntimeCPUPlacement, bootArgs string) (fcRun, error) {
+	d.bootArgs = bootArgs
 	d.beforeStart(machine.SharedFSSock, machine.Vsock, n)
 	if d.bootErr != nil {
 		return fcRun{}, d.bootErr
@@ -186,6 +189,7 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 			fcMust(t, f.Remove(ctx, i))
 			fcMust(t, os.Truncate(os.Getenv("N1_CALLS"), 0))
 			f.validatedTemplate.Vsock = tc.airGapped
+			f.validatedTemplate.Init = fctemplate.OCIInit
 			f.maxSlots = 11
 			mounts := tc.mounts
 			if len(mounts) == 0 {
@@ -274,6 +278,9 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 				return guest.RoundTrip(r)
 			})
 			_, err = f.Provision(WithSharedDirMounts(ctx, mounts), i, core.Storage{})
+			if driver.bootArgs != fctemplate.OCIBootArgs {
+				t.Fatalf("shared directory boot passed %q, want OCI kernel arguments: %v", driver.bootArgs, err)
+			}
 			assertClosed := func(clients []*sharedfs.Client) {
 				t.Helper()
 				for j, client := range clients {
@@ -337,6 +344,11 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 			assertClosed(resident)
 
 			snap, intent := fcHibernate(t, f, i, "shared-hibernate")
+			desc, _, err := readFCDescriptor(filepath.Join(f.Config().Home, "snapshots", snap.ID))
+			fcMust(t, err)
+			if desc.Init != fctemplate.OCIInit {
+				t.Fatalf("hibernation descriptor init = %q, want OCI init", desc.Init)
+			}
 			assertClosed(sessions[1])
 			assertNoSocket()
 			// A different sandbox has claimed the slot recorded at capture.
