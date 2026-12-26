@@ -40,7 +40,7 @@ type agentStreams struct {
 	identity    atomic.Pointer[controlstreams.IdentityTopologySnapshot]
 	verifyKeys  atomic.Pointer[map[string]string] // Nil when signed identity streams are disabled.
 	nextURL     atomic.Uint64
-	verifiedURL atomic.Uint64 // Last successful heartbeat; volume mutations must not be replayed.
+	verifiedURL atomic.Uint64 // Preferred volume RPC origin, selected by heartbeat or catalog recovery.
 	policyMu    sync.Mutex
 	policy      atomic.Pointer[controlstreams.PolicyBundle]
 	ack         atomic.Pointer[controlstreams.PolicyACK]

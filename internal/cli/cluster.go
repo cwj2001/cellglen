@@ -78,7 +78,7 @@ Initialize a multi-machine CellGlen Controller directory with Public CA,
 Internal Cluster Role CA (private keys remain strictly on the controller),
 controller mTLS identity, operator client profile, controller.json, and a
 hardened cellglen-controller.service unit. Signed control streams are enabled
-automatically; the private Ed25519 seed stays in controller data directories.
+automatically; controllers keep the private Ed25519 seed in ` + bundledStreamSigningKey + `.
 
 Options:
   --dir ABS_DIR                 Target controller directory (required; must be empty/new)
@@ -3901,7 +3901,7 @@ func writeClusterJoinTable(out io.Writer, res clusterJoinResult) error {
 		}
 	}
 	if res.StreamSigningKeyAction != "" {
-		fmt.Fprintf(&b, "  data/stream-signing.key: %s\n", res.StreamSigningKeyAction)
+		fmt.Fprintf(&b, "  %s: %s\n", bundledStreamSigningKey, res.StreamSigningKeyAction)
 	}
 	if res.PathsRewritten {
 		fmt.Fprintf(&b, "  paths rewritten: %s -> %s\n", res.DefaultDir, res.Dir)

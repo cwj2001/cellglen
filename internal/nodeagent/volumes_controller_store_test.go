@@ -227,6 +227,202 @@ func TestControllerVolumeCatalogRecoveryAndFence(t *testing.T) {
 	}
 }
 
+func serveVolumeController(t *testing.T, files TLSFiles, handle http.HandlerFunc) string {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(handle)
+	var err error
+	srv.TLS, err = ServerTLS(files)
+	mustOK(t, err)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func TestControllerVolumeStartupFailover(t *testing.T) {
+	for _, tc := range []struct {
+		name, failAt string
+		stall        bool
+	}{
+		{"primary down", "list-node-attachments", false},
+		{"during inspection", "inspect-node-volume", false},
+		{"during renewal", "renew", false},
+		{"renewal deadline", "renew", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			h, _ := autoPauseHarness(t, 13000, 13009)
+			manager, catalog, objects := fenceTestObjectVolumes(t, nil, "work")
+			v, lease, err := manager.Attach(ctx, volumes.AttachSpec{VolumeID: "work", SandboxID: "box", NodeID: h.cfg.ID})
+			mustOK(t, err)
+			dir := filepath.Join(h.cfg.StateDir, volumeStageDirectory, lease.SandboxID)
+			mustOK(t, protectedDir(dir))
+			stage, err := manager.Stage(ctx, v.ID, lease.FenceToken, dir)
+			mustOK(t, err)
+			writeVolumeMarker(t, stage.HostPath, "retained")
+			mustOK(t, stage.Close())
+
+			var failures, renewals atomic.Int32
+			serve := func(primary bool) string {
+				return serveVolumeController(t, h.controller, func(w http.ResponseWriter, r *http.Request) {
+					var q VolumeLeaseRequest
+					if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+						t.Error(err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if primary && (failures.Load() != 0 || r.URL.Path == "/internal/volumes/"+tc.failAt) {
+						if failures.Add(1) != 1 {
+							t.Error("startup returned to the failed primary")
+							w.WriteHeader(http.StatusForbidden)
+							return
+						}
+						if tc.stall {
+							<-r.Context().Done()
+							return
+						}
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					var out VolumeLeaseResponse
+					switch r.URL.Path {
+					case "/internal/volumes/list-node-attachments":
+						out.Attachments = &[]volumes.Attachment{lease}
+					case "/internal/volumes/inspect-node-volume":
+						out.Volume, out.Attachments = &v, &[]volumes.Attachment{lease}
+					case "/internal/volumes/renew":
+						if primary || q.LeaseTTL != volumes.MaxLeaseTTL {
+							t.Error("expected the backup to renew the recovered lease")
+						}
+						renewals.Add(1)
+						renewed, err := manager.RenewLease(r.Context(), q.VolumeID, q.SandboxID, q.FenceToken, q.LeaseTTL)
+						if err != nil {
+							t.Error(err)
+							w.WriteHeader(http.StatusConflict)
+							return
+						}
+						out.Attachment = &renewed
+					default:
+						t.Errorf("unexpected startup RPC %s", r.URL.Path)
+						http.NotFound(w, r)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(out)
+				})
+			}
+			primary, backup := serve(true), serve(false)
+			h.cfg.ControlPlaneURL = primary
+			h.cfg.ControlPlaneURLs = []string{primary, backup}
+			h.cfg.Volumes = &VolumeNodeConfig{ObjectClient: objects}
+
+			// New must recover the working image and extend custody before Run.
+			started := time.Now()
+			h.agent, err = New(h.cfg, h.engine, h.resources)
+			mustOK(t, err)
+			if elapsed := time.Since(started); elapsed > volumeRenewalAttemptTimeout+2*time.Second || failures.Load() != 1 || renewals.Load() != 1 {
+				t.Fatalf("startup took %v, primary failures=%d backup renewals=%d", elapsed, failures.Load(), renewals.Load())
+			}
+			renewed, err := catalog.GetAttachment(ctx, v.ID, lease.SandboxID)
+			mustOK(t, err)
+			if renewed.FenceToken != lease.FenceToken || !renewed.LeaseExpiresAt.After(lease.LeaseExpiresAt) {
+				t.Fatalf("retained lease not extended: %+v", renewed)
+			}
+			defer h.agent.sandboxLocks.RLock(lease.SandboxID)()
+			set := h.agent.shard(lease.SandboxID).volumes[lease.SandboxID]
+			if set == nil || len(set.bindings) != 1 || set.bindings[0].staged == nil || !set.bindings[0].LeaseExpiresAt.Equal(renewed.LeaseExpiresAt) {
+				t.Fatal("startup did not recover the staged volume with its renewed lease")
+			}
+			checkVolumeMarker(t, set.bindings[0].staged.HostPath, "retained")
+		})
+	}
+}
+
+func TestControllerVolumeReadFailoverSharesDeadline(t *testing.T) {
+	h, _ := autoPauseHarness(t, 13000, 13009)
+	var stalled atomic.Int32
+	primary := serveVolumeController(t, h.controller, func(w http.ResponseWriter, r *http.Request) {
+		_ = r.Body.Close()
+		stalled.Add(1)
+		<-r.Context().Done()
+	})
+	backup := serveVolumeController(t, h.controller, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"canAttach":true}`)
+	})
+	h.cfg.ControlPlaneURL = primary
+	h.cfg.ControlPlaneURLs = []string{primary, backup}
+	h.start()
+	store, err := newControllerVolumeStore(h.agent)
+	mustOK(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	for range 2 {
+		ok, err := store.CanAttach(ctx, "work", "box", false)
+		if !ok || err != nil {
+			t.Fatalf("backup starved: allowed=%t err=%v", ok, err)
+		}
+	}
+	if stalled.Load() != 1 {
+		t.Fatalf("expected one stalled request before preferring the backup, got %d", stalled.Load())
+	}
+}
+
+func TestControllerVolumeFailoverStopsOnAuthorityOrMutation(t *testing.T) {
+	h, _ := autoPauseHarness(t, 13000, 13009)
+	primary := serveVolumeController(t, h.controller, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/volumes/inspect-node-volume":
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(VolumeLeaseFailure(volumes.ErrStaleFenceToken))
+		case "/internal/volumes/can-attach":
+			sendFenceHeartbeat(w, h.cfg.ID, r.Header.Get(HeaderIncarnation))
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	})
+	backup := serveVolumeController(t, h.controller, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected replay of %s", r.URL.Path)
+		w.WriteHeader(http.StatusForbidden)
+	})
+	h.cfg.ControlPlaneURL = primary
+	h.cfg.ControlPlaneURLs = []string{primary, backup}
+	h.start()
+	store, err := newControllerVolumeStore(h.agent)
+	mustOK(t, err)
+	ctx := t.Context()
+	for _, tc := range []struct{ op, phase string }{
+		{"attach", "begin"}, {"attach", "confirm"}, {"detach", ""}, {"suspend", ""}, {"renew", ""}, {"reattach", ""},
+	} {
+		_, err := store.call(ctx, tc.op, VolumeLeaseRequest{Phase: tc.phase, VolumeID: "work", SandboxID: "box"})
+		var rpcErr *controllerVolumeRPCError
+		if !errors.As(err, &rpcErr) || rpcErr.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("lost %s %s failure: %v", tc.op, tc.phase, err)
+		}
+	}
+	if _, _, err := store.InspectNodeVolume(ctx, "work"); !errors.Is(err, volumes.ErrStaleFenceToken) {
+		t.Fatalf("lost authoritative response: %v", err)
+	}
+	if _, err := store.CanAttach(ctx, "work", "box", false); !errors.Is(err, errControllerNodeFenced) || !h.agent.selfFenced.Load() {
+		t.Fatalf("lost controller fence: %v", err)
+	}
+}
+
+func TestControllerVolumeFailoverStopsOnWrongTLSRole(t *testing.T) {
+	h, _ := autoPauseHarness(t, 13000, 13009)
+	primary := serveVolumeController(t, h.ca.identity(t, "other"), http.NotFound)
+	backup := serveVolumeController(t, h.controller, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("retried a TLS role mismatch")
+		fmt.Fprint(w, `{"canAttach":true}`)
+	})
+	h.cfg.ControlPlaneURL = primary
+	h.cfg.ControlPlaneURLs = []string{primary, backup}
+	h.start()
+	store, err := newControllerVolumeStore(h.agent)
+	mustOK(t, err)
+	if _, err := store.CanAttach(t.Context(), "work", "box", false); !errors.Is(err, errTLSPeerRoleMismatch) {
+		t.Fatalf("lost TLS role mismatch: %v", err)
+	}
+}
+
 func TestControllerVolumeRenewalWakesHeartbeatAndFailsOver(t *testing.T) {
 	h, _ := autoPauseHarness(t, 13000, 13009)
 	var primaryDown atomic.Bool
@@ -235,17 +431,7 @@ func TestControllerVolumeRenewalWakesHeartbeatAndFailsOver(t *testing.T) {
 	primaryAttempted := make(chan struct{})
 	backupProbing, allowVerification := make(chan struct{}, 1), make(chan struct{})
 	backupRenewed := make(chan struct{})
-	serve := func(handle http.HandlerFunc) string {
-		t.Helper()
-		srv := httptest.NewUnstartedServer(handle)
-		var err error
-		srv.TLS, err = ServerTLS(h.controller)
-		mustOK(t, err)
-		srv.StartTLS()
-		t.Cleanup(srv.Close)
-		return srv.URL
-	}
-	primary := serve(func(w http.ResponseWriter, r *http.Request) {
+	primary := serveVolumeController(t, h.controller, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/nodes/heartbeat":
 			if primaryDown.Load() {
@@ -268,7 +454,7 @@ func TestControllerVolumeRenewalWakesHeartbeatAndFailsOver(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	backup := serve(func(w http.ResponseWriter, r *http.Request) {
+	backup := serveVolumeController(t, h.controller, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/nodes/heartbeat":
 			select {
