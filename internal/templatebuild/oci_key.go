@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
@@ -71,6 +72,11 @@ func NormalizeOCIImage(image string) (string, error) {
 	}
 	if !ociRegistry.MatchString(registry) || !ociRepository.MatchString(repo) {
 		return "", bad
+	}
+	if _, port, hasPort := strings.Cut(registry, ":"); hasPort {
+		if value, err := strconv.ParseUint(port, 10, 16); err != nil || value == 0 {
+			return "", bad
+		}
 	}
 	if registry == "docker.io" && !strings.Contains(repo, "/") {
 		repo = "library/" + repo

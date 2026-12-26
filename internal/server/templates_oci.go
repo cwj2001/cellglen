@@ -45,6 +45,23 @@ type ociLookup struct {
 	key   templatebuild.OCITemplateKey
 }
 
+const (
+	ociRefTTL            = 5 * time.Second
+	ociResolutionTimeout = 5 * time.Second
+)
+
+type ociRefEntry struct {
+	digest   string
+	observed time.Time
+}
+
+func (s *sandboxGateway) ociNow() time.Time {
+	if cfg := s.cfg.TemplateBuild; cfg != nil && cfg.Clock != nil {
+		return cfg.Clock()
+	}
+	return time.Now()
+}
+
 func (s *sandboxGateway) imageLookup(req TemplatePullRequest) (ociLookup, error) {
 	image, err := templatebuild.NormalizeOCIImage(req.Image)
 	if err != nil {
@@ -73,10 +90,15 @@ func (s *sandboxGateway) imageLookup(req TemplatePullRequest) (ociLookup, error)
 func (s *sandboxGateway) cachedImage(ctx context.Context, ref ociLookup) (templatebuild.BuildRecord, error) {
 	key := ref.key
 	var mapped string
+	var observed time.Time
 	if key.ManifestDigest == "" {
+		observed = s.ociNow()
 		s.managedNamesMu.RLock()
-		key.ManifestDigest = s.ociRefsCache[ref]
+		cached := s.ociRefsCache[ref]
 		s.managedNamesMu.RUnlock()
+		if observed.Before(cached.observed.Add(ociRefTTL)) {
+			key.ManifestDigest = cached.digest
+		}
 		if key.ManifestDigest == "" {
 			metadata, ok := s.templateMetadata.(ociMetadata)
 			if !ok {
@@ -101,7 +123,7 @@ func (s *sandboxGateway) cachedImage(ctx context.Context, ref ociLookup) (templa
 		return templatebuild.BuildRecord{}, templatebuild.ErrConflict
 	}
 	if mapped != "" {
-		s.cacheImageRef(ref, key.ManifestDigest, false)
+		s.cacheImageRef(ref, key.ManifestDigest, observed)
 	}
 	return rec, nil
 }
@@ -112,17 +134,18 @@ func matchesImageBuild(rec templatebuild.BuildRecord, id string, k templatebuild
 		strings.HasSuffix(p.BaseImage, "@"+k.ManifestDigest) && p.Preset == "" && p.Dockerfile == "" && len(p.BuildArgs) == 0 && !p.WithS3FS
 }
 
-func (s *sandboxGateway) cacheImageRef(ref ociLookup, digest string, overwrite bool) {
+func (s *sandboxGateway) cacheImageRef(ref ociLookup, digest string, observed time.Time) {
 	if !s.cacheTemplates || ref.key.ManifestDigest != "" {
 		return
 	}
 	s.managedNamesMu.Lock()
 	defer s.managedNamesMu.Unlock()
 	if s.ociRefsCache == nil {
-		s.ociRefsCache = make(map[ociLookup]string)
+		s.ociRefsCache = make(map[ociLookup]ociRefEntry)
 	}
-	if overwrite || s.ociRefsCache[ref] == "" {
-		s.ociRefsCache[ref] = digest
+	// A slow read must not overwrite or extend the lifetime of a newer pull.
+	if !observed.Before(s.ociRefsCache[ref].observed) {
+		s.ociRefsCache[ref] = ociRefEntry{digest: digest, observed: observed}
 	}
 }
 
@@ -185,7 +208,14 @@ func (s *sandboxGateway) pullImage(ctx context.Context, metadata ociMetadata, re
 		if resolver == nil {
 			resolver = templatebuild.DigestImageResolver{}
 		}
-		pinned, key.ManifestDigest, err = resolver.ResolveManifestDigest(ctx, ref.image, key.Arch)
+		// Bound registry I/O separately from waiting for the advisory lock
+		// and committing the shared reservation.
+		resolveCtx, cancel := context.WithTimeout(ctx, ociResolutionTimeout)
+		pinned, key.ManifestDigest, err = resolver.ResolveManifestDigest(resolveCtx, ref.image, key.Arch)
+		if err == nil {
+			err = resolveCtx.Err()
+		}
+		cancel()
 		if err != nil {
 			return templatebuild.BuildRecord{}, err
 		}
@@ -221,7 +251,7 @@ func (s *sandboxGateway) pullImage(ctx context.Context, metadata ociMetadata, re
 	if err := metadata.UpsertOCIRef(ctx, ref.image, key.Arch, key.GeometryKey(), key.ManifestDigest, id); err != nil {
 		return templatebuild.BuildRecord{}, err
 	}
-	s.cacheImageRef(ref, key.ManifestDigest, true)
+	s.cacheImageRef(ref, key.ManifestDigest, s.ociNow())
 	return rec, nil
 }
 
@@ -233,8 +263,11 @@ func (s *sandboxGateway) templatePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fields, err := createIntentObject(raw, "image", "alias", "cpuCount", "memoryMB", "diskSizeMB")
-	if err != nil || json.Unmarshal(raw, &req) != nil || req.Image == "" || fields["alias"] != nil && !templatebuild.ValidTemplateID(req.Alias) ||
-		fields["cpuCount"] != nil && req.CPUCount <= 0 || fields["memoryMB"] != nil && req.MemoryMB <= 0 || fields["diskSizeMB"] != nil && req.DiskSizeMB <= 0 {
+	if err != nil || !createIntentRequired(fields, "image", &req.Image) ||
+		fields["alias"] != nil && (!createIntentRequired(fields, "alias", &req.Alias) || !templatebuild.ValidTemplateID(req.Alias)) ||
+		fields["cpuCount"] != nil && (!createIntentRequired(fields, "cpuCount", &req.CPUCount) || req.CPUCount < 0) ||
+		fields["memoryMB"] != nil && (!createIntentRequired(fields, "memoryMB", &req.MemoryMB) || req.MemoryMB < 0) ||
+		fields["diskSizeMB"] != nil && (!createIntentRequired(fields, "diskSizeMB", &req.DiskSizeMB) || req.DiskSizeMB < 0) {
 		templateBuildError(w, templatebuild.ErrInvalidSpec)
 		return
 	}
