@@ -127,6 +127,8 @@ func renderTableData(out io.Writer, command string, data any) (bool, error) {
 		return true, err
 	case "egress audit":
 		return renderEgressAuditTable(out, data)
+	case "policy publish", "policy rollback", "policy revisions", "secret rewrap":
+		return true, renderStreamAdminTable(out, data)
 	default:
 		return false, nil
 	}

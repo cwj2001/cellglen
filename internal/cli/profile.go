@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -247,28 +248,42 @@ func strictJSON(b []byte, v any) error {
 	return nil
 }
 func exactNames(b json.RawMessage, typ reflect.Type) bool {
+	return exactNamesIn(b, typ, false)
+}
+
+// Wire types can contain typed arrays and fields with their own JSON grammar.
+func exactNamesIn(b json.RawMessage, typ reflect.Type, wireTypes bool) bool {
 	for typ.Kind() == reflect.Pointer {
+		if wireTypes && bytes.Equal(b, []byte("null")) {
+			return true
+		}
 		typ = typ.Elem()
 	}
-	switch typ.Kind() {
+	kind := typ.Kind()
+	if wireTypes && (kind == reflect.Struct || kind == reflect.Slice || kind == reflect.Array || kind == reflect.Map) {
+		ptr := reflect.PointerTo(typ)
+		if ptr.Implements(reflect.TypeFor[json.Unmarshaler]()) || ptr.Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
+			return true
+		}
+	}
+	switch kind {
 	case reflect.Struct:
 		var fields map[string]json.RawMessage
-		if json.Unmarshal(b, &fields) != nil || fields == nil {
-			return false
-		}
-		known := make(map[string]reflect.Type, typ.NumField())
-		for i := range typ.NumField() {
-			f := typ.Field(i)
-			name := strings.Split(f.Tag.Get("json"), ",")[0]
-			if name == "" {
-				name = f.Name
-			}
-			known[name] = f.Type
-		}
-		for name, value := range fields {
-			fieldType, ok := known[name]
-			if !ok || !exactNames(value, fieldType) {
-				return false
+		return json.Unmarshal(b, &fields) == nil && exactObjectNames(fields, typ, wireTypes)
+	case reflect.Slice, reflect.Array:
+		if wireTypes {
+			elem := typ.Elem()
+			switch elem.Kind() {
+			case reflect.Struct, reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+				var fields []json.RawMessage
+				if json.Unmarshal(b, &fields) != nil {
+					return false
+				}
+				for _, value := range fields {
+					if !exactNamesIn(value, elem, wireTypes) {
+						return false
+					}
+				}
 			}
 		}
 	case reflect.Map:
@@ -277,13 +292,35 @@ func exactNames(b json.RawMessage, typ reflect.Type) bool {
 			return false
 		}
 		for _, value := range fields {
-			if !exactNames(value, typ.Elem()) {
+			if !exactNamesIn(value, typ.Elem(), wireTypes) {
 				return false
 			}
 		}
 	}
 	return true
 }
+func exactObjectNames(fields map[string]json.RawMessage, typ reflect.Type, wireTypes bool) bool {
+	if fields == nil {
+		return false
+	}
+	known := make(map[string]reflect.Type, typ.NumField())
+	for i := range typ.NumField() {
+		f := typ.Field(i)
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "" {
+			name = f.Name
+		}
+		known[name] = f.Type
+	}
+	for name, value := range fields {
+		fieldType, ok := known[name]
+		if !ok || !exactNamesIn(value, fieldType, wireTypes) {
+			return false
+		}
+	}
+	return true
+}
+
 func validOrigin(s string) bool {
 	u, e := url.Parse(s)
 	return e == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" && (u.Path == "" || u.Path == "/") && u.Opaque == ""

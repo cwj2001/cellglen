@@ -27,6 +27,7 @@ Subcommands:
   get ID_OR_NAME      Inspect one secret's metadata
   update ID_OR_NAME   Rotate a secret's value (--value-file FILE | --value-stdin) [--metadata K=V]...
   delete ID_OR_NAME   Permanently destroy a secret
+  rewrap              Re-encrypt stored secrets with the current vault key (management API key)
 
 Examples:
   printf '%s' "$OPENAI_API_KEY" | cellglen secret create openai --value-stdin --metadata env=prod
@@ -104,11 +105,17 @@ func runSecret(ctx context.Context, a []string, input io.Reader, getProfile func
 		return emit("secret", nil, 0, "unsupported_output", "secret commands support -o table or -o json", 2)
 	}
 	if len(a) < 1 {
-		return emit("secret", nil, 0, "invalid_arguments", "usage: cellglen secret create|list|get|update|delete", 2)
+		return emit("secret", nil, 0, "invalid_arguments", "usage: cellglen secret create|list|get|update|delete|rewrap", 2)
 	}
 	sub := a[0]
 	cmd := "secret " + sub
 	switch sub {
+	case "rewrap":
+		if len(a) != 1 {
+			return emit(cmd, nil, 0, "invalid_arguments", "usage: cellglen secret rewrap", 2)
+		}
+		req := streamAdminRequest{command: cmd, method: http.MethodPost, path: "/internal/admin/secrets/rewrap"}
+		return req.run(ctx, getProfile, mode, out, diag)
 	case "create":
 		if len(a) < 2 || strings.HasPrefix(a[1], "-") {
 			return emit(cmd, nil, 0, "invalid_arguments", "usage: cellglen secret create NAME (--value-file FILE | --value-stdin)", 2)

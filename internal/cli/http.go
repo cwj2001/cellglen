@@ -95,6 +95,12 @@ func refusal(status int) int {
 // Error bodies remain private to the caller; they may contain capabilities
 // even when the only displayable fields are the server's code and message.
 func doProfileJSON(ctx context.Context, p profile, authority, method, path string, body []byte, sensitive ...string) (data any, headers http.Header, status int, failure *safeError, hint string, exit int) {
+	return requestProfileJSON(ctx, p, authority, method, path, body, nil, sensitive)
+}
+
+// A private reply decoder allows only the command's success schema to reach
+// output and keeps all remote refusal text private.
+func requestProfileJSON(ctx context.Context, p profile, authority, method, path string, body []byte, privateReply func(int, []byte) (any, error), sensitive []string) (data any, headers http.Header, status int, failure *safeError, hint string, exit int) {
 	client, key, e := newClient(p, authority)
 	if e != nil {
 		return nil, nil, 0, &safeError{Code: "invalid_credentials_or_trust"}, errorHint(e), 2
@@ -120,7 +126,10 @@ func doProfileJSON(ctx context.Context, p profile, authority, method, path strin
 	}
 	defer resp.Body.Close()
 	status = resp.StatusCode
-	if status == http.StatusNoContent {
+	if privateReply != nil && (status < 200 || status >= 300) {
+		return nil, resp.Header, status, &safeError{Code: "remote_refusal", ServerCode: status}, "", refusal(status)
+	}
+	if privateReply == nil && status == http.StatusNoContent {
 		return map[string]any{"status": "ok"}, resp.Header, status, nil, "", 0
 	}
 	b, e := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
@@ -136,6 +145,13 @@ func doProfileJSON(ctx context.Context, p profile, authority, method, path strin
 	}
 	if e != nil || len(b) > maxResponse {
 		return nil, resp.Header, status, &safeError{Code: "invalid_response"}, "", 8
+	}
+	if privateReply != nil {
+		decoded, e := privateReply(status, b)
+		if e != nil {
+			return nil, resp.Header, status, &safeError{Code: "invalid_response"}, "", 8
+		}
+		return decoded, resp.Header, status, nil, "", 0
 	}
 	if len(bytes.TrimSpace(b)) == 0 {
 		return map[string]any{"status": "ok"}, resp.Header, status, nil, "", 0
