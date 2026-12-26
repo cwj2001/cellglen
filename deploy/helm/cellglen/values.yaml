@@ -242,7 +242,7 @@ controller:
     nodeFailover: null
     # Optional scheduled checkpoint GC. Enabling requires checkpointStore.enabled.
     # Defaults: interval 1h (min 5m), gracePeriod 24h (>1h), leaseDuration 5m
-    # (at most gracePeriod/5), concurrency 16 (1..64).
+    # (min 15s, at most gracePeriod/5), concurrency 16 (1..64).
     checkpointGC: null
     # Also requires X-CellGlen-Phase-Trace: 1 on the management request.
     phaseTrace: false

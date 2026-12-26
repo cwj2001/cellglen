@@ -58,8 +58,8 @@ func normalizeCheckpointGC(c *CheckpointGCConfig, hasStore bool) (*CheckpointGCC
 		return nil, errors.New("checkpointGC.interval must be at least 5m")
 	case cfg.GracePeriod <= time.Hour:
 		return nil, errors.New("checkpointGC.gracePeriod must be greater than 1h")
-	case cfg.LeaseDuration < 0 || cfg.LeaseDuration > cfg.GracePeriod/5:
-		return nil, errors.New("checkpointGC.leaseDuration must be positive and at most gracePeriod/5")
+	case cfg.LeaseDuration < 15*time.Second || cfg.LeaseDuration > cfg.GracePeriod/5:
+		return nil, errors.New("checkpointGC.leaseDuration must be at least 15s and at most gracePeriod/5")
 	case cfg.Concurrency < 1 || cfg.Concurrency > checkpointstore.MaxGCConcurrency:
 		return nil, fmt.Errorf("checkpointGC.concurrency must be between 1 and %d", checkpointstore.MaxGCConcurrency)
 	}
@@ -128,53 +128,106 @@ func (s *Server) runScheduledCheckpointGC(ctx context.Context, cfg CheckpointGCC
 	}
 }
 
-func (s *Server) runCheckpointGCTick(ctx context.Context, cfg CheckpointGCConfig, leases *PostgresFailoverLeaseStore) (report checkpointstore.GCReport, ran bool, err error) {
-	if leases != nil {
-		controllerID := cmp.Or(s.cfg.ControllerIdentity, "local")
-		started := time.Now()
-		acquireCtx, cancelAcquire := context.WithTimeout(ctx, min(5*time.Second, cfg.LeaseDuration/2))
-		active, acquired, acquireErr := leases.TryAcquireRelocationLease(acquireCtx, checkpointGCLeaseID, checkpointGCSourceID, controllerID, cfg.LeaseDuration)
-		cancelAcquire()
-		if acquireErr != nil || !acquired {
-			return report, false, acquireErr
-		}
-		defer releaseCheckpointGCLease(ctx, leases, active)
-
-		runCtx, stop := context.WithCancel(ctx)
-		renewed := make(chan error, 1)
-		go func() {
-			renewErr := leases.renewCheckpointGC(runCtx, active, cfg.LeaseDuration, started.Add(cfg.LeaseDuration))
-			if renewErr != nil {
-				stop()
-			}
-			renewed <- renewErr
-		}()
-		defer func() {
-			stop()
-			if renewErr := <-renewed; renewErr != nil {
-				err = errors.Join(err, renewErr)
-			}
-		}()
-
-		// Release the active lease when the work ends, but retain a second
-		// lease for the whole interval. Otherwise staggered timers on healthy
-		// replicas could each run GC after a quick predecessor released it.
-		claimCtx, cancelClaim := context.WithTimeout(runCtx, min(5*time.Second, cfg.LeaseDuration/2))
-		interval, eligible, claimErr := leases.TryAcquireRelocationLease(claimCtx, checkpointGCIntervalID, checkpointGCSourceID, controllerID, cfg.Interval)
-		cancelClaim()
-		if claimErr != nil || !eligible {
-			return report, false, claimErr
-		}
-		if err := runCtx.Err(); err != nil {
-			releaseCheckpointGCLease(ctx, leases, interval)
-			return report, false, err
-		}
-		ctx = runCtx
-	}
-	report, err = s.checkpoints.RunGC(ctx, checkpointstore.GCOptions{
+func (s *Server) runCheckpointGCTick(ctx context.Context, cfg CheckpointGCConfig, leases *PostgresFailoverLeaseStore) (checkpointstore.GCReport, bool, error) {
+	opts := checkpointstore.GCOptions{
 		GracePeriod: cfg.GracePeriod, LeaseDuration: cfg.LeaseDuration, Concurrency: cfg.Concurrency,
-	})
+	}
+	if leases == nil {
+		report, err := s.checkpoints.RunGC(ctx, opts)
+		return report, true, err
+	}
+
+	var report checkpointstore.GCReport
+	controllerID := cmp.Or(s.cfg.ControllerIdentity, "local")
+	started := time.Now()
+	timeout := min(5*time.Second, cfg.LeaseDuration/2)
+	acquireCtx, cancelAcquire := context.WithTimeout(ctx, timeout)
+	active, acquired, err := leases.TryAcquireRelocationLease(acquireCtx, checkpointGCLeaseID, checkpointGCSourceID, controllerID, cfg.LeaseDuration)
+	cancelAcquire()
+	if err != nil || !acquired {
+		return report, false, err
+	}
+	defer releaseCheckpointGCLease(ctx, leases, active)
+
+	checkCtx, cancelCheck := context.WithTimeout(ctx, timeout)
+	unexpired, err := leases.checkpointGCIntervalUnexpired(checkCtx)
+	cancelCheck()
+	if err != nil || unexpired {
+		return report, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return report, false, err
+	}
+
+	runCtx, stop := context.WithCancel(ctx)
+	renewed := make(chan error, 1)
+	go func() {
+		renewErr := leases.renewCheckpointGC(runCtx, active, cfg.LeaseDuration, started.Add(cfg.LeaseDuration))
+		if renewErr != nil {
+			stop()
+		}
+		renewed <- renewErr
+	}()
+
+	report, err = s.checkpoints.RunGC(runCtx, opts)
+	stop()
+	if renewErr := <-renewed; renewErr != nil {
+		err = errors.Join(err, renewErr)
+	}
+	if err != nil {
+		return report, true, err
+	}
+
+	// Suppress staggered replicas only after a completed sweep. A failed
+	// or canceled sweep leaves the follower eligible as soon as we release.
+	recordCtx, cancelRecord := context.WithTimeout(ctx, timeout)
+	defer cancelRecord()
+	err = leases.recordCheckpointGCInterval(recordCtx, active, max(time.Millisecond, cfg.Interval-time.Since(started)))
 	return report, true, err
+}
+
+func (s *PostgresFailoverLeaseStore) checkpointGCIntervalUnexpired(ctx context.Context) (bool, error) {
+	var stamp any
+	if s.Now != nil {
+		stamp = s.Now().UTC()
+	}
+	var unexpired bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+s.table+`
+		WHERE sandbox_id = $1 AND expires_at > COALESCE($2::timestamptz, clock_timestamp()))`,
+		checkpointGCIntervalID, stamp).Scan(&unexpired)
+	return unexpired, err
+}
+
+func (s *PostgresFailoverLeaseStore) recordCheckpointGCInterval(ctx context.Context, lease RelocationLease, ttl time.Duration) error {
+	var stamp any
+	if s.Now != nil {
+		stamp = s.Now().UTC()
+	}
+	// Renewals are joined, but the active lease could still have expired or
+	// changed hands. Lock and validate it in the statement that writes the
+	// interval lease, evaluating the database clock after taking the lock.
+	result, err := s.db.ExecContext(ctx, `WITH active AS MATERIALIZED (
+		SELECT source_node_id, controller_id, token, expires_at FROM `+s.table+`
+		WHERE sandbox_id = $2 AND token = $3 FOR UPDATE
+	), stamped AS MATERIALIZED (
+		SELECT *, COALESCE($4::timestamptz, clock_timestamp()) AS stamp FROM active
+	)
+	INSERT INTO `+s.table+` AS marker (sandbox_id, source_node_id, controller_id, token, acquired_at, expires_at)
+	SELECT $1, source_node_id, controller_id, token, stamp, stamp + ($5 * interval '1 microsecond')
+	FROM stamped WHERE expires_at > stamp
+	ON CONFLICT (sandbox_id) DO UPDATE SET
+		source_node_id = EXCLUDED.source_node_id, controller_id = EXCLUDED.controller_id,
+		token = EXCLUDED.token, acquired_at = EXCLUDED.acquired_at, expires_at = EXCLUDED.expires_at
+	WHERE marker.expires_at <= EXCLUDED.acquired_at`,
+		checkpointGCIntervalID, lease.SandboxID, lease.Token, stamp, ttl.Microseconds())
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n != 1 {
+		return ErrRelocationLeaseHeld
+	}
+	return err
 }
 
 func releaseCheckpointGCLease(ctx context.Context, leases *PostgresFailoverLeaseStore, lease RelocationLease) {
