@@ -371,7 +371,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			stop := context.AfterFunc(a.volumePublishCtx, cancel)
 			defer stop()
 			defer cancel()
-			ctx = a.withPublishedTCPRanges(run)
+			ctx = run
 		}
 		return a.suspensionCommand(ctx, q)
 	}

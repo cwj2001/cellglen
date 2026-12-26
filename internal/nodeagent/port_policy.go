@@ -143,6 +143,13 @@ func (a *Agent) withPublishedTCPRanges(ctx context.Context) context.Context {
 	return worker.WithPublishedTCPRanges(ctx, ranges)
 }
 
+func (a *Agent) withPublishedTCPRangesLocked(ctx context.Context) context.Context {
+	if a.directPeer == nil {
+		return ctx
+	}
+	return worker.WithPublishedTCPRanges(ctx, a.publishedTCPRangesLocked())
+}
+
 type publishedPortEngine interface {
 	UpdatePublishedPorts(context.Context, core.Instance, []uint16, []egress.PortRange) error
 }
@@ -161,7 +168,7 @@ func (a *Agent) reconcilePublishedPortsLocked(ctx context.Context) response {
 	var result response
 	for {
 		var key string
-		err := a.journal.db.QueryRowContext(ctx, "SELECT key FROM authority WHERE key GLOB 'publishTCP:*' AND key>? ORDER BY key LIMIT 1", cursor).Scan(&key)
+		err := a.journal.reader().QueryRowContext(ctx, "SELECT key FROM authority WHERE key GLOB 'publishTCP:*' AND key>? ORDER BY key LIMIT 1", cursor).Scan(&key)
 		if errors.Is(err, sql.ErrNoRows) {
 			return result
 		}
@@ -175,11 +182,14 @@ func (a *Agent) reconcilePublishedPortsLocked(ctx context.Context) response {
 			result = pending()
 			continue
 		}
-		i, phase, err := a.journal.cachedInstance(id)
+		i, phase, err := a.journal.instanceContext(ctx, id)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return pending()
 		}
-		if phase == "ready" || phase == "paused" {
+		switch {
+		case errors.Is(err, sql.ErrNoRows), bindingTerminal(phase):
+			// No live binding can need this publication.
+		case phase == "ready" || phase == "paused":
 			if i.ID != id || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) || a.egressIntegrityFencedLocked(id) {
 				result = pending()
 				continue
@@ -201,12 +211,21 @@ func (a *Agent) reconcilePublishedPortsLocked(ctx context.Context) response {
 			if a.policy.Version != version || a.closed {
 				return pending()
 			}
-			if err != nil {
+			if err != nil || a.egressIntegrityFencedLocked(id) {
 				result = pending()
 				continue
 			}
+		case phase == "hibernated" || phase == "remote-hibernated":
+			// There is no live slot to refresh. Keep a previously queued
+			// publication until the binding resumes or is retired.
+			continue
+		default:
+			// Being inactive is not proof that an unsettled binding has no
+			// namespace or won't return to a serving phase. Retry after it settles.
+			result = pending()
+			continue
 		}
-		if _, err := a.journal.db.Exec("DELETE FROM authority WHERE key=?", key); err != nil {
+		if _, err := a.journal.db.ExecContext(ctx, "DELETE FROM authority WHERE key=?", key); err != nil {
 			return pending()
 		}
 	}

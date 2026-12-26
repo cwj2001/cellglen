@@ -377,6 +377,9 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		}
 	}
 	a.active[i.ID] = true
+	if q.Operation == "resume" {
+		ctx = a.withPublishedTCPRangesLocked(ctx)
+	}
 	a.mu.Unlock()
 	defer func() {
 		if q.Operation == "resume" && resp.Instance != nil && resp.Instance.State == "running" {

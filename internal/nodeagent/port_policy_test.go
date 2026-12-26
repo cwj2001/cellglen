@@ -115,6 +115,88 @@ func TestDirectPeerPublishesLivePolicyAndRetriesUnfinishedSlots(t *testing.T) {
 	}
 }
 
+func TestPublishedPortsKeepUnsettledBindingsUntilReconciliation(t *testing.T) {
+	h := peerAdmissionHarness(t)
+	h.cfg.MaxInstances = 20
+	e := &publishingPeerEngine{admissionPeerEngine: admissionPeerEngine{h.engine}, updated: make(map[string][]egress.PortRange)}
+	a, err := New(h.cfg, e, h.resources)
+	mustOK(t, err)
+	h.agent = a
+	ctx := t.Context()
+	unsettled := []string{"queued", "starting", "creating", "rewind-pending", "suspension-pending", "removing", "cancelling", egressIntegrityUnknownPhase}
+	ids := make(map[string]string)
+	for _, phase := range append(slices.Clone(unsettled), "ready", "paused", "removed", "cancelled", "hibernated", "remote-hibernated") {
+		i, err := a.Create(ctx, h.request())
+		mustOK(t, err)
+		ids[phase] = i.ID
+	}
+	for phase, id := range ids {
+		_, err := a.journal.db.ExecContext(ctx, "UPDATE bindings SET phase=? WHERE id=?", phase, id)
+		mustOK(t, err)
+	}
+	absent, err := a.newID(false)
+	mustOK(t, err)
+	for _, id := range []string{ids["removed"], ids["cancelled"], absent, ids["hibernated"], ids["remote-hibernated"]} {
+		_, err := a.journal.db.ExecContext(ctx, "INSERT INTO authority VALUES(?, '')", "publishTCP:"+id)
+		mustOK(t, err)
+	}
+	hasMarker := func(id string) bool {
+		t.Helper()
+		var has bool
+		mustOK(t, a.journal.reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM authority WHERE key=?)", "publishTCP:"+id).Scan(&has))
+		return has
+	}
+	p := portPolicy(1, &HTTPPortPolicy{Mode: "allowlist", Ports: []int{9000}})
+	if err := a.ApplyPolicy(ctx, p); err == nil {
+		t.Fatal("acknowledged unsettled publication")
+	}
+	for _, phase := range unsettled {
+		id := ids[phase]
+		if !hasMarker(id) || e.updated[id] != nil {
+			t.Fatalf("unsettled %s lost publication authority or received a native update", phase)
+		}
+	}
+	for _, phase := range []string{"ready", "paused"} {
+		id := ids[phase]
+		if hasMarker(id) || !slices.Equal(e.updated[id], []egress.PortRange{{9000, 9000}}) {
+			t.Fatalf("serving %s was not reconciled", phase)
+		}
+	}
+	for _, id := range []string{ids["removed"], ids["cancelled"], absent} {
+		if hasMarker(id) || e.updated[id] != nil {
+			t.Fatal("terminal or absent binding retained publication authority")
+		}
+	}
+	for _, phase := range unsettled {
+		next := "ready"
+		if phase == "removing" || phase == "cancelling" || phase == egressIntegrityUnknownPhase {
+			next = "cancelled"
+		}
+		_, err := a.journal.db.ExecContext(ctx, "UPDATE bindings SET phase=? WHERE id=?", next, ids[phase])
+		mustOK(t, err)
+	}
+	clear(e.updated)
+	mustOK(t, a.ApplyPolicy(ctx, p))
+	for _, phase := range unsettled {
+		id := ids[phase]
+		wantUpdate := phase != "removing" && phase != "cancelling" && phase != egressIntegrityUnknownPhase
+		if hasMarker(id) || slices.Equal(e.updated[id], []egress.PortRange{{9000, 9000}}) != wantUpdate {
+			t.Fatalf("incorrect reconciliation after %s settled: %v", phase, e.updated[id])
+		}
+	}
+	for _, phase := range []string{"ready", "paused"} {
+		if e.updated[ids[phase]] != nil {
+			t.Fatalf("replayed finished %s slot", phase)
+		}
+	}
+	for _, phase := range []string{"hibernated", "remote-hibernated"} {
+		id := ids[phase]
+		if !hasMarker(id) || e.updated[id] != nil {
+			t.Fatalf("settled %s binding lost queued publication or received a native update", phase)
+		}
+	}
+}
+
 func TestDirectPeerPolicyCustodyHotUpdateAndRevocation(t *testing.T) {
 	h := peerAdmissionHarness(t)
 	h.cfg.HTTPPorts, h.cfg.PublicAppPorts = []int{8080, 8081}, []int{8080}

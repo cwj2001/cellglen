@@ -9,12 +9,15 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -532,6 +535,339 @@ func TestAgentNativeStepRewindInvalidatesStreams(t *testing.T) {
 		t.Fatal("stale stream survived rewind")
 	}
 	mustOK(t, s.Remove(t.Context(), i.ID))
+}
+
+type rewindPeerEngine struct {
+	*publishingPeerEngine
+	checkRunning func(context.Context) error
+	restore      func(context.Context) error
+}
+
+func (e *rewindPeerEngine) IsRunning(ctx context.Context, i core.Instance) (bool, error) {
+	if e.checkRunning != nil {
+		if err := e.checkRunning(ctx); err != nil {
+			return false, err
+		}
+	}
+	return e.admissionPeerEngine.IsRunning(ctx, i)
+}
+
+func (e *rewindPeerEngine) CaptureStepInPlace(ctx context.Context, i core.Instance, id string) (string, int64, error) {
+	ref, err := e.Capture(ctx, i, id)
+	return ref, 4096, err
+}
+
+func (e *rewindPeerEngine) RestoreStepInPlace(ctx context.Context, _ core.Instance, _ core.Storage, snap core.Snapshot) error {
+	if err := e.ProveSnapshot(ctx, snap); err != nil {
+		return err
+	}
+	return e.restore(ctx)
+}
+
+func openRewindPeer(t *testing.T, e *rewindPeerEngine) (*harness, *Agent) {
+	t.Helper()
+	h := peerAdmissionHarness(t)
+	h.cfg.HTTPPorts = []int{8080}
+	e.publishingPeerEngine = &publishingPeerEngine{admissionPeerEngine: admissionPeerEngine{h.engine}, updated: make(map[string][]egress.PortRange)}
+	a, err := New(h.cfg, e, h.resources)
+	mustOK(t, err)
+	h.agent = a
+	return h, a
+}
+
+func TestAgentRewindUsesReservedPublicationSnapshot(t *testing.T) {
+	checking := make(chan struct{})
+	restoring := make(chan []egress.PortRange, 1)
+	allowCheck := make(chan struct{})
+	var armed atomic.Bool
+	e := &rewindPeerEngine{
+		checkRunning: func(ctx context.Context) error {
+			if !armed.Swap(false) {
+				return nil
+			}
+			close(checking)
+			select {
+			case <-allowCheck:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+		restore: func(ctx context.Context) error {
+			restoring <- worker.PublishedTCPRangesFromContext(ctx)
+			return nil
+		},
+	}
+	h, a := openRewindPeer(t, e)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	i, err := a.Create(ctx, h.request())
+	mustOK(t, err)
+	id := rewindIdentity(i)
+	target := rewindTestCapture(t, a.rewind, id, "target")
+	armed.Store(true)
+	done := make(chan error, 1)
+	a.wg.Go(func() {
+		_, err := a.rewind.Rewind(ctx, RewindRequest{Identity: id, Step: target.Name})
+		done <- err
+	})
+	select {
+	case <-checking:
+	case <-ctx.Done():
+		t.Fatal("rewind did not reach liveness proof")
+	}
+	p := portPolicy(1, &HTTPPortPolicy{Mode: "allowlist"})
+	var pendingUpdate *Error
+	if err := a.ApplyPolicy(ctx, p); !errors.As(err, &pendingUpdate) || !pendingUpdate.Pending {
+		t.Fatalf("active restore was not retained for reconciliation: %v", err)
+	}
+	close(allowCheck)
+	select {
+	case err := <-done:
+		mustOK(t, err)
+	case <-ctx.Done():
+		t.Fatal("rewind did not complete")
+	}
+	select {
+	case got := <-restoring:
+		if !slices.Equal(got, []egress.PortRange{{8080, 8080}}) {
+			t.Fatalf("replacement lost its reserved publication snapshot: %v", got)
+		}
+	default:
+		t.Fatal("rewind did not dispatch the replacement")
+	}
+	mustOK(t, a.ApplyPolicy(ctx, p))
+	if got, ok := e.updated[i.ID]; !ok || got == nil || len(got) != 0 {
+		t.Fatalf("latest explicit empty publication not reconciled: %v, present=%t", got, ok)
+	}
+}
+
+func TestAgentRewindSQLiteCommitsDoNotBlockAgentOrOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase string
+		completion  bool
+		success     bool
+	}{
+		{name: "intent", phase: "ready", success: true},
+		{name: "failed_intent", phase: "ready"},
+		{name: "completion", phase: "rewind-pending", completion: true, success: true},
+		{name: "expiry_during_completion", phase: "rewind-pending", completion: true},
+		{name: "fence_during_completion", phase: "rewind-pending", completion: true},
+		{name: "node_fence_during_completion", phase: "rewind-pending", completion: true},
+		{name: "close_during_completion", phase: "rewind-pending", completion: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enterRestore, returnRestore := make(chan struct{}, 1), make(chan struct{})
+			e := &rewindPeerEngine{
+				restore: func(ctx context.Context) error {
+					enterRestore <- struct{}{}
+					if tc.completion {
+						select {
+						case <-returnRestore:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					return nil
+				},
+			}
+			h, a := openRewindPeer(t, e)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			i, err := a.Create(ctx, h.request())
+			mustOK(t, err)
+			id := rewindIdentity(i)
+			target := rewindTestCapture(t, a.rewind, id, "target")
+			rewindTestCapture(t, a.rewind, id, "current")
+			selected := guestproxy.TargetSelection(ctx, i.ID, i.AccessToken, core.EnvdPort)
+			_, transport, err := a.DataTarget(ctx, i.ID, i.AccessToken, core.EnvdPort)
+			mustOK(t, err)
+			stream, _, finish, err := transport.(*localDataTransport).registerStream(ctx, selected, false)
+			mustOK(t, err)
+			defer finish()
+			a.mu.Lock()
+			a.lastPruneAt = a.wallTime()
+			a.mu.Unlock()
+			if tc.name == "expiry_during_completion" {
+				// This test advances the serving clock, not the removal worker.
+				a.expiryWheel.Cancel(i.ID)
+				_, err := a.journal.db.ExecContext(ctx, "DELETE FROM deadlines WHERE id=?", i.ID)
+				mustOK(t, err)
+			}
+
+			result := make(chan error, 1)
+			releaseAgent := make(chan struct{})
+			release := sync.OnceFunc(func() { close(releaseAgent) })
+			defer release()
+			startRewind := func() {
+				a.wg.Go(func() {
+					_, err := a.rewind.Rewind(ctx, RewindRequest{Identity: id, Step: target.Name})
+					result <- err
+					<-releaseAgent
+				})
+			}
+			if tc.completion {
+				startRewind()
+				select {
+				case <-enterRestore:
+				case <-ctx.Done():
+					t.Fatal("rewind did not reach native restore")
+				}
+				// Fill the traffic cache with the now committed pending phase
+				// before leasing the writer for the completion cut.
+				_, _, err := a.journal.cachedInstance(i.ID)
+				mustOK(t, err)
+			}
+
+			writer, err := a.journal.db.BeginTx(ctx, nil)
+			mustOK(t, err)
+			defer writer.Rollback()
+			_, err = writer.ExecContext(ctx, "INSERT INTO authority VALUES('rewind-test-writer','held')")
+			mustOK(t, err)
+			waitForWriter := func(previous int64) {
+				t.Helper()
+				tick := time.NewTicker(time.Millisecond)
+				defer tick.Stop()
+				for a.journal.db.Stats().WaitCount == previous {
+					select {
+					case <-tick.C:
+					case <-ctx.Done():
+						t.Fatal("operation did not reach the blocked SQLite writer")
+					}
+				}
+			}
+			waiters := a.journal.db.Stats().WaitCount
+			if tc.completion {
+				close(returnRestore)
+			} else {
+				startRewind()
+			}
+			waitForWriter(waiters)
+			if !a.mu.TryLock() {
+				t.Fatal("rewind held Agent.mu while waiting for the SQLite writer")
+			}
+			_, problem := a.gateLocked(selected, i.Owner, false)
+			a.mu.Unlock()
+			if problem == nil || problem.Status != http.StatusConflict {
+				t.Fatalf("rewind admitted another stream while its commit was blocked: %v", problem)
+			}
+			ownership := make(chan bool, 1)
+			go func() { ownership <- a.ownsStepSnapshot(target.Artifact.Meta["engineRef"]) }()
+			select {
+			case owns := <-ownership:
+				if !owns {
+					t.Fatal("ownership read lost the committed step")
+				}
+			case <-ctx.Done():
+				t.Fatal("ownership read waited for the SQLite writer")
+			}
+			if tc.completion {
+				// Stream revocation is delivered by context.AfterFunc, not by
+				// the goroutine that commits the rewind intent.
+				select {
+				case <-stream.Done():
+				case <-ctx.Done():
+					t.Fatal("stream survived native replacement")
+				}
+				if cause := context.Cause(stream); !errors.Is(cause, errDataStreamRevoked) {
+					t.Fatalf("wrong revocation cause: %v", cause)
+				}
+			} else if cause := context.Cause(stream); cause != nil {
+				t.Fatalf("stream revoked before durable intent: %v", cause)
+			}
+
+			var fenced <-chan error
+			switch tc.name {
+			case "failed_intent":
+				_, err := writer.ExecContext(ctx, `CREATE TRIGGER reject_rewind BEFORE UPDATE OF phase ON bindings
+					WHEN NEW.phase='rewind-pending' BEGIN SELECT RAISE(ABORT,'rewind intent rejected'); END`)
+				mustOK(t, err)
+			case "expiry_during_completion":
+				setWallTime(a, i.ExpiresAt)
+			case "fence_during_completion":
+				fenceDone := make(chan error, 1)
+				fenced = fenceDone
+				waiters := a.journal.db.Stats().WaitCount
+				go func() {
+					a.mu.Lock()
+					defer a.mu.Unlock()
+					fenceDone <- a.fenceEgressIntegrityLocked(i.ID)
+				}()
+				waitForWriter(waiters)
+			case "node_fence_during_completion":
+				a.markSelfFenced()
+			case "close_during_completion":
+				closeDone := make(chan struct{})
+				go func() { _ = a.Close(); close(closeDone) }()
+				t.Cleanup(func() { <-closeDone })
+				select {
+				case <-a.lifeCtx.Done():
+				case <-ctx.Done():
+					t.Fatal("Close could not cancel rewind while the writer was blocked")
+				}
+			}
+			mustOK(t, writer.Commit())
+			select {
+			case err := <-result:
+				if (err == nil) != tc.success {
+					t.Fatalf("rewind result %v, success=%t", err, tc.success)
+				}
+			case <-ctx.Done():
+				t.Fatal("rewind did not settle after releasing the writer")
+			}
+			wantPhase, wantGeneration := tc.phase, uint64(0)
+			if tc.success {
+				wantPhase, wantGeneration = "ready", 1
+			}
+			if fenced != nil {
+				select {
+				case err := <-fenced:
+					mustOK(t, err)
+				case <-ctx.Done():
+					t.Fatal("integrity fence did not settle")
+				}
+				wantPhase = egressIntegrityUnknownPhase
+			}
+			_, phase, err := a.journal.instance(i.ID)
+			mustOK(t, err)
+			generation, err := a.rewind.Generation(i.ID)
+			mustOK(t, err)
+			var durable uint64
+			mustOK(t, a.journal.reader().QueryRowContext(ctx, "SELECT generation FROM step_catalogs WHERE sandbox_id=?", i.ID).Scan(&durable))
+			if phase != wantPhase || generation != wantGeneration || durable != wantGeneration {
+				t.Fatalf("phase=%q generation=%d durable=%d, want %q/%d", phase, generation, durable, wantPhase, wantGeneration)
+			}
+			if tc.name == "failed_intent" {
+				if stream.Err() != nil || len(enterRestore) != 0 {
+					t.Fatal("failed intent revoked streams or dispatched native restore")
+				}
+			} else {
+				select {
+				case <-stream.Done():
+				case <-ctx.Done():
+					t.Fatal("committed rewind intent did not revoke streams")
+				}
+				if cause := context.Cause(stream); !errors.Is(cause, errDataStreamRevoked) {
+					t.Fatalf("wrong revocation cause: %v", cause)
+				}
+			}
+			if fenced != nil {
+				// Agent.Close joins registered streams, including revoked ones.
+				finish()
+				release()
+				h.stop()
+				reopened, err := New(h.cfg, e, h.resources)
+				mustOK(t, err)
+				h.agent = reopened
+				if !reopened.ownsStepSnapshot(target.Artifact.Meta["engineRef"]) {
+					t.Fatal("integrity fence discarded the pending step on restart")
+				}
+				if _, _, err := reopened.DataTarget(ctx, i.ID, i.AccessToken, core.EnvdPort); err == nil {
+					t.Fatal("restarted integrity-fenced sandbox served traffic")
+				}
+			}
+		})
+	}
 }
 
 var _ worker.StepRewindEngine = (*nativeStepEngine)(nil)
