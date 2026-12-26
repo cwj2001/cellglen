@@ -97,6 +97,14 @@ func (r *observationResourceReader) configureDiskMonitor(m *diskDomainMonitor) {
 	r.disk = m
 }
 
+func (r *observationResourceReader) configureStateDir(path string) error {
+	return r.linux.configureStateDir(path)
+}
+
+func (r *observationResourceReader) closeStateDir() error {
+	return r.linux.closeStateDir()
+}
+
 func (r *observationResourceReader) validate(id RunIdentity, executable string) (executableIdentity, error) {
 	return r.linux.validate(id, executable)
 }
@@ -113,6 +121,9 @@ func (r *observationResourceReader) sample(now time.Time, runs map[string]*start
 		r.cpuCount = 0
 		r.quotas = nil
 		return frame
+	}
+	if err := r.linux.sampleStateDir(&frame); err != nil {
+		return invalid(err.Error())
 	}
 	if err := r.linux.validateSelfScope(); err != nil {
 		return invalid(err.Error())

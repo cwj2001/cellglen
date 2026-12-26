@@ -206,7 +206,6 @@ func TestKeyedCreateLostResponseKeepsOwner(t *testing.T) {
 					t.Fatal(err)
 				}
 				post("key", `{ }`, 409)
-				post("other", `{}`, 503) // An unresolved owner is not a FIFO eviction candidate.
 				incarnation := owner.info.Owner.Incarnation
 				owner.info.Owner.Incarnation = "replacement"
 				post("key", `{}`, 503)
@@ -339,7 +338,7 @@ func TestKeyedTerminalFailureRetention(t *testing.T) {
 	if failed.calls != 2 {
 		t.Fatal("terminal replay dispatched a new operation")
 	}
-	post("third", `{}`, 502) // Only completed flights can make room.
+	post("third", `{}`, 502) // Evict the oldest completion even though it was replayed.
 	failed.failure = nil
 	post("first", `{}`, 201)
 	post("third", `{}`, 502)
@@ -353,17 +352,16 @@ func TestKeyedAmbiguityRequiresAuthoritativeSettlement(t *testing.T) {
 	node.config.Address = "https://node.example"
 	failed := &failingKeyedNode{Service: service, failure: io.ErrUnexpectedEOF}
 	node.service = failed
-	s.idempotency.maxEntries = 1
 	now := time.Now()
 	s.idempotency.now = func() time.Time { return now }
-	post := func(key string) int { return keyedCreate(t.Context(), s, "/sandboxes", key, `{}`).Code }
+	post := func(body string) int { return keyedCreate(t.Context(), s, "/sandboxes", "bound", body).Code }
 	for _, err := range []error{io.ErrUnexpectedEOF, &nodeagent.Error{Code: "execution_failed", Started: true, Cleaned: true}, &nodeagent.Error{Code: "execution_failed", Pending: true, Cleaned: true}} {
 		failed.failure = err
-		if post("bound") != 502 {
+		if post(`{}`) != 502 {
 			t.Fatal("unexpected uncertain dispatch status")
 		}
-		now = now.Add(time.Hour)
-		if post("other") != 503 {
+		now = now.Add(time.Hour - time.Nanosecond)
+		if post(`{ }`) != 409 {
 			t.Fatal("unverified disposition released the bound key")
 		}
 	}
@@ -372,12 +370,12 @@ func TestKeyedAmbiguityRequiresAuthoritativeSettlement(t *testing.T) {
 	}
 	node.info.Owner.Incarnation, node.info.Heartbeat.Incarnation = "new-birth", "new-birth"
 	node.info.RouteTag = core.ExecutionRouteTag(node.config.ID, "new-birth", s.router.cluster)
-	if post("bound") != 503 || failed.calls != 3 {
+	if post(`{}`) != 503 || failed.calls != 3 {
 		t.Fatal("retry dispatched on a replacement incarnation")
 	}
 	now = now.Add(10 * time.Minute)
 	failed.failure = nil
-	if post("other") != 201 {
+	if post(`{ }`) != 201 {
 		t.Fatal("confirmed incarnation replacement pinned the key forever")
 	}
 }
@@ -408,7 +406,7 @@ func TestKeyedPostgresTerminalFailureRetention(t *testing.T) {
 		FROM cellglen_create_idempotency WHERE key='first'`).Scan(&retained); err != nil || !retained || calls.Load() != 1 {
 		t.Fatalf("terminal owner replay: retained=%t calls=%d err=%v", retained, calls.Load(), err)
 	}
-	if _, err := db.Exec(`UPDATE cellglen_create_idempotency SET expires_at=now() WHERE key='first'`); err != nil {
+	if _, err := db.Exec(`UPDATE cellglen_create_idempotency SET expires_at=now(), retain_until=now() WHERE key='first'`); err != nil {
 		t.Fatal(err)
 	}
 	post("second", body, 502)
@@ -449,7 +447,7 @@ func TestPostgresBoundCreateLeaseTakeover(t *testing.T) {
 	if err := c.finishPostgres(ctx, retry, "second"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.pg.Exec(`UPDATE cellglen_create_idempotency SET expires_at=now() WHERE key='bound'`); err != nil {
+	if _, err := c.pg.Exec(`UPDATE cellglen_create_idempotency SET expires_at=now(), retain_until=now() WHERE key='bound'`); err != nil {
 		t.Fatal(err)
 	}
 	fresh := &createEntry{key: e.key}

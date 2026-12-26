@@ -88,6 +88,16 @@ func (p StartupOverflowConfig) overTarget(oldestDeadline time.Time) bool {
 
 var ErrResourceUnavailable = errors.New("node resources unavailable")
 
+const (
+	unconditionalStateReserveBytes  int64 = 64 << 20
+	unconditionalStateReserveInodes int64 = 1024
+	stateReserveReason                    = "state filesystem below 64MiB/1024-inode safety reserve"
+)
+
+func stateReserveLow(bytes, freeInodes, totalInodes int64) bool {
+	return bytes < unconditionalStateReserveBytes || totalInodes > 0 && freeInodes < unconditionalStateReserveInodes
+}
+
 type resourceFrame struct {
 	at                time.Time
 	capacity, freeCPU int64 // milliCPU, already excluding unreserved busy work
@@ -98,11 +108,21 @@ type resourceFrame struct {
 	reason            string
 	current, previous *linuxSnapshot
 	physicalCapacity  int64
+	stateAvailBytes   int64
+	stateFreeInodes   int64
+	stateTotalInodes  int64
+	stateObserved     bool
 }
 type resourceReader interface {
 	sample(time.Time, map[string]*startingRun) resourceFrame
 	validate(RunIdentity, string) (executableIdentity, error)
 }
+
+type stateDirectorySampler interface {
+	configureStateDir(string) error
+	closeStateDir() error
+}
+
 type startingRun struct {
 	identity   RunIdentity
 	executable string
@@ -187,6 +207,8 @@ type NodeResources struct {
 	unconsumedDiskBytes     int64
 	unconsumedDiskInodes    int64
 	ledgerErr               error // latched on write/recovery failures; admission never queries diagnostics
+	ledgerErrRecoverable    bool
+	ledgerErrSeq            uint64
 	observeLedgerErr        error // transient read-only probe error; self-heals on next healthy observe() tick
 	stop                    chan struct{}
 	stopped                 chan struct{}
@@ -197,14 +219,21 @@ type NodeResources struct {
 	ownerClosed             bool
 }
 
-// Called under mu or during exclusive recovery. Keep the original assignment
-// semantics, but report only the transition to fenced admission.
+// Called under mu or during exclusive recovery. A storage failure must never
+// make an already structural failure recoverable.
 func (n *NodeResources) latchLedgerErrLocked(err error) {
 	if err == nil {
 		return
 	}
+	n.ledgerErrSeq++
+	full := IsStorageFullError(err)
 	if n.ledgerErr == nil {
 		slog.Warn("node resource ledger unavailable; admission fenced", "error", err)
+		n.ledgerErrRecoverable = full
+	} else if !full {
+		n.ledgerErrRecoverable = false
+	} else if !n.ledgerErrRecoverable {
+		return
 	}
 	n.ledgerErr = err
 }
@@ -424,10 +453,16 @@ func openNodeResources(c NodeResourceConfig, reader resourceReader, cadence time
 		if !opened {
 			n.closeRuntimeCPU()
 			n.closeDiskQuota()
+			n.closeStateDir()
 		}
 	}()
 	if err := privateDir(c.StateDir); err != nil {
 		return nil, err
+	}
+	if sampler, ok := reader.(stateDirectorySampler); ok {
+		if err := sampler.configureStateDir(c.StateDir); err != nil {
+			return nil, err
+		}
 	}
 	var initialDiskFrame diskFrame
 	if c.Disk != nil {
@@ -740,42 +775,113 @@ func (n *NodeResources) observe() {
 			return
 		case <-timer.C:
 		}
-		n.mu.Lock()
-		select {
-		case <-n.stop:
-			n.mu.Unlock()
-			return
-		default:
-		}
-		runs := maps.Clone(n.starting)
-		seq, bytes, inodes := n.diskCommitSeq, n.diskCommitBytes, n.diskCommitInodes
-		n.mu.Unlock()
-
-		frame := n.reader.sample(time.Now(), runs)
-		var pool, charge int64
-		probeErr := n.readHandle().QueryRow("SELECT pool,COALESCE((SELECT charged FROM resident LIMIT 1),0) FROM policy WHERE id=1").Scan(&pool, &charge)
-		if probeErr == nil && n.cfg.Disk != nil {
-			probeErr = n.readHandle().QueryRow("SELECT pool_bytes FROM disk_policy WHERE id=1").Scan(&pool)
-		}
-
-		n.mu.Lock()
-		if n.diskCommitSeq != seq {
-			frame.disk.availBytes = max(0, frame.disk.availBytes-(n.diskCommitBytes-bytes))
-			frame.disk.freeInodes = max(0, frame.disk.freeInodes-(n.diskCommitInodes-inodes))
-		}
-		n.frame = frame.withoutDepartedRuns(n.starting, runs)
-		n.observeLedgerErr = probeErr
-		n.publishCapacityLocked()
-		n.drainLocked()
-		n.startupMu.Lock()
-		n.startupCapacity = frame.capacity
-		if n.startupCapacity <= 0 {
-			n.startupCapacity = max(1, n.cfg.StartupCPUMilliPerVCPU)
-		}
-		n.drainStartupLocked()
-		n.startupMu.Unlock()
-		n.mu.Unlock()
+		n.observeSample()
 	}
+}
+
+func (n *NodeResources) observeSample() {
+	n.mu.Lock()
+	select {
+	case <-n.stop:
+		n.mu.Unlock()
+		return
+	default:
+	}
+	runs := maps.Clone(n.starting)
+	seq, bytes, inodes := n.diskCommitSeq, n.diskCommitBytes, n.diskCommitInodes
+	ledgerSeq := n.ledgerErrSeq
+	checkWriter := n.ledgerErrRecoverable && len(n.claims) == 0 && len(n.removing) == 0
+	n.mu.Unlock()
+
+	frame := n.reader.sample(time.Now(), runs)
+	var pool, charge int64
+	probeErr := n.readHandle().QueryRow("SELECT pool,COALESCE((SELECT charged FROM resident LIMIT 1),0) FROM policy WHERE id=1").Scan(&pool, &charge)
+	if probeErr == nil && n.cfg.Disk != nil {
+		probeErr = n.readHandle().QueryRow("SELECT pool_bytes FROM disk_policy WHERE id=1").Scan(&pool)
+	}
+	var charges ledgerCharges
+	var healthErr error
+	checkWriter = checkWriter && probeErr == nil && frame.stateObserved &&
+		!stateReserveLow(frame.stateAvailBytes, frame.stateFreeInodes, frame.stateTotalInodes)
+	if checkWriter {
+		charges, healthErr = n.probeLedgerWriter()
+	}
+
+	n.mu.Lock()
+	if n.diskCommitSeq != seq {
+		frame.disk.availBytes = max(0, frame.disk.availBytes-(n.diskCommitBytes-bytes))
+		frame.disk.freeInodes = max(0, frame.disk.freeInodes-(n.diskCommitInodes-inodes))
+	}
+	n.frame = frame.withoutDepartedRuns(n.starting, runs)
+	n.observeLedgerErr = probeErr
+	if n.ledgerErrRecoverable && n.ledgerErrSeq == ledgerSeq {
+		if probeErr != nil {
+			n.latchLedgerErrLocked(probeErr)
+		} else if healthErr != nil {
+			n.latchLedgerErrLocked(healthErr)
+		} else if checkWriter && len(n.claims) == 0 && len(n.removing) == 0 && charges.coveredBy(n) {
+			n.ledgerErr, n.ledgerErrRecoverable = nil, false
+			slog.Info("node resource ledger recovered after disk space reclaimed; admission reopened")
+		}
+	}
+	n.publishCapacityLocked()
+	n.drainLocked()
+	n.startupMu.Lock()
+	n.startupCapacity = frame.capacity
+	if n.startupCapacity <= 0 {
+		n.startupCapacity = max(1, n.cfg.StartupCPUMilliPerVCPU)
+	}
+	n.drainStartupLocked()
+	n.startupMu.Unlock()
+	n.mu.Unlock()
+}
+
+type ledgerCharges struct {
+	memory, diskBytes, diskInodes, cacheBytes, cacheInodes int64
+	unconsumedBytes, unconsumedInodes                      int64
+}
+
+// Never drop a retained charge on ambiguous settlement. Reopen only when the
+// existing accounting already covers the durable commitment in every domain.
+func (c ledgerCharges) coveredBy(n *NodeResources) bool {
+	return c.memory <= n.committed && c.diskBytes <= n.committedDiskBytes && c.diskInodes <= n.committedDiskInodes &&
+		c.cacheBytes <= n.committedCacheBytes && c.cacheInodes <= n.committedCacheInodes &&
+		c.unconsumedBytes <= n.unconsumedDiskBytes && c.unconsumedInodes <= n.unconsumedDiskInodes
+}
+
+func (n *NodeResources) probeLedgerWriter() (ledgerCharges, error) {
+	var c ledgerCharges
+	err := n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
+		if err := tx.QueryRow("SELECT COALESCE(SUM(charged),0) FROM resident").Scan(&c.memory); err != nil {
+			return err
+		}
+		if n.cfg.Disk != nil {
+			var diskBytes, diskInodes, cacheBytes, cacheInodes int64
+			if err := tx.QueryRow(`SELECT COALESCE(SUM(disk_bytes),0),COALESCE(SUM(disk_inodes),0),
+				COALESCE(SUM(disk_bytes-allocated_bytes),0),COALESCE(SUM(disk_inodes-allocated_inodes),0)
+				FROM disk_resident`).Scan(&c.diskBytes, &c.diskInodes, &diskBytes, &diskInodes); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(`SELECT COALESCE(SUM(bytes),0),COALESCE(SUM(inodes),0),
+				COALESCE(SUM(bytes-allocated_bytes),0),COALESCE(SUM(inodes-allocated_inodes),0)
+				FROM disk_cache`).Scan(&c.cacheBytes, &c.cacheInodes, &cacheBytes, &cacheInodes); err != nil {
+				return err
+			}
+			c.unconsumedBytes = saturatingAdd(diskBytes, cacheBytes)
+			c.unconsumedInodes = saturatingAdd(diskInodes, cacheInodes)
+		}
+		_, err := tx.Exec(`INSERT INTO metadata(key,value) VALUES('ledger_health_seq','1')
+			ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`)
+		return err
+	})
+	return c, err
+}
+
+func (n *NodeResources) closeStateDir() error {
+	if sampler, ok := n.reader.(stateDirectorySampler); ok {
+		return sampler.closeStateDir()
+	}
+	return nil
 }
 
 func (n *NodeResources) Close() error {
@@ -805,7 +911,7 @@ func (n *NodeResources) Close() error {
 		if n.readDB != nil {
 			n.closeErr = n.readDB.Close()
 		}
-		n.closeErr = errors.Join(n.closeErr, n.closeRuntimeCPU(), n.closeDiskQuota(), n.db.Close(), n.lock.Close())
+		n.closeErr = errors.Join(n.closeErr, n.closeRuntimeCPU(), n.closeDiskQuota(), n.closeStateDir(), n.db.Close(), n.lock.Close())
 	})
 	return n.closeErr
 }
@@ -1047,6 +1153,9 @@ func (w *resourceWaiter) memoryDebit(charged int64) int64 {
 }
 
 func (n *NodeResources) hardLimitLocked(w *resourceWaiter) error {
+	if n.frame.stateObserved && stateReserveLow(n.frame.stateAvailBytes, n.frame.stateFreeInodes, n.frame.stateTotalInodes) {
+		return fmt.Errorf("%w: %s", ErrResourceUnavailable, stateReserveReason)
+	}
 	r := w.credit
 	if w.memory-r.charge > n.cfg.MemoryPoolBytes-n.committed {
 		return fmt.Errorf("%w: resident maximum RAM commitments fill assigned pool", ErrResourceUnavailable)
@@ -1653,6 +1762,8 @@ func (n *NodeResources) admissionWithDisk(s *capacitySnapshot, cpuMilli, memoryB
 		a.Reason = "CPU observation stale"
 	case s.pool > s.memoryTotal-systemReserveBytes:
 		a.Reason = "assigned memory limit shrank below persisted pool; existing promises retained, no new grants"
+	case s.stateObserved && stateReserveLow(s.stateAvailBytes, s.stateFreeInodes, s.stateTotalInodes):
+		a.Reason = stateReserveReason
 	case s.diskEnabled && !s.diskFrame.observed:
 		a.Reason = "node disk observation unavailable"
 	case s.diskEnabled && diskLimitShrank(&s.diskConfig, s.diskFrame):
@@ -1723,6 +1834,8 @@ func (n *NodeResources) Status() NodeResourceStatus {
 		s.Reason = "CPU observation stale"
 	} else if n.cfg.MemoryPoolBytes > n.frame.memoryTotal-systemReserveBytes {
 		s.Reason = "assigned memory limit shrank below persisted pool; existing promises retained, no new grants"
+	} else if n.frame.stateObserved && stateReserveLow(n.frame.stateAvailBytes, n.frame.stateFreeInodes, n.frame.stateTotalInodes) {
+		s.Reason = stateReserveReason
 	} else if n.cfg.Disk != nil && !n.frame.disk.observed {
 		s.Reason = "node disk observation unavailable"
 	} else if n.cfg.Disk != nil && diskLimitShrank(n.cfg.Disk, n.frame.disk) {

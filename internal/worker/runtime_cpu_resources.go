@@ -470,6 +470,7 @@ func (n *NodeResources) runtimeCPUUnknownLocked(sid string, cause error) error {
 	delta, err := n.promoteRuntimeCPUCharge(sid, runtimeCPUCustodyUnknownReason)
 	n.committed += delta
 	n.latchLedgerErrLocked(errors.Join(cause, err))
+	n.ledgerErrRecoverable = false
 	n.publishCapacityLocked()
 	return n.ledgerErr
 }
@@ -477,12 +478,14 @@ func (n *NodeResources) runtimeCPUUnknownLocked(sid string, cause error) error {
 func (n *NodeResources) runtimeCPUUnknown(sid string, cause error) error {
 	n.mu.Lock()
 	n.latchLedgerErrLocked(cause)
+	n.ledgerErrRecoverable = false
 	n.publishCapacityLocked()
 	n.mu.Unlock()
 	delta, err := n.promoteRuntimeCPUCharge(sid, runtimeCPUCustodyUnknownReason)
 	n.mu.Lock()
 	n.committed += delta
 	n.latchLedgerErrLocked(errors.Join(cause, err))
+	n.ledgerErrRecoverable = false
 	n.publishCapacityLocked()
 	err = n.ledgerErr
 	n.mu.Unlock()

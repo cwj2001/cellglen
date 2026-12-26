@@ -23,6 +23,9 @@ type capacitySnapshot struct {
 	cadence                                time.Duration
 	epoch                                  string
 	frameReason                            string
+	stateAvailBytes, stateFreeInodes       int64
+	stateTotalInodes                       int64
+	stateObserved                          bool
 	ledgerUnavailable                      bool
 	diskEnabled                            bool
 	diskConfig                             DiskQuotaConfig
@@ -52,7 +55,9 @@ func (n *NodeResources) capacityLocked() capacitySnapshot {
 		claims: int64(len(n.claims)), waiting: len(n.queue),
 		policy: n.cfg.MemoryPolicy, pool: n.cfg.MemoryPoolBytes,
 		cadence: n.cadence, epoch: n.placementEpoch,
-		frameReason:       n.frame.reason,
+		frameReason:     n.frame.reason,
+		stateAvailBytes: n.frame.stateAvailBytes, stateFreeInodes: n.frame.stateFreeInodes,
+		stateTotalInodes: n.frame.stateTotalInodes, stateObserved: n.frame.stateObserved,
 		ledgerUnavailable: n.ledgerErr != nil || n.observeLedgerErr != nil,
 	}
 	if n.frame.err != nil {
@@ -125,6 +130,35 @@ func (n *NodeResources) ObservePlacementCapacity(parent context.Context) Placeme
 func (n *NodeResources) ObserveCapacity(parent context.Context) diagnostics.Capacity {
 	s, _ := n.observeCapacity(parent)
 	return s
+}
+
+// PhysicalMemoryObservation excludes the system reserve and in-flight startup
+// forecasts, but not static resident reservations already reflected in physical use.
+type PhysicalMemoryObservation struct {
+	TotalAllocatableBytes int64
+	AvailableBytes        int64
+}
+
+// ObservePhysicalMemory reads sampled host/cgroup memory without locking or doing I/O.
+func (n *NodeResources) ObservePhysicalMemory(ctx context.Context) (PhysicalMemoryObservation, bool) {
+	if n == nil || ctx.Err() != nil {
+		return PhysicalMemoryObservation{}, false
+	}
+	s := n.capacitySnapshot.Load()
+	if s == nil || s.at.IsZero() || s.frameReason != "" || time.Since(s.at) > 3*s.cadence {
+		return PhysicalMemoryObservation{}, false
+	}
+	select {
+	case <-n.stop:
+		return PhysicalMemoryObservation{}, false
+	default:
+	}
+	total := s.memoryTotal - systemReserveBytes
+	if total <= 0 {
+		return PhysicalMemoryObservation{}, false
+	}
+	available := max(int64(0), min(total, saturatingSub(s.memory-systemReserveBytes, s.pending)))
+	return PhysicalMemoryObservation{TotalAllocatableBytes: total, AvailableBytes: available}, true
 }
 
 // observeCapacity also returns the immutable, concurrency-safe diagnostic DB handle.
@@ -205,6 +239,8 @@ retry:
 		s.Availability, s.ReasonCode = "partial", "resource_stale"
 	case cached.pool > cached.memoryTotal-systemReserveBytes:
 		s.Availability, s.ReasonCode = "partial", "memory_limit_shrank"
+	case cached.stateObserved && stateReserveLow(cached.stateAvailBytes, cached.stateFreeInodes, cached.stateTotalInodes):
+		s.Availability, s.ReasonCode = "partial", "disk_limit_shrank"
 	case cached.diskEnabled && !cached.diskFrame.observed:
 		s.Availability, s.ReasonCode = "partial", "resource_unavailable"
 	case cached.diskEnabled && diskLimitShrank(&cached.diskConfig, cached.diskFrame):

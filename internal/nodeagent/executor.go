@@ -205,6 +205,8 @@ func (a *Agent) clearActiveLocked(sid, related string, restore bool) {
 type removalWait struct {
 	done   chan struct{}
 	result response
+	// An emergency removal may not yet have a durable intent to authenticate replays.
+	digest string
 }
 
 func (a *Agent) observeOperation(op observability.Operation, start time.Time, out *response) {
@@ -488,6 +490,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	if dg == "" {
 		dg = digestPayload(encodedCommand)
 	}
+	removing := q.Operation == "remove" || q.Operation == "removeSnapshot"
+	if wait := a.removals[q.Key]; wait != nil && wait.digest != "" && dg != wait.digest {
+		a.mu.Unlock()
+		return refused("operation_conflict")
+	}
 	var oldDigest, oldPhase string
 	var oldResult []byte
 	e := a.journal.reader().QueryRow("SELECT digest,phase,result FROM operations WHERE key=?", q.Key).Scan(&oldDigest, &oldPhase, &oldResult)
@@ -550,12 +557,20 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return out
 		}
-		// The intent/digest above authenticates this replay, including a
-		// foreground Remove racing the expiry worker's identical command.
+	} else if !errors.Is(e, sql.ErrNoRows) {
+		a.mu.Unlock()
+		return pending()
+	}
+	if removing {
+		// The durable intent or the emergency admission above authenticates
+		// exact replays; they join even when the first journal write failed.
 		if wait, running := a.removals[q.Key]; running {
 			if wait == nil {
-				wait = &removalWait{done: make(chan struct{})}
+				wait = &removalWait{}
 				a.removals[q.Key] = wait
+			}
+			if wait.done == nil {
+				wait.done = make(chan struct{})
 			}
 			a.mu.Unlock()
 			select {
@@ -565,9 +580,6 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				return pending()
 			}
 		}
-	} else if !errors.Is(e, sql.ErrNoRows) {
-		a.mu.Unlock()
-		return pending()
 	}
 	var i core.Instance
 	var s core.Snapshot
@@ -1363,22 +1375,25 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	}
 	j := a.journal
 	var commitErr error
+	reserved := false
 	if j.commitAdmission != nil {
 		prepareAdmission()
-		tx, beginErr := j.db.Begin()
-		if beginErr != nil {
-			a.mu.Unlock()
-			return pending()
+		var tx *sql.Tx
+		tx, commitErr = j.db.Begin()
+		if commitErr == nil {
+			commitErr = writeAdmission(tx)
+			if commitErr == nil {
+				reserve()
+				reserved = true
+				commitErr = j.commitAdmission(tx)
+			}
+			if commitErr != nil {
+				_ = tx.Rollback()
+			}
 		}
-		if writeAdmission(tx) != nil {
-			_ = tx.Rollback()
-			a.mu.Unlock()
-			return pending()
-		}
-		reserve()
-		commitErr = j.commitAdmission(tx)
 	} else {
 		reserve()
+		reserved = true
 		admitCh := make(chan struct{})
 		if j.admittingKeys == nil {
 			j.admittingKeys = make(map[string]journalAdmission)
@@ -1403,7 +1418,27 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		}
 		close(admitCh)
 	}
+	op := admittedOperation{
+		storage: storage, imported: imported, importedPhase: importedPhase, credentials: validatedDynamicCreds,
+		related: related, phase: phase, accepted: accepted, demand: demand,
+	}
+	if removing && worker.IsStorageFullError(commitErr) {
+		if !reserved {
+			reserve()
+		}
+		if a.removals == nil {
+			a.removals = make(map[string]*removalWait)
+		}
+		a.removals[q.Key] = &removalWait{digest: dg}
+		op.writeRemovalAdmission = writeAdmission
+		a.mu.Unlock()
+		return a.runAdmitted(context.WithoutCancel(ctx), q, i, s, op)
+	}
 	if commitErr != nil {
+		if !reserved {
+			a.mu.Unlock()
+			return pending()
+		}
 		if async {
 			a.releaseQueuedLocked(demand)
 		}
@@ -1446,7 +1481,6 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		a.starts.beginStarting(demand)
 		a.publishPlacementGateLocked()
 	}
-	removing := q.Operation == "remove" || q.Operation == "removeSnapshot"
 	if removing {
 		if a.removals == nil {
 			a.removals = make(map[string]*removalWait)
@@ -1454,10 +1488,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		a.removals[q.Key] = nil
 	}
 	a.mu.Unlock()
-	return a.runAdmitted(ctx, q, i, s, admittedOperation{
-		storage: storage, imported: imported, importedPhase: importedPhase, credentials: validatedDynamicCreds,
-		related: related, phase: phase, accepted: accepted, demand: demand,
-	})
+	return a.runAdmitted(ctx, q, i, s, op)
 }
 
 type admittedOperation struct {
@@ -1468,6 +1499,9 @@ type admittedOperation struct {
 	credentials    []egressbroker.DynamicRoute
 	related, phase string
 	accepted       response
+	// Only a storage-full admission failure can postpone the durable removal
+	// intent until after native cleanup. Settlement commits both together.
+	writeRemovalAdmission func(*sql.Tx) error
 }
 
 // Both synchronous admission and the durable queued -> starting handoff own
@@ -1587,7 +1621,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	case "refresh":
 		err = a.engine.SyncCredentials(run, i, storage)
 	case "remove":
-		if phase == "ready" {
+		// Emergency teardown must not spend the unlink budget waiting for
+		// a guest that may itself be stalled by the exhausted filesystem.
+		if phase == "ready" && op.writeRemovalAdmission == nil {
 			a.quiesceSandboxVolumes(run, i, true)
 		}
 		err = a.engine.Remove(run, i)
@@ -1707,7 +1743,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	out.CaptureEvidence = captureEvidence
 	out.CaptureRuntimeRequired = captureRuntimeRequired
 	var (
-		needWitness = err == nil || (q.Operation == "capture" && ref != "")
+		needWitness = op.writeRemovalAdmission == nil && (err == nil || (q.Operation == "capture" && ref != ""))
 		w           completionWitness
 		witnessErr  error
 		captured    *capturedCheckpoint
@@ -1751,6 +1787,11 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	}
 	validatedLifetime := false
 	finalize := func(tx *sql.Tx) error {
+		if op.writeRemovalAdmission != nil {
+			if err := op.writeRemovalAdmission(tx); err != nil {
+				return err
+			}
+		}
 		if needWitness && starting {
 			if validationErr := a.validateCompletionLifetimeInTx(tx, q, w); validationErr != nil {
 				return validationErr
@@ -1889,6 +1930,10 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		return dbErr
 	}
 	finalErr := witnessErr
+	if op.writeRemovalAdmission != nil && err != nil {
+		// Keep all journal custody for a retry if native absence was not proved.
+		finalErr = err
+	}
 	if finalErr == nil {
 		writeCtx := phasetrace.WithRecorder(context.Background(), phasetrace.FromContext(ctx))
 		finalErr = j.batcher.Do(writeCtx, j.db, finalize)
@@ -1915,7 +1960,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		a.finishStartupLocked(sid)
 	}
 	if removing {
-		if wait := a.removals[q.Key]; wait != nil {
+		if wait := a.removals[q.Key]; wait != nil && wait.done != nil {
 			wait.result = out
 			if finalErr != nil {
 				wait.result = accepted

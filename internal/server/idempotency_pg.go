@@ -25,8 +25,15 @@ func (c *idempotencyStore) initPostgres(ctx context.Context, db *sql.DB) error {
 			ADD COLUMN IF NOT EXISTS owner_node_id TEXT NOT NULL DEFAULT '',
 			ADD COLUMN IF NOT EXISTS owner_incarnation TEXT NOT NULL DEFAULT '',
 			ADD COLUMN IF NOT EXISTS sandbox_id TEXT NOT NULL DEFAULT '',
-			ADD COLUMN IF NOT EXISTS operation_id TEXT NOT NULL DEFAULT '';
-		CREATE INDEX IF NOT EXISTS cellglen_create_idempotency_expiry ON cellglen_create_idempotency (expires_at)`)
+			ADD COLUMN IF NOT EXISTS operation_id TEXT NOT NULL DEFAULT '',
+			ADD COLUMN IF NOT EXISTS retain_until TIMESTAMPTZ;
+		UPDATE cellglen_create_idempotency
+		SET retain_until = CASE WHEN state = 'completed' OR owner_node_id = '' THEN expires_at
+			ELSE GREATEST(expires_at, now() + interval '1 hour') END
+		WHERE retain_until IS NULL;
+		DROP INDEX IF EXISTS cellglen_create_idempotency_expiry;
+		CREATE INDEX IF NOT EXISTS cellglen_create_idempotency_reap_idx
+			ON cellglen_create_idempotency (retain_until) WHERE retain_until IS NOT NULL`)
 	if err == nil {
 		c.pg = db
 	}
@@ -38,19 +45,24 @@ func (c *idempotencyStore) initPostgres(ctx context.Context, db *sql.DB) error {
 func (c *idempotencyStore) claimPostgres(ctx context.Context, e *createEntry, token string, ttl time.Duration) (bool, error) {
 	var poll *time.Ticker
 	for {
-		// An expired worker lease transfers the claim, never the execution
-		// identity. Only an expired completed response starts a new lifetime.
-		err := c.pg.QueryRowContext(ctx, `INSERT INTO cellglen_create_idempotency AS old (key, fingerprint, state, status, trace, expires_at)
-			VALUES ($1, $2, 'pending', 0, $3, now() + $4 * interval '1 millisecond')
+		// A retained binding transfers only the claim, never the execution
+		// identity. A retry near the retention cutoff must not be reaped
+		// while active, but does not get a new full retention window.
+		err := c.pg.QueryRowContext(ctx, `INSERT INTO cellglen_create_idempotency AS old (key, fingerprint, state, status, trace, expires_at, retain_until)
+			VALUES ($1, $2, 'pending', 0, $3, now() + $4 * interval '1 millisecond', now() + $5 * interval '1 millisecond')
 			ON CONFLICT (key) DO UPDATE SET fingerprint = EXCLUDED.fingerprint, state = 'pending',
 				status = 0, body = NULL, trace = EXCLUDED.trace, location = '', expires_at = EXCLUDED.expires_at,
-				owner_node_id = CASE WHEN old.state = 'completed' THEN '' ELSE old.owner_node_id END,
-				owner_incarnation = CASE WHEN old.state = 'completed' THEN '' ELSE old.owner_incarnation END,
-				sandbox_id = CASE WHEN old.state = 'completed' THEN '' ELSE old.sandbox_id END,
-				operation_id = CASE WHEN old.state = 'completed' THEN '' ELSE old.operation_id END
-			WHERE old.expires_at <= now() AND (old.state = 'completed' OR old.owner_node_id = '' OR old.fingerprint = EXCLUDED.fingerprint)
+				owner_node_id = CASE WHEN old.state = 'completed' OR old.retain_until <= now() THEN '' ELSE old.owner_node_id END,
+				owner_incarnation = CASE WHEN old.state = 'completed' OR old.retain_until <= now() THEN '' ELSE old.owner_incarnation END,
+				sandbox_id = CASE WHEN old.state = 'completed' OR old.retain_until <= now() THEN '' ELSE old.sandbox_id END,
+				operation_id = CASE WHEN old.state = 'completed' OR old.retain_until <= now() THEN '' ELSE old.operation_id END,
+				retain_until = CASE WHEN old.state = 'pending' AND old.owner_node_id <> '' AND old.retain_until > now()
+					THEN GREATEST(old.retain_until, EXCLUDED.expires_at) ELSE EXCLUDED.retain_until END
+			WHERE old.expires_at <= now() AND (old.state = 'completed' OR old.owner_node_id = ''
+				OR old.fingerprint = EXCLUDED.fingerprint OR old.retain_until <= now())
 			RETURNING owner_node_id, owner_incarnation, sandbox_id, operation_id`,
-			e.key, e.fingerprint[:], token, ttl.Milliseconds()).Scan(&e.ownerNodeID, &e.ownerIncarnation, &e.sandboxID, &e.operationID)
+			e.key, e.fingerprint[:], token, ttl.Milliseconds(), c.boundRetention().Milliseconds()).
+			Scan(&e.ownerNodeID, &e.ownerIncarnation, &e.sandboxID, &e.operationID)
 		if err != sql.ErrNoRows {
 			e.claimToken = token
 			return err == nil, err
@@ -60,7 +72,8 @@ func (c *idempotencyStore) claimPostgres(ctx context.Context, e *createEntry, to
 			var matches, completed bool
 			err = c.pg.QueryRowContext(ctx, `SELECT fingerprint = $2, state = 'completed', status, body, trace, location
 				FROM cellglen_create_idempotency WHERE key = $1 AND (expires_at > now()
-					OR (state = 'pending' AND owner_node_id <> '' AND fingerprint <> $2))`,
+					OR (state = 'pending' AND owner_node_id <> '' AND fingerprint <> $2
+						AND (retain_until > now() OR retain_until IS NULL)))`,
 				e.key, e.fingerprint[:]).Scan(&matches, &completed, &e.status, &e.body, &e.trace, &e.location)
 			if err == sql.ErrNoRows {
 				break // Released or expired; compete for a fresh claim.
@@ -92,12 +105,21 @@ func (c *idempotencyStore) claimPostgres(ctx context.Context, e *createEntry, to
 func (c *idempotencyStore) bindPostgres(ctx context.Context, e *createEntry) error {
 	var bound bool
 	return c.pg.QueryRowContext(ctx, `UPDATE cellglen_create_idempotency
-		SET owner_node_id = $3, owner_incarnation = $4, sandbox_id = $5, operation_id = $6
+		SET owner_node_id = $3, owner_incarnation = $4, sandbox_id = $5, operation_id = $6,
+			retain_until = now() + $7 * interval '1 millisecond'
 		WHERE key = $1 AND state = 'pending' AND trace = $2 RETURNING true`,
-		e.key, e.claimToken, e.ownerNodeID, e.ownerIncarnation, e.sandboxID, e.operationID).Scan(&bound)
+		e.key, e.claimToken, e.ownerNodeID, e.ownerIncarnation, e.sandboxID, e.operationID, c.boundRetention().Milliseconds()).Scan(&bound)
 }
 
 const createFinalizeTimeout = 5 * time.Second
+
+// Reap a bounded batch on every finalization, including failures. Keeping the
+// current key out of this CTE makes the two writes disjoint.
+const reapCreateIdempotency = `WITH expired AS (
+	DELETE FROM cellglen_create_idempotency WHERE key IN (
+		SELECT key FROM cellglen_create_idempotency WHERE retain_until <= now() AND key <> $1
+		ORDER BY retain_until LIMIT 32 FOR UPDATE SKIP LOCKED)
+)`
 
 func (c *idempotencyStore) finishPostgres(ctx context.Context, e *createEntry, token string) error {
 	// A disconnect must not strand a failed request or lose an issued descriptor.
@@ -106,24 +128,18 @@ func (c *idempotencyStore) finishPostgres(ctx context.Context, e *createEntry, t
 	if !e.completed() {
 		if e.ownerNodeID != "" {
 			// Release the worker lease immediately for a same-owner retry.
-			_, err := c.pg.ExecContext(ctx, `UPDATE cellglen_create_idempotency SET expires_at = now()
+			_, err := c.pg.ExecContext(ctx, reapCreateIdempotency+` UPDATE cellglen_create_idempotency SET expires_at = now()
 				WHERE key = $1 AND state = 'pending' AND trace = $2`, e.key, token)
 			return err
 		}
-		_, err := c.pg.ExecContext(ctx, `DELETE FROM cellglen_create_idempotency
+		_, err := c.pg.ExecContext(ctx, reapCreateIdempotency+` DELETE FROM cellglen_create_idempotency
 			WHERE key = $1 AND state = 'pending' AND trace = $2`, e.key, token)
 		return err
 	}
-	// Reap a bounded batch so one-use keys don't retain access tokens forever.
 	var saved bool
-	return c.pg.QueryRowContext(ctx, `WITH expired AS (
-		DELETE FROM cellglen_create_idempotency WHERE key IN (
-			SELECT key FROM cellglen_create_idempotency WHERE expires_at <= now() AND key <> $1
-				AND (state = 'completed' OR owner_node_id = '')
-			ORDER BY expires_at LIMIT 16 FOR UPDATE SKIP LOCKED)
-		)
-		UPDATE cellglen_create_idempotency SET state = 'completed', status = $3, body = $4, trace = $5,
-			location = $6, expires_at = now() + interval '10 minutes'
+	return c.pg.QueryRowContext(ctx, reapCreateIdempotency+` UPDATE cellglen_create_idempotency
+		SET state = 'completed', status = $3, body = $4, trace = $5, location = $6,
+			expires_at = now() + interval '10 minutes', retain_until = now() + interval '10 minutes'
 		WHERE key = $1 AND state = 'pending' AND trace = $2 RETURNING true`,
 		e.key, token, e.status, e.body, e.trace, e.location).Scan(&saved)
 }
