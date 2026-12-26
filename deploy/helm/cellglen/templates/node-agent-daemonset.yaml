@@ -3,7 +3,6 @@
 {{- $socketDir := dir .Values.nodeAgent.vmmHelper.socketPath }}
 {{- $n := .Values.nodeAgent }}
 {{- $kvm := dict "root" . "sidecar" $sidecar "worker" true "psi" (and $n.config.psi $n.config.psi.enabled) }}
-{{- $pg := and $n.config.volumes (eq $n.config.volumes.backend "object") }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -83,6 +82,58 @@ spec:
               mountPath: /etc/cellglen
             - name: vmm-helper-socket
               mountPath: {{ $socketDir | quote }}
+        # SECURITY WARNING: Privileged vmm-helper native sidecar.
+        # Prefer host-systemd. The helper must outlive node-agent during drain.
+        - name: vmm-helper
+          restartPolicy: Always
+          image: {{ include "cellglen.image" (dict "root" . "override" $n.vmmHelper.sidecar.image) }}
+          imagePullPolicy: {{ include "cellglen.imagePullPolicy" (dict "root" . "override" $n.vmmHelper.sidecar.image) }}
+          command:
+            - {{ $n.worker.helper | quote }}
+          args:
+            - daemon
+            - --socket
+            - {{ $n.vmmHelper.socketPath | quote }}
+          startupProbe:
+            exec:
+              command:
+                - {{ $n.worker.helper | quote }}
+                - socket-check
+                - {{ printf "--socket=%s" $n.vmmHelper.socketPath | quote }}
+            periodSeconds: 1
+            timeoutSeconds: 2
+            failureThreshold: 30
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            privileged: true
+            readOnlyRootFilesystem: true
+          env:
+            - name: CELLGLEN_VMM_HELPER_NFT_BACKEND
+              value: {{ $n.vmmHelper.nftBackend | quote }}
+            {{- if $n.vmmHelper.warmPool }}
+            - name: CELLGLEN_VMM_HELPER_WARM_POOL
+              value: {{ $n.vmmHelper.warmPool | quote }}
+            {{- end }}
+          resources:
+            {{- toYaml $n.vmmHelper.sidecar.resources | nindent 12 }}
+          volumeMounts:
+            - name: vmm-helper-socket
+              mountPath: {{ $socketDir | quote }}
+            - name: helper-etc
+              mountPath: /etc/cellglen
+            - name: dev-kvm
+              mountPath: {{ $n.hostPaths.kvmDevice | quote }}
+            - name: vmm-state-dir
+              mountPath: {{ $n.hostPaths.vmmStateDir | quote }}
+              mountPropagation: Bidirectional
+            - name: node-data-dir
+              mountPath: {{ $n.hostPaths.nodeDataDir | quote }}
+            - name: opt-bin-dir
+              mountPath: {{ $n.hostPaths.optBinDir | quote }}
+              readOnly: true
+            - name: cgroup-root
+              mountPath: {{ $n.hostPaths.cgroupRoot | quote }}
         {{- end }}
       containers:
         - name: node-agent
@@ -141,54 +192,8 @@ spec:
               readOnly: true
             {{- end }}
         {{- include "cellglen.sync" (dict "root" . "role" $n) | nindent 8 }}
-        {{- if $sidecar }}
-        # SECURITY WARNING: Privileged vmm-helper sidecar container.
-        # Runs as root with privileged: true to manage Firecracker jails,
-        # network namespaces, TAP devices, and host nf_tables. Use the
-        # recommended host-systemd mode unless host systemd is unavailable.
-        - name: vmm-helper
-          image: {{ include "cellglen.image" (dict "root" . "override" .Values.nodeAgent.vmmHelper.sidecar.image) }}
-          imagePullPolicy: {{ include "cellglen.imagePullPolicy" (dict "root" . "override" .Values.nodeAgent.vmmHelper.sidecar.image) }}
-          command:
-            - {{ .Values.nodeAgent.worker.helper | quote }}
-          args:
-            - daemon
-            - --socket
-            - {{ .Values.nodeAgent.vmmHelper.socketPath | quote }}
-          securityContext:
-            runAsNonRoot: false
-            runAsUser: 0
-            privileged: true
-            readOnlyRootFilesystem: true
-          env:
-            - name: CELLGLEN_VMM_HELPER_NFT_BACKEND
-              value: {{ .Values.nodeAgent.vmmHelper.nftBackend | quote }}
-            {{- if .Values.nodeAgent.vmmHelper.warmPool }}
-            - name: CELLGLEN_VMM_HELPER_WARM_POOL
-              value: {{ .Values.nodeAgent.vmmHelper.warmPool | quote }}
-            {{- end }}
-          resources:
-            {{- toYaml .Values.nodeAgent.vmmHelper.sidecar.resources | nindent 12 }}
-          volumeMounts:
-            - name: vmm-helper-socket
-              mountPath: {{ $socketDir | quote }}
-            - name: helper-etc
-              mountPath: /etc/cellglen
-            - name: dev-kvm
-              mountPath: {{ .Values.nodeAgent.hostPaths.kvmDevice | quote }}
-            - name: vmm-state-dir
-              mountPath: {{ .Values.nodeAgent.hostPaths.vmmStateDir | quote }}
-              mountPropagation: Bidirectional
-            - name: node-data-dir
-              mountPath: {{ .Values.nodeAgent.hostPaths.nodeDataDir | quote }}
-            - name: opt-bin-dir
-              mountPath: {{ .Values.nodeAgent.hostPaths.optBinDir | quote }}
-              readOnly: true
-            - name: cgroup-root
-              mountPath: {{ .Values.nodeAgent.hostPaths.cgroupRoot | quote }}
-        {{- end }}
       volumes:
-        {{- include "cellglen.runtimeVolumes" (dict "root" . "role" $n "component" "node-agent" "config" "node" "postgres" $pg "store" (and $n.templateStore.enabled $n.templateStore)) | nindent 8 }}
+        {{- include "cellglen.runtimeVolumes" (dict "root" . "role" $n "component" "node-agent" "config" "node" "postgres" false "store" (and $n.templateStore.enabled $n.templateStore)) | nindent 8 }}
         {{- include "cellglen.kvmVolumes" $kvm | nindent 8 }}
         {{- if $n.tls.hostTlsDir }}
         - name: node-tls-raw

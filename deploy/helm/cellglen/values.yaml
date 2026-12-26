@@ -33,7 +33,7 @@ image:
 imagePullSecrets: []
 
 # The role image also runs `cellglen secret-sync`: one init pass, then a
-# continuous sidecar. No shell, API access or native sidecar feature gate.
+# regular sidecar. No shell or Kubernetes API access is needed.
 secretSync:
   resources:
     requests: {cpu: 5m, memory: 16Mi}
@@ -87,6 +87,9 @@ controller:
   topologySpreadConstraints: []
   priorityClassName: ""
   terminationGracePeriodSeconds: 45
+  # Endpoint propagation before SIGTERM, then after /readyz fails; 0 disables each.
+  preStopSleepSeconds: 5
+  shutdownDrainDelaySeconds: 3
 
   # Container port for HTTPS management & internal mTLS RPCs.
   port: 8443
@@ -124,7 +127,7 @@ controller:
 
   # Probes aligned with CellGlen's real server routes:
   # - GET /healthz -> 204 No Content (process liveness)
-  # - GET /readyz  -> 200 OK (ready: true; remains 200 when draining) / 503 otherwise
+  # - GET /readyz  -> 503 when this controller shuts down; draining nodes remain manageable.
   livenessProbe:
     path: /healthz
     initialDelaySeconds: 10
@@ -237,6 +240,10 @@ controller:
     # PostgreSQL automatically supplies distributed leases. Requires a shared
     # checkpointStore. Use nanoseconds; fence only exact, drained incarnations.
     nodeFailover: null
+    # Optional scheduled checkpoint GC. Enabling requires checkpointStore.enabled.
+    # Defaults: interval 1h (min 5m), gracePeriod 24h (>1h), leaseDuration 5m
+    # (at most gracePeriod/5), concurrency 16 (1..64).
+    checkpointGC: null
     # Also requires X-CellGlen-Phase-Trace: 1 on the management request.
     phaseTrace: false
     # Optional override of cluster.sandboxDomain (empty inherits cluster.sandboxDomain).
@@ -383,6 +390,9 @@ gateway:
   topologySpreadConstraints: []
   priorityClassName: ""
   terminationGracePeriodSeconds: 60
+  # Endpoint propagation before SIGTERM, then after /readyz fails; 0 disables each.
+  preStopSleepSeconds: 5
+  shutdownDrainDelaySeconds: 3
 
   port: 8444
 
@@ -593,15 +603,14 @@ nodeAgent:
   # - "host-systemd" (RECOMMENDED): Connects to the host's root-owned
   #   cellglen-vmm-helper.service over /run/cellglen/vmm-helper.sock via hostPath.
   #   Keeps every Kubernetes pod unprivileged (runAsNonRoot: true).
-  # - "sidecar" (PRIVILEGED — USE WITH CAUTION): Runs a privileged root vmm-helper
-  #   daemon sidecar container inside the node-agent DaemonSet pod with hostPID
-  #   and hostNetwork. Only use when host systemd management is unavailable.
+  # - "sidecar" (PRIVILEGED — USE WITH CAUTION): Runs vmm-helper as a native
+  #   sidecar with hostPID and hostNetwork. Only use without host systemd.
   vmmHelper:
     mode: "host-systemd"
     socketPath: "/run/cellglen/vmm-helper.sock"
     # hostPath type in host-systemd mode: "Socket" (mounts exact socket file) or
     # "Directory" (mounts parent /run/cellglen so host daemon restarts seamlessly).
-    hostSocketType: "Socket"
+    hostSocketType: "Directory"
     # Native Netlink nf_tables ("netlink", default) or legacy CLI ("cli").
     nftBackend: "netlink"
     # Optional pre-warmed blank netns pool size for sidecar mode (empty = daemon default).
@@ -631,8 +640,6 @@ nodeAgent:
           cpu: "1"
           memory: 512Mi
 
-  # Object volumes use the controller's PG settings unless overridden here.
-  postgres: {}
   dynamicRulesKey:
     existingSecret: ""
     key: rules.key
@@ -669,7 +676,8 @@ nodeAgent:
     maxAsyncQueued: 0
     sharedChunkCacheBytes: 0
     enableRangeUffdRestore: false
-    # {backend: object, maxTotalBytes: 0, objectPrefix: ...} or {backend: local}
+    # {backend: object, catalogMode: controller, maxTotalBytes: 0, objectPrefix: ...}
+    # or {backend: local}. Object volume leases go through the controller's mTLS API.
     volumes: null
     # Optional nodeagent.Config objects; use integer nanoseconds for durations.
     # psi: {enabled: true, cgroupRoot: /sys/fs/cgroup, memoryHighEnter: 6}
@@ -836,7 +844,7 @@ networkPolicy:
   # KVM host management CIDRs. Required for sidecar or external nodes when
   # policies are enabled; pod selectors alone cannot identify host IPs.
   nodeCIDRs: []
-  # Optional PostgreSQL CIDR ranges and port reachable from the controller.
+  # Optional PostgreSQL CIDR ranges and port reachable from the controller and registry gateway.
   postgresPort: 5432
   postgresCIDRs: []
   # Allow outbound HTTPS (443) for S3 checkpoint/template stores and OCI registries.

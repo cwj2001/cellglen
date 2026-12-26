@@ -52,6 +52,33 @@ func TestHealthProbePostgresAndStaticStability(t *testing.T) {
 	check("", 503, "configuration_superseded", nil, 3)
 }
 
+func TestShutdownWithdrawsOnlyReadiness(t *testing.T) {
+	s := &Server{sandboxGateway: &sandboxGateway{router: newExecutionRouter(time.Minute)}}
+	s.router.byID["a"] = &executionNode{seen: time.Now()}
+	routes := s.routes()
+	probes := s.WithHealthProbes(routes)
+	check := func(h http.Handler, path string, code int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != code {
+			t.Fatalf("%s returned %d: %s", path, w.Code, w.Body)
+		}
+		if code == 503 {
+			var status readinessStatus
+			if json.Unmarshal(w.Body.Bytes(), &status) != nil || status.Ready || status.Admitting || status.Reason != "shutting_down" {
+				t.Fatalf("incorrect shutdown readiness: %s", w.Body)
+			}
+		}
+	}
+	check(probes, "/readyz", 200)
+	s.BeginShutdown()
+	check(routes, "/readyz", 503)
+	check(probes, "/readyz?verbose&exclude=pg", 503)
+	check(probes, "/healthz", 204)
+	check(probes, "/livez", 200)
+}
+
 func TestHealthProbeLivenessAndGuestRouting(t *testing.T) {
 	s := &Server{sandboxGateway: &sandboxGateway{router: newExecutionRouter(time.Minute)}}
 	h := s.WithHealthProbes(http.NotFoundHandler())

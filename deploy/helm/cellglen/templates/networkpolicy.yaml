@@ -173,9 +173,6 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    {{- if and .Values.nodeAgent.config.volumes (eq .Values.nodeAgent.config.volumes.backend "object") }}
-    {{- include "cellglen.postgresEgress" .Values.networkPolicy | nindent 4 }}
-    {{- end }}
     {{- if .Values.networkPolicy.allowExternalHTTPS }}
     - ports:
         - protocol: TCP

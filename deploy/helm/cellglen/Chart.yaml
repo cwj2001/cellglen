@@ -4,7 +4,7 @@ description: Official Helm chart for CellGlen — Firecracker microVM sandbox co
 type: application
 version: 0.8.0-dev
 appVersion: "0.8.0-dev"
-kubeVersion: ">=1.26.0-0"
+kubeVersion: ">=1.29.0-0"
 home: https://github.com/cwj2001/cellglen
 sources:
   - https://github.com/cwj2001/cellglen

@@ -85,7 +85,7 @@
       {{- if and $r.tcpTls $r.tcpTls.existingSecret }}
       {{- include "cellglen.projectTLS" (dict "tls" $r.tcpTls "dir" "tcp-tls") | nindent 6 }}
       {{- end }}
-      {{- if .postgres }}
+      {{- if and .postgres (ne .component "node-agent") }}
       {{- $pg := merge (dict) $r.postgres .root.Values.controller.postgres }}
       {{- include "cellglen.projectKey" (dict "name" $pg.existingSecret "key" $pg.dsnKey "path" "postgres.dsn") | nindent 6 }}
       {{- end }}
