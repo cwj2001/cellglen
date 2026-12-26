@@ -11,14 +11,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/testpg"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -499,6 +502,228 @@ func TestIdempotencyPostgresPending(t *testing.T) {
 	claimed, err = c.claimPostgres(ctx, &e, "duplicate", time.Minute)
 	if finishErr := <-released; finishErr != nil || err != nil || claimed || e.status != 201 || string(e.body) != string(waiter.body) {
 		t.Fatalf("waiting replay: claimed=%v status=%d err=%v finish=%v", claimed, e.status, err, finishErr)
+	}
+}
+
+type observedClaimAdmission struct {
+	controllerWriteGuard
+	onRelease func(context.Context, error)
+}
+
+func (g observedClaimAdmission) Acquire(ctx context.Context) (func(time.Duration, error), error) {
+	release, err := g.controllerWriteGuard.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return func(rtt time.Duration, err error) {
+		release(rtt, err)
+		g.onRelease(ctx, err)
+	}, nil
+}
+
+func TestPostgresKeyedCreateMetadataGuardScopesStrictlyToClaimInsert(t *testing.T) {
+	const creates = 32
+	pg := testpg.New(t)
+	cfg := registryControllerConfig(t, newControllerCA(t))
+	cfg.DataDir, cfg.PostgresDSNFile, cfg.PostgresSchema = pg.DataDir, pg.DSNFile, pg.Schema
+	cfg.TemplateID = "base"
+	cfg.MaxInstances, cfg.NodeLeaseSeconds = creates, 30
+	cfg.Worker.OperationTimeoutSeconds = 10
+	cfg.WriteGuard = &WriteGuardConfig{Mode: "aimd", MinLimit: 1, InitialLimit: 2, MaxLimit: 4}
+	app, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { app.Close() })
+
+	// Replace only the execution boundary. Requests still traverse the actual
+	// controller's routes, placement, and PostgreSQL claim/bind/finish path.
+	started, booted := make(chan struct{}, creates), make(chan struct{})
+	owner := core.ExecutionOwner{NodeID: "node-a", Incarnation: "birth-a", Generation: 1}
+	vm := &e2bCompatMockService{
+		owner: owner, routeTag: core.ExecutionRouteTag(owner.NodeID, owner.Incarnation, cfg.ClusterID),
+		instances: make(map[string]core.Instance),
+	}
+	info, _ := vm.Info(t.Context())
+	node := &executionNode{
+		config: core.NodeConfig{
+			ID: owner.NodeID, TemplateID: info.Heartbeat.TemplateID, MaxInstances: info.MaxInstances,
+			PortMin: info.PortMin, PortMax: info.PortMax, CPUCount: info.Heartbeat.CPUCount,
+			MemoryMB: info.Heartbeat.MemoryMB, DiskSizeMB: info.Heartbeat.DiskSizeMB,
+		},
+		info: info, heartbeat: info.Heartbeat, seen: time.Now(), capabilityObserved: true,
+		policyVersion: info.PolicyVersion, maxSnapshots: info.MaxSnapshots,
+		service: observedCreateService{vm, func(ctx context.Context) {
+			started <- struct{}{}
+			select {
+			case <-booted:
+			case <-ctx.Done():
+			}
+		}},
+	}
+	if err := app.router.install(node); err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm the pool and pgx statement cache before collecting local SQL RTTs.
+	for range 6 {
+		if w := keyedCreate(t.Context(), app, "/v2/sandboxes", "warmup", `{"unknown":1}`); w.Code != http.StatusBadRequest {
+			t.Fatalf("warmup: %d %s", w.Code, w.Body)
+		}
+	}
+	metadata := newTestWriteGuard(t, WriteGuardConfig{MaxConcurrentWrites: 2})
+	type afterClaimKey struct{}
+	app.metadataGuard = observedClaimAdmission{staticAdmission{metadata}, func(ctx context.Context, err error) {
+		if err != nil {
+			t.Errorf("failed INSERT RTT sample: %v", err)
+		}
+		if after, ok := ctx.Value(afterClaimKey{}).(func(context.Context)); ok {
+			after(ctx)
+		}
+	}}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	var work sync.WaitGroup
+	defer func() {
+		cancel()
+		work.Wait()
+	}()
+	post := func(ctx context.Context, key, priority string) *httptest.ResponseRecorder {
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v2/sandboxes", strings.NewReader(`{}`))
+		r.Header.Set("X-API-KEY", "test-key")
+		r.Header.Set("Idempotency-Key", key)
+		r.Header.Set("X-Write-Priority", priority)
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, r)
+		return w
+	}
+	launch := func(ctx context.Context, key, priority string) <-chan *httptest.ResponseRecorder {
+		done := make(chan *httptest.ResponseRecorder, 1)
+		work.Go(func() { done <- post(ctx, key, priority) })
+		return done
+	}
+	await := func(signal <-chan struct{}, done <-chan *httptest.ResponseRecorder, phase string) {
+		t.Helper()
+		select {
+		case <-signal:
+		case w := <-done:
+			t.Fatalf("create ended before %s: %d %s", phase, w.Code, w.Body)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s", phase)
+		}
+	}
+	var owners [creates]<-chan *httptest.ResponseRecorder
+	// Pace INSERT admission, not startup: a third simultaneous INSERT may
+	// legitimately shed. No startup completes until all 32 have entered.
+	for i := range creates - 1 {
+		owners[i] = launch(ctx, fmt.Sprintf("owner-%d", i), "")
+		await(started, owners[i], "startup")
+	}
+
+	var duplicates [2]<-chan *httptest.ResponseRecorder
+	for i, header := range []string{"BaTcH", "interactive"} {
+		released := make(chan struct{}, 1)
+		parent := ctx
+		if i == 1 {
+			parent = WithWritePriority(ctx, PriorityBatch)
+		}
+		request := context.WithValue(parent, afterClaimKey{}, func(claim context.Context) {
+			if p := WritePriorityFromContext(claim); p != PriorityBatch {
+				t.Errorf("duplicate priority = %v, want batch", p)
+			}
+			released <- struct{}{}
+		})
+		duplicates[i] = launch(request, "owner-0", header)
+		await(released, duplicates[i], "duplicate claim release")
+	}
+
+	beforeBind, allowBind := make(chan struct{}, 1), make(chan struct{})
+	last := context.WithValue(ctx, afterClaimKey{}, func(claim context.Context) {
+		beforeBind <- struct{}{}
+		select {
+		case <-allowBind:
+		case <-claim.Done():
+		}
+	})
+	owners[creates-1] = launch(last, "owner-last", "")
+	await(beforeBind, owners[creates-1], "last claim release")
+	if m := metadata.Snapshot(); m.InFlight != 0 || m.Allowed != creates+uint64(len(duplicates)) || m.ShedConcurrency != 0 ||
+		m.LatencyP95 <= 0 || m.LatencyP95 >= 10*time.Millisecond {
+		t.Fatalf("metadata occupancy or warmed INSERT RTT includes work outside the claim: %+v", m)
+	}
+	if m := app.writeGuard.Snapshot(); m.Allowed != 0 || m.InFlight != 0 {
+		t.Fatalf("adaptive write guard covered keyed creates: %+v", m)
+	}
+
+	defer acquireTestWrite(t, metadata)(0)
+	defer acquireTestWrite(t, metadata)(0)
+	w := post(ctx, "shed", "")
+	var rejection struct {
+		Code, RetryAfterSeconds int
+		Message, Reason         string
+	}
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "1" ||
+		json.Unmarshal(w.Body.Bytes(), &rejection) != nil || rejection.Code != w.Code ||
+		rejection.RetryAfterSeconds != 1 || rejection.Reason != "concurrency" ||
+		rejection.Message != "controller write concurrency limit reached" {
+		t.Fatalf("new claim was not shed with the write guard response: %d %v %s", w.Code, w.Header(), w.Body)
+	}
+	close(allowBind)
+	await(started, owners[creates-1], "startup after bind under saturation")
+	// Force a 500 ms overlap (and several polling intervals) even if the
+	// scheduler delayed one request's entry into the startup barrier.
+	time.Sleep(500 * time.Millisecond)
+	close(booted)
+
+	var original string
+	for i, done := range owners {
+		w := <-done
+		requireKeyedCreate(t, w)
+		if i == 0 {
+			original = w.Body.String()
+		}
+	}
+	for _, done := range duplicates {
+		w := <-done
+		requireKeyedCreate(t, w)
+		if got := w.Body.String(); got != original {
+			t.Fatalf("duplicate did not replay the original response: %s", got)
+		}
+	}
+	var bound, completed, shed int
+	err = app.idempotency.pg.QueryRowContext(ctx, `SELECT
+		count(*) FILTER (WHERE owner_node_id = $1 AND sandbox_id <> '' AND operation_id <> ''),
+		count(*) FILTER (WHERE state = 'completed' AND status = 201),
+		count(*) FILTER (WHERE key = 'shed')
+		FROM cellglen_create_idempotency`, owner.NodeID).Scan(&bound, &completed, &shed)
+	if err != nil || bound != creates || completed != creates || shed != 0 {
+		t.Fatalf("claim records after saturated bind/finalize: bound=%d completed=%d shed=%d err=%v", bound, completed, shed, err)
+	}
+	if m := metadata.Snapshot(); m.InFlight != 2 || m.Allowed != creates+uint64(len(duplicates))+2 || m.ShedConcurrency != 1 {
+		t.Fatalf("duplicate polling, bind or finalize touched metadata admission: %+v", m)
+	}
+	var metrics strings.Builder
+	if err := app.red.WritePrometheus(&metrics); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(metrics.String(), `sandbox_admission_rejections_total{reason="write_guard"} 1`+"\n") {
+		t.Fatal("metadata claim shedding did not report one write guard rejection")
+	}
+
+	// Both old slots remain occupied. A policy reload must move claims to
+	// the new metadata guard without gating the replay on the startup guard.
+	next := *app.liveConfig()
+	next.WriteGuard = &WriteGuardConfig{Mode: "aimd", MinLimit: 1, InitialLimit: 3, MaxLimit: 4}
+	install, _, err := app.prepareControllerPolicy(controlstreams.PolicyBundle{}, &next, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	install()
+	replay := post(ctx, "owner-0", "")
+	requireKeyedCreate(t, replay)
+	live := app.runtime.Load()
+	if replay.Body.String() != original || live.metadata.Snapshot().Allowed != 1 || live.writes.Snapshot().Allowed != 0 {
+		t.Fatal("replayed claim did not use the reloaded metadata admission policy")
 	}
 }
 

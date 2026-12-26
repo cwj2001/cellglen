@@ -112,6 +112,8 @@ type createEntry struct {
 
 type idempotencyStore struct {
 	pg           *sql.DB
+	guardFn      func() controllerWriteGuard
+	onShed       func()
 	mu           sync.Mutex
 	entries      map[string]*createEntry
 	completed    list.List // FIFO by completion, never by last replay.
