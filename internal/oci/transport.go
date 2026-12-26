@@ -20,7 +20,6 @@ import (
 )
 
 var (
-	errDestination  = errors.New("registry destination not permitted")
 	registryPrivate = egress.ProtectedPrefixes()
 	registryNever   = append(egress.InvalidPrefixes(),
 		netip.MustParsePrefix("169.254.169.254/32"),
@@ -70,7 +69,7 @@ func (d *registryDialer) permits(ip netip.Addr) bool {
 func (d *registryDialer) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil || host == "" {
-		return nil, errDestination
+		return nil, ErrDestinationNotPermitted
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -85,7 +84,7 @@ func (d *registryDialer) dialContext(ctx context.Context, network, address strin
 	}
 	for _, ip := range ips {
 		if !d.permits(ip) {
-			return nil, errDestination
+			return nil, ErrDestinationNotPermitted
 		}
 	}
 	for _, ip := range ips {
@@ -180,7 +179,7 @@ func (s *session) httpFor(target string) (*http.Client, error) {
 	}
 	if c.caHosts[target] {
 		if !c.caHosts[s.host] {
-			return nil, errDestination
+			return nil, ErrDestinationNotPermitted
 		}
 		return c.privateHTTP, nil
 	}

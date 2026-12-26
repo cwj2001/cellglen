@@ -41,7 +41,9 @@ func (l Limits) withDefaults(base Limits) (Limits, error) {
 	if l.MaxFiles == 0 {
 		l.MaxFiles = base.MaxFiles
 	}
-	if l.MaxLayerBytes < 0 || l.MaxLayerBytes == math.MaxInt64 || l.MaxTotalBytes < 0 || l.MaxFiles < 0 {
+	if l.MaxLayerBytes < 0 || l.MaxLayerBytes == math.MaxInt64 ||
+		l.MaxTotalBytes < 0 || l.MaxTotalBytes == math.MaxInt64 ||
+		l.MaxFiles < 0 || int64(l.MaxFiles) == math.MaxInt64 {
 		return Limits{}, errors.New("invalid OCI extraction limits")
 	}
 	return l, nil
@@ -112,7 +114,7 @@ func (s *session) metadata(ctx context.Context, kind, key string, expected descr
 	return data, digest, strings.TrimSpace(media), nil
 }
 
-var errNoPlatform = errors.New("index lacks a valid linux/amd64 descriptor")
+var errNoPlatform = fmt.Errorf("%w: index lacks a valid linux/amd64 descriptor", ErrUnsupportedPlatform)
 
 // Never treat an attestation as a candidate just because it describes
 // linux/amd64. Only a nested index can omit platform information.
@@ -298,15 +300,21 @@ func (c *Client) PullResolved(ctx context.Context, resolved Image, rootfs string
 // Copy the session by value so that authorization refresh is local to a pull.
 func (s session) pull(ctx context.Context, rootfs string, opts []PullOptions) (Image, error) {
 	limits := s.client.limits
+	var stagingReadable bool
 	if len(opts) > 1 {
 		return Image{}, errors.New("expected at most one set of OCI pull options")
 	}
 	if len(opts) == 1 {
-		var err error
-		limits, err = opts[0].Limits.withDefaults(limits)
+		requested, err := opts[0].Limits.withDefaults(limits)
 		if err != nil {
 			return Image{}, err
 		}
+		limits = Limits{
+			MaxLayerBytes: min(limits.MaxLayerBytes, requested.MaxLayerBytes),
+			MaxTotalBytes: min(limits.MaxTotalBytes, requested.MaxTotalBytes),
+			MaxFiles:      min(limits.MaxFiles, requested.MaxFiles),
+		}
+		stagingReadable = opts[0].StagingReadable
 	}
 	rootfs = filepath.Clean(rootfs)
 	if rootfs == "." || rootfs == "/" || filepath.Base(rootfs) == ".." {
@@ -348,7 +356,7 @@ func (s session) pull(ctx context.Context, rootfs string, opts []PullOptions) (I
 		return Image{}, err
 	}
 	defer root.Close()
-	e := extractor{root: root, limits: limits}
+	e := extractor{root: root, limits: limits, stagingReadable: stagingReadable}
 	published := false
 	defer func() {
 		if !published {
@@ -367,7 +375,7 @@ func (s session) pull(ctx context.Context, rootfs string, opts []PullOptions) (I
 	if err := ctx.Err(); err != nil {
 		return Image{}, err
 	}
-	if err := writeRuntimeSpec(root, s.runtime); err != nil {
+	if err := writeRuntimeSpec(root, s.runtime, stagingReadable); err != nil {
 		return Image{}, err
 	}
 	if err := e.restoreRootModTime(); err != nil {
@@ -377,7 +385,7 @@ func (s session) pull(ctx context.Context, rootfs string, opts []PullOptions) (I
 	if err := ctx.Err(); err != nil {
 		return Image{}, err
 	}
-	if err := os.Chmod(stage, 0o755); err != nil {
+	if err := root.Chmod(".", e.rootMode()); err != nil {
 		return Image{}, err
 	}
 	// Unlike os.Rename, rename(2) permits replacing an empty directory.

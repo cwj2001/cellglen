@@ -5,6 +5,7 @@ package oci
 
 import (
 	"encoding/json"
+	"errors"
 	"maps"
 	"os"
 	"reflect"
@@ -35,7 +36,7 @@ func TestParseReference(t *testing.T) {
 		}
 	}
 	for _, input := range []string{"", "./bin", "../x", "/foo", "foo/", "foo//bar", "user:secret@reg/a", "https://host/name", "host:65536/app", "bad_.host/app", "name?tag", "name#x", "FOO", "app:", "app::tag", "app:-bad", "app:" + strings.Repeat("x", 129), "foo@sha256:dead", "foo@" + strings.ToUpper(digest), "foo@" + digest + "@" + digest, "foo@sha512:" + strings.Repeat("0", 128)} {
-		if _, err := ParseReference(input); err == nil || strings.Contains(err.Error(), "secret") {
+		if _, err := ParseReference(input); !errors.Is(err, ErrInvalidReference) || strings.Contains(err.Error(), "secret") {
 			t.Errorf("invalid reference accepted or leaked: %q", input)
 		}
 	}
@@ -223,7 +224,7 @@ func TestRuntimeSpecArgsRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer root.Close()
-			if err := writeRuntimeSpec(root, spec); err != nil {
+			if err := writeRuntimeSpec(root, spec, false); err != nil {
 				t.Fatal(err)
 			}
 			got, err := ReadRuntimeSpec(root)

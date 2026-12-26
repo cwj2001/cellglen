@@ -78,7 +78,7 @@ func TestRegistryDialRejectsMixedDNSAndPinsCheckedIPs(t *testing.T) {
 				return nil, nil
 			},
 		}
-		if _, err := d.dialContext(t.Context(), "tcp", "registry.example:443"); !errors.Is(err, errDestination) {
+		if _, err := d.dialContext(t.Context(), "tcp", "registry.example:443"); !errors.Is(err, ErrDestinationNotPermitted) {
 			t.Errorf("mixed response with %s: %v", bad, err)
 		}
 	}
@@ -110,7 +110,7 @@ func TestRegistryDialRejectsMixedDNSAndPinsCheckedIPs(t *testing.T) {
 	if lookups != 1 || !slices.Equal(sockets, []string{"[2001:db8::2]:8443", "192.0.2.1:8443"}) {
 		t.Fatalf("lookups=%d dials=%q", lookups, sockets)
 	}
-	if _, err := d.dialContext(t.Context(), "tcp", "[::ffff:127.0.0.1]:443"); !errors.Is(err, errDestination) || len(sockets) != 2 {
+	if _, err := d.dialContext(t.Context(), "tcp", "[::ffff:127.0.0.1]:443"); !errors.Is(err, ErrDestinationNotPermitted) || len(sockets) != 2 {
 		t.Fatal("mapped literal bypassed dial policy")
 	}
 }
@@ -128,7 +128,7 @@ func TestRegistryPrivateNetworkOptInAndConfigMapRoots(t *testing.T) {
 	}
 	opts.CAFile = filepath.Join(dir, "ca.pem")
 	opts.AllowPrivateNetworks = false
-	if _, err := testClient(t, opts).Resolve(t.Context(), host+"/team/app"); err == nil || hits.Load() != 0 {
+	if _, err := testClient(t, opts).Resolve(t.Context(), host+"/team/app"); !errors.Is(err, ErrDestinationNotPermitted) || hits.Load() != 0 {
 		t.Fatalf("default client reached loopback: %v", err)
 	}
 	opts.AllowedCIDRs = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
@@ -194,7 +194,7 @@ func TestRegistryPrivateCADoesNotFollowUntrustedOrigins(t *testing.T) {
 					c.http.Transport.(*http.Transport).TLSClientConfig.RootCAs = c.privateHTTP.Transport.(*http.Transport).TLSClientConfig.RootCAs
 				}
 				_, err := c.Pull(t.Context(), host+"/team/app", t.TempDir())
-				if err == nil || challenged.Load() != 1 || foreign.Load() != 0 {
+				if err == nil || errors.Is(err, ErrDestinationNotPermitted) != (scope == "public-to-private") || challenged.Load() != 1 || foreign.Load() != 0 {
 					t.Fatalf("cross-origin private trust: err=%v challenges=%d foreign=%d", err, challenged.Load(), foreign.Load())
 				}
 			})

@@ -21,8 +21,8 @@ import (
 const maxAuthBytes = 64 << 10
 
 var (
-	errCredentials = errors.New("registry credentials must be a private 0600 JSON file with registry, username and password")
-	errChallenge   = errors.New("unsupported or invalid registry authentication challenge")
+	errCredentials = fmt.Errorf("%w: registry credentials must be a private 0600 JSON file with registry, username and password", ErrUnauthorized)
+	errChallenge   = fmt.Errorf("%w: unsupported or invalid registry authentication challenge", ErrUnauthorized)
 )
 
 type credentials struct {
@@ -232,7 +232,7 @@ func (s *session) authenticate(ctx context.Context, headers []string) (string, e
 	creds := s.client.credentials[s.ref.Registry]
 	if realm == nil {
 		if creds.basic == "" {
-			return "", errors.New("registry requires Basic credentials")
+			return "", fmt.Errorf("%w: registry requires Basic credentials", ErrUnauthorized)
 		}
 		return creds.basic, nil
 	}
@@ -253,6 +253,9 @@ func (s *session) authenticate(ctx context.Context, headers []string) (string, e
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return "", fmt.Errorf("%w: registry token exchange failed (HTTP %d)", ErrUnauthorized, resp.StatusCode)
+		}
 		return "", errors.New("registry token exchange failed")
 	}
 	body, err := readBounded(resp.Body, maxAuthBytes)
@@ -262,14 +265,14 @@ func (s *session) authenticate(ctx context.Context, headers []string) (string, e
 		AccessToken string `json:"access_token"`
 	}
 	if err != nil || json.Unmarshal(body, &reply) != nil {
-		return "", errors.New("invalid registry token response")
+		return "", fmt.Errorf("%w: invalid registry token response", ErrUnauthorized)
 	}
 	token := reply.Token
 	if token == "" {
 		token = reply.AccessToken
 	}
 	if token == "" || strings.ContainsAny(token, "\r\n\x00 \t") {
-		return "", errors.New("invalid registry bearer token")
+		return "", fmt.Errorf("%w: invalid registry bearer token", ErrUnauthorized)
 	}
 	return "Bearer " + token, nil
 }
@@ -285,7 +288,7 @@ func (s *session) get(ctx context.Context, u *url.URL, accept, auth string) (*ht
 		var err error
 		target, err = canonicalAuthority(target)
 		if err != nil {
-			return nil, errDestination
+			return nil, ErrDestinationNotPermitted
 		}
 	}
 	client, err := s.httpFor(target)
@@ -294,7 +297,7 @@ func (s *session) get(ctx context.Context, u *url.URL, accept, auth string) (*ht
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, errors.New("invalid registry endpoint")
+		return nil, fmt.Errorf("%w: invalid registry endpoint", ErrDestinationNotPermitted)
 	}
 	req.Header.Set("Accept", accept)
 	if auth != "" {
@@ -305,6 +308,9 @@ func (s *session) get(ctx context.Context, u *url.URL, accept, auth string) (*ht
 		// url.Error can contain a signed blob URL or opaque token query.
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if errors.Is(err, ErrDestinationNotPermitted) {
+			return nil, ErrDestinationNotPermitted
 		}
 		return nil, errors.New("registry HTTPS request failed")
 	}
@@ -337,8 +343,11 @@ func (s *session) fetch(ctx context.Context, kind, key string) (*http.Response, 
 	for i := 0; i < 5 && kind == "blobs" && resp.StatusCode >= 300 && resp.StatusCode < 400; i++ {
 		resp.Body.Close()
 		next, err := resp.Location()
-		if err != nil || !secureEndpoint(next) {
+		if err != nil {
 			return nil, errors.New("invalid registry blob redirect")
+		}
+		if !secureEndpoint(next) {
+			return nil, fmt.Errorf("%w: invalid registry blob redirect", ErrDestinationNotPermitted)
 		}
 		resp, err = s.get(ctx, next, accept, "")
 		if err != nil {
@@ -347,6 +356,12 @@ func (s *session) fetch(ctx context.Context, kind, key string) (*http.Response, 
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
+		switch resp.StatusCode {
+		case http.StatusNotFound:
+			return nil, fmt.Errorf("registry %s: HTTP %d: %w", kind, resp.StatusCode, ErrNotFound)
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return nil, fmt.Errorf("registry %s: HTTP %d: %w", kind, resp.StatusCode, ErrUnauthorized)
+		}
 		if resp.Request.URL.Host != s.host {
 			return nil, errors.New("registry blob redirect failed")
 		}

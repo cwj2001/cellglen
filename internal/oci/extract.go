@@ -38,13 +38,14 @@ var (
 // An extractor owns the contents of one initially empty, private root. The
 // root must not be modified concurrently and must be discarded on failure.
 type extractor struct {
-	root       *os.Root
-	limits     Limits
-	totalBytes int64
-	files      int
-	symlinks   map[string]string
-	ownership  map[string]layerOwnership
-	dirTimes   map[string]time.Time
+	root            *os.Root
+	limits          Limits
+	stagingReadable bool
+	totalBytes      int64
+	files           int
+	symlinks        map[string]string
+	ownership       map[string]layerOwnership
+	dirTimes        map[string]time.Time
 }
 
 type layerOwnership struct {
@@ -59,12 +60,19 @@ func (e *extractor) ownershipManifest() []FileOwnership {
 	if _, explicit := e.ownership["."]; !explicit {
 		manifest = append(manifest, FileOwnership{Path: ".", Mode: 0o755})
 	}
-	manifest = append(manifest, FileOwnership{Path: RuntimeSpecFile, Mode: 0o600})
+	manifest = append(manifest, FileOwnership{Path: RuntimeSpecFile, Mode: runtimeSpecMode})
 	for name, owner := range e.ownership {
 		manifest = append(manifest, FileOwnership{Path: name, UID: owner.uid, GID: owner.gid, Mode: owner.mode})
 	}
 	slices.SortFunc(manifest, func(a, b FileOwnership) int { return strings.Compare(a.Path, b.Path) })
 	return manifest
+}
+
+func (e *extractor) rootMode() os.FileMode {
+	if owner, explicit := e.ownership["."]; e.stagingReadable && explicit {
+		return owner.mode | 0o700
+	}
+	return 0o755
 }
 
 func (e *extractor) restoreRootModTime() error {
@@ -316,7 +324,10 @@ func (l *layerChanges) readEntry(raw *layerByteReader, archive *tar.Reader, h *t
 		}
 	case tar.TypeLink:
 		entry.target, err = layerPath(h.Linkname)
-		if err != nil || entry.target == "." || entry.target == name || strings.HasPrefix(entry.target, name+"/") || strings.HasSuffix(h.Linkname, "/") || strings.HasPrefix(path.Base(entry.target), ".wh.") {
+		if err != nil {
+			return fmt.Errorf("invalid hardlink target: %w", err)
+		}
+		if entry.target == "." || entry.target == name || strings.HasPrefix(entry.target, name+"/") || strings.HasSuffix(h.Linkname, "/") || strings.HasPrefix(path.Base(entry.target), ".wh.") {
 			return errors.New("invalid hardlink target")
 		}
 		if h.PAXRecords["linkpath"] != "" {
@@ -378,6 +389,9 @@ func (l *layerChanges) stageFile(archive *tar.Reader, mode os.FileMode, mtime ti
 	// Avoid File.ReadFrom's per-copy fallback buffer; reuse the layer buffer.
 	_, err = io.CopyBuffer(struct{ io.Writer }{f}, layerContextReader{l.ctx, archive}, buf)
 	if err == nil {
+		if l.stagingReadable {
+			mode |= 0o400
+		}
 		err = f.Chmod(mode)
 	}
 	closeErr := f.Close()
@@ -425,7 +439,7 @@ func layerPath(name string) (string, error) {
 
 func reservedLayerPath(name string) bool {
 	first, _, _ := strings.Cut(name, "/")
-	return first == RuntimeSpecFile || first == OwnershipFile
+	return first == RuntimeSpecFile || first == OwnershipFile || first == EnvdInitFile
 }
 
 func layerSymlinkTarget(name, target string) (string, error) {
@@ -559,7 +573,11 @@ func (l *layerChanges) install(i int, e layerEntry) error {
 			if err := l.directory(e.name, true, true); err != nil {
 				return err
 			}
-			l.dirs[e.name] = e.owner.mode
+			mode := e.owner.mode
+			if l.stagingReadable {
+				mode |= 0o700
+			}
+			l.dirs[e.name] = mode
 		}
 		if l.dirTimes == nil {
 			l.dirTimes = make(map[string]time.Time)
