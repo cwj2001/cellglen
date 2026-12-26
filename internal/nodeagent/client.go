@@ -363,6 +363,7 @@ type dataTransport struct {
 	upgradeTransport   *http.Transport
 	signedFile         *guestproxy.SignedFileAuth
 	publicApp          bool
+	portTokenAuth      string
 	node, inc, cluster string
 	generation         uint64
 	id, token, prefix  string
@@ -395,11 +396,14 @@ func (t *dataTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	} else {
 		out.Header.Set("X-Access-Token", t.token)
 	}
-	selected, problem := guestproxy.InspectWithOptions(out, strings.TrimPrefix(out.URL.EscapedPath(), t.prefix), guestproxy.InspectOptions{AllowPublicAppHeader: t.publicApp})
+	if t.portTokenAuth != "" {
+		out.Header.Set(HeaderPortTokenAuth, t.portTokenAuth)
+	}
+	selected, problem := guestproxy.InspectWithOptions(out, strings.TrimPrefix(out.URL.EscapedPath(), t.prefix), guestproxy.InspectOptions{AllowPublicAppHeader: t.publicApp || t.portTokenAuth != ""})
 	if problem != nil {
 		return nil, problem
 	}
-	if t.signedFile != nil && (selected.SignedFile == nil || *selected.SignedFile != *t.signedFile) {
+	if portTokenAuthMode(selected) != t.portTokenAuth || t.signedFile != nil && (selected.SignedFile == nil || *selected.SignedFile != *t.signedFile) {
 		return nil, &guestproxy.Error{Status: 401, Message: "invalid sandbox credentials"}
 	}
 	if out.Header.Get("Upgrade") != "" {

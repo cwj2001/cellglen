@@ -52,6 +52,9 @@ func decodeConfig(source io.Reader) (Config, error) {
 	if err := cfg.validateTelemetry(); err != nil {
 		return cfg, err
 	}
+	if err := cfg.normalizeScopedPortCookie(); err != nil {
+		return cfg, err
+	}
 	return cfg, validateSchedulingConfig(cfg)
 }
 
@@ -177,9 +180,19 @@ func (cfg *Config) forkConcurrency() int {
 	return cfg.MaxForkConcurrency
 }
 
+func (cfg *Config) normalizeScopedPortCookie() error {
+	site, err := guestproxy.NormalizeScopedPortCookieSameSite(cfg.ScopedPortCookieSameSite,
+		cfg.TLS != nil && cfg.TLS.CertFile != "" && cfg.TLS.KeyFile != "" && !cfg.ScopedPortCookieInsecure)
+	cfg.ScopedPortCookieSameSite = site
+	return err
+}
+
 // NormalizeConfigFields applies controller defaults and validates configuration
 // fields without reading referenced files or constructing runtime resources.
 func NormalizeConfigFields(cfg Config) (Config, error) {
+	if err := cfg.normalizeScopedPortCookie(); err != nil {
+		return cfg, err
+	}
 	var err error
 	cfg.defaultControllerIdentity()
 	if cfg.StreamSigningKeyFile != "" {

@@ -23,6 +23,9 @@ type Config struct {
 	SandboxDomain                string                        `json:"sandboxDomain,omitempty"`
 	PublicAppPorts               []int                         `json:"publicAppPorts,omitempty"`
 	AllowedWebSocketOrigins      []string                      `json:"allowedWebSocketOrigins,omitempty"`
+	AllowScopedPortCookie        bool                          `json:"allowScopedPortCookie,omitempty"`
+	ScopedPortCookieSameSite     string                        `json:"scopedPortCookieSameSite,omitempty"`
+	ScopedPortCookieInsecure     bool                          `json:"-"`
 	MaxConcurrentTCPTunnels      int                           `json:"maxConcurrentTCPTunnels,omitempty"`
 	MetricsAPIKeySHA256          string                        `json:"metricsApiKeySha256,omitempty"`
 	MetricsTokenFile             string                        `json:"metricsTokenFile,omitempty"`
@@ -98,6 +101,9 @@ func Load(path string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.ManagementBodyTimeoutSeconds, err = managementjson.NormalizeAllowanceSeconds(cfg.ManagementBodyTimeoutSeconds); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.normalizeScopedPortCookie(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil

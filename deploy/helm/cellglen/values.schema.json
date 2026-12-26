@@ -696,6 +696,8 @@
             "phaseTrace": { "type": "boolean" },
             "sandboxDomain": { "type": "string", "maxLength": 253 },
             "publicAppPorts": { "$ref": "#/definitions/guestPortList" },
+            "allowScopedPortCookie": { "type": "boolean" },
+            "scopedPortCookieSameSite": { "type": "string", "enum": ["", "lax", "none"] },
             "defaultStorageMode": { "type": "string", "enum": ["", "none"] },
             "defaultStorageBindingID": { "type": "string" },
             "storageBindings": {
@@ -835,7 +837,9 @@
             "tcpDomain": { "type": "string", "maxLength": 189 },
             "tcpListenAddr": { "$ref": "#/definitions/tcpListenAddr" },
             "sandboxDomain": { "type": "string", "maxLength": 253 },
-            "publicAppPorts": { "$ref": "#/definitions/guestPortList" }
+            "publicAppPorts": { "$ref": "#/definitions/guestPortList" },
+            "allowScopedPortCookie": { "type": "boolean" },
+            "scopedPortCookieSameSite": { "type": "string", "enum": ["", "lax", "none"] }
           }
         },
         "nodes": {

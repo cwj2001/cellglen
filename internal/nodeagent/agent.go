@@ -827,6 +827,13 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		return
 	}
 	// serveHTTP has already verified the mTLS role and execution owner.
+	if values := r.Header.Values(HeaderPortTokenAuth); len(values) != 0 {
+		if len(values) != 1 || values[0] != portTokenAuthCookie && values[0] != portTokenAuthBootstrap {
+			refuseRelay(w, r, "execution relay denied", http.StatusForbidden)
+			return
+		}
+		r = r.WithContext(guestproxy.WithPortCookieAuth(r.Context(), values[0] == portTokenAuthBootstrap))
+	}
 	selection, problem := guestproxy.InspectWithOptions(r, "/"+suffix, guestproxy.InspectOptions{AllowPublicAppHeader: true})
 	if problem != nil {
 		refuseRelay(w, r, problem.Message, problem.Status)
@@ -834,6 +841,22 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 	}
 	if selection.ID != id {
 		refuseRelay(w, r, "execution relay denied", http.StatusForbidden)
+		return
+	}
+	owner := a.owner(g)
+	if selection.BootstrapPortCookie {
+		if r.ContentLength != 0 || r.URL.RawQuery != "" || r.URL.ForceQuery {
+			refuseRelay(w, r, "execution relay denied", http.StatusForbidden)
+			return
+		}
+		a.mu.Lock()
+		_, problem := a.gateLocked(selection, owner, false)
+		a.mu.Unlock()
+		if problem != nil {
+			refuseRelay(w, r, problem.Message, problem.Status)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if selection.WebSocket && r.ProtoMajor != 1 {
@@ -845,7 +868,6 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		return
 	}
 	envdHealth := r.Method == http.MethodGet && selection.GuestPort == core.EnvdPort && selection.Path == "/health"
-	owner := a.owner(g)
 	waitCtx := r.Context()
 	if r.ProtoMajor == 1 && r.Body != nil && r.Body != http.NoBody {
 		if conn := waitCtx.Value(relayConnKey{}); conn != nil {

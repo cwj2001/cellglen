@@ -225,6 +225,8 @@ controller:
     maxConcurrentCreates: 0
     maxConcurrentTCPTunnels: 0
     allowedWebSocketOrigins: []
+    allowScopedPortCookie: false
+    scopedPortCookieSameSite: ""  # Default: lax. Use none only with HTTPS.
     # E.g. "0.0.0.0:8445"; renders tcpTlsListen and a raw TCP Service port.
     tcpListenAddr: ""
     tcpDomain: ""
@@ -515,6 +517,8 @@ gateway:
     controllerIdentities: []
     streamVerifyKeys: {}  # Signer key ID -> base64 Ed25519 public key.
     allowedWebSocketOrigins: []
+    allowScopedPortCookie: false
+    scopedPortCookieSameSite: ""  # Default: lax. Use none only with HTTPS.
     maxConcurrentTCPTunnels: 0
     tcpListenAddr: ""
     tcpDomain: ""

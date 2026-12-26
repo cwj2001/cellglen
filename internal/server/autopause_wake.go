@@ -36,6 +36,9 @@ func (w wakeDataTarget) DataTarget(ctx context.Context, id, token string, guestP
 		return target, transport, nil
 	}
 	selected := guestproxy.TargetSelection(ctx, id, token, guestPort)
+	if selected.BootstrapPortCookie {
+		return target, transport, err
+	}
 	if err != nil {
 		var problem *guestproxy.Error
 		if errors.As(err, &problem) && problem.Status == http.StatusServiceUnavailable {
