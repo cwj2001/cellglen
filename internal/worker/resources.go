@@ -803,11 +803,11 @@ func (n *NodeResources) observeSample() {
 		probeErr = n.readHandle().QueryRow("SELECT pool_bytes FROM disk_policy WHERE id=1").Scan(&pool)
 	}
 	var charges ledgerCharges
-	var healthErr error
+	recoveryErr := probeErr
 	checkWriter = checkWriter && probeErr == nil && frame.stateObserved &&
 		!stateReserveLow(frame.stateAvailBytes, frame.stateFreeInodes, frame.stateTotalInodes)
 	if checkWriter {
-		charges, healthErr = n.probeLedgerWriter()
+		charges, recoveryErr = n.probeLedgerWriter()
 	}
 
 	n.mu.Lock()
@@ -818,10 +818,12 @@ func (n *NodeResources) observeSample() {
 	n.frame = frame.withoutDepartedRuns(n.starting, runs)
 	n.observeLedgerErr = probeErr
 	if n.ledgerErrRecoverable && n.ledgerErrSeq == ledgerSeq {
-		if probeErr != nil {
-			n.latchLedgerErrLocked(probeErr)
-		} else if healthErr != nil {
-			n.latchLedgerErrLocked(healthErr)
+		if recoveryErr != nil {
+			// Contention cannot settle the storage-full latch. Keep admission
+			// closed and let the next sample attempt recovery again.
+			if !isSQLiteContentionError(recoveryErr) {
+				n.latchLedgerErrLocked(recoveryErr)
+			}
 		} else if checkWriter && len(n.claims) == 0 && len(n.removing) == 0 && charges.coveredBy(n) {
 			n.ledgerErr, n.ledgerErrRecoverable = nil, false
 			slog.Info("node resource ledger recovered after disk space reclaimed; admission reopened")

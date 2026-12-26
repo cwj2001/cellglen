@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -144,6 +145,119 @@ func TestRecoverableSQLiteFullLedgerErrSelfHealsWhileCorruptionStaysLatched(t *t
 			}
 		})
 	}
+}
+
+// Fail the connection used by a real database/sql read or write transaction,
+// without depending on the duration of a SQLite lock or its busy timeout.
+type ledgerProbeFailure func() error
+
+func (f ledgerProbeFailure) Connect(context.Context) (driver.Conn, error) { return nil, f() }
+func (ledgerProbeFailure) Driver() driver.Driver                          { return &sqlite3.SQLiteDriver{} }
+
+func withLedgerProbeFailure(t *testing.T, handle **sql.DB, fail ledgerProbeFailure, probe func()) {
+	t.Helper()
+	healthy := *handle
+	fault := sql.OpenDB(fail)
+	*handle = fault
+	defer func() {
+		*handle = healthy
+		fcMust(t, fault.Close())
+	}()
+	probe()
+}
+
+func latchLedgerFullForProbe(n *NodeResources) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.latchLedgerErrLocked(sqlite3.Error{Code: sqlite3.ErrFull})
+	n.publishCapacityLocked()
+}
+
+func requireLedgerAdmissionFenced(t *testing.T, n *NodeResources) {
+	t.Helper()
+	if a, c := n.Admission(1000, 64<<20), n.ObserveCapacity(t.Context()); a.Accepting || c.ReasonCode != "ledger_unavailable" {
+		t.Fatalf("unverified ledger did not fence admission: admission=%+v capacity=%+v", a, c)
+	}
+}
+
+func TestObserveSampleRetriesContendedLedgerRecovery(t *testing.T) {
+	busy := sqlite3.Error{Code: sqlite3.ErrBusy}
+	locked := fmt.Errorf("sqlite: %w", &sqlite3.Error{Code: sqlite3.ErrLocked})
+	for _, tc := range []struct {
+		name   string
+		err    error
+		reopen bool
+	}{
+		{"busy", busy, true},
+		{"locked", locked, true},
+		{"joined contention", errors.Join(locked, busy), true},
+		{"corrupt", sqlite3.Error{Code: sqlite3.ErrCorrupt}, false},
+		{"not a database", sqlite3.Error{Code: sqlite3.ErrNotADB}, false},
+		{"locked and corrupt", errors.Join(locked, sqlite3.Error{Code: sqlite3.ErrCorrupt}), false},
+		{"other error", sqlite3.Error{Code: sqlite3.ErrIoErr}, false},
+	} {
+		for _, phase := range []string{"read probe", "WAL health write"} {
+			t.Run(tc.name+"/"+phase, func(t *testing.T) {
+				n, _ := openStateReserveResources(t)
+				latchLedgerFullForProbe(n)
+				handle := &n.readDB
+				if phase == "WAL health write" {
+					handle = &n.db
+				}
+				withLedgerProbeFailure(t, handle, func() error { return tc.err }, n.observeSample)
+				requireLedgerAdmissionFenced(t, n)
+				if tc.reopen && !IsStorageFullError(n.ledgerErr) {
+					t.Fatalf("contention displaced the storage-full latch: %v", n.ledgerErr)
+				}
+
+				n.observeSample()
+				if !tc.reopen {
+					requireLedgerAdmissionFenced(t, n)
+					return
+				}
+				var seq int
+				fcMust(t, n.readHandle().QueryRow("SELECT value FROM metadata WHERE key='ledger_health_seq'").Scan(&seq))
+				if a := n.Admission(1000, 64<<20); seq != 1 || !a.Accepting {
+					t.Fatalf("healthy WAL write did not reopen admission: seq=%d admission=%+v", seq, a)
+				}
+			})
+		}
+	}
+}
+
+func TestObserveSampleContentionDoesNotClearConcurrentUnknownCustody(t *testing.T) {
+	n, _ := openStateReserveResources(t)
+	claim := acquireResource(t, n, "unknown", 1000, 64<<20)
+	fcMust(t, claim.Finish(true, true))
+	latchLedgerFullForProbe(n)
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	withLedgerProbeFailure(t, &n.readDB, func() error {
+		close(entered)
+		<-release
+		return sqlite3.Error{Code: sqlite3.ErrBusy}
+	}, func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			n.observeSample()
+		}()
+		select {
+		case <-entered:
+		case <-done:
+			t.Fatal("sample never reached the read probe")
+		}
+		cause := fmt.Errorf("unknown runtime CPU custody: %w", sqlite3.Error{Code: sqlite3.ErrFull})
+		err := n.runtimeCPUUnknown("unknown", cause)
+		close(release)
+		<-done
+		if !errors.Is(err, cause) {
+			t.Fatalf("lost custody error: %v", err)
+		}
+	})
+	requireLedgerAdmissionFenced(t, n)
+	n.observeSample()
+	requireLedgerAdmissionFenced(t, n)
 }
 
 func TestSQLiteBatchStorageFullPreservesCauseAndRollsBackPeers(t *testing.T) {
