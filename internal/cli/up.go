@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -16,17 +17,21 @@ import (
 	"syscall"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 type upOptions struct {
-	dir             string
-	user            string
-	preset          string
-	recipe          templatePreset
-	listen          string
-	enableDiskQuota bool
-	withS3FS        bool
-	dryRun          bool
+	dir                string
+	user               string
+	preset             string
+	recipe             templatePreset
+	listen             string
+	sandboxDomain      string
+	memoryPoolMB       int
+	memoryPoolExplicit bool
+	enableDiskQuota    bool
+	withS3FS           bool
+	dryRun             bool
 }
 
 type upServiceUser struct {
@@ -54,6 +59,8 @@ type upResult struct {
 	TemplateID      string         `json:"templateId"`
 	TemplateDir     string         `json:"templateDir"`
 	Listen          string         `json:"listen"`
+	SandboxDomain   string         `json:"sandboxDomain,omitempty"`
+	MemoryPoolMB    int            `json:"memoryPoolMB,omitempty"`
 	EnableDiskQuota bool           `json:"enableDiskQuota"`
 	WithS3FS        bool           `json:"withS3FS"`
 	DryRun          bool           `json:"dryRun"`
@@ -68,6 +75,8 @@ type upEnv struct {
 	currentUser      func() (upServiceUser, error)
 	selfExe          func() (string, error)
 	lstat            func(string) (fileMeta, error)
+	readSafeConfig   func(string, int64) ([]byte, error)
+	readKVMACL       func() ([]byte, error)
 	ensureDirForUser func(dir string, uid, gid int) error
 	fetchArtifacts   func(ctx context.Context, outDir string) (skipped bool, detail string, err error)
 	setupHost        func(ctx context.Context, dir string) (skipped bool, detail string, err error)
@@ -126,6 +135,8 @@ func defaultUpEnv() upEnv {
 		},
 		selfExe:          os.Executable,
 		lstat:            osLstatMeta,
+		readSafeConfig:   osReadSafeConfigFile,
+		readKVMACL:       readKVMAccessACL,
 		ensureDirForUser: ensureDeployDirForUser,
 		fetchArtifacts: func(ctx context.Context, outDir string) (bool, string, error) {
 			res, code, exit := executeArtifactsFetch(ctx, artifactsFetchOptions{out: outDir}, artifactsHTTPClientFactory())
@@ -322,6 +333,8 @@ func parseUpArgs(args []string) (upOptions, helpKind, error) {
 	f.StringVar(&o.user, "user", "", "")
 	f.StringVar(&o.preset, "preset", "base", "")
 	f.StringVar(&o.listen, "listen", "127.0.0.1:8443", "")
+	f.StringVar(&o.sandboxDomain, "sandbox-domain", "", "")
+	f.IntVar(&o.memoryPoolMB, "memory-pool-mb", 0, "")
 	f.BoolVar(&o.enableDiskQuota, "enable-disk-quota", false, "")
 	f.BoolVar(&o.withS3FS, "with-s3fs", false, "")
 	f.BoolVar(&o.dryRun, "dry-run", false, "")
@@ -340,6 +353,23 @@ func parseUpArgs(args []string) (upOptions, helpKind, error) {
 		return o, helpNone, err
 	}
 	o.recipe = recipe
+	o.sandboxDomain, err = normalizeSandboxDomainFlag(o.sandboxDomain)
+	if err != nil {
+		return o, helpNone, err
+	}
+	f.Visit(func(fl *flag.Flag) {
+		if fl.Name == "memory-pool-mb" {
+			o.memoryPoolExplicit = true
+		}
+	})
+	templateMemoryMB := 512
+	if recipe.withCodeInterpreter {
+		templateMemoryMB = recipe.memory
+	}
+	o.memoryPoolMB, err = resolveMemoryPoolMB(o.memoryPoolMB, templateMemoryMB, o.memoryPoolExplicit)
+	if err != nil {
+		return o, helpNone, err
+	}
 	if _, _, err := splitValidHostPort(o.listen, true); err != nil {
 		return o, helpNone, hintErr("--listen must be a valid host:port")
 	}
@@ -391,6 +421,12 @@ func buildUpSudoHint(opts upOptions, exePath, username string) string {
 	}
 	if opts.listen != "" && opts.listen != "127.0.0.1:8443" {
 		parts = append(parts, "--listen", opts.listen)
+	}
+	if opts.sandboxDomain != "" {
+		parts = append(parts, "--sandbox-domain", opts.sandboxDomain)
+	}
+	if opts.memoryPoolExplicit {
+		parts = append(parts, "--memory-pool-mb", strconv.Itoa(opts.memoryPoolMB))
 	}
 	if opts.enableDiskQuota {
 		parts = append(parts, "--enable-disk-quota")
@@ -486,6 +522,10 @@ func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer,
 	if preset.withCodeInterpreter {
 		initArgs = append(initArgs, "--memory-mb", strconv.Itoa(preset.memory), "--disk-mb", strconv.Itoa(preset.diskSizeMiB))
 	}
+	if opts.sandboxDomain != "" {
+		initArgs = append(initArgs, "--sandbox-domain", opts.sandboxDomain)
+	}
+	initArgs = append(initArgs, "--memory-pool-mb", strconv.Itoa(opts.memoryPoolMB))
 	if customPrefix {
 		initArgs = append(initArgs, "--bin-dir", binDir, "--helper", helperPath)
 	}
@@ -527,9 +567,11 @@ func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer,
 	}
 
 	if opts.dryRun {
+		res.MemoryPoolMB, res.SandboxDomain = opts.memoryPoolMB, opts.sandboxDomain
 		res.Steps = []upStepResult{
 			{Step: "artifacts_fetch", RunAs: "root", Status: "planned", Detail: "download and SHA-256 verify pinned Firecracker and guest kernel (skips already-verified files)", Command: artifactsCmd},
 			{Step: "init", RunAs: targetUser.Username, Status: "planned", Detail: fmt.Sprintf("initialize deployment in %s (skips if config/sandboxd.json exists)", deployDir), Command: initCmd},
+			{Step: "kvm_preflight", RunAs: "root", Status: "planned", Detail: "verify /dev/kvm R/W permissions for all jailed Firecracker UIDs"},
 			{Step: "host_setup", RunAs: "root", Status: "planned", Detail: "configure hardlinks, vmm state dir, cgroups, sudoers (vmm-helper only), helper policy, and systemd unit", Command: hostCmd},
 			{Step: "doctor", RunAs: targetUser.Username, Status: "planned", Detail: "verify host and deployment readiness", Command: doctorCmd},
 			{Step: "template_build", RunAs: "root+" + targetUser.Username, Status: "planned", Detail: fmt.Sprintf("build %q rootfs (%s) as root and capture VM snapshot as %s in %s (skips if template.json exists)", opts.preset, preset.baseImage, targetUser.Username, templateDir), Command: templateCmd},
@@ -577,7 +619,37 @@ func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer,
 			return res, "init_failed", "cellglen init failed as user " + targetUser.Username, 1
 		}
 		res.Steps = append(res.Steps, upStepResult{Step: "init", RunAs: targetUser.Username, Status: "applied", Detail: "initialized local deployment in " + deployDir, Command: initCmd})
+		res.MemoryPoolMB, res.SandboxDomain = opts.memoryPoolMB, opts.sandboxDomain
 	}
+
+	// Host setup installs the deployment's helper policy. Inspect that exact
+	// UID range first, including when up reuses an existing custom deployment.
+	preflight := upStepResult{Step: "kvm_preflight", RunAs: "root", Status: "failed"}
+	helperConfigPath := filepath.Join(deployDir, "config", "vmm-helper.json")
+	rawJail, err := env.readSafeConfig(helperConfigPath, 512<<10)
+	if err != nil {
+		preflight.Detail = "cannot read a safe helper policy at " + helperConfigPath
+		res.Steps = append(res.Steps, preflight)
+		return res, "invalid_helper_config", preflight.Detail, 2
+	}
+	jail, err := firecracker.DecodeJailConfig(rawJail)
+	if err != nil {
+		preflight.Detail = "invalid helper policy at " + helperConfigPath
+		res.Steps = append(res.Steps, preflight)
+		return res, "invalid_helper_config", preflight.Detail, 2
+	}
+	kvmMeta, kvmCheck := checkDoctorKVMDevice(env.lstat)
+	if kvmCheck.Status == "pass" {
+		kvmCheck = checkDoctorKVMJailAccess(kvmMeta, jail.UIDBase, jail.Slots, env.readKVMACL)
+	}
+	preflight.Detail = kvmCheck.Detail
+	if kvmCheck.Status != "pass" {
+		preflight.Detail += "; " + kvmCheck.Fix
+		res.Steps = append(res.Steps, preflight)
+		return res, "kvm_preflight_failed", kvmCheck.Fix, 1
+	}
+	preflight.Status = "applied"
+	res.Steps = append(res.Steps, preflight)
 
 	// Step 3: host setup --install-systemd (root; idempotent)
 	hostSkipped, hostDetail, err := env.setupHost(ctx, deployDir)
@@ -634,12 +706,19 @@ func executeUp(ctx context.Context, opts upOptions, mode string, diag io.Writer,
 
 func writeUpTable(out io.Writer, res upResult) error {
 	var b strings.Builder
+	title := "CellGlen single-host bootstrap ready"
 	if res.DryRun {
-		fmt.Fprintf(&b, "Dry-run single-host bootstrap plan (service user: %s [%d:%d], dir: %s, preset: %s)\n",
-			res.ServiceUser, res.ServiceUID, res.ServiceGID, res.Dir, res.Preset)
-	} else {
-		fmt.Fprintf(&b, "CellGlen single-host bootstrap ready (service user: %s [%d:%d], dir: %s, preset: %s)\n",
-			res.ServiceUser, res.ServiceUID, res.ServiceGID, res.Dir, res.Preset)
+		title = "Dry-run single-host bootstrap plan"
+	} else if len(res.Steps) > 0 && res.Steps[len(res.Steps)-1].Status == "failed" {
+		title = "CellGlen single-host bootstrap failed"
+	}
+	fmt.Fprintf(&b, "%s (service user: %s [%d:%d], dir: %s, preset: %s)\n",
+		title, res.ServiceUser, res.ServiceUID, res.ServiceGID, res.Dir, res.Preset)
+	if res.MemoryPoolMB > 0 {
+		fmt.Fprintf(&b, "  RAM pool: %d MiB\n", res.MemoryPoolMB)
+	}
+	if res.SandboxDomain != "" {
+		fmt.Fprintf(&b, "  Sandbox domain: %s\n", res.SandboxDomain)
 	}
 	for i, s := range res.Steps {
 		fmt.Fprintf(&b, "  %d. [%-7s] %-16s (%s) %s\n", i+1, strings.ToUpper(s.Status), s.Step, s.RunAs, s.Detail)

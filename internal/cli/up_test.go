@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -30,7 +31,9 @@ func newFakeUpEnv(uid int, sudoUser string) (upEnv, *fakeUpState) {
 }
 
 func newFakeUpEnvWithExe(uid int, sudoUser, exePath string) (upEnv, *fakeUpState) {
-	st := &fakeUpState{metas: map[string]fileMeta{}}
+	st := &fakeUpState{metas: map[string]fileMeta{
+		kvmDevicePath: {Exists: true, IsChar: true, Mode: 0o666},
+	}}
 	users := map[string]upServiceUser{
 		"alice": {Username: "alice", UID: 1001, GID: 1001, Groups: []uint32{1001, 108}, HomeDir: "/home/alice"},
 		"root":  {Username: "root", UID: 0, GID: 0, HomeDir: "/root"},
@@ -63,6 +66,10 @@ func newFakeUpEnvWithExe(uid int, sudoUser, exePath string) (upEnv, *fakeUpState
 			}
 			return fileMeta{}, nil
 		},
+		readSafeConfig: func(path string, _ int64) ([]byte, error) {
+			return fmt.Appendf(nil, `{"uidBase":2000000,"slots":64,"nodeUID":1001,"home":%q,"firecracker":"/opt/cellglen/firecracker","kernel":"/opt/cellglen/vmlinux","cgroupRoot":"/sys/fs/cgroup/cellglen-workload","stateDir":"/var/lib/cellglen-vmm","maxCaptureMiB":1024,"controlAddresses":["127.0.0.1"]}`, filepath.Join(filepath.Dir(filepath.Dir(path)), "home")), nil
+		},
+		readKVMACL: func() ([]byte, error) { return nil, nil },
 		ensureDirForUser: func(dir string, uid, gid int) error {
 			st.ensuredDir = append(st.ensuredDir, dir)
 			return st.ensureDirErr
@@ -106,13 +113,19 @@ func newFakeUpEnvWithExe(uid int, sudoUser, exePath string) (upEnv, *fakeUpState
 }
 
 func TestUpDryRunUnprivilegedAndJSON(t *testing.T) {
-	// 1. Unprivileged --dry-run resolves current user and emits full 6-step plan in JSON.
+	// 1. Unprivileged --dry-run resolves the service user and emits a plan without inspecting host KVM.
 	env, st := newFakeUpEnv(1001, "")
+	env.readKVMACL = func() ([]byte, error) {
+		t.Fatal("dry-run inspected the KVM ACL")
+		return nil, nil
+	}
 	var out, diag bytes.Buffer
 	code := runUpWithEnv(context.Background(), []string{
 		"--preset", "python",
 		"--with-s3fs",
 		"--enable-disk-quota",
+		"--memory-pool-mb", "3072",
+		"--sandbox-domain", "Apps.Example",
 		"--dry-run",
 	}, "json", &out, &diag, env)
 	if code != 0 {
@@ -138,7 +151,7 @@ func TestUpDryRunUnprivilegedAndJSON(t *testing.T) {
 	if resp.Data.Preset != "python" || resp.Data.TemplateID != "python" || !resp.Data.WithS3FS || !resp.Data.EnableDiskQuota {
 		t.Fatalf("unexpected preset/flags: %+v", resp.Data)
 	}
-	wantSteps := []string{"artifacts_fetch", "init", "host_setup", "doctor", "template_build", "service_start"}
+	wantSteps := []string{"artifacts_fetch", "init", "kvm_preflight", "host_setup", "doctor", "template_build", "service_start"}
 	var gotSteps []string
 	for _, s := range resp.Data.Steps {
 		gotSteps = append(gotSteps, s.Step)
@@ -152,8 +165,12 @@ func TestUpDryRunUnprivilegedAndJSON(t *testing.T) {
 	if !slices.Equal(gotSteps, wantSteps) {
 		t.Fatalf("step order mismatch: got %v want %v", gotSteps, wantSteps)
 	}
-	if !strings.Contains(resp.Data.Steps[4].Command, "--preset python") || !strings.Contains(resp.Data.Steps[4].Command, "--with-s3fs") {
-		t.Fatalf("template_build command missing --preset/--with-s3fs: %q", resp.Data.Steps[4].Command)
+	if resp.Data.MemoryPoolMB != 3072 || resp.Data.SandboxDomain != "apps.example" ||
+		!strings.Contains(resp.Data.Steps[1].Command, "--sandbox-domain apps.example --memory-pool-mb 3072") {
+		t.Fatalf("dry-run lost the requested memory pool or normalized domain: %+v", resp.Data)
+	}
+	if !strings.Contains(resp.Data.Steps[5].Command, "--preset python") || !strings.Contains(resp.Data.Steps[5].Command, "--with-s3fs") {
+		t.Fatalf("template_build command missing --preset/--with-s3fs: %q", resp.Data.Steps[5].Command)
 	}
 
 	// 2. Table dry-run renders cleanly.
@@ -163,7 +180,7 @@ func TestUpDryRunUnprivilegedAndJSON(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("dry-run table failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
 	}
-	for _, want := range []string{"Dry-run single-host bootstrap plan", "alice", "artifacts_fetch", "template_build", "--preset node"} {
+	for _, want := range []string{"Dry-run single-host bootstrap plan", "alice", "artifacts_fetch", "template_build", "--preset node", "RAM pool:"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("table dry-run missing %q:\n%s", want, out.String())
 		}
@@ -187,8 +204,8 @@ func TestUpCustomInstallPrefixPropagation(t *testing.T) {
 	if !strings.Contains(resp.Data.Steps[1].Command, "--bin-dir /opt/cellglen/bin --helper /opt/cellglen/bin/vmm-helper") {
 		t.Fatalf("init plan missing custom prefix flags: %q", resp.Data.Steps[1].Command)
 	}
-	if !strings.Contains(resp.Data.Steps[4].Command, "--helper /opt/cellglen/bin/vmm-helper") {
-		t.Fatalf("template plan missing custom --helper: %q", resp.Data.Steps[4].Command)
+	if !strings.Contains(resp.Data.Steps[5].Command, "--helper /opt/cellglen/bin/vmm-helper") {
+		t.Fatalf("template plan missing custom --helper: %q", resp.Data.Steps[5].Command)
 	}
 
 	// 2. Non-root refusal under custom prefix prints exact custom binary path in sudo hint.
@@ -260,6 +277,8 @@ func TestUpNonRootAndRootServiceUserRefusals(t *testing.T) {
 		{"--preset", "ruby", "--dry-run"},
 		{"--dir", "relative/path", "--dry-run"},
 		{"--listen", "not-a-host-port", "--dry-run"},
+		{"--memory-pool-mb", "0", "--dry-run"},
+		{"--sandbox-domain", "*.apps.example", "--dry-run"},
 		{"extra-positional", "--dry-run"},
 	} {
 		out.Reset()
@@ -278,6 +297,8 @@ func TestUpLiveExecutionPrivilegeDropAndIdempotency(t *testing.T) {
 		"--dir", "/srv/cellglen",
 		"--preset", "python",
 		"--with-s3fs",
+		"--memory-pool-mb", "3072",
+		"--sandbox-domain", "Apps.Example",
 	}, "json", &out, &diag, env)
 	if code != 0 {
 		t.Fatalf("live up failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
@@ -295,7 +316,9 @@ func TestUpLiveExecutionPrivilegeDropAndIdempotency(t *testing.T) {
 	if len(st.userCalls) != 3 {
 		t.Fatalf("expected 3 dropped-user calls (init, doctor, template capture), got %v", st.userCalls)
 	}
-	if !strings.Contains(st.userCalls[0], "alice@/usr/local/bin/cellglen:init --dir /srv/cellglen") || !strings.Contains(st.userCalls[0], "--template-id python") {
+	if !strings.Contains(st.userCalls[0], "alice@/usr/local/bin/cellglen:init --dir /srv/cellglen") ||
+		!strings.Contains(st.userCalls[0], "--template-id python") ||
+		!strings.Contains(st.userCalls[0], "--sandbox-domain apps.example --memory-pool-mb 3072") {
 		t.Fatalf("unexpected init call: %q", st.userCalls[0])
 	}
 	if !strings.Contains(st.userCalls[1], "alice@/usr/local/bin/cellglen:doctor --dir /srv/cellglen") {
@@ -332,6 +355,7 @@ func TestUpLiveExecutionPrivilegeDropAndIdempotency(t *testing.T) {
 	wantStatuses := map[string]string{
 		"artifacts_fetch": "skipped",
 		"init":            "skipped",
+		"kvm_preflight":   "applied",
 		"host_setup":      "skipped",
 		"doctor":          "applied",
 		"template_build":  "skipped",

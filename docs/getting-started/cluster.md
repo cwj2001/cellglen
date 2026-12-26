@@ -7,7 +7,7 @@ Deploy a PostgreSQL-backed controller and one or more KVM workers, with optional
 | Role | Example address | Host requirements |
 | --- | --- | --- |
 | **Primary controller** | `10.0.1.10:8443` | CellGlen release installed (do **not** run `cellglen up`), reachable PostgreSQL 16+, private `0600` DSN file in a `0700` dir outside `/srv/cellglen-controller`. |
-| **KVM workers** | `node-a` `10.0.1.21:9443`, `node-b` `10.0.1.22:9443` | KVM (`/dev/kvm` R/W for service user + jailed UIDs), `ip`, `nftables` (`destroy`), `sudo cellglen artifacts fetch`, **8 GiB** RAM (4 GiB pool + 4 GiB reserve), **34 GiB** XFS/ext4 for disk quotas (omit `--enable-disk-quota` on btrfs). |
+| **KVM workers** | `node-a` `10.0.1.21:9443`, `node-b` `10.0.1.22:9443` | KVM (`/dev/kvm` R/W for service user + jailed UIDs), `ip`, `nftables` (`destroy`), `sudo cellglen artifacts fetch`, **8 GiB** RAM recommended (leave 4 GiB outside the pool), **34 GiB** XFS/ext4 for disk quotas (omit `--enable-disk-quota` on btrfs). |
 | **Data gateway (optional)** | `10.0.1.11:8444` | CellGlen release installed; no KVM or PostgreSQL access required. |
 | **Replica controller (optional)** | `10.0.1.12:8443` | Same PostgreSQL DB + original vault key; private `0600` DSN file. |
 

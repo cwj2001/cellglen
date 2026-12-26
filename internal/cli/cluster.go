@@ -88,6 +88,7 @@ Options:
   --bin-dir ABS_DIR             Directory containing CellGlen binaries (default: /usr/local/bin)
   --controller-uid N            Non-root numeric UID for systemd unit (default: current euid or 1000)
   --tls-host HOST               Repeatable extra SAN DNS name or IP for controller cert
+  --sandbox-domain DOMAIN       Sandbox DNS suffix with a wildcard TLS SAN (e.g. localhost)
   --controller-identity NAME    Controller TLS role CN (default: controller-management)
   --gateway-identity NAME       Data gateway TLS role CN (default: gateway-data)
   --template-id ID              Default logical template ID (default: base)
@@ -127,7 +128,7 @@ Options:
                                 0: fixed quota based on the default template's vCPUs)
   --cpu-period-us N             Per-sandbox cgroup v2 cpu.max period us 1000..1000000 (default: 100000)
   --cpu-weight N                Per-sandbox cgroup v2 cpu.weight 1..10000 (default: 100)
-  --memory-pool-mb N            Guaranteed RAM pool MiB (default: 4096)
+  --memory-pool-mb N            Guaranteed RAM pool MiB (default: auto from this host's MemTotal, up to 4096)
   --enable-disk-quota           Enroll R1 physical disk byte & inode quota on nodeResources.disk
   --disk-pool-gb N              R1 disk pool GiB when --enable-disk-quota is set (default: 20)
   --disk-headroom-gb N          R1 disk headroom GiB (default: 4)
@@ -168,6 +169,7 @@ Options:
   --bin-dir ABS_DIR             Binary directory on replica host (default: /usr/local/bin)
   --postgres-dsn-file ABS_FILE  Optional PostgreSQL DSN file path on replica host (default: inherited from controller.json)
   --tls-host HOST               Repeatable extra SAN DNS name or IP (e.g. load-balancer hostname/VIP)
+  --sandbox-domain DOMAIN       Sandbox DNS suffix with a wildcard TLS SAN (default: inherited)
   --cert-days N                 Certificate validity days 1..3650 (default: cluster default)
 `
 
@@ -186,6 +188,7 @@ Options:
   --gateway-uid N                       Non-root numeric UID for systemd unit (default: current euid or 1000)
   --bin-dir ABS_DIR                     Binary directory on gateway host (default: /usr/local/bin)
   --tls-host HOST                       Repeatable extra SAN DNS name or IP for gateway public cert
+  --sandbox-domain DOMAIN               Sandbox DNS suffix with a wildcard TLS SAN (default: inherited)
   --node-incarnation NODE_ID=INC        Repeatable persisted node incarnation from 'cellglen node list'
   --cert-days N                         Certificate validity days 1..3650 (default: cluster default)
   --out ABS_TAR_GZ                      Output bundle .tar.gz path, written mode 0600 atomically (required)
@@ -255,6 +258,7 @@ type clusterInitOptions struct {
 	clusterID          string
 	listen             string
 	advertise          string
+	sandboxDomain      string
 	postgresDSNFile    string
 	postgresSchema     string
 	postgresTLSPolicy  string
@@ -280,6 +284,7 @@ type clusterInitResult struct {
 	ClusterID          string   `json:"clusterId"`
 	Listen             string   `json:"listen"`
 	Advertise          string   `json:"advertise"`
+	SandboxDomain      string   `json:"sandboxDomain,omitempty"`
 	ManagementOrigin   string   `json:"managementOrigin"`
 	ControllerIdentity string   `json:"controllerIdentity"`
 	GatewayIdentity    string   `json:"gatewayIdentity"`
@@ -347,23 +352,26 @@ type clusterNodeBundleResult struct {
 	Advertise        string   `json:"advertise"`
 	DefaultNodeDir   string   `json:"defaultNodeDir"`
 	BundleFile       string   `json:"bundleFile"`
+	MemoryPoolMB     int      `json:"memoryPoolMB"`
 	ControllerConfig string   `json:"controllerConfig"`
 	RegisteredNodes  int      `json:"registeredNodes"`
 	NextSteps        []string `json:"nextSteps"`
 }
 
 type clusterControllerBundleOptions struct {
-	clusterDir      string
-	listen          string
-	listenExplicit  bool
-	advertise       string
-	controllerDir   string
-	controllerUID   int
-	binDir          string
-	postgresDSNFile string
-	tlsHosts        []string
-	certDays        int
-	outPath         string
+	clusterDir            string
+	listen                string
+	listenExplicit        bool
+	advertise             string
+	sandboxDomain         string
+	sandboxDomainExplicit bool
+	controllerDir         string
+	controllerUID         int
+	binDir                string
+	postgresDSNFile       string
+	tlsHosts              []string
+	certDays              int
+	outPath               string
 }
 
 type clusterControllerBundleResult struct {
@@ -380,17 +388,19 @@ type clusterControllerBundleResult struct {
 }
 
 type clusterGatewayBundleOptions struct {
-	clusterDir       string
-	listen           string
-	listenExplicit   bool
-	advertise        string
-	gatewayDir       string
-	gatewayUID       int
-	binDir           string
-	tlsHosts         []string
-	nodeIncarnations map[string]string
-	certDays         int
-	outPath          string
+	clusterDir            string
+	listen                string
+	listenExplicit        bool
+	advertise             string
+	sandboxDomain         string
+	sandboxDomainExplicit bool
+	gatewayDir            string
+	gatewayUID            int
+	binDir                string
+	tlsHosts              []string
+	nodeIncarnations      map[string]string
+	certDays              int
+	outPath               string
 }
 
 type clusterGatewayBundleResult struct {
@@ -909,6 +919,7 @@ func parseClusterInitArgs(args []string) (clusterInitOptions, helpKind, error) {
 	f.IntVar(&o.controllerUID, "controller-uid", defaultServiceUID(), "")
 	var tlsHosts stringList
 	f.Var(&tlsHosts, "tls-host", "")
+	f.StringVar(&o.sandboxDomain, "sandbox-domain", "", "")
 	f.StringVar(&o.controllerIdentity, "controller-identity", "controller-management", "")
 	f.StringVar(&o.gatewayIdentity, "gateway-identity", "gateway-data", "")
 	f.StringVar(&o.templateID, "template-id", "base", "")
@@ -978,6 +989,10 @@ func parseClusterInitArgs(args []string) (clusterInitOptions, helpKind, error) {
 	if o.certDays < 1 || o.certDays > 3650 || o.systemdStopTimeout < 31 {
 		return o, helpNone, hintErr("--cert-days must be 1..3650 and --systemd-stop-timeout >= 31")
 	}
+	o.sandboxDomain, err = normalizeSandboxDomainFlag(o.sandboxDomain)
+	if err != nil {
+		return o, helpNone, err
+	}
 	o.tlsHosts = tlsHosts
 	o.extraDNS, o.extraIPs, err = collectSANs(advHost, listenHost, o.tlsHosts)
 	if err != nil {
@@ -1032,6 +1047,7 @@ func executeClusterInit(opts clusterInitOptions) (clusterInitResult, string, str
 		ClusterID:          opts.clusterID,
 		Listen:             opts.listen,
 		Advertise:          opts.advertise,
+		SandboxDomain:      opts.sandboxDomain,
 		ManagementOrigin:   mgmtOrigin,
 		ControllerIdentity: opts.controllerIdentity,
 		GatewayIdentity:    opts.gatewayIdentity,
@@ -1104,7 +1120,7 @@ func executeClusterInit(opts clusterInitOptions) (clusterInitResult, string, str
 		clusterCACert, clusterCAKey,
 		opts.controllerIdentity, "CellGlen Cluster",
 		[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		opts.extraDNS, opts.extraIPs, opts.certDays,
+		withSandboxSAN(opts.extraDNS, opts.sandboxDomain), opts.extraIPs, opts.certDays,
 	)
 	if err != nil {
 		return res, "tls_generation_failed", "", 1
@@ -1166,6 +1182,7 @@ func executeClusterInit(opts clusterInitOptions) (clusterInitResult, string, str
 
 	controllerCfg := server.Config{
 		Listen:                       opts.listen,
+		SandboxDomain:                opts.sandboxDomain,
 		DataDir:                      dataDir,
 		PostgresDSNFile:              opts.postgresDSNFile,
 		PostgresSchema:               opts.postgresSchema,
@@ -1343,7 +1360,7 @@ func parseClusterNodeBundleArgs(args []string) (clusterNodeBundleOptions, helpKi
 	f.Uint64Var(&o.cpuQuotaUS, "cpu-quota-us", 0, "")
 	f.Uint64Var(&o.cpuPeriodUS, "cpu-period-us", 100000, "")
 	f.Uint64Var(&o.cpuWeight, "cpu-weight", 100, "")
-	f.IntVar(&o.memoryPoolMB, "memory-pool-mb", 4096, "")
+	f.IntVar(&o.memoryPoolMB, "memory-pool-mb", 0, "")
 	f.BoolVar(&o.enableDiskQuota, "enable-disk-quota", false, "")
 	f.IntVar(&o.diskPoolGB, "disk-pool-gb", 20, "")
 	f.IntVar(&o.diskHeadroomGB, "disk-headroom-gb", 4, "")
@@ -1371,14 +1388,22 @@ func parseClusterNodeBundleArgs(args []string) (clusterNodeBundleOptions, helpKi
 	if f.NArg() != 0 {
 		return o, helpNone, hintErr("unexpected positional argument")
 	}
+	memoryPoolExplicit := false
 	f.Visit(func(fl *flag.Flag) {
 		switch fl.Name {
 		case "listen":
 			o.listenExplicit = true
 		case "cpu-quota-us":
 			o.cpuQuotaExplicit = true
+		case "memory-pool-mb":
+			memoryPoolExplicit = true
 		}
 	})
+	var err error
+	o.memoryPoolMB, err = resolveMemoryPoolMB(o.memoryPoolMB, 128, memoryPoolExplicit)
+	if err != nil {
+		return o, helpNone, err
+	}
 
 	if !isCanonicalAbs(o.clusterDir) || !clusterSlug(o.nodeID) || !isCanonicalAbs(o.nodeDir) || !isCanonicalAbs(o.outPath) {
 		return o, helpNone, hintErr("--cluster-dir, --node-id, --node-dir, and --out are required (absolute paths)")
@@ -1529,7 +1554,7 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 	if opts.certDays < 1 || opts.certDays > 3650 {
 		opts.certDays = 365
 	}
-	if opts.memoryPoolMB < state.MemoryMB || opts.memoryPoolMB > 16*1024*1024 {
+	if opts.memoryPoolMB < state.MemoryMB {
 		return res, "invalid_arguments", 2
 	}
 	resolvedCPUQuota := resolveCPUQuota(opts.cpuQuotaUS, opts.cpuPeriodUS, state.VCPUs, opts.cpuQuotaExplicit)
@@ -1817,6 +1842,7 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 		Advertise:        opts.advertise,
 		DefaultNodeDir:   opts.nodeDir,
 		BundleFile:       opts.outPath,
+		MemoryPoolMB:     opts.memoryPoolMB,
 		ControllerConfig: controllerCfgPath,
 		RegisteredNodes:  len(updatedNodes),
 		NextSteps: []string{
@@ -1937,6 +1963,7 @@ func parseClusterControllerBundleArgs(args []string) (clusterControllerBundleOpt
 	f.StringVar(&o.postgresDSNFile, "postgres-dsn-file", "", "")
 	var tlsHosts stringList
 	f.Var(&tlsHosts, "tls-host", "")
+	f.StringVar(&o.sandboxDomain, "sandbox-domain", "", "")
 	f.IntVar(&o.certDays, "cert-days", 0, "")
 	f.StringVar(&o.outPath, "out", "", "")
 
@@ -1947,10 +1974,18 @@ func parseClusterControllerBundleArgs(args []string) (clusterControllerBundleOpt
 		return o, helpNone, hintErr("unexpected positional argument")
 	}
 	f.Visit(func(fl *flag.Flag) {
-		if fl.Name == "listen" {
+		switch fl.Name {
+		case "listen":
 			o.listenExplicit = true
+		case "sandbox-domain":
+			o.sandboxDomainExplicit = true
 		}
 	})
+	var err error
+	o.sandboxDomain, err = normalizeSandboxDomainFlag(o.sandboxDomain)
+	if err != nil {
+		return o, helpNone, err
+	}
 
 	if !isCanonicalAbs(o.clusterDir) || !isCanonicalAbs(o.controllerDir) || !isCanonicalAbs(o.outPath) {
 		return o, helpNone, hintErr("--cluster-dir, --controller-dir, and --out must be absolute canonical paths")
@@ -2025,6 +2060,9 @@ func executeClusterControllerBundle(opts clusterControllerBundleOptions) (cluste
 	if err != nil {
 		return res, "invalid_arguments", "invalid --tls-host SAN", 2
 	}
+	if !opts.sandboxDomainExplicit {
+		opts.sandboxDomain = controllerCfg.SandboxDomain
+	}
 
 	pgDSNFile := controllerCfg.PostgresDSNFile
 	if opts.postgresDSNFile != "" {
@@ -2044,7 +2082,7 @@ func executeClusterControllerBundle(opts clusterControllerBundleOptions) (cluste
 		clusterCACert, clusterCAKey,
 		state.ControllerIdentity, "CellGlen Cluster",
 		[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		ctrlDNS, ctrlIPs, opts.certDays,
+		withSandboxSAN(ctrlDNS, opts.sandboxDomain), ctrlIPs, opts.certDays,
 	)
 	if err != nil {
 		return res, "tls_generation_failed", "", 1
@@ -2056,6 +2094,7 @@ func executeClusterControllerBundle(opts clusterControllerBundleOptions) (cluste
 
 	replicaCfg := controllerCfg
 	replicaCfg.Listen = opts.listen
+	replicaCfg.SandboxDomain = opts.sandboxDomain
 	replicaCfg.DataDir = dataDir
 	replicaCfg.SecretsKeyFile = "" // The replica reads its bundled data/secrets.key.
 	replicaCfg.PostgresDSNFile = pgDSNFile
@@ -2203,6 +2242,7 @@ func parseClusterGatewayBundleArgs(args []string) (clusterGatewayBundleOptions, 
 	f.StringVar(&o.binDir, "bin-dir", "/usr/local/bin", "")
 	var tlsHosts stringList
 	f.Var(&tlsHosts, "tls-host", "")
+	f.StringVar(&o.sandboxDomain, "sandbox-domain", "", "")
 	var incPairs stringList
 	f.Var(&incPairs, "node-incarnation", "")
 	f.IntVar(&o.certDays, "cert-days", 0, "")
@@ -2215,10 +2255,18 @@ func parseClusterGatewayBundleArgs(args []string) (clusterGatewayBundleOptions, 
 		return o, helpNone, hintErr("unexpected positional argument")
 	}
 	f.Visit(func(fl *flag.Flag) {
-		if fl.Name == "listen" {
+		switch fl.Name {
+		case "listen":
 			o.listenExplicit = true
+		case "sandbox-domain":
+			o.sandboxDomainExplicit = true
 		}
 	})
+	var err error
+	o.sandboxDomain, err = normalizeSandboxDomainFlag(o.sandboxDomain)
+	if err != nil {
+		return o, helpNone, err
+	}
 
 	if !isCanonicalAbs(o.clusterDir) || !isCanonicalAbs(o.gatewayDir) || !isCanonicalAbs(o.outPath) {
 		return o, helpNone, hintErr("--cluster-dir, --gateway-dir, and --out must be absolute canonical paths")
@@ -2312,13 +2360,16 @@ func executeClusterGatewayBundleWithEnv(ctx context.Context, opts clusterGateway
 	if err != nil {
 		return res, "invalid_arguments", 2
 	}
+	if !opts.sandboxDomainExplicit {
+		opts.sandboxDomain = controllerCfg.SandboxDomain
+	}
 
 	// Sign gateway public server cert with Public CA and internal mTLS client cert with Cluster Role CA.
 	pubSrvCertPEM, pubSrvKeyPEM, err := issueCert(
 		pubCACert, pubCAKey,
 		state.GatewayIdentity+"-public", "CellGlen Data Gateway",
 		[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		gwDNS, gwIPs, opts.certDays,
+		withSandboxSAN(gwDNS, opts.sandboxDomain), gwIPs, opts.certDays,
 	)
 	if err != nil {
 		return res, "tls_generation_failed", 1
@@ -2372,7 +2423,8 @@ func executeClusterGatewayBundleWithEnv(ctx context.Context, opts clusterGateway
 	tlsDir := filepath.Join(opts.gatewayDir, "tls")
 	configDir := filepath.Join(opts.gatewayDir, "config")
 	gwCfg := datagateway.Config{
-		Listen: opts.listen,
+		Listen:        opts.listen,
+		SandboxDomain: opts.sandboxDomain,
 		PublicTLS: datagateway.PublicTLS{
 			CertFile: filepath.Join(tlsDir, "public-server.crt"),
 			KeyFile:  filepath.Join(tlsDir, "public-server.key"),
@@ -3602,6 +3654,9 @@ func writeClusterInitTable(out io.Writer, res clusterInitResult) error {
 	}
 	fmt.Fprintf(&b, "  cluster ID:          %s\n", res.ClusterID)
 	fmt.Fprintf(&b, "  listen / advertise:  %s / %s\n", res.Listen, res.Advertise)
+	if res.SandboxDomain != "" {
+		fmt.Fprintf(&b, "  sandbox domain:      %s\n", res.SandboxDomain)
+	}
 	fmt.Fprintf(&b, "  controller identity: %s (gateway: %s)\n", res.ControllerIdentity, res.GatewayIdentity)
 	fmt.Fprintf(&b, "  controller config:   %s\n", res.ControllerConfig)
 	fmt.Fprintf(&b, "  systemd unit:        %s\n", res.SystemdUnit)
@@ -3631,6 +3686,7 @@ func writeClusterNodeBundleTable(out io.Writer, res clusterNodeBundleResult) err
 	fmt.Fprintf(&b, "Generated node-agent bundle for %s (%s)\n", res.NodeID, res.Advertise)
 	fmt.Fprintf(&b, "  bundle archive:    %s (mode 0600; contains NO CA private keys)\n", res.BundleFile)
 	fmt.Fprintf(&b, "  default node dir:  %s\n", res.DefaultNodeDir)
+	fmt.Fprintf(&b, "  RAM pool:          %d MiB\n", res.MemoryPoolMB)
 	fmt.Fprintf(&b, "  controller config: %s updated (%d node(s) registered)\n", res.ControllerConfig, res.RegisteredNodes)
 	fmt.Fprintln(&b, "\nNext steps:")
 	for i, step := range res.NextSteps {

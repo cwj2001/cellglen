@@ -9,7 +9,7 @@ Install CellGlen on one Linux host with a local SQLite policy store. For separat
 | **OS & kernel** | `x86_64` Linux, `systemd`, cgroup v2 | Requires `ip` (`iproute2`/`iproute`) and `nftables` supporting `destroy`. |
 | **KVM access** | `/dev/kvm` R/W | Needed by both the service user and jailed Firecracker UIDs (`uidBase + slot`, no supplementary groups) — see [Host jail invariants](#host-jail-invariants). |
 | **Template build** | Docker or Podman + `mkfs.ext4` | Root-capable container runtime for building (`python:3.12-alpine`) and internet access to fetch pinned Firecracker/kernel artifacts. Not needed at sandbox runtime. |
-| **Memory** | **8 GiB** effective limit | 4 GiB sandbox pool + 4 GiB system reserve (cgroup/host memory limit, not reserved free RAM). |
+| **Memory** | **8 GiB** recommended | The default sandbox pool is up to 4 GiB, reduced for cloud hosts that report less than 8 GiB. Leave 4 GiB for the system under both host and cgroup limits. |
 | **Disk** | **34 GiB** (when using quotas) | 20 GiB pool + 8 GiB cache + 4 GiB headroom + 2 GiB reserve on XFS/ext4 (`~/cellglen-local/home`). XFS `reflink=1` enables fast clones; for btrfs, omit `--enable-disk-quota`. |
 
 Install host tools (example using Podman):
@@ -60,9 +60,12 @@ Create the dedicated service account and allow jailed Firecracker UIDs to open `
 ```sh
 SERVICE_USER=cellglen
 sudo useradd --create-home --shell /bin/bash "$SERVICE_USER"
-echo 'KERNEL=="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm-cellglen.rules >/dev/null
-sudo udevadm control --reload-rules && sudo udevadm trigger /dev/kvm
+# Default uidBase=2000000, slots=64. Adjust both ends for a custom jail.
+sudo setfacl -m "u:${SERVICE_USER}:rw" /dev/kvm
+seq -f 'u:%.0f:rw' 2000001 2000064 | sudo setfacl -M - /dev/kvm
 ```
+
+Persist these ACLs in the host's device provisioning or udev rules so they survive a reboot. Membership in the service user's `kvm` group does not grant access to the jailed UIDs. `up` checks the device and its effective ACL mask; it never changes its permissions.
 
 Bootstrap CellGlen (state defaults to `cellglen-local` under `$SERVICE_USER`'s home directory; add `--enable-disk-quota` for XFS/ext4 disk quotas or `--with-s3fs` for read-only S3 `/dataset` bindings):
 
@@ -78,7 +81,7 @@ Verify the template under the service account:
 sudo -iu "$SERVICE_USER" cellglen template list
 ```
 
-`cellglen up` runs six steps in order: `artifacts fetch` (pinned Firecracker + FUSE kernel into `/opt/cellglen`) → `init` (`config/sandboxd.json`, TLS, default CLI profile) → `host setup` (jail + `cellglen-vmm-helper.service` + `cellglen-local.service`) → `doctor` → `template build` (`python` preset, no passwordless sudo for container/fs tools) → `service start` (starts `cellglen-local.service`, which pulls in `cellglen-vmm-helper.service` via `Wants=`).
+`cellglen up` runs `artifacts fetch` → `init` → jailed KVM preflight → `host setup` → `doctor` → `template build` → `service start`. `--dry-run` shows the plan without writing host state. To set the pool explicitly, pass `--memory-pool-mb N`. For preview URLs, pass `--sandbox-domain apps.example.com` and point wildcard DNS at the public listener; the generated certificate includes `*.apps.example.com`.
 
 <p class="docs-diagram docs-diagram-svg" tabindex="0">
   <img src="../public/diagrams/single-host-bootstrap-light.svg#gh-light-mode-only" alt="Single-host bootstrap with cellglen up showing six ordered steps across Root and Service User lanes: Fetch, Init, Host Setup, Doctor, Template, and Start" />
@@ -177,7 +180,7 @@ cellglen serve controller --version
 | **Resident helper daemon** | `cellglen-vmm-helper.service` runs `vmm-helper daemon --socket /run/cellglen/vmm-helper.sock` as root (`KillMode=process`, `LimitNOFILE=1048576`), binds `/run/cellglen/vmm-helper.sock` (`0660 root:<nodeGID>`, mutual `SO_PEERCRED`), programs `nftables` over native Netlink (`CELLGLEN_VMM_HELPER_NFT_BACKEND`, default `netlink`), and keeps a pool of fresh blank network namespaces (`CELLGLEN_VMM_HELPER_WARM_POOL`, default `min(256, slots/2)`) with a `250 ms` refill quiet window. Used namespaces are torn down, not returned to the warm pool. `cellglen doctor` verifies `vmm_helper_daemon`. |
 | **Sandbox interfaces** | `cellglen host setup` installs `/etc/udev/rules.d/99-cellglen-net.rules` for `cgv*` interfaces to avoid triggering host udev/systemd network work during bursts. |
 | **Scoped sudo & `sudo.conf` (fallback)** | `/etc/sudoers.d/cellglen` (`0440`) allows passwordless sudo **only** for the exact `vmm-helper` path (`Defaults:#<uid> !fqdn, !syslog, !pam_session, !use_pty`) as automatic fallback when the daemon socket is absent. Default `host setup` also sets `Set probe_interfaces false` in host-wide `/etc/sudo.conf` (pass `--skip-sudoers` if IP-based sudoers rules require manual management). |
-| **`/dev/kvm` jail access** | Jailed Firecracker UIDs (`uidBase + slot`) open `/dev/kvm` without supplementary groups. On `0660 root:kvm` hosts, configure a persistent udev rule (`/etc/udev/rules.d/99-kvm-cellglen.rules`: `KERNEL=="kvm", MODE="0666"`) or equivalent ACLs (`cellglen doctor` checks `kvm_jail_access`). |
+| **`/dev/kvm` jail access** | Jailed Firecracker UIDs (`uidBase + slot`) open `/dev/kvm` without supplementary groups. Preserve `0660 root:kvm` with explicit read/write ACLs for the configured UIDs. Check `kvm_jail_access` in `cellglen doctor`. |
 | **Host forwarding** | Check `cellglen doctor` for `host_ip_forward` and (especially with Docker) `host_forward_policy` — see [host forwarding prerequisite](../guides/egress.md#host-forwarding-prerequisite). |
 
 </details>

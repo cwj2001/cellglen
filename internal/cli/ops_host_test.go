@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -299,6 +300,7 @@ func healthyDoctorEnv(t *testing.T, initDir string) (doctorEnv, map[string]fileM
 		firecracker.DefaultHelperDaemonSocket: {Exists: true, IsSock: true, Mode: 0660, UID: 0},
 	}
 	files := map[string][]byte{
+		"/proc/meminfo":                                           []byte("MemTotal: 8388608 kB\n"),
 		"/proc/sys/fs/protected_hardlinks":                        []byte("1\n"),
 		"/proc/sys/net/ipv4/ip_forward":                           []byte("1\n"),
 		"/proc/sys/net/ipv4/ip_local_port_range":                  []byte("32768\t60999\n"),
@@ -337,7 +339,8 @@ func healthyDoctorEnv(t *testing.T, initDir string) (doctorEnv, map[string]fileM
 			}
 			return nil, os.ErrNotExist
 		},
-		accessRW:     func(p string) error { return nil },
+		statfsType:   func(string) (int64, error) { return unix.EXT4_SUPER_MAGIC, nil },
+		readKVMACL:   func() ([]byte, error) { return nil, nil },
 		lookTool:     func(name string) (string, error) { return "/usr/sbin/" + name, nil },
 		probeReflink: func(dir string) error { return nil },
 		sha256File: func(p string) (string, error) {
@@ -359,7 +362,7 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 	_ = os.Chmod(parent, 0700)
 	initDir := filepath.Join(parent, "local")
 	var out, diag bytes.Buffer
-	if code := Run(context.Background(), []string{"init", "--dir", initDir}, bytes.NewReader(nil), &out, &diag); code != 0 {
+	if code := Run(context.Background(), []string{"init", "--dir", initDir, "--memory-pool-mb", "4096", "--enable-disk-quota"}, bytes.NewReader(nil), &out, &diag); code != 0 {
 		t.Fatalf("init failed: %s %s", out.String(), diag.String())
 	}
 
@@ -439,6 +442,21 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 		t.Fatalf("expected friendly reflink sparse-copy warn check in %+v", resExt4.Checks)
 	}
 
+	// CoW capability does not make btrfs a supported disk quota filesystem.
+	envBtrfs, _, _, _ := healthyDoctorEnv(t, initDir)
+	envBtrfs.statfsType = func(path string) (int64, error) {
+		if path == filepath.Join(initDir, "resources") {
+			return unix.BTRFS_SUPER_MAGIC, nil
+		}
+		return unix.EXT4_SUPER_MAGIC, nil
+	}
+	resBtrfs := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, envBtrfs)
+	if !slices.ContainsFunc(resBtrfs.Checks, func(c doctorCheck) bool {
+		return c.Name == "disk_quota_filesystem" && c.Status == "warn" && strings.Contains(c.Detail, "btrfs")
+	}) {
+		t.Fatalf("doctor missed disk quota on btrfs: %+v", resBtrfs.Checks)
+	}
+
 	// 3. Individual required failure cases set OK=false with actionable fix.
 	for _, tc := range []struct {
 		name      string
@@ -446,8 +464,11 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 		breakEnv  func(*doctorEnv, map[string]fileMeta, map[string][]byte)
 	}{
 		{"missing-kvm", "kvm", func(e *doctorEnv, m map[string]fileMeta, _ map[string][]byte) { delete(m, "/dev/kvm") }},
-		{"kvm-eacces", "kvm", func(e *doctorEnv, _ map[string]fileMeta, _ map[string][]byte) {
-			e.accessRW = func(string) error { return os.ErrPermission }
+		{"kvm-eacces", "kvm_jail_access", func(_ *doctorEnv, m map[string]fileMeta, _ map[string][]byte) {
+			m["/dev/kvm"] = fileMeta{Exists: true, IsChar: true, Mode: 0o660, GID: 108}
+		}},
+		{"memory-pool-exceeds-reserve", "memory_pool", func(_ *doctorEnv, _ map[string]fileMeta, f map[string][]byte) {
+			f["/proc/meminfo"] = []byte("MemTotal: 8388607 kB\n")
 		}},
 		{"missing-nft", "nftables", func(e *doctorEnv, _ map[string]fileMeta, _ map[string][]byte) {
 			e.lookTool = func(string) (string, error) { return "", errors.New("not found") }

@@ -48,7 +48,8 @@ func TestInitGeneratesStrictSingleHostDeployment(t *testing.T) {
 		"--max-instances", "4",
 		"--port-min", "6000",
 		"--port-max", "6000",
-		"--memory-pool-mb", "4096",
+		"--memory-pool-mb", "3072",
+		"--sandbox-domain", "LOCALHOST",
 		"--tls-host", "sandbox.local",
 		"--tls-host", "2001:db8::1",
 		"--enable-disk-quota",
@@ -150,6 +151,12 @@ func TestInitGeneratesStrictSingleHostDeployment(t *testing.T) {
 	}
 	if cfg.DefaultStorageMode != "none" {
 		t.Fatalf("expected cellglen init to emit defaultStorageMode=none, got %q", cfg.DefaultStorageMode)
+	}
+	if cfg.SandboxDomain != "localhost" || res.SandboxDomain != "localhost" {
+		t.Fatalf("expected normalized sandbox domain: config=%q summary=%q", cfg.SandboxDomain, res.SandboxDomain)
+	}
+	if cfg.NodeResources.MemoryPoolBytes != 3072<<20 || res.MemoryPoolMB != 3072 {
+		t.Fatalf("explicit RAM pool was not retained: config=%d bytes summary=%d MiB", cfg.NodeResources.MemoryPoolBytes, res.MemoryPoolMB)
 	}
 	if cfg.APIKeySHA256 != wantSHA {
 		t.Fatalf("loaded apiKeySha256 mismatch")
@@ -259,7 +266,7 @@ func TestInitGeneratesStrictSingleHostDeployment(t *testing.T) {
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(caCert)
-	for _, dns := range []string{"localhost", "127.0.0.1", "::1", "sandbox.local", "2001:db8::1"} {
+	for _, dns := range []string{"localhost", "8080-sbx.localhost", "127.0.0.1", "::1", "sandbox.local", "2001:db8::1"} {
 		if _, err := srvCert.Verify(x509.VerifyOptions{Roots: roots, DNSName: dns, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err != nil {
 			t.Fatalf("server cert failed Verify(%q): %v", dns, err)
 		}
