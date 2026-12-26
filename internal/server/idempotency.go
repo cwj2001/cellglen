@@ -233,6 +233,17 @@ func (e *createEntry) respond(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(e.body)
 }
 
+func (s *sandboxGateway) respondKeyedCreate(e *createEntry, w http.ResponseWriter, r *http.Request) {
+	// A waiter or PG claim can outlive the parent even when auth succeeded
+	// before joining it. Do not replay a credential-bearing success then.
+	if principal := spawnPrincipal(r.Context()); principal != nil && e.status == http.StatusCreated {
+		if _, live := s.liveSpawnDeadline(w, r.Context(), principal.claims); !live {
+			return
+		}
+	}
+	e.respond(w, r)
+}
+
 func (s *sandboxGateway) runKeyedCreate(e *createEntry, r *http.Request, next http.HandlerFunc) {
 	defer e.cancel()
 	if s.wakeBaseCtx != nil {
@@ -371,13 +382,19 @@ func (s *sandboxGateway) withCreateIdempotency(next http.HandlerFunc) http.Handl
 			fingerprintBody = append(raw, 0)
 		}
 		fingerprint := sha256.Sum256(fingerprintBody)
+		key := values[0]
+		if principal := spawnPrincipal(r.Context()); principal != nil {
+			// Public keys cannot contain control characters, so a caller
+			// cannot alias an internal namespace with a crafted header.
+			key = "\x01spawn:" + scopedSpawnIdentity(principal, key)
+		}
 		c := &s.idempotency
 		if c.pg != nil {
-			e := createEntry{key: values[0], fingerprint: fingerprint}
+			e := createEntry{key: key, fingerprint: fingerprint}
 			s.postgresKeyedCreate(w, r, &e, raw, next)
 			return
 		}
-		e, work := c.join(r.Context(), values[0], fingerprint)
+		e, work := c.join(r.Context(), key, fingerprint)
 		if e == nil {
 			if r.Context().Err() != nil {
 				return
@@ -406,7 +423,7 @@ func (s *sandboxGateway) withCreateIdempotency(next http.HandlerFunc) http.Handl
 			}
 			c.mu.Unlock()
 		case <-e.done:
-			e.respond(w, r)
+			s.respondKeyedCreate(e, w, r)
 		}
 	}
 }

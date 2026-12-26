@@ -3,12 +3,13 @@ package server
 import (
 	"encoding/base64"
 	"encoding/json"
-	"github.com/cwj2001/cellglen/internal/core"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
 )
 
 type listCursor struct {
@@ -63,6 +64,11 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	startsOnly := states["queued"] || states["starting"]
+	principal := spawnPrincipal(r.Context())
+	if principal != nil && startsOnly {
+		reject(w, http.StatusForbidden, "startup inventory requires an API key")
+		return
+	}
 	if startsOnly && (states["running"] || states["paused"] || states["hibernated"] || states["remote-hibernated"] ||
 		query.Has("metadata") || query.Has("template") || query.Has("startedAfter")) {
 		reject(w, 400, "startup inventory supports only queued and starting states, order and pagination")
@@ -141,6 +147,9 @@ func (s *sandboxGateway) list(w http.ResponseWriter, r *http.Request) {
 	var nextToken string
 	templateFilter := query.Get("template")
 	for _, instance := range instances {
+		if principal != nil && !principal.owns(instance) {
+			continue
+		}
 		// The SDK's paused filter includes both hibernated states. Native
 		// callers can still select either hibernation state explicitly.
 		matchesState := states[instance.State] || states["paused"] && isSuspendedState(instance.State)

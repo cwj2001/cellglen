@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
@@ -33,27 +34,30 @@ type VolumeAttachmentRequest struct {
 }
 
 type CreateRequest struct {
-	Placement              core.Placement                   `json:"placement,omitzero"`
-	Async                  bool                             `json:"async,omitempty"`
-	Egress                 egress.Request                   `json:"egress"`
-	DynamicCredentials     []egressbroker.DynamicRoute      `json:"dynamicCredentials,omitempty"`
-	ID                     string                           `json:"id,omitempty"`
-	OperationID            string                           `json:"operationId,omitempty"`
-	StorageBindingID       string                           `json:"storageBindingId"`
-	StorageMode            string                           `json:"storageMode,omitempty"`
-	TemplateID             string                           `json:"templateId"`
-	TemplateManifestSHA256 string                           `json:"templateManifestSHA256,omitempty"`
-	CheckpointAdmission    CheckpointAdmission              `json:"checkpointAdmission,omitempty"`
-	RestoreFidelity        checkpointstore.RestoreFidelity  `json:"restoreFidelity,omitempty"`
-	AdoptCheckpointPin     bool                             `json:"adoptCheckpointPin,omitempty"`
-	TimeoutSeconds         int                              `json:"timeoutSeconds"`
-	AutoPause              bool                             `json:"autoPause,omitempty"`
-	DisableAutoResume      bool                             `json:"disableAutoResume,omitempty"`
-	Metadata               map[string]string                `json:"metadata,omitempty"`
-	EnvVars                map[string]string                `json:"envVars,omitempty"`
-	Deterministic          *DeterministicRolloutSpec        `json:"deterministic,omitempty"`
-	Volumes                []VolumeAttachmentRequest        `json:"volumes,omitempty"`
-	SharedDirs             []firecracker.SharedDirMountSpec `json:"sharedDirs,omitempty"`
+	Placement              core.Placement                  `json:"placement,omitzero"`
+	Async                  bool                            `json:"async,omitempty"`
+	Egress                 egress.Request                  `json:"egress"`
+	DynamicCredentials     []egressbroker.DynamicRoute     `json:"dynamicCredentials,omitempty"`
+	ID                     string                          `json:"id,omitempty"`
+	OperationID            string                          `json:"operationId,omitempty"`
+	StorageBindingID       string                          `json:"storageBindingId"`
+	StorageMode            string                          `json:"storageMode,omitempty"`
+	TemplateID             string                          `json:"templateId"`
+	TemplateManifestSHA256 string                          `json:"templateManifestSHA256,omitempty"`
+	CheckpointAdmission    CheckpointAdmission             `json:"checkpointAdmission,omitempty"`
+	RestoreFidelity        checkpointstore.RestoreFidelity `json:"restoreFidelity,omitempty"`
+	AdoptCheckpointPin     bool                            `json:"adoptCheckpointPin,omitempty"`
+	TimeoutSeconds         int                             `json:"timeoutSeconds"`
+	// Spawn grants are absolute even when startup delays the ready-time lease.
+	ExpiresNoLaterThan  time.Time                        `json:"expiresNoLaterThan,omitzero"`
+	SpawnNetworkCeiling *egress.Ceiling                  `json:"spawnNetworkCeiling,omitempty"`
+	AutoPause           bool                             `json:"autoPause,omitempty"`
+	DisableAutoResume   bool                             `json:"disableAutoResume,omitempty"`
+	Metadata            map[string]string                `json:"metadata,omitempty"`
+	EnvVars             map[string]string                `json:"envVars,omitempty"`
+	Deterministic       *DeterministicRolloutSpec        `json:"deterministic,omitempty"`
+	Volumes             []VolumeAttachmentRequest        `json:"volumes,omitempty"`
+	SharedDirs          []firecracker.SharedDirMountSpec `json:"sharedDirs,omitempty"`
 
 	// MinFidelity is an explicitly authorized floor for a shared import.
 	// RestoreFidelity remains the exact private grant / resolved inner tier.
@@ -103,10 +107,11 @@ type UpdateNetworkRequest struct {
 // TimeoutRequest identifies one journal lease extension. Exact replay returns
 // the original outcome; a changed timeout within that scope conflicts.
 type TimeoutRequest struct {
-	ID             string `json:"id"`
-	OperationID    string `json:"operationId"`
-	TimeoutSeconds int    `json:"timeoutSeconds"`
-	ExtendOnly     bool   `json:"extendOnly,omitempty"`
+	ID                 string    `json:"id"`
+	OperationID        string    `json:"operationId"`
+	TimeoutSeconds     int       `json:"timeoutSeconds"`
+	ExtendOnly         bool      `json:"extendOnly,omitempty"`
+	ExpiresNoLaterThan time.Time `json:"expiresNoLaterThan,omitzero"`
 }
 
 type CreateResultRequest struct {

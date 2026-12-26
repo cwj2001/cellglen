@@ -241,5 +241,5 @@ func (s *sandboxGateway) postgresKeyedCreate(w http.ResponseWriter, r *http.Requ
 			slog.ErrorContext(r.Context(), "failed to persist completed create idempotency record", "key", e.key, "error", err)
 		}
 	}
-	e.respond(w, r)
+	s.respondKeyedCreate(e, w, r)
 }

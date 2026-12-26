@@ -5,9 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/cwj2001/cellglen/internal/core"
 	"strings"
-	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
 )
 
 // ReconcileReport distinguishes retained responsibility from recovered success.
@@ -247,7 +247,8 @@ func (a *Agent) reconcileWitness(ctx context.Context, q command, w completionWit
 			}
 			accepted.EnvdObservation = canonical.EnvdObservation
 			accepted.CreatedAt, accepted.ExpiresAt, accepted.State = canonical.CreatedAt, canonical.ExpiresAt, canonical.State
-			valid = q.Create != nil && q.Create.ID == w.Entity && canonical.CreatedAt.Equal(w.ReadyAt) && canonical.ExpiresAt.Equal(w.ExpiresAt) && canonical.ExpiresAt.Equal(canonical.CreatedAt.Add(time.Duration(q.Create.TimeoutSeconds)*time.Second))
+			valid = q.Create != nil && q.Create.ID == w.Entity && w.ReadyAt.Before(w.ExpiresAt) && canonical.CreatedAt.Equal(w.ReadyAt) && canonical.ExpiresAt.Equal(w.ExpiresAt) &&
+				canonical.ExpiresAt.Equal(boundedLease(canonical.CreatedAt, q.Create.TimeoutSeconds, q.Create.ExpiresNoLaterThan))
 		} else {
 			valid = q.Operation == "refresh" && canonical.CreatedAt.Equal(w.ReadyAt) && canonical.ExpiresAt.Equal(w.ExpiresAt)
 		}

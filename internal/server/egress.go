@@ -30,7 +30,7 @@ func decodeEgressFields(fields map[string]json.RawMessage) (egress.Request, erro
 }
 
 func (r *createRequest) UnmarshalJSON(data []byte) error {
-	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "sharedDirs", "httpPorts", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "allowInternetAccess", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations", "deterministic")
+	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "sharedDirs", "httpPorts", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "allowInternetAccess", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations", "deterministic", "spawnCapability", "subSpawn")
 	if err != nil {
 		return err
 	}
@@ -94,6 +94,7 @@ func (r *createRequest) decodeFields(data []byte, fields map[string]json.RawMess
 			}
 			egressFields["network"] = stripped
 			networkRules = rules
+			decoded.hasNetworkRules = true
 		}
 	}
 	policy, err := decodeEgressFields(egressFields)

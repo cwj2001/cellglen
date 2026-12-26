@@ -47,6 +47,14 @@ func (a *Agent) wallTime() time.Time {
 	return time.Now()
 }
 
+func boundedLease(start time.Time, seconds int, limit time.Time) time.Time {
+	deadline := start.Add(time.Duration(seconds) * time.Second)
+	if !limit.IsZero() && limit.Before(deadline) {
+		return limit
+	}
+	return deadline
+}
+
 // The journal is the lease authority. The result and deadline share one commit,
 // so replay never recomputes a deadline, including after expiry or removal.
 func (a *Agent) executeLifetime(ctx context.Context, q command) response {
@@ -102,7 +110,11 @@ func (a *Agent) executeLifetime(ctx context.Context, q command) response {
 			if err != nil || !a.matchesPortReservationLocked(q.ID, i.Ports, ports) {
 				return pending()
 			}
-			deadline := a.wallTime().Add(time.Duration(q.Timeout.TimeoutSeconds) * time.Second).UTC()
+			now := a.wallTime().UTC()
+			deadline := boundedLease(now, q.Timeout.TimeoutSeconds, q.Timeout.ExpiresNoLaterThan)
+			if !now.Before(deadline) {
+				return refused("expired")
+			}
 			if deadline.After(i.ExpiresAt) {
 				i.ExpiresAt = deadline
 				extended = true
