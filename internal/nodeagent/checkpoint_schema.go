@@ -105,7 +105,7 @@ func validateAgentSchema(reader agentSchemaReader, version int) error {
 				continue
 			}
 		}
-		if !ok || normalizedSchema(statement.String) != normalizedSchema(expected) {
+		if !ok || (normalizedSchema(statement.String) != normalizedSchema(expected) && !validLegacyStepSchema(name, statement.String)) {
 			return errors.New("agent authority schema has unknown objects or changed constraints")
 		}
 		seen[name] = true

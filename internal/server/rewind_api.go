@@ -122,6 +122,9 @@ func rewindReject(w http.ResponseWriter, err error) {
 		reject(w, http.StatusNotFound, "step or sandbox not found")
 	case errors.Is(err, nodeagent.ErrRewindVolumesAttached):
 		rejectWithHint(w, http.StatusConflict, "writable_volumes_attached", "step checkpoints and rewind are not supported while writable volumes are attached", writableVolumesHint)
+	case errors.Is(err, nodeagent.ErrRewindVolumeMismatch):
+		rejectWithHint(w, http.StatusConflict, "rewind_volume_mismatch", nodeagent.ErrRewindVolumeMismatch.Error(),
+			"The same read-only volumes, slots, mount paths and image versions are required. For older steps without volume identity, use a new checkpoint.")
 	case errors.Is(err, nodeagent.ErrStepExists), errors.Is(err, nodeagent.ErrRewindInProgress):
 		reject(w, http.StatusConflict, "step already exists or sandbox is busy")
 	default:
