@@ -396,6 +396,7 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 				source.parent = o.ParentMemPayload
 			}
 		}
+		f.invalidateSharedMemfdOrigin(i.ID)
 		span := phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "snapshot_create")
 		err = capture(ctx, i.ID, dir)
 		span.End()

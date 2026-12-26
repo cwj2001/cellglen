@@ -10,6 +10,8 @@ import (
 
 func (f *Firecracker) HasLiveSharedMemfd(string) bool { return false }
 
+func (f *Firecracker) invalidateSharedMemfdOrigin(string) {}
+
 func (f *Firecracker) closeSharedMemfd(string) error { return nil }
 
 func (f *Firecracker) resolveSharedMemfdMode(context.Context) (bool, error) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -26,7 +27,7 @@ type fcVersionDriver interface {
 type fcSharedMemfd struct {
 	file   *os.File
 	size   int64
-	origin fcSnapshotBase
+	origin atomic.Pointer[fcSnapshotBase]
 	hot    *HotChunkHint
 }
 
@@ -48,13 +49,22 @@ func (f *Firecracker) registerSharedMemfd(id string, file *os.File, size int64, 
 	live := &fcSharedMemfd{file: file, size: size, hot: hot}
 	if f.w != nil {
 		if o, err := f.readVMOrigin(id); err == nil && !o.DirtyBitmapReset && o.ParentFullMemPath == "" {
-			live.origin = o.fcSnapshotBase
+			live.origin.Store(new(o.fcSnapshotBase))
 		}
 	}
 	if _, loaded := f.uffd.sharedMemfds.LoadOrStore(id, live); loaded {
 		return errors.New("Firecracker SharedMemfd already registered")
 	}
 	return nil
+}
+
+// Legacy snapshots can drain the KVM log even when their reply is lost.
+// Keep the descriptor, but never again assume this run's bitmap covers
+// changes since load. State-only shared captures have a cumulative log.
+func (f *Firecracker) invalidateSharedMemfdOrigin(id string) {
+	if v, ok := f.uffd.sharedMemfds.Load(id); ok {
+		v.(*fcSharedMemfd).origin.Store(nil)
+	}
 }
 
 func (f *Firecracker) takeSharedMemfd(id string) *fcSharedMemfd {
@@ -97,8 +107,8 @@ func (f *Firecracker) captureSharedMemfdHibernation(ctx context.Context, id, dir
 		return nil, err
 	}
 	live := v.(*fcSharedMemfd)
-	if origin.DirtyBitmapReset && live.origin != origin.fcSnapshotBase {
-		// Remote or layered restore: the retained head isn't a complete parent.
+	if base := live.origin.Load(); base == nil || *base != origin.fcSnapshotBase {
+		// A remote/layered restore or a drained bitmap needs a full comparison.
 		return nil, nil
 	}
 	if live.size != source.base.BaseMemBytes {
