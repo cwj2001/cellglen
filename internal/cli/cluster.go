@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
@@ -36,6 +37,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -75,7 +77,8 @@ const clusterInitHelp = `Usage: cellglen cluster init [OPTIONS]
 Initialize a multi-machine CellGlen Controller directory with Public CA,
 Internal Cluster Role CA (private keys remain strictly on the controller),
 controller mTLS identity, operator client profile, controller.json, and a
-hardened cellglen-controller.service unit.
+hardened cellglen-controller.service unit. Signed control streams are enabled
+automatically; the private Ed25519 seed stays in controller data directories.
 
 Options:
   --dir ABS_DIR                 Target controller directory (required; must be empty/new)
@@ -155,7 +158,8 @@ const clusterControllerBundleHelp = `Usage: cellglen cluster controller-bundle [
 Sign a fresh per-replica Controller mTLS certificate using the primary
 Controller's Cluster Role CA (never copying any CA private key into the
 bundle), and pack the public CA certificates, replica config and systemd unit,
-and the primary's data/secrets.key into a private 0600 .tar.gz bundle.
+the primary's data/secrets.key, and its tls/stream-signing.key (if signing is
+configured) into a private 0600 .tar.gz bundle.
 Restore the original vault key before bundling an initialized primary whose
 key is missing. Transfer the bundle privately and remove temporary copies.
 
@@ -178,7 +182,9 @@ const clusterGatewayBundleHelp = `Usage: cellglen cluster gateway-bundle [OPTION
 Sign a Data Gateway public server certificate (Public CA) and internal mTLS
 client certificate (Cluster Role CA) without ever copying CA private keys,
 generate config/data-gateway.json and cellglen-data-gateway.service, and pack
-a private 0600 .tar.gz bundle ready for 'cellglen cluster join'.
+a private 0600 .tar.gz bundle ready for 'cellglen cluster join'. Signed
+clusters default to the controller directory without PostgreSQL or node pins.
+Legacy unsigned clusters and explicit --node-incarnation use static pins.
 
 Options:
   --cluster-dir ABS_DIR                 Controller cluster directory from 'cluster init' (required)
@@ -189,7 +195,7 @@ Options:
   --bin-dir ABS_DIR                     Binary directory on gateway host (default: /usr/local/bin)
   --tls-host HOST                       Repeatable extra SAN DNS name or IP for gateway public cert
   --sandbox-domain DOMAIN               Sandbox DNS suffix with a wildcard TLS SAN (default: inherited)
-  --node-incarnation NODE_ID=INC        Repeatable persisted node incarnation from 'cellglen node list'
+  --node-incarnation NODE_ID=INC        Opt into static node pins; repeatable persisted incarnation from 'cellglen node list'
   --cert-days N                         Certificate validity days 1..3650 (default: cluster default)
   --out ABS_TAR_GZ                      Output bundle .tar.gz path, written mode 0600 atomically (required)
 `
@@ -208,7 +214,7 @@ Options:
   --bundle FILE          Path to the .tar.gz bundle file (required)
   --dir ABS_DIR          Target deployment directory (required; must be empty/new unless --update)
   --update               In-place refresh of config, TLS, and bundle manifest; preserves runtime data
-                         except for explicitly replaced data/secrets.key on controller replicas
+                         except for explicitly replaced data/secrets.key and bridged stream signer rotation
   --replace-secrets-key  Allow replacing a different or invalid replica vault key (requires --update)
                          Existing vault records are not re-encrypted
   --allow-ca-rotation    Allow a Cluster Role CA change with a shared CA and write an audit receipt (requires --update)
@@ -280,26 +286,27 @@ type clusterInitOptions struct {
 }
 
 type clusterInitResult struct {
-	Dir                string   `json:"dir"`
-	ClusterID          string   `json:"clusterId"`
-	Listen             string   `json:"listen"`
-	Advertise          string   `json:"advertise"`
-	SandboxDomain      string   `json:"sandboxDomain,omitempty"`
-	ManagementOrigin   string   `json:"managementOrigin"`
-	ControllerIdentity string   `json:"controllerIdentity"`
-	GatewayIdentity    string   `json:"gatewayIdentity"`
-	PostgresTLSPolicy  string   `json:"postgresTlsPolicy,omitempty"`
-	DryRun             bool     `json:"dryRun"`
-	ControllerConfig   string   `json:"controllerConfig"`
-	SystemdUnit        string   `json:"systemdUnit"`
-	ClientProfile      string   `json:"clientProfile"`
-	DefaultProfilePath string   `json:"defaultProfilePath,omitempty"`
-	APIKeyFile         string   `json:"apiKeyFile"`
-	APIKeySHA256       string   `json:"apiKeySha256,omitempty"`
-	PublicCAFile       string   `json:"publicCaFile"`
-	ClusterCAFile      string   `json:"clusterCaFile"`
-	ClusterStateFile   string   `json:"clusterStateFile"`
-	NextSteps          []string `json:"nextSteps"`
+	Dir                  string   `json:"dir"`
+	ClusterID            string   `json:"clusterId"`
+	Listen               string   `json:"listen"`
+	Advertise            string   `json:"advertise"`
+	SandboxDomain        string   `json:"sandboxDomain,omitempty"`
+	ManagementOrigin     string   `json:"managementOrigin"`
+	ControllerIdentity   string   `json:"controllerIdentity"`
+	GatewayIdentity      string   `json:"gatewayIdentity"`
+	PostgresTLSPolicy    string   `json:"postgresTlsPolicy,omitempty"`
+	DryRun               bool     `json:"dryRun"`
+	ControllerConfig     string   `json:"controllerConfig"`
+	SystemdUnit          string   `json:"systemdUnit"`
+	ClientProfile        string   `json:"clientProfile"`
+	DefaultProfilePath   string   `json:"defaultProfilePath,omitempty"`
+	APIKeyFile           string   `json:"apiKeyFile"`
+	APIKeySHA256         string   `json:"apiKeySha256,omitempty"`
+	StreamSigningKeyFile string   `json:"streamSigningKeyFile"`
+	PublicCAFile         string   `json:"publicCaFile"`
+	ClusterCAFile        string   `json:"clusterCaFile"`
+	ClusterStateFile     string   `json:"clusterStateFile"`
+	NextSteps            []string `json:"nextSteps"`
 }
 
 type clusterNodeBundleOptions struct {
@@ -411,6 +418,7 @@ type clusterGatewayBundleResult struct {
 	Advertise              string   `json:"advertise"`
 	DefaultGatewayDir      string   `json:"defaultGatewayDir"`
 	BundleFile             string   `json:"bundleFile"`
+	DirectoryMode          string   `json:"directoryMode"`
 	NodeCount              int      `json:"nodeCount"`
 	AutoFilledIncarnations []string `json:"autoFilledIncarnations,omitempty"`
 	PendingIncarnations    []string `json:"pendingIncarnations,omitempty"`
@@ -427,24 +435,25 @@ type clusterJoinOptions struct {
 }
 
 type clusterJoinResult struct {
-	Role                string   `json:"role"`
-	ClusterID           string   `json:"clusterId"`
-	NodeID              string   `json:"nodeId,omitempty"`
-	ControllerIdentity  string   `json:"controllerIdentity,omitempty"`
-	GatewayIdentity     string   `json:"gatewayIdentity,omitempty"`
-	Dir                 string   `json:"dir"`
-	DefaultDir          string   `json:"defaultDir"`
-	PathsRewritten      bool     `json:"pathsRewritten"`
-	Update              bool     `json:"update,omitempty"`
-	DryRun              bool     `json:"dryRun"`
-	ConfigFile          string   `json:"configFile"`
-	SystemdUnit         string   `json:"systemdUnit"`
-	Files               []string `json:"files"`
-	PendingIncarnations []string `json:"pendingIncarnations,omitempty"`
-	SecretsKeyAction    string   `json:"secretsKeyAction,omitempty"`
-	AllowCARotation     bool     `json:"allowCARotation,omitempty"`
-	CARotationAudit     string   `json:"caRotationAudit,omitempty"`
-	NextSteps           []string `json:"nextSteps"`
+	Role                   string   `json:"role"`
+	ClusterID              string   `json:"clusterId"`
+	NodeID                 string   `json:"nodeId,omitempty"`
+	ControllerIdentity     string   `json:"controllerIdentity,omitempty"`
+	GatewayIdentity        string   `json:"gatewayIdentity,omitempty"`
+	Dir                    string   `json:"dir"`
+	DefaultDir             string   `json:"defaultDir"`
+	PathsRewritten         bool     `json:"pathsRewritten"`
+	Update                 bool     `json:"update,omitempty"`
+	DryRun                 bool     `json:"dryRun"`
+	ConfigFile             string   `json:"configFile"`
+	SystemdUnit            string   `json:"systemdUnit"`
+	Files                  []string `json:"files"`
+	PendingIncarnations    []string `json:"pendingIncarnations,omitempty"`
+	SecretsKeyAction       string   `json:"secretsKeyAction,omitempty"`
+	StreamSigningKeyAction string   `json:"streamSigningKeyAction,omitempty"`
+	AllowCARotation        bool     `json:"allowCARotation,omitempty"`
+	CARotationAudit        string   `json:"caRotationAudit,omitempty"`
+	NextSteps              []string `json:"nextSteps"`
 }
 
 func clusterSlug(s string) bool {
@@ -590,22 +599,24 @@ func checkTargetDirDryRun(dir string) error {
 	return err
 }
 
-func privateJoinSubdirs(role string) []string {
+func privateJoinSubdirs(role string, streamLKG bool) []string {
 	if role == "controller" {
 		return []string{"config", "tls", "data"}
+	}
+	if streamLKG {
+		return []string{"config", "tls", "state", streamLKGSubdir}
 	}
 	return []string{"config", "tls"}
 }
 
-func verifyExistingJoinDir(dir string, incoming bundleManifest, incomingNodeCfg *nodeagent.Config, incomingCtrlCfg *server.Config, fileNames []string, files map[string][]byte, rotation *caRotationReceipt) (string, int) {
+func verifyExistingJoinDir(dir string, incoming bundleManifest, subdirs []string, incomingNodeCfg *nodeagent.Config, incomingGatewayCfg *datagateway.Config, fileNames []string, files map[string][]byte, rotation *caRotationReceipt) (string, int) {
 	parent := filepath.Dir(dir)
 	for cur := parent; ; cur = filepath.Dir(cur) {
 		st, err := os.Lstat(cur)
 		if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
 			return "untrusted_target_parent", 2
 		}
-		s, ok := st.Sys().(*syscall.Stat_t)
-		if !ok || (s.Uid != 0 && s.Uid != uint32(os.Geteuid())) || (st.Mode().Perm()&0022 != 0 && st.Mode()&os.ModeSticky == 0) {
+		if !trustedClusterAncestor(st) {
 			return "untrusted_target_parent", 2
 		}
 		if cur == "/" {
@@ -640,12 +651,13 @@ func verifyExistingJoinDir(dir string, incoming bundleManifest, incomingNodeCfg 
 		(incoming.Role == "data-gateway" && existing.GatewayIdentity != incoming.GatewayIdentity) {
 		return "bundle_identity_mismatch", 2
 	}
-	for _, sub := range privateJoinSubdirs(incoming.Role) {
+	for _, sub := range subdirs {
 		subPath := filepath.Join(dir, sub)
 		if sst, err := os.Lstat(subPath); err == nil {
 			s, ok := sst.Sys().(*syscall.Stat_t)
 			mode := sst.Mode().Perm()
-			if !sst.IsDir() || !ok || s.Uid != uint32(os.Geteuid()) || mode&0022 != 0 || (sub == "data" && mode != 0700) {
+			private := sub == "data" || sub == "state" || sub == streamLKGSubdir || sub == "tls" && files[bundledStreamSigningKey] != nil
+			if !sst.IsDir() || !ok || s.Uid != uint32(os.Geteuid()) || mode&0022 != 0 || (private && mode != 0700) {
 				return "untrusted_target_parent", 2
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -675,7 +687,8 @@ func verifyExistingJoinDir(dir string, incoming bundleManifest, incomingNodeCfg 
 	} else if !joinCASubset(oldCA, files[clusterCA]) {
 		return "bundle_ca_mismatch", 2
 	}
-	if incoming.Role == "node-agent" && incomingNodeCfg != nil {
+	switch incoming.Role {
+	case "node-agent":
 		existingNodeCfg, err := nodeagent.Load(filepath.Join(dir, "config", "node-agent.json"))
 		if err != nil {
 			return "update_target_uninitialized", 2
@@ -697,20 +710,19 @@ func verifyExistingJoinDir(dir string, incoming bundleManifest, incomingNodeCfg 
 			existingNodeCfg.ControllerIdentity != incomingNodeCfg.ControllerIdentity ||
 			existingNodeCfg.StateDir != incomingNodeCfg.StateDir ||
 			existingNodeCfg.NodeResources.StateDir != incomingNodeCfg.NodeResources.StateDir ||
-			existingNodeCfg.Worker.Home != incomingNodeCfg.Worker.Home {
+			existingNodeCfg.Worker.Home != incomingNodeCfg.Worker.Home ||
+			!retainsStreamTrust(existingNodeCfg.StreamVerifyKeys, incomingNodeCfg.StreamVerifyKeys) ||
+			(existingNodeCfg.LKGDir != "" && existingNodeCfg.LKGDir != incomingNodeCfg.LKGDir) {
 			return "bundle_custody_mismatch", 2
 		}
-	}
-	if incoming.Role == "controller" && incomingCtrlCfg != nil {
-		existingCfg, err := server.Load(filepath.Join(dir, "config", "controller.json"))
+	case "data-gateway":
+		existingCfg, err := datagateway.Load(filepath.Join(dir, "config", "data-gateway.json"))
 		if err != nil {
 			return "update_target_uninitialized", 2
 		}
-		if existingCfg.ClusterID != incomingCtrlCfg.ClusterID ||
-			existingCfg.ControllerIdentity != incomingCtrlCfg.ControllerIdentity ||
-			existingCfg.DataDir != incomingCtrlCfg.DataDir ||
-			existingCfg.SecretsKeyFile != incomingCtrlCfg.SecretsKeyFile ||
-			existingCfg.PostgresSchema != incomingCtrlCfg.PostgresSchema {
+		if existingCfg.ClusterID != incomingGatewayCfg.ClusterID || existingCfg.GatewayIdentity != incomingGatewayCfg.GatewayIdentity ||
+			!retainsStreamTrust(existingCfg.StreamVerifyKeys, incomingGatewayCfg.StreamVerifyKeys) ||
+			(existingCfg.LKGDir != "" && existingCfg.LKGDir != incomingGatewayCfg.LKGDir) {
 			return "bundle_custody_mismatch", 2
 		}
 	}
@@ -841,6 +853,10 @@ func issueCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, cn, org string
 }
 
 func writeAtomicFile(dest string, data []byte, mode os.FileMode) error {
+	return writeAtomicFileWith(dest, data, mode, os.Rename)
+}
+
+func writeAtomicFileWith(dest string, data []byte, mode os.FileMode, publish func(string, string) error) error {
 	if !isCanonicalAbs(dest) {
 		return errInput
 	}
@@ -861,12 +877,7 @@ func writeAtomicFile(dest string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
+	defer os.Remove(tmpName)
 	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
 		return err
@@ -882,11 +893,7 @@ func writeAtomicFile(dest string, data []byte, mode os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, dest); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return publish(tmpName, dest)
 }
 
 func serveSubcommandForRole(role string) string {
@@ -967,7 +974,7 @@ func parseClusterInitArgs(args []string) (clusterInitOptions, helpKind, error) {
 		return o, helpNone, hintErr("--controller-identity and --gateway-identity must differ")
 	}
 	advHost, advPort, err := splitValidHostPort(o.advertise, false)
-	if err != nil {
+	if err != nil || !controlstreams.ValidOrigin("https://"+o.advertise) {
 		return o, helpNone, hintErr("--advertise must be a valid host:port")
 	}
 	if !listenExplicit {
@@ -1043,24 +1050,25 @@ func executeClusterInit(opts clusterInitOptions) (clusterInitResult, string, str
 	}
 
 	res := clusterInitResult{
-		Dir:                opts.dir,
-		ClusterID:          opts.clusterID,
-		Listen:             opts.listen,
-		Advertise:          opts.advertise,
-		SandboxDomain:      opts.sandboxDomain,
-		ManagementOrigin:   mgmtOrigin,
-		ControllerIdentity: opts.controllerIdentity,
-		GatewayIdentity:    opts.gatewayIdentity,
-		PostgresTLSPolicy:  storedTLSPolicy,
-		DryRun:             opts.dryRun,
-		ControllerConfig:   controllerCfgPath,
-		SystemdUnit:        unitPath,
-		ClientProfile:      clientProfilePath,
-		APIKeyFile:         apiKeyPath,
-		PublicCAFile:       publicCACertPath,
-		ClusterCAFile:      clusterCACertPath,
-		ClusterStateFile:   statePath,
-		NextSteps:          nextSteps,
+		Dir:                  opts.dir,
+		ClusterID:            opts.clusterID,
+		Listen:               opts.listen,
+		Advertise:            opts.advertise,
+		SandboxDomain:        opts.sandboxDomain,
+		ManagementOrigin:     mgmtOrigin,
+		ControllerIdentity:   opts.controllerIdentity,
+		GatewayIdentity:      opts.gatewayIdentity,
+		PostgresTLSPolicy:    storedTLSPolicy,
+		DryRun:               opts.dryRun,
+		ControllerConfig:     controllerCfgPath,
+		SystemdUnit:          unitPath,
+		ClientProfile:        clientProfilePath,
+		APIKeyFile:           apiKeyPath,
+		StreamSigningKeyFile: filepath.Join(opts.dir, bundledStreamSigningKey),
+		PublicCAFile:         publicCACertPath,
+		ClusterCAFile:        clusterCACertPath,
+		ClusterStateFile:     statePath,
+		NextSteps:            nextSteps,
 	}
 
 	if opts.dryRun {
@@ -1101,6 +1109,16 @@ func executeClusterInit(opts clusterInitOptions) (clusterInitResult, string, str
 	rawSecretsKey, err := server.EnsureSecretsKeyInDir(dataDir)
 	clear(rawSecretsKey)
 	if err != nil {
+		return res, "write_failed", "", 1
+	}
+
+	// Generate an independent Ed25519 seed; it never enters a consumer bundle.
+	streamSeed := make([]byte, ed25519.SeedSize)
+	defer clear(streamSeed)
+	if _, err := rand.Read(streamSeed); err != nil {
+		return res, "entropy_failed", "", 1
+	}
+	if err := writeNewFile(res.StreamSigningKeyFile, streamSeed, 0600); err != nil {
 		return res, "write_failed", "", 1
 	}
 
@@ -1210,8 +1228,12 @@ func executeClusterInit(opts clusterInitOptions) (clusterInitResult, string, str
 			KeyFile:  ctrlKeyPath,
 			CAFile:   clusterCACertPath,
 		},
-		Nodes:            []core.NodeConfig{},
-		NodeLeaseSeconds: 15,
+		Nodes:                 []core.NodeConfig{},
+		NodeLeaseSeconds:      15,
+		ControlPlaneURLs:      []string{mgmtOrigin},
+		DataGatewayIdentities: []controlstreams.RoleIdentity{{CommonName: opts.gatewayIdentity}},
+		StreamSigningKeyFile:  res.StreamSigningKeyFile,
+		StreamSigningKeyID:    controlstreams.DefaultSignerKeyID,
 	}
 	controllerBytes, err := json.MarshalIndent(controllerCfg, "", "  ")
 	if err != nil {
@@ -1238,6 +1260,11 @@ func executeClusterInit(opts clusterInitOptions) (clusterInitResult, string, str
 	}
 	k, err := server.ReadPrivateSecretsKey(filepath.Join(dataDir, "secrets.key"))
 	clear(k)
+	if err != nil {
+		return res, "self_check_failed", "", 1
+	}
+	seed, err := server.ReadStreamSigningSeed(loadedCfg.StreamSigningKeyFile)
+	clear(seed)
 	if err != nil {
 		return res, "self_check_failed", "", 1
 	}
@@ -1576,8 +1603,23 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 
 	controllerCfgPath := filepath.Join(opts.clusterDir, "config", "controller.json")
 	controllerCfg, err := server.Load(controllerCfgPath)
-	if err != nil {
+	if err != nil || controllerCfg.ClusterID != state.ClusterID || controllerCfg.ControllerIdentity != state.ControllerIdentity {
 		return res, "invalid_cluster_dir", 2
+	}
+	seed, verifyKeys, err := loadClusterStreamSigning(controllerCfg)
+	clear(seed)
+	if err != nil {
+		return res, "invalid_stream_signing_key", 2
+	}
+	if len(verifyKeys) != 0 {
+		for _, roles := range [][]controlstreams.RoleIdentity{controllerCfg.ControllerIdentities, controllerCfg.DataGatewayIdentities} {
+			if slices.ContainsFunc(roles, func(role controlstreams.RoleIdentity) bool { return role.CommonName == opts.nodeID }) {
+				return res, "invalid_arguments", 2
+			}
+		}
+		if controllerCfg.MetricsIdentity != nil && controllerCfg.MetricsIdentity.CommonName == opts.nodeID {
+			return res, "invalid_arguments", 2
+		}
 	}
 
 	clusterCACert, clusterCAKey, clusterCACertPEM, err := loadCA(
@@ -1598,7 +1640,14 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 	controls := opts.controlAddrs
 	if len(controls)+len(opts.controlCIDRs) == 0 {
 		ctrlAdvHost, _, _ := splitValidHostPort(state.Advertise, false)
-		controls = defaultControlAddresses(ctrlAdvHost, advHost, listenHost)
+		hosts := []string{ctrlAdvHost, advHost, listenHost}
+		if len(verifyKeys) != 0 {
+			for _, raw := range controllerCfg.ControlPlaneURLs {
+				origin, _ := url.Parse(raw) // checked by stream bootstrap validation
+				hosts = append(hosts, origin.Hostname())
+			}
+		}
+		controls = defaultControlAddresses(hosts...)
 	}
 
 	// Sign node mTLS certificate (ServerAuth + ClientAuth: serves controller/gateway AND sends heartbeats).
@@ -1695,6 +1744,22 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 		PortMax:                      opts.portMax,
 		MaxInstances:                 opts.maxInstances,
 		MaxSnapshots:                 opts.maxSnapshots,
+	}
+	if len(verifyKeys) != 0 {
+		nodeCfg.ControlPlaneURLs = controllerCfg.ControlPlaneURLs
+		nodeCfg.ControlPlaneURL = nodeCfg.ControlPlaneURLs[0]
+		nodeCfg.ControllerIdentities = controlstreams.Controllers(controllerCfg.ControllerIdentity, controllerCfg.ControllerIdentities)
+		nodeCfg.StreamVerifyKeys = verifyKeys
+		nodeCfg.LKGDir = filepath.Join(opts.nodeDir, streamLKGSubdir)
+		nodeCfg.DataGatewayIdentities = nil
+		for _, role := range controllerCfg.DataGatewayIdentities {
+			if role.CommonName != "" && role.NotAfter == 0 {
+				nodeCfg.DataGatewayIdentities = append(nodeCfg.DataGatewayIdentities, role.CommonName)
+			}
+		}
+		if role := controllerCfg.MetricsIdentity; role != nil && role.NotAfter == 0 {
+			nodeCfg.MetricsIdentity = role.CommonName
+		}
 	}
 	nodeBytes, err := json.MarshalIndent(nodeCfg, "", "  ")
 	if err != nil {
@@ -1924,6 +1989,9 @@ func verifyControllerConfigBytes(raw []byte) error {
 	if !isCanonicalAbs(cfg.TLS.CertFile) || !isCanonicalAbs(cfg.TLS.KeyFile) || !isCanonicalAbs(cfg.TLS.CAFile) {
 		return errors.New("controller TLS paths must be canonical absolute paths")
 	}
+	if cfg.StreamSigningKeyFile != "" && cfg.StreamSigningKeyFile == cfg.PostgresDSNFile {
+		return errors.New("controller stream signing seed and PostgreSQL DSN require separate files")
+	}
 	if _, err := store.NormalizeSchemaName(cfg.PostgresSchema); err != nil {
 		return err
 	}
@@ -2041,6 +2109,11 @@ func executeClusterControllerBundle(opts clusterControllerBundleOptions) (cluste
 	if !isCanonicalAbs(controllerCfg.DataDir) {
 		return res, "invalid_secrets_key", "controller dataDir must be a canonical absolute path", 2
 	}
+	streamSeed, _, err := loadClusterStreamSigning(controllerCfg)
+	if err != nil {
+		return res, "invalid_stream_signing_key", "", 2
+	}
+	defer clear(streamSeed)
 
 	clusterCACert, clusterCAKey, clusterCACertPEM, err := loadCA(
 		filepath.Join(opts.clusterDir, "tls", "cluster-ca.crt"),
@@ -2097,6 +2170,10 @@ func executeClusterControllerBundle(opts clusterControllerBundleOptions) (cluste
 	replicaCfg.SandboxDomain = opts.sandboxDomain
 	replicaCfg.DataDir = dataDir
 	replicaCfg.SecretsKeyFile = "" // The replica reads its bundled data/secrets.key.
+	if streamSeed != nil {
+		replicaCfg.StreamSigningKeyFile = filepath.Join(opts.controllerDir, bundledStreamSigningKey)
+		replicaCfg.StreamSigningKeyID = streamSignerID(controllerCfg)
+	}
 	replicaCfg.PostgresDSNFile = pgDSNFile
 	replicaCfg.TLS = &nodeagent.TLSFiles{
 		CertFile: filepath.Join(tlsDir, "controller.crt"),
@@ -2180,7 +2257,7 @@ func executeClusterControllerBundle(opts clusterControllerBundleOptions) (cluste
 		return res, "invalid_secrets_key", err.Error(), 2
 	}
 
-	bundleTarGz, err := buildDeterministicTarGz([]tarEntry{
+	entries := []tarEntry{
 		{name: "bundle-manifest.json", data: manifestBytes, mode: 0600},
 		{name: "tls/cluster-ca.crt", data: clusterCACertPEM, mode: 0644},
 		{name: "tls/public-ca.crt", data: pubCACertPEM, mode: 0644},
@@ -2188,8 +2265,12 @@ func executeClusterControllerBundle(opts clusterControllerBundleOptions) (cluste
 		{name: "tls/controller.key", data: ctrlKeyPEM, mode: 0600},
 		{name: "config/controller.json", data: replicaBytes, mode: 0600},
 		{name: "config/cellglen-controller.service", data: unitBytes, mode: 0600},
-		{name: "data/secrets.key", data: secretsKeyBytes, mode: 0600},
-	})
+		{name: bundledSecretsKey, data: secretsKeyBytes, mode: 0600},
+	}
+	if streamSeed != nil {
+		entries = append(entries, tarEntry{name: bundledStreamSigningKey, data: streamSeed, mode: 0600})
+	}
+	bundleTarGz, err := buildDeterministicTarGz(entries)
 	defer clear(bundleTarGz)
 	if err != nil {
 		return res, "bundle_pack_failed", "", 1
@@ -2321,21 +2402,32 @@ func executeClusterGatewayBundleWithEnv(ctx context.Context, opts clusterGateway
 
 	controllerCfgPath := filepath.Join(opts.clusterDir, "config", "controller.json")
 	controllerCfg, err := server.Load(controllerCfgPath)
-	if err != nil {
+	if err != nil || controllerCfg.ClusterID != state.ClusterID || controllerCfg.ControllerIdentity != state.ControllerIdentity {
 		return res, "invalid_cluster_dir", 2
 	}
-	if len(controllerCfg.Nodes) == 0 {
+	seed, verifyKeys, err := loadClusterStreamSigning(controllerCfg)
+	clear(seed)
+	if err != nil {
+		return res, "invalid_stream_signing_key", 2
+	}
+	streamDirectory := len(verifyKeys) != 0 && len(opts.nodeIncarnations) == 0
+	if len(verifyKeys) != 0 && !controlstreams.AllowsName(controllerCfg.DataGatewayIdentities, state.GatewayIdentity) {
+		return res, "invalid_gateway_identity", 2
+	}
+	if !streamDirectory && len(controllerCfg.Nodes) == 0 {
 		return res, "no_nodes_configured", 2
 	}
 
 	// Ensure every explicit --node-incarnation matches a registered node.
-	knownNodes := make(map[string]bool, len(controllerCfg.Nodes))
-	for _, n := range controllerCfg.Nodes {
-		knownNodes[n.ID] = true
-	}
-	for id := range opts.nodeIncarnations {
-		if !knownNodes[id] {
-			return res, "unknown_node_incarnation", 2
+	if len(opts.nodeIncarnations) != 0 {
+		knownNodes := make(map[string]bool, len(controllerCfg.Nodes))
+		for _, n := range controllerCfg.Nodes {
+			knownNodes[n.ID] = true
+		}
+		for id := range opts.nodeIncarnations {
+			if !knownNodes[id] {
+				return res, "unknown_node_incarnation", 2
+			}
 		}
 	}
 
@@ -2384,42 +2476,6 @@ func executeClusterGatewayBundleWithEnv(ctx context.Context, opts clusterGateway
 		return res, "tls_generation_failed", 1
 	}
 
-	// Opportunistically query PG cluster_nodes to auto-fill live registered incarnations
-	// for any node without an explicit --node-incarnation override.
-	needsAutoLookup := false
-	for _, n := range controllerCfg.Nodes {
-		if _, explicit := opts.nodeIncarnations[n.ID]; !explicit {
-			needsAutoLookup = true
-			break
-		}
-	}
-	var pgIncarnations map[string]string
-	if needsAutoLookup {
-		pgIncarnations = lookupAutoIncarnations(ctx, controllerCfg, env)
-	}
-
-	gwNodes := make([]datagateway.Node, 0, len(controllerCfg.Nodes))
-	var autoFilled []string
-	var pending []string
-	for _, n := range controllerCfg.Nodes {
-		inc, ok := opts.nodeIncarnations[n.ID]
-		if !ok {
-			if liveInc, found := pgIncarnations[n.ID]; found && liveInc != "" {
-				inc = liveInc
-				autoFilled = append(autoFilled, n.ID)
-			} else {
-				inc = pendingIncarnationForNode(n.ID)
-				pending = append(pending, n.ID)
-			}
-		}
-		gwNodes = append(gwNodes, datagateway.Node{
-			ID:          n.ID,
-			Incarnation: inc,
-			Identity:    n.ID,
-			URL:         n.Address,
-		})
-	}
-
 	tlsDir := filepath.Join(opts.gatewayDir, "tls")
 	configDir := filepath.Join(opts.gatewayDir, "config")
 	gwCfg := datagateway.Config{
@@ -2436,7 +2492,34 @@ func executeClusterGatewayBundleWithEnv(ctx context.Context, opts clusterGateway
 			KeyFile:  filepath.Join(tlsDir, "gateway.key"),
 			CAFile:   filepath.Join(tlsDir, "cluster-ca.crt"),
 		},
-		Nodes: gwNodes,
+	}
+	var autoFilled, pending []string
+	if streamDirectory {
+		gwCfg.DirectoryMode = "controller"
+		gwCfg.ControlPlaneURLs = controllerCfg.ControlPlaneURLs
+		gwCfg.ControllerIdentities = controlstreams.Controllers(controllerCfg.ControllerIdentity, controllerCfg.ControllerIdentities)
+		gwCfg.StreamVerifyKeys = verifyKeys
+		gwCfg.LKGDir = filepath.Join(opts.gatewayDir, streamLKGSubdir)
+	} else {
+		gwCfg.DirectoryMode = "static"
+		// Legacy/static mode may look up unpinned incarnations in PostgreSQL.
+		var pgIncarnations map[string]string
+		if len(opts.nodeIncarnations) < len(controllerCfg.Nodes) {
+			pgIncarnations = lookupAutoIncarnations(ctx, controllerCfg, env)
+		}
+		gwCfg.Nodes = make([]datagateway.Node, 0, len(controllerCfg.Nodes))
+		for _, n := range controllerCfg.Nodes {
+			inc, ok := opts.nodeIncarnations[n.ID]
+			if !ok {
+				if inc = pgIncarnations[n.ID]; inc != "" {
+					autoFilled = append(autoFilled, n.ID)
+				} else {
+					inc = pendingIncarnationForNode(n.ID)
+					pending = append(pending, n.ID)
+				}
+			}
+			gwCfg.Nodes = append(gwCfg.Nodes, datagateway.Node{ID: n.ID, Incarnation: inc, Identity: n.ID, URL: n.Address})
+		}
 	}
 	gwBytes, err := json.MarshalIndent(gwCfg, "", "  ")
 	if err != nil {
@@ -2512,7 +2595,8 @@ func executeClusterGatewayBundleWithEnv(ctx context.Context, opts clusterGateway
 		Advertise:              opts.advertise,
 		DefaultGatewayDir:      opts.gatewayDir,
 		BundleFile:             opts.outPath,
-		NodeCount:              len(gwNodes),
+		DirectoryMode:          gwCfg.DirectoryMode,
+		NodeCount:              len(gwCfg.Nodes),
 		AutoFilledIncarnations: autoFilled,
 		PendingIncarnations:    pending,
 		NextSteps:              nextSteps,
@@ -2607,12 +2691,13 @@ var controllerBundleAllowedFiles = map[string]os.FileMode{
 	"tls/controller.key":                 0600,
 	"config/controller.json":             0600,
 	"config/cellglen-controller.service": 0600,
-	"data/secrets.key":                   0600,
+	bundledSecretsKey:                    0600,
+	bundledStreamSigningKey:              0600,
 }
 
 func clearBundleKeys(files map[string][]byte) {
 	for name, data := range files {
-		if name == "data/secrets.key" || (strings.HasPrefix(name, "tls/") && strings.HasSuffix(name, ".key")) {
+		if name == bundledSecretsKey || (strings.HasPrefix(name, "tls/") && strings.HasSuffix(name, ".key")) {
 			clear(data)
 		}
 	}
@@ -2620,7 +2705,7 @@ func clearBundleKeys(files map[string][]byte) {
 
 func readAndValidateBundle(bundlePath string) (bundleManifest, map[string][]byte, map[string]os.FileMode, string, int) {
 	var manifest bundleManifest
-	f, err := os.OpenFile(bundlePath, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	f, err := os.OpenFile(bundlePath, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return manifest, nil, nil, "invalid_bundle", 2
 	}
@@ -2678,6 +2763,9 @@ func readAndValidateBundle(bundlePath string) (bundleManifest, map[string][]byte
 		if _, dup := files[hdr.Name]; dup {
 			return manifest, nil, nil, "duplicate_bundle_entry", 2
 		}
+		if hdr.Name == bundledStreamSigningKey && (hdr.Mode != 0600 || hdr.Size != ed25519.SeedSize) {
+			return manifest, nil, nil, "invalid_bundle_stream_signing_key", 2
+		}
 		if hdr.Size < 0 || hdr.Size > maxBundleEntryBytes {
 			return manifest, nil, nil, "invalid_bundle", 2
 		}
@@ -2721,11 +2809,15 @@ func readAndValidateBundle(bundlePath string) (bundleManifest, map[string][]byte
 		return manifest, nil, nil, "invalid_bundle_manifest", 2
 	}
 
-	if manifest.Role == "controller" && len(files) == len(allow)-1 {
+	expected := len(allow)
+	if manifest.Role == "controller" && files[bundledStreamSigningKey] == nil {
+		expected--
+	}
+	if manifest.Role == "controller" && len(files) == expected-1 {
 		if _, hasKey := files[bundledSecretsKey]; !hasKey {
 			legacy := true
 			for name := range allow {
-				if _, ok := files[name]; name != bundledSecretsKey && !ok {
+				if _, ok := files[name]; name != bundledSecretsKey && name != bundledStreamSigningKey && !ok {
 					legacy = false
 					break
 				}
@@ -2735,11 +2827,11 @@ func readAndValidateBundle(bundlePath string) (bundleManifest, map[string][]byte
 			}
 		}
 	}
-	if len(files) != len(allow) {
+	if len(files) != expected {
 		return manifest, nil, nil, "unexpected_bundle_contents", 2
 	}
 	for name := range allow {
-		if _, exists := files[name]; !exists {
+		if _, exists := files[name]; name != bundledStreamSigningKey && !exists {
 			return manifest, nil, nil, "unexpected_bundle_contents", 2
 		}
 	}
@@ -2996,12 +3088,12 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 
 	switch manifest.Role {
 	case "node-agent":
-		dec := json.NewDecoder(bytes.NewReader(files["config/node-agent.json"]))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&nodeCfg); err != nil {
+		if err := strictJSON(files["config/node-agent.json"], &nodeCfg); err != nil {
 			return res, "invalid_bundle_config", 2
 		}
-		if nodeCfg.ID != manifest.NodeID || nodeCfg.ClusterID != manifest.ClusterID {
+		nodeLKG := filepath.Join(manifest.DefaultDir, streamLKGSubdir)
+		if nodeCfg.ID != manifest.NodeID || nodeCfg.ClusterID != manifest.ClusterID ||
+			(nodeCfg.LKGDir != "" && nodeCfg.LKGDir != nodeLKG) || (len(nodeCfg.StreamVerifyKeys) != 0 && nodeCfg.LKGDir == "") {
 			return res, "invalid_bundle_config", 2
 		}
 		jailCfg, err := firecracker.DecodeJailConfig(files["config/vmm-helper.json"])
@@ -3011,6 +3103,7 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 		if rewritten {
 			oldDir, newDir := manifest.DefaultDir, opts.dir
 			nodeCfg.StateDir = rewriteUnderDir(nodeCfg.StateDir, oldDir, newDir)
+			nodeCfg.LKGDir = rewriteUnderDir(nodeCfg.LKGDir, oldDir, newDir)
 			nodeCfg.TLS.CertFile = rewriteUnderDir(nodeCfg.TLS.CertFile, oldDir, newDir)
 			nodeCfg.TLS.KeyFile = rewriteUnderDir(nodeCfg.TLS.KeyFile, oldDir, newDir)
 			nodeCfg.TLS.CAFile = rewriteUnderDir(nodeCfg.TLS.CAFile, oldDir, newDir)
@@ -3078,16 +3171,16 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 		}
 
 	case "data-gateway":
-		dec := json.NewDecoder(bytes.NewReader(files["config/data-gateway.json"]))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&gwCfg); err != nil {
+		if err := strictJSON(files["config/data-gateway.json"], &gwCfg); err != nil {
 			return res, "invalid_bundle_config", 2
 		}
-		if gwCfg.GatewayIdentity != manifest.GatewayIdentity || gwCfg.ClusterID != manifest.ClusterID {
+		if gwCfg.GatewayIdentity != manifest.GatewayIdentity || gwCfg.ClusterID != manifest.ClusterID ||
+			(gwCfg.DirectoryMode == "controller" && (gwCfg.LKGDir != filepath.Join(manifest.DefaultDir, streamLKGSubdir) || len(manifest.PendingIncarnations) != 0)) {
 			return res, "invalid_bundle_config", 2
 		}
 		if rewritten {
 			oldDir, newDir := manifest.DefaultDir, opts.dir
+			gwCfg.LKGDir = rewriteUnderDir(gwCfg.LKGDir, oldDir, newDir)
 			gwCfg.PublicTLS.CertFile = rewriteUnderDir(gwCfg.PublicTLS.CertFile, oldDir, newDir)
 			gwCfg.PublicTLS.KeyFile = rewriteUnderDir(gwCfg.PublicTLS.KeyFile, oldDir, newDir)
 			gwCfg.TLS.CertFile = rewriteUnderDir(gwCfg.TLS.CertFile, oldDir, newDir)
@@ -3119,18 +3212,24 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 		}
 
 	case "controller":
-		dec := json.NewDecoder(bytes.NewReader(files["config/controller.json"]))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&ctrlCfg); err != nil {
+		if err := strictJSON(files["config/controller.json"], &ctrlCfg); err != nil {
 			return res, "invalid_bundle_config", 2
 		}
 		if ctrlCfg.ClusterID != manifest.ClusterID || ctrlCfg.ControllerIdentity != manifest.ControllerIdentity ||
 			ctrlCfg.TLS == nil || !isCanonicalAbs(ctrlCfg.PostgresDSNFile) || ctrlCfg.SecretsKeyFile != "" {
 			return res, "invalid_bundle_config", 2
 		}
+		if seed := files[bundledStreamSigningKey]; (seed != nil) != (ctrlCfg.StreamSigningKeyFile != "") ||
+			(ctrlCfg.StreamSigningKeyFile != "" && ctrlCfg.StreamSigningKeyFile != filepath.Join(manifest.DefaultDir, bundledStreamSigningKey)) {
+			return res, "invalid_bundle_stream_signing_key", 2
+		}
+		if _, err := streamVerificationKeys(ctrlCfg, files[bundledStreamSigningKey]); err != nil {
+			return res, "invalid_bundle_stream_signing_key", 2
+		}
 		if rewritten {
 			oldDir, newDir := manifest.DefaultDir, opts.dir
 			ctrlCfg.DataDir = rewriteUnderDir(ctrlCfg.DataDir, oldDir, newDir)
+			ctrlCfg.StreamSigningKeyFile = rewriteUnderDir(ctrlCfg.StreamSigningKeyFile, oldDir, newDir)
 			ctrlCfg.TLS.CertFile = rewriteUnderDir(ctrlCfg.TLS.CertFile, oldDir, newDir)
 			ctrlCfg.TLS.KeyFile = rewriteUnderDir(ctrlCfg.TLS.KeyFile, oldDir, newDir)
 			ctrlCfg.TLS.CAFile = rewriteUnderDir(ctrlCfg.TLS.CAFile, oldDir, newDir)
@@ -3245,17 +3344,27 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 	if manifest.Role == "controller" {
 		res.SecretsKeyAction = "installed"
 	}
+	if files[bundledStreamSigningKey] != nil {
+		res.StreamSigningKeyAction = "installed"
+	}
+	streamLKG := nodeCfg.LKGDir != "" || gwCfg.LKGDir != ""
+	subdirs := privateJoinSubdirs(manifest.Role, streamLKG)
 	selfCheck := func() error { return verifyJoinedDeployment(manifest.Role, opts.dir, cfgFile) }
 	if opts.update {
 		var rotation *caRotationReceipt
 		if opts.allowCARotation {
 			rotation = &caRotationReceipt{}
 		}
-		if code, exit := verifyExistingJoinDir(opts.dir, manifest, &nodeCfg, &ctrlCfg, fileNames, files, rotation); code != "" {
+		if code, exit := verifyExistingJoinDir(opts.dir, manifest, subdirs, &nodeCfg, &gwCfg, fileNames, files, rotation); code != "" {
 			return res, code, exit
 		}
 		if manifest.Role == "controller" {
-			action, code := planJoinSecretsKey(opts, files[bundledSecretsKey])
+			action, code := planJoinControllerSigning(opts.dir, cfgFile, ctrlCfg, files[bundledStreamSigningKey])
+			res.StreamSigningKeyAction = action
+			if code != "" {
+				return res, code, 2
+			}
+			action, code = planJoinSecretsKey(opts, files[bundledSecretsKey])
 			res.SecretsKeyAction = action
 			if code != "" {
 				return res, code, 2
@@ -3265,7 +3374,7 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 		if opts.dryRun {
 			return res, "", 0
 		}
-		code, exit := applyJoinUpdate(opts.dir, manifest.Role, res.SecretsKeyAction, fileNames, files, modes, rotation, selfCheck)
+		code, exit := applyJoinUpdate(opts.dir, subdirs, res.SecretsKeyAction, res.StreamSigningKeyAction, fileNames, files, modes, rotation, selfCheck)
 		if rotation != nil {
 			res.CARotationAudit = rotation.path
 		}
@@ -3288,9 +3397,11 @@ func executeClusterJoin(opts clusterJoinOptions) (clusterJoinResult, string, int
 		return res, "", 0
 	}
 
-	subdirs := privateJoinSubdirs(manifest.Role)
 	if manifest.Role == "node-agent" {
-		subdirs = append(subdirs, "state", "resources", "home")
+		if !streamLKG {
+			subdirs = append(subdirs, "state")
+		}
+		subdirs = append(subdirs, "resources", "home")
 	}
 	for _, sub := range subdirs {
 		if err := createExactDir(filepath.Join(opts.dir, sub), 0700); err != nil {
@@ -3339,6 +3450,16 @@ func verifyJoinedDeployment(role, dir, cfgFile string) error {
 		if _, err := nodeagent.ClientTLS(loaded.TLS, loaded.ID); err != nil {
 			return err
 		}
+		if len(loaded.StreamVerifyKeys) != 0 {
+			var cached controlstreams.IdentityTopologySnapshot
+			err := controlstreams.LoadLKG(loaded.LKGDir, streamIdentityLKGFile, &cached)
+			if err == nil {
+				err = cached.Verify(loaded.StreamVerifyKeys, loaded.ClusterID)
+			}
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
 		rawHelper, err := os.ReadFile(filepath.Join(dir, "config", "vmm-helper.json"))
 		if err != nil {
 			return err
@@ -3371,6 +3492,11 @@ func verifyJoinedDeployment(role, dir, cfgFile string) error {
 		}
 		if loaded.TLS == nil {
 			return errors.New("missing controller TLS")
+		}
+		seed, _, err := loadClusterStreamSigning(loaded)
+		clear(seed)
+		if err != nil {
+			return err
 		}
 		if _, err := nodeagent.ServerTLS(*loaded.TLS); err != nil {
 			return err
@@ -3482,7 +3608,7 @@ func runClusterWithEnv(ctx context.Context, args []string, mode string, out, dia
 		}
 		res, code, exit := executeClusterNodeBundle(opts)
 		if code != "" {
-			return emit("cluster node-bundle", nil, code, "", exit)
+			return emit("cluster node-bundle", nil, code, clusterJoinErrorHint(code), exit)
 		}
 		return emit("cluster node-bundle", res, "", "", 0)
 
@@ -3522,7 +3648,7 @@ func runClusterWithEnv(ctx context.Context, args []string, mode string, out, dia
 		}
 		res, code, exit := executeClusterGatewayBundleWithEnv(ctx, opts, env)
 		if code != "" {
-			return emit("cluster gateway-bundle", nil, code, "", exit)
+			return emit("cluster gateway-bundle", nil, code, clusterJoinErrorHint(code), exit)
 		}
 		return emit("cluster gateway-bundle", res, "", "", 0)
 
@@ -3668,6 +3794,7 @@ func writeClusterInitTable(out io.Writer, res clusterInitResult) error {
 		fmt.Fprintf(&b, "  PG TLS policy:       %s\n", res.PostgresTLSPolicy)
 	}
 	fmt.Fprintf(&b, "  API key file:        %s (mode 0600; not printed)\n", res.APIKeyFile)
+	fmt.Fprintf(&b, "  stream signing seed: %s (mode 0600; controllers only)\n", res.StreamSigningKeyFile)
 	if res.APIKeySHA256 != "" {
 		fmt.Fprintf(&b, "  API key SHA-256:     %s\n", res.APIKeySHA256)
 	}
@@ -3717,7 +3844,10 @@ func writeClusterGatewayBundleTable(out io.Writer, res clusterGatewayBundleResul
 	fmt.Fprintf(&b, "Generated data-gateway bundle for %s (%s)\n", res.GatewayIdentity, res.Advertise)
 	fmt.Fprintf(&b, "  bundle archive:      %s (mode 0600; contains NO CA private keys)\n", res.BundleFile)
 	fmt.Fprintf(&b, "  default gateway dir: %s\n", res.DefaultGatewayDir)
-	fmt.Fprintf(&b, "  routed nodes:        %d\n", res.NodeCount)
+	fmt.Fprintf(&b, "  node directory:     %s\n", res.DirectoryMode)
+	if res.DirectoryMode == "static" {
+		fmt.Fprintf(&b, "  pinned nodes:        %d\n", res.NodeCount)
+	}
 	if len(res.AutoFilledIncarnations) > 0 {
 		fmt.Fprintf(&b, "  auto-filled nodes:   %s (from PostgreSQL)\n", strings.Join(res.AutoFilledIncarnations, ", "))
 	}
@@ -3769,6 +3899,9 @@ func writeClusterJoinTable(out io.Writer, res clusterJoinResult) error {
 				fmt.Fprintln(&b, "  Applying this replacement requires --replace-secrets-key.")
 			}
 		}
+	}
+	if res.StreamSigningKeyAction != "" {
+		fmt.Fprintf(&b, "  data/stream-signing.key: %s\n", res.StreamSigningKeyAction)
 	}
 	if res.PathsRewritten {
 		fmt.Fprintf(&b, "  paths rewritten: %s -> %s\n", res.DefaultDir, res.Dir)

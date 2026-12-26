@@ -182,7 +182,7 @@ Subcommands:
   cluster init               Initialize a controller directory, CAs, and client profile
   cluster controller-bundle  Sign a replica controller bundle for multi-controller HA
   cluster node-bundle        Sign a worker node bundle and register it in controller.json
-  cluster gateway-bundle     Sign a standalone data-gateway bundle (auto-fills incarnations from PG)
+  cluster gateway-bundle     Sign a standalone data-gateway bundle with a signed node directory
   cluster join               Verify and extract a controller, node, or gateway bundle on a target host
   cluster status             Inspect published PG revision, cluster nodes, and config drift
   cluster events             Read a page of recent cluster operations
@@ -221,6 +221,7 @@ const clusterInitPrimaryHelp = `Usage: cellglen cluster init [OPTIONS]
 Initialize a multi-machine CellGlen Controller directory with Public CA,
 Internal Cluster Role CA, controller mTLS identity, client profile,
 controller.json, and a hardened cellglen-controller.service unit.
+The private tls/stream-signing.key signs the cluster's identity and node directory.
 
 Options:
   --dir ABS_DIR                 Target controller directory (required; must be empty/new)
@@ -277,8 +278,8 @@ Run 'cellglen cluster node-bundle --help-advanced' for UID, slot, cgroup, port, 
 const clusterControllerBundlePrimaryHelp = `Usage: cellglen cluster controller-bundle [OPTIONS]
 
 Sign a fresh per-replica Controller mTLS certificate using the primary
-Controller's Cluster Role CA (never copying CA private keys) and pack it with
-the primary's data/secrets.key in a private 0600 bundle for the replica host.
+Controller's Cluster Role CA (never copying CA private keys). Copy the primary's
+data/secrets.key and tls/stream-signing.key into the private 0600 replica bundle.
 
 Options:
   --cluster-dir ABS_DIR         Controller directory from 'cluster init' (required)
@@ -300,8 +301,8 @@ Run 'cellglen cluster controller-bundle --help-advanced' for --controller-uid, -
 const clusterGatewayBundlePrimaryHelp = `Usage: cellglen cluster gateway-bundle [OPTIONS]
 
 Sign a standalone Data Gateway bundle (Public TLS + internal Cluster mTLS)
-without ever copying CA private keys. Automatically queries PostgreSQL for live
-node incarnations when readable locally, falling back to pending-<id> otherwise.
+without ever copying CA private keys. New clusters use the signed node directory
+by default. Supply --node-incarnation NODE_ID=INC to use static node pins instead.
 
 Options:
   --cluster-dir ABS_DIR     Controller directory from 'cluster init' (required)

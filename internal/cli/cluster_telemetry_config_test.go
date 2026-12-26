@@ -129,6 +129,8 @@ func TestClusterTelemetryConfigRewrites(t *testing.T) {
 	}
 	bootstrap.Listen, bootstrap.DataDir = "127.0.0.1:8443", filepath.Join(local, "data")
 	bootstrap.TLS, bootstrap.ControllerIdentity, bootstrap.ClusterID = nil, "", ""
+	bootstrap.StreamSigningKeyFile, bootstrap.StreamSigningKeyID = "", ""
+	bootstrap.ControlPlaneURLs, bootstrap.DataGatewayIdentities = nil, nil
 	bootstrap.PostgresDSNFile, bootstrap.PostgresSchema, bootstrap.PostgresTLSPolicy = "", "", ""
 	writeClusterTelemetryConfig(t, localPath, bootstrap)
 	checkRotation(local, localPath)
