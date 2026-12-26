@@ -534,6 +534,10 @@ Node sandbox items include `sandboxID`, `templateID`, `state`, `startedAt`, `end
 
 Node heartbeats can include `conditions`, for example `[{"type":"MemoryPressure","status":"True","reason":"LowMemory","message":"Low memory","lastTransitionTime":"2026-01-01T00:00:00Z"}]`. An active blocking condition stops new placements, not access to existing sandboxes. Each accepted heartbeat replaces the entire report; omitting `conditions` clears it. Invalid reports return `400`.
 
+### Policy revision history
+
+`GET /internal/admin/policy/revisions` accepts controller-role mTLS or the management API key. The response contains `nodes` (policy acknowledgements) and `revisions`. Each revision includes `revision`, `parentRevision`, `issuedAt`, `scope` and `digest`. A rollback also includes `rollbackToRevision` with the target revision. A canary assignment refresh includes `refreshOnly: true`. Both fields are omitted for ordinary declarations, even if `parentRevision` is nonzero.
+
 ### Dynamic node registry
 
 These routes require **controller-role mTLS**. Workers cannot register themselves. Controllers and [standalone gateways](configuration.md#standalone-data-gateway-datagateway-config) watching the same PostgreSQL registry refresh without a restart. Registration describes an endpoint, not a heartbeat or proof of readiness. `identity` must match `nodeId`.
