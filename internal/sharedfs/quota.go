@@ -7,8 +7,8 @@ import (
 )
 
 // QuotaTracker counts logical bytes (including holes) and directory entries,
-// excluding the export root. The lock covers stat, limit check, syscall and
-// accounting as one transaction across every session, not network I/O.
+// excluding the export root. The lock protects namespace changes, the handle
+// tables and the ledger, including growth reserved by outstanding writes.
 type QuotaTracker struct {
 	mu                  sync.Mutex
 	external            bool // Storage enforces space limits; still share namespace and handle policy.
@@ -16,7 +16,31 @@ type QuotaTracker struct {
 	maxBytes, maxInodes int64
 	openFiles           int
 	// An unlinked file still consumes storage until its last handle closes.
-	open map[uint64]int
+	open map[uint64]*openInode
+}
+
+// All aliases and streams share the same size transaction for a local inode.
+// Only allocate a condition variable if a write actually contends.
+type openInode struct {
+	refs    int
+	writing bool
+	idle    *sync.Cond
+}
+
+// Called with mu held. Waiting drops mu, so callers resolving by name must
+// look up the entry again if this returns true.
+func (q *QuotaTracker) waitWriter(ino uint64) bool {
+	f := q.open[ino]
+	if f == nil || !f.writing {
+		return false
+	}
+	if f.idle == nil {
+		f.idle = sync.NewCond(&q.mu)
+	}
+	for f.writing {
+		f.idle.Wait()
+	}
+	return true
 }
 
 func (q *QuotaTracker) check(bytes, inodes int64) error {
@@ -48,7 +72,7 @@ func (q *QuotaTracker) charge(bytes, inodes int64) {
 }
 
 func (q *QuotaTracker) remove(ino uint64, size int64) {
-	if q.open[ino] == 0 {
+	if q.open[ino] == nil {
 		q.charge(-size, -1)
 	}
 }

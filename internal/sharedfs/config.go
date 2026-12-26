@@ -120,6 +120,9 @@ type export struct {
 	root  int
 	quota *QuotaTracker
 	refs  int // Sandbox grants, guarded by Manager.mu.
+
+	// Positional I/O is shared by streams but never runs under quota.mu.
+	pread, pwrite func(int, []byte, int64) (int, error)
 }
 
 type grant struct {
