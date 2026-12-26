@@ -890,11 +890,13 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	}
 	principal := spawnPrincipal(r.Context())
 	mint := request.SpawnCapability
+	var spawnBound *egress.Ceiling
 	if principal != nil {
-		if !s.authorizeSpawnCreate(w, r, principal, &request, templateID) {
+		spawnBound, mint = s.authorizeSpawnCreate(w, r, principal, &request, templateID)
+		if spawnBound == nil {
 			return
 		}
-		mint = request.SubSpawn
+		request.StorageMode = "none"
 	} else {
 		if request.SubSpawn != nil {
 			reject(w, http.StatusBadRequest, "subSpawn requires a spawn capability")
@@ -1066,7 +1068,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		}
 		var settleSpawn func(error)
 		if principal != nil {
-			settleSpawn = s.prepareSpawnDispatch(w, r.Context(), principal, &command, node.config.Address != "")
+			settleSpawn = s.prepareSpawnDispatch(w, r.Context(), principal, spawnBound, &command, node.config.Address != "")
 			if settleSpawn == nil {
 				if entry != nil {
 					entry.createOwner = createOwner{}

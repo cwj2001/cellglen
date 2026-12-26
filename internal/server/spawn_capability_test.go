@@ -441,6 +441,45 @@ func TestSpawnCapabilityPermittedRequestChecksCurrentClusterCeiling(t *testing.T
 	}
 }
 
+func TestSpawnCapabilityDelegationChecksCurrentClusterCeiling(t *testing.T) {
+	s, _ := newSpawnFixture(t)
+	const shared = `{"cidr":"198.51.100.1/32","protocol":"tcp","ports":[[443,443]]}`
+	const parentOnly = `{"cidr":"198.51.100.2/32","protocol":"tcp","ports":[[443,443]]}`
+	const controllerOnly = `{"cidr":"198.51.100.3/32","protocol":"tcp","ports":[[443,443]]}`
+	const parentCeiling = `{"version":1,"mode":"allowlist","rules":[` + shared + `,` + parentOnly + `]}`
+	const currentCeiling = `{"version":1,"mode":"allowlist","rules":[` + shared + `,` + controllerOnly + `]}`
+	s.cfg.Egress = egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Allow}
+	root := spawnAdminCreate(t, s, `{}`)
+	token := spawnMint(t, s, root, `{"depth":2,"maxChildren":2,"allowedTemplates":["test"],"networkCeiling":`+parentCeiling+`}`)
+	ceiling, err := egress.DecodeCeiling([]byte(currentCeiling))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.Egress = ceiling
+
+	const body = `{"subSpawn":{"depth":1,"maxChildren":1,"allowedTemplates":["test"],"networkCeiling":{"version":1,"mode":"allow"}}}`
+	_, delegated := spawnResponse(t, spawnRequest(t, s, "POST", "/v2/sandboxes", body, 201, spawnTokenHeader, token))
+	claims, err := s.spawnKeys.verify(delegated, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := claims.NetworkCeiling.Rules
+	if claims.NetworkCeiling.Mode != egress.Allowlist || len(rules) != 1 || rules[0].CIDR.String() != "198.51.100.1/32" ||
+		rules[0].Protocol != egress.TCP || len(rules[0].Ports) != 1 || rules[0].Ports[0] != (egress.PortRange{443, 443}) {
+		t.Fatalf("delegated network ceiling does not match the shared grant: %+v", claims.NetworkCeiling)
+	}
+
+	s.cfg.Egress = egress.Ceiling{}
+	_, delegated = spawnResponse(t, spawnRequest(t, s, "POST", "/v2/sandboxes", body, 201, spawnTokenHeader, token))
+	claims, err = s.spawnKeys.verify(delegated, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claims.NetworkCeiling.Mode != egress.Deny || len(claims.NetworkCeiling.Rules) != 0 {
+		t.Fatalf("zero controller ceiling delegated network grants: %+v", claims.NetworkCeiling)
+	}
+}
+
 type spawnQuotaAfterReserve struct {
 	SpawnQuotaStore
 	after func()
