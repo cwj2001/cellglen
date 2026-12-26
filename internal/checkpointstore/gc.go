@@ -81,8 +81,17 @@ type gcBlob struct {
 	size int64
 }
 
+type gcPinRef struct {
+	id, sandbox string
+}
+
+func (s *Store) readGCPin(ctx context.Context, p gcPinRef) (storedPin, error) {
+	return s.readPin(ctx, s.key("pins", pinPath(p.id, p.sandbox)), p.id, p.sandbox)
+}
+
 type gcNodePin struct {
-	key, primaryKey string
+	key, nodeID string
+	primary     gcPinRef
 }
 
 type gcSweep struct {
@@ -379,11 +388,11 @@ func (s *Store) markGC(ctx context.Context, workers int, report *GCReport) (gcSw
 	if err != nil {
 		return plan, err
 	}
-	pins, pinPaths, err := s.listPinsForGC(ctx, report)
+	pins, primaries, err := s.listPinsForGC(ctx, report)
 	if err != nil {
 		return plan, err
 	}
-	if plan.nodePins, err = s.findOrphanedNodePins(ctx, pinPaths, report); err != nil {
+	if plan.nodePins, err = s.findOrphanedNodePins(ctx, primaries, workers, report); err != nil {
 		return plan, err
 	}
 	tombstones = slices.DeleteFunc(tombstones, func(id string) bool { return pins[id] > 0 })
@@ -485,9 +494,15 @@ func (s *Store) markGC(ctx context.Context, workers int, report *GCReport) (gcSw
 	return plan, err
 }
 
-func (s *Store) findOrphanedNodePins(ctx context.Context, primaryPaths map[string]struct{}, report *GCReport) ([]gcNodePin, error) {
+func (s *Store) findOrphanedNodePins(ctx context.Context, primaries map[gcPinRef]int, workers int, report *GCReport) ([]gcNodePin, error) {
 	prefix := s.prefix(nodePinsKind)
-	var orphans []gcNodePin
+	type ownership struct {
+		ref     gcPinRef
+		nodeID  string
+		corrupt bool
+	}
+	var owners []ownership
+	var candidates []gcNodePin
 	for obj, err := range s.listObjects(ctx, prefix) {
 		if err != nil {
 			return nil, err
@@ -497,18 +512,63 @@ func (s *Store) findOrphanedNodePins(ctx context.Context, primaryPaths map[strin
 			continue
 		}
 		node, primaryPath, _ := strings.Cut(indexPath, "/")
-		if _, _, err := parsePinPath(primaryPath); err != nil || !pinSandboxID.MatchString(node) {
+		id, sandbox, err := parsePinPath(primaryPath)
+		if err != nil || !pinSandboxID.MatchString(node) {
 			report.skipMalformedKey(ctx, nodePinsKind)
 			continue
 		}
-		if _, live := primaryPaths[primaryPath]; live {
-			continue
+		ref := gcPinRef{id, sandbox}
+		slot, listed := primaries[ref]
+		if !listed {
+			report.ReclaimableNodePins++
+			if report.DryRun {
+				continue
+			}
+		} else if slot == 0 {
+			// Read each listed primary referenced by the index just once.
+			owners = append(owners, ownership{ref: ref})
+			primaries[ref] = len(owners)
 		}
-		report.ReclaimableNodePins++
-		if !report.DryRun {
-			orphans = append(orphans, gcNodePin{key: obj.Key, primaryKey: s.key("pins", primaryPath)})
+		candidates = append(candidates, gcNodePin{key: obj.Key, nodeID: node, primary: ref})
+	}
+	if err := gcReadPool(ctx, len(owners), workers, func(ctx context.Context, i int) error {
+		owner := &owners[i]
+		pin, err := s.readGCPin(ctx, owner.ref)
+		switch err {
+		case nil:
+			owner.nodeID = pin.NodeID
+		case ErrCorrupt:
+			owner.corrupt = true
+		case ErrNotFound: // The primary disappeared after listing.
+		default:
+			return err
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	for _, owner := range owners {
+		if owner.corrupt {
+			report.skipCorruptObject(ctx, "pins")
 		}
 	}
+	orphans := candidates[:0]
+	for _, pin := range candidates {
+		if slot := primaries[pin.primary]; slot != 0 {
+			owner := owners[slot-1]
+			if owner.corrupt || owner.nodeID == pin.nodeID {
+				continue
+			}
+			report.ReclaimableNodePins++
+		}
+		if !report.DryRun {
+			orphans = append(orphans, pin)
+		}
+	}
+	if len(orphans) == 0 {
+		return nil, nil
+	}
+	clear(candidates[len(orphans):])
 	return orphans, nil
 }
 
@@ -606,13 +666,16 @@ func (s *Store) sweepGC(ctx context.Context, plan gcSweep, report *GCReport, che
 		if err := checkLease(); err != nil {
 			return err
 		}
-		// The primary may have been created after the mark scan. Only
-		// orphan candidates need this extra request, not every index entry.
-		present, err := s.hasObject(ctx, pin.primaryKey)
-		if err != nil {
+		// The primary may have been repinned on this node since mark.
+		current, err := s.readGCPin(ctx, pin.primary)
+		if err == ErrCorrupt {
+			report.skipCorruptObject(ctx, "pins")
+			continue
+		}
+		if err != nil && err != ErrNotFound {
 			return err
 		}
-		if !present {
+		if err == ErrNotFound || current.NodeID != pin.nodeID {
 			if _, err := remove(pin.key, &report.DeletedNodePins); err != nil {
 				return err
 			}
