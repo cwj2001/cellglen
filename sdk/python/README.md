@@ -63,6 +63,8 @@ with box.pull("/tmp/project") as chunks, open("download.tar", "wb") as dst:
 
 Use `async with box.pull(...) as chunks:` and `async for chunk in chunks:` in async code. File and exec calls accept `username=`; the image's envd default is used when omitted.
 
+When extracting guest-generated archives on the host, pass `filter="data"` to `tarfile.TarFile.extractall()`.
+
 ### HTTP errors and retries
 
 Catch `CellGlenError` for SDK errors; errors from the server expose `.status_code`, `.error_code` and `.hint` where available. GETs, read-only checkpoint plans, and creates with an explicit `idempotency_key=` retry `429` and `503` at most twice by default. A valid `Retry-After` is honored up to the configured delay budget; a longer one makes the call fail without retrying early. If the header is missing or invalid, the SDK uses bounded exponential backoff. Streaming uploads, commands, and other mutations are not automatically replayed. Set `max_retries=0` to disable retries.

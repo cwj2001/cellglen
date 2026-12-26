@@ -46,6 +46,11 @@ python3 -B validation/merge_gate.py "$evidence/go-test.jsonl" --exit-code "$go_s
 {
   python3 -B -m unittest discover -s validation -p 'test_*.py'
   python3 -B -m unittest discover -s scripts -p 'test_*.py'
+  if python3 -B -c 'import pytest, httpx' 2>/dev/null; then
+    PYTHONPATH=sdk/python/src:sdk/python/tests python3 -B -m pytest -p no:cacheprovider sdk/python/tests
+  else
+    echo 'Python SDK contract tests skipped: install pytest and the SDK dependencies to run them.'
+  fi
 } 2>&1 | tee "$evidence/python-tests.log"
 if [[ -n $(find "$evidence/postgres-custody" -type f -print -quit) ]]; then
   echo 'PostgreSQL schema responsibility remains unresolved; retain private evidence.' >&2

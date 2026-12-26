@@ -24,7 +24,8 @@ fi
 : "${FC_SHA256:?Set FC_SHA256 from a trusted release checksum}"
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 export PYTHONPATH="$repo/sdk/python/src${PYTHONPATH:+:$PYTHONPATH}"
-exec "${PYTHON:-python3}" - "$phase" "$FC_BIN" "$CELLGLEN_BIN" "$WORKDIR" "$FC_SHA256" <<'PY'
+export PYTHONDONTWRITEBYTECODE=1
+exec "${PYTHON:-python3}" -B - "$phase" "$FC_BIN" "$CELLGLEN_BIN" "$WORKDIR" "$FC_SHA256" <<'PY'
 import hashlib
 import ipaddress
 import json
@@ -211,7 +212,8 @@ def controller(mode):
                             pass
                         require(time.monotonic() < deadline, f"Controller was not ready in {mode} mode")
                         time.sleep(0.25)
-                with CellGlenClient(origin, api_key, max_retries=0, timeout=request_timeout) as client:
+                with CellGlenClient(origin, api_key, max_retries=0, timeout=request_timeout,
+                                    transport=httpx.HTTPTransport(verify=verify, trust_env=False)) as client:
                     require(not client.list(limit=1).items and not firecracker_pids(),
                             "Dedicated test controller must start without retained sandboxes or VMMs")
                     yield client, service
@@ -316,22 +318,31 @@ subprocess.run(["zstd", "--version"], stdout=subprocess.DEVNULL, check=True, tim
 host, port = config["listen"].rsplit(":", 1)
 address = ipaddress.ip_address(host.strip("[]"))
 require(address.is_loopback, "The qualification controller must listen on an explicit loopback IP")
+port = int(port)
+require(1 <= port <= 65535, "Controller port must be between 1 and 65535")
 with socket.socket(socket.AF_INET6 if address.version == 6 else socket.AF_INET) as listener:
-    listener.bind((str(address), int(port)))
+    listener.bind((str(address), port))
 tls = bool(config.get("tls"))
 origin = f"{'https' if tls else 'http'}://{config['listen']}"
 verify = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE")) if tls else True
 os.environ["NO_PROXY"] = "*"
+os.environ["no_proxy"] = "*"
 
 kernel = os.uname().release
-major, minor = map(int, kernel.split(".")[:2])
+version = re.match(r"^(\d+)\.(\d+)", kernel)
+require(version is not None, f"Cannot determine kernel version from {kernel!r}")
+major, minor = map(int, version.groups())
 shmem_thp = Path("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
 policy = shmem_thp.read_text().strip() if shmem_thp.exists() else "unavailable"
-safe = (major, minor) >= (6, 4) or any(f"[{value}]" in policy for value in ("never", "advise"))
+safe = (major, minor) >= (6, 4) or (
+    policy.count("[") == 1 and policy.count("]") == 1
+    and any(tok in ("[never]", "[advise]") for tok in policy.split())
+)
 require(safe == (phase == "matrix"), "Matrix needs safe shmem THP; unsafe-thp needs an incompatible host policy on Linux <6.4")
 cycles = int(os.environ.get("CYCLES", "100"))
 require(1 <= cycles <= 10000, "CYCLES must be between 1 and 10000")
-template_id = os.environ.get("TEMPLATE_ID") or config["templateId"]
+template_id = os.environ.get("TEMPLATE_ID") or config.get("templateId")
+require(isinstance(template_id, str) and template_id, "Set TEMPLATE_ID or configure a default templateId")
 lease = min(int(config["maxTimeoutSeconds"]), 900)
 require(lease >= 120, "Controller must allow at least a 120-second sandbox lifetime")
 request_timeout = int(worker["operationTimeoutSeconds"]) + 30

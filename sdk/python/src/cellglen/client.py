@@ -5,7 +5,7 @@ from urllib.parse import quote_plus, urlencode
 
 import httpx
 
-from ._http import HTTP, checkpoint_result, json_body
+from ._http import HTTP, checkpoint_result, json_body, json_object
 from .models import BatchResult, Checkpoint, JSON, Page, PortToken, RestorePlan, SandboxInfo, TemplateInfo, Volume
 from .sandbox import Sandbox, present as _present, segment
 
@@ -125,7 +125,7 @@ class CellGlenClient:
         r = self._http.request("GET", f"/v1/checkpoints/{segment(checkpoint_id)}",
                                      params=_present(manifestSHA256=manifest_sha256,
                                                      manifestVersion=manifest_version, nodeID=node_id))
-        return Checkpoint.from_dict({"manifestSHA256": manifest_sha256, **json_body(r)})
+        return Checkpoint.from_dict({"manifestSHA256": manifest_sha256, **json_object(r)})
 
     def delete_checkpoint(self, checkpoint_id: str) -> Checkpoint:
         r = self._http.request("DELETE", f"/v1/checkpoints/{segment(checkpoint_id)}")
