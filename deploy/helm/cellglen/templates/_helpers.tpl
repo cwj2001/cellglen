@@ -511,7 +511,7 @@ lifecycle:
 {{- define "cellglen.nodeAgent.configJson" -}}
 {{- $n := .Values.nodeAgent -}}
 {{- $cfg := $n.config -}}
-{{- $out := pick $cfg "stateDir" "storageBindings" "heartbeatIntervalSeconds" "managementBodyTimeoutSeconds" "portMin" "portMax" "maxInstances" "maxSnapshots" -}}
+{{- $out := pick $cfg "stateDir" "storageBindings" "heartbeatIntervalSeconds" "managementBodyTimeoutSeconds" "portMin" "portMax" "maxInstances" "maxSnapshots" "phaseTrace" -}}
 {{- $_ := set $out "id" $n.nodeId -}}
 {{- $_ := set $out "listen" (printf "0.0.0.0:%v" $n.port) -}}
 {{- $urls := $cfg.controlPlaneUrls -}}

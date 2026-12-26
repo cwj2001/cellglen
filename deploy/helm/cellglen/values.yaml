@@ -723,6 +723,8 @@ nodeAgent:
     maxAsyncQueued: 0
     sharedChunkCacheBytes: 0
     enableRangeUffdRestore: false
+    # Omitted preserves authenticated request opt-in; false disables it.
+    # phaseTrace: false
     # {backend: object, catalogMode: controller, maxTotalBytes: 0, objectPrefix: ...}
     # or {backend: local}. Object volume leases go through the controller's mTLS API.
     volumes: null

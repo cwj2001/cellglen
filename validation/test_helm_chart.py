@@ -129,6 +129,42 @@ class HelmChartValidationTests(unittest.TestCase):
             ("node address without prefix", {"networkPolicy": {"nodeCIDRs": ["192.0.2.1"]}}),
             ("invalid node prefix", {"networkPolicy": {"nodeCIDRs": ["192.0.2.1/33"]}}),
             ("invalid nftBackend", {"nodeAgent": {"vmmHelper": {"nftBackend": "iptables"}}}),
+            ("string node phaseTrace", {"nodeAgent": {"config": {"phaseTrace": "false"}}}),
+            ("non-object helper egress", {"nodeAgent": {"vmmHelper": {"egress": []}}}),
+            ("truncated egress port range", {"nodeAgent": {"vmmHelper": {"egress": {
+                "version": 1, "mode": "allowlist", "rules": [
+                    {"cidr": "198.51.100.0/24", "protocol": "tcp", "ports": [[443]]},
+                ],
+            }}}}),
+            ("non-boolean egress IPv6", {"nodeAgent": {"vmmHelper": {
+                "egress": {"version": 1, "mode": "deny", "ipv6": {"enabled": 1}},
+            }}}),
+            ("broker authority inside egress", {"nodeAgent": {"vmmHelper": {
+                "egress": {"version": 1, "mode": "deny", "allowCredentialBroker": True},
+            }}}),
+            ("non-string routed IPv6 prefix", {"nodeAgent": {"vmmHelper": {
+                "networkIPv6": {"guestPrefix": 48, "uplinkPrefix": "2001:db8:200::/112"},
+            }}}),
+            ("incomplete egress audit", {"nodeAgent": {"vmmHelper": {"egressAudit": {"group": 43}}}}),
+            ("string egress audit rate", {"nodeAgent": {"vmmHelper": {
+                "egressAudit": {"group": 43, "deniedEventsPerSecond": "50"},
+            }}}),
+            ("non-object helper sidecar", {"nodeAgent": {"vmmHelper": {"sidecar": True}}}),
+            ("numeric helper image tag", {"nodeAgent": {"vmmHelper": {"sidecar": {"image": {"tag": 8}}}}}),
+            ("boolean helper resource quantity", {"nodeAgent": {"vmmHelper": {
+                "sidecar": {"resources": {"requests": {"cpu": True}}},
+            }}}),
+            ("non-list controller peers", {"networkPolicy": {"controllerIngressFrom": {"podSelector": {}}}}),
+            ("numeric controller selector label", {"networkPolicy": {
+                "controllerIngressFrom": [{"podSelector": {"matchLabels": {"app": 123}}}],
+            }}),
+            ("empty gateway peer", {"networkPolicy": {"gatewayIngressFrom": [{}]}}),
+            ("conflicting gateway peer selectors", {"networkPolicy": {"gatewayIngressFrom": [
+                {"ipBlock": {"cidr": "203.0.113.0/24"}, "namespaceSelector": {}},
+            ]}}),
+            ("non-list gateway CIDR exclusions", {"networkPolicy": {"gatewayIngressFrom": [
+                {"ipBlock": {"cidr": "203.0.113.0/24", "except": "203.0.113.7/32"}},
+            ]}}),
             ("invalid memBackend", {"nodeAgent": {"worker": {"memBackend": "mmap"}}}),
             ("envd port in publicAppPorts", {"cluster": {"publicAppPorts": [49983]}}),
             ("invalid postgres tlsPolicy", {"controller": {"postgres": {"tlsPolicy": "disable"}}}),
@@ -212,6 +248,9 @@ class HelmChartValidationTests(unittest.TestCase):
         self.assertTrue(ctrl_dep["spec"]["template"]["spec"]["securityContext"]["runAsNonRoot"])
         env_map = {e["name"]: e["value"] for e in ctrl_c["env"]}
         self.assertEqual(env_map["CELLGLEN_SECRETS_KEY_FILE"], "/run/cellglen-runtime/private/secrets.key")
+
+        node = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+        self.assertNotIn("phaseTrace", node)
 
         # Node-agent DaemonSet in recommended unprivileged host-systemd mode.
         na_ds = next(d for d in docs if d["kind"] == "DaemonSet" and d["metadata"]["name"] == "cellglen-node-agent")
@@ -672,7 +711,26 @@ class HelmChartValidationTests(unittest.TestCase):
         na_cfg = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
         self.assertEqual(na_cfg["dataGatewayIdentities"], ["data-gateway"])
 
+    def test_node_phase_trace_override(self) -> None:
+        for config, extra, expected in (
+            ({"phaseTrace": True}, {}, True),
+            ({"phaseTrace": False}, {}, False),
+            ({"phaseTrace": True}, {"phaseTrace": False}, False),
+        ):
+            with self.subTest(config=config, extra=extra):
+                docs = self.render_chart({"nodeAgent": {"config": config, "extraConfig": extra}})
+                node = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+                self.assertIs(node["phaseTrace"], expected)
+
     def test_profile_privileged_sidecar_vmm_helper(self) -> None:
+        ceiling = {
+            "version": 1, "mode": "allowlist", "ipv6": {"enabled": True},
+            "rules": [{"cidr": "198.51.100.0/24", "protocol": "tcp", "ports": [[443, 443]]}],
+            "domains": [{"domain": "*.example.test", "protocol": "tcp", "ports": [[443, 443]]}],
+            "dnsServers": ["192.0.2.53"],
+        }
+        ipv6 = {"guestPrefix": "2001:db8:100::/48", "uplinkPrefix": "2001:db8:200::/112"}
+        audit = {"group": 43, "deniedEventsPerSecond": 50}
         docs = self.render_chart({
             "nodeAgent": {
                 "worker": {"memBackend": "uffd"},
@@ -680,7 +738,13 @@ class HelmChartValidationTests(unittest.TestCase):
                     "mode": "sidecar",
                     "nftBackend": "netlink",
                     "warmPool": "16",
-                    "sidecar": {"image": {"repository": "registry.example.test/helper", "tag": "test"}},
+                    "egress": ceiling,
+                    "networkIPv6": ipv6,
+                    "egressAudit": audit,
+                    "sidecar": {
+                        "image": {"repository": "registry.example.test/helper", "tag": "custom", "pullPolicy": "Never"},
+                        "resources": {"requests": {"cpu": "250m"}, "limits": {"cpu": 2, "memory": "768Mi"}},
+                    },
                 },
             },
         })
@@ -696,11 +760,16 @@ class HelmChartValidationTests(unittest.TestCase):
         stage_i = names.index("stage-helper-policy")
         self.assertEqual(names[stage_i + 1], "vmm-helper")
         helper_c = init[stage_i + 1]
-        self.assertEqual(helper_c["image"], "registry.example.test/helper:test")
         self.assertEqual(helper_c["restartPolicy"], "Always")
         self.assertEqual(helper_c["startupProbe"], {
             "exec": {"command": [helper_c["command"][0], "socket-check", "--socket=/run/cellglen/vmm-helper.sock"]},
             "periodSeconds": 1, "timeoutSeconds": 2, "failureThreshold": 30,
+        })
+        self.assertEqual(helper_c["image"], "registry.example.test/helper:custom")
+        self.assertEqual(helper_c["imagePullPolicy"], "Never")
+        self.assertEqual(helper_c["resources"], {
+            "requests": {"cpu": "250m", "memory": "128Mi"},
+            "limits": {"cpu": 2, "memory": "768Mi"},
         })
         self.assertTrue(helper_c["securityContext"]["privileged"])
         self.assertTrue(helper_c["securityContext"]["readOnlyRootFilesystem"])
@@ -716,6 +785,10 @@ class HelmChartValidationTests(unittest.TestCase):
         policy = next(d for d in docs if "vmm-helper.json" in d.get("data", {}))
         self.assertTrue(policy["immutable"])
         self.assertEqual(volumes[agent_mount["name"]]["configMap"]["name"], policy["metadata"]["name"])
+        helper_config = json.loads(policy["data"]["vmm-helper.json"])
+        self.assertEqual(helper_config["egress"], ceiling)
+        self.assertEqual(helper_config["networkIPv6"], ipv6)
+        self.assertEqual(helper_config["egressAudit"], audit)
         self.assertEqual(helper_c["args"], ["daemon", "--socket", "/run/cellglen/vmm-helper.sock"])
         helper_env = {e["name"]: e["value"] for e in helper_c["env"]}
         self.assertEqual(helper_env["CELLGLEN_VMM_HELPER_NFT_BACKEND"], "netlink")
@@ -755,6 +828,35 @@ class HelmChartValidationTests(unittest.TestCase):
 
         nps = {d["metadata"]["name"]: d for d in docs if d["kind"] == "NetworkPolicy"}
         self.assertEqual(set(nps.keys()), {"cellglen-controller", "cellglen-gateway", "cellglen-node-agent"})
+        self.assertNotIn("from", nps["cellglen-gateway"]["spec"]["ingress"][0])
+
+    def test_network_policy_custom_ingress_peers(self) -> None:
+        controller_peers = [
+            {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}},
+            {"namespaceSelector": {}, "podSelector": {
+                "matchExpressions": [{"key": "app", "operator": "In", "values": ["scraper"]}],
+            }},
+        ]
+        gateway_peers = [
+            {"podSelector": {"matchExpressions": [{"key": "gateway-client", "operator": "Exists"}]}},
+            {"ipBlock": {"cidr": "2001:db8:300::/48", "except": ["2001:db8:300:1::/64"]}},
+        ]
+        docs = self.render_chart({
+            "gateway": {"enabled": True},
+            "networkPolicy": {
+                "enabled": True,
+                "controllerIngressFrom": controller_peers,
+                "gatewayIngressFrom": gateway_peers,
+            },
+        })
+        ingress = {d["metadata"]["labels"]["app.kubernetes.io/component"]: d["spec"]["ingress"][0]
+                   for d in docs if d["kind"] == "NetworkPolicy"}
+        controller = ingress["controller"]
+        self.assertEqual(controller["ports"], [{"protocol": "TCP", "port": 8443}])
+        node_peer, *operator_peers = controller["from"]
+        self.assertEqual(node_peer["podSelector"]["matchLabels"]["app.kubernetes.io/component"], "node-agent")
+        self.assertEqual(operator_peers, controller_peers)
+        self.assertEqual(ingress["gateway"], {"ports": [{"protocol": "TCP", "port": 8444}], "from": gateway_peers})
 
     def test_network_policy_node_cidrs_are_limited_to_management_ports(self) -> None:
         cidrs = ["192.0.2.7/32", "2001:db8:1::/64"]
