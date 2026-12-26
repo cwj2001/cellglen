@@ -6,11 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 
-	"io"
-	"os"
-
 	"github.com/cwj2001/cellglen/internal/core"
-	"golang.org/x/sys/unix"
 )
 
 func (a *Agent) ownsCheckpointImport(record checkpointImport, id string) bool {
@@ -70,7 +66,7 @@ func (a *Agent) proveCheckpointImportCleanup(ctx context.Context, backend checkp
 	if !a.ownsCheckpointImport(record, record.ID) {
 		return errors.New("checkpoint cleanup owner changed")
 	}
-	if err := a.proveCheckpointDownloadsAbsent(ctx); err != nil {
+	if err := a.proveEmptyStagingDir(ctx, "checkpoint-downloads"); err != nil {
 		return err
 	}
 	if record.volumesOnly() && (phase == "accepted" || phase == "verified" || phase == "cancelled") {
@@ -91,36 +87,4 @@ func (a *Agent) proveCheckpointImportCleanup(ctx context.Context, backend checkp
 	default:
 		return errors.New("checkpoint cleanup phase invalid")
 	}
-}
-
-func (a *Agent) proveCheckpointDownloadsAbsent(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	root, err := unix.Open(a.cfg.StateDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return errors.New("checkpoint download custody unavailable")
-	}
-	defer unix.Close(root)
-	var stat unix.Stat_t
-	if unix.Fstat(root, &stat) != nil || stat.Uid != uint32(os.Geteuid()) || stat.Mode&0777 != 0700 {
-		return errors.New("checkpoint download parent custody invalid")
-	}
-	fd, err := unix.Openat(root, "checkpoint-downloads", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if errors.Is(err, unix.ENOENT) {
-		return nil
-	}
-	if err != nil {
-		return errors.New("checkpoint download inventory unavailable")
-	}
-	file := os.NewFile(uintptr(fd), "checkpoint-download-custody")
-	defer file.Close()
-	if unix.Fstat(fd, &stat) != nil || stat.Uid != uint32(os.Geteuid()) || stat.Mode&0777 != 0700 {
-		return errors.New("checkpoint download custody invalid")
-	}
-	names, err := file.Readdirnames(1)
-	if err != nil && !errors.Is(err, io.EOF) || len(names) != 0 {
-		return errors.New("checkpoint download staging remains unproven")
-	}
-	return ctx.Err()
 }

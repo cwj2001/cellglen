@@ -91,11 +91,10 @@ func TestRemoteObjectVolumeLifecycleViaControllerMTLS(t *testing.T) {
 	nc.PortMin, nc.PortMax = 42400, 42400
 	nc.TLS = ca.identity(t, nc.ID)
 	e := &brokerVolumeEngine{controllerStateEngine: state}
-	// Register the journal's birth identity before granting it catalog access.
-	first, err := nodeagent.New(nc, e, resources)
-	must(err)
-	inc := first.Incarnation()
-	must(first.Close())
+	// No volume-free bootstrap or restart: the first start must expose
+	// the journal's incarnation so the operator can register it.
+	nc.Volumes = &nodeagent.VolumeNodeConfig{Backend: "object"}
+	nc.CheckpointStore = cfg.CheckpointStore
 	var current atomic.Pointer[nodeagent.Agent]
 	node := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if agent := current.Load(); agent != nil {
@@ -108,24 +107,20 @@ func TestRemoteObjectVolumeLifecycleViaControllerMTLS(t *testing.T) {
 	must(err)
 	node.StartTLS()
 	defer node.Close()
-	registerExecutionNode(t, f, registerNodeRequest{NodeID: nc.ID, Identity: nc.ID, Address: node.URL, Incarnation: inc})
-	nc.Volumes = &nodeagent.VolumeNodeConfig{Backend: "object"}
-	nc.CheckpointStore = cfg.CheckpointStore
 	start := func() *nodeagent.Agent {
 		t.Helper()
 		a, err := nodeagent.New(nc, e, resources)
 		must(err)
 		current.Store(a)
 		t.Cleanup(func() { a.Close() })
-		if a.Incarnation() != inc {
-			t.Fatal("restarted with different catalog identity")
-		}
 		if _, err := os.Lstat(filepath.Join(nc.StateDir, "volume-data", "volumes.sqlite")); !os.IsNotExist(err) {
 			t.Fatalf("unexpected local authority: %v", err)
 		}
 		return a
 	}
 	a := start()
+	inc := a.Incarnation()
+	registerExecutionNode(t, f, registerNodeRequest{NodeID: nc.ID, Identity: nc.ID, Address: node.URL, Incarnation: inc})
 	requireControllerResourceReady(t, resources, nc.Worker)
 	awaitRegisteredLease(t, f, nc.ID)
 	for _, id := range []string{"work", "cache"} {
@@ -160,6 +155,9 @@ func TestRemoteObjectVolumeLifecycleViaControllerMTLS(t *testing.T) {
 	current.Store(nil)
 	must(a.Close())
 	a = start()
+	if a.Incarnation() != inc {
+		t.Fatal("restarted with different catalog identity")
+	}
 	renewed, err := s.volumes.store.GetAttachment(ctx, "work", sid)
 	must(err)
 	if renewed.FenceToken != boot.FenceToken || !renewed.LeaseExpiresAt.After(boot.LeaseExpiresAt) {
@@ -203,6 +201,99 @@ func TestRemoteObjectVolumeLifecycleViaControllerMTLS(t *testing.T) {
 	must(a.Close())
 	if live, err := e.RunningIDs(ctx); err != nil || len(live) != 0 {
 		t.Fatalf("catalog fencing left native guests: %v %v", live, err)
+	}
+}
+
+func TestControllerVolumeBootstrapOnlyReturnsEmptySelfInventory(t *testing.T) {
+	ctx := t.Context()
+	ca := newControllerCA(t)
+	store, err := volumes.OpenSQLiteStore(ctx, filepath.Join(t.TempDir(), "catalog.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	f := cleanupController(t, ca, func(s *Server) { s.volumes = &volumeAPI{store: store} })
+	const node, inc = "node-a", "first-boot"
+	client := controllerHTTPClient(t, ca.identity(t, node), node)
+	headers := map[string]string{
+		nodeagent.HeaderNodeID: node, nodeagent.HeaderIncarnation: inc,
+		nodeagent.HeaderGeneration: "0", nodeagent.HeaderClusterID: f.app.cfg.ClusterID,
+	}
+	call := func(c *http.Client, op, body string, status int) []byte {
+		t.Helper()
+		return cleanupRequest(t, c, "POST", f.server.URL+"/internal/volumes/"+op, body, headers, status)
+	}
+	const list, self = "list-node-attachments", `{"nodeID":"node-a"}`
+	// A reused node name must not reveal the prior owner's inventory.
+	if _, err := store.CreateVolume(ctx, volumes.Volume{ID: "work", Name: "work", SizeMiB: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.AttachVolume(ctx, volumes.AttachSpec{VolumeID: "work", NodeID: node, SandboxID: "prior"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var reply nodeagent.VolumeLeaseResponse
+	if err := json.Unmarshal(call(client, list, self, 200), &reply); err != nil || reply.Attachments == nil || len(*reply.Attachments) != 0 {
+		t.Fatalf("unregistered inventory: %+v, %v", reply, err)
+	}
+	for _, c := range []*http.Client{f.public, f.admin} {
+		call(c, list, self, 403)
+	}
+	for key, invalid := range map[string]string{nodeagent.HeaderGeneration: "1", nodeagent.HeaderClusterID: "other", nodeagent.HeaderIncarnation: "", nodeagent.HeaderNodeID: "node-b"} {
+		prev := headers[key]
+		headers[key] = invalid
+		call(client, list, self, 403)
+		headers[key] = prev
+	}
+	call(client, list, `{"nodeID":"node-b"}`, 403)
+	call(client, list, `{}`, 403)
+	call(client, list, `{`, 400)
+	for _, op := range []string{"can-attach", "inspect-node-volume", "attach", "renew", "suspend", "reattach", "detach"} {
+		call(client, op, `{"volumeID":"work","sandboxID":"prior","nodeID":"node-a","phase":"begin","fenceToken":1}`, 503)
+	}
+
+	// Commit directly, like a second replica: the one-shot poll must discover
+	// the owner before the handler decides whether to return a synthetic list.
+	registry := f.app.registryAPI.cfg.Store
+	if _, err := registry.RegisterNode(ctx, RegisteredNode{NodeID: node, Identity: node, Incarnation: inc, Address: "https://node-a.example"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(call(client, list, self, 200), &reply); err != nil || reply.Attachments == nil || len(*reply.Attachments) != 1 || (*reply.Attachments)[0].SandboxID != "prior" {
+		t.Fatalf("registered owner lost inventory: %+v, %v", reply, err)
+	}
+	headers[nodeagent.HeaderIncarnation] = "other-boot"
+	requireCleanupCode(t, call(client, list, self, 409), 409, "node_incarnation_superseded")
+	headers[nodeagent.HeaderIncarnation] = inc
+	cleanupFence(t, f, RegisteredNode{NodeID: node, Incarnation: inc})
+	requireCleanupCode(t, call(client, list, self, 409), 409, nodeagent.ErrorCodeNodeIncarnationFenced)
+}
+
+func TestControllerVolumeBootstrapRequiresUnfencedDirectoryEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		code   string
+	}{
+		{"poll unavailable", 503, ""},
+		{"static fence without installed node", 409, nodeagent.ErrorCodeNodeIncarnationFenced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ca := newControllerCA(t)
+			f := cleanupController(t, ca, func(s *Server) {
+				s.volumes = &volumeAPI{}
+				if tc.status == 503 {
+					s.directory.cfg.Store = unavailableCleanupRegistry{s.registryAPI.cfg.Store}
+				} else {
+					s.cfg.NodeFailover = &NodeFailoverConfig{FencedIncarnations: map[string]string{"node-a": "boot-1"}}
+				}
+			})
+			client := controllerHTTPClient(t, ca.identity(t, "node-a"), "node-a")
+			headers := map[string]string{
+				nodeagent.HeaderNodeID: "node-a", nodeagent.HeaderIncarnation: "boot-1",
+				nodeagent.HeaderGeneration: "0", nodeagent.HeaderClusterID: f.app.cfg.ClusterID,
+			}
+			body := cleanupRequest(t, client, "POST", f.server.URL+"/internal/volumes/list-node-attachments", `{"nodeID":"node-a"}`, headers, tc.status)
+			requireCleanupCode(t, body, tc.status, tc.code)
+		})
 	}
 }
 

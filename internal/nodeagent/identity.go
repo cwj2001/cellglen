@@ -1,16 +1,19 @@
 package nodeagent
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/cwj2001/cellglen/internal/core"
-	"golang.org/x/sys/unix"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/cwj2001/cellglen/internal/core"
+	"golang.org/x/sys/unix"
 )
 
 func homeIdentity(path string) (string, error) {
@@ -32,6 +35,40 @@ func homeIdentity(path string) (string, error) {
 	}
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%d", path, st.Dev, st.Ino)))
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// Only absence under a verified private parent, or an empty private
+// directory, proves there is no staged data. Never follow a substituted link.
+func (a *Agent) proveEmptyStagingDir(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	root, err := unix.Open(a.cfg.StateDir, flags, 0)
+	if err != nil {
+		return fmt.Errorf("%s parent custody unavailable", name)
+	}
+	defer unix.Close(root)
+	var stat unix.Stat_t
+	if unix.Fstat(root, &stat) != nil || stat.Uid != uint32(os.Geteuid()) || stat.Mode&0777 != 0700 {
+		return fmt.Errorf("%s parent custody invalid", name)
+	}
+	fd, err := unix.Openat(root, name, flags, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return ctx.Err()
+	}
+	if err != nil {
+		return fmt.Errorf("%s inventory unavailable", name)
+	}
+	dir := os.NewFile(uintptr(fd), name)
+	defer dir.Close()
+	if unix.Fstat(fd, &stat) != nil || stat.Uid != uint32(os.Geteuid()) || stat.Mode&0777 != 0700 {
+		return fmt.Errorf("%s custody invalid", name)
+	}
+	if entries, err := dir.Readdirnames(1); len(entries) != 0 || !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%s staging remains unproven", name)
+	}
+	return ctx.Err()
 }
 
 func bindingTerminal(phase string) bool { return phase == "removed" || phase == "cancelled" }
