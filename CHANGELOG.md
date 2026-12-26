@@ -8,6 +8,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
 
+## [0.8.0] - 2026-12-26
+
+CellGlen `v0.8.0` is a production-hardening, dynamic fleet operations, Kubernetes/Helm GA, and developer-DX release. It eliminates active split-brain and host-restart operational bottlenecks across multi-node clusters, removes direct PostgreSQL credentials from execution nodes and edge gateways, delivers zero-downtime CA/keyring/cloud credential rotation, overhauls Day-0 setup and CLI/SDK workflows, and ships Wave 1 cold-create acceleration alongside the thin Python SDK.
+
+### Added
+
+- **End-to-end node self-fencing & route revocation:** Heartbeats from fenced incarnations return structured `409 node_incarnation_fenced`; `node-agent` immediately terminates local Firecracker microVMs on fence or volume `lease_authority_lost`, and controllers exclude fenced incarnations from `GatewayNodes`.
+- **Controller-brokered volume leases & zero-PG execution/edge nodes:** `ObjectStoreDriver` volume attach/renew/detach now proxies through controller mTLS RPCs (`/internal/volumes/*` with explicit `CatalogMode`), revoking direct PostgreSQL DSN access from `node-agent`. Edge `data-gateway` syncs signed node directories over mTLS without direct PostgreSQL access.
+- **Dual control-plane dynamic streams & live L7 enterprise routing:** Split dynamic distribution into independent monotonic **Stream 1 (Identity & Topology Membership)** and **Stream 2 (Scoped Live Policy)** with canary/node scoping, Last-Known-Good (LKG) validation, offline LKG survival, and revision rollback. Live-reload governance thresholds, observability sinks, `egressBroker` internal HTTPS routes (including `secretless` routes and inline `caPEM`), and runtime config without node drains or restarts.
+- **Zero-downtime trust & cloud credential rotation:** Dual-CA cluster trust bridging with hot-reloading `RootCAs`/`ClientCAs`, atomic Vault (`secrets.key`) and `dynamicRulesKeyFile` keyring rotation (timer + `SIGHUP`) with `WriteGuard`-admitted `/internal/admin/secrets/rewrap`, rotating S3 IAM/IRSA/STS credentials, and multi-host PostgreSQL DSN failover/rotation.
+- **Concurrent S3 Checkpoint GC & HA operational safeguards:** Background GC lease renewal, bounded concurrent manifest sweeps, skip-and-alert resilience on corrupt keys, optional HA-scheduled GC, HA `managed_templates` heartbeats with CAS staleness takeover, gated `DELETE /internal/nodes/{id}` + `force-detach` / `checkpoint unpin`, `statfs` reserve floor + `SQLITE_FULL` fallback + recoverable `ENOSPC` ledger, and fence-aware `bootID` reboot recovery + `cellglen upgrade preflight`.
+- **Production Helm chart GA (`deploy/helm/cellglen` `0.8.0`):** Fixed cgroup 4 GiB memory-pool deadlock, `host-systemd` `vmm-helper.json` mount, K8s native sidecar `vmm-helper`, `hostSocketType: Directory`, controller/gateway `preStop` drain waits, atomic `cellglen secret-sync`, optional `cert-manager`, fleet metrics aggregation, and strict `values.schema.json`.
+- **Day-0 onboarding, CLI/API DX & thin Python SDK:** Added `sdk/python/` (sync & async E2B-compatible client), `cellglen sandbox shell` (interactive PTY), `cellglen sandbox inspect`, bounded `GET /v2/sandboxes/{id}/logs`, `cellglen file push|pull` (streaming tar), remote `cellglen template build --remote|delete`, `cellglen node explain`, explicit `cordon`/`evacuate`/`quiesce` drain modes, full-option `POST /v2/sandboxes/batch`, Firecracker `v1.19.x` `SharedMemfd` live qualification harness (`validation/qualification/qualify_fc_v119_shared_memfd.sh`), and `POST /v2/sandboxes/{id}/ports/{port}/token`.
+- **Full observability suite & Wave 1 throughput:** Native OTLP/HTTP tracing, `data-gateway` and `vmm-helper` Prometheus metrics, Grafana dashboards and alerts (`deploy/observability/`), opt-in host cgroup v2 per-sandbox telemetry, extent-aware parallel template digesting, lazy SQLite named-step persistence, and Wave 1 no-standby-pool cold-create optimization (`base-vsock c=64` `+33.0%` throughput / `-43.7%` P99, `uffd_setup` P95 `6.6×` faster).
+
+### Changed
+
+- **Consolidated PostgreSQL pooling & bounded idempotency retention:** Consolidated controller PostgreSQL pools into a single bounded shared pool with finite connection lifetimes; added `retain_until` partial-index cleanup and FIFO eviction for `Idempotency-Key` rows.
+- **Measured eviction & JSON runtime switches:** `TieredDemoter` ranks candidates by measured cgroup v2 RSS/disk usage; `BalloonReclaim` consumes physical observed memory; runtime env toggles (`sharedMemfd`, `uffdHotset`, helper backends, Vault keyring) folded into JSON config while preserving explicit non-empty env overrides; built-in presets default to `--volume-slots 4`.
+- **Unified `systemd` & `sysctl` persistence:** Unified `operations/systemd/render.py` with `cellglen host setup` (baking bind-mount, cgroup delegation, and `/dev/kvm` checks into `ExecStartPre`), switched `StartLimitIntervalSec` to `300s`, and persisted kernel tuning to `/etc/sysctl.d/99-cellglen.conf`.
+
+### Fixed
+
+- **Day-0, data-plane, `envd` & E2B compatibility:** Auto-capped default `--memory-pool-mb` on small hosts, verified jailed `/dev/kvm` ACLs and supported quota filesystems in `doctor`/`up`, reserved `envd`/health forwarding headroom against WebSocket saturation, preserved public `Host` pinning and `X-Forwarded-*` headers, fixed E2B `2.55.0` `autoResume` / `lifecycle` / state projection for official Python E2B SDKs, prevented single broken VMs from failing `GET /v2/sandboxes` with `409`, signaled `-pgrp` on `envd` `SIGTERM`, and added structured `error_code` + `hint` responses.
+
+### Verification
+
+- **CI & merge gate:** Passed full `scripts/merge-gate.sh` across all 43 Go packages (`9,700+` `-race` tests including live PostgreSQL 16 integration, zero failures), `sdk/python` `pytest` suite (`142/142`), `validation/test_helm_chart.py` (`23/23`), `systemd` validation (`56/56`), documentation link checker (`504` links, `0` errors), and `gitleaks` secret scanning (`0` leaks).
+
 ## [0.7.1] - 2026-12-24
 
 CellGlen `v0.7.1` is a hard-freeze stabilization, Day-2 custody lightening, and endurance-qualification release. It fixes a live-caught `runtimeCPU` teardown fencing P0 bug, closes P0/P1 async/keyed-create/PTY/failover correctness gaps, accelerates multi-spec sparse template builds and startup validation, softens Day-2 configuration custody, and qualifies the runtime across a full 24-hour multi-node chaos soak and a 1,000-VM mixed-spec RAM cliff.
