@@ -122,6 +122,7 @@ type Firecracker struct {
 	tplMu            sync.RWMutex
 	tplUpdateMu      sync.Mutex
 	dynamicTemplates map[string]fcValidatedTemplate
+	templateUpdates  map[string]bool // Guarded by tplUpdateMu; value reserves a new catalog slot.
 	templateCaches   map[string]*fcTemplateCache
 	templateTouchSeq uint64
 

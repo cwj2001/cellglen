@@ -71,7 +71,24 @@ func (f *Firecracker) RegisterTemplate(ctx context.Context, spec TemplateConfig)
 	// Serialize publishers and removals across cache admission. Readers need
 	// only the short registry lock and never wait for artifact I/O.
 	var retire *fcTemplateCache
-	f.tplUpdateMu.Lock()
+	for {
+		f.tplUpdateMu.Lock()
+		f.tplMu.RLock()
+		var done <-chan struct{}
+		if cache := f.templateCaches[entry.identity]; cache != nil {
+			done = cache.busy()
+		}
+		f.tplMu.RUnlock()
+		if done == nil {
+			break
+		}
+		f.tplUpdateMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return TemplateMetadata{}, ctx.Err()
+		case <-done:
+		}
+	}
 	defer func() {
 		f.tplUpdateMu.Unlock()
 		f.reclaimTemplate(retire)
@@ -100,10 +117,18 @@ func (f *Firecracker) RegisterTemplate(ctx context.Context, spec TemplateConfig)
 
 // checkTemplateCatalogSlot is called with tplUpdateMu held.
 func (f *Firecracker) checkTemplateCatalogSlot(id string) error {
+	if _, pending := f.templateUpdates[id]; pending {
+		return errors.New("Firecracker template catalog update pending")
+	}
 	f.tplMu.RLock()
 	defer f.tplMu.RUnlock()
 	_, replacing := f.dynamicTemplates[id]
 	count := len(f.dynamicTemplates) + len(f.w.config.Templates)
+	for _, adding := range f.templateUpdates {
+		if adding {
+			count++
+		}
+	}
 	if len(f.w.config.Templates) == 0 && f.template != "" {
 		count++
 	}
@@ -134,28 +159,68 @@ func (f *Firecracker) registerTemplateLocked(entry fcValidatedTemplate) *fcTempl
 	return nil
 }
 
-func (f *Firecracker) UnregisterTemplate(id string) error {
-	if f.staticTemplateID(id) {
-		return errors.New("cannot remove a static Firecracker template")
-	}
+// stageTemplateAlias reserves an in-memory replacement, addition or withdrawal
+// without holding any worker lock while the caller commits its authority.
+func (f *Firecracker) stageTemplateAlias(id string, next *fcValidatedTemplate) (TemplateAliasUpdate, error) {
 	f.tplUpdateMu.Lock()
-	f.tplMu.Lock()
-	entry, ok := f.dynamicTemplates[id]
-	var retire *fcTemplateCache
-	if ok {
-		delete(f.dynamicTemplates, id)
-		delete(entry.cache.aliases, id)
-		if entry.cache.idle() {
-			retire = entry.cache
+	defer f.tplUpdateMu.Unlock()
+	if err := f.checkTemplateCatalogSlot(id); err != nil {
+		return nil, err
+	}
+	f.tplMu.RLock()
+	old, exists := f.dynamicTemplates[id]
+	f.tplMu.RUnlock()
+	if next == nil && !exists {
+		return nil, errors.New("unknown Firecracker template")
+	}
+	if f.templateUpdates == nil {
+		f.templateUpdates = make(map[string]bool)
+	}
+	f.templateUpdates[id] = !exists
+	return func(committed bool) func() {
+		f.tplUpdateMu.Lock()
+		defer f.tplUpdateMu.Unlock()
+		delete(f.templateUpdates, id)
+		if !committed {
+			return nil
 		}
+		f.tplMu.Lock()
+		defer f.tplMu.Unlock()
+		var retire *fcTemplateCache
+		if next != nil {
+			retire = f.registerTemplateLocked(*next)
+		} else {
+			delete(f.dynamicTemplates, id)
+			delete(old.cache.aliases, id)
+			if old.cache.idle() {
+				retire = old.cache
+			}
+		}
+		if retire == nil {
+			return nil
+		}
+		return func() { f.reclaimTemplate(retire) }
+	}, nil
+}
+
+func (f *Firecracker) UnregisterTemplate(id string) error {
+	update, err := f.StageTemplateWithdrawal(id)
+	if err != nil {
+		return err
 	}
-	f.tplMu.Unlock()
-	f.tplUpdateMu.Unlock()
-	if !ok {
-		return errors.New("unknown Firecracker template")
+	if cleanup := update(true); cleanup != nil {
+		cleanup()
 	}
-	f.reclaimTemplate(retire)
 	return nil
+}
+
+// StageTemplateWithdrawal reserves an in-memory alias removal. A failed
+// authority write can abandon it without restoring or re-verifying anything.
+func (f *Firecracker) StageTemplateWithdrawal(id string) (TemplateAliasUpdate, error) {
+	if f.staticTemplateID(id) {
+		return nil, errors.New("cannot remove a static Firecracker template")
+	}
+	return f.stageTemplateAlias(id, nil)
 }
 
 // RetireTemplateCache releases a durable registration that was never installed

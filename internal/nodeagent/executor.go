@@ -1044,6 +1044,12 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				return pending()
 			}
 		}
+		// A pending-build create can skip the resident-generation proof,
+		// but may not race an authority commit for that same template ID.
+		if a.templatePublication != "" && a.templatePublication == req.TemplateID {
+			a.mu.Unlock()
+			return refused("template_unavailable")
+		}
 		// Legacy engines need not expose a physical pin. Do not switch
 		// generations between planning and authoritative admission.
 		if !awaitBuild {

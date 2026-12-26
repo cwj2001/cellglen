@@ -119,8 +119,9 @@ type Agent struct {
 	templateCtx            context.Context
 	stopTemplates          context.CancelFunc
 	templateMu             sync.Mutex                            // Serializes cache publication/removal; acquired before mu.
-	templatePulls          map[TemplateSyncRequest]*templatePull // Guarded by mu.
-	templatePreparing      map[string]templatePreparation        // Guarded by templateMu.
+	templatePullMu         sync.Mutex                            // Never held while acquiring mu.
+	templatePulls          map[TemplateSyncRequest]*templatePull // Guarded by templatePullMu.
+	templatePublication    string                                // Guarded by mu; ID fenced during an authority write.
 	templateNotify         chan struct{}                         // Guarded by mu; closed on catalog publication.
 	templates              map[string]TemplateInfo
 	templateList           []TemplateInfo

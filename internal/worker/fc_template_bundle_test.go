@@ -57,7 +57,7 @@ func TestFirecrackerBundleSingleCopyAndPhysicalQuota(t *testing.T) {
 			fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
 			fcMust(t, err)
 			defer unix.Close(fd)
-			prepared, err := f.PrepareTemplateBundle(t.Context(), src, func(ctx context.Context, stage string) error {
+			prepared, err := f.PrepareTemplateBundle(t.Context(), src, 0, func(ctx context.Context, stage string) error {
 				if err := unpack(ctx, stage); err != nil {
 					return err
 				}
@@ -71,16 +71,20 @@ func TestFirecrackerBundleSingleCopyAndPhysicalQuota(t *testing.T) {
 				return nil
 			})
 			fcMust(t, err)
-			defer prepared()
+			defer prepared.Release()
 			if _, _, ok := f.AcquireTemplatePin(src.ID); ok {
 				t.Fatal("preparing files published the logical alias before authority commit")
 			}
-			meta, err := f.InstallTemplateBundle(t.Context(), src, nil)
+			update, err := prepared.StagePublication()
 			fcMust(t, err)
+			if cleanup := update(true); cleanup != nil {
+				cleanup()
+			}
+			meta := prepared.Metadata()
 			if meta.Manifest != m || meta.Launch == nil || !slices.Equal(meta.Launch.Command, []string{"/bin/sh", "-c", "exec /application"}) {
 				t.Fatalf("incorrect installed template or launch manifest: %+v", meta)
 			}
-			prepared()
+			prepared.Release()
 			alias := src
 			alias.ID = "same-content"
 			other, err := f.InstallTemplateBundle(t.Context(), alias, func(context.Context, string) error { return errors.New("alias fetched an already verified bundle") })

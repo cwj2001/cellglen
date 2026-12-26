@@ -247,12 +247,26 @@ func (a *Agent) removeTemplate(ctx context.Context, id, buildID string) response
 	if !templatebuild.ValidTemplateID(id) || buildID != "" && !templatebuild.ValidBuildID(buildID) {
 		return refused("invalid_request")
 	}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return refused("closed")
+	}
+	a.wg.Add(1)
+	a.mu.Unlock()
+	defer a.wg.Done()
+	var cleanup func()
+	defer func() {
+		if cleanup != nil {
+			cleanup()
+		}
+	}()
 	a.templateMu.Lock()
 	defer a.templateMu.Unlock()
 	a.mu.Lock()
 	installed := a.templateReady(id)
 	var reg templateRegistration
-	out := a.unregisterTemplateLocked(ctx, id, buildID, &reg)
+	out := a.unregisterTemplateLocked(ctx, id, buildID, &reg, &cleanup)
 	a.mu.Unlock()
 	if out.Code != "" || reg.Bundle.ManifestSHA256 == "" {
 		return out
@@ -283,7 +297,7 @@ func (a *Agent) retireTemplateCache(identity string) {
 	reaper.RetireTemplateCache(identity)
 }
 
-func (a *Agent) unregisterTemplateLocked(ctx context.Context, id, buildID string, reg *templateRegistration) response {
+func (a *Agent) unregisterTemplateLocked(ctx context.Context, id, buildID string, reg *templateRegistration, cleanup *func()) response {
 	if a.closed {
 		return refused("closed")
 	}
@@ -300,7 +314,7 @@ func (a *Agent) unregisterTemplateLocked(ctx context.Context, id, buildID string
 	}
 	// Neither a disabled store nor a failed restore proves journal absence.
 	var raw []byte
-	err := a.journal.db.QueryRowContext(ctx, "SELECT value FROM authority WHERE key=?", templateKey+id).Scan(&raw)
+	err := a.journal.reader().QueryRowContext(ctx, "SELECT value FROM authority WHERE key=?", templateKey+id).Scan(&raw)
 	missing := errors.Is(err, sql.ErrNoRows) && (!a.templateReady(id) || a.staticTemplates[id])
 	if !missing && (err != nil || !decodeTemplateRegistration(raw, id, reg)) {
 		return refused("template_unregistration_failed")
@@ -326,28 +340,35 @@ func (a *Agent) unregisterTemplateLocked(ctx context.Context, id, buildID string
 	}
 	dyn, ok := a.engine.(worker.DynamicTemplateEngine)
 	installed := a.templateReady(id)
-	if installed {
-		if !ok {
-			return refused("template_sync_unsupported")
-		}
-		if reg.Dir == "" {
-			if pinner, ok := a.engine.(templatePinner); ok {
-				_, release, pinned := pinner.AcquireTemplatePin(id)
-				if !pinned {
-					return refused("template_unregistration_failed")
-				}
-				defer release()
-			}
-		}
-		if err := dyn.UnregisterTemplate(id); err != nil {
+	if installed && !ok {
+		return refused("template_sync_unsupported")
+	}
+	if bundle, ok := dyn.(templateBundleEngine); installed && reg.Dir == "" && ok {
+		update, err := bundle.StageTemplateWithdrawal(id)
+		if err != nil {
 			return refused("template_unregistration_failed")
 		}
-	}
-	if err := a.deleteTemplateRegistration(ctx, id, buildID); err != nil {
-		if installed {
-			_, _ = adoptTemplateRegistration(context.Background(), dyn, *reg)
+		unfence := a.fenceTemplatePublicationLocked(id)
+		a.mu.Unlock()
+		err = a.deleteTemplateRegistration(ctx, id, buildID)
+		a.mu.Lock()
+		*cleanup = update(err == nil)
+		unfence(err == nil)
+		if err != nil {
+			return refused("template_unregistration_failed")
 		}
-		return response{Code: "template_unregistration_failed", NativeStarted: true}
+	} else {
+		if installed {
+			if err := dyn.UnregisterTemplate(id); err != nil {
+				return refused("template_unregistration_failed")
+			}
+		}
+		if err := a.deleteTemplateRegistration(ctx, id, buildID); err != nil {
+			if installed {
+				_, _ = adoptTemplateRegistration(context.Background(), dyn, *reg)
+			}
+			return response{Code: "template_unregistration_failed", NativeStarted: true}
+		}
 	}
 	delete(a.dynamicTemplateDirs, id)
 	if installed {
@@ -386,13 +407,17 @@ func (a *Agent) templateAdmissionPendingLocked(id string) bool {
 	return false
 }
 
-// Capture, hibernation and checkpoint import atomically bind a snapshot and
-// its private fork. Even runtime-backing members keep that binding until
-// retirement; their fork, not the possibly pruned parent, owns the template.
 func (a *Agent) templateRemovalRefusalLocked(ctx context.Context, id string) string {
 	if a.templateAdmissionPendingLocked(id) {
 		return "template_in_use"
 	}
+	return a.templateBindingRemovalRefusal(ctx, id)
+}
+
+// Capture, hibernation and checkpoint import atomically bind a snapshot and
+// its private fork. Even runtime-backing members keep that binding until
+// retirement; their fork, not the possibly pruned parent, owns the template.
+func (a *Agent) templateBindingRemovalRefusal(ctx context.Context, id string) string {
 	var use int
 	err := a.journal.reader().QueryRowContext(ctx, `WITH dependencies AS (
 		SELECT CASE b.kind
@@ -463,9 +488,14 @@ func (r templateRegistration) matches(meta worker.TemplateMetadata) bool {
 
 func (a *Agent) saveTemplate(ctx context.Context, reg templateRegistration) error {
 	raw, err := json.Marshal(reg)
-	if err == nil {
-		_, err = a.journal.db.ExecContext(ctx, "INSERT INTO authority(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", templateKey+reg.Bundle.TemplateID, raw)
+	if err != nil {
+		return err
 	}
+	return a.saveTemplateRegistration(ctx, reg.Bundle.TemplateID, raw)
+}
+
+func (a *Agent) saveTemplateRegistration(ctx context.Context, id string, raw []byte) error {
+	_, err := a.journal.db.ExecContext(ctx, "INSERT INTO authority(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", templateKey+id, raw)
 	return err
 }
 
