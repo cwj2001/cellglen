@@ -2,12 +2,13 @@ package volumes
 
 import (
 	"fmt"
-	"path"
 	"regexp"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/cwj2001/cellglen/internal/guestvolume"
 )
 
 const (
@@ -20,41 +21,17 @@ const (
 	MaxLabelCount        = 64
 	MaxLabelKeyLen       = 63
 	MaxLabelValueLen     = 256
-	MaxMountPathLen      = 256
+	MaxMountPathLen      = guestvolume.MaxMountPathLen
 	mib                  = 1 << 20
 )
 
 func invalid(field string) error { return fmt.Errorf("%w: %s", ErrInvalidInput, field) }
 
 func ValidateMountPath(p string) error {
-	if len(p) < 2 || len(p) > MaxMountPathLen || p[0] != '/' || strings.HasSuffix(p, "/") {
-		return invalid("mount path")
+	if err := guestvolume.ValidateMountPath(p); err != nil {
+		return invalid(err.Error())
 	}
-	for i := range len(p) {
-		if p[i] < '!' || p[i] > '~' || p[i] == '\\' {
-			return invalid("mount path character")
-		}
-	}
-	for part := range strings.SplitSeq(p[1:], "/") {
-		if part == "" || part == "." || part == ".." {
-			return invalid("mount path segment")
-		}
-	}
-	if path.Clean(p) != p {
-		return invalid("noncanonical mount path")
-	}
-	root, _, _ := strings.Cut(p[1:], "/")
-	switch root {
-	case "proc", "sys", "dev", "etc", "run", "usr", "bin", "sbin", "lib", "lib64", "boot", "root", "tmp", "var", "dataset":
-		return invalid("reserved mount path")
-	case "workspace", "mnt", "data", "volumes":
-		return nil
-	case "opt":
-		if p == "/opt/volumes" || strings.HasPrefix(p, "/opt/volumes/") {
-			return nil
-		}
-	}
-	return invalid("mount root")
+	return nil
 }
 
 // VolumeMountSpec describes one volume mounted into a sandbox.

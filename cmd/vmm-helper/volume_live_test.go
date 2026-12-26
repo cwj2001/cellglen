@@ -290,10 +290,16 @@ func TestLiveVolumeFailedCompensationRetainsCustody(t *testing.T) {
 	var saved state
 	var released bool
 	lost := errors.New("monitor disconnected")
-	err := switchVolume(state{}, 0, "/stage", func(context.Context, string, string, any) error { return lost },
+	reset := errors.New("placeholder patch failed")
+	err := switchVolume(state{}, 0, "/stage", func(_ context.Context, _, _ string, body any) error {
+		if body.(map[string]string)["path_on_host"] == firecracker.JailVolumePlaceholder(0) {
+			return reset
+		}
+		return lost
+	},
 		func(attach bool) error { released = !attach; return nil },
 		func(s state) error { saved = s; return nil })
-	if !errors.Is(err, firecracker.ErrVolumeChangeUnknown) || !errors.Is(err, lost) || !released ||
+	if !errors.Is(err, firecracker.ErrVolumeChangeUnknown) || !errors.Is(err, lost) || !errors.Is(err, reset) || released ||
 		!slices.Equal(saved.SpawnConfiguration.VolumePaths, []string{"/stage"}) {
 		t.Fatalf("lost custody: %v, unmounted=%v, paths=%v", err, released, saved.SpawnConfiguration.VolumePaths)
 	}

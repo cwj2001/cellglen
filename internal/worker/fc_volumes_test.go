@@ -2,20 +2,19 @@ package worker
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestvolume"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/volumes"
@@ -78,16 +77,17 @@ func TestFCStartupVolumeDrives(t *testing.T) {
 	mounts := 0
 	next := f.w.client.Transport
 	f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path == "/process.Process/Start" {
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				return nil, err
-			}
-			if strings.Contains(string(body), "mount -- '/dev/vdc' '/workspace'") {
-				mounts++
-			}
+		if r.URL.Path != guestvolume.MountPath {
+			return next.RoundTrip(r)
 		}
-		return next.RoundTrip(r)
+		defer r.Body.Close()
+		req, err := decodeFCGuestVolumeRequest(r, i.AccessToken)
+		fcMust(t, err)
+		if want := (guestvolume.Request{Device: "/dev/vdc", MountPath: "/workspace"}); req != want {
+			t.Fatalf("startup volume mount = %+v, want %+v", req, want)
+		}
+		mounts++
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
 	})
 	f.SetGuestVolumeMounts(true)
 	_, err := f.Provision(ctx, i, core.Storage{})
@@ -114,14 +114,18 @@ func TestFCReadOnlyVolumeContinuations(t *testing.T) {
 	mounts := 0
 	next := f.w.client.Transport
 	f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path == "/process.Process/Start" {
-			body, err := io.ReadAll(r.Body)
-			fcMust(t, err)
-			if strings.Contains(string(body), "mount -o ro -- '/dev/vdc' '/workspace'") {
-				mounts++
-			}
+		if r.URL.Path != guestvolume.MountPath {
+			return next.RoundTrip(r)
 		}
-		return next.RoundTrip(r)
+		defer r.Body.Close()
+		req, err := decodeFCGuestVolumeRequest(r, i.AccessToken)
+		fcMust(t, err)
+		want := guestvolume.Request{Device: "/dev/vdc", MountPath: "/workspace", ReadOnly: true, ResumeExisting: mounts != 0}
+		if req != want {
+			t.Fatalf("mount %d = %+v, want %+v", mounts+1, req, want)
+		}
+		mounts++
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
 	})
 	check := func(wantMounts int) {
 		t.Helper()
@@ -347,149 +351,125 @@ func TestFCSupportsVolumeDrives(t *testing.T) {
 	}
 }
 
-func fcGuestVolumeFixture(t *testing.T, record func(string)) (*Firecracker, core.Instance) {
-	t.Helper()
-	return fcGuestVolumeFixtureWithExit(t, func(script string) int {
-		record(script)
-		return 0
-	})
+func decodeFCGuestVolumeRequest(r *http.Request, token string) (guestvolume.Request, error) {
+	var req guestvolume.Request
+	if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" ||
+		r.Header.Get("X-Access-Token") != token || r.Body == nil {
+		return req, fmt.Errorf("invalid or unauthenticated volume request: %s %s", r.Method, r.URL.Path)
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return req, err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return req, errors.New("unexpected trailing volume request body")
+	}
+	return req, nil
 }
 
-func fcGuestVolumeFixtureWithExit(t *testing.T, run func(string) int) (*Firecracker, core.Instance) {
+func fcGuestVolumeFixture(t *testing.T, respond func(*http.Request, guestvolume.Request) int) (*Firecracker, core.Instance) {
 	t.Helper()
 	i := core.Instance{ID: "sandbox", AccessToken: "volume-access-token", Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}}}
-	f := &Firecracker{mountGuestVolumes: true, w: &Worker{client: &http.Client{Transport: suspensionTransport(func(r *http.Request) (*http.Response, error) {
+	tr := suspensionTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != guestvolume.MountPath && r.URL.Path != guestvolume.UnmountPath && r.URL.Path != guestvolume.SyncPath {
+			t.Fatalf("unexpected guest request: %s %s", r.Method, r.URL.Path)
+		}
+		req, err := decodeFCGuestVolumeRequest(r, i.AccessToken)
+		fcMust(t, err)
 		defer r.Body.Close()
-		if r.Method != http.MethodPost || r.URL.Path != "/process.Process/Start" || r.Header.Get("X-Access-Token") != i.AccessToken {
-			t.Errorf("unexpected guest request: %s %s headers=%v", r.Method, r.URL, r.Header)
-		}
-		var header [5]byte
-		if _, err := io.ReadFull(r.Body, header[:]); err != nil {
-			return nil, err
-		}
-		var request struct {
-			Process struct {
-				Args []string `json:"args"`
-			} `json:"process"`
-		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, int64(binary.BigEndian.Uint32(header[1:])))).Decode(&request); err != nil {
-			return nil, err
-		}
-		args := request.Process.Args
-		if len(args) != 3 || args[0] != "-eu" || args[1] != "-c" {
-			t.Fatalf("unexpected guest command: %q", args)
-		}
-		return guestProcessResponse(run(args[2])), nil
-	})}}}
+		return &http.Response{StatusCode: respond(r, req), Body: http.NoBody}, nil
+	})
+	f := &Firecracker{mountGuestVolumes: true, w: &Worker{config: Config{OperationTimeoutSeconds: 5}, client: &http.Client{Transport: tr}}}
+	f.template, f.validatedTemplate.VolumeSlots = "/template", 2
 	return f, i
 }
 
-func TestFCGuestVolumeDriveCommands(t *testing.T) {
-	var scripts []string
-	f, i := fcGuestVolumeFixture(t, func(s string) { scripts = append(scripts, s) })
+func TestFCGuestVolumeDrives(t *testing.T) {
+	const special = "/data/a'$(touch${IFS}bad);*"
 	drives := []FCVolumeDrive{
-		{VolumeID: "one", HostPath: "/images/one", SizeBytes: 16 << 20},
-		{VolumeID: "two", HostPath: "/images/two", MountPath: "/data/a'$(touch${IFS}bad);*", ReadOnly: true},
-		{VolumeID: "three", HostPath: "/images/three", MountPath: "/mnt/absent"},
+		{Slot: 3, VolumeID: "three", HostPath: "/images/three", MountPath: "/mnt/third", SizeBytes: 32 << 20},
+		{Slot: 1, VolumeID: "first", HostPath: "/images/first", SizeBytes: 16 << 20, FenceToken: 123},
+		{Slot: 2, VolumeID: "two", HostPath: "/images/two", MountPath: special, ReadOnly: true},
 	}
-	fcMust(t, f.MountGuestVolumeDrives(t.Context(), i, drives, false))
-	for _, command := range []func(context.Context, core.Instance, []FCVolumeDrive) error{f.UnmountGuestVolumeDrives, f.SyncGuestVolumeDrives} {
-		fcMust(t, command(t.Context(), i, drives))
-		fcMust(t, command(t.Context(), i, nil))
-		f.SetGuestVolumeMounts(false)
-		fcMust(t, command(t.Context(), i, drives))
-		f.SetGuestVolumeMounts(true)
+	first := guestvolume.Request{Device: "/dev/vdc", MountPath: "/workspace", SizeBytes: 16 << 20}
+	second := guestvolume.Request{Device: "/dev/vdd", MountPath: special, ReadOnly: true}
+	third := guestvolume.Request{Device: "/dev/vde", MountPath: "/mnt/third", SizeBytes: 32 << 20}
+	type call struct {
+		path string
+		req  guestvolume.Request
 	}
-	if len(scripts) != 3 {
-		t.Fatalf("got %d guest calls, want 3", len(scripts))
-	}
-
-	const quotedPath = `'/data/a'"'"'$(touch${IFS}bad);*'`
-	rest := scripts[0]
-	for _, part := range []string{
-		"cg_prep_vol '/dev/vdb' '/sys/block/vdb/size' 32768 --setrw",
-		"mkdir -p -- '/workspace'", "mount -- '/dev/vdb' '/workspace'",
-		"cg_prep_vol '/dev/vdc' '/sys/block/vdc/size' 0 --setro",
-		"mkdir -p -- " + quotedPath, "mount -o ro -- '/dev/vdc' " + quotedPath,
-	} {
-		var ok bool
-		if _, rest, ok = strings.Cut(rest, part); !ok {
-			t.Fatalf("missing or out of order %q in:\n%s", part, scripts[0])
-		}
-	}
-
-	// The read-only disk is busy and trim is unavailable. Neither should
-	// prevent unmounting the writable disk. Only field five identifies a mount.
-	dir := t.TempDir()
-	info := "1 0 8:1 / /workspace rw - ext4 /dev/vdb rw\n" +
-		"2 0 8:2 / " + drives[1].MountPath + " ro - ext4 /dev/vdc ro\n" +
-		"3 0 8:3 /mnt/absent /mnt/absent\\040copy rw - ext4 /dev/vdd rw\n"
-	fcMust(t, os.WriteFile(dir+"/mountinfo", []byte(info), 0600))
-	const tools = `sync() { echo sync; }
-fstrim() { echo "fstrim $*"; echo unsupported >&2; return 1; }
-umount() { echo "umount $*"; [ "$2" = /workspace ]; }
-`
 	for _, tc := range []struct {
-		script, want string
-		fail         bool
+		name           string
+		unmount        bool
+		resume         bool
+		readOnlyStatus int
+		wantErr        string
+		want           []call
 	}{
-		{scripts[1], "sync\numount -- " + drives[1].MountPath + "\nfstrim -- /workspace\numount -- /workspace\n", true},
-		{scripts[2], "sync\nfstrim -- /workspace\n", false},
+		{name: "fresh mount in slot order", readOnlyStatus: http.StatusNoContent, want: []call{
+			{guestvolume.MountPath, first}, {guestvolume.MountPath, second}, {guestvolume.MountPath, third},
+		}},
+		{name: "mount stops after rejection", readOnlyStatus: http.StatusUnprocessableEntity, wantErr: "HTTP 422", want: []call{
+			{guestvolume.MountPath, first}, {guestvolume.MountPath, second},
+		}},
+		{name: "resume carries existing mount intent", resume: true, readOnlyStatus: http.StatusNoContent, want: []call{
+			{guestvolume.MountPath, first}, {guestvolume.MountPath, second}, {guestvolume.MountPath, third},
+		}},
+		{name: "unmount continues in reverse after busy", unmount: true, readOnlyStatus: http.StatusConflict, wantErr: "HTTP 409", want: []call{
+			{guestvolume.UnmountPath, third}, {guestvolume.UnmountPath, second}, {guestvolume.UnmountPath, first},
+		}},
 	} {
-		script := tools + strings.ReplaceAll(tc.script, "/proc/self/mountinfo", "mountinfo")
-		cmd := exec.CommandContext(t.Context(), "/bin/sh", "-eu", "-c", script)
-		cmd.Dir, cmd.Env = dir, []string{}
-		out, err := cmd.CombinedOutput()
-		if (err != nil) != tc.fail || string(out) != tc.want {
-			t.Fatalf("guest quiesce: %v, output %q, want %q\n%s", err, out, tc.want, tc.script)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []call
+			f, i := fcGuestVolumeFixture(t, func(r *http.Request, req guestvolume.Request) int {
+				calls = append(calls, call{r.URL.Path, req})
+				if req.ReadOnly {
+					return tc.readOnlyStatus
+				}
+				return http.StatusNoContent
+			})
+			var err error
+			if tc.unmount {
+				err = f.UnmountGuestVolumeDrives(t.Context(), i, drives)
+				fcMust(t, f.UnmountGuestVolumeDrives(t.Context(), i, nil))
+				f.SetGuestVolumeMounts(false)
+				fcMust(t, f.UnmountGuestVolumeDrives(t.Context(), i, drives))
+			} else {
+				err = f.MountGuestVolumeDrives(t.Context(), i, drives, tc.resume)
+				fcMust(t, f.MountGuestVolumeDrives(t.Context(), i, nil, tc.resume))
+			}
+			for j := range tc.want {
+				tc.want[j].req.ResumeExisting = tc.resume
+			}
+			if (err != nil) != (tc.wantErr != "") || err != nil && !strings.Contains(err.Error(), tc.wantErr) ||
+				!reflect.DeepEqual(calls, tc.want) {
+				t.Fatalf("guest calls = %+v, error = %v; want %+v, %q", calls, err, tc.want, tc.wantErr)
+			}
+		})
 	}
 }
 
-func TestFCGuestVolumeMount(t *testing.T) {
-	const match = "1 0 8:1 / /workspace rw shared:1 master:2 - ext4 /dev/vdb rw\n"
-	const swapped = "2 0 8:2 / /workspace rw shared:3 - ext4 /dev/vdc rw\n"
-	const other = "3 0 8:3 /workspace /other rw - ext4 /dev/vdc rw\n"
-	const tmpfs = "4 1 0:4 / /workspace rw - tmpfs tmpfs rw\n"
-	const tools = `cg_prep_vol() { echo "prep $*"; }
-mkdir() { echo "mkdir $*"; }
-mount() { echo "mount $*"; }
-`
-	const mounted = "prep /dev/vdb /sys/block/vdb/size 32768 --setrw\nmkdir -p -- /workspace\nmount -- /dev/vdb /workspace\n"
-	const wrongDev = "/workspace: mounted from /dev/vdc, expected /dev/vdb\n"
-	drives := []FCVolumeDrive{{VolumeID: "one", HostPath: "/images/one", SizeBytes: 16 << 20}}
-	for _, tc := range []struct {
-		name                string
-		resume              bool
-		info, want, wantErr string
-	}{
-		{"fresh ignores existing mount", false, match, mounted, ""},
-		{"resume matching", true, match, "", ""},
-		{"resume missing", true, other, mounted, ""},
-		{"resume swapped", true, swapped, "", wrongDev},
-		{"resume overmounted", true, match + swapped, "", wrongDev},
-		{"resume tmpfs", true, tmpfs, "", "/workspace: mounted from tmpfs, expected /dev/vdb\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var script string
-			f, i := fcGuestVolumeFixture(t, func(s string) { script = s })
-			fcMust(t, f.MountGuestVolumeDrives(t.Context(), i, drives, tc.resume))
-			dir := t.TempDir()
-			fcMust(t, os.WriteFile(dir+"/mountinfo", []byte(tc.info), 0600))
-			path := "mountinfo"
-			if !tc.resume {
-				path = `$(echo consulted-mountinfo >&2; echo mountinfo)`
-			}
-			script = strings.Replace(script, fcVolumeMountSetup, fcVolumeMountSetup+tools, 1)
-			script = strings.ReplaceAll(script, "/proc/self/mountinfo", path)
-			cmd := exec.CommandContext(t.Context(), "/bin/sh", "-eu", "-c", script)
-			var stderr strings.Builder
-			cmd.Dir, cmd.Env, cmd.Stderr = dir, []string{}, &stderr
-			out, err := cmd.Output()
-			if (err != nil) != (tc.wantErr != "") || string(out) != tc.want || stderr.String() != tc.wantErr {
-				t.Fatalf("mount: %v, stdout %q, stderr %q; want %q, %q", err, out, stderr.String(), tc.want, tc.wantErr)
-			}
-		})
+func TestFCGuestVolumeSyncOnly(t *testing.T) {
+	var calls []guestvolume.Request
+	f, i := fcGuestVolumeFixture(t, func(r *http.Request, req guestvolume.Request) int {
+		if r.URL.Path != guestvolume.SyncPath {
+			t.Fatal("sync-only operation changed a guest mount")
+		}
+		calls = append(calls, req)
+		return http.StatusNoContent
+	})
+	drives := []FCVolumeDrive{
+		{VolumeID: "one", HostPath: "/images/one", MountPath: "/data"},
+		{VolumeID: "two", HostPath: "/images/two", MountPath: "/workspace", ReadOnly: true},
+	}
+	fcMust(t, f.SyncGuestVolumeDrives(t.Context(), i, drives))
+	fcMust(t, f.SyncGuestVolumeDrives(t.Context(), i, nil))
+	f.SetGuestVolumeMounts(false)
+	fcMust(t, f.SyncGuestVolumeDrives(t.Context(), i, drives))
+	want := []guestvolume.Request{{Device: "/dev/vdc", MountPath: "/workspace", ReadOnly: true}, {Device: "/dev/vdb", MountPath: "/data"}}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("sync requests: %+v, want %+v", calls, want)
 	}
 }
 
@@ -530,7 +510,10 @@ func TestFCSupportsLiveVolumeAttach(t *testing.T) {
 }
 
 func TestFCLiveVolumeRejectsInvalidBeforeDispatch(t *testing.T) {
-	f, i := fcGuestVolumeFixture(t, func(string) { t.Fatal("invalid request reached guest") })
+	f, i := fcGuestVolumeFixture(t, func(*http.Request, guestvolume.Request) int {
+		t.Fatal("invalid request reached guest")
+		return http.StatusInternalServerError
+	})
 	f.driver = &fcLiveVolumeTestDriver{
 		attach: func(context.Context, string, int, string, bool) error {
 			t.Fatal("invalid request reached host attach")
@@ -566,29 +549,37 @@ func TestFCAttachLiveVolume(t *testing.T) {
 	for _, tc := range []struct {
 		name, calls                     string
 		attachErr, rollbackErr, wantErr error
-		exit                            int
-		cancel                          bool
+		mountStatus, unmountStatus      int
+		cancel, uncertain               bool
 	}{
 		{name: "host fails", calls: "attach ", attachErr: hostErr, wantErr: hostErr},
-		{name: "unconfirmed host rollback", calls: "attach ", attachErr: firecracker.ErrVolumeChangeUnknown, wantErr: firecracker.ErrVolumeChangeUnknown},
-		{name: "mounted", calls: "attach mount "},
-		{name: "mount fails", calls: "attach mount rollback ", exit: 1, wantErr: fcProcessExit(1)},
-		{name: "rollback fails", calls: "attach mount rollback ", exit: 1, wantErr: fcProcessExit(1), rollbackErr: hostErr},
-		{name: "request canceled after attach", calls: "attach rollback ", cancel: true, wantErr: context.Canceled},
+		{name: "unconfirmed host rollback", calls: "attach ", attachErr: firecracker.ErrVolumeChangeUnknown, wantErr: firecracker.ErrVolumeChangeUnknown, uncertain: true},
+		{name: "mounted", calls: "attach mount ", mountStatus: http.StatusNoContent},
+		{name: "422 certifies rollback", calls: "attach mount placeholder ", mountStatus: http.StatusUnprocessableEntity},
+		{name: "placeholder restore fails", calls: "attach mount placeholder ", mountStatus: http.StatusUnprocessableEntity, rollbackErr: hostErr, wantErr: hostErr, uncertain: true},
+		{name: "200 is not a mount ACK", calls: "attach mount unmount placeholder ", mountStatus: http.StatusOK, unmountStatus: http.StatusNoContent},
+		{name: "401 is not a rollback certificate", calls: "attach mount unmount ", mountStatus: http.StatusUnauthorized, unmountStatus: http.StatusUnauthorized, uncertain: true},
+		{name: "old guest retains custody", calls: "attach mount unmount ", mountStatus: http.StatusNotFound, unmountStatus: http.StatusNotFound, uncertain: true},
+		{name: "guest error requires proof", calls: "attach mount unmount placeholder ", mountStatus: http.StatusInternalServerError, unmountStatus: http.StatusNoContent},
+		{name: "request canceled after attach", calls: "attach unmount placeholder ", unmountStatus: http.StatusNoContent, cancel: true, wantErr: context.Canceled},
+		{name: "canceled attach cannot prove unmount", calls: "attach unmount ", unmountStatus: http.StatusConflict, cancel: true, wantErr: context.Canceled, uncertain: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var calls strings.Builder
-			f, i := fcGuestVolumeFixtureWithExit(t, func(script string) int {
-				calls.WriteString("mount ")
-				if !strings.Contains(script, "cg_prep_vol '/dev/vdc' '/sys/block/vdc/size' 32768 --setro\n"+
-					"    mkdir -p -- '/workspace'\n    mount -o ro -- '/dev/vdc' '/workspace'") {
-					t.Fatalf("unexpected guest mount:\n%s", script)
+			f, i := fcGuestVolumeFixture(t, func(r *http.Request, req guestvolume.Request) int {
+				want := guestvolume.Request{Device: "/dev/vdc", MountPath: "/workspace", ReadOnly: true, SizeBytes: 16 << 20}
+				if req != want {
+					t.Fatalf("guest request = %+v, want %+v", req, want)
 				}
-				return tc.exit
+				if r.URL.Path == guestvolume.MountPath {
+					calls.WriteString("mount ")
+					return tc.mountStatus
+				}
+				calls.WriteString("unmount ")
+				return tc.unmountStatus
 			})
-			f.template, f.validatedTemplate.VolumeSlots, f.w.config.OperationTimeoutSeconds = "/template", 2, 5
 			f.driver = &fcLiveVolumeTestDriver{
 				attach: func(_ context.Context, id string, slot int, path string, ro bool) error {
 					calls.WriteString("attach ")
@@ -601,7 +592,7 @@ func TestFCAttachLiveVolume(t *testing.T) {
 					return tc.attachErr
 				},
 				detach: func(ctx context.Context, id string, slot int) error {
-					calls.WriteString("rollback ")
+					calls.WriteString("placeholder ")
 					_, bounded := ctx.Deadline()
 					if id != i.ID || slot != 1 || ctx.Err() != nil || !bounded {
 						t.Fatalf("rollback got (%s, %d), context err %v, bounded %v", id, slot, ctx.Err(), bounded)
@@ -610,10 +601,15 @@ func TestFCAttachLiveVolume(t *testing.T) {
 				},
 			}
 			err := f.AttachLiveVolume(ctx, i, FCVolumeDrive{Slot: 1, VolumeID: "disk", HostPath: "/images/disk", SizeBytes: 16 << 20, ReadOnly: true})
-			uncertain := tc.rollbackErr != nil || errors.Is(tc.attachErr, firecracker.ErrVolumeChangeUnknown)
-			if !errors.Is(err, tc.wantErr) || errors.Is(err, ErrLiveVolumeRollback) != uncertain ||
-				tc.rollbackErr != nil && !errors.Is(err, tc.rollbackErr) || calls.String() != tc.calls {
+			statusFailure := tc.mountStatus != 0 && tc.mountStatus != http.StatusNoContent
+			if errors.Is(err, ErrLiveVolumeRollback) != tc.uncertain || calls.String() != tc.calls ||
+				tc.wantErr != nil && !errors.Is(err, tc.wantErr) ||
+				statusFailure && (err == nil || !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", tc.mountStatus))) ||
+				!statusFailure && tc.wantErr == nil && err != nil {
 				t.Fatalf("got %v and calls %q, want %v and %q", err, calls.String(), tc.wantErr, tc.calls)
+			}
+			if tc.mountStatus == http.StatusNotFound && !strings.Contains(err.Error(), "update the guest image") {
+				t.Fatalf("old guest returned no actionable error: %v", err)
 			}
 		})
 	}
@@ -621,50 +617,46 @@ func TestFCAttachLiveVolume(t *testing.T) {
 
 func TestFCLiveVolumeLostMountACK(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		proofExit  int
-		cancel     bool
-		disconnect bool
+		name        string
+		proofStatus int
+		cancel      bool
+		disconnect  bool
 	}{
-		{name: "unmount confirmed"},
-		{name: "request canceled after mount", cancel: true},
-		{name: "device busy", proofExit: 1},
-		{name: "unmount ACK lost", cancel: true, disconnect: true},
+		{name: "unmount confirmed", proofStatus: http.StatusNoContent},
+		{name: "request canceled after mount", proofStatus: http.StatusNoContent, cancel: true},
+		{name: "device busy", proofStatus: http.StatusConflict},
+		{name: "proof requires 204", proofStatus: http.StatusOK},
+		{name: "unmount ACK lost", proofStatus: http.StatusNoContent, cancel: true, disconnect: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var calls strings.Builder
-			f, i := fcGuestVolumeFixtureWithExit(t, func(script string) int {
-				if strings.Contains(script, "mount -- '/dev/vdc' '/data'") {
-					calls.WriteString("mount ")
-					return 0
+			f, i := fcGuestVolumeFixture(t, func(r *http.Request, req guestvolume.Request) int {
+				if want := (guestvolume.Request{Device: "/dev/vdc", MountPath: "/data"}); req != want {
+					t.Fatalf("wrong rollback device or mount point: %+v", req)
 				}
-				if !strings.Contains(script, "cg_volume_mounted '/data' '/sys/block/vdc/dev'") || !strings.Contains(script, "umount -- '/data'") {
-					t.Fatalf("did not check the attached device and mount: %s", script)
+				if r.URL.Path == guestvolume.MountPath {
+					calls.WriteString("mount ")
+					return http.StatusNoContent
 				}
 				calls.WriteString("unmount ")
-				return tc.proofExit
+				if _, ok := r.Context().Deadline(); !ok || r.Context().Err() != nil {
+					t.Fatal("guest proof did not get a fresh bounded context")
+				}
+				return tc.proofStatus
 			})
-			f.template, f.validatedTemplate.VolumeSlots, f.w.config.OperationTimeoutSeconds = "/template", 2, 5
 			guest := f.w.client.Transport
-			first := true
 			f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
 				resp, err := guest.RoundTrip(r)
 				fcMust(t, err)
-				if first {
+				if r.URL.Path == guestvolume.MountPath {
 					// The guest completed the mount, but its response never arrived.
-					first = false
 					if tc.cancel {
 						cancel()
 					}
-				} else {
-					if _, ok := r.Context().Deadline(); !ok || r.Context().Err() != nil {
-						t.Fatal("guest proof did not get a fresh bounded context")
-					}
-					if !tc.disconnect {
-						return resp, nil
-					}
+				} else if !tc.disconnect {
+					return resp, nil
 				}
 				resp.Body.Close()
 				return nil, io.ErrUnexpectedEOF
@@ -683,7 +675,7 @@ func TestFCLiveVolumeLostMountACK(t *testing.T) {
 				},
 			}
 			err := f.AttachLiveVolume(ctx, i, FCVolumeDrive{Slot: 1, VolumeID: "work", HostPath: "/images/work", MountPath: "/data"})
-			uncertain := tc.proofExit != 0 || tc.disconnect
+			uncertain := tc.proofStatus != http.StatusNoContent || tc.disconnect
 			want := "attach mount unmount "
 			if !uncertain {
 				want += "placeholder "
@@ -695,160 +687,76 @@ func TestFCLiveVolumeLostMountACK(t *testing.T) {
 	}
 }
 
-func TestFCMountGuestVolumeDrive(t *testing.T) {
-	const prep = "prep /dev/vdc /sys/block/vdc/size 32768 --setro\n"
-	const mounted = prep + "mkdir -p -- /workspace\nmount -o ro -- /dev/vdc /workspace\n"
-	for _, tc := range []struct {
-		name, mountinfo, want string
-		prepFail, wantFail    bool
-	}{
-		{name: "mounts sparse device", mountinfo: "1 0 8:1 / /other rw - ext4 /dev/vdb rw\n", want: mounted},
-		{name: "occupied mount", mountinfo: "1 0 8:1 / /workspace rw - ext4 /dev/vdb rw\n", wantFail: true},
-		{name: "prep fails before mount", want: prep, prepFail: true, wantFail: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var script string
-			f, i := fcGuestVolumeFixture(t, func(s string) { script = s })
-			fcMust(t, f.MountGuestVolumeDrive(t.Context(), i, FCVolumeDrive{Slot: 1, VolumeID: "disk", HostPath: "/images/disk", SizeBytes: 16 << 20, ReadOnly: true}))
-			dir := t.TempDir()
-			fcMust(t, os.WriteFile(filepath.Join(dir, "mountinfo"), []byte(tc.mountinfo), 0600))
-			prepStatus := 0
-			if tc.prepFail {
-				prepStatus = 1
-			}
-			tools := fmt.Sprintf(`
-cg_prep_vol() { echo "prep $*"; return %d; }
-mkdir() { echo "mkdir $*"; }
-mount() { echo "mount $*"; }
-`, prepStatus)
-			script = strings.Replace(script, fcVolumeMountSetup, fcVolumeMountSetup+tools, 1)
-			cmd := exec.CommandContext(t.Context(), "/bin/sh", "-eu", "-c", strings.ReplaceAll(script, "/proc/self/mountinfo", "mountinfo"))
-			cmd.Dir, cmd.Env = dir, []string{}
-			out, err := cmd.CombinedOutput()
-			if (err != nil) != tc.wantFail || string(out) != tc.want {
-				t.Fatalf("mount got %v and %q, want failure %v and %q", err, out, tc.wantFail, tc.want)
-			}
-		})
+func TestFCGuestVolumeRejectsRedirect(t *testing.T) {
+	f, i := fcGuestVolumeFixture(t, func(r *http.Request, _ guestvolume.Request) int {
+		if r.URL.Path != guestvolume.MountPath {
+			t.Fatal("redirect forwarded a guest volume request")
+		}
+		return http.StatusTemporaryRedirect
+	})
+	guest := f.w.client.Transport
+	f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+		resp, err := guest.RoundTrip(r)
+		fcMust(t, err)
+		resp.Header = http.Header{"Location": {guestvolume.UnmountPath}}
+		return resp, nil
+	})
+	err := f.MountGuestVolumeDrive(t.Context(), i, FCVolumeDrive{VolumeID: "disk", HostPath: "/images/disk"})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 307") {
+		t.Fatalf("mount with a redirect returned %v", err)
 	}
 }
 
 func TestFCDetachLiveVolume(t *testing.T) {
-	const match = "1 0 8:2 / /workspace rw - ext4 /dev/vdc rw\n"
-	const wrong = "2 0 8:3 / /workspace rw - ext4 /dev/vdc rw\n"
-	const alias = "3 0 8:2 / /data/alias rw - ext4 /dev/vdc rw\n"
-	const trimmed = "sync\nfstrim -- /workspace\numount -- /workspace\n"
 	for _, tc := range []struct {
-		name, info, output       string
-		readOnly, busy, syncFail bool
-		wantBusy                 bool
+		name      string
+		status    int
+		transport bool
 	}{
-		{name: "ignores trim failure", info: match, output: trimmed},
-		{name: "read-only skips trim", info: match, readOnly: true, output: "sync\numount -- /workspace\n"},
-		{name: "busy filesystem", info: match, output: trimmed, busy: true, wantBusy: true},
-		{name: "wrong device with same source label", info: wrong, output: "sync\n", wantBusy: true},
-		{name: "overmounted", info: match + wrong, output: "sync\n", wantBusy: true},
-		{name: "still mounted elsewhere", info: match + alias, output: "sync\n", wantBusy: true},
-		{name: "sync failure", info: match, output: "sync\n", syncFail: true, wantBusy: true},
-		{name: "already unmounted", output: "sync\n"},
+		{name: "unmount confirmed", status: http.StatusNoContent},
+		{name: "busy filesystem", status: http.StatusConflict},
+		{name: "wrong success status", status: http.StatusOK},
+		{name: "guest flush failure", status: http.StatusInternalServerError},
+		{name: "old guest", status: http.StatusNotFound},
+		{name: "transport failed", status: http.StatusNoContent, transport: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls strings.Builder
-			f, i := fcGuestVolumeFixtureWithExit(t, func(script string) int {
-				calls.WriteString("guest ")
-				dir := t.TempDir()
-				fcMust(t, os.WriteFile(filepath.Join(dir, "mountinfo"), []byte(tc.info), 0600))
-				fcMust(t, os.WriteFile(filepath.Join(dir, "device"), []byte("8:2\n"), 0600))
-				status := func(fail bool) int {
-					if fail {
-						return 1
-					}
-					return 0
+			f, i := fcGuestVolumeFixture(t, func(r *http.Request, req guestvolume.Request) int {
+				calls.WriteString("unmount ")
+				want := guestvolume.Request{Device: "/dev/vdc", MountPath: "/workspace", ReadOnly: true, SizeBytes: 16 << 20}
+				if r.URL.Path != guestvolume.UnmountPath || req != want {
+					t.Fatalf("unexpected unmount request: %s %+v", r.URL.Path, req)
 				}
-				tools := fmt.Sprintf(`sync() { echo sync; return %d; }
-fstrim() { echo "fstrim $*"; return 1; }
-umount() { echo "umount $*"; return %d; }
-`, status(tc.syncFail), status(tc.busy))
-				script = strings.NewReplacer("/proc/self/mountinfo", "mountinfo", "/sys/block/vdc/dev", "device").Replace(script)
-				cmd := exec.CommandContext(t.Context(), "/bin/sh", "-eu", "-c", tools+script)
-				cmd.Dir, cmd.Env = dir, []string{}
-				out, err := cmd.CombinedOutput()
-				if string(out) != tc.output || (err != nil) != tc.wantBusy {
-					t.Fatalf("unmount got %v and %q, want failure %v and %q", err, out, tc.wantBusy, tc.output)
-				}
-				return status(err != nil)
+				return tc.status
 			})
-			f.template, f.validatedTemplate.VolumeSlots = "/template", 2
+			if tc.transport {
+				guest := f.w.client.Transport
+				f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+					resp, err := guest.RoundTrip(r)
+					fcMust(t, err)
+					resp.Body.Close()
+					return nil, io.ErrUnexpectedEOF
+				})
+			}
 			f.driver = &fcLiveVolumeTestDriver{detach: func(_ context.Context, id string, slot int) error {
-				calls.WriteString("detach ")
+				calls.WriteString("placeholder ")
 				if id != i.ID || slot != 1 {
 					t.Fatalf("detach got (%s, %d)", id, slot)
 				}
 				return nil
 			}}
-			err := f.DetachLiveVolume(t.Context(), i, FCVolumeDrive{Slot: 1, VolumeID: "disk", HostPath: "/images/disk", ReadOnly: tc.readOnly})
-			wantCalls := "guest detach "
+			err := f.DetachLiveVolume(t.Context(), i, FCVolumeDrive{Slot: 1, VolumeID: "disk", HostPath: "/images/disk", ReadOnly: true, SizeBytes: 16 << 20})
+			wantCalls := "unmount placeholder "
 			var wantErr error
-			if tc.wantBusy {
-				wantCalls, wantErr = "guest ", volumes.ErrVolumeBusy
+			if tc.status != http.StatusNoContent || tc.transport {
+				wantCalls, wantErr = "unmount ", volumes.ErrVolumeBusy
 			}
 			if !errors.Is(err, wantErr) || calls.String() != wantCalls {
 				t.Fatalf("got %v and calls %q, want %v and %q", err, calls.String(), wantErr, wantCalls)
 			}
-		})
-	}
-}
-
-func TestFCGuestVolumePrep(t *testing.T) {
-	// Use a regular file for the device and intercept only the Python ioctl
-	// boundary so the fallback still has to pack the native BLKROSET value.
-	python3, err := exec.LookPath("python3")
-	fcMust(t, err)
-	setup := strings.Replace(fcVolumeMountSetup, `[ -b "$dev" ]`, `[ -f "$dev" ]`, 1)
-	const blockdev = `blockdev() { echo "blockdev $*"; }`
-	const commands = "blockdev --flushbufs disk\nblockdev --setro disk\nblockdev --flushbufs disk\nblockdev --setrw disk\n"
-	const python = "flush\nBLKROSET 1\nflush\nBLKROSET 0\n"
-	for _, tc := range []struct {
-		name, tools, current, expected, output string
-		fail                                   bool
-	}{
-		{"settled", blockdev, "32768", "32768", commands, false},
-		{"wrong capacity", blockdev, "2", "32768", "wait\n" + commands, false},
-		{"busybox", `busybox() { echo "busybox $*"; }`, "1", "0", "wait\n" + strings.ReplaceAll(commands, "blockdev", "busybox blockdev"), false},
-		{"python3", "", "1", "0", "wait\n" + python, false},
-		{"missing applet", `busybox() { return 1; }`, "2", "0", python, false},
-		{"unsupported mode", `blockdev() { [ "$1" = --flushbufs ]; }`, "2", "0", python, false},
-		{"cannot set mode", `blockdev() { [ "$1" = --flushbufs ]; }; python3() { return 1; }`, "2", "0", "", true},
-		{"timeout", `sleep() { :; }`, "1", "0", "disk: timed out waiting for capacity to settle\n", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			script := setup + `
-PATH=.
-: > disk
-echo "$1" > size
-sleep() { echo wait; echo 32768 > size; }
-python3() {
-    [ "$1" = -c ] || return 1
-    shift
-    "$PYTHON" -c 'import fcntl, os, struct, sys
-def ioctl(fd, request, arg):
-    assert os.path.samestat(os.fstat(fd), os.stat("disk"))
-    if request == 0x1261 and arg == 0:
-        print("flush")
-    else:
-        assert request == 0x125d
-        print("BLKROSET", struct.unpack("i", arg)[0])
-fcntl.ioctl = ioctl
-exec(sys.argv.pop(1))' "$@"
-}
-` + tc.tools + `
-cg_prep_vol disk size "$2" --setro
-cg_prep_vol disk size "$2" --setrw
-`
-			cmd := exec.CommandContext(t.Context(), "/bin/sh", "-eu", "-c", script, "sh", tc.current, tc.expected)
-			cmd.Dir, cmd.Env = t.TempDir(), []string{"PYTHON=" + python3}
-			out, err := cmd.CombinedOutput()
-			if (err != nil) != tc.fail || string(out) != tc.output {
-				t.Fatalf("guest volume prep: %v, output %q, want %q", err, out, tc.output)
+			if tc.status == http.StatusNotFound && !strings.Contains(err.Error(), "update the guest image") {
+				t.Fatalf("old guest returned no actionable error: %v", err)
 			}
 		})
 	}
