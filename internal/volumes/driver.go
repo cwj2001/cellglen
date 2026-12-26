@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 
@@ -19,14 +20,33 @@ type Driver interface {
 	Delete(ctx context.Context, vol Volume) error
 }
 
+// ObjectManifestRef identifies one committed object-backed generation.
+type ObjectManifestRef struct {
+	ManifestKey    string `json:"manifestKey"`
+	ManifestSHA256 string `json:"manifestSHA256"`
+	ImageSHA256    string `json:"imageSHA256"`
+	SizeBytes      int64  `json:"sizeBytes"`
+	Generation     uint64 `json:"generation"`
+}
+
+// PinnedObjectManifest describes the exact head required to stage a volume.
+type PinnedObjectManifest struct {
+	ManifestKey    string
+	ManifestSHA256 string
+	ImageSHA256    string
+	SizeBytes      int64
+}
+
 type StagedVolume struct {
-	VolumeID    string
-	FenceToken  uint64
-	HostPath    string
-	SizeBytes   int64
-	ReadOnly    bool
-	Generation  uint64
-	ImageSHA256 string
+	VolumeID       string
+	FenceToken     uint64
+	HostPath       string
+	SizeBytes      int64
+	ReadOnly       bool
+	Generation     uint64
+	ManifestKey    string
+	ManifestSHA256 string
+	ImageSHA256    string
 
 	stage *workingImage
 }
@@ -45,6 +65,7 @@ type workingImage struct {
 	size                  int64
 	base                  *VolumeManifest
 	headETag              string
+	objectRef             ObjectManifestRef
 	chunks                map[string]ChunkDescriptor // verified descriptors by raw digest
 	pending               *objectPublication
 	localCommitGeneration uint64
@@ -77,12 +98,17 @@ func stageDir(id string, token uint64, target string) (*os.File, error) {
 }
 
 const (
-	stageFenceMarker = "-fence-"
-	stageSuffix      = ".ext4"
+	stageFenceMarker  = "-fence-"
+	stageSuffix       = ".ext4"
+	pinnedStagePrefix = ".tmp-"
 )
 
+func stageStem(id string, token uint64) string {
+	return id + stageFenceMarker + strconv.FormatUint(token, 10)
+}
+
 func stagedImageName(id string, token uint64) string {
-	return id + stageFenceMarker + strconv.FormatUint(token, 10) + stageSuffix
+	return stageStem(id, token) + stageSuffix
 }
 
 // openStage takes ownership of the directory on success.
@@ -95,8 +121,18 @@ func openStage(owner Driver, dir *os.File, id string, token uint64, size int64, 
 	if err != nil {
 		return nil, err
 	}
+	return newStage(owner, dir, f, id, name, token, size), nil
+}
+
+func newStage(owner Driver, dir, f *os.File, id, name string, token uint64, size int64) *StagedVolume {
 	h := &workingImage{owner: owner, dir: dir, file: f, name: name, id: id, token: token, size: size}
-	return &StagedVolume{VolumeID: id, FenceToken: token, HostPath: f.Name(), SizeBytes: size, stage: h}, nil
+	return &StagedVolume{VolumeID: id, FenceToken: token, HostPath: filepath.Join(dir.Name(), name), SizeBytes: size, stage: h}
+}
+
+func (s *StagedVolume) setObjectRef(ref ObjectManifestRef) {
+	s.stage.objectRef = ref
+	s.Generation, s.SizeBytes = ref.Generation, ref.SizeBytes
+	s.ManifestKey, s.ManifestSHA256, s.ImageSHA256 = ref.ManifestKey, ref.ManifestSHA256, ref.ImageSHA256
 }
 
 // Release is idempotent. It never publishes a generation.

@@ -18,13 +18,35 @@ type stageIdentity struct {
 
 func parseStagedImage(name string) (string, uint64, bool) {
 	stem, ok := strings.CutSuffix(name, stageSuffix)
+	if !ok {
+		return "", 0, false
+	}
+	return parseStageStem(stem)
+}
+
+func parseStageStem(stem string) (string, uint64, bool) {
 	sep := strings.LastIndex(stem, stageFenceMarker)
-	if !ok || sep < 0 || ValidateVolumeID(stem[:sep]) != nil {
+	if sep < 0 || ValidateVolumeID(stem[:sep]) != nil {
 		return "", 0, false
 	}
 	tokenText := stem[sep+len(stageFenceMarker):]
 	token, err := strconv.ParseUint(tokenText, 10, 64)
 	return stem[:sep], token, err == nil && token != 0 && tokenText[0] != '0'
+}
+
+func isPinnedStageTemp(name string) bool {
+	rest, ok := strings.CutPrefix(name, pinnedStagePrefix)
+	sep := strings.LastIndexByte(rest, '-')
+	if !ok || sep < 0 || sep == len(rest)-1 {
+		return false
+	}
+	for _, c := range rest[sep+1:] {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	_, _, ok = parseStageStem(rest[:sep])
+	return ok
 }
 
 // DiscardOrphanStages reconciles a node's private stage directory against its
@@ -93,13 +115,17 @@ func discardSandboxOrphans(ctx context.Context, root *os.File, id string, owned 
 	stopped := false
 	for _, file := range files {
 		name := file.Name()
-		volume, token, ok := parseStagedImage(name)
-		if !ok || !file.Type().IsRegular() {
+		if !file.Type().IsRegular() {
 			continue
 		}
-		if _, ok := owned[stageIdentity{id, volume, token}]; ok {
+		if volume, token, final := parseStagedImage(name); final {
+			if _, ok := owned[stageIdentity{id, volume, token}]; ok {
+				continue
+			}
+		} else if !isPinnedStageTemp(name) {
 			continue
 		}
+		// Even with a matching lease, temporary reconstructions are not working copies.
 		var stat unix.Stat_t
 		if err := unix.Fstatat(fd, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			if errors.Is(err, os.ErrNotExist) {

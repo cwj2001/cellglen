@@ -5,11 +5,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/testpg"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -24,8 +25,14 @@ func openTestSQLite(t *testing.T) Store {
 func openTestPostgres(t *testing.T) Store {
 	t.Helper()
 	pg := testpg.New(t)
-	cfg, err := store.ReadPostgresConfig(pg.DSNFile)
-	requireOK(t, err)
+	dsn, err := os.ReadFile(pg.DSNFile)
+	if err != nil {
+		t.Fatal("cannot read test PostgreSQL DSN file")
+	}
+	cfg, err := pgx.ParseConfig(strings.TrimSpace(string(dsn)))
+	if err != nil {
+		t.Fatal("invalid test PostgreSQL DSN")
+	}
 	cfg.RuntimeParams["search_path"] = `"` + pg.Schema + `"`
 	db := stdlib.OpenDB(*cfg)
 	db.SetMaxOpenConns(8)
