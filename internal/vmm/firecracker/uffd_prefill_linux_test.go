@@ -4,6 +4,8 @@ package firecracker
 
 import (
 	"bytes"
+	"encoding/binary"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +14,103 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+func TestUFFDHotProfileOverflowKeepsReactiveReads(t *testing.T) {
+	const page = 4096
+	slab := bytes.Repeat([]byte{0x51}, UFFDHotChunkSize)
+	b := uffdHotBacking(t, slab, 1)
+	defer b.Close()
+	// The last page-aligned start in int64 cannot represent its end.
+	span := UFFDHotSpan{Offset: math.MaxInt64 - page + 1, Length: page}
+	b.Hot.PublishProfile(b.hotChunks(), slab, []UFFDHotSpan{{Length: page}, span})
+	if p := b.Hot.profile.Load(); p.prefillBytes != 0 || p.prefillSpans != nil || p.slab != nil {
+		t.Fatal("overflowing interval retained a partial prefill plan")
+	}
+	var dst [page]byte
+	if ok, err := b.TryReadAt(dst[:], 0); !ok || err != nil || !bytes.Equal(dst[:], slab[:page]) {
+		t.Fatalf("invalid prefill discarded reactive data: hit=%t err=%v", ok, err)
+	}
+	// Exercise the cumulative limit without constructing trillions of spans.
+	span.Offset -= page
+	if !span.valid(page, math.MaxInt64-page) || span.valid(page, math.MaxInt64-page+1) {
+		t.Fatal("prefill byte count does not respect the int64 boundary")
+	}
+}
+
+func TestUFFDPrefillStopsAtFractionalBudget(t *testing.T) {
+	page := int64(os.Getpagesize())
+	for _, budget := range []int64{page - 1, page + 1} {
+		p := &uffdPoller{prefilling: make(map[*uffdSession]struct{})}
+		regions, err := uffdRegions([]UFFDMemoryMapping{{BaseHostVirtAddr: uffdTestAddr, Size: uint64(3 * page)}}, 3*page, UFFDOptions{})
+		uffdMust(t, err)
+		ops := &uffdRecorder{checkedFD: true}
+		h := &UFFDHandler{poller: p, regions: regions, ops: ops}
+		b := &HotSetUFFDBacking{Hot: new(TemplateHotSet)}
+		l := &uffdSession{UFFDHandler: h, backing: b, options: UFFDOptions{PrefillMaxBytes: budget}}
+		b.Hot.PublishProfile(nil, l.buffer(page), []UFFDHotSpan{
+			{Length: page}, {Offset: page, Length: page}, {Offset: 2 * page, Length: page},
+		})
+		l.startPrefill()
+		_, err = l.prefillTurn()
+		uffdMust(t, err)
+		if l.prefill.profile != nil || len(p.prefilling) != 0 || int64(len(ops.calls)) != budget/page || l.prefill.copied != budget/page*page {
+			t.Fatalf("budget %d retained a partial page or copied the wrong prefix: %d bytes, %d calls", budget, l.prefill.copied, len(ops.calls))
+		}
+	}
+}
+
+func TestUFFDPrefillDemandIdleBroadcast(t *testing.T) {
+	// Park real epoll descriptors without a timeout-driven retry. A concurrent
+	// event on one shard must not consume the other shard's idle notification.
+	var pollers [2]uffdPoller
+	for i := range pollers {
+		p := &pollers[i]
+		uffdMust(t, p.start())
+		defer p.stop()
+	}
+	AcquireUFFDDemand()
+	var waits [2]chan error
+	for i := range pollers {
+		waits[i] = make(chan error, 1)
+		go func() {
+			var events [1]unix.EpollEvent
+			for {
+				n, err := pollers[i].waitPrefill(events[:], 3000)
+				if err == unix.EINTR {
+					continue
+				}
+				if err == nil && (n != 1 || events[0].Events&unix.EPOLLIN == 0) {
+					err = os.ErrDeadlineExceeded
+				}
+				waits[i] <- err
+				return
+			}
+		}()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		uffdDemand.mu.Lock()
+		_, first := uffdDemand.parked[&pollers[0]]
+		_, second := uffdDemand.parked[&pollers[1]]
+		uffdDemand.mu.Unlock()
+		if first && second || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	pollers[0].signal()
+	firstErr := <-waits[0]
+	ReleaseUFFDDemand()
+	secondErr := <-waits[1]
+	uffdMust(t, firstErr)
+	uffdMust(t, secondErr)
+	var buf [8]byte
+	_, err := unix.Read(pollers[0].wakeFD, buf[:])
+	uffdMust(t, err)
+	if binary.NativeEndian.Uint64(buf[:]) != 1 {
+		t.Fatal("idle broadcast signaled a shard that had already left epoll")
+	}
+}
 
 // Halt only at the ioctl boundary. The real poller receives socket events,
 // processes completions and owns all page state throughout these tests.
