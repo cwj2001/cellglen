@@ -135,7 +135,7 @@ func DecodeDomainDNSRequest(data []byte) (DomainDNSRequest, error) {
 			return DomainDNSRequest{}, errors.New("missing required domain DNS field")
 		}
 	}
-	if _, err := objectFields(fields["receipt"], "version", "birth", "bootID", "namespaceDevice", "namespaceInode", "policyDigest", "compilerVersion", "planDigest", "enforcementDigest", "generation"); err != nil {
+	if err := validateReceiptFields(fields["receipt"]); err != nil {
 		return DomainDNSRequest{}, err
 	}
 	var req DomainDNSRequest

@@ -50,6 +50,30 @@ type NetworkReceipt struct {
 	PlanDigest        string `json:"planDigest"`
 	EnforcementDigest string `json:"enforcementDigest"`
 	Generation        uint32 `json:"generation"`
+	// Publication-only updates advance Generation without changing the
+	// conntrack marks or NFLOG prefixes of the installed egress rules.
+	EgressGeneration uint32 `json:"egressGeneration,omitempty"`
+}
+
+// FilterGeneration is the epoch encoded in kernel marks and NFLOG records.
+// Original and fully replaced installations use the receipt generation.
+func (r NetworkReceipt) FilterGeneration() uint32 {
+	if r.EgressGeneration != 0 {
+		return r.EgressGeneration
+	}
+	return r.Generation
+}
+
+func validateReceiptFields(data []byte) error {
+	fields, err := objectFields(data, "version", "birth", "bootID", "namespaceDevice", "namespaceInode", "policyDigest", "compilerVersion", "planDigest", "enforcementDigest", "generation", "egressGeneration")
+	if err != nil {
+		return err
+	}
+	delete(fields, "egressGeneration")
+	if len(fields) != 10 {
+		return errors.New("missing network receipt field")
+	}
+	return nil
 }
 
 // GuestNetwork is helper-derived runtime configuration for this exact slot and

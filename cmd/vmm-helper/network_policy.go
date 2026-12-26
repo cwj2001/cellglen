@@ -1170,9 +1170,9 @@ func recordedNetworkPlan(c firecracker.JailConfig, s state, inventory []netip.Ad
 	if err != nil {
 		return egress.RulesetPlan{}, err
 	}
-	t.PublishedTCP, t.CredentialBrokerPorts, t.Generation = s.PublishedTCP, slices.Clone(s.CredentialBrokerPorts), s.Receipt.Generation
+	t.PublishedTCP, t.CredentialBrokerPorts, t.Generation = s.PublishedTCP, slices.Clone(s.CredentialBrokerPorts), s.Receipt.FilterGeneration()
 	t.PublishedTCPRanges = s.PublishedTCPRanges
-	t.PreservePublished = s.Receipt.Generation > 1
+	t.PreservePublished = t.Generation > 1
 	t.MaxDomainSetElements = s.MaxDomainSetElements
 	if !s.Policy.IPv6 {
 		t.Guest6, t.Gateway6, t.UplinkHost6, t.UplinkPeer6 = netip.Addr{}, netip.Addr{}, netip.Addr{}, netip.Addr{}

@@ -400,7 +400,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 			t.prepare.Add(1)
 			defer t.finishPrepare(&result)
 		}
-		if _, err := h.load(s.Index); err == nil {
+		if _, err := h.loadSlot(s.Index, nil); err == nil {
 			return errors.New("slot already reserved")
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -1261,7 +1261,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		if guardedKill && (*slot <= 0 || pid <= 0 || startTicks == 0) {
 			return errors.New("incomplete UFFD kill identity")
 		}
-		return h.withID(*id, *slot, func(s state) error {
+		return h.withCustody(*id, *slot, func(s state) error {
 			if guardedKill && (!s.UFFD || s.VMM.PID != pid || s.VMM.StartTicks != startTicks) {
 				return errors.New("UFFD run changed before kill")
 			}
@@ -1271,13 +1271,13 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			return firecracker.KillIdentity(s.VMM)
 		})
 	case "clean":
-		return h.withID(*id, *slot, h.clean)
+		return h.withCustody(*id, *slot, h.clean)
 	case "adopt":
 		return h.withID(*id, *slot, func(s state) error { return h.adopt(peerGID, s, *snapshot) })
 	case "net-down":
-		return h.withID(*id, *slot, h.downRecord)
+		return h.withCustody(*id, *slot, h.downRecord)
 	case "status":
-		err := h.withID(*id, *slot, func(s state) error {
+		err := h.withCustody(*id, *slot, func(s state) error {
 			alive, e := live(s.VMM)
 			if e != nil {
 				return e
@@ -1306,7 +1306,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			if e != nil {
 				return e
 			}
-			s, e := h.load(n)
+			s, e := h.loadSlot(n, nil)
 			if errors.Is(e, os.ErrNotExist) {
 				unlock()
 				continue

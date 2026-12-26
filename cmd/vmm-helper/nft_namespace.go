@@ -5,10 +5,12 @@ import (
 	"strings"
 
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/egressdns"
 	"github.com/google/nftables"
 )
 
 type namespaceRulesetSpec struct {
+	flush    *nftables.Chain
 	tables   []*nftables.Table
 	chains   []*nftables.Chain
 	counters []*nftables.CounterObj
@@ -40,14 +42,70 @@ func InstallFreshNamespacePlan(plan egress.RulesetPlan, nat namespaceNATIR, nati
 	return nft(freshNamespaceScript.Replace(namespacePlanScript(plan, nat)))
 }
 
-func replaceNamespacePlan(plan egress.RulesetPlan, nat namespaceNATIR, native bool) error {
-	if native {
-		return ApplyNamespacePlanNetlink(plan, nat, false)
+type namespaceUpdate struct {
+	plan            egress.RulesetPlan
+	nat             namespaceNATIR
+	marker          string
+	publicationOnly bool
+}
+
+// The inert marker chain is part of the same transaction as DNAT. Replacing
+// the NAT table removes the previous marker, including on the CLI backend.
+func (u namespaceUpdate) script() string {
+	prefix := "delete table inet cellglen_vmm\n"
+	if u.publicationOnly {
+		u.plan.NamespaceNFT = u.plan.IR.RenderForwardUpdate()
+	} else {
+		// A flush retains named sets, their leases and the previous capacity.
+		// Delete and recreate the tables in the same batch as the marker.
+		prefix += "delete table inet cellglen_egress\ndelete table arp cellglen_egress\n"
 	}
-	// A flush can retain named timeout sets and their previous capacity.
-	// Replace the egress table atomically, just as the native transaction does.
-	return nft(strings.Replace(namespacePlanScript(plan, nat), "flush table inet cellglen_egress\n",
-		"delete table inet cellglen_egress\nadd table inet cellglen_egress\n", 1))
+	body := namespacePlanScript(u.plan, u.nat)
+	if body == "" {
+		return ""
+	}
+	return prefix + body + "add chain inet cellglen_vmm " + u.marker + "\n"
+}
+
+func (u namespaceUpdate) lower() (*namespaceRulesetSpec, error) {
+	var spec *namespaceRulesetSpec
+	if u.publicationOnly {
+		if err := u.plan.IR.ValidateHeader(); err != nil {
+			return nil, err
+		}
+		// Reference the existing hook; only the NAT table goes into tables
+		// (the list of tables to delete and recreate).
+		b := namespaceLowerer{table: &nftables.Table{Family: nftables.TableFamilyINet, Name: egressdns.NFTTableName}}
+		b.chain = &nftables.Chain{Table: b.table, Name: "forward"}
+		b.spec.flush = b.chain
+		if err := b.forward(u.plan.IR); err != nil {
+			return nil, err
+		}
+		if err := b.nat(u.nat); err != nil {
+			return nil, err
+		}
+		spec = &b.spec
+	} else {
+		var err error
+		spec, err = lowerNamespaceIRNetlink(u.plan.IR, u.nat)
+		if err != nil {
+			return nil, err
+		}
+	}
+	nat := spec.tables[len(spec.tables)-1]
+	spec.chains = append(spec.chains, &nftables.Chain{Table: nat, Name: u.marker})
+	return spec, nil
+}
+
+func (u namespaceUpdate) apply(native bool) error {
+	if !native {
+		return nft(u.script())
+	}
+	spec, err := u.lower()
+	if err != nil {
+		return err
+	}
+	return installNamespaceSpec(spec, false)
 }
 
 // ApplyNamespacePlanNetlink installs the compiler's typed projection directly.
@@ -56,6 +114,10 @@ func ApplyNamespacePlanNetlink(plan egress.RulesetPlan, nat namespaceNATIR, excl
 	if err != nil {
 		return err
 	}
+	return installNamespaceSpec(spec, exclusive)
+}
+
+func installNamespaceSpec(spec *namespaceRulesetSpec, exclusive bool) error {
 	conn, err := newNFTWriter()
 	if err != nil {
 		return err
@@ -76,7 +138,9 @@ func applyNamespaceRulesetNetlink(conn *nftables.Conn, spec *namespaceRulesetSpe
 			conn.AddTable(t)
 		}
 	}
-	// Both paths commit the complete ruleset as one transaction.
+	if spec.flush != nil {
+		conn.FlushChain(spec.flush)
+	}
 	for _, c := range spec.chains {
 		conn.AddChain(c)
 	}

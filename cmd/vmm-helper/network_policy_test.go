@@ -84,14 +84,19 @@ func TestDomainSetCapacityAcrossReloadAndReplacement(t *testing.T) {
 		nftRequire(t, err)
 		_, plan, err := h.inspectNetworkWithInventory(s)
 		nftRequire(t, err)
-		if len(plan.DomainSets) != 1 || plan.DomainSets[0].MaxSize != want || plan.IR.DomainSets[0].MaxSize != want {
+		if s.MaxDomainSetElements != want || len(plan.DomainSets) != 1 || plan.DomainSets[0].MaxSize != want || plan.IR.DomainSets[0].MaxSize != want {
 			t.Fatalf("expected capacity %d, got %+v", want, plan.DomainSets)
 		}
 	}
 	h.config.MaxDomainSetElements = 513
 	check(1024)
-	h.netOps.updateSlotNS = func(_ int, plan egress.RulesetPlan, nat namespaceNATIR) error {
-		spec, err := lowerNamespaceIRNetlink(plan.IR, nat)
+	h.netOps.updateSlotNS = func(_ int, update namespaceUpdate) error {
+		script := update.script()
+		if !strings.Contains(script, "delete table inet cellglen_egress\n") || !strings.Contains(script, "  size 513\n") ||
+			!strings.Contains(script, "add chain inet cellglen_vmm "+update.marker+"\n") {
+			t.Fatal("CLI replacement did not recreate the resized set and marker together")
+		}
+		spec, err := update.lower()
 		nftRequire(t, err)
 		if !slices.ContainsFunc(spec.sets, func(ds namespaceSet) bool {
 			return ds.set.Name == "cg_d4_0000" && ds.set.HasTimeout && ds.set.Size == 513
@@ -118,9 +123,9 @@ func TestLivePublishedPortsReplaceAndPreserve(t *testing.T) {
 		t.Fatal("net-up dropped application ranges")
 	}
 	var script string
-	h.netOps.updateSlotNS = func(_ int, plan egress.RulesetPlan, nat namespaceNATIR) error {
-		script = namespacePlanScript(plan, nat)
-		_, err := parseNamespaceNFTScript(script)
+	h.netOps.updateSlotNS = func(_ int, update namespaceUpdate) error {
+		script = update.script()
+		_, err := update.lower()
 		return err
 	}
 	plan.PublishedTCP = []uint16{8080, 49983}
@@ -131,19 +136,20 @@ func TestLivePublishedPortsReplaceAndPreserve(t *testing.T) {
 	requireNFTInspection(t, h, updated)
 	if updated.Receipt.Generation != 2 || updated.Receipt.Birth != initial.Receipt.Birth || updated.Receipt.PlanDigest == initial.Receipt.PlanDigest ||
 		!slices.Equal(updated.PublishedTCP, plan.PublishedTCP) || !slices.Equal(updated.PublishedTCPRanges, plan.PublishedTCPRanges) ||
-		!strings.Contains(script, "ct direction reply "+maskedPublished+" accept") ||
-		!strings.Contains(script, "tcp dport { 8080, 9000-9009, 49983 } ct mark set 0x0002ffff accept") ||
+		updated.Receipt.FilterGeneration() != initial.Receipt.Generation ||
+		!strings.Contains(script, "ct direction reply ct mark 0x0001ffff ct state established accept") ||
+		!strings.Contains(script, "tcp dport { 8080, 9000-9009, 49983 } ct mark set 0x0001ffff accept") ||
 		!strings.Contains(script, "tcp dport { 8080, 9000-9009, 49983 } dnat ip to 172.30.0.2;") {
 		t.Fatalf("incorrect live projection: %s", script)
 	}
 	plan.PublishedTCP, plan.PublishedTCPRanges = nil, nil
 	nftRequire(t, h.updateNet("tenant", 1, plan, io.Discard))
-	if !strings.Contains(script, "tcp dport { 8080, 9000-9009, 49983 } ct mark set 0x0003ffff accept") {
+	if !strings.Contains(script, "tcp dport { 8080, 9000-9009, 49983 } ct mark set 0x0001ffff accept") {
 		t.Fatal("egress-only update lost publication")
 	}
 	plan.PublishedTCP = []uint16{49983}
 	nftRequire(t, h.updateNet("tenant", 1, plan, io.Discard))
-	if strings.Contains(script, "9000") || strings.Contains(script, "8080") || !strings.Contains(script, "tcp dport 49983 ct mark set 0x0004ffff accept") {
+	if strings.Contains(script, "9000") || strings.Contains(script, "8080") || !strings.Contains(script, "tcp dport 49983 ct mark set 0x0001ffff accept") {
 		t.Fatal("removed port still accepts new connections")
 	}
 	plan.PublishedTCPRanges = []egress.PortRange{{0, 100}}

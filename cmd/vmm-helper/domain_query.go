@@ -76,11 +76,20 @@ func buildSlotDomainPolicy(cfg firecracker.JailConfig, s state, inventory []neti
 		return nil, err
 	}
 	top.PublishedTCP = s.PublishedTCP
-	top.Generation = s.Receipt.Generation
+	top.Generation = s.Receipt.FilterGeneration()
 	if !s.Policy.IPv6 {
 		top.Guest6, top.Gateway6, top.UplinkHost6, top.UplinkPeer6 = netip.Addr{}, netip.Addr{}, netip.Addr{}, netip.Addr{}
 	}
 	return egress.ReconstructDomainDestinationPolicyForTopology(*s.Policy, cfg.Egress.Protected, top)
+}
+
+// A port publication changes the full plan and enforcement digests, but
+// never the authenticated egress epoch, namespace or captured DNS authority.
+func newerPublication(current, prior firecracker.NetworkReceipt) bool {
+	return current.Generation > prior.Generation && current.FilterGeneration() == prior.FilterGeneration() &&
+		current.Birth == prior.Birth && current.BootID == prior.BootID &&
+		current.NamespaceDevice == prior.NamespaceDevice && current.NamespaceInode == prior.NamespaceInode &&
+		current.PolicyDigest == prior.PolicyDigest && current.Validate() == nil
 }
 
 func runDomainDNSQuery(
@@ -124,7 +133,12 @@ func runDomainDNSQuery(
 		if s.Policy == nil || len(s.Policy.Domains) == 0 || len(s.Policy.DNS) == 0 {
 			return errors.New("slot has no captured domain policy")
 		}
-		if s.Receipt.Validate() != nil || s.Receipt != req.Receipt {
+		if s.Receipt != req.Receipt {
+			if newerPublication(s.Receipt, req.Receipt) {
+				// The node has not received the new publication yet. Do not
+				// authorize a stale request or fence a healthy sandbox.
+				return errors.New("DNS receipt superseded by port publication")
+			}
 			return errors.New("network policy receipt missing or incompatible")
 		}
 		if s.VMM.PID == 0 {
@@ -167,8 +181,8 @@ func runDomainDNSQuery(
 	}
 
 	// Phase 2: Forward query unlocked; before installing any kernel lease,
-	// re-acquire slotLock and re-verify the EXACT same live VMM, receipt,
-	// policy digest, native enforcement integrity, and execution cutoff.
+	// re-acquire slotLock and re-verify the same live VMM and filter epoch,
+	// policy digest, current enforcement integrity, and execution cutoff.
 	var fatalErr error
 	var setFull bool
 	var confirmedLease time.Time
@@ -189,7 +203,7 @@ func runDomainDNSQuery(
 			fatalErr = errors.New("network policy receipt missing or incompatible")
 			return egressdns.InstallReceipt{}, fatalErr
 		}
-		if s2.Receipt != expectedReceipt {
+		if s2.Receipt != expectedReceipt && !newerPublication(s2.Receipt, expectedReceipt) {
 			fatalErr = errors.New("network policy receipt missing or incompatible")
 			return egressdns.InstallReceipt{}, fatalErr
 		}
@@ -279,21 +293,23 @@ func runDomainDNSQuery(
 	return firecracker.DomainDNSResponse{}, errors.New("empty DNS forwarder result")
 }
 
+func (h *authority) inspectDomainSetCapacity(s state) (uint32, error) {
+	_, plan, err := h.inspectNetworkWithInventory(s)
+	if err != nil {
+		return 0, err
+	}
+	if len(plan.DomainSets) == 0 {
+		return 0, errors.New("verified DNS slot has no domain sets")
+	}
+	return plan.DomainSets[0].MaxSize, nil
+}
+
 func (h *authority) handleDomainDNS(ctx context.Context, id string, slot int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
 	deps := domainQueryDeps{
 		lockSlot:   h.lockSlot,
 		loadRecord: h.recordFor,
 		isVMMLive:  live,
-		inspectNet: func(s state) (uint32, error) {
-			_, plan, err := h.inspectNetworkWithInventory(s)
-			if err != nil {
-				return 0, err
-			}
-			if len(plan.DomainSets) == 0 {
-				return 0, errors.New("verified DNS slot has no domain sets")
-			}
-			return plan.DomainSets[0].MaxSize, nil
-		},
+		inspectNet: h.inspectDomainSetCapacity,
 		hostAddrs:  h.hostAddresses,
 		jailConfig: func() firecracker.JailConfig { return h.config },
 		newTransport: func(resolvers []netip.AddrPort) (egressdns.Transport, error) {

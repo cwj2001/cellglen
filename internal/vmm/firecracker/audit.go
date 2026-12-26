@@ -66,8 +66,7 @@ func DecodeAuditOpenResponse(data []byte) (AuditOpenResponse, error) {
 	if err != nil || len(fields) != 3 {
 		return AuditOpenResponse{}, errors.New("invalid audit response")
 	}
-	receipt, err := objectFields(fields["receipt"], "version", "birth", "bootID", "namespaceDevice", "namespaceInode", "policyDigest", "compilerVersion", "planDigest", "enforcementDigest", "generation")
-	if err != nil || len(receipt) != 10 {
+	if validateReceiptFields(fields["receipt"]) != nil {
 		return AuditOpenResponse{}, errors.New("invalid audit receipt")
 	}
 	var resp AuditOpenResponse
@@ -169,6 +168,12 @@ func (s *AuditStream) UpdateReceipt(receipt NetworkReceipt, rules []egress.RuleI
 			return auditReasonFailure("network_policy_receipt_invalid")
 		}
 		return nil
+	}
+	// An unchanged filter epoch must still denote the same rule identities.
+	if receipt.FilterGeneration() < s.receipt.FilterGeneration() ||
+		receipt.FilterGeneration() == s.receipt.FilterGeneration() &&
+			(receipt.PolicyDigest != s.receipt.PolicyDigest || !slices.Equal(rules, s.rules)) {
+		return auditReasonFailure("network_policy_receipt_invalid")
 	}
 	s.receipt, s.rules = receipt, slices.Clone(rules)
 	return nil

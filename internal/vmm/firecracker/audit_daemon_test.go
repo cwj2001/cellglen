@@ -57,7 +57,14 @@ func TestDecodeAuditOpenResponseStrict(t *testing.T) {
 	if err != nil || got.Receipt != receipt || !slices.Equal(got.Rules, auditTestRules()) {
 		t.Fatalf("valid reply: %+v %v", got, err)
 	}
+	published := receipt
+	published.Generation, published.EgressGeneration = 3, 1
+	if got, err := DecodeAuditOpenResponse(auditTestReply(t, published)); err != nil || got.Receipt != published {
+		t.Fatalf("published audit receipt: %+v %v", got, err)
+	}
 	for _, tc := range []struct{ from, to string }{
+		{`"generation":1`, `"generation":1,"egressGeneration":2`},
+		{`"generation":1`, `"generation":2,"egressGeneration":1,"egressGeneration":1`},
 		{`"version":1,`, ``}, {`"version":1`, `"version":2`}, {`"version":1`, `"version":null`},
 		{`"version":1`, `"Version":1`}, {`"version":1`, `"version":1,"version":1`},
 		{`"receipt":`, `"extra":0,"receipt":`}, {`"receipt":`, `"receipt":{},"receipt":`},

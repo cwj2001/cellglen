@@ -133,7 +133,7 @@ func ApplyNetwork(ctx context.Context, helper, id string, slot int, plan Network
 	if err != nil {
 		return NetworkResult{}, err
 	}
-	if _, err = objectFields(fields["receipt"], "version", "birth", "bootID", "namespaceDevice", "namespaceInode", "policyDigest", "compilerVersion", "planDigest", "enforcementDigest", "generation"); err != nil {
+	if err = validateReceiptFields(fields["receipt"]); err != nil {
 		return NetworkResult{}, err
 	}
 	guestFields, err := objectFields(fields["guest"], "slot", "policyDigest", "ipv6")
@@ -152,8 +152,8 @@ func ApplyNetwork(ctx context.Context, helper, id string, slot int, plan Network
 	return result, nil
 }
 
-// UpdateNetwork atomically replaces a running slot's egress ruleset via
-// vmm-helper net-update, advancing Receipt.Generation to sever revoked flows.
+// UpdateNetwork advances the slot receipt on every successful update.
+// Only a change of egress authority rotates the kernel's flow marks.
 func UpdateNetwork(ctx context.Context, helper, id string, slot int, plan NetworkPlan) (NetworkResult, error) {
 	data, err := invokeNetwork(ctx, helper, id, slot, "net-update", plan)
 	if err != nil {
@@ -163,7 +163,7 @@ func UpdateNetwork(ctx context.Context, helper, id string, slot int, plan Networ
 	if err != nil {
 		return NetworkResult{}, err
 	}
-	if _, err = objectFields(fields["receipt"], "version", "birth", "bootID", "namespaceDevice", "namespaceInode", "policyDigest", "compilerVersion", "planDigest", "enforcementDigest", "generation"); err != nil {
+	if err = validateReceiptFields(fields["receipt"]); err != nil {
 		return NetworkResult{}, err
 	}
 	guestFields, err := objectFields(fields["guest"], "slot", "policyDigest", "ipv6")
@@ -183,7 +183,8 @@ func UpdateNetwork(ctx context.Context, helper, id string, slot int, plan Networ
 }
 
 func (r NetworkReceipt) Validate() error {
-	if r.Version != 1 || !validID.MatchString(r.Birth) || r.CompilerVersion != egress.CompilerVersion || r.Generation == 0 || r.Generation > 65535 || r.NamespaceInode == 0 {
+	if r.Version != 1 || !validID.MatchString(r.Birth) || r.CompilerVersion != egress.CompilerVersion ||
+		r.Generation == 0 || r.Generation > 65535 || r.EgressGeneration >= r.Generation || r.NamespaceInode == 0 {
 		return errors.New("invalid network receipt identity")
 	}
 	boot, err := hex.DecodeString(strings.ReplaceAll(r.BootID, "-", ""))
@@ -203,7 +204,7 @@ func InspectNetwork(ctx context.Context, helper, id string, slot int) (NetworkRe
 	if err != nil {
 		return NetworkReceipt{}, err
 	}
-	if _, err = objectFields(data, "version", "birth", "bootID", "namespaceDevice", "namespaceInode", "policyDigest", "compilerVersion", "planDigest", "enforcementDigest", "generation"); err != nil {
+	if err = validateReceiptFields(data); err != nil {
 		return NetworkReceipt{}, err
 	}
 	var receipt NetworkReceipt

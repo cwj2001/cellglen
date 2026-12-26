@@ -382,11 +382,15 @@ func (b *namespaceLowerer) filterHooks(ir *egress.NamespaceIR) error {
 	b.emit(nftExprs{}.iif("tap0").jump("denied"))
 	b.emit(nftExprs{}.iif("lo").accept())
 
+	b.filterChain("forward", nftables.ChainHookForward, nftables.ChainPriorityFilter, nftables.ChainPolicyDrop)
+	return b.forward(ir)
+}
+
+func (b *namespaceLowerer) forward(ir *egress.NamespaceIR) error {
 	f := &ir.Forward
 	mark := f.GenerationMark
 	out := func() nftExprs { return nftExprs{}.iif("tap0").oif("uplink") }
 	in := func() nftExprs { return nftExprs{}.iif("uplink").oif("tap0") }
-	b.filterChain("forward", nftables.ChainHookForward, nftables.ChainPriorityFilter, nftables.ChainPolicyDrop)
 	b.emit(b.invalidState().verdict(expr.VerdictDrop))
 	b.emit(out().originalGeneration(mark).accept())
 	b.emit(out().reply().published(mark, f.PreservePublished).state(expr.CtStateBitESTABLISHED).accept())

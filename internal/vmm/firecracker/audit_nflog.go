@@ -201,7 +201,7 @@ func (s *AuditStream) processAuditRead(sequence *nflog.SequenceTracker, buffer [
 	if flags&unix.MSG_TRUNC != 0 {
 		return s.sendAudit(receipt, AuditMessage{Kind: "loss", Reason: "framing"})
 	}
-	return DecodeAuditDatagram(buffer[:n], sequence, receipt.Generation, rules, func(m AuditMessage) error {
+	return DecodeAuditDatagram(buffer[:n], sequence, receipt, rules, func(m AuditMessage) error {
 		return s.sendAudit(receipt, m)
 	})
 }
@@ -209,7 +209,7 @@ func (s *AuditStream) processAuditRead(sequence *nflog.SequenceTracker, buffer [
 // DecodeAuditDatagram applies identical framing, sequence accounting and rule
 // attribution to the CLI reader and the in-process reader. The sequence tracker
 // belongs to the socket, not the policy generation.
-func DecodeAuditDatagram(data []byte, sequence *nflog.SequenceTracker, generation uint32, rules []egress.RuleIdentity, emit func(AuditMessage) error) error {
+func DecodeAuditDatagram(data []byte, sequence *nflog.SequenceTracker, receipt NetworkReceipt, rules []egress.RuleIdentity, emit func(AuditMessage) error) error {
 	loss := func(reason string, count uint64) error {
 		return emit(AuditMessage{Kind: "loss", Reason: reason, Count: count, LostCountKnown: count != 0})
 	}
@@ -235,12 +235,15 @@ func DecodeAuditDatagram(data []byte, sequence *nflog.SequenceTracker, generatio
 					return err
 				}
 			}
-			if decodeErr != nil || packet.Generation != generation || int(packet.Rule) >= len(rules) || rules[packet.Rule].Number != int(packet.Rule) {
+			if decodeErr != nil || packet.Generation != receipt.FilterGeneration() || int(packet.Rule) >= len(rules) || rules[packet.Rule].Number != int(packet.Rule) {
 				if err := loss("decode", 1); err != nil {
 					return err
 				}
 				break
 			}
+			// Re-scope only authenticated kernel records to the receipt used by
+			// both readers and by the counter and DNS collectors.
+			packet.Generation = receipt.Generation
 			rule := rules[packet.Rule]
 			verdict := "allow"
 			if packet.Rule == 0 {

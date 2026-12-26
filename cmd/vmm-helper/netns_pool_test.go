@@ -109,6 +109,7 @@ func (f *fakeSlotNetwork) ops() *netOps {
 		enableRouteLocalnet: func(n int) error { return f.event("localnet") },
 		runHostNFT:          func(script string) error { return f.event(script) },
 		computeDigest:       func(state, bool) (string, error) { return strings.Repeat("d", 64), nil },
+		slotNFTRevision:     func(int, string) (uint32, error) { return 1, nil },
 		hostAddresses: func() ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr("192.0.2.10")}, nil
 		},

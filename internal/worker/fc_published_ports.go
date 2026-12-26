@@ -75,7 +75,8 @@ func (f *Firecracker) UpdatePublishedPorts(ctx context.Context, i core.Instance,
 		return fmt.Errorf("update published ports: %w", err)
 	}
 	r := updated.Receipt
-	if r.Birth != old.Birth || r.BootID != old.BootID || r.NamespaceDevice != old.NamespaceDevice || r.NamespaceInode != old.NamespaceInode || r.Generation <= old.Generation {
+	if r.Birth != old.Birth || r.BootID != old.BootID || r.NamespaceDevice != old.NamespaceDevice || r.NamespaceInode != old.NamespaceInode ||
+		r.Generation <= old.Generation || r.FilterGeneration() != old.FilterGeneration() {
 		return firecracker.ErrNetworkIntegrity
 	}
 	n.Receipt, n.Guest = r, updated.Guest

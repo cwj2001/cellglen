@@ -175,6 +175,36 @@ func TestInProcessAuditLossAndPeerFiltering(t *testing.T) {
 	}
 }
 
+func TestAuditPublicationKeepsFilterEpoch(t *testing.T) {
+	s := decoderStream(t)
+	next := s.receipt
+	next.Generation, next.EgressGeneration = 3, 1
+	if err := s.UpdateReceipt(next, s.rules); err != nil {
+		t.Fatal(err)
+	}
+	var sequence nflog.SequenceTracker
+	for i, epoch := range []uint32{1, 3} {
+		frame := auditPacketFrame(epoch, 1, uint32(i+1))
+		if err := s.processAuditRead(&sequence, frame, len(frame), 0, &unix.SockaddrNetlink{}, nil); err != nil {
+			t.Fatal(err)
+		}
+		m := takeAuditEvent(t, s)
+		checkAuditScope(t, m, next)
+		if epoch == 1 {
+			if m.Kind != "packet" || m.Packet.Generation != next.Generation || m.RuleID != s.rules[1].ID {
+				t.Fatalf("retained filter lost attribution: %+v", m)
+			}
+		} else if m.Kind != "loss" || m.Reason != "decode" {
+			t.Fatalf("accepted a prefix not installed in the namespace: %+v", m)
+		}
+	}
+	next.Generation++
+	next.PolicyDigest = strings.Repeat("f", 64)
+	if !errors.Is(s.UpdateReceipt(next, s.rules), ErrNetworkIntegrity) {
+		t.Fatal("reattributed old filter epoch to a new policy")
+	}
+}
+
 func TestInProcessAuditUpdateReceipt(t *testing.T) {
 	s := decoderStream(t)
 	initial := s.receipt

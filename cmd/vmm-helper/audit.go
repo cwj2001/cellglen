@@ -394,7 +394,7 @@ func runAuditReader(spec auditSpec, fd int) error {
 			}
 			continue
 		}
-		if err := firecracker.DecodeAuditDatagram(buffer[:n], &sequence, spec.Receipt.Generation, spec.Rules, emit); err != nil {
+		if err := firecracker.DecodeAuditDatagram(buffer[:n], &sequence, spec.Receipt, spec.Rules, emit); err != nil {
 			return err
 		}
 	}
