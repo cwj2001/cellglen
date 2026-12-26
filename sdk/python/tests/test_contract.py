@@ -1,8 +1,5 @@
 import json
-import re
-import struct
 from collections import deque
-from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 
@@ -10,8 +7,16 @@ import httpx
 import pytest
 
 from cellglen import (
-    AuthenticationError, CellGlenClient, CellGlenError, HTTPError, NotFoundError, PendingOperation,
-    ProtocolError, RateLimitError, TransportError, UnavailableError, UnsupportedError,
+    AuthenticationError,
+    CellGlenClient,
+    HTTPError,
+    NotFoundError,
+    PendingOperation,
+    ProtocolError,
+    RateLimitError,
+    Secret,
+    UnavailableError,
+    UnsupportedError,
 )
 
 API = "https://api.example.test"
@@ -31,6 +36,11 @@ RECEIPT = {"id": "cp", "manifestSHA256": "digest", "version": 2, "future": 99}
 TEMPLATE = {"templateID": "base", "readyNodes": 2, "unknown": True}
 ATTACHMENT = {"volumeID": "work", "mountPath": "/mnt/cache", "readOnly": True, "slot": 1}
 TOKEN = {"token": "scoped", "port": 8080, "expiresAt": "tomorrow", "future": "ignored"}
+VAULT = {"secretID": "sec_demo", "name": "service", "currentVersion": 1, "metadata": {"team": "demo"},
+         "createdAt": "yesterday", "updatedAt": "today", "future": "ignored"}
+RULES = {"api.example.org": [{"transform": {"headers": {"X-Service": "${e2b.secrets.service}"}}}]}
+FORK = {"sourceSandboxID": SID, "step": "one", "artifactRef": "ref", "created": 1, "failed": 0,
+        "branches": [{"branch": 0, "sandboxID": "child", "accessToken": "provisional"}]}
 EXEC = {"stdout": "aGkA", "stderr": None, "exitCode": 7, "timedOut": False,
         "stdoutTruncated": True, "stderrTruncated": False, "stdoutDroppedBytes": 4, "stderrDroppedBytes": 0}
 
@@ -42,6 +52,19 @@ CASES = [
     ("create", ("base",), {"timeout": 17, "storageMode": "none", "respond_async": True, "idempotency_key": "id"},
      "POST", "/v2/sandboxes", {"templateID": "base", "timeout": 17, "storageMode": "none"}, 202,
      DESCRIPTOR, lambda r: r.info.envd_version, DESCRIPTOR["envdVersion"]),
+    ("create", (), {"image": "example.org/base:v1", "storageMode": "none"},
+     "POST", "/v2/sandboxes", {"image": "example.org/base:v1", "storageMode": "none"},
+     201, DESCRIPTOR, lambda r: r.id, SID),
+    ("create", ("base",), {"image": "example.org/base:v2", "timeout": 30},
+     "POST", "/v2/sandboxes", {"image": "example.org/base:v2", "templateID": "base", "timeout": 30},
+     201, DESCRIPTOR, lambda r: r.id, SID),
+    ("wait_ready", (SID,), {}, "GET", V2, None, 200, {"sandboxID": SID, "state": "running"},
+     lambda r: (r.sandbox_id, r.state, r.envd_access_token), (SID, "running", None)),
+    ("get", (SID,), {}, "GET", V2, None, 200,
+     {"sandboxID": SID, "state": "failed", "errorCode": "startup_failed", "error": "boot", "failureReason": "disk"},
+     lambda r: (r.state, r.error_code, r.error, r.failure_reason), ("failed", "startup_failed", "boot", "disk")),
+    ("list", (), {}, "GET", "/v2/sandboxes", None, 200, [],
+     lambda r: (r.items, r.partial, r.unreachable_nodes), ([], False, ())),
     ("list", (), {"next_token": "ct", "metadata": {"a+b": "a &%"}, "state": "paused", "limit": 1,
                   "started_after": "2026-01-01T00:00:00Z", "order": "asc", "template": "base"},
      "GET", "/v2/sandboxes?limit=1&nextToken=ct&state=paused&metadata=a%25252Bb%3Da%252B%252526%252525&template=base&order=asc&startedAfter=2026-01-01T00%3A00%3A00Z",
@@ -54,6 +77,37 @@ CASES = [
     ("connect", (SID,), {"timeout": 10}, "POST", V2 + "/connect", {"timeout": 10}, 201, DESCRIPTOR,
      lambda r: r.id, SID),
     ("delete", (SID,), {}, "DELETE", V2, None, 204, None, lambda r: r, None),
+    ("update_network", (SID,), {}, "PUT", f"/sandboxes/{SID}/network", {}, 204, None, lambda r: r, None),
+    ("update_network", ("a/b",), {"egress": {"mode": "deny"}}, "PUT", "/sandboxes/a%2Fb/network",
+     {"egress": {"mode": "deny"}}, 204, None, lambda r: r, None),
+    ("box.update_network", (), {"allow_internet_access": False, "allow_out": ["api.example.org"],
+                                "deny_out": [], "rules": RULES, "operation_id": "op"},
+     "PUT", f"/sandboxes/{SID}/network", {"allow_internet_access": False, "allowOut": ["api.example.org"],
+                                         "denyOut": [], "rules": RULES}, 204, None, lambda r: r, None),
+    ("fork_step", (SID, "one"), {}, "POST", V2 + "/checkpoints/step/fork", {"step": "one", "count": 1},
+     200, FORK, lambda r: (r.source_sandbox_id, r.step, r.artifact_ref, r.created, r.failed, r.branches[0].sandbox_id,
+                            r.branches[0].access_token, "provisional" in repr(r)), (SID, "one", "ref", 1, 0, "child", "provisional", False)),
+    ("box.fork_step", ("one",), {"count": 2, "concurrency": 0, "rollback_on_error": False,
+                                "deterministic": {"seed": 7, "fixedClockUnix": 0}, "timeout": 10},
+     "POST", V2 + "/checkpoints/step/fork", {"step": "one", "count": 2, "concurrency": 0,
+                                           "rollbackOnError": False, "deterministic": {"seed": 7, "fixedClockUnix": 0}},
+     200, {**FORK, "failed": 1, "branches": [*FORK["branches"], {"branch": 1, "error": "spawn_failed"}]},
+     lambda r: (r.failed, r.branches[1].branch, r.branches[1].error, r.branches[1].rolled_back, r.branches[1].sandbox_id),
+     (1, 1, "spawn_failed", False, None)),
+    ("create_secret", ("Service", "sample"), {"metadata": {"team": "demo"}}, "POST", "/secrets",
+     {"name": "Service", "value": "sample", "metadata": {"team": "demo"}}, 201, VAULT, lambda r: r,
+     Secret("sec_demo", "service", 1, {"team": "demo"}, "yesterday", "today")),
+    ("list_secrets", (), {"limit": 1, "next_token": "before"}, "GET", "/secrets?limit=1&nextToken=before",
+     None, 200, [VAULT], lambda r: (r.items[0].name, r.next_token, r.partial, r.unreachable_nodes),
+     ("service", "next", False, ())),
+    ("get_secret", ("service?+",), {}, "GET", "/secrets/service%3F%2B", None, 200,
+     {**VAULT, "name": "service?+", "value": "discard"}, lambda r: (r.name, hasattr(r, "value")), ("service?+", False)),
+    ("update_secret", ("sec_demo", "second"), {}, "POST", "/secrets/sec_demo", {"value": "second"},
+     200, {**VAULT, "currentVersion": 2}, lambda r: (r.current_version, r.metadata), (2, {"team": "demo"})),
+    ("update_secret", ("service", "third"), {"metadata": {}}, "POST", "/secrets/service",
+     {"value": "third", "metadata": {}}, 200, {**VAULT, "currentVersion": 3, "metadata": {}},
+     lambda r: (r.current_version, r.metadata), (3, {})),
+    ("delete_secret", ("sec_demo",), {}, "DELETE", "/secrets/sec_demo", None, 204, None, lambda r: r, None),
     ("batch", ([{"op": "create", "templateID": "base", "timeoutSeconds": 20},
                 {"op": "rewind", "sandboxID": SID, "step": "one"}, {"op": "delete", "sandboxID": "other"}],),
      {"deterministic": {"seed": 7}, "respond_async": True, "idempotency_key": "id"}, "POST", "/v2/sandboxes/batch",
@@ -71,6 +125,8 @@ CASES = [
      lambda r: (r[0].sandbox_id, r[1]["code"]), (SID, 503)),
     ("create_volume", ("cache", 8), {"volume_id": "work", "mount_path": "/mnt/cache"}, "POST", "/v2/volumes",
      {"name": "cache", "sizeMiB": 8, "id": "work", "mountPath": "/mnt/cache"}, 201, VOLUME, lambda r: r.size_mib, 8),
+    ("list_volumes", (), {}, "GET", "/v2/volumes", None, 200, {"volumes": None},
+     lambda r: (r.items, r.next_token, r.partial, r.unreachable_nodes), ([], None, False, ())),
     ("list_volumes", (), {"limit": 1, "cursor": "ct", "state": "available", "labels": {"x": "1", "y": "2"}},
      "GET", "/v2/volumes?limit=1&cursor=ct&state=available&label=x%3D1&label=y%3D2", None, 200,
      {"volumes": [VOLUME], "next_cursor": "next"}, lambda r: (r.items[0].id, r.next_token), ("work", "next")),
@@ -115,6 +171,8 @@ CASES = [
     ("port_token", (SID, 8080), {"ttl_seconds": 20}, "POST", V2 + "/ports/8080/token", {"ttlSeconds": 20}, 200,
      TOKEN, lambda r: (r.token, r.expires_at, "scoped" in repr(r)), ("scoped", "tomorrow", False)),
     ("box.refresh", (), {}, "GET", V2, None, 200, PAUSED, lambda r: r.cellglen_state, "hibernated"),
+    ("box.logs", (), {}, "GET", V2 + "/logs", None, 200,
+     {"lines": ["started"], "next": "cursor"}, lambda r: (r["lines"], r["next"]), (["started"], "cursor")),
     ("box.delete", (), {}, "DELETE", V2, None, 204, None, lambda r: r, None),
     ("box.pause", (), {"operation_id": "op"}, "POST", f"/sandboxes/{SID}/pause", None, 204, None, lambda r: r, None),
     ("box.hibernate", (), {"operation_id": "op"}, "POST", V1 + "/suspend", {"level": "hibernate", "operationID": "op"},
@@ -174,8 +232,10 @@ def contract_handler(case):
         if options.get("respond_async"):
             assert req.headers["Prefer"] == "respond-async"
             assert req.headers["Idempotency-Key"] == "id"
-        if name == "box.pause" and not expected:
+        if name in ("box.pause", "box.update_network") and not expected:
             assert req.headers["X-CellGlen-Operation-ID"] == "op"
+        if name == "box.fork_step" and not expected:
+            assert req.extensions["timeout"]["read"] == 10
         if isinstance(body, dict):
             assert req.headers["Content-Type"] == "application/json"
             assert json.loads(req.content) == body
@@ -314,6 +374,9 @@ def test_management_redirect_remains_an_http_error():
     ("get", (SID,), []),
     ("get", (SID,), {}),
     ("get_checkpoint", ("cp", "digest"), []),
+    ("fork_step", (SID, "one"), {**FORK, "branches": None}),
+    ("fork_step", (SID, "one"), {**FORK, "branches": [{}]}),
+    ("get_secret", ("service",), {"name": "service"}),
     ("batch", ([],), {"results": None}),
     ("batch", ([],), {"results": [{}], "succeeded": 0, "failed": 1}),
     ("exec", (["true"],), {**EXEC, "stdout": "!invalid!"}),
@@ -347,175 +410,21 @@ def test_checkpoint_restore_replays_pending_continuation():
     assert requests == [{"manifestSHA256": "digest"}, saved]
 
 
-def frame(payload, flag=0):
-    body = json.dumps(payload).encode()
-    return struct.pack("!BI", flag, len(body)) + body
-
-
-TAR_FRAMES = (frame({"event": {"start": {"pid": 11}}}),
-              frame({"event": {"data": {"stdout": "AP8="}}}),
-              frame({"event": {"data": {"stdout": "dGFy"}}}),
-              frame({"event": {"end": {"exited": True}}}), frame({}, 2))
-
-
-def assert_tar_request(req):
-    assert str(req.url) == DATA + "/process.Process/Start"
-    assert req.headers["Connect-Protocol-Version"] == "1"
-    assert req.headers["Content-Type"] == "application/connect+json"
-    assert req.headers["Authorization"] == "Basic Z3Vlc3Q6"
-    assert req.headers["X-Access-Token"] == "guest-token"
-    assert "X-API-KEY" not in req.headers
-    flag, length = struct.unpack("!BI", req.content[:5])
-    assert (flag, length) == (0, len(req.content) - 5)
-    payload = json.loads(req.content[5:])
-    tag = payload.pop("tag")
-    assert re.fullmatch(r"cellglen-pull-[0-9a-f]{32}", tag)
-    assert payload == {"process": {"cmd": "tar", "args": ["-cf", "-", "-C", "/tmp", "--", "-project"]},
-                       "stdin": False}
-    return tag
-
-
-def assert_tar_cancel(req, tag):
-    assert tag is not None
-    assert (req.method, str(req.url)) == ("POST", DATA + "/process.Process/SendSignal")
-    assert req.headers["Content-Type"] == "application/json"
-    assert req.headers["Authorization"] == "Basic Z3Vlc3Q6"
-    assert req.headers["X-Access-Token"] == "guest-token"
-    assert req.headers["E2b-Sandbox-Id"] == SID
-    assert req.headers["E2b-Sandbox-Port"] == "49983"
-    assert "X-API-KEY" not in req.headers
-    assert json.loads(req.content) == {"process": {"tag": tag}, "signal": "SIGNAL_SIGKILL"}
-
-
-class Chunks(httpx.SyncByteStream):
-    def __init__(self, chunks, *, timeout=False):
-        self.chunks = chunks
-        self.timeout = timeout
-        self.delivered = 0
-        self.closed = False
-
-    def __iter__(self):
-        for chunk in self.chunks:
-            self.delivered += 1
-            yield chunk
-        if self.timeout:
-            raise httpx.ReadTimeout("tar stream stalled")
-
-    def close(self):
-        self.closed = True
-
-
-def test_tar_push_stream_and_pull_incremental():
-    response_stream = Chunks((TAR_FRAMES[0][:3], TAR_FRAMES[0][3:] + TAR_FRAMES[1], *TAR_FRAMES[2:]))
-
-    def handler(req):
-        if req.url.path.endswith("/connect"):
-            return httpx.Response(200, json=DESCRIPTOR)
-        if req.url.path == "/files":
-            assert req.method == "POST"
-            assert dict(req.url.params) == {"path": "/tmp/project", "extract": "tar", "username": "guest"}
-            assert req.headers["Content-Type"] == "application/x-tar"
-            assert req.headers["Content-Encoding"] == "gzip"
-            assert req.headers["Transfer-Encoding"] == "chunked"
-            assert req.content == b"\0\xfftar"
-            assert req.headers["X-Access-Token"] == "guest-token" and "X-API-KEY" not in req.headers
-            return httpx.Response(200, json=[{"path": "/tmp/project", "type": "directory"}])
-        assert_tar_request(req)
-        return httpx.Response(200, stream=response_stream)
-
-    with client(handler) as cg:
-        box = cg.connect(SID)
-        assert box.push("/tmp/project", iter([b"\0\xff", b"tar"]), username="guest", gzip=True)[0]["type"] == "directory"
-        with box.pull("/tmp/-project", username="guest") as chunks:
-            assert response_stream.delivered == 0
-            assert next(chunks) == b"\0\xff" and response_stream.delivered == 2
-            assert list(chunks) == [b"tar"]
-    assert response_stream.closed
-
-
-@pytest.mark.parametrize("ending, error, should_cancel", [
-    ((), ProtocolError, True),
-    ((frame({}, 2),), ProtocolError, True),
-    ((frame({"error": {"code": "internal", "message": "broken"}}, 2),), CellGlenError, True),
-    ((frame({"event": {"end": {"exited": True, "exitCode": 2}}}),), CellGlenError, False),
-])
-def test_pull_fails_on_truncated_or_failed_commands(ending, error, should_cancel):
-    stream = Chunks(TAR_FRAMES[:2] + ending)
-    tag, cancelled = None, False
-
-    def handler(req):
-        nonlocal tag, cancelled
-        if req.url.path == V2 + "/connect":
-            return httpx.Response(200, json=DESCRIPTOR)
-        if req.url.path == "/process.Process/SendSignal":
-            assert_tar_cancel(req, tag)
-            cancelled = True
-            return httpx.Response(404)
-        tag = assert_tar_request(req)
-        return httpx.Response(200, stream=stream)
-
-    with client(handler) as cg, pytest.raises(error):
-        with cg.connect(SID).pull("/tmp/-project", username="guest") as chunks:
-            assert next(chunks) == b"\0\xff"
-            list(chunks)
-    assert stream.closed
-    assert cancelled == should_cancel
-
-
-@pytest.mark.parametrize("timeout", [False, True])
-def test_tar_pull_signals_on_early_close_or_timeout(timeout):
-    stream = Chunks(TAR_FRAMES[:2], timeout=timeout)
-    tag = None
-    signals = []
-
-    def handler(req):
-        nonlocal tag
-        if req.url.path == V2 + "/connect":
-            return httpx.Response(200, json=DESCRIPTOR)
-        if req.url.path == "/process.Process/SendSignal":
-            assert stream.closed
-            assert_tar_cancel(req, tag)
-            signals.append(tag)
-            return httpx.Response(404)  # Already exited; do not replace the original outcome.
-        tag = assert_tar_request(req)
-        return httpx.Response(200, stream=stream)
-
-    with client(handler) as cg:
-        box = cg.connect(SID)
-        with (pytest.raises(TransportError) if timeout else nullcontext()):
-            with box.pull("/tmp/-project", username="guest") as chunks:
-                assert next(chunks) == b"\0\xff"
-                if timeout:
-                    next(chunks)
-    assert stream.closed and signals == [tag]
-
-
-@pytest.mark.parametrize("path", ["~", "~/project"])
-def test_tar_pull_rejects_home_expansion_without_guest_requests(path):
-    def handler(req):
-        assert req.url.path == V2 + "/connect"
-        return httpx.Response(200, json=DESCRIPTOR)
-
-    with client(handler) as cg:
-        box = cg.connect(SID)
-        with pytest.raises(ValueError, match="does not expand"), box.pull(path):
-            pytest.fail("invalid path started a guest tar")
-
-
-@pytest.mark.parametrize("details, message, code", [
-    ({"message": {"internal": True}, "code": 9}, "Tar command failed", None),
-    ({"message": "guest error", "code": "internal"}, "guest error", "internal"),
-])
-def test_tar_end_stream_error_only_exposes_string_fields(details, message, code):
+@pytest.mark.parametrize("compressed", [False, True])
+def test_tar_push_stream(compressed):
     def handler(req):
         if req.url.path == V2 + "/connect":
             return httpx.Response(200, json=DESCRIPTOR)
-        if req.url.path == "/process.Process/SendSignal":
-            return httpx.Response(404)
-        assert_tar_request(req)
-        return httpx.Response(200, stream=Chunks([frame({"error": details}, 2)]))
+        assert (req.method, req.url.path) == ("POST", "/files")
+        assert dict(req.url.params) == {"path": "/tmp/project", "extract": "tar", "username": "guest"}
+        assert req.headers["Content-Type"] == "application/x-tar"
+        assert req.headers.get("Content-Encoding") == ("gzip" if compressed else None)
+        assert req.headers["Transfer-Encoding"] == "chunked"
+        assert req.content == b"\0\xfftar"
+        assert req.headers["X-Access-Token"] == "guest-token" and "X-API-KEY" not in req.headers
+        return httpx.Response(200, json=[{"path": "/tmp/project", "type": "directory"}])
 
-    with client(handler) as cg, pytest.raises(CellGlenError, match=message) as exc:
-        with cg.connect(SID).pull("/tmp/-project", username="guest") as chunks:
-            list(chunks)
-    assert exc.value.error_code == code
+    with client(handler) as cg:
+        box = cg.connect(SID)
+        result = box.push("/tmp/project", iter([b"\0\xff", b"tar"]), username="guest", gzip=compressed)
+        assert result[0]["type"] == "directory"

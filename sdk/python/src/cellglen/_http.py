@@ -14,14 +14,15 @@ import httpx
 
 
 class CellGlenError(Exception):
-    """Base SDK error. HTTP failures include the status, stable code and hint."""
+    """HTTP failures retain the response body separately from the printable message."""
 
     def __init__(self, message: str, *, status_code: int | None = None,
-                 error_code: str | None = None, hint: str | None = None) -> None:
+                 error_code: str | None = None, hint: str | None = None, body: Any = None) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_code = error_code
         self.hint = hint
+        self.body = body
 
 
 class TransportError(CellGlenError):
@@ -37,8 +38,8 @@ class HTTPError(CellGlenError):
 
     def __init__(self, message: str, *, status_code: int | None = None,
                  error_code: str | None = None, hint: str | None = None,
-                 response: httpx.Response | None = None) -> None:
-        super().__init__(message, status_code=status_code, error_code=error_code, hint=hint)
+                 response: httpx.Response | None = None, body: Any = None) -> None:
+        super().__init__(message, status_code=status_code, error_code=error_code, hint=hint, body=body)
         self.response = response
 
 
@@ -87,11 +88,10 @@ _ERRORS = {
 
 def _http_error(response: httpx.Response) -> HTTPError:
     try:
-        data = response.json()
+        body = response.json()
     except ValueError:
-        data = None
-    if not isinstance(data, dict):
-        data = {}
+        body = response.content
+    data = body if isinstance(body, dict) else {}
     status = response.status_code
     code = data.get("error_code", data.get("code"))
     hint = data.get("hint")
@@ -99,7 +99,7 @@ def _http_error(response: httpx.Response) -> HTTPError:
     return _ERRORS.get(status, HTTPError)(
         message if isinstance(message, str) else f"HTTP {status} {response.reason_phrase}",
         status_code=status, error_code=code if isinstance(code, str) else None,
-        hint=hint if isinstance(hint, str) else None, response=response,
+        hint=hint if isinstance(hint, str) else None, response=response, body=body,
     )
 
 
@@ -137,6 +137,25 @@ def _retry_after(value: str | None) -> float | None:
         return None
 
 
+def remaining(deadline: float) -> float:
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("Timed out waiting for sandbox readiness")
+    return seconds
+
+
+def _bounded_timeout(configured: httpx.Timeout, deadline: float) -> httpx.Timeout:
+    limit = remaining(deadline)
+    return httpx.Timeout(**{key: min(value, limit) if value is not None else limit
+                            for key, value in configured.as_dict().items()})
+
+
+def _transport_error(exc: httpx.RequestError, deadline: float | None) -> Exception:
+    if deadline is not None and isinstance(exc, httpx.TimeoutException) and time.monotonic() >= deadline:
+        return TimeoutError("Timed out waiting for sandbox readiness")
+    return TransportError("CellGlen HTTP transport failed")
+
+
 class _HTTPBase:
     def __init__(self, base_url: str, api_key: str, *, data_url: str | None,
                  max_retries: int, max_retry_delay: float) -> None:
@@ -153,15 +172,16 @@ class _HTTPBase:
             return self.data_url + path, headers or {}
         return self.base_url + path, {"X-API-KEY": self.api_key, **(headers or {})}
 
-    def _delay(self, response: httpx.Response, attempt: int, retry: bool) -> float | None:
+    def _delay(self, response: httpx.Response, attempt: int, retry: bool, deadline: float | None) -> float | None:
         if not retry or attempt >= self.max_retries or response.status_code not in (429, 503):
             return None
         delay = _retry_after(response.headers.get("Retry-After"))
         if delay is not None:
             if delay > self.max_retry_delay:
                 return None  # Do not retry earlier than the server allows.
-            return delay
-        return min(self.max_retry_delay, 0.25 * 2 ** min(attempt, 16))
+        else:
+            delay = min(self.max_retry_delay, 0.25 * 2 ** min(attempt, 16))
+        return delay if deadline is None else min(delay, remaining(deadline))
 
 
 class HTTP(_HTTPBase):
@@ -174,21 +194,26 @@ class HTTP(_HTTPBase):
 
     @contextmanager
     def stream(self, method: str, path: str, *, data: bool = False, retry: bool = False,
-               accept_redirects: bool = False, headers: dict[str, str] | None = None, **kwargs: Any):
+               accept_redirects: bool = False, headers: dict[str, str] | None = None,
+               deadline: float | None = None, **kwargs: Any):
         url, headers = self._target(path, data, headers)
         try:
-            for attempt in range(self.max_retries + 1):
+            attempt = 0
+            while True:
+                if deadline is not None:
+                    kwargs["timeout"] = _bounded_timeout(self.client.timeout, deadline)
                 with self.client.stream(method, url, headers=headers, **kwargs) as response:
                     if response.is_success or (accept_redirects and response.is_redirect):
                         yield response
                         return
-                    delay = self._delay(response, attempt, retry)
+                    delay = self._delay(response, attempt, retry, deadline)
                     if delay is None:
                         response.read()
                         raise _http_error(response)
+                attempt += 1
                 time.sleep(delay)
         except httpx.RequestError as exc:
-            raise TransportError("CellGlen HTTP transport failed") from exc
+            raise _transport_error(exc, deadline) from exc
 
     def request(self, method: str, path: str, *, retry: bool | None = None,
                 **kwargs: Any) -> httpx.Response:
@@ -207,21 +232,26 @@ class AsyncHTTP(_HTTPBase):
 
     @asynccontextmanager
     async def stream(self, method: str, path: str, *, data: bool = False, retry: bool = False,
-                     accept_redirects: bool = False, headers: dict[str, str] | None = None, **kwargs: Any):
+                     accept_redirects: bool = False, headers: dict[str, str] | None = None,
+                     deadline: float | None = None, **kwargs: Any):
         url, headers = self._target(path, data, headers)
         try:
-            for attempt in range(self.max_retries + 1):
+            attempt = 0
+            while True:
+                if deadline is not None:
+                    kwargs["timeout"] = _bounded_timeout(self.client.timeout, deadline)
                 async with self.client.stream(method, url, headers=headers, **kwargs) as response:
                     if response.is_success or (accept_redirects and response.is_redirect):
                         yield response
                         return
-                    delay = self._delay(response, attempt, retry)
+                    delay = self._delay(response, attempt, retry, deadline)
                     if delay is None:
                         await response.aread()
                         raise _http_error(response)
+                attempt += 1
                 await asyncio.sleep(delay)
         except httpx.RequestError as exc:
-            raise TransportError("CellGlen HTTP transport failed") from exc
+            raise _transport_error(exc, deadline) from exc
 
     async def request(self, method: str, path: str, *, retry: bool | None = None,
                       **kwargs: Any) -> httpx.Response:

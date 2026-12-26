@@ -40,6 +40,8 @@ class Model:
 class Page(Generic[T]):
     items: list[T]
     next_token: str | None = None
+    partial: bool = False
+    unreachable_nodes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,49 @@ class SandboxInfo(Model):
     volume_mounts: list[JSON] | None = wire("volumeMounts")
     fidelity: str | None = None
     downgrade_reason: str | None = wire("downgradeReason")
+    error_code: str | None = wire("errorCode")
+    error: str | None = None
+    failure_reason: str | None = wire("failureReason")
+
+
+@dataclass(frozen=True)
+class Secret(Model):
+    """Vault metadata; secret values are write-only."""
+
+    secret_id: str = field(metadata={"wire": "secretID"})
+    name: str
+    current_version: int = field(metadata={"wire": "currentVersion"})
+    metadata: dict[str, str]
+    created_at: str = field(metadata={"wire": "createdAt"})
+    updated_at: str = field(metadata={"wire": "updatedAt"})
+
+
+@dataclass(frozen=True)
+class ForkStepBranch(Model):
+    branch: int
+    sandbox_id: str | None = wire("sandboxID")
+    access_token: str | None = wire("accessToken", secret=True)
+    error: str | None = None
+    rolled_back: bool = field(default=False, metadata={"wire": "rolledBack"})
+
+
+@dataclass(frozen=True)
+class ForkStepResult:
+    source_sandbox_id: str
+    step: str | None
+    artifact_ref: str | None
+    created: int
+    failed: int
+    branches: list[ForkStepBranch]
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> Self:
+        try:
+            return cls(payload["sourceSandboxID"], payload.get("step"), payload.get("artifactRef"),
+                       payload["created"], payload["failed"],
+                       [ForkStepBranch.from_dict(item) for item in payload["branches"]])
+        except _PAYLOAD_ERRORS as exc:
+            raise ProtocolError("Malformed API response payload") from exc
 
 
 @dataclass(frozen=True)

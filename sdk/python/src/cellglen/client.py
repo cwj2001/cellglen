@@ -1,13 +1,27 @@
 from __future__ import annotations
 
+import time
 from typing import Any
 from urllib.parse import quote_plus, urlencode
 
 import httpx
 
 from ._http import HTTP, checkpoint_result, json_body, json_object
-from .models import BatchResult, Checkpoint, JSON, Page, PortToken, RestorePlan, SandboxInfo, TemplateInfo, Volume
-from .sandbox import Sandbox, present as _present, segment
+from .models import (
+    JSON,
+    BatchResult,
+    Checkpoint,
+    ForkStepResult,
+    Page,
+    PortToken,
+    RestorePlan,
+    SandboxInfo,
+    Secret,
+    TemplateInfo,
+    Volume,
+)
+from .sandbox import Sandbox, ready_deadline, ready_delay, sandbox_page, segment
+from .sandbox import present as _present
 
 
 class CellGlenClient:
@@ -28,11 +42,11 @@ class CellGlenClient:
     def close(self) -> None:
         self._http.client.close()
 
-    def create(self, template_id: str | None = None, *, timeout: int | None = None,
+    def create(self, template_id: str | None = None, *, image: str | None = None, timeout: int | None = None,
                 idempotency_key: str | None = None, respond_async: bool = False,
                 **options: Any) -> Sandbox:
         """Create a sandbox. Extra options use the server's exact JSON keys."""
-        body = {**options, **_present(templateID=template_id, timeout=timeout)}
+        body = {**options, **_present(templateID=template_id, image=image, timeout=timeout)}
         headers = _present(**{"Idempotency-Key": idempotency_key,
                               "Prefer": "respond-async" if respond_async else None})
         r = self._http.request("POST", "/v2/sandboxes", json=body, headers=headers,
@@ -48,16 +62,45 @@ class CellGlenClient:
         params = _present(limit=limit, nextToken=next_token, state=state, metadata=filters,
                           template=template, order=order, startedAfter=started_after)
         r = self._http.request("GET", "/v2/sandboxes", params=params)
-        return Page([SandboxInfo.from_dict(item) for item in json_body(r)], r.headers.get("X-Next-Token"))
+        return sandbox_page(r)
 
     def get(self, sandbox_id: str) -> SandboxInfo:
-        r = self._http.request("GET", f"/v2/sandboxes/{segment(sandbox_id)}")
+        return self._get(sandbox_id)
+
+    def _get(self, sandbox_id: str, deadline: float | None = None) -> SandboxInfo:
+        r = self._http.request("GET", f"/v2/sandboxes/{segment(sandbox_id)}", deadline=deadline)
         return SandboxInfo.from_dict(json_body(r))
 
+    def wait_ready(self, sandbox_id: str, *, timeout: float = 60.0, poll_interval: float = 0.5) -> SandboxInfo:
+        """Poll for running without waking a suspended sandbox or obtaining credentials."""
+        return self._wait_ready(sandbox_id, ready_deadline(timeout, poll_interval), poll_interval)
+
+    def _wait_ready(self, sandbox_id: str, deadline: float, poll_interval: float) -> SandboxInfo:
+        while True:
+            info = self._get(sandbox_id, deadline)
+            delay = ready_delay(info, deadline, poll_interval)
+            if delay is None:
+                return info
+            time.sleep(delay)
+
     def connect(self, sandbox_id: str, *, timeout: int | None = None) -> Sandbox:
+        return Sandbox(self, self._connect_info(sandbox_id, timeout=timeout))
+
+    def _connect_info(self, sandbox_id: str, *, timeout: int | None = None,
+                      deadline: float | None = None) -> SandboxInfo:
         r = self._http.request("POST", f"/v2/sandboxes/{segment(sandbox_id)}/connect",
-                                     json=_present(timeout=timeout))
-        return Sandbox(self, SandboxInfo.from_dict(json_body(r)))
+                               json=_present(timeout=timeout), deadline=deadline)
+        return SandboxInfo.from_dict(json_body(r))
+
+    def update_network(self, sandbox_id: str, *, allow_internet_access: bool | None = None,
+                       allow_out: list[str] | None = None, deny_out: list[str] | None = None,
+                       rules: dict[str, list[JSON]] | None = None, egress: JSON | None = None,
+                       operation_id: str | None = None) -> None:
+        """Replace the live policy. Omitted selectors and rules are cleared."""
+        body = _present(allow_internet_access=allow_internet_access, allowOut=allow_out,
+                        denyOut=deny_out, rules=rules, egress=egress)
+        headers = _present(**{"X-CellGlen-Operation-ID": operation_id})
+        self._http.request("PUT", f"/sandboxes/{segment(sandbox_id)}/network", json=body, headers=headers)
 
     def delete(self, sandbox_id: str) -> None:
         self._http.request("DELETE", f"/v2/sandboxes/{segment(sandbox_id)}")
@@ -77,6 +120,38 @@ class CellGlenClient:
                                      json=_present(count=count, timeout=timeout))
         return [SandboxInfo.from_dict(item["sandbox"]) if "sandbox" in item else item["error"]
                 for item in json_body(r)]
+
+    def fork_step(self, sandbox_id: str, step: str, *, count: int = 1, concurrency: int | None = None,
+                  rollback_on_error: bool | None = None, deterministic: JSON | None = None,
+                  timeout: float | None = None) -> ForkStepResult:
+        """Fork a named step. timeout limits the HTTP request, not the branch leases."""
+        path = f"/v2/sandboxes/{segment(sandbox_id)}/checkpoints/step/fork"
+        body = _present(step=step, count=count, concurrency=concurrency,
+                        rollbackOnError=rollback_on_error, deterministic=deterministic)
+        r = self._http.request("POST", path, json=body, **_present(timeout=timeout))
+        return ForkStepResult.from_dict(json_body(r))
+
+    def create_secret(self, name: str, value: str, *, metadata: dict[str, str] | None = None) -> Secret:
+        body = _present(name=name, value=value, metadata=metadata)
+        r = self._http.request("POST", "/secrets", json=body)
+        return Secret.from_dict(json_body(r))
+
+    def list_secrets(self, *, limit: int | None = None, next_token: str | None = None) -> Page[Secret]:
+        r = self._http.request("GET", "/secrets", params=_present(limit=limit, nextToken=next_token))
+        return Page([Secret.from_dict(item) for item in json_body(r)], r.headers.get("X-Next-Token"))
+
+    def get_secret(self, secret_id: str) -> Secret:
+        r = self._http.request("GET", f"/secrets/{segment(secret_id)}")
+        return Secret.from_dict(json_body(r))
+
+    def update_secret(self, secret_id: str, value: str, *, metadata: dict[str, str] | None = None) -> Secret:
+        """Rotate by ID or name. Omit metadata to preserve it or pass {} to clear it."""
+        r = self._http.request("POST", f"/secrets/{segment(secret_id)}",
+                               json=_present(value=value, metadata=metadata))
+        return Secret.from_dict(json_body(r))
+
+    def delete_secret(self, secret_id: str) -> None:
+        self._http.request("DELETE", f"/secrets/{segment(secret_id)}")
 
     def create_volume(self, name: str, size_mib: int, *, volume_id: str | None = None,
                        filesystem: str | None = None, labels: dict[str, str] | None = None,
