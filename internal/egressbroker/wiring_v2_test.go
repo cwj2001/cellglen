@@ -214,7 +214,7 @@ func TestBrokerUnixProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Dynamic rules always use 443; direct their TLS connections to the ephemeral test port.
-	b.dynamicTransport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+	b.dynamic.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
 	}
 	client := wiringGuest(t, b, DynamicRoute{Host: dynamicHost, ProviderRoute: "api", Headers: map[string][]byte{

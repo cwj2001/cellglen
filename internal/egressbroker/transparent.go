@@ -114,6 +114,8 @@ type compiledRoute struct {
 	requirePlaceholder  string
 	allowedMethods      []string
 	allowedPathPrefixes []string
+	allowWebSockets     bool
+	h1Client            *http.Client
 	transport           *http.Transport
 	client              *http.Client
 }
@@ -134,8 +136,7 @@ type Broker struct {
 	topologyProtected []netip.Prefix
 	resolver          IPResolver
 	dialDeps          dialDependencies
-	dynamicTransport  *http.Transport
-	dynamicClient     *http.Client
+	dynamic           dynamicPool
 	provider          CredentialProvider
 	streamProvider    CredentialProvider
 	ownedProvider     *RemoteCredentialProvider
@@ -210,37 +211,10 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 			return nil, err
 		}
 	}
-	dynamicTransport := &http.Transport{
-		Proxy: nil, // Never read HTTP_PROXY/HTTPS_PROXY environment variables.
-		DialContext: newDynamicDialer(
-			hardDeny,
-			extraProtected,
-			len(norm.DynamicAllowedPrivateCIDRs) > 0,
-			norm.DynamicAllowedPrivateCIDRs,
-			opts.Resolver,
-			dialTimeout,
-			b.dialDeps,
-		),
-		// Disable connection reuse (both HTTP/1.1 keep-alive and HTTP/2 pooling)
-		// on the shared dynamic transport so per-sandbox denyOut checks in
-		// newDynamicDialer are enforced on every upstream request without
-		// cross-sandbox connection pooling bypasses.
-		DisableKeepAlives:     true,
-		ForceAttemptHTTP2:     false,
-		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
-		DisableCompression:    true,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: respHeaderTimeout,
-		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: false,
-			RootCAs:            dynamicRootCAs,
-		},
-	}
-	dynamicClient := &http.Client{
-		Transport:     dynamicTransport,
-		CheckRedirect: refuseRedirect,
-	}
+	b.dynamic.roots = dynamicRootCAs
+	b.dynamic.dial = newDynamicDialer(hardDeny, extraProtected,
+		len(norm.DynamicAllowedPrivateCIDRs) > 0, norm.DynamicAllowedPrivateCIDRs,
+		opts.Resolver, dialTimeout, b.dialDeps)
 	provider := opts.CredentialProvider
 	var ownedProvider *RemoteCredentialProvider
 	if provider == nil && norm.CredentialProvider != nil {
@@ -258,8 +232,6 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 	if clusterID == "" {
 		clusterID = opts.NodeID
 	}
-	b.dynamicTransport = dynamicTransport
-	b.dynamicClient = dynamicClient
 	b.provider = provider
 	b.streamProvider = opts.StreamCredentialProvider
 	b.ownedProvider = ownedProvider
@@ -445,9 +417,6 @@ func (b *Broker) Close() {
 		b.closeRouteIdleConnections()
 		b.retiredTransports = nil
 		b.routeMu.Unlock()
-		if b.dynamicTransport != nil {
-			b.dynamicTransport.CloseIdleConnections()
-		}
 	})
 }
 
@@ -552,9 +521,13 @@ func (s *slotLeafSigner) Sign(random io.Reader, digest []byte, opts crypto.Signe
 // CA. Missing or ungranted SNIs abort the TLS handshake immediately with
 // ErrRouteDenied and emit a non-secret deny audit event.
 func (b *Broker) TLSConfigForSlot(handshakeAuth Authorizer) *tls.Config {
+	protos := []string{"http/1.1"}
+	if b.cfg.EnableDynamicHTTP2 {
+		protos = []string{"h2", "http/1.1"}
+	}
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
-		NextProtos: []string{"http/1.1"},
+		NextProtos: protos,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			sanitizedSNI := SanitizeAuditHost(hello.ServerName)
 			abortHandshake := func(grant AuthGrant, host, reason string) (*tls.Config, error) {
@@ -610,7 +583,7 @@ func (b *Broker) TLSConfigForSlot(handshakeAuth Authorizer) *tls.Config {
 					Leaf:        leaf.Leaf,
 					PrivateKey:  &slotLeafSigner{ca: grant.CA, leaf: leaf},
 				}},
-				NextProtos: []string{"http/1.1"},
+				NextProtos: protos,
 			}, nil
 		},
 	}
@@ -790,6 +763,51 @@ func (b *Broker) expectedPlaceholder(route *compiledRoute, grantPlaceholders map
 	return "", false
 }
 
+func (b *Broker) matchesPlaceholder(route *compiledRoute, h http.Header, grant AuthGrant) bool {
+	ph, required := b.expectedPlaceholder(route, grant.Placeholders)
+	if !required {
+		return true
+	}
+	values := headerValuesCaseInsensitive(h, route.headerName)
+	return ph != "" && len(values) == 1 &&
+		subtle.ConstantTimeCompare([]byte(values[0]), []byte(route.headerPrefix+ph)) == 1
+}
+
+// A single granted route retains the original order of path, exfiltration and
+// placeholder checks. For shared origins, disambiguate before applying policy.
+func (b *Broker) selectRoute(candidates []*compiledRoute, h http.Header, grant AuthGrant) (*compiledRoute, bool, string) {
+	var first, matched *compiledRoute
+	granted, matches := 0, 0
+	for _, route := range candidates {
+		if !slices.Contains(grant.AllowedRoutes, route.name) {
+			continue
+		}
+		granted++
+		if granted == 1 {
+			first = route
+			continue
+		}
+		if granted == 2 && b.matchesPlaceholder(first, h, grant) {
+			matched, matches = first, 1
+		}
+		if b.matchesPlaceholder(route, h, grant) {
+			matched = route
+			matches++
+		}
+	}
+	if granted < 2 {
+		return first, false, ""
+	}
+	switch matches {
+	case 0:
+		return nil, false, "placeholder_mismatch"
+	case 1:
+		return matched, true, ""
+	default:
+		return nil, false, "ambiguous_placeholder"
+	}
+}
+
 // containsCrossRoutePlaceholder reports whether any request header, raw query,
 // decoded query key/value, or decoded path contains a placeholder belonging to
 // a different credential route granted to this sandbox.
@@ -953,8 +971,13 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	table := b.table.Load()
-	route, ok := table.routesByHostPort[hostPortKey{host: sni, port: reqPort}]
-	staticGranted := ok && slices.Contains(grant.AllowedRoutes, route.name)
+	candidates := table.routesByHostPort[hostPortKey{host: sni, port: reqPort}]
+	route, verified, reason := b.selectRoute(candidates, r.Header, grant)
+	if reason != "" {
+		deny(http.StatusForbidden, reason, "egress broker requires exactly one matching placeholder")
+		return
+	}
+	staticGranted := route != nil
 	var dynRoute DynamicRoute
 	var dynGranted bool
 	if !staticGranted {
@@ -1017,18 +1040,17 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 	}
 
 	// 7. Target placeholder verification (static RequirePlaceholder or per-sandbox cg_ph_...).
-	if staticGranted {
-		if expectedPh, required := b.expectedPlaceholder(route, grant.Placeholders); required {
-			if expectedPh == "" {
-				deny(http.StatusForbidden, "placeholder_mismatch", "egress broker placeholder required")
-				return
-			}
-			wantVal := route.headerPrefix + expectedPh
-			vals := headerValuesCaseInsensitive(r.Header, route.headerName)
-			if len(vals) != 1 || subtle.ConstantTimeCompare([]byte(vals[0]), []byte(wantVal)) != 1 {
-				deny(http.StatusForbidden, "placeholder_mismatch", "egress broker placeholder mismatch")
-				return
-			}
+	if staticGranted && !verified && !b.matchesPlaceholder(route, r.Header, grant) {
+		deny(http.StatusForbidden, "placeholder_mismatch", "egress broker placeholder mismatch")
+		return
+	}
+
+	ws := isWebSocketUpgrade(r)
+	_, wantsUpgrade := connectionListedHeaders(r.Header)["upgrade"]
+	if wantsUpgrade || len(r.Header.Values("Upgrade")) != 0 {
+		if !ws || staticGranted && !route.allowWebSockets || !staticGranted && !b.cfg.AllowDynamicWebSockets {
+			deny(http.StatusForbidden, "upgrade_denied", "egress broker protocol upgrade not permitted")
+			return
 		}
 	}
 
@@ -1096,9 +1118,11 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 
 	// 10. Resolve only the winning route's credential, never a guest-selected header.
 	redactSecrets := make([]string, 0, 2*(len(dynRoute.Headers)+1))
-	recordHeader := func(val string) {
-		redactSecrets = append(redactSecrets, val)
-		if _, tok, ok := strings.Cut(val, " "); ok && len(tok) >= 8 {
+	recordHeader := func(val string, minLen int) {
+		if len(val) >= minLen {
+			redactSecrets = append(redactSecrets, val)
+		}
+		if _, tok, ok := strings.Cut(val, " "); ok && len(tok) >= minLen {
 			redactSecrets = append(redactSecrets, tok)
 		}
 	}
@@ -1111,7 +1135,7 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		}
 		injectName, injectValue = route.headerName, string(secret)
 		clear(secret)
-		redactSecrets = append(redactSecrets, injectValue)
+		recordHeader(injectValue, MinStaticRedactSecretBytes)
 	} else if staticGranted && !route.secretless || !staticGranted && dynRoute.ProviderRoute != "" {
 		provider := b.provider
 		if staticGranted && route.fromStream && b.streamProvider != nil {
@@ -1139,7 +1163,7 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		}
 		injectName, injectValue = cred.HeaderName, string(cred.HeaderValue)
 		clear(cred.HeaderValue)
-		recordHeader(injectValue)
+		recordHeader(injectValue, MinStaticRedactSecretBytes)
 	}
 
 	var client *http.Client
@@ -1149,6 +1173,9 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 			outReq.Header.Set(injectName, route.headerPrefix+injectValue)
 		}
 		client = route.client
+		if ws {
+			client = route.h1Client
+		}
 	} else {
 		stripSet := make(map[string]struct{}, len(dynRoute.Headers)+1)
 		if injectName != "" {
@@ -1161,16 +1188,35 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		for k, v := range dynRoute.Headers {
 			val := string(v)
 			outReq.Header.Set(k, val)
-			recordHeader(val)
+			if dynRoute.SecretHeaders == nil || slices.Contains(dynRoute.SecretHeaders, strings.ToLower(k)) {
+				recordHeader(val, MinDynamicRedactSecretBytes)
+			}
 		}
 		if injectName != "" {
 			outReq.Header.Set(injectName, injectValue)
 		}
-		client = b.dynamicClient
+		entry := b.dynamicClientFor(grant)
+		if entry == nil {
+			deny(http.StatusForbidden, "revoked", "egress broker authorization revoked")
+			return
+		}
+		defer entry.release()
+		client = entry.httpClient
+		if ws {
+			client = entry.h1Client
+		}
 	}
-	// DisableCompression prevents the transport adding gzip, not a guest requesting it.
-	outReq.Header.Del("Accept-Encoding")
 	defer clear(redactSecrets)
+	redactSecrets = boundedRedactionPatterns(redactSecrets)
+	if ws {
+		setWebSocketUpgrade(outReq.Header)
+	}
+	// Transport.DisableCompression alone does not filter guest preferences.
+	if len(redactSecrets) != 0 && r.Method != http.MethodHead && !b.cfg.AllowCompressedUpstream {
+		outReq.Header.Del("Accept-Encoding")
+	} else {
+		filterAcceptEncoding(outReq.Header)
+	}
 
 	resp, cancelUpstream, err := b.doUpstream(client, outReq)
 	if err != nil {
@@ -1197,48 +1243,51 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 	if cancelUpstream != nil {
 		defer cancelUpstream()
 	}
-	defer resp.Body.Close()
-
-	// Ensure cancellation aborts any blocked read on resp.Body immediately.
-	stopBodyClose := context.AfterFunc(reqCtx, func() {
-		_ = resp.Body.Close()
-	})
+	allow := func() {
+		ev := audit
+		ev.Status, ev.UpstreamStatus = resp.StatusCode, resp.StatusCode
+		ev.Verdict, ev.Reason = "allow", "allowed"
+		b.emitAudit(ev)
+	}
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		upstream, ok := resp.Body.(io.ReadWriteCloser)
+		if !ws || !ok || len(resp.Header.Values("Upgrade")) != 1 || !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") {
+			_ = resp.Body.Close()
+			deny(http.StatusBadGateway, "upstream_error", "egress broker invalid upstream upgrade")
+			return
+		}
+		headers := make(http.Header)
+		copyFilteredHeaders(headers, resp.Header, "")
+		redactHeaders(headers, redactSecrets)
+		if err := relayWebSocket(reqCtx, w, upstream, headers, allow); err != nil {
+			deny(http.StatusBadGateway, "upstream_error", "egress broker upgrade unavailable")
+		}
+		return
+	}
+	closeBody := sync.OnceFunc(func() { _ = resp.Body.Close() })
+	defer closeBody()
+	stopBodyClose := context.AfterFunc(reqCtx, closeBody)
 	defer stopBodyClose()
 
 	redactBody := len(redactSecrets) > 0 && r.Method != http.MethodHead && resp.StatusCode >= 200 &&
 		resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified
+	var encoding string
 	if redactBody {
-		// An upstream can still send an unsolicited encoding. Never relay opaque
-		// bytes that the plaintext redactor cannot inspect.
-		for _, encoding := range resp.Header.Values("Content-Encoding") {
-			if encoding != "" && !strings.EqualFold(encoding, "identity") {
-				deny(http.StatusBadGateway, "upstream_encoding_error", "egress broker unsupported upstream encoding")
-				return
-			}
+		var allowed bool
+		encoding, allowed = upstreamEncoding(resp.Header, b.cfg.AllowCompressedUpstream)
+		if !allowed {
+			deny(http.StatusBadGateway, "upstream_error", "egress broker unsupported upstream encoding")
+			return
 		}
 	}
 	copyFilteredHeaders(w.Header(), resp.Header, "")
 	if redactBody {
-		// Replacing an echoed credential can change the length of a streamed body.
+		w.Header().Del("Content-Encoding")
 		w.Header().Del("Content-Length")
 	}
-	for _, secret := range redactSecrets {
-		if secret == "" {
-			continue
-		}
-		for _, values := range w.Header() {
-			for i, value := range values {
-				values[i] = strings.ReplaceAll(value, secret, "[REDACTED]")
-			}
-		}
-	}
+	redactHeaders(w.Header(), redactSecrets)
 	w.WriteHeader(resp.StatusCode)
-	allowEv := audit
-	allowEv.Status = resp.StatusCode
-	allowEv.UpstreamStatus = resp.StatusCode
-	allowEv.Verdict = "allow"
-	allowEv.Reason = "allowed"
-	b.emitAudit(allowEv)
+	allow()
 
 	abortStream := func(reason string) {
 		ev := audit
@@ -1264,9 +1313,24 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 	}
 
 	if resp.Body == http.NoBody {
+		if encoding != "" {
+			abortStream("upstream_error")
+		}
 		return
 	}
-	streamReader := RedactingReader(resp.Body, redactSecrets, "[REDACTED]")
+	var streamReader io.Reader = resp.Body
+	if encoding != "" {
+		decoder, err := b.decompress(resp.Body, encoding)
+		if err != nil {
+			checkStreamAbort()
+			abortStream("upstream_error")
+		}
+		defer decoder.Close()
+		streamReader = decoder
+	}
+	if redactBody {
+		streamReader = newRedactingReader(streamReader, redactSecrets, "[REDACTED]")
+	}
 	if rr, ok := streamReader.(*redactingReader); ok {
 		// A revoked or disconnected stream may never reach the reader's EOF cleanup.
 		defer func() {

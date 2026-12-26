@@ -27,22 +27,25 @@ import (
 )
 
 const (
-	DefaultMaxInFlightPerSlot     = 16
-	MaxAllowedInFlightPerSlot     = 64
-	DefaultMaxRequestBodyBytes    = 10 << 20 // 10 MiB
-	MaxAllowedRequestBodyBytes    = 64 << 20 // 64 MiB
-	DefaultUpstreamTimeoutSeconds = 30
-	MaxUpstreamTimeoutSeconds     = 300
-	MaxSecretBytes                = 16 << 10 // 16 KiB
-	MaxCABundleBytes              = 1 << 20  // 1 MiB
-	MaxAllowedPathPrefixes        = 64
-	MaxPathPrefixLength           = 512
-	MaxAllowedPrivateCIDRs        = 16
-	MaxProtectedPrefixes          = 256
-	MaxHeaderNameLength           = 128
-	MaxHeaderPrefixLength         = 128
-	MaxPlaceholderLength          = 256
-	PlaceholderPrefix             = "cg_ph_"
+	DefaultMaxInFlightPerSlot       = 16
+	MaxAllowedInFlightPerSlot       = 64
+	DefaultMaxRequestBodyBytes      = 10 << 20 // 10 MiB
+	MaxAllowedRequestBodyBytes      = 64 << 20 // 64 MiB
+	DefaultUpstreamTimeoutSeconds   = 30
+	DefaultMaxDecompressedBodyBytes = 32 << 20
+	MaxAllowedDecompressedBodyBytes = 128 << 20
+	DefaultMaxDecompressionRatio    = 64
+	MaxUpstreamTimeoutSeconds       = 300
+	MaxSecretBytes                  = 16 << 10 // 16 KiB
+	MaxCABundleBytes                = 1 << 20  // 1 MiB
+	MaxAllowedPathPrefixes          = 64
+	MaxPathPrefixLength             = 512
+	MaxAllowedPrivateCIDRs          = 16
+	MaxProtectedPrefixes            = 256
+	MaxHeaderNameLength             = 128
+	MaxHeaderPrefixLength           = 128
+	MaxPlaceholderLength            = 256
+	PlaceholderPrefix               = "cg_ph_"
 )
 
 // Config declares the node's operator-owned credential broker routes and bounds.
@@ -57,6 +60,11 @@ type Config struct {
 	ProtectedPrefixes          []netip.Prefix                  `json:"protectedPrefixes,omitempty"`
 	DynamicCAFile              string                          `json:"dynamicCAFile,omitempty"`
 	DynamicAllowedPrivateCIDRs []netip.Prefix                  `json:"dynamicAllowedPrivateCIDRs,omitempty"`
+	EnableDynamicHTTP2         bool                            `json:"enableDynamicHTTP2,omitempty"`
+	AllowDynamicWebSockets     bool                            `json:"allowDynamicWebSockets,omitempty"`
+	AllowCompressedUpstream    bool                            `json:"allowCompressedUpstream,omitempty"`
+	MaxDecompressedBodyBytes   int64                           `json:"maxDecompressedBodyBytes,omitempty"`
+	MaxDecompressionRatio      int                             `json:"maxDecompressionRatio,omitempty"`
 }
 
 // CredentialRouteConfig declares one named transparent HTTPS upstream
@@ -73,6 +81,7 @@ type CredentialRouteConfig struct {
 	RequirePlaceholder   string         `json:"requirePlaceholder,omitempty"`
 	AllowedMethods       []string       `json:"allowedMethods,omitempty"`
 	AllowedPathPrefixes  []string       `json:"allowedPathPrefixes,omitempty"`
+	AllowWebSockets      bool           `json:"allowWebSockets,omitempty"`
 	CAFile               string         `json:"caFile,omitempty"`
 	CAPEM                string         `json:"caPem,omitempty"`
 	AllowPrivateUpstream bool           `json:"allowPrivateUpstream,omitempty"`
@@ -336,7 +345,9 @@ func NormalizeConfig(cfg Config) (Config, error) {
 
 func normalizeConfig(cfg Config, opts Options) (Config, error) {
 	hasProvider := cfg.CredentialProvider != nil || opts.CredentialProvider != nil
-	hasDynamicOpts := cfg.DynamicCAFile != "" || len(cfg.DynamicAllowedPrivateCIDRs) > 0 || hasProvider
+	hasDynamicOpts := cfg.DynamicCAFile != "" || len(cfg.DynamicAllowedPrivateCIDRs) > 0 || hasProvider ||
+		cfg.EnableDynamicHTTP2 || cfg.AllowDynamicWebSockets || cfg.AllowCompressedUpstream ||
+		cfg.MaxDecompressedBodyBytes != 0 || cfg.MaxDecompressionRatio != 0
 	if !opts.AllowEmptyRoutes && !hasDynamicOpts && len(cfg.Routes) == 0 {
 		return Config{}, errors.New("egressBroker requires at least one credential route")
 	}
@@ -351,6 +362,18 @@ func normalizeConfig(cfg Config, opts Options) (Config, error) {
 	}
 	if cfg.MaxRequestBodyBytes < 1 || cfg.MaxRequestBodyBytes > MaxAllowedRequestBodyBytes {
 		return Config{}, fmt.Errorf("maxRequestBodyBytes must be within 1..%d", MaxAllowedRequestBodyBytes)
+	}
+	if cfg.MaxDecompressedBodyBytes == 0 {
+		cfg.MaxDecompressedBodyBytes = DefaultMaxDecompressedBodyBytes
+	}
+	if cfg.MaxDecompressedBodyBytes < 1 || cfg.MaxDecompressedBodyBytes > MaxAllowedDecompressedBodyBytes {
+		return Config{}, fmt.Errorf("maxDecompressedBodyBytes must be within 1..%d", MaxAllowedDecompressedBodyBytes)
+	}
+	if cfg.MaxDecompressionRatio == 0 {
+		cfg.MaxDecompressionRatio = DefaultMaxDecompressionRatio
+	}
+	if cfg.MaxDecompressionRatio < 1 {
+		return Config{}, errors.New("maxDecompressionRatio must be positive")
 	}
 	if cfg.UpstreamTimeoutSeconds == 0 {
 		cfg.UpstreamTimeoutSeconds = DefaultUpstreamTimeoutSeconds
@@ -398,7 +421,7 @@ func normalizeCredentialRoutes(input []CredentialRouteConfig, hasProvider bool) 
 		return nil, fmt.Errorf("egressBroker routes exceed limit (%d)", egress.MaxCredentialRoutes)
 	}
 	seenNames := make(map[string]struct{}, len(input))
-	seenOrigin := make(map[hostPortKey]struct{}, len(input))
+	shareable := make(map[hostPortKey]bool, len(input))
 	seenStaticPlaceholder := make(map[string]struct{}, len(input))
 	routes := make([]CredentialRouteConfig, 0, len(input))
 	for _, r := range input {
@@ -416,10 +439,13 @@ func normalizeCredentialRoutes(input []CredentialRouteConfig, hasProvider bool) 
 			return nil, err
 		}
 		key := hostPortKey{host: origin.host, port: origin.portNum}
-		if _, dup := seenOrigin[key]; dup {
-			return nil, errors.New("duplicate credential route origin host and port")
+		hasPlaceholder := r.RequirePlaceholder != "" || r.EnvVar != ""
+		if prev, dup := shareable[key]; dup && (!prev || !hasPlaceholder) {
+			return nil, errors.New("shared credential route origin requires a placeholder on every route")
 		}
-		seenOrigin[key] = struct{}{}
+		// Static placeholders are globally unique (even across header names);
+		// env-only routes receive fresh, independent per-sandbox values.
+		shareable[key] = hasPlaceholder
 
 		switch {
 		case r.Secretless:

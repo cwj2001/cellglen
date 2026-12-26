@@ -157,8 +157,8 @@ func TestDynamicRouteTransparentTLSInjectionAndPrecedence(t *testing.T) {
 	defer b.Close()
 
 	// Route dynamic client to our local test TLS upstream (package-internal test wiring).
-	b.dynamicTransport.TLSClientConfig.RootCAs = pool
-	b.dynamicTransport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+	b.dynamic.roots = pool
+	b.dynamic.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", strconv.Itoa(int(upstreamPort))))
 	}
 
@@ -256,23 +256,5 @@ func TestDynamicRouteTransparentTLSInjectionAndPrecedence(t *testing.T) {
 		if strings.Contains(string(rawAudit), leaked) {
 			t.Fatalf("audit leaked secret %q: %s", leaked, rawAudit)
 		}
-	}
-}
-
-func TestDynamicTransportDisablesConnectionReuse(t *testing.T) {
-	b, err := NewBroker(Config{}, Options{AllowEmptyRoutes: true, NodeID: "node-1"})
-	if err != nil {
-		t.Fatalf("NewBroker failed: %v", err)
-	}
-	defer b.Close()
-
-	if !b.dynamicTransport.DisableKeepAlives {
-		t.Fatal("dynamicTransport.DisableKeepAlives must be true to prevent cross-sandbox denyOut bypass")
-	}
-	if b.dynamicTransport.ForceAttemptHTTP2 {
-		t.Fatal("dynamicTransport.ForceAttemptHTTP2 must be false to prevent cross-sandbox H2 connection pooling")
-	}
-	if b.dynamicTransport.TLSNextProto == nil || len(b.dynamicTransport.TLSNextProto) != 0 {
-		t.Fatalf("dynamicTransport.TLSNextProto must be empty non-nil map, got %v", b.dynamicTransport.TLSNextProto)
 	}
 }

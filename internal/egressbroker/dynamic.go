@@ -10,9 +10,12 @@ import (
 )
 
 const (
-	MaxDynamicRoutes         = egress.MaxBrokerHosts
-	MaxDynamicHeadersPerHost = 16
-	MaxDynamicHeaderValBytes = MaxSecretBytes
+	MaxDynamicRoutes            = egress.MaxBrokerHosts
+	MaxDynamicHeadersPerHost    = 16
+	MaxDynamicHeaderValBytes    = MaxSecretBytes
+	MinStaticRedactSecretBytes  = 4
+	MinDynamicRedactSecretBytes = 8
+	MaxRedactPatternsPerRoute   = 32
 )
 
 // DynamicRoute defines one RAM-only per-sandbox E2B network.rules transform
@@ -24,6 +27,10 @@ type DynamicRoute struct {
 	Port          uint16            `json:"port,omitempty"`
 	ProviderRoute string            `json:"providerRoute,omitempty"`
 	Headers       map[string][]byte `json:"headers,omitempty"`
+	// Omit only nil (legacy envelopes redact all). An explicit [] means
+	// this route has no secret headers and must survive a seal/open cycle.
+	SecretHeaders   []string `json:"secretHeaders,omitzero"`
+	AllowWebSockets bool     `json:"allowWebSockets,omitempty"`
 }
 
 // ValidateDynamicRoutes validates and returns a canonical deep copy of routes.
@@ -80,7 +87,9 @@ func normalizeDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
 			headers = make(map[string][]byte, len(r.Headers))
 		}
 		for rawName, rawVal := range r.Headers {
-			if !validHeaderToken(rawName) {
+			// A configured dynamic credential is distinct from a guest's
+			// hop-by-hop proxy header, which is never copied from the guest.
+			if !validHeaderToken(rawName) && !strings.EqualFold(rawName, "Proxy-Authorization") {
 				return nil, errors.New("invalid or forbidden header name in dynamic network rule")
 			}
 			lowerName := strings.ToLower(rawName)
@@ -103,6 +112,19 @@ func normalizeDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
 			}
 			headers[rawName] = slices.Clone(rawVal)
 		}
+		if len(r.SecretHeaders) > MaxDynamicHeadersPerHost {
+			return nil, errors.New("too many secret headers in dynamic network rule")
+		}
+		r.SecretHeaders = slices.Clone(r.SecretHeaders)
+		for i, name := range r.SecretHeaders {
+			name = strings.ToLower(name)
+			if _, ok := seenHeader[name]; !ok {
+				return nil, errors.New("unknown secret header in dynamic network rule")
+			}
+			r.SecretHeaders[i] = name
+		}
+		slices.Sort(r.SecretHeaders)
+		r.SecretHeaders = slices.Compact(r.SecretHeaders)
 		r.Host, r.Port, r.Headers = host, port, headers
 		out = append(out, r)
 	}
@@ -128,6 +150,7 @@ func CloneDynamicRoutes(routes []DynamicRoute) []DynamicRoute {
 	}
 	out := slices.Clone(routes)
 	for i, r := range routes {
+		out[i].SecretHeaders = slices.Clone(r.SecretHeaders)
 		if r.Headers == nil {
 			continue
 		}

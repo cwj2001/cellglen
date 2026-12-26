@@ -2,10 +2,35 @@ package egressbroker
 
 import (
 	"io"
+	"net/http"
 	"slices"
+	"strings"
 )
 
 const redactReadSize = 32 << 10
+
+// Both response headers and the body use the same longest-first, distinct
+// patterns. Sort ties so a route at the cap is independent of map iteration.
+func boundedRedactionPatterns(values []string) []string {
+	slices.SortFunc(values, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+	values = slices.Compact(values)
+	return values[:min(len(values), MaxRedactPatternsPerRoute)]
+}
+
+func redactHeaders(h http.Header, secrets []string) {
+	for _, secret := range secrets {
+		for _, values := range h {
+			for i, value := range values {
+				values[i] = strings.ReplaceAll(value, secret, "[REDACTED]")
+			}
+		}
+	}
+}
 
 // RedactingReader replaces the leftmost non-overlapping occurrences of secrets
 // in r, choosing the longest match at each position. It ignores empty secrets
@@ -26,6 +51,10 @@ func RedactingReader(r io.Reader, secrets []string, replacement string) io.Reade
 		return r
 	}
 	slices.SortFunc(patterns, func(a, b string) int { return len(b) - len(a) })
+	return newRedactingReader(r, patterns, replacement)
+}
+
+func newRedactingReader(r io.Reader, patterns []string, replacement string) *redactingReader {
 	return &redactingReader{
 		src:         r,
 		secrets:     patterns,

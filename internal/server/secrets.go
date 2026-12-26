@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -147,11 +148,11 @@ func extractNetworkRules(networkRaw json.RawMessage) (stripped json.RawMessage, 
 // rawVal using vault, returning a freshly allocated byte slice that the caller
 // MUST clear() on retirement. Unknown secrets or unsupported ${e2b.<other>...}
 // placeholders fail closed without leaking values.
-func expandSecretPlaceholders(ctx context.Context, vault *secretVault, rawVal string) ([]byte, error) {
+func expandSecretPlaceholders(ctx context.Context, vault *secretVault, rawVal string) ([]byte, bool, error) {
 	const secretPrefix = "${e2b.secrets."
 	const genericPrefix = "${e2b."
 	if !strings.Contains(rawVal, genericPrefix) {
-		return []byte(rawVal), nil
+		return []byte(rawVal), false, nil
 	}
 	var buf bytes.Buffer
 	rest := rawVal
@@ -166,42 +167,50 @@ func expandSecretPlaceholders(ctx context.Context, vault *secretVault, rawVal st
 		end := strings.IndexByte(rest, '}')
 		if end < 0 {
 			clear(buf.Bytes())
-			return nil, errors.New("malformed placeholder in network.rules")
+			return nil, false, errors.New("malformed placeholder in network.rules")
 		}
 		expr := rest[:end+1]
 		rest = rest[end+1:]
 		if !strings.HasPrefix(expr, secretPrefix) {
 			clear(buf.Bytes())
-			return nil, errors.New("unsupported placeholder in network.rules")
+			return nil, false, errors.New("unsupported placeholder in network.rules")
 		}
 		secretName := expr[len(secretPrefix) : len(expr)-1]
 		if secretName == "" {
 			clear(buf.Bytes())
-			return nil, errors.New("empty secret name in network.rules")
+			return nil, false, errors.New("empty secret name in network.rules")
 		}
 		if vault == nil {
 			clear(buf.Bytes())
-			return nil, errors.New("secret store unavailable")
+			return nil, false, errors.New("secret store unavailable")
 		}
 		secretVal, err := vault.Resolve(ctx, secretName)
 		if err != nil {
 			clear(buf.Bytes())
 			if errors.Is(err, errSecretNotFound) {
-				return nil, errors.New("unknown secret referenced in network.rules")
+				return nil, false, errors.New("unknown secret referenced in network.rules")
 			}
-			return nil, errors.New("secret resolution failed")
+			return nil, false, errors.New("secret resolution failed")
 		}
 		buf.Write(secretVal)
 		clear(secretVal)
 		if buf.Len() > egressbroker.MaxDynamicHeaderValBytes {
 			clear(buf.Bytes())
-			return nil, errors.New("resolved header value exceeds maximum length")
+			return nil, false, errors.New("resolved header value exceeds maximum length")
 		}
 	}
 	out := make([]byte, buf.Len())
 	copy(out, buf.Bytes())
 	clear(buf.Bytes())
-	return out, nil
+	return out, true, nil
+}
+
+func credentialHeader(name string) bool {
+	switch name {
+	case "authorization", "proxy-authorization", "x-api-key", "x-auth-token", "api-key", "cookie":
+		return true
+	}
+	return false
 }
 
 // resolveNetworkRules resolves all secret placeholders in rules into validated
@@ -217,12 +226,13 @@ func (s *sandboxGateway) resolveNetworkRules(ctx context.Context, rules map[stri
 	for host, ruleList := range rules {
 		headers := make(map[string][]byte)
 		lowerKey := make(map[string]string)
+		secretHeaders := []string{}
 		for _, rule := range ruleList {
 			if rule.Transform == nil {
 				continue
 			}
 			for rawName, rawVal := range rule.Transform.Headers {
-				expanded, err := expandSecretPlaceholders(ctx, s.secrets, rawVal)
+				expanded, hasSecret, err := expandSecretPlaceholders(ctx, s.secrets, rawVal)
 				if err != nil {
 					for _, v := range headers {
 						clear(v)
@@ -234,15 +244,22 @@ func (s *sandboxGateway) resolveNetworkRules(ctx context.Context, rules map[stri
 				if prevName, exists := lowerKey[ln]; exists {
 					clear(headers[prevName])
 					delete(headers, prevName)
+					if i := slices.Index(secretHeaders, ln); i >= 0 {
+						secretHeaders = slices.Delete(secretHeaders, i, i+1)
+					}
+				}
+				if hasSecret || credentialHeader(ln) {
+					secretHeaders = append(secretHeaders, ln)
 				}
 				lowerKey[ln] = rawName
 				headers[rawName] = expanded
 			}
 		}
 		routes = append(routes, egressbroker.DynamicRoute{
-			Host:    host,
-			Port:    443,
-			Headers: headers,
+			Host:          host,
+			Port:          443,
+			Headers:       headers,
+			SecretHeaders: secretHeaders,
 		})
 	}
 	validated, err := egressbroker.ValidateDynamicRoutes(routes)

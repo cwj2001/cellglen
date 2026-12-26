@@ -47,6 +47,11 @@ func writeSecretFile(t *testing.T, dir, name, content string, mode os.FileMode) 
 // dir with mode 0644 and returning (server, port, caFilePath).
 func startDomainTLSUpstream(t *testing.T, dir, caName string, hosts []string, handler http.Handler) (*httptest.Server, uint16, string) {
 	t.Helper()
+	return startProtocolUpstream(t, dir, caName, hosts, handler, false)
+}
+
+func startProtocolUpstream(t *testing.T, dir, caName string, hosts []string, handler http.Handler, h2 bool) (*httptest.Server, uint16, string) {
+	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -93,6 +98,7 @@ func startDomainTLSUpstream(t *testing.T, dir, caName string, hosts []string, ha
 		t.Fatal(err)
 	}
 	srv := httptest.NewUnstartedServer(handler)
+	srv.EnableHTTP2 = h2
 	srv.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		Certificates: []tls.Certificate{{
@@ -384,7 +390,7 @@ func TestBrokerHardProtectionAppliesToStaticAndDynamicDials(t *testing.T) {
 		tr   *http.Transport
 	}{
 		{"static", b.table.Load().routes["api"].transport},
-		{"dynamic", b.dynamicTransport},
+		{"dynamic", b.dynamicClientFor(AuthGrant{SandboxID: "test"}).httpClient.Transport.(*http.Transport)},
 	} {
 		t.Run(transport.name, func(t *testing.T) {
 			for _, tc := range []struct {
