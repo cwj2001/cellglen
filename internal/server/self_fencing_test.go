@@ -90,6 +90,63 @@ func (s failingTombstoneRegistry) IsIncarnationTombstoned(ctx context.Context, i
 	return s.NodeRegistryStore.IsIncarnationTombstoned(ctx, id, incarnation)
 }
 
+func TestBootHeartbeatChecksMatchingOwnerOnStaleReplica(t *testing.T) {
+	for _, action := range []string{"fence", "remove"} {
+		t.Run(action, func(t *testing.T) {
+			var unavailable atomic.Bool
+			ca := newControllerCA(t)
+			f := cleanupController(t, ca, func(s *Server) {
+				s.directory.cfg.Store = failingTombstoneRegistry{s.directory.cfg.Store, &unavailable}
+			})
+			n := cleanupRegister(t, f, "node-1", "boot-1", "https://node.example", 0)
+			client := controllerHTTPClient(t, ca.identity(t, n.NodeID), n.NodeID)
+			d := f.app.router
+			d.mu.Lock()
+			node := d.byID[n.NodeID]
+			node.config.CPUCount, node.config.MemoryMB, node.config.DiskSizeMB = 1, 128, 256
+			node.config.TemplateID, node.capabilityObserved = "test", true
+			d.mu.Unlock()
+			body, err := json.Marshal(core.NodeHeartbeat{
+				ID: n.NodeID, Incarnation: n.Incarnation, TemplateID: "test", CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			headers := map[string]string{
+				nodeagent.HeaderClusterID: f.app.cfg.ClusterID, nodeagent.HeaderNodeID: n.NodeID,
+				nodeagent.HeaderIncarnation: n.Incarnation, nodeagent.HeaderGeneration: "0",
+			}
+			post := func(want int) []byte {
+				t.Helper()
+				return cleanupRequest(t, client, http.MethodPost, f.server.URL+"/internal/nodes/heartbeat", string(body), headers, want)
+			}
+			unavailable.Store(true)
+			post(http.StatusOK) // Steady-state heartbeats do not need the registry.
+			headers[nodeagent.HeaderBootVerify] = "1"
+			post(http.StatusServiceUnavailable)
+			unavailable.Store(false)
+			post(http.StatusOK)
+
+			// Another replica commits the change without updating this router.
+			store := f.app.registryAPI.cfg.Store
+			if action == "fence" {
+				_, err = store.FenceNodeIncarnation(t.Context(), n.NodeID, n.Incarnation)
+			} else {
+				err = store.RemoveNode(t.Context(), n.NodeID, n.Revision)
+			}
+			if err != nil || f.app.directory.AppliedRevision() != n.Revision {
+				t.Fatalf("failed to arrange stale replica: %v", err)
+			}
+			data := post(http.StatusConflict)
+			var got nodeagent.HeartbeatFenceResponse
+			if json.Unmarshal(data, &got) != nil || got.ErrorCode != nodeagent.ErrorCodeNodeIncarnationFenced ||
+				got.NodeID != n.NodeID || got.FencedIncarnation != n.Incarnation {
+				t.Fatalf("missing exact boot fence: %s", data)
+			}
+		})
+	}
+}
+
 func TestRetiredOwnerRPCsUseExactEvidenceBeyondProjection(t *testing.T) {
 	var elapsed atomic.Int64
 	var unavailable atomic.Bool

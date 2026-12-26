@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -62,6 +63,26 @@ func receiveTemplateEvent[T any](t *testing.T, events <-chan T) T {
 		t.Fatal("timed out waiting for template work")
 		var zero T
 		return zero
+	}
+}
+
+func TestTemplateCatchupHonorsStaticFence(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 1)
+	n := nodes[0]
+	n.templateCatchup.replay = true
+	d.nodeFailover = &NodeFailoverConfig{FencedIncarnations: map[string]string{n.config.ID: n.info.Owner.Incarnation}}
+	if err := d.templateNodeAvailable(n); err != nodeagent.ErrConflict {
+		t.Fatalf("statically fenced template RPC: %v", err)
+	}
+	policy, err := openClusterPolicy(t.Context(), Config{DataDir: filepath.Join(t.TempDir(), "policy")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer policy.Close()
+	s := &sandboxGateway{router: d}
+	job := templateCatchupJob{node: n, generation: n.templateCatchup.generation}
+	if err := s.replayManagedTemplateRemovals(t.Context(), policy.db, job); err != nodeagent.ErrConflict || !n.templateCatchup.replay {
+		t.Fatalf("fenced replay released scheduling gate: replay=%t err=%v", n.templateCatchup.replay, err)
 	}
 }
 

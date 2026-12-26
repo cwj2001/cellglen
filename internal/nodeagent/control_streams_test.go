@@ -360,7 +360,18 @@ func TestHeartbeatFailoverPreservesBootGateAndLeaseAuthority(t *testing.T) {
 		t.Cleanup(srv.Close)
 		return srv.URL
 	}
+	checkBootVerify := func(r *http.Request) {
+		t.Helper()
+		want := ""
+		if status.Load() == http.StatusOK {
+			want = "1"
+		}
+		if got := r.Header.Get("X-CellGlen-Boot-Verify"); got != want {
+			t.Errorf("boot verification header = %q, want %q", got, want)
+		}
+	}
 	primary := serve(func(w http.ResponseWriter, r *http.Request) {
+		checkBootVerify(r)
 		if r.URL.Path != "/internal/nodes/heartbeat" {
 			t.Error("lease sent to failed origin")
 		}
@@ -372,6 +383,7 @@ func TestHeartbeatFailoverPreservesBootGateAndLeaseAuthority(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(VolumeLeaseResponse{CanAttach: new(true)})
 			return
 		}
+		checkBootVerify(r)
 		var hb HeartbeatPayload
 		if json.NewDecoder(r.Body).Decode(&hb) != nil || hb.StreamPolicy == nil || hb.StreamPolicy.AppliedRevision != 1 {
 			t.Error("failed-over heartbeat lost policy acknowledgement")
