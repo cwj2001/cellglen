@@ -177,6 +177,22 @@ func TestPolicyRollbackReplaysDurableEffectiveState(t *testing.T) {
 				t.Fatal(err)
 			}
 			check(a, 8, 0, 25, 35, 0, basePorts, clearPorts)
+
+			w := httptest.NewRecorder()
+			a.listPolicyRevisions(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/internal/admin/policy/revisions", nil))
+			var history struct {
+				Revisions []map[string]any `json:"revisions"`
+			}
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &history) != nil || len(history.Revisions) != 8 {
+				t.Fatalf("invalid policy history: %d %s", w.Code, w.Body)
+			}
+			declaration, rollbackEntry, refresh := history.Revisions[5], history.Revisions[6], history.Revisions[7]
+			if declaration["parentRevision"] != float64(1) || declaration["rollbackToRevision"] != nil || declaration["refreshOnly"] != nil ||
+				rollbackEntry["rollbackToRevision"] != float64(3) || rollbackEntry["refreshOnly"] != nil ||
+				refresh["refreshOnly"] != true || refresh["rollbackToRevision"] != nil {
+				t.Fatalf("history lost the publication kind: %s", w.Body)
+			}
+
 			// If refresh had republished the west declaration itself, it would
 			// now outrank the historically newer beta declaration.
 			setPolicyWorkerLabels(a, true)

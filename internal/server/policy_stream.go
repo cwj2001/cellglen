@@ -404,9 +404,21 @@ func bundleDigest(p any) string {
 }
 
 func (s *Server) listPolicyRevisions(w http.ResponseWriter, r *http.Request) {
-	revisions := make([]map[string]any, 0)
+	type revision struct {
+		Revision           uint64                     `json:"revision"`
+		ParentRevision     uint64                     `json:"parentRevision"`
+		RollbackToRevision uint64                     `json:"rollbackToRevision,omitempty"`
+		RefreshOnly        bool                       `json:"refreshOnly,omitempty"`
+		IssuedAt           time.Time                  `json:"issuedAt"`
+		Scope              controlstreams.PolicyScope `json:"scope"`
+		Digest             string                     `json:"digest"`
+	}
+	revisions := make([]revision, 0)
 	err := s.policy.db.VisitPolicies(r.Context(), s.cfg.ClusterID, 0, func(p controlstreams.PolicyLogEntry) error {
-		revisions = append(revisions, map[string]any{"revision": p.Revision, "parentRevision": p.ParentRevision, "issuedAt": p.IssuedAt, "scope": p.Scope, "digest": bundleDigest(p)})
+		revisions = append(revisions, revision{
+			Revision: p.Revision, ParentRevision: p.ParentRevision, RollbackToRevision: p.RollbackToRevision,
+			RefreshOnly: p.RefreshOnly, IssuedAt: p.IssuedAt, Scope: p.Scope, Digest: bundleDigest(p),
+		})
 		return nil
 	})
 	if err != nil {
