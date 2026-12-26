@@ -149,6 +149,10 @@ func downBuildNetwork(ctx context.Context, helper string, entry firecracker.List
 }
 
 func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf func(string)) (BuildArtifact, error) {
+	return b.build(ctx, req, buildBaseHolder(req.Spec.TemplateID, req.BuildID), logf)
+}
+
+func (b *FirecrackerBuilder) build(ctx context.Context, req BuildRequest, holder string, logf func(string)) (BuildArtifact, error) {
 	o, err := buildOptions(req)
 	if err != nil {
 		return BuildArtifact{}, err
@@ -179,7 +183,7 @@ func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf f
 	o.VolumeSlots, o.Balloon, o.Vsock = cfg.VolumeSlots, cfg.Balloon, cfg.Vsock
 	o.BaseRootfsDir = cfg.BaseRootfsDir
 	o.Stdout, o.Stderr = &stdout, &stderr
-	return b.withBaseImage(ctx, req, func(path string) (BuildArtifact, error) {
+	return b.withBaseImage(ctx, holder, func(path string) (BuildArtifact, error) {
 		o.BaseImageDiskPath = path
 		if err := fctemplate.Build(ctx, o); err != nil {
 			// Build joins its own VM/network cleanup before returning. Reap
@@ -252,17 +256,16 @@ func packAndPublishBuild(ctx context.Context, store ArtifactStore, spec BuildSpe
 	return manifest, nil
 }
 
-// Pin before the VM uses the image. After a successful build, the caller owns
-// this pin through publication (daemon) or template deletion (local Manager).
-func (b *FirecrackerBuilder) withBaseImage(ctx context.Context, req BuildRequest, build func(string) (BuildArtifact, error)) (artifact BuildArtifact, err error) {
+// Pin before the VM uses the image. The caller owns this pin after success
+// or if the VM could not be reaped and may still be using the image.
+func (b *FirecrackerBuilder) withBaseImage(ctx context.Context, holder string, build func(string) (BuildArtifact, error)) (artifact BuildArtifact, err error) {
 	if b.config.BaseImageDiskPath == "" {
 		return build("")
 	}
 	store := b.baseStore
-	holder := buildBaseHolder(req.Spec.TemplateID, req.BuildID)
 	rec, err := store.acquireBase(ctx, b.config.BaseImageDiskPath, templateBuildPinPrefix+holder)
 	defer func() {
-		if err != nil && rec.ID != "" {
+		if err != nil && rec.ID != "" && !errors.Is(err, errBuilderSlotCleanup) {
 			err = errors.Join(err, store.setPin(rec.ID, templateBuildPinKind, holder, false))
 		}
 	}()

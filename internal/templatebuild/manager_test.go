@@ -417,7 +417,7 @@ func sharedBaseLifecycleConfig(t *testing.T, breakPack bool) (Config, *BaseStore
 	digest := fixtureBundleDigest(base)
 	builder := &FirecrackerBuilder{config: *cfg.Firecracker, baseStore: store}
 	cfg.Builder = lifecycleBuilderFunc(func(ctx context.Context, req BuildRequest, logf func(string)) (BuildArtifact, error) {
-		return builder.withBaseImage(ctx, req, func(string) (BuildArtifact, error) {
+		return builder.withBaseImage(ctx, buildBaseHolder(req.Spec.TemplateID, req.BuildID), func(string) (BuildArtifact, error) {
 			a, err := (FakeBuilder{}).Build(ctx, req, logf)
 			if err != nil {
 				return BuildArtifact{}, err
@@ -589,7 +589,7 @@ func TestManagerRecoversOnlyAbandonedBuildBasePins(t *testing.T) {
 			}
 		}
 		b := &FirecrackerBuilder{config: FirecrackerBuildConfig{BaseImageDiskPath: source}, baseStore: bases}
-		if _, err := b.withBaseImage(ctx, BuildRequest{Spec: spec, BuildID: tc.build}, func(string) (BuildArtifact, error) {
+		if _, err := b.withBaseImage(ctx, buildBaseHolder(spec.TemplateID, tc.build), func(string) (BuildArtifact, error) {
 			a := BuildArtifact{}
 			a.Manifest.BaseImageSHA256 = digest
 			return a, nil

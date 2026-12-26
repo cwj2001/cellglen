@@ -375,6 +375,25 @@ func (s *BaseStore) buildPins(templateID string) (map[string]struct{}, error) {
 	return pins, err
 }
 
+// The caller holds the exclusive builder workspace lease. Unscoped legacy
+// pins require an exact workspace witness; a shared base can also have
+// independent template, snapshot, and live builder owners.
+func (s *BaseStore) clearBuilderPins(scope string, legacy map[string]struct{}) error {
+	prefix := templateBuildPinPrefix + scope
+	return s.withIndex(func(bases baseIndex) (bool, error) {
+		changed := false
+		for _, b := range bases {
+			for key := range b.Holders {
+				if _, matched := legacy[key]; matched || strings.HasPrefix(key, prefix) {
+					delete(b.Holders, key)
+					changed = true
+				}
+			}
+		}
+		return changed, nil
+	})
+}
+
 func (s *BaseStore) clearPins(pins map[string]struct{}) error {
 	if len(pins) == 0 {
 		return nil
