@@ -195,5 +195,7 @@ cellglen checkpoint gc --config /srv/cellglen-controller/config/controller.json 
 cellglen checkpoint gc --config /srv/cellglen-controller/config/controller.json --grace 24h
 ```
 
-- `checkpoint gc` talks directly to S3 without a controller profile or PostgreSQL rows, acquiring a conditional 5-minute lease (`v1/gc/lease.json`) for non-dry-run sweeps and completing a full mark phase before deleting any expired manifest, archive, spec, or stale multipart upload (shared `template-<sha256>` bases stay live while any non-expired child `v2` manifest references them).
+- `checkpoint gc` talks directly to S3 without a controller profile or PostgreSQL rows. A live run renews its conditional 5-minute lease (`v1/gc/lease.json`) during concurrent marking and sweeping. Losing the lease stops cleanup. A shared base remains live while a retained child references it.
+- Inspect `skippedCorruptObjects` and `corruptManifests`. Malformed keys are left untouched. If a live manifest cannot be verified, `blobSweepSkipped` protects all blobs; independent expired checkpoints and stale multipart uploads can still be cleaned up.
+- To schedule cleanup, enable `checkpointGC` on the controller. PostgreSQL replicas coordinate a single run per interval. The object-store lease also protects against concurrent CLI sweeps.
 - If host release is uncertain, follow [owned-resource release](../operations/troubleshooting.md#owned-resource-release-after-an-uncertain-operation).

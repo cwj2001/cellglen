@@ -205,7 +205,15 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if err == nil {
 		tcpListener, tcpConfig, err = s.openTCPTLSListener()
 	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	if err == nil {
+		err = s.startCheckpointGC(loopCtx, sharedPG)
+	}
 	if err != nil {
+		cancel()
+		if tcpListener != nil {
+			_ = tcpListener.Close()
+		}
 		if s.templateBuilds != nil {
 			_ = s.templateBuilds.Close()
 		}
@@ -216,7 +224,6 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		_ = s.secrets.Close()
 		return nil, err
 	}
-	loopCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 	s.wakeBaseCtx = loopCtx
 	if tcpListener != nil {

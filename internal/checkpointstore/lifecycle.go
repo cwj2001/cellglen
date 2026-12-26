@@ -458,45 +458,55 @@ func (s *Store) listObjectsAfter(ctx context.Context, prefix, after string, maxK
 	}
 }
 
-// Keep only the identity and creation timestamp from each listing, not the
-// complete SDK object metadata for every checkpoint in the bucket.
-func (s *Store) listCheckpointObjects(ctx context.Context, kind, suffix string) (map[string]time.Time, error) {
+// GC needs only the checkpoint identities, not the SDK object metadata.
+func (s *Store) listCheckpointObjectsForGC(ctx context.Context, kind, suffix string, report *GCReport) ([]string, error) {
 	prefix := s.prefix(kind)
-	objects := make(map[string]time.Time)
+	var ids []string
 	for obj, err := range s.listObjects(ctx, prefix) {
 		if err != nil {
 			return nil, err
 		}
 		id, found := strings.CutSuffix(strings.TrimPrefix(obj.Key, prefix), suffix)
 		if !found || !checkpointID.MatchString(id) {
-			return nil, ErrCorrupt
+			report.skipMalformedKey(ctx, kind)
+			continue
 		}
-		objects[id] = obj.LastModified.UTC()
+		ids = append(ids, id)
 	}
-	return objects, nil
+	return ids, nil
 }
 
-func (s *Store) countPins(ctx context.Context) (map[string]int, error) {
+func (s *Store) countPinsForGC(ctx context.Context, report *GCReport) (map[string]int, error) {
 	prefix := s.prefix("pins")
 	counts := make(map[string]int)
 	for obj, err := range s.listObjects(ctx, prefix) {
 		if err != nil {
 			return nil, err
 		}
-		id, _, err := parsePinPath(strings.TrimPrefix(obj.Key, prefix))
+		path := strings.TrimPrefix(obj.Key, prefix)
+		id, _, err := parsePinPath(path)
 		if err != nil {
-			return nil, err
+			report.skipMalformedKey(ctx, "pins")
+			id, _, _ = strings.Cut(path, "/")
+			if !checkpointID.MatchString(id) {
+				continue
+			}
 		}
-		// Existence alone protects the checkpoint, even if the pin payload is corrupt.
+		// Existence alone protects the checkpoint, even when its pin is malformed.
 		counts[id]++
 	}
 	return counts, nil
 }
 
 func (s *Store) putLifecycleJSON(ctx context.Context, key string, value any, matchETag string) error {
+	_, err := s.putLifecycleJSONWithETag(ctx, key, value, matchETag)
+	return err
+}
+
+func (s *Store) putLifecycleJSONWithETag(ctx context.Context, key string, value any, matchETag string) (string, error) {
 	data, err := json.Marshal(value)
 	if err != nil || len(data) > maxLifecycleBytes {
-		return ErrInvalid
+		return "", ErrInvalid
 	}
 	opts := minio.PutObjectOptions{ContentType: "application/json", DisableMultipart: true}
 	if matchETag == "" {
@@ -504,15 +514,15 @@ func (s *Store) putLifecycleJSON(ctx context.Context, key string, value any, mat
 	} else {
 		opts.SetMatchETag(matchETag)
 	}
-	_, err = s.client.PutObject(ctx, s.config.Bucket, key, bytes.NewReader(data), int64(len(data)), opts)
+	info, err := s.client.PutObject(ctx, s.config.Bucket, key, bytes.NewReader(data), int64(len(data)), opts)
 	if err == nil {
-		return nil
+		return strings.Trim(info.ETag, `"`), nil
 	}
 	response := minio.ToErrorResponse(err)
 	if response.StatusCode == 412 || response.Code == "PreconditionFailed" {
-		return ErrConflict
+		return "", ErrConflict
 	}
-	return safeError(ctx, err)
+	return "", safeError(ctx, err)
 }
 
 func (s *Store) removeLifecycleObject(ctx context.Context, key string) (bool, error) {
