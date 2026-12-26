@@ -5,6 +5,7 @@ package oci
 
 import (
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -121,6 +122,9 @@ func TestRegistryCredentialsArePrivateAndErrorsRedacted(t *testing.T) {
 			}
 			if err == nil {
 				t.Fatal("accepted bad authentication")
+			}
+			if errors.Is(err, ErrUnauthorized) != (tc != "bad-ca") {
+				t.Fatalf("wrong authorization error classification: %v", err)
 			}
 			for _, secret := range []string{testPassword, "test-only-account", "test-only-token", base64.StdEncoding.EncodeToString([]byte("test-only-account:" + testPassword))} {
 				if strings.Contains(err.Error(), secret) {

@@ -245,7 +245,7 @@ func TestRegistryRejectsBadDigestsAndPlatformsBeforePublication(t *testing.T) {
 					t.Fatalf("wanted digest rejection, got %v", err)
 				}
 			case "wrong-platform", "no-amd64":
-				if !strings.Contains(err.Error(), "linux/amd64") {
+				if !errors.Is(err, ErrUnsupportedPlatform) {
 					t.Fatalf("wanted platform rejection, got %v", err)
 				}
 			}
@@ -253,6 +253,50 @@ func TestRegistryRejectsBadDigestsAndPlatformsBeforePublication(t *testing.T) {
 				t.Fatalf("published or leaked staging data: %v, %v", entries, err)
 			}
 		})
+	}
+}
+
+func TestRegistryHTTPErrorClassification(t *testing.T) {
+	f := registryImage(t, false, "amd64")
+	for _, target := range []struct {
+		name, path string
+	}{
+		{"manifest", "manifests/latest"},
+		{"config-blob", "blobs/" + f.config.Digest},
+		{"layer-blob", "blobs/" + f.layer.Digest},
+		{"redirected-blob", "/signed-blob"},
+	} {
+		for _, status := range []struct {
+			code int
+			want error
+		}{
+			{http.StatusNotFound, ErrNotFound},
+			{http.StatusUnauthorized, ErrUnauthorized},
+			{http.StatusForbidden, ErrUnauthorized},
+			{http.StatusServiceUnavailable, nil},
+		} {
+			t.Run(target.name+"/"+http.StatusText(status.code), func(t *testing.T) {
+				host, opts := tlsRegistry(t, func(w http.ResponseWriter, r *http.Request) {
+					if target.name == "redirected-blob" && r.URL.Path == registryBase+"blobs/"+f.layer.Digest {
+						http.Redirect(w, r, "/signed-blob?secret="+testPassword, http.StatusTemporaryRedirect)
+						return
+					}
+					if r.URL.Path == target.path || r.URL.Path == registryBase+target.path {
+						w.Header().Set("WWW-Authenticate", `Basic realm="registry"`)
+						http.Error(w, testPassword, status.code)
+						return
+					}
+					f.serve(w, r)
+				})
+				opts.CredentialsFile = registryCredentials(t, host)
+				_, err := testClient(t, opts).Pull(t.Context(), host+"/team/app", t.TempDir())
+				if err == nil || (status.want != nil && !errors.Is(err, status.want)) ||
+					(status.want == nil && (errors.Is(err, ErrNotFound) || errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrDestinationNotPermitted))) ||
+					strings.Contains(err.Error(), testPassword) {
+					t.Fatalf("status %d: got %v, want classification %v and no response data", status.code, err, status.want)
+				}
+			})
+		}
 	}
 }
 

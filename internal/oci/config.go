@@ -6,6 +6,7 @@ package oci
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path"
@@ -19,6 +20,8 @@ import (
 // RuntimeSpecFile is the guest runtime handoff. Never serialize the raw
 // config (which can include build history) or registry credentials into a VM.
 const RuntimeSpecFile = ".cellglen-image.json"
+
+const runtimeSpecMode = 0o600
 
 type ImageRuntimeSpec struct {
 	Env          map[string]string   `json:"env,omitempty"`
@@ -164,7 +167,7 @@ func ParseImageConfig(data []byte) (ImageRuntimeSpec, error) {
 		return ImageRuntimeSpec{}, errConfig
 	}
 	if !image.supported() {
-		return ImageRuntimeSpec{}, errors.New("image must target linux/amd64")
+		return ImageRuntimeSpec{}, fmt.Errorf("%w: image must target linux/amd64", ErrUnsupportedPlatform)
 	}
 	c := image.Config
 	spec := ImageRuntimeSpec{
@@ -184,18 +187,25 @@ func ParseImageConfig(data []byte) (ImageRuntimeSpec, error) {
 	return spec, nil
 }
 
-func writeRuntimeSpec(root *os.Root, spec ImageRuntimeSpec) error {
+func writeRuntimeSpec(root *os.Root, spec ImageRuntimeSpec, stagingReadable bool) error {
 	data, err := json.Marshal(spec)
 	if err != nil || len(data) > maxMetadataBytes {
 		return errConfig
 	}
-	f, err := root.OpenFile(RuntimeSpecFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := root.OpenFile(RuntimeSpecFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, runtimeSpecMode)
 	if err != nil {
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
 		f.Close()
 		return err
+	}
+	if stagingReadable {
+		// Ensure the builder can read the handoff even with a restrictive umask.
+		if err := f.Chmod(runtimeSpecMode); err != nil {
+			f.Close()
+			return err
+		}
 	}
 	return f.Close()
 }

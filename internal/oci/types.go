@@ -60,14 +60,29 @@ type Options struct {
 	Limits          Limits
 }
 
-// PullOptions overrides nonzero limits for a single build, never the client.
+// PullOptions controls a single pull without changing the client.
 type PullOptions struct {
+	// Nonzero limits can narrow, but never raise, the client limits.
 	Limits Limits
+
+	// StagingReadable gives the host owner read access to regular files
+	// and full access to directories without changing Image.Ownership.
+	StagingReadable bool
 }
 
-// OwnershipFile is reserved for builders serializing Image.Ownership. The
-// registry never supplies either this manifest or the runtime handoff.
+// OwnershipFile is reserved for builders serializing Image.Ownership.
 const OwnershipFile = ".cellglen-ownership.json"
+
+// EnvdInitFile is reserved for the builder's guest init binary.
+const EnvdInitFile = ".cellglen-envd"
+
+var (
+	ErrInvalidReference        = errors.New("invalid OCI image reference")
+	ErrUnsupportedPlatform     = errors.New("unsupported OCI image platform")
+	ErrNotFound                = errors.New("OCI manifest or blob not found")
+	ErrDestinationNotPermitted = errors.New("registry destination not permitted")
+	ErrUnauthorized            = errors.New("registry authorization failed")
+)
 
 // FileOwnership describes the guest inode, not the unprivileged host staging
 // account. Path is root-relative ("." denotes the root); Mode contains
@@ -130,7 +145,6 @@ var (
 	tagPattern    = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$`)
 	repoPattern   = regexp.MustCompile(`^[a-z0-9]+((\.|_|__|-+|/)[a-z0-9]+)*$`)
 	hostLabel     = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-	errReference  = errors.New("invalid OCI image reference")
 )
 
 // canonicalAuthority preserves actual origin boundaries. Docker's registry
@@ -138,7 +152,7 @@ var (
 func canonicalAuthority(raw string) (string, error) {
 	host := strings.ToLower(raw)
 	if host == "" {
-		return "", errReference
+		return "", ErrInvalidReference
 	}
 	name, suffix := host, ""
 	if strings.Contains(host, ":") && !strings.HasSuffix(host, "]") {
@@ -147,7 +161,7 @@ func canonicalAuthority(raw string) (string, error) {
 		name, port, err = net.SplitHostPort(host)
 		n, parseErr := strconv.ParseUint(port, 10, 16)
 		if err != nil || parseErr != nil || n == 0 {
-			return "", errReference
+			return "", ErrInvalidReference
 		}
 		if n != 443 {
 			suffix = ":" + strconv.FormatUint(n, 10)
@@ -158,16 +172,16 @@ func canonicalAuthority(raw string) (string, error) {
 	if strings.HasPrefix(host, "[") {
 		ip, err := netip.ParseAddr(name)
 		if err != nil || !ip.Is6() || ip.Is4In6() || ip.Zone() != "" {
-			return "", errReference
+			return "", ErrInvalidReference
 		}
 		return "[" + ip.String() + "]" + suffix, nil
 	}
 	if len(name) > 253 {
-		return "", errReference
+		return "", ErrInvalidReference
 	}
 	for label := range strings.SplitSeq(name, ".") {
 		if !hostLabel.MatchString(label) {
-			return "", errReference
+			return "", ErrInvalidReference
 		}
 	}
 	return name + suffix, nil
@@ -185,17 +199,17 @@ func registryName(raw string) (string, error) {
 // tag when both are present. URLs and inline credentials are not references.
 func ParseReference(raw string) (Reference, error) {
 	if len(raw) > 512 {
-		return Reference{}, errReference
+		return Reference{}, ErrInvalidReference
 	}
 	name, digest, pinned := strings.Cut(raw, "@")
 	if pinned && !digestPattern.MatchString(digest) {
-		return Reference{}, errReference
+		return Reference{}, ErrInvalidReference
 	}
 	tag := "latest"
 	if colon := strings.LastIndexByte(name, ':'); colon > strings.LastIndexByte(name, '/') {
 		name, tag = name[:colon], name[colon+1:]
 		if !tagPattern.MatchString(tag) {
-			return Reference{}, errReference
+			return Reference{}, ErrInvalidReference
 		}
 	}
 	if pinned {
@@ -214,7 +228,7 @@ func ParseReference(raw string) (Reference, error) {
 		name = "library/" + name
 	}
 	if len(registry)+1+len(name) > 255 || !repoPattern.MatchString(name) {
-		return Reference{}, errReference
+		return Reference{}, ErrInvalidReference
 	}
 	return Reference{Registry: registry, Repository: name, Tag: tag, Digest: digest}, nil
 }

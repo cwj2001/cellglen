@@ -6,6 +6,7 @@ package oci
 import (
 	"archive/tar"
 	"errors"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -55,7 +56,7 @@ func TestResolveImageIndexPreference(t *testing.T) {
 			host, opts := tlsRegistry(t, f.serve)
 			got, err := testClient(t, opts).Resolve(t.Context(), host+"/team/app@"+top.Digest)
 			if tc == "artifacts-only" {
-				if !errors.Is(err, errNoPlatform) {
+				if !errors.Is(err, ErrUnsupportedPlatform) {
 					t.Fatalf("expected no linux/amd64 image, got %v", err)
 				}
 			} else if err != nil || got.Reference.Digest != f.child.Digest {
@@ -111,7 +112,11 @@ func TestPullResolvedPerBuildLimitsAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, l := range []Limits{{MaxLayerBytes: -1}, {MaxFiles: -1}, {MaxTotalBytes: -1}, {MaxLayerBytes: f.layer.Size - 1}, {MaxTotalBytes: f.layer.Size - 1}} {
+	for _, l := range []Limits{
+		{MaxLayerBytes: -1}, {MaxFiles: -1}, {MaxTotalBytes: -1},
+		{MaxLayerBytes: math.MaxInt64}, {MaxTotalBytes: math.MaxInt64},
+		{MaxLayerBytes: f.layer.Size - 1}, {MaxTotalBytes: f.layer.Size - 1},
+	} {
 		if _, err := c.PullResolved(t.Context(), resolved, t.TempDir(), PullOptions{Limits: l}); err == nil || layers.Load() != 0 {
 			t.Fatalf("invalid or undersized budget %+v fetched a layer: %v", l, err)
 		}
@@ -164,19 +169,36 @@ func TestPullResolvedPerBuildLimitsAndIsolation(t *testing.T) {
 	}
 }
 
-func TestPullLimitsInheritUnspecifiedClientFields(t *testing.T) {
+func TestPullLimitsCannotExceedClientCeilings(t *testing.T) {
 	f := registryImage(t, false, "amd64")
 	host, opts := tlsRegistry(t, f.serve)
-	opts.Limits.MaxFiles = 1
-	c := testClient(t, opts)
 	ref := host + "/team/app@" + f.child.Digest
-	_, err := c.Pull(t.Context(), ref, t.TempDir(), PullOptions{Limits: Limits{MaxFiles: 2}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = c.Pull(t.Context(), ref, t.TempDir(), PullOptions{Limits: Limits{MaxTotalBytes: 1 << 20}})
-	if !errors.Is(err, errLayerFiles) {
-		t.Fatalf("per-call override changed or lost the client MaxFiles: %v", err)
+	for _, tc := range []struct {
+		name              string
+		client, requested Limits
+		want              error
+	}{
+		{"layer bytes", Limits{MaxLayerBytes: 512}, Limits{MaxLayerBytes: 1 << 20}, errLayerBytes},
+		{"total bytes", Limits{MaxTotalBytes: 512}, Limits{MaxTotalBytes: 1 << 20}, errLayerBytes},
+		{"file count", Limits{MaxFiles: 1}, Limits{MaxFiles: 2}, errLayerFiles},
+		{"unspecified file count", Limits{MaxFiles: 1}, Limits{MaxTotalBytes: 1 << 20}, errLayerFiles},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := opts
+			opts.Limits = tc.client
+			c := testClient(t, opts)
+			request := PullOptions{Limits: tc.requested}
+			if _, err := c.Pull(t.Context(), ref, t.TempDir(), request); !errors.Is(err, tc.want) {
+				t.Fatalf("Pull accepted a raised limit: got %v, want %v", err, tc.want)
+			}
+			resolved, err := c.Resolve(t.Context(), ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.PullResolved(t.Context(), resolved, t.TempDir(), request); !errors.Is(err, tc.want) {
+				t.Fatalf("PullResolved accepted a raised limit: got %v, want %v", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -229,24 +251,101 @@ func TestPullReturnsPublishedOwnershipAndRootTime(t *testing.T) {
 	}
 }
 
+func TestPullStagingReadablePreservesGuestMetadata(t *testing.T) {
+	base := layerTestTar(t,
+		layerTestEntry{typ: tar.TypeDir, name: ".", uid: 100000, gid: 200000, mode: 0o1000},
+		layerTestEntry{typ: tar.TypeDir, name: "private", uid: 1, gid: 2, mode: 0o500},
+		layerTestEntry{name: "private/locked", uid: 100001, gid: 200002, exactMode: true, data: "readable"},
+	)
+	upper := layerTestTar(t,
+		layerTestEntry{typ: tar.TypeLink, name: "alias", target: "private/locked", uid: 1, gid: 1, mode: 0o777},
+		layerTestEntry{typ: tar.TypeSymlink, name: "private/link", target: "../alias", uid: 3, gid: 4, mode: 0o200},
+		layerTestEntry{name: "private/write-only", uid: 5, gid: 6, mode: 0o200, data: "writable"},
+	)
+	f := registryWithLayers(t, base, upper)
+	host, opts := tlsRegistry(t, f.serve)
+	dest := filepath.Join(t.TempDir(), "rootfs")
+	image, err := testClient(t, opts).Pull(t.Context(), host+"/team/app", dest, PullOptions{StagingReadable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []FileOwnership{
+		{Path: ".", UID: 100000, GID: 200000, Mode: os.ModeSticky},
+		{Path: RuntimeSpecFile, Mode: 0o600},
+		{Path: "alias", UID: 100001, GID: 200002, Mode: 0},
+		{Path: "private", UID: 1, GID: 2, Mode: 0o500},
+		{Path: "private/link", UID: 3, GID: 4, Mode: 0o200},
+		{Path: "private/locked", UID: 100001, GID: 200002, Mode: 0},
+		{Path: "private/write-only", UID: 5, GID: 6, Mode: 0o200},
+	}
+	if !slices.Equal(image.Ownership, want) {
+		t.Fatalf("staged guest ownership: %+v, want %+v", image.Ownership, want)
+	}
+	hostModes := map[string]os.FileMode{
+		".": os.ModeDir | os.ModeSticky | 0o700, RuntimeSpecFile: 0o600,
+		"alias": 0o400, "private": os.ModeDir | 0o700, "private/link": os.ModeSymlink | 0o777,
+		"private/locked": 0o400, "private/write-only": 0o600,
+	}
+	for name, mode := range hostModes {
+		if info, err := os.Lstat(filepath.Join(dest, name)); err != nil || info.Mode() != mode {
+			t.Fatalf("staged %q: got %v, %v; want %v", name, info, err, mode)
+		}
+	}
+	locked, err := os.Lstat(filepath.Join(dest, "private/locked"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias, err := os.Lstat(filepath.Join(dest, "alias"))
+	if err != nil || !os.SameFile(locked, alias) {
+		t.Fatalf("staging broke the hardlink: %v, %v", alias, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dest, "private/link")); err != nil || string(data) != "readable" {
+		t.Fatalf("staged symlink content = %q, %v", data, err)
+	}
+	root, err := os.OpenRoot(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := ReadRuntimeSpec(root)
+	root.Close()
+	if err != nil || spec.Env["FOO"] != "from-image" {
+		t.Fatalf("staged runtime handoff = %+v, %v", spec, err)
+	}
+	if err := os.RemoveAll(dest); err != nil {
+		t.Fatalf("cannot remove staging tree: %v", err)
+	}
+}
+
 func TestReservedMetadataAbortsBeforeNextLayer(t *testing.T) {
-	for _, name := range []string{RuntimeSpecFile, OwnershipFile} {
-		t.Run(name, func(t *testing.T) {
-			bad := layerTestTar(t, layerTestEntry{name: "./" + name, data: "untrusted"})
-			later := layerTestTar(t, layerTestEntry{name: "later"})
-			laterDigest := describe(layerTar, later).Digest
-			f := registryWithLayers(t, bad, later)
-			var other atomic.Int32
-			host, opts := tlsRegistry(t, func(w http.ResponseWriter, r *http.Request) {
-				if strings.HasSuffix(r.URL.Path, laterDigest) {
-					other.Add(1)
+	later := layerTestTar(t, layerTestEntry{name: "later"})
+	laterDigest := describe(layerTar, later).Digest
+	for _, name := range []string{RuntimeSpecFile, OwnershipFile, EnvdInitFile} {
+		for _, tc := range []struct {
+			name  string
+			entry layerTestEntry
+		}{
+			{"entry", layerTestEntry{name: "./" + name, data: "untrusted"}},
+			{"child", layerTestEntry{name: name + "/child"}},
+			{"whiteout", layerTestEntry{name: ".wh." + name}},
+			{"opaque whiteout", layerTestEntry{name: name + "/.wh..wh..opq"}},
+			{"hardlink", layerTestEntry{typ: tar.TypeLink, name: "alias", target: "./" + name}},
+			{"child hardlink", layerTestEntry{typ: tar.TypeLink, name: "alias", target: name + "/child"}},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				bad := layerTestTar(t, tc.entry)
+				f := registryWithLayers(t, bad, later)
+				var other atomic.Int32
+				host, opts := tlsRegistry(t, func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, laterDigest) {
+						other.Add(1)
+					}
+					f.serve(w, r)
+				})
+				_, err := testClient(t, opts).Pull(t.Context(), host+"/team/app", t.TempDir())
+				if err == nil || !strings.Contains(err.Error(), "reserved rootfs path") || other.Load() != 0 {
+					t.Fatalf("failed to reject early: %v, later GETs=%d", err, other.Load())
 				}
-				f.serve(w, r)
 			})
-			_, err := testClient(t, opts).Pull(t.Context(), host+"/team/app", t.TempDir())
-			if err == nil || !strings.Contains(err.Error(), "reserved rootfs path") || other.Load() != 0 {
-				t.Fatalf("failed to reject early: %v, later GETs=%d", err, other.Load())
-			}
-		})
+		}
 	}
 }

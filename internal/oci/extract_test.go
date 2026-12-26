@@ -23,15 +23,16 @@ import (
 )
 
 type layerTestEntry struct {
-	typ    byte
-	name   string
-	data   string
-	target string
-	mode   int64
-	uid    int
-	gid    int
-	format tar.Format
-	mtime  time.Time
+	typ       byte
+	name      string
+	data      string
+	target    string
+	mode      int64
+	exactMode bool
+	uid       int
+	gid       int
+	format    tar.Format
+	mtime     time.Time
 }
 
 var layerTestLimits = Limits{MaxLayerBytes: 1 << 20, MaxTotalBytes: 4 << 20, MaxFiles: 128}
@@ -44,7 +45,7 @@ func layerTestTar(t *testing.T, entries ...layerTestEntry) []byte {
 		if e.typ == 0 {
 			e.typ = tar.TypeReg
 		}
-		if e.mode == 0 {
+		if e.mode == 0 && !e.exactMode {
 			e.mode = 0o644
 			if e.typ == tar.TypeDir {
 				e.mode = 0o755
@@ -569,7 +570,7 @@ func TestLayerExtractPreservesModTimes(t *testing.T) {
 	)
 	layerTestModTime(t, e, "parent", oldTime)
 	layerTestModTime(t, e, "parent/child", oldTime)
-	if err := writeRuntimeSpec(e.root, ImageRuntimeSpec{}); err != nil {
+	if err := writeRuntimeSpec(e.root, ImageRuntimeSpec{}, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.restoreRootModTime(); err != nil {
