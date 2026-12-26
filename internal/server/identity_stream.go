@@ -132,7 +132,8 @@ func (s *Server) streamPeer(r *http.Request, mode streamPeerMode) (string, bool)
 	}
 	s.router.mu.RLock()
 	n := s.router.byID[id]
-	active := n != nil && n.config.Address != "" && !s.isNodeFencedLocked(n)
+	remote := n != nil && n.config.Address != ""
+	active := remote && !s.isNodeFencedLocked(n)
 	s.router.mu.RUnlock()
 	switch mode {
 	case peerPolicyRead, peerActiveExecutionNode:
@@ -141,7 +142,10 @@ func (s *Server) streamPeer(r *http.Request, mode streamPeerMode) (string, bool)
 		// Revocation must still reach a fenced worker, even between the
 		// registry commit and the signed stream CAS. This is not authority
 		// to poll policy or obtain credentials.
-		if n != nil || s.cfg.NodeFailover != nil && s.cfg.NodeFailover.FencedIncarnations[id] != "" {
+		if n != nil {
+			return id, remote
+		}
+		if s.cfg.NodeFailover != nil && s.cfg.NodeFailover.FencedIncarnations[id] != "" {
 			return id, true
 		}
 		if s.directory != nil {
@@ -437,11 +441,13 @@ func (s *Server) populateIdentityDirectory(next *controlstreams.IdentityTopology
 	next.DirectoryRevision = dirRev
 	next.NodeDirectory = nil
 	next.FencedIncarnations = make(map[string]string)
-	if s.cfg.NodeFailover != nil {
-		maps.Copy(next.FencedIncarnations, s.cfg.NodeFailover.FencedIncarnations)
-	}
 	if directory != nil {
 		maps.Copy(next.FencedIncarnations, directory.FencedIncarnations)
+	}
+	// An absent node's tombstone must not displace an explicit operator fence.
+	// Installed owners below still take precedence when currently fenced.
+	if s.cfg.NodeFailover != nil {
+		maps.Copy(next.FencedIncarnations, s.cfg.NodeFailover.FencedIncarnations)
 	}
 	s.router.mu.RLock()
 	for _, n := range s.router.byID {
@@ -577,7 +583,7 @@ func (s *Server) getIdentity(w http.ResponseWriter, r *http.Request) {
 		}
 		p = s.identityStream.current.Load()
 	}
-	if p.full.ExpiresAt != nil && !time.Now().Before(*p.full.ExpiresAt) {
+	if !time.Now().Before(p.full.EffectiveExpiresAt(controlstreams.IdentitySnapshotTTL)) {
 		reject(w, 503, "identity stream expired")
 		return
 	}

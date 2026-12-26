@@ -173,7 +173,7 @@ func (d *executionRouter) lockTemplateNode(ctx context.Context, n *executionNode
 func (d *executionRouter) templateNodeAvailable(n *executionNode) error {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	if d.byID[n.config.ID] != n || !n.registryFencedAt.IsZero() {
+	if d.byID[n.config.ID] != n || n.fenced(d.nodeFailover) {
 		return nodeagent.ErrConflict
 	}
 	return nil
@@ -306,7 +306,7 @@ func (s *sandboxGateway) replayManagedTemplateRemovals(ctx context.Context, meta
 	d := s.router
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.byID[n.config.ID] != n || !n.registryFencedAt.IsZero() || n.templateCatchup.generation != job.generation {
+	if d.byID[n.config.ID] != n || n.fenced(d.nodeFailover) || n.templateCatchup.generation != job.generation {
 		return nodeagent.ErrConflict
 	}
 	n.templateCatchup.replay = false

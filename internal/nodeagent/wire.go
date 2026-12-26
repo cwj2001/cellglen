@@ -24,6 +24,7 @@ const (
 	HeaderIncarnation      = "X-CellGlen-Incarnation"
 	HeaderGeneration       = "X-CellGlen-Generation"
 	HeaderClusterID        = "X-CellGlen-Cluster-ID"
+	HeaderBootVerify       = "X-CellGlen-Boot-Verify"
 	HeaderPublicApp        = "X-CellGlen-Public-App"
 	HeaderPublicHost       = "X-Cellglen-Public-Host"
 	HeaderPortTokenAuth    = "X-CellGlen-Port-Token-Auth"

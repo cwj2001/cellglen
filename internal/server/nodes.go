@@ -458,7 +458,9 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 		return retired
 	}
-	if !fenced && !matches {
+	// A matching local owner can lag a fence or removal on another replica.
+	// Only a current registry read can reopen admission after a reboot.
+	if !fenced && (!matches || r.Header.Get(nodeagent.HeaderBootVerify) == "1") {
 		if checkRetirement() {
 			return
 		}

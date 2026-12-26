@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"math/big"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
@@ -51,6 +52,8 @@ func TestStreamPeerRolesAndFences(t *testing.T) {
 	peer(worker, "", 17)
 	peer("edge", "gateway", 17)
 	peer("stranger", "", 1)
+	s.router.byID["local"] = &executionNode{config: core.NodeConfig{ID: "local"}}
+	peer("local", "", 1)
 	s.cfg.NodeFailover = &NodeFailoverConfig{FencedIncarnations: map[string]string{worker: "one"}}
 	peer(worker, "", 1, peerFullIdentity)
 	s.cfg.NodeFailover = nil
@@ -62,6 +65,42 @@ func TestStreamPeerRolesAndFences(t *testing.T) {
 			peer(worker, "", 1, peerFullIdentity)
 		} else {
 			peer(worker, "", 1)
+		}
+	}
+}
+
+func TestIdentityDirectoryPreservesStaticFenceForAbsentOwner(t *testing.T) {
+	cfg := Config{NodeFailover: &NodeFailoverConfig{FencedIncarnations: map[string]string{"absent": "operator", "active": "previous"}}}
+	d := newExecutionRouter(time.Minute)
+	d.byID["active"] = &executionNode{
+		config:     core.NodeConfig{ID: "active", Address: "https://worker.example.test"},
+		info:       nodeagent.NodeInfo{Owner: core.ExecutionOwner{NodeID: "active", Incarnation: "current"}},
+		registered: true, registryFencedAt: time.Now(),
+	}
+	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, router: d}}
+	directory := &NodeDirectorySnapshot{FencedIncarnations: map[string]string{"absent": "older", "active": "current"}}
+	var next controlstreams.IdentityTopologySnapshot
+	s.populateIdentityDirectory(&next, directory, 1)
+	if next.FencedIncarnations["absent"] != "operator" || next.FencedIncarnations["active"] != "current" || len(next.NodeDirectory) != 0 {
+		t.Fatalf("incorrect fence projection: %+v", next)
+	}
+}
+
+func TestGetIdentityRejectsExpiredLegacyHead(t *testing.T) {
+	s := &Server{sandboxGateway: &sandboxGateway{}}
+	head := controlstreams.IdentityTopologySnapshot{
+		Revision: 1, IssuedAt: time.Now().Add(-controlstreams.IdentitySnapshotTTL - time.Minute),
+		DataGatewayIdentities: []controlstreams.RoleIdentity{{CommonName: "edge"}},
+	}
+	s.identityStream.current.Store(&signedMembership{full: head})
+	leaf := &x509.Certificate{Subject: pkix.Name{CommonName: "edge"}, SerialNumber: big.NewInt(1)}
+	for _, path := range []string{"/internal/streams/identity", "/internal/streams/node-directory?since=1"} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+		w := httptest.NewRecorder()
+		s.getIdentity(w, r)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s returned %d for expired legacy head", path, w.Code)
 		}
 	}
 }

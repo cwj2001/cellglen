@@ -406,6 +406,9 @@ func (p controllerCredentials) Resolve(ctx context.Context, q egressbroker.Crede
 }
 
 func (a *Agent) sendHeartbeat(parent context.Context, body []byte) {
+	a.mu.Lock()
+	bootVerify := a.bootFencePending
+	a.mu.Unlock()
 	s := a.streams
 	urls := s.identity.Load().ControlPlaneURLs
 	start := s.nextURL.Add(1) - 1
@@ -423,6 +426,9 @@ func (a *Agent) sendHeartbeat(parent context.Context, body []byte) {
 		}
 		r.Header.Set("Content-Type", "application/json")
 		headers(r, a.cfg.ID, a.Incarnation(), a.cfg.ClusterID, 0)
+		if bootVerify {
+			r.Header.Set(HeaderBootVerify, "1")
+		}
 		res, err := client.Do(r)
 		if err != nil {
 			stop()
@@ -442,7 +448,7 @@ func (a *Agent) sendHeartbeat(parent context.Context, body []byte) {
 		}
 		if res.StatusCode == http.StatusOK {
 			s.verifiedURL.Store(index)
-			if a.clearBootFenceVerification(ctx) {
+			if bootVerify && a.clearBootFenceVerification(ctx) {
 				slog.InfoContext(ctx, "node boot fence verification succeeded; admission reopened", "nodeID", a.cfg.ID)
 			}
 		} else if readErr == nil && len(data) <= 4096 && parseHeartbeatFence(res.StatusCode, data, a.cfg.ID, a.Incarnation()) {
