@@ -1,0 +1,43 @@
+docs/reference/api.md
+  s_a7503316bd75f2::t_f70601ae7bfcfb 408,419-432
+internal/guestproxy/policy.go
+  s_a7503316bd75f2::t_c62027547e170a 113
+internal/guestproxy/policy_test.go
+  s_a7503316bd75f2::t_bd35aff54e819f 31-90
+operations/README.md
+  s_a7503316bd75f2::t_5927d17cc137b7 1133-1168
+operations/sdk-support.md
+  s_a7503316bd75f2::t_a9c9cf8b548a74 330-384
+validation/e2b-protocol/inventory.json
+  s_a7503316bd75f2::t_4b14dc85cb0c76 208-220,1639,1646-1647,1649-1650,1780,1787-1788,1790-1791
+validation/guest-observation/acceptance.mjs
+  s_a7503316bd75f2::t_6f8392cda3a47a 1-229
+validation/guest-observation/acceptance.test.mjs
+  s_a7503316bd75f2::t_45e3acf907d369 1-143
+validation/guest-observation/source-evidence.json
+  s_a7503316bd75f2::t_3444921962b3c9 1-89
+validation/guest-observation/supplement.mjs
+  s_a7503316bd75f2::t_d64ef749fb8a7b 1-62
+validation/sdk-interactions/run.mjs
+  s_a7503316bd75f2::t_bc07e8c8ab411e 14,16,80-96,130-138,197-200,210,230,273-275
+validation/sdk-interactions/run.test.mjs
+  s_a7503316bd75f2::t_5e1f586788b520 10,231-253
+validation/sdk/package.json
+  s_a7503316bd75f2::t_e2fd40353a480f 10
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f53aaa8d1917cfcf99152bfb5b41affc5dde13b8",
+  "prompts": {},
+  "sessions": {
+    "s_a7503316bd75f2": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18656-de22-7783-a979-f72ae6ca37f3",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

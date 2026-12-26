@@ -1,0 +1,97 @@
+internal/server/execution_capacity_test.go
+  s_481d5c1934e48f::t_bab6690a5f0ded 1226-1236,1255,1322-1333,1349
+  s_481d5c1934e48f::t_94e3e53aab2055 928-930,1224-1225,1237-1254,1256-1321,1334-1348
+internal/server/execution.go
+  s_42e6fedded1019::t_90c1619310d6e6 115-117
+  s_42e6fedded1019::t_1985e99018d331 48-72,146-157,161,420,472,554,562-593,595,599-600,603-605,607,610-619,621-623
+cmd/metadata-migrate/main_test.go
+  s_42e6fedded1019::t_fd3a0338207ab1 212-219
+docs/operations/day-two.md
+  s_42e6fedded1019::t_5db13b39f33e77 145,148,151,164,166-167,169-171,175,177,179,181,183
+docs/operations/deployment.md
+  s_42e6fedded1019::t_0b41d4ead15bd5 143
+docs/operations/troubleshooting.md
+  s_42e6fedded1019::t_531a0853a9bd81 61-62
+docs/operations/upgrades.md
+  s_42e6fedded1019::t_e635b99ae57612 124
+docs/reference/api.md
+  s_42e6fedded1019::t_78069e926999bc 438-440,445
+docs/reference/compatibility.md
+  s_42e6fedded1019::t_ee993d097389ed 69
+docs/reference/operational-contracts.md
+  s_42e6fedded1019::t_2107df67e3413a 32
+internal/legacymetadata/export.go
+  s_42e6fedded1019::t_f447ab37f1a360 267-268
+internal/server/controller_http_test.go
+  s_42e6fedded1019::t_8e6ec1e57426cf 446,453,482
+internal/server/node_observer_native_fixture_test.go
+  s_42e6fedded1019::t_3c0cc225144834 687-691,718
+internal/server/node_policy_actions_test.go
+  s_42e6fedded1019::t_5efa307f66caac 1-884
+internal/server/node_policy_revision_test.go
+  s_42e6fedded1019::t_7966457284c468 61-66,68,166-171,173,235,245,251-256,504-518,529-551,577-589,631,635,638,642,645,648-720,726,755-757
+internal/server/routing_hardening_test.go
+  s_42e6fedded1019::t_b2afa83e8d1243 137
+internal/server/server.go
+  s_42e6fedded1019::t_f00d4011bc33d0 109
+internal/store/node_policy_actions.go
+  s_42e6fedded1019::t_d246440b0b2e1b 1-186
+internal/store/node_policy_actions_test.go
+  s_42e6fedded1019::t_3166300a698bfb 1-692
+internal/store/node_policy_cas_test.go
+  s_42e6fedded1019::t_39b2fbc836ff2b 6,16-18,35,42,44-47,49-52,62-63,75,79-80,82-84,91-96,98-109,113-123,127,131,137-138,140,144-145,147,152-153,155-162,166,169-171,173,175-176,179,183,186-187,191-192,198-199,201-203,205-208,212,215,222-223,225-231,234-241,247-248,250,254-255,259-261,263-264,266,269,271-275
+internal/store/nodes.go
+  s_42e6fedded1019::t_8cdc0f33c46e22 32,34-39,239,243
+internal/store/postgres_test.go
+  s_42e6fedded1019::t_acc7dac7df5788 6,271-293
+internal/store/schema.go
+  s_42e6fedded1019::t_a2248919078834 35,93,101-126,135
+internal/store/store.go
+  s_42e6fedded1019::t_aaee17971bee0f 15-23,48
+internal/store/store_test.go
+  s_42e6fedded1019::t_8d41d87208ccab 6,58-60,63,136-138,152-153,175-215
+operations/README.md
+  s_42e6fedded1019::t_2d2771ad2c0994 384,389
+operations/controller-ha-contract.md
+  s_42e6fedded1019::t_82cd04b789b5f5 11,18,116,120,123
+operations/node-policy.md
+  s_42e6fedded1019::t_230adcdeabfa3c 5,36,39,42,44-46,51,54,56-57,59-75,77,79-81,95,103,119-127
+validation/guest-version/INPUT.md
+  s_42e6fedded1019::t_1ac183ccd13e24 67-73
+validation/node-policy/acceptance.py
+  s_42e6fedded1019::t_c4794f4bd743d5 14-18,20-23,41,45,278-279,290,300-314,317,319-320,327,344-350,353-354,359,365-406,417-433,435-453,455-471,473,475-476
+validation/node-policy/test_acceptance.py
+  s_42e6fedded1019::t_070680ec585b30 150,152-187
+validation/test_guest_version_native_observer.py
+  s_42e6fedded1019::t_fbde56199bdfd7 139-143
+internal/server/execution_capacity.go
+  s_481d5c1934e48f::t_00af51c52ba326 194,395
+internal/server/node_policy_actions.go
+  s_481d5c1934e48f::t_827c90dd674f48 1-269
+internal/server/nodes.go
+  s_481d5c1934e48f::t_5d82511326490c 6,211,216-222,230,237,422,425-427,430-434,436-437,440
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6129a36b88bbe38d58a8e3a298abe2768edc5fee",
+  "prompts": {},
+  "sessions": {
+    "s_42e6fedded1019": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1859b-9b29-72c3-8aab-15593c65d209",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_481d5c1934e48f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19bc8-5db8-74e3-8d4d-29302ffc74bb",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

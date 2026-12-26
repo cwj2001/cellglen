@@ -1,0 +1,58 @@
+internal/cli/ops_host_test.go
+  s_f3efe19c63afa7::t_17be9a72932012 1-292,294-298,303-562,564-573,594-669
+  s_f3efe19c63afa7::t_30c5ac38fe6a5a 293,299-302,563,574-593
+internal/cli/cli.go
+  s_f3efe19c63afa7::t_dac2073bb5415a 249-254,339-344
+  s_f3efe19c63afa7::t_a36e5caa28bd7e 18,23,25-27,30,33-38,173-193,195-196,205-213,218-230,248,271-291,320-322,338,345-349
+  s_f3efe19c63afa7::t_dbf5066d84e565 350
+internal/cli/artifacts_pinned.json
+  s_f3efe19c63afa7::t_414da726e00b03 1-9
+internal/cli/init_test.go
+  s_f3efe19c63afa7::t_86fd58623cd678 191-194
+cmd/cellglen/main_test.go
+  s_f3efe19c63afa7::t_9638336c7e5840 114-115
+internal/cli/lifecycle.go
+  s_f3efe19c63afa7::t_a0dfeb76403992 95,102,123-126,325-326,330-376,380-464,740-749,804
+  s_f3efe19c63afa7::t_90996aebf812b0 327-329,377-379
+internal/cli/template.go
+  s_f3efe19c63afa7::t_e34dd00fffb774 21,23,25-29,34,43,76,103,123-126,204-206,281-298,302,332-336,352,359
+internal/cli/host.go
+  s_f3efe19c63afa7::t_879a0d10879635 1-85,87-103,116-168,204-206,210-555,560-594,596,599,607-614,616-617,621-622,636-642,644-650,652,658-717,722-852
+  s_f3efe19c63afa7::t_a7a5f57330acc0 86,108-110,169-203,207-209,556-559,595,597-598,600-606,615,618-620,623-635,643,651,653-657,718-721
+  s_f3efe19c63afa7::t_60e4b4b5da2ffc 104-107,111-115
+internal/cli/init.go
+  s_f3efe19c63afa7::t_9ddefed8786c35 832-833,841-843
+  s_f3efe19c63afa7::t_908907fb67d71d 830,839-840
+internal/cli/ops_api_test.go
+  s_f3efe19c63afa7::t_30744174d69c70 1-483
+internal/cli/node_ops.go
+  s_f3efe19c63afa7::t_056c1d8d38c2f0 9
+  s_f3efe19c63afa7::t_9ef4fe58bcb385 131
+  s_f3efe19c63afa7::t_743532033dd89e 1-8,10-130,132-362
+internal/cli/artifacts.go
+  s_f3efe19c63afa7::t_c8f2e28f3e1675 23-24,131,136-139,266,274-277
+  s_f3efe19c63afa7::t_399fb1b55a592a 1-22,25-130,132-135,140-265,267-273,278-533
+internal/cli/template_test.go
+  s_f3efe19c63afa7::t_9f8e0e66171666 243-244,264-308
+  s_f3efe19c63afa7::t_7059e13a606071 309-310
+internal/cli/doctor.go
+  s_f3efe19c63afa7::t_3a0862b05230a7 1-768
+internal/cli/outcome.go
+  s_f3efe19c63afa7::t_9d782faea0a5bb 16-34,59
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "11b478e20ce4c5eece615ddecc14e0b37b0f02e6",
+  "prompts": {},
+  "sessions": {
+    "s_f3efe19c63afa7": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ee6d6d59-5ea3-4670-a0e2-42cac2166a4a",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

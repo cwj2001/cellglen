@@ -1,0 +1,35 @@
+operations/README.md
+  s_de0d02a53d7492::t_b112891796b5e6 415-420,1869-1871
+operations/systemd/README.md
+  s_de0d02a53d7492::t_2583e6ad435b24 3-6,8-10,14,16-37,40-43,47-49,51-59,62-67,69-72,80-84,86-91,95,97-116,120-121,124-127,130-136,138-144,148-161
+validation/systemd/README.md
+  s_de0d02a53d7492::t_0683fc97ab65d0 1,3-5,7-11,13,16,19-23,27-32,34-39,41-42,46-48,52-58,62,64-84,88-94,96-100,102,104-140,142-181,183-194,196,198-209,211,213-268
+internal/server/node_observer_test.go
+  s_94d5ad0c49b040::t_a7651b3006d9d0 743-752,761,884-886,973-1009
+validation/http-publication/README.md
+  s_94d5ad0c49b040::t_e879d506e7dc90 182-187
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "51213ca744fbc8d6fe1e69bb4e42591522606ff5",
+  "prompts": {},
+  "sessions": {
+    "s_94d5ad0c49b040": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1aa81-8c22-75b0-9baa-7b8c9cab1abc",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_de0d02a53d7492": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18f96-8f85-7086-a7ff-af9b6a6f75e4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

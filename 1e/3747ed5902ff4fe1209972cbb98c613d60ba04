@@ -1,0 +1,20 @@
+internal/egress/compile.go
+  h_80542e13e8372a 142-145,152-158,212-234,273
+internal/egress/domain_native.go
+  h_80542e13e8372a 1-293
+internal/egress/domain_native_test.go
+  h_80542e13e8372a 1-217
+internal/egress/types.go
+  h_80542e13e8372a 12-23,177-199,211
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1e3747ed5902ff4fe1209972cbb98c613d60ba04",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

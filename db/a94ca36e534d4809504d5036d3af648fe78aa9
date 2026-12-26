@@ -1,0 +1,27 @@
+docs/operations/upgrades.md
+  s_de0d02a53d7492::t_9863a0c7f82754 96-101
+internal/nodeagent/placement_observation_test.go
+  s_de0d02a53d7492::t_8cc37a7f66c9db 197
+internal/server/execution_capacity_test.go
+  s_de0d02a53d7492::t_73c328998297c9 317,778
+internal/server/node_policy_actions_test.go
+  s_de0d02a53d7492::t_e8957b42bac3ac 257,342,440,538,615,722,829
+validation/native/management_test.go
+  s_de0d02a53d7492::t_00570cf2c9b633 27-36,562
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "dba94ca36e534d4809504d5036d3af648fe78aa9",
+  "prompts": {},
+  "sessions": {
+    "s_de0d02a53d7492": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18f96-8f85-7086-a7ff-af9b6a6f75e4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

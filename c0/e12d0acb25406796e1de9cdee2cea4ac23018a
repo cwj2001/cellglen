@@ -1,0 +1,16 @@
+AGENTS.md
+  h_80542e13e8372a 19,129-130
+MERGE_POLICY.md
+  h_80542e13e8372a 38-39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c0e12d0acb25406796e1de9cdee2cea4ac23018a",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

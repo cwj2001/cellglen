@@ -1,0 +1,102 @@
+internal/worker/pool_custody.go
+  s_3eab746bfad563::t_36496a8db79236 24,26
+  s_3eab746bfad563::t_8f58dce9daab7a 1-23,25,27-28
+  s_3eab746bfad563::t_83922a0557e31e 29-31
+cmd/node-agent/recovery.go
+  s_3eab746bfad563::t_3f3e0281bb30d2 1-41,43
+  s_3eab746bfad563::t_85eb41c96e517d 42
+  s_3eab746bfad563::t_aa97b8c4dec158 44-46
+internal/nodeagent/data_client_test.go
+  s_3eab746bfad563::t_334c6055a55733 58
+internal/worker/recovery_proof.go
+  s_3eab746bfad563::t_08efbcf35d2c39 1-30
+  s_3eab746bfad563::t_25754012021560 31-33
+internal/worker/stopped_pool.go
+  s_3eab746bfad563::t_cdda9219c85c3b 37
+  s_3eab746bfad563::t_9b4cd786abce55 1-7,9-35,38-49,60-61,63-64,70,76-79,82-83,85-120,122-158,183
+  s_3eab746bfad563::t_8dfeeea07b617f 121,174-182
+  s_3eab746bfad563::t_d75f34e376e2f8 8,50-59,62,65-69,84,159-173
+  s_3eab746bfad563::t_f893fbe7c8893e 71-75,80-81
+  s_3eab746bfad563::t_53e5997fb14f55 36
+  s_3eab746bfad563::t_eb36793db84161 184-186
+internal/nodeagent/reconcile_test.go
+  s_3eab746bfad563::t_9bb1b6959ea75c 1-7,9-71,78,85
+  s_3eab746bfad563::t_0052c2d0125465 8,72,91,95-119
+  s_3eab746bfad563::t_0bde60d7752a73 73-77
+  s_3eab746bfad563::t_718b170cbcd799 79-84
+  s_3eab746bfad563::t_d60e95c8ad14f5 86-90
+  s_3eab746bfad563::t_93cdece52cfb82 92-94
+  s_3eab746bfad563::t_aab5b522f58d9c 120-122
+internal/nodeagent/executor.go
+  s_3eab746bfad563::t_50f6a66f2ccfcc 411-413,506-515,533-537,559,587-589
+  s_3eab746bfad563::t_f82ea4cf53ddf4 590-592
+internal/nodeagent/paired_checkpoint.go
+  s_3eab746bfad563::t_b1249a6d2d64fc 131,137-145,157-179,193,200-204
+  s_3eab746bfad563::t_0fb1cacbc102fa 1-95,98-130,132-136,146-147,149-156,180-189,191-192,194-198,205-206,208
+  s_3eab746bfad563::t_a551b70f0dc429 148,190,199
+  s_3eab746bfad563::t_d508ccac007298 96-97
+  s_3eab746bfad563::t_0d2dce3e6e0758 207
+  s_3eab746bfad563::t_91b8ef60520c15 209-211
+internal/nodeagent/paired_checkpoint_test.go
+  s_3eab746bfad563::t_9f2d4de12c5447 59-72,75-79
+  s_3eab746bfad563::t_cf5ef93c75acf2 30-41,43,45,47
+  s_3eab746bfad563::t_9de06fd4d69db3 1-29,42,44,46,48-58,73-74,80-83
+  s_3eab746bfad563::t_2cfe4d894e5310 84-86
+cmd/node-agent/main.go
+  s_3eab746bfad563::t_ef8abd7cb49af1 18,23-25,30-32,78-88
+internal/nodeagent/completion_witness.go
+  s_3eab746bfad563::t_f9a4e76cd65cfc 1-91
+  s_3eab746bfad563::t_0068c49e6f584a 92-94
+internal/nodeagent/checkpoint_manifest.go
+  s_3eab746bfad563::t_b58532e07f1240 1-5,7-14,16-31
+  s_3eab746bfad563::t_1d97a4bf720668 6,15
+internal/nodeagent/checkpoint_sqlite.go
+  s_3eab746bfad563::t_5a66b45885bb94 1-48
+  s_3eab746bfad563::t_8740c54471d865 49-51
+cmd/node-agent/recovery_test.go
+  s_3eab746bfad563::t_e45928e655c1cd 1-42
+  s_3eab746bfad563::t_fe7c4926776383 43-45
+internal/nodeagent/paired_restore.go
+  s_3eab746bfad563::t_c2e4b09acd65a7 1-27,30-42,48-80,83-101,103-111
+  s_3eab746bfad563::t_26e452aaa7ae32 43-47
+  s_3eab746bfad563::t_6f4542a102135b 28-29
+  s_3eab746bfad563::t_b16c781e010c2f 81-82
+  s_3eab746bfad563::t_a5e53acee50a8c 102
+  s_3eab746bfad563::t_cd3f692a4339fb 112-114
+internal/worker/stopped_pool_test.go
+  s_3eab746bfad563::t_d5e317994590b0 4,10-11,40-65
+  s_3eab746bfad563::t_2a6a3e317cfbab 1-3,5-9,12-39,66
+  s_3eab746bfad563::t_58ecaff51250d0 67-69
+internal/nodeagent/reconcile.go
+  s_3eab746bfad563::t_3d5893f527b71f 5,17,51-59,83,179,183,208
+  s_3eab746bfad563::t_0bfc909c0a2cc1 123,131,146-147,160-161,166-169,175,207
+  s_3eab746bfad563::t_b5a1ea633c1aab 88-89,94-99,112,115,119,121,143,155-157,159,170-173
+  s_3eab746bfad563::t_6f50d1e931d48b 1-4,6-16,18-50,60-82,84-87,90-93,100-111,113-114,116-118,120,122,124-130,132-142,144-145,148-154,158,162-165,174,176-178,180-182,184-206
+  s_3eab746bfad563::t_af69da893d4578 209-211
+internal/nodeagent/agent_test.go
+  s_3eab746bfad563::t_fd1d96cfb22967 94,141
+internal/nodeagent/journal.go
+  s_3eab746bfad563::t_bd0a3006ef354c 122,127-128,130,136-144
+internal/nodeagent/service.go
+  s_3eab746bfad563::t_42c94f726c1573 52
+internal/nodeagent/wire.go
+  s_3eab746bfad563::t_5ee942dac275ac 8,77-78,111
+internal/worker/resources.go
+  s_3eab746bfad563::t_32d1ecd9f0587c 129-131
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "037dbd493e57b30880b4453c077057b479cf74bd",
+  "prompts": {},
+  "sessions": {
+    "s_3eab746bfad563": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a158e3-c4f3-7201-a56b-7b80afbd5cb9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

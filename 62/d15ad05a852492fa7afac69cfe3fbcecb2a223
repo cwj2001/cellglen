@@ -1,0 +1,52 @@
+operations/sdk-support.md
+  s_cc44a89ac3184a::t_e8a7d577849333 100,123
+internal/worker/remote_suspension_backing_test.go
+  s_4f646119c60274::t_041b9f6ad3dc46 209,598,638-641
+operations/README.md
+  s_cc44a89ac3184a::t_bec0679533b8de 717-728,739-750,752,763-770,774
+  s_cc44a89ac3184a::t_e9e6dfba02074f 751,753-762
+  s_cc44a89ac3184a::t_e7183c73d5c816 771-773
+  s_cc44a89ac3184a::t_cbdcb5ca7d6508 615,622-628,633,635,639,647,671-674,678
+  s_cc44a89ac3184a::t_e2cadf8a705782 679-681
+  s_cc44a89ac3184a::t_f260e792b6e0e9 775-777
+internal/nodeagent/remote_suspension_test.go
+  s_d0c803ec93c16e::t_3da70c57033643 8,19,1757-1949
+internal/nodeagent/import_proof.go
+  s_d0c803ec93c16e::t_e617e2e58e32e9 10,60,115-123,129
+internal/nodeagent/suspension_backing.go
+  s_d0c803ec93c16e::t_eb00c0fd3f87b9 213-219
+internal/nodeagent/suspension_backing_ownership.go
+  s_d0c803ec93c16e::t_9e7ca214d2c9dc 49-55,71,107-109,129
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "62d15ad05a852492fa7afac69cfe3fbcecb2a223",
+  "prompts": {},
+  "sessions": {
+    "s_4f646119c60274": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1879d-20bc-76c5-91e2-aea28f3bde1a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_cc44a89ac3184a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a186ce-5125-7046-ab5c-b37ee0694a5d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_d0c803ec93c16e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a186e2-f368-7634-bfdc-92ba59264756",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

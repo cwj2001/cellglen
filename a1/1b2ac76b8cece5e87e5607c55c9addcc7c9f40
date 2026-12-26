@@ -1,0 +1,49 @@
+internal/nodeagent/suspension_native_remote_lifetime_test.go
+  s_cc3ba2fd86f657::t_9cd5a687fd7f83 1-205,207-278,280-319
+  s_cc3ba2fd86f657::t_0a099000febad6 206,279
+SANDBOX_PLAN.md
+  s_b31a20a2183229::t_181ddd4363931c 4713-4714
+  s_b31a20a2183229::t_b43f21b22fa185 4641-4646,4683-4703,4705-4708,4767-4769,4776-4809
+README.md
+  s_b31a20a2183229::t_91aeabd90983cb 91-101
+docs/concepts/lifecycle.md
+  s_b31a20a2183229::t_b30731e5fcacf4 66,70-114,149
+docs/reference/api.md
+  s_b31a20a2183229::t_b9e9d9e7060258 80-81,87,141-185,193-194,205,213
+docs/reference/compatibility.md
+  s_b31a20a2183229::t_8f2a3509eb87d4 21,54-55,61-77
+internal/nodeagent/suspension_native_remote_preflight_test.go
+  s_cc3ba2fd86f657::t_3dbd8fb2049d2b 28,64-65,169-191
+internal/nodeagent/suspension_native_remote_test.go
+  s_cc3ba2fd86f657::t_891ba988a6ca5f 37-38,67,661-662
+internal/nodeagent/suspension_native_test.go
+  s_cc3ba2fd86f657::t_bb14f5b6597cff 233-237
+operations/README.md
+  s_b31a20a2183229::t_268e296ec5714b 624,626-630,684-690,771-775,814-816,847-848
+operations/sdk-support.md
+  s_b31a20a2183229::t_9c61bbc17587b3 101
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a11b2ac76b8cece5e87e5607c55c9addcc7c9f40",
+  "prompts": {},
+  "sessions": {
+    "s_b31a20a2183229": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18faf-5ebc-7239-8a52-c7ce6d23b12b",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_cc3ba2fd86f657": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18fae-d16e-7639-ad45-bbf1b5a65c37",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

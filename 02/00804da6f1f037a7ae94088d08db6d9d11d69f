@@ -1,0 +1,45 @@
+cmd/resource-window-proof/bindings.go
+  s_9b8faa00660180::t_a098df8a8482f7 1-36
+cmd/resource-window-proof/host.go
+  s_9b8faa00660180::t_4e9c8975e5346e 1-172
+cmd/resource-window-proof/main.go
+  s_9b8faa00660180::t_b4873ca72138af 1-91
+cmd/resource-window-proof/main_test.go
+  s_9b8faa00660180::t_56bdfb25391293 1-209
+cmd/resource-window-proof/manifest.go
+  s_9b8faa00660180::t_8ab0897a232726 1-169
+cmd/resource-window-proof/supported_profile_test.go
+  s_9b8faa00660180::t_3dc4ca9b3c6263 1-380
+cmd/resource-window-proof/verify.go
+  s_9b8faa00660180::t_8075b4488435be 1-250
+internal/nodeagent/window_proof.go
+  s_9b8faa00660180::t_49769a7dbd4893 1-192
+internal/nodeagent/window_proof_test.go
+  s_9b8faa00660180::t_22860b9182fda5 1-241
+internal/worker/window_native.go
+  s_9b8faa00660180::t_a84e2fa263f76c 1-299
+internal/worker/window_proof.go
+  s_9b8faa00660180::t_820bb88dc1e025 1-184
+internal/worker/window_proof_test.go
+  s_9b8faa00660180::t_0d8f9a415a0bbd 1-575
+internal/worker/window_runtime.go
+  s_9b8faa00660180::t_4f6044c689b095 1-93
+operations/resource-windows.md
+  s_9b8faa00660180::t_363f6d1e56d980 172,184-245,256-259,262-264
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0200804da6f1f037a7ae94088d08db6d9d11d69f",
+  "prompts": {},
+  "sessions": {
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

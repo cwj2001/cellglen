@@ -1,0 +1,25 @@
+validation/lifetime-control/owner.py
+  s_0a9554fa6c93f7::t_316dae34e504ac 275-317,484-487
+validation/lifetime-control/test_owner.py
+  s_0a9554fa6c93f7::t_fbf5c07029af61 3,170-199,204-211,396-402,404-408,416-442,444-448,450-453
+  s_0a9554fa6c93f7::t_3dd8d2841f40e9 169,200-202,403,409-415,443
+  s_0a9554fa6c93f7::t_4254582124baf7 203
+operations/sdk-support.md
+  s_0a9554fa6c93f7::t_91621e0c4098df 172-177
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "591ac956309c03e193c8967e9eff65b9f62dae68",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

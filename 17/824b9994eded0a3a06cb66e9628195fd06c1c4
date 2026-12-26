@@ -1,0 +1,79 @@
+validation/test_native_sqlite_reader.py
+  s_732e17047ccc19::t_377e6fd3f04b3e 180-237
+  s_732e17047ccc19::t_3ad39d1d390d02 1,15,52,56,59,61,244
+internal/worker/window_c04_reader_qualification_test.go
+  s_732e17047ccc19::t_51e3cb93ce6285 1-83
+  s_732e17047ccc19::t_b94f946cb4e4d0 84-86
+  s_732e17047ccc19::t_7efbc4da345484 87-135
+internal/worker/window_native_c04_qualification_test.go
+  s_732e17047ccc19::t_1ba4a4a455d16a 170-182,184-190
+internal/worker/window_native_reader_qualification_test.go
+  s_732e17047ccc19::t_db12c01d59a78a 19-20,25,33,37,40-44
+validation/native-state-proof/acceptance.py
+  s_732e17047ccc19::t_3aae42675d6d52 1-377,379-476
+  s_732e17047ccc19::t_4a20e7e50d2fa8 378
+internal/worker/window_sqlite.py
+  s_63f043114c432c::t_7464197066be54 2,5-6,8-9,106-107,125-143,146,156-161,172-182,196,198-201,206
+internal/worker/window_staging_test.go
+  s_bebd1d6baec050::t_5779741c70075c 132
+cmd/native-state-proof/c04_policy_test.go
+  s_732e17047ccc19::t_3d6e0fbf90ba45 19-22
+cmd/native-state-proof/main_test.go
+  s_732e17047ccc19::t_2daa6fec6cee40 73,80
+cmd/native-state-proof/supported_profile_test.go
+  s_732e17047ccc19::t_73de219409548b 42,336
+cmd/native-state-proof/verify.go
+  s_732e17047ccc19::t_f5fe75ed2f5664 16,28,76-77,193,207,225-227
+internal/nodeagent/window_proof.go
+  s_732e17047ccc19::t_cf6f594eef9e34 28-30,33,65
+internal/worker/resources.go
+  s_732e17047ccc19::t_46c8554c5347b1 85
+internal/worker/window_native.go
+  s_732e17047ccc19::t_73a98b161a75f4 74
+internal/worker/window_proof.go
+  s_732e17047ccc19::t_4f93fc9483320d 148-151,160-170,242
+internal/worker/window_proof_test.go
+  s_732e17047ccc19::t_10970c922b3416 38,123,150,201,224,291,305,332,364,396,431,512,547,574
+internal/worker/window_snapshots_invalid_test.go
+  s_732e17047ccc19::t_8e8a241263b4f7 166
+internal/worker/window_snapshots_test.go
+  s_732e17047ccc19::t_981eb4c60afa4b 25,68,106
+internal/worker/window_sqlite_reader.go
+  s_732e17047ccc19::t_cc68013d8a9db6 12,23,31-32,35,44,46,69,85-86,101-106,108-112,118-125,155,166-172,202-212,237,240-253,261-262,283-299,302,304,352-356
+internal/worker/window_staging.go
+  s_732e17047ccc19::t_f2eab2072cfa6b 4,13,23-25,66-87,109-162
+operations/staging-profile.md
+  s_732e17047ccc19::t_4ae33a9ba77217 109-125,148-149,167-181
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "17824b9994eded0a3a06cb66e9628195fd06c1c4",
+  "prompts": {},
+  "sessions": {
+    "s_63f043114c432c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17c42-7eb9-7186-bbcf-517b295fcb62",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_bebd1d6baec050": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17c80-7116-7741-bf40-55aa6c26576f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

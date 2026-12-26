@@ -1,0 +1,19 @@
+internal/checkpointstore/store_test.go
+  s_33fe6c92fe5aad::t_c7bfe2d0fd4c01 19,273-277,282,310-337,344-365,367-372
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7304371b3a46d1b36ebce8b286859ead483f310a",
+  "prompts": {},
+  "sessions": {
+    "s_33fe6c92fe5aad": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f83-d9d8-7413-b3c7-3e9c401011ed",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

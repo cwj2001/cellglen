@@ -1,0 +1,19 @@
+internal/nodeagent/native_absence_recovery_test.go
+  s_cac23895a187fd::t_d1bce6f2e89a84 472-474
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "93cdc6f3b3f7e4d0aeaa871de71e60953ad2c057",
+  "prompts": {},
+  "sessions": {
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

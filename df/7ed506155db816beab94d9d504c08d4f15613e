@@ -1,0 +1,48 @@
+docs/development/n1-handoff.md
+  h_80542e13e8372a 46-51
+docs/guides/egress.md
+  h_80542e13e8372a 5-26,65-75,118-144
+docs/reference/api.md
+  h_80542e13e8372a 108,114-120,143,145-146,148-150,155-162
+docs/reference/cli.md
+  h_80542e13e8372a 24,58-59,61-62
+docs/reference/compatibility.md
+  h_80542e13e8372a 17
+docs/reference/configuration.md
+  h_80542e13e8372a 399
+internal/cli/lifecycle_egress_test.go
+  h_80542e13e8372a 40,42,123-125
+internal/egress/codec.go
+  h_80542e13e8372a 146,148,151,155,158,160-161,165,167-177,179-187,189,191,193,195,236,239
+internal/egress/codec_test.go
+  h_80542e13e8372a 16-18
+internal/egress/domain_native.go
+  h_80542e13e8372a 269,271,276-277,279
+internal/egress/domain_native_test.go
+  h_80542e13e8372a 43-44,68,70-76
+internal/egress/domain_test.go
+  h_80542e13e8372a 358-362,364-373,375-380,382-383,387-401,404-406,408-410,413-415
+internal/server/egress.go
+  h_80542e13e8372a 49,51-57
+internal/server/egress_test.go
+  h_80542e13e8372a 8-9,22,24,32-35,42,74,76-106,119-120,150-151,196-243
+internal/server/server.go
+  h_80542e13e8372a 246,255
+validation/core-evidence.mjs
+  h_80542e13e8372a 60-64,67-71,86,88,93-108
+validation/sdk/acceptance.mjs
+  h_80542e13e8372a 806,810
+validation/sdk/egress-negatives.test.mjs
+  h_80542e13e8372a 6,30,55-67
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "df7ed506155db816beab94d9d504c08d4f15613e",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,21 @@
+AGENTS.md
+  s_0a9554fa6c93f7::t_157efa973a0a82 31,33,42-46,69-77,92,105-107,115-118
+operations/resource-windows.md
+  s_0a9554fa6c93f7::t_84200c2f38baae 34,62,254
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4a9c3a434af7f019404236927072c0f1697c5059",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+AGENTS.md
+  s_9b8faa00660180::t_ae672a4f4f93c1 34-37
+.omp/skills/autonomous-advance/SKILL.md
+  s_9b8faa00660180::t_90d49886b35ce6 9,13-17,19
+  s_9b8faa00660180::t_fdb9256da778b5 1-8,10-12,18,20-26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ac5e77dacc115e21100499eceac535bf4724331d",
+  "prompts": {},
+  "sessions": {
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

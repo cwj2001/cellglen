@@ -1,0 +1,24 @@
+scripts/native_catalog_observation.py
+  s_04ff2314e34f68::t_0c42c217d80c1d 489,506-507,868,877-879
+scripts/test_native_catalog_observation.py
+  s_04ff2314e34f68::t_a2886aa353bcc9 1040-1066
+operations/systemd/README.md
+  s_04ff2314e34f68::t_89fa0a83cf7f11 474-479
+  s_04ff2314e34f68::t_ad6bc5f52796d5 480
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f4c67b93b1ca7ab9ddec25adcfdf55561e46097d",
+  "prompts": {},
+  "sessions": {
+    "s_04ff2314e34f68": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1a44b-c23d-7151-910f-8b55069efece",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

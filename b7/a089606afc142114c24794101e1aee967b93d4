@@ -1,0 +1,21 @@
+operations/resource-windows.md
+  s_9b8faa00660180::t_330a8688aa7f4b 234
+  s_9b8faa00660180::t_dc5ee016f9cf4b 120-125,147-154,177-182,213-233,235-245
+  s_9b8faa00660180::t_ccd9536d195168 246
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b7a089606afc142114c24794101e1aee967b93d4",
+  "prompts": {},
+  "sessions": {
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,23 @@
+operations/README.md
+  s_2267f607666869::t_cfb7deba4599bc 265-273
+internal/nodeagent/native_absence_original_reader_test.go
+  s_2267f607666869::t_d15712f37974bc 520-550
+internal/worker/native_absence_original_reader.go
+  s_2267f607666869::t_fc4316fd85c133 60-62,122,125-136,167-174,182
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ff77085affeb848a3cd50d8386bd8dacf16108f7",
+  "prompts": {},
+  "sessions": {
+    "s_2267f607666869": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f9c-4a77-701f-b34f-dec1aed83d5a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

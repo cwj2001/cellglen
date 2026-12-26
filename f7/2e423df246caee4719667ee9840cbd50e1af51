@@ -1,0 +1,18 @@
+validation/guest-version/INPUT.md
+  h_80542e13e8372a 104-112
+validation/guest-version/case-plan.json
+  h_80542e13e8372a 4
+validation/test_guest_version_consumer.py
+  h_80542e13e8372a 125-158
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f72e423df246caee4719667ee9840cbd50e1af51",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

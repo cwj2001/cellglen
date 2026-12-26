@@ -1,0 +1,205 @@
+docs/diagrams/backup-domains.mmd
+  s_fb4679e2eca119::t_59f9736a06fc5e 1-15
+docs/guides/pty-and-watch.md
+  s_4f3421cebd44b1::t_a60f3111f1227c 3,5-16,42-54,125-128,161-171,220-223,241-246
+  s_4f3421cebd44b1::t_f4b5b9eb136a09 247
+docs/getting-started/quickstart.md
+  s_512a2f94464da6::t_9dd562396a0138 3-16,20-26,38-39,42,44,57,68-80,163-164,167,197-198
+  s_512a2f94464da6::t_393b94fc41bcc9 199-200
+docs/diagrams/storage-boundaries.mmd
+  s_4f3421cebd44b1::t_195b3b444695ce 1-10
+docs/concepts/architecture.md
+  s_512a2f94464da6::t_c434b153359e1a 1,3,5-9,13-20,37-47,111
+docs/diagrams/deployment-topology.mmd
+  s_512a2f94464da6::t_e29334ff378dd1 1-10
+docs/operations/upgrades.md
+  s_fb4679e2eca119::t_8a884192221292 3,5-29,102-106
+  s_fb4679e2eca119::t_664660befac0b8 107
+docs/diagrams/full-checkpoint-restore-light.svg
+  s_deb394f1426d96::t_415306cc9141e9 1
+docs/getting-started/configuration.md
+  s_512a2f94464da6::t_d0c2dbd94b58cd 75
+  s_512a2f94464da6::t_7b05a9e0bd0a14 1-2,4,6,8,11-12,14-19,21-30,32,34-36,38-51,53,55,57-59,61-74,76-87,89,91,93-95,97,100,102-127,129,131,133-135,138-142,144,148,150-152,154,156,158,160-162,164-180,182,184-185,199-201,203-204
+  s_512a2f94464da6::t_2f2870bb697bdc 3,5,7,9-10,13,20,31,33,37,52,54,56,60,88,90,92,96,98-99,101,128,130,132,136-137,143,145-147,149,153,155,157,159,163,181,183,186-198,202
+  s_512a2f94464da6::t_2055c25349a444 205-206
+docs/diagrams/full-checkpoint-restore.mmd
+  s_4f3421cebd44b1::t_0de6eacf9b731a 1-8
+docs/diagrams/configuration-map.mmd
+  s_512a2f94464da6::t_413ceab7ef05b5 6
+  s_512a2f94464da6::t_413c5bc45b5a08 1-2,4
+  s_512a2f94464da6::t_6b8eb4f17a5594 3
+  s_512a2f94464da6::t_1bfb32352026ab 5
+  s_512a2f94464da6::t_5777e74cdb1864 7-8
+docs/diagrams/lifecycle-outcomes-light.svg
+  s_deb394f1426d96::t_61a4c8003e3d01 1
+docs/diagrams/recovery-path-dark.svg
+  s_deb394f1426d96::t_07a25447861596 1
+docs/diagrams/deployment-topology-dark.svg
+  s_deb394f1426d96::t_0ccc6b1c8f0e44 1
+docs/diagrams/full-checkpoint-restore-dark.svg
+  s_deb394f1426d96::t_150d5b3531ad8e 1
+docs/diagrams/configuration-map-light.svg
+  s_deb394f1426d96::t_4121b503e420a2 1
+docs/diagrams/template-delivery-dark.svg
+  s_deb394f1426d96::t_8b048e27a32862 1
+docs/diagrams/credential-map-dark.svg
+  s_deb394f1426d96::t_0e462a12b1d554 1
+docs/guides/checkpoints.md
+  s_4f3421cebd44b1::t_26b25e43296c37 3,5-21,45-51,66,70-73,93-94,110-111,114
+  s_4f3421cebd44b1::t_18da26b1cb23cf 115-117
+  s_deb394f1426d96::t_f37d73a15eab93 172-173,208-209
+docs/development/documentation-design.md
+  s_deb394f1426d96::t_2426e5f712b1c0 16-32
+docs/diagrams/deployment-checks-light.svg
+  s_deb394f1426d96::t_5a0edde55d69e0 1
+docs/reference/configuration.md
+  s_512a2f94464da6::t_79c3f8ed8e87b1 3,5-7,249
+  s_512a2f94464da6::t_62697cf5b07635 250
+docs/getting-started/overview.md
+  s_512a2f94464da6::t_30951281dbbd59 3,5,7,9-20,22-25,27,29,31,33-34,36-46,48,50,52-54,56,58,60,62
+  s_deb394f1426d96::t_41256075907e18 64
+docs/operations/deployment.md
+  s_fb4679e2eca119::t_19cc38c520eb15 3,5-9,13-20,30-42,112-114
+  s_fb4679e2eca119::t_0e225d71d72e5a 115
+docs/operations/backup-and-recovery.md
+  s_fb4679e2eca119::t_c830a08fefaf6a 3,5-9,13-22,34-45,70-74
+  s_fb4679e2eca119::t_79e9aa987fabc5 75
+docs/diagrams/backup-domains-dark.svg
+  s_deb394f1426d96::t_3b5f5e2aeca4fd 1
+docs/diagrams/credential-map.mmd
+  s_512a2f94464da6::t_08c0dc025ac670 1-9
+  s_512a2f94464da6::t_4cf84b7ce51f8d 10-11
+docs/diagrams/deployment-topology-light.svg
+  s_deb394f1426d96::t_b8703986651433 1
+docs/diagrams/deployment-checks.mmd
+  s_fb4679e2eca119::t_f7488690fc9ac2 1-10
+docs/diagrams/dark.json
+  s_deb394f1426d96::t_1ad87211ece459 1-26
+docs/operations/troubleshooting.md
+  s_fb4679e2eca119::t_5472c5d6de9e5d 88-93,104
+  s_fb4679e2eca119::t_c0ac401fab5bd1 3,5-31
+  s_fb4679e2eca119::t_b85c8e6464c904 105
+docs/diagrams/timeout-scopes.mmd
+  s_4f3421cebd44b1::t_a9aa15faf47f9a 1-9
+docs/guides/create-intents.md
+  s_4f3421cebd44b1::t_183c48644da588 3,5-21,59-61,101-102,105-108,123-124,164-169
+  s_4f3421cebd44b1::t_2871577632ea8b 170
+docs/guides/commands-and-files.md
+  s_4f3421cebd44b1::t_39270f54da14b2 3,5-16,30-33,68-71,89-92
+  s_deb394f1426d96::t_58659360b18f97 130-159,226-229,231,235-236
+docs/development/documentation.md
+  s_deb394f1426d96::t_9b1f3af658b524 51-94
+docs/diagrams/credential-map-light.svg
+  s_deb394f1426d96::t_24bda0a0156aeb 1
+docs/guides/templates.md
+  s_4f3421cebd44b1::t_0ad068941fbddc 3,5-21,36-39,54-57,73-74,103-104,109,131,162-163,189-192,195-197,215-219
+  s_4f3421cebd44b1::t_331c4bed95e09a 220
+docs/diagrams/light.json
+  s_deb394f1426d96::t_cb2d7b2766a0d6 1-26
+docs/getting-started/installation.md
+  s_512a2f94464da6::t_6a9b8b9f0b475b 3,5,7-15,38,42,46-47,85,89,91,111,113,126
+  s_512a2f94464da6::t_4ff0b72b33647d 127
+docs/diagrams/backup-domains-light.svg
+  s_deb394f1426d96::t_4c2a0f787a5fec 1
+docs/diagrams/create-intent-recovery.mmd
+  s_4f3421cebd44b1::t_33dc58d6f54aee 1-10
+docs/diagrams/storage-boundaries-dark.svg
+  s_deb394f1426d96::t_c818e815da0cbb 1
+docs/diagrams/timeout-scopes-dark.svg
+  s_deb394f1426d96::t_6a220ecb95611d 1
+docs/diagrams/sandbox-request-path.mmd
+  s_512a2f94464da6::t_82f4ce738868ed 1-9
+docs/diagrams/deployment-checks-dark.svg
+  s_deb394f1426d96::t_c2f5782cc96d2c 1
+docs/diagrams/create-intent-recovery-light.svg
+  s_deb394f1426d96::t_2b14985a9455a5 1
+docs/diagrams/timeout-scopes-light.svg
+  s_deb394f1426d96::t_c575d7506688e0 1
+docs/diagrams/sandbox-request-path-dark.svg
+  s_deb394f1426d96::t_6aba3b323afb12 1
+docs/diagrams/lifecycle-outcomes.mmd
+  s_4f3421cebd44b1::t_2fc6a188966c54 1-8
+docs/diagrams/recovery-path.mmd
+  s_fb4679e2eca119::t_c682169a0f99dd 1-16
+docs/operations/security.md
+  s_fb4679e2eca119::t_ec5a09900e7c0a 3,5-12,20-29,95-101
+  s_fb4679e2eca119::t_eb3608983b3c35 13-19
+  s_fb4679e2eca119::t_8689fafeb7114a 102
+docs/reference/api.md
+  s_4f3421cebd44b1::t_b0b2e168d43b6a 3-5,9-18,66-74,187-195,346-348
+  s_4f3421cebd44b1::t_de0fae4d5e81cb 349
+docs/diagrams/recovery-path-light.svg
+  s_deb394f1426d96::t_ae3f12c35a688a 1
+docs/diagrams/template-delivery-light.svg
+  s_deb394f1426d96::t_64f4962bf564b6 1
+docs/diagrams/template-delivery.mmd
+  s_4f3421cebd44b1::t_6a887a8a5f987c 1-6
+docs/diagrams/storage-boundaries-light.svg
+  s_deb394f1426d96::t_3a04b870de348e 1
+docs/diagrams/lifecycle-outcomes-dark.svg
+  s_deb394f1426d96::t_a23b1045e6f86e 1
+docs/diagrams/create-intent-recovery-dark.svg
+  s_deb394f1426d96::t_50a6d536ce26e0 1
+docs/diagrams/sandbox-request-path-light.svg
+  s_deb394f1426d96::t_ca2f5a924676a1 1
+docs/concepts/lifecycle.md
+  s_4f3421cebd44b1::t_fff156d27f8c0f 3,5,10,12-15,17,32-45,48-56,108-112
+  s_4f3421cebd44b1::t_27f8e4d6b63c9d 113-114
+docs/guides/storage.md
+  s_4f3421cebd44b1::t_e846f35852b9d5 3,5-18,38-43,70-71,74-77,101-104,121-124,190-193
+  s_4f3421cebd44b1::t_640afa3d6bcda7 194-196
+docs/diagrams/configuration-map-dark.svg
+  s_deb394f1426d96::t_e7e39c642362ee 1
+README.md
+  s_deb394f1426d96::t_a58a3eb0fcce35 107
+docs/.vitepress/config.mts
+  s_deb394f1426d96::t_56bf034b24729c 26
+docs/.vitepress/theme/style.css
+  s_deb394f1426d96::t_24fb2e30f7a182 33-37
+docs/index.md
+  s_deb394f1426d96::t_a93abb8d2b5722 16
+docs/operations/day-two.md
+  s_deb394f1426d96::t_8dddefdcefd76d 3-24,91-98
+docs/reference/operational-contracts.md
+  s_deb394f1426d96::t_472d2d5990fe5d 18
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "49b9b7f0778fbd2902223659e9cef8a11d8c3bdf",
+  "prompts": {},
+  "sessions": {
+    "s_4f3421cebd44b1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17307-d0f1-7741-893f-7750e14b58e1",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_512a2f94464da6": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17307-d07e-7545-a389-47a61840514b",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_fb4679e2eca119": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17307-d0cd-72d2-8951-028b91f97a77",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

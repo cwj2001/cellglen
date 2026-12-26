@@ -1,0 +1,35 @@
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_1ac4ec8867e516 5106-5110,5166-5253,5258-5278
+  s_1e1327e6e5fb99::t_87487ec50a471b 5280-5332
+  s_1e1327e6e5fb99::t_4c08a53ca567e4 5254-5257
+  s_1e1327e6e5fb99::t_2c9495b45572c7 5279
+internal/worker/resident_control_linux_test.go
+  s_2dc650c9101ca9::t_fd98588e69b5c0 117-128,132,134,136,140,146,313-405
+  s_2dc650c9101ca9::t_174f14068090ff 406
+internal/worker/resident_control_catalog_linux.go
+  s_1e1327e6e5fb99::t_62f610d716c92a 62-65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1b55ef8c4476cbfda08197d2c9f0baf8250da3db",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_2dc650c9101ca9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17399-4a83-75b0-a546-470a73d6e0c6",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

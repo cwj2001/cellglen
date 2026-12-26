@@ -1,0 +1,29 @@
+contributions/envd-rotation-issue.md
+  s_07073e04f00218::t_3c8b738273539f 1-47
+validation/sdk/package-lock.json
+  s_ecdda93ccf8470::t_ef20267d988744 1-281
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "24256807fc923ed763f2dccd83d3edacf912d08d",
+  "prompts": {},
+  "sessions": {
+    "s_07073e04f00218": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a134de-205c-748f-869b-122d4b67674c",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    },
+    "s_ecdda93ccf8470": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1389d-cf68-7511-b9c2-bb06a4b8ca74",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}

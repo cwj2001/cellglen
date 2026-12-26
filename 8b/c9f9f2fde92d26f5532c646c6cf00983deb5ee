@@ -1,0 +1,48 @@
+docs/reference/configuration.md
+  s_b2de5da15b7b09::t_d73a90b576e343 248-251,267
+internal/nodeagent/egress_broker_test.go
+  s_b2de5da15b7b09::t_13db8e28713fde 612-621,626,630,632-638,641-648,650-652,654-666
+  s_b2de5da15b7b09::t_450a968af1b92a 627
+  s_b2de5da15b7b09::t_e69d6bcbd0361c 540-547,549-611,628-629,631,639-640,649,653,667-673
+  s_b2de5da15b7b09::t_d7efb980af1d21 622-625
+  s_b2de5da15b7b09::t_adb89b6f99babb 548
+  s_7a1a22dd4cba7f::t_889ed04968d68a 674
+docs/guides/egress.md
+  s_b2de5da15b7b09::t_134291546ce47f 461-465,467
+internal/egressbroker/dial.go
+  s_b2de5da15b7b09::t_cbbfdc3cabe488 57-62,76-80,116,129,162
+internal/nodeagent/checkpoint_capture.go
+  s_b2de5da15b7b09::t_699db01ebbf398 119-129
+internal/egressbroker/config.go
+  s_b2de5da15b7b09::t_a0ecd81df7e9c2 283-285,368
+internal/nodeagent/egress_broker.go
+  s_b2de5da15b7b09::t_ae35ab44b23253 58,64,74-79,84,92,97-98
+internal/egressbroker/broker_test.go
+  s_b2de5da15b7b09::t_c8987c59a9695a 147,173-179,622-667
+internal/egressbroker/proxy.go
+  s_b2de5da15b7b09::t_a6d9872813762f 56,107-114,141
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8bc9f9f2fde92d26f5532c646c6cf00983deb5ee",
+  "prompts": {},
+  "sessions": {
+    "s_7a1a22dd4cba7f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "3d9b6658-9b1b-4ddd-bbff-ddf339b72efb",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_b2de5da15b7b09": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "c0b5019a-2d22-4d3a-a23a-7836df15c389",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
