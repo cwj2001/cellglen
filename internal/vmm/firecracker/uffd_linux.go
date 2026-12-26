@@ -1258,10 +1258,17 @@ func (p *uffdPoller) run() {
 		}
 		if yielded || prefillYield {
 			ms = 0 // Give arriving faults priority before any more speculative work.
-		} else if (len(p.retries) != 0 || len(p.prefilling) != 0) && (ms < 0 || ms > 1) {
-			ms = 1 // Avoid spinning on EAGAIN or local demand on another shard.
 		}
-		n, err := unix.EpollWait(p.epollFD, events[:], ms)
+		var n int
+		var err error
+		if ms != 0 && len(p.prefilling) != 0 && len(p.retries) == 0 && UFFDDemandActive() {
+			n, err = p.waitPrefill(events[:], ms)
+		} else {
+			if ms != 0 && (len(p.retries) != 0 || len(p.prefilling) != 0) {
+				ms = 1 // Back off on EAGAIN without delaying new input.
+			}
+			n, err = unix.EpollWait(p.epollFD, events[:], ms)
+		}
 		if err == unix.EINTR {
 			continue
 		}

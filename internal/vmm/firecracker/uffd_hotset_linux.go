@@ -5,6 +5,7 @@ package firecracker
 import (
 	"errors"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -26,6 +27,7 @@ var uffdDemand struct {
 	active atomic.Int32
 	mu     sync.Mutex
 	idle   chan struct{}
+	parked map[*uffdPoller]struct{} // only while blocked in epoll for local demand
 }
 
 func AcquireUFFDDemand() { uffdDemand.active.Add(1) }
@@ -36,6 +38,10 @@ func ReleaseUFFDDemand() {
 		if uffdDemand.idle != nil {
 			close(uffdDemand.idle)
 			uffdDemand.idle = nil
+		}
+		for p := range uffdDemand.parked {
+			p.signal()
+			delete(uffdDemand.parked, p)
 		}
 		uffdDemand.mu.Unlock()
 	}
@@ -72,11 +78,39 @@ func WaitUFFDDemandIdle(stop <-chan struct{}) bool {
 	}
 }
 
+// waitPrefill sleeps on the existing eventfd until demand drains or another
+// event takes priority. The poller owns the fd through this call: it removes
+// itself under the broadcast lock before it can process any teardown.
+func (p *uffdPoller) waitPrefill(events []unix.EpollEvent, ms int) (int, error) {
+	uffdDemand.mu.Lock()
+	if !UFFDDemandActive() {
+		uffdDemand.mu.Unlock()
+		return unix.EpollWait(p.epollFD, events, 0)
+	}
+	if uffdDemand.parked == nil {
+		uffdDemand.parked = make(map[*uffdPoller]struct{})
+	}
+	uffdDemand.parked[p] = struct{}{}
+	uffdDemand.mu.Unlock()
+
+	n, err := unix.EpollWait(p.epollFD, events, ms)
+	uffdDemand.mu.Lock()
+	delete(uffdDemand.parked, p)
+	uffdDemand.mu.Unlock()
+	return n, err
+}
+
 // UFFDHotSpan maps a page-aligned interval of guest backing to the profile slab.
 type UFFDHotSpan struct {
 	Offset int64
 	Length int64
 	SlabAt int
+}
+
+func (span UFFDHotSpan) valid(slabSize, prefillBytes int64) bool {
+	return validUFFDWindow(slabSize, int64(span.SlabAt), span.Length, 4096) &&
+		span.Length <= UFFDMaxPrefillBatchBytes && span.Offset >= 0 && span.Offset%4096 == 0 &&
+		span.Offset <= math.MaxInt64-span.Length && prefillBytes <= math.MaxInt64-span.Length
 }
 
 type uffdHotProfile struct {
@@ -107,8 +141,7 @@ func (s *TemplateHotSet) PublishProfile(chunks map[uint64][]byte, slab []byte, s
 	}
 	p := &uffdHotProfile{chunks: chunks, slab: slab, prefillSpans: spans}
 	for _, span := range spans {
-		if !validUFFDWindow(int64(len(slab)), int64(span.SlabAt), span.Length, 4096) ||
-			span.Offset < 0 || span.Offset%4096 != 0 || span.Length > UFFDMaxPrefillBatchBytes {
+		if !span.valid(int64(len(slab)), p.prefillBytes) {
 			p.slab, p.prefillSpans, p.prefillBytes = nil, nil, 0
 			break
 		}
@@ -265,12 +298,19 @@ func (l *uffdSession) prefillTurn() (yield bool, err error) {
 			break
 		}
 	}
+	// A fractional final page cannot be copied. Drop the pinned profile
+	// now, rather than spending one epoll turn per remaining span.
+	if r != nil && s.budget-s.copied < int64(r.pageSize) {
+		l.stopPrefill()
+		return false, nil
+	}
 	defer func() {
 		if s.spanDone == span.Length {
 			s.spanIdx++
 			s.spanDone = 0
 		}
-		if s.spanIdx == len(s.profile.prefillSpans) || s.copied >= s.budget || s.sealed.Load() || l.closing.Load() {
+		if s.spanIdx == len(s.profile.prefillSpans) || s.sealed.Load() || l.closing.Load() ||
+			(r != nil && s.budget-s.copied < int64(r.pageSize)) {
 			l.stopPrefill()
 		}
 	}()
