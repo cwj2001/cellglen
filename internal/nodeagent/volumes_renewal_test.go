@@ -99,16 +99,20 @@ func TestVolumeRenewalWheelReportsFailureThenRecovery(t *testing.T) {
 		t.Fatal("renewal ignored backoff")
 	}
 	advance(time.Millisecond)
-	advance(2 * volumeRenewalRetryBase)
+	advance(2*volumeRenewalRetryBase - time.Millisecond)
+	if attempts != 2 {
+		t.Fatal("renewal ignored exponential backoff")
+	}
+	advance(time.Millisecond)
 	status = summary()
 	if attempts != 3 || status.ConsecutiveFailures != 3 || !status.FenceRisk {
 		t.Fatalf("bounded retry burst not visible: attempts=%d status=%+v", attempts, status)
 	}
-	advance(4 * volumeRenewalRetryBase)
+	advance(15*time.Second - time.Millisecond)
 	if attempts != 3 {
-		t.Fatal("renewal retried beyond the bounded burst")
+		t.Fatal("renewal retried before the adaptive recheck")
 	}
-	advance(volumeRenewalRecheck - 4*volumeRenewalRetryBase)
+	advance(time.Millisecond)
 	status = summary()
 	if attempts != 4 || status.FenceRisk || status.ConsecutiveFailures != 0 || status.LastErrorCode != "catalog_transient" || !status.LastSuccessAt.Equal(now) || !set.bindings[0].LeaseExpiresAt.Equal(now.Add(volumes.MaxLeaseTTL)) {
 		t.Fatalf("successful renewal did not clear the risk and preserve failure history: attempts=%d status=%+v lease=%+v", attempts, status, set.bindings[0].Attachment)
@@ -127,6 +131,142 @@ func TestVolumeRenewalWheelReportsFailureThenRecovery(t *testing.T) {
 	a.scheduleVolumeRenewal(id, set)
 	if summary() != nil {
 		t.Fatal("detached sandbox still contributes renewal risk")
+	}
+}
+
+func TestVolumeRenewalAdaptiveRetryDelay(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		remaining time.Duration
+		delay     time.Duration
+		err       error
+	}{
+		{name: "default lease", remaining: volumes.DefaultLeaseTTL, delay: 15 * time.Second},
+		{name: "quarter lease", remaining: 20 * time.Second, delay: 5 * time.Second},
+		{name: "minimum", remaining: 2 * time.Second, delay: time.Second},
+		{name: "expires before minimum", remaining: 10 * time.Millisecond, delay: time.Second},
+		{name: "unknown expiry", delay: 15 * time.Second},
+		{name: "non-transient", remaining: volumes.DefaultLeaseTTL, delay: time.Minute, err: volumes.ErrRevisionConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Now()
+			a := renewalTestAgent(ctx, now)
+			setWallTime(a, now)
+			var expiry time.Time
+			if tc.remaining != 0 {
+				expiry = now.Add(tc.remaining)
+			}
+			failure := tc.err
+			if failure == nil {
+				failure = &pgconn.PgError{Code: "40001"}
+			}
+			m, err := volumes.NewManager(volumes.ManagerConfig{Store: scriptedVolumeRenewal{attempt: func(context.Context, uint64, time.Time, time.Time) (volumes.Attachment, error) {
+				return volumes.Attachment{}, failure
+			}}})
+			mustOK(t, err)
+			lease := volumes.Attachment{VolumeID: "work", SandboxID: "box", FenceToken: 1, State: volumes.AttachmentStateAttached, LeaseExpiresAt: expiry}
+			set := &sandboxVolumes{manager: m, bindings: []volumeBinding{{
+				Attachment: lease, renewal: volumeRenewal{failures: volumeRenewalRetryLimit - 1},
+			}}}
+			binding := &set.bindings[0]
+			if err, fence := a.renewBinding(ctx, lease.SandboxID, set, binding); !errors.Is(err, failure) || fence.code != "" {
+				t.Fatalf("catalog failure produced err=%v, fence=%+v", err, fence)
+			}
+			if got := binding.renewal.next.Sub(now); got != tc.delay {
+				t.Fatalf("retry delay = %v, want %v", got, tc.delay)
+			}
+			want := now.Add(tc.delay)
+			if !expiry.IsZero() && expiry.Before(want) {
+				want = expiry
+			}
+			if due := binding.renewalDue(); !due.Equal(want) {
+				t.Fatalf("renewal due = %v, want %v", due, want)
+			}
+		})
+	}
+}
+
+func TestVolumeRenewalFencesAtExactExpiryWithoutRetrying(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	a := renewalTestAgent(ctx, now)
+	setWallTime(a, now)
+	lease := volumes.Attachment{VolumeID: "work", SandboxID: "box", FenceToken: 1, State: volumes.AttachmentStateAttached, LeaseExpiresAt: now.Add(10 * time.Millisecond)}
+	attempts := 0
+	m, err := volumes.NewManager(volumes.ManagerConfig{Store: scriptedVolumeRenewal{attempt: func(context.Context, uint64, time.Time, time.Time) (volumes.Attachment, error) {
+		attempts++
+		return volumes.Attachment{}, &pgconn.PgError{Code: "40001"}
+	}}})
+	mustOK(t, err)
+	set := &sandboxVolumes{manager: m, bindings: []volumeBinding{{Attachment: lease}}}
+	for _, at := range []time.Time{now, now, lease.LeaseExpiresAt.Add(-time.Nanosecond)} {
+		setWallTime(a, at)
+		if nodeFenced, fences := a.renew(ctx, lease.SandboxID, set, false); nodeFenced || len(fences) != 0 || attempts != 1 {
+			t.Fatalf("before expiry: attempts=%d nodeFenced=%t fences=%+v", attempts, nodeFenced, fences)
+		}
+	}
+	setWallTime(a, lease.LeaseExpiresAt)
+	nodeFenced, fences := a.renew(ctx, lease.SandboxID, set, false)
+	if nodeFenced || len(fences) != 1 || fences[0].code != errVolumeLeaseExpired.Error() || !set.bindings[0].abort || attempts != 1 {
+		t.Fatalf("at expiry: attempts=%d nodeFenced=%t fences=%+v abort=%t", attempts, nodeFenced, fences, set.bindings[0].abort)
+	}
+}
+
+func TestVolumeRenewalCoalescesHeartbeatWakeupsForControllerFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		timeout bool
+		wake    bool
+	}{
+		{name: "controller transient", err: &controllerVolumeRPCError{StatusCode: http.StatusServiceUnavailable, Transient: true}, wake: true},
+		{name: "controller timeout", err: &controllerVolumeRPCError{Transient: true}, timeout: true, wake: true},
+		{name: "controller conflict", err: &controllerVolumeRPCError{StatusCode: http.StatusConflict}},
+		{name: "explicit fence", err: volumes.ErrStaleFenceToken},
+		{name: "postgres transient", err: &pgconn.PgError{Code: "40001"}},
+		{name: "local timeout", timeout: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				a := renewalTestAgent(ctx, time.Now())
+				a.heartbeatWake = make(chan struct{}, 1)
+				m, err := volumes.NewManager(volumes.ManagerConfig{Store: scriptedVolumeRenewal{attempt: func(attempt context.Context, _ uint64, _, _ time.Time) (volumes.Attachment, error) {
+					if tc.timeout {
+						<-attempt.Done()
+						if tc.err == nil {
+							return volumes.Attachment{}, attempt.Err()
+						}
+					}
+					return volumes.Attachment{}, tc.err
+				}}})
+				mustOK(t, err)
+				lease := volumes.Attachment{VolumeID: "work", SandboxID: "box", FenceToken: 1, State: volumes.AttachmentStateAttached, LeaseExpiresAt: time.Now().Add(time.Minute)}
+				set := &sandboxVolumes{manager: m, bindings: []volumeBinding{{Attachment: lease}}}
+				for range 2 {
+					err, _ := a.renewBinding(ctx, lease.SandboxID, set, &set.bindings[0])
+					if tc.timeout && !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("attempt deadline was not preserved: %v", err)
+					}
+				}
+				select {
+				case <-a.heartbeatWake:
+					if !tc.wake {
+						t.Fatal("failure unexpectedly requested a heartbeat")
+					}
+				default:
+					if tc.wake {
+						t.Fatal("controller failure did not request a heartbeat")
+					}
+				}
+				select {
+				case <-a.heartbeatWake:
+					t.Fatal("repeated failures did not coalesce")
+				default:
+				}
+			})
+		})
 	}
 }
 

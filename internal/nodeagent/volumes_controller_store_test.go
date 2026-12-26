@@ -227,6 +227,162 @@ func TestControllerVolumeCatalogRecoveryAndFence(t *testing.T) {
 	}
 }
 
+func TestControllerVolumeRenewalWakesHeartbeatAndFailsOver(t *testing.T) {
+	h, _ := autoPauseHarness(t, 13000, 13009)
+	var primaryDown atomic.Bool
+	var primaryRenewals, backupRenewals atomic.Int32
+	primaryReady := make(chan struct{}, 1)
+	primaryAttempted := make(chan struct{})
+	backupProbing, allowVerification := make(chan struct{}, 1), make(chan struct{})
+	backupRenewed := make(chan struct{})
+	serve := func(handle http.HandlerFunc) string {
+		t.Helper()
+		srv := httptest.NewUnstartedServer(handle)
+		var err error
+		srv.TLS, err = ServerTLS(h.controller)
+		mustOK(t, err)
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	primary := serve(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/nodes/heartbeat":
+			if primaryDown.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			select {
+			case primaryReady <- struct{}{}:
+			default:
+			}
+		case "/internal/volumes/list-node-attachments":
+			fmt.Fprint(w, `{"attachments":[]}`)
+		case "/internal/volumes/renew":
+			if primaryRenewals.Add(1) == 1 {
+				close(primaryAttempted)
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	backup := serve(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/nodes/heartbeat":
+			select {
+			case backupProbing <- struct{}{}:
+			default:
+			}
+			select {
+			case <-allowVerification:
+				w.WriteHeader(http.StatusOK)
+			case <-r.Context().Done():
+			}
+		case "/internal/volumes/renew":
+			if backupRenewals.Add(1) == 1 {
+				defer close(backupRenewed)
+			}
+			var q VolumeLeaseRequest
+			if json.NewDecoder(r.Body).Decode(&q) != nil || q.VolumeID != "work" || q.FenceToken != 9 || q.LeaseTTL != volumes.MaxLeaseTTL {
+				t.Error("backup received a malformed renewal")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(VolumeLeaseResponse{Attachment: &volumes.Attachment{
+				VolumeID: q.VolumeID, SandboxID: q.SandboxID, NodeID: h.cfg.ID, FenceToken: q.FenceToken,
+				State: volumes.AttachmentStateAttached, LeaseExpiresAt: time.Now().Add(q.LeaseTTL),
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	h.cfg.ControlPlaneURL = primary
+	h.cfg.ControlPlaneURLs = []string{primary, backup}
+	h.cfg.HeartbeatIntervalSeconds = 60
+	h.cfg.Volumes = &VolumeNodeConfig{Backend: "object", ObjectClient: volumes.NewMemoryObjectClient()}
+	h.start()
+	a := h.agent
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	runDone := make(chan error, 1)
+	go func() { runDone <- a.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		mustOK(t, <-runDone)
+	})
+	waitFor := func(ch <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+	waitFor(primaryReady, "initial heartbeat")
+	instance, err := a.Create(ctx, h.request())
+	mustOK(t, err)
+
+	// Seed only the custody state. The real wheel and catalog client send
+	// both renewals, and only Run's heartbeat loop can verify the backup.
+	// Advance past any real-clock tick already in flight before freezing time.
+	now := time.Now().UTC().Add(time.Minute)
+	setWallTime(a, now)
+	lease := volumes.Attachment{VolumeID: "work", SandboxID: instance.ID, NodeID: a.cfg.ID, FenceToken: 9,
+		State: volumes.AttachmentStateAttached, LeaseExpiresAt: now.Add(volumes.DefaultLeaseTTL)}
+	set := &sandboxVolumes{manager: a.volumeMgr, bindings: []volumeBinding{{Attachment: lease}}}
+	key := instance.ID
+	unlock := a.sandboxLocks.Lock(key)
+	shard := a.shard(key)
+	if shard.volumes == nil {
+		shard.volumes = make(map[string]*sandboxVolumes)
+	}
+	shard.volumes[key] = set
+	primaryDown.Store(true)
+	a.scheduleVolumeRenewal(key, set)
+	unlock()
+	a.expiryWheel.Advance(now)
+	waitFor(primaryAttempted, "failed renewal on primary")
+	unlock = a.sandboxLocks.Lock(key)
+	failed := set.bindings[0]
+	unlock()
+	if failed.renewal.failures != 1 || failed.renewal.code != "catalog_transient" || !failed.renewalDue().Equal(now.Add(volumeRenewalRetryBase)) {
+		t.Fatalf("failed renewal did not schedule fast retry: %+v", failed.renewal)
+	}
+	waitFor(backupProbing, "heartbeat wakeup on backup")
+	if verified := a.streams.verifiedURL.Load(); verified != 0 || backupRenewals.Load() != 0 {
+		t.Fatalf("unverified backup selected or mutation replayed: verified=%d backup renewals=%d", verified, backupRenewals.Load())
+	}
+	close(allowVerification)
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	for a.streams.verifiedURL.Load() != 1 {
+		select {
+		case <-poll.C:
+		case <-ctx.Done():
+			t.Fatal("heartbeat did not verify backup")
+		}
+	}
+
+	next := failed.renewalDue()
+	setWallTime(a, next)
+	a.expiryWheel.Advance(next)
+	waitFor(backupRenewed, "scheduled renewal on verified backup")
+	unlock = a.sandboxLocks.Lock(key)
+	renewed := set.bindings[0]
+	unlock()
+	if renewed.renewal.failures != 0 || renewed.renewal.lastSuccess.IsZero() || !renewed.renewal.lastSuccess.Before(lease.LeaseExpiresAt) ||
+		renewed.FenceToken != lease.FenceToken || !renewed.LeaseExpiresAt.After(lease.LeaseExpiresAt) {
+		t.Fatalf("lease did not recover before expiry: %+v", renewed)
+	}
+	if primaryRenewals.Load() != 1 || backupRenewals.Load() != 1 {
+		t.Fatalf("unexpected renewal attempts: primary=%d backup=%d", primaryRenewals.Load(), backupRenewals.Load())
+	}
+	if live, err := a.engine.IsRunning(ctx, instance); err != nil || !live || a.selfFenced.Load() {
+		t.Fatalf("transient failover killed guest or fenced node: live=%t err=%v", live, err)
+	}
+}
+
 func TestControllerCatalogRejectsUnprovenAuthorityLoss(t *testing.T) {
 	a := &Agent{cfg: Config{ID: "worker"}, journal: &journal{incarnation: "current"}}
 	s := &controllerVolumeStore{agent: a}

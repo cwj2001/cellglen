@@ -19,7 +19,8 @@ const (
 	volumeRenewalAttemptTimeout = 4 * time.Second
 	volumeRenewalRetryLimit     = 3
 	volumeRenewalRetryBase      = 250 * time.Millisecond
-	volumeRenewalRecheck        = time.Minute
+	volumeRenewalRetryMax       = 15 * time.Second
+	volumeRenewalFailureRecheck = time.Minute
 	startupVolumeRecoveryBudget = 20 * time.Second
 )
 
@@ -101,7 +102,7 @@ func (b *volumeBinding) renewalDue() time.Time {
 func (a *Agent) renewBinding(ctx context.Context, id string, set *sandboxVolumes, b *volumeBinding) (error, volumeFenceTrigger) {
 	timeout := volumeRenewalAttemptTimeout
 	var lease volumes.Attachment
-	var err error
+	var err, catalogErr error
 	now := a.wallTime().UTC()
 	if !b.LeaseExpiresAt.IsZero() {
 		timeout = min(timeout, b.LeaseExpiresAt.Sub(now))
@@ -110,7 +111,8 @@ func (a *Agent) renewBinding(ctx context.Context, id string, set *sandboxVolumes
 		err = errVolumeLeaseExpired
 	} else {
 		attempt, cancel := context.WithTimeout(ctx, timeout)
-		lease, err = set.manager.RenewLease(attempt, b.VolumeID, id, b.FenceToken, volumes.MaxLeaseTTL)
+		lease, catalogErr = set.manager.RenewLease(attempt, b.VolumeID, id, b.FenceToken, volumes.MaxLeaseTTL)
+		err = catalogErr
 		attemptErr := attempt.Err()
 		cancel()
 		now = a.wallTime().UTC()
@@ -147,9 +149,22 @@ func (a *Agent) renewBinding(ctx context.Context, id string, set *sandboxVolumes
 		}
 		return err, volumeFenceTrigger{volumeID: b.VolumeID, code: code}
 	}
-	delay := volumeRenewalRecheck
-	if retry && state.failures < volumeRenewalRetryLimit {
-		delay = volumeRenewalRetryBase << (state.failures - 1)
+	delay := volumeRenewalFailureRecheck
+	if retry {
+		// Preserve the original error's source even when an attempt deadline
+		// replaced it above. Local catalog failures do not need a probe.
+		var rpcErr *controllerVolumeRPCError
+		if errors.As(catalogErr, &rpcErr) {
+			a.wakeHeartbeat()
+		}
+		switch {
+		case state.failures < volumeRenewalRetryLimit:
+			delay = volumeRenewalRetryBase << (state.failures - 1)
+		case b.LeaseExpiresAt.IsZero():
+			delay = volumeRenewalRetryMax
+		default:
+			delay = min(volumeRenewalRetryMax, max(time.Second, b.LeaseExpiresAt.Sub(now)/4))
+		}
 	}
 	state.next = now.Add(delay)
 	return err, volumeFenceTrigger{}
