@@ -544,8 +544,17 @@ func TestFailoverRequiresSourceWorkspaceEvidence(t *testing.T) {
 				if !errors.Is(err, ErrNonRelocatableStorage) {
 					t.Fatalf("custom listing accepted unsafe workspace: %v", err)
 				}
-				if _, err := f.a.RestoreSandbox(ctx, RelocationRestoreRequest{Sandbox: sb, TargetNodeID: "target"}); !errors.Is(err, ErrNonRelocatableStorage) {
+				// Exercise the storage veto under a valid lease; an unleased
+				// caller is rejected before any checkpoint or template reads.
+				lease, held, err := f.a.failover.cfg.Leases.TryAcquireRelocationLease(ctx, sb.SandboxID, sb.SourceNodeID, "controller", time.Minute)
+				if err != nil || !held {
+					t.Fatalf("acquire lease: %v", err)
+				}
+				if _, err := f.a.RestoreSandbox(ctx, RelocationRestoreRequest{Sandbox: sb, TargetNodeID: "target", Lease: lease}); !errors.Is(err, ErrNonRelocatableStorage) {
 					t.Fatalf("direct restore accepted unsafe workspace: %v", err)
+				}
+				if err := f.a.failover.cfg.Leases.ReleaseRelocationLease(ctx, lease); err != nil {
+					t.Fatal(err)
 				}
 				if err := f.a.failover.ReconcileOnce(ctx); !errors.Is(err, ErrNonRelocatableStorage) {
 					t.Fatalf("automatic relocation accepted unsafe workspace: %v", err)

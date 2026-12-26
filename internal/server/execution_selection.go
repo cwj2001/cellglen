@@ -44,7 +44,7 @@ func (s *sandboxGateway) placementLabels(templateID string, selector *LabelSelec
 	candidates := 0
 nodes:
 	for _, n := range s.router.byID {
-		if _, ok := n.templateFor(templateID); !ok && n.capabilityObserved {
+		if _, ok := n.templateFor(templateID); templateID != "" && !ok && n.capabilityObserved {
 			continue
 		}
 		if !n.info.DynamicHTTPPorts && legacyCount > nodeagent.PlacementMaxHTTPPorts {

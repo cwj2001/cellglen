@@ -33,6 +33,7 @@ type capacityRequest struct {
 	tolerations []Toleration
 	p2c         bool
 	profile     imagespec.Profile
+	syncProfile bool // use pinned build geometry before the node has a catalog entry
 	storage     placementStorage
 	sampled     bool
 	refreshed   bool
@@ -189,7 +190,11 @@ func (d *executionRouter) sampleCapacity(r *capacityRequest) {
 				if !r.labels.allows(n) || !d.allowsScheduling(n, r.tolerations) {
 					continue
 				}
-				if r.templateID != "" && n.capabilityObserved {
+				if r.syncProfile {
+					if _, ok := n.service.(nodeagent.TemplateSyncService); !ok {
+						continue
+					}
+				} else if r.templateID != "" && n.capabilityObserved {
 					if _, ok := n.templateFor(r.templateID); !ok {
 						continue
 					}
@@ -310,7 +315,11 @@ func (d *executionRouter) capacityDemand(n *executionNode, r *capacityRequest, n
 		return selectionDemand{}, false
 	}
 	profile := r.profile
-	if r.templateID != "" {
+	if r.syncProfile {
+		if _, ok := n.service.(nodeagent.TemplateSyncService); !ok {
+			return selectionDemand{}, false
+		}
+	} else if r.templateID != "" {
 		if n.info.TemplateCatalog != nil && (p.Catalog == nil || p.Catalog.Availability != "available") {
 			return selectionDemand{}, false
 		}
@@ -347,7 +356,7 @@ func (d *executionRouter) capacityDemand(n *executionNode, r *capacityRequest, n
 			return selectionDemand{}, false
 		}
 	}
-	if p.Storage == nil || (r.storage.Mode == "none" && !p.Storage.None) || (r.storage.Mode != "none" && (!p.Storage.Complete || !slices.Contains(p.Storage.Bindings, r.storage.BindingID))) {
+	if p.Storage == nil || (r.storage.Mode == "none" && !p.Storage.None) || (r.storage.Mode != "none" && !(r.syncProfile && r.storage.Mode == "") && (!p.Storage.Complete || !slices.Contains(p.Storage.Bindings, r.storage.BindingID))) {
 		return selectionDemand{}, false
 	}
 	return selectionDemand{cpuMilli: cpu, memoryBytes: ram, diskBytes: diskBytes, inodes: inodes}, true

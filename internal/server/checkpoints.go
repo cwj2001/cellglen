@@ -405,8 +405,20 @@ func (s *sandboxGateway) routeCheckpointRestore(w http.ResponseWriter, r *http.R
 		templateBuildError(w, publicationErr)
 		return
 	}
+	var publication templatebuild.BuildRecord
 	if node == nil {
 		node, err = s.router.candidateFor(r.Context(), selectedTemplate)
+		if err != nil && !dryRun && manifest != "" {
+			publication, err = s.readyPublication(r.Context(), selectedTemplate, manifest)
+			if err == nil {
+				var complete func()
+				placement := capacityRequest{storage: placementStorage{Mode: request.StorageMode, BindingID: request.StorageBindingID}, p2c: s.cfg.PlacementP2C}
+				node, complete, err = s.router.candidateForProfile(r.Context(), publication.Spec, &placement, nil)
+				if err == nil {
+					defer complete()
+				}
+			}
+		}
 		if err != nil {
 			if request.TemplateID == "" {
 				if known, complete := s.router.templateStatus(selectedTemplate); !known && complete {
@@ -423,6 +435,18 @@ func (s *sandboxGateway) routeCheckpointRestore(w http.ResponseWriter, r *http.R
 	var profileCPU, profileMem, profileDisk int
 	if selectedTemplate != "" {
 		tpl, ok := s.router.nodeTemplate(node, selectedTemplate)
+		if !ok && !dryRun && publicationErr == nil && manifest != "" {
+			if _, supported := node.service.(nodeagent.TemplateSyncService); supported {
+				if publication.BuildID == "" {
+					publication, err = s.readyPublication(r.Context(), selectedTemplate, manifest)
+					if err != nil {
+						templateBuildError(w, err)
+						return
+					}
+				}
+				tpl.Profile, tpl.ManifestSHA256, ok = buildProfile(publication.Spec), publication.ManifestSHA256, true
+			}
+		}
 		if !ok || !matchesPublication(tpl, manifest) ||
 			(!fresh || request.TemplateManifestSHA256 != "") && request.TemplateManifestSHA256 != tpl.ManifestSHA256 {
 			if fresh {
@@ -511,6 +535,12 @@ func (s *sandboxGateway) routeCheckpointRestore(w http.ResponseWriter, r *http.R
 		// A namespace miss authorizes static templates, not a stale dynamic
 		// installation left in the receiver catalog after deletion.
 		command.CheckpointAdmission = nodeagent.CheckpointStaticOnly
+	} else if publication.BuildID != "" {
+		if err := s.recordLazyInstall(r.Context(), node, publication); err != nil {
+			templateBuildError(w, err)
+			return
+		}
+		command.LazyTemplateSync = syncRequest(publication)
 	}
 	command.StorageBindingID = request.StorageBindingID
 	command.StorageMode = request.StorageMode
