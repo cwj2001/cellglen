@@ -88,7 +88,7 @@ func (p PolicyBundle) Routes() []egressbroker.CredentialRouteConfig {
 			Name: r.Name, Origin: r.Origin, Secretless: r.Secretless, SecretRef: r.SecretRef,
 			HeaderName: r.HeaderName, HeaderPrefix: r.HeaderPrefix, EnvVar: r.EnvVar,
 			RequirePlaceholder: r.RequirePlaceholder, AllowedMethods: r.AllowedMethods,
-			AllowedPathPrefixes: r.AllowedPathPrefixes, CAPEM: r.CAPEM,
+			AllowedPathPrefixes: r.AllowedPathPrefixes, AllowWebSockets: r.AllowWebSockets, CAPEM: r.CAPEM,
 			AllowPrivateUpstream: r.AllowPrivateUpstream, AllowedPrivateCIDRs: r.AllowedPrivateCIDRs,
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -203,7 +204,11 @@ func ListenSlot(cfg SlotBrokerListenerConfig) (*SlotBrokerListener, error) {
 	if tlsCfg.MinVersion < tls.VersionTLS12 {
 		tlsCfg.MinVersion = tls.VersionTLS12
 	}
+	enableHTTP2 := slices.Contains(tlsCfg.NextProtos, "h2")
 	tlsCfg.NextProtos = []string{"http/1.1"}
+	if enableHTTP2 {
+		tlsCfg.NextProtos = []string{"h2", "http/1.1"}
+	}
 
 	l.server = &http.Server{
 		Handler:           boundedHandler,
@@ -218,9 +223,6 @@ func ListenSlot(cfg SlotBrokerListenerConfig) (*SlotBrokerListener, error) {
 			return cctx
 		},
 		ErrorLog: log.New(io.Discard, "", 0),
-		// Serve strict HTTP/1.1 over TLS so each request maps cleanly to its
-		// verified SNI and avoids HTTP/2 connection multiplexing edge cases.
-		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
 		ConnState: func(c net.Conn, state http.ConnState) {
 			switch state {
 			case http.StateNew:
@@ -233,6 +235,12 @@ func ListenSlot(cfg SlotBrokerListenerConfig) (*SlotBrokerListener, error) {
 		},
 	}
 
+	if enableHTTP2 {
+		// boundedHandler independently authorizes and charges each stream.
+		l.server.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: 128}
+	} else {
+		l.server.TLSNextProto = make(map[string]func(*http.Server, *tls.Conn, http.Handler))
+	}
 	tlsLn := tls.NewListener(&pinnedPeerListener{parent: l}, tlsCfg)
 	l.wg.Add(1)
 	go func() {

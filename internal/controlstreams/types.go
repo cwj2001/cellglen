@@ -92,6 +92,7 @@ type DynamicEgressBrokerRoute struct {
 	RequirePlaceholder   string         `json:"requirePlaceholder,omitempty"`
 	AllowedMethods       []string       `json:"allowedMethods,omitempty"`
 	AllowedPathPrefixes  []string       `json:"allowedPathPrefixes,omitempty"`
+	AllowWebSockets      bool           `json:"allowWebSockets,omitempty"`
 	CAPEM                string         `json:"caPem,omitempty"` // Inline PEM validated via x509.CertPool.
 	AllowPrivateUpstream bool           `json:"allowPrivateUpstream,omitempty"`
 	AllowedPrivateCIDRs  []netip.Prefix `json:"allowedPrivateCIDRs,omitempty"`

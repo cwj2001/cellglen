@@ -251,7 +251,7 @@ func TestStreamRouteUpstream502Reasons(t *testing.T) {
 		{reason: "upstream_timeout_error", lookup: context.DeadlineExceeded},
 		{reason: "upstream_tls_error"},
 		{reason: "upstream_dial_error", dial: syscall.ECONNREFUSED},
-		{reason: "upstream_encoding_error", caPEM: string(pem)},
+		{reason: "upstream_error", caPEM: string(pem)},
 	} {
 		t.Run(tc.reason, func(t *testing.T) {
 			var audit AuditEvent

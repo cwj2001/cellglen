@@ -21,7 +21,7 @@ import (
 
 type routeTable struct {
 	routes           map[string]*compiledRoute
-	routesByHostPort map[hostPortKey]*compiledRoute
+	routesByHostPort map[hostPortKey][]*compiledRoute
 	routesByHost     map[string][]*compiledRoute
 	routeList        []string
 }
@@ -32,7 +32,7 @@ func newRouteTable(size int) *routeTable {
 	}
 	return &routeTable{
 		routes:           make(map[string]*compiledRoute, size),
-		routesByHostPort: make(map[hostPortKey]*compiledRoute, size),
+		routesByHostPort: make(map[hostPortKey][]*compiledRoute, size),
 		routesByHost:     make(map[string][]*compiledRoute, size),
 		routeList:        make([]string, 0, size),
 	}
@@ -40,7 +40,8 @@ func newRouteTable(size int) *routeTable {
 
 func (table *routeTable) add(r *compiledRoute) {
 	table.routes[r.name] = r
-	table.routesByHostPort[hostPortKey{host: r.origin.host, port: r.origin.portNum}] = r
+	key := hostPortKey{host: r.origin.host, port: r.origin.portNum}
+	table.routesByHostPort[key] = append(table.routesByHostPort[key], r)
 	table.routesByHost[r.origin.host] = append(table.routesByHost[r.origin.host], r)
 	table.routeList = append(table.routeList, r.name)
 }
@@ -75,7 +76,9 @@ func mergeRouteTables(local, stream *routeTable) (*routeTable, error) {
 	}
 	table := newRouteTable(size)
 	maps.Copy(table.routes, local.routes)
-	maps.Copy(table.routesByHostPort, local.routesByHostPort)
+	for key, routes := range local.routesByHostPort {
+		table.routesByHostPort[key] = slices.Clip(routes)
+	}
 	for host, routes := range local.routesByHost {
 		table.routesByHost[host] = slices.Clip(routes)
 	}
@@ -90,7 +93,8 @@ func mergeRouteTables(local, stream *routeTable) (*routeTable, error) {
 		}
 	}
 	for _, r := range stream.routes {
-		if local.routes[r.name] != nil || local.routesByHostPort[hostPortKey{host: r.origin.host, port: r.origin.portNum}] != nil {
+		peers := local.routesByHostPort[hostPortKey{host: r.origin.host, port: r.origin.portNum}]
+		if local.routes[r.name] != nil || len(peers) > 0 && (!peers[0].hasPlaceholder() || !r.hasPlaceholder()) {
 			return nil, errors.New("dynamic credential route shadows a static route name or origin")
 		}
 		if _, duplicate := placeholders[r.requirePlaceholder]; duplicate {
@@ -131,8 +135,13 @@ func (b *Broker) compileRoute(r CredentialRouteConfig, origin parsedOrigin) (*co
 			RootCAs:    roots,
 		},
 	}
+	var h1Client *http.Client
+	if r.AllowWebSockets {
+		h1Client = upgradeClient(tr)
+	}
 	return &compiledRoute{
 		name: r.Name, origin: origin, headerName: r.HeaderName, headerPrefix: r.HeaderPrefix,
+		allowWebSockets: r.AllowWebSockets, h1Client: h1Client,
 		secretFile: r.SecretFile, secretless: r.Secretless, secretRef: r.SecretRef,
 		envVar: r.EnvVar, requirePlaceholder: r.RequirePlaceholder,
 		allowedMethods: r.AllowedMethods, allowedPathPrefixes: r.AllowedPathPrefixes,
@@ -239,11 +248,13 @@ func (b *Broker) prepareRouteSwap(replacement *routeTable, fromStream bool) (fun
 		})
 		for name, r := range previous.routes {
 			if next.routes[name] != r {
-				r.transport.CloseIdleConnections()
-				// A request that already selected this route may still open a
-				// connection after retirement. Track its pool without keeping
-				// otherwise unreachable transports alive.
+				// Requests that already selected the old table may finish a
+				// dial after retirement. Track both pools without retaining them.
+				r.closeIdle()
 				b.retiredTransports = append(b.retiredTransports, weak.Make(r.transport))
+				if r.h1Client != nil {
+					b.retiredTransports = append(b.retiredTransports, weak.Make(r.h1Client.Transport.(*http.Transport)))
+				}
 			}
 		}
 		return nil
@@ -332,10 +343,22 @@ func (b *Broker) protectControl(prefixes []netip.Prefix, hosts []string) {
 	b.closeRouteIdleConnections()
 }
 
+func (r *compiledRoute) hasPlaceholder() bool {
+	return r.requirePlaceholder != "" || r.envVar != ""
+}
+
+func (r *compiledRoute) closeIdle() {
+	r.transport.CloseIdleConnections()
+	if r.h1Client != nil {
+		r.h1Client.CloseIdleConnections()
+	}
+}
+
 // closeRouteIdleConnections flushes active and retired pools. The caller holds routeMu.
 func (b *Broker) closeRouteIdleConnections() {
+	b.dynamic.retireAll()
 	for _, r := range b.table.Load().routes {
-		r.transport.CloseIdleConnections()
+		r.closeIdle()
 	}
 	b.retiredTransports = slices.DeleteFunc(b.retiredTransports, func(ref weak.Pointer[http.Transport]) bool {
 		tr := ref.Value()

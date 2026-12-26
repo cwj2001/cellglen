@@ -668,6 +668,7 @@ func (a *Agent) commitSandboxBrokerSession(sandboxID string, staged *sandboxBrok
 	}
 	if prev != nil {
 		prev.closeWithCA(staged == nil || prev.ca != staged.ca)
+		b.broker.RetireSandbox(sandboxID)
 	}
 }
 
@@ -741,6 +742,7 @@ func (a *Agent) retireSandboxBrokerSession(sandboxID string) {
 		sess.close()
 	}
 	b.mu.Unlock()
+	b.broker.RetireSandbox(sandboxID)
 }
 
 // BrokerPortsFor implements worker.BrokerProvider.
@@ -948,6 +950,7 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 
 	for _, prev := range stale {
 		_ = prev.listener.Close()
+		b.broker.RetireSandbox(prev.id)
 	}
 
 	birth := receipt.Birth
@@ -995,6 +998,7 @@ func (a *Agent) dropEgressBrokerConnections(slot int, receipt firecracker.Networ
 		ln := entry.listener
 		b.mu.Unlock()
 		ln.DropConnections()
+		b.broker.RetireSandbox(entry.id)
 		return true
 	}
 	b.mu.Unlock()
@@ -1038,6 +1042,7 @@ func (a *Agent) detachEgressBroker(slot int, birth string) {
 		<-pendingCA.done
 	}
 	if entry != nil {
+		b.broker.RetireSandbox(entry.id)
 		_ = entry.listener.Close()
 	}
 	if retiredSession != nil {
@@ -1076,6 +1081,7 @@ func (a *Agent) retireEgressBrokerBindingLocked(id string) {
 		b.wg.Add(1)
 	}
 	b.mu.Unlock()
+	b.broker.RetireSandbox(id)
 	if len(removed) > 0 || retiredSession != nil {
 		go func() {
 			defer b.wg.Done()
