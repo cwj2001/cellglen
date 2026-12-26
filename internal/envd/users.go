@@ -39,18 +39,50 @@ func defaultUserDB() userDB {
 	}
 }
 
-func (db userDB) lookupUser(name string) (UserInfo, error) {
-	if name == "" || strings.ContainsAny(name, ":\r\n\x00") {
-		return UserInfo{}, fmt.Errorf("unknown user %q", name)
+func (db userDB) lookupUser(selector string) (UserInfo, error) {
+	name, group, explicit := strings.Cut(selector, ":")
+	if name == "" || explicit && group == "" || strings.ContainsAny(selector, "\r\n\x00") || strings.Contains(group, ":") {
+		return UserInfo{}, fmt.Errorf("invalid user %q", selector)
 	}
-	f, err := os.Open(db.passwdPath)
+	uid, numeric := parseUint32Strict(name)
+	u, found, err := db.passwdEntry(name, uid, numeric)
 	if err != nil {
-		return UserInfo{}, fmt.Errorf("read passwd: %w", err)
+		return UserInfo{}, err
+	}
+	if !found {
+		// A numeric OCI USER does not require NSS or a passwd entry. Avoid
+		// accidentally giving an unmapped non-root UID the root group.
+		if !numeric || uid == ^uint32(0) {
+			return UserInfo{}, fmt.Errorf("unknown user %q", name)
+		}
+		u = UserInfo{Username: strconv.FormatUint(uint64(uid), 10), UID: uid, GID: uid, HomeDir: "/"}
+	}
+	if explicit {
+		u.GID, err = db.groupID(group)
+		if err != nil {
+			return UserInfo{}, err
+		}
+	}
+	if found && !explicit {
+		u.Groups = db.lookupSupplementalGroups(u.Username, u.GID)
+	} else {
+		// OCI user:group selects only that group, not memberships of a
+		// possibly same-named account.
+		u.Groups = []uint32{u.GID}
+	}
+	return u, nil
+}
+
+func (db userDB) passwdEntry(name string, numericUID uint32, numeric bool) (UserInfo, bool, error) {
+	f, err := os.Open(db.passwdPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return UserInfo{}, false, nil
+	}
+	if err != nil {
+		return UserInfo{}, false, fmt.Errorf("read passwd: %w", err)
 	}
 	defer f.Close()
 
-	numericUID, isNumeric := parseUint32Strict(name)
-	var found *UserInfo
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -61,34 +93,48 @@ func (db userDB) lookupUser(name string) (UserInfo, error) {
 		if len(fields) < 7 {
 			continue
 		}
-		uid, err1 := strconv.ParseUint(fields[2], 10, 32)
-		gid, err2 := strconv.ParseUint(fields[3], 10, 32)
-		if err1 != nil || err2 != nil {
+		uid, okUID := parseUint32Strict(fields[2])
+		gid, okGID := parseUint32Strict(fields[3])
+		if !okUID || !okGID || uid == ^uint32(0) || gid == ^uint32(0) {
 			continue
 		}
-		if fields[0] == name || (isNumeric && uint32(uid) == numericUID) {
-			u := UserInfo{
-				Username: fields[0],
-				UID:      uint32(uid),
-				GID:      uint32(gid),
-				HomeDir:  fields[5],
-				Shell:    fields[6],
-			}
+		// A numeric-looking username cannot redirect an explicit UID.
+		if numeric && uid == numericUID || !numeric && fields[0] == name {
+			u := UserInfo{Username: fields[0], UID: uid, GID: gid, HomeDir: fields[5], Shell: fields[6]}
 			if u.HomeDir == "" {
 				u.HomeDir = "/"
 			}
-			found = &u
-			break
+			return u, true, nil
+		}
+	}
+	return UserInfo{}, false, scanner.Err()
+}
+
+func (db userDB) groupID(group string) (uint32, error) {
+	if gid, ok := parseUint32Strict(group); ok {
+		if gid == ^uint32(0) {
+			return 0, errors.New("invalid group ID")
+		}
+		return gid, nil
+	}
+	f, err := os.Open(db.groupPath)
+	if err != nil {
+		return 0, fmt.Errorf("read group: %w", err)
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		fields := strings.SplitN(scanner.Text(), ":", 4)
+		if len(fields) == 4 && fields[0] == group {
+			if gid, ok := parseUint32Strict(fields[2]); ok && gid != ^uint32(0) {
+				return gid, nil
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return UserInfo{}, err
+		return 0, err
 	}
-	if found == nil {
-		return UserInfo{}, fmt.Errorf("unknown user %q", name)
-	}
-	found.Groups = db.lookupSupplementalGroups(found.Username, found.GID)
-	return *found, nil
+	return 0, fmt.Errorf("unknown group %q", group)
 }
 
 func (db userDB) lookupSupplementalGroups(username string, primaryGID uint32) []uint32 {
