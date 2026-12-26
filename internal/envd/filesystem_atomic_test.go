@@ -196,6 +196,115 @@ func TestFilesComposeFailureKeepsDestinationAndSources(t *testing.T) {
 	checkNoUploadTemps(t, dir)
 }
 
+func TestFilesUploadRejectsDirectorySpellingWithoutRead(t *testing.T) {
+	_, h, user := newTestServer(t)
+	dir := t.TempDir()
+	initTestServer(t, h, testTokenA, user, dir, nil)
+	target := filepath.Join(dir, "target")
+	checkpointOK(t, os.WriteFile(target, []byte("original"), 0o600))
+	checkpointOK(t, os.Symlink("target/", filepath.Join(dir, "relative-link")))
+	checkpointOK(t, os.Symlink("relative-link", filepath.Join(dir, "link-chain")))
+	checkpointOK(t, os.Symlink(filepath.Join(dir, "missing")+"/", filepath.Join(dir, "absolute-link")))
+
+	for _, tc := range []struct{ name, path string }{
+		{"root", "/"},
+		{"cleaned root", "/tmp/.."},
+		{"existing file", "target/"},
+		{"missing file", "new-parent/file/"},
+		{"symlink chain", "link-chain"},
+		{"dangling absolute symlink", "absolute-link"},
+	} {
+		for _, encoding := range []string{"identity", "gzip"} {
+			t.Run(tc.name+"/"+encoding, func(t *testing.T) {
+				r := doReq(t, h, http.MethodPost, "/files?path="+url.QueryEscape(tc.path), testTokenA,
+					unreadUpload{t}, map[string]string{"Content-Encoding": encoding})
+				if r.Code != http.StatusBadRequest {
+					t.Fatalf("upload: status=%d body=%s", r.Code, r.Body)
+				}
+				checkFileContents(t, target, "original")
+				checkNoUploadTemps(t, dir)
+				if _, err := os.Lstat(filepath.Join(dir, "new-parent")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("invalid upload created a parent: %v", err)
+				}
+			})
+		}
+	}
+}
+
+type unreadUpload struct{ t *testing.T }
+
+func (r unreadUpload) Read([]byte) (int, error) {
+	r.t.Error("invalid upload attempted to read its body")
+	return 0, io.ErrUnexpectedEOF
+}
+
+func TestNewAtomicFileRejectsEmptyLeafBeforeStaging(t *testing.T) {
+	dir := t.TempDir()
+	dirLink := filepath.Join(dir, "dir-link")
+	checkpointOK(t, os.Symlink(dir+"/", dirLink))
+	missingParentLink := filepath.Join(dir, "missing-parent-link")
+	checkpointOK(t, os.Symlink("missing/target/", missingParentLink))
+
+	for _, path := range []string{dir + "/", filepath.Join(dir, "missing") + "/", dirLink, missingParentLink} {
+		out, err := newAtomicFile(path, true, 0o600, uint32(os.Geteuid()), uint32(os.Getegid()))
+		if out != nil {
+			out.cleanup()
+			t.Errorf("%q returned a staging file for an empty leaf", path)
+		}
+		if !errors.Is(err, errInvalidFileTarget) {
+			t.Errorf("%q error = %v, want invalid file target", path, err)
+		}
+	}
+	checkNoUploadTemps(t, dir)
+}
+
+func TestFilesComposeRejectsDirectoryDestination(t *testing.T) {
+	for _, tc := range []struct{ name, dest string }{
+		{"root", "/"},
+		{"trailing slash", "dst/"},
+		{"trailing slash on missing destination", "new-parent/result/"},
+		{"destination symlink chain", "dst-chain"},
+		{"dangling destination symlink", "missing-link"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, h, user := newTestServer(t)
+			dir := t.TempDir()
+			initTestServer(t, h, testTokenA, user, dir, nil)
+			part, dst := filepath.Join(dir, "part"), filepath.Join(dir, "dst")
+			checkpointOK(t, os.WriteFile(part, []byte("source"), 0o600))
+			checkpointOK(t, os.WriteFile(dst, []byte("destination"), 0o600))
+			checkpointOK(t, os.Symlink("missing/", filepath.Join(dir, "missing-link")))
+			checkpointOK(t, os.Symlink(dst+"/", filepath.Join(dir, "dst-link")))
+			checkpointOK(t, os.Symlink("dst-link", filepath.Join(dir, "dst-chain")))
+			// Observe content reads and even transient named staging files,
+			// not just leftovers after the handler's cleanup.
+			fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+			checkpointOK(t, err)
+			t.Cleanup(func() { _ = unix.Close(fd) })
+			_, err = unix.InotifyAddWatch(fd, part, unix.IN_ACCESS)
+			checkpointOK(t, err)
+			_, err = unix.InotifyAddWatch(fd, dir, unix.IN_CREATE)
+			checkpointOK(t, err)
+
+			body := fmt.Sprintf(`{"source_paths":["part"],"destination":%q}`, tc.dest)
+			r := doReq(t, h, http.MethodPost, "/files/compose", testTokenA, strings.NewReader(body), nil)
+			if r.Code != http.StatusBadRequest {
+				t.Errorf("compose: status=%d body=%s", r.Code, r.Body)
+			}
+			var events [4096]byte
+			if n, err := unix.Read(fd, events[:]); !errors.Is(err, unix.EAGAIN) {
+				t.Errorf("invalid compose read source contents or created a file: inotify read = %d, %v", n, err)
+			}
+			checkFileContents(t, part, "source")
+			checkFileContents(t, dst, "destination")
+			checkNoUploadTemps(t, dir)
+			if _, err := os.Lstat(filepath.Join(dir, "new-parent")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("invalid compose created a parent: %v", err)
+			}
+		})
+	}
+}
+
 func TestFilesUploadRejectsSpecialAndLinkedTargets(t *testing.T) {
 	_, h, user := newTestServer(t)
 	dir := t.TempDir()
@@ -237,7 +346,7 @@ func TestFilesUploadCrashLeavesOriginal(t *testing.T) {
 	const crashChildPath = "CELLGLEN_TEST_CRASH_UPLOAD_PATH"
 	if path := os.Getenv(crashChildPath); path != "" {
 		var s Server
-		_, _, err := s.writeUploadedStream(path, UserInfo{UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}, &interruptedUpload{}, nil)
+		_, _, err := s.writeUploadedStream(path, UserInfo{UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}, &interruptedUpload{}, nil, false)
 		t.Fatalf("upload returned before interruption: %v", err)
 	}
 	dir := t.TempDir()

@@ -313,6 +313,9 @@ func (store *systemCAStore) replace(data []byte) error {
 	if err := store.prepare(false); err != nil {
 		return err
 	}
+	if err := store.stage(); err != nil {
+		return err
+	}
 	if _, err := store.file.Write(data); err != nil {
 		return err
 	}

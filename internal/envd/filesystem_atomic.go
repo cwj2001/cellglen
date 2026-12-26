@@ -29,8 +29,23 @@ type atomicFile struct {
 }
 
 func newAtomicFile(path string, followLeaf bool, mode fs.FileMode, uid, gid uint32) (*atomicFile, error) {
+	a, err := prepareAtomicFile(path, followLeaf, mode, uid, gid)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.stage(); err != nil {
+		a.cleanup()
+		return nil, err
+	}
+	return a, nil
+}
+
+func prepareAtomicFile(path string, followLeaf bool, mode fs.FileMode, uid, gid uint32) (*atomicFile, error) {
 	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC
 	parent, leaf := filepath.Split(path)
+	if leaf == "" {
+		return nil, errInvalidFileTarget
+	}
 	dir, err := unix.Open(parent, dirFlags, 0)
 	if err != nil {
 		return nil, err
@@ -54,6 +69,10 @@ func newAtomicFile(path string, followLeaf bool, mode fs.FileMode, uid, gid uint
 			break
 		}
 		parent, leaf = filepath.Split(string(target[:n]))
+		if leaf == "" {
+			err = errInvalidFileTarget
+			break
+		}
 		if parent != "" {
 			var next int
 			next, err = unix.Openat(dir, parent, dirFlags, 0)
@@ -107,6 +126,11 @@ func (a *atomicFile) prepare(followLeaf bool) error {
 			return errInvalidFileTarget
 		}
 	}
+	return nil
+}
+
+func (a *atomicFile) stage() error {
+	dir := int(a.dir.Fd())
 	perm := uint32(0o600)
 	newFile := !a.exists || a.old.Mode&unix.S_IFMT == unix.S_IFLNK
 	if newFile {

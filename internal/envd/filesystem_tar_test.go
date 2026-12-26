@@ -67,6 +67,7 @@ func TestPostFilesExtractTarWorkdirs(t *testing.T) {
 		{"default workdir", "", workdir, false},
 		{"selected user home", "&username=guest", guestHome, false},
 		{"explicit relative path", "&username=guest&path=uploads/nested", filepath.Join(guestHome, "uploads/nested"), true},
+		{"trailing slash on directory", "&username=guest&path=uploads/trailing/", filepath.Join(guestHome, "uploads/trailing"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := archive
