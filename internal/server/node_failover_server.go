@@ -12,6 +12,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -79,6 +80,7 @@ func (a *serverFailover) ObserveNodes(ctx context.Context) ([]ObservedNodeHealth
 		h := ObservedNodeHealth{NodeID: v.ID, Incarnation: v.Incarnation, Healthy: v.LeaseFresh,
 			Draining: n.draining, Fenced: a.fenced(n), FencedAt: n.registryFencedAt, Templates: v.ReadyTemplates,
 			Labels: a.router.effectiveNodeLabels(n, a.cfg.NodeLabels[v.ID])}
+		_, h.SupportsTemplateSync = n.service.(nodeagent.TemplateSyncService)
 		if v.LeaseFresh && v.Accepting && a.router.allowsScheduling(n, nil) {
 			h.AvailableSlots = max(0, v.MaxInstances-v.ActiveInstances)
 		}
@@ -334,7 +336,11 @@ func (a *serverFailover) verifyRecoveryFork(ctx context.Context, sb FailoverSand
 
 func (a *serverFailover) SelectTarget(ctx context.Context, sb FailoverSandbox, nodes []ObservedNodeHealth) (ObservedNodeHealth, error) {
 	if sb.PendingReplacementID == "" {
-		return DefaultRelocationTargetSelector{}.SelectTarget(ctx, sb, nodes)
+		selector := DefaultRelocationTargetSelector{canLazySync: func(id string) bool {
+			rec, err := a.lookupManagedTemplate(ctx, id)
+			return err == nil && rec.Status == templatebuild.StatusReady && rec.Spec.TemplateID == id
+		}}
+		return selector.SelectTarget(ctx, sb, nodes)
 	}
 	// A successful but unacknowledged import can occupy the last free slot.
 	// Replay only at the original receiver, never place a second copy.
@@ -351,6 +357,13 @@ func (a *serverFailover) SelectTarget(ctx context.Context, sb FailoverSandbox, n
 
 func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationRestoreRequest) (RelocationResult, error) {
 	sb := req.Sandbox
+	held, err := a.leases.CheckLease(ctx, sb.SandboxID, sb.SourceNodeID, req.Lease.Token)
+	if err != nil {
+		return RelocationResult{}, err
+	}
+	if !held {
+		return RelocationResult{}, ErrRelocationLeaseHeld
+	}
 	if strings.TrimSpace(sb.Metadata["volumes"]) != "" || sb.recovery != nil && sb.recovery.unsafeStorage {
 		return RelocationResult{}, ErrNonRelocatableStorage
 	}
@@ -396,25 +409,37 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 		return RelocationResult{}, err
 	}
 	tpl, ok := a.router.nodeTemplate(n, template)
-	if !ok || template != sb.TemplateID || !matchesPublication(tpl, manifest) {
+	if template != sb.TemplateID || ok && !matchesPublication(tpl, manifest) {
 		return RelocationResult{}, ErrNoHealthyTarget
 	}
 	command := nodeagent.CreateRequest{ID: id, OperationID: id, TemplateID: template, TemplateManifestSHA256: tpl.ManifestSHA256, TimeoutSeconds: a.liveConfig().DefaultTimeoutSeconds, AdoptCheckpointPin: true}
-	if manifest == "" {
+	if !ok {
+		if manifest == "" {
+			return RelocationResult{}, ErrNoHealthyTarget
+		}
+		rec, err := a.readyPublication(ctx, template, manifest)
+		if err != nil {
+			return RelocationResult{}, err
+		}
+		if err := a.recordLazyInstall(ctx, n, rec); err != nil {
+			return RelocationResult{}, err
+		}
+		command.TemplateManifestSHA256 = rec.ManifestSHA256
+		command.LazyTemplateSync = syncRequest(rec)
+	} else if manifest == "" {
 		command.CheckpointAdmission = nodeagent.CheckpointStaticOnly
-	}
-	held, err := a.leases.CheckLease(ctx, sb.SandboxID, sb.SourceNodeID, req.Lease.Token)
-	if err != nil {
-		return RelocationResult{}, err
-	}
-	if !held {
-		return RelocationResult{}, ErrRelocationLeaseHeld
 	}
 	if !a.router.admits(n) {
 		if sb.PendingReplacementID == "" {
 			return RelocationResult{}, ErrNoHealthyTarget
 		}
 		command.CheckpointAdmission = nodeagent.CheckpointReplayOnly
+	}
+	// Recheck after inspecting the source and looking up a cold publication.
+	if held, err = a.leases.CheckLease(ctx, sb.SandboxID, sb.SourceNodeID, req.Lease.Token); err != nil {
+		return RelocationResult{}, err
+	} else if !held {
+		return RelocationResult{}, ErrRelocationLeaseHeld
 	}
 	if sb.PendingReplacementID == "" {
 		pin := checkpointstore.Pin{Version: 1, CheckpointID: sb.PinnedCheckpointID, ManifestSHA256: sb.PinnedManifestSHA256,

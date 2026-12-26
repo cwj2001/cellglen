@@ -36,16 +36,17 @@ const (
 // ObservedNodeHealth separates loss of reachability from positive fencing
 // evidence. UnhealthySince never starts the fence grace period.
 type ObservedNodeHealth struct {
-	NodeID         string
-	Incarnation    string
-	Healthy        bool
-	Fenced         bool
-	FencedAt       time.Time
-	UnhealthySince time.Time
-	Draining       bool
-	Templates      []string
-	Labels         map[string]string
-	AvailableSlots int // Positive capacity is required; zero is not unlimited.
+	NodeID               string
+	Incarnation          string
+	Healthy              bool
+	Fenced               bool
+	FencedAt             time.Time
+	UnhealthySince       time.Time
+	Draining             bool
+	Templates            []string
+	SupportsTemplateSync bool
+	Labels               map[string]string
+	AvailableSlots       int // Positive capacity is required; zero is not unlimited.
 }
 
 type FailoverSandbox struct {
@@ -169,30 +170,39 @@ func (sb FailoverSandbox) requiredSelector() LabelSelector {
 
 // DefaultRelocationTargetSelector ranks compatible nodes by advertised free
 // slots, then node ID. The receiver still enforces capacity at restore time.
-type DefaultRelocationTargetSelector struct{}
+type DefaultRelocationTargetSelector struct {
+	canLazySync func(templateID string) bool
+}
 
-func (DefaultRelocationTargetSelector) SelectTarget(ctx context.Context, sandbox FailoverSandbox, candidates []ObservedNodeHealth) (ObservedNodeHealth, error) {
+func (s DefaultRelocationTargetSelector) SelectTarget(ctx context.Context, sandbox FailoverSandbox, candidates []ObservedNodeHealth) (ObservedNodeHealth, error) {
 	if err := ctx.Err(); err != nil {
 		return ObservedNodeHealth{}, err
 	}
-	var best *ObservedNodeHealth
+	var warm, cold *ObservedNodeHealth
 	selector := sandbox.requiredSelector()
 	for i := range candidates {
 		n := &candidates[i]
-		if n.NodeID == "" || n.NodeID == sandbox.SourceNodeID || !n.Healthy || n.Fenced || n.Draining || n.AvailableSlots <= 0 || !slices.Contains(n.Templates, sandbox.TemplateID) {
+		if n.NodeID == "" || n.NodeID == sandbox.SourceNodeID || !n.Healthy || n.Fenced || n.Draining || n.AvailableSlots <= 0 || !selector.Matches(n.Labels) {
 			continue
 		}
-		if !selector.Matches(n.Labels) {
-			continue
+		target := &warm
+		if !slices.Contains(n.Templates, sandbox.TemplateID) {
+			if !n.SupportsTemplateSync {
+				continue
+			}
+			target = &cold
 		}
-		if best == nil || n.AvailableSlots > best.AvailableSlots || (n.AvailableSlots == best.AvailableSlots && n.NodeID < best.NodeID) {
-			best = n
+		if best := *target; best == nil || n.AvailableSlots > best.AvailableSlots || (n.AvailableSlots == best.AvailableSlots && n.NodeID < best.NodeID) {
+			*target = n
 		}
 	}
-	if best == nil {
-		return ObservedNodeHealth{}, ErrNoHealthyTarget
+	if warm != nil {
+		return *warm, nil
 	}
-	return *best, nil
+	if cold != nil && s.canLazySync != nil && s.canLazySync(sandbox.TemplateID) {
+		return *cold, nil
+	}
+	return ObservedNodeHealth{}, ErrNoHealthyTarget
 }
 
 type RelocationRestoreRequest struct {
