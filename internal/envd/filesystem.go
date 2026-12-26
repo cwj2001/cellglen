@@ -651,8 +651,19 @@ func isDiskFullErr(err error) bool {
 
 func (s *Server) handleGetFiles(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.authorizeHTTP(r, "read") {
+	query, queryErr := url.ParseQuery(r.URL.RawQuery)
+	format, archiving := query["format"]
+	allowSignature := "read"
+	if archiving {
+		allowSignature = ""
+	}
+	if !s.authorizeHTTP(r, allowSignature) {
 		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
+		return
+	}
+	if archiving && (queryErr != nil || len(format) != 1 || format[0] != "tar" ||
+		len(query["path"]) != 1 || len(query["username"]) > 1) {
+		writeJSONError(w, http.StatusBadRequest, "invalid tar download options")
 		return
 	}
 	u, err := s.resolveHTTPUser(r, "")
@@ -665,7 +676,7 @@ func (s *Server) handleGetFiles(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotAcceptable, "no acceptable encoding found, supported: [identity, gzip]")
 		return
 	}
-	rawPath := r.URL.Query().Get("path")
+	rawPath := query.Get("path")
 	if rawPath == "" {
 		writeJSONError(w, http.StatusBadRequest, "missing path parameter")
 		return
@@ -673,6 +684,10 @@ func (s *Server) handleGetFiles(w http.ResponseWriter, r *http.Request) {
 	resolved, err := resolvePath(rawPath, s.resolveBaseDir(u), u.HomeDir)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid path")
+		return
+	}
+	if archiving {
+		s.handleTarDownload(w, r, resolved, useGzip)
 		return
 	}
 	f, err := os.OpenFile(resolved, os.O_RDONLY|unix.O_NONBLOCK, 0)

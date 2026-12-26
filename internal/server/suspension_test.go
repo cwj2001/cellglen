@@ -210,7 +210,7 @@ func TestSuspensionRemoteUnknownResponseDoesNotDiscloseSourceOrToken(t *testing.
 		response := httptest.NewRecorder()
 		gateway.operationError(response, err, "sandbox suspension failed")
 		var body map[string]any
-		if response.Code != 502 || json.NewDecoder(response.Body).Decode(&body) != nil || len(body) != 2 || body["message"] != "sandbox suspension failed; outcome unknown" || body["envdAccessToken"] != nil {
+		if response.Code != 502 || json.NewDecoder(response.Body).Decode(&body) != nil || body["error_code"] != "bad_gateway" || body["hint"] == nil || body["message"] != "sandbox suspension failed; outcome unknown" || body["envdAccessToken"] != nil {
 			t.Fatal("unknown suspension exposed private data or invited automatic retry")
 		}
 	}

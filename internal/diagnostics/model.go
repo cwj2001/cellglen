@@ -20,11 +20,12 @@ const (
 // Query selects one node-local read. Keys are scoped to the selected node;
 // diagnostics does not introduce global operation ownership or discovery.
 type Query struct {
-	Kind      string `json:"kind"`
-	Key       string `json:"key,omitempty"`
-	SandboxID string `json:"sandboxID,omitempty"`
-	Cursor    string `json:"cursor,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
+	Kind      string    `json:"kind"`
+	Key       string    `json:"key,omitempty"`
+	SandboxID string    `json:"sandboxID,omitempty"`
+	Cursor    string    `json:"cursor,omitempty"`
+	Limit     int       `json:"limit,omitempty"`
+	Since     time.Time `json:"since,omitzero"`
 }
 
 // Operation contains only recorded identity, state and allowlisted failure codes.
@@ -137,6 +138,7 @@ type Node struct {
 	VolumeRenewal       *VolumeRenewal      `json:"volumeRenewal,omitempty"`
 	Capacity            *Capacity           `json:"capacity,omitempty"`
 	Sandbox             *Sandbox            `json:"sandbox,omitempty"`
+	Logs                *SandboxLogs        `json:"logs,omitempty"`
 	Operations          []Operation         `json:"operations"`
 	Backlog             []BacklogItem       `json:"backlog"`
 	NextCursor          string              `json:"nextCursor,omitempty"`

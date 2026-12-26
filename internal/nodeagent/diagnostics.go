@@ -41,6 +41,9 @@ func validDiagnosticKey(key string) bool {
 }
 
 func validDiagnosticQuery(q diagnostics.Query) bool {
+	if q.Kind != "logs" && !q.Since.IsZero() {
+		return false
+	}
 	if len(q.Cursor) > diagnostics.MaxCursorBytes || q.Limit < 0 || q.Limit > diagnostics.MaxLimit || (q.SandboxID != "" && !identifier.MatchString(q.SandboxID)) {
 		return false
 	}
@@ -55,6 +58,8 @@ func validDiagnosticQuery(q diagnostics.Query) bool {
 		return validDiagnosticKey(q.Key) && q.SandboxID == "" && q.Cursor == "" && q.Limit == 0
 	case "sandbox":
 		return q.Key == "" && q.SandboxID != ""
+	case "logs":
+		return q.Key == "" && q.SandboxID != "" && q.Cursor == ""
 	}
 	return false
 }
@@ -125,7 +130,7 @@ func (a *Agent) diagnosticCommand(parent context.Context, command command, fence
 	if !identifier.MatchString(owner.NodeID) || !identifier.MatchString(owner.Incarnation) {
 		return refused("diagnostics_unavailable")
 	}
-	if fence != nil && (fence.NodeID != owner.NodeID || fence.Incarnation != owner.Incarnation || fence.Generation == 0 || (q.Kind != "sandbox" && *fence != owner)) {
+	if fence != nil && (fence.NodeID != owner.NodeID || fence.Incarnation != owner.Incarnation || fence.Generation == 0 || (q.Kind != "sandbox" && q.Kind != "logs" && *fence != owner)) {
 		return refused("owner_mismatch")
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
@@ -177,7 +182,7 @@ func (a *Agent) diagnosticCommand(parent context.Context, command command, fence
 	if q.Kind == "backlog" {
 		return a.diagnosticBacklog(ctx, conn, q, n)
 	}
-	if q.Kind == "sandbox" {
+	if q.Kind == "sandbox" || q.Kind == "logs" {
 		sandbox, phase, readErr := a.diagnosticSandbox(ctx, conn, q.SandboxID)
 		if errors.Is(readErr, sql.ErrNoRows) {
 			return refused("not_found")
@@ -198,6 +203,18 @@ func (a *Agent) diagnosticCommand(parent context.Context, command command, fence
 			diagnosticPartial(&n, "sandbox_stale")
 		}
 		n.Sandbox = &sandbox
+		if q.Kind == "logs" {
+			logs := diagnostics.SandboxLogs{SandboxID: sandbox.ID}
+			if source, ok := a.engine.(interface {
+				SandboxLogs(context.Context, string) diagnostics.SandboxLogs
+			}); ok {
+				logs = source.SandboxLogs(ctx, sandbox.ID)
+			}
+			logs.State = sandbox.State
+			logs.Filter(q.Since, q.Limit)
+			n.Logs = &logs
+			return response{Diagnostic: &n}
+		}
 		n.VolumeRenewal = a.volumeRenewals.snapshot(sandbox.ID)
 	}
 	after, ok := a.diagnosticAfter(q, n.Owner)

@@ -11,10 +11,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+
+	"github.com/cwj2001/cellglen/internal/envd"
 )
 
 // These JSON messages and five-byte Connect envelopes implement the E2B envd
@@ -24,6 +27,8 @@ type dataCommand struct {
 	command, sid, handle, user, path, method, contentType, input, out, receipt string
 	body                                                                       []byte
 	inputBytes                                                                 []byte
+	requestBody                                                                io.Reader
+	contentLength                                                              int64
 	effect, stream                                                             bool
 	pid                                                                        uint32
 }
@@ -32,7 +37,7 @@ func parseData(a []string, mode string) (dataCommand, error) {
 	var d dataCommand
 	if len(a) >= 2 {
 		switch a[0] + " " + a[1] {
-		case "exec run", "exec attach", "exec stdin", "exec kill", "file get", "file put", "file info", "file list", "file mkdir", "file remove":
+		case "exec run", "exec attach", "exec stdin", "exec kill", "file get", "file put", "file push", "file pull", "file info", "file list", "file mkdir", "file remove":
 		default:
 			return d, errUnsupported
 		}
@@ -45,13 +50,27 @@ func parseData(a []string, mode string) (dataCommand, error) {
 	d.sid = a[2]
 	d.method = "POST"
 	rest := a[3:]
-	remote := ""
+	var remote, local string
 	if group == "file" {
-		if len(rest) == 0 || rest[0] == "" || strings.ContainsAny(rest[0], "\x00\r\n") {
+		count := 1
+		if verb == "push" || verb == "pull" {
+			count = 2
+		}
+		if len(rest) < count {
 			return d, errInput
 		}
+		for _, path := range rest[:count] {
+			if path == "" || strings.ContainsAny(path, "\x00\r\n") {
+				return d, errInput
+			}
+		}
 		remote = rest[0]
-		rest = rest[1:]
+		if verb == "push" {
+			local, remote = rest[0], rest[1]
+		} else if verb == "pull" {
+			local = rest[1]
+		}
+		rest = rest[count:]
 	}
 	f := flags(d.command)
 	h := f.String("handle", "", "")
@@ -152,6 +171,18 @@ func parseData(a []string, mode string) (dataCommand, error) {
 		d.effect = true
 		d.path = "/files?" + url.Values{"path": {remote}, "username": {d.user}}.Encode()
 		d.contentType = "application/octet-stream"
+	case "file push":
+		if f.NArg() != 0 || mode == "raw" {
+			return d, errInput
+		}
+		d.effect, d.input, d.contentType = true, local, "application/x-tar"
+		d.path = "/files?" + url.Values{"path": {remote}, "username": {d.user}, "extract": {"tar"}}.Encode()
+	case "file pull":
+		if f.NArg() != 0 || mode == "raw" {
+			return d, errInput
+		}
+		d.method, d.out = "GET", local
+		d.path = "/files?" + url.Values{"path": {remote}, "username": {d.user}, "format": {"tar"}}.Encode()
 	case "file info", "file list", "file mkdir", "file remove":
 		if f.NArg() != 0 || mode == "raw" {
 			return d, errInput
@@ -180,15 +211,12 @@ func parseData(a []string, mode string) (dataCommand, error) {
 	if body != nil {
 		d.body, _ = json.Marshal(body)
 	}
-	if d.input != "" {
+	if d.input != "" && group == "exec" {
 		b, e := privateRead(d.input)
 		if e != nil {
 			return d, e
 		}
 		d.inputBytes = b
-		if d.command == "file put" {
-			d.body = b
-		}
 	}
 	if len(d.body) > maxInput {
 		return d, errInput
@@ -209,8 +237,8 @@ func connectFrame(b []byte) []byte {
 	return framed
 }
 func dataRequest(ctx context.Context, c *http.Client, p profile, h handle, d dataCommand) (*http.Response, error) {
-	var body io.Reader
-	if d.method != "GET" {
+	body := d.requestBody
+	if d.method != "GET" && body == nil {
 		body = io.NopCloser(bytes.NewReader(d.body))
 	}
 	origin := p.DataOrigin
@@ -222,6 +250,10 @@ func dataRequest(ctx context.Context, c *http.Client, p profile, h handle, d dat
 		return nil, e
 	}
 	req.GetBody = nil
+	req.ContentLength = d.contentLength
+	if d.command == "file pull" {
+		req.Header.Set("Accept-Encoding", "identity")
+	}
 	req.Header.Set("E2b-Sandbox-Id", h.SandboxID)
 	req.Header.Set("E2b-Sandbox-Port", "49983")
 	req.Header.Set("X-Access-Token", h.Token)
@@ -274,6 +306,35 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 		return finishHint(r, errorHint(e), exit)
 	}
 	defer closeClient(client)
+
+	var checkArchiveUpload func() error
+	switch d.command {
+	case "file put":
+		file, err := openRegularUploadFile(d.input)
+		if err != nil {
+			r, exit := failed(d.command, "invalid_upload_source", 2)
+			return finishHint(r, errorHint(err), exit)
+		}
+		defer file.Close()
+		if err := setFileUpload(&d, file); err != nil {
+			r, exit := failed(d.command, "invalid_upload_source", 2)
+			return finish(r, exit)
+		}
+	case "file push":
+		dir, err := openUploadDirectory(d.input)
+		if err != nil {
+			r, exit := failed(d.command, "invalid_upload_source", 2)
+			return finishHint(r, errorHint(err), exit)
+		}
+		pr, done := streamTarUpload(ctx, dir)
+		defer pr.Close()
+		d.requestBody = pr
+		checkArchiveUpload = func() error {
+			_ = pr.Close()
+			return <-done
+		}
+	}
+
 	result := envelope{SchemaVersion: 1, Command: d.command, Status: "succeeded"}
 	var receipt *os.File
 	if d.effect {
@@ -287,9 +348,7 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 		op := operation{Version: 1, CLIOperationID: id, Command: d.command, ClusterID: p.ClusterID, ManagementOrigin: p.ManagementOrigin, DataOrigin: p.DataOrigin, Method: d.method, Path: d.path, Body: d.body, BodySHA256: hex.EncodeToString(sum[:]), State: "dispatch_recorded"}
 		op.SandboxID = d.sid
 		op.Username = d.user
-		if d.command != "file put" {
-			op.Input = d.inputBytes
-		}
+		op.Input = d.inputBytes
 		op.ProcessPID = d.pid
 		receipt, result.Receipt, e = newReceipt(op, d.receipt)
 		if e != nil {
@@ -307,6 +366,9 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 		result.Status = "unknown"
 		result.Error = &safeError{Code: code}
 		result.Data = map[string]any{"sandboxID": d.sid, "pid": d.pid, "guidance": "Inspect or attach the original process; never restart or retransmit after uncertainty."}
+		if d.command == "file put" || d.command == "file push" {
+			result.Data = map[string]any{"sandboxID": d.sid, "guidance": "Inspect the destination before retrying; the upload may have partially or fully completed."}
+		}
 		if acknowledgedInputBytes > 0 {
 			result.Data.(map[string]any)["acknowledgedInputBytes"] = acknowledgedInputBytes
 		}
@@ -368,6 +430,9 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 		}
 		return finish(result, refusal(resp.StatusCode))
 	}
+	if checkArchiveUpload != nil && checkArchiveUpload() != nil {
+		return unknown("archive_upload_incomplete")
+	}
 	if d.stream {
 		if !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/connect+json") {
 			return unknown("invalid_process_content_type")
@@ -396,6 +461,22 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 			return finish(result, 1)
 		}
 		result.Data = map[string]any{"output": d.out, "bytes": n, "sha256": hex.EncodeToString(sum.Sum(nil))}
+		return finish(result, 0)
+	}
+	if d.command == "file pull" {
+		mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/x-tar" {
+			result.Status = "failed"
+			result.Error = &safeError{Code: "invalid_archive_response"}
+			return finish(result, 8)
+		}
+		if err := envd.ExtractTarArchive(resp.Body, d.out, envd.TarExtractLimits{}); err != nil {
+			result.Status = "failed"
+			result.Error = &safeError{Code: "archive_download_incomplete"}
+			result.Data = map[string]any{"partialOutput": d.out}
+			return finish(result, 8)
+		}
+		result.Data = map[string]any{"output": d.out}
 		return finish(result, 0)
 	}
 	b, e := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))

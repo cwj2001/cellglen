@@ -13,7 +13,9 @@ cellglen file get "$SID" /tmp/input.bin --out /private/output.bin
 cellglen file info "$SID" /tmp/input.bin -o json
 ```
 
-- **Local file rules & limits**: pass canonical absolute paths inside caller-owned `0700` directories (`0600` or `0400` input files). `file put` and file-backed `exec` input are capped at **1 MiB**; `file get` is capped at **64 MiB**, writes a new `0600` file (never overwrites), and can leave partial output if interrupted.
+- **Local file rules & limits**: `file put` streams a regular file without following symlinks. Ordinary uploads need no private parent and are not subject to the 1 MiB limit for private `exec` inputs. `file get` writes a new `0600` file, up to 64 MiB, and may leave partial output.
+- **Directories**: `cellglen file push "$SID" ./src /workspace/src` and `cellglen file pull "$SID" /workspace/results ./results` stream bounded tar archives. A failed transfer can leave completed entries. Use an empty destination.
+- **Interactive terminal**: `cellglen sandbox shell "$SID"` attaches to an HTTP PTY with terminal resizing. `--detach` starts the shell and prints its ID without attaching.
 - See [CLI reference](../reference/cli.md#exec-and-files) for `exec attach`, `exec stdin`, `exec kill`, and `file list`/`mkdir`/`remove`.
 
 ## Initialize a reusable client

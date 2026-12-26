@@ -169,7 +169,7 @@ func TestUncleanPrivatePathsAreRefused(t *testing.T) {
 				var exit int
 				switch operation {
 				case "input":
-					exit, _ = f.run("json", "file", "put", "sandbox-one", "/tmp/probe", "--handle", f.handle, "--input", path+"input")
+					exit, _ = f.run("json", "exec", "stdin", "sandbox-one", "--handle", f.handle, "--pid", "42", "--input", path+"input")
 				case "output":
 					exit, _ = f.run("json", "file", "get", "sandbox-one", "/tmp/probe", "--handle", f.handle, "--out", path+"output")
 				case "config":

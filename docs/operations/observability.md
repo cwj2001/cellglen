@@ -150,10 +150,13 @@ The command creates a new `0600` archive and refuses an existing destination or 
 | Archive entry | What's included |
 | --- | --- |
 | `version.json`, `hardware.json`, `cgroup.json` | Build identity, filtered host hardware facts, and cgroup v2 availability and known controller names. No raw host configuration or per-sandbox cgroup dump. |
+| `effective-config-summary.json` | Config and profile selection sources (flag, environment or default), and redacted node capacity, policy, conditions and custody blockers when operator mTLS is available for the configured origin. Unreported stream revisions and last-known-good state are not inferred from a policy revision. |
 | `readyz.json` (optional) | Only `ready` and the boolean `nodes` and `pg` checks. |
 | `events.json` (optional) | Up to 50 retained cluster events from the first page. Keeps sequence IDs, timestamps, allowlisted kinds (unknown kinds become `other`), and pagination fields. Drops node/sandbox IDs, reasons, and messages. |
 
 The archive does not copy API keys, tokens, DSNs, daemon logs, or guest data. Inspect the contents before sharing: even a redacted archive contains deployment timing and host characteristics. Send it only through the approved support channel.
+
+For one VM, use `cellglen sandbox inspect SID --limit 25`. This reads a short, redacted serial tail and the latest observed exit. The helper can report exit codes and signals only for children it reaped on filesystems supporting user attributes. `SIGKILL` alone is not evidence of an OOM kill. Use `cellglen node explain NODE_ID` to compare the desired policy with node observations.
 
 ## Dashboards, alerts and host telemetry
 

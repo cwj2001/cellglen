@@ -100,6 +100,10 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | --- | --- |
 | `config check` | Validate selected client profile offline. Add `--local --controller FILE`, or `--controller FILE --node FILE [--node FILE ...] [--gateway FILE] [--allow-example-placeholders]` for [deployment JSON checks](configuration.md#offline-json-and-consistency-checks). |
 | `template list` | Read observed template catalog (`GET /v1/templates`). |
+| `template build --remote [--id ID] [--preset NAME \| --image IMAGE]` · `template delete ID` | Submit a controller build and wait for terminal status, or delete a managed template. Requires [online template builds](api.md#online-template-builds). |
+| `node explain ID [--json]` | Show effective node policy, observations and custody blockers using operator mTLS. Stream and last-known-good status require a reporting node. |
+| `node cordon ID` · `node quiesce ID [--wait-timeout DURATION]` | Stop placement without eviction. Quiesce also waits for the node to empty. Both use operator mTLS. |
+| `node evacuate ID [--grace-period DURATION] [--dry-run]` | Explicitly cordon and evict using the management API. Preview with `--dry-run` and set availability limits as for active drain. |
 | `node list` · `node sandboxes ID` · `node policy get ID` · `node action ACTION_ID` | Inspect nodes, per-node sandboxes, desired policy, or durable CAS policy action (controller-role mTLS). |
 | `node registry` | List [dynamic registry](api.md#dynamic-node-registry) records, including each node's revision, incarnation, labels, and fence. Unlike `node list`, this is not a lease or health report. |
 | `node register ID --address HTTPS_ORIGIN --identity CN --incarnation INC [--revision N] [--label KEY=VALUE]... [--taint KEY[=VALUE]:EFFECT]...` | The certificate CN must equal `ID`. Use the record revision for replacement. Effects: `NoSchedule`, `PreferNoSchedule`. |
@@ -127,6 +131,8 @@ cellglen node registry -o json
 | `sandbox create [OPTIONS]` | Non-idempotent `POST /v2/sandboxes` (`--template`, `--storage-mode none\|binding`, `--storage-binding`, repeatable `--credential`, `--auto-pause`, `--request-file`, `--receipt`). Without `--request-file`, falls back to `profile.defaults.templateID`; **with `--request-file`, the profile default is skipped** so the file or `--template` must supply a template ID. Request files omit `volumeMounts` and dynamic `network.rules` (use `sandbox network set`). |
 | `sandbox create-intent --request-file FILE` · `sandbox intent-get` | Submit a scoped create intent or inspect read-only via `--request-file FILE` or `--descriptor DESCRIPTOR` ([create intents](../guides/create-intents.md)). |
 | `sandbox get\|list\|delete` | Inspect (`get ID`), filter/paginate (`list --limit --next-token --order --state --filter-template`), or remove (`delete ID`). |
+| `sandbox inspect ID [--limit N] [--since TIME]` | Show the last VM exit, OOM evidence and redacted serial tail. `TIME` is RFC3339 or Unix seconds. |
+| `sandbox shell ID [--user USER] [--handle FILE] [--detach]` | Open an interactive HTTP PTY. The default session is deleted on exit. `--detach` prints the shell ID and leaves it running. |
 | `sandbox connect\|timeout` | Get/resume handle (`connect ID [--seconds N]`; omitted `--seconds` preserves lease) or extend-only lease update (`timeout ID --seconds N`, `1..86400`). |
 | `sandbox suspend\|pause\|hibernate\|resume` | Same-ID suspension and resume (`suspend ID --level resident\|hibernate\|remote`; `hibernate ID [--level hibernate\|remote]`). |
 | `sandbox volume attach SID VOLUME_ID [--mount-path PATH] [--read-only]` · `sandbox volume detach SID VOLUME_ID` · `sandbox volume list SID` | Manage [live workspace volumes](api.md#live-workspace-volumes) with the management profile. Close files before detaching. |
@@ -167,7 +173,7 @@ cellglen sandbox fork-step "$SID" s1 --count 4 --rollback-on-error --seed 1 --fi
 
 Uses the cached handle (or `--handle FILE`); default guest user is `user` (`--user USER` to override). Nonzero/signaled guest exit returns CLI exit `10` (guest code in `remoteExitCode`). Mutating `exec` and `file` commands accept `[--receipt NEW_FILE]`.
 
-- **Local file rules & limits**: pass canonical absolute paths inside caller-owned `0700` directories (`0600` or `0400` input files). `file put` and file-backed `exec` input are capped at **1 MiB**; `file get` is capped at **64 MiB**, writes a new `0600` file (never overwrites), and can leave partial output if interrupted.
+- **Local file rules & limits**: `file put` streams a regular non-symlink file; it does not require a private parent or apply the CLI's 1 MiB secret-input limit. File-backed `exec` input still requires a private file in a caller-owned `0700` directory and is capped at 1 MiB. `file get` writes a new `0600` file, up to 64 MiB, and can leave partial output if interrupted.
 
 ```sh
 if SID=$(cellglen sandbox create --template python --storage-mode none -o json | jq -er '.data.sandboxID'); then
@@ -179,6 +185,7 @@ fi
 - `exec run SID [--input FILE | --stdin] [--receipt NEW_FILE] -- PROGRAM [ARG ...]` (literal argv, no implicit shell; `-o raw` or `-o jsonl` only)
 - `exec attach SID --pid PID` · `exec stdin SID --pid PID --input FILE [--receipt NEW_FILE]` · `exec kill SID --pid PID [--receipt NEW_FILE]`
 - `file get SID REMOTE --out NEW_FILE` (new `0600` file, never overwrites) · `file put SID REMOTE --input FILE [--receipt NEW_FILE]` (in-place)
+- `file push SID LOCAL_DIR REMOTE_DIR` · `file pull SID REMOTE_DIR LOCAL_DIR` (bounded tar streams; completed entries may remain after an interrupted transfer)
 - `file info|list SID REMOTE` · `file mkdir|remove SID REMOTE [--receipt NEW_FILE]`
 
 ## Raw TCP forwarding

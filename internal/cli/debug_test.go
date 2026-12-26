@@ -102,7 +102,7 @@ func debugTestLocal(t *testing.T, files map[string]string) {
 	if info, ok := debug.ReadBuildInfo(); ok && version.GoVersion != info.GoVersion {
 		t.Fatalf("archived Go version = %q, want %q", version.GoVersion, info.GoVersion)
 	}
-	for _, name := range []string{"hardware.json", "cgroup.json"} {
+	for _, name := range []string{"hardware.json", "cgroup.json", "effective-config-summary.json"} {
 		var snapshot map[string]any
 		if json.Unmarshal([]byte(files[name]), &snapshot) != nil || len(snapshot) == 0 {
 			t.Fatalf("missing local snapshot: %q = %q", name, files[name])
@@ -119,7 +119,12 @@ func TestDebugBundleDefaultAndOffline(t *testing.T) {
 	}
 	files := debugTestArchive(t, path)
 	debugTestLocal(t, files)
-	if len(files) != 3 {
+	var summary debugConfigSummary
+	if b := files["effective-config-summary.json"]; json.Unmarshal([]byte(b), &summary) != nil ||
+		summary.ProfileStatus != "unavailable" || summary.NodeObservations != "not-reported" {
+		t.Fatalf("offline profile summary: %s", b)
+	}
+	if len(files) != 4 {
 		t.Fatalf("unexpected unconfigured snapshots: %v", files)
 	}
 	path, diag, code = debugTestRun(t, globalFlags{}, "--out", "offline.tar.gz", "--url", "http://127.0.0.1:0")
@@ -128,7 +133,7 @@ func TestDebugBundleDefaultAndOffline(t *testing.T) {
 	}
 	files = debugTestArchive(t, path)
 	debugTestLocal(t, files)
-	if len(files) != 3 {
+	if len(files) != 4 {
 		t.Fatalf("unexpected offline snapshots: %v", files)
 	}
 }
@@ -260,11 +265,12 @@ func TestDebugBundleProfileAndRedaction(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", xdg)
 	for _, tt := range []struct {
 		name, envConfig, envProfile, selected string
+		configSource, profileSource           string
 		flags                                 globalFlags
 	}{
-		{name: "default", selected: "default"},
-		{name: "environment", envConfig: envConfig, envProfile: "env", selected: "env"},
-		{name: "flags", envConfig: envConfig + ".missing", envProfile: "env", selected: "flag", flags: globalFlags{config: defaultConfig, profile: "flag"}},
+		{name: "default", selected: "default", configSource: "default", profileSource: "json"},
+		{name: "environment", envConfig: envConfig, envProfile: "env", selected: "env", configSource: "env", profileSource: "env"},
+		{name: "flags", envConfig: envConfig + ".missing", envProfile: "env", selected: "flag", configSource: "flag", profileSource: "flag", flags: globalFlags{config: defaultConfig, profile: "flag"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("CELLGLEN_CONFIG", tt.envConfig)
@@ -285,18 +291,19 @@ func TestDebugBundleProfileAndRedaction(t *testing.T) {
 			files := debugTestArchive(t, path)
 			debugTestLocal(t, files)
 			for name, want := range map[string]string{
-				"readyz.json": `{"ready":false,"checks":{"nodes":true,"pg":false}}`,
-				"events.json": `{"events":[{"id":4,"time":"2026-01-02T03:04:05Z","kind":"node.cordoned"},{"id":5,"time":"2026-01-02T03:04:06Z","kind":"other"}],"nextSinceId":5,"hasMore":true,"truncated":true}`,
+				"readyz.json":                   `{"ready":false,"checks":{"nodes":true,"pg":false}}`,
+				"events.json":                   `{"events":[{"id":4,"time":"2026-01-02T03:04:05Z","kind":"node.cordoned"},{"id":5,"time":"2026-01-02T03:04:06Z","kind":"other"}],"nextSinceId":5,"hasMore":true,"truncated":true}`,
+				"effective-config-summary.json": fmt.Sprintf(`{"schemaVersion":1,"configSource":%q,"profileSource":%q,"profileStatus":"loaded","nodeObservations":"not-reported"}`, tt.configSource, tt.profileSource),
 			} {
 				var gotJSON, wantJSON any
 				if json.Unmarshal([]byte(files[name]), &gotJSON) != nil || json.Unmarshal([]byte(want), &wantJSON) != nil || !reflect.DeepEqual(gotJSON, wantJSON) {
 					t.Errorf("%s = %s, want %s", name, files[name], want)
 				}
 			}
-			if len(files) != 5 {
+			if len(files) != 6 {
 				t.Fatalf("unexpected profile snapshots: %v", files)
 			}
-			for _, secret := range []string{headerSecret, bearerSecret, password, "secret-dsn-value", pemSecret, unknownKind, unknownCheck, keys[tt.selected], "secret-profile-cluster"} {
+			for _, secret := range []string{headerSecret, bearerSecret, password, "secret-dsn-value", pemSecret, unknownKind, unknownCheck, keys[tt.selected], "secret-profile-cluster", defaultConfig, envConfig} {
 				if strings.Contains(out+diag, secret) {
 					t.Fatal("credential or private profile data in command output")
 				}
@@ -346,7 +353,7 @@ func TestDebugBundleURLDoesNotForwardCredentials(t *testing.T) {
 	for _, tt := range []struct {
 		name, origin string
 		files        int
-	}{{"matching origin ignores redirects", configured.URL + "/", 3}, {"alternate origin is anonymous", alternative.URL, 5}} {
+	}{{"matching origin ignores redirects", configured.URL + "/", 4}, {"alternate origin is anonymous", alternative.URL, 6}} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "bundle.tar.gz")
 			_, diag, code := debugTestRun(t, gf, "--out", path, "--url", tt.origin)
@@ -356,7 +363,7 @@ func TestDebugBundleURLDoesNotForwardCredentials(t *testing.T) {
 			if files := debugTestArchive(t, path); len(files) != tt.files {
 				t.Fatalf("unexpected snapshots: %v", files)
 			}
-			if want := int32(tt.files - 3); alternativeCalls.Load() != want || configuredCalls.Load() != 2 {
+			if want := int32(tt.files - 4); alternativeCalls.Load() != want || configuredCalls.Load() != 2 {
 				t.Errorf("configured calls = %d, alternate calls = %d; want 2 and %d", configuredCalls.Load(), alternativeCalls.Load(), want)
 			}
 		})
@@ -393,7 +400,7 @@ func TestDebugBundleURLValidationAndResponseLimit(t *testing.T) {
 		t.Fatalf("explicit bundle: code=%d diag=%q", code, diag)
 	}
 	files := debugTestArchive(t, path)
-	if len(files) != 4 || files["readyz.json"] != "" || files["events.json"] == "" {
+	if len(files) != 5 || files["readyz.json"] != "" || files["events.json"] == "" {
 		t.Fatalf("oversized response should not prevent collecting events: %v", files)
 	}
 }

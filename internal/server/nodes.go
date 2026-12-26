@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 
@@ -489,25 +488,90 @@ func (s *Server) nodeView(n *executionNode) core.Node {
 	}
 	return view
 }
+
+// NodeConditionSignal is the safe subset of a reported condition. Reason is a
+// known probe code, not an arbitrary string from the reporting node.
+type NodeConditionSignal struct {
+	Type               NodeConditionType `json:"type"`
+	Status             ConditionStatus   `json:"status"`
+	Reason             string            `json:"reason,omitempty"`
+	LastTransitionTime time.Time         `json:"lastTransitionTime,omitzero"`
+}
+
+// SummarizeNodeConditions drops free-form reasons and unknown condition codes.
+func SummarizeNodeConditions(conditions []NodeConditionSignal) []NodeConditionSignal {
+	result := make([]NodeConditionSignal, 0, len(conditions))
+	for _, c := range conditions {
+		switch c.Status {
+		case ConditionTrue, ConditionFalse, ConditionUnknown:
+		default:
+			continue
+		}
+		switch c.Type {
+		case NodeConditionKVMUnavailable, NodeConditionHelperDegraded, NodeConditionStorageUnreachable,
+			NodeConditionMemoryPressure, NodeConditionDiskPressure, NodeConditionTemplateDegraded:
+		default:
+			continue
+		}
+		switch c.Reason {
+		case "KVMDeviceUnavailable", "MemoryLimitShrank", "PSIMemoryHigh", "HighMemoryUtilization",
+			"DiskLimitShrank", "HighDiskUtilization", "EgressHelperFenced", "HelperProbeFailed", "HelperBinaryUnavailable",
+			nodeagent.TemplateArtifactsInvalid:
+		default:
+			c.Reason = ""
+		}
+		result = append(result, c)
+	}
+	return result
+}
+
+type nodeAppliedPolicy struct {
+	Revision     uint64 `json:"revision"`
+	MaxInstances int    `json:"maxInstances"`
+	MaxSnapshots int    `json:"maxSnapshots"`
+}
+
+type adminNodeObservation struct {
+	core.Node
+	Fenced            bool                  `json:"fenced"`
+	FencedIncarnation string                `json:"fencedIncarnation,omitempty"`
+	PendingPolicy     bool                  `json:"pendingPolicy,omitempty"`
+	PolicyApplied     bool                  `json:"policyApplied"`
+	AppliedPolicy     *nodeAppliedPolicy    `json:"appliedPolicy,omitempty"`
+	Conditions        []NodeConditionSignal `json:"conditions"`
+}
+
 func (s *Server) adminNodes(w http.ResponseWriter, r *http.Request) {
 	if !s.controllerAuthorized(r) {
 		reject(w, 403, "controller certificate required")
 		return
 	}
-	type adminNode struct {
-		core.Node
-		Conditions        []NodeCondition `json:"conditions,omitempty"`
-		FencedIncarnation string          `json:"fencedIncarnation,omitempty"`
-		PendingPolicy     bool            `json:"pendingPolicy,omitempty"`
-	}
 	s.router.mu.RLock()
-	nodes := make([]adminNode, 0, len(s.router.byID))
+	nodes := make([]adminNodeObservation, 0, len(s.router.byID))
 	for _, n := range s.router.byID {
-		view := adminNode{Node: s.nodeView(n), Conditions: slices.Clone(n.conditions),
-			PendingPolicy: n.applyingPolicy || n.policyUnknown || n.policyDirectoryInvalid || n.info.PolicyVersion != n.policyVersion}
-		if s.isNodeFencedLocked(n) {
+		view := adminNodeObservation{
+			Node:          s.nodeView(n),
+			Fenced:        s.isNodeFencedLocked(n),
+			PendingPolicy: n.applyingPolicy || n.policyUnknown || n.policyDirectoryInvalid || n.info.PolicyVersion != n.policyVersion,
+		}
+		if view.Fenced {
 			view.FencedIncarnation = view.Incarnation
 			view.Accepting = false
+		}
+		// Preflight needs recorded blockers even when no fresh heartbeat is
+		// available. Never forward free-form condition messages or reasons.
+		if !n.seen.IsZero() || len(n.conditions) != 0 {
+			var signals [len(nodeConditionOrder)]NodeConditionSignal
+			for i, c := range n.conditions {
+				signals[i] = NodeConditionSignal{c.Type, c.Status, c.Reason, c.LastTransitionTime}
+			}
+			view.Conditions = SummarizeNodeConditions(signals[:len(n.conditions)])
+		}
+		if n.policyCustodyMatches(&n.info) && n.info.PolicyVersion != 0 {
+			view.AppliedPolicy = &nodeAppliedPolicy{
+				Revision: n.info.PolicyVersion, MaxInstances: n.info.MaxInstances, MaxSnapshots: n.info.MaxSnapshots,
+			}
+			view.PolicyApplied = !view.PendingPolicy
 		}
 		nodes = append(nodes, view)
 	}

@@ -416,7 +416,8 @@ func TestTemplateBuildRejectsTamperedArtifactsAndBadInputs(t *testing.T) {
 		args []string
 		want int
 	}{
-		{[]string{"template", "delete"}, 7},
+		{[]string{"template", "delete"}, 2},
+		{[]string{"template", "unknown"}, 7},
 		{[]string{"template", "list", "--help"}, 0},
 		{[]string{"template", "build", "--help"}, 0},
 		{[]string{"template", "--help"}, 0},
@@ -529,17 +530,17 @@ func TestTemplateBuildBrowserPlanAndOptions(t *testing.T) {
 	if !plan.DryRun || plan.ID != "browser" || plan.Preset != "browser" || plan.BaseImage != "debian:bookworm-slim" ||
 		plan.ShmMiB != 1024 || !slices.Equal(plan.ChromiumFlags, []string{"--headless=new", "--disable-gpu", "--no-first-run"}) ||
 		worker.ID != "browser" || worker.CPUCount != 2 || worker.MemoryMB != 4096 || worker.DiskSizeMB != 4096 ||
-		captured.Out != "" {
+		plan.VolumeSlots != 4 || captured.Out != "" {
 		t.Fatalf("unexpected browser plan: %+v", plan)
 	}
 	out.Reset()
 	args = append(args, "--id", "qa-browser", "--vcpus", "3", "--memory", "3072", "--disk-size-mib", "2048",
-		"--shm-mib", "512", "--chromium-flag=--headless=new", "--chromium-flag=--lang=en-GB")
+		"--volume-slots", "0", "--shm-mib", "512", "--chromium-flag=--headless=new", "--chromium-flag=--lang=en-GB")
 	table := append(slices.Clone(args[2:]), "--dry-run")
 	if code := Run(t.Context(), table, bytes.NewReader(nil), &out, &diag); code != 0 {
 		t.Fatalf("browser table dry run exited %d: %s %s", code, &out, &diag)
 	}
-	for _, want := range []string{`"qa-browser"`, "/dev/shm:          512 MiB", "Chromium flags:    --headless=new --lang=en-GB"} {
+	for _, want := range []string{`"qa-browser"`, "/dev/shm:          512 MiB", "Chromium flags:    --headless=new --lang=en-GB", "volume slots:      0"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("overridden browser plan missing %q: %s", want, &out)
 		}
@@ -550,7 +551,7 @@ func TestTemplateBuildBrowserPlanAndOptions(t *testing.T) {
 	}
 	p := captured.Browser
 	if p == nil || captured.BaseImage != "" || captured.VCPUs != 3 || captured.Memory != 3072 || captured.DiskMiB != 2048 ||
-		p.ShmMiB != 512 || !slices.Equal(p.ChromiumFlags, []string{"--headless=new", "--lang=en-GB"}) {
+		captured.VolumeSlots != 0 || p.ShmMiB != 512 || !slices.Equal(p.ChromiumFlags, []string{"--headless=new", "--lang=en-GB"}) {
 		t.Fatalf("browser overrides lost: %+v, browser=%+v", captured, p)
 	}
 }
@@ -598,7 +599,7 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 
 	dir, recipeDir, _, helperFile, envdFile := setupTemplateStubFixture(t, "")
 
-	// 1. Built-in presets derive default --id and base image, with s3fs off by default.
+	// 1. Built-in presets default the ID, base image and four volume slots, with s3fs off.
 	for _, tc := range []struct {
 		preset    string
 		wantID    string
@@ -633,7 +634,8 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 			if env.Data.ID != tc.wantID || env.Data.WorkerTemplate.ID != tc.wantID {
 				t.Fatalf("preset %s: got id=%q workerID=%q want %q", tc.preset, env.Data.ID, env.Data.WorkerTemplate.ID, tc.wantID)
 			}
-			if env.Data.Preset != tc.preset || env.Data.BaseImage != tc.wantImage || env.Data.WithS3FS || env.Data.CodeInterpreter != (tc.preset == "code-interpreter") {
+			if env.Data.Preset != tc.preset || env.Data.BaseImage != tc.wantImage || env.Data.WithS3FS ||
+				env.Data.CodeInterpreter != (tc.preset == "code-interpreter") || env.Data.VolumeSlots != 4 {
 				t.Fatalf("preset %s: unexpected metadata %+v", tc.preset, env.Data)
 			}
 		})
@@ -684,7 +686,7 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("table dry-run failed: code=%d out=%s diag=%s", code, out.String(), diag.String())
 		}
-		for _, want := range []string{`for "node"`, "preset:            node", "base image:        node:22-alpine", "s3fs-fuse:         true"} {
+		for _, want := range []string{`for "node"`, "preset:            node", "base image:        node:22-alpine", "s3fs-fuse:         true", "volume slots:      4"} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("table output missing %q:\n%s", want, out.String())
 			}
@@ -716,7 +718,7 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 		if !env.Data.WithS3FS || env.Data.Preset != "node" || env.Data.BaseImage != "node:22-alpine" || env.Data.ID != "node" {
 			t.Fatalf("unexpected build result: %+v", env.Data)
 		}
-		if !captured.WithS3FS || captured.BaseImage != "node:22-alpine" {
+		if !captured.WithS3FS || captured.BaseImage != "node:22-alpine" || captured.VolumeSlots != 4 {
 			t.Fatalf("in-process builder received unexpected opts: %+v", captured)
 		}
 	}

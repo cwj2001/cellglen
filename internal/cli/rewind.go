@@ -64,7 +64,7 @@ func runSandboxRewind(ctx context.Context, a []string, getProfile func() (profil
 		body, _ = json.Marshal(map[string]string{"step": a[2]})
 	}
 	data, _, status, failure, hint, exit := doProfileJSON(ctx, p, "management", method, path, body)
-	if status == http.StatusConflict {
+	if status == http.StatusConflict && (failure == nil || failure.Hint == "") {
 		switch verb {
 		case "step":
 			hint = "step refused (409): step exists (pass --overwrite), sandbox busy, or writable volumes attached"

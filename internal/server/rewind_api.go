@@ -108,6 +108,8 @@ func (api *RewindAPI) rewindDecode(w http.ResponseWriter, r *http.Request, body 
 	return decoder.Decode(body) == nil && decoder.Decode(&struct{}{}) == io.EOF
 }
 
+const writableVolumesHint = "Flush guest writes, then use 'cellglen sandbox volume list SID' and 'cellglen sandbox volume detach SID VOLUME_ID' to detach each writable volume before retrying."
+
 func rewindReject(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, nodeagent.ErrForkRolledBack):
@@ -119,7 +121,7 @@ func rewindReject(w http.ResponseWriter, err error) {
 	case errors.Is(err, nodeagent.ErrStepNotFound), errors.Is(err, nodeagent.ErrSandboxNotFound):
 		reject(w, http.StatusNotFound, "step or sandbox not found")
 	case errors.Is(err, nodeagent.ErrRewindVolumesAttached):
-		reject(w, http.StatusConflict, "step checkpoints and rewind are not supported while writable volumes are attached")
+		rejectWithHint(w, http.StatusConflict, "writable_volumes_attached", "step checkpoints and rewind are not supported while writable volumes are attached", writableVolumesHint)
 	case errors.Is(err, nodeagent.ErrStepExists), errors.Is(err, nodeagent.ErrRewindInProgress):
 		reject(w, http.StatusConflict, "step already exists or sandbox is busy")
 	default:
