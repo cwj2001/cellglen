@@ -5,9 +5,12 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -40,6 +43,25 @@ func (c *idempotencyStore) initPostgres(ctx context.Context, db *sql.DB) error {
 	return err
 }
 
+func (c *idempotencyStore) acquireClaimWrite(ctx context.Context) (func(time.Duration, error), error) {
+	var guard controllerWriteGuard
+	if c.guardFn != nil {
+		guard = c.guardFn()
+	}
+	if guard == nil {
+		return func(time.Duration, error) {}, nil
+	}
+	release, err := guard.Acquire(ctx)
+	if err != nil {
+		var shed *WriteCapacityExceededError
+		if c.onShed != nil && errors.As(err, &shed) {
+			c.onShed()
+		}
+		return nil, err
+	}
+	return release, nil
+}
+
 // While pending, trace holds the unique claim token, never a response header.
 // Completion replaces it with the actual trace. Only the current owner can finish.
 func (c *idempotencyStore) claimPostgres(ctx context.Context, e *createEntry, token string, ttl time.Duration) (bool, error) {
@@ -48,6 +70,11 @@ func (c *idempotencyStore) claimPostgres(ctx context.Context, e *createEntry, to
 		// A retained binding transfers only the claim, never the execution
 		// identity. A retry near the retention cutoff must not be reaped
 		// while active, but does not get a new full retention window.
+		release, guardErr := c.acquireClaimWrite(ctx)
+		if guardErr != nil {
+			return false, guardErr
+		}
+		insertStart := time.Now()
 		err := c.pg.QueryRowContext(ctx, `INSERT INTO cellglen_create_idempotency AS old (key, fingerprint, state, status, trace, expires_at, retain_until)
 			VALUES ($1, $2, 'pending', 0, $3, now() + $4 * interval '1 millisecond', now() + $5 * interval '1 millisecond')
 			ON CONFLICT (key) DO UPDATE SET fingerprint = EXCLUDED.fingerprint, state = 'pending',
@@ -63,6 +90,11 @@ func (c *idempotencyStore) claimPostgres(ctx context.Context, e *createEntry, to
 			RETURNING owner_node_id, owner_incarnation, sandbox_id, operation_id`,
 			e.key, e.fingerprint[:], token, ttl.Milliseconds(), c.boundRetention().Milliseconds()).
 			Scan(&e.ownerNodeID, &e.ownerIncarnation, &e.sandboxID, &e.operationID)
+		sampleErr := err
+		if sampleErr == sql.ErrNoRows {
+			sampleErr = nil // An existing claim is a successful PostgreSQL round trip.
+		}
+		release(time.Since(insertStart), sampleErr)
 		if err != sql.ErrNoRows {
 			e.claimToken = token
 			return err == nil, err
@@ -153,6 +185,9 @@ func (s *sandboxGateway) postgresKeyedCreate(w http.ResponseWriter, r *http.Requ
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	if strings.EqualFold(r.Header.Get("X-Write-Priority"), "batch") {
+		ctx = WithWritePriority(ctx, PriorityBatch)
+	}
 	var stopCaller func() bool
 	if async {
 		stopCaller = context.AfterFunc(r.Context(), cancel)
@@ -164,6 +199,18 @@ func (s *sandboxGateway) postgresKeyedCreate(w http.ResponseWriter, r *http.Requ
 	claimed, err := s.idempotency.claimPostgres(ctx, e, token, timeout+createFinalizeTimeout)
 	if err == errIdempotencyConflict {
 		reject(w, http.StatusConflict, err.Error())
+		return
+	}
+	var shed *WriteCapacityExceededError
+	if errors.As(err, &shed) {
+		seconds := shed.RetryAfterSeconds()
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		writeJSON(w, shed.HTTPStatus(), map[string]any{
+			"code":              shed.HTTPStatus(),
+			"message":           shed.Message,
+			"reason":            string(shed.Reason),
+			"retryAfterSeconds": seconds,
+		})
 		return
 	}
 	if err != nil {

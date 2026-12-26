@@ -125,6 +125,8 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if s.writeGuard, s.metadataGuard, err = guards(cfg.WriteGuard); err != nil {
 		return nil, fmt.Errorf("writeGuard: %w", err)
 	}
+	s.idempotency.guardFn = func() controllerWriteGuard { return s.currentWriteGuard(true) }
+	s.idempotency.onShed = func() { s.red.IncRejection(string(observability.RejectWriteGuard)) }
 	if cfg.CheckpointStore != nil {
 		s.checkpoints, err = checkpointstore.Open(*cfg.CheckpointStore)
 		if err != nil {
@@ -517,8 +519,8 @@ func (w keyedCreateWriter) WriteHeader(status int) {
 }
 
 func (s *sandboxGateway) createAPI() http.HandlerFunc {
-	// Only the idempotency owner starts a sandbox. PostgreSQL claims and
-	// replays still need write admission, but never consume a create slot.
+	// Only the idempotency owner starts a sandbox. Resolve the create
+	// limit per request so policy reloads apply without rebuilding routes.
 	create := func(w http.ResponseWriter, r *http.Request) {
 		if s.liveConfig().MaxConcurrentCreates > 0 {
 			s.createGuard(w, r)
@@ -531,12 +533,9 @@ func (s *sandboxGateway) createAPI() http.HandlerFunc {
 	return s.api(s.measure(observability.OpCreate, func(w http.ResponseWriter, r *http.Request) {
 		if _, keyed := r.Header["Idempotency-Key"]; keyed {
 			w = keyedCreateWriter{w}
-			if s.idempotency.pg != nil {
-				write(w, r)
-				return
-			}
 		}
-		// Keep static policies and fixed windows, not DB latency feedback.
+		// Adaptive AIMD samples only PostgreSQL claim INSERTs, never VM
+		// startup or duplicate polling. Keep static and fixed windows intact.
 		if g := s.liveConfig().WriteGuard; g != nil && g.Mode == "aimd" && (g.MaxLimit == 0 || g.MinLimit != g.MaxLimit) {
 			dbFree(w, r)
 			return
@@ -581,16 +580,21 @@ func (s *sandboxGateway) sandboxWriteAPI(op observability.Operation, next http.H
 	return s.api(s.measure(op, s.guardWrite(false, next)))
 }
 
+func (s *sandboxGateway) currentWriteGuard(metadata bool) controllerWriteGuard {
+	write, meta := s.writeGuard, s.metadataGuard
+	if live := s.runtime.Load(); live != nil {
+		write, meta = live.writes, live.metadata
+	}
+	if metadata {
+		return meta
+	}
+	return write
+}
+
 func (s *sandboxGateway) guardWrite(metadata bool, next http.HandlerFunc) http.HandlerFunc {
 	onShed := func() { s.red.IncRejection(string(observability.RejectWriteGuard)) }
 	return func(w http.ResponseWriter, r *http.Request) {
-		write, meta := s.writeGuard, s.metadataGuard
-		if live := s.runtime.Load(); live != nil {
-			write, meta = live.writes, live.metadata
-		}
-		if metadata {
-			write = meta
-		}
+		write := s.currentWriteGuard(metadata)
 		if write == nil {
 			next(w, r)
 			return
