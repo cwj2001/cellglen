@@ -572,6 +572,12 @@ func (r *RuntimeCPURun) verify() error {
 	return r.verifyPinned()
 }
 
+func (r *RuntimeCPURun) verifyRetirementCustody() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.verify()
+}
+
 func (r *RuntimeCPURun) hasDirectoryCustody() bool {
 	return r.root != nil && r.child != nil && r.receipt.Created && !r.receipt.Retired && r.receipt.Child.Inode != 0
 }

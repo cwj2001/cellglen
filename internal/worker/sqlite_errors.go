@@ -18,6 +18,14 @@ func IsStorageFullError(err error) bool {
 	})
 }
 
+func isRetryableLedgerError(err error) bool {
+	return IsStorageFullError(err) || isSQLiteContentionError(err)
+}
+
+func isSQLiteFullResult(err error) bool {
+	return matchSQLiteErrorCauses(err, func(e sqlite3.Error) bool { return e.Code == sqlite3.ErrFull }, nil)
+}
+
 func isSQLiteContentionError(err error) bool {
 	return matchSQLiteErrorCauses(err, func(e sqlite3.Error) bool {
 		return e.Code == sqlite3.ErrBusy || e.Code == sqlite3.ErrLocked

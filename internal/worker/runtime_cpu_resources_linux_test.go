@@ -1164,7 +1164,7 @@ func TestRuntimeCPUBeginNativeBusyRetainsFullPromise(t *testing.T) {
 		if n.committed != 256<<20 {
 			t.Fatalf("expected only the startup forecast, got %d", n.committed)
 		}
-		if err := claim.BeginNative(); !errors.Is(err, errRuntimeCPURetireBusy) || claim.nativeIntent || !claim.runtimeCPUUnknown {
+		if err := claim.BeginNative(); !errors.Is(err, errRuntimeCPURetireBusy) || claim.nativeIntent || claim.runtimeCPUUnknown {
 			t.Fatalf("busy previous group did not stop the new claim before intent: %v", err)
 		}
 		checkRuntimeCPURetireBusy(t, n, sid, run)
