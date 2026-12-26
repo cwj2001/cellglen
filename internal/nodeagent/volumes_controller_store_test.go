@@ -31,6 +31,8 @@ func TestVolumeCatalogAuthorityResolution(t *testing.T) {
 		{"standalone object", VolumeNodeConfig{Backend: "object", CatalogMode: VolumeCatalogLocalSQLite, ObjectSweep: true}, true, VolumeCatalogLocalSQLite},
 		{"local object without explicit authority", VolumeNodeConfig{Backend: "object"}, true, ""},
 		{"local controller", VolumeNodeConfig{Backend: "object", CatalogMode: VolumeCatalogController}, true, ""},
+		{"unbrokered store", VolumeNodeConfig{Backend: "object", CatalogMode: VolumeCatalogController, Store: unavailableVolumeInventory{}}, false, ""},
+		{"unbrokered manager", VolumeNodeConfig{Backend: "object", CatalogMode: VolumeCatalogController, Manager: &volumes.Manager{}}, false, ""},
 		{"local image controller", VolumeNodeConfig{CatalogMode: VolumeCatalogController}, false, ""},
 		{"missing postgres", VolumeNodeConfig{Backend: "object", CatalogMode: VolumeCatalogPostgres}, false, ""},
 		{"ambiguous postgres", VolumeNodeConfig{Backend: "object", CatalogMode: VolumeCatalogController, PostgresDSNFile: "dsn"}, false, ""},

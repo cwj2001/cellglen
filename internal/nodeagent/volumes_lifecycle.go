@@ -121,7 +121,11 @@ func resolveVolumeCatalogMode(cfg VolumeNodeConfig, local bool) (backend, mode s
 	if cfg.ObjectSweep && (!local || cfg.Manager != nil || cfg.Store != nil || mode != VolumeCatalogLocalSQLite || backend != "object") {
 		return "", "", errors.New("node object sweep requires a node-owned catalog; configure it on the controller for shared volumes")
 	}
-	if cfg.Manager != nil || cfg.Store != nil {
+	if mode == VolumeCatalogController {
+		if _, broker := cfg.Store.(volumes.ObjectBroker); cfg.Manager != nil || cfg.Store != nil && !broker {
+			return "", "", errors.New("controller volume catalog requires brokered head publication")
+		}
+	} else if cfg.Manager != nil || cfg.Store != nil {
 		return backend, mode, nil
 	}
 	if backend == "local" && cfg.PostgresDSNFile != "" {

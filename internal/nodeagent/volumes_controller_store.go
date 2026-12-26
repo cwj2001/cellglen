@@ -16,23 +16,25 @@ import (
 // VolumeLeaseRequest is the node's restricted catalog protocol. The controller
 // supplies the clock; a node may ask for a duration, never an absolute expiry.
 type VolumeLeaseRequest struct {
-	Phase              string        `json:"phase,omitempty"`
-	VolumeID           string        `json:"volumeID,omitempty"`
-	SandboxID          string        `json:"sandboxID,omitempty"`
-	NodeID             string        `json:"nodeID,omitempty"`
-	MountPath          string        `json:"mountPath,omitempty"`
-	ReadOnly           bool          `json:"readOnly,omitempty"`
-	LeaseTTL           time.Duration `json:"leaseTTLNs,omitempty"`
-	ExpectedRevision   uint64        `json:"expectedRevision,omitempty"`
-	FenceToken         uint64        `json:"fenceToken,omitempty"`
-	PreserveFenceToken bool          `json:"preserveFenceToken,omitempty"`
+	Phase              string                   `json:"phase,omitempty"`
+	VolumeID           string                   `json:"volumeID,omitempty"`
+	SandboxID          string                   `json:"sandboxID,omitempty"`
+	NodeID             string                   `json:"nodeID,omitempty"`
+	MountPath          string                   `json:"mountPath,omitempty"`
+	ReadOnly           bool                     `json:"readOnly,omitempty"`
+	LeaseTTL           time.Duration            `json:"leaseTTLNs,omitempty"`
+	ExpectedRevision   uint64                   `json:"expectedRevision,omitempty"`
+	FenceToken         uint64                   `json:"fenceToken,omitempty"`
+	PreserveFenceToken bool                     `json:"preserveFenceToken,omitempty"`
+	Publication        *volumes.HeadPublication `json:"publication,omitempty"`
 }
 
 type VolumeLeaseResponse struct {
-	CanAttach   *bool                 `json:"canAttach,omitempty"`
-	Volume      *volumes.Volume       `json:"volume,omitempty"`
-	Attachment  *volumes.Attachment   `json:"attachment,omitempty"`
-	Attachments *[]volumes.Attachment `json:"attachments,omitempty"`
+	CanAttach         *bool                 `json:"canAttach,omitempty"`
+	Volume            *volumes.Volume       `json:"volume,omitempty"`
+	Attachment        *volumes.Attachment   `json:"attachment,omitempty"`
+	Attachments       *[]volumes.Attachment `json:"attachments,omitempty"`
+	PublishedManifest string                `json:"publishedManifest,omitempty"`
 }
 
 type VolumeLeaseError struct {
@@ -52,6 +54,7 @@ type controllerVolumeStore struct {
 }
 
 var _ volumes.Store = (*controllerVolumeStore)(nil)
+var _ volumes.ObjectBroker = (*controllerVolumeStore)(nil)
 
 func newControllerVolumeStore(a *Agent) (*controllerVolumeStore, error) {
 	if a.heartbeatTransport == nil || a.streams == nil || len(a.streams.identity.Load().ControlPlaneURLs) == 0 {
@@ -161,6 +164,8 @@ func (s *controllerVolumeStore) validResponse(op string, q VolumeLeaseRequest, r
 		return r.Attachments != nil
 	case "inspect-node-volume":
 		return r.Volume != nil && r.Attachments != nil
+	case "publish-head":
+		return q.Publication != nil && r.PublishedManifest != "" && r.PublishedManifest == q.Publication.ManifestSHA256
 	case "detach":
 		return r.Volume != nil
 	default:
@@ -229,6 +234,8 @@ var volumeLeaseFailures = [...]struct {
 	{volumes.ErrVolumeBusy, 409, "volume_busy", "volume busy"},
 	{volumes.ErrVolumeInUse, 409, "volume_in_use", "volume in use"},
 	{volumes.ErrRevisionConflict, 409, "revision_conflict", "volume revision conflict"},
+	{volumes.ErrPreconditionFailed, 412, "precondition_failed", "volume head changed"},
+	{volumes.ErrCorrupt, 409, "corrupt", "volume integrity check failed"},
 	{volumes.ErrUnsupportedState, 409, "unsupported_state", "unsupported volume state"},
 }
 
@@ -307,6 +314,11 @@ func (s *controllerVolumeStore) InspectNodeVolume(ctx context.Context, id string
 		return volumes.Volume{}, nil, err
 	}
 	return *r.Volume, *r.Attachments, nil
+}
+
+func (s *controllerVolumeStore) PublishHead(ctx context.Context, id, sandbox string, token uint64, p volumes.HeadPublication) error {
+	_, err := s.call(ctx, "publish-head", VolumeLeaseRequest{VolumeID: id, SandboxID: sandbox, FenceToken: token, Publication: &p})
+	return err
 }
 
 func (s *controllerVolumeStore) GetVolume(ctx context.Context, id string) (volumes.Volume, error) {
