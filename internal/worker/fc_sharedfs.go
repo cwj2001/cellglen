@@ -149,10 +149,15 @@ func (w *Worker) bootstrapSharedFS(ctx context.Context, i core.Instance, mounts 
 	if err != nil {
 		return err
 	}
+	// SubPath selects the host pin; it is not part of the guest v1 schema.
+	guestMounts := slices.Clone(mounts)
+	for j := range guestMounts {
+		guestMounts[j].SubPath = ""
+	}
 	body, err := json.Marshal(struct {
 		Mounts    []firecracker.SharedDirMountSpec `json:"mounts"`
 		Reconnect bool                             `json:"reconnect,omitempty"`
-	}{mounts, reconnect})
+	}{guestMounts, reconnect})
 	if err != nil {
 		return err
 	}
