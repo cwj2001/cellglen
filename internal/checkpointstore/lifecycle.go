@@ -15,6 +15,8 @@ import (
 
 const lifecycleVersion = 1
 const maxLifecycleBytes = 32 * 1024
+const nodePinsKind = "node-pins"
+const nodePinIndexMarker = ".indexed"
 
 var pinSandboxID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
@@ -72,16 +74,29 @@ func pinPath(id, sandbox string) string { return id + "/" + sandbox + ".json" }
 
 func validPin(pin Pin) bool {
 	return pin.Version == lifecycleVersion && checkpointID.MatchString(pin.CheckpointID) && pinSandboxID.MatchString(pin.SandboxID) &&
-		sha256Hex.MatchString(pin.ManifestSHA256) && pin.NodeID != "" && !pin.PinnedAt.IsZero() &&
+		sha256Hex.MatchString(pin.ManifestSHA256) && pinSandboxID.MatchString(pin.NodeID) && !pin.PinnedAt.IsZero() &&
 		(pin.AdoptedFrom == "" || pin.AdoptedFrom != pin.SandboxID && pinSandboxID.MatchString(pin.AdoptedFrom))
 }
 
+type storedPin struct {
+	Pin
+	data []byte
+}
+
+func (s *Store) nodePinKey(nodeID, id, sandbox string) string {
+	return s.key(nodePinsKind, nodeID+"/"+pinPath(id, sandbox))
+}
+
 func (s *Store) PutPin(ctx context.Context, pin Pin) error {
-	if !validPin(pin) || len(pin.NodeID) > maxLifecycleBytes {
+	if !validPin(pin) {
+		return ErrInvalid
+	}
+	data, err := json.Marshal(pin)
+	if err != nil || len(data) > maxLifecycleBytes {
 		return ErrInvalid
 	}
 	key := s.key("pins", pinPath(pin.CheckpointID, pin.SandboxID))
-	err := s.putLifecycleJSON(ctx, key, pin, "")
+	_, err = s.putLifecycleBytes(ctx, key, data, "")
 	created := err == nil
 	if err == ErrConflict {
 		current, err := s.readPin(ctx, key, pin.CheckpointID, pin.SandboxID)
@@ -94,27 +109,83 @@ func (s *Store) PutPin(ctx context.Context, pin Pin) error {
 		if current.ManifestSHA256 != pin.ManifestSHA256 || current.NodeID != pin.NodeID || current.AdoptedFrom != pin.AdoptedFrom {
 			return ErrConflict
 		}
+		data = current.data
 	} else if err != nil {
 		return err
 	}
+
+	index := s.nodePinKey(pin.NodeID, pin.CheckpointID, pin.SandboxID)
+	indexErr := s.putNodePin(ctx, index, data)
+	// Even a failed index write may have committed. A tombstone that won
+	// the race must roll back both writes made for this new primary pin.
 	deleted, err := s.isTombstoned(ctx, pin.CheckpointID)
-	if err != nil {
-		return err
-	}
 	if deleted {
 		if created {
-			return s.rollbackLifecycleWrite(ctx, key, ErrConflict)
+			return s.rollbackLifecycleWrite(ctx, key, ErrConflict, index)
 		}
 		return ErrConflict
 	}
-	return nil
+	if indexErr != nil {
+		// Keep the authoritative pin so a retry can finish indexing it.
+		return indexErr
+	}
+	return err
+}
+
+func (s *Store) putNodePin(ctx context.Context, key string, data []byte) error {
+	if _, err := s.putLifecycleBytes(ctx, key, data, ""); err != ErrConflict {
+		return err
+	}
+	current, err := s.readObject(ctx, key, maxLifecycleBytes)
+	switch err {
+	case nil:
+		if bytes.Equal(current, data) {
+			return nil
+		}
+	case ErrNotFound, ErrCorrupt:
+	default:
+		return err
+	}
+	return ErrConflict
+}
+
+// BackfillNodePins builds the node index from authoritative pins. Run it only
+// after all writers have upgraded to v0.9.0 or newer, including when initializing
+// an empty store. Until the backfill completes, discovery scans primary pins.
+// It is safe to run again after failure or to repair missing index entries.
+func (s *Store) BackfillNodePins(ctx context.Context) error {
+	for pin, err := range s.scanPins(ctx, s.prefix("pins")) {
+		if err != nil {
+			return err
+		}
+		if err := s.putNodePin(ctx, s.nodePinKey(pin.NodeID, pin.CheckpointID, pin.SandboxID), pin.data); err != nil {
+			return err
+		}
+	}
+	err := s.putLifecycleJSON(ctx, s.key(nodePinsKind, nodePinIndexMarker), struct{}{}, "")
+	if err == ErrConflict {
+		return nil // A completed backfill already marked the store.
+	}
+	return err
 }
 
 func (s *Store) DeletePin(ctx context.Context, id, sandbox string) error {
 	if !checkpointID.MatchString(id) || !pinSandboxID.MatchString(sandbox) {
 		return ErrInvalid
 	}
-	_, err := s.removeLifecycleObject(ctx, s.key("pins", pinPath(id, sandbox)))
+	key := s.key("pins", pinPath(id, sandbox))
+	pin, err := s.readPin(ctx, key, id, sandbox)
+	if err == ErrNotFound {
+		return nil // Any orphan index is handled by discovery or GC.
+	}
+	if err != nil {
+		return err
+	}
+	// The pin stops protecting the checkpoint as soon as the primary is gone.
+	if _, err := s.removeLifecycleObject(ctx, key); err != nil {
+		return err
+	}
+	_, err = s.removeLifecycleObject(ctx, s.nodePinKey(pin.NodeID, id, sandbox))
 	return err
 }
 
@@ -134,17 +205,17 @@ func parsePinPath(path string) (string, string, error) {
 	return id, sandbox, nil
 }
 
-func (s *Store) scanPins(ctx context.Context, prefix string) iter.Seq2[Pin, error] {
-	return func(yield func(Pin, error) bool) {
+func (s *Store) scanPins(ctx context.Context, prefix string) iter.Seq2[storedPin, error] {
+	return func(yield func(storedPin, error) bool) {
 		root := s.prefix("pins")
 		for obj, err := range s.listObjects(ctx, prefix) {
 			if err != nil {
-				yield(Pin{}, err)
+				yield(storedPin{}, err)
 				return
 			}
 			id, sandbox, err := parsePinPath(strings.TrimPrefix(obj.Key, root))
 			if err != nil {
-				yield(Pin{}, err)
+				yield(storedPin{}, err)
 				return
 			}
 			pin, err := s.readPin(ctx, obj.Key, id, sandbox)
@@ -167,7 +238,7 @@ func (s *Store) ListPins(ctx context.Context, id string) ([]Pin, error) {
 		if err != nil {
 			return nil, err
 		}
-		pins = append(pins, pin)
+		pins = append(pins, pin.Pin)
 	}
 	return pins, nil
 }
@@ -182,12 +253,88 @@ type NodePin struct {
 	Peers              []Pin
 }
 
-// ListNodePins makes one ordered pass over pins/. Only matching groups need
-// a manifest lookup; unrelated archives and private fork specs are not read.
+// ListNodePins reads the node's index and verifies it against primary pins.
+// Without a completed backfill, only a full primary scan can find legacy pins.
 func (s *Store) ListNodePins(ctx context.Context, nodeID string) ([]NodePin, error) {
-	if nodeID == "" {
+	if !pinSandboxID.MatchString(nodeID) {
 		return nil, ErrInvalid
 	}
+	indexed, err := s.hasObject(ctx, s.key(nodePinsKind, nodePinIndexMarker))
+	if err != nil {
+		return nil, err
+	}
+	if !indexed {
+		return s.listUnindexedNodePins(ctx, nodeID)
+	}
+	return s.listIndexedNodePins(ctx, nodeID)
+}
+
+func (s *Store) listIndexedNodePins(ctx context.Context, nodeID string) ([]NodePin, error) {
+	prefix := s.key(nodePinsKind, nodeID+"/")
+	var result []NodePin
+	var checkpoint string
+	candidates := make(map[string]bool) // sandbox to whether the primary still exists
+	flush := func() error {
+		if checkpoint == "" {
+			return nil
+		}
+		deleted, err := s.isTombstoned(ctx, checkpoint)
+		if err != nil {
+			return err
+		}
+		var peers []Pin
+		matches := false
+		if !deleted {
+			peers, err = s.ListPins(ctx, checkpoint)
+			if err != nil {
+				return err
+			}
+			for _, pin := range peers {
+				if _, ok := candidates[pin.SandboxID]; ok {
+					candidates[pin.SandboxID] = true
+					matches = matches || pin.NodeID == nodeID
+				}
+			}
+		}
+		for sandbox, live := range candidates {
+			if !live {
+				// Recheck the primary before cleaning up a crash remnant.
+				if present, err := s.HasPin(ctx, checkpoint, sandbox); err == nil && !present {
+					_, _ = s.removeLifecycleObject(ctx, s.nodePinKey(nodeID, checkpoint, sandbox))
+				}
+			}
+		}
+		if matches {
+			// A stale index can outlive both the primary and its manifest.
+			// Read the manifest only if this checkpoint has a matching pin.
+			result, err = s.appendNodePins(ctx, result, nodeID, peers, candidates)
+		}
+		return err
+	}
+	for obj, err := range s.listObjects(ctx, prefix) {
+		if err != nil {
+			return nil, err
+		}
+		id, sandbox, err := parsePinPath(strings.TrimPrefix(obj.Key, prefix))
+		if err != nil {
+			return nil, err
+		}
+		if id != checkpoint {
+			if err := flush(); err != nil {
+				return nil, err
+			}
+			checkpoint = id
+			clear(candidates)
+		}
+		candidates[sandbox] = false
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *Store) listUnindexedNodePins(ctx context.Context, nodeID string) ([]NodePin, error) {
 	var result []NodePin
 	var group []Pin
 	var matches bool
@@ -200,19 +347,8 @@ func (s *Store) ListNodePins(ctx context.Context, nodeID string) ([]NodePin, err
 		if err != nil || deleted {
 			return err
 		}
-		m, sha, err := s.readManifest(ctx, id)
-		if err != nil {
-			return err
-		}
-		for _, pin := range group {
-			if pin.ManifestSHA256 != sha {
-				return ErrConflict
-			}
-			if pin.NodeID == nodeID {
-				result = append(result, NodePin{Pin: pin, ManifestVersion: m.Version, ParentCheckpointID: m.ParentCheckpointID, Peers: group})
-			}
-		}
-		return nil
+		result, err = s.appendNodePins(ctx, result, nodeID, group, nil)
+		return err
 	}
 	for pin, err := range s.scanPins(ctx, s.prefix("pins")) {
 		if err != nil {
@@ -224,7 +360,7 @@ func (s *Store) ListNodePins(ctx context.Context, nodeID string) ([]NodePin, err
 			}
 			group, matches = nil, false
 		}
-		group = append(group, pin)
+		group = append(group, pin.Pin)
 		matches = matches || pin.NodeID == nodeID
 	}
 	if err := flush(); err != nil {
@@ -233,16 +369,32 @@ func (s *Store) ListNodePins(ctx context.Context, nodeID string) ([]NodePin, err
 	return result, nil
 }
 
-func (s *Store) readPin(ctx context.Context, key, id, sandbox string) (Pin, error) {
-	var pin Pin
+func (s *Store) appendNodePins(ctx context.Context, dst []NodePin, nodeID string, peers []Pin, candidates map[string]bool) ([]NodePin, error) {
+	m, sha, err := s.readManifest(ctx, peers[0].CheckpointID)
+	if err != nil {
+		return nil, err
+	}
+	for _, pin := range peers {
+		if pin.ManifestSHA256 != sha {
+			return nil, ErrConflict
+		}
+		if pin.NodeID == nodeID && (candidates == nil || candidates[pin.SandboxID]) {
+			dst = append(dst, NodePin{Pin: pin, ManifestVersion: m.Version, ParentCheckpointID: m.ParentCheckpointID, Peers: peers})
+		}
+	}
+	return dst, nil
+}
+
+func (s *Store) readPin(ctx context.Context, key, id, sandbox string) (storedPin, error) {
 	data, err := s.readObject(ctx, key, maxLifecycleBytes)
 	if err != nil {
-		return pin, err
+		return storedPin{}, err
 	}
+	var pin Pin
 	if decodeStrict(data, &pin) != nil || !validPin(pin) || pin.CheckpointID != id || pin.SandboxID != sandbox {
-		return Pin{}, ErrCorrupt
+		return storedPin{}, ErrCorrupt
 	}
-	return pin, nil
+	return storedPin{Pin: pin, data: data}, nil
 }
 
 func (s *Store) List(ctx context.Context, opts ListOptions) (ListPage, error) {
@@ -476,12 +628,13 @@ func (s *Store) listCheckpointObjectsForGC(ctx context.Context, kind, suffix str
 	return ids, nil
 }
 
-func (s *Store) countPinsForGC(ctx context.Context, report *GCReport) (map[string]int, error) {
+func (s *Store) listPinsForGC(ctx context.Context, report *GCReport) (map[string]int, map[string]struct{}, error) {
 	prefix := s.prefix("pins")
 	counts := make(map[string]int)
+	paths := make(map[string]struct{})
 	for obj, err := range s.listObjects(ctx, prefix) {
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		path := strings.TrimPrefix(obj.Key, prefix)
 		id, _, err := parsePinPath(path)
@@ -491,11 +644,13 @@ func (s *Store) countPinsForGC(ctx context.Context, report *GCReport) (map[strin
 			if !checkpointID.MatchString(id) {
 				continue
 			}
+		} else {
+			paths[path] = struct{}{}
 		}
 		// Existence alone protects the checkpoint, even when its pin is malformed.
 		counts[id]++
 	}
-	return counts, nil
+	return counts, paths, nil
 }
 
 func (s *Store) putLifecycleJSON(ctx context.Context, key string, value any, matchETag string) error {
@@ -508,6 +663,10 @@ func (s *Store) putLifecycleJSONWithETag(ctx context.Context, key string, value 
 	if err != nil || len(data) > maxLifecycleBytes {
 		return "", ErrInvalid
 	}
+	return s.putLifecycleBytes(ctx, key, data, matchETag)
+}
+
+func (s *Store) putLifecycleBytes(ctx context.Context, key string, data []byte, matchETag string) (string, error) {
 	opts := minio.PutObjectOptions{ContentType: "application/json", DisableMultipart: true}
 	if matchETag == "" {
 		opts.SetMatchETagExcept("*")
@@ -536,11 +695,16 @@ func (s *Store) removeLifecycleObject(ctx context.Context, key string) (bool, er
 	return false, err
 }
 
-func (s *Store) rollbackLifecycleWrite(ctx context.Context, key string, cause error) error {
+func (s *Store) rollbackLifecycleWrite(ctx context.Context, key string, cause error, otherKeys ...string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	if _, err := s.removeLifecycleObject(ctx, key); err != nil {
-		return errors.Join(cause, err)
+		cause = errors.Join(cause, err)
+	}
+	for _, key := range otherKeys {
+		if _, err := s.removeLifecycleObject(ctx, key); err != nil {
+			cause = errors.Join(cause, err)
+		}
 	}
 	return cause
 }

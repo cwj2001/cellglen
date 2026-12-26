@@ -40,6 +40,8 @@ type GCReport struct {
 	ExpiredManifests        int           `json:"expiredManifests"`
 	DeletedManifests        int           `json:"deletedManifests"`
 	DeletedTombstones       int           `json:"deletedTombstones"`
+	ReclaimableNodePins     int           `json:"reclaimableNodePins,omitempty"`
+	DeletedNodePins         int           `json:"deletedNodePins,omitempty"`
 	ReclaimableArchives     int           `json:"reclaimableArchives"`
 	DeletedArchives         int           `json:"deletedArchives"`
 	ReclaimableSpecs        int           `json:"reclaimableSpecs"`
@@ -79,8 +81,13 @@ type gcBlob struct {
 	size int64
 }
 
+type gcNodePin struct {
+	key, primaryKey string
+}
+
 type gcSweep struct {
 	manifests, tombstones []string
+	nodePins              []gcNodePin
 	archives, specs       []gcBlob
 	rangeChunks           []gcBlob
 	uploads               []minio.ObjectMultipartInfo
@@ -372,8 +379,11 @@ func (s *Store) markGC(ctx context.Context, workers int, report *GCReport) (gcSw
 	if err != nil {
 		return plan, err
 	}
-	pins, err := s.countPinsForGC(ctx, report)
+	pins, pinPaths, err := s.listPinsForGC(ctx, report)
 	if err != nil {
+		return plan, err
+	}
+	if plan.nodePins, err = s.findOrphanedNodePins(ctx, pinPaths, report); err != nil {
 		return plan, err
 	}
 	tombstones = slices.DeleteFunc(tombstones, func(id string) bool { return pins[id] > 0 })
@@ -475,6 +485,33 @@ func (s *Store) markGC(ctx context.Context, workers int, report *GCReport) (gcSw
 	return plan, err
 }
 
+func (s *Store) findOrphanedNodePins(ctx context.Context, primaryPaths map[string]struct{}, report *GCReport) ([]gcNodePin, error) {
+	prefix := s.prefix(nodePinsKind)
+	var orphans []gcNodePin
+	for obj, err := range s.listObjects(ctx, prefix) {
+		if err != nil {
+			return nil, err
+		}
+		indexPath := strings.TrimPrefix(obj.Key, prefix)
+		if indexPath == nodePinIndexMarker {
+			continue
+		}
+		node, primaryPath, _ := strings.Cut(indexPath, "/")
+		if _, _, err := parsePinPath(primaryPath); err != nil || !pinSandboxID.MatchString(node) {
+			report.skipMalformedKey(ctx, nodePinsKind)
+			continue
+		}
+		if _, live := primaryPaths[primaryPath]; live {
+			continue
+		}
+		report.ReclaimableNodePins++
+		if !report.DryRun {
+			orphans = append(orphans, gcNodePin{key: obj.Key, primaryKey: s.key("pins", primaryPath)})
+		}
+	}
+	return orphans, nil
+}
+
 func (s *Store) findReclaimableBlobs(ctx context.Context, kind string, cutoff time.Time, marked map[string]struct{}, count *int, report *GCReport) ([]gcBlob, error) {
 	prefix := s.prefix(kind)
 	var reclaimable []gcBlob
@@ -563,6 +600,22 @@ func (s *Store) sweepGC(ctx context.Context, plan gcSweep, report *GCReport, che
 	for _, id := range plan.tombstones {
 		if _, err := remove(s.key("tombstones", id+".json"), &report.DeletedTombstones); err != nil {
 			return err
+		}
+	}
+	for _, pin := range plan.nodePins {
+		if err := checkLease(); err != nil {
+			return err
+		}
+		// The primary may have been created after the mark scan. Only
+		// orphan candidates need this extra request, not every index entry.
+		present, err := s.hasObject(ctx, pin.primaryKey)
+		if err != nil {
+			return err
+		}
+		if !present {
+			if _, err := remove(pin.key, &report.DeletedNodePins); err != nil {
+				return err
+			}
 		}
 	}
 	cutoff := report.ScannedAt.Add(-report.GracePeriod)
