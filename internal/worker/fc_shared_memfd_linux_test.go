@@ -349,6 +349,38 @@ func TestFCSharedMemfdCaptureGate(t *testing.T) {
 	}
 }
 
+func TestFCSharedMemfdAfterFullCapture(t *testing.T) {
+	t.Setenv(firecracker.SharedMemfdEnv, "on")
+	ctx := t.Context()
+	f, cycle, i := fcCycleFixture(t)
+	f.uffd.checkSharedMemfdTHP = func() error { return nil }
+	d := &sharedMemfdDriver{fcCycleDriver: cycle, version: "v1.19.0"}
+	f.driver = d
+	mem, err := firecracker.CreateSealedMemfd("capture", int64(len(d.ram)))
+	fcMust(t, err)
+	fcMust(t, f.registerSharedMemfd(i.ID, mem, int64(len(d.ram)), nil))
+	defer f.closeSharedMemfd(i.ID)
+
+	d.setPage(1, 0x31)
+	_, err = f.Capture(ctx, i, "live")
+	fcMust(t, err)
+	if len(d.dirty) != 0 {
+		t.Fatal("full snapshot did not drain the test dirty log")
+	}
+	d.setPage(2, 0x32)
+	_, err = mem.WriteAt(d.ram, 0)
+	fcMust(t, err)
+	_, _, err = f.CaptureStepInPlace(ctx, i, "after-full")
+	fcMust(t, err)
+	if d.calls != 0 || !f.HasLiveSharedMemfd(i.ID) {
+		t.Fatalf("reused a partial dirty bitmap or lost RAM custody: shared captures=%d", d.calls)
+	}
+	dir := filepath.Join(f.Config().Home, "snapshots", "after-full")
+	m, err := readFCHibernation(dir)
+	fcMust(t, err)
+	fcCheckChunkBatches(t, fcOpenTestChunks(t, filepath.Join(f.template, "snapshot.mem"), filepath.Join(dir, m.MemPayload.File), m.MemPayload, m.MemLogicalBytes), d.ram)
+}
+
 func TestFCSharedMemfdStepsPreservePriorChanges(t *testing.T) {
 	t.Setenv(firecracker.SharedMemfdEnv, "on")
 	f, cycle, i := fcCycleFixture(t)

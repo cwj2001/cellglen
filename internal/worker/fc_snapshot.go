@@ -402,6 +402,7 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 	if err = f.markDirtyBitmapReset(i.ID); err != nil {
 		return
 	}
+	f.invalidateSharedMemfdOrigin(i.ID)
 	recovery.vsockReset = true
 	if err = f.driver.CreateSnapshot(ctx, i.ID, dir); err != nil {
 		return
