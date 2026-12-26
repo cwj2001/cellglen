@@ -47,7 +47,7 @@ func TestDoctorNestedKVMDensity(t *testing.T) {
 	}
 }
 
-func TestDoctorSudoProbeInterfacesAndKVMJailAccess(t *testing.T) {
+func TestDoctorSudoProbeInterfaces(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		content string
@@ -84,12 +84,5 @@ func TestDoctorSudoProbeInterfacesAndKVMJailAccess(t *testing.T) {
 				t.Fatalf("want non-required %s, got %+v", tc.want, check)
 			}
 		})
-	}
-
-	if c := checkDoctorKVMJailAccess(fileMeta{Exists: true, IsChar: true, Mode: 0o666}); c.Name != "kvm_jail_access" || c.Status != "pass" || c.Required {
-		t.Fatalf("expected 0666 kvm_jail_access pass, got %+v", c)
-	}
-	if c := checkDoctorKVMJailAccess(fileMeta{Exists: true, IsChar: true, Mode: 0o660}); c.Name != "kvm_jail_access" || c.Status != "warn" || c.Required || !strings.Contains(c.Fix, `MODE="0666"`) {
-		t.Fatalf("expected 0660 kvm_jail_access warn with udev fix, got %+v", c)
 	}
 }

@@ -37,10 +37,10 @@ const doctorHelp = `Usage: cellglen doctor [OPTIONS]
 
 Run unprivileged read-only host and deployment readiness checks.
 Automatically adapts to the role detected in --dir:
-  - local (sandboxd.json) & node-agent (node-agent.json): /dev/kvm, nftables,
-    fs.protected_hardlinks, reflink CoW, vmm-helper binary & policy, nosuid/noexec
-    stateDir, delegated cgroup v2, pinned Firecracker/vmlinux/envd, host FORWARD
-    policy check (Issue #158), and offline config validation.
+  - local (sandboxd.json) & node-agent (node-agent.json): jailed /dev/kvm access,
+    RAM pool, disk quota compatibility, nftables, fs.protected_hardlinks,
+    reflink CoW, vmm-helper policy, nosuid/noexec stateDir, delegated cgroup v2,
+    pinned Firecracker/vmlinux/envd, host FORWARD policy, and offline config validation.
   - controller (controller.json) & data-gateway (data-gateway.json): skips KVM
     checks and validates role config, TLS material, binaries, and systemd unit.
 
@@ -97,10 +97,11 @@ type fileMeta struct {
 type doctorEnv struct {
 	lstat                func(string) (fileMeta, error)
 	statfsFlags          func(string) (int64, error)
+	statfsType           func(string) (int64, error)
 	readFile             func(string) ([]byte, error)
 	readVaultKey         func(string) ([]byte, error)
 	getenv               func(string) string
-	accessRW             func(string) error
+	readKVMACL           func() ([]byte, error)
 	lookTool             func(string) (string, error)
 	probeReflink         func(string) error
 	sha256File           func(string) (string, error)
@@ -114,12 +115,17 @@ type doctorEnv struct {
 
 func defaultDoctorEnv() doctorEnv {
 	return doctorEnv{
-		lstat:        osLstatMeta,
-		statfsFlags:  osStatfsFlags,
+		lstat:       osLstatMeta,
+		statfsFlags: osStatfsFlags,
+		statfsType: func(path string) (int64, error) {
+			var st unix.Statfs_t
+			err := unix.Statfs(path, &st)
+			return int64(st.Type), err
+		},
 		readFile:     os.ReadFile,
 		readVaultKey: store.ReadPrivateSecretsKeyBytes,
 		getenv:       os.Getenv,
-		accessRW:     func(p string) error { return unix.Access(p, unix.R_OK|unix.W_OK) },
+		readKVMACL:   readKVMAccessACL,
 		lookTool:     locateSystemTool,
 		probeReflink: osProbeReflink,
 		sha256File: func(p string) (string, error) {
@@ -1248,6 +1254,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 	var hasInitSandboxd bool
 	var initNode nodeagent.Config
 	var hasInitNode bool
+	var jailUIDBase, jailSlots int
 	if opts.dir != "" {
 		reflinkTarget = filepath.Join(opts.dir, "home")
 		if role == "node-agent" {
@@ -1296,6 +1303,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 		if raw, err := env.readFile(filepath.Join(opts.dir, "config", "vmm-helper.json")); err == nil {
 			if jc, err := firecracker.DecodeJailConfig(raw); err == nil {
 				stateDir = jc.StateDir
+				jailUIDBase, jailSlots = jc.UIDBase, jc.Slots
 				cgroupRoot = jc.CgroupRoot
 				expectedNodeUID = uint32(jc.NodeUID)
 				fcPath = jc.Firecracker
@@ -1353,6 +1361,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 		fcPath = jc.Firecracker
 		kernelPath = jc.Kernel
 		jail = &jc
+		jailUIDBase, jailSlots = jc.UIDBase, jc.Slots
 		if opts.dir == "" {
 			reflinkTarget = jc.Home
 		}
@@ -1362,26 +1371,27 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 	var checks []doctorCheck
 	add := func(c doctorCheck) { checks = append(checks, c) }
 
-	// 1. /dev/kvm
-	if m, err := env.lstat("/dev/kvm"); err != nil || !m.Exists || !m.IsChar {
-		add(doctorCheck{
-			Name:     "kvm",
-			Status:   "fail",
-			Required: true,
-			Detail:   "/dev/kvm character device not found",
-			Fix:      "Enable hardware virtualization (KVM) in BIOS/hypervisor and load kvm_intel or kvm_amd",
-		})
-	} else if err := env.accessRW("/dev/kvm"); err != nil {
-		add(doctorCheck{
-			Name:     "kvm",
-			Status:   "fail",
-			Required: true,
-			Detail:   "/dev/kvm exists but current user lacks R/W access",
-			Fix:      "sudo usermod -aG kvm $USER (then re-login or run service under kvm group)",
-		})
-	} else {
-		add(doctorCheck{Name: "kvm", Status: "pass", Required: true, Detail: "/dev/kvm present and R/W accessible"})
-		add(checkDoctorKVMJailAccess(m))
+	// The CLI/service user's groups are not inherited by jailed Firecracker.
+	kvmMeta, kvmCheck := checkDoctorKVMDevice(env.lstat)
+	add(kvmCheck)
+	if kvmCheck.Status == "pass" && jailSlots > 0 {
+		add(checkDoctorKVMJailAccess(kvmMeta, jailUIDBase, jailSlots, env.readKVMACL))
+	}
+
+	var nodeResources worker.NodeResourceConfig
+	var templateMemoryMB int
+	if hasInitSandboxd {
+		nodeResources, templateMemoryMB = initSandboxd.NodeResources, initSandboxd.Worker.MemoryMB
+	} else if hasInitNode {
+		nodeResources, templateMemoryMB = initNode.NodeResources, initNode.Worker.MemoryMB
+	}
+	if nodeResources.MemoryPoolBytes > 0 {
+		add(checkDoctorMemoryPool(nodeResources.MemoryPoolBytes, templateMemoryMB, readMemTotal(env.readFile)))
+	}
+	if nodeResources.Disk != nil {
+		if check, warn := checkDoctorDiskQuotaFS(nodeResources, env.statfsType); warn {
+			add(check)
+		}
 	}
 
 	// 2. nft binary
@@ -1435,8 +1445,8 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 				Name:     "reflink",
 				Status:   "warn",
 				Required: false,
-				Detail:   "filesystem lacks CoW reflink; rootfs clones fall back to sparse copy — XFS reflink=1 or btrfs recommended for instant clones",
-				Fix:      "Place deployment directory / worker.home on an XFS (reflink=1) or btrfs filesystem for instant zero-copy clones",
+				Detail:   "filesystem lacks CoW reflink; rootfs clones fall back to sparse copy — XFS reflink=1 recommended for instant clones",
+				Fix:      "Place deployment directory / worker.home on XFS (reflink=1) for instant zero-copy clones",
 			})
 		} else {
 			add(doctorCheck{
@@ -1885,23 +1895,44 @@ func checkDoctorEnvd(explicit string, env doctorEnv) doctorCheck {
 	}
 }
 
-func checkDoctorKVMJailAccess(m fileMeta) doctorCheck {
-	mode := m.Mode & 0o777
-	if mode&0o006 == 0o006 {
-		return doctorCheck{
-			Name:     "kvm_jail_access",
-			Status:   "pass",
-			Required: false,
-			Detail:   fmt.Sprintf("/dev/kvm mode %04o sets world R/W bits (mode heuristic; verify no restrictive ACLs block jailed VMM UIDs)", mode),
+func checkDoctorMemoryPool(poolBytes int64, templateMB int, memTotal uint64) doctorCheck {
+	check := doctorCheck{Name: "memory_pool", Status: "pass", Required: true}
+	if memTotal == 0 {
+		check.Status, check.Required = "warn", false
+		check.Detail = "cannot read MemTotal from /proc/meminfo; cannot verify the configured RAM pool"
+		return check
+	}
+	const reserveBytes = memoryReserveMiB << 20
+	usableBytes := memTotal - min(memTotal, reserveBytes)
+	if uint64(poolBytes) <= usableBytes {
+		check.Detail = fmt.Sprintf("configured RAM pool (%d bytes) fits MemTotal with a 4 GiB system reserve", poolBytes)
+		return check
+	}
+	check.Status = "fail"
+	check.Detail = fmt.Sprintf("nodeResources.memoryPoolBytes=%d exceeds %d bytes available after the 4 GiB reserve (MemTotal=%d bytes)", poolBytes, usableBytes, memTotal)
+	minPoolMB := max(templateMB, 128)
+	usableMiB := int64(usableBytes >> 20)
+	if usableMiB >= int64(minPoolMB) {
+		suggested := max(minPoolMB, int(min(maxAutoMemoryPoolMB, usableMiB)))
+		check.Fix = fmt.Sprintf("Use --memory-pool-mb %d when generating the deployment config", suggested)
+	} else {
+		check.Fix = "Add RAM or reduce template memory; MemTotal must fit both the template and the 4 GiB system reserve"
+	}
+	return check
+}
+
+func checkDoctorDiskQuotaFS(cfg worker.NodeResourceConfig, statfsType func(string) (int64, error)) (doctorCheck, bool) {
+	for _, path := range [...]string{cfg.Disk.Root, cfg.StateDir} {
+		if fsType, err := statfsType(path); err == nil && fsType == unix.BTRFS_SUPER_MAGIC {
+			return doctorCheck{
+				Name:   "disk_quota_filesystem",
+				Status: "warn",
+				Detail: "disk quota is enabled, but " + path + " is on unsupported btrfs",
+				Fix:    "Move the disk pool and resource state directories to XFS or ext4, or disable disk quota",
+			}, true
 		}
 	}
-	return doctorCheck{
-		Name:     "kvm_jail_access",
-		Status:   "warn",
-		Required: false,
-		Detail:   fmt.Sprintf("/dev/kvm mode %04o lacks world R/W bits (mode heuristic); jailed Firecracker UIDs (uidBase+slot) may fail with EACCES unless granted 0666 or an equivalent ACL", mode),
-		Fix:      `sudo chmod 0666 /dev/kvm && echo 'KERNEL=="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm-cellglen.rules`,
-	}
+	return doctorCheck{}, false
 }
 
 func checkDoctorSudoProbeInterfaces(hostSetupFix string, env doctorEnv) doctorCheck {

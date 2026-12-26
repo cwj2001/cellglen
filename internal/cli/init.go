@@ -56,7 +56,7 @@ Options:
   --disk-mb N                   Default template raw disk MiB (default: 1024)
   --max-instances N             Max concurrent sandboxes (default: 8)
   --max-snapshots N             Max local snapshots (default: 32)
-  --memory-pool-mb N            Guaranteed RAM pool MiB (default: 4096)
+  --memory-pool-mb N            Guaranteed RAM pool MiB (default: auto from MemTotal, up to 4096)
   --port-min N                  Start of legacy host port range (default: 6000)
   --port-max N                  End of legacy host port range (default: 6999)
   --bin-dir ABS_PATH            Directory containing cellglen/vmm-helper (default: /usr/local/bin)
@@ -76,6 +76,7 @@ Options:
   --control-cidr CIDR           Canonical control-plane CIDR (repeatable, up to 64)
                                 Without either flag, protect loopback and any specific listen IP
   --tls-host HOST               Repeatable extra SAN DNS name or IP for server cert
+  --sandbox-domain DOMAIN       Sandbox DNS suffix with a wildcard TLS SAN (e.g. localhost)
   --enable-disk-quota           Enroll R1 physical disk byte & inode quota on nodeResources.disk
   --disk-pool-gb N              R1 disk pool GiB when --enable-disk-quota is set (default: 20)
   --disk-headroom-gb N          R1 disk headroom GiB (default: 4)
@@ -146,6 +147,7 @@ func defaultControlAddresses(hosts ...string) []netip.Addr {
 type initOptions struct {
 	dir                string
 	listen             string
+	sandboxDomain      string
 	clusterID          string
 	controllerIdentity string
 	profileName        string
@@ -194,6 +196,8 @@ type initResult struct {
 	Dir                string   `json:"dir"`
 	ClusterID          string   `json:"clusterId"`
 	Listen             string   `json:"listen"`
+	SandboxDomain      string   `json:"sandboxDomain,omitempty"`
+	MemoryPoolMB       int      `json:"memoryPoolMB"`
 	ManagementOrigin   string   `json:"managementOrigin"`
 	TemplateID         string   `json:"templateId"`
 	TemplateDir        string   `json:"templateDir"`
@@ -267,7 +271,7 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 	diskMB := f.Int("disk-mb", 1024, "")
 	maxInstances := f.Int("max-instances", 8, "")
 	maxSnapshots := f.Int("max-snapshots", 32, "")
-	memoryPoolMB := f.Int("memory-pool-mb", 4096, "")
+	memoryPoolMB := f.Int("memory-pool-mb", 0, "")
 	portMin := f.Int("port-min", 6000, "")
 	portMax := f.Int("port-max", 6999, "")
 	binDir := f.String("bin-dir", "/usr/local/bin", "")
@@ -287,6 +291,7 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 	f.Var(&controlCIDRs, "control-cidr", "")
 	var tlsHosts stringList
 	f.Var(&tlsHosts, "tls-host", "")
+	sandboxDomain := f.String("sandbox-domain", "", "")
 	enableDiskQuota := f.Bool("enable-disk-quota", false, "")
 	diskPoolGB := f.Int("disk-pool-gb", 20, "")
 	diskHeadroomGB := f.Int("disk-headroom-gb", 4, "")
@@ -364,8 +369,19 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 	if *maxInstances < 1 || *maxInstances > 1024 || *maxSnapshots < 1 || *maxSnapshots > 1024 {
 		return o, helpNone, errInput
 	}
-	if *memoryPoolMB < *memoryMB || *memoryPoolMB > 16*1024*1024 {
-		return o, helpNone, errInput
+	memoryPoolExplicit := false
+	f.Visit(func(fl *flag.Flag) {
+		if fl.Name == "memory-pool-mb" {
+			memoryPoolExplicit = true
+		}
+	})
+	resolvedMemoryPoolMB, err := resolveMemoryPoolMB(*memoryPoolMB, *memoryMB, memoryPoolExplicit)
+	if err != nil {
+		return o, helpNone, err
+	}
+	domain, err := normalizeSandboxDomainFlag(*sandboxDomain)
+	if err != nil {
+		return o, helpNone, err
 	}
 	if *portMin < 1024 || *portMax > 65535 || *portMax < *portMin {
 		return o, helpNone, errInput
@@ -500,6 +516,7 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 	o = initOptions{
 		dir:                targetDir,
 		listen:             *listen,
+		sandboxDomain:      domain,
 		clusterID:          *clusterID,
 		controllerIdentity: *controllerIdentity,
 		profileName:        *profileName,
@@ -510,7 +527,7 @@ func parseInitArgs(args []string) (initOptions, helpKind, error) {
 		diskMB:             *diskMB,
 		maxInstances:       *maxInstances,
 		maxSnapshots:       *maxSnapshots,
-		memoryPoolMB:       *memoryPoolMB,
+		memoryPoolMB:       resolvedMemoryPoolMB,
 		portMin:            *portMin,
 		portMax:            *portMax,
 		binDir:             *binDir,
@@ -647,6 +664,10 @@ func writeInitTable(out io.Writer, res initResult) error {
 	fmt.Fprintf(&b, "  local CA certificate: %s\n", res.CAFile)
 	fmt.Fprintf(&b, "  management origin:    %s\n", res.ManagementOrigin)
 	fmt.Fprintf(&b, "  default template:     %s (%s)\n", res.TemplateID, res.TemplateDir)
+	if res.SandboxDomain != "" {
+		fmt.Fprintf(&b, "  sandbox domain:       %s\n", res.SandboxDomain)
+	}
+	fmt.Fprintf(&b, "  RAM pool:             %d MiB\n", res.MemoryPoolMB)
 	fmt.Fprintf(&b, "  runtime CPU cgroup:   %s (default template cpu.max=%d %d, weight=%d)\n", res.CgroupRoot, res.CPUQuotaUS, res.CPUPeriodUS, res.CPUWeight)
 	fmt.Fprintf(&b, "  egress policy:        %s (NFLOG audit group %d)\n", res.EgressMode, res.EgressAuditGroup)
 	fmt.Fprintf(&b, "  R1 disk quota:        %t\n", res.DiskQuotaEnabled)
@@ -747,6 +768,7 @@ func executeInit(opts initOptions) (initResult, string, string, int) {
 
 	sandboxdCfg := server.Config{
 		Listen:                       opts.listen,
+		SandboxDomain:                opts.sandboxDomain,
 		DataDir:                      dataDir,
 		TemplateID:                   opts.templateID,
 		ManagementBodyTimeoutSeconds: 10,
@@ -912,6 +934,8 @@ func executeInit(opts initOptions) (initResult, string, string, int) {
 		Dir:                opts.dir,
 		ClusterID:          opts.clusterID,
 		Listen:             opts.listen,
+		SandboxDomain:      opts.sandboxDomain,
+		MemoryPoolMB:       opts.memoryPoolMB,
 		ManagementOrigin:   mgmtOrigin,
 		TemplateID:         opts.templateID,
 		TemplateDir:        opts.templateDir,
@@ -1134,7 +1158,7 @@ func generateLocalPKI(opts initOptions) (localPKI, error) {
 		IsCA:                  false,
 		SubjectKeyId:          srvSKI,
 		AuthorityKeyId:        caCert.SubjectKeyId,
-		DNSNames:              opts.extraDNS,
+		DNSNames:              withSandboxSAN(opts.extraDNS, opts.sandboxDomain),
 		IPAddresses:           opts.extraIPs,
 	}
 	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)

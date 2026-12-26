@@ -23,7 +23,7 @@ Operate on local files, PostgreSQL, or systemd (no remote client profile require
 | Command | Behavior |
 | --- | --- |
 | `version` | Print compiled build identity offline (no profile loaded). |
-| `up [--dir ABS_DIR] [--user USER] [--preset base\|python\|node\|code-interpreter] [--listen HOST:PORT] [--enable-disk-quota] [--with-s3fs] [--dry-run]` | Guided single-host install (`artifacts fetch` → `init` → `host setup` → `doctor` → `template build` → `service start`). Live run requires root + non-root `--user`; defaults `127.0.0.1:8443`, `base` (`code-interpreter` defaults to `1024 MiB` RAM / `2048 MiB` disk). |
+| `up [--dir ABS_DIR] [--user USER] [--preset NAME] [--listen HOST:PORT] [--memory-pool-mb N] [--sandbox-domain DNS] [--enable-disk-quota] [--with-s3fs] [--dry-run]` | Guided single-host install (`artifacts fetch` → `init` → jailed KVM preflight → `host setup` → `doctor` → `template build` → `service start`). Live run requires root + non-root `--user`; defaults `127.0.0.1:8443`, `base` (`code-interpreter` defaults to `1024 MiB` RAM / `2048 MiB` disk). |
 | `serve controller\|node-agent\|gateway -config FILE` | Run daemon in foreground (`--version` prints offline build info; controller supports `--publish-config --expected-revision N` and `--controller-url HTTPS_ORIGIN` for authenticated live updates). |
 | `artifacts fetch [--out ABS_DIR] [--artifacts-file FILE] [--dry-run]` | Download and SHA-256 verify pinned Firecracker + guest kernel into `/opt/cellglen` (honors proxy env vars). |
 | `init --dir ABS_DIR [OPTIONS]` | Initialize private single-host deployment (`policy.sqlite`, `defaultStorageMode: "none"`, TLS, client profile); refuses nonempty dir. |
@@ -31,9 +31,11 @@ Operate on local files, PostgreSQL, or systemd (no remote client profile require
 <details>
 <summary>cellglen init options</summary>
 
+`up`, `init`, and `cluster node-bundle` compute the default pool from the **machine running the command**: `MemTotal` minus 4096 MiB, clamped to 512–4096 MiB. When bundling for a smaller worker, pass its `--memory-pool-mb` explicitly. `doctor` reports `memory_pool` if the configured pool would consume the reserve.
+
 | Area | Options |
 | --- | --- |
-| Listener & identity | `--listen` (`127.0.0.1:8443`), `--cluster-id`, `--controller-identity`, `--profile-name`, `--tls-host` (repeatable), `--cert-days`, `--set-default-profile` |
+| Listener & identity | `--listen` (`127.0.0.1:8443`), `--cluster-id`, `--controller-identity`, `--profile-name`, `--sandbox-domain`, `--tls-host` (repeatable), `--cert-days`, `--set-default-profile` |
 | Template & capacity | `--template-id`, `--template-dir`, `--vcpus`, `--memory-mb`, `--disk-mb`, `--max-instances`, `--max-snapshots`, `--memory-pool-mb` |
 | Host | `--bin-dir`, `--firecracker`, `--kernel`, `--helper`, `--node-uid`, `--uid-base`, `--slots`, `--vmm-state-dir`, `--cgroup-root`, `--cpu-quota-us`, `--cpu-period-us`, `--cpu-weight`, `--systemd-stop-timeout` |
 | Network & audit | `--port-min` (`6000`), `--port-max` (`6999`), `--control-address` (up to 256), `--control-cidr` (up to 64), `--egress-audit-group`, `--egress-audit-rate` |
@@ -62,6 +64,8 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 
 <details>
 <summary>Complete cluster init / bundle flags and cluster join --update checks</summary>
+
+`cluster init`, `cluster controller-bundle` and `cluster gateway-bundle` also accept `--sandbox-domain DNS`. Public certificates include the wildcard SAN for this suffix, alongside `--tls-host` entries. Bundles inherit the controller suffix by default.
 
 | Command | Complete option list |
 | --- | --- |

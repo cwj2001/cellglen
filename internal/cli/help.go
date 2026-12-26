@@ -72,13 +72,14 @@ Default output is 'raw' for 'exec run', 'exec attach', and 'diagnostics metrics'
 
 var upPrimaryHelp = `Usage: cellglen up [OPTIONS]
 
-Bootstrap a single-host local CellGlen deployment end-to-end in 6 idempotent steps:
+Bootstrap a single-host local CellGlen deployment end-to-end in 7 idempotent steps:
   1. artifacts fetch  (root)   Download and SHA-256 verify Firecracker + guest kernel
   2. init             (user)   Initialize deployment config, PKI, and default client profile
-  3. host setup       (root)   Configure hardlinks, vmm state dir, cgroups, sudoers, helper policy, systemd
-  4. doctor           (user)   Verify host and deployment readiness
-  5. template build   (user)   Build pristine Firecracker VM template from preset
-  6. service start    (root)   Enable and start cellglen-local.service
+  3. KVM preflight    (root)   Verify jailed UIDs can open /dev/kvm
+  4. host setup       (root)   Configure hardlinks, vmm state dir, cgroups, sudoers, helper policy, systemd
+  5. doctor           (user)   Verify host and deployment readiness
+  6. template build   (user)   Build pristine Firecracker VM template from preset
+  7. service start    (root)   Enable and start cellglen-local.service
 
 Never invokes sudo silently: --dry-run runs unprivileged; live execution requires
 explicit root (sudo cellglen up --user "$USER" ...) and always refuses root as
@@ -89,9 +90,11 @@ Options:
   --user USERNAME        Non-root service user (default: $SUDO_USER or current user)
   --preset NAME          Template preset: ` + strings.Join(fctemplate.PresetNames(), " | ") + ` (default: base)
   --listen HOST:PORT     HTTPS listen address (default: 127.0.0.1:8443)
+  --memory-pool-mb N     RAM pool MiB (auto: reserve 4 GiB, up to 4096 MiB)
+  --sandbox-domain DNS   Sandbox preview suffix; issue a wildcard TLS SAN
   --enable-disk-quota    Enable physical disk byte & inode quota
   --with-s3fs            Include s3fs-fuse in the built guest template (default: off)
-  --dry-run              Print the ordered 6-step plan without modifying host state
+  --dry-run              Print the ordered plan without modifying host state
 
 Examples:
   cellglen up --dry-run
@@ -154,7 +157,8 @@ Options:
   --memory-mb N             Default template memory MiB (default: 512)
   --disk-mb N               Default template disk MiB (default: 1024)
   --max-instances N         Max concurrent sandboxes (default: 8)
-  --memory-pool-mb N        Guaranteed RAM pool MiB (default: 4096)
+  --memory-pool-mb N        RAM pool MiB (auto: reserve 4 GiB, up to 4096 MiB)
+  --sandbox-domain DNS      Sandbox preview suffix; issue a wildcard TLS SAN
   --enable-disk-quota       Enable physical disk byte & inode quota
   --control-address IP     Protect a control-plane IP (repeatable, up to 256)
   --control-cidr CIDR       Protect a canonical control-plane CIDR (repeatable, up to 64)
@@ -225,6 +229,7 @@ Options:
   --cluster-id ID               Cluster identifier (default: cellglen)
   --listen HOST:PORT            HTTPS listen address (default: 0.0.0.0:<advertise-port>)
   --tls-host HOST               Extra TLS SAN DNS name or IP (repeatable)
+  --sandbox-domain DNS          Sandbox preview suffix; issue a wildcard TLS SAN
   --template-id ID              Default template ID (default: base)
   --vcpus N                     Default template vCPUs (default: 1)
   --memory-mb N                 Default template memory MiB (default: 512)
@@ -254,7 +259,7 @@ Options:
   --node-dir ABS_DIR        Target deployment directory on worker (default: /srv/cellglen-node)
   --node-uid N              Non-root UID running node-agent (default: 1000)
   --max-instances N         Max concurrent sandboxes on this node (default: 16)
-  --memory-pool-mb N        Guaranteed RAM pool MiB (default: 4096)
+  --memory-pool-mb N        Worker RAM pool MiB (auto from this host, up to 4096)
   --control-address IP      Protect a control-plane IP (repeatable, up to 256)
   --control-cidr CIDR       Protect a canonical control-plane CIDR (repeatable, up to 64)
   --enable-disk-quota       Enable physical disk byte & inode quota
@@ -281,6 +286,7 @@ Options:
   --controller-dir ABS_DIR      Target directory on replica host (default: /srv/cellglen-controller)
   --postgres-dsn-file ABS_FILE  Override PostgreSQL DSN file path on replica host
   --tls-host HOST               Extra TLS SAN DNS name or IP, e.g. LB VIP/FQDN (repeatable)
+  --sandbox-domain DNS          Preview suffix and wildcard SAN (default: inherit controller)
 
 Examples:
   cellglen cluster controller-bundle --cluster-dir /srv/cellglen-controller --advertise 10.0.0.12:8443 --out /tmp/ctrl-2.tar.gz
@@ -301,6 +307,7 @@ Options:
   --out ABS_TAR_GZ          Output private 0600 .tar.gz bundle path (required)
   --listen HOST:PORT        Gateway listen address (default: 0.0.0.0:<advertise-port>)
   --gateway-dir ABS_DIR     Target directory on gateway host (default: /srv/cellglen-gateway)
+  --sandbox-domain DNS      Preview suffix and wildcard SAN (default: inherit controller)
   --tls-host HOST           Extra TLS SAN DNS name or IP (repeatable)
 
 Examples:

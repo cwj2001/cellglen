@@ -124,6 +124,7 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 		"--advertise", "127.0.0.1:8443",
 		"--postgres-dsn-file", pgDSN,
 		"--tls-host", "ctrl.cluster.test",
+		"--sandbox-domain", "Apps.Cluster.Test",
 		"--dry-run",
 	}, "json", &out, &diag)
 	if exit != 0 {
@@ -131,6 +132,9 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 	}
 	if _, err := os.Stat(ctrlDir); !os.IsNotExist(err) {
 		t.Fatalf("dry-run created %s", ctrlDir)
+	}
+	if !strings.Contains(out.String(), `"sandboxDomain":"apps.cluster.test"`) {
+		t.Fatalf("dry-run did not report the normalized domain: %s", out.String())
 	}
 
 	// 2. Real cluster init creates private controller directory, CAs, configs, profile without leaking API key.
@@ -144,6 +148,7 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 		"--advertise", "127.0.0.1:8443",
 		"--postgres-dsn-file", pgDSN,
 		"--tls-host", "ctrl.cluster.test",
+		"--sandbox-domain", "Apps.Cluster.Test",
 		"--vcpus", "4",
 	}, "table", &out, &diag)
 	if exit != 0 {
@@ -217,7 +222,7 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 		"--advertise", "127.0.0.1:9443",
 		"--node-dir", "/srv/cellglen-node",
 		"--node-uid", "1000",
-		"--memory-pool-mb", "4096",
+		"--memory-pool-mb", "2048",
 		"--enable-disk-quota",
 		"--disk-pool-gb", "20",
 		"--port-min", "24000",
@@ -227,6 +232,9 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 	}, "json", &out, &diag)
 	if exit != 0 {
 		t.Fatalf("node-bundle worker-1 failed: exit=%d out=%s diag=%s", exit, out.String(), diag.String())
+	}
+	if !strings.Contains(out.String(), `"memoryPoolMB":2048`) {
+		t.Fatalf("node-bundle summary did not report the explicit pool: %s", out.String())
 	}
 
 	w2Bundle := filepath.Join(root, "worker-2.tar.gz")
@@ -280,6 +288,10 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 	if ctrlCfg.DefaultStorageMode != "none" {
 		t.Fatalf("expected cluster init controller.json to emit defaultStorageMode=none, got %q", ctrlCfg.DefaultStorageMode)
 	}
+	if ctrlCfg.SandboxDomain != "apps.cluster.test" {
+		t.Fatalf("unexpected controller sandbox domain %q", ctrlCfg.SandboxDomain)
+	}
+	verifySandboxCertHosts(t, ctrlCfg.TLS.CertFile, "8080-sbx.apps.cluster.test", "ctrl.cluster.test")
 
 	// 5. Generate gateway bundle: first without --node-incarnation (reports pending), then with real incarnations.
 	gwPendingBundle := filepath.Join(root, "gw-pending.tar.gz")
@@ -303,6 +315,7 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 		"--advertise", "127.0.0.1:8444",
 		"--gateway-dir", "/srv/cellglen-gateway",
 		"--tls-host", "gw.cluster.test",
+		"--sandbox-domain", "Gw-Apps.Cluster.Test",
 		"--node-incarnation", "worker-1=inc-worker-1",
 		"--node-incarnation", "worker-2=inc-worker-2",
 		"--out", gwBundle,
@@ -352,6 +365,12 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 		}
 	}
 
+	gatewayCfg, err := datagateway.Load(filepath.Join(gwDir, "config", "data-gateway.json"))
+	if err != nil || gatewayCfg.SandboxDomain != "gw-apps.cluster.test" {
+		t.Fatalf("gateway did not configure its explicit sandbox domain: domain=%q err=%v", gatewayCfg.SandboxDomain, err)
+	}
+	verifySandboxCertHosts(t, gatewayCfg.PublicTLS.CertFile, "8080-sbx.gw-apps.cluster.test", "gw.cluster.test")
+
 	// Verify path rewriting inside worker-1 node-agent.json, vmm-helper.json, and systemd unit.
 	w1Cfg, err := nodeagent.Load(filepath.Join(w1Dir, "config", "node-agent.json"))
 	if err != nil {
@@ -359,6 +378,9 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 	}
 	if w1Cfg.PortMin != 24000 || w1Cfg.PortMax != 24000 || w1Cfg.MaxInstances != 16 {
 		t.Fatalf("worker-1 lost its configured port range or capacity: %d..%d, %d instances", w1Cfg.PortMin, w1Cfg.PortMax, w1Cfg.MaxInstances)
+	}
+	if w1Cfg.NodeResources.MemoryPoolBytes != 2048<<20 {
+		t.Fatalf("worker-1 lost its explicit RAM pool: %d", w1Cfg.NodeResources.MemoryPoolBytes)
 	}
 	if w1Cfg.StateDir != filepath.Join(w1Dir, "state") ||
 		w1Cfg.Worker.Home != filepath.Join(w1Dir, "home") ||
@@ -421,9 +443,27 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 	if !chkPending.OK || len(chkPending.Problems) != 0 {
 		t.Fatalf("coordinated deploymentcheck with pending gateway FAILED: %+v", chkPending)
 	}
+	gatewayPendingCfg, err := datagateway.Load(filepath.Join(gwPendingDir, "config", "data-gateway.json"))
+	if err != nil || gatewayPendingCfg.SandboxDomain != "apps.cluster.test" {
+		t.Fatalf("gateway did not inherit the controller sandbox domain: domain=%q err=%v", gatewayPendingCfg.SandboxDomain, err)
+	}
+	verifySandboxCertHosts(t, gatewayPendingCfg.PublicTLS.CertFile, "8080-sbx.apps.cluster.test")
 
 	// 8. REAL live TLS 1.3 mTLS handshakes across Controller, Operator CLI, Worker-1, and Data Gateway!
 	verifyClusterLiveTLSHandshakes(t, ctrlDir, w1Dir, gwDir, rawKey)
+}
+
+func verifySandboxCertHosts(t *testing.T, path string, hosts ...string) {
+	t.Helper()
+	cert, err := readSingleLeafCert(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range hosts {
+		if err := cert.VerifyHostname(host); err != nil {
+			t.Fatalf("certificate %s does not cover %s: %v", path, host, err)
+		}
+	}
 }
 
 func verifyClusterLiveTLSHandshakes(t *testing.T, ctrlDir, w1Dir, gwDir, rawKey string) {
@@ -1621,6 +1661,7 @@ func TestClusterControllerBundleRoundTripLiveMTLSAndTamperRejection(t *testing.T
 		"--postgres-dsn-file", pgDSN1,
 		"--postgres-schema", "ha_schema",
 		"--pg-tls-policy", "verify-ca",
+		"--sandbox-domain", "Apps.HA.Test",
 		"--tls-host", "ctrl.ha.test",
 	}, "json", &out, &diag)
 	if exit != 0 {
@@ -1708,6 +1749,7 @@ func TestClusterControllerBundleRoundTripLiveMTLSAndTamperRejection(t *testing.T
 	}
 	if replicaCfg.ClusterID != primaryCfg.ClusterID ||
 		replicaCfg.ControllerIdentity != primaryCfg.ControllerIdentity ||
+		replicaCfg.SandboxDomain != "apps.ha.test" ||
 		replicaCfg.APIKeySHA256 != primaryCfg.APIKeySHA256 ||
 		replicaCfg.PostgresSchema != "ha_schema" ||
 		replicaCfg.PostgresTLSPolicy != "verify-ca" ||
@@ -1738,7 +1780,7 @@ func TestClusterControllerBundleRoundTripLiveMTLSAndTamperRejection(t *testing.T
 	roots := x509.NewCertPool()
 	caPEM, _ := os.ReadFile(replicaCfg.TLS.CAFile)
 	roots.AppendCertsFromPEM(caPEM)
-	for _, host := range []string{"127.0.0.2", "127.0.0.1", "localhost", "ctrl-2.ha.test", "ctrl.ha.test"} {
+	for _, host := range []string{"127.0.0.2", "127.0.0.1", "localhost", "ctrl-2.ha.test", "ctrl.ha.test", "8080-sbx.apps.ha.test"} {
 		if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: host, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err != nil {
 			t.Fatalf("replica cert failed ServerAuth SAN verification for %q: %v", host, err)
 		}
