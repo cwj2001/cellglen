@@ -99,7 +99,8 @@ func (a *Agent) sealSuspensionRoutes(id string, r *suspensionRecord) error {
 	if r.Origin == "ready" {
 		r.SealedDynamicRoutes = nil
 	}
-	if a.dynamicRulesKey == nil {
+	b := a.egressBroker
+	if b == nil || b.broker == nil || !b.broker.HasEnvelopeKey() {
 		return nil
 	}
 	_, _, dyn := a.sandboxBrokerSessionFor(id)
@@ -107,7 +108,7 @@ func (a *Agent) sealSuspensionRoutes(id string, r *suspensionRecord) error {
 		return nil
 	}
 	defer egressbroker.ClearDynamicRoutes(dyn)
-	sealed, err := egressbroker.SealDynamicRoutesWithKeyring(a.dynamicRulesKey, a.cfg.ClusterID, id, dyn)
+	sealed, err := b.broker.SealDynamicRoutes(id, dyn)
 	if err != nil || len(sealed) > maxSealedDynamicRoutes {
 		return errors.New("cannot seal dynamic routes")
 	}

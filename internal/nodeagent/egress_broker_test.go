@@ -161,7 +161,7 @@ func TestEgressBrokerStartupRejectsUnavailableJailProtection(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := Agent{engine: tc.source}
-			err := a.startEgressBroker(t.Context())
+			err := a.startEgressBroker(t.Context(), nil)
 			t.Cleanup(a.stopEgressBroker)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || (tc.source.err != nil && !errors.Is(err, tc.source.err)) {
 				t.Fatalf("expected %s error, got %v", tc.name, err)
@@ -396,7 +396,7 @@ func TestTransparentEgressBrokerLifecycleSyntheticDNSAuditAndFence(t *testing.T)
 	h.agent.mu.Lock()
 	h.agent.cfg.EgressBroker = brokerCfg
 	h.agent.stopEgressBroker()
-	mustOK(t, h.agent.startEgressBroker(h.agent.lifeCtx))
+	mustOK(t, h.agent.startEgressBroker(h.agent.lifeCtx, nil))
 	h.agent.engine = engine
 	mustOK(t, h.agent.loadEgressCustody(ctx))
 	h.agent.mu.Unlock()
@@ -749,7 +749,7 @@ func TestEgressBrokerForkRestoreNoImplicitInheritanceAndExplicitRegrant(t *testi
 		nodeH.agent.mu.Lock()
 		nodeH.agent.cfg.EgressBroker = brokerCfg
 		nodeH.agent.stopEgressBroker()
-		mustOK(t, nodeH.agent.startEgressBroker(nodeH.agent.lifeCtx))
+		mustOK(t, nodeH.agent.startEgressBroker(nodeH.agent.lifeCtx, nil))
 		mustOK(t, nodeH.agent.loadEgressCustody(ctx))
 		nodeH.agent.mu.Unlock()
 	}
@@ -915,7 +915,7 @@ func TestEgressBrokerRemoteHibernateCheckpointRestoreAndRecovery(t *testing.T) {
 	targetH.agent.mu.Lock()
 	targetH.agent.cfg.EgressBroker = brokerCfg
 	targetH.agent.stopEgressBroker()
-	mustOK(t, targetH.agent.startEgressBroker(targetH.agent.lifeCtx))
+	mustOK(t, targetH.agent.startEgressBroker(targetH.agent.lifeCtx, nil))
 	mustOK(t, targetH.agent.loadEgressCustody(ctx))
 	targetH.agent.mu.Unlock()
 

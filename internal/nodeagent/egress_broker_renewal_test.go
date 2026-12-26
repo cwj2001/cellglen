@@ -110,7 +110,7 @@ func newBrokerCARenewalFixture(t *testing.T) brokerCARenewalFixture {
 	a.mu.Lock()
 	a.cfg.EgressBroker = cfg
 	a.engine = &brokerCARenewalEngine{Engine: a.engine, pushes: pushes}
-	startErr := a.startEgressBroker(a.lifeCtx)
+	startErr := a.startEgressBroker(a.lifeCtx, nil)
 	a.mu.Unlock()
 	mustOK(t, startErr)
 	timers := make(chan brokerCATestTimer, 16)
