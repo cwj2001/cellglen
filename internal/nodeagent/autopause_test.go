@@ -594,6 +594,37 @@ func TestAutoPauseAdmissionAndStaleExpiry(t *testing.T) {
 	}
 }
 
+func TestAutoPauseTrafficExtendsExpiredReadyLease(t *testing.T) {
+	h, e := autoPauseHarness(t, 12000, 12000)
+	s := startSuspensionHarness(t, h, e, true)
+	q := h.request()
+	q.AutoPause, q.TimeoutSeconds = true, 30
+	i, err := s.Create(t.Context(), q)
+	mustOK(t, err)
+	a := h.agent
+	_, _, err = a.journal.cachedInstance(i.ID)
+	mustOK(t, err)
+	// Hold the wheel's old delivery until after traffic has committed.
+	a.expiryWheel.Cancel(i.ID)
+	setWallTime(a, i.ExpiresAt)
+	selected := guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}
+	if woke, problem := a.MaybeWakeForTraffic(t.Context(), selected, i.Owner); !woke || problem != nil {
+		t.Fatalf("expired ready lease: woke=%v, problem=%v", woke, problem)
+	}
+	a.triggerSandboxExpiry(i.ID)
+	current, phase, err := a.journal.cachedInstance(i.ID)
+	mustOK(t, err)
+	requireAutoPauseDeadline(t, a, current, i.ExpiresAt.Add(30*time.Second))
+	if phase != "ready" || !sameInstanceIdentity(i, current) || a.expiryWheel.Len() != 1 {
+		t.Fatalf("lost lease or identity: phase=%s, timers=%d", phase, a.expiryWheel.Len())
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pauseCalls != 0 || e.restores != 0 || e.resumes != 0 {
+		t.Fatalf("ready lease caused native transitions: pause=%d restore=%d resume=%d", e.pauseCalls, e.restores, e.resumes)
+	}
+}
+
 func TestAutoPauseTrafficAtExpirySurvivesCallerCancellation(t *testing.T) {
 	h, e := autoPauseHarness(t, 12000, 12000)
 	e.enteredPause, e.releasePause = make(chan struct{}), make(chan struct{})
@@ -604,8 +635,15 @@ func TestAutoPauseTrafficAtExpirySurvivesCallerCancellation(t *testing.T) {
 	q.AutoPause = true
 	i, err := s.Create(t.Context(), q)
 	mustOK(t, err)
-	// Race the ticker at the exact boundary; neither path may bypass pause.
+	// Force the reaper to win admission before traffic. A racing wake must
+	// join this pause and never extend the pending settlement lease.
 	setWallTime(h.agent, i.ExpiresAt)
+	go h.agent.triggerSandboxExpiry(i.ID)
+	select {
+	case <-e.enteredPause:
+	case <-time.After(4 * time.Second):
+		t.Fatal("reaper did not enter suspension")
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	first := make(chan bool, 1)
@@ -613,11 +651,6 @@ func TestAutoPauseTrafficAtExpirySurvivesCallerCancellation(t *testing.T) {
 		woke, _ := h.agent.MaybeWakeForTraffic(ctx, guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner)
 		first <- woke
 	}()
-	select {
-	case <-e.enteredPause:
-	case <-time.After(4 * time.Second):
-		t.Fatal("expired traffic did not enter suspension")
-	}
 	cancel()
 	if <-first {
 		t.Fatal("cancelled request forwarded while suspension was pending")
