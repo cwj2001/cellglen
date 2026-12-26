@@ -8,22 +8,26 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestvolume"
 )
 
 // fcSuspensionDriver models only the VMM state machine; every other effect is
 // unexpected so a test fails loudly if suspension reaches it.
 type fcSuspensionDriver struct {
 	fcAbsentDriver
-	run        fcRun
-	state      string
-	pauses     int
-	pauseErr   error
-	stateCalls int
+	run         fcRun
+	state       string
+	pauses      int
+	pauseErr    error
+	beforePause func()
+	stateCalls  int
 }
 
 func (d *fcSuspensionDriver) Alive(string) (fcRun, bool, error) { return d.run, true, nil }
@@ -32,6 +36,9 @@ func (d *fcSuspensionDriver) State(context.Context, string) (string, error) {
 	return d.state, nil
 }
 func (d *fcSuspensionDriver) Pause(context.Context, string) error {
+	if d.beforePause != nil {
+		d.beforePause()
+	}
 	d.pauses++
 	d.state = "Paused" // the mutation lands even when its ACK is lost
 	return d.pauseErr
@@ -87,7 +94,7 @@ func TestFirecrackerPauseLostACKRedeliveryDoesNotRefreeze(t *testing.T) {
 		t.Fatal("lost pause ACK reported success")
 	}
 	record, err := f.w.readSuspension(i)
-	if err != nil || record == nil || record.Phase != "pause-intent" || *freezes != 1 {
+	if err != nil || record == nil || record.Phase != "pause-intent" || *freezes != 1 || record.VolumesSynced || f.ResidentVolumesSynced(i) {
 		t.Fatalf("lost ACK must leave pause-intent after exactly one freeze: %+v freezes=%d err=%v", record, *freezes, err)
 	}
 	if err = f.ProveResidentPaused(context.Background(), i); err == nil {
@@ -105,6 +112,192 @@ func TestFirecrackerPauseLostACKRedeliveryDoesNotRefreeze(t *testing.T) {
 	}
 	if err = f.PauseResident(context.Background(), i, SuspensionIntent{Origin: "ready", OperationKey: "pause-two", FreezeKey: "pause-two"}); err == nil {
 		t.Fatal("different operation accepted over an unsettled pause cycle")
+	}
+}
+
+func TestFirecrackerFreezeCutVolumeWitness(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		enabled  bool
+		replayed bool
+		fails    bool
+	}{
+		{name: "freeze-sync-pause", enabled: true},
+		{name: "restart-at-sync-intent", enabled: true, replayed: true},
+		{name: "failed-sync", enabled: true, fails: true},
+		{name: "guest-mounts-disabled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, driver, i, freezes := fcSuspensionFixture(t)
+			_, manifest := fcTemplateFixture(t, 1)
+			f.validatedTemplate = manifest
+			i.DiskSizeMB = manifest.DiskSizeMB
+			f.SetGuestVolumeMounts(tc.enabled)
+			intent := SuspensionIntent{Origin: "ready", OperationKey: "hibernate", FreezeKey: "hibernate"}
+			drives := []FCVolumeDrive{
+				{VolumeID: "rw", HostPath: "/images/rw", MountPath: "/workspace", SizeBytes: 4 << 20},
+				{Slot: 2, VolumeID: "ro", HostPath: "/images/ro", MountPath: "/mnt/cache", SizeBytes: 8 << 20, ReadOnly: true},
+			}
+			ctx := WithVolumeDrives(t.Context(), drives)
+			assertWitness := func(phase string, synced bool) {
+				t.Helper()
+				record, err := f.w.readSuspension(i)
+				if err != nil || record == nil || record.Version != 3 || record.FrozenEnvdSHA256 != manifest.EnvdSHA256 ||
+					record.Phase != phase || record.VolumesSynced != synced {
+					t.Fatalf("witness at %s = %+v (%v); want synced=%t", phase, record, err, synced)
+				}
+			}
+			if tc.replayed {
+				// Simulate a crash after the durable freeze ACK but before
+				// pause-intent, when a sync request may have already landed.
+				run, err := f.fcSuspensionRun(i)
+				fcMust(t, err)
+				fcMust(t, f.w.writeSuspension(i, &suspensionWitness{
+					Version: 3, Identity: suspensionIdentity(i), Run: run, Cycle: 1, Phase: "sync-volumes-intent",
+					FreezeKey: intent.FreezeKey, OperationKey: intent.OperationKey, FrozenEnvdSHA256: manifest.EnvdSHA256,
+				}))
+			}
+			var effects []string
+			wantSynced := tc.enabled && !tc.fails
+			driver.beforePause = func() {
+				assertWitness("pause-intent", wantSynced)
+				effects = append(effects, "pause")
+			}
+			original := f.w.client.Transport
+			f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+				if driver.state != "Running" {
+					t.Fatalf("accessed paused guest at %s", r.URL.Path)
+				}
+				switch r.URL.Path {
+				case "/freeze":
+					assertWitness("freeze-intent", false)
+					effects = append(effects, "freeze")
+					return original.RoundTrip(r)
+				case guestvolume.SyncPath:
+					assertWitness("sync-volumes-intent", false)
+					defer r.Body.Close()
+					req, err := decodeFCGuestVolumeRequest(r, i.AccessToken)
+					fcMust(t, err)
+					status := http.StatusNoContent
+					switch req.Device {
+					case "/dev/vdd":
+						if req != (guestvolume.Request{Device: "/dev/vdd", MountPath: "/mnt/cache", SizeBytes: 8 << 20, ReadOnly: true}) {
+							t.Fatalf("read-only sync request: %+v", req)
+						}
+						if tc.fails {
+							status = http.StatusInternalServerError
+						}
+					case "/dev/vdb":
+						if req != (guestvolume.Request{Device: "/dev/vdb", MountPath: "/workspace", SizeBytes: 4 << 20}) {
+							t.Fatalf("writable sync request: %+v", req)
+						}
+					default:
+						t.Fatalf("unexpected sync device: %q", req.Device)
+					}
+					effects = append(effects, req.Device)
+					return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+				default:
+					t.Fatalf("unexpected guest path %s", r.URL.Path)
+					return nil, nil
+				}
+			})
+			driver.pauseErr = errors.New("lost pause ACK")
+			if err := f.PauseResidentPortable(ctx, i, intent); !errors.Is(err, driver.pauseErr) {
+				t.Fatalf("lost ACK error: %v", err)
+			}
+			assertWitness("pause-intent", wantSynced)
+			if f.ResidentVolumesSynced(i) {
+				t.Fatal("pause without an ACK reported synced resident volumes")
+			}
+			driver.pauseErr = nil
+			fcMust(t, f.PauseResidentPortable(ctx, i, intent))
+			assertWitness("paused", wantSynced)
+			fcMust(t, f.ProveResidentPaused(ctx, i))
+			if f.ResidentVolumesSynced(i) != wantSynced {
+				t.Fatalf("durable sync evidence = %t; want %t", f.ResidentVolumesSynced(i), wantSynced)
+			}
+			other := i
+			other.AccessToken = strings.Repeat("b", 64)
+			if f.ResidentVolumesSynced(other) {
+				t.Fatal("sync evidence accepted for another execution identity")
+			}
+			fcMust(t, f.PauseResidentPortable(ctx, i, intent)) // durable ACK replay after node crash
+			var wantEffects []string
+			wantFreezes := 0
+			if !tc.replayed {
+				wantEffects = append(wantEffects, "freeze")
+				wantFreezes++
+			}
+			if tc.enabled {
+				wantEffects = append(wantEffects, "/dev/vdd", "/dev/vdb")
+			}
+			wantEffects = append(wantEffects, "pause", "pause")
+			if !slices.Equal(effects, wantEffects) || *freezes != wantFreezes {
+				t.Fatalf("effects %v with %d freezes; want %v with %d freezes", effects, *freezes, wantEffects, wantFreezes)
+			}
+		})
+	}
+}
+
+func TestFirecrackerFreezeCutSyncDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		wantErr error
+	}{
+		{"caller-cancelled", 30 * time.Second, context.Canceled},
+		{"caller-deadline", time.Second, context.DeadlineExceeded},
+		{"guest-timeout", 30 * time.Second, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, driver, i, freezes := fcSuspensionFixture(t)
+			f.w.config.OperationTimeoutSeconds = 30
+			f.SetGuestVolumeMounts(true)
+			intent := SuspensionIntent{Origin: "ready", OperationKey: "hibernate", FreezeKey: "hibernate"}
+			drives := []FCVolumeDrive{{VolumeID: "work", HostPath: "/images/work", MountPath: "/workspace", SizeBytes: 4 << 20}}
+			synctest.Test(t, func(t *testing.T) {
+				base := WithVolumeDrives(t.Context(), drives)
+				outer, cancel := context.WithTimeout(base, tc.timeout)
+				defer cancel()
+				original := f.w.client.Transport
+				syncs := 0
+				f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path != guestvolume.SyncPath {
+						return original.RoundTrip(r)
+					}
+					defer r.Body.Close()
+					syncs++
+					if syncs == 1 {
+						if tc.wantErr == context.Canceled {
+							cancel()
+						}
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}
+					return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+				})
+				start := time.Now()
+				err := f.PauseResident(outer, i, intent)
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("pause error = %v, want %v", err, tc.wantErr)
+				}
+				wantSyncs := 1
+				if tc.wantErr != nil {
+					wantSyncs = 2
+					record, err := f.w.readSuspension(i)
+					if err != nil || record == nil || record.Phase != "sync-volumes-intent" || record.VolumesSynced || driver.pauses != 0 {
+						t.Fatalf("cancelled sync advanced the pause: record=%+v pauses=%d err=%v", record, driver.pauses, err)
+					}
+					fcMust(t, f.PauseResident(base, i, intent))
+				} else if elapsed := time.Since(start); elapsed != 5*time.Second || outer.Err() != nil {
+					t.Fatalf("guest timeout consumed %s of the live operation: %v", elapsed, outer.Err())
+				}
+				fcMust(t, f.ProveResidentPaused(base, i))
+				if *freezes != 1 || driver.pauses != 1 || syncs != wantSyncs || f.ResidentVolumesSynced(i) != (tc.wantErr != nil) {
+					t.Fatalf("freezes=%d syncs=%d pauses=%d synced=%t", *freezes, syncs, driver.pauses, f.ResidentVolumesSynced(i))
+				}
+			})
+		})
 	}
 }
 

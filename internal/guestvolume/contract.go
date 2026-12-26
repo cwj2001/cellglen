@@ -25,6 +25,8 @@ type Request struct {
 	SizeBytes      int64  `json:"sizeBytes"`
 	ReadOnly       bool   `json:"readOnly"`
 	ResumeExisting bool   `json:"resumeExisting,omitempty"`
+	// RequireExisting verifies a restored mount without modifying the guest.
+	RequireExisting bool `json:"requireExisting,omitempty"`
 }
 
 // ValidateMountPath restricts guest targets to canonical paths in volume roots.

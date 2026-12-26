@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
@@ -132,11 +133,33 @@ func (f *Firecracker) pauseResident(ctx context.Context, i core.Instance, intent
 	if record.FreezeKey != intent.FreezeKey || record.OperationKey != intent.OperationKey {
 		return errors.New("pause redelivery differs from the accepted operation")
 	}
+	drives, _ := ctx.Value(fcVolumeDrivesKey{}).([]FCVolumeDrive)
 	if record.Phase == "freeze-intent" {
 		// Freeze is idempotent in envd; redelivery after a lost ACK is safe.
 		if err = f.w.freeze(ctx, i); err != nil {
 			return err
 		}
+		record.Phase = "pause-intent"
+		if len(drives) != 0 {
+			record.Phase = "sync-volumes-intent"
+		}
+		if err = f.w.writeSuspension(i, record); err != nil {
+			return err
+		}
+	}
+	if record.Phase == "sync-volumes-intent" {
+		// The workload is frozen, but envd is still running. Sync may be
+		// replayed until pause-intent is durable; never access the guest
+		// after that, since PATCH /vm may already have landed.
+		syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+		syncErr := f.SyncGuestVolumeDrives(syncCtx, i, drives)
+		syncCancel()
+		if syncErr != nil && ctx.Err() != nil {
+			// Preserve sync intent for redelivery. Only a guest failure or
+			// the shorter sync deadline can degrade a still-live pause.
+			return ctx.Err()
+		}
+		record.VolumesSynced = len(drives) != 0 && f.mountGuestVolumes && syncErr == nil
 		record.Phase = "pause-intent"
 		if err = f.w.writeSuspension(i, record); err != nil {
 			return err
@@ -163,6 +186,21 @@ func (f *Firecracker) pauseResident(ctx context.Context, i core.Instance, intent
 		return err
 	}
 	return errors.Join(ctx.Err(), f.validateSuspension(ctx, i))
+}
+
+// ResidentVolumesSynced reports durable freeze-cut evidence for a proven
+// resident pause. The caller must independently prove custody of the VMM.
+func (f *Firecracker) ResidentVolumesSynced(i core.Instance) bool {
+	record, err := f.w.readSuspension(i)
+	if err != nil || record == nil || !record.VolumesSynced {
+		return false
+	}
+	switch record.Phase {
+	case "paused", "capture-intent", "captured":
+		return true
+	default:
+		return false
+	}
 }
 
 func (f *Firecracker) ProveResidentPaused(ctx context.Context, i core.Instance) error {

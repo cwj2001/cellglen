@@ -109,7 +109,7 @@ func (s *Server) handleGuestVolume(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case mount && errors.Is(err, errGuestVolumeSafeRollback):
 		writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
-	case !mount && errors.Is(err, errGuestVolumeBusy):
+	case (!mount || req.RequireExisting) && errors.Is(err, errGuestVolumeBusy):
 		writeJSONError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, errors.ErrUnsupported):
 		writeJSONError(w, http.StatusNotImplemented, err.Error())
@@ -136,6 +136,7 @@ func decodeGuestVolumeRequest(body io.Reader) (guestvolume.Request, error) {
 		sizeField
 		readOnlyField
 		resumeField
+		requireExistingField
 		required = deviceField | pathField | sizeField | readOnlyField
 	)
 	var seen int
@@ -169,6 +170,9 @@ func decodeGuestVolumeRequest(body io.Reader) (guestvolume.Request, error) {
 		case "resumeExisting":
 			field = resumeField
 			req.ResumeExisting, ok = value.(bool)
+		case "requireExisting":
+			field = requireExistingField
+			req.RequireExisting, ok = value.(bool)
 		}
 		if !ok || seen&field != 0 {
 			return req, errGuestVolumeJSON
@@ -191,6 +195,8 @@ func validGuestVolumeRequest(req guestvolume.Request, mount bool) bool {
 	const prefix = "/dev/vd"
 	return len(req.Device) == len(prefix)+1 && req.Device[:len(prefix)] == prefix &&
 		req.Device[len(prefix)] >= 'b' && req.Device[len(prefix)] <= 'z' &&
-		req.SizeBytes >= 0 && req.SizeBytes%512 == 0 && (mount || !req.ResumeExisting) &&
+		req.SizeBytes >= 0 && req.SizeBytes%512 == 0 &&
+		(mount || !req.ResumeExisting && !req.RequireExisting) &&
+		!(req.ResumeExisting && req.RequireExisting) &&
 		guestvolume.ValidateMountPath(req.MountPath) == nil
 }

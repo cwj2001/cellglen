@@ -1144,6 +1144,19 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		return
 	}
 	drives, _ := ctx.Value(fcVolumeDrivesKey{}).([]FCVolumeDrive)
+	mountVolumes := len(drives) > 0 && f.mountGuestVolumes
+	mountMode := VolumeMountModeFromContext(ctx)
+	switch {
+	case mountMode == MountRequireExisting:
+		if snap == nil || cold || cont != nil || !mountVolumes {
+			err = errors.New("verifying existing volume mounts requires a memory fork with guest volume mounts enabled and staged drives")
+			return
+		}
+	case cont != nil && !cold:
+		mountMode = MountResumeExisting
+	default:
+		mountMode = MountFresh
+	}
 	var volumePaths []string
 	if len(drives) > 0 {
 		if drives, err = ValidateFCVolumeDrives(drives); err != nil {
@@ -1515,7 +1528,9 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	}
 	// A same-slot replacement is still frozen. Until thaw dispatch, failure
 	// must retire both the new run and the slot inherited from the old one.
-	retain = retained == nil && len(specs) == 0
+	// A strict restore must likewise retire a guest that cannot verify its
+	// mounts, so its adopted leases can return to suspended custody.
+	retain = retained == nil && len(specs) == 0 && mountMode != MountRequireExisting
 	uid, e := processUID(run.PID)
 	if e != nil {
 		err = e
@@ -1593,7 +1608,6 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	}
 	// Mounts and storage refresh use the captured token while frozen. S3
 	// refresh can remount the dataset, so establish networking first.
-	mountVolumes := len(drives) > 0 && f.mountGuestVolumes
 	restoreV1 := snap != nil && healthWait.restoreBootstrapCap == "restore-v1"
 	inlineRestoreNet := restoreV1 && nativeGuestNet && !mountVolumes && i.StorageMode == "none"
 	if !airGapped && !inlineRestoreNet && (!nativeGuestNet || !initRes.guestNetworkApplied) {
@@ -1602,7 +1616,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 	}
 	if mountVolumes {
-		if err = f.MountGuestVolumeDrives(ctx, healthIdentity, drives, cont != nil); err != nil {
+		if err = f.MountGuestVolumeDrives(ctx, healthIdentity, drives, mountMode); err != nil {
 			return
 		}
 	}

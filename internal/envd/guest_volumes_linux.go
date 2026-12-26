@@ -378,7 +378,7 @@ func (v linuxGuestVolumes) mountVolume(ctx context.Context, req guestvolume.Requ
 
 func (v linuxGuestVolumes) mountGuestVolumeDevice(ctx, waitCtx context.Context, root string, req guestvolume.Request, dev guestVolumeDevice) (result error) {
 	defer func() {
-		if result != nil {
+		if result != nil && !req.RequireExisting {
 			if err := v.flushIdleDevice(dev, nil); err == nil {
 				result = errors.Join(errGuestVolumeSafeRollback, result)
 			} else {
@@ -390,14 +390,28 @@ func (v linuxGuestVolumes) mountGuestVolumeDevice(ctx, waitCtx context.Context, 
 		return fmt.Errorf("wait for guest volume capacity: %w", err)
 	}
 
-	p, err := pinGuestVolumeTarget(root, req.MountPath, true)
+	p, err := pinGuestVolumeTarget(root, req.MountPath, !req.RequireExisting)
 	if err != nil {
+		if req.RequireExisting && (errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP)) {
+			return errGuestVolumeBusy
+		}
 		return fmt.Errorf("open guest volume target: %w", err)
 	}
 	defer p.close()
 	mounts, err := v.inspect(req.MountPath, dev.number)
 	if err != nil {
 		return err
+	}
+	if req.RequireExisting {
+		if mounts.hasSubmount {
+			return errGuestVolumeBusy
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// In strict mode a missing or conflicting mount is terminal. Never
+		// fall through to mount, change block mode, or attempt rollback.
+		return v.verifyGuestVolumeMode(dev, p.target, mounts, req.ReadOnly)
 	}
 	if mounts.targetCount != 0 || mounts.deviceCount != 0 {
 		if req.ResumeExisting {
@@ -444,7 +458,7 @@ func (v linuxGuestVolumes) verifyGuestVolumeMode(dev guestVolumeDevice, target i
 		return err
 	}
 	if readOnly && !mounts.readOnly || !readOnly && !mounts.writable {
-		return errors.New("guest volume mount mode does not match request")
+		return fmt.Errorf("%w: guest volume mount mode does not match request", errGuestVolumeBusy)
 	}
 	fd, err := v.openBlock(fdPath(dev.fd), unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -456,7 +470,7 @@ func (v linuxGuestVolumes) verifyGuestVolumeMode(dev guestVolumeDevice, target i
 		return err
 	}
 	if (mode != 0) != readOnly {
-		return errors.New("guest volume block mode does not match request")
+		return fmt.Errorf("%w: guest volume block mode does not match request", errGuestVolumeBusy)
 	}
 	return nil
 }

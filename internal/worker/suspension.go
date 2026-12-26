@@ -68,6 +68,7 @@ type suspensionWitness struct {
 	FreezeKey        string                           `json:"freezeKey"`
 	OperationKey     string                           `json:"operationKey"`
 	FrozenEnvdSHA256 string                           `json:"frozenEnvdSHA256,omitempty"`
+	VolumesSynced    bool                             `json:"volumesSynced,omitempty"`
 	SharedDirs       []firecracker.SharedDirMountSpec `json:"sharedDirs,omitempty"`
 	SharedFSSlot     int                              `json:"sharedFSSlot,omitempty"`
 }

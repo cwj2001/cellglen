@@ -147,6 +147,78 @@ func TestFCReadOnlyVolumeContinuations(t *testing.T) {
 	check(3)
 }
 
+func TestFCMemoryForkVolumeMountModes(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mode        VolumeMountMode
+		guestMounts bool
+		withDrives  bool
+		oldGuest    bool
+	}{
+		{name: "new-drives", guestMounts: true, withDrives: true},
+		{name: "adopted-drives", mode: MountRequireExisting, guestMounts: true, withDrives: true},
+		{name: "old-guest-rejects-strict", mode: MountRequireExisting, guestMounts: true, withDrives: true, oldGuest: true},
+		{name: "strict-with-mounting-disabled", mode: MountRequireExisting, withDrives: true},
+		{name: "strict-with-no-drives", mode: MountRequireExisting, guestMounts: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _, i := fcCycleFixture(t)
+			f.validatedTemplate.VolumeSlots = 2
+			snap, _ := fcHibernate(t, f, i, "sleep")
+			f.SetGuestVolumeMounts(tc.guestMounts)
+			i.AccessToken = strings.Repeat("b", 64)
+			drive := FCVolumeDrive{VolumeID: "cache", HostPath: "/images/cache", Slot: 1, ReadOnly: true, SizeBytes: 8 << 20}
+			ctx := WithVolumeMountMode(t.Context(), tc.mode)
+			if tc.withDrives {
+				ctx = WithVolumeDrives(ctx, []FCVolumeDrive{drive})
+			}
+			var mounts, thaws int
+			next := f.w.client.Transport
+			f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case guestvolume.MountPath:
+					mounts++
+					defer r.Body.Close()
+					req, err := decodeFCGuestVolumeRequest(r, snap.AccessToken)
+					fcMust(t, err)
+					want := guestvolume.Request{Device: "/dev/vdc", MountPath: "/workspace", ReadOnly: true, SizeBytes: drive.SizeBytes, RequireExisting: tc.mode == MountRequireExisting}
+					if req != want {
+						t.Fatalf("memory fork request = %+v; want %+v", req, want)
+					}
+					status := http.StatusNoContent
+					if tc.oldGuest {
+						status = http.StatusBadRequest
+					}
+					return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+				case "/unfreeze":
+					thaws++
+				}
+				return next.RoundTrip(r)
+			})
+			_, err := f.Restore(ctx, i, core.Storage{}, snap)
+			switch {
+			case !tc.guestMounts || !tc.withDrives:
+				var startup *StartupError
+				if !errors.As(err, &startup) || startup.NativeStarted() || mounts != 0 || thaws != 0 {
+					t.Fatalf("unsafe strict setup reached native or guest: mounts=%d thaws=%d error=%v", mounts, thaws, err)
+				}
+			case tc.oldGuest:
+				var startup *StartupError
+				if !errors.As(err, &startup) || !startup.CleanupComplete() ||
+					!errors.Is(err, fcGuestVolumeStatus(http.StatusBadRequest)) || mounts != 1 || thaws != 0 {
+					t.Fatalf("old guest rejection was bypassed: mounts=%d thaws=%d error=%v", mounts, thaws, err)
+				}
+				fcMust(t, f.ProveInstanceAbsent(ctx, i.ID))
+			default:
+				if err != nil || mounts != 1 || thaws != 1 {
+					t.Fatalf("memory fork mounts=%d thaws=%d error=%v", mounts, thaws, err)
+				}
+				fcMust(t, f.Remove(ctx, i))
+			}
+		})
+	}
+}
+
 func TestFCSharedDriveSurvivesTemplateAndSnapshotRemoval(t *testing.T) {
 	ctx := t.Context()
 	f, cycle, i := fcCycleFixture(t)
@@ -402,7 +474,7 @@ func TestFCGuestVolumeDrives(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		unmount        bool
-		resume         bool
+		mode           VolumeMountMode
 		readOnlyStatus int
 		wantErr        string
 		want           []call
@@ -413,8 +485,14 @@ func TestFCGuestVolumeDrives(t *testing.T) {
 		{name: "mount stops after rejection", readOnlyStatus: http.StatusUnprocessableEntity, wantErr: "HTTP 422", want: []call{
 			{guestvolume.MountPath, first}, {guestvolume.MountPath, second},
 		}},
-		{name: "resume carries existing mount intent", resume: true, readOnlyStatus: http.StatusNoContent, want: []call{
+		{name: "resume carries existing mount intent", mode: MountResumeExisting, readOnlyStatus: http.StatusNoContent, want: []call{
 			{guestvolume.MountPath, first}, {guestvolume.MountPath, second}, {guestvolume.MountPath, third},
+		}},
+		{name: "strict verification in slot order", mode: MountRequireExisting, readOnlyStatus: http.StatusNoContent, want: []call{
+			{guestvolume.MountPath, first}, {guestvolume.MountPath, second}, {guestvolume.MountPath, third},
+		}},
+		{name: "strict verification never retries without flag", mode: MountRequireExisting, readOnlyStatus: http.StatusBadRequest, wantErr: "HTTP 400", want: []call{
+			{guestvolume.MountPath, first}, {guestvolume.MountPath, second},
 		}},
 		{name: "unmount continues in reverse after busy", unmount: true, readOnlyStatus: http.StatusConflict, wantErr: "HTTP 409", want: []call{
 			{guestvolume.UnmountPath, third}, {guestvolume.UnmountPath, second}, {guestvolume.UnmountPath, first},
@@ -436,11 +514,12 @@ func TestFCGuestVolumeDrives(t *testing.T) {
 				f.SetGuestVolumeMounts(false)
 				fcMust(t, f.UnmountGuestVolumeDrives(t.Context(), i, drives))
 			} else {
-				err = f.MountGuestVolumeDrives(t.Context(), i, drives, tc.resume)
-				fcMust(t, f.MountGuestVolumeDrives(t.Context(), i, nil, tc.resume))
+				err = f.MountGuestVolumeDrives(t.Context(), i, drives, tc.mode)
+				fcMust(t, f.MountGuestVolumeDrives(t.Context(), i, nil, tc.mode))
 			}
 			for j := range tc.want {
-				tc.want[j].req.ResumeExisting = tc.resume
+				tc.want[j].req.ResumeExisting = tc.mode == MountResumeExisting
+				tc.want[j].req.RequireExisting = tc.mode == MountRequireExisting
 			}
 			if (err != nil) != (tc.wantErr != "") || err != nil && !strings.Contains(err.Error(), tc.wantErr) ||
 				!reflect.DeepEqual(calls, tc.want) {
