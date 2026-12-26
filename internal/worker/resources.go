@@ -571,8 +571,7 @@ func openNodeResources(c NodeResourceConfig, reader resourceReader, cadence time
 	n.db = db
 	n.lock = lock
 	if n.runtimeCPU != nil {
-		n.runtimeCPU.authority, err = n.runtimeCPUAuthorityReceipt()
-		if err != nil {
+		if err = n.pinRuntimeCPUAuthority(); err != nil {
 			db.Close()
 			return fail(err)
 		}
@@ -624,6 +623,11 @@ type policyDB interface {
 // policy replacements and commitment reads share one snapshot and commit.
 // A later rejection (including an over-budget cache) rolls back every policy.
 func (n *NodeResources) withPolicyTx(apply func(*sql.Tx) error) error {
+	// Policy transactions run only during exclusive open. Do not cache a
+	// proof from the transaction: a later policy check must see its outcome.
+	if n.runtimeCPU != nil {
+		n.runtimeCPU.policyVerified.Store(false)
+	}
 	tx, err := n.db.Begin()
 	if err != nil {
 		return err
@@ -1675,21 +1679,12 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 // the same transaction. An empty owner denotes the claim's own reservation.
 func (n *NodeResources) removeResident(ctx context.Context, sid, owner string) (residentReservation, error) {
 	var r residentReservation
+	var retired *retiredRuntimeCPURun
 	if n.runtimeCPU != nil {
-		if owner != "" {
-			var actual string
-			err := n.readHandle().QueryRow("SELECT owner FROM resident WHERE sid=?", sid).Scan(&actual)
-			if errors.Is(err, sql.ErrNoRows) {
-				return r, nil
-			}
-			if err != nil {
-				return r, err
-			}
-			if actual != owner {
-				return r, errResidentOwner
-			}
-		}
-		if err := n.retireRuntimeCPURun(sid); err != nil {
+		var exists bool
+		var err error
+		retired, exists, err = n.prepareRetireRuntimeCPURunForDelete(ctx, sid, owner)
+		if err != nil || !exists {
 			return r, err
 		}
 	}
@@ -1697,6 +1692,9 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string) (
 		var actual string
 		err := tx.QueryRow("SELECT owner,charged FROM resident WHERE sid=?", sid).Scan(&actual, &r.charge)
 		if errors.Is(err, sql.ErrNoRows) {
+			if retired != nil {
+				return errRuntimeCPUDeleteReceiptChanged
+			}
 			return nil
 		}
 		if err != nil {
@@ -1704,6 +1702,19 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string) (
 		}
 		if owner != "" && actual != owner {
 			return errResidentOwner
+		}
+		if retired != nil {
+			result, err := tx.Exec("DELETE FROM runtime_cpu_run WHERE sid=? AND operation=? AND receipt=?", sid, retired.operation, retired.encoded)
+			if err != nil {
+				return err
+			}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected != 1 {
+				return errRuntimeCPUDeleteReceiptChanged
+			}
 		}
 		if n.cfg.Disk != nil {
 			err = tx.QueryRow("SELECT disk_bytes,disk_inodes,allocated_bytes,allocated_inodes FROM disk_resident WHERE sid=?", sid).
@@ -1723,6 +1734,19 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string) (
 		_, err = tx.Exec("DELETE FROM resident WHERE sid=?", sid)
 		return err
 	})
+	if errors.Is(err, errRuntimeCPUDeleteReceiptChanged) {
+		return r, n.runtimeCPUUnknown(sid, err)
+	}
+	if err == nil && retired != nil && retired.run != nil {
+		n.mu.Lock()
+		delete(n.runtimeCPU.runs, sid)
+		n.mu.Unlock()
+		// The promise is already durably gone. A close error cannot undo
+		// the settlement or prevent the caller from refunding the debits.
+		if closeErr := retired.run.Close(); closeErr != nil {
+			slog.Warn("close retired runtime CPU custody", "error", closeErr)
+		}
+	}
 	return r, err
 }
 

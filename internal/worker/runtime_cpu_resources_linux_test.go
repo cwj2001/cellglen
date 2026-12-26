@@ -142,8 +142,7 @@ func runtimeCPUSQLAuthority(t *testing.T, dir string) *NodeResources {
 		runtimeCPU: &runtimeCPUResources{root: &RuntimeCPURoot{}, receipt: RuntimeCPUReceipt{BootID: "12345678-1234-4234-8234-123456789abc", RootPath: "/delegated/workloads", Root: RuntimeCPUDirectoryIdentity{Device: 20, Inode: 30}, ParentLimit: RuntimeCPULimit{QuotaUS: 400000, PeriodUS: 100000}}, runs: make(map[string]*RuntimeCPURun)},
 	}
 	n.lock = lock
-	n.runtimeCPU.authority, err = n.runtimeCPUAuthorityReceipt()
-	if err != nil {
+	if err = n.pinRuntimeCPUAuthority(); err != nil {
 		lock.Close()
 		db.Close()
 		t.Fatal(err)
@@ -780,28 +779,39 @@ func TestRuntimeCPUOriginalPendingIntentSurvivesRestartWithoutAdoption(t *testin
 func runtimeCPURetirementClaim(t *testing.T, disk bool) (*StartupClaim, *RuntimeCPURun, string) {
 	t.Helper()
 	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
-	root, path, id := runtimeCPUTestRoot(t)
+	_, path, id := runtimeCPUTestRoot(t)
 	n.cfg.RuntimeCPU.Root = path
 	n.runtimeCPU.receipt.RootPath, n.runtimeCPU.receipt.Root = path, id
 	n.cfg.MemoryPolicy, n.cfg.StartupMemoryPercent = MeasuredHeadroom, 25
 	n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memory: 16 << 30, memoryTotal: 32 << 30}
 	runtimeCPUEnrollSQL(t, n)
-	var diskBytes, inodes int64
 	if disk {
 		n.cfg.Disk, n.frame.disk = testDiskConfig(path), testDiskFrame()
 		_, err := n.db.Exec("CREATE TABLE " + diskResidentDefinition)
 		fcMust(t, err)
+	}
+	return runtimeCPURetirementClaimForSID(t, n, "retiring")
+}
+
+func runtimeCPURetirementClaimForSID(t *testing.T, n *NodeResources, sid string) (*StartupClaim, *RuntimeCPURun, string) {
+	t.Helper()
+	var diskBytes, inodes int64
+	if n.cfg.Disk != nil {
 		diskBytes, inodes = 1<<30, n.cfg.Disk.PerSandboxHostInodes
 	}
-	claim, err := n.AcquireWithDisk(t.Context(), "retiring", "/owned/home", 1000, 1<<30, diskBytes, inodes)
+	claim, err := n.AcquireWithDisk(t.Context(), sid, "/owned/home", 1000, 1<<30, diskBytes, inodes)
 	fcMust(t, err)
 	receipt := runtimeCPUSQLIntent(t, n, claim.sid)
 	encoded, err := runtimeCPUEncodeReceipt(receipt)
 	fcMust(t, err)
-	child := filepath.Join(path, receipt.Spec.Name)
+	child := filepath.Join(receipt.RootPath, receipt.Spec.Name)
 	fcMust(t, os.Mkdir(child, 0700))
 	dir, err := runtimeCPUOpenDirectory(child)
 	fcMust(t, err)
+	t.Cleanup(func() { dir.Close() })
+	root, err := runtimeCPUOpenDirectory(receipt.RootPath)
+	fcMust(t, err)
+	t.Cleanup(func() { root.Close() })
 	receipt.Child, err = runtimeCPUIdentity(dir)
 	fcMust(t, err)
 	receipt.Created, receipt.Configured = true, true
@@ -887,6 +897,258 @@ func TestRuntimeCPUConfirmAbsentBusyRetainsAndRefundsFullCharge(t *testing.T) {
 			t.Fatalf("retry did not refund the full promise: residents=%d receipts=%d committed=%d ledger=%v admission=%+v", residents, receipts, n.committed, n.ledgerErr, a)
 		}
 	})
+}
+
+func TestRuntimeCPUNarrowedRetirePreservesCustody(t *testing.T) {
+	// cgroupfs removes control files with the directory; the fixture's
+	// ordinary files need to be unlinked explicitly at the syscall seam.
+	removeChild := func(fd int, name string) error {
+		for _, control := range []string{"cgroup.procs", "cgroup.events"} {
+			if err := unix.Unlinkat(fd, filepath.Join(name, control), 0); err != nil {
+				return err
+			}
+		}
+		return unix.Unlinkat(fd, name, unix.AT_REMOVEDIR)
+	}
+
+	t.Run("128 concurrent teardowns", func(t *testing.T) {
+		const count = 128
+		claim, run, child := runtimeCPURetirementClaim(t, false)
+		n, owner := claim.node, run.Receipt().Spec.Home
+		var sids [count]string
+		var runs [count]*RuntimeCPURun
+		for i := range sids {
+			if i > 0 {
+				claim, run, child = runtimeCPURetirementClaimForSID(t, n, fmt.Sprintf("retiring-%d", i))
+			}
+			fcMust(t, claim.Finish(true, true))
+			runtimeCPUTestWrite(t, child, "cgroup.events", "populated 0\n")
+			run.removeDir = removeChild
+			sids[i], runs[i] = claim.sid, run
+		}
+		before := n.batcher.Stats()
+		start := make(chan struct{})
+		results := make(chan error, count)
+		for _, sid := range sids {
+			go func() {
+				<-start
+				results <- n.ConfirmAbsent(sid, owner)
+			}()
+		}
+		close(start)
+		for range sids {
+			if err := <-results; err != nil {
+				t.Errorf("concurrent absence: %v", err)
+			}
+		}
+		after := n.batcher.Stats()
+		// Independent teardowns may share a physical commit, but each submits
+		// exactly one batch operation, with no separate receipt write.
+		if ops, commits := after.Ops-before.Ops, after.CommitAttempts-before.CommitAttempts; ops != count || commits == 0 || commits > count {
+			t.Fatalf("teardowns used %d write operations and %d commit attempts", ops, commits)
+		}
+		var remaining int
+		fcMust(t, n.db.QueryRow("SELECT (SELECT count(*) FROM resident)+(SELECT count(*) FROM runtime_cpu_run)").Scan(&remaining))
+		if remaining != 0 || len(n.runtimeCPU.runs) != 0 || n.Status().TrackedResidents != 0 {
+			t.Fatalf("concurrent teardown retained %d rows and %d run handles", remaining, len(n.runtimeCPU.runs))
+		}
+		for i, run := range runs {
+			if !run.Receipt().Retired || run.child != nil || run.root != nil {
+				t.Fatalf("teardown of %s did not close retired custody", sids[i])
+			}
+		}
+	})
+
+	t.Run("failed commit retains the same run for a one-commit retry", func(t *testing.T) {
+		claim, run, child := runtimeCPURetirementClaim(t, true)
+		n, sid, original := claim.node, claim.sid, run.Receipt()
+		owner := original.Spec.Home
+		fcMust(t, claim.Finish(true, false))
+		runtimeCPUTestWrite(t, child, "cgroup.events", "populated 0\n")
+		unlinks := 0
+		run.removeDir = func(fd int, name string) error {
+			unlinks++
+			return removeChild(fd, name)
+		}
+		rebootKey := runtimeCPURebootKey + sid
+		_, err := n.db.Exec("INSERT INTO metadata(key,value) VALUES(?,?)", rebootKey, owner)
+		fcMust(t, err)
+		_, err = n.db.Exec(`CREATE TABLE retire_commit_failure (sid TEXT REFERENCES resident(sid) DEFERRABLE INITIALLY DEFERRED);
+			CREATE TRIGGER fail_retire_commit AFTER DELETE ON resident BEGIN
+				INSERT INTO retire_commit_failure VALUES(OLD.sid);
+			END`)
+		fcMust(t, err)
+
+		before := n.batcher.Stats().CommitAttempts
+		if err = n.ConfirmAbsent(sid, "/not-the-owner"); !errors.Is(err, errResidentOwner) || unlinks != 0 || n.batcher.Stats().CommitAttempts != before {
+			t.Fatalf("wrong owner reached retirement: err=%v unlinks=%d", err, unlinks)
+		}
+		err = n.ConfirmAbsent(sid, owner)
+		if err == nil || !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") || unlinks != 1 || n.batcher.Stats().CommitAttempts != before+1 {
+			t.Fatalf("expected one failed commit after unlink: err=%v unlinks=%d commits=%d", err, unlinks, n.batcher.Stats().CommitAttempts-before)
+		}
+		record, err := n.readRuntimeCPURun(sid)
+		fcMust(t, err)
+		var rows int
+		query := `SELECT (SELECT count(*) FROM resident WHERE sid=?)+(SELECT count(*) FROM runtime_cpu_run WHERE sid=?)
+			+(SELECT count(*) FROM disk_resident WHERE sid=?)+(SELECT count(*) FROM metadata WHERE key=?)`
+		fcMust(t, n.db.QueryRow(query, sid, sid, sid, rebootKey).Scan(&rows))
+		if rows != 4 || record.receipt != original || n.runtimeCPU.runs[sid] != run || !run.Receipt().Retired ||
+			run.child == nil || run.root == nil || n.committed != claim.memory || n.committedDiskBytes != claim.diskBytes || n.committedDiskInodes != claim.diskInodes {
+			t.Fatalf("failed commit lost custody or charge: rows=%d record=%+v status=%+v", rows, record, n.Status())
+		}
+		_, err = n.db.Exec("DROP TRIGGER fail_retire_commit")
+		fcMust(t, err)
+		fcMust(t, n.ConfirmAbsent(sid, owner))
+		fcMust(t, n.db.QueryRow(query, sid, sid, sid, rebootKey).Scan(&rows))
+		if rows != 0 || unlinks != 1 || n.batcher.Stats().CommitAttempts != before+2 || n.runtimeCPU.runs[sid] != nil ||
+			run.child != nil || run.root != nil || n.committed != 0 || n.committedDiskBytes != 0 || n.committedDiskInodes != 0 {
+			t.Fatalf("retired-handle retry did not settle atomically: rows=%d unlinks=%d commits=%d status=%+v", rows, unlinks, n.batcher.Stats().CommitAttempts-before, n.Status())
+		}
+		fcMust(t, n.ConfirmAbsent(sid, owner))
+		if n.batcher.Stats().CommitAttempts != before+2 {
+			t.Fatal("already absent SID submitted another write")
+		}
+	})
+
+	t.Run("claim-owned removal needs no explicit owner", func(t *testing.T) {
+		claim, run, child := runtimeCPURetirementClaim(t, false)
+		runtimeCPUTestWrite(t, child, "cgroup.events", "populated 0\n")
+		run.removeDir = removeChild
+		n := claim.node
+		before := n.batcher.Stats().CommitAttempts
+		fcMust(t, claim.Finish(false, false))
+		if n.batcher.Stats().CommitAttempts != before+1 || !run.Receipt().Retired || n.runtimeCPU.runs[claim.sid] != nil {
+			t.Fatal("claim's own removal did not retire and settle in one commit")
+		}
+	})
+
+	for _, update := range []struct{ name, stmt string }{
+		{"operation", "UPDATE runtime_cpu_run SET operation='tampered' WHERE sid=?"},
+		{"receipt", "UPDATE runtime_cpu_run SET receipt=receipt||' ' WHERE sid=?"},
+	} {
+		t.Run("CAS rejects changed "+update.name, func(t *testing.T) {
+			claim, run, child := runtimeCPURetirementClaim(t, true)
+			n, sid, owner := claim.node, claim.sid, run.Receipt().Spec.Home
+			fcMust(t, claim.Finish(true, true))
+			runtimeCPUTestWrite(t, child, "cgroup.events", "populated 0\n")
+			run.removeDir = func(fd int, name string) error {
+				if err := removeChild(fd, name); err != nil {
+					return err
+				}
+				_, err := n.db.Exec(update.stmt, sid)
+				return err
+			}
+			err := n.ConfirmAbsent(sid, owner)
+			if !errors.Is(err, errRuntimeCPUDeleteReceiptChanged) || n.ledgerErrRecoverable ||
+				n.runtimeCPU.runs[sid] != run || !run.Receipt().Retired || run.child == nil || run.root == nil {
+				t.Fatalf("changed durable %s did not retain and fence the original: %v", update.name, err)
+			}
+			var reason string
+			var charged int64
+			var diskRows, runRows int
+			fcMust(t, n.db.QueryRow(`SELECT reason,charged,(SELECT count(*) FROM disk_resident WHERE sid=r.sid),
+				(SELECT count(*) FROM runtime_cpu_run WHERE sid=r.sid) FROM resident r WHERE sid=?`, sid).
+				Scan(&reason, &charged, &diskRows, &runRows))
+			if reason != runtimeCPUCustodyUnknownReason || charged != 1<<30 || n.committed != charged || diskRows != 1 || runRows != 1 ||
+				n.AdmissionWithDisk(1000, 1<<30, claim.diskBytes, claim.diskInodes).Accepting {
+				t.Fatalf("tampering released the promise: reason=%q charge=%d disk=%d run=%d", reason, charged, diskRows, runRows)
+			}
+		})
+	}
+
+	for _, test := range []struct {
+		name string
+		edit func(*testing.T, *NodeResources)
+		want string
+	}{
+		{"lock replacement", func(t *testing.T, n *NodeResources) {
+			path := filepath.Join(n.cfg.StateDir, "authority.lock")
+			fcMust(t, os.Rename(path, path+"-original"))
+			fcMust(t, os.WriteFile(path, nil, 0600))
+		}, "authority lock identity changed"},
+		{"policy transaction invalidation", func(t *testing.T, n *NodeResources) {
+			fcMust(t, n.withPolicyTx(func(tx *sql.Tx) error {
+				_, err := tx.Exec("UPDATE policy SET cpu_weight=cpu_weight+1")
+				return err
+			}))
+		}, "policy, boot, root identity or parent limit differs"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			claim, run, child := runtimeCPURetirementClaim(t, false)
+			n, sid, owner := claim.node, claim.sid, run.Receipt().Spec.Home
+			fcMust(t, claim.Finish(true, true))
+			fcMust(t, n.verifyRuntimeCPUPolicy())
+			runtimeCPUTestWrite(t, child, "cgroup.events", "populated 0\n")
+			run.removeDir = removeChild
+			test.edit(t, n)
+			if err := n.ConfirmAbsent(sid, owner); err == nil || !strings.Contains(err.Error(), test.want) ||
+				run.Receipt().Retired || n.runtimeCPU.runs[sid] != run || n.committed != 1<<30 {
+				t.Fatalf("cached policy accepted changed custody: %v", err)
+			}
+			_, err := os.Stat(child)
+			fcMust(t, err)
+		})
+	}
+
+	for _, test := range []struct {
+		name   string
+		waited int
+		want   string
+	}{
+		{"root renamed while busy", 2, "root path identity changed"},
+		{"child renamed while busy", 1, "child path identity changed"},
+		{"malformed procs on first busy attempt", 0, "requires empty original cgroup.procs"},
+		{"malformed procs when busy clears", 2, "requires empty original cgroup.procs"},
+		{"malformed events while busy", 1, "requires unpopulated original cgroup.events"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			run, root, child := runtimeCPUTestObservation(t)
+			originalChild := child
+			runtimeCPUTestWrite(t, child, "cgroup.events", "populated 1\n")
+			if test.waited == 0 {
+				runtimeCPUTestWrite(t, child, "cgroup.procs", "+123\n")
+			}
+			now := time.Now()
+			waited := 0
+			removed := false
+			err := run.retire(time.Second, runtimeCPURetirePoll, func() time.Time { return now }, func(wait time.Duration) {
+				now = now.Add(wait)
+				waited++
+				if waited == 2 {
+					runtimeCPUTestWrite(t, originalChild, "cgroup.events", "populated 0\n")
+				}
+				if waited != 1 {
+					return
+				}
+				switch test.name {
+				case "root renamed while busy":
+					moved := root + "-original"
+					fcMust(t, os.Rename(root, moved))
+					t.Cleanup(func() { os.RemoveAll(moved) })
+					fcMust(t, os.Mkdir(root, 0700))
+					originalChild = filepath.Join(moved, filepath.Base(child))
+				case "child renamed while busy":
+					originalChild = child + "-original"
+					fcMust(t, os.Rename(child, originalChild))
+					fcMust(t, os.Mkdir(child, 0700))
+				case "malformed procs when busy clears":
+					runtimeCPUTestWrite(t, child, "cgroup.procs", "+123\n")
+				case "malformed events while busy":
+					runtimeCPUTestWrite(t, child, "cgroup.events", "populated 1\npopulated 0\n")
+				}
+			}, func(int, string) error {
+				removed = true
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), test.want) || errors.Is(err, errRuntimeCPURetireBusy) ||
+				waited != test.waited || removed || run.Receipt().Retired {
+				t.Fatalf("invalid proof reached unlink or was misclassified: waits=%d removed=%v err=%v", waited, removed, err)
+			}
+			_, err = os.Stat(originalChild)
+			fcMust(t, err)
+		})
+	}
 }
 
 func TestRuntimeCPUBeginNativeBusyRetainsFullPromise(t *testing.T) {
