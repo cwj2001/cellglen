@@ -8,10 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path"
+	"regexp"
+	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/minio/minio-go/v7"
 )
 
@@ -65,6 +71,18 @@ const (
 	WorkspaceLeased WorkspaceLeases = "present"
 )
 
+// WorkspaceVolumeRef identifies a captured drive slot and its exact object image.
+type WorkspaceVolumeRef struct {
+	Slot           int    `json:"slot"`
+	VolumeID       string `json:"volumeID"`
+	MountPath      string `json:"mountPath"`
+	ReadOnly       bool   `json:"readOnly,omitempty"`
+	ManifestKey    string `json:"manifestKey"`
+	ManifestSHA256 string `json:"manifestSHA256"`
+	ImageSHA256    string `json:"imageSHA256"`
+	SizeBytes      int64  `json:"sizeBytes"`
+}
+
 // ForkSpec serializes captured secrets. Origin is audit identity, not execution
 // permission. Version 4 adds immutable egress to the version 3 observation.
 type ForkSpec struct {
@@ -84,6 +102,7 @@ type ForkSpec struct {
 	EnvdObservation     core.EnvdObservation    `json:"envdObservation,omitzero"`
 	Egress              *egress.Captured        `json:"egress,omitempty"`
 	WorkspaceLeases     WorkspaceLeases         `json:"-"`
+	WorkspaceVolumes    []WorkspaceVolumeRef    `json:"-"`
 	RequiredLabels      map[string]string       `json:"-"`
 	RequiredExpressions []core.LabelRequirement `json:"-"`
 }
@@ -107,16 +126,62 @@ type captureSpecV2 struct {
 	Fork            forkFields      `json:"fork"`
 }
 
+// V3 also pins the object images required to restore the captured drives.
+type captureSpecV3 struct {
+	CaptureVersion   int                  `json:"captureVersion"`
+	WorkspaceLeases  WorkspaceLeases      `json:"workspaceLeases"`
+	Placement        core.Placement       `json:"placement,omitzero"`
+	WorkspaceVolumes []WorkspaceVolumeRef `json:"workspaceVolumes"`
+	Fork             forkFields           `json:"fork"`
+}
+
 func (s ForkSpec) Placement() core.Placement {
 	return core.Placement{Labels: s.RequiredLabels, Expressions: s.RequiredExpressions}
 }
 
 func (s ForkSpec) validCaptureMetadata() bool {
 	if s.Version != 4 {
-		return s.WorkspaceLeases == "" && s.Placement().IsZero()
+		return s.WorkspaceLeases == "" && s.Placement().IsZero() && len(s.WorkspaceVolumes) == 0
 	}
-	return len(s.RequiredLabels)+len(s.RequiredExpressions) <= core.MaxPlacementConstraints &&
-		(s.WorkspaceLeases == "" || s.WorkspaceLeases == WorkspaceFree || s.WorkspaceLeases == WorkspaceLeased)
+	if len(s.RequiredLabels)+len(s.RequiredExpressions) > core.MaxPlacementConstraints {
+		return false
+	}
+	if len(s.WorkspaceVolumes) == 0 {
+		return s.WorkspaceLeases == "" || s.WorkspaceLeases == WorkspaceFree || s.WorkspaceLeases == WorkspaceLeased
+	}
+	return s.WorkspaceLeases == WorkspaceLeased && validWorkspaceVolumes(s.WorkspaceVolumes)
+}
+
+func validWorkspaceVolumes(refs []WorkspaceVolumeRef) bool {
+	if len(refs) > volumes.MaxVolumesPerSandbox {
+		return false
+	}
+	var mounts [volumes.MaxVolumesPerSandbox]volumes.VolumeMountSpec
+	lastSlot := -1
+	for i, ref := range refs {
+		if ref.Slot <= lastSlot || ref.Slot >= len(mounts) || ref.MountPath == "" ||
+			!sha256Hex.MatchString(ref.ManifestSHA256) || !sha256Hex.MatchString(ref.ImageSHA256) ||
+			ref.SizeBytes <= 0 || ref.SizeBytes%(1<<20) != 0 || volumes.ValidateSizeMiB(ref.SizeBytes>>20) != nil ||
+			!validWorkspaceManifestKey(ref.ManifestKey, ref.VolumeID) {
+			return false
+		}
+		lastSlot = ref.Slot
+		mounts[i] = volumes.VolumeMountSpec{VolumeID: ref.VolumeID, MountPath: ref.MountPath, ReadOnly: ref.ReadOnly}
+	}
+	_, err := volumes.ValidateVolumeMounts(mounts[:len(refs)])
+	return err == nil
+}
+
+var workspaceManifestName = regexp.MustCompile(`^[0-9]{20}-[0-9]{20}\.json$`)
+
+func validWorkspaceManifestKey(key, volumeID string) bool {
+	if len(key) > 512 || !utf8.ValidString(key) || strings.HasPrefix(key, "/") || strings.Contains(key, "..") ||
+		strings.ContainsRune(key, '\\') || strings.ContainsFunc(key, unicode.IsControl) || path.Clean(key) != key {
+		return false
+	}
+	dir, name := path.Split(key)
+	suffix := "volumes/" + volumeID + "/manifests/"
+	return (dir == suffix || strings.HasSuffix(dir, "/"+suffix)) && workspaceManifestName.MatchString(name)
 }
 
 // The historical shape is frozen: adding fields to ForkSpec cannot authorize
@@ -144,7 +209,11 @@ func (s ForkSpec) MarshalJSON() ([]byte, error) {
 	if s.Version < 3 && !s.EnvdObservation.IsZero() || !s.validCaptureMetadata() {
 		return nil, ErrCorrupt
 	}
-	if placement := s.Placement(); !placement.IsZero() {
+	placement := s.Placement()
+	if len(s.WorkspaceVolumes) != 0 {
+		return json.Marshal(captureSpecV3{3, s.WorkspaceLeases, placement, s.WorkspaceVolumes, forkFields(s)})
+	}
+	if !placement.IsZero() {
 		return json.Marshal(captureSpecV2{2, s.WorkspaceLeases, placement, forkFields(s)})
 	}
 	if s.WorkspaceLeases != "" {
@@ -182,10 +251,21 @@ func forkMembers(data []byte) map[string]json.RawMessage {
 	return members
 }
 
+// A weaker spelling, a duplicate field, or an explicit omitted value must
+// not become new immutable metadata after decode and re-encode.
+func decodeCanonicalCaptureField(raw json.RawMessage, target any) bool {
+	if decodeStrict(raw, target) != nil {
+		return false
+	}
+	canonical, err := json.Marshal(target)
+	return err == nil && bytes.Equal(raw, canonical)
+}
+
 func (s *ForkSpec) UnmarshalJSON(data []byte) error {
 	members := forkMembers(data)
 	var leases WorkspaceLeases
 	var placement core.Placement
+	var refs []WorkspaceVolumeRef
 	if captureVersion, ok := members["captureVersion"]; ok {
 		if raw := members["workspaceLeases"]; bytes.Equal(raw, []byte("null")) || json.Unmarshal(raw, &leases) != nil {
 			return ErrCorrupt
@@ -196,14 +276,18 @@ func (s *ForkSpec) UnmarshalJSON(data []byte) error {
 				return ErrCorrupt
 			}
 		case "2":
-			raw := members["placement"]
-			if len(members) != 4 || decodeStrict(raw, &placement) != nil || placement.IsZero() {
+			if len(members) != 4 || !decodeCanonicalCaptureField(members["placement"], &placement) || placement.IsZero() {
 				return ErrCorrupt
 			}
-			// Do not allow duplicate or differently cased fields to weaken
-			// a constraint during a decode/re-encode of the immutable spec.
-			canonical, err := json.Marshal(placement)
-			if err != nil || !bytes.Equal(raw, canonical) {
+		case "3":
+			if raw, present := members["placement"]; present {
+				if len(members) != 5 || !decodeCanonicalCaptureField(raw, &placement) || placement.IsZero() {
+					return ErrCorrupt
+				}
+			} else if len(members) != 4 {
+				return ErrCorrupt
+			}
+			if !decodeCanonicalCaptureField(members["workspaceVolumes"], &refs) || len(refs) == 0 {
 				return ErrCorrupt
 			}
 		default:
@@ -244,6 +328,7 @@ func (s *ForkSpec) UnmarshalJSON(data []byte) error {
 		}
 	}
 	decoded.WorkspaceLeases = leases
+	decoded.WorkspaceVolumes = refs
 	decoded.RequiredLabels, decoded.RequiredExpressions = placement.Labels, placement.Expressions
 	if !validSpec(decoded) {
 		return ErrCorrupt
