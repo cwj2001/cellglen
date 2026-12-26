@@ -51,7 +51,9 @@ func (a *Agent) validateRuntimeTelemetry(c Config) error {
 func (a *Agent) prepareRuntimeTelemetry(old, next *Config) (commit, abort func(), err error) {
 	p := &a.runtimePolicy
 	otlpChanged := !reflect.DeepEqual(old.OTLP, next.OTLP)
-	sinkChanged := !reflect.DeepEqual(old.EventSink, next.EventSink)
+	// Colocated mode with no node-level EventSink config delegates eventSink lifecycle
+	// to the embedding controller (which installs and reloads a.SetEventSink directly).
+	sinkChanged := !reflect.DeepEqual(old.EventSink, next.EventSink) && !(a.local && a.cfg.EventSink == nil)
 	metricsChanged := !reflect.DeepEqual(old.SandboxMetrics, next.SandboxMetrics)
 	var collector *observability.OTLPExporter
 	var events *observability.AsyncEventSink

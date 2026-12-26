@@ -10,7 +10,10 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/controlstreams"
+	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 func controllerOutboxReceiver(t *testing.T, status int) (string, <-chan []observability.RuntimeEvent) {
@@ -193,4 +196,79 @@ func TestControllerOutboxReloadAbortThenCommitReplaysPending(t *testing.T) {
 	commit()
 	committed = true
 	awaitControllerOutboxIDs(t, newBatches, "pending-a", "pending-b")
+}
+
+func TestColocatedLocalNodeKeepsControllerOutboxAcrossStreamPolicy(t *testing.T) {
+	oldURL, oldBatches := controllerOutboxReceiver(t, http.StatusNoContent)
+	newURL, newBatches := controllerOutboxReceiver(t, http.StatusNoContent)
+	cfg := registryControllerConfig(t, newControllerCA(t))
+	dir := filepath.Join(t.TempDir(), "outbox")
+	cfg.EventSink = &EventSinkConfig{HTTPEndpoint: oldURL, OutboxDir: dir}
+	app, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { app.Close() })
+
+	resources, err := worker.NewNodeResourcesWithObservationSource(
+		worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "pool"), MemoryPoolBytes: 1 << 30},
+		newControllerResourceObservations(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resources.Close() })
+	engine := &controllerStateEngine{cfg: cfg.Worker, live: map[string]core.Instance{}, version: "test"}
+	svc, err := nodeagent.NewLocal(nodeagent.Config{
+		ID:                           "local",
+		StateDir:                     filepath.Join(t.TempDir(), "execution"),
+		ClusterID:                    cfg.ClusterID,
+		ControllerIdentity:           cfg.ControllerIdentity,
+		TemplateID:                   cfg.TemplateID,
+		Worker:                       cfg.Worker,
+		PortMin:                      42000,
+		PortMax:                      42000,
+		MaxInstances:                 1,
+		MaxSnapshots:                 4,
+		ManagementBodyTimeoutSeconds: 2,
+	}, engine, resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { svc.Close() })
+	agent := svc.(*nodeagent.Agent)
+	app.wireEmbeddedEvents(agent)
+	app.router.mu.Lock()
+	n := &executionNode{config: core.NodeConfig{ID: "local", TemplateID: cfg.TemplateID, MaxInstances: 1, PortMin: 42000, PortMax: 42000}, service: agent}
+	app.router.byID["local"] = n
+	app.router.mu.Unlock()
+
+	publish := func(sink string) {
+		t.Helper()
+		body := `{"schemaVersion":1,"clusterId":"test","scope":{"kind":"cluster"},"observability":{"eventSink":` + sink + `}}`
+		resp := day2Request(app, http.MethodPost, "/internal/admin/policy", body, "test-key")
+		if resp.Code != http.StatusCreated {
+			t.Fatalf("publish %s: status %d: %s", sink, resp.Code, resp.Body)
+		}
+	}
+
+	// Omitting httpEndpoint must keep the controller-injected durable outbox sink on the local node.
+	publish(`{"batchSize":1,"queueSize":16}`)
+	if agent.EventSink() == nil || agent.EventSink() != app.currentSink() {
+		t.Fatalf("local agent sink clobbered on tuning-only stream policy: got %p want %p", agent.EventSink(), app.currentSink())
+	}
+	if !agent.EventSink().Emit(observability.RuntimeEvent{Type: observability.EventSandboxCreated, EventID: "local-tuned", SandboxID: "local-tuned"}) {
+		t.Fatal("emit on local agent sink failed")
+	}
+	awaitControllerOutboxIDs(t, oldBatches, "local-tuned")
+
+	// Changing httpEndpoint must update the shared controller durable outbox sink without replacing it with a non-outbox sink.
+	publish(`{"httpEndpoint":"` + newURL + `"}`)
+	if agent.EventSink() == nil || agent.EventSink() != app.currentSink() {
+		t.Fatalf("local agent sink diverged on endpoint stream policy: got %p want %p", agent.EventSink(), app.currentSink())
+	}
+	if !agent.EventSink().Emit(observability.RuntimeEvent{Type: observability.EventSandboxCreated, EventID: "local-repointed", SandboxID: "local-repointed"}) {
+		t.Fatal("emit on local agent sink failed")
+	}
+	awaitControllerOutboxIDs(t, newBatches, "local-repointed")
 }
