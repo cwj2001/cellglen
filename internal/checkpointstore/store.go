@@ -208,6 +208,12 @@ func boundedSpec(spec ForkSpec) bool {
 			return false
 		}
 	}
+	for _, ref := range spec.WorkspaceVolumes {
+		if !consume(ref.VolumeID) || !consume(ref.MountPath) || !consume(ref.ManifestKey) ||
+			!consume(ref.ManifestSHA256) || !consume(ref.ImageSHA256) {
+			return false
+		}
+	}
 	for _, expression := range spec.RequiredExpressions {
 		if !consume(expression.Key) || !consume(expression.Operator) {
 			return false
