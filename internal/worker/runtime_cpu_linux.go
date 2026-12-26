@@ -434,8 +434,8 @@ func (r *RuntimeCPURun) retire(timeout, poll time.Duration, now func() time.Time
 		}
 	}
 	deadline := now().Add(timeout)
-	for {
-		retry, err := r.retireAttempt(removeDir)
+	for attempt := 0; ; attempt++ {
+		retry, err := r.retireAttempt(attempt, removeDir)
 		if err == nil {
 			r.receipt.Retired = true
 			r.receipt.Configured = false
@@ -456,7 +456,24 @@ func (r *RuntimeCPURun) retire(timeout, poll time.Duration, now func() time.Time
 	}
 }
 
-func (r *RuntimeCPURun) retireAttempt(removeDir func(int, string) error) (bool, error) {
+func (r *RuntimeCPURun) retireAttempt(attempt int, removeDir func(int, string) error) (retry bool, err error) {
+	if attempt > 0 {
+		// While the kernel is still draining, prove retained descriptor
+		// custody but don't walk the root path or read cgroup.procs.
+		if err := r.verifyPinned(); err != nil {
+			return false, err
+		}
+		populated, err := r.retirementPopulated()
+		if err != nil {
+			return false, err
+		}
+		if populated {
+			return true, errRuntimeCPURetirePopulated
+		}
+	}
+
+	// Always validate both control files on the first attempt, even if busy.
+	// A later empty observation also takes this full proof before unlinking.
 	if err := r.verify(); err != nil {
 		return false, err
 	}
@@ -468,20 +485,15 @@ func (r *RuntimeCPURun) retireAttempt(removeDir func(int, string) error) (bool, 
 	if err != nil {
 		return false, errors.New("runtime CPU retirement requires empty original cgroup.procs")
 	}
-	events, err := runtimeCPUReadAt(r.child, "cgroup.events")
+	populated, err := r.retirementPopulated()
 	if err != nil {
 		return false, err
-	}
-	flags, err := runtimeCPUParseCounters(events)
-	populated, ok := flags["populated"]
-	if err != nil || !ok || populated > 1 {
-		return false, errors.New("runtime CPU retirement requires unpopulated original cgroup.events")
 	}
 	if count != 0 {
 		return true, errors.New("runtime CPU retirement requires empty original cgroup.procs")
 	}
-	if populated != 0 {
-		return true, errors.New("runtime CPU retirement requires unpopulated original cgroup.events")
+	if populated {
+		return true, errRuntimeCPURetirePopulated
 	}
 	if err := r.verify(); err != nil {
 		return false, err
@@ -490,6 +502,21 @@ func (r *RuntimeCPURun) retireAttempt(removeDir func(int, string) error) (bool, 
 		return errors.Is(err, unix.EBUSY), fmt.Errorf("retire original runtime CPU child: %w", err)
 	}
 	return false, nil
+}
+
+var errRuntimeCPURetirePopulated = errors.New("runtime CPU retirement requires unpopulated original cgroup.events")
+
+func (r *RuntimeCPURun) retirementPopulated() (bool, error) {
+	events, err := runtimeCPUReadAt(r.child, "cgroup.events")
+	if err != nil {
+		return false, err
+	}
+	flags, err := runtimeCPUParseCounters(events)
+	populated, ok := flags["populated"]
+	if err != nil || !ok || populated > 1 {
+		return false, errRuntimeCPURetirePopulated
+	}
+	return populated == 1, nil
 }
 
 // Close relinquishes descriptor custody, NOT absence/retirement evidence. Parent
@@ -536,11 +563,28 @@ func (r *RuntimeCPURun) retainOriginalChild() error {
 }
 
 func (r *RuntimeCPURun) verify() error {
-	if r.root == nil || r.child == nil || !r.receipt.Created || r.receipt.Retired || r.receipt.Child.Inode == 0 {
+	if !r.hasDirectoryCustody() {
 		return errors.New("original runtime CPU directory custody unavailable")
 	}
-	if err := runtimeCPUVerifyRoot(r.root, r.receipt.RootPath, r.receipt.Root); err != nil {
+	if err := runtimeCPUVerifyRootPath(r.receipt.RootPath, r.receipt.Root); err != nil {
 		return err
+	}
+	return r.verifyPinned()
+}
+
+func (r *RuntimeCPURun) hasDirectoryCustody() bool {
+	return r.root != nil && r.child != nil && r.receipt.Created && !r.receipt.Retired && r.receipt.Child.Inode != 0
+}
+
+// verifyPinned authenticates the retained descriptors and the child name
+// beneath the retained root without re-walking the absolute root path.
+func (r *RuntimeCPURun) verifyPinned() error {
+	if !r.hasDirectoryCustody() {
+		return errors.New("original runtime CPU directory custody unavailable")
+	}
+	root, err := runtimeCPUIdentity(r.root)
+	if err != nil || root != r.receipt.Root {
+		return errors.New("retained runtime CPU root identity changed")
 	}
 	id, err := runtimeCPUIdentity(r.child)
 	if err != nil || id != r.receipt.Child {
@@ -783,12 +827,16 @@ func runtimeCPUVerifyRoot(dir *os.File, path string, expected RuntimeCPUDirector
 	if err != nil || id != expected {
 		return errors.New("retained runtime CPU root identity changed")
 	}
+	return runtimeCPUVerifyRootPath(path, expected)
+}
+
+func runtimeCPUVerifyRootPath(path string, expected RuntimeCPUDirectoryIdentity) error {
 	current, err := runtimeCPUOpenDirectory(path)
 	if err != nil {
 		return err
 	}
 	defer current.Close()
-	id, err = runtimeCPUIdentity(current)
+	id, err := runtimeCPUIdentity(current)
 	if err != nil || id != expected {
 		return errors.New("runtime CPU root path identity changed")
 	}
