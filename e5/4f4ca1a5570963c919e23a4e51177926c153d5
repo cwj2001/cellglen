@@ -1,0 +1,21 @@
+deploy/helm/cellglen/values.schema.json
+  s_24b6006ea1a237::t_f451bd0f121142 122-127
+validation/test_helm_chart.py
+  s_24b6006ea1a237::t_34d21f04daf23f 318-336
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e54f4ca1a5570963c919e23a4e51177926c153d5",
+  "prompts": {},
+  "sessions": {
+    "s_24b6006ea1a237": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "0f88cb89-ffd6-46bf-bd6c-488a4c5c6c5d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
