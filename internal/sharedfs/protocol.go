@@ -14,6 +14,8 @@ import (
 // uint32 total length, "CSFS", uint16 version, uint16 opcode, uint32 errno.
 // Requests and successful replies have errno zero. Strings are uint16 length
 // prefixed; Read replies and Write requests end in the raw I/O bytes.
+// Symlink requests carry path then target and return Attr. Readlink requests
+// carry path then an optional uint64 expected inode and return the target text.
 const (
 	MaxFrameSize = 1 << 20
 	MaxIOSize    = 256 << 10
@@ -41,6 +43,8 @@ const (
 	opFsync
 	opStatfs
 	opRelease
+	opSymlink
+	opReadlink
 )
 
 // OPEN and CREATE carry CSFS bits, never the guest's native O_* values.
@@ -224,7 +228,7 @@ type request struct {
 	op                opcode
 	path, target      string
 	handle            uint64
-	ExpectedInode     uint64 // Optional trailing field on OPEN and path SETATTR; zero is unchecked.
+	ExpectedInode     uint64 // Optional trailing field on OPEN, READLINK and path SETATTR; zero is unchecked.
 	offset            int64
 	flags, mode, size uint32
 	data              []byte
@@ -234,8 +238,10 @@ type request struct {
 func decodeRequest(op opcode, d decoder) (request, error) {
 	r := request{op: op}
 	switch op {
-	case opHello, opLookup, opUnlink, opRmdir:
+	case opHello, opLookup, opUnlink, opRmdir, opReadlink:
 		r.path = d.text()
+	case opSymlink:
+		r.path, r.target = d.text(), d.text()
 	case opGetattr, opSetattr:
 		r.handle = d.u64()
 		if r.handle == 0 {
@@ -268,7 +274,7 @@ func decodeRequest(op opcode, d decoder) (request, error) {
 	default:
 		return r, syscall.ENOSYS
 	}
-	if (op == opOpen || op == opSetattr && r.handle == 0) && len(d.data) != 0 {
+	if (op == opOpen || op == opReadlink || op == opSetattr && r.handle == 0) && len(d.data) != 0 {
 		r.ExpectedInode = d.u64()
 	}
 	if err := d.finish(); err != nil {

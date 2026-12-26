@@ -201,6 +201,8 @@ const (
 	fuseForget      = 2
 	fuseGetattr     = 3
 	fuseSetattr     = 4
+	fuseReadlink    = 5
+	fuseSymlink     = 6
 	fuseMkdir       = 9
 	fuseUnlink      = 10
 	fuseRmdir       = 11
@@ -409,7 +411,7 @@ func (fs *sharedFuse) interrupted(op uint32, body []byte) {
 	case fuseCreate:
 		_ = fs.release(fuseABI.Uint64(body[128:]))
 		fallthrough
-	case fuseLookup, fuseMkdir:
+	case fuseLookup, fuseMkdir, fuseSymlink:
 		fs.forget(fuseABI.Uint64(body), 1)
 	}
 }
@@ -586,7 +588,7 @@ func (fs *sharedFuse) operation(op uint32, id uint64, in, out []byte) (int, erro
 	n := fs.nodes[id]
 	if fs.readOnly {
 		switch op {
-		case fuseSetattr, fuseWrite, fuseCreate, fuseMkdir, fuseUnlink, fuseRmdir, fuseRename, fuseRename2:
+		case fuseSetattr, fuseWrite, fuseCreate, fuseMkdir, fuseSymlink, fuseUnlink, fuseRmdir, fuseRename, fuseRename2:
 			return 0, unix.EROFS
 		}
 	}
@@ -638,6 +640,45 @@ func (fs *sharedFuse) operation(op uint32, id uint64, in, out []byte) (int, erro
 			return 144, nil
 		}
 		return 128, nil
+	case fuseSymlink:
+		// The kernel sends name\0target\0 and expects a fuse_entry_out.
+		end := bytes.IndexByte(in, 0)
+		if end < 0 || len(in)-end < 3 || in[len(in)-1] != 0 {
+			return 0, unix.EINVAL
+		}
+		target := in[end+1 : len(in)-1]
+		if bytes.IndexByte(target, 0) >= 0 {
+			return 0, unix.EINVAL
+		}
+		p, err := fs.child(id, in[:end+1])
+		if err != nil {
+			return 0, err
+		}
+		if len(target) > sharedfs.MaxPathSize {
+			return 0, unix.ENAMETOOLONG
+		}
+		a, err := fs.client.Symlink(p, string(target))
+		if err != nil {
+			return 0, err
+		}
+		fs.entry(out, p, a)
+		return 128, nil
+	case fuseReadlink:
+		if len(in) != 0 {
+			return 0, unix.EINVAL
+		}
+		if n == nil || n.path == "" {
+			return 0, unix.ESTALE
+		}
+		target, err := fs.client.Readlink(n.path, n.ino)
+		if err != nil {
+			return 0, err
+		}
+		// The kernel adds its own terminator in the last byte of the page.
+		if len(target) >= os.Getpagesize() {
+			return 0, unix.EPROTO
+		}
+		return copy(out, target), nil
 	case fuseRename, fuseRename2:
 		return 0, fs.rename(op, id, in)
 	case fuseGetattr, fuseSetattr:

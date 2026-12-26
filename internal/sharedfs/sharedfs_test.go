@@ -133,7 +133,11 @@ func TestConfinedOperationsAndPinnedRoot(t *testing.T) {
 	c := mount(t, m, "vm", false)
 	must(t, os.Rename(root, parent+"/pinned"))
 	must(t, os.Symlink(outside, root))
-	for _, p := range []string{"", "..", "../secret", "/secret", "a/../../secret", "a/../safe", "./safe", "a//file", "a\\b", "safe\x00", "link", "escape/secret", "hard", "pipe", "socket", strings.Repeat("x", MaxPathSize+1)} {
+	h, err := c.Open("link", OpenFlagRdOnly)
+	must(t, err)
+	checkRead(t, c, h, "inside")
+	must(t, c.Release(h))
+	for _, p := range []string{"", "..", "../secret", "/secret", "a/../../secret", "a/../safe", "./safe", "a//file", "a\\b", "safe\x00", "escape/secret", "hard", "pipe", "socket", strings.Repeat("x", MaxPathSize+1)} {
 		if _, err := c.Lookup(p); err == nil {
 			t.Errorf("lookup %q", p)
 		}
@@ -153,7 +157,7 @@ func TestConfinedOperationsAndPinnedRoot(t *testing.T) {
 			t.Errorf("unlinked %q", p)
 		}
 	}
-	for _, p := range []string{"escape/new", "../new", "/new", "escape/../new", "link"} {
+	for _, p := range []string{"escape/new", "../new", "/new", "escape/../new"} {
 		if _, _, err := c.Create(p, OpenFlagRdWr, 0600); err == nil {
 			t.Errorf("created %q", p)
 		}
@@ -295,7 +299,7 @@ func TestReadOnlySkipsStartupScanButConfinesRuntime(t *testing.T) {
 	_, err = a.Open(overflow, OpenFlagDirectory)
 	wantErr(t, err, unix.EOVERFLOW)
 	for p, want := range map[string]error{
-		"../secret": unix.EINVAL, "link/secret": unix.ELOOP, "hard": unix.EPERM, "pipe": unix.EPERM,
+		"../secret": unix.EINVAL, "link/secret": unix.EXDEV, "hard": unix.EPERM, "pipe": unix.EPERM,
 	} {
 		_, err := a.Lookup(p)
 		wantErr(t, err, want)

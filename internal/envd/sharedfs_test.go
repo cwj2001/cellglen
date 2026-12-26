@@ -243,6 +243,7 @@ func TestSharedFSFUSEInterruptedReplies(t *testing.T) {
 		{"opendir", fuseOpendir, make([]byte, 8)},
 		{"create", fuseCreate, createBody("file")},
 		{"mkdir", fuseMkdir, append(fuseFH(0755, 8), "sub\x00"...)},
+		{"symlink", fuseSymlink, []byte("link\x00seed\x00")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, _, _ := newTestSharedFuse(t, false, 1)
@@ -365,6 +366,118 @@ func TestSharedFSFUSERoundTrip(t *testing.T) {
 	k.call(38, 0, nil, 0)
 }
 
+func TestSharedFSFUSESymlinkRoundTrip(t *testing.T) {
+	k := newFuseKernel(t, false)
+	k.init()
+	const target = "../seed"
+	dir := fuseABI.Uint64(k.call(9, 1, append(fuseFH(0755, 8), "dir\x00"...), 0))
+	link := k.call(6, dir, []byte("link\x00"+target+"\x00"), 0)
+	if len(link) != 128 || fuseABI.Uint32(link[100:])&unix.S_IFMT != unix.S_IFLNK || fuseABI.Uint64(link[48:]) != uint64(len(target)) {
+		t.Fatalf("SYMLINK entry: %x", link)
+	}
+	id, ino := fuseABI.Uint64(link), fuseABI.Uint64(link[40:])
+	if id <= 1 || ino == 0 {
+		t.Fatalf("invalid SYMLINK node %d or inode %d", id, ino)
+	}
+	if got := k.call(5, id, nil, 0); string(got) != target {
+		t.Fatalf("READLINK: got %q, want %q", got, target)
+	}
+	found := k.call(1, dir, []byte("link\x00"), 0)
+	if len(found) != 128 || fuseABI.Uint64(found) != id || fuseABI.Uint64(found[40:]) != ino || fuseABI.Uint32(found[100:])&unix.S_IFMT != unix.S_IFLNK {
+		t.Fatalf("LOOKUP symlink entry: %x", found)
+	}
+
+	h := fuseABI.Uint64(k.call(27, dir, make([]byte, 8), 0))
+	page := k.call(28, dir, fuseIO(h, 0, 512), 0)
+	seenLink := false
+	for len(page) != 0 {
+		if len(page) < 24 || fuseABI.Uint32(page[16:]) > 255 {
+			t.Fatalf("bad READDIR record: %x", page)
+		}
+		n := int(fuseABI.Uint32(page[16:]))
+		size := (24 + n + 7) &^ 7
+		if size > len(page) {
+			t.Fatalf("truncated READDIR record: %x", page)
+		}
+		if string(page[24:24+n]) == "link" {
+			if seenLink || fuseABI.Uint64(page) != ino || fuseABI.Uint32(page[20:]) != unix.DT_LNK {
+				t.Fatalf("bad symlink READDIR record: %x", page[:size])
+			}
+			seenLink = true
+		}
+		page = page[size:]
+	}
+	if !seenLink {
+		t.Fatal("READDIR omitted symlink")
+	}
+	k.call(29, dir, fuseFH(h, 24), 0)
+
+	k.call(12, dir, append(fuseFH(dir, 8), "link\x00moved\x00"...), 0)
+	k.call(1, dir, []byte("link\x00"), unix.ENOENT)
+	if renamed := fuseABI.Uint64(k.call(1, dir, []byte("moved\x00"), 0)); renamed != id {
+		t.Fatalf("renamed node: got %d, want %d", renamed, id)
+	}
+	if got := k.call(5, id, nil, 0); string(got) != target {
+		t.Fatalf("READLINK after rename: %q", got)
+	}
+	k.call(10, dir, []byte("moved\x00"), 0)
+	k.call(1, dir, []byte("moved\x00"), unix.ENOENT)
+	k.call(5, id, nil, unix.ESTALE)
+	k.call(1, 1, []byte("seed\x00"), 0)
+}
+
+func TestSharedFSFUSEReadlinkStaleInode(t *testing.T) {
+	k := newFuseKernel(t, false)
+	k.init()
+	id := fuseABI.Uint64(k.call(6, 1, []byte("link\x00seed\x00"), 0))
+	host, guest := net.Pipe()
+	go k.server.ServeConn(host)
+	other := sharedfs.NewClient(guest)
+	defer other.Close()
+	if _, err := other.Hello("data"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.Symlink("replacement", "./seed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Rename("replacement", "link", 0); err != nil {
+		t.Fatal(err)
+	}
+	// Test before LOOKUP invalidates the locally cached path.
+	k.call(5, id, nil, unix.ESTALE)
+	fresh := fuseABI.Uint64(k.call(1, 1, []byte("link\x00"), 0))
+	if fresh == id {
+		t.Fatal("replacement retained stale node identity")
+	}
+	if got := k.call(5, fresh, nil, 0); string(got) != "./seed" {
+		t.Fatalf("READLINK of replacement: %q", got)
+	}
+	k.call(5, id, nil, unix.ESTALE)
+}
+
+func TestSharedFSFUSESymlinkValidation(t *testing.T) {
+	k := newFuseKernel(t, false)
+	k.init()
+	for _, body := range []string{
+		"", "link", "link\x00", "link\x00seed", "link\x00\x00",
+		"link\x00seed\x00trailing", "link\x00seed\x00\x00", "link\x00se\x00ed\x00",
+		"\x00seed\x00", ".\x00seed\x00", "..\x00seed\x00", "a/b\x00seed\x00", "a\\b\x00seed\x00",
+	} {
+		k.call(6, 1, []byte(body), unix.EINVAL)
+	}
+	k.call(6, 1, []byte(strings.Repeat("a", 256)+"\x00seed\x00"), unix.ENAMETOOLONG)
+	k.call(6, 1, []byte("link\x00"+strings.Repeat("a", sharedfs.MaxPathSize+1)+"\x00"), unix.ENAMETOOLONG)
+	k.call(6, 42, []byte("link\x00seed\x00"), unix.ESTALE)
+	k.call(5, 42, nil, unix.ESTALE)
+	for _, target := range []string{"/seed", "../seed", "dir/../../seed"} {
+		k.call(6, 1, []byte("link\x00"+target+"\x00"), unix.EXDEV)
+	}
+	k.call(1, 1, []byte("link\x00"), unix.ENOENT)
+
+	id := fuseABI.Uint64(k.call(6, 1, []byte("link\x00seed\x00"), 0))
+	k.call(5, id, []byte{0}, unix.EINVAL)
+}
+
 func TestSharedFSFUSEDirectoryRenameAndForget(t *testing.T) {
 	k := newFuseKernel(t, false)
 	k.init()
@@ -415,13 +528,22 @@ func TestSharedFSFUSEProtocolAndReadOnly(t *testing.T) {
 	}
 	k.init()
 	k.call(26, 0, make([]byte, 16), unix.EPROTO)
-	for _, op := range []uint32{6, 8, 13, 22, 999} {
+	for _, op := range []uint32{8, 13, 22, 999} {
 		k.call(op, 1, nil, unix.ENOSYS)
 	}
 	for _, name := range []string{"", "..\x00", "a/b\x00", "a\x00b\x00", "missing-nul"} {
 		k.call(1, 1, []byte(name), unix.EINVAL)
 	}
 	node := binary.NativeEndian.Uint64(k.call(1, 1, []byte("seed\x00"), 0))
+	k.call(6, 1, []byte("link\x00seed\x00"), unix.EROFS)
+	k.call(1, 1, []byte("link\x00"), unix.ENOENT)
+	if err := os.Symlink("seed", k.root+"/existing"); err != nil {
+		t.Fatal(err)
+	}
+	link := binary.NativeEndian.Uint64(k.call(1, 1, []byte("existing\x00"), 0))
+	if got := k.call(5, link, nil, 0); string(got) != "seed" {
+		t.Fatalf("READLINK on read-only mount: %q", got)
+	}
 	k.call(35, 1, createBody("file"), unix.EROFS)
 	k.call(4, node, make([]byte, 88), unix.EROFS)
 	k.call(10, 1, []byte("seed\x00"), unix.EROFS)

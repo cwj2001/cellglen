@@ -147,6 +147,52 @@ func (c *Client) Mkdir(path string, mode uint32) (Attr, error) {
 	return c.attr(b)
 }
 
+// Symlink creates a link at path and returns the link's own attributes.
+func (c *Client) Symlink(path, target string) (Attr, error) {
+	if len(path) > MaxPathSize || len(target) > MaxPathSize {
+		return Attr{}, syscall.ENAMETOOLONG
+	}
+	b := frame(opSymlink)
+	b.text(path)
+	b.text(target)
+	a, err := c.attr(b)
+	if err != nil {
+		return Attr{}, err
+	}
+	if a.Ino == 0 || a.Mode&syscall.S_IFMT != syscall.S_IFLNK {
+		return Attr{}, syscall.EPROTO
+	}
+	return a, nil
+}
+
+// Readlink reads the link itself, optionally checking its inode from Lookup.
+// Omit the inode or pass zero for an unchecked read by name.
+func (c *Client) Readlink(path string, expectedInode ...uint64) (string, error) {
+	if len(expectedInode) > 1 {
+		return "", syscall.EINVAL
+	}
+	if len(path) > MaxPathSize {
+		return "", syscall.ENAMETOOLONG
+	}
+	b := frame(opReadlink)
+	b.text(path)
+	if len(expectedInode) == 1 {
+		b.u64(expectedInode[0])
+	}
+	d := c.call(b)
+	if len(d.data) > 2+MaxPathSize {
+		return "", syscall.EPROTO
+	}
+	target := d.text()
+	if err := d.finish(); err != nil {
+		return "", err
+	}
+	if safeLinkTarget(path, target) != nil {
+		return "", syscall.EPROTO
+	}
+	return target, nil
+}
+
 func ioFrame(op opcode, h uint64, offset int64) message {
 	b := frame(op)
 	b.u64(h)
