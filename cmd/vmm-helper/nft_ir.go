@@ -31,6 +31,9 @@ type namespaceNATIR struct {
 }
 
 func (r *namespaceDNATRuleIR) validate() error {
+	if r.InIf == "" {
+		return errors.New("DNAT requires input interface")
+	}
 	if !r.Dest4.Is4() || !r.TargetAddr.Is4() {
 		return errors.New("DNAT requires IPv4 destination and target addresses")
 	}
@@ -39,6 +42,9 @@ func (r *namespaceDNATRuleIR) validate() error {
 	}
 	if r.TargetPort == 0 && len(r.PublishedPorts) == 0 {
 		return errors.New("address-only DNAT requires published ports")
+	}
+	if r.TargetPort != 0 && r.SinglePort == 0 {
+		return errors.New("port-translating DNAT requires non-zero match port")
 	}
 	return nil
 }
@@ -133,6 +139,9 @@ func namespacePlanScript(plan egress.RulesetPlan, nat namespaceNATIR) string {
 			proto = "udp"
 		}
 		if r.TargetPort == 0 {
+			if plan.PublishedTCPMatch == "" {
+				return ""
+			}
 			fmt.Fprintf(&b, "iifname %q ip daddr %s %s dport %s dnat ip to %s;\n", r.InIf, r.Dest4, proto, plan.PublishedTCPMatch, r.TargetAddr)
 		} else {
 			fmt.Fprintf(&b, "iifname %q ip daddr %s %s dport %d dnat ip to %s:%d;\n", r.InIf, r.Dest4, proto, r.SinglePort, r.TargetAddr, r.TargetPort)
