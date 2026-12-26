@@ -50,6 +50,9 @@ func TestInitializedControllerServesAllOrdinaryRoutesWithoutPolicyStore(t *testi
 	if response.StatusCode != 200 || decodeErr != nil || len(rows) != 1 || response.Header.Get("X-Total-Running") != "1" {
 		t.Fatal("node catalog lost global running semantics")
 	}
+	if response.Header.Get("X-CellGlen-Partial") != "" || response.Header.Get("X-CellGlen-Unreachable-Nodes") != "" {
+		t.Fatal("complete catalog reported missing nodes")
+	}
 	f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
 	restored := f.request(f.public, "POST", "/v1/snapshots/"+sid+"/restore", `{}`, nil, 201)
 	if restored["sandboxID"] == id || restored["envdAccessToken"] == token {
@@ -296,6 +299,9 @@ func TestControllerListKeepsObservedGlobalCountWithUnknownOwner(t *testing.T) {
 	if json.NewDecoder(response.Body).Decode(&rows) != nil || response.StatusCode != 200 || len(rows) != 1 || response.Header.Get("X-Total-Running") != "1" {
 		t.Fatal("unknown owner corrupted observed global count")
 	}
+	if response.Header.Get("X-CellGlen-Partial") != "true" || response.Header.Get("X-CellGlen-Unreachable-Nodes") != instance.Owner.NodeID {
+		t.Fatal("partial catalog did not identify the unreachable owner")
+	}
 	if time.Since(started) > 3*time.Second {
 		t.Fatal("list exceeded its overall observation budget")
 	}
@@ -504,9 +510,12 @@ func TestControllerCatalogDeadlineExcludesIncompleteOwnerPages(t *testing.T) {
 				defer cancel()
 			}
 			started := time.Now()
-			items, err := f.app.router.catalog(ctx, false)
+			res, err := f.app.router.catalogWithStatus(ctx, false)
 			elapsed := time.Since(started)
-			if err != nil || len(items) != 0 {
+			if strings.Join(res.UnreachableNodes, ",") != f.heartbeats[0].ID {
+				t.Fatalf("partial owner missing from deadline status: %v", res.UnreachableNodes)
+			}
+			if err != nil || len(res.Instances) != 0 {
 				t.Fatal("an incomplete owner contributed partial catalog rows")
 			}
 			select {
@@ -572,6 +581,22 @@ func (h hungCatalogService) Instances(ctx context.Context, _ nodeagent.CatalogRe
 	return nodeagent.InstancePage{}, ctx.Err()
 }
 
+func TestCatalogMarksUndispatchedOwnersUnreachable(t *testing.T) {
+	d := newExecutionRouter(time.Minute)
+	for _, id := range []string{"j", "i", "h", "g", "f", "e", "d", "c", "b", "a", "bad,id"} {
+		d.byID[id] = &executionNode{config: core.NodeConfig{ID: id}, service: hungCatalogService{}}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	res, err := d.catalogWithStatus(ctx, false)
+	if err != nil || len(res.Instances) != 0 || strings.Join(res.UnreachableNodes, ",") != "a,b,c,d,e,f,g,h,i,j" {
+		t.Fatalf("cancelled inventory: missing %v, err %v", res.UnreachableNodes, err)
+	}
+	if _, err := d.catalogWithStatus(ctx, true); err == nil {
+		t.Fatal("incomplete startup inventory was not refused")
+	}
+}
+
 func TestCatalogBoundsOfflineLeaseExpiredNodeLatency(t *testing.T) {
 	f := newControllerHTTPFixtureWithCapacity(t, nil, 2, 2)
 	stopRoutingObservers(f)
@@ -593,13 +618,13 @@ func TestCatalogBoundsOfflineLeaseExpiredNodeLatency(t *testing.T) {
 	id := created["sandboxID"].(string)
 
 	started := time.Now()
-	items, err := f.app.router.catalog(context.Background(), false)
+	res, err := f.app.router.catalogWithStatus(context.Background(), false)
 	elapsed := time.Since(started)
 	if err != nil {
 		t.Fatalf("catalog returned error: %v", err)
 	}
-	if len(items) != 1 || items[0].ID != id {
-		t.Fatalf("expected healthy node-a sandbox %s, got %+v", id, items)
+	if len(res.Instances) != 1 || res.Instances[0].ID != id || strings.Join(res.UnreachableNodes, ",") != "node-b" {
+		t.Fatalf("expected healthy node-a sandbox %s and node-b unavailable, got %d rows, missing %v", id, len(res.Instances), res.UnreachableNodes)
 	}
 	if elapsed >= time.Second {
 		t.Fatalf("lease-expired hung node stalled catalog for %s (want <%s)", elapsed, time.Second)
