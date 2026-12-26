@@ -470,7 +470,7 @@ func runData(ctx context.Context, a []string, p profile, mode string, out, diag 
 			result.Error = &safeError{Code: "invalid_archive_response"}
 			return finish(result, 8)
 		}
-		if err := envd.ExtractTarArchive(resp.Body, d.out, envd.TarExtractLimits{}); err != nil {
+		if err := envd.ExtractTarArchive(resp.Body, d.out, envd.TarExtractLimits{}); err != nil || resp.Trailer.Get("X-Cellglen-Tar-Error") != "" {
 			result.Status = "failed"
 			result.Error = &safeError{Code: "archive_download_incomplete"}
 			result.Data = map[string]any{"partialOutput": d.out}
