@@ -446,7 +446,7 @@ func ValidateCaptured(c Captured) error {
 			return ErrExpansion
 		}
 	}
-	weight += len(c.DomainDeny) + len(c.CredentialRoutes)
+	weight += len(c.DomainDeny) + len(c.CredentialRoutes) + len(c.CredentialRouteGrants)
 	if weight > MaxExpansion {
 		return ErrExpansion
 	}
@@ -511,6 +511,27 @@ func ValidateCaptured(c Captured) error {
 	}
 	if !slices.Equal(c.CredentialRoutes, r.RequestedCredentialRoutes()) {
 		return fmt.Errorf("captured credential routes differ from request")
+	}
+	if len(c.CredentialRouteGrants) > 0 {
+		if len(c.CredentialRouteGrants) != len(c.CredentialRoutes) {
+			return fmt.Errorf("captured credential route grants differ from selected routes")
+		}
+		for i, g := range c.CredentialRouteGrants {
+			if g.Name != c.CredentialRoutes[i] {
+				return fmt.Errorf("captured credential route grants differ from selected routes")
+			}
+			origin, err := CanonicalCredentialOrigin(g.Origin)
+			if err != nil || origin != g.Origin {
+				return fmt.Errorf("noncanonical captured credential route origin")
+			}
+			if g.SecretRef != "" && (g.Secretless || !ValidCredentialSecretRef(g.SecretRef)) {
+				return fmt.Errorf("invalid captured credential route secret reference")
+			}
+		}
+		var ports [MaxCredentialRoutes + 1]uint16
+		if len(c.appendCredentialBrokerPorts(ports[:0])) > MaxCredentialBrokerPorts {
+			return ErrExpansion
+		}
 	}
 	normalBrokerHosts, err := NormalizeBrokerHosts(c.BrokerHosts)
 	if err != nil || !same(normalBrokerHosts, c.BrokerHosts) {

@@ -436,21 +436,11 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 	plan.Restore = restore
 	plan.PublishedTCPRanges = publishedRanges
 	if i.Egress.HasBroker() {
-		var brokerPorts []uint16
-		if len(i.Egress.CredentialRoutes) > 0 {
-			if f.broker == nil {
-				return n, errors.New("credential broker provider unavailable")
-			}
-			var portErr error
-			brokerPorts, portErr = f.broker.BrokerPortsFor(i.Egress.CredentialRoutes)
-			if portErr != nil {
-				return n, portErr
-			}
+		ports, err := f.credentialBrokerPorts(i.Egress)
+		if err != nil {
+			return n, err
 		}
-		if len(i.Egress.BrokerHosts) > 0 && !slices.Contains(brokerPorts, 443) {
-			brokerPorts = append(brokerPorts, 443)
-		}
-		plan.CredentialBrokerPorts = brokerPorts
+		plan.CredentialBrokerPorts = ports
 	}
 	applied, err := firecracker.ApplyNetwork(f.w.config.HelperContext(ctx), f.w.config.Helper, i.ID, n.Index, plan, guestPorts)
 	if err != nil {
@@ -462,6 +452,24 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 		err = f.auditAttach(ctx, f.Config().Helper, i.ID, n.Index, n.Receipt)
 	}
 	return n, err
+}
+
+func (f *Firecracker) credentialBrokerPorts(c egress.Captured) ([]uint16, error) {
+	if c.HasCredentialRoutes() && f.broker == nil {
+		return nil, errors.New("credential broker provider unavailable")
+	}
+	if !c.HasCredentialRoutes() || len(c.CredentialRouteGrants) != 0 {
+		// Never re-read the mutable route table between admission and
+		// net-up/net-update. The same signed-off ports survive hibernation.
+		return c.CredentialBrokerPorts(), nil
+	}
+	// Only legacy captures lack immutable origins. Stream routes still
+	// require an explicit grant at TLS/request authorization.
+	ports, err := f.broker.BrokerPortsFor(c.CredentialRoutes)
+	if len(c.BrokerHosts) > 0 && !slices.Contains(ports, 443) {
+		ports = append(ports, 443)
+	}
+	return ports, err
 }
 
 func networkRequest(policy egress.Request, mode string, s core.Storage) (firecracker.NetworkRequest, error) {
@@ -515,20 +523,10 @@ func (f *Firecracker) UpdateNetwork(ctx context.Context, i core.Instance, newEgr
 	}
 	plan := firecracker.NetworkPlan{Policy: newEgress}
 	if newEgress.HasBroker() {
-		var brokerPorts []uint16
-		if len(newEgress.CredentialRoutes) > 0 {
-			if f.broker == nil {
-				return 0, firecracker.NetworkReceipt{}, errors.New("credential broker provider unavailable")
-			}
-			brokerPorts, err = f.broker.BrokerPortsFor(newEgress.CredentialRoutes)
-			if err != nil {
-				return 0, firecracker.NetworkReceipt{}, err
-			}
+		plan.CredentialBrokerPorts, err = f.credentialBrokerPorts(newEgress)
+		if err != nil {
+			return 0, firecracker.NetworkReceipt{}, err
 		}
-		if len(newEgress.BrokerHosts) > 0 && !slices.Contains(brokerPorts, 443) {
-			brokerPorts = append(brokerPorts, 443)
-		}
-		plan.CredentialBrokerPorts = brokerPorts
 	}
 	ctx, cancel := f.w.operation(ctx)
 	defer cancel()

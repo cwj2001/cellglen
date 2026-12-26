@@ -5,11 +5,28 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
 )
+
+func TestRedactHeadersDeletesMatchingNamesAndIgnoresEmptyPatterns(t *testing.T) {
+	h := http.Header{
+		"x-MiXeD-ToKeN-value": {"ordinary value"},
+		"X-Literal":           {"mixed-token", "MiXeD-ToKeN"},
+		"X-Untouched":         {"keep"},
+	}
+	redactHeaders(h, []string{"", "mixed-token", ""})
+	if _, exists := h["x-MiXeD-ToKeN-value"]; exists || len(h) != 2 {
+		t.Fatalf("secret-bearing header was not deleted: %v", h)
+	}
+	if !slices.Equal(h.Values("X-Literal"), []string{"[REDACTED]", "MiXeD-ToKeN"}) ||
+		h.Get("X-Untouched") != "keep" {
+		t.Fatalf("header values did not use exact, nonempty redaction: %v", h)
+	}
+}
 
 // Find each next occurrence in the complete string, independent of chunking.
 func referenceStreamRedaction(input string, secrets []string, replacement string) string {

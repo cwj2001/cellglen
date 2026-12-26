@@ -47,6 +47,8 @@ type CredentialRequest struct {
 	Route     string `json:"route"`
 	Host      string `json:"host"`
 	Method    string `json:"method"`
+	RouteName string `json:"routeName,omitempty"`
+	Port      uint16 `json:"port,omitempty"`
 }
 
 // Credential is a short-lived injection header. The caller owns HeaderValue
@@ -266,6 +268,9 @@ func (p *RemoteCredentialProvider) Resolve(ctx context.Context, req CredentialRe
 			return Credential{}, ErrCredentialRequestInvalid
 		}
 	}
+	if req.RouteName != "" && (hasASCIIControl(req.RouteName) || !utf8.ValidString(req.RouteName)) {
+		return Credential{}, ErrCredentialRequestInvalid
+	}
 	if ctx.Err() != nil {
 		return Credential{}, ErrCredentialProviderUnavailable
 	}
@@ -282,7 +287,7 @@ func (p *RemoteCredentialProvider) Resolve(ctx context.Context, req CredentialRe
 	}
 	// Register the miss before unlocking so a concurrent fill cannot slip
 	// between lookup and registration. Validation excludes NUL in all fields.
-	key := req.SandboxID + "\x00" + req.Route + "\x00" + req.Host + "\x00" + req.Method
+	key := req.SandboxID + "\x00" + req.Route + "\x00" + req.Host + "\x00" + req.Method + "\x00" + req.RouteName + "\x00" + strconv.Itoa(int(req.Port))
 	done := p.flights.DoChan(key, func() (any, error) { return p.load(req) })
 	p.mu.Unlock()
 

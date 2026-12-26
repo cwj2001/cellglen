@@ -39,12 +39,16 @@ var (
 	ErrRouteDenied = errors.New("egress_broker_route_denied")
 )
 
+const routeGrantMismatch = "route_grant_mismatch"
+
 // AuthGrant represents live per-handshake or per-request authorization for one sandbox.
 type AuthGrant struct {
 	SandboxID     string
 	Owner         core.ExecutionOwner
 	PolicyDigest  string
 	AllowedRoutes []string
+	// RouteGrants is the immutable per-name binding captured at admission.
+	RouteGrants map[string]egress.CredentialRouteGrant
 	// Placeholders maps routeName -> expected per-sandbox placeholder value
 	// (populated for routes with auto-generated cg_ph_<24-hex> or static placeholders).
 	Placeholders map[string]string
@@ -274,6 +278,10 @@ func (b *Broker) PortsForRoutes(names []string) ([]uint16, error) {
 		}
 		ports = append(ports, r.origin.portNum)
 	}
+	return normalizeRoutePorts(ports)
+}
+
+func normalizeRoutePorts(ports []uint16) ([]uint16, error) {
 	slices.Sort(ports)
 	ports = slices.Compact(ports)
 	if len(ports) > egress.MaxCredentialBrokerPorts {
@@ -315,12 +323,8 @@ func (b *Broker) GenerateAvailableSandboxPlaceholders(names []string) (map[strin
 	return b.generateSandboxPlaceholders(names, false)
 }
 
-func (b *Broker) generateSandboxPlaceholders(names []string, requireAll bool) (placeholders map[string]string, envVars map[string]string, err error) {
-	if len(names) == 0 {
-		return nil, nil, nil
-	}
-	placeholders = make(map[string]string)
-	envVars = make(map[string]string)
+func (b *Broker) generateSandboxPlaceholders(names []string, requireAll bool) (map[string]string, map[string]string, error) {
+	var out RouteAdmission
 	routes := b.table.Load().routes
 	for _, name := range names {
 		r := routes[name]
@@ -330,30 +334,11 @@ func (b *Broker) generateSandboxPlaceholders(names []string, requireAll bool) (p
 			}
 			continue
 		}
-		ph := r.requirePlaceholder
-		if ph == "" && r.envVar != "" {
-			ph, err = GeneratePlaceholder()
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-		if ph != "" {
-			placeholders[r.name] = ph
-		}
-		if r.envVar != "" {
-			if _, exists := envVars[r.envVar]; exists {
-				return nil, nil, errors.New("conflicting envVar across granted credential routes")
-			}
-			envVars[r.envVar] = ph
+		if err := out.addPlaceholder(r); err != nil {
+			return nil, nil, err
 		}
 	}
-	if len(placeholders) == 0 {
-		placeholders = nil
-	}
-	if len(envVars) == 0 {
-		envVars = nil
-	}
-	return placeholders, envVars, nil
+	return out.Placeholders, out.EnvVars, nil
 }
 
 // HasEnvelopeKey reports whether the broker can use a configured rules key.
@@ -474,10 +459,51 @@ func classifyUpstreamError(err error) string {
 	return "upstream_error"
 }
 
-func (table *routeTable) hasGrantedRouteForHost(sni string, allowedRoutes []string) bool {
-	candidates := table.routesByHost[sni]
-	for _, r := range candidates {
-		if slices.Contains(allowedRoutes, r.name) {
+func (table *routeTable) hasGrantedRouteForHost(sni string, grant AuthGrant) (allowed, mismatch bool) {
+	for _, r := range table.routesByHost[sni] {
+		if !slices.Contains(grant.AllowedRoutes, r.name) {
+			continue
+		}
+		bound, ok := grant.RouteGrants[r.name]
+		// An entirely legacy grant may complete TLS so HTTP can explicitly
+		// deny use of a Stream 2 route. Local name-only routes remain usable.
+		if len(grant.RouteGrants) == 0 || ok && bound.Name == r.name && bound.Origin == r.origin.canonical {
+			return true, false
+		}
+		mismatch = true
+	}
+	if !mismatch {
+		// Reserve previously granted origins even if the route moved or was
+		// deleted, rather than letting a wildcard route pick up the request.
+		for _, bound := range grant.RouteGrants {
+			host, _, _ := strings.Cut(strings.TrimPrefix(bound.Origin, "https://"), ":")
+			if host == sni {
+				mismatch = true
+				break
+			}
+		}
+	}
+	return false, mismatch
+}
+
+func (r *compiledRoute) matchesGrant(grant AuthGrant) bool {
+	if len(grant.RouteGrants) == 0 {
+		return !r.fromStream
+	}
+	bound, ok := grant.RouteGrants[r.name]
+	return ok && bound == r.credentialGrant()
+}
+
+func hasBoundOrigin(grant AuthGrant, host string, port uint16) bool {
+	if len(grant.RouteGrants) == 0 {
+		return false
+	}
+	origin := "https://" + host
+	if port != 443 {
+		origin += ":" + strconv.Itoa(int(port))
+	}
+	for _, bound := range grant.RouteGrants {
+		if bound.Origin == origin {
 			return true
 		}
 	}
@@ -565,9 +591,15 @@ func (b *Broker) TLSConfigForSlot(handshakeAuth Authorizer) *tls.Config {
 				return abortHandshake(grant, sanitizedSNI, "lease_expired")
 			}
 			sni, err := egress.CanonicalDomainName(hello.ServerName)
-			dynAllowed := err == nil && hasDynamicRouteForHost(grant.DynamicRoutes, sni) && !egress.DomainDenied(sni, grant.AllowedDomains, grant.DomainDeny)
-			if err != nil || b.control.blocksHost(sni) || (!b.table.Load().hasGrantedRouteForHost(sni, grant.AllowedRoutes) && !dynAllowed) {
+			if err != nil || b.control.blocksHost(sni) {
 				return abortHandshake(grant, sanitizedSNI, "sni_not_granted")
+			}
+			allowed, mismatch := b.table.Load().hasGrantedRouteForHost(sni, grant)
+			if mismatch {
+				return abortHandshake(grant, sni, routeGrantMismatch)
+			}
+			if !allowed && (!hasDynamicRouteForHost(grant.DynamicRoutes, sni) || egress.DomainDenied(sni, grant.AllowedDomains, grant.DomainDeny)) {
+				return abortHandshake(grant, sni, "sni_not_granted")
 			}
 			if grant.CA == nil {
 				return abortHandshake(grant, sni, "ca_unavailable")
@@ -905,7 +937,7 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		ev.Verdict = "deny"
 		ev.Reason = reason
 		b.emitAudit(ev)
-		if status == http.StatusBadGateway {
+		if status == http.StatusBadGateway || reason == routeGrantMismatch {
 			writeBrokerErrorReason(w, status, msg, reason)
 		} else {
 			writeBrokerError(w, status, msg)
@@ -978,6 +1010,11 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	staticGranted := route != nil
+	if staticGranted && !route.matchesGrant(grant) ||
+		!staticGranted && hasBoundOrigin(grant, sni, reqPort) {
+		deny(http.StatusForbidden, routeGrantMismatch, "egress broker credential route grant does not match")
+		return
+	}
 	var dynRoute DynamicRoute
 	var dynGranted bool
 	if !staticGranted {
@@ -1138,7 +1175,8 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		recordHeader(injectValue, MinStaticRedactSecretBytes)
 	} else if staticGranted && !route.secretless || !staticGranted && dynRoute.ProviderRoute != "" {
 		provider := b.provider
-		if staticGranted && route.fromStream && b.streamProvider != nil {
+		stream := staticGranted && route.fromStream && b.streamProvider != nil
+		if stream {
 			provider = b.streamProvider
 		}
 		if provider == nil {
@@ -1152,9 +1190,16 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 				providerRoute = route.name
 			}
 		}
-		cred, err := provider.Resolve(reqCtx, CredentialRequest{
-			SandboxID: grant.SandboxID, Route: providerRoute, Host: sni, Method: r.Method,
-		})
+		q := CredentialRequest{SandboxID: grant.SandboxID, Route: providerRoute, Host: sni, Method: r.Method}
+		if stream {
+			q.RouteName = route.name
+			q.Port = reqPort
+		} else if staticGranted && route.fromStream {
+			// The external provider's legacy protocol receives lowercase
+			// refs and does not use the controller's named-origin binding.
+			q.Route = strings.ToLower(q.Route)
+		}
+		cred, err := provider.Resolve(reqCtx, q)
 		if err != nil || !validHeaderToken(cred.HeaderName) || len(cred.HeaderValue) == 0 ||
 			(staticGranted && route.headerName != "" && !strings.EqualFold(route.headerName, cred.HeaderName)) {
 			clear(cred.HeaderValue)

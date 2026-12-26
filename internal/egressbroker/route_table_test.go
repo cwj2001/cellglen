@@ -3,6 +3,7 @@ package egressbroker
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -19,12 +20,27 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egress"
 )
 
 type routeTestProvider func(context.Context, CredentialRequest) (Credential, error)
 
 func (p routeTestProvider) Resolve(ctx context.Context, req CredentialRequest) (Credential, error) {
 	return p(ctx, req)
+}
+
+func admitTestGrant(t *testing.T, b *Broker, g AuthGrant) AuthGrant {
+	t.Helper()
+	a, err := b.AdmitRoutes(g.AllowedRoutes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.RouteGrants = make(map[string]egress.CredentialRouteGrant, len(a.Grants))
+	for _, grant := range a.Grants {
+		g.RouteGrants[grant.Name] = grant
+	}
+	g.Placeholders = a.Placeholders
+	return g
 }
 
 func TestStreamRouteValidation(t *testing.T) {
@@ -119,7 +135,7 @@ func TestStreamRoutePrepareSwapSecretlessAndSecretRef(t *testing.T) {
 		AllowPrivateUpstream: true, AllowedPrivateCIDRs: []netip.Prefix{netip.MustParsePrefix(fixtureUpstreamIP + "/32")}}
 	b, err := NewBroker(Config{Routes: []CredentialRouteConfig{local}}, Options{
 		Resolver: IPResolverFunc(wiringResolver), DialContext: fixtureUpstreamDial,
-		CredentialProvider: routeTestProvider(func(_ context.Context, r CredentialRequest) (Credential, error) {
+		StreamCredentialProvider: routeTestProvider(func(_ context.Context, r CredentialRequest) (Credential, error) {
 			calls.Add(1)
 			seen <- r
 			return Credential{HeaderName: "Authorization", HeaderValue: []byte(token)}, nil
@@ -128,7 +144,6 @@ func TestStreamRoutePrepareSwapSecretlessAndSecretRef(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := wiringGuest(t, b)
 	business := local
 	business.Name, business.Origin = "business", origin
 	business.AllowedMethods = []string{"GET"}
@@ -141,6 +156,10 @@ func TestStreamRoutePrepareSwapSecretlessAndSecretRef(t *testing.T) {
 		t.Fatal("prepared dynamic route became visible before commit")
 	}
 	commit()
+	g := protocolGrant()
+	g.AllowedRoutes = []string{"business", "local"}
+	g.DynamicRoutes = nil
+	client, _ := protocolSlot(t, b, admitTestGrant(t, b, g))
 	request := func(method, target, hostOverride, guestCredential string) (int, http.Header) {
 		t.Helper()
 		r, err := http.NewRequestWithContext(t.Context(), method, target, nil)
@@ -178,7 +197,7 @@ func TestStreamRoutePrepareSwapSecretlessAndSecretRef(t *testing.T) {
 	}
 
 	secret := business
-	secret.Secretless, secret.SecretRef, secret.HeaderName, secret.HeaderPrefix = false, "vault-repo", "Authorization", "Bearer "
+	secret.Secretless, secret.SecretRef, secret.HeaderName, secret.HeaderPrefix = false, "Vault-Repo", "Authorization", "Bearer "
 	for _, bad := range []CredentialRouteConfig{
 		{Name: "local", Origin: origin, Secretless: true},
 		{Name: "other", Origin: local.Origin, Secretless: true},
@@ -191,11 +210,17 @@ func TestStreamRoutePrepareSwapSecretlessAndSecretRef(t *testing.T) {
 	if err := b.ReplaceDynamicRoutes([]CredentialRouteConfig{secret}); err != nil {
 		t.Fatal(err)
 	}
+	if status, _ := request("GET", origin+"/v1/models", "", "guest-credential"); status != http.StatusForbidden ||
+		calls.Load() != 0 || upstreamCalls.Load() != 1 {
+		t.Fatalf("old secretless grant used changed route: %d (provider=%d upstream=%d)", status, calls.Load(), upstreamCalls.Load())
+	}
+	client, _ = protocolSlot(t, b, admitTestGrant(t, b, g))
 	if status, header := request("GET", origin+"/v1/models", "", "guest-credential"); status != http.StatusNoContent ||
 		header.Get("X-Echo-Credential") != "Bearer [REDACTED]" || calls.Load() != 1 {
 		t.Fatalf("credential route did not inject and redact only the provider credential: %d %v calls=%d", status, header, calls.Load())
 	}
-	if got := <-seen; got.Route != "vault-repo" || got.Host != host || got.Method != "GET" || got.SandboxID != "sb-wire" {
+	if got := <-seen; got.Route != "Vault-Repo" || got.Host != host || got.Method != "GET" || got.SandboxID != g.SandboxID ||
+		got.RouteName != business.Name || got.Port != port {
 		t.Fatalf("credential provider received wrong request: %+v", got)
 	}
 
@@ -227,6 +252,121 @@ func TestStreamRoutePrepareSwapSecretlessAndSecretRef(t *testing.T) {
 	hosts, err := b.SyntheticHostsForRoutes([]string{"business", "local-reloaded"}, alias)
 	if err != nil || len(hosts) != 1 || hosts[localHost] != alias {
 		t.Fatalf("retirement disrupted DNS for a still-available route: %v %v", hosts, err)
+	}
+}
+
+func TestStreamRouteGrantDriftRejectsTLSHTTPAndWebSocket(t *testing.T) {
+	const host, movedHost, wildcardHost = "original.example.test", "moved.example.test", "unrelated.example.test"
+	const origin = "https://" + host
+	var providerCalls, upstreamCalls atomic.Int64
+	upstream, _, caPath := startDomainTLSUpstream(t, t.TempDir(), "private.pem", []string{host, movedHost, wildcardHost}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	pem, err := os.ReadFile(caPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := protocolOptions(upstream)
+	opts.AllowEmptyRoutes = true
+	opts.StreamCredentialProvider = routeTestProvider(func(context.Context, CredentialRequest) (Credential, error) {
+		providerCalls.Add(1)
+		return Credential{HeaderName: "Authorization", HeaderValue: []byte("fixture-token")}, nil
+	})
+	b, err := NewBroker(Config{DynamicCAFile: caPath, AllowDynamicWebSockets: true}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Close)
+	route := CredentialRouteConfig{
+		Name: "business", Origin: origin, SecretRef: "vault-original", HeaderName: "Authorization",
+		CAPEM: string(pem), AllowWebSockets: true,
+	}
+	replace := func(routes ...CredentialRouteConfig) {
+		t.Helper()
+		if err := b.ReplaceDynamicRoutes(routes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replace(route)
+	g := protocolGrant()
+	g.AllowedRoutes = []string{route.Name}
+	g.DynamicRoutes = []DynamicRoute{{Host: "*.example.test", Headers: map[string][]byte{"X-Control": []byte("wildcard-route")}}}
+	bound := admitTestGrant(t, b, g)
+	client, _ := protocolSlot(t, b, bound)
+	client.Transport.(*http.Transport).DisableKeepAlives = true
+	for _, target := range []string{origin, "https://" + wildcardHost} {
+		resp, err := client.Get(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("original named or unrelated wildcard route denied: %s", target)
+		}
+	}
+
+	check403 := func(t *testing.T, grant AuthGrant, name, hostPort string) {
+		t.Helper()
+		for _, ws := range []bool{false, true} {
+			r := httptest.NewRequestWithContext(t.Context(), "GET", "/", nil)
+			r.Host = hostPort
+			r.TLS = &tls.ConnectionState{HandshakeComplete: true, ServerName: name}
+			if ws {
+				r.Header.Set("Connection", "Upgrade")
+				r.Header.Set("Upgrade", "websocket")
+				r.Header.Set("Sec-WebSocket-Version", "13")
+				r.Header.Set("Sec-WebSocket-Key", base64.StdEncoding.EncodeToString(make([]byte, 16)))
+			}
+			w := httptest.NewRecorder()
+			b.HandlerForSlot(func(context.Context) (AuthGrant, error) {
+				copy := grant
+				copy.DynamicRoutes = CloneDynamicRoutes(grant.DynamicRoutes)
+				return copy, nil
+			}).ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), `"reason":"route_grant_mismatch"`) {
+				t.Fatalf("wrong rejection on ws=%t: %d %s", ws, w.Code, w.Body.String())
+			}
+		}
+	}
+	t.Run("legacy name-only", func(t *testing.T) { check403(t, g, host, host) })
+	secretless := route
+	secretless.Secretless, secretless.SecretRef, secretless.HeaderName = true, "", ""
+	otherSecret := route
+	otherSecret.SecretRef = "vault-replacement"
+	moved := route
+	moved.Origin = "https://" + movedHost
+	port := route
+	port.Origin = origin + ":8443"
+	for _, tc := range []struct {
+		name       string
+		routes     []CredentialRouteConfig
+		sni        string
+		hostPort   string
+		tlsRefused bool
+	}{
+		{"secretless replacement", []CredentialRouteConfig{secretless}, host, host, false},
+		{"secretRef replacement", []CredentialRouteConfig{otherSecret}, host, host, false},
+		{"moved to new host", []CredentialRouteConfig{moved}, movedHost, movedHost, true},
+		{"old origin after move", []CredentialRouteConfig{moved}, host, host, true},
+		{"moved to new port", []CredentialRouteConfig{port}, host, host + ":8443", true},
+		{"old port after move", []CredentialRouteConfig{port}, host, host, true},
+		{"retired", nil, host, host, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replace(tc.routes...)
+			check403(t, bound, tc.sni, tc.hostPort)
+			if tc.tlsRefused {
+				resp, err := client.Get("https://" + tc.hostPort)
+				if err == nil {
+					resp.Body.Close()
+					t.Errorf("TLS accepted rebound origin %s with status %d", tc.hostPort, resp.StatusCode)
+				}
+			}
+		})
+	}
+	if providerCalls.Load() != 1 || upstreamCalls.Load() != 2 {
+		t.Fatal("a stale request reached a credential provider or upstream")
 	}
 }
 
@@ -287,10 +427,9 @@ func TestStreamRouteUpstream502Reasons(t *testing.T) {
 			r.Host = net.JoinHostPort(host, itoaPort(port))
 			r.TLS = &tls.ConnectionState{HandshakeComplete: true, ServerName: host}
 			w := httptest.NewRecorder()
-			b.HandlerForSlot(func(context.Context) (AuthGrant, error) {
-				return AuthGrant{SandboxID: "sandbox", Owner: core.ExecutionOwner{Generation: 1},
-					AllowedRoutes: []string{"upstream"}, ExpiresAt: time.Now().Add(time.Minute)}, nil
-			}).ServeHTTP(w, r)
+			grant := admitTestGrant(t, b, AuthGrant{SandboxID: "sandbox", Owner: core.ExecutionOwner{Generation: 1},
+				AllowedRoutes: []string{"upstream"}, ExpiresAt: time.Now().Add(time.Minute)})
+			b.HandlerForSlot(func(context.Context) (AuthGrant, error) { return grant, nil }).ServeHTTP(w, r)
 			var result struct{ Reason string }
 			if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
 				t.Fatal(err)
