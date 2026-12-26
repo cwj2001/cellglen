@@ -73,7 +73,27 @@ func (s *Server) authenticateNodeVolumeRPC(w http.ResponseWriter, r *http.Reques
 		if n != nil {
 			current = n.info.Owner.Incarnation
 		}
+		staticOwner := n != nil && current == inc && !n.registered
 		s.router.mu.RUnlock()
+		// A new identity may have reached a different controller first. A
+		// failed refresh is never evidence of lost authority.
+		if !fenced && current != inc && !polled && s.directory != nil {
+			if _, err := s.directory.PollOnce(r.Context()); err != nil {
+				writeInternalVolumeError(w, err)
+				return "", false
+			}
+			continue
+		}
+		if !fenced && !staticOwner && s.directory != nil {
+			// Even a matching router entry may have just been removed on
+			// another replica. The recent projection is not exact authority.
+			retired, err := s.directory.cfg.Store.IsIncarnationTombstoned(r.Context(), node, inc)
+			if err != nil {
+				writeInternalVolumeError(w, err)
+				return "", false
+			}
+			fenced = retired
+		}
 		if fenced {
 			writeJSON(w, http.StatusConflict, nodeagent.VolumeLeaseError{Code: http.StatusConflict,
 				ErrorCode: nodeagent.ErrorCodeNodeIncarnationFenced, VolumeError: "stale_fence_token",
@@ -82,15 +102,6 @@ func (s *Server) authenticateNodeVolumeRPC(w http.ResponseWriter, r *http.Reques
 		}
 		if current == inc {
 			return node, true
-		}
-		// A new identity may have reached a different controller first. A
-		// failed refresh is never evidence of lost authority.
-		if !polled && s.directory != nil {
-			if _, err := s.directory.PollOnce(r.Context()); err != nil {
-				writeInternalVolumeError(w, err)
-				return "", false
-			}
-			continue
 		}
 		if n == nil && op == "list-node-attachments" {
 			return node, false

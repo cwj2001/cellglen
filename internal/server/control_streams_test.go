@@ -103,7 +103,9 @@ func TestControllerVaultProviderRequiresLiveNamedGrant(t *testing.T) {
 	if _, err := f.app.secrets.Create(t.Context(), "team-token", []byte("test-only-credential"), nil); err != nil {
 		t.Fatal(err)
 	}
-	const policy = `{"schemaVersion":1,"clusterId":"controller-test","scope":{"kind":"cluster"},"egressBrokerRoutes":[{"name":"team","origin":"https://api.example.test","secretRef":"team-token","headerName":"Authorization","allowedMethods":["GET"]}]}`
+	const policy = `{"schemaVersion":1,"clusterId":"controller-test","scope":{"kind":"cluster"},"egressBrokerRoutes":[
+		{"name":"team","origin":"https://api.example.test:443","secretRef":"team-token","headerName":"Authorization","allowedMethods":["GET"]},
+		{"name":"team-alt","origin":"https://api.example.test:8443","secretRef":"team-token","headerName":"X-Team","allowedMethods":["GET"]}]}`
 	f.request(f.public, "POST", "/internal/admin/policy", policy, nil, 201)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -121,7 +123,7 @@ func TestControllerVaultProviderRequiresLiveNamedGrant(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	created := f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"test","envVars":{"PRIVATE":"retained"},"egress":{"mode":"deny","credentialRoutes":["team"]}}`, nil, 201)
+	created := f.request(f.public, "POST", "/v2/sandboxes", `{"templateID":"test","envVars":{"PRIVATE":"retained"},"egress":{"mode":"deny","credentialRoutes":["team","team-alt"]}}`, nil, 201)
 	id := created["sandboxID"].(string)
 	n, err := f.app.router.resolve(id)
 	if err != nil {
@@ -138,6 +140,23 @@ func TestControllerVaultProviderRequiresLiveNamedGrant(t *testing.T) {
 		t.Fatal("wrong credential")
 	}
 	f.request(f.nodeClients[owner], "POST", resolve, `{"sandboxID":"`+id+`","route":"team-token","host":"other.example.test","method":"GET"}`, nil, 403)
+	alt := `{"sandboxID":"` + id + `","route":"team-token","host":"API.example.test","method":"GET","routeName":"team-alt","port":8443}`
+	if got := f.request(f.nodeClients[owner], "POST", resolve, alt, nil, 200); got["headerName"] != "X-Team" {
+		t.Fatal("credential resolution confused two ports of the same host")
+	}
+	for _, bad := range []string{
+		`"route":"team-token","routeName":"team-alt"`,
+		`"route":"team-token","routeName":"team","port":8443`,
+		`"route":"team-token","port":9443`,
+		`"route":"TEAM-TOKEN","routeName":"team","port":443`,
+	} {
+		f.request(f.nodeClients[owner], "POST", resolve, `{"sandboxID":"`+id+`","host":"api.example.test","method":"GET",`+bad+`}`, nil, 403)
+	}
+	// Changing the declaration cannot move an already running sandbox's
+	// authority to a new port, even under the same route and secret names.
+	f.request(f.public, "POST", "/internal/admin/policy", `{"schemaVersion":1,"clusterId":"controller-test","scope":{"kind":"cluster"},"egressBrokerRoutes":[{"name":"team","origin":"https://api.example.test:9443","secretRef":"team-token","headerName":"Authorization"}]}`, nil, 201)
+	f.request(f.nodeClients[owner], "POST", resolve, `{"sandboxID":"`+id+`","route":"team-token","host":"api.example.test","method":"GET","routeName":"team","port":9443}`, nil, 403)
+	f.request(f.public, "POST", "/internal/admin/policy", policy, nil, 201)
 	f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
 	f.request(f.nodeClients[owner], "POST", resolve, q, nil, 403)
 }
@@ -206,6 +225,21 @@ func TestSignedDirectoryReflectsFenceAndLabelChangeAdvancesPolicy(t *testing.T) 
 	if len(after.NodeDirectory) != 0 || after.FencedIncarnations[row.NodeID] != row.Incarnation || after.Revision <= before.Revision {
 		t.Fatal("fenced incarnation remained routable")
 	}
+	worker := controllerHTTPClient(t, ca.identity(t, row.NodeID), row.NodeID)
+	for _, state := range []string{"fenced", "retired"} {
+		if state == "retired" {
+			f.request(f.admin, "DELETE", "/internal/nodes/worker", `{"expectedRevision":3}`, nil, 204)
+		}
+		out := f.request(worker, "GET", "/internal/streams/identity/watch?since=0", "", nil, 200)
+		if out["fencedIncarnations"].(map[string]any)[row.NodeID] != row.Incarnation {
+			t.Fatalf("%s owner did not receive its own fence", state)
+		}
+		f.request(worker, "GET", "/internal/streams/policy?nodeId=worker", "", nil, 403)
+		f.request(worker, "POST", "/internal/broker/v1/credentials/resolve", `{}`, nil, 403)
+	}
+	f.request(edge, "GET", "/internal/streams/policy?nodeId=edge", "", nil, 200)
+	f.request(edge, "GET", "/internal/streams/policy?nodeId=worker", "", nil, 403)
+	f.request(edge, "POST", "/internal/broker/v1/credentials/resolve", `{}`, nil, 403)
 }
 
 func TestRegistryControllerSignalReloadsSafeFields(t *testing.T) {

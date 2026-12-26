@@ -41,11 +41,7 @@ func (s *Server) verifyNodeFencedOrAbsent(ctx context.Context, nodeID string) er
 		return errOwningNodeNotFenced
 	}
 	if reg.NodeID != "" {
-		if reg.FencedIncarnation != "" && reg.FencedIncarnation == reg.Incarnation {
-			return nil
-		}
-		if n != nil && n.info.Owner.Incarnation == reg.Incarnation &&
-			s.cfg.NodeFailover != nil && s.cfg.NodeFailover.FencedIncarnations[nodeID] == reg.Incarnation {
+		if reg.fenced() || s.cfg.NodeFailover.fencesIncarnation(nodeID, reg.Incarnation) {
 			return nil
 		}
 		return errOwningNodeNotFenced

@@ -66,7 +66,7 @@ func runStreamRotation(t *testing.T, ca *controllerCA, cfg Config) {
 	polls := make(chan rotationPoll)
 	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/internal/streams/identity/watch" {
-			peer, ok := app.streamPeer(r, false)
+			peer, ok := app.streamPeer(r, peerFullIdentity)
 			if !ok {
 				t.Error("unauthorized identity watcher")
 				w.WriteHeader(http.StatusForbidden)

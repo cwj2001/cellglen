@@ -83,8 +83,8 @@ func TestForceDetachVolumeRequiresFencedOrAbsentNodeAndEvictsSuspendedBound(t *t
 			if backend == "SQLite" {
 				cleanupFence(t, f, n)
 			} else {
-				// Explicitly remove the stale owner. Lease expiry alone did not authorize detach.
-				cleanupRequest(t, f.admin, http.MethodDelete, f.server.URL+"/internal/nodes/"+n.NodeID+fmt.Sprintf("?expectedRevision=%d", n.Revision), "", nil, http.StatusNoContent)
+				// Explicitly force removal. Lease expiry authorizes neither removal nor detach.
+				cleanupRequest(t, f.admin, http.MethodDelete, f.server.URL+"/internal/nodes/"+n.NodeID+fmt.Sprintf("?expectedRevision=%d&force=true", n.Revision), "", nil, http.StatusNoContent)
 				url = strings.Replace(url, "/v1/", "/v2/", 1)
 			}
 			data = cleanupRequest(t, f.public, http.MethodPost, url, "{}", auth, http.StatusOK)
@@ -192,9 +192,13 @@ func (unavailableCleanupRegistry) ListNodes(context.Context) ([]RegisteredNode, 
 	return nil, 0, errors.New("registry unavailable")
 }
 
+func (unavailableCleanupRegistry) ListNodeDirectory(context.Context) ([]RegisteredNode, []NodeFenceTombstone, uint64, error) {
+	return nil, nil, 0, errors.New("registry unavailable")
+}
+
 func TestDeadNodeCleanupUsesFreshRegistryNotCachedAbsenceOrFence(t *testing.T) {
 	ctx := t.Context()
-	for _, status := range []string{"absent from cache", "fenced in cache", "fenced incarnation reused", "registry unavailable"} {
+	for _, status := range []string{"absent from cache", "fenced in cache", "retired incarnation reuse refused", "registry unavailable"} {
 		t.Run(status, func(t *testing.T) {
 			store, err := checkpointstore.Open(checkpointtest.New(t).Config)
 			if err != nil {
@@ -212,12 +216,16 @@ func TestDeadNodeCleanupUsesFreshRegistryNotCachedAbsenceOrFence(t *testing.T) {
 			case "fenced in cache":
 				n = cleanupFence(t, f, cleanupRegister(t, f, n.NodeID, n.Incarnation, n.Address, 0))
 				n.Incarnation, n.FencedIncarnation = "boot-2", ""
-			case "fenced incarnation reused":
+			case "retired incarnation reuse refused":
 				n = cleanupFence(t, f, cleanupRegister(t, f, n.NodeID, n.Incarnation, n.Address, 0))
 				if err := reg.RemoveNode(ctx, n.NodeID, n.Revision); err != nil {
 					t.Fatal(err)
 				}
 				n.FencedIncarnation, n.Revision = "", 0
+				if _, err := reg.RegisterNode(ctx, n); !errors.Is(err, ErrNodeRegistryConflict) {
+					t.Fatalf("removed incarnation reused: %v", err)
+				}
+				n.Incarnation = "boot-2"
 			}
 			if status != "registry unavailable" {
 				n, err = reg.RegisterNode(ctx, n)
@@ -225,7 +233,7 @@ func TestDeadNodeCleanupUsesFreshRegistryNotCachedAbsenceOrFence(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if status == "fenced incarnation reused" {
+			if status == "retired incarnation reuse refused" {
 				d := f.app.router
 				d.mu.Lock()
 				d.byID[n.NodeID].seen = time.Now()

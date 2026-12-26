@@ -49,7 +49,7 @@ func (d *executionRouter) templateCatalog(defaultTemplateID string) templateCata
 		if !n.capabilityObserved {
 			complete = false
 		}
-		eligible := n.capabilityObserved && n.schedulingReady() && !n.seen.IsZero() && now.Sub(n.seen) < d.lease && n.heartbeat.Accepting
+		eligible := n.capabilityObserved && d.schedulingReady(n) && !n.seen.IsZero() && now.Sub(n.seen) < d.lease && n.heartbeat.Accepting
 		for _, t := range n.info.TemplateCatalog {
 			if t.LoadError != "" {
 				if degraded == nil {

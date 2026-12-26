@@ -407,14 +407,14 @@ func (s *Server) publishRegistryPolicy(ctx context.Context, req OnlineConfigurat
 		return store.ConfigurationPublication{}, ErrRegisteredNodeNotFound
 	}
 	row := rows[i]
-	if row.Revision != req.ExpectedRevision || row.FencedIncarnation != "" || s.reservedStreamIdentity(row.Identity) {
+	if row.Revision != req.ExpectedRevision || row.fenced() || s.cfg.NodeFailover.fencesIncarnation(row.NodeID, row.Incarnation) || s.reservedStreamIdentity(row.Identity) {
 		return store.ConfigurationPublication{}, ErrNodeRegistryConflict
 	}
 	d := s.router
 	d.mu.RLock()
 	n := d.byID[row.NodeID]
 	if n == nil || !n.registered || !n.capabilityObserved || n.config.Address != row.Address || n.info.Owner.Incarnation != row.Incarnation ||
-		n.info.Owner.Generation != 1 || !n.registryFencedAt.IsZero() || !n.policyCustodyMatches(&n.info) || n.policyUnknown || n.policyDirectoryInvalid {
+		n.info.Owner.Generation != 1 || s.isNodeFencedLocked(n) || !n.policyCustodyMatches(&n.info) || n.policyUnknown || n.policyDirectoryInvalid {
 		d.mu.RUnlock()
 		return store.ConfigurationPublication{}, store.ErrOwnerMismatch
 	}
@@ -424,7 +424,7 @@ func (s *Server) publishRegistryPolicy(ctx context.Context, req OnlineConfigurat
 		return store.ConfigurationPublication{}, err
 	}
 	d.mu.RLock()
-	stillCurrent := target.matches(d) && n.registryFencedAt.IsZero() && !n.policyUnknown && !n.policyDirectoryInvalid
+	stillCurrent := target.matches(d) && !s.isNodeFencedLocked(n) && !n.policyUnknown && !n.policyDirectoryInvalid
 	d.mu.RUnlock()
 	if !stillCurrent {
 		return store.ConfigurationPublication{}, store.ErrOwnerMismatch

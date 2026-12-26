@@ -238,9 +238,8 @@ func TestServeGatewayPostgresRegistryHotRefresh(t *testing.T) {
 	defer registry.Close()
 	registry.ClusterID = cfg.ClusterID
 	gatewayIdentity := cfg.GatewayIdentity
-	makeNode := func(id string) (server.RegisteredNode, string) {
+	makeNode := func(id, incarnation string) (server.RegisteredNode, string) {
 		t.Helper()
-		const incarnation = "persisted-incarnation"
 		row := server.RegisteredNode{NodeID: id, Identity: id, Incarnation: incarnation}
 		sandboxID, err := core.ExecutionIDForOperation(core.ExecutionRouteTag(id, incarnation, cfg.ClusterID), false, "gateway-test")
 		if err != nil {
@@ -266,8 +265,8 @@ func TestServeGatewayPostgresRegistryHotRefresh(t *testing.T) {
 		return row, sandboxID
 	}
 
-	static, staticID := makeNode("static")
-	dynamic, dynamicID := makeNode("dynamic")
+	static, staticID := makeNode("static", "persisted-incarnation")
+	dynamic, dynamicID := makeNode("dynamic", "persisted-incarnation")
 	registered, err := registry.RegisterNode(ctx, dynamic)
 	if err != nil {
 		t.Fatal(err)
@@ -366,10 +365,14 @@ func TestServeGatewayPostgresRegistryHotRefresh(t *testing.T) {
 	if got := get(staticID); got != http.StatusNoContent {
 		t.Fatalf("empty registry displaced the static route: status %d", got)
 	}
-	if _, err := registry.RegisterNode(ctx, dynamic); err != nil {
+	replacement, replacementID := makeNode("dynamic", "replacement-incarnation")
+	if _, err := registry.RegisterNode(ctx, replacement); err != nil {
 		t.Fatal(err)
 	}
-	waitForRoute(dynamicID, http.StatusNoContent)
+	waitForRoute(replacementID, http.StatusNoContent)
+	if got := get(dynamicID); got != http.StatusUnauthorized {
+		t.Fatalf("replacement restored retired route: status %d", got)
+	}
 }
 
 func TestGatewayDoctorRegistryOnlyChecksDSNOffline(t *testing.T) {

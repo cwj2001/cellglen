@@ -37,6 +37,7 @@ type executionRouter struct {
 	placementProfile    string
 	p2cDraw             func(int) int
 	nodeTaints          map[string][]NodeTaint
+	nodeFailover        *NodeFailoverConfig
 	templateCatchupWake chan struct{}
 	templateSyncWake    chan struct{}
 	burst               *BurstPressureTracker
@@ -175,6 +176,11 @@ func (n *executionNode) policyCustodyMatches(info *nodeagent.NodeInfo) bool {
 		info.PoolIdentity == n.policyPoolIdentity && info.NativeHomeIdentity == n.policyNativeHomeIdentity
 }
 
+// The caller holds the router lock.
+func (n *executionNode) fenced(static *NodeFailoverConfig) bool {
+	return !n.registryFencedAt.IsZero() || static.fencesIncarnation(n.config.ID, n.info.Owner.Incarnation)
+}
+
 func (n *executionNode) hasAnyTemplate() bool {
 	if n.config.TemplateID != "" && len(n.info.TemplateCatalog) == 0 {
 		return true
@@ -302,7 +308,7 @@ func (d *executionRouter) nodeTemplate(n *executionNode, templateID string) (nod
 func (d *executionRouter) updateEligible(n *executionNode) {
 	// Capacity is an advisory observation, not durable policy. Keep a fresh,
 	// non-cordoned owner selectable after its last advertised slot was full.
-	eligible := n.schedulingReady() && !n.seen.IsZero() && time.Since(n.seen) < d.lease && n.hasAnyTemplate()
+	eligible := d.schedulingReady(n) && !n.seen.IsZero() && time.Since(n.seen) < d.lease && n.hasAnyTemplate()
 	if eligible && n.slot < 0 {
 		n.slot = len(d.eligible)
 		d.eligible = append(d.eligible, n)
@@ -582,7 +588,7 @@ func (d *executionRouter) refreshAdmission(n *executionNode, info nodeagent.Node
 func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeagent.NodeInfo, start nodeObservationState) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if start.generation != n.observationGeneration || d.byID[n.config.ID] != n ||
+	if n.fenced(d.nodeFailover) || start.generation != n.observationGeneration || d.byID[n.config.ID] != n ||
 		n.seen != start.seen || n.capabilityObserved != start.capabilityObserved {
 		return false
 	}
@@ -634,7 +640,7 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.NodeInfo, cluster string, start nodeObservationState) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !n.registryFencedAt.IsZero() || start.generation != n.observationGeneration {
+	if n.fenced(d.nodeFailover) || start.generation != n.observationGeneration {
 		return false
 	}
 	if d.byID[n.config.ID] != n || info.Owner != n.info.Owner || info.RouteTag != n.info.RouteTag ||
@@ -759,7 +765,8 @@ func (d *executionRouter) observe(h core.NodeHeartbeat, conditions ...NodeCondit
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n := d.byID[h.ID]
-	if n != nil && h.Incarnation == n.info.Owner.Incarnation && !n.registryFencedAt.IsZero() {
+	if d.nodeFailover.fencesIncarnation(h.ID, h.Incarnation) ||
+		n != nil && h.Incarnation == n.info.Owner.Incarnation && !n.registryFencedAt.IsZero() {
 		return errNodeFenced
 	}
 	if n == nil || !n.policyCustodyMatches(&n.info) || h.Incarnation != n.info.Owner.Incarnation || h.TemplateID != n.config.TemplateID || h.CPUCount != n.config.CPUCount || h.MemoryMB != n.config.MemoryMB || h.DiskSizeMB != n.config.DiskSizeMB || h.ActiveInstances < 0 {
@@ -841,7 +848,7 @@ func (d *executionRouter) pendingPolicy(id string) (nodePolicyTarget, nodeagent.
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n := d.byID[id]
-	if n == nil || !n.policyCustodyMatches(&n.info) || n.policyUnknown || n.applyingPolicy || n.info.PolicyVersion == n.policyVersion {
+	if n == nil || n.fenced(d.nodeFailover) || !n.policyCustodyMatches(&n.info) || n.policyUnknown || n.applyingPolicy || n.info.PolicyVersion == n.policyVersion {
 		return nodePolicyTarget{}, nodeagent.NodePolicy{}, false
 	}
 	n.applyingPolicy = true
@@ -867,7 +874,7 @@ func (d *executionRouter) finishPolicy(target nodePolicyTarget, p nodeagent.Node
 	if !target.matches(d) {
 		return
 	}
-	if err != nil || !n.policyCustodyMatches(&n.info) || n.policyUnknown || n.policyVersion != p.Version || n.draining != p.Draining ||
+	if err != nil || n.fenced(d.nodeFailover) || !n.policyCustodyMatches(&n.info) || n.policyUnknown || n.policyVersion != p.Version || n.draining != p.Draining ||
 		n.config.MaxInstances != p.MaxInstances || n.maxSnapshots != p.MaxSnapshots {
 		return
 	}
@@ -1143,7 +1150,7 @@ func (d *executionRouter) readiness() readinessStatus {
 		}
 		if !n.policyDirectoryInvalid && !n.seen.IsZero() && now.Sub(n.seen) < d.lease {
 			fresh++
-			if n.schedulingReady() && n.hasAnyTemplate() {
+			if d.schedulingReady(n) && n.hasAnyTemplate() {
 				eligible++
 			}
 		}
