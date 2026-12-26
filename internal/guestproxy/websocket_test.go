@@ -130,6 +130,11 @@ func TestWebSocketOriginUsesConnectionSchemeAndSandboxSuffix(t *testing.T) {
 		want               bool
 	}{
 		{"both ports mapped", "8080-sbx-owned.apps.example:9443", "https://8080-sbx-owned.apps.example:8443", false, false, true},
+		{"ordinary subdomain", "admin.apps.example", "https://admin.apps.example:8443", false, false, false},
+		{"nested subdomain", "8080-sbx-owned.nested.apps.example", "https://8080-sbx-owned.nested.apps.example:8443", false, false, false},
+		{"invalid guest port", "65536-sbx-owned.apps.example", "https://65536-sbx-owned.apps.example:8443", false, false, false},
+		{"same port on ordinary subdomain", "admin.apps.example:8443", "https://admin.apps.example:8443", false, false, true},
+		{"explicit mapped ordinary origin", "admin.apps.example", "https://admin.apps.example:8443", false, true, true},
 		{"no relaxation outside suffix", "foreign.example", "https://foreign.example:8443", false, false, false},
 		{"no relaxation for suffix lookalike", "foreignapps.example", "https://foreignapps.example:8443", false, false, false},
 		{"no relaxation at suffix apex", "apps.example", "https://apps.example:8443", false, false, false},
