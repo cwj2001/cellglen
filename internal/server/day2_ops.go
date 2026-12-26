@@ -28,7 +28,7 @@ type Day2DrainState struct {
 }
 
 type Day2OpsConfig struct {
-	Events  *observability.ClusterEventLog
+	Events  observability.ClusterEventStore
 	Evictor *NodeDrainEvictor
 
 	// LookupNode is the read-only snapshot used by dry runs. Node callbacks can

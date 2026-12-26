@@ -311,6 +311,15 @@ type ClusterEventPage struct {
 	Truncated   bool             `json:"truncated,omitempty"`
 }
 
+// ClusterEventStore retains events in ascending ID order. A failed append
+// returns an event with no assigned ID.
+type ClusterEventStore interface {
+	Append(ClusterOpEvent) ClusterOpEvent
+	List(limit int, sinceID uint64, nodeID string) []ClusterOpEvent
+	Len() int
+	ListPage(limit int, sinceID uint64, nodeID string) ClusterEventPage
+}
+
 // ClusterEventLog retains the newest events in ID order. Its zero value is usable.
 type ClusterEventLog struct {
 	// Now overrides time.Now. Configure before use; it runs under the log lock.
@@ -332,16 +341,22 @@ func (l *ClusterEventLog) index(id uint64) int {
 	return int((id - 1) % uint64(len(l.buf)))
 }
 
+// TrimClusterEventMessage bounds a message without cutting through a UTF-8 rune.
+func TrimClusterEventMessage(message string) string {
+	if len(message) <= maxClusterEventMessageBytes {
+		return message
+	}
+	end := maxClusterEventMessageBytes
+	for end > 0 && !utf8.RuneStart(message[end]) {
+		end--
+	}
+	// Do not retain the original, potentially much larger backing string.
+	return strings.Clone(message[:end])
+}
+
 // Append assigns an ID and, unless supplied, a UTC timestamp.
 func (l *ClusterEventLog) Append(ev ClusterOpEvent) ClusterOpEvent {
-	if len(ev.Message) > maxClusterEventMessageBytes {
-		end := maxClusterEventMessageBytes
-		for end > 0 && !utf8.RuneStart(ev.Message[end]) {
-			end--
-		}
-		// Do not retain the original, potentially much larger backing string.
-		ev.Message = strings.Clone(ev.Message[:end])
-	}
+	ev.Message = TrimClusterEventMessage(ev.Message)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
