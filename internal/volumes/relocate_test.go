@@ -14,6 +14,7 @@ const (
 	relocateTarget = "sb-target"
 	relocateFrom   = "node-source"
 	relocateTo     = "node-target"
+	relocateOther  = "node-other"
 )
 
 func TestRelocateSuspendedAttachments(t *testing.T) {
@@ -30,7 +31,11 @@ func TestRelocateSuspendedAttachments(t *testing.T) {
 				t.Run("RefuseSource-"+string(state), func(t *testing.T) { testRelocateRefusesSource(t, backend.open(t), state) })
 			}
 			t.Run("TargetOnly", func(t *testing.T) { testRelocateTargetOnly(t, backend.open(t)) })
-			t.Run("RefuseOccupiedTarget", func(t *testing.T) { testRelocateRefusesOccupiedTarget(t, backend.open(t)) })
+			t.Run("RefuseMisdirectedNodeRetry", func(t *testing.T) { testRelocateRefusesMisdirectedNodeRetry(t, backend.open(t)) })
+			t.Run("RefuseWrongSourceNode", func(t *testing.T) { testRelocateRefusesWrongSourceNode(t, backend.open(t)) })
+			t.Run("RefuseOccupiedTarget", func(t *testing.T) { testRelocateRefusesOccupiedTarget(t, backend.open(t), relocateTo) })
+			t.Run("RefuseOccupiedTargetOnOtherNode", func(t *testing.T) { testRelocateRefusesOccupiedTarget(t, backend.open(t), relocateOther) })
+			t.Run("RefuseSharedVolumeOnOtherNode", func(t *testing.T) { testRelocateRefusesSharedVolumeOnOtherNode(t, backend.open(t)) })
 			t.Run("NoLeasesAndInvalidInput", func(t *testing.T) { testRelocateNoLeasesAndInvalidInput(t, backend.open(t)) })
 			t.Run("ObjectPublication", func(t *testing.T) { testRelocateObjectPublication(t, backend.open(t)) })
 		})
@@ -75,6 +80,39 @@ func requireRelocateBindings(t *testing.T, got, want []Attachment) {
 	t.Helper()
 	if !slices.Equal(got, want) {
 		t.Fatalf("bindings = %+v, want %+v", got, want)
+	}
+}
+
+func requireRelocationRejected(t *testing.T, m *Manager, fromID, fromNode, toID, toNode string, bindings ...Attachment) {
+	t.Helper()
+	ctx := t.Context()
+	wantByNode := map[string][]Attachment{fromNode: nil}
+	wantByNode[toNode] = nil
+	before := make(map[string]Volume, len(bindings))
+	for _, a := range bindings {
+		wantByNode[a.NodeID] = append(wantByNode[a.NodeID], a)
+		if _, ok := before[a.VolumeID]; ok {
+			continue
+		}
+		v, err := m.Get(ctx, a.VolumeID)
+		requireOK(t, err)
+		before[a.VolumeID] = v
+	}
+
+	got, err := m.RelocateSuspendedAttachments(ctx, fromID, fromNode, toID, toNode, MaxLeaseTTL)
+	requireError(t, err, ErrUnsupportedState)
+	requireRelocateBindings(t, got, nil)
+	for node, want := range wantByNode {
+		got, err := m.ListNodeAttachments(ctx, node)
+		requireOK(t, err)
+		requireRelocateBindings(t, got, want)
+	}
+	for id, v := range before {
+		after, err := m.Get(ctx, id)
+		requireOK(t, err)
+		if after.FenceToken != v.FenceToken || after.Revision != v.Revision {
+			t.Fatalf("refused relocation mutated catalog: %+v -> %+v", v, after)
+		}
 	}
 }
 
@@ -151,6 +189,9 @@ func testRelocateTransfer(t *testing.T, s Store) {
 		t.Fatalf("unrelated reader changed: %+v -> %+v", reader, unchanged)
 	}
 
+	// A lost reply cannot be replayed to a different node, even though the
+	// source no longer has leases and the requested target node is empty.
+	requireRelocationRejected(t, m, relocateSource, relocateFrom, relocateTarget, relocateOther, moved...)
 	got, err = m.RelocateSuspendedAttachments(ctx, relocateSource, relocateFrom, relocateTarget, relocateTo, MaxLeaseTTL)
 	requireOK(t, err)
 	requireRelocateBindings(t, got, moved)
@@ -187,26 +228,10 @@ func testRelocateTransfer(t *testing.T, s Store) {
 }
 
 func testRelocateRefusesSource(t *testing.T, s Store, liveState AttachmentState) {
-	ctx := t.Context()
 	m, _ := testManager(t, s, nil)
 	first := createRelocateBinding(t, m, AttachSpec{VolumeID: "first", SandboxID: relocateSource, NodeID: relocateFrom}, AttachmentStateSuspendedBound)
 	live := createRelocateBinding(t, m, AttachSpec{VolumeID: "live", SandboxID: relocateSource, NodeID: relocateFrom}, liveState)
-	before, err := m.Get(ctx, first.VolumeID)
-	requireOK(t, err)
-	got, err := m.RelocateSuspendedAttachments(ctx, relocateSource, relocateFrom, relocateTarget, relocateTo, MaxLeaseTTL)
-	requireError(t, err, ErrUnsupportedState)
-	requireRelocateBindings(t, got, nil)
-	got, err = m.ListNodeAttachments(ctx, relocateFrom)
-	requireOK(t, err)
-	requireRelocateBindings(t, got, []Attachment{first, live})
-	got, err = m.ListNodeAttachments(ctx, relocateTo)
-	requireOK(t, err)
-	requireRelocateBindings(t, got, nil)
-	after, err := m.Get(ctx, first.VolumeID)
-	requireOK(t, err)
-	if after.FenceToken != before.FenceToken || after.Revision != before.Revision {
-		t.Fatalf("refused relocation mutated catalog: %+v -> %+v", before, after)
-	}
+	requireRelocationRejected(t, m, relocateSource, relocateFrom, relocateTarget, relocateTo, first, live)
 }
 
 func testRelocateTargetOnly(t *testing.T, s Store) {
@@ -225,20 +250,39 @@ func testRelocateTargetOnly(t *testing.T, s Store) {
 	requireRelocateBindings(t, got, []Attachment{attaching, detaching})
 }
 
-func testRelocateRefusesOccupiedTarget(t *testing.T, s Store) {
+func testRelocateRefusesMisdirectedNodeRetry(t *testing.T, s Store) {
 	ctx := t.Context()
 	m, _ := testManager(t, s, nil)
+	createRelocateBinding(t, m, AttachSpec{VolumeID: "suspended", SandboxID: relocateSource, NodeID: relocateFrom}, AttachmentStateSuspendedBound)
+	moved, err := m.RelocateSuspendedAttachments(ctx, relocateSource, relocateFrom, relocateSource, relocateTo, MaxLeaseTTL)
+	requireOK(t, err)
+	if len(moved) != 1 || moved[0].NodeID != relocateTo {
+		t.Fatalf("relocation returned %+v", moved)
+	}
+	requireRelocationRejected(t, m, relocateSource, relocateFrom, relocateSource, relocateOther, moved...)
+}
+
+func testRelocateRefusesWrongSourceNode(t *testing.T, s Store) {
+	m, _ := testManager(t, s, nil)
+	source := createRelocateBinding(t, m, AttachSpec{VolumeID: "wrong-source", SandboxID: relocateSource, NodeID: relocateOther}, AttachmentStateSuspendedBound)
+	target := createRelocateBinding(t, m, AttachSpec{VolumeID: "at-target", SandboxID: relocateTarget, NodeID: relocateTo}, AttachmentStateSuspendedBound)
+	requireRelocationRejected(t, m, relocateSource, relocateFrom, relocateTarget, relocateTo, source, target)
+}
+
+func testRelocateRefusesOccupiedTarget(t *testing.T, s Store, targetNode string) {
+	m, _ := testManager(t, s, nil)
 	source := createRelocateBinding(t, m, AttachSpec{VolumeID: "suspended", SandboxID: relocateSource, NodeID: relocateFrom}, AttachmentStateSuspendedBound)
-	target := createRelocateBinding(t, m, AttachSpec{VolumeID: "occupied", SandboxID: relocateTarget, NodeID: relocateTo}, AttachmentStateAttached)
-	got, err := m.RelocateSuspendedAttachments(ctx, relocateSource, relocateFrom, relocateTarget, relocateTo, MaxLeaseTTL)
-	requireError(t, err, ErrUnsupportedState)
-	requireRelocateBindings(t, got, nil)
-	got, err = m.ListNodeAttachments(ctx, relocateFrom)
+	target := createRelocateBinding(t, m, AttachSpec{VolumeID: "occupied", SandboxID: relocateTarget, NodeID: targetNode}, AttachmentStateAttached)
+	requireRelocationRejected(t, m, relocateSource, relocateFrom, relocateTarget, relocateTo, source, target)
+}
+
+func testRelocateRefusesSharedVolumeOnOtherNode(t *testing.T, s Store) {
+	ctx := t.Context()
+	m, _ := testManager(t, s, nil)
+	source := createRelocateBinding(t, m, AttachSpec{VolumeID: "shared", SandboxID: relocateSource, NodeID: relocateFrom, ReadOnly: true}, AttachmentStateSuspendedBound)
+	_, target, err := m.Attach(ctx, AttachSpec{VolumeID: source.VolumeID, SandboxID: relocateTarget, NodeID: relocateOther, ReadOnly: true})
 	requireOK(t, err)
-	requireRelocateBindings(t, got, []Attachment{source})
-	got, err = m.ListNodeAttachments(ctx, relocateTo)
-	requireOK(t, err)
-	requireRelocateBindings(t, got, []Attachment{target})
+	requireRelocationRejected(t, m, relocateSource, relocateFrom, relocateTarget, relocateTo, source, target)
 }
 
 func testRelocateNoLeasesAndInvalidInput(t *testing.T, s Store) {

@@ -281,15 +281,15 @@ func (s *sqlStore) RelocateSuspendedAttachments(ctx context.Context, fromSandbox
 	if err := validateRelocation(fromSandboxID, fromNodeID, toSandboxID, toNodeID, leaseTTL); err != nil {
 		return nil, err
 	}
-	const predicate = `(sandbox_id=$1 AND node_id=$2) OR (sandbox_id=$3 AND node_id=$4)`
-	args := []any{fromSandboxID, fromNodeID, toSandboxID, toNodeID}
+	const predicate = `sandbox_id=$1 OR sandbox_id=$2`
+	args := []any{fromSandboxID, toSandboxID}
 	var relocated []Attachment
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		parents, err := s.lockAttachmentParents(ctx, tx, predicate, args...)
 		if err != nil {
 			return err
 		}
-		// Read both owners in one fresh snapshot after waiting for the locks.
+		// Read both sandboxes in one fresh snapshot after waiting for the locks.
 		// A concurrent move or attach may have added a parent to the set. Fail
 		// without writing rather than acquire that lock out of order or ignore it.
 		rows, err := tx.QueryContext(ctx, `SELECT `+attachmentColumns+` FROM volume_attachments WHERE `+predicate+` ORDER BY rowid`, args...)
@@ -300,17 +300,23 @@ func (s *sqlStore) RelocateSuspendedAttachments(ctx context.Context, fromSandbox
 		if err != nil || len(leases) == 0 {
 			return err
 		}
+		owner := &leases[0]
+		targetOnly := owner.SandboxID == toSandboxID && owner.NodeID == toNodeID
+		if !targetOnly && (owner.SandboxID != fromSandboxID || owner.NodeID != fromNodeID) {
+			return ErrUnsupportedState
+		}
+		for _, a := range leases[1:] {
+			if a.SandboxID != owner.SandboxID || a.NodeID != owner.NodeID {
+				return ErrUnsupportedState // do not merge leases into an occupied target
+			}
+		}
 		byID := make(map[string]*Volume, len(parents))
 		for i := range parents {
 			byID[parents[i].ID] = &parents[i]
 		}
-		targetOnly := leases[0].SandboxID == toSandboxID && leases[0].NodeID == toNodeID
 		for _, a := range leases {
 			if byID[a.VolumeID] == nil {
 				return ErrRevisionConflict
-			}
-			if a.SandboxID != leases[0].SandboxID || a.NodeID != leases[0].NodeID {
-				return ErrUnsupportedState // do not merge leases into an occupied target
 			}
 			switch a.State {
 			case AttachmentStateSuspendedBound:
