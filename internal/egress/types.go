@@ -90,16 +90,17 @@ type IPv6 struct {
 // inventory. Compile independently checks the concrete slot topology.
 // Infrastructure is a separate ceiling, never a caller-selectable workload grant.
 type Ceiling struct {
-	Version          int            `json:"version"`
-	Mode             Mode           `json:"mode"`
-	Rules            []Rule         `json:"rules,omitempty"`
-	Domains          []DomainRule   `json:"domains,omitempty"`
-	CredentialRoutes []string       `json:"credentialRoutes,omitempty"`
-	ProtectedAllow   []Rule         `json:"protectedAllow,omitempty"`
-	DNSServers       []netip.Addr   `json:"dnsServers,omitempty"`
-	IPv6             IPv6           `json:"ipv6"`
-	Protected        []netip.Prefix `json:"protected,omitempty"`
-	Infrastructure   []Rule         `json:"infrastructure,omitempty"`
+	Version               int            `json:"version"`
+	Mode                  Mode           `json:"mode"`
+	Rules                 []Rule         `json:"rules,omitempty"`
+	Domains               []DomainRule   `json:"domains,omitempty"`
+	CredentialRoutes      []string       `json:"credentialRoutes,omitempty"`
+	AllowCredentialBroker *bool          `json:"allowCredentialBroker,omitempty"`
+	ProtectedAllow        []Rule         `json:"protectedAllow,omitempty"`
+	DNSServers            []netip.Addr   `json:"dnsServers,omitempty"`
+	IPv6                  IPv6           `json:"ipv6"`
+	Protected             []netip.Prefix `json:"protected,omitempty"`
+	Infrastructure        []Rule         `json:"infrastructure,omitempty"`
 
 	// Derived from the current topology, not part of the operator declaration
 	// or its digest. A protected exception cannot override slot isolation.

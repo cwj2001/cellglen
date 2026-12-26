@@ -76,12 +76,9 @@ Clear rules with `cellglen sandbox network set "$SID" --clear` and delete finish
 
 ## 2. Configure static routes (operator-managed)
 
-Static routes use matching names (e.g., `openai`) across the helper policy, worker config, and sandbox grant:
+Named routes use matching names (e.g., `openai`) in worker policy and the sandbox grant:
 
-1. **Permit route name in `/etc/cellglen/vmm-helper.json`** via the [drained policy update procedure](egress.md#configure-the-node-ceiling) (preserve all other settings):
-   ```json
-   { "egress": { "version": 1, "mode": "deny", "credentialRoutes": ["openai"] } }
-   ```
+1. **Check the static helper ceiling.** With the default `allowCredentialBroker`, adding an HTTPS route does not require changing the helper. Explicit `false` retains the legacy `egress.credentialRoutes` restriction. See [drain requirements](egress.md#configure-the-node-ceiling).
 2. **Store the secret & define `egressBroker` on the execution node** (`config/sandboxd.json` local or `config/node-agent.json` cluster; remote controllers reject top-level `egressBroker`):
    - Place the key in a service-user-owned `0700` dir as a nonsymlink, single-link regular `0600` file (max 16 KiB; one trailing LF/CRLF stripped). Back up separately.
    ```json

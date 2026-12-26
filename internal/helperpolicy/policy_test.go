@@ -725,6 +725,41 @@ func TestCeilingDomainCoverage(t *testing.T) {
 	}
 }
 
+func TestCredentialBrokerHelperTransition(t *testing.T) {
+	off, on := false, true
+	base := policyFixture(t)
+	base.Egress.CredentialRoutes = []string{"repo"}
+	for _, tc := range []struct {
+		name                     string
+		old, next                *bool
+		oldPorts, nextPorts      []uint16
+		dropLegacyRoutes, drains bool
+	}{
+		{"default retains legacy compatibility", nil, nil, nil, nil, true, false},
+		{"explicit enable", nil, &on, nil, nil, false, false},
+		{"disable default", nil, &off, nil, nil, false, true},
+		{"disable explicit", &on, &off, nil, nil, false, true},
+		{"restore default", &off, nil, nil, nil, true, false},
+		{"remove legacy grant while disabled", &off, &off, nil, nil, true, true},
+		{"bound previously unbounded ports", nil, nil, nil, []uint16{443}, false, true},
+		{"remove one bounded port", nil, nil, []uint16{443, 8443}, []uint16{443}, false, true},
+		{"extend port bounds", nil, nil, []uint16{443}, []uint16{443, 8443}, false, false},
+		{"clear port bounds", nil, nil, []uint16{443}, nil, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, next := base, base
+			old.AllowCredentialBroker, next.AllowCredentialBroker = tc.old, tc.next
+			old.CredentialBrokerPorts, next.CredentialBrokerPorts = tc.oldPorts, tc.nextPorts
+			if tc.dropLegacyRoutes {
+				next.Egress.CredentialRoutes = nil
+			}
+			if got := requiresDrain(old, next); got != tc.drains {
+				t.Errorf("requiresDrain = %v, want %v", got, tc.drains)
+			}
+		})
+	}
+}
+
 func TestCeilingIndependentGrantSurfaces(t *testing.T) {
 	base := policyFixture(t).Egress
 	base.Domains = []egress.DomainRule{{Domain: "*.example.com", Protocol: egress.TCP, Ports: []egress.PortRange{{443, 443}}}}
@@ -738,7 +773,12 @@ func TestCeilingIndependentGrantSurfaces(t *testing.T) {
 		{"allow covers allowlist", func(c *egress.Ceiling) { c.Mode, c.Rules, c.Domains = egress.Allow, nil, nil }, true},
 		{"deny does not cover allowlist", func(c *egress.Ceiling) { c.Mode, c.Rules, c.Domains = egress.Deny, nil, nil }, false},
 		{"additional credential route", func(c *egress.Ceiling) { c.CredentialRoutes = []string{"metadata", "archive", "build", "archive"} }, true},
-		{"replaced credential route", func(c *egress.Ceiling) { c.CredentialRoutes = []string{"build", "metadata"} }, false},
+		{"replaced legacy route while dynamic broker is active", func(c *egress.Ceiling) { c.CredentialRoutes = []string{"build", "metadata"} }, true},
+		{"replaced route with dynamic broker disabled", func(c *egress.Ceiling) {
+			off := false
+			c.AllowCredentialBroker = &off
+			c.CredentialRoutes = []string{"build", "metadata"}
+		}, false},
 		{"additional resolver", func(c *egress.Ceiling) {
 			c.DNSServers = []netip.Addr{netip.MustParseAddr("8.8.8.8"), base.DNSServers[0]}
 		}, true},

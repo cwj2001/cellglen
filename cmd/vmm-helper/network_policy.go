@@ -417,20 +417,35 @@ func prepareNetwork(c firecracker.JailConfig, index int, request firecracker.Net
 	return firecracker.NetworkPlan{Policy: policy, HostStoragePorts: locals}, nil
 }
 
-func authorizeNetworkPlan(ceiling egress.Ceiling, input firecracker.NetworkPlan) error {
+func authorizeNetworkPlan(c firecracker.JailConfig, ceiling egress.Ceiling, input firecracker.NetworkPlan) ([]uint16, error) {
 	if err := egress.CheckRestore(ceiling, input.Policy); err != nil {
-		return err
+		return nil, err
 	}
 	if !input.Restore {
 		current, err := egress.Resolve(ceiling, egress.Request{})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if input.Policy.CeilingDigest != current.CeilingDigest {
-			return errors.New("fresh network plan ceiling changed")
+			return nil, errors.New("fresh network plan ceiling changed")
 		}
 	}
-	return nil
+	ports, err := effectiveBrokerPorts(input.Policy, input.CredentialBrokerPorts)
+	if err != nil {
+		return nil, err
+	}
+	if (len(input.Policy.Domains) > 0 || input.Policy.HasBroker()) && slices.Contains(input.HostStoragePorts, 53) {
+		return nil, errors.New("host storage port conflicts with slot DNS proxy")
+	}
+	for _, p := range ports {
+		if len(c.CredentialBrokerPorts) > 0 && !slices.Contains(c.CredentialBrokerPorts, p) {
+			return nil, errors.New("slot credential broker port outside helper bounds")
+		}
+		if slices.Contains(input.HostStoragePorts, p) {
+			return nil, errors.New("host storage port conflicts with slot credential broker")
+		}
+	}
+	return ports, nil
 }
 
 func compileNetwork(c firecracker.JailConfig, index int, input firecracker.NetworkPlan, inventory []netip.Addr, published []uint16) (egress.RulesetPlan, error) {
@@ -443,20 +458,9 @@ func compileNetworkForGen(c firecracker.JailConfig, index int, input firecracker
 		return egress.RulesetPlan{}, err
 	}
 	ceiling := c.BoundCeiling(t)
-	if err := authorizeNetworkPlan(ceiling, input); err != nil {
-		return egress.RulesetPlan{}, err
-	}
-	brokerPorts, err := effectiveBrokerPorts(input.Policy, input.CredentialBrokerPorts)
+	brokerPorts, err := authorizeNetworkPlan(c, ceiling, input)
 	if err != nil {
 		return egress.RulesetPlan{}, err
-	}
-	if (len(input.Policy.Domains) > 0 || input.Policy.HasBroker()) && slices.Contains(input.HostStoragePorts, 53) {
-		return egress.RulesetPlan{}, errors.New("host storage port conflicts with slot DNS proxy")
-	}
-	for _, p := range brokerPorts {
-		if slices.Contains(input.HostStoragePorts, p) {
-			return egress.RulesetPlan{}, errors.New("host storage port conflicts with slot credential broker")
-		}
 	}
 	t.PublishedTCP = published
 	t.PublishedTCPRanges = input.PublishedTCPRanges
@@ -1179,7 +1183,10 @@ func authorizeSlotBoot(c firecracker.JailConfig, s state, inventory []netip.Addr
 	if err != nil {
 		return err
 	}
-	return authorizeNetworkPlan(c.BoundCeiling(topology), firecracker.NetworkPlan{Policy: *s.Policy, Restore: s.Restore})
+	_, err = authorizeNetworkPlan(c, c.BoundCeiling(topology), firecracker.NetworkPlan{
+		Policy: *s.Policy, Restore: s.Restore, HostStoragePorts: s.HostStoragePorts, CredentialBrokerPorts: s.CredentialBrokerPorts,
+	})
+	return err
 }
 
 func (h *authority) inspectNetworkBeforeBoot(s state) error {

@@ -636,9 +636,12 @@ func (f *Firecracker) CheckEgressRestore(ctx context.Context, id string, capture
 	}
 	ceiling := egress.Ceiling{Version: egress.SchemaVersion, Mode: ceilingMode,
 		Rules: ceilingRules, Domains: ceilingDomains,
-		CredentialRoutes: current.CredentialRoutes,
-		ProtectedAllow:   append(slices.Clone(current.ProtectedAllow), current.DomainProtectedAllow...),
-		Infrastructure:   current.Infrastructure, IPv6: egress.IPv6{Enabled: current.IPv6}}
+		// This is the helper's resolved grant, not its configurable ceiling.
+		// A missing grant in that answer must never be synthesized on restore.
+		AllowCredentialBroker: new(false),
+		CredentialRoutes:      current.CredentialRoutes,
+		ProtectedAllow:        append(slices.Clone(current.ProtectedAllow), current.DomainProtectedAllow...),
+		Infrastructure:        current.Infrastructure, IPv6: egress.IPv6{Enabled: current.IPv6}}
 	for _, rule := range current.DNS {
 		address := rule.CIDR.Addr()
 		if !slices.Contains(ceiling.DNSServers, address) {

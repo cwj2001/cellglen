@@ -55,8 +55,10 @@ func TestCredentialRouteSlugAndDecodeRequest(t *testing.T) {
 }
 
 func TestCredentialRouteResolutionCeilingAndRestore(t *testing.T) {
-	// Zero-trust broker-only ceiling: Mode=Deny with explicit credentialRoutes.
+	// Explicit opt-out preserves the legacy credential-route slug allowlist.
 	c := ceiling(Deny)
+	off := false
+	c.AllowCredentialBroker = &off
 	c.CredentialRoutes = []string{"github", "openai"}
 
 	// Opt-in broker-only sandbox succeeds with zero direct internet/DNS grants.
@@ -85,10 +87,30 @@ func TestCredentialRouteResolutionCeilingAndRestore(t *testing.T) {
 	if err := CheckRestore(c, capBroker); err != nil {
 		t.Fatalf("expected CheckRestore to pass: %v", err)
 	}
-	shrunk := ceiling(Deny)
+	shrunk := c
 	shrunk.CredentialRoutes = []string{"github"}
 	if err := CheckRestore(shrunk, capBroker); !errors.Is(err, ErrIncompatible) {
 		t.Fatalf("expected ErrIncompatible when destination omits route, got %v", err)
+	}
+
+	// Both omitted and explicitly enabled settings admit new slugs and restore
+	// old captures without consulting the legacy list. They never grant a route
+	// without a request or bypass the captured digest.
+	on := true
+	r := decoded(t, `{"egress":{"mode":"deny","credentialRoutes":["anthropic"]}}`)
+	for _, enabled := range []*bool{nil, &on} {
+		shrunk.AllowCredentialBroker = enabled
+		captured := resolved(t, shrunk, r)
+		if !slices.Equal(captured.CredentialRoutes, []string{"anthropic"}) {
+			t.Fatalf("dynamic route not captured: %v", captured.CredentialRoutes)
+		}
+		if err := CheckRestore(shrunk, capBroker); err != nil {
+			t.Fatalf("restore of previously listed route rejected: %v", err)
+		}
+		captured.Digest = capBroker.Digest
+		if err := CheckRestore(shrunk, captured); err == nil {
+			t.Fatal("restored a capture with an invalid digest")
+		}
 	}
 }
 

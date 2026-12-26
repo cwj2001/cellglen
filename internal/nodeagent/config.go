@@ -82,6 +82,7 @@ type Config struct {
 	StateDir                     string                              `json:"stateDir"`
 	Listen                       string                              `json:"listen"`
 	ControlPlaneURL              string                              `json:"controlPlaneUrl"`
+	ControlPlaneURLs             []string                            `json:"controlPlaneUrls,omitempty"`
 	ControllerIdentity           string                              `json:"controllerIdentity"`
 	DataGatewayIdentities        []string                            `json:"dataGatewayIdentities,omitempty"`
 	MetricsIdentity              string                              `json:"metricsIdentity,omitempty"`

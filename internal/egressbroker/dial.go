@@ -23,12 +23,22 @@ var (
 // even when allowPrivateUpstream is true: cloud metadata endpoints and
 // CellGlen internal slot networks can never be targeted by the broker.
 var neverAllowPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("169.254.169.254/32"),
-	netip.MustParsePrefix("169.254.170.2/32"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("fe80::/10"),
 	netip.MustParsePrefix("fd00:ec2::254/128"),
 	netip.MustParsePrefix("172.30.0.0/30"),
 	netip.MustParsePrefix("10.200.0.0/16"),
 }
+
+var (
+	invalidUpstreamPrefixes   = egress.InvalidPrefixes()
+	protectedUpstreamPrefixes = egress.ProtectedPrefixes()
+	errUpstreamDNS            = errors.New("egress_broker_dns_unavailable")
+	errUpstreamDial           = errors.New("egress_broker_upstream_dial_failed")
+)
 
 // IPResolver abstracts DNS lookup for deterministic SSRF/rebind testing.
 type IPResolver interface {
@@ -48,7 +58,7 @@ func overlapsNeverAllow(p netip.Prefix) bool {
 			return true
 		}
 	}
-	for _, invalid := range egress.InvalidPrefixes() {
+	for _, invalid := range invalidUpstreamPrefixes {
 		if p.Overlaps(invalid) {
 			return true
 		}
@@ -70,7 +80,7 @@ func ValidateDestinationIP(ip netip.Addr, hardDeny, extraProtected []netip.Prefi
 			return ErrSSRFBlocked
 		}
 	}
-	for _, p := range egress.InvalidPrefixes() {
+	for _, p := range invalidUpstreamPrefixes {
 		if p.Contains(ip) {
 			return ErrSSRFBlocked
 		}
@@ -81,7 +91,7 @@ func ValidateDestinationIP(ip netip.Addr, hardDeny, extraProtected []netip.Prefi
 		}
 	}
 	isProtected := false
-	for _, p := range egress.ProtectedPrefixes() {
+	for _, p := range protectedUpstreamPrefixes {
 		if p.Contains(ip) {
 			isProtected = true
 			break
@@ -160,7 +170,53 @@ func (r systemIPResolver) LookupNetIP(ctx context.Context, _ string, host string
 	if err6 != nil {
 		return nil, err6
 	}
-	return nil, errors.New("egress_broker_dns_unavailable")
+	return nil, errUpstreamDNS
+}
+
+type dialContextFunc = func(context.Context, string, string) (net.Conn, error)
+
+type dialDependencies struct {
+	connect          dialContextFunc
+	control          *controlDeny
+	providerLoopback bool
+}
+
+func (d dialDependencies) connector(timeout time.Duration) dialContextFunc {
+	if d.connect != nil {
+		return d.connect
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	return (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext
+}
+
+func (d dialDependencies) validate(ip netip.Addr, hard, topology []netip.Prefix, allowPrivate bool, allowed []netip.Prefix) error {
+	if d.control != nil && d.control.blocksIP(ip) {
+		return ErrSSRFBlocked
+	}
+	// An explicit literal loopback address may identify a host-configured
+	// credential provider, never a guest route or DNS result.
+	if d.providerLoopback && ip.IsLoopback() && !ip.Is4In6() {
+		for _, p := range hard {
+			if p.Contains(ip) {
+				return ErrSSRFBlocked
+			}
+		}
+		return nil
+	}
+	return ValidateDestinationIP(ip, hard, topology, allowPrivate, allowed)
+}
+
+func resolveUpstream(ctx context.Context, resolver IPResolver, host string) ([]netip.Addr, error) {
+	addrs, err := resolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, errors.Join(errUpstreamDNS, err)
+	}
+	if len(addrs) == 0 {
+		return nil, errUpstreamDNS
+	}
+	return addrs, nil
 }
 
 // newRouteDialer constructs a DialContext pinned strictly to originHost:originPort.
@@ -175,20 +231,15 @@ func newRouteDialer(
 	allowedPrivateCIDRs []netip.Prefix,
 	resolver IPResolver,
 	dialTimeout time.Duration,
-) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	deps dialDependencies,
+) dialContextFunc {
 	if resolver == nil {
 		resolver = systemIPResolver{base: net.DefaultResolver}
-	}
-	if dialTimeout <= 0 {
-		dialTimeout = 10 * time.Second
 	}
 	hardDenyCopy := slices.Clone(hardDeny)
 	protectedCopy := slices.Clone(extraProtected)
 	allowedCopy := slices.Clone(allowedPrivateCIDRs)
-	dialer := &net.Dialer{
-		Timeout:   dialTimeout,
-		KeepAlive: 30 * time.Second,
-	}
+	connect := deps.connector(dialTimeout)
 
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		switch network {
@@ -197,7 +248,7 @@ func newRouteDialer(
 			return nil, ErrSSRFBlocked
 		}
 		host, port, err := net.SplitHostPort(addr)
-		if err != nil || port != originPort || host != originHost {
+		if err != nil || port != originPort || host != originHost || deps.control != nil && deps.control.blocksHost(host) {
 			return nil, ErrSSRFBlocked
 		}
 
@@ -205,9 +256,9 @@ func newRouteDialer(
 		if literal, err := netip.ParseAddr(host); err == nil {
 			addrs = []netip.Addr{literal}
 		} else {
-			resolved, err := resolver.LookupNetIP(ctx, "ip", host)
-			if err != nil || len(resolved) == 0 {
-				return nil, errors.New("egress_broker_dns_unavailable")
+			resolved, err := resolveUpstream(ctx, resolver, host)
+			if err != nil {
+				return nil, err
 			}
 			addrs = resolved
 		}
@@ -215,7 +266,7 @@ func newRouteDialer(
 		// Fail closed if ANY resolved IP violates protected/metadata policy
 		// (prevents split-answer DNS rebinding).
 		for _, ip := range addrs {
-			if err := ValidateDestinationIP(ip, hardDenyCopy, protectedCopy, allowPrivate, allowedCopy); err != nil {
+			if err := deps.validate(ip, hardDenyCopy, protectedCopy, allowPrivate, allowedCopy); err != nil {
 				return nil, err
 			}
 		}
@@ -225,7 +276,7 @@ func newRouteDialer(
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			conn, err := connect(ctx, network, net.JoinHostPort(ip.String(), port))
 			if err == nil {
 				return conn, nil
 			}
@@ -234,7 +285,7 @@ func newRouteDialer(
 		if lastErr != nil {
 			return nil, lastErr
 		}
-		return nil, errors.New("egress_broker_upstream_dial_failed")
+		return nil, errUpstreamDial
 	}
 }
 
@@ -269,20 +320,15 @@ func newDynamicDialer(
 	allowedPrivateCIDRs []netip.Prefix,
 	resolver IPResolver,
 	dialTimeout time.Duration,
-) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	deps dialDependencies,
+) dialContextFunc {
 	if resolver == nil {
 		resolver = systemIPResolver{base: net.DefaultResolver}
-	}
-	if dialTimeout <= 0 {
-		dialTimeout = 10 * time.Second
 	}
 	hardDenyCopy := slices.Clone(hardDeny)
 	protectedCopy := slices.Clone(extraProtected)
 	allowedCopy := slices.Clone(allowedPrivateCIDRs)
-	dialer := &net.Dialer{
-		Timeout:   dialTimeout,
-		KeepAlive: 30 * time.Second,
-	}
+	connect := deps.connector(dialTimeout)
 
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		switch network {
@@ -303,16 +349,16 @@ func newDynamicDialer(
 			return nil, ErrSSRFBlocked
 		}
 		canonicalHost, err := egress.CanonicalDomainName(host)
-		if err != nil {
+		if err != nil || deps.control != nil && deps.control.blocksHost(canonicalHost) {
 			return nil, ErrSSRFBlocked
 		}
-		resolved, err := resolver.LookupNetIP(ctx, "ip", canonicalHost)
-		if err != nil || len(resolved) == 0 {
-			return nil, errors.New("egress_broker_dns_unavailable")
+		resolved, err := resolveUpstream(ctx, resolver, canonicalHost)
+		if err != nil {
+			return nil, err
 		}
 		pol, hasPol := dynamicDialPolicyFrom(ctx)
 		for _, ip := range resolved {
-			if err := ValidateDestinationIP(ip, hardDenyCopy, protectedCopy, allowPrivate, allowedCopy); err != nil {
+			if err := deps.validate(ip, hardDenyCopy, protectedCopy, allowPrivate, allowedCopy); err != nil {
 				return nil, err
 			}
 			if hasPol {
@@ -331,7 +377,7 @@ func newDynamicDialer(
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			conn, err := connect(ctx, network, net.JoinHostPort(ip.String(), port))
 			if err == nil {
 				return conn, nil
 			}
@@ -340,6 +386,6 @@ func newDynamicDialer(
 		if lastErr != nil {
 			return nil, lastErr
 		}
-		return nil, errors.New("egress_broker_upstream_dial_failed")
+		return nil, errUpstreamDial
 	}
 }

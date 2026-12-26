@@ -164,13 +164,13 @@ func TestCreateAndRestoreEgressCredentialRoutesAPI(t *testing.T) {
 				Name: "openai", Origin: fmt.Sprintf("https://api.openai.test:%s", upURL.Port()),
 				HeaderName: "Authorization", HeaderPrefix: "Bearer ", EnvVar: "OPENAI_API_KEY",
 				SecretFile: openaiPath, CAFile: caPath, AllowPrivateUpstream: true,
-				AllowedPrivateCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+				AllowedPrivateCIDRs: []netip.Prefix{netip.MustParsePrefix("10.42.130.21/32")},
 			},
 			{
 				Name: "github", Origin: fmt.Sprintf("https://api.github.test:%s", upURL.Port()),
 				HeaderName: "X-Api-Key", EnvVar: "GITHUB_TOKEN",
 				SecretFile: githubPath, CAFile: caPath, AllowPrivateUpstream: true,
-				AllowedPrivateCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+				AllowedPrivateCIDRs: []netip.Prefix{netip.MustParsePrefix("10.42.130.21/32")},
 			},
 		},
 	}

@@ -124,6 +124,9 @@ outer:
 // change the node-wide identity of the ceiling.
 func (c JailConfig) BoundCeiling(t egress.Topology) egress.Ceiling {
 	result := c.Egress
+	if c.AllowCredentialBroker != nil {
+		result.AllowCredentialBroker = c.AllowCredentialBroker
+	}
 	result.Protected = slices.Clip(result.Protected)
 	guards := append(egress.ProtectedPrefixes(), result.Protected...)
 	add := func(p netip.Prefix) {

@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/cwj2001/cellglen/internal/egress"
 )
@@ -66,11 +67,14 @@ type CredentialRouteConfig struct {
 	HeaderName           string         `json:"headerName,omitempty"`
 	HeaderPrefix         string         `json:"headerPrefix,omitempty"`
 	SecretFile           string         `json:"secretFile,omitempty"`
+	Secretless           bool           `json:"secretless,omitempty"`
+	SecretRef            string         `json:"secretRef,omitempty"`
 	EnvVar               string         `json:"envVar,omitempty"`
 	RequirePlaceholder   string         `json:"requirePlaceholder,omitempty"`
 	AllowedMethods       []string       `json:"allowedMethods,omitempty"`
 	AllowedPathPrefixes  []string       `json:"allowedPathPrefixes,omitempty"`
 	CAFile               string         `json:"caFile,omitempty"`
+	CAPEM                string         `json:"caPem,omitempty"`
 	AllowPrivateUpstream bool           `json:"allowPrivateUpstream,omitempty"`
 	AllowedPrivateCIDRs  []netip.Prefix `json:"allowedPrivateCIDRs,omitempty"`
 }
@@ -320,7 +324,14 @@ func ValidateConfigFields(cfg Config) error {
 // NormalizeConfig validates static fields and returns a canonical copy with
 // defaults applied. It performs no filesystem or network I/O.
 func NormalizeConfig(cfg Config) (Config, error) {
-	return normalizeConfig(cfg, Options{})
+	norm, err := normalizeConfig(cfg, Options{})
+	if err != nil {
+		return Config{}, err
+	}
+	if err := validateInlineCAs(norm.Routes); err != nil {
+		return Config{}, err
+	}
+	return norm, nil
 }
 
 func normalizeConfig(cfg Config, opts Options) (Config, error) {
@@ -328,9 +339,6 @@ func normalizeConfig(cfg Config, opts Options) (Config, error) {
 	hasDynamicOpts := cfg.DynamicCAFile != "" || len(cfg.DynamicAllowedPrivateCIDRs) > 0 || hasProvider
 	if !opts.AllowEmptyRoutes && !hasDynamicOpts && len(cfg.Routes) == 0 {
 		return Config{}, errors.New("egressBroker requires at least one credential route")
-	}
-	if len(cfg.Routes) > egress.MaxCredentialRoutes {
-		return Config{}, fmt.Errorf("egressBroker routes exceed limit (%d)", egress.MaxCredentialRoutes)
 	}
 	if cfg.MaxInFlightPerSlot == 0 {
 		cfg.MaxInFlightPerSlot = DefaultMaxInFlightPerSlot
@@ -378,76 +386,95 @@ func normalizeConfig(cfg Config, opts Options) (Config, error) {
 		cfg.DynamicAllowedPrivateCIDRs = dynPriv
 	}
 
-	seenNames := make(map[string]struct{}, len(cfg.Routes))
-	seenOrigin := make(map[hostPortKey]struct{}, len(cfg.Routes))
-	seenStaticPlaceholder := make(map[string]struct{}, len(cfg.Routes))
-	routes := make([]CredentialRouteConfig, 0, len(cfg.Routes))
-	for _, r := range cfg.Routes {
+	cfg.Routes, err = normalizeCredentialRoutes(cfg.Routes, hasProvider)
+	if err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func normalizeCredentialRoutes(input []CredentialRouteConfig, hasProvider bool) ([]CredentialRouteConfig, error) {
+	if len(input) > egress.MaxCredentialRoutes {
+		return nil, fmt.Errorf("egressBroker routes exceed limit (%d)", egress.MaxCredentialRoutes)
+	}
+	seenNames := make(map[string]struct{}, len(input))
+	seenOrigin := make(map[hostPortKey]struct{}, len(input))
+	seenStaticPlaceholder := make(map[string]struct{}, len(input))
+	routes := make([]CredentialRouteConfig, 0, len(input))
+	for _, r := range input {
 		name, err := egress.CanonicalCredentialRouteName(r.Name)
 		if err != nil {
-			return Config{}, err
+			return nil, err
 		}
 		if _, dup := seenNames[name]; dup {
-			return Config{}, errors.New("duplicate credential route name")
+			return nil, errors.New("duplicate credential route name")
 		}
 		seenNames[name] = struct{}{}
 
 		origin, err := parseHTTPSOrigin(r.Origin)
 		if err != nil {
-			return Config{}, err
+			return nil, err
 		}
 		key := hostPortKey{host: origin.host, port: origin.portNum}
 		if _, dup := seenOrigin[key]; dup {
-			return Config{}, errors.New("duplicate credential route origin host and port")
+			return nil, errors.New("duplicate credential route origin host and port")
 		}
 		seenOrigin[key] = struct{}{}
 
-		if (r.SecretFile != "" || !hasProvider) && !isCanonicalAbsPath(r.SecretFile) {
-			return Config{}, errors.New("credential route secretFile must be a canonical absolute host path")
+		switch {
+		case r.Secretless:
+			if r.SecretFile != "" || r.SecretRef != "" || r.EnvVar != "" || r.RequirePlaceholder != "" || r.HeaderName != "" || r.HeaderPrefix != "" {
+				return nil, errors.New("secretless credential route cannot declare injection fields")
+			}
+		case r.SecretRef != "":
+			if !hasProvider || r.SecretFile != "" || !validSecretRef(r.SecretRef) {
+				return nil, errors.New("credential route secretRef requires a provider and a valid secret name")
+			}
+			r.SecretRef = strings.ToLower(r.SecretRef)
+		case (r.SecretFile != "" || !hasProvider) && !isCanonicalAbsPath(r.SecretFile):
+			return nil, errors.New("credential route secretFile must be a canonical absolute host path")
 		}
-		needsHeader := r.SecretFile != "" || r.RequirePlaceholder != "" || r.EnvVar != ""
+		// Legacy provider-only routes may let the provider select the header.
+		needsHeader := r.SecretFile != "" || r.SecretRef != "" || r.RequirePlaceholder != "" || r.EnvVar != ""
 		if (needsHeader || r.HeaderName != "") && !validHeaderToken(r.HeaderName) {
-			return Config{}, errors.New("invalid or forbidden credential route headerName")
+			return nil, errors.New("invalid or forbidden credential route headerName")
 		}
 		if len(r.HeaderPrefix) > MaxHeaderPrefixLength || hasASCIIControl(r.HeaderPrefix) {
-			return Config{}, errors.New("invalid credential route headerPrefix")
+			return nil, errors.New("invalid credential route headerPrefix")
 		}
-		if r.CAFile != "" && !isCanonicalAbsPath(r.CAFile) {
-			return Config{}, errors.New("credential route caFile must be a canonical absolute host path")
+		if r.CAFile != "" && (!isCanonicalAbsPath(r.CAFile) || r.CAPEM != "") {
+			return nil, errors.New("credential route caFile must be a canonical absolute host path and cannot be combined with caPem")
 		}
 		if r.EnvVar != "" && !validRouteEnvVar(r.EnvVar) {
-			return Config{}, errors.New("invalid or reserved credential route envVar")
+			return nil, errors.New("invalid or reserved credential route envVar")
 		}
 		if len(r.RequirePlaceholder) > MaxPlaceholderLength || hasASCIIControl(r.RequirePlaceholder) {
-			return Config{}, errors.New("invalid credential route requirePlaceholder")
+			return nil, errors.New("invalid credential route requirePlaceholder")
 		}
 		if r.RequirePlaceholder != "" {
 			if _, dup := seenStaticPlaceholder[r.RequirePlaceholder]; dup {
-				return Config{}, errors.New("duplicate credential route requirePlaceholder")
+				return nil, errors.New("duplicate credential route requirePlaceholder")
 			}
 			seenStaticPlaceholder[r.RequirePlaceholder] = struct{}{}
 		}
 		methods, err := normalizeAllowedMethods(r.AllowedMethods)
 		if err != nil {
-			return Config{}, err
+			return nil, err
 		}
 		prefixes, err := normalizeAllowedPathPrefixes(r.AllowedPathPrefixes)
 		if err != nil {
-			return Config{}, err
+			return nil, err
 		}
-		if !r.AllowPrivateUpstream && len(r.AllowedPrivateCIDRs) > 0 {
-			return Config{}, errors.New("allowedPrivateCIDRs requires allowPrivateUpstream")
-		}
-		if r.AllowPrivateUpstream && len(r.AllowedPrivateCIDRs) == 0 {
-			return Config{}, errors.New("allowPrivateUpstream requires explicit allowedPrivateCIDRs")
+		if r.AllowPrivateUpstream != (len(r.AllowedPrivateCIDRs) > 0) {
+			return nil, errors.New("allowPrivateUpstream and explicit allowedPrivateCIDRs must be set together")
 		}
 		privCIDRs, err := normalizePrefixes(r.AllowedPrivateCIDRs, MaxAllowedPrivateCIDRs, false)
 		if err != nil {
-			return Config{}, fmt.Errorf("allowedPrivateCIDRs: %w", err)
+			return nil, fmt.Errorf("allowedPrivateCIDRs: %w", err)
 		}
 		for _, p := range privCIDRs {
 			if overlapsNeverAllow(p) {
-				return Config{}, errors.New("allowedPrivateCIDRs cannot overlap metadata, slot, or invalid ranges")
+				return nil, errors.New("allowedPrivateCIDRs cannot overlap immutable broker protections")
 			}
 		}
 
@@ -461,8 +488,44 @@ func normalizeConfig(cfg Config, opts Options) (Config, error) {
 	slices.SortFunc(routes, func(a, b CredentialRouteConfig) int {
 		return strings.Compare(a.Name, b.Name)
 	})
-	cfg.Routes = routes
-	return cfg, nil
+	return routes, nil
+}
+
+func validSecretRef(ref string) bool {
+	return len(ref) <= 128 && utf8.ValidString(ref) && !hasASCIIControl(ref) &&
+		!strings.ContainsAny(ref, " {}/\\") && !strings.HasPrefix(strings.ToLower(ref), "sec_")
+}
+
+func normalizePolicyRoutes(routes []CredentialRouteConfig, hasProvider bool) ([]CredentialRouteConfig, error) {
+	for _, r := range routes {
+		if r.SecretFile != "" || r.CAFile != "" {
+			return nil, errors.New("dynamic credential routes cannot declare secretFile or caFile")
+		}
+		if !r.Secretless && r.SecretRef == "" {
+			return nil, errors.New("dynamic credential route requires secretless or secretRef")
+		}
+	}
+	return normalizeCredentialRoutes(routes, hasProvider)
+}
+
+// ValidateStreamRoutes checks publishable route fields without files, DNS, or a credential provider.
+func ValidateStreamRoutes(routes []CredentialRouteConfig) error {
+	norm, err := normalizePolicyRoutes(routes, true)
+	if err != nil {
+		return err
+	}
+	return validateInlineCAs(norm)
+}
+
+func validateInlineCAs(routes []CredentialRouteConfig) error {
+	for _, route := range routes {
+		if route.CAPEM != "" {
+			if _, err := loadCABundlePEM(route.CAPEM); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // ValidateConfigFiles verifies static config fields, provider mTLS files, every

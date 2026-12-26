@@ -1755,11 +1755,24 @@ func TestDoctorEgressBrokerSecretFilePermissionsCheck(t *testing.T) {
 		t.Fatalf("expected failing egress_broker UID check with chown fix: %+v", resUID.Checks)
 	}
 
-	// 4. Route configured in egressBroker but missing from vmm-helper.json egress.credentialRoutes fails cleanly.
+	// Default helper policy does not pin route names; explicit opt-out still does.
 	envMissingRoute, metasMissing, filesMissing, _ := healthyDoctorEnv(t, initDir)
 	setHelperRoutes(filesMissing, nil)
 	metasMissing[secretPath] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uint32(os.Geteuid())}
 	metasMissing[caPath] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
+	const helperConfig = "/etc/cellglen/vmm-helper.json"
+	if result := executeDoctor(doctorOptions{dir: initDir, helperConfig: helperConfig}, envMissingRoute); !result.OK {
+		t.Fatalf("unexpected helper slug dependency: %+v", result)
+	}
+	var helper map[string]any
+	if err := json.Unmarshal(filesMissing[helperConfig], &helper); err != nil {
+		t.Fatal(err)
+	}
+	helper["allowCredentialBroker"] = false
+	filesMissing[helperConfig], err = json.Marshal(helper)
+	if err != nil {
+		t.Fatal(err)
+	}
 	resMissing := executeDoctor(doctorOptions{dir: initDir, helperConfig: "/etc/cellglen/vmm-helper.json"}, envMissingRoute)
 	if resMissing.OK || resMissing.Failed == 0 {
 		t.Fatalf("expected route missing from vmm-helper.json ceiling to fail doctor: %+v", resMissing)

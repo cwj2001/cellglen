@@ -318,6 +318,10 @@ func requiresDrain(old, proposed firecracker.JailConfig) bool {
 }
 
 func drainReason(old, proposed firecracker.JailConfig) string {
+	ceiling := proposed.Egress
+	if proposed.AllowCredentialBroker != nil {
+		ceiling.AllowCredentialBroker = proposed.AllowCredentialBroker
+	}
 	switch {
 	case !SameAuthority(old, proposed):
 		return "helper slot authority changes"
@@ -325,7 +329,13 @@ func drainReason(old, proposed firecracker.JailConfig) string {
 		return "helper slot limit decreases"
 	case proposed.MaxCaptureMiB < old.MaxCaptureMiB:
 		return "helper capture limit decreases"
-	case !ceilingCovers(proposed.Egress, old.Egress):
+	case proposed.AllowCredentialBroker != nil && !*proposed.AllowCredentialBroker &&
+		(old.AllowCredentialBroker == nil || *old.AllowCredentialBroker):
+		return "helper dynamic credential broker disabled"
+	case len(proposed.CredentialBrokerPorts) > 0 &&
+		(len(old.CredentialBrokerPorts) == 0 || !includes(proposed.CredentialBrokerPorts, old.CredentialBrokerPorts)):
+		return "helper credential broker port bounds narrow"
+	case !ceilingCovers(ceiling, old.Egress):
 		return "helper egress ceiling narrows"
 	default:
 		return ""

@@ -18,11 +18,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/keyring"
 )
 
 var (
@@ -71,7 +73,9 @@ type Authorizer func(ctx context.Context) (AuthGrant, error)
 
 // Options configures runtime dependencies for a Broker.
 type Options struct {
-	Resolver          IPResolver
+	Resolver IPResolver
+	// DialContext supplies the TCP connector, after the broker has validated every DNS answer.
+	DialContext       func(context.Context, string, string) (net.Conn, error)
 	Clock             func() time.Time
 	AuditSink         func(AuditEvent)
 	HardProtected     []netip.Prefix
@@ -79,8 +83,13 @@ type Options struct {
 	NodeID            string
 	// CredentialProvider overrides the configured remote provider and remains caller-owned.
 	CredentialProvider CredentialProvider
+	// StreamCredentialProvider is only available to named Stream 2 vault
+	// references, never to host files or sandbox-submitted provider rules.
+	StreamCredentialProvider CredentialProvider
 	// EnvelopeKey is an optional AES-256 key for sandbox dynamic rules.
 	EnvelopeKey []byte
+	// EnvelopeKeyring replaces the legacy single envelope key when configured.
+	EnvelopeKeyring *keyring.Ring
 	// ClusterID binds rules envelopes to a cluster; defaults to NodeID.
 	ClusterID string
 	// SkipFileCheck skips startup secretFile/caFile probing when tests exercise
@@ -97,6 +106,8 @@ type compiledRoute struct {
 	headerName          string
 	headerPrefix        string
 	secretFile          string
+	secretless          bool
+	secretRef           string
 	envVar              string
 	requirePlaceholder  string
 	allowedMethods      []string
@@ -109,30 +120,38 @@ type compiledRoute struct {
 // routes on behalf of authorized sandbox slots without ever exposing upstream
 // secrets to guests.
 type Broker struct {
-	cfg              Config
-	routes           map[string]*compiledRoute
-	routesByHostPort map[hostPortKey]*compiledRoute
-	routesByHost     map[string][]*compiledRoute
-	routeList        []string
-	dynamicTransport *http.Transport
-	dynamicClient    *http.Client
-	provider         CredentialProvider
-	ownedProvider    *RemoteCredentialProvider
-	envelopeMu       sync.RWMutex
-	envelopeKey      []byte
-	clusterID        string
-	clock            func() time.Time
-	auditSink        func(AuditEvent)
-	nodeID           string
-	closeOnce        sync.Once
+	cfg               Config
+	table             atomic.Pointer[routeTable]
+	staticTable       *routeTable
+	streamTable       *routeTable
+	routeMu           sync.Mutex
+	closed            bool
+	control           controlDeny
+	hardDeny          []netip.Prefix
+	topologyProtected []netip.Prefix
+	resolver          IPResolver
+	dialDeps          dialDependencies
+	dynamicTransport  *http.Transport
+	dynamicClient     *http.Client
+	provider          CredentialProvider
+	streamProvider    CredentialProvider
+	ownedProvider     *RemoteCredentialProvider
+	envelopeMu        sync.RWMutex
+	envelopeKey       []byte
+	envelopeKeyring   *keyring.Ring
+	clusterID         string
+	clock             func() time.Time
+	auditSink         func(AuditEvent)
+	nodeID            string
+	closeOnce         sync.Once
 }
 
 // NewBroker validates cfg (including secretFile 0600 permissions and optional
 // caFile PEM bundles unless opts.SkipFileCheck is set) and initializes
 // per-route TLS-pinned, SSRF-protected, no-redirect HTTP transports.
 func NewBroker(cfg Config, opts Options) (*Broker, error) {
-	if len(opts.EnvelopeKey) != 0 && len(opts.EnvelopeKey) != RulesEnvelopeKeySize {
-		return nil, errors.New("dynamic rules envelope: invalid key length")
+	if len(opts.EnvelopeKey) != 0 && (len(opts.EnvelopeKey) != RulesEnvelopeKeySize || opts.EnvelopeKeyring != nil) {
+		return nil, errors.New("dynamic rules envelope: configure one valid key source")
 	}
 	norm, err := normalizeConfig(cfg, opts)
 	if err != nil {
@@ -161,78 +180,26 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 		}
 	}
 
-	routes := make(map[string]*compiledRoute, len(norm.Routes))
-	routesByHostPort := make(map[hostPortKey]*compiledRoute, len(norm.Routes))
-	routesByHost := make(map[string][]*compiledRoute, len(norm.Routes))
-	routeList := make([]string, 0, len(norm.Routes))
+	b := &Broker{
+		cfg:               norm,
+		hardDeny:          hardDeny,
+		topologyProtected: extraProtected,
+		resolver:          opts.Resolver,
+		clock:             clock,
+		auditSink:         opts.AuditSink,
+		nodeID:            opts.NodeID,
+	}
+	b.dialDeps = dialDependencies{connect: opts.DialContext, control: &b.control}
+	b.staticTable, err = b.compileRouteTable(norm.Routes)
+	if err != nil {
+		return nil, err
+	}
+	b.cfg.Routes = nil
+	b.streamTable = &routeTable{}
+	b.table.Store(b.staticTable)
+
 	respHeaderTimeout := time.Duration(norm.UpstreamTimeoutSeconds) * time.Second
 	dialTimeout := min(10*time.Second, respHeaderTimeout)
-
-	for _, r := range norm.Routes {
-		orig, err := parseHTTPSOrigin(r.Origin)
-		if err != nil {
-			return nil, err
-		}
-		var rootCAs *x509.CertPool
-		if r.CAFile != "" {
-			rootCAs, err = loadCABundle(r.CAFile)
-			if err != nil {
-				return nil, err
-			}
-		}
-		dialCtx := newRouteDialer(
-			orig.host,
-			orig.port,
-			hardDeny,
-			extraProtected,
-			r.AllowPrivateUpstream,
-			r.AllowedPrivateCIDRs,
-			opts.Resolver,
-			dialTimeout,
-		)
-		tr := &http.Transport{
-			Proxy:                 nil, // Never read HTTP_PROXY/HTTPS_PROXY environment variables.
-			DialContext:           dialCtx,
-			ForceAttemptHTTP2:     true,
-			DisableCompression:    true,
-			MaxIdleConns:          64,
-			MaxIdleConnsPerHost:   16,
-			IdleConnTimeout:       30 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: respHeaderTimeout,
-			TLSClientConfig: &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: false,
-				ServerName:         orig.host,
-				RootCAs:            rootCAs,
-			},
-		}
-		client := &http.Client{
-			Transport: tr,
-			// NEVER follow redirects: upstream 301/302/307/308 responses must
-			// never inherit injected credentials to another origin.
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-		cr := &compiledRoute{
-			name:                r.Name,
-			origin:              orig,
-			headerName:          r.HeaderName,
-			headerPrefix:        r.HeaderPrefix,
-			secretFile:          r.SecretFile,
-			envVar:              r.EnvVar,
-			requirePlaceholder:  r.RequirePlaceholder,
-			allowedMethods:      slices.Clone(r.AllowedMethods),
-			allowedPathPrefixes: slices.Clone(r.AllowedPathPrefixes),
-			transport:           tr,
-			client:              client,
-		}
-		routes[r.Name] = cr
-		routesByHostPort[hostPortKey{host: orig.host, port: orig.portNum}] = cr
-		routesByHost[orig.host] = append(routesByHost[orig.host], cr)
-		routeList = append(routeList, r.Name)
-	}
 	var dynamicRootCAs *x509.CertPool
 	if norm.DynamicCAFile != "" {
 		dynamicRootCAs, err = loadCABundleWithSystem(norm.DynamicCAFile)
@@ -249,6 +216,7 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 			norm.DynamicAllowedPrivateCIDRs,
 			opts.Resolver,
 			dialTimeout,
+			b.dialDeps,
 		),
 		// Disable connection reuse (both HTTP/1.1 keep-alive and HTTP/2 pooling)
 		// on the shared dynamic transport so per-sandbox denyOut checks in
@@ -267,10 +235,8 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 		},
 	}
 	dynamicClient := &http.Client{
-		Transport: dynamicTransport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Transport:     dynamicTransport,
+		CheckRedirect: refuseRedirect,
 	}
 	provider := opts.CredentialProvider
 	var ownedProvider *RemoteCredentialProvider
@@ -289,34 +255,28 @@ func NewBroker(cfg Config, opts Options) (*Broker, error) {
 	if clusterID == "" {
 		clusterID = opts.NodeID
 	}
-	return &Broker{
-		cfg:              norm,
-		routes:           routes,
-		routesByHostPort: routesByHostPort,
-		routesByHost:     routesByHost,
-		routeList:        routeList,
-		dynamicTransport: dynamicTransport,
-		dynamicClient:    dynamicClient,
-		provider:         provider,
-		ownedProvider:    ownedProvider,
-		envelopeKey:      slices.Clone(opts.EnvelopeKey),
-		clusterID:        clusterID,
-		clock:            clock,
-		auditSink:        opts.AuditSink,
-		nodeID:           opts.NodeID,
-	}, nil
+	b.dynamicTransport = dynamicTransport
+	b.dynamicClient = dynamicClient
+	b.provider = provider
+	b.streamProvider = opts.StreamCredentialProvider
+	b.ownedProvider = ownedProvider
+	b.envelopeKey = slices.Clone(opts.EnvelopeKey)
+	b.envelopeKeyring = opts.EnvelopeKeyring.Clone()
+	b.clusterID = clusterID
+	return b, nil
 }
 
 // MaxInFlightPerSlot returns the configured per-slot concurrency bound.
 func (b *Broker) MaxInFlightPerSlot() int { return b.cfg.MaxInFlightPerSlot }
 
 // RouteNames returns a sorted copy of configured route slugs.
-func (b *Broker) RouteNames() []string { return slices.Clone(b.routeList) }
+func (b *Broker) RouteNames() []string { return slices.Clone(b.table.Load().routeList) }
 
 // HasAllRoutes reports whether every requested route name is configured.
 func (b *Broker) HasAllRoutes(names []string) bool {
+	routes := b.table.Load().routes
 	for _, n := range names {
-		if _, ok := b.routes[n]; !ok {
+		if _, ok := routes[n]; !ok {
 			return false
 		}
 	}
@@ -331,8 +291,9 @@ func (b *Broker) PortsForRoutes(names []string) ([]uint16, error) {
 		return nil, nil
 	}
 	ports := make([]uint16, 0, len(names))
+	routes := b.table.Load().routes
 	for _, name := range names {
-		r, ok := b.routes[name]
+		r, ok := routes[name]
 		if !ok {
 			return nil, errors.New("unknown credential route")
 		}
@@ -346,8 +307,8 @@ func (b *Broker) PortsForRoutes(names []string) ([]uint16, error) {
 	return ports, nil
 }
 
-// SyntheticHostsForRoutes maps each granted credential route's lowercase
-// canonical origin hostname to target (typically 172.30.0.1).
+// SyntheticHostsForRoutes maps each available granted route's lowercase origin
+// hostname to target. A retired route does not remove other synthetic names.
 func (b *Broker) SyntheticHostsForRoutes(names []string, target netip.Addr) (map[string]netip.Addr, error) {
 	if len(names) == 0 {
 		return nil, nil
@@ -356,12 +317,11 @@ func (b *Broker) SyntheticHostsForRoutes(names []string, target netip.Addr) (map
 		return nil, errors.New("valid IPv4 synthetic target required")
 	}
 	out := make(map[string]netip.Addr, len(names))
+	routes := b.table.Load().routes
 	for _, name := range names {
-		r, ok := b.routes[name]
-		if !ok {
-			return nil, errors.New("unknown credential route")
+		if r := routes[name]; r != nil {
+			out[r.origin.host] = target
 		}
-		out[r.origin.host] = target
 	}
 	return out, nil
 }
@@ -369,16 +329,31 @@ func (b *Broker) SyntheticHostsForRoutes(names []string, target netip.Addr) (map
 // GenerateSandboxPlaceholders builds fresh per-sandbox placeholder tokens and
 // guest env var mappings for granted routes. Real secrets never appear here.
 // Returns an error if two granted routes collide on the same EnvVar name.
-func (b *Broker) GenerateSandboxPlaceholders(names []string) (placeholders map[string]string, envVars map[string]string, err error) {
+func (b *Broker) GenerateSandboxPlaceholders(names []string) (map[string]string, map[string]string, error) {
+	return b.generateSandboxPlaceholders(names, true)
+}
+
+// GenerateAvailableSandboxPlaceholders preserves runtime custody of a previously
+// installed capture even if an operator has since retired some of its routes.
+// Fresh requests must instead use GenerateSandboxPlaceholders.
+func (b *Broker) GenerateAvailableSandboxPlaceholders(names []string) (map[string]string, map[string]string, error) {
+	return b.generateSandboxPlaceholders(names, false)
+}
+
+func (b *Broker) generateSandboxPlaceholders(names []string, requireAll bool) (placeholders map[string]string, envVars map[string]string, err error) {
 	if len(names) == 0 {
 		return nil, nil, nil
 	}
 	placeholders = make(map[string]string)
 	envVars = make(map[string]string)
+	routes := b.table.Load().routes
 	for _, name := range names {
-		r, ok := b.routes[name]
-		if !ok {
-			return nil, nil, errors.New("unknown credential route")
+		r := routes[name]
+		if r == nil {
+			if requireAll {
+				return nil, nil, errors.New("unknown credential route")
+			}
+			continue
 		}
 		ph := r.requirePlaceholder
 		if ph == "" && r.envVar != "" {
@@ -410,13 +385,16 @@ func (b *Broker) GenerateSandboxPlaceholders(names []string) (placeholders map[s
 func (b *Broker) HasEnvelopeKey() bool {
 	b.envelopeMu.RLock()
 	defer b.envelopeMu.RUnlock()
-	return len(b.envelopeKey) == RulesEnvelopeKeySize
+	return b.envelopeKeyring != nil || len(b.envelopeKey) == RulesEnvelopeKeySize
 }
 
 // SealDynamicRoutes encrypts routes for this broker's cluster and sandbox.
 func (b *Broker) SealDynamicRoutes(sandboxID string, routes []DynamicRoute) ([]byte, error) {
 	b.envelopeMu.RLock()
 	defer b.envelopeMu.RUnlock()
+	if b.envelopeKeyring != nil {
+		return SealDynamicRoutesWithKeyring(b.envelopeKeyring, b.clusterID, sandboxID, routes)
+	}
 	return SealDynamicRoutes(b.envelopeKey, b.clusterID, sandboxID, routes)
 }
 
@@ -424,6 +402,9 @@ func (b *Broker) SealDynamicRoutes(sandboxID string, routes []DynamicRoute) ([]b
 func (b *Broker) OpenDynamicRoutes(sandboxID string, envelope []byte) ([]DynamicRoute, error) {
 	b.envelopeMu.RLock()
 	defer b.envelopeMu.RUnlock()
+	if b.envelopeKeyring != nil {
+		return OpenDynamicRoutesWithKeyring(b.envelopeKeyring, b.clusterID, sandboxID, envelope)
+	}
 	return OpenDynamicRoutes(b.envelopeKey, b.clusterID, sandboxID, envelope)
 }
 
@@ -433,13 +414,18 @@ func (b *Broker) Close() {
 		b.envelopeMu.Lock()
 		clear(b.envelopeKey)
 		b.envelopeKey = nil
+		b.envelopeKeyring.Clear()
+		b.envelopeKeyring = nil
 		b.envelopeMu.Unlock()
 		if b.ownedProvider != nil {
 			_ = b.ownedProvider.Close()
 		}
-		for _, r := range b.routes {
+		b.routeMu.Lock()
+		b.closed = true
+		for _, r := range b.table.Load().routes {
 			r.transport.CloseIdleConnections()
 		}
+		b.routeMu.Unlock()
 		if b.dynamicTransport != nil {
 			b.dynamicTransport.CloseIdleConnections()
 		}
@@ -458,17 +444,50 @@ func (b *Broker) emitAudit(ev AuditEvent) {
 }
 
 func writeBrokerError(w http.ResponseWriter, status int, message string) {
+	writeBrokerErrorReason(w, status, message, "")
+}
+
+func writeBrokerErrorReason(w http.ResponseWriter, status int, message, reason string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"code":    status,
-		"message": message,
-	})
+	_ = json.NewEncoder(w).Encode(struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Reason  string `json:"reason,omitempty"`
+	}{status, message, reason})
 }
 
-func (b *Broker) hasGrantedRouteForHost(sni string, allowedRoutes []string) bool {
-	candidates := b.routesByHost[sni]
+func classifyUpstreamError(err error) string {
+	var timed net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timed) && timed.Timeout() {
+		return "upstream_timeout_error"
+	}
+	var dns *net.DNSError
+	if errors.Is(err, errUpstreamDNS) || errors.As(err, &dns) {
+		return "upstream_dns_error"
+	}
+	var verification *tls.CertificateVerificationError
+	var authority x509.UnknownAuthorityError
+	var invalid x509.CertificateInvalidError
+	var hostname x509.HostnameError
+	var header tls.RecordHeaderError
+	var alert tls.AlertError
+	if errors.As(err, &verification) || errors.As(err, &authority) || errors.As(err, &invalid) ||
+		errors.As(err, &hostname) || errors.As(err, &header) || errors.As(err, &alert) ||
+		strings.Contains(err.Error(), "tls:") || strings.Contains(err.Error(), "server gave HTTP response to HTTPS client") {
+		return "upstream_tls_error"
+	}
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" || errors.Is(err, errUpstreamDial) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) {
+		return "upstream_dial_error"
+	}
+	return "upstream_error"
+}
+
+func (table *routeTable) hasGrantedRouteForHost(sni string, allowedRoutes []string) bool {
+	candidates := table.routesByHost[sni]
 	for _, r := range candidates {
 		if slices.Contains(allowedRoutes, r.name) {
 			return true
@@ -555,7 +574,7 @@ func (b *Broker) TLSConfigForSlot(handshakeAuth Authorizer) *tls.Config {
 			}
 			sni, err := egress.CanonicalDomainName(hello.ServerName)
 			dynAllowed := err == nil && hasDynamicRouteForHost(grant.DynamicRoutes, sni) && !egress.DomainDenied(sni, grant.AllowedDomains, grant.DomainDeny)
-			if err != nil || (!b.hasGrantedRouteForHost(sni, grant.AllowedRoutes) && !dynAllowed) {
+			if err != nil || b.control.blocksHost(sni) || (!b.table.Load().hasGrantedRouteForHost(sni, grant.AllowedRoutes) && !dynAllowed) {
 				return abortHandshake(grant, sanitizedSNI, "sni_not_granted")
 			}
 			if grant.CA == nil {
@@ -755,19 +774,19 @@ func (b *Broker) expectedPlaceholder(route *compiledRoute, grantPlaceholders map
 // containsCrossRoutePlaceholder reports whether any request header, raw query,
 // decoded query key/value, or decoded path contains a placeholder belonging to
 // a different credential route granted to this sandbox.
-func (b *Broker) containsCrossRoutePlaceholder(r *http.Request, upstreamDecoded string, targetRoute string, grant AuthGrant) bool {
+func (table *routeTable) containsCrossRoutePlaceholder(r *http.Request, upstreamDecoded string, targetRoute string, grant AuthGrant) bool {
 	var foreign []string
 	for _, otherName := range grant.AllowedRoutes {
 		if otherName == targetRoute {
 			continue
 		}
-		otherRoute, ok := b.routes[otherName]
-		if !ok {
-			continue
-		}
-		ph, required := b.expectedPlaceholder(otherRoute, grant.Placeholders)
-		if required && ph != "" {
+		// Session placeholders can outlive a removed or edited route.
+		ph := grant.Placeholders[otherName]
+		if ph != "" {
 			foreign = append(foreign, ph)
+		}
+		if route := table.routes[otherName]; route != nil && route.requirePlaceholder != "" && route.requirePlaceholder != ph {
+			foreign = append(foreign, route.requirePlaceholder)
 		}
 	}
 	if len(foreign) == 0 {
@@ -849,7 +868,11 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		ev.Verdict = "deny"
 		ev.Reason = reason
 		b.emitAudit(ev)
-		writeBrokerError(w, status, msg)
+		if status == http.StatusBadGateway {
+			writeBrokerErrorReason(w, status, msg, reason)
+		} else {
+			writeBrokerError(w, status, msg)
+		}
 	}
 
 	if r.TLS == nil || !r.TLS.HandshakeComplete || r.TLS.ServerName == "" {
@@ -906,7 +929,12 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	route, ok := b.routesByHostPort[hostPortKey{host: sni, port: reqPort}]
+	if b.control.blocksHost(sni) {
+		deny(http.StatusForbidden, "ssrf_blocked", "egress broker destination blocked by protection policy")
+		return
+	}
+	table := b.table.Load()
+	route, ok := table.routesByHostPort[hostPortKey{host: sni, port: reqPort}]
 	staticGranted := ok && slices.Contains(grant.AllowedRoutes, route.name)
 	var dynRoute DynamicRoute
 	var dynGranted bool
@@ -958,7 +986,7 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 	if staticGranted {
 		targetRouteName = route.name
 	}
-	if b.containsCrossRoutePlaceholder(r, upstreamDecoded, targetRouteName, grant) {
+	if table.containsCrossRoutePlaceholder(r, upstreamDecoded, targetRouteName, grant) {
 		deny(http.StatusForbidden, "cross_route_placeholder_exfiltration", "egress broker cross-route placeholder exfiltration blocked")
 		return
 	}
@@ -1065,16 +1093,23 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		injectName, injectValue = route.headerName, string(secret)
 		clear(secret)
 		redactSecrets = append(redactSecrets, injectValue)
-	} else if staticGranted || dynRoute.ProviderRoute != "" {
-		if b.provider == nil {
+	} else if staticGranted && !route.secretless || !staticGranted && dynRoute.ProviderRoute != "" {
+		provider := b.provider
+		if staticGranted && route.secretRef != "" && provider == nil {
+			provider = b.streamProvider
+		}
+		if provider == nil {
 			deny(http.StatusServiceUnavailable, "secret_unavailable", "egress broker credential unavailable")
 			return
 		}
 		providerRoute := dynRoute.ProviderRoute
 		if staticGranted {
-			providerRoute = route.name
+			providerRoute = route.secretRef
+			if providerRoute == "" {
+				providerRoute = route.name
+			}
 		}
-		cred, err := b.provider.Resolve(reqCtx, CredentialRequest{
+		cred, err := provider.Resolve(reqCtx, CredentialRequest{
 			SandboxID: grant.SandboxID, Route: providerRoute, Host: sni, Method: r.Method,
 		})
 		if err != nil || !validHeaderToken(cred.HeaderName) || len(cred.HeaderValue) == 0 ||
@@ -1091,7 +1126,9 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 	var client *http.Client
 	if staticGranted {
 		copyFilteredHeaders(outReq.Header, r.Header, injectName)
-		outReq.Header.Set(injectName, route.headerPrefix+injectValue)
+		if !route.secretless {
+			outReq.Header.Set(injectName, route.headerPrefix+injectValue)
+		}
 		client = route.client
 	} else {
 		stripSet := make(map[string]struct{}, len(dynRoute.Headers)+1)
@@ -1116,7 +1153,7 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 	outReq.Header.Del("Accept-Encoding")
 	defer clear(redactSecrets)
 
-	resp, err := client.Do(outReq)
+	resp, cancelUpstream, err := b.doUpstream(client, outReq)
 	if err != nil {
 		if revoked.Load() || (grant.StreamCtx != nil && grant.StreamCtx.Err() != nil) {
 			deny(http.StatusForbidden, "revoked", "egress broker authorization revoked")
@@ -1135,8 +1172,11 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 			deny(http.StatusForbidden, "ssrf_blocked", "egress broker destination blocked by protection policy")
 			return
 		}
-		deny(http.StatusBadGateway, "upstream_error", "egress broker upstream unavailable")
+		deny(http.StatusBadGateway, classifyUpstreamError(err), "egress broker upstream unavailable")
 		return
+	}
+	if cancelUpstream != nil {
+		defer cancelUpstream()
 	}
 	defer resp.Body.Close()
 
@@ -1153,7 +1193,7 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		// bytes that the plaintext redactor cannot inspect.
 		for _, encoding := range resp.Header.Values("Content-Encoding") {
 			if encoding != "" && !strings.EqualFold(encoding, "identity") {
-				deny(http.StatusBadGateway, "upstream_error", "egress broker unsupported upstream encoding")
+				deny(http.StatusBadGateway, "upstream_encoding_error", "egress broker unsupported upstream encoding")
 				return
 			}
 		}

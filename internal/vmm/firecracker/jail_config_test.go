@@ -14,6 +14,62 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 )
 
+func TestJailCredentialBrokerBoundsAndLegacyDigest(t *testing.T) {
+	base := policyConfig()
+	base.Egress = egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Deny, CredentialRoutes: []string{"repo"}}
+	legacy, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := DecodeJailConfig(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := func(c JailConfig) string {
+		t.Helper()
+		top, err := c.NetworkTopology(1, []netip.Addr{netip.MustParseAddr("198.51.100.8")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := egress.InspectCeiling(c.BoundCeiling(top))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	// SHA-256 of the canonical v0.7.1 bound ceiling, including its legacy
+	// route list and two public host/control pins.
+	const legacyDigest = "e730cd42cd9fdf90d3874ada27619a9d22935d6bf124afd9c640a61e4c632cf0"
+	if got := digest(old); got != legacyDigest {
+		t.Fatalf("omitted allowCredentialBroker changed legacy digest to %q", got)
+	}
+
+	raw := strings.TrimSuffix(string(legacy), "}") + `,"allowCredentialBroker":false,"credentialBrokerPorts":[8443,443,8443],` +
+		`"netBackend":"netlink","nftBackend":"netlink","warmPool":4,"jailerPath":"/opt/jailer","jailerMemoryMerge":true}`
+	next, err := DecodeJailConfig([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.AllowCredentialBroker == nil || *next.AllowCredentialBroker ||
+		!slices.Equal(next.CredentialBrokerPorts, []uint16{443, 8443}) ||
+		next.NetBackend != "netlink" || next.NFTBackend != "netlink" ||
+		next.WarmPool == nil || *next.WarmPool != 4 || next.JailerPath != "/opt/jailer" || !next.JailerMemoryMerge {
+		t.Fatalf("unexpected helper declaration: %+v", next)
+	}
+	if got := digest(next); got == legacyDigest {
+		t.Fatal("an explicit broker opt-out must participate in the digest")
+	}
+	zero, err := DecodeJailConfig([]byte(strings.TrimSuffix(string(legacy), "}") + `,"warmPool":0}`))
+	if err != nil || old.WarmPool != nil || zero.WarmPool == nil || *zero.WarmPool != 0 {
+		t.Fatalf("warmPool omission and explicit disable must remain distinct: %+v %v", zero.WarmPool, err)
+	}
+	for _, field := range []string{`"credentialBrokerPorts":[53]`, `"credentialBrokerPorts":[0]`, `"credentialBrokerPorts":[65536]`, `"credentialBrokerPorts":[null]`, `"nFTBackend":"netlink"`, `"warmPool":-1`} {
+		if _, err := DecodeJailConfig([]byte(strings.TrimSuffix(string(legacy), "}") + "," + field + "}")); err == nil {
+			t.Errorf("accepted invalid helper setting %s", field)
+		}
+	}
+}
+
 func TestJailControlInventory(t *testing.T) {
 	c := policyConfig()
 	c.ControlAddresses = nil

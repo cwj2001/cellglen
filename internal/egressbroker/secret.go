@@ -121,6 +121,17 @@ func loadCABundle(path string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
+func loadCABundlePEM(pem string) (*x509.CertPool, error) {
+	if len(pem) > MaxCABundleBytes {
+		return nil, ErrCAInvalid
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(pem)) {
+		return nil, ErrCAInvalid
+	}
+	return pool, nil
+}
+
 func loadCABundleWithSystem(path string) (*x509.CertPool, error) {
 	pemBytes, err := readCABundlePEM(path)
 	if err != nil {

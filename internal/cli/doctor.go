@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1301,8 +1302,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 	// Inspect installed /etc/cellglen/vmm-helper.json first so its fields guide stateDir/cgroup/home checks.
 	helperCfgPath := opts.helperConfig
 	var helperCfgCheck doctorCheck
-	var hasJail bool
-	var jailCredentialRoutes []string
+	var jail *firecracker.JailConfig
 	if m, err := env.lstat(helperCfgPath); err != nil || !m.Exists || !m.IsReg || m.IsLink {
 		helperCfgCheck = doctorCheck{
 			Name:     "vmm_helper_config",
@@ -1341,8 +1341,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 		expectedNodeUID = uint32(jc.NodeUID)
 		fcPath = jc.Firecracker
 		kernelPath = jc.Kernel
-		hasJail = true
-		jailCredentialRoutes = jc.Egress.CredentialRoutes
+		jail = &jc
 		if opts.dir == "" {
 			reflinkTarget = jc.Home
 		}
@@ -1562,7 +1561,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 					}
 					add(checkDoctorNestedKVMDensity(normalized.MaxInstances, env))
 					if cfg.EgressBroker != nil {
-						add(checkDoctorEgressBroker(*cfg.EgressBroker, expectedNodeUID, hasJail, jailCredentialRoutes, helperCfgPath, env))
+						add(checkDoctorEgressBroker(*cfg.EgressBroker, expectedNodeUID, jail, helperCfgPath, env))
 					}
 				}
 			}
@@ -1583,7 +1582,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 					add(checkDoctorNestedKVMDensity(initSandboxd.MaxInstances, env))
 				}
 				if hasInitSandboxd && initSandboxd.EgressBroker != nil {
-					add(checkDoctorEgressBroker(*initSandboxd.EgressBroker, expectedNodeUID, hasJail, jailCredentialRoutes, helperCfgPath, env))
+					add(checkDoctorEgressBroker(*initSandboxd.EgressBroker, expectedNodeUID, jail, helperCfgPath, env))
 				}
 			} else {
 				codes := make([]string, 0, len(chk.Problems))
@@ -1604,7 +1603,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 	return summarizeDoctor(opts.dir, role, checks)
 }
 
-func checkDoctorEgressBroker(cfg egressbroker.Config, expectedNodeUID uint32, hasJail bool, jailCredentialRoutes []string, helperCfgPath string, env doctorEnv) doctorCheck {
+func checkDoctorEgressBroker(cfg egressbroker.Config, expectedNodeUID uint32, jail *firecracker.JailConfig, helperCfgPath string, env doctorEnv) doctorCheck {
 	norm, err := egressbroker.NormalizeConfig(cfg)
 	if err != nil {
 		return doctorCheck{
@@ -1616,32 +1615,34 @@ func checkDoctorEgressBroker(cfg egressbroker.Config, expectedNodeUID uint32, ha
 		}
 	}
 	for _, r := range norm.Routes {
-		m, lerr := env.lstat(r.SecretFile)
-		if lerr != nil || !m.Exists || !m.IsReg || m.IsLink {
-			return doctorCheck{
-				Name:     "egress_broker",
-				Status:   "fail",
-				Required: true,
-				Detail:   fmt.Sprintf("egressBroker route %q secretFile missing or not a regular non-symlink file", r.Name),
-				Fix:      "Create private 0600 secret file owned by node UID",
+		if r.SecretFile != "" {
+			m, lerr := env.lstat(r.SecretFile)
+			if lerr != nil || !m.Exists || !m.IsReg || m.IsLink {
+				return doctorCheck{
+					Name:     "egress_broker",
+					Status:   "fail",
+					Required: true,
+					Detail:   fmt.Sprintf("egressBroker route %q secretFile missing or not a regular non-symlink file", r.Name),
+					Fix:      "Create private 0600 secret file owned by node UID",
+				}
 			}
-		}
-		if m.UID != expectedNodeUID {
-			return doctorCheck{
-				Name:     "egress_broker",
-				Status:   "fail",
-				Required: true,
-				Detail:   fmt.Sprintf("egressBroker route %q secretFile uid %d must match node UID %d", r.Name, m.UID, expectedNodeUID),
-				Fix:      fmt.Sprintf("chown %d on the route secretFile", expectedNodeUID),
+			if m.UID != expectedNodeUID {
+				return doctorCheck{
+					Name:     "egress_broker",
+					Status:   "fail",
+					Required: true,
+					Detail:   fmt.Sprintf("egressBroker route %q secretFile uid %d must match node UID %d", r.Name, m.UID, expectedNodeUID),
+					Fix:      fmt.Sprintf("chown %d on the route secretFile", expectedNodeUID),
+				}
 			}
-		}
-		if m.Mode&0o777 != 0o600 {
-			return doctorCheck{
-				Name:     "egress_broker",
-				Status:   "fail",
-				Required: true,
-				Detail:   fmt.Sprintf("egressBroker route %q secretFile mode %04o must be 0600", r.Name, m.Mode&0o777),
-				Fix:      "chmod 0600 on the route secretFile",
+			if m.Mode&0o777 != 0o600 {
+				return doctorCheck{
+					Name:     "egress_broker",
+					Status:   "fail",
+					Required: true,
+					Detail:   fmt.Sprintf("egressBroker route %q secretFile mode %04o must be 0600", r.Name, m.Mode&0o777),
+					Fix:      "chmod 0600 on the route secretFile",
+				}
 			}
 		}
 		if r.CAFile != "" {
@@ -1656,7 +1657,20 @@ func checkDoctorEgressBroker(cfg egressbroker.Config, expectedNodeUID uint32, ha
 				}
 			}
 		}
-		if hasJail && !slices.Contains(jailCredentialRoutes, r.Name) {
+		if jail == nil {
+			continue
+		}
+		if len(jail.CredentialBrokerPorts) != 0 {
+			u, _ := url.Parse(r.Origin) // NormalizeConfig already validated the HTTPS origin.
+			port := 443
+			if u.Port() != "" {
+				port, _ = strconv.Atoi(u.Port())
+			}
+			if !slices.Contains(jail.CredentialBrokerPorts, uint16(port)) {
+				return doctorCheck{Name: "egress_broker", Status: "fail", Required: true, Detail: fmt.Sprintf("egressBroker route %q uses port %d outside credentialBrokerPorts", r.Name, port), Fix: "Review the broker port bounds in " + helperCfgPath}
+			}
+		}
+		if jail.AllowCredentialBroker != nil && !*jail.AllowCredentialBroker && !slices.Contains(jail.Egress.CredentialRoutes, r.Name) {
 			return doctorCheck{
 				Name:     "egress_broker",
 				Status:   "fail",
@@ -1670,7 +1684,7 @@ func checkDoctorEgressBroker(cfg egressbroker.Config, expectedNodeUID uint32, ha
 		Name:     "egress_broker",
 		Status:   "pass",
 		Required: true,
-		Detail:   fmt.Sprintf("egressBroker validated (%d route(s), secretFile 0600 and UID verified)", len(norm.Routes)),
+		Detail:   fmt.Sprintf("egressBroker validated (%d route(s), local secret files checked)", len(norm.Routes)),
 	}
 }
 

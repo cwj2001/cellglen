@@ -29,20 +29,27 @@ const RestoreInputMode = 0o644
 // JailConfig is operator-owned. UIDs are derived from it, never from argv,
 // because the caller is the unprivileged node agent.
 type JailConfig struct {
-	UIDBase          int                `json:"uidBase"`
-	Slots            int                `json:"slots"`
-	NodeUID          int                `json:"nodeUID"`
-	Home             string             `json:"home"`
-	Firecracker      string             `json:"firecracker"`
-	Kernel           string             `json:"kernel"`
-	CgroupRoot       string             `json:"cgroupRoot"`
-	StateDir         string             `json:"stateDir"`
-	MaxCaptureMiB    int64              `json:"maxCaptureMiB"`
-	ControlAddresses []netip.Addr       `json:"controlAddresses,omitempty"`
-	ControlCIDRs     []netip.Prefix     `json:"controlCIDRs,omitempty"`
-	Egress           egress.Ceiling     `json:"egress,omitzero"`
-	NetworkIPv6      *RoutedIPv6        `json:"networkIPv6,omitempty"`
-	EgressAudit      *EgressAuditConfig `json:"egressAudit,omitempty"`
+	UIDBase               int                `json:"uidBase"`
+	Slots                 int                `json:"slots"`
+	NodeUID               int                `json:"nodeUID"`
+	Home                  string             `json:"home"`
+	Firecracker           string             `json:"firecracker"`
+	Kernel                string             `json:"kernel"`
+	CgroupRoot            string             `json:"cgroupRoot"`
+	StateDir              string             `json:"stateDir"`
+	MaxCaptureMiB         int64              `json:"maxCaptureMiB"`
+	ControlAddresses      []netip.Addr       `json:"controlAddresses,omitempty"`
+	ControlCIDRs          []netip.Prefix     `json:"controlCIDRs,omitempty"`
+	Egress                egress.Ceiling     `json:"egress,omitzero"`
+	NetworkIPv6           *RoutedIPv6        `json:"networkIPv6,omitempty"`
+	EgressAudit           *EgressAuditConfig `json:"egressAudit,omitempty"`
+	AllowCredentialBroker *bool              `json:"allowCredentialBroker,omitempty"`
+	CredentialBrokerPorts []uint16           `json:"credentialBrokerPorts,omitempty"`
+	NetBackend            string             `json:"netBackend,omitempty"`
+	NFTBackend            string             `json:"nftBackend,omitempty"`
+	WarmPool              *int               `json:"warmPool,omitempty"`
+	JailerPath            string             `json:"jailerPath,omitempty"`
+	JailerMemoryMerge     bool               `json:"jailerMemoryMerge,omitempty"`
 }
 
 func LoadJailConfig(path string) (JailConfig, error) {
@@ -87,7 +94,9 @@ func (c JailConfig) AuditSettings() EgressAuditConfig {
 }
 
 func DecodeJailConfig(data []byte) (JailConfig, error) {
-	fields, err := objectFields(data, "uidBase", "slots", "nodeUID", "home", "firecracker", "kernel", "cgroupRoot", "stateDir", "maxCaptureMiB", "egress", "networkIPv6", "egressAudit", "controlAddresses", "controlCIDRs")
+	fields, err := objectFields(data, "uidBase", "slots", "nodeUID", "home", "firecracker", "kernel", "cgroupRoot", "stateDir", "maxCaptureMiB",
+		"egress", "networkIPv6", "egressAudit", "controlAddresses", "controlCIDRs", "allowCredentialBroker", "credentialBrokerPorts",
+		"netBackend", "nftBackend", "warmPool", "jailerPath", "jailerMemoryMerge")
 	if err != nil {
 		return JailConfig{}, err
 	}
@@ -101,11 +110,24 @@ func DecodeJailConfig(data []byte) (JailConfig, error) {
 	}
 	slices.SortFunc(c.ControlCIDRs, netip.Prefix.Compare)
 	c.ControlCIDRs = slices.Compact(c.ControlCIDRs)
+	for _, port := range c.CredentialBrokerPorts {
+		if port == 0 || port == 53 {
+			return JailConfig{}, errors.New("invalid credentialBrokerPorts entry or port conflicts with slot DNS proxy")
+		}
+	}
+	slices.Sort(c.CredentialBrokerPorts)
+	c.CredentialBrokerPorts = slices.Compact(c.CredentialBrokerPorts)
+	if c.WarmPool != nil && *c.WarmPool < 0 {
+		return JailConfig{}, errors.New("warmPool must not be negative")
+	}
 	c.Egress = egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Deny}
 	if raw, ok := fields["egress"]; ok {
 		c.Egress, err = egress.DecodeCeiling(raw)
 		if err != nil {
 			return JailConfig{}, err
+		}
+		if c.Egress.AllowCredentialBroker != nil {
+			return JailConfig{}, errors.New("allowCredentialBroker must be declared at the top level")
 		}
 	}
 	if raw, ok := fields["networkIPv6"]; ok {

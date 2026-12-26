@@ -96,7 +96,7 @@ func TestDynamicDialerBlocksSSRFAndRebinding(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dial := newDynamicDialer(nil, nil, false, nil, IPResolverFunc(func(context.Context, string, string) ([]netip.Addr, error) {
 				return tc.ips, nil
-			}), time.Second)
+			}), time.Second, dialDependencies{})
 			conn, err := dial(context.Background(), "tcp", "api.example.com:443")
 			if conn != nil {
 				conn.Close()
@@ -107,7 +107,7 @@ func TestDynamicDialerBlocksSSRFAndRebinding(t *testing.T) {
 		})
 	}
 	// Raw IP literals are always rejected.
-	dial := newDynamicDialer(nil, nil, false, nil, nil, time.Second)
+	dial := newDynamicDialer(nil, nil, false, nil, nil, time.Second, dialDependencies{})
 	if _, err := dial(context.Background(), "tcp", "93.184.216.34:443"); !errors.Is(err, ErrSSRFBlocked) {
 		t.Fatalf("expected ErrSSRFBlocked for raw IP literal, got %v", err)
 	}
