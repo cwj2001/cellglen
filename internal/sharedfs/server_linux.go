@@ -60,27 +60,56 @@ func pinExport(c ExportConfig, check func(*export) error) (*export, error) {
 
 func (e *export) close() error { return unix.Close(e.root) }
 
-func (e *export) pinGrant(subPath string, readOnly bool) (grant, error) {
-	g := grant{export: e, root: e.root, readOnly: readOnly || e.cfg.ReadOnly}
+func (e *export) pinGrant(subPath string, readOnly bool) (*grant, error) {
+	g := &grant{export: e, root: e.root, readOnly: readOnly || e.cfg.ReadOnly}
 	if subPath == "" {
 		return g, nil
 	}
+	e.quota.mu.Lock()
+	defer e.quota.mu.Unlock()
 	fd, err := unix.Openat2(e.root, subPath, &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
 		Resolve: beneath | unix.RESOLVE_NO_SYMLINKS,
 	})
 	if err != nil {
-		return grant{}, err
+		return nil, err
 	}
-	g.root, g.depth, g.prefixLen = fd, dirDepth(subPath), len(subPath)+1
+	g.root, g.depth, g.prefix = fd, dirDepth(subPath), subPath+"/"
+	if e.quota.scopes == nil {
+		e.quota.scopes = make(map[*grant]struct{})
+	}
+	e.quota.scopes[g] = struct{}{}
 	return g, nil
 }
 
-func (g grant) close() error {
+func (g *grant) close() error {
 	if g.root == g.export.root {
 		return nil
 	}
+	g.quota.mu.Lock()
+	delete(g.quota.scopes, g)
+	g.quota.mu.Unlock()
 	return unix.Close(g.root)
+}
+
+// An ancestor grant can move a directory that another sandbox has pinned.
+// Adjust only its export-wide path budget; the fd remains its sole authority.
+func (g *grant) moveScopes(from, to string, exchange bool) {
+	if len(g.quota.scopes) == 0 {
+		return
+	}
+	from, to = g.prefix+from+"/", g.prefix+to+"/"
+	for pin := range g.quota.scopes {
+		switch {
+		case strings.HasPrefix(pin.prefix, from):
+			pin.prefix = to + pin.prefix[len(from):]
+		case exchange && strings.HasPrefix(pin.prefix, to):
+			pin.prefix = from + pin.prefix[len(to):]
+		default:
+			continue
+		}
+		pin.depth = strings.Count(pin.prefix, "/")
+	}
 }
 
 func (e *export) checkOverlap(other *export, retiring bool) error {
@@ -136,7 +165,7 @@ func (g *grant) openAt(p string, flags int, mode uint32) (int, error) {
 	if !validPath(p) {
 		return -1, unix.EINVAL
 	}
-	if p != "." && g.prefixLen+len(p) >= MaxPathSize {
+	if p != "." && len(g.prefix)+len(p) >= MaxPathSize {
 		return -1, unix.ENAMETOOLONG
 	}
 	// Files can be one component deeper than the deepest directory.
@@ -152,7 +181,7 @@ func (g *grant) openAt(p string, flags int, mode uint32) (int, error) {
 // Return the pinned parent and the resolved grant-relative child path. Pass
 // only its final, non-special component to *at calls without resolve flags.
 func (g *grant) parent(p string) (int, string, error) {
-	if g.prefixLen+len(p) >= MaxPathSize {
+	if len(g.prefix)+len(p) >= MaxPathSize {
 		return -1, "", unix.ENAMETOOLONG
 	}
 	if !validPath(p) || p == "." {
@@ -166,7 +195,7 @@ func (g *grant) parent(p string) (int, string, error) {
 			return -1, "", resolveErr
 		}
 		p = path.Join(e.path, path.Base(p))
-		if g.prefixLen+len(p) >= MaxPathSize {
+		if len(g.prefix)+len(p) >= MaxPathSize {
 			return -1, "", unix.ENAMETOOLONG
 		}
 		fd, err = g.openAt(e.path, unix.O_PATH|unix.O_DIRECTORY, 0)
@@ -199,7 +228,7 @@ func (g *grant) scan(dir string, depth, pathDelta int, account bool) error {
 			if dir != "." {
 				p = dir + "/" + name
 			}
-			if g.prefixLen+len(p)+pathDelta >= MaxPathSize {
+			if len(g.prefix)+len(p)+pathDelta >= MaxPathSize {
 				return unix.ENAMETOOLONG
 			}
 			// O_PATH|O_NOFOLLOW counts a symlink itself, never its target.
@@ -310,7 +339,7 @@ type handle struct {
 // A connection chooses exactly one grant in Hello. Handles are local to
 // this stream and can never refer to a file from another grant or session.
 type stream struct {
-	grant
+	*grant
 	handles map[uint64]*handle
 	next    uint64
 }
@@ -336,7 +365,7 @@ func (s *Server) serve(conn net.Conn) error {
 		b := frame(op)
 		if err == nil {
 			switch {
-			case c.export == nil:
+			case c.grant == nil:
 				g, ok := s.grants[r.path]
 				if op != opHello || !ok {
 					err = unix.EACCES
@@ -364,7 +393,7 @@ func (s *Server) serve(conn net.Conn) error {
 		if err := b.send(conn); err != nil {
 			return err
 		}
-		if c.export == nil {
+		if c.grant == nil {
 			return unix.EACCES
 		}
 	}
@@ -723,6 +752,9 @@ func (c *stream) changeName(r request) error {
 	}
 	if err := unix.Renameat2(parent, path.Base(from), dest, path.Base(to), uint(r.flags)); err != nil {
 		return err
+	}
+	if src.st.Mode&unix.S_IFMT == unix.S_IFDIR || replaced.st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		c.moveScopes(from, to, r.flags == unix.RENAME_EXCHANGE)
 	}
 	if statErr == nil && src.st.Ino != replaced.st.Ino && r.flags != unix.RENAME_EXCHANGE {
 		c.quota.remove(replaced.st.Ino, fileBytes(&replaced.st))

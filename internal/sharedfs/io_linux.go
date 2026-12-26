@@ -117,7 +117,7 @@ func (c *stream) release(id uint64) error {
 }
 
 func (c *stream) closeHandles() {
-	if c.export == nil {
+	if c.grant == nil {
 		return
 	}
 	c.quota.mu.Lock()

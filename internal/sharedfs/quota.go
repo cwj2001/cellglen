@@ -16,7 +16,8 @@ type QuotaTracker struct {
 	maxBytes, maxInodes int64
 	openFiles           int
 	// An unlinked file still consumes storage until its last handle closes.
-	open map[uint64]*openInode
+	open   map[uint64]*openInode
+	scopes map[*grant]struct{} // Subdirectory pins whose depth can change on rename.
 }
 
 // All aliases and streams share the same size transaction for a local inode.

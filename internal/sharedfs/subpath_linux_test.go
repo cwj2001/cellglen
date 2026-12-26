@@ -113,6 +113,33 @@ func TestOverlappingSubPathsSharePolicyAndKeepTheirPins(t *testing.T) {
 	checkRead(t, app, reader, "ok")
 }
 
+func TestMovedSubPathKeepsExportDepthLimit(t *testing.T) {
+	root := t.TempDir()
+	deep := strings.Repeat("d/", maxDirDepth-2) + "d"
+	must(t, os.MkdirAll(root+"/"+deep+"/empty", 0700))
+	must(t, os.Mkdir(root+"/team", 0700))
+	cfg := ExportConfig{Name: "data", HostPath: root}
+	m := manager(t, cfg)
+	s, err := m.NewServer("scoped", scopedGrant("data", "team", false))
+	must(t, err)
+	narrow := pipeClient(t, s)
+	_, err = narrow.Hello("data")
+	must(t, err)
+	wide := mount(t, m, "wide", false)
+	must(t, wide.Rename("team", deep+"/empty", unix.RENAME_EXCHANGE))
+	_, err = narrow.Mkdir("too-deep", 0700)
+	wantErr(t, err, unix.EOVERFLOW)
+	_, _, err = narrow.Create("allowed", OpenFlagRdWr, 0600)
+	must(t, err)
+	_, err = wide.Lookup(deep + "/empty/allowed")
+	must(t, err)
+	must(t, wide.Rename(deep+"/empty", "moved", 0))
+	_, err = narrow.Mkdir("now-allowed", 0700)
+	must(t, err)
+	must(t, m.Close())
+	manager(t, cfg) // Neither move nor operations through the pin broke startup.
+}
+
 func TestSubPathPartialGrantRollsBack(t *testing.T) {
 	cfg := ExportConfig{Name: "data", HostPath: t.TempDir()}
 	must(t, os.Mkdir(cfg.HostPath+"/good", 0700))
