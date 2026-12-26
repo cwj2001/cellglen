@@ -16,6 +16,10 @@ import (
 
 const maxSealedDynamicRoutes = egressbroker.MaxRulesEnvelopeBytes
 
+type residentVolumeSyncWitness interface {
+	ResidentVolumesSynced(core.Instance) bool
+}
+
 // A current-cycle record is kept in the existing authority journal so stopped
 // SQLite backups carry it with operations, bindings, deadlines and custody.
 // Intermediate stages are commitments, never permission to replay capture or
@@ -34,6 +38,7 @@ type suspensionRecord struct {
 	EnvdObservation     core.EnvdObservation    `json:"envdObservation,omitzero"`
 	PreviousKey         string                  `json:"previousKey,omitempty"`
 	AutoPaused          bool                    `json:"autoPaused,omitempty"`
+	VolumesSynced       bool                    `json:"volumesSynced,omitempty"`
 	RetainUntil         time.Time               `json:"retainUntil,omitzero"`
 	SealedDynamicRoutes []byte                  `json:"sealedDynamicRoutes,omitempty"`
 }
@@ -298,6 +303,9 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 			}
 		}
 		r.Key, r.Digest, r.Origin = q.Key, digest(q), phase
+		if phase == "ready" || phase == "paused" {
+			r.VolumesSynced = false
+		}
 		if q.Operation != "resume" && a.sealSuspensionRoutes(i.ID, &r) != nil {
 			a.mu.Unlock()
 			return refused("egress_not_permitted")
@@ -793,16 +801,34 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 				if !mutate {
 					return unknown()
 				}
-				if hibernateSuspensionOperation(q.Operation) {
-					a.quiesceSandboxVolumes(ctx, i, false)
+				pauseCtx := ctx
+				if hibernateSuspensionOperation(q.Operation) && a.volumeSummary(i.ID).bound {
+					set, unlock := a.lockVolumes(i.ID)
+					drives := set.drives()
+					unlock()
+					if len(drives) > 0 {
+						pauseCtx = worker.WithVolumeDrives(ctx, drives)
+						if _, witnessed := backend.(residentVolumeSyncWitness); !witnessed {
+							// Preserve best-effort flushing for older backends.
+							// A pre-freeze flush cannot certify a relocatable cut.
+							a.quiesceSandboxVolumes(ctx, i, false)
+						}
+					}
 				}
-				if err := a.pauseWithPortableSource(ctx, i, pauseIntent, backend); err != nil {
+				if err := a.pauseWithPortableSource(pauseCtx, i, pauseIntent, backend); err != nil {
 					logSuspensionFailure(ctx, i, q.Key, r.Stage, "worker-pause", err)
 					return unknown()
 				}
 				if err := backend.ProveResidentPaused(ctx, i); err != nil {
 					logSuspensionFailure(ctx, i, q.Key, r.Stage, "paused-proof", err)
 					return unknown()
+				}
+			}
+			// The worker witness survives a lost pause ACK and the gap before
+			// SQLite records this stage. A paused-origin capture never resyncs.
+			if r.Origin == "ready" && hibernateSuspensionOperation(q.Operation) {
+				if synced, ok := backend.(residentVolumeSyncWitness); ok {
+					r.VolumesSynced = synced.ResidentVolumesSynced(i)
 				}
 			}
 			if !stage("resident-paused") {
@@ -879,6 +905,9 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 			a.forgetBalloon(i.ID)
 			a.retireSandboxBrokerSession(i.ID)
 			if a.releaseSandboxVolumes(ctx, i.ID, true, false) != nil {
+				return unknown()
+			}
+			if a.finalizeSuspendedCaptureVolumes(ctx, i.ID, r.SnapshotID) != nil {
 				return unknown()
 			}
 			s, ok := a.suspensionSnapshot(r, i)
@@ -968,6 +997,9 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 			// The restored stage records the preceding proof, not a VMM
 			// effect. Recovery enters without runningProven and must reprove.
 			if !runningProven && !proveRunning() {
+				return unknown()
+			}
+			if hibernatedSuspensionOrigin(r.Origin) && a.clearResumedVolumePins(ctx, i.ID) != nil {
 				return unknown()
 			}
 			if r.SnapshotID != "" {

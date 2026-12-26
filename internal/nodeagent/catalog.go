@@ -47,6 +47,7 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 	admissionReason := a.effectiveAdmissionFenceLocked()
 	activeInstances := a.instanceCount
 	accepting := a.placementSlotsLocked() > 0
+	relocatable := a.relocatableVolumesEnabled()
 	a.mu.Unlock()
 	pool := ad.MemoryPoolBytes
 	if pool < 0 {
@@ -57,6 +58,7 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 	if info.MaxInstances != policy.MaxInstances {
 		info.PolicyMaxInstances = policy.MaxInstances
 	}
+	info.SupportsRelocatableVolumes = relocatable
 	info.AdmissionReasonCode = admissionReason
 	info.Conditions = a.observeNodeConditions(a.resources.ObserveCapacity(ctx), admissionReason)
 	catalog := a.templateCatalog()

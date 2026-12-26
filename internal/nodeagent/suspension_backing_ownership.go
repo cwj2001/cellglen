@@ -2,6 +2,7 @@ package nodeagent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -71,11 +72,12 @@ func (a *Agent) proveSuspensionBackingLocked(ctx context.Context, i core.Instanc
 	}
 	captured, captureErr := a.capturedCheckpoint(backing.SnapshotID)
 	if captureErr == nil {
-		if !a.authenticSuspensionCapture(ctx, snapshot, captured) || !checkpointSpecMatchesSnapshot(captured.Spec, snapshot) || captured.Spec.TemplateID != i.TemplateID || !slices.Equal(checkpointGuestPorts(captured.Spec.Version, captured.Spec.GuestPorts), i.GuestPorts()) {
+		if captured.VolumeState == captureVolumesPending || !a.authenticSuspensionCapture(ctx, snapshot, captured) ||
+			!checkpointSpecMatchesSnapshot(captured.Spec, snapshot) || captured.Spec.TemplateID != i.TemplateID || !slices.Equal(checkpointGuestPorts(captured.Spec.Version, captured.Spec.GuestPorts), i.GuestPorts()) {
 			return errors.New("native backing captured port or template identity changed")
 		}
-	} else if backing.Kind == "imported" {
-		return errors.New("imported native backing lacks original portable capture evidence")
+	} else if backing.Kind == "imported" || !errors.Is(captureErr, sql.ErrNoRows) {
+		return errors.New("native backing lacks its original portable capture evidence")
 	}
 	cleanup := false
 	if backing.Retiring {

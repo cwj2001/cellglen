@@ -112,6 +112,14 @@ func (record checkpointImport) forkSource() core.Instance {
 	return source
 }
 
+// Adoption belongs to the immutable import, never to an ordinary restore
+// wire request. Keep the grant in the outer digest and the import journal.
+func (record checkpointImport) restoreCommand() command {
+	inner := record.RestoreRequest
+	inner.AdoptVolumeLeases = false
+	return command{Operation: "restore", ID: record.ID, Key: "restore:" + inner.OperationID, Create: &inner}
+}
+
 func (record checkpointImport) volumesOnly() bool {
 	return record.RestoreRequest.RestoreFidelity == checkpointstore.FidelityVolumesOnly
 }
@@ -223,8 +231,38 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if err != nil {
 		return refused("invalid_request")
 	}
+	var reservation *volumeAdoptionReservation
+	var releaseVolumes func()
+	defer func() {
+		if releaseVolumes != nil {
+			releaseVolumes()
+		}
+	}()
+	reserveVolumes := func(spec checkpointstore.ForkSpec, template string, fidelity checkpointstore.RestoreFidelity) response {
+		if !request.AdoptVolumeLeases {
+			if len(spec.WorkspaceVolumes) != 0 || fidelity == "" && spec.WorkspaceLeases == checkpointstore.WorkspaceLeased {
+				return refused("checkpoint_incompatible")
+			}
+			return response{}
+		}
+		if len(spec.WorkspaceVolumes) == 0 {
+			return refused("invalid_request")
+		}
+		if fidelity != "" || request.RestoreFidelity != "" || request.MinFidelity != "" {
+			return refused("checkpoint_incompatible")
+		}
+		var failure response
+		reservation, releaseVolumes, failure = a.reserveAdoption(ctx, request.ID, template, spec.WorkspaceVolumes)
+		return failure
+	}
 	runImportedRestore := func(record checkpointImport) response {
-		res := a.execute(ctx, command{Operation: "restore", ID: artifactID, Key: "restore:" + request.OperationID, Create: &record.RestoreRequest, brokerAdmission: brokerAdmission})
+		run := ctx
+		if reservation != nil {
+			run = context.WithValue(run, volumeAdoptionKey{}, reservation)
+		}
+		inner := record.restoreCommand()
+		inner.brokerAdmission = brokerAdmission
+		res := a.execute(run, inner)
 		if res.Code == "" && !res.Pending {
 			// Use the admitted tier on replay, never re-plan an accepted import.
 			res.CheckpointPlan = &checkpointstore.RestorePlan{
@@ -333,12 +371,19 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		}
 		// An exact replay can adopt the controller's replacement pin even
 		// when this import was originally admitted without pin custody.
-		if adoptPin && retainCheckpointPin(a.journal.db, record.TargetSID, record.Receipt) != nil {
+		if adoptPin && !record.RestoreRequest.AdoptVolumeLeases && retainCheckpointPin(a.journal.db, record.TargetSID, record.Receipt) != nil {
 			a.mu.Unlock()
 			return pendingCheckpointTarget(a, request.ID)
 		}
 		if phase == "verified" {
 			a.mu.Unlock()
+			// Completed restores only report their existing journal outcome.
+			// An interrupted pre-dispatch start must reacquire its reservations.
+			if targetErr != nil || targetPhase == "starting" {
+				if failure := reserveVolumes(record.Spec, record.targetTemplate(), record.RestoreRequest.RestoreFidelity); failure.Code != "" {
+					return failure
+				}
+			}
 			return runImportedRestore(record)
 		}
 	}
@@ -379,6 +424,9 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	defer releaseImport()
 	if lookupErr == nil && phase == "effect" {
 		// An unknown import is only queried. Never re-import again.
+		if failure := reserveVolumes(record.Spec, record.targetTemplate(), record.RestoreRequest.RestoreFidelity); failure.Code != "" {
+			return failure
+		}
 		if backend.ProveCheckpointGraph(ctx, artifactID, record.Graph) != nil || a.finishCheckpointImport(ctx, record) != nil {
 			return pendingCheckpointTarget(a, request.ID)
 		}
@@ -477,6 +525,9 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		if reason != "" {
 			return refused(reason)
 		}
+	}
+	if failure := reserveVolumes(spec, selectedTemplate, fidelity); failure.Code != "" {
+		return failure
 	}
 	var prepared preparedCheckpointImport
 	if fidelity != checkpointstore.FidelityVolumesOnly {
@@ -757,7 +808,7 @@ func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, s
 	if _, err = tx.Exec("INSERT INTO checkpoint_imports VALUES(?,?,?,'accepted',?)", record.ID, record.TargetSID, digest, encoded); err != nil {
 		return err
 	}
-	if adoptPin {
+	if adoptPin && !record.RestoreRequest.AdoptVolumeLeases {
 		if err = retainCheckpointPin(tx, record.TargetSID, record.Receipt); err != nil {
 			return err
 		}

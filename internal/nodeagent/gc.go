@@ -185,7 +185,7 @@ func (a *Agent) reapAbandonedStarting(ctx context.Context) int {
 		if c.kind == "snapshot" {
 			op = "removeSnapshot"
 		}
-		out := a.execute(ctx, command{Operation: op, ID: c.id, Key: op + ":" + c.id})
+		out := a.execute(ctx, command{Operation: op, ID: c.id, Key: op + ":" + c.id, abandonedStart: c.kind == "instance"})
 		if out.Code == "" && !out.Pending {
 			reaped++
 			a.mu.Lock()

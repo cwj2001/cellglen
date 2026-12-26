@@ -82,11 +82,12 @@ type liveVolumeEngine interface {
 
 type volumeBinding struct {
 	volumes.Attachment
-	staged   *volumes.StagedVolume
-	slot     int
-	detached bool // Host I/O has stopped; only publication/lease cleanup remains.
-	abort    bool
-	renewal  volumeRenewal
+	staged             *volumes.StagedVolume
+	pending, committed volumes.ObjectManifestRef
+	slot               int
+	detached           bool // Host I/O has stopped; only publication/lease cleanup remains.
+	abort              bool
+	renewal            volumeRenewal
 }
 
 func (b *volumeBinding) attachment() SandboxVolumeAttachment {
@@ -254,6 +255,9 @@ func (a *Agent) openVolumeManager(ctx context.Context, cfg VolumeNodeConfig) err
 func (a *Agent) SetVolumeManager(m *volumes.Manager) {
 	a.mu.Lock()
 	a.volumeMgr = m
+	if a.infoEnvelope.current.Load() != nil {
+		a.cacheInfoEnvelope()
+	}
 	a.mu.Unlock()
 }
 
@@ -277,39 +281,96 @@ func (a *Agent) volumeStageDir(id string) string {
 // The catalog's insertion order describes legacy boot sets but cannot encode
 // holes. Bind each slot to a specific lease in the node's private journal.
 type volumePosition struct {
-	Slot       int    `json:"slot"`
-	FenceToken uint64 `json:"fenceToken"`
-	Detached   bool   `json:"detached,omitempty"`
-	Abort      bool   `json:"abort,omitempty"`
+	Slot                    int    `json:"slot"`
+	FenceToken              uint64 `json:"fenceToken"`
+	Detached                bool   `json:"detached,omitempty"`
+	Abort                   bool   `json:"abort,omitempty"`
+	PendingManifestKey      string `json:"pendingManifestKey,omitempty"`
+	PendingManifestSHA256   string `json:"pendingManifestSHA256,omitempty"`
+	CommittedManifestKey    string `json:"committedManifestKey,omitempty"`
+	CommittedManifestSHA256 string `json:"committedManifestSHA256,omitempty"`
+	CommittedImageSHA256    string `json:"committedImageSHA256,omitempty"`
+	CommittedSizeBytes      int64  `json:"committedSizeBytes,omitempty"`
+
+	// Before ready the immutable pin is the adoption intent, not a completed
+	// hibernation. All members of the intent advance in one journal write.
+	Adopted            bool   `json:"adopted,omitempty"`
+	DispatchAuthorized bool   `json:"dispatchAuthorized,omitempty"`
+	MountPath          string `json:"mountPath,omitempty"`
+	ReadOnly           bool   `json:"readOnly,omitempty"`
+}
+
+func (p volumePosition) committedRef() volumes.ObjectManifestRef {
+	return volumes.ObjectManifestRef{ManifestKey: p.CommittedManifestKey, ManifestSHA256: p.CommittedManifestSHA256, ImageSHA256: p.CommittedImageSHA256, SizeBytes: p.CommittedSizeBytes}
+}
+
+func (p *volumePosition) setCommitted(ref volumes.ObjectManifestRef) {
+	p.CommittedManifestKey, p.CommittedManifestSHA256 = ref.ManifestKey, ref.ManifestSHA256
+	p.CommittedImageSHA256, p.CommittedSizeBytes = ref.ImageSHA256, ref.SizeBytes
+}
+
+func volumePositions(set *sandboxVolumes) map[string]volumePosition {
+	positions := make(map[string]volumePosition, len(set.bindings))
+	for _, b := range set.bindings {
+		p := volumePosition{Slot: b.slot, FenceToken: b.FenceToken, Detached: b.detached, Abort: b.abort,
+			PendingManifestKey: b.pending.ManifestKey, PendingManifestSHA256: b.pending.ManifestSHA256}
+		p.setCommitted(b.committed)
+		positions[b.VolumeID] = p
+	}
+	return positions
+}
+
+type slotJournal interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
 func (a *Agent) saveVolumeSlots(ctx context.Context, id string, set *sandboxVolumes) error {
+	return writeVolumePositions(ctx, a.journal.db, id, volumePositions(set))
+}
+
+func writeVolumePositions(ctx context.Context, db slotJournal, id string, positions map[string]volumePosition) error {
 	key := "volume-slots:" + id
-	if len(set.bindings) == 0 {
-		_, err := a.journal.db.ExecContext(ctx, "DELETE FROM authority WHERE key=?", key)
+	if len(positions) == 0 {
+		_, err := db.ExecContext(ctx, "DELETE FROM authority WHERE key=?", key)
 		return err
-	}
-	positions := make(map[string]volumePosition, len(set.bindings))
-	for _, b := range set.bindings {
-		positions[b.VolumeID] = volumePosition{Slot: b.slot, FenceToken: b.FenceToken, Detached: b.detached, Abort: b.abort}
 	}
 	data, err := json.Marshal(positions)
 	if err != nil {
 		return err
 	}
-	_, err = a.journal.db.ExecContext(ctx, "INSERT OR REPLACE INTO authority VALUES(?,?)", key, data)
+	_, err = db.ExecContext(ctx, "INSERT OR REPLACE INTO authority VALUES(?,?)", key, data)
 	return err
 }
 
-func (a *Agent) recoverVolumeSlots(ctx context.Context, id string, set *sandboxVolumes) error {
+func readVolumePositions(ctx context.Context, db slotJournal, id string) (map[string]volumePosition, error) {
 	var data []byte
-	err := a.journal.db.QueryRowContext(ctx, "SELECT value FROM authority WHERE key=?", "volume-slots:"+id).Scan(&data)
+	err := db.QueryRowContext(ctx, "SELECT value FROM authority WHERE key=?", "volume-slots:"+id).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
 	var positions map[string]volumePosition
-	if err == nil {
-		if err := json.Unmarshal(data, &positions); err != nil {
-			return err
+	if strictPersisted(data, &positions) != nil || positions == nil || len(positions) > volumes.MaxVolumesPerSandbox {
+		return nil, errors.New("invalid volume slot journal")
+	}
+	for _, p := range positions {
+		if (p.PendingManifestKey != "" || p.PendingManifestSHA256 != "") &&
+			(p.PendingManifestKey == "" || !validCheckpointDigest(p.PendingManifestSHA256) || p.CommittedManifestKey != "") ||
+			p.committedRef() != (volumes.ObjectManifestRef{}) &&
+				(p.CommittedManifestKey == "" || !validCheckpointDigest(p.CommittedManifestSHA256) || !validCheckpointDigest(p.CommittedImageSHA256) || p.CommittedSizeBytes <= 0) ||
+			p.DispatchAuthorized && !p.Adopted {
+			return nil, errors.New("invalid volume manifest journal")
 		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	}
+	return positions, nil
+}
+
+func (a *Agent) recoverVolumeSlots(ctx context.Context, id string, set *sandboxVolumes) error {
+	positions, err := readVolumePositions(ctx, a.journal.db, id)
+	if err != nil {
 		return err
 	}
 	var used [volumes.MaxVolumesPerSandbox]bool
@@ -317,6 +378,9 @@ func (a *Agent) recoverVolumeSlots(ctx context.Context, id string, set *sandboxV
 		b := &set.bindings[n]
 		p, ok := positions[b.VolumeID]
 		if !ok || p.FenceToken != b.FenceToken {
+			if p.Adopted || p.PendingManifestKey != "" || p.CommittedManifestKey != "" {
+				return volumes.ErrStaleFenceToken
+			}
 			b.slot = -1
 			if b.State == volumes.AttachmentStateAttaching {
 				// No live intent: the crash preceded any guest I/O.
@@ -331,6 +395,14 @@ func (a *Agent) recoverVolumeSlots(ctx context.Context, id string, set *sandboxV
 		// ambiguous. Require a proven detach and never publish this stage.
 		b.slot, b.detached, b.abort = p.Slot, p.Detached, p.Abort || b.State == volumes.AttachmentStateAttaching
 		used[p.Slot] = true
+		if p.Adopted {
+			if p.MountPath != b.MountPath || p.ReadOnly != b.ReadOnly || p.Abort || p.Detached || b.State != volumes.AttachmentStateAttached && b.State != volumes.AttachmentStateSuspendedBound {
+				return errors.New("invalid recovered volume adoption")
+			}
+		} else {
+			b.pending = volumes.ObjectManifestRef{ManifestKey: p.PendingManifestKey, ManifestSHA256: p.PendingManifestSHA256}
+			b.committed = p.committedRef()
+		}
 	}
 	// Only legacy boot drives need dense slots. An interrupted reservation
 	// with no live intent never occupied a guest drive.
@@ -432,6 +504,13 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 		if err := a.recoverVolumeSlots(ctx, id, set); err != nil {
 			return fmt.Errorf("recover volume slots for %s: %w", id, err)
 		}
+		for n := range set.bindings {
+			if b := &set.bindings[n]; b.pending.ManifestKey != "" {
+				if err := a.reconcileVolumeCommit(ctx, id, set, b); err != nil {
+					return fmt.Errorf("recover volume commit %s: %w", b.VolumeID, err)
+				}
+			}
+		}
 		if err := a.reclaimAbortedVolumes(ctx, id, set); err != nil {
 			return fmt.Errorf("reclaim aborted volumes for %s: %w", id, err)
 		}
@@ -454,7 +533,10 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 		}
 		a.scheduleVolumeRenewal(id, set)
 	}
-	return volumes.DiscardOrphanStages(ctx, filepath.Join(a.cfg.StateDir, volumeStageDirectory), leases, a.proveVolumeSandboxStopped)
+	if err := volumes.DiscardOrphanStages(ctx, filepath.Join(a.cfg.StateDir, volumeStageDirectory), leases, a.proveVolumeSandboxStopped); err != nil {
+		return err
+	}
+	return a.recoverVolumeQuota()
 }
 
 // Use the native liveness check rather than journal phase or absence of a
@@ -906,7 +988,13 @@ func (a *Agent) releaseBindings(ctx context.Context, set *sandboxVolumes, mode v
 			continue
 		}
 		var err error
-		if b.staged != nil {
+		if mode.suspend && !mode.abort && !b.detached && set.manager.IsObjectStore() {
+			err = a.commitSuspendedVolume(ctx, set, b)
+			if err != nil {
+				result = errors.Join(result, err)
+				continue
+			}
+		} else if b.staged != nil {
 			if mode.abort || a.selfFenced.Load() || b.abort || b.ReadOnly || b.State == volumes.AttachmentStateAttaching {
 				err = set.manager.AbortStage(ctx, b.staged)
 			} else {
@@ -952,7 +1040,8 @@ func (a *Agent) releaseSandboxVolumes(ctx context.Context, id string, suspend, a
 }
 
 func (a *Agent) releaseVolatileBootVolumes(ctx context.Context, id string) error {
-	return a.releaseVolumeSet(ctx, id, volumeRelease{abort: true, preserveSuspended: true})
+	_, err := a.releaseStoppedVolumes(ctx, id, volumeRelease{abort: true, preserveSuspended: true})
+	return err
 }
 
 func (a *Agent) releaseVolumeSet(ctx context.Context, id string, mode volumeRelease) error {
@@ -980,7 +1069,10 @@ func (a *Agent) releaseVolumeSetLocked(ctx context.Context, id string, set *sand
 	if err != nil {
 		return err
 	}
-	return a.pruneReleasedVolumes(cleanup, id, set)
+	if err := a.pruneReleasedVolumes(cleanup, id, set); err != nil {
+		return err
+	}
+	return a.releaseVolumeQuota(id)
 }
 
 func (a *Agent) pruneReleasedVolumes(ctx context.Context, id string, set *sandboxVolumes) error {
@@ -1006,6 +1098,23 @@ func (a *Agent) resumeVolumes(ctx context.Context, id string) (context.Context, 
 	if a.selfFenced.Load() {
 		return ctx, remoteError(refused(AdmissionFenceNodeFenced))
 	}
+	positions, err := readVolumePositions(ctx, a.journal.db, id)
+	if err != nil {
+		return ctx, err
+	}
+	if err := a.verifyResumeInventory(ctx, id, set); err != nil {
+		return ctx, err
+	}
+	for volume, p := range positions {
+		if p.Adopted || p.PendingManifestKey != "" {
+			return ctx, volumes.ErrPreconditionFailed
+		}
+		if p.CommittedManifestKey != "" && !slices.ContainsFunc(set.bindings, func(b volumeBinding) bool {
+			return b.VolumeID == volume && b.FenceToken == p.FenceToken && b.slot == p.Slot && b.committed.ManifestKey == p.CommittedManifestKey && b.committed.ManifestSHA256 == p.CommittedManifestSHA256
+		}) {
+			return ctx, volumes.ErrPreconditionFailed
+		}
+	}
 	if len(set.bindings) == 0 {
 		return ctx, nil
 	}
@@ -1013,20 +1122,23 @@ func (a *Agent) resumeVolumes(ctx context.Context, id string) (context.Context, 
 	if err := protectedDir(dir); err != nil {
 		return ctx, err
 	}
+	var size int64
+	for n := range set.bindings {
+		size += set.bindings[n].committed.SizeBytes
+	}
+	if size != 0 {
+		if err := a.reserveVolumeQuota(ctx, id, size, len(set.bindings)); err != nil {
+			return ctx, err
+		}
+	}
 	for n := range set.bindings {
 		b := &set.bindings[n]
-		_, lease, err := set.manager.ReattachOnResume(ctx, volumes.ReattachSpec{
-			VolumeID: b.VolumeID, SandboxID: id, NodeID: a.cfg.ID, MountPath: b.MountPath,
-			PreserveFenceToken: true, FenceToken: b.FenceToken, LeaseTTL: volumes.MaxLeaseTTL,
-		})
-		if err == nil {
-			b.Attachment = lease
-			b.renewal = volumeRenewal{}
-			b.staged, err = set.manager.Stage(ctx, b.VolumeID, b.FenceToken, dir)
-		}
-		if err != nil {
+		if err := a.stageResumedVolume(ctx, set.manager, b, b.committed, dir); err != nil {
 			cleanup := a.releaseBindings(context.WithoutCancel(ctx), set, volumeRelease{suspend: true, abort: true}, nil)
 			a.scheduleVolumeRenewal(id, set)
+			if cleanup == nil {
+				cleanup = a.releaseVolumeQuota(id)
+			}
 			return ctx, errors.Join(err, cleanup)
 		}
 	}

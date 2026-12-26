@@ -88,7 +88,8 @@ func (a *Agent) pinSuspensionBacking(ctx context.Context, q command, i core.Inst
 		return errors.New("restored backing source identity unavailable")
 	}
 	captured, captureErr := a.capturedCheckpoint(snapshot.ID)
-	if captureErr == nil && !a.authenticSuspensionCapture(ctx, snapshot, captured) || captureErr != nil && r.Remote != nil {
+	if captureErr == nil && (captured.VolumeState == captureVolumesPending || !a.authenticSuspensionCapture(ctx, snapshot, captured)) ||
+		captureErr != nil && (r.Remote != nil || !errors.Is(captureErr, sql.ErrNoRows)) {
 		return errors.New("restored backing original capture identity changed")
 	}
 	backing := suspensionBacking{Version: 1, SnapshotID: r.SnapshotID, Kind: "captured", OperationKey: q.Key, FreezeKey: r.FreezeKey}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -181,10 +182,10 @@ func (a *Agent) applicableResumeObservationAt(ctx context.Context, i, current in
 		}
 		captured, captureErr := a.capturedCheckpointContext(ctx, backing.SnapshotID)
 		if captureErr == nil {
-			if !a.authenticSuspensionCapture(ctx, snapshot, captured) {
+			if captured.VolumeState == captureVolumesPending || !a.authenticSuspensionCapture(ctx, snapshot, captured) {
 				return false
 			}
-		} else if backing.Kind == "imported" || ctx.Err() != nil {
+		} else if backing.Kind == "imported" || !errors.Is(captureErr, sql.ErrNoRows) {
 			return false
 		}
 		if backing.Kind == "imported" && backing.OperationKey == q.Key && backing.FreezeKey == r.FreezeKey {

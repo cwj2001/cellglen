@@ -52,6 +52,7 @@ type CreateRequest struct {
 	CheckpointAdmission         CheckpointAdmission             `json:"checkpointAdmission,omitempty"`
 	RestoreFidelity             checkpointstore.RestoreFidelity `json:"restoreFidelity,omitempty"`
 	AdoptCheckpointPin          bool                            `json:"adoptCheckpointPin,omitempty"`
+	AdoptVolumeLeases           bool                            `json:"adoptVolumeLeases,omitempty"`
 	TimeoutSeconds              int                             `json:"timeoutSeconds"`
 	// Spawn grants are absolute even when startup delays the ready-time lease.
 	ExpiresNoLaterThan  time.Time                        `json:"expiresNoLaterThan,omitzero"`
@@ -191,15 +192,16 @@ type NodeInfo struct {
 	MaxInstances, MaxSnapshots int
 	// PolicyMaxInstances retains the independently versioned CAS limit when a
 	// runtime overlay changes the effective admission window.
-	PolicyMaxInstances  int `json:"policyMaxInstances,omitempty"`
-	PolicyVersion       uint64
-	Quiescent           bool
-	Diagnostics         bool            `json:"diagnostics"`
-	RemoteHibernate     bool            `json:"remoteHibernate,omitempty"`
-	TemplateCatalog     []TemplateInfo  `json:"templateCatalog"`
-	Placement           *PlacementInfo  `json:"placement,omitempty"`
-	AdmissionReasonCode string          `json:"admissionReasonCode,omitempty"`
-	SharedFSExports     map[string]bool `json:"sharedFSExports,omitempty"`
+	PolicyMaxInstances         int `json:"policyMaxInstances,omitempty"`
+	PolicyVersion              uint64
+	Quiescent                  bool
+	Diagnostics                bool            `json:"diagnostics"`
+	RemoteHibernate            bool            `json:"remoteHibernate,omitempty"`
+	SupportsRelocatableVolumes bool            `json:"supportsRelocatableVolumes,omitempty"`
+	TemplateCatalog            []TemplateInfo  `json:"templateCatalog"`
+	Placement                  *PlacementInfo  `json:"placement,omitempty"`
+	AdmissionReasonCode        string          `json:"admissionReasonCode,omitempty"`
+	SharedFSExports            map[string]bool `json:"sharedFSExports,omitempty"`
 }
 
 func (i *NodeInfo) DurableMaxInstances() int {
