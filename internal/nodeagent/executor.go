@@ -617,6 +617,15 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			return refused("invalid_request")
 		}
 		req := *q.Create
+		if req.ExpiresNoLaterThan.IsZero() != (req.SpawnNetworkCeiling == nil) ||
+			req.SpawnNetworkCeiling != nil && (q.Operation != "create" || req.Async || req.AutoPause || req.StorageMode != "none" || len(req.DynamicCredentials) != 0) {
+			a.mu.Unlock()
+			return refused("invalid_request")
+		}
+		if req.SpawnNetworkCeiling != nil && !a.wallTime().Before(req.ExpiresNoLaterThan) {
+			a.mu.Unlock()
+			return refused("expired")
+		}
 		if a.directPeer == nil && q.Operation == "create" && !a.validLegacyPorts(req) {
 			a.mu.Unlock()
 			return refused("invalid_request")
@@ -850,7 +859,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			return refused("egress_audit_persistence_unavailable")
 		}
 		captured, policyErr := a.resolveEgress(ctx, req.ID, req.Egress, req.StorageMode, storage)
-		if policyErr != nil {
+		if policyErr != nil || req.SpawnNetworkCeiling != nil && egress.CheckSpawnCaptured(*req.SpawnNetworkCeiling, captured) != nil {
 			return refused("egress_not_permitted")
 		}
 		ceilingDigest := captured.CeilingDigest
@@ -1092,8 +1101,15 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			i.DisableAutoResume = req.DisableAutoResume
 		}
 		i.CreatedAt = time.Now().UTC()
+		if req.SpawnNetworkCeiling != nil {
+			i.CreatedAt = a.wallTime().UTC()
+			if !i.CreatedAt.Before(req.ExpiresNoLaterThan) {
+				a.mu.Unlock()
+				return refused("expired")
+			}
+		}
 		i.Egress = captured
-		i.ExpiresAt = i.CreatedAt.Add(time.Duration(req.TimeoutSeconds) * time.Second)
+		i.ExpiresAt = boundedLease(i.CreatedAt, req.TimeoutSeconds, req.ExpiresNoLaterThan)
 		if !validAdmissionPayload {
 			a.mu.Unlock()
 			return refused("invalid_request")
@@ -1540,6 +1556,12 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	var err error
 	run, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
 	defer cancel()
+	bounded := starting && !q.Create.ExpiresNoLaterThan.IsZero()
+	if bounded {
+		var cancelDeadline context.CancelFunc
+		run, cancelDeadline = context.WithDeadline(run, q.Create.ExpiresNoLaterThan)
+		defer cancelDeadline()
+	}
 	if starting && !q.Create.Async {
 		a.mu.Lock()
 		if start := a.starts.byID[sid]; start != nil {
@@ -1555,6 +1577,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	var captureEvidence *worker.CheckpointCapture
 	captureRuntimeRequired := false
 	var lifecycle core.LifecycleResult
+	var readyAt time.Time
 	var attached, dispatched bool
 	switch q.Operation {
 	case "create", "restore":
@@ -1562,7 +1585,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			err = run.Err()
 			break
 		}
-		if q.Create.Async && a.instanceExpired(i) {
+		if q.Create.Async && a.instanceExpired(i) || bounded && !a.wallTime().Before(q.Create.ExpiresNoLaterThan) {
 			err = errStartupExpired
 			break
 		}
@@ -1686,6 +1709,13 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		if err == nil && a.selfFenced.Load() {
 			err = context.Canceled
 		}
+		readyAt = time.Now().UTC()
+		if bounded {
+			readyAt = a.wallTime().UTC()
+			if err == nil && !readyAt.Before(q.Create.ExpiresNoLaterThan) {
+				err = errStartupExpired
+			}
+		}
 		// The engine has returned (or staging failed before dispatch).
 		// Retained residents now belong solely to the worker ledger.
 		a.endStarting(op.demand)
@@ -1746,8 +1776,8 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			i.EnvdObservation = core.EnvdObservation{Version: lifecycle.EnvdVersion, Origin: core.EnvdObservationOrigin{Owner: i.Owner, SandboxID: i.ID, OperationKey: q.Key}}
 			i.AcceptEnvdObservation(i.EnvdObservation.Origin)
 		}
-		i.CreatedAt = time.Now().UTC()
-		i.ExpiresAt = i.CreatedAt.Add(time.Duration(q.Create.TimeoutSeconds) * time.Second)
+		i.CreatedAt = readyAt
+		i.ExpiresAt = boundedLease(i.CreatedAt, q.Create.TimeoutSeconds, q.Create.ExpiresNoLaterThan)
 		i.State = "running"
 	}
 	if q.Operation == "capture" && ref == "platform-"+s.ID+":capture" {
@@ -1859,9 +1889,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 						_, dbErr = tx.Exec("INSERT INTO cancellations VALUES(?,'snapshot') ON CONFLICT(id) DO NOTHING", s.ID)
 					}
 				}
-			} else if q.Create.Async {
+			} else if q.Create.Async || bounded {
 				// Unknown native effects retain custody until ordinary removal
-				// proves cleanup. Never leave a failed boot parked as starting.
+				// proves cleanup. An expired bounded boot never becomes ready.
 				dbErr = markCancelling(tx, i.ID, "instance")
 			}
 		case "capture":

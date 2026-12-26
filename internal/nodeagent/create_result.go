@@ -238,7 +238,7 @@ func (a *Agent) createResultLocked(q CreateResultRequest) response {
 		return unknown()
 	}
 	originalRequest := originalCommand.Create
-	originalExpiry := current.CreatedAt.Add(time.Duration(originalRequest.TimeoutSeconds) * time.Second)
+	originalExpiry := boundedLease(current.CreatedAt, originalRequest.TimeoutSeconds, originalRequest.ExpiresNoLaterThan)
 	validExpiry := !current.ExpiresAt.Before(originalExpiry)
 	if !historical.Instance.ExpiresAt.Equal(originalExpiry) {
 		return unknown()

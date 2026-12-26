@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -62,6 +63,10 @@ func lifetimeOperation(w http.ResponseWriter, r *http.Request, node *executionNo
 }
 
 func (s *sandboxGateway) setTimeout(w http.ResponseWriter, r *http.Request) {
+	principal := spawnPrincipal(r.Context())
+	if principal != nil && !s.checkSpawnChild(w, r, principal) {
+		return
+	}
 	var request struct {
 		Timeout *int `json:"timeout"`
 	}
@@ -88,7 +93,20 @@ func (s *sandboxGateway) setTimeout(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_, err = node.service.SetTimeout(r.Context(), nodeagent.TimeoutRequest{ID: r.PathValue("id"), OperationID: operation, TimeoutSeconds: *request.Timeout})
+	command := nodeagent.TimeoutRequest{ID: r.PathValue("id"), OperationID: operation, TimeoutSeconds: *request.Timeout}
+	if principal != nil {
+		deadline, live := s.liveSpawnDeadline(w, r.Context(), principal.claims)
+		if !live {
+			return
+		}
+		if time.Now().Add(time.Duration(*request.Timeout) * time.Second).After(deadline) {
+			reject(w, http.StatusForbidden, "timeout exceeds spawn capability deadline")
+			return
+		}
+		command.ExpiresNoLaterThan = deadline.UTC()
+		command.OperationID = "spawn-" + scopedSpawnIdentity(principal, operation)
+	}
+	_, err = node.service.SetTimeout(r.Context(), command)
 	if err != nil {
 		s.operationError(w, err, "lifetime update failed")
 		return

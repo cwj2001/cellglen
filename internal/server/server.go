@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,6 +61,8 @@ type sandboxGateway struct {
 	apiKeyHash       [32]byte
 	prevAPIKeyHash   [32]byte
 	hasPrevAPIKey    bool
+	spawnKeys        *spawnCapabilityKeys
+	spawnQuota       SpawnQuotaStore
 	wakeGroup        singleflight.Group
 	wakeBaseCtx      context.Context
 	prewarms         prewarmTracker
@@ -121,6 +124,9 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		}
 	}
 	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, bindings: make(map[string]core.Storage, len(cfg.StorageBindings))}, observeDone: make(chan struct{})}
+	if s.spawnKeys, err = loadSpawnCapabilityKeys(cfg.SpawnCapabilityKeyFile, cfg.PreviousSpawnCapabilityKeyFile); err != nil {
+		return nil, err
+	}
 	s.idempotency.boundTTL = boundIdempotencyRetention(cfg.Worker.OperationTimeoutSeconds)
 	if s.writeGuard, s.metadataGuard, err = guards(cfg.WriteGuard); err != nil {
 		return nil, fmt.Errorf("writeGuard: %w", err)
@@ -158,6 +164,11 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		}
 	}()
 	sharedPG := s.policy.db.PostgresDB()
+	if s.spawnKeys != nil {
+		if s.spawnQuota, err = newSpawnQuotaStore(ctx, sharedPG); err != nil {
+			return nil, fmt.Errorf("initialize spawn quotas: %w", err)
+		}
+	}
 	if s.otlp, err = cfg.OTLP.Open("cellglen-server"); err != nil {
 		return nil, err
 	}
@@ -270,9 +281,11 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /v2/sandboxes/{id}/tcp-endpoint", s.mintTCPEndpoint)
 	mux.HandleFunc("POST /v2/sandboxes/{id}/ports/{port}/token", s.mintPortToken)
 	mux.HandleFunc("POST /v2/sandboxes/{id}/prewarm", s.managementInput(s.prewarm))
-	mux.HandleFunc("POST /sandboxes/{id}/timeout", s.api(s.setTimeout))
-	mux.HandleFunc("GET /sandboxes/{id}", s.api(s.info))
-	mux.HandleFunc("GET /v2/sandboxes/{id}", s.api(s.info))
+	mux.HandleFunc("POST /v2/sandboxes/{id}/spawn-capability", s.api(s.mintSpawnCapability))
+	mux.HandleFunc("POST /sandboxes/{id}/timeout", s.spawnOrAPI(s.setTimeout))
+	mux.HandleFunc("POST /v2/sandboxes/{id}/timeout", s.spawnOrAPI(s.setTimeout))
+	mux.HandleFunc("GET /sandboxes/{id}", s.spawnOrAPI(s.info))
+	mux.HandleFunc("GET /v2/sandboxes/{id}", s.spawnOrAPI(s.info))
 	mux.HandleFunc("GET /sandboxes/metrics", s.api(s.e2bBatchMetrics))
 	mux.HandleFunc("GET /sandboxes/{id}/metrics", s.api(s.e2bMetrics))
 	mux.HandleFunc("POST /sandboxes/{id}/pause", s.api(s.measure(observability.OpHibernate, s.e2bPause)))
@@ -290,9 +303,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /internal/admin/secrets/rewrap", s.writeAPI(s.rewrapSecrets))
 	mux.HandleFunc("POST /secrets/{secretID}", s.writeAPI(s.e2bUpdateSecret))
 	mux.HandleFunc("DELETE /secrets/{secretID}", s.writeAPI(s.e2bDeleteSecret))
-	mux.HandleFunc("DELETE /sandboxes/{id}", s.api(s.measure(observability.OpDelete, s.kill)))
-	mux.HandleFunc("DELETE /v2/sandboxes/{id}", s.api(s.measure(observability.OpDelete, s.kill)))
-	mux.HandleFunc("GET /v2/sandboxes", s.api(s.list))
+	mux.HandleFunc("DELETE /sandboxes/{id}", s.spawnOrAPI(s.measure(observability.OpDelete, s.kill)))
+	mux.HandleFunc("DELETE /v2/sandboxes/{id}", s.spawnOrAPI(s.measure(observability.OpDelete, s.kill)))
+	mux.HandleFunc("GET /sandboxes", s.spawnOrAPI(s.list))
+	mux.HandleFunc("GET /v2/sandboxes", s.spawnOrAPI(s.list))
 	mux.HandleFunc("GET /v1/templates", s.api(s.templates))
 	mux.HandleFunc("POST /v1/sandboxes/{id}/snapshots", s.api(s.capture))
 	mux.HandleFunc("GET /v1/snapshots/{id}", s.api(s.snapshotInfo))
@@ -498,6 +512,7 @@ func (s *sandboxGateway) api(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		observability.MarkTraceAuthorized(r.Context())
+		r = r.WithContext(context.WithValue(r.Context(), authPrincipalKey{}, principalAdmin{}))
 		if !entered.IsZero() {
 			r = withTraceEntry(r, entered)
 		}
@@ -530,7 +545,7 @@ func (s *sandboxGateway) createAPI() http.HandlerFunc {
 	}
 	write := s.guardWrite(false, s.withCreateIdempotency(create))
 	dbFree := s.withCreateIdempotency(s.createGuard)
-	return s.api(s.measure(observability.OpCreate, func(w http.ResponseWriter, r *http.Request) {
+	return s.spawnOrAPI(s.measure(observability.OpCreate, func(w http.ResponseWriter, r *http.Request) {
 		if _, keyed := r.Header["Idempotency-Key"]; keyed {
 			w = keyedCreateWriter{w}
 		}
@@ -615,7 +630,7 @@ func mapsValid(values map[string]string, env bool) bool {
 		return false
 	}
 	for key, value := range values {
-		if key == "" || key == guestproxy.TCPPortsMetadata || key == guestproxy.HTTPPortsMetadata || len(key) > 128 || len(value) > 4096 || strings.ContainsRune(value, 0) || (env && !environmentKey.MatchString(key)) {
+		if key == "" || key == guestproxy.TCPPortsMetadata || key == guestproxy.HTTPPortsMetadata || len(key) > 128 || len(value) > 4096 || strings.ContainsRune(value, 0) || (env && !environmentKey.MatchString(key)) || (!env && strings.HasPrefix(key, spawnMetadataPrefix)) {
 			return false
 		}
 	}
@@ -640,6 +655,9 @@ type createRequest struct {
 	Egress           json.RawMessage                  `json:"egress"`
 	egress           egress.Request
 	networkRules     map[string][]e2bNetworkRule
+	hasNetworkRules  bool
+	SpawnCapability  *spawnCapabilityOptions             `json:"spawnCapability,omitempty"`
+	SubSpawn         *spawnCapabilityOptions             `json:"subSpawn,omitempty"`
 	NodeSelector     *LabelSelector                      `json:"nodeSelector,omitempty"`
 	Deterministic    *nodeagent.DeterministicRolloutSpec `json:"deterministic,omitempty"`
 	Secure           bool                                `json:"secure"`
@@ -870,6 +888,29 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		reject(w, 404, "template not found")
 		return
 	}
+	principal := spawnPrincipal(r.Context())
+	mint := request.SpawnCapability
+	if principal != nil {
+		if !s.authorizeSpawnCreate(w, r, principal, &request, templateID) {
+			return
+		}
+		mint = request.SubSpawn
+	} else {
+		if request.SubSpawn != nil {
+			reject(w, http.StatusBadRequest, "subSpawn requires a spawn capability")
+			return
+		}
+		if mint != nil {
+			if s.spawnKeys == nil {
+				reject(w, http.StatusNotImplemented, "spawn capabilities are disabled")
+				return
+			}
+			if r.URL.Path != "/v2/sandboxes" || core.IsSnapshotID(templateID) || asyncRequested(r) || mint.constrain(s.cfg.Egress) != nil {
+				reject(w, http.StatusBadRequest, "spawnCapability requires a synchronous fresh POST /v2/sandboxes create with valid options")
+				return
+			}
+		}
+	}
 	if core.IsSnapshotID(templateID) {
 		if request.HTTPPorts != nil {
 			reject(w, 400, "snapshot restore cannot override httpPorts")
@@ -887,6 +928,10 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	lookup.End()
 	if err != nil {
 		templateBuildError(w, err)
+		return
+	}
+	if principal != nil && (core.IsSnapshotID(templateID) || !slices.Contains(principal.claims.AllowedTemplates, templateID)) {
+		reject(w, http.StatusForbidden, "resolved template is not permitted by the spawn capability")
 		return
 	}
 	known, complete := s.router.templateStatus(templateID)
@@ -951,6 +996,12 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		storage: placementStorage{Mode: storageMode, BindingID: bindingID},
 	}
 	entry := keyedEntry(r.Context())
+	if principal != nil && entry != nil && entry.replaying {
+		// A bound but unresolved result cannot establish that the previous
+		// dispatch was charged. Never authorize a new node effect on replay.
+		reject(w, http.StatusConflict, "spawn creation outcome unresolved")
+		return
+	}
 	for attempt := range maxCreateAttempts {
 		if r.Context().Err() != nil {
 			return
@@ -1013,8 +1064,25 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		if len(dynCreds) > 0 {
 			command.DynamicCredentials = egressbroker.CloneDynamicRoutes(dynCreds)
 		}
+		var settleSpawn func(error)
+		if principal != nil {
+			settleSpawn = s.prepareSpawnDispatch(w, r.Context(), principal, &command, node.config.Address != "")
+			if settleSpawn == nil {
+				if entry != nil {
+					entry.createOwner = createOwner{}
+				}
+				if release != nil {
+					release()
+				}
+				complete()
+				return
+			}
+		}
 		call := trace.Start(phasetrace.CategoryCreate, "node_create")
 		instance, err := s.router.createOnNode(r.Context(), node.config.ID, node.service, command)
+		if settleSpawn != nil {
+			settleSpawn(err)
+		}
 		if release != nil {
 			release()
 		}
@@ -1027,8 +1095,23 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 				s.reclaimOrphanedExecution(node, command.ID)
 				return
 			}
-			s.writeCreateResponse(w, r, instance, "create:"+command.OperationID)
+			if principal != nil && instance.ExpiresAt.After(command.ExpiresNoLaterThan) {
+				s.reclaimOrphanedExecution(node, command.ID)
+				reject(w, http.StatusBadGateway, "sandbox lease exceeded spawn deadline")
+				return
+			}
+			s.spawnCreateResponse(w, r, instance, "create:"+command.OperationID, mint)
 			return
+		}
+		if principal != nil {
+			var failure *nodeagent.Error
+			if errors.As(err, &failure) && failure.Code == "egress_not_permitted" && nodeagent.NotAccepted(err) {
+				if entry != nil {
+					entry.recordRefusal(err)
+				}
+				reject(w, http.StatusForbidden, "egress is not permitted by the execution node")
+				return
+			}
 		}
 		if entry != nil && entry.replaying || !node.isSpilloverRefusal(err) {
 			if needsOrphanReclaim(r.Context(), err) {
@@ -1089,7 +1172,12 @@ func (s *sandboxGateway) instanceError(w http.ResponseWriter, err error) {
 	s.operationError(w, err, "sandbox operation failed")
 }
 func (s *sandboxGateway) info(w http.ResponseWriter, r *http.Request) {
-	instance, err := s.owned(r.Context(), r.PathValue("id"))
+	id := r.PathValue("id")
+	instance, err := s.owned(r.Context(), id)
+	if principal := spawnPrincipal(r.Context()); principal != nil && (instance.ID != id || !principal.owns(instance)) {
+		reject(w, http.StatusNotFound, "sandbox not found")
+		return
+	}
 	var failure *nodeagent.Error
 	if instance.State == "failed" && errors.As(err, &failure) {
 		result := s.e2bDetails(instance)
@@ -1112,6 +1200,9 @@ func (s *sandboxGateway) info(w http.ResponseWriter, r *http.Request) {
 	s.writeDescriptor(w, 200, instance, true, "")
 }
 func (s *sandboxGateway) kill(w http.ResponseWriter, r *http.Request) {
+	if principal := spawnPrincipal(r.Context()); principal != nil && !s.checkSpawnChild(w, r, principal) {
+		return
+	}
 	node, err := s.router.resolve(r.PathValue("id"))
 	if err == nil {
 		err = node.service.Remove(r.Context(), r.PathValue("id"))

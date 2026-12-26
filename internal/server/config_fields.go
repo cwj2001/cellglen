@@ -14,6 +14,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/imagespec"
@@ -53,6 +54,9 @@ func decodeConfig(source io.Reader) (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.normalizeScopedPortCookie(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.validateSpawnConfig(); err != nil {
 		return cfg, err
 	}
 	return cfg, validateSchedulingConfig(cfg)
@@ -180,6 +184,21 @@ func (cfg *Config) forkConcurrency() int {
 	return cfg.MaxForkConcurrency
 }
 
+func (cfg *Config) validateSpawnConfig() error {
+	if cfg.PreviousSpawnCapabilityKeyFile != "" && cfg.SpawnCapabilityKeyFile == "" {
+		return errors.New("previousSpawnCapabilityKeyFile requires spawnCapabilityKeyFile")
+	}
+	for _, path := range []string{cfg.SpawnCapabilityKeyFile, cfg.PreviousSpawnCapabilityKeyFile} {
+		if path != "" && (!filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/") {
+			return errors.New("spawn capability key files must use canonical absolute paths")
+		}
+	}
+	if err := egress.ValidateSpawnCeiling(cfg.Egress); err != nil {
+		return fmt.Errorf("invalid spawn egress ceiling: %w", err)
+	}
+	return nil
+}
+
 func (cfg *Config) normalizeScopedPortCookie() error {
 	site, err := guestproxy.NormalizeScopedPortCookieSameSite(cfg.ScopedPortCookieSameSite,
 		cfg.TLS != nil && cfg.TLS.CertFile != "" && cfg.TLS.KeyFile != "" && !cfg.ScopedPortCookieInsecure)
@@ -190,6 +209,9 @@ func (cfg *Config) normalizeScopedPortCookie() error {
 // NormalizeConfigFields applies controller defaults and validates configuration
 // fields without reading referenced files or constructing runtime resources.
 func NormalizeConfigFields(cfg Config) (Config, error) {
+	if err := cfg.validateSpawnConfig(); err != nil {
+		return cfg, err
+	}
 	if err := cfg.normalizeScopedPortCookie(); err != nil {
 		return cfg, err
 	}

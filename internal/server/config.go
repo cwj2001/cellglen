@@ -9,6 +9,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
@@ -86,6 +87,10 @@ type Config struct {
 	SandboxMetrics               *observability.SandboxMetricsConfig `json:"sandboxMetrics,omitempty"`
 	NodeRegistry                 *NodeRegistryConfig                 `json:"nodeRegistry,omitempty"`
 	EventSink                    *EventSinkConfig                    `json:"eventSink,omitempty"`
+
+	SpawnCapabilityKeyFile         string         `json:"spawnCapabilityKeyFile,omitempty"`
+	PreviousSpawnCapabilityKeyFile string         `json:"previousSpawnCapabilityKeyFile,omitempty"`
+	Egress                         egress.Ceiling `json:"egress,omitzero"`
 
 	hot *ServerHotReloader
 }

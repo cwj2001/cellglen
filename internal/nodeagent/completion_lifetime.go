@@ -5,8 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+
 	"github.com/cwj2001/cellglen/internal/core"
-	"time"
 )
 
 // A validated backend outcome fixes the lease independently of CURRENT health.
@@ -50,7 +50,8 @@ func (a *Agent) validateCompletionLifetimeInTx(tx *sql.Tx, q command, w completi
 		return errors.New("canonical completion identity invalid")
 	}
 	canonical := w.Result.Instance.core()
-	if canonical.Owner != w.Owner || w.ReadyAt.IsZero() || !canonical.CreatedAt.Equal(w.ReadyAt) || !canonical.ExpiresAt.Equal(w.ExpiresAt) || !w.ExpiresAt.Equal(w.ReadyAt.Add(time.Duration(q.Create.TimeoutSeconds)*time.Second)) {
+	if canonical.Owner != w.Owner || w.ReadyAt.IsZero() || !w.ReadyAt.Before(w.ExpiresAt) || !canonical.CreatedAt.Equal(w.ReadyAt) || !canonical.ExpiresAt.Equal(w.ExpiresAt) ||
+		!w.ExpiresAt.Equal(boundedLease(w.ReadyAt, q.Create.TimeoutSeconds, q.Create.ExpiresNoLaterThan)) {
 		return errors.New("canonical completion lease invalid")
 	}
 	var phase, digest, operationPhase string
