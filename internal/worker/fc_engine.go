@@ -1303,7 +1303,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			extraBytes = compact.StateLogicalBytes
 			diskInodes = saturatingAdd(diskInodes, 2)
 			switch {
-			case remote != nil: // Remote RAM needs no private file or retained parent.
+			case remote != nil: // Hydration is charged separately below.
 			case overlay == nil: // Private snapshot.mem, even for UFFD full.
 				extraBytes = saturatingAdd(extraBytes, compact.MemLogicalBytes)
 				diskInodes = saturatingAdd(diskInodes, 1)
@@ -1322,6 +1322,10 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 					diskInodes = saturatingAdd(diskInodes, 1)
 				}
 			}
+		}
+		if remote != nil {
+			extraBytes = saturatingAdd(extraBytes, remote.HydratedDataBytes())
+			diskInodes = saturatingAdd(diskInodes, 1)
 		}
 	}
 	claim, err = f.w.resources.acquireWithDisk(ctx, i.ID, f.w.config.Home, i.CPUCount, f.w.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20, rootfsBytes, extraBytes, diskInodes, int64(rootfsGeom.InodesCount))
@@ -1414,6 +1418,11 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	}
 	if err = os.Mkdir(f.vmDir(i.ID), 0700); err != nil {
 		return
+	}
+	if remote != nil {
+		if err = remote.StartHydration(f.vmDir(i.ID)); err != nil {
+			return
+		}
 	}
 	mark("disk")
 	phase("disk")

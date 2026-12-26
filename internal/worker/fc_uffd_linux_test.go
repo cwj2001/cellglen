@@ -2219,14 +2219,19 @@ func fcRequireKernelUFFD(t *testing.T) {
 // another goroutine. The worker never needs access to the private ioctl seam.
 func fcUFFDFaultKernel(t *testing.T, h *firecracker.UFFDHandler, want []byte) {
 	t.Helper()
-	mem, err := unix.Mmap(-1, 0, len(want), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
-	fcMust(t, err)
-	defer unix.Munmap(mem)
 	fd, _, errno := unix.Syscall(unix.SYS_USERFAULTFD, unix.O_CLOEXEC|unix.O_NONBLOCK, 0, 0)
 	if errno != 0 {
 		t.Fatal(errno)
 	}
+	fcUFFDFaultFD(t, h, want, fd, 5*time.Second)
+}
+
+func fcUFFDFaultFD(t *testing.T, h *firecracker.UFFDHandler, want []byte, fd uintptr, timeout time.Duration) {
+	t.Helper()
 	defer unix.Close(int(fd))
+	mem, err := unix.Mmap(-1, 0, len(want), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+	fcMust(t, err)
+	defer unix.Munmap(mem)
 	ioctl := func(request uintptr, arg unsafe.Pointer) {
 		t.Helper()
 		_, _, errno := unix.Syscall(unix.SYS_IOCTL, fd, request, uintptr(arg))
@@ -2248,7 +2253,7 @@ func fcUFFDFaultKernel(t *testing.T, h *firecracker.UFFDHandler, want []byte) {
 		if !match {
 			t.Fatal("live UFFD memory differs from expected image")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(timeout):
 		ioctl(firecracker.UFFDIO_UNREGISTER, unsafe.Pointer(&reg))
 		<-result
 		t.Fatalf("live UFFD fault stalled: %v", h.Err())

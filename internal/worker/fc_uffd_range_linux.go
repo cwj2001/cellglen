@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
 )
 
 type remoteRangeReaderKey struct{}
@@ -91,15 +94,77 @@ func EncodeMemoryToRangeChunkFile(ctx context.Context, mem *os.File, dst *os.Fil
 		checkpointstore.EncodeRangeChunkOptions{Zstd: true, SparseZeros: true})
 }
 
-// A stalled object store must not pin the shared poller (including retries).
-const rangeChunkFaultTimeout = 5 * time.Second
+const (
+	rangeChunkFaultAttemptTimeout = 5 * time.Second
+	rangeChunkFaultTotalBudget    = 30 * time.Second
+	rangeChunkFaultRetryBase      = 50 * time.Millisecond
+	rangeChunkFaultRetryMax       = 2 * time.Second
+
+	rangeHydrateBatchBytes        = 4 << 20
+	rangeHydrateMaxGapBytes       = 64 << 10
+	rangeHydrateBackoffBase       = 250 * time.Millisecond
+	rangeHydrateBackoffMax        = 10 * time.Second
+	fcDefaultNodeHydrationWorkers = 4
+)
+
+var fcNodeHydrationSem = make(chan struct{}, fcDefaultNodeHydrationWorkers)
+
+type RangeUFFDOption func(*RangeChunkUFFDBacking)
+
+// WithRangeHydrationDir starts hydration during construction, rather than
+// deferring it until the caller invokes StartHydration.
+func WithRangeHydrationDir(vmDir string) RangeUFFDOption {
+	return func(b *RangeChunkUFFDBacking) { b.hydrateDir = vmDir }
+}
+
+func WithRangeFaultRetryBudget(total, perAttempt time.Duration) RangeUFFDOption {
+	return func(b *RangeChunkUFFDBacking) { b.faultBudget, b.attemptTimeout = total, perAttempt }
+}
+
+type RangeHydrationStats struct {
+	TotalNonZeroChunks int
+	HydratedChunks     int
+	HydratedBytes      int64
+	S3FaultRetries     uint64
+	BackgroundErrors   uint64
+	FullyHydrated      bool
+	DiskDegraded       bool
+}
 
 // RangeChunkUFFDBacking pages a dense CGUFFD1 logical image. A sparse entry
 // explicitly overrides any base with zeros; a failed GET is never a gap.
 type RangeChunkUFFDBacking struct {
 	reader    *checkpointstore.RangeChunkReader
+	readerMu  sync.RWMutex
 	ownedBase firecracker.UFFDBacking
-	ends      []int64 // only needed for short interior chunks
+
+	logicalSize  int64
+	chunkSize    int64
+	entries      []checkpointstore.RangeChunkIndexEntry
+	ends         []int64 // only needed for short interior chunks
+	offsets      []int64
+	nonZeroBytes int64 // page-aligned reservation, not the hydrated byte count
+	nonZeroCount int
+
+	hydrateDir    string
+	hydrateMu     sync.Mutex // serializes StartHydration, publication and writes
+	hydrateFile   *os.File   // published to readers by chunkHydrated; never reset
+	hydrateCancel context.CancelFunc
+	hydrateWG     sync.WaitGroup
+	chunkHydrated []atomic.Bool
+	hydratedCount atomic.Int32
+	hydratedBytes atomic.Int64
+	fullyHydrated atomic.Bool
+	diskFailed    atomic.Bool
+
+	demandInFlight atomic.Int32
+	demandIdle     chan struct{} // one hydrator waits on a buffered wakeup
+
+	faultBudget    time.Duration
+	attemptTimeout time.Duration
+	s3FaultRetries atomic.Uint64
+	bgErrors       atomic.Uint64
+
 	trace     *phasetrace.Recorder
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -107,52 +172,127 @@ type RangeChunkUFFDBacking struct {
 	closeErr  error
 }
 
-var _ firecracker.UFFDBacking = (*RangeChunkUFFDBacking)(nil)
+var (
+	_ firecracker.UFFDBacking       = (*RangeChunkUFFDBacking)(nil)
+	_ firecracker.UFFDFastBacking   = (*RangeChunkUFFDBacking)(nil)
+	_ firecracker.UFFDRemoteBacking = (*RangeChunkUFFDBacking)(nil)
+)
 
 // NewRangeChunkUFFDBacking consumes reader and any non-borrowed base, even on
 // failure. Faults outlive the startup context and stop when the backing closes.
-func NewRangeChunkUFFDBacking(ctx context.Context, reader *checkpointstore.RangeChunkReader, base firecracker.UFFDBacking, borrowBase bool) (*RangeChunkUFFDBacking, error) {
-	b := &RangeChunkUFFDBacking{reader: reader, trace: phasetrace.FromContext(ctx)}
+func NewRangeChunkUFFDBacking(ctx context.Context, reader *checkpointstore.RangeChunkReader, base firecracker.UFFDBacking, borrowBase bool, opts ...RangeUFFDOption) (*RangeChunkUFFDBacking, error) {
+	b := &RangeChunkUFFDBacking{
+		reader: reader, trace: phasetrace.FromContext(ctx),
+		faultBudget: rangeChunkFaultTotalBudget, attemptTimeout: rangeChunkFaultAttemptTimeout,
+		demandIdle: make(chan struct{}, 1),
+	}
 	b.ctx, b.cancel = context.WithCancel(context.Background())
 	if !borrowBase {
 		b.ownedBase = base
 	}
-	if reader == nil || !fcLogicalSize(b.Size()) || b.Size()%fcSparsePageSize != 0 || base != nil && base.Size() != b.Size() {
+	if reader != nil {
+		b.logicalSize = int64(reader.LogicalSize())
+		b.chunkSize = int64(reader.ChunkSize())
+	}
+	if !fcLogicalSize(b.logicalSize) || b.logicalSize%fcSparsePageSize != 0 || base != nil && base.Size() != b.logicalSize {
 		return nil, errors.Join(errors.New("invalid remote UFFD image or base size"), b.Close())
 	}
-	// The index bounds every chunk by ChunkSize. If their sum is maximal
-	// before the tail, division locates every page without another index.
-	last := reader.ChunkCount() - 1
-	tail, _ := reader.ChunkEntry(last)
-	if uint64(last)*uint64(reader.ChunkSize())+uint64(tail.LogicalLength) != reader.LogicalSize() {
-		b.ends = make([]int64, reader.ChunkCount())
-		var end int64
-		for i := range b.ends {
-			e, _ := reader.ChunkEntry(i)
-			end += int64(e.LogicalLength)
-			b.ends[i] = end
+
+	for _, opt := range opts {
+		opt(b)
+	}
+	if b.faultBudget <= 0 || b.attemptTimeout <= 0 {
+		return nil, errors.Join(checkpointstore.ErrInvalid, b.Close())
+	}
+	b.entries = make([]checkpointstore.RangeChunkIndexEntry, reader.ChunkCount())
+	b.offsets = make([]int64, len(b.entries))
+	b.chunkHydrated = make([]atomic.Bool, len(b.entries))
+	var end int64
+	for i := range b.entries {
+		e, _ := reader.ChunkEntry(i)
+		b.entries[i], b.offsets[i] = e, end
+		end += int64(e.LogicalLength)
+		if e.Flags != checkpointstore.RangeChunkFlagZero {
+			b.nonZeroCount++
+			b.nonZeroBytes += (int64(e.LogicalLength) + fcSparsePageSize - 1) &^ (fcSparsePageSize - 1)
+		}
+	}
+	// Every entry is bounded by ChunkSize. If the prefix reaches its
+	// maximum, division locates chunks; otherwise search the next start.
+	last := len(b.entries) - 1
+	if b.offsets[last] != int64(last)*b.chunkSize {
+		b.ends = make([]int64, len(b.entries))
+		copy(b.ends, b.offsets[1:])
+		b.ends[last] = end
+	}
+	if b.nonZeroCount == 0 {
+		b.fullyHydrated.Store(true)
+		_ = b.closeReader()
+	}
+	if b.hydrateDir != "" {
+		if err := b.StartHydration(b.hydrateDir); err != nil {
+			return nil, errors.Join(err, b.Close())
 		}
 	}
 	return b, nil
 }
 
-func (b *RangeChunkUFFDBacking) Size() int64 { return int64(b.reader.LogicalSize()) }
+// StartHydration creates the private sparse file before scheduling any GETs.
+func (b *RangeChunkUFFDBacking) StartHydration(vmDir string) error {
+	b.hydrateMu.Lock()
+	defer b.hydrateMu.Unlock()
+	if b.ctx.Err() != nil {
+		return os.ErrClosed
+	}
+	if b.hydrateFile != nil {
+		return nil
+	}
+	path := filepath.Join(vmDir, "uffd.hydrate")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err := f.Truncate(b.logicalSize); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	b.hydrateFile = f
+	if !b.fullyHydrated.Load() {
+		var ctx context.Context
+		ctx, b.hydrateCancel = context.WithCancel(b.ctx)
+		b.hydrateWG.Go(func() { b.hydrateLoop(ctx) })
+	}
+	return nil
+}
+
+func (b *RangeChunkUFFDBacking) IsRemoteBacking() bool    { return !b.fullyHydrated.Load() }
+func (b *RangeChunkUFFDBacking) HydratedDataBytes() int64 { return b.nonZeroBytes }
+func (b *RangeChunkUFFDBacking) Size() int64              { return b.logicalSize }
+
+func (b *RangeChunkUFFDBacking) HydrationStats() RangeHydrationStats {
+	b.hydrateMu.Lock()
+	defer b.hydrateMu.Unlock()
+	return RangeHydrationStats{
+		TotalNonZeroChunks: b.nonZeroCount,
+		HydratedChunks:     int(b.hydratedCount.Load()),
+		HydratedBytes:      b.hydratedBytes.Load(),
+		S3FaultRetries:     b.s3FaultRetries.Load(),
+		BackgroundErrors:   b.bgErrors.Load(),
+		FullyHydrated:      b.fullyHydrated.Load(),
+		DiskDegraded:       b.diskFailed.Load(),
+	}
+}
 
 func (b *RangeChunkUFFDBacking) locate(off int64) (int, int64, checkpointstore.RangeChunkIndexEntry) {
 	var idx int
-	var start int64
 	if b.ends == nil {
-		chunk := int64(b.reader.ChunkSize())
-		idx = int(off / chunk)
-		start = int64(idx) * chunk
+		idx = int(off / b.chunkSize)
 	} else {
 		idx = sort.Search(len(b.ends), func(i int) bool { return b.ends[i] > off })
-		if idx > 0 {
-			start = b.ends[idx-1]
-		}
 	}
-	entry, _ := b.reader.ChunkEntry(idx)
-	return idx, start, entry
+	return idx, b.offsets[idx], b.entries[idx]
 }
 
 func (b *RangeChunkUFFDBacking) PlanBatch(off, maxLen, page int64) (int64, bool, error) {
@@ -167,7 +307,7 @@ func (b *RangeChunkUFFDBacking) PlanBatch(off, maxLen, page int64) (int64, bool,
 	zero := entry.Flags == checkpointstore.RangeChunkFlagZero
 	for zero && n < maxLen {
 		idx++
-		next, _ := b.reader.ChunkEntry(idx)
+		next := b.entries[idx]
 		if next.Flags != checkpointstore.RangeChunkFlagZero {
 			break
 		}
@@ -179,38 +319,307 @@ func (b *RangeChunkUFFDBacking) PlanBatch(off, maxLen, page int64) (int64, bool,
 	return min(maxLen, n-n%page), zero, nil
 }
 
+func (b *RangeChunkUFFDBacking) checkRead(dst []byte, off int64) error {
+	if b.ctx.Err() != nil {
+		return os.ErrClosed
+	}
+	if off < 0 || int64(len(dst)) > b.logicalSize-off {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+func (b *RangeChunkUFFDBacking) TryReadAt(dst []byte, off int64) (bool, error) {
+	if err := b.checkRead(dst, off); err != nil {
+		return false, err
+	}
+	if len(dst) == 0 {
+		return true, nil
+	}
+	idx, _, _ := b.locate(off)
+	end := off + int64(len(dst))
+	// Check the whole window before touching dst. Hydration only advances.
+	for i := idx; i < len(b.entries) && b.offsets[i] < end; i++ {
+		if b.entries[i].Flags != checkpointstore.RangeChunkFlagZero && !b.chunkHydrated[i].Load() {
+			return false, nil
+		}
+	}
+	for len(dst) > 0 {
+		e := b.entries[idx]
+		n := min(int64(len(dst)), b.offsets[idx]+int64(e.LogicalLength)-off)
+		if e.Flags == checkpointstore.RangeChunkFlagZero {
+			clear(dst[:n])
+		} else if _, err := b.hydrateFile.ReadAt(dst[:n], off); err != nil {
+			return false, err
+		}
+		dst, off, idx = dst[n:], off+n, idx+1
+	}
+	return true, nil
+}
+
 func (b *RangeChunkUFFDBacking) ReadAt(dst []byte, off int64) error {
 	if b.trace != nil {
 		defer b.trace.Start(phasetrace.CategoryUFFD, "range_read").End()
 	}
-	if b.ctx.Err() != nil {
-		return os.ErrClosed
+	if err := b.checkRead(dst, off); err != nil {
+		return err
 	}
-	if off < 0 || int64(len(dst)) > b.Size()-off {
-		return io.ErrUnexpectedEOF
+	if len(dst) == 0 {
+		return nil
 	}
-	var readCtx context.Context
+	idx, _, _ := b.locate(off)
+	var faultCtx context.Context
 	for len(dst) > 0 {
-		idx, start, entry := b.locate(off)
-		within := off - start
-		n := min(int64(len(dst)), int64(entry.LogicalLength)-within)
+		entry := b.entries[idx]
+		n := min(int64(len(dst)), b.offsets[idx]+int64(entry.LogicalLength)-off)
 		if entry.Flags == checkpointstore.RangeChunkFlagZero {
 			clear(dst[:n])
-		} else {
-			if readCtx == nil {
-				var cancel context.CancelFunc
-				readCtx, cancel = context.WithTimeout(b.ctx, rangeChunkFaultTimeout)
-				defer cancel()
-			}
-			data, err := b.reader.ReadChunk(readCtx, idx)
-			if err != nil {
+		} else if b.chunkHydrated[idx].Load() {
+			if _, err := b.hydrateFile.ReadAt(dst[:n], off); err != nil {
 				return err
 			}
-			copy(dst[:n], data[within:within+n])
+		} else {
+			if faultCtx == nil {
+				b.demandInFlight.Add(1)
+				defer b.endDemand()
+				var cancel context.CancelFunc
+				faultCtx, cancel = context.WithTimeout(b.ctx, b.faultBudget)
+				defer cancel()
+			}
+			if err := b.readChunkWithRetry(faultCtx, dst[:n], idx, off); err != nil {
+				return err
+			}
 		}
-		dst, off = dst[n:], off+n
+		dst, off, idx = dst[n:], off+n, idx+1
 	}
 	return nil
+}
+
+func (b *RangeChunkUFFDBacking) endDemand() {
+	if b.demandInFlight.Add(-1) == 0 {
+		select {
+		case b.demandIdle <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (b *RangeChunkUFFDBacking) rangeReader() *checkpointstore.RangeChunkReader {
+	b.readerMu.RLock()
+	defer b.readerMu.RUnlock()
+	return b.reader
+}
+
+func (b *RangeChunkUFFDBacking) readChunkWithRetry(ctx context.Context, dst []byte, idx int, off int64) error {
+	delay := rangeChunkFaultRetryBase
+	for attempt := 0; ; attempt++ {
+		reader := b.rangeReader()
+		if b.chunkHydrated[idx].Load() {
+			_, err := b.hydrateFile.ReadAt(dst, off)
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Retirement publishes all hydrated bits before dropping the reader.
+		// A nil reader on a miss can only come from backing teardown.
+		if reader == nil {
+			return os.ErrClosed
+		}
+
+		attemptCtx, cancel := context.WithTimeout(ctx, b.attemptTimeout)
+		if attempt > 0 {
+			b.s3FaultRetries.Add(1)
+		}
+		data, err := reader.ReadChunk(attemptCtx, idx)
+		cancel()
+		if err == nil {
+			b.persistChunk(idx, data)
+			copy(dst, data[off-b.offsets[idx]:])
+			return nil
+		}
+		if errors.Is(err, os.ErrClosed) && b.chunkHydrated[idx].Load() {
+			// The reader may retire between taking our snapshot and opening
+			// the GET. It is safe to retry this read on the sparse file.
+			_, err = b.hydrateFile.ReadAt(dst, off)
+			return err
+		}
+		if !rangeUFFDRetryable(err) {
+			return err
+		}
+		if err := rangeHydrationBackoff(ctx, delay); err != nil {
+			return err
+		}
+		delay = min(delay*2, rangeChunkFaultRetryMax)
+	}
+}
+
+func rangeUFFDRetryable(err error) bool {
+	// Unlike the inner reader we can retry an expired attempt under the
+	// remaining fault budget, but never a permanent failure wrapping it.
+	if errors.Is(err, context.DeadlineExceeded) {
+		return !checkpointstore.IsPermanentRangeError(err)
+	}
+	return checkpointstore.IsRetryableRangeError(err)
+}
+
+func rangeHydrationBackoff(ctx context.Context, delay time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t := time.NewTimer(delay - rand.N(delay/2+1))
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// All data passed here has already passed the reader's length and checksum
+// checks. Serialize writes so concurrent foreground/background hits cannot
+// publish the same chunk twice or race teardown.
+func (b *RangeChunkUFFDBacking) persistChunk(idx int, data []byte) {
+	b.hydrateMu.Lock()
+	if b.hydrateFile == nil || b.diskFailed.Load() || b.chunkHydrated[idx].Load() || b.ctx.Err() != nil {
+		b.hydrateMu.Unlock()
+		return
+	}
+	if _, err := b.hydrateFile.WriteAt(data, b.offsets[idx]); err != nil {
+		b.diskFailed.Store(true)
+		b.hydrateCancel()
+		b.hydrateMu.Unlock()
+		return
+	}
+	b.chunkHydrated[idx].Store(true)
+	b.hydratedBytes.Add(int64(len(data)))
+	complete := int(b.hydratedCount.Add(1)) == b.nonZeroCount
+	if complete {
+		b.fullyHydrated.Store(true)
+		b.hydrateCancel()
+	}
+	b.hydrateMu.Unlock()
+	if complete {
+		_ = b.closeReader()
+	}
+}
+
+func (b *RangeChunkUFFDBacking) acquireHydrationSlot(ctx context.Context) bool {
+	for ctx.Err() == nil {
+		if b.demandInFlight.Load() != 0 {
+			select {
+			case <-b.demandIdle:
+				continue
+			case <-ctx.Done():
+				return false
+			}
+		}
+		if !firecracker.WaitUFFDDemandIdle(ctx.Done()) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case fcNodeHydrationSem <- struct{}{}:
+		}
+		// Demand may have arrived while waiting for the other gate or a
+		// semaphore slot. Never hold the slot while yielding to demand.
+		if ctx.Err() == nil && b.demandInFlight.Load() == 0 && !firecracker.UFFDDemandActive() {
+			return true
+		}
+		<-fcNodeHydrationSem
+	}
+	return false
+}
+
+func (b *RangeChunkUFFDBacking) nextHydrationBatch(batch []int, idx int) ([]int, int) {
+	batch = batch[:0]
+	var start, end uint64
+	var decoded int64
+	for ; idx < len(b.entries); idx++ {
+		e := b.entries[idx]
+		if e.Flags == checkpointstore.RangeChunkFlagZero || b.chunkHydrated[idx].Load() {
+			continue
+		}
+		nextEnd := e.Offset + uint64(e.StoredLength)
+		if len(batch) == 0 {
+			if e.StoredLength > rangeHydrateBatchBytes {
+				// A reader with non-default limits can admit a chunk too
+				// large for a background GET. Hydrate it on demand only.
+				continue
+			}
+			start = e.Offset
+		} else if e.Offset-end > rangeHydrateMaxGapBytes || nextEnd-start > rangeHydrateBatchBytes ||
+			decoded+int64(e.LogicalLength) > rangeHydrateBatchBytes {
+			break
+		}
+		end = nextEnd
+		decoded += int64(e.LogicalLength)
+		batch = append(batch, idx)
+	}
+	return batch, idx
+}
+
+func (b *RangeChunkUFFDBacking) hydrateLoop(ctx context.Context) {
+	delay := rangeHydrateBackoffBase
+	var batch []int
+	for idx := 0; idx < len(b.entries) && !b.diskFailed.Load(); {
+		if !b.acquireHydrationSlot(ctx) {
+			return
+		}
+		var next int
+		batch, next = b.nextHydrationBatch(batch, idx)
+		if len(batch) == 0 {
+			<-fcNodeHydrationSem
+			return
+		}
+		err := b.hydrateBatch(ctx, batch)
+		<-fcNodeHydrationSem
+		if err == nil {
+			idx, delay = next, rangeHydrateBackoffBase
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		b.bgErrors.Add(1)
+		if !rangeUFFDRetryable(err) || rangeHydrationBackoff(ctx, delay) != nil {
+			return
+		}
+		delay = min(delay*2, rangeHydrateBackoffMax)
+	}
+}
+
+func (b *RangeChunkUFFDBacking) hydrateBatch(ctx context.Context, batch []int) error {
+	reader := b.rangeReader()
+	if reader == nil {
+		return os.ErrClosed
+	}
+	batchCtx, cancel := context.WithTimeout(ctx, b.attemptTimeout)
+	data, err := reader.ReadChunksUncached(batchCtx, batch)
+	cancel()
+	if err != nil {
+		return err
+	}
+	for i, idx := range batch {
+		if ctx.Err() != nil {
+			break
+		}
+		b.persistChunk(idx, data[i])
+	}
+	return nil
+}
+
+func (b *RangeChunkUFFDBacking) closeReader() error {
+	b.readerMu.Lock()
+	defer b.readerMu.Unlock()
+	if b.reader == nil {
+		return nil
+	}
+	err := b.reader.Close()
+	b.reader = nil
+	return err
 }
 
 // CancelReads interrupts in-flight faults without closing shared backing state.
@@ -219,8 +628,14 @@ func (b *RangeChunkUFFDBacking) CancelReads() { b.cancel() }
 func (b *RangeChunkUFFDBacking) Close() error {
 	b.closeOnce.Do(func() {
 		b.CancelReads()
-		if b.reader != nil {
-			b.closeErr = b.reader.Close()
+		// Synchronize with an in-progress StartHydration before waiting.
+		b.hydrateMu.Lock()
+		file := b.hydrateFile
+		b.hydrateMu.Unlock()
+		b.hydrateWG.Wait()
+		b.closeErr = b.closeReader()
+		if file != nil {
+			b.closeErr = errors.Join(b.closeErr, file.Close())
 		}
 		if b.ownedBase != nil {
 			b.closeErr = errors.Join(b.closeErr, b.ownedBase.Close())

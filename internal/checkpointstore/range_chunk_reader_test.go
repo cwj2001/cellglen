@@ -664,6 +664,57 @@ func TestRangeChunkReaderBoundedLRUCacheAndClose(t *testing.T) {
 	}
 }
 
+func TestRangeChunkReaderUncachedPreservesDemandLRU(t *testing.T) {
+	pages := rangeTestPages(5)
+	pages[4] = make([]byte, rangePage)
+	c := newRangeTestClient(t, pages, EncodeRangeChunkOptions{SparseZeros: true})
+	r := openRangeTestReader(t, c, RangeChunkReaderOptions{CacheMaxBytes: 2 * rangePage})
+	read := func(idx, gets int) {
+		t.Helper()
+		got, err := r.ReadChunk(t.Context(), idx)
+		if calls := c.takeCalls(); err != nil || !bytes.Equal(got, pages[idx]) || len(calls) != gets {
+			t.Fatalf("demand chunk %d: GETs=%v, want %d; err=%v", idx, calls, gets, err)
+		}
+	}
+	read(0, 1)
+	read(1, 1)
+
+	order := []int{4, 0, 3, 2, 3}
+	got, err := r.ReadChunksUncached(t.Context(), order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRangeChunks(t, got, pages, order)
+	if calls := c.takeCalls(); !slices.Equal(calls, []rangeTestCall{{2 * rangePage, 2 * rangePage, rangeTestETag}}) {
+		t.Fatalf("uncached GETs = %v; want one coalesced GET for the two nonzero misses", calls)
+	}
+	if s := r.Stats(); s.CacheBytes != 2*rangePage || s.CacheEvictions != 0 {
+		t.Fatalf("background batch changed demand-cache capacity: %+v", s)
+	}
+	got[1][0] ^= 1
+	got[2][0] ^= 1
+	if !bytes.Equal(got[4], pages[3]) {
+		t.Fatal("uncached duplicate outputs alias")
+	}
+
+	read(2, 1) // The background result was not inserted; this evicts 0, not 1.
+	read(1, 0)
+	read(0, 1)
+
+	c.data[3*rangePage] ^= 1
+	got, err = r.ReadChunksUncached(t.Context(), []int{1, 3})
+	if !errors.Is(err, ErrCorrupt) || got != nil || len(c.takeCalls()) != 1 {
+		t.Fatalf("uncached read returned partial or corrupt data: %v", err)
+	}
+	read(1, 0)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ReadChunksUncached(t.Context(), []int{0}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("uncached read after close: %v", err)
+	}
+}
+
 func TestRangeChunkReaderZstdSparseAndConcurrency(t *testing.T) {
 	pages := rangeTestPages(3)
 	pages[1] = make([]byte, rangePage)
@@ -852,6 +903,45 @@ func TestRangeChunkReaderSharedMiss(t *testing.T) {
 				t.Fatalf("reader %d received incorrect or shared bytes", i)
 			}
 			data[0] ^= 1
+		}
+	})
+}
+
+func TestRangeChunkReaderUncachedMissDoesNotBlockDemand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pages := rangeTestPages(2)
+		r, c := openBlockedRangeReader(t, pages, RangeChunkReaderOptions{})
+		defer close(c.release)
+		background := make(chan error, 1)
+		go func() {
+			_, err := r.ReadChunksUncached(t.Context(), []int{0})
+			background <- err
+		}()
+		<-c.started
+		demand := make(chan error, 1)
+		go func() {
+			got, err := r.ReadChunks(t.Context(), []int{0, 1})
+			if err == nil && (!bytes.Equal(got[0], pages[0]) || !bytes.Equal(got[1], pages[1])) {
+				err = errors.New("incorrect demand bytes")
+			}
+			demand <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-demand:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("demand waited on an in-flight uncached GET")
+		}
+		if calls := c.takeCalls(); !slices.Equal(calls, []rangeTestCall{{0, 2 * rangePage, rangeTestETag}}) {
+			t.Fatalf("demand did not fetch its own coalesced span: %v", calls)
+		}
+		select {
+		case err := <-background:
+			t.Fatalf("background GET completed without release: %v", err)
+		default:
 		}
 	})
 }

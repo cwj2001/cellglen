@@ -45,7 +45,8 @@ func (e RangeStatusError) Error() string {
 	return msg
 }
 
-func (e RangeStatusError) Unwrap() error { return e.Err }
+func (e RangeStatusError) Unwrap() error       { return e.Err }
+func (e RangeStatusError) HTTPStatusCode() int { return e.StatusCode }
 
 func (e RangeStatusError) Is(target error) bool {
 	switch target {
@@ -61,11 +62,28 @@ func (e RangeStatusError) Is(target error) bool {
 
 func IsETagMismatch(err error) bool { return errors.Is(err, ErrETagMismatch) }
 
-// IsRetryableRangeError gives permanent errors precedence over transient
-// wrappers. In particular, retrying a 412 must never repin a different object.
+// IsPermanentRangeError identifies failures that take precedence over a
+// wrapped timeout or transient transport error, including a changed ETag.
+func IsPermanentRangeError(err error) bool {
+	if IsETagMismatch(err) || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrNotFound) ||
+		errors.Is(err, ErrInvalid) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	type statusError interface {
+		error
+		HTTPStatusCode() int
+	}
+	if status, ok := errors.AsType[statusError](err); ok {
+		code := status.HTTPStatusCode()
+		return code >= 400 && code < 500 && code != http.StatusTooManyRequests
+	}
+	return false
+}
+
+// IsRetryableRangeError permits retrying only known transient failures
+// within the current request's deadline.
 func IsRetryableRangeError(err error) bool {
-	if err == nil || IsETagMismatch(err) || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrNotFound) ||
-		errors.Is(err, ErrInvalid) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil || IsPermanentRangeError(err) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	var network net.Error
@@ -137,13 +155,18 @@ func minioRangeError(ctx context.Context, err error) error {
 	switch {
 	case resp.StatusCode == http.StatusPreconditionFailed || resp.Code == "PreconditionFailed":
 		return ErrETagMismatch
+	case resp.StatusCode == http.StatusNotFound || resp.Code == "NoSuchKey" || resp.Code == "NoSuchObject":
+		return ErrNotFound
+	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
+		return ErrCorrupt
+	case resp.Code == "AccessDenied" || resp.Code == "NoSuchBucket" ||
+		resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests:
+		return ErrUnavailable
 	case ctx.Err() != nil:
 		return ctx.Err()
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return err
-	case resp.StatusCode == http.StatusNotFound || resp.Code == "NoSuchKey" || resp.Code == "NoSuchObject":
-		return ErrNotFound
-	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable, errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return ErrCorrupt
 	}
 	status := &RangeStatusError{StatusCode: resp.StatusCode}
@@ -636,7 +659,18 @@ func (e RangeChunkIndexEntry) decode(data []byte) ([]byte, error) {
 
 // ReadChunks returns independent, caller-owned buffers in request order,
 // including duplicates. No cache lock is held during I/O or decoding.
-func (r *RangeChunkReader) ReadChunks(ctx context.Context, chunkIndices []int) (out [][]byte, err error) {
+func (r *RangeChunkReader) ReadChunks(ctx context.Context, chunkIndices []int) ([][]byte, error) {
+	return r.readChunks(ctx, chunkIndices, true)
+}
+
+// ReadChunksUncached fetches and verifies chunkIndices without inserting into or
+// evicting hot demand entries from the LRU. Existing hits do not require GETs
+// or change recency. Demand misses never wait on background GETs.
+func (r *RangeChunkReader) ReadChunksUncached(ctx context.Context, chunkIndices []int) ([][]byte, error) {
+	return r.readChunks(ctx, chunkIndices, false)
+}
+
+func (r *RangeChunkReader) readChunks(ctx context.Context, chunkIndices []int, demand bool) (out [][]byte, err error) {
 	r.mu.Lock()
 	closed := r.closed
 	r.mu.Unlock()
@@ -660,7 +694,7 @@ func (r *RangeChunkReader) ReadChunks(ctx context.Context, chunkIndices []int) (
 			continue
 		}
 		first[idx] = pos
-		if cached, call := r.lookup(idx); cached != nil {
+		if cached, call := r.lookup(idx, demand); cached != nil {
 			out[pos] = bytes.Clone(cached)
 		} else if call != nil {
 			joined = append(joined, call)
@@ -672,12 +706,14 @@ func (r *RangeChunkReader) ReadChunks(ctx context.Context, chunkIndices []int) (
 		}
 	}
 
-	// A failed span must also wake waiters on later, unstarted spans.
-	defer func() {
-		for _, idx := range missing {
-			r.finish(idx, nil, err)
-		}
-	}()
+	if demand {
+		// A failed span must also wake waiters on later, unstarted spans.
+		defer func() {
+			for _, idx := range missing {
+				r.finish(idx, nil, err)
+			}
+		}()
+	}
 	// Open validated monotonic, non-overlapping offsets, so sorting the
 	// non-sparse indices is equivalent to sorting by physical offset.
 	slices.Sort(missing)
@@ -696,7 +732,10 @@ func (r *RangeChunkReader) ReadChunks(ctx context.Context, chunkIndices []int) (
 			if err != nil {
 				return nil, err
 			}
-			out[first[idx]] = r.finish(idx, data, nil)
+			if demand {
+				data = r.finish(idx, data, nil)
+			}
+			out[first[idx]] = data
 			missing = missing[1:]
 		}
 		if n > 1 {
@@ -755,26 +794,30 @@ func (r *RangeChunkReader) ReadChunk(ctx context.Context, idx int) ([]byte, erro
 	return chunks[0], nil
 }
 
-// Claim a miss under the same lock as the cache lookup.
-func (r *RangeChunkReader) lookup(idx int) ([]byte, *rangeChunkCall) {
+// Claim a demand miss under the same lock as the cache lookup.
+func (r *RangeChunkReader) lookup(idx int, demand bool) ([]byte, *rangeChunkCall) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if elem := r.cache[idx]; elem != nil {
-		r.lru.MoveToFront(elem)
+		if demand {
+			r.lru.MoveToFront(elem)
+		}
 		r.stats.CacheHits++
 		return elem.Value.(cachedRangeChunk).data, nil
 	}
-	if call, ok := r.inflight[idx]; ok {
-		if call == nil {
-			call = &rangeChunkCall{index: idx, done: make(chan struct{})}
-			r.inflight[idx] = call
+	if demand {
+		if call, ok := r.inflight[idx]; ok {
+			if call == nil {
+				call = &rangeChunkCall{index: idx, done: make(chan struct{})}
+				r.inflight[idx] = call
+			}
+			return nil, call
 		}
-		return nil, call
+		if r.entries[idx].Flags != RangeChunkFlagZero {
+			r.inflight[idx] = nil
+		}
 	}
 	r.stats.CacheMisses++
-	if r.entries[idx].Flags != RangeChunkFlagZero {
-		r.inflight[idx] = nil
-	}
 	return nil, nil
 }
 
