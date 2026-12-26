@@ -48,7 +48,8 @@ cellglen cluster init \
 
 - **PG TLS policy**: `strict` (default) requires `sslmode=verify-full` remotely (`sslmode=disable` allowed only for numeric loopback or a service-account-owned Unix socket). `verify-ca` also accepts `sslmode=verify-ca`; `insecure` is temporary-test only.
 - **Load-balancer SANs**: If placing controllers behind an L4 TLS-passthrough load balancer, pass repeatable `--tls-host <lb-host-or-ip>` here **and** on every `controller-bundle` call so both primary and replica certificates cover the LB hostname.
-- **State & template**: Generates CAs, controller cert, `config/controller.json`, `data/secrets.key`, operator profile under `client/`, and `cluster-state.json` (keep private; bundles omit CA private keys; joined nodes also track `bundle-manifest.json`). This example registers template `base` (unlike single-host `python`).
+- **State & template**: Generates CAs, controller cert, `config/controller.json`, `data/secrets.key`, `tls/stream-signing.key`, an operator profile under `client/`, and `cluster-state.json`. Keep the keys and profile private. This example registers template `base` (unlike single-host `python`).
+- **Control streams**: the advertised HTTPS origin is the initial `controlPlaneUrls` entry. For failover, add the reachable replica origins to the ordered list on every controller and include their addresses in worker network protections. Generate worker and gateway bundles from this configuration. They contain public verification keys, never the signing seed. `join` creates a `0700` last-known-good directory at `state/lkg`.
 
 <a id="generate-worker-bundles"></a>
 
@@ -177,7 +178,7 @@ cellglen template list
 
 1. If the new worker's address was not in existing workers' `controlAddresses`, update existing workers first (drain, retire retained snapshots, apply helper policy, restart/verify).
 2. Generate the new worker bundle, join, prepare templates, and start `node-agent`.
-3. Stop the primary controller, publish the new roster, restart the primary, and refresh any replica controllers and standalone gateways.
+3. Stop the primary controller, publish the new roster, restart the primary, and refresh any replica controllers and statically pinned gateways. Controller-backed gateways follow the signed directory.
 
 </details>
 
@@ -205,7 +206,8 @@ cellglen doctor --dir /srv/cellglen-gateway
 cellglen service status --name data-gateway
 ```
 
-- `gateway-bundle` reads registered node incarnations from PostgreSQL; if any node is still pending, regenerate after registration or pass `--node-incarnation ID=INC` (from `cellglen node list`).
+- New clusters use `directoryMode: "controller"`. The gateway fetches signed node addresses, incarnations and fences over mTLS, with no PostgreSQL credentials. It needs a valid directory with an active node to become ready.
+- Clusters without a configured stream signer stay on static pins. Passing `--node-incarnation ID=INC` also selects static mode. In static mode the bundler looks up unspecified incarnations in PostgreSQL; regenerate after registration if any remain pending.
 - Point SDK clients' `apiUrl` to the controller, `sandboxUrl` to the gateway, and trust the gateway's public CA ([configuration walkthrough](configuration.md)). For the CLI, update the profile's `dataOrigin` to the gateway origin and reacquire handles (`sandbox create` or `sandbox connect`) while a controller is reachable — handles cached under the old controller origin will not route through the gateway.
 
 ## 6. Optional: controller replicas (`controller-bundle`)
@@ -215,7 +217,7 @@ cellglen service status --name data-gateway
 > [!IMPORTANT]
 > **Shared vault key**: Every controller sharing a vault needs the **same original encryption key**. `controller-bundle` packages the primary's `data/secrets.key` and does **not** read `CELLGLEN_SECRETS_KEY_FILE`. If using the env override, distribute the same original key privately (`0600`, service-account-owned) and set `CELLGLEN_SECRETS_KEY_FILE` on each unit ([Secret vault key](../reference/configuration.md#secret-vault-key)).
 
-Replicas share the same PostgreSQL database and vault key with their own leaf certificate. Confirm the replica address is in every worker's `controlAddresses`, include any L4 load-balancer `--tls-host` SANs matching Step 1, and bundle on the primary as the **controller service user**:
+Replicas share the PostgreSQL database, vault key and [stream signer](../operations/day-two.md#rotate-the-stream-signing-key), but use their own leaf certificates. Protect replica bundles like private keys: they include the active signing seed. Confirm the replica address is in every worker's `controlAddresses`, include any L4 load-balancer `--tls-host` SANs matching Step 1, and bundle on the primary as the **controller service user**:
 
 ```sh
 cellglen cluster controller-bundle \

@@ -186,6 +186,19 @@ See [internal operator routes](../reference/api.md#internal-operator-and-transpo
 
 ### Publish policy without stopping the controller
 
+Publish a complete [policy declaration](../reference/configuration.md#control-streams) for one scope. Match `clusterId` to the selected profile. The controller assigns the revision, parent and timestamp. For example, target only nodes labeled `zone=west`:
+
+```sh
+cellglen policy publish --file - -o json <<'JSON'
+{"schemaVersion":1,"clusterId":"cellglen","scope":{"kind":"canary","selector":{"zone":"west"}},"governance":{"maxAsyncQueued":32}}
+JSON
+cellglen policy revisions -o json
+```
+
+Compare `.data.nodes` acknowledgements and `appliedRevision` with the published revision. `rejected_lkg` means the node kept its last working policy. To restore a previous declaration, select its revision **in the intended scope** and run `cellglen policy rollback --revision "$REV"`. This appends a revision; it does not erase history, rewind identity or override a more specific scope.
+
+### Publish controller configuration
+
 Use `cellglen serve controller --config "$CONFIG" --publish-config --expected-revision "$REV" --controller-url "$CONTROLLER_URL"` with the controller role certificate. For a static inventory, this changes capacity limits only; keep every node, address, port range and execution profile unchanged. Apply the same receipt to running replicas before their supersession guard latches, or restart them with the published configuration. For registry policy, specify one registered node's `nodeLabels` or `nodeTaints` and use that row's revision. Omit `--controller-url` for offline publication. For label canaries, policy acknowledgements and rollback, see [control streams](../reference/configuration.md#control-streams).
 
 <a id="restart-certificate-renewal-and-directory-refresh"></a>
@@ -218,6 +231,20 @@ Serving roles reload TLS leaves and cluster CA trust every 60 seconds or immedia
    ```
    Controllers and gateways allow up to 30 s for HTTP shutdown; execution nodes close listeners immediately.
 4. **Verify & reopen**: check `service status`, controller `GET /readyz`, and `cellglen node list`. If drained, run `cellglen node ready NODE_ID`, confirm a [canary](deployment.md#verify-before-opening-admission) executes on the affected node, then reopen external traffic.
+
+## Rotate the stream signing key
+
+Use this sequence for planned rotations on a signed cluster. Prepare a new independent Ed25519 seed on the controller hosts and a fresh ID, for example `k2`. Distribute **only the public keys** to workers and gateways through authenticated local configuration management. Replace files atomically, owned by the service user (`0600`). All three roles reload stream credentials every minute or on `SIGHUP` (`sudo cellglen service reload --name ROLE`). A rejected key update leaves the working generation in service.
+
+1. **Expand trust.** Add `k2` alongside the current ID (`default` on a new cluster) in each node and controller-backed gateway's `streamVerifyKeys`. Keep the old public key unchanged. Reload every consumer and check for reload errors before switching controllers.
+2. **Switch signers.** On every controller, set `streamSigningKeyFile` to the new seed path, `streamSigningKeyId` to `k2`, and `previousStreamVerifyKeys` to the old ID and its public key. The controller verifies the existing head before publishing a new signed revision. No previous private key is needed. Confirm every replica has switched and each consumer's `lkgDir/identity-lkg.json` shows `signerKeyId: "k2"` and an advancing revision. A policy acknowledgement is not evidence of identity rotation.
+3. **Retire old trust.** Remove the old ID from each consumer's local map, leaving `k2`. Remove the previous entry on controllers and reload. A disconnected consumer with an old cached signature needs the overlapping trust set until it catches up; do not delete its cache to bypass verification.
+
+Never reuse a signer ID for a new key. Enabling or disabling the identity stream on an existing unsigned deployment requires a restart. Trust roots are never learned from the network.
+
+## Controller-backed volume renewal
+
+List all reachable HTTPS controllers in `controlPlaneUrls`. On a transient catalog failure, the worker wakes its heartbeat loop to verify a reachable replica. It never retries a potentially committed mutation against a second endpoint within the same call. After the two fast retries, it waits a quarter of the remaining lease, bounded to 1–15 seconds and never past expiry. A transport fault alone does not kill a guest; an authoritative fence or an expired lease still does.
 
 ## Rotate the management API key
 
