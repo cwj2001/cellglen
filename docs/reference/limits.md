@@ -4,7 +4,7 @@ CellGlen targets Linux `x86_64` execution nodes with `/dev/kvm`. See [SDK compat
 
 ## Current capabilities
 
-The v0.8.0 workload changes build on the [v0.7.1 qualification results](../operations/benchmarks.md#v071-live-kvm). See the [HTTP API](api.md) for the new preview-token, checkpoint planning and workspace copy limits.
+The v0.9.0 workload changes build on the [v0.7.1 qualification results](../operations/benchmarks.md#v071-live-kvm). See the [HTTP API](api.md) for the new preview-token, checkpoint planning and workspace copy limits.
 
 | Area | Capability |
 | --- | --- |
