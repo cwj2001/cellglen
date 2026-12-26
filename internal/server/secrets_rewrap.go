@@ -15,7 +15,8 @@ type secretRewrap struct {
 
 func (v *secretVault) rewrapRecord(id, name string, version int64, ciphertext []byte) ([]byte, error) {
 	aad := secretAAD(id, name, version)
-	// Rewrap holds v.mu, so Close cannot replace or clear the keyring.
+	v.keyMu.RLock()
+	defer v.keyMu.RUnlock()
 	plain, current, err := v.keyring.Open(ciphertext, aad)
 	if err != nil {
 		return nil, errSecretRewrap
@@ -37,7 +38,7 @@ func (v *secretVault) rewrapRecord(id, name string, version int64, ciphertext []
 func (v *secretVault) Rewrap(ctx context.Context) (int, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
+	if err := v.reloadKeyringLocked(); err != nil {
 		return 0, errSecretRewrap
 	}
 	var changed []secretRewrap
