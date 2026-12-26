@@ -21,6 +21,9 @@ import (
 const (
 	defaultBrokerCADir        = "/run/cellglen-broker"
 	defaultSystemCABundlePath = "/etc/ssl/certs/ca-certificates.crt"
+	rhelSystemCABundlePath    = "/etc/pki/tls/certs/ca-bundle.crt"
+	rhelExtractedCABundlePath = "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+	systemCAInstalledName     = "system-ca-broker.pem"
 	maxBrokerCAPEMBytes       = 64 << 10 // 64 KiB
 	maxBrokerCABodyBytes      = 128 << 10
 	maxSystemCABundleBytes    = 16 << 20 // 16 MiB
@@ -34,13 +37,17 @@ var brokerCAEnvKeys = []string{
 	"GIT_SSL_CAINFO",
 }
 
-func isBrokerCAEnvKey(k string) bool {
-	for _, key := range brokerCAEnvKeys {
-		if k == key {
-			return true
+// systemCABundle selects the first distro bundle path that resolves safely
+// below root, defaulting to Debian's path if neither store is present.
+func systemCABundle(root string) string {
+	debian := filepath.Join(root, defaultSystemCABundlePath)
+	for _, path := range []string{debian, filepath.Join(root, rhelSystemCABundlePath)} {
+		if store := openSystemCAStore(path); store != nil {
+			store.cleanup()
+			return path
 		}
 	}
-	return false
+	return debian
 }
 
 // validateBrokerCAPEM strictly validates a single PEM-encoded public X.509
@@ -123,24 +130,223 @@ func readRegularBounded(path string, limit int64) ([]byte, bool, error) {
 	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 		return nil, false, err
 	}
+	data, err := readBoundedRegularFile(f, &st, limit)
+	return data, err == nil, err
+}
+
+func readBoundedRegularFile(f *os.File, st *unix.Stat_t, limit int64) ([]byte, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return nil, false, errors.New("not a regular file")
+		return nil, errors.New("not a regular file")
 	}
 	if st.Size > limit {
-		return nil, false, errors.New("file exceeds bound")
+		return nil, errors.New("file exceeds bound")
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return nil, false, errors.New("file exceeds bound")
+		return nil, errors.New("file exceeds bound")
 	}
-	return data, true, nil
+	return data, nil
+}
+
+type systemCAStore struct {
+	atomicFile
+	linked bool
+	custom bool
+}
+
+// Allow leaf links in the configured directory and between known distro
+// bundle directories. Never follow a parent symlink:
+// both the read and the eventual rename must use the same pinned directory.
+func openSystemCAStore(configured string) *systemCAStore {
+	if configured == "" {
+		return nil
+	}
+	path, err := filepath.Abs(configured)
+	if err != nil {
+		return nil
+	}
+	primary := filepath.Dir(path)
+	root, distro := strings.CutSuffix(path, defaultSystemCABundlePath)
+	if !distro {
+		root, distro = strings.CutSuffix(path, rhelSystemCABundlePath)
+	}
+	for hops := range 41 {
+		parent := filepath.Dir(path)
+		if parent != primary && (!distro || !isDistroBundleDir(root, parent)) {
+			return nil
+		}
+		dir, err := unix.Openat2(unix.AT_FDCWD, parent, &unix.OpenHow{
+			Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_NO_SYMLINKS,
+		})
+		if err != nil {
+			return nil
+		}
+		leaf := filepath.Base(path)
+		var st unix.Stat_t
+		if err := unix.Fstatat(dir, leaf, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			_ = unix.Close(dir)
+			return nil
+		}
+		switch st.Mode & unix.S_IFMT {
+		case unix.S_IFREG:
+			if st.Nlink != 1 || st.Size > maxSystemCABundleBytes {
+				_ = unix.Close(dir)
+				return nil
+			}
+			return &systemCAStore{
+				atomicFile: atomicFile{dir: os.NewFile(uintptr(dir), parent), leaf: leaf, old: st, exists: true},
+				linked:     hops != 0,
+				custom:     !distro,
+			}
+		case unix.S_IFLNK:
+			var target [unix.PathMax]byte
+			n, err := unix.Readlinkat(dir, leaf, target[:])
+			_ = unix.Close(dir)
+			if err != nil || n == len(target) {
+				return nil
+			}
+			next := strings.TrimPrefix(string(target[:n]), "./")
+			// Do not clean away a component that could itself be a symlink.
+			// Leading ../ is expected in the RHEL compatibility link.
+			if filepath.Clean(next) != next {
+				return nil
+			}
+			if !filepath.IsAbs(next) {
+				next = filepath.Join(parent, next)
+			}
+			path = next
+		default:
+			_ = unix.Close(dir)
+			return nil
+		}
+	}
+	return nil
+}
+
+func isDistroBundleDir(root, dir string) bool {
+	for _, file := range [...]string{defaultSystemCABundlePath, "/etc/ssl/cert.pem", rhelSystemCABundlePath, rhelExtractedCABundlePath} {
+		if filepath.Dir(filepath.Join(root, file)) == dir {
+			return true
+		}
+	}
+	return false
+}
+
+func (store *systemCAStore) read() ([]byte, error) {
+	fd, err := unix.Openat(int(store.dir.Fd()), store.leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), store.leaf)
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, err
+	}
+	if !store.matchesTarget(&st) {
+		return nil, errInvalidFileTarget
+	}
+	return readBoundedRegularFile(f, &st, maxSystemCABundleBytes)
+}
+
+func (store *systemCAStore) acceptsOriginal(data []byte) bool {
+	if !store.linked {
+		return true
+	}
+	public := store.old.Mode&0o004 != 0
+	// An explicit override can use an opaque public .crt or .pem bundle in
+	// the same directory, but must not redirect to non-bundle files or keys.
+	ext := filepath.Ext(store.leaf)
+	if store.custom && public && (ext == ".crt" || ext == ".pem") && !bytes.Contains(data, []byte("-----BEGIN ")) {
+		return true
+	}
+	return isPublicCertificateBundle(data, public)
+}
+
+func isPublicCertificateBundle(data []byte, allowComments bool) bool {
+	begin := []byte("-----BEGIN CERTIFICATE-----")
+	end := []byte("-----END CERTIFICATE-----")
+	count := 0
+	for data = bytes.TrimSpace(data); len(data) != 0; data = bytes.TrimSpace(data) {
+		if allowComments && data[0] == '#' {
+			_, data, _ = bytes.Cut(data, []byte("\n"))
+			continue
+		}
+		if !bytes.HasPrefix(data, begin) {
+			return false
+		}
+		body, rest, ok := bytes.Cut(data[len(begin):], end)
+		if !ok || bytes.Contains(body, begin) {
+			return false
+		}
+		block, trailing := pem.Decode(data[:len(begin)+len(body)+len(end)])
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(trailing) != 0 {
+			return false
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return false
+		}
+		count++
+		data = rest
+	}
+	return count > 0
+}
+
+func (store *systemCAStore) replace(data []byte) error {
+	dir := int(store.dir.Fd())
+	var current unix.Stat_t
+	if err := unix.Fstatat(dir, store.leaf, &current, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if !store.matchesTarget(&current) || store.old.Mtim != current.Mtim || store.old.Ctim != current.Ctim {
+		return errInvalidFileTarget
+	}
+	// prepare/publish preserve the regular target's owner, mode and ACL,
+	// replacing its contents without writing through any of the aliases.
+	if err := store.prepare(false); err != nil {
+		return err
+	}
+	if _, err := store.file.Write(data); err != nil {
+		return err
+	}
+	return store.publish(nil)
+}
+
+// Match the exact bundle previously written by this installer. If packages
+// regenerated the store or an alias now points to different contents, do not
+// overwrite it on a rotation or restore.
+func matchesInstalledBrokerCA(system, original []byte, caPaths ...string) bool {
+	suffix, ok := bytes.CutPrefix(system, original)
+	if !ok {
+		return false
+	}
+	if len(original) != 0 && original[len(original)-1] != '\n' {
+		suffix, ok = bytes.CutPrefix(suffix, []byte("\n"))
+		if !ok {
+			return false
+		}
+	}
+	// The on-disk PEM is re-encoded, and line wrapping can make it
+	// slightly larger than the raw certificate accepted by the API.
+	if len(suffix) == 0 || len(suffix) > maxBrokerCABodyBytes {
+		return false
+	}
+	for _, path := range caPaths {
+		ca, exists, err := readRegularBounded(path, maxBrokerCABodyBytes)
+		if err == nil && exists && bytes.Equal(ca, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func isBestEffortSystemStoreErr(err error) bool {
-	return errors.Is(err, os.ErrNotExist) ||
+	return errors.Is(err, errInvalidFileTarget) ||
+		errors.Is(err, os.ErrNotExist) ||
 		errors.Is(err, os.ErrPermission) ||
 		errors.Is(err, unix.EPERM) ||
 		errors.Is(err, unix.EACCES) ||
@@ -178,6 +384,7 @@ func (s *Server) installBrokerCA(caPEM []byte, extraEnvs map[string]string) erro
 		return err
 	}
 	systemBackupPath := filepath.Join(s.brokerCADir, "system-ca.pem")
+	systemInstalledPath := filepath.Join(s.brokerCADir, systemCAInstalledName)
 	caPath := filepath.Join(s.brokerCADir, "ca.pem")
 	bundlePath := filepath.Join(s.brokerCADir, "ca-bundle.pem")
 
@@ -188,13 +395,20 @@ func (s *Server) installBrokerCA(caPEM []byte, extraEnvs map[string]string) erro
 	if err != nil {
 		return err
 	}
-	if !backupExists && s.systemCABundlePath != "" {
-		orig, origExists, readErr := readRegularBounded(s.systemCABundlePath, maxSystemCABundleBytes)
-		if readErr == nil && origExists {
-			if writeErr := atomicWriteFile(systemBackupPath, orig, 0o444); writeErr != nil {
-				return writeErr
+	store := openSystemCAStore(s.systemCABundlePath)
+	updateStore := false
+	if store != nil {
+		defer store.cleanup()
+		if current, err := store.read(); err == nil {
+			if backupExists {
+				updateStore = bytes.Equal(current, systemCA) || matchesInstalledBrokerCA(current, systemCA, systemInstalledPath, caPath)
+			} else if store.acceptsOriginal(current) {
+				if err := atomicWriteFile(systemBackupPath, current, 0o444); err != nil {
+					return err
+				}
+				systemCA = current
+				updateStore = true
 			}
-			systemCA = orig
 		}
 	}
 
@@ -217,13 +431,19 @@ func (s *Server) installBrokerCA(caPEM []byte, extraEnvs map[string]string) erro
 		return err
 	}
 
-	// Best-effort atomic update of /etc/ssl/certs/ca-certificates.crt when
-	// present and writable so binaries that ignore CA env vars also trust the
-	// sandbox's ephemeral CA.
-	if s.systemCABundlePath != "" {
-		if st, statErr := os.Lstat(s.systemCABundlePath); statErr == nil && st.Mode().IsRegular() {
-			if updateErr := atomicWriteFile(s.systemCABundlePath, combinedBytes, 0o644); updateErr != nil && !isBestEffortSystemStoreErr(updateErr) {
-				return updateErr
+	// Leave an unavailable or unwritable system store alone. The explicit
+	// broker bundle still works, even if updating the store is not possible.
+	if updateStore && len(combinedBytes) <= maxSystemCABundleBytes {
+		if err := store.replace(combinedBytes); err != nil {
+			if !isBestEffortSystemStoreErr(err) {
+				return err
+			}
+		} else {
+			// A later rotation might write the broker bundle while the
+			// system store is read-only. Keep the CA actually in the store
+			// so it can still be removed when the store is writable again.
+			if err := atomicWriteFile(systemInstalledPath, caPEM, 0o444); err != nil {
+				return err
 			}
 		}
 	}
@@ -234,16 +454,13 @@ func (s *Server) installBrokerCA(caPEM []byte, extraEnvs map[string]string) erro
 	}
 	s.brokerEnvKeys = make(map[string]struct{}, len(extraEnvs))
 	for k, v := range extraEnvs {
-		if _, protected := s.protectedEnvs[k]; protected || isBrokerCAEnvKey(k) {
+		if _, protected := s.protectedEnvs[k]; protected {
 			continue
 		}
 		s.defEnvs[k] = v
 		s.brokerEnvKeys[k] = struct{}{}
 	}
 	for k, v := range s.brokerCAEnvMap() {
-		s.defEnvs[k] = v
-	}
-	for k, v := range s.protectedEnvs {
 		s.defEnvs[k] = v
 	}
 	s.defaultsMu.Unlock()
@@ -254,23 +471,28 @@ func (s *Server) removeBrokerCA() error {
 	caPath := filepath.Join(s.brokerCADir, "ca.pem")
 	bundlePath := filepath.Join(s.brokerCADir, "ca-bundle.pem")
 	systemBackupPath := filepath.Join(s.brokerCADir, "system-ca.pem")
+	systemInstalledPath := filepath.Join(s.brokerCADir, systemCAInstalledName)
+
+	if pristine, ok, err := readRegularBounded(systemBackupPath, maxSystemCABundleBytes); err == nil && ok {
+		if store := openSystemCAStore(s.systemCABundlePath); store != nil {
+			defer store.cleanup()
+			if current, err := store.read(); err == nil && matchesInstalledBrokerCA(current, pristine, systemInstalledPath, caPath) {
+				if err := store.replace(pristine); err != nil {
+					if !isBestEffortSystemStoreErr(err) {
+						return err
+					}
+				} else if err := os.Remove(systemInstalledPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
+		}
+	}
 
 	if err := os.Remove(caPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err := os.Remove(bundlePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
-	}
-
-	// Restore pristine system CA bundle when a backup was previously saved.
-	if s.systemCABundlePath != "" {
-		if pristine, ok, err := readRegularBounded(systemBackupPath, maxSystemCABundleBytes); err == nil && ok {
-			if st, statErr := os.Lstat(s.systemCABundlePath); statErr == nil && st.Mode().IsRegular() {
-				if restoreErr := atomicWriteFile(s.systemCABundlePath, pristine, 0o644); restoreErr != nil && !isBestEffortSystemStoreErr(restoreErr) {
-					return restoreErr
-				}
-			}
-		}
 	}
 
 	s.defaultsMu.Lock()
@@ -281,9 +503,6 @@ func (s *Server) removeBrokerCA() error {
 		delete(s.defEnvs, oldKey)
 	}
 	s.brokerEnvKeys = nil
-	for k, v := range s.protectedEnvs {
-		s.defEnvs[k] = v
-	}
 	s.defaultsMu.Unlock()
 	return nil
 }

@@ -44,12 +44,17 @@ const (
 
 // Config configures a native cellglen-envd Server instance.
 type Config struct {
-	Version              string
-	VsockPort            uint32 `json:"vsockPort,omitempty"`
-	VsockOnly            bool   `json:"vsockOnly,omitempty"`
-	IsNotFC              bool
-	CgroupRoot           string
-	Debug                bool
+	Version    string
+	VsockPort  uint32 `json:"vsockPort,omitempty"`
+	VsockOnly  bool   `json:"vsockOnly,omitempty"`
+	IsNotFC    bool
+	CgroupRoot string
+	Debug      bool
+	// Static guests supply image defaults before the worker sends its
+	// legacy /init defaults. A nil DefaultEnvs inherits the daemon's env.
+	DefaultUser          string
+	DefaultWorkdir       string
+	DefaultEnvs          map[string]string
 	PasswdPath           string
 	GroupPath            string
 	ProcRoot             string
@@ -90,7 +95,7 @@ type Server struct {
 	defUser       string
 	defWorkdir    string
 	defEnvs       map[string]string
-	protectedEnvs map[string]string
+	protectedEnvs map[string]struct{}
 	brokerEnvKeys map[string]struct{}
 
 	users    userDB
@@ -153,25 +158,30 @@ func NewServer(cfg Config) *Server {
 	// Capture inherited guest image environment defaults (excluding per-user
 	// session vars that must follow the selected execution user) and enforce
 	// protected E2B_SANDBOX mode.
-	initialEnvs := make(map[string]string)
-	for _, kv := range os.Environ() {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok || k == "" {
-			continue
+	initialEnvs := make(map[string]string, len(cfg.DefaultEnvs))
+	if cfg.DefaultEnvs != nil {
+		for k, v := range cfg.DefaultEnvs {
+			initialEnvs[k] = v
 		}
-		switch k {
-		case "HOME", "USER", "LOGNAME", "PWD", "SHLVL", "_":
-			continue
+		cfg.DefaultEnvs = nil
+	} else {
+		for _, kv := range os.Environ() {
+			if k, v, ok := strings.Cut(kv, "="); ok && k != "" {
+				initialEnvs[k] = v
+			}
 		}
-		initialEnvs[k] = v
 	}
-	sandboxFlag := "true"
-	if cfg.IsNotFC {
-		sandboxFlag = "false"
+	for _, key := range []string{"HOME", "USER", "LOGNAME", "PWD", "SHLVL", "_"} {
+		delete(initialEnvs, key)
 	}
-	protected := map[string]string{"E2B_SANDBOX": sandboxFlag}
-	for k, v := range protected {
-		initialEnvs[k] = v
+	initialEnvs["E2B_SANDBOX"] = strconv.FormatBool(!cfg.IsNotFC)
+	protected := map[string]struct{}{"E2B_SANDBOX": {}}
+	for _, key := range brokerCAEnvKeys {
+		protected[key] = struct{}{}
+	}
+	defaultUser := cfg.DefaultUser
+	if defaultUser == "" {
+		defaultUser = "user"
 	}
 
 	storageDir := defaultStorageDir
@@ -186,9 +196,9 @@ func NewServer(cfg Config) *Server {
 	if cfg.BrokerCADir != "" {
 		brokerCADir = cfg.BrokerCADir
 	}
-	systemCABundlePath := defaultSystemCABundlePath
-	if cfg.SystemCABundlePath != "" {
-		systemCABundlePath = cfg.SystemCABundlePath
+	systemCABundlePath := cfg.SystemCABundlePath
+	if systemCABundlePath == "" {
+		systemCABundlePath = systemCABundle("/")
 	}
 
 	s := &Server{
@@ -196,8 +206,8 @@ func NewServer(cfg Config) *Server {
 		shutdownCtx:          ctx,
 		shutdownCancel:       cancel,
 		initLock:             newCtxLock(),
-		defUser:              "user",
-		defWorkdir:           "",
+		defUser:              defaultUser,
+		defWorkdir:           cfg.DefaultWorkdir,
 		defEnvs:              initialEnvs,
 		protectedEnvs:        protected,
 		users:                uDB,
@@ -486,8 +496,12 @@ func (s *Server) resolveBaseDir(u UserInfo) string {
 	defUser := s.defUser
 	defWorkdir := s.defWorkdir
 	s.defaultsMu.RUnlock()
-	if defWorkdir != "" && u.Username == defUser {
-		return defWorkdir
+	if defWorkdir != "" {
+		name, _, _ := strings.Cut(defUser, ":")
+		uid, numeric := parseUint32Strict(name)
+		if numeric && u.UID == uid || !numeric && u.Username == name {
+			return defWorkdir
+		}
 	}
 	return u.HomeDir
 }
@@ -659,19 +673,18 @@ func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.defaultsMu.Lock()
-	if req.DefaultUser != nil && *req.DefaultUser != "" {
+	// Classic workers unconditionally send user and /home/user. An OCI
+	// guest owns those defaults; explicit per-request users and cwd still win.
+	if s.cfg.DefaultUser == "" && req.DefaultUser != nil && *req.DefaultUser != "" {
 		s.defUser = *req.DefaultUser
 	}
-	if req.DefaultWorkdir != nil && *req.DefaultWorkdir != "" {
+	if s.cfg.DefaultWorkdir == "" && req.DefaultWorkdir != nil && *req.DefaultWorkdir != "" {
 		s.defWorkdir = *req.DefaultWorkdir
 	}
 	for k, v := range req.EnvVars {
 		if _, protected := s.protectedEnvs[k]; protected {
 			continue
 		}
-		s.defEnvs[k] = v
-	}
-	for k, v := range s.protectedEnvs {
 		s.defEnvs[k] = v
 	}
 	s.defaultsMu.Unlock()
