@@ -18,9 +18,9 @@ type PostgresNodeRegistry struct {
 	Now       func() time.Time
 	ClusterID string
 
-	db                        *sql.DB
-	ownsDB                    bool
-	nodesTable, revisionTable string
+	db                                        *sql.DB
+	ownsDB                                    bool
+	nodesTable, revisionTable, tombstoneTable string
 }
 
 func OpenPostgresNodeRegistry(ctx context.Context, dsnFile, schema, tlsPolicy string, now func() time.Time) (*PostgresNodeRegistry, error) {
@@ -52,8 +52,9 @@ func NewPostgresNodeRegistry(ctx context.Context, db *sql.DB, schema string, now
 	quoted := `"` + schema + `"`
 	s := &PostgresNodeRegistry{
 		db: db, Now: now,
-		nodesTable:    quoted + `.cellglen_cluster_nodes`,
-		revisionTable: quoted + `.cellglen_cluster_nodes_revision`,
+		nodesTable:     quoted + `.cellglen_cluster_nodes`,
+		revisionTable:  quoted + `.cellglen_cluster_nodes_revision`,
+		tombstoneTable: quoted + `.cellglen_cluster_node_tombstones`,
 	}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -91,6 +92,14 @@ func NewPostgresNodeRegistry(ctx context.Context, db *sql.DB, schema string, now
 			singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
 			revision BIGINT NOT NULL CHECK (revision >= 0)
 		);
+		CREATE TABLE IF NOT EXISTS `+s.tombstoneTable+` (
+			node_id TEXT NOT NULL,
+			incarnation TEXT NOT NULL,
+			fenced_at TIMESTAMPTZ NOT NULL,
+			PRIMARY KEY (node_id, incarnation)
+		);
+		CREATE INDEX IF NOT EXISTS cellglen_cluster_node_tombstones_recent_idx
+			ON `+s.tombstoneTable+` (fenced_at DESC, node_id COLLATE "C", incarnation COLLATE "C");
 		INSERT INTO `+s.revisionTable+` (singleton, revision) VALUES (1, 0)
 		ON CONFLICT (singleton) DO NOTHING`); err != nil {
 		return nil, err
@@ -170,11 +179,14 @@ func scanRegistryNode(row interface{ Scan(...any) error }, clusterRevision *uint
 }
 
 func (s *PostgresNodeRegistry) ListNodes(ctx context.Context) ([]RegisteredNode, uint64, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, 0, err
-	}
+	return s.listNodes(ctx, s.db)
+}
+
+func (s *PostgresNodeRegistry) listNodes(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) ([]RegisteredNode, uint64, error) {
 	// Use bytewise ordering to match Go even on a locale-aware database.
-	rows, err := s.db.QueryContext(ctx, `SELECT m.revision, `+registryNodeColumns+`
+	rows, err := db.QueryContext(ctx, `SELECT m.revision, `+registryNodeColumns+`
 		FROM `+s.revisionTable+` m LEFT JOIN `+s.nodesTable+` n ON TRUE
 		WHERE m.singleton = 1 ORDER BY n.node_id COLLATE "C" ASC`)
 	if err != nil {
@@ -198,6 +210,65 @@ func (s *PostgresNodeRegistry) ListNodes(ctx context.Context) ([]RegisteredNode,
 	return nodes, rev, nil
 }
 
+func (s *PostgresNodeRegistry) ListNodeDirectory(ctx context.Context) ([]RegisteredNode, []NodeFenceTombstone, uint64, error) {
+	// Both SELECTs must observe a single database snapshot even when an
+	// ownership transition commits between the queries.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	defer tx.Rollback()
+	nodes, rev, err := s.listNodes(ctx, tx)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT node_id, incarnation, fenced_at FROM `+s.tombstoneTable+`
+		WHERE fenced_at >= COALESCE($1::timestamptz, statement_timestamp()) - ($2::bigint * INTERVAL '1 second')
+		ORDER BY fenced_at DESC, node_id COLLATE "C", incarnation COLLATE "C" LIMIT $3`,
+		s.now(), int64(recentTombstoneWindow/time.Second), recentTombstoneLimit)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	defer rows.Close()
+	var recent []NodeFenceTombstone
+	for rows.Next() {
+		var t NodeFenceTombstone
+		if err := rows.Scan(&t.NodeID, &t.Incarnation, &t.FencedAt); err != nil {
+			return nil, nil, 0, err
+		}
+		t.FencedAt = t.FencedAt.UTC()
+		recent = append(recent, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, 0, err
+	}
+	return nodes, recent, rev, nil
+}
+
+func (s *PostgresNodeRegistry) IsIncarnationTombstoned(ctx context.Context, nodeID, incarnation string) (bool, error) {
+	return s.isIncarnationTombstoned(ctx, s.db, nodeID, incarnation)
+}
+
+func (s *PostgresNodeRegistry) isIncarnationTombstoned(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, nodeID, incarnation string) (bool, error) {
+	var retired bool
+	err := db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM `+s.tombstoneTable+` WHERE node_id = $1 AND incarnation = $2
+	)`, nodeID, incarnation).Scan(&retired)
+	return retired, err
+}
+
+func (s *PostgresNodeRegistry) now() any {
+	if s.Now != nil {
+		return s.Now().UTC()
+	}
+	return nil // Production uses the database clock across controllers.
+}
+
 func (s *PostgresNodeRegistry) write(ctx context.Context, op registryMutation, request RegisteredNode) (RegisteredNode, error) {
 	n, origin, err := op.prepare(request)
 	if err != nil {
@@ -213,6 +284,15 @@ func (s *PostgresNodeRegistry) write(ctx context.Context, op registryMutation, r
 	var rev uint64
 	if err := tx.QueryRowContext(ctx, `SELECT revision FROM `+s.revisionTable+` WHERE singleton = 1 FOR UPDATE`).Scan(&rev); err != nil {
 		return RegisteredNode{}, err
+	}
+	if op == registryRegister {
+		retired, err := s.isIncarnationTombstoned(ctx, tx, n.NodeID, n.Incarnation)
+		if err != nil {
+			return RegisteredNode{}, err
+		}
+		if retired {
+			return RegisteredNode{}, ErrNodeRegistryConflict
+		}
 	}
 	current, err := scanRegistryNode(tx.QueryRowContext(ctx, `SELECT `+registryNodeColumns+` FROM `+s.nodesTable+` n WHERE n.node_id = $1`, n.NodeID), nil)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -231,10 +311,17 @@ func (s *PostgresNodeRegistry) write(ctx context.Context, op registryMutation, r
 		return RegisteredNode{}, errRegistryRevisionExhausted
 	}
 	rev++
+	now := s.now()
+	if op.retires(current, n) {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO `+s.tombstoneTable+` (node_id, incarnation, fenced_at)
+			VALUES ($1, $2, COALESCE($3::timestamptz, clock_timestamp()))`, current.NodeID, current.Incarnation, now); err != nil {
+			return RegisteredNode{}, err
+		}
+	}
 	if op == registryRemove {
 		_, err = tx.ExecContext(ctx, `DELETE FROM `+s.nodesTable+` WHERE node_id = $1`, n.NodeID)
 	} else {
-		n, err = s.saveNode(ctx, tx, op, n, origin, rev)
+		n, err = s.saveNode(ctx, tx, op, n, origin, rev, now)
 	}
 	if err != nil {
 		if isUniqueConstraintErr(err) {
@@ -270,11 +357,7 @@ func (s *PostgresNodeRegistry) checkRouteTag(ctx context.Context, tx *sql.Tx, n 
 	return rows.Err()
 }
 
-func (s *PostgresNodeRegistry) saveNode(ctx context.Context, tx *sql.Tx, op registryMutation, n RegisteredNode, origin string, rev uint64) (RegisteredNode, error) {
-	var now any
-	if s.Now != nil {
-		now = s.Now().UTC()
-	}
+func (s *PostgresNodeRegistry) saveNode(ctx context.Context, tx *sql.Tx, op registryMutation, n RegisteredNode, origin string, rev uint64, now any) (RegisteredNode, error) {
 	var labels any = "{}"
 	if (op == registryRegister || op == registryRelabel) && len(n.Labels) != 0 {
 		data, err := json.Marshal(n.Labels)

@@ -72,7 +72,12 @@ func (s *Server) configureNodeRegistry(ctx context.Context) error {
 		Authorize: s.controllerPeer, ReservedIdentity: s.reservedStreamIdentity,
 		CheckRemoveAllowed: s.checkNodeRemoveAllowed,
 		OnMutation: func(ctx context.Context) {
-			_, _ = s.directory.PollOnce(ctx)
+			if _, err := s.directory.PollOnce(ctx); err != nil {
+				return
+			}
+			if err := s.refreshIdentity(ctx, nil); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Warn("identity refresh after node registry mutation failed", "error", err)
+			}
 		},
 	})
 	if err != nil {
@@ -95,21 +100,8 @@ func (s *Server) configureNodeRegistry(ctx context.Context) error {
 }
 
 func (s *Server) checkNodeRemoveAllowed(_ context.Context, reg RegisteredNode) error {
-	if reg.FencedIncarnation != "" && reg.FencedIncarnation == reg.Incarnation {
+	if reg.fenced() || s.cfg.NodeFailover.fencesIncarnation(reg.NodeID, reg.Incarnation) {
 		return nil
-	}
-	s.router.mu.RLock()
-	defer s.router.mu.RUnlock()
-	n := s.router.byID[reg.NodeID]
-	if n == nil || n.seen.IsZero() || time.Since(n.seen) >= s.router.lease {
-		return nil
-	}
-	// Do not use a projected fence from an earlier registry row, even if an
-	// operator removed the owner and then reused the incarnation string.
-	if s.directory != nil && n.info.Owner.Incarnation == reg.Incarnation && !n.registryFencedAt.IsZero() {
-		if snap := s.directory.current.Load(); snap != nil && snap.ByID[reg.NodeID].Revision == reg.Revision {
-			return nil
-		}
 	}
 	return ErrNodeRemoveRequiresFenceOrForce
 }
@@ -145,7 +137,7 @@ func (s *Server) applyNodeDirectory(ctx context.Context, snapshot NodeDirectoryS
 		}
 		delete(snapshot.ByID, id)
 		d.projectRegistryPolicy(n, row)
-		fenced := snapshot.FencedIncarnations[id] == n.info.Owner.Incarnation
+		fenced := row.fenced()
 		wasFenced := !n.registryFencedAt.IsZero()
 		if fenced != wasFenced {
 			n.registryFencedAt = time.Time{}
@@ -194,7 +186,7 @@ func (s *Server) applyNodeDirectory(ctx context.Context, snapshot NodeDirectoryS
 			Owner: owner, RouteTag: core.ExecutionRouteTag(row.NodeID, row.Incarnation, s.cfg.ClusterID),
 		}}
 		n.draining, n.policyVersion, n.overrides = row.draining, row.policyVersion, nodePolicyOverrides{row.httpPortPolicy, row.tieredDemotion}
-		if snapshot.FencedIncarnations[row.NodeID] == row.Incarnation {
+		if row.fenced() {
 			n.registryFencedAt = row.UpdatedAt
 		}
 		if err := d.install(n); err != nil {

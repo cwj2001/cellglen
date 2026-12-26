@@ -76,7 +76,7 @@ func (s *Server) inspectDrain(ctx context.Context, id string, static []core.Node
 	}
 	now := time.Now()
 	count := func(n *executionNode, draining, fenced bool) {
-		unavailable := draining || fenced || !n.schedulingReady() || n.seen.IsZero() || now.Sub(n.seen) >= d.lease
+		unavailable := draining || fenced || !d.schedulingReady(n) || n.seen.IsZero() || now.Sub(n.seen) >= d.lease
 		snap.TotalNodes++
 		if unavailable {
 			snap.UnavailableNodes++

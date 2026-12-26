@@ -149,8 +149,8 @@ func (d *executionRouter) setNodeTaints(taints map[string][]NodeTaint) {
 }
 
 // Keep taints out of the shared eligible set: tolerations are request-specific.
-func (n *executionNode) schedulingReady() bool {
-	if n.draining || !n.registryFencedAt.IsZero() || n.templateCatchup.replay || n.policyUnknown || n.policyDirectoryInvalid ||
+func (d *executionRouter) schedulingReady(n *executionNode) bool {
+	if n.draining || n.fenced(d.nodeFailover) || n.templateCatchup.replay || n.policyUnknown || n.policyDirectoryInvalid ||
 		n.info.PolicyVersion != n.policyVersion || !n.policyCustodyMatches(&n.info) {
 		return false
 	}
@@ -170,7 +170,7 @@ func (d *executionRouter) admits(n *executionNode) bool {
 
 // The caller holds router.mu, including when rechecking after a probe.
 func (d *executionRouter) allowsScheduling(n *executionNode, tolerations []Toleration) bool {
-	if !n.schedulingReady() {
+	if !d.schedulingReady(n) {
 		return false
 	}
 	taints := d.nodeTaints[n.config.ID]

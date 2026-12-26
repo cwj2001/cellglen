@@ -369,10 +369,8 @@ func (s *Server) controllerAuthorized(r *http.Request) bool {
 	return true
 }
 
-func (s *Server) isIncarnationFenced(nodeID, incarnation string) bool {
-	s.router.mu.RLock()
-	defer s.router.mu.RUnlock()
-	return s.isIncarnationFencedLocked(nodeID, incarnation, s.router.byID[nodeID])
+func (c *NodeFailoverConfig) fencesIncarnation(nodeID, incarnation string) bool {
+	return c != nil && incarnation != "" && c.FencedIncarnations[nodeID] == incarnation
 }
 
 // The caller holds s.router.mu and n is the current router entry for nodeID.
@@ -380,17 +378,29 @@ func (s *Server) isIncarnationFencedLocked(nodeID, incarnation string, n *execut
 	if nodeID == "" || incarnation == "" {
 		return false
 	}
+	if s.cfg.NodeFailover.fencesIncarnation(nodeID, incarnation) {
+		return true
+	}
+	if n != nil && n.info.Owner.Incarnation == incarnation {
+		// An ignored registry collision cannot fence a statically pinned owner.
+		return !n.registryFencedAt.IsZero()
+	}
 	if s.directory != nil {
 		// The watcher's published snapshot is immutable. Read just this key.
 		if snap := s.directory.current.Load(); snap != nil && snap.FencedIncarnations[nodeID] == incarnation {
 			return true
 		}
 	}
-	staticFence := s.cfg.NodeFailover != nil && s.cfg.NodeFailover.FencedIncarnations[nodeID] == incarnation
-	if n == nil || n.info.Owner.Incarnation != incarnation {
-		return staticFence
-	}
-	return !n.registryFencedAt.IsZero() || n.draining && staticFence
+	return false
+}
+
+func (s *Server) heartbeatTarget(h *core.NodeHeartbeat) (n *executionNode, matches, needsCapability, fenced bool) {
+	s.router.mu.RLock()
+	defer s.router.mu.RUnlock()
+	n = s.router.byID[h.ID]
+	matches = n != nil && h.Incarnation == n.info.Owner.Incarnation
+	fenced = s.isIncarnationFencedLocked(h.ID, h.Incarnation, n)
+	return n, matches, !fenced && matches && (!n.capabilityObserved || n.readyTemplatesChanged(h.ReadyTemplates)), fenced
 }
 
 func rejectFencedHeartbeat(w http.ResponseWriter, nodeID, incarnation string) {
@@ -426,21 +436,52 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	observability.MarkTraceAuthorized(r.Context())
 	// A heartbeat may announce a newly pulled template, but only Info on the
 	// pinned transport can establish its manifest identity and geometry.
-	s.router.mu.RLock()
-	node := s.router.byID[h.ID]
-	if s.isIncarnationFencedLocked(h.ID, h.Incarnation, node) {
-		s.router.mu.RUnlock()
+	node, matches, needsCapability, fenced := s.heartbeatTarget(&h.NodeHeartbeat)
+	checkedRetirement := false
+	checkRetirement := func() bool {
+		if checkedRetirement || s.directory == nil {
+			return false
+		}
+		checkedRetirement = true
+		ctx := r.Context()
+		if _, err := s.directory.PollOnce(ctx); err != nil {
+			reject(w, http.StatusServiceUnavailable, "node directory unavailable")
+			return true
+		}
+		retired, err := s.directory.cfg.Store.IsIncarnationTombstoned(ctx, h.ID, h.Incarnation)
+		if err != nil {
+			reject(w, http.StatusServiceUnavailable, "node registry unavailable")
+			return true
+		}
+		if retired {
+			rejectFencedHeartbeat(w, h.ID, h.Incarnation)
+		}
+		return retired
+	}
+	if !fenced && !matches {
+		if checkRetirement() {
+			return
+		}
+		node, _, needsCapability, fenced = s.heartbeatTarget(&h.NodeHeartbeat)
+	}
+	if fenced {
 		rejectFencedHeartbeat(w, h.ID, h.Incarnation)
 		return
 	}
-	needsCapability := node != nil && h.Incarnation == node.info.Owner.Incarnation &&
-		(!node.capabilityObserved || node.readyTemplatesChanged(h.ReadyTemplates))
-	s.router.mu.RUnlock()
+	rejectFence := func() bool {
+		_, matches, _, fenced := s.heartbeatTarget(&h.NodeHeartbeat)
+		if fenced {
+			rejectFencedHeartbeat(w, h.ID, h.Incarnation)
+			return true
+		}
+		return !matches && checkRetirement()
+	}
 	if needsCapability {
 		if err := s.refreshNodeCatalog(r.Context(), node, nil); err != nil {
-			if s.isIncarnationFenced(h.ID, h.Incarnation) {
-				rejectFencedHeartbeat(w, h.ID, h.Incarnation)
-			} else if errors.Is(err, nodeagent.ErrConflict) {
+			if rejectFence() {
+				return
+			}
+			if errors.Is(err, nodeagent.ErrConflict) {
 				reject(w, 409, "node capability ownership changed")
 			} else {
 				reject(w, 503, "node capabilities unavailable")
@@ -449,9 +490,9 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.router.observe(h.NodeHeartbeat, h.Conditions...); err != nil {
-		if errors.Is(err, errNodeFenced) || s.isIncarnationFenced(h.ID, h.Incarnation) {
+		if errors.Is(err, errNodeFenced) {
 			rejectFencedHeartbeat(w, h.ID, h.Incarnation)
-		} else {
+		} else if !rejectFence() {
 			reject(w, 409, "node heartbeat rejected")
 		}
 		return
@@ -469,7 +510,9 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	if n == nil || n != node {
 		s.router.mu.RUnlock()
-		reject(w, 409, "node ownership changed")
+		if !rejectFence() {
+			reject(w, 409, "node ownership changed")
+		}
 		return
 	}
 	out := s.nodeView(n)

@@ -81,10 +81,32 @@ func TestRegistryRejectsReservedHardwareLabelWrites(t *testing.T) {
 }
 
 func TestExactFencedHeartbeatRefusedWithoutCapabilityProbe(t *testing.T) {
+	for _, method := range []string{"registry", "static without drain"} {
+		t.Run(method, func(t *testing.T) {
+			exerciseExactFencedHeartbeat(t, method == "registry")
+		})
+	}
+}
+
+func exerciseExactFencedHeartbeat(t *testing.T, registry bool) {
+	t.Helper()
 	d, nodes := capacityTestRouter(t, 1)
 	n := nodes[0]
 	app := &Server{sandboxGateway: &sandboxGateway{router: d, cfg: Config{ClusterID: d.cluster, ControllerIdentity: "controller", Nodes: []core.NodeConfig{n.config}, ManagementBodyTimeoutSeconds: 2}}}
-	n.registryFencedAt = time.Now()
+	start, ok := d.beginObservation(n)
+	if !ok {
+		t.Fatal("could not start observation before fencing")
+	}
+	if registry {
+		n.registryFencedAt = time.Now()
+	} else {
+		app.cfg.NodeFailover = &NodeFailoverConfig{FencedIncarnations: map[string]string{n.config.ID: n.info.Owner.Incarnation}}
+		d.nodeFailover = app.cfg.NodeFailover
+	}
+	if d.recordObservation(n, n.service.(*capacityTestService).info, d.cluster, start) ||
+		d.admits(n) || !errors.Is(d.observe(n.heartbeat), errNodeFenced) {
+		t.Fatal("fenced owner stayed eligible or renewed its observation")
+	}
 	n.capabilityObserved = false
 	for _, tc := range []struct {
 		birth  string

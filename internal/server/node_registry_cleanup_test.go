@@ -1,14 +1,20 @@
 package server
 
 import (
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 )
 
 func cleanupController(t *testing.T, ca *controllerCA, configure func(*Server)) *controllerHTTPFixture {
@@ -89,21 +95,29 @@ func requireCleanupCode(t *testing.T, data []byte, code int, errorCode string) {
 	}
 }
 
-func TestDeleteRegisteredNodeGatedOnFenceInactiveOrForce(t *testing.T) {
+func TestDeleteRegisteredNodeRequiresExactFenceOrForce(t *testing.T) {
 	for _, tc := range []struct {
 		name, query, body string
-		seen              string
+		seen, staticFence string
 		fence             bool
+		status            int
 	}{
-		{name: "query revision and force", query: "?expectedRevision=%d&force=true", seen: "fresh"},
-		{name: "force query and body revision", query: "?force=true", body: `{"expectedRevision":%d}`, seen: "fresh"},
-		{name: "force and revision in body", body: `{"expectedRevision":%d,"force":true}`, seen: "fresh"},
-		{name: "fenced", query: "?expectedRevision=%d", seen: "fresh", fence: true},
-		{name: "lease expired", query: "?expectedRevision=%d&force=false", seen: "stale"},
-		{name: "never heartbeated", query: "?expectedRevision=%d"},
+		{name: "query revision and force", query: "?expectedRevision=%d&force=true", seen: "fresh", status: 204},
+		{name: "force query and body revision", query: "?force=true", body: `{"expectedRevision":%d}`, seen: "fresh", status: 204},
+		{name: "force and revision in body", body: `{"expectedRevision":%d,"force":true}`, seen: "fresh", status: 204},
+		{name: "registry fence", query: "?expectedRevision=%d", seen: "fresh", fence: true, status: 204},
+		{name: "static fence", query: "?expectedRevision=%d", seen: "fresh", staticFence: "boot-1", status: 204},
+		{name: "different static fence", query: "?expectedRevision=%d", staticFence: "other", status: 409},
+		{name: "lease fresh", query: "?expectedRevision=%d", seen: "fresh", status: 409},
+		{name: "lease expired", query: "?expectedRevision=%d&force=false", seen: "stale", status: 409},
+		{name: "never heartbeated", query: "?expectedRevision=%d", status: 409},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := cleanupController(t, newControllerCA(t), nil)
+			f := cleanupController(t, newControllerCA(t), func(s *Server) {
+				if tc.staticFence != "" {
+					s.cfg.NodeFailover = &NodeFailoverConfig{FencedIncarnations: map[string]string{"node-1": tc.staticFence}}
+				}
+			})
 			n := cleanupRegister(t, f, "node-1", "boot-1", "https://node.example", 0)
 			d := f.app.router
 			d.mu.Lock()
@@ -115,10 +129,6 @@ func TestDeleteRegisteredNodeGatedOnFenceInactiveOrForce(t *testing.T) {
 			}
 			d.mu.Unlock()
 			url := f.server.URL + "/internal/nodes/" + n.NodeID
-			if tc.seen == "fresh" {
-				data := cleanupRequest(t, f.admin, http.MethodDelete, url+fmt.Sprintf("?expectedRevision=%d&force=false", n.Revision), "", nil, http.StatusConflict)
-				requireCleanupCode(t, data, http.StatusConflict, "node_active_unfenced")
-			}
 			if tc.fence {
 				n = cleanupFence(t, f, n)
 			}
@@ -129,11 +139,70 @@ func TestDeleteRegisteredNodeGatedOnFenceInactiveOrForce(t *testing.T) {
 			if body != "" {
 				body = fmt.Sprintf(body, n.Revision)
 			}
-			cleanupRequest(t, f.admin, http.MethodDelete, url+query, body, nil, http.StatusNoContent)
+			data := cleanupRequest(t, f.admin, http.MethodDelete, url+query, body, nil, tc.status)
 			snap, ok := f.app.directory.Snapshot()
-			if !ok || snap.Revision != n.Revision+1 || len(snap.Nodes) != 0 || len(f.app.router.nodes()) != 0 {
-				t.Fatalf("removed owner retained after response: %+v", snap)
+			if tc.status == http.StatusConflict {
+				requireCleanupCode(t, data, http.StatusConflict, "node_active_unfenced")
+				if !ok || snap.Revision != n.Revision || len(snap.Nodes) != 1 || len(snap.RecentTombstones) != 0 {
+					t.Fatalf("refused removal changed ownership: %+v", snap)
+				}
+				return
+			}
+			if !ok || snap.Revision != n.Revision+1 || len(snap.Nodes) != 0 || len(f.app.router.nodes()) != 0 ||
+				len(snap.RecentTombstones) != 1 || snap.FencedIncarnations[n.NodeID] != n.Incarnation {
+				t.Fatalf("successful removal retained owner or lost fence: %+v", snap)
 			}
 		})
+	}
+}
+
+func TestRegistryRemovalImmediatelyPublishesSignedRevocation(t *testing.T) {
+	ca := newControllerCA(t)
+	pub, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "signer")
+	if err := os.WriteFile(path, key.Seed(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := cleanupController(t, ca, func(s *Server) {
+		s.cfg.StreamSigningKeyFile, s.cfg.StreamSigningKeyID = path, "default"
+		s.cfg.ControlPlaneURLs = []string{"https://controller.test"}
+		policy, err := openClusterPolicy(t.Context(), s.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = policy.Close() })
+		t.Cleanup(s.identityStream.close)
+		s.policy = policy
+		if err := s.refreshIdentity(t.Context(), &s.cfg); err != nil {
+			t.Fatal(err)
+		}
+	})
+	// This fixture has no identity refresh loop. The mutation must publish
+	// synchronously before the retired peer requests its revocation.
+	n := cleanupRegister(t, f, "node-1", "boot-1", "https://node.example", 0)
+	before := f.app.membership()
+	if before.DirectoryRevision != n.Revision || len(before.NodeDirectory) != 1 {
+		t.Fatalf("registered owner absent from signed directory: %+v", before)
+	}
+	cleanupRequest(t, f.admin, http.MethodDelete, f.server.URL+"/internal/nodes/"+n.NodeID+
+		fmt.Sprintf("?expectedRevision=%d&force=true", n.Revision), "", nil, http.StatusNoContent)
+	if head := f.app.membership(); head.DirectoryRevision != n.Revision+1 || head.FencedIncarnations[n.NodeID] != n.Incarnation {
+		t.Fatalf("removal replied before publishing the revocation: %+v", head)
+	}
+	client := controllerHTTPClient(t, ca.identity(t, n.NodeID), n.NodeID)
+	data := cleanupRequest(t, client, http.MethodGet, f.server.URL+"/internal/streams/identity", "", nil, http.StatusOK)
+	var after controlstreams.IdentityTopologySnapshot
+	if err := json.Unmarshal(data, &after); err != nil {
+		t.Fatal(err)
+	}
+	if err := after.Verify(map[string]string{"default": base64.StdEncoding.EncodeToString(pub)}, f.app.cfg.ClusterID); err != nil {
+		t.Fatal(err)
+	}
+	if after.Revision <= before.Revision || after.DirectoryRevision != n.Revision+1 ||
+		len(after.NodeDirectory) != 0 || after.FencedIncarnations[n.NodeID] != n.Incarnation {
+		t.Fatalf("retired owner did not receive its signed revocation: %+v", after)
 	}
 }

@@ -23,9 +23,7 @@ var errFencedDataTarget = errors.Join(nodeagent.ErrNotFound, &guestproxy.Error{
 // isNodeFencedLocked reports whether the current owner may serve data routes.
 // The caller holds s.router.mu.
 func (s *sandboxGateway) isNodeFencedLocked(n *executionNode) bool {
-	return !n.registryFencedAt.IsZero() ||
-		s.cfg.NodeFailover != nil && n.info.Owner.Incarnation != "" &&
-			s.cfg.NodeFailover.FencedIncarnations[n.config.ID] == n.info.Owner.Incarnation
+	return n.fenced(s.cfg.NodeFailover)
 }
 
 func (s *sandboxGateway) resolveDataTarget(id string) (datagateway.DataTarget, error) {

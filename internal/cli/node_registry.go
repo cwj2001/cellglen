@@ -28,7 +28,9 @@ Register requires the certificate common name to match ID. Use --revision
 with the node's current revision to update its registration. Taint effects are
 NoSchedule and PreferNoSchedule. Label and taint updates replace only their own
 fields; use --clear to remove all labels or taints, respectively.
-Remove requires a fenced node or an expired heartbeat lease unless --force is supplied.`
+Fence the current incarnation before removal, even if its lease expired.
+--force skips that check; it does not prove the host has stopped.
+Removed or replaced incarnations cannot be registered again.`
 
 func registryName(s string, limit int) bool {
 	return len(s) <= limit && identifier(s) && s[0] != '.' && s[0] != '_'

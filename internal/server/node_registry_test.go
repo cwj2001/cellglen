@@ -312,7 +312,11 @@ func exerciseRegistryCRUD(t *testing.T, a, b NodeRegistryStore) {
 	view(a, 8, "node")
 	checkErr(a.RemoveNode(ctx, "node", 6), nil)
 	view(b, 9)
-	row, err = b.RegisterNode(ctx, registryTestNode("node"))
+	_, err = b.RegisterNode(ctx, registryTestNode("node"))
+	checkErr(err, ErrNodeRegistryConflict)
+	fresh := registryTestNode("node")
+	fresh.Incarnation = "boot-3"
+	row, err = b.RegisterNode(ctx, fresh)
 	checkRow(row, err, 10)
 	row, err = a.UpdateNodeLabels(ctx, "node", 10, map[string]string{})
 	checkRow(row, err, 11)
@@ -475,14 +479,22 @@ func exerciseRegistryContention(t *testing.T, a, b NodeRegistryStore) {
 		readers.Go(func() {
 			var last uint64
 			for first := true; ; first = false {
-				nodes, rev, err := s.ListNodes(ctx)
+				nodes, recent, rev, err := s.ListNodeDirectory(ctx)
 				if first {
 					ready.Done()
 				}
 				// Each cycle inserts, replaces, relabels, fences, then removes.
-				if err != nil || rev < last || len(nodes) > 1 || (len(nodes) == 0) != (rev%5 == 0) ||
+				wantTombstones := int(rev/5) * 2
+				if rev%5 >= 2 {
+					wantTombstones++
+				}
+				if err != nil || rev < last || len(recent) != wantTombstones || len(nodes) > 1 || (len(nodes) == 0) != (rev%5 == 0) ||
 					(len(nodes) == 1 && (nodes[0].Revision != rev || (nodes[0].FencedIncarnation != "") != (rev%5 == 4))) {
-					t.Errorf("inconsistent snapshot after %d: %+v at %d, %v", last, nodes, rev, err)
+					t.Errorf("inconsistent snapshot after %d: nodes=%+v, retired=%+v at %d, %v", last, nodes, recent, rev, err)
+					return
+				}
+				if len(nodes) == 1 && slices.ContainsFunc(recent, func(t NodeFenceTombstone) bool { return t.Incarnation == nodes[0].Incarnation }) {
+					t.Errorf("active incarnation is also retired at %d: %+v, %+v", rev, nodes, recent)
 					return
 				}
 				last = rev
@@ -505,6 +517,11 @@ func exerciseRegistryContention(t *testing.T, a, b NodeRegistryStore) {
 			writers.Go(func() {
 				<-start
 				n := registryTestNode("node")
+				boot := 2
+				if step%5 == 1 {
+					boot = 1
+				}
+				n.Incarnation = fmt.Sprintf("boot-%d-%d", (step-1)/5, boot)
 				n.Labels["region"] = fmt.Sprintf("zone-%d", i)
 				switch step % 5 {
 				case 1, 2:
@@ -758,8 +775,12 @@ func TestNodeRegistryAPICRUDAndErrorCodes(t *testing.T) {
 	call("DELETE", "node-1?expectedRevision=8", "", 204)
 	call("DELETE", "node-1?expectedRevision=8", "", 404)
 	list(9, 0)
-	row("POST", "register", registryTestBody, 201, 10)
-	call("DELETE", "node-1", `{"expectedRevision":10}`, 204)
+	call("POST", "register", registryTestBody, 409)
+	fresh := strings.Replace(registryTestBody, "boot-1", "boot-2", 1)
+	row("POST", "register", fresh, 201, 10)
+	call("DELETE", "node-1", `{"expectedRevision":10}`, 409)
+	call("DELETE", "node-1", `{"expectedRevision":10,"force":true}`, 204)
+	call("POST", "register", fresh, 409)
 	list(11, 0)
 
 	api, err := NewNodeRegistryAPI(NodeRegistryAPIConfig{Store: NewInMemoryNodeRegistry(), MaxBodyBytes: 16, Authorize: func(*http.Request) bool { return true }})
@@ -786,8 +807,17 @@ func checkRegistrySnapshot(t *testing.T, snap NodeDirectorySnapshot, rev uint64,
 		t.Fatalf("incomplete snapshot at %d: %+v", rev, snap)
 	}
 	if region == "" {
-		if len(snap.Nodes)+len(snap.ByID)+len(snap.NodeLabels)+len(snap.FencedIncarnations)+len(snap.GatewayNodes) != 0 {
+		if len(snap.Nodes)+len(snap.ByID)+len(snap.NodeLabels)+len(snap.GatewayNodes) != 0 {
 			t.Fatalf("removed node remains in directory: %+v", snap)
+		}
+		if fence == "" {
+			if len(snap.RecentTombstones)+len(snap.FencedIncarnations) != 0 {
+				t.Fatalf("unexpected retired node: %+v", snap)
+			}
+		} else if snap.FencedIncarnations["node"] != fence || len(snap.RecentTombstones) != 1 ||
+			snap.RecentTombstones[0].NodeID != "node" || snap.RecentTombstones[0].Incarnation != fence ||
+			snap.RecentTombstones[0].FencedAt.IsZero() {
+			t.Fatalf("missing retired owner: %+v", snap)
 		}
 		return
 	}
@@ -882,7 +912,7 @@ func TestNodeDirectoryWatcherPollRevisionSkipAndStop(t *testing.T) {
 	if err := s.RemoveNode(ctx, "node", 3); err != nil {
 		t.Fatal(err)
 	}
-	poll(4, "", "")
+	poll(4, "", "boot-1")
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	if changed, err := w.PollOnce(canceled); changed || !errors.Is(err, context.Canceled) || len(reported) != 2 || !errors.Is(reported[1], context.Canceled) {
@@ -999,5 +1029,226 @@ func TestNodeDirectoryWatcherPostgresMultiControllerSync(t *testing.T) {
 	if err := a.RemoveNode(ctx, "node", 3); err != nil {
 		t.Fatal(err)
 	}
-	propagate(4, "", "")
+	propagate(4, "", "boot-1")
+}
+
+func TestNodeRegistryPostgresRetirementsRollbackAndSurviveReopen(t *testing.T) {
+	cfg := testpg.New(t)
+	ctx := t.Context()
+	now := registryTestTime()
+	clock := func() time.Time { return now }
+	a := openRegistryController(t, cfg, clock)
+	first, err := a.RegisterNode(ctx, registryTestNode("node"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := a.RegisterNode(ctx, registryTestNode("blocker"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := first
+	next.Incarnation, next.Address = "boot-2", blocker.Address
+	if _, err := a.RegisterNode(ctx, next); !errors.Is(err, ErrNodeRegistryConflict) {
+		t.Fatalf("conflicting replacement: %v", err)
+	}
+	if nodes, recent, rev, err := a.ListNodeDirectory(ctx); err != nil || rev != 2 || len(nodes) != 2 ||
+		nodes[1].Incarnation != first.Incarnation || len(recent) != 0 {
+		t.Fatalf("failed replacement made a partial transition: %+v, %+v at %d (%v)", nodes, recent, rev, err)
+	}
+	if retired, err := a.IsIncarnationTombstoned(ctx, first.NodeID, first.Incarnation); err != nil || retired {
+		t.Fatalf("failed replacement retired the live owner: %v, %v", retired, err)
+	}
+	// Hold a different controller between its node and tombstone queries.
+	// A replacement committed during that interval must not mix generations.
+	reading, release := make(chan struct{}), make(chan struct{})
+	reader := openRegistryController(t, cfg, func() time.Time {
+		close(reading)
+		<-release
+		return now
+	})
+	readResult := make(chan error, 1)
+	go func() {
+		nodes, recent, rev, err := reader.ListNodeDirectory(ctx)
+		if err == nil && (rev != 2 || len(nodes) != 2 || nodes[1].Incarnation != first.Incarnation || len(recent) != 0) {
+			err = fmt.Errorf("mixed directory generations: %+v, %+v at %d", nodes, recent, rev)
+		}
+		readResult <- err
+	}()
+	select {
+	case <-reading:
+	case err := <-readResult:
+		t.Fatalf("directory read did not reach the tombstone query: %v", err)
+	}
+	next.Address = first.Address
+	next, err = a.RegisterNode(ctx, next)
+	close(release)
+	if readErr := <-readResult; readErr != nil {
+		t.Fatal(readErr)
+	}
+	if err != nil || next.Revision != 3 {
+		t.Fatalf("replacement after rollback: %+v (%v)", next, err)
+	}
+	if err := a.RemoveNode(ctx, first.NodeID, first.Revision); !errors.Is(err, ErrNodeRegistryConflict) {
+		t.Fatalf("stale delete did not conflict: %v", err)
+	}
+	now = now.Add(time.Second)
+	if err := a.RemoveNode(ctx, next.NodeID, next.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	b := openRegistryController(t, cfg, clock)
+	nodes, recent, rev, err := b.ListNodeDirectory(ctx)
+	if err != nil || rev != 4 || len(nodes) != 1 || nodes[0].NodeID != blocker.NodeID ||
+		!slices.Equal(recent, []NodeFenceTombstone{
+			{next.NodeID, next.Incarnation, now.UTC()},
+			{first.NodeID, first.Incarnation, registryTestTime().UTC()},
+		}) {
+		t.Fatalf("retirements lost or misordered after reopen: %+v, %+v at %d (%v)", nodes, recent, rev, err)
+	}
+	now = now.Add(recentTombstoneWindow + time.Microsecond)
+	if _, recent, rev, err := b.ListNodeDirectory(ctx); err != nil || rev != 4 || len(recent) != 0 {
+		t.Fatalf("recent projection retained expired evidence: %+v at %d (%v)", recent, rev, err)
+	}
+	for _, n := range []RegisteredNode{first, next} {
+		if retired, err := b.IsIncarnationTombstoned(ctx, n.NodeID, n.Incarnation); err != nil || !retired {
+			t.Fatalf("aged incarnation %s lost exact evidence: %v, %v", n.Incarnation, retired, err)
+		}
+		n.Revision = 0
+		if _, err := b.RegisterNode(ctx, n); !errors.Is(err, ErrNodeRegistryConflict) {
+			t.Fatalf("aged incarnation %s reused: %v", n.Incarnation, err)
+		}
+	}
+	// Populate more recent evidence than a single wire projection may carry.
+	if _, err := b.db.ExecContext(ctx, `INSERT INTO `+b.tombstoneTable+` (node_id, incarnation, fenced_at)
+		SELECT 'bulk', 'boot-' || n, $1::timestamptz + (n * INTERVAL '1 second') FROM generate_series(1, $2::int) AS n`,
+		now.UTC(), recentTombstoneLimit+1); err != nil {
+		t.Fatal(err)
+	}
+	assertBoundedTombstones(t, b)
+}
+
+func TestNodeRegistryMemoryBoundsRecentTombstones(t *testing.T) {
+	now := registryTestTime()
+	s := &InMemoryNodeRegistry{Now: func() time.Time { return now }}
+	n := registryTestNode("bulk")
+	for i := 1; i <= recentTombstoneLimit+1; i++ {
+		n.Incarnation = fmt.Sprintf("boot-%d", i)
+		row, err := s.RegisterNode(t.Context(), n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RemoveNode(t.Context(), row.NodeID, row.Revision); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Second)
+	}
+	assertBoundedTombstones(t, s)
+}
+
+func assertBoundedTombstones(t *testing.T, s NodeRegistryStore) {
+	t.Helper()
+	_, recent, _, err := s.ListNodeDirectory(t.Context())
+	if err != nil || len(recent) != recentTombstoneLimit {
+		t.Fatalf("recent projection = %d entries (%v)", len(recent), err)
+	}
+	for i, entry := range recent {
+		if want := fmt.Sprintf("boot-%d", recentTombstoneLimit+1-i); entry.NodeID != "bulk" || entry.Incarnation != want {
+			t.Fatalf("entry %d = %+v, want %s in newest-first order", i, entry, want)
+		}
+	}
+	if retired, err := s.IsIncarnationTombstoned(t.Context(), "bulk", "boot-1"); err != nil || !retired {
+		t.Fatalf("truncated entry lost exact evidence: %v, %v", retired, err)
+	}
+	if retired, err := s.IsIncarnationTombstoned(t.Context(), "other", "boot-1"); err != nil || retired {
+		t.Fatalf("lookup was not keyed by node ID: %v, %v", retired, err)
+	}
+}
+
+func TestNodeDirectoryWatcherAgesTombstonesWithoutMutationAndTracksFreshness(t *testing.T) {
+	ctx := t.Context()
+	now := registryTestTime()
+	s := &InMemoryNodeRegistry{Now: func() time.Time { return now }}
+	var calls int
+	w, err := NewNodeDirectoryWatcher(NodeDirectoryWatcherConfig{Store: s, OnUpdate: func(_ context.Context, snap NodeDirectorySnapshot) error {
+		calls++
+		if len(snap.RecentTombstones) != 0 {
+			// A callback cannot erase current projection evidence.
+			snap.RecentTombstones[0].Incarnation = "modified"
+		}
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !w.stale(time.Now()) {
+		t.Fatal("never-polled directory is fresh")
+	}
+	first, err := s.RegisterNode(ctx, registryTestNode("node"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Incarnation = "boot-2"
+	second, err := s.RegisterNode(ctx, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poll := func() NodeDirectorySnapshot {
+		t.Helper()
+		if changed, err := w.PollOnce(ctx); err != nil || !changed {
+			t.Fatalf("directory did not change: %v, %v", changed, err)
+		}
+		snap, _ := w.Snapshot()
+		return snap
+	}
+	snap := poll()
+	if len(snap.RecentTombstones) != 1 || snap.RecentTombstones[0].Incarnation != "boot-1" || len(snap.FencedIncarnations) != 0 ||
+		len(snap.GatewayNodes) != 1 || snap.GatewayNodes[0].Incarnation != second.Incarnation {
+		t.Fatalf("retired owner overrode active owner: %+v", snap)
+	}
+	now = now.Add(time.Second)
+	fenced, err := s.FenceNodeIncarnation(ctx, second.NodeID, second.Incarnation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap := poll(); snap.FencedIncarnations[second.NodeID] != second.Incarnation || len(snap.GatewayNodes) != 0 {
+		t.Fatalf("retired owner overrode the active fence: %+v", snap)
+	}
+	if err := s.RemoveNode(ctx, fenced.NodeID, fenced.Revision); err != nil {
+		t.Fatal(err)
+	}
+	snap = poll()
+	if len(snap.RecentTombstones) != 2 || snap.RecentTombstones[0].Incarnation != second.Incarnation || snap.FencedIncarnations[second.NodeID] != second.Incarnation {
+		t.Fatalf("latest retirement missing from projection: %+v", snap)
+	}
+	snap.RecentTombstones[0].Incarnation = "modified"
+	if snapshot, _ := w.Snapshot(); snapshot.RecentTombstones[0].Incarnation != second.Incarnation {
+		t.Fatal("snapshot reader mutated published retirement")
+	}
+	now = now.Add(recentTombstoneWindow)
+	rev := snap.Revision
+	snap = poll()
+	if snap.Revision != rev || len(snap.RecentTombstones) != 1 || snap.FencedIncarnations[second.NodeID] != second.Incarnation {
+		t.Fatalf("projection did not age at the existing revision: %+v", snap)
+	}
+	now = now.Add(time.Nanosecond)
+	snap = poll()
+	if snap.Revision != rev || len(snap.RecentTombstones)+len(snap.FencedIncarnations) != 0 || calls != 3 {
+		t.Fatalf("expiry re-delivered the active directory or left a fence: %+v (%d deliveries)", snap, calls)
+	}
+	old := time.Now().Add(-time.Minute)
+	w.lastSuccess.Store(&old)
+	if !w.stale(time.Now()) {
+		t.Fatal("outdated successful poll is still fresh")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := w.PollOnce(canceled); !errors.Is(err, context.Canceled) || !w.stale(time.Now()) {
+		t.Fatalf("failed poll refreshed authority: %v", err)
+	}
+	if changed, err := w.PollOnce(ctx); err != nil || changed || w.stale(time.Now()) {
+		t.Fatalf("successful no-op poll did not refresh authority: %v, %v", changed, err)
+	}
 }

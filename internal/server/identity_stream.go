@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"math/rand/v2"
 	"net/http"
 	"slices"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/store"
 )
 
 type signedMembership struct {
@@ -33,6 +35,12 @@ type identityStream struct {
 	unsigned atomic.Pointer[controlstreams.IdentityTopologySnapshot]
 	signer   *streamSigner // Protected by mu, including private key destruction.
 	closed   bool
+
+	// A successful poll can age tombstones out without changing the store
+	// revision. Track that local generation as well as DirectoryRevision.
+	projected   *NodeDirectorySnapshot
+	ttl         time.Duration
+	renewMargin time.Duration
 }
 
 type streamSigner struct {
@@ -92,7 +100,16 @@ func (s *Server) controllerPeer(r *http.Request) bool {
 	return node == nil
 }
 
-func (s *Server) streamPeer(r *http.Request, directory bool) (string, bool) {
+type streamPeerMode uint8
+
+const (
+	peerFullIdentity streamPeerMode = iota
+	peerSlimDirectory
+	peerPolicyRead
+	peerActiveExecutionNode
+)
+
+func (s *Server) streamPeer(r *http.Request, mode streamPeerMode) (string, bool) {
 	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 {
 		return "", false
 	}
@@ -103,16 +120,46 @@ func (s *Server) streamPeer(r *http.Request, directory bool) (string, bool) {
 	}
 	id := cert.Subject.CommonName
 	if controlstreams.Matches(m.DataGatewayIdentities, cert) {
-		return id, true
+		switch mode {
+		case peerFullIdentity, peerSlimDirectory, peerPolicyRead:
+			return id, true
+		default:
+			return "", false
+		}
 	}
-	if directory || id == "" {
+	if mode == peerSlimDirectory || id == "" || id == s.cfg.ControllerIdentity || s.reservedStreamIdentity(id) {
 		return "", false
 	}
 	s.router.mu.RLock()
 	n := s.router.byID[id]
-	ok := n != nil && n.config.Address != "" && n.registryFencedAt.IsZero()
+	active := n != nil && n.config.Address != "" && !s.isNodeFencedLocked(n)
 	s.router.mu.RUnlock()
-	return id, ok
+	switch mode {
+	case peerPolicyRead, peerActiveExecutionNode:
+		return id, active
+	case peerFullIdentity:
+		// Revocation must still reach a fenced worker, even between the
+		// registry commit and the signed stream CAS. This is not authority
+		// to poll policy or obtain credentials.
+		if n != nil || s.cfg.NodeFailover != nil && s.cfg.NodeFailover.FencedIncarnations[id] != "" {
+			return id, true
+		}
+		if s.directory != nil {
+			if d := s.directory.current.Load(); d != nil {
+				for _, t := range d.RecentTombstones {
+					if t.NodeID == id && time.Since(t.FencedAt) <= recentTombstoneWindow {
+						return id, true
+					}
+				}
+				if d.Revision >= m.DirectoryRevision {
+					return id, d.ByID[id].FencedIncarnation != ""
+				}
+			}
+		}
+		return id, m.FencedIncarnations[id] != "" && time.Since(m.IssuedAt) <= recentTombstoneWindow
+	default:
+		return "", false
+	}
 }
 
 // ReadStreamSigningSeed loads an owned 0600 raw or base64 Ed25519 seed.
@@ -216,7 +263,13 @@ func (s *Server) reloadIdentity(ctx context.Context, cfg *Config, applyRoles boo
 	if !applyRoles {
 		cfg = nil
 	}
-	return s.refreshIdentityLocked(ctx, cfg, candidate)
+	err = s.refreshIdentityLocked(ctx, cfg, candidate)
+	if errors.Is(err, store.ErrConflict) {
+		// A competing bootstrap/renewal committed first. Re-evaluate the
+		// mounted roles and boot marker against its authenticated head.
+		return s.refreshIdentityLocked(ctx, cfg, candidate)
+	}
+	return err
 }
 
 // Membership has a distinct store, writer lock and wakeup channel. A slow or
@@ -227,16 +280,45 @@ func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
 		return s.reloadIdentity(ctx, cfg, true)
 	}
 	stream := &s.identityStream
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
-	if stream.signer == nil {
-		return nil
+	refresh := func() error {
+		stream.mu.Lock()
+		defer stream.mu.Unlock()
+		if stream.signer == nil {
+			return nil
+		}
+		return s.refreshIdentityLocked(ctx, nil, stream.signer)
 	}
-	return s.refreshIdentityLocked(ctx, nil, stream.signer)
+	err := refresh()
+	if !errors.Is(err, store.ErrConflict) {
+		return err
+	}
+	// Sync takes the same writer lock. Never recurse while holding it,
+	// and never let the winning renewal swallow a newer local fence.
+	if err := s.syncIdentityHead(ctx); err != nil {
+		return err
+	}
+	if s.directory != nil && s.directory.AppliedRevision() > s.membership().DirectoryRevision {
+		return refresh()
+	}
+	return nil
+}
+
+func (stream *identityStream) renewalDue(head controlstreams.IdentityTopologySnapshot, now time.Time) bool {
+	return head.ExpiresAt == nil || head.ExpiresAt.Sub(now) <= stream.renewMargin
 }
 
 func (s *Server) refreshIdentityLocked(ctx context.Context, cfg *Config, signer *streamSigner) error {
 	stream := &s.identityStream
+	if stream.renewMargin == 0 {
+		if stream.ttl == 0 {
+			stream.ttl = controlstreams.IdentitySnapshotTTL
+		}
+		if stream.ttl < 30*time.Second || stream.ttl > controlstreams.MaxIdentitySnapshotTTL {
+			return errors.New("invalid identity snapshot lifetime")
+		}
+		// Choose once per replica, not on each 250ms tick.
+		stream.renewMargin = stream.ttl/2 + rand.N(stream.ttl/10)
+	}
 	rotating := stream.signer != nil && signer != stream.signer
 	previous := stream.current.Load()
 	var directory *NodeDirectorySnapshot
@@ -247,8 +329,13 @@ func (s *Server) refreshIdentityLocked(ctx context.Context, cfg *Config, signer 
 	if directory != nil {
 		dirRev = directory.Revision
 	}
-	if cfg == nil && !rotating && previous != nil && previous.full.DirectoryRevision == dirRev {
+	now := time.Now()
+	if cfg == nil && !rotating && previous != nil && previous.full.DirectoryRevision == dirRev &&
+		stream.projected == directory && !stream.renewalDue(previous.full, now) {
 		return nil
+	}
+	if s.directory != nil && s.directory.stale(now) {
+		return errors.New("cannot sign a stale node directory")
 	}
 	stored, err := s.policy.db.IdentityHead(ctx, s.cfg.ClusterID)
 	if err != nil {
@@ -312,7 +399,7 @@ func (s *Server) refreshIdentityLocked(ctx context.Context, cfg *Config, signer 
 	}
 	// The previous signer may authenticate a stored head, never a new write.
 	next.SignerKeyID = signer.id
-	same := !rotating && stored.Revision != 0 && stored.DirectoryRevision == next.DirectoryRevision &&
+	same := !rotating && stored.Revision != 0 && !stream.renewalDue(stored, time.Now()) && stored.DirectoryRevision == next.DirectoryRevision &&
 		slices.Equal(stored.NodeDirectory, next.NodeDirectory) && maps.Equal(stored.FencedIncarnations, next.FencedIncarnations) &&
 		slices.Equal(stored.ControlPlaneURLs, next.ControlPlaneURLs) && slices.Equal(stored.ControllerIdentities, next.ControllerIdentities) &&
 		slices.Equal(stored.DataGatewayIdentities, next.DataGatewayIdentities) && slices.Equal(stored.RevokedSerials, next.RevokedSerials) &&
@@ -322,6 +409,11 @@ func (s *Server) refreshIdentityLocked(ctx context.Context, cfg *Config, signer 
 	} else {
 		next.Revision = stored.Revision + 1
 		next.IssuedAt = time.Now().UTC()
+		if s.directory != nil && s.directory.stale(next.IssuedAt) {
+			return errors.New("cannot sign a stale node directory")
+		}
+		exp := next.IssuedAt.Add(stream.ttl)
+		next.ExpiresAt = &exp
 		if err := next.Sign(signer.key); err != nil {
 			return err
 		}
@@ -334,23 +426,39 @@ func (s *Server) refreshIdentityLocked(ctx context.Context, cfg *Config, signer 
 	if err != nil {
 		return err
 	}
-	return stream.install(next, signer)
+	if err := stream.install(next, signer); err != nil {
+		return err
+	}
+	stream.projected = directory
+	return nil
 }
 
 func (s *Server) populateIdentityDirectory(next *controlstreams.IdentityTopologySnapshot, directory *NodeDirectorySnapshot, dirRev uint64) {
 	next.DirectoryRevision = dirRev
 	next.NodeDirectory = nil
 	next.FencedIncarnations = make(map[string]string)
-	if directory != nil {
-		maps.Copy(next.FencedIncarnations, directory.FencedIncarnations)
-	}
 	if s.cfg.NodeFailover != nil {
 		maps.Copy(next.FencedIncarnations, s.cfg.NodeFailover.FencedIncarnations)
+	}
+	if directory != nil {
+		maps.Copy(next.FencedIncarnations, directory.FencedIncarnations)
 	}
 	s.router.mu.RLock()
 	for _, n := range s.router.byID {
 		id, inc := n.config.ID, n.info.Owner.Incarnation
-		if n.config.Address == "" || inc == "" || !n.registryFencedAt.IsZero() || next.FencedIncarnations[id] == inc {
+		// applyNodeDirectory ignores registry rows that collide with a
+		// statically pinned node. Project the same authority here.
+		if !n.registered && directory != nil && directory.FencedIncarnations[id] != "" {
+			delete(next.FencedIncarnations, id)
+			if s.cfg.NodeFailover != nil && s.cfg.NodeFailover.FencedIncarnations[id] != "" {
+				next.FencedIncarnations[id] = s.cfg.NodeFailover.FencedIncarnations[id]
+			}
+		}
+		if s.isNodeFencedLocked(n) {
+			next.FencedIncarnations[id] = inc
+			continue
+		}
+		if n.config.Address == "" || inc == "" || next.FencedIncarnations[id] == inc {
 			continue
 		}
 		next.NodeDirectory = append(next.NodeDirectory, controlstreams.NodeDirectoryRow{NodeID: id, Identity: id, Incarnation: inc, URL: n.config.Address})
@@ -438,8 +546,11 @@ func (s *Server) directoryError(err error) {
 }
 
 func (s *Server) getIdentity(w http.ResponseWriter, r *http.Request) {
-	slim := r.URL.Path == "/internal/streams/node-directory"
-	if _, ok := s.streamPeer(r, slim); !ok {
+	mode := peerFullIdentity
+	if r.URL.Path == "/internal/streams/node-directory" {
+		mode = peerSlimDirectory
+	}
+	if _, ok := s.streamPeer(r, mode); !ok {
 		reject(w, 403, "stream certificate required")
 		return
 	}
@@ -460,17 +571,21 @@ func (s *Server) getIdentity(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.full.Revision <= since && (strings.HasSuffix(r.URL.Path, "/watch") || r.URL.Query().Get("watch") == "1") {
 		waitStream(r, p.changed)
-		if _, ok := s.streamPeer(r, slim); !ok {
+		if _, ok := s.streamPeer(r, mode); !ok {
 			reject(w, 403, "stream certificate required")
 			return
 		}
 		p = s.identityStream.current.Load()
 	}
+	if p.full.ExpiresAt != nil && !time.Now().Before(*p.full.ExpiresAt) {
+		reject(w, 503, "identity stream expired")
+		return
+	}
 	if p.full.Revision <= since {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	if slim {
+	if mode == peerSlimDirectory {
 		writeJSON(w, 200, p.directory)
 	} else {
 		writeJSON(w, 200, p.full)

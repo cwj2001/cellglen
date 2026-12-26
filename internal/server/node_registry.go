@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +31,7 @@ var (
 	ErrInvalidNodeRegistration        = errors.New("invalid node registration")
 	ErrRegisteredNodeNotFound         = errors.New("registered node not found")
 	ErrNodeRegistryConflict           = errors.New("node registry conflict")
-	ErrNodeRemoveRequiresFenceOrForce = errors.New("cannot remove active unfenced node; fence or stop heartbeats first, or pass ?force=true")
+	ErrNodeRemoveRequiresFenceOrForce = errors.New("cannot remove unfenced node; fence the incarnation first or pass ?force=true")
 	errRegistryRevisionExhausted      = errors.New("node registry revision exhausted")
 
 	registryIDPattern          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
@@ -173,6 +174,23 @@ func validateRegisteredNode(n RegisteredNode) (RegisteredNode, string, error) {
 	return n, origin, nil
 }
 
+// The Stream 1 projection is intentionally bounded in age and size. Exact
+// lookups retain authority over all retired incarnations indefinitely.
+const (
+	recentTombstoneWindow = 48 * time.Hour
+	recentTombstoneLimit  = 1024
+)
+
+type nodeIncarnation struct {
+	nodeID, incarnation string
+}
+
+// NodeFenceTombstone records retirement, not proof of native teardown.
+type NodeFenceTombstone struct {
+	NodeID, Incarnation string
+	FencedAt            time.Time
+}
+
 // NodeRegistryStore returns a cluster revision independent of the surviving
 // rows. A successful delete therefore invalidates directory snapshots too.
 type NodeRegistryStore interface {
@@ -182,6 +200,10 @@ type NodeRegistryStore interface {
 	FenceNodeIncarnation(ctx context.Context, nodeID, incarnation string) (RegisteredNode, error)
 	RemoveNode(ctx context.Context, nodeID string, expectedRevision uint64) error
 	ListNodes(ctx context.Context) ([]RegisteredNode, uint64, error)
+	// ListNodeDirectory reads nodes, recent tombstones and the revision from
+	// the same view. Tombstones are ordered newest first, with stable ties.
+	ListNodeDirectory(ctx context.Context) ([]RegisteredNode, []NodeFenceTombstone, uint64, error)
+	IsIncarnationTombstoned(ctx context.Context, nodeID, incarnation string) (bool, error)
 }
 
 // Both backends validate before acquiring their write lock, then make the same
@@ -273,15 +295,22 @@ func (op registryMutation) apply(current, n RegisteredNode) (RegisteredNode, boo
 	return current, true, nil
 }
 
-// InMemoryNodeRegistry is ready to use at its zero value. Configure Now and
-// ClusterID before use; an empty cluster ID disables route-tag checking.
+func (op registryMutation) retires(current, next RegisteredNode) bool {
+	return current.Revision != 0 && (op == registryRemove || op == registryRegister && current.Incarnation != next.Incarnation)
+}
+
+// InMemoryNodeRegistry is ready to use at its zero value. It is non-durable
+// and intended for development only; use PostgreSQL for durable fencing.
+// Configure Now and ClusterID before use; an empty cluster ID disables route-tag checking.
 type InMemoryNodeRegistry struct {
 	Now       func() time.Time
 	ClusterID string
 
-	mu       sync.RWMutex
-	nodes    map[string]memoryRegistryEntry
-	revision uint64
+	mu         sync.RWMutex
+	nodes      map[string]memoryRegistryEntry
+	tombstones map[nodeIncarnation]struct{}
+	recent     []NodeFenceTombstone // capped, sorted newest first
+	revision   uint64
 }
 
 type memoryRegistryEntry struct {
@@ -322,6 +351,11 @@ func (s *InMemoryNodeRegistry) write(ctx context.Context, op registryMutation, r
 	if err := ctx.Err(); err != nil {
 		return RegisteredNode{}, err
 	}
+	if op == registryRegister {
+		if _, retired := s.tombstones[nodeIncarnation{n.NodeID, n.Incarnation}]; retired {
+			return RegisteredNode{}, ErrNodeRegistryConflict
+		}
+	}
 	entry := s.nodes[n.NodeID]
 	n, changed, err := op.apply(entry.node, n)
 	if err != nil || !changed {
@@ -341,16 +375,16 @@ func (s *InMemoryNodeRegistry) write(ctx context.Context, op registryMutation, r
 	if s.revision == math.MaxInt64 {
 		return RegisteredNode{}, errRegistryRevisionExhausted
 	}
+	now := s.now()
+	if op.retires(entry.node, n) {
+		s.retire(NodeFenceTombstone{entry.node.NodeID, entry.node.Incarnation, now})
+	}
 	s.revision++
 	if op == registryRemove {
 		delete(s.nodes, n.NodeID)
 		return RegisteredNode{}, nil
 	}
-	now := s.Now
-	if now == nil {
-		now = time.Now
-	}
-	n.Revision, n.UpdatedAt = s.revision, now().UTC()
+	n.Revision, n.UpdatedAt = s.revision, now
 	entry.node = n
 	if s.nodes == nil {
 		s.nodes = make(map[string]memoryRegistryEntry)
@@ -359,20 +393,79 @@ func (s *InMemoryNodeRegistry) write(ctx context.Context, op registryMutation, r
 	return n.Clone(), nil
 }
 
+// The caller holds the registry write lock. Keep the bounded projection
+// ordered at retirement time so polling never scans the durable-key mirror.
+func (s *InMemoryNodeRegistry) retire(t NodeFenceTombstone) {
+	if s.tombstones == nil {
+		s.tombstones = make(map[nodeIncarnation]struct{})
+	}
+	s.tombstones[nodeIncarnation{t.NodeID, t.Incarnation}] = struct{}{}
+	i, _ := slices.BinarySearchFunc(s.recent, t, func(a, b NodeFenceTombstone) int {
+		if cmp := b.FencedAt.Compare(a.FencedAt); cmp != 0 {
+			return cmp
+		}
+		if cmp := strings.Compare(a.NodeID, b.NodeID); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.Incarnation, b.Incarnation)
+	})
+	if i == recentTombstoneLimit {
+		return
+	}
+	if len(s.recent) == recentTombstoneLimit {
+		copy(s.recent[i+1:], s.recent[i:])
+		s.recent[i] = t
+	} else {
+		s.recent = slices.Insert(s.recent, i, t)
+	}
+}
+
+func (s *InMemoryNodeRegistry) now() time.Time {
+	if s.Now != nil {
+		return s.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
 func (s *InMemoryNodeRegistry) ListNodes(ctx context.Context) ([]RegisteredNode, uint64, error) {
+	nodes, _, rev, err := s.list(ctx, false)
+	return nodes, rev, err
+}
+
+func (s *InMemoryNodeRegistry) ListNodeDirectory(ctx context.Context) ([]RegisteredNode, []NodeFenceTombstone, uint64, error) {
+	return s.list(ctx, true)
+}
+
+func (s *InMemoryNodeRegistry) list(ctx context.Context, directory bool) ([]RegisteredNode, []NodeFenceTombstone, uint64, error) {
 	s.mu.RLock()
 	if err := ctx.Err(); err != nil {
 		s.mu.RUnlock()
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	nodes := make([]RegisteredNode, 0, len(s.nodes))
 	for _, entry := range s.nodes {
 		nodes = append(nodes, entry.node.Clone())
 	}
+	var recent []NodeFenceTombstone
+	if directory && len(s.recent) != 0 {
+		cutoff := s.now().Add(-recentTombstoneWindow)
+		count := sort.Search(len(s.recent), func(i int) bool { return s.recent[i].FencedAt.Before(cutoff) })
+		recent = slices.Clone(s.recent[:count])
+	}
 	rev := s.revision
 	s.mu.RUnlock()
 	slices.SortFunc(nodes, func(a, b RegisteredNode) int { return strings.Compare(a.NodeID, b.NodeID) })
-	return nodes, rev, nil
+	return nodes, recent, rev, nil
+}
+
+func (s *InMemoryNodeRegistry) IsIncarnationTombstoned(ctx context.Context, nodeID, incarnation string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	_, retired := s.tombstones[nodeIncarnation{nodeID, incarnation}]
+	return retired, nil
 }
 
 type NodeRegistryAPIConfig struct {
@@ -458,7 +551,7 @@ func registryReply(w http.ResponseWriter, status int, result any, err error) {
 	case errors.Is(err, ErrNodeRegistryConflict):
 		reject(w, http.StatusConflict, ErrNodeRegistryConflict.Error())
 	case errors.Is(err, ErrNodeRemoveRequiresFenceOrForce):
-		rejectNodeCleanupConflict(w, "node_active_unfenced", "node is actively heartbeating and unfenced; fence the node first or pass ?force=true")
+		rejectNodeCleanupConflict(w, "node_active_unfenced", ErrNodeRemoveRequiresFenceOrForce.Error())
 	case err != nil:
 		reject(w, http.StatusServiceUnavailable, "node registry unavailable")
 	case status == http.StatusNoContent:
@@ -613,13 +706,18 @@ func (a *NodeRegistryAPI) remove(w http.ResponseWriter, r *http.Request) {
 		registryReply(w, 0, nil, ErrInvalidNodeRegistration)
 		return
 	}
-	if !force && a.cfg.CheckRemoveAllowed != nil {
+	if !force {
 		node, err := lookupRegisteredNode(ctx, a.cfg.Store, id)
-		if err == nil && node.Revision != req.ExpectedRevision {
-			err = ErrNodeRegistryConflict
-		}
 		if err == nil {
-			err = a.cfg.CheckRemoveAllowed(ctx, node)
+			switch {
+			case node.Revision != req.ExpectedRevision:
+				err = ErrNodeRegistryConflict
+			case node.fenced():
+			case a.cfg.CheckRemoveAllowed != nil:
+				err = a.cfg.CheckRemoveAllowed(ctx, node)
+			default:
+				err = ErrNodeRemoveRequiresFenceOrForce
+			}
 		}
 		if err != nil {
 			registryReply(w, 0, nil, err)
@@ -643,9 +741,14 @@ func lookupRegisteredNode(ctx context.Context, store NodeRegistryStore, id strin
 	return RegisteredNode{}, ErrRegisteredNodeNotFound
 }
 
+func (n RegisteredNode) fenced() bool {
+	return n.FencedIncarnation != "" && n.FencedIncarnation == n.Incarnation
+}
+
 type NodeDirectorySnapshot struct {
 	Revision           uint64
 	Nodes              []RegisteredNode
+	RecentTombstones   []NodeFenceTombstone
 	ByID               map[string]RegisteredNode
 	NodeLabels         map[string]map[string]string
 	NodeTaints         map[string][]NodeTaint `json:"nodeTaints,omitempty"`
@@ -653,11 +756,11 @@ type NodeDirectorySnapshot struct {
 	GatewayNodes       []datagateway.Node
 }
 
-func buildNodeDirectory(nodes []RegisteredNode, rev uint64) NodeDirectorySnapshot {
+func buildNodeDirectory(nodes []RegisteredNode, rev uint64, recent ...NodeFenceTombstone) NodeDirectorySnapshot {
 	s := NodeDirectorySnapshot{
 		Revision: rev, Nodes: make([]RegisteredNode, len(nodes)),
 		ByID: make(map[string]RegisteredNode, len(nodes)), NodeLabels: make(map[string]map[string]string, len(nodes)),
-		NodeTaints: make(map[string][]NodeTaint), FencedIncarnations: make(map[string]string),
+		NodeTaints:   make(map[string][]NodeTaint),
 		GatewayNodes: make([]datagateway.Node, 0, len(nodes)),
 	}
 	for i, n := range nodes {
@@ -667,14 +770,29 @@ func buildNodeDirectory(nodes []RegisteredNode, rev uint64) NodeDirectorySnapsho
 		if len(n.Taints) != 0 {
 			s.NodeTaints[n.NodeID] = slices.Clone(n.Taints)
 		}
-		if n.FencedIncarnation != "" {
-			s.FencedIncarnations[n.NodeID] = n.FencedIncarnation
-		}
-		if n.FencedIncarnation == "" || n.FencedIncarnation != n.Incarnation {
+		if !n.fenced() {
 			s.GatewayNodes = append(s.GatewayNodes, n.GatewayNode())
 		}
 	}
+	s.setTombstones(slices.Clone(recent))
 	return s
+}
+
+// Active rows take precedence, even when fenced. For an absent node, the
+// first tombstone in newest-first order is the only one the wire map can hold.
+func (s *NodeDirectorySnapshot) setTombstones(recent []NodeFenceTombstone) {
+	s.RecentTombstones = recent
+	s.FencedIncarnations = make(map[string]string)
+	for _, n := range s.Nodes {
+		if n.fenced() {
+			s.FencedIncarnations[n.NodeID] = n.Incarnation
+		}
+	}
+	for _, t := range recent {
+		if _, active := s.ByID[t.NodeID]; !active && s.FencedIncarnations[t.NodeID] == "" {
+			s.FencedIncarnations[t.NodeID] = t.Incarnation
+		}
+	}
 }
 
 type NodeDirectoryWatcherConfig struct {
@@ -693,6 +811,7 @@ type NodeDirectoryWatcher struct {
 	cfg                             NodeDirectoryWatcherConfig
 	pollMu                          sync.Mutex
 	current                         atomic.Pointer[NodeDirectorySnapshot]
+	lastSuccess                     atomic.Pointer[time.Time]
 	polls, applied, skipped, errors atomic.Uint64
 
 	loopMu sync.Mutex
@@ -731,7 +850,16 @@ func (w *NodeDirectoryWatcher) Snapshot() (NodeDirectorySnapshot, bool) {
 	if s == nil {
 		return NodeDirectorySnapshot{}, false
 	}
-	return buildNodeDirectory(s.Nodes, s.Revision), true
+	return buildNodeDirectory(s.Nodes, s.Revision, s.RecentTombstones...), true
+}
+
+func (w *NodeDirectoryWatcher) stale(now time.Time) bool {
+	last := w.lastSuccess.Load()
+	if last == nil {
+		return true
+	}
+	age := now.Sub(*last)
+	return age > 30*time.Second && age/2 > w.cfg.PollInterval
 }
 
 // PollOnce serializes delivery with publication. The pointer itself distinguishes
@@ -741,16 +869,30 @@ func (w *NodeDirectoryWatcher) PollOnce(ctx context.Context) (bool, error) {
 	defer w.pollMu.Unlock()
 	w.polls.Add(1)
 	pollCtx, cancel := context.WithTimeout(ctx, w.cfg.PollTimeout)
-	nodes, rev, err := w.cfg.Store.ListNodes(pollCtx)
+	nodes, recent, rev, err := w.cfg.Store.ListNodeDirectory(pollCtx)
 	cancel()
+	polledAt := time.Now()
 	if err == nil {
 		if current := w.current.Load(); current != nil && rev <= current.Revision {
+			if rev == current.Revision {
+				if !slices.Equal(recent, current.RecentTombstones) {
+					// Only the time-bounded projection changed; the active
+					// directory is immutable and needs no router re-apply.
+					next := *current
+					next.setTombstones(recent)
+					w.current.Store(&next)
+					w.lastSuccess.Store(&polledAt)
+					w.applied.Add(1)
+					return true, nil
+				}
+				w.lastSuccess.Store(&polledAt)
+			}
 			w.skipped.Add(1)
 			return false, nil
 		}
 		if w.cfg.OnUpdate != nil {
 			// A consumer may retain or modify its own copy, even on failure.
-			err = w.cfg.OnUpdate(ctx, buildNodeDirectory(nodes, rev))
+			err = w.cfg.OnUpdate(ctx, buildNodeDirectory(nodes, rev, recent...))
 		}
 	}
 	if err != nil {
@@ -760,8 +902,9 @@ func (w *NodeDirectoryWatcher) PollOnce(ctx context.Context) (bool, error) {
 		}
 		return false, err
 	}
-	snapshot := buildNodeDirectory(nodes, rev)
+	snapshot := buildNodeDirectory(nodes, rev, recent...)
 	w.current.Store(&snapshot)
+	w.lastSuccess.Store(&polledAt)
 	w.applied.Add(1)
 	return true, nil
 }

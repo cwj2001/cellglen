@@ -275,6 +275,7 @@ func TestControllerVolumeBootstrapRequiresUnfencedDirectoryEvidence(t *testing.T
 	}{
 		{"poll unavailable", 503, ""},
 		{"static fence without installed node", 409, nodeagent.ErrorCodeNodeIncarnationFenced},
+		{"static fence without drain", 409, nodeagent.ErrorCodeNodeIncarnationFenced},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ca := newControllerCA(t)
@@ -286,6 +287,9 @@ func TestControllerVolumeBootstrapRequiresUnfencedDirectoryEvidence(t *testing.T
 					s.cfg.NodeFailover = &NodeFailoverConfig{FencedIncarnations: map[string]string{"node-a": "boot-1"}}
 				}
 			})
+			if tc.name == "static fence without drain" {
+				cleanupRegister(t, f, "node-a", "boot-1", "https://node-a.example", 0)
+			}
 			client := controllerHTTPClient(t, ca.identity(t, "node-a"), "node-a")
 			headers := map[string]string{
 				nodeagent.HeaderNodeID: "node-a", nodeagent.HeaderIncarnation: "boot-1",

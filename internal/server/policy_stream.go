@@ -124,7 +124,7 @@ func (s *Server) pushPolicies(ctx context.Context) {
 		n := nodes[i]
 		s.router.mu.RLock()
 		id := n.config.ID
-		active := s.router.byID[id] == n && n.registryFencedAt.IsZero()
+		active := s.router.byID[id] == n && !s.isNodeFencedLocked(n)
 		s.router.mu.RUnlock()
 		if !active || ctx.Err() != nil || s.policyStream.current.Load() != snap {
 			return
@@ -235,7 +235,7 @@ func waitStream(r *http.Request, changed <-chan struct{}) {
 }
 
 func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.streamPeer(r, false)
+	id, ok := s.streamPeer(r, peerPolicyRead)
 	if !ok || id == "" || r.URL.Query().Get("nodeId") != id {
 		reject(w, 403, "own stream certificate required")
 		return
@@ -247,7 +247,7 @@ func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
 	p := s.policyStream.current.Load()
 	if p.revision <= since && r.URL.Query().Get("watch") == "1" {
 		waitStream(r, p.changed)
-		if _, ok := s.streamPeer(r, false); !ok {
+		if peer, ok := s.streamPeer(r, peerPolicyRead); !ok || peer != id {
 			reject(w, 403, "stream certificate required")
 			return
 		}

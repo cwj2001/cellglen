@@ -46,7 +46,8 @@ type capacityRequest struct {
 func (d *executionRouter) beginObservation(n *executionNode) (nodeObservationState, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if (d.byID[n.config.ID] != nil && d.byID[n.config.ID] != n) || n.observationGeneration == ^uint64(0) {
+	current := d.byID[n.config.ID]
+	if current != nil && (current != n || n.fenced(d.nodeFailover)) || n.observationGeneration == ^uint64(0) {
 		return nodeObservationState{}, false
 	}
 	n.observationGeneration++

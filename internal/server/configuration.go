@@ -16,6 +16,7 @@ import (
 func configurationRouter(cfg Config) *executionRouter {
 	d := newExecutionRouter(time.Duration(cfg.NodeLeaseSeconds) * time.Second)
 	d.placementProfile = cfg.PlacementProfile
+	d.nodeFailover = cfg.NodeFailover
 	d.setNodeTaints(cfg.NodeTaints)
 	if cfg.BurstPressure != nil {
 		d.burst = NewBurstPressureTracker(*cfg.BurstPressure)

@@ -162,7 +162,7 @@ func (s *Server) writeFleetDiagnosticMetrics(ctx context.Context, w io.Writer) e
 				if i >= len(nodes) {
 					return
 				}
-				observations[i].Summary = router.scrapeDiagnosticNode(collect, nodes[i])
+				observations[i].Summary = s.scrapeDiagnosticNode(collect, nodes[i])
 			}
 		})
 	}
@@ -172,7 +172,7 @@ func (s *Server) writeFleetDiagnosticMetrics(ctx context.Context, w io.Writer) e
 	router.mu.RLock()
 	kept := observations[:0]
 	for i, n := range nodes {
-		if router.byID[n.config.ID] != n || !n.registryFencedAt.IsZero() {
+		if router.byID[n.config.ID] != n || s.isNodeFencedLocked(n) {
 			continue
 		}
 		obs := observations[i]
@@ -186,11 +186,12 @@ func (s *Server) writeFleetDiagnosticMetrics(ctx context.Context, w io.Writer) e
 	return diagnostics.WriteFleetMetrics(w, kept)
 }
 
-func (d *executionRouter) scrapeDiagnosticNode(ctx context.Context, n *executionNode) *diagnostics.Node {
+func (s *Server) scrapeDiagnosticNode(ctx context.Context, n *executionNode) *diagnostics.Node {
+	d := s.router
 	d.mu.RLock()
 	reader, ok := n.service.(nodeagent.DiagnosticService)
 	owner := n.info.Owner
-	eligible := d.byID[n.config.ID] == n && n.registryFencedAt.IsZero() && n.capabilityObserved && n.info.Diagnostics
+	eligible := d.byID[n.config.ID] == n && !s.isNodeFencedLocked(n) && n.capabilityObserved && n.info.Diagnostics
 	d.mu.RUnlock()
 	if !ok || !eligible {
 		return nil
@@ -386,8 +387,9 @@ func (s *Server) diagnosticHandler(kind string) http.HandlerFunc {
 		// Lease/admission freshness never selects another execution owner.
 		s.router.mu.RLock()
 		observed, supported, owner, service := node.capabilityObserved, node.info.Diagnostics, node.info.Owner, node.service
+		active := s.router.byID[node.config.ID] == node && !s.isNodeFencedLocked(node)
 		s.router.mu.RUnlock()
-		if !observed {
+		if !observed || !active {
 			reject(w, 503, "diagnostics unavailable")
 			return
 		}
@@ -405,7 +407,10 @@ func (s *Server) diagnosticHandler(kind string) http.HandlerFunc {
 			diagnosticError(w, err)
 			return
 		}
-		if ctx.Err() != nil || result.Owner != owner || !nodeagent.ValidateDiagnosticResult(query, result) {
+		s.router.mu.RLock()
+		active = s.router.byID[node.config.ID] == node && !s.isNodeFencedLocked(node)
+		s.router.mu.RUnlock()
+		if !active || ctx.Err() != nil || result.Owner != owner || !nodeagent.ValidateDiagnosticResult(query, result) {
 			reject(w, 503, "diagnostics unavailable")
 			return
 		}
