@@ -210,7 +210,7 @@ func TestObjectSweepProtectsYoungInterruptedPublicationAndOldDeduplicatedChunks(
 	// Model the already-issued conditional request completing after the
 	// collector. This is not a new application commit using the old lease.
 	c.interrupt = false
-	requireOK(t, d.publish(ctx, pending, staged.stage.headETag))
+	requireOK(t, d.putHead(ctx, pending.head, staged.stage.headETag))
 	a = attachSweepVolume(t, m, v)
 	fresh, err := m.Stage(ctx, v.ID, a.FenceToken, t.TempDir())
 	requireOK(t, err)

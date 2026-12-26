@@ -23,15 +23,19 @@ const (
 	objectSweepMaxManifest = 32 << 20
 )
 
-// The exclusive mode is nonblocking and proves the parent is idle while the
-// object store is scanned. All production readers/publications take the shared
-// mode before validating their lease. A catalog without this contract must
-// not authorize GC (nor may absence in one catalog authorize bucket deletes).
+type objectAccess uint8
+
+const (
+	objectDirect  objectAccess = iota // shared barrier across direct image I/O
+	objectPublish                     // controller commits a node's prepared manifest
+	objectSweep                       // skip locked volumes rather than wait
+)
+
 type objectVolumeCatalog interface {
-	withObjectVolume(context.Context, string, bool, func(Volume, func() ([]Attachment, error)) error) error
+	withObjectVolume(context.Context, string, objectAccess, func(Volume, func() ([]Attachment, error)) error) error
 }
 
-func (s *PostgresStore) withObjectVolume(ctx context.Context, id string, sweep bool, run func(Volume, func() ([]Attachment, error)) error) error {
+func (s *PostgresStore) withObjectVolume(ctx context.Context, id string, access objectAccess, run func(Volume, func() ([]Attachment, error)) error) error {
 	// An object operation may outlast a lease's recorded expiry. Keep the
 	// parent locked from the lease check through the last object request.
 	conn, err := s.db.Conn(ctx)
@@ -53,7 +57,10 @@ func (s *PostgresStore) withObjectVolume(ctx context.Context, id string, sweep b
 		}
 	}()
 	lock := " FOR SHARE"
-	if sweep {
+	switch access {
+	case objectPublish:
+		lock = " FOR UPDATE"
+	case objectSweep:
 		lock = " FOR UPDATE SKIP LOCKED"
 	}
 	v, err := scanVolume(conn.QueryRowContext(ctx, `SELECT `+volumeColumns+` FROM `+s.catalog+` WHERE id=$1`+lock, id))
@@ -63,7 +70,7 @@ func (s *PostgresStore) withObjectVolume(ctx context.Context, id string, sweep b
 	return run(v, func() ([]Attachment, error) { return listVolumeAttachments(ctx, conn, id) })
 }
 
-func (s *SQLiteStore) withObjectVolume(ctx context.Context, id string, sweep bool, run func(Volume, func() ([]Attachment, error)) error) error {
+func (s *SQLiteStore) withObjectVolume(ctx context.Context, id string, access objectAccess, run func(Volume, func() ([]Attachment, error)) error) error {
 	// A file lock shared by all processes using this catalog avoids holding
 	// SQLite's single writer slot while reading/writing an entire image.
 	dir, err := openHostDir(s.objectLockDir, true)
@@ -84,7 +91,7 @@ func (s *SQLiteStore) withObjectVolume(ctx context.Context, id string, sweep boo
 	}
 	defer f.Close()
 	mode := unix.LOCK_SH | unix.LOCK_NB
-	if sweep {
+	if access == objectSweep {
 		mode = unix.LOCK_EX | unix.LOCK_NB
 	}
 	for {
@@ -98,7 +105,7 @@ func (s *SQLiteStore) withObjectVolume(ctx context.Context, id string, sweep boo
 		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
 			return err
 		}
-		if sweep {
+		if access == objectSweep {
 			return ErrVolumeBusy
 		}
 		timer := time.NewTimer(20 * time.Millisecond)
@@ -108,6 +115,25 @@ func (s *SQLiteStore) withObjectVolume(ctx context.Context, id string, sweep boo
 			return ctx.Err()
 		case <-timer.C:
 		}
+	}
+	if access == objectPublish {
+		// Only the broker's short commit needs a SQLite write reservation:
+		// the file lock excludes GC but does not serialize lease transitions.
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		v, err := s.loadVolume(ctx, tx, id, 0)
+		if err != nil {
+			return err
+		}
+		return run(v, func() ([]Attachment, error) { return listVolumeAttachments(ctx, tx, id) })
 	}
 	v, err := s.GetVolume(ctx, id)
 	if err != nil {
@@ -119,7 +145,7 @@ func (s *SQLiteStore) withObjectVolume(ctx context.Context, id string, sweep boo
 func (m *Manager) changeObjectImage(ctx context.Context, v Volume, change func(context.Context, Volume) error) error {
 	if _, object := m.driver.(*ObjectStoreDriver); object {
 		if catalog, ok := m.store.(objectVolumeCatalog); ok {
-			return catalog.withObjectVolume(ctx, v.ID, false, func(current Volume, _ func() ([]Attachment, error)) error {
+			return catalog.withObjectVolume(ctx, v.ID, objectDirect, func(current Volume, _ func() ([]Attachment, error)) error {
 				if current.Revision != v.Revision {
 					return ErrRevisionConflict
 				}
@@ -136,13 +162,11 @@ func (m *Manager) withObjectVolume(ctx context.Context, id string, run func(Volu
 	}
 	if _, object := m.driver.(*ObjectStoreDriver); object {
 		if catalog, ok := m.store.(objectVolumeCatalog); ok {
-			return catalog.withObjectVolume(ctx, id, false, run)
+			return catalog.withObjectVolume(ctx, id, objectDirect, run)
 		}
 		// A brokered catalog returns the volume and the authenticated
 		// node's bindings together. Do not cache authority between calls.
-		if broker, ok := m.store.(interface {
-			InspectNodeVolume(context.Context, string) (Volume, []Attachment, error)
-		}); ok {
+		if broker, ok := m.store.(ObjectBroker); ok {
 			v, bindings, err := broker.InspectNodeVolume(ctx, id)
 			if err != nil {
 				return err
@@ -216,7 +240,7 @@ func (m *Manager) sweepObjectBatch(ctx context.Context, d *ObjectStoreDriver, cu
 		}
 		after := cursor.object
 		cursor.object = ""
-		err := catalog.withObjectVolume(ctx, cursor.volumeID, true, func(v Volume, attachments func() ([]Attachment, error)) error {
+		err := catalog.withObjectVolume(ctx, cursor.volumeID, objectSweep, func(v Volume, attachments func() ([]Attachment, error)) error {
 			if v.State != VolumeStateAvailable {
 				return nil
 			}
@@ -277,18 +301,11 @@ func (d *ObjectStoreDriver) SweepOrphanedObjects(ctx context.Context, authority 
 		return "", 0, err
 	}
 	live := make(map[string]struct{}, len(m.Chunks))
-	last := int64(-1)
 	for _, chunk := range m.Chunks {
 		if err := ctx.Err(); err != nil {
 			return "", 0, err
 		}
-		if chunk.Index <= last || chunk.Index > (m.SizeBytes-1)/m.ChunkSize ||
-			chunk.BlobKey != prefix+"chunks/"+chunk.RawSHA256+".zst" || !objectSweepDigest(chunk.RawSHA256) ||
-			chunk.RawBytes != min(m.ChunkSize, m.SizeBytes-chunk.Index*m.ChunkSize) || chunk.CompressedBytes <= 0 || chunk.CompressedBytes > chunk.RawBytes*2+1024 {
-			return "", 0, ErrCorrupt
-		}
 		live[chunk.BlobKey] = struct{}{}
-		last = chunk.Index
 	}
 	client, ok := d.cfg.Client.(objectPageClient)
 	if !ok {
@@ -332,7 +349,7 @@ func (d *ObjectStoreDriver) SweepOrphanedObjects(ctx context.Context, authority 
 		}
 		name := strings.TrimPrefix(obj.Key, prefix)
 		if chunk, ok := strings.CutPrefix(name, "chunks/"); ok {
-			if digest, valid := strings.CutSuffix(chunk, ".zst"); !valid || !objectSweepDigest(digest) {
+			if digest, valid := strings.CutSuffix(chunk, ".zst"); !valid || !objectDigest(digest) {
 				continue
 			}
 			if _, ok := live[obj.Key]; ok {
@@ -362,7 +379,7 @@ func (d *ObjectStoreDriver) SweepOrphanedObjects(ctx context.Context, authority 
 	return next, deleted, ctx.Err()
 }
 
-func objectSweepDigest(digest string) bool {
+func objectDigest(digest string) bool {
 	var decoded [32]byte
 	if len(digest) != hex.EncodedLen(len(decoded)) {
 		return false
