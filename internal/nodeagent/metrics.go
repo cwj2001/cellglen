@@ -13,19 +13,14 @@ import (
 )
 
 func (a *Agent) closeTelemetry() error {
-	if a.otlp == nil && a.sandboxMetrics == nil {
+	metrics := a.runtimePolicy.sandboxMetrics.Swap(nil)
+	exporter := a.runtimePolicy.otlp.Swap(nil)
+	if exporter == nil && metrics == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	var err error
-	if a.sandboxMetrics != nil {
-		err = a.sandboxMetrics.Close(ctx)
-	}
-	if a.otlp != nil {
-		err = errors.Join(err, a.otlp.Close(ctx))
-	}
-	return err
+	return errors.Join(metrics.Close(ctx), exporter.Close(ctx))
 }
 
 // A scraper can use a distinct, metrics-only client certificate. Otherwise
@@ -35,7 +30,7 @@ func (a *Agent) canScrape(r *http.Request) bool {
 	if guestproxy.HasSelection(r) || guestproxy.HasUpgradeIntent(r) || r.Header.Values(HeaderPublicApp) != nil || r.URL.RawQuery != "" {
 		return false
 	}
-	if role := a.cfg.MetricsIdentity; role != "" && r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.PeerCertificates) > 0 && r.TLS.PeerCertificates[0].Subject.CommonName == role {
+	if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.PeerCertificates) > 0 && a.peerMatchesRole(r.TLS.PeerCertificates[0], roleMetrics) {
 		return true
 	}
 	_, ok := a.authorized(r, false)
@@ -60,7 +55,7 @@ func (a *Agent) serveMetrics(w http.ResponseWriter, r *http.Request) {
 	if m := a.REDMetrics(); m != nil && m.WritePrometheus(w) != nil {
 		panic(http.ErrAbortHandler)
 	}
-	if a.otlp != nil && a.otlp.WritePrometheus(w) != nil {
+	if a.runtimePolicy.otlp.Load().WritePrometheus(w) != nil {
 		panic(http.ErrAbortHandler)
 	}
 	if a.WriteRuntimeMetrics(r.Context(), w) != nil {
@@ -71,10 +66,8 @@ func (a *Agent) serveMetrics(w http.ResponseWriter, r *http.Request) {
 // WriteRuntimeMetrics supplies host-only families to both the standalone
 // node endpoint and the local controller. No per-sandbox lookup is needed.
 func (a *Agent) WriteRuntimeMetrics(ctx context.Context, w io.Writer) error {
-	if a.sandboxMetrics != nil {
-		if err := a.sandboxMetrics.WritePrometheus(w); err != nil {
-			return err
-		}
+	if err := a.runtimePolicy.sandboxMetrics.Load().WritePrometheus(w); err != nil {
+		return err
 	}
 	if audit := a.egressAudit; audit != nil && audit.store != nil {
 		if _, err := io.WriteString(w, egressaudit.RenderMetrics(audit.store.Snapshot())); err != nil {

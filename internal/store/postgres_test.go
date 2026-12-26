@@ -345,10 +345,13 @@ func TestPostgresFreshSchemaTables(t *testing.T) {
 		"cluster_nodes",
 		"cluster_policy_metadata",
 		"configuration_publications",
+		"identity_topology_stream",
 		"managed_template_names",
+		"managed_template_node_work",
 		"managed_templates",
 		"node_policy",
 		"node_policy_actions",
+		"policy_governance_stream",
 		"schema_version",
 	}
 	if strings.Join(got, ",") != strings.Join(want, ",") {

@@ -1,7 +1,6 @@
 package nodeagent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,8 +17,6 @@ import (
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sync/singleflight"
-	"io"
-	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -53,8 +50,6 @@ type Agent struct {
 	conditionSince               map[string]time.Time
 	eventSink                    atomic.Pointer[observability.AsyncEventSink]
 	ownsEventSink                bool // Guarded by mu.
-	otlp                         *observability.OTLPExporter
-	sandboxMetrics               *sandboxMetricsRuntime
 	redMetrics                   atomic.Pointer[observability.REDMetrics]
 	storageBindings              map[string]core.Storage
 	sharedFSMu                   sync.RWMutex    // Serializes reloads with full quiescence proofs; acquired before mu.
@@ -93,6 +88,8 @@ type Agent struct {
 	cancel                       context.CancelFunc
 	closeOnce                    sync.Once
 	closeErr                     error
+	streams                      *agentStreams
+	runtimePolicy                nodeRuntimePolicy
 	heartbeatTransport           *http.Transport
 	guestTransport               *guestTransport
 	expiryCancel                 context.CancelFunc
@@ -195,9 +192,10 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		}
 		hasCatalog = true
 	}
+	streams := newAgentStreams(c)
 	var t *http.Transport
 	if !local {
-		t, err = transport(c.TLS, c.ID, c.ControllerIdentity)
+		t, err = ControllerTransport(c.TLS, c.ID, streams.controllerMatches)
 		if err != nil {
 			return nil, err
 		}
@@ -224,6 +222,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		return nil, err
 	}
 	a := &Agent{cfg: c, engine: e, resources: r, journal: j, storageBindings: bindings, active: make(map[string]bool), restoreRefs: make(map[string]int), heartbeatTransport: t, guestTransport: newGuestTransport(c.MaxConcurrentGuestRequests), templates: templates, templateList: templateList, hasCatalog: hasCatalog}
+	a.streams = streams
 	a.cfg.DynamicRulesKey = nil // The agent retains only its private, wipeable copy.
 	a.sharedFSExports = c.sharedFSExports()
 	a.starts.init(c)
@@ -351,6 +350,10 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	}
 	storedBootID, currentBootID, err := a.loadBootIdentity(startup)
 	if err == nil {
+		// Restore the grant table before egress custody recovery.
+		err = a.restoreStreamGrants(startup)
+	}
+	if err == nil {
 		err = a.loadAuthority(startup)
 	}
 	if err != nil {
@@ -392,7 +395,9 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		err = a.persistBootID(startup, currentBootID)
 	}
 	if err == nil {
-		a.otlp, err = c.OTLP.Open("cellglen-node-agent")
+		var exporter *observability.OTLPExporter
+		exporter, err = c.OTLP.Open("cellglen-node-agent")
+		a.runtimePolicy.otlp.Store(exporter)
 	}
 	if err == nil {
 		err = a.startSandboxMetrics()
@@ -426,12 +431,12 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	}
 	a.wg.Go(a.listenControllerFence)
 	a.serviceMethods = serviceMethods{invoke: a.invoke, generate: a.newID, validatedInfo: true}
-	if d := a.tieredDemoter(); d != nil {
-		d.Start(a.lifeCtx)
+	if err := a.restoreStreamRuntime(); err != nil {
+		_ = a.Close()
+		return nil, err
 	}
-	if a.balloon != nil {
-		a.wg.Go(a.balloonLoop)
-	}
+	a.startRuntimeDemoter()
+	a.wg.Go(a.balloonLoop)
 	// A remote worker may own a local lease catalog, never the object prefix.
 	if m := a.volumeMgr; m != nil && a.ownsLocalVolumeCatalog {
 		a.wg.Go(func() { m.RunLeaseCleanup(ctx) })
@@ -550,7 +555,7 @@ func (a *Agent) syncREDMetrics() *observability.REDMetrics {
 
 func (a *Agent) Incarnation() string { return a.journal.incarnation }
 func (a *Agent) Handler() http.Handler {
-	return a.WithProbes(a.otlp.HTTPHandler(http.HandlerFunc(a.serveHTTP), false))
+	return a.WithProbes(http.HandlerFunc(a.serveTracedHTTP))
 }
 
 func scrubCommandSecrets(q *command) {
@@ -577,17 +582,8 @@ func (a *Agent) authorized(r *http.Request, data bool) (uint64, bool) {
 	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 {
 		return 0, false
 	}
-	role := r.TLS.PeerCertificates[0].Subject.CommonName
-	allowed := role != "" && role == a.cfg.ControllerIdentity
-	if data && !allowed {
-		for _, gateway := range a.cfg.DataGatewayIdentities {
-			if role == gateway {
-				allowed = true
-				break
-			}
-		}
-	}
-	if !allowed {
+	cert := r.TLS.PeerCertificates[0]
+	if !a.peerMatchesRole(cert, roleController) && !(data && a.peerMatchesRole(cert, roleDataGateway)) {
 		return 0, false
 	}
 	inc := one(r, HeaderIncarnation)
@@ -665,6 +661,9 @@ func (a *Agent) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		out.Owner = owner
+		if one(r, headerTemplateLoadStatus) != "1" {
+			out = legacyTemplateLoadStatus(out)
+		}
 		answer(w, out)
 		return
 	}
@@ -695,6 +694,9 @@ func (a *Agent) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	out.Owner = owner
 	if one(r, headerPlacementHint) != "1" {
 		out.PlacementHint = nil
+	}
+	if one(r, headerTemplateLoadStatus) != "1" {
+		out = legacyTemplateLoadStatus(out)
 	}
 	answer(w, out)
 }
@@ -727,6 +729,12 @@ func (a *Agent) dispatch(ctx context.Context, q command, o *core.ExecutionOwner)
 		if *o != expected || o.Generation == 0 {
 			return refused("owner_mismatch")
 		}
+	}
+	if q.Operation == "applyStreamPolicy" {
+		if !validCommand(q) || a.applyStreamPolicy(*q.StreamPolicy) != nil {
+			return refused("stream_policy_rejected")
+		}
+		return response{}
 	}
 	lifetime := a.lifeCtx
 	if q.Operation == "templateSync" && a.templateCtx != nil {
@@ -855,8 +863,8 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		guestproxy.PrepareStreamResponse(r.Context(), w, nil)
 		http.Error(w, "execution relay unavailable", 502)
 	}}
-	if a.otlp != nil && selection.GuestPort == core.EnvdPort && (selection.Path == "/exec" || selection.Path == "/process.Process/Start") {
-		a.otlp.TraceHandler("exec", proxy.ServeHTTP)(w, r)
+	if exporter := a.runtimePolicy.otlp.Load(); exporter != nil && selection.GuestPort == core.EnvdPort && (selection.Path == "/exec" || selection.Path == "/process.Process/Start") {
+		exporter.TraceHandler("exec", proxy.ServeHTTP)(w, r)
 		return
 	}
 	proxy.ServeHTTP(w, r)
@@ -866,34 +874,11 @@ func (a *Agent) heartbeat(ctx context.Context) {
 	if info.Info == nil {
 		return
 	}
-	b, err := json.Marshal(HeartbeatPayload{NodeHeartbeat: info.Info.Heartbeat, Conditions: info.Info.Conditions})
+	b, err := json.Marshal(HeartbeatPayload{NodeHeartbeat: info.Info.Heartbeat, Conditions: heartbeatWireConditions(info.Info.Conditions), StreamPolicy: a.streams.ack.Load()})
 	if err != nil || len(b) > 64<<10 {
 		return
 	}
-	u, _ := endpoint(a.cfg.ControlPlaneURL)
-	u.Path = "/internal/nodes/heartbeat"
-	ctx, cancel := context.WithTimeout(observability.WithUnsampledTrace(ctx), 10*time.Second)
-	defer cancel()
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(b))
-	if err != nil {
-		return
-	}
-	r.Header.Set("Content-Type", "application/json")
-	headers(r, a.cfg.ID, a.Incarnation(), a.cfg.ClusterID, 0)
-	client := http.Client{Transport: a.heartbeatTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, err := client.Do(r)
-	if err != nil {
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, 4096))
-	res.Body.Close()
-	if res.StatusCode == http.StatusOK {
-		if a.clearBootFenceVerification(ctx) {
-			slog.InfoContext(ctx, "node boot fence verification succeeded; admission reopened", "nodeID", a.cfg.ID)
-		}
-	} else if err == nil && parseHeartbeatFence(res.StatusCode, body, a.cfg.ID, a.Incarnation()) {
-		a.selfFenceNode(ErrorCodeNodeIncarnationFenced)
-	}
+	a.sendHeartbeat(observability.WithUnsampledTrace(ctx), b)
 }
 
 func (a *Agent) newHTTPServer() (*http.Server, error) {
@@ -924,6 +909,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	a.cancel = cancel
 	a.wg.Add(2) // Close cancels Run and joins both the HTTP drain and heartbeats.
+	a.watchStreams(ctx)
 	a.mu.Unlock()
 	defer a.wg.Done()
 	defer cancel()
@@ -985,6 +971,11 @@ func (a *Agent) Close() error {
 			a.cancel()
 		}
 		a.mu.Unlock()
+		// A generation prepared before closed was set may still be committing.
+		if a.streams != nil {
+			a.streams.policyMu.Lock()
+			a.streams.policyMu.Unlock()
+		}
 		if a.expiryWheel != nil {
 			a.expiryWheel.Stop()
 		}

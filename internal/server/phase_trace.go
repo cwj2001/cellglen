@@ -19,12 +19,13 @@ func withTraceEntry(r *http.Request, start time.Time) *http.Request {
 }
 
 func (s *sandboxGateway) traceRequest(w http.ResponseWriter, r *http.Request, name string) (http.ResponseWriter, *http.Request, *phasetrace.Recorder) {
-	breakdown := s.cfg.PhaseTrace && r.Header.Get(phaseTraceHeader) == "1"
+	breakdown := s.liveConfig().PhaseTrace && r.Header.Get(phaseTraceHeader) == "1"
 	limit := 16
-	if s.otlp != nil {
+	otlp := s.currentOTLP()
+	if otlp != nil {
 		limit = 256
 	}
-	rec := s.otlp.PhaseRecorder(r.Context(), name, limit, breakdown)
+	rec := otlp.PhaseRecorder(r.Context(), name, limit, breakdown)
 	if rec == nil {
 		return w, r, nil
 	}

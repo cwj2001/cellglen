@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -17,26 +18,31 @@ import (
 // Config configures the gateway's public listener, TLS identity, and owner
 // directory. Registry-backed deployments can supplement or replace static pins.
 type Config struct {
-	Listen                       string              `json:"listen"`
-	ManagementBodyTimeoutSeconds int                 `json:"managementBodyTimeoutSeconds,omitempty"`
-	SandboxDomain                string              `json:"sandboxDomain,omitempty"`
-	PublicAppPorts               []int               `json:"publicAppPorts,omitempty"`
-	AllowedWebSocketOrigins      []string            `json:"allowedWebSocketOrigins,omitempty"`
-	MaxConcurrentTCPTunnels      int                 `json:"maxConcurrentTCPTunnels,omitempty"`
-	MetricsAPIKeySHA256          string              `json:"metricsApiKeySha256,omitempty"`
-	MetricsTokenFile             string              `json:"metricsTokenFile,omitempty"`
-	PublicTLS                    PublicTLS           `json:"publicTls"`
-	TCPTLSListen                 string              `json:"tcpTlsListen,omitempty"`
-	TCPDomain                    string              `json:"tcpDomain,omitempty"`
-	TCPTLS                       *PublicTLS          `json:"tcpTls,omitempty"`
-	ClusterID                    string              `json:"clusterId"`
-	GatewayIdentity              string              `json:"gatewayIdentity"`
-	TLS                          nodeagent.TLSFiles  `json:"tls"`
-	Nodes                        []Node              `json:"nodes"`
-	PostgresDSNFile              string              `json:"postgresDsnFile,omitempty"`
-	PostgresSchema               string              `json:"postgresSchema,omitempty"`
-	PostgresTLSPolicy            string              `json:"postgresTlsPolicy,omitempty"`
-	NodeRegistry                 *NodeRegistryConfig `json:"nodeRegistry,omitempty"`
+	Listen                       string                        `json:"listen"`
+	ManagementBodyTimeoutSeconds int                           `json:"managementBodyTimeoutSeconds,omitempty"`
+	SandboxDomain                string                        `json:"sandboxDomain,omitempty"`
+	PublicAppPorts               []int                         `json:"publicAppPorts,omitempty"`
+	AllowedWebSocketOrigins      []string                      `json:"allowedWebSocketOrigins,omitempty"`
+	MaxConcurrentTCPTunnels      int                           `json:"maxConcurrentTCPTunnels,omitempty"`
+	MetricsAPIKeySHA256          string                        `json:"metricsApiKeySha256,omitempty"`
+	MetricsTokenFile             string                        `json:"metricsTokenFile,omitempty"`
+	PublicTLS                    PublicTLS                     `json:"publicTls"`
+	TCPTLSListen                 string                        `json:"tcpTlsListen,omitempty"`
+	TCPDomain                    string                        `json:"tcpDomain,omitempty"`
+	TCPTLS                       *PublicTLS                    `json:"tcpTls,omitempty"`
+	ClusterID                    string                        `json:"clusterId"`
+	GatewayIdentity              string                        `json:"gatewayIdentity"`
+	ControlPlaneURLs             []string                      `json:"controlPlaneUrls,omitempty"`
+	ControllerIdentities         []controlstreams.RoleIdentity `json:"controllerIdentities,omitempty"`
+	StreamVerifyKeys             map[string]string             `json:"streamVerifyKeys,omitempty"`
+	DirectoryMode                string                        `json:"directoryMode,omitempty"`
+	LKGDir                       string                        `json:"lkgDir,omitempty"`
+	TLS                          nodeagent.TLSFiles            `json:"tls"`
+	Nodes                        []Node                        `json:"nodes"`
+	PostgresDSNFile              string                        `json:"postgresDsnFile,omitempty"`
+	PostgresSchema               string                        `json:"postgresSchema,omitempty"`
+	PostgresTLSPolicy            string                        `json:"postgresTlsPolicy,omitempty"`
+	NodeRegistry                 *NodeRegistryConfig           `json:"nodeRegistry,omitempty"`
 }
 
 type NodeRegistryConfig struct {

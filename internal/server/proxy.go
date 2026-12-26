@@ -44,7 +44,7 @@ func (s *sandboxGateway) resolveDataTarget(id string) (datagateway.DataTarget, e
 }
 
 func (s *sandboxGateway) isDataRequest(r *http.Request) bool {
-	return guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, s.cfg.SandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r)
+	return guestproxy.HasSelection(r) || guestproxy.HasHostSelection(r, s.liveConfig().SandboxDomain) || guestproxy.IsTCPTunnelUpgrade(r)
 }
 
 func (s *sandboxGateway) initDataHandler() *datagateway.Handler {
@@ -152,7 +152,12 @@ func (s *Server) serveTCPTLSListener(ctx context.Context, listener net.Listener,
 	if h == nil {
 		h = s.initDataHandler()
 	}
-	return h.ServeTCPTLSListener(ctx, listener, cfg.domain, cfg.cert)
+	return h.ServeDynamicTCPTLSListener(ctx, listener, func() string {
+		if current := s.runtime.Load(); current != nil {
+			return current.cfg.TCPDomain
+		}
+		return cfg.domain
+	}, cfg.cert)
 }
 
 // Only pre-forwarding readiness refusals are retryable. Never add a retry
@@ -161,6 +166,9 @@ type targetResponseKey struct{}
 
 func (s *sandboxGateway) proxy(w http.ResponseWriter, r *http.Request) {
 	h := s.dataHandler.Load()
+	if current := s.runtime.Load(); current != nil {
+		h = current.data
+	}
 	if h == nil {
 		h = s.initDataHandler()
 	}

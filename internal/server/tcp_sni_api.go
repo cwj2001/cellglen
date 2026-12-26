@@ -28,7 +28,7 @@ func (s *Server) issueTCPEndpoint(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusBadRequest, "expected an application port and ttlSeconds in 10..3600")
 		return
 	}
-	domain, port, err := s.cfg.tcpAdvertisedEndpoint()
+	domain, port, err := s.liveConfig().tcpAdvertisedEndpoint()
 	if err != nil || port == 0 {
 		reject(w, http.StatusServiceUnavailable, "TCP TLS endpoint is not configured")
 		return

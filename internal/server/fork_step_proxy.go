@@ -104,13 +104,13 @@ func (s *sandboxGateway) forkStep(w http.ResponseWriter, r *http.Request) {
 		rewindReject(w, nodeagent.ErrRewindBackendUnavailable)
 		return
 	}
-	if s.eventSink != nil {
+	if sink := s.currentSink(); sink != nil {
 		// Every branch uses the source's pinned profile, including on a remote node.
 		event := creationEvent(proxy.forkSource)
 		for _, branch := range result.Branches {
 			if branch.SandboxID != "" {
 				event.SandboxID = branch.SandboxID
-				s.eventSink.Emit(event)
+				sink.Emit(event)
 			}
 		}
 	}

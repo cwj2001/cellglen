@@ -93,6 +93,7 @@ type AsyncSinkOptions struct {
 // AsyncEventSink forwards accepted events in order through one worker.
 type AsyncEventSink struct {
 	queue *batchQueue[RuntimeEvent]
+	file  *JSONLFileBackend
 }
 
 // NewAsyncEventSink starts a worker and takes ownership of backend.
@@ -113,7 +114,30 @@ func NewAsyncEventSink(backend Backend, opts AsyncSinkOptions) *AsyncEventSink {
 		}
 		return err
 	}
-	return &AsyncEventSink{queue: newBatchQueue(opts.QueueSize, opts.BatchSize, opts.FlushInterval, write, backend.Close)}
+	file, _ := backend.(*JSONLFileBackend)
+	return &AsyncEventSink{queue: newBatchQueue(opts.QueueSize, opts.BatchSize, opts.FlushInterval, write, backend.Close), file: file}
+}
+
+// PrepareJSONLReload creates a separate queue for the same pinned destination.
+// Both generations share one rotation owner while the previous queue drains.
+// The caller closes the replacement if it does not publish it.
+func (s *AsyncEventSink) PrepareJSONLReload(maxBytes int64, maxBackups int, opts AsyncSinkOptions) (*AsyncEventSink, func(), error) {
+	b := s.file
+	if b == nil {
+		return nil, nil, errors.New("event sink has no JSONL destination to reload")
+	}
+	b.mu.Lock()
+	if b.refs == 0 {
+		b.mu.Unlock()
+		return nil, nil, os.ErrClosed
+	}
+	b.refs++
+	b.mu.Unlock()
+	return NewAsyncEventSink(b, opts), func() {
+		b.mu.Lock()
+		b.maxBytes, b.maxBackups = maxBytes, maxBackups
+		b.mu.Unlock()
+	}, nil
 }
 
 // Emit queues a snapshot without waiting for space, shutdown, or the backend.
@@ -142,6 +166,7 @@ func (s *AsyncEventSink) Close(ctx context.Context) error { return s.queue.Close
 // JSONLFileBackend appends newline-delimited events to a rotating file.
 type JSONLFileBackend struct {
 	mu         sync.Mutex
+	refs       int
 	path       string
 	maxBytes   int64
 	maxBackups int
@@ -153,7 +178,7 @@ type JSONLFileBackend struct {
 // Nonpositive maxBytes disables rotation. Zero backups discards the old file's
 // contents on rotation. A single oversized record is never split.
 func NewJSONLFileBackend(path string, maxBytes int64, maxBackups int) (*JSONLFileBackend, error) {
-	b := &JSONLFileBackend{path: path, maxBytes: maxBytes, maxBackups: maxBackups}
+	b := &JSONLFileBackend{refs: 1, path: path, maxBytes: maxBytes, maxBackups: maxBackups}
 	if err := b.open(); err != nil {
 		return nil, err
 	}
@@ -238,7 +263,13 @@ func (b *JSONLFileBackend) rotate() error {
 func (b *JSONLFileBackend) Close() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.closeFile()
+	if b.refs != 0 {
+		b.refs--
+	}
+	if b.refs == 0 {
+		return b.closeFile()
+	}
+	return nil
 }
 
 func (b *JSONLFileBackend) closeFile() error {

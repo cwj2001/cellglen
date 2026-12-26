@@ -379,6 +379,7 @@ type NodeRegistryAPIConfig struct {
 	Store              NodeRegistryStore
 	ControllerIdentity string
 	Authorize          func(*http.Request) bool
+	ReservedIdentity   func(string) bool
 	MaxBodyBytes       int64
 	CheckRemoveAllowed func(context.Context, RegisteredNode) error
 	OnMutation         func(context.Context)
@@ -489,10 +490,13 @@ type registerNodeRequest struct {
 
 func (a *NodeRegistryAPI) register(w http.ResponseWriter, r *http.Request) {
 	var req registerNodeRequest
-	controller := a.cfg.ControllerIdentity
-	if !a.decode(w, r, &req) || (controller != "" && (req.NodeID == controller || req.Identity == controller)) ||
+	if !a.decode(w, r, &req) || a.reservedIdentity(req.NodeID) || a.reservedIdentity(req.Identity) ||
 		(req.Revision != 0 && req.ExpectedRevision != 0 && req.Revision != req.ExpectedRevision) {
 		reject(w, http.StatusBadRequest, ErrInvalidNodeRegistration.Error())
+		return
+	}
+	if err := ValidateNodeLabels(req.Labels); err != nil {
+		registryReply(w, 0, nil, fmt.Errorf("%w: %v", ErrInvalidNodeRegistration, err))
 		return
 	}
 	revision := max(req.Revision, req.ExpectedRevision)
@@ -507,6 +511,10 @@ func (a *NodeRegistryAPI) register(w http.ResponseWriter, r *http.Request) {
 	a.mutationReply(w, r, status, node, err)
 }
 
+func (a *NodeRegistryAPI) reservedIdentity(id string) bool {
+	return id != "" && (id == a.cfg.ControllerIdentity || a.cfg.ReservedIdentity != nil && a.cfg.ReservedIdentity(id))
+}
+
 func (a *NodeRegistryAPI) labels(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ExpectedRevision uint64            `json:"expectedRevision"`
@@ -514,6 +522,10 @@ func (a *NodeRegistryAPI) labels(w http.ResponseWriter, r *http.Request) {
 	}
 	if !a.decode(w, r, &req) || req.ExpectedRevision == 0 || req.Labels == nil {
 		reject(w, http.StatusBadRequest, "expectedRevision and labels required")
+		return
+	}
+	if err := ValidateNodeLabels(req.Labels); err != nil {
+		registryReply(w, 0, nil, fmt.Errorf("%w: %v", ErrInvalidNodeRegistration, err))
 		return
 	}
 	node, err := a.cfg.Store.UpdateNodeLabels(r.Context(), r.PathValue("id"), req.ExpectedRevision, req.Labels)

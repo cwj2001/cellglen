@@ -20,15 +20,25 @@ import (
 // ServeTCPTLSListener owns listener. The owner, not this TLS terminator,
 // authenticates the MAC and grants access to the live execution.
 func (g *Gateway) ServeTCPTLSListener(ctx context.Context, listener net.Listener) error {
-	return g.data.ServeTCPTLSListener(ctx, listener, g.tcpDomain, g.tcpCert)
+	return g.data.ServeDynamicTCPTLSListener(ctx, listener, func() string { return g.policy.Load().tcpDomain }, g.tcpCert)
 }
 
 // ServeTCPTLSListener shares the HTTP upgrade budget and owner routing with
 // the colocated controller as well as the standalone data gateway.
 func (h Handler) ServeTCPTLSListener(ctx context.Context, listener net.Listener, domain string, cert *core.CertReloader) error {
-	defer listener.Close()
 	domain, err := guestproxy.NormalizeSandboxDomain(domain)
-	if err != nil || domain == "" || cert == nil || h.invalid || h.tunnels == nil {
+	if err != nil || domain == "" {
+		listener.Close()
+		return errors.New("invalid TCP TLS listener configuration")
+	}
+	return h.ServeDynamicTCPTLSListener(ctx, listener, func() string { return domain }, cert)
+}
+
+// ServeDynamicTCPTLSListener reads the current domain at ClientHello time.
+// An unpublished domain rejects the handshake without stopping the listener.
+func (h Handler) ServeDynamicTCPTLSListener(ctx context.Context, listener net.Listener, domain func() string, cert *core.CertReloader) error {
+	defer listener.Close()
+	if domain == nil || cert == nil || h.invalid || h.tunnels == nil {
 		return errors.New("invalid TCP TLS listener configuration")
 	}
 	config := &tls.Config{
@@ -87,13 +97,13 @@ func (h Handler) ServeTCPTLSListener(ctx context.Context, listener net.Listener,
 	}
 }
 
-func (h Handler) handshakeTCP(ctx context.Context, conn net.Conn, domain string, config *tls.Config) (*tls.Conn, guestproxy.TCPSNIAuth, DataTarget, error) {
+func (h Handler) handshakeTCP(ctx context.Context, conn net.Conn, domain func() string, config *tls.Config) (*tls.Conn, guestproxy.TCPSNIAuth, DataTarget, error) {
 	var auth guestproxy.TCPSNIAuth
 	var node DataTarget
 	initial := config.Clone()
 	initial.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 		var err error
-		auth, err = guestproxy.ParseTCPSNIHost(hello.ServerName, domain, time.Now())
+		auth, err = guestproxy.ParseTCPSNIHost(hello.ServerName, domain(), time.Now())
 		if err != nil {
 			return nil, err
 		}

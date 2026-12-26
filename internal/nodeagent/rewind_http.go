@@ -119,7 +119,7 @@ func optionalStepHeader(r *http.Request, name, want string) bool {
 
 func (a *Agent) serveRewind(w http.ResponseWriter, r *http.Request) {
 	if !a.local && (r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 ||
-		a.cfg.ControllerIdentity == "" || r.TLS.PeerCertificates[0].Subject.CommonName != a.cfg.ControllerIdentity) ||
+		!a.peerMatchesRole(r.TLS.PeerCertificates[0], roleController)) ||
 		!optionalStepHeader(r, HeaderNodeID, a.cfg.ID) || !optionalStepHeader(r, HeaderClusterID, a.cfg.ClusterID) ||
 		!optionalStepHeader(r, HeaderIncarnation, a.Incarnation()) {
 		writeStepError(w, ErrDenied)

@@ -1,0 +1,356 @@
+package controlstreams
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/configjson"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
+)
+
+// Decoder extensions are observational only. Never silently drop a host path
+// before validating a policy (including one received from a newer controller).
+func checkFields(d *json.Decoder, depth int) error {
+	if depth > 32 {
+		return errors.New("excessive policy nesting")
+	}
+	t, err := d.Token()
+	if err != nil {
+		return err
+	}
+	switch t {
+	case json.Delim('{'):
+		seen := make(map[string]bool)
+		for d.More() {
+			t, err := d.Token()
+			if err != nil {
+				return err
+			}
+			k := strings.ToLower(t.(string))
+			if seen[k] || strings.HasSuffix(k, "file") || strings.HasSuffix(k, "path") || strings.HasSuffix(k, "dir") || k == "cgrouproot" || k == "headers" || k == "secret" {
+				return errors.New("duplicate or host-only policy field")
+			}
+			seen[k] = true
+			if err := checkFields(d, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err = d.Token()
+	case json.Delim('['):
+		for d.More() {
+			if err := checkFields(d, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err = d.Token()
+	}
+	return err
+}
+
+// DecodePolicy is strict at operator ingress. Wire and disk readers may accept
+// additive fields but must enforce the same deny list and envelope grammar.
+func DecodePolicy(raw []byte, strict bool) (PolicyBundle, error) {
+	var p PolicyBundle
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if err := checkFields(d, 0); err != nil {
+		return p, err
+	}
+	d = json.NewDecoder(bytes.NewReader(raw))
+	if strict {
+		d.DisallowUnknownFields()
+	}
+	type fields PolicyBundle
+	if d.Decode((*fields)(&p)) != nil || d.Decode(new(any)) != io.EOF {
+		return p, errors.New("invalid policy JSON")
+	}
+	return p, nil
+}
+
+func (p *PolicyBundle) UnmarshalJSON(raw []byte) error {
+	next, err := DecodePolicy(raw, false)
+	if err == nil {
+		*p = next
+	}
+	return err
+}
+
+func (p PolicyBundle) Routes() []egressbroker.CredentialRouteConfig {
+	out := make([]egressbroker.CredentialRouteConfig, len(p.EgressBrokerRoutes))
+	for i, r := range p.EgressBrokerRoutes {
+		out[i] = egressbroker.CredentialRouteConfig{
+			Name: r.Name, Origin: r.Origin, Secretless: r.Secretless, SecretRef: r.SecretRef,
+			HeaderName: r.HeaderName, HeaderPrefix: r.HeaderPrefix, EnvVar: r.EnvVar,
+			RequirePlaceholder: r.RequirePlaceholder, AllowedMethods: r.AllowedMethods,
+			AllowedPathPrefixes: r.AllowedPathPrefixes, CAPEM: r.CAPEM,
+			AllowPrivateUpstream: r.AllowPrivateUpstream, AllowedPrivateCIDRs: r.AllowedPrivateCIDRs,
+		}
+	}
+	return out
+}
+
+func (s PolicyScope) Valid() bool {
+	switch s.Kind {
+	case ScopeCluster:
+		return s.NodeID == "" && len(s.Selector) == 0
+	case ScopeNode:
+		return name.MatchString(s.NodeID) && len(s.Selector) == 0
+	case ScopeCanary:
+		if s.NodeID != "" || len(s.Selector) == 0 || len(s.Selector) > 64 {
+			return false
+		}
+		for k, v := range s.Selector {
+			if k == "" || v == "" || len(k) > 253 || len(v) > 128 || strings.ContainsAny(k+v, "\x00\n\r") {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (s PolicyScope) Matches(id string, labels map[string]string) bool {
+	switch s.Kind {
+	case ScopeCluster:
+		return true
+	case ScopeNode:
+		return s.NodeID == id
+	case ScopeCanary:
+		for k, v := range s.Selector {
+			if labels[k] != v {
+				return false
+			}
+		}
+		return len(s.Selector) > 0
+	}
+	return false
+}
+
+func ValidatePolicy(p PolicyBundle) error {
+	if p.SchemaVersion != 1 || p.ClusterID == "" || p.Revision == 0 || p.ParentRevision >= p.Revision || !p.Scope.Valid() {
+		return errors.New("invalid policy envelope")
+	}
+	if d := p.DataPlane; d != nil {
+		if d.SandboxDomain != nil {
+			if _, err := guestproxy.NormalizeSandboxDomain(*d.SandboxDomain); err != nil {
+				return err
+			}
+		}
+		if d.TCPDomain != nil {
+			if domain, err := guestproxy.NormalizeSandboxDomain(*d.TCPDomain); err != nil || len(domain) > 189 {
+				return errors.New("invalid TCP domain")
+			}
+		}
+		if _, err := guestproxy.NormalizePublicAppPorts(d.PublicAppPorts); err != nil {
+			return err
+		}
+		for _, origin := range d.AllowedWebSocketOrigins {
+			if origin == "" || guestproxy.ValidateWebSocketOrigin(origin, []string{origin}, "") != nil {
+				return errors.New("invalid WebSocket origin")
+			}
+		}
+		seen := make(map[string]bool, len(d.StorageBindings))
+		for _, b := range d.StorageBindings {
+			if !name.MatchString(b.ID) || seen[b.ID] || len(b.Label) > 128 || strings.ContainsAny(b.Label, "/\\\x00\n\r") {
+				return errors.New("invalid storage binding metadata")
+			}
+			seen[b.ID] = true
+		}
+	}
+	for _, r := range p.EgressBrokerRoutes {
+		if r.Secretless && r.SecretRef != "" || !r.Secretless && !name.MatchString(r.SecretRef) {
+			return errors.New("invalid route credential reference")
+		}
+	}
+	if len(p.EgressBrokerRoutes) != 0 {
+		if err := egressbroker.ValidateStreamRoutes(p.Routes()); err != nil {
+			return err
+		}
+	}
+	if g := p.Governance; g != nil {
+		outside := func(n *int, lo, hi int) bool { return n != nil && (*n < lo || *n > hi) }
+		if outside(g.MaxConcurrentCreates, 0, 4096) || outside(g.MaxInstances, 1, 1<<30) || outside(g.MaxAsyncQueued, 0, 4096) || outside(g.MaxConcurrentGuestRequests, 0, 1<<20) || outside(g.AutoPauseRetentionSeconds, 0, 1<<33) || outside(g.DefaultTimeoutSeconds, 1, 86400) || outside(g.MaxTimeoutSeconds, 1, 86400) || g.MaxTimeoutSeconds != nil && g.DefaultTimeoutSeconds != nil && *g.MaxTimeoutSeconds < *g.DefaultTimeoutSeconds {
+			return errors.New("invalid governance limits")
+		}
+		if err := validateAdmission(g); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Nodes also check controller admission settings, without importing server or
+// constructing controller-side limiters. Durations retain the local JSON grammar.
+func validateAdmission(g *GovernancePolicy) error {
+	if len(g.WriteGuard) > 0 && string(g.WriteGuard) != "null" {
+		var mode string
+		var concurrent, burst, window, samples, low, initial, high int
+		var rate float64
+		var latency, cooldown, rtt time.Duration
+		err := configjson.DecodeFields(g.WriteGuard, map[string]any{"mode": &mode, "maxConcurrentWrites": &concurrent, "writesPerSecond": &rate, "burst": &burst, "maxStoreWriteLatency": &latency, "latencyWindowSize": &window, "minLatencySamples": &samples, "latencyOpenDuration": &cooldown, "minLimit": &low, "initialLimit": &initial, "maxLimit": &high, "targetRTT": &rtt})
+		if err != nil || mode != "" && mode != "static" && mode != "aimd" || min(concurrent, burst, window, samples, low, initial, high) < 0 || window > 1<<20 || rate < 0 || min(latency, cooldown, rtt) < 0 || window > 0 && samples > window || high > 0 && max(low, initial) > high || initial > 0 && initial < low || mode != "aimd" && (low != 0 || initial != 0 || high != 0 || rtt != 0) {
+			return errors.New("invalid write guard")
+		}
+	}
+	if len(g.BurstPressure) > 0 && string(g.BurstPressure) != "null" {
+		var low, high, penalty int
+		var rate, ceiling float64
+		var halfLife, idle time.Duration
+		err := configjson.DecodeFields(g.BurstPressure, map[string]any{"softInFlight": &low, "hardInFlight": &high, "maxPenaltyBps": &penalty, "rateHalfLife": &halfLife, "softRatePerSec": &rate, "hardRatePerSec": &ceiling, "idleEvictAfter": &idle})
+		if err != nil || min(low, high, penalty) < 0 || penalty > 10000 || min(rate, ceiling) < 0 || min(halfLife, idle) < 0 || high > 0 && low >= high || ceiling > 0 && rate >= ceiling {
+			return errors.New("invalid burst pressure")
+		}
+	}
+	return nil
+}
+
+// Heads keeps one full declaration per scope. Within a layer the newest
+// matching declaration wins; an explicit [] clears an inherited grant.
+type Heads map[string]PolicyBundle
+
+func (h Heads) Put(p PolicyBundle) {
+	key, _ := json.Marshal(p.Scope)
+	h[string(key)] = p
+}
+
+func (h Heads) Effective(id string, labels map[string]string) PolicyBundle {
+	var latest PolicyBundle
+	var matches []PolicyBundle
+	for _, p := range h {
+		if p.Revision > latest.Revision {
+			latest = p
+		}
+		if p.Scope.Matches(id, labels) {
+			matches = append(matches, p)
+		}
+	}
+	slices.SortFunc(matches, func(a, b PolicyBundle) int {
+		layer := func(s PolicyScope) int {
+			switch s.Kind {
+			case ScopeCluster:
+				return 0
+			case ScopeCanary:
+				return 1
+			}
+			return 2
+		}
+		if d := layer(a.Scope) - layer(b.Scope); d != 0 {
+			return d
+		}
+		if a.Revision < b.Revision {
+			return -1
+		}
+		if a.Revision > b.Revision {
+			return 1
+		}
+		return 0
+	})
+	var out PolicyBundle
+	for _, p := range matches {
+		if p.EgressBrokerRoutes != nil {
+			out.EgressBrokerRoutes = p.EgressBrokerRoutes
+		}
+		if d := p.DataPlane; d != nil {
+			if out.DataPlane == nil {
+				out.DataPlane = new(DataPlanePolicy)
+			}
+			x := out.DataPlane
+			if d.SandboxDomain != nil {
+				x.SandboxDomain = d.SandboxDomain
+			}
+			if d.TCPDomain != nil {
+				x.TCPDomain = d.TCPDomain
+			}
+			if d.PublicAppPorts != nil {
+				x.PublicAppPorts = d.PublicAppPorts
+			}
+			if d.AllowedWebSocketOrigins != nil {
+				x.AllowedWebSocketOrigins = d.AllowedWebSocketOrigins
+			}
+			if d.StorageBindings != nil {
+				x.StorageBindings = d.StorageBindings
+			}
+		}
+		if g := p.Governance; g != nil {
+			if out.Governance == nil {
+				out.Governance = new(GovernancePolicy)
+			}
+			x := out.Governance
+			if g.WriteGuard != nil {
+				x.WriteGuard = g.WriteGuard
+			}
+			if g.BurstPressure != nil {
+				x.BurstPressure = g.BurstPressure
+			}
+			if g.MaxConcurrentCreates != nil {
+				x.MaxConcurrentCreates = g.MaxConcurrentCreates
+			}
+			if g.MaxInstances != nil {
+				x.MaxInstances = g.MaxInstances
+			}
+			if g.MaxAsyncQueued != nil {
+				x.MaxAsyncQueued = g.MaxAsyncQueued
+			}
+			if g.DefaultTimeoutSeconds != nil {
+				x.DefaultTimeoutSeconds = g.DefaultTimeoutSeconds
+			}
+			if g.MaxTimeoutSeconds != nil {
+				x.MaxTimeoutSeconds = g.MaxTimeoutSeconds
+			}
+			if g.StartupOverflow != nil {
+				x.StartupOverflow = g.StartupOverflow
+			}
+			if g.BalloonReclaim != nil {
+				x.BalloonReclaim = g.BalloonReclaim
+			}
+			if g.PSI != nil {
+				x.PSI = g.PSI
+			}
+			if g.TieredDemotion != nil {
+				x.TieredDemotion = g.TieredDemotion
+			}
+			if g.MaxConcurrentGuestRequests != nil {
+				x.MaxConcurrentGuestRequests = g.MaxConcurrentGuestRequests
+			}
+			if g.AutoPauseRetentionSeconds != nil {
+				x.AutoPauseRetentionSeconds = g.AutoPauseRetentionSeconds
+			}
+		}
+		if o := p.Observability; o != nil {
+			if out.Observability == nil {
+				out.Observability = new(ObservabilityPolicy)
+			}
+			x := out.Observability
+			if o.PhaseTrace != nil {
+				x.PhaseTrace = o.PhaseTrace
+			}
+			if o.OTLP != nil {
+				x.OTLP = o.OTLP
+			}
+			if o.EventSink != nil {
+				x.EventSink = o.EventSink
+			}
+			if o.SandboxMetrics != nil {
+				x.SandboxMetrics = o.SandboxMetrics
+			}
+		}
+	}
+	out.SchemaVersion, out.ClusterID, out.Revision, out.IssuedAt, out.ParentRevision = latest.SchemaVersion, latest.ClusterID, latest.Revision, latest.IssuedAt, latest.ParentRevision
+	out.Scope = PolicyScope{Kind: ScopeCluster}
+	if id != "" {
+		out.Scope = PolicyScope{Kind: ScopeNode, NodeID: id}
+	}
+	return out
+}
+
+func (h Heads) With(p PolicyBundle) Heads {
+	next := maps.Clone(h)
+	next.Put(p)
+	return next
+}

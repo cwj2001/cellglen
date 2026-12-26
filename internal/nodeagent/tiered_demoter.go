@@ -276,6 +276,11 @@ func (d *TieredDemoter) Start(ctx context.Context) error {
 // Stop cancels and joins the periodic loop and any manual sweep, including
 // workers still unwinding their executor locks. Concurrent callers all wait.
 func (d *TieredDemoter) Stop() {
+	d.retire()
+	d.wg.Wait()
+}
+
+func (d *TieredDemoter) retire() {
 	d.mu.Lock()
 	d.stopped = true
 	loop, sweep := d.cancelLoop, d.cancelSweep
@@ -286,7 +291,6 @@ func (d *TieredDemoter) Stop() {
 	if sweep != nil {
 		sweep()
 	}
-	d.wg.Wait()
 }
 
 // Sweep runs one serialized pass. Observation errors are returned to the

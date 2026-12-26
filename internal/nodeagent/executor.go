@@ -278,9 +278,9 @@ func (req *CreateRequest) sharedMountPathsAvailable() bool {
 // Only their source is supplied by the pinned in-memory step catalog.
 func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestore) (result response) {
 	defer scrubCommandSecrets(&q)
-	if a.otlp != nil {
+	if exporter := a.runtimePolicy.otlp.Load(); exporter != nil {
 		var span observability.Span
-		ctx, span = a.traceCommand(ctx, q.Operation)
+		ctx, span = traceCommand(exporter, ctx, q.Operation)
 		defer func() { span.End(result.Code == "" && !result.Pending) }()
 	}
 	switch q.Operation {
@@ -399,6 +399,12 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	var volumeErr error
 	if q.Create != nil && len(q.Create.Volumes) > 0 {
 		_, volumeErr = ValidateVolumeMounts(q.Create.Volumes)
+	}
+	if q.Operation == "policy" {
+		// Serialize legacy policy writes with preparation of an effective
+		// stream/SIGHUP policy that might inherit this durable override.
+		a.streams.policyMu.Lock()
+		defer a.streams.policyMu.Unlock()
 	}
 	a.mu.Lock()
 	if a.closed {
@@ -682,7 +688,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return pending()
 		}
-		if a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(1) || async && a.starts.queued >= a.cfg.MaxAsyncQueued {
+		if a.instanceCount >= a.maxInstancesLocked() || !a.canAllocatePortsLocked(1) || async && a.starts.queued >= a.maxAsyncQueued() {
 			a.mu.Unlock()
 			return refused("node_capacity")
 		}
@@ -783,7 +789,8 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		}
 		var ok bool
 		storage, ok = a.selectedStorage(req.StorageMode, req.StorageBindingID)
-		if !ok {
+		acceptedImport := imported != nil && imported.TargetSID == req.ID
+		if !ok || !acceptedImport && !a.storageAdmissionAllowed(req.StorageBindingID) {
 			a.mu.Unlock()
 			return refused("storage_binding_missing")
 		}
@@ -964,11 +971,19 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return pending()
 		}
-		if a.instanceCount >= a.policy.MaxInstances || !a.canAllocatePortsLocked(count) {
+		if a.instanceCount >= a.maxInstancesLocked() || !a.canAllocatePortsLocked(count) {
 			a.mu.Unlock()
 			return refused("node_capacity")
 		}
+		if !acceptedImport && !a.storageAdmissionAllowed(req.StorageBindingID) {
+			a.mu.Unlock()
+			return refused("storage_binding_missing")
+		}
 		if async {
+			if releaseStartupSlot == nil && a.resources.StartupOverflow().Mode == "reject" {
+				a.mu.Unlock()
+				return refused("node_capacity")
+			}
 			demand, ok = a.asyncCapacityLocked(ctx, tpl)
 			if !ok {
 				a.mu.Unlock()

@@ -1,0 +1,398 @@
+package nodeagent
+
+import (
+	"bytes"
+	"context"
+	"crypto/x509"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/cwj2001/cellglen/internal/controlstreams"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
+)
+
+const (
+	identityFile = "identity-lkg.json"
+	policyFile   = "policy-lkg.json"
+)
+
+type peerRole uint8
+
+const (
+	roleController peerRole = iota
+	roleDataGateway
+	roleMetrics
+)
+
+type agentStreams struct {
+	identityMu  sync.Mutex
+	identity    atomic.Pointer[controlstreams.IdentityTopologySnapshot]
+	nextURL     atomic.Uint64
+	verifiedURL atomic.Uint64 // Last successful heartbeat; volume mutations must not be replayed.
+	policyMu    sync.Mutex
+	policy      atomic.Pointer[controlstreams.PolicyBundle]
+	ack         atomic.Pointer[controlstreams.PolicyACK]
+}
+
+func bootstrapIdentity(c Config) controlstreams.IdentityTopologySnapshot {
+	s := controlstreams.IdentityTopologySnapshot{ClusterID: c.ClusterID, ControlPlaneURLs: c.ControlPlaneURLs, ControllerIdentities: controlstreams.Controllers(c.ControllerIdentity, c.ControllerIdentities)}
+	for _, cn := range c.DataGatewayIdentities {
+		s.DataGatewayIdentities = append(s.DataGatewayIdentities, controlstreams.RoleIdentity{CommonName: cn})
+	}
+	if c.MetricsIdentity != "" {
+		s.MetricsIdentity = &controlstreams.RoleIdentity{CommonName: c.MetricsIdentity}
+	}
+	return s
+}
+
+func newAgentStreams(c Config) *agentStreams {
+	s := new(agentStreams)
+	identity := bootstrapIdentity(c)
+	s.identity.Store(&identity)
+	return s
+}
+
+func (s *agentStreams) controllerMatches(cert *x509.Certificate) bool {
+	return s.identity.Load().ControllerMatches(cert)
+}
+
+func (a *Agent) peerMatchesRole(cert *x509.Certificate, role peerRole) bool {
+	if cert == nil || cert.Subject.CommonName == a.cfg.ID {
+		return false
+	}
+	var s *controlstreams.IdentityTopologySnapshot
+	if a.streams != nil {
+		s = a.streams.identity.Load()
+	} else {
+		bootstrap := bootstrapIdentity(a.cfg)
+		s = &bootstrap
+	}
+	if s.Revoked(cert) {
+		return false
+	}
+	switch role {
+	case roleController:
+		return s.ControllerMatches(cert)
+	case roleDataGateway:
+		return controlstreams.Matches(s.DataGatewayIdentities, cert) && !controlstreams.Matches(s.ControllerIdentities, cert) && (s.MetricsIdentity == nil || !s.MetricsIdentity.Matches(cert))
+	case roleMetrics:
+		return s.MetricsIdentity != nil && s.MetricsIdentity.Matches(cert) && !controlstreams.Matches(s.ControllerIdentities, cert) && !controlstreams.Matches(s.DataGatewayIdentities, cert)
+	}
+	return false
+}
+
+func (a *Agent) installIdentity(ctx context.Context, next controlstreams.IdentityTopologySnapshot, persist bool) error {
+	s := a.streams
+	s.identityMu.Lock()
+	defer s.identityMu.Unlock()
+	if err := next.Verify(a.cfg.StreamVerifyKeys, a.cfg.ClusterID); err != nil {
+		return err
+	}
+	if next.Revision <= s.identity.Load().Revision || len(next.ControllerIdentities) == 0 || len(next.ControlPlaneURLs) == 0 || controlstreams.AllowsName(next.ControllerIdentities, a.cfg.ID) || controlstreams.AllowsName(next.DataGatewayIdentities, a.cfg.ID) || next.MetricsIdentity != nil && next.MetricsIdentity.CommonName == a.cfg.ID {
+		return errors.New("stale or invalid identity snapshot")
+	}
+	// A verified fence must not wait on local persistence or DNS. Keep the
+	// management plane available for Info and explicit admission refusals.
+	fenced := next.FencedIncarnations[a.cfg.ID] == a.Incarnation()
+	if fenced {
+		a.selfFence()
+	}
+	if persist {
+		if err := controlstreams.SaveLKG(a.cfg.LKGDir, identityFile, next); err != nil {
+			return err
+		}
+	}
+	if err := a.protectBrokerControlURLs(ctx, next.ControlPlaneURLs); err != nil {
+		return err
+	}
+	s.identity.Store(&next)
+	if a.heartbeatTransport != nil {
+		a.heartbeatTransport.CloseIdleConnections()
+	}
+	if fenced {
+		return errControllerNodeFenced
+	}
+	return nil
+}
+
+func (a *Agent) validateStreamPolicy(p controlstreams.PolicyBundle) error {
+	if p.ClusterID != a.cfg.ClusterID || !p.Scope.Matches(a.cfg.ID, nil) {
+		return errors.New("wrong policy target")
+	}
+	if err := controlstreams.ValidatePolicy(p); err != nil {
+		return err
+	}
+	return ValidateRuntimePolicy(p)
+}
+
+func (a *Agent) restoreStreamGrants(ctx context.Context) error {
+	var fenced string
+	err := a.journal.db.QueryRow(`SELECT value FROM authority WHERE key='fenced_incarnation'`).Scan(&fenced)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if fenced == a.Incarnation() {
+		a.selfFenceNode(ErrorCodeNodeIncarnationFenced)
+		return errControllerNodeFenced
+	}
+	if len(a.cfg.StreamVerifyKeys) > 0 {
+		var next controlstreams.IdentityTopologySnapshot
+		if err := controlstreams.LoadLKG(a.cfg.LKGDir, identityFile, &next); err == nil {
+			if err := a.installIdentity(ctx, next, false); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	var p controlstreams.PolicyBundle
+	if err := controlstreams.LoadLKG(a.cfg.LKGDir, policyFile, &p); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err := a.validateStreamPolicy(p); err != nil {
+		return err
+	}
+	if err := a.egressBroker.broker.ReplaceDynamicRoutes(p.Routes()); err != nil {
+		return err
+	}
+	a.streams.policy.Store(&p)
+	return nil
+}
+
+func (a *Agent) restoreStreamRuntime() error {
+	p := a.streams.policy.Load()
+	if p == nil {
+		return nil
+	}
+	commit, _, err := a.prepareRuntimePolicy(*p, nil)
+	if err != nil {
+		return err
+	}
+	commit()
+	a.streams.ack.Store(&controlstreams.PolicyACK{Revision: p.Revision, AppliedRevision: p.Revision, Status: "disconnected_lkg"})
+	return nil
+}
+
+func (s *agentStreams) revision() uint64 {
+	if p := s.policy.Load(); p != nil {
+		return p.Revision
+	}
+	return 0
+}
+
+func (a *Agent) applyStreamPolicy(p controlstreams.PolicyBundle) error {
+	s := a.streams
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	previous := s.revision()
+	if p.Revision <= previous {
+		return errors.New("stale policy revision")
+	}
+	reject := func(reason string) error {
+		s.ack.Store(&controlstreams.PolicyACK{Revision: p.Revision, AppliedRevision: previous, Status: "rejected_lkg", Reason: reason})
+		return errors.New(reason)
+	}
+	if err := a.validateStreamPolicy(p); err != nil {
+		return reject("invalid_policy")
+	}
+	routes, err := a.egressBroker.broker.PrepareDynamicRoutes(p.Routes())
+	if err != nil {
+		return reject("invalid_routes")
+	}
+	commit, abort, err := a.prepareRuntimePolicy(p, nil)
+	if err != nil {
+		return reject("invalid_runtime")
+	}
+	if err := controlstreams.SaveLKG(a.cfg.LKGDir, policyFile, p); err != nil {
+		abort()
+		return reject("lkg_unavailable")
+	}
+	routes()
+	commit()
+	s.policy.Store(&p)
+	s.ack.Store(&controlstreams.PolicyACK{Revision: p.Revision, AppliedRevision: p.Revision, Status: "applied"})
+	return nil
+}
+
+// ReloadEmbeddedPolicy keeps the embedded agent's local paths and custody.
+func (a *Agent) ReloadEmbeddedPolicy(next Config) error {
+	if !a.local {
+		return errors.New("embedded policy requires local execution")
+	}
+	c := a.cfg
+	c.EgressBroker, c.PublicAppPorts = next.EgressBroker, next.PublicAppPorts
+	c.MaxInstances, c.MaxAsyncQueued = next.MaxInstances, next.MaxAsyncQueued
+	c.MaxConcurrentGuestRequests, c.AutoPauseRetentionSeconds = next.MaxConcurrentGuestRequests, next.AutoPauseRetentionSeconds
+	c.SandboxMetrics, c.NodeResources.StartupOverflow = next.SandboxMetrics, next.NodeResources.StartupOverflow
+	return a.ReloadLocalPolicy(c)
+}
+
+// ReloadLocalPolicy never imports a host path from the network, changes the
+// controller revision cursor, or replaces a signed identity with a static one.
+func (a *Agent) ReloadLocalPolicy(c Config) error {
+	if c.ID != a.cfg.ID || c.ClusterID != a.cfg.ClusterID {
+		return errors.New("wrong reload target")
+	}
+	c, err := NormalizeConfigFields(c, a.local)
+	if err != nil {
+		return err
+	}
+	s := a.streams
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	var routes []egressbroker.CredentialRouteConfig
+	if c.EgressBroker != nil {
+		routes = c.EgressBroker.Routes
+	}
+	publish, err := a.egressBroker.broker.PrepareLocalRoutes(routes)
+	if err != nil {
+		return err
+	}
+	commit, _, err := a.prepareRuntimePolicy(controlstreams.PolicyBundle{}, &c)
+	if err != nil {
+		return err
+	}
+	publish()
+	commit()
+	return nil
+}
+
+// ApplyStreamPolicy uses the same owner fence as all other mutation RPCs.
+func (m *serviceMethods) ApplyStreamPolicy(ctx context.Context, p controlstreams.PolicyBundle) error {
+	_, err := m.invoke(ctx, command{Operation: "applyStreamPolicy", StreamPolicy: &p})
+	return err
+}
+
+func (a *Agent) watchStreams(ctx context.Context) {
+	s := a.streams
+	urls := func() []string { return s.identity.Load().ControlPlaneURLs }
+	if len(a.cfg.StreamVerifyKeys) > 0 {
+		a.wg.Go(func() {
+			controlstreams.Watch(ctx, a.heartbeatTransport, urls, "/internal/streams/identity/watch", func() uint64 { return s.identity.Load().Revision }, func(raw []byte) error {
+				var next controlstreams.IdentityTopologySnapshot
+				if err := json.Unmarshal(raw, &next); err != nil {
+					return err
+				}
+				return a.installIdentity(ctx, next, true)
+			}, nil, s.controllerMatches)
+		})
+	}
+	a.wg.Go(func() {
+		controlstreams.Watch(ctx, a.heartbeatTransport, urls, "/internal/streams/policy?nodeId="+url.QueryEscape(a.cfg.ID), s.revision, func(raw []byte) error {
+			p, err := controlstreams.DecodePolicy(raw, false)
+			if err != nil {
+				return err
+			}
+			return a.applyStreamPolicy(p)
+		}, func() {
+			if old := s.ack.Load(); old != nil && old.Status == "applied" {
+				next := *old
+				next.Status = "disconnected_lkg"
+				s.ack.CompareAndSwap(old, &next)
+			}
+		}, func(cert *x509.Certificate) bool {
+			if !s.controllerMatches(cert) {
+				return false
+			}
+			if old := s.ack.Load(); old != nil && old.Status == "disconnected_lkg" {
+				next := *old
+				next.Status = "applied"
+				s.ack.CompareAndSwap(old, &next)
+			}
+			return true
+		})
+	})
+}
+
+type controllerCredentials struct {
+	streams *agentStreams
+	client  *http.Client
+}
+
+func (p controllerCredentials) Resolve(ctx context.Context, q egressbroker.CredentialRequest) (egressbroker.Credential, error) {
+	membership := p.streams.identity.Load()
+	for _, origin := range membership.ControlPlaneURLs {
+		cred, err := egressbroker.ResolveControllerCredential(ctx, p.client, origin, q)
+		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		if membership != p.streams.identity.Load() || !cred.ExpiresAt.After(time.Now()) {
+			clear(cred.HeaderValue)
+			break
+		}
+		return cred, nil
+	}
+	return egressbroker.Credential{}, egressbroker.ErrCredentialProviderUnavailable
+}
+
+func (a *Agent) sendHeartbeat(parent context.Context, body []byte) {
+	s := a.streams
+	urls := s.identity.Load().ControlPlaneURLs
+	start := s.nextURL.Add(1) - 1
+	client := http.Client{Transport: a.heartbeatTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	for i := range urls {
+		index := (start + uint64(i)) % uint64(len(urls))
+		u := strings.TrimSuffix(urls[index], "/") + "/internal/nodes/heartbeat"
+		attempt, stop := context.WithTimeout(ctx, 10*time.Second/time.Duration(len(urls)))
+		r, err := http.NewRequestWithContext(attempt, http.MethodPost, u, bytes.NewReader(body))
+		if err != nil {
+			stop()
+			return
+		}
+		r.Header.Set("Content-Type", "application/json")
+		headers(r, a.cfg.ID, a.Incarnation(), a.cfg.ClusterID, 0)
+		res, err := client.Do(r)
+		if err != nil {
+			stop()
+			if ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(res.Body, 4097))
+		res.Body.Close()
+		stop()
+		if controlstreams.Retryable(res.StatusCode) {
+			continue
+		}
+		if res.TLS == nil || len(res.TLS.PeerCertificates) == 0 || !s.controllerMatches(res.TLS.PeerCertificates[0]) {
+			return
+		}
+		if res.StatusCode == http.StatusOK {
+			s.verifiedURL.Store(index)
+			if a.clearBootFenceVerification(ctx) {
+				slog.InfoContext(ctx, "node boot fence verification succeeded; admission reopened", "nodeID", a.cfg.ID)
+			}
+		} else if readErr == nil && len(data) <= 4096 && parseHeartbeatFence(res.StatusCode, data, a.cfg.ID, a.Incarnation()) {
+			a.selfFence()
+		}
+		return
+	}
+}
+
+// Signed membership and heartbeat fences share the native teardown path.
+// Persist after revocation so a blocked journal writer cannot delay the kill.
+func (a *Agent) selfFence() {
+	a.selfFenceNode(ErrorCodeNodeIncarnationFenced)
+	if _, err := a.journal.db.Exec(`INSERT INTO authority(key,value) VALUES('fenced_incarnation',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, a.Incarnation()); err != nil {
+		slog.Error("cannot persist incarnation fence")
+	}
+}

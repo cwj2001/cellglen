@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
@@ -59,11 +60,8 @@ func normalizeGatewayConfig(cfg *Config) (nodeDirectory, error) {
 	if !identifier.MatchString(cfg.ClusterID) || !identifier.MatchString(cfg.GatewayIdentity) {
 		return nil, errors.New("gateway requires clusterId and gatewayIdentity")
 	}
-	if err := normalizeRegistryFields(cfg); err != nil {
+	if err := normalizeDirectoryFields(cfg); err != nil {
 		return nil, err
-	}
-	if len(cfg.Nodes) == 0 && (cfg.NodeRegistry == nil || !cfg.NodeRegistry.Enabled) {
-		return nil, errors.New("gateway requires pinned nodes or an enabled nodeRegistry")
 	}
 	if _, _, err := net.SplitHostPort(cfg.Listen); err != nil {
 		return nil, errors.New("gateway listen must be host:port")
@@ -76,7 +74,12 @@ func normalizeGatewayConfig(cfg *Config) (nodeDirectory, error) {
 		return nil, err
 	}
 	if cfg.TCPTLSListen != "" {
-		cfg.TCPDomain, _, err = TCPListenerEndpoint(cfg.TCPTLSListen, cfg.TCPDomain, cfg.SandboxDomain)
+		if cfg.DirectoryMode == "controller" && cfg.TCPDomain == "" && cfg.SandboxDomain == "" {
+			// Listen without accepting handshakes until policy supplies a suffix.
+			_, err = tcpListenerPort(cfg.TCPTLSListen)
+		} else {
+			cfg.TCPDomain, _, err = TCPListenerEndpoint(cfg.TCPTLSListen, cfg.TCPDomain, cfg.SandboxDomain)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -97,13 +100,9 @@ func normalizeGatewayConfig(cfg *Config) (nodeDirectory, error) {
 // TCPListenerEndpoint resolves the same public suffix and numeric listener
 // port for a gateway and its minting controller. Port zero is bind-only.
 func TCPListenerEndpoint(listen, domain, sandboxDomain string) (string, uint16, error) {
-	_, port, err := net.SplitHostPort(listen)
+	port, err := tcpListenerPort(listen)
 	if err != nil {
-		return "", 0, errors.New("tcpTlsListen must be host:port")
-	}
-	n, err := strconv.ParseUint(port, 10, 16)
-	if err != nil {
-		return "", 0, errors.New("invalid tcpTlsListen port")
+		return "", 0, err
 	}
 	if domain == "" {
 		domain = sandboxDomain
@@ -112,7 +111,19 @@ func TCPListenerEndpoint(listen, domain, sandboxDomain string) (string, uint16, 
 	if err != nil {
 		return "", 0, errors.New("tcpTlsListen requires a valid TCP or sandbox domain")
 	}
-	return domain, uint16(n), nil
+	return domain, port, nil
+}
+
+func tcpListenerPort(listen string) (uint16, error) {
+	_, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return 0, errors.New("tcpTlsListen must be host:port")
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return 0, errors.New("invalid tcpTlsListen port")
+	}
+	return uint16(n), nil
 }
 
 // NormalizeTCPDomain requires a DNS suffix with room for the signed SNI label.
@@ -135,17 +146,52 @@ func ValidateWebSocketOrigins(origins []string) error {
 	return nil
 }
 
-func normalizeRegistryFields(cfg *Config) error {
-	if r := cfg.NodeRegistry; r != nil {
-		if r.PollIntervalSeconds < 0 || uint64(r.PollIntervalSeconds) > uint64((1<<63-1)/time.Second) {
+func normalizeDirectoryFields(cfg *Config) error {
+	registry := cfg.NodeRegistry != nil && cfg.NodeRegistry.Enabled
+	if cfg.NodeRegistry != nil {
+		poll := cfg.NodeRegistry.PollIntervalSeconds
+		if poll < 0 || uint64(poll) > uint64((1<<63-1)/time.Second) {
 			return errors.New("nodeRegistry.pollIntervalSeconds must be non-negative and representable as a duration")
 		}
-		if r.Enabled && cfg.PostgresDSNFile == "" {
-			return errors.New("nodeRegistry requires postgresDsnFile")
+	}
+	if cfg.DirectoryMode == "" {
+		cfg.DirectoryMode = "static"
+		if registry {
+			cfg.DirectoryMode = "postgres"
 		}
 	}
+	pgFields := cfg.PostgresDSNFile != "" || cfg.PostgresSchema != "" || cfg.PostgresTLSPolicy != ""
+	switch cfg.DirectoryMode {
+	case "controller":
+		if pgFields || registry || len(cfg.Nodes) != 0 {
+			return errors.New("controller directory mode forbids PostgreSQL, an enabled nodeRegistry and pinned nodes")
+		}
+		if dir := cfg.LKGDir; dir != "" && (!filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/") {
+			return errors.New("lkgDir must be a canonical absolute directory")
+		}
+		if err := controlstreams.ValidateBootstrap(cfg.ControlPlaneURLs, cfg.ControllerIdentities, cfg.StreamVerifyKeys); err != nil {
+			return err
+		}
+		return validateGatewayControllers(cfg.ControlPlaneURLs, cfg.ControllerIdentities, cfg.GatewayIdentity)
+	case "static":
+		if len(cfg.Nodes) == 0 {
+			return errors.New("gateway requires pinned nodes or an enabled nodeRegistry")
+		}
+		if registry {
+			return errors.New("static directory mode forbids an enabled nodeRegistry")
+		}
+	case "postgres":
+		if cfg.PostgresDSNFile == "" {
+			return errors.New("nodeRegistry requires postgresDsnFile")
+		}
+	default:
+		return errors.New("directoryMode must be static, postgres or controller")
+	}
+	if len(cfg.ControlPlaneURLs) != 0 || len(cfg.ControllerIdentities) != 0 || len(cfg.StreamVerifyKeys) != 0 || cfg.LKGDir != "" {
+		return errors.New("gateway stream options require controller directory mode")
+	}
 	if cfg.PostgresDSNFile == "" {
-		if cfg.PostgresSchema != "" || cfg.PostgresTLSPolicy != "" {
+		if pgFields {
 			return errors.New("postgresSchema and postgresTlsPolicy require postgresDsnFile")
 		}
 		return nil
@@ -189,6 +235,23 @@ func validateNodes(static, dynamic []Node, clusterID, gatewayIdentity string) (n
 		}
 	}
 	return byTag, nil
+}
+
+func validateGatewayControllers(origins []string, roles []controlstreams.RoleIdentity, gatewayIdentity string) error {
+	if len(origins) == 0 || len(roles) == 0 {
+		return errors.New("gateway requires controller origins and roles")
+	}
+	for _, role := range roles {
+		if role.CommonName == gatewayIdentity {
+			return errors.New("gateway identity must not be a controller role")
+		}
+	}
+	for _, origin := range origins {
+		if _, err := nodeOrigin(origin); err != nil {
+			return errors.New("gateway controller requires a valid HTTPS origin")
+		}
+	}
+	return nil
 }
 
 func nodeOrigin(raw string) (string, error) {

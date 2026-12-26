@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -37,6 +38,7 @@ const (
 	NodeConditionKVMUnavailable     = "KVMUnavailable"
 	NodeConditionHelperDegraded     = "HelperDegraded"
 	NodeConditionStorageUnreachable = "StorageUnreachable"
+	NodeConditionTemplateDegraded   = "TemplateDegraded"
 
 	ConditionTrue    = "True"
 	ConditionFalse   = "False"
@@ -60,7 +62,21 @@ type NodeConditionConfig struct {
 
 type HeartbeatPayload struct {
 	core.NodeHeartbeat
-	Conditions []NodeConditionReport `json:"conditions,omitempty"`
+	Conditions   []NodeConditionReport     `json:"conditions,omitempty"`
+	StreamPolicy *controlstreams.PolicyACK `json:"streamPolicy,omitempty"`
+}
+
+// Report template degradation through negotiated Info. Older controllers
+// strictly validate the finite set of condition names in pushed heartbeats.
+func heartbeatWireConditions(conditions []NodeConditionReport) []NodeConditionReport {
+	for i, condition := range conditions {
+		if condition.Type == NodeConditionTemplateDegraded {
+			out := make([]NodeConditionReport, 0, len(conditions)-1)
+			out = append(out, conditions[:i]...)
+			return append(out, conditions[i+1:]...)
+		}
+	}
+	return conditions
 }
 
 // InitHardware publishes the startup hardware fingerprint for Info and
@@ -76,7 +92,7 @@ func (a *Agent) InitHardware() {
 	a.infoEnvelope.current.Store(&snapshot)
 }
 
-var nodeConditionTypes = [...]string{NodeConditionKVMUnavailable, NodeConditionStorageUnreachable, NodeConditionMemoryPressure, NodeConditionDiskPressure, NodeConditionHelperDegraded}
+var nodeConditionTypes = [...]string{NodeConditionKVMUnavailable, NodeConditionStorageUnreachable, NodeConditionMemoryPressure, NodeConditionDiskPressure, NodeConditionHelperDegraded, NodeConditionTemplateDegraded}
 var nodeConditionReason = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
 
 // Keep the wire grammar in sync with server.ValidateNodeConditions.
@@ -173,5 +189,13 @@ func (a *Agent) observeNodeConditions(c diagnostics.Capacity, admissionReason st
 	report(NodeConditionMemoryPressure, memory)
 	report(NodeConditionDiskPressure, disk)
 	report(NodeConditionHelperDegraded, helper)
+	templateFailure := ""
+	for _, template := range a.templateCatalogList() {
+		if template.LoadError != "" {
+			templateFailure = template.LoadError
+			break
+		}
+	}
+	report(NodeConditionTemplateDegraded, templateFailure)
 	return reports
 }

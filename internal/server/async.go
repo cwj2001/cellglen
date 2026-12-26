@@ -55,19 +55,20 @@ func (s *sandboxGateway) writeCreateResponse(w http.ResponseWriter, r *http.Requ
 
 func (s *sandboxGateway) sharesEventSink(node *executionNode) bool {
 	local, ok := node.service.(*nodeagent.Agent)
-	return ok && local.EventSink() == s.eventSink
+	return ok && local.EventSink() == s.currentSink()
 }
 
 // Cached HTTP replays never enter here. An embedded agent publishes creation
 // at its ready commit, including for synchronous creates and snapshot restores.
 func (s *sandboxGateway) meterCreate(i *core.Instance, async bool) {
-	if s.eventSink == nil {
+	sink := s.currentSink()
+	if sink == nil {
 		return
 	}
 	event := creationEvent(i)
 	if async {
 		event.Type = observability.EventSandboxAccepted
-		s.eventSink.Emit(event)
+		sink.Emit(event)
 	}
 	node, err := s.router.resolve(i.ID)
 	if err == nil && s.sharesEventSink(node) {
@@ -75,7 +76,7 @@ func (s *sandboxGateway) meterCreate(i *core.Instance, async bool) {
 	}
 	event.Type = observability.EventSandboxCreated
 	if !async || i.State == "running" {
-		s.eventSink.Emit(event)
+		sink.Emit(event)
 		return
 	}
 	if err != nil || node.info.Owner != i.Owner {
@@ -108,7 +109,7 @@ func (s *sandboxGateway) meterCreate(i *core.Instance, async bool) {
 			}
 			switch current.State {
 			case "running":
-				s.eventSink.Emit(event)
+				sink.Emit(event)
 				return
 			case "queued", "starting":
 				delay = min(2*delay, 250*time.Millisecond)

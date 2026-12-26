@@ -632,9 +632,9 @@ func (a *Agent) AttachSandboxVolume(ctx context.Context, req LiveVolumeAttachReq
 }
 
 func (a *Agent) attachSandboxVolume(ctx context.Context, req LiveVolumeAttachRequest, fence *core.ExecutionOwner) (_ SandboxVolumeAttachment, err error) {
-	if a.otlp != nil {
+	if exporter := a.runtimePolicy.otlp.Load(); exporter != nil {
 		var span observability.Span
-		ctx, span = a.otlp.Start(ctx, "volume.attach")
+		ctx, span = exporter.Start(ctx, "volume.attach")
 		defer func() { span.End(err == nil) }()
 	}
 	mounts, err := volumes.ValidateVolumeMounts([]volumes.VolumeMountSpec{{VolumeID: req.VolumeID, MountPath: req.MountPath, ReadOnly: req.ReadOnly}})
@@ -718,9 +718,9 @@ func (a *Agent) DetachSandboxVolume(ctx context.Context, req LiveVolumeDetachReq
 }
 
 func (a *Agent) detachSandboxVolume(ctx context.Context, req LiveVolumeDetachRequest, fence *core.ExecutionOwner) (err error) {
-	if a.otlp != nil {
+	if exporter := a.runtimePolicy.otlp.Load(); exporter != nil {
 		var span observability.Span
-		ctx, span = a.otlp.Start(ctx, "volume.detach")
+		ctx, span = exporter.Start(ctx, "volume.detach")
 		defer func() { span.End(err == nil) }()
 	}
 	if err := volumes.ValidateVolumeID(req.VolumeID); err != nil {

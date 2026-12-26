@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"github.com/mattn/go-sqlite3"
@@ -222,7 +223,10 @@ type journalCustody struct {
 // Compare by exclusion: future execution settings stay pinned by default.
 // A catalog addition needs no binding scan. A changed or removed entry must
 // be unused by both live instances and retained snapshot forks.
-func (old journalCustody) compatible(db *sql.DB, next journalCustody) bool {
+func (old journalCustody) compatible(db *sql.DB, next journalCustody, allowedControllers []controlstreams.RoleIdentity) bool {
+	if old.Controller != next.Controller && controlstreams.AllowsName(allowedControllers, old.Controller) && controlstreams.AllowsName(allowedControllers, next.Controller) {
+		old.Controller = next.Controller
+	}
 	templates := old.Worker.Templates
 	old.Worker.Templates = next.Worker.Templates
 	old.Worker.OperationTimeoutSeconds = next.Worker.OperationTimeoutSeconds
@@ -368,7 +372,7 @@ func openJournal(c Config, pool string) (*journal, error) {
 		if decoder.Decode(&trailing) != io.EOF {
 			return abort()
 		}
-		if !previous.compatible(db, custody) {
+		if !previous.compatible(db, custody, c.ControllerIdentities) {
 			return abort()
 		}
 		if previous.PortMin != custody.PortMin || previous.PortMax != custody.PortMax || !slices.Equal(previous.HTTPPorts, custody.HTTPPorts) {

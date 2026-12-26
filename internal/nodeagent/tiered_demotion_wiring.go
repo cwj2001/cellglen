@@ -20,10 +20,72 @@ func (p NodePolicy) tieredDemotionSource() string {
 }
 
 func (a *Agent) effectiveTieredDemotion(p NodePolicy) *TieredDemoterConfig {
+	if live := a.runtimePolicy.current.Load(); live != nil && live.demotionOverride {
+		return live.limits.TieredDemotion
+	}
 	if p.TieredDemotion != nil {
 		return p.TieredDemotion
 	}
 	return a.cfg.TieredDemotion
+}
+
+func (a *Agent) tieredDemotionSourceLocked() string {
+	if p := a.runtimePolicy.current.Load(); p != nil && p.demotionOverride {
+		// Older peers only support file and persisted legacy sources.
+		return ""
+	}
+	return a.policy.tieredDemotionSource()
+}
+
+func (a *Agent) startRuntimeDemoter() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.runtimePolicy.balloonNotify = make(chan struct{}, 1)
+	a.runtimePolicy.demoterStarted = true
+	if d := a.tieredDemoter(); d != nil {
+		_ = d.Start(a.lifeCtx)
+	}
+}
+
+// Cancel immediately but join outside Agent.mu: a retiring transition may
+// still need that mutex to settle. Multiple replacements share the same
+// retirement chain so no two generations begin transitions together.
+func (a *Agent) replaceRuntimeDemoterLocked(next *TieredDemoter) {
+	old := a.demoter.Swap(next)
+	if old == next {
+		return
+	}
+	p := &a.runtimePolicy
+	if old != nil {
+		old.retire()
+	}
+	if !p.demoterStarted {
+		return
+	}
+	tail := p.demoterRetired
+	if tail == nil && old == nil {
+		_ = next.Start(a.lifeCtx)
+		return
+	}
+	done := make(chan struct{})
+	p.demoterRetired = done
+	a.wg.Go(func() {
+		if tail != nil {
+			<-tail
+		}
+		if old != nil {
+			old.Stop()
+		}
+		a.mu.Lock()
+		if !a.closed && next != nil && a.tieredDemoter() == next {
+			_ = next.Start(a.lifeCtx)
+		}
+		if p.demoterRetired == done {
+			p.demoterRetired = nil
+		}
+		close(done)
+		a.mu.Unlock()
+	})
 }
 
 func (a *Agent) tieredDemoter() *TieredDemoter { return a.demoter.Load() }
@@ -49,7 +111,7 @@ func utilization(used, total int64) float64 {
 
 func (a *Agent) PressureSnapshot(ctx context.Context) (NodePressureSnapshot, error) {
 	a.mu.Lock()
-	limit := a.policy.MaxInstances
+	limit := a.maxInstancesLocked()
 	a.mu.Unlock()
 	// Hibernated instances retain their identity and admission reservation,
 	// but no longer consume a resident VM slot.

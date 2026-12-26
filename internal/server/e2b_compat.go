@@ -364,7 +364,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		// Only fresh admissions compete for placement. A replay is already
 		// pinned to the same snapshot, request fingerprint and incarnation.
 		s.router.mu.RLock()
-		matches := request.NodeSelector == nil || request.NodeSelector.Matches(s.cfg.NodeLabels[node.config.ID])
+		matches := request.NodeSelector == nil || request.NodeSelector.Matches(s.router.effectiveNodeLabels(node, s.cfg.NodeLabels[node.config.ID]))
 		allowed := s.router.byID[node.config.ID] == node && s.router.allowsScheduling(node, request.Tolerations)
 		sharedDirsAllowed := node.info.AllowsSharedDirs(request.SharedDirs)
 		s.router.mu.RUnlock()
@@ -381,6 +381,13 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	seconds, done, allowed := s.admitScopedCreate(w, r.Context(), node, request.Timeout, seconds)
+	if !allowed {
+		return
+	}
+	if done != nil {
+		defer done()
+	}
 	command, err := s.createRequestFor(r, node, "", seconds)
 	if err != nil {
 		recordWriteError(w, err)
@@ -395,8 +402,8 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	command.Volumes = request.Volumes
 	command.SharedDirs = request.SharedDirs
 	var release func()
-	if s.router.burst != nil {
-		release = s.router.burst.Acquire(node.config.ID, time.Now())
+	if tracker := s.router.burstTracker(node.config.ID); tracker != nil {
+		release = tracker.Acquire(node.config.ID, time.Now())
 	}
 	call := trace.Start(phasetrace.CategoryCreate, "node_restore")
 	instance, err := node.service.RestoreSandbox(r.Context(), snapshotID, command)
@@ -452,6 +459,13 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 	if !s.router.admits(node) {
 		s.rejectCapacity(w, "no accepting execution node")
 		return
+	}
+	seconds, done, allowed := s.admitScopedCreate(w, r.Context(), node, request.Timeout, seconds)
+	if !allowed {
+		return
+	}
+	if done != nil {
+		defer done()
 	}
 	snapOp, err := core.NewExecutionID(node.info.RouteTag, true)
 	if err != nil {
@@ -533,8 +547,8 @@ func (s *sandboxGateway) e2bFork(w http.ResponseWriter, r *http.Request) {
 		}
 		if canceled {
 			s.reclaimOrphanedExecution(node, child.SandboxID)
-		} else if s.eventSink != nil {
-			s.eventSink.Emit(child)
+		} else if sink := s.currentSink(); sink != nil {
+			sink.Emit(child)
 		}
 	}
 	if !canceled {

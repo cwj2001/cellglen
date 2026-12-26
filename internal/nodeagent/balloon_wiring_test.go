@@ -1,6 +1,8 @@
 package nodeagent
 
 import (
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -175,6 +178,52 @@ func TestGuaranteedPolicyBalloonFeedbackClosesLoopOnPhysicalReclaim(t *testing.T
 		t.Fatalf("balloon did not release after physical reclaim: %+v", report)
 	}
 	checkBalloonPatches(t, vm, initial, 0)
+}
+
+func TestRuntimePolicyDisablesBalloonWithoutLosingReclaimedTargets(t *testing.T) {
+	h, base := autoPauseHarness(t, 12000, 12003)
+	startSuspensionHarness(t, h, base, true)
+	q := h.request()
+	h.stop()
+	lab := newBalloonLab(t, BalloonReclaimConfig{}, q.ID)
+	h.cfg.BalloonReclaim = &BalloonReclaimConfig{MinGuestHeadroomMiB: 8, MinStepMiB: 1, SweepIntervalSeconds: 60}
+	service := startRemoteSuspensionHarness(t, h, &balloonEngine{base, lab.client}, true)
+	a, ctx := h.agent, t.Context()
+	i, err := service.Create(ctx, q)
+	mustOK(t, err)
+	setWallTime(a, i.CreatedAt.Add(time.Minute))
+	controller := a.balloonController()
+	candidates := []SandboxBalloonCandidate{{SandboxID: i.ID, State: "running", AssignedMemoryMiB: int64(i.MemoryMB)}}
+	if report, err := controller.Reconcile(ctx, balloonDeficit(16), candidates); err != nil || report.Inflated != 1 {
+		t.Fatalf("baseline did not reclaim memory: %+v %v", report, err)
+	}
+
+	p := runtimeRevision(a, 1)
+	p.Governance = &controlstreams.GovernancePolicy{
+		BalloonReclaim: json.RawMessage(`null`), PSI: json.RawMessage(`{"enabled":true}`),
+		TieredDemotion: json.RawMessage(`{"sweepInterval":"1h"}`),
+	}
+	mustOK(t, a.applyStreamPolicy(p))
+	d := a.TieredDemoter()
+	if a.PSIController() == nil || d == nil {
+		t.Fatal("did not activate PSI and demotion from a disabled startup")
+	}
+	_, err = a.ReconcileBalloon(ctx)
+	mustOK(t, err)
+	checkBalloonPatches(t, lab.vms[i.ID], 16, 0)
+
+	p.Revision++
+	p.Governance = nil
+	mustOK(t, a.applyStreamPolicy(p))
+	if a.PSIController() != nil || a.TieredDemoter() != nil || !errors.Is(d.Sweep(ctx), errDemoterStopped) {
+		t.Fatal("demotion generation or PSI controller survived policy rollback")
+	}
+	setWallTime(a, i.CreatedAt.Add(2*time.Minute))
+	report, err := a.balloonController().Reconcile(ctx, balloonDeficit(16), candidates)
+	mustOK(t, err)
+	if report.Inflated != 1 {
+		t.Fatalf("rollback did not restore startup balloon settings: %+v", report)
+	}
 }
 
 func TestAgentActivityCoversLocalAndRelayedResponseBodies(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
@@ -155,13 +156,34 @@ func (cfg *Config) tcpAdvertisedEndpoint() (string, uint16, error) {
 // fields without reading referenced files or constructing runtime resources.
 func NormalizeConfigFields(cfg Config) (Config, error) {
 	var err error
+	if cfg.ControllerIdentity == "" && len(cfg.ControllerIdentities) != 0 {
+		cfg.ControllerIdentity = cfg.ControllerIdentities[0].CommonName
+	}
+	if cfg.StreamSigningKeyFile != "" {
+		if cfg.ClusterID == "" || cfg.TLS == nil || len(cfg.ControlPlaneURLs) == 0 || !filepath.IsAbs(cfg.StreamSigningKeyFile) || filepath.Clean(cfg.StreamSigningKeyFile) != cfg.StreamSigningKeyFile {
+			return cfg, errors.New("stream signing requires TLS, clusterId, controlPlaneUrls and a private absolute key file")
+		}
+		if cfg.StreamSigningKeyID == "" {
+			cfg.StreamSigningKeyID = "default"
+		}
+	}
+	if cfg.SecretsKeyFile != "" && (!filepath.IsAbs(cfg.SecretsKeyFile) || filepath.Clean(cfg.SecretsKeyFile) != cfg.SecretsKeyFile || cfg.SecretsKeyFile == "/") {
+		return cfg, errors.New("secretsKeyFile must be a canonical absolute path")
+	}
+	if err := cfg.NodeRegistry.validate(&cfg); err != nil {
+		return cfg, err
+	}
+	membership := identityConfig(&cfg)
+	if err := membership.ValidateRoles(); err != nil {
+		return cfg, err
+	}
+	if len(cfg.ControllerIdentities) > 0 && !controlstreams.AllowsName(cfg.ControllerIdentities, cfg.ControllerIdentity) {
+		return cfg, errors.New("controllerIdentity must be an allowed controller")
+	}
 	if cfg.ManagementBodyTimeoutSeconds, err = managementjson.NormalizeAllowanceSeconds(cfg.ManagementBodyTimeoutSeconds); err != nil {
 		return cfg, err
 	}
 	if err := validateSchedulingConfig(cfg); err != nil {
-		return cfg, err
-	}
-	if err := cfg.NodeRegistry.validate(&cfg); err != nil {
 		return cfg, err
 	}
 	if err := cfg.validateTelemetry(); err != nil {
@@ -350,7 +372,7 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	}
 	profile := imagespec.Profile{CPUCount: cfg.Worker.CPUCount, MemoryMB: cfg.Worker.MemoryMB, DiskSizeMB: cfg.Worker.DiskSizeMB}
 	for _, node := range cfg.Nodes {
-		if !identifier.MatchString(node.ID) || node.ID == cfg.ControllerIdentity || node.Address == "" || !validRemoteProfile(node, cfg.TemplateID, profile) {
+		if !identifier.MatchString(node.ID) || controlstreams.AllowsName(membership.ControllerIdentities, node.ID) || controlstreams.AllowsName(membership.DataGatewayIdentities, node.ID) || membership.MetricsIdentity != nil && membership.MetricsIdentity.CommonName == node.ID || node.Address == "" || !validRemoteProfile(node, cfg.TemplateID, profile) {
 			return cfg, errors.New("configured nodes must have distinct identities, HTTPS endpoints and the configured template geometry")
 		}
 	}

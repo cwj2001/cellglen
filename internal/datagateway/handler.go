@@ -117,22 +117,27 @@ type Handler struct {
 // NewHandlerWithOptions snapshots the routing policy. Config loaders report
 // validation errors; a malformed direct construction must not enable access.
 func NewHandlerWithOptions(resolve Resolver, opts HandlerOptions) Handler {
-	domain, domainErr := guestproxy.NormalizeSandboxDomain(opts.SandboxDomain)
-	ports, portsErr := guestproxy.NormalizePublicAppPorts(opts.PublicAppPorts)
 	limit := opts.MaxConcurrentTCPTunnels
 	if limit == 0 {
 		limit = 64
 	}
-	return Handler{
-		resolve: resolve,
-		policy: guestproxy.InspectOptions{
-			SandboxDomain: domain, PublicAppPorts: ports,
-			AllowedWebSocketOrigins: slices.Clone(opts.AllowedWebSocketOrigins),
-		},
-		tunnels: guestproxy.NewTCPTunnelLimiter(limit),
-		otlp:    opts.OTLP,
-		invalid: domainErr != nil || portsErr != nil || limit < 0 || ValidateWebSocketOrigins(opts.AllowedWebSocketOrigins) != nil,
+	h := Handler{resolve: resolve, tunnels: guestproxy.NewTCPTunnelLimiter(limit)}.WithPolicy(opts)
+	h.invalid = h.invalid || limit < 0
+	return h
+}
+
+// WithPolicy replaces the request policy while preserving the route resolver,
+// metrics and active tunnel permits. MaxConcurrentTCPTunnels is construction-only.
+func (h Handler) WithPolicy(opts HandlerOptions) Handler {
+	domain, domainErr := guestproxy.NormalizeSandboxDomain(opts.SandboxDomain)
+	ports, portsErr := guestproxy.NormalizePublicAppPorts(opts.PublicAppPorts)
+	h.policy = guestproxy.InspectOptions{
+		SandboxDomain: domain, PublicAppPorts: ports,
+		AllowedWebSocketOrigins: slices.Clone(opts.AllowedWebSocketOrigins),
 	}
+	h.otlp = opts.OTLP
+	h.invalid = domainErr != nil || portsErr != nil || ValidateWebSocketOrigins(opts.AllowedWebSocketOrigins) != nil
+	return h
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

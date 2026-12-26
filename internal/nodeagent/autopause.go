@@ -15,10 +15,14 @@ import (
 const defaultAutoPauseRetention = 30 * 24 * time.Hour
 
 func (a *Agent) autoPauseRetention() time.Duration {
-	if a.cfg.AutoPauseRetentionSeconds == 0 {
+	seconds := a.cfg.AutoPauseRetentionSeconds
+	if p := a.runtimePolicy.current.Load(); p != nil {
+		seconds = p.limits.AutoPauseRetentionSeconds
+	}
+	if seconds == 0 {
 		return defaultAutoPauseRetention
 	}
-	return time.Duration(a.cfg.AutoPauseRetentionSeconds) * time.Second
+	return time.Duration(seconds) * time.Second
 }
 
 func (a *Agent) autoPauseSettlementWindow() time.Duration {

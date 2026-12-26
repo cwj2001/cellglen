@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
@@ -39,6 +40,40 @@ func (c Config) validateTelemetry() error {
 // NormalizeConfigFields applies node defaults and validates configuration fields
 // without opening transports, journals, storage credentials or engine resources.
 func NormalizeConfigFields(c Config, local bool) (Config, error) {
+	if !local {
+		if len(c.ControlPlaneURLs) == 0 {
+			c.ControlPlaneURLs = []string{c.ControlPlaneURL}
+		} else if c.ControlPlaneURL != "" && c.ControlPlaneURL != c.ControlPlaneURLs[0] {
+			return c, errors.New("controlPlaneUrl conflicts with first controlPlaneUrls entry")
+		}
+		c.ControlPlaneURL = c.ControlPlaneURLs[0]
+		c.ControllerIdentities = controlstreams.Controllers(c.ControllerIdentity, c.ControllerIdentities)
+		if len(c.ControllerIdentities) == 0 {
+			return c, errors.New("missing controller role")
+		}
+		if c.ControllerIdentity == "" {
+			c.ControllerIdentity = c.ControllerIdentities[0].CommonName
+			if c.ControllerIdentity == "" {
+				c.ControllerIdentity = c.ControllerIdentities[0].SPIFFESAN
+			}
+		}
+		if !controlstreams.AllowsName(c.ControllerIdentities, c.ControllerIdentity) || controlstreams.AllowsName(c.ControllerIdentities, c.ID) {
+			return c, errors.New("controllerIdentity outside allowed controller roles")
+		}
+		if err := bootstrapIdentity(c).ValidateRoles(); err != nil {
+			return c, err
+		}
+		if len(c.StreamVerifyKeys) != 0 {
+			if err := controlstreams.ValidateBootstrap(c.ControlPlaneURLs, c.ControllerIdentities, c.StreamVerifyKeys); err != nil {
+				return c, err
+			}
+		}
+	}
+	if c.LKGDir == "" {
+		c.LKGDir = filepath.Join(c.StateDir, "lkg")
+	} else if !filepath.IsAbs(c.LKGDir) || filepath.Clean(c.LKGDir) != c.LKGDir || c.LKGDir == "/" {
+		return c, errors.New("lkgDir must be a canonical absolute directory")
+	}
 	if err := c.validateTelemetry(); err != nil {
 		return c, err
 	}
@@ -91,11 +126,6 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 			return c, errors.New("invalid data gateway role identity")
 		}
 		roles[role] = true
-	}
-	if !local {
-		if _, err := endpoint(c.ControlPlaneURL); err != nil {
-			return c, err
-		}
 	}
 	if len(c.HTTPPorts) != 0 {
 		declared, err := core.DeclaredGuestPorts(c.HTTPPorts)

@@ -638,6 +638,13 @@ func (s *sandboxGateway) deleteTemplateV3(w http.ResponseWriter, r *http.Request
 	reject(w, http.StatusNotFound, "template or snapshot not found")
 }
 
+// Caller holds router.mu. An expired lease or cordon alone says nothing
+// about custody of existing instances or the node's template journal.
+func (s *sandboxGateway) skipTemplateNode(n *executionNode) bool {
+	return s.router.byID[n.config.ID] != n || !n.registryFencedAt.IsZero() ||
+		n.draining && s.cfg.NodeFailover != nil && s.cfg.NodeFailover.FencedIncarnations[n.config.ID] == n.info.Owner.Incarnation
+}
+
 func (s *sandboxGateway) removeTemplateFromCluster(ctx context.Context, rec templatebuild.BuildRecord) error {
 	id := rec.Spec.TemplateID
 	nodes := s.router.nodes()

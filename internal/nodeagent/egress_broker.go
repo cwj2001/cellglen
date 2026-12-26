@@ -343,6 +343,10 @@ func (a *Agent) startEgressBroker(parent context.Context) error {
 		cfg = *a.cfg.EgressBroker
 		allowEmpty = false
 	}
+	provider := a.cfg.StreamCredentialProvider
+	if a.heartbeatTransport != nil {
+		provider = controllerCredentials{a.streams, &http.Client{Transport: a.heartbeatTransport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	}
 	broker, err := egressbroker.NewBroker(cfg, egressbroker.Options{
 		NodeID:            a.cfg.ID,
 		ClusterID:         a.cfg.ClusterID,
@@ -353,7 +357,9 @@ func (a *Agent) startEgressBroker(parent context.Context) error {
 		DialContext:       defaultEgressBrokerDial,
 		Clock:             a.wallTime,
 		AllowEmptyRoutes:  allowEmpty,
+
 		EnvelopeKeyring:          a.dynamicRulesKey,
+		StreamCredentialProvider: provider,
 	})
 	if err != nil {
 		return err

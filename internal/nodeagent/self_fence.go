@@ -17,8 +17,20 @@ func parseHeartbeatFence(status int, body []byte, expectedNodeID, expectedIncarn
 	if status != http.StatusConflict || expectedNodeID == "" || expectedIncarnation == "" {
 		return false
 	}
+	// Older stream controllers returned a bare Fenced response to this
+	// incarnation's mTLS heartbeat. Never treat a mismatched owner or an
+	// ordinary conflict as that legacy signal.
+	if string(body) == "Fenced" || string(body) == "Fenced\n" {
+		return true
+	}
 	var resp HeartbeatFenceResponse
-	return json.Unmarshal(body, &resp) == nil && resp.ErrorCode == ErrorCodeNodeIncarnationFenced &&
+	if json.Unmarshal(body, &resp) != nil {
+		return false
+	}
+	if resp.ErrorCode == "" && resp.NodeID == "" && resp.FencedIncarnation == "" {
+		return resp.Message == "Fenced" && (resp.Code == 0 || resp.Code == http.StatusConflict)
+	}
+	return resp.ErrorCode == ErrorCodeNodeIncarnationFenced &&
 		resp.NodeID == expectedNodeID && resp.FencedIncarnation == expectedIncarnation
 }
 

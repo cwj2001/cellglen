@@ -9,6 +9,40 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
+const headerTemplateLoadStatus = "X-CellGlen-Template-Load-Status"
+
+// Older controllers reject unknown fields and non-default templates with no
+// manifest. Give them the validated subset rather than falsely identifying a
+// corrupt template as a usable artifact. Modern callers see the full report.
+func legacyTemplateLoadStatus(out response) response {
+	if out.Info == nil {
+		return out
+	}
+	info := *out.Info
+	conditions := heartbeatWireConditions(info.Conditions)
+	catalog := info.TemplateCatalog
+	for i, entry := range catalog {
+		if entry.LoadError != "" {
+			usable := make([]TemplateInfo, 0, len(catalog)-1)
+			usable = append(usable, catalog[:i]...)
+			for _, next := range catalog[i+1:] {
+				if next.LoadError == "" {
+					usable = append(usable, next)
+				}
+			}
+			info.TemplateCatalog = usable
+			info.Conditions = conditions
+			out.Info = &info
+			return out
+		}
+	}
+	if len(conditions) != len(info.Conditions) {
+		info.Conditions = conditions
+		out.Info = &info
+	}
+	return out
+}
+
 // OpenEngine opens the node's configured Firecracker template(s).
 func OpenEngine(c Config, resources *worker.NodeResources) (worker.Engine, error) {
 	return worker.NewFirecracker(c.Worker, resources)
@@ -21,7 +55,11 @@ func buildAgentTemplateCatalog(c Config, e worker.Engine) (map[string]TemplateIn
 			return nil, nil, false, errors.New("engine does not provide validated template catalog")
 		}
 		meta := catEngine.TemplateCatalog()
-		if len(meta) != len(c.Worker.Templates) {
+		var failed []string
+		if loader, ok := e.(interface{ FailedStaticTemplates() []string }); ok {
+			failed = loader.FailedStaticTemplates()
+		}
+		if len(meta)+len(failed) != len(c.Worker.Templates) {
 			return nil, nil, false, errors.New("engine template catalog does not match node configuration")
 		}
 		byID := make(map[string]worker.TemplateMetadata, len(meta))
@@ -39,10 +77,14 @@ func buildAgentTemplateCatalog(c Config, e worker.Engine) (map[string]TemplateIn
 		for _, spec := range c.Worker.Templates {
 			entry, ok := byID[spec.ID]
 			expected := imagespec.Profile{CPUCount: spec.CPUCount, MemoryMB: spec.MemoryMB, DiskSizeMB: spec.DiskSizeMB}
-			if !ok || entry.Profile != expected {
+			info := TemplateInfo{TemplateID: spec.ID, Profile: expected, Managed: new(false)}
+			if ok && entry.Profile == expected && !slices.Contains(failed, spec.ID) {
+				info.ManifestSHA256, info.Ready = entry.ManifestSHA256, true
+			} else if !ok && slices.Contains(failed, spec.ID) {
+				info.LoadError = TemplateArtifactsInvalid
+			} else {
 				return nil, nil, false, errors.New("engine template catalog does not match configured template profile")
 			}
-			info := TemplateInfo{TemplateID: spec.ID, ManifestSHA256: entry.ManifestSHA256, Profile: entry.Profile, Ready: true, Managed: new(false)}
 			templates[spec.ID] = info
 			list = append(list, info)
 		}

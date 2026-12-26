@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -120,22 +121,23 @@ type createResultDTO struct {
 }
 
 type command struct {
-	Key            string                   `json:"key,omitempty"`
-	Operation      string                   `json:"operation"`
-	ID             string                   `json:"id,omitempty"`
-	Create         *CreateRequest           `json:"create,omitempty"`
-	WaitReady      bool                     `json:"waitReady,omitempty"`
-	AcceptedEgress *egress.Captured         `json:"acceptedEgress,omitempty"`
-	Catalog        *CatalogRequest          `json:"catalog,omitempty"`
-	Policy         *NodePolicy              `json:"policy,omitempty"`
-	Checkpoint     *checkpointstore.Receipt `json:"checkpoint,omitempty"`
-	PlanTarget     *CheckpointPlanTarget    `json:"planTarget,omitempty"`
-	Diagnostic     *diagnostics.Query       `json:"diagnostic,omitempty"`
-	CreateResult   *CreateResultRequest     `json:"createResult,omitempty"`
-	Timeout        *TimeoutRequest          `json:"timeout,omitempty"`
-	UpdateNetwork  *UpdateNetworkRequest    `json:"updateNetwork,omitempty"`
-	TemplateSync   *TemplateSyncRequest     `json:"templateSync,omitempty"`
-	Audit          *EgressAuditQuery        `json:"egressAudit,omitempty"`
+	Key            string                       `json:"key,omitempty"`
+	Operation      string                       `json:"operation"`
+	ID             string                       `json:"id,omitempty"`
+	Create         *CreateRequest               `json:"create,omitempty"`
+	WaitReady      bool                         `json:"waitReady,omitempty"`
+	AcceptedEgress *egress.Captured             `json:"acceptedEgress,omitempty"`
+	Catalog        *CatalogRequest              `json:"catalog,omitempty"`
+	Policy         *NodePolicy                  `json:"policy,omitempty"`
+	StreamPolicy   *controlstreams.PolicyBundle `json:"streamPolicy,omitempty"`
+	Checkpoint     *checkpointstore.Receipt     `json:"checkpoint,omitempty"`
+	PlanTarget     *CheckpointPlanTarget        `json:"planTarget,omitempty"`
+	Diagnostic     *diagnostics.Query           `json:"diagnostic,omitempty"`
+	CreateResult   *CreateResultRequest         `json:"createResult,omitempty"`
+	Timeout        *TimeoutRequest              `json:"timeout,omitempty"`
+	UpdateNetwork  *UpdateNetworkRequest        `json:"updateNetwork,omitempty"`
+	TemplateSync   *TemplateSyncRequest         `json:"templateSync,omitempty"`
+	Audit          *EgressAuditQuery            `json:"egressAudit,omitempty"`
 	expiry         bool
 	startupCleanup bool // Local only; the startup worker must not join its own teardown.
 	demotion       bool // Local only; reject a stale tier observation before admission.
@@ -153,6 +155,9 @@ func (q command) eviction() bool {
 }
 
 func validCommand(q command) bool {
+	if (q.StreamPolicy != nil) != (q.Operation == "applyStreamPolicy") {
+		return false
+	}
 	if q.WaitReady && q.Operation != "instance" || q.Create != nil && q.Create.Async && q.Operation != "create" && q.Operation != "restore" {
 		return false
 	}
@@ -218,6 +223,10 @@ func validCommand(q command) bool {
 		return q.TemplateSync != nil && q.ID == "" && q.Key == "" && q.Create == nil && q.Catalog == nil && q.Policy == nil
 	case "templateRemove":
 		return q.Key == "" && q.Create == nil && q.Catalog == nil && q.Policy == nil
+	case "templateRemoveBuild":
+		return identifier.MatchString(q.ID) && q.Key != "" && q.Create == nil && q.Catalog == nil && q.Policy == nil
+	case "applyStreamPolicy":
+		return q.ID == "" && q.Key == "" && q.Create == nil && q.Catalog == nil && q.Policy == nil
 	case "egressAudit":
 		return q.Audit != nil && validEgressAuditQuery(*q.Audit) && q.ID == "" && q.Key == "" && q.Create == nil && q.Catalog == nil && q.Policy == nil && q.Checkpoint == nil && q.Diagnostic == nil && q.CreateResult == nil && q.Timeout == nil
 	case "lifetimeSet":

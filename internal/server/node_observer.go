@@ -52,10 +52,6 @@ func (s *Server) observeNodes(ctx context.Context) {
 		d.mu.Unlock()
 		workers.Wait()
 	}()
-	if d.burst == nil {
-		<-ctx.Done()
-		return
-	}
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
@@ -63,7 +59,9 @@ func (s *Server) observeNodes(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
-			d.burst.EvictIdle(now)
+			if tracker := d.burstTracker(""); tracker != nil {
+				tracker.EvictIdle(now)
+			}
 		}
 	}
 }

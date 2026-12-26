@@ -255,6 +255,7 @@ func (c *Client) call(ctx context.Context, q command) (response, error) {
 	headers(r, c.cfg.NodeID, c.cfg.Incarnation, c.cfg.ClusterID, generation)
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set(headerPlacementHint, "1")
+	r.Header.Set(headerTemplateLoadStatus, "1")
 	trace := phasetrace.FromContext(ctx)
 	if trace.RetainsBreakdown() {
 		r.Header.Set(phaseTraceHeader, "1")

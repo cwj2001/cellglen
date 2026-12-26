@@ -67,7 +67,7 @@ func (d *executionRouter) acceptPlacement(n *executionNode, info nodeagent.NodeI
 	}
 	p := info.Placement
 	// Every ingest validates the complete typed Info before reaching this merge.
-	if p == nil || info.PolicyVersion != n.policyVersion || info.PolicyVersion != n.info.PolicyVersion || n.policyUnknown || info.MaxInstances != n.config.MaxInstances || info.MaxSnapshots != n.maxSnapshots {
+	if p == nil || info.PolicyVersion != n.policyVersion || info.PolicyVersion != n.info.PolicyVersion || n.policyUnknown || info.DurableMaxInstances() != n.config.MaxInstances || info.MaxSnapshots != n.maxSnapshots {
 		n.placement.info = nil
 		return
 	}
@@ -433,8 +433,8 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 	}
 	active := max(h.active, int64(n.outstanding))
 	var burstPenalty uint64
-	if d.burst != nil {
-		burstPenalty = d.burst.BurstPenaltyBps(n.config.ID, now)
+	if tracker := d.nodeBurst(n); tracker != nil {
+		burstPenalty = tracker.BurstPenaltyBps(n.config.ID, now)
 	}
 	return capacityRank{
 		node:                  n,

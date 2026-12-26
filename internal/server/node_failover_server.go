@@ -48,9 +48,7 @@ func (s *Server) newNodeFailover(ctx context.Context, cfg NodeFailoverConfig) (*
 			cfg.Selector = a
 		}
 	}
-	if s.eventSink != nil {
-		cfg.Relocator = eventRelocator{CheckpointRelocator: cfg.Relocator, sink: s.eventSink}
-	}
+	cfg.Relocator = eventRelocator{CheckpointRelocator: cfg.Relocator, sink: s.currentSink}
 	return NewNodeFailoverController(cfg)
 }
 
@@ -79,7 +77,8 @@ func (a *serverFailover) ObserveNodes(ctx context.Context) ([]ObservedNodeHealth
 	for _, n := range a.router.byID {
 		v := a.nodeView(n)
 		h := ObservedNodeHealth{NodeID: v.ID, Incarnation: v.Incarnation, Healthy: v.LeaseFresh,
-			Draining: n.draining, Fenced: a.fenced(n), FencedAt: n.registryFencedAt, Templates: v.ReadyTemplates, Labels: a.cfg.NodeLabels[v.ID]}
+			Draining: n.draining, Fenced: a.fenced(n), FencedAt: n.registryFencedAt, Templates: v.ReadyTemplates,
+			Labels: a.router.effectiveNodeLabels(n, a.cfg.NodeLabels[v.ID])}
 		if v.LeaseFresh && v.Accepting && a.router.allowsScheduling(n, nil) {
 			h.AvailableSlots = max(0, v.MaxInstances-v.ActiveInstances)
 		}
@@ -380,7 +379,7 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 	// must not bypass the captured constraints at the effect boundary.
 	a.router.mu.RLock()
 	n := a.router.byID[req.TargetNodeID]
-	matches := sb.requiredSelector().Matches(a.cfg.NodeLabels[req.TargetNodeID])
+	matches := sb.requiredSelector().Matches(a.router.effectiveNodeLabels(n, a.cfg.NodeLabels[req.TargetNodeID]))
 	a.router.mu.RUnlock()
 	if !matches {
 		return RelocationResult{}, ErrNoHealthyTarget
@@ -400,7 +399,7 @@ func (a *serverFailover) RestoreSandbox(ctx context.Context, req RelocationResto
 	if !ok || template != sb.TemplateID || !matchesPublication(tpl, manifest) {
 		return RelocationResult{}, ErrNoHealthyTarget
 	}
-	command := nodeagent.CreateRequest{ID: id, OperationID: id, TemplateID: template, TemplateManifestSHA256: tpl.ManifestSHA256, TimeoutSeconds: a.cfg.DefaultTimeoutSeconds, AdoptCheckpointPin: true}
+	command := nodeagent.CreateRequest{ID: id, OperationID: id, TemplateID: template, TemplateManifestSHA256: tpl.ManifestSHA256, TimeoutSeconds: a.liveConfig().DefaultTimeoutSeconds, AdoptCheckpointPin: true}
 	if manifest == "" {
 		command.CheckpointAdmission = nodeagent.CheckpointStaticOnly
 	}

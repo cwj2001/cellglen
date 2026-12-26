@@ -59,22 +59,19 @@ func oneHeader(r *http.Request, key string) string {
 // empty node means the request was rejected and the response already sent.
 func (s *Server) authenticateNodeVolumeRPC(w http.ResponseWriter, r *http.Request, op string) (nodeID string, installed bool) {
 	node, inc := oneHeader(r, nodeagent.HeaderNodeID), oneHeader(r, nodeagent.HeaderIncarnation)
-	if node == "" || inc == "" || node == s.cfg.ControllerIdentity || !verifiedRole(r, node) ||
+	if inc == "" || !s.nodePeer(r, node) ||
 		oneHeader(r, nodeagent.HeaderClusterID) != s.cfg.ClusterID || oneHeader(r, nodeagent.HeaderGeneration) != "0" {
 		reject(w, http.StatusForbidden, "node identity mismatch")
 		return "", false
 	}
 	observability.MarkTraceAuthorized(r.Context())
 	for polled := false; ; polled = true {
-		fenced := s.isIncarnationFenced(node, inc)
 		s.router.mu.RLock()
 		n := s.router.byID[node]
+		fenced := s.isIncarnationFencedLocked(node, inc, n)
 		current := ""
 		if n != nil {
 			current = n.info.Owner.Incarnation
-			fenced = fenced || current == inc && !n.registryFencedAt.IsZero()
-		} else if s.cfg.NodeFailover != nil && s.cfg.NodeFailover.FencedIncarnations[node] == inc {
-			fenced = true
 		}
 		s.router.mu.RUnlock()
 		if fenced {

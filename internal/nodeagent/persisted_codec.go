@@ -126,7 +126,11 @@ func (q *command) UnmarshalJSON(data []byte) error {
 		Format int `json:"format"`
 		fields
 	}
-	if err := strictPersisted(data, &value); err != nil {
+	if header.Operation == "applyStreamPolicy" {
+		if !uniquePersistedFields(data) || json.Unmarshal(data, &value) != nil || !validCommand(command(value.fields)) {
+			return errors.New("invalid stream command")
+		}
+	} else if err := strictPersisted(data, &value); err != nil {
 		return err
 	}
 	*q = command(value.fields)

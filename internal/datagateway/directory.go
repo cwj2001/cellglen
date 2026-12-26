@@ -1,14 +1,21 @@
 package datagateway
 
 import (
+	"crypto/x509"
 	"errors"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
 // A directory is immutable once published. Only writers and Close take the lock;
 // resolving a request never waits for another node's TLS material to load.
 type nodeDirectory map[string]nodeEntry
+
+type directoryState struct {
+	nodes    nodeDirectory
+	identity *controlstreams.IdentityTopologySnapshot
+}
 
 type nodeEntry struct {
 	node   Node
@@ -17,7 +24,7 @@ type nodeEntry struct {
 
 func (g *Gateway) currentNodes() nodeDirectory {
 	if d := g.directory.Load(); d != nil {
-		return *d
+		return d.nodes
 	}
 	return nil
 }
@@ -28,7 +35,10 @@ func (g *Gateway) currentNodes() nodeDirectory {
 func (g *Gateway) SetNodes(nodes []Node) error {
 	g.directoryMu.Lock()
 	defer g.directoryMu.Unlock()
-	old := g.currentNodes()
+	if g.control != nil {
+		return errors.New("controller directory mode requires signed snapshots")
+	}
+	old := g.directory.Load()
 	if old == nil {
 		return errors.New("gateway is closed")
 	}
@@ -36,11 +46,15 @@ func (g *Gateway) SetNodes(nodes []Node) error {
 	if err != nil {
 		return err
 	}
-	return g.installNodes(old, next)
+	if err := g.prepareNodes(old.nodes, next, nil); err != nil {
+		return err
+	}
+	g.publishNodes(old.nodes, &directoryState{nodes: next})
+	return nil
 }
 
-// installNodes runs during startup or under directoryMu, after validation.
-func (g *Gateway) installNodes(old, next nodeDirectory) error {
+// prepareNodes runs during startup or under directoryMu, after validation.
+func (g *Gateway) prepareNodes(old, next nodeDirectory, allowed func(*x509.Certificate) bool) error {
 	cfg := g.clientConfig
 	for tag, entry := range next {
 		if prev, ok := old[tag]; ok && prev.node == entry.node {
@@ -49,7 +63,7 @@ func (g *Gateway) installNodes(old, next nodeDirectory) error {
 		}
 		n := entry.node
 		cfg.NodeID, cfg.Incarnation, cfg.NodeIdentity, cfg.URL = n.ID, n.Incarnation, n.Identity, n.URL
-		client, err := nodeagent.NewDataClient(cfg)
+		client, err := nodeagent.NewDataClientWithPeerPolicy(cfg, allowed)
 		if err != nil {
 			next.closeExcept(old)
 			return err
@@ -57,12 +71,15 @@ func (g *Gateway) installNodes(old, next nodeDirectory) error {
 		entry.client = client
 		next[tag] = entry
 	}
-	g.directory.Store(&next)
-	old.closeExcept(next)
 	return nil
 }
 
-// DataClient.Close only retires idle connections, not in-flight streams.
+func (g *Gateway) publishNodes(old nodeDirectory, next *directoryState) {
+	g.directory.Store(next)
+	old.closeExcept(next.nodes)
+}
+
+// Retiring clients closes idle connections and revokes their active TCP tunnels.
 func (d nodeDirectory) closeExcept(keep nodeDirectory) {
 	for tag, entry := range d {
 		if entry.client != nil && entry.client != keep[tag].client {

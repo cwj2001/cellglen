@@ -66,6 +66,7 @@ func (s *Server) configureNodeRegistry(ctx context.Context) error {
 	var err error
 	s.registryAPI, err = NewNodeRegistryAPI(NodeRegistryAPIConfig{
 		Store: store, ControllerIdentity: s.cfg.ControllerIdentity,
+		Authorize: s.controllerPeer, ReservedIdentity: s.reservedStreamIdentity,
 		CheckRemoveAllowed: s.checkNodeRemoveAllowed,
 		OnMutation: func(ctx context.Context) {
 			_, _ = s.directory.PollOnce(ctx)
@@ -241,7 +242,7 @@ func (d *executionRouter) acceptObservedProfile(n *executionNode, info nodeagent
 	h := info.Heartbeat
 	cfg := core.NodeConfig{ID: n.config.ID, Address: n.config.Address, TemplateID: h.TemplateID,
 		CPUCount: h.CPUCount, MemoryMB: h.MemoryMB, DiskSizeMB: h.DiskSizeMB,
-		PortMin: info.PortMin, PortMax: info.PortMax, MaxInstances: info.MaxInstances}
+		PortMin: info.PortMin, PortMax: info.PortMax, MaxInstances: info.DurableMaxInstances()}
 	if info.MaxSnapshots < 1 || !validRemoteProfile(cfg, d.defaultTemplate, d.defaultProfile) || validateNodeInfo(cfg, info, cluster) != nil {
 		return false
 	}
@@ -250,7 +251,7 @@ func (d *executionRouter) acceptObservedProfile(n *executionNode, info nodeagent
 	n.config.PortMin, n.config.PortMax = cfg.PortMin, cfg.PortMax
 	n.policyPoolIdentity, n.policyNativeHomeIdentity = info.PoolIdentity, info.NativeHomeIdentity
 	n.maxSnapshots = info.MaxSnapshots
-	n.info.MaxInstances, n.info.MaxSnapshots = info.MaxInstances, info.MaxSnapshots
+	n.info.MaxInstances, n.info.MaxSnapshots = info.DurableMaxInstances(), info.MaxSnapshots
 	if n.policyVersion == 0 {
 		n.policyVersion, n.info.PolicyVersion = info.PolicyVersion, info.PolicyVersion
 	}

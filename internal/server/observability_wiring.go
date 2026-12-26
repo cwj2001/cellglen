@@ -62,12 +62,19 @@ func (c *EventSinkConfig) open() (*observability.AsyncEventSink, error) {
 	} else {
 		backend = observability.NewHTTPBatchBackend(c.HTTPEndpoint, nil, nil)
 	}
-	return observability.NewAsyncEventSink(backend, observability.AsyncSinkOptions{OnError: func(err error) {
+	return observability.NewAsyncEventSink(backend, eventSinkOptions()), nil
+}
+
+func eventSinkOptions() observability.AsyncSinkOptions {
+	return observability.AsyncSinkOptions{OnError: func(err error) {
 		slog.Warn("sandbox event delivery failed", "error", err)
-	}}), nil
+	}}
 }
 
 func (s *sandboxGateway) closeTelemetry() error {
+	if live := s.runtime.Load(); live != nil {
+		return closeReplacedTelemetry(live.otlp, nil, live.sink, nil)
+	}
 	var err error
 	if s.otlp != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -99,16 +106,18 @@ const EventSandboxRelocated observability.EventType = "sandbox.relocated"
 
 type eventRelocator struct {
 	CheckpointRelocator
-	sink *observability.AsyncEventSink
+	sink func() *observability.AsyncEventSink
 }
 
 func (a eventRelocator) UpdateActivePin(ctx context.Context, update PinUpdate) error {
 	if err := a.CheckpointRelocator.UpdateActivePin(ctx, update); err != nil {
 		return err
 	}
-	a.sink.Emit(observability.RuntimeEvent{Type: EventSandboxRelocated,
-		SandboxID: update.SandboxID + "->" + update.ReplacementSandboxID,
-		NodeID:    update.OldNodeID + "->" + update.NewNodeID})
+	if sink := a.sink(); sink != nil {
+		sink.Emit(observability.RuntimeEvent{Type: EventSandboxRelocated,
+			SandboxID: update.SandboxID + "->" + update.ReplacementSandboxID,
+			NodeID:    update.OldNodeID + "->" + update.NewNodeID})
+	}
 	return nil
 }
 
@@ -137,8 +146,8 @@ func (s *sandboxGateway) measure(op observability.Operation, next http.HandlerFu
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		out := operationWriter{ResponseWriter: w}
-		if s.otlp != nil {
-			ctx, span := s.otlp.Start(r.Context(), name)
+		if otlp := s.currentOTLP(); otlp != nil {
+			ctx, span := otlp.Start(r.Context(), name)
 			r = r.WithContext(ctx)
 			defer func() { span.End(out.ok) }()
 		}
