@@ -40,7 +40,7 @@ func (h *authority) readAuditCounters(id string, slot int, receipt firecracker.N
 			return errors.New("audit counter boot mismatch")
 		}
 		return inNetworkNamespace(namespace(slot), func() error {
-			native, err := useNFTNetlink()
+			native, err := useNFTNetlink(h.config.NFTBackend)
 			if err != nil {
 				return err
 			}

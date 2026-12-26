@@ -237,7 +237,7 @@ func (h *authority) changeVolume(id string, slot int, path string) error {
 		if err != nil {
 			return err
 		}
-		jailer := resolveJailerBinary(exe, 0)
+		jailer := resolveJailerBinary(exe, 0, h.config.JailerPath)
 		if jailer == nil {
 			return errors.New("live volumes require a trusted native vmm-jailer")
 		}

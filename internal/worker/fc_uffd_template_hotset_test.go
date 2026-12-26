@@ -131,7 +131,7 @@ func TestFCTemplateHotSetShared(t *testing.T) {
 		}
 	}
 	t.Setenv("CELLGLEN_UFFD_HOTSET", " off ")
-	off, err := c.open(path)
+	off, err := c.open(path, Config{}.uffdHotsetEnabled())
 	fcMust(t, err)
 	defer off.Close()
 	if _, ok := off.(*firecracker.SparseFileUFFDBacking); !ok {

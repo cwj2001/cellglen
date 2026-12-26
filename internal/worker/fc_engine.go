@@ -358,7 +358,7 @@ func (f *Firecracker) directPeerEndpoint(i core.Instance, guestPort int) (netip.
 func (f *Firecracker) helper(ctx context.Context, verb string, args ...string) ([]byte, error) {
 	out := boundedOutput{max: 64 << 10}
 	diagnostic := helperStderr{}
-	if err := firecracker.RunNetworkHelper(ctx, f.Config().Helper, verb, nil, &out, &diagnostic, args...); err != nil {
+	if err := firecracker.RunNetworkHelper(f.w.config.HelperContext(ctx), f.w.config.Helper, verb, nil, &out, &diagnostic, args...); err != nil {
 		if errors.Is(err, firecracker.ErrNetworkHelperNotDispatched) {
 			return nil, err
 		}
@@ -415,7 +415,7 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 		if !restore && cached.matches(request, i.Egress.Digest) {
 			plan = cached.plan
 		} else if i.StorageMode != "none" {
-			plan, err = firecracker.PrepareNetwork(ctx, f.Config().Helper, i.ID, n.Index, request)
+			plan, err = firecracker.PrepareNetwork(f.w.config.HelperContext(ctx), f.w.config.Helper, i.ID, n.Index, request)
 			if err != nil {
 				return n, err
 			}
@@ -444,7 +444,7 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 		}
 		plan.CredentialBrokerPorts = brokerPorts
 	}
-	applied, err := firecracker.ApplyNetwork(ctx, f.Config().Helper, i.ID, n.Index, plan, guestPorts)
+	applied, err := firecracker.ApplyNetwork(f.w.config.HelperContext(ctx), f.w.config.Helper, i.ID, n.Index, plan, guestPorts)
 	if err != nil {
 		return n, err
 	}
@@ -524,7 +524,7 @@ func (f *Firecracker) UpdateNetwork(ctx context.Context, i core.Instance, newEgr
 	}
 	ctx, cancel := f.w.operation(ctx)
 	defer cancel()
-	updated, err := firecracker.UpdateNetwork(ctx, f.Config().Helper, i.ID, n.Index, plan)
+	updated, err := firecracker.UpdateNetwork(f.w.config.HelperContext(ctx), f.w.config.Helper, i.ID, n.Index, plan)
 	if err != nil {
 		cause := fmt.Errorf("net-update: %w", err)
 		if errors.Is(err, firecracker.ErrNetworkHelperNotDispatched) {
@@ -585,7 +585,7 @@ func (f *Firecracker) PlanEgress(ctx context.Context, id string, request egress.
 	if err != nil {
 		return egress.Captured{}, err
 	}
-	plan, err := firecracker.PrepareNetwork(ctx, f.Config().Helper, id, 1, r)
+	plan, err := firecracker.PrepareNetwork(f.w.config.HelperContext(ctx), f.w.config.Helper, id, 1, r)
 	if err != nil {
 		return plan.Policy, err
 	}
@@ -870,7 +870,7 @@ func (f *Firecracker) reserveSlot(id string, n fcNetwork) (fcNetwork, error) {
 	// miss, but cannot bypass the builder lease or grant any slot custody.
 	var hints fcPreparedSnapshot
 	if !n.Vsock && n.Index == 0 {
-		hints = f.prepared.snapshot(f.w.config.Helper)
+		hints = f.prepared.snapshot(f.w.config)
 	}
 	lock, err := os.OpenFile(filepath.Join(f.Config().Home, "networks.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {

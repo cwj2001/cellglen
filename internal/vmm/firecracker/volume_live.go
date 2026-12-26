@@ -47,7 +47,7 @@ func (d *Driver) liveVolume(ctx context.Context, verb, id string, slot int, path
 	}
 	// Never abandon a dispatched mutation: cancellation cannot allow the
 	// caller to discard a stage while the helper is still switching drives.
-	res, used, dispatched, err := callHelperDaemon(ctx, d.Helper, verb, args, nil, true)
+	res, used, dispatched, err := callHelperDaemon(WithHelperSocket(ctx, d.HelperSocket), d.Helper, verb, args, nil, true)
 	if used {
 		if res.FD != nil {
 			_ = res.FD.Close()

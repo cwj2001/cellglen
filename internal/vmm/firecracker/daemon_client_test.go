@@ -191,6 +191,37 @@ func TestResolveHelperDaemonSocketMatrix(t *testing.T) {
 	autoSock := filepath.Join(shortSocketDir(t), "auto.sock")
 	setDaemonAutoSocketPathForTest(t, autoSock)
 
+	t.Run("config_socket_is_required_unless_env_disables_it", func(t *testing.T) {
+		missing := filepath.Join(shortSocketDir(t), "configured.sock")
+		t.Setenv(HelperDaemonSocketEnv, "")
+		sudoMarker := installFailingSudoSentinel(t)
+		ctx := WithHelperSocket(t.Context(), missing)
+		if err := ProbeHelperDaemon(ctx, installedHelper); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("configured probe = %v, want required socket failure", err)
+		}
+		d := &Driver{Root: t.TempDir(), Helper: installedHelper, HelperSocket: missing}
+		if _, err := d.List(); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("configured driver listing = %v, want required socket failure", err)
+		}
+		if err := RunNetworkHelper(ctx, installedHelper, "net-plan", nil, nil, nil); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("configured network helper = %v, want required socket failure", err)
+		}
+		if _, err := os.Stat(sudoMarker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("sudo ran despite required socket failure: %v", err)
+		}
+		if err := ProbeHelperDaemon(WithHelperSocket(t.Context(), "off"), installedHelper); err != nil {
+			t.Fatalf("JSON off attempted daemon probe: %v", err)
+		}
+		t.Setenv(HelperDaemonSocketEnv, "off")
+		if err := ProbeHelperDaemon(ctx, installedHelper); err != nil {
+			t.Fatalf("environment off did not override configured socket: %v", err)
+		}
+		t.Setenv(HelperDaemonSocketEnv, "relative/socket")
+		if err := ProbeHelperDaemon(ctx, installedHelper); err == nil {
+			t.Fatal("invalid environment override did not fail closed")
+		}
+	})
+
 	t.Run("disabled_env_values", func(t *testing.T) {
 		for _, val := range []string{"", "off", "OFF", "disabled", "Disabled", "none", "  NoNe  "} {
 			t.Setenv(HelperDaemonSocketEnv, val)

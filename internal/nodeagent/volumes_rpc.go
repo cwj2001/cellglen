@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/volumes"
@@ -142,9 +143,8 @@ func marshalLiveVolumeCommand(q command) ([]byte, error) {
 	return json.Marshal(wire)
 }
 
-// These envelopes reject aliases, duplicates, nulls, and foreign fields even
-// when they would decode to zero values. Missing IDs (bad shape) are distinct
-// from IDs with invalid contents (a domain error from the live volume service).
+// Decode exact keys with duplicate detection before deciding which fields are
+// admissible for this command, disposition, or observation.
 func liveVolumeFields(data []byte, nested ...string) (map[string]json.RawMessage, error) {
 	var fields map[string]json.RawMessage
 	if !uniquePersistedFields(data, nested...) || json.Unmarshal(data, &fields) != nil || fields == nil {
@@ -160,6 +160,29 @@ func takeLiveVolumeField[T any](fields map[string]json.RawMessage, key string, d
 	}
 	delete(fields, key)
 	return !bytes.Equal(raw, []byte("null")) && json.Unmarshal(raw, dst) == nil
+}
+
+// Additive observations are ignored, but aliases and fields belonging to a
+// different response shape are not extensions.
+func onlyVolumeExtensions(fields map[string]json.RawMessage, reserved ...string) bool {
+	for key := range fields {
+		for _, field := range reserved {
+			if strings.EqualFold(key, field) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func decodePeerOwner(raw json.RawMessage, owner *core.ExecutionOwner) error {
+	fields, err := liveVolumeFields(raw)
+	if err != nil || !takeLiveVolumeField(fields, "nodeId", &owner.NodeID, true) ||
+		!takeLiveVolumeField(fields, "incarnation", &owner.Incarnation, true) ||
+		!takeLiveVolumeField(fields, "generation", &owner.Generation, true) || len(fields) != 0 {
+		return errLiveVolumeWire
+	}
+	return nil
 }
 
 func unmarshalLiveVolumeCommand(data []byte, q *command, op string) error {
@@ -194,7 +217,8 @@ func decodeLiveVolumeAttachment(raw json.RawMessage) (SandboxVolumeAttachment, e
 	if err != nil || !takeLiveVolumeField(fields, "volumeID", &item.VolumeID, true) ||
 		!takeLiveVolumeField(fields, "mountPath", &item.MountPath, true) ||
 		!takeLiveVolumeField(fields, "readOnly", &item.ReadOnly, true) ||
-		!takeLiveVolumeField(fields, "slot", &item.Slot, true) || len(fields) != 0 ||
+		!takeLiveVolumeField(fields, "slot", &item.Slot, true) ||
+		!onlyVolumeExtensions(fields, "volumeID", "mountPath", "readOnly", "slot") ||
 		item.Slot < 0 || item.Slot >= volumes.MaxVolumesPerSandbox ||
 		volumes.ValidateVolumeID(item.VolumeID) != nil || volumes.ValidateMountPath(item.MountPath) != nil {
 		return SandboxVolumeAttachment{}, errLiveVolumeWire
@@ -213,14 +237,11 @@ func decodeLiveVolumeResponse(r io.Reader, q command) (response, error) {
 	}
 	var out response
 	var format int
-	owner, err := liveVolumeFields(fields["owner"])
-	delete(fields, "owner")
-	if err != nil || !takeLiveVolumeField(owner, "nodeId", &out.Owner.NodeID, true) ||
-		!takeLiveVolumeField(owner, "incarnation", &out.Owner.Incarnation, true) ||
-		!takeLiveVolumeField(owner, "generation", &out.Owner.Generation, true) || len(owner) != 0 ||
+	if decodePeerOwner(fields["owner"], &out.Owner) != nil ||
 		!takeLiveVolumeField(fields, "format", &format, true) || format != 3 {
 		return response{}, errLiveVolumeWire
 	}
+	delete(fields, "owner")
 	if _, failed := fields["code"]; failed {
 		if !takeLiveVolumeField(fields, "code", &out.Code, true) || !knownLiveVolumeError(out.Code) ||
 			!takeLiveVolumeField(fields, "pending", &out.Pending, false) ||
@@ -267,7 +288,8 @@ func decodeLiveVolumeResponse(r io.Reader, q command) (response, error) {
 		}
 		out.Volumes = &items
 	}
-	if len(fields) != 0 {
+	if !onlyVolumeExtensions(fields, "format", "owner", "code", "pending", "nativeStarted", "cleanupComplete",
+		"volumeSandboxID", "volume", "volumes", "detached", "authenticatedDisposition") {
 		return response{}, errLiveVolumeWire
 	}
 	return out, nil

@@ -164,7 +164,7 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 	tr.DisableKeepAlives = true
 	w := &Worker{config: c, resources: resources, client: &http.Client{Transport: tr, Timeout: time.Duration(c.OperationTimeoutSeconds) * time.Second}}
 	f := &Firecracker{w: w, balloon: balloon, jail: &jail, maxSlots: jail.Slots, mountGuestVolumes: true,
-		driver: fcDriverAdapter{&firecracker.Driver{Root: c.Home, Helper: c.Helper, DiskLimits: limits}}}
+		driver: fcDriverAdapter{&firecracker.Driver{Root: c.Home, Helper: c.Helper, HelperSocket: c.HelperSocket, DiskLimits: limits}}}
 	f.jailStateDir = jail.StateDir
 	f.configureGuestTransport(tr)
 	if c.BaseStoreDir != "" {

@@ -32,7 +32,7 @@ import (
 func TestNFTBackend(t *testing.T) {
 	for _, value := range []string{"", "netlink", "NETLINK", " netLink\t", "cli", "CLI", " clI ", "unknown"} {
 		t.Setenv(nftBackendEnv, value)
-		native, err := useNFTNetlink()
+		native, err := useNFTNetlink("")
 		if value == "unknown" {
 			if err == nil || !strings.Contains(err.Error(), nftBackendEnv) {
 				t.Fatalf("invalid backend accepted: %v", err)
@@ -527,7 +527,7 @@ func testNFTRulesetParity(t *testing.T) {
 		if fresh {
 			nftRequire(t, InstallFreshNamespace(scenario.script, true))
 		} else {
-			nftRequire(t, ReplaceNamespacePolicy(scenario.script))
+			nftRequire(t, replaceNamespacePolicy("", scenario.script))
 		}
 		native := canonicalRuleset(t, scenario.slot)
 		observed := nftNamespaceObservation(t, conn, scenario.slot)
@@ -536,7 +536,7 @@ func testNFTRulesetParity(t *testing.T) {
 		if fresh {
 			nftRequire(t, InstallFreshNamespace(scenario.script, false))
 		} else {
-			nftRequire(t, ReplaceNamespacePolicy(scenario.script))
+			nftRequire(t, replaceNamespacePolicy("", scenario.script))
 		}
 		sameNFTBytes(t, native, canonicalRuleset(t, scenario.slot))
 		if cli := nftNamespaceObservation(t, conn, scenario.slot); !bytes.Equal(observed, cli) {
@@ -991,12 +991,12 @@ func testNFTEnforcement(t *testing.T) {
 	overdue.DomainLeases = cloneDomainLeaseJournal(scenario.slot.DomainLeases)
 	overdue.DomainLeases.Committed[0].Timeout = 20 * time.Second
 	reject(overdue, "intent deadline")
-	nftRequire(t, ReplaceNamespacePolicy(scenario.script))
+	nftRequire(t, replaceNamespacePolicy("", scenario.script))
 	nftRequire(t, nft("add table ip rogue\n"))
 	reject(scenario.slot, "installed network policy mismatch")
 	nftRequire(t, nft("delete table ip rogue\ndelete table arp cellglen_egress\n"))
 	reject(scenario.slot, "nft projection inspection unavailable")
-	nftRequire(t, ReplaceNamespacePolicy(scenario.script))
+	nftRequire(t, replaceNamespacePolicy("", scenario.script))
 	if !bytes.Equal(baseline, nftNamespaceObservation(t, conn, scenario.slot)) {
 		t.Fatal("replacement changed identity")
 	}
@@ -1004,7 +1004,7 @@ func testNFTEnforcement(t *testing.T) {
 	if bytes.Equal(baseline, nftNamespaceObservation(t, conn, scenario.slot)) {
 		t.Fatal("extra rule not detected")
 	}
-	nftRequire(t, ReplaceNamespacePolicy(strings.Replace(scenario.script, "443, 8443", "443, 8444", 1)))
+	nftRequire(t, replaceNamespacePolicy("", strings.Replace(scenario.script, "443, 8443", "443, 8444", 1)))
 	if bytes.Equal(baseline, nftNamespaceObservation(t, conn, scenario.slot)) {
 		t.Fatal("anonymous port set tampering not detected")
 	}
@@ -1013,9 +1013,9 @@ func testNFTEnforcement(t *testing.T) {
 	nftRequire(t, nft("flush ruleset\n"+strings.Replace(scenario.script, "size 32", "size 31", 1)))
 	reject(scenario.slot, "metadata mismatch")
 	noDomains := compileNFTScenario(t, networkConfig(), firecracker.NetworkRequest{}, nil, 1)
-	nftRequire(t, ReplaceNamespacePolicy(noDomains.script))
+	nftRequire(t, replaceNamespacePolicy("", noDomains.script))
 	reject(scenario.slot, "missing expected generated")
-	nftRequire(t, ReplaceNamespacePolicy(scenario.script))
+	nftRequire(t, replaceNamespacePolicy("", scenario.script))
 	nftRequire(t, nft("add set inet cellglen_egress extra { type ipv4_addr; }\n"))
 	empty := nftNamespaceObservation(t, conn, scenario.slot)
 	nftRequire(t, nft("add element inet cellglen_egress extra { 198.51.100.50 }\n"))
@@ -1183,7 +1183,7 @@ func testNFTDigestCache(t *testing.T) {
 		if got := observe(s, 1, false); got == baseline || entry().nsNFTGen == before.nsNFTGen {
 			t.Fatal("slot rule mutation did not change generation and enforcement digest")
 		}
-		nftRequire(t, inNetworkNamespace(name, func() error { return ReplaceNamespacePolicy(scenario.script) }))
+		nftRequire(t, inNetworkNamespace(name, func() error { return replaceNamespacePolicy("", scenario.script) }))
 		unchanged(1)
 		unchanged(0)
 	})

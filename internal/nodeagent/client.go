@@ -88,14 +88,22 @@ type peerResponse response
 
 func (out *peerResponse) UnmarshalJSON(data []byte) error {
 	var header struct {
-		Code string `json:"code"`
+		Code            json.RawMessage `json:"code"`
+		Pending         json.RawMessage `json:"pending"`
+		NativeStarted   json.RawMessage `json:"nativeStarted"`
+		CleanupComplete json.RawMessage `json:"cleanupComplete"`
 	}
-	if !uniquePersistedFields(data) || json.Unmarshal(data, &header) != nil {
+	var code string
+	if !uniquePersistedFields(data) || json.Unmarshal(data, &header) != nil ||
+		header.Code != nil && (bytes.Equal(header.Code, []byte("null")) || json.Unmarshal(header.Code, &code) != nil) ||
+		bytes.Equal(header.Pending, []byte("null")) || bytes.Equal(header.NativeStarted, []byte("null")) ||
+		bytes.Equal(header.CleanupComplete, []byte("null")) {
 		return errors.New("invalid peer response")
 	}
 	type fields response
 	var wire struct {
-		Format int `json:"format"`
+		Format int             `json:"format"`
+		Owner  json.RawMessage `json:"owner"`
 		fields
 		Instance      *peerInstance              `json:"instance"`
 		Instances     []peerInstance             `json:"instances"`
@@ -105,14 +113,14 @@ func (out *peerResponse) UnmarshalJSON(data []byte) error {
 		PlacementHint *peerPlacementCapacityHint `json:"placementHint"`
 	}
 	var err error
-	if header.Code == "" {
+	if code == "" {
 		err = json.Unmarshal(data, &wire)
 	} else {
 		d := json.NewDecoder(bytes.NewReader(data))
 		d.DisallowUnknownFields()
 		err = d.Decode(&wire)
 	}
-	if err != nil || wire.Format != 3 {
+	if err != nil || wire.Format != 3 || wire.Owner != nil && decodePeerOwner(wire.Owner, &wire.fields.Owner) != nil {
 		return errors.New("invalid peer response")
 	}
 	*out = peerResponse(wire.fields)

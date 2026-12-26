@@ -69,8 +69,8 @@ func (f *Firecracker) UpdatePublishedPorts(ctx context.Context, i core.Instance,
 	plan := firecracker.NetworkPlan{Policy: i.Egress, PublishedTCP: ports, PublishedTCPRanges: ranges}
 	ctx, cancel := f.w.operation(ctx)
 	defer cancel()
-	helper := f.Config().Helper
-	updated, err := firecracker.UpdateNetwork(ctx, helper, i.ID, n.Index, plan)
+	helper := f.w.config.Helper
+	updated, err := firecracker.UpdateNetwork(f.w.config.HelperContext(ctx), helper, i.ID, n.Index, plan)
 	if err != nil {
 		return fmt.Errorf("update published ports: %w", err)
 	}

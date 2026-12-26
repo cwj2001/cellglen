@@ -238,6 +238,12 @@ func TestClientRejectsInvalidPeerResponse(t *testing.T) {
 		{"trailing junk", func(b []byte) []byte { return append(b, '!') }},
 		{"duplicate", func(b []byte) []byte { return bytes.Replace(b, []byte(`"info":`), []byte(`"info":null,"info":`), 1) }},
 		{"wrong format", func(b []byte) []byte { return bytes.Replace(b, []byte(`"format":3`), []byte(`"format":4`), 1) }},
+		{"unknown owner field", func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`"owner":{`), []byte(`"owner":{"futureRole":"controller",`), 1)
+		}},
+		{"null disposition", func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`{`), []byte(`{"cleanupComplete":null,`), 1)
+		}},
 		{"known field type", func(b []byte) []byte {
 			return bytes.Replace(b, []byte(`"heartbeat":`), []byte(`"heartbeat":false,"unknown":`), 1)
 		}},

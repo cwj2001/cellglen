@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -43,8 +42,8 @@ type fcTemplateHotEntry struct {
 	elem       *list.Element // nil until the fill completes
 }
 
-func (c *fcTemplateHotCache) open(path string) (firecracker.UFFDBacking, error) {
-	if c.maxBytes < fcDiffChunkSize || strings.EqualFold(strings.TrimSpace(os.Getenv("CELLGLEN_UFFD_HOTSET")), "off") {
+func (c *fcTemplateHotCache) open(path string, hotset bool) (firecracker.UFFDBacking, error) {
+	if !hotset || c.maxBytes < fcDiffChunkSize {
 		return fcBuildSparseMemBacking(path)
 	}
 	// A slow sparse scan must not age an ambiguous stamp into eligibility.

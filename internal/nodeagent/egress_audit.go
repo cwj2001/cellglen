@@ -324,7 +324,7 @@ func (a *Agent) AttachEgressAudit(ctx context.Context, helper, id string, slot i
 	if prev := r.attaching[key]; prev != nil {
 		prev.cancel()
 	}
-	life, cancel := context.WithCancel(r.ctx)
+	life, cancel := context.WithCancel(a.cfg.Worker.HelperContext(r.ctx))
 	token := &egressAuditAttach{cancel: cancel}
 	r.attaching[key] = token
 	r.mu.Unlock()
@@ -378,7 +378,11 @@ func (a *Agent) startEgressAuditStreamLocked(life context.Context, cancel contex
 	if helper != "" {
 		entry.activity = make(chan struct{}, 1)
 		entry.polls = make(chan counterRequest)
-		r.wg.Go(func() { r.pollEgressCountersDynamic(entry, helper, firecracker.ReadAuditCounters) })
+		r.wg.Go(func() {
+			r.pollEgressCountersDynamic(entry, helper, func(ctx context.Context, helper, id string, slot int, receipt firecracker.NetworkReceipt) (nflog.CounterSnapshot, error) {
+				return firecracker.ReadAuditCounters(a.cfg.Worker.HelperContext(ctx), helper, id, slot, receipt)
+			})
+		})
 	}
 	r.wg.Go(func() {
 		defer cancel()
@@ -468,7 +472,7 @@ func (a *Agent) reattachEgressAudit(ctx context.Context, helper, id string, slot
 	}
 	// Reserve the replacement before unlocking so a concurrent detach can
 	// cancel it even while we wait for the old group to be unbound.
-	life, cancel := context.WithCancel(r.ctx)
+	life, cancel := context.WithCancel(a.cfg.Worker.HelperContext(r.ctx))
 	token := &egressAuditAttach{cancel: cancel}
 	r.attaching[key] = token
 	r.mu.Unlock()

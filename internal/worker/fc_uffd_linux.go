@@ -818,7 +818,7 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 		backing, err = f.pinMemOverlay(ctx, f.vmDir(id), overlay)
 		input.Mem = "" // Only snapshot.state exists in the materialized directory.
 	default:
-		backing, err = fcNodeTemplateHotSets.open(input.Mem)
+		backing, err = fcNodeTemplateHotSets.open(input.Mem, f.w.config.uffdHotsetEnabled())
 	}
 	if err != nil {
 		return fcRun{}, err

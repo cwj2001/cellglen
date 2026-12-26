@@ -286,7 +286,7 @@ func (h *authority) handleDomainDNS(ctx context.Context, id string, slot int, re
 		leaseDeps: domainLeaseDeps{
 			saveState: h.save,
 			runNFT: func(runCtx context.Context, script string) error {
-				native, err := useNFTNetlink()
+				native, err := useNFTNetlink(h.config.NFTBackend)
 				if err != nil {
 					return err
 				}

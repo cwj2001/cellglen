@@ -20,8 +20,11 @@ const (
 	netnsDir      = "/run/netns"
 )
 
-func useNetlinkBackend(env string) (bool, error) {
-	value := os.Getenv(env)
+func useNetlinkBackend(env, configured string) (bool, error) {
+	value := configured
+	if override := os.Getenv(env); override != "" {
+		value = override
+	}
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "", "netlink":
 		return true, nil

@@ -78,6 +78,27 @@ func (d *sharedMemfdRestoreDriver) RestoreWithUFFD(ctx context.Context, id strin
 	return run, nil
 }
 
+func TestFCSharedMemfdConfigAndEmergencyOverride(t *testing.T) {
+	f := &Firecracker{
+		w:      &Worker{config: Config{SharedMemfd: "on"}},
+		driver: &sharedMemfdDriver{version: "v1.19.0"},
+	}
+	hostErr := errors.New("unsafe THP")
+	f.uffd.checkSharedMemfdTHP = func() error { return hostErr }
+	t.Setenv(firecracker.SharedMemfdEnv, "")
+	if enabled, err := f.resolveSharedMemfdMode(t.Context()); enabled || !errors.Is(err, hostErr) {
+		t.Fatalf("JSON on bypassed host qualification: %t, %v", enabled, err)
+	}
+	f.uffd.checkSharedMemfdTHP = func() error { return nil }
+	if enabled, err := f.resolveSharedMemfdMode(t.Context()); !enabled || err != nil {
+		t.Fatalf("qualified JSON on: %t, %v", enabled, err)
+	}
+	t.Setenv(firecracker.SharedMemfdEnv, "off")
+	if enabled, err := f.resolveSharedMemfdMode(t.Context()); enabled || err != nil {
+		t.Fatalf("environment off did not override JSON on: %t, %v", enabled, err)
+	}
+}
+
 func TestFCDriverAdapterUsesHelperVersionAuthority(t *testing.T) {
 	dir := t.TempDir()
 	untrusted := filepath.Join(dir, "firecracker")

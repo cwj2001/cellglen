@@ -150,12 +150,17 @@ func newDaemonServer(socketPath, policyPath string, reaper *pidfdReaper) *daemon
 }
 
 func openAuthorityForDaemon(reaper *pidfdReaper) (*authority, error) {
-	native, err := useNFTNetlink()
+	h, err := openAuthorityMode(false, reaper)
 	if err != nil {
 		return nil, err
 	}
-	h, err := openAuthorityMode(false, reaper)
+	if _, err := useNetlinkBackend(netBackendEnv, h.config.NetBackend); err != nil {
+		h.close()
+		return nil, err
+	}
+	native, err := useNFTNetlink(h.config.NFTBackend)
 	if err != nil {
+		h.close()
 		return nil, err
 	}
 	if err := h.ensureHostNATInitialized(native); err != nil {

@@ -52,7 +52,7 @@ func TestJailerSelection(t *testing.T) {
 	check := func(override string, want bool) {
 		t.Helper()
 		t.Setenv("CELLGLEN_VMM_JAILER_PATH", override)
-		f := resolveJailerBinary(exe, owner)
+		f := resolveJailerBinary(exe, owner, "")
 		if f != nil {
 			defer f.Close()
 		}
@@ -82,6 +82,17 @@ func TestJailerSelection(t *testing.T) {
 	uffdMust(t, os.Symlink(other, path))
 	check("", false)
 	check(other, true)
+	t.Setenv("CELLGLEN_VMM_JAILER_PATH", "")
+	if f := resolveJailerBinary(exe, owner, other); f == nil {
+		t.Fatal("configured trusted jailer was not selected")
+	} else {
+		f.Close()
+	}
+	t.Setenv("CELLGLEN_VMM_JAILER_PATH", path)
+	if f := resolveJailerBinary(exe, owner, other); f != nil {
+		f.Close()
+		t.Fatal("untrusted environment override fell back to configured jailer")
+	}
 	link := filepath.Join(t.TempDir(), "linked")
 	uffdMust(t, os.Symlink(dir, link))
 	check(filepath.Join(link, filepath.Base(other)), false)
@@ -360,9 +371,17 @@ func btoi(b bool) int {
 }
 
 func TestJailerMemoryMergeFlag(t *testing.T) {
+	t.Setenv("CELLGLEN_VMM_JAILER_MEMORY_MERGE", "")
+	if !jailerMemoryMerge(true) {
+		t.Fatal("empty environment suppressed configured memory merging")
+	}
+	t.Setenv("CELLGLEN_VMM_JAILER_MEMORY_MERGE", "0")
+	if jailerMemoryMerge(true) {
+		t.Fatal("environment could not disable configured memory merging")
+	}
 	for value, want := range map[string]bool{"": false, "0": false, "off": false, "false": false, "yes": false, "1": true, "true": true, "TRUE": true} {
 		t.Setenv("CELLGLEN_VMM_JAILER_MEMORY_MERGE", value)
-		if got := jailerMemoryMerge(); got != want {
+		if got := jailerMemoryMerge(false); got != want {
 			t.Errorf("CELLGLEN_VMM_JAILER_MEMORY_MERGE=%q: got %t want %t", value, got, want)
 		}
 	}
@@ -469,7 +488,7 @@ int main(int argc, char **argv) {
 func TestJailerProcess(t *testing.T) {
 	path := compileJailer(t, `#include "main.c"`)
 	t.Setenv("CELLGLEN_VMM_JAILER_PATH", path)
-	pin := resolveJailerBinary("", uint32(os.Geteuid()))
+	pin := resolveJailerBinary("", uint32(os.Geteuid()), "")
 	if pin == nil {
 		t.Fatal("trusted executable rejected")
 	}

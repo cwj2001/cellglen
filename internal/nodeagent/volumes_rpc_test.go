@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -197,6 +198,29 @@ func TestLiveVolumeRPCRejectsMixedRequestsAndWrongOwners(t *testing.T) {
 	}
 }
 
+func TestLiveVolumeRPCAcceptsAdditivePeerObservations(t *testing.T) {
+	h := newLiveVolumeRPCFixture(t)
+	ctx := t.Context()
+	instance, err := h.client.Create(ctx, h.request())
+	mustOK(t, err)
+	client := placementCorruptingClient(t, h, func(body []byte) []byte {
+		body = bytes.Replace(body, []byte(`{`), []byte(`{"peerDiagnostics":{"epoch":5},`), 1)
+		return bytes.Replace(body, []byte(`"volumeID":"work"`), []byte(`"volumeID":"work","attachmentMetadata":{"revision":9}`), 1)
+	})
+	service := Service(client).(LiveVolumeService)
+	want := SandboxVolumeAttachment{VolumeID: "work", MountPath: volumes.DefaultMountPath, ReadOnly: true}
+	attached, err := service.AttachSandboxVolume(ctx, LiveVolumeAttachRequest{
+		SandboxID: instance.ID, VolumeID: want.VolumeID, ReadOnly: want.ReadOnly,
+	})
+	if err != nil || attached != want {
+		t.Fatalf("extended attach = %#v, %v; want %#v", attached, err, want)
+	}
+	items, err := service.ListSandboxVolumes(ctx, instance.ID)
+	if err != nil || !slices.Equal(items, []SandboxVolumeAttachment{want}) {
+		t.Fatalf("extended list = %#v, %v; want %#v", items, err, want)
+	}
+}
+
 func TestLiveVolumeRPCRejectsMalformedAuthenticatedList(t *testing.T) {
 	h := newLiveVolumeRPCFixture(t)
 	i, err := h.client.Create(t.Context(), h.request())
@@ -213,6 +237,10 @@ func TestLiveVolumeRPCRejectsMalformedAuthenticatedList(t *testing.T) {
 		`"volumes":[],"volumes":[]`,
 		`"volumes":[],"detached":true`,
 		`"volumes":[],"code":"volume_not_found"`,
+		`"volumes":[],"VolumeSandboxID":"other"`,
+		`"volumes":[],"pending":false`,
+		`"volumes":[{"volumeID":"work","volumeId":"other","mountPath":"/workspace","readOnly":false,"slot":0}]`,
+		`"volumes":[{"volumeID":"work","mountPath":"/workspace","readOnly":false,"slot":0,"metadata":{"revision":1,"revision":2}}]`,
 	}
 	var mode atomic.Int32
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

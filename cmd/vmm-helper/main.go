@@ -197,7 +197,7 @@ func (h *authority) netnsIdentity(n int) (uint64, uint64, error) {
 }
 
 func (h *authority) destroySlotNet(n int) error {
-	native, err := useNetlinkBackend(netBackendEnv)
+	native, err := useNetlinkBackend(netBackendEnv, h.config.NetBackend)
 	if err != nil {
 		return err
 	}
@@ -235,7 +235,7 @@ func (h *authority) createHostVeth(n int, host string) error {
 	if h.netOps != nil && h.netOps.createHostVeth != nil {
 		return h.withHostIFLock(unix.LOCK_EX, func() error { return h.netOps.createHostVeth(n, host) })
 	}
-	native, err := useNetlinkBackend(netBackendEnv)
+	native, err := useNetlinkBackend(netBackendEnv, h.config.NetBackend)
 	if err != nil {
 		return err
 	}
@@ -253,7 +253,7 @@ func (h *authority) configureHostIPv6(n int) error {
 		if h.netOps != nil && h.netOps.configureHostIPv6 != nil {
 			return h.netOps.configureHostIPv6(n)
 		}
-		native, err := useNetlinkBackend(netBackendEnv)
+		native, err := useNetlinkBackend(netBackendEnv, h.config.NetBackend)
 		if err != nil {
 			return err
 		}
@@ -265,8 +265,8 @@ func (h *authority) configureHostIPv6(n int) error {
 	})
 }
 
-func writeBlankNetnsBaseline(host, peer string, vmUID int) error {
-	native, err := useNetlinkBackend(netBackendEnv)
+func (h *authority) writeBlankNetnsBaseline(host, peer string, vmUID int) error {
+	native, err := useNetlinkBackend(netBackendEnv, h.config.NetBackend)
 	if err != nil {
 		return err
 	}
@@ -298,7 +298,7 @@ func (h *authority) setupBlankNS(n int, host, peer string, vmUID int) error {
 		return h.netOps.setupBlankNS(n, host, peer, vmUID)
 	}
 	return inNetworkNamespace(namespace(n), func() error {
-		return writeBlankNetnsBaseline(host, peer, vmUID)
+		return h.writeBlankNetnsBaseline(host, peer, vmUID)
 	})
 }
 
@@ -342,12 +342,12 @@ func (h *authority) configureSlotNS(s state, warm bool, host, peer string, vmUID
 			return errors.New("network namespace identity mismatch")
 		}
 		if !warm {
-			if err := writeBlankNetnsBaseline(host, peer, vmUID); err != nil {
+			if err := h.writeBlankNetnsBaseline(host, peer, vmUID); err != nil {
 				return err
 			}
 		}
 		if ipv6 {
-			native, err := useNetlinkBackend(netBackendEnv)
+			native, err := useNetlinkBackend(netBackendEnv, h.config.NetBackend)
 			if err != nil {
 				return err
 			}
@@ -380,7 +380,7 @@ func (h *authority) updateSlotNS(n int, script string) error {
 		return h.netOps.updateSlotNS(n, script)
 	}
 	return inNetworkNamespace(namespace(n), func() error {
-		return ReplaceNamespacePolicy(script)
+		return replaceNamespacePolicy(h.config.NFTBackend, script)
 	})
 }
 
@@ -418,11 +418,11 @@ func (h *authority) downRecord(s state) (err error) {
 		return errors.New("air-gapped slot has no network to tear down")
 	}
 	h.invalidateDigestCache(n)
-	nativeNet, err := useNetlinkBackend(netBackendEnv)
+	nativeNet, err := useNetlinkBackend(netBackendEnv, h.config.NetBackend)
 	if err != nil {
 		return err
 	}
-	native, err := useNFTNetlink()
+	native, err := useNFTNetlink(h.config.NFTBackend)
 	if err != nil {
 		return err
 	}
@@ -582,10 +582,10 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 		t.prepare.Add(1)
 		defer t.finishPrepare(&err)
 	}
-	if _, err := useNetlinkBackend(netBackendEnv); err != nil {
+	if _, err := useNetlinkBackend(netBackendEnv, h.config.NetBackend); err != nil {
 		return err
 	}
-	native, err := useNFTNetlink()
+	native, err := useNFTNetlink(h.config.NFTBackend)
 	if err != nil {
 		return err
 	}
@@ -784,7 +784,7 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 // Only issuance selects the configured backend. Persist the projection format
 // alongside the digest without changing the public network receipt.
 func (h *authority) issueNetworkReceipt(s *state, out io.Writer, p namespaceProjection) error {
-	native, err := useNFTNetlink()
+	native, err := useNFTNetlink(h.config.NFTBackend)
 	if err != nil {
 		return err
 	}

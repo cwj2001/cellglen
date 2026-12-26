@@ -80,6 +80,6 @@ func (a *Agent) serveReadinessProbe(w http.ResponseWriter, r *http.Request) {
 		"worker":     open && capacity.Availability == "available",
 		"admission":  open && admissionReason == "",
 		"kvm":        kvm,
-		"vmm_helper": helper && firecracker.ProbeHelperDaemon(r.Context(), a.cfg.Worker.Helper) == nil,
+		"vmm_helper": helper && firecracker.ProbeHelperDaemon(a.cfg.Worker.HelperContext(r.Context()), a.cfg.Worker.Helper) == nil,
 	})
 }

@@ -9,6 +9,52 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestWorkerRuntimeConfigUpgradeAndValidation(t *testing.T) {
+	const legacy = `{"firecracker":"/opt/fc","kernel":"/opt/kernel","helper":"/opt/helper","templateDir":"/opt/tpl","home":"/home/node","cpuCount":1,"memoryMB":128,"diskSizeMB":512,"operationTimeoutSeconds":60}`
+	var old Config
+	if err := json.Unmarshal([]byte(legacy), &old); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateConfigFields(old); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CELLGLEN_UFFD_HOTSET", "")
+	if !old.uffdHotsetEnabled() {
+		t.Fatal("legacy worker lost default hotset")
+	}
+	if data, err := json.Marshal(old); err != nil || string(data) != legacy {
+		t.Fatalf("legacy worker custody changed: %s, %v", data, err)
+	}
+	cfg := old
+	if err := json.Unmarshal([]byte(`{"sharedMemfd":"auto","uffdHotset":false,"helperSocket":"/run/custom/helper.sock"}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateConfigFields(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Equal(old) || !cfg.Equal(cfg.normalized()) || cfg.uffdHotsetEnabled() {
+		t.Fatal("new settings not preserved by the worker config")
+	}
+	copy := cfg.normalized()
+	*copy.UFFDHotset = true
+	if cfg.uffdHotsetEnabled() || cfg.Equal(copy) {
+		t.Fatal("normalization did not isolate UFFD hotset pointer")
+	}
+	t.Setenv("CELLGLEN_UFFD_HOTSET", "on")
+	if !cfg.uffdHotsetEnabled() {
+		t.Fatal("environment did not override JSON disable")
+	}
+	t.Setenv("CELLGLEN_UFFD_HOTSET", " OFF ")
+	if copy.uffdHotsetEnabled() {
+		t.Fatal("environment did not override JSON enable")
+	}
+	for _, invalid := range []Config{{SharedMemfd: "ON"}, {HelperSocket: "@abstract"}, {HelperSocket: "/run/../helper.sock"}} {
+		if ValidateTemplatesFields(invalid, false) == nil {
+			t.Fatalf("accepted invalid runtime setting: %+v", invalid)
+		}
+	}
+}
+
 func TestWorkerMemBackendSelection(t *testing.T) {
 	cfg := Config{Firecracker: "/opt/firecracker", Kernel: "/opt/kernel", Helper: "/opt/helper", Home: "/home/node", TemplateDir: "/opt/tpl", CPUCount: 1, MemoryMB: 128, DiskSizeMB: 512, OperationTimeoutSeconds: 60}
 	engine := func(mode string, probe error) *Firecracker {

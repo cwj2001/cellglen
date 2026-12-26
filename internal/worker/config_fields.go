@@ -14,18 +14,10 @@ const maxFirecrackerVCPUs = 32
 // ValidateConfigFields checks a worker declaration without opening its files
 // or resource authority.
 func ValidateConfigFields(c Config) error {
-	if err := c.validateMemBackend(); err != nil {
+	if err := c.validateRuntimeConfig(); err != nil {
 		return err
 	}
 	return validateFCConfig(c)
-}
-
-func (c Config) validateMemBackend() error {
-	switch c.MemBackend {
-	case "", "file", "uffd", "auto":
-		return nil
-	}
-	return errors.New("worker.memBackend must be file, uffd or auto")
 }
 
 // ValidateTemplatesFields checks a worker's multi-template catalog declaration
@@ -35,7 +27,7 @@ func (c Config) validateMemBackend() error {
 func ValidateTemplatesFields(c Config, requirePaths bool) error {
 	// Both local and remote node profiles pass through this field-only check,
 	// including single-template profiles without local runtime paths.
-	if err := c.validateMemBackend(); err != nil {
+	if err := c.validateRuntimeConfig(); err != nil {
 		return err
 	}
 	if len(c.Templates) == 0 {

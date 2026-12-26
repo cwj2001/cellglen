@@ -101,6 +101,7 @@ const (
 
 type Driver struct {
 	Root, Helper string
+	HelperSocket string
 	DiskLimits   RootfsLimits
 	rootfs       RootfsCache
 
@@ -851,7 +852,7 @@ func (d *Driver) helper(ctx context.Context, args ...string) ([]byte, error) {
 
 func (d *Driver) helperInput(ctx context.Context, input []byte, args ...string) ([]byte, error) {
 	if len(args) > 0 {
-		res, used, err := CallHelperDaemon(ctx, d.Helper, args[0], args[1:], input)
+		res, used, err := CallHelperDaemon(WithHelperSocket(ctx, d.HelperSocket), d.Helper, args[0], args[1:], input)
 		if used {
 			if res.FD != nil {
 				_ = res.FD.Close()
