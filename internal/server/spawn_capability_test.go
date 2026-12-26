@@ -351,6 +351,21 @@ func (spawnAliasMetadata) LookupTemplate(_ context.Context, name string) (templa
 	return templatebuild.BuildRecord{Status: templatebuild.StatusReady, Spec: templatebuild.BuildSpec{Alias: name, TemplateID: "test"}}, nil
 }
 
+func TestSpawnCapabilityImageCreateRequiresReadyBuild(t *testing.T) {
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f.app.spawnKeys = &spawnCapabilityKeys{current: sha256.Sum256([]byte("fixture seed"))}
+	image := "alpine@sha256:" + strings.Repeat("a", 64)
+	body := fmt.Sprintf(`{"image":%q,"autoImport":true,"spawnCapability":%s}`, image, spawnTestOptions)
+	f.request(f.public, "POST", "/v2/sandboxes", body, nil, 400)
+	pull := f.request(f.public, "POST", "/v3/templates/pull", fmt.Sprintf(`{"image":%q}`, image), nil, 202)
+	awaitOnlineTemplate(t, f, pull, "ready")
+	created := f.request(f.public, "POST", "/v2/sandboxes", body, nil, 201)
+	claims, err := f.app.spawnKeys.verify(created["spawnCapability"].(string), time.Now())
+	if err != nil || claims.ParentID != created["sandboxID"] || created["templateID"] != pull["templateID"] {
+		t.Fatalf("capability not bound to the cached image parent: %v", err)
+	}
+}
+
 func TestSpawnCapabilityStrictCreationAndAttenuation(t *testing.T) {
 	s, node := newSpawnFixture(t)
 	s.cfg.Egress = egress.Ceiling{Mode: egress.Allow, Version: egress.SchemaVersion}
@@ -366,6 +381,7 @@ func TestSpawnCapabilityStrictCreationAndAttenuation(t *testing.T) {
 	}{
 		{`{"templateID":"other"}`, 403},
 		{`{"templateID":"alias"}`, 403},
+		{`{"image":"python:3.12","autoImport":true}`, 403},
 		{`{"allow_internet_access":true}`, 403},
 		{`{"egress":{"mode":"allowlist","rules":[{"cidr":"8.8.8.8/32","protocol":"tcp","ports":[[443,443]]}]}}`, 403},
 		{`{"network":{"allowOut":["api.example.com"]}}`, 403},

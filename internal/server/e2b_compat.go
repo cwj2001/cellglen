@@ -388,7 +388,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	if done != nil {
 		defer done()
 	}
-	command, err := s.createRequestFor(r, node, "", seconds)
+	command, err := s.createRequestFor(r, node, "", seconds, "")
 	if err != nil {
 		recordWriteError(w, err)
 		reject(w, 503, "sandbox identity unavailable")
@@ -422,7 +422,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 		s.reclaimOrphanedExecution(node, command.ID)
 		return
 	}
-	s.writeCreateResponse(w, r, instance, "restore:"+command.OperationID)
+	s.writeCreateResponse(w, r, instance, "restore:"+command.OperationID, "")
 }
 
 // e2bFork implements E2B v2.55.0 POST /sandboxes/{id}/fork -> 201 SandboxForkResult[].
@@ -658,14 +658,26 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	out := make([]map[string]any, 0, len(catalog.Templates))
 	v3 := r.URL.Path == "/v3/templates"
+	aliases := make(map[string][]string)
+	for name, rec := range builds {
+		if name != rec.Spec.TemplateID {
+			aliases[rec.Spec.TemplateID] = append(aliases[rec.Spec.TemplateID], name)
+		}
+	}
 	for _, entry := range catalog.Templates {
 		if entry.degradedOnly && !v3 {
 			continue
 		}
-		buildID, alias := entry.ManifestSHA256, entry.TemplateID
+		buildID := entry.ManifestSHA256
+		names := aliases[entry.TemplateID]
+		if len(names) == 0 {
+			names = []string{entry.TemplateID}
+		} else {
+			sort.Strings(names)
+		}
 		created, updated := now, now
 		if build, ok := builds[entry.TemplateID]; ok && build.ManifestSHA256 == entry.ManifestSHA256 {
-			buildID, alias = build.BuildID, build.Spec.Alias
+			buildID = build.BuildID
 			created, updated = build.CreatedAt, build.UpdatedAt
 		}
 		if buildID == "" {
@@ -678,8 +690,8 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 			"memoryMB":      entry.MemoryMB,
 			"diskSizeMB":    entry.DiskSizeMB,
 			"public":        true,
-			"aliases":       []string{alias},
-			"names":         []string{alias},
+			"aliases":       names,
+			"names":         names,
 			"readyNodes":    entry.ReadyNodes,
 			"createdAt":     created.Format(time.RFC3339),
 			"updatedAt":     updated.Format(time.RFC3339),

@@ -190,7 +190,7 @@ func (s *sandboxGateway) mintSpawnCapability(w http.ResponseWriter, r *http.Requ
 
 func (s *sandboxGateway) authorizeSpawnCreate(w http.ResponseWriter, r *http.Request, p *principalSpawn, q *createRequest, template string) (*egress.Ceiling, *spawnCapabilityOptions) {
 	claims := p.claims
-	if claims.RemainingDepth < 1 || core.IsSnapshotID(template) || !slices.Contains(claims.AllowedTemplates, template) {
+	if claims.RemainingDepth < 1 || q.Image != "" || core.IsSnapshotID(template) || !slices.Contains(claims.AllowedTemplates, template) {
 		reject(w, http.StatusForbidden, "template is not permitted by the spawn capability")
 		return nil, nil
 	}
@@ -278,10 +278,6 @@ func (s *sandboxGateway) prepareSpawnDispatch(w http.ResponseWriter, ctx context
 }
 
 func (s *sandboxGateway) spawnCreateResponse(w http.ResponseWriter, r *http.Request, instance core.Instance, key string, options *spawnCapabilityOptions) {
-	if options == nil {
-		s.writeCreateResponse(w, r, instance, key)
-		return
-	}
 	descriptor, ok := s.descriptor(instance, false)
 	if !ok {
 		reject(w, http.StatusConflict, versionUnavailableMessage(instance, key))

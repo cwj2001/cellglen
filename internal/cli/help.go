@@ -20,7 +20,7 @@ Setup & Cluster:
   upgrade preflight Check for upgrade blockers without changing the deployment
 
 Sandboxes & Templates:
-  template          Build, list, and delete Firecracker VM templates
+  template          Build, pull, list, and delete Firecracker VM templates
   sandbox           Create, inspect, suspend, step, rewind, and delete sandboxes
   exec              Run and manage commands inside a sandbox
   file              Read, write, list, and manage files inside a sandbox
@@ -550,6 +550,7 @@ on the controller. Delete removes a managed template, not a local directory.
 
 Subcommands:
   template list
+  template pull IMAGE [--as NAME] [--vcpus N] [--memory N] [--disk-size-mib N] [--no-wait]
   template delete ID
   template build --remote [--id ID] [--preset NAME | --image IMAGE] [--vcpus N] [--memory N] [--disk-size-mib N] [--with-s3fs] [--shm-mib N] [--chromium-flag FLAG]
   template build --out ABS_DIR [--manifest-version 2|3] [--preset NAME | --image IMAGE] [--id ID] [--with-s3fs] [--vcpus N] [--memory N] [--disk-size-mib N] [--volume-slots N] [--balloon] [--dry-run]

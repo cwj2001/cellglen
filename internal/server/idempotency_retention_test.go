@@ -26,7 +26,7 @@ func TestInMemoryIdempotency8192TimedOutBoundEntriesNeverLockout(t *testing.T) {
 	s.idempotency.boundTTL = boundIdempotencyRetention(2700)
 	var observed createOwner
 	s.handler = s.withCreateIdempotency(func(w http.ResponseWriter, r *http.Request) {
-		if _, err := s.createRequestFor(r, node, "test", 30); err != nil {
+		if _, err := s.createRequestFor(r, node, "test", 30, ""); err != nil {
 			t.Error(err)
 			w.WriteHeader(http.StatusInternalServerError)
 			return
@@ -90,7 +90,7 @@ func TestInMemoryIdempotencyEvictionPreservesActiveBoundRetry(t *testing.T) {
 		var retryCalls atomic.Int32
 		s.handler = s.withCreateIdempotency(func(w http.ResponseWriter, r *http.Request) {
 			e := keyedEntry(r.Context())
-			if _, err := s.createRequestFor(r, node, "test", 30); err != nil {
+			if _, err := s.createRequestFor(r, node, "test", 30, ""); err != nil {
 				t.Error(err)
 				w.WriteHeader(http.StatusInternalServerError)
 				return

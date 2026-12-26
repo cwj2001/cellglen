@@ -30,7 +30,11 @@ func decodeEgressFields(fields map[string]json.RawMessage) (egress.Request, erro
 }
 
 func (r *createRequest) UnmarshalJSON(data []byte) error {
-	fields, err := createIntentObject(data, "templateID", "storageBindingID", "storageMode", "volumeMounts", "volumes", "sharedDirs", "httpPorts", "tcpPorts", "metadata", "envVars", "timeout", "allow_internet_access", "allowInternetAccess", "network", "egress", "secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations", "deterministic", "spawnCapability", "subSpawn")
+	fields, err := createIntentObject(data, "templateID", "image", "autoImport", "cpuCount", "memoryMB", "diskSizeMB",
+		"storageBindingID", "storageMode", "volumeMounts", "volumes", "sharedDirs", "httpPorts", "tcpPorts",
+		"metadata", "envVars", "timeout", "allow_internet_access", "allowInternetAccess", "network", "egress",
+		"secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations",
+		"deterministic", "spawnCapability", "subSpawn")
 	if err != nil {
 		return err
 	}
@@ -48,6 +52,14 @@ func (r *createRequest) decodeFields(data []byte, fields map[string]json.RawMess
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&decoded); err != nil {
 		return err
+	}
+	for _, name := range [...]string{"image", "autoImport", "cpuCount", "memoryMB", "diskSizeMB"} {
+		if raw := fields[name]; raw != nil && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return errCreateIntentShape
+		}
+	}
+	if fields["image"] != nil && decoded.Image == "" || decoded.CPUCount < 0 || decoded.MemoryMB < 0 || decoded.DiskSizeMB < 0 {
+		return errCreateIntentShape
 	}
 	if _, present := fields["sharedDirs"]; present && (decoded.SharedDirs == nil || firecracker.ValidateSharedDirMounts(decoded.SharedDirs) != nil) {
 		return errCreateIntentShape

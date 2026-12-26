@@ -311,13 +311,16 @@ func Run(ctx context.Context, args []string, input io.Reader, out, diag io.Write
 		return runCluster(ctx, a[1:], mode, out, diag)
 	}
 	if a[0] == "template" {
-		if len(a) >= 2 && (a[1] == "build" || a[1] == "delete") {
+		if len(a) >= 2 && (a[1] == "build" || a[1] == "delete" || a[1] == "pull") {
 			if a[1] == "build" && !templateBuildIsRemote(a[2:]) {
 				return runTemplateBuild(ctx, a[2:], mode, out, diag)
 			}
 			getProfile := func() (profile, error) { return loadProfile(gf.config, gf.profile) }
 			if a[1] == "delete" {
 				return runTemplateDelete(ctx, a[2:], getProfile, mode, out, diag)
+			}
+			if a[1] == "pull" {
+				return runTemplatePull(ctx, a[2:], getProfile, mode, out, diag)
 			}
 			return runRemoteTemplateBuild(ctx, a[2:], getProfile, mode, out, diag)
 		}
