@@ -1527,7 +1527,8 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	}
 	gwBundle := filepath.Join(root, "gw.tar.gz")
 	out.Reset()
-	if exit := runCluster(context.Background(), []string{"gateway-bundle", "--cluster-dir", ctrlDir, "--advertise", "127.0.0.1:8444", "--out", gwBundle}, "json", &out, &diag); exit != 0 {
+	// Exercise the static directory's pending-incarnation warning explicitly.
+	if exit := runCluster(context.Background(), []string{"gateway-bundle", "--cluster-dir", ctrlDir, "--advertise", "127.0.0.1:8444", "--node-incarnation", "w1=pending-w1", "--out", gwBundle}, "json", &out, &diag); exit != 0 {
 		t.Fatalf("gateway-bundle failed: %s", out.String())
 	}
 	nodeDir := filepath.Join(root, "worker-1")

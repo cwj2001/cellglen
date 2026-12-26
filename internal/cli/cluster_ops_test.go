@@ -694,6 +694,7 @@ func TestClusterForceOfflineEvictionCLI(t *testing.T) {
 func TestClusterGatewayBundleAutoIncarnation(t *testing.T) {
 	ctrlDir, _ := setupClusterOpsFixture(t, "w1", "w2")
 	root := filepath.Dir(ctrlDir)
+	makeClusterUnsigned(t, ctrlDir)
 
 	// 1. Both incarnations returned by PG -> auto-filled with zero pending warnings!
 	fullPGEnv := clusterOpsEnv{

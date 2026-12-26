@@ -2,6 +2,7 @@ package cli
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/server"
 	"github.com/cwj2001/cellglen/internal/store"
 	"golang.org/x/sys/unix"
 )
@@ -35,6 +37,12 @@ func clusterJoinErrorHint(code string) string {
 		return "restore the original private vault key or explicitly approve a safe replacement with --replace-secrets-key (existing vault records are not re-encrypted)"
 	case "oversized_existing_secrets_key":
 		return "the existing vault key is too large to back up safely; inspect it and move it to a secure location manually before retrying"
+	case "invalid_stream_signing_key":
+		return "check the signing key ID and configured 0600 Ed25519 seed file on the primary controller"
+	case "invalid_existing_stream_signing_key":
+		return "restore the existing private stream signing seed before updating"
+	case "stream_signing_key_mismatch":
+		return "use a new stream signer ID and retain the replica's active public key in previousStreamVerifyKeys when rotating"
 	case "update_rollback_failed":
 		return "update rollback was incomplete; keep the service stopped and inspect or restore the deployment from backup"
 	default:
@@ -210,9 +218,50 @@ func planJoinSecretsKey(opts clusterJoinOptions, incoming []byte) (action, code 
 	return "replaced", "secrets_key_mismatch"
 }
 
+func planJoinControllerSigning(dir, configPath string, incoming server.Config, seed []byte) (action, code string) {
+	existing, err := server.Load(configPath)
+	if err != nil {
+		return "", "update_target_uninitialized"
+	}
+	if existing.ClusterID != incoming.ClusterID || existing.ControllerIdentity != incoming.ControllerIdentity ||
+		existing.DataDir != incoming.DataDir || existing.SecretsKeyFile != incoming.SecretsKeyFile ||
+		existing.PostgresSchema != incoming.PostgresSchema ||
+		(existing.StreamSigningKeyFile != "" && existing.StreamSigningKeyFile != incoming.StreamSigningKeyFile) {
+		return "", "bundle_custody_mismatch"
+	}
+	if existing.StreamSigningKeyFile == "" {
+		// An unconfigured file has no signer ID to anchor a rotation; do not
+		// overwrite it or silently reclassify it as the cluster's signing key.
+		if _, err := os.Lstat(filepath.Join(dir, bundledStreamSigningKey)); !errors.Is(err, os.ErrNotExist) {
+			return "", "invalid_existing_stream_signing_key"
+		}
+		if seed != nil {
+			return "installed", ""
+		}
+		return "", ""
+	}
+	currentSeed, currentKeys, err := loadClusterStreamSigning(existing)
+	defer clear(currentSeed)
+	if err != nil {
+		return "", "invalid_existing_stream_signing_key"
+	}
+	nextKeys, err := streamVerificationKeys(incoming, seed)
+	if err != nil {
+		return "", "invalid_bundle_stream_signing_key"
+	}
+	oldID := streamSignerID(existing)
+	if !retainsStreamTrust(currentKeys, nextKeys) || nextKeys[oldID] != currentKeys[oldID] {
+		return "", "stream_signing_key_mismatch"
+	}
+	if subtle.ConstantTimeCompare(currentSeed, seed) == 1 {
+		return "unchanged", ""
+	}
+	return "replaced", ""
+}
+
 // applyJoinUpdate backs up everything before modifying the deployment and
 // restores only changed paths if a write or the post-write self-check fails.
-func applyJoinUpdate(dir, role, keyAction string, names []string, files map[string][]byte, modes map[string]os.FileMode, rotation *caRotationReceipt, selfCheck func() error) (string, int) {
+func applyJoinUpdate(dir string, subdirs []string, keyAction, streamKeyAction string, names []string, files map[string][]byte, modes map[string]os.FileMode, rotation *caRotationReceipt, selfCheck func() error) (string, int) {
 	type backup struct {
 		name, dest string
 		mode       os.FileMode
@@ -238,7 +287,20 @@ func applyJoinUpdate(dir, role, keyAction string, names []string, files map[stri
 			}
 			limit = store.SecretsKeyFileLimit
 		}
+		if name == bundledStreamSigningKey {
+			switch streamKeyAction {
+			case "unchanged":
+				continue
+			case "installed":
+				backups = append(backups, backup{name: name, dest: dest})
+				continue
+			}
+		}
 		raw, mode, err := readJoinBackup(dest, limit)
+		if name == bundledStreamSigningKey && (err != nil || mode != 0600) {
+			clear(raw)
+			return "invalid_existing_stream_signing_key", 2
+		}
 		if rotation != nil && name == "tls/cluster-ca.crt" &&
 			(err != nil || mode&0022 != 0 || sha256.Sum256(raw) != rotation.oldFileSHA256) {
 			return "bundle_ca_mismatch", 2
@@ -287,7 +349,7 @@ func applyJoinUpdate(dir, role, keyAction string, names []string, files map[stri
 		}
 		return code, exit
 	}
-	for _, sub := range privateJoinSubdirs(role) {
+	for _, sub := range subdirs {
 		path := filepath.Join(dir, sub)
 		if _, err := os.Lstat(path); err == nil {
 			continue
@@ -314,6 +376,15 @@ func applyJoinUpdate(dir, role, keyAction string, names []string, files map[stri
 			if err != nil {
 				return rollback("write_failed", 1)
 			}
+		} else if b.name == bundledStreamSigningKey && streamKeyAction == "installed" {
+			err := writeAtomicFileWith(b.dest, files[b.name], modes[b.name], os.Link)
+			if errors.Is(err, os.ErrExist) {
+				return rollback("stream_signing_key_mismatch", 2)
+			}
+			if err != nil {
+				return rollback("write_failed", 1)
+			}
+			written++
 		} else {
 			if err := writeAtomicFile(b.dest, files[b.name], modes[b.name]); err != nil {
 				return rollback("write_failed", 1)

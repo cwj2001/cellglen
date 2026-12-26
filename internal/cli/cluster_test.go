@@ -197,7 +197,8 @@ func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 		}
 	}
 
-	// 3. gateway-bundle before any nodes must fail cleanly.
+	// 3. For a legacy unsigned cluster, a static gateway requires nodes.
+	makeClusterUnsigned(t, ctrlDir)
 	gwBundle0 := filepath.Join(root, "gw-early.tar.gz")
 	out.Reset()
 	exit = runCluster(context.Background(), []string{
@@ -1368,12 +1369,8 @@ func TestClusterControllerVaultKeyProvisioning(t *testing.T) {
 		if joinCASubset(withHeaders, plain) || joinCASubset(plain, withHeaders) {
 			t.Fatal("trust guard counted a PEM block with headers as a CA")
 		}
-		cfg, err := server.Load(filepath.Join(replica, "config", "controller.json"))
-		if err != nil {
-			t.Fatal(err)
-		}
 		incoming := map[string][]byte{caEntry: trust}
-		if code, exit := verifyExistingJoinDir(replica, manifest, nil, &cfg, []string{caEntry}, incoming, nil); code != "bundle_ca_mismatch" || exit != 2 {
+		if code, exit := verifyExistingJoinDir(replica, manifest, privateJoinSubdirs("controller", false), nil, nil, []string{caEntry}, incoming, nil); code != "bundle_ca_mismatch" || exit != 2 {
 			t.Fatalf("trust guard accepted an additional CA: code=%s exit=%d", code, exit)
 		}
 
@@ -1403,7 +1400,7 @@ func TestClusterControllerVaultKeyProvisioning(t *testing.T) {
 			switch name {
 			case caEntry:
 				raw = trust
-			case entry, "tls/public-ca.crt":
+			case entry, bundledStreamSigningKey, "tls/public-ca.crt":
 				raw = entries[name]
 			}
 			bridgeEntries = append(bridgeEntries, tarEntry{name: name, data: raw, mode: int64(controllerBundleAllowedFiles[name])})
@@ -1557,7 +1554,7 @@ func TestClusterJoinUpdatePreservesKeyPublishedAfterPlanning(t *testing.T) {
 	const other = "config/controller.json"
 	files := map[string][]byte{other: []byte("{}"), bundledSecretsKey: incoming}
 	modes := map[string]os.FileMode{other: 0600, bundledSecretsKey: 0600}
-	code, exit := applyJoinUpdate(dir, "controller", "installed", []string{other, bundledSecretsKey}, files, modes, nil, func() error {
+	code, exit := applyJoinUpdate(dir, privateJoinSubdirs("controller", false), "installed", "", []string{other, bundledSecretsKey}, files, modes, nil, func() error {
 		t.Fatal("unexpected self-check after a concurrent key publish")
 		return nil
 	})
@@ -1592,7 +1589,7 @@ func TestClusterJoinUpdateRollsBackWrittenVaultKey(t *testing.T) {
 			}
 			files := map[string][]byte{bundledSecretsKey: bytes.Repeat([]byte{'k'}, 32), "tls/controller.crt": []byte("new certificate")}
 			modes := map[string]os.FileMode{bundledSecretsKey: 0600, "tls/controller.crt": 0644}
-			code, exit := applyJoinUpdate(dir, "controller", "replaced", []string{bundledSecretsKey, "tls/controller.crt"}, files, modes, nil, func() error {
+			code, exit := applyJoinUpdate(dir, privateJoinSubdirs("controller", false), "replaced", "", []string{bundledSecretsKey, "tls/controller.crt"}, files, modes, nil, func() error {
 				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, files[bundledSecretsKey]) {
 					t.Fatal("expected the replacement key to be on disk before rollback")
 				}
