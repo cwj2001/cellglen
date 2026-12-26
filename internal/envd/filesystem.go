@@ -731,7 +731,22 @@ func (s *Server) handleGetFiles(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, io.LimitReader(f, info.Size()))
 }
 
-func (s *Server) writeUploadedStream(resolved string, u UserInfo, src io.Reader, meta map[string]string) (restFileEntry, int, error) {
+func resolveFilePath(raw, base, home string) (string, error) {
+	// resolvePath cleans away trailing slashes, which are meaningful here.
+	if strings.HasSuffix(raw, "/") {
+		return "", errInvalidFileTarget
+	}
+	resolved, err := resolvePath(raw, base, home)
+	if resolved == "/" {
+		return "", errInvalidFileTarget
+	}
+	return resolved, err
+}
+
+func (s *Server) writeUploadedStream(resolved string, u UserInfo, src io.Reader, meta map[string]string, gzipped bool) (restFileEntry, int, error) {
+	if strings.HasSuffix(resolved, "/") {
+		return restFileEntry{}, http.StatusBadRequest, errInvalidFileTarget
+	}
 	if info, err := os.Stat(resolved); err == nil && info.IsDir() {
 		return restFileEntry{}, http.StatusBadRequest, errors.New("path is a directory")
 	}
@@ -741,17 +756,22 @@ func (s *Server) writeUploadedStream(resolved string, u UserInfo, src io.Reader,
 		}
 		return restFileEntry{}, http.StatusBadRequest, errors.New("failed to create parent directory")
 	}
-	f, err := newAtomicFile(resolved, true, 0o644, u.UID, u.GID)
+	f, err := prepareAtomicFile(resolved, true, 0o644, u.UID, u.GID)
 	if err != nil {
-		if isDiskFullErr(err) {
-			return restFileEntry{}, http.StatusInsufficientStorage, errors.New("not enough disk space available")
-		}
-		if errors.Is(err, errInvalidFileTarget) || errors.Is(err, syscall.ENOTDIR) {
-			return restFileEntry{}, http.StatusBadRequest, errors.New("invalid file target")
-		}
-		return restFileEntry{}, http.StatusInternalServerError, errors.New("failed to open target file")
+		return uploadTargetError(err)
 	}
 	defer f.cleanup()
+	if gzipped {
+		gz, err := gzip.NewReader(src)
+		if err != nil {
+			return restFileEntry{}, http.StatusBadRequest, errors.New("invalid gzip upload body")
+		}
+		defer gz.Close()
+		src = gz
+	}
+	if err := f.stage(); err != nil {
+		return uploadTargetError(err)
+	}
 	if _, err := io.Copy(f.file, src); err != nil {
 		if isDiskFullErr(err) {
 			return restFileEntry{}, http.StatusInsufficientStorage, errors.New("not enough disk space available")
@@ -773,6 +793,16 @@ func (s *Server) writeUploadedStream(resolved string, u UserInfo, src io.Reader,
 		entry.Metadata = meta
 	}
 	return entry, http.StatusOK, nil
+}
+
+func uploadTargetError(err error) (restFileEntry, int, error) {
+	if isDiskFullErr(err) {
+		return restFileEntry{}, http.StatusInsufficientStorage, errors.New("not enough disk space available")
+	}
+	if errors.Is(err, errInvalidFileTarget) || errors.Is(err, syscall.ENOTDIR) {
+		return restFileEntry{}, http.StatusBadRequest, errors.New("invalid file target")
+	}
+	return restFileEntry{}, http.StatusInternalServerError, errors.New("failed to open target file")
 }
 
 func extractRawMultipartFilename(part *multipart.Part) string {
@@ -859,7 +889,7 @@ func (s *Server) handlePostFiles(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusBadRequest, "invalid file path")
 				return
 			}
-			entry, status, wErr := s.writeUploadedStream(resolved, u, part, meta)
+			entry, status, wErr := s.writeUploadedStream(resolved, u, part, meta, false)
 			_ = part.Close()
 			if wErr != nil {
 				writeJSONError(w, status, wErr.Error())
@@ -880,22 +910,13 @@ func (s *Server) handlePostFiles(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "missing path parameter")
 		return
 	}
-	resolved, err := resolvePath(queryPath, s.resolveBaseDir(u), u.HomeDir)
+	resolved, err := resolveFilePath(queryPath, s.resolveBaseDir(u), u.HomeDir)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid path")
 		return
 	}
-	var src io.Reader = r.Body
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
-		gz, err := gzip.NewReader(r.Body)
-		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, "invalid gzip upload body")
-			return
-		}
-		defer gz.Close()
-		src = gz
-	}
-	entry, status, wErr := s.writeUploadedStream(resolved, u, src, meta)
+	gzipped := strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip")
+	entry, status, wErr := s.writeUploadedStream(resolved, u, r.Body, meta, gzipped)
 	if wErr != nil {
 		writeJSONError(w, status, wErr.Error())
 		return
@@ -1009,7 +1030,7 @@ func (s *Server) handlePostFilesCompose(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	base := s.resolveBaseDir(u)
-	dst, err := resolvePath(req.Destination, base, u.HomeDir)
+	dst, err := resolveFilePath(req.Destination, base, u.HomeDir)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid destination path")
 		return
