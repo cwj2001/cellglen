@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/volumes"
@@ -207,5 +208,99 @@ func TestBootIDChangeReclaimsVolatilePreservesHibernatedAndVerifiesUnfenced(t *t
 	mustOK(t, err)
 	if len(ids) != 0 {
 		t.Fatalf("explicit fence after reboot left a resumed VM: %v", ids)
+	}
+}
+
+func TestClearBootFenceVerificationKeepsAgentAvailableDuringWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reason   string
+		deleted  bool
+		reopened bool
+	}{
+		{name: "verified", deleted: true, reopened: true},
+		{name: "fenced", reason: AdmissionFenceNodeFenced, deleted: true},
+		{name: "closed", reason: AdmissionFenceBootVerify, deleted: true},
+		{name: "delete_failure", reason: AdmissionFenceBootVerify},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, engine := fenceTestHarness(t)
+			startRemoteSuspensionHarness(t, h, engine, false)
+			a := h.agent
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			_, err := a.journal.db.ExecContext(ctx, `INSERT INTO authority(key,value) VALUES('bootFencePending','1')`)
+			mustOK(t, err)
+			a.mu.Lock()
+			a.bootFencePending = true
+			a.lastPruneAt = a.wallTime() // Keep unrelated maintenance off the test writer.
+			a.publishPlacementGateLocked()
+			a.mu.Unlock()
+			if !tc.deleted {
+				_, err := a.journal.db.ExecContext(ctx, `CREATE TRIGGER refuse_boot_verification
+					BEFORE DELETE ON authority WHEN OLD.key='bootFencePending'
+					BEGIN SELECT RAISE(ABORT,'boot verification delete failed'); END`)
+				mustOK(t, err)
+			}
+
+			// Hold an actual write transaction on the journal's sole writer.
+			writer, err := a.journal.db.BeginTx(ctx, nil)
+			mustOK(t, err)
+			defer writer.Rollback()
+			_, err = writer.ExecContext(ctx, `UPDATE authority SET value='1' WHERE key='bootFencePending'`)
+			mustOK(t, err)
+			waits := a.journal.db.Stats().WaitCount
+			done, allowClose := make(chan struct{}), make(chan struct{})
+			var reopened bool
+			// As with a heartbeat, Close joins verification before closing SQLite.
+			a.wg.Go(func() {
+				reopened = a.clearBootFenceVerification(ctx)
+				close(done)
+				<-allowClose
+			})
+			defer func() {
+				_ = writer.Rollback()
+				<-done
+				close(allowClose)
+			}()
+			for a.journal.db.Stats().WaitCount == waits {
+				select {
+				case <-ctx.Done():
+					t.Fatal("boot verification did not reach the blocked journal writer")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if !a.mu.TryLock() {
+				t.Fatal("boot verification holds Agent.mu while waiting for SQLite")
+			}
+			a.mu.Unlock()
+
+			if tc.name == "fenced" {
+				a.selfFenceNode(ErrorCodeNodeIncarnationFenced)
+			} else if tc.name == "closed" {
+				go func() { _ = a.Close() }()
+				select {
+				case <-a.lifeCtx.Done():
+				case <-ctx.Done():
+					t.Fatal("Close could not reach the lifetime guard while the delete was blocked")
+				}
+			}
+			mustOK(t, writer.Commit())
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("boot verification did not finish after releasing SQLite")
+			}
+
+			var markerExists bool
+			mustOK(t, a.journal.reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM authority WHERE key='bootFencePending')`).Scan(&markerExists))
+			a.mu.Lock()
+			pending := a.bootFencePending
+			a.mu.Unlock()
+			got := a.infoEnvelope.current.Load()
+			if reopened != tc.reopened || pending == tc.reopened || markerExists == tc.deleted || got.admissionReason != tc.reason || got.closed != (tc.name == "closed") {
+				t.Fatalf("boot verification reopened=%t pending=%t durable marker=%t reason=%q closed=%t", reopened, pending, markerExists, got.admissionReason, got.closed)
+			}
+		})
 	}
 }

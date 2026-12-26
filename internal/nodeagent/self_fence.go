@@ -2,6 +2,7 @@ package nodeagent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -58,11 +59,22 @@ func (a *Agent) markSelfFenced() {
 
 func (a *Agent) clearBootFenceVerification(ctx context.Context) bool {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.closed || !a.bootFencePending || a.selfFenced.Load() {
+	pending := !a.closed && a.bootFencePending && !a.selfFenced.Load()
+	a.mu.Unlock()
+	if !pending {
 		return false
 	}
-	if _, err := a.journal.db.ExecContext(ctx, "DELETE FROM authority WHERE key='bootFencePending'"); err != nil {
+
+	if err := a.journal.batcher.Do(ctx, a.journal.db, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "DELETE FROM authority WHERE key='bootFencePending'")
+		return err
+	}); err != nil {
+		return false
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || !a.bootFencePending || a.selfFenced.Load() {
 		return false
 	}
 	a.bootFencePending = false
