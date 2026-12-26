@@ -139,8 +139,8 @@ class HelmChartValidationTests(unittest.TestCase):
             ("non-boolean egress IPv6", {"nodeAgent": {"vmmHelper": {
                 "egress": {"version": 1, "mode": "deny", "ipv6": {"enabled": 1}},
             }}}),
-            ("non-boolean helper broker authority", {"nodeAgent": {"vmmHelper": {
-                "egress": {"version": 1, "mode": "deny", "allowCredentialBroker": "true"},
+            ("helper egress allowCredentialBroker must stay top-level", {"nodeAgent": {"vmmHelper": {
+                "egress": {"version": 1, "mode": "deny", "allowCredentialBroker": True},
             }}}),
             ("non-boolean controller broker authority", {"controller": {"config": {
                 "egress": {"version": 1, "mode": "deny", "allowCredentialBroker": 1},
@@ -828,7 +828,6 @@ class HelmChartValidationTests(unittest.TestCase):
     def test_profile_privileged_sidecar_vmm_helper(self) -> None:
         ceiling = {
             "version": 1, "mode": "allowlist", "ipv6": {"enabled": True},
-            "allowCredentialBroker": True,
             "rules": [{"cidr": "198.51.100.0/24", "protocol": "tcp", "ports": [[443, 443]]}],
             "domains": [{"domain": "*.example.test", "protocol": "tcp", "ports": [[443, 443]]}],
             "dnsServers": ["192.0.2.53"],

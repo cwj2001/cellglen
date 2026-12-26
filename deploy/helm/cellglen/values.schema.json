@@ -111,6 +111,46 @@
           "type": ["array", "null"], "maxItems": 64,
           "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" }
         },
+        "dnsServers": {
+          "type": ["array", "null"], "maxItems": 16,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "protected": {
+          "type": ["array", "null"], "maxItems": 256,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "protectedAllow": { "$ref": "#/definitions/helperEgressRules" },
+        "infrastructure": { "$ref": "#/definitions/helperEgressRules" },
+        "ipv6": {
+          "type": "object", "additionalProperties": false,
+          "properties": { "enabled": { "type": "boolean" } }
+        }
+      }
+    },
+    "controllerEgressCeiling": {
+      "type": ["object", "null"],
+      "required": ["version", "mode"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "const": 1 },
+        "mode": { "enum": ["deny", "allow", "allowlist"] },
+        "rules": { "$ref": "#/definitions/helperEgressRules" },
+        "domains": {
+          "type": ["array", "null"],
+          "maxItems": 256,
+          "items": {
+            "type": "object", "required": ["domain", "protocol", "ports"], "additionalProperties": false,
+            "properties": {
+              "domain": { "type": "string", "minLength": 1 },
+              "protocol": { "enum": ["tcp", "udp"] },
+              "ports": { "$ref": "#/definitions/helperEgressPorts" }
+            }
+          }
+        },
+        "credentialRoutes": {
+          "type": ["array", "null"], "maxItems": 64,
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" }
+        },
         "allowCredentialBroker": { "type": "boolean" },
         "dnsServers": {
           "type": ["array", "null"], "maxItems": 16,
@@ -616,7 +656,7 @@
             "streamSigningKeyId": { "oneOf": [{ "const": "" }, { "$ref": "#/definitions/streamKeyId" }] },
             "spawnCapabilityKeyFile": { "$ref": "#/definitions/optionalAbsolutePath" },
             "previousSpawnCapabilityKeyFile": { "$ref": "#/definitions/optionalAbsolutePath" },
-            "egress": { "$ref": "#/definitions/helperEgressCeiling" },
+            "egress": { "$ref": "#/definitions/controllerEgressCeiling" },
             "otlp": { "$ref": "#/definitions/otlp" },
             "sandboxMetrics": { "$ref": "#/definitions/sandboxMetrics" },
             "maxAsyncQueued": { "$ref": "#/definitions/queueBound" },
