@@ -210,8 +210,8 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
   `controller.config.checkpointGC: {enabled: true}`. Optional `interval`,
   `gracePeriod`, and `leaseDuration` accept Go durations (e.g. `24h`) or
   nanoseconds. Defaults are `1h`, `24h`, and `5m`; the interval must be at least
-  `5m`, the grace period greater than `1h`, and the lease at most one fifth of
-  the grace period. `concurrency` defaults to 16 (range 1–64). HA controllers
+  `5m`, the grace period greater than `1h`, and the lease at least `15s` and at
+  most one fifth of the grace period. `concurrency` defaults to 16 (range 1–64). HA controllers
   coordinate using a PostgreSQL lease; the bucket lease also coordinates with
   manual CLI runs.
 - The controller's template store is **`controller.templateBuild.store`**;
