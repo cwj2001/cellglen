@@ -28,6 +28,7 @@ import (
 	"golang.org/x/net/http2/h2c"
 	"golang.org/x/sys/unix"
 
+	"github.com/cwj2001/cellglen/internal/guestvolume"
 	"github.com/cwj2001/cellglen/internal/oci"
 )
 
@@ -88,6 +89,7 @@ type Server struct {
 	initialized    atomic.Bool
 	storageClaimed atomic.Bool
 	initLock       *ctxLock
+	guestVolumes   guestVolumeControl
 	sharedFSMu     sync.Mutex
 	sharedMounts   *sharedMountGroup // guarded by sharedFSMu
 	tokens         tokenStore
@@ -213,6 +215,7 @@ func NewServer(cfg Config) *Server {
 		shutdownCtx:          ctx,
 		shutdownCancel:       cancel,
 		initLock:             newCtxLock(),
+		guestVolumes:         newGuestVolumeControl(),
 		defUser:              defaultUser,
 		defWorkdir:           cfg.DefaultWorkdir,
 		defEnvs:              initialEnvs,
@@ -371,6 +374,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch p {
+	case guestvolume.MountPath, guestvolume.UnmountPath, guestvolume.SyncPath:
+		if r.URL.EscapedPath() != p || r.URL.RawQuery != "" {
+			writeJSONError(w, http.StatusNotFound, "not found")
+			return
+		}
+		s.handleGuestVolume(w, r)
 	case "/health":
 		if r.Method != http.MethodGet {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")

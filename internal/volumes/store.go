@@ -35,6 +35,13 @@ type Store interface {
 	Close() error
 }
 
+// ObjectBroker is the node-side catalog protocol. Inspection is a snapshot,
+// not a lock: a remote writer must delegate the final mutable object PUT.
+type ObjectBroker interface {
+	InspectNodeVolume(context.Context, string) (Volume, []Attachment, error)
+	PublishHead(ctx context.Context, volumeID, sandboxID string, token uint64, publication HeadPublication) error
+}
+
 // SuspendedAttachmentRelocator is the server-side capability for moving a
 // suspended sandbox's leases atomically. It is not part of the node Store.
 type SuspendedAttachmentRelocator interface {

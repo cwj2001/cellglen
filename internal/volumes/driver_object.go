@@ -20,7 +20,10 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const objectChunkConcurrency = 8
+const (
+	objectChunkConcurrency = 8
+	minObjectChunkSize     = 4096
+)
 
 type ObjectStoreDriverConfig struct {
 	Client     ObjectClient
@@ -74,7 +77,13 @@ type ChunkDescriptor struct {
 }
 
 func validChunkSize(size int64) bool {
-	return size > 0 && (size&(size-1) == 0 || size%4096 == 0)
+	return size >= minObjectChunkSize && size <= 64*mib && (size&(size-1) == 0 || size%minObjectChunkSize == 0)
+}
+
+// Budget for a header and one descriptor per possible chunk, without
+// trusting the manifest's chunk size or exceeding what sweep can inspect.
+func manifestByteLimit(size int64) int64 {
+	return min(objectSweepMaxManifest, max(mib, (size/minObjectChunkSize+1)*512+4096))
 }
 
 func NewObjectStoreDriver(cfg ObjectStoreDriverConfig) (*ObjectStoreDriver, error) {
@@ -150,11 +159,7 @@ func (d *ObjectStoreDriver) readHead(ctx context.Context, id string) (VolumeHead
 }
 
 func (d *ObjectStoreDriver) readManifest(ctx context.Context, head VolumeHead) (*VolumeManifest, error) {
-	return d.readManifestLimit(ctx, head, max(mib, head.SizeBytes))
-}
-
-func (d *ObjectStoreDriver) readManifestLimit(ctx context.Context, head VolumeHead, limit int64) (*VolumeManifest, error) {
-	data, _, err := d.get(ctx, head.ManifestKey, limit)
+	data, _, err := d.get(ctx, head.ManifestKey, manifestByteLimit(head.SizeBytes))
 	if errors.Is(err, ErrNotFound) {
 		return nil, fmt.Errorf("%w: missing manifest", ErrCorrupt)
 	}
@@ -166,6 +171,18 @@ func (d *ObjectStoreDriver) readManifestLimit(ctx context.Context, head VolumeHe
 		m.VolumeID != head.VolumeID || m.FenceToken != head.FenceToken || m.Generation != head.Generation ||
 		m.SizeBytes != head.SizeBytes || m.ImageSHA256 != head.ImageSHA256 || !validChunkSize(m.ChunkSize) {
 		return nil, fmt.Errorf("%w: invalid manifest", ErrCorrupt)
+	}
+	// Validate even on the broker, which never downloads chunk data. Check
+	// bounds before multiplying and never accept an arbitrary object key.
+	prefix := d.prefix(m.VolumeID) + "chunks/"
+	previous := int64(-1)
+	for _, c := range m.Chunks {
+		if c.Index <= previous || c.Index > (m.SizeBytes-1)/m.ChunkSize || !objectDigest(c.RawSHA256) ||
+			c.BlobKey != prefix+c.RawSHA256+".zst" || c.RawBytes != min(m.ChunkSize, m.SizeBytes-c.Index*m.ChunkSize) ||
+			c.CompressedBytes <= 0 || c.CompressedBytes > c.RawBytes*2+1024 {
+			return nil, ErrCorrupt
+		}
+		previous = c.Index
 	}
 	return &m, nil
 }
@@ -198,7 +215,10 @@ func (d *ObjectStoreDriver) Provision(ctx context.Context, v Volume) error {
 	if err != nil {
 		return err
 	}
-	err = d.publish(ctx, publication, "")
+	err = d.putManifest(ctx, publication)
+	if err == nil {
+		err = d.putHead(ctx, publication.head, "")
+	}
 	if errors.Is(err, ErrPreconditionFailed) {
 		return ErrAlreadyExists
 	}
@@ -235,7 +255,7 @@ func (d *ObjectStoreDriver) Stage(ctx context.Context, v Volume, token uint64, t
 	}
 	dir = nil // owned by staged
 	h := staged.stage
-	h.base, h.headETag = m, etag
+	h.setObjectBase(m, etag)
 	staged.Generation, staged.ImageSHA256 = m.Generation, m.ImageSHA256
 	if err := d.restore(ctx, h); err != nil {
 		return nil, errors.Join(err, staged.Release())
@@ -282,48 +302,24 @@ func (d *ObjectStoreDriver) recoverStage(ctx context.Context, v Volume, a Attach
 		}
 	}
 
-	// Validate the base as in restore, but never overwrite dirty guest data.
-	prefix := d.prefix(m.VolumeID) + "chunks/"
-	h.chunks = make(map[string]ChunkDescriptor, len(m.Chunks))
-	previous := int64(-1)
-	for _, c := range m.Chunks {
-		if c.Index <= previous || c.Index > (m.SizeBytes-1)/m.ChunkSize || len(c.RawSHA256) != 64 ||
-			c.BlobKey != prefix+c.RawSHA256+".zst" || strings.ContainsAny(c.RawSHA256, "/\\") {
-			return nil, errors.Join(ErrCorrupt, staged.Close())
-		}
-		previous = c.Index
-		offset := c.Index * m.ChunkSize
-		if c.RawBytes != min(m.ChunkSize, m.SizeBytes-offset) || c.CompressedBytes <= 0 || c.CompressedBytes > c.RawBytes*2+1024 {
-			return nil, errors.Join(ErrCorrupt, staged.Close())
-		}
-		h.chunks[c.RawSHA256] = c
-	}
-	h.base, h.headETag = m, etag
+	// Rebuild the index without overwriting dirty guest data.
+	h.setObjectBase(m, etag)
 	staged.Generation, staged.ImageSHA256 = m.Generation, m.ImageSHA256
 	return staged, nil
+}
+
+func (h *workingImage) setObjectBase(m *VolumeManifest, etag string) {
+	h.base, h.headETag = m, etag
+	h.chunks = make(map[string]ChunkDescriptor, len(m.Chunks))
+	for _, c := range m.Chunks {
+		h.chunks[c.RawSHA256] = c
+	}
 }
 
 func (d *ObjectStoreDriver) restore(ctx context.Context, h *workingImage) error {
 	m := h.base
 	if err := h.file.Truncate(m.SizeBytes); err != nil {
 		return err
-	}
-	prefix := d.prefix(m.VolumeID) + "chunks/"
-	h.chunks = make(map[string]ChunkDescriptor, len(m.Chunks))
-	previous := int64(-1)
-	for _, c := range m.Chunks {
-		// Check the index before multiplying, and never fetch an arbitrary key
-		// supplied by a manifest, even if its digest matched the head.
-		if c.Index <= previous || c.Index > (m.SizeBytes-1)/m.ChunkSize || len(c.RawSHA256) != 64 ||
-			c.BlobKey != prefix+c.RawSHA256+".zst" || strings.ContainsAny(c.RawSHA256, "/\\") {
-			return ErrCorrupt
-		}
-		previous = c.Index
-		offset := c.Index * m.ChunkSize
-		if c.RawBytes != min(m.ChunkSize, m.SizeBytes-offset) || c.CompressedBytes <= 0 || c.CompressedBytes > c.RawBytes*2+1024 {
-			return ErrCorrupt
-		}
-		h.chunks[c.RawSHA256] = c
 	}
 
 	// Each worker owns one slot. Hand its buffer to the ordered hasher and
@@ -410,6 +406,10 @@ func (d *ObjectStoreDriver) downloadChunk(ctx context.Context, c ChunkDescriptor
 }
 
 func (d *ObjectStoreDriver) SyncAndRelease(ctx context.Context, staged *StagedVolume) error {
+	return d.syncAndRelease(ctx, staged, d.putHead)
+}
+
+func (d *ObjectStoreDriver) syncAndRelease(ctx context.Context, staged *StagedVolume, publish func(context.Context, VolumeHead, string) error) error {
 	return staged.consume(d, func(h *workingImage) error {
 		head, etag, err := d.readHead(ctx, h.id)
 		if err != nil {
@@ -436,7 +436,9 @@ func (d *ObjectStoreDriver) SyncAndRelease(ctx context.Context, staged *StagedVo
 				return err
 			}
 		}
-		err = d.publish(ctx, h.pending, etag)
+		if err = d.putManifest(ctx, h.pending); err == nil {
+			err = publish(ctx, h.pending.head, etag)
+		}
 		if errors.Is(err, ErrPreconditionFailed) {
 			current, _, readErr := d.readHead(ctx, h.id)
 			if readErr != nil {
@@ -551,32 +553,59 @@ func (d *ObjectStoreDriver) preparePublication(ctx context.Context, f *os.File, 
 	return &objectPublication{head: head, manifest: data}, nil
 }
 
-// Only the conditional head PUT makes a snapshot visible. A competing
-// commit's manifest or head must never be replaced.
-func (d *ObjectStoreDriver) publish(ctx context.Context, p *objectPublication, etag string) error {
+func (d *ObjectStoreDriver) putManifest(ctx context.Context, p *objectPublication) error {
+	if p.manifest == nil {
+		return nil
+	}
+	limit := manifestByteLimit(p.head.SizeBytes)
+	if int64(len(p.manifest)) > limit {
+		return fmt.Errorf("%w: oversized manifest", ErrCorrupt)
+	}
 	create := PutOptions{ContentType: "application/json", IfNoneMatch: "*"}
-	if data := p.manifest; data != nil {
-		key := p.head.ManifestKey
-		if _, err := d.cfg.Client.PutObject(ctx, key, bytes.NewReader(data), int64(len(data)), create); err != nil {
-			if !errors.Is(err, ErrPreconditionFailed) {
+	key := p.head.ManifestKey
+	_, err := d.cfg.Client.PutObject(ctx, key, bytes.NewReader(p.manifest), int64(len(p.manifest)), create)
+	if err != nil {
+		if !errors.Is(err, ErrPreconditionFailed) {
+			return err
+		}
+		existing, _, readErr := d.get(ctx, key, limit)
+		if readErr != nil {
+			return errors.Join(err, readErr)
+		}
+		if !bytes.Equal(existing, p.manifest) {
+			// After a crash the same immutable image has a new preparation
+			// time. Rebuild with the stored time, requiring every other byte
+			// (including parent, chunk descriptors and hashes) to match.
+			var stamp struct {
+				CreatedAt time.Time `json:"created_at"`
+			}
+			var candidate VolumeManifest
+			if json.Unmarshal(existing, &stamp) != nil || stamp.CreatedAt.IsZero() || json.Unmarshal(p.manifest, &candidate) != nil {
 				return err
 			}
-			existing, _, readErr := d.get(ctx, key, max(mib, p.head.SizeBytes))
-			if !bytes.Equal(existing, data) {
-				return errors.Join(err, readErr)
+			candidate.CreatedAt = stamp.CreatedAt
+			retry, marshalErr := json.Marshal(candidate)
+			if marshalErr != nil || !bytes.Equal(existing, retry) {
+				return err
 			}
+			p.head.ManifestSHA256, p.head.UpdatedAt = shaHex(existing), stamp.CreatedAt
 		}
-		p.manifest = nil
 	}
-	data, err := json.Marshal(p.head)
+	p.manifest = nil
+	return nil
+}
+
+// Only the conditional head PUT makes a snapshot visible.
+func (d *ObjectStoreDriver) putHead(ctx context.Context, head VolumeHead, etag string) error {
+	data, err := json.Marshal(head)
 	if err != nil {
 		return err
 	}
-	opts := create
-	if etag != "" {
-		opts = PutOptions{ContentType: "application/json", IfMatch: etag}
+	opts := PutOptions{ContentType: "application/json", IfMatch: etag}
+	if etag == "" {
+		opts.IfNoneMatch = "*"
 	}
-	_, err = d.cfg.Client.PutObject(ctx, d.prefix(p.head.VolumeID)+"head.json", bytes.NewReader(data), int64(len(data)), opts)
+	_, err = d.cfg.Client.PutObject(ctx, d.prefix(head.VolumeID)+"head.json", bytes.NewReader(data), int64(len(data)), opts)
 	return err
 }
 

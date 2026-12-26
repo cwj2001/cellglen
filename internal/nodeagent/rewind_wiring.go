@@ -2,19 +2,52 @@ package nodeagent
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/observability"
+	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
-var ErrRewindVolumesAttached = errors.New("step checkpoints and rewind are not supported while writable volumes are attached")
+var (
+	ErrRewindVolumesAttached = errors.New("step checkpoints and rewind are not supported while writable volumes are attached")
+	ErrRewindVolumeMismatch  = errors.New("step volume identity does not match or cannot be verified")
+)
+
+const rewindVolumeFingerprintKey = "volumeFingerprint"
+
+var emptyRewindVolumeFingerprint = rewindVolumeDigest([]byte("[]"))
+
+func rewindVolumeDigest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func validRewindDigest(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	for i := range len(s) {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func validRewindVolumeFingerprint(fingerprint string, attached bool) bool {
+	return validRewindDigest(fingerprint) && attached == (fingerprint != emptyRewindVolumeFingerprint)
+}
 
 type agentRewindBackend struct{ *Agent }
 
@@ -138,17 +171,100 @@ func (b agentRewindBackend) ownsCapturedStep(ctx context.Context, sid, snapshotI
 		stepOwnershipKey(sid, snapshotID), ref).Scan(&owned) == nil && owned
 }
 
+// This encoding is persisted as the hash of the slot-ordered JSON array. Do
+// not include host paths or lease tokens: they are not guest image identity.
+type rewindVolumeIdentity struct {
+	Slot        int    `json:"slot"`
+	VolumeID    string `json:"volumeID"`
+	MountPath   string `json:"mountPath"`
+	ReadOnly    bool   `json:"readOnly"`
+	Generation  uint64 `json:"generation"`
+	ImageSHA256 string `json:"imageSHA256"`
+	SizeBytes   int64  `json:"sizeBytes"`
+}
+
 // A step restores the guest page cache, not the underlying volume images.
-func (b agentRewindBackend) rewindVolumes(id string) ([]worker.FCVolumeDrive, error) {
-	defer b.sandboxLocks.RLock(id)()
-	set := b.shard(id).volumes[id]
-	if set == nil {
-		return nil, nil
+// Call under the per-sandbox volume lock, held through native capture/restore.
+func (b agentRewindBackend) rewindVolumeFingerprint(ctx context.Context, id string, set *sandboxVolumes) (string, error) {
+	if set.summary().writable {
+		return "", ErrRewindVolumesAttached
 	}
-	if set.hasAttached(true) {
-		return nil, ErrRewindVolumesAttached
+	var slots [volumes.MaxVolumesPerSandbox]rewindVolumeIdentity
+	if len(set.bindings) > len(slots) {
+		return "", ErrRewindVolumeMismatch
 	}
-	return set.drives(), nil
+	now := b.wallTime()
+	for n := range set.bindings {
+		binding := &set.bindings[n]
+		staged := binding.staged
+		if binding.detached || binding.abort || binding.renewal.fenced || binding.State != volumes.AttachmentStateAttached ||
+			binding.SandboxID != id || binding.NodeID != b.cfg.ID || binding.FenceToken == 0 || !binding.LeaseExpiresAt.After(now) ||
+			binding.slot < 0 || binding.slot >= len(slots) || slots[binding.slot].VolumeID != "" ||
+			volumes.ValidateVolumeID(binding.VolumeID) != nil || volumes.ValidateMountPath(binding.MountPath) != nil ||
+			staged == nil || !staged.ReadOnly || staged.VolumeID != binding.VolumeID || staged.FenceToken != binding.FenceToken ||
+			!filepath.IsAbs(staged.HostPath) || filepath.Clean(staged.HostPath) != staged.HostPath || staged.HostPath == "/" ||
+			strings.ContainsRune(staged.HostPath, 0) || staged.SizeBytes <= 0 || staged.Generation == 0 || !validRewindDigest(staged.ImageSHA256) {
+			return "", ErrRewindVolumeMismatch
+		}
+		for _, prior := range slots {
+			if prior.VolumeID != "" && (prior.VolumeID == binding.VolumeID || liveVolumePathsOverlap(prior.MountPath, binding.MountPath)) {
+				return "", ErrRewindVolumeMismatch
+			}
+		}
+		slots[binding.slot] = rewindVolumeIdentity{
+			Slot: binding.slot, VolumeID: binding.VolumeID, MountPath: binding.MountPath, ReadOnly: binding.ReadOnly,
+			Generation: staged.Generation, ImageSHA256: staged.ImageSHA256, SizeBytes: staged.SizeBytes,
+		}
+	}
+	if err := b.verifyRewindVolumeSlots(ctx, id, set); err != nil {
+		return "", err
+	}
+	if len(set.bindings) == 0 {
+		return emptyRewindVolumeFingerprint, nil
+	}
+	ordered := slices.DeleteFunc(slots[:], func(slot rewindVolumeIdentity) bool { return slot.VolumeID == "" })
+	encoded, err := json.Marshal(ordered)
+	if err != nil {
+		return "", err
+	}
+	return rewindVolumeDigest(encoded), nil
+}
+
+// Older boot attachments may not have a slot record, but a retained record
+// must agree with every current binding. Otherwise recovery may have lost a
+// catalog lease while the guest still has state for its drive.
+func (b agentRewindBackend) verifyRewindVolumeSlots(ctx context.Context, id string, set *sandboxVolumes) error {
+	var raw []byte
+	err := b.journal.reader().QueryRowContext(ctx, `SELECT value FROM authority WHERE key=?`, "volume-slots:"+id).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	var positions map[string]volumePosition
+	if err != nil || json.Unmarshal(raw, &positions) != nil || len(positions) != len(set.bindings) {
+		return ErrRewindVolumeMismatch
+	}
+	for _, binding := range set.bindings {
+		position := positions[binding.VolumeID]
+		if position.FenceToken != binding.FenceToken || position.Slot != binding.slot || position.Detached || position.Abort {
+			return ErrRewindVolumeMismatch
+		}
+	}
+	return nil
+}
+
+func verifyRewindVolumeFingerprint(meta map[string]string, current string) error {
+	captured, recorded := meta[rewindVolumeFingerprintKey]
+	attached := meta["volumesAttached"] == "true"
+	if !recorded {
+		// Legacy steps recorded only whether they had volumes. A detached
+		// volume can still have cached pages in the captured guest RAM.
+		if !attached && current == emptyRewindVolumeFingerprint {
+			return nil
+		}
+	} else if validRewindVolumeFingerprint(captured, attached) && captured == current {
+		return nil
+	}
+	return ErrRewindVolumeMismatch
 }
 
 func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity, step string) (StepArtifact, error) {
@@ -157,8 +273,11 @@ func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity,
 		return StepArtifact{}, err
 	}
 	defer b.end(i.ID)
-	if b.hasWritableVolumesAttached(i.ID) {
-		return StepArtifact{}, ErrRewindVolumesAttached
+	set, unlock := b.lockVolumes(i.ID)
+	defer unlock()
+	fingerprint, err := b.rewindVolumeFingerprint(ctx, i.ID, set)
+	if err != nil {
+		return StepArtifact{}, err
 	}
 	// The active reservation excludes UpdateNetwork for this capture. Store
 	// the immutable, non-secret projection, never the dynamic credentials.
@@ -190,9 +309,9 @@ func (b agentRewindBackend) CaptureStep(ctx context.Context, id SandboxIdentity,
 	if err != nil {
 		return StepArtifact{}, errors.Join(err, b.removeStep(context.WithoutCancel(ctx), i.ID, snapID))
 	}
-	meta := map[string]string{"snapshotID": snapID, "engineRef": ref, "egress": string(policy)}
+	meta := map[string]string{"snapshotID": snapID, "engineRef": ref, "egress": string(policy), rewindVolumeFingerprintKey: fingerprint}
 	// Detaching later cannot remove cached volume pages from this step.
-	if b.hasVolumesAttached(i.ID) {
+	if fingerprint != emptyRewindVolumeFingerprint {
 		meta["volumesAttached"] = "true"
 	}
 	return StepArtifact{Ref: "step-" + snapID, SizeBytes: size, Meta: meta}, nil
@@ -262,8 +381,13 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 		return SandboxIdentity{}, err
 	}
 	defer b.end(i.ID)
-	drives, err := b.rewindVolumes(i.ID)
+	set, unlock := b.lockVolumes(i.ID)
+	defer unlock()
+	fingerprint, err := b.rewindVolumeFingerprint(ctx, i.ID, set)
 	if err != nil {
+		return SandboxIdentity{}, err
+	}
+	if err := verifyRewindVolumeFingerprint(artifact.Meta, fingerprint); err != nil {
 		return SandboxIdentity{}, err
 	}
 	// Require the exact validated grant, including broker hosts, before
@@ -292,9 +416,9 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	snap := core.Snapshot{ID: snapshotID, SourceID: i.ID, EngineRef: ref,
 		AccessToken: i.AccessToken, StorageMode: i.StorageMode, StorageBindingID: i.StorageBindingID,
 		Endpoint: storage.Endpoint, Bucket: storage.Bucket, Owner: i.Owner, Egress: captured, State: "ready"}
-	if drives != nil {
-		ctx = worker.WithVolumeDrives(ctx, drives)
-	}
+	drives := set.drives()
+	slices.SortFunc(drives, func(a, b worker.FCVolumeDrive) int { return a.Slot - b.Slot })
+	ctx = worker.WithVolumeDrives(ctx, drives)
 	sr, native := b.engine.(worker.StepRewindEngine)
 	if !native && !b.proveCheckpointArtifact(ctx, snap) {
 		return SandboxIdentity{}, ErrStepNotFound

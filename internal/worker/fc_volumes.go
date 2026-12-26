@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestvolume"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/volumes"
 )
@@ -216,9 +218,8 @@ func (f *Firecracker) AttachLiveVolume(ctx context.Context, i core.Instance, dri
 		return fmt.Errorf("attach Firecracker volume drive: %w", err)
 	}
 	err = ctx.Err()
-	attempted := err == nil
-	if attempted {
-		err = f.mountGuestVolumeDrive(ctx, i, drive)
+	if err == nil {
+		err = f.requestGuestVolume(ctx, i, guestvolume.MountPath, drive, false)
 		if err == nil {
 			return nil
 		}
@@ -226,11 +227,10 @@ func (f *Firecracker) AttachLiveVolume(ctx context.Context, i core.Instance, dri
 	mountErr := fmt.Errorf("mount Firecracker volume in guest: %w", err)
 	rollbackCtx, cancel := f.w.operation(context.WithoutCancel(ctx))
 	defer cancel()
-	// Only a completed non-zero exit proves the mount script failed. A lost
-	// response can leave a mounted disk, even after the request was canceled.
-	var exit fcProcessExit
-	if attempted && !errors.As(err, &exit) {
-		if err := f.unmountGuestVolumeDrive(rollbackCtx, i, drive); err != nil {
+	// Only 422 certifies that a failed mount left the device unused and
+	// flushed. Otherwise it might still be mounted even if the caller canceled.
+	if !errors.Is(err, fcGuestVolumeStatus(http.StatusUnprocessableEntity)) {
+		if err := f.requestGuestVolume(rollbackCtx, i, guestvolume.UnmountPath, drive, false); err != nil {
 			return fmt.Errorf("%w: %w; verify guest unmount: %w", ErrLiveVolumeRollback, mountErr, err)
 		}
 	}
@@ -246,7 +246,7 @@ func (f *Firecracker) DetachLiveVolume(ctx context.Context, i core.Instance, dri
 	if err != nil {
 		return err
 	}
-	if err := f.unmountGuestVolumeDrive(ctx, i, drive); err != nil {
+	if err := f.requestGuestVolume(ctx, i, guestvolume.UnmountPath, drive, false); err != nil {
 		return fmt.Errorf("%w: unmount Firecracker volume in guest: %w", volumes.ErrVolumeBusy, err)
 	}
 	if err := driver.DetachVolume(ctx, i.ID, drive.Slot); err != nil {
@@ -255,95 +255,46 @@ func (f *Firecracker) DetachLiveVolume(ctx context.Context, i core.Instance, dri
 	return nil
 }
 
-func quoteFCVolumePath(path string) string {
-	return "'" + strings.ReplaceAll(path, "'", "'\"'\"'") + "'"
+type fcGuestVolumeStatus int
+
+func (s fcGuestVolumeStatus) Error() string {
+	return fmt.Sprintf("internal envd volume operation refused (HTTP %d)", s)
 }
 
-const fcVolumeToolPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-
-// ValidateMountPath excludes whitespace and backslashes, so mountinfo's
-// fifth field can be compared literally without decoding octal escapes.
-const fcVolumeMountedSetup = `cg_mounted() {
-    while read -r _ _ _ _ point _; do
-        if [ "$point" = "$1" ]; then return 0; fi
-    done < /proc/self/mountinfo || exit 1
-    return 1
+func (f *Firecracker) requestGuestVolume(ctx context.Context, i core.Instance, path string, drive FCVolumeDrive, resumeExisting bool) error {
+	req := guestvolume.Request{
+		Device: drive.GuestDev, MountPath: drive.MountPath, SizeBytes: drive.SizeBytes,
+		ReadOnly: drive.ReadOnly, ResumeExisting: resumeExisting,
+	}
+	// As with other authenticated bootstrap calls, don't follow redirects
+	// carrying the guest token, or accept a different endpoint's response.
+	client := *f.w.client
+	client.CheckRedirect = stopEnvdRedirect
+	res, err := f.w.responseWithClient(ctx, &client, i, http.MethodPost, path, i.AccessToken, req)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%s %s: %w", path, drive.GuestDev, err)
+	case res.status == http.StatusNoContent:
+		return nil
+	case res.status == http.StatusNotFound:
+		return fmt.Errorf("%s %s: guest envd lacks native volume support (HTTP 404); update the guest image", path, drive.GuestDev)
+	default:
+		return fmt.Errorf("%s %s: %w", path, drive.GuestDev, fcGuestVolumeStatus(res.status))
+	}
 }
-`
-
-// A matching mount can be hidden by another mount at the same path.
-const fcVolumeResumeSetup = `cg_resumed_mounted() {
-    mounted=false
-    while read -r _ _ _ _ point rest; do
-        [ "$point" = "$1" ] || continue
-        after=${rest#* - }
-        src=${after#* }
-        src=${src%% *}
-        if [ "$src" != "$2" ]; then
-            echo "$point: mounted from $src, expected $2" >&2
-            exit 1
-        fi
-        mounted=true
-    done < /proc/self/mountinfo || exit 1
-    [ "$mounted" = true ]
-}
-`
-
-// Restore updates virtio capacity asynchronously. Once it settles, evict any
-// cached zeros from the template's one-sector placeholder before mounting.
-// BLKROSET persists across backing-file changes, so set it in both directions.
-const fcVolumeMountSetup = fcVolumeToolPath + `cg_prep_vol() {
-    dev=$1 sys=$2 want=$3 mode=$4 retries=250
-    while :; do
-        if [ -b "$dev" ] && [ -r "$sys" ] && read -r cur < "$sys"; then
-            case "$want" in
-                0) [ "$cur" -gt 1 ] && break ;;
-                *) [ "$cur" = "$want" ] && break ;;
-            esac
-        fi
-        if [ "$retries" -eq 0 ]; then
-            echo "$dev: timed out waiting for capacity to settle" >&2
-            return 1
-        fi
-        retries=$((retries - 1))
-        sleep 0.02 2>/dev/null || sleep 1
-    done
-    if command -v blockdev >/dev/null 2>&1 && blockdev --flushbufs "$dev" && blockdev "$mode" "$dev"; then
-        return 0
-    fi
-    if command -v busybox >/dev/null 2>&1 && busybox blockdev --flushbufs "$dev" 2>/dev/null && busybox blockdev "$mode" "$dev" 2>/dev/null; then
-        return 0
-    fi
-    python3 -c 'import fcntl, os, struct, sys
-fd = os.open(sys.argv[1], os.O_RDONLY)
-fcntl.ioctl(fd, 0x1261, 0)
-fcntl.ioctl(fd, 0x125d, struct.pack("i", int(sys.argv[2] == "--setro")))
-os.close(fd)' "$dev" "$mode"
-}
-`
 
 // MountGuestVolumeDrives creates the guest mount points and mounts the disks.
 func (f *Firecracker) MountGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive, resumeExisting bool) error {
 	drives, err := ValidateFCVolumeDrives(drives)
-	if err != nil || len(drives) == 0 {
+	if err != nil {
 		return err
 	}
-	var script strings.Builder
-	script.WriteString(fcVolumeMountSetup)
-	if resumeExisting {
-		script.WriteString(fcVolumeResumeSetup)
-	}
-	for _, d := range drives {
-		dev, mount := quoteFCVolumePath(d.GuestDev), quoteFCVolumePath(d.MountPath)
-		if resumeExisting {
-			fmt.Fprintf(&script, "if ! cg_resumed_mounted %s %s; then\n", mount, dev)
-		}
-		appendFCVolumeMount(&script, d, dev, mount)
-		if resumeExisting {
-			script.WriteString("fi\n")
+	for _, drive := range drives {
+		if err := f.requestGuestVolume(ctx, i, guestvolume.MountPath, drive, resumeExisting); err != nil {
+			return err
 		}
 	}
-	return f.shell(ctx, i, i.AccessToken, script.String())
+	return nil
 }
 
 // MountGuestVolumeDrive mounts one already installed backing drive, without
@@ -353,50 +304,8 @@ func (f *Firecracker) MountGuestVolumeDrive(ctx context.Context, i core.Instance
 	if err != nil {
 		return err
 	}
-	return f.mountGuestVolumeDrive(ctx, i, drive)
+	return f.requestGuestVolume(ctx, i, guestvolume.MountPath, drive, false)
 }
-
-func (f *Firecracker) mountGuestVolumeDrive(ctx context.Context, i core.Instance, drive FCVolumeDrive) error {
-	dev, mount := quoteFCVolumePath(drive.GuestDev), quoteFCVolumePath(drive.MountPath)
-	var script strings.Builder
-	script.WriteString(fcVolumeMountSetup + fcVolumeMountedSetup)
-	fmt.Fprintf(&script, "if cg_mounted %s; then exit 1; fi\n", mount)
-	appendFCVolumeMount(&script, drive, dev, mount)
-	return f.shell(ctx, i, i.AccessToken, script.String())
-}
-
-func appendFCVolumeMount(script *strings.Builder, drive FCVolumeDrive, dev, mount string) {
-	mode := "--setrw"
-	if drive.ReadOnly {
-		mode = "--setro"
-	}
-	fmt.Fprintf(script, "    cg_prep_vol %s '/sys/block/%s/size' %d %s\n", dev, filepath.Base(drive.GuestDev), max(drive.SizeBytes/512, 0), mode)
-	fmt.Fprintf(script, "    mkdir -p -- %s\n    mount", mount)
-	if drive.ReadOnly {
-		script.WriteString(" -o ro")
-	}
-	fmt.Fprintf(script, " -- %s %s\n", dev, mount)
-}
-
-// Match the kernel device number, not the filesystem's reported source name.
-// Refuse stacked mounts and aliases: unmounting just one must not leave the
-// volume mounted when the driver switches back to the placeholder.
-const fcLiveVolumeUnmountSetup = fcVolumeToolPath + `cg_volume_mounted() {
-    read -r expected < "$2" || exit 1
-    [ -n "$expected" ] || exit 1
-    mounted=false
-    while read -r _ _ device _ point _; do
-        if [ "$point" = "$1" ]; then
-            [ "$device" = "$expected" ] && [ "$mounted" = false ] || exit 1
-            mounted=true
-        elif [ "$device" = "$expected" ]; then
-            exit 1
-        fi
-    done < /proc/self/mountinfo || exit 1
-    [ "$mounted" = true ]
-}
-sync
-`
 
 // UnmountGuestVolumeDrive flushes and unmounts the specified guest device.
 // An absent mount is safe to retry; a conflicting or busy mount is not.
@@ -405,36 +314,20 @@ func (f *Firecracker) UnmountGuestVolumeDrive(ctx context.Context, i core.Instan
 	if err != nil {
 		return err
 	}
-	return f.unmountGuestVolumeDrive(ctx, i, drive)
-}
-
-func (f *Firecracker) unmountGuestVolumeDrive(ctx context.Context, i core.Instance, drive FCVolumeDrive) error {
-	mount := quoteFCVolumePath(drive.MountPath)
-	var script strings.Builder
-	script.WriteString(fcLiveVolumeUnmountSetup)
-	fmt.Fprintf(&script, "if cg_volume_mounted %s '/sys/block/%s/dev'; then\n", mount, filepath.Base(drive.GuestDev))
-	if !drive.ReadOnly {
-		appendFCVolumeTrim(&script, mount)
-	}
-	fmt.Fprintf(&script, "    umount -- %s\nfi\n", mount)
-	return f.shell(ctx, i, i.AccessToken, script.String())
-}
-
-func appendFCVolumeTrim(script *strings.Builder, mount string) {
-	fmt.Fprintf(script, "    fstrim -- %s 2>/dev/null || true\n", mount)
-}
-
-// SyncGuestVolumeDrives flushes the disks without disturbing snapshot mounts.
-func (f *Firecracker) SyncGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive) error {
-	return f.quiesceGuestVolumeDrives(ctx, i, drives, false)
+	return f.requestGuestVolume(ctx, i, guestvolume.UnmountPath, drive, false)
 }
 
 // UnmountGuestVolumeDrives flushes and unmounts the disks in reverse order.
 func (f *Firecracker) UnmountGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive) error {
-	return f.quiesceGuestVolumeDrives(ctx, i, drives, true)
+	return f.quiesceGuestVolumeDrives(ctx, i, drives, guestvolume.UnmountPath)
 }
 
-func (f *Firecracker) quiesceGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive, unmount bool) error {
+// SyncGuestVolumeDrives flushes the disks without disturbing snapshot mounts.
+func (f *Firecracker) SyncGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive) error {
+	return f.quiesceGuestVolumeDrives(ctx, i, drives, guestvolume.SyncPath)
+}
+
+func (f *Firecracker) quiesceGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive, path string) error {
 	if !f.mountGuestVolumes || len(drives) == 0 {
 		return nil
 	}
@@ -442,22 +335,11 @@ func (f *Firecracker) quiesceGuestVolumeDrives(ctx context.Context, i core.Insta
 	if err != nil {
 		return err
 	}
-	var script strings.Builder
-	script.WriteString(fcVolumeToolPath + fcVolumeMountedSetup + "status=0\nsync || status=1\n")
-	for _, d := range slices.Backward(drives) {
-		if d.ReadOnly && !unmount {
-			continue
+	var result error
+	for _, drive := range slices.Backward(drives) {
+		if err := f.requestGuestVolume(ctx, i, path, drive, false); err != nil {
+			result = errors.Join(result, err)
 		}
-		mount := quoteFCVolumePath(d.MountPath)
-		fmt.Fprintf(&script, "if cg_mounted %s; then\n", mount)
-		if !d.ReadOnly {
-			appendFCVolumeTrim(&script, mount)
-		}
-		if unmount {
-			fmt.Fprintf(&script, "    umount -- %s || status=1\n", mount)
-		}
-		script.WriteString("fi\n")
 	}
-	script.WriteString("exit \"$status\"\n")
-	return f.shell(ctx, i, i.AccessToken, script.String())
+	return result
 }

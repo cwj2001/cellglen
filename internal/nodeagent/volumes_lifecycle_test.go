@@ -815,6 +815,97 @@ func (e *liveTestEngine) DetachLiveVolume(_ context.Context, _ core.Instance, d 
 	return e.detachErr
 }
 
+func TestRecoverInterruptedLiveAttach(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		noStage, abort, keepBoot bool
+	}{
+		{name: "after-begin", noStage: true},
+		{name: "before-slot-intent"},
+		{name: "after-abort-intent", abort: true},
+		{name: "abort-alongside-boot-drive", abort: true, keepBoot: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			h, base := autoPauseHarness(t, 13000, 13009)
+			e := &liveTestEngine{volumeEngine: &volumeEngine{suspensionStateEngine: base}, slots: 1}
+			root := t.TempDir()
+			manager, catalog := openTestVolumeManager(t, root, nil)
+			h.cfg.Volumes = &VolumeNodeConfig{Manager: manager}
+			s := startRemoteSuspensionHarness(t, h, e, true)
+			q := h.request()
+			if tc.keepBoot {
+				e.slots++
+				_, err := manager.Create(ctx, volumes.VolumeSpec{ID: "boot", Name: "boot", SizeMiB: 1})
+				mustOK(t, err)
+				q.Volumes = []VolumeAttachmentRequest{{VolumeID: "boot", ReadOnly: true}}
+			}
+			i, err := s.Create(ctx, q)
+			mustOK(t, err)
+			_, err = manager.Create(ctx, volumes.VolumeSpec{ID: "work", Name: "work", SizeMiB: 1})
+			mustOK(t, err)
+			dir := h.agent.volumeStageDir(i.ID)
+			mustOK(t, protectedDir(dir))
+			_, lease, err := manager.BeginAttach(ctx, volumes.AttachSpec{
+				VolumeID: "work", SandboxID: i.ID, NodeID: h.cfg.ID, MountPath: "/data", LeaseTTL: volumes.MaxLeaseTTL,
+			})
+			mustOK(t, err)
+			var stage *volumes.StagedVolume
+			if !tc.noStage {
+				stage, err = manager.Stage(ctx, lease.VolumeID, lease.FenceToken, dir)
+				mustOK(t, err)
+				writeVolumeMarker(t, stage.HostPath, "discard me")
+				mustOK(t, stage.Close()) // A crash closes descriptors without unlinking the image.
+			}
+			if tc.abort {
+				// finishLiveDetach recorded the abort but did not release the stage or lease.
+				set, unlock := h.agent.lockVolumes(i.ID)
+				set.bindings = append(set.bindings, volumeBinding{Attachment: lease, slot: e.slots - 1, detached: true, abort: true})
+				err = h.agent.saveVolumeSlots(ctx, i.ID, set)
+				unlock()
+				mustOK(t, err)
+			}
+			h.stop()
+			if tc.keepBoot {
+				// The catalog is briefly unavailable after the image is discarded.
+				driver, err := volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: filepath.Join(root, "images"), SkipFormat: true})
+				mustOK(t, err)
+				faults := &liveVolumeFaults{Store: catalog, nextDetachErr: &controllerVolumeRPCError{Transient: true}}
+				h.cfg.Volumes.Manager, err = volumes.NewManager(volumes.ManagerConfig{Store: faults, Driver: driver})
+				mustOK(t, err)
+			}
+			startRemoteSuspensionHarness(t, h, e, true)
+			a := h.agent
+			if _, err := catalog.GetAttachment(ctx, "work", i.ID); !errors.Is(err, volumes.ErrAttachmentNotFound) {
+				t.Fatalf("interrupted attachment retained its lease: %v", err)
+			}
+			if stage != nil {
+				if _, err := os.Stat(stage.HostPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("interrupted attachment retained its image: %v", err)
+				}
+			}
+			if !tc.keepBoot {
+				if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("empty stage directory survived recovery: %v", err)
+				}
+			}
+			if a.volumeSummary(i.ID).bound != tc.keepBoot || len(e.detached) != 0 {
+				t.Fatal("recovery changed native custody or retained a phantom binding")
+			}
+			// Capture before a new attachment could overwrite stale slot records.
+			_, err = a.rewind.CaptureStep(ctx, CaptureStepRequest{Identity: rewindIdentity(i), Step: "recovered"})
+			mustOK(t, err)
+			got, err := a.AttachSandboxVolume(ctx, LiveVolumeAttachRequest{SandboxID: i.ID, VolumeID: "work", MountPath: "/data", ReadOnly: true})
+			mustOK(t, err)
+			if got.Slot != e.slots-1 || len(e.attached) != 1 || e.attached[0].FenceToken <= lease.FenceToken {
+				t.Fatalf("did not reuse the free slot under a new lease: %+v, %+v", got, e.attached)
+			}
+			checkVolumeMarker(t, e.attached[0].HostPath, "\x00\x00\x00")
+			mustOK(t, a.Remove(ctx, i.ID))
+		})
+	}
+}
+
 func TestLiveVolumesSparseSuspendRewindAndRecovery(t *testing.T) {
 	ctx := t.Context()
 	h, base := autoPauseHarness(t, 13000, 13009)
@@ -1031,6 +1122,15 @@ type liveVolumeFaults struct {
 	volumes.Store
 	volumes.Driver
 	stageErr, confirmErr, publishErr error
+	nextDetachErr                    error
+}
+
+func (b *liveVolumeFaults) DetachVolume(ctx context.Context, id, box string, token uint64, now time.Time) (volumes.Volume, error) {
+	if err := b.nextDetachErr; err != nil {
+		b.nextDetachErr = nil
+		return volumes.Volume{}, err
+	}
+	return b.Store.DetachVolume(ctx, id, box, token, now)
 }
 
 func (b *liveVolumeFaults) Stage(ctx context.Context, v volumes.Volume, token uint64, dir string) (*volumes.StagedVolume, error) {
@@ -1090,8 +1190,8 @@ func TestLiveVolumeRollbackAndObjectPublication(t *testing.T) {
 			t.Fatalf("stage leaked: %v %v", entries, err)
 		}
 	}
-	if len(e.attached) != 1 {
-		t.Fatalf("unconfirmed image reached engine: %+v", e.attached)
+	if len(e.attached) != 2 || len(e.detached) != 1 || e.detached[0] != e.attached[0] {
+		t.Fatalf("confirmation failure did not roll back the mounted drive: attached=%+v detached=%+v", e.attached, e.detached)
 	}
 	e.attachErr = worker.ErrLiveVolumeRollback
 	if _, err := h.agent.AttachSandboxVolume(ctx, attach); !errors.Is(err, worker.ErrLiveVolumeRollback) {
@@ -1100,7 +1200,7 @@ func TestLiveVolumeRollbackAndObjectPublication(t *testing.T) {
 	retained := e.attached[len(e.attached)-1]
 	held, err := store.GetAttachment(ctx, "work", i.ID)
 	mustOK(t, err)
-	if held.FenceToken != retained.FenceToken || !h.agent.hasVolumesAttached(i.ID) {
+	if held.State != volumes.AttachmentStateAttaching || held.FenceToken != retained.FenceToken || !h.agent.hasVolumesAttached(i.ID) {
 		t.Fatalf("uncertain attach lost custody: %+v", held)
 	}
 	if _, err := os.Stat(retained.HostPath); err != nil {
@@ -1108,6 +1208,9 @@ func TestLiveVolumeRollbackAndObjectPublication(t *testing.T) {
 	}
 	e.attachErr = nil
 	mustOK(t, h.agent.DetachSandboxVolume(ctx, detach))
+	if e.detached[len(e.detached)-1] != retained {
+		t.Fatal("uncertain attaching lease discarded without a verified native detach")
+	}
 	_, err = h.agent.AttachSandboxVolume(ctx, attach)
 	mustOK(t, err)
 	stage := e.attached[len(e.attached)-1]

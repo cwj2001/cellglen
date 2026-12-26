@@ -313,6 +313,18 @@ func (m *Manager) SyncAndRelease(ctx context.Context, staged *StagedVolume) erro
 		if a.ReadOnly {
 			return m.AbortStage(ctx, staged)
 		}
+		if broker, ok := m.store.(ObjectBroker); ok {
+			d, ok := m.driver.(*ObjectStoreDriver)
+			if !ok {
+				return ErrUnsupportedState
+			}
+			return d.syncAndRelease(ctx, staged, func(ctx context.Context, head VolumeHead, etag string) error {
+				return broker.PublishHead(ctx, a.VolumeID, a.SandboxID, a.FenceToken, HeadPublication{
+					ExpectedHeadETag: etag, BaseGeneration: head.Generation - 1,
+					ManifestSHA256: head.ManifestSHA256, ImageSHA256: head.ImageSHA256,
+				})
+			})
+		}
 		return m.driver.SyncAndRelease(ctx, staged)
 	})
 	if !checked && errors.Is(err, ErrNotFound) {

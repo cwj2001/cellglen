@@ -338,6 +338,22 @@ func TestRewindAPIWritableVolumes(t *testing.T) {
 	rewindAPITestJSON(t, got, want)
 }
 
+func TestRewindAPIVolumeMismatch(t *testing.T) {
+	b := &rewindAPITestBackend{}
+	manager, err := nodeagent.NewRewindManager(b, nodeagent.RewindConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := rewindAPITestMux(manager, &rewindAPITestAuthorizer{id: rewindAPITestIdentity()})
+	rewindAPITestRequest(t, mux, "POST", rewindAPICreatePath, `{"step":"one"}`, "application/json", 201)
+	b.err = errors.Join(nodeagent.ErrRewindVolumeMismatch, errors.New("private stage identity"))
+	got := rewindAPITestRequest(t, mux, "POST", rewindAPIRestorePath, `{"step":"one"}`, "application/json", 409)
+	rewindAPITestJSON(t, got, `{"code":409,"message":"step volume identity does not match or cannot be verified"}`)
+	if !strings.Contains(got, `"error_code":"rewind_volume_mismatch"`) {
+		t.Fatalf("loss of stable or safe volume identity error: %s", got)
+	}
+}
+
 func TestRewindAPIManager(t *testing.T) {
 	b := &rewindAPITestBackend{}
 	cfg := nodeagent.RewindConfig{MaxStepsPerSandbox: 2, Clock: func() time.Time { return time.Unix(0, 0).UTC() }}

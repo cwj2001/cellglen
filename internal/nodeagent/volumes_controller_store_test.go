@@ -31,6 +31,8 @@ func TestVolumeCatalogAuthorityResolution(t *testing.T) {
 		{"standalone object", VolumeNodeConfig{Backend: "object", CatalogMode: VolumeCatalogLocalSQLite, ObjectSweep: true}, true, VolumeCatalogLocalSQLite},
 		{"local object without explicit authority", VolumeNodeConfig{Backend: "object"}, true, ""},
 		{"local controller", VolumeNodeConfig{Backend: "object", CatalogMode: VolumeCatalogController}, true, ""},
+		{"unbrokered store", VolumeNodeConfig{Backend: "object", CatalogMode: VolumeCatalogController, Store: unavailableVolumeInventory{}}, false, ""},
+		{"unbrokered manager", VolumeNodeConfig{Backend: "object", CatalogMode: VolumeCatalogController, Manager: &volumes.Manager{}}, false, ""},
 		{"local image controller", VolumeNodeConfig{CatalogMode: VolumeCatalogController}, false, ""},
 		{"missing postgres", VolumeNodeConfig{Backend: "object", CatalogMode: VolumeCatalogPostgres}, false, ""},
 		{"ambiguous postgres", VolumeNodeConfig{Backend: "object", CatalogMode: VolumeCatalogController, PostgresDSNFile: "dsn"}, false, ""},
@@ -327,9 +329,9 @@ func TestControllerVolumeStartupFailover(t *testing.T) {
 			if renewed.FenceToken != lease.FenceToken || !renewed.LeaseExpiresAt.After(lease.LeaseExpiresAt) {
 				t.Fatalf("retained lease not extended: %+v", renewed)
 			}
-			defer h.agent.sandboxLocks.RLock(lease.SandboxID)()
-			set := h.agent.shard(lease.SandboxID).volumes[lease.SandboxID]
-			if set == nil || len(set.bindings) != 1 || set.bindings[0].staged == nil || !set.bindings[0].LeaseExpiresAt.Equal(renewed.LeaseExpiresAt) {
+			set, unlock := h.agent.lockVolumes(lease.SandboxID)
+			defer unlock()
+			if len(set.bindings) != 1 || set.bindings[0].staged == nil || !set.bindings[0].LeaseExpiresAt.Equal(renewed.LeaseExpiresAt) {
 				t.Fatal("startup did not recover the staged volume with its renewed lease")
 			}
 			checkVolumeMarker(t, set.bindings[0].staged.HostPath, "retained")
@@ -516,20 +518,15 @@ func TestControllerVolumeRenewalWakesHeartbeatAndFailsOver(t *testing.T) {
 	setWallTime(a, now)
 	lease := volumes.Attachment{VolumeID: "work", SandboxID: instance.ID, NodeID: a.cfg.ID, FenceToken: 9,
 		State: volumes.AttachmentStateAttached, LeaseExpiresAt: now.Add(volumes.DefaultLeaseTTL)}
-	set := &sandboxVolumes{manager: a.volumeMgr, bindings: []volumeBinding{{Attachment: lease}}}
 	key := instance.ID
-	unlock := a.sandboxLocks.Lock(key)
-	shard := a.shard(key)
-	if shard.volumes == nil {
-		shard.volumes = make(map[string]*sandboxVolumes)
-	}
-	shard.volumes[key] = set
+	set, unlock := a.lockVolumes(key)
+	*set = sandboxVolumes{manager: a.volumeMgr, bindings: []volumeBinding{{Attachment: lease}}}
 	primaryDown.Store(true)
 	a.scheduleVolumeRenewal(key, set)
 	unlock()
 	a.expiryWheel.Advance(now)
 	waitFor(primaryAttempted, "failed renewal on primary")
-	unlock = a.sandboxLocks.Lock(key)
+	set, unlock = a.lockVolumes(key)
 	failed := set.bindings[0]
 	unlock()
 	if failed.renewal.failures != 1 || failed.renewal.code != "catalog_transient" || !failed.renewalDue().Equal(now.Add(volumeRenewalRetryBase)) {
@@ -554,7 +551,7 @@ func TestControllerVolumeRenewalWakesHeartbeatAndFailsOver(t *testing.T) {
 	setWallTime(a, next)
 	a.expiryWheel.Advance(next)
 	waitFor(backupRenewed, "scheduled renewal on verified backup")
-	unlock = a.sandboxLocks.Lock(key)
+	set, unlock = a.lockVolumes(key)
 	renewed := set.bindings[0]
 	unlock()
 	if renewed.renewal.failures != 0 || renewed.renewal.lastSuccess.IsZero() || !renewed.renewal.lastSuccess.Before(lease.LeaseExpiresAt) ||

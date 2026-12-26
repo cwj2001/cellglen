@@ -247,7 +247,7 @@ func TestControllerVolumeBootstrapOnlyReturnsEmptySelfInventory(t *testing.T) {
 	call(client, list, `{"nodeID":"node-b"}`, 403)
 	call(client, list, `{}`, 403)
 	call(client, list, `{`, 400)
-	for _, op := range []string{"can-attach", "inspect-node-volume", "attach", "renew", "suspend", "reattach", "detach"} {
+	for _, op := range []string{"can-attach", "inspect-node-volume", "publish-head", "attach", "renew", "suspend", "reattach", "detach"} {
 		call(client, op, `{"volumeID":"work","sandboxID":"prior","nodeID":"node-a","phase":"begin","fenceToken":1}`, 503)
 	}
 
@@ -328,15 +328,22 @@ func TestControllerVolumeRPCIsolatesNodeBindings(t *testing.T) {
 	}
 	f.request(f.nodeClients[1], "POST", base+"list-node-attachments", `{"nodeID":"node-a"}`, headers(1), 403)
 	f.request(f.nodeClients[1], "POST", base+"attach", `{"phase":"begin","nodeID":"node-a","volumeID":"work","sandboxID":"other"}`, headers(1), 403)
+	digest := strings.Repeat("a", 64)
+	publication := fmt.Sprintf(`{%s,"publication":{"expectedHeadETag":"wrong","baseGeneration":1,"manifestSHA256":%q,"imageSHA256":%q}}`, body, digest, digest)
 	for _, client := range []*http.Client{f.public, f.admin, f.nodeClients[1]} {
 		f.request(client, "POST", base+"inspect-node-volume", `{"volumeID":"work"}`, headers(0), 403)
+		f.request(client, "POST", base+"publish-head", publication, headers(0), 403)
 	}
+	f.request(f.nodeClients[1], "POST", base+"publish-head", publication, headers(1), 403)
+	f.request(f.nodeClients[0], "POST", base+"publish-head", "{"+body+"}", headers(0), 400)
+	f.request(f.nodeClients[0], "POST", base+"publish-head", publication, headers(0), 412)
 	inspect := f.request(f.nodeClients[1], "POST", base+"inspect-node-volume", `{"volumeID":"work"}`, headers(1), 200)
 	if hidden, ok := inspect["attachments"].([]any); !ok || len(hidden) != 0 || inspect["volume"].(map[string]any)["fence_token"] != float64(0) {
 		t.Fatalf("another node's identity leaked: %v", inspect)
 	}
 	wrong := headers(0)
 	wrong[nodeagent.HeaderIncarnation] = "old"
+	f.request(f.nodeClients[0], "POST", base+"publish-head", publication, wrong, 409)
 	if got := f.request(f.nodeClients[0], "POST", base+"detach", "{"+body+"}", wrong, 409); got["error_code"] != "node_incarnation_superseded" {
 		t.Fatalf("wrong incarnation response: %v", got)
 	}
@@ -345,6 +352,14 @@ func TestControllerVolumeRPCIsolatesNodeBindings(t *testing.T) {
 	}
 	if _, err := api.store.DetachVolume(volumes.WithAttachmentNode(ctx, "node-b"), "work", b.SandboxID, b.FenceToken, time.Now()); !errors.Is(err, volumes.ErrAttachmentOwner) {
 		t.Fatalf("missing transactional owner check: %v", err)
+	}
+}
+
+func TestPublishHeadWithoutVolumeManager(t *testing.T) {
+	api := &volumeAPI{}
+	q := nodeagent.VolumeLeaseRequest{VolumeID: "work", SandboxID: "box", FenceToken: 1, Publication: &volumes.HeadPublication{}}
+	if _, err := api.nodeLease(t.Context(), "node-a", "publish-head", q); !errors.Is(err, volumes.ErrUnsupportedState) {
+		t.Fatalf("publish without manager: %v", err)
 	}
 }
 
@@ -358,6 +373,7 @@ func TestInternalVolumeErrorsAreStructuredAndSanitized(t *testing.T) {
 		{volumes.ErrAttachmentNotFound, 404, "attachment_not_found"}, {volumes.ErrStaleFenceToken, 409, "stale_fence_token"},
 		{volumes.ErrVolumeBusy, 409, "volume_busy"}, {volumes.ErrVolumeInUse, 409, "volume_in_use"},
 		{volumes.ErrRevisionConflict, 409, "revision_conflict"}, {volumes.ErrUnsupportedState, 409, "unsupported_state"},
+		{volumes.ErrPreconditionFailed, 412, "precondition_failed"}, {volumes.ErrCorrupt, 409, "corrupt"},
 		{context.DeadlineExceeded, 503, "catalog_unavailable"},
 	} {
 		w := httptest.NewRecorder()

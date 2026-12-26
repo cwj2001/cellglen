@@ -13,7 +13,7 @@ import (
 )
 
 func (s *Server) registerInternalVolumeRoutes(mux *http.ServeMux) {
-	for _, op := range []string{"can-attach", "attach", "renew", "suspend", "reattach", "detach", "list-node-attachments", "inspect-node-volume"} {
+	for _, op := range []string{"can-attach", "attach", "renew", "suspend", "reattach", "detach", "list-node-attachments", "inspect-node-volume", "publish-head"} {
 		mux.HandleFunc("POST /internal/volumes/"+op, s.managementInput(func(w http.ResponseWriter, r *http.Request) {
 			if s.volumes == nil {
 				reject(w, http.StatusNotImplemented, "persistent workspace volumes are disabled")
@@ -166,6 +166,17 @@ func (api *volumeAPI) nodeLease(ctx context.Context, node, op string, q nodeagen
 	case "list-node-attachments":
 		list, err = store.ListNodeAttachments(ctx, node)
 		out.Attachments = &list
+	case "publish-head":
+		if q.Publication == nil {
+			return out, volumes.ErrInvalidInput
+		}
+		if api.manager == nil {
+			return out, volumes.ErrUnsupportedState
+		}
+		if err := api.manager.PublishHead(ctx, node, id, sandbox, token, *q.Publication); err != nil {
+			return out, err
+		}
+		out.PublishedManifest = q.Publication.ManifestSHA256
 	case "inspect-node-volume":
 		v, err = store.GetVolume(ctx, id)
 		if err == nil {

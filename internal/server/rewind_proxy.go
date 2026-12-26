@@ -227,6 +227,8 @@ func (p *rewindProxy) call(ctx context.Context, id, action string, body any, wan
 			switch problem.Error {
 			case "rewind_volumes_attached":
 				return 0, nodeagent.ErrRewindVolumesAttached
+			case "rewind_volume_mismatch":
+				return 0, nodeagent.ErrRewindVolumeMismatch
 			case "fork_rolled_back":
 				return 0, nodeagent.ErrForkRolledBack
 			}
