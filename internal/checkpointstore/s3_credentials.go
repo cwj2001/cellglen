@@ -121,7 +121,12 @@ func (p stsProvider) Retrieve() (credentials.Value, error) {
 
 func (p stsProvider) RetrieveWithCredContext(_ *credentials.CredContext) (credentials.Value, error) {
 	v, err := p.STSWebIdentity.RetrieveWithCredContext(nil)
-	if err != nil || !validRoleCredentials(v) {
+	if err != nil {
+		return credentials.Value{}, ErrUnavailable
+	}
+	if !validRoleCredentials(v) {
+		// The SDK updates expiry before we validate the returned credentials.
+		p.SetExpiration(time.Time{}, 0)
 		return credentials.Value{}, ErrUnavailable
 	}
 	return v, nil
