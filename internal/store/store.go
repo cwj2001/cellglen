@@ -35,6 +35,15 @@ type Store struct {
 	closeErr   error
 }
 
+// PostgresDB lends the schema-scoped cluster pool until Store.Close.
+// Local SQLite stores must never be used as shared PostgreSQL pools.
+func (s *Store) PostgresDB() *sql.DB {
+	if s.local {
+		return nil
+	}
+	return s.db
+}
+
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() { s.closeErr = errors.Join(s.db.Close(), s.owner.Close()) })
 	return s.closeErr

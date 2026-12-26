@@ -16,9 +16,15 @@ type sqlStore struct {
 	db       *sql.DB
 	catalog  string
 	postgres bool
+	ownsDB   bool
 }
 
-func (s *sqlStore) Close() error { return s.db.Close() }
+func (s *sqlStore) Close() error {
+	if s.ownsDB {
+		return s.db.Close()
+	}
+	return nil
+}
 
 func (s *sqlStore) write(ctx context.Context, fn func(*sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})

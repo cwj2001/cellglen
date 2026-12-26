@@ -189,8 +189,16 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 	if c.BalloonReclaim != nil && (c.BalloonReclaim.SweepIntervalSeconds < 0 || c.BalloonReclaim.SweepIntervalSeconds > (1<<63-1)/1_000_000_000) {
 		return c, errors.New("invalid balloon reclaim sweep interval")
 	}
-	if c.Volumes != nil && c.Volumes.MaxTotalBytes < 0 {
-		return c, errors.New("invalid volume capacity")
+	if c.Volumes != nil {
+		cfg := *c.Volumes
+		if cfg.MaxTotalBytes < 0 {
+			return c, errors.New("invalid volume capacity")
+		}
+		cfg.Backend, cfg.CatalogMode, err = resolveVolumeCatalogMode(cfg, local)
+		if err != nil {
+			return c, err
+		}
+		c.Volumes = &cfg
 	}
 	if c.MaxConcurrentGuestRequests < 0 {
 		return c, errors.New("invalid maximum concurrent guest requests")

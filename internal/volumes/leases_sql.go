@@ -160,6 +160,9 @@ func (s *sqlStore) withBinding(ctx context.Context, id, sandbox string, token ui
 		if err != nil {
 			return err
 		}
+		if err := checkAttachmentNode(ctx, a.NodeID); err != nil {
+			return err
+		}
 		if token != 0 && token != a.FenceToken {
 			return ErrStaleFenceToken
 		}

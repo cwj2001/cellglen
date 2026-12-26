@@ -138,6 +138,17 @@ func (m *Manager) withObjectVolume(ctx context.Context, id string, run func(Volu
 		if catalog, ok := m.store.(objectVolumeCatalog); ok {
 			return catalog.withObjectVolume(ctx, id, false, run)
 		}
+		// A brokered catalog returns the volume and the authenticated
+		// node's bindings together. Do not cache authority between calls.
+		if broker, ok := m.store.(interface {
+			InspectNodeVolume(context.Context, string) (Volume, []Attachment, error)
+		}); ok {
+			v, bindings, err := broker.InspectNodeVolume(ctx, id)
+			if err != nil {
+				return err
+			}
+			return run(v, func() ([]Attachment, error) { return bindings, nil })
+		}
 	}
 	v, err := m.Get(ctx, id)
 	if err != nil {

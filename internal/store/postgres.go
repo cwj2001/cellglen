@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -23,7 +24,21 @@ const (
 	PostgresTLSStrict   = "strict"
 	PostgresTLSVerifyCA = "verify-ca"
 	PostgresTLSInsecure = "insecure"
+
+	DefaultPostgresMaxOpenConns    = 16
+	DefaultPostgresMaxIdleConns    = 4
+	DefaultPostgresConnMaxLifetime = 30 * time.Minute
+	DefaultPostgresConnMaxIdleTime = 5 * time.Minute
 )
+
+// ConfigurePostgresPool bounds both connection count and the lifetime of
+// sessions authenticated with potentially rotating credentials.
+func ConfigurePostgresPool(db *sql.DB, maxOpen, maxIdle int) {
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxIdle)
+	db.SetConnMaxLifetime(DefaultPostgresConnMaxLifetime)
+	db.SetConnMaxIdleTime(DefaultPostgresConnMaxIdleTime)
+}
 
 // Config keeps credentials out of command lines and controller JSON. Schema is
 // an operator-owned namespace, not a tenant or storage-binding identity.
@@ -202,10 +217,9 @@ func connectPostgres(ctx context.Context, cfg Config) (*sql.DB, string, error) {
 	if policy == PostgresTLSInsecure {
 		slog.Warn("connecting to PostgreSQL with insecure TLS policy; not recommended for production", "postgresTlsPolicy", policy)
 	}
-	conn.RuntimeParams["search_path"] = schema
+	conn.RuntimeParams["search_path"] = `"` + schema + `"`
 	db := stdlib.OpenDB(*conn)
-	db.SetMaxOpenConns(16)
-	db.SetMaxIdleConns(4)
+	ConfigurePostgresPool(db, DefaultPostgresMaxOpenConns, DefaultPostgresMaxIdleConns)
 	if err = db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, "", databaseError(err)

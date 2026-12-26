@@ -156,6 +156,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 			_ = s.policy.Close()
 		}
 	}()
+	sharedPG := s.policy.db.PostgresDB()
 	if s.otlp, err = cfg.OTLP.Open("cellglen-server"); err != nil {
 		return nil, err
 	}
@@ -172,18 +173,17 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if err := s.initTemplateCache(ctx); err != nil {
 		return nil, fmt.Errorf("read managed templates: %w", err)
 	}
-	s.secrets, err = openSecretVault(ctx, cfg)
+	s.secrets, err = openSecretVaultWithDB(ctx, cfg, sharedPG)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.PostgresDSNFile != "" {
-		// Borrow the schema-scoped pool already closed by the vault on shutdown.
-		if err = s.idempotency.initPostgres(ctx, s.secrets.db); err != nil {
+	if sharedPG != nil {
+		if err = s.idempotency.initPostgres(ctx, sharedPG); err != nil {
 			_ = s.secrets.Close()
 			return nil, fmt.Errorf("initialize create idempotency: %w", err)
 		}
 	}
-	if s.volumes, err = openVolumes(ctx, &cfg); err == nil {
+	if s.volumes, err = openVolumes(ctx, &cfg, sharedPG); err == nil {
 		err = s.configureExecution(ctx)
 	}
 	if err == nil {
@@ -348,7 +348,7 @@ func (s *Server) Close() error {
 		s.closeExecution()
 		err = errors.Join(err, s.closeTelemetry())
 		if s.secrets != nil {
-			_ = s.secrets.Close()
+			err = errors.Join(err, s.secrets.Close())
 		}
 		if s.volumes != nil {
 			err = errors.Join(err, s.volumes.store.Close())

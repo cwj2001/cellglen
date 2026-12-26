@@ -163,8 +163,7 @@ func readClusterPGStatus(ctx context.Context, cfg server.Config) (clusterPGSnaps
 
 	db := stdlib.OpenDB(*connCfg)
 	defer db.Close()
-	db.SetMaxOpenConns(2)
-	db.SetMaxIdleConns(1)
+	store.ConfigurePostgresPool(db, 2, 1)
 
 	if err := db.PingContext(qctx); err != nil {
 		return snap, sanitizeClusterPGError(err)

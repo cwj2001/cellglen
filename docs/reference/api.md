@@ -469,6 +469,7 @@ Internal routes require verified TLS 1.3 role-mTLS certificates (never `X-API-KE
 | Endpoint | Required Role & Purpose |
 | --- | --- |
 | `POST /internal/nodes/heartbeat` | Node role + matching `clusterId`/node/incarnation headers |
+| `POST /internal/volumes/{operation}` | Node role + matching cluster, installed incarnation, and generation `0`. Node-scoped catalog operations: `can-attach`, `attach` (begin/confirm), `renew`, `suspend`, `reattach`, `detach`, `list-node-attachments`, `inspect-node-volume`. No admin or sweep rights. |
 | `GET /internal/nodes` | Controller role: nodes, incarnations, leases, `accepting` state and observed `tieredDemotionSource` (`config_file` or `persisted_policy` when known; `cellglen node list`) |
 | `GET /internal/nodes/{id}/sandboxes` | Controller role, no query parameters: `200` `{nodeId, items}`; `404` for an unknown node, `503` if its catalog cannot be read. |
 | `GET /internal/nodes/{id}/policy` | Controller role: joined desired policy `{id, incarnation, revision, state, maxInstances, maxSnapshots, httpPortPolicy?, tieredDemotion?}` (`cellglen node policy get`) |

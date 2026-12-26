@@ -24,8 +24,15 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
+const (
+	VolumeCatalogController  = "controller"
+	VolumeCatalogLocalSQLite = "local-sqlite"
+	VolumeCatalogPostgres    = "postgres"
+)
+
 type VolumeNodeConfig struct {
 	Backend           string `json:"backend,omitempty"`
+	CatalogMode       string `json:"catalogMode,omitempty"`
 	PostgresDSNFile   string `json:"postgresDsnFile,omitempty"`
 	PostgresSchema    string `json:"postgresSchema,omitempty"`
 	PostgresTLSPolicy string `json:"postgresTlsPolicy,omitempty"`
@@ -99,32 +106,72 @@ type sandboxVolumes struct {
 	bindings []volumeBinding
 }
 
+// Resolve the authority independently of the image backend. In particular, a
+// missing DSN on an object node must not create a new empty local catalog.
+func resolveVolumeCatalogMode(cfg VolumeNodeConfig, local bool) (backend, mode string, err error) {
+	backend, mode = cmp.Or(cfg.Backend, "local"), cfg.CatalogMode
+	if cfg.Backend == "" && cfg.ObjectClient != nil {
+		backend = "object"
+	}
+	if backend != "local" && backend != "object" {
+		return "", "", fmt.Errorf("unknown volume backend %q", backend)
+	}
+	if backend == "local" && cfg.ObjectClient != nil {
+		return "", "", errors.New("local volume backend cannot use an object client")
+	}
+	if cfg.ObjectSweep && (!local || cfg.Manager != nil || cfg.Store != nil || mode != VolumeCatalogLocalSQLite || backend != "object") {
+		return "", "", errors.New("node object sweep requires a node-owned catalog; configure it on the controller for shared volumes")
+	}
+	if cfg.Manager != nil || cfg.Store != nil {
+		return backend, mode, nil
+	}
+	if backend == "local" && cfg.PostgresDSNFile != "" {
+		return "", "", errors.New(`postgres volume catalog requires backend "object"`)
+	}
+	if mode == "" {
+		switch {
+		case backend == "local":
+			mode = VolumeCatalogLocalSQLite
+		case cfg.PostgresDSNFile != "":
+			mode = VolumeCatalogPostgres
+		case !local:
+			mode = VolumeCatalogController
+		default:
+			return "", "", errors.New("local object volume backend requires explicit catalogMode")
+		}
+	}
+	switch mode {
+	case VolumeCatalogController:
+		if backend != "object" || local || cfg.PostgresDSNFile != "" {
+			return "", "", errors.New("controller volume catalog requires a remote object node without postgresDsnFile")
+		}
+	case VolumeCatalogLocalSQLite:
+		if cfg.PostgresDSNFile != "" {
+			return "", "", errors.New("local-sqlite volume catalog forbids postgresDsnFile")
+		}
+	case VolumeCatalogPostgres:
+		if backend != "object" || cfg.PostgresDSNFile == "" {
+			return "", "", errors.New("postgres volume catalog requires object backend and postgresDsnFile")
+		}
+	default:
+		return "", "", fmt.Errorf("unknown volume catalogMode %q", mode)
+	}
+	return backend, mode, nil
+}
+
 func (a *Agent) openVolumeManager(ctx context.Context, cfg VolumeNodeConfig) error {
-	if cfg.ObjectSweep && (cfg.Manager != nil || cfg.Store != nil || cfg.PostgresDSNFile != "") {
-		return errors.New("node object sweep requires a node-owned catalog; configure it on the controller for shared volumes")
+	backend, mode, err := resolveVolumeCatalogMode(cfg, a.local)
+	if err != nil {
+		return err
 	}
 	if cfg.Manager != nil {
 		a.volumeMgr = cfg.Manager
 		return nil
 	}
-	backend := cfg.Backend
-	if backend == "" {
-		backend = "local"
-		if cfg.ObjectClient != nil {
-			backend = "object"
-		}
-	}
 	root := filepath.Join(a.cfg.StateDir, "volume-data")
 	var driver volumes.Driver
-	var err error
 	switch backend {
 	case "local":
-		if cfg.ObjectClient != nil {
-			return errors.New("local volume backend cannot use an object client")
-		}
-		if cfg.PostgresDSNFile != "" {
-			return errors.New(`postgres volume catalog requires backend "object"`)
-		}
 		driver, err = volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: root, MaxTotalBytes: cfg.MaxTotalBytes})
 	case "object":
 		if err := protectedDir(root); err != nil {
@@ -158,15 +205,16 @@ func (a *Agent) openVolumeManager(ctx context.Context, cfg VolumeNodeConfig) err
 		driver, err = volumes.NewObjectStoreDriver(volumes.ObjectStoreDriverConfig{
 			Client: client, Prefix: prefix, ScratchDir: root,
 		})
-	default:
-		return fmt.Errorf("unknown volume backend %q", cfg.Backend)
 	}
 	if err != nil {
 		return err
 	}
 	catalog := cfg.Store
 	if catalog == nil {
-		if cfg.PostgresDSNFile != "" {
+		switch mode {
+		case VolumeCatalogController:
+			catalog, err = newControllerVolumeStore(a)
+		case VolumeCatalogPostgres:
 			pg, err := store.ReadPostgresConfigWithPolicy(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
 			if err != nil {
 				return err
@@ -177,17 +225,17 @@ func (a *Agent) openVolumeManager(ctx context.Context, cfg VolumeNodeConfig) err
 			}
 			pg.RuntimeParams["search_path"] = `"` + schema + `"`
 			db := stdlib.OpenDB(*pg)
-			db.SetMaxOpenConns(8)
-			db.SetMaxIdleConns(2)
+			store.ConfigurePostgresPool(db, 8, 2)
 			catalog, err = volumes.OpenPostgresStore(ctx, db)
 			if err != nil {
 				return err
 			}
-		} else {
+		case VolumeCatalogLocalSQLite:
 			catalog, err = volumes.OpenSQLiteStore(ctx, filepath.Join(root, "volumes.sqlite"))
-			if err != nil {
-				return err
-			}
+			a.ownsLocalVolumeCatalog = err == nil
+		}
+		if err != nil {
+			return err
 		}
 		a.volumeStore = catalog
 	}
@@ -298,7 +346,12 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 	if manager == nil {
 		return nil
 	}
-	leases, err := manager.ListNodeAttachments(ctx, a.cfg.ID)
+	var leases []volumes.Attachment
+	err := a.retryStartupVolumeCatalog(ctx, func(attempt context.Context) error {
+		var err error
+		leases, err = manager.ListNodeAttachments(attempt, a.cfg.ID)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -308,7 +361,11 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 		}
 		b := volumeBinding{Attachment: lease}
 		if lease.State != volumes.AttachmentStateSuspendedBound {
-			b.staged, err = manager.RecoverStage(ctx, lease, a.volumeStageDir(lease.SandboxID))
+			err = a.retryStartupVolumeCatalog(ctx, func(attempt context.Context) error {
+				var err error
+				b.staged, err = manager.RecoverStage(attempt, lease, a.volumeStageDir(lease.SandboxID))
+				return err
+			})
 			if err != nil {
 				return fmt.Errorf("recover volume %s for sandbox %s: %w", lease.VolumeID, lease.SandboxID, err)
 			}

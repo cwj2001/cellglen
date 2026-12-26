@@ -68,6 +68,7 @@ type secretVault struct {
 	aead     cipher.AEAD
 	key      []byte
 	db       *sql.DB
+	ownsDB   bool
 	postgres bool
 	schema   string
 	mem      map[string]*secretRecord // keyed by secretID when db == nil
@@ -76,6 +77,10 @@ type secretVault struct {
 }
 
 func openSecretVault(ctx context.Context, cfg Config) (*secretVault, error) {
+	return openSecretVaultWithDB(ctx, cfg, nil)
+}
+
+func openSecretVaultWithDB(ctx context.Context, cfg Config, sharedPG *sql.DB) (*secretVault, error) {
 	v := &secretVault{}
 	keep := false
 	defer func() {
@@ -109,21 +114,21 @@ func openSecretVault(ctx context.Context, cfg Config) (*secretVault, error) {
 
 	switch {
 	case cfg.PostgresDSNFile != "":
-		pgCfg, err := store.ReadPostgresConfigWithPolicy(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
-		if err != nil {
-			return nil, err
-		}
 		v.schema, err = store.NormalizeSchemaName(cfg.PostgresSchema)
 		if err != nil {
 			return nil, err
 		}
-		if pgCfg.RuntimeParams == nil {
-			pgCfg.RuntimeParams = make(map[string]string)
+		v.db = sharedPG
+		if v.db == nil {
+			pgCfg, err := store.ReadPostgresConfigWithPolicy(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
+			if err != nil {
+				return nil, err
+			}
+			pgCfg.RuntimeParams["search_path"] = `"` + v.schema + `"`
+			v.db = stdlib.OpenDB(*pgCfg)
+			v.ownsDB = true
+			store.ConfigurePostgresPool(v.db, 8, 2)
 		}
-		pgCfg.RuntimeParams["search_path"] = `"` + v.schema + `"`
-		v.db = stdlib.OpenDB(*pgCfg)
-		v.db.SetMaxOpenConns(8)
-		v.db.SetMaxIdleConns(2)
 		v.postgres = true
 		if err := initPostgresSecretsTable(ctx, v.db, v.schema); err != nil {
 			return nil, err
@@ -133,6 +138,7 @@ func openSecretVault(ctx context.Context, cfg Config) (*secretVault, error) {
 		if err != nil {
 			return nil, err
 		}
+		v.ownsDB = true
 	default:
 		v.mem = make(map[string]*secretRecord)
 		v.memName = make(map[string]string)
@@ -357,7 +363,7 @@ func (v *secretVault) Close() error {
 		}
 		clear(v.memName)
 	}
-	if v.db != nil {
+	if v.ownsDB {
 		return v.db.Close()
 	}
 	return nil

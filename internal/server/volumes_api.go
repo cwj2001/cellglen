@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,7 +52,7 @@ type volumeAPI struct {
 	store   volumes.Store
 }
 
-func openVolumes(ctx context.Context, cfg *Config) (*volumeAPI, error) {
+func openVolumes(ctx context.Context, cfg *Config, sharedPG *sql.DB) (*volumeAPI, error) {
 	if cfg.Volumes == nil || !cfg.Volumes.Enabled {
 		return nil, nil
 	}
@@ -59,7 +60,7 @@ func openVolumes(ctx context.Context, cfg *Config) (*volumeAPI, error) {
 	if err != nil {
 		return nil, err
 	}
-	catalog, err := openVolumeStore(ctx, cfg)
+	catalog, err := openVolumeStore(ctx, cfg, sharedPG)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +103,7 @@ func openVolumeDriver(cfg *Config) (volumes.Driver, error) {
 	}
 }
 
-func openVolumeStore(ctx context.Context, cfg *Config) (volumes.Store, error) {
+func openVolumeStore(ctx context.Context, cfg *Config, sharedPG *sql.DB) (volumes.Store, error) {
 	sqlitePath := filepath.Join(cfg.DataDir, "volumes.sqlite")
 	if cfg.PostgresDSNFile == "" {
 		return volumes.OpenSQLiteStore(ctx, sqlitePath)
@@ -123,6 +124,9 @@ func openVolumeStore(ctx context.Context, cfg *Config) (volumes.Store, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
+	if sharedPG != nil {
+		return volumes.NewPostgresStore(ctx, sharedPG)
+	}
 	pg, err := store.ReadPostgresConfigWithPolicy(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
 	if err != nil {
 		return nil, err
@@ -133,12 +137,12 @@ func openVolumeStore(ctx context.Context, cfg *Config) (volumes.Store, error) {
 	}
 	pg.RuntimeParams["search_path"] = `"` + schema + `"`
 	db := stdlib.OpenDB(*pg)
-	db.SetMaxOpenConns(8)
-	db.SetMaxIdleConns(2)
+	store.ConfigurePostgresPool(db, 8, 2)
 	return volumes.OpenPostgresStore(ctx, db)
 }
 
 func (s *Server) registerVolumeRoutes(mux *http.ServeMux) {
+	s.registerInternalVolumeRoutes(mux)
 	if s.volumes != nil {
 		mux.HandleFunc("POST /v2/volumes", s.writeAPI(s.volumes.create))
 		mux.HandleFunc("GET /v2/volumes", s.api(s.volumes.list))

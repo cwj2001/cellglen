@@ -164,6 +164,7 @@ The controller learns and pins the incarnation of an initialized node; you do no
 | `httpPorts` | Empty: envd only | Default guest application ports in `1..65535`, excluding `49983` and duplicates. On direct-peer nodes the [live node policy](api.md#internal-operator-and-transport-routes) can override this list. |
 | `publicAppPorts` | Empty (all require `X-Access-Token`) | Optional subset of `httpPorts` (excluding `49983`) allowing unauthenticated application traffic on this node. |
 | `checkpointStore` | Omitted | Optional private host-side artifact backend. |
+| `volumes` | Omitted | Use `{"backend":"object","catalogMode":"controller"}` with the controller's object prefix and `checkpointStore`. The node uses role mTLS to manage its leases, not the controller's database credentials. This mode is the default for remote object storage without a DSN. Only the controller runs shared cleanup. |
 | `templateStore`, `templateCacheDir` | Omitted | Optional shared bundle store (`{localDir\|s3, prefix?}`) and local cache directory used by live controller-to-node mTLS template sync (`POST /v3/templates`). |
 | `egressBroker` | Omitted | Optional [broker configuration](#egress-credential-broker). |
 | `heartbeatIntervalSeconds` | `5` when zero | `1..300`. Allow for ±10% jitter when sizing the controller's freshness window. |

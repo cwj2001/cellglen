@@ -30,8 +30,7 @@ func OpenPostgresNodeRegistry(ctx context.Context, dsnFile, schema, tlsPolicy st
 		return nil, err
 	}
 	db := stdlib.OpenDB(*cfg)
-	db.SetMaxOpenConns(16)
-	db.SetMaxIdleConns(4)
+	store.ConfigurePostgresPool(db, 8, 2)
 	s, err := NewPostgresNodeRegistry(ctx, db, schema, now)
 	if err != nil {
 		db.Close()
