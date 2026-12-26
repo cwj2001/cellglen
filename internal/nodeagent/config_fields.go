@@ -285,11 +285,11 @@ func validateTemplateCacheDir(c Config, cache string, localPaths bool) error {
 	if c.TemplateStore != nil {
 		paths = append(paths, c.TemplateStore.LocalDir)
 		if s := c.TemplateStore.S3; s != nil {
-			paths = append(paths, s.CredentialsFile, s.CAFile)
+			paths = append(paths, s.CredentialsFile, s.CAFile, s.WebIdentityTokenFile)
 		}
 	}
 	if s := c.CheckpointStore; s != nil {
-		paths = append(paths, s.CredentialsFile, s.CAFile)
+		paths = append(paths, s.CredentialsFile, s.CAFile, s.WebIdentityTokenFile)
 	}
 	for _, binding := range c.StorageBindings {
 		paths = append(paths, binding.Storage.CredentialsFile, binding.Storage.CAFile)

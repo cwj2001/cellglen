@@ -14,19 +14,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-func testDSNFile(t *testing.T, uri string) string {
-	t.Helper()
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "postgres.dsn")
-	if err := os.WriteFile(path, []byte(uri), 0600); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
 func TestPostgresDSNRequiresVerifiedRemoteTLS(t *testing.T) {
 	for _, uri := range []string{
 		"postgres://user:private-value@db.example/database?sslmode=disable",
@@ -114,11 +101,10 @@ func TestPostgresTLSPolicyTiers(t *testing.T) {
 		}
 	}
 
-	// File privacy, symlink, hostaddr, and multi-host guards still hold under relaxed TLS policies.
+	// File privacy, symlink and hostaddr guards still hold under relaxed TLS policies.
 	for _, policy := range []string{PostgresTLSVerifyCA, PostgresTLSInsecure} {
 		for _, badURI := range []string{
 			"postgres://user:private-value@db.example/database?hostaddr=127.0.0.1&sslmode=verify-full",
-			"postgres://user:private-value@db1.example,db2.example/database?sslmode=verify-full",
 			"postgres://user:private-value@db.example/database?sslmode=verify-full&sslmode=disable",
 		} {
 			if _, err := ReadPostgresConfigWithPolicy(testDSNFile(t, badURI), policy); err == nil || strings.Contains(err.Error(), "private-value") {

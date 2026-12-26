@@ -1,31 +1,44 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"weak"
 )
 
 // CertReloader serves the last valid certificate to TLS clients and servers.
 type CertReloader struct {
-	certFile string
-	keyFile  string
-	service  bool
-	verify   func(*tls.Certificate) error
-	now      func() time.Time
-	mu       sync.Mutex
-	cert     atomic.Pointer[tls.Certificate]
+	certFile    string
+	keyFile     string
+	caFile      string
+	service     bool
+	verify      func(*tls.Certificate) error
+	verifyTrust func(*tls.Certificate, *x509.CertPool) error
+	now         func() time.Time
+	mu          sync.Mutex
+	active      atomic.Pointer[tlsSnapshot]
+	transports  []weak.Pointer[http.Transport]
+}
+
+type tlsSnapshot struct {
+	cert  *tls.Certificate
+	roots *x509.CertPool
 }
 
 // NewCertReloader loads and validates the initial certificate and private key.
@@ -39,6 +52,15 @@ func NewServiceCertReloader(certFile, keyFile string, verify func(*tls.Certifica
 	return (&CertReloader{certFile: certFile, keyFile: keyFile, service: true, verify: verify}).init()
 }
 
+// NewTrustedServiceCertReloader publishes the leaf and trust bundle together,
+// after validating the leaf against the candidate roots.
+func NewTrustedServiceCertReloader(certFile, keyFile, caFile string, verify func(*tls.Certificate, *x509.CertPool) error) (*CertReloader, error) {
+	if caFile == "" || verify == nil {
+		return nil, errors.New("TLS trust file and identity verifier required")
+	}
+	return (&CertReloader{certFile: certFile, keyFile: keyFile, caFile: caFile, service: true, verifyTrust: verify}).init()
+}
+
 func (r *CertReloader) init() (*CertReloader, error) {
 	if err := r.Reload(); err != nil {
 		return nil, err
@@ -46,17 +68,136 @@ func (r *CertReloader) init() (*CertReloader, error) {
 	return r, nil
 }
 
-// Reload replaces the active certificate only after validating the entire pair.
+// Reload validates and publishes the complete certificate, key and trust snapshot.
 func (r *CertReloader) Reload() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	next, err := r.loadSnapshot()
+	if err != nil {
+		return err
+	}
+	r.publish(next)
+	return nil
+}
+
+// ValidateFiles runs the same validation as Reload without publishing changes.
+func (r *CertReloader) ValidateFiles() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	_, err := r.loadSnapshot()
+	return err
+}
+
+func (r *CertReloader) loadSnapshot() (*tlsSnapshot, error) {
 	cert, err := r.load()
 	if err != nil {
-		return fmt.Errorf("reload TLS certificate: %w", err)
+		return nil, fmt.Errorf("reload TLS certificate: %w", err)
 	}
-	r.cert.Store(cert)
+	roots, err := r.loadRoots(cert)
+	if err != nil {
+		return nil, err
+	}
+	return &tlsSnapshot{cert: cert, roots: roots}, nil
+}
+
+// ReloadTrustBundle refreshes only the trust bundle, keeping the current leaf.
+// It refuses bundles that would invalidate the current local identity.
+func (r *CertReloader) ReloadTrustBundle() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.caFile == "" {
+		return errors.New("TLS trust reload is not configured")
+	}
+	cert := r.active.Load().cert
+	roots, err := r.loadRoots(cert)
+	if err != nil {
+		return err
+	}
+	r.publish(&tlsSnapshot{cert: cert, roots: roots})
 	return nil
+}
+
+func (r *CertReloader) loadRoots(cert *tls.Certificate) (*x509.CertPool, error) {
+	if r.caFile == "" {
+		return nil, nil
+	}
+	raw, err := readReloadFile(r.caFile, false, false)
+	if err != nil {
+		return nil, errors.New("cannot load TLS trust bundle")
+	}
+	cas, err := ParseTrustBundle(raw)
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	for _, ca := range cas {
+		roots.AddCert(ca)
+	}
+	if err := r.verifyTrust(cert, roots); err != nil {
+		return nil, err
+	}
+	return roots, nil
+}
+
+// ParseTrustBundle accepts only a nonempty sequence of CA certificates.
+func ParseTrustBundle(raw []byte) ([]*x509.Certificate, error) {
+	var cas []*x509.Certificate
+	invalid := errors.New("invalid TLS CA bundle")
+	for raw = bytes.TrimSpace(raw); len(raw) > 0; raw = bytes.TrimSpace(raw) {
+		if !bytes.HasPrefix(raw, []byte("-----BEGIN CERTIFICATE-----")) {
+			return nil, invalid
+		}
+		block, rest := pem.Decode(raw)
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
+			bytes.Count(raw[:len(raw)-len(rest)], []byte("-----BEGIN ")) != 1 {
+			return nil, invalid
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !cert.IsCA || cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageCertSign == 0 {
+			return nil, invalid
+		}
+		cas = append(cas, cert)
+		raw = rest
+	}
+	if len(cas) == 0 {
+		return nil, invalid
+	}
+	return cas, nil
+}
+
+func (r *CertReloader) publish(next *tlsSnapshot) {
+	old := r.active.Load()
+	changed := old == nil || !old.roots.Equal(next.roots) || !slices.EqualFunc(old.cert.Certificate, next.cert.Certificate, bytes.Equal)
+	if changed {
+		r.active.Store(next)
+	}
+	r.transports = slices.DeleteFunc(r.transports, func(ref weak.Pointer[http.Transport]) bool {
+		tr := ref.Value()
+		if changed && tr != nil {
+			tr.CloseIdleConnections()
+		}
+		return tr == nil
+	})
+}
+
+// TrackTransport retires idle connections after certificate or trust changes.
+// Holding a weak reference lets short-lived clients be collected normally.
+func (r *CertReloader) TrackTransport(tr *http.Transport) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.transports = append(r.transports, weak.Make(tr))
+}
+
+// TLSMaterial returns a coherent immutable snapshot of the local leaf and roots.
+func (r *CertReloader) TLSMaterial() (*tls.Certificate, *x509.CertPool) {
+	if snapshot := r.active.Load(); snapshot != nil {
+		return snapshot.cert, snapshot.roots
+	}
+	return nil, nil
 }
 
 func (r *CertReloader) load() (*tls.Certificate, error) {
@@ -147,7 +288,7 @@ func readReloadFile(path string, private, service bool) ([]byte, error) {
 
 // GetCertificate returns the current server certificate, which must not be modified.
 func (r *CertReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-	cert := r.cert.Load()
+	cert, _ := r.TLSMaterial()
 	if cert == nil {
 		return nil, errors.New("no TLS certificate loaded")
 	}
@@ -161,7 +302,7 @@ func (r *CertReloader) GetClientCertificate(*tls.CertificateRequestInfo) (*tls.C
 
 // LeafNotAfter returns the leaf expiry, or the zero time if no certificate is loaded.
 func (r *CertReloader) LeafNotAfter() time.Time {
-	if cert := r.cert.Load(); cert != nil {
+	if cert, _ := r.TLSMaterial(); cert != nil {
 		return cert.Leaf.NotAfter
 	}
 	return time.Time{}

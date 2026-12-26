@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/store"
-	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // PostgresFailoverLeaseStore serializes relocations across controller replicas.
@@ -35,7 +34,7 @@ func OpenPostgresFailoverLeaseStore(ctx context.Context, dsnFile, schema, tlsPol
 		pgCfg.RuntimeParams = make(map[string]string)
 	}
 	pgCfg.RuntimeParams["search_path"] = `"` + normSchema + `"`
-	db := stdlib.OpenDB(*pgCfg)
+	db := store.OpenRotatingDB(pgCfg, dsnFile, tlsPolicy)
 	store.ConfigurePostgresPool(db, 8, 2)
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()

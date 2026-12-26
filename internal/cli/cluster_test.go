@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1056,6 +1057,7 @@ func TestClusterControllerVaultKeyProvisioning(t *testing.T) {
 		}
 	}
 	cluster(t, 2, "invalid_arguments", "join", "--bundle", bundle, "--dir", replica, "--replace-secrets-key")
+	cluster(t, 2, "invalid_arguments", "join", "--bundle", bundle, "--dir", replica, "--allow-ca-rotation")
 	assertAction(t, cluster(t, 0, "", "join", "--bundle", bundle, "--dir", replica), "installed")
 	checkReplicaKey := func(t *testing.T) {
 		t.Helper()
@@ -1307,6 +1309,7 @@ func TestClusterControllerVaultKeyProvisioning(t *testing.T) {
 		foreignCA := read(t, filepath.Join(foreign, "tls", "cluster-ca.crt"))
 		cluster(t, 0, "", "controller-bundle", "--cluster-dir", foreign, "--advertise", "127.0.0.2:8443", "--out", foreignBundle)
 		cluster(t, 2, "bundle_ca_mismatch", "join", "--bundle", foreignBundle, "--dir", replica, "--update", "--replace-secrets-key")
+		cluster(t, 2, "bundle_ca_mismatch", "join", "--bundle", foreignBundle, "--dir", replica, "--update", "--allow-ca-rotation")
 
 		// Check the trust guard independently of the incoming leaf or archive.
 		const caEntry = "tls/cluster-ca.crt"
@@ -1330,7 +1333,7 @@ func TestClusterControllerVaultKeyProvisioning(t *testing.T) {
 			t.Fatal(err)
 		}
 		incoming := map[string][]byte{caEntry: trust}
-		if code, exit := verifyExistingJoinDir(replica, manifest, nil, &cfg, []string{caEntry}, incoming); code != "bundle_ca_mismatch" || exit != 2 {
+		if code, exit := verifyExistingJoinDir(replica, manifest, nil, &cfg, []string{caEntry}, incoming, nil); code != "bundle_ca_mismatch" || exit != 2 {
 			t.Fatalf("trust guard accepted an additional CA: code=%s exit=%d", code, exit)
 		}
 
@@ -1350,6 +1353,87 @@ func TestClusterControllerVaultKeyProvisioning(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertAction(t, cluster(t, 0, "", "join", "--bundle", bundle, "--dir", replica, "--update"), "unchanged")
+
+		// Ship a leaf signed by the new CA alongside both roots. Only explicit
+		// authorization may add the new CA, even though the bundle self-validates.
+		rotationEntries := inspectTarEntries(t, foreignBundle)
+		defer clearBundleKeys(rotationEntries)
+		bridgeEntries := make([]tarEntry, 0, len(rotationEntries))
+		for name, raw := range rotationEntries {
+			switch name {
+			case caEntry:
+				raw = trust
+			case entry, "tls/public-ca.crt":
+				raw = entries[name]
+			}
+			bridgeEntries = append(bridgeEntries, tarEntry{name: name, data: raw, mode: int64(controllerBundleAllowedFiles[name])})
+		}
+		raw, err := buildDeterministicTarGz(bridgeEntries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(raw)
+		bridge := filepath.Join(root, "ca-bridge.tar.gz")
+		write(t, bridge, raw, 0600)
+		args := []string{"join", "--bundle", bridge, "--dir", replica, "--update"}
+		cluster(t, 2, "bundle_ca_mismatch", args...)
+		args = append(args, "--allow-ca-rotation")
+		var plan clusterJoinResult
+		if err := json.Unmarshal(cluster(t, 0, "", append(args, "--dry-run")...), &plan); err != nil || !plan.AllowCARotation || plan.CARotationAudit != "" {
+			t.Fatalf("invalid rotation plan: %+v, %v", plan, err)
+		}
+		if files, err := filepath.Glob(filepath.Join(replica, "ca-rotation-audit-*.json")); err != nil || len(files) != 0 {
+			t.Fatalf("dry-run or rejected update wrote a receipt: %v, %v", files, err)
+		}
+		if !bytes.Equal(read(t, caPath), plain) {
+			t.Fatal("dry-run changed installed trust")
+		}
+		var applied clusterJoinResult
+		if err := json.Unmarshal(cluster(t, 0, "", args...), &applied); err != nil || !applied.AllowCARotation || applied.CARotationAudit == "" {
+			t.Fatalf("missing applied rotation receipt: %+v, %v", applied, err)
+		}
+		if !bytes.Equal(read(t, caPath), trust) {
+			t.Fatal("applied rotation did not install the bridge")
+		}
+		var receipt caRotationReceipt
+		mode, err := os.Lstat(applied.CARotationAudit)
+		if err != nil || !mode.Mode().IsRegular() || mode.Mode().Perm() != 0600 {
+			t.Fatalf("audit receipt is not private: %v, %v", mode, err)
+		}
+		if err := json.Unmarshal(read(t, applied.CARotationAudit), &receipt); err != nil || receipt.ClusterID != manifest.ClusterID ||
+			receipt.Identity != manifest.ControllerIdentity || receipt.Role != "controller" || receipt.ActorUID != os.Geteuid() || receipt.AppliedAt.IsZero() ||
+			!slices.Equal(receipt.Before, joinCAFingerprints(plain)) || !slices.Equal(receipt.After, joinCAFingerprints(trust)) {
+			t.Fatalf("invalid audit receipt: %+v, %v", receipt, err)
+		}
+	})
+
+	t.Run("bundle and doctor support a configured keyring", func(t *testing.T) {
+		cfgPath := filepath.Join(primary, "config", "controller.json")
+		original := read(t, cfgPath)
+		defer write(t, cfgPath, original, 0600)
+		keyringPath := filepath.Join(root, "primary-keyring.json")
+		keyring := []byte(`{"activeKeyId":"k2","keys":{"k1":"` + strings.Repeat("ab", 32) + `","k2":"` + strings.Repeat("12", 32) + `"}}`)
+		write(t, keyringPath, keyring, 0600)
+		var cfg server.Config
+		if err := json.Unmarshal(original, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		cfg.SecretsKeyFile = keyringPath
+		encoded, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, cfgPath, encoded, 0600)
+		doctor(t, primary, "secrets_vault_key", 0, "pass", []byte(strings.Repeat("ab", 32)))
+		bundle := filepath.Join(root, "keyring-controller.tar.gz")
+		makeBundle(t, 0, "", bundle)
+		peer := filepath.Join(root, "replica-keyring")
+		assertAction(t, cluster(t, 0, "", "join", "--bundle", bundle, "--dir", peer), "installed")
+		if !bytes.Equal(read(t, filepath.Join(peer, entry)), keyring) {
+			t.Fatal("replica did not receive the entire configured keyring")
+		}
+		assertAction(t, cluster(t, 0, "", "join", "--bundle", bundle, "--dir", peer, "--update"), "unchanged")
+		doctor(t, peer, "secrets_vault_key", 0, "pass", []byte(strings.Repeat("12", 32)))
 	})
 
 	t.Run("bundle provisions a missing primary key", func(t *testing.T) {
@@ -1433,7 +1517,7 @@ func TestClusterJoinUpdatePreservesKeyPublishedAfterPlanning(t *testing.T) {
 	const other = "config/controller.json"
 	files := map[string][]byte{other: []byte("{}"), bundledSecretsKey: incoming}
 	modes := map[string]os.FileMode{other: 0600, bundledSecretsKey: 0600}
-	code, exit := applyJoinUpdate(dir, "controller", "installed", []string{other, bundledSecretsKey}, files, modes, func() error {
+	code, exit := applyJoinUpdate(dir, "controller", "installed", []string{other, bundledSecretsKey}, files, modes, nil, func() error {
 		t.Fatal("unexpected self-check after a concurrent key publish")
 		return nil
 	})
@@ -1468,7 +1552,7 @@ func TestClusterJoinUpdateRollsBackWrittenVaultKey(t *testing.T) {
 			}
 			files := map[string][]byte{bundledSecretsKey: bytes.Repeat([]byte{'k'}, 32), "tls/controller.crt": []byte("new certificate")}
 			modes := map[string]os.FileMode{bundledSecretsKey: 0600, "tls/controller.crt": 0644}
-			code, exit := applyJoinUpdate(dir, "controller", "replaced", []string{bundledSecretsKey, "tls/controller.crt"}, files, modes, func() error {
+			code, exit := applyJoinUpdate(dir, "controller", "replaced", []string{bundledSecretsKey, "tls/controller.crt"}, files, modes, nil, func() error {
 				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, files[bundledSecretsKey]) {
 					t.Fatal("expected the replacement key to be on disk before rollback")
 				}

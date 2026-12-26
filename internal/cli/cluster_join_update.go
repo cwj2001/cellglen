@@ -1,17 +1,18 @@
 package cli
 
 import (
-	"bytes"
-	"crypto/subtle"
-	"crypto/x509"
-	"encoding/pem"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
+	"time"
 
-	"github.com/cwj2001/cellglen/internal/server"
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/store"
 	"golang.org/x/sys/unix"
 )
@@ -25,7 +26,9 @@ func clusterJoinErrorHint(code string) string {
 	case "legacy_controller_bundle":
 		return "regenerate the bundle with the current cellglen cluster controller-bundle"
 	case "bundle_ca_mismatch":
-		return "restore the target's trusted Cluster Role CA file and use a bundle containing only CAs already trusted by the target"
+		return "use a bundle containing only trusted Cluster Role CAs, or use --allow-ca-rotation with a bridge bundle retaining a trusted CA"
+	case "ca_rotation_audit_failed":
+		return "unable to save the CA rotation audit receipt; verify that the deployment directory is writable"
 	case "secrets_key_mismatch":
 		return "replica vault key differs from the bundle; inspect with --update --dry-run and use --replace-secrets-key only if intended (existing vault records are not re-encrypted)"
 	case "invalid_existing_secrets_key":
@@ -77,30 +80,94 @@ func readJoinBackup(path string, limit int64) ([]byte, os.FileMode, error) {
 	return raw, info.Mode().Perm(), nil
 }
 
-func joinCASubset(existing, incoming []byte) bool {
-	parse := func(raw []byte) map[string]struct{} {
-		certs := make(map[string]struct{})
-		for len(bytes.TrimSpace(raw)) > 0 {
-			block, rest := pem.Decode(raw)
-			if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
-				return nil
-			}
-			cert, err := x509.ParseCertificate(block.Bytes)
-			if err != nil || !cert.IsCA {
-				return nil
-			}
-			certs[string(cert.Raw)] = struct{}{}
-			raw = rest
-		}
-		return certs
+func joinCAFingerprints(raw []byte) []string {
+	certs, err := core.ParseTrustBundle(raw)
+	if err != nil {
+		return nil
 	}
-	old, next := parse(existing), parse(incoming)
-	for der := range next {
-		if _, ok := old[der]; !ok {
+	fingerprints := make([]string, 0, len(certs))
+	for _, cert := range certs {
+		digest := sha256.Sum256(cert.Raw)
+		fingerprints = append(fingerprints, hex.EncodeToString(digest[:]))
+	}
+	slices.Sort(fingerprints)
+	return slices.Compact(fingerprints)
+}
+
+func joinCASubset(existing, incoming []byte) bool {
+	old, next := joinCAFingerprints(existing), joinCAFingerprints(incoming)
+	for _, digest := range next {
+		if _, ok := slices.BinarySearch(old, digest); !ok {
 			return false
 		}
 	}
 	return len(next) != 0
+}
+
+type caRotationReceipt struct {
+	ClusterID string    `json:"clusterId"`
+	Role      string    `json:"role"`
+	Identity  string    `json:"identity"`
+	ActorUID  int       `json:"actorUid"`
+	AppliedAt time.Time `json:"appliedAt"`
+	Before    []string  `json:"beforeSha256"`
+	After     []string  `json:"afterSha256"`
+
+	oldFileSHA256 [sha256.Size]byte
+	path          string
+}
+
+func (r *caRotationReceipt) plan(manifest bundleManifest, existing, incoming []byte) bool {
+	r.Before, r.After = joinCAFingerprints(existing), joinCAFingerprints(incoming)
+	overlap := false
+	for _, digest := range r.After {
+		if _, found := slices.BinarySearch(r.Before, digest); found {
+			overlap = true
+			break
+		}
+	}
+	if !overlap {
+		return false
+	}
+	r.ClusterID, r.Role = manifest.ClusterID, manifest.Role
+	switch manifest.Role {
+	case "controller":
+		r.Identity = manifest.ControllerIdentity
+	case "node-agent":
+		r.Identity = manifest.NodeID
+	case "data-gateway":
+		r.Identity = manifest.GatewayIdentity
+	}
+	r.oldFileSHA256 = sha256.Sum256(existing)
+	return true
+}
+
+func (r *caRotationReceipt) write(dir string) error {
+	id, err := randomID()
+	if err != nil {
+		return err
+	}
+	r.ActorUID = os.Geteuid()
+	r.AppliedAt = time.Now().UTC()
+	raw, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "ca-rotation-audit-"+id+".json")
+	if err := writeAtomicFile(path, append(raw, '\n'), 0600); err != nil {
+		return err
+	}
+	f, err := os.Open(dir)
+	if err == nil {
+		err = f.Sync()
+		_ = f.Close()
+	}
+	if err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	r.path = path
+	return nil
 }
 
 func planJoinSecretsKey(opts clusterJoinOptions, incoming []byte) (action, code string) {
@@ -117,10 +184,22 @@ func planJoinSecretsKey(opts clusterJoinOptions, incoming []byte) (action, code 
 	if info.Size() > store.SecretsKeyFileLimit {
 		return "", "oversized_existing_secrets_key"
 	}
-	current, err := server.ReadPrivateSecretsKey(path)
-	defer clear(current)
-	if err == nil && subtle.ConstantTimeCompare(current, incoming) == 1 {
-		return "unchanged", ""
+	raw, err := store.ReadPrivateSecretsKeyBytes(path)
+	defer clear(raw)
+	if err == nil {
+		current, keyErr := store.ParseSecretsKeyring(raw)
+		defer current.Clear()
+		err = keyErr
+		if err == nil {
+			next, keyErr := store.ParseSecretsKeyring(incoming)
+			defer next.Clear()
+			if keyErr != nil {
+				return "", "invalid_bundle_secrets_key"
+			}
+			if current.Equal(next) {
+				return "unchanged", ""
+			}
+		}
 	}
 	if opts.dryRun || opts.replaceSecretsKey {
 		return "replaced", ""
@@ -133,7 +212,7 @@ func planJoinSecretsKey(opts clusterJoinOptions, incoming []byte) (action, code 
 
 // applyJoinUpdate backs up everything before modifying the deployment and
 // restores only changed paths if a write or the post-write self-check fails.
-func applyJoinUpdate(dir, role, keyAction string, names []string, files map[string][]byte, modes map[string]os.FileMode, selfCheck func() error) (string, int) {
+func applyJoinUpdate(dir, role, keyAction string, names []string, files map[string][]byte, modes map[string]os.FileMode, rotation *caRotationReceipt, selfCheck func() error) (string, int) {
 	type backup struct {
 		name, dest string
 		mode       os.FileMode
@@ -160,6 +239,10 @@ func applyJoinUpdate(dir, role, keyAction string, names []string, files map[stri
 			limit = store.SecretsKeyFileLimit
 		}
 		raw, mode, err := readJoinBackup(dest, limit)
+		if rotation != nil && name == "tls/cluster-ca.crt" &&
+			(err != nil || mode&0022 != 0 || sha256.Sum256(raw) != rotation.oldFileSHA256) {
+			return "bundle_ca_mismatch", 2
+		}
 		switch {
 		case err == nil, errors.Is(err, os.ErrNotExist):
 			backups = append(backups, backup{name, dest, mode, raw, err == nil})
@@ -240,6 +323,11 @@ func applyJoinUpdate(dir, role, keyAction string, names []string, files map[stri
 	}
 	if err := selfCheck(); err != nil {
 		return rollback("self_check_failed", 1)
+	}
+	if rotation != nil {
+		if err := rotation.write(dir); err != nil {
+			return rollback("ca_rotation_audit_failed", 1)
+		}
 	}
 	return "", 0
 }

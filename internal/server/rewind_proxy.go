@@ -3,7 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
@@ -133,24 +133,14 @@ func (s *sandboxGateway) rewindTransport(n *executionNode) (*rewindNodeTransport
 	if address == "" || s.cfg.TLS == nil {
 		return nil, nodeagent.ErrRewindBackendUnavailable
 	}
-	tc, err := nodeagent.ClientTLS(*s.cfg.TLS, s.cfg.ControllerIdentity)
+	tr, err := nodeagent.ControllerTransport(*s.cfg.TLS, s.cfg.ControllerIdentity, func(cert *x509.Certificate) bool {
+		return cert.Subject.CommonName == owner.NodeID
+	})
 	if err != nil {
 		return nil, err
 	}
-	tc.VerifyConnection = func(state tls.ConnectionState) error {
-		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 || state.PeerCertificates[0].Subject.CommonName != owner.NodeID {
-			return nodeagent.ErrRewindBackendUnavailable
-		}
-		return nil
-	}
-	e := &rewindNodeTransport{
-		node: n, address: address, owner: owner, routeCtx: route,
-		transport: &http.Transport{
-			TLSClientConfig: tc, ForceAttemptHTTP2: true,
-			MaxIdleConns: 16, MaxIdleConnsPerHost: 8,
-			IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
-		},
-	}
+	tr.MaxIdleConns, tr.MaxIdleConnsPerHost = 16, 8
+	e := &rewindNodeTransport{node: n, address: address, owner: owner, routeCtx: route, transport: tr}
 	if route != nil {
 		e.stop = context.AfterFunc(route, func() {
 			s.rewindTransportsMu.Lock()

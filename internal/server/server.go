@@ -276,6 +276,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /secrets", s.writeAPI(s.e2bCreateSecret))
 	mux.HandleFunc("GET /secrets", s.api(s.e2bListSecrets))
 	mux.HandleFunc("GET /secrets/{secretID}", s.api(s.e2bGetSecret))
+	mux.HandleFunc("POST /internal/admin/secrets/rewrap", s.api(s.rewrapSecrets))
 	mux.HandleFunc("POST /secrets/{secretID}", s.writeAPI(s.e2bUpdateSecret))
 	mux.HandleFunc("DELETE /secrets/{secretID}", s.writeAPI(s.e2bDeleteSecret))
 	mux.HandleFunc("DELETE /sandboxes/{id}", s.api(s.measure(observability.OpDelete, s.kill)))

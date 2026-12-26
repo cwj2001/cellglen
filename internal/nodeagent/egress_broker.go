@@ -353,6 +353,7 @@ func (a *Agent) startEgressBroker(parent context.Context) error {
 		DialContext:       defaultEgressBrokerDial,
 		Clock:             a.wallTime,
 		AllowEmptyRoutes:  allowEmpty,
+		EnvelopeKeyring:          a.dynamicRulesKey,
 	})
 	if err != nil {
 		return err
@@ -465,10 +466,10 @@ func (a *Agent) restoreSealedDynamicRoutes(sandboxID string, staticRoutes []stri
 	if len(sealed) == 0 {
 		return nil
 	}
-	if len(a.dynamicRulesKey) != egressbroker.RulesEnvelopeKeySize {
+	if a.dynamicRulesKey == nil {
 		return errors.New("dynamic rules key unavailable")
 	}
-	dyn, err := egressbroker.OpenDynamicRoutes(a.dynamicRulesKey, a.cfg.ClusterID, sandboxID, sealed)
+	dyn, err := egressbroker.OpenDynamicRoutesWithKeyring(a.dynamicRulesKey, a.cfg.ClusterID, sandboxID, sealed)
 	if err != nil {
 		return err
 	}

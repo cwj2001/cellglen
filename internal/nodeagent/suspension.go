@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const maxSealedDynamicRoutes = 64 << 10
+const maxSealedDynamicRoutes = egressbroker.MaxRulesEnvelopeBytes
 
 // A current-cycle record is kept in the existing authority journal so stopped
 // SQLite backups carry it with operations, bindings, deadlines and custody.
@@ -99,7 +99,7 @@ func (a *Agent) sealSuspensionRoutes(id string, r *suspensionRecord) error {
 	if r.Origin == "ready" {
 		r.SealedDynamicRoutes = nil
 	}
-	if len(a.dynamicRulesKey) != egressbroker.RulesEnvelopeKeySize {
+	if a.dynamicRulesKey == nil {
 		return nil
 	}
 	_, _, dyn := a.sandboxBrokerSessionFor(id)
@@ -107,7 +107,7 @@ func (a *Agent) sealSuspensionRoutes(id string, r *suspensionRecord) error {
 		return nil
 	}
 	defer egressbroker.ClearDynamicRoutes(dyn)
-	sealed, err := egressbroker.SealDynamicRoutes(a.dynamicRulesKey, a.cfg.ClusterID, id, dyn)
+	sealed, err := egressbroker.SealDynamicRoutesWithKeyring(a.dynamicRulesKey, a.cfg.ClusterID, id, dyn)
 	if err != nil || len(sealed) > maxSealedDynamicRoutes {
 		return errors.New("cannot seal dynamic routes")
 	}

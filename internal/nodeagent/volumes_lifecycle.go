@@ -21,7 +21,6 @@ import (
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
-	"github.com/jackc/pgx/v5/stdlib"
 )
 
 const (
@@ -224,7 +223,7 @@ func (a *Agent) openVolumeManager(ctx context.Context, cfg VolumeNodeConfig) err
 				return err
 			}
 			pg.RuntimeParams["search_path"] = `"` + schema + `"`
-			db := stdlib.OpenDB(*pg)
+			db := store.OpenRotatingDB(pg, cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
 			store.ConfigurePostgresPool(db, 8, 2)
 			catalog, err = volumes.OpenPostgresStore(ctx, db)
 			if err != nil {

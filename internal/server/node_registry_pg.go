@@ -10,7 +10,6 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/store"
-	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // PostgresNodeRegistry shares a directory across controllers using the same
@@ -29,7 +28,7 @@ func OpenPostgresNodeRegistry(ctx context.Context, dsnFile, schema, tlsPolicy st
 	if err != nil {
 		return nil, err
 	}
-	db := stdlib.OpenDB(*cfg)
+	db := store.OpenRotatingDB(cfg, dsnFile, tlsPolicy)
 	store.ConfigurePostgresPool(db, 8, 2)
 	s, err := NewPostgresNodeRegistry(ctx, db, schema, now)
 	if err != nil {

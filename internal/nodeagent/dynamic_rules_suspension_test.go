@@ -128,10 +128,13 @@ func TestDynamicRulesAutoPauseDemotionAndWake(t *testing.T) {
 			checkRulesSession(t, h.agent, i.ID, "")
 			loaded := h.agent.dynamicRulesKey
 			h.stop()
-			if !bytes.Equal(loaded, make([]byte, len(key))) {
-				t.Fatal("shutdown did not wipe the key")
+			if _, err := loaded.Seal(nil, nil); err == nil {
+				t.Fatal("shutdown left the keyring usable")
 			}
-			mustOK(t, os.WriteFile(h.cfg.DynamicRulesKeyFile, []byte(hex.EncodeToString(key)+"\r\n"), 0600))
+			// The frozen v1 journal stays usable when the node returns with a
+			// new active key and the old material retained under a different ID.
+			rotated := []byte(`{"activeKeyId":"new","keys":{"retained":"` + hex.EncodeToString(key) + `","new":"` + strings.Repeat("ab", 32) + `"}}`)
+			mustOK(t, os.WriteFile(h.cfg.DynamicRulesKeyFile, rotated, 0600))
 			start()
 			if source == "create" {
 				woke, problem := h.agent.MaybeWakeForTraffic(ctx, guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}, i.Owner)
@@ -335,7 +338,7 @@ func TestDynamicRulesKeyAndAuthorityValidation(t *testing.T) {
 		if _, err := decodeSuspensionAuthority(fixtureJSON(t, fields)); err == nil {
 			t.Fatal("accepted null envelope")
 		}
-		r.SealedDynamicRoutes = make([]byte, 64<<10)
+		r.SealedDynamicRoutes = make([]byte, maxSealedDynamicRoutes)
 		_, err := decodeSuspensionAuthority(fixtureJSON(t, r))
 		mustOK(t, err)
 		r.SealedDynamicRoutes = append(r.SealedDynamicRoutes, 0)

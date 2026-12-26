@@ -10,6 +10,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/dirsync"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/keyring"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/sharedfs"
@@ -46,7 +47,7 @@ type Agent struct {
 	controllerFence              chan struct{}
 	bootFencePending             bool // Guarded by mu after publication.
 	rebootDetected               bool
-	dynamicRulesKey              []byte
+	dynamicRulesKey              *keyring.Ring
 	conditionMu                  sync.Mutex
 	kvmProbe, helperProbe        func() error
 	conditionSince               map[string]time.Time
@@ -331,7 +332,15 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	if templateStore != nil {
 		a.templateCtx, a.stopTemplates = context.WithCancel(ctx)
 	}
-	if err = a.startEgressBroker(ctx); err != nil {
+	if a.dynamicRulesKey, err = loadDynamicRulesKey(c); err == nil {
+		err = a.startEgressBroker(ctx)
+	}
+	defer func() {
+		if resultErr != nil {
+			a.dynamicRulesKey.Clear()
+		}
+	}()
+	if err != nil {
 		cancel()
 		a.stopVolumePublish()
 		j.close()
@@ -364,13 +373,9 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		}
 		return nil, err
 	}
-	a.dynamicRulesKey, err = loadDynamicRulesKey(c)
-	if err == nil {
-		var sink *observability.AsyncEventSink
-		sink, err = c.EventSink.open()
-		a.eventSink.Store(sink)
-		a.ownsEventSink = sink != nil
-	}
+	sink, err := c.EventSink.open()
+	a.eventSink.Store(sink)
+	a.ownsEventSink = sink != nil
 	if err == nil && c.Volumes != nil {
 		err = a.openVolumeManager(startup, *c.Volumes)
 		if err == nil {
@@ -399,7 +404,6 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	if err != nil {
 		a.stopVolumePublish()
 		_ = a.closeTelemetry()
-		clear(a.dynamicRulesKey)
 		_ = a.replaceEventSink(nil)
 		_ = a.closeVolumeStages()
 		if a.volumeStore != nil {
@@ -992,7 +996,7 @@ func (a *Agent) Close() error {
 			a.stopVolumePublish()
 		}
 		a.drainControllerFence()
-		clear(a.dynamicRulesKey)
+		a.dynamicRulesKey.Clear()
 		a.rangeReaders.Range(func(id, _ any) bool {
 			a.closeRemoteRangeReader(id.(string))
 			return true

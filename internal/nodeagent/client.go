@@ -58,7 +58,7 @@ func NewClient(c ClientConfig) (*Client, error) {
 		return nil, e
 	}
 	t.DialContext = guestproxy.StreamDialContext(t.DialContext)
-	client := &Client{cfg: c, base: *u, transport: t, upgradeTransport: newUpgradeTransport(t), http: &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	client := &Client{cfg: c, base: *u, transport: t, upgradeTransport: newUpgradeTransport(c.TLS, t), http: &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	tag := core.ExecutionRouteTag(c.NodeID, c.Incarnation, c.ClusterID)
 	client.serviceMethods = serviceMethods{invoke: client.call, validatedInfo: true, generate: func(snapshot bool) (string, error) {
 		if c.Incarnation == "" {

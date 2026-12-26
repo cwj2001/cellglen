@@ -3,6 +3,7 @@ package nodeagent
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"net/http"
@@ -33,15 +34,22 @@ type DataClient struct {
 
 // TLS must negotiate HTTP/1.1 for an RFC 6455 upgrade, without disabling
 // multiplexing for unrelated requests or changing the pinned peer identity.
-func newUpgradeTransport(t *http.Transport) *http.Transport {
+func newUpgradeTransport(files TLSFiles, t *http.Transport) *http.Transport {
 	u := t.Clone()
 	u.ForceAttemptHTTP2 = false
 	u.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	u.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	configureLiveTransport(files, u)
 	return u
 }
 
 func NewDataClient(c DataClientConfig) (*DataClient, error) {
+	return NewDataClientWithPeerPolicy(c, nil)
+}
+
+// NewDataClientWithPeerPolicy also checks the node leaf against an immutable
+// directory revision. The check can only narrow the existing exact-CN pin.
+func NewDataClientWithPeerPolicy(c DataClientConfig, allowed func(*x509.Certificate) bool) (*DataClient, error) {
 	if !identifier.MatchString(c.NodeID) || c.Incarnation == "" || c.ClusterID == "" || c.NodeIdentity == "" || c.GatewayIdentity == "" || c.NodeIdentity == c.GatewayIdentity || c.Generation == 0 {
 		return nil, errors.New("invalid execution data identity")
 	}
@@ -49,13 +57,19 @@ func NewDataClient(c DataClientConfig) (*DataClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	t, err := transport(c.TLS, c.GatewayIdentity, c.NodeIdentity)
+	pin := exactTLSRole(c.NodeIdentity)
+	if allowed != nil {
+		pin = func(cert *x509.Certificate) bool {
+			return cert.Subject.CommonName == c.NodeIdentity && allowed(cert)
+		}
+	}
+	t, err := ControllerTransport(c.TLS, c.GatewayIdentity, pin)
 	if err != nil {
 		return nil, err
 	}
 	t.DialContext = guestproxy.StreamDialContext(t.DialContext)
 	route, revoke := context.WithCancel(context.Background())
-	return &DataClient{cfg: c, base: *u, transport: t, upgradeTransport: newUpgradeTransport(t), tcpRoute: route, revokeTCP: revoke}, nil
+	return &DataClient{cfg: c, base: *u, transport: t, upgradeTransport: newUpgradeTransport(c.TLS, t), tcpRoute: route, revokeTCP: revoke}, nil
 }
 
 // Directory replacement revokes tunnels without interrupting HTTP downloads.

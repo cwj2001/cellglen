@@ -383,6 +383,7 @@ For replica controllers, worker nodes, or data-gateways (which hold no CA privat
 key), regenerate their bundle on the primary controller and apply with:
   cellglen cluster join --bundle <bundle.tar.gz> --dir <dir> --update
 
+Use --allow-ca-rotation only with --update and overlapping CA trust bundles.
 A different controller vault key is not installed without --replace-secrets-key.
 Review 'cluster join --update --dry-run' before applying a key replacement.
 

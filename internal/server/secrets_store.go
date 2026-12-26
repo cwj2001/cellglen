@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
@@ -22,9 +20,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/keyring"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/mattn/go-sqlite3"
 	"golang.org/x/sys/unix"
 )
@@ -65,8 +63,8 @@ type secretRecord struct {
 
 type secretVault struct {
 	mu       sync.Mutex
-	aead     cipher.AEAD
-	key      []byte
+	keyMu    sync.RWMutex
+	keyring  *keyring.Ring
 	db       *sql.DB
 	ownsDB   bool
 	postgres bool
@@ -91,22 +89,23 @@ func openSecretVaultWithDB(ctx context.Context, cfg Config, sharedPG *sql.DB) (*
 
 	var err error
 	var missingKey bool
-	override := strings.TrimSpace(os.Getenv(secretsKeyEnvVar))
-	switch {
+	switch override := ConfiguredSecretsKeyFile(cfg.SecretsKeyFile); {
 	case override != "":
-		v.key, err = ReadPrivateSecretsKey(override)
+		v.keyring, err = readVaultKeyring(override)
 	case cfg.DataDir != "":
-		v.key, err = ReadPrivateSecretsKey(filepath.Join(cfg.DataDir, "secrets.key"))
+		v.keyring, err = readVaultKeyring(filepath.Join(cfg.DataDir, "secrets.key"))
 		if errors.Is(err, os.ErrNotExist) {
 			missingKey, err = true, nil
 		}
 	case cfg.PostgresDSNFile != "":
-		return nil, errors.New("PostgreSQL secret vault requires CELLGLEN_SECRETS_KEY_FILE or dataDir")
+		return nil, errors.New("PostgreSQL secret vault requires secretsKeyFile, CELLGLEN_SECRETS_KEY_FILE or dataDir")
 	default:
-		v.key = make([]byte, 32)
-		if _, err := rand.Read(v.key); err != nil {
+		var key [keyring.KeySize]byte
+		defer clear(key[:])
+		if _, err := rand.Read(key[:]); err != nil {
 			return nil, errors.New("cannot generate ephemeral secret vault key")
 		}
+		v.keyring, err = keyring.Legacy(key[:])
 	}
 	if err != nil {
 		return nil, err
@@ -125,7 +124,7 @@ func openSecretVaultWithDB(ctx context.Context, cfg Config, sharedPG *sql.DB) (*
 				return nil, err
 			}
 			pgCfg.RuntimeParams["search_path"] = `"` + v.schema + `"`
-			v.db = stdlib.OpenDB(*pgCfg)
+			v.db = store.OpenRotatingDB(pgCfg, cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
 			v.ownsDB = true
 			store.ConfigurePostgresPool(v.db, 8, 2)
 		}
@@ -150,25 +149,22 @@ func openSecretVaultWithDB(ctx context.Context, cfg Config, sharedPG *sql.DB) (*
 			return nil, errors.New("cannot determine whether the secret vault is populated")
 		}
 		if populated {
-			return nil, errors.New("secret vault key missing for populated vault; restore original data/secrets.key or set CELLGLEN_SECRETS_KEY_FILE")
+			return nil, errors.New("secret vault key missing for populated vault; restore original data/secrets.key or configure secretsKeyFile or CELLGLEN_SECRETS_KEY_FILE")
 		}
 		if cfg.PostgresDSNFile != "" {
 			if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
 				return nil, errors.New("cannot prepare dataDir for secret vault key")
 			}
 		}
-		v.key, err = loadOrCreateSecretsKeyFile(cfg.DataDir)
+		key, err := loadOrCreateSecretsKeyFile(cfg.DataDir)
+		clear(key)
 		if err != nil {
 			return nil, err
 		}
-	}
-	block, err := aes.NewCipher(v.key)
-	if err != nil {
-		return nil, errors.New("cannot initialize secret cipher")
-	}
-	v.aead, err = cipher.NewGCM(block)
-	if err != nil {
-		return nil, errors.New("cannot initialize secret AEAD")
+		v.keyring, err = readVaultKeyring(filepath.Join(cfg.DataDir, "secrets.key"))
+		if err != nil {
+			return nil, err
+		}
 	}
 	keep = true
 	return v, nil
@@ -230,6 +226,40 @@ func initPostgresSecretsTable(ctx context.Context, db *sql.DB, schema string) er
 		return errors.New("cannot initialize PostgreSQL secret vault table")
 	}
 	return tx.Commit()
+}
+
+// ConfiguredSecretsKeyFile resolves the environment override before the JSON setting.
+func ConfiguredSecretsKeyFile(configured string) string {
+	if env := strings.TrimSpace(os.Getenv(secretsKeyEnvVar)); env != "" {
+		return env
+	}
+	return configured
+}
+
+func readVaultKeyring(path string) (*keyring.Ring, error) {
+	raw, err := store.ReadPrivateSecretsKeyBytes(path)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(raw)
+	return store.ParseSecretsKeyring(raw)
+}
+
+// ReadPrivateSecretsKeyFileInDir reads the validated default key file or
+// keyring, preserving its on-disk format for a replica bundle.
+func ReadPrivateSecretsKeyFileInDir(dataDir string) ([]byte, error) {
+	if err := checkSecretsKeyDir(dataDir, false); err != nil {
+		return nil, err
+	}
+	raw, err := store.ReadPrivateSecretsKeyBytes(filepath.Join(dataDir, "secrets.key"))
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateSecretsKeyBytes(raw); err != nil {
+		clear(raw)
+		return nil, err
+	}
+	return raw, nil
 }
 
 // ReadPrivateSecretsKeyInDir reads the default key only after validating the
@@ -330,7 +360,7 @@ func ReadPrivateSecretsKey(path string) ([]byte, error) {
 // ValidateSecretsKeyBytes checks the vault key file format without retaining the decoded key.
 func ValidateSecretsKeyBytes(data []byte) error {
 	if !store.ValidSecretsKeyBytes(data) {
-		return errors.New("secret vault key file must contain 32 raw bytes or 64 hex characters within 256 bytes")
+		return errors.New("secret vault key file must contain 32 raw bytes, 64 hex characters or a valid JSON keyring")
 	}
 	return nil
 }
@@ -354,8 +384,10 @@ func (v *secretVault) Close() error {
 		return nil
 	}
 	v.closed = true
-	clear(v.key)
-	v.key = nil
+	v.keyMu.Lock()
+	v.keyring.Clear()
+	v.keyring = nil
+	v.keyMu.Unlock()
 	if v.mem != nil {
 		for k, rec := range v.mem {
 			clear(rec.ciphertext)
@@ -425,23 +457,16 @@ func secretAAD(secretID, name string, version int64) []byte {
 }
 
 func (v *secretVault) encrypt(secretID, name string, version int64, plaintext []byte) ([]byte, error) {
-	nonce := make([]byte, v.aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, errors.New("secret entropy unavailable")
-	}
-	return v.aead.Seal(nonce, nonce, plaintext, secretAAD(secretID, name, version)), nil
+	v.keyMu.RLock()
+	defer v.keyMu.RUnlock()
+	return v.keyring.Seal(plaintext, secretAAD(secretID, name, version))
 }
 
 func (v *secretVault) decrypt(secretID, name string, version int64, blob []byte) ([]byte, error) {
-	ns := v.aead.NonceSize()
-	if len(blob) < ns+v.aead.Overhead() {
-		return nil, errors.New("corrupt secret payload")
-	}
-	plain, err := v.aead.Open(nil, blob[:ns], blob[ns:], secretAAD(secretID, name, version))
-	if err != nil {
-		return nil, errors.New("secret decryption failed")
-	}
-	return plain, nil
+	v.keyMu.RLock()
+	defer v.keyMu.RUnlock()
+	plain, _, err := v.keyring.Open(blob, secretAAD(secretID, name, version))
+	return plain, err
 }
 
 func (v *secretVault) q(sqlStr string) string {
