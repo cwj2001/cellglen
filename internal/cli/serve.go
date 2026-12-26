@@ -338,17 +338,38 @@ func serveNodeAgentConfig(ctx context.Context, path string) error {
 	rotate := func() error {
 		return errors.Join(cert.Reload(), agent.ReloadDynamicRulesKey())
 	}
-	defer watchHostConfig(ctx, slog.Default(), rotate, func() error {
+	defer watchHostConfig(ctx, slog.Default(), func() error {
+		return errors.Join(rotate(), reloadNodeStreamVerifyKeys(path, c, agent))
+	}, func() error {
 		return errors.Join(rotate(), reloadNodeSharedFS(path, c, agent))
 	})()
 	return agent.Run(ctx)
 }
 
-func reloadNodeSharedFS(path string, startup nodeagent.Config, agent *nodeagent.Agent) error {
+func loadNodeReloadConfig(path string, startup nodeagent.Config) (nodeagent.Config, error) {
 	cfg, err := nodeagent.Load(path)
 	if err != nil || cfg.ID != startup.ID || cfg.ClusterID != startup.ClusterID ||
 		cfg.ControllerIdentity != startup.ControllerIdentity && !controlstreams.AllowsName(startup.ControllerIdentities, cfg.ControllerIdentity) {
-		return errors.New("invalid node reload configuration")
+		return nodeagent.Config{}, errors.New("invalid node reload configuration")
+	}
+	return cfg, nil
+}
+
+func reloadNodeStreamVerifyKeys(path string, startup nodeagent.Config, agent *nodeagent.Agent) error {
+	if len(startup.StreamVerifyKeys) == 0 {
+		return nil
+	}
+	cfg, err := loadNodeReloadConfig(path, startup)
+	if err != nil {
+		return err
+	}
+	return agent.ReloadStreamVerifyKeys(cfg)
+}
+
+func reloadNodeSharedFS(path string, startup nodeagent.Config, agent *nodeagent.Agent) error {
+	cfg, err := loadNodeReloadConfig(path, startup)
+	if err != nil {
+		return err
 	}
 	if err := agent.ReloadLocalPolicy(cfg); err != nil {
 		return err
@@ -359,7 +380,7 @@ func reloadNodeSharedFS(path string, startup nodeagent.Config, agent *nodeagent.
 func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slog.Logger) error {
 	fs := flag.NewFlagSet("serve gateway", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	configPath := fs.String("config", "", "private immutable data gateway configuration JSON")
+	configPath := fs.String("config", "", "private data gateway configuration JSON")
 	version := fs.Bool("version", false, "print compiled build identity and exit")
 	drainDelay := fs.Duration("shutdown-drain-delay", 0, "time to keep serving after readiness fails (0–30s)")
 	if err := buildinfo.CheckVersionArgs(fs, args); err != nil {
@@ -392,7 +413,9 @@ func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slo
 		// Keep registry and TLS refresh active until the serving listeners drain.
 		lifetime = context.WithoutCancel(ctx)
 	}
-	defer watchCredentials(lifetime, logger, app.WatchTLS)()
+	defer watchCredentials(lifetime, logger, func(ctx context.Context, interval time.Duration, hup <-chan os.Signal, report func(error)) {
+		app.WatchCredentials(ctx, *configPath, interval, hup, report)
+	})()
 
 	registry := cfg.NodeRegistry
 	if cfg.DirectoryMode == "controller" || cfg.DirectoryMode != "postgres" && (registry == nil || !registry.Enabled) {

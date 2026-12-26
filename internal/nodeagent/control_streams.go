@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -35,8 +36,9 @@ const (
 )
 
 type agentStreams struct {
-	identityMu  sync.Mutex
+	identityMu  sync.Mutex // Serializes trust reload with verification and identity installation.
 	identity    atomic.Pointer[controlstreams.IdentityTopologySnapshot]
+	verifyKeys  atomic.Pointer[map[string]string] // Nil when signed identity streams are disabled.
 	nextURL     atomic.Uint64
 	verifiedURL atomic.Uint64 // Last successful heartbeat; volume mutations must not be replayed.
 	policyMu    sync.Mutex
@@ -59,6 +61,10 @@ func newAgentStreams(c Config) *agentStreams {
 	s := new(agentStreams)
 	identity := bootstrapIdentity(c)
 	s.identity.Store(&identity)
+	if len(c.StreamVerifyKeys) != 0 {
+		keys := maps.Clone(c.StreamVerifyKeys)
+		s.verifyKeys.Store(&keys)
+	}
 	return s
 }
 
@@ -95,7 +101,11 @@ func (a *Agent) installIdentity(ctx context.Context, next controlstreams.Identit
 	s := a.streams
 	s.identityMu.Lock()
 	defer s.identityMu.Unlock()
-	if err := next.Verify(a.cfg.StreamVerifyKeys, a.cfg.ClusterID); err != nil {
+	keys := s.verifyKeys.Load()
+	if keys == nil {
+		return errors.New("signed identity stream is disabled")
+	}
+	if err := next.Verify(*keys, a.cfg.ClusterID); err != nil {
 		return err
 	}
 	if next.Revision <= s.identity.Load().Revision || len(next.ControllerIdentities) == 0 || len(next.ControlPlaneURLs) == 0 || controlstreams.AllowsName(next.ControllerIdentities, a.cfg.ID) || controlstreams.AllowsName(next.DataGatewayIdentities, a.cfg.ID) || next.MetricsIdentity != nil && next.MetricsIdentity.CommonName == a.cfg.ID {
@@ -145,7 +155,13 @@ func (a *Agent) restoreStreamGrants(ctx context.Context) error {
 		a.selfFenceNode(ErrorCodeNodeIncarnationFenced)
 		return errControllerNodeFenced
 	}
-	if len(a.cfg.StreamVerifyKeys) > 0 {
+	if keys := a.streams.verifyKeys.Load(); keys != nil {
+		// Embedded configurations do not go through remote bootstrap validation.
+		if a.local {
+			if err := controlstreams.ValidateVerifyKeys(*keys); err != nil {
+				return err
+			}
+		}
 		var next controlstreams.IdentityTopologySnapshot
 		if err := controlstreams.LoadLKG(a.cfg.LKGDir, identityFile, &next); err == nil {
 			if err := a.installIdentity(ctx, next, false); err != nil {
@@ -237,15 +253,53 @@ func (a *Agent) ReloadEmbeddedPolicy(next Config) error {
 	c.MaxInstances, c.MaxAsyncQueued = next.MaxInstances, next.MaxAsyncQueued
 	c.MaxConcurrentGuestRequests, c.AutoPauseRetentionSeconds = next.MaxConcurrentGuestRequests, next.AutoPauseRetentionSeconds
 	c.SandboxMetrics, c.NodeResources.StartupOverflow = next.SandboxMetrics, next.NodeResources.StartupOverflow
-	return a.ReloadLocalPolicy(c)
+	return a.reloadLocalPolicy(c, false)
 }
 
-// ReloadLocalPolicy never imports a host path from the network, changes the
-// controller revision cursor, or replaces a signed identity with a static one.
-func (a *Agent) ReloadLocalPolicy(c Config) error {
+func (a *Agent) validateVerifyKeyReload(c Config) error {
 	if c.ID != a.cfg.ID || c.ClusterID != a.cfg.ClusterID {
-		return errors.New("wrong reload target")
+		return errors.New("wrong node reload target")
 	}
+	if a.streams.verifyKeys.Load() != nil {
+		return controlstreams.ValidateVerifyKeys(c.StreamVerifyKeys)
+	}
+	if len(c.StreamVerifyKeys) != 0 {
+		return errors.New("enabling signed identity streams requires restart")
+	}
+	return nil
+}
+
+func (s *agentStreams) publishVerifyKeys(keys map[string]string) {
+	if len(keys) == 0 {
+		return
+	}
+	s.identityMu.Lock()
+	defer s.identityMu.Unlock()
+	if !maps.Equal(*s.verifyKeys.Load(), keys) {
+		cloned := maps.Clone(keys)
+		s.verifyKeys.Store(&cloned)
+	}
+}
+
+// ReloadStreamVerifyKeys refreshes only the local trust roots, not host policy.
+func (a *Agent) ReloadStreamVerifyKeys(c Config) error {
+	if err := a.validateVerifyKeyReload(c); err != nil {
+		return err
+	}
+	a.streams.publishVerifyKeys(c.StreamVerifyKeys)
+	return nil
+}
+
+// ReloadLocalPolicy refreshes host policy and local trust without changing the
+// controller cursors or replacing a signed identity with static configuration.
+func (a *Agent) ReloadLocalPolicy(c Config) error {
+	if err := a.validateVerifyKeyReload(c); err != nil {
+		return err
+	}
+	return a.reloadLocalPolicy(c, true)
+}
+
+func (a *Agent) reloadLocalPolicy(c Config, reloadTrust bool) error {
 	c, err := NormalizeConfigFields(c, a.local)
 	if err != nil {
 		return err
@@ -267,6 +321,9 @@ func (a *Agent) ReloadLocalPolicy(c Config) error {
 	}
 	publish()
 	commit()
+	if reloadTrust {
+		s.publishVerifyKeys(c.StreamVerifyKeys)
+	}
 	return nil
 }
 
@@ -279,7 +336,7 @@ func (m *serviceMethods) ApplyStreamPolicy(ctx context.Context, p controlstreams
 func (a *Agent) watchStreams(ctx context.Context) {
 	s := a.streams
 	urls := func() []string { return s.identity.Load().ControlPlaneURLs }
-	if len(a.cfg.StreamVerifyKeys) > 0 {
+	if s.verifyKeys.Load() != nil {
 		a.wg.Go(func() {
 			controlstreams.Watch(ctx, a.heartbeatTransport, urls, "/internal/streams/identity/watch", func() uint64 { return s.identity.Load().Revision }, func(raw []byte) error {
 				var next controlstreams.IdentityTopologySnapshot

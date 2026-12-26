@@ -1,6 +1,7 @@
 package controlstreams
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/base64"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"time"
 )
+
+const DefaultSignerKeyID = "default"
 
 var name = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$`)
 
@@ -80,16 +83,60 @@ func ValidOrigin(raw string) bool {
 }
 
 func ValidateBootstrap(urls []string, roles []RoleIdentity, keys map[string]string) error {
-	if len(urls) == 0 || len(roles) == 0 || len(keys) == 0 {
-		return errors.New("stream bootstrap requires HTTPS origins, controller roles and verification keys")
+	if len(urls) == 0 || len(roles) == 0 {
+		return errors.New("stream bootstrap requires HTTPS origins and controller roles")
 	}
+	if err := ValidateVerifyKeys(keys); err != nil {
+		return err
+	}
+	return (IdentityTopologySnapshot{ControlPlaneURLs: urls, ControllerIdentities: roles}).ValidateRoles()
+}
+
+// ValidateVerifyKeys checks a complete local trust set, never a wire declaration.
+func ValidateVerifyKeys(keys map[string]string) error {
+	if len(keys) == 0 {
+		return errors.New("missing stream verification keys")
+	}
+	return validateKeys(keys, nil)
+}
+
+func validateKeys(keys map[string]string, active ed25519.PublicKey) error {
 	for id, value := range keys {
 		key, err := base64.StdEncoding.DecodeString(value)
 		if !name.MatchString(id) || err != nil || len(key) != ed25519.PublicKeySize {
 			return errors.New("invalid stream verification key")
 		}
+		if bytes.Equal(key, active) {
+			return errors.New("active stream key also listed as a previous signer")
+		}
 	}
-	return (IdentityTopologySnapshot{ControlPlaneURLs: urls, ControllerIdentities: roles}).ValidateRoles()
+	return nil
+}
+
+// ValidateSigner keeps the active ID unambiguous across a rotation.
+func ValidateSigner(id string, previous map[string]string) error {
+	if _, conflict := previous[id]; conflict || !name.MatchString(id) {
+		return errors.New("invalid or overlapping stream signer ID")
+	}
+	return validateKeys(previous, nil)
+}
+
+// SignerVerifyKeys derives the local trust set for a controller or bundle.
+// During an in-place rotation the configuration may arrive before the seed:
+// never publish an old key under the new ID, making the head unverifiable.
+func SignerVerifyKeys(id string, public ed25519.PublicKey, previous map[string]string) (map[string]string, error) {
+	if _, conflict := previous[id]; conflict || !name.MatchString(id) || len(public) != ed25519.PublicKeySize {
+		return nil, errors.New("invalid or overlapping stream signer")
+	}
+	if err := validateKeys(previous, public); err != nil {
+		return nil, err
+	}
+	keys := make(map[string]string, len(previous)+1)
+	for k, v := range previous {
+		keys[k] = v
+	}
+	keys[id] = base64.StdEncoding.EncodeToString(public)
+	return keys, nil
 }
 
 func (s IdentityTopologySnapshot) ValidateRoles() error {

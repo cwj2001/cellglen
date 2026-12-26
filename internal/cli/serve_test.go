@@ -3,8 +3,10 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -468,12 +470,21 @@ func (e serveExportEngine) RunningIDs(context.Context) (map[string]bool, error) 
 }
 func (e serveExportEngine) ReloadSharedFS(cfg sharedfs.Config) error { return e.manager.Reload(cfg) }
 
-func TestServeNodeSIGHUPReloadsOnlySharedFS(t *testing.T) {
+func TestServeNodeCredentialReloadKeepsHostPolicySignalOnly(t *testing.T) {
 	dir := t.TempDir()
+	oldPublic, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPublic, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	initial := nodeagent.Config{
 		ID: "node-a", ClusterID: "cluster", ControllerIdentity: "controller", TemplateID: "base",
 		StateDir: filepath.Join(dir, "state"), PortMin: 24000, PortMax: 24003,
-		Worker: worker.Config{Home: filepath.Join(dir, "home"), CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, OperationTimeoutSeconds: 5},
+		Worker:           worker.Config{Home: filepath.Join(dir, "home"), CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, OperationTimeoutSeconds: 5},
+		StreamVerifyKeys: map[string]string{"primary": base64.StdEncoding.EncodeToString(oldPublic)},
 	}
 	if err := os.Mkdir(initial.Worker.Home, 0700); err != nil {
 		t.Fatal(err)
@@ -531,7 +542,23 @@ func TestServeNodeSIGHUPReloadsOnlySharedFS(t *testing.T) {
 	next := initial
 	next.Worker.CPUCount = 3
 	next.Worker.SharedFS = &sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{sharedfs.DefaultExportConfig("docs", root)}}
+	next.StreamVerifyKeys = nil
 	writePrivateNodeServeConfig(t, dir, "node.json", next)
+	if err := reloadNodeStreamVerifyKeys(path, initial, agent); err == nil {
+		t.Fatal("periodic refresh accepted empty trust for an enabled stream")
+	}
+	next.StreamVerifyKeys = map[string]string{
+		"primary": initial.StreamVerifyKeys["primary"],
+		"next":    base64.StdEncoding.EncodeToString(newPublic),
+	}
+	writePrivateNodeServeConfig(t, dir, "node.json", next)
+	if err := reloadNodeStreamVerifyKeys(path, initial, agent); err != nil {
+		t.Fatal(err)
+	}
+	info, err := service.Info(t.Context())
+	if err != nil || len(info.SharedFSExports) != 0 {
+		t.Fatalf("periodic credential refresh reloaded host exports: %v %v", info.SharedFSExports, err)
+	}
 	reload(false, "docs")
 	s, err := manager.NewServer("live", []firecracker.SharedDirMountSpec{{Name: "docs", GuestPath: "/mnt/docs", ReadOnly: true}})
 	if err != nil {
@@ -556,6 +583,9 @@ func TestServeNodeSIGHUPReloadsOnlySharedFS(t *testing.T) {
 	reload(false, "other")
 	if err := os.Chmod(path, 0644); err != nil {
 		t.Fatal(err)
+	}
+	if err := reloadNodeStreamVerifyKeys(path, initial, agent); err == nil {
+		t.Fatal("periodic credential refresh accepted an unsafe config file")
 	}
 	reload(true, "other")
 	if err := os.Chmod(path, 0600); err != nil {

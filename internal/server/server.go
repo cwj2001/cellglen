@@ -201,8 +201,8 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if err == nil {
 		err = s.configureNodeRegistry(ctx)
 	}
-	if err == nil {
-		err = s.initIdentityStream(ctx)
+	if err == nil && cfg.StreamSigningKeyFile != "" {
+		err = s.refreshIdentity(ctx, &cfg)
 	}
 	if err == nil {
 		s.day2, err = s.newDay2Ops()
@@ -231,6 +231,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	}
 	if err != nil {
 		cancel()
+		s.identityStream.close()
 		if tcpListener != nil {
 			_ = tcpListener.Close()
 		}
@@ -247,7 +248,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	s.cancel = cancel
 	s.wakeBaseCtx = loopCtx
 	s.background.Go(func() { s.runPolicyStream(loopCtx) })
-	if s.identityStream.key != nil {
+	if s.identityStream.current.Load() != nil {
 		s.background.Go(func() { s.watchIdentity(loopCtx) })
 	}
 	if tcpListener != nil {
@@ -391,7 +392,7 @@ func (s *Server) Close() error {
 		}
 		<-s.observeDone
 		s.background.Wait()
-		clear(s.identityStream.key)
+		s.identityStream.close()
 		if s.policyDone != nil {
 			<-s.policyDone
 		}

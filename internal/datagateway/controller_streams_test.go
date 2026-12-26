@@ -12,10 +12,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -79,6 +81,156 @@ func TestControllerDirectoryModeValidation(t *testing.T) {
 				t.Fatal("invalid controller gateway configuration accepted")
 			}
 		})
+	}
+}
+
+func signedGatewayTopology(t *testing.T, cfg Config, rev uint64, id string, signer ed25519.PrivateKey) controlstreams.IdentityTopologySnapshot {
+	t.Helper()
+	s := controlstreams.IdentityTopologySnapshot{
+		SchemaVersion: 1, ClusterID: cfg.ClusterID, Revision: rev, IssuedAt: time.Now(), SignerKeyID: id,
+		ControlPlaneURLs: cfg.ControlPlaneURLs, ControllerIdentities: cfg.ControllerIdentities,
+	}
+	must(t, s.Sign(signer))
+	return s
+}
+
+func TestGatewayStreamVerifyKeysReloadFromPrivateFile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, _, oldKey := controllerGatewayConfig(t)
+		newPublic, newKey, err := ed25519.GenerateKey(rand.Reader)
+		must(t, err)
+		oldValue, newValue := cfg.StreamVerifyKeys["primary"], base64.StdEncoding.EncodeToString(newPublic)
+		cfg.SandboxDomain = "apps.example"
+		g, err := New(cfg)
+		must(t, err)
+		defer g.Close()
+		clear(cfg.StreamVerifyKeys)
+
+		path := filepath.Join(t.TempDir(), "gateway.json")
+		write := func(next Config) {
+			t.Helper()
+			raw, err := json.Marshal(next)
+			must(t, err)
+			must(t, os.WriteFile(path, raw, 0600))
+		}
+		snapshot := func(rev uint64, id string, signer ed25519.PrivateKey) controlstreams.IdentityTopologySnapshot {
+			t.Helper()
+			return signedGatewayTopology(t, cfg, rev, id, signer)
+		}
+		must(t, g.installIdentity(snapshot(1, "primary", oldKey), true))
+		if g.installIdentity(snapshot(2, "next", newKey), true) == nil {
+			t.Fatal("trusted an unconfigured signer")
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		hup := make(chan os.Signal, 1)
+		failures := 0
+		go g.WatchCredentials(ctx, path, time.Minute, hup, func(error) { failures++ })
+		synctest.Wait()
+		signal := func() {
+			hup <- syscall.SIGHUP
+			synctest.Wait()
+		}
+		dual := cfg
+		dual.SandboxDomain = "not-reloaded.example"
+		dual.StreamVerifyKeys = map[string]string{"primary": oldValue, "next": newValue}
+		write(dual)
+		signal()
+		must(t, g.installIdentity(snapshot(2, "primary", oldKey), true))
+		must(t, g.installIdentity(snapshot(3, "next", newKey), true))
+		if got := g.policy.Load().data.policy.SandboxDomain; got != cfg.SandboxDomain || failures != 0 {
+			t.Fatalf("unexpected policy or reload failures: domain %q, failures %d", got, failures)
+		}
+
+		onlyNew := cfg
+		onlyNew.StreamVerifyKeys = map[string]string{"next": newValue}
+		for _, change := range []func(*Config){
+			func(c *Config) { c.StreamVerifyKeys = nil },
+			func(c *Config) { c.StreamVerifyKeys = map[string]string{"next": "invalid"} },
+			func(c *Config) { c.ClusterID = "wrong-cluster" },
+			func(c *Config) { c.GatewayIdentity = "wrong-gateway" },
+			func(c *Config) { c.DirectoryMode = "static" },
+		} {
+			bad := onlyNew
+			change(&bad)
+			write(bad)
+			signal()
+		}
+		write(onlyNew)
+		must(t, os.Chmod(path, 0644))
+		signal()
+		if failures != 6 {
+			t.Fatalf("got %d failures, want all invalid reloads rejected", failures)
+		}
+		must(t, g.installIdentity(snapshot(4, "primary", oldKey), true))
+		must(t, g.installIdentity(snapshot(5, "next", newKey), true))
+
+		must(t, os.Chmod(path, 0600))
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if g.installIdentity(snapshot(6, "primary", oldKey), true) == nil {
+			t.Fatal("timer did not retire the old verification key")
+		}
+		must(t, g.installIdentity(snapshot(7, "next", newKey), true))
+		if failures != 6 {
+			t.Fatalf("valid periodic reload failed: %d failures", failures)
+		}
+	})
+}
+
+func TestGatewayStreamVerifyKeysConcurrentInstall(t *testing.T) {
+	cfg, _, oldKey := controllerGatewayConfig(t)
+	newPublic, newKey, err := ed25519.GenerateKey(rand.Reader)
+	must(t, err)
+	g, err := New(cfg)
+	must(t, err)
+	defer g.Close()
+	snapshot := func(rev uint64, id string, signer ed25519.PrivateKey) controlstreams.IdentityTopologySnapshot {
+		t.Helper()
+		return signedGatewayTopology(t, cfg, rev, id, signer)
+	}
+	dual := cfg
+	dual.StreamVerifyKeys = map[string]string{"primary": cfg.StreamVerifyKeys["primary"], "next": base64.StdEncoding.EncodeToString(newPublic)}
+	must(t, g.ReloadStreamVerifyKeys(dual))
+	onlyNew := cfg
+	onlyNew.StreamVerifyKeys = map[string]string{"next": dual.StreamVerifyKeys["next"]}
+	delete(dual.StreamVerifyKeys, "next")
+	must(t, g.installIdentity(snapshot(1, "next", newKey), false))
+	dual.StreamVerifyKeys["next"] = onlyNew.StreamVerifyKeys["next"]
+
+	pending := make([]controlstreams.IdentityTopologySnapshot, 24)
+	for i := range pending {
+		pending[i] = snapshot(uint64(i)+2, "primary", oldKey)
+	}
+	var concurrent sync.WaitGroup
+	start := make(chan struct{})
+	concurrent.Go(func() {
+		<-start
+		for _, s := range pending {
+			_ = g.installIdentity(s, false)
+		}
+	})
+	close(start)
+	defer concurrent.Wait()
+	for range pending {
+		must(t, g.ReloadStreamVerifyKeys(onlyNew))
+		must(t, g.ReloadStreamVerifyKeys(dual))
+	}
+	must(t, g.ReloadStreamVerifyKeys(onlyNew))
+	concurrent.Wait()
+	if g.installIdentity(snapshot(26, "primary", oldKey), false) == nil {
+		t.Fatal("accepted retired signer after replacement")
+	}
+	must(t, g.installIdentity(snapshot(27, "next", newKey), false))
+
+	static, _, _ := gatewayConfig(t)
+	inactive, err := New(static)
+	must(t, err)
+	defer inactive.Close()
+	static.DirectoryMode, static.StreamVerifyKeys = "controller", onlyNew.StreamVerifyKeys
+	if inactive.ReloadStreamVerifyKeys(static) == nil {
+		t.Fatal("enabled the signed stream without a restart")
 	}
 }
 
@@ -315,7 +467,12 @@ func TestGatewayControllerDirectoryRotatesAndRetainsRevocation(t *testing.T) {
 	next.ControlPlaneURLs = []string{rotated.origin}
 	next.ControllerIdentities = []controlstreams.RoleIdentity{{CommonName: "new-controller"}}
 	topology := directoryRevision(t, next, key, 10, node)
-	initial.reply <- topology
+	untrustedPub, untrustedKey, err := ed25519.GenerateKey(rand.Reader)
+	must(t, err)
+	initial.reply <- struct {
+		controlstreams.IdentityTopologySnapshot
+		StreamVerifyKeys map[string]string `json:"streamVerifyKeys"`
+	}{topology, map[string]string{"untrusted": base64.StdEncoding.EncodeToString(untrustedPub)}}
 	poll := awaitControllerPoll(t, rotated.identity, "10")
 	streamResponse(t, client, request(base), http.StatusAccepted)
 
@@ -325,8 +482,9 @@ func TestGatewayControllerDirectoryRotatesAndRetainsRevocation(t *testing.T) {
 	awaitControllerPoll(t, rotated.policy, "0")
 
 	forged := topology
-	forged.Revision = 20
+	forged.Revision, forged.SignerKeyID = 20, "untrusted"
 	forged.NodeDirectory = nil
+	must(t, forged.Sign(untrustedKey))
 	poll.reply <- forged
 	poll = awaitControllerPoll(t, rotated.identity, "10")
 	streamResponse(t, client, request(base), http.StatusAccepted)

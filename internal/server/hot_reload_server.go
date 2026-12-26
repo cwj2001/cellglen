@@ -85,13 +85,15 @@ func (h *ServerHotReloader) Reload() error {
 	return h.reload(true, nil)
 }
 
-// ReloadCredentials rotates files selected at startup, without pulling
-// operator policy into the periodic credential watcher.
+// ReloadCredentials rotates credentials, including the locally configured
+// stream signer, without applying mounted roles or operator policy.
 func (s *Server) ReloadCredentials() error {
 	if s.cfg.hot == nil {
 		return errors.New("controller hot reload unavailable")
 	}
-	return errors.Join(s.reloadVault(), s.cfg.hot.reload(false, nil))
+	return errors.Join(s.reloadVault(), s.cfg.hot.reload(false, func(cfg Config) error {
+		return s.reloadIdentity(context.Background(), &cfg, false)
+	}))
 }
 
 func (s *Server) reloadVault() error {

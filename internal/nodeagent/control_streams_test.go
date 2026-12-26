@@ -2,6 +2,7 @@ package nodeagent
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -90,6 +92,171 @@ func TestPolicyPushRejectsWithoutChangingLKGAndRestoresOffline(t *testing.T) {
 	mustOK(t, h.client.ApplyStreamPolicy(t.Context(), p))
 	if h.agent.hasBrokerRoutes([]string{"internal"}) {
 		t.Fatal("retired grant still usable")
+	}
+}
+
+func TestNodeStreamVerifyKeysRotateAtRuntime(t *testing.T) {
+	h := streamHarness(t)
+	oldPublic, oldKey, err := ed25519.GenerateKey(nil)
+	mustOK(t, err)
+	newPublic, newKey, err := ed25519.GenerateKey(nil)
+	mustOK(t, err)
+	oldValue, newValue := base64.StdEncoding.EncodeToString(oldPublic), base64.StdEncoding.EncodeToString(newPublic)
+	h.cfg.StreamVerifyKeys = map[string]string{"primary": oldValue}
+	h.start()
+	// Mutating the caller's startup map cannot change the running verifier.
+	clear(h.cfg.StreamVerifyKeys)
+	a := h.agent
+	snapshot := func(revision uint64, id string, key ed25519.PrivateKey) controlstreams.IdentityTopologySnapshot {
+		t.Helper()
+		s := controlstreams.IdentityTopologySnapshot{
+			SchemaVersion: 1, ClusterID: h.cfg.ClusterID, Revision: revision, IssuedAt: time.Now(),
+			ControlPlaneURLs: []string{h.cfg.ControlPlaneURL}, ControllerIdentities: []controlstreams.RoleIdentity{{CommonName: h.cfg.ControllerIdentity}},
+			SignerKeyID: id,
+		}
+		mustOK(t, s.Sign(key))
+		return s
+	}
+	ctx := t.Context()
+	mustOK(t, a.installIdentity(ctx, snapshot(1, "primary", oldKey), true))
+	if a.installIdentity(ctx, snapshot(2, "next", newKey), true) == nil {
+		t.Fatal("trusted an unconfigured signer")
+	}
+
+	dual := h.cfg
+	dual.StreamVerifyKeys = map[string]string{"primary": oldValue, "next": newValue}
+	mustOK(t, a.ReloadLocalPolicy(dual))
+	dual.StreamVerifyKeys["next"] = "invalid"
+	mustOK(t, a.installIdentity(ctx, snapshot(2, "primary", oldKey), true))
+	mustOK(t, a.installIdentity(ctx, snapshot(3, "next", newKey), true))
+
+	onlyNew := h.cfg
+	onlyNew.StreamVerifyKeys = map[string]string{"next": newValue}
+	for _, change := range []func(*Config){
+		func(c *Config) { c.StreamVerifyKeys = nil },
+		func(c *Config) { c.StreamVerifyKeys = map[string]string{"next": "invalid"} },
+		func(c *Config) { c.ID = "wrong-node" },
+		func(c *Config) { c.ClusterID = "wrong-cluster" },
+	} {
+		bad := onlyNew
+		change(&bad)
+		if a.ReloadLocalPolicy(bad) == nil {
+			t.Fatal("accepted an invalid trust reload")
+		}
+	}
+	mustOK(t, a.installIdentity(ctx, snapshot(4, "primary", oldKey), true))
+	mustOK(t, a.installIdentity(ctx, snapshot(5, "next", newKey), true))
+
+	// Exercise verification/installation while the local trust is replaced.
+	dual.StreamVerifyKeys["next"] = newValue
+	var pending []controlstreams.IdentityTopologySnapshot
+	for revision := uint64(6); revision < 30; revision++ {
+		pending = append(pending, snapshot(revision, "primary", oldKey))
+	}
+	start := make(chan struct{})
+	var concurrent sync.WaitGroup
+	concurrent.Go(func() {
+		<-start
+		for _, s := range pending {
+			_ = a.installIdentity(ctx, s, false)
+		}
+	})
+	close(start)
+	defer concurrent.Wait()
+	for range pending {
+		mustOK(t, a.ReloadStreamVerifyKeys(onlyNew))
+		mustOK(t, a.ReloadStreamVerifyKeys(dual))
+	}
+	mustOK(t, a.ReloadLocalPolicy(onlyNew))
+	concurrent.Wait()
+	if a.installIdentity(ctx, snapshot(30, "primary", oldKey), true) == nil {
+		t.Fatal("accepted a fresh snapshot from the retired signer")
+	}
+	mustOK(t, a.installIdentity(ctx, snapshot(31, "next", newKey), true))
+	var persisted controlstreams.IdentityTopologySnapshot
+	mustOK(t, controlstreams.LoadLKG(filepath.Join(h.cfg.StateDir, "lkg"), identityFile, &persisted))
+	if persisted.Revision != 31 || persisted.SignerKeyID != "next" {
+		t.Fatalf("unexpected last-known-good snapshot: revision %d, signer %s", persisted.Revision, persisted.SignerKeyID)
+	}
+}
+
+func TestNodeIdentityWatchDoesNotImportTrust(t *testing.T) {
+	h := streamHarness(t)
+	trustedPublic, trustedKey, err := ed25519.GenerateKey(nil)
+	mustOK(t, err)
+	unknownPublic, unknownKey, err := ed25519.GenerateKey(nil)
+	mustOK(t, err)
+	h.cfg.StreamVerifyKeys = map[string]string{"primary": base64.StdEncoding.EncodeToString(trustedPublic)}
+	type poll struct {
+		since string
+		reply chan any
+	}
+	polls := make(chan poll)
+	controller := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/streams/identity/watch" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		p := poll{since: r.URL.Query().Get("since"), reply: make(chan any, 1)}
+		select {
+		case polls <- p:
+		case <-r.Context().Done():
+			return
+		}
+		select {
+		case v := <-p.reply:
+			_ = json.NewEncoder(w).Encode(v)
+		case <-r.Context().Done():
+		}
+	}))
+	controller.TLS, err = tlsMaterial(h.controller, h.cfg.ControllerIdentity)
+	mustOK(t, err)
+	controller.StartTLS()
+	t.Cleanup(controller.Close)
+	h.cfg.ControlPlaneURL = controller.URL
+	h.start()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h.agent.watchStreams(ctx)
+	await := func(want string) poll {
+		t.Helper()
+		select {
+		case p := <-polls:
+			if p.since != want {
+				t.Fatalf("identity cursor %q, want %q", p.since, want)
+			}
+			return p
+		case <-time.After(4 * time.Second):
+			t.Fatalf("no identity poll with cursor %q", want)
+			return poll{}
+		}
+	}
+	trusted := controlstreams.IdentityTopologySnapshot{
+		SchemaVersion: 1, ClusterID: h.cfg.ClusterID, Revision: 1, IssuedAt: time.Now(),
+		ControlPlaneURLs: []string{controller.URL}, ControllerIdentities: []controlstreams.RoleIdentity{{CommonName: h.cfg.ControllerIdentity}},
+		SignerKeyID: "primary",
+	}
+	mustOK(t, trusted.Sign(trustedKey))
+	await("0").reply <- struct {
+		controlstreams.IdentityTopologySnapshot
+		StreamVerifyKeys map[string]string `json:"streamVerifyKeys"`
+	}{trusted, map[string]string{"unknown": base64.StdEncoding.EncodeToString(unknownPublic)}}
+	unknown := trusted
+	unknown.Revision, unknown.SignerKeyID = 2, "unknown"
+	mustOK(t, unknown.Sign(unknownKey))
+	await("1").reply <- unknown
+	await("1")
+}
+
+func TestNodeStreamVerifyKeysCannotEnableOnReload(t *testing.T) {
+	h := streamHarness(t)
+	h.start()
+	pub, _, err := ed25519.GenerateKey(nil)
+	mustOK(t, err)
+	next := h.cfg
+	next.StreamVerifyKeys = map[string]string{"next": base64.StdEncoding.EncodeToString(pub)}
+	if h.agent.ReloadLocalPolicy(next) == nil || h.agent.ReloadStreamVerifyKeys(next) == nil {
+		t.Fatal("enabled the signed stream without a restart")
 	}
 }
 

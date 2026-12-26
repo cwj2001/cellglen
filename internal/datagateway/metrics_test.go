@@ -600,7 +600,7 @@ func TestGatewayMetricsWatchFailsClosedAndRecovers(t *testing.T) {
 		defer cancel()
 		hup := make(chan os.Signal, 1)
 		failures := 0
-		go g.WatchTLS(ctx, time.Minute, hup, func(error) { failures++ })
+		go g.WatchCredentials(ctx, "", time.Minute, hup, func(error) { failures++ })
 		synctest.Wait()
 		scrape := func(key string, want int) {
 			t.Helper()

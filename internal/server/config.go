@@ -70,6 +70,7 @@ type Config struct {
 	RevokedSerials               []string                            `json:"revokedSerials,omitempty"`
 	StreamSigningKeyFile         string                              `json:"streamSigningKeyFile,omitempty"`
 	StreamSigningKeyID           string                              `json:"streamSigningKeyId,omitempty"`
+	PreviousStreamVerifyKeys     map[string]string                   `json:"previousStreamVerifyKeys,omitempty"`
 	TLS                          *nodeagent.TLSFiles                 `json:"tls,omitempty"`
 	Nodes                        []core.NodeConfig                   `json:"nodes,omitempty"`
 	NodeLeaseSeconds             int                                 `json:"nodeLeaseSeconds,omitempty"`
