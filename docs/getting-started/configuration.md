@@ -65,7 +65,7 @@ In multi-node clusters, each `node-agent` binds a private HTTPS listener (for ex
 After create, an SDK handle sends commands, files, PTY, watch, and declared application HTTP to `sandboxUrl` with `E2b-Sandbox-Id`, `E2b-Sandbox-Port`, and `X-Access-Token`:
 
 - **Controller data proxy (default)**: `sandboxUrl` equals `apiUrl`; `cellglen serve controller` relays guest I/O to the owning node.
-- **Standalone `data-gateway` (optional)**: set `sandboxUrl` (and CLI profile `dataOrigin`) to the gateway origin (e.g. `https://data.example.test:8444`). It uses `publicTls` facing clients, a separate data-only mTLS cert (`gatewayIdentity`) facing nodes, and a fixed `nodes[]` directory pinned to each node's `incarnation` — with no PG or management key, so existing handles survive controller outages. When switching an existing CLI profile to a gateway, reacquire cached handles (`sandbox connect` or `sandbox create`) while a controller is online, because cached handles enforce an exact `dataOrigin` match.
+- **Standalone `data-gateway` (optional)**: set `sandboxUrl` (and CLI profile `dataOrigin`) to the gateway origin (e.g. `https://data.example.test:8444`). It uses `publicTls` facing clients and a separate data-only mTLS cert (`gatewayIdentity`) facing nodes. New cluster bundles use the [signed controller directory](../reference/configuration.md#control-streams) and cache it locally without a PostgreSQL or management key. Static deployments pin `nodes[]` to each node's `incarnation`. When switching an existing CLI profile to a gateway, reacquire cached handles (`sandbox connect` or `sandbox create`) while a controller is online, because cached handles enforce an exact `dataOrigin` match.
 
 ## Keep credentials separate
 
@@ -118,7 +118,7 @@ If you are inspecting or customizing raw JSON manually instead of running `cellg
 | Template & geometry | Set `worker.firecracker`, `kernel`, `helper`, `templateDir`/`templates[]`, and matching `cpuCount`/`memoryMB`/`diskSizeMB`. |
 | Default storage mode | `controller.example.json` leaves `storageBindings` empty and omits `defaultStorageMode` so requests must pass `storageMode: "none"` explicitly; add `"defaultStorageMode": "none"` (matching `cellglen init`) if you want ordinary SDK creates to work without a storage selector. |
 | Capacity & ports | Size `memoryPoolBytes`, `maxInstances`, `maxSnapshots`, and optional `nodeResources.disk` / `runtimeCPU` to real host capacity. Keep `portMin..portMax` for compatibility. |
-| Gateway node `incarnation` | Auto-filled from PostgreSQL by `cellglen cluster gateway-bundle` after `cluster publish` (or read via `cellglen node list`). |
+| Gateway node `incarnation` | Supplied by the signed directory in controller mode. For static pins, read via `cellglen node list` or use the bundler's PostgreSQL lookup after `cluster publish`. |
 
 Before starting services, validate with `cellglen config check --controller ... --node ... [--gateway ...]`, repeating `--node` for every node in the controller configuration.
 

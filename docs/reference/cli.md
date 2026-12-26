@@ -51,10 +51,10 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 
 | Command | Behavior |
 | --- | --- |
-| `cluster init --dir ABS_DIR --advertise HOST:PORT --postgres-dsn-file ABS_FILE [OPTIONS]` | Initialize primary controller, role/public CAs, vault key, and operator profile (see complete flags below). |
-| `cluster controller-bundle --cluster-dir ABS_DIR --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]` | Bundle a replica with its own leaf cert + primary's `data/secrets.key` (see complete flags below). |
+| `cluster init --dir ABS_DIR --advertise HOST:PORT --postgres-dsn-file ABS_FILE [OPTIONS]` | Initialize primary controller, role/public CAs, vault key, Ed25519 stream signing seed, and operator profile. |
+| `cluster controller-bundle --cluster-dir ABS_DIR --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]` | Bundle a replica with its own leaf cert, the vault key, and (for signed clusters) the shared `tls/stream-signing.key`. |
 | `cluster node-bundle --cluster-dir ABS_DIR --node-id ID --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]` | Bundle a KVM worker and update local `controller.json` (target `--node-uid`, default `1000`, plus complete [control IP and CIDR inventory](configuration.md#firecracker-vmm-jail-etccellglenvmm-helperjson); publish separately). |
-| `cluster gateway-bundle --cluster-dir ABS_DIR --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]` | Bundle a standalone `data-gateway` (auto-reads node incarnations from PG or pass `--node-incarnation ID=INC`; `pending-<id>` cannot route live traffic). |
+| `cluster gateway-bundle --cluster-dir ABS_DIR --advertise HOST:PORT --out ABS_TAR_GZ [OPTIONS]` | Use the signed controller directory without a PostgreSQL lookup. Explicit `--node-incarnation ID=INC` or an unsigned legacy cluster selects static pins; `pending-<id>` cannot route live traffic. |
 | `cluster join --bundle FILE --dir ABS_DIR [--dry-run] [--update [--replace-secrets-key] [--allow-ca-rotation]]` | Install or update a replica, worker, or gateway (preview with `--update --dry-run`; see update trust & vault-key rules below). |
 | `cluster status --dir ABS_DIR` | Show published PG revision, node/policy state, and drift vs. local `controller.json`. |
 | `cluster publish --dir ABS_DIR [--expected-revision N] [--force-offline-node ID]... [--dry-run]` | Publish local `controller.json` to PG (`--force-offline-node` accepts repeatable or comma-separated IDs for permanently offline drained nodes only; does not clean old host). |
@@ -77,6 +77,7 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 - **`cluster join --update` CA checks**: incoming `tls/cluster-ca.crt` must be a subset of the installed Cluster Role CA unless `--allow-ca-rotation` explicitly enables an audited, overlapping trust bridge; for gateways, independently verify public CA and client trust (`join` checks the leaf only against incoming `tls/public-ca.crt`).
 - **Config replacement**: `--update` replaces bundle-managed JSON. Preview filenames/actions with `--update --dry-run` (does not print config diffs) and compare the incoming bundle config against your deployed backup to keep host-specific settings.
 - **Replica vault key**: review `secretsKeyAction` (`installed`/`unchanged`/`replaced`); `--replace-secrets-key` never re-encrypts vault records.
+- **Control streams**: workers and controller-backed gateways receive public `streamVerifyKeys`, `controlPlaneUrls` and private `state/lkg` storage, never the seed. Updates preserve that directory and require overlapping trust. Review `streamSigningKeyAction` on replicas; a new signer ID must retain the old public key in `previousStreamVerifyKeys`. Follow [the three-phase rotation](../operations/day-two.md#rotate-the-stream-signing-key) before retiring keys.
 
 </details>
 
@@ -99,6 +100,9 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | Command | Behavior |
 | --- | --- |
 | `config check` | Validate selected client profile offline. Add `--local --controller FILE`, or `--controller FILE --node FILE [--node FILE ...] [--gateway FILE] [--allow-example-placeholders]` for [deployment JSON checks](configuration.md#offline-json-and-consistency-checks). |
+| `policy publish --file PATH` | Publish a [policy bundle](configuration.md#control-streams) (up to 2 MiB; `-` reads stdin). Optional target override: `--scope cluster`, `--scope node --node-id ID`, or `--scope canary --selector KEY=VALUE` (repeatable selectors). |
+| `policy revisions` | List scope, parent, issuance time and digest for each revision, plus node acknowledgements and applied revisions. |
+| `policy rollback --revision N` | Republish the declaration at positive revision `N` as a new revision of its scope. There is no implicit previous target. |
 | `template list` | Read observed template catalog (`GET /v1/templates`). |
 | `template build --remote [--id ID] [--preset NAME \| --image IMAGE]` · `template delete ID` | Submit a controller build and wait for terminal status, or delete a managed template. Requires [online template builds](api.md#online-template-builds). |
 | `node explain ID [--json]` | Show effective node policy, observations and custody blockers using operator mTLS. Stream and last-known-good status require a reporting node. |
@@ -116,6 +120,8 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | `node ready ID [--reason TEXT] [--action-id ID] [--incarnation STR --expected-revision N --max-instances N --max-snapshots N] [--receipt NEW_FILE]` | CAS re-enable (`--reason` recorded locally; inspect uncertain exit `6` via `node action`). |
 | `diagnostics node ID` · `diagnostics sandbox ID [--limit N --cursor C]` · `diagnostics operations\|backlog --node ID [--limit N --cursor C]` · `diagnostics operation --node ID --key KEY` · `diagnostics metrics --node ID` | Read-only diagnostics (`X-API-KEY`; see [HTTP diagnostics limits](api.md#diagnostics)). |
 | `egress audit SID [--limit N --cursor C]` | Inspect one page of NFLOG + broker audit events (`-o json` for counters; bounded 24 h / 48 MiB retention). |
+
+`policy` commands accept `-o table` or `-o json`. They use the profile's management API key, or the controller-role `operatorTLS` certificate when `managementKeyFile` is omitted. The CLI does not retry a write with another credential. Publish and rollback return `revision` and `effectiveDigest`; if the response is lost, inspect `policy revisions` before resubmitting.
 
 Registry commands use the same profile `operatorTLS` controller certificate and key as `node drain`. For `--revision`, use the **node's** revision from `node registry`, not the directory revision or `node policy get`. On `409`, refresh the registry and review the current record before changing it.
 
@@ -139,6 +145,7 @@ cellglen node registry -o json
 | `snapshot list\|get\|create\|restore\|delete` | Local full snapshots (`list [--sandbox SID]`, `create SID`, `restore ID [--credential NAME] [--request-file FILE]`, `delete ID`). Restores create a new sandbox and require a fresh `--credential` grant for static routes. |
 | `checkpoint publish\|get\|restore\|list\|delete\|gc` | Shared S3 checkpoints (`publish SNAPSHOT_ID`, `get ID --manifest-sha256 HEX [--node ID]`, `restore ID`, `list [--limit N] [--cursor ID]`, `delete ID`, and direct S3 `gc` — see full flags below and [checkpoint API](api.md#shared-full-checkpoints)). |
 | `secret create\|update\|list\|get\|delete` | Vault CRUD using `--value-file FILE` or `--value-stdin` (strips one trailing LF/CRLF; returns metadata only; never pass secrets as CLI arguments). |
+| `secret rewrap [-o table\|json]` | Reread the controller's [vault keyring](configuration.md#secret-vault-key) and migrate ciphertext to the active key. Requires the management API key. Returns the `rewrapped` count without values or key material. |
 | `sandbox network set SID [OPTIONS]` | Replaces workload egress and dynamic rules (`--allow-internet`, `--allow-out`, `--deny-out`, `--rule HOST:HEADER=VALUE`, or `--clear` alone; single-quote `${e2b.secrets.<name>}`). |
 | `sandbox step SID STEP [--overwrite]` · `sandbox steps SID` · `sandbox rewind SID STEP` | Capture a named same-ID step checkpoint, list steps with the current generation, or rewind in place ([step checkpoints](api.md#step-checkpoints-and-rewind)). Rewind preserves sandbox ID, access token, and lease, so cached handles stay valid; `409` means the step exists (pass `--overwrite`), the sandbox is busy, or writable volumes are attached (refused on both step and rewind). |
 | `sandbox batch --file FILE` | Submit one [JSON batch](api.md#batch-sandbox-operations) of `1..64` independent create, rewind, or delete operations (up to `256 KiB`). Use `--file -` for stdin. |

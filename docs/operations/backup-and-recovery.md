@@ -18,6 +18,7 @@ Also retain in your private inventory:
 - Primary `cluster-state.json` (needed to generate bundles) and each joined host's `bundle-manifest.json` (needed for bundle updates).
 - Operator CLI profile (`CELLGLEN_CONFIG` or `~/.config/cellglen/config.json`), its referenced CA, management key, `operatorTLS` cert/key, and generated `client/` files.
 - Protect vault keys separately from encrypted databases; treat checkpoint archives as sensitive material.
+- Protect `streamSigningKeyFile` (normally `tls/stream-signing.key`) separately from PostgreSQL. Retain the public keys needed to verify backed-up identity heads and private `lkgDir` snapshots. Never copy a signing seed to a node or gateway.
 
 ## Prepare a consistent backup
 
@@ -68,7 +69,7 @@ Always use `cellglen checkpoint` (or the [checkpoint API](../guides/checkpoints.
 
 1. **Restore control data (traffic closed)**: restore PostgreSQL, controller state/config, and the matching original vault key.
 2. **Prepare workers**: never clone an execution identity. For fresh remote workers, onboard a **new node ID** ([worker onboarding](day-two.md#add-or-remove-execution-nodes)) and prepare templates and datasets. A new worker can start with controller-backed object volumes configured. Register or publish its identity before using any volumes.
-3. **Start & refresh in order**: make a controller with the published roster available before workers recover object leases. Then start gateways. After any roster or incarnation change, refresh replica and gateway bundles ([bundle updates](day-two.md#restart-certificate-renewal-and-directory-refresh)), verify gateway incarnation pins, `service status`, `/readyz`, and fresh leases (`node list -o json`), then run `cellglen node ready NODE_ID` and restore checkpoints.
+3. **Start & refresh in order**: make a controller with the published roster available before workers recover object leases. Then start gateways. After a roster or incarnation change, refresh replicas and statically pinned gateways ([bundle updates](day-two.md#restart-certificate-renewal-and-directory-refresh)). Verify the signed directory or static pins, `service status`, `/readyz`, and fresh leases (`node list -o json`), then run `cellglen node ready NODE_ID` and restore checkpoints.
 4. **Canary before reopening**: with external LB still closed, run a [canary](deployment.md#verify-before-opening-admission), verify its ID appears in `cellglen node sandboxes node-a` before deleting it, then reopen external traffic.
 
 ## Retention notes
