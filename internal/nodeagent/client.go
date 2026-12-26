@@ -380,8 +380,8 @@ func (t *dataTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	guestproxy.StripPrivateHeaders(out.Header, strippedLocalDataHeaders[:])
 	guestproxy.StripPrivateHeaders(out.Trailer, strippedLocalDataHeaders[:])
 	if guestproxy.HasValidatedAppForwarding(r, t.id, t.guestPort) {
-		if host := one(r, HeaderPublicHost); host != "" {
-			out.Header.Set(HeaderPublicHost, host)
+		if v := r.Header.Values(HeaderPublicHost); len(v) == 1 {
+			out.Header[HeaderPublicHost] = []string{v[0]}
 		}
 	}
 	headers(out, t.node, t.inc, t.cluster, t.generation)

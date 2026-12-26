@@ -15,12 +15,18 @@ func ingressScheme(r *http.Request) string {
 }
 
 // RewriteAppForwarding replaces client metadata with the actual ingress
-// authority. Only an authenticated relay may supply a pinned public host and
-// use the forwarding values the gateway installed alongside it.
+// authority, treating an empty pinnedHost as no pin.
 func RewriteAppForwarding(out, in *http.Request, pinnedHost string) {
+	RewriteAppForwardingPinned(out, in, pinnedHost, pinnedHost != "")
+}
+
+// RewriteAppForwardingPinned accepts a pin even when the public Host was empty.
+// Only an authenticated relay may supply a pin and use the accompanying
+// forwarding values installed by the gateway.
+func RewriteAppForwardingPinned(out, in *http.Request, pinnedHost string, hasPinned bool) {
 	host, scheme := in.Host, ingressScheme(in)
 	var peer string
-	if pinnedHost != "" {
+	if hasPinned {
 		host = pinnedHost
 		scheme = in.Header.Get("X-Forwarded-Proto")
 		peer = in.Header.Get("X-Forwarded-For")
