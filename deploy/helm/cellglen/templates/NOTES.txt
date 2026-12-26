@@ -59,7 +59,7 @@ CellGlen ({{ .Chart.AppVersion }}) has been rendered for release {{ .Release.Nam
 {{- end }}
 {{- if and .Values.controller.enabled (not .Values.controller.persistence.enabled) }}
 
-WARNING: controller dataDir is ephemeral. Enable controller.persistence.enabled before using managed builds.
+WARNING: controller dataDir is ephemeral. Enable controller.persistence.enabled for local template builds or to retain embedded SQLite data.
 {{- end }}
 {{- if and .Values.nodeAgent.enabled (eq .Values.nodeAgent.vmmHelper.mode "host-systemd") }}
 

@@ -330,6 +330,16 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
   on prepared KVM builder nodes, the controller UID matching `nodeUID`,
   dedicated builder slots and an image with the configured build tooling.
   Do not overlap live slots.
+- To delegate builds to external builders, set `controller.templateBuild.backend`
+  to `remote` and configure `remote.endpoints` with HTTPS origins and `remote.tls`
+  with the CA, client certificate and key file paths and distinct controller and
+  builder certificate common names. The controller can use its projected role TLS
+  files (see `values.yaml`) when the builders trust that identity and the CA
+  also signs their server certificates. Use a store shared by the builders,
+  controller and nodes. With PostgreSQL, a remote-build controller can run
+  without a PVC; set `controller.templateBuild.workDir: ""` to omit its
+  workspace volume. If using NetworkPolicy, allow controller egress to the
+  builders (the chart's `networkPolicy.allowExternalHTTPS` allows TCP port 443).
 
 ### Probes & Metrics
 
@@ -436,7 +446,7 @@ Bearer-authenticated controller or gateway ServiceMonitor.
 | `controller.spawnCapabilityKey.existingSecret` | Optional controller-only Secret for spawn signing and verification | `""` |
 | `controller.config.egress` | Additional egress ceiling for spawned sandboxes | `null` (deny) |
 | `controller.apiKey.existingSecret` | Current and previous management key digests | `cellglen-api-keys` |
-| `controller.persistence.enabled` | Private PVC per controller; required for building templates | `false` |
+| `controller.persistence.enabled` | Private PVC per controller; required for template builds except `remote` with PostgreSQL | `false` |
 | `controller.nodes` | Pinned remote KVM execution node directory | 1 example node |
 | `controller.templateBuild.enabled` | Enable online OCI/Dockerfile template builder (`POST /v3/templates`) | `false` |
 | `controller.config.checkpointGC` | Optional scheduled checkpoint GC | `null` |
@@ -456,6 +466,7 @@ Bearer-authenticated controller or gateway ServiceMonitor.
 | `nodeAgent.worker.memBackend` | Snapshot restore backend (`file`, `uffd`, or `auto`) | `"auto"` |
 | `nodeAgent.terminationGracePeriodSeconds` | Graceful drain window before SIGKILL | `120` |
 | `nodeAgent.templateStore.enabled` | Enable shared template bundle store and local cache dir | `false` |
+| `nodeAgent.config.templateCacheMaxBytes` | Template cache byte limit; zero uses the disk quota cache budget if enabled | unset |
 | `nodeAgent.checkpointStore.enabled` | Enable host-side S3 checkpoint store | `false` |
 | `monitoring.serviceMonitor.enabled` | Create Prometheus Operator `ServiceMonitor` | `false` |
 | `monitoring.scrapeAnnotations.enabled` | Add `prometheus.io/*` annotations to controller Service | `false` |

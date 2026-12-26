@@ -824,6 +824,22 @@
         "checkpointStore": { "$ref": "#/definitions/checkpointStoreConfig" },
         "templateBuild": {
           "type": "object", "additionalProperties": false,
+          "allOf": [
+            {
+              "if": { "required": ["backend"], "properties": { "backend": { "const": "remote" } } },
+              "else": {
+                "required": ["workDir"],
+                "properties": { "workDir": { "$ref": "#/definitions/absolutePath" } }
+              }
+            },
+            {
+              "if": {
+                "required": ["enabled", "backend"],
+                "properties": { "enabled": { "const": true }, "backend": { "const": "remote" } }
+              },
+              "then": { "required": ["remote"] }
+            }
+          ],
           "properties": {
             "firecracker": {
               "type": "object", "additionalProperties": false,
@@ -843,10 +859,33 @@
                 "vsock": { "type": "boolean" }
               }
             },
+            "remote": {
+              "type": "object", "required": ["endpoints", "tls"], "additionalProperties": false,
+              "properties": {
+                "endpoints": {
+                  "type": "array", "minItems": 1, "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "pattern": "^https://(\\[[^\\[\\]/?#@\\s]+\\]|[^\\[\\]:/?#@\\s]+)(:[0-9]+)?/?$"
+                  }
+                },
+                "tls": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["caFile", "certFile", "keyFile", "controllerIdentity", "builderIdentity"],
+                  "properties": {
+                    "caFile": { "$ref": "#/definitions/absolutePath" },
+                    "certFile": { "$ref": "#/definitions/absolutePath" },
+                    "keyFile": { "$ref": "#/definitions/absolutePath" },
+                    "controllerIdentity": { "type": "string", "minLength": 1, "maxLength": 255 },
+                    "builderIdentity": { "type": "string", "minLength": 1, "maxLength": 255 }
+                  }
+                }
+              }
+            },
             "enabled": { "type": "boolean" },
-            "backend": { "type": "string", "enum": ["firecracker", "fake"] },
+            "backend": { "type": "string", "enum": ["firecracker", "fake", "remote"] },
             "store": { "$ref": "#/definitions/templateStore" },
-            "workDir": { "$ref": "#/definitions/absolutePath" },
+            "workDir": { "$ref": "#/definitions/optionalAbsolutePath" },
             "maxConcurrentBuilds": { "type": "integer", "minimum": 1, "maximum": 16 },
             "buildTimeoutSeconds": { "type": "integer", "minimum": 10, "maximum": 3600 },
             "maxDockerfileBytes": { "type": "integer", "minimum": 1, "maximum": 262144 },
@@ -1102,6 +1141,7 @@
             "maxSnapshots": { "type": "integer", "minimum": 1 },
             "maxAsyncQueued": { "$ref": "#/definitions/queueBound" },
             "sharedChunkCacheBytes": { "$ref": "#/definitions/nonNegative" },
+            "templateCacheMaxBytes": { "$ref": "#/definitions/nonNegative" },
             "enableRangeUffdRestore": { "type": "boolean" },
             "phaseTrace": { "type": "boolean" },
             "eventSink": { "$ref": "#/definitions/eventSink" },
