@@ -155,6 +155,164 @@ func TestDurableOutboxCloseSettlesAcknowledgedBatch(t *testing.T) {
 	}
 }
 
+func TestOutboxReloadDrainsQueuesWithoutOverlappingDelivery(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "outbox")
+	started, release := make(chan struct{}), make(chan struct{})
+	var oldClosed, newClosed atomic.Int32
+	var active atomic.Bool
+	old := eventSinkTestBackend{
+		write: func(ctx context.Context, events []RuntimeEvent) error {
+			if len(events) != 2 || events[0].EventID != "first" || events[1].EventID != "second" {
+				t.Errorf("old endpoint received unexpected events: %+v", events)
+			}
+			active.Store(true)
+			defer active.Store(false)
+			close(started)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				t.Error("retiring the queue canceled an in-flight delivery")
+				return ctx.Err()
+			case <-time.After(10 * time.Second):
+				t.Error("handoff waited for in-flight delivery")
+				return context.DeadlineExceeded
+			}
+		},
+		closeFn: func() error {
+			if active.Load() {
+				t.Error("closed the old backend during Write")
+			}
+			oldClosed.Add(1)
+			return nil
+		},
+	}
+	b, err := NewDurableOutboxBackend(dir, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := NewAsyncEventSink(b, AsyncSinkOptions{BatchSize: 2, FlushInterval: time.Hour})
+	defer first.Close(t.Context())
+	for _, id := range []string{"first", "second", "partial"} {
+		if !first.Emit(RuntimeEvent{EventID: id}) {
+			t.Fatal("old queue rejected", id)
+		}
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first batch never reached the old endpoint")
+	}
+
+	var received []string
+	replacement := eventSinkTestBackend{
+		write: func(_ context.Context, events []RuntimeEvent) error {
+			if active.Load() {
+				t.Error("two replay workers delivered concurrently")
+			}
+			for _, ev := range events {
+				received = append(received, ev.EventID)
+			}
+			return nil
+		},
+		closeFn: func() error { newClosed.Add(1); return nil },
+	}
+	next, commit, err := PrepareOutboxReload(first, dir, replacement, AsyncSinkOptions{BatchSize: 1, FlushInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close(t.Context())
+	commit()
+	if err := first.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !next.Emit(RuntimeEvent{EventID: "new"}) {
+		t.Fatal("replacement rejected a new event")
+	}
+	// Both the retired queue's partial batch and the new size-one batch
+	// must be durable while the single old HTTP request is still in flight.
+	waitForOutbox(t, func() bool { return b.depth.Load() == 4 })
+	close(release)
+	waitForOutbox(t, func() bool { return b.depth.Load() == 0 })
+	if err := next.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(received, []string{"partial", "new"}) || oldClosed.Load() != 1 || newClosed.Load() != 1 {
+		t.Fatalf("received=%v old closes=%d new closes=%d", received, oldClosed.Load(), newClosed.Load())
+	}
+}
+
+func TestOutboxReloadRollbackAndReenable(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "outbox")
+	var original, discarded, closed atomic.Int32
+	first, err := NewDurableOutboxBackend(dir, eventSinkTestBackend{write: func(ctx context.Context, _ []RuntimeEvent) error {
+		original.Add(1)
+		<-ctx.Done()
+		return ctx.Err()
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := AsyncSinkOptions{BatchSize: 1}
+	sink := NewAsyncEventSink(first, opts)
+	defer sink.Close(t.Context())
+	abort := func(previous *AsyncEventSink) {
+		t.Helper()
+		candidate, _, err := PrepareOutboxReload(previous, dir, eventSinkTestBackend{
+			write:   func(context.Context, []RuntimeEvent) error { discarded.Add(1); return nil },
+			closeFn: func() error { closed.Add(1); return nil },
+		}, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := candidate.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !sink.Emit(RuntimeEvent{EventID: "retained"}) {
+		t.Fatal("original queue rejected the first event")
+	}
+	waitForOutbox(t, func() bool { return original.Load() == 1 })
+	abort(sink)
+	if !sink.Emit(RuntimeEvent{EventID: "after-abort"}) {
+		t.Fatal("rollback stopped admission on the original queue")
+	}
+	waitForOutbox(t, func() bool { return first.depth.Load() == 2 })
+	if other, err := NewDurableOutboxBackend(dir, eventSinkTestBackend{write: func(context.Context, []RuntimeEvent) error {
+		t.Error("second outbox replayed an in-flight event")
+		return nil
+	}}); err == nil {
+		other.Close()
+		t.Fatal("allowed a second owner of the live outbox")
+	}
+	if err := sink.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// A policy can explicitly disable the sink. A failed attempt to enable
+	// it again must not start replay against an unpublished destination.
+	abort(nil)
+	var replay []string
+	next, commit, err := PrepareOutboxReload(nil, dir, eventSinkTestBackend{write: func(_ context.Context, events []RuntimeEvent) error {
+		for _, ev := range events {
+			replay = append(replay, ev.EventID)
+		}
+		return nil
+	}}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close(t.Context())
+	commit()
+	waitForOutbox(t, func() bool { return next.outbox.depth.Load() == 0 })
+	if err := next.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(replay, []string{"retained", "after-abort"}) || discarded.Load() != 0 || closed.Load() != 2 {
+		t.Fatalf("replay=%v discarded writes=%d aborted closes=%d", replay, discarded.Load(), closed.Load())
+	}
+}
+
 func TestDurableOutboxProcessRestart(t *testing.T) {
 	const childDir = "CELLGLEN_OUTBOX_TEST_DIR"
 	if dir := os.Getenv(childDir); dir != "" {

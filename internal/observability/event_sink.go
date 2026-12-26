@@ -107,6 +107,10 @@ type AsyncEventSink struct {
 
 // NewAsyncEventSink starts a worker and takes ownership of backend.
 func NewAsyncEventSink(backend Backend, opts AsyncSinkOptions) *AsyncEventSink {
+	return newAsyncEventSink(backend, opts, backend.Close)
+}
+
+func newAsyncEventSink(backend Backend, opts AsyncSinkOptions, release func() error) *AsyncEventSink {
 	if opts.QueueSize <= 0 {
 		opts.QueueSize = 1024
 	}
@@ -126,7 +130,7 @@ func NewAsyncEventSink(backend Backend, opts AsyncSinkOptions) *AsyncEventSink {
 	file, _ := backend.(*JSONLFileBackend)
 	outbox, _ := backend.(*DurableOutboxBackend)
 	return &AsyncEventSink{
-		queue:  newBatchQueue(opts.QueueSize, opts.BatchSize, opts.FlushInterval, write, backend.Close),
+		queue:  newBatchQueue(opts.QueueSize, opts.BatchSize, opts.FlushInterval, write, release),
 		file:   file,
 		outbox: outbox,
 	}

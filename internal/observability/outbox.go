@@ -59,12 +59,15 @@ type outboxBatchKey struct{}
 // at-least-once delivery. Each destination needs its own outbox directory.
 type DurableOutboxBackend struct {
 	db     *sql.DB
-	inner  Backend
+	root   *os.File
 	notify chan struct{}
 	done   chan struct{}
-	close  func() error
+	cancel context.CancelFunc
+	close  func() error // idempotent release of the original owner's reference
 
-	mu      sync.Mutex // publish metrics in commit order, never held over delivery
+	mu      sync.Mutex // protects ownership and metric publication, never held over delivery
+	refs    int        // one per queue, including prepared and draining queues
+	inner   Backend    // temporarily nil while borrowed by the single replay worker
 	depth   atomic.Int64
 	evicted atomic.Uint64
 }
@@ -108,13 +111,54 @@ func prepareOutboxFiles(dirfd int) error {
 
 // NewDurableOutboxBackend resumes delivery of unacknowledged events and takes
 // ownership of inner on success. Timestamps in SQLite are Unix milliseconds.
-func NewDurableOutboxBackend(dir string, inner Backend) (_ *DurableOutboxBackend, err error) {
+func NewDurableOutboxBackend(dir string, inner Backend) (*DurableOutboxBackend, error) {
+	b, err := acquireOutbox(nil, dir, inner)
+	if err != nil {
+		return nil, err
+	}
+	b.activate(inner)
+	return b, nil
+}
+
+// PrepareOutboxReload stages a new admission queue without publishing its
+// destination. On success it owns inner. Call commit before publishing the
+// replacement, or Close the replacement to abort. A nil previous sink means
+// re-enabling delivery: even startup replay must wait for commit.
+func PrepareOutboxReload(previous *AsyncEventSink, dir string, inner Backend, opts AsyncSinkOptions) (*AsyncEventSink, func(), error) {
+	b, err := acquireOutbox(previous, dir, inner)
+	if err != nil {
+		return nil, nil, err
+	}
+	var decision sync.Once
+	commit := func() { decision.Do(func() { b.activate(inner) }) }
+	release := func() error {
+		var discard error
+		decision.Do(func() { discard = inner.Close() })
+		return errors.Join(discard, b.release())
+	}
+	return newAsyncEventSink(b, opts, release), commit, nil
+}
+
+func acquireOutbox(previous *AsyncEventSink, dir string, inner Backend) (_ *DurableOutboxBackend, err error) {
 	if dir == "" || inner == nil {
 		return nil, errors.New("event outbox requires a directory and a backend")
 	}
 	path, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
+	}
+	if previous != nil {
+		b := previous.outbox
+		if b == nil || b.root.Name() != path {
+			return nil, errors.New("reload requires the same pinned event outbox")
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.refs == 0 {
+			return nil, os.ErrClosed
+		}
+		b.refs++
+		return b, nil
 	}
 	root, err := openTelemetryDir(path, true)
 	if err != nil {
@@ -125,6 +169,11 @@ func NewDurableOutboxBackend(dir string, inner Backend) (_ *DurableOutboxBackend
 			root.Close()
 		}
 	}()
+	// SQLite's transaction locks do not exclude another worker while HTTP
+	// delivery is outstanding. Hold the directory lease until the last drain.
+	if err := unix.Flock(int(root.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return nil, fmt.Errorf("lock event outbox: %w", err)
+	}
 	if err := prepareOutboxFiles(int(root.Fd())); err != nil {
 		return nil, err
 	}
@@ -135,7 +184,7 @@ func NewDurableOutboxBackend(dir string, inner Backend) (_ *DurableOutboxBackend
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	b := &DurableOutboxBackend{db: db, inner: inner, notify: make(chan struct{}, 1), done: make(chan struct{})}
+	b := &DurableOutboxBackend{db: db, root: root, refs: 1, notify: make(chan struct{}, 1), done: make(chan struct{})}
 	if err := b.update(context.Background(), func(tx *sql.Tx) error {
 		_, err := tx.Exec(outboxSchema)
 		return err
@@ -143,19 +192,68 @@ func NewDurableOutboxBackend(dir string, inner Backend) (_ *DurableOutboxBackend
 		db.Close()
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	b.close = sync.OnceValue(func() error {
-		cancel()
-		<-b.done
-		return errors.Join(db.Close(), root.Close(), inner.Close())
-	})
-	b.notify <- struct{}{} // startup replay does not require a new event
-	go b.run(ctx)
+	b.close = sync.OnceValue(b.release)
 	return b, nil
 }
 
-// Close stops delivery without discarding outstanding or in-flight rows.
+func (b *DurableOutboxBackend) activate(next Backend) {
+	b.mu.Lock()
+	old := b.inner
+	b.inner = next
+	if b.cancel == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		b.cancel = cancel
+		go b.run(ctx)
+	}
+	b.mu.Unlock()
+	b.signal()
+	closeRetiredDestination(old)
+}
+
+// Borrow the destination for just one write. If commit installs a new one
+// mid-request, the worker (not commit) closes the old one after its result.
+func (b *DurableOutboxBackend) deliver(ctx context.Context, events []RuntimeEvent) error {
+	b.mu.Lock()
+	inner := b.inner
+	b.inner = nil
+	b.mu.Unlock()
+
+	err := inner.Write(context.WithValue(ctx, outboxBatchKey{}, rand.Text()), events)
+	b.mu.Lock()
+	if b.inner == nil {
+		b.inner, inner = inner, nil
+	}
+	b.mu.Unlock()
+	closeRetiredDestination(inner)
+	return err
+}
+
+func closeRetiredDestination(inner Backend) {
+	if inner != nil && inner.Close() != nil {
+		slog.Warn("retired event outbox destination failed to close")
+	}
+}
+
+// Close releases the original owner. Replacements retain the worker until
+// the last admission queue has finished flushing to SQLite.
 func (b *DurableOutboxBackend) Close() error { return b.close() }
+
+func (b *DurableOutboxBackend) release() error {
+	b.mu.Lock()
+	b.refs--
+	last := b.refs == 0
+	b.mu.Unlock()
+	if !last {
+		return nil
+	}
+	var err error
+	if b.cancel != nil {
+		b.cancel()
+		<-b.done
+		err = b.inner.Close()
+	}
+	return errors.Join(err, b.db.Close(), b.root.Close())
+}
 
 // Write durably appends the entire batch. Repeated IDs already awaiting
 // delivery keep the original payload and retry deadline.
@@ -186,11 +284,15 @@ func (b *DurableOutboxBackend) Write(ctx context.Context, batch []RuntimeEvent) 
 	if err != nil {
 		return err
 	}
+	b.signal()
+	return nil
+}
+
+func (b *DurableOutboxBackend) signal() {
 	select {
 	case b.notify <- struct{}{}:
 	default:
 	}
-	return nil
 }
 
 func (b *DurableOutboxBackend) update(ctx context.Context, change func(*sql.Tx) error) error {
@@ -260,7 +362,7 @@ func (b *DurableOutboxBackend) run(ctx context.Context) {
 			var retry bool
 			if err == nil && n > 0 {
 				// Never hold rows or a transaction across a downstream write.
-				retry = b.inner.Write(context.WithValue(ctx, outboxBatchKey{}, rand.Text()), events[:n]) != nil
+				retry = b.deliver(ctx, events[:n]) != nil
 				if !retry {
 					// Close cancels delivery, not an ACK already earned by a
 					// successful write. Bound the final local transaction.
