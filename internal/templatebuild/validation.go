@@ -14,13 +14,16 @@ import (
 )
 
 var (
-	buildIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
-	prefixPattern  = regexp.MustCompile(`^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$`)
-	tagPattern     = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+	buildIDPattern    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+	templateIDPattern = regexp.MustCompile(`^(?:[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}|tpl-[0-9a-f]{64})$`)
+	prefixPattern     = regexp.MustCompile(`^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$`)
+	tagPattern        = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
 )
 
-func ValidTemplateID(id string) bool { return buildIDPattern.MatchString(id) && !core.IsSnapshotID(id) }
-func ValidBuildID(id string) bool    { return buildIDPattern.MatchString(id) }
+func ValidTemplateID(id string) bool {
+	return templateIDPattern.MatchString(id) && !core.IsSnapshotID(id)
+}
+func ValidBuildID(id string) bool { return buildIDPattern.MatchString(id) }
 
 func canonicalPath(path string) bool {
 	return filepath.IsAbs(path) && path != "/" && filepath.Clean(path) == path && !strings.ContainsRune(path, 0)
@@ -85,11 +88,21 @@ func NormalizeConfigFieldsForWorker(c Config, liveSlots int) (Config, error) {
 	if !c.Enabled {
 		return c, nil
 	}
-	if c.Backend != "fake" && c.Backend != "firecracker" && !(c.Backend == "" && c.Builder != nil) {
-		return c, errors.New("template build backend must be firecracker or fake")
+	if c.Backend != "fake" && c.Backend != "firecracker" && c.Backend != "remote" && !(c.Backend == "" && c.Builder != nil) {
+		return c, errors.New("template build backend must be firecracker, remote or fake")
 	}
-	if !canonicalPath(c.WorkDir) {
+	if !(c.Backend == "remote" && c.WorkDir == "") && !canonicalPath(c.WorkDir) {
 		return c, errors.New("template build workDir must be an absolute canonical non-root path")
+	}
+	if c.Backend == "remote" {
+		if c.Remote == nil || c.Firecracker != nil || c.Builder != nil {
+			return c, errors.New("remote template builds require a remote pool and no local builder configuration")
+		}
+		if err := c.Remote.validate(); err != nil {
+			return c, err
+		}
+	} else if c.Remote != nil {
+		return c, errors.New("remote template builder pool requires the remote backend")
 	}
 	if err := c.Store.Validate(); err != nil {
 		return c, err

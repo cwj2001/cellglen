@@ -18,7 +18,11 @@ func TestBuildSpecValidation(t *testing.T) {
 	if err != nil || got.CPUCount != 1 || got.MemoryMB != 512 || got.DiskSizeMB != 1024 || got.Alias != base.TemplateID {
 		t.Fatalf("defaulted specification = %+v, %v", got, err)
 	}
-	for _, bad := range []string{"", "-flag", "a..b", "a.b", "a/b", "../escape", snapshotID, strings.Repeat("a", 65)} {
+	digestID := "tpl-" + strings.Repeat("a", 64)
+	if spec, err := ValidateSpec(BuildSpec{TemplateID: digestID, BaseImage: "alpine"}, Config{}); err != nil || spec.Alias != digestID || ValidBuildID(digestID) {
+		t.Fatalf("digest key must be a template ID and alias, but not a build ID: %v", err)
+	}
+	for _, bad := range []string{"", "-flag", "a..b", "a.b", "a/b", "../escape", snapshotID, strings.Repeat("a", 65), "tpl-" + strings.Repeat("A", 64), digestID + "a"} {
 		for _, spec := range []BuildSpec{{TemplateID: bad, BaseImage: "alpine"}, {TemplateID: "tpl", Alias: bad, BaseImage: "alpine"}} {
 			if spec.TemplateID == "tpl" && bad == "" {
 				continue

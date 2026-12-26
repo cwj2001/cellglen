@@ -47,6 +47,7 @@ Run 'cellglen <command> --help' for command usage, or '--help-advanced' for low-
 const helpAdvanced = `Usage: cellglen [--config FILE] [--profile NAME] [-o table|json|raw|jsonl] COMMAND
 
 Advanced & Protocol Commands (hidden from primary help; fully supported):
+  builder serve --config PATH  (remote KVM template builder)
   secret-sync --source ABS_DIR --destination ABS_DIR [--once]  (Kubernetes projected credentials)
   sandbox create-intent --request-file FILE [--receipt NEW_FILE]
   sandbox intent-get --request-file FILE | --descriptor DESCRIPTOR
@@ -1060,6 +1061,8 @@ func helpTextForCommand(cmd []string, advanced bool) string {
 		return upPrimaryHelp
 	case "serve":
 		return servePrimaryHelp
+	case "builder":
+		return builderHelp
 	case "secret-sync":
 		return secretSyncHelp
 	case "init":

@@ -439,6 +439,49 @@ func TestS3ArtifactStoreDoesNotExposeUncommittedUpload(t *testing.T) {
 	}
 }
 
+func TestArtifactStoreBuildFailureMarker(t *testing.T) {
+	for _, kind := range []string{"local", "s3"} {
+		t.Run(kind, func(t *testing.T) {
+			cfg := StoreConfig{}
+			if kind == "local" {
+				cfg.LocalDir = t.TempDir()
+			} else {
+				_, s3 := newArtifactS3Fixture(t)
+				cfg.S3 = &s3
+			}
+			ctx := t.Context()
+			store, err := OpenStore(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, source, archive := fixtureBundleUpload(t)
+			failed := m.BuildID + "-failed"
+			if err := store.(artifactFailureStore).markBuildFailed(ctx, m.TemplateID, failed); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.GetManifest(ctx, m.TemplateID, failed); !errors.Is(err, ErrNotFound) || !errors.Is(err, ErrBuildFailed) {
+				t.Fatalf("expected distinct miss for failed generation: %v", err)
+			}
+			if _, _, err := store.OpenBundle(ctx, m.TemplateID, failed); !errors.Is(err, ErrBuildFailed) {
+				t.Fatalf("failed generation can be opened: %v", err)
+			}
+			if err := store.Publish(ctx, m.TemplateID, m.BuildID, m, source); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.(artifactFailureStore).markBuildFailed(ctx, m.TemplateID, m.BuildID); !errors.Is(err, ErrConflict) {
+				t.Fatalf("failure marker can overwrite a committed archive: %v", err)
+			}
+			if err := store.Delete(ctx, m.TemplateID, failed); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.GetManifest(ctx, m.TemplateID, failed); !errors.Is(err, ErrNotFound) || errors.Is(err, ErrBuildFailed) {
+				t.Fatalf("deletion did not remove the failure marker: %v", err)
+			}
+			assertStoredBundle(t, store, m, archive)
+		})
+	}
+}
+
 func TestS3ArtifactStoreRejectsUnsafeConfigAndCredentials(t *testing.T) {
 	_, cfg := newArtifactS3Fixture(t)
 	for _, tc := range []struct {

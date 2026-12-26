@@ -29,7 +29,14 @@ type FirecrackerBuilder struct {
 	config    FirecrackerBuildConfig
 	slots     chan int
 	baseStore *BaseStore
+	driver    buildVMDriver
+	home      string
+
+	quarantined chan struct{}
+	quarantine  sync.Once
 }
+
+var errBuilderSlotCleanup = errors.New("Firecracker builder unavailable after slot cleanup failure")
 
 func builderSlots(cfg FirecrackerBuildConfig, slots int) (FirecrackerBuildConfig, error) {
 	if cfg.autoSlots {
@@ -83,7 +90,10 @@ func newFirecrackerBuilderInJail(cfg FirecrackerBuildConfig, jail firecracker.Ja
 			return nil, fmt.Errorf("reap Firecracker builder %s in slot %d: %w", entry.ID, entry.Slot, err)
 		}
 	}
-	b := &FirecrackerBuilder{config: cfg, slots: make(chan int, cfg.SlotMax-cfg.SlotMin+1)}
+	b := &FirecrackerBuilder{
+		config: cfg, slots: make(chan int, cfg.SlotMax-cfg.SlotMin+1), driver: driver, home: jail.Home,
+		quarantined: make(chan struct{}),
+	}
 	if cfg.BaseStoreDir != "" {
 		b.baseStore, err = OpenBaseStore(cfg.BaseStoreDir)
 		if err != nil {
@@ -149,6 +159,13 @@ func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf f
 		defer func() { b.slots <- slot }()
 	case <-ctx.Done():
 		return BuildArtifact{}, ctx.Err()
+	case <-b.quarantined:
+		return BuildArtifact{}, errBuilderSlotCleanup
+	}
+	select {
+	case <-b.quarantined:
+		return BuildArtifact{}, errBuilderSlotCleanup
+	default:
 	}
 	if err := ctx.Err(); err != nil {
 		return BuildArtifact{}, err
@@ -165,6 +182,14 @@ func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf f
 	return b.withBaseImage(ctx, req, func(path string) (BuildArtifact, error) {
 		o.BaseImageDiskPath = path
 		if err := fctemplate.Build(ctx, o); err != nil {
+			// Build joins its own VM/network cleanup before returning. Reap
+			// any residue still in this slot before making it available again.
+			if reapErr := b.reapSlot(slot); reapErr != nil {
+				// Never re-admit work to a builder whose slot could still
+				// own a VM. A restart checks/reaps slots before admission.
+				b.quarantine.Do(func() { close(b.quarantined) })
+				return BuildArtifact{}, errors.Join(err, errBuilderSlotCleanup, reapErr)
+			}
 			return BuildArtifact{}, err
 		}
 		m, err := fctemplate.Read(req.OutDir)
@@ -178,8 +203,57 @@ func (b *FirecrackerBuilder) Build(ctx context.Context, req BuildRequest, logf f
 	})
 }
 
-// Pin before the VM uses the image. After a successful build, Manager owns
-// this pin until publication fails or the published template is deleted.
+func (b *FirecrackerBuilder) reapSlot(slot int) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	entries, err := b.driver.ListEntries(ctx)
+	if err != nil {
+		return fmt.Errorf("list Firecracker builder VMs for cleanup: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.Slot == slot && fctemplate.IsBuilderVMID(entry.ID) {
+			if err := reapBuildVM(ctx, b.driver, b.home, b.config.Helper, entry); err != nil {
+				return fmt.Errorf("reap Firecracker builder VM: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func matchesBuildGeometry(spec BuildSpec, manifest BundleManifest) bool {
+	m := manifest.TemplateManifest
+	return m.VCPUs == spec.CPUCount && m.MemMiB == spec.MemoryMB && m.DiskSizeMB == spec.DiskSizeMB
+}
+
+func packAndPublishBuild(ctx context.Context, store ArtifactStore, spec BuildSpec, id, workspace string, artifact BuildArtifact) (BundleManifest, error) {
+	if err := ctx.Err(); err != nil {
+		return BundleManifest{}, err
+	}
+	actual := artifact.Manifest
+	if actual.VCPUs != spec.CPUCount || actual.MemMiB != spec.MemoryMB || actual.DiskSizeMB != spec.DiskSizeMB {
+		return BundleManifest{}, errors.New("built artifact geometry does not match the build specification")
+	}
+
+	bundlePath := filepath.Join(workspace, bundleObjectName)
+	bundle, err := os.OpenFile(bundlePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return BundleManifest{}, fmt.Errorf("create template bundle: %w", err)
+	}
+	manifest, packErr := PackBundle(ctx, spec.TemplateID, id, artifact.Dir, bundle)
+	if err := errors.Join(packErr, bundle.Close()); err != nil {
+		return BundleManifest{}, fmt.Errorf("pack template bundle: %w", err)
+	}
+	if manifest.TemplateManifest != actual {
+		return BundleManifest{}, errors.New("packed template manifest does not match the built artifact")
+	}
+	if err := store.Publish(ctx, spec.TemplateID, id, manifest, bundlePath); err != nil {
+		return BundleManifest{}, fmt.Errorf("publish template bundle: %w", err)
+	}
+	return manifest, nil
+}
+
+// Pin before the VM uses the image. After a successful build, the caller owns
+// this pin through publication (daemon) or template deletion (local Manager).
 func (b *FirecrackerBuilder) withBaseImage(ctx context.Context, req BuildRequest, build func(string) (BuildArtifact, error)) (artifact BuildArtifact, err error) {
 	if b.config.BaseImageDiskPath == "" {
 		return build("")
