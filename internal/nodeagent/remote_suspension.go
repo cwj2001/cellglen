@@ -86,15 +86,55 @@ func (a *Agent) retainSuspendedCapture(ctx context.Context, q command, i core.In
 	if err != nil {
 		return err
 	}
+
+	// The caller already reserved this SID in active before native proof.
+	// Recheck custody after the volume snapshot, without nesting either lock.
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	current, phase, err := a.journal.instance(i.ID)
-	if err != nil || phase != "suspension-pending" || !sameInstanceIdentity(current, i) || !current.CreatedAt.Equal(i.CreatedAt) || !current.ExpiresAt.Equal(i.ExpiresAt) || a.instanceExpired(current) || ctx.Err() != nil {
+	current := a.suspendedCaptureCurrentLocked(ctx, q, i, r, snapshot)
+	_, readErr := a.capturedCheckpointContext(ctx, snapshot.ID)
+	manager := a.volumeMgr
+	a.mu.Unlock()
+	if !current {
 		return errors.New("remote capture was cancelled or expired")
 	}
-	record, err := a.captureRecord(snapshot, &evidence)
+	fresh := errors.Is(readErr, sql.ErrNoRows)
+	if readErr != nil && !fresh {
+		return readErr
+	}
+	var observed *checkpointstore.WorkspaceLeases
+	var expected []ExpectedCaptureVolume
+	var object bool
+	if fresh {
+		expected, object, err = a.suspendedCaptureInventory(ctx, i.ID, r.Origin)
+		if err != nil {
+			return err
+		}
+		leases := checkpointstore.WorkspaceLeased
+		if len(expected) == 0 {
+			leases = a.captureWorkspaceLeases(ctx, i.ID, manager)
+		}
+		observed = &leases
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.suspendedCaptureCurrentLocked(ctx, q, i, r, snapshot) {
+		return errors.New("remote capture was cancelled or expired")
+	}
+	record, err := a.captureRecordWithLeases(ctx, snapshot, &evidence, observed)
 	if err != nil {
 		return err
+	}
+	if fresh {
+		record.ExpectedVolumes = expected
+		switch {
+		case len(expected) == 0:
+			record.VolumeState = captureVolumesFinal
+		case r.Origin != "paused" && r.VolumesSynced && object && a.relocatableVolumesEnabled():
+			record.VolumeState = captureVolumesPending
+		default:
+			record.VolumeState = captureVolumesLocal
+		}
 	}
 	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -108,6 +148,32 @@ func (a *Agent) retainSuspendedCapture(ctx context.Context, q command, i core.In
 		return errControllerNodeFenced
 	}
 	return tx.Commit()
+}
+
+func (a *Agent) suspendedCaptureCurrentLocked(ctx context.Context, q command, i core.Instance, r suspensionRecord, snapshot core.Snapshot) bool {
+	if a.closed || a.selfFenced.Load() || ctx.Err() != nil || !a.active[i.ID] {
+		return false
+	}
+	current, phase, err := a.journal.instanceContext(ctx, i.ID)
+	if err != nil || phase != "suspension-pending" || !sameInstanceIdentity(current, i) || !current.CreatedAt.Equal(i.CreatedAt) || !current.ExpiresAt.Equal(i.ExpiresAt) || a.instanceExpired(current) {
+		return false
+	}
+	authority, err := a.suspensionContext(ctx, i.ID)
+	if err != nil || authority.Key != q.Key || authority.Digest != digest(q) || authority.Origin != r.Origin ||
+		authority.FreezeKey != r.FreezeKey || authority.SnapshotID != r.SnapshotID || authority.VolumesSynced != r.VolumesSynced {
+		return false
+	}
+	actual, snapshotPhase, err := a.journal.snapshotContext(ctx, snapshot.ID)
+	if err != nil || (snapshotPhase != "starting" && snapshotPhase != "ready") ||
+		(actual.EngineRef != "" && actual.EngineRef != snapshot.EngineRef) {
+		return false
+	}
+	actual.EngineRef = snapshot.EngineRef
+	if !sameSnapshotIdentity(actual, snapshot) {
+		return false
+	}
+	var cancelled bool
+	return a.journal.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM cancellations WHERE id IN (?,?))", i.ID, snapshot.ID).Scan(&cancelled) == nil && !cancelled
 }
 
 func (a *Agent) remotePublication(i core.Instance, r suspensionRecord) (command, checkpointPublication, string, error) {
@@ -125,7 +191,7 @@ func (a *Agent) remotePublication(i core.Instance, r suspensionRecord) (command,
 		return q, record, phase, errors.New("remote publication authority differs from the accepted suspension")
 	}
 	snapshot, valid := a.suspensionSnapshotLocked(r, i)
-	if !valid || !checkpointSpecMatchesSnapshot(record.Captured.Spec, snapshot) {
+	if !valid || record.Captured.VolumeState == captureVolumesPending || !checkpointSpecMatchesSnapshot(record.Captured.Spec, snapshot) {
 		return q, record, phase, errors.New("remote publication source identity changed")
 	}
 	captured, err := a.capturedCheckpoint(r.SnapshotID)
@@ -201,10 +267,13 @@ func (a *Agent) advanceRemoteHibernate(ctx context.Context, q command, i core.In
 		return unknown()
 	}
 	if r.Remote.Receipt.Version == 0 {
-		if !a.remoteCaptureRecorded(i, r) {
+		if !a.remoteCaptureRecorded(ctx, i, r) {
 			if err := a.retainSuspendedCapture(ctx, q, i, r, backend); err != nil {
 				return unknown()
 			}
+		}
+		if err := a.finalizeSuspendedCaptureVolumes(ctx, i.ID, r.SnapshotID); err != nil {
+			return unknown()
 		}
 		if r.Stage != "remote-publish-intent" {
 			if !mutate || a.suspensionStage(ctx, q, i, &r, "remote-publish-intent") != nil {
@@ -265,13 +334,14 @@ func (a *Agent) advanceRemoteHibernate(ctx context.Context, q command, i core.In
 	return a.finishSuspension(ctx, q, i, r, "remote-hibernated", false)
 }
 
-func (a *Agent) remoteCaptureRecorded(i core.Instance, r suspensionRecord) bool {
+func (a *Agent) remoteCaptureRecorded(ctx context.Context, i core.Instance, r suspensionRecord) bool {
 	snapshot, valid := a.suspensionSnapshot(r, i)
 	if !valid {
 		return false
 	}
-	record, err := a.capturedCheckpoint(r.SnapshotID)
-	return err == nil && record.Evidence.Reference == snapshot.EngineRef && checkpointSpecMatchesSnapshot(record.Spec, snapshot)
+	record, err := a.capturedCheckpointContext(ctx, r.SnapshotID)
+	return err == nil && record.Evidence.Reference == snapshot.EngineRef && checkpointSpecMatchesSnapshot(record.Spec, snapshot) &&
+		a.authenticSuspensionCapture(ctx, snapshot, record)
 }
 
 // Retire only the local source. The committed remote archive is immutable and
@@ -642,7 +712,7 @@ func (a *Agent) advanceRemoteResume(ctx context.Context, q command, i core.Insta
 		}
 	}
 	if r.Stage == "restored" {
-		if !proveRunning() {
+		if !proveRunning() || a.clearResumedVolumePins(ctx, i.ID) != nil {
 			return unknown()
 		}
 		// The backing transfer clears Remote, so retain it for a failed unpin.

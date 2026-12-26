@@ -147,6 +147,7 @@ type command struct {
 	Audit           *EgressAuditQuery            `json:"egressAudit,omitempty"`
 	expiry          bool
 	startupCleanup  bool                         // Local only; the startup worker must not join its own teardown.
+	abandonedStart  bool                         // Local GC must not remove a start resumed after its scan.
 	demotion        bool                         // Local only; reject a stale tier observation before admission.
 	brokerAdmission *egressbroker.RouteAdmission // RAM-only, never part of the wire intent.
 
@@ -184,6 +185,9 @@ func validCommand(q command) bool {
 	if q.Create != nil && q.Create.AdoptCheckpointPin && q.Operation != "checkpointRestore" {
 		return false
 	}
+	if r := q.Create; r != nil && r.AdoptVolumeLeases && (q.Operation != "checkpointRestore" || r.Async || len(r.Volumes) != 0 || r.RestoreFidelity != "" || r.MinFidelity != "") {
+		return false
+	}
 	if q.Create != nil && q.Create.CheckpointAdmission != "" {
 		if q.Operation != "checkpointRestore" || (q.Create.CheckpointAdmission != CheckpointReplayOnly && q.Create.CheckpointAdmission != CheckpointStaticOnly) {
 			return false
@@ -203,7 +207,7 @@ func validCommand(q command) bool {
 	}
 	if q.CreateResult != nil {
 		expected := q.CreateResult.Expected
-		if q.Operation != "createResult" || expected != nil && (expected.AdoptCheckpointPin || expected.CheckpointAdmission != "" || expected.TemplateManifestSHA256 != "" && !validCheckpointDigest(expected.TemplateManifestSHA256) || !validTemplateStartup("create", expected)) {
+		if q.Operation != "createResult" || expected != nil && (expected.AdoptCheckpointPin || expected.AdoptVolumeLeases || expected.CheckpointAdmission != "" || expected.TemplateManifestSHA256 != "" && !validCheckpointDigest(expected.TemplateManifestSHA256) || !validTemplateStartup("create", expected)) {
 			return false
 		}
 	}
@@ -282,35 +286,36 @@ func validCommand(q command) bool {
 }
 
 type response struct {
-	Owner                  core.ExecutionOwner         `json:"owner"`
-	Code                   string                      `json:"code,omitempty"`
-	Pending                bool                        `json:"pending,omitempty"`
-	NativeStarted          bool                        `json:"nativeStarted,omitempty"`
-	CleanupConfirmed       bool                        `json:"cleanupComplete,omitempty"`
-	Info                   *NodeInfo                   `json:"info,omitempty"`
-	PlacementHint          *PlacementCapacityHint      `json:"placementHint,omitempty"`
-	Instance               *instanceDTO                `json:"instance,omitempty"`
-	Snapshot               *snapshotDTO                `json:"snapshot,omitempty"`
-	Instances              []instanceDTO               `json:"instances,omitempty"`
-	Snapshots              []snapshotDTO               `json:"snapshots,omitempty"`
-	NextCursor             string                      `json:"nextCursor,omitempty"`
-	Running                int                         `json:"running,omitempty"`
-	Complete               bool                        `json:"complete,omitempty"`
-	Reconcile              *ReconcileReport            `json:"reconcile,omitempty"`
-	Checkpoint             *checkpointstore.Receipt    `json:"checkpoint,omitempty"`
-	CheckpointInfo         *checkpointstore.Descriptor `json:"checkpointInfo,omitempty"`
-	CaptureEvidence        *worker.CheckpointCapture   `json:"captureEvidence,omitempty"`
-	CaptureRuntimeRequired bool                        `json:"captureRuntimeRequired,omitempty"`
-	Template               *TemplateInfo               `json:"template,omitempty"`
-	Templates              []TemplateInfo              `json:"templates,omitempty"`
-	StartupStage           string                      `json:"startupStage,omitempty"`
-	Diagnostic             *diagnostics.Node           `json:"diagnostic,omitempty"`
-	CreateResult           *createResultDTO            `json:"createResult,omitempty"`
-	Audit                  *EgressAuditResult          `json:"egressAudit,omitempty"`
-	VolumeSandboxID        string                      `json:"volumeSandboxID,omitempty"`
-	Volume                 *SandboxVolumeAttachment    `json:"volume,omitempty"`
-	Volumes                *[]SandboxVolumeAttachment  `json:"volumes,omitempty"`
-	VolumeDetached         string                      `json:"detached,omitempty"`
+	Owner                   core.ExecutionOwner         `json:"owner"`
+	Code                    string                      `json:"code,omitempty"`
+	Pending                 bool                        `json:"pending,omitempty"`
+	NativeStarted           bool                        `json:"nativeStarted,omitempty"`
+	CleanupConfirmed        bool                        `json:"cleanupComplete,omitempty"`
+	VolumesAbortedSuspended bool                        `json:"volumesAbortedSuspended,omitempty"`
+	Info                    *NodeInfo                   `json:"info,omitempty"`
+	PlacementHint           *PlacementCapacityHint      `json:"placementHint,omitempty"`
+	Instance                *instanceDTO                `json:"instance,omitempty"`
+	Snapshot                *snapshotDTO                `json:"snapshot,omitempty"`
+	Instances               []instanceDTO               `json:"instances,omitempty"`
+	Snapshots               []snapshotDTO               `json:"snapshots,omitempty"`
+	NextCursor              string                      `json:"nextCursor,omitempty"`
+	Running                 int                         `json:"running,omitempty"`
+	Complete                bool                        `json:"complete,omitempty"`
+	Reconcile               *ReconcileReport            `json:"reconcile,omitempty"`
+	Checkpoint              *checkpointstore.Receipt    `json:"checkpoint,omitempty"`
+	CheckpointInfo          *checkpointstore.Descriptor `json:"checkpointInfo,omitempty"`
+	CaptureEvidence         *worker.CheckpointCapture   `json:"captureEvidence,omitempty"`
+	CaptureRuntimeRequired  bool                        `json:"captureRuntimeRequired,omitempty"`
+	Template                *TemplateInfo               `json:"template,omitempty"`
+	Templates               []TemplateInfo              `json:"templates,omitempty"`
+	StartupStage            string                      `json:"startupStage,omitempty"`
+	Diagnostic              *diagnostics.Node           `json:"diagnostic,omitempty"`
+	CreateResult            *createResultDTO            `json:"createResult,omitempty"`
+	Audit                   *EgressAuditResult          `json:"egressAudit,omitempty"`
+	VolumeSandboxID         string                      `json:"volumeSandboxID,omitempty"`
+	Volume                  *SandboxVolumeAttachment    `json:"volume,omitempty"`
+	Volumes                 *[]SandboxVolumeAttachment  `json:"volumes,omitempty"`
+	VolumeDetached          string                      `json:"detached,omitempty"`
 
 	// Only planning and the final, owner-verified import response disclose a tier.
 	CheckpointPlan *checkpointstore.RestorePlan `json:"checkpointPlan,omitempty"`
@@ -320,6 +325,7 @@ type Error struct {
 	Pending                  bool
 	Started                  bool
 	Cleaned                  bool
+	VolumesAbortedSuspended  bool                   `json:"volumesAbortedSuspended,omitempty"`
 	StartupStage             string                 `json:"startupStage,omitempty"`
 	PlacementHint            *PlacementCapacityHint `json:"-"`
 	authenticatedDisposition bool
@@ -359,7 +365,7 @@ func remoteError(r response) error {
 	if r.Code == "" {
 		return nil
 	}
-	return &Error{Code: r.Code, Pending: r.Pending, Started: r.NativeStarted, Cleaned: r.CleanupConfirmed, StartupStage: safeStartupStage(r.StartupStage), PlacementHint: r.PlacementHint}
+	return &Error{Code: r.Code, Pending: r.Pending, Started: r.NativeStarted, Cleaned: r.CleanupConfirmed, VolumesAbortedSuspended: r.VolumesAbortedSuspended, StartupStage: safeStartupStage(r.StartupStage), PlacementHint: r.PlacementHint}
 }
 func pending() response {
 	return response{Code: "operation_pending", Pending: true, NativeStarted: true}

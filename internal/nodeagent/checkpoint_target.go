@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 )
 
 // A shared restore reserves its TARGET SID before artifact mutation, without
@@ -32,11 +34,10 @@ func (a *Agent) checkpointTargetAllows(q command) (bool, error) {
 	if record.TargetSID != q.Create.ID {
 		// Reusing a full imported capture preserves ordinary local restore.
 		// A cold artifact is only authorized for its exact original target.
-		return record.RestoreRequest.RestoreFidelity == "", nil
+		return record.RestoreRequest.RestoreFidelity == "" && record.Spec.WorkspaceLeases != checkpointstore.WorkspaceLeased, nil
 	}
 	if q.Operation != "restore" || q.ID != record.ID {
 		return false, nil
 	}
-	expected := command{Operation: "restore", ID: record.ID, Key: "restore:" + record.RestoreRequest.OperationID, Create: &record.RestoreRequest}
-	return digest(q) == digest(expected), nil
+	return digest(q) == digest(record.restoreCommand()), nil
 }

@@ -418,7 +418,19 @@ func (a *Agent) releaseFencedVolumeSet(ctx context.Context, id string, absent bo
 	for n := range set.bindings {
 		set.bindings[n].abort = true
 	}
-	return absent && a.releaseVolumeSetLocked(ctx, id, set, volumeRelease{abort: true}) == nil
+	if !absent {
+		return false
+	}
+	// The first kill is not an absence proof. Only this post-join pass
+	// can return a receiver's pre-ready leases to suspended custody.
+	record, aborted, err := a.preReadyAdoption(ctx, id)
+	if err != nil || aborted {
+		return err == nil
+	}
+	if record.ID != "" {
+		return a.abortAdoptedVolumesLocked(ctx, record, set, set.manager) == nil
+	}
+	return a.releaseVolumeSetLocked(ctx, id, set, volumeRelease{abort: true}) == nil
 }
 
 func (a *Agent) queueFencedCancellation(ctx context.Context, id string) bool {
@@ -500,10 +512,18 @@ func (a *Agent) killFencedSandbox(ctx context.Context, id string) {
 	nativeErr := a.engine.Remove(ctx, i)
 	var volumeErr error
 	if nativeErr == nil {
+		// A startup still in its native call can appear after this Remove.
+		// Its own settlement or the joined second removal owns image cleanup.
+		a.mu.Lock()
+		starting := a.starts.byID[id] != nil
+		a.mu.Unlock()
+		if starting {
+			return
+		}
 		// Bound catalog cleanup independently so it cannot delay native death.
 		// The cancellation reaper can settle a pending detach.
 		abortCtx, cancelAbort := context.WithTimeout(ctx, volumeRenewalAttemptTimeout)
-		volumeErr = a.releaseSandboxVolumes(abortCtx, id, false, true)
+		_, volumeErr = a.releaseStoppedVolumes(abortCtx, id, volumeRelease{abort: true})
 		cancelAbort()
 	}
 	if nativeErr != nil || volumeErr != nil {

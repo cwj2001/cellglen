@@ -363,6 +363,18 @@ func (a *Agent) reconcileWitness(ctx context.Context, q command, w completionWit
 		if a.instanceExpired(out.Instance.core()) {
 			return "canonical_lease_expired"
 		}
+		if q.Operation == "restore" {
+			var payload []byte
+			importErr := tx.QueryRow("SELECT payload FROM checkpoint_imports WHERE id=? AND target_sid=?", q.ID, w.Entity).Scan(&payload)
+			if importErr == nil {
+				var record checkpointImport
+				if json.Unmarshal(payload, &record) != nil || record.RestoreRequest.AdoptVolumeLeases && a.commitReadyAdoption(tx, record) != nil {
+					return "volume_adoption_unproven"
+				}
+			} else if !errors.Is(importErr, sql.ErrNoRows) {
+				return "journal_unavailable"
+			}
+		}
 		raw, _ := json.Marshal(out.Instance)
 		_, err = tx.Exec("UPDATE bindings SET payload=?,phase='ready' WHERE id=?", raw, w.Entity)
 		if err == nil {

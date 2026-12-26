@@ -278,6 +278,11 @@ func (req *CreateRequest) sharedMountPathsAvailable() bool {
 // Only their source is supplied by the pinned in-memory step catalog.
 func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestore) (result response) {
 	defer scrubCommandSecrets(&q)
+	if q.Operation == "checkpointRestore" && q.Create != nil && q.Create.AdoptVolumeLeases {
+		defer func() {
+			result = a.adoptionDisposition(q, result)
+		}()
+	}
 	if exporter := a.runtimePolicy.otlp.Load(); exporter != nil {
 		var span observability.Span
 		ctx, span = traceCommand(exporter, ctx, q.Operation)
@@ -313,6 +318,9 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			return refused("invalid_request")
 		}
 		q.Create = req
+	}
+	if r := q.Create; q.Operation == "checkpointRestore" && r != nil && r.AdoptVolumeLeases && (r.RestoreFidelity != "" || r.MinFidelity != "") {
+		return refused("checkpoint_incompatible")
 	}
 	if !validCommand(q) {
 		return refused("invalid_request")
@@ -575,6 +583,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			a.mu.Unlock()
 			return out
 		}
+		if q.Operation == "restore" && ctx.Value(volumeAdoptionKey{}) != nil && oldPhase == "pending" {
+			a.mu.Unlock()
+			return a.resumeAdoptionStart(ctx, q)
+		}
 		if q.Operation != "remove" && q.Operation != "removeSnapshot" {
 			var out response
 			if json.Unmarshal(oldResult, &out) != nil {
@@ -770,6 +782,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			} else if !errors.Is(importErr, sql.ErrNoRows) {
 				a.mu.Unlock()
 				return pending()
+			}
+			if !checks.memoryVolumeRestoreAllowed(ctx, s.ID, req.ID, imported) {
+				a.mu.Unlock()
+				return refused("checkpoint_incompatible")
 			}
 			if (req.StorageMode != "" && req.StorageMode != source.StorageMode) || (req.StorageBindingID != "" && req.StorageBindingID != source.StorageBindingID) {
 				a.mu.Unlock()
@@ -1027,6 +1043,13 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		} else {
 			demand = a.startupDemand(tpl)
 		}
+		if imported != nil && imported.RestoreRequest.AdoptVolumeLeases {
+			r, _ := ctx.Value(volumeAdoptionKey{}).(*volumeAdoptionReservation)
+			if r == nil || r.manager != a.volumeMgr || r.id != req.ID {
+				a.mu.Unlock()
+				return pending()
+			}
+		}
 		if len(req.Volumes) > 0 && (volumeMgr != a.volumeMgr || a.starts.volumesReserved(req.Volumes)) {
 			a.mu.Unlock()
 			return refused("volumes_unavailable")
@@ -1173,6 +1196,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				return response{}
 			}
 			defer a.observeOperation(observability.OpDelete, time.Now(), &result)
+		}
+		if q.abandonedStart && (phase != "starting" || a.active[i.ID]) {
+			a.mu.Unlock()
+			return pending()
 		}
 		if q.Operation == "remove" && phase == "queued" {
 			code := "instance_cancelled"
@@ -1597,6 +1624,7 @@ type admittedOperation struct {
 // exactly one invocation of this native execution and settlement path.
 func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s core.Snapshot, op admittedOperation) response {
 	storage, imported, validatedDynamicCreds := op.storage, op.imported, op.credentials
+	adoptedVolumes := imported != nil && imported.RestoreRequest.AdoptVolumeLeases
 	phase, accepted := op.phase, op.accepted
 	j := a.journal
 	sid := i.ID
@@ -1635,7 +1663,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	captureRuntimeRequired := false
 	var lifecycle core.LifecycleResult
 	var readyAt time.Time
-	var attached, dispatched bool
+	var attached, dispatched, abortedAdoption bool
 	switch q.Operation {
 	case "create", "restore":
 		if run.Err() != nil {
@@ -1665,7 +1693,17 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		if len(q.Create.SharedDirs) != 0 {
 			run = worker.WithSharedDirMounts(run, q.Create.SharedDirs)
 		}
-		if len(q.Create.Volumes) > 0 {
+		if adoptedVolumes {
+			r, _ := run.Value(volumeAdoptionKey{}).(*volumeAdoptionReservation)
+			if q.Operation != "restore" || r == nil || r.id != i.ID || imported.TargetSID != i.ID || imported.RestoreRequest.RestoreFidelity != "" || q.Create.Async || len(q.Create.Volumes) != 0 {
+				err = errors.New("invalid checkpoint volume adoption")
+				break
+			}
+			run, err = a.adoptRelocatedVolumes(run, *imported, r.manager)
+			if err != nil {
+				break
+			}
+		} else if len(q.Create.Volumes) > 0 {
 			drives, attachErr := a.AttachSandboxVolumes(run, i.ID, q.Create.Volumes)
 			if attachErr != nil {
 				err = attachErr
@@ -1701,6 +1739,12 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				if openErr != nil {
 					err = openErr
 					break
+				}
+				if adoptedVolumes {
+					if err = a.authorizeAdoption(restore, *imported); err != nil {
+						a.finishRangeRestore(i.ID, reader, err)
+						break
+					}
 				}
 				dispatched = true
 				lifecycle, err = backend.RestoreCheckpoint(restore, i, storage, s, imported.Spec.Runtime)
@@ -1742,7 +1786,8 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			a.closeRemoteRangeReader(i.ID)
 			a.forgetBalloon(i.ID)
 			a.retireSandboxBrokerSession(i.ID)
-			err = errors.Join(a.DetachSandboxVolumes(run, i.ID), a.purgeSteps(run, i.ID))
+			abortedAdoption, err = a.releaseStoppedVolumes(run, i.ID, volumeRelease{})
+			err = errors.Join(err, a.purgeSteps(run, i.ID))
 		}
 		if err == nil {
 			err = a.removeSuspensionArtifacts(run, i.ID)
@@ -1752,7 +1797,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		if f, ok := a.engine.(suspensionWitnessBackend); ok && err == nil {
 			err = f.ForgetSuspension(run, i)
 		}
-		if err == nil {
+		if err == nil && !abortedAdoption {
 			err = a.releaseCheckpointPin(run, i.ID)
 		}
 	case "removeSnapshot":
@@ -1813,12 +1858,26 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			}
 		}
 	}
-	if starting && err != nil && (!dispatched || q.Create.Async || len(q.Create.Volumes) != 0 || imported != nil && a.cfg.EnableRangeUFFDRestore) {
+	if starting && err != nil && (!dispatched || adoptedVolumes || q.Create.Async || len(q.Create.Volumes) != 0 || imported != nil && a.cfg.EnableRangeUFFDRestore) {
 		if !dispatched {
 			out = refused("execution_failed")
 			if err == errStartupExpired {
 				out.Code = "expired"
 			}
+		}
+		if adoptedVolumes {
+			// A missing native-start bit is not evidence of absence once
+			// dispatch was authorized. Unknown effects keep renewing leases.
+			// After a node fence the joined native teardown owns any
+			// dispatched restore, even if its original call reports cleanup.
+			if !dispatched || out.CleanupConfirmed && !a.selfFenced.Load() {
+				cleanup, stop := context.WithTimeout(context.Background(), time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+				abortErr := a.abortAdoptedVolumes(cleanup, *imported)
+				stop()
+				out.VolumesAbortedSuspended = abortErr == nil
+			}
+			out.NativeStarted = true
+			out.CleanupConfirmed, out.Pending = out.VolumesAbortedSuspended, !out.VolumesAbortedSuspended
 		}
 		if attached && (out.CleanupConfirmed || !out.NativeStarted) {
 			if a.releaseSandboxVolumes(run, i.ID, false, !out.NativeStarted) != nil {
@@ -1829,7 +1888,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	if starting && dispatched && a.selfFenced.Load() {
 		out = pending()
 	}
-	if imported != nil && q.Operation == "restore" && out.CleanupConfirmed && a.releaseCheckpointPin(run, i.ID) != nil {
+	if imported != nil && !adoptedVolumes && q.Operation == "restore" && out.CleanupConfirmed && a.releaseCheckpointPin(run, i.ID) != nil {
 		a.mu.Lock()
 		a.queueCancellation(i.ID, "instance")
 		a.mu.Unlock()
@@ -1950,6 +2009,11 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 					phase = "cancelling"
 					out = pending()
 				}
+				if adoptedVolumes && !cancelled {
+					if dbErr = a.commitReadyAdoption(tx, *imported); dbErr != nil {
+						return dbErr
+					}
+				}
 				_, dbErr = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", bindingPayload, phase, i.ID)
 				if dbErr == nil {
 					_, dbErr = tx.Exec("INSERT INTO deadlines VALUES(?,?) ON CONFLICT(id) DO UPDATE SET expires=excluded.expires", i.ID, i.ExpiresAt.UnixNano())
@@ -1967,7 +2031,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 						_, dbErr = tx.Exec("INSERT INTO cancellations VALUES(?,'snapshot') ON CONFLICT(id) DO NOTHING", s.ID)
 					}
 				}
-			} else if q.Create.Async || bounded {
+			} else if q.Create.Async || bounded || adoptedVolumes {
 				// Unknown native effects retain custody until ordinary removal
 				// proves cleanup. An expired bounded boot never becomes ready.
 				dbErr = markCancelling(tx, i.ID, "instance")
@@ -2054,7 +2118,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			_, dbErr = tx.Exec("UPDATE operations SET phase='done',result=? WHERE key=?", raw, q.Key)
 		} else if dbErr == nil {
 			raw, _ := json.Marshal(out)
-			_, dbErr = tx.Exec("UPDATE operations SET result=? WHERE key=?", raw, q.Key)
+			// A concurrent fence may have changed the delivery to pending
+			// after the adoption abort durably settled its rollback proof.
+			_, dbErr = tx.Exec("UPDATE operations SET result=? WHERE key=? AND phase!='done'", raw, q.Key)
 		}
 		return dbErr
 	}

@@ -507,6 +507,7 @@ func (a *Agent) cacheInfoEnvelope() {
 	if a.checkpoints != nil {
 		_, info.RemoteHibernate = a.engine.(worker.RemoteSuspensionEngine)
 	}
+	info.SupportsRelocatableVolumes = a.relocatableVolumesEnabled()
 	templates := a.catalogSnap.Load()
 	hasCatalog := a.hasCatalog
 	if templates != nil {

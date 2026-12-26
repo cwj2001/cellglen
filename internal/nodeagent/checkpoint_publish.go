@@ -215,6 +215,10 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 			a.mu.Unlock()
 			return refused("operation_conflict")
 		}
+		if record.Captured.VolumeState == captureVolumesPending {
+			a.mu.Unlock()
+			return refused("checkpoint_not_finalized")
+		}
 		if phase == "done" {
 			a.mu.Unlock()
 			if !checkpointstore.ValidReceiptVersion(record.Receipt.Version) || record.Receipt.ID != record.ID || !validCheckpointDigest(record.Receipt.ManifestSHA256) {
@@ -250,6 +254,10 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 		if proofErr != nil || captured.Evidence.Reference != snapshot.EngineRef || !checkpointSpecMatchesSnapshot(captured.Spec, snapshot) {
 			a.mu.Unlock()
 			return refused("checkpoint_runtime_unproven")
+		}
+		if captured.VolumeState == captureVolumesPending {
+			a.mu.Unlock()
+			return refused("checkpoint_not_finalized")
 		}
 		pubID := "c" + digestPayload([]byte(a.cfg.ID+"\x00"+a.Incarnation()+"\x00"+key))
 		if a.resources.DiskQuotaEnabled() {

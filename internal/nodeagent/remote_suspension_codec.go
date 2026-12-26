@@ -67,6 +67,7 @@ func decodeSuspensionAuthority(raw []byte) (suspensionRecord, error) {
 		Format              json.RawMessage `json:"format"`
 		PreviousKey         json.RawMessage `json:"previousKey"`
 		SealedDynamicRoutes json.RawMessage `json:"sealedDynamicRoutes"`
+		VolumesSynced       json.RawMessage `json:"volumesSynced"`
 	}
 	bad := func() (suspensionRecord, error) {
 		return suspensionRecord{}, errors.New("invalid suspension authority")
@@ -90,6 +91,12 @@ func decodeSuspensionAuthority(raw []byte) (suspensionRecord, error) {
 		operation, subject, ok := suspensionAuthorityKey(r.PreviousKey)
 		_, currentSubject, currentOK := suspensionAuthorityKey(r.Key)
 		if !ok || !currentOK || operation != "resume" || subject != currentSubject || r.PreviousKey == r.Key {
+			return bad()
+		}
+	}
+	if b := encoded.VolumesSynced; len(b) != 0 {
+		if bytes.Equal(bytes.TrimSpace(b), []byte("null")) || json.Unmarshal(b, &r.VolumesSynced) != nil ||
+			(r.VolumesSynced && r.Origin == "paused") {
 			return bad()
 		}
 	}
