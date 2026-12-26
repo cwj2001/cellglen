@@ -5,6 +5,8 @@ import (
 	"errors"
 	"path"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -31,17 +33,26 @@ func HostSharedFSUDSPath(home, vmID string) (string, error) {
 	return socket, nil
 }
 
-// SharedDirMountSpec is a host-admitted grant. Only Name, GuestPath and
-// ReadOnly are sent to the guest; SubPath selects the host-side directory.
+// SharedDirMountSpec grants one mount of a named export. SubPath selects
+// the host-side pin and is never sent to the guest.
 type SharedDirMountSpec struct {
 	Name      string `json:"name"`
+	MountID   string `json:"mountID,omitempty"`
 	GuestPath string `json:"guestPath"`
 	ReadOnly  bool   `json:"readOnly"`
 	SubPath   string `json:"subPath,omitempty"` // Empty selects the export root.
 }
 
+// GrantKey identifies this mount in Hello, including legacy name-only grants.
+func (s SharedDirMountSpec) GrantKey() string {
+	if s.MountID != "" {
+		return s.MountID
+	}
+	return s.Name
+}
+
 func (s *SharedDirMountSpec) UnmarshalJSON(data []byte) error {
-	if _, err := objectFields(data, "name", "guestPath", "readOnly", "subPath"); err != nil {
+	if _, err := objectFields(data, "name", "mountID", "guestPath", "readOnly", "subPath"); err != nil {
 		return err
 	}
 	type mountSpec SharedDirMountSpec
@@ -49,10 +60,21 @@ func (s *SharedDirMountSpec) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
-	if !validSharedDirSubPath(decoded.SubPath) {
+	spec := SharedDirMountSpec(decoded)
+	if err := spec.validateScope(); err != nil {
+		return err
+	}
+	*s = spec
+	return nil
+}
+
+func (s SharedDirMountSpec) validateScope() error {
+	if s.MountID != "" && !validID.MatchString(s.MountID) {
+		return errors.New("invalid shared directory mount ID")
+	}
+	if !validSharedDirSubPath(s.SubPath) {
 		return errors.New("invalid shared directory subpath")
 	}
-	*s = SharedDirMountSpec(decoded)
 	return nil
 }
 
@@ -99,7 +121,65 @@ func validSharedDirSubPath(p string) bool {
 	return true
 }
 
+// NormalizeSharedDirMounts assigns missing IDs for repeated exports at
+// admission, then validates the host grants. It never mutates the input.
+func NormalizeSharedDirMounts(specs []SharedDirMountSpec) ([]SharedDirMountSpec, error) {
+	if len(specs) > 1 && len(specs) <= MaxSharedDirMounts {
+		counts := make(map[string]int, len(specs))
+		reserved := make(map[string]bool, len(specs))
+		for _, s := range specs {
+			counts[s.Name]++
+			reserved[s.GrantKey()] = true
+		}
+		// Reserve even later keys before assigning IDs in request order.
+		next := 1
+		var normalized []SharedDirMountSpec
+		for i, s := range specs {
+			if s.MountID != "" || counts[s.Name] == 1 {
+				continue
+			}
+			if normalized == nil {
+				normalized = slices.Clone(specs)
+			}
+			for {
+				id := "m" + strconv.Itoa(next)
+				next++
+				if !reserved[id] {
+					normalized[i].MountID = id
+					break
+				}
+			}
+		}
+		if normalized != nil {
+			specs = normalized
+		}
+	}
+	if err := ValidateSharedDirMounts(specs); err != nil {
+		return nil, err
+	}
+	return specs, nil
+}
+
+// ValidateSharedDirMounts checks host grants without changing their identity.
 func ValidateSharedDirMounts(specs []SharedDirMountSpec) error {
+	return validateSharedDirMounts(specs, false)
+}
+
+// ValidateGuestSharedDirMounts checks the redacted bootstrap projection.
+// Only the host has the subpaths needed to check export scope overlap.
+func ValidateGuestSharedDirMounts(specs []SharedDirMountSpec) error {
+	return validateSharedDirMounts(specs, true)
+}
+
+func sharedDirAncestor(parent, child string) bool {
+	if parent == "" { // The export root contains every nonempty subpath.
+		return child != ""
+	}
+	rest, ok := strings.CutPrefix(child, parent)
+	return ok && strings.HasPrefix(rest, "/")
+}
+
+func validateSharedDirMounts(specs []SharedDirMountSpec, guest bool) error {
 	if len(specs) > MaxSharedDirMounts {
 		return errors.New("too many shared directories")
 	}
@@ -107,8 +187,11 @@ func ValidateSharedDirMounts(specs []SharedDirMountSpec) error {
 		if !ValidSharedDirName(s.Name) || !canonicalSharedPath(s.GuestPath) {
 			return errors.New("invalid shared directory name or mount path")
 		}
-		if !validSharedDirSubPath(s.SubPath) {
-			return errors.New("invalid shared directory subpath")
+		if err := s.validateScope(); err != nil {
+			return err
+		}
+		if guest && s.SubPath != "" {
+			return errors.New("unexpected shared directory subpath in guest mount")
 		}
 		first, _, _ := strings.Cut(s.GuestPath[1:], "/")
 		switch first {
@@ -116,10 +199,21 @@ func ValidateSharedDirMounts(specs []SharedDirMountSpec) error {
 			return errors.New("reserved shared directory mount path")
 		}
 		for _, prev := range specs[:i] {
-			// Hello selects a single grant by name; two policies for the same
-			// name would make read-only enforcement ambiguous.
-			if prev.Name == s.Name || prev.GuestPath == s.GuestPath || strings.HasPrefix(s.GuestPath, prev.GuestPath+"/") || strings.HasPrefix(prev.GuestPath, s.GuestPath+"/") {
-				return errors.New("duplicate export or overlapping shared directories")
+			if prev.GrantKey() == s.GrantKey() {
+				return errors.New("duplicate shared directory grant key")
+			}
+			if prev.GuestPath == s.GuestPath || sharedDirAncestor(prev.GuestPath, s.GuestPath) || sharedDirAncestor(s.GuestPath, prev.GuestPath) {
+				return errors.New("overlapping shared directory mount paths")
+			}
+			if guest || prev.Name != s.Name {
+				continue
+			}
+			if prev.SubPath == s.SubPath {
+				return errors.New("duplicate shared directory subpath")
+			}
+			if !prev.ReadOnly && sharedDirAncestor(prev.SubPath, s.SubPath) ||
+				!s.ReadOnly && sharedDirAncestor(s.SubPath, prev.SubPath) {
+				return errors.New("nested shared directory subpaths require a read-only parent")
 			}
 		}
 	}
