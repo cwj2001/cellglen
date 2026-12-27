@@ -43,6 +43,7 @@ func TestDoctorMemoryPoolReserve(t *testing.T) {
 		{"MemTotal: 4681728 kB\n", "fail", "--memory-pool-mb 476"},
 		{"MemTotal: 4194304 kB\n", "fail", "Add RAM"},
 		{"MemTotal: 9000 MB\n", "warn", ""},
+		{"MemTotal: 8388608 kB\nMemTotal: 8388608 kB\n", "warn", ""},
 	} {
 		total := readMemTotal(func(string) ([]byte, error) { return []byte(tc.meminfo), nil })
 		check := checkDoctorMemoryPool(4096<<20, 256, total)

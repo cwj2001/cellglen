@@ -60,6 +60,42 @@ func (s *Server) wireEmbeddedEvents(service nodeagent.Service) {
 	}
 }
 
+func (s *Server) localNodeConfig(cfg core.NodeConfig) nodeagent.Config {
+	nodeResources := s.cfg.NodeResources
+	nodeResources.AllowCrashRebootRebind = true
+	local := nodeagent.Config{
+		ID:                         cfg.ID,
+		StateDir:                   filepath.Join(s.cfg.DataDir, "execution"),
+		ClusterID:                  s.cfg.ClusterID,
+		ControllerIdentity:         s.cfg.ControllerIdentity,
+		TemplateID:                 cfg.TemplateID,
+		Worker:                     s.cfg.Worker,
+		NodeResources:              nodeResources,
+		Conditions:                 s.cfg.Conditions,
+		SandboxMetrics:             s.cfg.SandboxMetrics,
+		CheckpointStore:            s.cfg.CheckpointStore,
+		EgressBroker:               s.cfg.EgressBroker,
+		StreamCredentialProvider:   embeddedBrokerCredentials{s},
+		StorageBindings:            s.cfg.StorageBindings,
+		PortMin:                    cfg.PortMin,
+		PortMax:                    cfg.PortMax,
+		HTTPPorts:                  s.cfg.HTTPPorts,
+		PublicAppPorts:             s.cfg.PublicAppPorts,
+		MaxInstances:               cfg.MaxInstances,
+		MaxAsyncQueued:             s.cfg.MaxAsyncQueued,
+		MaxSnapshots:               s.cfg.MaxSnapshots,
+		MaxConcurrentGuestRequests: s.cfg.MaxConcurrentGuestRequests,
+		AutoPauseRetentionSeconds:  s.cfg.AutoPauseRetentionSeconds,
+	}
+	if s.volumes != nil {
+		local.Volumes = &nodeagent.VolumeNodeConfig{Manager: s.volumes.manager}
+	}
+	if build := s.cfg.TemplateBuild; build != nil && build.Enabled {
+		local.TemplateStore = &build.Store
+	}
+	return local
+}
+
 func (s *Server) configureExecution(ctx context.Context) error {
 	if len(s.cfg.Nodes) != 0 {
 		if err := s.joinDirectory(ctx); err != nil {
@@ -85,9 +121,8 @@ func (s *Server) configureExecution(ctx context.Context) error {
 		}
 		var service nodeagent.Service
 		if cfg.Address == "" {
-			nodeResources := s.cfg.NodeResources
-			nodeResources.AllowCrashRebootRebind = true
-			resources, e := worker.NewNodeResources(nodeResources)
+			local := s.localNodeConfig(cfg)
+			resources, e := worker.NewNodeResources(local.NodeResources)
 			if e != nil {
 				return e
 			}
@@ -96,34 +131,7 @@ func (s *Server) configureExecution(ctx context.Context) error {
 				resources.Close()
 				return e
 			}
-			local := nodeagent.Config{
-				ID:                         cfg.ID,
-				StateDir:                   filepath.Join(s.cfg.DataDir, "execution"),
-				ClusterID:                  cluster,
-				ControllerIdentity:         s.cfg.ControllerIdentity,
-				TemplateID:                 cfg.TemplateID,
-				Worker:                     s.cfg.Worker,
-				NodeResources:              nodeResources,
-				SandboxMetrics:             s.cfg.SandboxMetrics,
-				CheckpointStore:            s.cfg.CheckpointStore,
-				EgressBroker:               s.cfg.EgressBroker,
-				StreamCredentialProvider:   embeddedBrokerCredentials{s},
-				StorageBindings:            s.cfg.StorageBindings,
-				PortMin:                    cfg.PortMin,
-				PortMax:                    cfg.PortMax,
-				HTTPPorts:                  s.cfg.HTTPPorts,
-				PublicAppPorts:             s.cfg.PublicAppPorts,
-				MaxInstances:               cfg.MaxInstances,
-				MaxAsyncQueued:             s.cfg.MaxAsyncQueued,
-				MaxSnapshots:               s.cfg.MaxSnapshots,
-				MaxConcurrentGuestRequests: s.cfg.MaxConcurrentGuestRequests,
-				AutoPauseRetentionSeconds:  s.cfg.AutoPauseRetentionSeconds,
-			}
-			if s.volumes != nil {
-				local.Volumes = &nodeagent.VolumeNodeConfig{Manager: s.volumes.manager}
-			}
 			if build := s.cfg.TemplateBuild; build != nil && build.Enabled {
-				local.TemplateStore = &build.Store
 				if fc := build.Firecracker; build.Backend == "firecracker" && build.Builder == nil && fc != nil {
 					if err := engine.ReserveBuildSlots(fc.SlotMin, fc.SlotMax); err != nil {
 						return errors.Join(err, engine.CloseSharedFS(), resources.Close())
@@ -560,7 +568,7 @@ func SummarizeNodeConditions(conditions []NodeConditionSignal) []NodeConditionSi
 			continue
 		}
 		switch c.Reason {
-		case "KVMDeviceUnavailable", "MemoryLimitShrank", "PSIMemoryHigh", "HighMemoryUtilization",
+		case "KVMDeviceUnavailable", "MemoryLimitShrank", "PSIMemoryHigh", "HighMemoryUtilization", "HighPhysicalMemoryUtilization",
 			"DiskLimitShrank", "HighDiskUtilization", "EgressHelperFenced", "HelperProbeFailed", "HelperBinaryUnavailable",
 			nodeagent.TemplateArtifactsInvalid:
 		default:

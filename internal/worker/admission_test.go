@@ -34,7 +34,7 @@ func (r *numericResources) validate(id RunIdentity, executable string) (executab
 func (r *numericResources) sample(now time.Time, starting map[string]*startingRun) resourceFrame {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	frame := resourceFrame{at: now, capacity: 4000, memory: r.available, memoryTotal: r.total}
+	frame := resourceFrame{at: now, capacity: 4000, memoryEnvelope: memoryEnvelope{memory: r.available, memoryTotal: r.total}}
 	if r.stale {
 		frame.at = now.Add(-time.Second)
 	}

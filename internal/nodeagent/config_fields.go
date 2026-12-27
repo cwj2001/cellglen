@@ -41,6 +41,16 @@ func (c Config) validateTelemetry() error {
 	return nil
 }
 
+// Validate checks the condition options without probing devices. A nil config
+// selects the physical-pressure defaults; a non-nil config uses explicit thresholds.
+func (p *NodeConditionConfig) Validate() error {
+	if p != nil && (!(0 <= p.MemoryPressurePercent && p.MemoryPressurePercent <= 100 &&
+		0 <= p.DiskPressurePercent && p.DiskPressurePercent <= 100) || strings.ContainsRune(p.KVMDevicePath, 0)) {
+		return errors.New("invalid node conditions configuration")
+	}
+	return nil
+}
+
 // NormalizeConfigFields applies node defaults and validates configuration fields
 // without opening transports, journals, storage credentials or engine resources.
 func NormalizeConfigFields(c Config, local bool) (Config, error) {
@@ -181,10 +191,8 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 	if len(c.DynamicRulesKey) != 0 && len(c.DynamicRulesKey) != egressbroker.RulesEnvelopeKeySize {
 		return c, errors.New("invalid dynamic rules key size")
 	}
-	if p := c.Conditions; p != nil {
-		if !(0 <= p.MemoryPressurePercent && p.MemoryPressurePercent <= 100 && 0 <= p.DiskPressurePercent && p.DiskPressurePercent <= 100) || strings.ContainsRune(p.KVMDevicePath, 0) {
-			return c, errors.New("invalid node conditions configuration")
-		}
+	if err := c.Conditions.Validate(); err != nil {
+		return c, err
 	}
 	if s := c.EventSink; s != nil {
 		if s.JSONLPath != "" && s.HTTPEndpoint != "" {

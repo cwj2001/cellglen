@@ -125,6 +125,41 @@ func TestDecodeJailConfigRuntimeSettings(t *testing.T) {
 	}
 }
 
+func TestJailConfigVMMOOMScoreAdj(t *testing.T) {
+	legacy, err := json.Marshal(policyConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode := func(fields string) (JailConfig, error) {
+		return DecodeJailConfig(append(append(slices.Clone(legacy[:len(legacy)-1]), fields...), '}'))
+	}
+	for _, tc := range []struct {
+		name, fields string
+		want         int
+	}{
+		{"omitted", "", 500},
+		{"zero", `,"vmmOOMScoreAdj":0`, 0},
+		{"explicit default", `,"vmmOOMScoreAdj":500`, 500},
+		{"maximum", `,"vmmOOMScoreAdj":1000`, 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := decode(tc.fields)
+			if err != nil || cfg.EffectiveVMMOOMScoreAdj() != tc.want || (cfg.VMMOOMScoreAdj == nil) != (tc.fields == "") {
+				t.Fatalf("decoded score: got %v, effective %d, err %v; want %d", cfg.VMMOOMScoreAdj, cfg.EffectiveVMMOOMScoreAdj(), err, tc.want)
+			}
+		})
+	}
+	for _, fields := range []string{
+		`,"vmmOOMScoreAdj":null`, `,"vmmOOMScoreAdj":-1`, `,"vmmOOMScoreAdj":1001`,
+		`,"vmmOOMScoreAdj":"500"`, `,"vmmOOMScoreAdj":500.5`, `,"vmmOOmScoreAdj":500`,
+		`,"vmmOOMScoreAdj":0,"vmmOOMScoreAdj":500`,
+	} {
+		if _, err := decode(fields); err == nil {
+			t.Errorf("accepted invalid OOM score configuration: %s", fields)
+		}
+	}
+}
+
 func TestJailControlInventory(t *testing.T) {
 	c := policyConfig()
 	c.ControlAddresses = nil

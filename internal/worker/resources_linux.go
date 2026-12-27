@@ -122,7 +122,7 @@ func newLinuxResourceReader() (*linuxResourceReader, error) {
 		return nil, errors.New("cannot prove node leader membership in assigned cgroup")
 	}
 	// Fail before Ready on unsupported/unknown resource accounting; no fake zeros.
-	if _, _, err = r.readMemory(); err != nil {
+	if _, err = r.readMemoryEnvelopes(); err != nil {
 		return nil, err
 	}
 	if _, err = r.readDomains(); err != nil {
@@ -238,74 +238,78 @@ func readCgroupLimit(path, controller, name string) (string, bool, error) {
 	}
 	return "", true, nil
 }
-func (r *linuxResourceReader) readMemory() (int64, int64, error) {
+
+func (r *linuxResourceReader) readMemoryEnvelopes() (memoryEnvelope, error) {
 	b, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
-		return 0, 0, errors.New("cannot read node memory counters")
+		return memoryEnvelope{}, errors.New("cannot read node memory counters")
 	}
-	var available, total int64
-	var foundAvailable, foundTotal bool
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) != 3 || (f[0] != "MemAvailable:" && f[0] != "MemTotal:") {
+	return r.memoryEnvelopes(string(b))
+}
+
+func (r *linuxResourceReader) memoryEnvelopes(meminfo string) (memoryEnvelope, error) {
+	m := memoryEnvelope{memory: -1, memoryTotal: -1}
+	for line := range strings.SplitSeq(meminfo, "\n") {
+		key, value, _ := strings.Cut(line, ":")
+		if key != "MemAvailable" && key != "MemTotal" {
 			continue
 		}
-		v, e := strconv.ParseInt(f[1], 10, 64)
-		if e != nil || v < 0 || v > ((1<<63)-1)/1024 {
-			return 0, 0, errors.New("invalid memory counters")
+		counter := &m.memory
+		if key == "MemTotal" {
+			counter = &m.memoryTotal
 		}
-		if f[0] == "MemAvailable:" {
-			available = v * 1024
-			foundAvailable = true
-		} else {
-			total = v * 1024
-			foundTotal = true
+		f := strings.Fields(value)
+		if *counter != -1 || len(f) != 2 || f[1] != "kB" {
+			return memoryEnvelope{}, errors.New("invalid memory counters")
 		}
+		v, err := strconv.ParseUint(f[0], 10, 63)
+		if err != nil || v > math.MaxInt64/1024 {
+			return memoryEnvelope{}, errors.New("invalid memory counters")
+		}
+		*counter = int64(v) * 1024
 	}
-	if !foundAvailable || !foundTotal || total <= 0 || available > total {
-		return 0, 0, errors.New("missing or inconsistent node memory counters")
+	if m.memory < 0 || m.memoryTotal <= 0 || m.memory > m.memoryTotal {
+		return memoryEnvelope{}, errors.New("missing or inconsistent node memory counters")
 	}
-	for index, p := 0, r.cgroup; ; index++ {
-		text, inherited, e := readCgroupLimit(p, "memory", "memory.max")
-		if e != nil {
-			return 0, 0, e
-		}
-		if !inherited && text != "max" {
-			limit, e := strconv.ParseInt(text, 10, 64)
-			if e != nil || limit <= 0 {
-				return 0, 0, errors.New("invalid cgroup memory limit")
-			}
-			used, e := readUintFile(filepath.Join(p, "memory.current"))
-			if e != nil {
-				return 0, 0, e
-			}
-			if used > (1<<63)-1 {
-				return 0, 0, errors.New("invalid cgroup memory usage")
-			}
-			free := limit - int64(used)
-			if free < available {
-				available = free
-			}
-			if limit < total {
-				total = limit
+	if r.runtimeCPUPaths != nil {
+		for _, domain := range r.runtimeCPUPaths {
+			if err := m.readCgroupMemory(domain.path, domain.dedicatedWorkload); err != nil {
+				return memoryEnvelope{}, err
 			}
 		}
-		if r.runtimeCPUPaths != nil {
-			if index+1 == len(r.runtimeCPUPaths) {
-				break
-			}
-			p = r.runtimeCPUPaths[index+1].path
-			continue
+		return m, nil
+	}
+	for p := r.cgroup; ; p = filepath.Dir(p) {
+		if err := m.readCgroupMemory(p, false); err != nil {
+			return memoryEnvelope{}, err
 		}
 		if p == "/sys/fs/cgroup" {
-			break
+			return m, nil
 		}
 		if !strings.HasPrefix(p, "/sys/fs/cgroup/") {
-			return 0, 0, errors.New("cgroup memory path escapes unified hierarchy")
+			return memoryEnvelope{}, errors.New("cgroup memory path escapes unified hierarchy")
 		}
-		p = filepath.Dir(p)
 	}
-	return available, total, nil
+}
+
+func (m *memoryEnvelope) readCgroupMemory(path string, dedicated bool) error {
+	text, inherited, err := readCgroupLimit(path, "memory", "memory.max")
+	if err != nil || inherited || text == "max" {
+		return err
+	}
+	limit, err := strconv.ParseUint(text, 10, 63)
+	if err != nil || limit == 0 {
+		return errors.New("invalid cgroup memory limit")
+	}
+	used, err := readUintFile(filepath.Join(path, "memory.current"))
+	if err != nil {
+		return err
+	}
+	if used > math.MaxInt64 {
+		return errors.New("invalid cgroup memory usage")
+	}
+	m.applyLimit(int64(limit), int64(used), dedicated)
+	return nil
 }
 func (r *linuxResourceReader) readDomains() ([]cpuDomain, error) {
 	var result []cpuDomain
@@ -574,12 +578,11 @@ func (r *linuxResourceReader) sample(now time.Time, runs map[string]*startingRun
 	if err := r.validateSelfScope(); err != nil {
 		return invalid(err.Error())
 	}
-	available, total, err := r.readMemory()
-	frame.memory = available
-	frame.memoryTotal = total
+	memory, err := r.readMemoryEnvelopes()
 	if err != nil {
 		return invalid(err.Error())
 	}
+	frame.memoryEnvelope = memory
 	if r.disk != nil {
 		df, err := r.disk.sample()
 		if err != nil {

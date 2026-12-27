@@ -26,6 +26,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/deploymentcheck"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/hostboot"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/server"
 	"github.com/cwj2001/cellglen/internal/store"
@@ -479,6 +480,12 @@ func summarizeDoctor(dir, role string, checks []doctorCheck) doctorResult {
 	return res
 }
 
+const doctorForwardPolicyFix = "Keep FORWARD policy DROP; allow cgv+ egress and established/related return traffic before the dropping rules " +
+	"(for Docker's iptables backend, use DOCKER-USER if hooked before those rules). " +
+	"For example, without Docker: sudo iptables -I FORWARD -i cgv+ -j ACCEPT && sudo iptables -I FORWARD -o cgv+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT. " +
+	"For native nftables, match iifname \"cgv*\" for egress and oifname \"cgv*\" with ct state established,related for return traffic in the active forward chains. " +
+	"Persist through the host firewall configuration and recheck after Docker/firewall restarts."
+
 func checkDoctorForwardPolicy(env doctorEnv) doctorCheck {
 	if env.inspectForwardPolicy != nil {
 		if policy, ok := env.inspectForwardPolicy(); ok {
@@ -488,7 +495,7 @@ func checkDoctorForwardPolicy(env doctorEnv) doctorCheck {
 					Status:   "warn",
 					Required: false,
 					Detail:   "host FORWARD chain policy is DROP (common when Docker is installed); permitted N1 sandbox egress may be dropped (see Issue #158)",
-					Fix:      "Allow cgv+ interfaces in host FORWARD chain (e.g. sudo iptables -I FORWARD -i cgv+ -j ACCEPT && sudo iptables -I FORWARD -o cgv+ -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT)",
+					Fix:      doctorForwardPolicyFix,
 				}
 			}
 			return doctorCheck{
@@ -505,7 +512,7 @@ func checkDoctorForwardPolicy(env doctorEnv) doctorCheck {
 			Status:   "warn",
 			Required: false,
 			Detail:   "docker0 bridge detected and host FORWARD policy unreadable without root; Docker commonly sets FORWARD policy to DROP, which can drop permitted N1 sandbox egress (see Issue #158)",
-			Fix:      "Verify with: sudo iptables -S FORWARD (or sudo nft list ruleset); if policy is DROP, allow cgv+ forwarding",
+			Fix:      "Verify with sudo iptables -S FORWARD or sudo nft list ruleset. If policy is DROP: " + doctorForwardPolicyFix,
 		}
 	}
 	return doctorCheck{
@@ -1536,6 +1543,7 @@ func executeDoctor(opts doctorOptions, env doctorEnv) doctorResult {
 
 	// 8. Delegated cgroup v2 subtree (+cpu in parent & subtree, finite cpu.max, nodeUID ownership)
 	add(checkDoctorCgroup(cgroupRoot, expectedNodeUID, hostSetupFix, env))
+	add(checkDoctorCgroupMemoryIsolation(cgroupRoot, nodeResources.MemoryPoolBytes, hostSetupFix, env))
 
 	// 9. Pinned Firecracker binary (must be root-owned per cmd/vmm-helper/authority.go)
 	add(checkDoctorArtifact("firecracker", fcPath, true, pinned.FirecrackerSHA256, "sudo cellglen artifacts fetch --out "+filepath.Dir(fcPath), env))
@@ -1793,6 +1801,38 @@ func checkDoctorCgroup(cgroupRoot string, nodeUID uint32, fix string, env doctor
 		Required: true,
 		Detail:   fmt.Sprintf("%s delegated to UID %d (+cpu, cpu.max=%d %d)", cgroupRoot, nodeUID, quota, period),
 	}
+}
+
+func checkDoctorCgroupMemoryIsolation(cgroupRoot string, poolBytes int64, fix string, env doctorEnv) doctorCheck {
+	check := doctorCheck{Name: "cgroup_memory_isolation", Status: "warn", Fix: fix}
+	control := filepath.Join(cgroupRoot, "cgroup.subtree_control")
+	raw, err := env.readFile(control)
+	if err != nil || !slices.Contains(strings.Fields(string(raw)), "memory") {
+		check.Detail = control + " is unreadable or missing memory delegation"
+		return check
+	}
+	path := filepath.Join(cgroupRoot, "memory.max")
+	raw, err = env.readFile(path)
+	if err != nil {
+		check.Detail = path + " is unreadable"
+		return check
+	}
+	limit, ok := hostboot.ParseFiniteMemoryMax(string(raw))
+	if !ok {
+		check.Detail = fmt.Sprintf("%s must be a positive finite limit (got %q)", path, strings.TrimSpace(string(raw)))
+		return check
+	}
+	// The host reserve is checked against MemTotal, not deducted again from
+	// the dedicated workload limit.
+	if poolBytes > 0 && uint64(poolBytes) > limit {
+		check.Status, check.Required = "fail", true
+		check.Detail = fmt.Sprintf("nodeResources.memoryPoolBytes=%d exceeds dedicated %s=%d", poolBytes, path, limit)
+		check.Fix = "Reduce the configured pool or raise the workload memory.max with " + fix
+		return check
+	}
+	check.Status, check.Fix = "pass", ""
+	check.Detail = fmt.Sprintf("%s delegates memory with memory.max=%d", cgroupRoot, limit)
+	return check
 }
 
 func checkDoctorArtifact(name, path string, needExec bool, pinnedSHA, fix string, env doctorEnv) doctorCheck {

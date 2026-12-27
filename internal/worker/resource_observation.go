@@ -15,7 +15,8 @@ type CPUQuotaObservation struct {
 	UsageMicroseconds  uint64
 }
 
-// MemoryLimitObservation describes one finite ancestor memory limit.
+// MemoryLimitObservation describes one finite ancestor memory limit. A source
+// label cannot prove dedicated workload custody, so these limits are shared.
 type MemoryLimitObservation struct {
 	ID           string
 	LimitBytes   int64
@@ -147,10 +148,7 @@ func (r *observationResourceReader) sample(now time.Time, runs map[string]*start
 			return invalid("invalid resource observation memory limit")
 		}
 		memoryIDs[limit.ID] = struct{}{}
-		// Current may legitimately exceed a newly lowered limit; subtraction
-		// itself is bounded because both operands are nonnegative int64s.
-		frame.memory = min(frame.memory, limit.LimitBytes-limit.CurrentBytes)
-		frame.memoryTotal = min(frame.memoryTotal, limit.LimitBytes)
+		frame.applyLimit(limit.LimitBytes, limit.CurrentBytes, false)
 	}
 	if frame.memory < 0 {
 		// No memory can be admitted in an over-limit domain. Refuse before

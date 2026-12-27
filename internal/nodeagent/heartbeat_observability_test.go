@@ -132,6 +132,199 @@ func TestNodeConditionsInfoAndHeartbeat(t *testing.T) {
 	check(now.Add(time.Minute), map[string]string{"KVMUnavailable": "KVMDeviceUnavailable"})
 }
 
+func TestDefaultPhysicalPressureConditions(t *testing.T) {
+	const (
+		gib          = 1 << 30
+		reserve      = 4 * gib
+		physical     = 20 * gib
+		memoryPool   = 4 * gib
+		diskPool     = gib
+		memoryReason = "HighPhysicalMemoryUtilization"
+		diskReason   = "HighDiskUtilization"
+	)
+	ctx, root := t.Context(), t.TempDir()
+	src := &staticDiskObservationSource{obs: worker.ResourceObservation{
+		CPUCount: 4, MemoryTotalBytes: reserve + physical, MemoryAvailableBytes: reserve + 16*gib,
+		Disk: &worker.DiskObservation{TotalBytes: physical, AvailableBytes: 10 * gib, TotalInodes: 100000, FreeInodes: 50000, SameFS: true},
+	}}
+	resources, err := worker.NewNodeResourcesWithObservationSource(worker.NodeResourceConfig{
+		StateDir: filepath.Join(root, "resources"), MemoryPolicy: worker.Guaranteed, MemoryPoolBytes: memoryPool,
+		Disk: &worker.DiskQuotaConfig{Root: root, PoolBytes: diskPool, HeadroomBytes: gib / 2, RecoveryReserveBytes: gib / 2,
+			InodePool: 128, HeadroomInodes: 100, RecoveryReserveInodes: 100, MaxSandboxDiskBytes: diskPool,
+			MaxSandboxInodes: 65536, PerSandboxHostInodes: 64, CacheBudgetBytes: gib, CacheBudgetInodes: 64},
+	}, src)
+	mustOK(t, err)
+	t.Cleanup(func() { mustOK(t, resources.Close()) })
+	a := &Agent{resources: resources}
+	waitBalloonCapacity(t, a)
+
+	check := func(capacity diagnostics.Capacity, memory, disk string) {
+		t.Helper()
+		var want []string
+		if memory != "" {
+			want = append(want, NodeConditionMemoryPressure+"="+memory)
+		}
+		if disk != "" {
+			want = append(want, NodeConditionDiskPressure+"="+disk)
+		}
+		var got []string
+		for _, report := range a.observeNodeConditions(ctx, capacity, "") {
+			if report.Status != ConditionTrue {
+				t.Fatalf("unexpected pressure status: %+v", report)
+			}
+			got = append(got, report.Type+"="+report.Reason)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("pressure conditions: got %v, want %v", got, want)
+		}
+	}
+	stale := func(capacity diagnostics.Capacity) diagnostics.Capacity {
+		capacity.Availability, capacity.ReasonCode, capacity.Stale = "partial", "resource_stale", true
+		disk := *capacity.Disk
+		disk.AvailableBytes = 0 // A stale zero budget is not evidence of disk exhaustion.
+		capacity.Disk = &disk
+		return capacity
+	}
+	publish := func(memoryFree, diskFree int64) diagnostics.Capacity {
+		t.Helper()
+		src.mu.Lock()
+		src.obs.MemoryAvailableBytes = reserve + memoryFree
+		src.obs.Disk.AvailableBytes = diskFree
+		src.mu.Unlock()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			mem, memOK := resources.ObservePhysicalMemory(ctx)
+			disk, diskOK := resources.ObservePhysicalDisk(ctx)
+			capacity := resources.ObserveCapacity(ctx)
+			if memOK && diskOK && mem.AvailableBytes == memoryFree && disk.AvailableBytes == diskFree && capacity.Availability == "available" {
+				return capacity
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("sample not published: memory=%+v disk=%+v capacity=%+v", mem, disk, capacity)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	// A fully committed guaranteed memory pool and nearly full disk pool
+	// have no default pressure while their physical backing has headroom.
+	claim, err := resources.AcquireWithDisk(ctx, "fill", root, 500, memoryPool, diskPool-1, 64)
+	mustOK(t, err)
+	mustOK(t, claim.Finish(true, true))
+	c := resources.ObserveCapacity(ctx)
+	if c.Availability != "available" || c.CommittedMemoryBytes != memoryPool || c.AvailableMemoryBytes != 0 || c.Disk == nil || c.Disk.AvailableBytes != 1 {
+		t.Fatalf("pool was not filled: %+v, disk=%+v", c, c.Disk)
+	}
+	check(c, "", "")
+	a.cfg.Conditions = &NodeConditionConfig{MemoryPressurePercent: 50, DiskPressurePercent: 50}
+	check(c, "HighMemoryUtilization", diskReason)
+	check(stale(c), "", "")
+	mustOK(t, resources.ConfirmAbsent("fill", root))
+
+	// Neither PSI nor a capacity shrink should seed the physical hysteresis.
+	const memoryPSI = "PSIMemoryHigh"
+	c = publish(3*gib, 3*gib) // Exactly 85%, still inactive.
+	a.cfg.Conditions = nil
+	a.psiObservation.Store(&psiObservation{decision: PSIDecision{Supported: true, MemoryLevel: PressureLevelHigh}})
+	check(c, memoryPSI, "")
+	c.Availability, c.ReasonCode = "partial", "memory_limit_shrank"
+	check(c, "MemoryLimitShrank", "")
+	a.psiObservation.Store(nil)
+	c.ReasonCode = "disk_limit_shrank"
+	check(c, "", "DiskLimitShrank")
+	check(resources.ObserveCapacity(ctx), "", "")
+	check(publish(2*gib+1, 2*gib+1), "", "") // Just below the trigger.
+
+	c = publish(2*gib, 2*gib)
+	check(stale(c), "", "")
+	check(c, memoryReason, diskReason) // Exactly 90%.
+	a.psiObservation.Store(&psiObservation{decision: PSIDecision{Supported: true, MemoryLevel: PressureLevelHigh}})
+	check(c, memoryPSI, diskReason)
+	c.Availability, c.ReasonCode = "partial", "memory_limit_shrank"
+	check(c, "MemoryLimitShrank", diskReason)
+	a.psiObservation.Store(nil)
+	c.ReasonCode = "disk_limit_shrank"
+	check(c, memoryReason, "DiskLimitShrank")
+	check(stale(c), memoryReason, diskReason)
+	check(publish(3*gib, 3*gib), memoryReason, diskReason) // Exactly 85% holds.
+	check(publish(3*gib+1, 3*gib+1), "", "")               // Just below clears.
+
+	// At 86% backing utilization, logical exhaustion must clear immediately
+	// on refund, without waiting for physical utilization to fall below 85%.
+	check(publish(4*gib, physical*14/100), "", "")
+	claim, err = resources.AcquireWithDisk(ctx, "disk-fill", root, 500, gib, diskPool, 64)
+	mustOK(t, err)
+	check(resources.ObserveCapacity(ctx), "", diskReason)
+	mustOK(t, claim.Finish(false, false))
+	check(resources.ObserveCapacity(ctx), "", "")
+
+	// Hold a request after it captures the physical snapshot, then let a
+	// newer observation reach the hysteresis tracker first.
+	delayed := func(older diagnostics.Capacity, update func()) []NodeConditionReport {
+		entered, resume := make(chan struct{}), make(chan struct{})
+		a.SetConditionProbes(func() error {
+			close(entered)
+			<-resume
+			return nil
+		}, nil)
+		done := make(chan []NodeConditionReport, 1)
+		go func() { done <- a.observeNodeConditions(ctx, older, "") }()
+		<-entered
+		a.SetConditionProbes(nil, nil)
+		func() {
+			defer close(resume)
+			update()
+		}()
+		return <-done
+	}
+
+	// Neither the late 84% response nor the next 86% sample may clear 92%.
+	older := publish(physical*16/100, physical*16/100)
+	got := delayed(older, func() {
+		check(publish(physical*8/100, physical*8/100), memoryReason, diskReason)
+	})
+	if len(got) != 2 || got[0].Reason != memoryReason || got[1].Reason != diskReason {
+		t.Fatalf("older observation cleared newer pressure: %+v", got)
+	}
+	check(publish(physical*14/100, physical*14/100), memoryReason, diskReason)
+	older = publish(physical*16/100, physical*16/100)
+	check(older, "", "")
+
+	// Freeze the sampler: a pending 2 GiB startup raises usage from 84% to
+	// 94% without advancing ObservedAt. Only a later refund may clear it.
+	func() {
+		src.mu.Lock()
+		defer src.mu.Unlock()
+		older := resources.ObserveCapacity(ctx)
+		got := delayed(older, func() {
+			claim, err = resources.AcquireWithDisk(ctx, "pending", root, 500, 2*gib, 1<<20, 64)
+			mustOK(t, err)
+			newer := resources.ObserveCapacity(ctx)
+			if !newer.ObservedAt.Equal(older.ObservedAt) || newer.PendingMemoryBytes != 2*gib {
+				t.Fatalf("expected same-frame pending charge: old=%+v new=%+v", older, newer)
+			}
+			check(newer, memoryReason, "")
+		})
+		if len(got) != 1 || got[0].Reason != memoryReason || got[0].Status != ConditionTrue {
+			t.Fatalf("late 84%% observation cleared same-frame pressure: %+v", got)
+		}
+		mustOK(t, claim.Finish(false, false))
+		check(resources.ObserveCapacity(ctx), "", "")
+	}()
+
+	// A present empty object and explicit zero both disable the utilization
+	// conditions, even though the nil config would report physical pressure.
+	c = publish(gib, 2*gib)
+	for _, raw := range []string{`{}`, `{"memoryPressurePercent":0,"diskPressurePercent":0}`} {
+		var conditions NodeConditionConfig
+		mustOK(t, json.Unmarshal([]byte(raw), &conditions))
+		a.cfg.Conditions = &conditions
+		check(c, "", "")
+	}
+	a.cfg.Conditions = nil
+	check(c, memoryReason, diskReason)
+}
+
 func TestNodeConditionsGrammarAndDeviceChecks(t *testing.T) {
 	h, _ := autoPauseHarness(t, 12000, 12003)
 	for _, cfg := range []NodeConditionConfig{{MemoryPressurePercent: -1}, {DiskPressurePercent: 101}, {MemoryPressurePercent: math.NaN()}, {KVMDevicePath: "bad\x00path"}} {
@@ -145,17 +338,17 @@ func TestNodeConditionsGrammarAndDeviceChecks(t *testing.T) {
 	h.cfg.Worker.Helper = path
 	a := &Agent{cfg: h.cfg}
 	for _, tc := range []struct{ code, reason string }{{"memory_limit_shrank", "MemoryLimitShrank"}, {"disk_limit_shrank", "DiskLimitShrank"}} {
-		got := a.observeNodeConditions(diagnostics.Capacity{ReasonCode: tc.code}, "")
+		got := a.observeNodeConditions(t.Context(), diagnostics.Capacity{ReasonCode: tc.code}, "")
 		if len(got) != 3 || got[0].Reason != "KVMDeviceUnavailable" || got[1].Reason != tc.reason || got[2].Reason != "HelperBinaryUnavailable" {
 			t.Fatalf("wrong device or capacity report: %+v", got)
 		}
 	}
 	mustOK(t, os.WriteFile(path, nil, 0600))
-	if got := a.observeNodeConditions(diagnostics.Capacity{}, ""); len(got) != 1 || got[0].Type != "HelperDegraded" {
+	if got := a.observeNodeConditions(t.Context(), diagnostics.Capacity{}, ""); len(got) != 1 || got[0].Type != "HelperDegraded" {
 		t.Fatalf("non-executable helper: %+v", got)
 	}
 	mustOK(t, os.Chmod(path, 0700))
-	if a.observeNodeConditions(diagnostics.Capacity{}, "") != nil {
+	if a.observeNodeConditions(t.Context(), diagnostics.Capacity{}, "") != nil {
 		t.Fatal("recovered device was still reported")
 	}
 	valid := NodeConditionReport{Type: "StorageUnreachable", Status: "Unknown", Reason: "A" + strings.Repeat("_", 127), Message: strings.Repeat("x", 1024)}

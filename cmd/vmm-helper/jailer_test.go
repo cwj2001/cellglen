@@ -138,8 +138,13 @@ func TestEncodeJailSpecRejectsInvalidInput(t *testing.T) {
 	} {
 		s := testJailSpec()
 		change(&s)
-		if _, err := encodeJailSpecBinary(s, false); err == nil {
+		if _, err := encodeJailSpecBinary(s, false, nil); err == nil {
 			t.Errorf("accepted %s", name)
+		}
+	}
+	for _, score := range []int{-1, 1001} {
+		if _, err := encodeJailSpecBinary(testJailSpec(), false, &score); err == nil {
+			t.Errorf("encoded invalid OOM score %d", score)
 		}
 	}
 }
@@ -179,22 +184,26 @@ int main(void) {
            s.id, s.root_path, s.uid, s.uffd, s.memory_merge, s.root, s.out, s.disk, s.binary,
            s.kernel, s.backend, s.state, s.netns, s.devices[0], s.devices[1], s.devices[2], s.devices[3],
            s.air_gapped, s.vsock, s.ro_drives[0], s.ro_drives[1], s.sharedfs);
-    printf(" %d %d", s.placeholders[0], s.images[0]);
+    printf(" %d %d %d", s.placeholders[0], s.images[0], s.oom_score_adj);
     return 0;
 }`)
 	for _, mode := range []string{"boot", "file", "uffd", "merge-boot", "merge-uffd", "vsock", "airgap", "shared-uffd"} {
 		s := testJailSpec()
+		var oomScoreAdj *int
 		switch mode {
 		case "vsock":
 			s.Vsock, s.ReadOnlyDrives[0] = true, 16
+			oomScoreAdj = new(0)
 		case "airgap", "shared-uffd":
 			s.AirGapped, s.Vsock, s.Devices[1] = true, true, 0
 			s.Placeholders[0], s.VolumeImages[0] = 16, 17
 			s.ReadOnlyDrives = [2]int{18, 19}
 			if mode == "airgap" {
 				s.NetNS = -1
+				oomScoreAdj = new(1000)
 			} else {
 				s.SharedFSSock = 20
+				oomScoreAdj = new(500)
 			}
 		}
 		flags := uintptr(unix.CLONE_NEWNS | unix.CLONE_NEWPID)
@@ -210,13 +219,17 @@ int main(void) {
 			s.State, s.Backend = 0, 0
 			s.ID, s.RootPath = strings.Repeat("a", 64), "/"+strings.Repeat("b", unix.PathMax-2)
 		}
-		data, err := encodeJailSpecBinary(s, merge)
+		data, err := encodeJailSpecBinary(s, merge, oomScoreAdj)
 		uffdMust(t, err)
 		cmd := exec.Command(decoder)
 		cmd.ExtraFiles = []*os.File{jailerRequest(t, data)}
 		out, err := cmd.CombinedOutput()
-		want := fmt.Sprintf("%s %s %d %d %d 4 5 6 7 8 %d %d %d 10 %d 12 13 %d %d %d %d %d %d %d", s.ID, s.RootPath, s.UID, btoi(s.UFFD), btoi(merge), s.Backend, s.State,
-			s.NetNS, s.Devices[1], btoi(s.AirGapped), btoi(s.Vsock), s.ReadOnlyDrives[0], s.ReadOnlyDrives[1], s.SharedFSSock, s.Placeholders[0], s.VolumeImages[0])
+		score := 0
+		if oomScoreAdj != nil {
+			score = *oomScoreAdj
+		}
+		want := fmt.Sprintf("%s %s %d %d %d 4 5 6 7 8 %d %d %d 10 %d 12 13 %d %d %d %d %d %d %d %d", s.ID, s.RootPath, s.UID, btoi(s.UFFD), btoi(merge), s.Backend, s.State,
+			s.NetNS, s.Devices[1], btoi(s.AirGapped), btoi(s.Vsock), s.ReadOnlyDrives[0], s.ReadOnlyDrives[1], s.SharedFSSock, s.Placeholders[0], s.VolumeImages[0], score)
 		if err != nil || string(out) != want {
 			t.Fatalf("%s round trip: %v: got %q want %q", mode, err, out, want)
 		}
@@ -241,8 +254,15 @@ int main(void) {
 		cmd.ExtraFiles = []*os.File{jailerRequest(t, data)}
 		return cmd.CombinedOutput()
 	}
+	reject := func(t *testing.T, wire []byte, reason string) {
+		t.Helper()
+		out, err := decode(t, wire)
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || string(out) != "vmm-jailer: "+reason+"\n" {
+			t.Fatalf("want rejection %q, got %v: %q", reason, err, out)
+		}
+	}
 	s := testJailSpec()
-	valid, err := encodeJailSpecBinary(s, false)
+	valid, err := encodeJailSpecBinary(s, false, nil)
 	uffdMust(t, err)
 	if out, err := decode(t, valid); err != nil || string(out) != s.ID+"\n" {
 		t.Fatalf("valid v2 request: %v: got %q", err, out)
@@ -259,17 +279,28 @@ int main(void) {
 	}{
 		{"v1", "invalid request header", v1, 4, 1},
 		{"v1-version", "invalid request header", valid, 4, 1},
-		{"unknown-low-flag", "unknown request flags", valid, 10, 1},    // bit 8
+		{"unknown-low-flag", "unknown request flags", valid, 10, 2},    // bit 9
 		{"unknown-high-flag", "unknown request flags", valid, 8, 0x80}, // bit 31
 		{"reserved", "nonzero request reserved byte", valid, 5, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wire := bytes.Clone(tc.wire)
 			wire[tc.offset] = tc.value
-			out, err := decode(t, wire)
-			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || string(out) != "vmm-jailer: "+tc.reason+"\n" {
-				t.Fatalf("want rejection %q, got %v: %q", tc.reason, err, out)
-			}
+			reject(t, wire, tc.reason)
+		})
+	}
+	withScore, err := encodeJailSpecBinary(s, false, new(500))
+	uffdMust(t, err)
+	for missing := 1; missing <= 4; missing++ {
+		t.Run(fmt.Sprintf("OOM-score-missing-%d-bytes", missing), func(t *testing.T) {
+			reject(t, withScore[:len(withScore)-missing], "truncated request")
+		})
+	}
+	for _, invalid := range []uint32{1001, math.MaxUint32} {
+		t.Run(fmt.Sprintf("invalid-OOM-score-%d", invalid), func(t *testing.T) {
+			wire := bytes.Clone(withScore)
+			binary.BigEndian.PutUint32(wire[len(wire)-4:], invalid)
+			reject(t, wire, "invalid jail oom_score_adj")
 		})
 	}
 }
@@ -315,7 +346,7 @@ int main(void) {
 				if child != s {
 					t.Fatalf("JSON changed jail spec: %+v", child)
 				}
-				data, err := encodeJailSpecBinary(s, false)
+				data, err := encodeJailSpecBinary(s, false, nil)
 				uffdMust(t, err)
 				want := fmt.Sprint(s.State, s.Kernel, btoi(tree), btoi(airGap), s.Devices[0], s.Devices[1], s.Devices[2], s.Devices[3])
 				if out, err := decode(data); err != nil || out != want {
@@ -326,7 +357,7 @@ int main(void) {
 					if bad.validateDescriptors() == nil {
 						t.Fatalf("Go jail accepted %+v", bad)
 					}
-					if _, err := encodeJailSpecBinary(bad, false); err == nil {
+					if _, err := encodeJailSpecBinary(bad, false, nil); err == nil {
 						t.Fatalf("encoder accepted %+v", bad)
 					}
 					wire := bytes.Clone(data)
@@ -390,7 +421,7 @@ int main(void) {
 func TestJailSpecBinaryLayout(t *testing.T) {
 	s := testJailSpec()
 	s.Placeholders[0], s.VolumeImages[0] = 16, 17
-	data, err := encodeJailSpecBinary(s, true)
+	data, err := encodeJailSpecBinary(s, true, nil)
 	uffdMust(t, err)
 	const header = "VMMJ\x02\x00\x00\x06" + // magic, version, reserved, ID length
 		"\x00\x00\x00\x07\x00\x00\x00\x18\x00\x01\x02\x03" + // flags, path length, UID
@@ -405,6 +436,19 @@ func TestJailSpecBinaryLayout(t *testing.T) {
 	if len(volumes) != 64 || binary.BigEndian.Uint32(volumes) != 16 || binary.BigEndian.Uint32(volumes[32:]) != 17 {
 		t.Fatalf("unexpected VMMJ volume descriptors: %x", volumes)
 	}
+	s.Vsock, s.SharedFSSock = true, 18
+	for _, score := range []int{0, 500, 1000} {
+		data, err := encodeJailSpecBinary(s, true, &score)
+		uffdMust(t, err)
+		if flags := binary.BigEndian.Uint32(data[8:]); flags != 0x197 {
+			t.Fatalf("OOM score %d: flags %#x, want %#x", score, flags, 0x197)
+		}
+		want := binary.BigEndian.AppendUint32(bytes.Clone(volumes), 18)
+		want = binary.BigEndian.AppendUint32(want, uint32(score))
+		if tail := data[len(prefix):]; !bytes.Equal(tail, want) {
+			t.Fatalf("OOM score %d: optional fields %x, want %x", score, tail, want)
+		}
+	}
 }
 
 func TestJailSpecJSON(t *testing.T) {
@@ -414,7 +458,10 @@ func TestJailSpecJSON(t *testing.T) {
 	if bytes.Contains(legacy, []byte("ReadOnlyDrives")) || bytes.Contains(legacy, []byte("Vsock")) {
 		t.Fatalf("legacy jail request includes optional devices: %s", legacy)
 	}
-	s.ReadOnlyDrives[0], s.ReadOnlyDrives[1], s.Vsock = 16, 17, true
+	if !bytes.Contains(legacy, []byte(`"OOMScoreAdj":0`)) {
+		t.Fatalf("jail request omitted explicit zero OOM score: %s", legacy)
+	}
+	s.ReadOnlyDrives[0], s.ReadOnlyDrives[1], s.Vsock, s.OOMScoreAdj = 16, 17, true, 500
 	data, err := json.Marshal(s)
 	uffdMust(t, err)
 	var got jailSpec
@@ -452,7 +499,7 @@ func TestJailerMemoryMergeFlag(t *testing.T) {
 	}{{false, false, 0}, {true, false, 1}, {false, true, 2}, {true, true, 3}} {
 		s := testJailSpec()
 		s.UFFD = tc.uffd
-		data, err := encodeJailSpecBinary(s, tc.merge)
+		data, err := encodeJailSpecBinary(s, tc.merge, nil)
 		uffdMust(t, err)
 		if flags := binary.BigEndian.Uint32(data[8:]); flags != tc.flags {
 			t.Errorf("uffd=%t merge=%t: flags %#x want %#x", tc.uffd, tc.merge, flags, tc.flags)
@@ -598,7 +645,7 @@ func TestJailerProcess(t *testing.T) {
 			run(t, f, true, "requires unnamed socketpair")
 			uffdMust(t, f.Close())
 		}
-		valid, err := encodeJailSpecBinary(testJailSpec(), false)
+		valid, err := encodeJailSpecBinary(testJailSpec(), false, nil)
 		uffdMust(t, err)
 		run(t, jailerRequest(t, valid), true, "jail requires PID namespace")
 		for _, n := range []int{0, 67, 68, len(valid) - 1} {
@@ -684,7 +731,7 @@ int main(void) {
 				t.Fatalf("%s airgap=%t: got %d mounts, want %d", mode, airGap, len(mounts), want)
 			}
 			if useNative {
-				data, err := encodeJailSpecBinary(s, false)
+				data, err := encodeJailSpecBinary(s, false, nil)
 				uffdMust(t, err)
 				cmd := exec.Command(native)
 				cmd.ExtraFiles = append([]*os.File{jailerRequest(t, data), dir}, mounts...)
@@ -744,14 +791,20 @@ func TestJailerExecve(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build execve probe: %v\n%s", err, out)
 	}
+	// Probe the capability before launching either jailer. Only this throwaway
+	// child adjusts its own score; the test runner's score is never changed.
+	if out, err := exec.Command(probe, "--inherit-oom", "-1000").CombinedOutput(); err != nil {
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 77 && string(out) == "requires host CAP_SYS_RESOURCE\n" {
+			t.Skip("jailer score floor requires host CAP_SYS_RESOURCE")
+		}
+		t.Fatalf("OOM score prerequisite: %v: %s", err, out)
+	}
 
 	devices := [4]string{"/dev/null", "/dev/null", "/dev/null", "/dev/null"}
 	ns := jailNamespaces{dev: startDevTemplates(devices)}
 	defer ns.close()
-	for _, mode := range []string{"cold", "file", "file-go", "uffd", "volumes", "airgap", "airgap-shared", "airgap-go",
-		"cold-dev", "cold-dev-go", "file-dev", "file-dev-go", "airgap-dev", "airgap-dev-go",
-		"cold-sharedfs", "cold-sharedfs-go", "airgap-sharedfs", "airgap-sharedfs-go"} {
-		t.Run(mode, func(t *testing.T) {
+	run := func(t *testing.T, name, mode string, inheritedScore, requestedScore *int) {
+		t.Run(name, func(t *testing.T) {
 			dir := shortSocketDir(t)
 			airGapped := strings.HasPrefix(mode, "airgap")
 			sharedFS := strings.Contains(mode, "-sharedfs")
@@ -877,14 +930,23 @@ func TestJailerExecve(t *testing.T) {
 			var err error
 			if strings.HasSuffix(mode, "-go") {
 				selectedJailer = nil
+				if requestedScore != nil {
+					s.OOMScoreAdj = *requestedScore
+				}
 				data, err = json.Marshal(s)
 			} else {
-				data, err = encodeJailSpecBinary(s, false)
+				data, err = encodeJailSpecBinary(s, false, requestedScore)
 			}
 			uffdMust(t, err)
 			files[0] = jailerRequest(t, data)
 			cmd := jailCommand(os.Args[0], selectedJailer, files)
 			cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: s.cloneFlags()}
+			if inheritedScore != nil {
+				// Seed this PID-namespace child's score, then exec the jailer
+				// with the same PID and inherited descriptors.
+				cmd.Path = probe
+				cmd.Args = append([]string{probe, "--inherit-oom", fmt.Sprint(*inheritedScore)}, cmd.Args...)
+			}
 			got, err := cmd.CombinedOutput()
 			if want := fmt.Sprintf("%s %d %d", mode, s.UID, s.UID); err != nil || string(got) != want {
 				t.Fatalf("jailer execve: %v: got %q, want %q", err, got, want)
@@ -897,6 +959,22 @@ func TestJailerExecve(t *testing.T) {
 				target := filepath.Join(s.RootPath, firecracker.JailSharedFSSock[1:])
 				if st, err := os.Lstat(target); err != nil || !st.Mode().IsRegular() {
 					t.Fatalf("sharedfs socket mount escaped the private jail: %v (%v)", st, err)
+				}
+			}
+		})
+	}
+	for _, mode := range []string{"cold", "file", "file-go", "uffd", "volumes", "airgap", "airgap-shared", "airgap-go",
+		"cold-dev", "cold-dev-go", "file-dev", "file-dev-go", "airgap-dev", "airgap-dev-go",
+		"cold-sharedfs", "cold-sharedfs-go", "airgap-sharedfs", "airgap-sharedfs-go"} {
+		run(t, mode, mode, nil, nil)
+	}
+	for _, jailer := range []struct{ name, suffix string }{{"native", ""}, {"go", "-go"}} {
+		t.Run("oom-"+jailer.name, func(t *testing.T) {
+			run(t, "legacy-from-negative", "cold"+jailer.suffix, new(-900), nil)
+			for _, inherited := range []int{-900, 0, 750} {
+				for _, requested := range []int{0, 500, 1000} {
+					run(t, fmt.Sprintf("%d-to-%d", inherited, requested),
+						fmt.Sprintf("cold-oom-%d%s", requested, jailer.suffix), &inherited, &requested)
 				}
 			}
 		})

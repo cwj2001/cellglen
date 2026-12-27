@@ -120,6 +120,8 @@ func TestRuntimeCPUModuleSpecBoundsAndOperationIdentity(t *testing.T) {
 		func(s *RuntimeCPURunSpec) { s.Home = "relative" },
 		func(s *RuntimeCPURunSpec) { s.Weight = 0 },
 		func(s *RuntimeCPURunSpec) { s.Weight = 10001 },
+		func(s *RuntimeCPURunSpec) { s.StartupWeight = 99 },
+		func(s *RuntimeCPURunSpec) { s.StartupWeight = 10001 },
 		func(s *RuntimeCPURunSpec) { s.Limit.QuotaUS = 200001 },
 		func(s *RuntimeCPURunSpec) { s.Limit.PeriodUS = 1000; s.Limit.QuotaUS = 2001 },
 	} {
@@ -127,6 +129,13 @@ func TestRuntimeCPUModuleSpecBoundsAndOperationIdentity(t *testing.T) {
 		mutate(&changed)
 		if err := runtimeCPUValidateSpec(changed, parent); err == nil {
 			t.Errorf("accepted unsafe spec: %+v", changed)
+		}
+	}
+	for _, weight := range []uint64{spec.Weight, 10000} {
+		startup := spec
+		startup.StartupWeight = weight
+		if err := runtimeCPUValidateSpec(startup, parent); err != nil {
+			t.Errorf("valid startup weight %d rejected: %v", weight, err)
 		}
 	}
 	// Products exceed uint64: comparison must not wrap or round to float.
@@ -228,6 +237,85 @@ func TestRuntimeCPUModuleRawStatusAndMissingEvidence(t *testing.T) {
 		if status, err := run.Status(); err == nil || status != (RuntimeCPUStatus{}) {
 			t.Fatalf("malformed/missing counters became healthy evidence: %+v %v", status, err)
 		}
+	}
+}
+
+func TestRuntimeCPUStartupWeightStatusAndSettlement(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		startup uint64
+		active  uint64
+	}{
+		{"disabled", 0, 100},
+		{"equal", 100, 100},
+		{"boosted", 400, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run, _, child := runtimeCPUTestObservation(t)
+			run.receipt.Spec.StartupWeight = tc.startup
+			original := run.Receipt()
+			fcMust(t, run.configure())
+			status, err := run.Status()
+			fcMust(t, err)
+			if status.Weight != tc.active || run.IsStartupBoosted() != (tc.active > original.Spec.Weight) {
+				t.Fatalf("startup weight not active or reported: %+v boosted=%t", status, run.IsStartupBoosted())
+			}
+			fcMust(t, run.SettleSteadyWeight())
+			status, err = run.Status()
+			fcMust(t, err)
+			if status.Weight != original.Spec.Weight || run.IsStartupBoosted() || run.Receipt() != original {
+				t.Fatalf("settlement changed custody or failed to reach steady weight: %+v receipt=%+v", status, run.Receipt())
+			}
+			// Once settled, the original startup value is drift, not permission
+			// to write a second time.
+			runtimeCPUTestWrite(t, child, "cpu.weight", "400\n")
+			fcMust(t, run.SettleSteadyWeight())
+			if status, err := run.Status(); !errors.Is(err, errRuntimeCPUWeightMismatch) || status != (RuntimeCPUStatus{}) {
+				t.Fatalf("repeat settlement repaired drift or reported healthy status: %+v %v", status, err)
+			}
+		})
+	}
+}
+
+func TestRuntimeCPUStartupSettlementRejectsCustodyAndConfigurationDrift(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		drift func(t *testing.T, run *RuntimeCPURun, root, child string)
+	}{
+		{"startup weight", func(t *testing.T, _ *RuntimeCPURun, _, child string) {
+			runtimeCPUTestWrite(t, child, "cpu.weight", "401\n")
+		}},
+		{"premature steady weight", func(t *testing.T, _ *RuntimeCPURun, _, child string) {
+			runtimeCPUTestWrite(t, child, "cpu.weight", "100\n")
+		}},
+		{"child quota", func(t *testing.T, _ *RuntimeCPURun, _, child string) {
+			runtimeCPUTestWrite(t, child, "cpu.max", "60000 100000\n")
+		}},
+		{"parent quota", func(t *testing.T, _ *RuntimeCPURun, root, _ string) {
+			runtimeCPUTestWrite(t, root, "cpu.max", "300000 100000\n")
+		}},
+		{"child replacement", func(t *testing.T, _ *RuntimeCPURun, root, child string) {
+			fcMust(t, os.Rename(child, filepath.Join(root, "original-moved")))
+			fcMust(t, os.Mkdir(child, 0700))
+			runtimeCPUTestWrite(t, child, "cpu.weight", "400\n")
+		}},
+		{"draining", func(_ *testing.T, run *RuntimeCPURun, _, _ string) { run.draining = true }},
+		{"closed", func(t *testing.T, run *RuntimeCPURun, _, _ string) { fcMust(t, run.Close()) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run, root, child := runtimeCPUTestObservation(t)
+			run.receipt.Spec.StartupWeight = 400
+			fcMust(t, run.configure())
+			tc.drift(t, run, root, child)
+			original := run.Receipt()
+			before := runtimeCPURecoverySnapshot(t, root)
+			if err := run.SettleSteadyWeight(); err == nil || !run.IsStartupBoosted() || run.Receipt() != original {
+				t.Fatalf("failed verification settled the boost or lost original custody: %v %+v", err, run.Receipt())
+			}
+			if after := runtimeCPURecoverySnapshot(t, root); !reflect.DeepEqual(before, after) {
+				t.Fatal("failed verification mutated the cgroup tree")
+			}
+		})
 	}
 }
 

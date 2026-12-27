@@ -53,6 +53,10 @@ type Agent struct {
 	conditionMu                  sync.Mutex
 	kvmProbe, helperProbe        func() error
 	conditionSince               map[string]time.Time
+	defaultMemoryPressure        bool // Guarded by conditionMu, independent of PSI and limit-shrank reasons.
+	defaultDiskPressure          bool // Guarded by conditionMu.
+	pressureObservedAt           time.Time
+	pressureSeq                  uint64
 	eventSink                    atomic.Pointer[observability.AsyncEventSink]
 	ownsEventSink                bool // Guarded by mu.
 	redMetrics                   atomic.Pointer[observability.REDMetrics]

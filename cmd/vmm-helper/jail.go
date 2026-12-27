@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"runtime"
+	"strconv"
 	"syscall"
 	"unsafe"
 
@@ -30,6 +32,7 @@ type jailSpec struct {
 	Vsock                                                       bool                               `json:",omitempty"`
 	AirGapped                                                   bool                               `json:",omitempty"`
 	DevDir                                                      bool                               `json:",omitempty"` // Devices[0] is the entire private tree.
+	OOMScoreAdj                                                 int
 }
 
 func fdPath(fd int) string { return fmt.Sprintf("/proc/self/fd/%d", fd) }
@@ -163,10 +166,69 @@ func (s jailSpec) mountDevices(root *os.File) error {
 	return nil
 }
 
+func setJailOOMScoreAdj(score int) error {
+	var self [2]byte
+	n, err := unix.Readlink("/proc/self", self[:])
+	if err != nil || n != 1 || self[0] != '1' {
+		return errors.New("private proc does not identify the jail as PID 1")
+	}
+	// Host CAP_SYS_RESOURCE is required to set the floor, not merely the score.
+	header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var caps [2]unix.CapUserData
+	if err := unix.Capget(&header, &caps[0]); err != nil {
+		return fmt.Errorf("read jail capabilities: %w", err)
+	}
+	if caps[0].Effective&(1<<unix.CAP_SYS_RESOURCE) == 0 {
+		return errors.New("setting jail oom_score_adj floor requires CAP_SYS_RESOURCE")
+	}
+
+	const path = "/proc/1/oom_score_adj"
+	const flags = unix.O_CLOEXEC | unix.O_NOFOLLOW
+	var value [8]byte
+	want := append(strconv.AppendInt(value[:0], int64(score), 10), '\n')
+	fd, err := unix.Open(path, unix.O_WRONLY|flags, 0)
+	if err != nil {
+		return fmt.Errorf("open oom_score_adj for write: %w", err)
+	}
+	for {
+		n, err = unix.Write(fd, want)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err = errors.Join(err, unix.Close(fd)); err != nil {
+		return fmt.Errorf("write/close oom_score_adj: %w", err)
+	}
+	if n != len(want) {
+		return errors.New("short oom_score_adj write")
+	}
+	fd, err = unix.Open(path, unix.O_RDONLY|flags, 0)
+	if err != nil {
+		return fmt.Errorf("open oom_score_adj for readback: %w", err)
+	}
+	var actual [8]byte
+	for {
+		n, err = unix.Read(fd, actual[:])
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err = errors.Join(err, unix.Close(fd)); err != nil {
+		return fmt.Errorf("read/close oom_score_adj: %w", err)
+	}
+	if !bytes.Equal(actual[:n], want) {
+		return fmt.Errorf("oom_score_adj readback %q, want %q", actual[:n], want)
+	}
+	return nil
+}
+
 func enterJail(s jailSpec) error {
 	runtime.LockOSThread()
 	if err := s.validateDescriptors(); err != nil {
 		return err
+	}
+	if s.OOMScoreAdj < 0 || s.OOMScoreAdj > 1000 {
+		return errors.New("invalid jail oom_score_adj")
 	}
 	if s.NetNS != -1 {
 		if err := unix.Setns(s.NetNS, unix.CLONE_NEWNET); err != nil {
@@ -331,6 +393,9 @@ func enterJail(s jailSpec) error {
 		if err = unix.Setrlimit(l.r, &unix.Rlimit{Cur: l.cur, Max: l.cur}); err != nil {
 			return err
 		}
+	}
+	if err = setJailOOMScoreAdj(s.OOMScoreAdj); err != nil {
+		return err
 	}
 	if err = syscall.Setgroups([]int{}); err != nil {
 		return err

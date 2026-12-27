@@ -17,6 +17,12 @@ Run CellGlen upgrades inside a stopped maintenance window — mixed-version roll
 | **Helper policy (`/etc/cellglen/vmm-helper.json`)** | Tiered live vs. drain-gated rules since `v0.7.1` | Expanding `slots`/`maxCaptureMiB`, updating `controlAddresses`/`controlCIDRs`, updating `egressAudit`, and monotonic egress ceiling widening can be applied live via `cellglen host policy-apply` without draining active sandboxes (`vmm-helper daemon` detects changes automatically or on `SIGHUP`). Narrowing ceilings or changing `uidBase`, `stateDir`, or `networkIPv6` still requires draining all sandboxes and snapshots first. |
 | **Host reboot, replacement, or resource changes** | Crash recovery across boots requires unchanged `runtimeCPU` policy and parent limits. Changing quotas or shrinking a pool requires a drained node. | Publish checkpoints and drain before planned reboots. See [cluster recovery order](backup-and-recovery.md#bring-a-multi-node-cluster-back-in-order). |
 
+### Upgrading from v0.9.0 to v0.9.1
+
+1. Upgrade `cellglen`, `vmm-helper` **and `vmm-jailer` together**. The new helper sends the OOM score even for `vmmOOMScoreAdj: 0`; an old jailer cannot accept it. Install the upgraded systemd units and restart the services. A daemon reload alone does not apply `OOMScoreAdjust=-900`. Check `/proc/<MainPID>/oom_score_adj` for `-900` and newly launched VMMs for the configured score (default `500`).
+2. Verify existing reservations and helper slots before enabling [workload memory limits](../reference/cli.md#multi-role-host-setup-diagnostics-and-systemd-services) or a startup CPU boost. Keep a copy of the original host boot settings, helper policy, node configuration and service units.
+3. Before rollback, drain runs created with nonzero `startupWeight` and restore the older configurations and units. The previous binaries do not understand the new memory fields, OOM setting, or startup-weight receipts.
+
 ### Workspace volume compatibility
 
 Drain guests using older volume-capable templates before upgrading. Rebuild the templates with the matching `envd` and a guest kernel supporting `openat2` and mount IDs. The worker no longer falls back to shell commands for volume operations.

@@ -54,6 +54,14 @@ See the [release notes](CHANGELOG.md#070---2026-12-22), [project status and limi
 
 CellGlen remains a microVM infrastructure layer. Calling platforms own tenant accounts, scoped tenant API keys, quotas, and billing, using CellGlen's metering and audit events.
 
+<a id="v091-hardening"></a>
+
+## v0.9.1 — Planned: Host Survival, Resource-Isolation Hardening & Operational Polish
+
+- **Host survival & OOM containment:** Isolate microVM memory exhaustion strictly inside the workload cgroup, protect control/helper daemons from OOM kills, enable sensible default node pressure conditions, and automatically detect and reclaim OOM-terminated sandboxes.
+- **Disk, I/O, network & guest-output isolation:** Harden full-disk (`ENOSPC`) teardown and self-healing paths, add configurable per-VM disk IOPS/bandwidth and network rate limiting alongside conntrack/bandwidth safeguards, and bound guest output streaming backpressure.
+- **Adversarial limit-break qualification & SharedFS polish:** Qualify host survival under beyond-limit KVM fault drills (oversubscribed memory OOM, full-disk `ENOSPC`, sustained 100% CPU saturation, disk IOPS storms, network/conntrack floods, and guest/SharedFS abuse), add follow-up SharedFS multi-mount ergonomics, and publish refreshed `v0.9.x` live KVM benchmark results.
+
 <a id="v10-production-scale"></a>
 
 ## v1.0.0 — Rolling-Upgrade & Production Freeze

@@ -584,7 +584,7 @@ func (a *Agent) routineInfo(ctx context.Context) response {
 	}
 	info.AdmissionReasonCode = reason
 	c := obs.Capacity
-	info.Conditions = a.observeNodeConditions(c, reason)
+	info.Conditions = a.observeNodeConditions(ctx, c, reason)
 	info.Heartbeat.CPUCapacityMilli = c.CapacityCPUMilli
 	info.Heartbeat.MemoryPoolBytes = uint64(max(int64(0), c.MemoryPoolBytes))
 	info.Heartbeat.ActiveInstances = snapshot.activeInstances

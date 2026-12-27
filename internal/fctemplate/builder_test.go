@@ -19,6 +19,88 @@ import (
 	"github.com/cwj2001/cellglen/internal/imagespec"
 )
 
+func TestBuildCgroupPlacementAndCleanup(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "cgroup.subtree_control"), []byte("cpu memory\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := prepareBuildCgroup(root, "", BuilderVMIDPrefix+"first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := prepareBuildCgroup(root, "", BuilderVMIDPrefix+"second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Name == second.Name {
+		t.Fatal("concurrent builds shared a cgroup")
+	}
+	for _, group := range []buildCgroup{first, second} {
+		if !filepath.IsLocal(group.Name) || group.Name == "." || filepath.Base(group.Name) != group.Name {
+			t.Fatalf("helper placement is not a leaf: %q", group.Name)
+		}
+		if st, err := os.Stat(filepath.Join(root, group.Name)); err != nil || !st.IsDir() {
+			t.Fatalf("missing build group %q: %v", group.Name, err)
+		}
+	}
+	if err := first.release(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, first.Name)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("terminated build left its cgroup: %v", err)
+	}
+	unproven := errors.New("helper could not confirm VM exit")
+	if err := second.release(unproven); !errors.Is(err, unproven) {
+		t.Fatalf("lost termination error: %v", err)
+	}
+	explicit, err := prepareBuildCgroup(root, second.Name, BuilderVMIDPrefix+"third")
+	if err != nil || explicit.Name != second.Name {
+		t.Fatalf("explicit placement changed: %q, %v", explicit.Name, err)
+	}
+	if err := explicit.release(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, second.Name)); err != nil {
+		t.Fatalf("removed an unproven or operator-managed group: %v", err)
+	}
+	legacy, err := prepareBuildCgroup(filepath.Join(root, "not-delegated"), "", BuilderVMIDPrefix+"fourth")
+	if err != nil || legacy.Name != "" {
+		t.Fatalf("unavailable delegation changed helper placement: %q, %v", legacy.Name, err)
+	}
+}
+
+func TestRetireBuildCgroup(t *testing.T) {
+	root := t.TempDir()
+	id := BuilderVMIDPrefix + "orphan"
+	leaf := filepath.Join(root, id)
+	if err := os.Mkdir(leaf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"", ".", "..", "sandbox", "./" + id, id + "/../" + id, leaf} {
+		if err := RetireBuildCgroup(root, invalid); err == nil {
+			t.Errorf("accepted invalid build ID %q", invalid)
+		}
+	}
+	link := filepath.Join(t.TempDir(), "root")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := RetireBuildCgroup(link, id); err == nil {
+		t.Fatal("followed symlink to cgroup root")
+	}
+	if _, err := os.Stat(leaf); err != nil {
+		t.Fatalf("unsafe cleanup removed leaf: %v", err)
+	}
+	for _, path := range []string{root, root, filepath.Join(root, "missing"), ""} {
+		if err := RetireBuildCgroup(path, id); err != nil {
+			t.Fatalf("retire under %q: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(leaf); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphan leaf remains: %v", err)
+	}
+}
+
 func TestBuilderVMID(t *testing.T) {
 	if !IsBuilderVMID(BuilderVMIDPrefix + strings.ToLower(rand.Text())) {
 		t.Fatal("generated builder ID not recognized")
@@ -568,5 +650,29 @@ cat "$4/guest-file" >"$5"
 			t.Fatalf("wrong or colliding Buildah lifecycle: %q", lines[i:i+6])
 		}
 		priorTag = tag
+	}
+}
+
+func TestRetireBuildCgroupIgnoresInaccessibleLegacyRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory mode 0000")
+	}
+	root := filepath.Join(t.TempDir(), "legacy-root")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(root, 0700) })
+	if err := RetireBuildCgroup(root, "template-builder-1234abcd"); err != nil {
+		t.Fatalf("RetireBuildCgroup on inaccessible legacy root = %v, want nil", err)
+	}
+	// Non-writable legacy root (mode 0500) must also be skipped cleanly.
+	if err := os.Chmod(root, 0500); err != nil {
+		t.Fatal(err)
+	}
+	if err := RetireBuildCgroup(root, "template-builder-1234abcd"); err != nil {
+		t.Fatalf("RetireBuildCgroup on read-only legacy root = %v, want nil", err)
 	}
 }

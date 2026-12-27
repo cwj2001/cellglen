@@ -1,19 +1,15 @@
 package cli
 
 import (
-	"bytes"
 	"fmt"
-	"math"
 	"os"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"github.com/cwj2001/cellglen/internal/hostboot"
 )
 
 const (
-	meminfoPath = "/proc/meminfo"
 	// Match the reserve enforced by worker.NodeResources.
 	memoryReserveMiB    = 4096
 	maxAutoMemoryPoolMB = 4096
@@ -21,24 +17,9 @@ const (
 )
 
 func readMemTotal(readFile func(string) ([]byte, error)) uint64 {
-	raw, err := readFile(meminfoPath)
-	if err != nil {
-		return 0
-	}
-	for line := range bytes.Lines(raw) {
-		value, ok := bytes.CutPrefix(line, []byte("MemTotal:"))
-		if !ok {
-			continue
-		}
-		fields := strings.Fields(string(value))
-		if len(fields) == 2 && fields[1] == "kB" {
-			if kb, err := strconv.ParseUint(fields[0], 10, 64); err == nil && kb <= math.MaxUint64/1024 {
-				return kb * 1024
-			}
-		}
-		break
-	}
-	return 0
+	// Day-zero sizing and doctor treat failed discovery as unknown.
+	total, _ := hostboot.ReadMemTotal(readFile)
+	return total
 }
 
 func defaultMemoryPoolMB(memTotalBytes uint64) int {

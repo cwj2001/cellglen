@@ -10,6 +10,7 @@ import (
 
 const (
 	vmmHelperSystemdUnitName = "cellglen-vmm-helper.service"
+	systemdOOMScoreAdjust    = "OOMScoreAdjust=-900\n"
 	vmmHelperCapabilities    = "CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL CAP_AUDIT_WRITE"
 )
 
@@ -65,7 +66,7 @@ func (s systemdUnitSpec) render() []byte {
 	}
 	unit.WriteString("ExecStart=" + systemdCommand(s.start...) + "\n" + systemdHUPReload +
 		"Restart=on-failure\nRestartSec=" + restart + "\nTimeoutStopSec=" + strconv.Itoa(s.stopSeconds) + "s\n" +
-		"KillSignal=SIGTERM\nSendSIGKILL=yes\nKillMode=" + s.killMode + "\nOOMPolicy=continue\n" +
+		"KillSignal=SIGTERM\nSendSIGKILL=yes\nKillMode=" + s.killMode + "\nOOMPolicy=continue\n" + systemdOOMScoreAdjust +
 		"StandardOutput=journal\nStandardError=journal\nSyslogIdentifier=" + s.name + "\n\n" +
 		"[Install]\nWantedBy=multi-user.target\n")
 	return []byte(unit.String())

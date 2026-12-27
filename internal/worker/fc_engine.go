@@ -863,6 +863,17 @@ func (f *Firecracker) reapBuildVM(ctx context.Context, driver fcSlotKiller, entr
 			return err
 		}
 	}
+	var root string
+	f.netMu.RLock()
+	if f.jail != nil {
+		root = f.jail.CgroupRoot
+	} else if r := f.w.resources; r != nil && r.cfg.RuntimeCPU != nil {
+		root = r.cfg.RuntimeCPU.Root
+	}
+	f.netMu.RUnlock()
+	if err := fctemplate.RetireBuildCgroup(root, entry.ID); err != nil {
+		return err
+	}
 	return os.RemoveAll(filepath.Join(cfg.Home, "snapshots", entry.ID))
 }
 

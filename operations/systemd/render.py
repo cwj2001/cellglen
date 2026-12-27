@@ -211,6 +211,7 @@ def render_units(values):
             "SendSIGKILL=yes\n"
             "KillMode=" + kill_mode + "\n"
             "OOMPolicy=continue\n"
+            "OOMScoreAdjust=-900\n"
             "StandardOutput=journal\n"
             "StandardError=journal\n"
             "SyslogIdentifier=cellglen-" + role + "\n"

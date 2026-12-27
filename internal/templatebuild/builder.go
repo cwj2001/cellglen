@@ -28,12 +28,13 @@ type Builder interface {
 // FirecrackerBuilder runs fctemplate builds with exclusive use of a configured
 // Firecracker slot per build. Configure it through NewManager.
 type FirecrackerBuilder struct {
-	config    FirecrackerBuildConfig
-	ociClient *oci.Client
-	slots     chan int
-	baseStore *BaseStore
-	driver    buildVMDriver
-	home      string
+	config     FirecrackerBuildConfig
+	ociClient  *oci.Client
+	slots      chan int
+	baseStore  *BaseStore
+	driver     buildVMDriver
+	home       string
+	cgroupRoot string
 
 	quarantined chan struct{}
 	quarantine  sync.Once
@@ -89,6 +90,10 @@ func newFirecrackerBuilderInJail(cfg FirecrackerBuildConfig, jail firecracker.Ja
 	if err != nil {
 		return nil, err
 	}
+	b := &FirecrackerBuilder{
+		config: cfg, slots: make(chan int, cfg.SlotMax-cfg.SlotMin+1), driver: driver,
+		home: jail.Home, cgroupRoot: jail.CgroupRoot, quarantined: make(chan struct{}),
+	}
 	// A controller may have no local execution node to recover its build
 	// slots. Finish recovery before making any slot available to Build.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -101,13 +106,9 @@ func newFirecrackerBuilderInJail(cfg FirecrackerBuildConfig, jail firecracker.Ja
 		if entry.Slot < cfg.SlotMin || entry.Slot > cfg.SlotMax || !fctemplate.IsBuilderVMID(entry.ID) {
 			continue
 		}
-		if err := reapBuildVM(ctx, driver, jail.Home, cfg.Helper, entry); err != nil {
+		if err := b.reapBuildVM(ctx, entry); err != nil {
 			return nil, fmt.Errorf("reap Firecracker builder %s in slot %d: %w", entry.ID, entry.Slot, err)
 		}
-	}
-	b := &FirecrackerBuilder{
-		config: cfg, slots: make(chan int, cfg.SlotMax-cfg.SlotMin+1), driver: driver, home: jail.Home,
-		quarantined: make(chan struct{}),
 	}
 	if cfg.BaseStoreDir != "" {
 		b.baseStore, err = OpenBaseStore(cfg.BaseStoreDir)
@@ -139,10 +140,10 @@ func (b *FirecrackerBuilder) Close() error {
 	return nil
 }
 
-func reapBuildVM(ctx context.Context, driver buildVMDriver, home, helper string, entry firecracker.ListEntry) error {
+func (b *FirecrackerBuilder) reapBuildVM(ctx context.Context, entry firecracker.ListEntry) error {
 	// Match ReserveBuildSlot in fctemplate.Build. A standalone builder may
 	// still own this byte; keep it leased through network and capture cleanup.
-	lease, err := os.OpenFile(filepath.Join(home, "networks.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lease, err := os.OpenFile(filepath.Join(b.home, "networks.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
@@ -150,15 +151,18 @@ func reapBuildVM(ctx context.Context, driver buildVMDriver, home, helper string,
 	if acquired, err := firecracker.TryNetworkSlot(lease, entry.Slot); err != nil || !acquired {
 		return err
 	}
-	if err := driver.KillSlot(ctx, entry.ID, entry.Slot); err != nil {
+	if err := b.driver.KillSlot(ctx, entry.ID, entry.Slot); err != nil {
 		return err
 	}
-	if helper != "" {
-		if err := downBuildNetwork(ctx, helper, entry); err != nil {
+	if b.config.Helper != "" {
+		if err := downBuildNetwork(ctx, b.config.Helper, entry); err != nil {
 			return err
 		}
 	}
-	return os.RemoveAll(filepath.Join(home, "snapshots", entry.ID))
+	if err := fctemplate.RetireBuildCgroup(b.cgroupRoot, entry.ID); err != nil {
+		return err
+	}
+	return os.RemoveAll(filepath.Join(b.home, "snapshots", entry.ID))
 }
 
 func downBuildNetwork(ctx context.Context, helper string, entry firecracker.ListEntry) error {
@@ -249,7 +253,7 @@ func (b *FirecrackerBuilder) reapSlot(slot int) error {
 	}
 	for _, entry := range entries {
 		if entry.Slot == slot && fctemplate.IsBuilderVMID(entry.ID) {
-			if err := reapBuildVM(ctx, b.driver, b.home, b.config.Helper, entry); err != nil {
+			if err := b.reapBuildVM(ctx, entry); err != nil {
 				return fmt.Errorf("reap Firecracker builder VM: %w", err)
 			}
 		}

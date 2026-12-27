@@ -68,7 +68,7 @@ func (a *Agent) serveReadinessProbe(w http.ResponseWriter, r *http.Request) {
 	}
 	capacity := a.resources.ObserveCapacity(r.Context())
 	kvm, helper := true, true
-	for _, condition := range a.observeNodeConditions(capacity, admissionReason) {
+	for _, condition := range a.observeNodeConditions(r.Context(), capacity, admissionReason) {
 		switch condition.Type {
 		case NodeConditionKVMUnavailable:
 			kvm = false

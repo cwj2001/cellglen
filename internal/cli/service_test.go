@@ -87,6 +87,22 @@ ActiveEnterTimestamp=Sun 2026-12-06 10:00:00 UTC
 UnitFileState=enabled
 `
 
+func TestSystemdProtectsEveryDaemonFromWorkloadOOM(t *testing.T) {
+	for _, role := range []string{"vmm-helper", "local", "node-agent", "controller", "data-gateway"} {
+		var unit []byte
+		if role == "vmm-helper" {
+			unit = renderVMMHelperSystemdUnit("/usr/local/bin/vmm-helper")
+		} else {
+			unit = renderRoleSystemdUnit(role, "CellGlen", "/usr/local/bin/cellglen", "/etc/cellglen/config.json", 2000, 60)
+		}
+		_, service, _ := strings.Cut(string(unit), "[Service]\n")
+		service, _, _ = strings.Cut(service, "\n[Install]")
+		if strings.Count(service, "OOMScoreAdjust=") != 1 || !strings.Contains(service, "\nOOMScoreAdjust=-900\n") {
+			t.Errorf("%s lacks the daemon OOM protection in [Service]:\n%s", role, unit)
+		}
+	}
+}
+
 func TestServiceAutoDetectAndAmbiguity(t *testing.T) {
 	// 1. No CellGlen units installed -> service_not_installed (exit 4).
 	r := &fakeServiceRunner{units: map[string]bool{}, euid: 1000, showOutput: activeShowOutput}

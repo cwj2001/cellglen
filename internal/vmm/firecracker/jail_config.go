@@ -52,6 +52,15 @@ type JailConfig struct {
 	WarmPool              *int               `json:"warmPool,omitempty"`
 	JailerPath            string             `json:"jailerPath,omitempty"`
 	JailerMemoryMerge     bool               `json:"jailerMemoryMerge,omitempty"`
+	VMMOOMScoreAdj        *int               `json:"vmmOOMScoreAdj,omitempty"` // defaults to 500; valid range [0, 1000]
+}
+
+// EffectiveVMMOOMScoreAdj returns the score adjustment for newly jailed VMMs.
+func (c JailConfig) EffectiveVMMOOMScoreAdj() int {
+	if c.VMMOOMScoreAdj == nil {
+		return 500
+	}
+	return *c.VMMOOMScoreAdj
 }
 
 func LoadJailConfig(path string) (JailConfig, error) {
@@ -98,7 +107,7 @@ func (c JailConfig) AuditSettings() EgressAuditConfig {
 func DecodeJailConfig(data []byte) (JailConfig, error) {
 	fields, err := objectFields(data, "uidBase", "slots", "nodeUID", "home", "firecracker", "kernel", "cgroupRoot", "stateDir", "maxCaptureMiB",
 		"egress", "networkIPv6", "egressAudit", "controlAddresses", "controlCIDRs", "allowCredentialBroker", "credentialBrokerPorts",
-		"maxDomainSetElements", "netBackend", "nftBackend", "warmPool", "jailerPath", "jailerMemoryMerge")
+		"maxDomainSetElements", "netBackend", "nftBackend", "warmPool", "jailerPath", "jailerMemoryMerge", "vmmOOMScoreAdj")
 	if err != nil {
 		return JailConfig{}, err
 	}
@@ -131,6 +140,9 @@ func DecodeJailConfig(data []byte) (JailConfig, error) {
 	}
 	if c.WarmPool != nil && *c.WarmPool < 0 {
 		return JailConfig{}, errors.New("warmPool must not be negative")
+	}
+	if score := c.EffectiveVMMOOMScoreAdj(); score < 0 || score > 1000 {
+		return JailConfig{}, errors.New("vmmOOMScoreAdj must be between 0 and 1000")
 	}
 	if _, ok := fields["maxDomainSetElements"]; ok && c.MaxDomainSetElements == 0 {
 		return JailConfig{}, errors.New("maxDomainSetElements must be positive")

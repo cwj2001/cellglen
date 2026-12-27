@@ -60,7 +60,7 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 	}
 	info.SupportsRelocatableVolumes = relocatable
 	info.AdmissionReasonCode = admissionReason
-	info.Conditions = a.observeNodeConditions(a.resources.ObserveCapacity(ctx), admissionReason)
+	info.Conditions = a.observeNodeConditions(ctx, a.resources.ObserveCapacity(ctx), admissionReason)
 	catalog := a.templateCatalog()
 	if a.hasCatalog {
 		info.TemplateCatalog = catalog
