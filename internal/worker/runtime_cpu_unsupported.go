@@ -28,7 +28,11 @@ func (*RuntimeCPURoot) createRun(RuntimeCPURunSpec, *phasetrace.Recorder) (*Runt
 	return nil, ErrRuntimeCPUUnsupported
 }
 
-func (*RuntimeCPURoot) RecoverRun(RuntimeCPUReceipt) (*RuntimeCPURun, error) {
+func (r *RuntimeCPURoot) RecoverRun(receipt RuntimeCPUReceipt) (*RuntimeCPURun, error) {
+	return r.recoverRun(receipt, false)
+}
+
+func (*RuntimeCPURoot) recoverRun(RuntimeCPUReceipt, bool) (*RuntimeCPURun, error) {
 	return nil, ErrRuntimeCPUUnsupported
 }
 
@@ -37,6 +41,10 @@ func (*RuntimeCPURoot) Receipt() RuntimeCPUReceipt { return RuntimeCPUReceipt{} 
 func (*RuntimeCPURoot) Close() error { return ErrRuntimeCPUUnsupported }
 
 func (*RuntimeCPURun) Receipt() RuntimeCPUReceipt { return RuntimeCPUReceipt{} }
+
+func (*RuntimeCPURun) IsStartupBoosted() bool { return false }
+
+func (*RuntimeCPURun) SettleSteadyWeight() error { return ErrRuntimeCPUUnsupported }
 
 func (*RuntimeCPURun) ApplyDiskIO(DeviceID, DiskIOLimits) error { return ErrRuntimeIOUnsupported }
 

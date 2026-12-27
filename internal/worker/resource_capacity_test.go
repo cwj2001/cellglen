@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -112,6 +113,54 @@ func TestOvercommittedMemoryBudgetDoesNotOverflow(t *testing.T) {
 		if capacity.Availability != "available" || capacity.AvailableMemoryBytes != 0 || capacity.CommittedMemoryBytes != math.MaxInt64 {
 			t.Fatalf("overcommitment became invalid instead of full: %+v", capacity)
 		}
+	}
+}
+
+func TestMemoryDeficitsSaturateWithoutMintingPlacementHeadroom(t *testing.T) {
+	n, _ := diagnosticResourcePool(t)
+	n.mu.Lock()
+	n.committed, n.pending = math.MaxInt64, math.MaxInt64
+	n.frame.applyLimit(2<<30, math.MaxInt64, true)
+	n.publishCapacityLocked()
+	n.mu.Unlock()
+	if a := n.Admission(1, 1); a.Accepting || a.AvailableMemoryBytes != math.MinInt64 {
+		t.Fatalf("pending forecast wrapped the workload deficit: %+v", a)
+	}
+	if c := n.ObservePlacementCapacity(t.Context()); c.Capacity.Availability != "available" || c.Capacity.AvailableMemoryBytes != 0 {
+		t.Fatalf("saturated workload deficit became unusable evidence: %+v", c)
+	}
+	if physical, ok := n.ObservePhysicalMemory(t.Context()); !ok || physical.AvailableBytes != 0 {
+		t.Fatalf("saturated physical deficit = %+v, ok=%t", physical, ok)
+	}
+	n.mu.Lock()
+	n.frame.dedicatedMemoryAvail = n.frame.dedicatedMemoryTotal + 1
+	n.publishCapacityLocked()
+	n.mu.Unlock()
+	if c := n.ObservePlacementCapacity(t.Context()); c.Capacity.Availability != "unavailable" || c.ResourceSequence != 0 {
+		t.Fatalf("impossible workload counter supplied placement evidence: %+v", c)
+	}
+}
+
+func TestPhysicalDiskObservationReportsBackingNotPool(t *testing.T) {
+	n, _ := openDiskNumeric(t, filepath.Join(t.TempDir(), "node"), testDiskConfig(t.TempDir()), testDiskFrame(), Guaranteed)
+	if d, ok := n.ObservePhysicalDisk(t.Context()); !ok || d.TotalBytes != 20<<30 || d.AvailableBytes != 12<<30 {
+		t.Fatalf("physical disk replaced with pool-bounded headroom: %+v, ok=%t", d, ok)
+	}
+	n.mu.Lock()
+	original := n.frame.disk
+	for _, counters := range [][2]int64{{0, 0}, {-1, 0}, {100, -1}, {100, 101}} {
+		n.frame.disk.totalBytes, n.frame.disk.availBytes = counters[0], counters[1]
+		n.publishCapacityLocked()
+		if d, ok := n.ObservePhysicalDisk(t.Context()); ok || d != (PhysicalDiskObservation{}) {
+			t.Errorf("invalid counters %v provided pressure evidence: %+v, ok=%t", counters, d, ok)
+		}
+	}
+	n.frame.disk = original
+	n.frame.at = time.Now().Add(-4 * n.cadence)
+	n.publishCapacityLocked()
+	n.mu.Unlock()
+	if _, ok := n.ObservePhysicalDisk(t.Context()); ok {
+		t.Fatal("stale backing counters reported as fresh")
 	}
 }
 

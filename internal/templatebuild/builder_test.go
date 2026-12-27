@@ -56,8 +56,18 @@ func TestFirecrackerBuilderReapsOnlyUnleasedBuildSlots(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	root := t.TempDir()
+	// The stopped VM has no leaf (legacy placement or cleanup already ran).
+	for _, id := range []string{"template-builder-orphan", "template-builder-live"} {
+		if err := os.Mkdir(filepath.Join(root, id), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var killed []firecracker.ListEntry
 	driver := buildVMInventory{entries: entries, kill: func(id string, slot int) error {
+		if _, err := os.Stat(filepath.Join(root, id)); slot == 3 && err != nil {
+			t.Fatalf("leaf retired before kill: %v", err)
+		}
 		if acquired, err := firecracker.TryNetworkSlot(lease, slot); err != nil || acquired {
 			t.Fatalf("slot %d not held during kill: acquired=%v err=%v", slot, acquired, err)
 		}
@@ -65,9 +75,15 @@ func TestFirecrackerBuilderReapsOnlyUnleasedBuildSlots(t *testing.T) {
 		return nil
 	}}
 	cfg := FirecrackerBuildConfig{SlotMin: 3, SlotMax: 7}
-	b, err := newFirecrackerBuilderInJail(cfg, firecracker.JailConfig{Home: home, Slots: 8}, driver)
+	b, err := newFirecrackerBuilderInJail(cfg, firecracker.JailConfig{Home: home, Slots: 8, CgroupRoot: root}, driver)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "template-builder-orphan")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphan cgroup remains: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "template-builder-live")); err != nil {
+		t.Fatalf("live builder lost its cgroup: %v", err)
 	}
 	want := []firecracker.ListEntry{{ID: "template-builder-orphan", Slot: 3}, {ID: "template-builder-stopped", Slot: 7}}
 	if !slices.Equal(killed, want) {
@@ -94,11 +110,21 @@ func TestFirecrackerBuilderReapsOnlyUnleasedBuildSlots(t *testing.T) {
 }
 
 func TestFirecrackerBuilderRecoveryFailureReturnsNoSlots(t *testing.T) {
-	for _, stage := range []string{"list", "lease", "kill", "status", "net-down", "snapshot"} {
+	for _, stage := range []string{"list", "lease", "kill", "status", "net-down", "cgroup", "snapshot"} {
 		t.Run(stage, func(t *testing.T) {
 			home := t.TempDir()
 			entry := firecracker.ListEntry{ID: "template-builder-orphan", Slot: 3, Alive: true}
 			capture := filepath.Join(home, "snapshots", entry.ID)
+			root := t.TempDir()
+			leaf := filepath.Join(root, entry.ID)
+			if err := os.Mkdir(leaf, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if stage == "cgroup" {
+				if err := os.Mkdir(filepath.Join(leaf, "busy"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if stage == "snapshot" {
 				if err := os.Symlink("snapshots", filepath.Dir(capture)); err != nil {
 					t.Fatal(err)
@@ -137,12 +163,15 @@ esac
 				driver.listErr = failure
 			}
 			cfg := FirecrackerBuildConfig{Helper: "/helper", SlotMin: 2, SlotMax: 3}
-			b, err := newFirecrackerBuilderInJail(cfg, firecracker.JailConfig{Home: home, Slots: 3}, driver)
+			b, err := newFirecrackerBuilderInJail(cfg, firecracker.JailConfig{Home: home, Slots: 3, CgroupRoot: root}, driver)
 			if b != nil || err == nil {
 				t.Fatalf("startup returned builder=%v, err=%v", b, err)
 			}
 			if (stage == "list" || stage == "kill") && !errors.Is(err, failure) {
 				t.Fatalf("lost driver error: %v", err)
+			}
+			if _, err := os.Stat(leaf); stage != "snapshot" && err != nil {
+				t.Fatalf("removed cgroup after %s failure: %v", stage, err)
 			}
 			if _, err := os.Stat(capture); stage != "snapshot" && err != nil {
 				t.Fatalf("removed capture after %s failure: %v", stage, err)

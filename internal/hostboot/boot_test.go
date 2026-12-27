@@ -1,8 +1,12 @@
 package hostboot
 
 import (
+	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -65,7 +69,7 @@ func TestRootFileDoesNotOpenDevicesOrMagicLinks(t *testing.T) {
 
 func TestBootCPUConfigurationRejectsInvalidAndUnboundedLimits(t *testing.T) {
 	const valid = `{"version":1,"parentQuotaUS":800000,"periodUS":100000}`
-	if c, err := decodeConfig([]byte(valid)); err != nil || c != (Config{1, 800000, 100000}) {
+	if c, err := decodeConfig([]byte(valid)); err != nil || c != (Config{Version: 1, ParentQuotaUS: 800000, PeriodUS: 100000}) {
 		t.Fatalf("boot config could not restore the provisioned ceiling: %+v, %v", c, err)
 	}
 	for _, raw := range []string{
@@ -78,6 +82,259 @@ func TestBootCPUConfigurationRejectsInvalidAndUnboundedLimits(t *testing.T) {
 		if _, err := decodeConfig([]byte(raw)); err == nil {
 			t.Errorf("accepted invalid boot configuration %q", raw)
 		}
+	}
+}
+
+func TestBootMemoryConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		max, high uint64
+		unlimited bool
+		invalid   bool
+	}{
+		{name: "legacy"},
+		{name: "explicit unlimited", unlimited: true},
+		{name: "finite max only", max: 256 << 20},
+		{name: "finite max and high", max: 256 << 20, high: 128 << 20},
+		{name: "largest finite page count", max: 1<<63 - 8192},
+		{name: "kernel unlimited page count", max: math.MaxInt64 &^ 4095, invalid: true},
+		{name: "over signed range", max: 1 << 63, invalid: true},
+		{name: "small max", max: 255 << 20, invalid: true},
+		{name: "unaligned max", max: 256<<20 + 1, invalid: true},
+		{name: "unaligned high", max: 256 << 20, high: 128<<20 + 1, invalid: true},
+		{name: "small high", max: 256 << 20, high: 127 << 20, invalid: true},
+		{name: "high equals max", max: 256 << 20, high: 256 << 20, invalid: true},
+		{name: "high exceeds max", max: 256 << 20, high: 257 << 20, invalid: true},
+		{name: "high alone", high: 128 << 20, invalid: true},
+		{name: "unlimited and max", max: 256 << 20, unlimited: true, invalid: true},
+		{name: "unlimited and high", high: 128 << 20, unlimited: true, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := fmt.Appendf(nil, `{"version":1,"parentQuotaUS":800000,"periodUS":100000,"parentMemoryMaxBytes":%d,"parentMemoryHighBytes":%d,"parentMemoryUnlimited":%t}`, tc.max, tc.high, tc.unlimited)
+			cfg, err := decodeConfig(raw)
+			if (err != nil) != tc.invalid {
+				t.Fatalf("decodeConfig(%s) returned %+v, %v", raw, cfg, err)
+			}
+			if !tc.invalid && (cfg.ParentMemoryMaxBytes != tc.max || cfg.ParentMemoryHighBytes != tc.high || cfg.ParentMemoryUnlimited != tc.unlimited) {
+				t.Fatalf("decoded incorrect memory mode: %+v", cfg)
+			}
+		})
+	}
+	for _, cfg := range []Config{
+		{Version: 1, ParentQuotaUS: 800000, PeriodUS: 100000, ParentMemoryMaxBytes: 256<<20 + 4096},
+		{Version: 1, ParentQuotaUS: 800000, PeriodUS: 100000, ParentMemoryMaxBytes: 256 << 20, ParentMemoryHighBytes: 128<<20 + 4096},
+	} {
+		if !cfg.valid() || cfg.validate(64<<10) == nil {
+			t.Fatalf("64 KiB pages should reject an otherwise valid 4 KiB-aligned limit: %+v", cfg)
+		}
+	}
+}
+
+func TestMemTotalParsing(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		want      uint64
+		readErr   error
+	}{
+		{name: "kernel format", raw: "MemTotal:\t8388608 kB\nMemFree: 42 kB\n", want: 8 << 30},
+		{name: "not found", readErr: os.ErrNotExist},
+		{name: "missing field", raw: "MemAvailable: 42 kB\n"},
+		{name: "zero is unknown", raw: "MemTotal: 0 kB\n"},
+		{name: "negative", raw: "MemTotal: -1 kB\n"},
+		{name: "bad units", raw: "MemTotal: 1 MB\n"},
+		{name: "extra tokens", raw: "MemTotal: 1 kB trailing\n"},
+		{name: "malformed number", raw: "MemTotal: 1.5 kB\n"},
+		{name: "converting KiB overflows", raw: "MemTotal: 18014398509481984 kB\n"},
+		{name: "duplicate field", raw: "MemTotal: 1 kB\nMemTotal: 2 kB\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ReadMemTotal(func(path string) ([]byte, error) {
+				if path != "/proc/meminfo" {
+					t.Fatalf("unexpected meminfo path %s", path)
+				}
+				return []byte(tc.raw), tc.readErr
+			})
+			if got != tc.want || (err != nil) != (tc.want == 0) || (tc.readErr != nil && !errors.Is(err, tc.readErr)) {
+				t.Fatalf("ReadMemTotal returned %d, %v; want %d", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestMemoryLimitPageBoundaries(t *testing.T) {
+	cfg := Config{Version: 1, ParentQuotaUS: 800000, PeriodUS: 100000, ParentMemoryMaxBytes: 1 << 30}
+	if cfg.validate(0) == nil {
+		t.Fatal("validated a limit with unknown page size")
+	}
+	if limit, high := ComputeNodeParentMemoryLimits(8<<30, 0, 0); limit != 0 || high != 0 {
+		t.Fatalf("invented page alignment: %d/%d", limit, high)
+	}
+	for _, page := range []uint64{4096, 64 << 10} {
+		sentinel := uint64(math.MaxInt64) / page * page
+		cfg.ParentMemoryMaxBytes = sentinel
+		if cfg.validate(page) == nil {
+			t.Fatalf("accepted the kernel unlimited sentinel for %d-byte pages", page)
+		}
+		cfg.ParentMemoryMaxBytes, cfg.ParentMemoryHighBytes = ComputeNodeParentMemoryLimits(math.MaxUint64, 0, page)
+		if cfg.ParentMemoryMaxBytes != sentinel-page || cfg.validate(page) != nil {
+			t.Fatalf("autosizing did not stop one page below the sentinel: %+v", cfg)
+		}
+	}
+	page := uint64(os.Getpagesize())
+	if _, ok := ParseFiniteMemoryMax(fmt.Sprint(uint64(math.MaxInt64) / page * page)); ok {
+		t.Fatal("unlimited page counter reported as finite")
+	}
+}
+
+func TestComputeNodeParentMemoryLimits(t *testing.T) {
+	const GiB = 1 << 30
+	const largest = 1<<63 - 8192
+	for _, tc := range []struct {
+		name                                 string
+		total, pool, page, wantMax, wantHigh uint64
+	}{
+		{"just below threshold", 5*GiB - 1, 1 * GiB, 4096, 0, 0},
+		{"threshold and high cap", 5 * GiB, 1 * GiB, 4096, 4 * GiB, 4*GiB - (256 << 20)},
+		{"reserve rounded up and max rounded down", 16*GiB + 1024, 0, 64 << 10, 15461842944, 14688714752},
+		{"pool above default throttle", 128 * GiB, 120 * GiB, 4096, 125 * GiB, 120 * GiB},
+		{"cap overrides oversized pool", 128 * GiB, math.MaxUint64, 4096, 125 * GiB, 125*GiB - (256 << 20)},
+		{"near uint64 overflow clamps to valid limit", math.MaxUint64, math.MaxUint64, 4096, largest, largest - (256 << 20)},
+		{"overflow-safe percentage", math.MaxUint64, 0, 4096, largest, largest * 95 / 100 / 4096 * 4096},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			maxBytes, highBytes := ComputeNodeParentMemoryLimits(tc.total, tc.pool, tc.page)
+			if maxBytes != tc.wantMax || highBytes != tc.wantHigh {
+				t.Fatalf("got %d/%d; want %d/%d", maxBytes, highBytes, tc.wantMax, tc.wantHigh)
+			}
+			cfg := Config{Version: 1, ParentQuotaUS: 800000, PeriodUS: 100000, ParentMemoryMaxBytes: maxBytes, ParentMemoryHighBytes: highBytes}
+			if err := cfg.validate(tc.page); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCgroupControllersEnableSeparately(t *testing.T) {
+	for _, tc := range []struct {
+		name, available, enabled string
+		required, active         bool
+		wantWrites               []string
+	}{
+		{"finite memory required", "cpu io memory", "io", true, true, []string{"+cpu", "+memory"}},
+		{"legacy enables available memory", "cpu memory", "cpu", false, true, []string{"+memory"}},
+		{"already enabled", "cpu memory", "memory cpu pids", true, true, nil},
+		{"legacy without memory", "cpu pids", "", false, false, []string{"+cpu"}},
+		{"finite errors without memory", "cpu pids", "", true, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writes []string
+			fs := testCgroupControls(map[string]string{"cgroup.controllers": tc.available, "cgroup.subtree_control": tc.enabled}, func(name, value string) {
+				if name != "cgroup.subtree_control" {
+					t.Fatalf("unexpected write to %s", name)
+				}
+				writes = append(writes, value)
+			})
+			changed, active, err := fs.enableControllers(tc.required)
+			if active != tc.active || (err != nil) != (tc.required && !tc.active) || changed != (len(tc.wantWrites) > 0) || !slices.Equal(writes, tc.wantWrites) {
+				t.Fatalf("controller setup = %v, %v, %v; writes %v", changed, active, err, writes)
+			}
+		})
+	}
+}
+
+func testCgroupControls(values map[string]string, afterWrite func(string, string)) cgroupControls {
+	return cgroupControls{
+		read: func(name string) (string, error) {
+			raw, ok := values[name]
+			if !ok {
+				return "", os.ErrNotExist
+			}
+			return strings.TrimSpace(raw), nil
+		},
+		write: func(name, value string) error {
+			values[name] = value + "\n"
+			afterWrite(name, value)
+			return nil
+		},
+	}
+}
+
+func TestCgroupMemoryLimitModes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cfg    Config
+		active bool
+		want   []string
+	}{
+		{"legacy leaves finite settings alone", Config{}, true, []string{"memory.oom.group=0"}},
+		{"explicit opt-out clears both", Config{ParentMemoryUnlimited: true}, true, []string{"memory.oom.group=0", "memory.max=max", "memory.high=max"}},
+		{"opt-out without controller", Config{ParentMemoryUnlimited: true}, false, nil},
+		{"max-only leaves high alone", Config{ParentMemoryMaxBytes: 2 << 30}, true, []string{"memory.oom.group=0", "memory.max=2147483648"}},
+		{"finite with high", Config{ParentMemoryMaxBytes: 2 << 30, ParentMemoryHighBytes: 768 << 20}, true, []string{"memory.oom.group=0", "memory.max=2147483648", "memory.high=805306368"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writes []string
+			values := map[string]string{}
+			if tc.active {
+				values = map[string]string{"memory.oom.group": "1\n", "memory.max": "1073741824\n", "memory.high": "536870912\n"}
+			}
+			fs := testCgroupControls(values, func(name, value string) { writes = append(writes, name+"="+value) })
+			changed, err := fs.prepareMemory(tc.cfg, tc.active, PrepareCgroupOptions{})
+			if err != nil || changed != (len(tc.want) != 0) || !slices.Equal(writes, tc.want) {
+				t.Fatalf("wrong mutations: %v (changed=%v, err=%v), want %v", writes, changed, err, tc.want)
+			}
+			if changed, err := fs.prepareMemory(tc.cfg, tc.active, PrepareCgroupOptions{}); changed || err != nil || !slices.Equal(writes, tc.want) {
+				t.Fatalf("reapplying settings mutated %v (changed=%v, err=%v)", writes, changed, err)
+			}
+		})
+	}
+}
+
+func TestCgroupMemoryLiveReductionAndReadback(t *testing.T) {
+	cfg := Config{ParentMemoryMaxBytes: 256 << 20, ParentMemoryHighBytes: 128 << 20}
+	const (
+		newMax  = "268435456"
+		newHigh = "134217728"
+	)
+	for _, tc := range []struct {
+		name, oldMax, current string
+		force                 bool
+		badReadback, wantErr  string
+		wantMax, wantHigh     string
+	}{
+		{name: "drained", oldMax: "max", current: "0", wantMax: newMax, wantHigh: newHigh},
+		{name: "populated just below 90 percent", oldMax: "max", current: "241591909", wantMax: newMax, wantHigh: newHigh},
+		{name: "populated at 90 percent from unlimited", oldMax: "max", current: "241591910", wantErr: "drain the node or explicitly pass --force-memory-limit", wantMax: "max", wantHigh: "max"},
+		{name: "usage equals proposed limit", oldMax: "536870912", current: newMax, wantErr: "--force-memory-limit", wantMax: "536870912", wantHigh: "max"},
+		{name: "forced decrease when over limit", oldMax: "max", current: "300000000", force: true, wantMax: newMax, wantHigh: newHigh},
+		{name: "raise does not need usage", oldMax: "134217728", wantMax: newMax, wantHigh: newHigh},
+		{name: "identical limit with high charge", oldMax: newMax, current: "300000000", wantMax: newMax, wantHigh: newHigh},
+		{name: "garbled current max", oldMax: "malformed", current: "0", wantErr: "invalid current memory.max", wantMax: "malformed", wantHigh: "max"},
+		{name: "missing usage is unsafe", oldMax: "max", wantErr: "read memory.current", wantMax: "max", wantHigh: "max"},
+		{name: "garbled usage is unsafe", oldMax: "max", current: "0 extra", wantErr: "invalid memory.current", wantMax: "max", wantHigh: "max"},
+		{name: "max readback mismatch with force", oldMax: "max", force: true, badReadback: "memory.max", wantErr: "read back memory.max", wantMax: "0", wantHigh: "max"},
+		{name: "high readback mismatch", oldMax: "max", current: "0", badReadback: "memory.high", wantErr: "read back memory.high", wantMax: newMax, wantHigh: "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := map[string]string{"memory.max": tc.oldMax, "memory.high": "max"}
+			if tc.current != "" {
+				values["memory.current"] = tc.current
+			}
+			var wrote bool
+			fs := testCgroupControls(values, func(name, value string) {
+				wrote = true
+				if name == tc.badReadback {
+					values[name] = "0"
+				}
+			})
+			changed, err := fs.prepareMemory(cfg, true, PrepareCgroupOptions{AllowUnsafeLiveReduction: tc.force})
+			if (err != nil) != (tc.wantErr != "") || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) || changed != wrote {
+				t.Fatalf("unexpected change/error: %v (%v)", changed, err)
+			}
+			if strings.TrimSpace(values["memory.max"]) != tc.wantMax || strings.TrimSpace(values["memory.high"]) != tc.wantHigh {
+				t.Fatalf("memory.max/high = %q/%q; want %s/%s", values["memory.max"], values["memory.high"], tc.wantMax, tc.wantHigh)
+			}
+		})
 	}
 }
 

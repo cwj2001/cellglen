@@ -126,11 +126,47 @@ func stateReserveLow(bytes, freeInodes, totalInodes int64) bool {
 	return bytes < unconditionalStateReserveBytes || totalInodes > 0 && freeInodes < unconditionalStateReserveInodes
 }
 
+// memoryEnvelope keeps the host and shared ancestors separate from the one
+// proven workload-only cgroup. The latter already excludes host headroom.
+type memoryEnvelope struct {
+	memory, memoryTotal                        int64
+	dedicatedMemoryValid                       bool
+	dedicatedMemoryAvail, dedicatedMemoryTotal int64
+}
+
+func (m *memoryEnvelope) applyLimit(limit, current int64, dedicated bool) {
+	// Both raw counters are nonnegative int64s. Keep signed deficits when
+	// memory.current exceeds a newly lowered maximum; never credit file cache.
+	free := limit - current
+	if dedicated {
+		m.dedicatedMemoryValid = true
+		m.dedicatedMemoryAvail, m.dedicatedMemoryTotal = free, limit
+		return
+	}
+	m.memory = min(m.memory, free)
+	m.memoryTotal = min(m.memoryTotal, limit)
+}
+
+func (m *memoryEnvelope) effectivePoolLimit() int64 {
+	limit := saturatingSub(m.memoryTotal, systemReserveBytes)
+	if m.dedicatedMemoryValid {
+		limit = min(limit, m.dedicatedMemoryTotal)
+	}
+	return limit
+}
+
+func (m *memoryEnvelope) effectiveHeadroom() int64 {
+	free := saturatingSub(m.memory, systemReserveBytes)
+	if m.dedicatedMemoryValid {
+		free = min(free, m.dedicatedMemoryAvail)
+	}
+	return free
+}
+
 type resourceFrame struct {
+	memoryEnvelope
 	at                time.Time
 	capacity, freeCPU int64 // milliCPU, already excluding unreserved busy work
-	memory            int64
-	memoryTotal       int64
 	disk              diskFrame
 	err               error
 	reason            string
@@ -200,6 +236,7 @@ type NodeResources struct {
 	identity                string
 	placementEpoch          string
 	placementSequence       atomic.Uint64
+	capacitySeq             atomic.Uint64
 	capacitySnapshot        atomic.Pointer[capacitySnapshot]
 	db                      *sql.DB
 	readDB                  *sql.DB
@@ -671,12 +708,12 @@ func (n *NodeResources) prepareResourcePolicies(tx *sql.Tx, initialDiskFrame dis
 	} else {
 		pool = n.cfg.MemoryPoolBytes
 		if pool == 0 {
-			pool = n.frame.memory - systemReserveBytes
+			pool = n.frame.effectiveHeadroom()
 		}
 		if pool <= 0 {
 			return errors.New("initial node memory headroom does not exceed 4GiB system reserve; configure an assigned pool only with adequate headroom")
 		}
-		if pool > n.frame.memoryTotal-systemReserveBytes {
+		if pool > n.frame.effectivePoolLimit() {
 			return errors.New("initial assigned memory pool exceeds total memory limit minus reserve")
 		}
 		n.cfg.MemoryPoolBytes = pool
@@ -712,7 +749,7 @@ func (n *NodeResources) reopenMemoryPolicy(tx *sql.Tx, modeColumn, oldMode strin
 	// Preserve that custody across reopen so absence can still be settled.
 	if pool == 0 || pool == oldPool {
 		pool = oldPool
-	} else if pool > n.frame.memoryTotal-systemReserveBytes {
+	} else if pool > n.frame.effectivePoolLimit() {
 		return errors.New("explicit assigned memory pool exceeds current total memory limit minus reserve")
 	}
 	n.cfg.MemoryPoolBytes = pool
@@ -1297,7 +1334,7 @@ func (n *NodeResources) drainLocked() {
 				n.reservationErrorLocked(w, err)
 				break
 			}
-			c := &StartupClaim{node: n, trace: w.trace, sid: w.sid, vcpus: w.vcpus, cpu: w.cpu, memory: w.memory, diskBytes: w.diskBytes, diskInodes: w.diskInodes, guestInodes: w.guestInodes}
+			c := &StartupClaim{node: n, trace: w.trace, sid: w.sid, vcpus: w.vcpus, cpu: w.cpu, memory: w.memory, declaredMemory: w.declaredMemory, diskBytes: w.diskBytes, diskInodes: w.diskInodes, guestInodes: w.guestInodes}
 			w.lease, n.claims[w.sid] = c, c
 			n.cpu += w.cpu
 			n.pending += w.memory
@@ -1404,7 +1441,7 @@ type StartupClaim struct {
 	trace                           *phasetrace.Recorder
 	sid                             string
 	vcpus                           int // declared geometry, independent of the startup milliCPU forecast
-	cpu, memory                     int64
+	cpu, memory, declaredMemory     int64
 	diskBytes, diskInodes           int64
 	guestInodes, pendingGuestInodes int64
 	newReservation                  bool
@@ -1414,7 +1451,8 @@ type StartupClaim struct {
 	startAttempted                  bool
 	runtimeCPUUnknown               bool
 	runtimeCPURetirementPending     bool
-	retryFinish                     bool // no native effect; claims[sid] still excludes other work
+	fullChargeHeld                  bool // failed weight settlement already debited declared RAM
+	retryFinish                     bool // retry only SQLite settlement; claims[sid] excludes other work
 	runtimeCPUOperation             string
 }
 
@@ -1594,6 +1632,27 @@ func (c *StartupClaim) Finish(owned, ready bool) error {
 		return err
 	}
 	defer c.endOperation()
+	n := c.node
+	if !c.finished && ready && !c.runtimeCPUUnknown && n.runtimeCPU != nil {
+		if run := n.runtimeCPU.runs[c.sid]; run != nil {
+			// Keep opMu, the claim and its in-flight reference through settlement.
+			// Even checking the boost takes run.mu; never nest it under n.mu.
+			n.mu.Unlock()
+			err := run.SettleSteadyWeight()
+			n.mu.Lock()
+			if err != nil {
+				c.runtimeCPUUnknown = true
+				custodyErr := &runtimeCPUCustodyUnknownError{cause: err}
+				// The writer may be unavailable. Hold the full promise before
+				// releasing startup forecasts, independently of SQLite progress.
+				n.committed += c.declaredMemory - max(c.memory, c.previous.charge)
+				c.fullChargeHeld = true
+				n.latchLedgerErrLocked(custodyErr)
+				n.ledgerErrRecoverable = false
+				return errors.Join(custodyErr, c.finishLocked(owned, ready))
+			}
+		}
+	}
 	return c.finishLocked(owned, ready)
 }
 
@@ -1606,8 +1665,9 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 			n.mu.Unlock()
 			return nil
 		}
-		// Only no-effect cleanup is retried, with the original disposition.
-		owned, ready = false, false
+		// The SID remains exclusively held for no-effect cleanup or durable
+		// unknown-custody promotion. Never repeat the native weight write.
+		owned, ready = c.runtimeCPUUnknown, false
 	} else {
 		ctx = c.writeContext()
 		c.finished = true
@@ -1680,7 +1740,7 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	n.mu.Lock()
 	_, retirementPending := errors.AsType[*runtimeCPURetirementPendingError](err)
 	_, custodyUnknown := errors.AsType[*runtimeCPUCustodyUnknownError](err)
-	c.retryFinish = n.runtimeCPU != nil && !retain && !retirementPending && !custodyUnknown && isRetryableLedgerError(err)
+	c.retryFinish = n.runtimeCPU != nil && (!retain || c.fullChargeHeld) && !retirementPending && !custodyUnknown && isRetryableLedgerError(err)
 	if !c.retryFinish {
 		delete(n.claims, c.sid)
 	}
@@ -1690,7 +1750,7 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 		}
 	} else if remove {
 		n.forgetResidentLocked(c.sid, removed)
-	} else {
+	} else if !c.fullChargeHeld {
 		n.committed += chargeDelta
 	}
 	n.publishCapacityLocked()
@@ -1877,7 +1937,7 @@ func (n *NodeResources) admissionWithDisk(s *capacitySnapshot, cpuMilli, memoryB
 		a.Reason = s.frameReason
 	case time.Since(s.at) > 3*s.cadence:
 		a.Reason = "CPU observation stale"
-	case s.pool > s.memoryTotal-systemReserveBytes:
+	case s.pool > s.effectivePoolLimit():
 		a.Reason = "assigned memory limit shrank below persisted pool; existing promises retained, no new grants"
 	case s.stateObserved && stateReserveLow(s.stateAvailBytes, s.stateFreeInodes, s.stateTotalInodes):
 		a.Reason = stateReserveReason
@@ -1905,7 +1965,7 @@ func (n *NodeResources) admissionWithDisk(s *capacitySnapshot, cpuMilli, memoryB
 type NodeResourceStatus struct {
 	MemoryPolicy                                              MemoryPolicy
 	MemoryPoolBytes, CommittedMemoryBytes, PendingMemoryBytes int64
-	AvailableMemoryBytes                                      int64 // observed min host/cgroup headroom minus the system reserve
+	AvailableMemoryBytes                                      int64 // physical headroom before pending forecasts
 	ClaimedCPU, AvailableCPU, CapacityCPU                     int64
 	DiskQuotaEnabled                                          bool
 	DiskPoolBytes, CommittedDiskBytes, PendingDiskBytes       int64
@@ -1925,7 +1985,13 @@ func (n *NodeResources) Status() NodeResourceStatus {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	defer n.publishCapacityLocked()
-	s := NodeResourceStatus{MemoryPolicy: n.cfg.MemoryPolicy, MemoryPoolBytes: n.cfg.MemoryPoolBytes, CommittedMemoryBytes: n.committed, PendingMemoryBytes: n.pending, AvailableMemoryBytes: n.frame.memory - systemReserveBytes, ClaimedCPU: n.cpu, AvailableCPU: n.frame.freeCPU, CapacityCPU: n.frame.capacity, Waiting: len(n.queue), Reason: n.frame.reason}
+	s := NodeResourceStatus{
+		MemoryPolicy: n.cfg.MemoryPolicy, MemoryPoolBytes: n.cfg.MemoryPoolBytes,
+		CommittedMemoryBytes: n.committed, PendingMemoryBytes: n.pending,
+		AvailableMemoryBytes: n.frame.effectiveHeadroom(),
+		ClaimedCPU:           n.cpu, AvailableCPU: n.frame.freeCPU, CapacityCPU: n.frame.capacity,
+		Waiting: len(n.queue), Reason: n.frame.reason,
+	}
 	if n.cfg.Disk != nil {
 		availDiskB, availDiskI := prospectiveDiskBudget(n.cfg.Disk, n.frame.disk, n.committedDiskBytes, n.committedDiskInodes, n.unconsumedDiskBytes, n.unconsumedDiskInodes, 0, 0, 0, 0)
 		availCacheB, availCacheI := prospectiveCacheBudget(n.cfg.Disk, n.frame.disk, n.committedCacheBytes, n.committedCacheInodes, n.unconsumedDiskBytes, n.unconsumedDiskInodes)
@@ -1949,7 +2015,7 @@ func (n *NodeResources) Status() NodeResourceStatus {
 		s.Reason = n.frame.err.Error()
 	} else if time.Since(n.frame.at) > 3*n.cadence {
 		s.Reason = "CPU observation stale"
-	} else if n.cfg.MemoryPoolBytes > n.frame.memoryTotal-systemReserveBytes {
+	} else if n.cfg.MemoryPoolBytes > n.frame.effectivePoolLimit() {
 		s.Reason = "assigned memory limit shrank below persisted pool; existing promises retained, no new grants"
 	} else if n.frame.stateObserved && stateReserveLow(n.frame.stateAvailBytes, n.frame.stateFreeInodes, n.frame.stateTotalInodes) {
 		s.Reason = stateReserveReason

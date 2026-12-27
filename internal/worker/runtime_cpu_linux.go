@@ -58,6 +58,7 @@ type RuntimeCPURun struct {
 	child             *os.File
 	receipt           RuntimeCPUReceipt
 	draining          bool
+	startupBoosted    bool
 	removeDir         func(int, string) error // nil uses unlinkat(AT_REMOVEDIR)
 	telemetrySampling atomic.Bool
 	telemetryPrevious *sandboxCgroupCounters // Guarded by mu; lives only with this original run.
@@ -257,13 +258,69 @@ func (r *RuntimeCPURun) configure() error {
 	if err = runtimeCPUWriteAt(r.child, "cpu.max", max); err != nil {
 		return err
 	}
-	if err = runtimeCPUWriteAt(r.child, "cpu.weight", strconv.FormatUint(spec.Weight, 10)); err != nil {
+	r.startupBoosted = spec.StartupWeight > spec.Weight
+	if err = runtimeCPUWriteAt(r.child, "cpu.weight", strconv.FormatUint(r.effectiveWeight(), 10)); err != nil {
 		return err
 	}
 	if err = r.verifyConfiguration(); err != nil {
 		return err
 	}
 	r.receipt.Configured = true
+	return nil
+}
+
+// effectiveWeight is called under mu or before publishing a new run.
+func (r *RuntimeCPURun) effectiveWeight() uint64 {
+	spec := r.receipt.Spec
+	if r.startupBoosted && spec.StartupWeight > spec.Weight {
+		return spec.StartupWeight
+	}
+	return spec.Weight
+}
+
+// IsStartupBoosted reports whether the original startup weight is unsettled.
+func (r *RuntimeCPURun) IsStartupBoosted() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.startupBoosted
+}
+
+// SettleSteadyWeight restores the original steady weight only after proving
+// original custody and the expected startup configuration. It is idempotent
+// after a verified settlement. Failure permanently fences this handle even
+// when the original controls later appear healthy again.
+func (r *RuntimeCPURun) SettleSteadyWeight() (err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	defer func() {
+		if err != nil {
+			r.markDraining()
+		}
+	}()
+	if !r.startupBoosted {
+		return nil
+	}
+	if r.draining || r.receipt.Retired || r.child == nil {
+		return errors.New("original runtime CPU group is unavailable for startup weight settlement")
+	}
+	if err := r.verifyConfiguration(); err != nil {
+		return err
+	}
+	steady := r.receipt.Spec.Weight
+	if err := runtimeCPUWriteAt(r.child, "cpu.weight", strconv.FormatUint(steady, 10)); err != nil {
+		return err
+	}
+	weight, err := r.readWeight()
+	if err != nil {
+		return err
+	}
+	if weight != steady {
+		return errRuntimeCPUWeightMismatch
+	}
+	if err := r.verify(); err != nil {
+		return err
+	}
+	r.startupBoosted = false
 	return nil
 }
 
@@ -398,10 +455,16 @@ func (r *RuntimeCPURun) status() (RuntimeCPUStatus, error) {
 	if err = r.verify(); err != nil {
 		return status, err
 	}
-	return RuntimeCPUStatus{Limit: r.receipt.Spec.Limit, Weight: r.receipt.Spec.Weight,
+	return RuntimeCPUStatus{Limit: r.receipt.Spec.Limit, Weight: r.effectiveWeight(),
 		UsageUS: counters["usage_usec"], UserUS: counters["user_usec"], SystemUS: counters["system_usec"],
 		Periods: counters["nr_periods"], Throttled: counters["nr_throttled"], ThrottledUS: counters["throttled_usec"],
 		Populated: populated == 1, Frozen: frozen == 1, ProcessCount: count}, nil
+}
+
+// Called with mu held.
+func (r *RuntimeCPURun) markDraining() {
+	r.draining = true
+	r.telemetryPrevious = nil
 }
 
 // Retire may be called ONLY after the parent has settled all accepted original
@@ -418,8 +481,7 @@ func (r *RuntimeCPURun) Retire() error {
 func (r *RuntimeCPURun) retire(timeout, poll time.Duration, now func() time.Time, sleep func(time.Duration), removeDir func(int, string) error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.draining = true
-	r.telemetryPrevious = nil
+	r.markDraining()
 	if r.receipt.Retired {
 		return nil
 	}
@@ -524,8 +586,7 @@ func (r *RuntimeCPURun) retirementPopulated() (bool, error) {
 func (r *RuntimeCPURun) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.draining = true
-	r.telemetryPrevious = nil
+	r.markDraining()
 	var childErr, rootErr error
 	if r.child != nil {
 		childErr = r.child.Close()
@@ -606,35 +667,58 @@ func (r *RuntimeCPURun) verifyPinned() error {
 	return nil
 }
 
+var errRuntimeCPUWeightMismatch = errors.New("runtime CPU child weight readback mismatch")
+
 func (r *RuntimeCPURun) verifyConfiguration() error {
-	if err := r.verify(); err != nil {
+	weight, err := r.readConfigurationWeight()
+	if err != nil {
 		return err
+	}
+	if weight != r.effectiveWeight() {
+		return errRuntimeCPUWeightMismatch
+	}
+	return nil
+}
+
+// readConfigurationWeight authenticates the directory and both quotas before
+// returning the observed weight. Only the caller knows which weight is allowed.
+func (r *RuntimeCPURun) readConfigurationWeight() (uint64, error) {
+	if err := r.verify(); err != nil {
+		return 0, err
 	}
 	parent, err := runtimeCPUReadAt(r.root, "cpu.max")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	limit, err := runtimeCPUParseLimit(parent)
 	if err != nil || limit != r.receipt.ParentLimit {
-		return errors.New("runtime CPU parent capacity changed")
+		return 0, errors.New("runtime CPU parent capacity changed")
 	}
 	max, err := runtimeCPUReadAt(r.child, "cpu.max")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	limit, err = runtimeCPUParseLimit(max)
 	if err != nil || limit != r.receipt.Spec.Limit {
-		return errors.New("runtime CPU child quota readback mismatch")
+		return 0, errors.New("runtime CPU child quota readback mismatch")
 	}
+	weight, err := r.readWeight()
+	if err != nil {
+		return 0, err
+	}
+	return weight, r.verify()
+}
+
+func (r *RuntimeCPURun) readWeight() (uint64, error) {
 	weight, err := runtimeCPUReadAt(r.child, "cpu.weight")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	parsed, err := runtimeCPUParseWeight(weight)
-	if err != nil || parsed != r.receipt.Spec.Weight {
-		return errors.New("runtime CPU child weight readback mismatch")
+	if err != nil {
+		return 0, errRuntimeCPUWeightMismatch
 	}
-	return r.verify()
+	return parsed, nil
 }
 
 func runtimeCPUValidateSpec(spec RuntimeCPURunSpec, parent RuntimeCPULimit) error {
@@ -651,6 +735,9 @@ func runtimeCPUValidateSpec(spec RuntimeCPURunSpec, parent RuntimeCPULimit) erro
 	}
 	if !runtimeCPUValidLimit(parent) || !runtimeCPUValidLimit(spec.Limit) || spec.Weight < 1 || spec.Weight > 10000 {
 		return errors.New("invalid explicit runtime CPU quota, period or weight")
+	}
+	if !runtimeCPUValidStartupWeight(spec.Weight, spec.StartupWeight) {
+		return errors.New("runtime CPU startup weight must be zero or between steady weight and 10000")
 	}
 	// Compare ratios without overflow or floating-point rounding.
 	lh, ll := bits.Mul64(spec.Limit.QuotaUS, parent.PeriodUS)

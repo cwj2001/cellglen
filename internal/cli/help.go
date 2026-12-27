@@ -452,7 +452,7 @@ Examples:
   cellglen host setup --dir /srv/cellglen --install-systemd --dry-run
   sudo cellglen host setup --dir /srv/cellglen --install-systemd
 
-Run 'cellglen host --help-advanced' for --sudoers-file and --skip-sudoers.
+Run 'cellglen host --help-advanced' for workload memory limits and sudoers options.
 `
 
 const upgradePreflightHelp = `Usage: cellglen upgrade preflight [--dir DEPLOY_DIR] [--url ORIGIN] [-o table|json]

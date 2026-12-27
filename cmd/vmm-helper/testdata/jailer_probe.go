@@ -3,10 +3,12 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -22,7 +24,74 @@ func checkFile(path, want string) {
 	}
 }
 
+func inheritOOMScore(args []string) {
+	preflight := len(args) == 1
+	skip := func() {
+		fmt.Fprintln(os.Stderr, "requires host CAP_SYS_RESOURCE")
+		os.Exit(77)
+	}
+	if preflight {
+		header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+		var caps [2]unix.CapUserData
+		if err := unix.Capget(&header, &caps[0]); err != nil {
+			log.Fatal(err)
+		}
+		if caps[0].Effective&(1<<unix.CAP_SYS_RESOURCE) == 0 {
+			skip()
+		}
+	}
+	// Change only this child, never the test runner or a host service.
+	const path = "/proc/self/oom_score_adj"
+	f, err := os.OpenFile(path, os.O_WRONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+	want := args[0] + "\n"
+	_, writeErr := f.WriteString(want)
+	closeErr := f.Close()
+	if preflight && errors.Is(writeErr, unix.EACCES) && closeErr == nil {
+		skip()
+	}
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		log.Fatal(err)
+	}
+	checkFile(path, want)
+	if !preflight {
+		log.Fatal(unix.Exec(args[1], args[1:], os.Environ()))
+	}
+}
+
+func checkOOMScore(mode string) {
+	const path = "/proc/1/oom_score_adj"
+	score := 0 // legacy jail specs, with no optional OOM score field
+	if requested, ok := strings.CutPrefix(mode, "cold-oom-"); ok {
+		var err error
+		score, err = strconv.Atoi(strings.TrimSuffix(requested, "-go"))
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	checkFile(path, strconv.Itoa(score)+"\n")
+	f, err := os.OpenFile(path, os.O_WRONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		log.Fatalf("open for OOM floor test: %v", err)
+	}
+	// Exactly one below must be denied, and the floor itself must remain writable.
+	_, writeErr := f.WriteString(strconv.Itoa(score-1) + "\n")
+	if !errors.Is(writeErr, unix.EACCES) {
+		log.Fatalf("lowering oom_score_adj from %d to %d: got %v, want EACCES", score, score-1, writeErr)
+	}
+	_, writeErr = f.WriteString(strconv.Itoa(score) + "\n")
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		log.Fatalf("writing oom_score_adj at floor %d: %v", score, err)
+	}
+}
+
 func main() {
+	if len(os.Args) >= 3 && os.Args[1] == "--inherit-oom" {
+		inheritOOMScore(os.Args[2:])
+		return
+	}
 	// Runtime-created descriptors are CLOEXEC; none inherited across execve can be.
 	for fd := uintptr(3); fd < 256; fd++ {
 		flags, err := unix.FcntlInt(fd, unix.F_GETFD, 0)
@@ -41,6 +110,7 @@ func main() {
 		log.Fatalf("credentials not dropped: groups=%v, %v", groups, err)
 	}
 	mode := os.Args[4]
+	checkOOMScore(mode)
 	checkFile("/jail-root", "jail-root")
 	checkFile("/out/output", "output")
 	checkFile("/rootfs.ext4", "disk")

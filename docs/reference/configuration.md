@@ -153,6 +153,8 @@ The controller learns and pins the incarnation of an initialized node; you do no
 
 ## Node agent: `nodeagent.Config`
 
+**Kubernetes:** On dedicated KVM nodes, set the Helm value `nodeAgent.priorityClassName` to `system-node-critical` if cluster policy permits critical workloads. Priority affects scheduling and eviction, not QoS. For `Guaranteed` QoS, set equal, nonzero CPU and memory requests and limits for every container in the pod, including init containers.
+
 | JSON field | Required / default | Purpose and constraints |
 | --- | --- | --- |
 | `id` | Required | Node identifier matching `[A-Za-z0-9][A-Za-z0-9_-]{0,100}` (up to `64` chars when provisioned via `cellglen cluster`). Must match controller `nodes[].id` and role cert CN. |
@@ -286,12 +288,16 @@ See the source for [pool rules](https://github.com/cwj2001/cellglen/blob/main/in
 | --- | --- | --- |
 | `stateDir` | Required, canonical absolute | Persistent private pool directory owned by the deployment user, separate from template and runtime directories. Only one process can hold the pool lock. All templates on the same node for that UID share the pool. |
 | `memoryPolicy` | `guaranteed` | Either `guaranteed` or `measured-headroom`. Drain tracked residents before changing policy; creating a new ledger does not release existing commitments. |
-| `memoryPoolBytes` | `0`: initialize from observed headroom minus 4 GiB, or retain the recorded pool | Must be nonnegative. A new or expanded pool must fit the observed memory limit minus the reserve; it cannot shrink below the recorded pool. An unresolved operation can keep memory reserved above the pool. You can reopen the pool for cleanup, but new admissions remain blocked until those reservations are released. |
+| `memoryPoolBytes` | `0`: initialize from effective headroom or retain the recorded pool | A new or expanded pool must fit both the host/shared limit minus 4 GiB and any dedicated workload limit. Shrinking requires a drained node. If limits fall below the recorded pool, existing reservations survive but new admissions stop. |
 | `startupCPUMilliPerVCPU` | `0` means `1000`; explicit range `1`–`1000` | MilliCPU reserved per declared vCPU during startup, shared by execution admission and placement. A lower value admits more concurrent starts, relying on observed CPU headroom and running cgroup ceilings; starts may slow each other down under contention. Does not change RAM accounting, runtime CPU policy or running `cpu.max` ceilings. |
 | `startupMemoryPercent` | `0` means `100`; explicit range `1`–`100` | Startup RAM reservation percentage (rounded up to 1 MiB). Values below `100` require `memoryPolicy: "measured-headroom"` and enable oversubscription (free RAM minus the 4 GiB reserve still gates starts; overcommitted guests risk host OOM kills). |
 | `runtimeCPU` | Omitted / `null` | Explicit opt-in running-CPU ceiling and relative weight. Does not enable RAM reclaim, automatic suspension or oversubscription ratios. |
 | `disk` | Omitted / `null` | Explicit opt-in hard per-sandbox and node-wide physical disk byte, host/guest inode, and bounded host cache protection. When omitted, diagnostics report `disk` in `capacity.unsupported`. |
 | `startupOverflow` | Omitted: queue policy below | Node-owned startup CPU overflow policy; no controller-side configuration. |
+
+Admission reserves 4 GiB on the host and on management, shared and enclosing cgroups. Only the dedicated `runtimeCPU.root` gets its full `memory.max` without a second reserve. Free workload memory is `memory.max - memory.current`, including file cache in usage. The tighter headroom applies, less pending startup forecasts. This bounds accounted workload use, not memory used by unrelated host processes.
+
+In `node.json` and local `sandboxd.json`, omitting top-level `conditions` enables physical pressure checks. Memory uses allocatable physical headroom, not the percentage of the guaranteed pool already reserved. With disk quotas, disk pressure uses backing filesystem utilization or exhausted available disk bytes. Utilization triggers at 90% and clears below 85%. An explicit `conditions` object selects pool-based `memoryPressurePercent` and `diskPressurePercent` thresholds instead (`0` or omitted disables that threshold). This does not disable limit-shrink or PSI checks.
 
 ### Startup overflow: `nodeResources.startupOverflow`
 
@@ -325,6 +331,7 @@ Enforces per-sandbox running CPU limits inside an operator-delegated cgroup-v2 w
 | `scaleByVcpu` | Optional, defaults to `false` (one flat `quotaUS` per sandbox). When `true`, each new run gets `quotaUS` times its vCPU count, capped at the delegated parent's capacity. Existing runs keep their original limits. |
 | `periodUS` | Period in microseconds (`1000..1000000`, no default). |
 | `weight` | Relative CPU share (`1..10000`); sets share only, not an absolute floor. |
+| `startupWeight` | Optional relative share during startup. Omit or set `0` to disable; otherwise use `weight` through `10000`. For example, `1000` with `weight: 100` gives a new VM more share until ready without raising `cpu.max`. Changes apply to new runs after the node reopens its pool. |
 
 - **Generated defaults**: `cellglen init` and `cellglen cluster node-bundle` set `scaleByVcpu: true` and `quotaUS` equal to `--cpu-period-us` (default `100000`). For example, a four-vCPU sandbox gets `400000 100000` if the parent allows it. Passing `--cpu-quota-us` sets a flat limit for every sandbox; explicit `0` uses the default template's vCPU count times the period as that flat limit.
 - **Enrollment & recovery**: enroll only on a fresh or drained pool. After changing the delegated `cpu.max` (for example via `host setup`), restart with zero residents and zero CPU runs. The new ceiling must still cover the sandbox quota. Crash-reboot recovery requires the same delegated path, limits, and policy. Never wipe state directories to bypass these checks.
@@ -385,6 +392,7 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 | --- | --- |
 | `uidBase`, `slots` | `uidBase >= 100000`; `slots` `1..32767`. Slot `N` runs as unallocated UID `uidBase + N` (one live VMM per slot). |
 | `nodeUID` | Non-root invoking UID verified via `SO_PEERCRED` (daemon socket) or `SUDO_UID` (legacy `sudo` fallback); never a slot UID. Other callers are refused. |
+| `vmmOOMScoreAdj` | OOM score adjustment for newly launched VMMs (`0..1000`, default `500`). Higher scores make a process a more likely OOM victim. A live policy change does not alter existing VMMs. Even `0` resets inherited daemon protection and requires the matching jailer. |
 | `home`, `firecracker`, `kernel` | Canonical absolute paths matching `worker` (`home` node-owned; `firecracker` and `kernel` root-owned regular files, not group/other-writable). |
 | `cgroupRoot` | Canonical absolute delegated cgroup-v2 subtree matching `nodeResources.runtimeCPU.root` when enrolled. |
 | `stateDir` | Canonical absolute root-owned `0711` dir on a `nosuid,noexec` mount, distinct from `home` and other state dirs, with no unprotected host alias. |

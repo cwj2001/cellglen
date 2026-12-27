@@ -312,8 +312,9 @@ func healthyDoctorEnv(t *testing.T, initDir string) (doctorEnv, map[string]fileM
 		filepath.Join(initDir, "config", "vmm-helper.json"):       helperCfgBytes,
 		filepath.Join(initDir, "config", "sandboxd.json"):         sandboxdBytes,
 		"/sys/fs/cgroup/cgroup.subtree_control":                   []byte("cpu memory pids\n"),
-		"/sys/fs/cgroup/cellglen-workload/cgroup.subtree_control": []byte("cpu\n"),
+		"/sys/fs/cgroup/cellglen-workload/cgroup.subtree_control": []byte("cpu memory\n"),
 		"/sys/fs/cgroup/cellglen-workload/cpu.max":                []byte("800000 100000\n"),
+		"/sys/fs/cgroup/cellglen-workload/memory.max":             []byte("7516192768\n"),
 	}
 	hashes := map[string]string{
 		"/opt/cellglen/firecracker": pinned.FirecrackerSHA256,
@@ -441,6 +442,12 @@ func TestDoctorHealthyAndFailingStates(t *testing.T) {
 	}
 	if !found158 {
 		t.Fatalf("expected host_forward_policy warn referencing #158 and cgv+, got %+v", resDrop.Checks)
+	}
+	if !slices.ContainsFunc(resDrop.Checks, func(c doctorCheck) bool {
+		return c.Name == "host_forward_policy" && strings.Contains(c.Fix, "DOCKER-USER") &&
+			strings.Contains(c.Fix, "--ctstate ESTABLISHED,RELATED") && strings.Contains(c.Fix, "nftables")
+	}) {
+		t.Fatalf("forward remediation omitted Docker, stateful return traffic, or nftables: %+v", resDrop.Checks)
 	}
 
 	// 1c. Unobservable FORWARD policy with docker0 present also emits non-fatal #158 warning.
@@ -651,13 +658,130 @@ func TestDoctorProbeReflinkRealFS(t *testing.T) {
 	}
 }
 
+func TestDoctorCgroupMemoryIsolation(t *testing.T) {
+	const root = "/sys/fs/cgroup/cellglen-workload"
+	for _, tc := range []struct{ name, subtree, limit, status string }{
+		{"finite whitespace", "cpu memory\n", "\t7516192768\n", "pass"},
+		{"missing delegation", "cpu notmemory\n", "7516192768\n", "warn"},
+		{"missing controller file", "", "7516192768\n", "warn"},
+		{"unlimited", "cpu memory\n", "max\n", "warn"},
+		{"missing limit", "cpu memory\n", "", "warn"},
+		{"negative", "cpu memory\n", "-1\n", "warn"},
+		{"zero", "cpu memory\n", "0\n", "warn"},
+		{"multiple tokens", "cpu memory\n", "1 2\n", "warn"},
+		{"garbled", "cpu memory\n", "bad\n", "warn"},
+		{"overflow", "cpu memory\n", "18446744073709551616\n", "warn"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{root + "/cgroup.subtree_control": tc.subtree, root + "/memory.max": tc.limit}
+			env := doctorEnv{readFile: func(path string) ([]byte, error) {
+				if files[path] == "" {
+					return nil, os.ErrNotExist
+				}
+				return []byte(files[path]), nil
+			}}
+			check := checkDoctorCgroupMemoryIsolation(root, 0, "host setup", env)
+			if check.Name != "cgroup_memory_isolation" || check.Required || check.Status != tc.status || (tc.status == "warn" && check.Fix == "") {
+				t.Fatalf("unexpected check: %+v", check)
+			}
+		})
+	}
+}
+
+func TestDoctorDedicatedMemoryPool(t *testing.T) {
+	const root = "/sys/fs/cgroup/cellglen-workload"
+	env := doctorEnv{readFile: func(path string) ([]byte, error) {
+		switch path {
+		case root + "/cgroup.subtree_control":
+			return []byte("cpu memory\n"), nil
+		case root + "/memory.max":
+			return []byte("4294967296\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}}
+	if c := checkDoctorCgroupMemoryIsolation(root, 4<<30, "host setup", env); c.Status != "pass" {
+		t.Fatalf("dedicated limit was charged a second system reserve: %+v", c)
+	}
+	if c := checkDoctorCgroupMemoryIsolation(root, 4<<30+1, "host setup", env); c.Status != "fail" || !c.Required ||
+		!strings.Contains(c.Detail, "memoryPoolBytes") || !strings.Contains(c.Detail, "memory.max") || c.Fix == "" {
+		t.Fatalf("oversized pool escaped readiness checks: %+v", c)
+	}
+}
+
 type fakeHostFS struct {
-	files      map[string][]byte
-	metas      map[string]fileMeta
-	mountFlags map[string]int64
-	cmds       []string
-	visudoFail bool
-	tmpSeq     int
+	files                         map[string][]byte
+	metas                         map[string]fileMeta
+	mountFlags                    map[string]int64
+	cmds                          []string
+	visudoFail                    bool
+	tmpSeq                        int
+	policyLocked                  bool
+	assessmentErr, publicationErr error
+}
+
+type fakeHostUpdate struct {
+	fs   *fakeHostFS
+	path string
+}
+
+func (u fakeHostUpdate) Close() error {
+	u.fs.policyLocked = false
+	return nil
+}
+
+func (u fakeHostUpdate) Prepare(input io.Reader, initial bool) (func() error, error) {
+	if u.fs.assessmentErr != nil {
+		return nil, u.fs.assessmentErr
+	}
+	return func() error {
+		if !u.fs.policyLocked {
+			return errors.New("policy lock lost before publication")
+		}
+		return u.fs.replacePolicy(u.path, input, initial)
+	}, nil
+}
+
+func (fs *fakeHostFS) replacePolicy(path string, input io.Reader, initial bool) error {
+	if fs.publicationErr != nil {
+		return fs.publicationErr
+	}
+	data, err := io.ReadAll(input)
+	if err != nil {
+		return err
+	}
+	cmd := "policy-replace"
+	if initial {
+		cmd += " --initial"
+	}
+	fs.cmds = append(fs.cmds, cmd)
+	fs.files[path] = data
+	fs.metas[path] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0, Nlink: 1, Size: int64(len(data))}
+	return nil
+}
+
+func loadHostInputs(t *testing.T, fs *fakeHostFS, dir string, rels []string) {
+	t.Helper()
+	uid := uint32(os.Geteuid())
+	if slices.Contains(rels, "config/vmm-helper.json") {
+		raw, err := os.ReadFile(filepath.Join(dir, "config/vmm-helper.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		jail, err := firecracker.DecodeJailConfig(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uid = uint32(jail.NodeUID)
+	}
+	for _, rel := range rels {
+		full := filepath.Join(dir, rel)
+		b, err := os.ReadFile(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fs.files[full] = b
+		fs.metas[full] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uid, Nlink: 1, Size: int64(len(b))}
+	}
 }
 
 func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS) {
@@ -667,15 +791,8 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 		metas:      map[string]fileMeta{},
 		mountFlags: map[string]int64{},
 	}
-	for _, rel := range []string{"config/sandboxd.json", "config/vmm-helper.json", "config/cellglen-local.service"} {
-		full := filepath.Join(initDir, rel)
-		b, err := os.ReadFile(full)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fs.files[full] = b
-		fs.metas[full] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uint32(os.Geteuid()), Size: int64(len(b))}
-	}
+	loadHostInputs(t, fs, initDir, []string{"config/sandboxd.json", "config/vmm-helper.json", "config/cellglen-local.service"})
+	fs.files["/proc/meminfo"] = []byte("MemTotal: 8388608 kB\n")
 	for _, key := range []string{hardlinksSysctl, ipForwardSysctl, neighbor1Sysctl, neighbor2Sysctl, neighbor3Sysctl, conntrackSysctl} {
 		fs.files[procSysctl(key)] = []byte("0\n")
 	}
@@ -704,10 +821,28 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 			fs.metas[p] = fileMeta{Exists: true, IsDir: true, Mode: 0711}
 			return changed, nil
 		},
-		prepareCgroup: func(p string, uid, gid int, c hostboot.Config) (bool, error) {
-			cpuMax := fmt.Appendf(nil, "%d %d\n", c.ParentQuotaUS, c.PeriodUS)
-			changed := !bytes.Equal(fs.files[p+"/cpu.max"], cpuMax)
-			fs.files[p+"/cpu.max"] = cpuMax
+		prepareCgroup: func(p string, uid, gid int, c hostboot.Config, _ hostboot.PrepareCgroupOptions) (bool, error) {
+			if !fs.policyLocked {
+				t.Fatal("live cgroup changed outside the policy lock")
+			}
+			set := func(name, value string) bool {
+				path := p + "/" + name
+				changed := string(fs.files[path]) != value
+				fs.files[path] = []byte(value)
+				return changed
+			}
+			changed := set("cpu.max", fmt.Sprintf("%d %d\n", c.ParentQuotaUS, c.PeriodUS))
+			if c.ParentMemoryUnlimited {
+				changed = set("memory.max", "max\n") || changed
+				changed = set("memory.high", "max\n") || changed
+			} else {
+				if c.ParentMemoryMaxBytes != 0 {
+					changed = set("memory.max", fmt.Sprintf("%d\n", c.ParentMemoryMaxBytes)) || changed
+				}
+				if c.ParentMemoryHighBytes != 0 {
+					changed = set("memory.high", fmt.Sprintf("%d\n", c.ParentMemoryHighBytes)) || changed
+				}
+			}
 			fs.metas[p] = fileMeta{Exists: true, IsDir: true, Mode: 0755, UID: uint32(uid), GID: uint32(gid)}
 			return changed, nil
 		},
@@ -718,11 +853,7 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 			return nil, os.ErrNotExist
 		},
 		writeFile: func(p string, b []byte, mode os.FileMode) error {
-			// Emulate kernel cgroup.subtree_control "+cpu\n" -> "cpu\n"
 			data := append([]byte(nil), b...)
-			if strings.HasSuffix(p, "/cgroup.subtree_control") && strings.TrimSpace(string(b)) == "+cpu" {
-				data = []byte("cpu\n")
-			}
 			fs.files[p] = data
 			fs.metas[p] = fileMeta{Exists: true, IsReg: true, Mode: mode, UID: uint32(uid), Size: int64(len(data))}
 			return nil
@@ -755,6 +886,9 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 			return name, nil
 		},
 		rename: func(oldPath, newPath string) error {
+			if newPath == hostboot.ConfigPath && !fs.policyLocked {
+				t.Fatal("boot settings published outside the policy lock")
+			}
 			fs.files[newPath] = fs.files[oldPath]
 			fs.metas[newPath] = fs.metas[oldPath]
 			delete(fs.files, oldPath)
@@ -778,20 +912,14 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 			}
 			return nil, nil, nil
 		},
-		replacePolicy: func(path string, input io.Reader, initial bool) error {
-			data, err := io.ReadAll(input)
-			if err != nil {
-				return err
+		beginPolicyUpdate: func(path string) (hostPolicyUpdate, error) {
+			if fs.policyLocked {
+				return nil, errors.New("root policy authority busy")
 			}
-			cmd := "policy-replace"
-			if initial {
-				cmd += " --initial"
-			}
-			fs.cmds = append(fs.cmds, cmd)
-			fs.files[path] = data
-			fs.metas[path] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0, Size: int64(len(data))}
-			return nil
+			fs.policyLocked = true
+			return fakeHostUpdate{fs, path}, nil
 		},
+		replacePolicy:  fs.replacePolicy,
 		jailConfigPath: "/etc/cellglen/vmm-helper.json",
 		sysctlConfPath: hostSysctlConfPath,
 		systemdUnitDst: "/etc/systemd/system/cellglen-local.service",
@@ -901,6 +1029,298 @@ SUBSYSTEM=="net", ACTION=="add", KERNEL=="cgv*", RUN{builtin}:="net_id"
 	}
 }
 
+func TestHostSetupPreflightRejectsMismatchedAuthorityAndUnsafeConfig(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "deploy")
+	var diag bytes.Buffer
+	if exit := Run(t.Context(), []string{"init", "--dir", dir}, nil, io.Discard, &diag); exit != 0 {
+		t.Fatal(diag.String())
+	}
+	for _, name := range []string{"home", "firecracker", "kernel", "cgroupRoot", "mode", "owner", "hardlink", "oversized", "oversized read", "exact limit"} {
+		t.Run(name, func(t *testing.T) {
+			env, fs := newFakeHostEnv(t, dir, 0)
+			path := filepath.Join(dir, "config", "sandboxd.json")
+			m := fs.metas[path]
+			want := "invalid_init_config"
+			switch name {
+			case "mode":
+				m.Mode = 0644
+			case "owner":
+				m.UID++
+			case "hardlink":
+				m.Nlink = 2
+			case "oversized", "oversized read", "exact limit":
+				size := 1 << 20
+				if name != "exact limit" {
+					size++
+				}
+				fs.files[path] = append(fs.files[path], bytes.Repeat([]byte(" "), size-len(fs.files[path]))...)
+				if name != "oversized read" {
+					m.Size = int64(size)
+				}
+			default:
+				want = "config_mismatch"
+				helper := filepath.Join(dir, "config", "vmm-helper.json")
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(fs.files[helper], &fields); err != nil {
+					t.Fatal(err)
+				}
+				fields[name] = json.RawMessage(`"/sys/fs/cgroup/other"`)
+				raw, err := json.Marshal(fields)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fs.files[helper] = raw
+			}
+			fs.metas[path] = m
+			res, code, exit := executeHostSetup(t.Context(), hostSetupOptions{dir: dir, dryRun: name == "exact limit", skipSudoers: true}, env)
+			if name == "exact limit" {
+				if exit != 0 {
+					t.Fatalf("rejected a 1 MiB service configuration: %s", code)
+				}
+				return
+			}
+			if exit != 2 || code != want || len(fs.cmds) != 0 || len(fs.mountFlags) != 0 || fs.tmpSeq != 0 || len(res.Steps) != 0 {
+				t.Fatalf("bad input reached host mutation: %s (%d), steps=%+v commands=%v", code, exit, res.Steps, fs.cmds)
+			}
+		})
+	}
+}
+
+func TestHostSetupMemoryOptionsAndPublication(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "memory-host")
+	var out, diag bytes.Buffer
+	if code := Run(t.Context(), []string{"init", "--dir", dir, "--memory-pool-mb", "122880"}, nil, &out, &diag); code != 0 {
+		t.Fatalf("init failed: %s %s", out.String(), diag.String())
+	}
+	const prefix = "/sys/fs/cgroup/cellglen-workload/"
+	for _, tc := range []struct {
+		name, meminfo, wantMax, wantHigh string
+		args                             []string
+		bootMax, bootHigh                uint64
+		unlimited, force                 bool
+	}{
+		{name: "local pool raises high", meminfo: "MemTotal: 134217728 kB\n", wantMax: "134217728000\n", wantHigh: "128849018880\n", bootMax: 125 << 30, bootHigh: 120 << 30},
+		{name: "tiny host leaves prior values untouched", meminfo: "MemTotal: 5242879 kB\n", wantMax: "2147483648\n", wantHigh: "1610612736\n"},
+		{name: "explicit max alone bypasses read failure", args: []string{"--parent-memory-max-bytes", "1073741824"}, wantMax: "1073741824\n", wantHigh: "1610612736\n", bootMax: 1 << 30},
+		{name: "explicit max and high can force a reduction", args: []string{"--parent-memory-max-bytes", "1073741824", "--parent-memory-high-bytes", "536870912", "--force-memory-limit"}, wantMax: "1073741824\n", wantHigh: "536870912\n", bootMax: 1 << 30, bootHigh: 512 << 20, force: true},
+		{name: "explicit unlimited bypasses read failure", args: []string{"--parent-memory-unlimited"}, wantMax: "max\n", wantHigh: "max\n", unlimited: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, fs := newFakeHostEnv(t, dir, 0)
+			if tc.meminfo == "" {
+				delete(fs.files, "/proc/meminfo")
+			} else {
+				fs.files["/proc/meminfo"] = []byte(tc.meminfo)
+			}
+			fs.files[prefix+"memory.max"] = []byte("2147483648\n")
+			fs.files[prefix+"memory.high"] = []byte("1610612736\n")
+			actualPrepare := env.prepareCgroup
+			env.prepareCgroup = func(path string, uid, gid int, c hostboot.Config, options hostboot.PrepareCgroupOptions) (bool, error) {
+				if options.AllowUnsafeLiveReduction != tc.force {
+					t.Fatalf("wrong cgroup live reduction option: %+v", options)
+				}
+				return actualPrepare(path, uid, gid, c, options)
+			}
+			opts, _, err := parseHostSetupArgs(append([]string{"--dir", dir, "--skip-sudoers"}, tc.args...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res, code, exit := executeHostSetup(t.Context(), opts, env); exit != 0 {
+				t.Fatalf("host setup failed: %s (%d): %+v", code, exit, res)
+			}
+			if gotMax, gotHigh := string(fs.files[prefix+"memory.max"]), string(fs.files[prefix+"memory.high"]); gotMax != tc.wantMax || gotHigh != tc.wantHigh {
+				t.Fatalf("live limits got %q/%q, want %q/%q", gotMax, gotHigh, tc.wantMax, tc.wantHigh)
+			}
+			var boot hostboot.Config
+			if err := json.Unmarshal(fs.files[hostboot.ConfigPath], &boot); err != nil ||
+				boot.ParentMemoryMaxBytes != tc.bootMax || boot.ParentMemoryHighBytes != tc.bootHigh || boot.ParentMemoryUnlimited != tc.unlimited {
+				t.Fatalf("bad persisted memory settings: %+v (%v)", boot, err)
+			}
+			if bytes.Contains(fs.files[hostboot.ConfigPath], []byte("force")) {
+				t.Fatal("unsafe live reduction permission was persisted")
+			}
+		})
+	}
+
+	localPath := filepath.Join(dir, "config", "sandboxd.json")
+	local, err := os.ReadFile(localPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, file, content, code string
+	}{
+		{"negative memory pool", localPath, strings.Replace(string(local), "128849018880", "-1", 1), "invalid_init_config"},
+		{"missing meminfo", "/proc/meminfo", "", "invalid_workload_limits"},
+		{"malformed meminfo", "/proc/meminfo", "MemTotal: 8 GB\n", "invalid_workload_limits"},
+		{"malformed local config", filepath.Join(dir, "config", "sandboxd.json"), "{", "invalid_init_config"},
+		{"malformed helper policy", filepath.Join(dir, "config", "vmm-helper.json"), "{", "invalid_helper_config"},
+		{"modified bundled systemd unit", filepath.Join(dir, "config", "cellglen-local.service"), "[Service]\nExecStart=/bin/false\n", "invalid_systemd_unit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, fs := newFakeHostEnv(t, dir, 0)
+			if tc.content == "" {
+				delete(fs.files, tc.file)
+			} else {
+				// Preserve TOCTOU checks on test inputs that have an inode.
+				fs.files[tc.file] = []byte(tc.content)
+				if m, ok := fs.metas[tc.file]; ok {
+					m.Size = int64(len(tc.content))
+					fs.metas[tc.file] = m
+				}
+			}
+			env.prepareCgroup = func(string, int, int, hostboot.Config, hostboot.PrepareCgroupOptions) (bool, error) {
+				t.Fatal("invalid input reached cgroup mutation")
+				return false, nil
+			}
+			res, code, exit := executeHostSetup(t.Context(), hostSetupOptions{dir: dir, skipSudoers: true, installSystemd: true}, env)
+			if exit != 2 || code != tc.code || len(fs.cmds) != 0 || fs.metas[env.jailConfigPath].Exists || fs.metas[hostboot.ConfigPath].Exists {
+				t.Fatalf("invalid preflight result: %s (%d): %+v, commands %v", code, exit, res, fs.cmds)
+			}
+		})
+	}
+
+	t.Run("unsafe explicit settings rejected without mutation", func(t *testing.T) {
+		for _, flags := range [][]string{
+			{"--parent-memory-max-bytes", "0"},
+			{"--parent-memory-high-bytes", "0"},
+			{"--parent-memory-high-bytes", "536870912"},
+			{"--parent-memory-max-bytes", "1073741824", "--parent-memory-unlimited"},
+		} {
+			if _, _, err := parseHostSetupArgs(append([]string{"--dir", dir}, flags...)); err == nil {
+				t.Errorf("accepted incompatible memory flags %v", flags)
+			}
+		}
+		env, fs := newFakeHostEnv(t, dir, 0)
+		res, code, exit := executeHostSetup(t.Context(), hostSetupOptions{dir: dir, parentMemoryMaxBytes: 1<<30 + 1, skipSudoers: true}, env)
+		if exit != 2 || code != "invalid_workload_limits" || len(fs.cmds) != 0 || !strings.Contains(hostStep(t, res, "cgroup_v2", "failed").Detail, "aligned") {
+			t.Fatalf("unaligned explicit limits reached setup: %s (%d): %+v", code, exit, res)
+		}
+	})
+
+	t.Run("drain-required replacement cannot change live limits", func(t *testing.T) {
+		env, fs := newFakeHostEnv(t, dir, 0)
+		jail, err := firecracker.DecodeJailConfig(fs.files[filepath.Join(dir, "config", "vmm-helper.json")])
+		if err != nil {
+			t.Fatal(err)
+		}
+		jail.Slots++ // The candidate shrinks the installed slot range.
+		old, err := json.Marshal(jail)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fs.files[env.jailConfigPath] = old
+		fs.metas[env.jailConfigPath] = fileMeta{Exists: true, IsReg: true, Mode: 0644, Nlink: 1}
+		fs.files[prefix+"memory.max"] = []byte("2147483648\n")
+		fs.assessmentErr = errors.New("helper slot limit decreases; drain the node before retrying: policy replacement requires no helper slot records")
+		res, code, exit := executeHostSetup(t.Context(), hostSetupOptions{dir: dir, skipSudoers: true, replace: true, forceMemoryLimit: true, parentMemoryMaxBytes: 1 << 30}, env)
+		if exit != 1 || code != "helper_policy_failed" || !strings.Contains(hostStep(t, res, "helper_policy", "failed").Detail, "drain") ||
+			string(fs.files[prefix+"memory.max"]) != "2147483648\n" || fs.files[prefix+"cpu.max"] != nil ||
+			!bytes.Equal(fs.files[env.jailConfigPath], old) || fs.metas[hostboot.ConfigPath].Exists || fs.policyLocked {
+			t.Fatalf("drain rejection changed workload state: %s (%d) %+v", code, exit, res)
+		}
+	})
+
+	t.Run("policy changed between preflight and lock", func(t *testing.T) {
+		env, fs := newFakeHostEnv(t, dir, 0)
+		begin := env.beginPolicyUpdate
+		env.beginPolicyUpdate = func(path string) (hostPolicyUpdate, error) {
+			fs.files[path] = []byte("concurrent publication")
+			fs.metas[path] = fileMeta{Exists: true, IsReg: true, Mode: 0644, Nlink: 1}
+			return begin(path)
+		}
+		_, code, exit := executeHostSetup(t.Context(), hostSetupOptions{dir: dir, skipSudoers: true}, env)
+		if exit != 2 || code != "helper_policy_exists_differs" || fs.files[prefix+"memory.max"] != nil ||
+			string(fs.files[env.jailConfigPath]) != "concurrent publication" || fs.metas[hostboot.ConfigPath].Exists || fs.policyLocked {
+			t.Fatalf("setup used an unlocked bootstrap decision: %s (%d)", code, exit)
+		}
+	})
+
+	t.Run("cgroup rejection does not publish reboot configuration", func(t *testing.T) {
+		env, fs := newFakeHostEnv(t, dir, 0)
+		env.prepareCgroup = func(string, int, int, hostboot.Config, hostboot.PrepareCgroupOptions) (bool, error) {
+			return false, errors.New("drain the node or pass --force-memory-limit")
+		}
+		res, code, exit := executeHostSetup(t.Context(), hostSetupOptions{dir: dir, skipSudoers: true}, env)
+		detail := hostStep(t, res, "cgroup_v2", "failed").Detail
+		if exit != 1 || code != "cgroup_setup_failed" || !strings.Contains(detail, "--force-memory-limit") ||
+			fs.metas[env.jailConfigPath].Exists || fs.metas[hostboot.ConfigPath].Exists {
+			t.Fatalf("setup hid rejection or published config: %s (%d): %+v", code, exit, res)
+		}
+	})
+
+	for _, fail := range []string{"helper_policy", "host_boot_config"} {
+		t.Run("partial publication: "+fail, func(t *testing.T) {
+			env, fs := newFakeHostEnv(t, dir, 0)
+			const previous = "{\"version\":1,\"parentQuotaUS\":1000000,\"periodUS\":100000}\n"
+			fs.files[hostboot.ConfigPath] = []byte(previous)
+			fs.metas[hostboot.ConfigPath] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
+			want := hostboot.ConfigPath + " was not updated"
+			if fail == "helper_policy" {
+				fs.publicationErr = errors.New("injected policy publication error")
+			} else {
+				rename := env.rename
+				env.rename = func(src, dst string) error {
+					if dst == hostboot.ConfigPath {
+						return errors.New("injected boot publication error")
+					}
+					return rename(src, dst)
+				}
+				want = env.jailConfigPath + " was already published"
+			}
+			res, code, exit := executeHostSetup(t.Context(), hostSetupOptions{dir: dir, skipSudoers: true}, env)
+			detail := hostStep(t, res, fail, "failed").Detail
+			if exit != 1 || code != fail+"_failed" || !strings.Contains(detail, want) ||
+				!strings.Contains(detail, "live cgroup changes were not rolled back") ||
+				string(fs.files[hostboot.ConfigPath]) != previous || len(fs.files[prefix+"memory.max"]) == 0 ||
+				fs.metas[env.jailConfigPath].Exists != (fail == "host_boot_config") {
+				t.Fatalf("incorrect partial publication report: %s (%d): %+v", code, exit, res)
+			}
+		})
+	}
+}
+
+func TestBundledSystemdUnitUpgradeCompatibility(t *testing.T) {
+	const score = "OOMScoreAdjust=-900\n"
+	const path, moved = "/srv/cellglen/config/role.json", "/srv/joined/config/role.json"
+	const bin, description, uid, timeout = "/usr/local/bin/cellglen", "CellGlen upgrade test", 2050, 120
+	for _, role := range []string{"local", "node-agent", "controller", "data-gateway"} {
+		t.Run(role, func(t *testing.T) {
+			current := renderRoleSystemdUnit(role, description, bin, path, uid, timeout)
+			want := renderRoleSystemdUnit(role, description, bin, moved, uid, timeout)
+			if bytes.Count(current, []byte(score)) != 1 {
+				t.Fatalf("canonical unit does not set OOM protection: %s", current)
+			}
+			v090 := bytes.Replace(current, []byte(score), nil, 1)
+			legacy := bytes.Replace(v090, []byte("StartLimitIntervalSec=300s\n"), []byte("StartLimitIntervalSec=infinity\n"), 1)
+			if role == "local" || role == "node-agent" {
+				legacy = bytes.Replace(legacy, []byte("Wants=network-online.target\nRequires=cellglen-vmm-helper.service\n"),
+					[]byte("Wants=network-online.target cellglen-vmm-helper.service\n"), 1)
+				legacy = bytes.Replace(legacy, []byte(`ExecStartPre=:"/usr/local/bin/cellglen" "host" "boot-verify" "-config" `+quoteSystemdArg(path)+"\n"), nil, 1)
+			}
+			for _, tc := range []struct {
+				name string
+				raw  []byte
+			}{{"v0.9.1", current}, {"v0.9.0", v090}, {"pre-boot-prep", legacy}} {
+				t.Run(tc.name, func(t *testing.T) {
+					got, err := validateAndRenderBundledSystemdUnit(tc.raw, role, path, moved, uid)
+					if err != nil || !bytes.Equal(got, want) {
+						t.Fatalf("exact bundled unit did not upgrade to the canonical relocated unit: %v\n%s", err, got)
+					}
+					edited := bytes.Replace(tc.raw, []byte("KillSignal=SIGTERM\n"), []byte("KillSignal=SIGKILL\n"), 1)
+					if _, err := validateAndRenderBundledSystemdUnit(edited, role, path, moved, uid); err == nil {
+						t.Fatal("edited unit was accepted")
+					}
+				})
+			}
+			editedOOM := bytes.Replace(current, []byte(score), []byte("OOMScoreAdjust=0\n"), 1)
+			if _, err := validateAndRenderBundledSystemdUnit(editedOOM, role, path, moved, uid); err == nil {
+				t.Fatal("modified OOMScoreAdjust was accepted")
+			}
+		})
+	}
+}
+
 func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	parent := t.TempDir()
 	_ = os.Chmod(parent, 0700)
@@ -945,6 +1365,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	previous := strings.NewReplacer(
 		"Wants=network-online.target\nRequires=cellglen-vmm-helper.service\n", "Wants=network-online.target cellglen-vmm-helper.service\n",
 		"StartLimitIntervalSec=300s\n", "StartLimitIntervalSec=infinity\n",
+		"OOMScoreAdjust=-900\n", "",
 		`ExecStartPre=:"/usr/local/bin/cellglen" "host" "boot-verify" "-config" `+quoteSystemdArg(filepath.Join(initDir, "config", "sandboxd.json"))+"\n", "",
 	).Replace(string(rootFS.files[unitSrc]))
 	rootFS.files[unitSrc] = []byte(previous)
@@ -988,8 +1409,15 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	if m := rootFS.metas[hostboot.ConfigPath]; !m.IsReg || m.UID != 0 || m.GID != 0 || m.Mode != 0644 {
 		t.Fatalf("unsafe host boot config: %+v", m)
 	}
-	if got := string(rootFS.files[hostboot.ConfigPath]); got != "{\"version\":1,\"parentQuotaUS\":800000,\"periodUS\":100000}\n" {
-		t.Fatalf("persisted reboot CPU configuration does not match the live cgroup: %q", got)
+	const workload = "/sys/fs/cgroup/cellglen-workload"
+	page := uint64(os.Getpagesize())
+	const wantMax = uint64(7 << 30)
+	wantHigh := (wantMax * 95 / 100) / page * page
+	wantBoot := fmt.Sprintf("{\"version\":1,\"parentQuotaUS\":800000,\"periodUS\":100000,\"parentMemoryMaxBytes\":%d,\"parentMemoryHighBytes\":%d}\n", wantMax, wantHigh)
+	if got := string(rootFS.files[hostboot.ConfigPath]); got != wantBoot ||
+		string(rootFS.files[workload+"/memory.max"]) != fmt.Sprintln(wantMax) ||
+		string(rootFS.files[workload+"/memory.high"]) != fmt.Sprintln(wantHigh) {
+		t.Fatalf("expected reboot limits to match live limits; boot %q, live max=%q/high=%q", got, rootFS.files[workload+"/memory.max"], rootFS.files[workload+"/memory.high"])
 	}
 	if !bytes.Equal(rootFS.files["/etc/cellglen/vmm-helper.json"], rootFS.files[filepath.Join(initDir, "config", "vmm-helper.json")]) {
 		t.Fatal("vmm-helper.json not published identically")
@@ -1028,6 +1456,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		"SendSIGKILL=yes\n",
 		"KillMode=process\n",
 		"OOMPolicy=continue\n",
+		"OOMScoreAdjust=-900\n",
 		"StandardOutput=journal\n",
 		"StandardError=journal\n",
 		"SyslogIdentifier=cellglen-vmm-helper\n",
@@ -1039,6 +1468,7 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	}
 	localUnitStr := string(rootFS.files["/etc/systemd/system/cellglen-local.service"])
 	for _, want := range []string{
+		"OOMScoreAdjust=-900\n",
 		"Wants=network-online.target\n",
 		"Requires=cellglen-vmm-helper.service\n",
 		"After=network-online.target cellglen-vmm-helper.service\n",
@@ -1127,9 +1557,11 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	if got := string(createConfFS.files["/etc/sudo.conf"]); !sudoConfDisablesProbeInterfaces([]byte(got)) || createConfFS.metas["/etc/sudo.conf"].Mode != 0644 {
 		t.Fatalf("missing /etc/sudo.conf not created properly: mode=%04o content=%q", createConfFS.metas["/etc/sudo.conf"].Mode, got)
 	}
-	// Non-ENOENT lstat errors abort writes to /etc/sudo.conf and to the new
-	// persistent sysctl file (the first protected write under /etc).
-	for errPath, wantCode := range map[string]string{"/etc/sudo.conf": "sudo_conf_write_failed", "/etc": "sysctl_install_failed"} {
+	// A failure on /etc is caught by policy preflight, before sysctl writes.
+	// Errors specific to the other protected targets still abort their steps.
+	for errPath, wantCode := range map[string]string{
+		"/etc": "helper_policy_failed", "/etc/sysctl.d": "sysctl_install_failed", "/etc/sudo.conf": "sudo_conf_write_failed",
+	} {
 		errConfEnv, _ := newFakeHostEnv(t, initDir, 0)
 		origLstat := errConfEnv.lstat
 		errConfEnv.lstat = func(p string) (fileMeta, error) {
@@ -1369,9 +1801,8 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	replaceErrEnv, replaceErrFS := newFakeHostEnv(t, initDir, 0)
 	replaceErrFS.files["/etc/cellglen/vmm-helper.json"] = []byte(`{"legacy":true}`)
 	replaceErrFS.metas["/etc/cellglen/vmm-helper.json"] = fileMeta{Exists: true, IsReg: true, UID: 0, Mode: 0644, Size: 15}
-	replaceErrEnv.replacePolicy = func(string, io.Reader, bool) error {
-		return errors.New(legacyErr)
-	}
+	replaceErrFS.assessmentErr = errors.New(legacyErr)
+	replaceErrFS.publicationErr = errors.New(legacyErr)
 	setupRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:         initDir,
 		sudoersFile: "/etc/sudoers.d/cellglen",
@@ -1502,6 +1933,17 @@ func TestAdministratorRefusesNonRootPolicyReplace(t *testing.T) {
 	}
 }
 
+// Pad with JSON whitespace so only the file size changes.
+func (fs *fakeHostFS) padConfig(path string, size int) {
+	data := fs.files[path]
+	padded := bytes.Repeat([]byte(" "), size)
+	copy(padded, data)
+	fs.files[path] = padded
+	meta := fs.metas[path]
+	meta.Size = int64(size)
+	fs.metas[path] = meta
+}
+
 func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Chmod(root, 0700); err != nil {
@@ -1522,7 +1964,7 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	}
 	nodeBundle := filepath.Join(root, "w1.tar.gz")
 	out.Reset()
-	if exit := runCluster(context.Background(), []string{"node-bundle", "--cluster-dir", ctrlDir, "--node-id", "w1", "--advertise", "127.0.0.1:9443", "--out", nodeBundle}, "json", &out, &diag); exit != 0 {
+	if exit := runCluster(context.Background(), []string{"node-bundle", "--cluster-dir", ctrlDir, "--node-id", "w1", "--advertise", "127.0.0.1:9443", "--out", nodeBundle, "--memory-pool-mb", "122880"}, "json", &out, &diag); exit != 0 {
 		t.Fatalf("node-bundle failed: %s", out.String())
 	}
 	gwBundle := filepath.Join(root, "gw.tar.gz")
@@ -1553,20 +1995,14 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 			}
 		}
 		env, fs := newFakeHostEnv(t, dummyInit, uid)
-		for _, rel := range rels {
-			full := filepath.Join(dir, rel)
-			b, err := os.ReadFile(full)
-			if err != nil {
-				t.Fatal(err)
-			}
-			fs.files[full] = b
-			fs.metas[full] = fileMeta{Exists: true, IsReg: true, Mode: 0600, UID: uint32(os.Geteuid()), Size: int64(len(b))}
-		}
+		loadHostInputs(t, fs, dir, rels)
 		return env, fs
 	}
 
 	// 1. The node-agent needs all KVM steps, including udev and both services.
 	nodeHostEnv, nodeFS := loadRoleFakeHost(nodeDir, []string{"config/node-agent.json", "config/vmm-helper.json", "config/cellglen-node-agent.service"}, 0)
+	nodeFS.files["/proc/meminfo"] = []byte("MemTotal: 134217728 kB\n")
+	nodeFS.padConfig(filepath.Join(nodeDir, "config", "node-agent.json"), 1536<<10)
 	nodeRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            nodeDir,
 		installSystemd: true,
@@ -1581,8 +2017,14 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	if !nodeFS.metas["/etc/systemd/system/cellglen-node-agent.service"].Exists {
 		t.Fatal("cellglen-node-agent.service not installed")
 	}
+	var nodeBootCfg hostboot.Config
+	if err := json.Unmarshal(nodeFS.files[hostboot.ConfigPath], &nodeBootCfg); err != nil ||
+		nodeBootCfg.ParentMemoryMaxBytes != 125<<30 || nodeBootCfg.ParentMemoryHighBytes != 120<<30 {
+		t.Fatalf("node pool should raise the automatic high threshold: %+v (%v)", nodeBootCfg, err)
+	}
 	nodeUnitStr := string(nodeFS.files["/etc/systemd/system/cellglen-node-agent.service"])
 	for _, want := range []string{
+		"OOMScoreAdjust=-900\n",
 		"Wants=network-online.target\n",
 		"Requires=cellglen-vmm-helper.service\n",
 		"After=network-online.target cellglen-vmm-helper.service\n",
@@ -1612,6 +2054,7 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 
 	// 3. host setup on data-gateway dir skips KVM steps and installs ONLY cellglen-data-gateway.service!
 	gwHostEnv, gwFS := loadRoleFakeHost(gwDir, []string{"config/data-gateway.json", "config/cellglen-data-gateway.service"}, 0)
+	gwFS.padConfig(filepath.Join(gwDir, "config", "data-gateway.json"), 1536<<10)
 	gwRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            gwDir,
 		installSystemd: true,
@@ -1626,6 +2069,33 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	if strings.Contains(string(gwFS.files["/etc/systemd/system/cellglen-data-gateway.service"]), "cellglen-vmm-helper.service") {
 		t.Fatal("data-gateway unit must not depend on cellglen-vmm-helper.service")
 	}
+
+	// Local sandboxd's 1 MiB boundary is covered by the preflight test.
+	for _, tc := range []struct {
+		role, dir string
+		env       hostEnv
+		fs        *fakeHostFS
+		limit     int
+	}{
+		{"controller", ctrlDir, ctrlHostEnv, ctrlFS, 1 << 20},
+		{"node-agent", nodeDir, nodeHostEnv, nodeFS, 2 << 20},
+		{"data-gateway", gwDir, gwHostEnv, gwFS, 2 << 20},
+	} {
+		t.Run(tc.role+" config size", func(t *testing.T) {
+			path := filepath.Join(tc.dir, "config", tc.role+".json")
+			opts := hostSetupOptions{dir: tc.dir, dryRun: true, skipSudoers: true}
+			for _, size := range []int{tc.limit, tc.limit + 1} {
+				tc.fs.padConfig(path, size)
+				_, code, exit := executeHostSetup(t.Context(), opts, tc.env)
+				if size == tc.limit && exit != 0 || size > tc.limit && (exit != 2 || code != "invalid_init_config") {
+					t.Fatalf("setup with %d bytes: exit=%d code=%s", size, exit, code)
+				}
+			}
+		})
+	}
+	t.Run("node-agent boot-verify config size", func(t *testing.T) {
+		testNodeBootConfigSize(t, nodeDir, nodeHostEnv, nodeFS)
+	})
 
 	// 4. Ambiguous directory with two role configs refused cleanly.
 	ctrlFS.metas[filepath.Join(ctrlDir, "config", "sandboxd.json")] = fileMeta{Exists: true, IsReg: true, Mode: 0600}
@@ -1714,6 +2184,8 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 
 	// 7. doctor --dir on node-agent runs KVM checks + node-agent.json validation!
 	nodeDocEnv, nodeMetas, nodeFiles, _ := healthyDoctorEnv(t, filepath.Join(root, "dummy-init-worker-1"))
+	nodeFiles["/proc/meminfo"] = nodeFS.files["/proc/meminfo"]
+	nodeFiles["/sys/fs/cgroup/cellglen-workload/memory.max"] = nodeFS.files["/sys/fs/cgroup/cellglen-workload/memory.max"]
 	nodeCfgBytes, _ := os.ReadFile(filepath.Join(nodeDir, "config", "node-agent.json"))
 	nodeHelperBytes, _ := os.ReadFile(filepath.Join(nodeDir, "config", "vmm-helper.json"))
 	nodeFiles[filepath.Join(nodeDir, "config", "node-agent.json")] = nodeCfgBytes

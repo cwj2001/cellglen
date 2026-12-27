@@ -132,6 +132,7 @@ class SystemdProfile(unittest.TestCase):
             self.assertEqual(unit['Unit']['StartLimitIntervalSec'], '300s')
             self.assertEqual(service['LimitNOFILE'], '1048576')
             self.assertEqual(service['TasksMax'], 'infinity')
+            self.assertEqual(service['OOMScoreAdjust'], '-900')
             self.assertIn(f'"serve" "{subcommand}" "-config"', service['ExecStart'])
             self.assertEqual(service['ExecReload'], '/bin/kill -HUP $MAINPID')
             self.assertEqual(service['AmbientCapabilities'], '')

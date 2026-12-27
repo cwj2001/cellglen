@@ -116,6 +116,40 @@ func TestRuntimeCPURecoveryExactOriginalReceiptNoWrites(t *testing.T) {
 	}
 }
 
+func TestRuntimeCPURecoverRunNeverWritesStartupWeight(t *testing.T) {
+	root, receipt, child := runtimeCPURecoveryTestFixture(t)
+	receipt.Spec.StartupWeight = 400
+	runtimeCPUTestWrite(t, child, "cpu.weight", "400\n")
+	weightPath := filepath.Join(child, "cpu.weight")
+	old := time.Unix(1000000000, 0)
+	fcMust(t, os.Chtimes(weightPath, old, old))
+	before := runtimeCPURecoverySnapshot(t, root.path)
+
+	rejected, err := root.RecoverRun(receipt)
+	if !errors.Is(err, errRuntimeCPUWeightMismatch) || rejected == nil {
+		t.Fatalf("public recovery did not reject unsettled weight with retained custody: %v, %v", rejected, err)
+	}
+	defer rejected.Close()
+	if rejected.Receipt() != receipt || rejected.IsStartupBoosted() {
+		t.Fatalf("public recovery conferred startup authority: %+v", rejected.Receipt())
+	}
+	if _, err := rejected.Placement(); err == nil {
+		t.Fatal("rejected recovered run was launchable")
+	}
+
+	accepted, err := root.recoverRun(receipt, true)
+	fcMust(t, err)
+	defer accepted.Close()
+	status, err := accepted.Status()
+	fcMust(t, err)
+	if accepted.Receipt() != receipt || !accepted.IsStartupBoosted() || status.Weight != receipt.Spec.StartupWeight {
+		t.Fatalf("authorized observation did not retain and report the original boost: %+v, %+v", accepted.Receipt(), status)
+	}
+	if after := runtimeCPURecoverySnapshot(t, root.path); !reflect.DeepEqual(before, after) {
+		t.Fatal("observational recovery rewrote the cgroup tree")
+	}
+}
+
 func TestRuntimeCPURecoveryRejectsInvalidOrForeignReceipt(t *testing.T) {
 	for _, test := range []struct {
 		name   string

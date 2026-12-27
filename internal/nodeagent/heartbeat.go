@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"context"
 	"os"
 	"regexp"
 	"slices"
@@ -123,7 +124,7 @@ func (a *Agent) SetConditionProbes(kvmProbe, helperProbe func() error) {
 	a.conditionMu.Unlock()
 }
 
-func (a *Agent) observeNodeConditions(c diagnostics.Capacity, admissionReason string) []NodeConditionReport {
+func (a *Agent) observeNodeConditions(ctx context.Context, c diagnostics.Capacity, admissionReason string) []NodeConditionReport {
 	a.conditionMu.Lock()
 	kvmProbe, helperProbe := a.kvmProbe, a.helperProbe
 	a.conditionMu.Unlock()
@@ -135,6 +136,13 @@ func (a *Agent) observeNodeConditions(c diagnostics.Capacity, admissionReason st
 	}
 	if isFC && cfg.KVMDevicePath == "" {
 		cfg.KVMDevicePath = "/dev/kvm"
+	}
+	defaults := a.cfg.Conditions == nil
+	var physMemory worker.PhysicalMemoryObservation
+	var physDisk worker.PhysicalDiskObservation
+	var seq uint64
+	if defaults && !c.Stale {
+		physMemory, physDisk, seq = a.resources.ObservePhysicalUsage(ctx, c.ObservedAt)
 	}
 	var kvm, memory, disk, helper string
 	if kvmProbe != nil && kvmProbe() != nil || cfg.KVMDevicePath != "" && unix.Access(cfg.KVMDevicePath, unix.R_OK|unix.W_OK) != nil {
@@ -169,6 +177,31 @@ func (a *Agent) observeNodeConditions(c diagnostics.Capacity, admissionReason st
 	// across a probe or take the admission mutex on the routine Info path.
 	a.conditionMu.Lock()
 	defer a.conditionMu.Unlock()
+	if defaults {
+		// Probes can finish out of order even within one sampler frame:
+		// startup charges change physical headroom without changing ObservedAt.
+		current := !c.Stale && ctx.Err() == nil && seq >= a.pressureSeq && !c.ObservedAt.Before(a.pressureObservedAt)
+		if current {
+			a.pressureObservedAt, a.pressureSeq = c.ObservedAt, seq
+			if physMemory.TotalAllocatableBytes > 0 {
+				a.defaultMemoryPressure = physicalPressure(physMemory.AvailableBytes, physMemory.TotalAllocatableBytes, a.defaultMemoryPressure)
+			}
+			if physDisk.TotalBytes > 0 {
+				a.defaultDiskPressure = physicalPressure(physDisk.AvailableBytes, physDisk.TotalBytes, a.defaultDiskPressure)
+			}
+		}
+		if memory == "" && a.defaultMemoryPressure {
+			memory = "HighPhysicalMemoryUtilization"
+		}
+		if d := c.Disk; d != nil && disk == "" {
+			// A partial capacity may still have fresh disk counters. An
+			// unsampled zero is not exhaustion, and exhaustion is not a latch.
+			exhausted := current && d.AvailableBytes <= 0 && (physDisk.TotalBytes > 0 || c.Availability == "available")
+			if exhausted || a.defaultDiskPressure {
+				disk = "HighDiskUtilization"
+			}
+		}
+	}
 	var reports []NodeConditionReport
 	report := func(kind, reason string) {
 		if reason == "" {
@@ -198,4 +231,13 @@ func (a *Agent) observeNodeConditions(c diagnostics.Capacity, admissionReason st
 	}
 	report(NodeConditionTemplateDegraded, templateFailure)
 	return reports
+}
+
+func physicalPressure(available, total int64, active bool) bool {
+	// At least 90% used is at most 10% free. An active condition holds at
+	// 85% used (15% free). Divide first to avoid overflow or float rounding.
+	if !active {
+		return available <= total/10
+	}
+	return available <= total/20*3+total%20*3/20
 }

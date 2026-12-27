@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -21,14 +23,115 @@ const stateMountFlags = unix.ST_NOSUID | unix.ST_NOEXEC
 
 // Config is installed by host setup and consumed by the privileged helper.
 type Config struct {
-	Version       int    `json:"version"`
-	ParentQuotaUS uint64 `json:"parentQuotaUS"`
-	PeriodUS      uint64 `json:"periodUS"`
+	Version               int    `json:"version"`
+	ParentQuotaUS         uint64 `json:"parentQuotaUS"`
+	PeriodUS              uint64 `json:"periodUS"`
+	ParentMemoryMaxBytes  uint64 `json:"parentMemoryMaxBytes,omitempty"`
+	ParentMemoryHighBytes uint64 `json:"parentMemoryHighBytes,omitempty"`
+	ParentMemoryUnlimited bool   `json:"parentMemoryUnlimited,omitempty"`
 }
 
-func (c Config) valid() bool {
-	return c.Version == 1 && c.ParentQuotaUS >= 1000 && c.ParentQuotaUS <= 1<<63-1 &&
-		c.PeriodUS >= 1000 && c.PeriodUS <= 1000000
+func (c Config) valid() bool { return c.validate(4096) == nil }
+
+// Validate checks the limits against both the on-disk format and this host's page size.
+func (c Config) Validate() error { return c.validate(uint64(os.Getpagesize())) }
+
+// Linux renders PAGE_COUNTER_MAX pages as "max", not as a finite limit.
+func unlimitedMemoryBytes(pageSize uint64) uint64 {
+	if pageSize == 0 {
+		return 0
+	}
+	return math.MaxInt64 / pageSize * pageSize
+}
+
+func (c Config) validate(pageSize uint64) error {
+	if c.Version != 1 || c.ParentQuotaUS < 1000 || c.ParentQuotaUS > math.MaxInt64 ||
+		c.PeriodUS < 1000 || c.PeriodUS > 1000000 {
+		return errors.New("invalid host boot CPU configuration")
+	}
+	sentinel := unlimitedMemoryBytes(pageSize)
+	if sentinel == 0 {
+		return errors.New("invalid host page size")
+	}
+	maxBytes, highBytes := c.ParentMemoryMaxBytes, c.ParentMemoryHighBytes
+	if c.ParentMemoryUnlimited && (maxBytes != 0 || highBytes != 0) {
+		return errors.New("unlimited workload memory cannot be combined with finite limits")
+	}
+	if maxBytes == 0 {
+		if highBytes != 0 {
+			return errors.New("workload memory.high requires a finite memory.max")
+		}
+		return nil
+	}
+	if maxBytes < 256<<20 || maxBytes >= sentinel || maxBytes%4096 != 0 || maxBytes%pageSize != 0 {
+		return fmt.Errorf("workload memory.max must be between 256 MiB and %d bytes and aligned to 4096 bytes and the host page size (%d bytes)", sentinel-pageSize, pageSize)
+	}
+	if highBytes != 0 && (highBytes < 128<<20 || highBytes >= maxBytes || highBytes%4096 != 0 || highBytes%pageSize != 0) {
+		return fmt.Errorf("workload memory.high must be at least 128 MiB, below memory.max, and aligned to 4096 bytes and the host page size (%d bytes)", pageSize)
+	}
+	return nil
+}
+
+// ReadMemTotal reads the kernel's MemTotal in bytes, rejecting an unknown total
+// rather than letting failed discovery look like a small development host.
+func ReadMemTotal(readFile func(string) ([]byte, error)) (uint64, error) {
+	const path = "/proc/meminfo"
+	raw, err := readFile(path)
+	if err != nil {
+		return 0, fmt.Errorf("read %s: %w", path, err)
+	}
+	var total uint64
+	for line := range bytes.Lines(raw) {
+		value, ok := bytes.CutPrefix(line, []byte("MemTotal:"))
+		if !ok {
+			continue
+		}
+		fields := bytes.Fields(value)
+		if total != 0 || len(fields) != 2 || !bytes.Equal(fields[1], []byte("kB")) {
+			return 0, errors.New("invalid MemTotal in /proc/meminfo")
+		}
+		kb, err := strconv.ParseUint(string(fields[0]), 10, 64)
+		if err != nil || kb == 0 || kb > math.MaxUint64/1024 {
+			return 0, errors.New("invalid MemTotal in /proc/meminfo")
+		}
+		total = kb * 1024
+	}
+	if total == 0 {
+		return 0, errors.New("missing MemTotal in /proc/meminfo")
+	}
+	return total, nil
+}
+
+// ComputeNodeParentMemoryLimits reserves physical host headroom before sizing
+// the workload cgroup. Small development hosts retain their existing limits.
+func ComputeNodeParentMemoryLimits(memTotalBytes, memoryPoolBytes, pageSize uint64) (maxBytes, highBytes uint64) {
+	sentinel := unlimitedMemoryBytes(pageSize)
+	if memTotalBytes < 5<<30 || sentinel <= pageSize {
+		return 0, 0
+	}
+	reserve := min(max(memTotalBytes/10, 1<<30), 3<<30)
+	reserve = (reserve + pageSize - 1) / pageSize * pageSize
+	if reserve >= memTotalBytes {
+		return 0, 0
+	}
+	maxBytes = min(memTotalBytes-reserve, sentinel-pageSize) / pageSize * pageSize
+	if maxBytes < 256<<20 {
+		return 0, 0
+	}
+	highTarget := max(memoryPoolBytes, percent(maxBytes, 95))
+	highBytes = min(maxBytes-(256<<20), highTarget) / pageSize * pageSize
+	return maxBytes, highBytes
+}
+
+// percent computes floor(value * ratio / 100) without overflowing (ratio <= 100).
+func percent(value, ratio uint64) uint64 {
+	return value/100*ratio + value%100*ratio/100
+}
+
+// ParseFiniteMemoryMax accepts a positive byte count, not the kernel's "max" sentinel.
+func ParseFiniteMemoryMax(raw string) (uint64, bool) {
+	n, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 63)
+	return n, err == nil && n > 0 && n < unlimitedMemoryBytes(uint64(os.Getpagesize()))
 }
 
 func ReadConfig(path string) (Config, error) {
@@ -400,44 +503,202 @@ func checkCgroupFS(dir *os.File) error {
 	return nil
 }
 
-func updateControl(dir *os.File, name, value string, matches func(string) bool) (bool, error) {
-	f, err := openAt(dir, name, unix.O_RDWR|unix.O_NONBLOCK)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	if err := checkCgroupFS(f); err != nil {
-		return false, err
-	}
-	data, err := io.ReadAll(io.LimitReader(f, 4096))
-	if err != nil || matches(string(data)) {
-		return false, err
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return false, err
-	}
-	_, err = io.WriteString(f, value+"\n")
-	return err == nil, err
+type cgroupControls struct {
+	read  func(name string) (string, error)
+	write func(name, value string) error
 }
 
-func enableCPU(dir *os.File) (bool, error) {
-	return updateControl(dir, "cgroup.subtree_control", "+cpu", func(value string) bool {
-		for field := range strings.FieldsSeq(value) {
-			if field == "cpu" {
-				return true
+func controlsAt(dir *os.File) cgroupControls {
+	open := func(name string, mode int) (*os.File, error) {
+		f, err := openAt(dir, name, mode|unix.O_NONBLOCK)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkCgroupFS(f); err != nil {
+			f.Close()
+			return nil, err
+		}
+		return f, nil
+	}
+	return cgroupControls{
+		read: func(name string) (string, error) {
+			f, err := open(name, unix.O_RDONLY)
+			if err != nil {
+				return "", err
+			}
+			defer f.Close()
+			data, err := io.ReadAll(io.LimitReader(f, 4096))
+			return strings.TrimSpace(string(data)), err
+		},
+		write: func(name, value string) error {
+			// O_NONBLOCK avoids synchronous reclaim for memory.max and
+			// memory.high on supporting kernels, but cannot prevent OOM.
+			f, err := open(name, unix.O_WRONLY)
+			if err != nil {
+				return err
+			}
+			_, err = io.WriteString(f, value+"\n")
+			return errors.Join(err, f.Close())
+		},
+	}
+}
+
+func containsController(controllers, name string) bool {
+	for controller := range strings.FieldsSeq(controllers) {
+		if controller == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (fs cgroupControls) enableControllers(requireMemory bool) (changed, memoryActive bool, err error) {
+	available, err := fs.read("cgroup.controllers")
+	if err != nil {
+		return false, false, err
+	}
+	memoryActive = containsController(available, "memory")
+	if requireMemory && !memoryActive {
+		return false, false, errors.New("memory controller is unavailable")
+	}
+	const subtree = "cgroup.subtree_control"
+	enabled, err := fs.read(subtree)
+	if err != nil {
+		return false, false, err
+	}
+	if !containsController(enabled, "cpu") {
+		if err := fs.write(subtree, "+cpu"); err != nil {
+			return false, false, fmt.Errorf("enable CPU controller: %w", err)
+		}
+		changed = true
+	}
+	if memoryActive && !containsController(enabled, "memory") {
+		if err := fs.write(subtree, "+memory"); err != nil {
+			return changed, false, fmt.Errorf("enable memory controller: %w", err)
+		}
+		changed = true
+	}
+	return changed, memoryActive, nil
+}
+
+func (fs cgroupControls) writeVerified(name, value string) (bool, error) {
+	if err := fs.write(name, value); err != nil {
+		return false, fmt.Errorf("write %s: %w", name, err)
+	}
+	got, err := fs.read(name)
+	if err != nil {
+		return true, fmt.Errorf("read back %s after writing %q: %w", name, value, err)
+	}
+	if got != value {
+		return true, fmt.Errorf("read back %s: wanted %q, got %q", name, value, got)
+	}
+	return true, nil
+}
+
+func (fs cgroupControls) checkLiveMemoryReduction(currentMax string, newMax uint64) error {
+	if currentMax != "max" {
+		old, ok := ParseFiniteMemoryMax(currentMax)
+		if !ok {
+			return fmt.Errorf("invalid current memory.max %q", currentMax)
+		}
+		if newMax >= old {
+			return nil
+		}
+	}
+	raw, err := fs.read("memory.current")
+	if err != nil {
+		return fmt.Errorf("read memory.current before lowering memory.max: %w", err)
+	}
+	current, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid memory.current %q", raw)
+	}
+	// A charge at or above the positive threshold already proves population,
+	// even if every charge is in child cgroups or remains after an exit.
+	if current >= percent(newMax, 90) {
+		return fmt.Errorf("refusing to lower memory.max to %d with %d bytes charged; drain the node or explicitly pass --force-memory-limit", newMax, current)
+	}
+	return nil
+}
+
+func (fs cgroupControls) prepareMemory(c Config, memoryActive bool, opts PrepareCgroupOptions) (changed bool, err error) {
+	var maxValue, oldMax string
+	if memoryActive && (c.ParentMemoryUnlimited || c.ParentMemoryMaxBytes != 0) {
+		maxValue = "max"
+		if !c.ParentMemoryUnlimited {
+			maxValue = strconv.FormatUint(c.ParentMemoryMaxBytes, 10)
+		}
+		oldMax, err = fs.read("memory.max")
+		if err != nil {
+			return false, fmt.Errorf("read memory.max: %w", err)
+		}
+		if maxValue != oldMax && !c.ParentMemoryUnlimited && !opts.AllowUnsafeLiveReduction {
+			if err := fs.checkLiveMemoryReduction(oldMax, c.ParentMemoryMaxBytes); err != nil {
+				return false, err
 			}
 		}
-		return false
-	})
+	}
+
+	// Disable grouping before applying a limit that could trigger reclaim/OOM.
+	group, err := fs.read("memory.oom.group")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("read memory.oom.group: %w", err)
+	}
+	if err == nil && group != "0" {
+		changed, err = fs.writeVerified("memory.oom.group", "0")
+		if err != nil {
+			return changed, err
+		}
+	}
+	if maxValue == "" {
+		return changed, nil
+	}
+	if maxValue != oldMax {
+		written, err := fs.writeVerified("memory.max", maxValue)
+		changed = changed || written
+		if err != nil {
+			return changed, err
+		}
+	}
+	if c.ParentMemoryHighBytes == 0 && !c.ParentMemoryUnlimited {
+		return changed, nil
+	}
+	highValue := "max"
+	if !c.ParentMemoryUnlimited {
+		highValue = strconv.FormatUint(c.ParentMemoryHighBytes, 10)
+	}
+	oldHigh, err := fs.read("memory.high")
+	if err != nil {
+		return changed, fmt.Errorf("read memory.high: %w", err)
+	}
+	if oldHigh == highValue {
+		return changed, nil
+	}
+	written, err := fs.writeVerified("memory.high", highValue)
+	return changed || written, err
 }
 
-// PrepareCgroup restores the CPU hierarchy lost on reboot without touching
-// workload child cgroups or reading any node-owned data directories.
+// PrepareCgroupOptions controls a direct administrator's live application of limits.
+type PrepareCgroupOptions struct {
+	AllowUnsafeLiveReduction bool
+}
+
+// PrepareCgroup restores the CPU and memory hierarchy lost on reboot with
+// the live memory reduction guard enabled.
 func PrepareCgroup(path string, nodeUID, nodeGID int, c Config) (bool, error) {
+	return PrepareCgroupWithOptions(path, nodeUID, nodeGID, c, PrepareCgroupOptions{})
+}
+
+// PrepareCgroupWithOptions applies host-managed limits without touching
+// workload child cgroups or reading any node-owned data directories.
+func PrepareCgroupWithOptions(path string, nodeUID, nodeGID int, c Config, opts PrepareCgroupOptions) (bool, error) {
 	const base = "/sys/fs/cgroup"
 	rel, ok := strings.CutPrefix(path, base+"/")
-	if !ok || rel == "" || filepath.Clean(path) != path || nodeUID <= 0 || nodeGID <= 0 || !c.valid() {
+	if !ok || rel == "" || filepath.Clean(path) != path || nodeUID <= 0 || nodeGID <= 0 {
 		return false, errors.New("invalid cgroup delegation configuration")
+	}
+	if err := c.Validate(); err != nil {
+		return false, err
 	}
 	dir, err := rootDirectory(base, false)
 	if err != nil {
@@ -448,47 +709,58 @@ func PrepareCgroup(path string, nodeUID, nodeGID int, c Config) (bool, error) {
 		return false, err
 	}
 	changed := false
-	for rel != "" {
-		cpuChanged, err := enableCPU(dir)
+	for {
+		controls := controlsAt(dir)
+		subChanged, memoryActive, err := controls.enableControllers(c.ParentMemoryMaxBytes > 0)
+		changed = changed || subChanged
 		if err != nil {
-			return false, fmt.Errorf("enable CPU controller in %s: %w", dir.Name(), err)
+			return changed, fmt.Errorf("delegate controllers in %s: %w", dir.Name(), err)
+		}
+		if rel == "" {
+			memChanged, err := controls.prepareMemory(c, memoryActive, opts)
+			changed = changed || memChanged
+			if err != nil {
+				return changed, fmt.Errorf("configure workload memory in %s: %w", dir.Name(), err)
+			}
+			maxLine := fmt.Sprintf("%d %d", c.ParentQuotaUS, c.PeriodUS)
+			old, err := controls.read("cpu.max")
+			if err != nil {
+				return changed, err
+			}
+			if old != maxLine {
+				if err := controls.write("cpu.max", maxLine); err != nil {
+					return changed, err
+				}
+				changed = true
+			}
+			break
 		}
 		name, rest, _ := strings.Cut(rel, "/")
 		next, made, err := directoryAt(dir, name, unix.O_RDONLY, true, 0755)
 		if err != nil {
-			return false, err
+			return changed, err
 		}
 		dir.Close()
 		dir, rel = next, rest
+		changed = changed || made
 		if err := checkCgroupFS(dir); err != nil {
-			return false, err
+			return changed, err
 		}
 		st, err := stat(dir)
 		if err != nil {
-			return false, err
+			return changed, err
 		}
 		if !protected(st, 0) && (rel != "" || !protected(st, uint32(nodeUID))) {
-			return false, fmt.Errorf("unsafe cgroup directory %s", dir.Name())
+			return changed, fmt.Errorf("unsafe cgroup directory %s", dir.Name())
 		}
-		changed = changed || cpuChanged || made
-	}
-	subChanged, err := enableCPU(dir)
-	if err != nil {
-		return false, err
-	}
-	maxLine := fmt.Sprintf("%d %d", c.ParentQuotaUS, c.PeriodUS)
-	limitChanged, err := updateControl(dir, "cpu.max", maxLine, func(value string) bool {
-		return strings.TrimSpace(value) == maxLine
-	})
-	if err != nil {
-		return false, err
 	}
 	st, err := stat(dir)
 	if err != nil {
-		return false, err
+		return changed, err
 	}
 	if st.Uid != uint32(nodeUID) || st.Gid != uint32(nodeGID) {
-		return true, dir.Chown(nodeUID, nodeGID)
+		err := dir.Chown(nodeUID, nodeGID)
+		return changed || err == nil, err
 	}
-	return changed || subChanged || limitChanged, nil
+	return changed, nil
 }

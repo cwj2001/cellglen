@@ -73,7 +73,7 @@ struct open_how { uint64_t flags, mode, resolve; };
 #endif
 
 // VMMJ v2: network byte order, ID and path bytes, optional volumes, optional RO drives,
-// optional sharedfs socket fd, EOF. The reserved byte must be zero.
+// optional sharedfs socket fd, optional OOM score adjustment, EOF. The reserved byte must be zero.
 // Keep in sync with encodeJailSpecBinary in cmd/vmm-helper/lifecycle.go.
 #define JAIL_VERSION 2
 #define JAIL_FLAG_UFFD (1U << 0)
@@ -84,9 +84,10 @@ struct open_how { uint64_t flags, mode, resolve; };
 #define JAIL_FLAG_RO_DRIVES (1U << 5)
 #define JAIL_FLAG_DEV_DIR (1U << 6)
 #define JAIL_FLAG_SHAREDFS (1U << 7)
+#define JAIL_FLAG_OOM_SCORE_ADJ (1U << 8)
 #define JAIL_KNOWN_FLAGS (JAIL_FLAG_UFFD | JAIL_FLAG_MEMORY_MERGE | JAIL_FLAG_VOLUMES | \
                           JAIL_FLAG_AIR_GAPPED | JAIL_FLAG_VSOCK | JAIL_FLAG_RO_DRIVES | \
-                          JAIL_FLAG_DEV_DIR | JAIL_FLAG_SHAREDFS)
+                          JAIL_FLAG_DEV_DIR | JAIL_FLAG_SHAREDFS | JAIL_FLAG_OOM_SCORE_ADJ)
 #define MAX_VOLUME_SLOTS 8
 #define MAX_RO_DRIVES 2
 struct header {
@@ -118,7 +119,7 @@ struct jail_spec {
     uid_t uid;
     int uffd, memory_merge, root, out, disk, binary, kernel, backend, state, netns, devices[4];
     int placeholders[MAX_VOLUME_SLOTS], images[MAX_VOLUME_SLOTS];
-    int air_gapped, vsock, dev_dir, ro_drives[MAX_RO_DRIVES], sharedfs;
+    int air_gapped, vsock, dev_dir, ro_drives[MAX_RO_DRIVES], sharedfs, oom_score_adj;
     char id[65], root_path[PATH_MAX];
 };
 
@@ -265,6 +266,14 @@ static void read_spec(struct jail_spec *s)
         read_exact(&socket, sizeof(socket));
         s->sharedfs = required_fd(socket);
     }
+    if (flags & JAIL_FLAG_OOM_SCORE_ADJ) {
+        uint32_t score;
+        read_exact(&score, sizeof(score));
+        score = ntohl(score);
+        if (score > 1000)
+            fail("invalid jail oom_score_adj");
+        s->oom_score_adj = (int)score;
+    }
     char extra;
     if (read_some(&extra, 1))
         fail("trailing request data");
@@ -347,6 +356,43 @@ static void merge_memory(const struct jail_spec *s)
         check(-1, "memory_merge");
 }
 
+static void set_oom_score_adj(int score)
+{
+    char self[2];
+    if (check(readlink("/proc/self", self, sizeof(self)), "read private proc self") != 1 ||
+        self[0] != '1')
+        fail("private proc does not identify the jail as PID 1");
+
+    // Host CAP_SYS_RESOURCE is required to set the floor, not merely the score.
+    struct { uint32_t version; int32_t pid; } header = {0x20080522 /* capability v3 */, 0};
+    struct { uint32_t effective, permitted, inheritable; } caps[2];
+    check(syscall(SYS_capget, &header, caps), "read jail capabilities");
+    if (!(caps[0].effective & (1U << 24 /* CAP_SYS_RESOURCE */)))
+        fail("setting jail oom_score_adj floor requires CAP_SYS_RESOURCE");
+
+    const char path[] = "/proc/1/oom_score_adj";
+    char value[8], actual[8];
+    int len = check(snprintf(value, sizeof(value), "%d\n", score), "format oom_score_adj");
+    int fd = check(open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW), "open oom_score_adj for write");
+    ssize_t n;
+    do {
+        n = write(fd, value, len);
+    } while (n < 0 && errno == EINTR);
+    check(n, "write oom_score_adj");
+    check(close(fd), "close oom_score_adj after write");
+    if (n != len)
+        fail("short oom_score_adj write");
+
+    fd = check(open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW), "open oom_score_adj for readback");
+    do {
+        n = read(fd, actual, sizeof(actual));
+    } while (n < 0 && errno == EINTR);
+    check(n, "read oom_score_adj");
+    check(close(fd), "close oom_score_adj after read");
+    if (n != len || memcmp(actual, value, len))
+        fail("oom_score_adj readback mismatch");
+}
+
 static void enter_jail(const struct jail_spec *s)
 {
     if (s->netns != -1)
@@ -413,6 +459,7 @@ static void enter_jail(const struct jail_spec *s)
     check(syscall(SYS_close_range, 3U, ~0U, CLOSE_RANGE_CLOEXEC), "close_range");
     check(setrlimit(RLIMIT_NOFILE, &(struct rlimit){256, 256}), "RLIMIT_NOFILE");
     check(setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0}), "RLIMIT_CORE");
+    set_oom_score_adj(s->oom_score_adj);
     check(setgroups(0, NULL), "setgroups");
     check(setresgid(s->uid, s->uid, s->uid), "setresgid");
     check(setresuid(s->uid, s->uid, s->uid), "setresuid");

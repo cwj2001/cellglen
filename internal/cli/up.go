@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -156,25 +157,11 @@ func defaultUpEnv() upEnv {
 			return false, "downloaded and SHA-256 verified Firecracker and guest kernel in " + outDir, nil
 		},
 		setupHost: func(ctx context.Context, dir string) (bool, string, error) {
-			res, code, exit := executeHostSetup(ctx, hostSetupOptions{
+			return upHostSetupResult(executeHostSetup(ctx, hostSetupOptions{
 				dir:            dir,
 				installSystemd: true,
 				sudoersFile:    "/etc/sudoers.d/cellglen",
-			}, defaultHostEnv())
-			if exit != 0 || code != "" {
-				return false, "", errors.New("host setup failed: " + code)
-			}
-			allSkipped := len(res.Steps) > 0
-			for _, s := range res.Steps {
-				if s.Status != "skipped" {
-					allSkipped = false
-					break
-				}
-			}
-			if allSkipped {
-				return true, "host privileges and systemd unit already provisioned", nil
-			}
-			return false, "provisioned host privileges and installed cellglen-local.service", nil
+			}, defaultHostEnv()))
 		},
 		buildRootfs: buildRootfsAsRootForUser,
 		startService: func(ctx context.Context) (string, error) {
@@ -377,6 +364,34 @@ func parseUpArgs(args []string) (upOptions, helpKind, error) {
 		return o, helpNone, hintErr("invalid --user username")
 	}
 	return o, helpNone, nil
+}
+
+func upHostSetupResult(res hostSetupResult, code string, exit int) (bool, string, error) {
+	if exit != 0 || code != "" {
+		message := "host setup failed: " + code
+		for _, step := range res.Steps {
+			if step.Status != "failed" {
+				continue
+			}
+			detail := strings.Map(func(r rune) rune {
+				if !unicode.IsPrint(r) {
+					return ' '
+				}
+				return r
+			}, step.Detail)
+			if detail = strings.TrimSpace(detail); detail != "" {
+				message += ": " + detail
+			}
+			break
+		}
+		return false, "", errors.New(message)
+	}
+	for _, step := range res.Steps {
+		if step.Status != "skipped" {
+			return false, "provisioned host privileges and installed cellglen-local.service", nil
+		}
+	}
+	return true, "host privileges and systemd unit already provisioned", nil
 }
 
 func resolveUpServiceUser(explicit string, env upEnv) (upServiceUser, string, string, int) {

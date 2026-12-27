@@ -95,6 +95,12 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 | `service status\|start\|stop\|restart\|reload\|logs [--name UNIT]` | Manage installed `cellglen-{local,controller,node-agent,data-gateway,vmm-helper}.service` (`start --enable`; `logs [-n 100] [-f]`; pass `--name` when multiple units exist). `reload` asks systemd to send `SIGHUP` via the generated unit's `ExecReload`; it does not restart the process or reload static settings. |
 | `template build --out ABS_DIR (--preset NAME \| --image IMAGE) [OPTIONS]` | Build a pristine Firecracker template (`base\|python\|node\|code-interpreter` or custom OCI image; see complete flags in [Templates](../guides/templates.md#build-a-template)). |
 
+On KVM hosts with at least 5 GiB of RAM, `host setup` sets `memory.max` to physical RAM minus 10% (reserve bounded to 1–3 GiB). It targets the larger of 95% of that maximum and the configured memory pool for `memory.high`, leaving at least 256 MiB below the maximum. Smaller hosts keep existing limits unless explicitly configured. Use `--dry-run` to inspect the plan.
+
+- `--parent-memory-max-bytes N` sets a hard limit of at least 256 MiB. Add `--parent-memory-high-bytes N` for a reclaim threshold of at least 128 MiB and below the maximum. Both must be page-aligned. Setting only the maximum leaves `memory.high` unchanged.
+- `--parent-memory-unlimited` explicitly resets both limits to `max`. Missing memory fields in an older `/etc/cellglen/host-boot.json` leave limits untouched; if the file itself is absent, the helper sizes from host RAM without reading node configuration.
+- Drain before lowering a live limit. At or above 90% of the proposed maximum, setup refuses the reduction unless you pass `--force-memory-limit`. Forcing it can immediately reclaim memory or kill VMs.
+
 ## Configuration checks, node admin, and diagnostics
 
 | Command | Behavior |

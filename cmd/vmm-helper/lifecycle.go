@@ -265,8 +265,8 @@ func jailCommand(exe string, jailer *os.File, files []*os.File) *exec.Cmd {
 
 // VMMJ v2: 68-byte big-endian header (magic, version byte, zero reserved byte,
 // ID length, uint32 flags, path length, UID, 12 descriptors), then raw ID and
-// root path bytes. Optional descriptors follow in order: placeholders, volume
-// images, RO drives, sharedfs socket. See cmd/vmm-jailer/main.c.
+// root path bytes. Optional fields follow in order: placeholders, volume
+// images, RO drives, sharedfs socket, OOM score adjustment. See cmd/vmm-jailer/main.c.
 const (
 	jailVersion    = 2
 	jailHeaderSize = 68
@@ -279,6 +279,7 @@ const (
 	jailFlagRODrives    uint32 = 1 << 5
 	jailFlagDevDir      uint32 = 1 << 6
 	jailFlagSharedFS    uint32 = 1 << 7
+	jailFlagOOMScoreAdj uint32 = 1 << 8
 )
 
 // jailerMemoryMerge reports the operator opt-in to process-wide KSM.
@@ -289,7 +290,7 @@ func jailerMemoryMerge(configured bool) bool {
 	return configured
 }
 
-func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
+func encodeJailSpecBinary(s jailSpec, memoryMerge bool, oomScoreAdj *int) ([]byte, error) {
 	if !identifier.MatchString(s.ID) || !filepath.IsAbs(s.RootPath) ||
 		len(s.RootPath) >= unix.PathMax || strings.IndexByte(s.RootPath, 0) >= 0 {
 		return nil, errors.New("invalid jail id or root path")
@@ -310,6 +311,12 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 		return nil, errors.New("missing first read-only drive")
 	}
 	if s.SharedFSSock != 0 {
+		size += 4
+	}
+	if oomScoreAdj != nil {
+		if *oomScoreAdj < 0 || *oomScoreAdj > 1000 {
+			return nil, errors.New("invalid jail oom_score_adj")
+		}
 		size += 4
 	}
 	buf := make([]byte, jailHeaderSize, size)
@@ -364,6 +371,10 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool) ([]byte, error) {
 	if s.SharedFSSock != 0 {
 		flags |= jailFlagSharedFS
 		buf = binary.BigEndian.AppendUint32(buf, uint32(s.SharedFSSock))
+	}
+	if oomScoreAdj != nil {
+		flags |= jailFlagOOMScoreAdj
+		buf = binary.BigEndian.AppendUint32(buf, uint32(*oomScoreAdj))
 	}
 	binary.BigEndian.PutUint32(buf[8:], flags)
 	return buf, nil
@@ -547,6 +558,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	spec := jailSpec{
 		ID: s.ID, RootPath: filepath.Join(h.config.StateDir, "vms", s.ID, "root"), UID: uid,
 		AirGapped: s.AirGapped, Vsock: s.Configuration.Vsock != nil, NetNS: -1,
+		OOMScoreAdj: h.config.EffectiveVMMOOMScoreAdj(),
 	}
 	for _, source := range []struct {
 		f  *os.File
@@ -623,7 +635,8 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	var payload []byte
 	if jailer != nil {
 		defer jailer.Close()
-		if payload, err = encodeJailSpecBinary(spec, jailerMemoryMerge(h.config.JailerMemoryMerge)); err != nil {
+		// The paired jailer must get the adjustment even for explicit zero.
+		if payload, err = encodeJailSpecBinary(spec, jailerMemoryMerge(h.config.JailerMemoryMerge), &spec.OOMScoreAdj); err != nil {
 			return err
 		}
 	}

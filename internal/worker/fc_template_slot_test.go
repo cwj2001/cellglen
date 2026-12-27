@@ -90,9 +90,16 @@ func TestTemplateBuilderStartupReapsOnlyUnleasedReservedVMs(t *testing.T) {
 	for _, entry := range driver.entries {
 		fcMust(t, os.MkdirAll(filepath.Join(home, "snapshots", entry.ID), 0700))
 	}
+	root := t.TempDir()
+	f.jail = &firecracker.JailConfig{CgroupRoot: root}
+	leaf := filepath.Join(root, "template-builder-orphan")
+	fcMust(t, os.Mkdir(leaf, 0700))
 	driver.killErr = errors.New("native cleanup failed")
 	if err := f.ReapOrphanedBuildVMs(ctx); !errors.Is(err, driver.killErr) {
 		t.Fatalf("lost cleanup failure: %v", err)
+	}
+	if _, err := os.Stat(leaf); err != nil {
+		t.Fatalf("removed cgroup after failed kill: %v", err)
 	}
 	driver.killErr, driver.killed = nil, nil
 	f.w.config.Helper = "/helper"
@@ -118,6 +125,11 @@ esac
 			t.Fatalf("unexpected capture custody for %s: %v", entry.ID, err)
 		}
 	}
+	if _, err := os.Stat(leaf); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphan cgroup remains: %v", err)
+	}
+	// A repeat inventory may still list a VM whose leaf is already gone.
+	fcMust(t, f.ReapOrphanedBuildVMs(ctx))
 	reusable, err := firecracker.ReserveBuildSlot(home, 3)
 	fcMust(t, err)
 	fcMust(t, reusable.Close())

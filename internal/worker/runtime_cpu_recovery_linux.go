@@ -18,12 +18,19 @@ import (
 // Boot-local inode numbers alone are not ownership evidence.
 //
 // Recovery never creates, configures, repairs, removes or launches anything.
+// A configured child must already be at its original steady weight.
 // Once original child custody is established, readback failure returns that
 // non-nil custody WITH the error, permanently fenced against Start. The caller
 // must retain it for observation/empty retirement and settle original native
 // births independently; recovery (including Configured=false) proves no native
 // absence. A partial receipt is never promoted to Configured or launchable.
 func (r *RuntimeCPURoot) RecoverRun(receipt RuntimeCPUReceipt) (*RuntimeCPURun, error) {
+	return r.recoverRun(receipt, false)
+}
+
+// recoverRun is read-only even when the resource authority has authenticated
+// the original startup phase and can accept the unsettled weight.
+func (r *RuntimeCPURoot) recoverRun(receipt RuntimeCPUReceipt, allowStartupWeight bool) (*RuntimeCPURun, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.dir == nil {
@@ -76,9 +83,17 @@ func (r *RuntimeCPURoot) RecoverRun(receipt RuntimeCPUReceipt) (*RuntimeCPURun, 
 		run.draining = true
 		return run, fmt.Errorf("original runtime CPU child domain readback failed: %v", err)
 	}
-	if err := run.verifyConfiguration(); err != nil {
+	weight, err := run.readConfigurationWeight()
+	if err != nil {
 		run.draining = true
 		return run, err
+	}
+	if weight != receipt.Spec.Weight {
+		if !allowStartupWeight || !receipt.Configured || receipt.Spec.StartupWeight <= receipt.Spec.Weight || weight != receipt.Spec.StartupWeight {
+			run.draining = true
+			return run, errRuntimeCPUWeightMismatch
+		}
+		run.startupBoosted = true
 	}
 	return run, nil
 }

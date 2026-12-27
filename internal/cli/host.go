@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -39,6 +40,14 @@ Subcommands:
   host policy-apply --file FILE [--initial] [--dry-run]
   host boot-verify -config CONFIG_PATH  (read-only, run as the node service user)
 
+Workload memory options for host setup (Linux KVM):
+  --parent-memory-max-bytes N   Override the automatic workload memory ceiling.
+  --parent-memory-high-bytes N  Set a throttle threshold below an explicit ceiling.
+  --parent-memory-unlimited    Explicitly clear both limits instead of autosizing.
+  --force-memory-limit         Permit a live reduction that could reclaim or OOM-kill workloads.
+  Finite values must be page-aligned. On hosts below 5 GiB automatic sizing leaves
+  existing limits untouched. Memory isolation requires delegated runtimeCPU.
+
 Security invariants:
   - Sudoers drop-in grants NOPASSWD ONLY to the exact vmm-helper path (NEVER cellglen or any other binary)
     and is validated with visudo -cf BEFORE atomic installation (mode 0440).
@@ -46,19 +55,23 @@ Security invariants:
     atomically in-process via helperpolicy.Replace under root (UID 0 / EUID 0).
   - KVM hosts persist kernel tunings and install a udev rule for temporary cgv* and tap*
     interfaces without triggering events for existing devices.
-  - The root helper service restores the KVM mount and CPU delegation after reboot.
+  - The root helper service restores the KVM mount and workload cgroup limits after reboot.
     The unprivileged service verifies these prerequisites before starting.
   - Stateless controller/data-gateway directories skip KVM, cgroup, sudoers, and helper-policy
     steps and install only their hardened systemd unit when --install-systemd is passed.
 `
 
 type hostSetupOptions struct {
-	dir            string
-	dryRun         bool
-	installSystemd bool
-	sudoersFile    string
-	skipSudoers    bool
-	replace        bool
+	dir                   string
+	dryRun                bool
+	installSystemd        bool
+	sudoersFile           string
+	skipSudoers           bool
+	replace               bool
+	parentMemoryMaxBytes  uint64
+	parentMemoryHighBytes uint64
+	parentMemoryUnlimited bool
+	forceMemoryLimit      bool
 }
 
 type hostPolicyApplyOptions struct {
@@ -89,31 +102,37 @@ type hostPolicyApplyResult struct {
 	Detail  string `json:"detail,omitempty"`
 }
 
+type hostPolicyUpdate interface {
+	io.Closer
+	Prepare(io.Reader, bool) (func() error, error)
+}
+
 type hostEnv struct {
-	getuid         func() int
-	geteuid        func() int
-	lstat          func(string) (fileMeta, error)
-	prepareState   func(string) (bool, error)
-	prepareCgroup  func(string, int, int, hostboot.Config) (bool, error)
-	verifyBoot     func(firecracker.JailConfig, int) error
-	readBootPolicy func(string) (firecracker.JailConfig, error)
-	readFile       func(string) ([]byte, error)
-	readSafeFile   func(string, int64) ([]byte, error)
-	writeFile      func(string, []byte, os.FileMode) error
-	mkdirAll       func(string, os.FileMode) error
-	chown          func(string, int, int) error
-	chmod          func(string, os.FileMode) error
-	rename         func(string, string) error
-	remove         func(string) error
-	createTemp     func(dir, pattern string) (string, error)
-	runCmd         func(ctx context.Context, name string, args []string, stdin []byte) ([]byte, []byte, error)
-	replacePolicy  func(path string, input io.Reader, initial bool) error
-	lookTool       func(string) (string, error)
-	lookupGID      func(uid int) int
-	jailConfigPath string
-	sysctlConfPath string
-	sudoConfPath   string
-	systemdUnitDst string
+	getuid            func() int
+	geteuid           func() int
+	lstat             func(string) (fileMeta, error)
+	prepareState      func(string) (bool, error)
+	prepareCgroup     func(string, int, int, hostboot.Config, hostboot.PrepareCgroupOptions) (bool, error)
+	verifyBoot        func(firecracker.JailConfig, int) error
+	readBootPolicy    func(string) (firecracker.JailConfig, error)
+	readFile          func(string) ([]byte, error)
+	readSafeFile      func(string, hostFileRules) ([]byte, error)
+	writeFile         func(string, []byte, os.FileMode) error
+	mkdirAll          func(string, os.FileMode) error
+	chown             func(string, int, int) error
+	chmod             func(string, os.FileMode) error
+	rename            func(string, string) error
+	remove            func(string) error
+	createTemp        func(dir, pattern string) (string, error)
+	runCmd            func(ctx context.Context, name string, args []string, stdin []byte) ([]byte, []byte, error)
+	beginPolicyUpdate func(string) (hostPolicyUpdate, error)
+	replacePolicy     func(path string, input io.Reader, initial bool) error
+	lookTool          func(string) (string, error)
+	lookupGID         func(uid int) int
+	jailConfigPath    string
+	sysctlConfPath    string
+	sudoConfPath      string
+	systemdUnitDst    string
 }
 
 func requireAdministratorRoot(uid, euid int) error {
@@ -129,11 +148,11 @@ func defaultHostEnv() hostEnv {
 		geteuid:        os.Geteuid,
 		lstat:          osLstatMeta,
 		prepareState:   hostboot.PrepareState,
-		prepareCgroup:  hostboot.PrepareCgroup,
+		prepareCgroup:  hostboot.PrepareCgroupWithOptions,
 		verifyBoot:     hostboot.Verify,
 		readBootPolicy: hostboot.ReadPolicy,
 		readFile:       os.ReadFile,
-		readSafeFile:   osReadSafeConfigFile,
+		readSafeFile:   osReadHostFile,
 		writeFile:      os.WriteFile,
 		mkdirAll:       os.MkdirAll,
 		chown:          os.Chown,
@@ -162,6 +181,9 @@ func defaultHostEnv() hostEnv {
 			cmd.Stderr = &stderr
 			err := cmd.Run()
 			return stdout.Bytes(), stderr.Bytes(), err
+		},
+		beginPolicyUpdate: func(path string) (hostPolicyUpdate, error) {
+			return helperpolicy.BeginUpdate(path)
 		},
 		replacePolicy: func(path string, input io.Reader, initial bool) error {
 			if err := requireAdministratorRoot(os.Getuid(), os.Geteuid()); err != nil {
@@ -372,7 +394,22 @@ func verifyTrustedRootHelperBinary(p string, env hostEnv) error {
 	return nil
 }
 
+type hostFileRules struct {
+	limit   int64
+	private bool
+	owner   int // positive when the service UID is known
+}
+
+func (r hostFileRules) permits(mode os.FileMode, uid uint32, links uint64) bool {
+	return mode.Perm()&0022 == 0 && links == 1 && (!r.private || mode.Perm() == 0600) &&
+		(r.owner == 0 || uid == uint32(r.owner))
+}
+
 func osReadSafeConfigFile(path string, limit int64) ([]byte, error) {
+	return osReadHostFile(path, hostFileRules{limit: limit})
+}
+
+func osReadHostFile(path string, rules hostFileRules) ([]byte, error) {
 	if !isCanonicalAbs(path) {
 		return nil, errors.New("configuration path must be canonical and absolute")
 	}
@@ -397,12 +434,11 @@ func osReadSafeConfigFile(path string, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !st.Mode().IsRegular() || st.Mode().Perm()&0022 != 0 {
-		return nil, errors.New("configuration must be a regular file not writable by others")
+	raw, ok := st.Sys().(*syscall.Stat_t)
+	if !ok || !st.Mode().IsRegular() || !rules.permits(st.Mode(), raw.Uid, uint64(raw.Nlink)) {
+		return nil, errors.New("unsafe configuration file type, owner, permissions or link count")
 	}
-	if raw, ok := st.Sys().(*syscall.Stat_t); ok && raw.Nlink != 1 {
-		return nil, errors.New("configuration file must not be hard linked")
-	}
+	limit := rules.limit
 	if st.Size() > limit {
 		return nil, errors.New("configuration file exceeds size limit")
 	}
@@ -417,18 +453,28 @@ func osReadSafeConfigFile(path string, limit int64) ([]byte, error) {
 }
 
 func readSafeConfigBytes(path string, env hostEnv, limit int64) ([]byte, error) {
+	return readHostInput(path, env, hostFileRules{limit: limit})
+}
+
+const maxHostServiceConfigBytes = 2 << 20
+
+func readServiceConfig(path string, env hostEnv, uid int, limit int64) ([]byte, error) {
+	return readHostInput(path, env, hostFileRules{limit: limit, private: true, owner: uid})
+}
+
+func readHostInput(path string, env hostEnv, rules hostFileRules) ([]byte, error) {
 	if !isCanonicalAbs(path) {
 		return nil, errInput
 	}
 	if env.readSafeFile != nil {
-		return env.readSafeFile(path, limit)
+		return env.readSafeFile(path, rules)
 	}
 	m, err := env.lstat(path)
-	if err != nil || !m.Exists || !m.IsReg || m.IsLink || m.Mode&0022 != 0 || m.Size > limit {
+	if err != nil || !m.Exists || !m.IsReg || m.IsLink || !rules.permits(m.Mode, m.UID, m.Nlink) || m.Size > rules.limit {
 		return nil, errInput
 	}
 	data, err := env.readFile(path)
-	if err != nil || int64(len(data)) > limit {
+	if err != nil || int64(len(data)) > rules.limit {
 		return nil, errInput
 	}
 	return data, nil
@@ -446,11 +492,32 @@ func parseHostSetupArgs(args []string) (hostSetupOptions, helpKind, error) {
 	f.StringVar(&o.sudoersFile, "sudoers-file", "/etc/sudoers.d/cellglen", "")
 	f.BoolVar(&o.skipSudoers, "skip-sudoers", false, "")
 	f.BoolVar(&o.replace, "replace", false, "")
+	f.Uint64Var(&o.parentMemoryMaxBytes, "parent-memory-max-bytes", 0, "")
+	f.Uint64Var(&o.parentMemoryHighBytes, "parent-memory-high-bytes", 0, "")
+	f.BoolVar(&o.parentMemoryUnlimited, "parent-memory-unlimited", false, "")
+	f.BoolVar(&o.forceMemoryLimit, "force-memory-limit", false, "")
 	if err := f.Parse(args); err != nil {
 		return o, helpNone, flagParseHint(err)
 	}
 	if f.NArg() != 0 {
 		return o, helpNone, hintErr("host setup takes no positional arguments")
+	}
+	var zeroFlag string
+	f.Visit(func(f *flag.Flag) {
+		switch {
+		case f.Name == "parent-memory-max-bytes" && o.parentMemoryMaxBytes == 0,
+			f.Name == "parent-memory-high-bytes" && o.parentMemoryHighBytes == 0:
+			zeroFlag = f.Name
+		}
+	})
+	if zeroFlag != "" {
+		return o, helpNone, hintErr("--" + zeroFlag + " must be positive")
+	}
+	if o.parentMemoryHighBytes != 0 && o.parentMemoryMaxBytes == 0 {
+		return o, helpNone, hintErr("--parent-memory-high-bytes requires --parent-memory-max-bytes")
+	}
+	if o.parentMemoryUnlimited && (o.parentMemoryMaxBytes != 0 || o.parentMemoryHighBytes != 0) {
+		return o, helpNone, hintErr("--parent-memory-unlimited cannot be combined with finite limits")
 	}
 	if !isCanonicalAbs(o.dir) {
 		return o, helpNone, hintErr("--dir must be a canonical absolute path")
@@ -863,6 +930,77 @@ func readHostInstallUnit(path, role, cfgPath string, uid int, env hostEnv) ([]by
 	return validateAndRenderBundledSystemdUnit(raw, role, cfgPath, cfgPath, uid)
 }
 
+func hostSetupMemoryLimits(c *hostboot.Config, opts hostSetupOptions, poolBytes int64, env hostEnv) error {
+	c.ParentMemoryMaxBytes = opts.parentMemoryMaxBytes
+	c.ParentMemoryHighBytes = opts.parentMemoryHighBytes
+	c.ParentMemoryUnlimited = opts.parentMemoryUnlimited
+	if c.ParentMemoryMaxBytes == 0 && c.ParentMemoryHighBytes == 0 && !c.ParentMemoryUnlimited {
+		total, err := hostboot.ReadMemTotal(env.readFile)
+		if err != nil {
+			return fmt.Errorf("%w; supply --parent-memory-max-bytes or --parent-memory-unlimited to override discovery", err)
+		}
+		c.ParentMemoryMaxBytes, c.ParentMemoryHighBytes = hostboot.ComputeNodeParentMemoryLimits(total, uint64(poolBytes), uint64(os.Getpagesize()))
+	}
+	return c.Validate()
+}
+
+func hostMemoryPlan(c hostboot.Config, force bool) string {
+	if c.ParentMemoryUnlimited {
+		return "memory.max=max, memory.high=max (when the memory controller is available)"
+	}
+	if c.ParentMemoryMaxBytes == 0 {
+		return "leave memory.max and memory.high unchanged"
+	}
+	plan := fmt.Sprintf("memory.max=%d, leave memory.high unchanged", c.ParentMemoryMaxBytes)
+	if c.ParentMemoryHighBytes != 0 {
+		plan = fmt.Sprintf("memory.max=%d, memory.high=%d", c.ParentMemoryMaxBytes, c.ParentMemoryHighBytes)
+	}
+	if force {
+		plan += " (live reduction forced)"
+	}
+	return plan
+}
+
+// Inspect the policy publication target before applying live workload limits.
+func preflightHostPolicy(env hostEnv, helperRaw []byte) (exists, unchanged bool, err error) {
+	if err := checkHostRootParents(env, env.jailConfigPath); err != nil {
+		return false, false, err
+	}
+	policy, err := env.lstat(env.jailConfigPath)
+	if err != nil {
+		return false, false, fmt.Errorf("lstat failed: %s: %w", env.jailConfigPath, err)
+	}
+	if policy.Exists && (policy.IsLink || !policy.IsReg || policy.UID != 0 || policy.Mode&0022 != 0 || policy.Nlink > 1) {
+		return false, false, fmt.Errorf("unsafe root configuration at %s", env.jailConfigPath)
+	}
+	if !policy.Exists {
+		return false, false, nil
+	}
+	current, err := env.readFile(env.jailConfigPath)
+	if err != nil {
+		return true, false, fmt.Errorf("read existing %s: %w", env.jailConfigPath, err)
+	}
+	return true, bytes.Equal(current, helperRaw), nil
+}
+
+func preflightHostPublication(env hostEnv, res *hostSetupResult, helperRaw []byte, bootPath string, replace bool) (exists, unchanged bool, code string, exit int) {
+	exists, unchanged, err := preflightHostPolicy(env, helperRaw)
+	if err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: err.Error()})
+		return false, false, "helper_policy_failed", 1
+	}
+	if exists && !unchanged && !replace {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: env.jailConfigPath + " already exists with different content (re-run with --replace while drained)"})
+		return false, false, "helper_policy_exists_differs", 2
+	}
+	bootMeta, err := env.lstat(bootPath)
+	if err != nil || (bootMeta.Exists && (!bootMeta.IsReg || bootMeta.IsLink)) {
+		res.Steps = append(res.Steps, hostStepResult{Step: "host_boot_config", Status: "failed", Detail: "cannot safely inspect " + bootPath})
+		return false, false, "host_boot_config_failed", 1
+	}
+	return exists, unchanged, "", 0
+}
+
 func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (hostSetupResult, string, int) {
 	res := hostSetupResult{Dir: opts.dir, DryRun: opts.dryRun}
 
@@ -878,17 +1016,20 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 	unitSrc := filepath.Join(opts.dir, "config", unitName)
 	unitDst := resolveHostSystemdDst(env, unitName)
 
+	configLimit := int64(1 << 20)
+	if role == "node-agent" || role == "data-gateway" {
+		configLimit = maxHostServiceConfigBytes
+	}
+
 	// Stateless controller and data-gateway hosts need no KVM, vmm-helper, cgroup, or sudoers setup.
 	if role == "controller" || role == "data-gateway" {
-		rawCfg, err := readSafeConfigBytes(cfgPath, env, 2<<20)
+		rawCfg, err := readServiceConfig(cfgPath, env, 0, configLimit)
 		if err != nil {
 			return res, "invalid_init_config", 2
 		}
 		if role == "controller" {
-			var cfg server.Config
-			dec := json.NewDecoder(bytes.NewReader(rawCfg))
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&cfg); err != nil {
+			cfg, err := server.DecodeConfig(rawCfg)
+			if err != nil {
 				return res, "invalid_init_config", 2
 			}
 			if _, err := server.NormalizeConfigFields(cfg); err != nil {
@@ -898,7 +1039,7 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 			var cfg datagateway.Config
 			dec := json.NewDecoder(bytes.NewReader(rawCfg))
 			dec.DisallowUnknownFields()
-			if err := dec.Decode(&cfg); err != nil {
+			if err := dec.Decode(&cfg); err != nil || dec.Decode(new(any)) != io.EOF {
 				return res, "invalid_init_config", 2
 			}
 			if _, err := datagateway.NormalizeConfigFields(cfg); err != nil {
@@ -934,61 +1075,59 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 
 	// KVM host setup: local sandboxd OR cluster node-agent.
 	helperCfgSrc := filepath.Join(opts.dir, "config", "vmm-helper.json")
-	var helperBinPath string
-	var runtimeCPU *worker.RuntimeCPUConfig
-	var maxInstances, vcpus int
-
-	rawCfg, err := readSafeConfigBytes(cfgPath, env, 2<<20)
-	if err != nil {
-		return res, "invalid_init_config", 2
-	}
-	if role == "local" {
-		var sandboxdCfg server.Config
-		dec := json.NewDecoder(bytes.NewReader(rawCfg))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&sandboxdCfg); err != nil {
-			return res, "invalid_init_config", 2
-		}
-		sandboxdCfg, err = server.NormalizeConfigFields(sandboxdCfg)
-		if err != nil {
-			return res, "invalid_init_config", 2
-		}
-		helperBinPath = sandboxdCfg.Worker.Helper
-		runtimeCPU = sandboxdCfg.NodeResources.RuntimeCPU
-		maxInstances = sandboxdCfg.MaxInstances
-		vcpus = sandboxdCfg.Worker.CPUCount
-	} else {
-		var nodeCfg nodeagent.Config
-		dec := json.NewDecoder(bytes.NewReader(rawCfg))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&nodeCfg); err != nil {
-			return res, "invalid_init_config", 2
-		}
-		nodeCfg, err = nodeagent.NormalizeConfigFields(nodeCfg, false)
-		if err != nil {
-			return res, "invalid_init_config", 2
-		}
-		helperBinPath = nodeCfg.Worker.Helper
-		runtimeCPU = nodeCfg.NodeResources.RuntimeCPU
-		maxInstances = nodeCfg.MaxInstances
-		vcpus = nodeCfg.Worker.CPUCount
-	}
+	var execution *worker.Config
+	var resources *worker.NodeResourceConfig
+	var maxInstances int
 
 	helperRaw, err := readSafeConfigBytes(helperCfgSrc, env, 512<<10)
 	if err != nil {
 		return res, "invalid_helper_config", 2
 	}
 	jailCfg, err := firecracker.DecodeJailConfig(helperRaw)
+	if err != nil || !strings.HasPrefix(jailCfg.CgroupRoot, "/sys/fs/cgroup/") {
+		return res, "invalid_helper_config", 2
+	}
+	rawCfg, err := readServiceConfig(cfgPath, env, jailCfg.NodeUID, configLimit)
 	if err != nil {
-		return res, "invalid_helper_config", 2
+		return res, "invalid_init_config", 2
 	}
-	if !strings.HasPrefix(jailCfg.CgroupRoot, "/sys/fs/cgroup/") {
-		return res, "invalid_helper_config", 2
+	if role == "local" {
+		sandboxdCfg, err := server.DecodeConfig(rawCfg)
+		if err != nil {
+			return res, "invalid_init_config", 2
+		}
+		sandboxdCfg, err = server.NormalizeConfigFields(sandboxdCfg)
+		if err != nil {
+			return res, "invalid_init_config", 2
+		}
+		execution, resources = &sandboxdCfg.Worker, &sandboxdCfg.NodeResources
+		maxInstances = sandboxdCfg.MaxInstances
+	} else {
+		var nodeCfg nodeagent.Config
+		dec := json.NewDecoder(bytes.NewReader(rawCfg))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&nodeCfg); err != nil || dec.Decode(new(any)) != io.EOF {
+			return res, "invalid_init_config", 2
+		}
+		nodeCfg, err = nodeagent.NormalizeConfigFields(nodeCfg, false)
+		if err != nil {
+			return res, "invalid_init_config", 2
+		}
+		execution, resources = &nodeCfg.Worker, &nodeCfg.NodeResources
+		maxInstances = nodeCfg.MaxInstances
 	}
+	helperBinPath := execution.Helper
 	if helperBinPath == "" || !validSudoersHelperPath(helperBinPath) || !validSystemdExecPath(helperBinPath) {
 		return res, "unsafe_helper_path", 2
 	}
-	if runtimeCPU != nil && runtimeCPU.Root != jailCfg.CgroupRoot {
+	if err := worker.ValidateConfigFields(*execution); err != nil {
+		return res, "invalid_init_config", 2
+	}
+	if _, err := worker.NormalizeResourceConfigFields(*resources); err != nil {
+		return res, "invalid_init_config", 2
+	}
+
+	if !matchesHelperAuthority(execution, resources, jailCfg) {
 		return res, "config_mismatch", 2
 	}
 
@@ -1000,10 +1139,15 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 		}
 	}
 
-	parentQuotaUS, periodUS := computeNodeParentCPUMax(runtimeCPU, maxInstances, vcpus)
+	parentQuotaUS, periodUS := computeNodeParentCPUMax(resources.RuntimeCPU, maxInstances, execution.CPUCount)
 	bootCfg := hostboot.Config{Version: 1, ParentQuotaUS: parentQuotaUS, PeriodUS: periodUS}
+	if err := hostSetupMemoryLimits(&bootCfg, opts, resources.MemoryPoolBytes, env); err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: "failed", Detail: err.Error()})
+		return res, "invalid_workload_limits", 2
+	}
 	bootCfgPath := filepath.Join(filepath.Dir(env.jailConfigPath), filepath.Base(hostboot.ConfigPath))
 	cpuMaxLine := fmt.Sprintf("%d %d", parentQuotaUS, periodUS)
+	memoryPlan := hostMemoryPlan(bootCfg, opts.forceMemoryLimit)
 	backingParent := jailCfg.StateDir + "-private"
 	backingState := filepath.Join(backingParent, "state")
 	sudoersRule := fmt.Sprintf("# Managed by cellglen host setup: NOPASSWD ONLY for vmm-helper (never cellglen)\nDefaults:#%d !fqdn, !syslog, !pam_session, !use_pty\n#%d ALL=(root) NOPASSWD: NOSETENV: %[3]s, !%[3]s boot-prepare, !%[3]s boot-prepare *\n", jailCfg.NodeUID, jailCfg.NodeUID, helperBinPath)
@@ -1034,10 +1178,9 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 				Command: fmt.Sprintf("mount --bind %s %s && mount -o remount,bind,nosuid,noexec %s", backingState, jailCfg.StateDir, jailCfg.StateDir),
 			},
 			hostStepResult{
-				Step:    "cgroup_v2",
-				Status:  "planned",
-				Detail:  fmt.Sprintf("delegate %s to UID %d with +cpu and cpu.max=%s", jailCfg.CgroupRoot, jailCfg.NodeUID, cpuMaxLine),
-				Command: fmt.Sprintf("mkdir -p %s && chown %d:%d %s && enable +cpu && echo %q > %s/cpu.max", jailCfg.CgroupRoot, jailCfg.NodeUID, jailCfg.NodeUID, jailCfg.CgroupRoot, cpuMaxLine, jailCfg.CgroupRoot),
+				Step:   "cgroup_v2",
+				Status: "planned",
+				Detail: fmt.Sprintf("delegate %s to UID %d with +cpu and +memory (when available), cpu.max=%s; %s", jailCfg.CgroupRoot, jailCfg.NodeUID, cpuMaxLine, memoryPlan),
 			},
 		)
 		if opts.skipSudoers {
@@ -1069,7 +1212,7 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 		}, hostStepResult{
 			Step:    "host_boot_config",
 			Status:  "planned",
-			Detail:  "store root-owned reboot settings in " + bootCfgPath + " (cpu.max=" + cpuMaxLine + ")",
+			Detail:  "store root-owned reboot settings in " + bootCfgPath + " (cpu.max=" + cpuMaxLine + "; " + hostMemoryPlan(bootCfg, false) + ")",
 			Command: "install -o root -g root -m 0644 <rendered> " + bootCfgPath,
 		}, hostStepResult{
 			Step:    "udev_net_rules",
@@ -1097,6 +1240,24 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 		return res, "", 0
 	}
 
+	if !opts.skipSudoers || opts.installSystemd {
+		if err := verifyTrustedRootHelperBinary(helperBinPath, env); err != nil {
+			step := "sudoers"
+			if opts.skipSudoers {
+				step = "helper_systemd_unit"
+			}
+			res.Steps = append(res.Steps, hostStepResult{Step: step, Status: "failed", Detail: err.Error()})
+			return res, "unsafe_helper_binary", 2
+		}
+	}
+	if _, _, code, exit := preflightHostPublication(env, &res, helperRaw, bootCfgPath, opts.replace); code != "" {
+		return res, code, exit
+	}
+	bootJSON, err := json.Marshal(bootCfg)
+	if err != nil {
+		return res, "host_boot_config_failed", 1
+	}
+
 	if code, exit := installHostSysctls(env, maxInstances, &res); code != "" {
 		return res, code, exit
 	}
@@ -1108,22 +1269,10 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 	}
 	res.Steps = append(res.Steps, hostStepResult{Step: "vmm_state_dir", Status: hostChangeStatus(changed), Detail: jailCfg.StateDir + " mounted nosuid,noexec"})
 
-	nodeGID := env.lookupGID(jailCfg.NodeUID)
-	changed, err = env.prepareCgroup(jailCfg.CgroupRoot, jailCfg.NodeUID, nodeGID, bootCfg)
-	if err != nil {
-		res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: "failed", Detail: err.Error()})
-		return res, "cgroup_setup_failed", 1
-	}
-	res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: hostChangeStatus(changed), Detail: fmt.Sprintf("%s delegated to %d:%d (+cpu, cpu.max=%s)", jailCfg.CgroupRoot, jailCfg.NodeUID, nodeGID, cpuMaxLine)})
-
-	// Step 4: Sudoers drop-in (0440, visudo -cf validated BEFORE atomic rename)
+	// Sudoers drop-in (0440, visudo -cf validated BEFORE atomic rename)
 	if opts.skipSudoers {
 		res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "skipped", Detail: "--skip-sudoers specified"})
 	} else {
-		if err := verifyTrustedRootHelperBinary(helperBinPath, env); err != nil {
-			res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: err.Error()})
-			return res, "unsafe_helper_binary", 2
-		}
 		sudoersDir := filepath.Dir(opts.sudoersFile)
 		if err := checkHostRootParents(env, opts.sudoersFile); err != nil {
 			res.Steps = append(res.Steps, hostStepResult{Step: "sudoers", Status: "failed", Detail: err.Error()})
@@ -1250,7 +1399,7 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 		}
 	}
 
-	// Step 5: Publish /etc/cellglen/vmm-helper.json atomically in-process via helperpolicy.Replace
+	// Prepare the trusted directory for the policy and host boot settings.
 	policyDir := filepath.Dir(env.jailConfigPath)
 	if err := checkHostRootParents(env, env.jailConfigPath); err != nil {
 		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: err.Error()})
@@ -1273,55 +1422,7 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 		return res, "helper_policy_failed", 1
 	}
 
-	policyMeta, policyStatErr := env.lstat(env.jailConfigPath)
-	if policyStatErr != nil {
-		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "lstat failed: " + env.jailConfigPath})
-		return res, "helper_policy_failed", 1
-	}
-	if policyMeta.Exists && (policyMeta.IsLink || !policyMeta.IsReg || policyMeta.UID != 0 || policyMeta.Mode&0022 != 0 || policyMeta.Nlink > 1) {
-		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "unsafe root configuration at " + env.jailConfigPath})
-		return res, "helper_policy_failed", 1
-	}
-
-	policySkipped := false
-	if policyMeta.Exists {
-		existingPolicy, readErr := env.readFile(env.jailConfigPath)
-		if readErr != nil {
-			res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "failed reading existing " + env.jailConfigPath})
-			return res, "helper_policy_failed", 1
-		}
-		if bytes.Equal(existingPolicy, helperRaw) {
-			res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "skipped", Detail: env.jailConfigPath + " already matches candidate"})
-			policySkipped = true
-		} else if !opts.replace {
-			res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: env.jailConfigPath + " already exists with different content (re-run with --replace while drained)"})
-			return res, "helper_policy_exists_differs", 2
-		}
-	}
-	if !policySkipped {
-		if err := requireAdministratorRoot(env.getuid(), env.geteuid()); err != nil {
-			res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: err.Error()})
-			return res, "root_required", 3
-		}
-		initial := !policyMeta.Exists
-		if err := env.replacePolicy(env.jailConfigPath, bytes.NewReader(helperRaw), initial); err != nil {
-			res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "helper policy replacement failed: " + err.Error()})
-			return res, "helper_policy_failed", 1
-		}
-		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "applied", Detail: env.jailConfigPath + " published atomically"})
-	}
-
-	bootJSON, err := json.Marshal(bootCfg)
-	if err != nil {
-		return res, "host_boot_config_failed", 1
-	}
-	changed, detail, code, exit := writeHostFile(env, bootCfgPath, append(bootJSON, '\n'), "host_boot_config_failed")
-	status := hostChangeStatus(changed)
-	if code != "" {
-		status = "failed"
-	}
-	res.Steps = append(res.Steps, hostStepResult{Step: "host_boot_config", Status: status, Detail: detail})
-	if code != "" {
+	if code, exit := publishHostWorkload(env, &res, opts, jailCfg, helperRaw, bootCfg, bootCfgPath, bootJSON); code != "" {
 		return res, code, exit
 	}
 
@@ -1338,6 +1439,63 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 	}
 
 	return res, "", 0
+}
+
+func publishHostWorkload(env hostEnv, res *hostSetupResult, opts hostSetupOptions, jailCfg firecracker.JailConfig, helperRaw []byte, bootCfg hostboot.Config, bootCfgPath string, bootJSON []byte) (string, int) {
+	nodeGID := env.lookupGID(jailCfg.NodeUID)
+	update, err := env.beginPolicyUpdate(env.jailConfigPath)
+	if err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: err.Error()})
+		return "helper_policy_failed", 1
+	}
+	defer update.Close()
+
+	// The early preflight avoids unrelated host changes on invalid input. Only
+	// this locked recheck decides bootstrap, replacement or an idempotent skip.
+	policyExists, policySkipped, code, exit := preflightHostPublication(env, res, helperRaw, bootCfgPath, opts.replace)
+	if code != "" {
+		return code, exit
+	}
+	var publish func() error
+	if !policySkipped {
+		publish, err = update.Prepare(bytes.NewReader(helperRaw), !policyExists)
+		if err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: err.Error()})
+			return "helper_policy_failed", 1
+		}
+	}
+	liveChanged, err := env.prepareCgroup(jailCfg.CgroupRoot, jailCfg.NodeUID, nodeGID, bootCfg, hostboot.PrepareCgroupOptions{AllowUnsafeLiveReduction: opts.forceMemoryLimit})
+	liveDetail := ""
+	if liveChanged {
+		liveDetail = "; live cgroup changes were not rolled back"
+	}
+	if err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: "failed", Detail: err.Error() + "; boot settings and helper policy were not published" + liveDetail})
+		return "cgroup_setup_failed", 1
+	}
+	res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: hostChangeStatus(liveChanged), Detail: fmt.Sprintf("%s delegated to %d:%d (cpu.max=%d %d; %s)", jailCfg.CgroupRoot, jailCfg.NodeUID, nodeGID, bootCfg.ParentQuotaUS, bootCfg.PeriodUS, hostMemoryPlan(bootCfg, opts.forceMemoryLimit))})
+
+	if policySkipped {
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "skipped", Detail: env.jailConfigPath + " already matches candidate"})
+	} else {
+		if err := publish(); err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: "helper policy replacement failed: " + err.Error() + "; verify the active policy before retrying; " + bootCfgPath + " was not updated" + liveDetail})
+			return "helper_policy_failed", 1
+		}
+		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "applied", Detail: env.jailConfigPath + " published atomically"})
+	}
+
+	changed, detail, code, exit := writeHostFile(env, bootCfgPath, append(bootJSON, '\n'), "host_boot_config_failed")
+	status := hostChangeStatus(changed)
+	if code != "" {
+		status = "failed"
+		if !policySkipped {
+			detail += "; " + env.jailConfigPath + " was already published"
+		}
+		detail += liveDetail
+	}
+	res.Steps = append(res.Steps, hostStepResult{Step: "host_boot_config", Status: status, Detail: detail})
+	return code, exit
 }
 
 func executeHostPolicyApply(_ context.Context, opts hostPolicyApplyOptions, env hostEnv) (hostPolicyApplyResult, string, int) {

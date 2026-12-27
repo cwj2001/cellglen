@@ -27,6 +27,7 @@ func TestAdminNodeObservationsReportEffectiveConditionsAndCustody(t *testing.T) 
 		heartbeat: core.NodeHeartbeat{Accepting: true},
 		seen:      now, registryFencedAt: now, draining: true, policyVersion: 7,
 		conditions: []NodeCondition{
+			{Type: NodeConditionMemoryPressure, Status: ConditionTrue, Reason: "HighPhysicalMemoryUtilization"},
 			{Type: NodeConditionDiskPressure, Status: ConditionTrue, Reason: "DiskLimitShrank", Message: "path-private", LastTransitionTime: now},
 			{Type: NodeConditionHelperDegraded, Status: ConditionTrue, Reason: "privateProbeReason"},
 			{Type: NodeConditionTemplateDegraded, Status: ConditionTrue, Reason: nodeagent.TemplateArtifactsInvalid, Message: "path-private"},
@@ -44,10 +45,11 @@ func TestAdminNodeObservationsReportEffectiveConditionsAndCustody(t *testing.T) 
 	}
 	n := got[0]
 	if !n.LeaseFresh || !n.Fenced || n.FencedIncarnation != "boot-a" || n.Accepting || !n.PendingPolicy || n.PolicyApplied ||
-		n.State != core.NodeDraining || len(n.Conditions) != 3 || !n.Conditions[0].LastTransitionTime.Equal(now) ||
-		n.Conditions[2].Type != NodeConditionTemplateDegraded || n.Conditions[2].Reason != nodeagent.TemplateArtifactsInvalid ||
+		n.State != core.NodeDraining || len(n.Conditions) != 4 || !n.Conditions[1].LastTransitionTime.Equal(now) ||
+		n.Conditions[0].Type != NodeConditionMemoryPressure || n.Conditions[0].Reason != "HighPhysicalMemoryUtilization" ||
+		n.Conditions[3].Type != NodeConditionTemplateDegraded || n.Conditions[3].Reason != nodeagent.TemplateArtifactsInvalid ||
 		n.AppliedPolicy == nil || n.AppliedPolicy.Revision != 6 || n.AppliedPolicy.MaxInstances != 8 || n.AppliedPolicy.MaxSnapshots != 12 ||
-		n.Conditions[0].Status != ConditionTrue || n.Conditions[0].Reason != "DiskLimitShrank" || n.Conditions[1].Type != NodeConditionHelperDegraded {
+		n.Conditions[1].Status != ConditionTrue || n.Conditions[1].Reason != "DiskLimitShrank" || n.Conditions[2].Type != NodeConditionHelperDegraded {
 		t.Fatalf("did not report effective custody and conditions: %s", w.Body)
 	}
 	for _, private := range []string{"path-private", "privateProbeReason"} {

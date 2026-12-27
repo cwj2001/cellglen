@@ -89,6 +89,9 @@ func (cfg Config) validateTelemetry() error {
 }
 
 func validateSchedulingConfig(cfg Config) error {
+	if err := cfg.Conditions.Validate(); err != nil {
+		return err
+	}
 	for id, labels := range cfg.NodeLabels {
 		if !identifier.MatchString(id) {
 			return errors.New("nodeLabels requires a valid node ID")

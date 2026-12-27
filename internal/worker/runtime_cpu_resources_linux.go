@@ -16,6 +16,7 @@ type runtimeCPUAccountingPath struct {
 	path                 string
 	identity             RuntimeCPUDirectoryIdentity
 	excludeStartingGuest bool
+	dedicatedWorkload    bool
 }
 
 // Both chains terminate at the original reader's cgroup-v2 root. A hidden mount
@@ -56,13 +57,17 @@ func runtimeCPUMergeAccountingPaths(self, workload []runtimeCPUAccountingPath) [
 	indices := make(map[RuntimeCPUDirectoryIdentity]int, len(self)+len(workload))
 	for index := range paths {
 		paths[index].excludeStartingGuest = true
+		paths[index].dedicatedWorkload = false
 		indices[paths[index].identity] = index
 	}
-	for _, path := range workload {
+	for i, path := range workload {
 		if index, exists := indices[path.identity]; exists {
 			paths[index].excludeStartingGuest = false
 		} else {
 			path.excludeStartingGuest = false
+			// Only the exact root, and only if absent from the entire self
+			// chain. An enclosing ancestor can also contain unrelated work.
+			path.dedicatedWorkload = i == 0
 			indices[path.identity] = len(paths)
 			paths = append(paths, path)
 		}

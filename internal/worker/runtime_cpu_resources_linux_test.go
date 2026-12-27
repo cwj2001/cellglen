@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -189,7 +191,7 @@ func runtimeCPUSQLIntentWithQuota(t *testing.T, n *NodeResources, sid string, qu
 	t.Helper()
 	operation := digestBytes([]byte(sid))[:32]
 	r := n.runtimeCPU.receipt
-	r.Spec = RuntimeCPURunSpec{Name: "run-" + operation, PoolID: n.identity, Home: "/owned/home", OperationID: operation, Limit: RuntimeCPULimit{QuotaUS: quota, PeriodUS: n.cfg.RuntimeCPU.PeriodUS}, Weight: n.cfg.RuntimeCPU.Weight}
+	r.Spec = RuntimeCPURunSpec{Name: "run-" + operation, PoolID: n.identity, Home: "/owned/home", OperationID: operation, Limit: RuntimeCPULimit{QuotaUS: quota, PeriodUS: n.cfg.RuntimeCPU.PeriodUS}, Weight: n.cfg.RuntimeCPU.Weight, StartupWeight: n.cfg.RuntimeCPU.StartupWeight}
 	encoded, err := runtimeCPUEncodeReceipt(r)
 	if err != nil {
 		t.Fatal(err)
@@ -333,9 +335,10 @@ func TestRuntimeCPUDurableIntentPrecedesBoundedCreateGate(t *testing.T) {
 		n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
 		root := n.runtimeCPU.root
 		root.limit = n.runtimeCPU.receipt.ParentLimit
+		n.cfg.RuntimeCPU.StartupWeight = 400
 		runtimeCPUEnrollSQL(t, n)
 		n.cfg.StartupMemoryPercent = 100
-		n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memory: 16 << 30, memoryTotal: 32 << 30}
+		n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memoryEnvelope: memoryEnvelope{memory: 16 << 30, memoryTotal: 32 << 30}}
 
 		// Model a saturated root without needing the host's cgroup delegation.
 		root.createSlots = make(chan struct{}, 2)
@@ -357,7 +360,7 @@ func TestRuntimeCPUDurableIntentPrecedesBoundedCreateGate(t *testing.T) {
 
 		record, err := n.readRuntimeCPURun(claim.sid)
 		fcMust(t, err)
-		if record.state != "intent" || record.receipt.Created || record.receipt.Spec.OperationID != claim.runtimeCPUOperation {
+		if record.state != "intent" || record.receipt.Created || record.receipt.Spec.OperationID != claim.runtimeCPUOperation || record.receipt.Spec.StartupWeight != 400 {
 			t.Fatalf("waiting creator lacks its original durable mutation intent: %+v", record)
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -410,7 +413,7 @@ func TestRuntimeCPUStartupClaimQuota(t *testing.T) {
 			fcMust(t, n.validateRuntimeCPUCeiling())
 			runtimeCPUEnrollSQL(t, n)
 			n.cfg.StartupMemoryPercent = 100
-			n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memory: 16 << 30, memoryTotal: 32 << 30}
+			n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memoryEnvelope: memoryEnvelope{memory: 16 << 30, memoryTotal: 32 << 30}}
 			// Keep startup demand constant: it must not determine the run quota.
 			claim, err := n.acquireWithDisk(t.Context(), "sandbox", "/owned/home", tc.vcpus, 500, 128<<20, 0, 0, 0)
 			fcMust(t, err)
@@ -425,6 +428,217 @@ func TestRuntimeCPUStartupClaimQuota(t *testing.T) {
 				t.Fatalf("persisted %s limit %+v, want %d %d", record.state, got, tc.want, tc.period)
 			}
 			fcMust(t, claim.Finish(false, false))
+		})
+	}
+}
+
+func openRuntimeCPUStartupTestAuthority(t *testing.T, state string, root RuntimeCPUReceipt, startupWeight uint64) *NodeResources {
+	t.Helper()
+	n := runtimeCPUSQLAuthority(t, state)
+	n.cfg.MemoryPolicy, n.cfg.StartupMemoryPercent = MeasuredHeadroom, 25
+	n.cfg.RuntimeCPU.Root, n.cfg.RuntimeCPU.StartupWeight = root.RootPath, startupWeight
+	n.runtimeCPU.root, n.runtimeCPU.receipt = runtimeCPURecoveryTestRoot(t, root), root
+	n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memoryEnvelope: memoryEnvelope{memory: 16 << 30, memoryTotal: 32 << 30}}
+	runtimeCPUEnrollSQL(t, n)
+	fcMust(t, n.db.QueryRow("SELECT COALESCE(SUM(charged),0) FROM resident").Scan(&n.committed))
+	return n
+}
+
+func runtimeCPUStartupTestClaim(t *testing.T, startupWeight uint64) (*StartupClaim, *RuntimeCPURun, string) {
+	t.Helper()
+	_, path, id := runtimeCPUTestRoot(t)
+	boot, err := runtimeCPUReadBootID()
+	fcMust(t, err)
+	root := RuntimeCPUReceipt{BootID: boot, RootPath: path, Root: id, ParentLimit: RuntimeCPULimit{400000, 100000}}
+	runtimeCPUTestWrite(t, path, "cpu.max", "400000 100000\n")
+	n := openRuntimeCPUStartupTestAuthority(t, filepath.Join(t.TempDir(), "node"), root, startupWeight)
+	claim, run, child := runtimeCPURetirementClaimForSID(t, n, "starting")
+	runtimeCPUTestWrite(t, child, "cgroup.type", "domain\n")
+	runtimeCPUTestWrite(t, child, "cpu.max", "100000 100000\n")
+	// Emulate kernel readback with ordinary control files. Keep the initial
+	// string the same width as the first write, which does not truncate.
+	initial := strings.Repeat("9", len(strconv.FormatUint(max(startupWeight, 100), 10)))
+	runtimeCPUTestWrite(t, child, "cpu.weight", initial+"\n")
+	fcMust(t, run.configure())
+	return claim, run, child
+}
+
+func TestRuntimeCPUReadyFinishSettlesStartupWeightOffResourceLock(t *testing.T) {
+	claim, run, child := runtimeCPUStartupTestClaim(t, 400)
+	n := claim.node
+	run.mu.Lock()
+	n.mu.Lock()
+	finished := make(chan error, 1)
+	go func() { finished <- claim.Finish(true, true) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for claim.opMu.TryLock() {
+		claim.opMu.Unlock()
+		if time.Now().After(deadline) {
+			n.mu.Unlock()
+			run.mu.Unlock()
+			<-finished
+			t.Fatal("Finish did not claim exclusive operation ownership")
+		}
+		runtime.Gosched()
+	}
+	// Give the current claim operation the resource lock before starting the
+	// competing observer, with run custody still pinned by the test.
+	runtime.Gosched()
+	n.mu.Unlock()
+	runtime.Gosched()
+	observed := make(chan bool, 1)
+	go func() {
+		n.mu.Lock()
+		observed <- n.claims[claim.sid] == claim && !claim.finished
+		n.mu.Unlock()
+	}()
+	select {
+	case pending := <-observed:
+		run.mu.Unlock()
+		fcMust(t, <-finished)
+		if !pending {
+			t.Fatal("Finish released claim ownership before verifying steady weight")
+		}
+	case <-time.After(2 * time.Second):
+		run.mu.Unlock()
+		<-finished
+		<-observed
+		t.Fatal("Finish blocked a resource observer while waiting for run custody")
+	}
+
+	var phase string
+	var charged int64
+	fcMust(t, n.db.QueryRow("SELECT phase,charged FROM resident WHERE sid=?", claim.sid).Scan(&phase, &charged))
+	if phase != "resident" || charged != 0 || run.IsStartupBoosted() || n.cpu != 0 || n.pending != 0 {
+		t.Fatalf("ready Finish failed to publish a steady resident and release startup capacity: phase=%s charged=%d", phase, charged)
+	}
+	weight, err := os.ReadFile(filepath.Join(child, "cpu.weight"))
+	fcMust(t, err)
+	if strings.TrimSpace(string(weight)) != "100" {
+		t.Fatalf("ready Finish left active weight %q", weight)
+	}
+
+	// A second Finish must not even acquire the run, much less rewrite it.
+	run.mu.Lock()
+	go func() { finished <- claim.Finish(true, true) }()
+	select {
+	case err := <-finished:
+		run.mu.Unlock()
+		fcMust(t, err)
+	case <-time.After(2 * time.Second):
+		run.mu.Unlock()
+		<-finished
+		t.Fatal("repeat Finish attempted startup settlement again")
+	}
+}
+
+func TestRuntimeCPUReadyFinishFailedReadbackKeepsFullCustody(t *testing.T) {
+	// A shorter write leaves a suffix in this ordinary-file fixture, letting
+	// the write succeed while the readback is not at the requested weight.
+	claim, run, child := runtimeCPUStartupTestClaim(t, 1200)
+	n := claim.node
+	var declared, before int64
+	fcMust(t, n.db.QueryRow("SELECT bytes,charged FROM resident WHERE sid=?", claim.sid).Scan(&declared, &before))
+	if before >= declared {
+		t.Fatalf("fixture did not start below full RAM commitment: %d of %d", before, declared)
+	}
+	err := claim.Finish(true, true)
+	if _, unknown := errors.AsType[*runtimeCPUCustodyUnknownError](err); !unknown {
+		t.Fatalf("failed settlement did not report original CPU custody uncertainty: %v", err)
+	}
+	var phase, reason string
+	var charged int64
+	fcMust(t, n.db.QueryRow("SELECT phase,reason,charged FROM resident WHERE sid=?", claim.sid).Scan(&phase, &reason, &charged))
+	if phase != "unknown" || reason != runtimeCPUCustodyUnknownReason || charged != declared || n.committed != declared || n.ledgerErrRecoverable ||
+		n.cpu != 0 || n.pending != 0 || n.claims[claim.sid] != nil || n.runtimeCPU.runs[claim.sid] != run || !run.IsStartupBoosted() {
+		t.Fatalf("failed settlement lost full RAM or original CPU custody: phase=%s reason=%s charge=%d status=%+v", phase, reason, charged, n.Status())
+	}
+	requireLedgerAdmissionFenced(t, n)
+	weight, err := os.ReadFile(filepath.Join(child, "cpu.weight"))
+	fcMust(t, err)
+	if strings.TrimSpace(string(weight)) != "1000" {
+		t.Fatalf("fixture failed to exercise post-write readback: weight=%q", weight)
+	}
+}
+
+func TestRuntimeCPURecoverySettlesOnlyAuthenticatedStartup(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase, state, actual, want string
+		startup, reopened                uint64
+		healthy                          bool
+	}{
+		{"interrupted startup", "native-starting", "configured", "400", "100", 400, 0, true},
+		{"already settled before crash", "native-starting", "configured", "100", "100", 400, 700, true},
+		{"completed resident drift", "resident", "configured", "400", "400", 400, 700, false},
+		{"unknown creation state", "native-starting", "unknown", "400", "400", 400, 0, false},
+		{"unexpected weight", "native-starting", "configured", "700", "700", 400, 700, false},
+		{"failed settlement readback", "native-starting", "configured", "1200", "1000", 1200, 700, false},
+		{"legacy receipt", "resident", "configured", "100", "100", 0, 700, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claim, original, child := runtimeCPUStartupTestClaim(t, tc.startup)
+			first := claim.node
+			receipt := original.Receipt()
+			record, err := first.readRuntimeCPURun(claim.sid)
+			fcMust(t, err)
+			if (tc.startup != 0) != strings.Contains(record.encoded, `"startupWeight":`) {
+				t.Fatalf("unexpected receipt encoding for startupWeight=%d: %s", tc.startup, record.encoded)
+			}
+			_, err = first.db.Exec("UPDATE resident SET phase=? WHERE sid=?", tc.phase, claim.sid)
+			fcMust(t, err)
+			_, err = first.db.Exec("UPDATE runtime_cpu_run SET state=? WHERE sid=?", tc.state, claim.sid)
+			fcMust(t, err)
+			runtimeCPUTestWrite(t, child, "cpu.weight", tc.actual+"\n")
+			weightPath := filepath.Join(child, "cpu.weight")
+			old := time.Unix(1000000000, 0)
+			fcMust(t, os.Chtimes(weightPath, old, old))
+			fcMust(t, first.closeRuntimeCPU())
+			fcMust(t, first.db.Close())
+
+			n := openRuntimeCPUStartupTestAuthority(t, first.cfg.StateDir, first.runtimeCPU.receipt, tc.reopened)
+			var version int
+			fcMust(t, n.db.QueryRow("SELECT version FROM policy").Scan(&version))
+			if version != 2 {
+				t.Fatalf("prospective startup config changed policy version: %d", version)
+			}
+			err = n.recoverRuntimeCPURuns()
+			if (err == nil) != tc.healthy {
+				t.Fatalf("original receipt recovery: %v", err)
+			}
+			run := n.runtimeCPU.runs[claim.sid]
+			if run == nil || run.Receipt() != receipt {
+				t.Fatal("recovery lost or reinterpreted original CPU custody")
+			}
+			after, err := n.readRuntimeCPURun(claim.sid)
+			fcMust(t, err)
+			if after.encoded != record.encoded || after.state != tc.state {
+				t.Fatalf("recovery changed original run receipt: %+v", after)
+			}
+			var phase, reason string
+			var charged, declared int64
+			fcMust(t, n.db.QueryRow("SELECT phase,reason,charged,bytes FROM resident WHERE sid=?", claim.sid).Scan(&phase, &reason, &charged, &declared))
+			if tc.healthy {
+				fcMust(t, run.verifyConfiguration())
+				if phase != tc.phase || run.IsStartupBoosted() || n.ledgerErr != nil {
+					t.Fatalf("healthy recovery published a boost or changed original phase: %s, %v", phase, n.ledgerErr)
+				}
+			} else if phase != "unknown" || reason != runtimeCPUCustodyUnknownReason || charged != declared || n.committed != declared || n.ledgerErr == nil || n.ledgerErrRecoverable {
+				t.Fatalf("failed recovery did not preserve full custody: phase=%s reason=%s charged=%d ledger=%v", phase, reason, charged, n.ledgerErr)
+			}
+			weight, err := os.ReadFile(weightPath)
+			fcMust(t, err)
+			info, err := os.Stat(weightPath)
+			fcMust(t, err)
+			if strings.TrimSpace(string(weight)) != tc.want || info.ModTime().Equal(old) != (tc.want == tc.actual) {
+				t.Fatalf("phase %s/%s weight persisted as %q, mtime=%v, want %q", tc.phase, tc.state, weight, info.ModTime(), tc.want)
+			}
+			if !tc.healthy {
+				// Restore matching counters; custody failure must still be final.
+				runtimeCPUTestWrite(t, child, "cpu.weight", fmt.Sprintln(run.effectiveWeight()))
+				if err := run.Start(exec.Command("true")); err == nil || !strings.Contains(err.Error(), "not launchable") {
+					t.Fatalf("failed recovery left the original handle launchable: %v", err)
+				}
+			}
 		})
 	}
 }
@@ -505,6 +719,38 @@ func TestRuntimeCPUHeterogeneousRecovery(t *testing.T) {
 		}
 		fcMust(t, n.closeRuntimeCPU())
 		fcMust(t, n.db.Close())
+	}
+}
+
+func TestRuntimeCPUConfigAndReceiptStartupWeightBounds(t *testing.T) {
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	p := n.cfg.RuntimeCPU
+	for _, tc := range []struct {
+		weight uint64
+		valid  bool
+	}{{0, true}, {99, false}, {100, true}, {101, true}, {10000, true}, {10001, false}} {
+		p.StartupWeight = tc.weight
+		if err := validateRuntimeCPUConfig(n.cfg); (err == nil) != tc.valid {
+			t.Errorf("live startupWeight %d validation: %v", tc.weight, err)
+		}
+	}
+	p.StartupWeight = 500
+	runtimeCPUEnrollSQL(t, n)
+	runtimeCPUSQLReservation(t, n, "original")
+	receipt := runtimeCPUSQLIntent(t, n, "original")
+	for _, tc := range []struct {
+		weight uint64
+		valid  bool
+	}{{0, true}, {99, false}, {100, true}, {101, true}, {10000, true}, {10001, false}} {
+		receipt.Spec.StartupWeight = tc.weight
+		encoded, err := runtimeCPUEncodeReceipt(receipt)
+		fcMust(t, err)
+		_, err = n.db.Exec("UPDATE runtime_cpu_run SET receipt=? WHERE sid='original'", encoded)
+		fcMust(t, err)
+		record, err := n.readRuntimeCPURun("original")
+		if (err == nil) != tc.valid || tc.valid && record.receipt != receipt {
+			t.Errorf("recorded startupWeight %d (live %d): receipt=%+v err=%v", tc.weight, p.StartupWeight, record.receipt, err)
+		}
 	}
 }
 
@@ -783,7 +1029,7 @@ func runtimeCPURetirementClaim(t *testing.T, disk bool) (*StartupClaim, *Runtime
 	n.cfg.RuntimeCPU.Root = path
 	n.runtimeCPU.receipt.RootPath, n.runtimeCPU.receipt.Root = path, id
 	n.cfg.MemoryPolicy, n.cfg.StartupMemoryPercent = MeasuredHeadroom, 25
-	n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memory: 16 << 30, memoryTotal: 32 << 30}
+	n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memoryEnvelope: memoryEnvelope{memory: 16 << 30, memoryTotal: 32 << 30}}
 	runtimeCPUEnrollSQL(t, n)
 	if disk {
 		n.cfg.Disk, n.frame.disk = testDiskConfig(path), testDiskFrame()

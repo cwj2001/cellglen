@@ -24,13 +24,15 @@ import (
 // delegated cgroup-v2 domain. No quota, period, weight or controller is defaulted.
 // Enrollment is permanent. Only a fully drained authority may reopen with
 // different base limits or parent capacity, or rebind its root after a reboot.
-// ScaleByVCPU affects new runs only; original runs retain their exact limits.
+// ScaleByVCPU and StartupWeight affect new runs only; original runs retain their
+// exact settings.
 type RuntimeCPUConfig struct {
-	Root        string `json:"root"`
-	QuotaUS     uint64 `json:"quotaUS"`
-	PeriodUS    uint64 `json:"periodUS"`
-	Weight      uint64 `json:"weight"`
-	ScaleByVCPU bool   `json:"scaleByVcpu,omitempty"`
+	Root          string `json:"root"`
+	QuotaUS       uint64 `json:"quotaUS"`
+	PeriodUS      uint64 `json:"periodUS"`
+	Weight        uint64 `json:"weight"`
+	ScaleByVCPU   bool   `json:"scaleByVcpu,omitempty"`
+	StartupWeight uint64 `json:"startupWeight,omitempty"`
 }
 
 var errRuntimeCPURetireBusy = errors.New("runtime CPU cgroup retirement busy")
@@ -78,8 +80,8 @@ func (e *runtimeCPURetirementPendingError) Error() string { return e.cause.Error
 func (e *runtimeCPURetirementPendingError) Unwrap() error { return e.cause }
 
 type runtimeCPUResourceRun struct {
-	owner, operation, encoded, state string
-	receipt                          RuntimeCPUReceipt
+	owner, operation, encoded, state, residentPhase string
+	receipt                                         RuntimeCPUReceipt
 }
 
 func cloneRuntimeCPUConfig(c *RuntimeCPUConfig) *RuntimeCPUConfig {
@@ -103,6 +105,9 @@ func validateRuntimeCPUConfig(c NodeResourceConfig) error {
 	}
 	if !runtimeCPUValidLimit(RuntimeCPULimit{QuotaUS: p.QuotaUS, PeriodUS: p.PeriodUS}) || p.Weight < 1 || p.Weight > 10000 {
 		return errors.New("runtimeCPU requires explicit finite quotaUS, periodUS and weight within kernel bounds")
+	}
+	if !runtimeCPUValidStartupWeight(p.Weight, p.StartupWeight) {
+		return errors.New("runtimeCPU startupWeight must be zero or between weight and 10000")
 	}
 	return nil
 }
@@ -440,7 +445,8 @@ func (n *NodeResources) readRuntimeCPURun(sid string) (runtimeCPUResourceRun, er
 func (n *NodeResources) readRuntimeCPURunContext(ctx context.Context, sid string) (runtimeCPUResourceRun, error) {
 	var record runtimeCPUResourceRun
 	var residentOwner string
-	err := n.readHandle().QueryRowContext(ctx, "SELECT c.owner,c.operation,c.receipt,c.state,r.owner FROM runtime_cpu_run c JOIN resident r ON r.sid=c.sid WHERE c.sid=?", sid).Scan(&record.owner, &record.operation, &record.encoded, &record.state, &residentOwner)
+	err := n.readHandle().QueryRowContext(ctx, "SELECT c.owner,c.operation,c.receipt,c.state,r.owner,r.phase FROM runtime_cpu_run c JOIN resident r ON r.sid=c.sid WHERE c.sid=?", sid).
+		Scan(&record.owner, &record.operation, &record.encoded, &record.state, &residentOwner, &record.residentPhase)
 	if err != nil {
 		return record, err
 	}
@@ -461,7 +467,7 @@ func (n *NodeResources) decodeRuntimeCPURun(record runtimeCPUResourceRun, reside
 	token, tokenErr := hex.DecodeString(record.operation)
 	if tokenErr != nil || len(token) != 16 || hex.EncodeToString(token) != record.operation || record.owner != residentOwner ||
 		r.Spec.OperationID != record.operation || r.Spec.Name != "run-"+record.operation || r.Spec.PoolID != n.identity || r.Spec.Home != record.owner ||
-		!p.matchesRunLimit(r.Spec.Limit, root.ParentLimit) || r.Spec.Weight != p.Weight ||
+		!p.matchesRunLimit(r.Spec.Limit, root.ParentLimit) || r.Spec.Weight != p.Weight || !runtimeCPUValidStartupWeight(r.Spec.Weight, r.Spec.StartupWeight) ||
 		r.BootID != root.BootID || r.RootPath != root.RootPath || r.Root != root.Root || r.ParentLimit != root.ParentLimit {
 		return record, errors.New("original runtimeCPU receipt does not match its exact pool, SID/home operation and root policy")
 	}
@@ -519,7 +525,11 @@ func (n *NodeResources) recoverRuntimeCPURuns() error {
 		}
 		if err == nil {
 			var run *RuntimeCPURun
-			run, err = n.runtimeCPU.root.RecoverRun(record.receipt)
+			allowStartupWeight := record.residentPhase == "native-starting" && record.state == "configured"
+			run, err = n.runtimeCPU.root.recoverRun(record.receipt, allowStartupWeight)
+			if err == nil && run.IsStartupBoosted() {
+				err = run.SettleSteadyWeight()
+			}
 			if run != nil {
 				n.runtimeCPU.runs[sid] = run
 			}
@@ -735,7 +745,7 @@ func (c *StartupClaim) beginRuntimeCPUNative() error {
 	if p.ScaleByVCPU {
 		quota = p.scaledQuotaUS(receipt.ParentLimit, c.vcpus)
 	}
-	receipt.Spec = RuntimeCPURunSpec{Name: "run-" + operation, PoolID: n.identity, Home: owner, OperationID: operation, Limit: RuntimeCPULimit{QuotaUS: quota, PeriodUS: p.PeriodUS}, Weight: p.Weight}
+	receipt.Spec = RuntimeCPURunSpec{Name: "run-" + operation, PoolID: n.identity, Home: owner, OperationID: operation, Limit: RuntimeCPULimit{QuotaUS: quota, PeriodUS: p.PeriodUS}, Weight: p.Weight, StartupWeight: p.StartupWeight}
 	encoded, err := runtimeCPUEncodeReceipt(receipt)
 	if err != nil {
 		return err

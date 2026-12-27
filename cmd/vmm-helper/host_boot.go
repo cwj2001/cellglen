@@ -75,15 +75,9 @@ func bootPrepare(args []string) error {
 	if err != nil {
 		return fmt.Errorf("read helper policy: %w", err)
 	}
-	path := *bootPath
-	if path == "" {
-		path = filepath.Join(filepath.Dir(*policyPath), filepath.Base(hostboot.ConfigPath))
-	}
-	cfg, err := hostboot.ReadConfig(path)
-	if *bootPath == "" && errors.Is(err, os.ErrNotExist) {
-		cfg = hostboot.Config{Version: 1, ParentQuotaUS: uint64(policy.Slots) * 100000, PeriodUS: 100000}
-	} else if err != nil {
-		return fmt.Errorf("read host boot config: %w", err)
+	cfg, err := loadBootConfig(*policyPath, *bootPath, policy.Slots, hostboot.ReadConfig, os.ReadFile)
+	if err != nil {
+		return err
 	}
 	if err := hostboot.CheckKVM(false); err != nil {
 		return err
@@ -101,6 +95,28 @@ func bootPrepare(args []string) error {
 		return fmt.Errorf("prepare workload cgroup: %w", err)
 	}
 	return nil
+}
+
+func loadBootConfig(policyPath, override string, slots int, readConfig func(string) (hostboot.Config, error), readFile func(string) ([]byte, error)) (hostboot.Config, error) {
+	path := override
+	if path == "" {
+		path = filepath.Join(filepath.Dir(policyPath), filepath.Base(hostboot.ConfigPath))
+	}
+	cfg, err := readConfig(path)
+	if override == "" && errors.Is(err, os.ErrNotExist) {
+		total, err := hostboot.ReadMemTotal(readFile)
+		if err != nil {
+			return hostboot.Config{}, fmt.Errorf("size fallback host boot configuration: %w", err)
+		}
+		maxBytes, highBytes := hostboot.ComputeNodeParentMemoryLimits(total, 0, uint64(os.Getpagesize()))
+		cfg = hostboot.Config{
+			Version: 1, ParentQuotaUS: uint64(slots) * 100000, PeriodUS: 100000,
+			ParentMemoryMaxBytes: maxBytes, ParentMemoryHighBytes: highBytes,
+		}
+	} else if err != nil {
+		return hostboot.Config{}, fmt.Errorf("read host boot config: %w", err)
+	}
+	return cfg, cfg.Validate()
 }
 
 func requireBootAdministrator(uid, euid int, sudoUID string) error {

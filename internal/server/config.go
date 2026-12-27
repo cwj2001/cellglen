@@ -51,6 +51,7 @@ type Config struct {
 	ScopedPortCookieInsecure     bool                                `json:"-"`
 	Worker                       worker.Config                       `json:"worker"`
 	NodeResources                worker.NodeResourceConfig           `json:"nodeResources"`
+	Conditions                   *nodeagent.NodeConditionConfig      `json:"conditions,omitempty"`
 	APIKeySHA256                 string                              `json:"apiKeySha256"`
 	SecretsKeyFile               string                              `json:"secretsKeyFile,omitempty"`
 	PreviousAPIKeySHA256         string                              `json:"previousApiKeySha256,omitempty"`

@@ -3,6 +3,7 @@ package helperpolicy
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -137,6 +138,42 @@ func TestReplacementRefusesNonRoot(t *testing.T) {
 	if err := Replace(filepath.Join(t.TempDir(), "policy.json"), strings.NewReader("{}"), true); err == nil || !strings.Contains(err.Error(), "real UID") {
 		t.Fatalf("non-root replacement accepted: %v", err)
 	}
+}
+
+func TestUpdateExcludesBootPrepareThroughPublication(t *testing.T) {
+	if !rootPolicyTest(t) {
+		return
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.json")
+	cfg := policyFixture(t)
+	cfg.StateDir = filepath.Join(dir, "state")
+	update, err := BeginUpdate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer update.Close()
+	publish, err := update.Prepare(bytes.NewReader(encodePolicy(t, cfg)), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	excluded := func() {
+		t.Helper()
+		if boot, err := Lock(path, true); err == nil {
+			boot.Close()
+			t.Fatal("boot-prepare could enter the policy update")
+		} else if !strings.Contains(err.Error(), "busy") {
+			t.Fatal(err)
+		}
+	}
+	excluded()
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("assessment published the policy: %v", err)
+	}
+	if err := publish(); err != nil {
+		t.Fatal(err)
+	}
+	excluded()
 }
 
 func TestRootPolicyReplacementAndInitialBootstrap(t *testing.T) {
@@ -371,6 +408,8 @@ func TestPolicyReplacementWithSlotCustody(t *testing.T) {
 		}, false},
 		{"slot expansion", func(c *firecracker.JailConfig) { c.Slots++ }, false},
 		{"capture expansion", func(c *firecracker.JailConfig) { c.MaxCaptureMiB++ }, false},
+		{"lower OOM score", func(c *firecracker.JailConfig) { c.VMMOOMScoreAdj = new(0) }, false},
+		{"raise OOM score", func(c *firecracker.JailConfig) { c.VMMOOMScoreAdj = new(1000) }, false},
 		{"widen egress", func(c *firecracker.JailConfig) {
 			c.Egress.Rules = []egress.Rule{{CIDR: netip.MustParsePrefix("203.0.113.0/24"), Protocol: egress.TCP, Ports: []egress.PortRange{{400, 500}}}}
 			c.Egress.Domains = []egress.DomainRule{{Domain: "*.example.com", Protocol: egress.TCP, Ports: []egress.PortRange{{443, 443}}}}
@@ -436,6 +475,8 @@ func TestPolicyReplacementWithSlotCustody(t *testing.T) {
 			}
 			if tc.drain {
 				checkPlan(t, path, parsed, false, DrainRequired, "helper", "no helper slot records")
+			} else if parsed.VMMOOMScoreAdj != nil {
+				checkPlan(t, path, parsed, false, Live, "VMM OOM score changes apply only to future launches", "")
 			} else {
 				checkPlan(t, path, parsed, false, Live, "preserves helper slot authority", "")
 			}

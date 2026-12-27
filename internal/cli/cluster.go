@@ -2981,19 +2981,22 @@ func validateAndRenderBundledSystemdUnit(unitBytes []byte, role, expectedOldCfgP
 		return nil, errors.New("invalid ExecStart binary")
 	}
 
-	// Accept the current canonical unit and the exact pre-boot-preparation
-	// format emitted into existing deployment directories and join bundles.
+	// Derive both exact legacy formats from trusted output, never by stripping
+	// unknown directives from the supplied unit. Always install the current one.
 	expectedOriginal := renderRoleSystemdUnit(role, description, binPath, expectedOldCfgPath, uid, stopTimeout)
 	if !bytes.Equal(unitBytes, expectedOriginal) {
-		previous := bytes.Replace(expectedOriginal, []byte("StartLimitIntervalSec=300s\n"), []byte("StartLimitIntervalSec=infinity\n"), 1)
-		if role == "local" || role == "node-agent" {
-			previous = bytes.Replace(previous, []byte("Wants=network-online.target\nRequires="+vmmHelperSystemdUnitName+"\n"),
-				[]byte("Wants=network-online.target "+vmmHelperSystemdUnitName+"\n"), 1)
-			pre := systemdCommand(binPath, "host", "boot-verify", "-config", expectedOldCfgPath)
-			previous = bytes.Replace(previous, []byte("ExecStartPre="+pre+"\n"), nil, 1)
-		}
-		if !bytes.Equal(unitBytes, previous) {
-			return nil, errors.New("systemd unit contains unexpected or modified directives")
+		v090 := bytes.Replace(expectedOriginal, []byte("\n"+systemdOOMScoreAdjust), []byte("\n"), 1)
+		if !bytes.Equal(unitBytes, v090) {
+			preBoot := bytes.Replace(v090, []byte("\nStartLimitIntervalSec=300s\n"), []byte("\nStartLimitIntervalSec=infinity\n"), 1)
+			if role == "local" || role == "node-agent" {
+				preBoot = bytes.Replace(preBoot, []byte("\nWants=network-online.target\nRequires="+vmmHelperSystemdUnitName+"\n"),
+					[]byte("\nWants=network-online.target "+vmmHelperSystemdUnitName+"\n"), 1)
+				pre := systemdCommand(binPath, "host", "boot-verify", "-config", expectedOldCfgPath)
+				preBoot = bytes.Replace(preBoot, []byte("\nExecStartPre="+pre+"\n"), []byte("\n"), 1)
+			}
+			if !bytes.Equal(unitBytes, preBoot) {
+				return nil, errors.New("systemd unit contains unexpected or modified directives")
+			}
 		}
 	}
 	if newCfgPath == expectedOldCfgPath {

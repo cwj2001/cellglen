@@ -517,6 +517,82 @@ func BuildVerified(ctx context.Context, o BuildOptions) (*MeasuredTemplate, erro
 	return &measured, nil
 }
 
+type buildCgroup struct {
+	firecracker.Placement
+	parent *os.File
+}
+
+// A delegated domain with controllers enabled cannot itself host processes.
+// Use the unique VM ID as the leaf name and pin its parent through teardown.
+func prepareBuildCgroup(root, group, id string) (buildCgroup, error) {
+	if group != "" {
+		return buildCgroup{Placement: firecracker.Placement{Name: group}}, nil
+	}
+	parent, err := os.OpenFile(root, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+		// Legacy non-delegated roots are placed by the privileged helper.
+		return buildCgroup{}, nil
+	}
+	if err != nil {
+		return buildCgroup{}, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(parent.Fd()), &st); err != nil || st.Uid != uint32(os.Getuid()) || st.Mode&0300 != 0300 {
+		parent.Close()
+		return buildCgroup{}, err
+	}
+	if err := unix.Mkdirat(int(parent.Fd()), id, 0755); err != nil {
+		parent.Close()
+		return buildCgroup{}, fmt.Errorf("create template build cgroup %s: %w", id, err)
+	}
+	return buildCgroup{Placement: firecracker.Placement{Name: id}, parent: parent}, nil
+}
+
+func (g buildCgroup) release(killErr error) error {
+	if g.parent == nil {
+		return killErr
+	}
+	defer g.parent.Close()
+	if killErr != nil {
+		return killErr
+	}
+	if err := unix.Unlinkat(int(g.parent.Fd()), g.Name, unix.AT_REMOVEDIR); err != nil {
+		return fmt.Errorf("remove template build cgroup %s: %w", g.Name, err)
+	}
+	return nil
+}
+
+// RetireBuildCgroup removes only the transient leaf of a reaped build VM.
+// Legacy placements and builds that already cleaned up have no such leaf.
+func RetireBuildCgroup(cgroupRoot, id string) error {
+	if cgroupRoot == "" {
+		return nil
+	}
+	if !IsBuilderVMID(id) {
+		return errors.New("invalid template build VM ID")
+	}
+	fd, err := unix.Open(cgroupRoot, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open template build cgroup root: %w", err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("stat template build cgroup root: %w", err)
+	}
+	if st.Uid != uint32(os.Getuid()) || st.Mode&0300 != 0300 {
+		// Legacy non-delegated roots never have builder-created leaf cgroups.
+		return nil
+	}
+	if err := unix.Unlinkat(fd, id, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("remove template build cgroup %s: %w", id, err)
+	}
+	return nil
+}
+
 func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err error) {
 	if err := o.validateExecution(); err != nil {
 		return err
@@ -643,6 +719,10 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 		n = firecracker.Network{Namespace: applied.Namespace, TapName: applied.Tap, GuestMAC: applied.GuestMAC}
 		tr, healthURL = firecracker.NewSlotPeerHTTPTransport(), fmt.Sprintf("http://%s/health", netip.AddrPortFrom(peer, core.EnvdPort))
 	}
+	group, e := prepareBuildCgroup(jail.CgroupRoot, o.Group, id)
+	if e != nil {
+		return e
+	}
 	defer func() {
 		if err != nil {
 			if serial, readErr := os.ReadFile(filepath.Join(jail.StateDir, "vms", id, "serial.log")); readErr == nil {
@@ -651,9 +731,9 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		err = errors.Join(err, d.KillSlot(cleanupCtx, id, o.Slot))
+		err = errors.Join(err, group.release(d.KillSlot(cleanupCtx, id, o.Slot)))
 	}()
-	if _, e = d.Boot(ctx, id, machine, disk, n, firecracker.Placement{Name: o.Group}, meta.BootArgs()); e != nil {
+	if _, e = d.Boot(ctx, id, machine, disk, n, group.Placement, meta.BootArgs()); e != nil {
 		return e
 	}
 	defer tr.CloseIdleConnections()

@@ -72,6 +72,25 @@ func TestHostBootVerifyRunsAsNodeAndFailsBeforeServe(t *testing.T) {
 	run(1, "does not match")
 }
 
+func testNodeBootConfigSize(t *testing.T, dir string, env hostEnv, fs *fakeHostFS) {
+	t.Helper()
+	jail, err := firecracker.DecodeJailConfig(fs.files[filepath.Join(dir, "config", "vmm-helper.json")])
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.geteuid = func() int { return jail.NodeUID }
+	env.readBootPolicy = func(string) (firecracker.JailConfig, error) { return jail, nil }
+	env.verifyBoot = func(firecracker.JailConfig, int) error { return nil }
+	path := filepath.Join(dir, "config", "node-agent.json")
+	for _, size := range []int{1536 << 10, 2 << 20, 2<<20 + 1} {
+		fs.padConfig(path, size)
+		err := executeHostBootVerify(path, env)
+		if size <= 2<<20 && err != nil || size > 2<<20 && (err == nil || !strings.Contains(err.Error(), "safely read")) {
+			t.Fatalf("boot-verify with %d bytes: %v", size, err)
+		}
+	}
+}
+
 func TestHostSysctlsPersistDensityAndKeepHigherLiveSettings(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "deploy")
 	var diag bytes.Buffer

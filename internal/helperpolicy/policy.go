@@ -109,32 +109,66 @@ func bounded(input io.Reader) ([]byte, error) {
 // Bootstrap, structural changes and narrower ceilings require drained state
 // under the fixed lock; live updates retain the existing slot custody.
 func Replace(path string, input io.Reader, initial bool) error {
+	update, err := BeginUpdate(path)
+	if err != nil {
+		return err
+	}
+	defer update.Close()
+	publish, err := update.Prepare(input, initial)
+	if err != nil {
+		return err
+	}
+	return publish()
+}
+
+// Update pins the policy directory and excludes helper operations, including
+// boot-prepare, until all dependent host settings have been published.
+type Update struct {
+	path      string
+	lock, dir *os.File
+}
+
+func BeginUpdate(path string) (*Update, error) {
 	if os.Getuid() != 0 || os.Geteuid() != 0 {
-		return errors.New("real UID and effective UID 0 required")
-	}
-	data, err := bounded(input)
-	if err != nil {
-		return err
-	}
-	proposed, err := firecracker.DecodeJailConfig(data)
-	if err != nil {
-		return err
+		return nil, errors.New("real UID and effective UID 0 required")
 	}
 	lock, err := Lock(path, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer lock.Close()
-	pinned, err := openPolicyDirectory(path)
+	dir, err := openPolicyDirectory(path)
 	if err != nil {
-		return err
+		lock.Close()
+		return nil, err
 	}
-	defer pinned.Close()
-	check, err := assessReplacement(path, proposed, initial, unix.O_RDWR)
+	return &Update{path: path, lock: lock, dir: dir}, nil
+}
+
+func (u *Update) Close() error {
+	return errors.Join(u.dir.Close(), u.lock.Close())
+}
+
+// Prepare checks custody before the caller makes live changes. The returned
+// publication must run at most once and before closing the update.
+func (u *Update) Prepare(input io.Reader, initial bool) (func() error, error) {
+	data, err := bounded(input)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return publishPolicy(pinned, path, check.previous, data, check.old, proposed)
+	proposed, err := firecracker.DecodeJailConfig(data)
+	if err != nil {
+		return nil, err
+	}
+	check, err := assessReplacement(u.path, proposed, initial, unix.O_RDWR)
+	if err != nil {
+		if check.drain != "" {
+			return nil, fmt.Errorf("%s; drain the node before retrying: %w", check.drain, err)
+		}
+		return nil, err
+	}
+	return func() error {
+		return publishPolicy(u.dir, u.path, check.previous, data, check.old, proposed)
+	}, nil
 }
 
 // Plan checks a decoded candidate against the same custody and transition
@@ -187,7 +221,7 @@ func Plan(path string, proposed firecracker.JailConfig, initial bool) (Transitio
 	if check.drain != "" {
 		return DrainRequired, check.drain, nil
 	}
-	return Live, "preserves helper slot authority and does not narrow limits or the egress ceiling", nil
+	return Live, "preserves helper slot authority and does not narrow limits or the egress ceiling; VMM OOM score changes apply only to future launches", nil
 }
 
 func openPolicyDirectory(path string) (*os.File, error) {
@@ -318,6 +352,8 @@ func requiresDrain(old, proposed firecracker.JailConfig) bool {
 }
 
 func drainReason(old, proposed firecracker.JailConfig) string {
+	// VMMOOMScoreAdj is prospective: the jailer sets it at each launch.
+	// Changing it neither mutates a running VMM nor reinterprets slot custody.
 	ceiling := proposed.Egress
 	if proposed.AllowCredentialBroker != nil {
 		ceiling.AllowCredentialBroker = proposed.AllowCredentialBroker

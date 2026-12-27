@@ -289,6 +289,28 @@ func TestUpNonRootAndRootServiceUserRefusals(t *testing.T) {
 	}
 }
 
+func TestUpHostFailurePreservesSetupRemediation(t *testing.T) {
+	for _, mode := range []string{"json", "table"} {
+		env, _ := newFakeUpEnv(0, "alice")
+		env.setupHost = func(context.Context, string) (bool, string, error) {
+			return upHostSetupResult(hostSetupResult{Steps: []hostStepResult{
+				{Step: "sudoers", Status: "applied", Detail: "unrelated success"},
+				{Step: "cgroup_v2", Status: "failed", Detail: "refusing reduction:\n drain the node or pass --force-memory-limit\x1b"},
+			}}, "cgroup_setup_failed", 1)
+		}
+		var out, diag bytes.Buffer
+		exit := runUpWithEnv(t.Context(), []string{"--dir", "/srv/cellglen"}, mode, &out, &diag, env)
+		text := out.String()
+		if mode == "table" {
+			text = diag.String()
+		}
+		if exit != 1 || !strings.Contains(text, "cgroup_setup_failed") || !strings.Contains(text, "drain the node or pass --force-memory-limit") ||
+			strings.Contains(text, "unrelated success") || strings.ContainsAny(text, "\x1b") || strings.Contains(text, `\u001b`) || strings.Contains(text, `reduction:\n`) {
+			t.Fatalf("%s setup error lost or exposed unsafe details: %s", mode, text)
+		}
+	}
+}
+
 func TestUpLiveExecutionPrivilegeDropAndIdempotency(t *testing.T) {
 	// 1. Fresh live execution as root with SUDO_USER=alice builds rootfs as root, drops to alice for init/doctor/snapshot capture, and keeps root for artifacts/host/service.
 	env, st := newFakeUpEnv(0, "alice")

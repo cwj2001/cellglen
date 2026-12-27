@@ -14,44 +14,47 @@ import (
 // Writers publish coherent mutations before doing further synchronous ledger IO;
 // readers may see the previous mutation, but never wait for admission or SQL.
 type capacitySnapshot struct {
-	at                                     time.Time
-	capacity, freeCPU, memory, memoryTotal int64
-	committed, pending, cpu, claims        int64
-	waiting                                int
-	policy                                 MemoryPolicy
-	pool                                   int64
-	cadence                                time.Duration
-	epoch                                  string
-	frameReason                            string
-	stateAvailBytes, stateFreeInodes       int64
-	stateTotalInodes                       int64
-	stateObserved                          bool
-	ledgerUnavailable                      bool
-	diskEnabled                            bool
-	diskConfig                             DiskQuotaConfig
-	diskFrame                              diskFrame
-	committedDiskBytes                     int64
-	committedDiskInodes                    int64
-	pendingDiskBytes                       int64
-	pendingDiskInodes                      int64
-	committedCacheBytes                    int64
-	committedCacheInodes                   int64
-	unconsumedDiskBytes                    int64
-	unconsumedDiskInodes                   int64
+	memoryEnvelope
+	seq                              uint64
+	at                               time.Time
+	capacity, freeCPU                int64
+	committed, pending, cpu, claims  int64
+	waiting                          int
+	policy                           MemoryPolicy
+	pool                             int64
+	cadence                          time.Duration
+	epoch                            string
+	frameReason                      string
+	stateAvailBytes, stateFreeInodes int64
+	stateTotalInodes                 int64
+	stateObserved                    bool
+	ledgerUnavailable                bool
+	diskEnabled                      bool
+	diskConfig                       DiskQuotaConfig
+	diskFrame                        diskFrame
+	committedDiskBytes               int64
+	committedDiskInodes              int64
+	pendingDiskBytes                 int64
+	pendingDiskInodes                int64
+	committedCacheBytes              int64
+	committedCacheInodes             int64
+	unconsumedDiskBytes              int64
+	unconsumedDiskInodes             int64
 }
 
 // Pending RAM is already committed against the pool, but must also fit
 // observed free memory. Reacquisition credits only the durable pool charge.
 func (s *capacitySnapshot) prospectiveBudget(credited int64) (cpuMilli, memoryBytes int64) {
-	return s.freeCPU - s.cpu, min(s.pool-s.committed+credited, s.memory-systemReserveBytes-s.pending)
+	pool := saturatingAdd(saturatingSub(s.pool, s.committed), credited)
+	return s.freeCPU - s.cpu, min(pool, saturatingSub(s.effectiveHeadroom(), s.pending))
 }
 
 // Derive every value from the admission authority in one cut under n.mu.
 func (n *NodeResources) capacityLocked() capacitySnapshot {
 	s := capacitySnapshot{
 		at: n.frame.at, capacity: n.frame.capacity, freeCPU: n.frame.freeCPU,
-		memory: n.frame.memory, memoryTotal: n.frame.memoryTotal,
-		committed: n.committed, pending: n.pending, cpu: n.cpu,
+		memoryEnvelope: n.frame.memoryEnvelope,
+		committed:      n.committed, pending: n.pending, cpu: n.cpu,
 		claims: int64(len(n.claims)), waiting: len(n.queue),
 		policy: n.cfg.MemoryPolicy, pool: n.cfg.MemoryPoolBytes,
 		cadence: n.cadence, epoch: n.placementEpoch,
@@ -82,10 +85,16 @@ func (n *NodeResources) capacityLocked() capacitySnapshot {
 // Publish at accounting/frame/error mutation boundaries under n.mu or at open.
 func (n *NodeResources) publishCapacityLocked() {
 	s := n.capacityLocked()
-	if previous := n.capacitySnapshot.Load(); previous == nil || *previous != s {
-		next := s
-		n.capacitySnapshot.Store(&next)
+	if previous := n.capacitySnapshot.Load(); previous != nil {
+		// Compare the accounting, not the publication sequence.
+		s.seq = previous.seq
+		if *previous == s {
+			return
+		}
 	}
+	next := s
+	next.seq = n.capacitySeq.Add(1)
+	n.capacitySnapshot.Store(&next)
 }
 
 // The planning FIFO has its own lock. Publish its three counters together so
@@ -139,26 +148,71 @@ type PhysicalMemoryObservation struct {
 	AvailableBytes        int64
 }
 
-// ObservePhysicalMemory reads sampled host/cgroup memory without locking or doing I/O.
-func (n *NodeResources) ObservePhysicalMemory(ctx context.Context) (PhysicalMemoryObservation, bool) {
+func (n *NodeResources) physicalSnapshot(ctx context.Context) *capacitySnapshot {
 	if n == nil || ctx.Err() != nil {
-		return PhysicalMemoryObservation{}, false
+		return nil
 	}
 	s := n.capacitySnapshot.Load()
 	if s == nil || s.at.IsZero() || s.frameReason != "" || time.Since(s.at) > 3*s.cadence {
-		return PhysicalMemoryObservation{}, false
+		return nil
 	}
 	select {
 	case <-n.stop:
-		return PhysicalMemoryObservation{}, false
+		return nil
 	default:
+		return s
 	}
-	total := s.memoryTotal - systemReserveBytes
+}
+
+// ObservePhysicalMemory reads sampled host/cgroup memory without locking or doing I/O.
+func (n *NodeResources) ObservePhysicalMemory(ctx context.Context) (PhysicalMemoryObservation, bool) {
+	return n.physicalSnapshot(ctx).physicalMemory()
+}
+
+func (s *capacitySnapshot) physicalMemory() (PhysicalMemoryObservation, bool) {
+	if s == nil {
+		return PhysicalMemoryObservation{}, false
+	}
+	total := s.effectivePoolLimit()
 	if total <= 0 {
 		return PhysicalMemoryObservation{}, false
 	}
-	available := max(int64(0), min(total, saturatingSub(s.memory-systemReserveBytes, s.pending)))
+	available := max(int64(0), min(total, saturatingSub(s.effectiveHeadroom(), s.pending)))
 	return PhysicalMemoryObservation{TotalAllocatableBytes: total, AvailableBytes: available}, true
+}
+
+// PhysicalDiskObservation reports the backing filesystem, not the reservation pool.
+type PhysicalDiskObservation struct {
+	TotalBytes, AvailableBytes int64
+}
+
+// ObservePhysicalDisk returns the same cached raw counters used by disk admission.
+func (n *NodeResources) ObservePhysicalDisk(ctx context.Context) (PhysicalDiskObservation, bool) {
+	return n.physicalSnapshot(ctx).physicalDisk()
+}
+
+func (s *capacitySnapshot) physicalDisk() (PhysicalDiskObservation, bool) {
+	if s == nil || !s.diskEnabled || !s.diskFrame.observed {
+		return PhysicalDiskObservation{}, false
+	}
+	d := &s.diskFrame
+	if d.totalBytes <= 0 || d.availBytes < 0 || d.availBytes > d.totalBytes {
+		return PhysicalDiskObservation{}, false
+	}
+	return PhysicalDiskObservation{TotalBytes: d.totalBytes, AvailableBytes: d.availBytes}, true
+}
+
+// ObservePhysicalUsage pairs both counters with the requested capacity frame.
+// The sequence orders accounting changes within a sample, including pending RAM.
+// A missing or superseded frame returns zero counters and sequence.
+func (n *NodeResources) ObservePhysicalUsage(ctx context.Context, at time.Time) (PhysicalMemoryObservation, PhysicalDiskObservation, uint64) {
+	s := n.physicalSnapshot(ctx)
+	if s == nil || !s.at.Equal(at) {
+		return PhysicalMemoryObservation{}, PhysicalDiskObservation{}, 0
+	}
+	memory, _ := s.physicalMemory()
+	disk, _ := s.physicalDisk()
+	return memory, disk, s.seq
 }
 
 // observeCapacity also returns the immutable, concurrency-safe diagnostic DB handle.
@@ -237,7 +291,7 @@ retry:
 		s.Availability, s.ReasonCode = "partial", "resource_unavailable"
 	case s.Stale:
 		s.Availability, s.ReasonCode = "partial", "resource_stale"
-	case cached.pool > cached.memoryTotal-systemReserveBytes:
+	case cached.pool > cached.effectivePoolLimit():
 		s.Availability, s.ReasonCode = "partial", "memory_limit_shrank"
 	case cached.stateObserved && stateReserveLow(cached.stateAvailBytes, cached.stateFreeInodes, cached.stateTotalInodes):
 		s.Availability, s.ReasonCode = "partial", "disk_limit_shrank"
@@ -269,8 +323,8 @@ retry:
 		cached.freeCPU > cached.capacity || cached.cpu < 0 ||
 		cached.freeCPU < math.MinInt64+cached.cpu ||
 		cached.memory < 0 || cached.memory > cached.memoryTotal ||
+		(cached.dedicatedMemoryValid && (cached.dedicatedMemoryTotal <= 0 || cached.dedicatedMemoryAvail > cached.dedicatedMemoryTotal)) ||
 		cached.committed < 0 || cached.pending < 0 || cached.pending > cached.committed ||
-		(cached.memory < systemReserveBytes && cached.pending > math.MaxInt64-systemReserveBytes+cached.memory) ||
 		(claims == 0) != (cached.cpu == 0) || claims > cached.cpu {
 		s.Availability, s.ReasonCode = "unavailable", "resource_unavailable"
 		return observation, n.db

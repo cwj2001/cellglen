@@ -20,6 +20,10 @@ func runtimeCPUValidLimit(limit RuntimeCPULimit) bool {
 	return limit.QuotaUS >= 1000 && limit.QuotaUS <= math.MaxInt64 && limit.PeriodUS >= 1000 && limit.PeriodUS <= 1000000
 }
 
+func runtimeCPUValidStartupWeight(weight, startupWeight uint64) bool {
+	return startupWeight == 0 || (startupWeight >= weight && startupWeight <= 10000)
+}
+
 func runtimeCPUCanonicalBootID(value string) bool {
 	if len(value) != 36 || value == "00000000-0000-0000-0000-000000000000" {
 		return false
@@ -41,12 +45,13 @@ func runtimeCPUCanonicalBootID(value string) bool {
 // BEFORE calling CreateRun. Name is one fresh directory component, never a SID
 // lookup or a path through which an existing group can be adopted.
 type RuntimeCPURunSpec struct {
-	Name        string
-	PoolID      string
-	Home        string
-	OperationID string
-	Limit       RuntimeCPULimit
-	Weight      uint64
+	Name          string
+	PoolID        string
+	Home          string
+	OperationID   string
+	Limit         RuntimeCPULimit
+	Weight        uint64
+	StartupWeight uint64 `json:"startupWeight,omitempty"`
 }
 
 // RuntimeCPUDirectoryIdentity is meaningful only alongside the original receipt

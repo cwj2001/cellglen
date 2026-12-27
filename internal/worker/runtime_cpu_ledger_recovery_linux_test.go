@@ -83,6 +83,65 @@ func runtimeCPULockLedger(t *testing.T, n *NodeResources, mode string) func() {
 	return func() { fcMust(t, tx.Rollback()) }
 }
 
+func TestRuntimeCPUFailedWeightRetriesOnlyUnknownCharge(t *testing.T) {
+	for _, full := range []bool{true, false} {
+		name := "busy"
+		if full {
+			name = "full"
+		}
+		t.Run(name, func(t *testing.T) {
+			claim, run, child := runtimeCPUStartupTestClaim(t, 1200)
+			n := claim.node
+			prepareRuntimeCPURecoveryProbe(t, n)
+			var relieve func()
+			if full {
+				relieve = runtimeCPUPagePressure(t, n, `CREATE TRIGGER full_unknown BEFORE UPDATE ON resident
+					WHEN NEW.reason='runtime-cpu-original-custody-unknown'
+					BEGIN INSERT INTO ledger_pressure VALUES(zeroblob(1048576)); END;`)
+			} else {
+				relieve = runtimeCPULockLedger(t, n, "immediate")
+			}
+			err := claim.Finish(true, true)
+			if !errors.Is(err, errRuntimeCPUWeightMismatch) {
+				t.Fatalf("did not exercise a failed weight readback: %v", err)
+			}
+			check := func(durable bool) {
+				t.Helper()
+				requireLedgerAdmissionFenced(t, n)
+				var phase, reason string
+				var charged, declared int64
+				fcMust(t, n.db.QueryRow("SELECT phase,reason,charged,bytes FROM resident WHERE sid=?", claim.sid).Scan(&phase, &reason, &charged, &declared))
+				if n.ledgerErrRecoverable || n.committed != declared || n.ObserveCapacity(t.Context()).CommittedMemoryBytes != declared ||
+					n.cpu != 0 || n.pending != 0 || n.runtimeCPU.runs[claim.sid] != run {
+					t.Fatalf("lost full commitment, original custody or structural fence: %+v", n.Status())
+				}
+				if durable {
+					if phase != "unknown" || reason != runtimeCPUCustodyUnknownReason || charged != declared || n.claims[claim.sid] != nil {
+						t.Fatalf("promotion not durable: %s %s charged=%d", phase, reason, charged)
+					}
+				} else if charged != 256<<20 || phase != "native-starting" {
+					t.Fatalf("fault did not roll back promotion: %s %s charged=%d", phase, reason, charged)
+				}
+			}
+			check(false)
+			// Restore the original boost so an accidental retry could write.
+			runtimeCPUTestWrite(t, child, "cpu.weight", "1200\n")
+			n.observeSample()
+			check(false)
+			relieve()
+			n.observeSample()
+			check(true)
+			n.observeSample()
+			check(true)
+			weight, err := os.ReadFile(filepath.Join(child, "cpu.weight"))
+			fcMust(t, err)
+			if strings.TrimSpace(string(weight)) != "1200" {
+				t.Fatalf("reconciliation retried the weight write: %q", weight)
+			}
+		})
+	}
+}
+
 func TestRuntimeCPUBeginNativeTransientIntentCleansClaimAndReopens(t *testing.T) {
 	for _, full := range []bool{true, false} {
 		name, retryable := "busy", isSQLiteContentionError

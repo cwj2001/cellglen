@@ -231,6 +231,9 @@ func decodeNodeConfig(source io.Reader) (Config, error) {
 	if err := c.validateTelemetry(); err != nil {
 		return c, err
 	}
+	if err := c.Conditions.Validate(); err != nil {
+		return c, err
+	}
 	if c.AutoPauseRetentionSeconds < 0 {
 		return c, errors.New("autoPauseRetentionSeconds must not be negative")
 	}
