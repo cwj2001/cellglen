@@ -1,0 +1,53 @@
+internal/server/checkpoints_test.go
+  s_1ab4bedf85d11e::t_0fad6048efd7e4 8,37,47-49,129-155
+  s_1ab4bedf85d11e::t_a900a5a772499d 156-157
+operations/README.md
+  s_4edfb61df20b10::t_e039d9fe191d52 5,30-32,59,65,69,101,106-129
+internal/server/checkpoints.go
+  s_1ab4bedf85d11e::t_6ba41ee4859059 224-226
+internal/worker/staging_qualification_cli_test.go
+  s_89b9e79fc09c97::t_f98447f5918c15 6,10-12,24,26,28-29,35-36,38,201,252-268,299-318,320-321,323-328,330-350,358-373,375-473,475,481-495
+  s_89b9e79fc09c97::t_5b3241bcf15d10 37,270-273,279-280,283
+  s_89b9e79fc09c97::t_e016642e957a43 69,71-80,274-278,281-282,284-287,293-298,319,322,329,351-357,374,474,476-480,496
+  s_89b9e79fc09c97::t_48bc0fa5a6d537 497-498
+operations/staging-profile.md
+  s_4edfb61df20b10::t_8a0b43d217e5d8 5-7,55-62
+SANDBOX_PLAN.md
+  s_4edfb61df20b10::t_7f93948005c25d 3252,3647-3656
+internal/worker/staging_qualification_suite_test.go
+  s_89b9e79fc09c97::t_61f09f60be25db 252,259-261,263
+internal/worker/staging_qualification_test.go
+  s_89b9e79fc09c97::t_b8c4dc4ddb67d4 84,86
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4ef892a8675c198342b068a9d2b0f8c02100437c",
+  "prompts": {},
+  "sessions": {
+    "s_1ab4bedf85d11e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a169d2-ee5a-72f6-a52a-b14608714ccc",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_4edfb61df20b10": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16176-72a6-76f2-b5ef-a634e2e00fce",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_89b9e79fc09c97": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a169d2-ee88-74e1-8677-4c4579b52fdc",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

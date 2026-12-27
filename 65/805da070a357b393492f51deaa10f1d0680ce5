@@ -1,0 +1,33 @@
+internal/deploymentkube/testdata/cli/main.go
+  s_6f701ef240775d::t_dae6190a8a6728 390-400
+internal/deploymentkube/apply_test.go
+  s_6f701ef240775d::t_7560d21834417e 131-203
+deploy/README.md
+  s_0a9554fa6c93f7::t_b0f49897ff3098 147-152
+internal/deploymentkube/projection.go
+  s_0a9554fa6c93f7::t_aaa88032f1dd7b 309-318
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "65805da070a357b393492f51deaa10f1d0680ce5",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_6f701ef240775d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b504-d033-75cd-9920-4bc1286d0f27",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

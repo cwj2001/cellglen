@@ -1,0 +1,16 @@
+docs/operations/upgrades.md
+  h_80542e13e8372a 144-147
+validation/paired_fixture.py
+  h_80542e13e8372a 1591
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7992b7643eac31e7da21331ea6bbc525d70046ef",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

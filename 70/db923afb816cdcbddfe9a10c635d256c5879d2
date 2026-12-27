@@ -1,0 +1,241 @@
+internal/worker/config.go
+  s_b01b1ddb9a9c89::t_5869bd6b5ebbb6 4-9
+  s_fdb61a8c3594c9::t_ae72dbd693c5d7 11-15
+internal/worker/fc_envd_test.go
+  s_b01b1ddb9a9c89::t_c73a289fa2b1c8 1-47,54-79
+  s_b01b1ddb9a9c89::t_d19449829a949a 48-53
+scripts/fc-template/init.sh
+  s_742ca2d16a5b3d::t_241390fbde09ed 6-9
+  s_b01b1ddb9a9c89::t_ede494d1848058 13-17
+  s_742ca2d16a5b3d::t_8ef745ce112369 1-5,10-12,18-23,32-33,38-39
+  s_fdb61a8c3594c9::t_76dc272e99bac4 29-31
+  s_fdb61a8c3594c9::t_117f5d9ccbd3c9 34-37
+  s_fdb61a8c3594c9::t_e4b6a7c54789ac 24-28
+internal/vmm/firecracker/live_test.go
+  s_742ca2d16a5b3d::t_03f23b039a4a16 280-282
+  s_742ca2d16a5b3d::t_5f5782f0270d95 227-241
+  s_742ca2d16a5b3d::t_fd631743650b43 176-189
+  s_742ca2d16a5b3d::t_4a5a2584b83c6a 1-175,190-226,242-279,283-311
+internal/worker/fc_checkpoint_import.go
+  s_fdb61a8c3594c9::t_259183ca4d2e7a 1-196
+  s_fdb61a8c3594c9::t_1dc72187409567 197-296
+internal/vmm/firecracker/doc.go
+  s_742ca2d16a5b3d::t_4c0cb8ea976de3 1-46
+  s_742ca2d16a5b3d::t_643589dabec2a6 47
+internal/vmm/firecracker/driver.go
+  s_fdb61a8c3594c9::t_3afd180d692e74 88-89
+  s_fdb61a8c3594c9::t_93a19aaba8f886 57,90,124-127,148-149
+  s_fdb61a8c3594c9::t_1eb5c637438699 69,76
+  s_fdb61a8c3594c9::t_7805af2dcb3558 199-202,204-208
+  s_fdb61a8c3594c9::t_f7e42b36410291 165-197,203,211-227
+  s_742ca2d16a5b3d::t_3b8f0ddb4dab08 1-56,58-68,70-75,77-87,91-123,128-147,150-155,158,161,164,198,228,230-347
+  s_fdb61a8c3594c9::t_edc6f975345bb8 156-157,159-160,162-163,209-210,229,348-390
+internal/worker/fc_driver.go
+  s_fdb61a8c3594c9::t_13480a877597fe 77-78
+  s_fdb61a8c3594c9::t_325f15dd2af009 16-21,24
+  s_fdb61a8c3594c9::t_4278d418be377f 79
+  s_b01b1ddb9a9c89::t_080ed0e6d6f733 1-14,22-23,25-76,80-91
+  s_fdb61a8c3594c9::t_8175fd10d47bd2 15
+internal/worker/fc_config_test.go
+  s_b01b1ddb9a9c89::t_d51d5ef4cdba2e 1-25
+  s_fdb61a8c3594c9::t_6d1dee826578ca 26-47
+internal/server/nodes.go
+  s_fdb61a8c3594c9::t_a592b82c059785 131-135,137
+internal/worker/fc_envd.go
+  s_fdb61a8c3594c9::t_c59ebda21cab2b 69-82,84
+  s_b01b1ddb9a9c89::t_a46479cf7f6670 1-12,15-24,27-30,32-45,53-62,64-68,83,85-86,92-116,118-121,125-215
+  s_fdb61a8c3594c9::t_7d00eb67aba84c 25-26,31
+  s_b01b1ddb9a9c89::t_6c2804d5c7cf28 117,122-124
+  s_b01b1ddb9a9c89::t_18c6f2420968ad 13-14,46-52,63,87-91
+internal/nodeagent/suspension.go
+  s_fdb61a8c3594c9::t_2b2758590db964 613-621
+  s_8b6435c6f30b82::t_59a49b6ee04c0f 750-755
+internal/worker/fc_suspension_test.go
+  s_fdb61a8c3594c9::t_c8e3dab1b964e8 1-146
+internal/worker/fc_checkpoint_test.go
+  s_fdb61a8c3594c9::t_ecc8e46e135d34 1-163
+  s_fdb61a8c3594c9::t_f55272726ba3f3 164-174
+internal/worker/fc_snapshot.go
+  s_b01b1ddb9a9c89::t_fec15f7a999706 32,34-36,55,73
+  s_b01b1ddb9a9c89::t_9c26b288774a4a 1-31,33,37-54,56-72,74-109
+  s_fdb61a8c3594c9::t_e9864a63d9de91 110-112
+internal/worker/fc_suspension.go
+  s_fdb61a8c3594c9::t_bd15475e5e52b7 1-228,236,239,242-246,248,251,253,255,259,262,265,268,272,274,276,278,283-285,288-289,291-293,296,301-305,308-312,315,317-318,320-322,328-332,339-340,342-343,345-347,349-351,353,356-359,361,363,365,371,374-375,377,383,385-387,390,393,397-400,407,413-416,423,426
+  s_fdb61a8c3594c9::t_f31af3d44c5b10 269
+  s_fdb61a8c3594c9::t_660f71a2db8410 229-235,237-238,240-241,247,249-250,252,254,256-258,260-261,263-264,266-267,270-271,273,275,277,279-282,286-287,290,294-295,297-300,306-307,313-314,316,319,323-327,333-338,341,344,348,352,354-355,360,362,364,366-370,372-373,376,378-382,384,388-389,391-392,394-396,401-406,408-412,417-422,424-425,427-462
+cmd/vmm-helper/jail.go
+  s_fdb61a8c3594c9::t_34e78089974b0d 1-130,134
+  s_fdb61a8c3594c9::t_4138ac3160656b 131-133,135
+internal/worker/fc_checkpoint.go
+  s_fdb61a8c3594c9::t_f0b8e301539733 1-253,258,262,265-266,269-270,273
+  s_fdb61a8c3594c9::t_c3733fe1373799 254-257,259-261,263-264,267-268,271-272,274-342
+scripts/fc-template/artifacts.json
+  s_742ca2d16a5b3d::t_55ab8b617828ae 7
+  s_742ca2d16a5b3d::t_ae12ea352b198a 1-6,8-9
+.gitignore
+  s_742ca2d16a5b3d::t_686ce30dedb4b2 10
+cmd/vmm-helper/main_test.go
+  s_742ca2d16a5b3d::t_65df0b6b37cc1e 1-6
+  s_742ca2d16a5b3d::t_4e160c608ebe0a 7-32
+cmd/vmm-helper/main.go
+  s_fdb61a8c3594c9::t_8318889c741f01 263
+  s_fdb61a8c3594c9::t_6756d6a3337f82 525
+  s_742ca2d16a5b3d::t_b63e98e6723791 273
+  s_fdb61a8c3594c9::t_b8e8e3235c8232 500-503,508,518-519
+  s_fdb61a8c3594c9::t_1cec1b9ec810f3 165-168
+  s_fdb61a8c3594c9::t_736b3a69a2e93b 1-3,386-480,509-517,520,528-529,560,577,611,642,657-658
+  s_fdb61a8c3594c9::t_a0323087fd9860 120-128
+  s_fdb61a8c3594c9::t_e6039a2ea2631c 68-80,229-240,264,269
+  s_fdb61a8c3594c9::t_1d58985b9eb851 131-134
+  s_fdb61a8c3594c9::t_54caaf8b1cd778 314
+  s_fdb61a8c3594c9::t_eddb00be9729a7 572,576,623-629,659,676
+  s_742ca2d16a5b3d::t_4e970cfa179380 4-67,81-119,129-130,136-164,169-228,241-253,259-262,265-268,270-272,274-313,315-385,481-499,504-507,521-524,526-527,530-558,566-567,569-570,581,587,612,633,643,647,664,666-668,670-672,675,680
+  s_742ca2d16a5b3d::t_a0fbc7816f49c9 578,586,591,594,613,631,634,640,644,648,678
+  s_fdb61a8c3594c9::t_60f19eb20c6b4d 254-258
+  s_fdb61a8c3594c9::t_624447f9ef6038 135,559,561-565,568,571,573-575,579-580,582-585,588-590,592-593,595-610,614-622,630,632,635-639,641,645-646,649-656,660-663,665,669,673-674,677,679,681-706
+internal/worker/fc_engine.go
+  s_fdb61a8c3594c9::t_9c4224d67e8d43 6,10
+  s_fdb61a8c3594c9::t_d4c0880a82296e 259,264,287,295,300,314,322,368,373,389,394,398,400-402
+  s_fdb61a8c3594c9::t_85da0bbab0d692 202,206,208,214-215,335-351,355-365
+  s_b01b1ddb9a9c89::t_eeba467069fc8c 4,87
+  s_fdb61a8c3594c9::t_ea0b3a7bdc7167 95-101,128-131,142-143,149,164,168
+  s_b01b1ddb9a9c89::t_76ed05c6f8ffb1 1-3,5,7-9,11-24,31-39,41-86,88-94,132-141,144-148,150-163,165-167,169-170,173-176,178-179,181,187-189,203-205,207,223-234,250-258,260-263,265-270,272-274,276-277,282-286,288-294,296-299,301-313,374-388,390-393,395-397,399,403-499
+  s_fdb61a8c3594c9::t_e3540e39036d52 218,220,222
+  s_b01b1ddb9a9c89::t_f9c8d0408b29ff 278,280-281
+  s_fdb61a8c3594c9::t_f704a2695bfae3 102-127
+  s_fdb61a8c3594c9::t_6be4c4910d5d1c 171-172,271,275,279
+  s_fdb61a8c3594c9::t_d0da799586d6fe 190-193,195-200
+  s_fdb61a8c3594c9::t_fb4202f8825fb6 40
+  s_fdb61a8c3594c9::t_a12f942ffde67b 177,180,183-186,241
+  s_b01b1ddb9a9c89::t_7cb13e42fd6e37 25-30,209-213,216,235-240,242-249,315-321,323-334,352-354,366-367,369-372
+  s_fdb61a8c3594c9::t_44e6569a20c0d8 194,201,217,219,221
+  s_fdb61a8c3594c9::t_ec221430022c2d 182,500-506
+internal/vmm/firecracker/jail_config_test.go
+  s_fdb61a8c3594c9::t_c5dba5b6197b82 1-68
+internal/worker/fc_startup_test.go
+  s_fdb61a8c3594c9::t_88a8fd7ca7c2f4 26-28
+  s_b01b1ddb9a9c89::t_68936919627370 1-12,18,22,25,32-72
+  s_fdb61a8c3594c9::t_04a591f8f511e4 13-17,19-21,23-24,29-31
+scripts/fc-template/Dockerfile
+  s_742ca2d16a5b3d::t_cf7490f5de6976 1-8
+  s_fdb61a8c3594c9::t_c82f20c7576fb4 9-44
+cmd/fc-template/main.go
+  s_742ca2d16a5b3d::t_292b3422a614e0 62,157-163
+  s_742ca2d16a5b3d::t_a1c33d6f62a511 80
+  s_742ca2d16a5b3d::t_12716fe6be7d8c 1-61,63-79,81-156,164-231
+internal/vmm/firecracker/driver_test.go
+  s_742ca2d16a5b3d::t_158c125ef4d85c 1-18
+  s_742ca2d16a5b3d::t_7010736c3776a2 19-66
+cmd/qualification-fixture/main.go
+  s_fdb61a8c3594c9::t_1dd6245877065e 373-377,401
+cmd/vmm-helper/adopt_test.go
+  s_fdb61a8c3594c9::t_4682c9b1305d5c 1-108
+internal/nodeagent/executor.go
+  s_8b6435c6f30b82::t_40b4467d9118d9 670-674
+internal/nodeagent/suspension_witness_test.go
+  s_fdb61a8c3594c9::t_3f95f84fbf2d56 1-56
+internal/nodeagent/templates.go
+  s_8b6435c6f30b82::t_36dc02aded8df1 25-27
+internal/vmm/firecracker/jail_config.go
+  s_fdb61a8c3594c9::t_53e35ee2cb8f49 1-63
+internal/worker/admission_test.go
+  s_fdb61a8c3594c9::t_96bdce435b2151 409
+internal/worker/config_fields.go
+  s_fdb61a8c3594c9::t_5f9a1f1b17f9a9 22-27,52-55,64-66
+internal/worker/lifecycle.go
+  s_fdb61a8c3594c9::t_1311a3ebbab41a 167
+internal/worker/native.go
+  s_fdb61a8c3594c9::t_62188056149f7a 249-250,258-263,277-283
+internal/worker/resources.go
+  s_fdb61a8c3594c9::t_c97e8bb6db9d98 44-46,68,106,113-115,132-135,153-163,168-170,243-249,260-265,272-294,317,336-341,362-372,455,582-593,615-617,644-650,656-659,662-666,693-695,734-736,879-885,888,896
+internal/worker/resources_linux.go
+  s_fdb61a8c3594c9::t_25ab11d67f6f64 24-27,36-41,218,243-249,256,262,294-300,302-303,311,379-384,386-387,399,402-413,423-427,440-442,449,543,553-555
+internal/worker/run_uid.go
+  s_fdb61a8c3594c9::t_926a1ffef464a4 1-37
+internal/worker/runtime_cpu.go
+  s_fdb61a8c3594c9::t_af89f4ae73fce3 1-82
+internal/worker/runtime_cpu_creator_test.go
+  s_fdb61a8c3594c9::t_34024af57da085 1-39
+internal/worker/runtime_cpu_hierarchy_linux.go
+  s_fdb61a8c3594c9::t_73f687c7d22f16 1-146
+internal/worker/runtime_cpu_hierarchy_linux_test.go
+  s_fdb61a8c3594c9::t_ea0f9268af3506 1-190
+internal/worker/runtime_cpu_kernel_qualification_linux_test.go
+  s_fdb61a8c3594c9::t_ffaac6ffb576ae 1-276
+internal/worker/runtime_cpu_linux.go
+  s_fdb61a8c3594c9::t_432d2637ce00a6 1-707
+internal/worker/runtime_cpu_linux_test.go
+  s_fdb61a8c3594c9::t_47c5a677baa0c6 1-482
+internal/worker/runtime_cpu_recovery_linux.go
+  s_fdb61a8c3594c9::t_88c8136bb5a692 1-121
+internal/worker/runtime_cpu_recovery_linux_test.go
+  s_fdb61a8c3594c9::t_c74ed80d128da1 1-386
+internal/worker/runtime_cpu_recovery_unsupported_test.go
+  s_fdb61a8c3594c9::t_5c1334054c08a3 1-15
+internal/worker/runtime_cpu_resources.go
+  s_fdb61a8c3594c9::t_6ef70afdd1186c 1-604
+internal/worker/runtime_cpu_resources_accounting_linux_test.go
+  s_fdb61a8c3594c9::t_3dd15357f234b5 1-110
+internal/worker/runtime_cpu_resources_linux.go
+  s_fdb61a8c3594c9::t_41593365a83fdc 1-189
+internal/worker/runtime_cpu_resources_linux_test.go
+  s_fdb61a8c3594c9::t_07778b3f807802 1-573
+internal/worker/runtime_cpu_unsupported.go
+  s_fdb61a8c3594c9::t_e0dfb1f7d4a330 1-44
+internal/worker/storage.go
+  s_fdb61a8c3594c9::t_a32905cee15277 96-97
+internal/worker/storage_test.go
+  s_fdb61a8c3594c9::t_198aadbf820080 30
+internal/worker/suspension.go
+  s_fdb61a8c3594c9::t_2d4a1c1a2a100a 196-217
+cmd/qualification-fixture/postgres_test.go
+  s_555e8fc7285b47::t_9cbb2e3a3adbeb 69
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "70db923afb816cdcbddfe9a10c635d256c5879d2",
+  "prompts": {},
+  "sessions": {
+    "s_555e8fc7285b47": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bb1d-ba39-70d3-bd8a-49274505ab16",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_742ca2d16a5b3d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b781-51d9-716f-ae9d-9313d88dd268",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_8b6435c6f30b82": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bb11-4e27-7043-8757-3308f64c24f3",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_b01b1ddb9a9c89": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b781-5205-7226-85ba-7eb6cadb0514",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

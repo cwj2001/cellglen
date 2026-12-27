@@ -1,0 +1,103 @@
+validation/gateway-redundancy/test_broker.py
+  s_3b8fc0d3e9c7d0::t_ab110a5cc6a407 653-664,757-769
+  s_3b8fc0d3e9c7d0::t_df1513a2c774cc 770
+validation/gateway-redundancy/test_parent.py
+  s_3b8fc0d3e9c7d0::t_3cb6762b210ae3 193-207
+  s_3b8fc0d3e9c7d0::t_cdadd597446c25 151-152,173,208
+validation/gateway-redundancy/parent.py
+  s_3b8fc0d3e9c7d0::t_a11340f03cd423 1161-1162,1257-1259
+  s_3b8fc0d3e9c7d0::t_b0ec5ab666df52 16,32-45,527,885,905-906,912,958-961,1232,1282,1286
+  s_3b8fc0d3e9c7d0::t_961d86fbd94869 46-54,908,913,957,1230,1281
+  s_3b8fc0d3e9c7d0::t_d246fa5d785fb1 1197-1198
+  s_3b8fc0d3e9c7d0::t_b3eb457ad744bd 896-897
+validation/gateway-redundancy/broker.py
+  s_3b8fc0d3e9c7d0::t_7de4a6619cd2d1 113-114,992-993
+validation/gateway-redundancy/core_window.py
+  s_d3c8ba8ac262a9::t_780b61f88112d4 545,547-549,551,754,756,761,772,775,796,807-809,830-832,837-840,941-942,952-953,961,974-975,1008,1779-1780,2481-2482,2496-2498
+  s_d3c8ba8ac262a9::t_857eded68ad722 850-855
+  s_d3c8ba8ac262a9::t_f4e62171bd9c3c 998-1004
+  s_d3c8ba8ac262a9::t_4f621a611b2211 842-843
+  s_d3c8ba8ac262a9::t_058778e8a0151f 919-920
+  s_d3c8ba8ac262a9::t_14afdd207d9ba4 1009-1018
+  s_d3c8ba8ac262a9::t_0b566669c078ee 760,833-836,888-901,909,940,1021,1801,1823
+  s_d3c8ba8ac262a9::t_492be438ac966a 526-528
+validation/test_storage_core_controls.py
+  s_cb9c4b5303dc19::t_d20976cfff337a 20,26,79,141,147-159,161-165
+validation/gateway-redundancy/window_verifier.py
+  s_3b8fc0d3e9c7d0::t_e840cd804e70a0 1402-1403,1439-1440,1442,1463,1635-1636
+  s_3b8fc0d3e9c7d0::t_de60c91c60e07a 454-456
+  s_3b8fc0d3e9c7d0::t_d525910403b29d 451,453,457-461,473-480,974-977
+  s_3b8fc0d3e9c7d0::t_d7ebea5f2cff54 452,462-472
+validation/gateway-redundancy/test_window_verifier.py
+  s_3b8fc0d3e9c7d0::t_bbeae76da14d42 342-350
+  s_3b8fc0d3e9c7d0::t_89d132db27ef94 3294-3295,3297
+  s_3b8fc0d3e9c7d0::t_b026a2297d17d7 417-418,429,432-434,567,3221-3222
+  s_3b8fc0d3e9c7d0::t_6e4d6c14528076 3264-3269,3287-3293,3298-3300,3303-3307
+  s_3b8fc0d3e9c7d0::t_9cf6e97c4ac3c2 513
+  s_3b8fc0d3e9c7d0::t_1ef660d0fd379f 351-393
+  s_3b8fc0d3e9c7d0::t_3a4c2c3790890b 3296
+  s_3b8fc0d3e9c7d0::t_984da4d0e2fcf2 224-341
+validation/gateway-redundancy/window_common.py
+  s_3b8fc0d3e9c7d0::t_b145ba757553d8 104-106,875-876,879-880,890-901,905-944,1020,1022-1037,1040-1041
+  s_3b8fc0d3e9c7d0::t_f104acc18ce192 902
+  s_3b8fc0d3e9c7d0::t_abb47077afe6a5 1090,1092-1097
+  s_3b8fc0d3e9c7d0::t_1654f48adb6665 870-871,877-878,881-889,1021
+  s_3b8fc0d3e9c7d0::t_14e50bafd34a0e 903-904
+  s_3b8fc0d3e9c7d0::t_d339a15f8efa86 872-874
+validation/gateway-redundancy/test_core_window.py
+  s_d3c8ba8ac262a9::t_32c7c00038b3d1 400-402,411-473,483-508
+  s_d3c8ba8ac262a9::t_84a96b587fd8ed 136,138-141,205,224,238-239,258-259,267-268,288-289,297,335-336,343-345,351,703,1501,1514
+  s_d3c8ba8ac262a9::t_80af14b3167e5c 474-482,653,761-771
+  s_d3c8ba8ac262a9::t_91757a61308b9a 626-636,650-652
+  s_d3c8ba8ac262a9::t_f5efb93c3555aa 137,145,149-153,599-625,637-649,654-674,1521-1526
+  s_d3c8ba8ac262a9::t_05fed48446dcd5 509
+  s_d3c8ba8ac262a9::t_0f4f6a8545dcee 772
+  s_d3c8ba8ac262a9::t_1508115bf85dc4 1527
+operations/README.md
+  s_360fbcc44c21a6::t_34a856d49ebf56 1212-1215
+  s_360fbcc44c21a6::t_f5ae6a5f6aed2b 1216-1219
+operations/release-identity.md
+  s_3b8fc0d3e9c7d0::t_3de8a6f3096226 83
+validation/storage-modes/core-controls.mjs
+  s_3b8fc0d3e9c7d0::t_366a1fcb61c46d 34,36,38-39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cd2ce1da0c2ea944a9f260f152d5db61f8276cb5",
+  "prompts": {},
+  "sessions": {
+    "s_360fbcc44c21a6": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e25-5dee-75cd-9cef-a31a822e039f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_3b8fc0d3e9c7d0": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17d07-ccf8-769d-a656-c3552fb11ac3",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_cb9c4b5303dc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17d08-db64-716a-9ff6-56ffd2058d4e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_d3c8ba8ac262a9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17d07-ccd2-7028-83b6-f65d26207d0a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

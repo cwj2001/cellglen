@@ -1,0 +1,33 @@
+internal/worker/checkpoint_import_fence.go
+  s_3eab746bfad563::t_7162fd19fda607 115-125,132-135,140-202,209,240,243-253
+  s_0a9554fa6c93f7::t_ae0769a46ac2fa 254-255,260
+internal/worker/checkpoint_graph_test.go
+  s_3eab746bfad563::t_60f1d31a57eb1b 16-18,20-24,47,54-58,78,87-96
+  s_3eab746bfad563::t_e149fd4595e19d 19,97-101
+  s_3eab746bfad563::t_b85fb1aa5fce34 120-160
+  s_0a9554fa6c93f7::t_5bd0088b8ddbbf 102,161-179
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "538ffd875833a1215ba36139dc5f4569e3187b71",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_3eab746bfad563": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a158e3-c4f3-7201-a56b-7b80afbd5cb9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

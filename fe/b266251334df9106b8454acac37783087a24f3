@@ -1,0 +1,33 @@
+validation/node-policy/test_owner.py
+  s_58ef1de40ff6f3::t_40aceea300c0f2 207,209-227
+validation/node-policy/owner.py
+  s_58ef1de40ff6f3::t_b7c0ca0f169a55 322-324
+operations/node-policy.md
+  s_c34ac1d7e7d1d1::t_f782b26d8bd34a 118-122
+operations/test-isolation.md
+  s_c34ac1d7e7d1d1::t_24eb3a7fba1653 76-81
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "feb266251334df9106b8454acac37783087a24f3",
+  "prompts": {},
+  "sessions": {
+    "s_58ef1de40ff6f3": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c37-be94-7037-8982-18db8b038953",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_c34ac1d7e7d1d1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c6a-d24e-75a0-a052-d59dbfae1696",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

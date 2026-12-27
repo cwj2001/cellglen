@@ -1,0 +1,62 @@
+cmd/sandboxd/main.go
+  s_1e1327e6e5fb99::t_c5c5ee78bffe40 13,20,31-36
+internal/server/scheduler_test.go
+  s_1e1327e6e5fb99::t_7f98516ebbb7f0 1-155
+internal/core/model.go
+  s_1e1327e6e5fb99::t_e762ec029846d1 37-81,85,90,101-107
+internal/server/list.go
+  s_1e1327e6e5fb99::t_aec8e2642ab1fc 110
+internal/store/store.go
+  s_1e1327e6e5fb99::t_ea8b098fc3061e 37,87-88,98-105,110-112,128,204
+internal/store/node_test.go
+  s_1e1327e6e5fb99::t_0c0959f2799111 1-139
+internal/server/proxy_test.go
+  s_1e1327e6e5fb99::t_a54f44c790d0fd 15-16
+  s_1e1327e6e5fb99::t_c9cff459c39746 1-14,17-102,109-113
+  s_1e1327e6e5fb99::t_c0623de6978d79 107-108
+  s_1e1327e6e5fb99::t_e9e9879d2eedd9 103-106
+internal/server/admission.go
+  s_1e1327e6e5fb99::t_7fdd59dc6f3fe9 9
+  s_1e1327e6e5fb99::t_c37869fb9d3767 8,16-17
+internal/server/server_engine_test.go
+  s_1e1327e6e5fb99::t_88f53cef169f08 173
+  s_1e1327e6e5fb99::t_e1e26bf0d701d1 153-163,168-169,172,184-186
+internal/server/scheduler.go
+  s_1e1327e6e5fb99::t_09fbddfa5e9443 65-66,69-70
+  s_1e1327e6e5fb99::t_9165a9a2fae320 1-56,59-62,64,67-68,71-114
+  s_1e1327e6e5fb99::t_df0d71c9010b4a 57-58,63
+internal/store/node.go
+  s_1e1327e6e5fb99::t_7f523f4e11342c 1-173
+internal/server/server.go
+  s_1e1327e6e5fb99::t_37d93662ba3b5c 409,951-1000
+  s_1e1327e6e5fb99::t_c30fec8b3e58d4 410-413,483-485,780-782
+  s_1e1327e6e5fb99::t_d8ac0923290991 35-36,102,105,138-148,152-153,156,174-176,191-193
+  s_1e1327e6e5fb99::t_8ed7f4ba65eb42 49-59,137
+  s_1e1327e6e5fb99::t_b1deb5958680d3 461,467-475,480,538,555,633,640,658,700-704,758,764-772,777,819,855,872,902,915,938
+  s_1e1327e6e5fb99::t_3aed088a3b4a8f 288,298-312,322-328,330-359,388-391,404-408
+internal/server/registry.go
+  s_1e1327e6e5fb99::t_673db4cca1a3f3 66-71
+  s_1e1327e6e5fb99::t_c3bacee3c24e4f 1-22,24-48,55,57,92-180
+  s_1e1327e6e5fb99::t_5338634c4dd06c 23,49-54,56,58-65,72-91
+internal/server/cluster_e2e_test.go
+  s_1e1327e6e5fb99::t_688c769d4f1845 1-11,13-322
+  s_1e1327e6e5fb99::t_72f1dc7cbf8135 12
+internal/worker/mock.go
+  s_1e1327e6e5fb99::t_695faf47f0d647 1-82
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ad2dad1428c6586c8d8d3b0ab3aabb51e5f9a34e",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gemini-3.8-flash-high"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

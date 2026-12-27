@@ -1,0 +1,23 @@
+scripts/test_prepare_sdk_s3_template.py
+  s_8616129b673722::t_b021ea2778088c 768-863
+scripts/prepare-sdk-s3-template.py
+  s_8616129b673722::t_8c7d8608d686ba 839-876,1055
+validation/guest-version/INPUT.md
+  s_8616129b673722::t_f8fcdafb9663ae 299-305
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "776cc745d3cd4e6624c01ab5852953af2f3e7ef8",
+  "prompts": {},
+  "sessions": {
+    "s_8616129b673722": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1799e-fcac-72ac-b0f5-1a1e7bf4d472",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

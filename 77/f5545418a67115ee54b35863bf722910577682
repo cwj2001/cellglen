@@ -1,0 +1,36 @@
+validation/sdk-python/runtime/README.md
+  s_89ccf262a77d79::t_491accc9681b00 29-30,89-90,106-109
+validation/sdk-python/runtime/test_lifecycle.py
+  s_89ccf262a77d79::t_de0dead4da3d23 1-5,7-87,89-92,97-100,103-109,115,117-183,185-215
+  s_89ccf262a77d79::t_d64b00abd0295a 6,88,93-96,101-102,110-114,116,184
+validation/sdk-python/README.md
+  s_52f217c9b03f86::t_20a106701adfa6 160-167
+validation/sdk-python/run.py
+  s_52f217c9b03f86::t_554d54456a8822 113,116,284-285
+validation/sdk-python/runtime/owner.py
+  s_89ccf262a77d79::t_ca0a3ef5d192e0 18,364-365,472-490,511,558-561,585-593,595-615
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "77f5545418a67115ee54b35863bf722910577682",
+  "prompts": {},
+  "sessions": {
+    "s_52f217c9b03f86": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17294-7ef3-75c2-bde2-3d24b44401cf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_89ccf262a77d79": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a172d5-94c3-7445-a885-ec2b54b80773",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

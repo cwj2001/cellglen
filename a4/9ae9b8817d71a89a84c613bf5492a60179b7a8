@@ -1,0 +1,27 @@
+internal/worker/suspension.go
+  s_1e1327e6e5fb99::t_54b36ac183506a 70,105-107,111-117,160-162,330-333,357-359,386-392
+  s_1e1327e6e5fb99::t_b6060d66096fde 62-69
+internal/worker/remote_suspension_test.go
+  s_1e1327e6e5fb99::t_078e7a1d91b7a1 96
+  s_1e1327e6e5fb99::t_4fb714ecc1f1dd 1-6,8-15,17-20,50-51,70-84,86-95,97-177,252-253
+  s_1e1327e6e5fb99::t_47db4158f558f2 16,21-49,52-69,85
+  s_1e1327e6e5fb99::t_b2a03fa39bcd8e 7,178-251
+internal/worker/remote_suspension.go
+  s_1e1327e6e5fb99::t_a96930afd2057e 1-18
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a49ae9b8817d71a89a84c613bf5492a60179b7a8",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,35 @@
+internal/worker/window_snapshots_test.go
+  s_732e17047ccc19::t_72567746f8c855 83-119
+  s_732e17047ccc19::t_4da60d1ed3040d 37-54,67-74,78-82
+  s_732e17047ccc19::t_d613a685c6b4d0 55-66,75-77
+  s_732e17047ccc19::t_82ecce984505a0 1-36
+internal/worker/window_native.go
+  s_732e17047ccc19::t_b6424953715377 248-262,264
+internal/worker/window_snapshots.go
+  s_732e17047ccc19::t_0d751e2784f9e5 1-3,5,7-8,10-13,17-24,26,49-51,53-54,145,160,171,173,215
+  s_732e17047ccc19::t_c7b3f40c1b9ed5 4,6,9,14-16,25,27-39,48,52,55-77,79-85,87-90,92-132,134,144,146,148-159,161-170,172,174
+  s_732e17047ccc19::t_73dbfe7751c906 40-47,135-143,147,175-214
+  s_732e17047ccc19::t_c6936bd7d98ccf 78,86,91,133
+operations/resource-windows.md
+  s_732e17047ccc19::t_1b82beac03dfa5 355-365
+internal/worker/window_snapshots_invalid_test.go
+  s_732e17047ccc19::t_f518f4cb689fd5 1-162
+  s_732e17047ccc19::t_89005464198251 163-165
+  s_732e17047ccc19::t_063cedc54c0b92 166-174
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c9936dacb637d0b00e0443ea06232de5ba4bf481",
+  "prompts": {},
+  "sessions": {
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

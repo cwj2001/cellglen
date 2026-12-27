@@ -1,0 +1,94 @@
+scripts/test_build_acceptance_source_constructor.py
+  s_a25173a5659874::t_ebd7df5c1ce78b 1-104,212-261,263-277
+  s_a25173a5659874::t_8bc47e9e2fe291 192-210
+  s_a25173a5659874::t_5130247cff7e20 105-191,211
+  s_a25173a5659874::t_a113d59e07a5dc 262
+validation/acceptance-cells/source-constructor/Cargo.toml
+  s_a25173a5659874::t_56781dce81c204 1-21
+operations/acceptance-cells.md
+  s_9b8faa00660180::t_724ccc85185da0 110-133
+validation/test_acceptance_cell_deployment.py
+  s_44fbb77066188e::t_39fe9057c3cb62 105-106,108,474,492
+  s_44fbb77066188e::t_1b67500d860501 329-364,375-414,428,433-434,455-473,475-491,493-510,849-856,863-865
+  s_44fbb77066188e::t_281311836952f2 11,37-104,107,109-122,286-287,294-299,303,312
+  s_44fbb77066188e::t_e1950f89339c07 365-374,415-427,429-432,435-454
+  s_44fbb77066188e::t_988d07f9d45d63 868-986
+validation/acceptance-cells/build-image.py
+  s_44fbb77066188e::t_64b72cf08de27e 20-28,50,62-64,141-153,155-157,196-197,226,251-253,326-332
+  s_44fbb77066188e::t_ff0b395b2a53de 154,158-195
+scripts/test_prepare_sdk_s3_template.py
+  s_dc4a5eed80a59b::t_cd1fa2ad636e43 860-901,903-1090,1154
+  s_dc4a5eed80a59b::t_ff9598ae9c11c9 902
+  s_dc4a5eed80a59b::t_15cdc4eadb5c00 1091-1153
+  s_dc4a5eed80a59b::t_5185761c7621c1 1155-1164
+scripts/build-msb-node-run-receipt.sh
+  s_a25173a5659874::t_48c2307be38b09 4-9,15-25,38-41
+validation/acceptance-cells/source-constructor/src/main.rs
+  s_a25173a5659874::t_18c7f1608b3761 10,79-86,102
+  s_a25173a5659874::t_56c5b1a6fd823c 139,203,233,313,315
+  s_a25173a5659874::t_44f98213152cee 1-9,11-18,20-78,87-101,103-127,130-134,136-138,140-143,146-189,199-202,204-212,218-220,223-232,234-270,280-312,314,316-319,321,323-327
+  s_a25173a5659874::t_3453dbd9da70b7 19,128-129,135,144-145,213-217,221-222,320,322
+  s_a25173a5659874::t_cc2eccf291ae58 190-198
+  s_a25173a5659874::t_c2cc99b81ad3db 271-279
+validation/acceptance-cells/deployment.py
+  s_44fbb77066188e::t_b27dc7e0e17778 24-28,47,219-260,599,625-628,644,651
+  s_44fbb77066188e::t_3a3ebe8ff7e769 545,560-561,571,583
+  s_44fbb77066188e::t_83467c54f769aa 524-544,546-559,562-570,572-582,584-593
+validation/acceptance-cells/Dockerfile
+  s_44fbb77066188e::t_8c53a21945b3ae 5-10
+scripts/build-acceptance-source-constructor.py
+  s_a25173a5659874::t_70d5ae4482dbfe 104,116-119,266-274,296-307,355-356,371-376
+  s_a25173a5659874::t_1562af860a59e0 213-216,242
+  s_a25173a5659874::t_9c5c17be8e3002 15-22
+  s_a25173a5659874::t_3a52945be8cf1a 1-14,23-103,105-115,120-143,145-173,181-184,248-253,262-265,275-284,286-290,293-295,308,337-338,340-345,348-352,354,357-370,377-391
+  s_a25173a5659874::t_c84e4ea453b69a 347
+  s_a25173a5659874::t_2b23e9fc31bdf4 144,174-180,185-212,217-241,243-247
+  s_a25173a5659874::t_d5483e51c799d1 255,285
+  s_a25173a5659874::t_a4e11d52536103 254,256-261,291-292,309-336,339,346,353
+scripts/prepare-sdk-s3-template.py
+  s_dc4a5eed80a59b::t_886349c6258d32 861-862
+  s_dc4a5eed80a59b::t_ccae1b08820fed 1157-1164
+  s_dc4a5eed80a59b::t_722ee0f6b62dc6 1010-1011,1037,1192-1197,1238-1246
+  s_dc4a5eed80a59b::t_14742c788c525c 1012-1013,1055
+  s_dc4a5eed80a59b::t_856b627f265de2 19-25,846-860,863-939,941,975,983,1054,1150-1156,1165,1181-1191,1198-1202,1224-1225,1229-1232,1253-1254,1277-1280,1294-1296
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fa6041c71546bcbc9950e66554c9d6ee4049ea35",
+  "prompts": {},
+  "sessions": {
+    "s_44fbb77066188e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a176cc-7d22-7310-a4ee-f5d2798b2c20",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_a25173a5659874": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a176cc-7d06-73aa-9005-78439ffc2e29",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_dc4a5eed80a59b": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a176cc-7d3a-703a-8794-814b5efb8946",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
