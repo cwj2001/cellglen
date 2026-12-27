@@ -1,0 +1,126 @@
+internal/nodeagent/suspension_test.go
+  s_c972fdaa63c6a0::t_61485709307874 335
+  s_c972fdaa63c6a0::t_5f8fdc2fb7a3e9 41,151,156-160,296-334,336-357,360
+  s_c972fdaa63c6a0::t_8501f9fb9b1749 358-359
+internal/nodeagent/suspension.go
+  s_c972fdaa63c6a0::t_d3dc404cc207ca 9,254,278-279,284-285,290,292-293,303,353,396,398-399,401-403,440,442-444,446-448,452,459,465,476,501,533,556,563-564,566-567
+  s_c972fdaa63c6a0::t_af0981dbe4833f 251-253
+  s_c972fdaa63c6a0::t_06dce81a6e825e 255-257,275-277
+  s_c972fdaa63c6a0::t_171b5ef6ed4b64 280-283
+  s_c972fdaa63c6a0::t_3fd057fe1da20d 286-289
+  s_c972fdaa63c6a0::t_b5cfad6c34dc12 291
+  s_c972fdaa63c6a0::t_042c63e3482090 302
+  s_c972fdaa63c6a0::t_1771717b0272c4 304-306
+  s_c972fdaa63c6a0::t_c77817b96572c1 354
+  s_c972fdaa63c6a0::t_07122f8868678c 397
+  s_c972fdaa63c6a0::t_089b9af6db2683 400
+  s_c972fdaa63c6a0::t_0e8dcb83750360 441
+  s_c972fdaa63c6a0::t_06c943adc3fc1d 445
+  s_c972fdaa63c6a0::t_bbca44a817657b 565
+  s_080c47ef9b9391::t_14fd542665d4b7 5,258-274,297,307-315,324,330,348,359-360,367,372-381,405-406,437,584-585,590
+validation/sdk/acceptance.mjs
+  s_035c4754592cb1::t_0c48694b8cb345 40,42,75-76,78-81,83-90,117,184,277-283,285,288-293,315-326,328-338,367,375,380,523-530,534,541,596,598,601,611-612,621,623-625
+  s_035c4754592cb1::t_3ef5049ad9567c 77,82,327,597,613,622
+build/pg-fixture-boundaries-20261022/local-evidence.json
+  s_1e1327e6e5fb99::t_ac5a3979021ad3 1-24
+internal/imagedeploy/manager_test.go
+  s_1e1327e6e5fb99::t_73912d2fa7358f 143-145,301-305
+internal/server/diagnostics_test.go
+  s_1e1327e6e5fb99::t_1afce228fd05a0 151-162,309-317,386
+internal/server/image_deployments_test.go
+  s_1e1327e6e5fb99::t_f894188d726b6f 83-87,92-102,293,379,425,436
+internal/server/routing_hardening_test.go
+  s_1e1327e6e5fb99::t_17f9daf7313107 350-352
+internal/store/postgres_test.go
+  s_1e1327e6e5fb99::t_a0ce7507e3d70b 214-217
+internal/worker/resources_admission_test.go
+  s_1e1327e6e5fb99::t_9c972fa4971472 14-24
+scripts/merge-gate.sh
+  s_1e1327e6e5fb99::t_0b911075159604 16-17
+validation/checkpoint-backend/authority_test.go
+  s_1e1327e6e5fb99::t_2b7c885ec0edf8 1-77
+validation/checkpoint-backend/boundaries_test.go
+  s_1e1327e6e5fb99::t_17e73a04a7ef30 1-347
+validation/checkpoint-backend/cmd/main.go
+  s_1e1327e6e5fb99::t_262f288a9f298a 1-124
+validation/checkpoint-backend/config.go
+  s_1e1327e6e5fb99::t_3a93b812264e6b 1-201
+validation/checkpoint-backend/run.go
+  s_1e1327e6e5fb99::t_75dffa6d81ebd5 1-932
+validation/checkpoint-backend/run_test.go
+  s_1e1327e6e5fb99::t_2215f4fbb0fd5b 1-478
+validation/merge_gate.py
+  s_1e1327e6e5fb99::t_efafb5734ac491 20-22
+validation/pki-renewal/certificates.go
+  s_1e1327e6e5fb99::t_a208c61b6e2af3 1-90
+validation/pki-renewal/cleanup_test.go
+  s_1e1327e6e5fb99::t_1cadb8878ab587 1-167
+validation/pki-renewal/cmd/main.go
+  s_1e1327e6e5fb99::t_9105b195d93cfe 1-37
+validation/pki-renewal/consumer.go
+  s_1e1327e6e5fb99::t_0e22b6eb38a929 1-665
+validation/pki-renewal/consumer_test.go
+  s_1e1327e6e5fb99::t_8998d051f779ac 1-63
+validation/pki-renewal/gateway_test.go
+  s_1e1327e6e5fb99::t_41e62aed484f17 1-171
+validation/sdk-file-contract/consumer.mjs
+  s_1e1327e6e5fb99::t_24724c946ab051 1-419
+validation/sdk-file-contract/contract.mjs
+  s_1e1327e6e5fb99::t_ed3a04226c7769 1-193
+validation/sdk-file-contract/contract.test.mjs
+  s_1e1327e6e5fb99::t_ca41707ab07682 1-280
+validation/sdk-file-contract/package.json
+  s_1e1327e6e5fb99::t_00a96a012fc1da 1-11
+validation/sdk-file-contract/source-evidence.json
+  s_1e1327e6e5fb99::t_76c9b13cc3eeb2 1-61
+validation/test_merge_gate.py
+  s_1e1327e6e5fb99::t_cdd77711c30d25 65-87,121-150
+PROJECT_POSITIONING.md
+  s_1e1327e6e5fb99::t_13d909361076c4 207,217
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_3f6ca02a90d4a8 7-10,3585-3940
+internal/nodeagent/reconcile.go
+  s_c972fdaa63c6a0::t_43b41304773a0f 39-48,54-66
+operations/README.md
+  s_1e1327e6e5fb99::t_3893b80da37dda 252,266-394
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b296945e156fa47108b69031671c5e13ecb44d47",
+  "prompts": {},
+  "sessions": {
+    "s_035c4754592cb1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a161f2-b3bd-70f9-ad46-48600cbd68ca",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_080c47ef9b9391": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16256-0931-7127-8708-04fbf68e4c35",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_c972fdaa63c6a0": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15fb0-48e2-719d-95fd-78fe6ab0cae2",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

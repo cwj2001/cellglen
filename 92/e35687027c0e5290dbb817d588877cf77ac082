@@ -1,0 +1,104 @@
+internal/server/diagnostics.go
+  s_33fa39fe0c8a8f::t_5c2be8e35ef03b 31
+  s_5c82aac64de1f1::t_18fd072c6f36bc 30
+internal/egress/nflog/counters.go
+  s_33fa39fe0c8a8f::t_1b227f351a1c3e 1-17
+internal/cli/egress_test.go
+  s_33fa39fe0c8a8f::t_0cdf5349a43795 1-8
+internal/nodeagent/agent.go
+  s_33fa39fe0c8a8f::t_2c3fff7d8c266a 145-150
+  s_33fa39fe0c8a8f::t_e7c21bd0aff474 142-144,152-153,469
+  s_33fa39fe0c8a8f::t_d2661921d1abf7 56,264,293
+cmd/vmm-helper/audit_counters.go
+  s_33fa39fe0c8a8f::t_3b6d07a97769d3 1-17,54
+  s_33fa39fe0c8a8f::t_f9880bd8758dc0 18-53
+internal/nodeagent/client.go
+  s_33fa39fe0c8a8f::t_afc19d7d56d97d 101,111,114
+  s_33fa39fe0c8a8f::t_6b4c183791ffce 66
+internal/vmm/firecracker/audit_counters.go
+  s_33fa39fe0c8a8f::t_0394f96c4e8c59 1-18
+internal/server/egress_audit.go
+  s_33fa39fe0c8a8f::t_bb9872d293bcd9 16-19
+  s_33fa39fe0c8a8f::t_f0d33a246963ef 8-10,21-23
+  s_33fa39fe0c8a8f::t_a2cc8098231b85 1-7,11-15,20,24
+internal/egressaudit/validate.go
+  s_33fa39fe0c8a8f::t_95954b3adafc13 1-15
+internal/egress/nflog/counters_test.go
+  s_33fa39fe0c8a8f::t_c78b099c088524 1-8
+internal/egressaudit/collector.go
+  s_33fa39fe0c8a8f::t_5e16e788fcebe9 1-40
+  s_33fa39fe0c8a8f::t_1ec2eb6ff815ff 41
+internal/nodeagent/egress_audit.go
+  s_33fa39fe0c8a8f::t_038924040f0898 27-62
+  s_33fa39fe0c8a8f::t_e6b39894a8ae4a 1-10,12-20,22,26
+  s_33fa39fe0c8a8f::t_37b191c15252c7 24
+  s_33fa39fe0c8a8f::t_b9f2abac46350f 23
+  s_33fa39fe0c8a8f::t_3374c0ad1cce43 11
+  s_33fa39fe0c8a8f::t_e8310b5bec2f61 21
+  s_33fa39fe0c8a8f::t_85c83c73758562 25
+  s_33fa39fe0c8a8f::t_553c5c4de71b52 63-65
+internal/cli/egress.go
+  s_33fa39fe0c8a8f::t_ec39d334d9a4f9 1-9
+internal/egressaudit/maintenance.go
+  s_33fa39fe0c8a8f::t_e9bfbbebc5ad33 1-14
+  s_33fa39fe0c8a8f::t_fb3e266b6d6733 15-17
+  s_33fa39fe0c8a8f::t_17d5ef75c86232 18-33
+cmd/vmm-helper/audit_counters_test.go
+  s_33fa39fe0c8a8f::t_258607ac2f2994 1-12
+internal/cli/cli.go
+  s_33fa39fe0c8a8f::t_4702a9310e3df1 31
+  s_5c82aac64de1f1::t_75cbdd06478383 228-232
+internal/nodeagent/egress_audit_test.go
+  s_33fa39fe0c8a8f::t_8b92ee18614fea 1-11
+internal/egressaudit/store_test.go
+  s_33fa39fe0c8a8f::t_0f709cd8d24ef4 1-12
+internal/egressaudit/store.go
+  s_33fa39fe0c8a8f::t_9e0f3c05483e51 1-25,27-51,53-63,66-77,79-87,90-95,99-102,105,107-108,111,114-115,117
+  s_33fa39fe0c8a8f::t_da2ff341ee4b1b 26,103-104,109-110,112,116
+  s_33fa39fe0c8a8f::t_4701c02e1818ca 52,64-65
+  s_33fa39fe0c8a8f::t_fb1cc2dc3c0fe4 78,88-89,97,106,113
+  s_33fa39fe0c8a8f::t_8a0acab87adad9 96
+  s_33fa39fe0c8a8f::t_428fb8a8ede709 98
+internal/egressaudit/collector_test.go
+  s_33fa39fe0c8a8f::t_13b43d21f15386 1-14
+cmd/vmm-helper/lifecycle.go
+  s_33fa39fe0c8a8f::t_2a9b24146f41e7 612-619
+cmd/vmm-helper/network_policy.go
+  s_33fa39fe0c8a8f::t_a7ff57ef592c2a 379
+docs/guides/egress.md
+  s_33fa39fe0c8a8f::t_98cda4cd095d4c 15-18,202-227,236-239
+docs/reference/cli.md
+  s_33fa39fe0c8a8f::t_24feb0b93ce0b5 18
+docs/reference/configuration.md
+  s_33fa39fe0c8a8f::t_9b9a25becb0f6d 463
+internal/nodeagent/data.go
+  s_33fa39fe0c8a8f::t_72215340193f3d 30
+internal/nodeagent/wire.go
+  s_33fa39fe0c8a8f::t_f4840311e5af32 119,124,138-139,199
+operations/diagnostics.md
+  s_33fa39fe0c8a8f::t_0ddd6a19eb445e 23-24,177-207
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "92e35687027c0e5290dbb817d588877cf77ac082",
+  "prompts": {},
+  "sessions": {
+    "s_33fa39fe0c8a8f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-54ab-7783-b2d4-445205d706ac",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_5c82aac64de1f1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c42b-0ba6-76fa-a79c-e03866322801",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

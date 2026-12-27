@@ -1,0 +1,39 @@
+validation/node-policy/install_profile.py
+  s_c745705dfc9954::t_de4fd654951f0a 1-30,32-35,37-50,52-99,101,103-197,199-203,210-240,245-277,293-320,322-324,326-429,431-434,436-449,451-478
+  s_c745705dfc9954::t_af781a26f2df86 243-244
+  s_c745705dfc9954::t_f52aedee237f25 36,51,100,102,198,204-209,241-242
+  s_c745705dfc9954::t_b6c4b4856b8307 278-292,321,325,430,435,450
+  s_c745705dfc9954::t_41526129b0c2cc 31
+validation/node-policy/test_install_profile.py
+  s_c745705dfc9954::t_a9b20445f1501b 1-3,6-24,29-39,41-49,51-178,192-236,238-344,346-350,353-363,368-375,377-384,386,388-407
+  s_c745705dfc9954::t_8efc73d5fd6c48 366-367,387
+  s_874ed7fdda9c83::t_325b43b2d63abb 4-5
+  s_c745705dfc9954::t_422c9b2273b6dc 179-191
+  s_c745705dfc9954::t_2a1210983981c8 25-28,40,50,237,345,351-352,364-365,376,385
+operations/node-policy.md
+  s_874ed7fdda9c83::t_2709fbbf64e417 131-136
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "39ec634343ef40216602dffbff087ba8d284d464",
+  "prompts": {},
+  "sessions": {
+    "s_874ed7fdda9c83": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e26-930d-7586-93b7-a9760d2cc033",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_c745705dfc9954": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16e2a-9caf-71dc-8a8b-4379214cea22",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

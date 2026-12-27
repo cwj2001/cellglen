@@ -1,0 +1,100 @@
+internal/nodeagent/checkpoint_schema.go
+  s_0c6a7c167998f7::t_9213da4173068a 10-13,16-17,76,92,108,115,118-119,130,137-138,144,147-148,152,155-162,165-168,171,173,177
+  s_0c6a7c167998f7::t_b01ffcd4877024 170
+internal/nodeagent/checkpoint_schema_test.go
+  s_0c6a7c167998f7::t_0204ed57791593 10,33-34,36,39-41,43-44,46-47,49-54,58-61,63-89,92-94,96-118
+  s_0c6a7c167998f7::t_d2027dcaf2d2ef 14-15,18-20,22-23,25-29
+  s_0c6a7c167998f7::t_6979e92819b26e 35,62,95
+  s_0c6a7c167998f7::t_7d53749710672b 119-125,128,153
+internal/nodeagent/journal.go
+  s_0c6a7c167998f7::t_988aed3f25ef5a 76-78,97,105-114,141
+  s_0c6a7c167998f7::t_bb7411d18e94d8 91
+  s_0c6a7c167998f7::t_ff15e5ef76818e 96
+  s_0c6a7c167998f7::t_a9f8ea1e34972f 100
+internal/nodeagent/original_codec_test.go
+  s_0c6a7c167998f7::t_6e9b938d50f49d 21-23,27,29-30,32-33,35-36,40-43,46
+  s_0c6a7c167998f7::t_8cc6db6ea18bd0 39
+  s_0c6a7c167998f7::t_97b6914b60628b 37,47
+docs/concepts/lifecycle.md
+  s_fdb61a8c3594c9::t_48c88b3141f98d 112
+docs/guides/application-http.md
+  s_fdb61a8c3594c9::t_0714fad7a86f2e 116
+docs/guides/checkpoints.md
+  s_fdb61a8c3594c9::t_43813126064131 55,401
+docs/operations/upgrades.md
+  s_fdb61a8c3594c9::t_dd6223a5be1071 18
+docs/reference/compatibility.md
+  s_fdb61a8c3594c9::t_3a3f296ca72f92 53
+internal/nodeagent/create_result_test.go
+  s_0c6a7c167998f7::t_d60168d50b4ae0 513,531,534,536,538,541,543,548
+internal/nodeagent/envd_codec_test.go
+  s_0c6a7c167998f7::t_8fa979f0960b26 187-200
+internal/nodeagent/persisted_codec.go
+  s_0c6a7c167998f7::t_aaba4830499e28 27,35,40,51,54-60,62,74,83,111,115-117,119,122,133,136,140-142,144,147,151,157
+internal/nodeagent/ports_persistence_test.go
+  s_0c6a7c167998f7::t_e5061e2c4e4b9c 9,163-165,176,227-229,231,233,235-238
+internal/nodeagent/remote_suspension_codec.go
+  s_0c6a7c167998f7::t_5eb7a62eaad4ab 101
+internal/nodeagent/remote_suspension_codec_test.go
+  s_0c6a7c167998f7::t_4bfa874582060e 69-70,83,601,673-674,684,693-694,706
+operations/README.md
+  s_fdb61a8c3594c9::t_7467a10516d941 134
+operations/envd-version-contract.md
+  s_fdb61a8c3594c9::t_d42f0792109f13 57
+internal/nodeagent/checkpoint_custody.go
+  s_0c6a7c167998f7::t_2ca4baa97b22ad 26,53
+internal/nodeagent/checkpoint_import.go
+  s_0c6a7c167998f7::t_10635c46e3d23b 100
+internal/nodeagent/checkpoint_publish.go
+  s_0c6a7c167998f7::t_ec95bd06e6f0c6 38
+internal/nodeagent/checkpoint_receipt.go
+  s_0c6a7c167998f7::t_039657b6e0bdff 79-80
+internal/nodeagent/checkpoint_witness.go
+  s_0c6a7c167998f7::t_9094c4fbd90c3c 24
+internal/nodeagent/completion_lifetime.go
+  s_0c6a7c167998f7::t_90f42fcf9db7d0 58
+internal/nodeagent/create_result.go
+  s_0c6a7c167998f7::t_d0d11ad2d386c8 114,120,195
+internal/nodeagent/data_client_test.go
+  s_0c6a7c167998f7::t_bd74880b911a09 60
+internal/nodeagent/diagnostics_test.go
+  s_0c6a7c167998f7::t_658c2ebebda34e 357-361,401,551
+internal/nodeagent/envd_observation.go
+  s_0c6a7c167998f7::t_ddc70dd2a72f5e 16-17,80,242,244,246-248
+internal/nodeagent/fork_codec.go
+  s_0c6a7c167998f7::t_2e932a509220cf 27,30,39
+internal/nodeagent/management_ingestion_test.go
+  s_0c6a7c167998f7::t_6662e8d9c87495 59-60,63-65,99
+internal/nodeagent/remote_suspension.go
+  s_0c6a7c167998f7::t_4613b6d6b5df2e 122,138
+internal/nodeagent/storage_binding_test.go
+  s_0c6a7c167998f7::t_a70e8cae74d5f4 122
+internal/nodeagent/suspension_backing_ownership.go
+  s_0c6a7c167998f7::t_1f0a4b7a7bb4b5 14
+internal/nodeagent/wire.go
+  s_0c6a7c167998f7::t_0ccc20798ae394 45
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0a8f8559e9e64bce5b6abc703d0a251637718c9a",
+  "prompts": {},
+  "sessions": {
+    "s_0c6a7c167998f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bb5f-0c9c-76fc-86d9-cecb91f1e86e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

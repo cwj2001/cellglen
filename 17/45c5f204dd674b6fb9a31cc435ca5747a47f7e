@@ -1,0 +1,30 @@
+internal/egress/compile_test.go
+  s_eb97da99c3e504::t_3c71be155dc9b0 176-192
+internal/egress/policy_test.go
+  s_eb97da99c3e504::t_bbf722dc1aa5e3 333-346
+  s_eb97da99c3e504::t_e02cac585eac23 347-365
+docs/guides/egress.md
+  s_eb97da99c3e504::t_4e284de3c9b1ee 109-113,140-142
+internal/egress/policy.go
+  s_eb97da99c3e504::t_57c275953678b2 209-216
+  s_eb97da99c3e504::t_16ff75331d1cdb 217-222,393-399,458-465
+internal/egress/compile.go
+  s_eb97da99c3e504::t_6b6bc7e3a30012 199
+  s_eb97da99c3e504::t_7c5cceb9d4d834 110-113,147
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1745c5f204dd674b6fb9a31cc435ca5747a47f7e",
+  "prompts": {},
+  "sessions": {
+    "s_eb97da99c3e504": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c471-2c12-75ed-9fcf-56e179eaeda2",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

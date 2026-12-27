@@ -1,0 +1,29 @@
+operations/README.md
+  s_a850531b1e38e4::t_a213b17fdaddd2 91-97
+cmd/vmm-helper/main_test.go
+  s_a850531b1e38e4::t_b63576e71ba108 4,75-117
+  s_a850531b1e38e4::t_d91e3822f3a038 118
+internal/worker/fc_startup_test.go
+  s_a850531b1e38e4::t_d27000f831cdc8 118-128,130-157
+  s_a850531b1e38e4::t_8e7ee9b3c3678b 129
+cmd/vmm-helper/main.go
+  s_a850531b1e38e4::t_cd9d97ecedb4d1 101-134,148-153,155-156,159-162
+internal/worker/fc_engine.go
+  s_a850531b1e38e4::t_a85b529687b149 88,90,92-96,556-576
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a237a11a5afbe41546dd0f0fd4ce3292e57a882d",
+  "prompts": {},
+  "sessions": {
+    "s_a850531b1e38e4": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bec8-c963-7662-872e-2a3e20044ebf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

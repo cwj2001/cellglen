@@ -1,0 +1,19 @@
+.github/workflows/regression.yml
+  s_763129433cbffb::t_5da2f29a7f1217 56,61-62
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "818949c4ebeb9cc41a8ede3c3a3e2d400a1f6961",
+  "prompts": {},
+  "sessions": {
+    "s_763129433cbffb": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a24-423e-74d6-9066-896810b0aaa3",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

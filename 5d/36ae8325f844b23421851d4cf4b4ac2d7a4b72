@@ -1,0 +1,23 @@
+internal/envd/sharedfs_test.go
+  s_24b6006ea1a237::t_3bde46e518345e 429-461
+internal/sharedfs/server_linux.go
+  s_24b6006ea1a237::t_18dd08befa1dd1 54,175-179,197,210-212,216,231,234-237,243-246,256-260,262,284,435,477,565-580,591,682-724,730-732,759,772,795
+internal/sharedfs/symlink.go
+  s_24b6006ea1a237::t_472bfddda704d3 8-10,22,27,35
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5d36ae8325f844b23421851d4cf4b4ac2d7a4b72",
+  "prompts": {},
+  "sessions": {
+    "s_24b6006ea1a237": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "0f88cb89-ffd6-46bf-bd6c-488a4c5c6c5d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

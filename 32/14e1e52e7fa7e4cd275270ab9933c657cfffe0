@@ -1,0 +1,46 @@
+internal/worker/resident_control_linux.go
+  s_1e1327e6e5fb99::t_baa0ab8d7f3c1e 38-39,41-53,73,76-79,100-112,119-126,224
+  s_1e1327e6e5fb99::t_4d1a29c6ab00d5 113-118,129
+  s_1e1327e6e5fb99::t_667f76ab69a4cd 127-128
+internal/worker/resident_receipt_writers_linux_test.go
+  s_1e1327e6e5fb99::t_65f3bef17b15e2 1-166
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_419c3ee025972d 4505
+  s_1e1327e6e5fb99::t_2a23dcb18cb136 4501-4504,4517-4554
+internal/worker/resident_receipt_guard_linux_test.go
+  s_1e1327e6e5fb99::t_136bf787476ea7 21-25,537-577,625
+  s_1e1327e6e5fb99::t_084fe34ec84f59 53-55
+  s_1e1327e6e5fb99::t_493e005dd98871 397-536,640-641
+  s_1e1327e6e5fb99::t_4a86a768404199 1-20,29-52,58-122
+  s_1e1327e6e5fb99::t_d588f564389a7f 123-252
+  s_1e1327e6e5fb99::t_7fb9912115d961 253-396
+  s_1e1327e6e5fb99::t_009ba02c496fe5 584-592,608-609,630-632,634,637-639
+  s_1e1327e6e5fb99::t_52f6c3b7e3d6c7 56-57
+  s_1e1327e6e5fb99::t_fe14d372491a2c 26-28,578-583,593-607,610-624,626-629,633,635-636
+internal/worker/resources.go
+  s_1e1327e6e5fb99::t_52a297a6292f09 85,370,483,539,569,647
+internal/worker/resident_receipt_guard.go
+  s_1e1327e6e5fb99::t_0b52b745ecb660 1-176
+internal/worker/lifecycle.go
+  s_1e1327e6e5fb99::t_20c0906c2f8c18 510
+internal/worker/suspension.go
+  s_1e1327e6e5fb99::t_955bd4d273051f 213,218-236,238,246-258,328,394,419,447,632
+internal/worker/suspension_test.go
+  s_1e1327e6e5fb99::t_f6e225f0511a7b 213,244,790
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3214e1e52e7fa7e4cd275270ab9933c657cfffe0",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
