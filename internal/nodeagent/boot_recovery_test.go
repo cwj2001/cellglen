@@ -5,21 +5,27 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
+	"github.com/mattn/go-sqlite3"
 )
 
 type bootRecoveryEngine struct {
 	*volumeEngine
 	resources *worker.NodeResources
+	removed   atomic.Int32
 }
 
 func (e *bootRecoveryEngine) Remove(ctx context.Context, i core.Instance) error {
@@ -29,7 +35,18 @@ func (e *bootRecoveryEngine) Remove(ctx context.Context, i core.Instance) error 
 	if err := os.RemoveAll(filepath.Join(e.cfg.Home, "vms", i.ID)); err != nil {
 		return err
 	}
-	return e.resources.ConfirmAbsent(i.ID, e.cfg.Home)
+	if err := e.resources.ConfirmAbsent(i.ID, e.cfg.Home); err != nil {
+		return err
+	}
+	e.removed.Add(1)
+	return nil
+}
+
+func (e *bootRecoveryEngine) ForgetSuspension(_ context.Context, i core.Instance) error {
+	e.mu.Lock()
+	delete(e.completed, i.ID)
+	e.mu.Unlock()
+	return nil
 }
 
 func TestBootIDChangeReclaimsVolatilePreservesHibernatedAndVerifiesUnfenced(t *testing.T) {
@@ -119,13 +136,7 @@ func TestBootIDChangeReclaimsVolatilePreservesHibernatedAndVerifiesUnfenced(t *t
 	}
 	// Retain an interrupted operation in the journal, and let the simulated
 	// kernel reboot destroy guests but leave files and physical charges intact.
-	unfinished := command{Operation: "refresh", ID: running.ID, Key: "refresh:interrupted-at-reboot"}
-	intent, err := json.Marshal(unfinished)
-	mustOK(t, err)
-	_, err = h.agent.journal.db.ExecContext(ctx, "INSERT INTO operations(key,sid,digest,phase) VALUES(?,?,?,'pending')", unfinished.Key, running.ID, digest(unfinished))
-	mustOK(t, err)
-	_, err = h.agent.journal.db.ExecContext(ctx, "INSERT INTO intents(key,payload) VALUES(?,?)", unfinished.Key, intent)
-	mustOK(t, err)
+	unfinished := recordInterruptedBootRefresh(t, h.agent, running.ID)
 	before := objects.puts.Load()
 	h.stop()
 	mustOK(t, resources.Close())
@@ -208,6 +219,197 @@ func TestBootIDChangeReclaimsVolatilePreservesHibernatedAndVerifiesUnfenced(t *t
 	mustOK(t, err)
 	if len(ids) != 0 {
 		t.Fatalf("explicit fence after reboot left a resumed VM: %v", ids)
+	}
+}
+
+func recordInterruptedBootRefresh(t *testing.T, a *Agent, id string) command {
+	t.Helper()
+	q := command{Operation: "refresh", ID: id, Key: "refresh:interrupted-at-reboot"}
+	intent, err := json.Marshal(q)
+	mustOK(t, err)
+	_, err = a.journal.db.ExecContext(t.Context(), "INSERT INTO operations(key,sid,digest,phase) VALUES(?,?,?,'pending')", q.Key, id, digestPayload(intent))
+	mustOK(t, err)
+	_, err = a.journal.db.ExecContext(t.Context(), "INSERT INTO intents(key,payload) VALUES(?,?)", q.Key, intent)
+	mustOK(t, err)
+	return q
+}
+
+func TestBootIDChangeSettlesAdmittedUnexpectedExit(t *testing.T) {
+	for _, name := range []string{"admitted", "admission-full"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			h, base := fenceTestHarness(t)
+			e := &bootRecoveryEngine{volumeEngine: base, resources: h.resources}
+			manager, catalog, objects := fenceTestObjectVolumes(t, nil, "work")
+			h.cfg.Volumes = &VolumeNodeConfig{Manager: manager}
+			checkpoints := checkpointS3(t)
+			h.cfg.CheckpointStore = &checkpoints.config
+			bootID := "abcdef00-1234-4123-8123-123456789abc"
+			h.cfg.BootIDReader = func() (string, error) { return bootID, nil }
+			s := startRemoteSuspensionHarness(t, h, e, true)
+			waitBalloonCapacity(t, h.agent)
+
+			req := h.request()
+			req.Volumes = []VolumeAttachmentRequest{{VolumeID: "work"}}
+			i, err := s.Create(ctx, req)
+			mustOK(t, err)
+			lifecycle := s.(SuspensionService)
+			_, err = lifecycle.Suspend(ctx, i.ID, "resident", "before-exit")
+			mustOK(t, err)
+			_, err = lifecycle.Resume(ctx, i.ID, "before-exit")
+			mustOK(t, err)
+			e.mu.Lock()
+			_, hasWitness := e.completed[i.ID]
+			e.mu.Unlock()
+			if !hasWitness {
+				t.Fatal("fixture did not leave suspension evidence")
+			}
+			disk := filepath.Join(e.cfg.Home, "vms", i.ID)
+			mustOK(t, os.MkdirAll(disk, 0700))
+			stage := e.drives[0].HostPath
+			writeVolumeMarker(t, stage, "unpublished before exit")
+			puts := objects.puts.Load()
+			receipt := checkpointstore.Receipt{Version: 1, ID: "boot-exit-checkpoint", ManifestSHA256: strings.Repeat("a", 64)}
+			mustOK(t, h.agent.checkpoints.PutPin(ctx, checkpointstore.Pin{
+				Version: 1, CheckpointID: receipt.ID, ManifestSHA256: receipt.ManifestSHA256,
+				SandboxID: i.ID, NodeID: h.cfg.ID, PinnedAt: time.Now().UTC(),
+			}))
+			mustOK(t, retainCheckpointPin(h.agent.journal.db, i.ID, receipt))
+			unfinished := recordInterruptedBootRefresh(t, h.agent, i.ID)
+
+			// The runtime is gone, but the pre-reboot process cannot complete
+			// native cleanup. In the full case it also cannot initially admit
+			// the canonical operation; only its crash-retry marker is durable.
+			e.mu.Lock()
+			delete(e.live, i.ID)
+			e.removeErr = true
+			e.mu.Unlock()
+			emergency := name == "admission-full"
+			if emergency {
+				h.agent.mu.Lock()
+				h.agent.journal.commitAdmission = func(tx *sql.Tx) error {
+					if err := tx.Rollback(); err != nil {
+						return err
+					}
+					return sqlite3.Error{Code: sqlite3.ErrFull}
+				}
+				h.agent.mu.Unlock()
+			}
+			remove := command{Operation: "remove", Key: "remove:" + i.ID, ID: i.ID}
+			obs, err := observedOOM(ctx, i)
+			mustOK(t, err)
+			out := h.agent.executeWithOptions(ctx, remove, executionOptions{exitInspector: &exitProbe{
+				inspect: func(context.Context, core.Instance) (worker.UnexpectedExitObservation, error) { return obs, nil },
+			}})
+			if !out.Pending {
+				t.Fatalf("fixture did not interrupt removal: %+v", out)
+			}
+			pendingExit, err := h.agent.pendingUnexpectedExit(ctx, i.ID)
+			mustOK(t, err)
+			if pendingExit == nil || pendingExit.Reason != obs.Reason || pendingExit.Run != obs.Run {
+				t.Fatalf("admission did not persist the exit observation: %+v", pendingExit)
+			}
+			var phase string
+			var cancelled, hasOperation, hasIntent bool
+			mustOK(t, h.agent.journal.reader().QueryRowContext(ctx, `SELECT phase,
+				EXISTS(SELECT 1 FROM cancellations WHERE id=bindings.id),
+				EXISTS(SELECT 1 FROM operations WHERE key=? AND phase='pending'),
+				EXISTS(SELECT 1 FROM intents WHERE key=?)
+				FROM bindings WHERE id=?`, remove.Key, remove.Key, i.ID).Scan(&phase, &cancelled, &hasOperation, &hasIntent))
+			if phase != "cancelling" || !cancelled || hasOperation == emergency || hasIntent == emergency {
+				t.Fatalf("wrong retry custody before reboot: phase=%q cancelled=%t operation=%t intent=%t", phase, cancelled, hasOperation, hasIntent)
+			}
+			checkAgentMetrics(t, h.agent.REDMetrics(), `cellglen_sandbox_unexpected_exits_total{reason="oom_killed"} 0`)
+
+			h.stop()
+			e.mu.Lock()
+			e.removeErr = false
+			e.mu.Unlock()
+			bootID = "abcdef01-1234-4123-8123-123456789abc"
+			events := filepath.Join(t.TempDir(), "events.jsonl")
+			h.cfg.EventSink = &EventSinkConfig{JSONLPath: events}
+			s = startRemoteSuspensionHarness(t, h, e, true)
+
+			var opPhase, dg string
+			var result, intent []byte
+			mustOK(t, h.agent.journal.reader().QueryRowContext(ctx, `SELECT b.phase,o.phase,o.digest,o.result,n.payload
+				FROM bindings b JOIN operations o ON o.sid=b.id JOIN intents n ON n.key=o.key
+				WHERE b.id=? AND o.key=?`, i.ID, remove.Key).Scan(&phase, &opPhase, &dg, &result, &intent))
+			success, err := json.Marshal(response{})
+			mustOK(t, err)
+			if _, ok := acceptedCommand(intent, dg, remove); !ok || phase != "removed" || opPhase != "done" || string(result) != string(success) {
+				t.Fatalf("boot did not settle the canonical removal: binding=%q operation=%q validIntent=%t result=%s", phase, opPhase, ok, result)
+			}
+			mustOK(t, h.agent.journal.reader().QueryRowContext(ctx, "SELECT phase,result FROM operations WHERE key=?", unfinished.Key).Scan(&opPhase, &result))
+			out = response{}
+			mustOK(t, json.Unmarshal(result, &out))
+			if opPhase != "done" || out.Code != "execution_failed" || !out.CleanupConfirmed {
+				t.Fatalf("boot did not fail unrelated unfinished work: phase=%q response=%+v", opPhase, out)
+			}
+			var retained bool
+			mustOK(t, h.agent.journal.reader().QueryRowContext(ctx, `SELECT
+				EXISTS(SELECT 1 FROM cancellations WHERE id=?)
+				OR EXISTS(SELECT 1 FROM deadlines WHERE id=?)
+				OR EXISTS(SELECT 1 FROM authority WHERE key IN (?,?,?))`,
+				i.ID, i.ID, unexpectedExitKey+i.ID, "suspension:"+i.ID, checkpointPinKey+i.ID).Scan(&retained))
+			e.mu.Lock()
+			_, hasWitness = e.completed[i.ID]
+			e.mu.Unlock()
+			pinned, err := h.agent.checkpoints.HasPin(ctx, receipt.ID, i.ID)
+			mustOK(t, err)
+			if retained || hasWitness || pinned {
+				t.Fatalf("reboot left exit custody: journal=%t witness=%t checkpoint pin=%t", retained, hasWitness, pinned)
+			}
+			for _, path := range []string{stage, disk} {
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("reboot retained crash artifact: %v", err)
+				}
+			}
+			if _, err := catalog.GetAttachment(ctx, "work", i.ID); !errors.Is(err, volumes.ErrAttachmentNotFound) || objects.puts.Load() != puts {
+				t.Fatalf("reboot did not abort and detach dirty volume: %v, puts=%d", err, objects.puts.Load()-puts)
+			}
+			if _, err := s.Instance(ctx, i.ID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("reboot retained the removed sandbox: %v", err)
+			}
+			mustOK(t, s.Remove(ctx, i.ID))
+			checkAgentMetrics(t, h.agent.REDMetrics(), `cellglen_sandbox_unexpected_exits_total{reason="oom_killed"} 1`)
+			h.stop()
+
+			// A process restart on the new boot must replay the settlement,
+			// not reclaim the same sandbox or publish its attribution again.
+			s = startRemoteSuspensionHarness(t, h, e, true)
+			mustOK(t, s.Remove(ctx, i.ID))
+			if calls := e.removed.Load(); calls != 1 {
+				t.Fatalf("remove replay repeated native cleanup: %d", calls)
+			}
+			checkAgentMetrics(t, h.agent.REDMetrics(), `cellglen_sandbox_unexpected_exits_total{reason="oom_killed"} 0`)
+			h.stop()
+			file, err := os.Open(events)
+			mustOK(t, err)
+			defer file.Close()
+			decoder := json.NewDecoder(file)
+			var terminated int
+			for {
+				var event observability.RuntimeEvent
+				err := decoder.Decode(&event)
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				mustOK(t, err)
+				switch event.Type {
+				case observability.EventSandboxDeleted:
+					t.Fatal("unexpected exit replay emitted an ordinary deletion")
+				case observability.EventSandboxTerminated:
+					if event.SandboxID != i.ID || event.Reason != obs.Reason || event.OOMKilled != obs.OOMKilled {
+						t.Fatalf("wrong persisted exit attribution: %+v", event)
+					}
+					terminated++
+				}
+			}
+			if terminated != 1 {
+				t.Fatalf("expected one terminal observation across reboot and replay, got %d", terminated)
+			}
+		})
 	}
 }
 

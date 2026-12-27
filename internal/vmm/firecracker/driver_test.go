@@ -485,6 +485,51 @@ func TestResumeUsesHelperCustody(t *testing.T) {
 	}
 }
 
+func TestBootDistinguishesSpawnACKLossFromRejection(t *testing.T) {
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
+	for _, tc := range []struct {
+		name   string
+		result mockRPCResult
+		lost   bool
+	}{
+		{"disconnected", mockRPCResult{drop: true}, true},
+		{"legacy-error", mockRPCResult{resp: HelperRPCResponse{Error: SpawnRejectionProof}}, true},
+		{"proven-rejection", mockRPCResult{resp: HelperRPCResponse{Error: "spawn refused"}, output: []byte(SpawnRejectionProof)}, false},
+		{"incomplete", mockRPCResult{resp: HelperRPCResponse{OK: true}, output: []byte(`{"PID":123}`)}, true},
+		{"partial-json", mockRPCResult{resp: HelperRPCResponse{OK: true}, output: []byte(`{"PID":123,"StartTicks":456`)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _, disk, _ := uffdRestoreFixture(t)
+			daemon, calls := startMockHelperDaemon(t, func(req HelperRPCRequest, _ []byte) mockRPCResult {
+				if req.Verb != "spawn" {
+					t.Errorf("spawn failure reached %s", req.Verb)
+				}
+				return tc.result
+			})
+			t.Setenv(HelperDaemonSocketEnv, daemon)
+			run, err := d.Boot(t.Context(), "vm", Machine{VCPUs: 1, MemoryMiB: 64}, disk, Network{Namespace: "cgvm-7"}, Placement{}, "")
+			if err == nil || SpawnACKLost(err) != tc.lost || run != (RunIdentity{}) || calls.Load() != 1 {
+				t.Fatalf("spawn failure: identity=%+v calls=%d lost=%t error=%v", run, calls.Load(), SpawnACKLost(err), err)
+			}
+		})
+	}
+	t.Run("daemon-unreachable", func(t *testing.T) {
+		d, _, disk, _ := uffdRestoreFixture(t)
+		t.Setenv(HelperDaemonSocketEnv, filepath.Join(t.TempDir(), "absent.sock"))
+		if run, err := d.Boot(t.Context(), "vm", Machine{VCPUs: 1, MemoryMiB: 64}, disk, Network{Namespace: "cgvm-7"}, Placement{}, ""); err == nil || SpawnACKLost(err) || run != (RunIdentity{}) {
+			t.Fatalf("undispatched daemon call: run=%+v error=%v", run, err)
+		}
+	})
+	t.Run("sudo-not-started", func(t *testing.T) {
+		d, _, disk, _ := uffdRestoreFixture(t)
+		t.Setenv(HelperDaemonSocketEnv, "off")
+		t.Setenv("PATH", t.TempDir())
+		if run, err := d.Boot(t.Context(), "vm", Machine{VCPUs: 1, MemoryMiB: 64}, disk, Network{Namespace: "cgvm-7"}, Placement{}, ""); err == nil || SpawnACKLost(err) || run != (RunIdentity{}) {
+			t.Fatalf("undispatched sudo call: run=%+v error=%v", run, err)
+		}
+	})
+}
+
 func TestSharedFSBootUsesSlotVsockInBothNetworkModes(t *testing.T) {
 	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
 	for _, airGapped := range []bool{false, true} {

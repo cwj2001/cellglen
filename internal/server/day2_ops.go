@@ -355,7 +355,7 @@ func (h *Day2OpsHandler) recordDrainProgress(progress DrainProgressEvent) {
 	case progress.Action == DrainActionHibernateRemote:
 		ev.Kind = observability.EventSandboxRemoteHibernated
 	case progress.Action == DrainActionTerminate:
-		ev.Kind = observability.EventSandboxTerminated
+		ev.Kind = string(observability.EventSandboxTerminated)
 	case progress.Action == DrainActionSkip:
 		ev.Kind = "sandbox.drain.skipped"
 	}

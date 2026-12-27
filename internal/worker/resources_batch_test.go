@@ -359,12 +359,24 @@ func TestBatchRegistrationReservesIdentityThroughValidationAndCommit(t *testing.
 		}
 		release()
 		fcMust(t, <-done)
-		if err := second.Register(id, "/pinned/native"); err == nil {
+		if !n.NativeCustodyUnknown(second.sid) {
+			t.Fatal("duplicate registration did not fence the rejected claim")
+		}
+		third := acquireResource(t, n, "third", 50, 1<<20)
+		fcMust(t, third.BeginNative())
+		if err := third.Register(id, "/pinned/native"); err == nil {
 			t.Fatal("committed registration released its CPU identity too early")
 		}
 		fcMust(t, first.Finish(true, true))
-		fcMust(t, second.Register(id, "/pinned/native"))
-		fcMust(t, second.Finish(true, true))
+		if err := second.Register(id, "/pinned/native"); !errors.Is(err, errIndeterminateCustody) {
+			t.Fatalf("rejected claim reused an identity after its release: %v", err)
+		}
+		fcMust(t, second.Finish(true, false))
+		fcMust(t, third.Finish(true, false))
+		next := acquireResource(t, n, "next", 50, 1<<20)
+		fcMust(t, next.BeginNative())
+		fcMust(t, next.Register(id, "/pinned/native"))
+		fcMust(t, next.Finish(true, true))
 		if breakdown := trace.Breakdown(); breakdown["count/sqlite/batches"] != 4 || breakdown["count/sqlite/batch_ops"] != 4 {
 			t.Fatalf("acquire/native intent/register/settle trace missing: %v", breakdown)
 		}

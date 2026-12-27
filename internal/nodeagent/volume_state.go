@@ -61,7 +61,7 @@ func (state *volumeState) unlock(id string, entry *volumeEntry) {
 	state.mu.Lock()
 	entry.summary = entry.set.summary()
 	entry.users--
-	if entry.users == 0 && len(entry.set.bindings) == 0 {
+	if entry.users == 0 && len(entry.set.bindings) == 0 && !entry.set.cleanupPending {
 		delete(state.byID, id)
 	}
 	state.mu.Unlock()

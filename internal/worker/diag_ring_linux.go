@@ -16,23 +16,19 @@ import (
 )
 
 func (r *RuntimeCPURun) oomKilled(receipt RuntimeCPUReceipt) bool {
-	pinned, err := r.pinSandboxCgroup(receipt)
-	if err != nil || pinned == nil {
+	// Unlike periodic telemetry, this is the last chance to read the group.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.draining || r.receipt != receipt || !receipt.Configured || r.verify() != nil {
 		return false
 	}
-	defer pinned.root.Close()
-	defer pinned.child.Close()
-	if pinned.verify() != nil {
-		return false
-	}
-	kills, ok := memoryCounter(pinned.child, "memory.events", "oom_kill")
+	kills, ok := memoryCounter(r.child, "memory.events", "oom_kill")
 	return ok && kills != 0
 }
 
-func (f *Firecracker) readVMLogs(ctx context.Context, id string, stopping bool) diagnostics.SandboxLogs {
-	logs := diagnostics.SandboxLogs{SandboxID: id}
-	if !identifier.MatchString(id) || f.jailStateDir == "" {
-		return logs
+func (f *Firecracker) openVMSerial(id string) (*os.File, os.FileInfo) {
+	if f.jailStateDir == "" {
+		return nil, nil
 	}
 	// Pin one run's serial inode across the status and tail reads. The jail
 	// only grants traversal to the node, not permission to list the directory.
@@ -42,31 +38,64 @@ func (f *Firecracker) readVMLogs(ctx context.Context, id string, stopping bool) 
 		Resolve: unix.RESOLVE_NO_SYMLINKS,
 	})
 	if err != nil {
-		return logs
+		return nil, nil
 	}
 	file := os.NewFile(uintptr(fd), path)
-	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return logs
+		file.Close()
+		return nil, nil
 	}
-	if status, at, ok := firecracker.VMExit(file); ok {
-		switch {
-		case status.Signaled():
-			logs.Exit = &diagnostics.VMExit{Timestamp: at, Signal: int(status.Signal()), Reason: "signaled"}
-		case status.Exited():
-			logs.Exit = &diagnostics.VMExit{Timestamp: at, ExitCode: new(status.ExitStatus()), Reason: "exited"}
+	return file, info
+}
+
+func (f *Firecracker) readVMExitMetadata(ctx context.Context, id string) *diagnostics.VMExit {
+	file, _ := f.openVMSerial(id)
+	if file != nil {
+		defer file.Close()
+	}
+	return f.vmExit(ctx, id, file)
+}
+
+func (f *Firecracker) vmExit(ctx context.Context, id string, file *os.File) *diagnostics.VMExit {
+	var exit *diagnostics.VMExit
+	if file != nil {
+		if status, at, ok := firecracker.VMExit(file); ok {
+			switch {
+			case status.Signaled():
+				exit = &diagnostics.VMExit{Timestamp: at, Signal: int(status.Signal()), Reason: "signaled"}
+			case status.Exited():
+				exit = &diagnostics.VMExit{Timestamp: at, ExitCode: new(status.ExitStatus()), Reason: "exited"}
+			}
 		}
 	}
+	if f.w != nil {
+		run, receipt, _ := f.w.resources.sandboxRunBlocking(ctx, id, f.w.config.Home)
+		if run != nil && run.oomKilled(receipt) {
+			if exit == nil {
+				exit = &diagnostics.VMExit{Timestamp: time.Now().UTC()}
+			}
+			exit.OOMKilled, exit.Reason = true, "oom_killed"
+		}
+	}
+	return exit
+}
+
+func (f *Firecracker) readVMLogs(ctx context.Context, id string, stopping bool) vmLogRecord {
+	logs := vmLogRecord{SandboxLogs: diagnostics.SandboxLogs{SandboxID: id}}
+	if !identifier.MatchString(id) {
+		return logs
+	}
+	file, info := f.openVMSerial(id)
+	logs.Exit = f.vmExit(ctx, id, file)
+	if file == nil {
+		return logs
+	}
+	defer file.Close()
 	if stopping && logs.Exit == nil {
 		logs.Exit = &diagnostics.VMExit{Timestamp: time.Now().UTC(), Reason: "stopped"}
 	}
-	if logs.Exit != nil && f.w != nil {
-		run, receipt, _ := f.w.resources.sandboxRun(ctx, id, f.w.config.Home)
-		if run != nil && run.oomKilled(receipt) {
-			logs.Exit.OOMKilled, logs.Exit.Reason = true, "oom_killed"
-		}
-	}
+	logs.serial = info
 	logs.SerialAt = info.ModTime().UTC()
 	raw := make([]byte, min(diagnostics.MaxSerialBytes, info.Size()))
 	if _, err := file.ReadAt(raw, info.Size()-int64(len(raw))); err != nil {

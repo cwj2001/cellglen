@@ -244,6 +244,12 @@ func TestClientRejectsInvalidPeerResponse(t *testing.T) {
 		{"null disposition", func(b []byte) []byte {
 			return bytes.Replace(b, []byte(`{`), []byte(`{"cleanupComplete":null,`), 1)
 		}},
+		{"null custody", func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`{`), []byte(`{"custodyUnknown":null,`), 1)
+		}},
+		{"successful unknown custody", func(b []byte) []byte {
+			return bytes.Replace(b, []byte(`{`), []byte(`{"custodyUnknown":true,`), 1)
+		}},
 		{"known field type", func(b []byte) []byte {
 			return bytes.Replace(b, []byte(`"heartbeat":`), []byte(`"heartbeat":false,"unknown":`), 1)
 		}},

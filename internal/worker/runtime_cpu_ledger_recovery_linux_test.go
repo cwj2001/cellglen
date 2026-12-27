@@ -83,6 +83,46 @@ func runtimeCPULockLedger(t *testing.T, n *NodeResources, mode string) func() {
 	return func() { fcMust(t, tx.Rollback()) }
 }
 
+func TestRuntimeCPURecoveryScanFailureCannotReopenOnWriterProbe(t *testing.T) {
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	runtimeCPUEnrollSQL(t, n)
+	runtimeCPUSQLReservation(t, n, "interrupted")
+	runtimeCPUSQLIntent(t, n, "interrupted")
+	_, err := n.db.Exec("UPDATE resident SET charged=bytes/4, phase='native-starting' WHERE sid='interrupted'")
+	fcMust(t, err)
+	n.committed = 256 << 20
+	prepareRuntimeCPURecoveryProbe(t, n)
+
+	// An exclusive writer in rollback mode blocks even the initial run scan.
+	var mode string
+	fcMust(t, n.db.QueryRow("PRAGMA journal_mode=DELETE").Scan(&mode))
+	unlock := runtimeCPULockLedger(t, n, "exclusive")
+	n.recoverRuntimeCPUCustody()
+	unlock()
+	if !isSQLiteContentionError(n.ledgerErr) || n.ledgerErrRecoverable {
+		t.Fatalf("incomplete recovery was not latched: err=%v recoverable=%t", n.ledgerErr, n.ledgerErrRecoverable)
+	}
+	n.observeSample()
+	requireLedgerAdmissionFenced(t, n)
+	if !isSQLiteContentionError(n.ledgerErr) || n.ledgerErrRecoverable || n.observeLedgerErr != nil {
+		t.Fatalf("healthy probe cleared failed run recovery: ledger=%v probe=%v", n.ledgerErr, n.observeLedgerErr)
+	}
+}
+
+func TestRuntimeCPURecoveryFencesOrphanedRun(t *testing.T) {
+	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
+	runtimeCPUEnrollSQL(t, n)
+	runtimeCPUSQLReservation(t, n, "orphan")
+	runtimeCPUSQLIntent(t, n, "orphan")
+	_, err := n.db.Exec("PRAGMA foreign_keys=OFF; DELETE FROM resident; PRAGMA foreign_keys=ON")
+	fcMust(t, err)
+	n.committed = 0
+	n.recoverRuntimeCPUCustody()
+	if !n.NativeCustodyUnknown("orphan") || !errors.Is(n.ledgerErr, sql.ErrNoRows) || n.ledgerErrRecoverable {
+		t.Fatalf("orphaned receipt did not reach custody recovery: %v", n.ledgerErr)
+	}
+}
+
 func TestRuntimeCPUFailedWeightRetriesOnlyUnknownCharge(t *testing.T) {
 	for _, full := range []bool{true, false} {
 		name := "busy"
@@ -140,6 +180,110 @@ func TestRuntimeCPUFailedWeightRetriesOnlyUnknownCharge(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRuntimeCPUFailedWeightAndChargeReopen(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		cgroupOK, writerOK bool
+	}{
+		{"recovered", true, true},
+		{"charge write fails", true, false},
+		{"weight mismatch", false, true},
+		{"both still failing", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// An ordinary file retains the suffix of 1200 on the write of
+			// 100, so Finish fails on the actual post-write readback.
+			claim, run, child := runtimeCPUStartupTestClaim(t, 1200)
+			first := claim.node
+			first.reader = custodyRegistrationReader{numericReader()}
+			claim.nativeIntent, claim.startAttempted, claim.runtimeCPUOperation = true, true, run.Receipt().Spec.OperationID
+			birth := RunIdentity{PID: 1234, StartTicks: 42}
+			fcMust(t, claim.Register(birth, "/pinned/native"))
+			_, err := first.db.Exec(`CREATE TRIGGER reject_charge BEFORE UPDATE OF charged ON resident
+				WHEN NEW.charged=NEW.bytes BEGIN SELECT RAISE(ABORT,'charge unavailable'); END`)
+			fcMust(t, err)
+			err = claim.Finish(true, true)
+			if !errors.Is(err, errRuntimeCPUWeightMismatch) || !strings.Contains(err.Error(), "charge unavailable") || first.committed != claim.declaredMemory {
+				t.Fatalf("expected both settlement failures with full RAM retained: err=%v committed=%d", err, first.committed)
+			}
+			var phase, reason string
+			var pid, ticks, charged int64
+			query := "SELECT phase,reason,pid,start_ticks,charged FROM resident WHERE sid=?"
+			fcMust(t, first.db.QueryRow(query, claim.sid).Scan(&phase, &reason, &pid, &ticks, &charged))
+			if phase != "native-starting" || reason != startupCustodyPendingReason || pid != int64(birth.PID) || ticks != int64(birth.StartTicks) || charged != claim.memory || charged >= claim.declaredMemory {
+				t.Fatalf("lost registered interrupted startup: %s/%s birth=%d/%d charged=%d", phase, reason, pid, ticks, charged)
+			}
+			if tc.cgroupOK {
+				runtimeCPUTestWrite(t, child, "cpu.weight", "100\n")
+			}
+			if tc.writerOK {
+				_, err = first.db.Exec("DROP TRIGGER reject_charge")
+				fcMust(t, err)
+			}
+			n := reopenRuntimeCPUStartup(t, first, first.runtimeCPU.receipt, 1200)
+			fcMust(t, n.db.QueryRow(query, claim.sid).Scan(&phase, &reason, &pid, &ticks, &charged))
+			want := claim.memory
+			if tc.writerOK {
+				want = claim.declaredMemory
+			}
+			healthy := tc.cgroupOK && tc.writerOK
+			if charged != want || n.committed != claim.declaredMemory || n.ObserveCapacity(t.Context()).CommittedMemoryBytes != claim.declaredMemory ||
+				(n.ledgerErr == nil) != healthy || n.NativeCustodyUnknown(claim.sid) == healthy {
+				t.Fatalf("reopen weakened registered custody: charged=%d committed=%d fence=%v ledger=%v", charged, n.committed, n.indeterminateCustody, n.ledgerErr)
+			}
+			if !healthy {
+				requireLedgerAdmissionFenced(t, n)
+				if n.indeterminateCustody[claim.sid] != claim.declaredMemory || n.ledgerErrRecoverable {
+					t.Fatalf("failed recovery retained a partial or recoverable fence: %+v", n.Status())
+				}
+			} else if phase != "native-starting" || reason != startupCustodyPendingReason || !n.Admission(1000, 1<<30).Accepting {
+				t.Fatalf("charge repair changed the original startup or blocked admission: %s/%s %+v", phase, reason, n.Status())
+			}
+		})
+	}
+}
+
+func TestRuntimeCPUAsyncCustodyLossSurvivesClaimFinish(t *testing.T) {
+	claim, _, _ := runtimeCPURetirementClaim(t, true)
+	n := claim.node
+	cause := errors.New("guarded kill failed")
+	if err := n.markNativeCustodyUnknown(claim.sid, cause); !IsIndeterminateCustody(err) || !errors.Is(err, cause) {
+		t.Fatalf("lost guarded kill refusal: %v", err)
+	}
+	if err := claim.Finish(true, true); !IsIndeterminateCustody(err) {
+		t.Fatalf("finish allowed ready publication after custody loss: %v", err)
+	}
+	requireLedgerAdmissionFenced(t, n)
+	var charge int64
+	var reason, diskReason string
+	fcMust(t, n.db.QueryRow(`SELECT charged,r.reason,d.reason FROM resident r JOIN disk_resident d USING(sid)
+		WHERE sid=?`, claim.sid).Scan(&charge, &reason, &diskReason))
+	if !n.NativeCustodyUnknown(claim.sid) || n.ledgerErrRecoverable || !errors.Is(n.ledgerErr, cause) ||
+		n.committed != claim.declaredMemory || charge != n.committed || reason != runtimeCPUCustodyUnknownReason || diskReason != reason {
+		t.Fatalf("finish weakened runtimeCPU custody: status=%+v charge=%d reasons=%s/%s", n.Status(), charge, reason, diskReason)
+	}
+}
+
+func TestRuntimeCPUUnknownWithoutClaimKeepsChargeOnWriteFailure(t *testing.T) {
+	claim, run, child := runtimeCPURetirementClaim(t, false)
+	n := claim.node
+	fcMust(t, claim.Finish(true, true))
+	fcMust(t, os.Rename(child, child+"-original"))
+	// Leave the independent reader available, but make even BEGIN fail on
+	// the writer. Retirement must use the debit authenticated with the owner.
+	n.readDB = n.db
+	withLedgerProbeFailure(t, &n.db, func() error { return sqlite3.Error{Code: sqlite3.ErrFull} }, func() {
+		for range 2 {
+			err := n.ConfirmAbsent(claim.sid, run.Receipt().Spec.Home)
+			writeErr, failed := errors.AsType[sqlite3.Error](err)
+			if !IsIndeterminateCustody(err) || !failed || writeErr.Code != sqlite3.ErrFull ||
+				n.indeterminateCustody[claim.sid] != claim.declaredMemory || n.committed != claim.declaredMemory {
+				t.Fatalf("lost or double counted RAM for an unverified resident: committed=%d fence=%v err=%v", n.committed, n.indeterminateCustody, err)
+			}
+		}
+	})
 }
 
 func TestRuntimeCPUBeginNativeTransientIntentCleansClaimAndReopens(t *testing.T) {

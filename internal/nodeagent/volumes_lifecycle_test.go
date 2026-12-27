@@ -3,6 +3,7 @@ package nodeagent
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -590,6 +591,79 @@ func TestVolumeRemoveRetriesFailedPublication(t *testing.T) {
 	}
 	if _, err := store.GetAttachment(ctx, drive.VolumeID, i.ID); !errors.Is(err, volumes.ErrAttachmentNotFound) {
 		t.Fatalf("committed lease was not detached: %v", err)
+	}
+}
+
+func TestVolumeCancellationRetriesReleasedSetCleanup(t *testing.T) {
+	for _, failure := range []string{"slots", "quota"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := t.Context()
+			const id, volumeID = "box", "work"
+			root := t.TempDir()
+			a, _, resources, _ := openDiskCheckpointTestAgent(t, root, 1<<20)
+			catalog, err := volumes.NewSQLiteStore(filepath.Join(root, "volumes.sqlite"))
+			mustOK(t, err)
+			t.Cleanup(func() { catalog.Close() })
+			driver, err := volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: filepath.Join(root, "images"), SkipFormat: true})
+			mustOK(t, err)
+			recorder := new(quiesceVolumeEngine)
+			backend := &quiesceVolumeBackend{Driver: driver, Store: catalog, engine: recorder}
+			manager, err := volumes.NewManager(volumes.ManagerConfig{Store: backend, Driver: backend})
+			mustOK(t, err)
+			_, err = manager.Create(ctx, volumes.VolumeSpec{ID: volumeID, Name: volumeID, SizeMiB: 1})
+			mustOK(t, err)
+			a.SetVolumeManager(manager)
+			drives, err := a.AttachSandboxVolumes(ctx, id, []VolumeAttachmentRequest{{VolumeID: volumeID}})
+			mustOK(t, err)
+			mustOK(t, a.reserveVolumeQuota(ctx, id, drives[0].SizeBytes, len(drives)))
+			set, unlock := a.lockVolumes(id)
+			err = a.saveVolumeSlots(ctx, id, set)
+			unlock()
+			mustOK(t, err)
+
+			db, trigger := a.journal.db, `BEFORE DELETE ON authority WHEN OLD.key='volume-slots:box'`
+			if failure == "quota" {
+				db, err = sql.Open("sqlite3", filepath.Join(root, "resources", "resources.sqlite")+"?_busy_timeout=1000")
+				mustOK(t, err)
+				t.Cleanup(func() { db.Close() })
+				trigger = `BEFORE DELETE ON disk_cache WHEN OLD.key='staging-volumes:box'`
+			}
+			_, err = db.Exec(`CREATE TRIGGER fail_volume_cleanup ` + trigger + ` BEGIN SELECT RAISE(ABORT, 'volume cleanup blocked'); END`)
+			mustOK(t, err)
+			_, err = a.releaseStoppedVolumes(ctx, id, volumeRelease{})
+			if err == nil || !strings.Contains(err.Error(), "volume cleanup blocked") {
+				t.Fatalf("expected cleanup to stay pending: %v", err)
+			}
+			if _, err := catalog.GetAttachment(ctx, volumeID, id); !errors.Is(err, volumes.ErrAttachmentNotFound) {
+				t.Fatalf("lease should already be detached: %v", err)
+			}
+			if _, err := os.Stat(drives[0].HostPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("working image should already be released: %v", err)
+			}
+			keys, err := resources.ListCacheKeys(a.cfg.Worker.Home, volumeQuotaPrefix)
+			mustOK(t, err)
+			if !slices.Equal(keys, []string{volumeQuotaPrefix + id}) {
+				t.Fatalf("failed cleanup lost its quota reservation: %v", keys)
+			}
+
+			_, err = db.Exec(`DROP TRIGGER fail_volume_cleanup`)
+			mustOK(t, err)
+			_, err = a.releaseStoppedVolumes(ctx, id, volumeRelease{})
+			mustOK(t, err)
+			positions, err := readVolumePositions(ctx, a.journal.db, id)
+			mustOK(t, err)
+			if len(positions) != 0 {
+				t.Fatalf("cleanup retry left stale slots: %+v", positions)
+			}
+			keys, err = resources.ListCacheKeys(a.cfg.Worker.Home, volumeQuotaPrefix)
+			mustOK(t, err)
+			if len(keys) != 0 {
+				t.Fatalf("cleanup retry stranded quota: %v", keys)
+			}
+			if got := strings.Join(recorder.calls, " "); got != "release detach" {
+				t.Fatalf("cleanup retry repeated publication or detach: %s", got)
+			}
+		})
 	}
 }
 

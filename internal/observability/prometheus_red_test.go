@@ -61,6 +61,8 @@ func TestPrometheusREDGolden(t *testing.T) {
 	m.ObserveOperation(OpCreate, 61*time.Second, false)
 	m.IncRejection("Write Guard")
 	m.IncRejection("409")
+	m.IncUnexpectedExit("oom_killed")
+	m.IncUnexpectedExit("not-a-label")
 	m.SetSharedChunkCacheHitRatio(0.625)
 	m.SetBalloonReclaimedBytes(4096)
 	m.AddBalloonPressureBackoffs(2)
@@ -105,6 +107,12 @@ sandbox_admission_rejections_total{reason="label_mismatch"} 0
 sandbox_admission_rejections_total{reason="taint_mismatch"} 0
 sandbox_admission_rejections_total{reason="conflict_409"} 1
 sandbox_admission_rejections_total{reason="other"} 0
+# HELP cellglen_sandbox_unexpected_exits_total Sandboxes removed after unexpected exits.
+# TYPE cellglen_sandbox_unexpected_exits_total counter
+cellglen_sandbox_unexpected_exits_total{reason="oom_killed"} 1
+cellglen_sandbox_unexpected_exits_total{reason="signaled"} 0
+cellglen_sandbox_unexpected_exits_total{reason="exited"} 0
+cellglen_sandbox_unexpected_exits_total{reason="process_missing"} 0
 # HELP sandbox_shared_chunk_cache_hit_ratio Fraction of shared chunk cache lookups that hit.
 # TYPE sandbox_shared_chunk_cache_hit_ratio gauge
 sandbox_shared_chunk_cache_hit_ratio 0.625
@@ -145,6 +153,7 @@ func TestPrometheusREDZeroValue(t *testing.T) {
 		"sandbox_operation_duration_seconds":      6 * 18,
 		"sandbox_operation_errors_total":          6,
 		"sandbox_admission_rejections_total":      7,
+		"cellglen_sandbox_unexpected_exits_total": 4,
 		"sandbox_shared_chunk_cache_hit_ratio":    1,
 		"sandbox_balloon_reclaimed_bytes":         1,
 		"sandbox_balloon_pressure_backoffs_total": 1,

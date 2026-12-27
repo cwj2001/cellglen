@@ -182,6 +182,10 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		a.mu.Unlock()
 		return refused("operation_conflict")
 	}
+	if a.custodyUnknown[i.ID] {
+		a.mu.Unlock()
+		return custodyUnknownResponse(i)
+	}
 	if phase == "cancelling" || phase == "removing" {
 		a.mu.Unlock()
 		return pending()
@@ -421,7 +425,9 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		}
 		if a.selfFenced.Load() {
 			a.retireSandboxBrokerSession(i.ID)
-			resp = suspensionResponse(i, "suspension-pending")
+			if !resp.CustodyUnknown {
+				resp = suspensionResponse(i, "suspension-pending")
+			}
 		}
 	}()
 	run, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
@@ -961,6 +967,9 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 					return unknown()
 				}
 				if err = backend.RestoreSuspended(restore, i, storage, s, intent); err != nil {
+					if worker.IsIndeterminateCustody(err) {
+						return a.fenceInPlaceRestore(i)
+					}
 					if a.selfFenced.Load() {
 						return unknown()
 					}

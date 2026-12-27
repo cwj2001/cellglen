@@ -89,11 +89,14 @@ type Agent struct {
 	stepForker                   *StepForker
 	mu                           sync.Mutex
 	active                       map[string]bool
+	custodyUnknown               map[string]bool      // Under mu; an unproven birth cannot authorize slot cleanup.
+	pendingCustodyPersist        map[string]bool      // Under mu; neither journal nor marker is durable yet.
 	fencedOps                    map[string]*fencedOp // Reserved together with active, under mu.
 	fencePending                 map[string]*fenceTarget
 	fenceInventoryPending        bool
-	starts                       startupQueue            // Admissions, native handoff and readiness are serialized by mu.
-	removals                     map[string]*removalWait // Under mu; nil entry until the first exact replay.
+	starts                       startupQueue                                 // Admissions, native handoff and readiness are serialized by mu.
+	removals                     map[string]*removalWait                      // Under mu; nil entry until the first exact replay.
+	pendingExits                 map[string]*worker.UnexpectedExitObservation // Under mu; retains active until durable, at most one sweep batch.
 	restoreRefs                  map[string]int
 	dataStreams                  map[string]*dataStreamGroup
 	wakeGroup                    singleflight.Group
@@ -474,6 +477,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	a.expiryWheel.Start(a.lifeCtx)
 	a.wg.Add(1)
 	go a.expiry(ctx)
+	a.startExitReconciler()
 	return a, nil
 }
 
@@ -579,12 +583,16 @@ func (a *Agent) replaceEventSink(sink *observability.AsyncEventSink) error {
 
 func (a *Agent) EventSink() *observability.AsyncEventSink { return a.eventSink.Load() }
 
+func (a *Agent) sandboxEvent(kind observability.EventType, i core.Instance) observability.RuntimeEvent {
+	return observability.RuntimeEvent{
+		Type: kind, Time: a.wallTime().UTC(), SandboxID: i.ID, NodeID: a.cfg.ID, TemplateID: i.TemplateID,
+		Resources: observability.ResourceCounters{VCPUs: i.CPUCount, MemoryMB: i.MemoryMB, DiskMB: i.DiskSizeMB},
+	}
+}
+
 func (a *Agent) emitSandboxEvent(kind observability.EventType, i core.Instance) {
 	if sink := a.EventSink(); sink != nil {
-		sink.Emit(observability.RuntimeEvent{
-			Type: kind, Time: a.wallTime().UTC(), SandboxID: i.ID, NodeID: a.cfg.ID, TemplateID: i.TemplateID,
-			Resources: observability.ResourceCounters{VCPUs: i.CPUCount, MemoryMB: i.MemoryMB, DiskMB: i.DiskSizeMB},
-		})
+		sink.Emit(a.sandboxEvent(kind, i))
 	}
 }
 
@@ -1107,6 +1115,9 @@ func (a *Agent) Close() error {
 		if a.volumeStore != nil {
 			a.closeErr = errors.Join(a.closeErr, a.volumeStore.Close())
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		a.closeErr = errors.Join(a.closeErr, a.retryPendingCustody(ctx))
+		cancel()
 		a.closeErr = errors.Join(a.closeErr, a.journal.close())
 	})
 	return a.closeErr

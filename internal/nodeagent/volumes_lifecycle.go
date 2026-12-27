@@ -102,8 +102,9 @@ func (b *volumeBinding) drive() worker.FCVolumeDrive {
 }
 
 type sandboxVolumes struct {
-	manager  *volumes.Manager // Keep the original lease authority across setter calls.
-	bindings []volumeBinding
+	manager        *volumes.Manager // Keep the original lease authority across setter calls.
+	bindings       []volumeBinding
+	cleanupPending bool // Slots or staging quota still need cleanup after releasing leases.
 }
 
 // Resolve the authority independently of the image backend. In particular, a
@@ -615,7 +616,7 @@ func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []Vol
 	if a.selfFenced.Load() {
 		return nil, remoteError(refused(AdmissionFenceNodeFenced))
 	}
-	if len(set.bindings) != 0 {
+	if len(set.bindings) != 0 || set.cleanupPending {
 		return nil, volumes.ErrVolumeBusy
 	}
 	dir := a.volumeStageDir(id)
@@ -1054,7 +1055,7 @@ func (a *Agent) releaseVolumeSet(ctx context.Context, id string, mode volumeRele
 }
 
 func (a *Agent) releaseVolumeSetLocked(ctx context.Context, id string, set *sandboxVolumes, mode volumeRelease) error {
-	if len(set.bindings) == 0 {
+	if len(set.bindings) == 0 && !set.cleanupPending {
 		return nil
 	}
 	detached := func(volumeID string) { a.emitVolumeEvent(observability.EventVolumeDetached, id, volumeID) }
@@ -1064,15 +1065,24 @@ func (a *Agent) releaseVolumeSetLocked(ctx context.Context, id string, set *sand
 		cleanup, cancel = context.WithDeadline(cleanup, deadline)
 		defer cancel()
 	}
-	err := a.releaseBindings(cleanup, set, mode, detached)
-	a.scheduleVolumeRenewal(id, set)
-	if err != nil {
-		return err
+	if len(set.bindings) != 0 {
+		err := a.releaseBindings(cleanup, set, mode, detached)
+		a.scheduleVolumeRenewal(id, set)
+		if err != nil {
+			return err
+		}
 	}
+	// Pruning drops zero-token bindings even if writing the slots fails.
+	// Keep the entry visible to teardown until both cleanup writes succeed.
+	set.cleanupPending = true
 	if err := a.pruneReleasedVolumes(cleanup, id, set); err != nil {
 		return err
 	}
-	return a.releaseVolumeQuota(id)
+	if err := a.releaseVolumeQuota(id); err != nil {
+		return err
+	}
+	set.cleanupPending = false
+	return nil
 }
 
 func (a *Agent) pruneReleasedVolumes(ctx context.Context, id string, set *sandboxVolumes) error {

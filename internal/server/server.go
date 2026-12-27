@@ -37,6 +37,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -1454,6 +1455,11 @@ func needsOrphanReclaim(reqCtx context.Context, err error) bool {
 	}
 	if err == nil {
 		return reqCtx.Err() != nil
+	}
+	// A fresh ID does not prove native custody. Leave an indeterminate
+	// startup to the execution node even if the caller disconnected.
+	if worker.IsIndeterminateCustody(err) {
+		return false
 	}
 	if nodeagent.NotAccepted(err) {
 		return false

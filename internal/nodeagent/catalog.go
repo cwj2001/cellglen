@@ -125,7 +125,7 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 			}
 		}
 		i, p, e := a.journal.instanceContext(ctx, q.ID)
-		if e == nil && i.State == "queued" && !a.egressIntegrityFencedLocked(q.ID) {
+		if e == nil && i.State == "queued" && !a.custodyUnknown[q.ID] && !a.egressIntegrityFencedLocked(q.ID) {
 			// The admission payload is provisional until the ready publication.
 			// The binding phase, not the original response, tracks the handoff.
 			if (p == "queued" || p == "starting") && a.starts.byID[q.ID] != nil {
@@ -155,6 +155,9 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 				out.Instance = &d
 			}
 			return out
+		}
+		if a.custodyUnknown[q.ID] {
+			return custodyUnknownResponse(i)
 		}
 		if !stableSuspensionPhase(p) || a.egressIntegrityFencedLocked(i.ID) {
 			i.State = "unknown"

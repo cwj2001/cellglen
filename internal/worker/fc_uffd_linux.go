@@ -27,9 +27,11 @@ import (
 type fcUFFDStartupSealer interface{ sealStartup() }
 
 type fcUFFDRegistration struct {
-	handler *firecracker.UFFDHandler
-	hint    *HotChunkHint
-	startup fcUFFDStartupSealer
+	handler    *firecracker.UFFDHandler
+	hint       *HotChunkHint
+	startup    fcUFFDStartupSealer
+	supervised chan struct{} // Closed when background superviseUFFD exits.
+	fencing    chan struct{} // Only allocated while settling a fatal pager failure.
 }
 
 type fcUFFDManager struct {
@@ -800,14 +802,15 @@ func fcMaterializeRestore(ctx context.Context, source string, m *fcHibernationMe
 	return m.materialize(ctx, source, base, dest)
 }
 
-func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSnapshot, disk string, n fcNetwork, placement RuntimeCPUPlacement, overlay *fcUFFDOverlay, remote *RangeChunkUFFDBacking) (fcRun, error) {
+// The second result is true only when guarded kill proved the returned run dead.
+func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSnapshot, disk string, n fcNetwork, placement RuntimeCPUPlacement, overlay *fcUFFDOverlay, remote *RangeChunkUFFDBacking) (fcRun, bool, error) {
 	defer phasetrace.StartFromContext(ctx, phasetrace.CategoryUFFD, "uffd_setup").End()
 	shared, err := f.resolveSharedMemfdMode(ctx)
 	if err != nil {
 		if remote != nil {
 			err = errors.Join(err, remote.Close())
 		}
-		return fcRun{}, err
+		return fcRun{}, false, err
 	}
 	input.SharedMemfd = shared
 	var backing firecracker.UFFDBacking
@@ -821,39 +824,59 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 		backing, err = fcNodeTemplateHotSets.open(input.Mem, f.w.config.uffdHotsetEnabled())
 	}
 	if err != nil {
-		return fcRun{}, err
+		return fcRun{}, false, err
 	}
 	size := backing.Size()
 	h, sock, err := f.listenUFFD(id, backing, firecracker.UFFDOptions{ExpectSharedMemfd: shared, PrefillMaxBytes: fcMaxPrefillBytes})
 	if err != nil {
-		return fcRun{}, errors.Join(err, backing.Close())
+		return fcRun{}, false, errors.Join(err, backing.Close())
 	}
-	// On any dispatched failure start's rollback calls Remove with a fresh
-	// context. Don't turn off a working pager before it proves termination.
 	driver := f.driver.(fcUFFDRestoreDriver) // checked before materialization
 	run, err := driver.RestoreWithUFFD(ctx, id, input, disk, n, placement, sock)
-	// Spawn returns the run identity even when boot loses its ACK. Rollback
-	// can fail, so supervision must not depend on the ACK or caller lifetime.
+	if err != nil && run.PID == 0 && !firecracker.SpawnACKLost(err) {
+		return run, false, err
+	}
 	identity := firecracker.RunIdentity(run)
-	go f.superviseUFFD(driver, id, n.Index, identity, h)
-	if run.PID > 0 {
+	if run.PID > 1 && run.StartTicks != 0 {
 		if watchErr := h.WatchProcess(identity); watchErr != nil {
-			return run, errors.Join(err, fmt.Errorf("watch UFFD VMM: %w", watchErr))
+			err = errors.Join(err, fmt.Errorf("watch UFFD VMM: %w", watchErr))
 		}
 	}
+	if err == nil {
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-h.Done():
+		case <-h.Ready():
+		}
+		// Ready also closes on failure. A stopped handler by itself is
+		// not proof that this exact VMM exited.
+		if err == nil && !h.ActiveFor(identity) {
+			err = errors.New("UFFD stopped during restore")
+		}
+	}
+	// If the pager already failed, collect its guarded kill result here.
+	// A background supervisor must not race startup's custody decision.
+	if cause := h.Err(); cause != nil {
+		terminated, killErr := f.superviseUFFD(driver, id, n.Index, identity, h)
+		return run, terminated, errors.Join(err, cause, killErr)
+	}
+	// Keep a working pager supervised even on lost ACK or cancellation.
+	// Install the supervision channel before spawning the goroutine so a
+	// concurrent removeVM cannot slip between h.Done() and reg.fencing.
+	supervised := make(chan struct{})
+	f.uffd.mu.Lock()
+	if reg := f.uffd.handlers[id]; reg.handler == h {
+		reg.supervised = supervised
+		f.uffd.handlers[id] = reg
+	}
+	f.uffd.mu.Unlock()
+	go func() {
+		defer close(supervised)
+		f.superviseUFFD(driver, id, n.Index, identity, h)
+	}()
 	if err != nil {
-		return run, err
-	}
-	select {
-	case <-ctx.Done():
-		return run, ctx.Err()
-	case <-h.Done():
-	case <-h.Ready():
-	}
-	// Ready is also closed on failure to unblock waiters. An exited VMM
-	// can have a nil handler error, but is never a successful restore.
-	if !h.ActiveFor(identity) {
-		return run, errors.Join(errors.New("UFFD stopped during restore"), h.Close())
+		return run, false, err
 	}
 	if shared {
 		if err := f.attachSharedMemfd(id, h, size); err != nil {
@@ -861,10 +884,11 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 			// load or retire its pager without proof of termination.
 			fenceCtx, cancel := f.w.operation(context.Background())
 			defer cancel()
-			return run, errors.Join(err, driver.KillUFFDRun(fenceCtx, id, n.Index, identity))
+			killErr := driver.KillUFFDRun(fenceCtx, id, n.Index, identity)
+			return run, killErr == nil, errors.Join(err, killErr)
 		}
 	}
-	return run, ctx.Err()
+	return run, false, ctx.Err()
 }
 
 // Serialize transfer with forget/close so even a VM exit during registration
@@ -929,17 +953,61 @@ func (f *Firecracker) forgetUFFD(id string, h *firecracker.UFFDHandler) bool {
 	return true
 }
 
-func (f *Firecracker) superviseUFFD(driver fcUFFDRunKiller, id string, slot int, run firecracker.RunIdentity, h *firecracker.UFFDHandler) {
+func (f *Firecracker) superviseUFFD(driver fcUFFDRunKiller, id string, slot int, run firecracker.RunIdentity, h *firecracker.UFFDHandler) (terminated bool, err error) {
 	<-h.Done()
-	if !f.forgetUFFD(id, h) || h.Err() == nil {
-		return // explicit teardown, a replacement handler, or pidfd exit
+	cause := h.Err()
+	if cause == nil {
+		f.forgetUFFD(id, h)
+		return false, nil // explicit teardown or pidfd exit
 	}
-	log.Printf("firecracker_uffd_failure id=%s slot=%d pid=%d error=%q", id, slot, run.PID, h.Err())
+	f.uffd.mu.Lock()
+	reg := f.uffd.handlers[id]
+	if reg.handler != h || run.PID <= 1 || run.StartTicks == 0 {
+		f.uffd.mu.Unlock()
+		return false, nil // replacement handler or missing spawn receipt
+	}
+	reg.fencing = make(chan struct{})
+	f.uffd.handlers[id] = reg
+	f.uffd.mu.Unlock()
+	defer close(reg.fencing)
+	log.Printf("firecracker_uffd_failure id=%s slot=%d pid=%d error=%q", id, slot, run.PID, cause)
 	ctx, cancel := f.w.operation(context.Background())
 	defer cancel()
 	if err := driver.KillUFFDRun(ctx, id, slot, run); err != nil {
+		if f.uffdHandler(id) == h {
+			err = errors.Join(err, f.w.resources.markNativeCustodyUnknown(id, err))
+		}
 		log.Printf("firecracker_uffd_fence_failed id=%s slot=%d pid=%d error=%q", id, slot, run.PID, err)
+		return false, err
 	}
+	f.forgetUFFD(id, h)
+	return true, nil
+}
+
+// A rollback racing the guarded kill must not authorize a slot kill before
+// the supervisor publishes its result. Never wait under the handler mutex.
+func (f *Firecracker) waitUFFDFence(ctx context.Context, id string) error {
+	f.uffd.mu.Lock()
+	reg := f.uffd.handlers[id]
+	f.uffd.mu.Unlock()
+	done := reg.fencing
+	if done == nil && reg.handler != nil && reg.supervised != nil {
+		select {
+		case <-reg.handler.Done():
+			if reg.handler.Err() != nil {
+				done = reg.supervised
+			}
+		default:
+		}
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return errors.Join(errIndeterminateCustody, ctx.Err())
+		}
+	}
+	return nil
 }
 
 func (f *Firecracker) listenUFFD(id string, backing firecracker.UFFDBacking, options firecracker.UFFDOptions) (*firecracker.UFFDHandler, string, error) {

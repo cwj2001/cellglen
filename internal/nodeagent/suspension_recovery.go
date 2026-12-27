@@ -103,7 +103,7 @@ func (a *Agent) reconcileSuspension(ctx context.Context, q command) bool {
 	a.mu.Lock()
 	i, phase, err := a.journal.instance(q.ID)
 	r, recordErr := a.suspension(q.ID)
-	if err != nil || recordErr != nil || r.Key != q.Key || r.Digest != digest(q) || a.active[q.ID] || phase == "removed" || phase == "cancelled" || phase == "cancelling" || phase == "removing" || a.instanceExpired(i) || a.egressIntegrityFencedLocked(q.ID) {
+	if err != nil || recordErr != nil || r.Key != q.Key || r.Digest != digest(q) || a.active[q.ID] || a.custodyUnknown[q.ID] || phase == "removed" || phase == "cancelled" || phase == "cancelling" || phase == "removing" || a.instanceExpired(i) || a.egressIntegrityFencedLocked(q.ID) {
 		a.mu.Unlock()
 		return false
 	}
@@ -159,6 +159,9 @@ func (a *Agent) recoverSuspended(ctx context.Context) error {
 				return err
 			}
 			cursor = e.id
+			if a.hasUnknownCustody(e.id) {
+				continue
+			}
 			var dto instanceDTO
 			r, err := a.suspension(e.id)
 			proved := err == nil && r.Stage == e.phase && json.Unmarshal(e.raw, &dto) == nil && a.validInstance(dto.core())

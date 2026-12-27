@@ -58,6 +58,7 @@ func (a *Agent) maybePruneTerminalEntities(ctx context.Context) {
 	}
 	a.lastPruneAt = now
 	a.mu.Unlock()
+	_ = a.retryPendingCustody(ctx)
 	a.reapAbandonedStarting(ctx)
 	a.pruneTerminalEntities()
 }
@@ -198,7 +199,7 @@ func (a *Agent) reapAbandonedStarting(ctx context.Context) int {
 }
 
 func (a *Agent) isAbandonedStartingEligibleLocked(c startingCandidate) bool {
-	if a.active[c.id] || a.restoreRefs[c.id] > 0 || a.ambiguousAdmissions[c.id] {
+	if a.active[c.id] || a.restoreRefs[c.id] > 0 || a.ambiguousAdmissions[c.id] || a.custodyUnknown[c.id] {
 		return false
 	}
 	if a.dataStreams != nil && a.dataStreams[c.id] != nil {
@@ -533,7 +534,7 @@ func (a *Agent) pruneOneTerminalTx(tx *sql.Tx, c terminalCandidate) ([]string, b
 		}
 	}
 	if c.kind == "instance" {
-		if _, err = tx.Exec("DELETE FROM authority WHERE key=?", "suspension:"+c.id); err != nil {
+		if _, err = tx.Exec("DELETE FROM authority WHERE key IN (?,?)", "suspension:"+c.id, unexpectedExitKey+c.id); err != nil {
 			return nil, false, err
 		}
 	}

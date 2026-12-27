@@ -163,10 +163,11 @@ func (r *RunIdentity) UnmarshalJSON(b []byte) error {
 // StartupError reports whether a failed startup has no remaining native state
 // owned by that attempt. Callers must retain reservations while cleanup is pending.
 type StartupError struct {
-	cause           error
-	stage           string
-	cleanupComplete bool
-	nativeStarted   bool
+	cause                error
+	stage                string
+	cleanupComplete      bool
+	nativeStarted        bool
+	indeterminateCustody bool
 }
 
 func (e *StartupError) Error() string         { return e.cause.Error() }
@@ -176,6 +177,20 @@ func (e *StartupError) CleanupComplete() bool { return e.cleanupComplete }
 // NativeStarted reports durable native mutation intent, even when the creator
 // returned no receipt. It does not assert a live process or completed cleanup.
 func (e *StartupError) NativeStarted() bool { return e.nativeStarted }
+
+// IndeterminateCustody reports that the original run could not be verified.
+// Removing by slot alone could kill a different process.
+func (e *StartupError) IndeterminateCustody() bool { return e.indeterminateCustody }
+
+// IsIndeterminateCustody recognizes the same refusal across native failures,
+// wrapped errors and execution-node replies. Pending alone is not a refusal.
+func IsIndeterminateCustody(err error) bool {
+	disposition, ok := errors.AsType[interface {
+		error
+		IndeterminateCustody() bool
+	}](err)
+	return ok && disposition.IndeterminateCustody()
+}
 
 // StartupStage returns the controlled lifecycle label, never guest or transport
 // error text, command arguments, endpoints or credentials.

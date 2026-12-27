@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -460,10 +461,6 @@ func TestObservationCPUQueueFIFOAndRawRelief(t *testing.T) {
 func TestObservationRawSourceCannotAuthorizeInvalidNativeIdentity(t *testing.T) {
 	model := newObservationModel()
 	n := openObservationModel(t, model, Guaranteed, 2<<30)
-	claim := acquireResource(t, n, "real-validator", 1000, 1<<30)
-	if err := claim.BeginNative(); err != nil {
-		t.Fatal(err)
-	}
 	self := uint32(os.Getpid())
 	counters, err := readProcessCounters(self)
 	if err != nil {
@@ -484,13 +481,19 @@ func TestObservationRawSourceCannotAuthorizeInvalidNativeIdentity(t *testing.T) 
 		{"wrong-executable", RunIdentity{PID: self, StartTicks: counters.start, UID: uint32(os.Getuid())}, filepath.Join(t.TempDir(), "not-native")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := claim.Register(tc.id, tc.executable); err == nil {
-				t.Fatal("raw source authorized invalid native identity")
+			claim := acquireResource(t, n, tc.name, 1000, 1<<30)
+			fcMust(t, claim.BeginNative())
+			if err := claim.Register(tc.id, tc.executable); err == nil || !n.NativeCustodyUnknown(tc.name) {
+				t.Fatalf("invalid native identity did not fence the claim: %v", err)
 			}
+			finishResource(t, claim, true, false)
+			fcMust(t, n.ConfirmAbsent(tc.name, "/owned/home"))
 		})
 	}
 	// A real owned process can pass only with its actual birth/UID/executable;
 	// subsequent starting-counter reads still come from Linux, not the model.
+	claim := acquireResource(t, n, "real-validator", 1000, 1<<30)
+	fcMust(t, claim.BeginNative())
 	if err := claim.Register(RunIdentity{PID: self, StartTicks: counters.start, UID: uint32(os.Getuid())}, executable); err != nil {
 		t.Fatal(err)
 	}
@@ -502,6 +505,48 @@ func TestObservationRawSourceCannotAuthorizeInvalidNativeIdentity(t *testing.T) 
 	finishResource(t, claim, true, false)
 	if s := n.Status(); s.CommittedMemoryBytes != 1<<30 || s.ClaimedCPU != 0 || s.TrackedResidents != 1 {
 		t.Fatalf("native-intent failure lost durable promise: %+v", s)
+	}
+}
+
+func TestDuplicateRegistrationCannotBeClearedByExitedRetry(t *testing.T) {
+	const declared = 1 << 30
+	model := newObservationModel()
+	n, err := NewNodeResourcesWithObservationSource(NodeResourceConfig{
+		StateDir: filepath.Join(t.TempDir(), "node"), MemoryPolicy: MeasuredHeadroom,
+		MemoryPoolBytes: 2 << 30, StartupMemoryPercent: 25,
+	}, model)
+	fcMust(t, err)
+	defer n.Close()
+	observeModel(n, model, nil)
+	exe, err := os.Executable()
+	fcMust(t, err)
+	live := RunIdentity{PID: uint32(os.Getpid()), UID: uint32(os.Getuid())}
+	live.StartTicks, err = readProcessStartTicks(live.PID)
+	fcMust(t, err)
+	exited := RunIdentity{PID: math.MaxInt32, StartTicks: 1, UID: live.UID}
+	holder := acquireResource(t, n, "holder", 500, declared)
+	rejected := acquireResource(t, n, "rejected", 500, declared)
+	fcMust(t, holder.BeginNative())
+	fcMust(t, rejected.BeginNative())
+	// A fresh claim really reaches the clean early-exit path for this input.
+	if err := holder.Register(exited, exe); err != errRunExitedBeforeRegister {
+		t.Fatalf("unexpected control disposition for exited birth: %v", err)
+	}
+	fcMust(t, holder.Register(live, exe))
+	if err := rejected.Register(live, exe); err == nil || !n.NativeCustodyUnknown(rejected.sid) ||
+		n.ObserveCapacity(t.Context()).CommittedMemoryBytes != declared+holder.memory {
+		t.Fatalf("duplicate did not immediately fence full RAM: %v %+v", err, n.Status())
+	}
+	fcMust(t, holder.Finish(true, true))
+	if err := rejected.Register(exited, exe); !errors.Is(err, errIndeterminateCustody) || !rejected.custodyUnknown {
+		t.Fatalf("exited retry erased prior rejection: %v", err)
+	}
+	fcMust(t, rejected.Finish(true, false))
+	var reason string
+	var charged int64
+	fcMust(t, n.db.QueryRow("SELECT reason,charged FROM resident WHERE sid=?", rejected.sid).Scan(&reason, &charged))
+	if reason != startupCustodyUnknownReason || charged != declared || n.Status().CommittedMemoryBytes != declared || !n.NativeCustodyUnknown(rejected.sid) {
+		t.Fatalf("Finish lost full custody: reason=%q charged=%d status=%+v", reason, charged, n.Status())
 	}
 }
 

@@ -694,6 +694,9 @@ func (a *Agent) advanceRemoteResume(ctx context.Context, q command, i core.Insta
 		}
 		err = portable.RestoreSuspendedCheckpoint(restore, i, storage, snapshot, captured.Spec.Runtime, intent)
 		a.finishRangeRestore(i.ID, reader, err)
+		if worker.IsIndeterminateCustody(err) {
+			return a.fenceInPlaceRestore(i)
+		}
 		if a.selfFenced.Load() {
 			return unknown()
 		}

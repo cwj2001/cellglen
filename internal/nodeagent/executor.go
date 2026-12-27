@@ -57,7 +57,7 @@ func (a *Agent) loadAuthority(ctx context.Context) error {
 	if err = a.migrateBindings(ctx); err != nil {
 		return err
 	}
-	if err = a.loadAdmission(); err != nil {
+	if err = a.loadAdmission(ctx); err != nil {
 		return err
 	}
 	if !a.rebootDetected {
@@ -250,7 +250,7 @@ func (a *Agent) execute(ctx context.Context, q command) (out response) {
 			defer a.observeOperation(observability.OpDelete, time.Now(), &out)
 		}
 	}
-	return a.executeWithStep(ctx, q, nil)
+	return a.executeWithOptions(ctx, q, executionOptions{})
 }
 
 // Check after resolving inherited storage. A nested mount could hide an
@@ -274,9 +274,15 @@ func (req *CreateRequest) sharedMountPathsAvailable() bool {
 	return true
 }
 
-// Step forks use normal restore admission, execution and durable completion.
-// Only their source is supplied by the pinned in-memory step catalog.
-func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestore) (result response) {
+// Process-local inputs are never part of the wire command or intent digest.
+type executionOptions struct {
+	step          *stepRestore
+	exitInspector worker.UnexpectedExitInspector
+	exitRetry     *worker.UnexpectedExitObservation
+}
+
+func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executionOptions) (result response) {
+	step := opts.step
 	defer scrubCommandSecrets(&q)
 	if q.Operation == "checkpointRestore" && q.Create != nil && q.Create.AdoptVolumeLeases {
 		defer func() {
@@ -509,14 +515,27 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		a.mu.Unlock()
 		return refused("invalid_request")
 	}
+	if opts.exitInspector != nil && (a.journal.admittingIDs[q.ID] != nil || a.journal.admittingKeys[q.Key].done != nil || a.active[q.ID] || a.selfFenced.Load()) {
+		a.mu.Unlock()
+		return response{}
+	}
 	if code := a.waitAdmissionLocked(ctx, q); code != "" {
 		a.mu.Unlock()
 		return refused(code)
 	}
 	// Waiting for a batched admission may have released a.mu.
+	if opts.exitRetry != nil && a.pendingExits[q.ID] != opts.exitRetry {
+		// An exact DELETE already took the retry through durable admission.
+		a.mu.Unlock()
+		return response{}
+	}
 	if required != 0 && (!a.policy.Draining || a.policy.Version != required) {
 		a.mu.Unlock()
 		return refused("policy_version_conflict")
+	}
+	if (q.Operation == "remove" || q.Operation == "refresh" || q.Operation == "capture") && a.custodyUnknown[q.ID] {
+		a.mu.Unlock()
+		return custodyPending()
 	}
 	if q.Operation == "remove" && !q.startupCleanup {
 		if start := a.starts.byID[q.ID]; start != nil && start.cancelled {
@@ -535,6 +554,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	var oldDigest, oldPhase string
 	var oldResult []byte
 	e := a.journal.reader().QueryRow("SELECT digest,phase,result FROM operations WHERE key=?", q.Key).Scan(&oldDigest, &oldPhase, &oldResult)
+	if opts.exitInspector != nil && !errors.Is(e, sql.ErrNoRows) {
+		// Passive discovery must not replay an earlier operation.
+		a.mu.Unlock()
+		return response{}
+	}
 	if e == nil {
 		var original []byte
 		if a.journal.reader().QueryRow("SELECT payload FROM intents WHERE key=?", q.Key).Scan(&original) == nil {
@@ -547,6 +571,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		} else if dg != oldDigest {
 			a.mu.Unlock()
 			return refused("operation_conflict")
+		}
+		if q.Create != nil && a.custodyUnknown[q.Create.ID] {
+			// The operation result may predate a failed finalization.
+			a.mu.Unlock()
+			return custodyPending()
 		}
 		if async && q.Create.Async && (oldPhase == "done" || a.starts.byID[q.Create.ID] != nil) {
 			// Replay current authority, not a historical post-boot token or
@@ -631,6 +660,8 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 	var phase string
 	var storage core.Storage
 	var validatedDynamicCreds []egressbroker.DynamicRoute
+	var unexpectedExit *worker.UnexpectedExitObservation
+	var exitPersisted bool
 	var releaseStartupSlot, releaseTemplatePin func()
 	var demand startupDemand
 	defer func() {
@@ -650,6 +681,10 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			return refused("invalid_request")
 		}
 		req := *q.Create
+		if a.custodyUnknown[req.ID] {
+			a.mu.Unlock()
+			return custodyPending()
+		}
 		if req.ExpiresNoLaterThan.IsZero() != (req.SpawnNetworkCeiling == nil) ||
 			req.SpawnNetworkCeiling != nil && (q.Operation != "create" || req.Async || req.AutoPause || req.StorageMode != "none" || len(req.DynamicCredentials) != 0) {
 			a.mu.Unlock()
@@ -983,7 +1018,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 				releaseStartupSlot()
 				releaseStartupSlot = nil
 			}
-			return a.executeWithStep(ctx, q, step)
+			return a.executeWithOptions(ctx, q, opts)
 		} else if !errors.Is(raceErr, sql.ErrNoRows) {
 			a.mu.Unlock()
 			return pending()
@@ -1167,7 +1202,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		q, encodedCommand, dg = admissionCommand, admissionPayload, admissionDigest
 	case "capture", "refresh", "remove":
 		var err error
-		i, phase, err = a.journal.instance(q.ID)
+		i, phase, err = a.journal.instanceContext(ctx, q.ID)
+		if opts.exitInspector != nil && (err != nil || phase != "ready") {
+			a.mu.Unlock()
+			return response{}
+		}
 		if errors.Is(err, sql.ErrNoRows) && q.Operation == "remove" && !startupOnly && a.acceptsID(q.ID, false) {
 			out := a.cancelNoEffect(q.ID, "instance", q.Key, dg, true)
 			a.mu.Unlock()
@@ -1183,6 +1222,17 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		if i.Owner.NodeID != a.cfg.ID || i.Owner.Incarnation != a.Incarnation() || i.Owner.Generation == 0 {
 			a.mu.Unlock()
 			return refused("owner_mismatch")
+		}
+		if opts.exitInspector != nil {
+			unexpectedExit = a.inspectUnexpectedExitLocked(ctx, opts.exitInspector, q, i)
+			if unexpectedExit == nil {
+				a.mu.Unlock()
+				return response{}
+			}
+			// This ready instance is already exclusively reserved. Fall
+			// directly into the shared admission below, still holding mu.
+			defer a.observeOperation(observability.OpDelete, time.Now(), &result)
+			break
 		}
 		if q.Operation == "remove" && (phase == "removed" || phase == "cancelled") {
 			a.releaseAdmission(i.ID, "instance")
@@ -1220,6 +1270,20 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			return out
 		}
 
+		if obs := a.pendingExits[i.ID]; obs != nil {
+			// Native cleanup may already have consumed the receipts. Only
+			// the original removal may inherit its still-held reservation.
+			if q.Operation != "remove" || q.Key != "remove:"+i.ID {
+				a.mu.Unlock()
+				return pending()
+			}
+			if dg != digest(command{Operation: "remove", ID: i.ID, Key: q.Key}) {
+				a.mu.Unlock()
+				return refused("operation_conflict")
+			}
+			unexpectedExit = obs
+			break
+		}
 		if a.active[i.ID] {
 			if q.Operation == "remove" && !q.expiry {
 				if start := a.starts.byID[i.ID]; start != nil && start.cancel != nil && start.job == nil && (phase == "starting" || phase == "ready") {
@@ -1230,10 +1294,20 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 					}
 					return start.waitRemoval(ctx)
 				}
+				a.mu.Unlock()
 				a.queueCancellation(i.ID, "instance")
+				return pending()
 			}
 			a.mu.Unlock()
 			return pending()
+		}
+		if q.Operation == "remove" && (phase == "removing" || phase == "cancelling") {
+			unexpectedExit, err = a.pendingUnexpectedExit(ctx, i.ID)
+			if err != nil {
+				a.mu.Unlock()
+				return pending()
+			}
+			exitPersisted = unexpectedExit != nil
 		}
 		if q.Operation != "remove" && (phase != "ready" || a.instanceExpired(i)) {
 			a.mu.Unlock()
@@ -1330,12 +1404,12 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 			return out
 		}
 		if a.active[s.ID] || a.restoreRefs[s.ID] > 0 {
+			a.mu.Unlock()
 			// A concurrent reproof must not turn unknown custody into a
 			// cancellation that bypasses the retirement check below.
 			if phase != "unknown" {
 				a.queueCancellation(s.ID, "snapshot")
 			}
-			a.mu.Unlock()
 			return pending()
 		}
 		if record, importPhase, importErr := checks.checkpointImport(s.ID); importErr == nil {
@@ -1397,12 +1471,6 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		accepted.Snapshot = &d
 	}
 	var acceptedRaw, forkRaw []byte
-	prepareAdmission := func() {
-		acceptedRaw, _ = json.Marshal(accepted)
-		if q.Operation == "capture" {
-			forkRaw, _ = json.Marshal(forkWire(source, source.GuestPorts()))
-		}
-	}
 	stmtsOK := false
 	writeAdmission := func(tx *sql.Tx) error {
 		if starting && a.selfFenced.Load() {
@@ -1424,7 +1492,11 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		case "refresh":
 			_, err = tx.Exec("UPDATE bindings SET phase='refresh-unknown' WHERE id=?", i.ID)
 		case "remove", "removeSnapshot":
-			_, err = tx.Exec("UPDATE bindings SET phase='removing' WHERE id=?", sid)
+			if unexpectedExit == nil {
+				_, err = tx.Exec("UPDATE bindings SET phase='removing' WHERE id=?", sid)
+			} else if !exitPersisted {
+				err = recordUnexpectedExit(tx, sid, unexpectedExit)
+			}
 			if err == nil && q.Operation == "removeSnapshot" && imported != nil && importedPhase != "verified" {
 				err = a.fencePendingCheckpointTarget(tx, s.ID)
 			}
@@ -1439,87 +1511,81 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		stmtsOK = err == nil
 		return err
 	}
-	reserve := func() {
-		if starting {
-			a.starts.reserve(q.Create, demand)
-			a.instanceCount++
-			a.reservedPorts[i.ID] = i.Ports
-			if a.directPeer == nil {
-				// releaseAdmission appends to the tail; keep the allocation
-				// order without shifting the entire remaining port pool.
-				a.freePorts = a.freePorts[len(i.Ports):]
-			}
-			a.publishPlacementGateLocked()
+	if starting {
+		a.starts.reserve(q.Create, demand)
+		a.instanceCount++
+		a.reservedPorts[i.ID] = i.Ports
+		if a.directPeer == nil {
+			// releaseAdmission appends to the tail; keep the allocation
+			// order without shifting the entire remaining port pool.
+			a.freePorts = a.freePorts[len(i.Ports):]
 		}
-		if q.Operation == "capture" {
-			a.snapshotCount++
-			a.reservedSnapshots[s.ID] = true
-		}
-		if q.Operation == "capture" || q.Operation == "refresh" || q.Operation == "remove" {
-			a.invalidateDataStreamsLocked(i.ID)
-		}
-		a.active[sid] = true
-		if related != "" {
-			if q.Operation == "restore" {
-				a.restoreRefs[related]++
-			} else {
-				a.active[related] = true
-			}
+		a.publishPlacementGateLocked()
+	}
+	if q.Operation == "capture" {
+		a.snapshotCount++
+		a.reservedSnapshots[s.ID] = true
+	}
+	if q.Operation == "capture" || q.Operation == "refresh" || q.Operation == "remove" {
+		a.invalidateDataStreamsLocked(i.ID)
+	}
+	a.active[sid] = true
+	if related != "" {
+		if q.Operation == "restore" {
+			a.restoreRefs[related]++
+		} else {
+			a.active[related] = true
 		}
 	}
 	j := a.journal
+	commit := j.commitAdmission
+	admitCh := make(chan struct{})
+	if j.admittingKeys == nil {
+		j.admittingKeys = make(map[string]journalAdmission)
+	}
+	if j.admittingIDs == nil {
+		j.admittingIDs = make(map[string]chan struct{})
+	}
+	j.admittingKeys[q.Key] = journalAdmission{done: admitCh, templateID: i.TemplateID}
+	j.admittingIDs[sid] = admitCh
+	if q.Operation == "capture" {
+		j.admittingIDs[related] = admitCh
+	}
+	a.mu.Unlock()
+	acceptedRaw, _ = json.Marshal(accepted)
+	if q.Operation == "capture" {
+		forkRaw, _ = json.Marshal(forkWire(source, source.GuestPorts()))
+	}
 	var commitErr error
-	reserved := false
-	if j.commitAdmission != nil {
-		prepareAdmission()
+	if commit == nil {
+		writeCtx := phasetrace.WithRecorder(context.Background(), phasetrace.FromContext(ctx))
+		commitErr = j.batcher.Do(writeCtx, j.db, writeAdmission)
+	} else {
 		var tx *sql.Tx
 		tx, commitErr = j.db.Begin()
 		if commitErr == nil {
 			commitErr = writeAdmission(tx)
 			if commitErr == nil {
-				reserve()
-				reserved = true
-				commitErr = j.commitAdmission(tx)
+				commitErr = commit(tx)
 			}
 			if commitErr != nil {
 				_ = tx.Rollback()
 			}
 		}
-	} else {
-		reserve()
-		reserved = true
-		admitCh := make(chan struct{})
-		if j.admittingKeys == nil {
-			j.admittingKeys = make(map[string]journalAdmission)
-		}
-		if j.admittingIDs == nil {
-			j.admittingIDs = make(map[string]chan struct{})
-		}
-		j.admittingKeys[q.Key] = journalAdmission{done: admitCh, templateID: i.TemplateID}
-		j.admittingIDs[sid] = admitCh
-		if q.Operation == "capture" {
-			j.admittingIDs[related] = admitCh
-		}
-		a.mu.Unlock()
-		prepareAdmission()
-		writeCtx := phasetrace.WithRecorder(context.Background(), phasetrace.FromContext(ctx))
-		commitErr = j.batcher.Do(writeCtx, j.db, writeAdmission)
-		a.mu.Lock()
-		delete(j.admittingKeys, q.Key)
-		delete(j.admittingIDs, sid)
-		if q.Operation == "capture" {
-			delete(j.admittingIDs, related)
-		}
-		close(admitCh)
 	}
+	a.mu.Lock()
+	delete(j.admittingKeys, q.Key)
+	delete(j.admittingIDs, sid)
+	if q.Operation == "capture" {
+		delete(j.admittingIDs, related)
+	}
+	close(admitCh)
 	op := admittedOperation{
 		storage: storage, imported: imported, importedPhase: importedPhase, credentials: validatedDynamicCreds,
-		related: related, phase: phase, accepted: accepted, demand: demand,
+		related: related, phase: phase, accepted: accepted, demand: demand, unexpectedExit: unexpectedExit,
 	}
 	if removing && worker.IsStorageFullError(commitErr) {
-		if !reserved {
-			reserve()
-		}
+		op.unjournaledExit = unexpectedExit != nil && !exitPersisted
 		if a.removals == nil {
 			a.removals = make(map[string]*removalWait)
 		}
@@ -1529,7 +1595,8 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		return a.runAdmitted(context.WithoutCancel(ctx), q, i, s, op)
 	}
 	if commitErr != nil {
-		if !reserved {
+		if a.pendingExits[sid] != nil {
+			// Leave the initial emergency reservation with the reconciler.
 			a.mu.Unlock()
 			return pending()
 		}
@@ -1561,12 +1628,15 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		// The writer may have crossed the fence while mu was released. No
 		// worker may inherit this reservation; keep uncertain custody.
 		a.starts.releaseVolumes(q.Create.Volumes)
-		a.clearActiveLocked(sid, related, q.Operation == "restore")
 		if async {
+			a.clearActiveLocked(sid, related, q.Operation == "restore")
 			a.releaseQueuedLocked(demand)
 			a.cancelQueuedLocked(i, "instance_cancelled", 0)
 		} else {
+			a.mu.Unlock()
 			a.queueCancellation(sid, "instance")
+			a.mu.Lock()
+			a.clearActiveLocked(sid, related, q.Operation == "restore")
 		}
 		a.mu.Unlock()
 		return accepted
@@ -1598,6 +1668,7 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 		a.publishPlacementGateLocked()
 	}
 	if removing {
+		delete(a.pendingExits, sid) // Admission now owns the durable retry.
 		if a.removals == nil {
 			a.removals = make(map[string]*removalWait)
 		}
@@ -1608,13 +1679,15 @@ func (a *Agent) executeWithStep(ctx context.Context, q command, step *stepRestor
 }
 
 type admittedOperation struct {
-	demand         startupDemand
-	storage        core.Storage
-	imported       *checkpointImport
-	importedPhase  string
-	credentials    []egressbroker.DynamicRoute
-	related, phase string
-	accepted       response
+	demand          startupDemand
+	storage         core.Storage
+	imported        *checkpointImport
+	importedPhase   string
+	credentials     []egressbroker.DynamicRoute
+	related, phase  string
+	accepted        response
+	unexpectedExit  *worker.UnexpectedExitObservation
+	unjournaledExit bool
 	// Only a storage-full admission failure can postpone the durable removal
 	// intent until after native cleanup. Settlement commits both together.
 	writeRemovalAdmission func(*sql.Tx) error
@@ -1778,7 +1851,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	case "remove":
 		// Emergency teardown must not spend the unlink budget waiting for
 		// a guest that may itself be stalled by the exhausted filesystem.
-		if phase == "ready" && op.writeRemovalAdmission == nil {
+		if phase == "ready" && op.writeRemovalAdmission == nil && op.unexpectedExit == nil {
 			a.quiesceSandboxVolumes(run, i, true)
 		}
 		err = a.engine.Remove(run, i)
@@ -1835,6 +1908,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	if q.Operation == "capture" && err == nil && (ref == "" || (captureRuntimeRequired && captureEvidence == nil)) {
 		err = errors.New("capture completion/runtime evidence unavailable")
 	}
+	var custodyMarked bool
 	if err != nil {
 		out = response{Code: "execution_failed", Pending: true, NativeStarted: true}
 		var cleanup interface{ CleanupComplete() bool }
@@ -1846,10 +1920,6 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		if errors.As(err, &started) {
 			out.NativeStarted = started.NativeStarted()
 		}
-		var startup interface{ StartupStage() string }
-		if errors.As(err, &startup) {
-			out.StartupStage = safeStartupStage(startup.StartupStage())
-		}
 		if errors.Is(err, worker.ErrStorageBusy) {
 			out.Code = "storage_busy"
 			if q.Operation == "refresh" {
@@ -1857,8 +1927,16 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				out.CleanupConfirmed = false
 			}
 		}
+		if (starting || q.Operation == "remove") && !out.CleanupConfirmed && worker.IsIndeterminateCustody(err) {
+			out = custodyPending()
+			custodyMarked = a.recordUnknownCustody(sid)
+		}
+		var startup interface{ StartupStage() string }
+		if errors.As(err, &startup) {
+			out.StartupStage = safeStartupStage(startup.StartupStage())
+		}
 	}
-	if starting && err != nil && (!dispatched || adoptedVolumes || q.Create.Async || len(q.Create.Volumes) != 0 || imported != nil && a.cfg.EnableRangeUFFDRestore) {
+	if starting && err != nil && !out.CustodyUnknown && (!dispatched || adoptedVolumes || q.Create.Async || len(q.Create.Volumes) != 0 || imported != nil && a.cfg.EnableRangeUFFDRestore) {
 		if !dispatched {
 			out = refused("execution_failed")
 			if err == errStartupExpired {
@@ -1885,13 +1963,11 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			}
 		}
 	}
-	if starting && dispatched && a.selfFenced.Load() {
+	if starting && dispatched && a.selfFenced.Load() && !out.CustodyUnknown {
 		out = pending()
 	}
 	if imported != nil && !adoptedVolumes && q.Operation == "restore" && out.CleanupConfirmed && a.releaseCheckpointPin(run, i.ID) != nil {
-		a.mu.Lock()
 		a.queueCancellation(i.ID, "instance")
-		a.mu.Unlock()
 		out.CleanupConfirmed, out.Pending = false, true
 	}
 	if removing && err != nil {
@@ -1914,6 +1990,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	}
 	if q.Operation == "create" || q.Operation == "restore" || q.Operation == "refresh" {
 		d := instanceWire(i)
+		if out.CustodyUnknown {
+			d.State = "unknown"
+		}
 		out.Instance = &d
 	}
 	if q.Operation == "capture" {
@@ -1922,6 +2001,11 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	}
 	out.CaptureEvidence = captureEvidence
 	out.CaptureRuntimeRequired = captureRuntimeRequired
+	if out.CustodyUnknown {
+		// A failed journal write or concurrent self-fence must not downgrade
+		// the disposition to an ordinary, reclaimable pending response.
+		accepted = out
+	}
 	var (
 		needWitness = op.writeRemovalAdmission == nil && (err == nil || (q.Operation == "capture" && ref != ""))
 		w           completionWitness
@@ -1984,8 +2068,12 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			return dbErr
 		}
 		cancelled := currentPhase == "cancelling"
-		switch q.Operation {
-		case "create", "restore":
+		switch {
+		case out.CustodyUnknown:
+			// Neither a fence nor a concurrent cancellation proves that the
+			// slot still belongs to the run whose registration failed.
+			dbErr = settleUnknownCustody(tx, sid)
+		case starting:
 			// The writer runs without mu. A fence can win while this
 			// operation is waiting behind another SQLite transaction.
 			if dispatched && a.selfFenced.Load() {
@@ -2036,7 +2124,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				// proves cleanup. An expired bounded boot never becomes ready.
 				dbErr = markCancelling(tx, i.ID, "instance")
 			}
-		case "capture":
+		case q.Operation == "capture":
 			if ref == "platform-"+s.ID+":capture" {
 				var artifactPhase string
 				if dbErr = tx.QueryRow("SELECT phase FROM bindings WHERE id=?", s.ID).Scan(&artifactPhase); dbErr != nil {
@@ -2069,7 +2157,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				}
 				_, dbErr = tx.Exec("UPDATE bindings SET phase=CASE WHEN phase='cancelling' THEN phase ELSE ? END WHERE id=?", sourcePhase, i.ID)
 			}
-		case "refresh":
+		case q.Operation == "refresh":
 			if err == nil || (!out.Pending && errors.Is(err, worker.ErrStorageBusy)) {
 				phase = "ready"
 				if cancelled {
@@ -2081,7 +2169,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 					out.Instance = finishedInstance
 				}
 			}
-		case "remove", "removeSnapshot":
+		case removing:
 			if err == nil {
 				terminal := "removed"
 				if i.State == "queued" {
@@ -2100,6 +2188,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				dbErr = terminalBinding(tx, sid, terminal)
 				if dbErr == nil {
 					_, dbErr = tx.Exec("DELETE FROM deadlines WHERE id=?", sid)
+				}
+				if dbErr == nil && op.unexpectedExit != nil {
+					_, dbErr = tx.Exec("DELETE FROM authority WHERE key=?", unexpectedExitKey+sid)
 				}
 				if dbErr == nil && q.Operation == "removeSnapshot" && imported != nil {
 					_, dbErr = tx.Exec("UPDATE checkpoint_imports SET phase='cancelled' WHERE id=?", s.ID)
@@ -2138,6 +2229,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			_ = a.adoptCompletionLifetime(context.Background(), q, w)
 		}
 	}
+	if out.CustodyUnknown {
+		a.finishCustodyPersist(sid, custodyMarked, finalErr)
+	}
 	ready := starting && finalErr == nil && err == nil && phase == "ready" && !a.selfFenced.Load()
 	if ready {
 		if q.Operation != "restore" || ctx.Value(forkEventSinkKey{}) != a.EventSink() {
@@ -2145,12 +2239,39 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		}
 		a.configureBalloon(run, i)
 	}
+	var retryErr error
+	if op.unexpectedExit != nil {
+		if finalErr == nil && !out.Pending {
+			// Publish only after releasing capacity and dropping a.mu.
+			defer a.reportUnexpectedExit(i, op.unexpectedExit)
+		} else if op.unjournaledExit {
+			// Native unlink may have freed just enough space for the retry.
+			// Keep active and the removal join point until this write settles.
+			retryErr = j.batcher.Do(context.Background(), j.db, func(tx *sql.Tx) error {
+				return recordUnexpectedExit(tx, sid, op.unexpectedExit)
+			})
+			if retryErr != nil {
+				slog.Warn("unexpected exit retry not yet durable", "sandbox_id", sid, "err", retryErr)
+			}
+		}
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if ready && !a.selfFenced.Load() {
 		a.scheduleExpiry(i.ID, i.ExpiresAt)
 	}
-	a.clearActiveLocked(sid, op.related, q.Operation == "restore")
+	if retryErr != nil {
+		// Do not allow another launch/rewind between emergency attempts.
+		if a.pendingExits == nil {
+			a.pendingExits = make(map[string]*worker.UnexpectedExitObservation)
+		}
+		a.pendingExits[sid] = op.unexpectedExit
+	} else {
+		if op.unjournaledExit {
+			delete(a.pendingExits, sid)
+		}
+		a.clearActiveLocked(sid, op.related, q.Operation == "restore")
+	}
 	if starting && !q.Create.Async {
 		a.finishStartupLocked(sid)
 	}
@@ -2171,8 +2292,10 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		a.releaseAdmission(i.ID, "instance")
 	}
 	if q.Operation == "remove" && err == nil {
-		a.emitSandboxEvent(observability.EventSandboxDeleted, i)
 		a.releaseAdmission(i.ID, "instance")
+		if op.unexpectedExit == nil {
+			a.emitSandboxEvent(observability.EventSandboxDeleted, i)
+		}
 	}
 	if q.Operation == "removeSnapshot" && err == nil {
 		a.releaseAdmission(s.ID, "snapshot")
@@ -2329,26 +2452,7 @@ func (a *Agent) expiry(ctx context.Context) {
 				expiryCursor = 0
 				expiryID = ""
 			}
-			rows, err = a.journal.reader().Query("SELECT id,kind FROM cancellations WHERE id>? ORDER BY id LIMIT 32", cancelCursor)
-			found = false
-			if err == nil {
-				for rows.Next() {
-					var id, kind string
-					if rows.Scan(&id, &kind) == nil {
-						op := "remove"
-						if kind == "snapshot" {
-							op = "removeSnapshot"
-						}
-						tasks = append(tasks, command{Operation: op, ID: id, Key: op + ":" + id})
-						cancelCursor = id
-						found = true
-					}
-				}
-				rows.Close()
-			}
-			if !found {
-				cancelCursor = ""
-			}
+			tasks, cancelCursor = a.appendCancellationsLocked(tasks, cancelCursor)
 
 			a.mu.Unlock()
 			work := make(chan command, len(tasks))
@@ -2375,10 +2479,40 @@ func (a *Agent) expiry(ctx context.Context) {
 	}
 }
 
+func (a *Agent) appendCancellationsLocked(tasks []command, cursor string) ([]command, string) {
+	rows, err := a.journal.reader().Query("SELECT id,kind FROM cancellations WHERE id>? ORDER BY id LIMIT 32", cursor)
+	if err != nil {
+		return tasks, ""
+	}
+	defer rows.Close()
+	var next string
+	for rows.Next() {
+		var id, kind string
+		if rows.Scan(&id, &kind) != nil {
+			continue
+		}
+		next = id
+		// Startup, rewind and resume can revoke cancellation. Never carry
+		// a stale Remove across their settlement after releasing a.mu.
+		if kind == "instance" && (a.custodyUnknown[id] || a.starts.byID[id] != nil || a.fencedOps[id] != nil) {
+			continue
+		}
+		op := "remove"
+		if kind == "snapshot" {
+			op = "removeSnapshot"
+		}
+		tasks = append(tasks, command{Operation: op, ID: id, Key: op + ":" + id})
+	}
+	return tasks, next
+}
+
 func markCancelling(tx *sql.Tx, id, kind string) error {
-	// A concurrent finalize can retire the binding while we wait for the
-	// writer. Never resurrect terminal bindings or bypass queued cancellation.
-	result, err := tx.Exec("UPDATE bindings SET phase='cancelling' WHERE id=? AND phase NOT IN ('queued','removed','cancelled')", id)
+	// A concurrent finalize can retire the binding or lose proof of custody
+	// while we wait for the writer. Never undo either decision.
+	result, err := tx.Exec(`UPDATE bindings SET phase='cancelling' WHERE id=? AND kind=?
+		AND phase NOT IN ('queued','removed','cancelled')
+		AND NOT (phase='unknown' AND kind='snapshot')
+		AND NOT EXISTS (SELECT 1 FROM authority WHERE key=?)`, id, kind, custodyUnknownKey+id)
 	if err != nil {
 		return err
 	}
@@ -2389,20 +2523,28 @@ func markCancelling(tx *sql.Tx, id, kind string) error {
 	return err
 }
 
-func (a *Agent) queueCancellation(id, kind string) bool {
-	tx, err := a.journal.db.Begin()
+// The writer can block behind any other admission. Never wait for it under
+// a.mu or acquire a.mu while still holding the SQLite transaction.
+func (a *Agent) queueCancellation(id, kind string) {
+	if kind == "instance" && a.hasUnknownCustody(id) {
+		return
+	}
+	err := a.journal.batcher.Do(context.Background(), a.journal.db, func(tx *sql.Tx) error {
+		if err := markCancelling(tx, id, kind); err != nil {
+			return err
+		}
+		if kind == "snapshot" {
+			return a.fencePendingCheckpointTarget(tx, id)
+		}
+		return nil
+	})
 	if err != nil {
-		return false
-	}
-	defer tx.Rollback()
-	if markCancelling(tx, id, kind) != nil {
-		return false
-	}
-	if kind == "snapshot" && a.fencePendingCheckpointTarget(tx, id) != nil {
-		return false
+		slog.Warn("could not persist cancellation", "id", id, "kind", kind, "err", err)
+		return
 	}
 	if kind == "instance" {
+		a.mu.Lock()
 		a.invalidateDataStreamsLocked(id)
+		a.mu.Unlock()
 	}
-	return tx.Commit() == nil
 }

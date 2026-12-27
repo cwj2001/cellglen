@@ -57,6 +57,21 @@ func (n *NodeResources) sandboxRun(ctx context.Context, sid, home string) (*Runt
 	if !n.mu.TryLock() {
 		return nil, RuntimeCPUReceipt{}, errSandboxCgroupSamplerBusy
 	}
+	return n.sandboxRunLocked(ctx, sid, home)
+}
+
+// Exit attribution is a one-shot read before retirement, not a skippable
+// telemetry interval. Wait for the original handle even under admission load.
+func (n *NodeResources) sandboxRunBlocking(ctx context.Context, sid, home string) (*RuntimeCPURun, RuntimeCPUReceipt, error) {
+	if !n.SandboxCgroupMetricsEnabled() {
+		return nil, RuntimeCPUReceipt{}, nil
+	}
+	n.mu.Lock()
+	return n.sandboxRunLocked(ctx, sid, home)
+}
+
+// Consumes n.mu. Never enter a run lock or read its receipt under n.mu.
+func (n *NodeResources) sandboxRunLocked(ctx context.Context, sid, home string) (*RuntimeCPURun, RuntimeCPUReceipt, error) {
 	if err := n.beginWorkLocked(); err != nil {
 		n.mu.Unlock()
 		return nil, RuntimeCPUReceipt{}, err

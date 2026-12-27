@@ -15,12 +15,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// RunIdentity is the native accepted-current-run v2 receipt, not an ownership ACK.
-type RunIdentity struct {
-	PID        uint32 `json:"pid"`
-	StartTicks uint64 `json:"start_ticks"`
-	UID        uint32 `json:"uid"`
-}
 type processCounters struct{ start, user, system, guest uint64 }
 type cpuDomain struct {
 	path                 string
@@ -135,6 +129,9 @@ func newLinuxResourceReader() (*linuxResourceReader, error) {
 }
 func processCgroup(pid string) (string, error) {
 	b, err := os.ReadFile("/proc/" + pid + "/cgroup")
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+		return "", errNativeProcessExited
+	}
 	if err != nil {
 		return "", errors.New("cannot read process cgroup membership")
 	}
@@ -405,6 +402,9 @@ func (r *linuxResourceReader) readBusy() (uint64, error) {
 // on that guest CPU accounting skew.
 func readProcessStartTicks(pid uint32) (uint64, error) {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+		return 0, errNativeProcessExited
+	}
 	if err != nil {
 		return 0, errors.New("accepted native run unavailable")
 	}
@@ -416,8 +416,8 @@ func parseProcessStartTicks(b []byte) (uint64, error) {
 		return 0, errors.New("invalid native process counters")
 	}
 	f := strings.Fields(string(b[end+1:]))
-	if len(f) < 20 || f[0] == "Z" || f[0] == "X" {
-		return 0, errors.New("accepted native run exited or counters missing")
+	if len(f) < 20 {
+		return 0, errors.New("accepted native run counters missing")
 	}
 	start, err := strconv.ParseUint(f[19], 10, 64)
 	if err != nil {
@@ -426,7 +426,16 @@ func parseProcessStartTicks(b []byte) (uint64, error) {
 	if start == 0 {
 		return 0, errors.New("inconsistent native process start ticks")
 	}
+	if f[0] == "Z" || f[0] == "X" {
+		return start, errNativeProcessExited
+	}
 	return start, nil
+}
+
+// A zombie still has a start time. A different birth at the same PID is
+// identity drift, not evidence that this launch failed solely due to exit.
+func nativeProcessExited(id RunIdentity, ticks uint64, err error) bool {
+	return err == errNativeProcessExited && (ticks == 0 || ticks == id.StartTicks)
 }
 func readProcessCounters(pid uint32) (processCounters, error) {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
@@ -477,12 +486,17 @@ func (r *linuxResourceReader) validateRun(id RunIdentity, executable string, own
 		return proof, errors.New("native accepted run identity is invalid or foreign")
 	}
 	beforeStart, err := readProcessStartTicks(id.PID)
+	if nativeProcessExited(id, beforeStart, err) {
+		return proof, errNativeProcessExited
+	}
 	if err != nil || beforeStart != id.StartTicks {
 		return proof, errors.New("native accepted run identity changed")
 	}
 	path := fmt.Sprintf("/proc/%d", id.PID)
 	var st, expected, actual unix.Stat_t
-	if unix.Stat(path, &st) != nil || st.Uid != id.UID {
+	if err := unix.Stat(path, &st); err == unix.ENOENT || err == unix.ESRCH {
+		return proof, errNativeProcessExited
+	} else if err != nil || st.Uid != id.UID {
 		return proof, errors.New("native accepted run UID mismatch")
 	}
 	if unix.Stat(executable, &expected) != nil {
@@ -490,7 +504,12 @@ func (r *linuxResourceReader) validateRun(id RunIdentity, executable string, own
 	}
 	if jailed {
 		actual = expected
-	} else if unix.Stat(path+"/exe", &actual) != nil || expected.Dev != actual.Dev || expected.Ino != actual.Ino {
+	} else if err := unix.Stat(path+"/exe", &actual); err != nil || expected.Dev != actual.Dev || expected.Ino != actual.Ino {
+		if err == unix.ENOENT || err == unix.ESRCH {
+			if ticks, e := readProcessStartTicks(id.PID); nativeProcessExited(id, ticks, e) {
+				return proof, errNativeProcessExited
+			}
+		}
 		return proof, errors.New("native accepted run executable mismatch")
 	}
 	if owned == nil {
@@ -499,20 +518,25 @@ func (r *linuxResourceReader) validateRun(id RunIdentity, executable string, own
 			return proof, errors.New("native accepted run outside assigned node cgroup")
 		}
 	} else if !membershipCached {
-		if err := runtimeCPUValidateMembership(owned, id.PID); err != nil {
+		if err := runtimeCPUValidateMembership(owned, id); err != nil {
 			return proof, err
 		}
 	}
 	var affinity unix.CPUSet
-	if unix.SchedGetaffinity(int(id.PID), &affinity) != nil || affinity != r.affinity {
+	if err := unix.SchedGetaffinity(int(id.PID), &affinity); err == unix.ESRCH {
+		return proof, errNativeProcessExited
+	} else if err != nil || affinity != r.affinity {
 		return proof, errors.New("native accepted run CPU affinity differs from assigned node")
 	}
 	afterStart, err := readProcessStartTicks(id.PID)
+	if nativeProcessExited(id, afterStart, err) {
+		return proof, errNativeProcessExited
+	}
 	if err != nil || afterStart != beforeStart {
 		return proof, errors.New("native accepted run changed during identity validation")
 	}
 	if owned != nil && !membershipCached {
-		if err := runtimeCPUValidateMembership(owned, id.PID); err != nil {
+		if err := runtimeCPUValidateMembership(owned, id); err != nil {
 			return proof, err
 		}
 	}

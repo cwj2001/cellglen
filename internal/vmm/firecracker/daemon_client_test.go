@@ -60,6 +60,7 @@ type mockRPCResult struct {
 	resp   HelperRPCResponse
 	output []byte
 	fd     *os.File
+	drop   bool
 }
 
 func shortSocketDir(t *testing.T) string {
@@ -105,7 +106,9 @@ func startMockHelperDaemon(t *testing.T, handler func(req HelperRPCRequest, inpu
 				if res.fd != nil {
 					defer res.fd.Close()
 				}
-				_ = WriteHelperRPCResponse(c, res.resp, res.output, res.fd)
+				if !res.drop {
+					_ = WriteHelperRPCResponse(c, res.resp, res.output, res.fd)
+				}
 			}(conn)
 		}
 	}()

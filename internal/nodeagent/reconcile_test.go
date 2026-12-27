@@ -143,9 +143,7 @@ func TestCancellationWinsSavedLateCompletionWitness(t *testing.T) {
 		t.Fatal("completion fault hidden")
 	}
 	clearCompletionFault(t, h)
-	h.agent.mu.Lock()
 	h.agent.queueCancellation(q.ID, "instance")
-	h.agent.mu.Unlock()
 	report, err := h.client.Reconcile(context.Background(), "create:"+q.ID)
 	mustOK(t, err)
 	if report.Recovered != 0 {

@@ -584,6 +584,9 @@ func (f *Firecracker) ProveInstanceAbsent(ctx context.Context, id string) error 
 	if !identifier.MatchString(id) {
 		return errors.New("invalid absence identity")
 	}
+	if f.w.resources.NativeCustodyUnknown(id) {
+		return errIndeterminateCustody
+	}
 	run, tracked, err := f.w.resources.residentIdentity(id, f.Config().Home)
 	if err != nil {
 		return err

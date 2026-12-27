@@ -86,6 +86,7 @@ func (s *Server) localNodeConfig(cfg core.NodeConfig) nodeagent.Config {
 		MaxSnapshots:               s.cfg.MaxSnapshots,
 		MaxConcurrentGuestRequests: s.cfg.MaxConcurrentGuestRequests,
 		AutoPauseRetentionSeconds:  s.cfg.AutoPauseRetentionSeconds,
+		UnexpectedExitSweepSeconds: s.cfg.UnexpectedExitSweepSeconds,
 	}
 	if s.volumes != nil {
 		local.Volumes = &nodeagent.VolumeNodeConfig{Manager: s.volumes.manager}
