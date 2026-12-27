@@ -429,16 +429,16 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
-	writeErr := func(msg string) {
+	writeErr := func(msg, output string) {
 		_ = conn.SetWriteDeadline(time.Now().Add(daemonWriteTimeout))
 		_ = firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{
 			OK:    false,
 			Error: msg,
-		}, nil, nil)
+		}, []byte(output), nil)
 	}
 
 	if !daemonVerbAllowed(req.Verb) {
-		writeErr(fmt.Sprintf("unknown verb %q", req.Verb))
+		writeErr(fmt.Sprintf("unknown verb %q", req.Verb), "")
 		return
 	}
 
@@ -450,7 +450,7 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
 			<-permit
 			permit = d.statsSem
 		default:
-			writeErr(errStatsUnavailable.Error())
+			writeErr(errStatsUnavailable.Error(), "")
 			return
 		}
 	} else {
@@ -510,11 +510,11 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
 		}, &outBuf)
 	}()
 	if err != nil {
-		writeErr(err.Error())
+		writeErr(err.Error(), spawnRejectionOutput(req.Verb, err))
 		return
 	}
 	if outBuf.Len() > firecracker.MaxHelperRPCOutputBytes {
-		writeErr("helper RPC output exceeds bound")
+		writeErr("helper RPC output exceeds bound", "")
 		return
 	}
 

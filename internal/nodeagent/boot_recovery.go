@@ -97,6 +97,11 @@ func (a *Agent) isVolatileAfterBoot(ctx context.Context, id string, i core.Insta
 	if i.ID != id || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) {
 		return false, errors.New("invalid boot recovery execution owner")
 	}
+	// A reboot is not proof of the current slot occupant. Keep the fence
+	// and its attachments without blocking recovery of unrelated sandboxes.
+	if a.hasUnknownCustody(id) {
+		return false, nil
+	}
 	switch phase {
 	case "removed", "cancelled", "hibernated", "remote-hibernated":
 		return false, nil
@@ -154,6 +159,10 @@ func (a *Agent) recoverBootIDChange(ctx context.Context, current string) error {
 }
 
 func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance) error {
+	exit, err := a.pendingUnexpectedExit(ctx, i.ID)
+	if err != nil {
+		return err
+	}
 	if err := a.releaseVolatileBootVolumes(ctx, i.ID); err != nil {
 		return err
 	}
@@ -165,6 +174,16 @@ func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance) error {
 	}
 	if err := a.removeSuspensionArtifacts(ctx, i.ID); err != nil {
 		return err
+	}
+	if exit != nil {
+		if backend, ok := a.engine.(suspensionWitnessBackend); ok {
+			if err := backend.ForgetSuspension(ctx, i); err != nil {
+				return err
+			}
+		}
+		if err := a.releaseCheckpointPin(ctx, i.ID); err != nil {
+			return err
+		}
 	}
 	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -178,8 +197,14 @@ func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance) error {
 		"DELETE FROM deadlines WHERE id=?",
 		"DELETE FROM cancellations WHERE id=?",
 		"DELETE FROM authority WHERE key='suspension:'||?",
+		"DELETE FROM authority WHERE key='" + unexpectedExitKey + "'||?",
 	} {
 		if _, err := tx.ExecContext(ctx, stmt, i.ID); err != nil {
+			return err
+		}
+	}
+	if exit != nil {
+		if err := settleBootUnexpectedExit(ctx, tx, i.ID); err != nil {
 			return err
 		}
 	}
@@ -196,5 +221,41 @@ func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance) error {
 	a.mu.Lock()
 	a.releaseAdmission(i.ID, "instance")
 	a.mu.Unlock()
+	if exit != nil {
+		a.reportUnexpectedExit(i, exit)
+	}
+	return nil
+}
+
+// Emergency teardown can persist its retry marker without an operation or
+// intent. Materialize the canonical removal before failing interrupted work.
+func settleBootUnexpectedExit(ctx context.Context, tx *sql.Tx, id string) error {
+	q := command{Operation: "remove", ID: id, Key: "remove:" + id}
+	intent, err := json.Marshal(q)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(response{})
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO intents(key,payload) VALUES(?,?) ON CONFLICT(key) DO NOTHING", q.Key, intent); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO operations(key,sid,digest,result,phase)
+		SELECT key,?,?,?,'done' FROM intents WHERE key=? AND payload=?
+		ON CONFLICT(key) DO UPDATE SET phase=excluded.phase,result=excluded.result
+		WHERE operations.sid=excluded.sid AND operations.digest=excluded.digest`,
+		id, digestPayload(intent), raw, q.Key, intent)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("unexpected exit removal custody conflict")
+	}
 	return nil
 }

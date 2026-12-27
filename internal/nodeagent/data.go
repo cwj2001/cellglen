@@ -106,7 +106,7 @@ func (a *Agent) gateLocked(selected guestproxy.Request, owner core.ExecutionOwne
 		}
 		return core.Instance{}, errDataStreamExpired
 	}
-	if phase != "ready" || a.active[id] || i.ExpiresAt.IsZero() || a.egressIntegrityFencedLocked(id) {
+	if phase != "ready" || a.active[id] || i.ExpiresAt.IsZero() || a.custodyUnknown[id] || a.egressIntegrityFencedLocked(id) {
 		if envdHealth {
 			return core.Instance{}, errEnvdNotFound
 		}

@@ -190,6 +190,25 @@ func (r *RuntimeCPURoot) createRun(spec RuntimeCPURunSpec, trace *phasetrace.Rec
 	return runtimeCPUCreate(r.dir, r.path, r.id, limit, spec)
 }
 
+// WorkloadOOMKillCount reads the hierarchical counter from the pinned root.
+// Not every delegated hierarchy exposes memory events.
+func (n *NodeResources) WorkloadOOMKillCount() (uint64, bool) {
+	if !n.SandboxCgroupMetricsEnabled() || n.runtimeCPU.root == nil {
+		return 0, false
+	}
+	root := n.runtimeCPU.root
+	root.mu.RLock()
+	defer root.mu.RUnlock()
+	if root.dir == nil {
+		return 0, false
+	}
+	count, ok := memoryCounter(root.dir, "memory.events", "oom_kill")
+	if !ok {
+		return 0, false
+	}
+	return count, true
+}
+
 // Receipt exposes immutable root identity/capacity for the parent's accepted
 // plan before mkdir. Root receipts always have zero Child/Spec/Created fields.
 func (r *RuntimeCPURoot) Receipt() RuntimeCPUReceipt {

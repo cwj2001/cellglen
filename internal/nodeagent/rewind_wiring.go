@@ -103,6 +103,9 @@ func (a *Agent) rewindInstanceLocked(id string, restore bool) (core.Instance, er
 	if a.active[id] {
 		return i, ErrRewindInProgress
 	}
+	if a.custodyUnknown[id] {
+		return i, remoteError(custodyPending())
+	}
 	if a.egressIntegrityFencedLocked(id) {
 		return i, ErrRewindBackendUnavailable
 	}
@@ -368,15 +371,13 @@ func (b agentRewindBackend) SpawnFromStep(ctx context.Context, spec ForkSpawnSpe
 		EnvVars:           src.EnvVars, Metadata: src.Metadata, Deterministic: spec.Deterministic,
 	}
 	q := command{Operation: "restore", Key: "restore:" + req.OperationID, ID: snapID, Create: req.withRollout(&spec.Branch)}
-	out := b.executeWithStep(ctx, q, &stepRestore{source: src, engineRef: ref, accessToken: spec.AccessToken})
+	out := b.executeWithOptions(ctx, q, executionOptions{step: &stepRestore{source: src, engineRef: ref, accessToken: spec.AccessToken}})
 	b.observeOperation(observability.OpCreate, start, &out)
 	if err := remoteError(out); err != nil {
 		// A failed branch has no caller-visible ID to retry. Retain custody
 		// until the ordinary cancellation worker can confirm native cleanup.
-		if out.Pending && out.Instance != nil && out.Instance.AccessToken == spec.AccessToken {
-			b.mu.Lock()
+		if out.Pending && !out.CustodyUnknown && out.Instance != nil && out.Instance.AccessToken == spec.AccessToken {
 			b.queueCancellation(spec.SandboxID, "instance")
-			b.mu.Unlock()
 		}
 		return SandboxIdentity{}, err
 	}
@@ -485,6 +486,9 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 		}
 	}
 	b.guestTransport.Evict(i.ID)
+	if worker.IsIndeterminateCustody(err) {
+		return SandboxIdentity{}, remoteError(b.fenceInPlaceRestore(i))
+	}
 	if b.selfFenced.Load() {
 		return SandboxIdentity{}, remoteError(pending())
 	}

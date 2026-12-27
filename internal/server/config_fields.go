@@ -278,6 +278,14 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	if remote && cfg.AutoPauseRetentionSeconds != 0 {
 		return cfg, errors.New("configure autoPauseRetentionSeconds on each remote execution node")
 	}
+	if remote && cfg.UnexpectedExitSweepSeconds != 0 {
+		return cfg, errors.New("configure unexpectedExitSweepSeconds on each remote execution node")
+	}
+	if !remote {
+		if cfg.UnexpectedExitSweepSeconds, err = nodeagent.NormalizeUnexpectedExitSweepSeconds(cfg.UnexpectedExitSweepSeconds); err != nil {
+			return cfg, err
+		}
+	}
 	if cfg.MaxConcurrentTCPTunnels < 0 {
 		return cfg, errors.New("maxConcurrentTCPTunnels must not be negative")
 	}

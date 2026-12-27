@@ -24,7 +24,8 @@ const diagnosticTimeout = 5 * time.Second
 const diagnosticConcurrency = 16
 
 // REDMetrics emits a complete scrape in one write. Keep operation and
-// rejection series from the controller, resource series from the node only.
+// rejection series from the controller, resource and unexpected-exit series
+// from the node only.
 type redWriter struct {
 	io.Writer
 	node bool
@@ -38,11 +39,12 @@ func (w redWriter) Write(p []byte) (int, error) {
 		}
 		family := rest[:end+1]
 		rest = rest[end+1:]
-		resource := bytes.HasPrefix(family, []byte("# HELP sandbox_shared_chunk_")) ||
+		nodeOwned := bytes.HasPrefix(family, []byte("# HELP sandbox_shared_chunk_")) ||
 			bytes.HasPrefix(family, []byte("# HELP sandbox_balloon_")) ||
 			bytes.HasPrefix(family, []byte("# HELP sandbox_psi_")) ||
-			bytes.HasPrefix(family, []byte("# HELP sandbox_tiered_"))
-		if resource != w.node {
+			bytes.HasPrefix(family, []byte("# HELP sandbox_tiered_")) ||
+			bytes.HasPrefix(family, []byte("# HELP cellglen_sandbox_unexpected_exits_total "))
+		if nodeOwned != w.node {
 			continue
 		}
 		if _, err := w.Writer.Write(family); err != nil {

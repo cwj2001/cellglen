@@ -320,7 +320,7 @@ func (a *Agent) convergeFencedTeardown(ctx context.Context, targets map[string]*
 			}
 		}
 		target.done = nil
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || a.hasUnknownCustody(id) {
 			return
 		}
 		// A cancelled operation can still cross its final launch check. The
@@ -387,7 +387,7 @@ func (a *Agent) proveFencedSandboxAbsent(ctx context.Context, id string) bool {
 }
 
 func (a *Agent) removeFencedSandboxNative(ctx context.Context, id string) bool {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || a.hasUnknownCustody(id) {
 		return false
 	}
 	i, _, err := a.journal.instanceContext(ctx, id)
@@ -496,6 +496,9 @@ func (a *Agent) cancelFencedStartupsLocked() map[string]*fenceTarget {
 }
 
 func (a *Agent) killFencedSandbox(ctx context.Context, id string) {
+	if a.hasUnknownCustody(id) {
+		return
+	}
 	// Prevent publication on every retry, but keep the working images until
 	// native removal succeeds. The sandbox lock must not cover native I/O.
 	set, unlock := a.lockVolumes(id)
@@ -536,9 +539,7 @@ func (a *Agent) terminateVolumeFencedSandbox(id, volumeID, reason string) {
 	killCtx, cancel := a.fenceKillContext()
 	defer cancel()
 	slog.WarnContext(killCtx, "volume lease fenced; terminating sandbox", "nodeID", a.cfg.ID, "sandboxID", id, "volumeID", volumeID, "reason", reason)
-	a.mu.Lock()
 	a.queueCancellation(id, "instance")
-	a.mu.Unlock()
 	a.killFencedSandbox(killCtx, id)
 	a.execute(a.lifeCtx, command{Operation: "remove", ID: id, Key: "fence-remove:" + id})
 }

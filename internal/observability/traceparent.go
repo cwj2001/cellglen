@@ -289,7 +289,6 @@ const (
 	EventNodeDrainCompleted      = "node.drain.completed"
 	EventNodeFenced              = "node.fenced"
 	EventSandboxRemoteHibernated = "sandbox.remote_hibernated"
-	EventSandboxTerminated       = "sandbox.terminated"
 	EventSandboxFailover         = "sandbox.failover"
 	EventCertReloaded            = "tls.cert_reloaded"
 )

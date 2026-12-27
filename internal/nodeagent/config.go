@@ -126,6 +126,7 @@ type Config struct {
 	DynamicRulesKey              []byte                              `json:"-"`
 	StreamCredentialProvider     egressbroker.CredentialProvider     `json:"-"`
 	HeartbeatIntervalSeconds     int                                 `json:"heartbeatIntervalSeconds"`
+	UnexpectedExitSweepSeconds   int                                 `json:"unexpectedExitSweepSeconds,omitempty"`
 	ManagementBodyTimeoutSeconds int                                 `json:"managementBodyTimeoutSeconds"`
 	PortMin                      int                                 `json:"portMin"`
 	PortMax                      int                                 `json:"portMax"`

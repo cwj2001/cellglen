@@ -40,6 +40,8 @@ func (*RuntimeCPURoot) Receipt() RuntimeCPUReceipt { return RuntimeCPUReceipt{} 
 
 func (*RuntimeCPURoot) Close() error { return ErrRuntimeCPUUnsupported }
 
+func (*NodeResources) WorkloadOOMKillCount() (uint64, bool) { return 0, false }
+
 func (*RuntimeCPURun) Receipt() RuntimeCPUReceipt { return RuntimeCPUReceipt{} }
 
 func (*RuntimeCPURun) IsStartupBoosted() bool { return false }

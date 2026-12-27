@@ -339,7 +339,7 @@ func knownDebugEventKind(kind string) bool {
 	switch kind {
 	case observability.EventNodeRegistered, observability.EventNodeCordoned, observability.EventNodeUncordoned,
 		observability.EventNodeDrainStarted, observability.EventNodeDrainCompleted, observability.EventNodeFenced,
-		observability.EventSandboxRemoteHibernated, observability.EventSandboxTerminated, observability.EventSandboxFailover,
+		observability.EventSandboxRemoteHibernated, string(observability.EventSandboxTerminated), observability.EventSandboxFailover,
 		observability.EventCertReloaded, "sandbox.drain.failed", "sandbox.drain.skipped":
 		return true
 	}

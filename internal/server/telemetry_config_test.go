@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/server"
@@ -42,6 +43,46 @@ func persistTelemetryConfig(t *testing.T, data []byte) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestUnexpectedExitSweepConfig(t *testing.T) {
+	for _, tc := range []struct{ input, want int }{{-2, 0}, {-1, -1}, {0, 5}, {1, 1}, {300, 300}, {301, 0}} {
+		controller, node := telemetryConfigFixtures()
+		controller.UnexpectedExitSweepSeconds, node.UnexpectedExitSweepSeconds = tc.input, tc.input
+		c, controllerErr := server.NormalizeConfigFields(controller)
+		n, nodeErr := nodeagent.NormalizeConfigFields(node, false)
+		local, localErr := nodeagent.NormalizeConfigFields(node, true)
+		if tc.want == 0 {
+			if controllerErr == nil || nodeErr == nil || localErr == nil {
+				t.Errorf("accepted invalid interval %d: %v %v %v", tc.input, controllerErr, nodeErr, localErr)
+			}
+		} else if controllerErr != nil || nodeErr != nil || localErr != nil ||
+			c.UnexpectedExitSweepSeconds != tc.want || n.UnexpectedExitSweepSeconds != tc.want || local.UnexpectedExitSweepSeconds != tc.want {
+			t.Errorf("interval %d: controller=%d (%v), node=%d (%v), local=%d (%v)", tc.input,
+				c.UnexpectedExitSweepSeconds, controllerErr, n.UnexpectedExitSweepSeconds, nodeErr, local.UnexpectedExitSweepSeconds, localErr)
+		}
+	}
+}
+
+func TestUnexpectedExitSweepConfigRemoteController(t *testing.T) {
+	cfg, _ := telemetryConfigFixtures()
+	cfg.ClusterID, cfg.ControllerIdentity = "cluster", "controller"
+	cfg.TLS = &nodeagent.TLSFiles{CertFile: "/srv/controller.crt", KeyFile: "/srv/controller.key", CAFile: "/srv/ca.crt"}
+	cfg.Nodes = []core.NodeConfig{{
+		ID: "node", Address: "https://127.0.0.1:9443", TemplateID: cfg.TemplateID,
+		CPUCount: cfg.Worker.CPUCount, MemoryMB: cfg.Worker.MemoryMB, DiskSizeMB: cfg.Worker.DiskSizeMB,
+		MaxInstances: cfg.MaxInstances, PortMin: cfg.PortMin, PortMax: cfg.PortMax,
+	}}
+	if _, err := server.NormalizeConfigFields(cfg); err != nil {
+		t.Fatalf("invalid remote controller baseline: %v", err)
+	}
+	for _, interval := range []int{1, -1} {
+		cfg.UnexpectedExitSweepSeconds = interval
+		const want = "configure unexpectedExitSweepSeconds on each remote execution node"
+		if _, err := server.NormalizeConfigFields(cfg); err == nil || err.Error() != want {
+			t.Errorf("remote interval %d: error = %v, want %q", interval, err, want)
+		}
+	}
 }
 
 func TestTelemetryConfigRoundTripAndRedaction(t *testing.T) {

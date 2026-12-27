@@ -192,7 +192,8 @@ func (r *linuxResourceReader) rememberMembership(sid string, run *startingRun, n
 // A matching SID, path prefix, descendant or newly observed inode is never owned
 // membership. Status authenticates retained original root/child descriptors and
 // policy; procfs must name that exact child, including exact thread membership.
-func runtimeCPUValidateMembership(run *RuntimeCPURun, pid uint32) error {
+func runtimeCPUValidateMembership(run *RuntimeCPURun, id RunIdentity) error {
+	pid := id.PID
 	receipt := run.Receipt()
 	if !receipt.Created || !receipt.Configured || receipt.Retired || receipt.Child.Inode == 0 {
 		return errors.New("native run has no Configured original runtimeCPU child")
@@ -217,10 +218,17 @@ func runtimeCPUValidateMembership(run *RuntimeCPURun, pid uint32) error {
 		return errors.New("native accepted run is outside its exact original runtimeCPU child")
 	}
 	member, err := cgroupHasThread(path, pid)
+	if err == nil && !member {
+		if ticks, e := readProcessStartTicks(pid); nativeProcessExited(id, ticks, e) {
+			return errNativeProcessExited
+		}
+	}
 	if err != nil || !member {
 		return errors.New("native accepted run thread is outside its exact original runtimeCPU child")
 	}
-	if after, err := processCgroup(strconv.FormatUint(uint64(pid), 10)); err != nil || after != path {
+	if after, err := processCgroup(strconv.FormatUint(uint64(pid), 10)); err == errNativeProcessExited {
+		return err
+	} else if err != nil || after != path {
 		return errors.New("native accepted run cgroup changed during original membership proof")
 	}
 	_, err = run.Status()

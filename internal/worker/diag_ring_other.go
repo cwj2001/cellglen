@@ -8,6 +8,8 @@ import (
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 )
 
-func (*Firecracker) readVMLogs(_ context.Context, id string, _ bool) diagnostics.SandboxLogs {
-	return diagnostics.SandboxLogs{SandboxID: id}
+func (*Firecracker) readVMExitMetadata(context.Context, string) *diagnostics.VMExit { return nil }
+
+func (*Firecracker) readVMLogs(_ context.Context, id string, _ bool) vmLogRecord {
+	return vmLogRecord{SandboxLogs: diagnostics.SandboxLogs{SandboxID: id}}
 }

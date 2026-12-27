@@ -398,6 +398,22 @@ func (d *Driver) CloneRootfs(ctx context.Context, src, dst string, verified Veri
 	return d.rootfs.Clone(ctx, src, dst, 0600, verified)
 }
 
+// SpawnRejectionProof is the helper's error output when no child was started
+// or it proved the exact child had terminated. Older helpers omit the proof.
+const SpawnRejectionProof = "spawn: no live child\n"
+
+type spawnACKLostError struct{ cause error }
+
+func (e *spawnACKLostError) Error() string { return "Firecracker spawn ACK lost: " + e.cause.Error() }
+func (e *spawnACKLostError) Unwrap() error { return e.cause }
+
+// SpawnACKLost reports that a spawn may have run without a trusted birth or
+// a positive rejection. Its caller must not roll back using only the slot.
+func SpawnACKLost(err error) bool {
+	var lost *spawnACKLostError
+	return errors.As(err, &lost)
+}
+
 // start materializes the per-VM disk and has the helper spawn the jailed VMM.
 func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Placement, opts startOptions) (RunIdentity, error) {
 	if opts.SharedMemfd && (!opts.uffd || opts.snapshotID == "") {
@@ -483,7 +499,10 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 	}
 	var r RunIdentity
 	if err = json.Unmarshal(out, &r); err != nil {
-		return r, err
+		return RunIdentity{}, &spawnACKLostError{err}
+	}
+	if r.PID <= 1 || r.StartTicks == 0 {
+		return RunIdentity{}, &spawnACKLostError{errors.New("invalid helper spawn identity")}
 	}
 	// The monitor socket remains root-only until root performs the first guest
 	// execution under current-policy authorization and hands the socket over.
@@ -851,20 +870,25 @@ func (d *Driver) helper(ctx context.Context, args ...string) ([]byte, error) {
 }
 
 func (d *Driver) helperInput(ctx context.Context, input []byte, args ...string) ([]byte, error) {
+	spawn := len(args) > 0 && args[0] == "spawn"
 	if len(args) > 0 {
-		res, used, err := CallHelperDaemon(WithHelperSocket(ctx, d.HelperSocket), d.Helper, args[0], args[1:], input)
+		res, used, dispatched, err := callHelperDaemon(WithHelperSocket(ctx, d.HelperSocket), d.Helper, args[0], args[1:], input, false)
 		if used {
 			if res.FD != nil {
 				_ = res.FD.Close()
 			}
 			if err != nil {
+				var rejection *HelperDaemonError
+				if spawn && dispatched && (!errors.As(err, &rejection) || string(res.Output) != SpawnRejectionProof) {
+					err = &spawnACKLostError{err}
+				}
 				return nil, err
 			}
 			return res.Output, nil
 		}
 	}
 	command := exec.CommandContext(ctx, "sudo", append([]string{"-n", d.Helper}, args...)...)
-	if len(args) > 0 && args[0] == "status" && ctx.Done() != nil {
+	if len(args) > 0 && (spawn || args[0] == "boot" || args[0] == "status") && ctx.Done() != nil {
 		// A cancelled sudo process may leave a descendant holding the output
 		// pipes. Bound the wait for those pipes as well as the process itself.
 		command.WaitDelay = time.Second
@@ -874,7 +898,12 @@ func (d *Driver) helperInput(ctx context.Context, input []byte, args ...string) 
 	}
 	out, err := command.Output()
 	if err != nil {
-		return nil, fmt.Errorf("vmm-helper: %w (%s)", err, stderr(err))
+		cause := fmt.Errorf("vmm-helper: %w (%s)", err, stderr(err))
+		var exit *exec.ExitError
+		if spawn && command.Process != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1 || string(out) != SpawnRejectionProof) {
+			cause = &spawnACKLostError{cause}
+		}
+		return nil, cause
 	}
 	return out, nil
 }

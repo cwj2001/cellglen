@@ -71,8 +71,9 @@ var errRuntimeCPUDeleteReceiptChanged = errors.New("original runtimeCPU durable 
 
 type runtimeCPUCustodyUnknownError struct{ cause error }
 
-func (e *runtimeCPUCustodyUnknownError) Error() string { return e.cause.Error() }
-func (e *runtimeCPUCustodyUnknownError) Unwrap() error { return e.cause }
+func (e *runtimeCPUCustodyUnknownError) Error() string              { return e.cause.Error() }
+func (e *runtimeCPUCustodyUnknownError) Unwrap() error              { return e.cause }
+func (e *runtimeCPUCustodyUnknownError) IndeterminateCustody() bool { return true }
 
 type runtimeCPURetirementPendingError struct{ cause error }
 
@@ -497,25 +498,42 @@ func (n *NodeResources) decodeRuntimeCPURun(record runtimeCPUResourceRun, reside
 	return record, nil
 }
 
+// Keep the authority available for settlement, but a healthy writer probe
+// cannot recover skipped cgroups or promote interrupted startup forecasts.
+func (n *NodeResources) recoverRuntimeCPUCustody() {
+	if err := n.recoverRuntimeCPURuns(); err != nil {
+		n.latchLedgerErrLocked(err)
+		n.ledgerErrRecoverable = false
+	}
+}
+
 func (n *NodeResources) recoverRuntimeCPURuns() error {
-	rows, err := n.db.Query("SELECT sid FROM runtime_cpu_run")
+	// Capture the original debits before decoding any receipt or attempting
+	// any write. A failed receipt read must not turn a reservation into zero.
+	rows, err := n.db.Query(`SELECT c.sid,COALESCE(r.bytes,0),COALESCE(r.charged,0),COALESCE(r.reason,'')
+		FROM runtime_cpu_run c LEFT JOIN resident r ON r.sid=c.sid`)
 	if err != nil {
 		return err
 	}
-	var ids []string
+	type recovery struct {
+		sid, reason string
+		residentCharge
+	}
+	var pending []recovery
 	for rows.Next() {
-		var sid string
-		if err = rows.Scan(&sid); err != nil {
+		var r recovery
+		if err = rows.Scan(&r.sid, &r.declared, &r.charged, &r.reason); err != nil {
 			break
 		}
-		ids = append(ids, sid)
+		pending = append(pending, r)
 	}
 	err = errors.Join(err, rows.Err(), rows.Close())
 	if err != nil {
 		return err
 	}
 	var unknown error
-	for _, sid := range ids {
+	for _, r := range pending {
+		sid := r.sid
 		record, err := n.readRuntimeCPURun(sid)
 		if err == nil && record.receipt.Retired {
 			continue
@@ -527,18 +545,43 @@ func (n *NodeResources) recoverRuntimeCPURuns() error {
 			var run *RuntimeCPURun
 			allowStartupWeight := record.residentPhase == "native-starting" && record.state == "configured"
 			run, err = n.runtimeCPU.root.recoverRun(record.receipt, allowStartupWeight)
-			if err == nil && run.IsStartupBoosted() {
-				err = run.SettleSteadyWeight()
-			}
 			if run != nil {
 				n.runtimeCPU.runs[sid] = run
 			}
+			if err == nil && record.state != "configured" {
+				err = errors.New("original runtimeCPU creation was not confirmed")
+			}
+			if err == nil && run.IsStartupBoosted() {
+				err = run.SettleSteadyWeight()
+			}
+			if err == nil && allowStartupWeight && r.charged < r.declared {
+				err = n.recoverRuntimeCPUStartupCharge(sid, r.reason, r.residentCharge)
+			}
 		}
 		if err != nil {
-			unknown = errors.Join(unknown, n.runtimeCPUUnknownLocked(sid, err))
+			unknown = errors.Join(unknown, n.runtimeCPUUnknownLocked(sid, r.residentCharge, err))
 		}
 	}
 	return unknown
+}
+
+// A registered birth and a steady weight do not prove Finish committed.
+// Preserve the startup phase and original custody reason for native recovery.
+func (n *NodeResources) recoverRuntimeCPUStartupCharge(sid, reason string, r residentCharge) error {
+	result, err := n.db.Exec(`UPDATE resident SET charged=bytes
+		WHERE sid=? AND phase='native-starting' AND reason=? AND bytes=? AND charged=?`,
+		sid, reason, r.declared, r.charged)
+	if err != nil {
+		return err
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return errors.New("runtimeCPU interrupted startup reservation changed")
+	}
+	// loadCustodyFences already covered the difference for unverified births.
+	if n.indeterminateCustody[sid] == 0 {
+		n.committed += r.declared - r.charged
+	}
+	return nil
 }
 
 // SQLite FULL and BUSY fail the transaction; the driver rolls back on a failed
@@ -551,14 +594,16 @@ func runtimeCPUCommitOutcome(err error, writesComplete bool) error {
 	return err
 }
 
-func (n *NodeResources) promoteRuntimeCPUCharge(sid, reason string) (int64, error) {
+func (n *NodeResources) promoteResidentCharge(sid, reason string) (int64, error) {
 	var charged, maximum int64
 	var writesComplete bool
 	err := n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
 		if err := tx.QueryRow("SELECT charged,bytes FROM resident WHERE sid=?", sid).Scan(&charged, &maximum); err != nil {
 			return err
 		}
-		result, err := tx.Exec("UPDATE resident SET phase='unknown',reason=?,charged=bytes WHERE sid=?", reason, sid)
+		result, err := tx.Exec(`UPDATE resident SET phase='unknown',charged=bytes,
+			reason=CASE WHEN reason IN (?,?) THEN reason ELSE ? END WHERE sid=?`,
+			startupCustodyUnknownReason, runtimeCPUCustodyUnknownReason, reason, sid)
 		if err != nil {
 			return err
 		}
@@ -566,7 +611,9 @@ func (n *NodeResources) promoteRuntimeCPUCharge(sid, reason string) (int64, erro
 			return errors.New("runtimeCPU resident reservation missing during charge promotion")
 		}
 		if n.cfg.Disk != nil {
-			result, err = tx.Exec("UPDATE disk_resident SET phase='unknown',reason=? WHERE sid=?", reason, sid)
+			result, err = tx.Exec(`UPDATE disk_resident SET phase='unknown',
+				reason=CASE WHEN reason IN (?,?) THEN reason ELSE ? END WHERE sid=?`,
+				startupCustodyUnknownReason, runtimeCPUCustodyUnknownReason, reason, sid)
 			if err != nil {
 				return err
 			}
@@ -586,9 +633,11 @@ func (n *NodeResources) promoteRuntimeCPUCharge(sid, reason string) (int64, erro
 // The caller holds the claim or removal guard for this SID, so an eventual
 // promotion cannot race with refunding the same reservation.
 func (n *NodeResources) settleRuntimeCPURetirementCharge(sid, reason string) error {
-	delta, err := n.promoteRuntimeCPUCharge(sid, reason)
+	delta, err := n.promoteResidentCharge(sid, reason)
 	n.mu.Lock()
-	n.committed += delta
+	if n.indeterminateCustody[sid] == 0 {
+		n.committed += delta
+	}
 	if isRetryableLedgerError(err) {
 		if n.runtimeCPU.pendingRetirementCharges == nil {
 			n.runtimeCPU.pendingRetirementCharges = make(map[string]string)
@@ -644,11 +693,8 @@ func (n *NodeResources) retryRuntimeCPUSettlements() {
 		}
 	}
 	for sid, reason := range n.runtimeCPU.pendingRetirementCharges {
-		if n.claims[sid] == nil && !n.removing[sid] {
-			if n.removing == nil {
-				n.removing = make(map[string]bool)
-			}
-			n.removing[sid] = true
+		if n.claims[sid] == nil && !n.removingLocked(sid) {
+			n.guardRemovalLocked(sid)
 			promotions = append(promotions, promotion{sid, reason})
 		}
 	}
@@ -665,9 +711,9 @@ func (n *NodeResources) retryRuntimeCPUSettlements() {
 }
 
 // Only for exclusive open/recovery before the authority is published.
-func (n *NodeResources) runtimeCPUUnknownLocked(sid string, cause error) error {
-	delta, err := n.promoteRuntimeCPUCharge(sid, runtimeCPUCustodyUnknownReason)
-	n.committed += delta
+func (n *NodeResources) runtimeCPUUnknownLocked(sid string, r residentCharge, cause error) error {
+	n.fenceCustodyLocked(sid, r.declared, r.charged)
+	_, err := n.promoteResidentCharge(sid, runtimeCPUCustodyUnknownReason)
 	n.latchLedgerErrLocked(errors.Join(cause, err))
 	n.ledgerErrRecoverable = false
 	n.publishCapacityLocked()
@@ -675,23 +721,54 @@ func (n *NodeResources) runtimeCPUUnknownLocked(sid string, cause error) error {
 }
 
 func (n *NodeResources) runtimeCPUUnknown(sid string, cause error) error {
+	return n.promoteUnknownCustody(n.db, sid, runtimeCPUCustodyUnknownReason, cause)
+}
+
+// Loss of native custody alone fences the SID. A runtimeCPU failure or an
+// unreadable debit also fences admission independently of the promotion.
+func (n *NodeResources) promoteUnknownCustody(reader *sql.DB, sid, reason string, cause error) error {
 	n.mu.Lock()
+	if c := n.claims[sid]; c != nil {
+		c.fenceCustodyLocked()
+	} else if n.indeterminateCustody[sid] == 0 {
+		// A structural failure can involve the writer itself. Use the
+		// authenticated pre-retirement debit without waiting for it.
+		r := n.removing[sid]
+		if r.declared == 0 {
+			n.mu.Unlock()
+			err := reader.QueryRow("SELECT bytes,charged FROM resident WHERE sid=?", sid).Scan(&r.declared, &r.charged)
+			n.mu.Lock()
+			if err != nil {
+				cause = errors.Join(cause, err)
+			}
+		}
+		n.fenceCustodyLocked(sid, r.declared, r.charged)
+	}
 	if n.runtimeCPU != nil {
 		delete(n.runtimeCPU.pendingRetirementCharges, sid)
 	}
-	n.latchLedgerErrLocked(cause)
-	n.ledgerErrRecoverable = false
+	if cause != nil {
+		n.latchLedgerErrLocked(cause)
+		n.ledgerErrRecoverable = false
+	}
 	n.publishCapacityLocked()
 	n.mu.Unlock()
-	delta, err := n.promoteRuntimeCPUCharge(sid, runtimeCPUCustodyUnknownReason)
+	delta, err := n.promoteResidentCharge(sid, reason)
 	n.mu.Lock()
-	n.committed += delta
-	n.latchLedgerErrLocked(errors.Join(cause, err))
-	n.ledgerErrRecoverable = false
+	if n.indeterminateCustody[sid] == 0 {
+		n.committed += delta
+	}
+	if err != nil || cause != nil {
+		n.latchLedgerErrLocked(errors.Join(cause, err))
+		n.ledgerErrRecoverable = false
+		err = n.ledgerErr
+	}
 	n.publishCapacityLocked()
-	err = n.ledgerErr
 	n.mu.Unlock()
-	return &runtimeCPUCustodyUnknownError{cause: err}
+	if reason == runtimeCPUCustodyUnknownReason {
+		return &runtimeCPUCustodyUnknownError{cause: err}
+	}
+	return err
 }
 
 func (c *StartupClaim) unknownRuntimeCPU(cause error) error {
@@ -820,7 +897,7 @@ func (n *NodeResources) persistRuntimeCPUIntent(ctx context.Context, sid, owner,
 		if _, err := tx.Exec("INSERT INTO runtime_cpu_run(sid,owner,operation,receipt,state) VALUES(?,?,?,?,'intent')", sid, owner, operation, encoded); err != nil {
 			return err
 		}
-		result, err := tx.Exec("UPDATE resident SET phase='native-starting',reason='native-startup-identity-pending',pid=0,start_ticks=0,uid=0,exe_dev=0,exe_ino=0 WHERE sid=? AND owner=?", sid, owner)
+		result, err := tx.Exec("UPDATE resident SET phase='native-starting',reason=?,pid=0,start_ticks=0,uid=0,exe_dev=0,exe_ino=0 WHERE sid=? AND owner=?", startupCustodyPendingReason, sid, owner)
 		if err != nil {
 			return err
 		}
@@ -828,7 +905,7 @@ func (n *NodeResources) persistRuntimeCPUIntent(ctx context.Context, sid, owner,
 			return errors.New("original runtimeCPU resident reservation changed before intent")
 		}
 		if n.cfg.Disk != nil {
-			if _, err = tx.Exec("UPDATE disk_resident SET phase='native-starting',reason='native-startup-identity-pending',guest_inodes=COALESCE(NULLIF(?,0),guest_inodes) WHERE sid=? AND owner=?", guest, sid, owner); err != nil {
+			if _, err = tx.Exec("UPDATE disk_resident SET phase='native-starting',reason=?,guest_inodes=COALESCE(NULLIF(?,0),guest_inodes) WHERE sid=? AND owner=?", startupCustodyPendingReason, guest, sid, owner); err != nil {
 				return err
 			}
 		}
@@ -948,13 +1025,14 @@ func (n *NodeResources) prepareRetireRuntimeCPURunForDelete(ctx context.Context,
 	var previous RunIdentity
 	var rebootRetired bool
 	var record runtimeCPUResourceRun
+	var charge residentCharge
 	var operation sql.NullString
-	err := n.readHandle().QueryRowContext(ctx, `SELECT r.owner,r.phase,r.pid,r.start_ticks,r.uid,
+	err := n.readHandle().QueryRowContext(ctx, `SELECT r.owner,r.phase,r.pid,r.start_ticks,r.uid,r.bytes,r.charged,
 		CASE WHEN c.sid IS NULL AND ? THEN EXISTS(SELECT 1 FROM metadata WHERE key=? AND value=r.owner) ELSE 0 END,
 		COALESCE(c.owner,''),c.operation,COALESCE(c.receipt,''),COALESCE(c.state,'')
 		FROM resident r LEFT JOIN runtime_cpu_run c ON c.sid=r.sid WHERE r.sid=?`,
 		n.cfg.AllowCrashRebootRebind, runtimeCPURebootKey+sid, sid).
-		Scan(&actual, &phase, &previous.PID, &previous.StartTicks, &previous.UID,
+		Scan(&actual, &phase, &previous.PID, &previous.StartTicks, &previous.UID, &charge.declared, &charge.charged,
 			&rebootRetired, &record.owner, &operation, &record.encoded, &record.state)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		// Do not promote on a read failure before an explicit owner has
@@ -966,6 +1044,9 @@ func (n *NodeResources) prepareRetireRuntimeCPURunForDelete(ctx context.Context,
 	}
 	n.mu.Lock()
 	run := n.runtimeCPU.runs[sid]
+	if err == nil && n.removingLocked(sid) {
+		n.removing[sid] = charge
+	}
 	n.mu.Unlock()
 	if !operation.Valid {
 		if run != nil {

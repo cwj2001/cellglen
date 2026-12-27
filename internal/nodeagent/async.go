@@ -443,7 +443,7 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 	// The durable cancellation reaper also owns this work across crashes.
 	a.mu.Lock()
 	remove := false
-	if !a.closed && (out.Pending || start.cancelled) {
+	if !a.closed && !a.custodyUnknown[job.id] && (out.Pending || start.cancelled) {
 		_, phase, err := a.journal.instance(job.id)
 		remove = err == nil && phase == "cancelling"
 	}

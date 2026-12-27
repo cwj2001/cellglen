@@ -51,6 +51,18 @@ func (p *NodeConditionConfig) Validate() error {
 	return nil
 }
 
+// NormalizeUnexpectedExitSweepSeconds applies the same policy to standalone
+// and embedded execution. A negative one disables both periodic and OOM scans.
+func NormalizeUnexpectedExitSweepSeconds(seconds int) (int, error) {
+	if seconds < -1 || seconds > 300 {
+		return 0, errors.New("unexpectedExitSweepSeconds must be -1, 0 (default), or between 1 and 300")
+	}
+	if seconds == 0 {
+		return 5, nil
+	}
+	return seconds, nil
+}
+
 // NormalizeConfigFields applies node defaults and validates configuration fields
 // without opening transports, journals, storage credentials or engine resources.
 func NormalizeConfigFields(c Config, local bool) (Config, error) {
@@ -249,6 +261,9 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 	}
 	if c.HeartbeatIntervalSeconds < 1 || c.HeartbeatIntervalSeconds > 300 {
 		return c, errors.New("invalid heartbeat interval")
+	}
+	if c.UnexpectedExitSweepSeconds, err = NormalizeUnexpectedExitSweepSeconds(c.UnexpectedExitSweepSeconds); err != nil {
+		return c, err
 	}
 	bindings := make(map[string]bool, len(c.StorageBindings))
 	for _, binding := range c.StorageBindings {

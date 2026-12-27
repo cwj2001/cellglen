@@ -291,6 +291,7 @@ type response struct {
 	Pending                 bool                        `json:"pending,omitempty"`
 	NativeStarted           bool                        `json:"nativeStarted,omitempty"`
 	CleanupConfirmed        bool                        `json:"cleanupComplete,omitempty"`
+	CustodyUnknown          bool                        `json:"custodyUnknown,omitempty"`
 	VolumesAbortedSuspended bool                        `json:"volumesAbortedSuspended,omitempty"`
 	Info                    *NodeInfo                   `json:"info,omitempty"`
 	PlacementHint           *PlacementCapacityHint      `json:"placementHint,omitempty"`
@@ -325,6 +326,7 @@ type Error struct {
 	Pending                  bool
 	Started                  bool
 	Cleaned                  bool
+	CustodyUnknown           bool                   `json:"custodyUnknown,omitempty"`
 	VolumesAbortedSuspended  bool                   `json:"volumesAbortedSuspended,omitempty"`
 	StartupStage             string                 `json:"startupStage,omitempty"`
 	PlacementHint            *PlacementCapacityHint `json:"-"`
@@ -340,6 +342,9 @@ func (e *Error) Error() string {
 }
 func (e *Error) CleanupComplete() bool { return e.Cleaned }
 func (e *Error) NativeStarted() bool   { return e.Started }
+
+// IndeterminateCustody forbids slot-based cleanup even after a disconnect.
+func (e *Error) IndeterminateCustody() bool { return e.CustodyUnknown }
 
 // AuthenticatedDisposition reports whether this error's disposition was received
 // by Client from a TLS-authenticated, HTTP-200, strictly decoded response with a
@@ -365,10 +370,15 @@ func remoteError(r response) error {
 	if r.Code == "" {
 		return nil
 	}
-	return &Error{Code: r.Code, Pending: r.Pending, Started: r.NativeStarted, Cleaned: r.CleanupConfirmed, VolumesAbortedSuspended: r.VolumesAbortedSuspended, StartupStage: safeStartupStage(r.StartupStage), PlacementHint: r.PlacementHint}
+	return &Error{Code: r.Code, Pending: r.Pending, Started: r.NativeStarted, Cleaned: r.CleanupConfirmed, CustodyUnknown: r.CustodyUnknown, VolumesAbortedSuspended: r.VolumesAbortedSuspended, StartupStage: safeStartupStage(r.StartupStage), PlacementHint: r.PlacementHint}
 }
 func pending() response {
 	return response{Code: "operation_pending", Pending: true, NativeStarted: true}
+}
+func custodyPending() response {
+	out := pending()
+	out.CustodyUnknown = true
+	return out
 }
 func refused(code string) response { return response{Code: code, CleanupConfirmed: true} }
 

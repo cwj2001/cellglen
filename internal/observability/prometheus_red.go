@@ -52,6 +52,8 @@ const (
 
 var operations = [...]Operation{OpCreate, OpRestore, OpHibernate, OpDelete, OpExec, OpGatewayProxy}
 
+var unexpectedExitReasons = [...]string{"oom_killed", "signaled", "exited", "process_missing"}
+
 var rejectionReasons = [...]RejectionReason{
 	RejectCapacity, RejectMemoryWatermark, RejectWriteGuard, RejectLabelMismatch,
 	RejectTaintMismatch, RejectConflict409, RejectOther,
@@ -110,8 +112,9 @@ type operationMetrics struct {
 // REDMetrics records sandbox rates, errors, durations and resource metrics.
 // Its zero value is ready for concurrent use. Do not copy it after first use.
 type REDMetrics struct {
-	ops        [len(operations)]operationMetrics
-	rejections [len(rejectionReasons)]atomic.Uint64
+	ops             [len(operations)]operationMetrics
+	rejections      [len(rejectionReasons)]atomic.Uint64
+	unexpectedExits [len(unexpectedExitReasons)]atomic.Uint64
 
 	eventSink        atomic.Pointer[AsyncEventSink]
 	cacheHitRatio    atomic.Uint64
@@ -147,6 +150,14 @@ func (m *REDMetrics) ObserveOperation(op Operation, d time.Duration, ok bool) {
 // IncRejection counts an admission rejection under its normalized reason.
 func (m *REDMetrics) IncRejection(reason string) {
 	m.rejections[rejectionIndex(reason)].Add(1)
+}
+
+// IncUnexpectedExit counts committed unexpected removals only. Never turn a
+// caller-provided string into a new Prometheus label.
+func (m *REDMetrics) IncUnexpectedExit(reason string) {
+	if i := slices.Index(unexpectedExitReasons[:], reason); i >= 0 {
+		m.unexpectedExits[i].Add(1)
+	}
 }
 
 func storeClamped(dst *atomic.Uint64, v, limit float64) {
@@ -238,6 +249,13 @@ func (m *REDMetrics) WritePrometheus(w io.Writer) error {
 	for i, reason := range rejectionReasons {
 		write(rejections+`{reason="`, string(reason), `"} `)
 		writeUint(m.rejections[i].Load())
+	}
+
+	const exits = "cellglen_sandbox_unexpected_exits_total"
+	family(exits, "counter", "Sandboxes removed after unexpected exits.")
+	for i, reason := range unexpectedExitReasons {
+		write(exits+`{reason="`, reason, `"} `)
+		writeUint(m.unexpectedExits[i].Load())
 	}
 
 	scalar := func(name, kind, help, value string) {

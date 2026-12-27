@@ -36,6 +36,7 @@ type Config struct {
 	MaxConcurrentTCPTunnels      int                                 `json:"maxConcurrentTCPTunnels,omitempty"`
 	Volumes                      *VolumesConfig                      `json:"volumes,omitempty"`
 	AutoPauseRetentionSeconds    int                                 `json:"autoPauseRetentionSeconds,omitempty"`
+	UnexpectedExitSweepSeconds   int                                 `json:"unexpectedExitSweepSeconds,omitempty"`
 	PortMin                      int                                 `json:"portMin"`
 	PortMax                      int                                 `json:"portMax"`
 	HTTPPorts                    []int                               `json:"httpPorts,omitempty"`

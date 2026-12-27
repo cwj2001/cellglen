@@ -306,7 +306,7 @@ func (f *Firecracker) materializedSnapshotDir(id string) string {
 	return filepath.Join(f.Config().Home, "snapshots", "mat-"+digestBytes([]byte(id))[:32])
 }
 func (f *Firecracker) netPath(id string) string {
-	return filepath.Join(f.Config().Home, "networks", id+".json")
+	return filepath.Join(f.w.config.Home, "networks", id+".json")
 }
 
 func (f *Firecracker) DirectPeerAddr(id string) (netip.Addr, error) {
@@ -1062,12 +1062,19 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			stage = next
 		}
 	}
-	retain := false
+	retain, indeterminateCustody := false, false
 	defer func() {
 		span.End()
 		cleanup := true
 		if claim != nil {
-			err = errors.Join(err, claim.Finish(owned, err == nil || retain))
+			// Even without runtimeCPU, a run whose custody we cannot prove
+			// keeps its full commitment instead of settling as ready.
+			err = errors.Join(err, claim.Finish(owned, err == nil || retain && !indeterminateCustody))
+		}
+		if IsIndeterminateCustody(err) {
+			// In particular a rewind that never stopped its source still
+			// has native custody to preserve, not a rollback to run.
+			indeterminateCustody, retain = true, true
 		}
 		// Remove owns listener teardown. After a possibly dispatched thaw,
 		// the retained VM must keep both existing and new sharedfs streams.
@@ -1076,6 +1083,9 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			e := f.Remove(c, i)
 			stop()
 			cleanup = e == nil
+			if IsIndeterminateCustody(e) {
+				indeterminateCustody = true
+			}
 			err = errors.Join(err, e)
 		} else if err != nil && retain {
 			cleanup = false
@@ -1099,7 +1109,10 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 		if err != nil {
 			result = core.LifecycleResult{}
-			err = &StartupError{cause: err, stage: stage, cleanupComplete: cleanup, nativeStarted: owned}
+			err = &StartupError{
+				cause: err, stage: stage, cleanupComplete: cleanup, nativeStarted: owned,
+				indeterminateCustody: indeterminateCustody,
+			}
 		}
 	}()
 	specs := sharedDirMounts(ctx)
@@ -1504,6 +1517,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	mark("vmm restore")
 	phase("vmm_restore")
 	var run fcRun
+	var terminated bool
 	// The single start attempt: the node authority names the exact original
 	// cgroup child and the helper places the VMM there before it executes.
 	var placement RuntimeCPUPlacement
@@ -1529,12 +1543,23 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 		run, err = boot.Boot(ctx, i.ID, machine, disk, n, placement, bootArgs)
 	} else if memBackend == firecracker.MemBackendUffd {
-		run, err = f.restoreWithUFFD(ctx, i.ID, input, disk, n, placement, overlay, remote)
+		run, terminated, err = f.restoreWithUFFD(ctx, i.ID, input, disk, n, placement, overlay, remote)
 		remote = nil // restoreWithUFFD consumes the backing even on failure.
 	} else {
 		run, err = f.driver.Restore(ctx, i.ID, input, disk, n, placement)
 	}
 	if err != nil {
+		if !terminated && run.PID != 0 {
+			dead, proofErr := f.proveVMRunExited(i.ID, n.Index, run)
+			terminated = dead && proofErr == nil
+			if proofErr != nil {
+				err = errors.Join(err, proofErr)
+			}
+		}
+		if !terminated && (run.PID != 0 || firecracker.SpawnACKLost(err)) {
+			retain, indeterminateCustody = true, true
+			err = claim.markNativeCustodyUnknown(err)
+		}
 		return
 	}
 	// A same-slot replacement is still frozen. Until thaw dispatch, failure
@@ -1542,12 +1567,15 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	// A strict restore must likewise retire a guest that cannot verify its
 	// mounts, so its adopted leases can return to suspended custody.
 	retain = retained == nil && len(specs) == 0 && mountMode != MountRequireExisting
-	uid, e := processUID(run.PID)
-	if e != nil {
-		err = e
-		return
-	}
-	if err = claim.Register(RunIdentity{PID: uint32(run.PID), StartTicks: run.StartTicks, UID: uid}, f.Config().Firecracker); err != nil {
+	uid, uidErr := processUID(run.PID)
+	var exited bool
+	exited, indeterminateCustody, err = f.registerVMRun(claim, n.Index, run, uid, uidErr)
+	if err != nil {
+		if exited {
+			retain = false
+		} else if indeterminateCustody {
+			retain = true
+		}
 		return
 	}
 	if cfg := f.w.config.Balloon; cfg != nil && !cold {
@@ -1761,6 +1789,34 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	}
 	return
 }
+
+// A failed UID lookup or early registration exit never authorizes teardown.
+// The helper must still own this exact birth in our slot and report it dead.
+func (f *Firecracker) registerVMRun(claim *StartupClaim, slot int, run fcRun, uid uint32, uidErr error) (exited, indeterminateCustody bool, err error) {
+	err = uidErr
+	if err == nil {
+		err = claim.Register(RunIdentity{PID: uint32(run.PID), StartTicks: run.StartTicks, UID: uid}, f.w.config.Firecracker)
+		if err == nil {
+			return false, false, nil
+		}
+		if err != errRunExitedBeforeRegister {
+			// A rejected identity cannot authorize slot-level cleanup.
+			return false, true, claim.markNativeCustodyUnknown(err)
+		}
+	}
+	if dead, proofErr := f.proveVMRunExited(claim.sid, slot, run); proofErr == nil && dead {
+		return true, false, err
+	}
+	return false, true, claim.markNativeCustodyUnknown(err)
+}
+
+func (f *Firecracker) proveVMRunExited(id string, slot int, run fcRun) (bool, error) {
+	// Settling native custody must not depend on the caller's lifetime.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return f.runExited(ctx, id, slot, run)
+}
+
 func processUID(pid int) (uint32, error) {
 	b, e := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 	if e != nil {
@@ -1841,6 +1897,14 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 	if !identifier.MatchString(i.ID) {
 		return errors.New("invalid instance ID")
 	}
+	resources, home := f.w.resources, f.Config().Home
+	if err := f.waitUFFDFence(ctx, i.ID); err != nil {
+		return err
+	}
+	if err := resources.beginResidentRemoval(i.ID, home, true); err != nil {
+		return err
+	}
+	defer resources.endResidentRemoval(i.ID)
 	f.takeNetworkPlan(i.ID)
 	if closeErr := f.stopSharedFSForVM(i.ID); closeErr != nil {
 		defer func() { err = errors.Join(err, closeErr) }()
@@ -1902,7 +1966,7 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 		return err
 	}
 	f.reapTemplateBackings()
-	return f.w.resources.ConfirmAbsent(i.ID, f.Config().Home)
+	return resources.settleResidentRemoval(i.ID, home)
 }
 func (f *Firecracker) ProveInstance(ctx context.Context, i core.Instance, s core.Storage) error {
 	if e := f.validateInstance(i); e != nil {

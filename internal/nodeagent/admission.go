@@ -1,16 +1,24 @@
 package nodeagent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"github.com/cwj2001/cellglen/internal/core"
 	"slices"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
 )
 
 // Rebuilt only at startup/import; ordinary admission never enumerates guests.
-func (a *Agent) loadAdmission() error {
-	rows, err := a.journal.db.Query("SELECT b.id,b.kind,b.payload,COALESCE(d.expires,0) FROM bindings b LEFT JOIN deadlines d ON d.id=b.id WHERE b.phase NOT IN ('removed','cancelled') ORDER BY b.id")
+func (a *Agent) loadAdmission(ctx context.Context) error {
+	markers, err := a.loadCustodyMarkers()
+	if err != nil {
+		return err
+	}
+	rows, err := a.journal.db.Query(`SELECT b.id,b.kind,b.payload,COALESCE(d.expires,0),c.key IS NOT NULL
+		FROM bindings b LEFT JOIN deadlines d ON d.id=b.id LEFT JOIN authority c ON c.key=?||b.id
+		WHERE b.phase NOT IN ('removed','cancelled') ORDER BY b.id`, custodyUnknownKey)
 	if err != nil {
 		return err
 	}
@@ -20,11 +28,13 @@ func (a *Agent) loadAdmission() error {
 	a.reservedSnapshots = make(map[string]bool)
 	a.ambiguousAdmissions = make(map[string]bool)
 	expected := make(map[string][]core.PortMapping)
+	var fences, unsettled []string
 	for rows.Next() {
 		var id, kind string
 		var raw []byte
 		var deadline int64
-		if err = rows.Scan(&id, &kind, &raw, &deadline); err != nil {
+		var fenced bool
+		if err = rows.Scan(&id, &kind, &raw, &deadline, &fenced); err != nil {
 			break
 		}
 		if kind == "instance" {
@@ -40,7 +50,16 @@ func (a *Agent) loadAdmission() error {
 			} else {
 				expected[id] = value.Ports
 			}
-			if deadline != 0 {
+			// Independent evidence still owns the fence when the journal
+			// is unable to project it. Do not schedule expiry in that case.
+			if marked := markers[id]; marked || fenced || a.resources.NativeCustodyUnknown(id) {
+				if !marked {
+					fences = append(fences, id)
+				}
+				if marked || !fenced {
+					unsettled = append(unsettled, id)
+				}
+			} else if deadline != 0 {
 				a.scheduleExpiry(id, time.Unix(0, deadline))
 			}
 			a.instanceCount++
@@ -55,6 +74,18 @@ func (a *Agent) loadAdmission() error {
 	err = errors.Join(err, rows.Err(), rows.Close())
 	if err != nil {
 		return err
+	}
+	// Install fences only after closing the writer cursor: fenceCustody takes mu.
+	for _, id := range fences {
+		a.fenceCustody(id)
+	}
+	for _, id := range unsettled {
+		marked := markers[id]
+		err := a.persistUnknownCustody(ctx, id)
+		if err != nil && !marked {
+			marked = a.recordUnknownCustody(id)
+		}
+		a.finishCustodyPersist(id, marked, err)
 	}
 	rows, err = a.journal.db.Query("SELECT id,guest_port,host_port FROM binding_ports ORDER BY id,guest_port")
 	if err != nil {

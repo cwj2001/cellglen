@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"strings"
 	"time"
 
@@ -514,6 +515,11 @@ func (a *Agent) readStepCatalogs(ctx context.Context, owned map[string]ownedStep
 		}
 		return make(map[string]*rewindSandbox), nil, nil
 	}
+	// Reattached DNS and audit handlers can take mu before the sole writer.
+	// Never acquire mu while the catalog cursor holds that connection.
+	a.mu.Lock()
+	custodyUnknown := maps.Clone(a.custodyUnknown)
+	a.mu.Unlock()
 	rows, err := db.QueryContext(ctx, `SELECT c.sandbox_id,c.sequence,c.generation,c.active_sequence,c.pending_sequence,
 		s.sequence,s.name,s.snapshot_id,s.created_at,s.size_bytes,s.egress,s.volumes_attached,s.volume_fingerprint,
 		EXISTS(SELECT 1 FROM bindings AS b WHERE b.id=s.snapshot_id AND b.phase NOT IN ('removed','cancelled'))
@@ -552,11 +558,12 @@ func (a *Agent) readStepCatalogs(ctx context.Context, owned map[string]ownedStep
 			}
 			current = &rewindSandbox{identity: rewindIdentity(i), sequence: sequence, generation: generation}
 			active, pending, pendingFound = activeSequence, pendingSequence, false
-			if phase != "removing" && phase != "cancelling" {
-				// The independent integrity fence can supersede either
-				// rewind phase without retiring the named snapshots.
-				fenced := phase == egressIntegrityUnknownPhase && a.egressAudit.fenced(sid)
-				if !fenced && (phase == "rewind-pending") != pending.Valid {
+			// An independent fence can leave a stale cancelling phase
+			// without retiring the target or its named snapshots.
+			fenced := custodyUnknown[sid]
+			if fenced || phase != "removing" && phase != "cancelling" {
+				if !fenced && (phase == "rewind-pending") != pending.Valid &&
+					!(phase == egressIntegrityUnknownPhase && a.egressAudit.fenced(sid)) {
 					return nil, nil, errInvalidStepCatalog
 				}
 				catalogs[sid] = current

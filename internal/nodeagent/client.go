@@ -92,13 +92,15 @@ func (out *peerResponse) UnmarshalJSON(data []byte) error {
 		Pending                 json.RawMessage `json:"pending"`
 		NativeStarted           json.RawMessage `json:"nativeStarted"`
 		CleanupComplete         json.RawMessage `json:"cleanupComplete"`
+		CustodyUnknown          json.RawMessage `json:"custodyUnknown"`
 		VolumesAbortedSuspended json.RawMessage `json:"volumesAbortedSuspended"`
 	}
 	var code string
 	if !uniquePersistedFields(data) || json.Unmarshal(data, &header) != nil ||
 		header.Code != nil && (bytes.Equal(header.Code, []byte("null")) || json.Unmarshal(header.Code, &code) != nil) ||
 		bytes.Equal(header.Pending, []byte("null")) || bytes.Equal(header.NativeStarted, []byte("null")) ||
-		bytes.Equal(header.CleanupComplete, []byte("null")) || bytes.Equal(header.VolumesAbortedSuspended, []byte("null")) {
+		bytes.Equal(header.CleanupComplete, []byte("null")) || bytes.Equal(header.CustodyUnknown, []byte("null")) ||
+		bytes.Equal(header.VolumesAbortedSuspended, []byte("null")) {
 		return errors.New("invalid peer response")
 	}
 	type fields response
@@ -122,6 +124,7 @@ func (out *peerResponse) UnmarshalJSON(data []byte) error {
 		err = d.Decode(&wire)
 	}
 	if err != nil || wire.Format != 3 || wire.Owner != nil && decodePeerOwner(wire.Owner, &wire.fields.Owner) != nil ||
+		wire.CustodyUnknown && (code != "operation_pending" || !wire.Pending || !wire.NativeStarted || wire.CleanupConfirmed) ||
 		wire.VolumesAbortedSuspended && (code == "" || wire.Pending || !wire.CleanupConfirmed) {
 		return errors.New("invalid peer response")
 	}

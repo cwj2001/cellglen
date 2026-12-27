@@ -380,9 +380,29 @@ func encodeJailSpecBinary(s jailSpec, memoryMerge bool, oomScoreAdj *int) ([]byt
 	return buf, nil
 }
 
+// An error after a child was started is not a rejection unless this helper
+// positively proved that child exited. Neither transport should add proof to it.
+type unprovenSpawnError struct{ error }
+
+func (e *unprovenSpawnError) Unwrap() error { return e.error }
+
+func spawnRejectionOutput(verb string, err error) string {
+	var unproven *unprovenSpawnError
+	if verb == "spawn" && !errors.As(err, &unproven) {
+		return firecracker.SpawnRejectionProof
+	}
+	return ""
+}
+
 // spawn runs under the slot lock. Only an explicit snapshot replacement
 // may reuse the same sandbox's dead no-NIC reservation.
 func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error) {
+	mayBeLive := false
+	defer func() {
+		if result != nil && mayBeLive {
+			result = &unprovenSpawnError{result}
+		}
+	}()
 	if !identifier.MatchString(s.ID) || (s.Snapshot != "" && !firecracker.ValidSnapshotID(s.Snapshot)) {
 		return errors.New("invalid id or snapshot")
 	}
@@ -648,19 +668,30 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	if err = h.jailNS.start(c); err != nil {
 		return err
 	}
+	mayBeLive = true
 	childPID := c.Process.Pid
 	r, alive, err := firecracker.ProcessIdentity(childPID)
 	if err != nil || !alive {
+		// The direct child has not been reaped, so a successful pidfd
+		// exit observation is proof; a failed observation is not.
+		mayBeLive = err != nil
+		_ = parent.Close()
 		_ = c.Process.Kill()
 		_ = c.Wait()
-		return errors.New("VMM exited at spawn")
+		return errors.Join(errors.New("VMM exited at spawn"), err)
 	}
 	// Custody is durable before the child is allowed to enter a namespace or
 	// execute any VMM code. A failed reply leaves a discoverable recorded run.
+	killChild := func() error {
+		killErr := firecracker.KillIdentity(r)
+		mayBeLive = killErr != nil
+		return killErr
+	}
 	if err = h.saveSpawn(vm, &record, s, r); err != nil {
-		_ = c.Process.Kill()
+		_ = parent.Close()
+		killErr := killChild()
 		_ = c.Wait()
-		return err
+		return errors.Join(err, killErr)
 	}
 	if jailer == nil {
 		err = json.NewEncoder(parent).Encode(spec)
@@ -669,9 +700,10 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 		parent.Close() // EOF terminates the single binary request.
 	}
 	if err != nil {
-		_ = firecracker.KillIdentity(r)
+		_ = parent.Close()
+		killErr := killChild()
 		_ = c.Wait()
-		return err
+		return errors.Join(err, killErr)
 	}
 	if h.reaper != nil {
 		h.reaper.watch(detachedChild{pid: childPID, serial: log})
@@ -681,7 +713,7 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	ready := false
 	defer func() {
 		if !ready {
-			result = errors.Join(result, firecracker.KillIdentity(r))
+			result = errors.Join(result, killChild())
 		}
 	}()
 	sock, err := waitAPISocket(root, r, time.Now().Add(10*time.Second))
@@ -953,6 +985,11 @@ func adopt(s state, snapshot string) error {
 
 func main() {
 	if err := mainErr(); err != nil {
+		if len(os.Args) > 1 {
+			if proof := spawnRejectionOutput(os.Args[1], err); proof != "" {
+				_, _ = io.WriteString(os.Stdout, proof)
+			}
+		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

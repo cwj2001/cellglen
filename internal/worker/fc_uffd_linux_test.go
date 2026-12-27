@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 	"unsafe"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
@@ -1253,8 +1255,13 @@ type fcUFFDTestDriver struct {
 	f           *Firecracker
 	h           *firecracker.UFFDHandler
 	input       fcSnapshot
+	preSpawn    bool
 	failure     error
 	killErr     error
+	guardErr    error
+	killCalls   int
+	slotKills   int
+	status      func(context.Context, string) (firecracker.Status, error)
 	fenced      chan fcUFFDFence
 	noHandshake func()
 	peer        int
@@ -1277,6 +1284,9 @@ func (d *fcUFFDTestDriver) RestoreWithUFFD(_ context.Context, id string, s fcSna
 	if _, err = os.Stat(s.State); err != nil {
 		t.Fatal(err)
 	}
+	if d.preSpawn {
+		return fcRun{}, d.failure
+	}
 	if d.noHandshake != nil {
 		d.noHandshake()
 	} else if d.kernelImage != nil {
@@ -1290,6 +1300,7 @@ func (d *fcUFFDTestDriver) RestoreWithUFFD(_ context.Context, id string, s fcSna
 
 func (d *fcUFFDTestDriver) State(context.Context, string) (string, error) { return "Running", nil }
 func (d *fcUFFDTestDriver) Kill(ctx context.Context, id string) error {
+	d.killCalls++
 	if d.killErr != nil {
 		return d.killErr
 	}
@@ -1300,9 +1311,25 @@ func (d *fcUFFDTestDriver) Kill(ctx context.Context, id string) error {
 	return d.fcAbsentDriver.Kill(ctx, id)
 }
 
+func (d *fcUFFDTestDriver) KillSlot(ctx context.Context, id string, _ int) error {
+	d.slotKills++
+	return d.Kill(ctx, id)
+}
+
 func (d *fcUFFDTestDriver) KillUFFDRun(_ context.Context, id string, slot int, run firecracker.RunIdentity) error {
 	d.fenced <- fcUFFDFence{id, slot, run}
-	return nil
+	return d.guardErr
+}
+
+func (d *fcUFFDTestDriver) Status(ctx context.Context, id string) (firecracker.Status, error) {
+	if d.status != nil {
+		return d.status(ctx, id)
+	}
+	return firecracker.Status{}, nil
+}
+
+func (d *fcUFFDTestDriver) ListEntries(context.Context) ([]firecracker.ListEntry, error) {
+	return nil, nil
 }
 
 func fcUseUFFDTestDriver(t *testing.T, f *Firecracker) *fcUFFDTestDriver {
@@ -1321,6 +1348,26 @@ func fcUseUFFDTestDriver(t *testing.T, f *Firecracker) *fcUFFDTestDriver {
 	return d
 }
 
+func fcAssertUnprovenBirth(t *testing.T, f *Firecracker, i core.Instance, err error) {
+	t.Helper()
+	var startup *StartupError
+	if !errors.As(err, &startup) || !startup.NativeStarted() || !startup.IndeterminateCustody() || startup.CleanupComplete() {
+		t.Fatalf("unproven birth lost its startup disposition: %v", err)
+	}
+	if st := f.w.resources.Status(); !f.w.resources.NativeCustodyUnknown(i.ID) ||
+		st.CommittedMemoryBytes != int64(i.MemoryMB)<<20 || st.CommittedDiskBytes == 0 {
+		t.Fatalf("unproven birth lost its resource fence: %+v", st)
+	}
+	if err := f.Remove(t.Context(), i); !IsIndeterminateCustody(err) {
+		t.Fatalf("explicit rollback bypassed the birth fence: %v", err)
+	}
+	for _, path := range []string{f.vmDir(i.ID), f.netPath(i.ID)} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("unproven birth lost %s: %v", path, err)
+		}
+	}
+}
+
 func TestFCUFFDStartAndRemove(t *testing.T) {
 	t.Setenv(firecracker.MemBackendEnv, "")
 	f, _, i := fcCycleFixture(t)
@@ -1328,7 +1375,7 @@ func TestFCUFFDStartAndRemove(t *testing.T) {
 	d := fcUseUFFDTestDriver(t, f)
 	before, goroutines := fcUFFDFDCount(t), runtime.NumGoroutine()
 	for _, failure := range []error{nil, errors.New("restore refused")} {
-		d.failure = failure
+		d.preSpawn, d.failure = failure != nil, failure
 		calls := d.calls
 		_, err := f.Provision(t.Context(), i, core.Storage{})
 		if d.calls != calls+1 || d.h == nil {
@@ -1375,11 +1422,23 @@ func TestFCUFFDStartAndRemove(t *testing.T) {
 }
 
 func TestFCUFFDSharedMemfdRegistrationFailureFencesRun(t *testing.T) {
+	for _, failKill := range []bool{false, true} {
+		t.Run(fmt.Sprintf("guarded kill fails=%t", failKill), func(t *testing.T) {
+			testFCUFFDSharedMemfdRegistrationFailure(t, failKill)
+		})
+	}
+}
+
+func testFCUFFDSharedMemfdRegistrationFailure(t *testing.T, failKill bool) {
+	t.Helper()
 	t.Setenv(firecracker.MemBackendEnv, "file")
 	t.Setenv(firecracker.SharedMemfdEnv, "on")
 	f, _, i := fcCycleFixture(t)
 	fcMust(t, f.Remove(t.Context(), i))
 	d := fcUseUFFDTestDriver(t, f)
+	if failKill {
+		d.guardErr = errors.New("guarded kill refused")
+	}
 	f.uffd.checkSharedMemfdTHP = func() error { return nil }
 	f.driver = struct {
 		*fcUFFDTestDriver
@@ -1402,8 +1461,8 @@ func TestFCUFFDSharedMemfdRegistrationFailureFencesRun(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "SharedMemfd already registered") || d.calls != 1 {
 		t.Fatalf("duplicate registration: restores=%d err=%v", d.calls, err)
 	}
-	run, _, err := firecracker.ProcessIdentity(os.Getpid())
-	fcMust(t, err)
+	run, _, identityErr := firecracker.ProcessIdentity(os.Getpid())
+	fcMust(t, identityErr)
 	select {
 	case got := <-d.fenced:
 		if got != (fcUFFDFence{i.ID, slot, run}) {
@@ -1411,6 +1470,21 @@ func TestFCUFFDSharedMemfdRegistrationFailureFencesRun(t *testing.T) {
 		}
 	default:
 		t.Fatal("registration failure did not fence the VMM")
+	}
+	if failKill {
+		if !errors.Is(err, d.guardErr) {
+			t.Fatalf("lost guarded kill error: %v", err)
+		}
+		fcAssertUnprovenBirth(t, f, i, err)
+		if d.slotKills != 0 || d.killCalls != 0 || !f.HasLiveSharedMemfd(i.ID) || f.uffdHandler(i.ID) != d.h || !d.h.ActiveFor(run) {
+			t.Fatal("failed guarded kill retired the active pager or attempted an unguarded kill")
+		}
+		return
+	}
+	var startup *StartupError
+	if !errors.As(err, &startup) || startup.IndeterminateCustody() || !startup.CleanupComplete() ||
+		f.w.resources.NativeCustodyUnknown(i.ID) || d.slotKills != 1 {
+		t.Fatalf("positive guarded kill did not authorize rollback: %v", err)
 	}
 	if f.HasLiveSharedMemfd(i.ID) || f.uffdHandler(i.ID) != nil || fcUFFDFDCount(t) > before {
 		t.Fatal("rollback leaked a descriptor or pager")
@@ -1524,7 +1598,6 @@ func TestFCUFFDFailedRollbackStillSupervisesPager(t *testing.T) {
 			f, _, i := fcCycleFixture(t)
 			fcMust(t, f.Remove(t.Context(), i))
 			d := fcUseUFFDTestDriver(t, f)
-			d.killErr = errors.New("rollback failed")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			if cause == context.Canceled {
@@ -1533,8 +1606,12 @@ func TestFCUFFDFailedRollbackStillSupervisesPager(t *testing.T) {
 				d.failure = cause
 			}
 			_, err := f.Provision(ctx, i, core.Storage{})
-			if !errors.Is(err, cause) || !errors.Is(err, d.killErr) || f.uffdHandler(i.ID) != d.h {
+			if !errors.Is(err, cause) || f.uffdHandler(i.ID) != d.h {
 				t.Fatalf("restore did not retain the unconfirmed run: %v", err)
+			}
+			fcAssertUnprovenBirth(t, f, i, err)
+			if d.killCalls != 0 || d.slotKills != 0 {
+				t.Fatal("unproven run received an unguarded kill")
 			}
 			run, _, err := firecracker.ProcessIdentity(os.Getpid())
 			fcMust(t, err)
@@ -1563,28 +1640,149 @@ func TestFCUFFDFailedRollbackStillSupervisesPager(t *testing.T) {
 	}
 }
 
-func TestFCUFFDRestoreRequiresHandshake(t *testing.T) {
-	t.Setenv(firecracker.MemBackendEnv, "file")
-	f, _, i := fcCycleFixture(t)
-	fcMust(t, f.Remove(t.Context(), i))
-	d := fcUseUFFDTestDriver(t, f)
-	for _, cause := range []error{context.Canceled, os.ErrDeadlineExceeded} {
-		ctx, cancel := context.WithCancel(t.Context())
-		d.noHandshake = cancel
-		if cause == os.ErrDeadlineExceeded {
-			f.uffd.uffdOpts = []firecracker.UFFDOption{firecracker.WithUFFDHandshakeTimeout(100 * time.Millisecond)}
-			d.noHandshake = func() {}
-		}
-		kills := d.kills
-		_, err := f.Provision(ctx, i, core.Storage{})
-		cancel()
-		var startup *StartupError
-		if !errors.Is(err, cause) || !errors.As(err, &startup) || !startup.CleanupComplete() || d.kills != kills+1 {
-			t.Fatalf("missing handshake did not roll back: kills=%d, err=%v", d.kills-kills, err)
-		}
-		if f.uffdHandler(i.ID) != nil {
-			t.Fatal("failed handshake retained handler")
-		}
+func TestFCUFFDStartupFailuresRequireBirthProof(t *testing.T) {
+	for _, fault := range []string{"watch", "inactive", "handshake timeout", "timeout with guarded kill", "canceled with dead birth", "canceled with different birth"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Setenv(firecracker.MemBackendEnv, "file")
+			f, _, i := fcCycleFixture(t)
+			fcMust(t, f.Remove(t.Context(), i))
+			d := fcUseUFFDTestDriver(t, f)
+			run, _, err := firecracker.ProcessIdentity(os.Getpid())
+			fcMust(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			want := ""
+			switch fault {
+			case "watch":
+				d.noHandshake = func() { fcMust(t, d.h.WatchProcess(run)) }
+				want = "watch UFFD VMM: invalid or duplicate"
+			case "inactive":
+				d.noHandshake = func() { fcMust(t, d.h.Close()) }
+				want = "UFFD stopped during restore"
+			case "handshake timeout", "timeout with guarded kill":
+				f.uffd.uffdOpts = []firecracker.UFFDOption{firecracker.WithUFFDHandshakeTimeout(100 * time.Millisecond)}
+				d.noHandshake = func() {}
+				if fault == "handshake timeout" {
+					d.guardErr = errors.New("guarded kill refused")
+				}
+			default:
+				d.noHandshake = cancel
+				d.status = func(proofCtx context.Context, id string) (firecracker.Status, error) {
+					if proofCtx.Err() != nil || id != i.ID {
+						t.Fatalf("proof used a canceled context or wrong ID: %q, %v", id, proofCtx.Err())
+					}
+					if _, ok := proofCtx.Deadline(); !ok {
+						t.Fatal("custody proof has no deadline")
+					}
+					return firecracker.Status{Slot: f.netByID[id], Run: run}, nil
+				}
+				if fault == "canceled with different birth" {
+					run.StartTicks++
+				}
+			}
+			_, err = f.Provision(ctx, i, core.Storage{})
+			switch fault {
+			case "canceled with dead birth", "timeout with guarded kill":
+				cause := context.Canceled
+				if fault == "timeout with guarded kill" {
+					cause = os.ErrDeadlineExceeded
+					if len(d.fenced) != 1 {
+						t.Fatal("missing guarded kill for failed pager")
+					}
+				}
+				var startup *StartupError
+				if !errors.Is(err, cause) || !errors.As(err, &startup) || !startup.CleanupComplete() ||
+					startup.IndeterminateCustody() || f.w.resources.NativeCustodyUnknown(i.ID) || d.slotKills != 1 {
+					t.Fatalf("exact dead birth did not authorize rollback: %v", err)
+				}
+				if f.uffdHandler(i.ID) != nil {
+					t.Fatal("rollback retained the pager")
+				}
+				return
+			case "canceled with different birth":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("lost startup cancellation: %v", err)
+				}
+			case "handshake timeout":
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("lost handshake timeout: %v", err)
+				}
+			default:
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("lost %s failure: %v", fault, err)
+				}
+			}
+			fcAssertUnprovenBirth(t, f, i, err)
+			if d.killCalls != 0 || d.slotKills != 0 {
+				t.Fatal("unproven run received an unguarded kill")
+			}
+		})
+	}
+}
+
+func TestFCUFFDPostHandshakeKillFailureFencesRewind(t *testing.T) {
+	for _, stage := range []string{"before-thaw", "resident"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Setenv(firecracker.MemBackendEnv, "file")
+			f, source, i, snap, network := fcRewindFixture(t, false)
+			d := fcUseUFFDTestDriver(t, f)
+			f.driver = struct {
+				*fcUFFDTestDriver
+				fcRewindStopper
+			}{d, source}
+			d.guardErr = errors.New("guarded kill refused")
+			n := f.w.resources
+			n.cfg.MemoryPolicy, n.cfg.StartupMemoryPercent = MeasuredHeadroom, 25
+			declared := int64(i.MemoryMB) << 20
+			run, _, err := firecracker.ProcessIdentity(os.Getpid())
+			fcMust(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			failPager := func(wantCharge int64) {
+				t.Helper()
+				if !d.input.Rewind || !d.h.ActiveFor(run) || n.Status().CommittedMemoryBytes != wantCharge {
+					t.Fatalf("expected a registered rewind pager with charge %d: %+v", wantCharge, n.Status())
+				}
+				var msg [32]byte
+				msg[0] = firecracker.UFFD_EVENT_PAGEFAULT
+				binary.NativeEndian.PutUint64(msg[16:], fcUFFDAddr)
+				_, err := unix.Write(d.peer, msg[:]) // The socketpair rejects the real paging ioctl.
+				fcMust(t, err)
+				select {
+				case got := <-d.fenced:
+					if got != (fcUFFDFence{i.ID, network.Index, run}) || d.h.Err() == nil {
+						t.Fatalf("wrong post-handshake fence: %+v, %v", got, d.h.Err())
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("failed pager did not attempt a guarded kill")
+				}
+			}
+			if stage == "before-thaw" {
+				f.w.client.Transport = suspensionTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path != "/health" {
+						t.Fatalf("unexpected guest request before thaw: %s", r.URL.Path)
+					}
+					failPager(declared / 4)
+					cancel()
+					return nil, context.Canceled
+				})
+				err = f.RestoreStepInPlace(ctx, i, core.Storage{}, snap)
+				fcAssertUnprovenBirth(t, f, i, err)
+			} else {
+				fcMust(t, f.RestoreStepInPlace(ctx, i, core.Storage{}, snap))
+				failPager(0)
+				if err := f.Remove(ctx, i); !IsIndeterminateCustody(err) {
+					t.Fatalf("resident rollback bypassed the pager fence: %v", err)
+				}
+			}
+			var charge int64
+			var phase, reason string
+			fcMust(t, n.db.QueryRow("SELECT charged,phase,reason FROM resident WHERE sid=?", i.ID).Scan(&charge, &phase, &reason))
+			if !n.NativeCustodyUnknown(i.ID) || n.Status().CommittedMemoryBytes != declared || charge != declared ||
+				phase != "unknown" || reason != startupCustodyUnknownReason || d.slotKills != 0 || d.killCalls != 0 {
+				t.Fatalf("unsafe pager cleanup: status=%+v row=%d/%s/%s slotKills=%d kills=%d", n.Status(), charge, phase, reason, d.slotKills, d.killCalls)
+			}
+		})
 	}
 }
 
@@ -1655,6 +1853,55 @@ func TestFCUFFDSupervisor(t *testing.T) {
 				t.Fatalf("normal VMM exit treated as pager failure: %v", h.Err())
 			}
 		})
+	}
+}
+
+func TestFCWaitUFFDFenceWaitsBeforeFencingChannelAllocated(t *testing.T) {
+	f := &Firecracker{w: &Worker{config: Config{Home: t.TempDir(), OperationTimeoutSeconds: 2}}}
+	path := filepath.Join(t.TempDir(), "snapshot.mem")
+	fcMust(t, os.WriteFile(path, bytes.Repeat([]byte{7}, fcSparsePageSize), 0600))
+	b, err := fcBuildSparseMemBacking(path)
+	fcMust(t, err)
+	h, _, err := f.listenUFFD("vm-race", fcUFFDReadError{b}, firecracker.UFFDOptions{ExpectSharedMemfd: true})
+	fcMust(t, err)
+	mem, err := firecracker.CreateSealedMemfd("race", b.Size())
+	fcMust(t, err)
+	defer mem.Close()
+	peer := fcUFFDPair(t, h, b.Size(), int(mem.Fd()))
+	defer unix.Close(peer)
+	supervised := make(chan struct{})
+	f.uffd.mu.Lock()
+	reg := f.uffd.handlers["vm-race"]
+	reg.supervised = supervised
+	f.uffd.handlers["vm-race"] = reg
+	f.uffd.mu.Unlock()
+	// Trigger pager failure without starting superviseUFFD yet so reg.fencing is still nil.
+	var msg [32]byte
+	msg[0] = firecracker.UFFD_EVENT_PAGEFAULT
+	binary.NativeEndian.PutUint64(msg[16:], fcUFFDAddr)
+	_, err = unix.Write(peer, msg[:])
+	fcMust(t, err)
+	select {
+	case <-h.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("pager did not exit on read error")
+	}
+	if h.Err() == nil {
+		t.Fatal("expected pager error")
+	}
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- f.waitUFFDFence(t.Context(), "vm-race") }()
+	select {
+	case err := <-waitDone:
+		t.Fatalf("waitUFFDFence returned before supervisor finished fencing: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(supervised)
+	select {
+	case err := <-waitDone:
+		fcMust(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("waitUFFDFence did not unblock after supervisor finished")
 	}
 }
 
@@ -1768,7 +2015,7 @@ func TestFCCompactRestoreDiskQuota(t *testing.T) {
 			setFailures := func(boot, kill error) { cycle.restoreErr, cycle.killErr = boot, kill }
 			if tc.uffd {
 				d := fcUseUFFDTestDriver(t, f)
-				setFailures = func(boot, kill error) { d.failure, d.killErr = boot, kill }
+				setFailures = func(boot, kill error) { d.preSpawn, d.failure, d.killErr = boot != nil, boot, kill }
 			}
 
 			cfg := testDiskConfig(f.Config().Home)
@@ -1924,6 +2171,8 @@ func fcWiredRestoreDriver(t *testing.T, f *Firecracker) string {
 	t.Setenv("FC_TEST_HOME", home)
 	t.Setenv("FC_TEST_RUN", fmt.Sprintf(`{"PID":%d,"StartTicks":%d}`, os.Getpid(), counters.start))
 	t.Setenv("FC_TEST_FAIL_BOOT", "")
+	t.Setenv("FC_TEST_SPAWN_FAILURE", "")
+	t.Setenv("FC_TEST_SPAWN_REJECTION", firecracker.SpawnRejectionProof)
 	t.Setenv("FC_TEST_VMM_PID", "")
 	fcMust(t, os.WriteFile(helper, []byte(`#!/bin/sh
 set -eu
@@ -1932,14 +2181,24 @@ case "$1" in
 status) printf '{"slot":%s}' "${5:-0}";;
 spawn)
 	printf '%s\n' "$*" >> "$FC_TEST_HOME/restore.log"
-	[ "$(cat)" = '{}' ]
-	[ -f "$FC_TEST_HOME/snapshots/$7/snapshot.state" ]
-	if [ "${8:-}" = --uffd ]; then
-		[ -S "$FC_TEST_HOME/vms/$3/uffd.sock" ]
+	body="$(cat)"
+	if [ "${6:-}" = --snapshot ]; then
+		[ "$body" = '{}' ]
+		[ -f "$FC_TEST_HOME/snapshots/$7/snapshot.state" ]
+		if [ "${8:-}" = --uffd ]; then
+			[ -S "$FC_TEST_HOME/vms/$3/uffd.sock" ]
+		else
+			[ ! -e "$FC_TEST_HOME/vms/$3/uffd.sock" ]
+			[ -f "$FC_TEST_HOME/snapshots/$7/snapshot.mem" ]
+		fi
 	else
+		[ -n "$body" ]
 		[ ! -e "$FC_TEST_HOME/vms/$3/uffd.sock" ]
-		[ -f "$FC_TEST_HOME/snapshots/$7/snapshot.mem" ]
 	fi
+	case "$FC_TEST_SPAWN_FAILURE" in
+	lost) echo 'lost spawn ack' >&2; exit 1;;
+	rejected) printf '%s' "$FC_TEST_SPAWN_REJECTION"; echo 'spawn refused' >&2; exit 1;;
+	esac
 	if [ -n "$FC_TEST_VMM_PID" ]; then
 		[ "$8" = --uffd ]
 		printf '{"PID":%s,"StartTicks":%s}' "$FC_TEST_VMM_PID" "$(vmm_ticks)"
@@ -2085,16 +2344,72 @@ func TestFCWiredAutoDoesNotRetryDispatchedRestore(t *testing.T) {
 	t.Setenv("FC_TEST_FAIL_BOOT", "1")
 	f.uffd.probe = func() error { return nil }
 	_, err := f.Provision(t.Context(), i, core.Storage{})
-	var startup *StartupError
-	if !errors.As(err, &startup) || !startup.CleanupComplete() {
-		t.Fatalf("failed load did not clean up: %v", err)
-	}
+	fcAssertUnprovenBirth(t, f, i, err)
 	got := string(fcBytes(t, commands))
-	if strings.Count(got, "spawn ") != 1 || strings.Count(got, "boot ") != 1 || !strings.Contains(got, " --uffd\n") {
-		t.Fatalf("unexpected retry or fallback after dispatch: %s", got)
+	want := fmt.Sprintf("spawn --id %s --slot 1 --snapshot %s --uffd\nboot --id %s --slot 1 --mode load\n", i.ID, filepath.Base(f.template), i.ID)
+	if got != want || f.uffdHandler(i.ID) == nil {
+		t.Fatalf("unexpected retry, teardown or fallback after dispatch: %s", got)
 	}
-	if _, err := os.Lstat(f.vmDir(i.ID)); !os.IsNotExist(err) || f.uffdHandler(i.ID) != nil {
-		t.Fatalf("failed load retained handler or VM directory: %v", err)
+}
+
+func TestFCWiredStartupPreservesUnprovenBirth(t *testing.T) {
+	for _, tc := range []struct{ mode, failure string }{
+		{"file", "lost spawn"},
+		{"uffd", "lost spawn"},
+		{"cold", "lost spawn"},
+		{"file", "lost boot"},
+		{"cold", "lost boot"},
+		{"uffd", "proven rejection"},
+	} {
+		t.Run(tc.mode+"/"+tc.failure, func(t *testing.T) {
+			t.Setenv(firecracker.MemBackendEnv, "file")
+			f, _, i := fcCycleFixture(t)
+			fcMust(t, f.Remove(t.Context(), i))
+			commands := fcWiredRestoreDriver(t, f)
+			suffix, bootMode := " --snapshot "+filepath.Base(f.template), "load"
+			switch tc.mode {
+			case "uffd":
+				t.Setenv(firecracker.MemBackendEnv, "uffd")
+				f.uffd.probe = func() error { return nil }
+				suffix += " --uffd"
+			case "cold":
+				f.validatedTemplate.Init, f.validatedTemplate.Vsock = fctemplate.OCIInit, true
+				i.Ports = []core.PortMapping{{GuestPort: 8080}, {GuestPort: core.EnvdPort}}
+				suffix, bootMode = "", "cold"
+			}
+			want := fmt.Sprintf("spawn --id %s --slot 1%s\n", i.ID, suffix)
+			var lostSpawn bool
+			switch tc.failure {
+			case "lost boot":
+				t.Setenv("FC_TEST_FAIL_BOOT", "1")
+				want += fmt.Sprintf("boot --id %s --slot 1 --mode %s\n", i.ID, bootMode)
+			case "lost spawn":
+				lostSpawn = true
+				t.Setenv("FC_TEST_SPAWN_FAILURE", "lost")
+			case "proven rejection":
+				t.Setenv("FC_TEST_SPAWN_FAILURE", "rejected")
+				want += fmt.Sprintf("kill --id %s --slot 1\n", i.ID)
+			}
+			_, err := f.Provision(t.Context(), i, core.Storage{})
+			if err == nil || firecracker.SpawnACKLost(err) != lostSpawn {
+				t.Fatalf("unexpected spawn disposition: %v", err)
+			}
+			if tc.failure == "proven rejection" {
+				var startup *StartupError
+				if !errors.As(err, &startup) || !startup.CleanupComplete() || startup.IndeterminateCustody() ||
+					f.w.resources.NativeCustodyUnknown(i.ID) || f.uffdHandler(i.ID) != nil {
+					t.Fatalf("proven rejection did not roll back: %v", err)
+				}
+			} else {
+				fcAssertUnprovenBirth(t, f, i, err)
+				if tc.mode == "uffd" && f.uffdHandler(i.ID) == nil {
+					t.Fatal("lost spawn ACK retired the pager")
+				}
+			}
+			if got := string(fcBytes(t, commands)); got != want {
+				t.Fatalf("helper commands:\n%s\nwant:\n%s", got, want)
+			}
+		})
 	}
 }
 
@@ -2135,14 +2450,13 @@ func TestFCWiredFailedRollbackFencesSpawnedRun(t *testing.T) {
 		t.Cleanup(func() { unix.Close(peer) })
 	}}
 	_, err = f.Provision(t.Context(), i, core.Storage{})
-	var startup *StartupError
-	if !errors.As(err, &startup) || !startup.NativeStarted() || startup.CleanupComplete() ||
-		!strings.Contains(err.Error(), "lost boot ack") || !strings.Contains(err.Error(), "rollback refused") {
-		t.Fatalf("failed boot and rollback lost custody: %v", err)
+	fcAssertUnprovenBirth(t, f, i, err)
+	if !strings.Contains(err.Error(), "lost boot ack") {
+		t.Fatalf("lost the boot error: %v", err)
 	}
-	before := fmt.Sprintf("spawn --id %s --slot 1 --snapshot %s --uffd\nboot --id %s --slot 1 --mode load\nkill --id %s --slot 1\n", i.ID, filepath.Base(f.template), i.ID, i.ID)
+	before := fmt.Sprintf("spawn --id %s --slot 1 --snapshot %s --uffd\nboot --id %s --slot 1 --mode load\n", i.ID, filepath.Base(f.template), i.ID)
 	if got := string(fcBytes(t, commands)); got != before {
-		t.Fatalf("unexpected dispatch and rollback:\n%s\nwant:\n%s", got, before)
+		t.Fatalf("unexpected dispatch or unguarded kill:\n%s\nwant:\n%s", got, before)
 	}
 	h := f.uffdHandler(i.ID)
 	other := run
@@ -2150,7 +2464,7 @@ func TestFCWiredFailedRollbackFencesSpawnedRun(t *testing.T) {
 	current, alive, err := firecracker.ProcessIdentity(run.PID)
 	fcMust(t, err)
 	if !alive || current != run || h == nil || !h.ActiveFor(run) || h.ActiveFor(other) {
-		t.Fatalf("pager did not retain exact live run %+v after failed rollback", run)
+		t.Fatalf("pager did not retain exact live run %+v after failed boot", run)
 	}
 
 	var fault [32]byte
@@ -2160,12 +2474,15 @@ func TestFCWiredFailedRollbackFencesSpawnedRun(t *testing.T) {
 	fcMust(t, err)
 	select {
 	case <-exited:
-		if !errors.Is(h.Err(), unix.ENOTTY) || f.uffdHandler(i.ID) != nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		if !errors.Is(h.Err(), unix.ENOTTY) || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 			t.Fatalf("fatal pager did not fence the VMM: pager=%v process=%v", h.Err(), cmd.ProcessState)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("VMM survived fatal fault: pager=%v commands=%s", h.Err(), fcBytes(t, commands))
 	}
+	// Reaping the VMM may beat the helper's ACK. Only that ACK lets the
+	// supervisor relinquish the failed pager.
+	waitBatchCondition(t, func() bool { return f.uffdHandler(i.ID) == nil })
 	want := before + fmt.Sprintf("kill --id %s --slot 1 --pid %d --start-ticks %d\n", i.ID, run.PID, run.StartTicks)
 	if got := string(fcBytes(t, commands)); got != want {
 		t.Fatalf("unexpected guarded fence:\n%s\nwant:\n%s", got, want)

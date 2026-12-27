@@ -308,9 +308,37 @@ func (d *fcRewindDriver) checkRollback(t *testing.T, f *Firecracker, i core.Inst
 	}
 }
 
+func TestFCStepRewindRetainsReplacementOnExecutableMismatch(t *testing.T) {
+	f, d, i, snap, n := fcRewindFixture(t, false)
+	oldRun := d.run
+	stops := 0
+	d.afterStop = func() { stops++ }
+	f.w.config.Firecracker = "/not-the-pinned-executable"
+	f.w.client.Transport = suspensionTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("contacted an unverified replacement")
+		return nil, nil
+	})
+	err := f.RestoreStepInPlace(t.Context(), i, core.Storage{}, snap)
+	var startup *StartupError
+	if !errors.As(err, &startup) || !startup.IndeterminateCustody() || startup.CleanupComplete() {
+		t.Fatalf("registration failure did not retain custody: %v", err)
+	}
+	if d.run == oldRun || !d.input.Rewind || d.process == nil || d.removed != 0 || d.stopped != n.Index {
+		t.Fatalf("unexpected replacement disposition: run=%+v removed=%d stopped=%d", d.run, d.removed, d.stopped)
+	}
+	replacement := d.run
+	err = f.RestoreStepInPlace(t.Context(), i, core.Storage{}, snap)
+	if !errors.As(err, &startup) || !startup.IndeterminateCustody() || startup.CleanupComplete() {
+		t.Fatalf("rewind retry lost the original custody refusal: %v", err)
+	}
+	if stops != 1 || d.removed != 0 || d.run != replacement || d.process == nil {
+		t.Fatalf("rewind retry disturbed unproven replacement: stops=%d removed=%d current=%+v", stops, d.removed, d.run)
+	}
+	d.checkNetworkCalls(t, 0)
+}
+
 func TestFCStepRewindRollsBackLaunchedReplacementBeforeThaw(t *testing.T) {
 	for _, tc := range []struct{ failure, lastRequest string }{
-		{"registration", ""},
 		{"health", "/health"},
 		{"mount", guestvolume.MountPath},
 		{"storage", "/files"},
@@ -324,8 +352,6 @@ func TestFCStepRewindRollsBackLaunchedReplacementBeforeThaw(t *testing.T) {
 			defer cancel()
 			var storage core.Storage
 			switch tc.failure {
-			case "registration":
-				f.w.config.Firecracker = "/not-the-pinned-executable"
 			case "mount":
 				f.validatedTemplate.VolumeSlots = 1
 				f.SetGuestVolumeMounts(true)

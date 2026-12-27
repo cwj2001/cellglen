@@ -27,10 +27,7 @@ func TestStartupMemoryForecastUnknownOvercommitReopensAndSettles(t *testing.T) {
 			n.frame = reader.sample(time.Now(), n.starting)
 			n.mu.Unlock()
 			claim := acquireResource(t, n, "unknown-overcommit", 1, 512<<20)
-			n.mu.Lock()
-			claim.runtimeCPUUnknown = true
-			err = n.runtimeCPUUnknownLocked(claim.sid, errors.New("runtime CPU custody unknown"))
-			n.mu.Unlock()
+			err = claim.unknownRuntimeCPU(errors.New("runtime CPU custody unknown"))
 			if err == nil {
 				t.Fatal("runtime CPU custody uncertainty was not retained")
 			}
@@ -209,11 +206,8 @@ func TestStartupMemoryForecastRuntimeCPUUnknownKeepsFullCharge(t *testing.T) {
 	n.frame = reader.sample(time.Now(), n.starting)
 	n.mu.Unlock()
 	claim := acquireResource(t, n, "unknown-runtime", 1, 512<<20)
-	n.mu.Lock()
-	claim.runtimeCPUUnknown = true
-	err = n.runtimeCPUUnknownLocked(claim.sid, errors.New("runtime CPU custody unknown"))
-	promoted := n.committed
-	n.mu.Unlock()
+	err = claim.unknownRuntimeCPU(errors.New("runtime CPU custody unknown"))
+	promoted := n.Status().CommittedMemoryBytes
 	if err == nil || promoted != 512<<20 {
 		t.Fatalf("UNKNOWN runtime custody did not promote forecast: committed=%d err=%v", promoted, err)
 	}

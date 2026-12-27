@@ -154,6 +154,7 @@ type spawnNodeFixture struct {
 	*e2bCompatMockService
 	createRequests []nodeagent.CreateRequest
 	beforeCreate   func() error
+	removedIDs     []string
 	timeoutRequest nodeagent.TimeoutRequest
 }
 
@@ -170,6 +171,11 @@ func (n *spawnNodeFixture) Create(ctx context.Context, q nodeagent.CreateRequest
 		n.instances[i.ID] = i
 	}
 	return i, err
+}
+
+func (n *spawnNodeFixture) Remove(ctx context.Context, id string) error {
+	n.removedIDs = append(n.removedIDs, id)
+	return n.e2bCompatMockService.Remove(ctx, id)
 }
 
 func (n *spawnNodeFixture) SetTimeout(ctx context.Context, q nodeagent.TimeoutRequest) (core.Instance, error) {
@@ -340,6 +346,73 @@ func TestSpawnCapabilityChildScopeAndRoutes(t *testing.T) {
 	}
 	delete(node.instances, parent)
 	spawnRequest(t, s, "GET", "/v2/sandboxes", "", 401, spawnTokenHeader, token)
+}
+
+func TestAnonymousCreateOrphanReclaimRespectsCustody(t *testing.T) {
+	for _, mode := range []struct {
+		name  string
+		spawn bool
+	}{
+		{name: "sync"},
+		{name: "bounded-spawn", spawn: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name           string
+				cancelMid      bool
+				custodyUnknown bool
+				wantRemove     bool
+			}{
+				{name: "indeterminate-live", custodyUnknown: true},
+				{name: "indeterminate-cancelled", custodyUnknown: true, cancelMid: true},
+				{name: "ordinary-pending-live"},
+				{name: "ordinary-pending-cancelled", cancelMid: true, wantRemove: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					s, node := newSpawnFixture(t)
+					header, credential := "X-API-KEY", spawnTestAPIKey
+					var deadline time.Time
+					if mode.spawn {
+						parent := spawnAdminCreate(t, s, `{}`)
+						header, credential = spawnTokenHeader, spawnMint(t, s, parent, spawnTestOptions)
+						deadline = node.instances[parent].ExpiresAt
+					}
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					node.beforeCreate = func() error {
+						if tc.cancelMid {
+							cancel()
+						}
+						return fmt.Errorf("node create: %w", &nodeagent.Error{
+							Code: "operation_pending", Pending: true, Started: true, CustodyUnknown: tc.custodyUnknown,
+						})
+					}
+					before := len(node.createRequests)
+					r := httptest.NewRequestWithContext(ctx, "POST", "/v2/sandboxes", strings.NewReader(`{}`))
+					r.Header.Set(header, credential)
+					w := httptest.NewRecorder()
+					s.ServeHTTP(&createDeadlineWriter{ResponseRecorder: w}, r)
+					if w.Code != 502 {
+						t.Errorf("create returned %d, want 502: %s", w.Code, w.Body)
+					}
+					if got := len(node.createRequests) - before; got != 1 {
+						t.Fatalf("dispatched %d creates, want 1", got)
+					}
+					q := node.createRequests[before]
+					if q.ID == "" || q.Async || !q.ExpiresNoLaterThan.Equal(deadline) {
+						t.Fatalf("dispatched create id=%q async=%v deadline=%v, want a synchronous create with deadline %v", q.ID, q.Async, q.ExpiresNoLaterThan, deadline)
+					}
+					if tc.wantRemove {
+						if len(node.removedIDs) != 1 || node.removedIDs[0] != q.ID {
+							t.Errorf("Remove called for %v, want [%s]", node.removedIDs, q.ID)
+						}
+					} else if len(node.removedIDs) != 0 {
+						t.Errorf("unexpected Remove calls for %v", node.removedIDs)
+					}
+				})
+			}
+		})
+	}
 }
 
 type spawnAliasMetadata struct{ templatebuild.MetadataReader }

@@ -159,7 +159,7 @@ func TestDay2DrainSuccessAndEvents(t *testing.T) {
 		kinds[event.SandboxID] = event.Kind
 	}
 	if !reflect.DeepEqual(kinds, map[string]string{"pause": observability.EventSandboxRemoteHibernated,
-		"plain": observability.EventSandboxTerminated, "gone": "sandbox.drain.skipped"}) {
+		"plain": string(observability.EventSandboxTerminated), "gone": "sandbox.drain.skipped"}) {
 		t.Fatalf("sandbox event types=%v", kinds)
 	}
 }

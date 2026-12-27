@@ -36,6 +36,8 @@ func TestPruneTerminalEntitiesReclaimsRowsAndWitnesses(t *testing.T) {
 	deadInst, err := h.client.Create(ctx, deadReq)
 	mustOK(t, err)
 	mustOK(t, h.client.Remove(ctx, deadInst.ID))
+	_, err = h.agent.journal.db.Exec("INSERT INTO authority(key,value) VALUES(?,?)", unexpectedExitKey+deadInst.ID, "{}")
+	mustOK(t, err)
 
 	outcomesDir := filepath.Join(h.cfg.StateDir, "outcomes")
 	beforeEntries, err := os.ReadDir(outcomesDir)
@@ -60,8 +62,10 @@ func TestPruneTerminalEntitiesReclaimsRowsAndWitnesses(t *testing.T) {
 	var deadBindings, deadOps int
 	mustOK(t, h.agent.journal.db.QueryRow("SELECT COUNT(*) FROM bindings WHERE id=?", deadInst.ID).Scan(&deadBindings))
 	mustOK(t, h.agent.journal.db.QueryRow("SELECT COUNT(*) FROM operations WHERE sid=?", deadInst.ID).Scan(&deadOps))
-	if deadBindings != 0 || deadOps != 0 {
-		t.Fatalf("dead entity rows still present: bindings=%d ops=%d", deadBindings, deadOps)
+	obs, err := h.agent.pendingUnexpectedExit(ctx, deadInst.ID)
+	mustOK(t, err)
+	if deadBindings != 0 || deadOps != 0 || obs != nil {
+		t.Fatalf("dead entity rows still present: bindings=%d ops=%d exit=%+v", deadBindings, deadOps, obs)
 	}
 
 	// Live entity and its witness remain untouched and readable.

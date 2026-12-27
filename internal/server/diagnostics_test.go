@@ -163,12 +163,94 @@ func TestREDUsesEmbeddedNodeObservations(t *testing.T) {
 		f, _ := autoPauseHTTPFixture(t, true)
 		raw, _ := diagnosticHTTP(t, f, controllerREDMetrics, f.key, 200)
 		text := string(raw)
-		for _, name := range names {
+		for _, name := range append(names, "cellglen_sandbox_unexpected_exits_total") {
 			if strings.Contains(text, name) {
 				t.Errorf("remote controller synthesized an unobserved metric: %s", name)
 			}
 		}
 	})
+}
+
+type diagnosticExitEngine struct {
+	*controllerStateEngine
+	exits map[string]worker.UnexpectedExitObservation // guarded by mu
+}
+
+func (e *diagnosticExitEngine) ListLiveSandboxIDs(context.Context) (map[string]bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ids := make(map[string]bool, len(e.live))
+	for id := range e.live {
+		if !e.exits[id].Exited {
+			ids[id] = true
+		}
+	}
+	return ids, nil
+}
+
+func (e *diagnosticExitEngine) InspectUnexpectedExit(_ context.Context, i core.Instance) (worker.UnexpectedExitObservation, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.exits[i.ID], nil
+}
+
+func TestREDReportsEmbeddedUnexpectedExitsOnce(t *testing.T) {
+	const metric = "cellglen_sandbox_unexpected_exits_total"
+	exitCode := 1
+	observations := []worker.UnexpectedExitObservation{
+		{Reason: "oom_killed", OOMKilled: true, Signal: 9},
+		{Reason: "signaled", Signal: 15},
+		{Reason: "exited", ExitCode: &exitCode},
+		{Reason: "process_missing"},
+	}
+	cfg, state := newJournalHTTPNode(t, "test", 5)
+	cfg.PortMin, cfg.PortMax = 40000, 40003
+	cfg.MaxInstances = len(observations)
+	cfg.UnexpectedExitSweepSeconds = 1
+	engine := &diagnosticExitEngine{controllerStateEngine: state}
+	f := newJournalHTTPFixture(t, cfg, engine, false, httptest.NewServer)
+
+	// Release all observations together after the real node admits the sandboxes.
+	exits := make(map[string]worker.UnexpectedExitObservation, len(observations))
+	for _, obs := range observations {
+		id := f.create(http.StatusCreated)["sandboxID"].(string)
+		obs.Exited, obs.ObservedAt = true, time.Now().UTC()
+		exits[id] = obs
+	}
+	engine.mu.Lock()
+	engine.exits = exits
+	engine.mu.Unlock()
+
+	deadline := time.Now().Add(5 * time.Second)
+	var text string
+	for {
+		raw, _ := diagnosticHTTP(t, f, controllerREDMetrics, f.key, http.StatusOK)
+		text = "\n" + string(raw)
+		allObserved := true
+		for _, obs := range observations {
+			if !strings.Contains(text, "\n"+metric+`{reason="`+obs.Reason+`"} 1`+"\n") {
+				allObserved = false
+				break
+			}
+		}
+		if allObserved {
+			break
+		}
+		if time.Now().After(deadline) {
+			for line := range strings.SplitSeq(text, "\n") {
+				if strings.Contains(line, metric) {
+					t.Log(line)
+				}
+			}
+			t.Fatal("scrape did not report one unexpected exit for each reason")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if strings.Count(text, "\n# HELP "+metric+" ") != 1 ||
+		strings.Count(text, "\n# TYPE "+metric+" counter\n") != 1 ||
+		strings.Count(text, "\n"+metric+"{") != len(observations) {
+		t.Fatal("scrape duplicated unexpected exit metadata or series")
+	}
 }
 
 func TestDiagnosticHTTPRealNodePaginationOwnerAndSecretRedaction(t *testing.T) {

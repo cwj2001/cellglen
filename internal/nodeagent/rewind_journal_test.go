@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 )
@@ -161,6 +162,62 @@ func TestAgentConcurrentFirstStepCommits(t *testing.T) {
 			t.Fatalf("first commit for %s did not survive restart: %+v", i.ID, list)
 		}
 		mustOK(t, h.client.Remove(ctx, i.ID))
+	}
+}
+
+func TestStepCatalogRecoveryReleasesWriterWithoutAgentLock(t *testing.T) {
+	h := protocolHarness(t)
+	i, err := h.agent.Create(t.Context(), h.request())
+	mustOK(t, err)
+	step := rewindTestCapture(t, h.agent.rewind, rewindIdentity(i), "kept")
+	snapshotID := step.Artifact.Meta["snapshotID"]
+	owned := map[string]ownedStep{snapshotID: {i.ID, snapshotID, step.Artifact.Meta["engineRef"]}}
+	a := &Agent{cfg: h.cfg, routeTag: h.agent.routeTag, rewind: h.agent.rewind}
+	h.stop()
+
+	// Use the startup journal without any background readers. Stall the
+	// binding lookup while the catalog cursor owns the sole writer.
+	j, err := openJournal(h.cfg, h.resources.Identity())
+	mustOK(t, err)
+	defer j.close()
+	a.journal = j
+	a.fenceCustody(i.ID)
+	_, err = j.db.Exec("UPDATE bindings SET phase='cancelling' WHERE id=?", i.ID)
+	mustOK(t, err)
+	j.readDB.SetMaxOpenConns(1)
+	reader, err := j.readDB.Conn(t.Context())
+	mustOK(t, err)
+	defer reader.Close()
+	waits := j.readDB.Stats().WaitCount
+	done := make(chan error, 1)
+	go func() {
+		catalogs, _, err := a.readStepCatalogs(t.Context(), owned)
+		if err == nil && (catalogs[i.ID] == nil || catalogs[i.ID].active != step.Name) {
+			err = errors.New("recovery discarded a fenced cancelling sandbox's named step")
+		}
+		done <- err
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for j.readDB.Stats().WaitCount == waits {
+		select {
+		case err := <-done:
+			t.Fatalf("recovery returned before reading the binding: %v", err)
+		case <-ctx.Done():
+			t.Fatal("recovery did not reach the binding lookup")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	// A reattached DNS handler takes mu and then queries the writer.
+	a.mu.Lock()
+	reader.Close()
+	var phase string
+	err = j.db.QueryRowContext(ctx, "SELECT phase FROM bindings WHERE id=?", i.ID).Scan(&phase)
+	a.mu.Unlock()
+	mustOK(t, <-done)
+	if err != nil || phase != "cancelling" {
+		t.Fatalf("writer blocked behind step recovery with Agent.mu held: phase=%q err=%v", phase, err)
 	}
 }
 

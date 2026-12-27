@@ -404,9 +404,16 @@ func TestDaemonDispatchesLiveVolumesAndSharedMemfdSpawn(t *testing.T) {
 		{"spawn", "--id vm --slot 1 --no-nic --snapshot snap --uffd --shared-memfd", `{"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`, "slot already reserved"},
 		{"boot", "--id vm --slot 1 --mode load --shared-memfd", "", "flag not supported"},
 	} {
-		result, _, err := rawDaemonRPC(sock, tc.verb, strings.Fields(tc.args), []byte(tc.input))
+		result, out, err := rawDaemonRPC(sock, tc.verb, strings.Fields(tc.args), []byte(tc.input))
 		if err != nil || result.OK || !strings.Contains(result.Error, tc.want) {
 			t.Errorf("%s %s: %+v (%v), want %q", tc.verb, tc.args, result, err, tc.want)
+		}
+		var proof string
+		if tc.verb == "spawn" {
+			proof = firecracker.SpawnRejectionProof
+		}
+		if string(out) != proof {
+			t.Errorf("%s refusal returned %q, want %q", tc.verb, out, proof)
 		}
 	}
 }

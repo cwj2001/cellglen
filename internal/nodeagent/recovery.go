@@ -138,7 +138,7 @@ func (a *Agent) prepareReadyProofs(ctx context.Context, records []bindingRecord)
 		p := readyProof{id: r.id}
 		switch r.kind {
 		case "instance":
-			if a.egressIntegrityFenced(r.id) {
+			if a.hasUnknownCustody(r.id) || a.egressIntegrityFenced(r.id) {
 				continue
 			}
 			var dto instanceDTO

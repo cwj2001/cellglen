@@ -30,6 +30,8 @@ const (
 	EventSandboxResumed EventType = "sandbox.resumed"
 	// EventSandboxDeleted records deletion of a sandbox.
 	EventSandboxDeleted EventType = "sandbox.deleted"
+	// EventSandboxTerminated records committed removal after an unexpected exit.
+	EventSandboxTerminated EventType = "sandbox.terminated"
 	// EventEgressAudit records an outbound request decision.
 	EventEgressAudit EventType = "egress.audit"
 	// EventVolumeAttached records attachment of a volume to a sandbox.
@@ -47,6 +49,8 @@ type RuntimeEvent struct {
 	NodeID     string           `json:"nodeID,omitempty"`
 	TemplateID string           `json:"templateID,omitempty"`
 	VolumeID   string           `json:"volumeID,omitempty"`
+	Reason     string           `json:"reason,omitempty"`
+	OOMKilled  bool             `json:"oomKilled,omitempty"`
 	Egress     *EgressAuditInfo `json:"egress,omitempty"`
 	Resources  ResourceCounters `json:"resources,omitzero"`
 }

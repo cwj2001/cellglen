@@ -561,6 +561,72 @@ func TestRuntimeCPUReadyFinishFailedReadbackKeepsFullCustody(t *testing.T) {
 	}
 }
 
+// Substitute only the independently opened cgroup root and numeric sampler.
+// Reopen the actual authority lock, policy transaction, ledger and WAL reader.
+func reopenRuntimeCPUStartup(t *testing.T, first *NodeResources, root RuntimeCPUReceipt, weight uint64) *NodeResources {
+	t.Helper()
+	fcMust(t, first.closeRuntimeCPU())
+	fcMust(t, first.db.Close())
+	fcMust(t, first.lock.Close())
+	cfg := first.cfg
+	cfg.RuntimeCPU = cloneRuntimeCPUConfig(cfg.RuntimeCPU)
+	cfg.RuntimeCPU.StartupWeight = weight
+	fcMust(t, normalizeResourceFields(&cfg))
+	reader := numericReader()
+	reader.sample(time.Now(), nil) // Baseline for the first published CPU sample.
+	n := &NodeResources{
+		cfg: cfg, reader: reader, cadence: time.Hour,
+		runtimeCPU: &runtimeCPUResources{root: runtimeCPURecoveryTestRoot(t, root), receipt: root, runs: make(map[string]*RuntimeCPURun)},
+	}
+	fcMust(t, n.openResourceLedger())
+	t.Cleanup(func() { fcMust(t, n.Close()) })
+	return n
+}
+
+func TestRuntimeCPURebootReclaimsInterruptedStartup(t *testing.T) {
+	claim, _, _ := runtimeCPUStartupTestClaim(t, 400)
+	first := claim.node
+	first.cfg.AllowCrashRebootRebind = true
+	root := first.runtimeCPU.receipt
+	root.BootID = "12345678-1234-4234-8234-123456789abd"
+	root.Root.Inode++
+	n := reopenRuntimeCPUStartup(t, first, root, 400)
+	if n.ledgerErr != nil || n.NativeCustodyUnknown(claim.sid) || len(n.runtimeCPU.runs) != 0 || !n.Admission(1000, 1<<30).Accepting {
+		t.Fatalf("authenticated reboot retirement fenced recovery: %v, %+v", n.ledgerErr, n.Status())
+	}
+	var owner string
+	fcMust(t, n.db.QueryRow("SELECT value FROM metadata WHERE key=?", runtimeCPURebootKey+claim.sid).Scan(&owner))
+	if owner != "/owned/home" || n.committed != claim.memory {
+		t.Fatalf("retirement lost the original reservation: owner=%q committed=%d", owner, n.committed)
+	}
+	// Exercise the same slot-directed guard as Firecracker.Remove, not only
+	// the independent absence proof which is allowed past a custody fence.
+	fcMust(t, n.beginResidentRemoval(claim.sid, owner, true))
+	defer n.endResidentRemoval(claim.sid)
+	fcMust(t, n.settleResidentRemoval(claim.sid, owner))
+	if s := n.Status(); s.TrackedResidents != 0 || s.CommittedMemoryBytes != 0 || n.ledgerErr != nil {
+		t.Fatalf("reclaim left a charge or a latched error: %+v, %v", s, n.ledgerErr)
+	}
+}
+
+func TestRuntimeCPUReopenDistinguishesNativeAndCPUFences(t *testing.T) {
+	for _, reason := range []string{startupCustodyUnknownReason, runtimeCPUCustodyUnknownReason} {
+		t.Run(reason, func(t *testing.T) {
+			claim, run, _ := runtimeCPUStartupTestClaim(t, 400)
+			first := claim.node
+			fcMust(t, run.SettleSteadyWeight())
+			_, err := first.db.Exec("UPDATE resident SET phase='unknown', reason=? WHERE sid=?", reason, claim.sid)
+			fcMust(t, err)
+			n := reopenRuntimeCPUStartup(t, first, first.runtimeCPU.receipt, 400)
+			wantHealthy := reason == startupCustodyUnknownReason
+			if !n.NativeCustodyUnknown(claim.sid) || n.committed != claim.declaredMemory ||
+				(n.ledgerErr == nil) != wantHealthy || n.Admission(1000, 1<<30).Accepting != wantHealthy {
+				t.Fatalf("wrong fence scope: reason=%s ledger=%v status=%+v", reason, n.ledgerErr, n.Status())
+			}
+		})
+	}
+}
+
 func TestRuntimeCPURecoverySettlesOnlyAuthenticatedStartup(t *testing.T) {
 	for _, tc := range []struct {
 		name, phase, state, actual, want string
@@ -592,18 +658,14 @@ func TestRuntimeCPURecoverySettlesOnlyAuthenticatedStartup(t *testing.T) {
 			weightPath := filepath.Join(child, "cpu.weight")
 			old := time.Unix(1000000000, 0)
 			fcMust(t, os.Chtimes(weightPath, old, old))
-			fcMust(t, first.closeRuntimeCPU())
-			fcMust(t, first.db.Close())
-
-			n := openRuntimeCPUStartupTestAuthority(t, first.cfg.StateDir, first.runtimeCPU.receipt, tc.reopened)
+			n := reopenRuntimeCPUStartup(t, first, first.runtimeCPU.receipt, tc.reopened)
 			var version int
 			fcMust(t, n.db.QueryRow("SELECT version FROM policy").Scan(&version))
 			if version != 2 {
 				t.Fatalf("prospective startup config changed policy version: %d", version)
 			}
-			err = n.recoverRuntimeCPURuns()
-			if (err == nil) != tc.healthy {
-				t.Fatalf("original receipt recovery: %v", err)
+			if (n.ledgerErr == nil) != tc.healthy || n.Admission(500, 1<<30).Accepting != tc.healthy {
+				t.Fatalf("original receipt recovery: ledger=%v status=%+v", n.ledgerErr, n.Status())
 			}
 			run := n.runtimeCPU.runs[claim.sid]
 			if run == nil || run.Receipt() != receipt {
@@ -619,6 +681,9 @@ func TestRuntimeCPURecoverySettlesOnlyAuthenticatedStartup(t *testing.T) {
 			fcMust(t, n.db.QueryRow("SELECT phase,reason,charged,bytes FROM resident WHERE sid=?", claim.sid).Scan(&phase, &reason, &charged, &declared))
 			if tc.healthy {
 				fcMust(t, run.verifyConfiguration())
+				if phase == "native-starting" && (!n.NativeCustodyUnknown(claim.sid) || charged != declared || n.committed != declared) {
+					t.Fatalf("interrupted startup lost its per-SID fence or full charge: charged=%d committed=%d", charged, n.committed)
+				}
 				if phase != tc.phase || run.IsStartupBoosted() || n.ledgerErr != nil {
 					t.Fatalf("healthy recovery published a boost or changed original phase: %s, %v", phase, n.ledgerErr)
 				}
@@ -1585,7 +1650,7 @@ func TestRuntimeCPUReceiptWriteFailureCannotReleasePendingIntent(t *testing.T) {
 	if err = n.persistRuntimeCPUReceipt(t.Context(), "pending", intent.Spec.OperationID, encoded, partial, "unknown"); err == nil {
 		t.Fatal("receipt trigger failed to reject update")
 	}
-	if err = n.runtimeCPUUnknownLocked("pending", errors.New("original receipt persistence failed")); err == nil {
+	if err = n.runtimeCPUUnknown("pending", errors.New("original receipt persistence failed")); err == nil {
 		t.Fatal("missing original receipt did not latch custody uncertainty")
 	}
 	if err = n.ConfirmAbsent("pending", "/owned/home"); err == nil {

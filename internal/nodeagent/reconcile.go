@@ -98,6 +98,7 @@ func (a *Agent) reconcile(ctx context.Context, key string) (ReconcileReport, err
 		return report, err
 	}
 	if key == "" {
+		_ = a.retryPendingCustody(ctx)
 		if err := a.reconcileCheckpointImports(ctx, "", &report); err != nil {
 			return report, err
 		}
@@ -222,7 +223,7 @@ func (a *Agent) reconcileWitness(ctx context.Context, q command, w completionWit
 	if err == nil {
 		err = a.journal.db.QueryRow("SELECT EXISTS(SELECT 1 FROM cancellations WHERE id IN (?,?))", w.Entity, bindingID).Scan(&cancelled)
 	}
-	if err != nil || a.active[w.Entity] || a.active[bindingID] || phase == "queued" || phase == "removed" || phase == "cancelled" || phase == "cancelling" || cancelled {
+	if err != nil || a.active[w.Entity] || a.active[bindingID] || a.custodyUnknown[w.Entity] || phase == "queued" || phase == "removed" || phase == "cancelled" || phase == "cancelling" || cancelled {
 		a.mu.Unlock()
 		return "cancelled_terminal_or_active"
 	}
@@ -475,7 +476,7 @@ func (a *Agent) reproveUnknown(ctx context.Context, report *ReconcileReport, key
 				return ctx.Err()
 			}
 			a.mu.Lock()
-			busy := a.active[r.id]
+			busy := a.active[r.id] || a.custodyUnknown[r.id]
 			if !busy {
 				a.active[r.id] = true
 			}
