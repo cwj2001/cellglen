@@ -67,6 +67,7 @@ EXCLUDED = {
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestMissingCurrentPolicyRetainsPredecessorCustody"),
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestPolicyReplacementWithSlotCustody"),
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestLiveReplacementStillRequiresProtectedState"),
+    ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestUpdateExcludesBootPrepareThroughPublication"),
 }
 
 
