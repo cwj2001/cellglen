@@ -20,6 +20,17 @@ import (
 
 type firstExecutionAPI func(context.Context, string, string, any) error
 
+func patchDrive(ctx context.Context, api firstExecutionAPI, limit *firecracker.TokenBucketLimit, id, target string) error {
+	if limit == nil {
+		return api(ctx, http.MethodPatch, "/drives/"+id, map[string]string{"drive_id": id, "path_on_host": target})
+	}
+	body := map[string]any{"drive_id": id, "rate_limiter": limit.PATCHPayload()}
+	if target != "" {
+		body["path_on_host"] = target
+	}
+	return api(ctx, http.MethodPatch, "/drives/"+id, body)
+}
+
 func authorizeAirGappedSlot(c firecracker.JailConfig, s state) error {
 	if _, err := c.VMMUID(s.Index); err != nil {
 		return err
@@ -50,6 +61,7 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s firstExe
 	if err := authorizeSlotBoot(c, s.state, inventory); err != nil {
 		return err
 	}
+	configuration := s.SpawnConfiguration
 	if mode == "load" {
 		var load map[string]any
 		switch {
@@ -60,52 +72,90 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s firstExe
 		default:
 			load = firecracker.SnapshotLoadPayload(firecracker.MemBackendFile, "")
 		}
-		count := len(s.SpawnConfiguration.VolumePaths)
+		count := len(configuration.VolumePaths)
+		patchNet := !s.AirGapped && c.NetworkRateLimit != nil
+		patchDrives := c.DriveRateLimit != nil
+		needPatch := count > 0 || patchNet || patchDrives
 		verifyVsock := s.verifyRestoredVsock()
-		load["resume_vm"] = count == 0 && !verifyVsock
+		resumeOnLoad := !needPatch && !verifyVsock
+		load["resume_vm"] = resumeOnLoad
 		if s.AirGapped {
 			delete(load, "network_overrides")
 		}
 		if err := api(ctx, http.MethodPut, "/snapshot/load", load); err != nil {
 			return err
 		}
-		// Restore the captured topology, switch only the provisioned slots,
-		// and then resume. No guest I/O can race against the drive switches.
+		// Keep the guest paused until the captured devices are updated.
+		if patchDrives {
+			if err := patchDrive(ctx, api, c.DriveRateLimit, "rootfs", ""); err != nil {
+				return err
+			}
+			count = configuration.VolumeSlots
+		}
 		for i := range count {
-			if !volumeSlotOccupied(s.SpawnConfiguration.VolumePaths, i) {
+			var target string
+			if volumeSlotOccupied(configuration.VolumePaths, i) {
+				target = firecracker.JailVolumeImage(i)
+			} else if !patchDrives {
 				continue
 			}
-			id := firecracker.VolumeDriveID(i)
-			if err := api(ctx, http.MethodPatch, "/drives/"+id, map[string]string{
-				"drive_id": id, "path_on_host": firecracker.JailVolumeImage(i),
-			}); err != nil {
+			if err := patchDrive(ctx, api, c.DriveRateLimit, firecracker.VolumeDriveID(i), target); err != nil {
 				return err
 			}
 		}
-		if count == 0 || verifyVsock {
-			// Sharedfs and air-gapped restores remain paused until boot
-			// verifies the captured device configuration.
+		if patchDrives {
+			for i := range configuration.ReadOnlyDrives {
+				if err := patchDrive(ctx, api, c.DriveRateLimit, firecracker.ReadOnlyDriveID(i), ""); err != nil {
+					return err
+				}
+			}
+		}
+		if patchNet {
+			body := map[string]any{"iface_id": "eth0"}
+			c.NetworkRateLimit.ApplyPATCH(body)
+			if err := api(ctx, http.MethodPatch, "/network-interfaces/eth0", body); err != nil {
+				return err
+			}
+		}
+		if resumeOnLoad || verifyVsock {
+			// snapshot/load already resumed, or boot owns resume after
+			// verifying the captured vsock configuration.
 			return nil
 		}
 		return resumeMonitor(ctx, api)
 	}
-	configuration := s.SpawnConfiguration
+	putDrive := func(id, path string, root, readOnly bool) error {
+		body := map[string]any{"drive_id": id, "path_on_host": path, "is_root_device": root, "is_read_only": readOnly}
+		if !readOnly {
+			body["discard"] = true
+		}
+		if c.DriveRateLimit != nil {
+			body["rate_limiter"] = c.DriveRateLimit.PUTPayload()
+		}
+		return api(ctx, http.MethodPut, "/drives/"+id, body)
+	}
 	for _, request := range []struct {
 		path string
 		body any
 	}{
 		{"/machine-config", map[string]any{"vcpu_count": configuration.VCPUs, "mem_size_mib": configuration.MemoryMiB, "track_dirty_pages": true}},
 		{"/boot-source", map[string]any{"kernel_image_path": firecracker.JailKernel, "boot_args": configuration.BootArgs}},
-		{"/drives/rootfs", map[string]any{"drive_id": "rootfs", "path_on_host": firecracker.JailDisk, "is_root_device": true, "is_read_only": false, "discard": true}},
 	} {
 		if err := api(ctx, http.MethodPut, request.path, request.body); err != nil {
 			return err
 		}
 	}
+	if err := putDrive("rootfs", firecracker.JailDisk, true, false); err != nil {
+		return err
+	}
 	if !s.AirGapped {
-		if err := api(ctx, http.MethodPut, "/network-interfaces/eth0", map[string]any{
+		body := map[string]any{
 			"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": fmt.Sprintf("02:fc:00:00:%02x:%02x", s.Index>>8, s.Index&255),
-		}); err != nil {
+		}
+		if c.NetworkRateLimit != nil {
+			c.NetworkRateLimit.ApplyPUT(body)
+		}
+		if err := api(ctx, http.MethodPut, "/network-interfaces/eth0", body); err != nil {
 			return err
 		}
 	}
@@ -115,18 +165,12 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s firstExe
 		return err
 	}
 	for i := range configuration.VolumeSlots {
-		id := firecracker.VolumeDriveID(i)
-		if err := api(ctx, http.MethodPut, "/drives/"+id, map[string]any{
-			"drive_id": id, "path_on_host": firecracker.JailVolumePlaceholder(i), "is_root_device": false, "is_read_only": false, "discard": true,
-		}); err != nil {
+		if err := putDrive(firecracker.VolumeDriveID(i), firecracker.JailVolumePlaceholder(i), false, false); err != nil {
 			return err
 		}
 	}
 	for i := range configuration.ReadOnlyDrives {
-		id := firecracker.ReadOnlyDriveID(i)
-		if err := api(ctx, http.MethodPut, "/drives/"+id, map[string]any{
-			"drive_id": id, "path_on_host": firecracker.JailReadOnlyDrive(i), "is_root_device": false, "is_read_only": true,
-		}); err != nil {
+		if err := putDrive(firecracker.ReadOnlyDriveID(i), firecracker.JailReadOnlyDrive(i), false, true); err != nil {
 			return err
 		}
 	}

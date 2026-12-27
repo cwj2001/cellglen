@@ -76,6 +76,9 @@ func topologyProtection(t Topology) ([]netip.Prefix, error) {
 	if t.MaxDomainSetElements > DomainSetElementLimit {
 		return nil, fmt.Errorf("maxDomainSetElements exceeds %d", DomainSetElementLimit)
 	}
+	if err := t.ConnLimit.validateCaptured(); err != nil {
+		return nil, err
+	}
 	var ps []netip.Prefix
 	ps = append(ps, netip.PrefixFrom(t.Gateway4, 32))
 	if t.Gateway6.IsValid() {
@@ -133,6 +136,7 @@ func topologyProtection(t Topology) ([]netip.Prefix, error) {
 // ValidateTopologyCeiling preflights the same protection inventory and grant
 // expansion as Compile, independently of a particular guest request.
 func ValidateTopologyCeiling(ceiling Ceiling, t Topology) error {
+	t.ConnLimit = t.ConnLimit.Normalize()
 	ps, err := topologyProtection(t)
 	if err != nil {
 		return err
@@ -161,6 +165,7 @@ func Compile(ceiling Ceiling, captured Captured, t Topology) (RulesetPlan, error
 // CompileIR authorizes the captured policy against the current ceiling and
 // topology, then projects the namespace rules without formatting a script.
 func CompileIR(ceiling Ceiling, captured Captured, t Topology) (NamespaceIR, error) {
+	t.ConnLimit = t.ConnLimit.Normalize()
 	ps, err := topologyProtection(t)
 	if err != nil {
 		return NamespaceIR{}, err
@@ -253,6 +258,7 @@ func projectNamespace(captured Captured, t Topology) (NamespaceIR, error) {
 		Guest: GuestChainIR{
 			Guest4: t.Guest4, Guest6: t.Guest6, Generation: t.Generation,
 			GenerationMark: generation, PreservePublished: t.PreservePublished,
+			ConnLimit: t.ConnLimit,
 		},
 		Forward: ForwardChainIR{
 			Guest4: t.Guest4, Guest6: t.Guest6, UplinkHost6: t.UplinkHost6,

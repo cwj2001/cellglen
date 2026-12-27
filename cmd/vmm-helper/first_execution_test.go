@@ -502,6 +502,307 @@ func TestRootRestoreReplacesVolumeImagesBeforeResume(t *testing.T) {
 	}
 }
 
+func assertMonitorJSON(t *testing.T, body any, want string) {
+	t.Helper()
+	got, err := json.Marshal(body)
+	if err != nil || string(got) != want {
+		t.Errorf("monitor payload = %s (%v), want %s", got, err, want)
+	}
+}
+
+func TestFirstExecutionColdDeviceRateLimits(t *testing.T) {
+	bytesLimit := &firecracker.TokenBucketLimit{BytesPerSec: 20 << 20}
+	opsLimit := &firecracker.TokenBucketLimit{OpsPerSec: 120, OpsBurst: 7}
+	const ops = `{"ops":{"one_time_burst":7,"refill_time":100,"size":12}}`
+	const bandwidth = `{"bandwidth":{"refill_time":100,"size":2097152}}`
+	inventory := []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	for _, tc := range []struct {
+		name                   string
+		airGapped              bool
+		network                *firecracker.NetworkRateLimitConfig
+		drive                  *firecracker.TokenBucketLimit
+		wantRX, wantTX, wantIO string
+	}{
+		{"legacy", false, nil, nil, "", "", ""},
+		{"rx and drive", false, &firecracker.NetworkRateLimitConfig{RX: bytesLimit}, opsLimit, bandwidth, "", ops},
+		{"tx only", false, &firecracker.NetworkRateLimitConfig{TX: opsLimit}, nil, "", ops, ""},
+		{"air-gapped", true, &firecracker.NetworkRateLimitConfig{RX: bytesLimit, TX: opsLimit}, opsLimit, "", "", ops},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := networkConfig()
+			c.NetworkRateLimit, c.DriveRateLimit = tc.network, tc.drive
+			s := state{ID: "vm", Index: 1, AirGapped: tc.airGapped, SpawnConfiguration: firecracker.SpawnConfiguration{
+				VCPUs: 1, MemoryMiB: 64, VolumeSlots: 2, ReadOnlyDrives: []string{"/host/base", "/host/tools"},
+			}}
+			if tc.airGapped {
+				s.SpawnConfiguration.Vsock = &firecracker.VsockConfig{GuestCID: 3, UDSPath: "/vsock/vsock.sock"}
+			} else {
+				plan, err := prepareNetwork(c, s.Index, firecracker.NetworkRequest{}, inventory)
+				uffdMust(t, err)
+				s.Policy = &plan.Policy
+			}
+			want := []string{"/machine-config", "/boot-source", "/drives/rootfs"}
+			if !tc.airGapped {
+				want = append(want, "/network-interfaces/eth0")
+			}
+			want = append(want, "/entropy", "/drives/vol0", "/drives/vol1", "/drives/ro0", "/drives/ro1")
+			if tc.airGapped {
+				want = append(want, "/vsock")
+			}
+			want = append(want, "/actions")
+			assertLimiter := func(body map[string]any, key, want string) {
+				t.Helper()
+				got, present := body[key]
+				if want != "" {
+					assertMonitorJSON(t, got, want)
+				} else if present {
+					t.Errorf("fresh device has an unexpected %s: %v", key, got)
+				}
+			}
+			var requests []string
+			err := executeFirstGuest(t.Context(), c, firstExecutionState{state: s}, "cold", inventory, func(_ context.Context, method, path string, body any) error {
+				requests = append(requests, path)
+				if method != http.MethodPut {
+					t.Fatalf("unexpected request: %s %s", method, path)
+				}
+				switch {
+				case strings.HasPrefix(path, "/drives/"):
+					assertLimiter(body.(map[string]any), "rate_limiter", tc.wantIO)
+				case path == "/network-interfaces/eth0":
+					nic := body.(map[string]any)
+					assertLimiter(nic, "rx_rate_limiter", tc.wantRX)
+					assertLimiter(nic, "tx_rate_limiter", tc.wantTX)
+				}
+				return nil
+			})
+			if err != nil || !reflect.DeepEqual(requests, want) {
+				t.Fatalf("cold boot requests = %v (%v), want %v", requests, err, want)
+			}
+		})
+	}
+}
+
+func TestFirstExecutionRestoreDeviceRateLimits(t *testing.T) {
+	const rxPatch = `"rx_rate_limiter":{"bandwidth":{"refill_time":100,"size":2097152},"ops":{"refill_time":0,"size":0}}`
+	const resetTX = `"tx_rate_limiter":{"bandwidth":{"refill_time":0,"size":0},"ops":{"refill_time":0,"size":0}}`
+	const txPatch = `"tx_rate_limiter":{"bandwidth":{"refill_time":0,"size":0},"ops":{"refill_time":100,"size":20}}`
+	const drivePatch = `"rate_limiter":{"bandwidth":{"refill_time":0,"size":0},"ops":{"one_time_burst":7,"refill_time":100,"size":12}}`
+	inventory := []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	limitedDrives := []string{"rootfs", "vol0", "vol1", "vol2", "vol3", "ro0", "ro1"}
+	for _, tc := range []struct {
+		name, backend, path string
+		drive, sparse       bool
+		sharedFS, resume    bool
+		wantDriveIDs        []string
+		wantNIC             string
+	}{
+		{name: "File legacy", backend: "File", path: "/restore/snapshot.mem", resume: true},
+		{name: "File network only", backend: "File", path: "/restore/snapshot.mem", wantNIC: rxPatch + "," + resetTX},
+		{name: "File network with legacy path switches", backend: "File", path: "/restore/snapshot.mem", sparse: true,
+			wantDriveIDs: []string{"vol0", "vol2"}, wantNIC: rxPatch + "," + resetTX},
+		{name: "UFFD drive only without occupied slots", backend: "Uffd", path: "/run/uffd.sock",
+			drive: true, wantDriveIDs: limitedDrives},
+		{name: "SharedMemfd both", backend: "SharedMemfd", path: "/run/uffd.sock",
+			drive: true, sparse: true, wantDriveIDs: limitedDrives, wantNIC: rxPatch + "," + txPatch},
+		{name: "SharedFS delegates resume", backend: "Uffd", path: "/run/uffd.sock",
+			drive: true, sparse: true, sharedFS: true, wantDriveIDs: limitedDrives, wantNIC: rxPatch + "," + resetTX},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := networkConfig()
+			if tc.wantNIC != "" {
+				c.NetworkRateLimit = &firecracker.NetworkRateLimitConfig{RX: &firecracker.TokenBucketLimit{BytesPerSec: 20 << 20}}
+				if tc.backend == "SharedMemfd" {
+					c.NetworkRateLimit.TX = &firecracker.TokenBucketLimit{OpsPerSec: 200}
+				}
+			}
+			if tc.drive {
+				c.DriveRateLimit = &firecracker.TokenBucketLimit{OpsPerSec: 120, OpsBurst: 7}
+			}
+			plan, err := prepareNetwork(c, 1, firecracker.NetworkRequest{}, inventory)
+			uffdMust(t, err)
+			s := firstExecutionState{state: state{
+				ID: "vm", Index: 1, SnapshotID: "snap", Policy: &plan.Policy, Restore: true, UFFD: tc.backend != "File",
+				SpawnConfiguration: firecracker.SpawnConfiguration{VolumeSlots: 4, ReadOnlyDrives: []string{"/host/base", "/host/tools"}},
+			}, SharedMemfd: tc.backend == "SharedMemfd"}
+			if tc.sparse {
+				s.SpawnConfiguration.VolumePaths = []string{"/host/a", "/volumes/vol1", "/host/b"}
+			}
+			if tc.sharedFS {
+				s.SpawnConfiguration.SharedFSSock = "/var/lib/node/vms/vm/sharedfs.sock"
+				s.SpawnConfiguration.Vsock = &firecracker.VsockConfig{GuestCID: 3, UDSPath: "/vsock/vsock.sock"}
+			}
+
+			type patch struct{ path, body string }
+			var patches []patch
+			for _, id := range tc.wantDriveIDs {
+				body := fmt.Sprintf(`{"drive_id":%q`, id)
+				if tc.sparse && (id == "vol0" || id == "vol2") {
+					body += fmt.Sprintf(`,"path_on_host":"/attachments/%s"`, id)
+				}
+				if tc.drive {
+					body += "," + drivePatch
+				}
+				patches = append(patches, patch{"/drives/" + id, body + "}"})
+			}
+			if tc.wantNIC != "" {
+				patches = append(patches, patch{"/network-interfaces/eth0", `{"iface_id":"eth0",` + tc.wantNIC + "}"})
+			}
+			if !tc.resume && !tc.sharedFS {
+				patches = append(patches, patch{"/vm", `{"state":"Resumed"}`})
+			}
+			run := func(t *testing.T, rejectAt int) {
+				t.Helper()
+				rejected := errors.New("monitor rejected update")
+				calls := 0
+				err := executeFirstGuest(t.Context(), c, s, "load", inventory, func(_ context.Context, method, path string, body any) error {
+					i := calls - 1
+					calls++
+					if i < 0 {
+						if method != http.MethodPut || path != "/snapshot/load" {
+							t.Fatalf("restore started with %s %s", method, path)
+						}
+						assertSnapshotLoad(t, body, tc.backend, tc.path, tc.resume)
+						return nil
+					}
+					if i >= len(patches) || method != http.MethodPatch || path != patches[i].path {
+						t.Fatalf("unexpected request %d: %s %s (expected sequence: %v)", i, method, path, patches)
+					}
+					assertMonitorJSON(t, body, patches[i].body)
+					if strings.HasPrefix(path, "/drives/") && !tc.drive {
+						if _, ok := body.(map[string]string); !ok {
+							t.Errorf("path-only update changed the legacy payload type to %T", body)
+						}
+					}
+					if i == rejectAt {
+						return rejected
+					}
+					return nil
+				})
+				if rejectAt < 0 {
+					if err != nil || calls != len(patches)+1 {
+						t.Fatalf("restore used %d requests, want %d: %v", calls, len(patches)+1, err)
+					}
+				} else if !errors.Is(err, rejected) || calls != rejectAt+2 {
+					t.Fatalf("restore continued past a refused PATCH: %d requests, err=%v", calls, err)
+				}
+			}
+			run(t, -1)
+			if s.SharedMemfd {
+				for i, patch := range patches {
+					t.Run("reject "+patch.path, func(t *testing.T) { run(t, i) })
+				}
+			}
+		})
+	}
+}
+
+func TestAirGappedRestorePatchesBeforeVerificationAndSocketHandoff(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("API socket handoff requires root ownership")
+	}
+	for _, tc := range []struct {
+		name        string
+		rejectPatch bool
+		rejectVsock bool
+	}{
+		{name: "success"},
+		{name: "refused drive PATCH", rejectPatch: true},
+		{name: "incompatible captured vsock", rejectVsock: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := shortSocketDir(t)
+			root := filepath.Join(dir, "vm", "root")
+			uffdMust(t, os.MkdirAll(filepath.Join(root, "run"), 0700))
+			uffdMust(t, os.Mkdir(filepath.Join(root, "vsock"), 0700))
+			vsock, err := net.Listen("unix", filepath.Join(root, "vsock", "vsock.sock"))
+			uffdMust(t, err)
+			defer vsock.Close()
+			socket := filepath.Join(root, "run", "api.sock")
+			listener, err := net.Listen("unix", socket)
+			uffdMust(t, err)
+			defer listener.Close()
+			uffdMust(t, os.Chmod(socket, 0600))
+
+			c := networkConfig()
+			c.NetworkRateLimit = &firecracker.NetworkRateLimitConfig{TX: &firecracker.TokenBucketLimit{OpsPerSec: 200}}
+			c.DriveRateLimit = &firecracker.TokenBucketLimit{OpsPerSec: 120}
+			vms, err := os.Open(dir)
+			uffdMust(t, err)
+			defer vms.Close()
+			slots, err := os.Open(t.TempDir())
+			uffdMust(t, err)
+			defer slots.Close()
+			h := authority{config: c, policyHeld: true, slots: slots, vms: vms}
+			cmd := exec.Command("sleep", "30")
+			uffdMust(t, cmd.Start())
+			defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+			run, _, err := firecracker.ProcessIdentity(cmd.Process.Pid)
+			uffdMust(t, err)
+			s := state{ID: "vm", Index: 1, SnapshotID: "snap", AirGapped: true, VMM: run,
+				SpawnConfiguration: firecracker.SpawnConfiguration{
+					SharedFSSock: "/var/lib/node/vms/vm/sharedfs.sock",
+					Vsock:        &firecracker.VsockConfig{GuestCID: 3, UDSPath: "/vsock/vsock.sock"},
+				},
+			}
+			uffdMust(t, h.save(s))
+
+			want := []string{"PUT /snapshot/load", "PATCH /drives/rootfs", "GET /vm/config", "PATCH /vm"}
+			if tc.rejectPatch {
+				want = want[:2]
+			} else if tc.rejectVsock {
+				want = want[:3]
+			}
+			var calls atomic.Int32
+			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				i := int(calls.Add(1)) - 1
+				if request := r.Method + " " + r.URL.Path; i >= len(want) || request != want[i] {
+					t.Errorf("unexpected monitor request %d: %s", i, request)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				switch r.URL.Path {
+				case "/snapshot/load":
+					var body map[string]any
+					err := json.NewDecoder(r.Body).Decode(&body)
+					if _, override := body["network_overrides"]; err != nil || override || body["resume_vm"] != false {
+						t.Errorf("air-gapped snapshot load = %v (%v), want no NIC override and paused guest", body, err)
+					}
+				case "/drives/rootfs":
+					if tc.rejectPatch {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+				case "/vm/config":
+					if tc.rejectVsock {
+						_, _ = io.WriteString(w, `{"vsock":{"guest_cid":7,"uds_path":"/vsock/vsock.sock"}}`)
+					} else {
+						_, _ = io.WriteString(w, `{"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`)
+					}
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})}
+			defer server.Close()
+			go func() { _ = server.Serve(listener) }()
+
+			err = h.boot(os.Getegid(), s, "load")
+			success := !tc.rejectPatch && !tc.rejectVsock
+			if (err == nil) != success || int(calls.Load()) != len(want) {
+				t.Fatalf("boot: %d requests instead of %d, success want %t, error %v", calls.Load(), len(want), success, err)
+			}
+			recorded, err := h.load(s.Index)
+			uffdMust(t, err)
+			wantOwner := 0
+			if success {
+				wantOwner = c.NodeUID
+			}
+			if uid := owner(t, socket); uid != wantOwner || recorded.ExecutionStarted != success {
+				t.Fatalf("API socket owner = %d, execution started = %t; want %d and %t", uid, recorded.ExecutionStarted, wantOwner, success)
+			}
+		})
+	}
+}
+
 func TestRootFirstExecutionRefusesCeilingNarrowedAfterSpawn(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode, backend, path string

@@ -97,6 +97,29 @@
       }
     },
     "extraConfig": { "type": "object", "additionalProperties": true },
+    "tokenBucketLimit": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "bytesPerSec": { "oneOf": [{ "const": 0 }, { "type": "integer", "minimum": 1048576, "maximum": 107374182400 }] },
+        "burstBytes": { "type": "integer", "minimum": 0, "maximum": 1073741824 },
+        "opsPerSec": { "oneOf": [{ "const": 0 }, { "type": "integer", "minimum": 10, "maximum": 10000000 }] },
+        "opsBurst": { "type": "integer", "minimum": 0, "maximum": 1000000 }
+      },
+      "anyOf": [
+        { "required": ["bytesPerSec"], "properties": { "bytesPerSec": { "minimum": 1048576 } } },
+        { "required": ["opsPerSec"], "properties": { "opsPerSec": { "minimum": 10 } } }
+      ],
+      "allOf": [
+        {
+          "if": { "required": ["burstBytes"], "properties": { "burstBytes": { "minimum": 1 } } },
+          "then": { "required": ["bytesPerSec"], "properties": { "bytesPerSec": { "minimum": 1048576 } } }
+        },
+        {
+          "if": { "required": ["opsBurst"], "properties": { "opsBurst": { "minimum": 1 } } },
+          "then": { "required": ["opsPerSec"], "properties": { "opsPerSec": { "minimum": 10 } } }
+        }
+      ]
+    },
     "helperEgressPorts": {
       "type": "array",
       "minItems": 1,
@@ -1099,6 +1122,29 @@
             "netBackend": { "enum": ["", "netlink", "cli"] },
             "jailerPath": { "oneOf": [{ "const": "" }, { "$ref": "#/definitions/absoluteFilePath" }] },
             "jailerMemoryMerge": { "type": "boolean" },
+            "vmmOOMScoreAdj": { "type": "integer", "minimum": 0, "maximum": 1000 },
+            "networkRateLimit": {
+              "type": "object", "additionalProperties": false, "minProperties": 1,
+              "properties": {
+                "rx": { "$ref": "#/definitions/tokenBucketLimit" },
+                "tx": { "$ref": "#/definitions/tokenBucketLimit" }
+              }
+            },
+            "networkConnLimit": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "maxConcurrentConns": { "oneOf": [{ "const": 0 }, { "type": "integer", "minimum": 16, "maximum": 65535 }] },
+                "newConnsPerSecond": { "type": "integer", "minimum": 0, "maximum": 10000 },
+                "newConnsBurst": { "type": "integer", "minimum": 0, "maximum": 20000 }
+              },
+              "anyOf": [
+                { "required": ["maxConcurrentConns"], "properties": { "maxConcurrentConns": { "minimum": 16 } } },
+                { "required": ["newConnsPerSecond"], "properties": { "newConnsPerSecond": { "minimum": 1 } } }
+              ],
+              "if": { "required": ["newConnsBurst"], "properties": { "newConnsBurst": { "minimum": 1 } } },
+              "then": { "required": ["newConnsPerSecond"], "properties": { "newConnsPerSecond": { "minimum": 1 } } }
+            },
+            "driveRateLimit": { "$ref": "#/definitions/tokenBucketLimit" },
             "allowCredentialBroker": { "type": ["boolean", "null"] },
             "credentialBrokerPorts": {
               "type": "array", "uniqueItems": true,
@@ -1180,6 +1226,7 @@
             },
             "stateDir": { "$ref": "#/definitions/absolutePath" },
             "heartbeatIntervalSeconds": { "type": "integer", "minimum": 1, "maximum": 300 },
+            "unexpectedExitSweepSeconds": { "oneOf": [{ "const": -1 }, { "type": "integer", "minimum": 1, "maximum": 300 }] },
             "managementBodyTimeoutSeconds": { "type": "integer", "minimum": 1 },
             "portMin": { "$ref": "#/definitions/legacyHostPort" },
             "portMax": { "$ref": "#/definitions/legacyHostPort" },
@@ -1305,8 +1352,11 @@
                 "quotaUS": { "type": "integer", "minimum": 1000 },
                 "periodUS": { "type": "integer", "minimum": 1000, "maximum": 1000000 },
                 "weight": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                "startupWeight": { "type": "integer", "minimum": 0, "maximum": 10000 },
                 "scaleByVcpu": { "type": "boolean" }
-              }
+              },
+              "if": { "required": ["startupWeight"], "properties": { "startupWeight": { "minimum": 1 } } },
+              "then": { "required": ["weight"] }
             },
             "diskIO": {
               "type": ["object", "null"], "additionalProperties": false,

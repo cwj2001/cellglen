@@ -183,9 +183,14 @@ func (p *namespaceParser) values(key nftables.SetDatatype, values ...[]byte) *nf
 	return p.anonymous(key, false, elems)
 }
 
-const publishedPortPattern = `([0-9]+(?:-[0-9]+)?|\{ [0-9, -]+ \})`
+const (
+	publishedPortPattern = `([0-9]+(?:-[0-9]+)?|\{ [0-9, -]+ \})`
+	guestNewPrefix       = "ct direction original ct state new "
+)
 
 var (
+	guestRateLine   = regexp.MustCompile(`^` + guestNewPrefix + `limit rate over ([1-9][0-9]*)/second burst ([1-9][0-9]*) packets jump denied$`)
+	guestCountLine  = regexp.MustCompile(`^` + guestNewPrefix + `ct count over ([1-9][0-9]*) jump denied$`)
 	setLine         = regexp.MustCompile(`^set ([a-z0-9_]+) \{$`)
 	sizeLine        = regexp.MustCompile(`^size ([0-9]+)$`)
 	neighborLine    = regexp.MustCompile(`^ip6 saddr ([^ ]+) ip6 daddr \{ ([^ ]+), ([^ ]+) \} ip6 hoplimit 255 icmpv6 type nd-neighbor-solicit icmpv6 code 0 @th,64,128 0x([0-9a-f]{32}) accept$`)
@@ -319,9 +324,35 @@ func (p *namespaceParser) guest() {
 	p.preserve = p.peek() == "ct direction reply "+maskedPublished+" accept"
 	p.rule("ct direction reply "+p.publishedMatch()+" accept", nftExprs{}.reply().published(mark, p.preserve).accept())
 	p.rule(p.originalMatch(), nftExprs{}.originalGeneration(mark).accept())
+	p.guestConnLimits()
 	for number := uint32(1); strings.HasPrefix(p.peek(), "ct direction original "); number++ {
 		p.allow(number)
 	}
 	p.rule("jump denied", nftExprs{}.jump("denied"))
 	p.expect("}")
+}
+
+func (p *namespaceParser) guestConnLimits() {
+	if strings.HasPrefix(p.peek(), guestNewPrefix+"limit ") {
+		m := p.match(guestRateLine)
+		if m == nil {
+			return
+		}
+		rate, burst := p.positive(m[1], 10000), p.positive(m[2], 20000)
+		r := nftExprs{}.original().state(expr.CtStateBitNEW)
+		p.emit(append(r, &expr.Limit{Type: expr.LimitTypePkts, Unit: expr.LimitTimeSecond, Rate: uint64(rate), Burst: burst, Over: true}).jump("denied"))
+	}
+	if strings.HasPrefix(p.peek(), guestNewPrefix+"ct count ") {
+		m := p.match(guestCountLine)
+		if m == nil {
+			return
+		}
+		count := p.positive(m[1], 65535)
+		if count < 16 {
+			p.fail("out-of-range conntrack count")
+			return
+		}
+		r := nftExprs{}.original().state(expr.CtStateBitNEW)
+		p.emit(append(r, &expr.Connlimit{Count: count, Flags: expr.NFT_CONNLIMIT_F_INV}).jump("denied"))
+	}
 }

@@ -46,6 +46,7 @@ func (c JailConfig) NetworkTopology(index int, hosts []netip.Addr) (egress.Topol
 		ControlNetworks: slices.Clone(c.ControlCIDRs),
 		Generation:      1, LogGroup: settings.Group, DenyEventsPerSecond: settings.DeniedEventsPerSecond,
 		MaxDomainSetElements: c.MaxDomainSetElements,
+		ConnLimit:            c.NetworkConnLimit,
 	}
 	if c.NetworkIPv6 != nil {
 		t.Guest6, t.Gateway6, t.UplinkHost6, t.UplinkPeer6 = c.SlotIPv6(index)

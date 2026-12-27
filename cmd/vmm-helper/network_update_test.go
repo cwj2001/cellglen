@@ -148,6 +148,52 @@ func TestPublishedPortsRetainDomainFilterAndRefresh(t *testing.T) {
 	requireNFTInspection(t, h, revoked)
 }
 
+func TestNetworkUpdateConnLimitRotation(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	input := slotPlan(t, h)
+	nftRequire(t, upSlot(h, "tenant", input, io.Discard))
+	var last namespaceUpdate
+	h.netOps.updateSlotNS = func(_ int, u namespaceUpdate) error {
+		last = u
+		_, err := u.lower()
+		return err
+	}
+	declared := &egress.ConnLimit{NewConnsPerSecond: 50}
+	resolved := &egress.ConnLimit{NewConnsPerSecond: 50, NewConnsBurst: 100}
+	count := &egress.ConnLimit{MaxConcurrentConns: 256}
+	for _, tc := range []struct {
+		name       string
+		current    *egress.ConnLimit
+		publish    []uint16
+		want       *egress.ConnLimit
+		generation uint32
+	}{
+		{"publish-legacy", declared, []uint16{8080}, nil, 1},
+		{"enable", declared, nil, resolved, 3},
+		{"equivalent-explicit", resolved, nil, resolved, 3},
+		{"equivalent-default", declared, nil, resolved, 3},
+		{"publish-limited", nil, []uint16{9090}, resolved, 3},
+		{"change", count, nil, count, 7},
+		{"disable", nil, nil, nil, 8},
+	} {
+		h.config.NetworkConnLimit = tc.current
+		input.PublishedTCP = tc.publish
+		nftRequire(t, h.updateNet("tenant", 1, input, io.Discard))
+		s, err := h.load(1)
+		nftRequire(t, err)
+		if s.Receipt.FilterGeneration() != tc.generation || !reflect.DeepEqual(s.ConnLimit, tc.want) ||
+			!reflect.DeepEqual(last.plan.ConnLimit, tc.want) {
+			t.Fatalf("%s: filter %d, slot=%+v, plan=%+v; want filter %d, limit %+v",
+				tc.name, s.Receipt.FilterGeneration(), s.ConnLimit, last.plan.ConnLimit, tc.generation, tc.want)
+		}
+		rotate := s.Receipt.Generation == tc.generation
+		if last.publicationOnly == rotate || strings.Contains(last.script(), "chain guest {") != rotate {
+			t.Fatalf("%s: guest chain replacement disagrees with filter generation", tc.name)
+		}
+		requireNFTInspection(t, h, s)
+	}
+}
+
 func TestNetworkUpdateBrokerPortsRotateFilter(t *testing.T) {
 	h, _ := slotNetworkFixture(t)
 	h.config.Egress = brokerTestJailConfig().Egress
@@ -175,12 +221,14 @@ func TestNetworkUpdateBrokerPortsRotateFilter(t *testing.T) {
 }
 
 func TestNetworkUpdateIntentRecovery(t *testing.T) {
-	for _, fault := range []string{"before-intent", "before-commit", "lost-ack", "final-save", "legacy", "resize", "policy-change", "missing-marker", "extra-transaction", "replaced-namespace"} {
+	for _, fault := range []string{"before-intent", "before-commit", "lost-ack", "final-save", "legacy", "resize", "policy-change", "conn-limit", "clear-limit", "missing-marker", "extra-transaction", "replaced-namespace"} {
 		t.Run(fault, func(t *testing.T) {
 			h, network := slotNetworkFixture(t)
 			h.config.MaxDomainSetElements = 1024
 			if fault == "legacy" {
 				h.config.MaxDomainSetElements = egress.LegacyDomainSetElements
+			} else {
+				h.config.NetworkConnLimit = &egress.ConnLimit{MaxConcurrentConns: 256}
 			}
 			_, plan, _ := domainUpdateSlot(t, h)
 			before, err := h.load(1)
@@ -200,13 +248,26 @@ func TestNetworkUpdateIntentRecovery(t *testing.T) {
 				nftRequire(t, err)
 			}
 			plan.PublishedTCP = []uint16{8080, 49983}
-			wantPorts := plan.PublishedTCP
+			wantPorts, wantLimit := plan.PublishedTCP, before.ConnLimit
+			h.config.NetworkConnLimit = &egress.ConnLimit{NewConnsPerSecond: 80}
+			resolved := &egress.ConnLimit{NewConnsPerSecond: 80, NewConnsBurst: 160}
 			switch fault {
 			case "policy-change":
-				wantCapacity = 0
+				// Even with a simultaneous publication, a filter change adopts
+				// current limits; the new default-deny policy has no sets.
+				wantCapacity, wantLimit = 0, resolved
 			case "resize":
+				h.config.NetworkConnLimit = before.ConnLimit
 				plan.PublishedTCP = nil // Egress replacement preserves the old ports.
 				wantPorts, wantCapacity = before.PublishedTCP, h.config.MaxDomainSetElements
+			case "conn-limit", "clear-limit":
+				// A budget change alone must rotate the filter and revoke leases.
+				h.config.MaxDomainSetElements = before.MaxDomainSetElements
+				plan.PublishedTCP = nil
+				wantPorts, wantLimit = before.PublishedTCP, resolved
+				if fault == "clear-limit" {
+					h.config.NetworkConnLimit, wantLimit = nil, nil
+				}
 			}
 			revision := uint32(11)
 			marker := ""
@@ -230,6 +291,10 @@ func TestNetworkUpdateIntentRecovery(t *testing.T) {
 				if onDisk.PendingNetwork == nil || onDisk.PendingNetwork.Marker != update.marker || onDisk.Receipt != before.Receipt ||
 					onDisk.MaxDomainSetElements != before.MaxDomainSetElements || onDisk.PendingNetwork.MaxDomainSetElements != wantCapacity {
 					t.Fatal("namespace mutation before durable intent")
+				}
+				if !reflect.DeepEqual(onDisk.ConnLimit, before.ConnLimit) || !reflect.DeepEqual(onDisk.PendingNetwork.ConnLimit, wantLimit) ||
+					onDisk.PendingNetwork.UpdateConnLimit != (fault == "conn-limit" || fault == "clear-limit") {
+					t.Fatal("durable intent lost the installed or proposed guest budget")
 				}
 				if fault != "before-commit" {
 					revision++
@@ -256,6 +321,7 @@ func TestNetworkUpdateIntentRecovery(t *testing.T) {
 			defer reloaded.close()
 			reloaded.config, reloaded.netOps = h.config, h.netOps
 			reloaded.config.MaxDomainSetElements = 128
+			reloaded.config.NetworkConnLimit = &egress.ConnLimit{MaxConcurrentConns: 512}
 			switch fault {
 			case "missing-marker":
 				marker = ""
@@ -293,7 +359,10 @@ func TestNetworkUpdateIntentRecovery(t *testing.T) {
 			if after.MaxDomainSetElements != wantCapacity {
 				t.Fatalf("recovered capacity %d, want %d", after.MaxDomainSetElements, wantCapacity)
 			}
-			if fault == "policy-change" || fault == "resize" {
+			if !reflect.DeepEqual(after.ConnLimit, wantLimit) {
+				t.Fatalf("recovered budget %+v, want %+v", after.ConnLimit, wantLimit)
+			}
+			if fault == "policy-change" || fault == "resize" || fault == "conn-limit" || fault == "clear-limit" {
 				if after.DomainLeases != nil || receipt.FilterGeneration() != 2 {
 					t.Fatal("revoked leases survived crash recovery")
 				}

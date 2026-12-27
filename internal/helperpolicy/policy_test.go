@@ -387,6 +387,30 @@ func holdSlotLock(t *testing.T, slots string) *os.File {
 	return f
 }
 
+func TestProspectiveLimitsPreserveEgressCustody(t *testing.T) {
+	original := policyFixture(t)
+	hosts := []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	topology, err := original.NetworkTopology(1, hosts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, _, err := egress.InspectCeiling(original.BoundCeiling(topology))
+	if err != nil {
+		t.Fatal(err)
+	}
+	limited := original
+	limited.NetworkRateLimit = &firecracker.NetworkRateLimitConfig{RX: &firecracker.TokenBucketLimit{OpsPerSec: 50}}
+	limited.DriveRateLimit = &firecracker.TokenBucketLimit{BytesPerSec: 1 << 20}
+	limited.NetworkConnLimit = &egress.ConnLimit{MaxConcurrentConns: 16}
+	if !VerifyTransition(original, limited, hosts, digest, digest) || !VerifyTransition(limited, original, hosts, digest, digest) {
+		t.Fatal("prospective device or connection changes invalidated the existing egress ceiling")
+	}
+	limited.Slots--
+	if !requiresDrain(original, limited) {
+		t.Fatal("prospective limits masked a simultaneous slot reduction")
+	}
+}
+
 func TestPolicyReplacementWithSlotCustody(t *testing.T) {
 	if !rootPolicyTest(t) {
 		return
@@ -405,6 +429,15 @@ func TestPolicyReplacementWithSlotCustody(t *testing.T) {
 		}, false},
 		{"egress audit", func(c *firecracker.JailConfig) {
 			c.EgressAudit = &firecracker.EgressAuditConfig{Group: 43, DeniedEventsPerSecond: 200}
+		}, false},
+		{"network rate", func(c *firecracker.JailConfig) {
+			c.NetworkRateLimit = &firecracker.NetworkRateLimitConfig{TX: &firecracker.TokenBucketLimit{BytesPerSec: 1 << 20}}
+		}, false},
+		{"drive rate", func(c *firecracker.JailConfig) {
+			c.DriveRateLimit = &firecracker.TokenBucketLimit{OpsPerSec: 100}
+		}, false},
+		{"connection limits", func(c *firecracker.JailConfig) {
+			c.NetworkConnLimit = &egress.ConnLimit{MaxConcurrentConns: 64, NewConnsPerSecond: 10}
 		}, false},
 		{"slot expansion", func(c *firecracker.JailConfig) { c.Slots++ }, false},
 		{"capture expansion", func(c *firecracker.JailConfig) { c.MaxCaptureMiB++ }, false},
@@ -476,9 +509,9 @@ func TestPolicyReplacementWithSlotCustody(t *testing.T) {
 			if tc.drain {
 				checkPlan(t, path, parsed, false, DrainRequired, "helper", "no helper slot records")
 			} else if parsed.VMMOOMScoreAdj != nil {
-				checkPlan(t, path, parsed, false, Live, "VMM OOM score changes apply only to future launches", "")
+				checkPlan(t, path, parsed, false, Live, "vmmOOMScoreAdj and device limits apply on launch or restore", "")
 			} else {
-				checkPlan(t, path, parsed, false, Live, "preserves helper slot authority", "")
+				checkPlan(t, path, parsed, false, Live, "prospective", "")
 			}
 			assertPolicyBytes(t, path, oldData)
 			if _, err := os.Lstat(path + ".previous"); !os.IsNotExist(err) {

@@ -30,29 +30,32 @@ const RestoreInputMode = 0o644
 // JailConfig is operator-owned. UIDs are derived from it, never from argv,
 // because the caller is the unprivileged node agent.
 type JailConfig struct {
-	UIDBase               int                `json:"uidBase"`
-	Slots                 int                `json:"slots"`
-	NodeUID               int                `json:"nodeUID"`
-	Home                  string             `json:"home"`
-	Firecracker           string             `json:"firecracker"`
-	Kernel                string             `json:"kernel"`
-	CgroupRoot            string             `json:"cgroupRoot"`
-	StateDir              string             `json:"stateDir"`
-	MaxCaptureMiB         int64              `json:"maxCaptureMiB"`
-	ControlAddresses      []netip.Addr       `json:"controlAddresses,omitempty"`
-	ControlCIDRs          []netip.Prefix     `json:"controlCIDRs,omitempty"`
-	Egress                egress.Ceiling     `json:"egress,omitzero"`
-	NetworkIPv6           *RoutedIPv6        `json:"networkIPv6,omitempty"`
-	EgressAudit           *EgressAuditConfig `json:"egressAudit,omitempty"`
-	MaxDomainSetElements  uint32             `json:"maxDomainSetElements,omitempty"`
-	AllowCredentialBroker *bool              `json:"allowCredentialBroker,omitempty"`
-	CredentialBrokerPorts []uint16           `json:"credentialBrokerPorts,omitempty"`
-	NetBackend            string             `json:"netBackend,omitempty"`
-	NFTBackend            string             `json:"nftBackend,omitempty"`
-	WarmPool              *int               `json:"warmPool,omitempty"`
-	JailerPath            string             `json:"jailerPath,omitempty"`
-	JailerMemoryMerge     bool               `json:"jailerMemoryMerge,omitempty"`
-	VMMOOMScoreAdj        *int               `json:"vmmOOMScoreAdj,omitempty"` // defaults to 500; valid range [0, 1000]
+	UIDBase               int                     `json:"uidBase"`
+	Slots                 int                     `json:"slots"`
+	NodeUID               int                     `json:"nodeUID"`
+	Home                  string                  `json:"home"`
+	Firecracker           string                  `json:"firecracker"`
+	Kernel                string                  `json:"kernel"`
+	CgroupRoot            string                  `json:"cgroupRoot"`
+	StateDir              string                  `json:"stateDir"`
+	MaxCaptureMiB         int64                   `json:"maxCaptureMiB"`
+	ControlAddresses      []netip.Addr            `json:"controlAddresses,omitempty"`
+	ControlCIDRs          []netip.Prefix          `json:"controlCIDRs,omitempty"`
+	Egress                egress.Ceiling          `json:"egress,omitzero"`
+	NetworkIPv6           *RoutedIPv6             `json:"networkIPv6,omitempty"`
+	NetworkRateLimit      *NetworkRateLimitConfig `json:"networkRateLimit,omitempty"`
+	NetworkConnLimit      *egress.ConnLimit       `json:"networkConnLimit,omitempty"`
+	DriveRateLimit        *TokenBucketLimit       `json:"driveRateLimit,omitempty"`
+	EgressAudit           *EgressAuditConfig      `json:"egressAudit,omitempty"`
+	MaxDomainSetElements  uint32                  `json:"maxDomainSetElements,omitempty"`
+	AllowCredentialBroker *bool                   `json:"allowCredentialBroker,omitempty"`
+	CredentialBrokerPorts []uint16                `json:"credentialBrokerPorts,omitempty"`
+	NetBackend            string                  `json:"netBackend,omitempty"`
+	NFTBackend            string                  `json:"nftBackend,omitempty"`
+	WarmPool              *int                    `json:"warmPool,omitempty"`
+	JailerPath            string                  `json:"jailerPath,omitempty"`
+	JailerMemoryMerge     bool                    `json:"jailerMemoryMerge,omitempty"`
+	VMMOOMScoreAdj        *int                    `json:"vmmOOMScoreAdj,omitempty"` // defaults to 500; valid range [0, 1000]
 }
 
 // EffectiveVMMOOMScoreAdj returns the score adjustment for newly jailed VMMs.
@@ -107,7 +110,8 @@ func (c JailConfig) AuditSettings() EgressAuditConfig {
 func DecodeJailConfig(data []byte) (JailConfig, error) {
 	fields, err := objectFields(data, "uidBase", "slots", "nodeUID", "home", "firecracker", "kernel", "cgroupRoot", "stateDir", "maxCaptureMiB",
 		"egress", "networkIPv6", "egressAudit", "controlAddresses", "controlCIDRs", "allowCredentialBroker", "credentialBrokerPorts",
-		"maxDomainSetElements", "netBackend", "nftBackend", "warmPool", "jailerPath", "jailerMemoryMerge", "vmmOOMScoreAdj")
+		"maxDomainSetElements", "netBackend", "nftBackend", "warmPool", "jailerPath", "jailerMemoryMerge",
+		"vmmOOMScoreAdj", "networkRateLimit", "networkConnLimit", "driveRateLimit")
 	if err != nil {
 		return JailConfig{}, err
 	}
@@ -159,6 +163,25 @@ func DecodeJailConfig(data []byte) (JailConfig, error) {
 	}
 	if raw, ok := fields["networkIPv6"]; ok {
 		if _, err = objectFields(raw, "guestPrefix", "uplinkPrefix"); err != nil {
+			return JailConfig{}, err
+		}
+	}
+	if raw, ok := fields["networkRateLimit"]; ok {
+		if err := c.NetworkRateLimit.validateJSON(raw); err != nil {
+			return JailConfig{}, err
+		}
+	}
+	if raw, ok := fields["networkConnLimit"]; ok {
+		if _, err := objectFields(raw, "maxConcurrentConns", "newConnsPerSecond", "newConnsBurst"); err != nil {
+			return JailConfig{}, err
+		}
+		if err := c.NetworkConnLimit.Validate(); err != nil {
+			return JailConfig{}, err
+		}
+		c.NetworkConnLimit = c.NetworkConnLimit.Normalize()
+	}
+	if raw, ok := fields["driveRateLimit"]; ok {
+		if err := c.DriveRateLimit.validateJSON(raw); err != nil {
 			return JailConfig{}, err
 		}
 	}

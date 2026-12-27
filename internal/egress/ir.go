@@ -57,6 +57,7 @@ type GuestChainIR struct {
 	Generation        uint32
 	GenerationMark    uint32 // Generation << 16
 	PreservePublished bool
+	ConnLimit         *ConnLimit
 	AllowRules        []AllowRuleIR
 }
 
@@ -90,6 +91,9 @@ func (ir *NamespaceIR) ValidateHeader() error {
 	}
 	if !ir.Guest.Guest4.Is4() {
 		return fmt.Errorf("namespace guest requires an IPv4 address")
+	}
+	if err := ir.Guest.ConnLimit.validateCaptured(); err != nil {
+		return err
 	}
 	if !ir.ARP.Guest4.Is4() || !ir.ARP.Gateway4.Is4() {
 		return fmt.Errorf("namespace ARP requires IPv4 guest and gateway addresses")
@@ -172,7 +176,7 @@ func (ir *NamespaceIR) ToRulesetPlan() RulesetPlan {
 	plan := RulesetPlan{
 		CompilerVersion: ir.CompilerVersion, PolicyDigest: ir.PolicyDigest,
 		NamespaceNFT: script, PublishedTCPMatch: match,
-		Rules: identities, DomainSets: ir.DomainSets, IR: ir,
+		Rules: identities, DomainSets: ir.DomainSets, ConnLimit: ir.Guest.ConnLimit.Normalize(), IR: ir,
 	}
 	plan.Digest = digest(plan)
 	return plan
@@ -308,6 +312,16 @@ func (g *GuestChainIR) renderNFT(b *strings.Builder, ipv6 bool, allowedCounter s
 		fmt.Fprintln(b, "  ct direction reply ct mark & 0x0000ffff == 0x0000ffff accept")
 	}
 	fmt.Fprintf(b, "  ct direction original ct mark & 0xffff0000 == 0x%08x ct mark & 0x0000ffff != 0xffff accept\n", g.GenerationMark)
+	// Already-authorized flows bypass the shared NEW-packet budget. Check
+	// the rate before allocating conncount state, including for DNS and proxies.
+	if l := g.ConnLimit; l != nil {
+		if l.NewConnsPerSecond != 0 {
+			fmt.Fprintf(b, "  ct direction original ct state new limit rate over %d/second burst %d packets jump denied\n", l.NewConnsPerSecond, l.NewConnsBurst)
+		}
+		if l.MaxConcurrentConns != 0 {
+			fmt.Fprintf(b, "  ct direction original ct state new ct count over %d jump denied\n", l.MaxConcurrentConns)
+		}
+	}
 	for i := range g.AllowRules {
 		r := &g.AllowRules[i]
 		if len(r.Ports) == 0 || r.ValidateNFT() != nil {

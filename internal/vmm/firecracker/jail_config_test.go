@@ -160,6 +160,148 @@ func TestJailConfigVMMOOMScoreAdj(t *testing.T) {
 	}
 }
 
+func jailLimiterJSONPrefix(t *testing.T) string {
+	t.Helper()
+	raw, err := json.Marshal(policyConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSuffix(string(raw), "}")
+}
+
+func TestDecodeJailConfigRateLimiters(t *testing.T) {
+	base := jailLimiterJSONPrefix(t)
+	legacy, err := DecodeJailConfig([]byte(base + "}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.NetworkRateLimit != nil || legacy.NetworkConnLimit != nil || legacy.DriveRateLimit != nil {
+		t.Fatal("legacy config must leave all limiters disabled")
+	}
+
+	cfg, err := DecodeJailConfig([]byte(base + `,
+		"networkRateLimit":{"rx":{"bytesPerSec":1048576,"burstBytes":1},"tx":{"opsPerSec":100,"opsBurst":4}},
+		"networkConnLimit":{"maxConcurrentConns":16,"newConnsPerSecond":25},
+		"driveRateLimit":{"bytesPerSec":10485760,"opsPerSec":10}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := cfg.NetworkRateLimit; n == nil ||
+		n.RX == nil || *n.RX != (TokenBucketLimit{BytesPerSec: 1 << 20, BurstBytes: 1}) ||
+		n.TX == nil || *n.TX != (TokenBucketLimit{OpsPerSec: 100, OpsBurst: 4}) {
+		t.Fatalf("unexpected network rate limit: %+v", n)
+	}
+	if b := cfg.DriveRateLimit; b == nil || *b != (TokenBucketLimit{BytesPerSec: 10 << 20, OpsPerSec: 10}) {
+		t.Fatalf("unexpected drive rate limit: %+v", b)
+	}
+	if l := cfg.NetworkConnLimit; l == nil || *l != (egress.ConnLimit{MaxConcurrentConns: 16, NewConnsPerSecond: 25, NewConnsBurst: 50}) {
+		t.Fatalf("unexpected normalized connection limit: %+v", l)
+	}
+}
+
+func TestDecodeJailConfigLimiterObjectsAreStrict(t *testing.T) {
+	base := jailLimiterJSONPrefix(t)
+	for _, field := range []string{
+		`"driveRateLimit":null`,
+		`"driveRateLimit":{"opsPerSec":10,"opsPerSec":10}`,
+		`"driveRateLimit":{"opsPerSec":10,"burstBytes":null}`,
+		`"driveRateLimit":{"opsPerSec":10,"unknown":0}`,
+		`"driveRateLimit":{"opsPerSec":10},"driveRateLimit":{"opsPerSec":10}`,
+		`"networkRateLimit":null`,
+		`"networkRateLimit":[]`,
+		`"networkRateLimit":{}`,
+		`"networkRateLimit":{"RX":{"opsPerSec":10}}`,
+		`"networkRateLimit":{"rx":{"opsPerSec":10},"rx":{"opsPerSec":10}}`,
+		`"networkRateLimit":{"rx":{"opsPerSec":10},"tx":null}`,
+		`"networkRateLimit":{"rx":null,"tx":{"opsPerSec":10}}`,
+		`"networkRateLimit":{"rx":{"opsPerSec":10,"OpsPerSec":10}}`,
+		`"networkRateLimit":{"rx":{"opsPerSec":10,"bytesPerSec":null}}`,
+		`"networkRateLimit":{"tx":{"opsPerSec":10,"opsPerSec":10}}`,
+		`"networkRateLimit":{"tx":{"opsPerSec":10,"opsBurst":null}}`,
+		`"networkConnLimit":null`,
+		`"networkConnLimit":{"newConnsPerSecond":1,"newConnsPerSecond":1}`,
+		`"networkConnLimit":{"maxConcurrentConns":16,"unknown":0}`,
+		`"networkConnLimit":{"newConnsPerSecond":1,"newConnsBurst":null}`,
+	} {
+		if _, err := DecodeJailConfig([]byte(base + "," + field + "}")); err == nil {
+			t.Errorf("accepted invalid limiter declaration %s", field)
+		}
+	}
+}
+
+func TestDecodeJailConfigTokenBucketBounds(t *testing.T) {
+	base := jailLimiterJSONPrefix(t)
+	for _, tt := range []struct {
+		bucket string
+		valid  bool
+	}{
+		{`{"bytesPerSec":1048576,"burstBytes":1,"opsPerSec":10,"opsBurst":1}`, true},
+		{`{"bytesPerSec":107374182400,"burstBytes":1073741824,"opsPerSec":10000000,"opsBurst":1000000}`, true},
+		{`{"bytesPerSec":1048576,"burstBytes":0,"opsPerSec":0}`, true},
+		{`{"bytesPerSec":0,"opsPerSec":10,"opsBurst":0}`, true},
+		{`{}`, false},
+		{`{"bytesPerSec":0,"burstBytes":0,"opsPerSec":0,"opsBurst":0}`, false},
+		{`{"bytesPerSec":1048575}`, false},
+		{`{"bytesPerSec":107374182401}`, false},
+		{`{"bytesPerSec":1048576,"burstBytes":1073741825}`, false},
+		{`{"opsPerSec":10,"burstBytes":1}`, false},
+		{`{"opsPerSec":9}`, false},
+		{`{"opsPerSec":10000001}`, false},
+		{`{"opsPerSec":10,"opsBurst":1000001}`, false},
+		{`{"bytesPerSec":1048576,"opsBurst":1}`, false},
+		{`{"opsPerSec":-10}`, false},
+		{`{"opsPerSec":10.5}`, false},
+		{`{"opsPerSec":"10"}`, false},
+		{`{"bytesPerSec":18446744073709551616}`, false},
+	} {
+		for _, field := range []string{
+			`"driveRateLimit":` + tt.bucket,
+			`"networkRateLimit":{"rx":` + tt.bucket + `}`,
+			`"networkRateLimit":{"tx":` + tt.bucket + `}`,
+		} {
+			if _, err := DecodeJailConfig([]byte(base + "," + field + "}")); (err == nil) != tt.valid {
+				t.Errorf("valid=%t for %s: %v", tt.valid, field, err)
+			}
+		}
+	}
+}
+
+func TestDecodeJailConfigConnLimitBounds(t *testing.T) {
+	base := jailLimiterJSONPrefix(t)
+	for _, tt := range []struct {
+		value string
+		want  *egress.ConnLimit
+	}{
+		{`{"maxConcurrentConns":16}`, &egress.ConnLimit{MaxConcurrentConns: 16}},
+		{`{"maxConcurrentConns":65535,"newConnsPerSecond":0}`, &egress.ConnLimit{MaxConcurrentConns: 65535}},
+		{`{"newConnsPerSecond":1}`, &egress.ConnLimit{NewConnsPerSecond: 1, NewConnsBurst: 32}},
+		{`{"newConnsPerSecond":20,"newConnsBurst":0}`, &egress.ConnLimit{NewConnsPerSecond: 20, NewConnsBurst: 40}},
+		{`{"newConnsPerSecond":10000}`, &egress.ConnLimit{NewConnsPerSecond: 10000, NewConnsBurst: 20000}},
+		{`{"newConnsPerSecond":20,"newConnsBurst":1}`, &egress.ConnLimit{NewConnsPerSecond: 20, NewConnsBurst: 1}},
+		{`{"newConnsPerSecond":20,"newConnsBurst":20000}`, &egress.ConnLimit{NewConnsPerSecond: 20, NewConnsBurst: 20000}},
+		{`{}`, nil},
+		{`{"maxConcurrentConns":0,"newConnsPerSecond":0,"newConnsBurst":0}`, nil},
+		{`{"maxConcurrentConns":15}`, nil},
+		{`{"maxConcurrentConns":65536}`, nil},
+		{`{"newConnsPerSecond":-1}`, nil},
+		{`{"newConnsPerSecond":10001}`, nil},
+		{`{"newConnsPerSecond":1,"newConnsBurst":20001}`, nil},
+		{`{"maxConcurrentConns":16,"newConnsBurst":1}`, nil},
+	} {
+		cfg, err := DecodeJailConfig([]byte(base + `,"networkConnLimit":` + tt.value + "}"))
+		if tt.want == nil {
+			if err == nil {
+				t.Errorf("accepted invalid networkConnLimit %s", tt.value)
+			}
+			continue
+		}
+		if err != nil || cfg.NetworkConnLimit == nil || *cfg.NetworkConnLimit != *tt.want {
+			t.Errorf("networkConnLimit %s: got %+v (%v), want %+v", tt.value, cfg.NetworkConnLimit, err, tt.want)
+		}
+	}
+}
+
 func TestJailControlInventory(t *testing.T) {
 	c := policyConfig()
 	c.ControlAddresses = nil
