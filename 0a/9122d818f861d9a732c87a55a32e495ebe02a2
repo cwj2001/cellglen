@@ -1,0 +1,38 @@
+validation/paired_fixture.py
+  s_b2ff6e87f0aee3::t_5e9fb9fac1764c 13,1266,1273-1304,1306-1310,1338-1342,1362-1368,1374-1378,1383-1390,1392-1409,1413-1422,2069-2070
+  s_b2ff6e87f0aee3::t_7f423dac71d2fc 961-962,1263,1265,1343-1358,1360-1361,1379-1382,1423,1461,1802,2064-2068
+  s_5d086854423179::t_c88ed167f455e1 1391,1410-1412
+validation/paired_fixture_test.py
+  s_b2ff6e87f0aee3::t_20cce53f435dca 9,854-856,1091-1115
+  s_b2ff6e87f0aee3::t_7f641b4cc05b68 857-888,891-1002,1090
+  s_b2ff6e87f0aee3::t_854b3c98f538bb 19,26,1003-1089
+  s_b2ff6e87f0aee3::t_d7a3ee1e96cfa5 889-890
+  s_b2ff6e87f0aee3::t_14f760d89a18c6 1116-1117
+docs/operations/upgrades.md
+  s_b2ff6e87f0aee3::t_b5323ab266aa00 186-194
+  s_b2ff6e87f0aee3::t_748c5338d65793 195-197
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0a9122d818f861d9a732c87a55a32e495ebe02a2",
+  "prompts": {},
+  "sessions": {
+    "s_5d086854423179": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15218-c59a-70ed-ae0a-4c35999872d4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_b2ff6e87f0aee3": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a197f2-aaae-70c0-a53a-ecf7b642f94d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,52 @@
+docs/scripts/render-readme-architecture.mjs
+  s_deb394f1426d96::t_80c8881115e3c1 1-107
+docs/diagrams/readme-architecture-icons.mjs
+  s_deb394f1426d96::t_03b8fef0da9a5f 1-44
+docs/development/documentation-design.md
+  s_deb394f1426d96::t_31b83864be93c3 55-66
+  s_deb394f1426d96::t_ceec79fb4964da 52-54
+  s_deb394f1426d96::t_1645359b32c2f2 67
+  s_deb394f1426d96::t_1c0ffdec4a9d0a 51
+docs/public/readme/recovery-badge.svg
+  s_1e1327e6e5fb99::t_5cc8e5ebb2783e 1-2,4,6
+README.md
+  s_deb394f1426d96::t_552a81ff08b919 10,82
+docs/diagrams/readme-architecture-dark.svg
+  s_cac23895a187fd::t_62832010df1381 1-30
+docs/diagrams/readme-architecture-light.svg
+  s_cac23895a187fd::t_9649da82a0923b 1-30
+docs/diagrams/readme-architecture.mmd
+  s_deb394f1426d96::t_43863c29501c24 4-8
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a90f8c736d2abe1602e7ca916778fa5bea09174d",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,33 @@
+internal/server/diagnostic_metrics_test.go
+  s_0d2cd4d3236cb1::t_566a5c116fb48d 71,142-143
+internal/server/node_observer_native_fixture_test.go
+  s_946c02422010f7::t_5e11f727885d06 685-718,720-722
+internal/server/node_observer_native_test.go
+  s_946c02422010f7::t_e946176b56d285 258,262
+internal/server/node_observer_test.go
+  s_946c02422010f7::t_3dd90c094dcaad 295,299
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c9465bcf9812c561e3db46a6c815558c8b747aae",
+  "prompts": {},
+  "sessions": {
+    "s_0d2cd4d3236cb1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16e61-c5e4-7011-8fcb-8aeafb69eadd",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_946c02422010f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a172eb-8101-739f-b26a-49005c13a248",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

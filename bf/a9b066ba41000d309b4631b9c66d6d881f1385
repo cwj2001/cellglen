@@ -1,0 +1,41 @@
+scripts/build-msb-reference-parser.sh
+  s_6495e37af6614b::t_50c8b784f0ab73 1-2,4-47,49-60,62-68,71-74
+  s_6495e37af6614b::t_9f6dab0b84c1b4 3,48,61,69-70,75-80
+patches/oci-spec-bounded-tag-validation.patch
+  s_6495e37af6614b::t_074b1b55d2eb6f 1-15,17-22,25-29,31-39,41-84
+  s_6495e37af6614b::t_41e9d2f1742391 16,23-24,30,40
+patches/msb-outbound-smoltcp-nodelay.patch
+  s_6495e37af6614b::t_2865d483ac9d25 1-10
+patches/msb-image-leaf-profiling.patch
+  s_6495e37af6614b::t_4b24f14ab5dc67 1-122
+patches/msb-pinned-oci-spec-source.patch
+  s_6495e37af6614b::t_de578e90c61143 1-20
+scripts/build-msb-outbound-smoltcp-nodelay.sh
+  s_6495e37af6614b::t_e308f19ba7a40f 1-14
+SANDBOX_PLAN.md
+  s_0a9554fa6c93f7::t_ab1da6df0c26d0 1357-1461
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bfa9b066ba41000d309b4631b9c66d6d881f1385",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    },
+    "s_6495e37af6614b": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13e1e-9399-7186-ad20-dc7ec3d5144c",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}

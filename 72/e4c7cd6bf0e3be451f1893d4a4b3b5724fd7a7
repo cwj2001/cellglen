@@ -1,0 +1,29 @@
+internal/nodeagent/journal_inspect.go
+  s_457cd36d83e241::t_9da0968b7dff84 12-13,18-29,32,37,40,44,51,55,57,60-62,64,66-84,86,89-121,138-150,160-161,163,165-166,168-173,180,185
+  s_457cd36d83e241::t_2c456aec1ac0e2 174,178,190,198
+docs/operations/upgrades.md
+  s_457cd36d83e241::t_cd1e0107f70ee3 21-35
+internal/nodeagent/journal_recovery_test.go
+  s_457cd36d83e241::t_24906a9915294d 40,53,55-56,58-59
+  s_457cd36d83e241::t_192a215da200b9 1-24,26-34,37-38,41-52,62-64,66-120,134
+  s_457cd36d83e241::t_c756cd30623d04 25,35-36,39,54,57,60-61,65,121-133
+  s_457cd36d83e241::t_714f292acb275f 135-188
+internal/nodeagent/journal.go
+  s_457cd36d83e241::t_3e0b54e6b04be8 52,57,60-63,68,94-97,101
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "72e4c7cd6bf0e3be451f1893d4a4b3b5724fd7a7",
+  "prompts": {},
+  "sessions": {
+    "s_457cd36d83e241": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-5492-7229-8234-be841fb0636d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

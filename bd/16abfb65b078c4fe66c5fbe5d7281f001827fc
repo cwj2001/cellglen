@@ -1,0 +1,92 @@
+internal/nodeagent/config.go
+  s_445c7a23b80b5c::t_0efdaf8e323e02 50
+  s_946c02422010f7::t_b97dc01ac77bbe 51-53,99-101
+validation/forwarding-budget/contract.test.mjs
+  s_62f80c74552c5d::t_09ba09d90a2392 1-149
+validation/forwarding-budget/contract.mjs
+  s_62f80c74552c5d::t_52fee44b2b66fa 111
+  s_62f80c74552c5d::t_2c3ada1722ed3a 1-63,69-110,112-126
+  s_62f80c74552c5d::t_52151ca00d3803 64-68
+internal/nodeagent/data.go
+  s_445c7a23b80b5c::t_ad66503516fe52 134-136
+internal/datagateway/forwarding_budget_test.go
+  s_445c7a23b80b5c::t_e178ee45b31357 126-186
+  s_445c7a23b80b5c::t_808ef582a6401c 1-63,65-125
+  s_946c02422010f7::t_567c8e7353e4bf 64
+internal/nodeagent/forwarding_budget_test.go
+  s_445c7a23b80b5c::t_4731fbee67f0b4 1-114,116-145
+  s_445c7a23b80b5c::t_a341396bd9d1d1 146-160
+  s_946c02422010f7::t_3eada68f14c656 115,161-198
+internal/guestproxy/refusal_test.go
+  s_445c7a23b80b5c::t_57e0913d04c529 1-53,91-93
+  s_445c7a23b80b5c::t_62dd1cd41755a7 54-90
+  s_946c02422010f7::t_5b717f8c567718 94-119
+validation/forwarding-budget/run.mjs
+  s_62f80c74552c5d::t_967117036e7932 1,3-5,7-17,19-22,25-29,31-33,35-37,40-44,46-67,69-72,86-136,141-143,145,148-151,155-160,162-168,172-173,176-182,185-266,269-274,276-284,296-297
+  s_62f80c74552c5d::t_45f8196d8fd44c 38-39,170-171,174
+  s_62f80c74552c5d::t_39b44aed94a939 6,18,144,161,275,285-295
+  s_62f80c74552c5d::t_8618c427ac9701 2,68,73-85,146-147,267-268
+  s_62f80c74552c5d::t_135e8564a42ec4 23-24,30,34,45,137-140,152-154,169,175,183-184
+internal/nodeagent/agent.go
+  s_946c02422010f7::t_e2ded0276ddedb 44,126-128,190,405-407,409-410,421-422
+validation/test_forwarding_budget.py
+  s_946c02422010f7::t_a9f490c8883a5f 1-16
+internal/nodeagent/forwarding_budget_agent_test.go
+  s_445c7a23b80b5c::t_efb2be71f66eb4 342-420
+  s_445c7a23b80b5c::t_6903d545cb7315 1-250,252-341
+  s_445c7a23b80b5c::t_950ae52e22e9ce 421-466
+  s_445c7a23b80b5c::t_e4c7be30f064f8 467-631
+  s_946c02422010f7::t_43a6aaf90d7937 251
+internal/nodeagent/forwarding_budget.go
+  s_445c7a23b80b5c::t_a3935164ffe5d1 1-151
+  s_946c02422010f7::t_b1f727f9fad0e2 152-166
+internal/guestproxy/refusal.go
+  s_445c7a23b80b5c::t_1b398b8a120873 1-35
+  s_946c02422010f7::t_6c8e238bca91b8 36-53
+docs/reference/configuration.md
+  s_946c02422010f7::t_e43ecce4f70940 33,51,105-119
+internal/datagateway/handler.go
+  s_946c02422010f7::t_78bf5eb91f912f 64-69,89-92
+internal/server/config.go
+  s_946c02422010f7::t_f644e39a64f6e5 13-25,27-38
+internal/server/server.go
+  s_946c02422010f7::t_838a3bd94ce299 51-56
+operations/README.md
+  s_946c02422010f7::t_a2f9e643af2caa 274-321
+operations/diagnostics.md
+  s_946c02422010f7::t_17c6d94c3924d8 192-196
+operations/node-agent.example.json
+  s_946c02422010f7::t_0f47c543f1186b 59-60
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bd16abfb65b078c4fe66c5fbe5d7281f001827fc",
+  "prompts": {},
+  "sessions": {
+    "s_445c7a23b80b5c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17c58-7e70-7487-9abe-b310c8ea960d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_62f80c74552c5d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17c63-9c35-7138-8eb8-527904ca1785",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_946c02422010f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a172eb-8101-739f-b26a-49005c13a248",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
