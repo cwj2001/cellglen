@@ -1163,10 +1163,11 @@ func enforcementDigest(s state) (string, error) {
 	return current.enforcementDigest(s)
 }
 
-// All domain sets in one generation share the compiler's capacity. Persist it
-// with the digest so a later helper configuration only affects new installs.
+// Pin generation settings alongside the digest. The guest budget applies
+// even to default-deny slots that have no domain sets or allow rules.
 func (s *state) recordNetworkPlan(plan egress.RulesetPlan) {
 	s.Receipt.PlanDigest = plan.Digest
+	s.ConnLimit = plan.ConnLimit
 	s.MaxDomainSetElements = 0
 	if len(plan.DomainSets) != 0 {
 		s.MaxDomainSetElements = plan.DomainSets[0].MaxSize
@@ -1177,7 +1178,9 @@ func recordedNetworkPlan(c firecracker.JailConfig, s state, inventory []netip.Ad
 	if s.Policy == nil || s.Receipt.Validate() != nil || s.Receipt.PolicyDigest != s.Policy.Digest {
 		return egress.RulesetPlan{}, errors.New("network policy receipt missing or incompatible")
 	}
-	t, err := networkTopology(s.withInstalledAudit(c), s.Index, inventory)
+	cfg := s.withInstalledAudit(c)
+	cfg.NetworkConnLimit = s.ConnLimit // nil is authoritative for pre-limit slots.
+	t, err := networkTopology(cfg, s.Index, inventory)
 	if err != nil {
 		return egress.RulesetPlan{}, err
 	}

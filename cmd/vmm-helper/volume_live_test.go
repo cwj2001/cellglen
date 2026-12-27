@@ -291,8 +291,11 @@ func TestLiveVolumeFailedCompensationRetainsCustody(t *testing.T) {
 	var released bool
 	lost := errors.New("monitor disconnected")
 	reset := errors.New("placeholder patch failed")
-	err := switchVolume(state{}, 0, "/stage", func(_ context.Context, _, _ string, body any) error {
-		if body.(map[string]string)["path_on_host"] == firecracker.JailVolumePlaceholder(0) {
+	limit := &firecracker.TokenBucketLimit{BytesPerSec: 1 << 20}
+	err := switchVolume(state{}, 0, "/stage", limit, func(_ context.Context, _, _ string, body any) error {
+		args := body.(map[string]any)
+		assertMonitorJSON(t, args["rate_limiter"], `{"bandwidth":{"refill_time":1000,"size":1048576},"ops":{"refill_time":0,"size":0}}`)
+		if args["path_on_host"] == firecracker.JailVolumePlaceholder(0) {
 			return reset
 		}
 		return lost
@@ -309,7 +312,7 @@ func TestLiveVolumeFailedRollbackSaveRetainsCustody(t *testing.T) {
 	refused := errors.New("PATCH refused")
 	writeErr := errors.New("cannot restore slot journal")
 	var saved state
-	err := switchVolume(state{}, 0, "/stage", func(_ context.Context, _, _ string, body any) error {
+	err := switchVolume(state{}, 0, "/stage", nil, func(_ context.Context, _, _ string, body any) error {
 		if body.(map[string]string)["path_on_host"] == firecracker.JailVolumeImage(0) {
 			return refused
 		}
@@ -329,6 +332,13 @@ func TestLiveVolumeFailedRollbackSaveRetainsCustody(t *testing.T) {
 }
 
 func TestSwitchVolume(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { testSwitchVolume(t, nil) })
+	t.Run("limited", func(t *testing.T) {
+		testSwitchVolume(t, &firecracker.TokenBucketLimit{OpsPerSec: 120, OpsBurst: 7})
+	})
+}
+
+func testSwitchVolume(t *testing.T, limit *firecracker.TokenBucketLimit) {
 	fail := errors.New("monitor or mount refused")
 	for _, tc := range []struct {
 		name, path, failAt, want string
@@ -357,13 +367,24 @@ func TestSwitchVolume(t *testing.T) {
 			s := state{SpawnConfiguration: firecracker.SpawnConfiguration{VolumeSlots: 2, VolumePaths: tc.initial}}
 			api := func(_ context.Context, method, path string, body any) error {
 				id := fmt.Sprintf("vol%d", tc.slot)
-				args, ok := body.(map[string]string)
-				if method != http.MethodPatch || path != "/drives/"+id || !ok || len(args) != 2 || args["drive_id"] != id {
-					t.Fatalf("unexpected drive update %s %s %+v", method, path, body)
+				if method != http.MethodPatch || path != "/drives/"+id {
+					t.Fatalf("unexpected drive update %s %s", method, path)
 				}
-				return step("patch:" + args["path_on_host"])
+				if limit == nil {
+					args, ok := body.(map[string]string)
+					if !ok || len(args) != 2 || args["drive_id"] != id {
+						t.Fatalf("unexpected legacy drive update %+v", body)
+					}
+					return step("patch:" + args["path_on_host"])
+				}
+				args, ok := body.(map[string]any)
+				if !ok || len(args) != 3 || args["drive_id"] != id {
+					t.Fatalf("unexpected limited drive update %+v", body)
+				}
+				assertMonitorJSON(t, args["rate_limiter"], `{"bandwidth":{"refill_time":0,"size":0},"ops":{"one_time_burst":7,"refill_time":100,"size":12}}`)
+				return step("patch:" + args["path_on_host"].(string))
 			}
-			err := switchVolume(s, tc.slot, tc.path, api, func(attach bool) error {
+			err := switchVolume(s, tc.slot, tc.path, limit, api, func(attach bool) error {
 				if attach {
 					return step("mount")
 				}

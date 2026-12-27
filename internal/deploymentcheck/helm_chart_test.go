@@ -302,6 +302,96 @@ func TestHelmNodePolicyOverrides(t *testing.T) {
 	}
 }
 
+func TestHelmHostSurvivalLimits(t *testing.T) {
+	// Default sidecar profile omits optional host-survival fields so runtime defaults apply.
+	defFiles := helmConfigs(t, "sidecar")
+	defNode, err := nodeagent.Load(defFiles["node.json"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defNorm, err := nodeagent.NormalizeConfigFields(defNode, false)
+	if err != nil {
+		t.Fatalf("default sidecar normalize: %v", err)
+	}
+	if defNode.UnexpectedExitSweepSeconds != 0 || defNorm.UnexpectedExitSweepSeconds != 5 {
+		t.Fatalf("default unexpectedExitSweepSeconds: raw=%d normalized=%d", defNode.UnexpectedExitSweepSeconds, defNorm.UnexpectedExitSweepSeconds)
+	}
+	if defNode.NodeResources.RuntimeCPU == nil || defNode.NodeResources.RuntimeCPU.StartupWeight != 0 {
+		t.Fatalf("default runtimeCPU.startupWeight should be omitted: %+v", defNode.NodeResources.RuntimeCPU)
+	}
+	defJailRaw, err := os.ReadFile(defFiles["vmm-helper.json"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defJail, err := firecracker.DecodeJailConfig(defJailRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defJail.VMMOOMScoreAdj != nil || defJail.EffectiveVMMOOMScoreAdj() != 500 ||
+		defJail.NetworkRateLimit != nil || defJail.NetworkConnLimit != nil || defJail.DriveRateLimit != nil {
+		t.Fatalf("default helper policy unexpectedly populated host-survival limits: %+v", defJail)
+	}
+
+	// Explicit overrides decode cleanly through Go node-agent, worker, and vmm-helper loaders.
+	files := helmConfigs(t, "sidecar",
+		"--set", "nodeAgent.vmmHelper.vmmOOMScoreAdj=0,nodeAgent.nodeResources.runtimeCPU.startupWeight=400,nodeAgent.config.unexpectedExitSweepSeconds=-1",
+		"--set-json", `nodeAgent.vmmHelper.networkRateLimit={"rx":{"bytesPerSec":104857600,"burstBytes":1048576},"tx":{"bytesPerSec":52428800,"opsPerSec":5000,"opsBurst":500}}`,
+		"--set-json", `nodeAgent.vmmHelper.networkConnLimit={"maxConcurrentConns":512,"newConnsPerSecond":100,"newConnsBurst":200}`,
+		"--set-json", `nodeAgent.vmmHelper.driveRateLimit={"bytesPerSec":52428800,"opsPerSec":2000}`,
+	)
+	node, err := nodeagent.Load(files["node.json"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	normNode, err := nodeagent.NormalizeConfigFields(node, false)
+	if err != nil {
+		t.Fatalf("node normalize: %v", err)
+	}
+	if normNode.UnexpectedExitSweepSeconds != -1 {
+		t.Fatalf("unexpectedExitSweepSeconds = %d, want -1", normNode.UnexpectedExitSweepSeconds)
+	}
+	normRes, err := worker.NormalizeResourceConfigFields(node.NodeResources)
+	if err != nil {
+		t.Fatalf("resource normalize: %v", err)
+	}
+	if normRes.RuntimeCPU == nil || normRes.RuntimeCPU.StartupWeight != 400 {
+		t.Fatalf("runtimeCPU.startupWeight = %+v, want 400", normRes.RuntimeCPU)
+	}
+	jailRaw, err := os.ReadFile(files["vmm-helper.json"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	jail, err := firecracker.DecodeJailConfig(jailRaw)
+	if err != nil {
+		t.Fatalf("helper DecodeJailConfig: %v", err)
+	}
+	if jail.VMMOOMScoreAdj == nil || *jail.VMMOOMScoreAdj != 0 || jail.EffectiveVMMOOMScoreAdj() != 0 {
+		t.Fatalf("explicit vmmOOMScoreAdj=0 not preserved: %+v", jail.VMMOOMScoreAdj)
+	}
+	if jail.NetworkRateLimit == nil || jail.NetworkRateLimit.RX == nil || jail.NetworkRateLimit.RX.BytesPerSec != 104857600 ||
+		jail.NetworkRateLimit.RX.BurstBytes != 1048576 || jail.NetworkRateLimit.TX == nil || jail.NetworkRateLimit.TX.BytesPerSec != 52428800 ||
+		jail.NetworkRateLimit.TX.OpsPerSec != 5000 || jail.NetworkRateLimit.TX.OpsBurst != 500 {
+		t.Fatalf("networkRateLimit mismatch: %+v", jail.NetworkRateLimit)
+	}
+	if jail.NetworkConnLimit == nil || jail.NetworkConnLimit.MaxConcurrentConns != 512 ||
+		jail.NetworkConnLimit.NewConnsPerSecond != 100 || jail.NetworkConnLimit.NewConnsBurst != 200 {
+		t.Fatalf("networkConnLimit mismatch: %+v", jail.NetworkConnLimit)
+	}
+	if jail.DriveRateLimit == nil || jail.DriveRateLimit.BytesPerSec != 52428800 || jail.DriveRateLimit.OpsPerSec != 2000 {
+		t.Fatalf("driveRateLimit mismatch: %+v", jail.DriveRateLimit)
+	}
+	check := deploymentcheck.Check(deploymentcheck.Options{
+		Controller: files["controller.json"], Nodes: []string{files["node.json"]},
+		Gateway: files["gateway.json"], AllowExamplePlaceholders: true,
+	})
+	if !check.OK {
+		t.Fatalf("rendered host-survival configuration failed deploymentcheck: %+v", check.Problems)
+	}
+	if out, err := helmTemplate(t, "sidecar", "--set", "nodeAgent.nodeResources.runtimeCPU.startupWeight=50"); err == nil || !bytes.Contains(out, []byte("startupWeight")) {
+		t.Fatalf("expected Helm rejection for startupWeight < weight, got %v: %.300s", err, out)
+	}
+}
+
 func TestHelmRejectsInvalidProfiles(t *testing.T) {
 	for _, tc := range []struct{ value, message string }{
 		{"nodeAgent.resources.limits.memory=4Gi", "4Gi system reserve"},

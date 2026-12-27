@@ -329,6 +329,16 @@ func (b *namespaceLowerer) guest(ir *egress.NamespaceIR, domains map[string]*nft
 	b.emit(nftExprs{}.transport(2, 2).eq(be16(0)).jump("denied"))
 	b.emit(nftExprs{}.reply().published(g.GenerationMark, g.PreservePublished).accept())
 	b.emit(nftExprs{}.originalGeneration(g.GenerationMark).accept())
+	if l := g.ConnLimit; l != nil {
+		if l.NewConnsPerSecond > 0 {
+			r := nftExprs{}.original().state(expr.CtStateBitNEW)
+			b.emit(append(r, &expr.Limit{Type: expr.LimitTypePkts, Unit: expr.LimitTimeSecond, Rate: uint64(l.NewConnsPerSecond), Burst: l.NewConnsBurst, Over: true}).jump("denied"))
+		}
+		if l.MaxConcurrentConns > 0 {
+			r := nftExprs{}.original().state(expr.CtStateBitNEW)
+			b.emit(append(r, &expr.Connlimit{Count: l.MaxConcurrentConns, Flags: expr.NFT_CONNLIMIT_F_INV}).jump("denied"))
+		}
+	}
 	for i := range g.AllowRules {
 		allow := &g.AllowRules[i]
 		if err := allow.ValidateNFT(); err != nil {

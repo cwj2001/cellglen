@@ -175,6 +175,9 @@ func (u *Update) Prepare(input io.Reader, initial bool) (func() error, error) {
 // rules as Replace. It shares the policy lock with helper operations without
 // creating or tightening it, and makes no policy or host networking changes.
 // Drain status is a snapshot; Replace rechecks it under an exclusive lock.
+// Live changes to vmmOOMScoreAdj, networkRateLimit, driveRateLimit and
+// networkConnLimit are prospective: publication does not rewrite running
+// VMMs or installed filters. Drain first for immediate fleet-wide enforcement.
 func Plan(path string, proposed firecracker.JailConfig, initial bool) (Transition, string, error) {
 	pinned, err := openPolicyDirectory(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -221,7 +224,7 @@ func Plan(path string, proposed firecracker.JailConfig, initial bool) (Transitio
 	if check.drain != "" {
 		return DrainRequired, check.drain, nil
 	}
-	return Live, "preserves helper slot authority and does not narrow limits or the egress ceiling; VMM OOM score changes apply only to future launches", nil
+	return Live, "preserves helper slot authority and existing egress grants; changes are prospective: vmmOOMScoreAdj and device limits apply on launch or restore, drive limits also on live switches, and networkConnLimit on net-up or full net-update; drain first for immediate enforcement", nil
 }
 
 func openPolicyDirectory(path string) (*os.File, error) {

@@ -1,5 +1,6 @@
-"""OCI registry cases, also discovered by the legacy validation unittest suite."""
+"""Helm cases also discovered by the legacy validation unittest suite."""
 
+import json
 from pathlib import Path
 from runpy import run_path
 import shutil
@@ -201,3 +202,86 @@ class OCIHelmChartTests(HelmChartTestCase):
                 files = archive.getnames()
             self.assertIn("cellglen/values.schema.json", files)
             self.assertFalse(any(path.startswith("cellglen/tests/") for path in files), files)
+
+    def test_host_survival_schema_rejects_invalid_limits(self) -> None:
+        validator = jsonschema.Draft7Validator(self.values_schema)
+        invalid_helper = {
+            "vmmOOMScoreAdj": [-1, 1001, "0", None],
+            "networkRateLimit": [
+                None, {}, {"rx": None}, {"tx": {}},
+                {"ingress": {"opsPerSec": 10}},
+                {"rx": {"opsPerSec": 10, "extra": 1}},
+                {"rx": {"opsPerSec": 10}, "tx": {"bytesPerSec": 0}},
+            ],
+            "networkConnLimit": [
+                None, {}, {"maxConcurrentConns": 0, "newConnsPerSecond": 0},
+                {"maxConcurrentConns": 15}, {"maxConcurrentConns": 65536},
+                {"newConnsPerSecond": 10001}, {"newConnsPerSecond": 1, "newConnsBurst": 20001},
+                {"maxConcurrentConns": 16, "newConnsBurst": 1},
+                {"maxConcurrentConns": 16, "extra": 1},
+            ],
+            "driveRateLimit": [
+                None, {}, {"bytesPerSec": 1048575}, {"bytesPerSec": 107374182401},
+                {"opsPerSec": 9}, {"opsPerSec": 10000001}, {"opsPerSec": 10.5},
+                {"opsPerSec": 10, "burstBytes": 1}, {"bytesPerSec": 1048576, "opsBurst": 1},
+                {"bytesPerSec": 1048576, "burstBytes": 1073741825},
+                {"opsPerSec": 10, "opsBurst": 1000001},
+            ],
+        }
+        for key, values in invalid_helper.items():
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaises(jsonschema.ValidationError):
+                    validator.validate(deep_merge(self.default_values, {"nodeAgent": {"vmmHelper": {key: value}}}))
+        for value in (0, -2, 301, "5", None):
+            with self.subTest(unexpectedExitSweepSeconds=value), self.assertRaises(jsonschema.ValidationError):
+                validator.validate(deep_merge(self.default_values, {"nodeAgent": {"config": {
+                    "unexpectedExitSweepSeconds": value,
+                }}}))
+        for value in (-1, 10001, "100", None):
+            with self.subTest(startupWeight=value), self.assertRaises(jsonschema.ValidationError):
+                validator.validate(deep_merge(self.default_values, {"nodeAgent": {"nodeResources": {
+                    "runtimeCPU": {"startupWeight": value},
+                }}}))
+
+    def test_host_survival_render_omits_defaults_and_keeps_explicit_oom_zero(self) -> None:
+        base = {"nodeAgent": {
+            "vmmHelper": {"mode": "sidecar"},
+            "nodeResources": {"runtimeCPU": {"enabled": True}},
+        }}
+        helper_fields = {
+            "vmmOOMScoreAdj": 0,
+            "networkRateLimit": {"rx": {"bytesPerSec": 107374182400}, "tx": {"opsPerSec": 10}},
+            "networkConnLimit": {"maxConcurrentConns": 16, "newConnsPerSecond": 1, "newConnsBurst": 0},
+            "driveRateLimit": {"bytesPerSec": 1048576, "burstBytes": 1, "opsPerSec": 0},
+        }
+        cases = (
+            ({}, {}, {}, None),
+            ({}, {"startupWeight": 0}, {}, None),
+            (helper_fields, {"weight": 10000, "startupWeight": 10000}, {"unexpectedExitSweepSeconds": -1}, 10000),
+        )
+        for helper, runtime_cpu, config, expected_weight in cases:
+            with self.subTest(helper=helper, runtime_cpu=runtime_cpu, config=config):
+                docs = self.render_chart(deep_merge(base, {"nodeAgent": {
+                    "vmmHelper": helper, "config": config,
+                    "nodeResources": {"runtimeCPU": runtime_cpu},
+                }}))
+                raw_policy = next(d["data"]["vmm-helper.json"] for d in docs if "vmm-helper.json" in d.get("data", {}))
+                policy = json.loads(raw_policy)
+                self.assertEqual({key: policy[key] for key in helper_fields if key in policy}, helper)
+                node = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+                if config:
+                    self.assertEqual(node["unexpectedExitSweepSeconds"], config["unexpectedExitSweepSeconds"])
+                else:
+                    self.assertNotIn("unexpectedExitSweepSeconds", node)
+                runtime_config = node["nodeResources"]["runtimeCPU"]
+                if expected_weight is None:
+                    self.assertNotIn("startupWeight", runtime_config)
+                else:
+                    self.assertEqual(runtime_config["startupWeight"], expected_weight)
+
+    def test_host_survival_rejects_startup_weight_below_steady_state(self) -> None:
+        result = self.helm_template({"nodeAgent": {"nodeResources": {
+            "runtimeCPU": {"enabled": True, "weight": 500, "startupWeight": 499},
+        }}})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("startupWeight must be 0 or at least runtimeCPU.weight", result.stderr)

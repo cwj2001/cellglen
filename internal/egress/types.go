@@ -213,6 +213,61 @@ func (c Captured) HasBroker() bool {
 	return len(c.CredentialRoutes) > 0 || len(c.BrokerHosts) > 0
 }
 
+// ConnLimit bounds original-direction NEW packets and concurrent connections
+// in one guest filter generation. It is host policy, not a workload grant.
+type ConnLimit struct {
+	MaxConcurrentConns uint32 `json:"maxConcurrentConns,omitempty"`
+	NewConnsPerSecond  uint32 `json:"newConnsPerSecond,omitempty"`
+	NewConnsBurst      uint32 `json:"newConnsBurst,omitempty"`
+}
+
+// Validate checks an explicitly declared limit, before resolving its burst.
+func (l ConnLimit) Validate() error {
+	switch {
+	case l.MaxConcurrentConns != 0 && (l.MaxConcurrentConns < 16 || l.MaxConcurrentConns > 65535):
+		return errors.New("maxConcurrentConns must be 0 or 16..65535")
+	case l.NewConnsPerSecond > 10_000:
+		return errors.New("newConnsPerSecond must be 0..10000")
+	case l.NewConnsBurst > 20_000 || l.NewConnsBurst != 0 && l.NewConnsPerSecond == 0:
+		return errors.New("newConnsBurst requires newConnsPerSecond and must not exceed 20000")
+	case l.MaxConcurrentConns == 0 && l.NewConnsPerSecond == 0:
+		return errors.New("networkConnLimit requires a connection count or rate")
+	}
+	return nil
+}
+
+// Normalize resolves the burst once and always returns an owned copy without
+// aliasing or mutating caller policy. A nil or zero limit in a programmatic
+// topology denotes the legacy disabled case.
+func (l *ConnLimit) Normalize() *ConnLimit {
+	if l == nil || *l == (ConnLimit{}) {
+		return nil
+	}
+	normalized := *l
+	if normalized.NewConnsPerSecond != 0 && normalized.NewConnsBurst == 0 {
+		normalized.NewConnsBurst = min(20_000, max(32, 2*normalized.NewConnsPerSecond))
+	}
+	return &normalized
+}
+
+// EqualConnLimit compares effective limits, not their declaration syntax.
+func EqualConnLimit(a, b *ConnLimit) bool {
+	a, b = a.Normalize(), b.Normalize()
+	return a == b || a != nil && b != nil && *a == *b
+}
+
+// Reconstruction and both adapters require the burst that was installed,
+// never a default derived from the currently running compiler.
+func (l *ConnLimit) validateCaptured() error {
+	if l == nil || *l == (ConnLimit{}) {
+		return nil
+	}
+	if l.NewConnsPerSecond != 0 && l.NewConnsBurst == 0 {
+		return errors.New("missing captured newConnsBurst")
+	}
+	return l.Validate()
+}
+
 // Topology is an authoritative snapshot, not a caller's claimed network layout.
 // Empty host/slot inventories are refused. Guest6 requires routed provisioning;
 // this compiler does not create routes, advertise routers, or implement NAT66.
@@ -235,6 +290,7 @@ type Topology struct {
 	LogGroup              uint16
 	DenyEventsPerSecond   uint32
 	MaxDomainSetElements  uint32 // Zero selects the default capacity.
+	ConnLimit             *ConnLimit
 }
 
 // DomainSetSpec describes one compiler-generated nftables timeout set backing
@@ -273,6 +329,7 @@ type RulesetPlan struct {
 	PublishedTCPMatch string `json:",omitempty"`
 	Rules             []RuleIdentity
 	DomainSets        []DomainSetSpec `json:",omitempty"`
+	ConnLimit         *ConnLimit      `json:",omitempty"`
 	IR                *NamespaceIR    `json:"-"` // In-process only; not part of the receipt digest.
 }
 

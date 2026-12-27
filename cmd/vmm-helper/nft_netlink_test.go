@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -185,7 +186,8 @@ func compileNFTScenario(t *testing.T, cfg firecracker.JailConfig, req firecracke
 	nftRequire(t, err)
 	return nftScenario{rules, nat, state{
 		Index: 1, Policy: &plan.Policy, HostStoragePorts: plan.HostStoragePorts, PublishedTCP: published,
-		Receipt: firecracker.NetworkReceipt{Generation: generation, PolicyDigest: plan.Policy.Digest, PlanDigest: rules.Digest},
+		ConnLimit: rules.ConnLimit,
+		Receipt:   firecracker.NetworkReceipt{Generation: generation, PolicyDigest: plan.Policy.Digest, PlanDigest: rules.Digest},
 	}}
 }
 
@@ -292,6 +294,167 @@ func TestNamespaceIRGoldenAndNetlinkEquivalence(t *testing.T) {
 					}
 				}
 				t.Fatalf("netlink spec differs from the version 1 script (tables/chains/sets/counters or rule count)")
+			}
+		})
+	}
+}
+
+const (
+	connLimitTestAddress = "198.51.101.11"
+	connLimitTestPort    = 5000
+	connLimitRateRule    = "  ct direction original ct state new limit rate over 1/second burst 32 packets jump denied\n"
+	connLimitCountRule   = "  ct direction original ct state new ct count over 16 jump denied\n"
+	connLimitInsertAfter = "  ct direction reply ct mark & 0x0000ffff == 0x0000ffff accept\n" +
+		"  ct direction original ct mark & 0xffff0000 == 0x00020000 ct mark & 0x0000ffff != 0xffff accept\n"
+)
+
+func connLimitNFTScenario(t *testing.T, limit *egress.ConnLimit, allow bool) nftScenario {
+	t.Helper()
+	cfg := networkConfig()
+	cfg.NetworkConnLimit = limit
+	var req firecracker.NetworkRequest
+	if allow {
+		rules := []egress.Rule{{CIDR: netip.MustParsePrefix(connLimitTestAddress + "/32"), Protocol: egress.UDP,
+			Ports: []egress.PortRange{{connLimitTestPort, connLimitTestPort}}}}
+		cfg.Egress.Mode, cfg.Egress.Rules = egress.Allowlist, rules
+		req.Request.Native = &egress.Selection{Mode: egress.Allowlist, Rules: rules}
+	}
+	return compileNFTScenario(t, cfg, req, nil, 2)
+}
+
+func TestGuestConnLimitLowering(t *testing.T) {
+	newRate := func(rate uint64, burst uint32) *expr.Limit {
+		return &expr.Limit{Type: expr.LimitTypePkts, Unit: expr.LimitTimeSecond, Rate: rate, Burst: burst, Over: true}
+	}
+	newCount := func(count uint32) *expr.Connlimit {
+		return &expr.Connlimit{Count: count, Flags: expr.NFT_CONNLIMIT_F_INV}
+	}
+	originalNEW := nftExprs{
+		&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0}},
+		&expr.Ct{Key: expr.CtKeySTATE, Register: 1},
+		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: native32(expr.CtStateBitNEW), Xor: native32(0)},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: native32(0)},
+	}
+	const explicitRateRule = "  ct direction original ct state new limit rate over 1/second burst 1 packets jump denied\n"
+	for _, policy := range []struct {
+		name  string
+		allow bool
+	}{{"Allowlist", true}, {"DefaultDeny", false}} {
+		t.Run(policy.name, func(t *testing.T) {
+			legacy := connLimitNFTScenario(t, nil, policy.allow)
+			base, err := lowerNamespaceIRNetlink(legacy.plan.IR, legacy.nat)
+			nftRequire(t, err)
+			i := slices.IndexFunc(base.rules, func(r *nftables.Rule) bool {
+				return r.Chain.Name == "guest" && reflect.DeepEqual(r.Exprs, []expr.Any(nftExprs{}.originalGeneration(2<<16).accept()))
+			}) + 1
+			pre, post, ok := strings.Cut(legacy.script(), connLimitInsertAfter)
+			if !ok || i < 2 || !reflect.DeepEqual(base.rules[i-2].Exprs, []expr.Any(nftExprs{}.reply().published(2<<16, true).accept())) ||
+				len(legacy.plan.IR.DomainSets) != 0 || (len(legacy.plan.IR.Guest.AllowRules) != 0) != policy.allow {
+				t.Fatal("missing legacy guest-chain fixture")
+			}
+			digests := make(map[string]string)
+			for _, tc := range []struct {
+				name  string
+				limit *egress.ConnLimit
+				lines string
+				exprs []expr.Any
+			}{
+				{"Disabled", nil, "", nil},
+				{"RateOnly", &egress.ConnLimit{NewConnsPerSecond: 1}, connLimitRateRule, []expr.Any{newRate(1, 32)}},
+				{"HigherRate", &egress.ConnLimit{NewConnsPerSecond: 2},
+					"  ct direction original ct state new limit rate over 2/second burst 32 packets jump denied\n", []expr.Any{newRate(2, 32)}},
+				{"ExplicitBurst", &egress.ConnLimit{NewConnsPerSecond: 1, NewConnsBurst: 1}, explicitRateRule, []expr.Any{newRate(1, 1)}},
+				{"ConcurrentOnly", &egress.ConnLimit{MaxConcurrentConns: 16}, connLimitCountRule, []expr.Any{newCount(16)}},
+				{"HigherCount", &egress.ConnLimit{MaxConcurrentConns: 17},
+					"  ct direction original ct state new ct count over 17 jump denied\n", []expr.Any{newCount(17)}},
+				{"Both", &egress.ConnLimit{MaxConcurrentConns: 16, NewConnsPerSecond: 1}, connLimitRateRule + connLimitCountRule, []expr.Any{newRate(1, 32), newCount(16)}},
+				{"Maxima", &egress.ConnLimit{MaxConcurrentConns: 65535, NewConnsPerSecond: 10000, NewConnsBurst: 20000},
+					"  ct direction original ct state new limit rate over 10000/second burst 20000 packets jump denied\n" +
+						"  ct direction original ct state new ct count over 65535 jump denied\n",
+					[]expr.Any{newRate(10000, 20000), newCount(65535)}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					s := connLimitNFTScenario(t, tc.limit, policy.allow)
+					script := s.script()
+					sameNFTBytes(t, []byte(script), []byte(pre+connLimitInsertAfter+tc.lines+post))
+					again := connLimitNFTScenario(t, tc.limit, policy.allow)
+					if s.plan.Digest != again.plan.Digest || tc.limit == nil && s.plan.Digest != legacy.plan.Digest {
+						t.Fatal("unstable plan digest")
+					}
+					if prev, exists := digests[s.plan.Digest]; exists {
+						t.Fatalf("connection-limit configuration has the same digest as %s", prev)
+					}
+					digests[s.plan.Digest] = tc.name
+					sameNFTBytes(t, []byte(script), []byte(again.script()))
+
+					cli, err := parseNamespaceNFTScript(script)
+					nftRequire(t, err)
+					native, err := lowerNamespaceIRNetlink(s.plan.IR, s.nat)
+					nftRequire(t, err)
+					if !reflect.DeepEqual(native, cli) {
+						t.Fatal("netlink projection differs from parsed CLI rules")
+					}
+					end := i + len(tc.exprs)
+					if len(native.rules) != len(base.rules)+len(tc.exprs) ||
+						!reflect.DeepEqual(native.rules[:i], base.rules[:i]) || !reflect.DeepEqual(native.rules[end:], base.rules[i:]) {
+						t.Fatal("connection limits must only add guest rules after the original-generation accept")
+					}
+					for j, stmt := range tc.exprs {
+						want := slices.Concat(originalNEW, nftExprs{stmt, &expr.Verdict{Kind: expr.VerdictJump, Chain: "denied"}})
+						r := native.rules[i+j]
+						if r.Chain.Name != "guest" || !reflect.DeepEqual(r.Exprs, []expr.Any(want)) {
+							t.Fatalf("guest connection-limit rule %d has incorrect match or verdict: %#v", j, r.Exprs)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestGuestConnLimitParserRejectsInvalidRules(t *testing.T) {
+	valid := connLimitNFTScenario(t, &egress.ConnLimit{MaxConcurrentConns: 16, NewConnsPerSecond: 1}, true).script()
+	_, err := parseNamespaceNFTScript(valid)
+	nftRequire(t, err)
+	both := connLimitRateRule + connLimitCountRule
+	for _, tc := range []struct {
+		name, old, replacement string
+	}{
+		{"WrongDirection", connLimitRateRule, strings.Replace(connLimitRateRule, "original", "reply", 1)},
+		{"WrongState", connLimitCountRule, strings.Replace(connLimitCountRule, "state new", "state established", 1)},
+		{"RateNotOver", "rate over 1/second", "rate 1/second"},
+		{"RateUnit", "1/second burst 32", "1/minute burst 32"},
+		{"RateZero", "over 1/second", "over 0/second"},
+		{"RateAboveMax", "over 1/second", "over 10001/second"},
+		{"RateLeadingZero", "over 1/second", "over 01/second"},
+		{"MissingBurst", " burst 32 packets jump denied", " jump denied"},
+		{"BurstZero", "burst 32 packets jump denied", "burst 0 packets jump denied"},
+		{"BurstAboveMax", "burst 32 packets jump denied", "burst 20001 packets jump denied"},
+		{"BurstUnit", "burst 32 packets jump denied", "burst 32 bytes jump denied"},
+		{"CountNotOver", "count over 16", "count 16"},
+		{"CountBelowMin", "count over 16", "count over 15"},
+		{"CountAboveMax", "count over 16", "count over 65536"},
+		{"CountOverflow", "count over 16", "count over 4294967312"},
+		{"CountNegative", "count over 16", "count over -16"},
+		{"WrongVerdict", "count over 16 jump denied", "count over 16 drop"},
+		{"TrailingSemicolon", "count over 16 jump denied\n", "count over 16 jump denied;\n"},
+		{"DuplicateRate", both, connLimitRateRule + both},
+		{"DuplicateCount", both, both + connLimitCountRule},
+		{"Swapped", both, connLimitCountRule + connLimitRateRule},
+		{"BeforeGenerationAccept", connLimitInsertAfter + both, both + connLimitInsertAfter},
+		{"AfterAllowRules", both, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			malformed := strings.Replace(valid, tc.old, tc.replacement, 1)
+			if tc.name == "AfterAllowRules" {
+				malformed = strings.Replace(malformed, "  jump denied\n }\n chain prerouting", both+"  jump denied\n }\n chain prerouting", 1)
+			}
+			if malformed == valid || tc.name == "AfterAllowRules" && !strings.Contains(malformed, both) {
+				t.Fatal("missing malformed fixture")
+			}
+			if _, err := parseNamespaceNFTScript(malformed); err == nil {
+				t.Fatal("parser accepted malformed guest connection limit")
 			}
 		})
 	}
@@ -541,6 +704,7 @@ func TestNFTNetlinkKernel(t *testing.T) {
 	}
 	t.Setenv(nftBackendEnv, "netlink")
 	t.Run("RulesetParity", testNFTRulesetParity)
+	t.Run("GuestConnLimits", testNFTGuestConnLimits)
 	t.Run("FreshTableCollisions", testNFTFreshTableCollisions)
 	t.Run("HostNAT", testNFTHostNAT)
 	t.Run("DomainLeases", testNFTDomainLeases)
@@ -729,6 +893,161 @@ func testNFTRulesetParity(t *testing.T) {
 		}
 		check(t, updated, false)
 	})
+}
+
+// Send actual IPv4 UDP traffic into the guest prerouting hook without a VM.
+// An already marked tuple carries the marker after each batch, so the test
+// can observe completed traversal without sleeps or waiting for a drop.
+func nftGuestDatagrams(t *testing.T, src netip.Addr) (send func(*testing.T, uint16, byte), drain func(*testing.T) int) {
+	t.Helper()
+	nftRequire(t, run("ip", "link", "add", "tap0", "type", "veth", "peer", "name", "limit_guest"))
+	t.Cleanup(func() { nftRequire(t, run("ip", "link", "del", "tap0")) })
+	// The IPv4-only guest chain also counts unsolicited IPv6 packets as
+	// denials. Silence link-local autoconfiguration before raising the peer.
+	nftRequire(t, os.WriteFile("/proc/sys/net/ipv6/conf/limit_guest/disable_ipv6", []byte("1\n"), 0))
+	nftRequire(t, ipBatch(fmt.Sprintf(`addr add %s/30 dev tap0
+addr add %s/32 dev tap0
+link set tap0 up
+link set limit_guest up
+`, guestHostAlias, connLimitTestAddress)))
+	tap, err := net.InterfaceByName("tap0")
+	nftRequire(t, err)
+	guest, err := net.InterfaceByName("limit_guest")
+	nftRequire(t, err)
+	addr := netip.AddrPortFrom(netip.MustParseAddr(connLimitTestAddress), connLimitTestPort)
+	rx, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(addr))
+	nftRequire(t, err)
+	t.Cleanup(func() { rx.Close() })
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	nftRequire(t, err)
+	t.Cleanup(func() { unix.Close(fd) })
+	link := unix.SockaddrLinklayer{
+		Ifindex: guest.Index, Protocol: binary.NativeEndian.Uint16([]byte{0x08, 0x00}), // ETH_P_IP in network order
+		Halen: uint8(len(tap.HardwareAddr)),
+	}
+	copy(link.Addr[:], tap.HardwareAddr)
+
+	// 20-byte IPv4 header (no options), 8-byte UDP header, and 1-byte
+	// payload. IPv4 allows the UDP checksum to be omitted.
+	var packet [29]byte
+	packet[0], packet[8], packet[9] = 0x45, 64, unix.IPPROTO_UDP
+	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
+	copy(packet[12:16], src.AsSlice())
+	copy(packet[16:20], addr.Addr().AsSlice())
+	var checksum uint32
+	for i := 0; i < 20; i += 2 {
+		checksum += uint32(binary.BigEndian.Uint16(packet[i : i+2]))
+	}
+	for checksum > 0xffff {
+		checksum = checksum&0xffff + checksum>>16
+	}
+	binary.BigEndian.PutUint16(packet[10:12], ^uint16(checksum))
+	binary.BigEndian.PutUint16(packet[22:24], addr.Port())
+	binary.BigEndian.PutUint16(packet[24:26], 9)
+	send = func(t *testing.T, sport uint16, payload byte) {
+		t.Helper()
+		binary.BigEndian.PutUint16(packet[20:22], sport)
+		packet[28] = payload
+		nftRequire(t, unix.Sendto(fd, packet[:], 0, &link))
+	}
+	drain = func(t *testing.T) int {
+		t.Helper()
+		nftRequire(t, rx.SetReadDeadline(time.Now().Add(time.Second)))
+		var payload [1]byte
+		n := 0
+		for {
+			_, err := rx.Read(payload[:])
+			nftRequire(t, err)
+			if payload[0] == 1 {
+				return n
+			}
+			n++
+		}
+	}
+	return send, drain
+}
+
+func testNFTGuestConnLimits(t *testing.T) {
+	defer func() { nftRequire(t, nft("flush ruleset\n")) }()
+	conn := nftTestReader(t)
+	// Do not reuse conntrack tuples between installs: a ruleset replacement
+	// resets the limiters, not the network namespace's conntrack table.
+	next := uint16(30000)
+	for _, tc := range []struct {
+		name  string
+		limit egress.ConnLimit
+	}{
+		{"RateOnly", egress.ConnLimit{NewConnsPerSecond: 1, NewConnsBurst: 1}},
+		{"ConcurrentOnly", egress.ConnLimit{MaxConcurrentConns: 16}},
+		{"Both", egress.ConnLimit{MaxConcurrentConns: 16, NewConnsPerSecond: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scenario := connLimitNFTScenario(t, &tc.limit, true)
+			send, drain := nftGuestDatagrams(t, scenario.plan.IR.Guest.Guest4)
+			var nativeRules, nativeDigest []byte
+			for _, native := range []bool{true, false} {
+				t.Run(fmt.Sprintf("native=%t", native), func(t *testing.T) {
+					nftRequire(t, nft("flush ruleset\n"))
+					plan := scenario.plan
+					if native {
+						plan.NamespaceNFT, plan.PublishedTCPMatch = "", ""
+					}
+					nftRequire(t, InstallFreshNamespacePlan(plan, scenario.nat, native))
+					before := canonicalRuleset(t, scenario.slot)
+					digest := nftNamespaceObservation(t, conn, scenario.slot)
+					if native {
+						nativeRules, nativeDigest = before, digest
+					} else {
+						sameNFTBytes(t, nativeRules, before)
+						sameNFTBytes(t, nativeDigest, digest)
+					}
+
+					marked := next
+					initial := max(1, int(tc.limit.MaxConcurrentConns))
+					for range initial {
+						send(t, next, 0)
+						next++
+					}
+					send(t, marked, 1)
+					if got := drain(t); got != initial {
+						t.Fatalf("initial NEW tuples: got %d deliveries, want %d", got, initial)
+					}
+					trials := 0
+					if tc.limit.MaxConcurrentConns != 0 {
+						// The 17th NEW tuple fits even the combined case's
+						// 32-packet burst, so only connlimit can deny it.
+						send(t, next, 0)
+						next++
+						trials++
+						send(t, marked, 1)
+						if got := drain(t); got != 0 {
+							t.Fatal("connlimit admitted a NEW tuple above the concurrent limit")
+						}
+					}
+					const flood = 48
+					for range flood {
+						send(t, next, 0)
+						next++
+					}
+					trials += flood
+					send(t, marked, 1)
+					admitted := drain(t)
+					if admitted >= flood || tc.limit.MaxConcurrentConns != 0 && admitted != 0 {
+						t.Fatalf("limit admitted %d of %d flood packets", admitted, flood)
+					}
+					raw, err := observeRawNFT("counters", "table", "inet", egressdns.NFTTableName)
+					nftRequire(t, err)
+					denied, _, err := nflog.ParseCounters(raw)
+					nftRequire(t, err)
+					if denied != uint64(trials-admitted) {
+						t.Fatalf("denied counter = %d; want %d", denied, trials-admitted)
+					}
+					sameNFTBytes(t, before, canonicalRuleset(t, scenario.slot))
+					sameNFTBytes(t, digest, nftNamespaceObservation(t, conn, scenario.slot))
+				})
+			}
+		})
+	}
 }
 
 func testNFTHostNAT(t *testing.T) {

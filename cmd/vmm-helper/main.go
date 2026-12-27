@@ -674,8 +674,8 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	return h.issueNetworkReceipt(&s, out, projection)
 }
 
-// updateNet always advances the receipt. Only an egress or broker change
-// revokes outbound flows and their DNS grants.
+// updateNet always advances the receipt. A full filter replacement revokes
+// outbound flows and DNS grants; publishing ports alone must not reset them.
 func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, out io.Writer) error {
 	if t := h.telemetry; t != nil {
 		t.netUpdate.Add(1)
@@ -732,15 +732,23 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	input.CredentialBrokerPorts = brokerPorts
 	intent := &networkUpdateIntent{Input: input, Marker: "update_" + rand.Text(), Native: native}
 	cfg := s.withInstalledAudit(h.config)
-	if !publishing && len(installed.DomainSets) != 0 {
-		// Reapplying the same egress policy can explicitly resize its sets.
-		intent.ResizeDomainSets = installed.DomainSets[0].MaxSize != cmp.Or(cfg.MaxDomainSetElements, egress.MaxDomainSetElements)
+	if !publishing {
+		// Reapplying the same egress policy can rotate the guest budget or
+		// resize its timeout sets without changing the workload grants.
+		intent.UpdateConnLimit = !egress.EqualConnLimit(s.ConnLimit, cfg.NetworkConnLimit)
+		if len(installed.DomainSets) != 0 {
+			intent.ResizeDomainSets = installed.DomainSets[0].MaxSize != cmp.Or(cfg.MaxDomainSetElements, egress.MaxDomainSetElements)
+		}
 	}
 	next := intent.nextState(s)
 	publicationOnly := next.Receipt.EgressGeneration != 0
-	if publicationOnly && len(installed.DomainSets) != 0 {
-		// Only the verified plan distinguishes legacy 32- and 256-entry sets.
-		cfg.MaxDomainSetElements = installed.DomainSets[0].MaxSize
+	if publicationOnly {
+		// The guest chain, including its stateful limits, stays installed.
+		cfg.NetworkConnLimit = s.ConnLimit
+		if len(installed.DomainSets) != 0 {
+			// Only the verified plan distinguishes legacy 32- and 256-entry sets.
+			cfg.MaxDomainSetElements = installed.DomainSets[0].MaxSize
+		}
 	}
 	plan, err := compileNetworkForGen(cfg, n, input, inventory, input.PublishedTCP, next.Receipt.FilterGeneration())
 	if err != nil {
@@ -752,6 +760,7 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	}
 	next.recordNetworkPlan(plan)
 	intent.PlanDigest, intent.MaxDomainSetElements = plan.Digest, next.MaxDomainSetElements
+	intent.ConnLimit = next.ConnLimit
 	intent.Revision, err = h.slotNFTRevision(n, "")
 	if err != nil {
 		return err

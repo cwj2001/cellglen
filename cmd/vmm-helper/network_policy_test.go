@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -63,6 +64,58 @@ func TestStorageGrantsUseRootCeilingAndExactTranslation(t *testing.T) {
 	c.Egress.Infrastructure = c.Egress.Infrastructure[:1]
 	if _, err = prepareNetwork(c, 1, request, inventory); err == nil {
 		t.Fatal("alias-only ceiling permitted unbounded translated endpoint")
+	}
+}
+
+func TestConnLimitReceiptAcrossReloadWithoutDomainSets(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		declared, installed *egress.ConnLimit
+	}{
+		{"legacy", nil, nil},
+		{"zero", &egress.ConnLimit{}, nil},
+		{"default-burst", &egress.ConnLimit{NewConnsPerSecond: 7}, &egress.ConnLimit{NewConnsPerSecond: 7, NewConnsBurst: 32}},
+		{"explicit-burst", &egress.ConnLimit{MaxConcurrentConns: 50, NewConnsPerSecond: 80, NewConnsBurst: 9},
+			&egress.ConnLimit{MaxConcurrentConns: 50, NewConnsPerSecond: 80, NewConnsBurst: 9}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, network := slotNetworkFixture(t)
+			input := slotPlan(t, h)
+			inventory, err := h.listHostAddresses()
+			nftRequire(t, err)
+			legacy, err := compileNetwork(h.config, 1, input, inventory, nil)
+			nftRequire(t, err)
+			h.config.NetworkConnLimit = tc.declared
+			nftRequire(t, upSlot(h, "tenant", input, io.Discard))
+
+			reloaded, err := network.open(h.slots.Name())
+			nftRequire(t, err)
+			defer reloaded.close()
+			reloaded.config.NetworkConnLimit = &egress.ConnLimit{MaxConcurrentConns: 1024}
+			s, err := reloaded.load(1)
+			nftRequire(t, err)
+			_, installed, err := reloaded.inspectNetworkWithInventory(s)
+			nftRequire(t, err)
+			if len(installed.DomainSets) != 0 || len(installed.IR.Guest.AllowRules) != 0 ||
+				!reflect.DeepEqual(s.ConnLimit, tc.installed) || !reflect.DeepEqual(installed.ConnLimit, tc.installed) {
+				t.Fatalf("default-deny receipt lost its guest budget: slot=%+v plan=%+v", s.ConnLimit, installed.ConnLimit)
+			}
+			if (installed.Digest == legacy.Digest) != (tc.installed == nil) ||
+				(installed.NamespaceNFT == legacy.NamespaceNFT) != (tc.installed == nil) {
+				t.Fatal("disabled limits must reproduce the legacy plan; enabled limits must change it")
+			}
+			fresh, err := compileNetwork(reloaded.config, 1, input, inventory, nil)
+			nftRequire(t, err)
+			if fresh.Digest == installed.Digest || !strings.Contains(fresh.NamespaceNFT, "ct count over 1024 jump denied") {
+				t.Fatal("new installs failed to adopt the reloaded connection limit")
+			}
+			for _, bad := range []*egress.ConnLimit{fresh.ConnLimit, {NewConnsPerSecond: 7}} {
+				s.ConnLimit = bad
+				if _, err := recordedNetworkPlan(reloaded.config, s, inventory); err == nil {
+					t.Fatalf("accepted changed or incomplete installed budget: %+v", bad)
+				}
+			}
+		})
 	}
 }
 

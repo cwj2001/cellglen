@@ -205,6 +205,13 @@ file visible in the helper container. `jailerMemoryMerge: true` opts the jailer
 into KSM on supported hosts. For `host-systemd`, configure these policy fields
 in the **host** file instead.
 
+The helper policy is trusted host configuration, not a tenant or controller
+request setting. Restrict who can change the host file, deploy or edit this
+release, and select the helper image and binaries. In sidecar mode policy
+settings change the immutable ConfigMap and require a pod rollout; drain
+before replacing the pod. In `host-systemd` mode, Helm values under
+`nodeAgent.vmmHelper` do not rewrite the mounted host policy.
+
 ### 4. Monitoring & NetworkPolicy
 
 ```sh
@@ -287,6 +294,14 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
 
 ### KVM sizing, storage and scheduling
 
+- Set `nodeAgent.priorityClassName` to an existing PriorityClass appropriate
+  for your execution nodes. Use `system-node-critical` only where cluster
+  policy permits it and you intend its scheduling and preemption priority.
+  Priority is separate from QoS. For `Guaranteed` QoS, set equal CPU requests
+  and limits and equal memory requests and limits for **every** container,
+  including init, secret-sync, and the optional helper sidecar. Size them for
+  actual peak usage and leave host headroom. An omitted memory limit (including
+  `nodeAgent.resources.limits.memory: null`) does not yield `Guaranteed` QoS.
 - The worker reserves **4 GiB** after clamping to host and cgroup limits.
   At `16Gi` the theoretical pool ceiling is `12Gi`; automatic sizing (`0`)
   uses actual free memory and persists the initial pool. Leave space for other
@@ -439,10 +454,85 @@ stack access to any serving or CA private-key Secret.
 The metrics client certificate is for direct mTLS node scrapes, not the
 Bearer-authenticated controller or gateway ServiceMonitor.
 
+### Per-VM host protection
+
+Only set options supported by the binaries you deploy. Set these helper
+fields in the root-owned host `vmm-helper.json` for `host-systemd`, or under
+`nodeAgent.vmmHelper` for the privileged sidecar:
+
+- `vmmOOMScoreAdj` adjusts the jailed Firecracker process's Linux OOM victim
+  preference, not the Pod's QoS or a guest memory ceiling. The default is
+  `500`; `0` is an explicit neutral setting. The allowed range is `0..1000`.
+- `networkRateLimit.rx` (host to guest) and `.tx` (guest to host) pace
+  Firecracker's network device. `bytesPerSec` counts bytes; `opsPerSec` counts
+  packets. Each configured direction needs at least one positive rate.
+- `networkConnLimit.newConnsPerSecond` (`1..10000`) limits **unmarked
+  original-direction packets in conntrack state NEW** (not unique connections,
+  TCP handshakes, or subsequent packets of already-authorized generation-marked
+  unreplied UDP flows; use `networkRateLimit.{rx,tx}.opsPerSec` for
+  device-level packet rate limiting). It protects against short-lived
+  connection storms and UDP floods.
+  `newConnsBurst` (`1..20000` if nonzero) requires that rate; when omitted or
+  zero it defaults to `min(20000, max(32, 2 * newConnsPerSecond))`.
+  `maxConcurrentConns` (`16..65535`) separately limits active connections,
+  excluding `TIME_WAIT` and `CLOSE`. Either ceiling can be omitted or zero
+  to disable it, but the stanza needs at least one active ceiling.
+  Guest DNS, storage proxy and credential broker flows share the NEW-packet
+  budget. Denied packets count as generic sandbox network denials; they are
+  dropped before conntrack confirmation and forwarding into the host network
+  namespace, not before transient allocation. Full network filter updates
+  reset the limiters' kernel state; publication-only updates preserve it.
+- `driveRateLimit` applies the same bucket settings independently to each
+  virtio-block device: root, all provisioned volume slots (including empty
+  slots), and read-only drives. `bytesPerSec` charges transferred bytes and
+  `opsPerSec` counts block operations separately. These are guest device
+  limits, not aggregate physical-disk limits; use `nodeAgent.nodeResources.diskIO`
+  for host cgroup I/O limits. Rate limiting does not change Firecracker's
+  default `cache_type: Unsafe` or guarantee write durability.
+
+For network and drive buckets, `bytesPerSec` is `1 MiB/s..100 GiB/s` and
+`opsPerSec` is `10..10000000` when enabled. Set a rate to `0` or omit it to
+disable that bucket. Optional `burstBytes` (`0..1 GiB`) and `opsBurst`
+(`0..1000000`) add a one-time allowance and require the corresponding rate
+when positive. Express all limits as integers. At `10 MiB/s` or `100 ops/s`
+and above, Firecracker refills every `100 ms` with bucket size `floor(rate / 10)`,
+so rates that are not multiples of ten round down. Lower rates use a `1 s`
+refill. Buckets start full (base size plus any one-time burst); measure
+sustained throughput over at least `10 s`, not from the initial burst.
+Omit unused policy stanzas rather than setting them to `null` or `{}`.
+
+`nodeAgent.config.unexpectedExitSweepSeconds` sets the unexpected-VM-exit
+reconciliation interval (`5` seconds by default; `1..300` seconds, or `-1`
+to disable). `nodeAgent.nodeResources.runtimeCPU.startupWeight` sets a
+startup-only CPU scheduling weight without raising the CPU quota, and requires
+`runtimeCPU.enabled` to take effect. Set it to `0` (no boost, the default) or
+a value from `runtimeCPU.weight` through `10000`. The steady-state weight
+applies after startup.
+
 ### Clean Node Drain & Upgrades
 
 - Preserve `nodeAgent.config.stateDir`, `nodeAgent.nodeResources.stateDir`, and `nodeAgent.worker.home` on persistent host storage (`nodeAgent.hostPaths.nodeDataDir`) across pod restarts so the node's persisted incarnation and resource ledger remain intact.
 - Before restarting or upgrading a KVM execution node, drain it through the controller (`cellglen node drain <node-id>`) and wait until active sandboxes complete or migrate. `nodeAgent.terminationGracePeriodSeconds` defaults to `120` seconds to allow active streams and graceful shutdown to finish before `SIGKILL`; for strict manual drain gating, set `nodeAgent.updateStrategy.type: OnDelete`.
+- Upgrade in two phases: deploy compatible `cellglen`, `vmm-helper`, and
+  `vmm-jailer` binaries first, leaving new values unset. Verify that existing
+  slots and the resource ledger reopen, then enable the settings supported by
+  those binaries. The chart does not write the new fields by default.
+- Helper policy reloads are prospective: new boots and restores use the new
+  policy, full network updates can apply a new connection limit, and live
+  volume switches can apply the drive limit to the switched device. Do not
+  count on a reload to retune all running VMs; drain and replace them if every
+  VM must use the new limits. Restoring with an explicit network or drive
+  limiter replaces the corresponding snapshot settings (even omitted buckets
+  or directions within that limiter are cleared). Removing the entire limiter
+  stanza does **not** clear the captured limiter on restore. Cold boot to
+  start without those limits and replace affected snapshots if necessary.
+- Before downgrading to `v0.9.0`, drain slots installed with connection limits
+  and runs with nonzero startup-weight receipts. Remove the new values from
+  the release and revert any changed host helper policy, `host-boot.json`, and
+  systemd unit files to versions supported by the old binaries. Configuration
+  rollback alone does not make incompatible receipts or slots readable, and
+  restoring a snapshot captured with limits can still retain them until cold
+  boot.
 
 ## Key Values Reference
 
@@ -474,10 +564,17 @@ Bearer-authenticated controller or gateway ServiceMonitor.
 | `gateway.roleTls.existingSecret` | Upstream mTLS role Secret for dialing node-agents | `"cellglen-gateway-role-tls"` |
 | `nodeAgent.enabled` | Deploy KVM execution `node-agent` DaemonSet | `true` |
 | `nodeAgent.nodeSelector` | Node selector targeting KVM hosts | `{"cellglen.io/kvm": "true"}` |
+| `nodeAgent.priorityClassName` | Existing Kubernetes PriorityClass for the DaemonSet Pods | `""` |
 | `nodeAgent.vmmHelper.mode` | `host-systemd` (recommended unprivileged) or `sidecar` (privileged) | `"host-systemd"` |
 | `nodeAgent.vmmHelper.socketPath` | `vmm-helper daemon` Unix socket path | `"/run/cellglen/vmm-helper.sock"` |
 | `nodeAgent.vmmHelper.hostSocketType` | `hostPath` type in `host-systemd` mode; `Directory` follows socket replacement on helper restart | `"Directory"` |
 | `nodeAgent.vmmHelper.nftBackend` | `CELLGLEN_VMM_HELPER_NFT_BACKEND` (`netlink` or `cli`) | `"netlink"` |
+| `nodeAgent.vmmHelper.vmmOOMScoreAdj` | Jailed Firecracker OOM score adjustment (sidecar policy) | unset (`500` on supported binaries) |
+| `nodeAgent.vmmHelper.networkRateLimit` | Per-direction Firecracker bandwidth and packet pacing (sidecar policy) | unset |
+| `nodeAgent.vmmHelper.networkConnLimit` | Per-VM NEW-packet and active-connection limits (sidecar policy) | unset |
+| `nodeAgent.vmmHelper.driveRateLimit` | Per-device Firecracker bandwidth and operation limits (sidecar policy) | unset |
+| `nodeAgent.config.unexpectedExitSweepSeconds` | Unexpected exit sweep interval; `-1` disables | unset (`5` seconds on supported binaries) |
+| `nodeAgent.nodeResources.runtimeCPU.startupWeight` | Temporary CPU scheduling weight while a VM starts | unset (no boost) |
 | `nodeAgent.worker.memBackend` | Snapshot restore backend (`file`, `uffd`, or `auto`) | `"auto"` |
 | `nodeAgent.terminationGracePeriodSeconds` | Graceful drain window before SIGKILL | `120` |
 | `nodeAgent.templateStore.enabled` | Enable shared template bundle store and local cache dir | `false` |

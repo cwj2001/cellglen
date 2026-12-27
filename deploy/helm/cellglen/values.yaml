@@ -592,6 +592,7 @@ nodeAgent:
     cellglen.io/kvm: "true"
   tolerations: []
   affinity: {}
+  # Optional existing Kubernetes PriorityClass for the node-agent Pod (see README).
   priorityClassName: ""
 
   # RollingUpdate with maxUnavailable: 1; operators draining stateful Firecracker
@@ -705,6 +706,13 @@ nodeAgent:
     netBackend: ""               # netlink or cli; empty uses the helper default
     jailerPath: ""               # canonical absolute path to the trusted jailer
     jailerMemoryMerge: false     # opt in to KSM on supported hosts only
+    # Optional host-survival policy. For host-systemd set these in the host JSON.
+    # vmmOOMScoreAdj: 500  # 0..1000; explicit 0 is neutral
+    # networkRateLimit:
+    #   rx: {bytesPerSec: 10485760}  # host -> guest
+    #   tx: {opsPerSec: 1000, opsBurst: 200}  # guest -> host, in packets
+    # networkConnLimit: {maxConcurrentConns: 512, newConnsPerSecond: 100}
+    # driveRateLimit: {bytesPerSec: 10485760, opsPerSec: 1000}  # per virtio-block device
     egress: null  # omitted means deny
     networkIPv6: null
     egressAudit: null
@@ -761,6 +769,7 @@ nodeAgent:
     dataGatewayIdentities: []
     stateDir: "/var/lib/cellglen/node/journal"
     heartbeatIntervalSeconds: 5
+    # unexpectedExitSweepSeconds: 5  # runtime default; -1 disables, otherwise 1..300
     managementBodyTimeoutSeconds: 30
     portMin: 24000
     portMax: 24999
@@ -832,6 +841,7 @@ nodeAgent:
       quotaUS: 100000
       periodUS: 100000
       weight: 100
+      # startupWeight: 0  # 0 disables; otherwise weight..10000 during VM startup
       scaleByVcpu: false
     # Requires runtimeCPU. At least one finite ceiling, e.g. {readIOPS: 2000}.
     diskIO: null

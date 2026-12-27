@@ -282,6 +282,10 @@ spec:
 {{- define "cellglen.nodeResources" -}}
 {{- include "cellglen.checkMemory" . -}}
 {{- $r := .nodeResources -}}
+{{- $startupWeight := int $r.runtimeCPU.startupWeight -}}
+{{- if and (ne $startupWeight 0) (lt $startupWeight (int $r.runtimeCPU.weight)) -}}
+  {{- fail "nodeAgent.nodeResources.runtimeCPU.startupWeight must be 0 or at least runtimeCPU.weight" -}}
+{{- end -}}
 {{- $out := pick $r "stateDir" "memoryPolicy" "memoryPoolBytes" "startupCPUMilliPerVCPU" "startupMemoryPercent" -}}
 {{- range $name := list "startupOverflow" "runtimeCPU" "disk" -}}
   {{- $section := index $r $name -}}
@@ -291,7 +295,11 @@ spec:
         {{- if not $value }}{{- fail (printf "nodeResources.disk.%s must be positive" $key) -}}{{- end -}}
       {{- end -}}
     {{- end -}}
-    {{- $_ := set $out $name (omit $section "enabled") -}}
+    {{- $config := omit $section "enabled" -}}
+    {{- if and (eq $name "runtimeCPU") (eq $startupWeight 0) -}}
+      {{- $_ := unset $config "startupWeight" -}}
+    {{- end -}}
+    {{- $_ := set $out $name $config -}}
   {{- end -}}
 {{- end -}}
 {{- if kindIs "map" $r.diskIO -}}
@@ -562,7 +570,8 @@ lifecycle:
 {{- define "cellglen.nodeAgent.configJson" -}}
 {{- $n := .Values.nodeAgent -}}
 {{- $cfg := $n.config -}}
-{{- $out := pick $cfg "stateDir" "storageBindings" "heartbeatIntervalSeconds" "managementBodyTimeoutSeconds" "portMin" "portMax" "maxInstances" "maxSnapshots" "phaseTrace" "templateCacheMaxBytes" -}}
+{{- $out := pick $cfg "stateDir" "storageBindings" "heartbeatIntervalSeconds" "managementBodyTimeoutSeconds" "portMin" "portMax" "maxInstances" "maxSnapshots"
+                       "phaseTrace" "templateCacheMaxBytes" "unexpectedExitSweepSeconds" -}}
 {{- $_ := set $out "id" $n.nodeId -}}
 {{- $_ := set $out "listen" (printf "0.0.0.0:%v" $n.port) -}}
 {{- $urls := $cfg.controlPlaneUrls -}}
@@ -633,6 +642,15 @@ lifecycle:
 {{- end -}}
 {{- if $n.dynamicRulesKey.existingSecret }}{{- $_ := set $out "dynamicRulesKeyFile" "/run/cellglen-runtime/private/rules.key" -}}{{- end -}}
 {{- $out = mustMergeOverwrite $out (deepCopy $n.extraConfig) -}}
+{{- with $out.nodeResources -}}
+  {{- with .runtimeCPU -}}
+    {{- $effStartup := int (default 0 (index . "startupWeight")) -}}
+    {{- $effWeight := int (default 0 (index . "weight")) -}}
+    {{- if and (ne $effStartup 0) (lt $effStartup $effWeight) -}}
+      {{- fail "effective nodeResources.runtimeCPU.startupWeight must be 0 or at least runtimeCPU.weight" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- with $out.volumes -}}
   {{- if or (eq .catalogMode "postgres") (hasKey . "postgresDsnFile") (hasKey . "postgresSchema") (hasKey . "postgresTlsPolicy") -}}
     {{- fail "node-agent volumes cannot use direct PostgreSQL access; use the controller catalog" -}}

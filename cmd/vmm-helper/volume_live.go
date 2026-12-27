@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -286,7 +285,7 @@ func (h *authority) changeVolume(id string, slot int, path string) error {
 				}
 			}
 		}
-		return switchVolume(s, slot, path, monitorMutation(client), func(attach bool) error {
+		return switchVolume(s, slot, path, h.config.DriveRateLimit, monitorMutation(client), func(attach bool) error {
 			if attach {
 				return runVolumeJailer(jailer, ns, source, slot, false)
 			}
@@ -297,10 +296,10 @@ func (h *authority) changeVolume(id string, slot int, path string) error {
 
 // Keep the slot lock across publication, PATCH and rollback. PATCH reopens
 // the disk, updates capacity and notifies the guest via a config interrupt.
-func switchVolume(s state, slot int, path string, api firstExecutionAPI, mount func(bool) error, save func(state) error) error {
+func switchVolume(s state, slot int, path string, limit *firecracker.TokenBucketLimit, api firstExecutionAPI, mount func(bool) error, save func(state) error) error {
 	id := firecracker.VolumeDriveID(slot)
 	patch := func(target string) error {
-		return api(context.Background(), http.MethodPatch, "/drives/"+id, map[string]string{"drive_id": id, "path_on_host": target})
+		return patchDrive(context.Background(), api, limit, id, target)
 	}
 	updated := s
 	paths := slices.Clone(s.SpawnConfiguration.VolumePaths)

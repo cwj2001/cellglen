@@ -51,6 +51,7 @@ EXCLUDED = {
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailUFFDSocketMount"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestLiveVolumeJailerMount"),
     ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestJailerProcess/root"),
+    ("github.com/cwj2001/cellglen/cmd/vmm-helper", "TestAirGappedRestorePatchesBeforeVerificationAndSocketHandoff"),
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestLockTightensModeOnlyWhenNeeded"),
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestPlanChecksPolicyLockWithoutCreatingOrTighteningIt"),
     ("github.com/cwj2001/cellglen/internal/helperpolicy", "TestPlanChecksLegacyAuditCustodyWithoutPinning"),

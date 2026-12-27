@@ -443,6 +443,7 @@ type state struct {
 	Audit                   firecracker.RunIdentity        `json:"audit"`
 	EgressAudit             *firecracker.EgressAuditConfig `json:"egressAudit,omitempty"`
 	MaxDomainSetElements    uint32                         `json:"maxDomainSetElements,omitempty"`
+	ConnLimit               *egress.ConnLimit              `json:"connLimit,omitempty"`
 	SpawnConfiguration      firecracker.SpawnConfiguration `json:"spawnConfiguration"`
 	SnapshotID              string                         `json:"snapshotID,omitempty"`
 	UFFD                    bool                           `json:"uffd,omitempty"`

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/google/nftables"
 )
@@ -16,6 +17,8 @@ type networkUpdateIntent struct {
 	PlanDigest           string                  `json:"planDigest"`
 	MaxDomainSetElements uint32                  `json:"maxDomainSetElements,omitempty"`
 	ResizeDomainSets     bool                    `json:"resizeDomainSets,omitempty"`
+	ConnLimit            *egress.ConnLimit       `json:"connLimit,omitempty"`
+	UpdateConnLimit      bool                    `json:"updateConnLimit,omitempty"`
 	Marker               string                  `json:"marker"`
 	Revision             uint32                  `json:"revision"`
 	Native               bool                    `json:"native"`
@@ -23,7 +26,7 @@ type networkUpdateIntent struct {
 
 func (u *networkUpdateIntent) nextState(s state) state {
 	s.PendingNetwork = nil
-	if !u.ResizeDomainSets && s.Policy.Digest == u.Input.Policy.Digest && slices.Equal(s.CredentialBrokerPorts, u.Input.CredentialBrokerPorts) {
+	if !u.ResizeDomainSets && !u.UpdateConnLimit && s.Policy.Digest == u.Input.Policy.Digest && slices.Equal(s.CredentialBrokerPorts, u.Input.CredentialBrokerPorts) {
 		// Lease bounds are indexed by authenticated set name and address, not
 		// receipt generation. Keep both committed and pending deadlines intact.
 		s.Receipt.EgressGeneration = s.Receipt.FilterGeneration()
@@ -37,6 +40,7 @@ func (u *networkUpdateIntent) nextState(s state) state {
 	s.Receipt.Generation++
 	s.Receipt.PolicyDigest, s.Receipt.PlanDigest = s.Policy.Digest, u.PlanDigest
 	s.MaxDomainSetElements = u.MaxDomainSetElements
+	s.ConnLimit = u.ConnLimit
 	s.EnforcementDigestFormat = digestFormatCLI
 	if u.Native {
 		s.EnforcementDigestFormat = digestFormatNetlink

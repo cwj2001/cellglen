@@ -4,7 +4,8 @@
 {{- $n := .Values.nodeAgent -}}
 {{- $h := $n.vmmHelper -}}
 {{- if not (or $h.controlAddresses $h.controlCIDRs) }}{{- fail "vmmHelper requires controlAddresses or controlCIDRs" -}}{{- end -}}
-{{- $policy := pick $h "uidBase" "slots" "maxCaptureMiB" "maxDomainSetElements" "controlAddresses" "controlCIDRs" "nftBackend" "jailerMemoryMerge" -}}
+{{- $policy := pick $h "uidBase" "slots" "maxCaptureMiB" "maxDomainSetElements" "controlAddresses" "controlCIDRs" "nftBackend" "jailerMemoryMerge"
+                       "vmmOOMScoreAdj" "networkRateLimit" "networkConnLimit" "driveRateLimit" -}}
 {{/* Omission preserves the helper's defaults; false and zero are explicit opt-outs. */}}
 {{- if kindIs "bool" $h.allowCredentialBroker }}{{- $_ := set $policy "allowCredentialBroker" $h.allowCredentialBroker -}}{{- end -}}
 {{- if ne (toString $h.warmPool) "" }}{{- $_ := set $policy "warmPool" (atoi (toString $h.warmPool)) -}}{{- end -}}
