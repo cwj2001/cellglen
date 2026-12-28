@@ -5,14 +5,88 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 )
+
+func TestStartupPingTimeout(t *testing.T) {
+	for _, tc := range []struct{ connect, ping time.Duration }{
+		{0, 15 * time.Second},
+		{5 * time.Second, 15 * time.Second},
+		{10 * time.Second, 15 * time.Second},
+		{20 * time.Second, 25 * time.Second},
+	} {
+		if got := startupPingTimeout(tc.connect); got != tc.ping {
+			t.Errorf("ping timeout for connect_timeout %s = %s, want %s", tc.connect, got, tc.ping)
+		}
+	}
+}
+
+func TestConnectPostgresHonorsCallerDeadlineDuringPing(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	path := testDSNFile(t, "postgres://user@"+listener.Addr().String()+"/db?sslmode=disable&connect_timeout=0")
+	stop := make(chan struct{})
+	defer close(stop)
+	pingSeen := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			pingSeen <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		backend := pgproto3.NewBackend(conn, conn)
+		if _, err := backend.ReceiveStartupMessage(); err != nil {
+			pingSeen <- err
+			return
+		}
+		backend.Send(&pgproto3.AuthenticationOk{})
+		backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		if err := backend.Flush(); err != nil {
+			pingSeen <- err
+			return
+		}
+		msg, err := backend.Receive()
+		if err == nil {
+			if _, ok := msg.(*pgproto3.Query); !ok {
+				err = fmt.Errorf("expected ping query, got %T", msg)
+			}
+		}
+		pingSeen <- err
+		<-stop // Leave the ping unanswered while keeping the connection open.
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	db, _, err := connectPostgres(ctx, Config{DSNFile: path})
+	if db != nil {
+		db.Close()
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != context.DeadlineExceeded {
+		t.Fatalf("startup ping did not stop at the caller deadline: %v", err)
+	}
+	select {
+	case err := <-pingSeen:
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("startup timed out before reaching the ping")
+	}
+}
 
 func TestPostgresDSNRequiresVerifiedRemoteTLS(t *testing.T) {
 	for _, uri := range []string{

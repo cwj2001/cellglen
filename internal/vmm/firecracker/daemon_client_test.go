@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/egress/nflog"
@@ -42,6 +43,29 @@ func setDaemonAutoSocketPathForTest(t *testing.T, path string) {
 	prev := daemonAutoSocketPath
 	daemonAutoSocketPath = path
 	t.Cleanup(func() { daemonAutoSocketPath = prev })
+}
+
+func setHelperDaemonRestartRetryWindowForTest(t *testing.T, window time.Duration) {
+	t.Helper()
+	prev := helperDaemonRestartRetryWindow
+	helperDaemonRestartRetryWindow = window
+	t.Cleanup(func() { helperDaemonRestartRetryWindow = prev })
+}
+
+func setHelperDaemonDialContextForTest(t *testing.T, dial func(context.Context, string, string) (net.Conn, error)) {
+	t.Helper()
+	prev := helperDaemonDialContext
+	helperDaemonDialContext = dial
+	t.Cleanup(func() { helperDaemonDialContext = prev })
+}
+
+func setOptionalHelperDaemonSocketForTest(t *testing.T, path string) {
+	t.Helper()
+	t.Setenv(HelperDaemonSocketEnv, "")
+	if err := os.Unsetenv(HelperDaemonSocketEnv); err != nil {
+		t.Fatal(err)
+	}
+	setDaemonAutoSocketPathForTest(t, path)
 }
 
 func installFailingSudoSentinel(t *testing.T) string {
@@ -158,15 +182,25 @@ func TestProbeHelperDaemonAuthenticatesWithoutRPC(t *testing.T) {
 		t.Error("reachability dispatched a helper verb")
 		return mockRPCResult{}
 	})
-	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
 	const helper = "/usr/local/bin/vmm-helper"
+	setOptionalHelperDaemonSocketForTest(t, path)
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid())^1)
+	if err := ProbeHelperDaemon(t.Context(), helper); err == nil || !strings.Contains(err.Error(), "peer UID") {
+		t.Fatalf("probe did not reject mismatched peer UID: %v", err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		setHelperDaemonDialContextForTest(t, func(context.Context, string, string) (net.Conn, error) {
+			return nil, unix.ENOENT
+		})
+		start := time.Now()
+		if _, used, err := CallHelperDaemon(t.Context(), helper, "list", nil, nil); used || err != nil || time.Since(start) != 0 {
+			t.Fatalf("missing socket after unauthenticated probe: used=%v err=%v elapsed=%v", used, err, time.Since(start))
+		}
+	})
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
 	t.Setenv(HelperDaemonSocketEnv, path)
 	if err := ProbeHelperDaemon(t.Context(), helper); err != nil {
 		t.Fatalf("live socket: %v", err)
-	}
-	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid())^1)
-	if err := ProbeHelperDaemon(t.Context(), helper); err == nil {
-		t.Fatal("socket with a mismatched peer UID reported ready")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -190,6 +224,7 @@ func TestProbeHelperDaemonAuthenticatesWithoutRPC(t *testing.T) {
 }
 
 func TestResolveHelperDaemonSocketMatrix(t *testing.T) {
+	setHelperDaemonRestartRetryWindowForTest(t, time.Millisecond)
 	const installedHelper = "/usr/local/bin/vmm-helper"
 	autoSock := filepath.Join(shortSocketDir(t), "auto.sock")
 	setDaemonAutoSocketPathForTest(t, autoSock)
@@ -231,6 +266,9 @@ func TestResolveHelperDaemonSocketMatrix(t *testing.T) {
 			sock, req, err := ResolveHelperDaemonSocket(installedHelper)
 			if sock != "" || req || err != nil {
 				t.Fatalf("env=%q: got (%q, %v, %v), want (\"\", false, nil)", val, sock, req, err)
+			}
+			if _, used, err := CallHelperDaemon(t.Context(), installedHelper, "list", nil, nil); used || err != nil {
+				t.Fatalf("env=%q: disabled call used=%v err=%v", val, used, err)
 			}
 		}
 	})
@@ -360,6 +398,398 @@ func TestResolveHelperDaemonSocketMatrix(t *testing.T) {
 			t.Fatalf("live auto-discovery got (used=%v, err=%v, out=%q, conns=%d)", used, callErr, res.Output, conns.Load())
 		}
 	})
+}
+
+func TestHelperDaemonPreDialRetryPolicy(t *testing.T) {
+	const helper = "/usr/local/bin/vmm-helper"
+	const ms = time.Millisecond
+	path := filepath.Join(shortSocketDir(t), "d.sock")
+	setOptionalHelperDaemonSocketForTest(t, path)
+	setHelperDaemonRestartRetryWindowForTest(t, 75*ms)
+
+	for _, tc := range []struct {
+		name            string
+		probe, required bool
+		dialErrors      []error // Last error repeats.
+		attemptsAt      []time.Duration
+		elapsed         time.Duration
+		used            bool
+		err             error
+	}{
+		{
+			name: "unobserved_missing_falls_back", dialErrors: []error{os.ErrNotExist},
+			attemptsAt: []time.Duration{0},
+		},
+		{
+			name: "unobserved_refused_then_missing_latches_retry", dialErrors: []error{unix.ECONNREFUSED, unix.ENOENT},
+			attemptsAt: []time.Duration{0, 20 * ms, 60 * ms, 75 * ms}, elapsed: 75 * ms,
+		},
+		{
+			name: "access_denied_then_missing_latches_retry", dialErrors: []error{unix.EACCES, unix.ENOENT},
+			attemptsAt: []time.Duration{0, 20 * ms, 60 * ms, 75 * ms}, elapsed: 75 * ms,
+		},
+		{
+			name: "backlog_then_refused_then_missing_latches_retry", dialErrors: []error{unix.EAGAIN, unix.ECONNREFUSED, unix.ENOENT},
+			attemptsAt: []time.Duration{0, 2 * ms, 22 * ms, 62 * ms, 75 * ms}, elapsed: 75 * ms,
+		},
+		{
+			name:       "alternating_error_classes_keep_their_own_backoffs",
+			dialErrors: []error{unix.EAGAIN, unix.ECONNREFUSED, unix.EAGAIN, unix.ENOENT, unix.EAGAIN, unix.EINVAL},
+			attemptsAt: []time.Duration{0, 2 * ms, 22 * ms, 26 * ms, 66 * ms, 74 * ms}, elapsed: 74 * ms, used: true, err: unix.EINVAL,
+		},
+		{
+			name: "final_access_denied_fails_closed", dialErrors: []error{unix.ECONNREFUSED, unix.ENOENT, unix.EACCES},
+			attemptsAt: []time.Duration{0, 20 * ms, 60 * ms, 75 * ms}, elapsed: 75 * ms, used: true, err: unix.EACCES,
+		},
+		{
+			name: "unrelated_error_is_terminal", dialErrors: []error{unix.ECONNREFUSED, unix.EINVAL},
+			attemptsAt: []time.Duration{0, 20 * ms}, elapsed: 20 * ms, used: true, err: unix.EINVAL,
+		},
+		{
+			name: "required_retries_from_first_missing_and_returns_last_error", required: true,
+			dialErrors: []error{os.ErrNotExist, unix.EACCES, unix.ECONNREFUSED},
+			attemptsAt: []time.Duration{0, 20 * ms, 60 * ms, 75 * ms}, elapsed: 75 * ms, used: true, err: unix.ECONNREFUSED,
+		},
+		{
+			name: "required_probe_missing", probe: true, required: true, dialErrors: []error{unix.ENOENT},
+			attemptsAt: []time.Duration{0}, err: os.ErrNotExist,
+		},
+		{
+			name: "optional_probe_missing", probe: true, dialErrors: []error{unix.ENOENT},
+			attemptsAt: []time.Duration{0},
+		},
+		{
+			name: "probe_retries_backlog_but_not_refused", probe: true, dialErrors: []error{unix.EAGAIN, unix.ECONNREFUSED},
+			attemptsAt: []time.Duration{0, 2 * ms}, elapsed: 2 * ms,
+		},
+		{
+			name: "probe_does_not_retry_access_denied", probe: true, dialErrors: []error{unix.EACCES},
+			attemptsAt: []time.Duration{0}, err: unix.EACCES,
+		},
+		{
+			name: "probe_backlog_stops_at_context_deadline", probe: true, dialErrors: []error{unix.EAGAIN},
+			attemptsAt: []time.Duration{0, 2 * ms, 6 * ms, 14 * ms, 30 * ms, 62 * ms}, elapsed: 100 * ms, err: context.DeadlineExceeded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				var attempts []time.Duration
+				setHelperDaemonDialContextForTest(t, func(_ context.Context, _, addr string) (net.Conn, error) {
+					idx := min(len(attempts), len(tc.dialErrors)-1)
+					attempts = append(attempts, time.Since(start))
+					return nil, &os.PathError{Op: "connect", Path: addr, Err: tc.dialErrors[idx]}
+				})
+
+				ctx := t.Context()
+				if tc.required {
+					ctx = WithHelperSocket(ctx, path)
+				}
+				var used, dispatched bool
+				var err error
+				if tc.probe {
+					err = ProbeHelperDaemon(ctx, helper)
+				} else {
+					_, used, dispatched, err = callHelperDaemon(ctx, helper, "list", nil, nil, false)
+				}
+				if used != tc.used || dispatched || !errors.Is(err, tc.err) {
+					t.Errorf("used=%v dispatched=%v err=%v, want %v false %v", used, dispatched, err, tc.used, tc.err)
+				}
+				if !slices.Equal(attempts, tc.attemptsAt) || time.Since(start) != tc.elapsed {
+					t.Errorf("attempts at %v, elapsed %v; want %v, %v", attempts, time.Since(start), tc.attemptsAt, tc.elapsed)
+				}
+			})
+		})
+	}
+}
+
+func TestHelperDaemonPreDialDeadlinesAreIndependent(t *testing.T) {
+	const helper = "/usr/local/bin/vmm-helper"
+	const ms = time.Millisecond
+	path := filepath.Join(shortSocketDir(t), "d.sock")
+	t.Setenv(HelperDaemonSocketEnv, path)
+
+	for _, tc := range []struct {
+		name                     string
+		initial, next            error
+		switchAt, stopAt, lastAt time.Duration
+		initialAt, changedAt     []time.Duration
+	}{
+		{
+			name: "backlog_then_restart", initial: unix.EAGAIN, next: unix.EACCES,
+			switchAt: 3800 * ms, stopAt: 4 * time.Second, lastAt: 4 * time.Second,
+			initialAt: []time.Duration{0, 2 * ms, 6 * ms, 14 * ms, 30 * ms, 62 * ms, 112 * ms, 162 * ms},
+			changedAt: []time.Duration{3812 * ms, 3832 * ms, 3872 * ms, 3952 * ms, 4 * time.Second},
+		},
+		{
+			name: "restart_then_backlog", initial: unix.ENOENT, next: unix.EAGAIN,
+			switchAt: 3700 * ms, stopAt: 5 * time.Second, lastAt: 5 * time.Second,
+			initialAt: []time.Duration{0, 20 * ms, 60 * ms, 140 * ms, 300 * ms, 500 * ms, 700 * ms},
+			changedAt: []time.Duration{3700 * ms, 3702 * ms, 3706 * ms, 3714 * ms, 3730 * ms, 3762 * ms, 3812 * ms, 3862 * ms},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				var initialAt, changedAt []time.Duration
+				setHelperDaemonDialContextForTest(t, func(context.Context, string, string) (net.Conn, error) {
+					elapsed := time.Since(start)
+					if elapsed > tc.stopAt {
+						t.Fatalf("dial attempted at %v, after deadline %v", elapsed, tc.stopAt)
+					}
+					if elapsed >= tc.switchAt {
+						changedAt = append(changedAt, elapsed)
+						return nil, tc.next
+					}
+					initialAt = append(initialAt, elapsed)
+					return nil, tc.initial
+				})
+				_, used, dispatched, err := callHelperDaemon(t.Context(), helper, "list", nil, nil, false)
+				if !used || dispatched || !errors.Is(err, tc.next) || time.Since(start) != tc.stopAt {
+					t.Errorf("used=%v dispatched=%v err=%v elapsed=%v, want true false %v %v", used, dispatched, err, time.Since(start), tc.next, tc.stopAt)
+				}
+				if len(initialAt) < len(tc.initialAt) || !slices.Equal(initialAt[:len(tc.initialAt)], tc.initialAt) ||
+					len(changedAt) < len(tc.changedAt) || !slices.Equal(changedAt[:len(tc.changedAt)], tc.changedAt) ||
+					changedAt[len(changedAt)-1] != tc.lastAt {
+					t.Errorf("initial attempts %v and changed attempts %v; want prefixes %v, %v and last attempt at %v",
+						initialAt, changedAt, tc.initialAt, tc.changedAt, tc.lastAt)
+				}
+			})
+		})
+	}
+}
+
+func TestHelperDaemonAuthenticatedObservationSurvivesOnlyUntilOptionalAbsence(t *testing.T) {
+	const helper = "/usr/local/bin/vmm-helper"
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
+	path, _ := startMockHelperDaemon(t, func(HelperRPCRequest, []byte) mockRPCResult {
+		return mockRPCResult{resp: HelperRPCResponse{OK: true}}
+	})
+	setOptionalHelperDaemonSocketForTest(t, path)
+	setHelperDaemonRestartRetryWindowForTest(t, 75*time.Millisecond)
+
+	checkObservation := func(t *testing.T, absent error) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			var dialErr error
+			var attempts int
+			setHelperDaemonDialContextForTest(t, func(context.Context, string, string) (net.Conn, error) {
+				attempts++
+				return nil, dialErr
+			})
+			ctx := t.Context()
+			assertStillObserved := func() {
+				t.Helper()
+				dialErr, attempts = unix.ENOENT, 0
+				caller, cancel := context.WithTimeout(ctx, time.Millisecond)
+				defer cancel()
+				_, used, dispatched, err := callHelperDaemon(caller, helper, "list", nil, nil, false)
+				if !used || dispatched || err != context.DeadlineExceeded || attempts != 1 {
+					t.Fatalf("observed missing socket with shorter caller timeout: used=%v dispatched=%v err=%v attempts=%d", used, dispatched, err, attempts)
+				}
+			}
+			assertStillObserved()
+			if err := ProbeHelperDaemon(ctx, helper); err != nil || attempts != 2 {
+				t.Fatalf("probe of observed missing socket: err=%v attempts since prior check=%d", err, attempts)
+			}
+			assertStillObserved()
+
+			if _, used, dispatched, err := callHelperDaemon(WithHelperSocket(ctx, path), helper, "list", nil, nil, false); !used || dispatched || !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("required missing socket: used=%v dispatched=%v err=%v", used, dispatched, err)
+			}
+			assertStillObserved()
+
+			dialErr, attempts = unix.EACCES, 0
+			if _, used, dispatched, err := callHelperDaemon(ctx, helper, "list", nil, nil, false); !used || dispatched || !errors.Is(err, unix.EACCES) || attempts != 4 {
+				t.Fatalf("observed access denied: used=%v dispatched=%v err=%v attempts=%d", used, dispatched, err, attempts)
+			}
+			assertStillObserved()
+
+			dialErr, attempts = absent, 0
+			if _, used, dispatched, err := callHelperDaemon(ctx, helper, "list", nil, nil, false); used || dispatched || err != nil || attempts != 4 {
+				t.Fatalf("exhausted optional absence: used=%v dispatched=%v err=%v attempts=%d", used, dispatched, err, attempts)
+			}
+			dialErr, attempts = unix.ENOENT, 0
+			start := time.Now()
+			if _, used, dispatched, err := callHelperDaemon(ctx, helper, "list", nil, nil, false); used || dispatched || err != nil || attempts != 1 || time.Since(start) != 0 {
+				t.Fatalf("optional missing after eviction: used=%v dispatched=%v err=%v attempts=%d elapsed=%v", used, dispatched, err, attempts, time.Since(start))
+			}
+		})
+	}
+
+	if err := ProbeHelperDaemon(t.Context(), helper); err != nil {
+		t.Fatalf("authenticate probe: %v", err)
+	}
+	checkObservation(t, unix.ENOENT)
+
+	if _, used, err := CallHelperDaemon(t.Context(), helper, "list", nil, nil); !used || err != nil {
+		t.Fatalf("re-observe via RPC: used=%v err=%v", used, err)
+	}
+	checkObservation(t, unix.ECONNREFUSED)
+}
+
+func TestHelperDaemonCancellationDuringPreDial(t *testing.T) {
+	const helper = "/usr/local/bin/vmm-helper"
+	setOptionalHelperDaemonSocketForTest(t, filepath.Join(shortSocketDir(t), "d.sock"))
+
+	for _, class := range []error{unix.EAGAIN, unix.ECONNREFUSED} {
+		t.Run(class.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var attempts int
+				setHelperDaemonDialContextForTest(t, func(context.Context, string, string) (net.Conn, error) {
+					attempts++
+					return nil, class
+				})
+				done := make(chan error, 1)
+				networkCall := class == unix.ECONNREFUSED
+				go func() {
+					if networkCall {
+						done <- RunNetworkHelper(ctx, helper, "net-up", nil, nil, nil)
+						return
+					}
+					_, used, dispatched, err := callHelperDaemon(ctx, helper, "list", nil, nil, false)
+					if !used || dispatched {
+						t.Errorf("canceled call: used=%v dispatched=%v", used, dispatched)
+					}
+					done <- err
+				}()
+				synctest.Wait()
+				if attempts != 1 || len(done) != 0 {
+					t.Fatalf("before cancel: attempts=%d returned=%v", attempts, len(done) != 0)
+				}
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) || errors.Is(err, ErrNetworkHelperNotDispatched) != networkCall || attempts != 1 {
+						t.Fatalf("after cancel: err=%v attempts=%d, want canceled and network not-dispatched=%v", err, attempts, networkCall)
+					}
+				default:
+					t.Fatal("dial backoff did not wake on cancellation")
+				}
+			})
+		})
+	}
+
+	t.Run("cancellation_wins_over_dial_result", func(t *testing.T) {
+		client, server := newUnixConnPair(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		attempts := 0
+		setHelperDaemonDialContextForTest(t, func(context.Context, string, string) (net.Conn, error) {
+			attempts++
+			cancel()
+			return client, nil
+		})
+		_, used, dispatched, err := callHelperDaemon(ctx, helper, "list", nil, nil, false)
+		if !used || dispatched || err != context.Canceled || attempts != 1 {
+			t.Fatalf("canceled during connect: used=%v dispatched=%v err=%v attempts=%d", used, dispatched, err, attempts)
+		}
+		// A canceled dial that succeeded still owns a connection to close.
+		if _, err := client.Write([]byte{0}); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("canceled connection was not closed: %v", err)
+		}
+		if _, _, err := ReadHelperRPCRequest(server); !errors.Is(err, io.EOF) {
+			t.Errorf("canceled connection wrote an RPC: %v", err)
+		}
+	})
+}
+
+func TestHelperDaemonDoesNotReplayAfterConnect(t *testing.T) {
+	const helper = "/usr/local/bin/vmm-helper"
+	for _, tc := range []struct {
+		name, errText       string
+		mismatch, failWrite bool
+		wantRPC             bool
+	}{
+		{name: "recover_from_refused_then_missing", wantRPC: true},
+		{name: "peer_mismatch_fails_closed", errText: "peer UID", mismatch: true},
+		{name: "write_failure", errText: "send vmm-helper daemon request", failWrite: true},
+		{name: "response_lost", errText: "read vmm-helper daemon response", wantRPC: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(shortSocketDir(t), "d.sock")
+			setOptionalHelperDaemonSocketForTest(t, path)
+			uid := uint32(os.Geteuid())
+			if tc.mismatch {
+				uid ^= 1
+			}
+			setDaemonExpectedUIDForTest(t, uid)
+			client, server := newUnixConnPair(t)
+			if tc.failWrite {
+				if err := client.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			synctest.Test(t, func(t *testing.T) {
+				var attempts, connections int
+				serverResult := make(chan error, 1)
+				serve := func() {
+					defer server.Close()
+					req, _, err := ReadHelperRPCRequest(server)
+					if err == nil {
+						if req.Verb != "list" {
+							t.Errorf("daemon got verb %q", req.Verb)
+						}
+						if tc.errText == "" {
+							err = WriteHelperRPCResponse(server, HelperRPCResponse{OK: true}, []byte("[]"), nil)
+						}
+					}
+					serverResult <- err
+				}
+				setHelperDaemonDialContextForTest(t, func(context.Context, string, string) (net.Conn, error) {
+					attempts++
+					switch attempts {
+					case 1:
+						return nil, unix.ECONNREFUSED
+					case 2:
+						return nil, unix.ENOENT
+					case 3:
+						connections++
+						// Real socket reads must not block advancement of fake time
+						// during the pre-dial backoffs.
+						go serve()
+						return client, nil
+					default:
+						return nil, unix.EINVAL
+					}
+				})
+				res, used, dispatched, err := callHelperDaemon(t.Context(), helper, "list", nil, nil, false)
+				_ = client.Close()
+				if wantDispatched := !tc.mismatch; !used || dispatched != wantDispatched || attempts != 3 || connections != 1 {
+					t.Errorf("used=%v dispatched=%v attempts=%d connections=%d err=%v", used, dispatched, attempts, connections, err)
+				}
+				if tc.errText == "" {
+					if err != nil || string(res.Output) != "[]" {
+						t.Errorf("recovered call: output=%q err=%v", res.Output, err)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), tc.errText) {
+					t.Errorf("err=%v, want %q", err, tc.errText)
+				}
+				if connections == 1 {
+					if err := <-serverResult; tc.wantRPC && err != nil || !tc.wantRPC && !errors.Is(err, io.EOF) {
+						t.Errorf("server read/write result=%v, want request=%v", err, tc.wantRPC)
+					}
+				}
+
+				if tc.mismatch {
+					// Reaching an unauthenticated peer must not make later ENOENT wait.
+					start := time.Now()
+					missingAttempts := 0
+					setHelperDaemonDialContextForTest(t, func(context.Context, string, string) (net.Conn, error) {
+						missingAttempts++
+						return nil, unix.ENOENT
+					})
+					if _, used, err := CallHelperDaemon(t.Context(), helper, "list", nil, nil); used || err != nil || missingAttempts != 1 || time.Since(start) != 0 {
+						t.Errorf("after peer mismatch: used=%v err=%v attempts=%d elapsed=%v", used, err, missingAttempts, time.Since(start))
+					}
+				}
+			})
+		})
+	}
 }
 
 func TestHelperRPCWireProtocolAndSCMRights(t *testing.T) {

@@ -17,8 +17,10 @@ USAGE = """usage: python3 operations/systemd/render.py --uid POSITIVE --bin-dir 
 
 All seven options are required. Use --help alone for this inspection-only help.
 UID: 1..4294967294 excluding systemd's reserved 65535;
-stop timeout: 31..2147483647 seconds;
-restart delay and start limit: 1..2147483647. Decimal inputs are canonicalized.
+stop timeout: 31..2147483647 seconds; restart delay: 1..2147483647 seconds;
+start limit: 0..2147483647 (0 restarts indefinitely; positive limits count
+starts within five minutes and restart only on failure).
+Decimal inputs are canonicalized.
 Paths must be absolute, without control characters or '.'/'..' segments.
 systemd v252 forbids either quote character and backslash in executable paths:
 these are refused in --bin-dir, but supported in --config-dir arguments.
@@ -136,7 +138,7 @@ def parse_arguments(arguments):
     if values["--uid"] == "65535":
         raise Rejection("invalid_uid")
     for flag, minimum in (("--stop-timeout-seconds", 31),
-                          ("--restart-delay-seconds", 1), ("--start-limit", 1)):
+                          ("--restart-delay-seconds", 1), ("--start-limit", 0)):
         values[flag] = decimal(values[flag], minimum, 2147483647, "invalid_policy")
     for flag in ("--bin-dir", "--config-dir", "--output-dir"):
         values[flag] = absolute_path(values[flag])
@@ -179,6 +181,13 @@ def quote_argument(value):
 def render_units(values):
     units = {}
     executable = values["--bin-dir"].rstrip("/") + "/" + BINARY
+    start_limit = values["--start-limit"]
+    if start_limit == "0":
+        start_limits = "StartLimitIntervalSec=0\n"
+        restart = "always"
+    else:
+        start_limits = "StartLimitIntervalSec=300s\nStartLimitBurst=" + start_limit + "\n"
+        restart = "on-failure"
     for role, subcommand, config, kill_mode in ROLES:
         configuration = values["--config-dir"].rstrip("/") + "/" + config
         # ':' is systemd's native no-environment-expansion prefix, not a shell
@@ -190,8 +199,7 @@ def render_units(values):
             "Description=Cellglen " + role + "\n"
             "Wants=network-online.target\n"
             "After=network-online.target\n"
-            "StartLimitIntervalSec=300s\n"
-            "StartLimitBurst=" + values["--start-limit"] + "\n"
+            + start_limits +
             "CollectMode=inactive\n"
             "\n"
             "[Service]\n"
@@ -204,7 +212,7 @@ def render_units(values):
             + privilege_policy(role) +
             "ExecStart=" + command + "\n"
             "ExecReload=/bin/kill -HUP $MAINPID\n"
-            "Restart=on-failure\n"
+            "Restart=" + restart + "\n"
             "RestartSec=" + values["--restart-delay-seconds"] + "s\n"
             "TimeoutStopSec=" + values["--stop-timeout-seconds"] + "s\n"
             "KillSignal=SIGTERM\n"

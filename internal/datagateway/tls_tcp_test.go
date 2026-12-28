@@ -4,20 +4,24 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"golang.org/x/sys/unix"
 )
 
 func TestOptionalTCPTLSConfig(t *testing.T) {
@@ -62,6 +66,114 @@ func TestOptionalTCPTLSConfig(t *testing.T) {
 	defer cancel()
 	if conflict.Serve(ctx) == nil {
 		t.Fatal("HTTPS continued with a failed TCP bind")
+	}
+}
+
+type tcpAcceptScript func() (net.Conn, error)
+
+func (f tcpAcceptScript) Accept() (net.Conn, error) { return f() }
+func (tcpAcceptScript) Close() error                { return nil }
+func (tcpAcceptScript) Addr() net.Addr              { return &net.TCPAddr{} }
+
+type timeoutAcceptError struct{ error }
+
+func (timeoutAcceptError) Timeout() bool { return true }
+
+type temporaryAcceptError struct{ error }
+
+func (temporaryAcceptError) Temporary() bool { return true }
+
+func TestDynamicTCPTLSAcceptBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := NewHandlerWithOptions(nil, HandlerOptions{})
+		conn, peer := net.Pipe()
+		defer conn.Close()
+		peer.Close()
+		domain := func() string { return "tcp.example" }
+		start := time.Now()
+		var attempt int
+		var reported []error
+		steps := []struct {
+			waitMS int
+			err    error
+		}{
+			{0, timeoutAcceptError{errors.New("timeout")}},
+			{5, temporaryAcceptError{errors.New("temporary")}},
+			{10, unix.EMFILE},
+			{20, unix.ENFILE},
+			{40, unix.ECONNABORTED},
+			{80, unix.ECONNRESET},
+			{160, unix.EAGAIN},
+			{320, unix.EINTR},
+			{640, unix.ENOBUFS},
+			{1000, unix.ENOMEM},
+			{1000, nil}, // Successful accept must reset the delay.
+			{0, unix.EINTR},
+			{5, net.ErrClosed},
+		}
+		listener := tcpAcceptScript(func() (net.Conn, error) {
+			if attempt >= len(steps) {
+				t.Fatal("retry after terminal failure")
+			}
+			step := steps[attempt]
+			if got, want := time.Since(start), time.Duration(step.waitMS)*time.Millisecond; got != want {
+				t.Errorf("accept %d after %s, want %s", attempt, got, want)
+			}
+			attempt++
+			start = time.Now()
+			if step.err == nil {
+				return conn, nil
+			}
+			if errno, ok := step.err.(unix.Errno); ok {
+				return nil, &net.OpError{Op: "accept", Err: os.NewSyscallError("accept4", errno)}
+			}
+			return nil, fmt.Errorf("accept: %w", step.err)
+		})
+		err := h.ServeDynamicTCPTLSListenerWithFatalHook(t.Context(), listener, domain, new(core.CertReloader), func(err error) {
+			reported = append(reported, err)
+		})
+		if attempt != len(steps) || err == nil || err.Error() != "gateway TCP TLS listener stopped" ||
+			len(reported) != 1 || reported[0] != err {
+			t.Fatalf("accept attempts=%d, return=%v, reported=%v", attempt, err, reported)
+		}
+	})
+}
+
+func TestDynamicTCPTLSAcceptCancellation(t *testing.T) {
+	for _, duringBackoff := range []bool{false, true} {
+		name := "terminal_accept"
+		want := time.Duration(0)
+		if duringBackoff {
+			name = "transient_backoff"
+			want = time.Millisecond
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				h := NewHandlerWithOptions(nil, HandlerOptions{})
+				var attempts int
+				listener := tcpAcceptScript(func() (net.Conn, error) {
+					attempts++
+					if duringBackoff && attempts == 1 {
+						return nil, unix.EMFILE
+					}
+					cancel()
+					return nil, net.ErrClosed
+				})
+				if duringBackoff {
+					timer := time.AfterFunc(want, cancel)
+					defer timer.Stop()
+				}
+				start := time.Now()
+				err := h.ServeDynamicTCPTLSListenerWithFatalHook(ctx, listener, func() string { return "tcp.example" }, new(core.CertReloader), func(err error) {
+					t.Errorf("canceled listener reported a failure: %v", err)
+				})
+				if elapsed := time.Since(start); err != nil || elapsed != want || attempts != 1 {
+					t.Fatalf("canceled listener: attempts=%d elapsed=%s (want %s) err=%v", attempts, elapsed, want, err)
+				}
+			})
+		})
 	}
 }
 

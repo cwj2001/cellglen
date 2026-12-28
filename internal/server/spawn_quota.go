@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/store"
 )
 
 var errSpawnQuotaExceeded = errors.New("spawn quota exceeded")
@@ -25,14 +27,28 @@ func newSpawnQuotaStore(ctx context.Context, db *sql.DB) (SpawnQuotaStore, error
 		return &memorySpawnQuotaStore{parents: make(map[string]spawnParentQuota), trees: make(map[string]int)}, nil
 	}
 	// The pool is schema-scoped. Serialize schema creation across controllers.
-	if _, err := db.ExecContext(ctx, `
-		SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':spawn-quotas', 0));
+	ctx, stop := store.WithMigrationTimeout(ctx)
+	defer stop()
+	var schema string
+	if err := db.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+		return nil, fmt.Errorf("initialize spawn quotas: %w", err)
+	}
+	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, schema+":spawn-quotas")
+	if err != nil {
+		return nil, fmt.Errorf("initialize spawn quotas: %w", err)
+	}
+	defer cancel()
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS cellglen_spawn_quotas (
 			parent_id TEXT PRIMARY KEY, root_id TEXT NOT NULL, spawned_count INT NOT NULL CHECK (spawned_count >= 0)
 		);
 		CREATE TABLE IF NOT EXISTS cellglen_spawn_tree_quotas (
 			root_id TEXT PRIMARY KEY, spawned_count INT NOT NULL CHECK (spawned_count >= 0)
 		)`); err != nil {
+		return nil, fmt.Errorf("initialize spawn quotas: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("initialize spawn quotas: %w", err)
 	}
 	return &postgresSpawnQuotaStore{db: db}, nil

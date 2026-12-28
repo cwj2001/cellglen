@@ -792,7 +792,7 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 		mountFlags: map[string]int64{},
 	}
 	loadHostInputs(t, fs, initDir, []string{"config/sandboxd.json", "config/vmm-helper.json", "config/cellglen-local.service"})
-	fs.files["/proc/meminfo"] = []byte("MemTotal: 8388608 kB\n")
+	fs.files["/proc/meminfo"] = []byte("MemTotal: 8388608 kB\nSwapTotal: 4194304 kB\n")
 	for _, key := range []string{hardlinksSysctl, ipForwardSysctl, neighbor1Sysctl, neighbor2Sysctl, neighbor3Sysctl, conntrackSysctl} {
 		fs.files[procSysctl(key)] = []byte("0\n")
 	}
@@ -832,16 +832,17 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 				return changed
 			}
 			changed := set("cpu.max", fmt.Sprintf("%d %d\n", c.ParentQuotaUS, c.PeriodUS))
+			changed = set("memory.oom.group", "0\n") || changed
 			if c.ParentMemoryUnlimited {
 				changed = set("memory.max", "max\n") || changed
 				changed = set("memory.high", "max\n") || changed
-			} else {
-				if c.ParentMemoryMaxBytes != 0 {
-					changed = set("memory.max", fmt.Sprintf("%d\n", c.ParentMemoryMaxBytes)) || changed
-				}
+			} else if c.ParentMemoryMaxBytes != 0 {
+				changed = set("memory.max", fmt.Sprintf("%d\n", c.ParentMemoryMaxBytes)) || changed
+				high := "max\n"
 				if c.ParentMemoryHighBytes != 0 {
-					changed = set("memory.high", fmt.Sprintf("%d\n", c.ParentMemoryHighBytes)) || changed
+					high = fmt.Sprintf("%d\n", c.ParentMemoryHighBytes)
 				}
+				changed = set("memory.high", high) || changed
 			}
 			fs.metas[p] = fileMeta{Exists: true, IsDir: true, Mode: 0755, UID: uint32(uid), GID: uint32(gid)}
 			return changed, nil
@@ -1099,9 +1100,13 @@ func TestHostSetupMemoryOptionsAndPublication(t *testing.T) {
 		bootMax, bootHigh                uint64
 		unlimited, force                 bool
 	}{
-		{name: "local pool raises high", meminfo: "MemTotal: 134217728 kB\n", wantMax: "134217728000\n", wantHigh: "128849018880\n", bootMax: 125 << 30, bootHigh: 120 << 30},
+		{name: "local pool raises high", meminfo: "MemTotal: 134217728 kB\nSwapTotal: 4194304 kB\n", wantMax: "134217728000\n", wantHigh: "128849018880\n", bootMax: 125 << 30, bootHigh: 120 << 30},
+		{name: "zero swap clears stale high", meminfo: "MemTotal: 134217728 kB\nSwapTotal: 0 kB\n", wantMax: "134217728000\n", wantHigh: "max\n", bootMax: 125 << 30},
+		{name: "absent swap clears stale high", meminfo: "MemTotal: 134217728 kB\n", wantMax: "134217728000\n", wantHigh: "max\n", bootMax: 125 << 30},
 		{name: "tiny host leaves prior values untouched", meminfo: "MemTotal: 5242879 kB\n", wantMax: "2147483648\n", wantHigh: "1610612736\n"},
-		{name: "explicit max alone bypasses read failure", args: []string{"--parent-memory-max-bytes", "1073741824"}, wantMax: "1073741824\n", wantHigh: "1610612736\n", bootMax: 1 << 30},
+		{name: "explicit max alone bypasses read failure", args: []string{"--parent-memory-max-bytes", "1073741824"}, wantMax: "1073741824\n", wantHigh: "max\n", bootMax: 1 << 30},
+		{name: "max alone clears high even with swap", meminfo: "MemTotal: 8388608 kB\nSwapTotal: 4194304 kB\n", args: []string{"--parent-memory-max-bytes", "2147483648"}, wantMax: "2147483648\n", wantHigh: "max\n", bootMax: 2 << 30},
+		{name: "explicit high without swap", meminfo: "MemTotal: 8388608 kB\nSwapTotal: 0 kB\n", args: []string{"--parent-memory-max-bytes", "2147483648", "--parent-memory-high-bytes", "536870912"}, wantMax: "2147483648\n", wantHigh: "536870912\n", bootMax: 2 << 30, bootHigh: 512 << 20},
 		{name: "explicit max and high can force a reduction", args: []string{"--parent-memory-max-bytes", "1073741824", "--parent-memory-high-bytes", "536870912", "--force-memory-limit"}, wantMax: "1073741824\n", wantHigh: "536870912\n", bootMax: 1 << 30, bootHigh: 512 << 20, force: true},
 		{name: "explicit unlimited bypasses read failure", args: []string{"--parent-memory-unlimited"}, wantMax: "max\n", wantHigh: "max\n", unlimited: true},
 	} {
@@ -1142,6 +1147,22 @@ func TestHostSetupMemoryOptionsAndPublication(t *testing.T) {
 		})
 	}
 
+	t.Run("re-running setup replaces persisted finite high", func(t *testing.T) {
+		env, fs := newFakeHostEnv(t, dir, 0)
+		opts := hostSetupOptions{dir: dir, skipSudoers: true}
+		if res, code, exit := executeHostSetup(t.Context(), opts, env); exit != 0 || !bytes.Contains(fs.files[hostboot.ConfigPath], []byte("parentMemoryHighBytes")) {
+			t.Fatalf("provision with swap: %s (%d): %+v", code, exit, res)
+		}
+		fs.files["/proc/meminfo"] = []byte("MemTotal: 8388608 kB\nSwapTotal: 0 kB\n")
+		res, code, exit := executeHostSetup(t.Context(), opts, env)
+		if exit != 0 || string(fs.files[prefix+"memory.high"]) != "max\n" || bytes.Contains(fs.files[hostboot.ConfigPath], []byte("parentMemoryHighBytes")) {
+			t.Fatalf("swap-free upgrade: %s (%d): %+v, boot %s", code, exit, res, fs.files[hostboot.ConfigPath])
+		}
+		if step := hostStep(t, res, "cgroup_v2", "applied"); !strings.Contains(step.Detail, "memory.max=7516192768, memory.high=max") {
+			t.Fatalf("incorrect limit plan: %s", step.Detail)
+		}
+	})
+
 	localPath := filepath.Join(dir, "config", "sandboxd.json")
 	local, err := os.ReadFile(localPath)
 	if err != nil {
@@ -1153,6 +1174,7 @@ func TestHostSetupMemoryOptionsAndPublication(t *testing.T) {
 		{"negative memory pool", localPath, strings.Replace(string(local), "128849018880", "-1", 1), "invalid_init_config"},
 		{"missing meminfo", "/proc/meminfo", "", "invalid_workload_limits"},
 		{"malformed meminfo", "/proc/meminfo", "MemTotal: 8 GB\n", "invalid_workload_limits"},
+		{"duplicate zero swap", "/proc/meminfo", "MemTotal: 8388608 kB\nSwapTotal: 0 kB\nSwapTotal: 0 kB\n", "invalid_workload_limits"},
 		{"malformed local config", filepath.Join(dir, "config", "sandboxd.json"), "{", "invalid_init_config"},
 		{"malformed helper policy", filepath.Join(dir, "config", "vmm-helper.json"), "{", "invalid_helper_config"},
 		{"modified bundled systemd unit", filepath.Join(dir, "config", "cellglen-local.service"), "[Service]\nExecStart=/bin/false\n", "invalid_systemd_unit"},
@@ -1280,42 +1302,90 @@ func TestHostSetupMemoryOptionsAndPublication(t *testing.T) {
 	}
 }
 
+// Historical bundles must not drift with the production renderer. The
+// description deliberately ends with a directive that must not be rewritten.
+func bundledUnitFixture(role string, gen int, path string, uid int) []byte {
+	const (
+		wants    = "Wants=network-online.target cellglen-vmm-helper.service\n"
+		requires = "Wants=network-online.target\nRequires=cellglen-vmm-helper.service\n"
+		limited  = "StartLimitIntervalSec=300s\nStartLimitBurst=3\n"
+		retry    = "Restart=on-failure\nRestartSec=2s\n"
+		oom      = "OOMScoreAdjust=-900\n"
+	)
+	policy := [...]struct {
+		limit, restart, score, helperDependency string
+		preflight                               bool
+	}{
+		{"StartLimitIntervalSec=infinity\nStartLimitBurst=3\n", retry, "", wants, false},
+		{limited, retry, "", requires, true},
+		{limited, retry, oom, requires, true},
+		{"StartLimitIntervalSec=0\n", "Restart=always\nRestartSec=5s\n", oom, wants, true},
+	}[gen-1]
+
+	deps := "Wants=network-online.target\nAfter=network-online.target\n"
+	privileges := "NoNewPrivileges=yes\nCapabilityBoundingSet=\n"
+	pre, sub, killMode := "", "controller", "process"
+	if role == "local" || role == "node-agent" {
+		deps = policy.helperDependency + "After=network-online.target cellglen-vmm-helper.service\n"
+		privileges = "NoNewPrivileges=no\nCapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_RESOURCE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL CAP_AUDIT_WRITE\n"
+		if role == "node-agent" {
+			sub = "node-agent"
+		}
+		if policy.preflight {
+			pre = fmt.Sprintf("ExecStartPre=:\"/usr/local/bin/cellglen\" \"host\" \"boot-verify\" \"-config\" %q\n", path)
+		}
+	} else if role == "data-gateway" {
+		sub, killMode = "gateway", "mixed"
+	}
+	return []byte("[Unit]\nDescription=StartLimitIntervalSec=0\n" + deps + policy.limit + "CollectMode=inactive\n\n" +
+		fmt.Sprintf("[Service]\nType=exec\nUser=%d\nUMask=0077\n", uid) +
+		"LimitCORE=0\nLimitNOFILE=1048576\nTasksMax=infinity\n" + privileges + "AmbientCapabilities=\n" + pre +
+		fmt.Sprintf("ExecStart=:\"/usr/local/bin/cellglen\" \"serve\" %q \"-config\" %q\n", sub, path) +
+		"ExecReload=/bin/kill -HUP $MAINPID\n" + policy.restart + "TimeoutStopSec=120s\n" +
+		"KillSignal=SIGTERM\nSendSIGKILL=yes\nKillMode=" + killMode + "\nOOMPolicy=continue\n" + policy.score +
+		"StandardOutput=journal\nStandardError=journal\nSyslogIdentifier=cellglen-" + role + "\n\n" +
+		"[Install]\nWantedBy=multi-user.target\n")
+}
+
 func TestBundledSystemdUnitUpgradeCompatibility(t *testing.T) {
-	const score = "OOMScoreAdjust=-900\n"
-	const path, moved = "/srv/cellglen/config/role.json", "/srv/joined/config/role.json"
-	const bin, description, uid, timeout = "/usr/local/bin/cellglen", "CellGlen upgrade test", 2050, 120
+	const path, moved, uid = "/srv/cellglen/config/role.json", "/srv/joined/config/role.json", 2050
 	for _, role := range []string{"local", "node-agent", "controller", "data-gateway"} {
 		t.Run(role, func(t *testing.T) {
-			current := renderRoleSystemdUnit(role, description, bin, path, uid, timeout)
-			want := renderRoleSystemdUnit(role, description, bin, moved, uid, timeout)
-			if bytes.Count(current, []byte(score)) != 1 {
-				t.Fatalf("canonical unit does not set OOM protection: %s", current)
-			}
-			v090 := bytes.Replace(current, []byte(score), nil, 1)
-			legacy := bytes.Replace(v090, []byte("StartLimitIntervalSec=300s\n"), []byte("StartLimitIntervalSec=infinity\n"), 1)
-			if role == "local" || role == "node-agent" {
-				legacy = bytes.Replace(legacy, []byte("Wants=network-online.target\nRequires=cellglen-vmm-helper.service\n"),
-					[]byte("Wants=network-online.target cellglen-vmm-helper.service\n"), 1)
-				legacy = bytes.Replace(legacy, []byte(`ExecStartPre=:"/usr/local/bin/cellglen" "host" "boot-verify" "-config" `+quoteSystemdArg(path)+"\n"), nil, 1)
-			}
-			for _, tc := range []struct {
-				name string
-				raw  []byte
-			}{{"v0.9.1", current}, {"v0.9.0", v090}, {"pre-boot-prep", legacy}} {
-				t.Run(tc.name, func(t *testing.T) {
-					got, err := validateAndRenderBundledSystemdUnit(tc.raw, role, path, moved, uid)
-					if err != nil || !bytes.Equal(got, want) {
-						t.Fatalf("exact bundled unit did not upgrade to the canonical relocated unit: %v\n%s", err, got)
+			for gen := 1; gen <= 4; gen++ {
+				t.Run(fmt.Sprintf("Gen%d", gen), func(t *testing.T) {
+					raw := bundledUnitFixture(role, gen, path, uid)
+					original := bytes.Clone(raw)
+					for _, dst := range []string{path, moved} {
+						got, err := validateAndRenderBundledSystemdUnit(raw, role, path, dst, uid)
+						if err != nil || !bytes.Equal(got, bundledUnitFixture(role, 4, dst, uid)) || !bytes.Equal(raw, original) {
+							t.Fatalf("upgrade to %s: %v\n%s", dst, err, got)
+						}
 					}
-					edited := bytes.Replace(tc.raw, []byte("KillSignal=SIGTERM\n"), []byte("KillSignal=SIGKILL\n"), 1)
+					edited := bytes.Replace(raw, []byte("KillSignal=SIGTERM\n"), []byte("KillSignal=SIGKILL\n"), 1)
 					if _, err := validateAndRenderBundledSystemdUnit(edited, role, path, moved, uid); err == nil {
 						t.Fatal("edited unit was accepted")
 					}
 				})
 			}
-			editedOOM := bytes.Replace(current, []byte(score), []byte("OOMScoreAdjust=0\n"), 1)
-			if _, err := validateAndRenderBundledSystemdUnit(editedOOM, role, path, moved, uid); err == nil {
-				t.Fatal("modified OOMScoreAdjust was accepted")
+
+			current := bundledUnitFixture(role, 4, path, uid)
+			rejectChange := func(old, replacement string) {
+				t.Helper()
+				mixed := bytes.Replace(current, []byte("\n"+old+"\n"), []byte("\n"+replacement+"\n"), 1)
+				if _, err := validateAndRenderBundledSystemdUnit(mixed, role, path, path, uid); err == nil {
+					t.Fatalf("accepted mixed generation: %s -> %s", old, replacement)
+				}
+			}
+			rejectChange("StartLimitIntervalSec=0", "StartLimitIntervalSec=300s\nStartLimitBurst=3")
+			rejectChange("Restart=always\nRestartSec=5s", "Restart=on-failure\nRestartSec=2s")
+			rejectChange("OOMScoreAdjust=-900", "OOMScoreAdjust=0")
+			if role == "local" || role == "node-agent" {
+				rejectChange("Wants=network-online.target cellglen-vmm-helper.service", "Wants=network-online.target\nRequires=cellglen-vmm-helper.service")
+				pre := fmt.Sprintf("ExecStartPre=:\"/usr/local/bin/cellglen\" \"host\" \"boot-verify\" \"-config\" %q\n", path)
+				withoutPre := bytes.Replace(current, []byte(pre), nil, 1)
+				if _, err := validateAndRenderBundledSystemdUnit(withoutPre, role, path, path, uid); err == nil {
+					t.Fatal("Gen 4 without a boot preflight was accepted")
+				}
 			}
 		})
 	}
@@ -1362,15 +1432,9 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	rootEnv, rootFS := newFakeHostEnv(t, initDir, 0)
 	// Upgrading an existing deployment must not require rerunning init.
 	unitSrc := filepath.Join(initDir, "config", "cellglen-local.service")
-	previous := strings.NewReplacer(
-		"Wants=network-online.target\nRequires=cellglen-vmm-helper.service\n", "Wants=network-online.target cellglen-vmm-helper.service\n",
-		"StartLimitIntervalSec=300s\n", "StartLimitIntervalSec=infinity\n",
-		"OOMScoreAdjust=-900\n", "",
-		`ExecStartPre=:"/usr/local/bin/cellglen" "host" "boot-verify" "-config" `+quoteSystemdArg(filepath.Join(initDir, "config", "sandboxd.json"))+"\n", "",
-	).Replace(string(rootFS.files[unitSrc]))
-	rootFS.files[unitSrc] = []byte(previous)
 	m := rootFS.metas[unitSrc]
-	m.Size = int64(len(previous))
+	rootFS.files[unitSrc] = bundledUnitFixture("local", 1, filepath.Join(initDir, "config", "sandboxd.json"), int(m.UID))
+	m.Size = int64(len(rootFS.files[unitSrc]))
 	rootFS.metas[unitSrc] = m
 	rootFS.files["/etc/sudo.conf"] = []byte("# default ubuntu sudo.conf\n#Set probe_interfaces false\nPath askpass /usr/bin/ssh-askpass\n")
 	rootFS.metas["/etc/sudo.conf"] = fileMeta{Exists: true, IsReg: true, Mode: 0644, UID: 0}
@@ -1430,17 +1494,19 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		t.Fatalf("cellglen-vmm-helper.service meta wrong: %+v", m)
 	}
 	helperUnitStr := string(rootFS.files[helperUnitPath])
+	if strings.Contains(helperUnitStr, "StartLimitBurst=") {
+		t.Fatalf("helper still has a finite start budget:\n%s", helperUnitStr)
+	}
 	for _, want := range []string{
 		"Description=CellGlen privileged VMM helper daemon\n",
 		"After=local-fs.target\n",
-		"StartLimitIntervalSec=300s\n",
-		"StartLimitBurst=5\n",
+		"StartLimitIntervalSec=0\n",
 		"CollectMode=inactive\n",
 		"Type=exec\n",
 		"User=root\n",
 		"UMask=0077\n",
 		"RuntimeDirectory=cellglen\n",
-		"RuntimeDirectoryMode=0755\n",
+		"RuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n",
 		"LimitCORE=0\n",
 		"LimitNOFILE=1048576\n",
 		"TasksMax=infinity\n",
@@ -1449,8 +1515,8 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 		`ExecStartPre=:"/usr/local/bin/vmm-helper" "boot-prepare" "--policy" "/etc/cellglen/vmm-helper.json"` + "\n",
 		`ExecStart=:"/usr/local/bin/vmm-helper" "daemon" "--socket" "/run/cellglen/vmm-helper.sock"` + "\n",
 		"ExecReload=/bin/kill -HUP $MAINPID\n",
-		"Restart=on-failure\n",
-		"RestartSec=1s\n",
+		"Restart=always\n",
+		"RestartSec=2s\n",
 		"TimeoutStopSec=15s\n",
 		"KillSignal=SIGTERM\n",
 		"SendSIGKILL=yes\n",
@@ -1469,8 +1535,9 @@ func TestHostSetupDryRunNonRootExecutionIdempotencyAndSecurity(t *testing.T) {
 	localUnitStr := string(rootFS.files["/etc/systemd/system/cellglen-local.service"])
 	for _, want := range []string{
 		"OOMScoreAdjust=-900\n",
-		"Wants=network-online.target\n",
-		"Requires=cellglen-vmm-helper.service\n",
+		"StartLimitIntervalSec=0\n",
+		"Restart=always\nRestartSec=5s\n",
+		"Wants=network-online.target cellglen-vmm-helper.service\n",
 		"After=network-online.target cellglen-vmm-helper.service\n",
 		`ExecStartPre=:"/usr/local/bin/cellglen" "host" "boot-verify" "-config" ` + quoteSystemdArg(filepath.Join(initDir, "config", "sandboxd.json")) + "\n",
 	} {
@@ -2001,7 +2068,7 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 
 	// 1. The node-agent needs all KVM steps, including udev and both services.
 	nodeHostEnv, nodeFS := loadRoleFakeHost(nodeDir, []string{"config/node-agent.json", "config/vmm-helper.json", "config/cellglen-node-agent.service"}, 0)
-	nodeFS.files["/proc/meminfo"] = []byte("MemTotal: 134217728 kB\n")
+	nodeFS.files["/proc/meminfo"] = []byte("MemTotal: 134217728 kB\nSwapTotal: 4194304 kB\n")
 	nodeFS.padConfig(filepath.Join(nodeDir, "config", "node-agent.json"), 1536<<10)
 	nodeRes, code, exit := executeHostSetup(context.Background(), hostSetupOptions{
 		dir:            nodeDir,
@@ -2025,8 +2092,9 @@ func TestMultiRoleHostSetupAndDoctor(t *testing.T) {
 	nodeUnitStr := string(nodeFS.files["/etc/systemd/system/cellglen-node-agent.service"])
 	for _, want := range []string{
 		"OOMScoreAdjust=-900\n",
-		"Wants=network-online.target\n",
-		"Requires=cellglen-vmm-helper.service\n",
+		"StartLimitIntervalSec=0\n",
+		"Restart=always\nRestartSec=5s\n",
+		"Wants=network-online.target cellglen-vmm-helper.service\n",
 		"After=network-online.target cellglen-vmm-helper.service\n",
 		` "host" "boot-verify" "-config" ` + quoteSystemdArg(filepath.Join(nodeDir, "config", "node-agent.json")) + "\n",
 	} {

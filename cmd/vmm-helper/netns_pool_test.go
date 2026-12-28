@@ -810,6 +810,7 @@ func TestDaemonWarmPoolReloadAndShutdown(t *testing.T) {
 	slots := t.TempDir()
 	f := newFakeSlotNetwork()
 	d := newDaemonServer(filepath.Join(shortSocketDir(t), "d.sock"), policyPath, nil)
+	d.peerCred = testDaemonNodePeer
 	d.warmPoolEnabled, d.warmPoolInterval = true, time.Hour
 	d.chownSocket = nil
 	var active atomic.Int32
@@ -827,6 +828,7 @@ func TestDaemonWarmPoolReloadAndShutdown(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
+		h.config.NodeUID = testDaemonNodeUID()
 		remove := h.netOps.deleteNetns
 		h.netOps.deleteNetns = func(n int) error {
 			if n == 3 {

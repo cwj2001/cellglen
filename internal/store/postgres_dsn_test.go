@@ -97,7 +97,7 @@ func TestPostgresDSNIgnoresAmbientEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.User != "operator" || cfg.Password != "" || cfg.Host != "db.example" || cfg.Port != 5432 || cfg.Database != "explicit" || len(cfg.Fallbacks) != 0 || cfg.ConnectTimeout != 0 || cfg.ValidateConnect != nil || cfg.SSLNegotiation != "" {
+	if cfg.User != "operator" || cfg.Password != "" || cfg.Host != "db.example" || cfg.Port != 5432 || cfg.Database != "explicit" || len(cfg.Fallbacks) != 0 || cfg.ConnectTimeout != 10*time.Second || cfg.ValidateConnect != nil || cfg.SSLNegotiation != "" {
 		t.Fatal("ambient environment altered PostgreSQL connection settings")
 	}
 	if len(cfg.RuntimeParams) != 1 || cfg.RuntimeParams["application_name"] != "cellglen-test" {
@@ -105,6 +105,29 @@ func TestPostgresDSNIgnoresAmbientEnvironment(t *testing.T) {
 	}
 	if _, err := ReadPostgresConfig(testDSNFile(t, "host=db.example user=operator password=password-canary sslmode=verify-full")); err == nil || strings.Contains(err.Error(), "password-canary") {
 		t.Fatal("accepted a keyword/value DSN or exposed a password")
+	}
+}
+
+func TestPostgresDSNConnectTimeout(t *testing.T) {
+	t.Setenv("PGCONNECT_TIMEOUT", "60")
+	for _, tc := range []struct {
+		option string
+		want   time.Duration
+	}{
+		{"", 10 * time.Second},
+		{"&connect_timeout=0", 0},
+		{"&connect_timeout=5", 5 * time.Second},
+	} {
+		t.Run(fmt.Sprintf("timeout_%ds", tc.want/time.Second), func(t *testing.T) {
+			path := testDSNFile(t, "postgres://user@127.0.0.1/db?sslmode=disable"+tc.option)
+			cfg, err := ReadPostgresConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.ConnectTimeout != tc.want {
+				t.Fatalf("connect timeout = %s, want %s", cfg.ConnectTimeout, tc.want)
+			}
+		})
 	}
 }
 

@@ -37,6 +37,8 @@ func OpenPostgresFailoverLeaseStore(ctx context.Context, dsnFile, schema, tlsPol
 	pgCfg.RuntimeParams["search_path"] = `"` + normSchema + `"`
 	db := store.OpenRotatingDB(pgCfg, dsnFile, tlsPolicy)
 	store.ConfigurePostgresPool(db, 8, 2)
+	ctx, cancel := store.WithMigrationTimeout(ctx)
+	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("connect PostgreSQL failover leases: %w", err)
@@ -57,14 +59,12 @@ func NewPostgresFailoverLeaseStore(ctx context.Context, db *sql.DB, schema strin
 	if err != nil {
 		return nil, err
 	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-failover-leases:"+schema)
 	if err != nil {
 		return nil, err
 	}
+	defer cancel()
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "cellglen-failover-leases:"+schema); err != nil {
-		return nil, err
-	}
 	if _, err := tx.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS "`+schema+`"`); err != nil {
 		return nil, err
 	}

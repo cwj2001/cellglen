@@ -9,6 +9,9 @@ import (
 	"io"
 )
 
+// HelperPingVerb checks daemon liveness without invoking a lifecycle operation.
+const HelperPingVerb = "ping"
+
 // HelperStatsVerb is a daemon-only, read-only RPC without arguments or input.
 const HelperStatsVerb = "stats"
 

@@ -37,22 +37,22 @@ func systemdCommand(args ...string) string {
 func (s systemdUnitSpec) render() []byte {
 	var unit strings.Builder
 	unit.WriteString("[Unit]\nDescription=" + s.description + "\n")
-	burst, restart := "3", "2s"
+	restart := "5s"
 	if s.helper {
 		unit.WriteString("After=local-fs.target\n")
-		burst, restart = "5", "1s"
+		restart = "2s"
 	} else {
-		unit.WriteString("Wants=network-online.target\n")
+		wants := "network-online.target"
 		if s.needsHelper {
-			unit.WriteString("Requires=" + vmmHelperSystemdUnitName + "\nAfter=network-online.target " + vmmHelperSystemdUnitName + "\n")
-		} else {
-			unit.WriteString("After=network-online.target\n")
+			// Order boot preparation without stopping a running node on helper restart.
+			wants += " " + vmmHelperSystemdUnitName
 		}
+		unit.WriteString("Wants=" + wants + "\nAfter=" + wants + "\n")
 	}
-	unit.WriteString("StartLimitIntervalSec=300s\nStartLimitBurst=" + burst + "\nCollectMode=inactive\n\n" +
+	unit.WriteString("StartLimitIntervalSec=0\nCollectMode=inactive\n\n" +
 		"[Service]\nType=exec\nUser=" + s.user + "\nUMask=0077\n")
 	if s.helper {
-		unit.WriteString("RuntimeDirectory=cellglen\nRuntimeDirectoryMode=0755\n")
+		unit.WriteString("RuntimeDirectory=cellglen\nRuntimeDirectoryMode=0755\nRuntimeDirectoryPreserve=yes\n")
 	}
 	unit.WriteString("LimitCORE=0\nLimitNOFILE=1048576\nTasksMax=infinity\n")
 	if s.helper || s.needsHelper {
@@ -65,7 +65,7 @@ func (s systemdUnitSpec) render() []byte {
 		unit.WriteString("ExecStartPre=" + systemdCommand(s.pre...) + "\n")
 	}
 	unit.WriteString("ExecStart=" + systemdCommand(s.start...) + "\n" + systemdHUPReload +
-		"Restart=on-failure\nRestartSec=" + restart + "\nTimeoutStopSec=" + strconv.Itoa(s.stopSeconds) + "s\n" +
+		"Restart=always\nRestartSec=" + restart + "\nTimeoutStopSec=" + strconv.Itoa(s.stopSeconds) + "s\n" +
 		"KillSignal=SIGTERM\nSendSIGKILL=yes\nKillMode=" + s.killMode + "\nOOMPolicy=continue\n" + systemdOOMScoreAdjust +
 		"StandardOutput=journal\nStandardError=journal\nSyslogIdentifier=" + s.name + "\n\n" +
 		"[Install]\nWantedBy=multi-user.target\n")

@@ -20,9 +20,6 @@ import (
 )
 
 func TestDaemonStatsRPC(t *testing.T) {
-	if os.Getegid() == 0 {
-		t.Skip("daemon peer authentication requires a nonzero GID")
-	}
 	policyPath := filepath.Join(t.TempDir(), "policy.json")
 	atomicWriteFile(t, policyPath, []byte("allowed"))
 	slots := t.TempDir()
@@ -41,7 +38,7 @@ func TestDaemonStatsRPC(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		uid := os.Geteuid()
+		uid := testDaemonNodeUID()
 		if string(data) != "allowed" {
 			uid++
 		}
@@ -119,9 +116,6 @@ func TestDaemonStatsRPC(t *testing.T) {
 }
 
 func TestDaemonStatsAdmission(t *testing.T) {
-	if os.Getegid() == 0 {
-		t.Skip("daemon peer authentication requires a nonzero GID")
-	}
 	policyPath := filepath.Join(t.TempDir(), "policy.json")
 	atomicWriteFile(t, policyPath, []byte("allowed"))
 	slots := t.TempDir()
@@ -135,7 +129,7 @@ func TestDaemonStatsAdmission(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return &authority{slots: files, config: testDaemonConfig(os.Geteuid()), slotFileCheck: allowSlotFile}, nil
+		return &authority{slots: files, config: testDaemonConfig(testDaemonNodeUID()), slotFileCheck: allowSlotFile}, nil
 	}
 	entered := make(chan chan struct{})
 	stop := make(chan struct{})

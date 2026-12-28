@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -44,22 +46,81 @@ func (e *policyFileEngine) PlanEgress(_ context.Context, _ string, r egress.Requ
 	return egress.Resolve(cfg.BoundCeiling(top), r)
 }
 
+func testPolicyFile(t *testing.T, h *harness) (*policyFileEngine, *firecracker.JailConfig, func()) {
+	t.Helper()
+	e := &policyFileEngine{admissionPeerEngine{h.engine}, filepath.Join(t.TempDir(), "vmm-helper.json"), []netip.Addr{netip.MustParseAddr("192.0.2.1")}}
+	c := &firecracker.JailConfig{Home: h.cfg.Worker.Home, UIDBase: 2000000, Slots: 10, NodeUID: 1004, StateDir: "/run/cellglen-vmm", CgroupRoot: "/sys/fs/cgroup/node", Kernel: "/opt/kernel", Firecracker: "/opt/firecracker", MaxCaptureMiB: 64,
+		ControlAddresses: []netip.Addr{netip.MustParseAddr("192.0.2.100")},
+		Egress:           egress.Ceiling{Version: 1, Mode: egress.Allowlist, Rules: []egress.Rule{{CIDR: netip.MustParsePrefix("203.0.113.8/32"), Protocol: egress.TCP, Ports: []egress.PortRange{{443, 443}}}}}}
+	return e, c, func() {
+		t.Helper()
+		data, err := json.Marshal(c)
+		mustOK(t, err)
+		mustOK(t, os.WriteFile(e.path+".next", data, 0600))
+		mustOK(t, os.Rename(e.path+".next", e.path))
+	}
+}
+
+type delayedTransitionEngine struct {
+	*policyFileEngine
+	ctx  context.Context
+	gate atomic.Pointer[stampedeStage]
+}
+
+func (e *delayedTransitionEngine) EgressPolicy() (firecracker.JailConfig, []netip.Addr, error) {
+	if gate := e.gate.Load(); gate != nil {
+		if err := gate.enter(e.ctx, "inventory"); err != nil {
+			return firecracker.JailConfig{}, nil, err
+		}
+	}
+	return e.policyFileEngine.EgressPolicy()
+}
+
+func TestEgressForegroundTransitionDoesNotBlockInstanceReads(t *testing.T) {
+	h := peerAdmissionHarness(t)
+	engine, policy, publish := testPolicyFile(t, h)
+	publish()
+	ctx := t.Context()
+	e := &delayedTransitionEngine{policyFileEngine: engine, ctx: ctx}
+	a, err := New(h.cfg, e, h.resources)
+	mustOK(t, err)
+	h.agent = a
+	first, err := a.Create(ctx, h.request())
+	mustOK(t, err)
+
+	// The planner still resolves through the real file. Stall only the
+	// additional inventory used to prove a monotonic transition.
+	policy.Egress.Rules[0].CIDR = netip.MustParsePrefix("203.0.113.0/24")
+	publish()
+	gate := newStampedeStage()
+	release := sync.OnceFunc(func() { close(gate.resume) })
+	defer release()
+	e.gate.Store(gate)
+	done := make(chan error, 1)
+	req := h.request()
+	go func() {
+		_, err := a.Create(ctx, req)
+		done <- err
+	}()
+	awaitFenceEvent(t, gate.entered, "foreground policy inventory")
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		if got, err := a.Instance(ctx, first.ID); err != nil || got.ID != first.ID {
+			t.Errorf("existing instance unavailable during transition: %v", err)
+		}
+	}()
+	awaitFenceEvent(t, read, "instance read during policy inventory")
+	release()
+	mustOK(t, <-done)
+}
+
 func TestLiveEgressCustodyTransitions(t *testing.T) {
 	for _, change := range []string{"narrow", "protect granted IP", "changed host", "missing evidence", "corrupt evidence", "corrupt custody", "unverified digest"} {
 		t.Run(change, func(t *testing.T) {
 			h := peerAdmissionHarness(t)
 			h.cfg.MaxInstances = 8
-			e := &policyFileEngine{admissionPeerEngine{h.engine}, filepath.Join(t.TempDir(), "vmm-helper.json"), []netip.Addr{netip.MustParseAddr("192.0.2.1")}}
-			c := firecracker.JailConfig{Home: h.cfg.Worker.Home, UIDBase: 2000000, Slots: 10, NodeUID: 1004, StateDir: "/run/cellglen-vmm", CgroupRoot: "/sys/fs/cgroup/node", Kernel: "/opt/kernel", Firecracker: "/opt/firecracker", MaxCaptureMiB: 64,
-				ControlAddresses: []netip.Addr{netip.MustParseAddr("192.0.2.100")},
-				Egress:           egress.Ceiling{Version: 1, Mode: egress.Allowlist, Rules: []egress.Rule{{CIDR: netip.MustParsePrefix("203.0.113.8/32"), Protocol: egress.TCP, Ports: []egress.PortRange{{443, 443}}}}}}
-			publish := func() {
-				t.Helper()
-				data, err := json.Marshal(c)
-				mustOK(t, err)
-				mustOK(t, os.WriteFile(e.path+".next", data, 0600))
-				mustOK(t, os.Rename(e.path+".next", e.path))
-			}
+			e, c, publish := testPolicyFile(t, h)
 			open := func() {
 				t.Helper()
 				var err error
@@ -120,8 +181,9 @@ func TestLiveEgressCustodyTransitions(t *testing.T) {
 			}
 			publish()
 			if change == "unverified digest" {
+				evidence := readEgressPolicy(e)
 				h.agent.mu.Lock()
-				err := h.agent.acceptEgressCeilingLocked(strings.Repeat("f", 64))
+				err := h.agent.acceptEgressCeilingWithEvidenceLocked(strings.Repeat("f", 64), evidence)
 				h.agent.mu.Unlock()
 				mustOK(t, err)
 			}

@@ -428,11 +428,11 @@ func (a *Agent) runAsync(ctx context.Context, job *asyncCreate, start *sandboxSt
 	if a.closed || a.selfFenced.Load() || a.directPeer != nil && !a.queuedPortsAllowedLocked(i) || a.egressIntegrityFencedLocked(i.ID) {
 		start.cancel()
 	}
+	a.addForegroundCreateLocked(1)
 	a.mu.Unlock()
 
 	defer egressbroker.ClearDynamicRoutes(job.credentials)
-	a.foregroundCreates.Add(1)
-	defer a.foregroundCreates.Add(-1)
+	defer a.finishForegroundCreate()
 	i.State = "starting"
 	q.brokerAdmission = job.brokerAdmission
 	out := a.runAdmitted(ctx, q, i, job.snapshot, admittedOperation{

@@ -104,7 +104,7 @@ func TestCeilingChangeFencesAdmissionButPreservesAcceptedWork(t *testing.T) {
 	var original []byte
 	mustOK(t, h.agent.journal.db.QueryRow("SELECT value FROM authority WHERE key='egressCustody'").Scan(&original))
 	h.agent.mu.Lock()
-	err = h.agent.acceptEgressCeilingLocked(strings.Repeat("f", 64))
+	err = h.agent.acceptEgressCeilingWithEvidenceLocked(strings.Repeat("f", 64), nil)
 	reason, slots := h.agent.egressAdmissionFence, h.agent.placementSlotsLocked()
 	h.agent.mu.Unlock()
 	mustOK(t, err)
@@ -126,7 +126,7 @@ func TestCeilingChangeFencesAdmissionButPreservesAcceptedWork(t *testing.T) {
 	}
 	mustOK(t, h.client.Remove(ctx, instance.ID))
 	h.agent.mu.Lock()
-	err = h.agent.acceptEgressCeilingLocked(strings.Repeat("f", 64))
+	err = h.agent.acceptEgressCeilingWithEvidenceLocked(strings.Repeat("f", 64), nil)
 	reason = h.agent.egressAdmissionFence
 	h.agent.mu.Unlock()
 	mustOK(t, err)
@@ -144,7 +144,7 @@ func TestRetainedCapturePreventsCeilingCustodyChange(t *testing.T) {
 	mustOK(t, err)
 	mustOK(t, h.client.Remove(ctx, instance.ID))
 	h.agent.mu.Lock()
-	err = h.agent.acceptEgressCeilingLocked(strings.Repeat("e", 64))
+	err = h.agent.acceptEgressCeilingWithEvidenceLocked(strings.Repeat("e", 64), nil)
 	reason := h.agent.egressAdmissionFence
 	h.agent.mu.Unlock()
 	mustOK(t, err)
@@ -189,5 +189,35 @@ func TestAuditPersistenceFailureDoesNotDowngradeAcceptedExecution(t *testing.T) 
 	h.engine.mu.Unlock()
 	if !running {
 		t.Fatal("audit failure removed an existing guest")
+	}
+}
+
+func TestStaleForegroundPlanCannotClearNewerDrainFence(t *testing.T) {
+	h := recoveryHarness(t)
+	ctx := context.Background()
+	_, err := h.client.Create(ctx, h.request())
+	mustOK(t, err)
+
+	h.agent.mu.Lock()
+	staleGen := h.agent.egressCeilingGen
+	saved, err := readEgressCustody(h.agent.journal.reader())
+	mustOK(t, err)
+	// Concurrent Create B observes an incompatible ceiling C2 and sets the drain fence
+	// while retaining C1 in SQLite.
+	mustOK(t, h.agent.acceptEgressCeilingWithEvidenceLocked(strings.Repeat("f", 64), nil))
+	if h.agent.egressAdmissionFence != "egress_ceiling_changed_requires_drain" {
+		h.agent.mu.Unlock()
+		t.Fatalf("expected drain fence, got %q", h.agent.egressAdmissionFence)
+	}
+	// Stale Create A re-enters with its older C1 plan and older ceilingGen:
+	// it must be rejected and MUST NOT clear the newer drain fence.
+	err = h.agent.checkAdmissionCeilingLocked(saved.CeilingDigest, staleGen, saved, nil)
+	fenceAfter := h.agent.egressAdmissionFence
+	h.agent.mu.Unlock()
+	if err == nil {
+		t.Fatal("stale foreground plan was accepted across a newer drain fence")
+	}
+	if fenceAfter != "egress_ceiling_changed_requires_drain" {
+		t.Fatalf("stale foreground plan cleared newer drain fence: got %q", fenceAfter)
 	}
 }

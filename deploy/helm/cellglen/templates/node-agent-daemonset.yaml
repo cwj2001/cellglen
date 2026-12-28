@@ -102,6 +102,20 @@ spec:
             periodSeconds: 1
             timeoutSeconds: 2
             failureThreshold: 30
+          {{- /* --reuse-values can omit the new chart's probe defaults. */}}
+          {{- $liveness := $n.vmmHelper.sidecar.livenessProbe | default dict }}
+          {{- if or (not (hasKey $liveness "enabled")) $liveness.enabled }}
+          livenessProbe:
+            exec:
+              command:
+                - {{ $n.worker.helper | quote }}
+                - socket-check
+                - {{ printf "--socket=%s" $n.vmmHelper.socketPath | quote }}
+                - --ping
+            periodSeconds: {{ $liveness.periodSeconds | default 10 }}
+            timeoutSeconds: {{ $liveness.timeoutSeconds | default 2 }}
+            failureThreshold: {{ $liveness.failureThreshold | default 3 }}
+          {{- end }}
           securityContext:
             runAsNonRoot: false
             runAsUser: 0

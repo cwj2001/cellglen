@@ -33,7 +33,7 @@ func auditAuthority(t *testing.T) (*authority, state, []egress.RuleIdentity) {
 		Generation: 1, PolicyDigest: digest, PlanDigest: digest, EnforcementDigest: digest,
 	}}
 	rules := []egress.RuleIdentity{{Number: 0, ID: "terminal-deny", Class: "deny"}, {Number: 1, ID: digest, Class: "broker"}}
-	h := &authority{config: testDaemonConfig(os.Geteuid()), slots: slots, bootID: s.Receipt.BootID, gid: os.Getegid(), slotFileCheck: allowSlotFile}
+	h := &authority{config: testDaemonConfig(testDaemonNodeUID()), slots: slots, bootID: s.Receipt.BootID, gid: os.Getegid(), slotFileCheck: allowSlotFile}
 	t.Cleanup(h.close)
 	h.inspectNet = func(got state) ([]netip.Addr, egress.RulesetPlan, error) {
 		if got.Receipt != s.Receipt {
@@ -56,9 +56,6 @@ func writeAuditState(t *testing.T, h *authority, s state) {
 
 func startAuditDaemon(t *testing.T, h *authority) string {
 	t.Helper()
-	if os.Getegid() == 0 {
-		t.Skip("daemon rejects all peers with GID zero")
-	}
 	policy := filepath.Join(t.TempDir(), "policy.json")
 	atomicWriteFile(t, policy, []byte(`{}`))
 	srv := newDaemonServer(filepath.Join(shortSocketDir(t), "audit.sock"), policy, nil)

@@ -13,7 +13,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/store"
 )
 
-func (s *Server) newDay2Ops() (*Day2OpsHandler, error) {
+func (s *Server) newDay2Ops(ctx context.Context) (*Day2OpsHandler, error) {
 	evictor, err := NewNodeDrainEvictor(NodeDrainEvictorConfig{
 		Backend: NodeAgentDrainBackend{ResolveNode: s.router.drainingOwner},
 		IsNodeDraining: func(ctx context.Context, id string) (bool, error) {
@@ -30,7 +30,7 @@ func (s *Server) newDay2Ops() (*Day2OpsHandler, error) {
 	}
 	var events observability.ClusterEventStore
 	if db := s.policy.db.PostgresDB(); db != nil {
-		events, err = NewPostgresClusterEventStore(context.Background(), db, s.cfg.PostgresSchema)
+		events, err = NewPostgresClusterEventStore(ctx, db, s.cfg.PostgresSchema)
 		if err != nil {
 			return nil, fmt.Errorf("initialize cluster events: %w", err)
 		}

@@ -33,16 +33,12 @@ func NewPostgresClusterEventStore(ctx context.Context, db *sql.DB, schema string
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, pgClusterEventTimeout)
-	defer cancel()
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-cluster-events:"+schema)
 	if err != nil {
 		return nil, safePGClusterEventError(err)
 	}
+	defer cancel()
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "cellglen-cluster-events:"+schema); err != nil {
-		return nil, safePGClusterEventError(err)
-	}
 	namespace := `"` + schema + `"`
 	table := namespace + `.cellglen_cluster_events`
 	seq := namespace + `.cellglen_cluster_events_seq`

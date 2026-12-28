@@ -119,7 +119,10 @@ func TestChangedCeilingAndSlotAuditFailureDoNotAbortExistingAuthority(t *testing
 	reopened, err := New(h.cfg, engine, h.resources)
 	mustOK(t, err)
 	defer reopened.Close()
-	if reopened.egressAdmissionFence != "egress_ceiling_changed_requires_drain" {
+	reopened.mu.Lock()
+	reason := reopened.egressAdmissionFence
+	reopened.mu.Unlock()
+	if reason != "egress_ceiling_changed_requires_drain" {
 		t.Fatal("changed ceiling did not fence new admission")
 	}
 	current, err := reopened.Instance(ctx, original.ID)

@@ -34,29 +34,41 @@ type healthProbes struct {
 	pg    func(context.Context) error
 }
 
+func (status readinessStatus) controllerUnavailable() bool {
+	return status.Reason == readinessShuttingDown || status.Reason == readinessTCPListenerFailed
+}
+
 func (p healthProbes) ready(w http.ResponseWriter, r *http.Request) {
 	// Preserve the existing readiness/admission distinction: a drained node
 	// can still serve existing sandboxes. Only the database is excludable.
 	status := p.nodes()
-	if status.Reason == "shutting_down" {
+	if status.controllerUnavailable() {
 		writeJSON(w, http.StatusServiceUnavailable, status)
 		return
 	}
 	q := r.URL.Query()
+	ping := p.pg != nil && !slices.Contains(q["exclude"], "pg")
+	var pgErr error
+	if ping {
+		ctx, cancel := context.WithTimeout(r.Context(), observationTimeout)
+		pgErr = p.pg(ctx)
+		cancel()
+		// A probe already in flight must not mask a listener failure or shutdown.
+		status = p.nodes()
+		if status.controllerUnavailable() {
+			writeJSON(w, http.StatusServiceUnavailable, status)
+			return
+		}
+	}
 	var checks map[string]bool
 	if q.Has("verbose") {
 		checks = map[string]bool{"nodes": status.Ready}
+		if ping {
+			checks["pg"] = pgErr == nil
+		}
 	}
-	if p.pg != nil && !slices.Contains(q["exclude"], "pg") {
-		ctx, cancel := context.WithTimeout(r.Context(), observationTimeout)
-		err := p.pg(ctx)
-		cancel()
-		if checks != nil {
-			checks["pg"] = err == nil
-		}
-		if err != nil && status.Ready {
-			status.Ready, status.Admitting, status.Reason = false, false, "pg_unavailable"
-		}
+	if pgErr != nil && status.Ready {
+		status.Ready, status.Admitting, status.Reason = false, false, "pg_unavailable"
 	}
 	code := http.StatusOK
 	if !status.Ready {

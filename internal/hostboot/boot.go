@@ -72,39 +72,57 @@ func (c Config) validate(pageSize uint64) error {
 	return nil
 }
 
-// ReadMemTotal reads the kernel's MemTotal in bytes, rejecting an unknown total
-// rather than letting failed discovery look like a small development host.
-func ReadMemTotal(readFile func(string) ([]byte, error)) (uint64, error) {
+// ReadMemInfo reads physical RAM and swap in bytes. Kernels built without
+// swap support can omit SwapTotal, but a missing MemTotal is never safe.
+func ReadMemInfo(readFile func(string) ([]byte, error)) (memTotalBytes, swapTotalBytes uint64, err error) {
 	const path = "/proc/meminfo"
 	raw, err := readFile(path)
 	if err != nil {
-		return 0, fmt.Errorf("read %s: %w", path, err)
+		return 0, 0, fmt.Errorf("read %s: %w", path, err)
 	}
-	var total uint64
+	var sawSwap bool
 	for line := range bytes.Lines(raw) {
-		value, ok := bytes.CutPrefix(line, []byte("MemTotal:"))
+		name, value, ok := bytes.Cut(line, []byte(":"))
 		if !ok {
 			continue
 		}
+		swap := bytes.Equal(name, []byte("SwapTotal"))
+		if !swap && !bytes.Equal(name, []byte("MemTotal")) {
+			continue
+		}
+		if swap && sawSwap || !swap && memTotalBytes != 0 {
+			return 0, 0, fmt.Errorf("duplicate %s in %s", name, path)
+		}
 		fields := bytes.Fields(value)
-		if total != 0 || len(fields) != 2 || !bytes.Equal(fields[1], []byte("kB")) {
-			return 0, errors.New("invalid MemTotal in /proc/meminfo")
+		if len(fields) != 2 || !bytes.Equal(fields[1], []byte("kB")) {
+			return 0, 0, fmt.Errorf("invalid %s in %s", name, path)
 		}
 		kb, err := strconv.ParseUint(string(fields[0]), 10, 64)
-		if err != nil || kb == 0 || kb > math.MaxUint64/1024 {
-			return 0, errors.New("invalid MemTotal in /proc/meminfo")
+		if err != nil || kb > math.MaxUint64/1024 || (!swap && kb == 0) {
+			return 0, 0, fmt.Errorf("invalid %s in %s", name, path)
 		}
-		total = kb * 1024
+		if swap {
+			sawSwap = true
+			swapTotalBytes = kb * 1024
+		} else {
+			memTotalBytes = kb * 1024
+		}
 	}
-	if total == 0 {
-		return 0, errors.New("missing MemTotal in /proc/meminfo")
+	if memTotalBytes == 0 {
+		return 0, 0, errors.New("missing MemTotal in /proc/meminfo")
 	}
-	return total, nil
+	return memTotalBytes, swapTotalBytes, nil
+}
+
+// ReadMemTotal returns the kernel's MemTotal in bytes.
+func ReadMemTotal(readFile func(string) ([]byte, error)) (uint64, error) {
+	total, _, err := ReadMemInfo(readFile)
+	return total, err
 }
 
 // ComputeNodeParentMemoryLimits reserves physical host headroom before sizing
 // the workload cgroup. Small development hosts retain their existing limits.
-func ComputeNodeParentMemoryLimits(memTotalBytes, memoryPoolBytes, pageSize uint64) (maxBytes, highBytes uint64) {
+func ComputeNodeParentMemoryLimits(memTotalBytes, swapTotalBytes, memoryPoolBytes, pageSize uint64) (maxBytes, highBytes uint64) {
 	sentinel := unlimitedMemoryBytes(pageSize)
 	if memTotalBytes < 5<<30 || sentinel <= pageSize {
 		return 0, 0
@@ -117,6 +135,10 @@ func ComputeNodeParentMemoryLimits(memTotalBytes, memoryPoolBytes, pageSize uint
 	maxBytes = min(memTotalBytes-reserve, sentinel-pageSize) / pageSize * pageSize
 	if maxBytes < 256<<20 {
 		return 0, 0
+	}
+	// Without swap, reclaim at a shared high threshold can stall every VM.
+	if swapTotalBytes == 0 {
+		return maxBytes, 0
 	}
 	highTarget := max(memoryPoolBytes, percent(maxBytes, 95))
 	highBytes = min(maxBytes-(256<<20), highTarget) / pageSize * pageSize
@@ -327,6 +349,12 @@ func CheckKVM(requireAccess bool) error {
 
 // Verify never writes files or changes kernel state.
 func Verify(c firecracker.JailConfig, uid int) error {
+	return VerifyWithConfig(c, uid, ConfigPath)
+}
+
+// VerifyWithConfig checks delegation and the installed boot limits without
+// changing kernel state. A previous delegation can outlive a failed preparation.
+func VerifyWithConfig(c firecracker.JailConfig, uid int, bootConfigPath string) error {
 	if uid <= 0 || uid != c.NodeUID {
 		return errors.New("boot verification must run as the configured node UID")
 	}
@@ -350,7 +378,7 @@ func Verify(c firecracker.JailConfig, uid int) error {
 		return err
 	}
 	defer parent.Close()
-	cg, _, err := directoryAt(parent, filepath.Base(c.CgroupRoot), unix.O_PATH, false, 0)
+	cg, _, err := directoryAt(parent, filepath.Base(c.CgroupRoot), unix.O_RDONLY, false, 0)
 	if err != nil {
 		return err
 	}
@@ -361,7 +389,7 @@ func Verify(c firecracker.JailConfig, uid int) error {
 	if st, err := stat(cg); err != nil || !protected(st, uint32(uid)) {
 		return fmt.Errorf("%s must be delegated to node UID %d", c.CgroupRoot, uid)
 	}
-	return nil
+	return controlsAt(cg).verifyInstalledLimits(bootConfigPath, ReadConfig)
 }
 
 func fdPath(f *os.File) string { return fmt.Sprintf("/proc/self/fd/%d", f.Fd()) }
@@ -581,18 +609,80 @@ func (fs cgroupControls) enableControllers(requireMemory bool) (changed, memoryA
 	return changed, memoryActive, nil
 }
 
+func (fs cgroupControls) verifyValue(name, want string) error {
+	got, err := fs.read(name)
+	if err != nil {
+		return fmt.Errorf("%s: expected %q: %w", name, want, err)
+	}
+	if got != want {
+		return fmt.Errorf("%s: wanted %q, got %q", name, want, got)
+	}
+	return nil
+}
+
 func (fs cgroupControls) writeVerified(name, value string) (bool, error) {
 	if err := fs.write(name, value); err != nil {
 		return false, fmt.Errorf("write %s: %w", name, err)
 	}
-	got, err := fs.read(name)
-	if err != nil {
-		return true, fmt.Errorf("read back %s after writing %q: %w", name, value, err)
-	}
-	if got != value {
-		return true, fmt.Errorf("read back %s: wanted %q, got %q", name, value, got)
+	if err := fs.verifyValue(name, value); err != nil {
+		return true, fmt.Errorf("read back %w", err)
 	}
 	return true, nil
+}
+
+func (c Config) cpuMax() string {
+	return fmt.Sprintf("%d %d", c.ParentQuotaUS, c.PeriodUS)
+}
+
+func (c Config) managesMemory() bool {
+	return c.ParentMemoryUnlimited || c.ParentMemoryMaxBytes != 0
+}
+
+// For managed limits, zero means clear a previously installed finite value.
+func memoryLimitValue(bytes uint64) string {
+	if bytes == 0 {
+		return "max"
+	}
+	return strconv.FormatUint(bytes, 10)
+}
+
+func (fs cgroupControls) verifyInstalledLimits(path string, readConfig func(string) (Config, error)) error {
+	c, err := readConfig(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil // Hosts provisioned before boot configuration was persisted.
+	}
+	if err != nil {
+		return fmt.Errorf("read host boot config: %w", err)
+	}
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if err := fs.verifyValue("cpu.max", c.cpuMax()); err != nil {
+		return err
+	}
+	controllers, err := fs.read("cgroup.controllers")
+	if err != nil {
+		return fmt.Errorf("read cgroup.controllers: %w", err)
+	}
+	memoryActive := containsController(controllers, "memory")
+	if !memoryActive && c.ParentMemoryMaxBytes != 0 {
+		return errors.New("memory controller is unavailable")
+	}
+	if err := fs.verifyValue("memory.oom.group", "0"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if !c.managesMemory() {
+		return nil
+	}
+	if err := fs.verifyValue("memory.max", memoryLimitValue(c.ParentMemoryMaxBytes)); err != nil {
+		// Explicit opt-out needs no memory controls on a CPU-only hierarchy.
+		// If memory.max is exposed, both limits must actually be unlimited.
+		if !memoryActive && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return fs.verifyValue("memory.high", memoryLimitValue(c.ParentMemoryHighBytes))
 }
 
 func (fs cgroupControls) checkLiveMemoryReduction(currentMax string, newMax uint64) error {
@@ -623,11 +713,8 @@ func (fs cgroupControls) checkLiveMemoryReduction(currentMax string, newMax uint
 
 func (fs cgroupControls) prepareMemory(c Config, memoryActive bool, opts PrepareCgroupOptions) (changed bool, err error) {
 	var maxValue, oldMax string
-	if memoryActive && (c.ParentMemoryUnlimited || c.ParentMemoryMaxBytes != 0) {
-		maxValue = "max"
-		if !c.ParentMemoryUnlimited {
-			maxValue = strconv.FormatUint(c.ParentMemoryMaxBytes, 10)
-		}
+	if memoryActive && c.managesMemory() {
+		maxValue = memoryLimitValue(c.ParentMemoryMaxBytes)
 		oldMax, err = fs.read("memory.max")
 		if err != nil {
 			return false, fmt.Errorf("read memory.max: %w", err)
@@ -660,13 +747,7 @@ func (fs cgroupControls) prepareMemory(c Config, memoryActive bool, opts Prepare
 			return changed, err
 		}
 	}
-	if c.ParentMemoryHighBytes == 0 && !c.ParentMemoryUnlimited {
-		return changed, nil
-	}
-	highValue := "max"
-	if !c.ParentMemoryUnlimited {
-		highValue = strconv.FormatUint(c.ParentMemoryHighBytes, 10)
-	}
+	highValue := memoryLimitValue(c.ParentMemoryHighBytes)
 	oldHigh, err := fs.read("memory.high")
 	if err != nil {
 		return changed, fmt.Errorf("read memory.high: %w", err)
@@ -722,7 +803,7 @@ func PrepareCgroupWithOptions(path string, nodeUID, nodeGID int, c Config, opts 
 			if err != nil {
 				return changed, fmt.Errorf("configure workload memory in %s: %w", dir.Name(), err)
 			}
-			maxLine := fmt.Sprintf("%d %d", c.ParentQuotaUS, c.PeriodUS)
+			maxLine := c.cpuMax()
 			old, err := controls.read("cpu.max")
 			if err != nil {
 				return changed, err

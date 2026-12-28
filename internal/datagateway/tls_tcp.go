@@ -15,6 +15,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
+	"golang.org/x/sys/unix"
 )
 
 // ServeTCPTLSListener owns listener. The owner, not this TLS terminator,
@@ -37,6 +38,12 @@ func (h Handler) ServeTCPTLSListener(ctx context.Context, listener net.Listener,
 // ServeDynamicTCPTLSListener reads the current domain at ClientHello time.
 // An unpublished domain rejects the handshake without stopping the listener.
 func (h Handler) ServeDynamicTCPTLSListener(ctx context.Context, listener net.Listener, domain func() string, cert *core.CertReloader) error {
+	return h.ServeDynamicTCPTLSListenerWithFatalHook(ctx, listener, domain, cert, nil)
+}
+
+// ServeDynamicTCPTLSListenerWithFatalHook reports a terminal Accept failure
+// before tearing down accepted clients. onFatal runs on the serving goroutine.
+func (h Handler) ServeDynamicTCPTLSListenerWithFatalHook(ctx context.Context, listener net.Listener, domain func() string, cert *core.CertReloader, onFatal func(error)) error {
 	defer listener.Close()
 	if domain == nil || cert == nil || h.invalid || h.tunnels == nil {
 		return errors.New("invalid TCP TLS listener configuration")
@@ -63,14 +70,41 @@ func (h Handler) ServeDynamicTCPTLSListener(ctx context.Context, listener net.Li
 	// Handshakes have their own bound; an unauthenticated slow client must
 	// not hold one of the shared application tunnel permits.
 	handshakes := make(chan struct{}, 128)
+	const initialDelay = 5 * time.Millisecond
+	delay := initialDelay
+	var retry *time.Timer
+	defer func() {
+		if retry != nil {
+			retry.Stop()
+		}
+	}()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			return errors.New("gateway TCP TLS listener stopped")
+			if transientTCPAccept(err) {
+				if retry == nil {
+					retry = time.NewTimer(delay)
+				} else {
+					retry.Reset(delay)
+				}
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-retry.C:
+				}
+				delay = min(2*delay, time.Second)
+				continue
+			}
+			termErr := errors.New("gateway TCP TLS listener stopped")
+			if onFatal != nil {
+				onFatal(termErr)
+			}
+			return termErr
 		}
+		delay = initialDelay
 		select {
 		case handshakes <- struct{}{}:
 			clients.Go(func() {
@@ -95,6 +129,17 @@ func (h Handler) ServeDynamicTCPTLSListener(ctx context.Context, listener net.Li
 			conn.Close()
 		}
 	}
+}
+
+func transientTCPAccept(err error) bool {
+	var timeout interface{ Timeout() bool }
+	var temporary interface{ Temporary() bool }
+	return errors.As(err, &timeout) && timeout.Timeout() ||
+		errors.As(err, &temporary) && temporary.Temporary() ||
+		errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) ||
+		errors.Is(err, unix.ECONNABORTED) || errors.Is(err, unix.ECONNRESET) ||
+		errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) ||
+		errors.Is(err, unix.ENOBUFS) || errors.Is(err, unix.ENOMEM)
 }
 
 func (h Handler) handshakeTCP(ctx context.Context, conn net.Conn, domain func() string, config *tls.Config) (*tls.Conn, guestproxy.TCPSNIAuth, DataTarget, error) {

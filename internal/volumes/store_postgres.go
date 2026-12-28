@@ -3,6 +3,9 @@ package volumes
 import (
 	"context"
 	"database/sql"
+	"errors"
+
+	"github.com/cwj2001/cellglen/internal/store/pgmigration"
 )
 
 // PostgresStore serializes lease changes on the parent volume row.
@@ -54,25 +57,42 @@ func NewPostgresStore(ctx context.Context, db *sql.DB) (*PostgresStore, error) {
 
 func openPostgresStore(ctx context.Context, db *sql.DB, ownsDB bool) (*PostgresStore, error) {
 	s := &PostgresStore{sqlStore{db: db, catalog: "volume_catalog", postgres: true, ownsDB: ownsDB}}
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		// current_schema() is NULL on first use of a new, single-schema search_path.
-		var schema string
-		if err := tx.QueryRowContext(ctx, `SELECT quote_ident(COALESCE(current_schema()::text,
- (parse_ident(current_setting('search_path')))[1]))`).Scan(&schema); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "cellglen-volumes:"+schema); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+schema); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, postgresSchema)
-		return err
-	})
-	if err != nil {
+	if err := migratePostgresStore(ctx, db); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
 	return s, nil
+}
+
+func migratePostgresStore(ctx context.Context, db *sql.DB) error {
+	ctx, stop := context.WithTimeout(ctx, pgmigration.DefaultTimeout)
+	defer stop()
+	// current_schema() is NULL on first use of a new, single-schema search_path.
+	const selectSchema = `SELECT quote_ident(COALESCE(current_schema()::text,
+ (parse_ident(current_setting('search_path')))[1]))`
+	var schema string
+	if err := db.QueryRowContext(ctx, selectSchema).Scan(&schema); err != nil {
+		return err
+	}
+	ctx, cancel, tx, err := pgmigration.BeginMigrationTx(ctx, db, "cellglen-volumes:"+schema, pgmigration.DefaultTimeout, pgmigration.DefaultLockTimeout)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	defer tx.Rollback()
+	// The externally supplied pool need not return the preflight connection.
+	var txSchema string
+	if err := tx.QueryRowContext(ctx, selectSchema).Scan(&txSchema); err != nil {
+		return err
+	}
+	if txSchema != schema {
+		return errors.New("PostgreSQL volume schema changed during migration")
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+schema); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, postgresSchema); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

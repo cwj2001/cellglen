@@ -986,6 +986,47 @@ func TestDiskCacheClaimShrinkReclaimsByteBudget(t *testing.T) {
 	}
 }
 
+func TestDiskCacheReservationsRequireHealthyLedgerReads(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	n, _ := openDiskNumeric(t, filepath.Join(t.TempDir(), "state"), testDiskConfig(root), testDiskFrame(), Guaranteed)
+
+	const existingKey, newKey, snapshotKey = "staging:existing", "staging:fresh", "snapshot:fresh"
+	existing, err := n.ReserveCache(ctx, existingKey, DiskCacheStaging, root, 64, 1)
+	fcMust(t, err)
+
+	const ledgerUnavailable = "node resource ledger unavailable"
+	withLedgerProbeFailure(t, &n.readDB, func() error { return errors.New("diagnostic reader unavailable") }, func() {
+		if s := n.Status(); s.Reason != ledgerUnavailable {
+			t.Fatalf("Status did not report the read failure: %+v", s)
+		}
+	})
+	// Restore the reader without sampling: the writer is healthy, but new
+	// reservation or recovery claims must wait for a healthy observation.
+	if claim, err := n.ReserveCache(ctx, snapshotKey, DiskCacheSnapshot, root, 64, 1); claim != nil || err == nil || err.Error() != ledgerUnavailable {
+		t.Errorf("ReserveCache returned claim=%v, error=%v during the read fence", claim, err)
+	}
+	for _, key := range []string{newKey, existingKey} {
+		if claim, err := n.EnsureStagingCache(ctx, key, root, 64, 1); claim != nil || err == nil || err.Error() != ledgerUnavailable {
+			t.Errorf("EnsureStagingCache(%q) returned claim=%v, error=%v during the read fence", key, claim, err)
+		}
+	}
+
+	fcMust(t, existing.Commit(32, 1))
+	fcMust(t, n.ConfirmCacheAbsent(existingKey, root))
+	if s := n.Status(); s.Reason != ledgerUnavailable || s.CommittedCacheBytes != 0 || s.CommittedCacheInodes != 0 {
+		t.Fatalf("settlement and cleanup did not clear the charges while preserving the fence: %+v", s)
+	}
+
+	n.observeSample()
+	snapshot, err := n.ReserveCache(ctx, snapshotKey, DiskCacheSnapshot, root, 64, 1)
+	fcMust(t, err)
+	fcMust(t, snapshot.Release())
+	staging, err := n.EnsureStagingCache(ctx, newKey, root, 64, 1)
+	fcMust(t, err)
+	fcMust(t, staging.Release())
+}
+
 func TestDiskCacheClaimShrinkRejectsInvalidChanges(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

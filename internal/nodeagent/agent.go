@@ -38,6 +38,8 @@ type Agent struct {
 	journal                      *journal
 	outcomeSync                  dirsync.Barrier
 	egressAdmissionFence         string
+	egressCustodyGen             uint64 // Under mu; every admission edge invalidates an idle recovery probe.
+	egressCeilingGen             uint64 // Under mu; only committed custody and admission fence changes.
 	selfFenced                   atomic.Bool
 	selfFenceOnce                sync.Once
 	fenceCtx                     context.Context
@@ -478,6 +480,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	a.wg.Add(1)
 	go a.expiry(ctx)
 	a.startExitReconciler()
+	a.startEgressFenceReconciler()
 	return a, nil
 }
 

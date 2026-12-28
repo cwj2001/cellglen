@@ -120,8 +120,19 @@ func (s *Server) openTCPTLSListener() (net.Listener, tcpTLSConfig, error) {
 }
 
 func (s *Server) runTCPTLSListener(ctx context.Context, listener net.Listener, cfg tcpTLSConfig) {
-	if err := s.serveTCPTLSListener(ctx, listener, cfg); err != nil {
-		slog.Error("colocated TCP TLS listener failed", "error", err)
+	if err := s.serveTCPTLSListener(ctx, listener, cfg); err != nil && ctx.Err() == nil {
+		s.reportFatalTCPListener(err)
+	}
+}
+
+func (s *Server) reportFatalTCPListener(err error) {
+	if !s.tcpListenerFailed.CompareAndSwap(false, true) {
+		return
+	}
+	slog.Error("colocated TCP TLS listener failed", "error", err)
+	select {
+	case s.fatalErr <- err:
+	default:
 	}
 }
 
@@ -159,12 +170,12 @@ func (s *Server) serveTCPTLSListener(ctx context.Context, listener net.Listener,
 	if h == nil {
 		h = s.initDataHandler()
 	}
-	return h.ServeDynamicTCPTLSListener(ctx, listener, func() string {
+	return h.ServeDynamicTCPTLSListenerWithFatalHook(ctx, listener, func() string {
 		if current := s.runtime.Load(); current != nil {
 			return current.cfg.TCPDomain
 		}
 		return cfg.domain
-	}, cfg.cert)
+	}, cfg.cert, s.reportFatalTCPListener)
 }
 
 // Only pre-forwarding readiness refusals are retryable. Never add a retry

@@ -4,12 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/core"
 )
 
 func TestHealthProbePostgresAndStaticStability(t *testing.T) {
@@ -77,6 +84,174 @@ func TestShutdownWithdrawsOnlyReadiness(t *testing.T) {
 	check(probes, "/readyz?verbose&exclude=pg", 503)
 	check(probes, "/healthz", 204)
 	check(probes, "/livez", 200)
+}
+
+func TestHealthProbeRechecksReadinessAfterPing(t *testing.T) {
+	for _, tc := range []struct {
+		reason   string
+		withdraw func(*Server)
+	}{
+		{"shutting_down", (*Server).BeginShutdown},
+		{"tcp_listener_failed", func(s *Server) { s.reportFatalTCPListener(errors.New("accept failure")) }},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := &Server{sandboxGateway: &sandboxGateway{router: newExecutionRouter(time.Minute)}}
+				s.router.byID["a"] = &executionNode{seen: time.Now()}
+				resume := make(chan struct{})
+				release := sync.OnceFunc(func() { close(resume) })
+				defer release()
+				var pings atomic.Int32
+				p := healthProbes{nodes: s.readiness, pg: func(context.Context) error {
+					if pings.Add(1) == 1 {
+						<-resume
+					}
+					return nil
+				}}
+				check := func(w *httptest.ResponseRecorder) {
+					t.Helper()
+					var status readinessStatus
+					if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil ||
+						w.Code != http.StatusServiceUnavailable || status.Ready || status.Admitting || status.Reason != tc.reason {
+						t.Fatalf("withdrawn readiness = %d %s, want %s", w.Code, w.Body, tc.reason)
+					}
+				}
+				probe := func(w *httptest.ResponseRecorder) {
+					p.ready(w, httptest.NewRequest(http.MethodGet, "/readyz?verbose", nil))
+				}
+				inFlight := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					probe(inFlight)
+				}()
+				synctest.Wait()
+				if pings.Load() != 1 {
+					t.Fatal("healthy probe did not enter the database ping")
+				}
+				tc.withdraw(s)
+				next := httptest.NewRecorder()
+				probe(next)
+				check(next)
+				if got := pings.Load(); got != 1 {
+					t.Fatalf("withdrawn readiness pinged the database: %d pings", got)
+				}
+				release()
+				<-done
+				check(inFlight)
+			})
+		})
+	}
+}
+
+// Let TLS cancellation close the socket, but hold the read open to model a
+// client goroutine that has not finished unwinding yet.
+type pendingTLSRead struct {
+	net.Conn
+	release <-chan struct{}
+	entered chan<- struct{}
+}
+
+func (c pendingTLSRead) Read([]byte) (int, error) {
+	close(c.entered)
+	<-c.release
+	return 0, io.EOF
+}
+
+type tcpFailureListener func() (net.Conn, error)
+
+func (l tcpFailureListener) Accept() (net.Conn, error) { return l() }
+func (tcpFailureListener) Close() error                { return nil }
+func (tcpFailureListener) Addr() net.Addr              { return &net.TCPAddr{} }
+
+func TestTCPTLSListenerReportsFailureBeforeClientsExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{
+			sandboxGateway: &sandboxGateway{router: newExecutionRouter(time.Minute)},
+			fatalErr:       make(chan error, 1),
+		}
+		s.router.byID["a"] = &executionNode{seen: time.Now()}
+		server, peer := net.Pipe()
+		defer peer.Close()
+		defer server.Close()
+		reading, resume := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+		accepts := 0
+		l := tcpFailureListener(func() (net.Conn, error) {
+			accepts++
+			if accepts == 1 {
+				return pendingTLSRead{Conn: server, entered: reading, release: resume}, nil
+			}
+			<-reading
+			return nil, net.ErrClosed
+		})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.runTCPTLSListener(t.Context(), l, tcpTLSConfig{domain: "tcp.example", cert: new(core.CertReloader)})
+		}()
+		synctest.Wait()
+		select {
+		case err := <-s.FatalErr():
+			if err == nil || err.Error() != "gateway TCP TLS listener stopped" {
+				t.Fatalf("unexpected terminal error: %v", err)
+			}
+		default:
+			t.Fatal("listener did not report the fatal error with an outstanding client")
+		}
+		select {
+		case <-done:
+			t.Fatal("listener returned before its accepted client exited")
+		default:
+		}
+
+		w := httptest.NewRecorder()
+		s.readyz(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		var status readinessStatus
+		if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil ||
+			w.Code != http.StatusServiceUnavailable || status.Ready || status.Admitting || status.Reason != "tcp_listener_failed" {
+			t.Fatalf("failed listener readiness = %d %s", w.Code, w.Body)
+		}
+		s.BeginShutdown()
+		if status := s.readiness(); status.Reason != "shutting_down" {
+			t.Fatalf("shutdown must take priority over listener failure: %+v", status)
+		}
+
+		release()
+		<-done
+		select {
+		case err := <-s.FatalErr():
+			t.Fatalf("listener returned a duplicate fatal error: %v", err)
+		default:
+		}
+	})
+}
+
+func TestTCPTLSListenerReportsReturnErrorUnlessCanceled(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		s := &Server{sandboxGateway: &sandboxGateway{}, fatalErr: make(chan error, 1)}
+		ctx, cancel := context.WithCancel(t.Context())
+		if canceled {
+			cancel()
+		}
+		l := tcpFailureListener(func() (net.Conn, error) {
+			t.Fatal("listener accepted before validating its configuration")
+			return nil, net.ErrClosed
+		})
+		s.runTCPTLSListener(ctx, l, tcpTLSConfig{domain: "tcp.example"})
+		cancel()
+		select {
+		case err := <-s.FatalErr():
+			if canceled || err == nil || err.Error() != "invalid TCP TLS listener configuration" {
+				t.Fatalf("canceled=%v: unexpected listener error: %v", canceled, err)
+			}
+		default:
+			if !canceled {
+				t.Fatal("configuration failure was not reported")
+			}
+		}
+	}
 }
 
 func TestHealthProbeLivenessAndGuestRouting(t *testing.T) {

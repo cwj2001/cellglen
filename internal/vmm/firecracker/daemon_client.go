@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -21,6 +22,25 @@ var daemonExpectedServerUID uint32 = 0
 // daemonAutoSocketPath defaults to DefaultHelperDaemonSocket; tests may override
 // it to exercise auto-discovery without touching /run/cellglen.
 var daemonAutoSocketPath = DefaultHelperDaemonSocket
+
+var helperDaemonRestartRetryWindow = 4 * time.Second
+
+// Tests can script Unix dial errors without relying on privileges or kernel
+// backlog timing. Authentication and RPC I/O always use the actual UnixConn.
+var helperDaemonDialContext = (&net.Dialer{}).DialContext
+
+var observedDaemonSockets = struct {
+	sync.Mutex
+	generation uint64
+	byPath     map[string]uint64
+}{byPath: make(map[string]uint64)}
+
+func rememberHelperDaemonSocket(socketPath string) {
+	observedDaemonSockets.Lock()
+	observedDaemonSockets.generation++
+	observedDaemonSockets.byPath[socketPath] = observedDaemonSockets.generation
+	observedDaemonSockets.Unlock()
+}
 
 // HelperDaemonError carries an error message returned by vmm-helper daemon for
 // an executed verb (mirroring helper stderr in CLI mode).
@@ -107,10 +127,10 @@ func ProbeHelperDaemon(ctx context.Context, helper string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
-	conn, err := dialHelperDaemon(ctx, socketPath)
+	conn, err := dialHelperDaemon(ctx, socketPath, false, required)
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
 		if !required && isDaemonAbsentError(err) {
 			return nil
@@ -121,6 +141,7 @@ func ProbeHelperDaemon(ctx context.Context, helper string) error {
 	if err := verifyHelperDaemonPeer(conn); err != nil {
 		return err
 	}
+	rememberHelperDaemonSocket(socketPath)
 	return ctx.Err()
 }
 
@@ -142,24 +163,85 @@ func CallHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 	return res, used, err
 }
 
-// Linux returns EAGAIN when the Unix socket's listen backlog is full.
-// Retry only the dial, never a possibly dispatched RPC.
-func dialHelperDaemon(ctx context.Context, socketPath string) (*net.UnixConn, error) {
-	var dialer net.Dialer
-	deadline := time.Now().Add(5 * time.Second)
-	for delay := 2 * time.Millisecond; ; delay = min(2*delay, 50*time.Millisecond) {
-		conn, err := dialer.DialContext(ctx, "unix", socketPath)
+// Retry only the dial, never authentication or a possibly dispatched RPC.
+func dialHelperDaemon(ctx context.Context, socketPath string, allowRestartRetry, required bool) (*net.UnixConn, error) {
+	start := time.Now()
+	eagainDeadline := start.Add(5 * time.Second)
+	restartDeadline := start.Add(helperDaemonRestartRetryWindow)
+	eagainDelay, restartDelay := 2*time.Millisecond, 20*time.Millisecond
+
+	var observation uint64
+	if allowRestartRetry && !required {
+		observedDaemonSockets.Lock()
+		observation = observedDaemonSockets.byPath[socketPath]
+		observedDaemonSockets.Unlock()
+	}
+	retryRestart := required || observation != 0
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		conn, err := helperDaemonDialContext(ctx, "unix", socketPath)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if err == nil {
+				_ = conn.Close()
+			}
+			return nil, ctxErr
+		}
 		if err == nil {
 			return conn.(*net.UnixConn), nil
 		}
-		if !errors.Is(err, unix.EAGAIN) || time.Until(deadline) < delay {
+
+		var deadline time.Time
+		var delay time.Duration
+		switch {
+		case errors.Is(err, unix.EAGAIN): // The Linux Unix-socket listen backlog is full.
+			deadline, delay = eagainDeadline, eagainDelay
+			eagainDelay = min(2*eagainDelay, 50*time.Millisecond)
+		case allowRestartRetry:
+			if errors.Is(err, unix.ECONNREFUSED) || errors.Is(err, unix.EACCES) {
+				// Keep retrying if the socket disappears briefly during rebind.
+				retryRestart = true
+			} else if !retryRestart || !isDaemonAbsentError(err) {
+				return nil, err
+			}
+			deadline, delay = restartDeadline, restartDelay
+			restartDelay = min(2*restartDelay, 200*time.Millisecond)
+		default:
 			return nil, err
 		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(delay):
+
+		if waitHelperDaemonDialRetry(ctx, deadline, delay) {
+			continue
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if observation != 0 && isDaemonAbsentError(err) {
+			// Do not discard a newer authentication by a concurrent call or probe.
+			observedDaemonSockets.Lock()
+			if observedDaemonSockets.byPath[socketPath] == observation {
+				delete(observedDaemonSockets.byPath, socketPath)
+			}
+			observedDaemonSockets.Unlock()
+		}
+		return nil, err
+	}
+}
+
+func waitHelperDaemonDialRetry(ctx context.Context, deadline time.Time, delay time.Duration) bool {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return false
+	}
+	timer := time.NewTimer(min(delay, remaining))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
 	}
 }
 
@@ -185,13 +267,13 @@ func callHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 		return HelperDaemonResult{}, true, false, err
 	}
 
-	conn, dialErr := dialHelperDaemon(ctx, socketPath)
+	conn, dialErr := dialHelperDaemon(ctx, socketPath, true, required)
 	if dialErr != nil {
-		if !required && isDaemonAbsentError(dialErr) && ctx.Err() == nil {
-			return HelperDaemonResult{}, false, false, nil
-		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return HelperDaemonResult{}, true, false, ctxErr
+		}
+		if !required && isDaemonAbsentError(dialErr) {
+			return HelperDaemonResult{}, false, false, nil
 		}
 		return HelperDaemonResult{}, true, false, fmt.Errorf("connect vmm-helper daemon %s: %w", socketPath, dialErr)
 	}
@@ -201,6 +283,7 @@ func callHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 	if err := verifyHelperDaemonPeer(conn); err != nil {
 		return HelperDaemonResult{}, true, false, err
 	}
+	rememberHelperDaemonSocket(socketPath)
 	if err := ctx.Err(); err != nil {
 		return HelperDaemonResult{}, true, false, err
 	}

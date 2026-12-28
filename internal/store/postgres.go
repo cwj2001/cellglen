@@ -21,6 +21,8 @@ const (
 	DefaultPostgresMaxIdleConns    = 4
 	DefaultPostgresConnMaxLifetime = 30 * time.Minute
 	DefaultPostgresConnMaxIdleTime = 5 * time.Minute
+	DefaultStartupPingTimeout      = 15 * time.Second
+	DefaultStartupQueryTimeout     = 30 * time.Second
 )
 
 // ConfigurePostgresPool bounds both connection count and the lifetime of
@@ -74,6 +76,13 @@ func privateDirectory(dir string, create bool) error {
 	return nil
 }
 
+func startupPingTimeout(connectTimeout time.Duration) time.Duration {
+	if connectTimeout > 0 {
+		return max(DefaultStartupPingTimeout, connectTimeout+5*time.Second)
+	}
+	return DefaultStartupPingTimeout
+}
+
 func connectPostgres(ctx context.Context, cfg Config) (*sql.DB, string, error) {
 	schema, err := NormalizeSchemaName(cfg.Schema)
 	if err != nil {
@@ -93,8 +102,13 @@ func connectPostgres(ctx context.Context, cfg Config) (*sql.DB, string, error) {
 	conn.RuntimeParams["search_path"] = `"` + schema + `"`
 	db := OpenRotatingDB(conn, cfg.DSNFile, policy)
 	ConfigurePostgresPool(db, DefaultPostgresMaxOpenConns, DefaultPostgresMaxIdleConns)
-	if err = db.PingContext(ctx); err != nil {
+	pingCtx, cancel := context.WithTimeout(ctx, startupPingTimeout(conn.ConnectTimeout))
+	defer cancel()
+	if err = db.PingContext(pingCtx); err != nil {
 		db.Close()
+		if pingCtx.Err() != nil {
+			err = pingCtx.Err()
+		}
 		return nil, "", databaseError(err)
 	}
 	return db, schema, nil
@@ -123,20 +137,26 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 			db.Close()
 		}
 	}()
-	if err = migrate(ctx, db, schema); err != nil {
-		return nil, err
-	}
-	// Recovery runs under the DataDir owner lock and only recognizes this
-	// writer's private uncommitted marker temporaries.
 	s := &Store{db: db, owner: owner}
-	if err = s.bindPostgresDirectory(ctx, cfg.DataDir, schema); err != nil {
-		return nil, err
-	}
-	if err = s.recoverInterruptedTemplates(ctx); err != nil {
+	if err = s.initializePostgres(ctx, cfg.DataDir, schema); err != nil {
 		return nil, err
 	}
 	keep = true
 	return s, nil
+}
+
+func (s *Store) initializePostgres(ctx context.Context, dir, schema string) error {
+	if err := migrate(ctx, s.db, schema); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, DefaultStartupQueryTimeout)
+	defer cancel()
+	// Recovery runs under the DataDir owner lock and only recognizes this
+	// writer's private uncommitted marker temporaries.
+	if err := s.bindPostgresDirectory(ctx, dir, schema); err != nil {
+		return err
+	}
+	return s.recoverInterruptedTemplates(ctx)
 }
 
 type postgresDirectory struct {

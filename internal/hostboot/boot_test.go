@@ -161,12 +161,44 @@ func TestMemTotalParsing(t *testing.T) {
 	}
 }
 
+func TestReadMemInfoSwap(t *testing.T) {
+	const mem = "MemTotal: 8388608 kB\n"
+	for _, tc := range []struct {
+		name, raw string
+		wantSwap  uint64
+		invalid   bool
+	}{
+		{"not compiled in", mem, 0, false},
+		{"disabled", mem + "SwapTotal: 0 kB\n", 0, false},
+		{"enabled before MemTotal", "SwapTotal:\t4194304 kB\n" + mem, 4 << 30, false},
+		{"duplicate zero", mem + "SwapTotal: 0 kB\nSwapTotal: 0 kB\n", 0, true},
+		{"duplicate nonzero", mem + "SwapTotal: 42 kB\nSwapTotal: 1 kB\n", 0, true},
+		{"negative", mem + "SwapTotal: -1 kB\n", 0, true},
+		{"malformed number", mem + "SwapTotal: 4.5 kB\n", 0, true},
+		{"bad units", mem + "SwapTotal: 1 MB\n", 0, true},
+		{"missing units", mem + "SwapTotal: 0\n", 0, true},
+		{"extra tokens", mem + "SwapTotal: 0 kB extra\n", 0, true},
+		{"overflow", mem + "SwapTotal: 18014398509481984 kB\n", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			total, swap, err := ReadMemInfo(func(string) ([]byte, error) { return []byte(tc.raw), nil })
+			if tc.invalid {
+				if err == nil || !strings.Contains(err.Error(), "SwapTotal") {
+					t.Fatalf("expected invalid SwapTotal, got %v", err)
+				}
+			} else if err != nil || total != 8<<30 || swap != tc.wantSwap {
+				t.Fatalf("meminfo = %d/%d, %v; want 8 GiB/%d", total, swap, err, tc.wantSwap)
+			}
+		})
+	}
+}
+
 func TestMemoryLimitPageBoundaries(t *testing.T) {
 	cfg := Config{Version: 1, ParentQuotaUS: 800000, PeriodUS: 100000, ParentMemoryMaxBytes: 1 << 30}
 	if cfg.validate(0) == nil {
 		t.Fatal("validated a limit with unknown page size")
 	}
-	if limit, high := ComputeNodeParentMemoryLimits(8<<30, 0, 0); limit != 0 || high != 0 {
+	if limit, high := ComputeNodeParentMemoryLimits(8<<30, 4<<30, 0, 0); limit != 0 || high != 0 {
 		t.Fatalf("invented page alignment: %d/%d", limit, high)
 	}
 	for _, page := range []uint64{4096, 64 << 10} {
@@ -175,7 +207,7 @@ func TestMemoryLimitPageBoundaries(t *testing.T) {
 		if cfg.validate(page) == nil {
 			t.Fatalf("accepted the kernel unlimited sentinel for %d-byte pages", page)
 		}
-		cfg.ParentMemoryMaxBytes, cfg.ParentMemoryHighBytes = ComputeNodeParentMemoryLimits(math.MaxUint64, 0, page)
+		cfg.ParentMemoryMaxBytes, cfg.ParentMemoryHighBytes = ComputeNodeParentMemoryLimits(math.MaxUint64, 4<<30, 0, page)
 		if cfg.ParentMemoryMaxBytes != sentinel-page || cfg.validate(page) != nil {
 			t.Fatalf("autosizing did not stop one page below the sentinel: %+v", cfg)
 		}
@@ -202,7 +234,10 @@ func TestComputeNodeParentMemoryLimits(t *testing.T) {
 		{"overflow-safe percentage", math.MaxUint64, 0, 4096, largest, largest * 95 / 100 / 4096 * 4096},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			maxBytes, highBytes := ComputeNodeParentMemoryLimits(tc.total, tc.pool, tc.page)
+			if cap, high := ComputeNodeParentMemoryLimits(tc.total, 0, tc.pool, tc.page); cap != tc.wantMax || high != 0 {
+				t.Fatalf("without swap got %d/%d; want %d/max", cap, high, tc.wantMax)
+			}
+			maxBytes, highBytes := ComputeNodeParentMemoryLimits(tc.total, 4*GiB, tc.pool, tc.page)
 			if maxBytes != tc.wantMax || highBytes != tc.wantHigh {
 				t.Fatalf("got %d/%d; want %d/%d", maxBytes, highBytes, tc.wantMax, tc.wantHigh)
 			}
@@ -269,7 +304,8 @@ func TestCgroupMemoryLimitModes(t *testing.T) {
 		{"legacy leaves finite settings alone", Config{}, true, []string{"memory.oom.group=0"}},
 		{"explicit opt-out clears both", Config{ParentMemoryUnlimited: true}, true, []string{"memory.oom.group=0", "memory.max=max", "memory.high=max"}},
 		{"opt-out without controller", Config{ParentMemoryUnlimited: true}, false, nil},
-		{"max-only leaves high alone", Config{ParentMemoryMaxBytes: 2 << 30}, true, []string{"memory.oom.group=0", "memory.max=2147483648"}},
+		{"max-only clears stale high", Config{ParentMemoryMaxBytes: 2 << 30}, true, []string{"memory.oom.group=0", "memory.max=2147483648", "memory.high=max"}},
+		{"same cap clears stale high", Config{ParentMemoryMaxBytes: 1 << 30}, true, []string{"memory.oom.group=0", "memory.high=max"}},
 		{"finite with high", Config{ParentMemoryMaxBytes: 2 << 30, ParentMemoryHighBytes: 768 << 20}, true, []string{"memory.oom.group=0", "memory.max=2147483648", "memory.high=805306368"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -335,6 +371,115 @@ func TestCgroupMemoryLiveReductionAndReadback(t *testing.T) {
 				t.Fatalf("memory.max/high = %q/%q; want %s/%s", values["memory.max"], values["memory.high"], tc.wantMax, tc.wantHigh)
 			}
 		})
+	}
+}
+
+func TestVerifyInstalledBootConfig(t *testing.T) {
+	// Only the absence of a boot config permits an unverified legacy start.
+	fs := cgroupControls{read: func(name string) (string, error) {
+		t.Fatalf("unexpected control read %s", name)
+		return "", nil
+	}}
+	for _, tc := range []struct {
+		name string
+		read func(string) (Config, error)
+		want string
+	}{
+		{"missing", func(string) (Config, error) { return Config{}, fmt.Errorf("open: %w", os.ErrNotExist) }, ""},
+		{"inaccessible", func(string) (Config, error) { return Config{}, os.ErrPermission }, "read host boot config"},
+		{"unsafe", func(string) (Config, error) { return ReadConfig(os.DevNull) }, "unsafe root configuration"},
+		{"malformed", func(string) (Config, error) { return decodeConfig([]byte("{")) }, "invalid host boot configuration"},
+		{"invalid", func(string) (Config, error) { return Config{}, nil }, "invalid host boot CPU configuration"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := fs.verifyInstalledLimits(ConfigPath, tc.read)
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("boot verification: %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestVerifyDelegatedCgroupLimits(t *testing.T) {
+	legacy := Config{Version: 1, ParentQuotaUS: 800000, PeriodUS: 100000}
+	unlimited, maxOnly := legacy, legacy
+	unlimited.ParentMemoryUnlimited = true
+	maxOnly.ParentMemoryMaxBytes = 1 << 30
+	finite := maxOnly
+	finite.ParentMemoryHighBytes = 512 << 20
+
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		// An empty override removes the control.
+		override map[string]string
+		wantErr  string
+	}{
+		{"managed max only", maxOnly, nil, ""},
+		{"managed finite high", finite, map[string]string{"memory.high": "536870912"}, ""},
+		{"stale high", maxOnly, map[string]string{"memory.high": "536870912"}, "memory.high"},
+		{"missing high", maxOnly, map[string]string{"memory.high": ""}, "memory.high"},
+		{"missing max", maxOnly, map[string]string{"memory.max": ""}, "memory.max"},
+		{"wrong high", finite, nil, "memory.high"},
+		{"missing controller", maxOnly, map[string]string{"cgroup.controllers": "cpu io", "memory.max": ""}, "memory controller"},
+		{"controller read failed", legacy, map[string]string{"cgroup.controllers": ""}, "cgroup.controllers"},
+		{"missing CPU quota", maxOnly, map[string]string{"cpu.max": ""}, "cpu.max"},
+		{"wrong CPU period", legacy, map[string]string{"cpu.max": "800000 50000"}, "cpu.max"},
+		{"wrong CPU quota", unlimited, map[string]string{"cpu.max": "max 100000"}, "cpu.max"},
+		{"group not available", maxOnly, map[string]string{"memory.oom.group": ""}, ""},
+		{"group OOM enabled", maxOnly, map[string]string{"memory.oom.group": "1"}, "memory.oom.group"},
+		{"legacy leaves both alone", legacy, map[string]string{"memory.high": "536870912"}, ""},
+		{"legacy still checks OOM", legacy, map[string]string{"memory.oom.group": "1"}, "memory.oom.group"},
+		{"legacy without memory", legacy, map[string]string{"cgroup.controllers": "cpu", "memory.max": "", "memory.high": ""}, ""},
+		{"unlimited without memory", unlimited, map[string]string{"cgroup.controllers": "cpu", "memory.max": "", "memory.high": ""}, ""},
+		{"unlimited", unlimited, map[string]string{"memory.max": "max"}, ""},
+		{"unlimited stale max", unlimited, nil, "memory.max"},
+		{"unlimited with exposed max", unlimited, map[string]string{"cgroup.controllers": "cpu"}, "memory.max"},
+		{"unlimited with missing max on active controller", unlimited, map[string]string{"memory.max": ""}, "memory.max"},
+		{"unlimited stale high", unlimited, map[string]string{"memory.max": "max", "memory.high": "536870912"}, "memory.high"},
+		{"unlimited group OOM", unlimited, map[string]string{"memory.max": "max", "memory.oom.group": "1"}, "memory.oom.group"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := map[string]string{
+				"cpu.max": "800000 100000\n", "cgroup.controllers": "cpu memory io\n",
+				"memory.oom.group": "0", "memory.max": "1073741824", "memory.high": "max",
+			}
+			for name, value := range tc.override {
+				if value == "" {
+					delete(values, name)
+				} else {
+					values[name] = value
+				}
+			}
+			fs := testCgroupControls(values, func(name, _ string) { t.Fatalf("boot verification wrote %s", name) })
+			err := fs.verifyInstalledLimits(ConfigPath, func(string) (Config, error) { return tc.cfg, nil })
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("boot verification: %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestVerifyBlocksAfterRefusedLiveReduction(t *testing.T) {
+	c := Config{Version: 1, ParentQuotaUS: 800000, PeriodUS: 100000, ParentMemoryMaxBytes: 1 << 30}
+	read := func(string) (Config, error) { return c, nil }
+	values := map[string]string{
+		"cpu.max": "800000 100000", "cgroup.controllers": "cpu memory", "memory.oom.group": "0",
+		"memory.max": "2147483648", "memory.high": "max", "memory.current": "1073741824",
+	}
+	fs := testCgroupControls(values, func(string, string) {})
+	if changed, err := fs.prepareMemory(c, true, PrepareCgroupOptions{}); changed || err == nil || !strings.Contains(err.Error(), "refusing to lower") {
+		t.Fatalf("live reduction was not refused: changed=%v, err=%v", changed, err)
+	}
+	if err := fs.verifyInstalledLimits(ConfigPath, read); err == nil || !strings.Contains(err.Error(), "memory.max") {
+		t.Fatalf("stale delegation passed after boot-prepare failed: %v", err)
+	}
+	values["memory.current"] = "0"
+	if _, err := fs.prepareMemory(c, true, PrepareCgroupOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.verifyInstalledLimits(ConfigPath, read); err != nil {
+		t.Fatalf("drained and prepared delegation rejected: %v", err)
 	}
 }
 

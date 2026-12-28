@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestvolume"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
 // fcSuspensionDriver models only the VMM state machine; every other effect is
@@ -84,6 +86,179 @@ func fcSuspensionFixture(t *testing.T) (*Firecracker, *fcSuspensionDriver, core.
 	f := newTestPeerEngine(w, i.ID)
 	f.driver = driver
 	return f, driver, i, freezes
+}
+
+type fcAbsenceStatusDriver struct {
+	fcAbsentDriver
+	status func(context.Context, string) (firecracker.Status, error)
+}
+
+func (d *fcAbsenceStatusDriver) Status(ctx context.Context, id string) (firecracker.Status, error) {
+	return d.status(ctx, id)
+}
+
+func (*fcAbsenceStatusDriver) KillSlot(context.Context, string, int) error {
+	return errors.New("unexpected KillSlot")
+}
+
+func (*fcAbsenceStatusDriver) KillUFFDRun(context.Context, string, int, firecracker.RunIdentity) error {
+	return errors.New("unexpected KillUFFDRun")
+}
+
+func (*fcAbsenceStatusDriver) ListEntries(context.Context) ([]firecracker.ListEntry, error) {
+	return nil, errors.New("unexpected ListEntries")
+}
+
+func newAbsenceEngine(t *testing.T, driver fcDriver) (*Firecracker, *NodeResources) {
+	t.Helper()
+	n, _ := openStateReserveResources(t)
+	return &Firecracker{w: &Worker{resources: n, config: Config{Home: t.TempDir()}}, driver: driver}, n
+}
+
+func TestFirecrackerProveInstanceAbsent(t *testing.T) {
+	const sid = "absent"
+	for _, tc := range []struct {
+		name  string
+		alive bool
+		err   error
+	}{
+		{name: "missing ledger record and dead VM"},
+		{name: "helper reports live VM", alive: true},
+		{name: "helper status error", err: errors.New("native status unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driver := &fcAbsenceStatusDriver{status: func(_ context.Context, id string) (firecracker.Status, error) {
+				if id != sid {
+					t.Fatalf("queried status for %q, want %q", id, sid)
+				}
+				return firecracker.Status{Alive: tc.alive}, tc.err
+			}}
+			f, _ := newAbsenceEngine(t, driver)
+			err := f.ProveInstanceAbsent(t.Context(), sid)
+			if tc.alive || tc.err != nil {
+				if err == nil || err.Error() != "Firecracker VM absence unproven" {
+					t.Fatalf("unproven helper absence: %v", err)
+				}
+			} else {
+				fcMust(t, err)
+			}
+			if driver.aliveChecks != 0 {
+				t.Fatal("custody driver fell back to Alive")
+			}
+		})
+	}
+	t.Run("live accepted run", func(t *testing.T) {
+		f, _, i, _ := fcSuspensionFixture(t)
+		if err := f.ProveInstanceAbsent(t.Context(), i.ID); err == nil || err.Error() != "accepted run absence unproven" {
+			t.Fatalf("live accepted run was not protected: %v", err)
+		}
+	})
+	t.Run("owner mismatch", func(t *testing.T) {
+		driver := &fcAbsentDriver{}
+		f, n := newAbsenceEngine(t, driver)
+		claim, err := n.Acquire(t.Context(), sid, t.TempDir(), 1000, 64<<20)
+		fcMust(t, err)
+		fcMust(t, claim.Finish(true, true))
+		if err := f.ProveInstanceAbsent(t.Context(), sid); !errors.Is(err, errResidentOwner) || driver.aliveChecks != 0 {
+			t.Fatalf("absence passed a foreign receipt: %v", err)
+		}
+		if a := n.Admission(1000, 64<<20); !a.Accepting {
+			t.Fatalf("owner mismatch fenced unrelated admissions: %+v", a)
+		}
+	})
+	t.Run("fallback and residue", func(t *testing.T) {
+		driver := &fcAbsentDriver{}
+		f, _ := newAbsenceEngine(t, driver)
+		fcMust(t, f.ProveInstanceAbsent(t.Context(), sid))
+		if driver.aliveChecks != 1 {
+			t.Fatal("non-custody driver was not asked about VM absence")
+		}
+		for _, path := range []string{f.vmDir(sid), f.netPath(sid), f.materializedSnapshotDir(sid)} {
+			fcMust(t, os.MkdirAll(filepath.Dir(path), 0700))
+			fcMust(t, os.Symlink("missing-target", path))
+			if err := f.ProveInstanceAbsent(t.Context(), sid); err == nil || err.Error() != "Firecracker VM residue remains" {
+				t.Fatalf("dangling residue at %q did not block absence: %v", path, err)
+			}
+			fcMust(t, os.Remove(path))
+		}
+	})
+}
+
+func TestFirecrackerProveInstanceAbsentCancellation(t *testing.T) {
+	const sid = "absent"
+	t.Run("entry", func(t *testing.T) {
+		driver := &fcAbsentDriver{}
+		f, _ := newAbsenceEngine(t, driver)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := f.ProveInstanceAbsent(ctx, sid); !errors.Is(err, context.Canceled) || driver.aliveChecks != 0 {
+			t.Fatalf("pre-cancelled absence proof reached native status: %v", err)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"cancelled during ledger query", context.Canceled},
+		{"ledger query deadline", context.DeadlineExceeded},
+		{"genuine ledger error", errors.New("cannot read resource ledger")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driver := &fcAbsentDriver{}
+			f, n := newAbsenceEngine(t, driver)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			u := url.URL{Scheme: "file", Path: filepath.Join(n.cfg.StateDir, "resources.sqlite")}
+			gate := &sqliteLedgerGate{dsn: u.String() + "?mode=ro", prefix: "SELECT pid,start_ticks,uid,owner",
+				beforeQuery: func(queryCtx context.Context) error {
+					if tc.err == context.Canceled {
+						cancel()
+						if !errors.Is(queryCtx.Err(), context.Canceled) {
+							t.Error("ledger read did not receive the caller context")
+						}
+						return errors.New("SQLite read interrupted")
+					}
+					return tc.err
+				}}
+			withLedgerConnector(t, &n.readDB, gate, func() {
+				err := f.ProveInstanceAbsent(ctx, sid)
+				if !errors.Is(err, tc.err) || driver.aliveChecks != 0 {
+					t.Fatalf("ledger error did not stop proof with the original cause: %v", err)
+				}
+			})
+			if tc.err != context.Canceled && tc.err != context.DeadlineExceeded {
+				n.observeSample()
+				requireLedgerAdmissionFenced(t, n)
+			} else if a := n.Admission(1000, 64<<20); !a.Accepting || n.ledgerErr != nil {
+				t.Fatalf("read cancellation fenced admission: ledger=%v admission=%+v", n.ledgerErr, a)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name  string
+		alive bool
+		err   error
+	}{
+		{"cancelled during Status with transport error", false, errors.New("helper transport interrupted")},
+		{"cancelled during Status with dead result", false, nil},
+		{"cancelled during Status with live result", true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			driver := &fcAbsenceStatusDriver{status: func(statusCtx context.Context, _ string) (firecracker.Status, error) {
+				cancel()
+				if !errors.Is(statusCtx.Err(), context.Canceled) {
+					t.Error("helper Status did not receive the caller context")
+				}
+				return firecracker.Status{Alive: tc.alive}, tc.err
+			}}
+			f, _ := newAbsenceEngine(t, driver)
+			if err := f.ProveInstanceAbsent(ctx, sid); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Status cancellation was not returned: %v", err)
+			}
+		})
+	}
 }
 
 func TestFirecrackerPauseLostACKRedeliveryDoesNotRefreeze(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -29,8 +30,14 @@ func (r *stateReserveReader) sample(now time.Time, starting map[string]*starting
 
 func openStateReserveResources(t *testing.T) (*NodeResources, *stateReserveReader) {
 	t.Helper()
+	return openStateReserveResourcesWithConfig(t, NodeResourceConfig{})
+}
+
+func openStateReserveResourcesWithConfig(t *testing.T, cfg NodeResourceConfig) (*NodeResources, *stateReserveReader) {
+	t.Helper()
+	cfg.StateDir, cfg.MemoryPoolBytes = filepath.Join(t.TempDir(), "state"), 1<<30
 	r := &stateReserveReader{numericResources: numericReader(), availBytes: 65 << 20, freeInodes: 1024, inodes: 4096}
-	n, err := openNodeResources(NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "state"), MemoryPoolBytes: 1 << 30}, r, time.Hour)
+	n, err := openNodeResources(cfg, r, time.Hour)
 	fcMust(t, err)
 	t.Cleanup(func() { fcMust(t, n.Close()) })
 	// No real-time tick is needed: drive the same sample/publish path directly.
@@ -156,14 +163,81 @@ func (ledgerProbeFailure) Driver() driver.Driver                          { retu
 
 func withLedgerProbeFailure(t *testing.T, handle **sql.DB, fail ledgerProbeFailure, probe func()) {
 	t.Helper()
+	withLedgerConnector(t, handle, fail, probe)
+}
+
+func withLedgerConnector(t *testing.T, handle **sql.DB, connector driver.Connector, probe func()) {
+	t.Helper()
 	healthy := *handle
-	fault := sql.OpenDB(fail)
+	fault := sql.OpenDB(connector)
 	*handle = fault
 	defer func() {
 		*handle = healthy
 		fcMust(t, fault.Close())
 	}()
 	probe()
+}
+
+// Inject one failure at a selected query or after a real SQLite COMMIT,
+// or pause a successful query before returning its rows.
+type sqliteLedgerGate struct {
+	dr          sqlite3.SQLiteDriver
+	dsn, prefix string
+	beforeQuery func(context.Context) error
+	afterQuery  func(string)
+	afterCommit func() error
+}
+
+func (g *sqliteLedgerGate) Driver() driver.Driver { return &g.dr }
+
+func (g *sqliteLedgerGate) Connect(context.Context) (driver.Conn, error) {
+	conn, err := g.dr.Open(g.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &sqliteLedgerGatedConn{SQLiteConn: conn.(*sqlite3.SQLiteConn), gate: g}, nil
+}
+
+type sqliteLedgerGatedConn struct {
+	*sqlite3.SQLiteConn
+	gate *sqliteLedgerGate
+}
+
+func (c *sqliteLedgerGatedConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if c.gate.beforeQuery != nil && strings.HasPrefix(query, c.gate.prefix) {
+		f := c.gate.beforeQuery
+		c.gate.beforeQuery = nil
+		if err := f(ctx); err != nil {
+			return nil, err
+		}
+	}
+	rows, err := c.SQLiteConn.QueryContext(ctx, query, args)
+	if err == nil && c.gate.afterQuery != nil {
+		c.gate.afterQuery(query)
+	}
+	return rows, err
+}
+
+func (c *sqliteLedgerGatedConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	tx, err := c.SQLiteConn.BeginTx(ctx, opts)
+	if err != nil || c.gate.afterCommit == nil {
+		return tx, err
+	}
+	f := c.gate.afterCommit
+	c.gate.afterCommit = nil
+	return sqliteLedgerGatedCommit{Tx: tx, after: f}, nil
+}
+
+type sqliteLedgerGatedCommit struct {
+	driver.Tx
+	after func() error
+}
+
+func (tx sqliteLedgerGatedCommit) Commit() error {
+	if err := tx.Tx.Commit(); err != nil {
+		return err
+	}
+	return tx.after()
 }
 
 func latchLedgerFullForProbe(n *NodeResources) {
@@ -258,6 +332,239 @@ func TestObserveSampleContentionDoesNotClearConcurrentUnknownCustody(t *testing.
 	requireLedgerAdmissionFenced(t, n)
 	n.observeSample()
 	requireLedgerAdmissionFenced(t, n)
+}
+
+func requireLedgerResident(t *testing.T, n *NodeResources, sid, phase string, charge int64, reason string) {
+	t.Helper()
+	var gotPhase, gotReason string
+	var gotCharge int64
+	err := n.readHandle().QueryRow("SELECT phase,charged,reason FROM resident WHERE sid=?", sid).Scan(&gotPhase, &gotCharge, &gotReason)
+	if phase == "" && errors.Is(err, sql.ErrNoRows) {
+		return
+	}
+	fcMust(t, err)
+	if gotPhase != phase || gotCharge != charge || gotReason != reason {
+		t.Fatalf("resident %q: phase=%q charge=%d reason=%q; want phase=%q charge=%d reason=%q",
+			sid, gotPhase, gotCharge, gotReason, phase, charge, reason)
+	}
+}
+
+func requireLedgerWriterRecovered(t *testing.T, n *NodeResources, committed int64) {
+	t.Helper()
+	var seq int
+	fcMust(t, n.readHandle().QueryRow("SELECT value FROM metadata WHERE key='ledger_health_seq'").Scan(&seq))
+	if s, a := n.Status(), n.Admission(1000, 64<<20); seq != 1 || s.CommittedMemoryBytes != committed || !a.Accepting {
+		t.Fatalf("writer did not reopen with settled commitment: seq=%d status=%+v admission=%+v", seq, s, a)
+	}
+}
+
+func TestStartupFinishRetriesUnownedLedgerSettlement(t *testing.T) {
+	const sid, owner, declared = "startup", "/owned/home", 64 << 20
+	for _, tc := range []struct {
+		name          string
+		existing      bool
+		fault         sqlite3.Error
+		startupCharge int64
+		wantPhase     string
+	}{
+		{"delete fresh reservation on busy", false, sqlite3.Error{Code: sqlite3.ErrBusy}, declared, ""},
+		{"restore prior reservation on full", true, sqlite3.Error{Code: sqlite3.ErrFull}, 16 << 20, "resident"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NodeResourceConfig{}
+			if tc.existing {
+				cfg.MemoryPolicy, cfg.StartupMemoryPercent = MeasuredHeadroom, 25
+			}
+			n, _ := openStateReserveResourcesWithConfig(t, cfg)
+			if tc.existing {
+				prior, err := n.Acquire(t.Context(), sid, owner, 1000, declared)
+				fcMust(t, err)
+				fcMust(t, prior.Finish(true, true))
+			}
+			claim, err := n.Acquire(t.Context(), sid, owner, 1000, declared)
+			fcMust(t, err)
+			withLedgerProbeFailure(t, &n.db, func() error { return tc.fault }, func() {
+				if err := claim.Finish(false, false); !errors.Is(err, tc.fault) {
+					t.Fatalf("Finish did not report the failed settlement: %v", err)
+				}
+			})
+			requireLedgerAdmissionFenced(t, n)
+			requireLedgerResident(t, n, sid, "reserved", tc.startupCharge, "")
+			if s := n.Status(); s.CommittedMemoryBytes != tc.startupCharge || s.ClaimedCPU != 0 || s.PendingMemoryBytes != 0 {
+				t.Fatalf("failed cleanup did not retain only the durable debit: %+v", s)
+			}
+
+			n.observeSample()
+			requireLedgerResident(t, n, sid, tc.wantPhase, 0, "")
+			requireLedgerWriterRecovered(t, n, 0)
+		})
+	}
+}
+
+func TestStartupFinishRetriesUnknownCustodyPromotion(t *testing.T) {
+	const sid, owner, declared = "unknown", "/owned/home", 64 << 20
+	n, _ := openStateReserveResourcesWithConfig(t, NodeResourceConfig{
+		MemoryPolicy: MeasuredHeadroom, StartupMemoryPercent: 25,
+	})
+	claim, err := n.Acquire(t.Context(), sid, owner, 1000, declared)
+	fcMust(t, err)
+	fcMust(t, claim.BeginNative())
+	_ = claim.markNativeCustodyUnknown(errors.New("launcher lost the accepted birth"))
+	busy := sqlite3.Error{Code: sqlite3.ErrBusy}
+	withLedgerProbeFailure(t, &n.db, func() error { return busy }, func() {
+		if err := claim.Finish(false, false); !errors.Is(err, busy) {
+			t.Fatalf("Finish did not report the failed promotion: %v", err)
+		}
+		n.observeSample()
+		requireLedgerAdmissionFenced(t, n)
+		requireLedgerResident(t, n, sid, "native-starting", 16<<20, startupCustodyPendingReason)
+		if s := n.Status(); s.CommittedMemoryBytes != declared || s.PendingMemoryBytes != 0 || s.ClaimedCPU != 0 || !n.NativeCustodyUnknown(sid) {
+			t.Fatalf("unknown birth did not retain the full charge while promotion was blocked: %+v", s)
+		}
+	})
+
+	n.observeSample()
+	requireLedgerResident(t, n, sid, "unknown", declared, startupCustodyUnknownReason)
+	requireLedgerWriterRecovered(t, n, declared)
+	if !n.NativeCustodyUnknown(sid) {
+		t.Fatal("writer recovery released the unknown birth's custody fence")
+	}
+}
+
+func TestStartupFinishDoesNotRetryOrdinaryRetainedClaims(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ready=%t", ready), func(t *testing.T) {
+			n, _ := openStateReserveResourcesWithConfig(t, NodeResourceConfig{
+				MemoryPolicy: MeasuredHeadroom, StartupMemoryPercent: 25,
+			})
+			claim := acquireResource(t, n, "retained", 1000, 64<<20)
+			busy := sqlite3.Error{Code: sqlite3.ErrBusy}
+			withLedgerProbeFailure(t, &n.db, func() error { return busy }, func() {
+				if err := claim.Finish(true, ready); !errors.Is(err, busy) {
+					t.Fatalf("Finish did not report the failed settlement: %v", err)
+				}
+			})
+			requireLedgerAdmissionFenced(t, n)
+
+			n.observeSample()
+			requireLedgerResident(t, n, claim.sid, "reserved", 16<<20, "")
+			requireLedgerWriterRecovered(t, n, 16<<20)
+		})
+	}
+}
+
+func TestStartupFinishUnprovenSpaceFailureRemainsStructural(t *testing.T) {
+	const sid, owner, declared = "startup", "/owned/home", 64 << 20
+	for _, tc := range []struct {
+		name      string
+		existing  bool
+		wantPhase string
+		errno     unix.Errno
+	}{
+		{"delete fresh reservation", false, "", unix.ENOSPC},
+		{"restore prior reservation", true, "resident", unix.ENOSPC},
+		{"delete over quota", false, "", unix.EDQUOT},
+		{"restore over quota", true, "resident", unix.EDQUOT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, _ := openStateReserveResourcesWithConfig(t, NodeResourceConfig{
+				MemoryPolicy: MeasuredHeadroom, StartupMemoryPercent: 25,
+			})
+			if tc.existing {
+				prior, err := n.Acquire(t.Context(), sid, owner, 1000, declared)
+				fcMust(t, err)
+				fcMust(t, prior.Finish(true, true))
+			}
+			claim, err := n.Acquire(t.Context(), sid, owner, 1000, declared)
+			fcMust(t, err)
+			u := url.URL{Scheme: "file", Path: filepath.Join(n.cfg.StateDir, "resources.sqlite")}
+			ioErr := sqlite3.Error{Code: sqlite3.ErrIoErr, SystemErrno: tc.errno}
+			gate := &sqliteLedgerGate{dsn: u.String() + "?mode=rw&_busy_timeout=0&_txlock=immediate",
+				afterCommit: func() error { return ioErr }}
+			withLedgerConnector(t, &n.db, gate, func() {
+				err := claim.Finish(false, false)
+				if !errors.Is(err, ioErr) || isRetryableLedgerError(err) || !strings.Contains(err.Error(), "commit outcome is unproven") {
+					t.Fatalf("post-write I/O failure lost its structural classification: %v", err)
+				}
+			})
+
+			requireLedgerResident(t, n, sid, tc.wantPhase, 0, "")
+			n.observeSample()
+			requireLedgerAdmissionFenced(t, n)
+			if s := n.Status(); claim.retryFinish || n.ledgerErrRecoverable || s.CommittedMemoryBytes != 16<<20 {
+				t.Fatalf("ambiguous commit retried or refunded: retry=%t recoverable=%t status=%+v", claim.retryFinish, n.ledgerErrRecoverable, s)
+			}
+		})
+	}
+}
+
+func TestResourceStatusReadFailureRecoversWithoutWriteLatch(t *testing.T) {
+	n, _ := openStateReserveResources(t)
+	claim := acquireResource(t, n, "retained", 1000, 64<<20)
+	fcMust(t, claim.Finish(true, false))
+	// Only the pending reasons query fails; the count and sample probes succeed.
+	u := url.URL{Scheme: "file", Path: filepath.Join(n.cfg.StateDir, "resources.sqlite")}
+	readErr := errors.New("pending reasons unavailable")
+	gate := &sqliteLedgerGate{dsn: u.String() + "?mode=ro", prefix: "SELECT sid,reason",
+		beforeQuery: func(context.Context) error { return readErr }}
+	withLedgerConnector(t, &n.readDB, gate, func() {
+		if s := n.Status(); s.TrackedResidents != 1 || s.Reason != "node resource ledger unavailable" {
+			t.Fatalf("Status did not report the pending-reasons failure: %+v", s)
+		}
+		requireLedgerAdmissionFenced(t, n)
+		if n.ledgerErr != nil || n.ledgerErrSeq != 0 || !errors.Is(n.observeLedgerErr, readErr) {
+			t.Fatalf("Status read contaminated write health: write=%v seq=%d observation=%v", n.ledgerErr, n.ledgerErrSeq, n.observeLedgerErr)
+		}
+	})
+	n.observeSample()
+	if s, a := n.Status(), n.Admission(1000, 64<<20); !a.Accepting || s.PendingReasons[claim.sid] != "startup-cleanup-pending" {
+		t.Fatalf("healthy sample did not restore admission and reasons: status=%+v admission=%+v", s, a)
+	}
+}
+
+func TestObserveSampleKeepsNewerStatusLedgerReadFailure(t *testing.T) {
+	n, _ := openStateReserveResources(t)
+	u := url.URL{Scheme: "file", Path: filepath.Join(n.cfg.StateDir, "resources.sqlite")}
+	readErr := errors.New("pending reasons unavailable")
+	probing, resume := make(chan struct{}), make(chan struct{})
+	gate := &sqliteLedgerGate{
+		dsn:         u.String() + "?mode=ro",
+		prefix:      "SELECT sid,reason",
+		beforeQuery: func(context.Context) error { return readErr },
+		afterQuery: func(query string) {
+			if strings.HasPrefix(query, "SELECT pool,") {
+				close(probing)
+				<-resume
+			}
+		},
+	}
+	withLedgerConnector(t, &n.readDB, gate, func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			n.observeSample()
+		}()
+		select {
+		case <-probing:
+		case <-done:
+			t.Fatal("sample never reached its successful read probe")
+		}
+		status := n.Status()
+		close(resume)
+		<-done
+		if status.Reason != "node resource ledger unavailable" {
+			t.Fatalf("Status did not report the read failure: %+v", status)
+		}
+		requireLedgerAdmissionFenced(t, n)
+		if !errors.Is(n.observeLedgerErr, readErr) {
+			t.Fatalf("older sample replaced the newer read failure: %v", n.observeLedgerErr)
+		}
+	})
+
+	n.observeSample()
+	if a := n.Admission(1000, 64<<20); !a.Accepting {
+		t.Fatalf("fresh healthy sample did not reopen admission: %+v", a)
+	}
 }
 
 func TestSQLiteBatchStorageFullPreservesCauseAndRollsBackPeers(t *testing.T) {

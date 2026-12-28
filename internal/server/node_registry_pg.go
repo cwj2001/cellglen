@@ -56,14 +56,12 @@ func NewPostgresNodeRegistry(ctx context.Context, db *sql.DB, schema string, now
 		revisionTable:  quoted + `.cellglen_cluster_nodes_revision`,
 		tombstoneTable: quoted + `.cellglen_cluster_node_tombstones`,
 	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-cluster-nodes:"+schema)
 	if err != nil {
 		return nil, err
 	}
+	defer cancel()
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "cellglen-cluster-nodes:"+schema); err != nil {
-		return nil, err
-	}
 	if _, err := tx.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+quoted+`;
 		CREATE TABLE IF NOT EXISTS `+s.nodesTable+` (
 			node_id TEXT PRIMARY KEY,

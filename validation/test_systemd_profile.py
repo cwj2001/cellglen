@@ -21,6 +21,7 @@ RENDERER = ROOT / "operations/systemd/render.py"
 ACCEPTANCE = ROOT / "validation/systemd/acceptance.py"
 BINARY = "cellglen"
 ROLES = {"controller": "controller", "node": "node-agent", "gateway": "gateway"}
+SYSTEMD_ANALYZE = shutil.which("systemd-analyze")
 SPEC = importlib.util.spec_from_file_location("systemd_process_acceptance", ACCEPTANCE)
 PROCESS_ACCEPTANCE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PROCESS_ACCEPTANCE)
@@ -69,7 +70,7 @@ class SystemdProfile(unittest.TestCase):
             "--uid": ("0", "65535", "00065535", "4294967295", "-1", "1.0", "١"),
             "--stop-timeout-seconds": ("0", "30", "2147483648", "infinity", "31\nExecStart=/bad"),
             "--restart-delay-seconds": ("0", "-1", "2147483648", "1s", " 1"),
-            "--start-limit": ("0", "-1", "2147483648", "+1", "1\n[Service]"),
+            "--start-limit": ("-1", "2147483648", "+1", "1\n[Service]"),
         }
         for flag, inputs in cases.items():
             for value in inputs:
@@ -122,6 +123,28 @@ class SystemdProfile(unittest.TestCase):
         for path in self.output.iterdir():
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
+    def test_restart_policy_for_all_roles(self):
+        for limit, interval, burst, restart in (
+            ("0", "0", None, "always"),
+            ("000", "0", None, "always"),
+            ("1", "300s", "1", "on-failure"),
+            ("0003", "300s", "3", "on-failure"),
+            ("2147483647", "300s", "2147483647", "on-failure"),
+        ):
+            output = self.root / ("policy-" + limit)
+            result = self.invoke(dict(self.values, **{
+                "--start-limit": limit, "--restart-delay-seconds": "0007",
+                "--output-dir": str(output)}))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for role in ROLES:
+                with self.subTest(limit=limit, role=role):
+                    unit = configparser.ConfigParser(interpolation=None)
+                    unit.read(output / ("cellglen-" + role + ".service"))
+                    self.assertEqual(unit["Unit"]["StartLimitIntervalSec"], interval)
+                    self.assertEqual(unit["Unit"].get("StartLimitBurst"), burst)
+                    self.assertEqual(unit["Service"]["Restart"], restart)
+                    self.assertEqual(unit["Service"]["RestartSec"], "7s")
+
     def test_every_published_product_unit_has_exec_elevation_restrictions(self):
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -129,7 +152,6 @@ class SystemdProfile(unittest.TestCase):
             unit = configparser.ConfigParser(interpolation=None)
             unit.read(self.output / ('cellglen-' + role + '.service'))
             service = unit['Service']
-            self.assertEqual(unit['Unit']['StartLimitIntervalSec'], '300s')
             self.assertEqual(service['LimitNOFILE'], '1048576')
             self.assertEqual(service['TasksMax'], 'infinity')
             self.assertEqual(service['OOMScoreAdjust'], '-900')
@@ -191,32 +213,33 @@ class SystemdProfile(unittest.TestCase):
         for syscall in ("socket(", "connect(", "sendto(", "sendmsg(", "bind(", "listen("):
             self.assertNotIn(syscall, evidence)
 
-    @unittest.skipUnless(Path("/usr/bin/systemd-analyze").is_file(),
+    @unittest.skipUnless(SYSTEMD_ANALYZE,
                          "systemd-analyze unavailable: parser checks skipped, not qualification")
     def test_complete_units_pass_actual_systemd_parser_with_unusual_paths(self):
         for index, suffix in enumerate(("ordinary", "space dollar$ percent%")):
-            with self.subTest(path=suffix):
-                binaries = self.root / ("bin " + suffix)
-                configs = self.root / ("config quote\" slash\\ " + suffix)
-                binaries.mkdir()
-                configs.mkdir()
-                executable = binaries / BINARY
-                executable.write_text("#!/bin/sh\nexit 0\n")
-                executable.chmod(0o700)
-                output = self.root / ("parser-" + str(index))
-                result = self.invoke(dict(self.values, **{
-                    "--bin-dir": str(binaries), "--config-dir": str(configs),
-                    "--output-dir": str(output)}))
-                self.assertEqual(result.returncode, 0, result.stderr)
-                verified = subprocess.run([
-                    "/usr/bin/systemd-analyze", "--generators=no", "--man=no", "verify",
-                    *[str(path) for path in sorted(output.iterdir())]],
-                    capture_output=True, text=True, timeout=30,
-                    env={**os.environ, "LC_ALL": "C", "SYSTEMD_LOG_COLOR": "0"})
-                self.assertEqual(verified.returncode, 0, verified.stderr)
-                # systemd often reports invalid directives while returning success.
-                for diagnostic in ("Unknown key", "Unknown lvalue", "Failed to parse", "ignoring:"):
-                    self.assertNotIn(diagnostic, verified.stderr)
+            binaries = self.root / ("bin " + suffix)
+            configs = self.root / ("config quote\" slash\\ " + suffix)
+            binaries.mkdir()
+            configs.mkdir()
+            executable = binaries / BINARY
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o700)
+            for limit in ("0", "000", "3"):
+                with self.subTest(path=suffix, limit=limit):
+                    output = self.root / f"parser-{index}-{limit}"
+                    result = self.invoke(dict(self.values, **{
+                        "--bin-dir": str(binaries), "--config-dir": str(configs),
+                        "--start-limit": limit, "--output-dir": str(output)}))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    verified = subprocess.run([
+                        SYSTEMD_ANALYZE, "--generators=no", "--man=no", "verify",
+                        *[str(path) for path in sorted(output.iterdir())]],
+                        capture_output=True, text=True, timeout=30,
+                        env={**os.environ, "LC_ALL": "C", "SYSTEMD_LOG_COLOR": "0"})
+                    self.assertEqual(verified.returncode, 0, verified.stderr)
+                    # systemd often reports invalid directives while returning success.
+                    for diagnostic in ("Unknown key", "Unknown lvalue", "Failed to parse", "ignoring:"):
+                        self.assertNotIn(diagnostic, verified.stderr)
 
     @unittest.skipUnless(Path("/dev/full").is_char_device(), "/dev/full unavailable")
     def test_completion_stream_failure_retains_all_published_units(self):
