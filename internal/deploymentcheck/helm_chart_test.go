@@ -392,8 +392,123 @@ func TestHelmHostSurvivalLimits(t *testing.T) {
 	}
 }
 
+func TestHelmSidecarLivenessProbe(t *testing.T) {
+	type probe struct {
+		Exec             struct{ Command []string }
+		PeriodSeconds    int `yaml:"periodSeconds"`
+		TimeoutSeconds   int `yaml:"timeoutSeconds"`
+		FailureThreshold int `yaml:"failureThreshold"`
+	}
+	type initContainer struct {
+		Name          string
+		StartupProbe  *probe `yaml:"startupProbe"`
+		LivenessProbe *probe `yaml:"livenessProbe"`
+	}
+	const helperPath = "/opt/cellglen/vmm-helper"
+	const socketPath = "/run/cellglen/vmm-helper.sock"
+	const liveness = "nodeAgent.vmmHelper.sidecar.livenessProbe"
+	for _, tc := range []struct {
+		name, profile  string
+		set            []string
+		helper, socket string
+		livenessTiming [3]int
+	}{
+		{name: "default", profile: "sidecar", helper: helperPath, socket: socketPath, livenessTiming: [3]int{10, 2, 3}},
+		// Helm removes defaults overridden with null, reproducing the missing
+		// keys seen when reusing values from a chart without probe defaults.
+		{
+			name: "omitted", profile: "sidecar", helper: helperPath, socket: socketPath,
+			set: []string{"--set", liveness + "=null"}, livenessTiming: [3]int{10, 2, 3},
+		},
+		{
+			name: "partial", profile: "sidecar", helper: helperPath, socket: socketPath,
+			set: []string{"--set", liveness + ".enabled=null," + liveness + ".periodSeconds=7," +
+				liveness + ".timeoutSeconds=null," + liveness + ".failureThreshold=null"},
+			livenessTiming: [3]int{7, 2, 3},
+		},
+		{
+			name: "overrides", profile: "sidecar",
+			set: []string{
+				"--set", "nodeAgent.worker.helper=/opt/cellglen/custom-helper,nodeAgent.vmmHelper.socketPath=/run/custom-helper/helper.sock",
+				"--set", liveness + ".periodSeconds=7," + liveness + ".timeoutSeconds=3," + liveness + ".failureThreshold=1",
+			},
+			helper: "/opt/cellglen/custom-helper", socket: "/run/custom-helper/helper.sock", livenessTiming: [3]int{7, 3, 1},
+		},
+		{
+			name: "disabled", profile: "sidecar", helper: helperPath, socket: socketPath,
+			set: []string{"--set", liveness + ".enabled=false," + liveness + ".periodSeconds=null," +
+				liveness + ".timeoutSeconds=null," + liveness + ".failureThreshold=null"},
+		},
+		{name: "host-systemd", profile: "host-systemd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := helmTemplate(t, tc.profile, tc.set...)
+			if err != nil {
+				t.Fatalf("helm template: %v\n%s", err, out)
+			}
+			dec := yaml.NewDecoder(bytes.NewReader(out))
+			for {
+				var doc struct {
+					Kind     string
+					Metadata struct{ Name string }
+					Spec     struct {
+						Template struct {
+							Spec struct {
+								InitContainers []initContainer `yaml:"initContainers"`
+							}
+						}
+					}
+				}
+				if err := dec.Decode(&doc); err == io.EOF {
+					t.Fatal("node-agent DaemonSet not rendered")
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if doc.Kind != "DaemonSet" || doc.Metadata.Name != "cellglen-node-agent" {
+					continue
+				}
+				init := doc.Spec.Template.Spec.InitContainers
+				i := slices.IndexFunc(init, func(c initContainer) bool { return c.Name == "vmm-helper" })
+				if tc.helper == "" {
+					if i != -1 {
+						t.Fatal("vmm-helper sidecar rendered in host-systemd mode")
+					}
+					return
+				}
+				if i == -1 {
+					t.Fatal("vmm-helper native sidecar not rendered")
+				}
+				assertProbe := func(name string, p *probe, command []string, timing [3]int) {
+					t.Helper()
+					if p == nil || !slices.Equal(p.Exec.Command, command) ||
+						[3]int{p.PeriodSeconds, p.TimeoutSeconds, p.FailureThreshold} != timing {
+						t.Fatalf("%s = %+v, want command %q and period/timeout/failure threshold %v", name, p, command, timing)
+					}
+				}
+				startup := []string{tc.helper, "socket-check", "--socket=" + tc.socket}
+				assertProbe("startupProbe", init[i].StartupProbe, startup, [3]int{1, 2, 30})
+				if tc.livenessTiming == [3]int{} {
+					if init[i].LivenessProbe != nil {
+						t.Fatal("livenessProbe rendered when disabled")
+					}
+				} else {
+					assertProbe("livenessProbe", init[i].LivenessProbe, append(startup, "--ping"), tc.livenessTiming)
+				}
+				return
+			}
+		})
+	}
+}
+
 func TestHelmRejectsInvalidProfiles(t *testing.T) {
+	const helperLiveness = "nodeAgent.vmmHelper.sidecar.livenessProbe"
 	for _, tc := range []struct{ value, message string }{
+		{helperLiveness + ".initialDelaySeconds=1", "initialDelaySeconds"},
+		{helperLiveness + ".enabled=1", "enabled"},
+		{helperLiveness + ".enabled=yes", "enabled"},
+		{helperLiveness + ".periodSeconds=0", "periodSeconds"},
+		{helperLiveness + ".timeoutSeconds=0", "timeoutSeconds"},
+		{helperLiveness + ".failureThreshold=0", "failureThreshold"},
 		{"nodeAgent.resources.limits.memory=4Gi", "4Gi system reserve"},
 		{"nodeAgent.resources.limits.memory=4096Mi", "4Gi system reserve"},
 		{"nodeAgent.resources.limits.memory=3.5Gi", "4Gi system reserve"},

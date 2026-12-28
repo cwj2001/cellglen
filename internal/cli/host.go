@@ -41,12 +41,14 @@ Subcommands:
   host boot-verify -config CONFIG_PATH  (read-only, run as the node service user)
 
 Workload memory options for host setup (Linux KVM):
-  --parent-memory-max-bytes N   Override the automatic workload memory ceiling.
+  --parent-memory-max-bytes N   Set a hard ceiling; alone, this resets memory.high=max.
   --parent-memory-high-bytes N  Set a throttle threshold below an explicit ceiling.
   --parent-memory-unlimited    Explicitly clear both limits instead of autosizing.
   --force-memory-limit         Permit a live reduction that could reclaim or OOM-kill workloads.
-  Finite values must be page-aligned. On hosts below 5 GiB automatic sizing leaves
-  existing limits untouched. Memory isolation requires delegated runtimeCPU.
+  Finite values must be page-aligned. Automatic sizing leaves limits untouched
+  below 5 GiB RAM. Otherwise it sets memory.high=max without swap, or a finite
+  threshold with swap. Re-run host setup to replace a previously saved threshold.
+  Memory isolation requires delegated runtimeCPU.
 
 Security invariants:
   - Sudoers drop-in grants NOPASSWD ONLY to the exact vmm-helper path (NEVER cellglen or any other binary)
@@ -113,7 +115,7 @@ type hostEnv struct {
 	lstat             func(string) (fileMeta, error)
 	prepareState      func(string) (bool, error)
 	prepareCgroup     func(string, int, int, hostboot.Config, hostboot.PrepareCgroupOptions) (bool, error)
-	verifyBoot        func(firecracker.JailConfig, int) error
+	verifyBoot        func(firecracker.JailConfig, int, string) error
 	readBootPolicy    func(string) (firecracker.JailConfig, error)
 	readFile          func(string) ([]byte, error)
 	readSafeFile      func(string, hostFileRules) ([]byte, error)
@@ -149,7 +151,7 @@ func defaultHostEnv() hostEnv {
 		lstat:          osLstatMeta,
 		prepareState:   hostboot.PrepareState,
 		prepareCgroup:  hostboot.PrepareCgroupWithOptions,
-		verifyBoot:     hostboot.Verify,
+		verifyBoot:     hostboot.VerifyWithConfig,
 		readBootPolicy: hostboot.ReadPolicy,
 		readFile:       os.ReadFile,
 		readSafeFile:   osReadHostFile,
@@ -935,11 +937,11 @@ func hostSetupMemoryLimits(c *hostboot.Config, opts hostSetupOptions, poolBytes 
 	c.ParentMemoryHighBytes = opts.parentMemoryHighBytes
 	c.ParentMemoryUnlimited = opts.parentMemoryUnlimited
 	if c.ParentMemoryMaxBytes == 0 && c.ParentMemoryHighBytes == 0 && !c.ParentMemoryUnlimited {
-		total, err := hostboot.ReadMemTotal(env.readFile)
+		total, swap, err := hostboot.ReadMemInfo(env.readFile)
 		if err != nil {
 			return fmt.Errorf("%w; supply --parent-memory-max-bytes or --parent-memory-unlimited to override discovery", err)
 		}
-		c.ParentMemoryMaxBytes, c.ParentMemoryHighBytes = hostboot.ComputeNodeParentMemoryLimits(total, uint64(poolBytes), uint64(os.Getpagesize()))
+		c.ParentMemoryMaxBytes, c.ParentMemoryHighBytes = hostboot.ComputeNodeParentMemoryLimits(total, swap, uint64(poolBytes), uint64(os.Getpagesize()))
 	}
 	return c.Validate()
 }
@@ -951,10 +953,11 @@ func hostMemoryPlan(c hostboot.Config, force bool) string {
 	if c.ParentMemoryMaxBytes == 0 {
 		return "leave memory.max and memory.high unchanged"
 	}
-	plan := fmt.Sprintf("memory.max=%d, leave memory.high unchanged", c.ParentMemoryMaxBytes)
+	high := "max"
 	if c.ParentMemoryHighBytes != 0 {
-		plan = fmt.Sprintf("memory.max=%d, memory.high=%d", c.ParentMemoryMaxBytes, c.ParentMemoryHighBytes)
+		high = strconv.FormatUint(c.ParentMemoryHighBytes, 10)
 	}
+	plan := fmt.Sprintf("memory.max=%d, memory.high=%s", c.ParentMemoryMaxBytes, high)
 	if force {
 		plan += " (live reduction forced)"
 	}
@@ -1145,7 +1148,7 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 		res.Steps = append(res.Steps, hostStepResult{Step: "cgroup_v2", Status: "failed", Detail: err.Error()})
 		return res, "invalid_workload_limits", 2
 	}
-	bootCfgPath := filepath.Join(filepath.Dir(env.jailConfigPath), filepath.Base(hostboot.ConfigPath))
+	bootCfgPath := env.bootConfigPath()
 	cpuMaxLine := fmt.Sprintf("%d %d", parentQuotaUS, periodUS)
 	memoryPlan := hostMemoryPlan(bootCfg, opts.forceMemoryLimit)
 	backingParent := jailCfg.StateDir + "-private"

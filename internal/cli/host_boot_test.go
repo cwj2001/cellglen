@@ -35,15 +35,16 @@ func TestHostBootVerifyRunsAsNodeAndFailsBeforeServe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	env.jailConfigPath = "/etc/node-vmm/vmm-helper.json"
 	env.readBootPolicy = func(p string) (firecracker.JailConfig, error) {
-		if p != firecracker.JailConfigPath {
+		if p != env.jailConfigPath {
 			return firecracker.JailConfig{}, errors.New("not installed policy")
 		}
 		return jail, nil
 	}
 	var hostErr error
-	env.verifyBoot = func(c firecracker.JailConfig, uid int) error {
-		if c.StateDir != jail.StateDir || c.CgroupRoot != jail.CgroupRoot || uid != jail.NodeUID {
+	env.verifyBoot = func(c firecracker.JailConfig, uid int, bootPath string) error {
+		if c.StateDir != jail.StateDir || c.CgroupRoot != jail.CgroupRoot || uid != jail.NodeUID || bootPath != "/etc/node-vmm/host-boot.json" {
 			return errors.New("verification used the wrong installed custody")
 		}
 		return hostErr
@@ -62,6 +63,8 @@ func TestHostBootVerifyRunsAsNodeAndFailsBeforeServe(t *testing.T) {
 	run(0, "")
 	hostErr = errors.New("state mount lacks nosuid,noexec")
 	run(1, "nosuid,noexec")
+	hostErr = errors.New("memory.max: wanted 1073741824, got max")
+	run(1, "memory.max")
 	hostErr = nil
 	env.geteuid = func() int { return jail.NodeUID + 1 }
 	run(1, "installed helper policy")
@@ -80,7 +83,7 @@ func testNodeBootConfigSize(t *testing.T, dir string, env hostEnv, fs *fakeHostF
 	}
 	env.geteuid = func() int { return jail.NodeUID }
 	env.readBootPolicy = func(string) (firecracker.JailConfig, error) { return jail, nil }
-	env.verifyBoot = func(firecracker.JailConfig, int) error { return nil }
+	env.verifyBoot = func(firecracker.JailConfig, int, string) error { return nil }
 	path := filepath.Join(dir, "config", "node-agent.json")
 	for _, size := range []int{1536 << 10, 2 << 20, 2<<20 + 1} {
 		fs.padConfig(path, size)

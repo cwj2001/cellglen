@@ -262,6 +262,17 @@ class HelmChartValidationTests(HelmChartTestCase):
             for key in ("preStopSleepSeconds", "shutdownDrainDelaySeconds"):
                 for bad in (-1, 31, 1.5, "5s"):
                     invalid_cases.append((f"{role}.{key}={bad}", {role: {key: bad}}))
+        invalid_helper_probes = [False, None, {"initialDelaySeconds": 1}]
+        invalid_helper_probes += [{"enabled": bad} for bad in ("true", 1, None)]
+        invalid_helper_probes += [
+            {key: bad}
+            for key in ("periodSeconds", "timeoutSeconds", "failureThreshold")
+            for bad in (0, -1, 1.5, "2", True, None)
+        ]
+        for probe in invalid_helper_probes:
+            invalid_cases.append((f"invalid helper sidecar livenessProbe: {probe!r}", {
+                "nodeAgent": {"vmmHelper": {"sidecar": {"livenessProbe": probe}}},
+            }))
         for label, bad_override in invalid_cases:
             with self.subTest(case=label):
                 candidate = deep_merge(self.default_values, bad_override)
@@ -1028,6 +1039,12 @@ class HelmChartValidationTests(HelmChartTestCase):
             "exec": {"command": [helper_c["command"][0], "socket-check", "--socket=/run/cellglen/vmm-helper.sock"]},
             "periodSeconds": 1, "timeoutSeconds": 2, "failureThreshold": 30,
         })
+        self.assertEqual(helper_c["livenessProbe"], {
+            "exec": {"command": [
+                "/opt/cellglen/vmm-helper", "socket-check", "--socket=/run/cellglen/vmm-helper.sock", "--ping",
+            ]},
+            "periodSeconds": 10, "timeoutSeconds": 2, "failureThreshold": 3,
+        })
         self.assertEqual(helper_c["image"], "registry.example.test/helper:custom")
         self.assertEqual(helper_c["imagePullPolicy"], "Never")
         self.assertEqual(helper_c["resources"], {
@@ -1075,6 +1092,35 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertEqual(worker["sharedMemfd"], "auto")
         self.assertIs(worker["uffdHotset"], False)
         self.assertNotIn("jailerMemoryMerge", worker)
+
+    def test_sidecar_liveness_probe_overrides_and_disable(self) -> None:
+        startup = ["/opt/cellglen/custom-helper", "socket-check", "--socket=/run/custom-helper/helper.sock"]
+        defaults = {"periodSeconds": 10, "timeoutSeconds": 2, "failureThreshold": 3}
+        overrides = {"periodSeconds": 7, "timeoutSeconds": 3, "failureThreshold": 1}
+        # Helm removes defaulted keys set to null before schema validation and rendering.
+        unset = dict.fromkeys(("enabled", *defaults))
+        for name, probe, timing in (
+            ("omitted", None, defaults),
+            ("partial", {**unset, "periodSeconds": 7}, {**defaults, "periodSeconds": 7}),
+            ("overrides", {"enabled": True, **overrides}, overrides),
+            ("disabled", {**unset, "enabled": False}, None),
+        ):
+            with self.subTest(case=name):
+                docs = self.render_chart({"nodeAgent": {
+                    "worker": {"helper": "/opt/cellglen/custom-helper"},
+                    "vmmHelper": {
+                        "mode": "sidecar",
+                        "socketPath": "/run/custom-helper/helper.sock",
+                        "sidecar": {"livenessProbe": probe},
+                    },
+                }})
+                ds = next(d for d in docs if d["kind"] == "DaemonSet" and d["metadata"]["name"] == "cellglen-node-agent")
+                helper = next(c for c in ds["spec"]["template"]["spec"]["initContainers"] if c["name"] == "vmm-helper")
+                self.assertEqual(helper["startupProbe"]["exec"]["command"], startup)
+                if timing is None:
+                    self.assertNotIn("livenessProbe", helper)
+                else:
+                    self.assertEqual(helper["livenessProbe"], {"exec": {"command": [*startup, "--ping"]}, **timing})
 
     def test_sidecar_omitted_defaults_and_explicit_zero(self) -> None:
         profile = helm_profile("sidecar.yaml")

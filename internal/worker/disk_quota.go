@@ -584,7 +584,7 @@ func (n *NodeResources) reserveCache(ctx context.Context, key string, kind DiskC
 		return nil, errors.New("node resource authority closed")
 	default:
 	}
-	if n.ledgerErr != nil {
+	if n.ledgerErr != nil || n.observeLedgerErr != nil {
 		return nil, errors.New("node resource ledger unavailable")
 	}
 	// Idempotent reuse check for already-committed immutable entries (e.g. template cache on restart).
@@ -878,7 +878,7 @@ func (n *NodeResources) EnsureStagingCache(ctx context.Context, key, owner strin
 		return nil, errors.New("node resource authority closed")
 	default:
 	}
-	if n.ledgerErr != nil {
+	if n.ledgerErr != nil || n.observeLedgerErr != nil {
 		n.mu.Unlock()
 		return nil, errors.New("node resource ledger unavailable")
 	}

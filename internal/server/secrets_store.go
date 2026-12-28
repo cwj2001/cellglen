@@ -209,14 +209,12 @@ func openLocalSecretDB(ctx context.Context, dataDir string) (*sql.DB, error) {
 }
 
 func initPostgresSecretsTable(ctx context.Context, db *sql.DB, schema string) error {
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-secrets:"+schema)
 	if err != nil {
 		return errors.New("cannot begin PostgreSQL secret vault migration")
 	}
+	defer cancel()
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", "cellglen-secrets:"+schema); err != nil {
-		return errors.New("cannot lock PostgreSQL secret vault schema")
-	}
 	if _, err := tx.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS "`+schema+`"`); err != nil {
 		return errors.New("cannot ensure PostgreSQL secret vault schema")
 	}

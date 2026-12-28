@@ -256,19 +256,27 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 		}
 	}()
 	logger.Info("platform listening", "address", listener.Addr().String())
+	return waitForController(ctx, httpServer, done, app.FatalErr(), app.BeginShutdown, *drainDelay)
+}
+
+func waitForController(ctx context.Context, httpServer *http.Server, done, fatal <-chan error, beginShutdown func(), drainDelay time.Duration) error {
+	var fatalErr error
 	select {
 	case err := <-done:
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
 		return err
+	case fatalErr = <-fatal:
+		beginShutdown()
 	case <-ctx.Done():
-		app.BeginShutdown()
-		if *drainDelay > 0 {
-			timer := time.NewTimer(*drainDelay)
+		beginShutdown()
+		if drainDelay > 0 {
+			timer := time.NewTimer(drainDelay)
 			defer timer.Stop()
 			select {
 			case <-timer.C:
+			case fatalErr = <-fatal:
 			case err := <-done:
 				if errors.Is(err, http.ErrServerClosed) {
 					return nil
@@ -276,14 +284,23 @@ func serveController(ctx context.Context, args []string, out io.Writer, logger *
 				return err
 			}
 		}
-		shutdownCtx, stop := context.WithTimeout(context.Background(), 30*time.Second)
-		defer stop()
-		if err := httpServer.Shutdown(shutdownCtx); err != nil {
-			httpServer.Close()
-			return err
-		}
-		return nil
 	}
+
+	shutdownCtx, stop := context.WithTimeout(context.Background(), 30*time.Second)
+	defer stop()
+	shutdownErr := httpServer.Shutdown(shutdownCtx)
+	if shutdownErr != nil {
+		httpServer.Close()
+	}
+	<-done
+	if fatalErr == nil {
+		// A failure can race the end of the drain delay or HTTP shutdown.
+		select {
+		case fatalErr = <-fatal:
+		default:
+		}
+	}
+	return errors.Join(fatalErr, shutdownErr)
 }
 
 func serveNodeAgent(ctx context.Context, args []string, out io.Writer, logger *slog.Logger) error {

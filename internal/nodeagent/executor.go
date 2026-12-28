@@ -68,6 +68,8 @@ func (a *Agent) loadAuthority(ctx context.Context) error {
 			return err
 		}
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return a.loadEgressCustody(ctx)
 }
 func (a *Agent) validateStartupOwnership(parent context.Context) error {
@@ -166,26 +168,44 @@ func (a *Agent) admissionChecksLocked() *Agent {
 	return checks
 }
 
-// The common case is verification, not a ceiling transition. A change must
-// use the normal drain check, including admissions not yet visible in SQLite.
-func (a *Agent) checkAdmissionCeilingLocked(digest string) error {
-	if reason := a.effectiveAdmissionFenceLocked(); reason == AdmissionFenceNodeFenced || reason == AdmissionFenceBootVerify {
+// The planning pass reads the committed WAL snapshot and fetches host evidence
+// only for a transition. Never use that evidence to undo a newer transition.
+func (a *Agent) checkAdmissionCeilingLocked(digest string, gen uint64, saved egressCustody, evidence *egressPolicyEvidence) error {
+	a.egressCustodyGen++
+	if reason := a.effectiveAdmissionFenceLocked(); reason != "" && !isRecoverableEgressFence(reason) {
 		return errors.New(reason)
 	}
-	var raw []byte
-	var saved egressCustody
-	err := a.journal.reader().QueryRow("SELECT value FROM authority WHERE key='egressCustody'").Scan(&raw)
-	if err == nil && strictPersisted(raw, &saved) == nil && saved.Version == 1 && saved.CeilingDigest == digest && canonicalCommandDigest(digest) {
+	if gen != a.egressCeilingGen {
 		if a.egressAdmissionFence != "" {
-			a.egressAdmissionFence = ""
-			a.publishPlacementGateLocked()
+			return errors.New("egress ceiling change during admission")
 		}
+		var err error
+		saved, err = readEgressCustody(a.journal.reader())
+		if err != nil {
+			return err
+		}
+	}
+	if saved.matches(digest) {
+		a.setEgressAdmissionFenceLocked("")
 		return nil
 	}
-	if len(a.journal.admittingKeys) != 0 {
+	if gen != a.egressCeilingGen || len(a.journal.admittingKeys) != 0 {
 		return errors.New("egress ceiling change during admission")
 	}
-	return a.acceptEgressCeilingLocked(digest)
+	return a.acceptEgressCeilingWithEvidenceLocked(digest, evidence)
+}
+
+// The demoter reads the count atomically. Changes also invalidate custody
+// snapshots, even if planning fails before reaching journal admission.
+func (a *Agent) addForegroundCreateLocked(delta int64) {
+	a.egressCustodyGen++
+	a.foregroundCreates.Add(delta)
+}
+
+func (a *Agent) finishForegroundCreate() {
+	a.mu.Lock()
+	a.addForegroundCreateLocked(-1)
+	a.mu.Unlock()
 }
 
 func (a *Agent) clearActiveLocked(sid, related string, restore bool) {
@@ -873,8 +893,9 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 			a.mu.Unlock()
 			return refused("node_capacity")
 		}
-		a.foregroundCreates.Add(1)
-		defer a.foregroundCreates.Add(-1)
+		a.addForegroundCreateLocked(1)
+		defer a.finishForegroundCreate()
+		ceilingGen := a.egressCeilingGen
 		volumeMgr := a.volumeMgr
 		direct := a.directPeer != nil
 		a.mu.Unlock()
@@ -974,6 +995,16 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 		captured, q.brokerAdmission, policyErr = a.admitBrokerRoutes(captured, q.brokerAdmission)
 		if policyErr != nil || acceptedImport && !slices.Equal(imported.RouteGrants, captured.CredentialRouteGrants) {
 			return refused("egress_not_permitted")
+		}
+
+		savedCeiling, err := readEgressCustody(checks.journal.db)
+		if err != nil {
+			return refused("egress_ceiling_unavailable")
+		}
+		var evidence *egressPolicyEvidence
+		if !savedCeiling.matches(ceilingDigest) {
+			policySource, _ := checks.engine.(egressPolicySource)
+			evidence = readEgressPolicy(policySource)
 		}
 
 		// Prepare request-only data off-lock. The second pass still rechecks
@@ -1130,7 +1161,7 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 				return refused(code)
 			}
 		}
-		ceilingErr := a.checkAdmissionCeilingLocked(ceilingDigest)
+		ceilingErr := a.checkAdmissionCeilingLocked(ceilingDigest, ceilingGen, savedCeiling, evidence)
 		reason := a.effectiveAdmissionFenceLocked()
 		if reason == AdmissionFenceNodeFenced || reason == AdmissionFenceBootVerify {
 			a.mu.Unlock()
@@ -1546,6 +1577,9 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 	if j.admittingIDs == nil {
 		j.admittingIDs = make(map[string]chan struct{})
 	}
+	if starting {
+		a.egressCustodyGen++
+	}
 	j.admittingKeys[q.Key] = journalAdmission{done: admitCh, templateID: i.TemplateID}
 	j.admittingIDs[sid] = admitCh
 	if q.Operation == "capture" {
@@ -1574,6 +1608,9 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 		}
 	}
 	a.mu.Lock()
+	if starting {
+		a.egressCustodyGen++
+	}
 	delete(j.admittingKeys, q.Key)
 	delete(j.admittingIDs, sid)
 	if q.Operation == "capture" {

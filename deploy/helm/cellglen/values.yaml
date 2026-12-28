@@ -728,6 +728,14 @@ nodeAgent:
         limits:
           cpu: "1"
           memory: 512Mi
+      # Rollout: the host-mounted /opt/cellglen/vmm-helper must be >= v0.9.1
+      # before enabling. Upgrade the host helper first, or temporarily set
+      # enabled: false during rollout.
+      livenessProbe:
+        enabled: true
+        periodSeconds: 10
+        timeoutSeconds: 2
+        failureThreshold: 3
 
   dynamicRulesKey:
     existingSecret: ""

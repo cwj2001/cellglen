@@ -24,10 +24,17 @@ func (a *Agent) checkEgressRestore(ctx context.Context, id string, captured egre
 	return egress.CheckRestore(ceiling, captured)
 }
 
+type egressPlanner interface {
+	PlanEgress(context.Context, string, egress.Request, string, core.Storage) (egress.Captured, error)
+}
+
 func (a *Agent) resolveEgress(ctx context.Context, id string, request egress.Request, mode string, storage core.Storage) (egress.Captured, error) {
-	if planner, ok := a.engine.(interface {
-		PlanEgress(context.Context, string, egress.Request, string, core.Storage) (egress.Captured, error)
-	}); ok {
+	planner, _ := a.engine.(egressPlanner)
+	return a.planEgress(ctx, planner, id, request, mode, storage)
+}
+
+func (a *Agent) planEgress(ctx context.Context, planner egressPlanner, id string, request egress.Request, mode string, storage core.Storage) (egress.Captured, error) {
+	if planner != nil {
 		return planner.PlanEgress(ctx, id, request, mode, storage)
 	}
 	ceiling := egress.Ceiling{

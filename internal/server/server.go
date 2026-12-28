@@ -108,6 +108,8 @@ type Server struct {
 	policyStream      policyStream
 	closeOnce         sync.Once
 	shuttingDown      atomic.Bool
+	tcpListenerFailed atomic.Bool
+	fatalErr          chan error
 	diagnosticSlots   chan struct{}
 	volumes           *volumeAPI
 }
@@ -128,7 +130,11 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 			return nil, err
 		}
 	}
-	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, bindings: make(map[string]core.Storage, len(cfg.StorageBindings))}, observeDone: make(chan struct{})}
+	s := &Server{
+		sandboxGateway: &sandboxGateway{cfg: cfg, bindings: make(map[string]core.Storage, len(cfg.StorageBindings))},
+		observeDone:    make(chan struct{}),
+		fatalErr:       make(chan error, 1),
+	}
 	if s.spawnKeys, err = loadSpawnCapabilityKeys(cfg.SpawnCapabilityKeyFile, cfg.PreviousSpawnCapabilityKeyFile); err != nil {
 		return nil, err
 	}
@@ -187,7 +193,10 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 			return nil, err
 		}
 	}
-	if err := s.initTemplateCache(ctx); err != nil {
+	templateCtx, cancelTemplates := context.WithTimeout(ctx, store.DefaultStartupQueryTimeout)
+	err = s.initTemplateCache(templateCtx)
+	cancelTemplates()
+	if err != nil {
 		return nil, fmt.Errorf("read managed templates: %w", err)
 	}
 	s.secrets, err = openSecretVaultWithDB(ctx, cfg, sharedPG)
@@ -210,7 +219,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		err = s.refreshIdentity(ctx, &cfg)
 	}
 	if err == nil {
-		s.day2, err = s.newDay2Ops()
+		s.day2, err = s.newDay2Ops(ctx)
 		if err == nil {
 			s.day2.trace = s.traceHandler
 			s.day2.cfg.ListSandboxes = s.listDrainTargets
@@ -378,6 +387,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
 }
 
+// FatalErr receives the first fatal runtime error from the controller.
+func (s *Server) FatalErr() <-chan error { return s.fatalErr }
+
 // BeginShutdown withdraws readiness without closing the listener or cutting
 // off requests while the load balancer propagates endpoint removal.
 func (s *Server) BeginShutdown() { s.shuttingDown.Store(true) }
@@ -490,9 +502,18 @@ func (s *sandboxGateway) managementInput(next http.HandlerFunc) http.HandlerFunc
 		next(w, managementjson.WithAllowance(r, allowance))
 	}
 }
+
+const (
+	readinessShuttingDown      = "shutting_down"
+	readinessTCPListenerFailed = "tcp_listener_failed"
+)
+
 func (s *Server) readiness() readinessStatus {
 	if s.shuttingDown.Load() {
-		return readinessStatus{Reason: "shutting_down"}
+		return readinessStatus{Reason: readinessShuttingDown}
+	}
+	if s.tcpListenerFailed.Load() {
+		return readinessStatus{Reason: readinessTCPListenerFailed}
 	}
 	return s.router.readiness()
 }

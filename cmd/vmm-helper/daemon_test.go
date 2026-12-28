@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	_ "unsafe" // go:linkname for the firecracker test-only peer UID override
 
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -91,13 +92,38 @@ func shortSocketDir(t *testing.T) string {
 	return dir
 }
 
+func nonRootTestDaemonID(id int) int {
+	if id == 0 {
+		return 10001
+	}
+	return id
+}
+
+func testDaemonNodeUID() int { return nonRootTestDaemonID(os.Geteuid()) }
+
+// Exercise the node lane even when tests are run as root. Preserve the real
+// peer PID for dispatch paths that depend on it.
+func testDaemonNodePeer(conn *net.UnixConn) (unix.Ucred, error) {
+	cred, err := firecracker.PeerCredentials(conn)
+	cred.Uid = uint32(nonRootTestDaemonID(int(cred.Uid)))
+	cred.Gid = uint32(nonRootTestDaemonID(int(cred.Gid)))
+	return cred, err
+}
+
 func startTestDaemonServer(t *testing.T, srv *daemonServer) string {
 	t.Helper()
-	ln, dev, ino, err := bindDaemonSocket(srv.socketPath, os.Getegid(), false)
+	srv.peerCred = testDaemonNodePeer
+	return startTestDaemonListener(t, srv)
+}
+
+func startTestDaemonListener(t *testing.T, srv *daemonServer) string {
+	t.Helper()
+	gid := nonRootTestDaemonID(os.Getegid())
+	ln, dev, ino, err := bindDaemonSocket(srv.socketPath, gid, false)
 	if err != nil {
 		t.Fatalf("bindDaemonSocket: %v", err)
 	}
-	srv.sockDev, srv.sockIno, srv.sockGID = dev, ino, os.Getegid()
+	srv.sockDev, srv.sockIno, srv.sockGID = dev, ino, gid
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -131,10 +157,380 @@ func rawDaemonRPC(sockPath, verb string, args []string, input []byte) (firecrack
 	return resp, out, err
 }
 
-func TestDaemonServerRejectsUnauthorizedPeer(t *testing.T) {
-	if os.Getegid() == 0 {
-		t.Skip("test expects non-zero GID peer")
+func newDaemonPingFixture(t *testing.T, cred unix.Ucred) *daemonServer {
+	t.Helper()
+	policy := filepath.Join(t.TempDir(), "policy.json")
+	atomicWriteFile(t, policy, []byte("node policy"))
+	srv := newDaemonServer(filepath.Join(shortSocketDir(t), "ping.sock"), policy, nil)
+	srv.peerCred = func(*net.UnixConn) (unix.Ucred, error) { return cred, nil }
+	srv.lockPolicy = func(string) (io.Closer, error) {
+		t.Error("ping or rejected request touched the policy lock")
+		return nil, errors.New("unexpected policy lock")
 	}
+	srv.lockStatsPolicy = srv.lockPolicy
+	srv.openAuth = func(*pidfdReaper) (*authority, error) {
+		t.Error("ping fixture attempted to open authority")
+		return nil, errors.New("unexpected authority load")
+	}
+	return srv
+}
+
+func cacheDaemonPingPolicy(t *testing.T, srv *daemonServer, uid uint32) {
+	t.Helper()
+	stamp, err := statPolicyFile(srv.policyPath)
+	uffdMust(t, err)
+	srv.mu.Lock()
+	srv.cached = &cachedAuthority{auth: &authority{config: testDaemonConfig(int(uid))}, stamp: stamp}
+	srv.mu.Unlock()
+}
+
+func dialDaemonAdmissionTest(t *testing.T, sock string) *net.UnixConn {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	conn, err := (&net.Dialer{Deadline: deadline}).Dial("unix", sock)
+	uffdMust(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	uffdMust(t, conn.SetDeadline(deadline))
+	return conn.(*net.UnixConn)
+}
+
+func writeDaemonAdmissionTest(t *testing.T, conn *net.UnixConn, verb string, args []string, input []byte) {
+	t.Helper()
+	uffdMust(t, firecracker.WriteHelperRPCRequest(conn, firecracker.HelperRPCRequest{Verb: verb, Args: args}, input))
+}
+
+func expectDaemonClosed(t *testing.T, conn *net.UnixConn) {
+	t.Helper()
+	defer conn.Close()
+	var trailing [1]byte
+	if n, err := conn.Read(trailing[:]); n != 0 || err != io.EOF {
+		t.Fatalf("expected daemon to close connection, read %d bytes: %v", n, err)
+	}
+}
+
+func readDaemonAdmissionTest(t *testing.T, conn *net.UnixConn, wantErr, wantOutput string) {
+	t.Helper()
+	resp, out, fd, err := firecracker.ReadHelperRPCResponse(conn)
+	if fd != nil {
+		_ = fd.Close()
+	}
+	uffdMust(t, err)
+	if resp.OK != (wantErr == "") || resp.Error != wantErr || string(out) != wantOutput || resp.HasFD || fd != nil {
+		t.Fatalf("response=%+v output=%q fd=%v; want error=%q output=%q without an FD", resp, out, fd, wantErr, wantOutput)
+	}
+	expectDaemonClosed(t, conn)
+}
+
+func expectDaemonPing(t *testing.T, sock, wantErr string) {
+	t.Helper()
+	conn := dialDaemonAdmissionTest(t, sock)
+	writeDaemonAdmissionTest(t, conn, firecracker.HelperPingVerb, nil, nil)
+	var out string
+	if wantErr == "" {
+		out = "pong\n"
+	}
+	readDaemonAdmissionTest(t, conn, wantErr, out)
+}
+
+func awaitDaemonPermits(t *testing.T, sem chan struct{}, want int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for len(sem) != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("daemon permits in use: got %d want %d", len(sem), want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func fillDaemonPermits(sem chan struct{}) {
+	for range cap(sem) {
+		sem <- struct{}{}
+	}
+}
+
+func TestDaemonPingPeerCredentials(t *testing.T) {
+	const nodeUID = 10001
+	for _, tc := range []struct {
+		name    string
+		cred    unix.Ucred
+		credErr error
+		reject  string
+	}{
+		{name: "root-group", cred: unix.Ucred{Uid: 0, Gid: 0}},
+		{name: "helm-group", cred: unix.Ucred{Uid: 0, Gid: 10001}},
+		{name: "authorized-node", cred: unix.Ucred{Uid: nodeUID, Gid: 10001}},
+		{name: "non-root-zero-gid", cred: unix.Ucred{Uid: nodeUID, Gid: 0}, reject: "close"},
+		{name: "wrong-uid", cred: unix.Ucred{Uid: nodeUID + 1, Gid: 10001}, reject: "helper daemon peer UID does not match configured nodeUID"},
+		{name: "other-user-and-group", cred: unix.Ucred{Uid: nodeUID + 1, Gid: 10002}, reject: "helper daemon peer UID does not match configured nodeUID"},
+		{name: "credential-error", credErr: errors.New("SO_PEERCRED unavailable"), reject: "close"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newDaemonPingFixture(t, tc.cred)
+			var recovered atomic.Bool
+			srv.peerCred = func(*net.UnixConn) (unix.Ucred, error) {
+				if recovered.Load() {
+					return unix.Ucred{Uid: nodeUID, Gid: 10001}, nil
+				}
+				return tc.cred, tc.credErr
+			}
+			cacheDaemonPingPolicy(t, srv, nodeUID)
+			sock := startTestDaemonListener(t, srv)
+			switch tc.reject {
+			case "":
+				expectDaemonPing(t, sock, "")
+			case "close":
+				expectDaemonClosed(t, dialDaemonAdmissionTest(t, sock))
+				recovered.Store(true)
+				expectDaemonPing(t, sock, "") // Rejecting a peer must not stop the listener.
+			default:
+				// The warm cache must reject an unauthorized UID even before it writes a frame.
+				readDaemonAdmissionTest(t, dialDaemonAdmissionTest(t, sock), tc.reject, "")
+			}
+		})
+	}
+}
+
+func TestDaemonPingRejectsPayloadsAndRootRejectsOtherVerbs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		uid  uint32
+	}{{"root", 0}, {"node", 10001}} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newDaemonPingFixture(t, unix.Ucred{Uid: tc.uid, Gid: 10001})
+			cacheDaemonPingPolicy(t, srv, tc.uid)
+			sock := startTestDaemonListener(t, srv)
+			for _, bad := range []struct {
+				args  []string
+				input []byte
+			}{{args: []string{"x"}}, {input: []byte("x")}} {
+				conn := dialDaemonAdmissionTest(t, sock)
+				writeDaemonAdmissionTest(t, conn, firecracker.HelperPingVerb, bad.args, bad.input)
+				readDaemonAdmissionTest(t, conn, "helper ping takes no arguments or input", "")
+			}
+
+			conn := dialDaemonAdmissionTest(t, sock)
+			_, err := conn.Write([]byte{0, 0, 0, 0}) // Invalid frame length.
+			uffdMust(t, err)
+			expectDaemonClosed(t, conn)
+
+			if tc.uid == 0 {
+				for _, verb := range []string{
+					firecracker.HelperStatsVerb, "net-plan", "net-prepared", "net-up", "net-update", "net-inspect",
+					"net-down", "net-dns", "net-audit-open", "net-audit-rules", "audit-counters",
+					"spawn", "boot", "resume", "kill", "clean", "adopt", "vol-attach", "vol-detach",
+					"status", "list", "policy-replace",
+				} {
+					conn := dialDaemonAdmissionTest(t, sock)
+					writeDaemonAdmissionTest(t, conn, verb, nil, nil)
+					readDaemonAdmissionTest(t, conn, fmt.Sprintf("unknown verb %q", verb), "")
+				}
+			}
+			expectDaemonPing(t, sock, "")
+		})
+	}
+}
+
+func TestDaemonNodePingRequiresCurrentCache(t *testing.T) {
+	const uid = 10001
+	srv := newDaemonPingFixture(t, unix.Ucred{Uid: uid, Gid: uid})
+	checked := make(chan struct{}, 1)
+	srv.verifyPeer = func(cred unix.Ucred, cfg firecracker.JailConfig) error {
+		select {
+		case checked <- struct{}{}:
+		default:
+		}
+		return defaultDaemonVerifyPeer(cred, cfg)
+	}
+	exclusive, err := unprivLockPolicy(srv.policyPath, true)
+	uffdMust(t, err)
+	defer exclusive.Close()
+	for _, sem := range []chan struct{}{srv.waitSem, srv.sem, srv.statsSem} {
+		fillDaemonPermits(sem)
+	}
+	sock := startTestDaemonListener(t, srv)
+
+	expectDaemonPing(t, sock, "helper ping unavailable") // No cache yet.
+	cacheDaemonPingPolicy(t, srv, uid)
+	expectDaemonPing(t, sock, "") // No dependence on lifecycle, stats, or policy lock.
+	select {
+	case <-checked:
+	default:
+		t.Fatal("node ping did not verify peer credentials")
+	}
+
+	slow := dialDaemonAdmissionTest(t, sock)
+	select {
+	case <-checked:
+	case <-time.After(time.Second):
+		t.Fatal("slow peer did not reach the pre-frame authorization check")
+	}
+	atomicWriteFile(t, srv.policyPath, []byte("replaced node policy"))
+	writeDaemonAdmissionTest(t, slow, firecracker.HelperPingVerb, nil, nil)
+	readDaemonAdmissionTest(t, slow, "helper ping unavailable", "") // Old stamp cannot authorize.
+	cacheDaemonPingPolicy(t, srv, uid)
+	expectDaemonPing(t, sock, "")
+	uffdMust(t, os.Remove(srv.policyPath))
+	expectDaemonPing(t, sock, "helper ping unavailable") // Stat errors fail closed.
+
+	atomicWriteFile(t, srv.policyPath, []byte("restored node policy"))
+	cacheDaemonPingPolicy(t, srv, uid)
+	srv.evictIdleAuthority()
+	expectDaemonPing(t, sock, "helper ping unavailable") // Current file, evicted cache.
+}
+
+func TestDaemonRootPingIsolatedFromSaturatedNodeLanes(t *testing.T) {
+	srv := newDaemonPingFixture(t, unix.Ucred{})
+	var root atomic.Bool
+	srv.peerCred = func(*net.UnixConn) (unix.Ucred, error) {
+		if root.Load() {
+			return unix.Ucred{Uid: 0, Gid: 10001}, nil
+		}
+		return unix.Ucred{Uid: 10001, Gid: 10001}, nil
+	}
+	exclusive, err := unprivLockPolicy(srv.policyPath, true)
+	uffdMust(t, err)
+	defer exclusive.Close()
+	for _, sem := range []chan struct{}{srv.waitSem, srv.sem, srv.statsSem} {
+		fillDaemonPermits(sem)
+	}
+	sock := startTestDaemonListener(t, srv)
+	for range cap(srv.readSem) {
+		conn := dialDaemonAdmissionTest(t, sock)
+		_, err := conn.Write([]byte{0, 0}) // A partial frame holds the real read permit.
+		uffdMust(t, err)
+	}
+	awaitDaemonPermits(t, srv.readSem, cap(srv.readSem))
+
+	// A full read lane must drop overflow rather than park the accept loop.
+	// Open the root probe behind that overflow, with all four node budgets,
+	// the policy lock, and the cache mutex simultaneously held.
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	expectDaemonClosed(t, dialDaemonAdmissionTest(t, sock))
+	root.Store(true)
+	expectDaemonPing(t, sock, "")
+}
+
+func TestDaemonRootPingAdmissionAndDeadline(t *testing.T) {
+	srv := newDaemonPingFixture(t, unix.Ucred{})
+	var node atomic.Bool
+	srv.peerCred = func(*net.UnixConn) (unix.Ucred, error) {
+		if node.Load() {
+			return unix.Ucred{Uid: 10001, Gid: 10001}, nil
+		}
+		return unix.Ucred{Uid: 0, Gid: 10001}, nil
+	}
+	cacheDaemonPingPolicy(t, srv, 10001)
+	sock := startTestDaemonListener(t, srv)
+
+	var slow [16]*net.UnixConn
+	for i := range slow {
+		slow[i] = dialDaemonAdmissionTest(t, sock)
+		_, err := slow[i].Write([]byte{0, 0})
+		uffdMust(t, err)
+	}
+	awaitDaemonPermits(t, srv.pingSem, len(slow))
+	overflow := dialDaemonAdmissionTest(t, sock)
+	uffdMust(t, overflow.SetReadDeadline(time.Now().Add(time.Second)))
+	expectDaemonClosed(t, overflow)
+	node.Store(true)
+	expectDaemonPing(t, sock, "") // Saturated probes cannot block the node lane.
+	node.Store(false)
+
+	// Without a server read deadline these incomplete frames never close.
+	for _, conn := range slow {
+		expectDaemonClosed(t, conn)
+	}
+	expectDaemonPing(t, sock, "") // Timeouts release the probe budget.
+}
+
+func TestDaemonLifecycleWaitBudgetReleasesReadPermit(t *testing.T) {
+	srv := newDaemonPingFixture(t, unix.Ucred{Uid: 10001, Gid: 10001})
+	srv.readSem = make(chan struct{}, 1)
+	srv.waitSem = make(chan struct{}, 1)
+	srv.sem = make(chan struct{}, 1)
+	cacheDaemonPingPolicy(t, srv, 10001)
+	slots, err := os.Open(t.TempDir())
+	uffdMust(t, err)
+	srv.cached.auth.slots = slots
+	srv.cached.auth.slotFileCheck = allowSlotFile
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	srv.lockPolicy = func(path string) (io.Closer, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return unprivLockPolicy(path, false)
+	}
+	sock := startTestDaemonListener(t, srv)
+	list := func() *net.UnixConn {
+		t.Helper()
+		conn := dialDaemonAdmissionTest(t, sock)
+		writeDaemonAdmissionTest(t, conn, "list", nil, nil)
+		return conn
+	}
+
+	active := list()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("first lifecycle RPC did not reach the policy lock")
+	}
+	queued := list()
+	awaitDaemonPermits(t, srv.waitSem, 1)
+	awaitDaemonPermits(t, srv.readSem, 0)
+	readDaemonAdmissionTest(t, list(), "helper daemon busy", "")
+	expectDaemonPing(t, sock, "") // Both lifecycle permits stay occupied.
+
+	unblock()
+	for _, conn := range []*net.UnixConn{active, queued} {
+		readDaemonAdmissionTest(t, conn, "", "[]\n")
+	}
+}
+
+// Use the unprivileged peer fixture from firecracker's daemon tests without
+// exposing a production API to change the trusted UID.
+//
+//go:linkname daemonTestServerUID github.com/cwj2001/cellglen/internal/vmm/firecracker.daemonExpectedServerUID
+var daemonTestServerUID uint32
+
+func TestDaemonSaturatedSpawnIsCleanRejection(t *testing.T) {
+	srv := newDaemonPingFixture(t, unix.Ucred{})
+	cacheDaemonPingPolicy(t, srv, uint32(testDaemonNodeUID()))
+	fillDaemonPermits(srv.waitSem)
+	sock := startTestDaemonServer(t, srv)
+
+	oldUID := daemonTestServerUID
+	daemonTestServerUID = uint32(os.Geteuid())
+	t.Cleanup(func() { daemonTestServerUID = oldUID })
+	t.Setenv(firecracker.HelperDaemonSocketEnv, sock)
+
+	const id = "vm"
+	dir := t.TempDir()
+	disk := filepath.Join(dir, "vms", id, "rootfs.ext4")
+	uffdMust(t, os.MkdirAll(filepath.Dir(disk), 0700))
+	uffdMust(t, os.WriteFile(disk, nil, 0600))
+	driver := &firecracker.Driver{Root: dir, Helper: filepath.Join(dir, "vmm-helper")}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	run, err := driver.Boot(ctx, id, firecracker.Machine{VCPUs: 1, MemoryMiB: 64}, disk,
+		firecracker.Network{Namespace: "cgvm-7"}, firecracker.Placement{}, "")
+	var rejection *firecracker.HelperDaemonError
+	if !errors.As(err, &rejection) || rejection.Verb != "spawn" || rejection.Message != errDaemonBusy.Error() {
+		t.Fatalf("Boot error = %v, want daemon busy rejection of spawn", err)
+	}
+	if lost := firecracker.SpawnACKLost(err); run != (firecracker.RunIdentity{}) || lost {
+		t.Fatalf("busy spawn left native custody indeterminate: identity=%+v lost ACK=%t error=%v", run, lost, err)
+	}
+}
+
+func TestDaemonServerRejectsUnauthorizedPeer(t *testing.T) {
 	dir := t.TempDir()
 	policyPath := filepath.Join(dir, "policy.json")
 	atomicWriteFile(t, policyPath, []byte(`{"gen":1}`))
@@ -145,8 +541,8 @@ func TestDaemonServerRejectsUnauthorizedPeer(t *testing.T) {
 
 	var lockCalls atomic.Int64
 	var slotCheckCalls atomic.Int64
-	// Configure NodeUID to mismatch our real UID so defaultDaemonVerifyPeer rejects us.
-	wrongUID := os.Geteuid() + 1
+	// Configure NodeUID to mismatch the node peer so defaultDaemonVerifyPeer rejects it.
+	wrongUID := testDaemonNodeUID() + 1
 
 	srv := newDaemonServer(filepath.Join(shortSocketDir(t), "d.sock"), policyPath, nil)
 	srv.chownSocket = nil
@@ -222,9 +618,6 @@ func TestDaemonServerRejectsUnauthorizedPeer(t *testing.T) {
 }
 
 func TestDaemonNetPrepared(t *testing.T) {
-	if os.Getegid() == 0 {
-		t.Skip("test expects non-zero GID peer")
-	}
 	policyPath := filepath.Join(t.TempDir(), "policy.json")
 	atomicWriteFile(t, policyPath, []byte("unauthorized"))
 	slotsDir := t.TempDir()
@@ -240,6 +633,7 @@ func TestDaemonNetPrepared(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
+		h.config.NodeUID = testDaemonNodeUID()
 		switch string(policy) {
 		case "unauthorized":
 			h.config.NodeUID++
@@ -321,9 +715,6 @@ func TestDaemonNetPrepared(t *testing.T) {
 }
 
 func TestDaemonServerRejectsForbiddenVerbs(t *testing.T) {
-	if os.Getegid() == 0 {
-		t.Skip("test expects non-zero GID peer")
-	}
 	dir := t.TempDir()
 	policyPath := filepath.Join(dir, "policy.json")
 	atomicWriteFile(t, policyPath, []byte(`{"gen":1}`))
@@ -345,7 +736,7 @@ func TestDaemonServerRejectsForbiddenVerbs(t *testing.T) {
 			return nil, err
 		}
 		return &authority{
-			config:        testDaemonConfig(os.Geteuid()),
+			config:        testDaemonConfig(testDaemonNodeUID()),
 			slots:         f,
 			gid:           os.Getegid(),
 			reaper:        reaper,
@@ -381,18 +772,12 @@ func TestDaemonDispatchesLiveVolumesAndSharedMemfdSpawn(t *testing.T) {
 
 	srv := newDaemonServer(filepath.Join(shortSocketDir(t), "d.sock"), policy, nil)
 	srv.lockPolicy = func(path string) (io.Closer, error) { return unprivLockPolicy(path, false) }
-	srv.verifyPeer = func(cred unix.Ucred, cfg firecracker.JailConfig) error {
-		if int(cred.Uid) != cfg.NodeUID {
-			return errors.New("unexpected peer UID")
-		}
-		return nil
-	}
 	srv.openAuth = func(reaper *pidfdReaper) (*authority, error) {
 		files, err := os.Open(slots)
 		if err != nil {
 			return nil, err
 		}
-		return &authority{slots: files, config: testDaemonConfig(os.Geteuid()), reaper: reaper, slotFileCheck: allowSlotFile}, nil
+		return &authority{slots: files, config: testDaemonConfig(testDaemonNodeUID()), reaper: reaper, slotFileCheck: allowSlotFile}, nil
 	}
 	sock := startTestDaemonServer(t, srv)
 	for _, tc := range []struct {
@@ -419,9 +804,6 @@ func TestDaemonDispatchesLiveVolumesAndSharedMemfdSpawn(t *testing.T) {
 }
 
 func TestDaemonServerPolicyLockAndReload(t *testing.T) {
-	if os.Getegid() == 0 {
-		t.Skip("test expects non-zero GID peer")
-	}
 	dir := t.TempDir()
 	policyPath := filepath.Join(dir, "policy.json")
 	atomicWriteFile(t, policyPath, []byte(`{"gen":1}`))
@@ -462,12 +844,12 @@ func TestDaemonServerPolicyLockAndReload(t *testing.T) {
 		mu.Lock()
 		gen := len(opened) + 1
 		mu.Unlock()
-		gid := os.Getegid()
+		gid := nonRootTestDaemonID(os.Getegid())
 		if gen > 1 {
 			gid += gen // Simulate nodeGID update across policy reload.
 		}
 		h := &authority{
-			config: testDaemonConfig(os.Geteuid()),
+			config: testDaemonConfig(testDaemonNodeUID()),
 			slots:  f,
 			gid:    gid,
 			reaper: reaper,
@@ -673,9 +1055,6 @@ func TestDaemonServerPolicyLockAndReload(t *testing.T) {
 }
 
 func TestDaemonServerReloadsOnArtifactReplacement(t *testing.T) {
-	if os.Getegid() == 0 {
-		t.Skip("test expects non-zero GID peer")
-	}
 	dir := t.TempDir()
 	policyPath := filepath.Join(dir, "policy.json")
 	atomicWriteFile(t, policyPath, []byte(`{"gen":1}`))
@@ -713,7 +1092,7 @@ func TestDaemonServerReloadsOnArtifactReplacement(t *testing.T) {
 			_ = sf.Close()
 			return nil, err
 		}
-		cfg := testDaemonConfig(os.Geteuid())
+		cfg := testDaemonConfig(testDaemonNodeUID())
 		cfg.Firecracker = binPath
 		cfg.Kernel = kernPath
 		h := &authority{
@@ -786,9 +1165,6 @@ func TestDaemonServerReloadsOnArtifactReplacement(t *testing.T) {
 }
 
 func TestDaemonServerNetDownBurst(t *testing.T) {
-	if os.Getegid() == 0 {
-		t.Skip("test expects non-zero GID peer")
-	}
 	const burst = 128
 	policyPath := filepath.Join(t.TempDir(), "policy.json")
 	atomicWriteFile(t, policyPath, []byte(`{"gen":1}`))
@@ -811,6 +1187,7 @@ func TestDaemonServerNetDownBurst(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
+		h.config.NodeUID = testDaemonNodeUID()
 		h.config.Slots = burst
 		return h, nil
 	}
@@ -837,9 +1214,6 @@ func TestDaemonServerNetDownBurst(t *testing.T) {
 }
 
 func TestDaemonServerStressReload(t *testing.T) {
-	if os.Getegid() == 0 {
-		t.Skip("test expects non-zero GID peer")
-	}
 	dir := t.TempDir()
 	policyPath := filepath.Join(dir, "policy.json")
 	atomicWriteFile(t, policyPath, []byte(`{"gen":0}`))
@@ -871,7 +1245,7 @@ func TestDaemonServerStressReload(t *testing.T) {
 			return nil, err
 		}
 		return &authority{
-			config:        testDaemonConfig(os.Geteuid()),
+			config:        testDaemonConfig(testDaemonNodeUID()),
 			slots:         f,
 			gid:           os.Getegid(),
 			reaper:        reaper,

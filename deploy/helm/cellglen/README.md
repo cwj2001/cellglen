@@ -184,10 +184,23 @@ root from chart values and pins one immutable `vmm-helper.json` for both process
 A root init stages a `0600` daemon copy in a writable `0700` emptyDir so the
 helper can create its lock; the unprivileged agent has only a read-only file.
 The helper starts as a restartable init container after policy staging. Its
-startup probe runs `vmm-helper socket-check` from the helper image, so the
-node-agent starts only once the socket is listening. During Pod termination the
-helper stays running until the node-agent exits. For custom sidecar images,
-make sure the configured helper binary supports `socket-check`.
+startup probe runs `vmm-helper socket-check`, so the node-agent starts only
+once the socket is listening. During Pod termination the helper stays running
+until the node-agent exits.
+
+The liveness probe runs `vmm-helper socket-check --ping` to verify the daemon
+responds. Defaults under `nodeAgent.vmmHelper.sidecar.livenessProbe` are
+`enabled: true`, `periodSeconds: 10`, `timeoutSeconds: 2`, and
+`failureThreshold: 3`. Missing settings use these defaults, even when upgrading
+from v0.9.0 with `helm upgrade --reuse-values`.
+
+Upgrade the host-mounted `/opt/cellglen/vmm-helper` on every KVM node to v0.9.1
+or later **before** upgrading the chart with the liveness probe enabled.
+Updating the sidecar image alone does not replace the host binary. Custom
+helper binaries must support both `socket-check` and `socket-check --ping`.
+If the chart must be upgraded first, temporarily set
+`nodeAgent.vmmHelper.sidecar.livenessProbe.enabled=false`.
+
 Replace `nodeAgent.vmmHelper.controlAddresses`/`controlCIDRs` with the full
 numeric control-plane inventory. Loopback is for examples only. Egress defaults
 to deny. Drain before changing policy or helper mode; never run two helpers on

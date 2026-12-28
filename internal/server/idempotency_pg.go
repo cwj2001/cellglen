@@ -12,13 +12,25 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/store"
 )
 
-// The schema-scoped pool is already open. Serialize first startup across replicas
-// in one PostgreSQL batch (one implicit transaction).
+// The schema-scoped pool is already open. Serialize startup across replicas.
 func (c *idempotencyStore) initPostgres(ctx context.Context, db *sql.DB) error {
-	_, err := db.ExecContext(ctx, `
-		SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':create-idempotency', 0));
+	ctx, stop := store.WithMigrationTimeout(ctx)
+	defer stop()
+	var schema string
+	if err := db.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+		return err
+	}
+	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, schema+":create-idempotency")
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS cellglen_create_idempotency (
 			key TEXT PRIMARY KEY, fingerprint BYTEA NOT NULL, state TEXT NOT NULL,
 			status INT NOT NULL, body BYTEA, trace TEXT NOT NULL DEFAULT '', expires_at TIMESTAMPTZ NOT NULL
@@ -36,11 +48,14 @@ func (c *idempotencyStore) initPostgres(ctx context.Context, db *sql.DB) error {
 		WHERE retain_until IS NULL;
 		DROP INDEX IF EXISTS cellglen_create_idempotency_expiry;
 		CREATE INDEX IF NOT EXISTS cellglen_create_idempotency_reap_idx
-			ON cellglen_create_idempotency (retain_until) WHERE retain_until IS NOT NULL`)
-	if err == nil {
-		c.pg = db
+			ON cellglen_create_idempotency (retain_until) WHERE retain_until IS NOT NULL`); err != nil {
+		return err
 	}
-	return err
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	c.pg = db
+	return nil
 }
 
 func (c *idempotencyStore) acquireClaimWrite(ctx context.Context) (func(time.Duration, error), error) {

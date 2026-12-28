@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -17,8 +18,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/buildinfo"
@@ -33,6 +36,145 @@ import (
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
+
+type controllerTestListener struct {
+	incoming chan net.Conn
+	closed   chan struct{}
+}
+
+func (l controllerTestListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-l.incoming:
+		return conn, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l controllerTestListener) Close() error { close(l.closed); return nil }
+func (controllerTestListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func TestControllerFatalTCPShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		drain   bool
+		timeout bool
+	}{
+		{name: "serving"},
+		{name: "during_drain", drain: true},
+		{name: "force_close", timeout: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				l := controllerTestListener{incoming: make(chan net.Conn, 1), closed: make(chan struct{})}
+				client, conn := net.Pipe()
+				defer client.Close()
+				defer conn.Close()
+				l.incoming <- conn
+
+				active, respond, interrupted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				releaseHandler := sync.OnceFunc(func() { close(respond) })
+				defer releaseHandler()
+				httpServer := controllerHTTPServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					close(active)
+					select {
+					case <-respond:
+						w.WriteHeader(http.StatusNoContent)
+					case <-r.Context().Done():
+						close(interrupted)
+					}
+				}), nil)
+				defer httpServer.Close()
+				done := make(chan error, 1)
+				notifyServeDone := make(chan struct{})
+				finishServe := sync.OnceFunc(func() { close(notifyServeDone) })
+				defer finishServe()
+				go func() {
+					err := httpServer.Serve(l)
+					<-notifyServeDone
+					done <- err
+				}()
+				if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: example\r\nConnection: close\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				<-active
+
+				draining := make(chan struct{})
+				beginShutdown := sync.OnceFunc(func() { close(draining) })
+				fatal := make(chan error, 1)
+				result := make(chan error, 1)
+				go func() { result <- waitForController(ctx, httpServer, done, fatal, beginShutdown, 10*time.Second) }()
+				if tc.drain {
+					cancel()
+					synctest.Wait()
+					select {
+					case <-draining:
+					default:
+						t.Fatal("controller did not withdraw readiness before the drain delay")
+					}
+					select {
+					case <-l.closed:
+						t.Fatal("HTTP listener closed before the drain delay")
+					default:
+					}
+				}
+				failure := errors.New("gateway TCP TLS listener stopped")
+				fatal <- failure
+				synctest.Wait()
+				select {
+				case <-draining:
+				default:
+					t.Fatal("fatal listener error did not withdraw readiness")
+				}
+				select {
+				case <-l.closed:
+				default:
+					t.Fatal("fatal listener error did not immediately stop HTTP accepts")
+				}
+				select {
+				case <-interrupted:
+					t.Fatal("fatal listener error interrupted an active HTTP request before the grace period")
+				default:
+				}
+
+				if tc.timeout {
+					time.Sleep(30 * time.Second)
+					synctest.Wait()
+					select {
+					case <-interrupted:
+					default:
+						t.Fatal("active HTTP request survived the shutdown deadline")
+					}
+				} else {
+					releaseHandler()
+					res, err := http.ReadResponse(bufio.NewReader(client), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					res.Body.Close()
+					if res.StatusCode != http.StatusNoContent {
+						t.Fatalf("active request did not complete gracefully: %s", res.Status)
+					}
+					// Let the HTTP server's shutdown poll observe the completed request.
+					time.Sleep(time.Second)
+					synctest.Wait()
+				}
+				select {
+				case err := <-result:
+					t.Fatalf("shutdown returned before joining HTTP serve: %v", err)
+				default:
+				}
+				finishServe()
+				err := <-result
+				if !errors.Is(err, failure) || errors.Is(err, context.DeadlineExceeded) != tc.timeout {
+					t.Fatalf("shutdown did not preserve the expected error causes: %v", err)
+				}
+			})
+		})
+	}
+}
 
 func writePrivateNodeServeConfig(t *testing.T, dir, name string, cfg nodeagent.Config) string {
 	t.Helper()

@@ -288,7 +288,8 @@ type NodeResources struct {
 	ledgerErr               error // latched on write/recovery failures; admission never queries diagnostics
 	ledgerErrRecoverable    bool
 	ledgerErrSeq            uint64
-	observeLedgerErr        error // transient read-only probe error; self-heals on next healthy observe() tick
+	observeLedgerErr        error // transient read-only error; cleared by a fresh healthy observe() tick
+	observeLedgerErrSeq     uint64
 	stop                    chan struct{}
 	stopped                 chan struct{}
 	closeOnce               sync.Once
@@ -305,13 +306,23 @@ func (n *NodeResources) latchLedgerErrLocked(err error) {
 		return
 	}
 	n.ledgerErrSeq++
-	retryable := IsStorageFullError(err) || n.runtimeCPU != nil && isSQLiteContentionError(err)
+	retryable := isRetryableLedgerError(err)
 	if n.ledgerErr == nil {
 		slog.Warn("node resource ledger unavailable; admission fenced", "error", err)
 	} else if retryable && (!n.ledgerErrRecoverable || isSQLiteContentionError(err)) {
 		return
 	}
 	n.ledgerErr, n.ledgerErrRecoverable = err, retryable
+}
+
+// SQLite FULL and BUSY fail the transaction; the driver rolls back on a failed
+// COMMIT. An I/O error carrying ENOSPC/EDQUOT at that boundary is not by itself
+// evidence of rollback. Keep the ledger fenced unless the outcome is proven.
+func ledgerCommitOutcome(err error, writesComplete bool) error {
+	if writesComplete && IsStorageFullError(err) && !isSQLiteFullResult(err) {
+		return errors.Join(errors.New("ledger commit outcome is unproven"), err)
+	}
+	return err
 }
 
 // SetBackingDeviceResolver overrides backing-device discovery for new runs.
@@ -928,10 +939,48 @@ func (n *NodeResources) observe() {
 	}
 }
 
-func (n *NodeResources) observeSample() {
-	if n.runtimeCPU != nil {
-		n.retryRuntimeCPUSettlements()
+func (n *NodeResources) retryPendingLedgerSettlements() {
+	type promotion struct{ sid, reason string }
+	var claims []*StartupClaim
+	var promotions []promotion
+	n.mu.Lock()
+	select {
+	case <-n.stop:
+		n.mu.Unlock()
+		return
+	default:
 	}
+	if n.ledgerErr == nil {
+		n.mu.Unlock()
+		return
+	}
+	for _, c := range n.claims {
+		if c.retryFinish {
+			claims = append(claims, c)
+		}
+	}
+	if n.runtimeCPU != nil {
+		for sid, reason := range n.runtimeCPU.pendingRetirementCharges {
+			if n.claims[sid] == nil && !n.removingLocked(sid) {
+				n.guardRemovalLocked(sid)
+				promotions = append(promotions, promotion{sid, reason})
+			}
+		}
+	}
+	n.mu.Unlock()
+	for _, c := range claims {
+		_ = c.Finish(false, false)
+	}
+	for _, p := range promotions {
+		_ = n.settleRuntimeCPURetirementCharge(p.sid, p.reason)
+		n.mu.Lock()
+		delete(n.removing, p.sid)
+		n.mu.Unlock()
+	}
+}
+
+func (n *NodeResources) observeSample() {
+	n.retryPendingLedgerSettlements()
 	n.mu.Lock()
 	select {
 	case <-n.stop:
@@ -941,7 +990,7 @@ func (n *NodeResources) observeSample() {
 	}
 	runs := maps.Clone(n.starting)
 	seq, bytes, inodes := n.diskCommitSeq, n.diskCommitBytes, n.diskCommitInodes
-	ledgerSeq := n.ledgerErrSeq
+	ledgerSeq, observeLedgerSeq := n.ledgerErrSeq, n.observeLedgerErrSeq
 	checkWriter := n.ledgerErrRecoverable && n.ledgerCanRecoverLocked()
 	n.mu.Unlock()
 
@@ -965,7 +1014,10 @@ func (n *NodeResources) observeSample() {
 		frame.disk.freeInodes = max(0, frame.disk.freeInodes-(n.diskCommitInodes-inodes))
 	}
 	n.frame = frame.withoutDepartedRuns(n.starting, runs)
-	n.observeLedgerErr = probeErr
+	// A successful probe must not clear a Status failure recorded during the sample.
+	if n.observeLedgerErrSeq == observeLedgerSeq || probeErr != nil {
+		n.observeLedgerErr = probeErr
+	}
 	if n.ledgerErrRecoverable && n.ledgerErrSeq == ledgerSeq {
 		if recoveryErr != nil {
 			// Contention cannot settle the storage-full latch. Keep admission
@@ -1898,7 +1950,7 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 		}
 		// The SID remains exclusively held for no-effect cleanup or durable
 		// unknown-custody promotion. Never repeat the native weight write.
-		owned, ready = c.runtimeCPUUnknown, false
+		owned, ready = c.runtimeCPUUnknown || c.custodyUnknown, false
 	} else {
 		ctx = c.writeContext()
 		c.finished = true
@@ -1971,14 +2023,13 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 			writesComplete = err == nil
 			return err
 		})
-		if n.runtimeCPU != nil {
-			err = runtimeCPUCommitOutcome(err, writesComplete)
-		}
+		err = ledgerCommitOutcome(err, writesComplete)
 	}
 	n.mu.Lock()
 	_, retirementPending := errors.AsType[*runtimeCPURetirementPendingError](err)
 	_, custodyUnknown := errors.AsType[*runtimeCPUCustodyUnknownError](err)
-	c.retryFinish = n.runtimeCPU != nil && (!retain || c.fullChargeHeld) && !retirementPending && !custodyUnknown && isRetryableLedgerError(err)
+	c.retryFinish = (!retain || c.fullChargeHeld || c.custodyUnknown) &&
+		!retirementPending && !custodyUnknown && isRetryableLedgerError(err)
 	if !c.retryFinish {
 		delete(n.claims, c.sid)
 	}
@@ -2062,9 +2113,7 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string) (
 		writesComplete = err == nil
 		return err
 	})
-	if n.runtimeCPU != nil {
-		err = runtimeCPUCommitOutcome(err, writesComplete)
-	}
+	err = ledgerCommitOutcome(err, writesComplete)
 	if errors.Is(err, errRuntimeCPUDeleteReceiptChanged) {
 		return r, n.runtimeCPUUnknown(sid, err)
 	}
@@ -2269,25 +2318,26 @@ func (n *NodeResources) Status() NodeResourceStatus {
 	} else if n.cfg.Disk != nil && diskStateReserveLow(n.cfg.Disk, n.frame.disk) {
 		s.Reason = "state filesystem below disk recovery reserve"
 	}
-	if err := n.readHandle().QueryRow("SELECT COUNT(*) FROM resident").Scan(&s.TrackedResidents); err != nil {
+	recordReadFailure := func(err error) {
 		s.Reason = "node resource ledger unavailable"
 		n.observeLedgerErr = err
-		n.publishCapacityLocked()
+		n.observeLedgerErrSeq++
+	}
+	if err := n.readHandle().QueryRow("SELECT COUNT(*) FROM resident").Scan(&s.TrackedResidents); err != nil {
+		recordReadFailure(err)
 	} else if n.ledgerErr != nil || n.observeLedgerErr != nil {
 		s.Reason = "node resource ledger unavailable"
 	}
 	rows, err := n.readHandle().Query("SELECT sid,reason FROM resident WHERE reason!=''")
 	if err != nil {
-		s.Reason = "node resource ledger unavailable"
-		n.latchLedgerErrLocked(err)
+		recordReadFailure(err)
 		return s
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var sid, reason string
 		if err = rows.Scan(&sid, &reason); err != nil {
-			s.Reason = "node resource ledger unavailable"
-			n.latchLedgerErrLocked(err)
+			recordReadFailure(err)
 			return s
 		}
 		if s.PendingReasons == nil {
@@ -2295,9 +2345,8 @@ func (n *NodeResources) Status() NodeResourceStatus {
 		}
 		s.PendingReasons[sid] = reason
 	}
-	if rows.Err() != nil {
-		s.Reason = "node resource ledger unavailable"
-		n.latchLedgerErrLocked(rows.Err())
+	if err := rows.Err(); err != nil {
+		recordReadFailure(err)
 	}
 	return s
 }
@@ -2436,11 +2485,21 @@ func (n *NodeResources) ResidentRunIdentity(ctx context.Context, sid, home strin
 	return id, true, nil
 }
 
+func (n *NodeResources) residentIdentity(sid, owner string) (RunIdentity, bool, error) {
+	return n.residentIdentityContext(context.Background(), sid, owner)
+}
+
 // Suspension and absence proofs, unlike passive inspection, must publish
 // structural ledger failures to admission.
-func (n *NodeResources) residentIdentity(sid, owner string) (RunIdentity, bool, error) {
-	id, found, err := n.ResidentRunIdentity(context.Background(), sid, owner)
-	if err != nil && err != errResidentOwner {
+func (n *NodeResources) residentIdentityContext(ctx context.Context, sid, owner string) (RunIdentity, bool, error) {
+	id, found, err := n.ResidentRunIdentity(ctx, sid, owner)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return RunIdentity{}, false, ctxErr
+		}
+		if err == errResidentOwner || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return RunIdentity{}, false, err
+		}
 		n.mu.Lock()
 		n.latchLedgerErrLocked(err)
 		n.publishCapacityLocked()

@@ -2981,28 +2981,43 @@ func validateAndRenderBundledSystemdUnit(unitBytes []byte, role, expectedOldCfgP
 		return nil, errors.New("invalid ExecStart binary")
 	}
 
-	// Derive both exact legacy formats from trusted output, never by stripping
-	// unknown directives from the supplied unit. Always install the current one.
 	expectedOriginal := renderRoleSystemdUnit(role, description, binPath, expectedOldCfgPath, uid, stopTimeout)
-	if !bytes.Equal(unitBytes, expectedOriginal) {
-		v090 := bytes.Replace(expectedOriginal, []byte("\n"+systemdOOMScoreAdjust), []byte("\n"), 1)
-		if !bytes.Equal(unitBytes, v090) {
-			preBoot := bytes.Replace(v090, []byte("\nStartLimitIntervalSec=300s\n"), []byte("\nStartLimitIntervalSec=infinity\n"), 1)
-			if role == "local" || role == "node-agent" {
-				preBoot = bytes.Replace(preBoot, []byte("\nWants=network-online.target\nRequires="+vmmHelperSystemdUnitName+"\n"),
-					[]byte("\nWants=network-online.target "+vmmHelperSystemdUnitName+"\n"), 1)
-				pre := systemdCommand(binPath, "host", "boot-verify", "-config", expectedOldCfgPath)
-				preBoot = bytes.Replace(preBoot, []byte("\nExecStartPre="+pre+"\n"), []byte("\n"), 1)
-			}
-			if !bytes.Equal(unitBytes, preBoot) {
-				return nil, errors.New("systemd unit contains unexpected or modified directives")
-			}
-		}
+	if !bytes.Equal(unitBytes, expectedOriginal) && !matchesLegacySystemdUnit(unitBytes, expectedOriginal, role, binPath, expectedOldCfgPath) {
+		return nil, errors.New("systemd unit contains unexpected or modified directives")
 	}
 	if newCfgPath == expectedOldCfgPath {
 		return expectedOriginal, nil
 	}
 	return renderRoleSystemdUnit(role, description, binPath, newCfgPath, uid, stopTimeout), nil
+}
+
+// Derive each complete generation backwards from trusted Gen 4 output. Never
+// normalize supplied bytes: mixed generations and local edits must not pass.
+func matchesLegacySystemdUnit(supplied, current []byte, role, binPath, cfgPath string) bool {
+	const wants = "\nWants=network-online.target " + vmmHelperSystemdUnitName + "\n"
+	const requires = "\nWants=network-online.target\nRequires=" + vmmHelperSystemdUnitName + "\n"
+	needsHelper := role == "local" || role == "node-agent"
+	gen3 := bytes.Replace(current, []byte("\nStartLimitIntervalSec=0\n"), []byte("\nStartLimitIntervalSec=300s\nStartLimitBurst=3\n"), 1)
+	gen3 = bytes.Replace(gen3, []byte("\nRestart=always\nRestartSec=5s\n"), []byte("\nRestart=on-failure\nRestartSec=2s\n"), 1)
+	if needsHelper {
+		gen3 = bytes.Replace(gen3, []byte(wants), []byte(requires), 1)
+	}
+	if bytes.Equal(supplied, gen3) {
+		return true
+	}
+
+	gen2 := bytes.Replace(gen3, []byte("\n"+systemdOOMScoreAdjust), []byte("\n"), 1)
+	if bytes.Equal(supplied, gen2) {
+		return true
+	}
+
+	gen1 := bytes.Replace(gen2, []byte("\nStartLimitIntervalSec=300s\n"), []byte("\nStartLimitIntervalSec=infinity\n"), 1)
+	if needsHelper {
+		gen1 = bytes.Replace(gen1, []byte(requires), []byte(wants), 1)
+		pre := systemdCommand(binPath, "host", "boot-verify", "-config", cfgPath)
+		gen1 = bytes.Replace(gen1, []byte("\nExecStartPre="+pre+"\n"), []byte("\n"), 1)
+	}
+	return bytes.Equal(supplied, gen1)
 }
 
 func isStrictlyUnderDir(p, root string) bool {

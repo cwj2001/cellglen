@@ -24,10 +24,14 @@ import (
 const (
 	daemonMaxConcurrentRPCs  = 256
 	daemonMaxConcurrentStats = 16
+	daemonMaxConcurrentPings = 16
+	daemonPingTimeout        = 2 * time.Second
 	daemonReadTimeout        = 15 * time.Second
 	daemonWriteTimeout       = 15 * time.Second
 	daemonShutdownTimeout    = 15 * time.Second
 )
+
+var errDaemonBusy = errors.New("helper daemon busy")
 
 // daemonVerbAllowed restricts RPC execution to non-streaming sandbox
 // lifecycle and read-only observation verbs. Administrative policy updates,
@@ -35,7 +39,7 @@ const (
 // unconditionally forbidden over the daemon socket.
 func daemonVerbAllowed(verb string) bool {
 	switch verb {
-	case firecracker.HelperStatsVerb, "net-plan", "net-prepared", "net-up", "net-update", "net-inspect", "net-down",
+	case firecracker.HelperPingVerb, firecracker.HelperStatsVerb, "net-plan", "net-prepared", "net-up", "net-update", "net-inspect", "net-down",
 		"net-dns", "net-audit-open", "net-audit-rules", "audit-counters",
 		"spawn", "boot", "resume", "kill", "clean", "adopt", "vol-attach", "vol-detach",
 		"status", "list":
@@ -108,6 +112,7 @@ type daemonServer struct {
 	lockPolicy      func(path string) (io.Closer, error)
 	lockStatsPolicy func(path string) (io.Closer, error)
 	openAuth        func(reaper *pidfdReaper) (*authority, error)
+	peerCred        func(*net.UnixConn) (unix.Ucred, error)
 	verifyPeer      func(cred unix.Ucred, cfg firecracker.JailConfig) error
 	chownSocket     func(path string, uid, gid int) error
 
@@ -118,9 +123,11 @@ type daemonServer struct {
 	sockDev uint64
 	sockIno uint64
 
-	readSem  chan struct{} // bounds workers before admission to either RPC budget
+	readSem  chan struct{} // bounds non-root workers reading requests
+	waitSem  chan struct{} // bounds lifecycle workers waiting for sem
 	sem      chan struct{}
 	statsSem chan struct{}
+	pingSem  chan struct{} // independent budget for root probes
 	wg       sync.WaitGroup
 }
 
@@ -141,11 +148,14 @@ func newDaemonServer(socketPath, policyPath string, reaper *pidfdReaper) *daemon
 		},
 		lockStatsPolicy: readOnlyPolicyLock,
 		openAuth:        openAuthorityForDaemon,
+		peerCred:        firecracker.PeerCredentials,
 		verifyPeer:      defaultDaemonVerifyPeer,
 		chownSocket:     os.Chown,
 		readSem:         make(chan struct{}, daemonMaxConcurrentRPCs),
+		waitSem:         make(chan struct{}, daemonMaxConcurrentRPCs),
 		sem:             make(chan struct{}, daemonMaxConcurrentRPCs),
 		statsSem:        make(chan struct{}, daemonMaxConcurrentStats),
+		pingSem:         make(chan struct{}, daemonMaxConcurrentPings),
 	}
 }
 
@@ -398,15 +408,41 @@ func (d *daemonServer) cachedPeerConfig() (firecracker.JailConfig, policyFileSta
 	return d.cached.auth.config, d.cached.stamp, true
 }
 
-func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
+func writeDaemonPing(conn *net.UnixConn, req firecracker.HelperRPCRequest, input []byte) {
+	switch {
+	case req.Verb != firecracker.HelperPingVerb:
+		_ = firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{
+			Error: fmt.Sprintf("unknown verb %q", req.Verb),
+		}, nil, nil)
+	case len(req.Args) != 0 || len(input) != 0:
+		_ = firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{
+			Error: "helper ping takes no arguments or input",
+		}, nil, nil)
+	default:
+		_ = firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{OK: true}, []byte("pong\n"), nil)
+	}
+}
+
+func (d *daemonServer) handleRootPingConn(ctx context.Context, conn *net.UnixConn) {
+	defer conn.Close()
+	defer func() { <-d.pingSem }()
+	if ctx.Err() != nil {
+		return
+	}
+	if err := conn.SetDeadline(time.Now().Add(daemonPingTimeout)); err != nil {
+		return
+	}
+	req, input, err := firecracker.ReadHelperRPCRequest(conn)
+	if err == nil {
+		writeDaemonPing(conn, req, input)
+	}
+}
+
+func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn, cred unix.Ucred) {
 	defer conn.Close()
 	permit := d.readSem
 	defer func() { <-permit }()
 
-	cred, err := firecracker.PeerCredentials(conn)
-	if err != nil || cred.Gid == 0 {
-		return
-	}
 	// Fast-path reject obviously unauthorized peers before reading request bytes,
 	// unless policy changed on disk (re-verified authoritatively under policyLock).
 	if cfg, stamp, ok := d.cachedPeerConfig(); ok {
@@ -442,8 +478,25 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
 		return
 	}
 
-	// Transfer the read permit to the selected RPC budget until the response
-	// is written. Saturated stats never wait for or take a lifecycle permit.
+	if req.Verb == firecracker.HelperPingVerb {
+		// Check after reading the frame: policy may have changed during the read.
+		// A ping never loads authority or takes a policy lock.
+		cfg, stamp, ok := d.cachedPeerConfig()
+		if !ok || d.verifyPeer(cred, cfg) != nil {
+			writeErr("helper ping unavailable", "")
+			return
+		}
+		if current, err := statPolicyFile(d.policyPath); err != nil || current != stamp {
+			writeErr("helper ping unavailable", "")
+			return
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(daemonWriteTimeout))
+		writeDaemonPing(conn, req, input)
+		return
+	}
+
+	// Transfer the read permit before waiting on lifecycle capacity or locks.
+	// Saturated stats never wait for or take a lifecycle permit.
 	if req.Verb == firecracker.HelperStatsVerb {
 		select {
 		case d.statsSem <- struct{}{}:
@@ -454,6 +507,14 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn) {
 			return
 		}
 	} else {
+		select {
+		case d.waitSem <- struct{}{}:
+			<-permit
+			permit = d.waitSem
+		default:
+			writeErr(errDaemonBusy.Error(), spawnRejectionOutput(req.Verb, errDaemonBusy))
+			return
+		}
 		select {
 		case d.sem <- struct{}{}:
 			<-permit
@@ -546,17 +607,31 @@ func (d *daemonServer) serve(ctx context.Context, ln *net.UnixListener) error {
 			}
 			break
 		}
-		select {
-		case d.readSem <- struct{}{}:
-		case <-ctx.Done():
+		cred, err := d.peerCred(conn)
+		if err != nil {
 			_ = conn.Close()
 			continue
 		}
-		d.wg.Add(1)
-		go func(c *net.UnixConn) {
-			defer d.wg.Done()
-			d.handleConn(ctx, c)
-		}(conn)
+		if cred.Uid == 0 {
+			select {
+			case d.pingSem <- struct{}{}:
+				d.wg.Go(func() { d.handleRootPingConn(ctx, conn) })
+			default:
+				_ = conn.Close()
+			}
+			continue
+		}
+		if cred.Gid == 0 {
+			_ = conn.Close()
+			continue
+		}
+		select {
+		case d.readSem <- struct{}{}:
+			d.wg.Go(func() { d.handleConn(ctx, conn, cred) })
+		default:
+			// An incomplete non-root frame must never stall root accepts.
+			_ = conn.Close()
+		}
 	}
 	done := make(chan struct{})
 	go func() {

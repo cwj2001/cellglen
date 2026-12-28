@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 
+	"github.com/cwj2001/cellglen/internal/hostboot"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -12,6 +14,10 @@ import (
 func matchesHelperAuthority(w *worker.Config, resources *worker.NodeResourceConfig, jail firecracker.JailConfig) bool {
 	return w.Home == jail.Home && w.Firecracker == jail.Firecracker && w.Kernel == jail.Kernel &&
 		(resources.RuntimeCPU == nil || resources.RuntimeCPU.Root == jail.CgroupRoot)
+}
+
+func (env *hostEnv) bootConfigPath() string {
+	return filepath.Join(filepath.Dir(env.jailConfigPath), filepath.Base(hostboot.ConfigPath))
 }
 
 func executeHostBootVerify(configPath string, env hostEnv) error {
@@ -41,5 +47,5 @@ func executeHostBootVerify(configPath string, env hostEnv) error {
 	if !matchesHelperAuthority(&config.Worker, &config.NodeResources, jail) {
 		return errors.New("service configuration does not match installed helper policy")
 	}
-	return env.verifyBoot(jail, uid)
+	return env.verifyBoot(jail, uid, env.bootConfigPath())
 }

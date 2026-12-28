@@ -299,7 +299,7 @@ func parsePostgresWithoutEnv(u *url.URL, q url.Values) (*pgx.ConnConfig, error) 
 	q.Set("sslpassword", "")
 	for _, option := range [...][2]string{
 		{"sslkey", ""}, {"sslcert", ""}, {"sslrootcert", ""}, {"sslsni", "1"}, {"sslnegotiation", ""},
-		{"connect_timeout", "0"}, {"target_session_attrs", "any"},
+		{"connect_timeout", "10"}, {"target_session_attrs", "any"},
 	} {
 		if !q.Has(option[0]) {
 			q.Set(option[0], option[1])

@@ -581,20 +581,31 @@ func (f *Firecracker) ProveSuspensionRunning(ctx context.Context, i core.Instanc
 
 // ProveInstanceAbsent: no live accepted run, no VMM, no VM directory, no network.
 func (f *Firecracker) ProveInstanceAbsent(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !identifier.MatchString(id) {
 		return errors.New("invalid absence identity")
 	}
 	if f.w.resources.NativeCustodyUnknown(id) {
 		return errIndeterminateCustody
 	}
-	run, tracked, err := f.w.resources.residentIdentity(id, f.Config().Home)
+	run, tracked, err := f.w.resources.residentIdentityContext(ctx, id, f.Config().Home)
 	if err != nil {
 		return err
 	}
 	if tracked && acceptedRunState(run) != "run-ended" {
 		return errors.New("accepted run absence unproven")
 	}
-	if _, alive, err := f.driver.Alive(id); err != nil || alive {
+	if driver, ok := f.driver.(fcCustodyDriver); ok {
+		st, err := driver.Status(ctx, id)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil || st.Alive {
+			return errors.New("Firecracker VM absence unproven")
+		}
+	} else if _, alive, err := f.driver.Alive(id); err != nil || alive {
 		return errors.New("Firecracker VM absence unproven")
 	}
 	for _, p := range []string{f.vmDir(id), f.netPath(id), f.materializedSnapshotDir(id)} {
@@ -602,7 +613,7 @@ func (f *Firecracker) ProveInstanceAbsent(ctx context.Context, id string) error 
 			return errors.New("Firecracker VM residue remains")
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 // ProveSnapshot verifies the exact published capture without mutating it.

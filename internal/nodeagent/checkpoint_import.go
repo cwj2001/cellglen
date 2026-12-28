@@ -408,7 +408,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		return refused("node_capacity")
 	}
 	a.active[request.ID], a.active[artifactID] = true, true
-	a.foregroundCreates.Add(1)
+	a.addForegroundCreateLocked(1)
 	a.mu.Unlock()
 	importActive := true
 	releaseImport := func() {
@@ -416,7 +416,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 			a.mu.Lock()
 			delete(a.active, request.ID)
 			delete(a.active, artifactID)
-			a.foregroundCreates.Add(-1)
+			a.addForegroundCreateLocked(-1)
 			a.mu.Unlock()
 			importActive = false
 		}
@@ -503,27 +503,31 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	if err != nil {
 		return refused("egress_restore_incompatible")
 	}
+	restorePolicy := captured
 	if len(restoreGrantRoutes) > 0 {
-		candidate, grantErr := egress.WithCredentialRoutes(captured, restoreGrantRoutes)
+		var grantErr error
+		restorePolicy, grantErr = egress.WithCredentialRoutes(captured, restoreGrantRoutes)
 		if grantErr != nil {
 			return refused("invalid_request")
 		}
-		candidate, brokerAdmission, grantErr = a.admitBrokerRoutes(candidate, nil)
-		if grantErr != nil || lookupErr == nil && !slices.Equal(record.RouteGrants, candidate.CredentialRouteGrants) ||
-			a.checkEgressRestore(ctx, request.ID, candidate, spec.StorageMode, binding) != nil {
+		restorePolicy, brokerAdmission, grantErr = a.admitBrokerRoutes(restorePolicy, nil)
+		if grantErr != nil || lookupErr == nil && !slices.Equal(record.RouteGrants, restorePolicy.CredentialRouteGrants) ||
+			a.checkEgressRestore(ctx, request.ID, restorePolicy, spec.StorageMode, binding) != nil {
 			return refused("egress_not_permitted")
 		}
 	}
+	var ceilingGen uint64
 	if lookupErr != nil {
 		a.mu.Lock()
 		custodyErr := a.loadEgressCustody(ctx)
+		ceilingGen = a.egressCeilingGen
 		reason := a.effectiveAdmissionFenceLocked()
 		a.mu.Unlock()
-		if custodyErr != nil {
-			return refused("egress_ceiling_unavailable")
-		}
 		if reason != "" {
 			return refused(reason)
+		}
+		if custodyErr != nil {
+			return refused("egress_ceiling_unavailable")
 		}
 	}
 	if failure := reserveVolumes(spec, selectedTemplate, fidelity); failure.Code != "" {
@@ -570,7 +574,20 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		if brokerAdmission != nil {
 			record.RouteGrants = brokerAdmission.Grants
 		}
-		if a.acceptCheckpointImport(record, operationDigest, tpl, adoptPin) != nil {
+		// An external policy-apply need not touch the agent's generation.
+		// Check the actual restore grant, then independently resolve the live
+		// destination ceiling: a compatible capture can come from another host.
+		if a.checkEgressRestore(ctx, request.ID, restorePolicy, spec.StorageMode, binding) != nil {
+			return refused("egress_restore_incompatible")
+		}
+		current, err := a.resolveEgress(ctx, "egress-custody", egress.Request{}, "none", core.Storage{})
+		if err != nil {
+			return refused("egress_ceiling_unavailable")
+		}
+		if err = a.acceptCheckpointImport(record, operationDigest, tpl, adoptPin, ceilingGen, current.CeilingDigest); err != nil {
+			if errors.Is(err, errCheckpointCeilingChanged) {
+				return refused("egress_ceiling_unavailable")
+			}
 			return pendingCheckpointTarget(a, request.ID)
 		}
 	}
@@ -776,15 +793,25 @@ func (a *Agent) stageCheckpointImport(ctx context.Context, backend checkpointBac
 	}
 	return preparedCheckpointImport{graph, fence, apply, releaseDownload}, response{}
 }
-func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, selected TemplateInfo, adoptPin bool) error {
+
+var errCheckpointCeilingChanged = errors.New("checkpoint egress ceiling changed during download")
+
+func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, selected TemplateInfo, adoptPin bool, ceilingGen uint64, ceilingDigest string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if current, ok := a.templateInfo(record.targetTemplate()); !ok || !current.Equal(selected) {
 		return errors.New("checkpoint template changed during download")
 	}
-	if a.closed || a.effectiveAdmissionFenceLocked() != "" || a.snapshotCount >= a.policy.MaxSnapshots ||
+	if a.closed || a.effectiveAdmissionFenceLocked() != "" || a.egressCeilingGen != ceilingGen || a.snapshotCount >= a.policy.MaxSnapshots ||
 		!a.storageAdmissionAllowed(record.Snapshot.StorageBindingID) {
 		return errors.New("checkpoint admission unavailable")
+	}
+	saved, err := readEgressCustody(a.journal.db)
+	if err != nil {
+		return err
+	}
+	if !saved.matches(ceilingDigest) {
+		return errCheckpointCeilingChanged
 	}
 	if _, _, e := a.journal.instance(record.TargetSID); e == nil {
 		return errors.New("checkpoint target already bound")
@@ -817,6 +844,7 @@ func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, s
 		return ErrClosed
 	}
 	// Reserve in memory before commit acknowledgement; uncertainty retains it.
+	a.egressCustodyGen++
 	a.snapshotCount++
 	a.reservedSnapshots[record.ID] = true
 	err = tx.Commit()

@@ -14,8 +14,12 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/helperpolicy"
 	"github.com/cwj2001/cellglen/internal/hostboot"
+	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
+
+// Production probes authenticate root; tests can run an unprivileged listener.
+var socketCheckExpectedUID uint32
 
 func socketCheck(args []string) error {
 	// The K8s probe runs directly; a delegated helper invocation must not
@@ -26,11 +30,16 @@ func socketCheck(args []string) error {
 	f := flag.NewFlagSet("socket-check", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 	path := f.String("socket", "", "")
+	ping := f.Bool("ping", false, "")
+	timeout := f.Duration("timeout", time.Second, "")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if *path == "" || f.NArg() != 0 {
-		return errors.New("socket-check requires --socket PATH")
+		return errors.New("socket-check requires --socket PATH [--ping] [--timeout DURATION]")
+	}
+	if *timeout < 100*time.Millisecond || *timeout > 30*time.Second {
+		return errors.New("socket-check --timeout must be between 100ms and 30s")
 	}
 	var st unix.Stat_t
 	if err := unix.Lstat(*path, &st); err != nil {
@@ -39,11 +48,41 @@ func socketCheck(args []string) error {
 	if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
 		return errors.New("helper socket path is not a Unix socket")
 	}
-	conn, err := net.DialTimeout("unix", *path, time.Second)
+	deadline := time.Now().Add(*timeout)
+	conn, err := (&net.Dialer{Deadline: deadline}).Dial("unix", *path)
 	if err != nil {
 		return fmt.Errorf("connect to helper socket: %w", err)
 	}
-	return conn.Close()
+	if !*ping {
+		return conn.Close()
+	}
+	defer conn.Close()
+	uconn := conn.(*net.UnixConn)
+	if err := uconn.SetDeadline(deadline); err != nil {
+		return fmt.Errorf("set helper ping deadline: %w", err)
+	}
+	cred, err := firecracker.PeerCredentials(uconn)
+	if err != nil {
+		return fmt.Errorf("check helper peer: %w", err)
+	}
+	if cred.Uid != socketCheckExpectedUID {
+		return fmt.Errorf("helper peer UID %d does not match expected UID %d", cred.Uid, socketCheckExpectedUID)
+	}
+	req := firecracker.HelperRPCRequest{Verb: firecracker.HelperPingVerb}
+	if err := firecracker.WriteHelperRPCRequest(uconn, req, nil); err != nil {
+		return fmt.Errorf("send helper ping: %w", err)
+	}
+	resp, output, fd, err := firecracker.ReadHelperRPCResponse(uconn)
+	if fd != nil {
+		_ = fd.Close()
+	}
+	if err != nil {
+		return fmt.Errorf("read helper ping: %w", err)
+	}
+	if !resp.OK || fd != nil || string(output) != "pong\n" {
+		return errors.New("invalid helper ping response")
+	}
+	return nil
 }
 
 func bootPrepare(args []string) error {
@@ -104,11 +143,11 @@ func loadBootConfig(policyPath, override string, slots int, readConfig func(stri
 	}
 	cfg, err := readConfig(path)
 	if override == "" && errors.Is(err, os.ErrNotExist) {
-		total, err := hostboot.ReadMemTotal(readFile)
+		total, swap, err := hostboot.ReadMemInfo(readFile)
 		if err != nil {
 			return hostboot.Config{}, fmt.Errorf("size fallback host boot configuration: %w", err)
 		}
-		maxBytes, highBytes := hostboot.ComputeNodeParentMemoryLimits(total, 0, uint64(os.Getpagesize()))
+		maxBytes, highBytes := hostboot.ComputeNodeParentMemoryLimits(total, swap, 0, uint64(os.Getpagesize()))
 		cfg = hostboot.Config{
 			Version: 1, ParentQuotaUS: uint64(slots) * 100000, PeriodUS: 100000,
 			ParentMemoryMaxBytes: maxBytes, ParentMemoryHighBytes: highBytes,

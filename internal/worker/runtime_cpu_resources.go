@@ -584,16 +584,6 @@ func (n *NodeResources) recoverRuntimeCPUStartupCharge(sid, reason string, r res
 	return nil
 }
 
-// SQLite FULL and BUSY fail the transaction; the driver rolls back on a failed
-// COMMIT. An I/O error carrying ENOSPC/EDQUOT at that boundary is not by itself
-// evidence of rollback. Keep the ledger fenced unless the outcome is proven.
-func runtimeCPUCommitOutcome(err error, writesComplete bool) error {
-	if writesComplete && IsStorageFullError(err) && !isSQLiteFullResult(err) {
-		return errors.Join(errors.New("runtimeCPU ledger commit outcome is unproven"), err)
-	}
-	return err
-}
-
 func (n *NodeResources) promoteResidentCharge(sid, reason string) (int64, error) {
 	var charged, maximum int64
 	var writesComplete bool
@@ -625,7 +615,7 @@ func (n *NodeResources) promoteResidentCharge(sid, reason string) (int64, error)
 		return nil
 	})
 	if err != nil {
-		return 0, runtimeCPUCommitOutcome(err, writesComplete)
+		return 0, ledgerCommitOutcome(err, writesComplete)
 	}
 	return maximum - charged, nil
 }
@@ -670,44 +660,6 @@ func (n *NodeResources) runtimeCPURetirementPending(sid string, cause error) err
 		}
 	}
 	return &runtimeCPURetirementPendingError{cause: cause}
-}
-
-func (n *NodeResources) retryRuntimeCPUSettlements() {
-	type promotion struct{ sid, reason string }
-	var claims []*StartupClaim
-	var promotions []promotion
-	n.mu.Lock()
-	select {
-	case <-n.stop:
-		n.mu.Unlock()
-		return
-	default:
-	}
-	if n.ledgerErr == nil {
-		n.mu.Unlock()
-		return
-	}
-	for _, c := range n.claims {
-		if c.retryFinish {
-			claims = append(claims, c)
-		}
-	}
-	for sid, reason := range n.runtimeCPU.pendingRetirementCharges {
-		if n.claims[sid] == nil && !n.removingLocked(sid) {
-			n.guardRemovalLocked(sid)
-			promotions = append(promotions, promotion{sid, reason})
-		}
-	}
-	n.mu.Unlock()
-	for _, c := range claims {
-		_ = c.Finish(false, false)
-	}
-	for _, p := range promotions {
-		_ = n.settleRuntimeCPURetirementCharge(p.sid, p.reason)
-		n.mu.Lock()
-		delete(n.removing, p.sid)
-		n.mu.Unlock()
-	}
 }
 
 // Only for exclusive open/recovery before the authority is published.
@@ -921,7 +873,7 @@ func (n *NodeResources) persistRuntimeCPUIntent(ctx context.Context, sid, owner,
 			return err
 		}
 	}
-	return runtimeCPUCommitOutcome(err, writesComplete)
+	return ledgerCommitOutcome(err, writesComplete)
 }
 
 func (n *NodeResources) persistRuntimeCPUReceipt(ctx context.Context, sid, operation, previous string, receipt RuntimeCPUReceipt, state string) error {

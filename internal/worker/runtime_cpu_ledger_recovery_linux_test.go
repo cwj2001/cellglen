@@ -5,7 +5,6 @@ package worker
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
@@ -413,60 +412,6 @@ func TestRuntimeCPURetirementReceiptTransientPreservesCustodyAndCharge(t *testin
 	}
 }
 
-// Drive one selected read or commit boundary around real SQLite operations.
-type runtimeCPUSQLGate struct {
-	dr          sqlite3.SQLiteDriver
-	dsn, prefix string
-	beforeQuery func()
-	afterCommit func() error
-}
-
-func (g *runtimeCPUSQLGate) Driver() driver.Driver { return &g.dr }
-
-func (g *runtimeCPUSQLGate) Connect(context.Context) (driver.Conn, error) {
-	conn, err := g.dr.Open(g.dsn)
-	if err != nil {
-		return nil, err
-	}
-	return &runtimeCPUGatedConn{SQLiteConn: conn.(*sqlite3.SQLiteConn), gate: g}, nil
-}
-
-type runtimeCPUGatedConn struct {
-	*sqlite3.SQLiteConn
-	gate *runtimeCPUSQLGate
-}
-
-func (c *runtimeCPUGatedConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	if c.gate.beforeQuery != nil && strings.HasPrefix(query, c.gate.prefix) {
-		f := c.gate.beforeQuery
-		c.gate.beforeQuery = nil
-		f()
-	}
-	return c.SQLiteConn.QueryContext(ctx, query, args)
-}
-
-func (c *runtimeCPUGatedConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	tx, err := c.SQLiteConn.BeginTx(ctx, opts)
-	if err != nil || c.gate.afterCommit == nil {
-		return tx, err
-	}
-	f := c.gate.afterCommit
-	c.gate.afterCommit = nil
-	return runtimeCPUGatedCommit{Tx: tx, after: f}, nil
-}
-
-type runtimeCPUGatedCommit struct {
-	driver.Tx
-	after func() error
-}
-
-func (tx runtimeCPUGatedCommit) Commit() error {
-	if err := tx.Tx.Commit(); err != nil {
-		return err
-	}
-	return tx.after()
-}
-
 func TestRuntimeCPUReadContentionDoesNotLoseKnownCustody(t *testing.T) {
 	for _, cutpoint := range []string{"owner", "original receipt"} {
 		t.Run(cutpoint, func(t *testing.T) {
@@ -497,8 +442,9 @@ func TestRuntimeCPUReadContentionDoesNotLoseKnownCustody(t *testing.T) {
 			}
 			u := url.URL{Scheme: "file", Path: filepath.Join(n.cfg.StateDir, "resources.sqlite")}
 			var unlock func()
-			g := &runtimeCPUSQLGate{dsn: u.String() + "?mode=ro&_busy_timeout=0", prefix: prefix, beforeQuery: func() {
+			g := &sqliteLedgerGate{dsn: u.String() + "?mode=ro&_busy_timeout=0", prefix: prefix, beforeQuery: func(context.Context) error {
 				unlock = runtimeCPULockLedger(t, n, "exclusive")
+				return nil
 			}}
 			n.readDB = sql.OpenDB(g)
 			n.readDB.SetMaxOpenConns(1)
@@ -579,7 +525,7 @@ func TestRuntimeCPUAmbiguousIntentFailureStaysFenced(t *testing.T) {
 	claim, err := n.Acquire(t.Context(), "fresh", "/owned/home", 1000, 1<<30)
 	fcMust(t, err)
 	u := url.URL{Scheme: "file", Path: filepath.Join(n.cfg.StateDir, "resources.sqlite")}
-	g := &runtimeCPUSQLGate{dsn: u.String() + "?mode=rw&_busy_timeout=0&_txlock=immediate&_synchronous=FULL&_foreign_keys=on",
+	g := &sqliteLedgerGate{dsn: u.String() + "?mode=rw&_busy_timeout=0&_txlock=immediate&_synchronous=FULL&_foreign_keys=on",
 		afterCommit: func() error { return sqlite3.Error{Code: sqlite3.ErrIoErr, SystemErrno: unix.ENOSPC} }}
 	n.db = sql.OpenDB(g)
 	n.db.SetMaxOpenConns(1)
