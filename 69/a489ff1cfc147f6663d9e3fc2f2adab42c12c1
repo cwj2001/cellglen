@@ -1,0 +1,105 @@
+internal/cli/debug.go
+  s_a89da1666f69a0::t_412994efc16e7d 342
+internal/nodeagent/async.go
+  s_a89da1666f69a0::t_15a3e509b63d4e 446
+internal/nodeagent/boot_recovery.go
+  s_a89da1666f69a0::t_ea34c0d61955a1 100-104,162-165,178-187,200,206-210,224-259
+internal/nodeagent/boot_recovery_test.go
+  s_a89da1666f69a0::t_53e4c6add07828 8,12,17,19,22,28,38-49,139,225-415
+internal/nodeagent/catalog.go
+  s_a89da1666f69a0::t_a0d17dfd8c8e94 128,159-161
+internal/nodeagent/client.go
+  s_a89da1666f69a0::t_8321b6db44898c 95,102-103,127
+internal/nodeagent/client_compat_test.go
+  s_a89da1666f69a0::t_85c994d0faf2ca 247-252
+internal/nodeagent/config.go
+  s_a89da1666f69a0::t_015eeefedf8234 129
+internal/nodeagent/exit_reconciler.go
+  s_a89da1666f69a0::t_76980e1b89a27b 1-258
+internal/nodeagent/gc_test.go
+  s_a89da1666f69a0::t_41c9dd6fe86ba7 39-40,65-68
+internal/nodeagent/remote_suspension.go
+  s_a89da1666f69a0::t_d33692ab624a01 697-699
+internal/nodeagent/rewind_wiring.go
+  s_a89da1666f69a0::t_269c9e542c5991 106-108,374,379,489-491
+internal/nodeagent/self_fence.go
+  s_a89da1666f69a0::t_50edcbaf5da2cf 323,390,499-501
+internal/nodeagent/suspension.go
+  s_a89da1666f69a0::t_ac32a25b173ecf 185-188,428-430,970-972
+internal/nodeagent/volume_state.go
+  s_a89da1666f69a0::t_20b90bb29abd04 64
+internal/nodeagent/volumes_lifecycle.go
+  s_a89da1666f69a0::t_fee69af4674c94 105-107,619,1058,1068-1073,1075-1077,1081-1085
+internal/nodeagent/volumes_lifecycle_test.go
+  s_a89da1666f69a0::t_e818e1e233c1e3 6,597-669
+internal/nodeagent/wire.go
+  s_a89da1666f69a0::t_8dbee02ac7e622 294,329,346-348,373,378-382
+internal/observability/event_sink.go
+  s_a89da1666f69a0::t_9fad4a94e58022 33-34,52-53
+internal/observability/prometheus_red.go
+  s_a89da1666f69a0::t_2c519578985149 55-56,115-117,155-162,254-260
+internal/observability/prometheus_red_test.go
+  s_a89da1666f69a0::t_a4fa9929127d68 64-65,110-115,156
+internal/server/config.go
+  s_a89da1666f69a0::t_c7a0926097cc0e 39
+internal/server/config_fields.go
+  s_a89da1666f69a0::t_ade81aa303d386 281-288
+internal/server/day2_ops.go
+  s_a89da1666f69a0::t_777587dec452bb 358
+internal/server/day2_ops_test.go
+  s_a89da1666f69a0::t_eaeab6fdbbec91 162
+internal/server/diagnostics.go
+  s_a89da1666f69a0::t_25d23075e69502 27-28,42,45-47
+internal/server/diagnostics_test.go
+  s_a89da1666f69a0::t_bca76b77dfc0e8 166,174-255
+internal/server/server.go
+  s_a89da1666f69a0::t_40860a34afcc68 40,1459-1463
+internal/server/spawn_capability_test.go
+  s_a89da1666f69a0::t_a25d031cb1280e 157,176-180,351-417
+internal/server/telemetry_config_test.go
+  s_a89da1666f69a0::t_50273fd22fac56 15,48-87
+internal/worker/diag_ring.go
+  s_a89da1666f69a0::t_fcd3d54bf50a93 5,17-23,29,32,35-42,50-56,68,71,77
+internal/worker/diag_ring_linux.go
+  s_a89da1666f69a0::t_12a662f8818865 19-22,25,29-31,41,46-47,49-55,57-70,72-73,75-78,81-98
+internal/worker/diag_ring_linux_test.go
+  s_a89da1666f69a0::t_57e2272936571c 42,64,71-156
+internal/worker/diag_ring_other.go
+  s_a89da1666f69a0::t_a1409ad3d141d9 11-14
+internal/worker/fc_rewind_test.go
+  s_a89da1666f69a0::t_095abf6eb48d5a 311-339
+internal/worker/fc_suspension.go
+  s_a89da1666f69a0::t_51f60789fb37c5 587-589
+internal/worker/fc_unexpected_exit.go
+  s_a89da1666f69a0::t_75a47c5684a2e0 1-87
+internal/worker/lifecycle.go
+  s_a89da1666f69a0::t_14a1c97ee5d752 166-170,181-194
+internal/worker/resources_linux.go
+  s_a89da1666f69a0::t_29d4d2f8a2ec5b 132-134,405-407,419-420,429-431,434-439,489-491,497-499,507-512,521,526-528,532-534,539
+internal/worker/runtime_cpu_linux.go
+  s_a89da1666f69a0::t_bc17aae99c1c11 193-211
+internal/worker/runtime_cpu_resources_linux.go
+  s_a89da1666f69a0::t_4e5507984a9ae5 195-196,221-225,229-231
+internal/worker/runtime_cpu_sandbox_metrics.go
+  s_a89da1666f69a0::t_bda8678fb7e225 60-74
+internal/worker/runtime_cpu_unsupported.go
+  s_a89da1666f69a0::t_3de0e2a2504280 43-44
+internal/worker/unexpected_exit.go
+  s_a89da1666f69a0::t_427acf29e2c078 1-30
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "69a489ff1cfc147f6663d9e3fc2f2adab42c12c1",
+  "prompts": {},
+  "sessions": {
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

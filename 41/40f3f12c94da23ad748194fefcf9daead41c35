@@ -1,0 +1,23 @@
+docs/getting-started/quickstart.md
+  s_f3efe19c63afa7::t_689c81bf7af368 9,14,16
+docs/reference/cli.md
+  s_f3efe19c63afa7::t_4769a8e15e79af 3-15,22-28,48-50,157
+docs/getting-started/installation.md
+  s_f3efe19c63afa7::t_68ee4640773875 17-18,44,53-60,97,100-116,121,142-143,146,152,156,198,201-202
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4140f3f12c94da23ad748194fefcf9daead41c35",
+  "prompts": {},
+  "sessions": {
+    "s_f3efe19c63afa7": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ee6d6d59-5ea3-4670-a0e2-42cac2166a4a",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

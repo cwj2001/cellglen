@@ -1,0 +1,19 @@
+CHANGELOG.md
+  s_fdfce5eb11e102::t_7c6ab5f91ccdf8 11-38
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8d48689b8e5ceb9863c0dacafb6dd2c1b79d07d4",
+  "prompts": {},
+  "sessions": {
+    "s_fdfce5eb11e102": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "cf47c4c7-c1f9-4c75-9b49-c342c530020d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

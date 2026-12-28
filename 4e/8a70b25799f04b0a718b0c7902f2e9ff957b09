@@ -1,0 +1,25 @@
+scripts/test_scan_secrets.py
+  s_dd293b04e2258c::t_a67bc36b55c99e 114-146,298
+  s_dd293b04e2258c::t_628770543a7107 309
+  s_dd293b04e2258c::t_f9e8c72ae027d8 295-297
+  s_dd293b04e2258c::t_e332615dd7be08 299-301,306-308
+  s_dd293b04e2258c::t_4f26164137b168 262-294,302-305
+.gitleaks.toml
+  s_dd293b04e2258c::t_cdd51754053679 42-49
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4e8a70b25799f04b0a718b0c7902f2e9ff957b09",
+  "prompts": {},
+  "sessions": {
+    "s_dd293b04e2258c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1a43d-a2b0-7702-8458-67c4c806ae5f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

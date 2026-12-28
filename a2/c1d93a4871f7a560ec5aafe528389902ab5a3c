@@ -1,0 +1,55 @@
+validation/sdk-python/test_observer.py
+  s_52f217c9b03f86::t_582f55c9aeecfc 356-359,376-381
+  s_0503e1b252e008::t_e662370c52bd43 352-355,369-370,373
+  s_0503e1b252e008::t_a9a18573309b3f 44-45,53,62-64,320-351,360-368,371-372,374-375,382-391
+  s_0503e1b252e008::t_b28b1eeba85c2a 33-36,296-318
+  s_0503e1b252e008::t_ebe611493ff713 319
+  s_0503e1b252e008::t_c7daf24be2b455 392
+validation/sdk-python/run.py
+  s_0503e1b252e008::t_933c4c9cea8e90 257-259,263-264
+  s_0503e1b252e008::t_399a46f3576ba9 284
+  s_0503e1b252e008::t_a58f757996c549 227-244,249-256,260-262,265-283,285-296
+  s_0503e1b252e008::t_58a8df6a6adb72 297-298
+validation/sdk-python/source-evidence.json
+  s_52f217c9b03f86::t_f483341184b572 58-78
+validation/sdk-python/bridge.mjs
+  s_0503e1b252e008::t_b85ba034b5acf1 68-111,138,147,160
+validation/sdk-python/test_guest_workload.py
+  s_52f217c9b03f86::t_e30fe0b9cabb2c 23,114-145
+  s_0503e1b252e008::t_83594ca53b695b 147-156
+  s_0503e1b252e008::t_675d5bcae8efdd 146
+validation/sdk-python/official.py
+  s_0503e1b252e008::t_ada0c408608101 380-392,397-398,413-416,421-425,430,434-435,438,455-458
+  s_52f217c9b03f86::t_b6bf186892ac8e 470-474
+  s_0503e1b252e008::t_56bf9e0cab8346 346-351,459-469,475-479
+  s_0503e1b252e008::t_35a0e9e5734682 14-16,65-67,69-134,214,227,239,256,260,271,295,299,310,329
+  s_0503e1b252e008::t_563fa83d9e9363 480
+validation/sdk-python/README.md
+  s_52f217c9b03f86::t_59c6d58d96221c 102-131
+validation/sdk-python/case-plan.json
+  s_52f217c9b03f86::t_591f96f0a6caa6 4,6,9-10,15,20,25,30
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a2c1d93a4871f7a560ec5aafe528389902ab5a3c",
+  "prompts": {},
+  "sessions": {
+    "s_0503e1b252e008": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a191cd-c1de-72aa-91e0-2c8f5fe2b90a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_52f217c9b03f86": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17294-7ef3-75c2-bde2-3d24b44401cf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

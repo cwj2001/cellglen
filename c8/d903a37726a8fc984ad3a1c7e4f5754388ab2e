@@ -1,0 +1,32 @@
+validation/test_merge_gate.py
+  s_9b8faa00660180::t_8734ed25b72471 1-100
+scripts/merge-gate.sh
+  s_9b8faa00660180::t_647a22c9b78f41 1-47
+.github/workflows/regression.yml
+  s_9b8faa00660180::t_e392d8cb08284b 1-85
+AGENTS.md
+  s_9b8faa00660180::t_c5da874759f053 73
+.github/pull_request_template.md
+  s_9b8faa00660180::t_8e06ef9292d442 9
+  s_9b8faa00660180::t_7dd2bf63809039 1-8,10-28
+MERGE_POLICY.md
+  s_9b8faa00660180::t_339e8939d8d7b2 1-161
+validation/merge_gate.py
+  s_9b8faa00660180::t_84345046217e63 1-88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c8d903a37726a8fc984ad3a1c7e4f5754388ab2e",
+  "prompts": {},
+  "sessions": {
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,47 @@
+internal/server/egress_test.go
+  s_7496a0af620dcb::t_f9fa9d8033ce13 43-56
+  s_7496a0af620dcb::t_a99ebf68f15278 19,84-88,111
+internal/egress/codec_test.go
+  s_7496a0af620dcb::t_4aef00461ff89d 55-93
+validation/sdk-python/network_selectors.py
+  s_7496a0af620dcb::t_e33128e40e8881 6-37
+  s_7496a0af620dcb::t_1dc4031a8402bb 71
+  s_7496a0af620dcb::t_e3500a16c7b54a 3-5
+  s_7496a0af620dcb::t_0bf09031136603 38-40,68-70
+  s_7496a0af620dcb::t_aea855af624893 72-74
+  s_7496a0af620dcb::t_81f74d854a2a2e 1-2,41-67,75-182
+validation/sdk/egress-negatives.test.mjs
+  s_7496a0af620dcb::t_bdea003424a2d6 6,45-54
+  s_7496a0af620dcb::t_a75e48b1b209cc 55
+validation/sdk-python/README.md
+  s_7496a0af620dcb::t_0414b509f861fe 528-578
+validation/sdk-python/test_network_selectors.py
+  s_7496a0af620dcb::t_81e9e438f138d6 1-6,8-26
+  s_7496a0af620dcb::t_f20b2c21082106 7,37-42
+  s_7496a0af620dcb::t_4376874d2bff97 27-29,34-36
+  s_7496a0af620dcb::t_51ddf549147686 30-33
+internal/cli/lifecycle_egress_test.go
+  s_7496a0af620dcb::t_1e181f53d41754 39
+internal/egress/codec.go
+  s_7496a0af620dcb::t_3eddac34531c6a 208-210,215-219
+docs/reference/api.md
+  s_7496a0af620dcb::t_9e1d0a38253203 116-122
+validation/core-evidence.mjs
+  s_7496a0af620dcb::t_d2382211ff2258 70-71
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "210e6d7550bfac31bd5d9d62e532a6bfd1bbef2a",
+  "prompts": {},
+  "sessions": {
+    "s_7496a0af620dcb": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c85a-4a90-73a0-ab3b-2503f3c8ee9e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

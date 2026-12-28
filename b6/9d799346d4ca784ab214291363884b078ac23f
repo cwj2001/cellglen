@@ -1,0 +1,147 @@
+cmd/vmm-helper/main.go
+  s_b2de5da15b7b09::t_f3b87ac1c4e3be 24
+  s_b2de5da15b7b09::t_5919c9f77aac89 201-229,253,266,314-316
+cmd/vmm-helper/broker_policy_test.go
+  s_b2de5da15b7b09::t_391a4ebf5854a8 1-119
+internal/nodeagent/egress_broker_test.go
+  s_b2de5da15b7b09::t_be283431d623f2 101-102,377-378
+  s_b2de5da15b7b09::t_f351ec6ad78737 487-489,494,497,499-502
+  s_b2de5da15b7b09::t_d69a2e6db07817 1-100,103-376,379-486,490-493,495-496,498,503-539
+cmd/deployment-check/egress_broker_test.go
+  s_b2de5da15b7b09::t_445d4593b5e5cb 4-5,10,121-129,136-137
+  s_b2de5da15b7b09::t_20376cd1722490 1-3,6-9,11-120,130-135,138-141
+internal/egressbroker/config.go
+  s_b2de5da15b7b09::t_2c81f2476d210b 124-128,183,185,188,190,192-196
+  s_b2de5da15b7b09::t_b1a6e8a871e09b 1-123,129-182,184,186-187,189,191,197-406
+internal/nodeagent/egress_integrity.go
+  s_b2de5da15b7b09::t_38f478733ded18 52,121
+cmd/vmm-helper/network_policy.go
+  s_b2de5da15b7b09::t_dfb7a219c944a4 199-204
+internal/egressbroker/broker_test.go
+  s_b2de5da15b7b09::t_e22a6f0bbfe4f8 123,207-208,372,460,527,618
+  s_b2de5da15b7b09::t_79afe7affbedd2 1-122,124-206,209-371,373-417,419-459,461-526,528-617,619-822
+  s_b2de5da15b7b09::t_8323da8c2d2ad4 418
+internal/server/checkpoints.go
+  s_b2de5da15b7b09::t_804a14da7a6a78 8,84-87,105-113,189-191,197
+internal/egress/compile.go
+  s_b2de5da15b7b09::t_5f6ebb3f7ac495 189-199,203
+internal/nodeagent/executor.go
+  s_b2de5da15b7b09::t_1822d9e7bd949f 9,360-372,378-381,392-398,402-415,530-534,536,538
+internal/nodeagent/config.go
+  s_b2de5da15b7b09::t_165eb85f69b754 20,47
+internal/nodeagent/checkpoint_import.go
+  s_b2de5da15b7b09::t_616242f3466072 52-58,245-249,254-262
+internal/nodeagent/egress_policy.go
+  s_b2de5da15b7b09::t_df124cdc0e4153 5,19-24,33-54
+  s_b2de5da15b7b09::t_ebdedce5e147b9 11-13
+docs/reference/api.md
+  s_b2de5da15b7b09::t_02bd9afd405391 141-145,147-154,158-176,346,348,350,366
+internal/egressbroker/proxy.go
+  s_b2de5da15b7b09::t_a94e93fac79583 267,578,580,587-591
+  s_b2de5da15b7b09::t_26b5917c596318 612,636
+  s_b2de5da15b7b09::t_871a54c216617e 1-266,268-577,579,581-586,592-611,613-635,637-785
+docs/reference/configuration.md
+  s_b2de5da15b7b09::t_b437d856a59e11 75,160,211,237-270,467
+internal/worker/fc_engine.go
+  s_b2de5da15b7b09::t_4e8200d64198b9 502
+  s_b2de5da15b7b09::t_480ceabf4748d8 310,501,503-505
+docs/guides/egress.md
+  s_b2de5da15b7b09::t_3fcc248ccffaa3 24-29,68-70,395-529,534-539
+internal/egress/credential_test.go
+  s_b2de5da15b7b09::t_71830f0c17c6d9 1-186
+internal/nodeagent/suspension.go
+  s_b2de5da15b7b09::t_05d663b67c6ad5 195
+internal/egressbroker/listener_linux.go
+  s_b2de5da15b7b09::t_f2c35da55df20c 1-61,63-178,189-257,259-301
+  s_b2de5da15b7b09::t_b22ec6b680e88c 62,179-188,258
+internal/egressaudit/validate.go
+  s_b2de5da15b7b09::t_2c204acf6f25ea 26
+internal/egressbroker/audit.go
+  s_b2de5da15b7b09::t_0cd7f1d43d4c44 1-137
+internal/egress/types.go
+  s_b2de5da15b7b09::t_2a14da785b7bb9 22-26,94-103,109-111,113-116,122-124,129-137,145-159,172,186-190
+  s_c38ebb478873a6::t_235ab20fd8989a 191
+internal/nodeagent/egress_broker.go
+  s_b2de5da15b7b09::t_96e7f2b4b6a521 1-351
+internal/vmm/firecracker/broker_binding_test.go
+  s_b2de5da15b7b09::t_1364be57ef5860 1-69
+internal/server/egress_broker_test.go
+  s_b2de5da15b7b09::t_9c4d74dab7f240 4,8,90-104,175-200,204-220,222-227,229-233,235-261,263-264,266,287-295
+  s_b2de5da15b7b09::t_7e9fa133568c2e 234,262,323-325,328
+  s_b2de5da15b7b09::t_856487a43f194d 1-3,5-7,9-89,105-109,112-174,201-203,221,265,267-286,296-322,326-327,329-332
+  s_b2de5da15b7b09::t_205ce71bac86e6 110-111,228
+internal/server/config_fields.go
+  s_b2de5da15b7b09::t_5d2dfe45c0d7f1 9,33-40
+internal/server/egress.go
+  s_b2de5da15b7b09::t_328d021216c294 57-59
+internal/egressbroker/secret.go
+  s_b2de5da15b7b09::t_e844d528b4ca60 1-109
+internal/worker/fc_egress_test.go
+  s_b2de5da15b7b09::t_e4dcf3f9043867 106-148
+internal/server/config.go
+  s_b2de5da15b7b09::t_d31de23048b3d3 6,33
+internal/server/server.go
+  s_b2de5da15b7b09::t_11088a64b3c574 518-521,529-537,558-560
+internal/nodeagent/egress_audit.go
+  s_b2de5da15b7b09::t_0b72ad2112985c 96,189-194,208,228
+internal/egress/credential.go
+  s_b2de5da15b7b09::t_0246754e50d46b 1-120
+internal/nodeagent/config_fields.go
+  s_b2de5da15b7b09::t_e00e35f0b30ca6 6,109-112
+  s_634dd0012a9765::t_1b6dd5ec5c3894 113
+internal/egressbroker/dial.go
+  s_b2de5da15b7b09::t_815045b1313e90 1-175
+internal/egress/policy.go
+  s_b2de5da15b7b09::t_4010229c41f5f9 41-44,78-84,101,106,117-119,146-149,155,329-338,376,409,468-474,562-566
+internal/server/nodes.go
+  s_b2de5da15b7b09::t_b586df54829575 73
+internal/vmm/firecracker/domain_query.go
+  s_b2de5da15b7b09::t_a7502dcfbecfab 15,30-34,46-64,68-70,74,80-91,94
+  s_c38ebb478873a6::t_a2e4ee03c14f8f 92-93,95
+internal/nodeagent/agent.go
+  s_b2de5da15b7b09::t_f0fe201ef6650b 60
+  s_b2de5da15b7b09::t_5a36be401a0c75 169-179,181-182,191
+internal/deploymentcheck/checker.go
+  s_b2de5da15b7b09::t_fd5423d11b81bb 301-307
+  s_bd1695d1bce4ad::t_53f8a3b9f905ec 308
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b69d799346d4ca784ab214291363884b078ac23f",
+  "prompts": {},
+  "sessions": {
+    "s_634dd0012a9765": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f4a94a0d-10be-4f13-b84f-3e0490deb592",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_b2de5da15b7b09": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "c0b5019a-2d22-4d3a-a23a-7836df15c389",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_bd1695d1bce4ad": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0d272cd8-0ad4-4dd3-a689-58622828ad81",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_c38ebb478873a6": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "8fb6938b-c61e-4102-8bbc-a517aaa7c05a",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

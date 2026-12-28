@@ -1,0 +1,31 @@
+operations/cache-budget-contract.md
+  s_e52cbb2a7e694c::t_d99cf1b09f197f 1-210
+  s_e52cbb2a7e694c::t_e3a69065dd6d9e 211-213
+  s_82b21f6cc9ed00::t_85d83e248c1ef0 214-215
+SANDBOX_PLAN.md
+  s_82b21f6cc9ed00::t_26cbf44e7dce0c 3246
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "72abe7f24deccb346dfccc54057d5379d0e2493d",
+  "prompts": {},
+  "sessions": {
+    "s_82b21f6cc9ed00": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f94-ee2f-765e-8e7f-e6ea9eac4b02",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_e52cbb2a7e694c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15fa1-6ca5-7391-ab87-9b90b4b63df8",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
