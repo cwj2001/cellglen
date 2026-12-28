@@ -1,0 +1,24 @@
+validation/sdk-python/test_network_selectors.py
+  s_7496a0af620dcb::t_d98f633a8a55e2 1-4,6,8-9,21-22,40-43,51-53,55-59,62-89,91,93-97,100-166
+  s_7496a0af620dcb::t_8d1a76390d1dd7 17,44-50
+  s_7496a0af620dcb::t_1aa5e5ac37c81d 60,90,92,98-99
+  s_7496a0af620dcb::t_4f22dd0a3f49b8 18-20
+validation/sdk-python/network_selectors.py
+  s_7496a0af620dcb::t_f3aa600fab8945 30-33,35-39,139-140
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2f9910fd77f0e5b32a33aba22274ff47525baafc",
+  "prompts": {},
+  "sessions": {
+    "s_7496a0af620dcb": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c85a-4a90-73a0-ab3b-2503f3c8ee9e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

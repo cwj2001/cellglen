@@ -1,0 +1,25 @@
+docs/getting-started/overview.md
+  s_deb394f1426d96::t_83c24556d012c8 49
+docs/guides/create-intents.md
+  s_deb394f1426d96::t_c16af7541e9aa3 5
+docs/reference/compatibility.md
+  s_deb394f1426d96::t_810b0504ee7e2e 15,17
+docs/reference/limits.md
+  s_deb394f1426d96::t_7668a52e53c6b5 7
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a5c4b1ec8270930599ea647bea19ae32fa699a0f",
+  "prompts": {},
+  "sessions": {
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

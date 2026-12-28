@@ -1,0 +1,19 @@
+internal/server/create_intent_test.go
+  s_fdb61a8c3594c9::t_4b86d52336fb78 607-609
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c6ed98206709c46bcc28287bba77dabbe653601f",
+  "prompts": {},
+  "sessions": {
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

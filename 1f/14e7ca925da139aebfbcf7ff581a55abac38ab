@@ -1,0 +1,74 @@
+internal/deploymentobserve/transport.go
+  s_ebeaa7000f3ea9::t_2e3c32c728105f 6,57-62
+  s_ebeaa7000f3ea9::t_fbe72d21e49a75 26,29
+  s_ebeaa7000f3ea9::t_dca141f70e7e9a 1-5,7-19,22-25,27-28,30-32,43-56,63
+  s_ebeaa7000f3ea9::t_1a6776c9e9db04 20-21,33-42
+  s_ebeaa7000f3ea9::t_8e7b80ff045c56 64-129
+internal/deploymentobserve/material_test.go
+  s_ebeaa7000f3ea9::t_2a9d6263083ddc 1-14
+  s_ebeaa7000f3ea9::t_0b3864a08cf422 15-46
+internal/deploymentobserve/publictls_test.go
+  s_ebeaa7000f3ea9::t_5a3bee40f748d4 1-38
+  s_ebeaa7000f3ea9::t_cbc0757bd63bd2 39-85
+internal/deploymentobserve/receipt.go
+  s_ebeaa7000f3ea9::t_72286d1f5b80c0 1-3,5-19,23-25,33,37-38,42,44-52,58-59,66-67,70,74-84,86-89,91-94
+  s_ebeaa7000f3ea9::t_3a05c0c7e73777 4,60-65
+  s_ebeaa7000f3ea9::t_e0132018c71f93 20-22,26-32,34-36,39-41,43,53-57,68-69,71-73,85,90,95-104
+internal/deploymentobserve/probe.go
+  s_ebeaa7000f3ea9::t_55b8224bd094f8 1-13,16-17,21-76,84-88,91-127,129,145-164,168-306,310-318,320,371-372,377
+  s_ebeaa7000f3ea9::t_c970a9682bc680 14,134-138,140-144,307-309
+  s_ebeaa7000f3ea9::t_1589d0db6475ba 77-83,165-167
+  s_ebeaa7000f3ea9::t_20a29bb1e58f44 89-90,130-133,139
+  s_ebeaa7000f3ea9::t_14a004f50a379f 128
+  s_ebeaa7000f3ea9::t_2602a5765b46d2 18,321-328,330-345,370
+  s_ebeaa7000f3ea9::t_925a2a4519d96c 319,329,346-369,373,375
+  s_ebeaa7000f3ea9::t_21b3d1cbc777c1 15,19-20,374,376,378-403
+internal/deploymentobserve/publictls.go
+  s_ebeaa7000f3ea9::t_87381dbdc7d027 1-12,18-38
+  s_ebeaa7000f3ea9::t_ca19e7f7782e71 13-17
+  s_ebeaa7000f3ea9::t_876c4baa3fbc88 39-77
+internal/deploymentobserve/security_test.go
+  s_ebeaa7000f3ea9::t_a9eb987b2c26a9 11,15
+  s_ebeaa7000f3ea9::t_a1c73ac382fc08 1-10,12-14
+  s_ebeaa7000f3ea9::t_87138d83d697ab 16-92
+internal/deploymentobserve/gateway_test.go
+  s_ebeaa7000f3ea9::t_1618a8728aafae 1-18
+  s_ebeaa7000f3ea9::t_4dc6869dec49c7 19-34
+internal/deploymentobserve/observe.go
+  s_ebeaa7000f3ea9::t_6ab26166edac0a 1-22,27,30,37,41,45,47,49,54,56,74-76,80,218,221,223,225-235
+  s_ebeaa7000f3ea9::t_4a09b76613cfe7 83-217
+  s_ebeaa7000f3ea9::t_6e522b0acd1c04 23-26,28-29,31-36,38-40,42-44,46,48,50-53,55,57-73,77-79,81-82,219-220,222,224,236-241
+internal/deploymentobserve/observe_test.go
+  s_ebeaa7000f3ea9::t_fea45d3b695243 75
+  s_ebeaa7000f3ea9::t_5c32bc0adb2dbd 1-37,44,49,53,60,64,66,88,92,97,102,145,149,157,167,169-201
+  s_ebeaa7000f3ea9::t_41b75b775f96a2 38-43,45-48,50-52,54-59,61-63,65,67-74,76-87,89-91,93-96,98-101,103-144,146-148,150-156,158-166,168
+internal/deploymentobserve/probe_test.go
+  s_ebeaa7000f3ea9::t_a82ab3c531f2e5 27,30
+  s_ebeaa7000f3ea9::t_2a7239b52282ba 1-13,15-26,28-29,31-131,137-142,144-159,162-196,200-201
+  s_ebeaa7000f3ea9::t_75602e25f4b980 143,160-161
+  s_ebeaa7000f3ea9::t_059f3bc1121bdd 14,132-136
+  s_ebeaa7000f3ea9::t_e12deaf177a2b5 197-199,202-219
+internal/deploymentobserve/connect.go
+  s_ebeaa7000f3ea9::t_2de5545ab70c8d 1-23
+  s_ebeaa7000f3ea9::t_804f3cd22dbc8a 24-121
+internal/deploymentobserve/types.go
+  s_ebeaa7000f3ea9::t_1618b4a585ab2c 1-52,57-62
+  s_ebeaa7000f3ea9::t_a54bc4b2159c52 53-56
+  s_ebeaa7000f3ea9::t_69e21333cdc109 63-65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1f14e7ca925da139aebfbcf7ff581a55abac38ab",
+  "prompts": {},
+  "sessions": {
+    "s_ebeaa7000f3ea9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1aad4-49b1-71b3-a804-a8459ce19314",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

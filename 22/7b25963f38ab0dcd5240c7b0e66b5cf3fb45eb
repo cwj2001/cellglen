@@ -1,0 +1,26 @@
+internal/cli/cluster.go
+  s_e6f2c3b0f119e2::t_0ae6ede2429da9 2120-2142,2151,2154-2157,2161,2164,2178-2180
+  s_e6f2c3b0f119e2::t_6f01dff9975453 2226-2236,2274-2281
+  s_e6f2c3b0f119e2::t_b22c883d765f7a 2250-2252
+  s_e6f2c3b0f119e2::t_5efce78d975783 1-2119,2143-2150,2152-2153,2158-2160,2162-2163,2165-2177,2181-2225,2237-2249,2253-2273,2282-2650
+internal/cli/cluster_test.go
+  s_e6f2c3b0f119e2::t_fb93770f4e1b9d 1-106,108-581,583-713,734-792
+  s_e6f2c3b0f119e2::t_357e6e30c97e64 714-733
+  s_e6f2c3b0f119e2::t_71f093fbd1cb8e 107,582
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "227b25963f38ab0dcd5240c7b0e66b5cf3fb45eb",
+  "prompts": {},
+  "sessions": {
+    "s_e6f2c3b0f119e2": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "63fc7bd9-4264-4a1f-bd27-a5efc4e03bc4",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,24 @@
+validation/create-intents/acceptance.mjs
+  s_375541d2d6521e::t_2e61659188d54d 90-95,157-160,182-183,206-266,268
+  s_375541d2d6521e::t_c0542ae04cb211 418-425,427,439-443,447,464-466,468-486,492-514,531-532,538,542-545
+  s_375541d2d6521e::t_6700dac6e1bdea 269
+  s_375541d2d6521e::t_ff081000048e13 546
+validation/create-intents/case-plan.json
+  s_375541d2d6521e::t_484fa4cb92ef7d 9-10,13,16-33,48,50-51
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d9330aad11990f7e726b0c89c7de06b16f56702c",
+  "prompts": {},
+  "sessions": {
+    "s_375541d2d6521e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a28-5f04-720d-a554-ec6f133acb85",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

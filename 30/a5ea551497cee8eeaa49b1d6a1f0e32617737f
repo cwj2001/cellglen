@@ -1,0 +1,34 @@
+docs/scripts/preview.mjs
+  s_deb394f1426d96::t_5117a0ae2cd139 1-26
+docs/scripts/preview.test.mjs
+  s_deb394f1426d96::t_bd18eb3ede1766 1-25
+docs/.vitepress/theme/style.css
+  s_deb394f1426d96::t_4714d6bd108335 21-28
+docs/operations/security.md
+  s_deb394f1426d96::t_da2738ad5c0028 95
+docs/package.json
+  s_deb394f1426d96::t_e67e39dae3cd5b 9-10,14,18
+docs/development/documentation.md
+  s_deb394f1426d96::t_1d6df3c3bf8594 22
+  s_deb394f1426d96::t_f5e961b9b234fc 11,23-24
+docs/guides/pty-and-watch.md
+  s_deb394f1426d96::t_d8473c4d83fbfd 42-44,72,76-77
+docs/package-lock.json
+  s_deb394f1426d96::t_d12eb80c686511 9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "30a5ea551497cee8eeaa49b1d6a1f0e32617737f",
+  "prompts": {},
+  "sessions": {
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

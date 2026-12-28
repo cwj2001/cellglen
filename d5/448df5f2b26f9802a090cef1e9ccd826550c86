@@ -1,0 +1,41 @@
+deploy/helm/cellglen/.helmignore
+  s_a89da1666f69a0::t_3dfbd1bb8e3981 20
+deploy/helm/cellglen/README.md
+  s_a89da1666f69a0::t_eaf710e6f2fcda 343-357
+deploy/helm/cellglen/templates/_helpers.tpl
+  s_a89da1666f69a0::t_8b60ca2a632bc6 488,490-492,497,499-501,513-522
+deploy/helm/cellglen/templates/_runtime.tpl
+  s_a89da1666f69a0::t_92dd1271bd968b 73-76,138-149
+deploy/helm/cellglen/tests/__init__.py
+  s_a89da1666f69a0::t_dbaf5dbe756cff 1
+deploy/helm/cellglen/tests/test_helm_chart.py
+  s_a89da1666f69a0::t_db29cc4529d541 1-203
+deploy/helm/cellglen/values.schema.json
+  s_a89da1666f69a0::t_d951dc076fa79a 72-98,854-857,872-875,879,882-892,894,897,901
+deploy/helm/cellglen/values.yaml
+  s_a89da1666f69a0::t_e63e7e294f57f6 358-365,388
+internal/deploymentcheck/effects_test.go
+  s_a89da1666f69a0::t_b99142b064eb71 18,108-115,141-142
+internal/deploymentcheck/helm_chart_test.go
+  s_a89da1666f69a0::t_ddbf72410c3677 199-238
+internal/deploymentcheck/profile_test.go
+  s_a89da1666f69a0::t_fd4a441da7cced 16,159-190
+validation/test_helm_chart.py
+  s_a89da1666f69a0::t_aa6e0e5989d2e4 97,132-133,298,1603-1612
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d5448df5f2b26f9802a090cef1e9ccd826550c86",
+  "prompts": {},
+  "sessions": {
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

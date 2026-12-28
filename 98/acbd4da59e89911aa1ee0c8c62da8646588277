@@ -1,0 +1,26 @@
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_95d101e7c0f1b5 4380-4411
+validation/sdk/explicit-suspension-none.test.mjs
+  s_1e1327e6e5fb99::t_e8450923ffe1b0 1,6,78-113
+validation/sdk/explicit-suspension-none.mjs
+  s_1e1327e6e5fb99::t_ddcd83dd1d23fa 42
+  s_1e1327e6e5fb99::t_79a4acf26600ef 39-41
+  s_1e1327e6e5fb99::t_faf353a3f6e998 43-44
+  s_1e1327e6e5fb99::t_5318a2261b7d51 36-38,294
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "98acbd4da59e89911aa1ee0c8c62da8646588277",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

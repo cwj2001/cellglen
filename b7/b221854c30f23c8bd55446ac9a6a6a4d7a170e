@@ -1,0 +1,333 @@
+validation/lifetime-control/test_owner.py
+  s_bb3df55b03866a::t_ea546201d23ea8 45-182,185-186,192-193,196-197,207,210,303,346,364,377,406,449,508
+  s_bb3df55b03866a::t_9abfe336c3146a 42-44
+  s_bb3df55b03866a::t_3d0cfbb82d7778 183-184
+  s_bb3df55b03866a::t_4a679a3623f747 187-191
+  s_bb3df55b03866a::t_ffbe16706787e4 194-195
+  s_bb3df55b03866a::t_641f94e7f6f4b7 198-200,204-206
+  s_bb3df55b03866a::t_35344fed411c44 208-209
+  s_bb3df55b03866a::t_e0c006678a56fd 211-213,300-302
+  s_bb3df55b03866a::t_a9ecd308c83439 304-306,343-345
+  s_bb3df55b03866a::t_f0a2700071be2c 347-349,361-363
+  s_bb3df55b03866a::t_4a01f3653af95c 365-367,374-376
+  s_bb3df55b03866a::t_e7b54fffda5e54 378-380,403-405
+  s_bb3df55b03866a::t_3246a4a298fb12 407-409,446-448
+  s_bb3df55b03866a::t_762a845b23256a 450-452,505-507
+  s_bb3df55b03866a::t_c97aa4457b2faf 509-511
+  s_bb3df55b03866a::t_95f95512be1085 1-41,201-203,214-299,307-342,350-360,368-373,381-402,410-445,453-504,512-586
+internal/nodeagent/lifetime_handoff_test.go
+  s_ec719e81a76b04::t_166e0346768c6f 26,31,33,39-40,42,47,53,55,61,67,72,82,88,91-131,141,147,153,168-169,193-194,215,231,236-237,263-264,320-322,370-372
+  s_ec719e81a76b04::t_2176f878e3b466 23-25
+  s_ec719e81a76b04::t_1ec653a0f3ed78 27-30
+  s_ec719e81a76b04::t_ce1df52bd30d4f 32
+  s_ec719e81a76b04::t_085a17a983c0f5 34-38
+  s_ec719e81a76b04::t_94d08ce7175928 41
+  s_ec719e81a76b04::t_6c907cbc57b30a 43-46
+  s_ec719e81a76b04::t_1c8e44bb53e61f 48-52
+  s_ec719e81a76b04::t_b53acf689df4a9 54
+  s_ec719e81a76b04::t_5c3b841d7ae582 56-60
+  s_ec719e81a76b04::t_60bcd8be95f44b 62-66
+  s_ec719e81a76b04::t_ece4932aceff52 68-71
+  s_ec719e81a76b04::t_ec88e7a7ca6b17 73-75,79-81
+  s_ec719e81a76b04::t_459a6905a3b74e 83-87
+  s_ec719e81a76b04::t_7db60c9e9b7be2 89-90
+  s_ec719e81a76b04::t_7a62e80fcf655e 132-134,138-140
+  s_ec719e81a76b04::t_730d2a937a95cd 142-146
+  s_ec719e81a76b04::t_533ebb5d7a5083 148-152
+  s_ec719e81a76b04::t_83eda6a2cc316e 154-156,165-167
+  s_ec719e81a76b04::t_52a5ffb5ec0bd3 170-172,190-192
+  s_ec719e81a76b04::t_0bcc748593b73c 195-197,212-214
+  s_ec719e81a76b04::t_2bf44b42450218 216-218,228-230
+  s_ec719e81a76b04::t_efd90b8b7fddf2 232-235
+  s_ec719e81a76b04::t_44c7b671e5711e 238-240,260-262
+  s_ec719e81a76b04::t_bd7f281a1b5898 265-267,317-319
+  s_ec719e81a76b04::t_ca05d705ebceb8 323-325,367-369
+  s_ec719e81a76b04::t_81c351dc04d9b7 373-375
+  s_ec719e81a76b04::t_86b13c925edb3c 1-22,76-78,135-137,157-164,173-189,198-211,219-227,241-259,268-316,326-366,376-441
+validation/lifetime-control/verify.py
+  s_bb3df55b03866a::t_06ee005154b8e2 24-355,374,376-382,401-441,446-511,592
+  s_bb3df55b03866a::t_88dd3d7908d5cb 442-445
+  s_bb3df55b03866a::t_a811283c97dd2a 21-23
+  s_bb3df55b03866a::t_31c712cfd7e52a 356-358,371-373
+  s_bb3df55b03866a::t_c2ae81fb54d28d 375
+  s_bb3df55b03866a::t_39bb7eebac0935 383-385,398-400
+  s_bb3df55b03866a::t_7f415d01917faa 512-514,589-591
+  s_bb3df55b03866a::t_7fb1f3984cbba1 593-595
+  s_bb3df55b03866a::t_e58b4874714e84 1-20,359-370,386-397,515-588,596-782
+internal/nodeagent/wire.go
+  s_ec719e81a76b04::t_136ae8f636c7f9 54-56,59
+  s_ec719e81a76b04::t_47626f674269d7 47
+  s_ec719e81a76b04::t_99608af2907884 104-108,123,126,130-132,146-147
+internal/worker/suspension_test.go
+  s_a9cceaa5b96e3c::t_b0fd97ab98e44c 573,584-586,624-638,665-676,1498-1499,1502-1503,1515-1516,1518-1519,1523-1524,1528-1529,1532-1533,1536-1537,1541-1542,1549-1550,1554-1555,1558-1559,1575,1579,1583,1588,1597,1600,1604,1607,1611,1613,1649,1653,1660,1663,1666,1670,1675,1678,1680
+  s_a9cceaa5b96e3c::t_c72fb96f67f0f5 1495-1497
+  s_a9cceaa5b96e3c::t_eaa9fb027cf1f7 1500-1501
+  s_a9cceaa5b96e3c::t_ede49f413f5719 1504-1506,1512-1514
+  s_a9cceaa5b96e3c::t_15f11df4dd0323 1517
+  s_a9cceaa5b96e3c::t_629385910e18d0 1520-1522
+  s_a9cceaa5b96e3c::t_a2d7734655f692 1525-1527
+  s_a9cceaa5b96e3c::t_28fafd5b2cdd18 1530-1531
+  s_a9cceaa5b96e3c::t_400ee394f8c1a4 1534-1535
+  s_a9cceaa5b96e3c::t_2669057f92962a 1538-1540
+  s_a9cceaa5b96e3c::t_0e836ecd46b2ab 1543-1548
+  s_a9cceaa5b96e3c::t_7c332fd76ec0b9 1551-1553
+  s_a9cceaa5b96e3c::t_ce53712d6fbc7f 1556-1557
+  s_a9cceaa5b96e3c::t_9fc85deddd5c4a 1560-1562,1572-1574
+  s_a9cceaa5b96e3c::t_e78dbbdabec48e 1576-1578
+  s_a9cceaa5b96e3c::t_bb1486da416be5 1580-1582
+  s_a9cceaa5b96e3c::t_9aee9e32024f47 1584-1587
+  s_a9cceaa5b96e3c::t_bb7ae8db74ecb8 1589-1591,1594-1596
+  s_a9cceaa5b96e3c::t_723b41d6e16d53 1598-1599
+  s_a9cceaa5b96e3c::t_146a86d68d1d4f 1601-1603
+  s_a9cceaa5b96e3c::t_cc0ae066e05e1f 1605-1606
+  s_a9cceaa5b96e3c::t_a58f81ca8ebec6 1608-1610
+  s_a9cceaa5b96e3c::t_763a38b5fc15fe 1612
+  s_a9cceaa5b96e3c::t_8517797bd80db1 1614-1616,1646-1648
+  s_a9cceaa5b96e3c::t_a5e0ea3690d449 1650-1652
+  s_a9cceaa5b96e3c::t_04cfa028ef204e 1654-1659
+  s_a9cceaa5b96e3c::t_4eedb3e1c86aa1 1661-1662
+  s_a9cceaa5b96e3c::t_f7ce188ab6e11a 1664-1665
+  s_a9cceaa5b96e3c::t_bbbbb548c4bc4d 1667-1669
+  s_a9cceaa5b96e3c::t_c2c866bb78f2e0 1671-1674
+  s_a9cceaa5b96e3c::t_81eee19092fc71 1676-1677
+  s_a9cceaa5b96e3c::t_a4a5acd32c4161 1679
+  s_a9cceaa5b96e3c::t_f038d50d0e52de 1681
+  s_a9cceaa5b96e3c::t_627f031f456a0e 302,313,319,1493-1494,1507-1511,1563-1571,1592-1593,1617-1645
+operations/sdk-support.md
+  s_bb3df55b03866a::t_31b85c71711449 131-154
+  s_bb3df55b03866a::t_8f92201ca73fc2 128-130
+  s_bb3df55b03866a::t_f71ec31b7dac3f 155-157
+  s_bb3df55b03866a::t_73114ff6d45c0b 5-8,105-127,158-286
+internal/nodeagent/envd_observation_test.go
+  s_ec719e81a76b04::t_5b12b392120644 438,517-592
+  s_ec719e81a76b04::t_dbe11587ee1f32 418,472-478
+  s_ec719e81a76b04::t_5666548ea70511 488-516,593-595
+  s_ec719e81a76b04::t_aa8d6dd53a643e 415-417
+  s_ec719e81a76b04::t_36fccbc697e8e9 419-421,435-437
+  s_ec719e81a76b04::t_8650d03b3d5a1a 439-441,469-471
+  s_ec719e81a76b04::t_5618c948c77e4c 479-481,485-487
+  s_ec719e81a76b04::t_6d8217729323bb 408-414,422-434,442-468,482-484
+validation/lifetime-control/test_verify.py
+  s_bb3df55b03866a::t_3d246f431f472b 268
+  s_bb3df55b03866a::t_479372729f9cee 2-229,232-267,269-274,276-283,323,342,352,387,397,404,432,460,547,578,586,603,617
+  s_bb3df55b03866a::t_2cb0287c920649 1
+  s_bb3df55b03866a::t_a277f3bb8f7b74 230-231
+  s_bb3df55b03866a::t_c586f2ae7d3b89 275
+  s_bb3df55b03866a::t_465faeccf15e68 284-286,320-322
+  s_bb3df55b03866a::t_ce32d338ce8565 324-326,339-341
+  s_bb3df55b03866a::t_c302c61841fed7 343-345,349-351
+  s_bb3df55b03866a::t_3f0ad22e636370 353-355,384-386
+  s_bb3df55b03866a::t_664a93e66ad76c 388-390,394-396
+  s_bb3df55b03866a::t_e0473725bbfa8c 398-403
+  s_bb3df55b03866a::t_a5f4f56bc509bf 405-407,429-431
+  s_bb3df55b03866a::t_fba4047c250d79 433-435,457-459
+  s_bb3df55b03866a::t_8363d8b82b52e2 461-463,544-546
+  s_bb3df55b03866a::t_cf82ac58060d49 548-550,575-577
+  s_bb3df55b03866a::t_138c516ae86531 579-581,583-585
+  s_bb3df55b03866a::t_753f69d77df732 587-589,600-602
+  s_bb3df55b03866a::t_afd60f84859ede 604-606,614-616
+  s_bb3df55b03866a::t_9004c5b6c671e1 618-620
+  s_bb3df55b03866a::t_38d915cdb32d25 287-319,327-338,346-348,356-383,391-393,408-428,436-456,464-543,551-574,582,590-599,607-613,621-664
+validation/lifetime-control/owner.py
+  s_bb3df55b03866a::t_cd9365739d3757 38-899
+  s_bb3df55b03866a::t_d1e03889a8de3d 35-37
+  s_bb3df55b03866a::t_12f4984a2c7658 900-902
+  s_bb3df55b03866a::t_532203ff8856fa 1-34,903-941
+operations/envd-version-contract.md
+  s_cac23895a187fd::t_5d6d043e1e57f6 94-107
+internal/nodeagent/persisted_codec.go
+  s_ec719e81a76b04::t_e50b28e6299f4c 172-178
+  s_ec719e81a76b04::t_9778e8c3c6d5e6 171
+  s_ec719e81a76b04::t_f771fb2e88d774 179-181
+  s_ec719e81a76b04::t_a0f8af52398a0d 155-160,182-195,217-219
+internal/nodeagent/envd_observation.go
+  s_ec719e81a76b04::t_fd0860358648e6 10,35-36,66,94-95,117,141,148,150,205-220,233,238,262-264
+  s_ec719e81a76b04::t_23db744604452c 67-74,98
+validation/native/test_suspension_boundaries.py
+  s_e84e4d880b18b3::t_8b70a9b7b3239d 134-169
+  s_e84e4d880b18b3::t_e899d7cf89e5fa 431-432
+  s_e84e4d880b18b3::t_6ebe9cce3fc07b 170-172
+  s_e84e4d880b18b3::t_541b6ae7730058 428-430
+  s_e84e4d880b18b3::t_9627d9166143e1 433-435
+  s_e84e4d880b18b3::t_6b3d46b6f73e4c 12,61,99-106,109,118-119,125,128,132,173-211,420-427,436-437
+docs/concepts/lifecycle.md
+  s_cac23895a187fd::t_c43039b04d9ce6 59,66,68
+docs/guides/commands-and-files.md
+  s_cac23895a187fd::t_695d2faebf3445 81,85-111
+docs/reference/api.md
+  s_cac23895a187fd::t_be3660a301654d 5,50,58,78-79,85,129-143
+docs/reference/compatibility.md
+  s_cac23895a187fd::t_725904eadcaf6b 21,63,77-78
+docs/reference/configuration.md
+  s_cac23895a187fd::t_a885a0549af5bb 285
+docs/reference/limits.md
+  s_cac23895a187fd::t_a33e6aebe8b3d4 14,27
+internal/nodeagent/agent.go
+  s_cac23895a187fd::t_a3f0dd141dd4de 25-39,53,364
+internal/nodeagent/catalog.go
+  s_ec719e81a76b04::t_88bb608ff2b726 94-97,144,147-162,164,195-197
+internal/nodeagent/checkpoint_custody.go
+  s_cac23895a187fd::t_64d267aab5d86f 32
+internal/nodeagent/checkpoint_manifest.go
+  s_cac23895a187fd::t_aa8fab341072b2 63
+internal/nodeagent/checkpoint_schema.go
+  s_cac23895a187fd::t_274550de390bbb 76,92,119,135-136
+internal/nodeagent/checkpoint_scope.go
+  s_cac23895a187fd::t_5ff5a4b7e17763 78
+internal/nodeagent/create_result.go
+  s_ec719e81a76b04::t_62d9473612c177 214-222,244-252,268-270,273,280-297,313
+internal/nodeagent/data.go
+  s_cac23895a187fd::t_647bd1d1a64a86 38-40,56-59
+internal/nodeagent/diagnostic_validation.go
+  s_cac23895a187fd::t_9e7c4d08032a54 16,26-35,65-66,106
+internal/nodeagent/diagnostics_test.go
+  s_cac23895a187fd::t_548faff2060361 160-217
+internal/nodeagent/executor.go
+  s_ec719e81a76b04::t_ffc10343c44e16 36-41,103-125,210,408-412,421-424,426,432,848,903,910,942-952
+internal/nodeagent/import_directory.go
+  s_cac23895a187fd::t_8b28f2b3574589 67
+internal/nodeagent/import_merge.go
+  s_ec719e81a76b04::t_97a167db0e4b85 16,35,49-60,67,96-98,120-122
+internal/nodeagent/journal.go
+  s_cac23895a187fd::t_eec5d56a0d82fa 95
+internal/nodeagent/lifetime.go
+  s_ec719e81a76b04::t_15db2ae7a804f5 1-999
+internal/nodeagent/lifetime_handoff.go
+  s_ec719e81a76b04::t_44f81d3304f433 1-353
+internal/nodeagent/lifetime_native_test.go
+  s_cac23895a187fd::t_940210e3c46fb2 1-560
+internal/nodeagent/lifetime_suspension_test.go
+  s_cac23895a187fd::t_4c4fc421ffb1f9 1-200
+internal/nodeagent/methods.go
+  s_ec719e81a76b04::t_18c40b78f8545a 50,62-70,184-191
+internal/nodeagent/native_absence_recovery_authority.go
+  s_cac23895a187fd::t_86ccade6f67b00 114-119,360-363
+internal/nodeagent/paired_checkpoint.go
+  s_cac23895a187fd::t_8e80a7627e9b12 220,439,442-444
+internal/nodeagent/paired_restore.go
+  s_cac23895a187fd::t_4c6b93ee136c75 75
+internal/nodeagent/paired_scope.go
+  s_cac23895a187fd::t_73f9bf1f8562b4 48
+internal/nodeagent/paired_scope_test.go
+  s_cac23895a187fd::t_a0dda152806d5e 41,60
+internal/nodeagent/reconcile.go
+  s_cac23895a187fd::t_952b1b26580272 47-50,179-191,370,422,440,479-481,494
+internal/nodeagent/service.go
+  s_cac23895a187fd::t_c4b6b201bfd700 25-34,41-43,80-83,133
+internal/nodeagent/suspension.go
+  s_ec719e81a76b04::t_cc9c06c2ece8be 22-30,124,187-192,274-275,282,304,306,314,328,334,400,478-483,497-500,514-516
+internal/nodeagent/suspension_native_fixture_test.go
+  s_ec719e81a76b04::t_9ca731785030e9 29-32,142,162-164,390,425-426,442-446
+internal/nodeagent/suspension_native_test.go
+  s_cac23895a187fd::t_841a8dd4a6eb2a 24-26,32-34,47,55-56,60-74,170-172,211-214
+internal/nodeagent/suspension_recovery.go
+  s_ec719e81a76b04::t_e4a6435504f57c 33,49,69
+internal/nodeagent/template_routing.go
+  s_ec719e81a76b04::t_565645be6b9a37 14-53
+internal/server/controller_http_test.go
+  s_a9cceaa5b96e3c::t_7076bfe9725311 277-278,281-283,320-324
+internal/server/execution.go
+  s_a9cceaa5b96e3c::t_a982c973035b3b 56,421
+internal/server/image_deployments_test.go
+  s_a9cceaa5b96e3c::t_de29e20f80a204 747,750
+internal/server/lifetime.go
+  s_ec719e81a76b04::t_00b04d570f28ed 1-130
+internal/server/lifetime_test.go
+  s_ec719e81a76b04::t_216ac4fef03dfe 1-609
+internal/server/list.go
+  s_ec719e81a76b04::t_14e536f0ac69a0 121
+internal/server/node_observer_test.go
+  s_ec719e81a76b04::t_45f229ca79a812 686,707
+internal/server/routing_hardening_test.go
+  s_ec719e81a76b04::t_6c1c7973930b3b 377,382-385,387,389,422-424
+internal/server/server.go
+  s_ec719e81a76b04::t_81e1e49005f395 172,385-386,394-395
+internal/worker/lifecycle.go
+  s_a9cceaa5b96e3c::t_52ce54e04932ec 147-162,448,462-464,485,533,583
+internal/worker/native_lifetime.go
+  s_cac23895a187fd::t_be1e5095fff5c1 1-531
+internal/worker/native_lifetime_launch.go
+  s_cac23895a187fd::t_5934477afdaa44 1-123
+internal/worker/native_lifetime_launch_test.go
+  s_cac23895a187fd::t_20faad51b942b8 1-60
+internal/worker/native_lifetime_test.go
+  s_cac23895a187fd::t_a07ad879d70670 1-281
+internal/worker/suspension.go
+  s_a9cceaa5b96e3c::t_e3e09724616bc5 62-70,111-181,255,259-263,282-293,411,420,465,475,479,496,502,517,527,580,597,606,652-653,676-685,696-699,725,747-752,785
+operations/README.md
+  s_cac23895a187fd::t_013c7255d5b07c 695-709,732-737
+operations/node-policy.md
+  s_cac23895a187fd::t_b95813366272e9 77-82
+patches/msb-lifetime-control.patch
+  s_cac23895a187fd::t_343beec9812ae3 1-5978
+scripts/build-msb-native-lifetime.sh
+  s_cac23895a187fd::t_756e009b0be01c 1-27
+scripts/build-msb-node-run-receipt.sh
+  s_cac23895a187fd::t_aa0c11b300df94 3,22-31
+scripts/merge-gate.sh
+  s_cac23895a187fd::t_af62cdeed04940 48
+validation/http-publication/owner.py
+  s_cac23895a187fd::t_0bdd676a651142 893
+validation/http-publication/verify.py
+  s_cac23895a187fd::t_4fd8df6603d82b 252-257,273-276
+validation/native/explicit-suspension.py
+  s_cac23895a187fd::t_0c1bf52ba77c1a 62,172,208-212,214-215,217-232
+validation/native/suspension-boundaries.py
+  s_e84e4d880b18b3::t_189b580927d0dc 32-34,69,83-103,113,209,211-216,239,408-409,413-414,418-420,490-494
+validation/native/test_explicit_suspension.py
+  s_cac23895a187fd::t_f06785d25ca3dd 8,69-143
+validation/node-policy/acceptance.py
+  s_cac23895a187fd::t_6cdd01ddd7af90 238-240
+validation/node-policy/test_acceptance.py
+  s_cac23895a187fd::t_2716d10fee77fa 17,225-243
+validation/sdk/acceptance.mjs
+  s_cac23895a187fd::t_5949fd7c0c6bc4 4,41-48,67,87,141,145,149-150,154,157,517,524,527,825-974,1182-1185,1219,1232
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b7b221854c30f23c8bd55446ac9a6a6a4d7a170e",
+  "prompts": {},
+  "sessions": {
+    "s_a9cceaa5b96e3c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c2f-e0d0-71d3-ba67-dc7ac6364595",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_bb3df55b03866a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c43-6698-704c-b2d5-43bbaa55f298",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_e84e4d880b18b3": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c2f-e091-779a-bf2e-fd709b03cb04",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_ec719e81a76b04": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c2f-e0ab-710c-9a68-9f04e6653d47",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,21 @@
+docs/guides/checkpoints.md
+  s_deb394f1426d96::t_14eebe471e4654 7-8,113-115
+docs/operations/troubleshooting.md
+  s_deb394f1426d96::t_ce1c2ce6d39fb2 142,144-148,204
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bac77824173755ff74a6b06e8b5416111a26ff19",
+  "prompts": {},
+  "sessions": {
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

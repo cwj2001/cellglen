@@ -1,0 +1,49 @@
+operations/README.md
+  s_0a9554fa6c93f7::t_41f47e1953c0f2 127
+  s_bfce1b606993f8::t_70d311b3a9355a 3,5,7,9-12,14,22,24,26-34,36,38,40,42,44-46,48,55,57,59,61,63-68,70,72,74,76-77,81,85-86,88,90-94,98,100,102,104-109,111,113-114,125,129,131,139
+  s_bfce1b606993f8::t_8a5d928dda77db 1-2,4,6,8,13,15-21,23,25,35,37,39,41,43,47,49-54,56,58,60,62,69,71,73,75,78-80,82-84,87,89,95,97,99,101,103,110,112,115-124,126,128,130,132,134-135,137-138
+  s_0a9554fa6c93f7::t_5427a2df0f84e9 96,133,136,140-141
+cmd/node-agent/recovery.go
+  s_bfce1b606993f8::t_6dbdf494ce6b38 75
+  s_bfce1b606993f8::t_e6512e8736fd5c 28,42,73-74,117,119-120,123-124,126,130,136
+  s_0a9554fa6c93f7::t_6e317c03927cf5 140,142
+operations/config_test.go
+  s_bfce1b606993f8::t_60899a5ffaf114 1-166
+cmd/node-agent/reconciliation_output_test.go
+  s_bfce1b606993f8::t_66322665ea10b3 1-63,79-206
+  s_bfce1b606993f8::t_0e8795b7bf62e0 64-78
+cmd/node-agent/reconciliation_output.go
+  s_bfce1b606993f8::t_f336254b6a4a03 1-126
+operations/data-gateway.example.json
+  s_bfce1b606993f8::t_d806574db9212a 1-22
+operations/node-agent.example.json
+  s_bfce1b606993f8::t_553c88fa00f441 1-59
+cmd/node-agent/main.go
+  s_0a9554fa6c93f7::t_8fb5ac86545c2c 34
+cmd/node-agent/reconcile_stopped_test.go
+  s_0a9554fa6c93f7::t_3c660529dbc018 8,171-173,291
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2618bfc707fe898ecedee80ca0e5239f5a4ec5b9",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_bfce1b606993f8": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15d71-e591-76fe-a6d7-3f2c47f807e0",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
