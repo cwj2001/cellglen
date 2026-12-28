@@ -121,6 +121,9 @@ func TestSocketCheckPing(t *testing.T) {
 				}
 				return firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{OK: tc.ok}, []byte(tc.output), writer)
 			}
+			if err := ln.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
 			done := make(chan error, 1)
 			go func() { done <- serve() }()
 			args := []string{"--socket=" + path, "--ping"}
@@ -130,10 +133,10 @@ func TestSocketCheckPing(t *testing.T) {
 			start := time.Now()
 			err = socketCheck(args)
 			elapsed := time.Since(start)
-			_ = ln.Close()
 			if serverErr := <-done; serverErr != nil {
 				t.Fatal(serverErr)
 			}
+			_ = ln.Close()
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("socket-check: %v, want %q", err, tc.wantErr)
 			}
