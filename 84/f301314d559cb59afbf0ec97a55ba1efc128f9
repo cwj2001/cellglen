@@ -1,0 +1,77 @@
+cmd/vmm-helper/authority.go
+  s_a89da1666f69a0::t_38f599217c69e8 446
+cmd/vmm-helper/first_execution.go
+  s_a89da1666f69a0::t_1d26c775363742 23-33,64,75-78,80-81,88-94,96-99,102,106-122,127-136,148-150,152,154-158,168,173
+cmd/vmm-helper/first_execution_test.go
+  s_a89da1666f69a0::t_0506506b7da35f 505-805
+cmd/vmm-helper/main.go
+  s_a89da1666f69a0::t_2590d8a24dc892 677-678,735-741,745-751,763
+cmd/vmm-helper/network_policy.go
+  s_a89da1666f69a0::t_1df1d0a7917021 1166-1167,1170,1181-1183
+cmd/vmm-helper/network_policy_test.go
+  s_a89da1666f69a0::t_485b2c533b3bf9 11,70-121
+cmd/vmm-helper/network_update.go
+  s_a89da1666f69a0::t_aba40ca0fd2680 7,20-21,29,43
+cmd/vmm-helper/network_update_test.go
+  s_a89da1666f69a0::t_a6c89d747828f7 151-196,224,230-231,251-253,256-258,260,263-270,295-298,324,362-365
+cmd/vmm-helper/nft_ir.go
+  s_a89da1666f69a0::t_3813772293329a 332-341
+cmd/vmm-helper/nft_namespace_parser_test.go
+  s_a89da1666f69a0::t_716b4549d46736 186-189,192-193,327,334-358
+cmd/vmm-helper/nft_netlink_test.go
+  s_a89da1666f69a0::t_b0ee094af11bfc 7,189-190,302-462,707,898-1052
+cmd/vmm-helper/volume_live.go
+  s_a89da1666f69a0::t_44d94e0051ab08 288,299,302
+cmd/vmm-helper/volume_live_test.go
+  s_a89da1666f69a0::t_009d4903765215 294-298,315,335-341,370-382,384-385,387
+deploy/helm/cellglen/README.md
+  s_a89da1666f69a0::t_04c50cce313d20 208-214,297-304,457-511,516-535,567,572-577
+deploy/helm/cellglen/templates/_helpers.tpl
+  s_a89da1666f69a0::t_1c89ba4536f3f0 285-288,298-302,573-574,645-653
+deploy/helm/cellglen/templates/_kvm.tpl
+  s_a89da1666f69a0::t_446ae4391f2bd4 7-8
+deploy/helm/cellglen/tests/test_helm_chart.py
+  s_a89da1666f69a0::t_e7dcddd80133ae 1,3,205-287
+deploy/helm/cellglen/values.schema.json
+  s_a89da1666f69a0::t_838532395e9d85 100-122,1125-1147,1229,1355,1357-1359
+deploy/helm/cellglen/values.yaml
+  s_a89da1666f69a0::t_fbdf308fe1a4d1 595,709-715,772,844
+internal/egress/compile.go
+  s_a89da1666f69a0::t_ebd14d0d061d95 79-81,139,168,261
+internal/egress/ir.go
+  s_a89da1666f69a0::t_8ceccf185e08c2 60,95-97,179,315-324
+internal/egress/types.go
+  s_a89da1666f69a0::t_432c9394a86381 216-270,293,332
+internal/helperpolicy/policy.go
+  s_a89da1666f69a0::t_e22a0c988be3b0 178-180,227
+internal/helperpolicy/policy_test.go
+  s_a89da1666f69a0::t_ef31f31ca82728 390-413,433-441,512,514
+internal/vmm/firecracker/jail_config.go
+  s_a89da1666f69a0::t_c5413f2a71e778 33-58,113-114,169-187
+internal/vmm/firecracker/jail_config_test.go
+  s_a89da1666f69a0::t_8f84beb329e866 163-304
+internal/vmm/firecracker/network_topology.go
+  s_a89da1666f69a0::t_b5014ed5deb45c 49
+internal/vmm/firecracker/rate_limiter.go
+  s_a89da1666f69a0::t_32965ac439452d 1-117
+internal/vmm/firecracker/rate_limiter_test.go
+  s_a89da1666f69a0::t_3ab0f2166908dd 1-115
+validation/merge_gate.py
+  s_a89da1666f69a0::t_dbc2c1909b09e4 54
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "84f301314d559cb59afbf0ec97a55ba1efc128f9",
+  "prompts": {},
+  "sessions": {
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

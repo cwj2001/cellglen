@@ -1,0 +1,95 @@
+docs/guides/templates.md
+  s_a89da1666f69a0::t_6be6f7973dd2d8 106-112
+docs/reference/api.md
+  s_a89da1666f69a0::t_6a82d8424a31db 347
+docs/reference/configuration.md
+  s_a89da1666f69a0::t_2d8694133c08c7 115
+internal/cli/builder.go
+  s_a89da1666f69a0::t_2ce992e57a9a87 56
+internal/server/batch_api.go
+  s_a89da1666f69a0::t_24ca5c1cc0a7a6 230
+internal/server/oci_registry_test.go
+  s_c802e742cdc4d4::t_d6ce3e38bd0496 1-161
+internal/server/server.go
+  s_a89da1666f69a0::t_d636847620165b 35,92,220-225,250-252,405-407
+internal/server/template_import_replay_test.go
+  s_a89da1666f69a0::t_39b18e2b6dfa0f 180
+internal/server/templates_oci.go
+  s_a89da1666f69a0::t_93804d9212d452 7,14,67-85,100-108,110-111,118-123,126-150,168-169,173,210,212-214,244-256,320,380
+internal/server/templates_oci_test.go
+  s_a89da1666f69a0::t_8a69e97039bbf6 36,59
+internal/server/templates_v3.go
+  s_a89da1666f69a0::t_71fc131c936c1a 227-228
+internal/templatebuild/builder.go
+  s_a89da1666f69a0::t_2b7c49be79de7b 11,18,32,44-55,118-127,134-141,189-190,215,325,331,337-340,343-345,430
+internal/templatebuild/builder_server.go
+  s_a89da1666f69a0::t_84c330dd78fd63 36,49,55-56,68-70,79,107-108,112-116,133,136-138,334-345,364-366,372,374,392-398,450-453,503
+internal/templatebuild/builder_server_test.go
+  s_c802e742cdc4d4::t_121ac0664984b1 7,10,13,15-16,19-20,23-24,27-152,341-345
+internal/templatebuild/builder_test.go
+  s_ca54250bfb0133::t_27fc19bcaae9ba 6,8-10,16,20,247,277,287-424
+internal/templatebuild/manager.go
+  s_6fa2bd20d4ea02::t_1d4f15a97958f4 13,33-45,63,67,81,86,90-95,128-129,143-155,649-651
+internal/templatebuild/manager_test.go
+  s_a89da1666f69a0::t_33a206a65e77f5 9,16-17,72-117
+internal/templatebuild/oci_config.go
+  s_a89da1666f69a0::t_9867f586958d2c 1-80
+internal/templatebuild/oci_key.go
+  s_a89da1666f69a0::t_8c4570d8f32dca 22,95-109,120,124-128,132-133,138
+internal/templatebuild/oci_resolver.go
+  s_a89da1666f69a0::t_237543d5788969 1-38
+internal/templatebuild/oci_resolver_test.go
+  s_c802e742cdc4d4::t_c7570b2011e0e6 1-67
+internal/templatebuild/remote.go
+  s_c802e742cdc4d4::t_9b72532c5c1d9b 28-35,51-60,66-70,173-178,210,215,217,220,224,227-232,234,239,242,251-292,296-307,309,318
+internal/templatebuild/remote_profile_test.go
+  s_c802e742cdc4d4::t_7f9c1889c4b57c 1-78
+internal/templatebuild/remote_test.go
+  s_a89da1666f69a0::t_4620d38b918bf7 19,42-57
+internal/templatebuild/types.go
+  s_a89da1666f69a0::t_c3000b8ac5f6c5 80,95
+internal/templatebuild/validation.go
+  s_a89da1666f69a0::t_34d154fdf3b334 88-97,137-139,150-151,155-161,201-205
+internal/templatebuild/validation_test.go
+  s_a89da1666f69a0::t_c215bbedbda06d 5-8,13,148-284
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ed2273a399b8f6ec4163729f4e1e7a5b16f602e5",
+  "prompts": {},
+  "sessions": {
+    "s_6fa2bd20d4ea02": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2b3ab-db93-71fc-a839-5d6b768ffa76",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_c802e742cdc4d4": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "d5717a10-eba8-48a9-af23-5392349ea479",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_ca54250bfb0133": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2b3ab-dbc2-70ec-8642-62ea2295a2ea",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

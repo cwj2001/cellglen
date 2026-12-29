@@ -1,0 +1,32 @@
+internal/server/outstanding_selection_native_test.go
+  s_322ecb2a0031b4::t_b4cfa3d5e16621 1-138,142-211,213-285,289-315,317-367,369-774
+  s_322ecb2a0031b4::t_109766434b1cae 212
+  s_42e6fedded1019::t_d58a42a3aced67 316,368
+  s_322ecb2a0031b4::t_00153d0fa352b1 139-141,286-288
+operations/placement-contract.md
+  s_42e6fedded1019::t_d9aba798bf801c 110-111
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "74515ef518258b07303d5d7e69a049ee52f89d10",
+  "prompts": {},
+  "sessions": {
+    "s_322ecb2a0031b4": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1965d-c833-736a-993f-196223bfd368",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_42e6fedded1019": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1859b-9b29-72c3-8aab-15593c65d209",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

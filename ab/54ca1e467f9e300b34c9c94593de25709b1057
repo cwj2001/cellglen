@@ -1,0 +1,31 @@
+internal/nodeagent/paired_fork_projection_test.go
+  s_0a9554fa6c93f7::t_a16162b8f20c07 1-32
+internal/nodeagent/paired_original_allocation_test.go
+  s_54fa9ba6ed837c::t_d7fdda6b170319 1-82
+internal/nodeagent/template_checkpoint.go
+  s_0a9554fa6c93f7::t_098cf5496fdeca 78,81-97,99,103
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ab54ca1e467f9e300b34c9c94593de25709b1057",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_54fa9ba6ed837c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a9e-f18f-75a2-80ad-79fbdc53147e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,219 @@
+cmd/vmm-helper/audit_open_test.go
+  s_44eb63c1c79373::t_582698a0923b3c 36
+cmd/vmm-helper/daemon.go
+  s_ec8a95a1b1614e::t_efd1cfa6b00678 27-28,34-35,42,115,126-127,130,151,155,158,411-441,481-499,510-517,610-627,630-632
+cmd/vmm-helper/daemon_stats_test.go
+  s_44eb63c1c79373::t_1d18952cb4b009 41,132
+cmd/vmm-helper/daemon_test.go
+  s_ec8a95a1b1614e::t_f38f9687104247 24,95-112,115-122,126,160-443,445-533,544-545,636,739,780,847,852,1095,1190,1248
+cmd/vmm-helper/host_boot.go
+  s_44eb63c1c79373::t_7ca36a211d9f75 17,21-23,33-34,39-42,51-52,56-85,146,150
+cmd/vmm-helper/host_boot_test.go
+  s_cc55a8363366d1::t_e448a01d362d82 4-6,12,15-16,56-184,195-198
+cmd/vmm-helper/netns_pool_test.go
+  s_44eb63c1c79373::t_b695ff92264ce5 813,831
+deploy/helm/cellglen/README.md
+  s_ec8a95a1b1614e::t_a7813847ae56d2 187-203
+deploy/helm/cellglen/templates/node-agent-daemonset.yaml
+  s_ec8a95a1b1614e::t_88c0932bf6b0c0 105-118
+deploy/helm/cellglen/values.schema.json
+  s_ec8a95a1b1614e::t_ae349beb7b42e9 1180-1188
+deploy/helm/cellglen/values.yaml
+  s_44eb63c1c79373::t_1f96ecfc813d71 731-738
+docs/reference/cli.md
+  s_44eb63c1c79373::t_63b1616d8db408 92,98,100-103
+internal/cli/cluster.go
+  s_44eb63c1c79373::t_0878fc6a20156f 2985-2986,2994-3022
+internal/cli/host.go
+  s_44eb63c1c79373::t_372324eb464b74 44,48-51,118,154,940,944,956,958,960,1151
+internal/cli/host_boot.go
+  s_44eb63c1c79373::t_f04d5c8ebccce2 7,9,19-22,50
+internal/cli/host_boot_test.go
+  s_44eb63c1c79373::t_8ed4a293d517f4 38,40,46-47,66-67,86
+internal/cli/ops_host_test.go
+  s_6b1f6a2958e18a::t_f6bb0ff81598ec 795,835,839-841,843,845,1103-1105,1107-1109,1150-1165,1177,1305-1349,1351,1354-1362,1364,1370-1388,1436-1437,1497-1499,1503,1509,1518-1519,1538-1540,2071,2095-2097
+internal/cli/serve.go
+  s_a89da1666f69a0::t_1bcc3718a2fa77 259-263,270-271,273-275,279,287-300,303
+internal/cli/serve_test.go
+  s_a89da1666f69a0::t_e608e9a9e646af 4,21,24,40-178
+internal/cli/systemd_units.go
+  s_44eb63c1c79373::t_d799d4646cb6cb 40,43,45,47-48,50,52,55,68
+internal/datagateway/tls_tcp.go
+  s_a89da1666f69a0::t_8a94afe8f718db 18,41-46,73-80,87-105,107,134-144
+internal/datagateway/tls_tcp_test.go
+  s_a89da1666f69a0::t_c7496c35fdc599 7,13,18,24,72-179
+internal/deploymentcheck/helm_chart_test.go
+  s_ec8a95a1b1614e::t_538bb9063e8e59 395-502,504,506-511
+internal/hostboot/boot.go
+  s_cc55a8363366d1::t_9161e53b38008a 75-77,81,83,85,89-95,97-98,101-108,111-112,114-120,125,139-142,352-357,381,392,612-622,627-653,655,657-658,660-685,716-717,750,806
+internal/hostboot/boot_test.go
+  s_cc55a8363366d1::t_9c6e9358c23c74 164-195,201,210,237-240,307-308,377-485
+internal/nodeagent/agent.go
+  s_a4c9ba2b32b50f::t_cae79a90388c52 41-42,483
+internal/nodeagent/async.go
+  s_a89da1666f69a0::t_e6dec53d23637c 431,435
+internal/nodeagent/checkpoint_egress_test.go
+  s_a4c9ba2b32b50f::t_5363fb52eec9cc 5,7-9,11-14,57-245
+internal/nodeagent/checkpoint_import.go
+  s_cc55a8363366d1::t_bcc1f011851da9 411,419,506,508-509,513-515,519,523,529-531,577-590,796-799,805,809-815,847
+internal/nodeagent/egress_custody.go
+  s_cc55a8363366d1::t_1a7f9b1d427154 8,28-33,35-36,39-40,42-98,100-111,113-121,124,152-154,156,158,161-178,180-192,201,203-204,210,220-224,248-259,263-264,266-272,275-300,302,305
+internal/nodeagent/egress_custody_test.go
+  s_a4c9ba2b32b50f::t_87f7c60333d4f0 11-12,49-117,123,184,186
+internal/nodeagent/egress_policy.go
+  s_a4c9ba2b32b50f::t_059143e3eec74c 27-30,32-37
+internal/nodeagent/egress_recovery_test.go
+  s_a4c9ba2b32b50f::t_0cae018c03bc63 1-333
+internal/nodeagent/egress_restart_test.go
+  s_a89da1666f69a0::t_29994ca35737eb 122-125
+internal/nodeagent/executor.go
+  s_cc55a8363366d1::t_ac8e133e779fe2 71-72,171-175,178,180-185,187-189,192,195-208,896-898,1000-1009,1164,1580-1582,1611-1613
+internal/server/cluster_events_pg.go
+  s_a89da1666f69a0::t_870c4e80c48b14 36,40
+internal/server/day2_wiring.go
+  s_ad79ce60e6680b::t_89cfba9f83f75c 16,33
+internal/server/failover_leases_pg.go
+  s_a89da1666f69a0::t_c1268e3d2796c8 40-41,62,66
+internal/server/health_probes.go
+  s_a89da1666f69a0::t_534d5385249f41 37-40,45,50-52,54,56-60,62-67,70-72
+internal/server/health_probes_test.go
+  s_a89da1666f69a0::t_c9e9d207d372fb 7,9,13-14,16,18-19,89-256
+internal/server/idempotency_pg.go
+  s_a89da1666f69a0::t_2d0260519cd557 15-16,19,21-33,51-55,57-58
+internal/server/node_registry_pg.go
+  s_a89da1666f69a0::t_0c5c1da1017a17 59,63
+internal/server/proxy.go
+  s_a89da1666f69a0::t_7114e129a879a3 123-135,173,178
+internal/server/secrets_store.go
+  s_a89da1666f69a0::t_d6adc4e320ea50 212,216
+internal/server/server.go
+  s_cc55a8363366d1::t_4e3097139418dc 111-112,133-137,196-199,222,390-392,505-510,513-516
+internal/server/spawn_quota.go
+  s_a89da1666f69a0::t_2220a5357415a1 11-12,30-42,51-53
+internal/store/pgmigration/transaction.go
+  s_a4c9ba2b32b50f::t_3f7a1773b0b7fc 1-79
+internal/store/postgres.go
+  s_ad79ce60e6680b::t_e46f6fc434de61 24-25,79-85,105-107,109-111,141,148-161
+internal/store/postgres_dsn.go
+  s_a89da1666f69a0::t_3cd067d1562594 302
+internal/store/postgres_dsn_test.go
+  s_a89da1666f69a0::t_af84f8edd49068 100,111-133
+internal/store/postgres_migration_test.go
+  s_e4b9b94bcb0104::t_e12883c5dc4e8a 1-431
+internal/store/postgres_test.go
+  s_a89da1666f69a0::t_4b6000d4274751 8,14,17,20-90
+internal/store/schema.go
+  s_a89da1666f69a0::t_e46fe9e154414e 9-15,18-30,35,39
+internal/vmm/firecracker/daemon_client.go
+  s_0a8418bf22c8fe::t_888761ab08264e 12,26-44,130,132-133,144,166-191,195-211,214-219,221-244,270,275-277,286
+internal/vmm/firecracker/daemon_client_test.go
+  s_0a8418bf22c8fe::t_ca2906d8b95593 18,48-70,186-200,227,270-272,403-794
+internal/vmm/firecracker/helper_stats.go
+  s_44eb63c1c79373::t_d654d60e33bf70 12-14
+internal/volumes/store_postgres.go
+  s_a89da1666f69a0::t_a5d84a04386d9e 6-8,60,66-98
+internal/worker/disk_quota.go
+  s_ec8a95a1b1614e::t_2d43b4e469fb52 587,881
+internal/worker/disk_quota_test.go
+  s_ec8a95a1b1614e::t_5ab8526b863f9e 989-1029
+internal/worker/fc_suspension.go
+  s_a89da1666f69a0::t_305efabddcae0b 584-586,593,600-608,616
+internal/worker/fc_suspension_test.go
+  s_a89da1666f69a0::t_5f72fb1b1ecc2d 9,20,91-263
+internal/worker/resources.go
+  s_ec8a95a1b1614e::t_a0d91855441a1d 291-292,309,318-327,942-961,963-978,980-983,993,1017-1020,1953,2026,2031-2032,2116,2321,2324-2327,2333,2340,2348-2349,2488-2491,2494-2502
+internal/worker/resources_enospc_test.go
+  s_ec8a95a1b1614e::t_cf5c5bf5653607 9,33-38,40,165-169,172,181-242,337-569
+internal/worker/runtime_cpu_ledger_recovery_linux_test.go
+  s_a89da1666f69a0::t_9d835042d06f27 445,447,528
+internal/worker/runtime_cpu_resources.go
+  s_a89da1666f69a0::t_bc3622bc0b0f75 618,876
+operations/systemd/README.md
+  s_44eb63c1c79373::t_f5e74c51b0e7c2 76-77,82-106,115-116,119-121
+operations/systemd/render.py
+  s_44eb63c1c79373::t_c88369ee96d996 20-23,141,184-190,202,215
+validation/test_helm_chart.py
+  s_ec8a95a1b1614e::t_d6b02111c1e731 265-275,1042-1047,1096-1124
+validation/test_systemd_profile.py
+  s_44eb63c1c79373::t_9a2981a2b5b033 24,73,126-147,216,220-242
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c12617a30d0dd45964676f1e3a6ecac65b48a3ce",
+  "prompts": {},
+  "sessions": {
+    "s_0a8418bf22c8fe": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "26bd981d-ec60-4c97-b9e7-1220ad63635c",
+        "model": "gemini-4-carbon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_44eb63c1c79373": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "a961c20f-b401-4130-bb27-e3cb4f85b30d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_6b1f6a2958e18a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "883a4a16-fb60-473a-997a-33120b88a85b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a4c9ba2b32b50f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f69826a2-1768-4bd6-89e7-da5e7c2d37be",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_ad79ce60e6680b": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "a141c0ac-8adf-404d-97de-482c1d54ac1b",
+        "model": "gemini-4-carbon-high"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_cc55a8363366d1": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "4ff9d365-3b47-432f-bbed-3889e0e09a65",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_e4b9b94bcb0104": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2bba0-59f5-7348-b4a4-c15fc1c8c280",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_ec8a95a1b1614e": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "4211fd54-b209-4258-aabb-c85ea25befbc",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
