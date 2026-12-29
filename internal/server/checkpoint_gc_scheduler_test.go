@@ -134,7 +134,7 @@ func TestScheduledCheckpointGCPostgresHA(t *testing.T) {
 	now := func() time.Time { return time.Unix(0, stamp.Load()).UTC() }
 	open := func(s *Server) *PostgresFailoverLeaseStore {
 		t.Helper()
-		leases, err := NewPostgresFailoverLeaseStore(ctx, s.policy.db.PostgresDB(), s.cfg.PostgresSchema, now)
+		leases, err := NewPostgresFailoverLeaseStore(ctx, s.policy.db.PostgresDB(), s.cfg.PostgresSchema, now, s.policy.db.DefaultStatementTimeoutInjected())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +276,7 @@ func TestScheduledCheckpointGCLostActiveLeaseDoesNotSuppressFollower(t *testing.
 	t.Cleanup(func() { b.Close() })
 	open := func(s *Server, clock func() time.Time) *PostgresFailoverLeaseStore {
 		t.Helper()
-		leases, err := NewPostgresFailoverLeaseStore(ctx, s.policy.db.PostgresDB(), s.cfg.PostgresSchema, clock)
+		leases, err := NewPostgresFailoverLeaseStore(ctx, s.policy.db.PostgresDB(), s.cfg.PostgresSchema, clock, s.policy.db.DefaultStatementTimeoutInjected())
 		if err != nil {
 			t.Fatal(err)
 		}

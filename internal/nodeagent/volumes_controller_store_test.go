@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -336,6 +337,59 @@ func TestControllerVolumeStartupFailover(t *testing.T) {
 			}
 			checkVolumeMarker(t, set.bindings[0].staged.HostPath, "retained")
 		})
+	}
+}
+
+type volumeDeadlineTransport struct {
+	http.RoundTripper
+	deadline time.Time
+}
+
+func (tr *volumeDeadlineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	tr.deadline, _ = r.Context().Deadline()
+	return tr.RoundTripper.RoundTrip(r)
+}
+
+func TestControllerHeadPublicationLeavesTimeForStructuredReply(t *testing.T) {
+	h, _ := autoPauseHarness(t, 13000, 13009)
+	h.cfg.ControlPlaneURL = serveVolumeController(t, h.controller, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/volumes/publish-head" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var q VolumeLeaseRequest
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil || q.Publication == nil {
+			t.Errorf("invalid publication: %+v, %v", q, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(VolumeLeaseFailure(context.DeadlineExceeded))
+	})
+	h.start()
+	store, err := newControllerVolumeStore(h.agent)
+	mustOK(t, err)
+	transport := &volumeDeadlineTransport{RoundTripper: store.client.Transport}
+	store.client.Transport = transport
+	p := volumes.HeadPublication{ExpectedHeadETag: "old", BaseGeneration: 1, ManifestSHA256: strings.Repeat("a", 64), ImageSHA256: strings.Repeat("b", 64)}
+	checkReply := func(ctx context.Context) {
+		t.Helper()
+		err := store.PublishHead(ctx, "work", "box", 1, p)
+		var rpc *controllerVolumeRPCError
+		if !errors.As(err, &rpc) || rpc.StatusCode != http.StatusServiceUnavailable || !rpc.Transient {
+			t.Fatalf("lost structured controller failure: %v", err)
+		}
+	}
+	start := time.Now()
+	checkReply(t.Context())
+	if transport.deadline.Before(start.Add(14*time.Second)) || transport.deadline.After(time.Now().Add(15*time.Second)) {
+		t.Fatalf("publish client deadline %s did not leave room for the 12s controller budget", transport.deadline.Sub(start))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	checkReply(ctx)
+	if want, _ := ctx.Deadline(); !transport.deadline.Equal(want) {
+		t.Fatalf("publish widened caller deadline: got %s want %s", transport.deadline, want)
 	}
 }
 

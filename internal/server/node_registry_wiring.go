@@ -57,7 +57,7 @@ func (s *Server) configureNodeRegistry(ctx context.Context) error {
 	var store NodeRegistryStore
 	if s.cfg.PostgresDSNFile != "" {
 		// Borrow the same schema-scoped, TLS-policy-checked pool as idempotency.
-		pg, err := NewPostgresNodeRegistry(ctx, s.policy.db.PostgresDB(), s.cfg.PostgresSchema, nil)
+		pg, err := NewPostgresNodeRegistry(ctx, s.policy.db.PostgresDB(), s.cfg.PostgresSchema, nil, s.policy.db.DefaultStatementTimeoutInjected())
 		if err != nil {
 			return fmt.Errorf("nodeRegistry: %w", err)
 		}

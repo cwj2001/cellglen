@@ -312,7 +312,7 @@ func (a *Agent) reconcileWitness(ctx context.Context, q command, w completionWit
 		a.mu.Unlock()
 		if importErr == nil {
 			backend, ok := a.engine.(checkpointBackend)
-			proved = ok && a.proveCheckpointImportCleanup(ctx, backend, record, importPhase) == nil && backend.ProveCheckpointGraphAbsent(ctx, w.Entity) == nil
+			proved = ok && a.proveCheckpointImportCleanup(ctx, backend, record, importPhase, false) == nil && backend.ProveCheckpointGraphAbsent(ctx, w.Entity) == nil
 		} else if errors.Is(importErr, sql.ErrNoRows) {
 			proof, ok := a.engine.(interface {
 				ProveSnapshotAbsent(context.Context, string) error

@@ -33,12 +33,14 @@ type ObjectClient interface {
 	ListObjects(ctx context.Context, prefix string) ([]ObjectInfo, error)
 }
 
-// Production sweep needs bounded, lexically ordered pages, not a full listing.
-type objectPageClient interface {
-	listObjectPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error)
+// Sweep and deletion need bounded, lexically ordered pages, not a full listing.
+// When more objects exist, the cursor is the last returned key. It remains
+// usable after the objects in that page have been deleted.
+type objectPager interface {
+	ListObjectsPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error)
 }
 
-func (c *MemoryObjectClient) listObjectPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
+func (c *MemoryObjectClient) ListObjectsPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	objects := make([]ObjectInfo, 0, limit+1)

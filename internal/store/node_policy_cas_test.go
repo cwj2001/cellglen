@@ -137,7 +137,7 @@ func TestNodePolicyActionCASRefusalsNeverChangeDesiredPolicy(t *testing.T) {
 func TestNodePolicyActionConcurrentDifferentIDsSameRevisionCommitOnce(t *testing.T) {
 	s, cfg, n, request := policyActionFixture(t)
 	ctx := context.Background()
-	db, _, err := connectPostgres(ctx, cfg)
+	db, _, _, err := connectPostgres(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -24,7 +24,7 @@ func TestReadConfigurationPoliciesObservesCommittedPolicyAcrossStoresReadOnly(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, _, err := connectPostgres(ctx, cfg)
+	db, _, _, err := connectPostgres(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

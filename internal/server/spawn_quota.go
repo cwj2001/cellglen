@@ -22,7 +22,7 @@ type SpawnQuotaStore interface {
 	TryReserveChild(context.Context, SpawnCapabilityClaims) (release func(), commit func(), err error)
 }
 
-func newSpawnQuotaStore(ctx context.Context, db *sql.DB) (SpawnQuotaStore, error) {
+func newSpawnQuotaStore(ctx context.Context, db *sql.DB, defaultStatementTimeoutInjected bool) (SpawnQuotaStore, error) {
 	if db == nil {
 		return &memorySpawnQuotaStore{parents: make(map[string]spawnParentQuota), trees: make(map[string]int)}, nil
 	}
@@ -33,7 +33,7 @@ func newSpawnQuotaStore(ctx context.Context, db *sql.DB) (SpawnQuotaStore, error
 	if err := db.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
 		return nil, fmt.Errorf("initialize spawn quotas: %w", err)
 	}
-	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, schema+":spawn-quotas")
+	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, schema+":spawn-quotas", defaultStatementTimeoutInjected)
 	if err != nil {
 		return nil, fmt.Errorf("initialize spawn quotas: %w", err)
 	}

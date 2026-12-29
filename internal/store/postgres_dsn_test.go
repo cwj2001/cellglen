@@ -100,11 +100,51 @@ func TestPostgresDSNIgnoresAmbientEnvironment(t *testing.T) {
 	if cfg.User != "operator" || cfg.Password != "" || cfg.Host != "db.example" || cfg.Port != 5432 || cfg.Database != "explicit" || len(cfg.Fallbacks) != 0 || cfg.ConnectTimeout != 10*time.Second || cfg.ValidateConnect != nil || cfg.SSLNegotiation != "" {
 		t.Fatal("ambient environment altered PostgreSQL connection settings")
 	}
-	if len(cfg.RuntimeParams) != 1 || cfg.RuntimeParams["application_name"] != "cellglen-test" {
-		t.Fatal("startup settings did not come exclusively from the URI")
+	if len(cfg.RuntimeParams) != 2 || cfg.RuntimeParams["application_name"] != "cellglen-test" || cfg.RuntimeParams["statement_timeout"] != "30000" {
+		t.Fatal("startup settings did not come exclusively from the URI and CellGlen defaults")
 	}
 	if _, err := ReadPostgresConfig(testDSNFile(t, "host=db.example user=operator password=password-canary sslmode=verify-full")); err == nil || strings.Contains(err.Error(), "password-canary") {
 		t.Fatal("accepted a keyword/value DSN or exposed a password")
+	}
+}
+
+func TestPostgresDSNStatementTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name, direct, options, want string
+		injected                    bool
+	}{
+		{name: "default", want: "30000", injected: true},
+		{name: "direct", direct: "35s", want: "35s"},
+		{name: "explicit 30s", direct: "30000", want: "30000"},
+		{name: "disabled", direct: "0", want: "0"},
+		{name: "stricter", direct: "250ms", want: "250ms"},
+		{name: "options", options: "-c statement_timeout=3s"},
+		{name: "options concat", options: "-cstatement_timeout=0"},
+		{name: "options long", options: "--Statement-Timeout=30000"},
+		{name: "options escaped", options: `-c statement\_timeout=2s`},
+		{name: "both", direct: "1s", options: "-c statement_timeout=250ms", want: "1s"},
+		{name: "unrelated option", options: `-c application_name=mentions\ statement_timeout=0`, want: "30000", injected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := url.Values{"sslmode": {"disable"}}
+			if tc.direct != "" {
+				q.Set("statement_timeout", tc.direct)
+			}
+			if tc.options != "" {
+				q.Set("options", tc.options)
+			}
+			path := testDSNFile(t, "postgres://user@127.0.0.1/db?"+q.Encode())
+			cfg, injected, err := ReadPostgresConfigForMigration(path, PostgresTLSStrict)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.RuntimeParams["statement_timeout"]; got != tc.want || injected != tc.injected {
+				t.Fatalf("startup timeout = %q (default injected: %t), want %q (%t)", got, injected, tc.want, tc.injected)
+			}
+			if cfg.RuntimeParams["options"] != tc.options {
+				t.Fatal("operator startup options were changed")
+			}
+		})
 	}
 }
 
@@ -198,7 +238,7 @@ func TestOpenRotatingDBReloadsPasswordForFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	ping("rotat")
-	if err := os.WriteFile(path, []byte(uri("after")), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(uri("after")+"&statement_timeout=0"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	ping("after")
@@ -227,8 +267,8 @@ func servePostgresPasswordCheck(conn net.Conn, wantPassword string) error {
 		return err
 	}
 	start, ok := msg.(*pgproto3.StartupMessage)
-	if !ok || start.Parameters["search_path"] != "chosen_schema" {
-		return errors.New("startup did not retain the pool's search_path")
+	if !ok || start.Parameters["search_path"] != "chosen_schema" || start.Parameters["statement_timeout"] != "30000" {
+		return errors.New("startup did not retain the pool's search_path and statement timeout")
 	}
 	b.Send(&pgproto3.AuthenticationCleartextPassword{})
 	if err := b.SetAuthType(pgproto3.AuthTypeCleartextPassword); err != nil {

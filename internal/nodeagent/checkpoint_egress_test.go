@@ -218,7 +218,7 @@ func TestCheckpointStagingAndDelayedProbeCannotCrossCeilingChange(t *testing.T) 
 	// so merely rechecking the reason at acceptance would miss this change.
 	replacement := strings.Repeat("e", 64)
 	a.mu.Lock()
-	err = a.acceptEgressCeilingWithEvidenceLocked(replacement, nil)
+	err = a.acceptEgressCeilingWithEvidenceLocked(ctx, replacement, nil)
 	reason := a.effectiveAdmissionFenceLocked()
 	a.mu.Unlock()
 	mustOK(t, err)

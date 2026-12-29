@@ -22,6 +22,8 @@ import (
 	"github.com/cwj2001/cellglen/internal/store"
 )
 
+const controllerStreamRefreshTimeout = 10 * time.Second
+
 type policySnapshot struct {
 	canaries       map[string]canaryAssignment
 	heads          controlstreams.Heads
@@ -58,6 +60,9 @@ func (s *Server) syncPolicyStream(ctx context.Context) error {
 	p := &s.policyStream
 	p.writer.Lock()
 	defer p.writer.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	old := p.current.Load()
 	var heads controlstreams.Heads
 	var publication controlstreams.PolicyBundle
@@ -81,16 +86,26 @@ func (s *Server) syncPolicyStream(ctx context.Context) error {
 	if err != nil || publication.Revision == 0 {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if heads == nil {
 		heads = old.heads
 	}
 	next := s.newPolicySnapshot(heads, publication)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cluster := s.policyForLabels(next, "", nil)
 	if err := validateStreamBundle(cluster); err != nil {
 		return err
 	}
-	commit, _, err := s.prepareControllerPolicy(cluster, nil, next)
+	commit, abort, err := s.prepareControllerPolicy(cluster, nil, next)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		abort()
 		return err
 	}
 	commit()
@@ -117,11 +132,17 @@ func (s *Server) runPolicyStream(ctx context.Context) {
 			return
 		case <-tick.C:
 			if s.cfg.PostgresDSNFile != "" {
-				if err := s.syncPolicyStream(ctx); err != nil && ctx.Err() == nil {
+				refreshCtx, cancel := context.WithTimeout(ctx, controllerStreamRefreshTimeout)
+				err := s.syncPolicyStream(refreshCtx)
+				cancel()
+				if err != nil && ctx.Err() == nil {
 					slog.Warn("policy stream refresh failed; retaining current policy")
 				}
 			}
-			if err := s.refreshCanaries(ctx); err != nil && ctx.Err() == nil {
+			refreshCtx, cancel := context.WithTimeout(ctx, controllerStreamRefreshTimeout)
+			err := s.refreshCanaries(refreshCtx)
+			cancel()
+			if err != nil && ctx.Err() == nil {
 				slog.Warn("canary policy refresh failed")
 			}
 		case <-s.policyStream.push:
@@ -351,6 +372,9 @@ func (s *Server) commitPolicy(ctx context.Context, bundle controlstreams.PolicyB
 }
 
 func (s *Server) commitPolicyLocked(ctx context.Context, entry controlstreams.PolicyLogEntry) (uint64, string, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, "", err
+	}
 	stream := &s.policyStream
 	old := stream.current.Load()
 	bundle := &entry.PolicyBundle
@@ -372,6 +396,9 @@ func (s *Server) commitPolicyLocked(ctx context.Context, entry controlstreams.Po
 		heads = heads.With(*bundle)
 	}
 	next := s.newPolicySnapshot(heads, *bundle)
+	if err := ctx.Err(); err != nil {
+		return 0, "", err
+	}
 	// A valid fragment can still violate the inherited timeout or data-plane
 	// constraints. Validate the resolved values before accepting the revision.
 	cluster := s.policyForLabels(next, "", nil)
@@ -381,6 +408,10 @@ func (s *Server) commitPolicyLocked(ctx context.Context, entry controlstreams.Po
 	commit, abort, err := s.prepareControllerPolicy(cluster, nil, next)
 	if err != nil {
 		return 0, "", errInvalidBundle
+	}
+	if err := ctx.Err(); err != nil {
+		abort()
+		return 0, "", err
 	}
 	if err := s.policy.db.AppendPolicy(ctx, entry); err != nil {
 		abort()

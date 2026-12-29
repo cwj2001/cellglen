@@ -4,9 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"os"
 	"path/filepath"
+
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 )
 
 func (a *Agent) knownCheckpointReceipt(q command, record checkpointPublication) (checkpointstore.Receipt, bool) {
@@ -17,16 +18,27 @@ func (a *Agent) knownCheckpointReceipt(q command, record checkpointPublication) 
 	receipt := *witness.Result.Checkpoint
 	return receipt, checkpointstore.ValidReceiptVersion(receipt.Version) && receipt.ID == record.ID && validCheckpointDigest(receipt.ManifestSHA256)
 }
+
+// Only a terminal refusal or an acknowledged receipt projection can retire
+// the archive. An unacknowledged commit still owns its delivery bytes.
 func (a *Agent) cleanupExportStaging(record checkpointPublication) {
-	dir := filepath.Dir(record.ArchivePath)
-	_ = os.Remove(record.ArchivePath)
-	_ = os.Remove(record.ArchivePath + ".partial")
-	_ = os.Remove(dir)
-	if _, statErr := os.Lstat(dir); os.IsNotExist(statErr) {
-		_ = a.resources.ConfirmCacheAbsent("staging-export:"+record.ID, a.cfg.Worker.Home)
-	} else {
-		_ = a.resources.MarkCacheUnknown("staging-export:"+record.ID, a.cfg.Worker.Home, "checkpoint-export-dir-not-empty")
+	key := exportPrefix + record.ID
+	name := filepath.Base(filepath.Dir(record.ArchivePath))
+	root, err := checkpointstore.OpenStagingRoot(a.cfg.StateDir)
+	if err == nil {
+		defer root.Close()
+		if record.ArchivePath == filepath.Join(a.cfg.StateDir, "checkpoint-exports", name, "archive.fc") {
+			exports, err := checkpointstore.OpenStagingDir(root, "checkpoint-exports")
+			if exports != nil {
+				defer exports.Close()
+			}
+			if errors.Is(err, os.ErrNotExist) || err == nil && cleanExportDir(exports, name, true) {
+				_ = a.resources.ConfirmCacheAbsent(key, a.cfg.Worker.Home)
+				return
+			}
+		}
 	}
+	_ = a.resources.MarkCacheUnknown(key, a.cfg.Worker.Home, "checkpoint-export-dir-not-empty")
 }
 
 func (a *Agent) projectCheckpointReceipt(ctx context.Context, q command, record checkpointPublication) response {

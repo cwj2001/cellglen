@@ -6,11 +6,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -18,6 +20,53 @@ import (
 	"github.com/cwj2001/cellglen/internal/testpg"
 	"github.com/cwj2001/cellglen/internal/volumes"
 )
+
+type volumeMutationRecorder struct{ *httptest.ResponseRecorder }
+
+func (volumeMutationRecorder) SetReadDeadline(time.Time) error { return nil }
+
+type stalledVolumeMutations struct{ volumes.Store }
+
+func (stalledVolumeMutations) CreateVolume(ctx context.Context, _ volumes.Volume) (volumes.Volume, error) {
+	<-ctx.Done()
+	return volumes.Volume{}, ctx.Err()
+}
+
+func (stalledVolumeMutations) DeleteVolume(ctx context.Context, _ string, _ uint64) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestVolumeMutationHandlersBoundForegroundWait(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				manager, err := volumes.NewManager(volumes.ManagerConfig{Store: stalledVolumeMutations{}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				api := &volumeAPI{manager: manager}
+				mux := http.NewServeMux()
+				gateway := &sandboxGateway{cfg: Config{ManagementBodyTimeoutSeconds: 2}}
+				mux.HandleFunc("POST /v2/volumes", gateway.managementInput(api.create))
+				mux.HandleFunc("DELETE /v2/volumes/{id}", api.delete)
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+				defer cancel()
+				path, body := "/v2/volumes", `{"id":"work","name":"work","sizeMiB":1}`
+				if method == http.MethodDelete {
+					path, body = "/v2/volumes/work", ""
+				}
+				r := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
+				w := httptest.NewRecorder()
+				start := time.Now()
+				mux.ServeHTTP(volumeMutationRecorder{w}, r)
+				if w.Code != http.StatusServiceUnavailable || time.Since(start) != 2*time.Minute {
+					t.Fatalf("%s stalled: status %d after %s, body %s", method, w.Code, time.Since(start), w.Body)
+				}
+			})
+		})
+	}
+}
 
 func TestVolumeInvalidBackend(t *testing.T) {
 	for _, backend := range []string{"object", "unknown"} {

@@ -46,25 +46,25 @@ CREATE INDEX IF NOT EXISTS idx_volume_attachments_node ON volume_attachments(nod
 `
 
 // OpenPostgresStore takes ownership of db and migrates the current search_path schema.
-func OpenPostgresStore(ctx context.Context, db *sql.DB) (*PostgresStore, error) {
-	return openPostgresStore(ctx, db, true)
+func OpenPostgresStore(ctx context.Context, db *sql.DB, defaultStatementTimeoutInjected bool) (*PostgresStore, error) {
+	return openPostgresStore(ctx, db, true, defaultStatementTimeoutInjected)
 }
 
 // NewPostgresStore migrates the current schema on a borrowed controller pool.
-func NewPostgresStore(ctx context.Context, db *sql.DB) (*PostgresStore, error) {
-	return openPostgresStore(ctx, db, false)
+func NewPostgresStore(ctx context.Context, db *sql.DB, defaultStatementTimeoutInjected bool) (*PostgresStore, error) {
+	return openPostgresStore(ctx, db, false, defaultStatementTimeoutInjected)
 }
 
-func openPostgresStore(ctx context.Context, db *sql.DB, ownsDB bool) (*PostgresStore, error) {
+func openPostgresStore(ctx context.Context, db *sql.DB, ownsDB, defaultStatementTimeoutInjected bool) (*PostgresStore, error) {
 	s := &PostgresStore{sqlStore{db: db, catalog: "volume_catalog", postgres: true, ownsDB: ownsDB}}
-	if err := migratePostgresStore(ctx, db); err != nil {
+	if err := migratePostgresStore(ctx, db, defaultStatementTimeoutInjected); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func migratePostgresStore(ctx context.Context, db *sql.DB) error {
+func migratePostgresStore(ctx context.Context, db *sql.DB, defaultStatementTimeoutInjected bool) error {
 	ctx, stop := context.WithTimeout(ctx, pgmigration.DefaultTimeout)
 	defer stop()
 	// current_schema() is NULL on first use of a new, single-schema search_path.
@@ -74,7 +74,7 @@ func migratePostgresStore(ctx context.Context, db *sql.DB) error {
 	if err := db.QueryRowContext(ctx, selectSchema).Scan(&schema); err != nil {
 		return err
 	}
-	ctx, cancel, tx, err := pgmigration.BeginMigrationTx(ctx, db, "cellglen-volumes:"+schema, pgmigration.DefaultTimeout, pgmigration.DefaultLockTimeout)
+	ctx, cancel, tx, err := pgmigration.BeginMigrationTx(ctx, db, "cellglen-volumes:"+schema, pgmigration.DefaultTimeout, pgmigration.DefaultLockTimeout, defaultStatementTimeoutInjected)
 	if err != nil {
 		return err
 	}

@@ -71,7 +71,7 @@ func TestConnectPostgresHonorsCallerDeadlineDuringPing(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	db, _, err := connectPostgres(ctx, Config{DSNFile: path})
+	db, _, _, err := connectPostgres(ctx, Config{DSNFile: path})
 	if db != nil {
 		db.Close()
 	}

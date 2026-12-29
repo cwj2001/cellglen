@@ -15,8 +15,102 @@ import (
 	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
+	"github.com/cwj2001/cellglen/internal/testpg"
 	"github.com/cwj2001/cellglen/internal/volumes"
 )
+
+func TestPostgresRegistryMigrationStatementTimeoutProvenance(t *testing.T) {
+	t.Setenv(secretsKeyEnvVar, "")
+	for _, tc := range []struct {
+		name, param, value string
+		runtimeMS          int
+	}{
+		{name: "cellglen default", runtimeMS: 30000},
+		{name: "explicit 30s", param: "statement_timeout", value: "30000", runtimeMS: 30000},
+		{name: "options 30s", param: "options", value: "-cstatement_timeout=30000", runtimeMS: 30000},
+		{name: "options disabled", param: "options", value: "-c statement_timeout=0", runtimeMS: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pg := testpg.New(t)
+			raw, err := os.ReadFile(pg.DSNFile)
+			if err != nil {
+				t.Fatal("cannot read test PostgreSQL DSN")
+			}
+			base, query, _ := strings.Cut(strings.TrimSpace(string(raw)), "?")
+			q, err := url.ParseQuery(query)
+			if err != nil {
+				t.Fatal("invalid test PostgreSQL DSN options")
+			}
+			for key := range q {
+				if strings.EqualFold(key, "statement_timeout") || strings.EqualFold(key, "options") {
+					q.Del(key)
+				}
+			}
+			if tc.param != "" {
+				q.Set(tc.param, tc.value)
+			}
+			dsnFile := filepath.Join(pg.DataDir, "migration.dsn")
+			if err := os.WriteFile(dsnFile, []byte(base+"?"+q.Encode()), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			seed := openRegistryController(t, pg, nil)
+			schema := `"` + pg.Schema + `"`
+			samples := schema + `.migration_timeout_samples`
+			probe := schema + `.record_migration_timeout`
+			// The migration's INSERT fires the statement trigger even if its
+			// singleton already exists, so this observes inside the transaction.
+			if _, err := seed.db.ExecContext(t.Context(), `CREATE TABLE `+samples+` (ms INTEGER NOT NULL);
+				CREATE FUNCTION `+probe+`() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					INSERT INTO `+samples+` SELECT setting::int FROM pg_catalog.pg_settings WHERE name = 'statement_timeout';
+					RETURN NULL;
+				END;
+				$$;
+				CREATE TRIGGER observe_migration BEFORE INSERT ON `+seed.revisionTable+`
+					FOR EACH STATEMENT EXECUTE FUNCTION `+probe+`()`); err != nil {
+				t.Fatal(err)
+			}
+
+			const budget = 10 * time.Second
+			ctx, cancel := context.WithTimeout(t.Context(), budget)
+			defer cancel()
+			check := func(path string, db *sql.DB) {
+				t.Helper()
+				var got int
+				if err := seed.db.QueryRowContext(ctx, `DELETE FROM `+samples+` RETURNING ms`).Scan(&got); err != nil {
+					t.Fatalf("%s: read migration statement timeout: %v", path, err)
+				}
+				if tc.param == "" {
+					if got <= 0 || got > int(budget.Milliseconds()) {
+						t.Errorf("%s: default was not adjusted to the remaining migration budget: %dms", path, got)
+					}
+				} else if got != tc.runtimeMS {
+					t.Errorf("%s: migration overrode the operator's %dms timeout with %dms", path, tc.runtimeMS, got)
+				}
+				if err := db.QueryRowContext(ctx, `SELECT setting FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'`).Scan(&got); err != nil || got != tc.runtimeMS {
+					t.Errorf("%s: serving timeout = %dms, want %dms (error: %v)", path, got, tc.runtimeMS, err)
+				}
+			}
+
+			cfg := registryControllerConfig(t, newControllerCA(t))
+			cfg.PostgresDSNFile, cfg.PostgresSchema = dsnFile, pg.Schema
+			app, err := New(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer app.Close()
+			check("shared policy pool", app.policy.db.PostgresDB())
+
+			standalone, err := OpenPostgresNodeRegistry(ctx, dsnFile, pg.Schema, store.PostgresTLSStrict, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer standalone.Close()
+			check("independent registry pool", standalone.db)
+		})
+	}
+}
 
 func TestControllerPostgresPoolConsolidation(t *testing.T) {
 	f := newControllerHTTPFixtureConfigured(t, nil, 1, 2, func(cfg *Config) {

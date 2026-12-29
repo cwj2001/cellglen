@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -51,7 +51,7 @@ type volumeAPI struct {
 	store   volumes.Store
 }
 
-func openVolumes(ctx context.Context, cfg *Config, sharedPG *sql.DB) (*volumeAPI, error) {
+func openVolumes(ctx context.Context, cfg *Config, clusterStore *store.Store) (*volumeAPI, error) {
 	if cfg.Volumes == nil || !cfg.Volumes.Enabled {
 		return nil, nil
 	}
@@ -59,7 +59,7 @@ func openVolumes(ctx context.Context, cfg *Config, sharedPG *sql.DB) (*volumeAPI
 	if err != nil {
 		return nil, err
 	}
-	catalog, err := openVolumeStore(ctx, cfg, sharedPG)
+	catalog, err := openVolumeStore(ctx, cfg, clusterStore)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +102,7 @@ func openVolumeDriver(cfg *Config) (volumes.Driver, error) {
 	}
 }
 
-func openVolumeStore(ctx context.Context, cfg *Config, sharedPG *sql.DB) (volumes.Store, error) {
+func openVolumeStore(ctx context.Context, cfg *Config, clusterStore *store.Store) (volumes.Store, error) {
 	sqlitePath := filepath.Join(cfg.DataDir, "volumes.sqlite")
 	if cfg.PostgresDSNFile == "" {
 		return volumes.OpenSQLiteStore(ctx, sqlitePath)
@@ -123,10 +123,12 @@ func openVolumeStore(ctx context.Context, cfg *Config, sharedPG *sql.DB) (volume
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if sharedPG != nil {
-		return volumes.NewPostgresStore(ctx, sharedPG)
+	if clusterStore != nil {
+		if db := clusterStore.PostgresDB(); db != nil {
+			return volumes.NewPostgresStore(ctx, db, clusterStore.DefaultStatementTimeoutInjected())
+		}
 	}
-	pg, err := store.ReadPostgresConfigWithPolicy(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
+	pg, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +139,7 @@ func openVolumeStore(ctx context.Context, cfg *Config, sharedPG *sql.DB) (volume
 	pg.RuntimeParams["search_path"] = `"` + schema + `"`
 	db := store.OpenRotatingDB(pg, cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
 	store.ConfigurePostgresPool(db, 8, 2)
-	return volumes.OpenPostgresStore(ctx, db)
+	return volumes.OpenPostgresStore(ctx, db, defaultStatementTimeoutInjected)
 }
 
 func (s *Server) registerVolumeRoutes(mux *http.ServeMux) {
@@ -312,13 +314,17 @@ func volumeError(w http.ResponseWriter, err error) {
 	}
 }
 
+const volumeMutationTimeout = 2 * time.Minute
+
 func (v *volumeAPI) create(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), volumeMutationTimeout)
+	defer cancel()
 	var spec volumes.VolumeSpec
 	if decode(w, r, &spec) != nil {
 		reject(w, 400, "invalid volume specification")
 		return
 	}
-	vol, err := v.manager.Create(r.Context(), spec)
+	vol, err := v.manager.Create(ctx, spec)
 	if err != nil {
 		volumeError(w, err)
 		return
@@ -386,6 +392,8 @@ func (v *volumeAPI) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (v *volumeAPI) delete(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), volumeMutationTimeout)
+	defer cancel()
 	var revision uint64
 	if r.URL.RawQuery != "" {
 		q, err := url.ParseQuery(r.URL.RawQuery)
@@ -399,7 +407,7 @@ func (v *volumeAPI) delete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := v.manager.Delete(r.Context(), r.PathValue("id"), revision); err != nil {
+	if err := v.manager.Delete(ctx, r.PathValue("id"), revision); err != nil {
 		volumeError(w, err)
 		return
 	}

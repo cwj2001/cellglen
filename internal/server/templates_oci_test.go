@@ -142,7 +142,7 @@ func testOCIImportHA(t *testing.T) {
 		if err := f.app.initTemplateCache(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if err := f.app.idempotency.initPostgres(t.Context(), f.app.policy.db.PostgresDB()); err != nil {
+		if err := f.app.idempotency.initPostgres(t.Context(), f.app.policy.db.PostgresDB(), f.app.policy.db.DefaultStatementTimeoutInjected()); err != nil {
 			t.Fatal(err)
 		}
 		f.app.handler = f.app.routes()

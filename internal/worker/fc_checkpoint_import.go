@@ -24,12 +24,37 @@ func (f *Firecracker) importStaging(id string) string {
 }
 
 func (f *Firecracker) validateImportFence(fence CheckpointImportFence, graph CheckpointGraph) error {
+	head, ok := graph.Head()
+	sha, tagged := strings.CutPrefix(head.Digest, "sha256:")
+	if !ok || graph.CapturedAt.IsZero() || len(graph.Members) != 1 || !tagged || !validSHA256(sha) || head.ID != "snap_"+sha[:32] ||
+		head.Name != "capture" || head.ParentID != "" || (head.Scope != "full" && head.Scope != string(checkpointstore.FidelityRootfs)) {
+		return errors.New("invalid Firecracker checkpoint import graph")
+	}
 	expected, err := NewCheckpointImportFence(fence.ArtifactID, f.w.resources.Identity(), f.Config().Home, fence.ArchiveSHA256, graph)
 	if err != nil || fence != expected {
 		return errors.New("checkpoint import fence does not match this worker")
 	}
 	return nil
 }
+
+func (f *Firecracker) tryAcquireArtifactOp(snapshotID, op string) (release func(), ok bool) {
+	f.importMu.Lock()
+	defer f.importMu.Unlock()
+	if f.artifactOps[snapshotID] != "" {
+		return nil, false
+	}
+	if f.artifactOps == nil {
+		f.artifactOps = make(map[string]string)
+	}
+	f.artifactOps[snapshotID] = op
+	return func() {
+		f.importMu.Lock()
+		delete(f.artifactOps, snapshotID)
+		f.importMu.Unlock()
+	}, true
+}
+
+var errArtifactBusy = errors.New("checkpoint artifact operation in progress")
 
 func (f *Firecracker) ImportCheckpoint(ctx context.Context, file *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence) error {
 	return f.importCheckpoint(ctx, nil, "", file, snapshotID, graph, fence, checkpointstore.ArchiveMagicFull, nil)
@@ -72,16 +97,50 @@ func (f *Firecracker) ImportRootfsCheckpoint(ctx context.Context, baseFile, file
 	return f.importCheckpoint(ctx, baseFile, "", file, snapshotID, graph, fence, magic, &source)
 }
 
-func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, baseDir string, file *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence, expectedMagic string, rootfsSource *checkpointstore.RuntimeIdentity) error {
-	if !identifier.MatchString(snapshotID) || fence.ArtifactID != snapshotID || len(graph.Members) != 1 {
+func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, baseDir string, file *os.File, snapshotID string, graph CheckpointGraph, fence CheckpointImportFence, expectedMagic string, rootfsSource *checkpointstore.RuntimeIdentity) (resultErr error) {
+	if fence.ArtifactID != snapshotID {
 		return errors.New("invalid checkpoint import identity")
 	}
 	if err := f.validateImportFence(fence, graph); err != nil {
 		return err
 	}
+	release, ok := f.tryAcquireArtifactOp(snapshotID, "import")
+	if !ok {
+		return errArtifactBusy
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := f.ProveCheckpointGraphAbsent(ctx, snapshotID); err != nil {
 		return err
 	}
+	parent, err := checkpointstore.OpenStagingRoot(filepath.Join(f.Config().Home, "snapshots"))
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	// Register before opening readers so they close before cleanup. Keep the
+	// artifact reservation until the disk claim has also been settled.
+	var cacheClaim *DiskCacheClaim
+	var owned, published bool
+	defer func() {
+		if resultErr == nil || (!owned && cacheClaim == nil) {
+			return
+		}
+		if owned && !published {
+			absent, err := f.discardImportStaging(parent, snapshotID, nil)
+			if err == nil && absent {
+				resultErr = errors.Join(resultErr, cacheClaim.Release())
+				return
+			}
+			resultErr = errors.Join(resultErr, err)
+		} else if !owned && f.ProveCheckpointGraphAbsent(ctx, snapshotID) == nil {
+			resultErr = errors.Join(resultErr, cacheClaim.Release())
+			return
+		}
+		resultErr = errors.Join(resultErr, cacheClaim.MarkUnknown("checkpoint-import-unsettled"))
+	}()
 	reader, err := checkpointstore.NewArchiveReader(file)
 	if err != nil {
 		return err
@@ -167,7 +226,6 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, b
 			WriteDescriptor: true,
 		}
 	}
-	var cacheClaim *DiskCacheClaim
 	if f.w.resources != nil && f.w.resources.DiskQuotaEnabled() {
 		importBytes := saturatingAdd(d.Sizes["rootfs.ext4"], 64<<10+4<<10) // descriptor and complete
 		if rootfsSource == nil {
@@ -184,11 +242,9 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, b
 	}
 	staging := f.importStaging(snapshotID)
 	if err = os.Mkdir(staging, 0700); err != nil {
-		if cacheClaim != nil {
-			_ = cacheClaim.Release()
-		}
-		return errors.New("checkpoint import staging already exists or unavailable")
+		return fmt.Errorf("create checkpoint import staging: %w", err)
 	}
+	owned = true
 	var actual CheckpointGraph
 	if rootfsSource != nil {
 		var encoded []byte
@@ -228,62 +284,35 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, b
 		}
 	}
 	if err != nil {
-		if cacheClaim != nil {
-			_ = cacheClaim.MarkUnknown("checkpoint-import-staging-retained")
-		}
-		return err // staging retained: settlement must prove it absent
+		return err
 	}
-	if f.w.resources != nil && f.w.resources.DiskQuotaEnabled() {
+	if f.w.resources.DiskQuotaEnabled() {
 		if _, err = validateFCRootfsWithQuota(staging, runtime.DiskSizeMB, f.w.resources); err != nil {
-			if cacheClaim != nil {
-				_ = cacheClaim.MarkUnknown("checkpoint-import-rootfs-quota-rejected")
-			}
 			return err
 		}
 	}
 	if head, _ := actual.Head(); head.ID != graph.HeadID || head != graph.Members[0] {
-		if cacheClaim != nil {
-			_ = cacheClaim.MarkUnknown("checkpoint-import-head-mismatch")
-		}
 		return errors.New("imported archive head differs from the reserved graph")
 	}
 	if err = writeSynced(filepath.Join(staging, "complete")); err != nil {
-		if cacheClaim != nil {
-			_ = cacheClaim.MarkUnknown("checkpoint-import-complete-failed")
-		}
 		return err
 	}
 	final := filepath.Join(f.Config().Home, "snapshots", snapshotID)
+	// Make the descriptor's directory entry durable before acquiring the pin.
+	if err = parent.Sync(); err != nil {
+		return err
+	}
 	if err = f.pinSnapshotBase(d.BaseImageSHA256, snapshotID); err != nil {
-		if cacheClaim != nil {
-			_ = cacheClaim.MarkUnknown("checkpoint-import-base-pin-failed")
-		}
 		return err
 	}
 	if err = os.Rename(staging, final); err != nil {
-		if cacheClaim != nil {
-			_ = cacheClaim.MarkUnknown("checkpoint-import-rename-failed")
-		}
-		return errors.Join(err, f.unpinSnapshotBase(d.BaseImageSHA256, snapshotID))
-	}
-	parent, err := os.Open(filepath.Dir(final))
-	if err != nil {
-		if cacheClaim != nil {
-			_ = cacheClaim.MarkUnknown("checkpoint-import-sync-failed")
-		}
 		return err
 	}
-	defer parent.Close()
+	published = true
 	if err = parent.Sync(); err != nil {
-		if cacheClaim != nil {
-			_ = cacheClaim.MarkUnknown("checkpoint-import-sync-failed")
-		}
 		return err
 	}
 	if err = f.ProveCheckpointGraph(ctx, snapshotID, graph); err != nil {
-		if cacheClaim != nil {
-			_ = cacheClaim.MarkUnknown("checkpoint-import-proof-failed")
-		}
 		return err
 	}
 	if cacheClaim != nil {
@@ -292,7 +321,7 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, b
 			bytes = saturatingAdd(bytes, AllocatedFileBytes(filepath.Join(final, "rootfs.ext4")))
 			inodes = 4 // directory, rootfs, descriptor, complete
 		}
-		_ = cacheClaim.Commit(bytes, inodes)
+		return cacheClaim.Commit(bytes, inodes)
 	}
 	return nil
 }
@@ -301,6 +330,15 @@ func (f *Firecracker) importCheckpoint(ctx context.Context, baseFile *os.File, b
 func (f *Firecracker) ProveCheckpointImportSettled(ctx context.Context, fence CheckpointImportFence, graph CheckpointGraph) error {
 	if err := f.validateImportFence(fence, graph); err != nil {
 		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.importMu.Lock()
+	busy := f.artifactOps[fence.ArtifactID] != ""
+	f.importMu.Unlock()
+	if busy {
+		return errArtifactBusy
 	}
 	if _, err := os.Lstat(f.importStaging(fence.ArtifactID)); !os.IsNotExist(err) {
 		return errors.New("checkpoint import staging remains unproven")
@@ -390,6 +428,14 @@ func (f *Firecracker) ProveCheckpointGraphSubset(ctx context.Context, snapshotID
 	return nil
 }
 func (f *Firecracker) RemoveCheckpointGraph(ctx context.Context, snapshotID string, graph CheckpointGraph) error {
+	release, ok := f.tryAcquireArtifactOp(snapshotID, "remove")
+	if !ok {
+		return errArtifactBusy
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := f.ProveCheckpointGraphSubset(ctx, snapshotID, graph); err != nil {
 		return err
 	}
@@ -712,6 +758,11 @@ type SnapshotCacheAbsenceConfirmer interface {
 var _ SnapshotCacheAbsenceConfirmer = (*Firecracker)(nil)
 
 func (f *Firecracker) ConfirmSnapshotCacheAbsent(ctx context.Context, snapshotID string) error {
+	release, ok := f.tryAcquireArtifactOp(snapshotID, "settle")
+	if !ok {
+		return errArtifactBusy
+	}
+	defer release()
 	if err := f.ProveCheckpointGraphAbsent(ctx, snapshotID); err != nil {
 		return err
 	}

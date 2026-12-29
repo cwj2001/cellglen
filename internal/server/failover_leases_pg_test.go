@@ -28,13 +28,13 @@ func TestPostgresFailoverLeaseCAS(t *testing.T) {
 	now := time.Unix(1700000000, 123000).UTC()
 	clock := func() time.Time { return now }
 	// A supplied pool need not have the controller's search_path.
-	conn, err := store.ReadPostgresConfig(cfg.DSNFile)
+	conn, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(cfg.DSNFile, store.PostgresTLSStrict)
 	if err != nil {
 		t.Fatal(err)
 	}
 	db := stdlib.OpenDB(*conn)
 	defer db.Close()
-	a, err := NewPostgresFailoverLeaseStore(ctx, db, cfg.Schema, clock)
+	a, err := NewPostgresFailoverLeaseStore(ctx, db, cfg.Schema, clock, defaultStatementTimeoutInjected)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -330,6 +330,7 @@ type recordingClient struct {
 	*MemoryObjectClient
 	mu             sync.Mutex
 	puts           []string
+	chunkStats     atomic.Int32
 	beforeCAS      func()
 	beforeChunkPut func(context.Context, string) error
 	beforeChunkGet func(context.Context, string) error
@@ -352,6 +353,13 @@ func (c *recordingClient) PutObject(ctx context.Context, key string, r io.Reader
 		}
 	}
 	return c.MemoryObjectClient.PutObject(ctx, key, r, size, opts)
+}
+
+func (c *recordingClient) StatObject(ctx context.Context, key string) (ObjectInfo, error) {
+	if strings.Contains(key, "/chunks/") {
+		c.chunkStats.Add(1)
+	}
+	return c.MemoryObjectClient.StatObject(ctx, key)
 }
 
 func (c *recordingClient) GetObject(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
@@ -399,6 +407,23 @@ func TestValidChunkSize(t *testing.T) {
 	}
 }
 
+func TestObjectChunkUploadStatsOnlyOnConflict(t *testing.T) {
+	c := &recordingClient{MemoryObjectClient: NewMemoryObjectClient()}
+	d := objectForTest(t, c)
+	u := &chunkUpload{raw: []byte("immutable chunk")}
+	digest := shaHex(u.raw)
+	first, err := d.uploadChunk(t.Context(), testPrefix, digest, u)
+	requireOK(t, err)
+	if _, puts := c.counts(); puts != 1 || c.chunkStats.Load() != 0 {
+		t.Fatalf("new chunk: %d PUTs, %d HEADs", puts, c.chunkStats.Load())
+	}
+	again, err := d.uploadChunk(t.Context(), testPrefix, digest, u)
+	requireOK(t, err)
+	if _, puts := c.counts(); puts != 2 || c.chunkStats.Load() != 1 || again != first {
+		t.Fatalf("existing chunk: %d cumulative PUTs, %d HEADs, got %+v want %+v", puts, c.chunkStats.Load(), again, first)
+	}
+}
+
 func TestObjectParallelChunks(t *testing.T) {
 	// A serial implementation cannot finish its first request before the deadline.
 	overlap := func() func(context.Context, string) error {
@@ -436,7 +461,7 @@ func TestObjectParallelChunks(t *testing.T) {
 	want[4*block] = want[3*block] // one duplicate among 17 nonzero chunks
 	requireOK(t, os.WriteFile(seed.HostPath, want, 0600))
 
-	// Let a competing writer win one conditional PUT between stat and upload.
+	// Let a competing writer win one conditional PUT before our upload.
 	wait := overlap()
 	raw := want[block : 2*block]
 	key := testPrefix + "chunks/" + shaHex(raw) + ".zst"
@@ -449,8 +474,12 @@ func TestObjectParallelChunks(t *testing.T) {
 		return err
 	}
 	requireOK(t, d.SyncAndRelease(ctx, seed))
-	if _, puts := c.counts(); puts != 16 {
-		t.Fatalf("got %d chunk PUTs, want 16", puts)
+	// Singleflight coalesces overlapping uploads. A later duplicate instead
+	// loses its conditional PUT, leaving the same 16 immutable objects.
+	objects, err := c.ListObjects(ctx, testPrefix+"chunks/")
+	requireOK(t, err)
+	if len(objects) != 16 {
+		t.Fatalf("got %d distinct chunks, want 16", len(objects))
 	}
 	fresh, err := d.Stage(ctx, v, 2, t.TempDir())
 	requireOK(t, err)
@@ -521,8 +550,8 @@ func TestObjectSparseDeltaAndDeletion(t *testing.T) {
 	writeBlock(t, fresh, 0, strings.Repeat("\x00", len("unchanged")))
 	writeBlock(t, fresh, 2*block, "before") // already stored in an older generation
 	requireOK(t, d.SyncAndRelease(ctx, fresh))
-	if _, chunks := c.counts(); chunks != 3 {
-		t.Fatalf("zero or historical data re-uploaded: %d PUTs", chunks)
+	if _, chunks := c.counts(); chunks != 4 {
+		t.Fatalf("expected one conditional PUT for the historical chunk, got %d cumulative PUTs", chunks)
 	}
 	reverted := stageImage(t, d, v, 2)
 	checkBlock(t, reverted, 0, "\x00\x00")

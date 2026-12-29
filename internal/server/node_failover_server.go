@@ -36,7 +36,7 @@ func (s *Server) newNodeFailover(ctx context.Context, cfg NodeFailoverConfig) (*
 	cfg.ControllerID = cmp.Or(cfg.ControllerID, s.cfg.ControllerIdentity, "local")
 	if cfg.Leases == nil {
 		if s.cfg.PostgresDSNFile != "" {
-			pgLeases, err := NewPostgresFailoverLeaseStore(ctx, s.policy.db.PostgresDB(), s.cfg.PostgresSchema, cfg.Now)
+			pgLeases, err := NewPostgresFailoverLeaseStore(ctx, s.policy.db.PostgresDB(), s.cfg.PostgresSchema, cfg.Now, s.policy.db.DefaultStatementTimeoutInjected())
 			if err != nil {
 				return nil, err
 			}
@@ -85,6 +85,9 @@ func (a *serverFailover) fenced(n *executionNode) bool {
 func (a *serverFailover) ObserveNodes(ctx context.Context) ([]ObservedNodeHealth, error) {
 	a.router.mu.RLock()
 	defer a.router.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	nodes := make([]ObservedNodeHealth, 0, len(a.router.byID))
 	for _, n := range a.router.byID {
 		v := a.nodeView(n)
@@ -211,8 +214,22 @@ func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) (
 	var failures []error
 	handoffs, _ := a.leases.(volumeHandoffStore)
 	for _, p := range pins {
-		n, err := a.router.resolve(p.SandboxID)
-		if err != nil || n.config.ID != nodeID {
+		tag, ok := core.ExecutionIDTag(p.SandboxID)
+		if !ok {
+			continue
+		}
+		a.router.mu.RLock()
+		n := a.router.byTag[tag]
+		var routeTag string
+		matches := n != nil && n.config.ID == nodeID
+		if matches {
+			routeTag = n.info.RouteTag
+		}
+		a.router.mu.RUnlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !matches {
 			continue
 		}
 		history, seen := histories[p.SandboxID]
@@ -246,7 +263,7 @@ func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) (
 		}
 		// The immutable fork still names A after A -> B -> C. Authenticate
 		// the last hop against C's exact ID; old pins can prove only A -> B.
-		adopted, _ := replacementID(n.info.RouteTag, cmp.Or(p.AdoptedFrom, spec.SourceID), p.ManifestSHA256)
+		adopted, _ := replacementID(routeTag, cmp.Or(p.AdoptedFrom, spec.SourceID), p.ManifestSHA256)
 		histories[p.SandboxID] = append(history, recoveryCandidate{
 			pin: p.Pin, parent: p.ParentCheckpointID, pending: pending, manifest: p.ManifestVersion,
 			template: spec.TemplateID, placement: spec.Placement(), unsafe: !a.relocatableStorage(spec), adopted: adopted == p.SandboxID,
@@ -255,6 +272,9 @@ func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) (
 	}
 	result := make([]FailoverSandbox, 0, len(order))
 	for _, id := range order {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		history := histories[id]
 		if history == nil {
 			continue
@@ -282,6 +302,9 @@ func (a *serverFailover) ListNodeSandboxes(ctx context.Context, nodeID string) (
 			}
 		}
 		result = append(result, sb)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if len(failures) != 0 {
 		return result, partialFailoverListingError{errors.Join(failures...)}

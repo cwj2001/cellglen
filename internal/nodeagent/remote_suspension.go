@@ -375,13 +375,20 @@ func (a *Agent) retireRemoteLocalSource(ctx context.Context, i core.Instance, r 
 	if !ok {
 		return errors.New("local recovery source absence unavailable")
 	}
-	if r.Remote.Import != nil {
-		backend, capable := a.remoteCheckpointBackend(i)
-		if !capable || backend.ProveCheckpointImportSettled(ctx, r.Remote.Import.Fence, r.Remote.Import.Graph) != nil {
+	if err := a.proveDownloadAbsent(ctx, "dl-remote-"+snapshot.ID); err != nil {
+		return err
+	}
+	if imported := r.Remote.Import; imported != nil {
+		if mutate {
+			if err := settleCheckpointImport(ctx, proof, snapshot.ID, imported.Fence, imported.Graph); err != nil {
+				return err
+			}
+		}
+		if proof.ProveCheckpointImportSettled(ctx, imported.Fence, imported.Graph) != nil {
 			return errors.New("remote import publisher custody is unsettled")
 		}
-		if backend.ProveCheckpointGraphAbsent(ctx, snapshot.ID) != nil {
-			if !mutate || backend.RemoveCheckpointGraph(ctx, snapshot.ID, r.Remote.Import.Graph) != nil || backend.ProveCheckpointGraphAbsent(ctx, snapshot.ID) != nil {
+		if proof.ProveCheckpointGraphAbsent(ctx, snapshot.ID) != nil {
+			if !mutate || proof.RemoveCheckpointGraph(ctx, snapshot.ID, imported.Graph) != nil || proof.ProveCheckpointGraphAbsent(ctx, snapshot.ID) != nil {
 				return errors.New("remote imported graph remains retained")
 			}
 		}
@@ -526,7 +533,7 @@ func (a *Agent) materializeRemoteSuspension(ctx context.Context, q command, i co
 	}
 	if a.resources.DiskQuotaEnabled() {
 		var reserveErr error
-		downloadClaim, reserveErr = a.resources.ReserveCache(ctx, "staging-remote-download:"+r.SnapshotID, worker.DiskCacheStaging, a.cfg.Worker.Home, reserveBytes, worker.DefaultStagingHostInodes)
+		downloadClaim, reserveErr = a.resources.ReserveCache(ctx, remoteDownloadPrefix+r.SnapshotID, worker.DiskCacheStaging, a.cfg.Worker.Home, reserveBytes, worker.DefaultStagingHostInodes)
 		if reserveErr != nil {
 			_ = os.Remove(downloadDir)
 			return reserveErr

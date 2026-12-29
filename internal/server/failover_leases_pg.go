@@ -23,7 +23,7 @@ type PostgresFailoverLeaseStore struct {
 }
 
 func OpenPostgresFailoverLeaseStore(ctx context.Context, dsnFile, schema, tlsPolicy string, now func() time.Time) (*PostgresFailoverLeaseStore, error) {
-	pgCfg, err := store.ReadPostgresConfigWithPolicy(dsnFile, tlsPolicy)
+	pgCfg, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(dsnFile, tlsPolicy)
 	if err != nil {
 		return nil, err
 	}
@@ -43,7 +43,7 @@ func OpenPostgresFailoverLeaseStore(ctx context.Context, dsnFile, schema, tlsPol
 		db.Close()
 		return nil, fmt.Errorf("connect PostgreSQL failover leases: %w", err)
 	}
-	s, err := NewPostgresFailoverLeaseStore(ctx, db, normSchema, now)
+	s, err := NewPostgresFailoverLeaseStore(ctx, db, normSchema, now, defaultStatementTimeoutInjected)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -54,12 +54,12 @@ func OpenPostgresFailoverLeaseStore(ctx context.Context, dsnFile, schema, tlsPol
 
 // NewPostgresFailoverLeaseStore borrows db from the caller. Qualify the
 // table explicitly so a caller-supplied pool need not set search_path.
-func NewPostgresFailoverLeaseStore(ctx context.Context, db *sql.DB, schema string, now func() time.Time) (*PostgresFailoverLeaseStore, error) {
+func NewPostgresFailoverLeaseStore(ctx context.Context, db *sql.DB, schema string, now func() time.Time, defaultStatementTimeoutInjected bool) (*PostgresFailoverLeaseStore, error) {
 	schema, err := store.NormalizeSchemaName(schema)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-failover-leases:"+schema)
+	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-failover-leases:"+schema, defaultStatementTimeoutInjected)
 	if err != nil {
 		return nil, err
 	}

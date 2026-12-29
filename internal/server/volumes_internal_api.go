@@ -12,12 +12,20 @@ import (
 	"github.com/cwj2001/cellglen/internal/volumes"
 )
 
+// Leave time for the structured reply before the node's 15s publish-head budget.
+const volumeHeadPublicationTimeout = 12 * time.Second
+
 func (s *Server) registerInternalVolumeRoutes(mux *http.ServeMux) {
 	for _, op := range []string{"can-attach", "attach", "renew", "suspend", "reattach", "detach", "list-node-attachments", "inspect-node-volume", "publish-head"} {
 		mux.HandleFunc("POST /internal/volumes/"+op, s.managementInput(func(w http.ResponseWriter, r *http.Request) {
 			if s.volumes == nil {
 				reject(w, http.StatusNotImplemented, "persistent workspace volumes are disabled")
 				return
+			}
+			if op == "publish-head" {
+				ctx, cancel := context.WithTimeout(r.Context(), volumeHeadPublicationTimeout)
+				defer cancel()
+				r = r.WithContext(ctx)
 			}
 			node, installed := s.authenticateNodeVolumeRPC(w, r, op)
 			if node == "" {

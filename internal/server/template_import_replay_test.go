@@ -70,7 +70,7 @@ func TestBoundAutoImportReplayAfterPublicationChange(t *testing.T) {
 				if err := peer.app.initTemplateCache(t.Context()); err != nil {
 					t.Fatal(err)
 				}
-				if err := peer.app.idempotency.initPostgres(t.Context(), peer.app.policy.db.PostgresDB()); err != nil {
+				if err := peer.app.idempotency.initPostgres(t.Context(), peer.app.policy.db.PostgresDB(), peer.app.policy.db.DefaultStatementTimeoutInjected()); err != nil {
 					t.Fatal(err)
 				}
 				peer.app.handler = peer.app.routes()

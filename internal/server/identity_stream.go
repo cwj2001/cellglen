@@ -232,6 +232,9 @@ func bootstrapDigest(cfg *Config, legacySignerID string) (string, error) {
 // Stage the entire signer off-lock. Only a verified, committed head can make
 // the candidate live. Credential ticks must not reapply the mounted roles.
 func (s *Server) reloadIdentity(ctx context.Context, cfg *Config, applyRoles bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	stream := &s.identityStream
 	if (cfg.StreamSigningKeyFile == "") != (s.cfg.StreamSigningKeyFile == "") {
 		return errors.New("enabling or disabling stream signing requires restart")
@@ -254,6 +257,9 @@ func (s *Server) reloadIdentity(ctx context.Context, cfg *Config, applyRoles boo
 			clear(candidate.key)
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if stream.closed {
 		return errors.New("identity stream closed")
 	}
@@ -287,6 +293,9 @@ func (s *Server) refreshIdentity(ctx context.Context, cfg *Config) error {
 	refresh := func() error {
 		stream.mu.Lock()
 		defer stream.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if stream.signer == nil {
 			return nil
 		}
@@ -312,6 +321,9 @@ func (stream *identityStream) renewalDue(head controlstreams.IdentityTopologySna
 }
 
 func (s *Server) refreshIdentityLocked(ctx context.Context, cfg *Config, signer *streamSigner) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	stream := &s.identityStream
 	if stream.renewMargin == 0 {
 		if stream.ttl == 0 {
@@ -400,6 +412,9 @@ func (s *Server) refreshIdentityLocked(ctx context.Context, cfg *Config, signer 
 		next.FencedIncarnations = stored.FencedIncarnations
 	} else {
 		s.populateIdentityDirectory(&next, directory, dirRev)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	// The previous signer may authenticate a stored head, never a new write.
 	next.SignerKeyID = signer.id
@@ -499,6 +514,9 @@ func (stream *identityStream) install(next controlstreams.IdentityTopologySnapsh
 }
 
 func (s *Server) syncIdentityHead(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	stream := &s.identityStream
 	current := stream.current.Load()
 	next, err := s.policy.db.IdentitySince(ctx, s.cfg.ClusterID, current.full.Revision)
@@ -507,6 +525,9 @@ func (s *Server) syncIdentityHead(ctx context.Context) error {
 	}
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if stream.closed || next.Revision <= stream.current.Load().full.Revision {
 		return nil
 	}
@@ -534,11 +555,17 @@ func (s *Server) watchIdentity(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			if err := s.refreshIdentity(ctx, nil); err != nil && ctx.Err() == nil {
+			refreshCtx, cancel := context.WithTimeout(ctx, controllerStreamRefreshTimeout)
+			err := s.refreshIdentity(refreshCtx, nil)
+			cancel()
+			if err != nil && ctx.Err() == nil {
 				s.directoryError(err)
 			}
 		case <-replicas:
-			if err := s.syncIdentityHead(ctx); err != nil && ctx.Err() == nil {
+			refreshCtx, cancel := context.WithTimeout(ctx, controllerStreamRefreshTimeout)
+			err := s.syncIdentityHead(refreshCtx)
+			cancel()
+			if err != nil && ctx.Err() == nil {
 				s.directoryError(err)
 			}
 		}

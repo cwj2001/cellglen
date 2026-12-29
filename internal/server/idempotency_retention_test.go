@@ -139,10 +139,10 @@ func TestInMemoryIdempotencyEvictionPreservesActiveBoundRetry(t *testing.T) {
 	})
 }
 
-func idempotencyRetentionDB(t *testing.T) *sql.DB {
+func idempotencyRetentionDB(t *testing.T) (*sql.DB, bool) {
 	t.Helper()
 	cfg := testpg.New(t)
-	conn, err := store.ReadPostgresConfig(cfg.DSNFile)
+	conn, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(cfg.DSNFile, store.PostgresTLSStrict)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func idempotencyRetentionDB(t *testing.T) *sql.DB {
 	db := stdlib.OpenDB(*conn)
 	t.Cleanup(func() { db.Close() })
 	execRetentionSQL(t, db, `CREATE SCHEMA "`+cfg.Schema+`"`)
-	return db
+	return db, defaultStatementTimeoutInjected
 }
 
 func execRetentionSQL(t *testing.T, db *sql.DB, sql string, args ...any) {
@@ -171,9 +171,9 @@ func requireRetentionClaim(t *testing.T, c *idempotencyStore, e *createEntry, to
 
 func TestPostgresIdempotencyBoundRetentionAndLeftEdgeIndexReap(t *testing.T) {
 	ctx := t.Context()
-	db := idempotencyRetentionDB(t)
+	db, defaultStatementTimeoutInjected := idempotencyRetentionDB(t)
 	c := idempotencyStore{boundTTL: boundIdempotencyRetention(2700)}
-	if err := c.initPostgres(ctx, db); err != nil {
+	if err := c.initPostgres(ctx, db, defaultStatementTimeoutInjected); err != nil {
 		t.Fatal(err)
 	}
 	fingerprint := sha256.Sum256([]byte(`{}`))
@@ -325,7 +325,7 @@ func TestPostgresIdempotencyBoundRetentionAndLeftEdgeIndexReap(t *testing.T) {
 
 func TestPostgresIdempotencyRetentionMigratesLegacyRows(t *testing.T) {
 	ctx := t.Context()
-	db := idempotencyRetentionDB(t)
+	db, defaultStatementTimeoutInjected := idempotencyRetentionDB(t)
 	execRetentionSQL(t, db, `CREATE TABLE cellglen_create_idempotency (
 		key TEXT PRIMARY KEY, fingerprint BYTEA NOT NULL, state TEXT NOT NULL,
 		status INT NOT NULL, body BYTEA, trace TEXT NOT NULL DEFAULT '', expires_at TIMESTAMPTZ NOT NULL,
@@ -340,8 +340,8 @@ func TestPostgresIdempotencyRetentionMigratesLegacyRows(t *testing.T) {
 		('leased', decode(repeat('00',32),'hex'), 'pending', 0, NULL, 'old-claim', now() + interval '2 hours', 'node', 'birth', 'lease-id', 'lease-op')`)
 	var c, peer idempotencyStore
 	migrations := make(chan error, 2)
-	go func() { migrations <- c.initPostgres(ctx, db) }()
-	go func() { migrations <- peer.initPostgres(ctx, db) }()
+	go func() { migrations <- c.initPostgres(ctx, db, defaultStatementTimeoutInjected) }()
+	go func() { migrations <- peer.initPostgres(ctx, db, defaultStatementTimeoutInjected) }()
 	if first, second := <-migrations, <-migrations; first != nil || second != nil {
 		t.Fatalf("concurrent migration failed: %v; %v", first, second)
 	}
@@ -372,7 +372,7 @@ func TestPostgresIdempotencyRetentionMigratesLegacyRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	execRetentionSQL(t, db, `UPDATE cellglen_create_idempotency SET retain_until=now() WHERE key='bound'`)
-	if err := c.initPostgres(ctx, db); err != nil {
+	if err := c.initPostgres(ctx, db, defaultStatementTimeoutInjected); err != nil {
 		t.Fatal(err)
 	}
 	fresh := &createEntry{key: "bound", fingerprint: sha256.Sum256([]byte(`{ }`))}

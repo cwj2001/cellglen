@@ -63,9 +63,14 @@ func lifecycleStatus(t *testing.T, m *Manager, rec BuildRecord, offset int) Buil
 
 func requireEmptyBuildWorkspace(t *testing.T, cfg Config) {
 	t.Helper()
-	entries, err := os.ReadDir(cfg.WorkDir)
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("build workspace contains %v, %v", entries, err)
+	entries, err := os.ReadDir(filepath.Join(cfg.WorkDir, managerWorkspacesDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != workspaceLockName && entry.Name() != managerLegacyReconciled {
+			t.Fatalf("abandoned build workspace: %s", entry.Name())
+		}
 	}
 }
 

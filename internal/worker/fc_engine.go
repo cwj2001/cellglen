@@ -141,6 +141,9 @@ type Firecracker struct {
 	planMu    sync.Mutex
 	plans     map[string]*fcNetworkPlan
 	planSweep time.Time
+
+	importMu    sync.Mutex
+	artifactOps map[string]string // snapshot ID -> import, settle, or remove
 }
 
 var _ Engine = (*Firecracker)(nil)

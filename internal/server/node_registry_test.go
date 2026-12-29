@@ -347,14 +347,14 @@ func openRegistryController(t *testing.T, cfg testpg.Config, now func() time.Tim
 
 func TestNodeRegistryPostgresCRUDAndCAS(t *testing.T) {
 	cfg := testpg.New(t)
-	conn, err := store.ReadPostgresConfigWithPolicy(cfg.DSNFile, store.PostgresTLSStrict)
+	conn, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(cfg.DSNFile, store.PostgresTLSStrict)
 	if err != nil {
 		t.Fatal(err)
 	}
 	delete(conn.RuntimeParams, "search_path")
 	db := stdlib.OpenDB(*conn)
 	t.Cleanup(func() { db.Close() })
-	a, err := NewPostgresNodeRegistry(t.Context(), db, cfg.Schema, registryTestTime)
+	a, err := NewPostgresNodeRegistry(t.Context(), db, cfg.Schema, registryTestTime, defaultStatementTimeoutInjected)
 	if err != nil {
 		t.Fatal(err)
 	}

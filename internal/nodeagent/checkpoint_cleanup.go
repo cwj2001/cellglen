@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/worker"
+	"golang.org/x/sys/unix"
 )
 
 func (a *Agent) ownsCheckpointImport(record checkpointImport, id string) bool {
@@ -62,15 +65,55 @@ func (a *Agent) removeImportedCheckpointGraph(ctx context.Context, backend check
 	return backend.RemoveCheckpointGraph(ctx, record.ID, record.Graph)
 }
 
-func (a *Agent) proveCheckpointImportCleanup(ctx context.Context, backend checkpointBackend, record checkpointImport, phase string) error {
+func (a *Agent) proveDownloadAbsent(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	root, err := checkpointstore.OpenStagingRoot(a.cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	dir, err := checkpointstore.OpenStagingDir(root, "checkpoint-downloads")
+	if errors.Is(err, unix.ENOENT) {
+		return ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if !checkpointstore.StagingEntryAbsent(dir, name) {
+		return errors.New("checkpoint download staging remains unproven")
+	}
+	return ctx.Err()
+}
+
+// Older engines only support proof. Never infer permission to reclaim their
+// files, or a pre-effect or legacy import, from the absence of a fence.
+func settleCheckpointImport(ctx context.Context, backend checkpointBackend, id string, fence worker.CheckpointImportFence, graph worker.CheckpointGraph) error {
+	settler, ok := backend.(interface {
+		SettleCheckpointImportStaging(context.Context, string, worker.CheckpointImportFence, worker.CheckpointGraph) error
+	})
+	if !ok || fence.Version == 0 || len(graph.Members) == 0 {
+		return nil
+	}
+	return settler.SettleCheckpointImportStaging(ctx, id, fence, graph)
+}
+
+func (a *Agent) proveCheckpointImportCleanup(ctx context.Context, backend checkpointBackend, record checkpointImport, phase string, mutate bool) error {
 	if !a.ownsCheckpointImport(record, record.ID) {
 		return errors.New("checkpoint cleanup owner changed")
 	}
-	if err := a.proveEmptyStagingDir(ctx, "checkpoint-downloads"); err != nil {
+	if err := a.proveDownloadAbsent(ctx, "dl-"+record.ID); err != nil {
 		return err
 	}
 	if record.volumesOnly() && (phase == "accepted" || phase == "verified" || phase == "cancelled") {
 		return backend.ProveCheckpointGraphAbsent(ctx, record.ID)
+	}
+	if mutate && !record.volumesOnly() && (phase == "effect" || phase == "verified" || phase == "cancelled") {
+		if err := settleCheckpointImport(ctx, backend, record.ID, record.Fence, record.Graph); err != nil {
+			return err
+		}
 	}
 	switch phase {
 	case "verified":

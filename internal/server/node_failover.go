@@ -32,6 +32,8 @@ const (
 	ErrNonRelocatableStorage failoverError = "checkpoint storage is incomplete, node-local or has attached workspace volumes; automatic relocation refused"
 	ErrNoHealthyTarget       failoverError = "no healthy relocation target"
 	ErrRelocationLeaseHeld   failoverError = "relocation lease already held"
+
+	relocationLeaseOperationTimeout = 5 * time.Second
 )
 
 // ObservedNodeHealth separates loss of reachability from positive fencing
@@ -310,6 +312,7 @@ type NodeFailoverConfig struct {
 	PollInterval             time.Duration `json:"pollInterval,omitempty"`
 	RetryBaseBackoff         time.Duration `json:"retryBaseBackoff,omitempty"`
 	RetryMaxBackoff          time.Duration `json:"retryMaxBackoff,omitempty"`
+	NodeListTimeout          time.Duration `json:"nodeListTimeout,omitempty"`
 	LeaseReleaseTimeout      time.Duration `json:"leaseReleaseTimeout,omitempty"`
 	// Operator confirmation of out-of-band fencing, keyed by node ID.
 	// A missed heartbeat or a drain alone is never evidence of fencing.
@@ -333,6 +336,7 @@ func (cfg *NodeFailoverConfig) UnmarshalJSON(data []byte) error {
 		"pollInterval":             &next.PollInterval,
 		"retryBaseBackoff":         &next.RetryBaseBackoff,
 		"retryMaxBackoff":          &next.RetryMaxBackoff,
+		"nodeListTimeout":          &next.NodeListTimeout,
 		"leaseReleaseTimeout":      &next.LeaseReleaseTimeout,
 		"fencedIncarnations":       &fences,
 	}); err != nil {
@@ -386,7 +390,7 @@ func NewNodeFailoverController(cfg NodeFailoverConfig) (*NodeFailoverController,
 	case cfg.Observer == nil || cfg.Leases == nil || cfg.Relocator == nil:
 		return nil, fmt.Errorf("%w: observer, lease store and relocator are required", ErrInvalidFailoverConfig)
 	case cfg.DeadNodeGracePeriod < 0 || cfg.LeaseTTL < 0 || cfg.MaxConcurrentRelocations < 0 || cfg.PollInterval < 0 ||
-		cfg.RetryBaseBackoff < 0 || cfg.RetryMaxBackoff < 0 || cfg.LeaseReleaseTimeout < 0:
+		cfg.RetryBaseBackoff < 0 || cfg.RetryMaxBackoff < 0 || cfg.NodeListTimeout < 0 || cfg.LeaseReleaseTimeout < 0:
 		return nil, fmt.Errorf("%w: durations and concurrency cannot be negative", ErrInvalidFailoverConfig)
 	}
 	cfg.DeadNodeGracePeriod = cmp.Or(cfg.DeadNodeGracePeriod, 30*time.Second)
@@ -395,7 +399,8 @@ func NewNodeFailoverController(cfg NodeFailoverConfig) (*NodeFailoverController,
 	cfg.PollInterval = cmp.Or(cfg.PollInterval, 5*time.Second)
 	cfg.RetryBaseBackoff = cmp.Or(cfg.RetryBaseBackoff, time.Second)
 	cfg.RetryMaxBackoff = cmp.Or(cfg.RetryMaxBackoff, time.Minute)
-	cfg.LeaseReleaseTimeout = cmp.Or(cfg.LeaseReleaseTimeout, 5*time.Second)
+	cfg.NodeListTimeout = cmp.Or(cfg.NodeListTimeout, 30*time.Second)
+	cfg.LeaseReleaseTimeout = cmp.Or(cfg.LeaseReleaseTimeout, relocationLeaseOperationTimeout)
 	if cfg.RetryBaseBackoff > cfg.RetryMaxBackoff {
 		return nil, fmt.Errorf("%w: retry base exceeds maximum backoff", ErrInvalidFailoverConfig)
 	}
@@ -481,9 +486,19 @@ nodesLoop:
 		if fence == nil || partition {
 			continue
 		}
-		sandboxes, err := c.cfg.Observer.ListNodeSandboxes(ctx, n.NodeID)
+		listCtx, cancel := context.WithTimeout(ctx, c.cfg.NodeListTimeout)
+		sandboxes, err := c.cfg.Observer.ListNodeSandboxes(listCtx, n.NodeID)
+		if ctxErr := listCtx.Err(); ctxErr != nil {
+			err = errors.Join(err, ctxErr)
+		}
+		cancel()
 		if err != nil {
 			report(fmt.Errorf("list sandboxes on %s: %w", n.NodeID, err))
+			// A timed-out scan may have missed a newer recovery head even
+			// if it returned candidates or classified the error as partial.
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				continue
+			}
 			// Independent sandboxes from a completed scan can still be
 			// recovered when discovery isolated a failed history.
 			if _, partial := errors.AsType[partialFailoverListingError](err); !partial && !errors.Is(err, ErrAmbiguousRecoveryHead) {
@@ -529,12 +544,12 @@ func (c *NodeFailoverController) relocate(ctx context.Context, nodes []ObservedN
 	if retry.refused || started.Before(retry.nextRetryAt) || ctx.Err() != nil {
 		return nil
 	}
-	lease, acquired, err := c.cfg.Leases.TryAcquireRelocationLease(ctx, sb.SandboxID, sb.SourceNodeID, c.cfg.ControllerID, c.cfg.LeaseTTL)
-	if errors.Is(err, ErrRelocationLeaseHeld) || (err == nil && !acquired) {
-		c.metrics.RelocationsSkippedAlreadyLeased.Add(1)
-		return nil
-	}
-	if err == nil {
+	acquireCtx, cancel := context.WithTimeout(ctx, relocationLeaseOperationTimeout)
+	lease, acquired, err := c.cfg.Leases.TryAcquireRelocationLease(acquireCtx, sb.SandboxID, sb.SourceNodeID, c.cfg.ControllerID, c.cfg.LeaseTTL)
+	acquireErr := acquireCtx.Err()
+	cancel()
+	if acquired {
+		// A late acquisition still owns the token, but may not restore.
 		defer func() {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.LeaseReleaseTimeout)
 			defer cancel()
@@ -543,6 +558,14 @@ func (c *NodeFailoverController) relocate(ctx context.Context, nodes []ObservedN
 				err = errors.Join(err, fmt.Errorf("release relocation lease: %w", releaseErr))
 			}
 		}()
+	}
+	if acquireErr != nil {
+		err = errors.Join(err, acquireErr)
+	} else if errors.Is(err, ErrRelocationLeaseHeld) || (err == nil && !acquired) {
+		c.metrics.RelocationsSkippedAlreadyLeased.Add(1)
+		return nil
+	}
+	if err == nil {
 		c.metrics.RelocationsAttempted.Add(1)
 		err = c.restore(ctx, nodes, sb, lease, started)
 	}
@@ -592,6 +615,9 @@ func pendingHandoffTarget(sb FailoverSandbox, nodes []ObservedNodeHealth) (Obser
 func (c *NodeFailoverController) reserveTarget(ctx context.Context, sb FailoverSandbox, nodes []ObservedNodeHealth) (ObservedNodeHealth, error) {
 	c.targetMu.Lock()
 	defer c.targetMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return ObservedNodeHealth{}, err
+	}
 	var target ObservedNodeHealth
 	var err error
 	if sb.PendingHandoffNodeID != "" {
@@ -642,6 +668,9 @@ func (c *NodeFailoverController) restore(ctx context.Context, nodes []ObservedNo
 	}
 	ctx, cancel := context.WithTimeout(ctx, remaining)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := c.cfg.Relocator.VerifyPinnedCheckpoint(ctx, sb); err != nil {
 		return fmt.Errorf("verify pinned checkpoint: %w", err)
 	}

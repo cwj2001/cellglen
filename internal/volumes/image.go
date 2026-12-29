@@ -122,9 +122,15 @@ func shaHex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+type imageReader interface {
+	io.ReaderAt
+	io.Seeker
+	Stat() (os.FileInfo, error)
+}
+
 // walkImage hashes the complete logical image, including holes, but presents
 // only nonzero blocks to the visitor. The slice is reused after each call.
-func walkImage(ctx context.Context, f *os.File, size, blockSize int64, visit func(index int64, raw []byte) error) (string, error) {
+func walkImage(ctx context.Context, f imageReader, size, blockSize int64, visit func(index int64, raw []byte) error) (string, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return "", err
@@ -138,11 +144,24 @@ func walkImage(ctx context.Context, f *os.File, size, blockSize int64, visit fun
 	if visit != nil {
 		zeros = make([]byte, len(buf))
 	}
+	var data, end int64
 	for off := int64(0); off < size; off += blockSize {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 		block := buf[:min(blockSize, size-off)]
+		if visit != nil && off >= end {
+			data, end, err = nextImageExtent(f, off, size)
+			if err != nil {
+				return "", err
+			}
+		}
+		// A hole contributes to the whole-image digest, but needs no read.
+		// Read any block intersecting data in full, including both edges.
+		if off+int64(len(block)) <= data {
+			hash.Write(zeros[:len(block)])
+			continue
+		}
 		if _, err := f.ReadAt(block, off); err != nil {
 			return "", err
 		}

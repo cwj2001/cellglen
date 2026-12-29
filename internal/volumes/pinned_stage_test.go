@@ -47,7 +47,7 @@ func TestCommitStageOrdering(t *testing.T) {
 				v := createTestVolume(t, controller)
 				m := controller
 				if brokered {
-					m, _ = testManager(t, testObjectBroker{Store: controller.store, controller: controller, node: "owner"}, objectForTest(t, immutableNodeObjects{ObjectClient: bucket}))
+					m, _ = testManager(t, testObjectBroker{Store: controller.store, controller: controller, node: "owner"}, objectForTest(t, immutableNodeObjects{pagedTestObjectClient: bucket}))
 				}
 				_, a, err := m.Attach(ctx, AttachSpec{VolumeID: v.ID, SandboxID: "box", NodeID: "owner", ReadOnly: readOnly})
 				requireOK(t, err)
@@ -182,7 +182,7 @@ func TestCommitStageLostBrokerACK(t *testing.T) {
 			controller, _ := testManager(t, openTestSQLite(t), objectForTest(t, bucket))
 			v := createTestVolume(t, controller)
 			broker := &lostHeadACKBroker{testObjectBroker: testObjectBroker{Store: controller.store, controller: controller, node: "owner"}}
-			driver := func() Driver { return objectForTest(t, immutableNodeObjects{ObjectClient: bucket}) }
+			driver := func() Driver { return objectForTest(t, immutableNodeObjects{pagedTestObjectClient: bucket}) }
 			m, _ := testManager(t, broker, driver())
 			_, a, err := m.Attach(ctx, AttachSpec{VolumeID: v.ID, SandboxID: "box", NodeID: "owner"})
 			requireOK(t, err)
@@ -326,18 +326,18 @@ func TestReadCommittedHeadBindingAndValidation(t *testing.T) {
 }
 
 type pinnedReadCounter struct {
-	ObjectClient
+	*MemoryObjectClient
 	gets atomic.Int32
 }
 
 func (c *pinnedReadCounter) GetObject(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
 	c.gets.Add(1)
-	return c.ObjectClient.GetObject(ctx, key)
+	return c.MemoryObjectClient.GetObject(ctx, key)
 }
 
 func TestStagePinnedRequiresExactHeadAndActiveLease(t *testing.T) {
 	ctx := t.Context()
-	bucket := &pinnedReadCounter{ObjectClient: NewMemoryObjectClient()}
+	bucket := &pinnedReadCounter{MemoryObjectClient: NewMemoryObjectClient()}
 	d := objectForTest(t, bucket)
 	m, _ := testManager(t, openTestSQLite(t), d)
 	v := createTestVolume(t, m)

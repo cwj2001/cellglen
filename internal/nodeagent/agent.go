@@ -416,6 +416,10 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 			err = a.recoverVolumes(startup)
 		}
 	}
+	if err == nil {
+		// Reboot retirement must be able to prove interrupted downloads absent.
+		err = a.sweepCheckpointStaging(startup)
+	}
 	if err == nil && a.rebootDetected {
 		err = a.recoverBootIDChange(startup, currentBootID)
 	}

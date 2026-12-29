@@ -1615,7 +1615,7 @@ class HelmChartValidationTests(HelmChartTestCase):
                     "nodeLabels": {"node-a": {"zone": "east"}},
                     "burstPressure": {},
                     "writeGuard": {"maxConcurrentWrites": 4},
-                    "nodeFailover": {"maxConcurrentRelocations": 2},
+                    "nodeFailover": {"maxConcurrentRelocations": 2, "nodeListTimeout": "12s"},
                     "phaseTrace": True,
                 },
                 "checkpointStore": {

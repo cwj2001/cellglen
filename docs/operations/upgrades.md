@@ -26,6 +26,12 @@ Run CellGlen upgrades inside a stopped maintenance window — mixed-version roll
 
 Upgrade every execution node before introducing template QoS or create overrides. Before downgrading a deployment that has used QoS, clear template QoS and drain all affected slots, including template-only limits. Verify that all QoS-bearing bindings, intents, results and forks (including terminal history) have been removed or garbage-collected. Empty slots alone do not prove downgrade compatibility.
 
+### Template builder work directories when upgrading from v0.9.1 to v0.9.2
+
+Stop both the controller's in-process template builder and any standalone template builder (`cellglen builder serve`) before upgrading. If they used the same `workDir`, **do not restart the standalone builder first**. Start the upgraded controller with its existing work directory and metadata store, wait for startup reconciliation to finish, then start the upgraded standalone builder. Alternatively, assign the standalone builder a fresh, dedicated `workDir` before starting it.
+
+The standalone builder refuses to start on an unresolved legacy work directory if it finds an ambiguous build workspace. The controller only removes inactive legacy workspaces it can match to build metadata in a work directory owned by its service user and not writable by group or others. Unmatched legacy directories are left in place. Do not manually remove base pins or rebuild published templates to clear this startup check: those pins still protect the bases of published templates.
+
 ### Upgrading from v0.9.0 to v0.9.1
 
 1. Upgrade `cellglen`, `vmm-helper` **and `vmm-jailer` together**. The new helper sends the OOM score even for `vmmOOMScoreAdj: 0`; an old jailer cannot accept it. Re-run `sudo cellglen host setup --dir "$DEPLOYMENT_DIR" --install-systemd` on every systemd host (adding `--replace` on KVM hosts) and restart the services: a daemon reload alone does not apply `OOMScoreAdjust=-900`, unlimited restart recovery (`StartLimitIntervalSec=0`, `Restart=always`, `RuntimeDirectoryPreserve=yes`, `Wants=`), or reset stale finite `memory.high` to `max` on `Swap=0` KVM hosts. Check `/proc/<MainPID>/oom_score_adj` for `-900` and newly launched VMMs for the configured score (default `500`).

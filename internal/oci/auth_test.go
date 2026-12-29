@@ -4,14 +4,17 @@
 package oci
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const testPassword = "test-only-private:value"
@@ -64,6 +67,90 @@ func TestRegistryBasicAndPrivateBearer(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRegistryCredentialsFileHotReload(t *testing.T) {
+	const account = "rotation-account"
+	f := registryImage(t, false, "amd64")
+	var expected atomic.Value
+	host, opts := tlsRegistry(t, func(w http.ResponseWriter, r *http.Request) {
+		password := expected.Load().(string)
+		if r.URL.Path == "/token" {
+			u, p, ok := r.BasicAuth()
+			if !ok || u != account || p != password {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_, _ = w.Write([]byte(`{"token":"bearer-` + password + `"}`))
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer bearer-"+password {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+r.Host+`/token"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		f.serve(w, r)
+	})
+	record := func(password string) []byte {
+		return registryJSON(t, map[string]string{"registry": host, "username": account, "password": password})
+	}
+	stamp := time.Unix(1_700_000_000, 0)
+	setStamp := func(path string, modTime time.Time) {
+		t.Helper()
+		if err := os.Chtimes(path, modTime, modTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := testFile(t, record("rotation-v1"), 0600)
+	setStamp(path, stamp)
+	opts.CredentialsFile = path
+	client := testClient(t, opts)
+	resolve := func(stage, password string) {
+		t.Helper()
+		expected.Store(password)
+		image, err := client.Resolve(t.Context(), host+"/team/app")
+		if err != nil || image.Reference.Digest != f.child.Digest {
+			t.Fatalf("%s: authenticated resolution failed: %v", stage, err)
+		}
+	}
+	resolve("initial", "rotation-v1")
+
+	// The replacement preserves size and mtime, but not inode.
+	replacement := testFile(t, record("rotation-v2"), 0600)
+	setStamp(replacement, stamp)
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	resolve("atomic rotation", "rotation-v2")
+
+	var warnings bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&warnings, nil)))
+	defer slog.SetDefault(previous)
+
+	// Repair the corrupt write without changing its metadata again.
+	rewrite := func(data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		setStamp(path, stamp.Add(time.Second))
+	}
+	corrupt := record("rotation-v3")
+	corrupt[0] = '['
+	rewrite(corrupt)
+	resolve("corrupt update", "rotation-v2")
+	logged := warnings.String()
+	if !strings.Contains(logged, "level=WARN") || !strings.Contains(logged, "credential reload failed") {
+		t.Fatal("missing credential reload warning")
+	}
+	for _, secret := range []string{account, "rotation-v2", "rotation-v3"} {
+		if strings.Contains(logged, secret) {
+			t.Fatal("credential reload warning disclosed credentials")
+		}
+	}
+	rewrite(record("rotation-v3"))
+	resolve("repaired update", "rotation-v3")
 }
 
 func TestRegistryCredentialsArePrivateAndErrorsRedacted(t *testing.T) {

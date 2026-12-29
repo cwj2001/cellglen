@@ -11,30 +11,65 @@ import (
 	"github.com/cwj2001/cellglen/internal/volumes"
 )
 
-// The caller holds the sandbox volume lock. Never discard the only working
-// image until the exact committed reference is durable, including on retries.
-func (a *Agent) commitSuspendedVolume(ctx context.Context, set *sandboxVolumes, b *volumeBinding) error {
+func (b *volumeBinding) markDetached() {
+	if !b.detached {
+		// A resumed stage may still carry its source pin. Retire it on
+		// entering teardown, not on retries of an already recorded commit.
+		b.committed = volumes.ObjectManifestRef{}
+		b.detached = true
+	}
+}
+
+// The caller holds the sandbox volume lock and has stopped I/O to the stage.
+// Do not discard the only working image until the exact commit is durable.
+func (a *Agent) commitVolumeBinding(ctx context.Context, set *sandboxVolumes, b *volumeBinding) error {
 	if a.selfFenced.Load() || b.abort || b.State != volumes.AttachmentStateAttached {
 		return volumes.ErrStaleFenceToken
 	}
-	if b.committed.ManifestKey == "" {
-		if b.staged == nil {
-			return errors.New("uncommitted volume has no working image")
-		}
-		publish, cancel := context.WithCancel(ctx)
+	if b.committed.ManifestKey != "" {
+		return discardVolumeStage(ctx, set.manager, b)
+	}
+	// Cancel object work on a fence, without cancelling the journal,
+	// working-copy disposal or lease cleanup.
+	publish := ctx
+	if a.volumePublishCtx != nil {
+		var cancel context.CancelFunc
+		publish, cancel = context.WithCancel(ctx)
 		defer cancel()
 		stop := context.AfterFunc(a.volumePublishCtx, cancel)
 		defer stop()
-		ref, err := set.manager.CommitStage(publish, b.staged, func(pending volumes.ObjectManifestRef) error {
-			b.pending = pending
-			return a.saveVolumeSlots(publish, b.SandboxID, set)
-		})
+		if a.volumePublishCtx.Err() != nil {
+			cancel()
+		}
+	}
+	if b.pending.ManifestKey != "" {
+		head, _, err := set.manager.ReadCommittedHead(publish, b.VolumeID, b.SandboxID, a.cfg.ID, b.FenceToken)
 		if err != nil {
 			return err
 		}
-		return a.persistVolumeCommit(ctx, set, b, ref)
+		if head.ManifestKey == b.pending.ManifestKey {
+			if head.ManifestSHA256 != b.pending.ManifestSHA256 {
+				return volumes.ErrPreconditionFailed
+			}
+			return a.persistVolumeCommit(ctx, set, b, head)
+		}
 	}
-	return discardCommittedStage(ctx, set.manager, b)
+	// Publication never took effect. Retry only from the original working
+	// image; staging a fresh copy of HEAD would lose writes.
+	if b.staged == nil {
+		return errors.New("uncommitted volume has no working image")
+	}
+	ref, err := set.manager.CommitStage(publish, b.staged, func(pending volumes.ObjectManifestRef) error {
+		if b.pending.ManifestKey != "" && (b.pending.ManifestKey != pending.ManifestKey || b.pending.ManifestSHA256 != pending.ManifestSHA256) {
+			return volumes.ErrPreconditionFailed // Retry only the exact manifest already prepared.
+		}
+		b.pending = pending
+		return a.saveVolumeSlots(ctx, b.SandboxID, set)
+	})
+	if err != nil {
+		return err
+	}
+	return a.persistVolumeCommit(ctx, set, b, ref)
 }
 
 func (a *Agent) persistVolumeCommit(ctx context.Context, set *sandboxVolumes, b *volumeBinding, ref volumes.ObjectManifestRef) error {
@@ -44,10 +79,10 @@ func (a *Agent) persistVolumeCommit(ctx context.Context, set *sandboxVolumes, b 
 		b.committed, b.pending = volumes.ObjectManifestRef{}, pending
 		return err
 	}
-	return discardCommittedStage(ctx, set.manager, b)
+	return discardVolumeStage(ctx, set.manager, b)
 }
 
-func discardCommittedStage(ctx context.Context, manager *volumes.Manager, b *volumeBinding) error {
+func discardVolumeStage(ctx context.Context, manager *volumes.Manager, b *volumeBinding) error {
 	if b.staged == nil {
 		return nil
 	}
@@ -56,22 +91,6 @@ func discardCommittedStage(ctx context.Context, manager *volumes.Manager, b *vol
 	}
 	b.staged = nil
 	return nil
-}
-
-func (a *Agent) reconcileVolumeCommit(ctx context.Context, id string, set *sandboxVolumes, b *volumeBinding) error {
-	if b.committed.ManifestKey != "" || b.pending.ManifestSHA256 == "" {
-		return volumes.ErrCorrupt
-	}
-	head, _, err := set.manager.ReadCommittedHead(ctx, b.VolumeID, id, a.cfg.ID, b.FenceToken)
-	if err != nil {
-		return err
-	}
-	if head.ManifestKey == b.pending.ManifestKey && head.ManifestSHA256 == b.pending.ManifestSHA256 {
-		return a.persistVolumeCommit(ctx, set, b, head)
-	}
-	// Publication never took effect. Re-prepare only from the original
-	// working image; a newly staged copy of the old head would lose writes.
-	return a.commitSuspendedVolume(ctx, set, b)
 }
 
 func (a *Agent) stageResumedVolume(ctx context.Context, manager *volumes.Manager, b *volumeBinding, ref volumes.ObjectManifestRef, dir string) error {

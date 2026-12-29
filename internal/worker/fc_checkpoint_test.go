@@ -591,8 +591,8 @@ func TestFirecrackerCheckpointInspectDoesNotReadMembers(t *testing.T) {
 	if err = f.ImportCheckpoint(context.Background(), file, "p-corrupt", graph, fence); err == nil {
 		t.Fatal("import accepted corrupt member stream")
 	}
-	if info, err := os.Stat(f.importStaging("p-corrupt")); err != nil || !info.IsDir() {
-		t.Fatal("failed import did not retain staging")
+	if err := f.ProveCheckpointImportSettled(t.Context(), fence, graph); err != nil {
+		t.Fatalf("failed import left staging: %v", err)
 	}
 	if _, err = os.Stat(filepath.Join(f.Config().Home, "snapshots", "p-corrupt", "complete")); !os.IsNotExist(err) {
 		t.Fatal("failed import published complete")

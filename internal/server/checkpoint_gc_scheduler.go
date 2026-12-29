@@ -66,19 +66,20 @@ func normalizeCheckpointGC(c *CheckpointGCConfig, hasStore bool) (*CheckpointGCC
 	return &cfg, nil
 }
 
-func (s *Server) startCheckpointGC(ctx context.Context, sharedPG *sql.DB) error {
+func (s *Server) startCheckpointGC(ctx context.Context) error {
 	if s.cfg.CheckpointGC == nil || !s.cfg.CheckpointGC.Enabled {
 		return nil
 	}
 	var leases *PostgresFailoverLeaseStore
 	if s.cfg.PostgresDSNFile != "" {
+		sharedPG := s.policy.db.PostgresDB()
 		if sharedPG == nil {
 			return errors.New("checkpoint GC requires the shared PostgreSQL pool")
 		}
 		leases, _ = s.failoverLeases.(*PostgresFailoverLeaseStore)
 		if leases == nil || leases.db != sharedPG {
 			var err error
-			leases, err = NewPostgresFailoverLeaseStore(ctx, sharedPG, s.cfg.PostgresSchema, nil)
+			leases, err = NewPostgresFailoverLeaseStore(ctx, sharedPG, s.cfg.PostgresSchema, nil, s.policy.db.DefaultStatementTimeoutInjected())
 			if err != nil {
 				return fmt.Errorf("initialize checkpoint GC leases: %w", err)
 			}

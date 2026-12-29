@@ -24,13 +24,13 @@ type PostgresNodeRegistry struct {
 }
 
 func OpenPostgresNodeRegistry(ctx context.Context, dsnFile, schema, tlsPolicy string, now func() time.Time) (*PostgresNodeRegistry, error) {
-	cfg, err := store.ReadPostgresConfigWithPolicy(dsnFile, tlsPolicy)
+	cfg, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(dsnFile, tlsPolicy)
 	if err != nil {
 		return nil, err
 	}
 	db := store.OpenRotatingDB(cfg, dsnFile, tlsPolicy)
 	store.ConfigurePostgresPool(db, 8, 2)
-	s, err := NewPostgresNodeRegistry(ctx, db, schema, now)
+	s, err := NewPostgresNodeRegistry(ctx, db, schema, now, defaultStatementTimeoutInjected)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -41,7 +41,7 @@ func OpenPostgresNodeRegistry(ctx context.Context, dsnFile, schema, tlsPolicy st
 
 // NewPostgresNodeRegistry borrows db. The caller retains pool ownership and
 // need not set search_path on any connection.
-func NewPostgresNodeRegistry(ctx context.Context, db *sql.DB, schema string, now func() time.Time) (*PostgresNodeRegistry, error) {
+func NewPostgresNodeRegistry(ctx context.Context, db *sql.DB, schema string, now func() time.Time, defaultStatementTimeoutInjected bool) (*PostgresNodeRegistry, error) {
 	if db == nil {
 		return nil, errors.New("PostgreSQL node registry requires a database")
 	}
@@ -56,7 +56,7 @@ func NewPostgresNodeRegistry(ctx context.Context, db *sql.DB, schema string, now
 		revisionTable:  quoted + `.cellglen_cluster_nodes_revision`,
 		tombstoneTable: quoted + `.cellglen_cluster_node_tombstones`,
 	}
-	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-cluster-nodes:"+schema)
+	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-cluster-nodes:"+schema, defaultStatementTimeoutInjected)
 	if err != nil {
 		return nil, err
 	}

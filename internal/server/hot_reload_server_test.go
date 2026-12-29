@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -91,7 +92,7 @@ func TestHotReloadServerTLSAndKeys(t *testing.T) {
 		check(first, true, false)
 	}
 	ca.identity(t, "controller")
-	if err := h.Reload(); err != nil {
+	if err := app.ReloadCredentials(); err != nil {
 		t.Fatal(err)
 	}
 	rotated := ca.serial
@@ -183,10 +184,14 @@ func TestHotReloadRejectsInvalidConfiguration(t *testing.T) {
 
 type controllerReloadEngine struct {
 	*controllerStateEngine
-	manager *sharedfs.Manager
+	manager    *sharedfs.Manager
+	beforeScan func()
 }
 
 func (e controllerReloadEngine) ReloadSharedFS(cfg sharedfs.Config) error {
+	if e.beforeScan != nil {
+		e.beforeScan()
+	}
 	return e.manager.Reload(cfg)
 }
 
@@ -198,7 +203,7 @@ func TestControllerReloadUpdatesOnlyColocatedPlacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	f := newJournalHTTPFixture(t, node, controllerReloadEngine{state, m}, false, httptest.NewServer)
+	f := newJournalHTTPFixture(t, node, controllerReloadEngine{controllerStateEngine: state, manager: m}, false, httptest.NewServer)
 	cfg, path := reloadConfig(t, nil)
 	hot, err := NewServerHotReloader(path, &cfg)
 	if err != nil {
@@ -221,6 +226,7 @@ func TestControllerReloadUpdatesOnlyColocatedPlacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(false)
+	f.app.wakeBaseCtx = nil // Exercise reload without a serving loop.
 	if err := f.app.ReloadLocalConfig(); err != nil {
 		t.Fatal(err)
 	}
@@ -237,6 +243,158 @@ func TestControllerReloadUpdatesOnlyColocatedPlacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(false)
+}
+
+func TestControllerReloadLeavesPolicyWriterFreeDuringSharedFSScan(t *testing.T) {
+	node, state := newJournalHTTPNode(t, "test", 5)
+	node.ID, node.PortMin, node.PortMax = "local", 12000, 12001
+	m, err := sharedfs.NewManager(sharedfs.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	entered, release := make(chan struct{}), make(chan struct{})
+	f := newJournalHTTPFixture(t, node, controllerReloadEngine{controllerStateEngine: state, manager: m, beforeScan: func() {
+		close(entered)
+		<-release
+	}}, false, httptest.NewServer)
+	cfg, path := reloadConfig(t, nil)
+	hot, err := NewServerHotReloader(path, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.cfg.hot = hot
+	cfg.Worker.SharedFS = &sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{sharedfs.DefaultExportConfig("docs", t.TempDir())}}
+	writeReloadConfig(t, path, cfg)
+	done := make(chan error, 1)
+	go func() { done <- f.app.ReloadLocalConfig() }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("reload did not reach scan: %v", err)
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("reload did not reach the SharedFS scan")
+	}
+	if f.app.policyStream.writer.TryLock() {
+		f.app.policyStream.writer.Unlock()
+	} else {
+		t.Error("SharedFS scan blocked the Stream 2 writer")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestControllerReloadRejectsInfoThatOutlivesBudget(t *testing.T) {
+	t.Parallel()
+	node, state := newJournalHTTPNode(t, "test", 5)
+	node.ID, node.PortMin, node.PortMax = "local", 12000, 12001
+	m, err := sharedfs.NewManager(sharedfs.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	f := newJournalHTTPFixture(t, node, controllerReloadEngine{controllerStateEngine: state, manager: m}, false, httptest.NewServer)
+	cfg, path := reloadConfig(t, nil)
+	hot, err := NewServerHotReloader(path, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app.cfg.hot = hot
+	cfg.Worker.SharedFS = &sharedfs.Config{Enabled: true, Exports: []sharedfs.ExportConfig{sharedfs.DefaultExportConfig("docs", t.TempDir())}}
+	writeReloadConfig(t, path, cfg)
+	agent := f.app.router.byID["local"].service.(*nodeagent.Agent)
+	// The real embedded agent joins a WaitGroup shared with its background
+	// workers, so this probe must run on the same clock as the agent.
+	agent.SetConditionProbes(func() error {
+		time.Sleep(5*time.Second + 50*time.Millisecond)
+		return nil
+	}, nil)
+	defer agent.SetConditionProbes(nil, nil)
+	if err := f.app.ReloadLocalConfig(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("late Info result was accepted: %v", err)
+	}
+	f.app.router.mu.RLock()
+	defer f.app.router.mu.RUnlock()
+	if f.app.router.byID["local"].info.SharedFSExports["docs"] {
+		t.Fatal("late Info updated the controller's export cache")
+	}
+}
+
+func TestCredentialReloadIdentityBudgetIncludesWriterWait(t *testing.T) {
+	for _, stopLifecycle := range []bool{false, true} {
+		name := "operation timeout"
+		if stopLifecycle {
+			name = "server shutdown"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			files := newControllerCA(t).identity(t, "controller")
+			cfg, path := reloadConfig(t, &files)
+			cfg.ControlPlaneURLs = []string{"https://controller.example.test"}
+			cfg.StreamSigningKeyID = "k1"
+			cfg.StreamSigningKeyFile = filepath.Join(t.TempDir(), "signer")
+			streamTestKey(t, cfg.StreamSigningKeyFile)
+			writeReloadConfig(t, path, cfg)
+			if _, err := NewServerHotReloader(path, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, wakeBaseCtx: ctx}}
+			signer, err := loadStreamSigner(&cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.identityStream.signer = signer
+			defer s.identityStream.close()
+			s.identityStream.mu.Lock()
+			want := context.DeadlineExceeded
+			wait := 10*time.Second + 500*time.Millisecond
+			if stopLifecycle {
+				want, wait = context.Canceled, 50*time.Millisecond
+			}
+			// Mutex waits do not advance a synctest clock.
+			time.AfterFunc(wait, func() {
+				if stopLifecycle {
+					cancel()
+				}
+				s.identityStream.mu.Unlock()
+			})
+			if err := s.ReloadCredentials(); !errors.Is(err, want) {
+				t.Fatalf("reload resumed after losing its budget: got %v, want %v", err, want)
+			}
+		})
+	}
+}
+
+func TestIdentityTickBudgetIncludesWriterWait(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	failures := make(chan error, 1)
+	s := &Server{sandboxGateway: &sandboxGateway{}, directory: &NodeDirectoryWatcher{
+		cfg: NodeDirectoryWatcherConfig{OnError: func(err error) { failures <- err }},
+	}}
+	s.identityStream.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.watchIdentity(ctx)
+	}()
+	time.AfterFunc(11*time.Second, s.identityStream.mu.Unlock)
+	select {
+	case err := <-failures:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("identity tick returned %v, want deadline exceeded", err)
+		}
+	case <-time.After(13 * time.Second):
+		t.Error("identity tick did not report its expired writer wait")
+	}
+	cancel()
+	<-done
 }
 
 func TestHotReloadSignalAndTicker(t *testing.T) {

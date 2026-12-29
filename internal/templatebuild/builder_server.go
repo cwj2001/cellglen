@@ -25,7 +25,6 @@ const (
 	builderHeartbeatInterval = 10 * time.Second
 	builderIOTimeout         = 5 * time.Second
 	builderJobsDir           = ".builder-jobs"
-	builderJobsLock          = ".lock"
 )
 
 type BuilderDaemonConfig struct {
@@ -144,13 +143,7 @@ func openBuilderJobs(work *os.File, create bool) (jobs, lock *os.File, err error
 	if err != nil {
 		return nil, nil, err
 	}
-	lock, err = openBundleRegularAt(int(jobs.Fd()), builderJobsLock)
-	if create && errors.Is(err, os.ErrNotExist) {
-		lock, err = createBundleFileAt(int(jobs.Fd()), builderJobsLock)
-		if errors.Is(err, os.ErrExist) {
-			lock, err = openBundleRegularAt(int(jobs.Fd()), builderJobsLock)
-		}
-	}
+	lock, err = openWorkspaceLock(jobs, create)
 	if err != nil {
 		jobs.Close()
 		return nil, nil, err
@@ -174,33 +167,6 @@ func validDaemonWorkspace(name string) bool {
 	return len(token) >= 26 && strings.Trim(token, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") == ""
 }
 
-func lockBuilderJob(ctx context.Context, lock *os.File) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		err := unix.Flock(int(lock.Fd()), unix.LOCK_SH|unix.LOCK_NB)
-		if err != unix.EWOULDBLOCK && err != unix.EINTR {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(25 * time.Millisecond):
-		}
-	}
-}
-
-func workspaceBuildID(name string) (string, bool) {
-	last := strings.LastIndexByte(name, '-')
-	if last < 1 {
-		return "", false
-	}
-	id, suffix := name[:last], name[last+1:]
-	_, err := strconv.ParseUint(suffix, 10, 32)
-	return id, err == nil && (len(suffix) == 1 || suffix[0] != '0') && ValidBuildID(id)
-}
-
 func recoverBuilderWorkspaces(work *os.File, bases *BaseStore, scope string) error {
 	jobs, lock, err := openBuilderJobs(work, true)
 	if err != nil {
@@ -215,44 +181,64 @@ func recoverBuilderWorkspaces(work *os.File, bases *BaseStore, scope string) err
 			return err
 		}
 	}
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); errors.Is(err, unix.EWOULDBLOCK) {
-		return nil // Another daemon is still building, or already recovering.
-	} else if err != nil {
+	err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	sweep := err == nil
+	if !sweep && !errors.Is(err, unix.EWOULDBLOCK) {
 		return err
 	}
-
-	entries, err := jobs.ReadDir(-1)
-	if err != nil {
-		return err
-	}
-	pins := make(map[string]struct{})
 	var abandoned []string
-	jobsPath, workPath := bundleFDPath(jobs.Fd()), bundleFDPath(work.Fd())
-	for _, entry := range entries {
-		if !entry.IsDir() || !validDaemonWorkspace(entry.Name()) {
-			continue
+	if sweep {
+		entries, err := jobs.ReadDir(-1)
+		if err != nil {
+			return err
 		}
-		abandoned = append(abandoned, filepath.Join(jobsPath, entry.Name()))
+		jobsPath := bundleFDPath(jobs.Fd())
+		for _, entry := range entries {
+			if entry.IsDir() && validDaemonWorkspace(entry.Name()) {
+				abandoned = append(abandoned, filepath.Join(jobsPath, entry.Name()))
+			}
+		}
 	}
 
 	// Older daemons built directly in WorkDir. The temp name alone is not
 	// proof of ownership: look for the known staging layout or an exact
 	// matching build pin if the crash happened before creating artifacts.
-	entries, err = work.ReadDir(-1)
+	// Check the upgrade gate even when another daemon prevents sweeping.
+	entries, err := work.ReadDir(-1)
 	if err != nil {
 		return err
 	}
 	var legacyPins map[string][]string
+	var pins map[string]struct{}
+	var reconciledManager bool
+	workPath := bundleFDPath(work.Fd())
 	for _, entry := range entries {
 		id, valid := workspaceBuildID(entry.Name())
 		if !valid || !entry.IsDir() {
 			continue
 		}
-		legacy, empty, err := legacyBuilderWorkspace(work, entry.Name())
+		manager := managerBuildID(id)
+		if manager && reconciledManager || !manager && !sweep {
+			continue
+		}
+		legacy, empty, err := legacyWorkspaceLayout(work, entry.Name())
 		if err != nil {
 			return err
 		}
 		if !legacy {
+			continue
+		}
+		if manager {
+			// Only Manager has the metadata needed to identify the owner
+			// of an unscoped pin from this layout. Never clear such pins,
+			// even after reconciliation (e.g. a legacy build was active).
+			reconciledManager, err = managerReconciledLegacyWorkDir(work)
+			if err != nil {
+				return err
+			}
+			if !reconciledManager {
+				return errors.New("legacy manager workspace requires Manager startup reconciliation; start Manager first or configure a separate builder workDir")
+			}
 			continue
 		}
 		if bases != nil && legacyPins == nil {
@@ -270,9 +256,15 @@ func recoverBuilderWorkspaces(work *os.File, bases *BaseStore, scope string) err
 			continue
 		}
 		for _, key := range legacyPins[id] {
+			if pins == nil {
+				pins = make(map[string]struct{})
+			}
 			pins[key] = struct{}{}
 		}
 		abandoned = append(abandoned, filepath.Join(workPath, entry.Name()))
+	}
+	if !sweep {
+		return nil
 	}
 
 	// Keep the workspace as proof of ownership until pin release is durable.
@@ -287,41 +279,6 @@ func recoverBuilderWorkspaces(work *os.File, bases *BaseStore, scope string) err
 		}
 	}
 	return nil
-}
-
-func legacyBuilderWorkspace(parent *os.File, name string) (recognized, empty bool, err error) {
-	dir, err := openBundleDirectoryAt(parent, name, false)
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
-		return false, false, nil
-	}
-	if err != nil {
-		return false, false, err
-	}
-	defer dir.Close()
-	fi, err := dir.Stat()
-	if err != nil {
-		return false, false, err
-	}
-	if fi.Mode().Perm() != 0700 {
-		return false, false, nil
-	}
-	entries, err := dir.ReadDir(-1)
-	if err != nil {
-		return false, false, err
-	}
-	for _, entry := range entries {
-		base := entry.Name()
-		if base == "template" && entry.IsDir() || base == bundleObjectName && entry.Type().IsRegular() {
-			continue
-		}
-		if entry.IsDir() && strings.HasPrefix(base, "template-disk-") {
-			if id, valid := workspaceBuildID(base); valid && id == "template-disk" {
-				continue
-			}
-		}
-		return false, false, nil
-	}
-	return true, len(entries) == 0, nil
 }
 
 // Drain refuses new jobs without interrupting accepted jobs.
@@ -529,7 +486,7 @@ func (b *BuilderServer) build(ctx context.Context, req BuildRequest, logf func(s
 	}
 	defer jobs.Close()
 	defer lock.Close()
-	if err := lockBuilderJob(ctx, lock); err != nil {
+	if err := lockWorkspaceShared(ctx, lock); err != nil {
 		return BundleManifest{}, fmt.Errorf("take builder workspace lease: %w", err)
 	}
 	name := req.BuildID + "-" + rand.Text()
