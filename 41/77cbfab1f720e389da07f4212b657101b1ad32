@@ -1,0 +1,16 @@
+validation/http-publication/owner.py
+  h_80542e13e8372a 1650-1653
+validation/http-publication/test_owner.py
+  h_80542e13e8372a 824-826,1578-1606
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4177cbfab1f720e389da07f4212b657101b1ad32",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

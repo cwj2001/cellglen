@@ -1,0 +1,23 @@
+MERGE_POLICY.md
+  s_1693a6ab7de11f::t_d06246797b39b6 103-106
+internal/server/controller_http_test.go
+  s_1693a6ab7de11f::t_06464a3099bea9 245-263,350
+internal/server/routing_hardening_test.go
+  s_1693a6ab7de11f::t_f3fcd537f46f7d 214
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ed2a2b03d1818361d16c9f5e93bf1b94d88bf484",
+  "prompts": {},
+  "sessions": {
+    "s_1693a6ab7de11f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16176-72cf-7317-bcf8-7366fb6a432f",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

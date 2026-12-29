@@ -1,0 +1,21 @@
+validation/qualification/README.md
+  s_0a9554fa6c93f7::t_f6cd0168dbf8fb 182-198
+build/roadmap-p0p1-20261021/local-gate-summary.json
+  s_0a9554fa6c93f7::t_4f665f403be5d7 1-19
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4f2ef6e6b2515ba4fc60cfeb4a3ebfa6855b506c",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

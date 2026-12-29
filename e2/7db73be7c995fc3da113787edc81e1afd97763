@@ -1,0 +1,37 @@
+internal/nodeagent/suspension_native_lifetime_revision_test.go
+  s_cc3ba2fd86f657::t_2dd97f8f26a9f8 1-4,6,9-43,46-56,80-83,85-124,126-129,131-133,138-146,148-152,154-163,165-171,180,205-206,248-250
+  s_cc3ba2fd86f657::t_540743ec3a36cb 153,164,173-175,184-190
+  s_cc3ba2fd86f657::t_9d91ad4fef4e4a 5,7-8,44-45,57-79,84,125,130,134-137,147,172,176-179,181-183,191-204,207-247
+internal/nodeagent/suspension_native_remote_lifetime_test.go
+  s_cc3ba2fd86f657::t_263334c0b86ffa 300-311,325,331,338,347-349,365,371,380,389-391,396-401,405
+  s_cc3ba2fd86f657::t_8caed90a82a976 104-109,176,239-245,666-668,670-672,677-678,680-703
+  s_cc3ba2fd86f657::t_ba93ed6e77ba34 177,296-297,665,669,673-676,679
+internal/nodeagent/lifetime_global_revision_test.go
+  s_837df12442b21c::t_65581bf8315eb6 1-277
+internal/nodeagent/lifetime.go
+  s_837df12442b21c::t_2680c45c171ca9 490-493,628,870,877,879,1017,1019,1027
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e27db73be7c995fc3da113787edc81e1afd97763",
+  "prompts": {},
+  "sessions": {
+    "s_837df12442b21c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18f97-9e51-70af-bae7-812d9d75df97",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_cc3ba2fd86f657": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18fae-d16e-7639-ad45-bbf1b5a65c37",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

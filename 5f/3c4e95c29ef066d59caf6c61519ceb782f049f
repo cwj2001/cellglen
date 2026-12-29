@@ -1,0 +1,21 @@
+.gitleaks.toml
+  s_fdb61a8c3594c9::t_d5a39dc6d81a45 51-60
+scripts/test_scan_secrets.py
+  s_fdb61a8c3594c9::t_2fefe3fd7c69ac 310-341,344-356
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5f3c4e95c29ef066d59caf6c61519ceb782f049f",
+  "prompts": {},
+  "sessions": {
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

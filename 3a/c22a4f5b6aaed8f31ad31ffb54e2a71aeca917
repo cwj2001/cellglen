@@ -1,0 +1,19 @@
+ROADMAP.md
+  s_a89da1666f69a0::t_6e0100d40bffa4 11-12,18-26,68,70,72-74,78-80,83
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3ac22a4f5b6aaed8f31ad31ffb54e2a71aeca917",
+  "prompts": {},
+  "sessions": {
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

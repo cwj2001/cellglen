@@ -1,0 +1,34 @@
+internal/worker/resources_admission_test.go
+  s_776967299817c9::t_ca490deac2ba17 6,8,13-112
+  s_776967299817c9::t_058cf4cf4b0c81 113
+internal/server/controller_http_test.go
+  s_776967299817c9::t_30084f39777ee7 260,269
+internal/nodeagent/placement.go
+  s_776967299817c9::t_f0b6d40cff51cd 41-53,128-130,295,308
+docs/reference/configuration.md
+  s_776967299817c9::t_b9c3218544a477 265
+internal/nodeagent/catalog.go
+  s_776967299817c9::t_fd8ef1bd9166a8 16
+internal/worker/config_fields.go
+  s_776967299817c9::t_ee7554dbfe210c 27-32
+internal/worker/fc_engine.go
+  s_776967299817c9::t_77703c79ae516d 282
+internal/worker/resources.go
+  s_776967299817c9::t_37823c618232b4 42-44,107-112
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "413e186e826ba04ecd0408694f0f7c158678dd91",
+  "prompts": {},
+  "sessions": {
+    "s_776967299817c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bec1-cc79-72c9-a8bb-45694e777540",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

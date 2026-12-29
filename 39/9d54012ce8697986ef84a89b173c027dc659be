@@ -1,0 +1,69 @@
+internal/worker/fc_checkpoint_test.go
+  s_0d103944ead03a::t_55c306a86f0863 82,463-468,542-579
+  s_0d103944ead03a::t_0c0e016691d4c9 306-308,316-318,320,351,580-594,596
+  s_0d103944ead03a::t_f711b7f8ec0c18 4,7,11,14-15,181-305,309-315,319,321-350,352-462,469-541,595
+internal/worker/fc_checkpoint_archive.go
+  s_0d103944ead03a::t_1c7968cd84efa5 225
+  s_0d103944ead03a::t_65ba383d29309c 231
+  s_0d103944ead03a::t_8168052be7a4ec 165
+  s_0d103944ead03a::t_b2dfc8c2d89f50 242
+  s_0d103944ead03a::t_a77b441777ed68 203
+  s_0d103944ead03a::t_95e52c28b3c15d 239
+  s_0d103944ead03a::t_51dfd5ba723936 72
+  s_0d103944ead03a::t_e7b124eb58f6d7 206
+  s_0d103944ead03a::t_8e958841596d33 234
+  s_0d103944ead03a::t_98d4487cce6898 287
+  s_0d103944ead03a::t_17864b10023a56 179
+  s_0d103944ead03a::t_2b43141ba69eef 1-71,73-164,166-170,172-174,176-178,180-202,204-205,207-224,226-230,232-233,235-238,240-241,243-286,288-306,309-332,335-336
+  s_0d103944ead03a::t_443cda29e60767 175
+  s_0d103944ead03a::t_26a864911d6f1d 171
+  s_fdb61a8c3594c9::t_d0af03fedc0db6 307-308,333-334
+internal/worker/fc_checkpoint.go
+  s_0d103944ead03a::t_f756c86fba10bf 4,23-26,192-194,197-198,201-204,206,214-219,221,224,241-242,271-273,279-281,283
+docs/guides/checkpoints.md
+  s_0d103944ead03a::t_930156516688ef 33,307
+docs/operations/upgrades.md
+  s_0d103944ead03a::t_ce82ee9a05b15e 30
+docs/reference/api.md
+  s_0d103944ead03a::t_19615eeb410434 294
+docs/reference/compatibility.md
+  s_0d103944ead03a::t_54af5503e16612 55
+docs/reference/configuration.md
+  s_0d103944ead03a::t_e289a8a1d0f7f8 468-499
+internal/nodeagent/checkpoint_import.go
+  s_0d103944ead03a::t_fe6f214048aa1b 180-181
+internal/nodeagent/checkpoint_publish.go
+  s_0d103944ead03a::t_4e140eb45d0fd0 111-112
+internal/nodeagent/remote_suspension.go
+  s_0d103944ead03a::t_89478159812fa9 434-435
+operations/README.md
+  s_0d103944ead03a::t_f2b1d7ca7f3890 119
+operations/envd-version-contract.md
+  s_0d103944ead03a::t_cddaae3406abe1 57
+operations/placement-contract.md
+  s_0d103944ead03a::t_8cbf902b28f192 67
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "399d54012ce8697986ef84a89b173c027dc659be",
+  "prompts": {},
+  "sessions": {
+    "s_0d103944ead03a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1be37-8f59-7380-add8-cdb643eb065d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,81 @@
+SANDBOX_PLAN.md
+  s_cac23895a187fd::t_05e5a1ae05bf18 2693,3250,3268-3301,3639,3641,3830,3832-3978,3998,4012,4030
+.omp/skills/autonomous-advance/SKILL.md
+  s_cac23895a187fd::t_dd78ff79e6cada 1-26
+AGENTS.md
+  s_cac23895a187fd::t_bc37ad9a31a4e5 19,28-29,32-115
+MERGE_POLICY.md
+  s_cac23895a187fd::t_289660ee0c5671 11-12
+internal/server/routing_hardening_test.go
+  s_cac23895a187fd::t_e530e1c243b7a3 350-352
+operations/README.md
+  s_cac23895a187fd::t_44b878379fbf3a 145-273
+scripts/merge-gate.sh
+  s_cac23895a187fd::t_ef452810d34df9 16-17
+validation/checkpoint-backend/authority_test.go
+  s_cac23895a187fd::t_9decce66928926 1-77
+validation/checkpoint-backend/boundaries_test.go
+  s_cac23895a187fd::t_4163d6676ac947 1-347
+validation/checkpoint-backend/cmd/main.go
+  s_cac23895a187fd::t_dbf13b55f983c9 1-124
+validation/checkpoint-backend/config.go
+  s_cac23895a187fd::t_5adac35e91a1f1 1-201
+validation/checkpoint-backend/run.go
+  s_cac23895a187fd::t_e02b5298411b0d 1-932
+validation/checkpoint-backend/run_test.go
+  s_cac23895a187fd::t_f13fa6d333a93d 1-478
+validation/merge_gate.py
+  s_cac23895a187fd::t_286f2875c58da7 20-22
+validation/pki-renewal/certificates.go
+  s_cac23895a187fd::t_e28a336d99583e 1-90
+validation/pki-renewal/cleanup_test.go
+  s_cac23895a187fd::t_63118b09821fdf 1-167
+validation/pki-renewal/cmd/main.go
+  s_cac23895a187fd::t_c7efe9bfc079f3 1-37
+validation/pki-renewal/consumer.go
+  s_cac23895a187fd::t_ecf3d705946d4e 1-665
+validation/pki-renewal/consumer_test.go
+  s_cac23895a187fd::t_9fa1d94c624bdb 1-63
+validation/pki-renewal/gateway_test.go
+  s_cac23895a187fd::t_1befcec0c59f5b 1-171
+validation/sdk-command-contract/acceptance.mjs
+  s_cac23895a187fd::t_87e4e4225b0423 1-531
+validation/sdk-file-contract/consumer.mjs
+  s_cac23895a187fd::t_d158d9c06e6725 1-419
+validation/sdk-file-contract/contract.mjs
+  s_cac23895a187fd::t_078b056da27842 1-193
+validation/sdk-file-contract/contract.test.mjs
+  s_cac23895a187fd::t_11244d277ed6c0 1-280
+validation/sdk-file-contract/package.json
+  s_cac23895a187fd::t_101518e03e04bb 1-11
+validation/sdk-file-contract/source-evidence.json
+  s_cac23895a187fd::t_a1ae7f4651efca 1-61
+validation/sdk-interactions/run.mjs
+  s_cac23895a187fd::t_5a3dfab80cb487 1-243
+validation/sdk-interactions/run.test.mjs
+  s_cac23895a187fd::t_1b3929993c081c 1-136
+validation/sdk-pty-contract/acceptance.mjs
+  s_cac23895a187fd::t_9b6812338655f8 1-373
+validation/sdk-watch-contract/acceptance.mjs
+  s_cac23895a187fd::t_c64ae65f5c3156 1-432
+validation/sdk/package.json
+  s_cac23895a187fd::t_46c61beb93f09c 7-11
+validation/test_merge_gate.py
+  s_cac23895a187fd::t_26e046bbd30465 65-87,121-150
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d080f001f4ce9c7c99adea07ad8f9f36e3027aeb",
+  "prompts": {},
+  "sessions": {
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

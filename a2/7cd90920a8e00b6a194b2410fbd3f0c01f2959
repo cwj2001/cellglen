@@ -1,0 +1,21 @@
+validation/sdk-python/test_version_profile.py
+  s_52f217c9b03f86::t_b0d811f12c4220 39,41,44,46,48,285,324,327,330,334,338-340,342,344
+scripts/build-envd-rotation.sh
+  s_52f217c9b03f86::t_195dea93712099 59,67-69,71
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a27cd90920a8e00b6a194b2410fbd3f0c01f2959",
+  "prompts": {},
+  "sessions": {
+    "s_52f217c9b03f86": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17294-7ef3-75c2-bde2-3d24b44401cf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

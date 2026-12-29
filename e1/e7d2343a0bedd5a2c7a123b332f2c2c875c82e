@@ -1,0 +1,189 @@
+deploy/helm/cellglen/templates/node-agent-daemonset.yaml
+  s_a89da1666f69a0::t_8a3f1bd558dcd8 115
+docs/reference/cli.md
+  s_a89da1666f69a0::t_373c40d1485246 100
+docs/reference/limits.md
+  s_261dd8967ad929::t_a3b7d3ae8821c6 7,15-16,30,34
+internal/cli/help.go
+  s_a89da1666f69a0::t_c31d6ed1cec1c7 92,446,580
+internal/deploymentcheck/helm_chart_test.go
+  s_a89da1666f69a0::t_f66c09447375db 11,176,496-497
+internal/deploymentcheck/testdata/helm/v0.9.1-default-values.json.gz.b64
+  s_97ee2db0b3865b::t_c2d139fcaf1302 1-65
+internal/fctemplate/presets.go
+  s_88811dbf642a57::t_04c51cf5335089 29-30,48-51
+internal/nodeagent/balloon_reclaim.go
+  s_182a8a9e255f56::t_d542a15d9f5380 25,28-39,46-56,105-110,129,211-216
+internal/nodeagent/balloon_reclaim_test.go
+  s_a89da1666f69a0::t_c29c2cd20aafce 22,38-40,83-84,86-89,98,100-102,104-111,113-115,118,124-127,133-135,152,160-161,176,202,206-207,209,252-257,259-269,272,275-278,284,288,311-359,375,409,668,685,714
+internal/nodeagent/balloon_wiring_test.go
+  s_c902c054975650::t_4d1dd43cd4fd6b 10,48-49,53-54,191
+internal/nodeagent/executor_test.go
+  s_6044bdb07eaef0::t_74b4f38572a613 11,62,81
+internal/nodeagent/fencing_test.go
+  s_261dd8967ad929::t_c80bed344f00d9 230
+internal/nodeagent/fork_from_step.go
+  s_261dd8967ad929::t_36b0a710cd85dc 10,19-21,25-27,37-41,128-130,139-141,145
+internal/nodeagent/remote_suspension.go
+  s_261dd8967ad929::t_32c8823037c2de 707
+internal/nodeagent/rewind_engine.go
+  s_261dd8967ad929::t_f1e1d9ed6e989b 78,266-281,300-302
+internal/nodeagent/rewind_http.go
+  s_261dd8967ad929::t_4d2cd6747f22e4 15,102,106-108,201-204
+internal/nodeagent/rewind_wiring.go
+  s_261dd8967ad929::t_6ab118c7f0924e 392-398
+internal/nodeagent/rewind_wiring_test.go
+  s_261dd8967ad929::t_40e2ab1111b899 286-322
+internal/nodeagent/suspension.go
+  s_261dd8967ad929::t_170cde24a7ba4d 557-560,620-622,986
+internal/nodeagent/template_checkpoint_test.go
+  s_6044bdb07eaef0::t_355c0c53e61c6c 12,18,26-29,70
+internal/nodeagent/template_publication_test.go
+  s_b0848d1ab32edf::t_001a98c615260e 140-142,144,209,214
+internal/nodeagent/template_residency_test.go
+  s_b0848d1ab32edf::t_99f9b74972a9de 18,24,78,100
+internal/nodeagent/template_sync_test.go
+  s_9fc4436604d495::t_ccf0e661ba0be6 20,25-26,28,31,60,70-89,92-95,119,174-197,238,268,367,379-383,473,488,513,554-555,565-566,583-584,602,613,673-674,755,828,860,890
+internal/nodeagent/wire.go
+  s_261dd8967ad929::t_6ce9471ad7f429 357,398
+internal/observability/prometheus_red.go
+  s_9fc4436604d495::t_806a662029ef20 119-125
+internal/server/batch_api.go
+  s_261dd8967ad929::t_4016c2c269ed50 16,153,155,323-324
+internal/server/e2b_compat_test.go
+  s_261dd8967ad929::t_3705857a6abdc3 438-452,474-481
+internal/server/rewind_api.go
+  s_261dd8967ad929::t_61e33fbe4e4dc0 14,124-125
+internal/server/rewind_proxy.go
+  s_261dd8967ad929::t_d2a0b6393ba5aa 19,229-230
+internal/server/rewind_proxy_test.go
+  s_261dd8967ad929::t_652a0b23648afb 22,114-118,195
+internal/server/server.go
+  s_261dd8967ad929::t_6c6fb8b0c68b86 666-668,674-681,865-866,934-945
+internal/server/templates_durability_test.go
+  s_6044bdb07eaef0::t_01c19af83c61bb 17,42,101,124,138
+internal/server/templates_oci_test.go
+  s_9fc4436604d495::t_58bb75c8529c90 20,88,118
+internal/server/templates_v3_test.go
+  s_6044bdb07eaef0::t_0938f62f7be5dc 24,32,39-42,104,152,177,331,349,362,378
+internal/templatebuild/manager_test.go
+  s_a89da1666f69a0::t_54a928a3f62817 105
+internal/testtemplate/cache.go
+  s_9fc4436604d495::t_4394486b740f85 1-2,12,14-16,19-20,23-34,37-43,46-47,50-52,55-66,69-73,75-81,83-88,90,92-98,102-112,116-117,119-124,126-127,130,132-144,146,149-151,153-159,161-164,166-169,171-173,175-179,181-182,184-185,187-188,191-200,203-204,207-210,212-213,215,218-225,227-232,234-241,246-250,253-255,257-260,262,265-266,269-282,285-288,290,293-331
+internal/vmm/firecracker/uffd_linux.go
+  s_c902c054975650::t_00ad798a1c47e6 166,594,1384,1388,1391,1428
+internal/worker/fc_balloon_test.go
+  s_182a8a9e255f56::t_9be1dd22ef4a30 157,174-176,221-230,234-244,385,389-390,392,416-417,474-475
+internal/worker/fc_checkpoint_import.go
+  s_261dd8967ad929::t_990d20ee1f7baa 558
+internal/worker/fc_checkpoint_test.go
+  s_7327e041682dbd::t_cffc5006e855d8 7,68-127
+internal/worker/fc_diff_snapshot_test.go
+  s_261dd8967ad929::t_bbee7ed874fe99 1505-1541
+internal/worker/fc_uffd_linux.go
+  s_c902c054975650::t_cd3a6d7b93980a 42-44,806-809,822,1041,1043,1052
+internal/worker/fc_uffd_range_linux.go
+  s_9fc4436604d495::t_5b409fa99edff1 255-257
+internal/worker/fc_uffd_range_linux_test.go
+  s_a34738cb027976::t_f7e8c5495a46b4 10,46-60,91-98,146-151,233,283-288,327-328,331,439,525,1058,1083
+internal/worker/spec_selector_test.go
+  s_c902c054975650::t_7712c32d7c3a45 56-90,94-104,108,111,120-123,125-127
+validation/test_helm_chart.py
+  s_7327e041682dbd::t_9f246a92516df5 15,17,106-108,114,122-123,268,388,480-481,485-486,491-492,494,500-613,758-759,761-773,775,777-789,1145,1185,1231,1247,1265-1275,1465,1494-1502,1610,1650
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e1e7d2343a0bedd5a2c7a123b332f2c2c875c82e",
+  "prompts": {},
+  "sessions": {
+    "s_182a8a9e255f56": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2c0dd-cddf-77db-be0e-9268cc555a32",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_261dd8967ad929": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0338415a-ac51-44e8-9d27-04477dac9c4f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_6044bdb07eaef0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "eff5530c-0c81-4ca5-853a-c09381cfedd7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_7327e041682dbd": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "31490a07-4804-4184-bcdc-4fed27b66d1d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_88811dbf642a57": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2c0dd-cdb0-72ba-a483-77c74b846e4e",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_97ee2db0b3865b": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ce09ba56-6858-4432-a39a-79a146aa2476",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_9fc4436604d495": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "386e5508-1959-486d-8c39-873d1b111928",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a34738cb027976": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "1e5d1705-02eb-497b-b4ad-725ae6380322",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_b0848d1ab32edf": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2c0e2-494c-7512-a875-c67119db1585",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_c902c054975650": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2c0dd-cdc7-7259-a892-fc2f8aa84346",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
