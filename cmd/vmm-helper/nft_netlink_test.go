@@ -413,6 +413,92 @@ func TestGuestConnLimitLowering(t *testing.T) {
 	}
 }
 
+func TestGuestConnLimitOnlyExemptsAuthorizedGatewayServices(t *testing.T) {
+	cfg := brokerTestJailConfig()
+	cfg.Egress.Mode = egress.Allowlist
+	cfg.Egress.Rules = []egress.Rule{endpointRule("198.51.100.20", 443)}
+	cfg.Egress.DNSServers = []netip.Addr{netip.MustParseAddr("198.51.100.53")}
+	cfg.Egress.Infrastructure = append(cfg.Egress.Infrastructure,
+		endpointRule("172.30.0.1", 8443), endpointRule("127.0.0.1", 8443), endpointRule("198.51.100.21", 8443))
+	input := firecracker.NetworkRequest{
+		Request: egress.Request{Native: &egress.Selection{
+			Mode: egress.Allowlist, Rules: cfg.Egress.Rules, CredentialRoutes: []string{"github"},
+		}},
+		Storage: []firecracker.StorageEndpoint{{Address: "host", Port: 8443}, {Address: "198.51.100.21", Port: 8443}},
+	}
+	ports := []uint16{443, 19443}
+	baseline := compileNFTScenario(t, cfg, input, ports, 2)
+	cfg.NetworkConnLimit = &egress.ConnLimit{MaxConcurrentConns: 16, NewConnsPerSecond: 1}
+	limited := compileNFTScenario(t, cfg, input, ports, 2)
+	guest := func(s nftScenario) (guards, rules string) {
+		t.Helper()
+		_, chain, ok := strings.Cut(s.script(), " chain guest {\n")
+		if !ok {
+			t.Fatal("missing guest chain")
+		}
+		chain, _, _ = strings.Cut(chain, " chain prerouting {")
+		guards, rules, ok = strings.Cut(chain, connLimitInsertAfter)
+		if !ok {
+			t.Fatal("missing original-direction/publication mark guards")
+		}
+		return guards, rules
+	}
+	baseGuards, baseRules := guest(baseline)
+	guards, rules := guest(limited)
+	if guards != baseGuards || !strings.HasSuffix(rules, "  jump denied\n }\n") {
+		t.Fatal("connection exemptions bypassed guest validity checks or changed terminal deny")
+	}
+	local, external, ok := strings.Cut(rules, connLimitRateRule+connLimitCountRule)
+	if !ok {
+		t.Fatal("missing shared original-direction NEW packet/connection limits")
+	}
+	for _, dest := range []string{
+		"ip daddr 172.30.0.1/32 meta l4proto tcp tcp dport { 8443 }",
+		"ip daddr 172.30.0.1/32 meta l4proto tcp tcp dport { 53 }",
+		"ip daddr 172.30.0.1/32 meta l4proto udp udp dport { 53 }",
+		"ip daddr 172.30.0.1/32 meta l4proto tcp tcp dport { 443, 19443 }",
+	} {
+		if !strings.Contains(local, dest+" ct mark set ") {
+			t.Fatalf("local service is subject to tenant connection exhaustion: %s", dest)
+		}
+	}
+	for _, dest := range []string{
+		"ip daddr 198.51.100.20/32 meta l4proto tcp tcp dport { 443 }",
+		"ip daddr 198.51.100.21/32 meta l4proto tcp tcp dport { 8443 }",
+	} {
+		if !strings.Contains(external, dest+" ct mark set ") {
+			t.Fatalf("external destination bypasses a shared connection limit: %s", dest)
+		}
+	}
+	// The exemptions reorder existing exact grants. They must not add an
+	// allow, change a conntrack mark or audit identity, or add a counter table.
+	ruleLines := func(s string) []string {
+		lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+		slices.Sort(lines)
+		return lines
+	}
+	if !slices.Equal(ruleLines(baseRules), ruleLines(local+external)) ||
+		!slices.Equal(baseline.plan.Rules, limited.plan.Rules) {
+		t.Fatal("gateway exemption changed the allow rules or audit identities")
+	}
+	native, err := lowerNamespaceIRNetlink(limited.plan.IR, limited.nat)
+	nftRequire(t, err)
+	cli, err := parseNamespaceNFTScript(limited.script())
+	nftRequire(t, err)
+	if !reflect.DeepEqual(native, cli) || len(native.tables) != 3 || len(native.counters) != 3 {
+		t.Fatal("gateway exemptions changed namespace custody or diverged between backends")
+	}
+
+	// A direct external DNS grant, unlike a slot-local DNS proxy, is limited.
+	input.Request.Native.CredentialRoutes = nil
+	direct := compileNFTScenario(t, cfg, input, nil, 2)
+	_, rules = guest(direct)
+	_, external, ok = strings.Cut(rules, connLimitCountRule)
+	if !ok || !strings.Contains(external, "ip daddr 198.51.100.53/32 meta l4proto udp udp dport { 53 } ct mark set ") {
+		t.Fatal("direct external DNS bypassed the tenant connection budget")
+	}
+}
+
 func TestGuestConnLimitParserRejectsInvalidRules(t *testing.T) {
 	valid := connLimitNFTScenario(t, &egress.ConnLimit{MaxConcurrentConns: 16, NewConnsPerSecond: 1}, true).script()
 	_, err := parseNamespaceNFTScript(valid)

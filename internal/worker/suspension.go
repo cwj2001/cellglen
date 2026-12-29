@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -90,8 +91,9 @@ func suspensionIdentityDigest(i core.Instance, expiry time.Time) string {
 		Ports                              []core.PortMapping
 		CPU, Memory, Disk                  int
 		Created                            time.Time
-		Expires                            time.Time `json:",omitzero"`
-	}{i.Owner, i.ID, i.StorageBindingID, i.StorageMode, i.TemplateID, i.AccessToken, i.Ports, i.CPUCount, i.MemoryMB, i.DiskSizeMB, i.CreatedAt.UTC(), expiry}
+		Expires                            time.Time        `json:",omitzero"`
+		QoS                                *qos.WorkloadQoS `json:"qos,omitempty"`
+	}{i.Owner, i.ID, i.StorageBindingID, i.StorageMode, i.TemplateID, i.AccessToken, i.Ports, i.CPUCount, i.MemoryMB, i.DiskSizeMB, i.CreatedAt.UTC(), expiry, i.QoS}
 	b, _ := json.Marshal(identity)
 	return digestBytes(b)
 }
@@ -99,7 +101,7 @@ func suspensionIdentityDigest(i core.Instance, expiry time.Time) string {
 // Authenticate the original scalar witness before promoting an explicit write.
 // An envd-only identity can never authorize a larger current allocation.
 func suspensionIdentityV1(i core.Instance) (string, bool) {
-	if len(i.Ports) != 1 || i.Ports[0].GuestPort != core.EnvdPort || i.Ports[0].HostPort == 0 {
+	if i.QoS != nil || len(i.Ports) != 1 || i.Ports[0].GuestPort != core.EnvdPort || i.Ports[0].HostPort == 0 {
 		return "", false
 	}
 	identity := struct {

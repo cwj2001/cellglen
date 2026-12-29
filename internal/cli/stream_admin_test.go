@@ -16,6 +16,8 @@ import (
 const (
 	adminDeclaration = `{"schemaVersion":1,"clusterId":"cluster-ops","scope":{"kind":"canary","selector":{"tier":"trial"}},"dataPlane":{"publicAppPorts":[]}}`
 	adminUnscoped    = `{"schemaVersion":1,"clusterId":"cluster-ops","dataPlane":{"publicAppPorts":[]},"governance":{"burstPressure":{"softRatePerSec":0.0100}}}`
+	adminQoS         = `{"schemaVersion":1,"clusterId":"cluster-ops","scope":{"kind":"cluster"},"governance":{"templateQoS":[{"templateId":"foo-dir","qos":{"driveRateLimit":{"opsPerSec":50}}},{"templateId":"bar.v1","qos":{"networkRateLimit":{"tx":{"bytesPerSec":1048576}}}}]}}`
+	adminQoSClear    = `{"schemaVersion":1,"clusterId":"cluster-ops","scope":{"kind":"cluster"},"governance":{"templateQoS":[]}}`
 	adminHistory     = `{"revisions":[{"revision":9,"parentRevision":2,"issuedAt":"2026-12-01T00:00:00Z","scope":{"kind":"canary","selector":{"stage":"trial","region":"west"}},"digest":"revision-digest\u001b[2J"}],"nodes":{"worker-z":{"revision":9,"status":"rejected_lkg","reason":"node_validation","appliedRevision":2},"worker-a":{"revision":9,"status":"applied","appliedRevision":9}}}`
 	adminLeak        = "never-print-this-fixture"
 )
@@ -100,6 +102,11 @@ func TestStreamAdminCLIRequestsAndOutput(t *testing.T) {
 			[]string{"policy", "publish", "--file", file}, []string{`"command":"policy publish"`, `"httpStatus":201`, `"data":{"revision":9007199254740993,"effectiveDigest":"effective-digest"}`}},
 		{"publish-stdin-with-operator", "operator", "table", adminDeclaration, "POST", "/internal/admin/policy", adminDeclaration, true,
 			[]string{"policy", "publish", "--file", "-"}, []string{"REVISION", "EFFECTIVE DIGEST", "9007199254740993", "effective-digest"}},
+		{"publish-template-qos", "management", "json", adminQoS, "POST", "/internal/admin/policy", adminQoS, false,
+			[]string{"policy", "publish", "--file", "-"}, []string{`"httpStatus":201`}},
+		{"publish-template-qos-clear", "management", "json", adminQoSClear, "POST", "/internal/admin/policy",
+			`{"clusterId":"cluster-ops","governance":{"templateQoS":[]},"schemaVersion":1,"scope":{"kind":"canary","selector":{"tier":"trial"}}}`, false,
+			[]string{"policy", "publish", "--file", "-", "--scope", "canary", "--selector", "tier=trial"}, []string{`"httpStatus":201`}},
 		{"publish-node-override", "operator", "table", adminDeclaration, "POST", "/internal/admin/policy",
 			`{"clusterId":"cluster-ops","dataPlane":{"publicAppPorts":[]},"schemaVersion":1,"scope":{"kind":"node","nodeId":"worker-a"}}`, true,
 			[]string{"policy", "publish", "--file", "-", "--scope", "node", "--node-id", "worker-a"}, []string{"EFFECTIVE DIGEST"}},
@@ -233,6 +240,9 @@ func TestStreamAdminCLIValidatesBeforeHTTPSAndHelpIsOffline(t *testing.T) {
 		strings.Replace(adminDeclaration, `"scope":`, `"scope":null,"scope":`, 1),
 		strings.Replace(adminDeclaration, `"schemaVersion"`, `"SchemaVersion"`, 1),
 		strings.Replace(adminDeclaration, `"publicAppPorts":[]`, `"storageBindings":[{"ID":"binding"}]`, 1),
+		strings.Replace(adminQoS, `"templateId"`, `"TemplateId"`, 1),
+		strings.Replace(adminQoS, `"qos"`, `"QoS"`, 1),
+		strings.Replace(adminQoS, `"opsPerSec"`, `"OpsPerSec"`, 1),
 		strings.Replace(adminDeclaration, `"publicAppPorts":[]`, `"secret":"`+adminLeak+`"`, 1),
 		strings.Replace(adminDeclaration, `"schemaVersion":1`, `"schemaVersion":1,"parentRevision":1`, 1),
 		strings.Replace(adminDeclaration, `"schemaVersion":1`, `"schemaVersion":1,"rollbackToRevision":1`, 1),

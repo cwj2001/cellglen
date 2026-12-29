@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/netip"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/configjson"
 )
 
 const (
@@ -214,11 +216,22 @@ func (c Captured) HasBroker() bool {
 }
 
 // ConnLimit bounds original-direction NEW packets and concurrent connections
-// in one guest filter generation. It is host policy, not a workload grant.
+// in one guest filter generation. It does not grant any network access.
 type ConnLimit struct {
 	MaxConcurrentConns uint32 `json:"maxConcurrentConns,omitempty"`
 	NewConnsPerSecond  uint32 `json:"newConnsPerSecond,omitempty"`
 	NewConnsBurst      uint32 `json:"newConnsBurst,omitempty"`
+}
+
+func (l *ConnLimit) UnmarshalJSON(data []byte) error {
+	var v ConnLimit
+	if err := configjson.DecodeFields(data, map[string]any{
+		"maxConcurrentConns": &v.MaxConcurrentConns, "newConnsPerSecond": &v.NewConnsPerSecond, "newConnsBurst": &v.NewConnsBurst,
+	}); err != nil {
+		return err
+	}
+	*l = v
+	return nil
 }
 
 // Validate checks an explicitly declared limit, before resolving its burst.
@@ -248,6 +261,28 @@ func (l *ConnLimit) Normalize() *ConnLimit {
 		normalized.NewConnsBurst = min(20_000, max(32, 2*normalized.NewConnsPerSecond))
 	}
 	return &normalized
+}
+
+// ClampConnLimit intersects validated limits. Resolve each declared rate's
+// burst before intersecting: an inherited burst can be below the default 32.
+func ClampConnLimit(ceiling, req *ConnLimit) *ConnLimit {
+	c, r := ceiling.Normalize(), req.Normalize()
+	if c == nil {
+		return r
+	}
+	if r == nil {
+		return c
+	}
+	if c.MaxConcurrentConns != 0 && (r.MaxConcurrentConns == 0 || c.MaxConcurrentConns < r.MaxConcurrentConns) {
+		r.MaxConcurrentConns = c.MaxConcurrentConns
+	}
+	if r.NewConnsPerSecond == 0 {
+		r.NewConnsPerSecond, r.NewConnsBurst = c.NewConnsPerSecond, c.NewConnsBurst
+	} else if c.NewConnsPerSecond != 0 {
+		r.NewConnsPerSecond = min(c.NewConnsPerSecond, r.NewConnsPerSecond)
+		r.NewConnsBurst = min(c.NewConnsBurst, r.NewConnsBurst)
+	}
+	return r
 }
 
 // EqualConnLimit compares effective limits, not their declaration syntax.

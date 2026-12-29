@@ -13,6 +13,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -127,6 +128,11 @@ func TestLocalInstancesOwnCatalogFields(t *testing.T) {
 	i := insertCacheBinding(t, j, "a")
 	i.Metadata = map[string]string{"label": "original"}
 	i.EnvVars = map[string]string{"PRIVATE": "value"}
+	i.QoS = &qos.WorkloadQoS{
+		DriveRateLimit:   &qos.TokenBucketLimit{OpsPerSec: 100},
+		NetworkRateLimit: &qos.NetworkRateLimitConfig{RX: &qos.TokenBucketLimit{BytesPerSec: 1 << 20}},
+		NetworkConnLimit: &egress.ConnLimit{NewConnsPerSecond: 5},
+	}
 	req, err := egress.DecodeRequest([]byte(`{"egress":{"mode":"allowlist","rules":[{"cidr":"203.0.113.0/24","protocol":"tcp","ports":[[443,443]]}]}}`))
 	mustOK(t, err)
 	i.Egress, err = egress.Resolve(egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Allow}, req)
@@ -151,6 +157,10 @@ func TestLocalInstancesOwnCatalogFields(t *testing.T) {
 		first.Egress.Effective[0].Ports[0][0]++
 		first.Egress.Request.Native.Rules[0].Ports[0][1]++
 		first.Egress.Request.Native.Mode = egress.Deny
+		first.QoS.DriveRateLimit.OpsPerSec++
+		first.QoS.NetworkRateLimit.RX.BytesPerSec++
+		first.QoS.NetworkConnLimit.NewConnsPerSecond++
+		first.QoS.NetworkRateLimit = nil
 		close(changed)
 	}()
 	concurrent := read()
@@ -158,6 +168,9 @@ func TestLocalInstancesOwnCatalogFields(t *testing.T) {
 	for _, got := range []core.Instance{concurrent, read()} {
 		if got.Metadata["label"] != "original" || got.Ports[0] != i.Ports[0] || egress.ValidateCaptured(got.Egress) != nil {
 			t.Fatal("mutating a local result corrupted the cached instance")
+		}
+		if !sameQoSOverride(got.QoS, i.QoS) {
+			t.Fatalf("mutating a local result corrupted the cached QoS: %+v", got.QoS)
 		}
 	}
 }

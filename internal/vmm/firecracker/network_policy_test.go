@@ -155,6 +155,40 @@ func TestTypedNetworkRequestAndPlanCodecs(t *testing.T) {
 	}
 }
 
+func TestNetworkPlanRequestedConnLimitStrictAndUnresolved(t *testing.T) {
+	policy := policyCapture(t)
+	base, err := json.Marshal(NetworkPlan{Policy: policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := func(field string) []byte {
+		return []byte(strings.TrimSuffix(string(base), "}") + "," + field + "}")
+	}
+	request := egress.ConnLimit{MaxConcurrentConns: 128, NewConnsPerSecond: 7}
+	got, err := DecodeNetworkPlan(wire(`"requestedConnLimit":{"maxConcurrentConns":128,"newConnsPerSecond":7}`))
+	if err != nil || got.RequestedConnLimit == nil || *got.RequestedConnLimit != request {
+		t.Fatalf("requested limit was not preserved before clamping: %+v (%v)", got.RequestedConnLimit, err)
+	}
+	for _, bad := range []string{
+		`"requestedConnLimit":null`,
+		`"requestedConnLimit":{}`,
+		`"requestedConnLimit":[]`,
+		`"requestedConnLimit":{"newConnsPerSecond":7,"newConnsBurst":null}`,
+		`"requestedConnLimit":{"newConnsPerSecond":7,"newConnsPerSecond":8}`,
+		`"requestedConnLimit":{"newConnsPerSecond":7,"NewConnsBurst":1}`,
+		`"requestedConnLimit":{"newConnsPerSecond":7,"unknown":1}`,
+		`"requestedConnLimit":{"newConnsPerSecond":-1}`,
+		`"requestedConnLimit":{"newConnsPerSecond":10001}`,
+		`"requestedConnLimit":{"newConnsBurst":1}`,
+		`"requestedConnLimit":{"maxConcurrentConns":15}`,
+		`"requestedConnLimit":{"maxConcurrentConns":16},"requestedConnLimit":{"maxConcurrentConns":32}`,
+	} {
+		if _, err := DecodeNetworkPlan(wire(bad)); err == nil {
+			t.Errorf("accepted malformed requested connection limit: %s", bad)
+		}
+	}
+}
+
 func TestNetworkPlanPublicationReplacement(t *testing.T) {
 	p := NetworkPlan{Policy: policyCapture(t), PublishedTCP: []uint16{49983, 80, 80},
 		PublishedTCPRanges: []egress.PortRange{{65535, 65535}, {1, 3000}, {3000, 65534}}}

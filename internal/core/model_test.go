@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/cwj2001/cellglen/internal/qos"
 )
 
 func TestPublicRecordsNeverSerializeExecutionOwner(t *testing.T) {
 	owner := ExecutionOwner{NodeID: "private-node", Incarnation: "private-incarnation", Generation: 7}
 	for _, record := range []any{
-		Instance{ID: "sandbox", StorageBindingID: "private-binding", Owner: owner, Ports: []PortMapping{{GuestPort: EnvdPort, HostPort: 55123}}, AccessToken: "private-token", EnvVars: map[string]string{"PRIVATE": "private-value"}},
+		Instance{ID: "sandbox", StorageBindingID: "private-binding", Owner: owner, Ports: []PortMapping{{GuestPort: EnvdPort, HostPort: 55123}}, AccessToken: "private-token", EnvVars: map[string]string{"PRIVATE": "private-value"}, QoS: &qos.WorkloadQoS{DriveRateLimit: &qos.TokenBucketLimit{OpsPerSec: 55123}}},
 		Snapshot{ID: "snapshot", StorageBindingID: "private-binding", Owner: owner, EngineRef: "private-ref", AccessToken: "private-token", Endpoint: "private-endpoint", Bucket: "private-bucket"},
 	} {
 		data, err := json.Marshal(record)

@@ -601,7 +601,8 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 	}
 	s := state{ID: id, Index: n, Policy: &input.Policy, Restore: input.Restore, HostStoragePorts: locals, CredentialBrokerPorts: brokerPorts,
 		PublishedTCP: published, PublishedTCPRanges: input.PublishedTCPRanges, EgressAudit: new(h.config.AuditSettings()),
-		Receipt: firecracker.NetworkReceipt{Version: 1, Birth: rand.Text(), BootID: h.bootID, PolicyDigest: input.Policy.Digest, CompilerVersion: plan.CompilerVersion, Generation: 1}}
+		RequestedConnLimit: input.RequestedConnLimit,
+		Receipt:            firecracker.NetworkReceipt{Version: 1, Birth: rand.Text(), BootID: h.bootID, PolicyDigest: input.Policy.Digest, CompilerVersion: plan.CompilerVersion, Generation: 1}}
 	s.recordNetworkPlan(plan)
 	if useWarm {
 		s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode = warm.nsDev, warm.nsIno
@@ -673,6 +674,9 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 // updateNet always advances the receipt. A full filter replacement revokes
 // outbound flows and DNS grants; publishing ports alone must not reset them.
 func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, out io.Writer) error {
+	if input.RequestedConnLimit != nil {
+		return errors.New("network update cannot change requested connection limits")
+	}
 	if t := h.telemetry; t != nil {
 		t.netUpdate.Add(1)
 	}
@@ -728,35 +732,44 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	input.CredentialBrokerPorts = brokerPorts
 	intent := &networkUpdateIntent{Input: input, Marker: "update_" + rand.Text(), Native: native}
 	cfg := s.withInstalledAudit(h.config)
+	effConn := egress.ClampConnLimit(cfg.NetworkConnLimit, s.RequestedConnLimit)
 	if !publishing {
 		// Reapplying the same egress policy can rotate the guest budget or
 		// resize its timeout sets without changing the workload grants.
-		intent.UpdateConnLimit = !egress.EqualConnLimit(s.ConnLimit, cfg.NetworkConnLimit)
+		intent.UpdateConnLimit = !egress.EqualConnLimit(s.ConnLimit, effConn)
 		if len(installed.DomainSets) != 0 {
 			intent.ResizeDomainSets = installed.DomainSets[0].MaxSize != cmp.Or(cfg.MaxDomainSetElements, egress.MaxDomainSetElements)
 		}
 	}
-	next := intent.nextState(s)
-	publicationOnly := next.Receipt.EgressGeneration != 0
+	publicationOnly := intent.publicationOnly(s)
+	generation := s.Receipt.Generation + 1
+	cfg.NetworkConnLimit = effConn
 	if publicationOnly {
 		// The guest chain, including its stateful limits, stays installed.
 		cfg.NetworkConnLimit = s.ConnLimit
+		generation = s.Receipt.FilterGeneration()
 		if len(installed.DomainSets) != 0 {
 			// Only the verified plan distinguishes legacy 32- and 256-entry sets.
 			cfg.MaxDomainSetElements = installed.DomainSets[0].MaxSize
 		}
 	}
-	plan, err := compileNetworkForGen(cfg, n, input, inventory, input.PublishedTCP, next.Receipt.FilterGeneration())
+	plan, err := compileNetworkForGen(cfg, n, input, inventory, input.PublishedTCP, generation)
 	if err != nil {
 		return err
+	}
+	if publicationOnly && installed.IR.Guest.LegacyConnLimit {
+		ir := *plan.IR
+		ir.Guest.LegacyConnLimit = true
+		plan = ir.ToRulesetPlan()
 	}
 	nat, err := buildNamespaceNATIR(plan, host, peer, input.PublishedTCP, s.HostStoragePorts, brokerPorts, input.Policy)
 	if err != nil {
 		return err
 	}
-	next.recordNetworkPlan(plan)
-	intent.PlanDigest, intent.MaxDomainSetElements = plan.Digest, next.MaxDomainSetElements
-	intent.ConnLimit = next.ConnLimit
+	intent.PlanDigest, intent.ConnLimit = plan.Digest, plan.ConnLimit
+	if len(plan.DomainSets) != 0 {
+		intent.MaxDomainSetElements = plan.DomainSets[0].MaxSize
+	}
 	intent.Revision, err = h.slotNFTRevision(n, "")
 	if err != nil {
 		return err
@@ -772,6 +785,7 @@ func (h *authority) updateNet(id string, n int, input firecracker.NetworkPlan, o
 	if err := h.updateSlotNS(n, update, native); err != nil {
 		return err
 	}
+	next := intent.nextState(s)
 	return h.issueNetworkReceipt(&next, out, namespaceProjection{})
 }
 

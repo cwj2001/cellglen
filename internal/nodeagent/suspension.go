@@ -973,7 +973,7 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 				if restore.Err() != nil || a.selfFenced.Load() {
 					return unknown()
 				}
-				if err = backend.RestoreSuspended(restore, i, storage, s, intent); err != nil {
+				if err = backend.RestoreSuspended(a.withLaunchQoS(restore, i), i, storage, s, intent); err != nil {
 					if worker.IsIndeterminateCustody(err) {
 						return a.fenceInPlaceRestore(i)
 					}

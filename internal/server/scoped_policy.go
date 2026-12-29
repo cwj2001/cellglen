@@ -45,10 +45,13 @@ func (s *Server) scopedAdmissions(snap *policySnapshot, cluster controlstreams.P
 	}
 	for _, n := range s.router.nodes() {
 		id := n.config.ID
-		effective := s.policyForLabels(snap, id, snap.canaries[id].labels)
-		// Routes are replaced as a unit and have already been compiled at
-		// ingress. Never reparse a megabyte of PEM for each matching node.
+		effective := s.policyView(snap, id, snap.canaries[id].labels)
+		// These lists are replaced as units and checked at ingress. Keep
+		// controller admission focused on the remaining merged constraints.
 		effective.EgressBrokerRoutes = nil
+		if effective.Governance != nil {
+			effective.Governance.TemplateQoS = nil
+		}
 		if err := controlstreams.ValidatePolicy(effective); err != nil {
 			return nil, err
 		}

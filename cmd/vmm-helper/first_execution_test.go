@@ -20,9 +20,12 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
+
+const resetLimiter = `{"bandwidth":{"refill_time":0,"size":0},"ops":{"refill_time":0,"size":0}}`
 
 func TestAirGappedFirecrackerFirstExecution(t *testing.T) {
 	c := networkConfig()
@@ -33,8 +36,8 @@ func TestAirGappedFirecrackerFirstExecution(t *testing.T) {
 		want                []string
 	}{
 		{"cold", "", "", false, []string{"PUT /machine-config", "PUT /boot-source", "PUT /drives/rootfs", "PUT /entropy", "PUT /drives/vol0", "PUT /drives/vol1", "PUT /vsock", "PUT /actions"}},
-		{"load", "File", "/restore/snapshot.mem", false, []string{"PUT /snapshot/load", "PATCH /drives/vol0"}},
-		{"load", "Uffd", "/run/uffd.sock", true, []string{"PUT /snapshot/load", "PATCH /drives/vol0"}},
+		{"load", "File", "/restore/snapshot.mem", false, []string{"PUT /snapshot/load", "PATCH /drives/rootfs", "PATCH /drives/vol0", "PATCH /drives/vol1"}},
+		{"load", "Uffd", "/run/uffd.sock", true, []string{"PUT /snapshot/load", "PATCH /drives/rootfs", "PATCH /drives/vol0", "PATCH /drives/vol1"}},
 	} {
 		t.Run(tc.mode+tc.backend, func(t *testing.T) {
 			slot := state{ID: "owned", Index: 1, AirGapped: true, UFFD: tc.uffd, SpawnConfiguration: firecracker.SpawnConfiguration{
@@ -64,8 +67,9 @@ func TestAirGappedFirecrackerFirstExecution(t *testing.T) {
 					if err != nil || string(payload) != `{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}` {
 						t.Errorf("cold vsock: %s (%v)", payload, err)
 					}
-				case path == "/drives/vol0" && method == "PATCH":
-					if !reflect.DeepEqual(body, map[string]string{"drive_id": "vol0", "path_on_host": "/attachments/vol0"}) {
+				case method == "PATCH":
+					assertMonitorJSON(t, body.(map[string]any)["rate_limiter"], resetLimiter)
+					if path == "/drives/vol0" && body.(map[string]any)["path_on_host"] != "/attachments/vol0" {
 						t.Errorf("unexpected restored volume: %v", body)
 					}
 				case path == "/drives/vol0" || path == "/drives/vol1":
@@ -320,8 +324,12 @@ func TestSharedFSFirstExecutionKeepsRestoredDevicePaused(t *testing.T) {
 				})
 				uffdMust(t, err)
 				if mode == "load" {
-					if want := []string{"PUT /snapshot/load"}; !reflect.DeepEqual(requests, want) {
-						t.Fatalf("restored devices were reconfigured, or guest was resumed: %v", requests)
+					want := []string{"PUT /snapshot/load", "PATCH /drives/rootfs"}
+					if !airGapped {
+						want = append(want, "PATCH /network-interfaces/eth0")
+					}
+					if !reflect.DeepEqual(requests, want) {
+						t.Fatalf("expected limiter resets without resume: %v", requests)
 					}
 				} else if len(requests) < 2 || !reflect.DeepEqual(requests[len(requests)-2:], []string{"PUT /vsock", "PUT /actions"}) {
 					t.Fatalf("cold guest started without a slot-specific vsock: %v", requests)
@@ -341,6 +349,7 @@ func TestRootFirstExecutionOptionalDevices(t *testing.T) {
 	drives := []string{"/host/base", "/host/tools"}
 	vsock := &firecracker.VsockConfig{GuestCID: 3, UDSPath: "/vsock/custom.sock", VsockID: "envd"}
 	cold := []string{"/machine-config", "/boot-source", "/drives/rootfs", "/network-interfaces/eth0", "/entropy", "/drives/vol0"}
+	load := []string{"/snapshot/load", "/drives/rootfs", "/drives/ro0", "/drives/ro1", "/network-interfaces/eth0", "/vm"}
 	for _, tc := range []struct {
 		name   string
 		load   bool
@@ -350,8 +359,8 @@ func TestRootFirstExecutionOptionalDevices(t *testing.T) {
 	}{
 		{"legacy", false, nil, nil, append(cold, "/balloon", "/actions")},
 		{"cold", false, drives, vsock, append(cold, "/drives/ro0", "/drives/ro1", "/balloon", "/vsock", "/actions")},
-		{"load", true, drives, nil, []string{"/snapshot/load"}},
-		{"load with vsock", true, drives, vsock, []string{"/snapshot/load"}},
+		{"load", true, drives, nil, load},
+		{"load with vsock", true, drives, vsock, load},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			slot := state{ID: "owned", Index: 1, Policy: &input.Policy, Restore: tc.load}
@@ -366,10 +375,16 @@ func TestRootFirstExecutionOptionalDevices(t *testing.T) {
 			slot.SpawnConfiguration = cfg
 			var paths []string
 			err := executeFirstGuest(t.Context(), c, slot, mode, inventory, func(_ context.Context, method, path string, body any) error {
+				paths = append(paths, path)
+				if tc.load && path != "/snapshot/load" {
+					if method != "PATCH" {
+						t.Fatalf("unexpected restore request: %s %s", method, path)
+					}
+					return nil
+				}
 				if method != "PUT" {
 					t.Fatalf("unexpected request: %s %s", method, path)
 				}
-				paths = append(paths, path)
 				switch path {
 				case "/drives/ro0", "/drives/ro1":
 					id := path[len("/drives/"):]
@@ -383,7 +398,7 @@ func TestRootFirstExecutionOptionalDevices(t *testing.T) {
 						t.Errorf("PUT /vsock = %s: %v", raw, err)
 					}
 				case "/snapshot/load":
-					assertSnapshotLoad(t, body, "File", "/restore/snapshot.mem", true)
+					assertSnapshotLoad(t, body, "File", "/restore/snapshot.mem")
 				}
 				return nil
 			})
@@ -394,13 +409,13 @@ func TestRootFirstExecutionOptionalDevices(t *testing.T) {
 	}
 }
 
-func assertSnapshotLoad(t *testing.T, body any, backend, path string, resume bool) {
+func assertSnapshotLoad(t *testing.T, body any, backend, path string) {
 	t.Helper()
 	want := map[string]any{
 		"snapshot_path":     "/restore/snapshot.state",
 		"mem_backend":       map[string]string{"backend_type": backend, "backend_path": path},
 		"track_dirty_pages": true,
-		"resume_vm":         resume,
+		"resume_vm":         false,
 		"network_overrides": []map[string]string{{"iface_id": "eth0", "host_dev_name": "tap0"}},
 	}
 	if !reflect.DeepEqual(body, want) {
@@ -421,22 +436,19 @@ func TestRootRestoreReplacesVolumeImagesBeforeResume(t *testing.T) {
 	}}, firecracker.RunIdentity{PID: 123})
 	rejected := errors.New("drive rejected")
 	for _, fail := range []bool{false, true} {
-		want := []string{"PUT /snapshot/load", "PATCH /drives/vol0", "PATCH /drives/vol2"}
+		want := []string{"PUT /snapshot/load", "PATCH /drives/rootfs", "PATCH /drives/vol0", "PATCH /drives/vol1", "PATCH /drives/vol2"}
 		if !fail {
-			want = append(want, "PATCH /vm")
+			want = append(want, "PATCH /network-interfaces/eth0", "PATCH /vm")
 		}
 		var requests []string
 		err := executeFirstGuest(t.Context(), c, slot, "load", inventory, func(_ context.Context, method, path string, body any) error {
 			requests = append(requests, method+" "+path)
 			switch path {
 			case "/snapshot/load":
-				assertSnapshotLoad(t, body, "File", "/restore/snapshot.mem", false)
+				assertSnapshotLoad(t, body, "File", "/restore/snapshot.mem")
 			case "/drives/vol0", "/drives/vol2":
 				id := path[len("/drives/"):]
-				expected := map[string]string{"drive_id": id, "path_on_host": "/attachments/" + id}
-				if !reflect.DeepEqual(body, expected) {
-					t.Errorf("%s: got %v, want %v", path, body, expected)
-				}
+				assertMonitorJSON(t, body, `{"drive_id":"`+id+`","path_on_host":"/attachments/`+id+`","rate_limiter":`+resetLimiter+`}`)
 				if fail && id == "vol2" {
 					return rejected
 				}
@@ -543,21 +555,17 @@ func TestFirstExecutionRestoreDeviceRateLimits(t *testing.T) {
 	for _, tc := range []struct {
 		name, backend, path string
 		drive, sparse       bool
-		sharedFS, resume    bool
-		withTX              bool
-		wantDriveIDs        []string
+		sharedFS, withTX    bool
 		wantNIC             string
 	}{
-		{name: "File legacy", backend: "File", path: "/restore/snapshot.mem", resume: true},
+		{name: "File legacy", backend: "File", path: "/restore/snapshot.mem"},
 		{name: "File network only", backend: "File", path: "/restore/snapshot.mem", wantNIC: rxPatch + "," + resetTX},
-		{name: "File network with legacy path switches", backend: "File", path: "/restore/snapshot.mem", sparse: true,
-			wantDriveIDs: []string{"vol0", "vol2"}, wantNIC: rxPatch + "," + resetTX},
-		{name: "UFFD drive only without occupied slots", backend: "Uffd", path: "/run/uffd.sock",
-			drive: true, wantDriveIDs: limitedDrives},
+		{name: "File network with path switches", backend: "File", path: "/restore/snapshot.mem", sparse: true, wantNIC: rxPatch + "," + resetTX},
+		{name: "UFFD drive only without occupied slots", backend: "Uffd", path: "/run/uffd.sock", drive: true},
 		{name: "UFFD network and drive", backend: "Uffd", path: "/run/uffd.sock",
-			drive: true, sparse: true, withTX: true, wantDriveIDs: limitedDrives, wantNIC: rxPatch + "," + txPatch},
+			drive: true, sparse: true, withTX: true, wantNIC: rxPatch + "," + txPatch},
 		{name: "SharedFS delegates resume", backend: "Uffd", path: "/run/uffd.sock",
-			drive: true, sparse: true, sharedFS: true, wantDriveIDs: limitedDrives, wantNIC: rxPatch + "," + resetTX},
+			drive: true, sparse: true, sharedFS: true, wantNIC: rxPatch + "," + resetTX},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := networkConfig()
@@ -586,20 +594,23 @@ func TestFirstExecutionRestoreDeviceRateLimits(t *testing.T) {
 
 			type patch struct{ path, body string }
 			var patches []patch
-			for _, id := range tc.wantDriveIDs {
+			for _, id := range limitedDrives {
 				body := fmt.Sprintf(`{"drive_id":%q`, id)
 				if tc.sparse && (id == "vol0" || id == "vol2") {
 					body += fmt.Sprintf(`,"path_on_host":"/attachments/%s"`, id)
 				}
 				if tc.drive {
 					body += "," + drivePatch
+				} else {
+					body += `,"rate_limiter":` + resetLimiter
 				}
 				patches = append(patches, patch{"/drives/" + id, body + "}"})
 			}
-			if tc.wantNIC != "" {
-				patches = append(patches, patch{"/network-interfaces/eth0", `{"iface_id":"eth0",` + tc.wantNIC + "}"})
+			if tc.wantNIC == "" {
+				tc.wantNIC = `"rx_rate_limiter":` + resetLimiter + "," + resetTX
 			}
-			if !tc.resume && !tc.sharedFS {
+			patches = append(patches, patch{"/network-interfaces/eth0", `{"iface_id":"eth0",` + tc.wantNIC + "}"})
+			if !tc.sharedFS {
 				patches = append(patches, patch{"/vm", `{"state":"Resumed"}`})
 			}
 			run := func(t *testing.T, rejectAt int) {
@@ -613,18 +624,13 @@ func TestFirstExecutionRestoreDeviceRateLimits(t *testing.T) {
 						if method != http.MethodPut || path != "/snapshot/load" {
 							t.Fatalf("restore started with %s %s", method, path)
 						}
-						assertSnapshotLoad(t, body, tc.backend, tc.path, tc.resume)
+						assertSnapshotLoad(t, body, tc.backend, tc.path)
 						return nil
 					}
 					if i >= len(patches) || method != http.MethodPatch || path != patches[i].path {
 						t.Fatalf("unexpected request %d: %s %s (expected sequence: %v)", i, method, path, patches)
 					}
 					assertMonitorJSON(t, body, patches[i].body)
-					if strings.HasPrefix(path, "/drives/") && !tc.drive {
-						if _, ok := body.(map[string]string); !ok {
-							t.Errorf("path-only update changed the legacy payload type to %T", body)
-						}
-					}
 					if i == rejectAt {
 						return rejected
 					}
@@ -639,10 +645,183 @@ func TestFirstExecutionRestoreDeviceRateLimits(t *testing.T) {
 				}
 			}
 			run(t, -1)
-			if tc.withTX {
+			if tc.withTX || !tc.drive && !tc.sparse {
 				for i, patch := range patches {
 					t.Run("reject "+patch.path, func(t *testing.T) { run(t, i) })
 				}
+			}
+		})
+	}
+}
+
+func TestDeviceRefillAcrossPolicySlotAndLiveVolume(t *testing.T) {
+	// Only the template requires fast I/O refill; only the host requires
+	// fast NIC refill. Both must survive a slower requested rate.
+	h, _ := slotNetworkFixture(t)
+	h.config = networkConfig()
+	h.config.NetworkRateLimit = &qos.NetworkRateLimitConfig{TX: &qos.TokenBucketLimit{BytesPerSec: 10 << 20}}
+	h.config.DriveRateLimit = &qos.TokenBucketLimit{OpsPerSec: 80, OpsBurst: 4}
+	effective := qos.Clamp(
+		qos.WorkloadQoS{DriveRateLimit: &qos.TokenBucketLimit{OpsPerSec: 100, OpsBurst: 8}},
+		qos.WorkloadQoS{DriveRateLimit: &qos.TokenBucketLimit{OpsPerSec: 59, OpsBurst: 2},
+			NetworkRateLimit: &qos.NetworkRateLimitConfig{TX: &qos.TokenBucketLimit{BytesPerSec: 2 << 20}}},
+	)
+	inventory := []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	input, err := prepareNetwork(h.config, 1, firecracker.NetworkRequest{}, inventory)
+	uffdMust(t, err)
+	s := state{ID: "vm", Index: 1, Policy: &input.Policy, SpawnConfiguration: firecracker.SpawnConfiguration{
+		DriveRateLimit: effective.DriveRateLimit, NetworkRateLimit: effective.NetworkRateLimit, VolumeSlots: 1,
+	}}
+	uffdMust(t, h.save(s))
+	s, err = h.load(1)
+	uffdMust(t, err)
+	const drive = `{"one_time_burst":2,"refill_time":100,"size":5}`
+	const tx = `{"refill_time":100,"size":209715}`
+	for _, mode := range []string{"cold", "load"} {
+		slot := s
+		if mode == "cold" {
+			slot.SpawnConfiguration.VCPUs, slot.SpawnConfiguration.MemoryMiB = 1, 64
+		} else {
+			slot.SnapshotID = "snap"
+		}
+		var devices []string
+		err := executeFirstGuest(t.Context(), h.config, slot, mode, inventory, func(_ context.Context, method, path string, body any) error {
+			switch path {
+			case "/drives/rootfs", "/drives/vol0":
+				assertMonitorJSON(t, body.(map[string]any)["rate_limiter"].(map[string]any)["ops"], drive)
+			case "/network-interfaces/eth0":
+				assertMonitorJSON(t, body.(map[string]any)["tx_rate_limiter"].(map[string]any)["bandwidth"], tx)
+			default:
+				return nil
+			}
+			devices = append(devices, method+" "+path)
+			return nil
+		})
+		uffdMust(t, err)
+		want := []string{"PUT /drives/rootfs", "PUT /network-interfaces/eth0", "PUT /drives/vol0"}
+		if mode == "load" {
+			want = []string{"PATCH /drives/rootfs", "PATCH /drives/vol0", "PATCH /network-interfaces/eth0"}
+		}
+		if !reflect.DeepEqual(devices, want) {
+			t.Fatalf("%s: devices = %v, want %v", mode, devices, want)
+		}
+	}
+	for _, path := range []string{"/stage", ""} {
+		if path == "" {
+			h.config.DriveRateLimit = &qos.TokenBucketLimit{OpsPerSec: 20}
+		}
+		var patched bool
+		err := switchVolume(s, 0, path, s.driveLimit(h.config), func(_ context.Context, _, _ string, body any) error {
+			patched = true
+			want := drive
+			if path == "" {
+				want = `{"refill_time":100,"size":2}`
+			}
+			assertMonitorJSON(t, body.(map[string]any)["rate_limiter"].(map[string]any)["ops"], want)
+			return nil
+		}, func(bool) error { return nil }, h.save)
+		uffdMust(t, err)
+		s, err = h.load(1)
+		uffdMust(t, err)
+		if !patched || volumeSlotOccupied(s.SpawnConfiguration.VolumePaths, 0) != (path != "") {
+			t.Fatalf("live switch to %q did not align drive and slot", path)
+		}
+	}
+}
+
+func TestBootPersistsDriveRefillAcrossLiveVolumePolicyReload(t *testing.T) {
+	fast := &qos.TokenBucketLimit{BytesPerSec: 10 << 20, OpsPerSec: 100}
+	lowered := &qos.TokenBucketLimit{BytesPerSec: 8 << 20, OpsPerSec: 80}
+	workload := &qos.TokenBucketLimit{BytesPerSec: 5 << 20, OpsPerSec: 50}
+	for _, tc := range []struct {
+		name                    string
+		initial, live, workload *qos.TokenBucketLimit
+		want                    string
+		rewind                  bool
+	}{
+		{"host and workload", fast, lowered, workload,
+			`{"bandwidth":{"refill_time":100,"size":524288},"ops":{"refill_time":100,"size":5}}`, true},
+		{"host only", fast, lowered, nil,
+			`{"bandwidth":{"refill_time":100,"size":838860},"ops":{"refill_time":100,"size":8}}`, false},
+		{"host removed", fast, nil, nil, resetLimiter, false},
+		{"bandwidth disabled at boot", &qos.TokenBucketLimit{OpsPerSec: 100}, lowered, nil,
+			`{"bandwidth":{"refill_time":1000,"size":8388608},"ops":{"refill_time":100,"size":8}}`, false},
+		{"ops disabled at boot", &qos.TokenBucketLimit{BytesPerSec: 10 << 20}, lowered, nil,
+			`{"bandwidth":{"refill_time":100,"size":838860},"ops":{"refill_time":1000,"size":80}}`, false},
+		{"ops disabled on reload", fast, &qos.TokenBucketLimit{BytesPerSec: 8 << 20}, nil,
+			`{"bandwidth":{"refill_time":100,"size":838860},"ops":{"refill_time":0,"size":0}}`, false},
+		{"bandwidth disabled on reload", fast, &qos.TokenBucketLimit{OpsPerSec: 80}, nil,
+			`{"bandwidth":{"refill_time":0,"size":0},"ops":{"refill_time":100,"size":8}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := slotNetworkFixture(t)
+			h.config = networkConfig()
+			h.config.DriveRateLimit = tc.initial
+			boot := func(s state, mode string) state {
+				t.Helper()
+				spec := spawnSpec{ID: s.ID, Index: s.Index, AirGapped: true, Configuration: firecracker.SpawnConfiguration{
+					VolumeSlots: 1, DriveRateLimit: tc.workload,
+					Vsock: &firecracker.VsockConfig{GuestCID: 3, UDSPath: firecracker.JailVsockSock},
+				}}
+				if mode == "cold" {
+					spec.Configuration.VCPUs, spec.Configuration.MemoryMiB = 1, 64
+				} else {
+					spec.Rewind, spec.Snapshot = true, "snap"
+				}
+				s.recordSpawn(spec, firecracker.RunIdentity{PID: 123, StartTicks: 456})
+				if s.ExecutionStarted || s.DriveFastRefillBytes || s.DriveFastRefillOps {
+					t.Fatal("spawn retained the previous execution's drive pacing")
+				}
+				var drive any
+				err := executeFirstGuest(t.Context(), h.config, s, mode, nil, func(_ context.Context, _, path string, body any) error {
+					if path == "/drives/vol0" {
+						drive = body.(map[string]any)["rate_limiter"]
+					}
+					return nil
+				})
+				uffdMust(t, err)
+				if mode == "cold" && tc.initial == fast {
+					want := `{"bandwidth":{"refill_time":100,"size":1048576},"ops":{"refill_time":100,"size":10}}`
+					if tc.workload != nil {
+						want = tc.want
+					}
+					assertMonitorJSON(t, drive, want)
+				}
+				s.recordBoot(h.config)
+				uffdMust(t, h.save(s))
+				s, err = h.load(s.Index)
+				uffdMust(t, err)
+				if !s.ExecutionStarted || !reflect.DeepEqual(s.SpawnConfiguration.DriveRateLimit, tc.workload) {
+					t.Fatalf("boot did not preserve the workload declaration: %+v", s.SpawnConfiguration.DriveRateLimit)
+				}
+				return s
+			}
+			attach := func(s state, want string) state {
+				t.Helper()
+				var patches int
+				err := switchVolume(s, 0, "/stage", s.driveLimit(h.config), func(_ context.Context, method, path string, body any) error {
+					patches++
+					args := body.(map[string]any)
+					if method != http.MethodPatch || path != "/drives/vol0" || args["path_on_host"] != firecracker.JailVolumeImage(0) {
+						t.Fatalf("unexpected live attach: %s %s %+v", method, path, args)
+					}
+					assertMonitorJSON(t, args["rate_limiter"], want)
+					return nil
+				}, func(bool) error { return nil }, h.save)
+				uffdMust(t, err)
+				s, err = h.load(s.Index)
+				uffdMust(t, err)
+				if patches != 1 || !volumeSlotOccupied(s.SpawnConfiguration.VolumePaths, 0) {
+					t.Fatalf("attach sent %d patches and recorded %v", patches, s.SpawnConfiguration.VolumePaths)
+				}
+				return s
+			}
+			s := boot(state{ID: "vm", Index: 1, AirGapped: true}, "cold")
+			h.config.DriveRateLimit = tc.live
+			s = attach(s, tc.want)
+			if tc.rewind {
+				s = boot(s, "load")
+				attach(s, `{"bandwidth":{"refill_time":1000,"size":5242880},"ops":{"refill_time":1000,"size":50}}`)
 			}
 		})
 	}
@@ -751,6 +930,9 @@ func TestAirGappedRestorePatchesBeforeVerificationAndSocketHandoff(t *testing.T)
 			if uid := owner(t, socket); uid != wantOwner || recorded.ExecutionStarted != success {
 				t.Fatalf("API socket owner = %d, execution started = %t; want %d and %t", uid, recorded.ExecutionStarted, wantOwner, success)
 			}
+			if recorded.DriveFastRefillOps != success || recorded.DriveFastRefillBytes {
+				t.Fatalf("recorded fast refill bytes=%t ops=%t, want bytes=false ops=%t", recorded.DriveFastRefillBytes, recorded.DriveFastRefillOps, success)
+			}
 		})
 	}
 }
@@ -781,7 +963,7 @@ func TestRootFirstExecutionRefusesCeilingNarrowedAfterSpawn(t *testing.T) {
 			wantPaths := []string{"/machine-config", "/boot-source", "/drives/rootfs", "/network-interfaces/eth0", "/entropy", "/actions"}
 			if mode == "load" {
 				slot.recordSpawn(spawnSpec{Snapshot: "root-recorded-capture", UFFD: tc.backend == "Uffd"}, firecracker.RunIdentity{PID: 123})
-				wantPaths = []string{"/snapshot/load"}
+				wantPaths = []string{"/snapshot/load", "/drives/rootfs", "/network-interfaces/eth0", "/vm"}
 			}
 			target := source
 			target.Egress = egress.Ceiling{Version: 1, Mode: egress.Deny}
@@ -792,8 +974,8 @@ func TestRootFirstExecutionRefusesCeilingNarrowedAfterSpawn(t *testing.T) {
 			}
 			var paths []string
 			api = func(_ context.Context, method, path string, body any) error {
-				if method != "PUT" {
-					t.Fatalf("unexpected legacy boot method: %s %s", method, path)
+				if (method == "PUT") != (mode == "cold" || path == "/snapshot/load") {
+					t.Fatalf("unexpected boot method: %s %s", method, path)
 				}
 				paths = append(paths, path)
 				switch path {
@@ -803,7 +985,7 @@ func TestRootFirstExecutionRefusesCeilingNarrowedAfterSpawn(t *testing.T) {
 						t.Fatalf("cold machine configuration = %v; want 2 vCPUs, 96 MiB, and dirty page tracking", body)
 					}
 				case "/snapshot/load":
-					assertSnapshotLoad(t, body, tc.backend, tc.path, true)
+					assertSnapshotLoad(t, body, tc.backend, tc.path)
 				}
 				return nil
 			}

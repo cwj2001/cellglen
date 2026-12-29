@@ -280,6 +280,46 @@ func TestRewindRequiresDeadMatchingSlotAndPreservesRootCustody(t *testing.T) {
 	}
 }
 
+func TestSlotSpawnConfigurationStrictDecode(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	path := filepath.Join(h.slots.Name(), stateName(1))
+	for _, tc := range []struct {
+		name, fields string
+		ops          uint64
+		wantErr      bool
+	}{
+		{name: "omitted and legacy fields", fields: `,"retiredField":{"opaque":true},"restore":null`},
+		{name: "empty", fields: `,"spawnConfiguration":{}`},
+		{name: "resolved limits", fields: `,"spawnConfiguration":{"driveRateLimit":{"opsPerSec":50,"fastRefillOps":true}}`, ops: 50},
+		{name: "null configuration", fields: `,"spawnConfiguration":null`, wantErr: true},
+		{name: "duplicate configuration", fields: `,"spawnConfiguration":{},"spawnConfiguration":{}`, wantErr: true},
+		{name: "case-folded duplicate configuration", fields: `,"spawnConfiguration":{},"SpawnConfiguration":{}`, wantErr: true},
+		{name: "null drive limit", fields: `,"spawnConfiguration":{"driveRateLimit":null}`, wantErr: true},
+		{name: "null network limit", fields: `,"spawnConfiguration":{"networkRateLimit":null}`, wantErr: true},
+		{name: "duplicate drive limit", fields: `,"spawnConfiguration":{"driveRateLimit":{"opsPerSec":50},"driveRateLimit":{"opsPerSec":60}}`, wantErr: true},
+		{name: "duplicate ops rate", fields: `,"spawnConfiguration":{"driveRateLimit":{"opsPerSec":50,"opsPerSec":60}}`, wantErr: true},
+		{name: "duplicate NIC direction", fields: `,"spawnConfiguration":{"networkRateLimit":{"tx":{"opsPerSec":50},"tx":{"opsPerSec":60}}}`, wantErr: true},
+		{name: "null NIC direction", fields: `,"spawnConfiguration":{"networkRateLimit":{"rx":{"opsPerSec":50},"tx":null}}`, wantErr: true},
+		{name: "transient rewind input", fields: `,"spawnConfiguration":{"requestedConnLimit":{"newConnsPerSecond":10}}`, wantErr: true},
+		{name: "unknown configuration field", fields: `,"spawnConfiguration":{"unknown":42}`, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uffdMust(t, os.WriteFile(path, []byte(`{"id":"vm","slot":1`+tc.fields+`}`), 0600))
+			s, err := h.loadSlot(1, nil)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("slot decode error = %v, want error %t", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			got := s.SpawnConfiguration.DriveRateLimit
+			if tc.ops == 0 && got != nil || tc.ops != 0 && (got == nil || got.OpsPerSec != tc.ops || !got.FastRefillOps) {
+				t.Fatalf("recorded drive limiter = %+v, want %d ops/s with its fast refill constraint if enabled", got, tc.ops)
+			}
+		})
+	}
+}
+
 func TestHelperRejectsForeignSudoUID(t *testing.T) {
 	t.Setenv("SUDO_UID", "1005")
 	t.Setenv("SUDO_GID", "1004")

@@ -324,6 +324,10 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	}
 	// The snapshot fixes these values. Reject changes before placement,
 	// secret resolution or binding an idempotency key to an execution.
+	if request.QoS != nil {
+		reject(w, http.StatusBadRequest, "snapshot restore cannot override qos")
+		return
+	}
 	if len(request.Metadata) != 0 || len(request.EnvVars) != 0 || request.AllowInternet != nil || request.Network != nil || request.Egress != nil {
 		reject(w, 400, "snapshot restore cannot override metadata, envVars, allow_internet_access, network or egress")
 		return

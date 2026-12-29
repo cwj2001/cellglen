@@ -17,6 +17,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestvolume"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -514,6 +515,11 @@ func TestFirecrackerSuspensionCyclesAcrossLeaseChanges(t *testing.T) {
 	fcMust(t, err)
 	if second.Cycle != 2 || driver.pauses != 2 || *freezes != 2 || second.Identity != suspensionIdentity(i) {
 		t.Fatal("new lease lost or duplicated a suspension cycle")
+	}
+	changed := i
+	changed.QoS = &qos.WorkloadQoS{DriveRateLimit: &qos.TokenBucketLimit{OpsPerSec: 100}}
+	if err := f.ProveResidentPaused(t.Context(), changed); err == nil {
+		t.Fatal("different caller QoS reused the suspension witness")
 	}
 	i.AccessToken = strings.Repeat("b", 64)
 	if err := f.ProveResidentPaused(t.Context(), i); err == nil {

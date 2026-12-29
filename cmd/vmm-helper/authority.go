@@ -445,11 +445,14 @@ type state struct {
 	EgressAudit             *firecracker.EgressAuditConfig `json:"egressAudit,omitempty"`
 	MaxDomainSetElements    uint32                         `json:"maxDomainSetElements,omitempty"`
 	ConnLimit               *egress.ConnLimit              `json:"connLimit,omitempty"`
+	RequestedConnLimit      *egress.ConnLimit              `json:"requestedConnLimit,omitempty"`
 	SpawnConfiguration      firecracker.SpawnConfiguration `json:"spawnConfiguration"`
 	SnapshotID              string                         `json:"snapshotID,omitempty"`
 	UFFD                    bool                           `json:"uffd,omitempty"`
 	Pager                   firecracker.RunIdentity        `json:"pager,omitzero"`
 	ExecutionStarted        bool                           `json:"executionStarted,omitempty"`
+	DriveFastRefillBytes    bool                           `json:"driveFastRefillBytes,omitempty"`
+	DriveFastRefillOps      bool                           `json:"driveFastRefillOps,omitempty"`
 	DomainLeases            *domainLeaseJournal            `json:"domainLeases,omitempty"`
 	PendingNetwork          *networkUpdateIntent           `json:"pendingNetwork,omitempty"`
 }
@@ -464,6 +467,54 @@ func (s state) withInstalledAudit(c firecracker.JailConfig) firecracker.JailConf
 }
 
 func stateName(n int) string { return strconv.Itoa(n) + ".json" }
+
+// Slot limits are optional by omission, but a recorded declaration must be
+// valid. Decode through a value so an explicit null cannot erase the limit.
+type slotConnLimit struct{ value *egress.ConnLimit }
+
+func (l *slotConnLimit) UnmarshalJSON(data []byte) error {
+	if l.value != nil {
+		return errors.New("duplicate slot connection limit")
+	}
+	var limit egress.ConnLimit
+	if err := json.Unmarshal(data, &limit); err != nil {
+		return err
+	}
+	if err := limit.Validate(); err != nil {
+		return err
+	}
+	l.value = &limit
+	return nil
+}
+
+// Use a value decoder so omission leaves the zero configuration, while an
+// explicit null or duplicate cannot erase a recorded declaration.
+type slotSpawnConfiguration struct {
+	value   firecracker.SpawnConfiguration
+	present bool
+}
+
+func (c *slotSpawnConfiguration) UnmarshalJSON(data []byte) error {
+	if c.present {
+		return errors.New("duplicate slot spawn configuration")
+	}
+	v, err := firecracker.DecodeSpawnConfiguration(data)
+	if err != nil {
+		return fmt.Errorf("invalid slot spawn configuration: %w", err)
+	}
+	if v.RequestedConnLimit != nil {
+		return errors.New("rewind connection request must be recorded on the slot")
+	}
+	c.value, c.present = v, true
+	return nil
+}
+
+func validateInstalledConnLimit(l *egress.ConnLimit) error {
+	if l != nil && l.NewConnsPerSecond != 0 && l.NewConnsBurst == 0 {
+		return errors.New("missing installed connection limit burst")
+	}
+	return nil
+}
 
 type slotFileStamp struct {
 	absent     bool
@@ -504,20 +555,36 @@ func (h *authority) loadSlot(n int, stamp *slotFileStamp) (state, error) {
 		}
 		*stamp = slotStamp(st)
 	}
-	err = json.NewDecoder(f).Decode(&s)
+	var wire struct {
+		*state
+		ConnLimit          slotConnLimit          `json:"connLimit"`
+		RequestedConnLimit slotConnLimit          `json:"requestedConnLimit"`
+		SpawnConfiguration slotSpawnConfiguration `json:"spawnConfiguration"`
+	}
+	wire.state = &s
+	if err := json.NewDecoder(f).Decode(&wire); err != nil {
+		return state{}, err
+	}
+	s.ConnLimit, s.RequestedConnLimit = wire.ConnLimit.value, wire.RequestedConnLimit.value
+	s.SpawnConfiguration = wire.SpawnConfiguration.value
+	if err := validateInstalledConnLimit(s.ConnLimit); err != nil {
+		return state{}, err
+	}
+	if s.PendingNetwork != nil {
+		if err := s.PendingNetwork.validate(s); err != nil {
+			return state{}, err
+		}
+	}
 	if s.Policy != nil && s.EgressAudit == nil {
 		s.EgressAudit = h.legacyAudit
 	}
-	if err == nil && (!identifier.MatchString(s.ID) || s.Index != n || s.UFFD && !firecracker.ValidSnapshotID(s.SnapshotID)) {
-		err = errors.New("invalid slot record")
+	if !identifier.MatchString(s.ID) || s.Index != n || s.UFFD && !firecracker.ValidSnapshotID(s.SnapshotID) {
+		return s, errors.New("invalid slot record")
 	}
-	if err == nil {
-		_, err = netlinkDigestFormat(s.EnforcementDigestFormat)
+	if _, err := netlinkDigestFormat(s.EnforcementDigestFormat); err != nil {
+		return s, err
 	}
-	if err == nil {
-		err = receiptBootMatches(s, h.bootID)
-	}
-	return s, err
+	return s, receiptBootMatches(s, h.bootID)
 }
 
 // Boot-fenced tmpfs state cannot survive a reboot. Keep publication atomic

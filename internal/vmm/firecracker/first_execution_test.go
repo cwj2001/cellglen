@@ -1,13 +1,16 @@
 package firecracker
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/qos"
 )
 
 func TestSpawnConfigurationOptionalDevices(t *testing.T) {
@@ -21,6 +24,13 @@ func TestSpawnConfigurationOptionalDevices(t *testing.T) {
 		{"cold with volume", cold + `"volumeSlots":2,"volumePaths":["/a"]}`, false, true},
 		{"cold with extra volume", cold + `"volumeSlots":1,"volumePaths":["/a","/b"]}`, false, false},
 		{"load", `{"readOnlyDrives":["/a","/b"],"volumeSlots":1,"volumePaths":["/c"]}`, true, true},
+		{"fast device", `{"driveRateLimit":{"opsPerSec":20,"fastRefillOps":true}}`, true, true},
+		{"no corresponding rate", `{"driveRateLimit":{"opsPerSec":20,"fastRefillBytes":true}}`, true, false},
+		{"invalid ops rate", `{"networkRateLimit":{"tx":{"opsPerSec":9}}}`, true, false},
+		{"invalid burst", `{"driveRateLimit":{"opsPerSec":20,"burstBytes":1}}`, true, false},
+		{"duplicate rate", `{"driveRateLimit":{"opsPerSec":20,"opsPerSec":21}}`, true, false},
+		{"null direction", `{"networkRateLimit":{"rx":null}}`, true, false},
+		{"unknown field", `{"networkRateLimit":{"rx":{"opsPerSec":20,"fast":true}}}`, true, false},
 		{"three drives", cold + `"readOnlyDrives":["/a","/b","/c"]}`, false, false},
 		{"duplicate", `{"readOnlyDrives":["/a","/a"]}`, true, false},
 		{"relative", cold + `"readOnlyDrives":["a"]}`, false, false},
@@ -53,6 +63,34 @@ func TestSpawnConfigurationOptionalDevices(t *testing.T) {
 	raw, err := json.Marshal(SpawnConfiguration{VCPUs: 1, MemoryMiB: 64})
 	if err != nil || string(raw) != `{"vcpus":1,"memoryMiB":64}` {
 		t.Fatalf("legacy spawn changed: %s (%v)", raw, err)
+	}
+}
+
+func TestSpawnConfigurationRequestedConnLimitStrict(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		want        *egress.ConnLimit
+	}{
+		{"omitted", `{}`, nil},
+		{"rate", `{"requestedConnLimit":{"newConnsPerSecond":7}}`, &egress.ConnLimit{NewConnsPerSecond: 7}},
+		{"null", `{"requestedConnLimit":null}`, nil},
+		{"duplicate", `{"requestedConnLimit":{"newConnsPerSecond":7},"requestedConnLimit":{"newConnsPerSecond":8}}`, nil},
+		{"unknown nested field", `{"requestedConnLimit":{"newConnsPerSecond":7,"other":1}}`, nil},
+		{"nested alias", `{"requestedConnLimit":{"NewConnsPerSecond":7}}`, nil},
+		{"nested duplicate", `{"requestedConnLimit":{"newConnsPerSecond":7,"newConnsPerSecond":8}}`, nil},
+		{"nested null", `{"requestedConnLimit":{"maxConcurrentConns":32,"newConnsPerSecond":null}}`, nil},
+		{"wrong type", `{"requestedConnLimit":{"newConnsPerSecond":"7"}}`, nil},
+		{"empty", `{"requestedConnLimit":{}}`, nil},
+		{"out of range", `{"requestedConnLimit":{"maxConcurrentConns":15}}`, nil},
+		{"burst without rate", `{"requestedConnLimit":{"newConnsBurst":7}}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := DecodeSpawnConfiguration([]byte(tc.input))
+			valid := tc.input == `{}` || tc.want != nil
+			if (err == nil) != valid || valid && !reflect.DeepEqual(got.RequestedConnLimit, tc.want) {
+				t.Fatalf("decode %s: got %+v, %v; want %+v (valid=%t)", tc.input, got.RequestedConnLimit, err, tc.want, valid)
+			}
+		})
 	}
 }
 
@@ -162,17 +200,23 @@ func TestDriverDelegatesFirstExecutionWithoutCallingGuestAPIActions(t *testing.T
 			network := Network{Namespace: "cgvm-1", TapName: "tap0", GuestMAC: "02:00:00:00:00:01"}
 			drives := []string{"/images/base", "/images/tools"}
 			vsock := VsockConfig{GuestCID: 3, UDSPath: JailVsockSock}
+			limits := qos.WorkloadQoS{
+				DriveRateLimit:   &TokenBucketLimit{OpsPerSec: 20, FastRefillOps: true},
+				NetworkRateLimit: &NetworkRateLimitConfig{TX: &TokenBucketLimit{BytesPerSec: 1 << 20, FastRefillBytes: true}},
+				NetworkConnLimit: &egress.ConnLimit{NewConnsPerSecond: 7},
+			}
+			ctx := WithEffectiveQoS(t.Context(), limits)
 			var err error
 			if restore {
 				snapshot := Snapshot{
 					Mem: filepath.Join(root, "snapshots", "captured", "snapshot.mem"), State: filepath.Join(root, "snapshots", "captured", "snapshot.state"),
 					VolumeSlots: 2, VolumePaths: []string{"/staged/data"}, ReadOnlyDrives: drives, Vsock: &vsock,
 				}
-				_, err = driver.Restore(context.Background(), "owned", snapshot, disk, network, Placement{})
+				_, err = driver.Restore(ctx, "owned", snapshot, disk, network, Placement{})
 			} else {
 				machine := Machine{VCPUs: 1, MemoryMiB: 64, VolumeSlots: 2, Balloon: &BalloonConfig{DeflateOnOOM: true, StatsPollingIntervalS: 2}}
 				machine.ReadOnlyDrives, machine.Vsock = drives, &vsock
-				_, err = driver.Boot(context.Background(), "owned", machine, disk, network, Placement{}, "console=ttyS0")
+				_, err = driver.Boot(ctx, "owned", machine, disk, network, Placement{}, "console=ttyS0")
 			}
 			if err != nil {
 				t.Fatalf("driver attempted node-side first execution instead of root-owned boot: %v", err)
@@ -195,6 +239,12 @@ func TestDriverDelegatesFirstExecutionWithoutCallingGuestAPIActions(t *testing.T
 			cfg, err := DecodeSpawnConfiguration(raw)
 			if err != nil || cfg.VolumeSlots != 2 || !slices.Equal(cfg.ReadOnlyDrives, drives) || cfg.Vsock == nil || *cfg.Vsock != vsock {
 				t.Fatalf("typed spawn configuration = %+v: %v", cfg, err)
+			}
+			if !reflect.DeepEqual(cfg.DriveRateLimit, limits.DriveRateLimit) || !reflect.DeepEqual(cfg.NetworkRateLimit, limits.NetworkRateLimit) {
+				t.Fatalf("spawn dropped resolved rate or refill constraints: %s", raw)
+			}
+			if cfg.RequestedConnLimit != nil {
+				t.Fatalf("regular spawn carried a rewind-only connection request: %s", raw)
 			}
 			if restore && (len(cfg.VolumePaths) != 1 || cfg.VolumePaths[0] != "/staged/data" || cfg.Balloon != nil) {
 				t.Fatalf("restore configuration = %+v", cfg)

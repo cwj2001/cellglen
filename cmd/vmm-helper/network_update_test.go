@@ -16,11 +16,12 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressdns"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-func domainUpdateSlot(t *testing.T, h *authority) (*queryTestHarness, firecracker.NetworkPlan, domainQueryDeps) {
+func domainUpdateSlot(t *testing.T, h *authority, requested *egress.ConnLimit) (*queryTestHarness, firecracker.NetworkPlan, domainQueryDeps) {
 	t.Helper()
 	q := newQueryTestHarness(t)
 	h.config.Egress = q.cfg.Egress
@@ -29,7 +30,9 @@ func domainUpdateSlot(t *testing.T, h *authority) (*queryTestHarness, firecracke
 	plan, err := prepareNetwork(h.config, 1, firecracker.NetworkRequest{Request: egress.Request{Internet: new(true)}}, inventory)
 	nftRequire(t, err)
 	plan.PublishedTCP = []uint16{49983}
-	nftRequire(t, upSlot(h, q.slotState.ID, plan, io.Discard))
+	up := plan
+	up.RequestedConnLimit = requested
+	nftRequire(t, upSlot(h, q.slotState.ID, up, io.Discard))
 	s, err := h.load(1)
 	nftRequire(t, err)
 	s.VMM = q.slotState.VMM
@@ -43,7 +46,7 @@ func domainUpdateSlot(t *testing.T, h *authority) (*queryTestHarness, firecracke
 func TestPublishedPortsRetainDomainFilterAndRefresh(t *testing.T) {
 	h, _ := slotNetworkFixture(t)
 	h.config.MaxDomainSetElements = 1024
-	q, plan, deps := domainUpdateSlot(t, h)
+	q, plan, deps := domainUpdateSlot(t, h, nil)
 	h.config.MaxDomainSetElements = 513
 	load := func() state {
 		t.Helper()
@@ -194,6 +197,217 @@ func TestNetworkUpdateConnLimitRotation(t *testing.T) {
 	}
 }
 
+func TestNetworkUpdateUsesClampedRequestedConnLimit(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	h.config.NetworkConnLimit = &egress.ConnLimit{MaxConcurrentConns: 64, NewConnsPerSecond: 10, NewConnsBurst: 5}
+	input := slotPlan(t, h)
+	request := egress.ConnLimit{MaxConcurrentConns: 128, NewConnsPerSecond: 12}
+	up := input
+	up.RequestedConnLimit = &request
+	wantInitial := egress.ConnLimit{MaxConcurrentConns: 64, NewConnsPerSecond: 10, NewConnsBurst: 5}
+	apply := h.netOps.configureSlotNS
+	h.netOps.configureSlotNS = func(n int, warm bool, host, peer string, uid int, ipv6 bool, plan egress.RulesetPlan, nat namespaceNATIR) error {
+		onDisk, err := h.loadSlot(n, nil)
+		nftRequire(t, err)
+		if !reflect.DeepEqual(onDisk.RequestedConnLimit, &request) || !reflect.DeepEqual(onDisk.ConnLimit, &wantInitial) ||
+			!reflect.DeepEqual(plan.ConnLimit, &wantInitial) || !strings.Contains(plan.NamespaceNFT, "rate over 10/second burst 5 packets") {
+			t.Fatal("net-up attempted to install a limit other than its durable, host-clamped plan")
+		}
+		return apply(n, warm, host, peer, uid, ipv6, plan, nat)
+	}
+	nftRequire(t, upSlot(h, "tenant", up, io.Discard))
+
+	// A caller cannot rewrite the request, even if the proposed update
+	// would fail later. Refusal must precede custody recovery or inspection.
+	hostAddresses := h.netOps.hostAddresses
+	h.netOps.hostAddresses = func() ([]netip.Addr, error) {
+		t.Fatal("read network inventory before rejecting requested connection limit")
+		return nil, nil
+	}
+	if err := h.dispatchVerb(t.Context(), h.gid, "net-update", []string{"--id", "tenant", "--slot", "1"},
+		func() ([]byte, error) { return json.Marshal(up) }, io.Discard); err == nil || !strings.Contains(err.Error(), "cannot change requested connection limits") {
+		t.Fatalf("unexpected refusal: %v", err)
+	}
+	h.netOps.hostAddresses = hostAddresses
+
+	var last namespaceUpdate
+	h.netOps.updateSlotNS = func(_ int, u namespaceUpdate) error {
+		last = u
+		return nil
+	}
+	wantFull := egress.ConnLimit{MaxConcurrentConns: 128, NewConnsPerSecond: 12, NewConnsBurst: 12}
+	for _, tc := range []struct {
+		name    string
+		ceiling egress.ConnLimit
+		ports   []uint16
+		want    *egress.ConnLimit
+		filter  uint32
+	}{
+		{"publication", egress.ConnLimit{MaxConcurrentConns: 256, NewConnsPerSecond: 20, NewConnsBurst: 12}, []uint16{8080}, &wantInitial, 1},
+		{"full", egress.ConnLimit{MaxConcurrentConns: 256, NewConnsPerSecond: 20, NewConnsBurst: 12}, nil, &wantFull, 3},
+		{"different-ceiling-same-budget", egress.ConnLimit{MaxConcurrentConns: 512, NewConnsPerSecond: 30, NewConnsBurst: 12}, nil, &wantFull, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.config.NetworkConnLimit = &tc.ceiling
+			input.PublishedTCP = tc.ports
+			nftRequire(t, h.updateNet("tenant", 1, input, io.Discard))
+			s, err := h.load(1)
+			nftRequire(t, err)
+			if last.publicationOnly != (tc.name != "full") || s.Receipt.FilterGeneration() != tc.filter ||
+				!reflect.DeepEqual(last.plan.ConnLimit, tc.want) || !reflect.DeepEqual(s.ConnLimit, tc.want) ||
+				!reflect.DeepEqual(s.RequestedConnLimit, &request) {
+				t.Fatalf("filter=%d installed=%+v compiled=%+v requested=%+v", s.Receipt.FilterGeneration(), s.ConnLimit, last.plan.ConnLimit, s.RequestedConnLimit)
+			}
+			requireNFTInspection(t, h, s)
+		})
+	}
+}
+
+func TestSpawnRequestedConnLimitRequiresNetworkedRewind(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	dispatch := func(id string, args ...string) error {
+		return h.dispatchVerb(t.Context(), h.gid, "spawn", append([]string{"--id", id, "--slot", "1"}, args...),
+			func() ([]byte, error) { return []byte(`{"requestedConnLimit":{"newConnsPerSecond":7}}`), nil }, io.Discard)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"cold", nil},
+		{"ordinary restore", []string{"--snapshot", "step"}},
+		{"air-gapped rewind", []string{"--no-nic", "--snapshot", "step", "--rewind"}},
+		{"rewind without snapshot", []string{"--rewind"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := dispatch("tenant", tc.args...); err == nil || !strings.Contains(err.Error(), "require networked rewind") {
+				t.Fatalf("request reached slot custody outside networked rewind: %v", err)
+			}
+		})
+	}
+
+	nftRequire(t, upSlot(h, "tenant", slotPlan(t, h), io.Discard))
+	s, err := h.load(1)
+	nftRequire(t, err)
+	s.VMM, _, err = firecracker.ProcessIdentity(os.Getpid())
+	nftRequire(t, err)
+	s.ExecutionStarted = true
+	nftRequire(t, h.save(s))
+	args := []string{"--snapshot", "step", "--rewind"}
+	if err := dispatch("foreign", args...); err == nil || !strings.Contains(err.Error(), "slot belongs to another id") {
+		t.Fatalf("foreign rewind reached spawn: %v", err)
+	}
+	if err := dispatch("tenant", args...); err == nil || !strings.Contains(err.Error(), "still live") {
+		t.Fatalf("live rewind reached spawn: %v", err)
+	}
+	// A mismatched birth proves the old run is dead; the authorized request
+	// reaches disk preflight without needing a privileged monitor launch.
+	s.VMM.StartTicks++
+	nftRequire(t, h.save(s))
+	h.home, err = os.Open(t.TempDir())
+	nftRequire(t, err)
+	if err := dispatch("tenant", args...); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("owned, dead slot did not admit the connection request: %v", err)
+	}
+}
+
+func TestNetworkUpdateRewindRequestedConnLimitRecovery(t *testing.T) {
+	h, network := slotNetworkFixture(t)
+	initial := &egress.ConnLimit{MaxConcurrentConns: 64, NewConnsPerSecond: 12, NewConnsBurst: 6}
+	h.config.NetworkConnLimit = initial
+	request := &egress.ConnLimit{MaxConcurrentConns: 128, NewConnsPerSecond: 20}
+	input := slotPlan(t, h)
+	up := input
+	up.RequestedConnLimit = request
+	nftRequire(t, upSlot(h, "tenant", up, io.Discard))
+	s, err := h.loadSlot(1, nil)
+	nftRequire(t, err)
+	receipt := s.Receipt
+	s.recordSpawn(spawnSpec{}, firecracker.RunIdentity{PID: 123, StartTicks: 456})
+	if !reflect.DeepEqual(s.RequestedConnLimit, request) {
+		t.Fatal("ordinary spawn discarded its network admission request")
+	}
+
+	tighter := qos.Clamp(qos.WorkloadQoS{NetworkConnLimit: &egress.ConnLimit{NewConnsPerSecond: 7}},
+		qos.WorkloadQoS{NetworkConnLimit: request}).NetworkConnLimit
+	s.DriveFastRefillBytes, s.DriveFastRefillOps = true, true
+	s.recordSpawn(spawnSpec{Snapshot: "step", Rewind: true, Configuration: firecracker.SpawnConfiguration{RequestedConnLimit: tighter}},
+		firecracker.RunIdentity{PID: 124, StartTicks: 457})
+	nftRequire(t, h.save(s))
+	s, err = h.loadSlot(1, nil)
+	nftRequire(t, err)
+	if s.Receipt != receipt || !reflect.DeepEqual(s.ConnLimit, initial) || !reflect.DeepEqual(s.RequestedConnLimit, tighter) ||
+		s.SpawnConfiguration.RequestedConnLimit != nil {
+		t.Fatalf("rewind changed the installed filter or misrecorded its new request: %+v", s)
+	}
+	if s.DriveFastRefillBytes || s.DriveFastRefillOps {
+		t.Fatal("rewind inherited the previous run's drive refill state")
+	}
+
+	input.PublishedTCP = []uint16{8080}
+	h.netOps.updateSlotNS = func(_ int, u namespaceUpdate) error {
+		if !u.publicationOnly || !reflect.DeepEqual(u.plan.ConnLimit, initial) {
+			t.Fatal("publication attempted to replace the installed budget")
+		}
+		_, err := u.lower()
+		return err
+	}
+	nftRequire(t, h.updateNet("tenant", 1, input, io.Discard))
+	s, err = h.loadSlot(1, nil)
+	nftRequire(t, err)
+	if s.Receipt.FilterGeneration() != receipt.FilterGeneration() || !reflect.DeepEqual(s.ConnLimit, initial) ||
+		!reflect.DeepEqual(s.RequestedConnLimit, tighter) {
+		t.Fatal("publication changed the installed or newly requested budget")
+	}
+
+	revision, marker := uint32(11), ""
+	h.netOps.slotNFTRevision = func(_ int, want string) (uint32, error) {
+		if want != "" && want != marker {
+			return 0, errNFTMismatch
+		}
+		return revision, nil
+	}
+	want := &egress.ConnLimit{MaxConcurrentConns: 64, NewConnsPerSecond: 7, NewConnsBurst: 6}
+	lostACK := errors.New("lost network update ACK")
+	h.netOps.updateSlotNS = func(_ int, u namespaceUpdate) error {
+		if u.publicationOnly || !reflect.DeepEqual(u.plan.ConnLimit, want) {
+			t.Fatalf("full replacement did not clamp the rewound request: %+v", u.plan.ConnLimit)
+		}
+		if _, err := u.lower(); err != nil {
+			return err
+		}
+		revision++
+		marker = u.marker
+		return lostACK
+	}
+	input.PublishedTCP = nil
+	if err := h.updateNet("tenant", 1, input, io.Discard); !errors.Is(err, lostACK) {
+		t.Fatalf("full replacement did not reach the commit seam: %v", err)
+	}
+	h.netOps.updateSlotNS = func(_ int, _ namespaceUpdate) error {
+		t.Fatal("recovery replayed the network update")
+		return nil
+	}
+	reloaded, err := network.open(h.slots.Name())
+	nftRequire(t, err)
+	defer reloaded.close()
+	reloaded.config, reloaded.netOps = h.config, h.netOps
+	reloaded.config.NetworkConnLimit = &egress.ConnLimit{MaxConcurrentConns: 16}
+	nftRequire(t, reloaded.dispatchVerb(t.Context(), h.gid, "net-inspect", []string{"--id", "tenant", "--slot", "1"}, nil, io.Discard))
+	s, err = reloaded.loadSlot(1, nil)
+	nftRequire(t, err)
+	if s.PendingNetwork != nil || s.Receipt.FilterGeneration() != receipt.Generation+2 || !slices.Equal(s.PublishedTCP, []uint16{8080}) ||
+		!reflect.DeepEqual(s.ConnLimit, want) || !reflect.DeepEqual(s.RequestedConnLimit, tighter) {
+		t.Fatalf("recovery did not adopt the committed budget: %+v", s)
+	}
+	s.recordSpawn(spawnSpec{Snapshot: "step", Rewind: true}, firecracker.RunIdentity{PID: 125, StartTicks: 458})
+	nftRequire(t, reloaded.save(s))
+	s, err = reloaded.loadSlot(1, nil)
+	nftRequire(t, err)
+	if s.RequestedConnLimit != nil || !reflect.DeepEqual(s.ConnLimit, want) {
+		t.Fatal("omitting a rewind request did not clear the request without changing the installed budget")
+	}
+}
+
 func TestNetworkUpdateBrokerPortsRotateFilter(t *testing.T) {
 	h, _ := slotNetworkFixture(t)
 	h.config.Egress = brokerTestJailConfig().Egress
@@ -220,17 +434,128 @@ func TestNetworkUpdateBrokerPortsRotateFilter(t *testing.T) {
 	}
 }
 
+func TestNetworkUpdateRefusesMalformedSlotBeforeRecovery(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	input := slotPlan(t, h)
+	up := input
+	up.RequestedConnLimit = &egress.ConnLimit{NewConnsPerSecond: 7}
+	nftRequire(t, upSlot(h, "tenant", up, io.Discard))
+	s, err := h.load(1)
+	nftRequire(t, err)
+	s.PendingNetwork = &networkUpdateIntent{Input: input, PlanDigest: s.Receipt.PlanDigest,
+		ConnLimit: s.ConnLimit, Marker: "update_test", Revision: 1}
+	base, err := json.Marshal(s)
+	nftRequire(t, err)
+
+	h.netOps.slotNFTRevision = func(int, string) (uint32, error) {
+		t.Fatal("malformed durable state reached namespace recovery")
+		return 0, nil
+	}
+	for _, tc := range []struct {
+		name, path, value string
+	}{
+		{"installed-unresolved", "connLimit", `{"newConnsPerSecond":7}`},
+		{"installed-null", "connLimit", `null`},
+		{"request-empty", "requestedConnLimit", `{}`},
+		{"request-duplicate", "requestedConnLimit", `{"newConnsPerSecond":7,"newConnsPerSecond":8}`},
+		{"request-burst-without-rate", "requestedConnLimit", `{"newConnsBurst":1}`},
+		{"spawn-limit", "spawnConfiguration", `{"driveRateLimit":{"bytesPerSec":-1}}`},
+		{"pending-unresolved", "pendingNetwork.connLimit", `{"newConnsPerSecond":7}`},
+		{"pending-out-of-range", "pendingNetwork.connLimit", `{"maxConcurrentConns":65536}`},
+		{"pending-null", "pendingNetwork.connLimit", `null`},
+		{"pending-publication-replacement", "pendingNetwork.connLimit", `{"maxConcurrentConns":16}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fields map[string]json.RawMessage
+			nftRequire(t, json.Unmarshal(base, &fields))
+			if parent, child, ok := strings.Cut(tc.path, "."); ok {
+				var nested map[string]json.RawMessage
+				nftRequire(t, json.Unmarshal(fields[parent], &nested))
+				nested[child] = json.RawMessage(tc.value)
+				projected, err := json.Marshal(nested)
+				nftRequire(t, err)
+				fields[parent] = projected
+			} else {
+				fields[tc.path] = json.RawMessage(tc.value)
+			}
+			corrupt, err := json.Marshal(fields)
+			nftRequire(t, err)
+			nftRequire(t, os.WriteFile(filepath.Join(h.slots.Name(), stateName(1)), corrupt, 0600))
+			if _, err := h.load(1); err == nil {
+				t.Fatal("accepted malformed durable slot state")
+			}
+		})
+	}
+	s.PendingNetwork.Input.RequestedConnLimit = up.RequestedConnLimit
+	nftRequire(t, h.save(s))
+	if _, err := h.load(1); err == nil {
+		t.Fatal("accepted pending network update attempting to set requested limits")
+	}
+}
+
+func TestPublicationRetainsLegacyGatewayConnLimitUntilFullReplacement(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	h.config.MaxDomainSetElements = egress.LegacyDomainSetElements
+	h.config.NetworkConnLimit = &egress.ConnLimit{MaxConcurrentConns: 16}
+	_, input, _ := domainUpdateSlot(t, h, nil)
+	s, err := h.load(1)
+	nftRequire(t, err)
+	_, installed, err := h.inspectNetworkWithInventory(s)
+	nftRequire(t, err)
+	ir := *installed.IR
+	ir.Guest.LegacyConnLimit = true
+	legacy := ir.ToRulesetPlan()
+	if legacy.Digest == installed.Digest {
+		t.Fatal("legacy slot must charge gateway DNS against the budget")
+	}
+	s.Receipt.PlanDigest = legacy.Digest
+	s.MaxDomainSetElements = 0 // also emulate a legacy implicit domain capacity
+	nftRequire(t, h.save(s))
+	requireNFTInspection(t, h, s)
+
+	var last namespaceUpdate
+	h.netOps.updateSlotNS = func(_ int, u namespaceUpdate) error {
+		last = u
+		return nil
+	}
+	h.config.NetworkConnLimit = &egress.ConnLimit{MaxConcurrentConns: 32}
+	input.PublishedTCP = []uint16{8080}
+	nftRequire(t, h.updateNet(s.ID, 1, input, io.Discard))
+	published, err := h.load(1)
+	nftRequire(t, err)
+	if !last.publicationOnly || !last.plan.IR.Guest.LegacyConnLimit || published.Receipt.FilterGeneration() != s.Receipt.FilterGeneration() ||
+		published.ConnLimit == nil || published.ConnLimit.MaxConcurrentConns != 16 {
+		t.Fatal("publication changed the installed legacy filter")
+	}
+	requireNFTInspection(t, h, published)
+
+	input.PublishedTCP = nil
+	nftRequire(t, h.updateNet(s.ID, 1, input, io.Discard))
+	replaced, err := h.load(1)
+	nftRequire(t, err)
+	if last.publicationOnly || last.plan.IR.Guest.LegacyConnLimit || replaced.Receipt.FilterGeneration() != 3 ||
+		replaced.ConnLimit == nil || replaced.ConnLimit.MaxConcurrentConns != 32 {
+		t.Fatal("full replacement retained the legacy guest chain")
+	}
+	requireNFTInspection(t, h, replaced)
+}
+
 func TestNetworkUpdateIntentRecovery(t *testing.T) {
 	for _, fault := range []string{"before-intent", "before-commit", "lost-ack", "final-save", "legacy", "resize", "policy-change", "conn-limit", "clear-limit", "missing-marker", "extra-transaction", "replaced-namespace"} {
 		t.Run(fault, func(t *testing.T) {
 			h, network := slotNetworkFixture(t)
 			h.config.MaxDomainSetElements = 1024
-			if fault == "legacy" {
+			var requested *egress.ConnLimit
+			switch fault {
+			case "legacy":
 				h.config.MaxDomainSetElements = egress.LegacyDomainSetElements
-			} else {
+			case "before-commit", "lost-ack", "policy-change":
+				requested = &egress.ConnLimit{MaxConcurrentConns: 128, NewConnsPerSecond: 12}
+				h.config.NetworkConnLimit = &egress.ConnLimit{MaxConcurrentConns: 32}
+			default:
 				h.config.NetworkConnLimit = &egress.ConnLimit{MaxConcurrentConns: 256}
 			}
-			_, plan, _ := domainUpdateSlot(t, h)
+			_, plan, _ := domainUpdateSlot(t, h, requested)
 			before, err := h.load(1)
 			nftRequire(t, err)
 			wantCapacity := h.config.MaxDomainSetElements
@@ -255,7 +580,8 @@ func TestNetworkUpdateIntentRecovery(t *testing.T) {
 			case "policy-change":
 				// Even with a simultaneous publication, a filter change adopts
 				// current limits; the new default-deny policy has no sets.
-				wantCapacity, wantLimit = 0, resolved
+				h.config.NetworkConnLimit = &egress.ConnLimit{NewConnsPerSecond: 8, NewConnsBurst: 9}
+				wantCapacity, wantLimit = 0, &egress.ConnLimit{MaxConcurrentConns: 128, NewConnsPerSecond: 8, NewConnsBurst: 9}
 			case "resize":
 				h.config.NetworkConnLimit = before.ConnLimit
 				plan.PublishedTCP = nil // Egress replacement preserves the old ports.
@@ -293,6 +619,7 @@ func TestNetworkUpdateIntentRecovery(t *testing.T) {
 					t.Fatal("namespace mutation before durable intent")
 				}
 				if !reflect.DeepEqual(onDisk.ConnLimit, before.ConnLimit) || !reflect.DeepEqual(onDisk.PendingNetwork.ConnLimit, wantLimit) ||
+					!reflect.DeepEqual(onDisk.RequestedConnLimit, requested) || onDisk.PendingNetwork.Input.RequestedConnLimit != nil ||
 					onDisk.PendingNetwork.UpdateConnLimit != (fault == "conn-limit" || fault == "clear-limit") {
 					t.Fatal("durable intent lost the installed or proposed guest budget")
 				}
@@ -359,8 +686,8 @@ func TestNetworkUpdateIntentRecovery(t *testing.T) {
 			if after.MaxDomainSetElements != wantCapacity {
 				t.Fatalf("recovered capacity %d, want %d", after.MaxDomainSetElements, wantCapacity)
 			}
-			if !reflect.DeepEqual(after.ConnLimit, wantLimit) {
-				t.Fatalf("recovered budget %+v, want %+v", after.ConnLimit, wantLimit)
+			if !reflect.DeepEqual(after.ConnLimit, wantLimit) || !reflect.DeepEqual(after.RequestedConnLimit, requested) {
+				t.Fatalf("recovered budget %+v (requested %+v), want %+v (requested %+v)", after.ConnLimit, after.RequestedConnLimit, wantLimit, requested)
 			}
 			if fault == "policy-change" || fault == "resize" || fault == "conn-limit" || fault == "clear-limit" {
 				if after.DomainLeases != nil || receipt.FilterGeneration() != 2 {

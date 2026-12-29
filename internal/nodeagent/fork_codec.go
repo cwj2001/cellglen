@@ -36,7 +36,7 @@ func (f *forkDTO) UnmarshalJSON(data []byte) error {
 		Source     instanceDTO `json:"source"`
 		GuestPorts []int       `json:"guestPorts"`
 	}
-	if strictPersisted(data, &value) != nil || len(value.Source.Ports) != 0 || !core.ValidGuestPorts(value.GuestPorts) {
+	if strictPersisted(data, &value, "source") != nil || len(value.Source.Ports) != 0 || !core.ValidGuestPorts(value.GuestPorts) {
 		return errors.New("invalid private fork")
 	}
 	*f = forkDTO{instanceDTO: value.Source, GuestPorts: value.GuestPorts}
@@ -93,7 +93,7 @@ func (a *Agent) validCapturedFork(snapshot core.Snapshot, fork forkDTO) bool {
 		return false
 	}
 	if imported, _, err := a.checkpointImport(snapshot.ID); err == nil {
-		return imported.Spec.Placement().Equal(fork.Placement) && checkpointSpecMatchesSnapshot(imported.Spec, snapshot) && slices.Equal(fork.GuestPorts, checkpointGuestPorts(imported.Spec.Version, imported.Spec.GuestPorts))
+		return fork.QoS == nil && imported.Spec.Placement().Equal(fork.Placement) && checkpointSpecMatchesSnapshot(imported.Spec, snapshot) && slices.Equal(fork.GuestPorts, checkpointGuestPorts(imported.Spec.Version, imported.Spec.GuestPorts))
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return false
 	}

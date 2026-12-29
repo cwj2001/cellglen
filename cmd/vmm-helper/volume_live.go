@@ -285,7 +285,7 @@ func (h *authority) changeVolume(id string, slot int, path string) error {
 				}
 			}
 		}
-		return switchVolume(s, slot, path, h.config.DriveRateLimit, monitorMutation(client), func(attach bool) error {
+		return switchVolume(s, slot, path, s.driveLimit(h.config), monitorMutation(client), func(attach bool) error {
 			if attach {
 				return runVolumeJailer(jailer, ns, source, slot, false)
 			}
@@ -300,6 +300,20 @@ func switchVolume(s state, slot int, path string, limit *firecracker.TokenBucket
 	id := firecracker.VolumeDriveID(slot)
 	patch := func(target string) error {
 		return patchDrive(context.Background(), api, limit, id, target)
+	}
+	// A live policy can introduce faster pacing after boot. Keep it for
+	// this execution, including a compensating PATCH, but not the host rates.
+	bytes, ops := limit.FastRefill()
+	if bytes && !s.DriveFastRefillBytes || ops && !s.DriveFastRefillOps {
+		s.DriveFastRefillBytes = s.DriveFastRefillBytes || bytes
+		s.DriveFastRefillOps = s.DriveFastRefillOps || ops
+		// Attach already saves custody before PATCH. Detach must first
+		// persist pacing with the old path still occupied, even on a lost ACK.
+		if path == "" {
+			if err := save(s); err != nil {
+				return err
+			}
+		}
 	}
 	updated := s
 	paths := slices.Clone(s.SpawnConfiguration.VolumePaths)

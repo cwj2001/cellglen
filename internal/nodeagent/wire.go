@@ -11,6 +11,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"io"
@@ -54,16 +55,17 @@ type instanceDTO struct {
 	Owner            core.ExecutionOwner  `json:"owner"`
 	State            string               `json:"state"`
 
-	AutoPause               bool `json:"autoPause,omitempty"`
-	AutoPauseTimeoutSeconds int  `json:"autoPauseTimeoutSeconds,omitempty"`
-	DisableAutoResume       bool `json:"disableAutoResume,omitempty"`
+	AutoPause               bool             `json:"autoPause,omitempty"`
+	AutoPauseTimeoutSeconds int              `json:"autoPauseTimeoutSeconds,omitempty"`
+	DisableAutoResume       bool             `json:"disableAutoResume,omitempty"`
+	QoS                     *qos.WorkloadQoS `json:"qos,omitempty"`
 }
 
 func instanceWire(i core.Instance) instanceDTO {
-	return instanceDTO{Placement: i.Placement, Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: i.Ports, AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt.UTC(), ExpiresAt: i.ExpiresAt.UTC(), AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, DisableAutoResume: i.DisableAutoResume, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
+	return instanceDTO{Placement: i.Placement, Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: i.Ports, AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt.UTC(), ExpiresAt: i.ExpiresAt.UTC(), AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, DisableAutoResume: i.DisableAutoResume, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State, QoS: i.QoS}
 }
 func (i instanceDTO) core() core.Instance {
-	return core.Instance{Placement: i.Placement, Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: slices.Clone(i.Ports), AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt, ExpiresAt: i.ExpiresAt, AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, DisableAutoResume: i.DisableAutoResume, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State}
+	return core.Instance{Placement: i.Placement, Egress: i.Egress, EnvdObservation: i.EnvdObservation, ID: i.ID, StorageBindingID: i.StorageBindingID, StorageMode: i.StorageMode, TemplateID: i.TemplateID, Ports: slices.Clone(i.Ports), AccessToken: i.AccessToken, CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, CreatedAt: i.CreatedAt, ExpiresAt: i.ExpiresAt, AutoPause: i.AutoPause, AutoPauseTimeoutSeconds: i.AutoPauseTimeoutSeconds, DisableAutoResume: i.DisableAutoResume, Metadata: i.Metadata, EnvVars: i.EnvVars, Owner: i.Owner, State: i.State, QoS: i.QoS}
 }
 
 // Only responses from the authenticated execution authority cross this seam.
@@ -179,6 +181,9 @@ func validCommand(q command) bool {
 	if q.Create != nil && !validTemplateStartup(q.Operation, q.Create) {
 		return false
 	}
+	if r := q.Create; r != nil && r.QoS != nil && (q.Operation != "create" || r.QoS.ValidateOverride() != nil) {
+		return false
+	}
 	if q.Create != nil && len(q.Create.SharedDirs) != 0 && (q.Operation != "create" && q.Operation != "restore" || firecracker.ValidateSharedDirMounts(q.Create.SharedDirs) != nil) {
 		return false
 	}
@@ -207,7 +212,7 @@ func validCommand(q command) bool {
 	}
 	if q.CreateResult != nil {
 		expected := q.CreateResult.Expected
-		if q.Operation != "createResult" || expected != nil && (expected.AdoptCheckpointPin || expected.AdoptVolumeLeases || expected.CheckpointAdmission != "" || expected.TemplateManifestSHA256 != "" && !validCheckpointDigest(expected.TemplateManifestSHA256) || !validTemplateStartup("create", expected)) {
+		if q.Operation != "createResult" || expected != nil && (expected.AdoptCheckpointPin || expected.AdoptVolumeLeases || expected.CheckpointAdmission != "" || expected.TemplateManifestSHA256 != "" && !validCheckpointDigest(expected.TemplateManifestSHA256) || !validTemplateStartup("create", expected) || expected.QoS != nil && expected.QoS.ValidateOverride() != nil) {
 			return false
 		}
 	}

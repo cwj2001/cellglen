@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"golang.org/x/sys/unix"
 )
 
@@ -540,6 +542,8 @@ func TestRewindKeepsExactHelperSlotUntilReplacement(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			d, snap, disk, socket := uffdRestoreFixture(t)
 			snap.Rewind = true
+			limit := &egress.ConnLimit{MaxConcurrentConns: 32, NewConnsPerSecond: 7, NewConnsBurst: 4}
+			ctx := WithEffectiveQoS(t.Context(), qos.WorkloadQoS{NetworkConnLimit: limit})
 			network := Network{Namespace: "cgvm-7"}
 			if mode != "network" {
 				uffdListener(t, socket)
@@ -559,19 +563,23 @@ func TestRewindKeepsExactHelperSlotUntilReplacement(t *testing.T) {
 				switch req.Verb {
 				case "kill":
 				case "spawn":
+					var wantLimit *egress.ConnLimit
 					if mode != "network" {
 						want = append(want, "--no-nic")
+					} else {
+						wantLimit = limit
 					}
 					want = append(want, "--snapshot", "snap", "--rewind")
 					if mode != "network" {
 						want = append(want, "--uffd")
 					}
-					if mode == "sharedfs-uffd" {
-						var config SpawnConfiguration
-						if err := json.Unmarshal(input, &config); err != nil || config.SharedFSSock != snap.SharedFSSock ||
-							config.Vsock == nil || config.Vsock.GuestCID != VsockMinGuestCID || config.Vsock.UDSPath != "/vsock/vsock.sock" {
-							t.Errorf("rewind lost the sharedfs socket or captured vsock placement: %s (%v)", input, err)
-						}
+					config, err := DecodeSpawnConfiguration(input)
+					if err != nil || !reflect.DeepEqual(config.RequestedConnLimit, wantLimit) {
+						t.Errorf("rewind did not carry the scoped connection request: %s (%v)", input, err)
+					}
+					if mode == "sharedfs-uffd" && (config.SharedFSSock != snap.SharedFSSock || config.Vsock == nil ||
+						config.Vsock.GuestCID != VsockMinGuestCID || config.Vsock.UDSPath != "/vsock/vsock.sock") {
+						t.Errorf("rewind lost the sharedfs socket or captured vsock placement: %s", input)
 					}
 					want = append(want, "--group", "placement")
 					out = []byte(`{"PID":123,"StartTicks":456}`)
@@ -586,7 +594,13 @@ func TestRewindKeepsExactHelperSlotUntilReplacement(t *testing.T) {
 				return mockRPCResult{resp: HelperRPCResponse{OK: true}, output: out}
 			})
 			t.Setenv(HelperDaemonSocketEnv, daemon)
-			uffdMust(t, d.StopForRewind(t.Context(), "vm", 7))
+			if mode == "network" {
+				bad := WithEffectiveQoS(t.Context(), qos.WorkloadQoS{NetworkConnLimit: &egress.ConnLimit{NewConnsBurst: 7}})
+				if _, err := d.Restore(bad, "vm", snap, disk, network, Placement{}); err == nil || calls.Load() != 0 {
+					t.Fatalf("malformed connection budget reached spawn: calls=%d err=%v", calls.Load(), err)
+				}
+			}
+			uffdMust(t, d.StopForRewind(ctx, "vm", 7))
 			if calls.Load() != 1 {
 				t.Fatal("stop released helper custody before replacement")
 			}
@@ -594,9 +608,9 @@ func TestRewindKeepsExactHelperSlotUntilReplacement(t *testing.T) {
 			var err error
 			p := Placement{Name: "placement"}
 			if mode != "network" {
-				run, err = d.RestoreWithUFFD(t.Context(), "vm", snap, disk, network, p, socket)
+				run, err = d.RestoreWithUFFD(ctx, "vm", snap, disk, network, p, socket)
 			} else {
-				run, err = d.Restore(t.Context(), "vm", snap, disk, network, p)
+				run, err = d.Restore(ctx, "vm", snap, disk, network, p)
 			}
 			if err != nil || run != (RunIdentity{PID: 123, StartTicks: 456}) || calls.Load() != 3 {
 				t.Fatalf("replacement run=%+v calls=%d err=%v", run, calls.Load(), err)

@@ -733,7 +733,14 @@ func TestReserveSlotRefreshesValidatedLiveExpansion(t *testing.T) {
 		}
 	}
 	c.Slots = 6
+	c.NetworkConnLimit = &egress.ConnLimit{NewConnsPerSecond: 2}
+	c.DriveRateLimit = &firecracker.TokenBucketLimit{OpsPerSec: 100}
 	publish(c)
+	limits, err := f.HostQoS()
+	fcMust(t, err)
+	if !reflect.DeepEqual(limits.DriveRateLimit, c.DriveRateLimit) || !reflect.DeepEqual(limits.NetworkConnLimit, c.NetworkConnLimit.Normalize()) {
+		t.Fatalf("admission saw stale helper limits: %+v", limits)
+	}
 	n, err := f.reserveSlot("specific", fcNetwork{Index: 6})
 	fcMust(t, err)
 	if n.Index != 6 {

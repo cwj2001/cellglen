@@ -34,7 +34,7 @@ func (r *createRequest) UnmarshalJSON(data []byte) error {
 		"storageBindingID", "storageMode", "volumeMounts", "volumes", "sharedDirs", "httpPorts", "tcpPorts",
 		"metadata", "envVars", "timeout", "allow_internet_access", "allowInternetAccess", "network", "egress",
 		"secure", "iam", "mcp", "autoPause", "autoPauseMemory", "autoResume", "nodeSelector", "tolerations",
-		"deterministic", "spawnCapability", "subSpawn")
+		"deterministic", "spawnCapability", "subSpawn", "qos")
 	if err != nil {
 		return err
 	}
@@ -59,6 +59,9 @@ func (r *createRequest) decodeFields(data []byte, fields map[string]json.RawMess
 		}
 	}
 	if fields["image"] != nil && decoded.Image == "" || decoded.CPUCount < 0 || decoded.MemoryMB < 0 || decoded.DiskSizeMB < 0 {
+		return errCreateIntentShape
+	}
+	if _, present := fields["qos"]; present && decoded.QoS == nil {
 		return errCreateIntentShape
 	}
 	var err error

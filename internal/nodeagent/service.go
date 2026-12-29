@@ -16,6 +16,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/imagespec"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -68,6 +69,9 @@ type CreateRequest struct {
 	// MinFidelity is an explicitly authorized floor for a shared import.
 	// RestoreFidelity remains the exact private grant / resolved inner tier.
 	MinFidelity checkpointstore.RestoreFidelity `json:"minFidelity,omitempty"`
+
+	// QoS contains only the caller's create override, never a policy projection.
+	QoS *qos.WorkloadQoS `json:"qos,omitempty"`
 }
 
 // Direct node callers may omit IDs too. Use the same command identity for

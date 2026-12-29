@@ -336,8 +336,29 @@ func (a *Agent) reloadLocalPolicy(c Config, reloadTrust bool) error {
 
 // ApplyStreamPolicy uses the same owner fence as all other mutation RPCs.
 func (m *serviceMethods) ApplyStreamPolicy(ctx context.Context, p controlstreams.PolicyBundle) error {
-	_, err := m.invoke(ctx, command{Operation: "applyStreamPolicy", StreamPolicy: &p})
+	_, err := m.invoke(ctx, streamPolicyCommand(p))
 	return err
+}
+
+func streamPolicyCommand(p controlstreams.PolicyBundle) command {
+	return command{Operation: "applyStreamPolicy", StreamPolicy: &p}
+}
+
+// StreamPolicyRPCSize includes the exact command envelope sent by the client.
+func StreamPolicyRPCSize(p controlstreams.PolicyBundle) (int, error) {
+	data, err := json.Marshal(streamPolicyCommand(p))
+	return len(data), err
+}
+
+func ValidateStreamPolicyRPCSize(p controlstreams.PolicyBundle) error {
+	size, err := StreamPolicyRPCSize(p)
+	if err != nil {
+		return err
+	}
+	if size > controlstreams.MaxBytes {
+		return errors.New("effective policy exceeds the command body limit")
+	}
+	return nil
 }
 
 func (a *Agent) watchStreams(ctx context.Context) {

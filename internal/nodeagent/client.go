@@ -175,14 +175,16 @@ func (i *peerInstance) UnmarshalJSON(data []byte) error {
 	type fields instanceDTO
 	var value struct {
 		fields
-		Format      int             `json:"format"`
-		Observation json.RawMessage `json:"envdObservation"`
-		Egress      json.RawMessage `json:"egress"`
+		Format      int              `json:"format"`
+		Observation json.RawMessage  `json:"envdObservation"`
+		Egress      json.RawMessage  `json:"egress"`
+		QoS         qosOverrideField `json:"qos"`
 	}
-	if json.Unmarshal(data, &value) != nil || value.Format != 3 {
+	if json.Unmarshal(data, &value) != nil || value.Format != 3 || value.QoS.value != nil && !uniqueQoSFields(data) {
 		return errors.New("invalid peer instance")
 	}
 	*i = peerInstance(value.fields)
+	i.QoS = value.QoS.value
 	if value.Observation != nil {
 		type observation core.EnvdObservation
 		if json.Unmarshal(value.Observation, (*observation)(&i.EnvdObservation)) != nil ||

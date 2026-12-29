@@ -484,12 +484,12 @@ func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdenti
 	}
 	i.State = "running"
 	if native {
-		err = sr.RestoreStepInPlace(ctx, i, storage, snap)
+		err = sr.RestoreStepInPlace(b.withLaunchQoS(ctx, i), i, storage, snap)
 	} else if err = b.engine.Remove(ctx, i); err == nil {
 		err = ctx.Err()
 		if err == nil && !b.selfFenced.Load() {
 			// Generic fork restores require a new token; preserve the journal identity.
-			_, err = b.engine.Provision(ctx, i, storage)
+			_, err = b.engine.Provision(b.withLaunchQoS(ctx, i), i, storage)
 		}
 	}
 	b.guestTransport.Evict(i.ID)

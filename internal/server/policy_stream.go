@@ -10,7 +10,10 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,8 +99,8 @@ func (s *Server) syncPolicyStream(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cluster := s.policyForLabels(next, "", nil)
-	if err := validateStreamBundle(cluster); err != nil {
+	cluster, err := s.validatePolicySnapshot(next)
+	if err != nil {
 		return err
 	}
 	commit, abort, err := s.prepareControllerPolicy(cluster, nil, next)
@@ -151,18 +154,24 @@ func (s *Server) runPolicyStream(ctx context.Context) {
 	}
 }
 
-func (s *Server) effectivePolicy(snap *policySnapshot, id string) controlstreams.PolicyBundle {
+func (s *Server) policyLabels(id string) map[string]string {
 	s.router.mu.RLock()
-	var labels map[string]string
+	defer s.router.mu.RUnlock()
 	if n := s.router.byID[id]; n != nil {
-		labels = s.router.effectiveNodeLabels(n, s.cfg.NodeLabels[id])
+		return s.router.effectiveNodeLabels(n, s.cfg.NodeLabels[id])
 	}
-	s.router.mu.RUnlock()
-	return s.policyForLabels(snap, id, labels)
+	return nil
 }
 
-func (s *Server) policyForLabels(snap *policySnapshot, id string, labels map[string]string) controlstreams.PolicyBundle {
-	out := snap.heads.Effective(id, labels)
+func (s *Server) effectivePolicy(snap *policySnapshot, id string) controlstreams.PolicyBundle {
+	return s.policyEnvelope(snap, snap.heads.Effective(id, s.policyLabels(id)))
+}
+
+func (s *Server) policyView(snap *policySnapshot, id string, labels map[string]string) controlstreams.PolicyBundle {
+	return s.policyEnvelope(snap, snap.heads.EffectiveView(id, labels))
+}
+
+func (s *Server) policyEnvelope(snap *policySnapshot, out controlstreams.PolicyBundle) controlstreams.PolicyBundle {
 	out.SchemaVersion, out.ClusterID = 1, s.cfg.ClusterID
 	out.Revision, out.IssuedAt, out.ParentRevision = snap.revision, snap.issuedAt, snap.parentRevision
 	out.RollbackToRevision = 0
@@ -188,6 +197,9 @@ func (s *Server) pushPolicies(ctx context.Context) {
 			return
 		}
 		p := s.effectivePolicy(snap, id)
+		if nodeagent.ValidateStreamPolicyRPCSize(p) != nil {
+			return
+		}
 		timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		if err := client.ApplyStreamPolicy(timeout, p); err == nil {
@@ -309,7 +321,12 @@ func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	writeJSON(w, 200, s.effectivePolicy(p, id))
+	effective := s.effectivePolicy(p, id)
+	if nodeagent.ValidateStreamPolicyRPCSize(effective) != nil {
+		reject(w, http.StatusServiceUnavailable, "policy unavailable")
+		return
+	}
+	writeJSON(w, 200, effective)
 }
 
 func (s *Server) publishPolicy(w http.ResponseWriter, r *http.Request) {
@@ -371,6 +388,667 @@ func (s *Server) commitPolicy(ctx context.Context, bundle controlstreams.PolicyB
 	return s.commitPolicyLocked(ctx, controlstreams.PolicyLogEntry{PolicyBundle: bundle})
 }
 
+// Publication, rollback and replica replay must all pass the same checks
+// before preparing admission (which intentionally ignores node-only lists).
+func (s *Server) validatePolicySnapshot(snap *policySnapshot) (controlstreams.PolicyBundle, error) {
+	cluster := s.policyView(snap, "", nil)
+	if validateStreamBundle(cluster) != nil || s.validateEffectivePolicySizes(snap, cluster) != nil {
+		return controlstreams.PolicyBundle{}, errInvalidBundle
+	}
+	return cluster, nil
+}
+
+func compatibleSelectors(a, b map[string]string) bool {
+	for k, v := range a {
+		if other, ok := b[k]; ok && other != v {
+			return false
+		}
+	}
+	return true
+}
+
+// Each list, raw JSON object or scalar is replaced as a unit in EffectiveView.
+// Measure only the leaves, once per declaration, not once per selector pair.
+type policyField struct {
+	size   int
+	source int // 1-based index into active candidate slice (0 for base/none)
+}
+
+type policySizeBound map[string][]policyField
+
+type policySectionMeta struct {
+	wrapperBytes int   // leading comma + key + colon + empty braces (or empty value for slice)
+	fieldKeyLen  []int // len(`"` + jsonName + `":`) per struct field
+}
+
+var policySections = buildPolicySectionMeta()
+
+func buildPolicySectionMeta() map[string]policySectionMeta {
+	meta := map[string]policySectionMeta{
+		"EgressBrokerRoutes": {wrapperBytes: len(`,"egressBrokerRoutes":`)},
+	}
+	for name, typ := range map[string]struct {
+		key string
+		t   reflect.Type
+	}{
+		"DataPlane":     {key: "dataPlane", t: reflect.TypeFor[controlstreams.DataPlanePolicy]()},
+		"Governance":    {key: "governance", t: reflect.TypeFor[controlstreams.GovernancePolicy]()},
+		"Observability": {key: "observability", t: reflect.TypeFor[controlstreams.ObservabilityPolicy]()},
+	} {
+		lens := make([]int, typ.t.NumField())
+		for i := range lens {
+			tag, _, _ := strings.Cut(typ.t.Field(i).Tag.Get("json"), ",")
+			lens[i] = len(tag) + 3 // `"` + tag + `":`
+		}
+		meta[name] = policySectionMeta{
+			wrapperBytes: len(typ.key) + 6, // `,"` + key + `":{}`
+			fieldKeyLen:  lens,
+		}
+	}
+	return meta
+}
+
+func (b policySizeBound) exactRPCBytes(baseBytes int) int {
+	total := baseBytes
+	for name, fields := range b {
+		meta := policySections[name]
+		if name == "EgressBrokerRoutes" {
+			if len(fields) > 0 && fields[0].size > 0 {
+				total += meta.wrapperBytes + fields[0].size
+			}
+			continue
+		}
+		total += meta.wrapperBytes
+		nonEmpty := 0
+		for i, f := range fields {
+			if f.size > 0 {
+				total += meta.fieldKeyLen[i] + f.size
+				if nonEmpty > 0 {
+					total++ // comma between sibling fields
+				}
+				nonEmpty++
+			}
+		}
+	}
+	return total
+}
+
+func (b policySizeBound) shapeKey() string {
+	var buf strings.Builder
+	for _, name := range []string{"DataPlane", "EgressBrokerRoutes", "Governance", "Observability"} {
+		fields, ok := b[name]
+		if !ok {
+			continue
+		}
+		buf.WriteString(name)
+		buf.WriteByte(':')
+		for i, f := range fields {
+			if f.size > 0 {
+				if i > 0 {
+					buf.WriteByte(',')
+				}
+				buf.WriteString(strconv.Itoa(i))
+				buf.WriteByte('=')
+				buf.WriteString(strconv.Itoa(f.size))
+			}
+		}
+		buf.WriteByte(';')
+	}
+	return buf.String()
+}
+
+func (b policySizeBound) hasDisjointFieldFrom(other policySizeBound) bool {
+	for name, fields := range other {
+		mine, ok := b[name]
+		if !ok {
+			return true
+		}
+		for i, f := range fields {
+			if f.size > 0 && (i >= len(mine) || mine[i].size == 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func measurePolicyFields(p controlstreams.PolicyBundle) (policySizeBound, error) {
+	b := make(policySizeBound)
+	for name, section := range map[string]any{
+		"DataPlane": p.DataPlane, "Governance": p.Governance, "Observability": p.Observability,
+	} {
+		v := reflect.ValueOf(section).Elem()
+		if !v.IsValid() {
+			continue
+		}
+		b[name] = make([]policyField, v.NumField())
+		for i := range b[name] {
+			f := v.Field(i)
+			if f.IsZero() {
+				continue
+			}
+			raw, err := json.Marshal(f.Interface())
+			if err != nil {
+				return nil, err
+			}
+			b[name][i] = policyField{size: len(raw)}
+		}
+	}
+	if p.EgressBrokerRoutes != nil {
+		raw, err := json.Marshal(p.EgressBrokerRoutes)
+		if err != nil {
+			return nil, err
+		}
+		b["EgressBrokerRoutes"] = []policyField{{size: len(raw)}}
+	}
+	return b, nil
+}
+
+func (b policySizeBound) include(other policySizeBound) {
+	b.includeFrom(other, 0)
+}
+
+func (b policySizeBound) includeFrom(other policySizeBound, source int) {
+	for name, fields := range other {
+		if b[name] == nil {
+			b[name] = make([]policyField, len(fields))
+			if source > 0 {
+				// Track empty-section wrapper contributor in slot 0 when newly added.
+				b[name][0].source = source
+			}
+		}
+		for i, f := range fields {
+			if f.size > b[name][i].size {
+				f.source = source
+				b[name][i] = f
+			}
+		}
+	}
+}
+
+func (b policySizeBound) overlay(other policySizeBound) {
+	for name, fields := range other {
+		if b[name] == nil {
+			b[name] = make([]policyField, len(fields))
+		}
+		for i, f := range fields {
+			if f.size != 0 {
+				b[name][i] = f
+			}
+		}
+	}
+}
+
+func (b policySizeBound) clone() policySizeBound {
+	out := make(policySizeBound, len(b))
+	for name, fields := range b {
+		out[name] = slices.Clone(fields)
+	}
+	return out
+}
+
+// unmasked returns the subset of b that is not already permanently masked by a
+// higher-precedence matched head (node override or higher-rank matched canary),
+// including newly introduced empty section wrappers (e.g. governance: {}).
+func (b policySizeBound) unmasked(rank uint64, lockedSection map[string]bool, lockedField map[string][]uint64) (policySizeBound, int) {
+	out := make(policySizeBound)
+	total := 0
+	for name, fields := range b {
+		lf := lockedField[name]
+		var kept []policyField
+		for i, f := range fields {
+			if f.size == 0 || i < len(lf) && lf[i] > rank {
+				continue
+			}
+			if kept == nil {
+				kept = make([]policyField, len(fields))
+			}
+			kept[i] = f
+			total += f.size
+		}
+		if kept != nil {
+			out[name] = kept
+		} else if !lockedSection[name] {
+			out[name] = make([]policyField, len(fields))
+			total++ // preserve non-empty contribution for wrapper overhead
+		}
+	}
+	return out, total
+}
+
+var largestPolicyScope = controlstreams.PolicyScope{Kind: controlstreams.ScopeNode, NodeID: strings.Repeat("x", 101)}
+
+func (s *Server) validateCanaryBounds(snap *policySnapshot) error {
+	type canary struct {
+		rank   uint64
+		scope  controlstreams.PolicyScope
+		fields policySizeBound
+		size   int
+	}
+	var canaries []canary
+	ids := []string{""}
+	var clusterFields policySizeBound
+	nodeOverrides := map[string]policySizeBound{}
+	all := make(policySizeBound)
+	for _, p := range snap.heads {
+		fields, err := measurePolicyFields(p)
+		if err != nil {
+			return err
+		}
+		all.include(fields)
+		switch p.Scope.Kind {
+		case controlstreams.ScopeCluster:
+			clusterFields = fields
+		case controlstreams.ScopeNode:
+			ids = append(ids, p.Scope.NodeID)
+			nodeOverrides[p.Scope.NodeID] = fields
+		case controlstreams.ScopeCanary:
+			size := len(fields)
+			for _, section := range fields {
+				for _, f := range section {
+					size += f.size
+				}
+			}
+			canaries = append(canaries, canary{rank: p.Revision, scope: p.Scope, fields: fields, size: size})
+		}
+	}
+	globalBaseBytes, err := nodeagent.StreamPolicyRPCSize(s.policyEnvelope(snap, controlstreams.PolicyBundle{Scope: largestPolicyScope}))
+	if err != nil {
+		return err
+	}
+	if all.exactRPCBytes(globalBaseBytes) <= controlstreams.MaxBytes {
+		return nil
+	}
+
+	// A bound can mix mutually exclusive selectors or fields permanently masked
+	// by an explicit node policy or higher-revision matched canary. Deduplicate
+	// equivalent node override shapes (keeping only the largest envelope per
+	// shape) and explore with O(fields) additive size math plus hard budgets so
+	// adversarial graphs can never stall the policy writer lock or replay.
+	const (
+		maxCanarySearchStatesPerShape = 4096
+		maxCanarySearchStatesTotal    = 65536
+	)
+	canariesByRank := slices.Clone(canaries)
+	slices.SortFunc(canariesByRank, func(a, b canary) int {
+		if a.rank < b.rank {
+			return -1
+		}
+		if a.rank > b.rank {
+			return 1
+		}
+		return 0
+	})
+	slices.SortFunc(canaries, func(a, b canary) int {
+		if a.rank > b.rank {
+			return -1
+		}
+		if a.rank < b.rank {
+			return 1
+		}
+		return b.size - a.size
+	})
+	lockFields := func(lockedSection map[string]bool, lockedField map[string][]uint64, rank uint64, fields policySizeBound) {
+		for name, section := range fields {
+			lockedSection[name] = true
+			lf := lockedField[name]
+			if len(lf) < len(section) {
+				lf = make([]uint64, len(section))
+				lockedField[name] = lf
+			}
+			for i, f := range section {
+				if f.size != 0 && rank > lf[i] {
+					lf[i] = rank
+				}
+			}
+		}
+	}
+	const nodeOverrideRank = ^uint64(0)
+	type nodeProblem struct {
+		id        string
+		baseBytes int
+	}
+	byShape := make(map[string]nodeProblem, len(ids))
+	shapeOrder := make([]string, 0, len(ids))
+	for _, id := range ids {
+		baseBytes := globalBaseBytes
+		if id != "" {
+			scope := controlstreams.PolicyScope{Kind: controlstreams.ScopeNode, NodeID: id}
+			baseBytes, err = nodeagent.StreamPolicyRPCSize(s.policyEnvelope(snap, controlstreams.PolicyBundle{Scope: scope}))
+			if err != nil {
+				return err
+			}
+		}
+		key := nodeOverrides[id].shapeKey()
+		prev, exists := byShape[key]
+		if !exists {
+			shapeOrder = append(shapeOrder, key)
+			byShape[key] = nodeProblem{id: id, baseBytes: baseBytes}
+		} else if baseBytes > prev.baseBytes {
+			byShape[key] = nodeProblem{id: id, baseBytes: baseBytes}
+		}
+	}
+	totalBudget := maxCanarySearchStatesTotal
+	for _, key := range shapeOrder {
+		prob := byShape[key]
+		id, baseBytes := prob.id, prob.baseBytes
+		shapeBudget := maxCanarySearchStatesPerShape
+		nodeLockedSection := map[string]bool{}
+		nodeLockedField := map[string][]uint64{}
+		if ov := nodeOverrides[id]; len(ov) != 0 {
+			lockFields(nodeLockedSection, nodeLockedField, nodeOverrideRank, ov)
+		}
+
+		var visit func(map[string]string, []canary) error
+		visit = func(labels map[string]string, remaining []canary) error {
+			current := make(policySizeBound)
+			if len(clusterFields) != 0 {
+				current.overlay(clusterFields)
+			}
+			lockedSection := maps.Clone(nodeLockedSection)
+			lockedField := make(map[string][]uint64, len(nodeLockedField))
+			for name, lf := range nodeLockedField {
+				lockedField[name] = slices.Clone(lf)
+			}
+			for _, c := range canariesByRank {
+				if c.scope.Matches(id, labels) {
+					current.overlay(c.fields)
+					lockFields(lockedSection, lockedField, c.rank, c.fields)
+				}
+			}
+			if ov := nodeOverrides[id]; len(ov) != 0 {
+				current.overlay(ov)
+			}
+			if current.exactRPCBytes(baseBytes) > controlstreams.MaxBytes {
+				p := s.policyView(snap, id, labels)
+				if id == "" {
+					p.Scope = largestPolicyScope
+				}
+				return nodeagent.ValidateStreamPolicyRPCSize(p)
+			}
+			if len(remaining) == 0 {
+				return nil
+			}
+			for name := range current {
+				lockedSection[name] = true
+			}
+
+			upper := current.clone()
+			for _, fields := range upper {
+				for i := range fields {
+					fields[i].source = 0
+				}
+			}
+			type activeCandidate struct {
+				c      canary
+				masked policySizeBound
+			}
+			var compatible []activeCandidate
+			for _, c := range remaining {
+				if c.scope.Matches(id, labels) || !compatibleSelectors(c.scope.Selector, labels) {
+					continue
+				}
+				masked, size := c.fields.unmasked(c.rank, lockedSection, lockedField)
+				if size == 0 {
+					continue
+				}
+				compatible = append(compatible, activeCandidate{c: c, masked: masked})
+				upper.includeFrom(masked, len(compatible))
+			}
+			// Collect only the small set of candidates that actually contributed
+			// a strictly larger field or new section wrapper to upper, ordered
+			// by descending bytes contributed so the largest conflicts split first.
+			wonBytes := make([]int, len(compatible))
+			var winners []int
+			for name, fields := range upper {
+				_, hadSection := current[name]
+				hasField := false
+				for _, f := range fields {
+					if f.size > 0 {
+						hasField = true
+						if f.source > 0 {
+							idx := f.source - 1
+							if wonBytes[idx] == 0 {
+								winners = append(winners, idx)
+							}
+							wonBytes[idx] += f.size
+						}
+					}
+				}
+				if !hasField && !hadSection && len(fields) > 0 && fields[0].source > 0 {
+					idx := fields[0].source - 1
+					if wonBytes[idx] == 0 {
+						winners = append(winners, idx)
+					}
+					wonBytes[idx]++
+				}
+			}
+			if len(winners) == 0 || upper.exactRPCBytes(baseBytes) <= controlstreams.MaxBytes {
+				return nil
+			}
+			if shapeBudget <= 0 || totalBudget <= 0 {
+				return errInvalidBundle
+			}
+			shapeBudget--
+			totalBudget--
+			slices.SortFunc(winners, func(a, b int) int {
+				if d := wonBytes[b] - wonBytes[a]; d != 0 {
+					return d
+				}
+				if compatible[a].c.rank > compatible[b].c.rank {
+					return -1
+				}
+				if compatible[a].c.rank < compatible[b].c.rank {
+					return 1
+				}
+				return a - b
+			})
+
+			// Narrow pivot candidates to the smallest largest-first prefix of
+			// winners that already overflows MaxBytes, so unrelated small-field
+			// conflicts never force branching ahead of the actual overflow core.
+			partial := upper
+			core := winners
+			if len(winners) > 1 {
+				partial = current.clone()
+				for _, fields := range partial {
+					for i := range fields {
+						fields[i].source = 0
+					}
+				}
+				core = make([]int, 0, len(winners))
+				for i, idx := range winners {
+					core = append(core, idx)
+					partial.includeFrom(compatible[idx].masked, idx+1)
+					if i+1 == len(winners) || partial.exactRPCBytes(baseBytes) > controlstreams.MaxBytes {
+						break
+					}
+				}
+			}
+
+			// Conflict-driven pivot selection on core:
+			// 1) If any two core winners have mutually exclusive selectors, pick
+			//    the conflicting core member that eliminates the most cross-field
+			//    compatible candidates (e.g. a single selector excluding a whole
+			//    group of alternative scalar values), tie-breaking by bytes/rank.
+			// 2) Otherwise all core winners are pairwise compatible: test their
+			//    union directly (immediate witness on real overflow), or split on
+			//    the highest-rank core winner masking the largest unrealized field.
+			pivot := -1
+			inConflict := make([]bool, len(core))
+			hasConflict := false
+			for i := 0; i < len(core); i++ {
+				for j := i + 1; j < len(core); j++ {
+					a, b := core[i], core[j]
+					if !compatibleSelectors(compatible[a].c.scope.Selector, compatible[b].c.scope.Selector) {
+						inConflict[i], inConflict[j] = true, true
+						hasConflict = true
+					}
+				}
+			}
+			if hasConflict {
+				bestCross := -1
+				for i, idx := range core {
+					if !inConflict[i] {
+						continue
+					}
+					cross := 0
+					for j, other := range compatible {
+						if j == idx || compatibleSelectors(compatible[idx].c.scope.Selector, other.c.scope.Selector) {
+							continue
+						}
+						if compatible[idx].masked.hasDisjointFieldFrom(other.masked) {
+							cross++
+						}
+					}
+					if pivot < 0 || cross > bestCross || cross == bestCross && (wonBytes[idx] > wonBytes[pivot] ||
+						wonBytes[idx] == wonBytes[pivot] && compatible[idx].c.rank > compatible[pivot].c.rank) {
+						bestCross = cross
+						pivot = idx
+					}
+				}
+			}
+			if pivot < 0 {
+				union := maps.Clone(labels)
+				if union == nil {
+					union = make(map[string]string)
+				}
+				for _, idx := range core {
+					maps.Copy(union, compatible[idx].c.scope.Selector)
+				}
+				unionBound := make(policySizeBound)
+				if len(clusterFields) != 0 {
+					unionBound.overlay(clusterFields)
+				}
+				for _, c := range canariesByRank {
+					if c.scope.Matches(id, union) {
+						unionBound.overlay(c.fields)
+					}
+				}
+				if ov := nodeOverrides[id]; len(ov) != 0 {
+					unionBound.overlay(ov)
+				}
+				if unionBound.exactRPCBytes(baseBytes) > controlstreams.MaxBytes {
+					pUnion := s.policyView(snap, id, union)
+					if id == "" {
+						pUnion.Scope = largestPolicyScope
+					}
+					return nodeagent.ValidateStreamPolicyRPCSize(pUnion)
+				}
+				// The core union fit while partial overflowed, so at least one
+				// core field was masked in union. Pivot on the highest-rank core
+				// winner masking the largest unrealized field (or the unrealized
+				// contributor itself if masked by an external canary).
+				bestDelta := -1
+				for name, fields := range partial {
+					uf := unionBound[name]
+					for i, f := range fields {
+						uSize := 0
+						if i < len(uf) {
+							uSize = uf[i].size
+						}
+						if f.size <= uSize {
+							continue
+						}
+						delta := f.size - uSize
+						if delta <= bestDelta {
+							continue
+						}
+						srcRank := uint64(0)
+						if f.source > 0 {
+							srcRank = compatible[f.source-1].c.rank
+						}
+						cand := -1
+						for _, idx := range core {
+							cf := compatible[idx].c.fields[name]
+							if i < len(cf) && cf[i].size != 0 && compatible[idx].c.rank > srcRank {
+								if cand < 0 || compatible[idx].c.rank > compatible[cand].c.rank {
+									cand = idx
+								}
+							}
+						}
+						if cand < 0 && f.source > 0 {
+							cand = f.source - 1
+						}
+						if cand >= 0 {
+							bestDelta = delta
+							pivot = cand
+						}
+					}
+				}
+				if pivot < 0 {
+					pivot = core[0]
+				}
+			}
+
+			next := make([]canary, 0, len(compatible)-1)
+			for i, item := range compatible {
+				if i != pivot {
+					next = append(next, item.c)
+				}
+			}
+			merged := maps.Clone(compatible[pivot].c.scope.Selector)
+			maps.Copy(merged, labels)
+			if err := visit(merged, next); err != nil {
+				return err
+			}
+			return visit(labels, next)
+		}
+		if err := visit(nil, canaries); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) validateEffectivePolicySizes(snap *policySnapshot, cluster controlstreams.PolicyBundle) error {
+	// Every registered or future node either has a specific head or is
+	// covered by the longest valid unscoped node envelope (101 ASCII bytes).
+	ids := []string{""}
+	var selectors []map[string]string
+	for _, p := range snap.heads {
+		switch p.Scope.Kind {
+		case controlstreams.ScopeNode:
+			ids = append(ids, p.Scope.NodeID)
+		case controlstreams.ScopeCanary:
+			if len(selectors) == 6 {
+				return s.validateCanaryBounds(snap)
+			}
+			selectors = append(selectors, p.Scope.Selector)
+		}
+	}
+
+	// The union of matching selectors reproduces the exact overlay. Include
+	// subsets too: a later canary can clear a large inherited list.
+	views := []map[string]string{nil}
+	for _, selector := range selectors {
+		for _, labels := range views {
+			if compatibleSelectors(selector, labels) {
+				union := maps.Clone(selector)
+				maps.Copy(union, labels)
+				views = append(views, union)
+			}
+		}
+	}
+	for _, id := range ids {
+		for _, labels := range views {
+			p := cluster
+			if id != "" || labels != nil {
+				p = s.policyView(snap, id, labels)
+			}
+			if id == "" {
+				// Change the envelope after matching, so even a real head
+				// with this exact name cannot mask an inherited limit.
+				p.Scope = largestPolicyScope
+			}
+			if err := nodeagent.ValidateStreamPolicyRPCSize(p); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) commitPolicyLocked(ctx context.Context, entry controlstreams.PolicyLogEntry) (uint64, string, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, "", err
@@ -399,11 +1077,11 @@ func (s *Server) commitPolicyLocked(ctx context.Context, entry controlstreams.Po
 	if err := ctx.Err(); err != nil {
 		return 0, "", err
 	}
-	// A valid fragment can still violate the inherited timeout or data-plane
-	// constraints. Validate the resolved values before accepting the revision.
-	cluster := s.policyForLabels(next, "", nil)
-	if err := validateStreamBundle(cluster); err != nil {
-		return 0, "", errInvalidBundle
+	// A valid fragment can still violate the inherited timeout, data-plane, or
+	// effective RPC size constraints. Validate before accepting the revision.
+	cluster, err := s.validatePolicySnapshot(next)
+	if err != nil {
+		return 0, "", err
 	}
 	commit, abort, err := s.prepareControllerPolicy(cluster, nil, next)
 	if err != nil {
@@ -423,7 +1101,7 @@ func (s *Server) commitPolicyLocked(ctx context.Context, entry controlstreams.Po
 	if bundle.Scope.Kind == controlstreams.ScopeNode {
 		effective = s.effectivePolicy(next, bundle.Scope.NodeID)
 	} else if bundle.Scope.Kind == controlstreams.ScopeCanary {
-		effective = s.policyForLabels(next, "", bundle.Scope.Selector)
+		effective = s.policyView(next, "", bundle.Scope.Selector)
 	}
 	return bundle.Revision, bundleDigest(effective), nil
 }

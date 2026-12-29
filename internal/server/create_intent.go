@@ -53,6 +53,7 @@ type createIntentEnvelope struct {
 	Acceptance  string         `json:"acceptance"`
 	State       string         `json:"state"`
 	Code        string         `json:"code,omitempty"`
+	ErrorCode   string         `json:"error_code,omitempty"`
 	ExpiresAt   string         `json:"expiresAt,omitempty"`
 	Sandbox     map[string]any `json:"sandbox,omitempty"`
 }
@@ -114,10 +115,13 @@ func decodeCreateIntent(raw json.RawMessage) (createIntentRequest, error) {
 		!validCreateIntentScope(request.ClusterID, request.Owner) {
 		return request, errCreateIntentShape
 	}
-	spec, err := createIntentObject(values["spec"], "templateID", "storageBindingID", "storageMode", "timeout", "volumes", "metadata", "envVars", "allow_internet_access", "network", "egress")
+	spec, err := createIntentObject(values["spec"], "templateID", "storageBindingID", "storageMode", "timeout", "volumes", "metadata", "envVars", "allow_internet_access", "network", "egress", "qos")
 	if err != nil || !createIntentRequired(spec, "templateID", &request.Spec.TemplateID) ||
 		!createIntentRequired(spec, "timeout", &request.Spec.TimeoutSeconds) ||
 		!core.ValidStaticTemplateID(request.Spec.TemplateID) || request.Spec.TimeoutSeconds < 1 || request.Spec.TimeoutSeconds > 86400 {
+		return request, errCreateIntentShape
+	}
+	if _, exists := spec["qos"]; exists && !createIntentRequired(spec, "qos", &request.Spec.QoS) {
 		return request, errCreateIntentShape
 	}
 	if raw, ok := spec["volumes"]; ok {
@@ -527,11 +531,11 @@ func createIntentRefusal(err error) (int, string) {
 	switch execution.Code {
 	case "node_draining", "policy_version_conflict", "template_manifest_mismatch":
 		return http.StatusConflict, execution.Code
-	case "template_unavailable":
+	case "template_unavailable", "qos_policy_unavailable":
 		return http.StatusServiceUnavailable, execution.Code
 	case "node_capacity":
 		return http.StatusTooManyRequests, execution.Code
-	case "invalid_request", "storage_binding_missing":
+	case "invalid_request", "storage_binding_missing", qosExceedsPolicy:
 		return http.StatusBadRequest, execution.Code
 	}
 	return 0, ""
@@ -579,6 +583,9 @@ func (s *sandboxGateway) writeCreateIntent(w http.ResponseWriter, post bool, loc
 
 func (s *sandboxGateway) writeCreateIntentStatus(w http.ResponseWriter, locator createIntentLocator, result nodeagent.CreateResult, status int) {
 	envelope := createIntentEnvelope{Version: 1, Descriptor: locator.Descriptor, OperationID: locator.OperationID, SandboxID: locator.SandboxID, Acceptance: result.Acceptance, State: result.State, Code: result.Code}
+	if status == http.StatusBadRequest && result.Code == qosExceedsPolicy {
+		envelope.ErrorCode = result.Code
+	}
 	if result.Acceptance == "accepted" && result.State == "ready" && result.Instance != nil {
 		envelope.ExpiresAt = result.Instance.ExpiresAt.UTC().Format(time.RFC3339Nano)
 		var ok bool
