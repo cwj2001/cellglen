@@ -96,7 +96,7 @@ func TestRuntimeCPURecoveryScanFailureCannotReopenOnWriterProbe(t *testing.T) {
 	var mode string
 	fcMust(t, n.db.QueryRow("PRAGMA journal_mode=DELETE").Scan(&mode))
 	unlock := runtimeCPULockLedger(t, n, "exclusive")
-	n.recoverRuntimeCPUCustody()
+	fcMust(t, n.recoverRuntimeCPUCustody())
 	unlock()
 	if !isSQLiteContentionError(n.ledgerErr) || n.ledgerErrRecoverable {
 		t.Fatalf("incomplete recovery was not latched: err=%v recoverable=%t", n.ledgerErr, n.ledgerErrRecoverable)
@@ -116,9 +116,86 @@ func TestRuntimeCPURecoveryFencesOrphanedRun(t *testing.T) {
 	_, err := n.db.Exec("PRAGMA foreign_keys=OFF; DELETE FROM resident; PRAGMA foreign_keys=ON")
 	fcMust(t, err)
 	n.committed = 0
-	n.recoverRuntimeCPUCustody()
+	fcMust(t, n.recoverRuntimeCPUCustody())
 	if !n.NativeCustodyUnknown("orphan") || !errors.Is(n.ledgerErr, sql.ErrNoRows) || n.ledgerErrRecoverable {
 		t.Fatalf("orphaned receipt did not reach custody recovery: %v", n.ledgerErr)
+	}
+}
+
+func TestRuntimeCPURecoveryRetriesRetirementReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code sqlite3.ErrNo
+	}{
+		{"busy", sqlite3.ErrBusy},
+		{"full", sqlite3.ErrFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claim, run, child := runtimeCPUStartupTestClaim(t, 400)
+			n, sid, receipt := claim.node, claim.sid, run.Receipt()
+			fcMust(t, claim.Finish(true, false))
+			runtimeCPUTestWrite(t, child, "cgroup.events", "populated 0\n")
+			run.removeDir = func(int, string) error { return os.RemoveAll(child) }
+			_, _, err := n.prepareRetireRuntimeCPURunForDelete(t.Context(), sid, receipt.Spec.Home)
+			fcMust(t, err)
+			// Model restart after unlink but before the retirement receipt
+			// and reservation removal have committed.
+			fcMust(t, run.Close())
+			delete(n.runtimeCPU.runs, sid)
+			original, err := n.readRuntimeCPURun(sid)
+			fcMust(t, err)
+			if original.state != "retiring" || original.receipt != receipt {
+				t.Fatalf("missing original retirement marker: %+v", original)
+			}
+			var charge int64
+			var phase, reason string
+			const resident = `SELECT charged,phase,reason FROM resident WHERE sid=?`
+			fcMust(t, n.db.QueryRow(resident, sid).Scan(&charge, &phase, &reason))
+
+			var relieve func()
+			if tc.code == sqlite3.ErrFull {
+				relieve = runtimeCPUPagePressure(t, n, `CREATE TRIGGER full_receipt BEFORE UPDATE ON runtime_cpu_run
+					WHEN NEW.state='retired' BEGIN INSERT INTO ledger_pressure VALUES(zeroblob(1048576)); END`)
+			} else {
+				_, err := n.db.Exec("PRAGMA busy_timeout=0")
+				fcMust(t, err)
+				// WAL permits the original receipt and debit reads under
+				// this lock, but the final receipt write cannot begin.
+				relieve = runtimeCPULockLedger(t, n, "immediate")
+			}
+			err = n.recoverRuntimeCPUCustody()
+			relieve()
+			var sqliteErr sqlite3.Error
+			if !errors.As(err, &sqliteErr) || sqliteErr.Code != tc.code || n.ledgerErr != nil || n.NativeCustodyUnknown(sid) {
+				t.Fatalf("incomplete recovery did not return a retryable startup error: err=%v ledger=%v unknown=%t", err, n.ledgerErr, n.NativeCustodyUnknown(sid))
+			}
+
+			var rawState, encoded, afterPhase, afterReason string
+			var afterCharge int64
+			fcMust(t, n.db.QueryRow("SELECT state,receipt FROM runtime_cpu_run WHERE sid=?", sid).Scan(&rawState, &encoded))
+			fcMust(t, n.db.QueryRow(resident, sid).Scan(&afterCharge, &afterPhase, &afterReason))
+			if rawState != "intent" || encoded != original.encoded || afterCharge != charge ||
+				afterPhase != phase || afterReason != reason || n.committed != charge || charge == 0 {
+				t.Fatalf("failed recovery changed intent or debit: state=%q charge=%d/%d phase=%q reason=%q", rawState, afterCharge, n.committed, afterPhase, afterReason)
+			}
+
+			if tc.code == sqlite3.ErrFull {
+				_, err := n.db.Exec("DROP TRIGGER full_receipt")
+				fcMust(t, err)
+			}
+			reopened := reopenRuntimeCPUStartup(t, n, n.runtimeCPU.receipt, 400)
+			record, err := reopened.readRuntimeCPURun(sid)
+			fcMust(t, err)
+			receipt.Configured, receipt.Retired = false, true
+			if record.state != "retired" || record.receipt != receipt || reopened.committed != charge ||
+				reopened.ledgerErr != nil || reopened.NativeCustodyUnknown(sid) {
+				t.Fatalf("retry did not settle the original receipt without refund: record=%+v charge=%d ledger=%v", record, reopened.committed, reopened.ledgerErr)
+			}
+			fcMust(t, reopened.ConfirmAbsent(sid, receipt.Spec.Home))
+			if reopened.committed != 0 {
+				t.Fatalf("confirmed removal retained the charge: %d", reopened.committed)
+			}
+		})
 	}
 }
 

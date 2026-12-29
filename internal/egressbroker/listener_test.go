@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 )
@@ -153,6 +154,78 @@ func TestSlotBrokerListenerDropConnectionsPreservesListenerAndAbortsInFlight(t *
 	}
 	if resp2.StatusCode != http.StatusOK || string(body) != "ok" {
 		t.Fatalf("unexpected post-drop response: status=%d body=%q", resp2.StatusCode, body)
+	}
+}
+
+func TestSlotBrokerListenerCloseJoinsTLSAuthorization(t *testing.T) {
+	const host = "join.example.test"
+	tlsCfg, roots := testSlotTLSConfig(t, host)
+	entered, cancelled, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	releaseAuth := sync.OnceFunc(func() { close(release) })
+	tlsCfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		close(entered)
+		<-hello.Context().Done()
+		close(cancelled)
+		<-release
+		close(finished)
+		return nil, ErrRouteDenied
+	}
+	l, err := ListenSlot(SlotBrokerListenerConfig{
+		ListenAddr: netip.MustParseAddrPort("127.0.0.1:0"),
+		PinnedPeer: netip.MustParseAddr("127.0.0.1"),
+		TLSConfig:  tlsCfg,
+		Handler:    http.NotFoundHandler(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	defer releaseAuth()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	dialer := tls.Dialer{Config: &tls.Config{ServerName: host, RootCAs: roots, MinVersion: tls.VersionTLS12}}
+	dialed := make(chan error, 1)
+	go func() {
+		c, err := dialer.DialContext(ctx, "tcp", l.Addr().String())
+		if c != nil {
+			_ = c.Close()
+		}
+		dialed <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-dialed:
+		t.Fatalf("TLS authorization did not start: %v", err)
+	case <-ctx.Done():
+		t.Fatal("TLS authorization did not start")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- l.Close() }()
+	select {
+	case <-cancelled:
+	case <-ctx.Done():
+		t.Fatal("listener did not cancel in-flight TLS authorization")
+	}
+	select {
+	case <-closed:
+		t.Fatal("listener closed before TLS authorization finished")
+	case <-time.After(25 * time.Millisecond):
+	}
+	releaseAuth()
+	select {
+	case <-closed:
+		select {
+		case <-finished:
+		default:
+			t.Fatal("TLS authorization still running after close")
+		}
+	case <-ctx.Done():
+		t.Fatal("listener did not close after TLS authorization finished")
+	}
+	if err := <-dialed; err == nil {
+		t.Fatal("TLS handshake succeeded while closing the listener")
 	}
 }
 

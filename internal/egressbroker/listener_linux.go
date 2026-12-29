@@ -57,7 +57,7 @@ type SlotBrokerListener struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
-	handlerWG sync.WaitGroup
+	requestWG sync.WaitGroup
 	closeOnce sync.Once
 	closeErr  error
 
@@ -180,15 +180,11 @@ func ListenSlot(cfg SlotBrokerListenerConfig) (*SlotBrokerListener, error) {
 	}
 
 	boundedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		l.connMu.Lock()
-		if l.closed {
-			l.connMu.Unlock()
+		if !l.beginRequest() {
 			writeBrokerError(w, http.StatusServiceUnavailable, "egress broker closing")
 			return
 		}
-		l.handlerWG.Add(1)
-		l.connMu.Unlock()
-		defer l.handlerWG.Done()
+		defer l.requestWG.Done()
 
 		select {
 		case l.sem <- struct{}{}:
@@ -201,6 +197,15 @@ func ListenSlot(cfg SlotBrokerListenerConfig) (*SlotBrokerListener, error) {
 	})
 
 	tlsCfg := cfg.TLSConfig.Clone()
+	if authorize := tlsCfg.GetConfigForClient; authorize != nil {
+		tlsCfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if !l.beginRequest() {
+				return nil, ErrRouteDenied
+			}
+			defer l.requestWG.Done()
+			return authorize(hello)
+		}
+	}
 	if tlsCfg.MinVersion < tls.VersionTLS12 {
 		tlsCfg.MinVersion = tls.VersionTLS12
 	}
@@ -304,10 +309,21 @@ func (l *SlotBrokerListener) Close() error {
 			_ = c.Close()
 		}
 		l.wg.Wait()
-		l.handlerWG.Wait()
+		l.requestWG.Wait()
 		l.closeErr = errSrv
 	})
 	return l.closeErr
+}
+
+// TLS authorization can emit audit events before HTTP admits a request.
+func (l *SlotBrokerListener) beginRequest() bool {
+	l.connMu.Lock()
+	defer l.connMu.Unlock()
+	if l.closed {
+		return false
+	}
+	l.requestWG.Add(1)
+	return true
 }
 
 // listenTCPWithTransientRetry binds addr and briefly retries transient

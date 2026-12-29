@@ -128,7 +128,11 @@ func newLinuxResourceReader() (*linuxResourceReader, error) {
 	return r, nil
 }
 func processCgroup(pid string) (string, error) {
-	b, err := os.ReadFile("/proc/" + pid + "/cgroup")
+	return readProcessCgroup(pid, os.ReadFile)
+}
+
+func readProcessCgroup(pid string, readFile func(string) ([]byte, error)) (string, error) {
+	b, err := readFile("/proc/" + pid + "/cgroup")
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
 		return "", errNativeProcessExited
 	}

@@ -382,6 +382,145 @@ func TestGatewayTCPTunnelLease(t *testing.T) {
 	}
 }
 
+type stallTunnelHijackWriter struct {
+	http.ResponseWriter
+	t        *testing.T
+	hijacked bool
+}
+
+func (w *stallTunnelHijackWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *stallTunnelHijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.hijacked = true
+		time.Sleep(10*time.Second + 100*time.Millisecond)
+	}
+	return conn, rw, err
+}
+
+func (w *stallTunnelHijackWriter) WriteHeader(status int) {
+	if w.hijacked {
+		w.t.Errorf("wrote status %d after hijack", status)
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *stallTunnelHijackWriter) Write(p []byte) (int, error) {
+	if w.hijacked {
+		w.t.Error("wrote a response body after hijack")
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func TestGatewayTCPTunnelSetupDeadline(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		remote      bool
+		stallHijack bool
+	}{{"established local", false, false}, {"established remote", true, false}, {"timeout at local hijack", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			backend, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer backend.Close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				conn, err := backend.Accept()
+				if err == nil {
+					defer conn.Close()
+					_, _ = io.Copy(conn, conn)
+				}
+			}()
+			cfg, engine := newJournalHTTPNode(t, "base", 5)
+			cfg.HTTPPorts, cfg.PublicAppPorts = []int{8080, 8081}, []int{8080, 8081}
+			cfg.PortMin = backend.Addr().(*net.TCPAddr).Port
+			cfg.PortMax = cfg.PortMin + 2
+			serve := httptest.NewServer
+			handoffDone := make(chan struct{})
+			if tc.stallHijack {
+				serve = func(h http.Handler) *httptest.Server {
+					return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if guestproxy.IsTCPTunnelUpgrade(r) && r.URL.Path == "/race" {
+							defer close(handoffDone)
+							w = &stallTunnelHijackWriter{ResponseWriter: w, t: t}
+						}
+						h.ServeHTTP(w, r)
+					}))
+				}
+			}
+			f := newJournalHTTPFixture(t, cfg, engine, tc.remote, serve)
+			created := f.request(f.public, "POST", "/v2/sandboxes", `{"timeout":60,"tcpPorts":[8080]}`, nil, 201)
+			id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
+			if tc.stallHijack {
+				h := datagateway.NewHandlerWithOptions(f.app.resolveDataTarget, datagateway.HandlerOptions{SandboxDomain: f.app.cfg.SandboxDomain, MaxConcurrentTCPTunnels: 1})
+				f.app.dataHandler.Store(&h)
+				conn, err := net.DialTimeout("tcp", f.server.Listener.Addr().String(), 2*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				if err := conn.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fmt.Fprintf(conn, "GET /race HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: cellglen-tcp\r\nX-CellGlen-TCP-Version: 1\r\nE2b-Sandbox-Id: %s\r\nE2b-Sandbox-Port: 8080\r\nX-Access-Token: %s\r\n\r\n", id, token); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := bufio.NewReader(conn).ReadByte(); err != io.EOF {
+					t.Fatalf("late local hijack must close without an HTTP response, read error=%v", err)
+				}
+				for _, ch := range []<-chan struct{}{handoffDone, done} {
+					select {
+					case <-ch:
+					case <-time.After(3 * time.Second):
+						t.Fatal("local handoff leaked the handler or guest connection")
+					}
+				}
+				if _, _, err := dialTCPTunnel(f, false, id, 8080, "invalid", http.StatusUnauthorized); err != nil {
+					t.Fatalf("timed-out local handoff leaked its permit: %v", err)
+				}
+				return
+			}
+			conn, reader, err := dialTCPTunnel(f, tc.remote, id, 8080, token, http.StatusSwitchingProtocols)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			echo := func(payload string) {
+				t.Helper()
+				if _, err := io.WriteString(conn, payload); err != nil {
+					t.Fatal(err)
+				}
+				got := make([]byte, len(payload))
+				if _, err := io.ReadFull(reader, got); err != nil || string(got) != payload {
+					t.Fatalf("echo: got %q, %v, want %q", got, err, payload)
+				}
+			}
+			echo("\x00\xffbefore setup deadline\r\n")
+			time.Sleep(10*time.Second + 100*time.Millisecond)
+			echo("\xfe\x00after setup deadline\r\n")
+			if err := conn.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reader.ReadByte(); err != io.EOF {
+				t.Fatalf("closing the stream: %v", err)
+			}
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("guest socket survived the connection")
+			}
+		})
+	}
+}
+
 func isTCPTimeout(err error) bool {
 	e, ok := err.(net.Error)
 	return ok && e.Timeout()

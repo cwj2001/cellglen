@@ -5,6 +5,8 @@ package worker
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -95,12 +97,9 @@ func (f *Firecracker) readVMLogs(ctx context.Context, id string, stopping bool) 
 	if stopping && logs.Exit == nil {
 		logs.Exit = &diagnostics.VMExit{Timestamp: time.Now().UTC(), Reason: "stopped"}
 	}
+	raw, info := readVMSerialTail(file, info)
 	logs.serial = info
 	logs.SerialAt = info.ModTime().UTC()
-	raw := make([]byte, min(diagnostics.MaxSerialBytes, info.Size()))
-	if _, err := file.ReadAt(raw, info.Size()-int64(len(raw))); err != nil {
-		return logs
-	}
 	for len(raw) != 0 && len(logs.SerialTail) < diagnostics.MaxLimit {
 		i := bytes.LastIndexByte(raw, '\n')
 		line := bytes.TrimSpace(raw[i+1:])
@@ -111,4 +110,38 @@ func (f *Firecracker) readVMLogs(ctx context.Context, id string, stopping bool) 
 	}
 	slices.Reverse(logs.SerialTail)
 	return logs
+}
+
+type vmSerialReader interface {
+	Stat() (os.FileInfo, error)
+	ReadAt([]byte, int64) (int, error)
+}
+
+func readVMSerialTail(file vmSerialReader, info os.FileInfo) ([]byte, os.FileInfo) {
+	var raw []byte
+	for attempt := 0; ; attempt++ {
+		size := min(diagnostics.MaxSerialBytes, info.Size())
+		if size == 0 {
+			return nil, info
+		}
+		if int64(cap(raw)) < size {
+			raw = make([]byte, size)
+		} else {
+			raw = raw[:size]
+		}
+		_, err := file.ReadAt(raw, info.Size()-size)
+		if err == nil {
+			return raw, info
+		}
+		if attempt != 0 || !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, info
+		}
+		// Compaction can move EOF below the read offset. Re-stat the same
+		// pinned inode once, rather than giving up or following a new run.
+		fresh, err := file.Stat()
+		if err != nil {
+			return nil, info
+		}
+		info = fresh
+	}
 }

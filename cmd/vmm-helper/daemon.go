@@ -23,6 +23,7 @@ import (
 
 const (
 	daemonMaxConcurrentRPCs  = 256
+	daemonMaxConcurrentDNS   = 64
 	daemonMaxConcurrentStats = 16
 	daemonMaxConcurrentPings = 16
 	daemonPingTimeout        = 2 * time.Second
@@ -112,6 +113,7 @@ type daemonServer struct {
 	lockPolicy      func(path string) (io.Closer, error)
 	lockStatsPolicy func(path string) (io.Closer, error)
 	openAuth        func(reaper *pidfdReaper) (*authority, error)
+	dnsDeps         func(*authority) domainQueryDeps
 	peerCred        func(*net.UnixConn) (unix.Ucred, error)
 	verifyPeer      func(cred unix.Ucred, cfg firecracker.JailConfig) error
 	chownSocket     func(path string, uid, gid int) error
@@ -126,6 +128,7 @@ type daemonServer struct {
 	readSem  chan struct{} // bounds non-root workers reading requests
 	waitSem  chan struct{} // bounds lifecycle workers waiting for sem
 	sem      chan struct{}
+	dnsSem   chan struct{}
 	statsSem chan struct{}
 	pingSem  chan struct{} // independent budget for root probes
 	wg       sync.WaitGroup
@@ -140,23 +143,27 @@ func defaultDaemonVerifyPeer(cred unix.Ucred, cfg firecracker.JailConfig) error 
 
 func newDaemonServer(socketPath, policyPath string, reaper *pidfdReaper) *daemonServer {
 	return &daemonServer{
-		socketPath: socketPath,
-		policyPath: policyPath,
-		reaper:     reaper,
-		lockPolicy: func(path string) (io.Closer, error) {
-			return helperpolicy.Lock(path, false)
-		},
+		socketPath:      socketPath,
+		policyPath:      policyPath,
+		reaper:          reaper,
+		lockPolicy:      sharedPolicyLock,
 		lockStatsPolicy: readOnlyPolicyLock,
 		openAuth:        openAuthorityForDaemon,
+		dnsDeps:         (*authority).domainQueryDeps,
 		peerCred:        firecracker.PeerCredentials,
 		verifyPeer:      defaultDaemonVerifyPeer,
 		chownSocket:     os.Chown,
-		readSem:         make(chan struct{}, daemonMaxConcurrentRPCs),
+		readSem:         make(chan struct{}, daemonMaxConcurrentRPCs+daemonMaxConcurrentDNS+daemonMaxConcurrentStats),
 		waitSem:         make(chan struct{}, daemonMaxConcurrentRPCs),
 		sem:             make(chan struct{}, daemonMaxConcurrentRPCs),
+		dnsSem:          make(chan struct{}, daemonMaxConcurrentDNS),
 		statsSem:        make(chan struct{}, daemonMaxConcurrentStats),
 		pingSem:         make(chan struct{}, daemonMaxConcurrentPings),
 	}
+}
+
+func sharedPolicyLock(path string) (io.Closer, error) {
+	return helperpolicy.Lock(path, false)
 }
 
 func openAuthorityForDaemon(reaper *pidfdReaper) (*authority, error) {
@@ -496,8 +503,18 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn, cred 
 	}
 
 	// Transfer the read permit before waiting on lifecycle capacity or locks.
-	// Saturated stats never wait for or take a lifecycle permit.
-	if req.Verb == firecracker.HelperStatsVerb {
+	// DNS and stats never queue behind or consume lifecycle permits.
+	switch req.Verb {
+	case "net-dns":
+		select {
+		case d.dnsSem <- struct{}{}:
+			<-permit
+			permit = d.dnsSem
+		default:
+			writeErr(errDaemonBusy.Error(), "")
+			return
+		}
+	case firecracker.HelperStatsVerb:
 		select {
 		case d.statsSem <- struct{}{}:
 			<-permit
@@ -506,7 +523,7 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn, cred 
 			writeErr(errStatsUnavailable.Error(), "")
 			return
 		}
-	} else {
+	default:
 		select {
 		case d.waitSem <- struct{}{}:
 			<-permit
@@ -537,6 +554,9 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn, cred 
 	err = func() error {
 		if req.Verb == firecracker.HelperStatsVerb {
 			return d.writeStats(cred, req.Args, input, &outBuf)
+		}
+		if req.Verb == "net-dns" {
+			return dispatchDomainDNS(ctx, req.Args, func() ([]byte, error) { return input, nil }, &outBuf, d.dnsAuthority(cred))
 		}
 		policyLock, err := d.lockPolicy(d.policyPath)
 		if err != nil {
@@ -584,9 +604,38 @@ func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn, cred 
 }
 
 func (d *daemonServer) serve(ctx context.Context, ln *net.UnixListener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var fatal <-chan error
+	if d.reaper != nil {
+		fatal = d.reaper.fatal
+		d.wg.Go(func() { d.maintainSerialLogs(ctx) })
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		defer signal.Stop(hup)
+		// Join any in-progress reload before final authority eviction.
+		d.wg.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-hup:
+					d.reloadOnSIGHUP()
+				}
+			}
+		})
+	}
+	stopped := make(chan error, 1)
 	go func() {
-		<-ctx.Done()
+		var cause error
+		select {
+		case <-ctx.Done():
+		case err := <-fatal:
+			cause = fmt.Errorf("pidfd reaper failed: %w", err)
+			cancel()
+		}
 		_ = ln.Close()
+		stopped <- cause
 	}()
 	for {
 		conn, err := ln.AcceptUnix()
@@ -633,9 +682,14 @@ func (d *daemonServer) serve(ctx context.Context, ln *net.UnixListener) error {
 			_ = conn.Close()
 		}
 	}
+	cancel()
+	// Pool eviction may itself wait on a slot lock. Keep the entire drain
+	// inside one deadline, including when epoll, not a signal, stopped us.
 	done := make(chan struct{})
 	go func() {
 		d.wg.Wait()
+		d.evictIdleAuthority()
+		d.teardown.Close(0)
 		d.jailNS.close()
 		close(done)
 	}()
@@ -643,9 +697,7 @@ func (d *daemonServer) serve(ctx context.Context, ln *net.UnixListener) error {
 	case <-done:
 	case <-time.After(daemonShutdownTimeout):
 	}
-	d.evictIdleAuthority()
-	d.teardown.Close(daemonShutdownTimeout)
-	return nil
+	return <-stopped
 }
 
 func bindDaemonSocket(socketPath string, nodeGID int, requireRootParent bool) (*net.UnixListener, uint64, uint64, error) {
@@ -766,11 +818,11 @@ func runDaemon(args []string) error {
 	// After bind, serve owns the descriptors through the last in-flight RPC.
 	defer func() {
 		if srv.sockIno == 0 {
+			srv.teardown.Close(daemonShutdownTimeout)
 			srv.jailNS.close()
 		}
 	}()
 	srv.teardown = newAsyncTeardown(defaultTeardownWorkers, defaultTeardownQueue)
-	defer srv.teardown.Close(daemonShutdownTimeout)
 	srv.warmPoolEnabled = true
 
 	// Validate initial policy and learn nodeGID under a brief LOCK_SH (released
@@ -798,22 +850,6 @@ func runDaemon(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-
-	hupCh := make(chan os.Signal, 1)
-	signal.Notify(hupCh, syscall.SIGHUP)
-	defer signal.Stop(hupCh)
-	// Include a concurrent reload in the shutdown drain so it cannot start
-	// a new pool after the final eviction.
-	srv.wg.Go(func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-hupCh:
-				srv.reloadOnSIGHUP()
-			}
-		}
-	})
 
 	return srv.serve(ctx, ln)
 }

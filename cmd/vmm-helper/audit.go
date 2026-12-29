@@ -150,7 +150,7 @@ func openNFLOG(group uint16) (_ *os.File, err error) {
 	return file, nil
 }
 
-func parseAuditArgs(verb string, args []string) (string, int, error) {
+func parseSlotArgs(verb string, args []string) (string, int, error) {
 	f := flag.NewFlagSet(verb, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 	id := f.String("id", "", "")
@@ -174,13 +174,16 @@ func parseAuditArgs(verb string, args []string) (string, int, error) {
 		return "", 0, errors.New("invalid id")
 	}
 	if *slot < 1 || *slot > 32767 {
+		if verb == "net-dns" {
+			return "", 0, errors.New("exact DNS slot required")
+		}
 		return "", 0, errors.New("exact audit slot required")
 	}
 	return *id, *slot, nil
 }
 
 func (h *authority) dispatchAuditOpen(args []string, out io.Writer) (*os.File, error) {
-	id, slot, err := parseAuditArgs("net-audit-open", args)
+	id, slot, err := parseSlotArgs("net-audit-open", args)
 	if err != nil {
 		return nil, err
 	}

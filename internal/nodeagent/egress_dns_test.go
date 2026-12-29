@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -662,10 +663,10 @@ func TestEgressDNSCacheRespectsLeaseExpiryAndDetach(t *testing.T) {
 	// Removing sandbox clears cache entries for its birth.
 	mustOK(t, h.client.Remove(ctx, inst.ID))
 	h.agent.egressDNS.mu.Lock()
-	remaining := len(h.agent.egressDNS.cache)
+	remaining, births := h.agent.egressDNS.globalCount, len(h.agent.egressDNS.cache)
 	h.agent.egressDNS.mu.Unlock()
-	if remaining != 0 {
-		t.Fatalf("expected 0 cached DNS entries after remove, got %d", remaining)
+	if remaining != 0 || births != 0 {
+		t.Fatalf("expected empty cache after remove, got %d entries from %d births", remaining, births)
 	}
 }
 
@@ -837,7 +838,7 @@ func TestEgressDNSAllowsSuspensionPendingRunningStageAndRefusesPauseIntent(t *te
 	mustOK(t, tx.Commit())
 	h.agent.mu.Unlock()
 
-	if _, ok := h.agent.authorizeEgressDNSQuery(1, receipt.Birth); !ok {
+	if _, ok := h.agent.authorizeEgressDNSQuery(ctx, 1, receipt.Birth); !ok {
 		t.Fatal("suspension-pending with stage=running must remain authorized for DNS")
 	}
 
@@ -854,7 +855,7 @@ func TestEgressDNSAllowsSuspensionPendingRunningStageAndRefusesPauseIntent(t *te
 	mustOK(t, tx2.Commit())
 	h.agent.mu.Unlock()
 
-	if _, ok := h.agent.authorizeEgressDNSQuery(1, receipt.Birth); ok {
+	if _, ok := h.agent.authorizeEgressDNSQuery(ctx, 1, receipt.Birth); ok {
 		t.Fatal("suspension-pending with stage=pause-intent must refuse DNS")
 	}
 
@@ -880,7 +881,10 @@ func TestEgressDNSCacheClampsTTLAndPreserves0x20Case(t *testing.T) {
 	}
 
 	// 2. Verify cacheLookup separates 0x20 casing and RecursionDesired bit!
-	rt := newEgressDNSRuntime(context.Background())
+	rt := newEgressDNSRuntime(t.Context())
+	defer rt.cancel()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
 	kUpper := egressDNSCacheKey{
 		birth:        "b1",
 		policyDigest: "d1",
@@ -894,14 +898,223 @@ func TestEgressDNSCacheClampsTTLAndPreserves0x20Case(t *testing.T) {
 	kNoRD := kUpper
 	kNoRD.rd = false
 
-	rt.cacheStore(kUpper, replyWire, now.Add(20*time.Second), now.Add(60*time.Second), now)
-	if _, _, hit := rt.cacheLookup(kUpper, now.Add(time.Second)); !hit {
+	rt.cacheStoreLocked(kUpper, replyWire, now.Add(20*time.Second), now.Add(60*time.Second), now)
+	if _, hit := rt.cacheLookupLocked(kUpper, now.Add(time.Second)); !hit {
 		t.Fatal("expected exact 0x20 + RD cache hit")
 	}
-	if _, _, hit := rt.cacheLookup(kLower, now.Add(time.Second)); hit {
+	if _, hit := rt.cacheLookupLocked(kLower, now.Add(time.Second)); hit {
 		t.Fatal("0x20 casing mismatch must not hit cache")
 	}
-	if _, _, hit := rt.cacheLookup(kNoRD, now.Add(time.Second)); hit {
+	if _, hit := rt.cacheLookupLocked(kNoRD, now.Add(time.Second)); hit {
 		t.Fatal("RD bit mismatch must not hit cache")
+	}
+}
+
+func TestEgressDNSCacheBirthLimitAndAccounting(t *testing.T) {
+	d := newEgressDNSRuntime(t.Context())
+	defer d.cancel()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := time.Unix(100, 0)
+	reply := make([]byte, 12)
+	put := func(key egressDNSCacheKey, cutoff time.Duration) {
+		d.cacheStoreLocked(key, reply, now.Add(60*time.Second), now.Add(cutoff), now)
+	}
+	key := func(i int) egressDNSCacheKey {
+		return egressDNSCacheKey{birth: "busy", qname: fmt.Sprintf("%d.example.com.", i)}
+	}
+	quiet := egressDNSCacheKey{birth: "quiet", qname: "api.example.com."}
+	put(quiet, time.Second)
+	put(key(0), 2*time.Second)
+	put(key(1), 3*time.Second)
+	for i := 2; i < 64; i++ {
+		put(key(i), 10*time.Second)
+	}
+
+	// Replacing the oldest key at capacity changes its reply and expiry
+	// without losing any other key or consuming capacity.
+	reply[0] = 42
+	put(key(0), 10*time.Second)
+	if entry, hit := d.cacheLookupLocked(key(0), now); !hit || entry.reply[0] != 42 || !entry.expiresAt.Equal(now.Add(10*time.Second)) {
+		t.Fatal("replacement failed to update reply and clamp to the execution cutoff")
+	}
+	if d.globalCount != 65 || len(d.cache["busy"]) != 64 {
+		t.Fatalf("replacement changed occupancy: global=%d birth=%d", d.globalCount, len(d.cache["busy"]))
+	}
+	put(key(64), 10*time.Second)
+	if _, hit := d.cacheLookupLocked(key(1), now); hit {
+		t.Fatal("a full birth did not evict its oldest entry")
+	}
+	if _, hit := d.cacheLookupLocked(quiet, now); !hit {
+		t.Fatal("a full birth evicted another birth's older entry")
+	}
+	if _, hit := d.cacheLookupLocked(quiet, now.Add(time.Second)); hit {
+		t.Fatal("reply remained usable at its execution cutoff")
+	}
+	if d.globalCount != 64 || len(d.cache) != 1 || len(d.cache["busy"]) != 64 {
+		t.Fatalf("after expiry: global=%d births=%d busy=%d", d.globalCount, len(d.cache), len(d.cache["busy"]))
+	}
+	d.purgeCacheBirthLocked("busy")
+	d.purgeCacheBirthLocked("busy")
+	if d.globalCount != 0 || len(d.cache) != 0 {
+		t.Fatalf("after purge: global=%d births=%d", d.globalCount, len(d.cache))
+	}
+}
+
+func TestEgressDNSCacheGlobalLimitPrefersRequestingBirth(t *testing.T) {
+	d := newEgressDNSRuntime(t.Context())
+	defer d.cancel()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := time.Unix(100, 0)
+	reply := make([]byte, 12)
+	put := func(key egressDNSCacheKey, at time.Time, cutoff time.Duration) {
+		d.cacheStoreLocked(key, reply, at.Add(time.Minute), at.Add(cutoff), at)
+	}
+	oldest := egressDNSCacheKey{birth: "oldest", qname: "oldest.example.com."}
+	put(oldest, now, 2*time.Second)
+	put(egressDNSCacheKey{birth: "expiring", qname: "first.example.com."}, now, 3*time.Second)
+	put(egressDNSCacheKey{birth: "expiring", qname: "second.example.com."}, now, 4*time.Second)
+	preferred := egressDNSCacheKey{birth: "requesting", qname: "first.example.com."}
+	put(preferred, now, 12*time.Second)
+	for i := range 2048 - 4 {
+		put(egressDNSCacheKey{birth: fmt.Sprintf("birth-%d", i/64), qname: fmt.Sprintf("%d.example.com.", i)}, now, 20*time.Second)
+	}
+
+	// At the global limit, replacement leaves every entry in place.
+	put(preferred, now, time.Minute)
+	if d.globalCount != 2048 || len(d.cache[preferred.birth]) != 1 {
+		t.Fatalf("global replacement changed occupancy: global=%d requesting=%d", d.globalCount, len(d.cache[preferred.birth]))
+	}
+	next := egressDNSCacheKey{birth: preferred.birth, qname: "second.example.com."}
+	put(next, now, 12*time.Second)
+	if _, hit := d.cacheLookupLocked(preferred, now); hit {
+		t.Fatal("global eviction did not prefer the requesting birth")
+	}
+	if _, hit := d.cacheLookupLocked(oldest, now); !hit {
+		t.Fatal("global eviction stole another birth's entry despite a local candidate")
+	}
+	if _, hit := d.cacheLookupLocked(next, now); !hit || d.globalCount != 2048 {
+		t.Fatal("global eviction lost capacity or the new entry")
+	}
+
+	// A new birth has no local eviction candidate, so the globally oldest
+	// entry makes room; its now-empty bucket must disappear.
+	put(egressDNSCacheKey{birth: "new", qname: "new.example.com."}, now, time.Minute)
+	if _, found := d.cache[oldest.birth]; found || d.globalCount != 2048 {
+		t.Fatalf("oldest birth survived or count diverged: found=%v global=%d", found, d.globalCount)
+	}
+
+	// Expired entries make room before evicting any live answer.
+	put(egressDNSCacheKey{birth: "another", qname: "new.example.com."}, now.Add(5*time.Second), time.Minute)
+	if _, found := d.cache["expiring"]; found || d.globalCount != 2047 {
+		t.Fatalf("global expiry left empty bucket or wrong count: found=%v global=%d", found, d.globalCount)
+	}
+	if _, hit := d.cacheLookupLocked(next, now.Add(5*time.Second)); !hit {
+		t.Fatal("global expiry evicted a live answer")
+	}
+}
+
+func TestEgressDNSCacheDiscardsLateCompletion(t *testing.T) {
+	for _, scenario := range []string{"detach", "reattach same birth", "receipt generation changes"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			j := newCacheJournal(t)
+			d := newEgressDNSRuntime(ctx)
+			d.listen = loopbackDNSListen
+			inst := insertCacheBinding(t, j, "sandbox")
+			yes := true
+			var err error
+			inst.Egress, err = egress.Resolve(domainTestCeiling(), egress.Request{Internet: &yes})
+			mustOK(t, err)
+			_, err = j.db.Exec("UPDATE bindings SET payload=? WHERE id=?", fixtureJSON(t, instanceWire(inst)), inst.ID)
+			mustOK(t, err)
+			a := &Agent{cfg: Config{ID: inst.Owner.NodeID}, journal: j, egressDNS: d}
+			t.Cleanup(a.stopEgressDNS)
+			now := time.Now()
+			setWallTime(a, now)
+			const slot, birth, helper = 1, "sandbox-birth", "unused-helper"
+			receipt := domainTestReceipt(birth, inst.Egress.Digest)
+			started, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			var old sync.WaitGroup
+			defer func() {
+				unblock()
+				old.Wait()
+			}()
+			var calls atomic.Int32
+			oldIP, newIP := [4]byte{198, 51, 100, 1}, [4]byte{198, 51, 100, 2}
+			d.query = func(_ context.Context, _, _ string, _ int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
+				ip := newIP
+				if calls.Add(1) == 1 {
+					close(started)
+					<-release // in-flight helper may complete successfully despite detach
+					ip = oldIP
+				}
+				return firecracker.DomainDNSResponse{
+					Version: 1, Reply: makeDNSAReplyBytes(req.Query, ip), LeaseExpiresAt: now.Add(time.Minute),
+				}, nil
+			}
+			mustOK(t, a.BindEgressReceipt(inst.ID, slot, receipt))
+			mustOK(t, a.attachEgressDNS(ctx, helper, inst.ID, slot, receipt))
+			d.mu.Lock()
+			original := d.listeners[birth]
+			d.mu.Unlock()
+
+			wire := makeDNSQueryBytes(t, 12, "api.example.com")
+			old.Go(func() {
+				_, _ = a.handleEgressDNSQuery(ctx, slot, birth, helper, wire, false, original)
+			})
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("initial DNS query did not reach the helper")
+			}
+
+			checkFreshAnswer := func() {
+				t.Helper()
+				reply, err := a.handleEgressDNSQuery(ctx, slot, birth, helper, wire, false)
+				mustOK(t, err)
+				var msg dnsmessage.Message
+				mustOK(t, msg.Unpack(reply))
+				if len(msg.Answers) != 1 {
+					t.Fatalf("expected a fresh DNS answer, got %+v", msg)
+				}
+				if answer, ok := msg.Answers[0].Body.(*dnsmessage.AResource); !ok || answer.A != newIP {
+					t.Fatalf("unexpected DNS answer after binding change: %v", msg.Answers[0].Body)
+				}
+			}
+			switch scenario {
+			case "detach":
+				a.detachEgressDNS(slot, birth)
+				unblock()
+				old.Wait()
+				d.mu.Lock()
+				count := d.globalCount
+				d.mu.Unlock()
+				if count != 0 {
+					t.Fatalf("detached query repopulated %d entries", count)
+				}
+				mustOK(t, a.attachEgressDNS(ctx, helper, inst.ID, slot, receipt))
+			case "reattach same birth":
+				a.detachEgressDNS(slot, birth)
+				mustOK(t, a.attachEgressDNS(ctx, helper, inst.ID, slot, receipt))
+			case "receipt generation changes":
+				receipt.Generation++
+				mustOK(t, a.BindEgressReceipt(inst.ID, slot, receipt))
+				mustOK(t, a.attachEgressDNS(ctx, helper, inst.ID, slot, receipt))
+			}
+			checkFreshAnswer()
+			unblock()
+			old.Wait()
+			checkFreshAnswer()
+			d.mu.Lock()
+			count := d.globalCount
+			d.mu.Unlock()
+			if count != 1 || calls.Load() != 2 {
+				t.Fatalf("expected only the fresh lease cached: entries=%d helper calls=%d", count, calls.Load())
+			}
+		})
 	}
 }

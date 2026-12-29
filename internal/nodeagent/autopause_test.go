@@ -602,7 +602,7 @@ func TestAutoPauseTrafficExtendsExpiredReadyLease(t *testing.T) {
 	i, err := s.Create(t.Context(), q)
 	mustOK(t, err)
 	a := h.agent
-	_, _, err = a.journal.cachedInstance(i.ID)
+	_, _, err = a.journal.cachedInstance(t.Context(), i.ID)
 	mustOK(t, err)
 	// Hold the wheel's old delivery until after traffic has committed.
 	a.expiryWheel.Cancel(i.ID)
@@ -612,7 +612,7 @@ func TestAutoPauseTrafficExtendsExpiredReadyLease(t *testing.T) {
 		t.Fatalf("expired ready lease: woke=%v, problem=%v", woke, problem)
 	}
 	a.triggerSandboxExpiry(i.ID)
-	current, phase, err := a.journal.cachedInstance(i.ID)
+	current, phase, err := a.journal.cachedInstance(t.Context(), i.ID)
 	mustOK(t, err)
 	requireAutoPauseDeadline(t, a, current, i.ExpiresAt.Add(30*time.Second))
 	if phase != "ready" || !sameInstanceIdentity(i, current) || a.expiryWheel.Len() != 1 {

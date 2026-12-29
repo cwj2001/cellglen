@@ -892,9 +892,7 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 			refuseRelay(w, r, "execution relay denied", http.StatusForbidden)
 			return
 		}
-		a.mu.Lock()
-		_, problem := a.gateLocked(selection, owner, false)
-		a.mu.Unlock()
+		_, problem := a.guestTarget(r.Context(), selection, owner, false)
 		if problem != nil {
 			refuseRelay(w, r, problem.Message, problem.Status)
 			return
@@ -965,6 +963,9 @@ func (a *Agent) relay(w http.ResponseWriter, r *http.Request, g uint64) {
 		guestproxy.PrepareServiceUnavailableResponse(w, r, response)
 		return nil
 	}, ErrorHandler: func(w http.ResponseWriter, r *http.Request, e error) {
+		if errors.Is(e, guestproxy.ErrLocalTCPTunnelHandled) {
+			return
+		}
 		if r.Context().Err() != nil {
 			panic(http.ErrAbortHandler)
 		}

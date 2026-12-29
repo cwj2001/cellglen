@@ -617,6 +617,105 @@ func TestHelperRejectsUnsafeCgroups(t *testing.T) {
 		t.Fatal("accepted ordinary filesystem as cgroup")
 	}
 }
+func TestHelperDefaultCgroupPlacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workload")
+	uffdMust(t, os.Mkdir(path, 0755))
+	root, err := os.Open(path)
+	uffdMust(t, err)
+	defer root.Close()
+	h := authority{cgroup: root}
+	control := filepath.Join(path, "cgroup.subtree_control")
+	kind := filepath.Join(path, "cgroup.type")
+	leaf := filepath.Join(path, defaultCgroupLeaf)
+	owner := uint32(os.Geteuid())
+
+	// Exercise the same pinned resolver on a regular filesystem without
+	// requiring root or a writable cgroup2 mount.
+	assertPlacement := func(name, want string) os.FileInfo {
+		t.Helper()
+		f, err := h.openPlacement(name, owner)
+		uffdMust(t, err)
+		defer f.Close()
+		got, err := f.Stat()
+		uffdMust(t, err)
+		expected, err := os.Stat(want)
+		uffdMust(t, err)
+		if !os.SameFile(got, expected) {
+			t.Fatalf("placement %q did not pin %s", name, want)
+		}
+		return got
+	}
+	assertRejected := func(owner uint32, reason string) {
+		t.Helper()
+		f, err := h.openPlacement(".", owner)
+		if err == nil {
+			f.Close()
+			t.Fatalf("accepted unsafe default placement: %s", reason)
+		}
+		if reason != "" && !strings.Contains(err.Error(), reason) {
+			t.Fatalf("rejected default placement for the wrong reason: %v", err)
+		}
+	}
+
+	// The hierarchy root has no cgroup.type, but can host both processes
+	// and delegated controllers without creating a shared leaf.
+	uffdMust(t, os.WriteFile(control, []byte("cpu memory\n"), 0600))
+	assertPlacement("", path)
+	if _, err := os.Lstat(leaf); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("hierarchy root created a default leaf: %v", err)
+	}
+
+	uffdMust(t, os.WriteFile(kind, []byte("domain\n"), 0600))
+	uffdMust(t, os.WriteFile(control, []byte("\n"), 0600))
+	assertPlacement(".", path)
+	uffdMust(t, os.WriteFile(control, []byte("cpu memory\n"), 0600))
+	if f, err := h.placementFD(""); err == nil {
+		f.Close()
+		t.Fatal("default placement accepted a non-cgroup filesystem")
+	}
+	if _, err := os.Lstat(leaf); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("default leaf was created before checking the filesystem: %v", err)
+	}
+
+	// The original root FD remains authoritative if its path is replaced.
+	oldPath := path
+	path += "-pinned"
+	uffdMust(t, os.Rename(oldPath, path))
+	uffdMust(t, os.Mkdir(oldPath, 0755))
+	leaf = filepath.Join(path, defaultCgroupLeaf)
+	created := func() os.FileInfo {
+		defer unix.Umask(unix.Umask(0077))
+		return assertPlacement("", leaf)
+	}()
+	if mode := created.Mode().Perm(); mode != 0755 {
+		t.Fatalf("default leaf mode under umask 0077 = %o, want 0755", mode)
+	}
+	kind = filepath.Join(leaf, "cgroup.type")
+	control = filepath.Join(leaf, "cgroup.subtree_control")
+	uffdMust(t, os.WriteFile(kind, []byte("domain\n"), 0600))
+	uffdMust(t, os.WriteFile(control, []byte("\n"), 0600))
+	if reused := assertPlacement(".", leaf); !os.SameFile(created, reused) {
+		t.Fatal("default placement did not reuse the existing leaf")
+	}
+	assertRejected(owner+1, "must be owned by UID")
+	uffdMust(t, os.Chmod(leaf, 0777))
+	assertRejected(owner, "not writable by others")
+	uffdMust(t, os.Chmod(leaf, 0755))
+	uffdMust(t, os.WriteFile(kind, []byte("threaded\n"), 0600))
+	assertRejected(owner, "must be a domain cgroup")
+	uffdMust(t, os.WriteFile(kind, []byte("domain\n"), 0600))
+	uffdMust(t, os.WriteFile(control, []byte("cpu\n"), 0600))
+	assertRejected(owner, "must not delegate")
+	uffdMust(t, os.RemoveAll(leaf))
+	uffdMust(t, os.Symlink(oldPath, leaf))
+	assertRejected(owner, "")
+	for _, name := range []string{"runtime-run", "template-builder-example"} {
+		child := filepath.Join(path, name)
+		uffdMust(t, os.Mkdir(child, 0755))
+		assertPlacement(name, child)
+	}
+}
+
 func TestHelperAuthorityRejectsWritableAssets(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("authority ownership checks require root")

@@ -1,26 +1,42 @@
 package worker
 
 import (
-	"errors"
 	"os"
 	"sync"
 
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
-// Accepted native runs execute either as the node UID (launched directly) or a
-// jailed slot UID. The same root-owned helper configuration binds nodeUID,
-// runtime paths and this UID range; it is read once per process.
-var jailRange = sync.OnceValues(func() (*firecracker.JailConfig, error) {
-	if _, err := os.Lstat(firecracker.JailConfigPath); errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+var jailRange jailUIDCache
+
+type jailUIDCache struct {
+	mu   sync.Mutex
+	file os.FileInfo
+	conf firecracker.JailConfig
+}
+
+// Check the policy file only on a miss: publication can expand the slot range
+// by replacing the root-owned file. Cache only successful validated loads.
+func (c *jailUIDCache) owns(uid uint32, path string, load func(string) (firecracker.JailConfig, error)) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conf.Owns(uid) {
+		return true
 	}
-	c, err := firecracker.LoadJailConfig(firecracker.JailConfigPath)
+	info, err := os.Lstat(path)
 	if err != nil {
-		return nil, err
+		return false
 	}
-	return &c, nil
-})
+	if prev := c.file; prev != nil && os.SameFile(prev, info) && prev.ModTime().Equal(info.ModTime()) && prev.Size() == info.Size() {
+		return false
+	}
+	conf, err := load(path)
+	if err != nil {
+		return false
+	}
+	c.file, c.conf = info, conf
+	return conf.Owns(uid)
+}
 
 // runUID classifies an accepted run's UID. jailed means the process lives in a
 // helper jail whose root contains only the pinned VMM binary, so its executable
@@ -29,9 +45,6 @@ func runUID(uid uint32) (accepted, jailed bool) {
 	if uid == uint32(os.Getuid()) {
 		return true, false
 	}
-	c, err := jailRange()
-	if err != nil || c == nil || !c.Owns(uid) {
-		return false, false
-	}
-	return true, true
+	jailed = jailRange.owns(uid, firecracker.JailConfigPath, firecracker.LoadJailConfig)
+	return jailed, jailed
 }

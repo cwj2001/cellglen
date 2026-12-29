@@ -34,9 +34,10 @@ func TestFirecrackerMixedTemplatePublication(t *testing.T) {
 	load := loadFCJailConfig
 	t.Cleanup(func() { loadFCJailConfig = load })
 	loadFCJailConfig = func(string) (firecracker.JailConfig, error) {
-		return firecracker.JailConfig{Home: c.Home, Firecracker: c.Firecracker, Kernel: c.Kernel, NodeUID: os.Getuid(), StateDir: c.Home, Slots: 1}, nil
+		return firecracker.JailConfig{Home: c.Home, Firecracker: c.Firecracker, Kernel: c.Kernel, NodeUID: os.Getuid(), StateDir: c.Home, CgroupRoot: c.Home, Slots: 1}, nil
 	}
 	resources, _ := openDiskNumeric(t, filepath.Join(t.TempDir(), "resources"), testDiskConfig(filepath.Dir(c.Home)), testDiskFrame(), Guaranteed)
+	resources.cfg.RuntimeCPU = &RuntimeCPUConfig{Root: c.Home, ScaleByVCPU: true}
 	large.Schema = fctemplate.SchemaV3
 	byID := map[string]fctemplate.Manifest{"small": small, "large": large}
 	var charge int64

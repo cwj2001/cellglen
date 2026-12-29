@@ -290,6 +290,9 @@ func (c *halfCloseConn) CloseWrite() error { return c.halfCloser.CloseWrite() }
 
 func (u *upgradeResponseWriter) Unwrap() http.ResponseWriter { return u.ResponseWriter }
 
+// Unlike a native hijack error, this means HTTP response ownership is already lost.
+var errUpgradeHijackRevoked = errors.New("sandbox stream revoked")
+
 func (u *upgradeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, rw, err := http.NewResponseController(u.ResponseWriter).Hijack()
 	if err != nil {
@@ -299,8 +302,8 @@ func (u *upgradeResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	s.mu.Lock()
 	if s.interrupted || s.finished {
 		s.mu.Unlock()
-		_ = conn.Close()
-		return nil, nil, errors.New("sandbox stream revoked")
+		interruptConn(conn, true)
+		return nil, nil, errUpgradeHijackRevoked
 	}
 	s.hijacked, s.hijackedConn = true, conn
 	peer := s.upgradePeer
@@ -472,18 +475,31 @@ func AfterStreamIO(ctx context.Context, complete func()) bool {
 	if !s.finished {
 		s.completions = append(s.completions, complete)
 		s.mu.Unlock()
-		if s.tcp != nil && s.tcp.target != nil {
-			// The node has just registered the live execution lease. Hand off
-			// here, outside its lock, before any HTTP bytes can reach the guest.
-			s.tcp.serve(ctx, s.original)
-			panic(http.ErrAbortHandler) // terminal: never fall through to HTTP
-		}
 		return true
 	}
 	s.mu.Unlock()
 	complete()
 	return true
 }
+
+// ServeBoundTCPTunnel is the terminal local TCP handoff after the node has
+// registered a live lease. It does nothing for non-tunnel requests.
+func ServeBoundTCPTunnel(ctx context.Context) error {
+	s, ok := ctx.Value(streamIOKey{}).(*streamIO)
+	if !ok || s.tcp == nil || s.tcp.target == nil {
+		return nil
+	}
+	if err := s.tcp.serve(ctx, s.original); errors.Is(err, ErrUpgradeSetupTimeout) {
+		return errLocalTCPTunnelSetupTimeout
+	}
+	return ErrLocalTCPTunnelHandled
+}
+
+// ErrLocalTCPTunnelHandled means the local handoff owns the response and
+// the outer proxy must not write another one.
+var ErrLocalTCPTunnelHandled = errors.New("local sandbox TCP tunnel already handled the response")
+
+var errLocalTCPTunnelSetupTimeout = errors.Join(ErrLocalTCPTunnelHandled, ErrUpgradeSetupTimeout)
 
 func (s *streamIO) interrupt() {
 	s.mu.Lock()

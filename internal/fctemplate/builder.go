@@ -1,6 +1,7 @@
 package fctemplate
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -656,11 +657,10 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 	if e != nil {
 		return e
 	}
+	serialPath := filepath.Join(jail.StateDir, "vms", id, "serial.log")
 	defer func() {
 		if err != nil {
-			if serial, readErr := os.ReadFile(filepath.Join(jail.StateDir, "vms", id, "serial.log")); readErr == nil {
-				_, _ = stderr.Write(serial)
-			}
+			_ = copyBuildSerialTail(stderr, serialPath)
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -681,11 +681,11 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 	if e != nil {
 		return e
 	}
-	serial, e := os.ReadFile(filepath.Join(jail.StateDir, "vms", id, "serial.log"))
+	hasFUSE, e := buildSerialHasFUSE(serialPath)
 	if e != nil {
 		return e
 	}
-	if !strings.Contains(string(serial), "fuse") {
+	if !hasFUSE {
 		return errors.New("kernel lacks observed FUSE support")
 	}
 	if e = d.Pause(ctx, id); e != nil {
@@ -722,6 +722,54 @@ func build(ctx context.Context, o BuildOptions, measured *MeasuredTemplate) (err
 	}
 	fmt.Fprintf(stdout, "template ready: %s\n", o.Out)
 	return nil
+}
+
+const buildSerialTailBytes = 256 << 10
+
+func copyBuildSerialTail(out io.Writer, path string) error {
+	serial, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer serial.Close()
+	info, err := serial.Stat()
+	if err != nil {
+		return err
+	}
+	size := min(info.Size(), buildSerialTailBytes)
+	_, err = io.Copy(out, io.NewSectionReader(serial, info.Size()-size, size))
+	return err
+}
+
+func buildSerialHasFUSE(path string) (bool, error) {
+	serial, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer serial.Close()
+	info, err := serial.Stat()
+	if err != nil {
+		return false, err
+	}
+	// Scan the boot prefix as well as the tail, using a fixed buffer and a
+	// snapshot of EOF so continuing guest output cannot prolong the scan.
+	const marker = "fuse"
+	in := io.NewSectionReader(serial, 0, info.Size())
+	var buf [32 << 10]byte
+	for carry := 0; ; {
+		n, err := in.Read(buf[carry:])
+		block := buf[:carry+n]
+		if bytes.Contains(block, []byte(marker)) {
+			return true, nil
+		}
+		if err != nil {
+			if err == io.EOF {
+				return false, nil
+			}
+			return false, err
+		}
+		carry = copy(buf[:], block[max(0, len(block)-len(marker)+1):])
+	}
 }
 
 func (m Manifest) copyArtifacts(ctx context.Context, out, vm, capture string) (MeasuredTemplate, error) {

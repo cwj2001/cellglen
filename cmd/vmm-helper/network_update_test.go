@@ -57,7 +57,7 @@ func TestPublishedPortsRetainDomainFilterAndRefresh(t *testing.T) {
 		nftRequire(t, err)
 		req, err := firecracker.DecodeDomainDNSRequest(wire)
 		nftRequire(t, err)
-		resp, err := runDomainDNSQuery(t.Context(), q.slotState.ID, 1, req, deps)
+		resp, err := runDomainDNSQuery(t.Context(), q.slotState.ID, 1, req, deps.fixedAuthority)
 		if err == nil && (resp.RCode != 0 || !resp.LeaseExpiresAt.After(q.now)) {
 			t.Fatal("unconfirmed DNS refresh")
 		}

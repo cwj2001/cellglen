@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"math/bits"
@@ -68,6 +69,7 @@ type retiredRuntimeCPURun struct {
 }
 
 var errRuntimeCPUDeleteReceiptChanged = errors.New("original runtimeCPU durable receipt changed before deletion")
+var errRuntimeCPUChildMissing = fmt.Errorf("open original runtime CPU child: %w", unix.ENOENT)
 
 type runtimeCPUCustodyUnknownError struct{ cause error }
 
@@ -477,7 +479,12 @@ func (n *NodeResources) decodeRuntimeCPURun(record runtimeCPUResourceRun, reside
 	}
 	switch record.state {
 	case "intent":
-		if r.Created || r.Configured || r.Retired {
+		// The v0.9.1 CHECK permits only intent/configured/unknown/retired.
+		// Creation intent has no child. Intent with an authenticated original
+		// child is the write-ahead marker for retirement, never for launch.
+		if r.Created && r.Child.Inode != 0 && !r.Retired {
+			record.state = "retiring"
+		} else if r.Created || r.Retired {
 			return record, errors.New("original runtimeCPU intent state changed")
 		}
 	case "configured":
@@ -498,13 +505,18 @@ func (n *NodeResources) decodeRuntimeCPURun(record runtimeCPUResourceRun, reside
 	return record, nil
 }
 
-// Keep the authority available for settlement, but a healthy writer probe
-// cannot recover skipped cgroups or promote interrupted startup forecasts.
-func (n *NodeResources) recoverRuntimeCPUCustody() {
+// Retry startup if a proven retirement could not be recorded. For custody
+// failures, keep the authority available for settlement, but don't let a
+// healthy writer probe clear the fence for incomplete recovery.
+func (n *NodeResources) recoverRuntimeCPUCustody() error {
 	if err := n.recoverRuntimeCPURuns(); err != nil {
+		if _, pending := errors.AsType[*runtimeCPURetirementPendingError](err); pending {
+			return err
+		}
 		n.latchLedgerErrLocked(err)
 		n.ledgerErrRecoverable = false
 	}
+	return nil
 }
 
 func (n *NodeResources) recoverRuntimeCPURuns() error {
@@ -543,19 +555,36 @@ func (n *NodeResources) recoverRuntimeCPURuns() error {
 		}
 		if err == nil {
 			var run *RuntimeCPURun
-			allowStartupWeight := record.residentPhase == "native-starting" && record.state == "configured"
+			allowStartupWeight := record.state == "configured" && (record.residentPhase == "native-starting" ||
+				record.residentPhase == "unknown" && r.reason == startupCleanupPendingReason)
 			run, err = n.runtimeCPU.root.recoverRun(record.receipt, allowStartupWeight)
+			if record.state == "retiring" && errors.Is(err, errRuntimeCPUChildMissing) {
+				// Only ENOENT from opening this exact child under the verified
+				// root proves the unlink. Keep the resident charged until removal.
+				record.receipt.Retired, record.receipt.Configured = true, false
+				err = n.persistRuntimeCPUReceipt(context.Background(), sid, record.operation, record.encoded, record.receipt, "retired")
+				if err == nil {
+					continue
+				}
+				if isRetryableLedgerError(err) {
+					// The original unlink is proven. A fresh open can retry
+					// this exact intent or read the already committed receipt.
+					return &runtimeCPURetirementPendingError{
+						cause: fmt.Errorf("record recovered runtime CPU retirement for %s: %w", sid, err),
+					}
+				}
+			}
 			if run != nil {
 				n.runtimeCPU.runs[sid] = run
 			}
-			if err == nil && record.state != "configured" {
+			if err == nil && (record.state == "unknown" || !record.receipt.Configured) {
 				err = errors.New("original runtimeCPU creation was not confirmed")
 			}
 			if err == nil && run.IsStartupBoosted() {
 				err = run.SettleSteadyWeight()
 			}
 			if err == nil && allowStartupWeight && r.charged < r.declared {
-				err = n.recoverRuntimeCPUStartupCharge(sid, r.reason, r.residentCharge)
+				err = n.recoverRuntimeCPUStartupCharge(sid, record.residentPhase, r.reason, r.residentCharge)
 			}
 		}
 		if err != nil {
@@ -567,10 +596,10 @@ func (n *NodeResources) recoverRuntimeCPURuns() error {
 
 // A registered birth and a steady weight do not prove Finish committed.
 // Preserve the startup phase and original custody reason for native recovery.
-func (n *NodeResources) recoverRuntimeCPUStartupCharge(sid, reason string, r residentCharge) error {
+func (n *NodeResources) recoverRuntimeCPUStartupCharge(sid, phase, reason string, r residentCharge) error {
 	result, err := n.db.Exec(`UPDATE resident SET charged=bytes
-		WHERE sid=? AND phase='native-starting' AND reason=? AND bytes=? AND charged=?`,
-		sid, reason, r.declared, r.charged)
+		WHERE sid=? AND phase=? AND reason=? AND bytes=? AND charged=?`,
+		sid, phase, reason, r.declared, r.charged)
 	if err != nil {
 		return err
 	}
@@ -882,7 +911,9 @@ func (n *NodeResources) persistRuntimeCPUReceipt(ctx context.Context, sid, opera
 		return err
 	}
 	return n.batcher.Do(ctx, n.db, func(tx *sql.Tx) error {
-		result, err := tx.Exec("UPDATE runtime_cpu_run SET receipt=?,state=? WHERE sid=? AND operation=? AND receipt=?", encoded, state, sid, operation, previous)
+		result, err := tx.Exec(`UPDATE runtime_cpu_run SET receipt=?,state=?
+			WHERE sid=? AND owner=? AND operation=? AND receipt=? AND state='intent'`,
+			encoded, state, sid, receipt.Spec.Home, operation, previous)
 		if err != nil {
 			return err
 		}
@@ -1138,6 +1169,28 @@ func (n *NodeResources) retireOriginalRuntimeCPURun(sid string, record runtimeCP
 	retired.Retired, retired.Configured = true, false
 	if current != record.receipt && current != retired {
 		return nil, n.runtimeCPUUnknown(sid, errors.New("in-memory original runtimeCPU custody differs from its durable receipt"))
+	}
+	if record.state != "retiring" {
+		// Never turn an already missing or substituted group into evidence
+		// of our own unlink. A retry keeps the original intent and receipt.
+		if err := run.verifyRetirementCustody(); err != nil {
+			return nil, n.runtimeCPUUnknown(sid, err)
+		}
+		err := n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
+			result, err := tx.Exec(`UPDATE runtime_cpu_run SET state='intent'
+				WHERE sid=? AND owner=? AND operation=? AND receipt=? AND state=?`,
+				sid, record.owner, record.operation, record.encoded, record.state)
+			if err != nil {
+				return err
+			}
+			if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+				return errRuntimeCPUDeleteReceiptChanged
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, n.runtimeCPURetirementReadFailed(sid, run, err)
+		}
 	}
 	if err := run.Retire(); err != nil {
 		if errors.Is(err, errRuntimeCPURetireBusy) || isRetryableLedgerError(err) {

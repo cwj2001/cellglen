@@ -2,7 +2,9 @@ package nodeagent
 
 import (
 	"context"
+	"database/sql"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"net/http"
 	"net/http/httptest"
@@ -94,6 +96,24 @@ func newStreamFixture(t *testing.T, mode string, h2 bool, timeoutSeconds, minPor
 		endpoint = h.server.URL
 	}
 	return StreamHTTPFixtureTest{Agent: h.agent, Service: service, Instance: instance, NodeID: h.cfg.ID, Incarnation: h.agent.Incarnation(), ClusterID: h.cfg.ClusterID, NodeURL: endpoint, GatewayTLS: gatewayTLS}
+}
+
+// NewTCPStreamTest exposes the actual single-connection journal writer for
+// exercising admission stalls through the public gateway and local relay.
+func NewTCPStreamTest(t *testing.T, hostPort int) (*Agent, core.Instance, *sql.DB) {
+	t.Helper()
+	j := newCacheJournal(t)
+	i := insertCacheBinding(t, j, "sandbox")
+	i.Metadata = map[string]string{guestproxy.TCPPortsMetadata: i.ID + `:[8080]`}
+	i.Ports = []core.PortMapping{{GuestPort: 8080, HostPort: hostPort}, i.Ports[0]}
+	_, err := j.db.Exec("UPDATE bindings SET payload=? WHERE id=?", fixtureJSON(t, instanceWire(i)), i.ID)
+	mustOK(t, err)
+	return &Agent{cfg: Config{ID: i.Owner.NodeID}, journal: j, lifeCtx: t.Context()}, i, j.db
+}
+
+func LockAdmissionTest(a *Agent) func() {
+	a.mu.Lock()
+	return a.mu.Unlock
 }
 
 func OutstandingDataStreamsTest(a *Agent) int64 { return a.guestTransport.active.Load() }

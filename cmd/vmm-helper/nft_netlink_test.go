@@ -1311,7 +1311,7 @@ func testNFTDomainLeaseDispatch(t *testing.T) {
 	h := nftKernelAuthority(t)
 	warmNFTSlot(t, h, 1)
 	plan := nftDomainPlan(t, h)
-	// handleDomainDNS owns the production lease dependencies. Answer its
+	// Use the production lease dependencies. Answer the slot's
 	// pinned resolver on this private loopback, never on the host network.
 	dns, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53})
 	nftRequire(t, err)
@@ -1337,10 +1337,10 @@ func testNFTDomainLeaseDispatch(t *testing.T) {
 			}
 			done <- err
 		}()
-		resp, err := h.handleDomainDNS(t.Context(), s.ID, s.Index, firecracker.DomainDNSRequest{
+		resp, err := runDomainDNSQuery(t.Context(), s.ID, s.Index, firecracker.DomainDNSRequest{
 			Version: 1, Receipt: s.Receipt, ExecutionCutoff: time.Now().Add(time.Minute),
 			Query: makeGuestQuery(t, 42, "api.example.com", dnsmessage.TypeA),
-		})
+		}, h.domainQueryDeps().fixedAuthority)
 		nftRequire(t, err)
 		if resp.RCode != 0 || !resp.LeaseExpiresAt.After(time.Now()) {
 			t.Fatalf("backend %q: unconfirmed DNS lease: %+v", backend, resp)

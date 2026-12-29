@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -66,6 +67,9 @@ type journal struct {
 
 	obsAuthGen uint64
 	obsAuth    catalogCache[cachedObservationAuth]
+
+	egressSlots    map[int]egressSlotBinding
+	egressSlotsGen uint64
 }
 
 type cachedInstanceEntry struct {
@@ -168,6 +172,9 @@ func (j *journal) connectHook(conn *sqlite3.SQLiteConn) error {
 		if auth {
 			j.invalidateObservationAuthLocked()
 		}
+		if table == "authority" {
+			j.invalidateEgressSlotsLocked()
+		}
 		if table != "bindings" {
 			return
 		}
@@ -193,6 +200,7 @@ func (j *journal) resetInstanceCache() {
 	j.invalidateCatalogLocked()
 	j.invalidatePortsLocked()
 	j.invalidateObservationAuthLocked()
+	j.invalidateEgressSlotsLocked()
 }
 
 func (j *journal) invalidateCatalogLocked() {
@@ -209,6 +217,11 @@ func (j *journal) invalidatePortsLocked() {
 func (j *journal) invalidateObservationAuthLocked() {
 	j.obsAuthGen++
 	j.obsAuth = catalogCache[cachedObservationAuth]{}
+}
+
+func (j *journal) invalidateEgressSlotsLocked() {
+	j.egressSlotsGen++
+	clear(j.egressSlots)
 }
 
 // Keep the full accepted declaration for CreateResult's live tamper check.
@@ -565,7 +578,10 @@ func (j *journal) instanceContext(ctx context.Context, id string) (core.Instance
 
 // cachedInstance returns a read-only instance. Callers must not mutate its
 // slices or maps, including those nested in its egress policy.
-func (j *journal) cachedInstance(id string) (core.Instance, string, error) {
+func (j *journal) cachedInstance(ctx context.Context, id string) (core.Instance, string, error) {
+	if err := ctx.Err(); err != nil {
+		return core.Instance{}, "", err
+	}
 	j.cacheMu.RLock()
 	if j.cacheClosed {
 		j.cacheMu.RUnlock()
@@ -581,7 +597,7 @@ func (j *journal) cachedInstance(id string) (core.Instance, string, error) {
 	var rowid int64
 	var payload []byte
 	var phase string
-	if err := j.db.QueryRow("SELECT rowid, payload, phase FROM bindings WHERE id=? AND kind='instance'", id).Scan(&rowid, &payload, &phase); err != nil {
+	if err := j.db.QueryRowContext(ctx, "SELECT rowid, payload, phase FROM bindings WHERE id=? AND kind='instance'", id).Scan(&rowid, &payload, &phase); err != nil {
 		return core.Instance{}, "", err
 	}
 	var dto instanceDTO
@@ -609,6 +625,40 @@ func (j *journal) cachedInstance(id string) (core.Instance, string, error) {
 	}
 	j.cacheMu.Unlock()
 	return inst, phase, nil
+}
+
+// cachedEgressSlot returns applied identity, not a live authorization decision.
+func (j *journal) cachedEgressSlot(ctx context.Context, slot int) (egressSlotBinding, bool) {
+	j.cacheMu.RLock()
+	if j.cacheClosed || ctx.Err() != nil {
+		j.cacheMu.RUnlock()
+		return egressSlotBinding{}, false
+	}
+	if binding, ok := j.egressSlots[slot]; ok {
+		j.cacheMu.RUnlock()
+		return binding, true
+	}
+	gen := j.egressSlotsGen
+	j.cacheMu.RUnlock()
+
+	// Only the serialized writer sees the outcome of any transaction whose
+	// pre-commit hook invalidated this entry. The WAL pool may still see it.
+	var payload []byte
+	var binding egressSlotBinding
+	if j.db.QueryRowContext(ctx, "SELECT value FROM authority WHERE key=?", "egressSlot:"+strconv.Itoa(slot)).Scan(&payload) != nil ||
+		strictPersisted(payload, &binding) != nil || binding.Version != 1 || binding.Receipt.Validate() != nil {
+		return egressSlotBinding{}, false
+	}
+
+	j.cacheMu.Lock()
+	if !j.cacheClosed && j.egressSlotsGen == gen {
+		if j.egressSlots == nil {
+			j.egressSlots = make(map[int]egressSlotBinding)
+		}
+		j.egressSlots[slot] = binding
+	}
+	j.cacheMu.Unlock()
+	return binding, true
 }
 
 const catalogInstanceFilter = `b.kind='instance' AND b.phase IN ('ready','paused','hibernated','remote-hibernated')`

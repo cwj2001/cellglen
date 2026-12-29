@@ -878,7 +878,7 @@ func TestAgentRewindSQLiteCommitsDoNotBlockAgentOrOwnership(t *testing.T) {
 				}
 				// Fill the traffic cache with the now committed pending phase
 				// before leasing the writer for the completion cut.
-				_, _, err := a.journal.cachedInstance(i.ID)
+				_, _, err := a.journal.cachedInstance(ctx, i.ID)
 				mustOK(t, err)
 			}
 
@@ -909,8 +909,8 @@ func TestAgentRewindSQLiteCommitsDoNotBlockAgentOrOwnership(t *testing.T) {
 			if !a.mu.TryLock() {
 				t.Fatal("rewind held Agent.mu while waiting for the SQLite writer")
 			}
-			_, problem := a.gateLocked(selected, i.Owner, false)
 			a.mu.Unlock()
+			_, problem := a.guestTarget(ctx, selected, i.Owner, false)
 			if problem == nil || problem.Status != http.StatusConflict {
 				t.Fatalf("rewind admitted another stream while its commit was blocked: %v", problem)
 			}

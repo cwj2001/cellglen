@@ -27,9 +27,10 @@ func TestNewFirecrackerMountsGuestVolumesByDefault(t *testing.T) {
 	load := loadFCJailConfig
 	t.Cleanup(func() { loadFCJailConfig = load })
 	loadFCJailConfig = func(string) (firecracker.JailConfig, error) {
-		return firecracker.JailConfig{Home: c.Home, Firecracker: c.Firecracker, Kernel: c.Kernel, NodeUID: os.Getuid(), StateDir: c.Home, Slots: 1}, nil
+		return firecracker.JailConfig{Home: c.Home, Firecracker: c.Firecracker, Kernel: c.Kernel, NodeUID: os.Getuid(), StateDir: c.Home, CgroupRoot: c.Home, Slots: 1}, nil
 	}
-	f, err := NewFirecracker(c, &NodeResources{})
+	resources := &NodeResources{cfg: NodeResourceConfig{RuntimeCPU: &RuntimeCPUConfig{Root: c.Home, ScaleByVCPU: true}}}
+	f, err := NewFirecracker(c, resources)
 	fcMust(t, err)
 	if !f.mountGuestVolumes {
 		t.Fatal("NewFirecracker left guest volume mounting disabled")

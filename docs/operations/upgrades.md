@@ -39,6 +39,12 @@ The standalone builder refuses to start on an unresolved legacy work directory i
 3. Verify existing reservations and helper slots before enabling [workload memory limits](../reference/cli.md#multi-role-host-setup-diagnostics-and-systemd-services), per-VM NIC/drive/conntrack rate limiters, or a startup CPU boost. Keep a copy of the original host boot settings, helper policy, node configuration and service units.
 4. Before rollback, drain slots installed with connection limits and runs created with nonzero `startupWeight`, and restore the older configurations and units. The previous binaries do not understand the new memory fields, OOM setting, connection-limit rules, or startup-weight receipts.
 
+### Rolling back to v0.9.1
+
+Settle pending `runtimeCPU` retirements before starting v0.9.1. An interrupted retirement can leave its original run receipt marked as an intent even after its cgroup has been removed. v0.9.1 cannot distinguish that marker from interrupted creation and may fence custody.
+
+Keep admission closed and use the newer binary to recover and drain affected runs. If recovery cannot record a retirement because the resource ledger is busy or out of space, resolve that condition and retry startup with the newer binary. Do not edit the ledger or remove cgroups by hand. Stop the writer cleanly and use the newer binary's `cellglen upgrade preflight --dir "$DEPLOYMENT_DIR"` to check for pending retirements before switching binaries.
+
 ### Workspace volume compatibility
 
 Drain guests using older volume-capable templates before upgrading. Rebuild the templates with the matching `envd` and a guest kernel supporting `openat2` and mount IDs. The worker no longer falls back to shell commands for volume operations.

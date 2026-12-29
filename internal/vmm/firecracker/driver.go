@@ -48,7 +48,7 @@ type Network struct {
 }
 
 // Placement names a child beneath the operator-configured cgroupRoot.
-// An empty name places the VMM in cgroupRoot itself, never the sudo session.
+// An empty name uses that root or its default leaf when controllers are delegated.
 type Placement struct{ Name string }
 type RunIdentity struct {
 	PID        int

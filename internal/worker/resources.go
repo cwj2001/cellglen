@@ -51,6 +51,7 @@ const (
 )
 
 const (
+	startupCleanupPendingReason = "startup-cleanup-pending"
 	startupCustodyPendingReason = "native-startup-identity-pending"
 	startupCustodyUnknownReason = "native-startup-custody-unknown"
 )
@@ -666,7 +667,9 @@ func (n *NodeResources) openResourceLedger() (err error) {
 		if err = n.checkpointRuntimeCPUPolicy(); err != nil {
 			return err
 		}
-		n.recoverRuntimeCPUCustody()
+		if err = n.recoverRuntimeCPUCustody(); err != nil {
+			return err
+		}
 	}
 	if n.cfg.StartupOverflow == nil {
 		n.cfg.StartupOverflow = n.automaticStartupOverflow()
@@ -1916,7 +1919,7 @@ func (c *StartupClaim) Finish(owned, ready bool) error {
 	}
 	defer c.endOperation()
 	n := c.node
-	if !c.finished && ready && !c.runtimeCPUUnknown && n.runtimeCPU != nil {
+	if !c.finished && (ready || owned || c.nativeIntent) && !c.runtimeCPUUnknown && n.runtimeCPU != nil {
 		if run := n.runtimeCPU.runs[c.sid]; run != nil {
 			// Keep opMu, the claim and its in-flight reference through settlement.
 			// Even checking the boost takes run.mu; never nest it under n.mu.
@@ -1985,7 +1988,7 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	if remove {
 		removed, err = n.removeResident(ctx, c.sid, "")
 	} else if !c.runtimeCPURetirementPending {
-		charge, phase, reason := max(c.memory, c.previous.charge), "unknown", "startup-cleanup-pending"
+		charge, phase, reason := max(c.memory, c.previous.charge), "unknown", startupCleanupPendingReason
 		if c.runtimeCPUUnknown {
 			reason = runtimeCPUCustodyUnknownReason
 		} else if c.custodyUnknown {
@@ -2082,7 +2085,9 @@ func (n *NodeResources) removeResident(ctx context.Context, sid, owner string) (
 			return errResidentOwner
 		}
 		if retired != nil {
-			result, err := tx.Exec("DELETE FROM runtime_cpu_run WHERE sid=? AND operation=? AND receipt=?", sid, retired.operation, retired.encoded)
+			result, err := tx.Exec(`DELETE FROM runtime_cpu_run
+				WHERE sid=? AND owner=? AND operation=? AND receipt=? AND state IN ('intent','retired')`,
+				sid, actual, retired.operation, retired.encoded)
 			if err != nil {
 				return err
 			}

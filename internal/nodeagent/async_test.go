@@ -57,9 +57,7 @@ func waitAsyncParked(t *testing.T, a *Agent, want int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		a.mu.Lock()
-		count := a.starts.waiters
-		a.mu.Unlock()
+		count := int(a.starts.waiters.Load())
 		if count == want {
 			return
 		}

@@ -51,9 +51,30 @@ func HasTCPGrant(ctx context.Context) bool {
 	return ok && s.tcp != nil && s.tcp.policy.AccessToken != ""
 }
 
-func (b *tcpBinding) serve(ctx context.Context, r *http.Request) {
-	// The stream context is cancelled by RevokeStreamIO on lease expiry or
-	// invalidation. Keep the registration until both copy loops have exited.
+type tcpTunnelSetupKey struct{}
+
+type tcpTunnelSetup struct {
+	timeout       context.Context
+	timedOut      func() bool
+	onEstablished func() bool
+}
+
+// WithTCPTunnelSetup gives the in-process TCP handoff its setup deadline and
+// commit callback without imposing that deadline on the execution lease.
+func WithTCPTunnelSetup(ctx, timeout context.Context, timedOut, onEstablished func() bool) context.Context {
+	return context.WithValue(ctx, tcpTunnelSetupKey{}, tcpTunnelSetup{timeout, timedOut, onEstablished})
+}
+
+// TCPTunnelSetupContext bounds admission and the dial, not the stream lease.
+func TCPTunnelSetupContext(ctx context.Context) context.Context {
+	if setup, ok := ctx.Value(tcpTunnelSetupKey{}).(tcpTunnelSetup); ok {
+		return setup.timeout
+	}
+	return ctx
+}
+
+func (b *tcpBinding) serve(ctx context.Context, r *http.Request) error {
+	// Keep the lease registration until both copy loops have exited.
 	target := b.target
 	opts := TCPTunnelOptions{Policy: b.policy, PeerIP: target.Hostname()}
 	dial := firecracker.SlotPeerDialContext(nil)
@@ -61,5 +82,6 @@ func (b *tcpBinding) serve(ctx context.Context, r *http.Request) {
 		// Legacy engines map the selected guest port to a private host port.
 		return dial(ctx, network, target.Host)
 	}
-	ServeTCPTunnel(ctx, BindUpgradeWriter(ctx, b.writer), r, opts)
+	_, err := ServeTCPTunnel(ctx, BindUpgradeWriter(ctx, b.writer), r, opts)
+	return err
 }

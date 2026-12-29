@@ -10,14 +10,10 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/egress"
-	"github.com/cwj2001/cellglen/internal/egress/nflog"
-	"github.com/cwj2001/cellglen/internal/egressaudit"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/keyring"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -82,6 +78,7 @@ func (s *sandboxBrokerSession) closeWithCA(closeCA bool) {
 type egressBrokerRuntime struct {
 	mu        sync.Mutex
 	closed    bool
+	closeOnce sync.Once
 	broker    *egressbroker.Broker
 	listeners map[string]*egressBrokerBinding
 	sessions  map[string]*sandboxBrokerSession
@@ -235,106 +232,6 @@ func (a *Agent) brokerProtected() (hardProtected, topologyProtected []netip.Pref
 	return hardProtected, topologyProtected, nil
 }
 
-func (a *Agent) recordBrokerAuditEvent(ev egressbroker.AuditEvent) {
-	b := a.egressBroker
-	ea := a.egressAudit
-	if ea == nil || ea.store == nil || ev.SandboxID == "" {
-		return
-	}
-	slot := 1
-	birth := "broker"
-	bootID := "broker"
-	policyDigest := strings.Repeat("0", 64)
-	gen := uint32(1)
-	if b != nil {
-		b.mu.Lock()
-		for _, entry := range b.listeners {
-			if entry.id == ev.SandboxID {
-				slot = entry.slot
-				if entry.receipt.Birth != "" {
-					birth = entry.receipt.Birth
-				}
-				if entry.receipt.BootID != "" {
-					bootID = entry.receipt.BootID
-				}
-				if len(entry.receipt.PolicyDigest) == 64 {
-					policyDigest = entry.receipt.PolicyDigest
-				}
-				if entry.receipt.Generation > 0 && entry.receipt.Generation <= 65535 {
-					gen = entry.receipt.Generation
-				}
-				break
-			}
-		}
-		b.mu.Unlock()
-	}
-	ts := ev.Timestamp
-	if ts.IsZero() {
-		ts = a.wallTime().UTC()
-	}
-	dstPort := ev.Port
-	if dstPort == 0 {
-		dstPort = 443
-	}
-	ruleID := ev.RuleID
-	if ruleID == "" {
-		if ev.Route != "" {
-			ruleID = "broker:" + ev.Route
-		} else {
-			ruleID = "broker:denied"
-		}
-	}
-	reason := ev.Reason
-	if reason == "" {
-		if ev.Verdict == "allow" {
-			reason = "allowed"
-		} else {
-			reason = "denied"
-		}
-	}
-	verdict := "deny"
-	if ev.Verdict == "allow" {
-		verdict = "allow"
-	}
-	rec := egressaudit.Record{
-		SandboxID:    ev.SandboxID,
-		Owner:        a.cfg.ID,
-		Slot:         slot,
-		Birth:        birth,
-		BootID:       bootID,
-		PolicyDigest: policyDigest,
-		Generation:   gen,
-		Kind:         "broker_request",
-		Packet: nflog.Packet{
-			Family:        4,
-			Protocol:      "tcp",
-			SourceIP:      netip.MustParseAddr("172.30.0.2"),
-			DestinationIP: netip.MustParseAddr(firecracker.GuestHostAlias),
-			Ports:         &nflog.Ports{Source: 0, Destination: dstPort},
-		},
-		Verdict: verdict,
-		RuleID:  ruleID,
-		Class:   "broker",
-		Broker: &egressaudit.BrokerObservation{
-			Host:   ev.Host,
-			Port:   ev.Port,
-			Method: ev.Method,
-			Status: ev.Status,
-			Reason: reason,
-		},
-		First: ts,
-		Last:  ts,
-		Count: 1,
-		Epoch: ea.store.Epoch(),
-	}
-	if !egressaudit.ValidRecord(rec) {
-		return
-	}
-	putCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	_, _ = ea.store.Put(putCtx, rec)
-}
-
 func (a *Agent) startEgressBroker(parent context.Context, ring *keyring.Ring) error {
 	hardProt, topoProt, err := a.brokerProtected()
 	if err != nil {
@@ -390,30 +287,32 @@ func (a *Agent) stopEgressBroker() {
 	if b == nil {
 		return
 	}
-	b.cancel()
-	b.mu.Lock()
-	b.closed = true
-	active := make([]*egressBrokerBinding, 0, len(b.listeners))
-	for birth, entry := range b.listeners {
-		active = append(active, entry)
-		delete(b.listeners, birth)
-	}
-	sessions := make([]*sandboxBrokerSession, 0, len(b.sessions))
-	for sid, sess := range b.sessions {
-		sessions = append(sessions, sess)
-		delete(b.sessions, sid)
-	}
-	b.mu.Unlock()
-	for _, entry := range active {
-		_ = entry.listener.Close()
-	}
-	b.wg.Wait()
-	for _, sess := range sessions {
-		sess.close()
-	}
-	if b.broker != nil {
-		b.broker.Close()
-	}
+	b.closeOnce.Do(func() {
+		b.cancel()
+		b.mu.Lock()
+		b.closed = true
+		active := make([]*egressBrokerBinding, 0, len(b.listeners))
+		for birth, entry := range b.listeners {
+			active = append(active, entry)
+			delete(b.listeners, birth)
+		}
+		sessions := make([]*sandboxBrokerSession, 0, len(b.sessions))
+		for sid, sess := range b.sessions {
+			sessions = append(sessions, sess)
+			delete(b.sessions, sid)
+		}
+		b.mu.Unlock()
+		for _, entry := range active {
+			_ = entry.listener.Close()
+		}
+		b.wg.Wait()
+		for _, sess := range sessions {
+			sess.close()
+		}
+		if b.broker != nil {
+			b.broker.Close()
+		}
+	})
 }
 
 func (a *Agent) hasBrokerRoutes(routes []string) bool {
@@ -776,39 +675,44 @@ func (a *Agent) brokerInit(sandboxID string, routes []string, restore bool) (wor
 // registerStream is true, it also registers the HTTP request under A1
 // data-stream custody in the same critical section so expiry, deletion,
 // suspension, fencing, or shutdown immediately aborts active broker streams.
-func (a *Agent) authorizeEgressBroker(reqCtx context.Context, slot int, birth string, registerStream bool) (egressbroker.AuthGrant, error) {
+// unboundAudit supplies the listener's identity when no live receipt can be
+// authorized; its grant is used only for denial.
+func (a *Agent) authorizeEgressBroker(reqCtx context.Context, slot int, birth string, registerStream bool, unboundAudit func() egressbroker.AuthGrant) (egressbroker.AuthGrant, error) {
 	if slot < 1 || slot > 32767 || birth == "" {
+		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
+	}
+	denyUnbound := func() (egressbroker.AuthGrant, error) {
+		if unboundAudit != nil {
+			return unboundAudit(), egressbroker.ErrUnauthorized
+		}
 		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed || a.selfFenced.Load() {
-		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
+		return denyUnbound()
 	}
-	var raw []byte
-	if a.journal.db.QueryRow("SELECT value FROM authority WHERE key=?", "egressSlot:"+strconv.Itoa(slot)).Scan(&raw) != nil {
-		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
-	}
-	var binding egressSlotBinding
-	if strictPersisted(raw, &binding) != nil || binding.Version != 1 || binding.Receipt.Validate() != nil || binding.Receipt.Birth != birth {
-		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
-	}
-	instance, phase, err := a.journal.cachedInstance(binding.SandboxID)
-	if err != nil {
-		return egressbroker.AuthGrant{}, egressbroker.ErrUnauthorized
+	binding, ok := a.journal.cachedEgressSlot(reqCtx, slot)
+	if !ok || binding.Receipt.Birth != birth {
+		return denyUnbound()
 	}
 	grant := egressbroker.AuthGrant{
-		SandboxID:    instance.ID,
-		Owner:        instance.Owner,
-		PolicyDigest: instance.Egress.Digest,
-		ExpiresAt:    instance.ExpiresAt,
+		AuditIdentity: brokerAuditIdentity(slot, binding.Receipt),
+		SandboxID:     binding.SandboxID,
+		Owner:         binding.Owner,
 	}
-	if instance.Owner != binding.Owner || instance.Owner.Generation == 0 ||
+	instance, phase, err := a.journal.cachedInstance(reqCtx, binding.SandboxID)
+	if err != nil {
+		return grant, egressbroker.ErrUnauthorized
+	}
+	if instance.ID != binding.SandboxID || instance.Owner != binding.Owner || instance.Owner.Generation == 0 ||
 		instance.Owner != a.owner(instance.Owner.Generation) ||
 		instance.Egress.Digest != binding.Receipt.PolicyDigest ||
 		!instance.Egress.HasBroker() {
 		return grant, egressbroker.ErrUnauthorized
 	}
+	grant.PolicyDigest = instance.Egress.Digest
+	grant.ExpiresAt = instance.ExpiresAt
 	if a.egressIntegrityFencedLocked(instance.ID) {
 		return grant, egressbroker.ErrUnauthorized
 	}
@@ -880,9 +784,12 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 	}
 	a.mu.Lock()
 	closed := a.closed || a.selfFenced.Load()
-	instance, phase, readErr := a.journal.cachedInstance(id)
+	instance, phase, readErr := a.journal.cachedInstance(ctx, id)
 	fenced := a.egressIntegrityFencedLocked(id)
 	a.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if closed {
 		return ErrClosed
 	}
@@ -927,7 +834,11 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 	}
 	listenFn := b.listen
 	maxInFlight := b.broker.MaxInFlightPerSlot()
+	// Shutdown must join publishers that have not installed their listener yet
+	// and closures of stale listeners already removed from the map.
+	b.wg.Add(1)
 	b.mu.Unlock()
+	defer b.wg.Done()
 
 	for _, prev := range stale {
 		_ = prev.listener.Close()
@@ -935,11 +846,21 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 	}
 
 	birth := receipt.Birth
+	entry := &egressBrokerBinding{id: id, slot: slot, receipt: receipt}
+	owner := instance.Owner
+	unboundAudit := func() egressbroker.AuthGrant {
+		// Even if authority has been revoked or this listener has not
+		// yet been published, attribute denial to the actual listener.
+		b.mu.Lock()
+		identity := brokerAuditIdentity(slot, entry.receipt)
+		b.mu.Unlock()
+		return egressbroker.AuthGrant{AuditIdentity: identity, SandboxID: id, Owner: owner}
+	}
 	tlsCfg := b.broker.TLSConfigForSlot(func(hsCtx context.Context) (egressbroker.AuthGrant, error) {
-		return a.authorizeEgressBroker(hsCtx, slot, birth, false)
+		return a.authorizeEgressBroker(hsCtx, slot, birth, false, unboundAudit)
 	})
 	handler := b.broker.HandlerForSlot(func(reqCtx context.Context) (egressbroker.AuthGrant, error) {
-		return a.authorizeEgressBroker(reqCtx, slot, birth, true)
+		return a.authorizeEgressBroker(reqCtx, slot, birth, true, unboundAudit)
 	})
 	ln, err := listenFn(slot, maxInFlight, tlsCfg, handler)
 	if err != nil {
@@ -955,15 +876,19 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 		return ErrClosed
 	}
 	if existing, ok := b.listeners[birth]; ok {
+		same := existing.id == id && existing.slot == slot
+		if same && existing.receipt.Generation < receipt.Generation {
+			b.updateBrokerCAReceiptLocked(existing, receipt)
+		}
 		b.mu.Unlock()
 		a.mu.Unlock()
 		_ = ln.Close()
-		if existing.id == id && existing.slot == slot {
+		if same {
 			return nil
 		}
 		return errors.Join(firecracker.ErrNetworkIntegrity, errors.New("duplicate egress broker birth"))
 	}
-	entry := &egressBrokerBinding{id: id, slot: slot, receipt: receipt, listener: ln}
+	entry.listener = ln
 	b.listeners[birth] = entry
 	a.bindBrokerCARenewalLocked(b, b.sessions[id], entry, phase == "ready" || phase == "paused")
 	b.mu.Unlock()
@@ -1000,6 +925,8 @@ func (a *Agent) detachEgressBroker(slot int, birth string) {
 	var retiredSession *sandboxBrokerSession
 	var pendingCA *brokerCAAttempt
 	if entry != nil && (slot == 0 || entry.slot == slot) {
+		b.wg.Add(1)
+		defer b.wg.Done()
 		delete(b.listeners, birth)
 		pendingCA = entry.caAttempt
 		b.unbindBrokerCARenewalLocked(entry)
