@@ -1,0 +1,19 @@
+internal/nodeagent/remote_terminal_capture_test.go
+  s_42e6fedded1019::t_2217f822eb00c6 11,69-73,234-254,256-280,309-311,333-337
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "45ba6803b6f0af9ca767a938df8eb64a7b6495e7",
+  "prompts": {},
+  "sessions": {
+    "s_42e6fedded1019": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1859b-9b29-72c3-8aab-15593c65d209",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

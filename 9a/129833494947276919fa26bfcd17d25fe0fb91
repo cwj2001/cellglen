@@ -1,0 +1,24 @@
+internal/cli/node_ops.go
+  s_7472b0fa89be9c::t_a3d9196566a18b 51
+internal/cli/serve_test.go
+  s_7472b0fa89be9c::t_007c0e8af960c2 14,134-153,248
+  s_7472b0fa89be9c::t_ed62a6fb3dd702 133,231-247
+internal/cli/help.go
+  s_7472b0fa89be9c::t_7c0f9169939230 436,449,459,545,561,573
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9a129833494947276919fa26bfcd17d25fe0fb91",
+  "prompts": {},
+  "sessions": {
+    "s_7472b0fa89be9c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ec3b15c5-6430-45b5-a25b-8355eb133d14",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

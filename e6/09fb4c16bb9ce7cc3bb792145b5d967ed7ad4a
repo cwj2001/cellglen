@@ -1,0 +1,167 @@
+validation/native/explicit-suspension.py
+  s_a6b6d54375a8d9::t_134ce5e1dd7ef6 233,238-239,738,824,979,981-986,1096-1101,1103-1111,1117-1125,1127-1132,1147-1158,1160-1201,1203-1216,1222-1253,1255-1262,1264-1265,1273,1297-1298,1317,1326-1327,1339-1341
+  s_a6b6d54375a8d9::t_996dabffe21da0 1088-1095,1102,1254
+  s_a6b6d54375a8d9::t_f48d1e2e26b9c5 1126,1139-1146,1202,1263
+  s_a6b6d54375a8d9::t_9dd4377af8f463 978,980
+  s_a6b6d54375a8d9::t_707fab9ccdd9d6 1217-1221
+  s_a6b6d54375a8d9::t_738d94cc1ed3cf 46-48,919-932,1112-1116
+  s_a6b6d54375a8d9::t_5a09b1de9d0a0e 1133-1138,1159
+validation/native/test_explicit_suspension_remote_observer.py
+  s_a6b6d54375a8d9::t_54a67a85eb21a1 50,123-124,130-137,191-195,315-317,322-323,331-337,349-363
+  s_a6b6d54375a8d9::t_c224c192ee5e90 328-329,395,413-416
+  s_a6b6d54375a8d9::t_6a15cacc7a3eaf 70,74-75,85,314,318-321,324-327,330,338-348,364-365,367,370-390,392-394,397-412,417-431,435-447,459-484
+  s_a6b6d54375a8d9::t_5714319eeebcbd 396,432-434
+  s_a6b6d54375a8d9::t_7a03cb6acdab37 43-44,368-369,485-490
+  s_a6b6d54375a8d9::t_b4174fee64a7b6 448-458
+internal/nodeagent/remote_suspension.go
+  s_1e1327e6e5fb99::t_858b6be41f9361 275,289-290,485,508-519,528-530,532,536-537
+  s_1e1327e6e5fb99::t_3f0b990c245a59 226-235,557-560,570-580
+internal/nodeagent/suspension_backing.go
+  s_1e1327e6e5fb99::t_03d0d6eaa2ccad 1-4,6-53,68-113,120-138,140-141,147-157,159,161,169-205,284,286
+  s_1e1327e6e5fb99::t_26ef4b729d291b 54-67
+  s_1e1327e6e5fb99::t_178627ca90f9d0 139,142-146,158,160,162,206-283,285
+  s_1e1327e6e5fb99::t_62c4bece404a55 163-168
+  s_1e1327e6e5fb99::t_b084d8315321fa 5,114-119
+validation/sdk/explicit-suspension-none.test.mjs
+  s_a6b6d54375a8d9::t_e60873cb6b61ae 176-178,205-206
+  s_a6b6d54375a8d9::t_e8a8d984b6e3bc 6,160-175,179-204,207-221
+  s_a6b6d54375a8d9::t_380f1bce77a4da 222
+internal/nodeagent/import_merge.go
+  s_1e1327e6e5fb99::t_82b0bb02daa7cf 53
+  s_1e1327e6e5fb99::t_86deb25584aab1 32,43
+internal/nodeagent/remote_suspension_test.go
+  s_d0c803ec93c16e::t_739984210c24b0 472-473,475,897,990-1005,1010-1019,1026,1033-1044,1049,1092
+  s_d0c803ec93c16e::t_21e7208999f1b0 151-239
+  s_d0c803ec93c16e::t_e77fe2c1b26d60 1081-1082,1283-1285
+  s_d0c803ec93c16e::t_c25fb623918691 1280-1282,1286-1457
+  s_d0c803ec93c16e::t_8fad1e4e912306 1102-1279
+  s_d0c803ec93c16e::t_bd65c2bc302209 1099,1458-1652
+  s_d0c803ec93c16e::t_0e29dea2ebb9b9 1100-1101,1653-1754
+  s_d0c803ec93c16e::t_edcccc8896dbe4 338,885-896,898-989,1006-1009,1020-1025,1027-1032,1045-1048,1050-1080,1083-1091,1093-1098
+validation/sdk/explicit-suspension-none.mjs
+  s_a6b6d54375a8d9::t_749aef2414963d 48,61-63
+  s_a6b6d54375a8d9::t_e4a743507c1679 44-47,57-58,60,65-66
+  s_a6b6d54375a8d9::t_49ab6f42fece4e 39-43,49-56,59,64,67-68,346
+  s_a6b6d54375a8d9::t_70038713ee4350 69
+  s_a6b6d54375a8d9::t_dcfc38567e928b 356,418
+internal/nodeagent/remote_suspension_codec_test.go
+  s_ee4bef994dec32::t_465d884181f8f5 44-61,65-69,248-258,263-356,358-369,371-381,426-430,547-565,567-619,622-637
+  s_ee4bef994dec32::t_d3ea3a2f87240f 259-262,357,370,382-425
+  s_1300d01b596226::t_73d1f2736afd50 499-546
+  s_ee4bef994dec32::t_86a68fdaf64d23 431-445,447,466,468-498
+  s_1300d01b596226::t_9a4490a244b896 62-64
+  s_1300d01b596226::t_fa927e8f791648 446,448-465,467,620-621
+  s_1300d01b596226::t_5a9ba461526001 638-639,641-679
+  s_ee4bef994dec32::t_4d5944adb5cb2e 566
+  s_1300d01b596226::t_99417c092406b4 640
+validation/sdk/explicit-suspension.mjs
+  s_a6b6d54375a8d9::t_eccb2de94424b3 20,242,309
+  s_a6b6d54375a8d9::t_0c843083b628d1 216
+internal/nodeagent/suspension_stopped_import_test.go
+  s_1e1327e6e5fb99::t_da289047c4e2b9 8,64
+internal/worker/remote_suspension_backing_test.go
+  s_4f646119c60274::t_46984a734580c0 208,230-240
+  s_4f646119c60274::t_fe48519c3aafd7 98,102,116-117,163,182,188-192,337-351
+  s_4f646119c60274::t_edf4bab415e88e 1-97,99-101,103-115,118-162,164-181,183-187,193-207,209-229,241-336,352-353
+  s_4f646119c60274::t_fba5716c2709a9 354-393
+internal/worker/remote_suspension_backing.go
+  s_4f646119c60274::t_f12e16c6eea855 87-95,264-266
+  s_4f646119c60274::t_ea6cc1ab6da803 178-184
+  s_4f646119c60274::t_fc6edb9c955a0a 1-60,66-86,96-108,110-111,113-119,121-149,151-177,185-246,248-263,267-275,277-289,293-304
+  s_4f646119c60274::t_3f61ff6227a3d9 61-62,290-292
+  s_4f646119c60274::t_b06eff10d0a757 63-65,247,276
+  s_4f646119c60274::t_a07f6e645cdfaf 109
+  s_4f646119c60274::t_230d29fc3f2c9b 112
+  s_4f646119c60274::t_9a70dc275dc4d1 120
+  s_4f646119c60274::t_6b95ebacade956 150
+internal/nodeagent/remote_suspension_codec.go
+  s_ee4bef994dec32::t_92d8b7b95e9095 86
+  s_1300d01b596226::t_510314cae5dae5 36,61-62,195,199-202
+  s_ee4bef994dec32::t_a89e3f8cba9ed0 33,39-54
+  s_ee4bef994dec32::t_fabb4a628a9b18 100-102,129
+  s_ee4bef994dec32::t_19dda1929f7498 29-32,34-35,37-38,55-56,91-99,112-116,125-128,130-135,151,154,157-159,170-194,196-198,203-232
+  s_ee4bef994dec32::t_df57657fa3cfb3 233
+internal/nodeagent/suspension_backing_ownership.go
+  s_1e1327e6e5fb99::t_aefb72ccdc315c 1-5,7-9,11-49,51,60,69,83-87,95-99,102-104,110,113,115-119,121-166
+  s_1e1327e6e5fb99::t_a48618dcb565f1 6,50,52-59
+  s_1e1327e6e5fb99::t_d4e79148314fa2 10,61-68,70-82,88-94
+  s_1e1327e6e5fb99::t_77640e448b3896 100-101
+  s_1e1327e6e5fb99::t_1be2272ffe1ff1 105-109
+  s_1e1327e6e5fb99::t_0fa5b0ac9f0f36 111-112
+  s_1e1327e6e5fb99::t_da3211c59e79df 114
+  s_1e1327e6e5fb99::t_c3e03920db0c44 120
+internal/nodeagent/catalog.go
+  s_0a9554fa6c93f7::t_7dcbdeaeaf74f7 116,146
+internal/nodeagent/diagnostics_backlog.go
+  s_0a9554fa6c93f7::t_5caf361651aba7 32
+internal/nodeagent/executor.go
+  s_1e1327e6e5fb99::t_686d8c5cd430ba 57-59,79
+internal/nodeagent/import_proof.go
+  s_1e1327e6e5fb99::t_1a82b786041be8 57-64,119
+internal/nodeagent/suspension.go
+  s_1e1327e6e5fb99::t_cf051a5324b767 24,61,213-214,672-682,698-707,765-768
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e609fb4c16bb9ce7cc3bb792145b5d967ed7ad4a",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_1300d01b596226": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1879d-20bc-76c6-8bee-af7262fbd511",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_4f646119c60274": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1879d-20bc-76c5-91e2-aea28f3bde1a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_a6b6d54375a8d9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18769-f17c-7347-9076-9afff03f03c1",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_d0c803ec93c16e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a186e2-f368-7634-bfdc-92ba59264756",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_ee4bef994dec32": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18769-f151-715f-bf69-0e800a3e5605",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

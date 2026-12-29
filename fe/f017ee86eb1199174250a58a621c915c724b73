@@ -1,0 +1,25 @@
+AGENTS.md
+  s_9b8faa00660180::t_cd308ff3d25a13 75-96
+  s_9b8faa00660180::t_3cac99de6ab4cf 28-29,32-57
+  s_9b8faa00660180::t_8c74d6c2b7c7ec 58-60,72-74
+  s_9b8faa00660180::t_909f36e805ceb8 97-99
+  s_9b8faa00660180::t_394e8538619f04 19,61-71,100-111
+MERGE_POLICY.md
+  s_9b8faa00660180::t_1340b13ed5228d 11-12
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fef017ee86eb1199174250a58a621c915c724b73",
+  "prompts": {},
+  "sessions": {
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

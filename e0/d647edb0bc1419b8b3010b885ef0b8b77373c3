@@ -1,0 +1,25 @@
+internal/worker/native_absence_recovery_creator_profile.go
+  s_fb4b7b90da7fa2::t_2b86d59fe1dff7 43-49,66-67
+internal/worker/native_absence_recovery_creator_profile_test.go
+  s_fb4b7b90da7fa2::t_5a44a12c91c2d4 91-146
+operations/README.md
+  s_fb4b7b90da7fa2::t_78456aaebffaff 670-696
+validation/native-absence-qualification/source-evidence.json
+  s_fb4b7b90da7fa2::t_6f73837238a84c 1-46
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e0d647edb0bc1419b8b3010b885ef0b8b77373c3",
+  "prompts": {},
+  "sessions": {
+    "s_fb4b7b90da7fa2": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1a5f4-8306-70ad-8650-e5fc710b3f93",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+operations/resource-windows.md
+  h_80542e13e8372a 172,184-198,209,212-215
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8c9029e42b89bee09fe6c25e9b0c97f78a51deb8",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

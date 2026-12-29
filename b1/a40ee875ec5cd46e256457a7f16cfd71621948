@@ -1,0 +1,83 @@
+operations/systemd/render.py
+  s_7472b0fa89be9c::t_841741bfc89027 44-46,49,51,148,150-153,181-182,187
+scripts/install.sh
+  s_7472b0fa89be9c::t_d1ca85867003cf 28,177,218-221,228-229,234,236,239-240,372,457
+validation/systemd/acceptance.py
+  s_7472b0fa89be9c::t_8093ee37d18c9b 909-911
+internal/cli/help.go
+  s_7472b0fa89be9c::t_c1b04f7e15c67e 408,412-415,423-425
+  s_7472b0fa89be9c::t_929798d18e1fbb 11,17,57,67-112,339,427,719-722
+internal/cli/cluster_test.go
+  s_7472b0fa89be9c::t_c3dc0055e287d7 789,1068,1071,1213
+scripts/fc-template/init.sh
+  s_7472b0fa89be9c::t_34e2a55243b455 34-41
+internal/fctemplate/builder.go
+  s_7472b0fa89be9c::t_252d9583c14404 64-75,172-174,177,180-183,189,194
+  s_7472b0fa89be9c::t_d3e6d0f9c8ea29 1,24-39,42-43,50-61,79-81,85,87-88,91-92,104,118-124,126-132,142,147-150,152,155,158,162-167,175,201-202,217,221,224,234,238,245,249,252,258,284,287,291,294,297,301-302,307,315,318
+internal/cli/serve.go
+  s_7472b0fa89be9c::t_2efc9bd806ef21 1-222
+internal/cli/template.go
+  s_7472b0fa89be9c::t_0c82084e981302 7,25,28,30-32,45-55,82,84,110,112,114,132-157,247-249,253,359,361
+  s_7472b0fa89be9c::t_c8f9290bda198c 42,62-76,302-304,332-348,379-380,382-383,385
+scripts/build-release.sh
+  s_7472b0fa89be9c::t_e0254d9dfc4878 111,116
+scripts/fc-template/Dockerfile
+  s_7472b0fa89be9c::t_cd3de9b706790a 2-3,6,10-12,21-23,28-30,48-49,60,63,85,90-101,103-105,108
+  s_7472b0fa89be9c::t_461304574a0bd7 14-15,18-20,33-34
+internal/fctemplate/builder_test.go
+  s_7472b0fa89be9c::t_029bcc1491cfda 1,30-43,46-47,49-54,56-61,63-67,70-71,73-75,77-82,84,86-87,91-97,99-100,102-109,112-115
+  s_7472b0fa89be9c::t_db7c8bfbfac02d 4,9-25,27,29,48,55,62,68-69,72,76,83,85
+operations/systemd/README.md
+  s_7472b0fa89be9c::t_d97aba4d6997dc 20-23,89-91
+validation/test_systemd_profile.py
+  s_7472b0fa89be9c::t_8a585e10af80d4 22-23,95,128,132,162,198-200
+internal/cli/up.go
+  s_7472b0fa89be9c::t_e43ccd7822b985 61-72,123-125,127,176-210,469-474
+  s_7472b0fa89be9c::t_f1709af546417a 1-60,73-122,126,128-175,211-468,475-541
+internal/cli/template_test.go
+  s_7472b0fa89be9c::t_c9609e43eb2c07 320,330-422,424-447,450-496,498-512,516
+  s_7472b0fa89be9c::t_5c1cc1751ddfea 9,19,40,43-87,89-101,104,123-124,137,166-167,187-218,233-236,242-245,248,251,278,321-329,423,448-449,497,513-515
+validation/systemd/fixture.py
+  s_7472b0fa89be9c::t_9167b0f60141cc 43-46,48-49
+scripts/test_packaging.py
+  s_7472b0fa89be9c::t_802ba5938ec05f 17,97,105,109
+internal/cli/doctor.go
+  s_7472b0fa89be9c::t_f999ca32e77731 678,761
+internal/cli/ops_host_test.go
+  s_7472b0fa89be9c::t_9ebf4ab5a69c9e 14
+  s_7472b0fa89be9c::t_7ee802ec7b19bf 630-643,681,696-698,765,803,805-810,849,853,856-858,864,871-872,874,883-884,891-911
+  s_7472b0fa89be9c::t_1280bacb792402 912
+internal/cli/up_test.go
+  s_7472b0fa89be9c::t_7d4ec179e1a62b 19,59-62,226-228,246,279-280
+  s_7472b0fa89be9c::t_995c15463bdb6e 1-18,20-58,63-225,229-245,247-278,281-294
+internal/cli/serve_test.go
+  s_7472b0fa89be9c::t_af5cfe05f9254e 1-209
+internal/cli/host.go
+  s_7472b0fa89be9c::t_597f237960587b 23,37-38,41,44,59-61,79-82,100,108-114,152-157,178,394,396,676,678-679,682,720,956,995,997,999-1001,1004,1017,1019-1021,1034,1043
+internal/cli/cli.go
+  s_7472b0fa89be9c::t_4c6b9701e19ae4 159-161,223-225
+internal/cli/init.go
+  s_7472b0fa89be9c::t_6e269aaa4e8ed6 281,288-290,866,869,1166-1167
+internal/cli/cluster.go
+  s_7472b0fa89be9c::t_9cb74278ac53a5 730-742,744-745,862,1112,1273,1629,1895,2011,2122,2291,2664-2668,2674
+internal/cli/ux_ergonomics_test.go
+  s_7472b0fa89be9c::t_835d54c61f133e 70,72,264,268
+cmd/cellglen/main.go
+  s_7472b0fa89be9c::t_f204408b8b8cea 14
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b1a40ee875ec5cd46e256457a7f16cfd71621948",
+  "prompts": {},
+  "sessions": {
+    "s_7472b0fa89be9c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ec3b15c5-6430-45b5-a25b-8355eb133d14",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
