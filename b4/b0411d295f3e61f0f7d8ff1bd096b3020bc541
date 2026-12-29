@@ -1,0 +1,78 @@
+internal/nodeagent/completion_lifetime_test.go
+  s_3eab746bfad563::t_a2af7423ca1bc8 1-40
+  s_0a9554fa6c93f7::t_9955478328410b 41-79
+internal/nodeagent/checkpoint_envelope.go
+  s_3eab746bfad563::t_dd3da5ebd2d702 1-13
+  s_0a9554fa6c93f7::t_2cad33ac3e99f0 14-15
+cmd/node-agent/recovery.go
+  s_3eab746bfad563::t_acee16a6cd50f8 9,103-109
+  s_0a9554fa6c93f7::t_49dca24a8f3ab6 110-114
+cmd/node-agent/reconcile_stopped_test.go
+  s_3eab746bfad563::t_851a555f4d1078 1-67
+  s_0a9554fa6c93f7::t_9533136a5fc92c 68-174
+internal/nodeagent/checkpoint_review_test.go
+  s_3eab746bfad563::t_8e5c96786c5676 1-9,11-32,34-59
+  s_3eab746bfad563::t_5b43d2e8136f96 10,33
+  s_0a9554fa6c93f7::t_c4889feb4b1b17 60-121
+internal/nodeagent/reconcile_stopped.go
+  s_3eab746bfad563::t_1f6ac92bb7bf47 1-16
+  s_0a9554fa6c93f7::t_0add0e776d3c7d 17-18
+internal/nodeagent/checkpoint_stream.go
+  s_3eab746bfad563::t_ef533e100f7afe 1-46
+  s_0a9554fa6c93f7::t_2a4080070daa80 47-103
+internal/nodeagent/completion_lifetime.go
+  s_3eab746bfad563::t_cdd368f4c3996c 1-38
+  s_0a9554fa6c93f7::t_2e8731f13645ef 39-72
+cmd/node-agent/main.go
+  s_3eab746bfad563::t_f7f8caf2807cd1 38-43,47-49
+internal/worker/proof_worker.go
+  s_3eab746bfad563::t_1fbb88d0b3ff92 1-11
+  s_0a9554fa6c93f7::t_921f049919279d 12-19
+internal/nodeagent/checkpoint_cut.go
+  s_3eab746bfad563::t_42a68056d4c43c 1-48
+  s_0a9554fa6c93f7::t_f2c8cc82eaf447 49-91
+internal/nodeagent/agent.go
+  s_0a9554fa6c93f7::t_072a4c66e08fdf 60-63,156
+internal/nodeagent/checkpoint_manifest.go
+  s_0a9554fa6c93f7::t_206931aa432d1a 10-12,14-16,18-55
+internal/nodeagent/executor.go
+  s_0a9554fa6c93f7::t_bd2d367a45fb09 534-535
+internal/nodeagent/paired_restore.go
+  s_0a9554fa6c93f7::t_dfffe1df06b0d4 26,90-92,100,120-121,173,202,206
+internal/nodeagent/reconcile.go
+  s_0a9554fa6c93f7::t_5a67bc5affa6f3 189-192
+internal/nodeagent/recovery.go
+  s_0a9554fa6c93f7::t_e8323ec87bc35a 53-62
+internal/nodeagent/completion_witness.go
+  s_3eab746bfad563::t_a206a755a64775 87,103,107,109
+internal/nodeagent/import_merge.go
+  s_3eab746bfad563::t_d46cb99c04d80c 14,47
+internal/nodeagent/paired_checkpoint.go
+  s_3eab746bfad563::t_4b0cf333f18e90 7,214,246,249,264,313-317,415,428,433,453
+internal/nodeagent/paired_checkpoint_test.go
+  s_3eab746bfad563::t_6303fad4f77d68 83,116,156,177,182,184
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b4b0411d295f3e61f0f7d8ff1bd096b3020bc541",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_3eab746bfad563": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a158e3-c4f3-7201-a56b-7b80afbd5cb9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

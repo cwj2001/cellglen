@@ -1,0 +1,69 @@
+MERGE_POLICY.md
+  s_1e1327e6e5fb99::t_46668192ab0c5f 141-148
+PROJECT_POSITIONING.md
+  s_1e1327e6e5fb99::t_4e8e7ac835cb2a 209-212
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_c9af5661f21a57 4209-4286
+cmd/qualification-fixture/main.go
+  s_1e1327e6e5fb99::t_c99187b09c69bd 39,107-116,125-127,152,155,179-181,186-188,207
+cmd/qualification-fixture/process.go
+  s_1e1327e6e5fb99::t_c3552869b527f3 9,79
+cmd/qualification-fixture/storage_port_test.go
+  s_1e1327e6e5fb99::t_1f9ec31c10ce2f 89-145
+operations/README.md
+  s_1e1327e6e5fb99::t_f17532267f111f 609-793
+scripts/merge-gate.sh
+  s_1e1327e6e5fb99::t_3843e65ce57112 17
+validation/merge_gate.py
+  s_1e1327e6e5fb99::t_f458ef93ebbd88 12
+validation/native/explicit-suspension.py
+  s_1e1327e6e5fb99::t_c3ddcd27c02244 1-832
+validation/native/suspension-boundaries.py
+  s_1e1327e6e5fb99::t_4429cd1e5db24b 1-491
+validation/native/suspension-pressure-http.py
+  s_1e1327e6e5fb99::t_ec6462dea56b4f 1-84
+validation/native/suspension-pressure.py
+  s_1e1327e6e5fb99::t_f76ef7d749b443 1-2050
+validation/native/test_explicit_suspension.py
+  s_1e1327e6e5fb99::t_f862a2c276940b 1-480
+validation/native/test_suspension_boundaries.py
+  s_1e1327e6e5fb99::t_c5407c392f608b 1-253
+validation/native/test_suspension_pressure.py
+  s_1e1327e6e5fb99::t_5a13a0adbad91a 1-1264
+validation/sdk/bounded-management-body.mjs
+  s_1e1327e6e5fb99::t_f90cd228f3552f 1-37
+validation/sdk/bounded-management-body.test.mjs
+  s_1e1327e6e5fb99::t_e3369e7a12ffe7 1-108
+validation/sdk/explicit-suspension-boundaries.mjs
+  s_1e1327e6e5fb99::t_7dc5bbe4680312 1-202
+validation/sdk/explicit-suspension-none.mjs
+  s_1e1327e6e5fb99::t_5fe77a6b5815b6 1-390
+validation/sdk/explicit-suspension-none.test.mjs
+  s_1e1327e6e5fb99::t_f8a49cb1c86727 1-77
+validation/sdk/explicit-suspension-pressure.mjs
+  s_1e1327e6e5fb99::t_6e18888ea790ed 1-812
+validation/sdk/explicit-suspension.mjs
+  s_1e1327e6e5fb99::t_55a5d23b255632 1-316
+validation/sdk/pressure-request-custody.mjs
+  s_1e1327e6e5fb99::t_4e9b53a06eb7b6 1-42
+validation/sdk/pressure-request-custody.test.mjs
+  s_1e1327e6e5fb99::t_2519cd2383b992 1-106
+validation/test_merge_gate.py
+  s_1e1327e6e5fb99::t_43f18c65afe272 67,126-127,153
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a2c000991a31fc0f00726afe653749b5f4441320",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

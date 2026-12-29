@@ -1,0 +1,21 @@
+validation/sdk-command-contract/acceptance.mjs
+  s_2546965c370517::t_5a9cdc40cadb07 150-155
+  s_2546965c370517::t_2f6d7773e2f500 3-4,93,124-132,149,156-189,194-196,209,290-296,320,338-345,452-459
+  s_2546965c370517::t_86ac8392a71197 123
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1eed14fd49faf4e33029a77e60cf1617ad7eaf11",
+  "prompts": {},
+  "sessions": {
+    "s_2546965c370517": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1615f-eab6-71ff-86ce-a5061888ba50",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

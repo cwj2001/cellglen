@@ -1,0 +1,131 @@
+cmd/deployment-check/accepted_profiles_test.go
+  s_a7503316bd75f2::t_178257f5f9a397 1-105
+cmd/deployment-check/effects_test.go
+  s_a7503316bd75f2::t_78898053ee05c3 1-157
+cmd/deployment-check/strict_test.go
+  s_a7503316bd75f2::t_e29295599183c8 1-127
+docs/operations/deployment.md
+  s_42e6fedded1019::t_7105a8a0737400 86-94
+internal/checkpointstore/config_fields.go
+  s_b2ff6e87f0aee3::t_a49bd8815cbdfd 1-47
+internal/datagateway/gateway.go
+  s_42e6fedded1019::t_01cf17e6693a00 29-31,58
+internal/deploymentcheck/json.go
+  s_42e6fedded1019::t_65f24ff50c01ac 1-266
+internal/server/server.go
+  s_1b99dfe94f3a05::t_af3baa3f6335ac 48-49,51,62-63
+cmd/deployment-check/main.go
+  s_11b174d50a5c05::t_54b0d0e3b902a3 1-123
+cmd/deployment-check/main_test.go
+  s_a7503316bd75f2::t_0e116a460793b4 1-45
+cmd/deployment-check/profile_test.go
+  s_b2ff6e87f0aee3::t_90bdbc6dfd78a0 1-202
+docs/reference/configuration.md
+  s_a7503316bd75f2::t_b142f37d3f7813 27,29-31,33-61
+internal/checkpointstore/config.go
+  s_a7503316bd75f2::t_baac90acf35741 32-34
+internal/datagateway/config_fields.go
+  s_6e2d77e7754676::t_a4acbf77377383 1-47
+internal/deploymentcheck/checker.go
+  s_a7503316bd75f2::t_ce2c521b205e0d 1-421
+internal/imagedeploy/builder.go
+  s_a7503316bd75f2::t_ad96a43842dda9 55-57
+internal/imagedeploy/config_fields.go
+  s_a7503316bd75f2::t_a9d803f777a04c 1-60
+internal/imagedeploy/manager.go
+  s_a7503316bd75f2::t_2966b92ece929b 19-21,87-89
+internal/nodeagent/agent.go
+  s_db3ed4c52bc238::t_be23f685c43738 90-93
+internal/nodeagent/config_fields.go
+  s_1b99dfe94f3a05::t_7ea19772b7e0d1 1-80
+internal/server/config_fields.go
+  s_deb394f1426d96::t_129e4c191d70b3 1-110
+internal/store/postgres.go
+  s_a7503316bd75f2::t_2d7abfc80b6f8c 30-32,134
+internal/store/postgres_test.go
+  s_a7503316bd75f2::t_374c1a1106439c 72,76
+internal/worker/config_fields.go
+  s_a7503316bd75f2::t_e0b60689a75e66 1-98
+internal/worker/config_fields_linux_test.go
+  s_a7503316bd75f2::t_b7943e6d76366d 1-158
+internal/worker/native.go
+  s_a7503316bd75f2::t_e9f6279ef090f0 65-67
+internal/worker/resources.go
+  s_a7503316bd75f2::t_7d5f0df4b648f1 129-130
+internal/worker/template_install.go
+  s_a7503316bd75f2::t_7ed516bdde23b0 23
+internal/worker/template_source.go
+  s_a7503316bd75f2::t_4fd5d6ce02c0e0 216-218
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "151a06235b172b567aa78824814b1f0f36367604",
+  "prompts": {},
+  "sessions": {
+    "s_11b174d50a5c05": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19812-772b-71a8-8e35-c3202823827b",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_1b99dfe94f3a05": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a191d8-0dbf-74cc-979b-f670bb170903",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_42e6fedded1019": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1859b-9b29-72c3-8aab-15593c65d209",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_6e2d77e7754676": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19812-76f1-7123-808e-5dd7422fbf62",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_a7503316bd75f2": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18656-de22-7783-a979-f72ae6ca37f3",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_b2ff6e87f0aee3": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a197f2-aaae-70c0-a53a-ecf7b642f94d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_db3ed4c52bc238": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c90-8366-723b-b4e9-fe07f7f5b432",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

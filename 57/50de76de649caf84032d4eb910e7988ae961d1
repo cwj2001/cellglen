@@ -1,0 +1,71 @@
+internal/nodeagent/journal.go
+  s_457cd36d83e241::t_0286bc44f631f5 221-225
+internal/vmm/firecracker/driver.go
+  s_457cd36d83e241::t_2198bd300d0684 95,133-137,145-152,165,171,222-224,364-372
+internal/nodeagent/integrity_settlement_test.go
+  s_457cd36d83e241::t_86a71f31e9689d 1-12,14-49,51-111
+  s_457cd36d83e241::t_5a2296f4eb32af 13,50
+  s_457cd36d83e241::t_3b02d5d956b436 112-143
+internal/nodeagent/checkpoint_schema.go
+  s_457cd36d83e241::t_4116d081e6262a 116-127
+  s_457cd36d83e241::t_f951da3dd12e8c 15-25,173
+cmd/vmm-helper/first_execution_test.go
+  s_457cd36d83e241::t_4fbce08da571e3 1-46
+  s_457cd36d83e241::t_81ea231f468ec9 47-69
+cmd/vmm-helper/boot_permissions_test.go
+  s_457cd36d83e241::t_cc127a22ed239a 1-5,7-36,43,45-82
+  s_457cd36d83e241::t_88fe47d451f3ac 6,37-42,44
+  s_457cd36d83e241::t_2b69ad76478cfe 83-165
+cmd/vmm-helper/first_execution.go
+  s_457cd36d83e241::t_05decfe476cfe7 11,22,76-78
+  s_457cd36d83e241::t_e5566a3e9d4d98 1-10,12-21,23-50,52-75,79-81,83-85
+  s_457cd36d83e241::t_173a2d8fdbd78b 82
+  s_457cd36d83e241::t_e751f85c5af379 51,86-143
+cmd/vmm-helper/policy_replace.go
+  s_457cd36d83e241::t_632998f03a3008 1-17,19-20,22-83
+  s_457cd36d83e241::t_8c00ad7d0763f0 21
+  s_457cd36d83e241::t_905a10865c5227 18,84-137
+internal/vmm/firecracker/first_execution_test.go
+  s_457cd36d83e241::t_4740e65c8541e9 1-40
+  s_457cd36d83e241::t_b48557208ade45 41-64
+internal/vmm/firecracker/first_execution.go
+  s_457cd36d83e241::t_cc2d219be71b2d 28,33
+  s_457cd36d83e241::t_b5e8977d14fe6d 1-27,29-32,34-37
+  s_457cd36d83e241::t_3005674e9be0e7 38-43
+cmd/vmm-helper/authority.go
+  s_457cd36d83e241::t_7dff1105268000 204-216
+cmd/vmm-helper/lifecycle.go
+  s_457cd36d83e241::t_b0862d41485802 24,152-157,300-302,319,544-549,607,702-709,711,713-717
+cmd/vmm-helper/network_policy.go
+  s_457cd36d83e241::t_4a17dab2318b65 451-452
+docs/guides/egress.md
+  s_457cd36d83e241::t_efdff24d323fbf 199-207,227-229
+docs/operations/security.md
+  s_457cd36d83e241::t_951fdc34fd4340 73-89,99-100
+docs/operations/upgrades.md
+  s_457cd36d83e241::t_23ab3cfe7ed660 19-24,84-100
+internal/nodeagent/egress_integrity.go
+  s_457cd36d83e241::t_ae112c0da61f35 12-13,15,41-42,51-62
+internal/nodeagent/port_journal.go
+  s_457cd36d83e241::t_26de48b983d391 28-30
+validation/http-publication/testdata/agent-current-schema.sql
+  s_457cd36d83e241::t_5ff2b09ce9ce55 6
+validation/http-publication/verify.py
+  s_457cd36d83e241::t_b3514de88b4e2a 216,273-274
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5750de76de649caf84032d4eb910e7988ae961d1",
+  "prompts": {},
+  "sessions": {
+    "s_457cd36d83e241": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-5492-7229-8234-be841fb0636d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

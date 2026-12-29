@@ -1,0 +1,16 @@
+.github/pull_request_template.md
+  h_80542e13e8372a 1,3-11,15-31,33,35,37,39,41-45
+CONTRIBUTING.md
+  h_80542e13e8372a 3,5-8,10,12-16,18,20,22-25,27-28,30,32-102,110-118
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1b51b369cbbb16de522ca5890b199b97926c67c6",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
