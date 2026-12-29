@@ -352,6 +352,12 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 		if err != nil {
 			return refused("invalid_request")
 		}
+		if req.QoS != nil {
+			override := req.QoS.Clone()
+			owned := *req
+			owned.QoS = &override
+			req = &owned
+		}
 		q.Create = req
 	}
 	if r := q.Create; q.Operation == "checkpointRestore" && r != nil && r.AdoptVolumeLeases && (r.RestoreFidelity != "" || r.MinFidelity != "") {
@@ -459,6 +465,9 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 		a.streams.policyMu.Lock()
 		defer a.streams.policyMu.Unlock()
 	}
+	var earlyHostQoSChecked bool
+	var earlyHostQoSRefusal string
+recheckAdmission:
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -687,15 +696,6 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 	var exitPersisted bool
 	var releaseStartupSlot, releaseTemplatePin func()
 	var demand startupDemand
-	defer func() {
-		egressbroker.ClearDynamicRoutes(validatedDynamicCreds)
-		if releaseStartupSlot != nil {
-			releaseStartupSlot()
-		}
-		if releaseTemplatePin != nil {
-			releaseTemplatePin()
-		}
-	}()
 	related := ""
 	switch q.Operation {
 	case "create", "restore":
@@ -732,14 +732,6 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 				return refused("template_static_conflict")
 			}
 		}
-		if !awaitBuild && lazyTemplateSync == nil && (q.Operation == "create" || req.TemplateID != "") &&
-			!a.templateReady(req.TemplateID) && !a.dynamicTemplateDirs[req.TemplateID].Evicted {
-			a.mu.Unlock()
-			if req.TemplateManifestSHA256 != "" {
-				return refused("template_manifest_mismatch")
-			}
-			return refused("invalid_request")
-		}
 		if _, supported := a.engine.(worker.SuspensionEngine); req.AutoPause && !supported {
 			a.mu.Unlock()
 			return refused("suspension_unsupported")
@@ -768,14 +760,6 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 			a.mu.Unlock()
 			return out
 		}
-		if a.policy.Draining {
-			a.mu.Unlock()
-			return refused("node_draining")
-		}
-		if reason := a.effectiveAdmissionFenceLocked(); reason != "" {
-			a.mu.Unlock()
-			return refused(reason)
-		}
 		if _, p, err := a.journal.instance(req.ID); err == nil {
 			a.mu.Unlock()
 			if p == "cancelled" || p == "removed" {
@@ -785,6 +769,42 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			a.mu.Unlock()
 			return pending()
+		}
+		var hostQoS hostQoSSource
+		if req.QoS != nil {
+			if req.QoS.Exceeds(a.templateQoS(req.TemplateID)) {
+				a.mu.Unlock()
+				return refused("qos_exceeds_policy")
+			}
+			hostQoS, _ = checks.engine.(hostQoSSource)
+			if hostQoS != nil && !earlyHostQoSChecked {
+				a.mu.Unlock()
+				earlyHostQoSRefusal = readHostQoSRefusal(hostQoS, *req.QoS)
+				earlyHostQoSChecked = true
+				// Check for concurrent acceptance before using the result,
+				// even if the node is now full or the host policy is unavailable.
+				goto recheckAdmission
+			}
+			if earlyHostQoSRefusal != "" {
+				a.mu.Unlock()
+				return refused(earlyHostQoSRefusal)
+			}
+		}
+		if !awaitBuild && lazyTemplateSync == nil && (q.Operation == "create" || req.TemplateID != "") &&
+			!a.templateReady(req.TemplateID) && !a.dynamicTemplateDirs[req.TemplateID].Evicted {
+			a.mu.Unlock()
+			if req.TemplateManifestSHA256 != "" {
+				return refused("template_manifest_mismatch")
+			}
+			return refused("invalid_request")
+		}
+		if a.policy.Draining {
+			a.mu.Unlock()
+			return refused("node_draining")
+		}
+		if reason := a.effectiveAdmissionFenceLocked(); reason != "" {
+			a.mu.Unlock()
+			return refused(reason)
 		}
 		if a.instanceCount >= a.maxInstancesLocked() || !a.canAllocatePortsLocked(1) || async && a.starts.queued >= a.maxAsyncQueued() {
 			a.mu.Unlock()
@@ -896,6 +916,15 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 			a.mu.Unlock()
 			return refused("node_capacity")
 		}
+		defer func() {
+			egressbroker.ClearDynamicRoutes(validatedDynamicCreds)
+			if releaseStartupSlot != nil {
+				releaseStartupSlot()
+			}
+			if releaseTemplatePin != nil {
+				releaseTemplatePin()
+			}
+		}()
 		a.addForegroundCreateLocked(1)
 		defer a.finishForegroundCreate()
 		ceilingGen := a.egressCeilingGen
@@ -1011,6 +1040,10 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 			policySource, _ := checks.engine.(egressPolicySource)
 			evidence = readEgressPolicy(policySource)
 		}
+		var hostQoSRefusal string
+		if hostQoS != nil {
+			hostQoSRefusal = readHostQoSRefusal(hostQoS, *req.QoS)
+		}
 
 		// Prepare request-only data off-lock. The second pass still rechecks
 		// live policy and binding authority before reserving anything.
@@ -1078,10 +1111,6 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 			a.mu.Unlock()
 			return out
 		}
-		if a.policy.Draining {
-			a.mu.Unlock()
-			return refused("node_draining")
-		}
 		if _, p, err := a.journal.instance(req.ID); err == nil {
 			a.mu.Unlock()
 			if p == "cancelled" || p == "removed" {
@@ -1091,6 +1120,20 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			a.mu.Unlock()
 			return pending()
+		}
+		// Check current Stream 2 policy and the host evidence collected off-lock
+		// only after excluding concurrent acceptance and before reserving capacity.
+		if req.QoS != nil && req.QoS.Exceeds(a.templateQoS(req.TemplateID)) {
+			a.mu.Unlock()
+			return refused("qos_exceeds_policy")
+		}
+		if hostQoSRefusal != "" {
+			a.mu.Unlock()
+			return refused(hostQoSRefusal)
+		}
+		if a.policy.Draining {
+			a.mu.Unlock()
+			return refused("node_draining")
 		}
 		if a.instanceCount >= a.maxInstancesLocked() || !a.canAllocatePortsLocked(count) {
 			a.mu.Unlock()
@@ -1210,7 +1253,12 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 			a.mu.Unlock()
 			return refused("snapshot_binding_mismatch")
 		}
-		i = core.Instance{ID: req.ID, StorageBindingID: req.StorageBindingID, StorageMode: req.StorageMode, TemplateID: req.TemplateID, Ports: ports, CPUCount: tpl.Profile.CPUCount, MemoryMB: tpl.Profile.MemoryMB, DiskSizeMB: tpl.Profile.DiskSizeMB, Metadata: req.Metadata, EnvVars: req.EnvVars, Owner: a.owner(1), State: "starting"}
+		i = core.Instance{ID: req.ID, StorageBindingID: req.StorageBindingID, StorageMode: req.StorageMode, TemplateID: req.TemplateID, Ports: ports, CPUCount: tpl.Profile.CPUCount, MemoryMB: tpl.Profile.MemoryMB, DiskSizeMB: tpl.Profile.DiskSizeMB, Metadata: req.Metadata, EnvVars: req.EnvVars, Owner: a.owner(1), State: "starting", QoS: req.QoS}
+		if q.Operation == "restore" {
+			// Local forks retain the source override. Imported forks have no
+			// override in their portable spec; use only the receiver's policy.
+			i.QoS = source.QoS
+		}
 		i.Placement = placement
 		if async {
 			i.State = "queued"
@@ -1848,7 +1896,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		}
 		if q.Operation == "create" {
 			dispatched = true
-			lifecycle, err = a.engine.Provision(run, i, storage)
+			lifecycle, err = a.engine.Provision(a.withLaunchQoS(run, i), i, storage)
 		} else if imported != nil {
 			if tier := imported.RestoreRequest.RestoreFidelity; tier == checkpointstore.FidelityRootfs || tier == checkpointstore.FidelityVolumesOnly {
 				dispatched = true
@@ -1866,14 +1914,14 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 					}
 				}
 				dispatched = true
-				lifecycle, err = backend.RestoreCheckpoint(restore, i, storage, s, imported.Spec.Runtime)
+				lifecycle, err = backend.RestoreCheckpoint(a.withLaunchQoS(restore, i), i, storage, s, imported.Spec.Runtime)
 				a.finishRangeRestore(i.ID, reader, err)
 			} else {
 				err = errors.New("checkpoint restore unsupported")
 			}
 		} else {
 			dispatched = true
-			lifecycle, err = a.engine.Restore(run, i, storage, s)
+			lifecycle, err = a.engine.Restore(a.withLaunchQoS(run, i), i, storage, s)
 		}
 	case "capture":
 		if backend, ok := a.engine.(interface {

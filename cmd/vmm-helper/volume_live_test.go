@@ -313,7 +313,7 @@ func TestLiveVolumeFailedRollbackSaveRetainsCustody(t *testing.T) {
 	writeErr := errors.New("cannot restore slot journal")
 	var saved state
 	err := switchVolume(state{}, 0, "/stage", nil, func(_ context.Context, _, _ string, body any) error {
-		if body.(map[string]string)["path_on_host"] == firecracker.JailVolumeImage(0) {
+		if body.(map[string]any)["path_on_host"] == firecracker.JailVolumeImage(0) {
 			return refused
 		}
 		return nil
@@ -328,6 +328,78 @@ func TestLiveVolumeFailedRollbackSaveRetainsCustody(t *testing.T) {
 		!strings.HasPrefix(err.Error(), firecracker.ErrVolumeChangeUnknown.Error()) ||
 		!slices.Equal(saved.SpawnConfiguration.VolumePaths, []string{"/stage"}) {
 		t.Fatalf("lost uncertain slot disposition: %v, saved paths %v", err, saved.SpawnConfiguration.VolumePaths)
+	}
+}
+
+func TestLiveVolumeSwitchRetainsAcquiredFastRefill(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	slow := &firecracker.TokenBucketLimit{BytesPerSec: 8 << 20, OpsPerSec: 80}
+	fast := &firecracker.TokenBucketLimit{BytesPerSec: 10 << 20, OpsPerSec: 100}
+	workload := &firecracker.TokenBucketLimit{BytesPerSec: 5 << 20, OpsPerSec: 50}
+	s := state{Index: 1, ID: "vm", SpawnConfiguration: firecracker.SpawnConfiguration{VolumeSlots: 1, DriveRateLimit: workload}}
+	h.config.DriveRateLimit = slow
+	s.recordBoot(h.config)
+	uffdMust(t, h.save(s))
+	const paced = `{"bandwidth":{"refill_time":100,"size":524288},"ops":{"refill_time":100,"size":5}}`
+	for _, step := range []struct {
+		host *firecracker.TokenBucketLimit
+		path string
+	}{
+		{fast, "/stage"},
+		{slow, ""},
+		{slow, "/stage"},
+	} {
+		h.config.DriveRateLimit = step.host
+		slot, err := h.load(s.Index)
+		uffdMust(t, err)
+		var payload any
+		err = switchVolume(slot, 0, step.path, slot.driveLimit(h.config), func(_ context.Context, _, _ string, body any) error {
+			payload = body.(map[string]any)["rate_limiter"]
+			return nil
+		}, func(bool) error { return nil }, h.save)
+		uffdMust(t, err)
+		assertMonitorJSON(t, payload, paced)
+	}
+}
+
+func TestLiveVolumeDetachPersistsPacingBeforePatch(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	s := state{Index: 1, ID: "vm", SpawnConfiguration: firecracker.SpawnConfiguration{
+		VolumeSlots: 1, VolumePaths: []string{"/stage"}, DriveRateLimit: &firecracker.TokenBucketLimit{OpsPerSec: 50},
+	}}
+	h.config.DriveRateLimit = &firecracker.TokenBucketLimit{OpsPerSec: 80}
+	s.recordBoot(h.config)
+	uffdMust(t, h.save(s))
+	h.config.DriveRateLimit = &firecracker.TokenBucketLimit{OpsPerSec: 100}
+	var patches int
+	patch := func(_ context.Context, _, _ string, body any) error {
+		patches++
+		recorded, err := h.load(s.Index)
+		uffdMust(t, err)
+		if !recorded.DriveFastRefillOps || !slices.Equal(recorded.SpawnConfiguration.VolumePaths, []string{"/stage"}) {
+			t.Fatal("PATCH preceded durable pacing or relinquished the occupied volume")
+		}
+		assertMonitorJSON(t, body.(map[string]any)["rate_limiter"], `{"bandwidth":{"refill_time":0,"size":0},"ops":{"refill_time":100,"size":5}}`)
+		return nil
+	}
+	writeErr, busy := errors.New("save failed"), errors.New("unmount busy")
+	unmount := func(bool) error { return busy }
+	err := switchVolume(s, 0, "", s.driveLimit(h.config), patch, unmount, func(state) error { return writeErr })
+	if !errors.Is(err, writeErr) || patches != 0 {
+		t.Fatalf("failed pacing save dispatched detach: patches=%d err=%v", patches, err)
+	}
+	err = switchVolume(s, 0, "", s.driveLimit(h.config), patch, unmount, h.save)
+	if !errors.Is(err, busy) || patches != 1 {
+		t.Fatalf("expected failed unmount after PATCH: patches=%d err=%v", patches, err)
+	}
+	h.config.DriveRateLimit = &firecracker.TokenBucketLimit{OpsPerSec: 80}
+	s, err = h.load(s.Index)
+	uffdMust(t, err)
+	uffdMust(t, switchVolume(s, 0, "", s.driveLimit(h.config), patch, func(bool) error { return nil }, h.save))
+	s, err = h.load(s.Index)
+	uffdMust(t, err)
+	if patches != 2 || !s.DriveFastRefillOps || volumeSlotOccupied(s.SpawnConfiguration.VolumePaths, 0) {
+		t.Fatal("retry did not detach with retained fast refill")
 	}
 }
 
@@ -365,23 +437,21 @@ func testSwitchVolume(t *testing.T, limit *firecracker.TokenBucketLimit) {
 				return nil
 			}
 			s := state{SpawnConfiguration: firecracker.SpawnConfiguration{VolumeSlots: 2, VolumePaths: tc.initial}}
+			s.recordBoot(firecracker.JailConfig{DriveRateLimit: limit})
 			api := func(_ context.Context, method, path string, body any) error {
 				id := fmt.Sprintf("vol%d", tc.slot)
 				if method != http.MethodPatch || path != "/drives/"+id {
 					t.Fatalf("unexpected drive update %s %s", method, path)
 				}
-				if limit == nil {
-					args, ok := body.(map[string]string)
-					if !ok || len(args) != 2 || args["drive_id"] != id {
-						t.Fatalf("unexpected legacy drive update %+v", body)
-					}
-					return step("patch:" + args["path_on_host"])
-				}
 				args, ok := body.(map[string]any)
 				if !ok || len(args) != 3 || args["drive_id"] != id {
-					t.Fatalf("unexpected limited drive update %+v", body)
+					t.Fatalf("unexpected drive update %+v", body)
 				}
-				assertMonitorJSON(t, args["rate_limiter"], `{"bandwidth":{"refill_time":0,"size":0},"ops":{"one_time_burst":7,"refill_time":100,"size":12}}`)
+				if limit == nil {
+					assertMonitorJSON(t, args["rate_limiter"], resetLimiter)
+				} else {
+					assertMonitorJSON(t, args["rate_limiter"], `{"bandwidth":{"refill_time":0,"size":0},"ops":{"one_time_burst":7,"refill_time":100,"size":12}}`)
+				}
 				return step("patch:" + args["path_on_host"].(string))
 			}
 			err := switchVolume(s, tc.slot, tc.path, limit, api, func(attach bool) error {

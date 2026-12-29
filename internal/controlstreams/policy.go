@@ -11,19 +11,23 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/configjson"
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 )
 
 // Decoder extensions are observational only. Never silently drop a host path
 // before validating a policy (including one received from a newer controller).
-func checkFields(d *json.Decoder, depth int) error {
+func checkFields(d *json.Decoder, depth int, parent string, strict bool) error {
 	if depth > 32 {
 		return errors.New("excessive policy nesting")
 	}
 	t, err := d.Token()
 	if err != nil {
 		return err
+	}
+	if parent == "templateQoS" && t != json.Delim('[') {
+		return errors.New("templateQoS must be an array")
 	}
 	switch t {
 	case json.Delim('{'):
@@ -33,19 +37,38 @@ func checkFields(d *json.Decoder, depth int) error {
 			if err != nil {
 				return err
 			}
-			k := strings.ToLower(t.(string))
+			key := t.(string)
+			k := strings.ToLower(key)
 			if seen[k] || strings.HasSuffix(k, "file") || strings.HasSuffix(k, "path") || strings.HasSuffix(k, "dir") || k == "cgrouproot" || k == "headers" || k == "secret" {
 				return errors.New("duplicate or host-only policy field")
 			}
 			seen[k] = true
-			if err := checkFields(d, depth+1); err != nil {
+			// Only reserve names at the corresponding schema position, not
+			// in arbitrary maps such as canary selectors.
+			var child string
+			switch {
+			case depth == 0 && k == "governance":
+				child = "governance"
+			case parent == "governance" && strings.EqualFold(key, "templateQoS"):
+				if strict && key != "templateQoS" {
+					return errors.New("expected canonical templateQoS field")
+				}
+				child = "templateQoS"
+			case strict && parent == "templateQoS[]" && key != "templateId" && key != "qos":
+				return errors.New("invalid templateQoS entry field")
+			}
+			if err := checkFields(d, depth+1, child, strict); err != nil {
 				return err
 			}
 		}
 		_, err = d.Token()
 	case json.Delim('['):
+		var elem string
+		if parent == "templateQoS" {
+			elem = "templateQoS[]"
+		}
 		for d.More() {
-			if err := checkFields(d, depth+1); err != nil {
+			if err := checkFields(d, depth+1, elem, strict); err != nil {
 				return err
 			}
 		}
@@ -58,7 +81,7 @@ type policyFields PolicyBundle
 
 func decodePolicy(raw []byte, strict bool, dst any) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
-	if err := checkFields(d, 0); err != nil {
+	if err := checkFields(d, 0, "", strict); err != nil {
 		return err
 	}
 	d = json.NewDecoder(bytes.NewReader(raw))
@@ -263,6 +286,21 @@ func ValidatePolicy(p PolicyBundle) error {
 		if outside(g.MaxConcurrentCreates, 0, 4096) || outside(g.MaxInstances, 1, 1<<30) || outside(g.MaxAsyncQueued, 0, 4096) || outside(g.MaxConcurrentGuestRequests, 0, 1<<20) || outside(g.AutoPauseRetentionSeconds, 0, 1<<33) || outside(g.DefaultTimeoutSeconds, 1, 86400) || outside(g.MaxTimeoutSeconds, 1, 86400) || g.MaxTimeoutSeconds != nil && g.DefaultTimeoutSeconds != nil && *g.MaxTimeoutSeconds < *g.DefaultTimeoutSeconds {
 			return errors.New("invalid governance limits")
 		}
+		if len(g.TemplateQoS) > 4096 {
+			return errors.New("too many templateQoS entries")
+		}
+		if len(g.TemplateQoS) != 0 {
+			seen := make(map[string]struct{}, len(g.TemplateQoS))
+			for _, policy := range g.TemplateQoS {
+				if _, dup := seen[policy.TemplateID]; dup || !core.ValidStaticTemplateID(policy.TemplateID) {
+					return errors.New("invalid or duplicate templateQoS templateId")
+				}
+				if err := policy.QoS.Validate(); err != nil {
+					return err
+				}
+				seen[policy.TemplateID] = struct{}{}
+			}
+		}
 		if err := validateAdmission(g); err != nil {
 			return err
 		}
@@ -305,6 +343,19 @@ func (h Heads) Put(p PolicyBundle) {
 }
 
 func (h Heads) Effective(id string, labels map[string]string) PolicyBundle {
+	out := h.EffectiveView(id, labels)
+	if g := out.Governance; g != nil {
+		g.TemplateQoS = slices.Clone(g.TemplateQoS)
+		for i := range g.TemplateQoS {
+			g.TemplateQoS[i].QoS = g.TemplateQoS[i].QoS.Clone()
+		}
+	}
+	return out
+}
+
+// EffectiveView builds the same overlay but borrows list contents from the
+// immutable heads. Controller projections may drop lists, not edit their items.
+func (h Heads) EffectiveView(id string, labels map[string]string) PolicyBundle {
 	var latest PolicyBundle
 	var matches []PolicyBundle
 	for _, p := range h {
@@ -405,6 +456,9 @@ func (h Heads) Effective(id string, labels map[string]string) PolicyBundle {
 			}
 			if g.AutoPauseRetentionSeconds != nil {
 				x.AutoPauseRetentionSeconds = g.AutoPauseRetentionSeconds
+			}
+			if g.TemplateQoS != nil {
+				x.TemplateQoS = g.TemplateQoS
 			}
 		}
 		if o := p.Observability; o != nil {

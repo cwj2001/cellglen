@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -20,16 +21,20 @@ func transportProtocol(name string) byte {
 	return unix.IPPROTO_UDP
 }
 
-func (p *namespaceParser) allow(number uint32) {
+func (p *namespaceParser) allow(seen map[uint32]bool) (destination netip.Prefix) {
 	m := p.match(allowLine)
 	if m == nil {
 		return
 	}
-	mark := p.generation<<16 | number
-	if number >= 65535 || m[3] != m[4] || m[6] != fmt.Sprintf("0x%08x", mark) || m[7] != fmt.Sprintf("cg1:%d:%d", p.generation, number) || p.positive(m[8], 65535) != uint32(p.group) {
+	rawMark, _ := strconv.ParseUint(m[6][2:], 16, 32) // The regexp checks the complete mark.
+	mark := uint32(rawMark)
+	number := mark & 0xffff
+	if number == 0 || number == 65535 || seen[number] || mark>>16 != p.generation ||
+		m[3] != m[4] || m[7] != fmt.Sprintf("cg1:%d:%d", p.generation, number) || p.positive(m[8], 65535) != uint32(p.group) {
 		p.fail("inconsistent allow rule protocol, mark or audit identity")
 		return
 	}
+	seen[number] = true
 	ipv6 := m[1] == "ip6"
 	r := nftExprs{}.original()
 	if ipv6 {
@@ -56,11 +61,13 @@ func (p *namespaceParser) allow(number uint32) {
 			p.fail("invalid allow destination")
 			return
 		}
+		destination = prefix
 		r = r.destination(prefix)
 	}
 	r = r.l4proto(transportProtocol(m[3])).transport(2, 2)
 	r = p.ports(r, m[5])
 	p.emit(r.setMark(mark).counter("allowed_flows").log(m[7], p.group).accept())
+	return destination
 }
 
 func (p *namespaceParser) ports(r nftExprs, text string) nftExprs {
@@ -192,6 +199,12 @@ func (p *namespaceParser) arp() {
 		p.fail("inconsistent ARP source")
 	}
 	gateway := p.addr(m[2], false)
+	for _, dest := range p.connLimitExemptions {
+		if dest != netip.PrefixFrom(gateway, 32) &&
+			(!p.gateway6.IsValid() || dest != netip.PrefixFrom(p.gateway6, 128)) {
+			p.fail("connection limit bypass for a non-gateway destination")
+		}
+	}
 	ops := p.values(nftables.TypeARPOp, be16(1), be16(2))
 	p.emit(nftExprs{}.network(6, 2).lookup(ops, false).network(14, 4).eq(p.guest4.AsSlice()).network(24, 4).eq(gateway.AsSlice()).accept())
 	p.expect("}")

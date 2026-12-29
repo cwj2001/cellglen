@@ -500,7 +500,8 @@ func (a *Agent) claimQueuedLocked(job *asyncCreate, i core.Instance, q *command)
 		if err := tx.QueryRow("SELECT payload FROM intents WHERE key=?", job.key).Scan(&raw); err != nil {
 			return err
 		}
-		if digestPayload(raw) != job.digest || json.Unmarshal(raw, q) != nil || q.Create == nil || !q.Create.Async || q.Create.ID != job.id || q.Key != job.key {
+		if digestPayload(raw) != job.digest || json.Unmarshal(raw, q) != nil || q.Create == nil || !q.Create.Async || q.Create.ID != job.id || q.Key != job.key ||
+			q.Operation == "create" && !sameQoSOverride(q.Create.QoS, i.QoS) {
 			return errors.New("invalid queued intent")
 		}
 		var id string

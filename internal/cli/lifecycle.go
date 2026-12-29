@@ -21,6 +21,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/qos"
 )
 
 type stringListFlag []string
@@ -57,6 +58,7 @@ type createRequest struct {
 	Internet         json.RawMessage   `json:"allow_internet_access,omitempty"`
 	Network          json.RawMessage   `json:"network,omitempty"`
 	Egress           json.RawMessage   `json:"egress,omitempty"`
+	QoS              *qos.WorkloadQoS  `json:"qos,omitempty"`
 }
 type intentRequest struct {
 	Version   int    `json:"version"`
@@ -77,6 +79,7 @@ type intentRequest struct {
 		Internet         json.RawMessage   `json:"allow_internet_access,omitempty"`
 		Network          json.RawMessage   `json:"network,omitempty"`
 		Egress           json.RawMessage   `json:"egress,omitempty"`
+		QoS              *qos.WorkloadQoS  `json:"qos,omitempty"`
 	} `json:"spec"`
 }
 
@@ -201,13 +204,13 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 			}
 			original = b
 		}
+		fileAutoPause := c.AutoPause
 		if supplied["auto-pause"] {
 			if c.AutoPause != nil && *c.AutoPause != *autoPause {
 				return r, hintErr("--auto-pause conflicts with autoPause in --request-file")
 			}
 			if c.AutoPause == nil {
 				c.AutoPause = autoPause
-				original = nil
 			}
 		}
 		fileTemplate, fileStorageMode, fileStorageBinding := c.TemplateID, c.StorageMode, c.StorageBindingID
@@ -288,8 +291,19 @@ func parseLifecycleInternal(a []string, defaultTemplate string, allowDeferredTem
 			validateCreateEgress(c.Internet, c.Network, c.Egress) != nil {
 			return r, hintErr("invalid sandbox create parameters")
 		}
-		if len(original) != 0 && fileTemplate == c.TemplateID && fileStorageMode == c.StorageMode && fileStorageBinding == c.StorageBindingID && bytes.Equal(fileEgress, c.Egress) {
+		if len(original) != 0 && fileAutoPause == c.AutoPause && fileTemplate == c.TemplateID && fileStorageMode == c.StorageMode && fileStorageBinding == c.StorageBindingID && bytes.Equal(fileEgress, c.Egress) {
 			r.body = original
+		} else if c.QoS != nil {
+			// Preserve the validated declaration, including explicit zeros, when
+			// flags require rebuilding the enclosing request.
+			var originalQoS struct {
+				QoS json.RawMessage `json:"qos"`
+			}
+			_ = json.Unmarshal(original, &originalQoS)
+			body = struct {
+				*createRequest
+				QoS json.RawMessage `json:"qos"`
+			}{&c, originalQoS.QoS}
 		} else {
 			body = c
 		}

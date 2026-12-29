@@ -18,6 +18,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/observability"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -35,6 +36,7 @@ type nodeRuntimePolicy struct {
 type nodeRuntimeSettings struct {
 	limits           Config
 	bindings         map[string]controlstreams.StorageBindingMetadata // nil inherits startup custody
+	templateQoS      map[string]qos.WorkloadQoS                       // immutable once published
 	instanceOverride bool
 	demotionOverride bool
 }
@@ -183,11 +185,24 @@ func (a *Agent) storageAdmissionAllowed(id string) bool {
 	return true
 }
 
+// templateQoS returns the current policy for a canonical template ID. Treat its
+// nested limits as read-only, like the rest of the published runtime settings.
+func (a *Agent) templateQoS(templateID string) qos.WorkloadQoS {
+	if p := a.runtimePolicy.current.Load(); p != nil {
+		return p.templateQoS[templateID]
+	}
+	return qos.WorkloadQoS{}
+}
+
 func (a *Agent) runtimeSettings(p controlstreams.PolicyBundle, local *Config) (*nodeRuntimeSettings, bool, error) {
 	state := &nodeRuntimeSettings{limits: a.cfg}
 	c := &state.limits
 	overflowOverride := local != nil
 	if local != nil {
+		// SIGHUP changes only local settings, not signed/stream state.
+		if previous := a.runtimePolicy.current.Load(); previous != nil {
+			state.templateQoS = previous.templateQoS
+		}
 		c.PublicAppPorts = local.PublicAppPorts
 		c.MaxInstances, c.MaxAsyncQueued = local.MaxInstances, local.MaxAsyncQueued
 		c.MaxConcurrentGuestRequests, c.AutoPauseRetentionSeconds = local.MaxConcurrentGuestRequests, local.AutoPauseRetentionSeconds
@@ -224,6 +239,12 @@ func (a *Agent) runtimeSettings(p controlstreams.PolicyBundle, local *Config) (*
 			}
 		}
 		if g := p.Governance; g != nil {
+			if len(g.TemplateQoS) != 0 {
+				state.templateQoS = make(map[string]qos.WorkloadQoS, len(g.TemplateQoS))
+				for _, policy := range g.TemplateQoS {
+					state.templateQoS[policy.TemplateID] = policy.QoS.Clone()
+				}
+			}
 			if g.MaxInstances != nil {
 				c.MaxInstances, state.instanceOverride = *g.MaxInstances, true
 			}

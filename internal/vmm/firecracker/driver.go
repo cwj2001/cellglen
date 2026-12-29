@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/qos"
 	"golang.org/x/sys/unix"
 )
 
@@ -412,8 +413,30 @@ func SpawnACKLost(err error) bool {
 	return errors.As(err, &lost)
 }
 
+type effectiveQoSKey struct{}
+
+// WithEffectiveQoS binds the immutable launch budget to one execution, not
+// to the shared driver, template, or snapshot.
+func WithEffectiveQoS(ctx context.Context, q qos.WorkloadQoS) context.Context {
+	if q == (qos.WorkloadQoS{}) && ctx.Value(effectiveQoSKey{}) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, effectiveQoSKey{}, q)
+}
+
+func EffectiveQoS(ctx context.Context) qos.WorkloadQoS {
+	q, _ := ctx.Value(effectiveQoSKey{}).(qos.WorkloadQoS)
+	return q
+}
+
 // start materializes the per-VM disk and has the helper spawn the jailed VMM.
 func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Placement, opts startOptions) (RunIdentity, error) {
+	q := EffectiveQoS(ctx)
+	opts.configuration.DriveRateLimit, opts.configuration.NetworkRateLimit = q.DriveRateLimit, q.NetworkRateLimit
+	airGapped := n.Slot != 0 && n.Namespace == "" && opts.configuration.Vsock != nil
+	if opts.rewind && !airGapped {
+		opts.configuration.RequestedConnLimit = q.NetworkConnLimit
+	}
 	if err := opts.configuration.Validate(opts.snapshotID != "", 1<<31-1); err != nil {
 		return RunIdentity{}, err
 	}
@@ -424,7 +447,6 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 	if !filepath.IsAbs(rootfs) || !filepath.IsAbs(d.Helper) {
 		return RunIdentity{}, errors.New("helper and rootfs must be absolute")
 	}
-	airGapped := n.Slot != 0 && n.Namespace == "" && opts.configuration.Vsock != nil
 	index := n.Slot
 	if airGapped {
 		if index < 1 || index > 32767 {

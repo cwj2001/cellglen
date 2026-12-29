@@ -27,10 +27,11 @@ type NetworkRequest struct {
 }
 
 type NetworkPlan struct {
-	Policy                egress.Captured `json:"policy"`
-	Restore               bool            `json:"restore,omitempty"`
-	HostStoragePorts      []uint16        `json:"hostStoragePorts,omitempty"`
-	CredentialBrokerPorts []uint16        `json:"credentialBrokerPorts,omitempty"`
+	Policy                egress.Captured   `json:"policy"`
+	Restore               bool              `json:"restore,omitempty"`
+	HostStoragePorts      []uint16          `json:"hostStoragePorts,omitempty"`
+	CredentialBrokerPorts []uint16          `json:"credentialBrokerPorts,omitempty"`
+	RequestedConnLimit    *egress.ConnLimit `json:"requestedConnLimit,omitempty"`
 	// On net-update omission preserves both fields; supplying either replaces
 	// the entire publication, including an explicit empty set.
 	PublishedTCP       []uint16           `json:"publishedTCP,omitzero"`
@@ -149,7 +150,7 @@ func objectFields(data []byte, allowed ...string) (map[string]json.RawMessage, e
 }
 
 func DecodeNetworkPlan(data []byte) (NetworkPlan, error) {
-	fields, err := objectFields(data, "policy", "hostStoragePorts", "credentialBrokerPorts", "restore", "publishedTCP", "publishedTCPRanges")
+	fields, err := objectFields(data, "policy", "hostStoragePorts", "credentialBrokerPorts", "restore", "publishedTCP", "publishedTCPRanges", "requestedConnLimit")
 	if err != nil {
 		return NetworkPlan{}, err
 	}
@@ -158,6 +159,16 @@ func DecodeNetworkPlan(data []byte) (NetworkPlan, error) {
 		return NetworkPlan{}, err
 	}
 	result := NetworkPlan{Policy: p}
+	if raw, present := fields["requestedConnLimit"]; present {
+		var limit egress.ConnLimit
+		if err := json.Unmarshal(raw, &limit); err != nil {
+			return NetworkPlan{}, err
+		}
+		if err := limit.Validate(); err != nil {
+			return NetworkPlan{}, err
+		}
+		result.RequestedConnLimit = &limit
+	}
 	if raw, present := fields["publishedTCP"]; present {
 		if json.Unmarshal(raw, &result.PublishedTCP) != nil || len(result.PublishedTCP) > egress.MaxRules || slices.Contains(result.PublishedTCP, 0) {
 			return NetworkPlan{}, errors.New("invalid published ports")

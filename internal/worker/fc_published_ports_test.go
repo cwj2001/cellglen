@@ -12,6 +12,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
 
@@ -88,12 +89,14 @@ printf '%s' "$PUB_RESULT"
 	respond()
 	ranges := []egress.PortRange{{1, 65535}}
 	ctx := WithPublishedTCPRanges(t.Context(), ranges)
+	conn := &egress.ConnLimit{NewConnsPerSecond: 16, NewConnsBurst: 3}
+	ctx = WithEffectiveQoS(ctx, qos.WorkloadQoS{NetworkConnLimit: conn})
 	ranges[0][1] = 10
 	if _, err := f.network(ctx, i, core.Storage{}, false, 1); err != nil {
 		t.Fatal(err)
 	}
-	if plan := readPlan("net-up"); !slices.Equal(plan.PublishedTCPRanges, []egress.PortRange{{1, 65535}}) {
-		t.Fatalf("lost any_app on boot: %v", plan.PublishedTCPRanges)
+	if plan := readPlan("net-up"); !slices.Equal(plan.PublishedTCPRanges, []egress.PortRange{{1, 65535}}) || !egress.EqualConnLimit(plan.RequestedConnLimit, conn) {
+		t.Fatalf("lost publication or workload connection ceiling on boot: %+v", plan)
 	}
 	receipt.EgressGeneration = receipt.Generation
 	receipt.Generation++
@@ -109,7 +112,7 @@ printf '%s' "$PUB_RESULT"
 	if err := f.UpdatePublishedPorts(ctx, i, ports, nil); err != nil {
 		t.Fatal(err)
 	}
-	if plan := readPlan("net-update"); !slices.Equal(plan.PublishedTCP, ports) || len(plan.PublishedTCPRanges) != 0 || plan.Policy.Digest != policy.Digest {
+	if plan := readPlan("net-update"); plan.RequestedConnLimit != nil || !slices.Equal(plan.PublishedTCP, ports) || len(plan.PublishedTCPRanges) != 0 || plan.Policy.Digest != policy.Digest {
 		t.Fatal("publication update inherited boot policy or changed egress")
 	}
 	n, err := f.readNetwork(i.ID)

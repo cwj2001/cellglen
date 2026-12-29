@@ -8,6 +8,9 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"io"
 	"slices"
+	"strings"
+
+	"github.com/cwj2001/cellglen/internal/qos"
 )
 
 // nestedCodecFields names root fields whose typed UnmarshalJSON performs its
@@ -16,12 +19,51 @@ func strictPersisted(data []byte, value any, nestedCodecFields ...string) error 
 	if !uniquePersistedFields(data, nestedCodecFields...) {
 		return errors.New("duplicate or invalid persisted fields")
 	}
+	return decodePersisted(data, value)
+}
+
+func decodePersisted(data []byte, value any) error {
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	var extra any
 	if d.Decode(value) != nil || d.Decode(&extra) != io.EOF {
 		return errors.New("invalid persisted encoding")
 	}
+	return nil
+}
+
+// Shadow optional pointers while decoding: a value codec sees explicit null as
+// well as an object, whereas encoding/json silently sets a pointer to nil.
+type qosOverrideField struct {
+	value *qos.WorkloadQoS
+}
+
+func (f *qosOverrideField) UnmarshalJSON(data []byte) error {
+	var value qos.WorkloadQoS
+	if err := value.UnmarshalJSON(data); err != nil {
+		return err
+	}
+	f.value = &value
+	return nil
+}
+
+func uniqueQoSFields(data []byte) bool {
+	return checkPersistedFields(data, []string{"qos"}, func(key string, root bool) (string, bool) {
+		return key, !root || key == "qos" || !strings.EqualFold(key, "qos")
+	})
+}
+
+func (r *CreateRequest) UnmarshalJSON(data []byte) error {
+	type fields CreateRequest
+	var value struct {
+		fields
+		QoS qosOverrideField `json:"qos"`
+	}
+	if !uniqueQoSFields(data) || decodePersisted(data, &value) != nil {
+		return errors.New("invalid private create request")
+	}
+	*r = CreateRequest(value.fields)
+	r.QoS = value.QoS.value
 	return nil
 }
 
@@ -56,11 +98,13 @@ func (i *instanceDTO) UnmarshalJSON(data []byte) error {
 	var current struct {
 		Format int `json:"format"`
 		fields
+		QoS qosOverrideField `json:"qos"`
 	}
-	if strictPersisted(data, &current) != nil {
+	if !uniqueQoSFields(data) || decodePersisted(data, &current) != nil {
 		return errors.New("invalid private instance")
 	}
 	value := instanceDTO(current.fields)
+	value.QoS = current.QoS.value
 	if (value.AccessToken != "" || value.Egress.Version != 0) && egress.ValidateCaptured(value.Egress) != nil {
 		return errors.New("invalid private instance egress")
 	}
@@ -130,7 +174,7 @@ func (q *command) UnmarshalJSON(data []byte) error {
 		if !uniquePersistedFields(data) || json.Unmarshal(data, &value) != nil || !validCommand(command(value.fields)) {
 			return errors.New("invalid stream command")
 		}
-	} else if err := strictPersisted(data, &value); err != nil {
+	} else if err := strictPersisted(data, &value, "create"); err != nil {
 		return err
 	}
 	*q = command(value.fields)
@@ -191,7 +235,7 @@ func uniquePersistedFields(data []byte, nestedCodecFields ...string) bool {
 
 // A typed object may need to reject aliases that encoding/json would match
 // case-insensitively. Map keys in other private records remain case-sensitive.
-func checkPersistedFields(data []byte, nestedCodecFields []string, fieldName func(string) string) bool {
+func checkPersistedFields(data []byte, nestedCodecFields []string, fieldName func(key string, root bool) (string, bool)) bool {
 	d := json.NewDecoder(bytes.NewReader(data))
 	var value func(root bool) bool
 	value = func(root bool) bool {
@@ -225,8 +269,8 @@ func checkPersistedFields(data []byte, nestedCodecFields []string, fieldName fun
 					return false
 				}
 				if fieldName != nil {
-					key = fieldName(key)
-					if key == "" {
+					key, ok = fieldName(key, root)
+					if !ok {
 						return false
 					}
 				}

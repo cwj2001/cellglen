@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/netip"
 	"time"
+
+	"github.com/cwj2001/cellglen/internal/qos"
 )
 
 type ScopeKind string
@@ -100,20 +102,26 @@ type DynamicEgressBrokerRoute struct {
 	AllowedPrivateCIDRs  []netip.Prefix `json:"allowedPrivateCIDRs,omitempty"`
 }
 
+type TemplateQoSPolicy struct {
+	TemplateID string          `json:"templateId"`
+	QoS        qos.WorkloadQoS `json:"qos"`
+}
+
 type GovernancePolicy struct {
-	WriteGuard                 json.RawMessage `json:"writeGuard,omitempty"`
-	BurstPressure              json.RawMessage `json:"burstPressure,omitempty"`
-	MaxConcurrentCreates       *int            `json:"maxConcurrentCreates,omitempty"`
-	MaxInstances               *int            `json:"maxInstances,omitempty"`
-	MaxAsyncQueued             *int            `json:"maxAsyncQueued,omitempty"`
-	DefaultTimeoutSeconds      *int            `json:"defaultTimeoutSeconds,omitempty"`
-	MaxTimeoutSeconds          *int            `json:"maxTimeoutSeconds,omitempty"`
-	StartupOverflow            json.RawMessage `json:"startupOverflow,omitempty"`
-	BalloonReclaim             json.RawMessage `json:"balloonReclaim,omitempty"`
-	PSI                        json.RawMessage `json:"psi,omitempty"`
-	TieredDemotion             json.RawMessage `json:"tieredDemotion,omitempty"`
-	MaxConcurrentGuestRequests *int            `json:"maxConcurrentGuestRequests,omitempty"`
-	AutoPauseRetentionSeconds  *int            `json:"autoPauseRetentionSeconds,omitempty"`
+	WriteGuard                 json.RawMessage     `json:"writeGuard,omitempty"`
+	BurstPressure              json.RawMessage     `json:"burstPressure,omitempty"`
+	MaxConcurrentCreates       *int                `json:"maxConcurrentCreates,omitempty"`
+	MaxInstances               *int                `json:"maxInstances,omitempty"`
+	MaxAsyncQueued             *int                `json:"maxAsyncQueued,omitempty"`
+	DefaultTimeoutSeconds      *int                `json:"defaultTimeoutSeconds,omitempty"`
+	MaxTimeoutSeconds          *int                `json:"maxTimeoutSeconds,omitempty"`
+	StartupOverflow            json.RawMessage     `json:"startupOverflow,omitempty"`
+	BalloonReclaim             json.RawMessage     `json:"balloonReclaim,omitempty"`
+	PSI                        json.RawMessage     `json:"psi,omitempty"`
+	TieredDemotion             json.RawMessage     `json:"tieredDemotion,omitempty"`
+	MaxConcurrentGuestRequests *int                `json:"maxConcurrentGuestRequests,omitempty"`
+	AutoPauseRetentionSeconds  *int                `json:"autoPauseRetentionSeconds,omitempty"`
+	TemplateQoS                []TemplateQoSPolicy `json:"templateQoS,omitzero"`
 }
 
 type ObservabilityPolicy struct {

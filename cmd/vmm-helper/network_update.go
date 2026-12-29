@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"slices"
 
@@ -24,15 +25,42 @@ type networkUpdateIntent struct {
 	Native               bool                    `json:"native"`
 }
 
+func (u *networkUpdateIntent) UnmarshalJSON(data []byte) error {
+	type intent networkUpdateIntent
+	wire := struct {
+		*intent
+		ConnLimit slotConnLimit `json:"connLimit"`
+	}{intent: (*intent)(u)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	u.ConnLimit = wire.ConnLimit.value
+	return validateInstalledConnLimit(u.ConnLimit)
+}
+
+func (u *networkUpdateIntent) publicationOnly(s state) bool {
+	return !u.ResizeDomainSets && !u.UpdateConnLimit &&
+		s.Policy.Digest == u.Input.Policy.Digest && slices.Equal(s.CredentialBrokerPorts, u.Input.CredentialBrokerPorts)
+}
+
+func (u *networkUpdateIntent) validate(s state) error {
+	if s.Policy == nil || u.Input.RequestedConnLimit != nil ||
+		u.publicationOnly(s) && !egress.EqualConnLimit(u.ConnLimit, s.ConnLimit) {
+		return errors.New("invalid pending network connection limit")
+	}
+	return nil
+}
+
 func (u *networkUpdateIntent) nextState(s state) state {
 	s.PendingNetwork = nil
-	if !u.ResizeDomainSets && !u.UpdateConnLimit && s.Policy.Digest == u.Input.Policy.Digest && slices.Equal(s.CredentialBrokerPorts, u.Input.CredentialBrokerPorts) {
+	if u.publicationOnly(s) {
 		// Lease bounds are indexed by authenticated set name and address, not
 		// receipt generation. Keep both committed and pending deadlines intact.
 		s.Receipt.EgressGeneration = s.Receipt.FilterGeneration()
 	} else {
 		s.Receipt.EgressGeneration = 0
 		s.DomainLeases = nil
+		s.ConnLimit = u.ConnLimit
 	}
 	s.Policy = &u.Input.Policy
 	s.CredentialBrokerPorts = u.Input.CredentialBrokerPorts
@@ -40,7 +68,6 @@ func (u *networkUpdateIntent) nextState(s state) state {
 	s.Receipt.Generation++
 	s.Receipt.PolicyDigest, s.Receipt.PlanDigest = s.Policy.Digest, u.PlanDigest
 	s.MaxDomainSetElements = u.MaxDomainSetElements
-	s.ConnLimit = u.ConnLimit
 	s.EnforcementDigestFormat = digestFormatCLI
 	if u.Native {
 		s.EnforcementDigestFormat = digestFormatNetlink

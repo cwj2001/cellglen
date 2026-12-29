@@ -39,10 +39,16 @@ type spawnSpec struct {
 
 func (s *state) recordSpawn(spec spawnSpec, run firecracker.RunIdentity) {
 	s.SpawnConfiguration = spec.Configuration
+	if spec.Rewind && !spec.AirGapped {
+		// The running filter keeps its installed limit until a full replacement.
+		s.RequestedConnLimit = spec.Configuration.RequestedConnLimit
+	}
+	s.SpawnConfiguration.RequestedConnLimit = nil
 	s.SnapshotID = spec.Snapshot
 	s.UFFD = spec.UFFD
 	s.Pager = spec.Pager
 	s.ExecutionStarted = false
+	s.DriveFastRefillBytes, s.DriveFastRefillOps = false, false
 	s.VMM = run
 	s.SerialAppend = true
 }
@@ -1202,6 +1208,9 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		configuration, err := firecracker.DecodeSpawnConfiguration(data)
 		if err != nil {
 			return err
+		}
+		if configuration.RequestedConnLimit != nil && (!*rewind || *noNIC || *snapshot == "") {
+			return errors.New("requested connection limits in spawn require networked rewind")
 		}
 		if *rewind && *slot < 1 {
 			return errors.New("rewind requires exact slot")

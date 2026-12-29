@@ -166,22 +166,19 @@ func DecodeJailConfig(data []byte) (JailConfig, error) {
 			return JailConfig{}, err
 		}
 	}
-	if raw, ok := fields["networkRateLimit"]; ok {
-		if err := c.NetworkRateLimit.validateJSON(raw); err != nil {
+	if c.NetworkRateLimit != nil {
+		if err := c.NetworkRateLimit.Validate(); err != nil {
 			return JailConfig{}, err
 		}
 	}
-	if raw, ok := fields["networkConnLimit"]; ok {
-		if _, err := objectFields(raw, "maxConcurrentConns", "newConnsPerSecond", "newConnsBurst"); err != nil {
-			return JailConfig{}, err
-		}
+	if c.NetworkConnLimit != nil {
 		if err := c.NetworkConnLimit.Validate(); err != nil {
 			return JailConfig{}, err
 		}
 		c.NetworkConnLimit = c.NetworkConnLimit.Normalize()
 	}
-	if raw, ok := fields["driveRateLimit"]; ok {
-		if err := c.DriveRateLimit.validateJSON(raw); err != nil {
+	if c.DriveRateLimit != nil {
+		if err := c.DriveRateLimit.Validate(); err != nil {
 			return JailConfig{}, err
 		}
 	}

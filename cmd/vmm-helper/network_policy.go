@@ -460,6 +460,12 @@ func authorizeNetworkPlan(c firecracker.JailConfig, ceiling egress.Ceiling, inpu
 }
 
 func compileNetwork(c firecracker.JailConfig, index int, input firecracker.NetworkPlan, inventory []netip.Addr, published []uint16) (egress.RulesetPlan, error) {
+	if input.RequestedConnLimit != nil {
+		if err := input.RequestedConnLimit.Validate(); err != nil {
+			return egress.RulesetPlan{}, err
+		}
+	}
+	c.NetworkConnLimit = egress.ClampConnLimit(c.NetworkConnLimit, input.RequestedConnLimit)
 	return compileNetworkForGen(c, index, input, inventory, published, 1)
 }
 
@@ -1194,20 +1200,39 @@ func recordedNetworkPlan(c firecracker.JailConfig, s state, inventory []netip.Ad
 	// The root-owned capture records the accepting CeilingDigest; its complete
 	// digest is bound by the application receipt. A later ceiling is admission
 	// authority only, not permission to reinterpret an installed slot.
-	plan, err := egress.Reconstruct(*s.Policy, t)
+	ir, err := egress.ReconstructIR(*s.Policy, t)
 	if err != nil {
 		return egress.RulesetPlan{}, err
 	}
-	if plan.Digest == s.Receipt.PlanDigest {
+	if plan, ok := matchNetworkPlan(ir, s.Receipt.PlanDigest); ok {
 		return plan, nil
 	}
-	if s.MaxDomainSetElements == 0 && len(plan.DomainSets) > 0 {
-		legacy, err := egress.ReconstructLegacyDomainSets(*s.Policy, t)
-		if err == nil && legacy.Digest == s.Receipt.PlanDigest {
-			return legacy, nil
+	if s.MaxDomainSetElements == 0 && len(ir.DomainSets) > 0 {
+		t.MaxDomainSetElements = egress.LegacyDomainSetElements
+		legacy, err := egress.ReconstructIR(*s.Policy, t)
+		if err == nil {
+			if plan, ok := matchNetworkPlan(legacy, s.Receipt.PlanDigest); ok {
+				return plan, nil
+			}
 		}
 	}
 	return egress.RulesetPlan{}, errors.New("compiled network receipt mismatch")
+}
+
+// Match the current projection first, then the historical ordering only
+// when it differs. The receipt and observed kernel digest still fence use.
+func matchNetworkPlan(ir egress.NamespaceIR, digest string) (egress.RulesetPlan, bool) {
+	if plan := ir.ToRulesetPlan(); plan.Digest == digest {
+		return plan, true
+	}
+	for i := range ir.Guest.AllowRules {
+		if ir.BypassesConnLimit(&ir.Guest.AllowRules[i]) {
+			ir.Guest.LegacyConnLimit = true
+			plan := ir.ToRulesetPlan()
+			return plan, plan.Digest == digest
+		}
+	}
+	return egress.RulesetPlan{}, false
 }
 
 func authorizeSlotBoot(c firecracker.JailConfig, s state, inventory []netip.Addr) error {

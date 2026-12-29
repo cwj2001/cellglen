@@ -58,7 +58,25 @@ type GuestChainIR struct {
 	GenerationMark    uint32 // Generation << 16
 	PreservePublished bool
 	ConnLimit         *ConnLimit
-	AllowRules        []AllowRuleIR
+	// LegacyConnLimit is set only when reconstructing a receipt whose guest
+	// chain charged local service connections against the shared budget.
+	LegacyConnLimit bool
+	AllowRules      []AllowRuleIR
+}
+
+// BypassesConnLimit identifies exact local service allows to render before
+// the shared budget. The allows still mark, count and audit the flows.
+func (ir *NamespaceIR) BypassesConnLimit(r *AllowRuleIR) bool {
+	if ir.Guest.ConnLimit == nil || ir.Guest.LegacyConnLimit || r.DomainSet != "" {
+		return false
+	}
+	switch r.Class {
+	case "infrastructure", "dns", "broker":
+		return r.CIDR == netip.PrefixFrom(ir.ARP.Gateway4, 32) ||
+			ir.Neighbor != nil && r.CIDR == netip.PrefixFrom(ir.Neighbor.Gateway, 128)
+	default:
+		return false
+	}
 }
 
 type ForwardChainIR struct {
@@ -263,7 +281,7 @@ func (ir *NamespaceIR) renderNFT() (script, publishedMatch string) {
 	d := ir.Denied
 	fmt.Fprintf(&b, " chain denied_log {\n  limit rate %d/second burst %d packets log prefix \"cg1:%d:0\" group %d snaplen 128 queue-threshold 1 return\n  counter name %s\n }\n", d.RatePerSecond, d.Burst, d.Generation, d.LogGroup, ir.Counters[1])
 	fmt.Fprintf(&b, " chain denied {\n  counter name %s jump denied_log\n  drop\n }\n", ir.Counters[0])
-	if !ir.Guest.renderNFT(&b, ir.IPv6, ir.Counters[2], domainIPv6) {
+	if !ir.renderGuestNFT(&b, domainIPv6) {
 		return "", ""
 	}
 	fmt.Fprintln(&b, " chain prerouting {\n  type filter hook prerouting priority -150; policy accept;")
@@ -293,11 +311,12 @@ func (n *NeighborChainIR) renderNFT(b *strings.Builder) {
 	fmt.Fprintf(b, "  ip6 saddr %s ip6 daddr %s ip6 hoplimit 255 icmpv6 type nd-neighbor-advert icmpv6 code 0 @th,64,128 0x%x accept\n }\n", n.Source, n.Gateway, n.Source.As16())
 }
 
-func (g *GuestChainIR) renderNFT(b *strings.Builder, ipv6 bool, allowedCounter string, domainIPv6 map[string]bool) bool {
+func (ir *NamespaceIR) renderGuestNFT(b *strings.Builder, domainIPv6 map[string]bool) bool {
+	g := &ir.Guest
 	fmt.Fprintln(b, " chain guest {")
 	fmt.Fprintln(b, "  ct state { invalid, untracked } jump denied")
 	fmt.Fprintf(b, "  meta nfproto ipv4 ip saddr != %s jump denied\n", g.Guest4)
-	if ipv6 {
+	if ir.IPv6 {
 		fmt.Fprintf(b, "  meta nfproto ipv6 ip6 saddr != %s jump denied\n", g.Guest6)
 	} else {
 		fmt.Fprintln(b, "  meta nfproto ipv6 jump denied")
@@ -312,9 +331,13 @@ func (g *GuestChainIR) renderNFT(b *strings.Builder, ipv6 bool, allowedCounter s
 		fmt.Fprintln(b, "  ct direction reply ct mark & 0x0000ffff == 0x0000ffff accept")
 	}
 	fmt.Fprintf(b, "  ct direction original ct mark & 0xffff0000 == 0x%08x ct mark & 0x0000ffff != 0xffff accept\n", g.GenerationMark)
-	// Already-authorized flows bypass the shared NEW-packet budget. Check
-	// the rate before allocating conncount state, including for DNS and proxies.
+	// Keep exact local service grants out of the shared NEW-packet budget
+	// without adding any verdict for otherwise unauthorized destinations.
 	if l := g.ConnLimit; l != nil {
+		if !ir.renderGuestAllows(b, domainIPv6, true) {
+			return false
+		}
+		// Check the rate before allocating conncount state.
 		if l.NewConnsPerSecond != 0 {
 			fmt.Fprintf(b, "  ct direction original ct state new limit rate over %d/second burst %d packets jump denied\n", l.NewConnsPerSecond, l.NewConnsBurst)
 		}
@@ -322,8 +345,19 @@ func (g *GuestChainIR) renderNFT(b *strings.Builder, ipv6 bool, allowedCounter s
 			fmt.Fprintf(b, "  ct direction original ct state new ct count over %d jump denied\n", l.MaxConcurrentConns)
 		}
 	}
-	for i := range g.AllowRules {
-		r := &g.AllowRules[i]
+	if !ir.renderGuestAllows(b, domainIPv6, false) {
+		return false
+	}
+	fmt.Fprintln(b, "  jump denied\n }")
+	return true
+}
+
+func (ir *NamespaceIR) renderGuestAllows(b *strings.Builder, domainIPv6 map[string]bool, bypass bool) bool {
+	for i := range ir.Guest.AllowRules {
+		r := &ir.Guest.AllowRules[i]
+		if ir.BypassesConnLimit(r) != bypass {
+			continue
+		}
 		if len(r.Ports) == 0 || r.ValidateNFT() != nil {
 			return false
 		}
@@ -344,9 +378,8 @@ func (g *GuestChainIR) renderNFT(b *strings.Builder, ipv6 bool, allowedCounter s
 		}
 		fmt.Fprintf(b, " meta l4proto %s %s dport { ", r.Protocol, r.Protocol)
 		writePorts(b, r.Ports)
-		fmt.Fprintf(b, " } ct mark set 0x%08x counter name %s log prefix \"%s\" group %d snaplen 128 queue-threshold 1 accept\n", r.Mark, allowedCounter, r.LogPrefix, r.LogGroup)
+		fmt.Fprintf(b, " } ct mark set 0x%08x counter name %s log prefix \"%s\" group %d snaplen 128 queue-threshold 1 accept\n", r.Mark, ir.Counters[2], r.LogPrefix, r.LogGroup)
 	}
-	fmt.Fprintln(b, "  jump denied\n }")
 	return true
 }
 

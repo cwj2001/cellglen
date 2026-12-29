@@ -320,6 +320,9 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 		dto.AccessToken = ""
 		dto.Metadata = maps.Clone(dto.Metadata)
 		detachCatalogEgress(&dto.Egress)
+		if dto.QoS != nil {
+			dto.QoS = new(dto.QoS.Clone())
+		}
 		out.Instances = append(out.Instances, dto)
 	}
 	return out

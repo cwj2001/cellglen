@@ -14,15 +14,31 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
 )
 
 type firstExecutionAPI func(context.Context, string, string, any) error
 
+// Keep boot pacing across live switches without pinning the host's rates.
+func (s *state) recordBoot(c firecracker.JailConfig) {
+	s.DriveFastRefillBytes, s.DriveFastRefillOps = c.DriveRateLimit.FastRefill()
+	s.ExecutionStarted = true
+}
+
+func (s state) driveLimit(c firecracker.JailConfig) *firecracker.TokenBucketLimit {
+	limit := qos.ClampBucket(c.DriveRateLimit, s.SpawnConfiguration.DriveRateLimit)
+	if limit != nil {
+		limit.FastRefillBytes = limit.BytesPerSec != 0 && (limit.FastRefillBytes || s.DriveFastRefillBytes)
+		limit.FastRefillOps = limit.OpsPerSec != 0 && (limit.FastRefillOps || s.DriveFastRefillOps)
+	}
+	return limit
+}
+
 func patchDrive(ctx context.Context, api firstExecutionAPI, limit *firecracker.TokenBucketLimit, id, target string) error {
 	if limit == nil {
-		return api(ctx, http.MethodPatch, "/drives/"+id, map[string]string{"drive_id": id, "path_on_host": target})
+		limit = &firecracker.TokenBucketLimit{}
 	}
 	body := map[string]any{"drive_id": id, "rate_limiter": limit.PATCHPayload()}
 	if target != "" {
@@ -59,61 +75,55 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 		return err
 	}
 	configuration := s.SpawnConfiguration
+	drive := s.driveLimit(c)
+	var network *firecracker.NetworkRateLimitConfig
+	if !s.AirGapped {
+		network = qos.ClampNetwork(c.NetworkRateLimit, configuration.NetworkRateLimit)
+	}
 	if mode == "load" {
 		backend, sock := firecracker.MemBackendFile, ""
 		if s.UFFD {
 			backend, sock = firecracker.MemBackendUffd, firecracker.JailUFFDSock
 		}
 		load := firecracker.SnapshotLoadPayload(backend, sock)
-		count := len(configuration.VolumePaths)
-		patchNet := !s.AirGapped && c.NetworkRateLimit != nil
-		patchDrives := c.DriveRateLimit != nil
-		needPatch := count > 0 || patchNet || patchDrives
-		verifyVsock := s.verifyRestoredVsock()
-		resumeOnLoad := !needPatch && !verifyVsock
-		load["resume_vm"] = resumeOnLoad
+		load["resume_vm"] = false
 		if s.AirGapped {
 			delete(load, "network_overrides")
 		}
 		if err := api(ctx, http.MethodPut, "/snapshot/load", load); err != nil {
 			return err
 		}
-		// Keep the guest paused until the captured devices are updated.
-		if patchDrives {
-			if err := patchDrive(ctx, api, c.DriveRateLimit, "rootfs", ""); err != nil {
-				return err
-			}
-			count = configuration.VolumeSlots
+		// Template and workload snapshots can both contain stale limiters.
+		// Align every device, including unoccupied slots, before any resume.
+		if err := patchDrive(ctx, api, drive, "rootfs", ""); err != nil {
+			return err
 		}
-		for i := range count {
+		for i := range configuration.VolumeSlots {
 			var target string
 			if volumeSlotOccupied(configuration.VolumePaths, i) {
 				target = firecracker.JailVolumeImage(i)
-			} else if !patchDrives {
-				continue
 			}
-			if err := patchDrive(ctx, api, c.DriveRateLimit, firecracker.VolumeDriveID(i), target); err != nil {
+			if err := patchDrive(ctx, api, drive, firecracker.VolumeDriveID(i), target); err != nil {
 				return err
 			}
 		}
-		if patchDrives {
-			for i := range configuration.ReadOnlyDrives {
-				if err := patchDrive(ctx, api, c.DriveRateLimit, firecracker.ReadOnlyDriveID(i), ""); err != nil {
-					return err
-				}
+		for i := range configuration.ReadOnlyDrives {
+			if err := patchDrive(ctx, api, drive, firecracker.ReadOnlyDriveID(i), ""); err != nil {
+				return err
 			}
 		}
-		if patchNet {
+		if !s.AirGapped {
+			if network == nil {
+				network = &firecracker.NetworkRateLimitConfig{}
+			}
 			body := map[string]any{"iface_id": "eth0"}
-			c.NetworkRateLimit.ApplyPATCH(body)
+			network.ApplyPATCH(body)
 			if err := api(ctx, http.MethodPatch, "/network-interfaces/eth0", body); err != nil {
 				return err
 			}
 		}
-		if resumeOnLoad || verifyVsock {
-			// snapshot/load already resumed, or boot owns resume after
-			// verifying the captured vsock configuration.
-			return nil
+		if s.verifyRestoredVsock() {
+			return nil // boot verifies the captured vsock before resuming.
 		}
 		return resumeMonitor(ctx, api)
 	}
@@ -122,8 +132,8 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 		if !readOnly {
 			body["discard"] = true
 		}
-		if c.DriveRateLimit != nil {
-			body["rate_limiter"] = c.DriveRateLimit.PUTPayload()
+		if drive != nil {
+			body["rate_limiter"] = drive.PUTPayload()
 		}
 		return api(ctx, http.MethodPut, "/drives/"+id, body)
 	}
@@ -145,8 +155,8 @@ func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, m
 		body := map[string]any{
 			"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": fmt.Sprintf("02:fc:00:00:%02x:%02x", s.Index>>8, s.Index&255),
 		}
-		if c.NetworkRateLimit != nil {
-			c.NetworkRateLimit.ApplyPUT(body)
+		if network != nil {
+			network.ApplyPUT(body)
 		}
 		if err := api(ctx, http.MethodPut, "/network-interfaces/eth0", body); err != nil {
 			return err
@@ -286,7 +296,7 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 				return err
 			}
 		}
-		s.ExecutionStarted = true
+		s.recordBoot(configuration)
 		if err := h.save(s); err != nil {
 			return err
 		}

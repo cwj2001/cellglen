@@ -208,6 +208,44 @@ Nodes and controller-backed gateways trust only locally provisioned `streamVerif
 - Active nodes receive a push or, like gateways, fetch their own `/internal/streams/policy?nodeId=ID&since=REV`. Invalid updates keep the last working runtime and private on-disk copy. `GET /internal/admin/policy/revisions` shows immutable history and acknowledgements. `POST /internal/admin/policy/rollback` with `{"targetRevision":1}` restores the complete state of all scopes at that revision under a new publication number.
 - Stream policy contains metadata and limits, **never host paths, private keys or cleartext secrets**. Local `SIGHUP` reloads supported runtime fields and node-local `worker.sharedFS`, not hardware, listeners or native execution authority. Registry clients can select observed `hw.cellglen.io/` labels (`arch`, `cpu-model`, `ram-gib`, `kernel`, `state-fs`, `kvm`, `vhost-vsock`) but cannot set them.
 
+### Workload QoS
+
+Set optional `networkRateLimit`, `driveRateLimit` and `networkConnLimit` ceilings at the top level of `/etc/cellglen/vmm-helper.json`. Stream 2 can set the same fields per canonical template ID without rebuilding the template. For example, publish:
+
+```json
+{
+  "schemaVersion": 1,
+  "clusterId": "production",
+  "scope": {"kind": "cluster"},
+  "governance": {
+    "templateQoS": [
+      {
+        "templateId": "bar.v1",
+        "qos": {
+          "networkRateLimit": {"tx": {"bytesPerSec": 10485760}},
+          "driveRateLimit": {"opsPerSec": 100, "opsBurst": 10},
+          "networkConnLimit": {"maxConcurrentConns": 128, "newConnsPerSecond": 20}
+        }
+      }
+    ]
+  }
+}
+```
+
+Use up to `4096` distinct static template IDs (not aliases). Each `qos` must declare at least one limit. At a narrower scope the list replaces the entire inherited list; omit it to inherit, or use `[]` to clear. The effective policy, including its delivery envelope, must fit in `2 MiB`. A local `SIGHUP` does not clear template limits. [Upgrade every node](../operations/upgrades.md#upgrading-from-v0-9-1-to-v0-9-2) before using these fields.
+
+| Field | Units and positive bounds |
+| --- | --- |
+| `driveRateLimit` | One bucket configuration **per drive**, including root, volume slots and read-only disks. |
+| `networkRateLimit.rx`, `networkRateLimit.tx` | Separate buckets for guest ingress and guest egress. Specify one or both directions. |
+| Bucket `bytesPerSec`, `opsPerSec` | `1 MiB/s` to `100 GiB/s` in bytes/s; `10` to `10000000` operations/s. Specify at least one rate per configured bucket. |
+| Bucket `burstBytes`, `opsBurst` | Optional one-time allowances up to `1 GiB` in bytes or `1000000` operations. Each requires the corresponding rate. |
+| `networkConnLimit` | `maxConcurrentConns`: `16..65535`; `newConnsPerSecond`: `1..10000`. Specify at least one. Optional `newConnsBurst`: `1..20000`, requires the rate. |
+
+A [create override](api.md#create-request) can add a bound on an uncapped dimension or tighten an existing one. A zero or omitted rate inherits that dimension, including its burst. When explicitly setting a device rate, omitted or zero burst means **no** extra tokens, and a parent with no burst forbids a positive burst. When setting a connection rate, an omitted or zero burst defaults to `min(20000, max(32, 2 × newConnsPerSecond))`, capped at the parent's burst. Explicit bursts cannot exceed the parent.
+
+Firecracker refills every `100 ms` at or above `10 MiB/s` or `100 ops/s`, otherwise every `1000 ms`. A tighter rate keeps any faster parent refill interval, with one tenth of the rate rounded down (at least one token). The node agent resolves template and caller limits. Root clamps devices at boot, snapshot load and live volume switches, and enforces connection limits in the namespace firewall. Once the helper hands over the Firecracker socket, the node agent owns the running monitor; the helper does not continuously intercept API calls.
+
 ## Egress credential broker
 
 The host broker injects approved upstream HTTPS headers on the execution node ([request flow](../guides/credentials.md), [network updates](api.md#update-a-running-sandbox)):
@@ -396,6 +434,7 @@ Every Firecracker VMM runs jailed by `vmm-helper` (there is no unjailed mode). T
 | `cgroupRoot` | Canonical absolute delegated cgroup-v2 subtree matching `nodeResources.runtimeCPU.root` when enrolled. |
 | `stateDir` | Canonical absolute root-owned `0711` dir on a `nosuid,noexec` mount, distinct from `home` and other state dirs, with no unprotected host alias. |
 | `maxCaptureMiB` | Required positive MiB cap for `snapshot.mem + snapshot.state` logical size (no default; size above guest RAM + state overhead). |
+| `networkRateLimit`, `driveRateLimit`, `networkConnLimit` | Optional root-owned [workload QoS ceilings](#workload-qos). Omitted dimensions are uncapped by the host. |
 | `controlAddresses`, `controlCIDRs` | Up to 256 numeric IPs and 64 canonical networks (IPv4 `/8` or narrower; IPv6 `/16` or narrower). Their union must be nonempty and cover every controller, worker management, and data-gateway endpoint. No DNS fallback. |
 | `egress` | Omitted = version-1 deny-all. Explicit: `version: 1`, `mode` (`deny\|allow\|allowlist`), optional `rules`, `domains` (requires `dnsServers`; private-network resolvers also require explicit `protectedAllow` for both TCP and UDP port `53`), `credentialRoutes`, `protectedAllow`, `protected`, and `infrastructure` storage ceiling ([egress](../guides/egress.md), [credentials](../guides/credentials.md)). |
 | `networkIPv6` | Disabled unless `egress.ipv6.enabled: true`. Requires separate masked `guestPrefix` (`/16–/48`) and `uplinkPrefix` (`/64–/112`); assigns `/64` guest + `/127` uplink per slot (no NAT66). |

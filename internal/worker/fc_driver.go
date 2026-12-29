@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/helperpolicy"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
@@ -94,18 +95,34 @@ func (f *Firecracker) refreshJailLocked() error {
 	return nil
 }
 
+func (f *Firecracker) currentJail() (*firecracker.JailConfig, error) {
+	f.netMu.Lock()
+	defer f.netMu.Unlock()
+	if err := f.refreshJailLocked(); err != nil {
+		return nil, err
+	}
+	if f.jail == nil {
+		return nil, errors.New("Firecracker jail authority unavailable")
+	}
+	return f.jail, nil
+}
+
+// HostQoS supplies a read-only ceiling for fresh admission. The helper
+// independently clamps against its current policy at execution.
+func (f *Firecracker) HostQoS() (qos.WorkloadQoS, error) {
+	c, err := f.currentJail()
+	if err != nil {
+		return qos.WorkloadQoS{}, err
+	}
+	return qos.WorkloadQoS{DriveRateLimit: c.DriveRateLimit, NetworkRateLimit: c.NetworkRateLimit, NetworkConnLimit: c.NetworkConnLimit}, nil
+}
+
 // EgressPolicy supplies evidence only. The agent independently binds this
 // projection to the digest returned by the privileged planner.
 func (f *Firecracker) EgressPolicy() (firecracker.JailConfig, []netip.Addr, error) {
-	f.netMu.Lock()
-	err := f.refreshJailLocked()
-	c := f.jail
-	f.netMu.Unlock()
+	c, err := f.currentJail()
 	if err != nil {
 		return firecracker.JailConfig{}, nil, err
-	}
-	if c == nil {
-		return firecracker.JailConfig{}, nil, errors.New("Firecracker jail authority unavailable")
 	}
 	hosts, err := helperpolicy.HostInventory(*c)
 	return *c, hosts, err

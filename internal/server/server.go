@@ -34,6 +34,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/oci"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -674,6 +675,7 @@ func newSecret(prefix string, n int) (string, error) {
 }
 
 const retiredLifecycleHooksMetadata = "cellglen.lifecycleHooks"
+const qosExceedsPolicy = "qos_exceeds_policy"
 
 func mapsValid(values map[string]string, env bool) bool {
 	if len(values) > 64 {
@@ -715,6 +717,7 @@ type createRequest struct {
 	AllowInternet    *bool                            `json:"allow_internet_access"`
 	Network          json.RawMessage                  `json:"network"`
 	Egress           json.RawMessage                  `json:"egress"`
+	QoS              *qos.WorkloadQoS                 `json:"qos,omitempty"`
 	egress           egress.Request
 	networkRules     map[string][]e2bNetworkRule
 	hasNetworkRules  bool
@@ -881,6 +884,8 @@ func (s *sandboxGateway) operationError(w http.ResponseWriter, err error, messag
 		reject(w, 501, "native lifetime control is not supported")
 	case errors.As(err, &execution) && execution.Code == "storage_busy":
 		reject(w, 409, "storage has open handles; close them before refreshing credentials")
+	case errors.As(err, &execution) && execution.Code == qosExceedsPolicy && nodeagent.NotAccepted(err):
+		rejectWithHint(w, http.StatusBadRequest, qosExceedsPolicy, "requested QoS exceeds the template or host limits", "Tighten the QoS override or omit it to inherit the limits.")
 	case errors.As(err, &execution) && (execution.Code == "egress_not_permitted" || execution.Code == "egress_restore_incompatible") && nodeagent.NotAccepted(err):
 		reject(w, http.StatusBadRequest, execution.Code)
 	case errors.As(err, &execution) && execution.Code == "storage_not_applicable":
@@ -1213,6 +1218,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		}
 		request.applyLifecycle(&command)
 		command.Egress = request.egress
+		command.QoS = request.QoS // Replays compare the same override; only the node resolves policy.
 		if len(dynCreds) > 0 {
 			command.DynamicCredentials = egressbroker.CloneDynamicRoutes(dynCreds)
 		}

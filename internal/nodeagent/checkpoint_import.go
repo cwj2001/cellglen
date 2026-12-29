@@ -129,7 +129,7 @@ func (a *Agent) restoreColdCheckpoint(ctx context.Context, i core.Instance, stor
 	if !ok {
 		return core.LifecycleResult{}, errors.ErrUnsupported
 	}
-	return backend.RestoreCheckpointCold(ctx, i, storage, snapshot, record.Graph, record.RestoreRequest.RestoreFidelity)
+	return backend.RestoreCheckpointCold(a.withLaunchQoS(ctx, i), i, storage, snapshot, record.Graph, record.RestoreRequest.RestoreFidelity)
 }
 
 func (a *Agent) planCheckpointRestore(ctx context.Context, backend checkpointBackend, receipt checkpointstore.Receipt, descriptor checkpointstore.Descriptor, tpl TemplateInfo, dryRun bool) (checkpointstore.RestorePlan, response) {

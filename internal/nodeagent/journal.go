@@ -242,19 +242,19 @@ func decodeJournalCustody(raw []byte, dst *journalCustody) bool {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return false
 	}
-	if !checkPersistedFields(raw, nil, func(key string) string {
+	if !checkPersistedFields(raw, nil, func(key string, _ bool) (string, bool) {
 		// Every schema key is ASCII. Unicode simple folds (e.g. long s)
 		// can alias a field in encoding/json without matching ToLower.
 		for i := range len(key) {
 			if key[i] >= utf8.RuneSelf {
-				return ""
+				return "", false
 			}
 		}
 		if key != "Worker" && strings.EqualFold(key, "Worker") ||
 			key != "sharedMemfd" && strings.EqualFold(key, "sharedMemfd") {
-			return ""
+			return "", false
 		}
-		return strings.ToLower(key)
+		return strings.ToLower(key), key != ""
 	}) {
 		return false
 	}

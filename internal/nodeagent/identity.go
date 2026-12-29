@@ -74,7 +74,7 @@ func (a *Agent) proveEmptyStagingDir(ctx context.Context, name string) error {
 func bindingTerminal(phase string) bool { return phase == "removed" || phase == "cancelled" }
 
 func sameInstanceIdentity(a, b core.Instance) bool {
-	return a.Placement.Equal(b.Placement) && a.Egress.Digest == b.Egress.Digest && a.EnvdObservation == b.EnvdObservation && a.ID == b.ID && a.Owner == b.Owner && slices.Equal(a.Ports, b.Ports) && a.AccessToken == b.AccessToken && a.StorageBindingID == b.StorageBindingID && a.StorageMode == b.StorageMode && a.TemplateID == b.TemplateID && a.CPUCount == b.CPUCount && a.MemoryMB == b.MemoryMB && a.DiskSizeMB == b.DiskSizeMB && maps.Equal(a.EnvVars, b.EnvVars)
+	return a.Placement.Equal(b.Placement) && a.Egress.Digest == b.Egress.Digest && a.EnvdObservation == b.EnvdObservation && a.ID == b.ID && a.Owner == b.Owner && slices.Equal(a.Ports, b.Ports) && a.AccessToken == b.AccessToken && a.StorageBindingID == b.StorageBindingID && a.StorageMode == b.StorageMode && a.TemplateID == b.TemplateID && a.CPUCount == b.CPUCount && a.MemoryMB == b.MemoryMB && a.DiskSizeMB == b.DiskSizeMB && maps.Equal(a.EnvVars, b.EnvVars) && sameQoSOverride(a.QoS, b.QoS)
 }
 
 func sameSnapshotIdentity(a, b core.Snapshot) bool {

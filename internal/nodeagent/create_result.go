@@ -207,7 +207,8 @@ func (a *Agent) createResultLocked(q CreateResultRequest) response {
 	if current.ID != q.ID || current.Owner != a.owner(1) || historical.Instance == nil || historical.Instance.ID != q.ID || historical.Instance.Owner != a.owner(1) {
 		return unknown()
 	}
-	if originalCommand.AcceptedEgress == nil || historical.Instance.Egress.Digest != originalCommand.AcceptedEgress.Digest || egress.ValidateCaptured(current.Egress) != nil {
+	if originalCommand.AcceptedEgress == nil || historical.Instance.Egress.Digest != originalCommand.AcceptedEgress.Digest || egress.ValidateCaptured(current.Egress) != nil ||
+		!sameQoSOverride(originalCommand.Create.QoS, current.QoS) || !sameQoSOverride(originalCommand.Create.QoS, historical.Instance.QoS) {
 		return unknown()
 	}
 

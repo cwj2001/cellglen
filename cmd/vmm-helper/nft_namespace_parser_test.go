@@ -27,6 +27,8 @@ type namespaceParser struct {
 	chain                   *nftables.Chain
 	domains                 map[string]*nftables.Set
 	guest4, guest6, uplink6 netip.Addr
+	gateway6                netip.Addr
+	connLimitExemptions     []netip.Prefix
 	generation              uint32
 	group                   uint16
 	preserve                bool
@@ -240,6 +242,9 @@ func (p *namespaceParser) neighbor(name string) netip.Addr {
 	if p.err != nil {
 		return netip.Addr{}
 	}
+	if name == "neighbor" {
+		p.gateway6 = gateway
+	}
 	if m[4] != fmt.Sprintf("%x", gateway.As16()) || !multicast.IsMulticast() {
 		p.fail("invalid neighbor solicitation target")
 	}
@@ -324,9 +329,25 @@ func (p *namespaceParser) guest() {
 	p.preserve = p.peek() == "ct direction reply "+maskedPublished+" accept"
 	p.rule("ct direction reply "+p.publishedMatch()+" accept", nftExprs{}.reply().published(mark, p.preserve).accept())
 	p.rule(p.originalMatch(), nftExprs{}.originalGeneration(mark).accept())
+	// A limited guest can authorize exact slot-local services before the
+	// budget. Their marks retain the original audit order.
+	seen := make(map[uint32]bool)
+	var early []netip.Prefix
+	for strings.HasPrefix(p.peek(), "ct direction original ip") {
+		early = append(early, p.allow(seen))
+	}
+	start := len(p.spec.rules)
 	p.guestConnLimits()
-	for number := uint32(1); strings.HasPrefix(p.peek(), "ct direction original "); number++ {
-		p.allow(number)
+	if len(p.spec.rules) != start {
+		p.connLimitExemptions = early
+	}
+	for strings.HasPrefix(p.peek(), "ct direction original ip") {
+		p.allow(seen)
+	}
+	for n := range len(seen) {
+		if !seen[uint32(n+1)] {
+			p.fail("missing allow rule identity")
+		}
 	}
 	p.rule("jump denied", nftExprs{}.jump("denied"))
 	p.expect("}")

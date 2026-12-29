@@ -27,11 +27,20 @@ import (
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/phasetrace"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/sharedfs"
 	"github.com/cwj2001/cellglen/internal/startup"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
+
+func WithEffectiveQoS(ctx context.Context, q qos.WorkloadQoS) context.Context {
+	return firecracker.WithEffectiveQoS(ctx, q)
+}
+
+func EffectiveQoS(ctx context.Context) qos.WorkloadQoS {
+	return firecracker.EffectiveQoS(ctx)
+}
 
 type fcSnapshot = firecracker.Snapshot
 type fcNetwork struct {
@@ -404,6 +413,7 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 	}
 	plan.Policy = i.Egress
 	plan.Restore = restore
+	plan.RequestedConnLimit = EffectiveQoS(ctx).NetworkConnLimit
 	plan.PublishedTCPRanges = publishedRanges
 	if i.Egress.HasBroker() {
 		ports, err := f.credentialBrokerPorts(i.Egress)

@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"github.com/cwj2001/cellglen/internal/egress"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"net/netip"
 	"strconv"
 	"time"
@@ -60,10 +61,11 @@ type Credentials struct {
 }
 
 type Instance struct {
-	Placement        Placement       `json:"-"`
-	Egress           egress.Captured `json:"-"`
-	Owner            ExecutionOwner  `json:"-"`
-	EnvdObservation  EnvdObservation `json:"-"`
+	Placement        Placement        `json:"-"`
+	QoS              *qos.WorkloadQoS `json:"-"` // Original caller intent, never the launch-time budget.
+	Egress           egress.Captured  `json:"-"`
+	Owner            ExecutionOwner   `json:"-"`
+	EnvdObservation  EnvdObservation  `json:"-"`
 	envdApplicable   EnvdObservation
 	envdOwner        ExecutionOwner
 	ID               string            `json:"id"`

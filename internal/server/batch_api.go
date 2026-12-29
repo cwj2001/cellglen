@@ -12,6 +12,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -51,6 +52,7 @@ type BatchCreateSpec struct {
 	Tolerations         []Toleration                        `json:"tolerations,omitempty"`
 	AutoPause           *bool                               `json:"autoPause,omitempty"`
 	Deterministic       *nodeagent.DeterministicRolloutSpec `json:"deterministic,omitempty"` // Shared read-only across creates.
+	QoS                 *qos.WorkloadQoS                    `json:"qos,omitempty"`
 }
 
 // BatchHandler runs independent operations concurrently after validating the entire batch.
@@ -86,7 +88,7 @@ func (item *batchItem) UnmarshalJSON(data []byte) error {
 	fields, err := createIntentObject(data, "op", "sandboxID", "step", "timeoutSeconds",
 		"templateID", "image", "autoImport", "cpuCount", "memoryMB", "diskSizeMB",
 		"metadata", "envVars", "egress", "network", "allowInternetAccess", "allow_internet_access",
-		"volumes", "sharedDirs", "httpPorts", "tcpPorts", "nodeSelector", "tolerations", "autoPause")
+		"volumes", "sharedDirs", "httpPorts", "tcpPorts", "nodeSelector", "tolerations", "autoPause", "qos")
 	if err != nil || !createIntentRequired(fields, "op", &item.Op) {
 		return errCreateIntentShape
 	}
@@ -143,7 +145,7 @@ func (item *batchItem) decodeCreate(fields map[string]json.RawMessage, timeout i
 		TemplateID: request.TemplateID, TimeoutSeconds: timeout,
 		Image: request.Image, AutoImport: request.AutoImport, CPUCount: request.CPUCount, MemoryMB: request.MemoryMB, DiskSizeMB: request.DiskSizeMB,
 		Metadata: request.Metadata, EnvVars: request.EnvVars,
-		Egress: request.Egress, Network: request.Network, AllowInternetAccess: request.AllowInternet,
+		Egress: request.Egress, Network: request.Network, AllowInternetAccess: request.AllowInternet, QoS: request.QoS,
 		Volumes: request.Volumes, SharedDirs: request.SharedDirs, HTTPPorts: request.HTTPPorts, TCPPorts: request.TCPPorts,
 		NodeSelector: request.NodeSelector, Tolerations: request.Tolerations, AutoPause: request.AutoPause,
 	}
@@ -171,6 +173,7 @@ func (b *BatchRequest) Valid() bool {
 
 type batchResponse struct {
 	Results   []batchResult `json:"results"`
+	ErrorCode string        `json:"error_code,omitempty"`
 	Succeeded int           `json:"succeeded"`
 	Failed    int           `json:"failed"`
 }
@@ -228,9 +231,12 @@ func serveBatch(w http.ResponseWriter, r *http.Request, management bool, execute
 				if err := execute(r, item, body.Deterministic, result); err != nil {
 					result.Status, result.Error = batchStatus(err)
 					var failure *batchOperationError
-					if errors.As(err, &failure) && (failure.ErrorCode == "image_not_cached" || failure.ErrorCode == "image_not_found" || failure.ErrorCode == "image_import_in_progress") {
-						result.ErrorCode, result.Hint = failure.ErrorCode, failure.Hint
-						result.TemplateID, result.BuildID = failure.TemplateID, failure.BuildID
+					if errors.As(err, &failure) {
+						switch failure.ErrorCode {
+						case "image_not_cached", "image_not_found", "image_import_in_progress", qosExceedsPolicy:
+							result.ErrorCode, result.Hint = failure.ErrorCode, failure.Hint
+							result.TemplateID, result.BuildID = failure.TemplateID, failure.BuildID
+						}
 					}
 				}
 			}
@@ -242,20 +248,25 @@ func serveBatch(w http.ResponseWriter, r *http.Request, management bool, execute
 	close(jobs)
 	wg.Wait()
 
-	failed, status := 0, http.StatusOK
+	failed, qosRefused, status := 0, 0, http.StatusOK
 	for i := range results {
 		if results[i].Error != "" {
 			failed++
+			if results[i].ErrorCode == qosExceedsPolicy {
+				qosRefused++
+			}
 		} else if results[i].Status == http.StatusAccepted {
 			status = http.StatusAccepted
 		}
 	}
-	if status == http.StatusAccepted {
+	out := batchResponse{Results: results, Succeeded: len(results) - failed, Failed: failed}
+	if qosRefused == len(results) {
+		// Mixed batches still report each outcome: a sibling may have run.
+		status, out.ErrorCode = http.StatusBadRequest, qosExceedsPolicy
+	} else if status == http.StatusAccepted {
 		acceptedHeaders(w, r, "")
 	}
-	writeJSON(w, status, batchResponse{
-		Results: results, Succeeded: len(results) - failed, Failed: failed,
-	})
+	writeJSON(w, status, out)
 }
 
 func (h *BatchHandler) execute(r *http.Request, item *batchItem, deterministic *nodeagent.DeterministicRolloutSpec, result *batchResult) error {

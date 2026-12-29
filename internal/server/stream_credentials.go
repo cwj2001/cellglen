@@ -70,7 +70,7 @@ func (s *Server) streamCredential(ctx context.Context, id string, q egressbroker
 		want += ":" + strconv.Itoa(int(q.Port))
 	}
 	var header string
-	for _, route := range s.effectivePolicy(policy, id).EgressBrokerRoutes {
+	for _, route := range policy.heads.EffectiveView(id, s.policyLabels(id)).EgressBrokerRoutes {
 		if route.Secretless || route.SecretRef != q.Route || q.RouteName != "" && q.RouteName != route.Name ||
 			len(route.AllowedMethods) != 0 && !slices.Contains(route.AllowedMethods, q.Method) {
 			continue

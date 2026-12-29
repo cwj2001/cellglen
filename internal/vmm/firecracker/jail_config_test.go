@@ -207,6 +207,8 @@ func TestDecodeJailConfigLimiterObjectsAreStrict(t *testing.T) {
 		`"driveRateLimit":{"opsPerSec":10,"opsPerSec":10}`,
 		`"driveRateLimit":{"opsPerSec":10,"burstBytes":null}`,
 		`"driveRateLimit":{"opsPerSec":10,"unknown":0}`,
+		`"driveRateLimit":{"opsPerSec":10,"fastRefillOps":true}`,
+		`"networkRateLimit":{"tx":{"bytesPerSec":1048576,"fastRefillBytes":false}}`,
 		`"driveRateLimit":{"opsPerSec":10},"driveRateLimit":{"opsPerSec":10}`,
 		`"networkRateLimit":null`,
 		`"networkRateLimit":[]`,

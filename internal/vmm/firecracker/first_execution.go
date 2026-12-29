@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/cwj2001/cellglen/internal/egress"
 )
 
 const MaxVolumeSlots = 8
@@ -39,22 +41,26 @@ func (c BalloonConfig) Validate(memoryMiB int) error {
 // SpawnConfiguration is recorded by root before monitor creation. First execution
 // selects only cold/load; no caller path or mutable snapshot is accepted there.
 type SpawnConfiguration struct {
-	VCPUs          int            `json:"vcpus,omitempty"`
-	MemoryMiB      int            `json:"memoryMiB,omitempty"`
-	BootArgs       string         `json:"bootArgs,omitempty"`
-	Balloon        *BalloonConfig `json:"balloon,omitempty"`
-	VolumeSlots    int            `json:"volumeSlots,omitempty"`
-	VolumePaths    []string       `json:"volumePaths,omitempty"`
-	ReadOnlyDrives []string       `json:"readOnlyDrives,omitempty"`
-	Vsock          *VsockConfig   `json:"vsock,omitempty"`
-	SharedFSSock   string         `json:"sharedFSSock,omitempty"` // Worker-side socket; never passed to the monitor API.
+	VCPUs            int                     `json:"vcpus,omitempty"`
+	MemoryMiB        int                     `json:"memoryMiB,omitempty"`
+	BootArgs         string                  `json:"bootArgs,omitempty"`
+	Balloon          *BalloonConfig          `json:"balloon,omitempty"`
+	VolumeSlots      int                     `json:"volumeSlots,omitempty"`
+	VolumePaths      []string                `json:"volumePaths,omitempty"`
+	ReadOnlyDrives   []string                `json:"readOnlyDrives,omitempty"`
+	Vsock            *VsockConfig            `json:"vsock,omitempty"`
+	SharedFSSock     string                  `json:"sharedFSSock,omitempty"` // Worker-side socket; never passed to the monitor API.
+	DriveRateLimit   *TokenBucketLimit       `json:"driveRateLimit,omitempty"`
+	NetworkRateLimit *NetworkRateLimitConfig `json:"networkRateLimit,omitempty"`
+	// Networked rewind only: omission clears the slot's request, not its installed limit.
+	RequestedConnLimit *egress.ConnLimit `json:"requestedConnLimit,omitempty"`
 }
 
 func DecodeSpawnConfiguration(data []byte) (SpawnConfiguration, error) {
 	if len(data) > 64<<10 {
 		return SpawnConfiguration{}, errors.New("spawn configuration too large")
 	}
-	fields, err := objectFields(data, "vcpus", "memoryMiB", "bootArgs", "balloon", "volumeSlots", "volumePaths", "readOnlyDrives", "vsock", "sharedFSSock")
+	fields, err := objectFields(data, "vcpus", "memoryMiB", "bootArgs", "balloon", "volumeSlots", "volumePaths", "readOnlyDrives", "vsock", "sharedFSSock", "driveRateLimit", "networkRateLimit", "requestedConnLimit")
 	if err != nil {
 		return SpawnConfiguration{}, err
 	}
@@ -72,10 +78,30 @@ func DecodeSpawnConfiguration(data []byte) (SpawnConfiguration, error) {
 	if json.Unmarshal(data, &configuration) != nil || !utf8.ValidString(configuration.BootArgs) || len(configuration.BootArgs) > 4096 || strings.ContainsRune(configuration.BootArgs, 0) {
 		return SpawnConfiguration{}, errors.New("invalid spawn configuration")
 	}
-	return configuration, nil
+	return configuration, configuration.validateLimits()
+}
+
+func (c SpawnConfiguration) validateLimits() error {
+	if c.RequestedConnLimit != nil {
+		if err := c.RequestedConnLimit.Validate(); err != nil {
+			return err
+		}
+	}
+	if c.DriveRateLimit != nil {
+		if err := c.DriveRateLimit.ValidateResolved(); err != nil {
+			return err
+		}
+	}
+	if c.NetworkRateLimit != nil {
+		return c.NetworkRateLimit.ValidateResolved()
+	}
+	return nil
 }
 
 func (c SpawnConfiguration) Validate(load bool, maximumMemoryMiB int64) error {
+	if err := c.validateLimits(); err != nil {
+		return err
+	}
 	if c.VolumeSlots < 0 || c.VolumeSlots > MaxVolumeSlots || len(c.VolumePaths) > c.VolumeSlots {
 		return errors.New("volume images exceed the Firecracker template's slots")
 	}
