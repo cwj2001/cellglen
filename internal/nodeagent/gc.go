@@ -398,6 +398,16 @@ func (a *Agent) pruneTerminalEntities() int {
 	}
 	a.mu.Unlock()
 
+	// Sweep once per scan cycle, including when no terminal bindings remain.
+	// A delayed writer independently checks the same predicate at insertion.
+	if cursor == "" {
+		_, err = a.journal.db.Exec(`DELETE FROM authority WHERE key GLOB 'exitSummary:*'
+			AND NOT EXISTS (SELECT 1 FROM bindings WHERE id=substr(authority.key, length('exitSummary:')+1)
+				AND kind='instance' AND phase IN ('removed','cancelled'))`)
+		if err != nil {
+			slog.Warn("could not prune orphaned exit summaries", "err", err)
+		}
+	}
 	if len(prunedKeys) > 0 {
 		a.removeWitnessFiles(prunedKeys)
 	}
@@ -534,7 +544,7 @@ func (a *Agent) pruneOneTerminalTx(tx *sql.Tx, c terminalCandidate) ([]string, b
 		}
 	}
 	if c.kind == "instance" {
-		if _, err = tx.Exec("DELETE FROM authority WHERE key IN (?,?)", "suspension:"+c.id, unexpectedExitKey+c.id); err != nil {
+		if _, err = tx.Exec("DELETE FROM authority WHERE key IN (?,?,?)", "suspension:"+c.id, unexpectedExitKey+c.id, exitSummaryKey+c.id); err != nil {
 			return nil, false, err
 		}
 	}

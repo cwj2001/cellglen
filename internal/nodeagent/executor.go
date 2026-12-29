@@ -8,6 +8,7 @@ import (
 	"errors"
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
@@ -1238,7 +1239,7 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 	case "capture", "refresh", "remove":
 		var err error
 		i, phase, err = a.journal.instanceContext(ctx, q.ID)
-		if opts.exitInspector != nil && (err != nil || phase != "ready") {
+		if opts.exitInspector != nil && (err != nil || phase != "ready" && phase != "paused") {
 			a.mu.Unlock()
 			return response{}
 		}
@@ -1259,12 +1260,12 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 			return refused("owner_mismatch")
 		}
 		if opts.exitInspector != nil {
-			unexpectedExit = a.inspectUnexpectedExitLocked(ctx, opts.exitInspector, q, i)
+			unexpectedExit = a.inspectUnexpectedExitLocked(ctx, opts.exitInspector, q, i, phase)
 			if unexpectedExit == nil {
 				a.mu.Unlock()
 				return response{}
 			}
-			// This ready instance is already exclusively reserved. Fall
+			// This resident is already exclusively reserved. Fall
 			// directly into the shared admission below, still holding mu.
 			defer a.observeOperation(observability.OpDelete, time.Now(), &result)
 			break
@@ -1778,6 +1779,10 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	var lifecycle core.LifecycleResult
 	var readyAt time.Time
 	var attached, dispatched, abortedAdoption bool
+	var terminalLogs *diagnostics.SandboxLogs
+	if starting || q.Operation == "remove" {
+		run, terminalLogs = worker.WithTerminalLogCapture(run, sid, op.unexpectedExit)
+	}
 	switch q.Operation {
 	case "create", "restore":
 		if run.Err() != nil {
@@ -1890,17 +1895,45 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	case "refresh":
 		err = a.engine.SyncCredentials(run, i, storage)
 	case "remove":
-		// Emergency teardown must not spend the unlink budget waiting for
-		// a guest that may itself be stalled by the exhausted filesystem.
-		if phase == "ready" && op.writeRemovalAdmission == nil && op.unexpectedExit == nil {
-			a.quiesceSandboxVolumes(run, i, true)
+		abort := op.unexpectedExit != nil || op.writeRemovalAdmission != nil
+		if a.volumeSummary(i.ID).bound {
+			quiesce := phase == "ready"
+			if !quiesce && phase == "suspension-pending" {
+				if r, err := a.suspensionContext(run, i.ID); err == nil && r.Stage == "restored" {
+					if live, err := a.engine.IsRunning(run, i); err == nil && live {
+						quiesce = true
+					}
+				}
+			}
+			if quiesce && !abort {
+				a.quiesceSandboxVolumes(run, i, true)
+			}
+			// A normal removal can retry both kill and publication. After a
+			// restart, 'removing' alone proves no prior guest quiescence unless
+			// the binding already recorded detached/pending publication state.
+			if !abort {
+				set, unlock := a.lockVolumes(i.ID)
+				if stableSuspensionPhase(phase) || quiesce || phase == "removing" && set.removePrepared {
+					set.removePrepared = true
+				} else {
+					for n := range set.bindings {
+						b := &set.bindings[n]
+						if !b.detached && b.pending.ManifestKey == "" {
+							b.abort = true
+						}
+					}
+				}
+				unlock()
+			} else {
+				a.latchVolumeAbort(i.ID)
+			}
 		}
 		err = a.engine.Remove(run, i)
 		if err == nil {
 			a.closeRemoteRangeReader(i.ID)
 			a.forgetBalloon(i.ID)
 			a.retireSandboxBrokerSession(i.ID)
-			abortedAdoption, err = a.releaseStoppedVolumes(run, i.ID, volumeRelease{})
+			abortedAdoption, err = a.releaseStoppedVolumes(run, i.ID, volumeRelease{abort: abort})
 			err = errors.Join(err, a.purgeSteps(run, i.ID))
 		}
 		if err == nil {
@@ -2248,6 +2281,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		if final && dbErr == nil {
 			raw, _ := json.Marshal(out)
 			_, dbErr = tx.Exec("UPDATE operations SET phase='done',result=? WHERE key=?", raw, q.Key)
+			if dbErr == nil && q.Operation == "remove" {
+				dbErr = settleSiblingRemoval(tx, sid, q.Key, raw)
+			}
 		} else if dbErr == nil {
 			raw, _ := json.Marshal(out)
 			// A concurrent fence may have changed the delivery to pending
@@ -2273,6 +2309,11 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	if out.CustodyUnknown {
 		a.finishCustodyPersist(sid, custodyMarked, finalErr)
 	}
+	// Only a committed terminal binding may publish evidence. Never include
+	// the optional write in finalize's shared custody transaction.
+	if finalErr == nil && (q.Operation == "remove" && err == nil || starting && err != nil && out.CleanupConfirmed) {
+		a.exitSummaries.enqueue(*terminalLogs)
+	}
 	ready := starting && finalErr == nil && err == nil && phase == "ready" && !a.selfFenced.Load()
 	if ready {
 		if q.Operation != "restore" || ctx.Value(forkEventSinkKey{}) != a.EventSink() {
@@ -2285,7 +2326,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		if finalErr == nil && !out.Pending {
 			// Publish only after releasing capacity and dropping a.mu.
 			defer a.reportUnexpectedExit(i, op.unexpectedExit)
-		} else if op.unjournaledExit {
+		} else if op.unjournaledExit && !out.CustodyUnknown {
 			// Native unlink may have freed just enough space for the retry.
 			// Keep active and the removal join point until this write settles.
 			retryErr = j.batcher.Do(context.Background(), j.db, func(tx *sql.Tx) error {
@@ -2308,7 +2349,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		}
 		a.pendingExits[sid] = op.unexpectedExit
 	} else {
-		if op.unjournaledExit {
+		if op.unjournaledExit || out.CustodyUnknown {
 			delete(a.pendingExits, sid)
 		}
 		a.clearActiveLocked(sid, op.related, q.Operation == "restore")
@@ -2349,6 +2390,22 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		out.Instance = &d
 	}
 	return out
+}
+
+// Either successful teardown proves the same binding absent. Leave unrelated
+// operation keys and already-settled results alone.
+func settleSiblingRemoval(tx *sql.Tx, sid, key string, result []byte) error {
+	var sibling string
+	switch key {
+	case "remove:" + sid:
+		sibling = "fence-remove:" + sid
+	case "fence-remove:" + sid:
+		sibling = "remove:" + sid
+	default:
+		return nil
+	}
+	_, err := tx.Exec("UPDATE operations SET phase='done',result=? WHERE key=? AND sid=? AND phase='pending'", result, sibling, sid)
+	return err
 }
 
 // Recovery uses "unknown" for every failed snapshot proof. Only a missing

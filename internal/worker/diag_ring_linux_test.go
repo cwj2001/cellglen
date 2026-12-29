@@ -3,6 +3,7 @@
 package worker
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"golang.org/x/sys/unix"
@@ -40,11 +42,11 @@ func TestJailTailBoundedRedactedAndRetained(t *testing.T) {
 	if logs.Exit == nil || logs.Exit.Signal != 9 || logs.Exit.OOMKilled || logs.Exit.ExitCode != nil || !slices.Equal(logs.SerialTail, []string{"[redacted]", "[redacted]", "[redacted]", "fatal error", "reboot: power down"}) {
 		t.Fatalf("unexpected signal or unsafe serial output: %+v", logs)
 	}
-	f.diagnostics.record(f.readVMLogs(t.Context(), "vm", true))
+	f.diagnostics.record(t.Context(), f.readVMLogs(t.Context(), "vm", true), true)
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
 	}
-	got := f.SandboxLogs(t.Context(), "vm")
+	got := f.TerminalSandboxLogs("vm")
 	got.Filter(time.Time{}, 1)
 	if got.Exit == nil || !slices.Equal(got.SerialTail, []string{"reboot: power down"}) {
 		t.Fatalf("post-exit tail: %+v", got)
@@ -108,11 +110,178 @@ func TestSerialTailRetriesAfterCompaction(t *testing.T) {
 	}
 }
 
+type unlinkSerialDriver struct {
+	*fcCycleDriver
+	path string
+}
+
+func (d *unlinkSerialDriver) Kill(ctx context.Context, id string) error {
+	if err := os.Remove(d.path); err != nil {
+		return err
+	}
+	return d.fcCycleDriver.Kill(ctx, id)
+}
+
+type lostKillAckDriver struct{ *unlinkSerialDriver }
+
+func (d *lostKillAckDriver) KillSlot(ctx context.Context, id string, _ int) error {
+	if d.process == nil {
+		return nil
+	}
+	if err := d.Kill(ctx, id); err != nil {
+		return err
+	}
+	return unix.EIO
+}
+
+type retainedJailDriver struct {
+	*fcRewindDriver
+	beforeSpawn func()
+}
+
+func (d *retainedJailDriver) Restore(ctx context.Context, id string, s fcSnapshot, disk string, n fcNetwork, p RuntimeCPUPlacement) (fcRun, error) {
+	d.beforeSpawn()
+	return d.fcRewindDriver.Restore(ctx, id, s, disk, n, p)
+}
+
+func TestTerminalCaptureIsolatedAcrossRewindAndWake(t *testing.T) {
+	for _, mode := range []string{"rewind", "wake"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			f, d, i := fcCycleFixture(t)
+			f.jailStateDir = t.TempDir()
+			path := filepath.Join(f.jailStateDir, "vms", i.ID, "serial.log")
+			fcMust(t, os.MkdirAll(filepath.Dir(path), 0700))
+			fcMust(t, os.WriteFile(path, []byte("kernel panic\n"), 0600))
+			old := d.run
+			d.setPage(0, 1)
+			if mode == "rewind" {
+				s := fcCycleSnapshot(i, "step")
+				_, _, err := f.CaptureStepInPlace(ctx, i, s.ID)
+				fcMust(t, err)
+				noOpen := watchRootfsOpens(t, path)
+				f.driver = &retainedJailDriver{&fcRewindDriver{fcCycleDriver: d}, func() {
+					// The helper has stopped the old process, but replacement
+					// spawn has not yet unlinked the old jail.
+					if got := f.SandboxLogs(ctx, i.ID); got.Exit != nil || len(got.SerialTail) != 0 || !got.SerialAt.IsZero() {
+						t.Fatalf("exposed the retired jail during rewind: %+v", got)
+					}
+					noOpen()
+					fcMust(t, os.Remove(path))
+				}}
+				fcMust(t, f.RestoreStepInPlace(ctx, i, core.Storage{}, s))
+			} else {
+				f.driver = &unlinkSerialDriver{d, path}
+				s, intent := fcHibernate(t, f, i, "sleep")
+				f.driver = d
+				fcMust(t, f.RestoreSuspended(ctx, i, core.Storage{}, s, intent))
+			}
+			if got := f.SandboxLogs(ctx, i.ID); d.run == old || got.Exit != nil || len(got.SerialTail) != 0 {
+				t.Fatalf("new run without serial inherited old evidence: %+v", got)
+			}
+			if got := f.TerminalSandboxLogs(i.ID); got.Exit != nil || len(got.SerialTail) != 0 {
+				t.Fatalf("stale terminal ring after replacement: %+v", got)
+			}
+			fcMust(t, os.WriteFile(path, []byte("ready token=private\n"), 0600))
+			if got := f.SandboxLogs(ctx, i.ID); got.Exit != nil || !slices.Equal(got.SerialTail, []string{"ready"}) {
+				t.Fatalf("mixed runs: %+v", got)
+			}
+			f.driver = &unlinkSerialDriver{d, path}
+			remove, capture := WithTerminalLogCapture(ctx, i.ID, &UnexpectedExitObservation{Exited: true, OOMKilled: true})
+			fcMust(t, f.Remove(remove, i))
+			for _, got := range []diagnostics.SandboxLogs{*capture, f.TerminalSandboxLogs(i.ID)} {
+				if got.Exit == nil || !got.Exit.OOMKilled || got.Exit.Signal != 0 || got.Exit.ExitCode != nil ||
+					got.Exit.Timestamp.IsZero() || got.SerialAt.IsZero() || !slices.Equal(got.SerialTail, []string{"ready"}) {
+					t.Fatalf("lost pre-unlink result or invented wait status: %+v, exit=%+v", got, got.Exit)
+				}
+			}
+			// Missing native files do not authorize an ID-only fallback.
+			i.Owner.Generation++
+			retry, empty := WithTerminalLogCapture(ctx, i.ID, nil)
+			f.driver = d
+			fcMust(t, f.Remove(retry, i))
+			if empty.Exit != nil || len(empty.SerialTail) != 0 {
+				t.Fatalf("retry captured another removal's logs: %+v", empty)
+			}
+		})
+	}
+}
+
+func TestTerminalCaptureSurvivesPostKillFailure(t *testing.T) {
+	for _, mode := range []string{"unexpected", "fenced", "lost-kill-ack"} {
+		t.Run(mode, func(t *testing.T) {
+			f, d, i := fcCycleFixture(t)
+			f.jailStateDir = t.TempDir()
+			path := filepath.Join(f.jailStateDir, "vms", i.ID, "serial.log")
+			fcMust(t, os.MkdirAll(filepath.Dir(path), 0700))
+			fcMust(t, os.WriteFile(path, []byte("fatal error: private\n"), 0600))
+			file, err := os.Open(path)
+			fcMust(t, err)
+			fcMust(t, firecracker.RecordVMExit(file, unix.WaitStatus(unix.SIGKILL), time.Now()))
+			fcMust(t, file.Close())
+			driver := &unlinkSerialDriver{d, path}
+			helper := f.w.config.Helper
+			if mode == "lost-kill-ack" {
+				f.driver = &lostKillAckDriver{driver}
+			} else {
+				f.driver = driver
+				f.w.config.Helper = filepath.Join(t.TempDir(), "unavailable")
+			}
+			ctx := t.Context()
+			obs := &UnexpectedExitObservation{Exited: true, OOMKilled: true, ObservedAt: time.Now().UTC()}
+			if mode == "unexpected" {
+				ctx, _ = WithTerminalLogCapture(ctx, i.ID, obs)
+			}
+			if err := f.Remove(ctx, i); err == nil || d.process != nil {
+				t.Fatalf("expected post-kill failure: %v", err)
+			}
+			if mode == "lost-kill-ack" {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("serial still available on retry: %v", err)
+				}
+				if got := f.TerminalSandboxLogs(i.ID); got.Exit != nil || len(got.SerialTail) != 0 {
+					t.Fatalf("unconfirmed kill published a terminal entry: %+v", got)
+				}
+			} else {
+				f.driver, f.w.config.Helper = d, helper
+			}
+			if mode == "unexpected" {
+				obs = &UnexpectedExitObservation{Exited: true, Reason: "process_missing"}
+			}
+			retry, capture := WithTerminalLogCapture(t.Context(), i.ID, obs)
+			fcMust(t, f.Remove(retry, i))
+			for _, got := range []diagnostics.SandboxLogs{*capture, f.TerminalSandboxLogs(i.ID)} {
+				if got.Exit == nil || !got.Exit.Valid() || !got.Exit.OOMKilled || got.Exit.Signal != 9 ||
+					got.SerialAt.IsZero() || !slices.Equal(got.SerialTail, []string{"fatal error"}) {
+					t.Fatalf("retry lost authenticated evidence: %+v, exit=%+v", got, got.Exit)
+				}
+			}
+		})
+	}
+}
+
+func TestTerminalCaptureCombinesWaitAndOOM(t *testing.T) {
+	for _, cgroupAtKill := range []bool{true, false} {
+		at := time.Now().UTC()
+		obs := &UnexpectedExitObservation{Exited: true, ObservedAt: at, Signal: 9, ExitCode: new(0)}
+		last := &diagnostics.VMExit{Timestamp: at, Reason: "oom_killed", OOMKilled: true}
+		if !cgroupAtKill {
+			obs.OOMKilled, obs.Signal, obs.ExitCode = true, 0, nil
+			last = &diagnostics.VMExit{Timestamp: at, Reason: "signaled", Signal: 9}
+		}
+		ctx, result := WithTerminalLogCapture(t.Context(), "vm", obs)
+		CaptureTerminalLogs(ctx, diagnostics.SandboxLogs{SandboxID: "vm", Exit: last})
+		if e := result.Exit; e == nil || !e.Valid() || e.Reason != "oom_killed" || e.Signal != 9 || e.ExitCode != nil {
+			t.Fatalf("lost complementary exit evidence: %+v", e)
+		}
+	}
+}
+
 func TestDiagnosticRingEvictsOldest(t *testing.T) {
 	var ring diagRing
 	now := time.Now()
 	for n := range maxRetained + 1 {
-		ring.record(vmLogRecord{SandboxLogs: diagnostics.SandboxLogs{SandboxID: fmt.Sprint(n), Exit: &diagnostics.VMExit{Timestamp: now, Reason: "stopped"}}})
+		ring.record(t.Context(), vmLogRecord{SandboxLogs: diagnostics.SandboxLogs{SandboxID: fmt.Sprint(n), Exit: &diagnostics.VMExit{Timestamp: now, Reason: "stopped"}}}, true)
 	}
 	if ring.recent("0", now).Exit != nil || ring.recent("1", now).Exit == nil || ring.recent(fmt.Sprint(maxRetained), now).Exit == nil {
 		t.Fatal("retention did not evict exactly the oldest VM")
@@ -148,11 +317,11 @@ func TestOOMDiagnosticsWaitForResourceCustody(t *testing.T) {
 		logs.Exit.Signal != 0 || logs.Exit.ExitCode != nil || !slices.Equal(logs.SerialTail, []string{"kernel panic"}) {
 		t.Fatalf("lost OOM without a helper wait status: %+v, exit=%+v", logs, logs.Exit)
 	}
-	f.diagnostics.record(logs)
+	f.diagnostics.record(t.Context(), logs, true)
 	fcMust(t, os.Remove(filepath.Join(child, "memory.events")))
 	// A second teardown still sees the serial inode, but not the cgroup.
-	f.diagnostics.record(f.readVMLogs(t.Context(), claim.sid, true))
-	if saved := f.SandboxLogs(t.Context(), claim.sid); saved.Exit == nil || !saved.Exit.OOMKilled || saved.Exit.Signal != 0 {
+	f.diagnostics.record(t.Context(), f.readVMLogs(t.Context(), claim.sid, true), true)
+	if saved := f.TerminalSandboxLogs(claim.sid); saved.Exit == nil || !saved.Exit.OOMKilled || saved.Exit.Signal != 0 {
 		t.Fatalf("ring lost the OOM observation: %+v", saved)
 	}
 	// A rewind replaces the inode, even if the log contents and mtime match.
@@ -160,10 +329,39 @@ func TestOOMDiagnosticsWaitForResourceCustody(t *testing.T) {
 	fcMust(t, os.Rename(path, path+".previous"))
 	runtimeCPUTestWrite(t, dir, "serial.log", "kernel panic\n")
 	fcMust(t, os.Chtimes(path, logs.SerialAt, logs.SerialAt))
-	f.diagnostics.record(f.readVMLogs(t.Context(), claim.sid, true))
+	f.diagnostics.record(t.Context(), f.readVMLogs(t.Context(), claim.sid, true), true)
 	fcMust(t, os.RemoveAll(dir))
-	if saved := f.SandboxLogs(t.Context(), claim.sid); saved.Exit == nil || saved.Exit.Reason != "stopped" || saved.Exit.OOMKilled {
+	if saved := f.TerminalSandboxLogs(claim.sid); saved.Exit == nil || saved.Exit.Reason != "stopped" || saved.Exit.OOMKilled {
 		t.Fatalf("a replacement inherited the previous run's OOM: %+v", saved.Exit)
+	}
+}
+
+func TestLiveLogsDiscardReadAcrossReplacement(t *testing.T) {
+	claim, run, child := runtimeCPURetirementClaim(t, false)
+	n := claim.node
+	fcMust(t, claim.Finish(true, true))
+	f := &Firecracker{jailStateDir: t.TempDir(), w: &Worker{resources: n, config: Config{Home: run.Receipt().Spec.Home}}}
+	dir := filepath.Join(f.jailStateDir, "vms", claim.sid)
+	fcMust(t, os.MkdirAll(dir, 0700))
+	runtimeCPUTestWrite(t, dir, "serial.log", "kernel panic\n")
+	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC)
+	fcMust(t, err)
+	defer unix.Close(fd)
+	_, err = unix.InotifyAddWatch(fd, filepath.Join(dir, "serial.log"), unix.IN_OPEN)
+	fcMust(t, err)
+
+	// Let the reader pin the old serial before it can acquire cgroup custody.
+	n.mu.Lock()
+	got := make(chan diagnostics.SandboxLogs, 1)
+	go func() { got <- f.SandboxLogs(t.Context(), claim.sid) }()
+	opened, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 2000)
+	finish := f.diagnostics.enter(claim.sid, true)
+	runtimeCPUTestWrite(t, child, "memory.events", "oom 1\noom_kill 1\n")
+	finish()
+	n.mu.Unlock()
+	fcMust(t, err)
+	if logs := <-got; opened != 1 || logs.Exit != nil || !logs.SerialAt.IsZero() || len(logs.SerialTail) != 0 {
+		t.Fatalf("inspection crossed the run boundary: opened=%d logs=%+v", opened, logs)
 	}
 }
 

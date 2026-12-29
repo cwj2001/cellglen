@@ -74,6 +74,22 @@ func TestNetworkUpdateBindsOnlyExplicitlyReauthorizedOrigin(t *testing.T) {
 	if old.Egress.Digest == next.Egress.Digest || !egress.SameBasePolicy(old.Egress, next.Egress) {
 		t.Fatal("reauthorization must change only the broker projection")
 	}
+	t.Run("custody-fence", func(t *testing.T) {
+		if _, ok := a.authorizeEgressDNSQuery(t.Context(), 1, "network-birth"); !ok {
+			t.Fatal("expected an authorized DNS slot before fencing")
+		}
+		a.fenceCustody(i.ID)
+		if _, ok := a.authorizeEgressDNSQuery(t.Context(), 1, "network-birth"); ok {
+			t.Fatal("DNS authorized an unproven slot")
+		}
+		if _, err := a.authorizeEgressBroker(t.Context(), 1, "network-birth", false, nil); err != egressbroker.ErrUnauthorized {
+			t.Fatalf("broker did not refuse unproven custody: %v", err)
+		}
+		req.OperationID = "fenced"
+		if out := a.executeUpdateNetwork(t.Context(), command{ID: i.ID, UpdateNetwork: &req}); out.Code != "egress_not_permitted" {
+			t.Fatalf("fenced network update: %+v", out)
+		}
+	})
 }
 
 func TestFenceConvergesAcrossNetworkMutationAndListenerPublication(t *testing.T) {

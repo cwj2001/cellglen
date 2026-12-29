@@ -41,6 +41,16 @@ func (a *Agent) lockVolumes(id string) (*sandboxVolumes, func()) {
 	return &entry.set, func() { state.unlock(id, entry) }
 }
 
+// A kill can succeed before removal reports failure. Keep dirty stages
+// abort-only across retries, without holding the volume lock over native I/O.
+func (a *Agent) latchVolumeAbort(id string) {
+	set, unlock := a.lockVolumes(id)
+	for n := range set.bindings {
+		set.bindings[n].abort = true
+	}
+	unlock()
+}
+
 // Fence teardown retries busy sandboxes instead of waiting for volume I/O.
 // A missing entry needs no cleanup; only contention returns false.
 func (state *volumeState) tryLockExisting(id string) (*volumeEntry, bool) {

@@ -146,7 +146,7 @@ func (a *Agent) autoPauseExtend(ctx context.Context, q command, expected core.In
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	id := q.ID
-	if a.closed || a.selfFenced.Load() || a.egressIntegrityFencedLocked(id) {
+	if a.closed || a.selfFenced.Load() || a.custodyUnknown[id] || a.egressIntegrityFencedLocked(id) {
 		return false, ErrConflict
 	}
 	tx, err := a.journal.db.BeginTx(ctx, nil)
@@ -217,7 +217,7 @@ func (a *Agent) wakeForTraffic(ctx context.Context, selected guestproxy.Request,
 		if problem != nil {
 			return problem
 		}
-		if !i.TrafficAutoResume() || a.closed || a.selfFenced.Load() || a.egressIntegrityFencedLocked(id) {
+		if !i.TrafficAutoResume() || a.closed || a.selfFenced.Load() || a.custodyUnknown[id] || a.egressIntegrityFencedLocked(id) {
 			a.mu.Unlock()
 			return ErrConflict
 		}

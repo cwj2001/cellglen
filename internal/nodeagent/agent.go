@@ -36,6 +36,7 @@ type Agent struct {
 	local                        bool
 	resources                    *worker.NodeResources
 	journal                      *journal
+	exitSummaries                *exitSummaryWriter
 	outcomeSync                  dirsync.Barrier
 	egressAdmissionFence         string
 	egressCustodyGen             uint64 // Under mu; every admission edge invalidates an idle recovery probe.
@@ -92,13 +93,13 @@ type Agent struct {
 	mu                           sync.Mutex
 	active                       map[string]bool
 	custodyUnknown               map[string]bool      // Under mu; an unproven birth cannot authorize slot cleanup.
-	pendingCustodyPersist        map[string]bool      // Under mu; neither journal nor marker is durable yet.
+	pendingCustodyPersist        map[string]bool      // Under mu; pending SQLite projection -> independent marker durable.
 	fencedOps                    map[string]*fencedOp // Reserved together with active, under mu.
 	fencePending                 map[string]*fenceTarget
 	fenceInventoryPending        bool
 	starts                       startupQueue                                 // Admissions, native handoff and readiness are serialized by mu.
 	removals                     map[string]*removalWait                      // Under mu; nil entry until the first exact replay.
-	pendingExits                 map[string]*worker.UnexpectedExitObservation // Under mu; retains active until durable, at most one sweep batch.
+	pendingExits                 map[string]*worker.UnexpectedExitObservation // Under mu; emergency teardown retains active until durable.
 	restoreRefs                  map[string]int
 	dataStreams                  map[string]*dataStreamGroup
 	wakeGroup                    singleflight.Group
@@ -294,11 +295,12 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		if cfg.Now == nil {
 			cfg.Now = a.wallTime
 		}
-		a.balloon, err = NewBalloonReclaimController(driver, cfg)
+		controller, err := NewBalloonReclaimController(driver, cfg)
 		if err != nil {
 			j.close()
 			return nil, err
 		}
+		a.SetBalloonController(controller)
 	}
 	a.directPeer, _ = e.(worker.DirectPeerEngine)
 	a.templateStore = templateStore
@@ -407,6 +409,8 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		}
 		return nil, err
 	}
+	// Boot recovery is the first possible producer, before serving starts.
+	a.exitSummaries = newExitSummaryWriter(j)
 	sink, err := c.EventSink.open()
 	a.eventSink.Store(sink)
 	a.ownsEventSink = sink != nil
@@ -452,6 +456,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		cancel()
 		a.stopEgressAudit()
 		a.joinFencePersistence()
+		a.exitSummaries.close()
 		j.close()
 		if t != nil {
 			t.CloseIdleConnections()
@@ -1126,6 +1131,7 @@ func (a *Agent) Close() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		a.closeErr = errors.Join(a.closeErr, a.retryPendingCustody(ctx))
 		cancel()
+		a.exitSummaries.close()
 		a.closeErr = errors.Join(a.closeErr, a.journal.close())
 	})
 	return a.closeErr

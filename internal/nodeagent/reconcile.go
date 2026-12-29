@@ -415,6 +415,9 @@ func (a *Agent) reconcileWitness(ctx context.Context, q command, w completionWit
 			_, err = tx.Exec("UPDATE operations SET result=? WHERE key=? AND digest=? AND phase='pending'", raw, q.Key, w.CommandSHA256)
 		} else {
 			_, err = tx.Exec("UPDATE operations SET phase='done',result=? WHERE key=? AND digest=? AND phase='pending'", raw, q.Key, w.CommandSHA256)
+			if err == nil && q.Operation == "remove" {
+				err = settleSiblingRemoval(tx, w.Entity, q.Key, raw)
+			}
 		}
 	}
 	if err != nil || tx.Commit() != nil {

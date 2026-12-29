@@ -115,6 +115,23 @@ func TestDirectPeerPublishesLivePolicyAndRetriesUnfinishedSlots(t *testing.T) {
 	}
 }
 
+func TestCustodyFenceRetainsPendingPortPublication(t *testing.T) {
+	h := peerAdmissionHarness(t)
+	e := &publishingPeerEngine{admissionPeerEngine: admissionPeerEngine{h.engine}, updated: make(map[string][]egress.PortRange)}
+	a, err := New(h.cfg, e, h.resources)
+	mustOK(t, err)
+	h.agent = a
+	i, err := a.Create(t.Context(), h.request())
+	mustOK(t, err)
+	a.fenceCustody(i.ID)
+	requirePending(t, a.ApplyPolicy(t.Context(), portPolicy(1, &HTTPPortPolicy{Mode: "any_app"})))
+	var queued bool
+	mustOK(t, a.journal.reader().QueryRow("SELECT EXISTS(SELECT 1 FROM authority WHERE key=?)", "publishTCP:"+i.ID).Scan(&queued))
+	if _, updated := e.updated[i.ID]; updated || !queued {
+		t.Fatalf("unproven slot updated=%t pending=%t", updated, queued)
+	}
+}
+
 func TestPublishedPortsKeepUnsettledBindingsUntilReconciliation(t *testing.T) {
 	h := peerAdmissionHarness(t)
 	h.cfg.MaxInstances = 20

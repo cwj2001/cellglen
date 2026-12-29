@@ -105,6 +105,7 @@ type sandboxVolumes struct {
 	manager        *volumes.Manager // Keep the original lease authority across setter calls.
 	bindings       []volumeBinding
 	cleanupPending bool // Slots or staging quota still need cleanup after releasing leases.
+	removePrepared bool // Only a same-process retry can rely on a stable pre-kill phase.
 }
 
 // Resolve the authority independently of the image backend. In particular, a
@@ -689,7 +690,7 @@ func (a *Agent) withLiveVolumes(ctx context.Context, id string, attaching Volume
 		err = errLiveVolumeOwnerMismatch
 	case bindingTerminal(phase) || a.instanceExpired(i) || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation):
 		err = ErrNotFound
-	case a.selfFenced.Load() || phase != "ready" || a.active[id] || a.egressIntegrityFencedLocked(id):
+	case a.selfFenced.Load() || phase != "ready" || a.active[id] || a.custodyUnknown[id] || a.egressIntegrityFencedLocked(id):
 		err = ErrConflict
 	case attaching.VolumeID != "" && a.starts.volumeConflict(attaching):
 		err = volumes.ErrVolumeBusy

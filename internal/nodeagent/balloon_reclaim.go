@@ -118,10 +118,11 @@ type BalloonReclaimController struct {
 
 	// mu protects membership and entry fields. Never wait for opMu or a
 	// driver call with mu held. Metrics readers need neither lock.
-	mu      sync.Mutex
-	entries map[string]*balloonEntry
-	psi     *PSIPressureController
-	psiRoot string
+	mu                sync.Mutex
+	entries           map[string]*balloonEntry
+	hasUnknownCustody func(string) bool
+	psi               *PSIPressureController
+	psiRoot           string
 
 	inflations, deflations        atomic.Uint64
 	bytesReclaimed, bytesReturned atomic.Uint64
@@ -370,8 +371,10 @@ func (c *BalloonReclaimController) deflate(ctx context.Context, e *balloonEntry)
 	defer e.opMu.Unlock()
 	c.mu.Lock()
 	skip := c.entries[e.id] != e || (e.initialized && e.targetMiB == 0)
+	fenced := c.hasUnknownCustody
 	c.mu.Unlock()
-	if skip {
+	// Disabled policy drains controller entries, not the live candidate list.
+	if skip || fenced != nil && fenced(e.id) {
 		return nil
 	}
 	return c.setTarget(ctx, e, 0)

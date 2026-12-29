@@ -62,6 +62,15 @@ func TestAgentBalloonReadyTrafficWakeAndForget(t *testing.T) {
 	if len(report.Decisions) != 1 || report.Decisions[0].Action != "skipped_idle_dwell" {
 		t.Fatalf("recently accessed VM not protected: %+v", report)
 	}
+	a.fenceCustody(i.ID)
+	report, err = a.ReconcileBalloon(ctx)
+	mustOK(t, err)
+	if len(report.Decisions) != 0 {
+		t.Fatal("balloon polled a custody-fenced guest")
+	}
+	a.mu.Lock()
+	delete(a.custodyUnknown, i.ID)
+	a.mu.Unlock()
 	setWallTime(a, i.CreatedAt.Add(2*time.Minute))
 	c := a.balloonController()
 	report, err = c.Reconcile(ctx, balloonDeficit(16), []SandboxBalloonCandidate{{SandboxID: i.ID, State: "running", AssignedMemoryMiB: int64(i.MemoryMB)}})
@@ -179,6 +188,24 @@ func TestGuaranteedPolicyBalloonFeedbackClosesLoopOnPhysicalReclaim(t *testing.T
 		t.Fatalf("balloon did not release after physical reclaim: %+v", report)
 	}
 	checkBalloonPatches(t, vm, initial, 0)
+}
+
+func TestDisabledBalloonSkipsUnknownCustody(t *testing.T) {
+	lab := newBalloonLab(t, BalloonReclaimConfig{}, "lost", "stale", "live")
+	lab.reconcile(t, balloonDeficit(96), balloonCandidate("lost"), balloonCandidate("stale"), balloonCandidate("live"))
+	a := new(Agent)
+	a.fenceCustody("stale") // A controller installed later can retain a stale target.
+	a.SetBalloonController(lab.BalloonReclaimController)
+	a.fenceCustody("lost")
+	if got := lab.Metrics().CurrentReclaimedBytes; got != 64<<20 {
+		t.Fatalf("custody loss did not forget the old target: %d bytes", got)
+	}
+	lab.applyPolicy(nil)
+	_, err := a.ReconcileBalloon(t.Context())
+	mustOK(t, err)
+	checkBalloonPatches(t, lab.vms["lost"], 32)
+	checkBalloonPatches(t, lab.vms["stale"], 32)
+	checkBalloonPatches(t, lab.vms["live"], 32, 0)
 }
 
 func TestRuntimePolicyDisablesBalloonWithoutLosingReclaimedTargets(t *testing.T) {

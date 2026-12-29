@@ -432,7 +432,7 @@ All diagnostic routes require `X-API-KEY` and are strictly read-only (never reco
 | GET Path | Query | Response |
 | --- | --- | --- |
 | `/v1/diagnostics/red/metrics` | None | Prometheus text (`0.0.4`): controller operation rate, errors, duration and admission rejections. Resource and cache series come only from the embedded node; missing data is not a zero measurement. |
-| `/v2/sandboxes/{id}/logs` or `/sandboxes/{id}/logs` | `limit` (1–100, default 25), `since` (RFC3339 or Unix seconds) | `sandboxID`, native `state`, optional `exit` (reason, timestamp, OOM evidence, observed exit code or signal) and `serialTail`. Only recognized diagnostic phrases from the last 16 KiB are shown. `since` filters the exit and the serial file's modification time independently. Post-exit observations are node-local, up to 15 minutes and 256 entries. |
+| `/v2/sandboxes/{id}/logs` or `/sandboxes/{id}/logs` | `limit` (1–100, default 25), `since` (RFC3339 or Unix seconds) | `sandboxID`, native `state`, optional `exit` (reason, timestamp, OOM evidence, observed exit code or signal) and `serialTail`. Only recognized diagnostic phrases from the last 16 KiB are shown. `since` filters the exit and the serial file's modification time independently. Live sandboxes show only the current run. |
 | `/v1/diagnostics/nodes/{nodeID}` | None | Node summary, availability, `admissionReasonCode`, capacity |
 | `/v1/diagnostics/nodes/{nodeID}/metrics` | None (body rejected `400`) | Bounded Prometheus text gauges (`text/plain; version=0.0.4`, `<=64 KiB`) |
 | `/v1/diagnostics/nodes/{nodeID}/operations` | `limit` (`1..100`, default `25`), `cursor` | Paginated node operation records |
@@ -441,6 +441,8 @@ All diagnostic routes require `X-API-KEY` and are strictly read-only (never reco
 | `/v1/diagnostics/sandboxes/{sandboxID}` | `limit`, `cursor` | Sandbox binding/operation diagnostics |
 | `/v1/diagnostics/sandboxes/{sandboxID}/egress` | `limit` (`0..100`; omitted or `0` uses `25`), `cursor` | Bounded NFLOG and non-secret `broker_request` (`broker:<route>`) egress audit records, drop/gap/suppression counters, `persistenceAvailable` |
 | `/v1/diagnostics/sandboxes/{sandboxID}/egress/metrics` | Same query parser as audit: `limit` (`0..100`; omitted or `0` uses `25`), `cursor` | Node-wide egress audit Prometheus gauges, not paginated event records (no sandbox/destination labels) |
+
+After removal, `/logs` prefers the node's in-memory tail (up to 15 minutes, 256 entries), then a compact summary that can survive an agent restart. Each node retains up to 512 summaries, newest first, with at most 32 lines and 4 KiB per summary. A summary expires with its sandbox record. Saving is asynchronous: a crash, overload or storage failure can leave no summary.
 
 Scrape `GET /v1/diagnostics/red/metrics` with `X-API-KEY`, not a node certificate. Use `sandbox_operation_duration_seconds_count` for operation rates, `sandbox_operation_errors_total` for failures, and `sandbox_operation_duration_seconds_bucket` for latency distributions by `operation`.
 

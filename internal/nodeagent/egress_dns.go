@@ -316,7 +316,7 @@ func (a *Agent) authorizeEgressDNSQuery(ctx context.Context, slot int, birth str
 		return egressDNSAuth{}, false
 	}
 	auth := egressDNSAuth{id: instance.ID, owner: instance.Owner.NodeID, receipt: binding.Receipt}
-	if a.egressIntegrityFencedLocked(instance.ID) {
+	if a.custodyUnknown[instance.ID] || a.egressIntegrityFencedLocked(instance.ID) {
 		return auth, false
 	}
 	if instance.ExpiresAt.IsZero() || a.instanceExpired(instance) {

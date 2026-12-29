@@ -190,7 +190,7 @@ func (a *Agent) reconcilePublishedPortsLocked(ctx context.Context) response {
 		case errors.Is(err, sql.ErrNoRows), bindingTerminal(phase):
 			// No live binding can need this publication.
 		case phase == "ready" || phase == "paused":
-			if i.ID != id || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) || a.egressIntegrityFencedLocked(id) {
+			if i.ID != id || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) || a.custodyUnknown[id] || a.egressIntegrityFencedLocked(id) {
 				result = pending()
 				continue
 			}
@@ -211,7 +211,7 @@ func (a *Agent) reconcilePublishedPortsLocked(ctx context.Context) response {
 			if a.policy.Version != version || a.closed {
 				return pending()
 			}
-			if err != nil || a.egressIntegrityFencedLocked(id) {
+			if err != nil || a.custodyUnknown[id] || a.egressIntegrityFencedLocked(id) {
 				result = pending()
 				continue
 			}

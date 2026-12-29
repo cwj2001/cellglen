@@ -334,6 +334,9 @@ func randomID() string {
 	}
 	return hex.EncodeToString(b[:])
 }
+
+const journalBusyTimeoutMS = "10000"
+
 func openJournal(c Config, pool string) (*journal, error) {
 	if e := protectedDir(c.StateDir); e != nil {
 		return nil, e
@@ -396,7 +399,7 @@ func openJournal(c Config, pool string) (*journal, error) {
 	j := &journal{lock: lock, portCacheLimit: max(1, c.MaxInstances)}
 	db := sql.OpenDB(&journalConnector{
 		driver: &sqlite3.SQLiteDriver{ConnectHook: j.connectHook},
-		dsn:    u.String() + "?_journal_mode=WAL&_synchronous=FULL&_foreign_keys=on&_busy_timeout=10000&_txlock=immediate",
+		dsn:    u.String() + "?_journal_mode=WAL&_synchronous=FULL&_foreign_keys=on&_busy_timeout=" + journalBusyTimeoutMS + "&_txlock=immediate",
 	})
 	db.SetMaxOpenConns(1)
 	j.db = db

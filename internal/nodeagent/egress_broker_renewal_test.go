@@ -237,6 +237,20 @@ func TestBrokerCAAutomaticRenewalRetriesAndContinuesTLS(t *testing.T) {
 	f.timer(t, brokerCACheckInterval)
 }
 
+func TestBrokerCARenewalSkipsUnknownCustody(t *testing.T) {
+	f := newBrokerCARenewalFixture(t)
+	f.attach(t, domainTestReceipt("fenced-birth", f.guest.Egress.Digest))
+	f.agent.fenceCustody(f.guest.ID)
+	f.timer(t, 0).tick <- f.clock()
+	select {
+	case <-f.pushes:
+		t.Fatal("published trust to a custody-fenced guest")
+	case <-f.timers: // renewal skipped and scheduled its next check
+	case <-time.After(2 * time.Second):
+		t.Fatal("renewal stalled")
+	}
+}
+
 func TestBrokerCARenewalSkipsReusedSlotAndCancelsOnRetirementAndShutdown(t *testing.T) {
 	f := newBrokerCARenewalFixture(t)
 	originalReceipt := domainTestReceipt("birth-old", f.guest.Egress.Digest)

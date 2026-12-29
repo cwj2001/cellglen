@@ -257,7 +257,7 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 	nowNano := now.UnixNano()
 	for n := range entries {
 		entry := &entries[n]
-		if entry.phase == "ready" && entry.deadline.Valid && entry.deadline.Int64 > nowNano {
+		if entry.phase == "ready" && entry.deadline.Valid && entry.deadline.Int64 > nowNano && !a.custodyUnknown[entry.id] {
 			out.Running++
 		}
 	}
@@ -304,7 +304,7 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 			continue
 		}
 		i.State = entry.phase
-		if a.egressIntegrityFencedLocked(i.ID) {
+		if a.custodyUnknown[i.ID] || a.egressIntegrityFencedLocked(i.ID) {
 			i.State = "unknown"
 		} else if entry.phase == "ready" {
 			i.State = "running"
@@ -350,7 +350,7 @@ func (a *Agent) drainInventoryLocked(ctx context.Context, req CatalogRequest) re
 		if rows.Scan(&i.ID, &i.State, &owner) != nil || json.Unmarshal(owner, &i.Owner) != nil {
 			return pending()
 		}
-		if a.egressIntegrityFencedLocked(i.ID) {
+		if a.custodyUnknown[i.ID] || a.egressIntegrityFencedLocked(i.ID) {
 			i.State = "unknown"
 		} else if i.State == "ready" {
 			i.State = "running"

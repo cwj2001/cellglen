@@ -103,7 +103,7 @@ func (a *Agent) executeLifetime(ctx context.Context, q command) response {
 			if i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) {
 				return refused("owner_mismatch")
 			}
-			if a.active[q.ID] || !stableSuspensionPhase(phase) {
+			if a.active[q.ID] || a.custodyUnknown[q.ID] || !stableSuspensionPhase(phase) {
 				return pending()
 			}
 			ports, err := readBindingPorts(tx, q.ID)

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sys/unix"
 )
 
@@ -166,7 +167,10 @@ func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance) error {
 	if err := a.releaseVolatileBootVolumes(ctx, i.ID); err != nil {
 		return err
 	}
-	if err := a.engine.Remove(ctx, i); err != nil {
+	// Startup exclusively owns this binding. Snapshot the retry evidence
+	// before the recovery transaction retires unexpectedExit:<id>.
+	remove, terminalLogs := worker.WithTerminalLogCapture(ctx, i.ID, exit)
+	if err := a.engine.Remove(remove, i); err != nil {
 		return err
 	}
 	if err := a.purgeSteps(ctx, i.ID); err != nil {
@@ -218,6 +222,7 @@ func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	a.exitSummaries.enqueue(*terminalLogs)
 	a.mu.Lock()
 	a.releaseAdmission(i.ID, "instance")
 	a.mu.Unlock()

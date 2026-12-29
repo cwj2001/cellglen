@@ -357,9 +357,10 @@ func TestAgentVolumeBackendErrors(t *testing.T) {
 
 type quiesceVolumeEngine struct {
 	*volumeEngine
-	calls    []string
-	quiesced []worker.FCVolumeDrive
-	deadline time.Time
+	calls        []string
+	quiesced     []worker.FCVolumeDrive
+	deadline     time.Time
+	afterKillErr error
 }
 
 func (e *quiesceVolumeEngine) SyncGuestVolumeDrives(ctx context.Context, _ core.Instance, drives []worker.FCVolumeDrive) error {
@@ -388,7 +389,10 @@ func (e *quiesceVolumeEngine) CaptureSuspended(ctx context.Context, i core.Insta
 
 func (e *quiesceVolumeEngine) Remove(ctx context.Context, i core.Instance) error {
 	e.calls = append(e.calls, "remove")
-	return e.volumeEngine.Remove(ctx, i)
+	if err := e.volumeEngine.Remove(ctx, i); err != nil {
+		return err
+	}
+	return e.afterKillErr
 }
 
 type quiesceVolumeBackend struct {

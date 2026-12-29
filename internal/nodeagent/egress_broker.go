@@ -713,7 +713,7 @@ func (a *Agent) authorizeEgressBroker(reqCtx context.Context, slot int, birth st
 	}
 	grant.PolicyDigest = instance.Egress.Digest
 	grant.ExpiresAt = instance.ExpiresAt
-	if a.egressIntegrityFencedLocked(instance.ID) {
+	if a.custodyUnknown[instance.ID] || a.egressIntegrityFencedLocked(instance.ID) {
 		return grant, egressbroker.ErrUnauthorized
 	}
 	if instance.ExpiresAt.IsZero() || a.instanceExpired(instance) {

@@ -160,9 +160,45 @@ func (a *Agent) diagnosticCommand(parent context.Context, command command, fence
 		}
 		return response{Diagnostic: &n}
 	}
+	out := a.diagnosticSnapshot(ctx, q, n, fence)
+	if q.Kind == "logs" && out.Diagnostic != nil {
+		// The snapshot and connection are both gone before any native read.
+		a.inspectSandboxLogs(ctx, q, out.Diagnostic)
+	}
+	return out
+}
+
+func (a *Agent) inspectSandboxLogs(ctx context.Context, q diagnostics.Query, n *diagnostics.Node) {
+	id := n.Sandbox.ID
+	logs := diagnostics.SandboxLogs{SandboxID: id}
+	if bindingTerminal(n.Sandbox.Phase) {
+		if source, ok := a.engine.(interface {
+			TerminalSandboxLogs(string) diagnostics.SandboxLogs
+		}); ok {
+			logs = source.TerminalSandboxLogs(id)
+		}
+		if logs.Exit == nil && len(logs.SerialTail) == 0 && n.Logs != nil {
+			logs = *n.Logs
+		}
+	} else if source, ok := a.engine.(interface {
+		SandboxLogs(context.Context, string) diagnostics.SandboxLogs
+	}); ok && n.Sandbox.Phase != "rewind-pending" {
+		logs = source.SandboxLogs(ctx, id)
+	}
+	logs.State = n.Sandbox.State
+	logs.Filter(q.Since, q.Limit)
+	n.Logs = &logs
+}
+
+func (a *Agent) diagnosticSnapshot(ctx context.Context, q diagnostics.Query, n diagnostics.Node, fence *core.ExecutionOwner) response {
+	owner := n.Owner
+	db := a.journal.db
+	if q.Kind == "logs" {
+		db = a.journal.reader()
+	}
 	// The journal DSN uses immediate transactions for writers. Explicit DEFERRED
 	// is essential here: diagnostics must never acquire a write reservation.
-	conn, err := a.journal.db.Conn(ctx)
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		return refused("diagnostics_unavailable")
 	}
@@ -204,15 +240,16 @@ func (a *Agent) diagnosticCommand(parent context.Context, command command, fence
 		}
 		n.Sandbox = &sandbox
 		if q.Kind == "logs" {
-			logs := diagnostics.SandboxLogs{SandboxID: sandbox.ID}
-			if source, ok := a.engine.(interface {
-				SandboxLogs(context.Context, string) diagnostics.SandboxLogs
-			}); ok {
-				logs = source.SandboxLogs(ctx, sandbox.ID)
+			if bindingTerminal(phase) {
+				var raw []byte
+				err := conn.QueryRowContext(ctx, `SELECT `+boundedExitSummary+` FROM authority WHERE key=?`, exitSummaryBytes, exitSummaryKey+sandbox.ID).Scan(&raw)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return refused("diagnostics_unavailable")
+				}
+				if s, ok := decodeExitSummary(raw); ok {
+					n.Logs = &diagnostics.SandboxLogs{SandboxID: sandbox.ID, Exit: s.Exit, SerialAt: s.SerialAt, SerialTail: s.SerialTail}
+				}
 			}
-			logs.State = sandbox.State
-			logs.Filter(q.Since, q.Limit)
-			n.Logs = &logs
 			return response{Diagnostic: &n}
 		}
 		n.VolumeRenewal = a.volumeRenewals.snapshot(sandbox.ID)

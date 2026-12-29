@@ -499,13 +499,7 @@ func (a *Agent) killFencedSandbox(ctx context.Context, id string) {
 	if a.hasUnknownCustody(id) {
 		return
 	}
-	// Prevent publication on every retry, but keep the working images until
-	// native removal succeeds. The sandbox lock must not cover native I/O.
-	set, unlock := a.lockVolumes(id)
-	for n := range set.bindings {
-		set.bindings[n].abort = true
-	}
-	unlock()
+	a.latchVolumeAbort(id)
 	a.retireSandboxBrokerSession(id)
 
 	i, _, err := a.journal.instanceContext(ctx, id)

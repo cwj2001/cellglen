@@ -16,6 +16,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -378,6 +379,12 @@ func TestBootIDChangeSettlesAdmittedUnexpectedExit(t *testing.T) {
 			// A process restart on the new boot must replay the settlement,
 			// not reclaim the same sandbox or publish its attribution again.
 			s = startRemoteSuspensionHarness(t, h, e, true)
+			n, err := h.agent.Diagnostics(ctx, diagnostics.Query{Kind: "logs", SandboxID: i.ID})
+			mustOK(t, err)
+			if exit := n.Logs.Exit; exit == nil || exit.Reason != "oom_killed" || !exit.OOMKilled ||
+				exit.Signal != 0 || exit.ExitCode != nil || !exit.Timestamp.Equal(obs.ObservedAt) {
+				t.Fatalf("boot recovery lost the original OOM observation: %+v", exit)
+			}
 			mustOK(t, s.Remove(ctx, i.ID))
 			if calls := e.removed.Load(); calls != 1 {
 				t.Fatalf("remove replay repeated native cleanup: %d", calls)

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/volumes"
@@ -283,7 +284,7 @@ func observedOOM(context.Context, core.Instance) (worker.UnexpectedExitObservati
 }
 
 func TestUnexpectedExitRecheckDoesNotAdmitOrRevoke(t *testing.T) {
-	for _, tc := range []string{"live", "probe-error", "rewound", "new-birth", "changed-phase", "fenced", "cancelled"} {
+	for _, tc := range []string{"live", "probe-error", "rewound", "new-birth", "changed-phase", "paused", "custody", "fenced", "cancelled"} {
 		t.Run(tc, func(t *testing.T) {
 			h, e := autoPauseHarness(t, 13000, 13003)
 			s := startSuspensionHarness(t, h, e, true)
@@ -335,10 +336,16 @@ func TestUnexpectedExitRecheckDoesNotAdmitOrRevoke(t *testing.T) {
 					_, err = a.journal.db.Exec("UPDATE bindings SET payload=? WHERE id=?", raw, i.ID)
 					mustOK(t, err)
 					before++
-				case "changed-phase":
-					_, err := a.journal.db.Exec("UPDATE bindings SET phase='rewind-pending' WHERE id=?", i.ID)
+				case "changed-phase", "paused":
+					phase := "rewind-pending"
+					if tc == "paused" {
+						phase = "paused"
+					}
+					_, err := a.journal.db.Exec("UPDATE bindings SET phase=? WHERE id=?", phase, i.ID)
 					mustOK(t, err)
 					before++
+				case "custody":
+					a.fenceCustody(i.ID)
 				case "fenced":
 					a.selfFenced.Store(true)
 				case "cancelled":
@@ -660,6 +667,50 @@ func TestUnexpectedExitRetriesWithoutNativeReceiptsWhileSQLiteFull(t *testing.T)
 	checkAgentMetrics(t, a.REDMetrics(), `cellglen_sandbox_unexpected_exits_total{reason="oom_killed"} 1`)
 }
 
+func fillUnexpectedExitJournal(t *testing.T, a *Agent) func() {
+	t.Helper()
+	_, err := a.journal.db.Exec(`CREATE TEMP TRIGGER full_exit BEFORE INSERT ON authority
+		WHEN NEW.key GLOB 'unexpectedExit:*' BEGIN INSERT INTO authority VALUES('pressure',zeroblob(1048576)); END`)
+	mustOK(t, err)
+	var pages int
+	mustOK(t, a.journal.db.QueryRow("PRAGMA page_count").Scan(&pages))
+	mustOK(t, a.journal.db.QueryRow(fmt.Sprintf("PRAGMA max_page_count=%d", pages+4)).Scan(&pages))
+	return func() {
+		_, err := a.journal.db.Exec("PRAGMA max_page_count=1073741823; DROP TRIGGER full_exit")
+		mustOK(t, err)
+	}
+}
+
+func TestIndeterminateEmergencyExitReleasesRetryReservation(t *testing.T) {
+	h := batchHarness(t, 2, 4)
+	a, ctx := h.agent, t.Context()
+	i, err := a.Create(ctx, h.request())
+	mustOK(t, err)
+	restoreSpace := fillUnexpectedExitJournal(t, a)
+	h.engine.mu.Lock()
+	h.engine.removeErr = true
+	h.engine.mu.Unlock()
+	a.sweepUnexpectedExits(ctx, &exitProbe{inspect: observedOOM}, "")
+	a.mu.Lock()
+	retrying := a.pendingExits[i.ID] != nil && a.active[i.ID]
+	a.engine = &indeterminateRemoveEngine{h.engine}
+	a.mu.Unlock()
+	if !retrying || a.retryUnexpectedExits(ctx) != 1 {
+		t.Fatal("expected one unjournaled native retry")
+	}
+	a.mu.Lock()
+	stuck := a.active[i.ID] || a.pendingExits[i.ID] != nil
+	a.mu.Unlock()
+	if stuck || a.retryUnexpectedExits(ctx) != 0 {
+		t.Fatal("indeterminate custody stranded the exit reservation")
+	}
+	requireCustodyPending(t, a.Remove(ctx, i.ID))
+	restoreSpace()
+	mustOK(t, a.retryPendingCustody(ctx))
+	checkIndeterminateStart(t, a, i.ID)
+	checkCustodyMarker(t, a, i.ID, false)
+}
+
 func TestUnexpectedExitLocalPlacementHintAfterRelease(t *testing.T) {
 	h := placementHintHarness(t)
 	h.stop()
@@ -697,18 +748,188 @@ func TestUnexpectedExitReleasesWritableStageWithoutGuestQuiesce(t *testing.T) {
 		return i
 	}
 	first := create()
-	writeVolumeMarker(t, e.drives[0].HostPath, "crash-consistent")
-	h.agent.sweepUnexpectedExits(t.Context(), &exitProbe{inspect: observedOOM}, "")
-	v, err := store.GetVolume(t.Context(), "work")
-	mustOK(t, err)
-	if !slices.Equal(e.calls, []string{"remove"}) || v.State != volumes.VolumeStateAvailable {
-		t.Fatalf("guest quiesce or leaked stage after %s: calls=%v state=%s", first.ID, e.calls, v.State)
-	}
-	second := create()
-	checkVolumeMarker(t, e.drives[0].HostPath, "crash-consistent")
-	mustOK(t, s.Remove(t.Context(), second.ID))
-	if !slices.Equal(e.calls, []string{"remove", "unmount", "remove"}) {
+	writeVolumeMarker(t, e.drives[0].HostPath, "last clean generation")
+	mustOK(t, s.Remove(t.Context(), first.ID))
+	if !slices.Equal(e.calls, []string{"unmount", "remove"}) {
 		t.Fatalf("ordinary delete lost unmount: %v", e.calls)
+	}
+	for _, reason := range []string{"unexpected", "ENOSPC"} {
+		i := create()
+		stage := e.drives[0].HostPath
+		checkVolumeMarker(t, stage, "last clean generation")
+		writeVolumeMarker(t, stage, "dirty guest filesystem")
+		e.calls = nil
+		if reason == "unexpected" {
+			h.agent.sweepUnexpectedExits(t.Context(), &exitProbe{inspect: observedOOM}, "")
+		} else {
+			h.agent.journal.commitAdmission = func(*sql.Tx) error { return sqlite3.Error{Code: sqlite3.ErrFull} }
+			mustOK(t, s.Remove(t.Context(), i.ID))
+			h.agent.journal.commitAdmission = nil
+		}
+		v, err := store.GetVolume(t.Context(), "work")
+		mustOK(t, err)
+		if _, err := os.Stat(stage); !os.IsNotExist(err) || !slices.Equal(e.calls, []string{"remove"}) || v.State != volumes.VolumeStateAvailable {
+			t.Fatalf("%s: calls=%v stage=%v state=%s", reason, e.calls, err, v.State)
+		}
+	}
+	for _, restart := range []bool{false, true} {
+		killed := create()
+		stage := e.drives[0].HostPath
+		checkVolumeMarker(t, stage, "last clean generation")
+		writeVolumeMarker(t, stage, "dirty after emergency kill")
+		e.afterKillErr = errors.New("network cleanup failed")
+		h.agent.journal.commitAdmission = func(*sql.Tx) error { return sqlite3.Error{Code: sqlite3.ErrFull} }
+		requirePending(t, s.Remove(t.Context(), killed.ID))
+		h.agent.journal.commitAdmission, e.afterKillErr = nil, nil
+		if live, err := e.IsRunning(t.Context(), killed); err != nil || live || !h.agent.volumeSummary(killed.ID).bound {
+			t.Fatalf("expected a stopped VM with an unreleased stage: live=%t err=%v", live, err)
+		}
+		if restart {
+			// Admission rolled back. Reopen the actual stage without the
+			// in-memory abort latch or a native receipt proving the exit.
+			h.cfg.Volumes = &VolumeNodeConfig{Manager: h.agent.volumeMgr}
+			h.stop()
+			s = startRemoteSuspensionHarness(t, h, e, true)
+			checkCustodyProjection(t, h.agent, killed.ID, "unknown", false, false)
+			checkVolumeMarker(t, stage, "dirty after emergency kill")
+		}
+		mustOK(t, s.Remove(t.Context(), killed.ID))
+	}
+	last := create()
+	checkVolumeMarker(t, e.drives[0].HostPath, "last clean generation")
+	mustOK(t, s.Remove(t.Context(), last.ID))
+}
+
+func TestUnexpectedExitPausedSweepAndSameBootRecovery(t *testing.T) {
+	for _, mode := range []string{"paused-sweep", "ready-restart", "paused-restart", "unproved-ready", "unproved-paused"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			h, base := autoPauseHarness(t, 13000, 13003)
+			h.cfg.UnexpectedExitSweepSeconds = -1 // recovery must not rely on the periodic sweep
+			var inspections int
+			unproved := mode == "unproved-ready" || mode == "unproved-paused"
+			probe := &exitProbe{inspect: func(ctx context.Context, i core.Instance) (worker.UnexpectedExitObservation, error) {
+				inspections++
+				if unproved {
+					return worker.UnexpectedExitObservation{}, errors.New("run identity unavailable")
+				}
+				return observedOOM(ctx, i)
+			}}
+			e := &struct {
+				*suspensionStateEngine
+				*exitProbe
+			}{base, probe}
+			s := startRemoteSuspensionHarness(t, h, e, true)
+			q := h.request()
+			q.AutoPause = true
+			i, err := s.Create(ctx, q)
+			mustOK(t, err)
+			paused := mode != "ready-restart" && mode != "unproved-ready"
+			if paused {
+				_, err = h.agent.Suspend(ctx, i.ID, "resident", "idle")
+				mustOK(t, err)
+			}
+			if mode != "paused-sweep" {
+				h.stop()
+			}
+			base.mu.Lock()
+			delete(base.live, i.ID)
+			base.mu.Unlock()
+			if mode == "paused-sweep" {
+				h.agent.sweepUnexpectedExits(ctx, probe, "")
+			} else {
+				startRemoteSuspensionHarness(t, h, e, true)
+			}
+			if inspections != 1 {
+				t.Fatalf("expected one exact-run inspection, got %d", inspections)
+			}
+			if unproved {
+				want := "unknown"
+				if paused {
+					want = "suspension-unknown"
+				}
+				checkCustodyProjection(t, h.agent, i.ID, want, false, false)
+				return
+			}
+			requireAutoPauseReclaimed(t, h, i.ID)
+			h.stop()
+			startRemoteSuspensionHarness(t, h, e, true)
+			n, err := h.agent.Diagnostics(ctx, diagnostics.Query{Kind: "logs", SandboxID: i.ID})
+			mustOK(t, err)
+			if exit := n.Logs.Exit; exit == nil || !exit.OOMKilled || exit.Reason != "oom_killed" || exit.Signal != 0 || exit.ExitCode != nil {
+				t.Fatalf("lost durable OOM: %+v", exit)
+			}
+			mustOK(t, h.agent.Remove(ctx, i.ID))
+			if inspections != 1 {
+				t.Fatal("replayed removal re-inspected a retired run")
+			}
+		})
+	}
+}
+
+func TestRecoverUnexpectedExitAdmissionFailure(t *testing.T) {
+	for _, phase := range []string{"ready", "paused"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := t.Context()
+			h, base := autoPauseHarness(t, 13000, 13003)
+			h.cfg.UnexpectedExitSweepSeconds = -1
+			e := &struct {
+				*suspensionStateEngine
+				*exitProbe
+			}{base, &exitProbe{inspect: observedOOM}}
+			s := startRemoteSuspensionHarness(t, h, e, true)
+			i, err := s.Create(ctx, h.request())
+			mustOK(t, err)
+			if phase == "paused" {
+				_, err = h.agent.Suspend(ctx, i.ID, "resident", "idle")
+				mustOK(t, err)
+			}
+			mustOK(t, base.Remove(ctx, i))
+			h.agent.journal.commitAdmission = func(*sql.Tx) error { return sqlite3.Error{Code: sqlite3.ErrBusy} }
+			if err := h.agent.recoverAuthority(ctx); err == nil {
+				t.Fatal("startup silently lost a proved exit after failed admission")
+			}
+			checkCustodyProjection(t, h.agent, i.ID, phase, false, false)
+			h.stop()
+			startRemoteSuspensionHarness(t, h, e, true)
+			requireAutoPauseReclaimed(t, h, i.ID)
+		})
+	}
+}
+
+func TestRecoveredEmergencyExitRetriesWithDiscoveryDisabled(t *testing.T) {
+	ctx := t.Context()
+	h, base := autoPauseHarness(t, 13000, 13003)
+	h.cfg.UnexpectedExitSweepSeconds = -1
+	s := startSuspensionHarness(t, h, base, true)
+	a := h.agent
+	i, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	mustOK(t, base.Remove(ctx, i))
+	probe := &exitProbe{inspect: observedOOM}
+	a.mu.Lock()
+	a.engine = &inspectingStateEngine{h.engine, probe}
+	a.mu.Unlock()
+	restoreSpace := fillUnexpectedExitJournal(t, a)
+	mustOK(t, a.recoverAuthority(ctx))
+	a.mu.Lock()
+	owned := a.pendingExits[i.ID] != nil && a.active[i.ID]
+	a.mu.Unlock()
+	if !owned {
+		t.Fatal("full journal did not retain the exclusive emergency retry")
+	}
+	restoreSpace()
+	a.startExitReconciler()
+	requireAutoPauseReclaimed(t, h, i.ID)
+	if probe.lists.Load() != 0 {
+		t.Fatal("retry re-enabled discovery")
+	}
+	h.stop()
+	startSuspensionHarness(t, h, base, true)
+	n, err := h.agent.Diagnostics(ctx, diagnostics.Query{Kind: "logs", SandboxID: i.ID})
+	mustOK(t, err)
+	if n.Logs.Exit == nil || !n.Logs.Exit.OOMKilled {
+		t.Fatal("owned retry lost the original OOM")
 	}
 }
 
