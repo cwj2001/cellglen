@@ -629,6 +629,9 @@ func (r *RuntimeCPURun) retainOriginalChild() error {
 		return err
 	}
 	fd, err := unix.Openat(int(r.root.Fd()), r.receipt.Spec.Name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err == unix.ENOENT {
+		return errRuntimeCPUChildMissing
+	}
 	if err != nil {
 		return err
 	}
@@ -655,6 +658,9 @@ func (r *RuntimeCPURun) verify() error {
 func (r *RuntimeCPURun) verifyRetirementCustody() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.child == nil {
+		return r.retainOriginalChild()
+	}
 	return r.verify()
 }
 

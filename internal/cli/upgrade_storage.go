@@ -138,6 +138,24 @@ func (d upgradeDeployment) inspect(ctx context.Context, check *upgradeCheck) {
 			if count != 0 {
 				check.note("blocker", fmt.Sprintf("resources.sqlite has %d resident custody blockers", count))
 			}
+			if version == 2 {
+				var hasRuns bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='runtime_cpu_run')`).Scan(&hasRuns); err != nil {
+					return err
+				}
+				if hasRuns {
+					// The older CHECK permits 'intent', not a separate
+					// retirement state. A creation intent has no child.
+					if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM runtime_cpu_run WHERE state='intent'
+						AND json_type(receipt,'$.Created')='true' AND json_type(receipt,'$.Retired')='false'
+						AND json_type(receipt,'$.Child.Inode')='integer' AND json_extract(receipt,'$.Child.Inode')>0`).Scan(&count); err != nil {
+						return err
+					}
+					if count != 0 {
+						check.note("blocker", fmt.Sprintf("resources.sqlite has %d pending runtime CPU retirements; settle them with the current binary before downgrade", count))
+					}
+				}
+			}
 			return nil
 		})
 	}

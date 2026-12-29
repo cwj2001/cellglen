@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
@@ -57,15 +56,21 @@ type egressDNSCacheKey struct {
 }
 
 type egressDNSCacheEntry struct {
-	reply     []byte
+	reply     []byte // immutable once cached
 	expiresAt time.Time
 }
 
 const (
-	egressDNSCacheMaxEntries = 512
-	egressDNSCacheMaxTTL     = 15 * time.Second
-	egressDNSCacheMinLease   = 2 * time.Second
+	maxDNSCacheEntriesPerBirth = 64
+	maxDNSCacheEntriesGlobal   = 2048
+	egressDNSCacheMaxTTL       = 15 * time.Second
+	egressDNSCacheMinLease     = 2 * time.Second
 )
+
+type egressDNSInflightKey struct {
+	query   egressDNSCacheKey
+	binding *egressDNSBinding // one listener lifetime, even if a birth is reattached
+}
 
 type egressDNSInflight struct {
 	done chan struct{}
@@ -77,8 +82,9 @@ type egressDNSRuntime struct {
 	mu           sync.Mutex
 	closed       bool
 	listeners    map[string]*egressDNSBinding
-	cache        map[egressDNSCacheKey]egressDNSCacheEntry
-	inflight     map[egressDNSCacheKey]*egressDNSInflight
+	cache        map[string]map[egressDNSCacheKey]egressDNSCacheEntry
+	globalCount  int
+	inflight     map[egressDNSInflightKey]*egressDNSInflight
 	wg           sync.WaitGroup
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -113,8 +119,8 @@ func newEgressDNSRuntime(parent context.Context) *egressDNSRuntime {
 	ctx, cancel := context.WithCancel(parent)
 	return &egressDNSRuntime{
 		listeners: make(map[string]*egressDNSBinding),
-		cache:     make(map[egressDNSCacheKey]egressDNSCacheEntry),
-		inflight:  make(map[egressDNSCacheKey]*egressDNSInflight),
+		cache:     make(map[string]map[egressDNSCacheKey]egressDNSCacheEntry),
+		inflight:  make(map[egressDNSInflightKey]*egressDNSInflight),
 		ctx:       ctx,
 		cancel:    cancel,
 		listen:    defaultEgressDNSListen,
@@ -122,21 +128,17 @@ func newEgressDNSRuntime(parent context.Context) *egressDNSRuntime {
 	}
 }
 
-func (d *egressDNSRuntime) cacheLookup(key egressDNSCacheKey, now time.Time) ([]byte, time.Time, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.cache == nil {
-		return nil, time.Time{}, false
-	}
-	entry, ok := d.cache[key]
+func (d *egressDNSRuntime) cacheLookupLocked(key egressDNSCacheKey, now time.Time) (egressDNSCacheEntry, bool) {
+	bucket := d.cache[key.birth]
+	entry, ok := bucket[key]
 	if !ok {
-		return nil, time.Time{}, false
+		return egressDNSCacheEntry{}, false
 	}
 	if !now.Before(entry.expiresAt) {
-		delete(d.cache, key)
-		return nil, time.Time{}, false
+		d.deleteCacheEntryLocked(bucket, key)
+		return egressDNSCacheEntry{}, false
 	}
-	return slices.Clone(entry.reply), entry.expiresAt, true
+	return entry, true
 }
 
 func clampDNSReplyTTL(wire []byte, id uint16, expiresAt, now time.Time) []byte {
@@ -182,61 +184,92 @@ func clampDNSReplyTTL(wire []byte, id uint16, expiresAt, now time.Time) []byte {
 	return out
 }
 
-func (d *egressDNSRuntime) cacheStore(key egressDNSCacheKey, reply []byte, leaseExpiresAt, cutoff, now time.Time) {
+func (d *egressDNSRuntime) cacheStoreLocked(key egressDNSCacheKey, reply []byte, leaseExpiresAt, cutoff, now time.Time) {
 	remaining := leaseExpiresAt.Sub(now)
 	if remaining < egressDNSCacheMinLease || len(reply) < 12 {
 		return
 	}
-	ttl := min(remaining/2, egressDNSCacheMaxTTL)
-	exp := now.Add(ttl)
+	exp := now.Add(min(remaining/2, egressDNSCacheMaxTTL))
 	if exp.After(cutoff) {
 		exp = cutoff
 	}
 	if !exp.After(now) {
 		return
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed {
+
+	bucket := d.cache[key.birth]
+	entry := egressDNSCacheEntry{reply: slices.Clone(reply), expiresAt: exp}
+	if _, replace := bucket[key]; replace {
+		bucket[key] = entry
 		return
 	}
-	if d.cache == nil {
-		d.cache = make(map[egressDNSCacheKey]egressDNSCacheEntry)
-	}
-	if len(d.cache) >= egressDNSCacheMaxEntries {
-		for k, v := range d.cache {
-			if !now.Before(v.expiresAt) {
-				delete(d.cache, k)
-			}
-		}
-		if len(d.cache) >= egressDNSCacheMaxEntries {
-			var oldestKey egressDNSCacheKey
-			var oldestExp time.Time
-			first := true
-			for k, v := range d.cache {
-				if first || v.expiresAt.Before(oldestExp) {
-					oldestKey = k
-					oldestExp = v.expiresAt
-					first = false
+	if len(bucket) == maxDNSCacheEntriesPerBirth {
+		d.evictOldestCacheEntryLocked(bucket)
+	} else if d.globalCount == maxDNSCacheEntriesGlobal {
+		for _, entries := range d.cache {
+			for k, e := range entries {
+				if !now.Before(e.expiresAt) {
+					d.deleteCacheEntryLocked(entries, k)
 				}
 			}
-			if !first {
-				delete(d.cache, oldestKey)
+		}
+		bucket = d.cache[key.birth]
+		if d.globalCount == maxDNSCacheEntriesGlobal {
+			d.evictOldestCacheEntryLocked(bucket)
+		}
+	}
+	if bucket == nil {
+		bucket = make(map[egressDNSCacheKey]egressDNSCacheEntry)
+	}
+	bucket[key] = entry
+	d.cache[key.birth] = bucket
+	d.globalCount++
+}
+
+func (d *egressDNSRuntime) evictOldestCacheEntryLocked(preferred map[egressDNSCacheKey]egressDNSCacheEntry) {
+	var oldestKey egressDNSCacheKey
+	var oldestExp time.Time
+	consider := func(entries map[egressDNSCacheKey]egressDNSCacheEntry) {
+		for k, e := range entries {
+			if oldestExp.IsZero() || e.expiresAt.Before(oldestExp) {
+				oldestKey, oldestExp = k, e.expiresAt
 			}
 		}
 	}
-	d.cache[key] = egressDNSCacheEntry{
-		reply:     slices.Clone(reply),
-		expiresAt: exp,
+	if len(preferred) != 0 {
+		consider(preferred)
+	} else {
+		for _, entries := range d.cache {
+			consider(entries)
+		}
+	}
+	d.deleteCacheEntryLocked(d.cache[oldestKey.birth], oldestKey)
+}
+
+func (d *egressDNSRuntime) deleteCacheEntryLocked(bucket map[egressDNSCacheKey]egressDNSCacheEntry, key egressDNSCacheKey) {
+	delete(bucket, key)
+	d.globalCount--
+	if len(bucket) == 0 {
+		delete(d.cache, key.birth)
 	}
 }
 
 func (d *egressDNSRuntime) purgeCacheBirthLocked(birth string) {
-	for k := range d.cache {
-		if k.birth == birth {
-			delete(d.cache, k)
-		}
+	d.globalCount -= len(d.cache[birth])
+	delete(d.cache, birth)
+}
+
+func (d *egressDNSRuntime) activeBindingLocked(binding *egressDNSBinding, slot int, auth egressDNSAuth) bool {
+	return !d.closed && binding != nil && d.listeners[auth.receipt.Birth] == binding &&
+		binding.slot == slot && binding.id == auth.id && binding.audit.policyDigest == auth.receipt.PolicyDigest &&
+		binding.audit.generation == auth.receipt.Generation
+}
+
+func (d *egressDNSRuntime) updateBindingAuditLocked(binding *egressDNSBinding, audit dnsAuditIdentity) {
+	if binding.audit.policyDigest != audit.policyDigest || binding.audit.generation != audit.generation {
+		d.purgeCacheBirthLocked(binding.birth)
 	}
+	binding.audit = audit
 }
 
 func (a *Agent) stopEgressDNS() {
@@ -253,6 +286,7 @@ func (a *Agent) stopEgressDNS() {
 		delete(d.listeners, birth)
 	}
 	clear(d.cache)
+	d.globalCount = 0
 	d.mu.Unlock()
 	for _, entry := range active {
 		_ = entry.listener.Close()
@@ -264,7 +298,7 @@ func (a *Agent) stopEgressDNS() {
 // authorizeEgressDNSQuery checks the live node journal, applied slot receipt,
 // execution owner, integrity fence, binding phase, and wall-clock deadline
 // before any guest DNS packet may invoke the root net-dns helper.
-func (a *Agent) authorizeEgressDNSQuery(slot int, birth string) (egressDNSAuth, bool) {
+func (a *Agent) authorizeEgressDNSQuery(ctx context.Context, slot int, birth string) (egressDNSAuth, bool) {
 	if slot < 1 || slot > 32767 || birth == "" {
 		return egressDNSAuth{}, false
 	}
@@ -273,16 +307,12 @@ func (a *Agent) authorizeEgressDNSQuery(slot int, birth string) (egressDNSAuth, 
 	if a.closed || a.selfFenced.Load() {
 		return egressDNSAuth{}, false
 	}
-	var raw []byte
-	if a.journal.db.QueryRow("SELECT value FROM authority WHERE key=?", "egressSlot:"+strconv.Itoa(slot)).Scan(&raw) != nil {
+	binding, ok := a.journal.cachedEgressSlot(ctx, slot)
+	if !ok || binding.Receipt.Birth != birth {
 		return egressDNSAuth{}, false
 	}
-	var binding egressSlotBinding
-	if strictPersisted(raw, &binding) != nil || binding.Version != 1 || binding.Receipt.Validate() != nil || binding.Receipt.Birth != birth {
-		return egressDNSAuth{}, false
-	}
-	instance, phase, err := a.journal.cachedInstance(binding.SandboxID)
-	if err != nil || instance.Owner != binding.Owner || instance.Egress.Digest != binding.Receipt.PolicyDigest || (len(instance.Egress.Domains) == 0 && !instance.Egress.HasBroker()) {
+	instance, phase, err := a.journal.cachedInstance(ctx, binding.SandboxID)
+	if err != nil || instance.ID != binding.SandboxID || instance.Owner != binding.Owner || instance.Egress.Digest != binding.Receipt.PolicyDigest || (len(instance.Egress.Domains) == 0 && !instance.Egress.HasBroker()) {
 		return egressDNSAuth{}, false
 	}
 	auth := egressDNSAuth{id: instance.ID, owner: instance.Owner.NodeID, receipt: binding.Receipt}
@@ -328,15 +358,15 @@ func (a *Agent) authorizeEgressDNSQuery(slot int, birth string) (egressDNSAuth, 
 	}, true
 }
 
-func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, helper string, wire []byte, tcp bool, attached ...*dnsAuditIdentity) ([]byte, error) {
+func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, helper string, wire []byte, tcp bool, attached ...*egressDNSBinding) ([]byte, error) {
 	d := a.egressDNS
 	if d == nil {
 		reply, _ := egressdns.BuildErrorReplyFromWire(wire, tcp, dnsmessage.RCodeServerFailure)
 		return reply, nil
 	}
-	auth, ok := a.authorizeEgressDNSQuery(slot, birth)
+	auth, ok := a.authorizeEgressDNSQuery(qctx, slot, birth)
 	if ok {
-		return a.handleAuthorizedDNSQuery(qctx, slot, helper, auth, wire, tcp)
+		return a.handleAuthorizedDNSQuery(qctx, slot, helper, auth, wire, tcp, attached...)
 	}
 	identity := a.dnsIdentity(auth.id, auth.owner, slot, auth.receipt)
 	if auth.id == "" {
@@ -346,7 +376,7 @@ func (a *Agent) handleEgressDNSQuery(qctx context.Context, slot int, birth, help
 		if entry := d.listeners[birth]; entry != nil && entry.slot == slot {
 			identity = entry.audit
 		} else if len(attached) != 0 {
-			identity = *attached[0]
+			identity = attached[0].audit
 		}
 		d.mu.Unlock()
 	}
@@ -365,7 +395,7 @@ func dnsRefusedReply(q egressdns.Query, wire []byte, code dnsmessage.RCode) ([]b
 	return egressdns.BuildEmptyReply(q, code, false)
 }
 
-func (a *Agent) handleAuthorizedDNSQuery(qctx context.Context, slot int, helper string, auth egressDNSAuth, wire []byte, tcp bool) ([]byte, error) {
+func (a *Agent) handleAuthorizedDNSQuery(qctx context.Context, slot int, helper string, auth egressDNSAuth, wire []byte, tcp bool, attached ...*egressDNSBinding) ([]byte, error) {
 	d := a.egressDNS
 	identity := a.dnsIdentity(auth.id, auth.owner, slot, auth.receipt)
 	q, parseErr := egressdns.ParseQuery(wire, tcp)
@@ -424,10 +454,6 @@ func (a *Agent) handleAuthorizedDNSQuery(qctx context.Context, slot int, helper 
 		rd:           q.RecursionDesired,
 		tcp:          tcp,
 	}
-	now := a.wallTime()
-	if cached, expAt, hit := d.cacheLookup(cacheKey, now); hit && len(cached) >= 12 {
-		return clampDNSReplyTTL(cached, q.ID, expAt, now), nil
-	}
 	// Coalesce cold queries to avoid stampeding slotLock. Each waiting guest
 	// query still receives and records the same refusal independently.
 	finish := func(resp firecracker.DomainDNSResponse, err error, shared bool) ([]byte, error) {
@@ -455,8 +481,25 @@ func (a *Agent) handleAuthorizedDNSQuery(qctx context.Context, slot int, helper 
 		}
 		return resp.Reply, nil
 	}
+	now := a.wallTime()
 	d.mu.Lock()
-	if follower := d.inflight[cacheKey]; follower != nil {
+	binding := d.listeners[cacheKey.birth]
+	if len(attached) != 0 {
+		binding = attached[0]
+	}
+	active := d.activeBindingLocked(binding, slot, auth)
+	if active {
+		if entry, hit := d.cacheLookupLocked(cacheKey, now); hit {
+			d.mu.Unlock()
+			exp := entry.expiresAt
+			if auth.expiresAt.Before(exp) {
+				exp = auth.expiresAt
+			}
+			return clampDNSReplyTTL(entry.reply, q.ID, exp, now), nil
+		}
+	}
+	inflightKey := egressDNSInflightKey{query: cacheKey, binding: binding}
+	if follower := d.inflight[inflightKey]; follower != nil {
 		d.mu.Unlock()
 		select {
 		case <-follower.done:
@@ -466,7 +509,7 @@ func (a *Agent) handleAuthorizedDNSQuery(qctx context.Context, slot int, helper 
 		}
 	}
 	leader := &egressDNSInflight{done: make(chan struct{})}
-	d.inflight[cacheKey] = leader
+	d.inflight[inflightKey] = leader
 	d.mu.Unlock()
 	req := firecracker.DomainDNSRequest{
 		Version:         1,
@@ -476,18 +519,25 @@ func (a *Agent) handleAuthorizedDNSQuery(qctx context.Context, slot int, helper 
 		TCP:             tcp,
 	}
 	resp, err := d.query(a.cfg.Worker.HelperContext(callCtx), helper, auth.id, slot, req)
+	cacheable := active && err == nil && resp.RCode == 0 && !resp.LeaseExpiresAt.IsZero()
+	var completedAt time.Time
+	if cacheable {
+		completedAt = a.wallTime()
+	}
 	leader.resp, leader.err = resp, err
 	d.mu.Lock()
-	delete(d.inflight, cacheKey)
+	// Detach may have removed this binding, or a policy update may have
+	// changed its receipt while the helper was resolving upstream.
+	if cacheable && d.activeBindingLocked(binding, slot, auth) {
+		d.cacheStoreLocked(cacheKey, resp.Reply, resp.LeaseExpiresAt, auth.expiresAt, completedAt)
+	}
+	delete(d.inflight, inflightKey)
 	d.mu.Unlock()
 	close(leader.done)
 	if errors.Is(err, firecracker.ErrNetworkIntegrity) {
 		a.mu.Lock()
 		_ = a.fenceEgressIntegrityLocked(auth.id)
 		a.mu.Unlock()
-	}
-	if err == nil && resp.RCode == 0 && !resp.LeaseExpiresAt.IsZero() && len(resp.Reply) >= 12 {
-		d.cacheStore(cacheKey, resp.Reply, resp.LeaseExpiresAt, auth.expiresAt, a.wallTime())
 	}
 	return finish(resp, err, false)
 }
@@ -540,9 +590,12 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 	}
 	a.mu.Lock()
 	closed := a.closed || a.selfFenced.Load()
-	instance, phase, readErr := a.journal.cachedInstance(id)
+	instance, phase, readErr := a.journal.cachedInstance(ctx, id)
 	fenced := a.egressIntegrityFencedLocked(id)
 	a.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if closed {
 		return ErrClosed
 	}
@@ -562,7 +615,7 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 		return ErrClosed
 	}
 	if existing, ok := d.listeners[receipt.Birth]; ok && existing.id == id && existing.slot == slot {
-		existing.audit = a.dnsIdentity(id, instance.Owner.NodeID, slot, receipt)
+		d.updateBindingAuditLocked(existing, a.dnsIdentity(id, instance.Owner.NodeID, slot, receipt))
 		d.mu.Unlock()
 		return nil
 	}
@@ -593,7 +646,7 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 		audit: a.dnsIdentity(id, instance.Owner.NodeID, slot, receipt),
 	}
 	ln, err := listenFn(slot, func(qctx context.Context, wire []byte, tcp bool) ([]byte, error) {
-		return a.handleEgressDNSQuery(qctx, slot, birth, helper, wire, tcp, &binding.audit)
+		return a.handleEgressDNSQuery(qctx, slot, birth, helper, wire, tcp, binding)
 	})
 	if err != nil {
 		return err
@@ -610,7 +663,7 @@ func (a *Agent) attachEgressDNS(ctx context.Context, helper, id string, slot int
 	if existing, ok := d.listeners[birth]; ok {
 		same := existing.id == id && existing.slot == slot
 		if same && existing.audit.generation < receipt.Generation {
-			existing.audit = binding.audit
+			d.updateBindingAuditLocked(existing, binding.audit)
 		}
 		d.mu.Unlock()
 		a.mu.Unlock()

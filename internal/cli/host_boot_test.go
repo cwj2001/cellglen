@@ -75,6 +75,73 @@ func TestHostBootVerifyRunsAsNodeAndFailsBeforeServe(t *testing.T) {
 	run(1, "does not match")
 }
 
+func TestHostBootVerifyDefaultCgroupPlacement(t *testing.T) {
+	const (
+		uid       = 2050
+		hierarchy = "/sys/fs/cgroup"
+		workloads = hierarchy + "/workloads"
+		leaf      = workloads + "/vmm-default"
+	)
+	hostErr := errors.New("host verification reached")
+	for _, tc := range []struct {
+		name, root, subtree, membership, mismatch string
+		explicit                                  bool
+	}{
+		{name: "hierarchy-root-mismatch", root: hierarchy, subtree: "cpu memory\n", membership: "/node", mismatch: hierarchy},
+		{name: "hierarchy-root-compatible", root: hierarchy, subtree: "cpu memory\n", membership: "/"},
+		{name: "non-delegating-mismatch", root: workloads, subtree: "\n", membership: "/workloads/node", mismatch: workloads},
+		{name: "non-delegating-compatible", root: workloads, subtree: "\n", membership: "/workloads"},
+		{name: "delegated-mismatch", root: workloads, subtree: "cpu memory\n", membership: "/workloads", mismatch: leaf},
+		{name: "delegated-compatible", root: workloads, subtree: "cpu memory\n", membership: "/workloads/vmm-default"},
+		{name: "explicit-runtimeCPU", root: workloads, explicit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := `{"worker": {}, "nodeResources": {}}`
+			if tc.explicit {
+				config = `{"worker": {}, "nodeResources": {"runtimeCPU": {"root": ` + strconv.Quote(tc.root) + `}}}`
+			}
+			env := hostEnv{
+				geteuid: func() int { return uid },
+				readBootPolicy: func(string) (firecracker.JailConfig, error) {
+					return firecracker.JailConfig{NodeUID: uid, CgroupRoot: tc.root}, nil
+				},
+				readSafeFile: func(string, hostFileRules) ([]byte, error) { return []byte(config), nil },
+				verifyBoot:   func(firecracker.JailConfig, int, string) error { return hostErr },
+				readFile: func(p string) ([]byte, error) {
+					if tc.explicit {
+						t.Fatalf("explicit runtimeCPU unexpectedly checked the default placement: %s", p)
+					}
+					switch p {
+					case "/proc/self/cgroup":
+						return []byte("0::" + tc.membership + "\n"), nil
+					case filepath.Join(tc.root, "cgroup.type"):
+						if tc.root == hierarchy {
+							return nil, os.ErrNotExist
+						}
+						return []byte("domain\n"), nil
+					case filepath.Join(tc.root, "cgroup.subtree_control"):
+						return []byte(tc.subtree), nil
+					default:
+						t.Fatalf("unexpected placement probe: %s", p)
+						return nil, os.ErrNotExist
+					}
+				},
+			}
+			err := executeHostBootVerify("/etc/node-vmm/node.json", env)
+			if tc.mismatch == "" {
+				if !errors.Is(err, hostErr) {
+					t.Fatalf("boot-verify did not reach host checks: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), strconv.Quote(tc.mismatch)) ||
+				!strings.Contains(err.Error(), "configure nodeResources.runtimeCPU") {
+				t.Fatalf("boot-verify did not reject default placement %s: %v", tc.mismatch, err)
+			}
+		})
+	}
+}
+
 func testNodeBootConfigSize(t *testing.T, dir string, env hostEnv, fs *fakeHostFS) {
 	t.Helper()
 	jail, err := firecracker.DecodeJailConfig(fs.files[filepath.Join(dir, "config", "vmm-helper.json")])

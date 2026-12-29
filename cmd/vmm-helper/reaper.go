@@ -30,7 +30,8 @@ type pidfdReaper struct {
 	byFD      map[int]detachedChild
 	closeOnce sync.Once
 
-	done chan struct{}
+	done  chan struct{}
+	fatal chan error
 }
 
 // Keep the original serial file, never look it up by reusable sandbox ID.
@@ -87,6 +88,7 @@ func newPidfdReaper() (*pidfdReaper, error) {
 		wakefd: wakefd,
 		byFD:   make(map[int]detachedChild),
 		done:   make(chan struct{}),
+		fatal:  make(chan error, 1),
 	}
 	go r.loop()
 	return r, nil
@@ -101,8 +103,15 @@ func (r *pidfdReaper) watch(child detachedChild) {
 		child.close()
 		return
 	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		child.close()
+		return
+	}
 	pfd, err := unix.PidfdOpen(child.pid, unix.PIDFD_NONBLOCK)
 	if err != nil {
+		r.mu.Unlock()
 		if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.EINVAL) {
 			// Child may already be reaped or invalid; try one non-blocking reap just in case.
 			if !child.wait(unix.WNOHANG) {
@@ -113,13 +122,6 @@ func (r *pidfdReaper) watch(child detachedChild) {
 		// Transient resource error (e.g. EMFILE/ENFILE/ENOSYS): fall back to
 		// targeted blocking reap so this child never lingers as a zombie.
 		go child.wait(0)
-		return
-	}
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		_ = unix.Close(pfd)
-		child.close()
 		return
 	}
 	r.byFD[pfd] = child
@@ -147,12 +149,12 @@ func (r *pidfdReaper) loop() {
 			if errors.Is(err, unix.EINTR) {
 				continue
 			}
+			// A broken epoll instance cannot supervise new launches. Let
+			// Close retire the watches, not one blocking waiter per VM.
 			r.mu.Lock()
-			r.closed = true
-			for pfd, child := range r.byFD {
-				child.close()
-				_ = unix.Close(pfd)
-				delete(r.byFD, pfd)
+			if !r.closed {
+				r.closed = true
+				r.fatal <- err
 			}
 			r.mu.Unlock()
 			return
@@ -178,17 +180,17 @@ func (r *pidfdReaper) loop() {
 func (r *pidfdReaper) reapFD(pfd int) {
 	r.mu.Lock()
 	child, ok := r.byFD[pfd]
-	r.mu.Unlock()
-	if !ok || !child.wait(unix.WNOHANG) {
-		return
-	}
-	r.mu.Lock()
-	if _, still := r.byFD[pfd]; still {
+	if ok {
 		delete(r.byFD, pfd)
 		_ = unix.EpollCtl(r.epfd, unix.EPOLL_CTL_DEL, pfd, nil)
 		_ = unix.Close(pfd)
 	}
 	r.mu.Unlock()
+	// Never leave a spuriously readable, level-triggered pidfd armed.
+	// Only this child transfers ownership of its wait status and serial FD.
+	if ok && !child.wait(unix.WNOHANG) {
+		go child.wait(0)
+	}
 }
 
 // Close stops the reaper loop and closes all tracked pidfds without signaling

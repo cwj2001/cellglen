@@ -356,7 +356,7 @@ func TestDynamicBrokerPoolRetiredOnRevocation(t *testing.T) {
 			const slot, birth = 1, "pool-birth"
 			mustOK(t, a.BindEgressReceipt(i.ID, slot, domainTestReceipt(birth, i.Egress.Digest)))
 			authorize := func(ctx context.Context) (egressbroker.AuthGrant, error) {
-				return a.authorizeEgressBroker(ctx, slot, birth, true)
+				return a.authorizeEgressBroker(ctx, slot, birth, true, nil)
 			}
 			handler := a.egressBroker.broker.HandlerForSlot(authorize)
 			for range 2 {

@@ -1,6 +1,7 @@
 package fctemplate
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -109,6 +110,34 @@ func TestBuilderVMID(t *testing.T) {
 		if IsBuilderVMID(id) {
 			t.Fatalf("not a builder ID: %q", id)
 		}
+	}
+}
+
+func TestBuildSerialFUSEMarkerBeforeFailureTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "serial.log")
+	// Split the early marker across reads and follow it with enough output to
+	// exclude it from the error diagnostics, even without newlines.
+	raw := strings.Repeat("x", (32<<10)-2) + "fuse" + strings.Repeat("y", 1<<20) + "\nlast diagnostic\n"
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	found, err := buildSerialHasFUSE(path)
+	if err != nil || !found {
+		t.Fatalf("lost early FUSE boot evidence: found=%v err=%v", found, err)
+	}
+	var stderr bytes.Buffer
+	if err := copyBuildSerialTail(&stderr, path); err != nil {
+		t.Fatal(err)
+	}
+	if want := raw[len(raw)-(256<<10):]; !bytes.Equal(stderr.Bytes(), []byte(want)) {
+		t.Fatalf("error diagnostics did not retain the final 256 KiB: got %d bytes", stderr.Len())
+	}
+	if err := os.WriteFile(path, []byte(strings.Replace(raw, "fuse", "fusi", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	found, err = buildSerialHasFUSE(path)
+	if err != nil || found {
+		t.Fatalf("reported nonexistent FUSE boot evidence: found=%v err=%v", found, err)
 	}
 }
 

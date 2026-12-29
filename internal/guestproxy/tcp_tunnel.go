@@ -220,10 +220,14 @@ type TCPTunnelOptions struct {
 	OnClose               func(TCPTunnelStats)             // Once per attempt, after cleanup, including refusals.
 }
 
+// ErrUpgradeSetupTimeout is distinct from revocation of the running stream.
+var ErrUpgradeSetupTimeout = errors.New("sandbox upgrade setup timed out")
+
 // ServeTCPTunnel consumes the request's private headers and owns the response,
 // including all pre-upgrade errors. ctx must cover the execution's whole lease.
 // A selection without an expected token is not authority to dial a guest.
 func ServeTCPTunnel(ctx context.Context, w http.ResponseWriter, r *http.Request, opts TCPTunnelOptions) (stats TCPTunnelStats, err error) {
+	setup, _ := ctx.Value(tcpTunnelSetupKey{}).(tcpTunnelSetup)
 	start := time.Now()
 	defer func() {
 		stats.Duration = time.Since(start)
@@ -231,7 +235,13 @@ func ServeTCPTunnel(ctx context.Context, w http.ResponseWriter, r *http.Request,
 			opts.OnClose(stats)
 		}
 	}()
+	timedOut := func() bool { return setup.timedOut != nil && setup.timedOut() }
 	refuse := func(reason TCPTunnelCloseReason, problem *Error) (TCPTunnelStats, error) {
+		var cause error = problem
+		if timedOut() {
+			problem = &Error{http.StatusGatewayTimeout, ErrUpgradeSetupTimeout.Error()}
+			reason, cause = TCPTunnelCloseDialError, ErrUpgradeSetupTimeout
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		if r != nil && r.ProtoMajor == 1 {
@@ -246,7 +256,7 @@ func ServeTCPTunnel(ctx context.Context, w http.ResponseWriter, r *http.Request,
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		w.WriteHeader(problem.Status)
 		_, _ = w.Write(body)
-		return TCPTunnelStats{CloseReason: reason}, problem
+		return TCPTunnelStats{CloseReason: reason}, cause
 	}
 	req, problem := ValidateTCPTunnelRequest(r, opts.Policy)
 	if problem != nil {
@@ -265,7 +275,7 @@ func ServeTCPTunnel(ctx context.Context, w http.ResponseWriter, r *http.Request,
 	unavailable := func() (TCPTunnelStats, error) {
 		return refuse(TCPTunnelCloseRevoked, &Error{http.StatusServiceUnavailable, "sandbox tunnel revoked"})
 	}
-	if revoked() {
+	if timedOut() || revoked() {
 		return unavailable()
 	}
 	acquire := opts.AcquirePermit
@@ -278,16 +288,16 @@ func ServeTCPTunnel(ctx context.Context, w http.ResponseWriter, r *http.Request,
 			return refuse(TCPTunnelCloseRejected, &Error{http.StatusServiceUnavailable, "sandbox tunnel capacity exhausted"})
 		}
 		defer sync.OnceFunc(release)()
-		if revoked() {
+		if timedOut() || revoked() {
 			return unavailable()
 		}
 	}
 
 	address := net.JoinHostPort(peer.String(), strconv.Itoa(int(req.TCPPort)))
-	guest, err := opts.dial(ctx, caller, address)
-	if revoked() {
+	guest, err := opts.dial(ctx, caller, address, setup.timeout)
+	if timedOut() || revoked() {
 		if guest != nil {
-			interruptConn(guest, true)
+			interruptConn(guest, revoked())
 		}
 		return unavailable()
 	}
@@ -296,19 +306,29 @@ func ServeTCPTunnel(ctx context.Context, w http.ResponseWriter, r *http.Request,
 	}
 	client, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
+		if errors.Is(err, errUpgradeHijackRevoked) {
+			// The writer already took and closed the downstream socket.
+			interruptConn(guest, true)
+			return TCPTunnelStats{CloseReason: TCPTunnelCloseRevoked}, ErrLocalTCPTunnelHandled
+		}
 		interruptConn(guest, false)
 		return refuse(TCPTunnelCloseClientError, &Error{http.StatusBadGateway, "sandbox tunnel hijack failed"})
 	}
 	// From here on, even failures belong to the sockets, never to w.
+	if setup.onEstablished != nil && !setup.onEstablished() {
+		interruptConn(client, false)
+		interruptConn(guest, false)
+		return TCPTunnelStats{CloseReason: TCPTunnelCloseClientError}, ErrUpgradeSetupTimeout
+	}
 	if revoked() {
 		interruptConn(client, true)
 		interruptConn(guest, true)
-		return TCPTunnelStats{CloseReason: TCPTunnelCloseRevoked}, context.Canceled
+		return TCPTunnelStats{CloseReason: TCPTunnelCloseRevoked}, ErrLocalTCPTunnelHandled
 	}
 	return opts.forward(ctx, caller, client, guest, rw)
 }
 
-func (opts *TCPTunnelOptions) dial(ctx, caller context.Context, address string) (net.Conn, error) {
+func (opts *TCPTunnelOptions) dial(ctx, caller context.Context, address string, setupTimeout context.Context) (net.Conn, error) {
 	timeout := opts.DialTimeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
@@ -319,6 +339,10 @@ func (opts *TCPTunnelOptions) dial(ctx, caller context.Context, address string) 
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if setupTimeout != nil {
+		stopSetup := context.AfterFunc(setupTimeout, cancel)
+		defer stopSetup()
+	}
 	joined := make(chan struct{})
 	stop := context.AfterFunc(caller, func() {
 		cancel()

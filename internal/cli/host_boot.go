@@ -47,5 +47,10 @@ func executeHostBootVerify(configPath string, env hostEnv) error {
 	if !matchesHelperAuthority(&config.Worker, &config.NodeResources, jail) {
 		return errors.New("service configuration does not match installed helper policy")
 	}
+	if config.NodeResources.RuntimeCPU == nil {
+		if err := worker.CheckFirecrackerDefaultPlacement(jail.CgroupRoot, env.readFile); err != nil {
+			return err
+		}
+	}
 	return env.verifyBoot(jail, uid, env.bootConfigPath())
 }

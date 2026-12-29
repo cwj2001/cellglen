@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -16,7 +17,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
-// All fields are protected by Agent.mu. queued includes reservations awaiting
+// Agent.mu protects admission. queued includes reservations awaiting
 // COMMIT and workers awaiting a physical slot, not just the linked FIFO.
 type startupQueue struct {
 	queuedResources
@@ -25,7 +26,7 @@ type startupQueue struct {
 	fifo        list.List
 	workers     int
 	limit       int
-	waiters     int
+	waiters     atomic.Int32 // cancelled waiters leave without re-entering admission
 	maxWaiters  int
 	waitTimeout time.Duration
 }

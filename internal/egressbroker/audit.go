@@ -11,24 +11,34 @@ const (
 	MaxAuditReasonBytes = 64
 )
 
+// AuditIdentity identifies the exact applied slot receipt observed at authorization.
+type AuditIdentity struct {
+	Birth        string
+	ReceiptGen   uint32
+	Slot         int
+	BootID       string
+	PolicyDigest string
+}
+
 // AuditEvent is a bounded, strictly non-secret broker observation.
 // It NEVER contains secret bytes, secretFile paths, placeholder values,
 // Authorization/header values, query parameters, or request/response bodies.
 type AuditEvent struct {
-	Timestamp      time.Time `json:"timestamp"`
-	SandboxID      string    `json:"sandboxID"`
-	NodeID         string    `json:"nodeID,omitempty"`
-	Generation     uint64    `json:"generation"`
-	Route          string    `json:"route,omitempty"`
-	RuleID         string    `json:"ruleID,omitempty"`
-	Host           string    `json:"host,omitempty"`
-	Port           uint16    `json:"port,omitempty"`
-	Method         string    `json:"method,omitempty"`
-	Path           string    `json:"path,omitempty"`
-	Status         int       `json:"status,omitempty"`
-	UpstreamStatus int       `json:"upstreamStatus,omitempty"`
-	Verdict        string    `json:"verdict"`
-	Reason         string    `json:"reason,omitempty"`
+	AuditIdentity  AuditIdentity `json:"-"`
+	Timestamp      time.Time     `json:"timestamp"`
+	SandboxID      string        `json:"sandboxID"`
+	NodeID         string        `json:"nodeID,omitempty"`
+	Generation     uint64        `json:"generation"`
+	Route          string        `json:"route,omitempty"`
+	RuleID         string        `json:"ruleID,omitempty"`
+	Host           string        `json:"host,omitempty"`
+	Port           uint16        `json:"port,omitempty"`
+	Method         string        `json:"method,omitempty"`
+	Path           string        `json:"path,omitempty"`
+	Status         int           `json:"status,omitempty"`
+	UpstreamStatus int           `json:"upstreamStatus,omitempty"`
+	Verdict        string        `json:"verdict"`
+	Reason         string        `json:"reason,omitempty"`
 }
 
 // SanitizeAuditPath strips any query/fragment, restricts to printable ASCII,

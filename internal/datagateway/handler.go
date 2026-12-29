@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
+
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -69,6 +71,66 @@ var sharedProxy = httputil.ReverseProxy{
 	ErrorHandler:   proxyErrorHandler,
 }
 
+const upgradeSetupTimeout = 10 * time.Second
+
+var errUpgradeSetupTimeout = guestproxy.ErrUpgradeSetupTimeout
+
+const (
+	setupPending int32 = iota
+	setupEstablished
+	setupTimedOut
+)
+
+// Only setup work subscribes to expired. The request and the established
+// stream keep their own cancellation and never observe setup timeout.
+type setupDeadlineGate struct {
+	state   atomic.Int32
+	timer   *time.Timer
+	expired context.Context
+
+	finishRoundTrip context.CancelFunc // owned by the ServeHTTP goroutine
+}
+
+func newSetupDeadlineGate() *setupDeadlineGate {
+	expired, expire := context.WithCancel(context.Background())
+	gate := &setupDeadlineGate{expired: expired}
+	gate.timer = time.AfterFunc(upgradeSetupTimeout, func() {
+		if gate.state.CompareAndSwap(setupPending, setupTimedOut) {
+			expire()
+		}
+	})
+	return gate
+}
+
+func (g *setupDeadlineGate) timedOut() bool { return g.state.Load() == setupTimedOut }
+
+func (g *setupDeadlineGate) tryEstablish() bool {
+	if !g.state.CompareAndSwap(setupPending, setupEstablished) {
+		return false
+	}
+	g.timer.Stop()
+	return true
+}
+
+func (g *setupDeadlineGate) link(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(g.expired, cancel)
+	if g.timedOut() {
+		cancel()
+	}
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (g *setupDeadlineGate) finish() {
+	g.timer.Stop()
+	if g.finishRoundTrip != nil {
+		g.finishRoundTrip()
+	}
+}
+
 type proxyStateKey struct{}
 
 // Transport goroutines can retain the outbound context after ServeHTTP returns.
@@ -81,6 +143,7 @@ type proxyState struct {
 	transport     http.RoundTripper
 	binding       guestproxy.OutboundBinding
 	forwardErrors *atomic.Uint64
+	setup         *setupDeadlineGate
 }
 
 func (s *proxyState) Value(key any) any {
@@ -198,13 +261,14 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	var releaseTunnel func()
 	if tcp {
-		release, ok := h.tunnels.Acquire()
+		releaseTunnel, ok = h.tunnels.Acquire()
 		if !ok {
 			reject(w, http.StatusServiceUnavailable, "sandbox tunnel capacity exhausted")
 			return
 		}
-		defer release()
+		defer releaseTunnel() // Also covers failures before BindStreamIO.
 		// Pin a Host selection for the same final check on both kinds of node.
 		r.Header.Set("E2b-Sandbox-Id", selection.ID)
 		r.Header.Set("E2b-Sandbox-Port", strconv.Itoa(selection.GuestPort))
@@ -215,6 +279,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r, finishStream := guestproxy.BindStreamIO(w, r)
 	defer func() {
+		if tcp {
+			// Acquire returns a OnceFunc. I/O is over; node cleanup may wait for admission.
+			releaseTunnel()
+		}
 		finishStream()
 		streamFinished = true
 	}()
@@ -238,7 +306,32 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else if r.Method == http.MethodGet && selection.GuestPort == core.EnvdPort && selection.Path == "/health" {
 		targetCtx = guestproxy.WithEnvdHealthProbe(targetCtx)
 	}
-	target, transport, err := node.DataTarget(targetCtx, selection.ID, selection.Token, selection.GuestPort)
+	var forwardErrors *atomic.Uint64
+	if h.metrics != nil {
+		i := forwardHTTP
+		if tcp {
+			i = forwardHTTPUpgrade
+		}
+		forwardErrors = &h.metrics.forward[i]
+	}
+	var setup *setupDeadlineGate
+	if selection.WebSocket || tcp {
+		setup = newSetupDeadlineGate()
+		defer setup.finish()
+	}
+	target, transport, err := func() (url.URL, http.RoundTripper, error) {
+		if setup == nil {
+			return node.DataTarget(targetCtx, selection.ID, selection.Token, selection.GuestPort)
+		}
+		targetLookupCtx, cancelLookup := setup.link(targetCtx)
+		defer cancelLookup()
+		return node.DataTarget(targetLookupCtx, selection.ID, selection.Token, selection.GuestPort)
+	}()
+	if setup != nil && setup.timedOut() {
+		state := &proxyState{Context: targetCtx, forwardErrors: forwardErrors}
+		proxyErrorHandler(w, r.WithContext(state), errUpgradeSetupTimeout)
+		return
+	}
 	if err != nil {
 		guestproxy.PrepareStreamResponse(r.Context(), w, nil)
 		targetError(w, err, selection.GuestPort)
@@ -268,13 +361,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	state := &proxyState{
 		Context: targetCtx, w: w, in: r,
 		target: target, transport: transport, binding: guestproxy.NewOutboundBinding(validated),
-	}
-	if h.metrics != nil {
-		i := forwardHTTP
-		if tcp {
-			i = forwardHTTPUpgrade
-		}
-		state.forwardErrors = &h.metrics.forward[i]
+		forwardErrors: forwardErrors, setup: setup,
 	}
 	sharedProxy.ServeHTTP(w, r.WithContext(state))
 	completed = true
@@ -350,9 +437,25 @@ type proxyDispatchTransport struct{}
 
 func (proxyDispatchTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	state := r.Context().Value(proxyStateKey{}).(*proxyState)
-	resp, err := state.transport.RoundTrip(r)
+	out := r
+	if setup := state.setup; setup != nil {
+		if state.target.Path != "" || !state.binding.Request().IsTCPTunnel() {
+			return state.roundTripUpgrade(r)
+		}
+		// The local transport rechecks admission before hijacking. Keep
+		// those reads cancellable without expiring its stream registration.
+		lookupCtx, cancel := setup.link(r.Context())
+		defer cancel()
+		out = r.WithContext(guestproxy.WithTCPTunnelSetup(r.Context(), lookupCtx, setup.timedOut, setup.tryEstablish))
+	}
+	resp, err := state.transport.RoundTrip(out)
 	if err != nil {
-		state.recordForwardError()
+		if !errors.Is(err, guestproxy.ErrLocalTCPTunnelHandled) {
+			if state.setup != nil && state.setup.timedOut() {
+				return nil, errUpgradeSetupTimeout
+			}
+			state.recordForwardError()
+		}
 	} else if resp != nil && resp.Request == nil {
 		resp.Request = r
 	}
@@ -365,6 +468,69 @@ func (s *proxyState) recordForwardError() {
 	}
 }
 
+func (s *proxyState) roundTripUpgrade(r *http.Request) (*http.Response, error) {
+	setup := s.setup
+	ctx, cancelRT := setup.link(r.Context())
+	resp, err := s.transport.RoundTrip(r.WithContext(ctx))
+	if err == nil && resp.StatusCode == http.StatusSwitchingProtocols {
+		err = validateUpgradeResponse(resp, s.binding.Request())
+		if err == nil && setup.tryEstablish() {
+			// Keep the transport request alive until ReverseProxy is done
+			// with the tunnel. The proxy receives the unbounded request.
+			setup.finishRoundTrip = cancelRT
+			resp.Request = r
+			return resp, nil
+		}
+	}
+	if err != nil || setup.timedOut() {
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
+		cancelRT()
+		if setup.timedOut() {
+			return nil, errUpgradeSetupTimeout
+		}
+		s.recordForwardError()
+		return nil, err
+	}
+
+	// A refusal has an ordinary response body. Keep its setup timer live
+	// during copying and transfer context cleanup to the body's owner.
+	resp.Request = r
+	if resp.Body == nil {
+		resp.Body = http.NoBody
+	}
+	resp.Body = &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancelRT}
+	return resp, nil
+}
+
+func validateUpgradeResponse(response *http.Response, selection guestproxy.Request) error {
+	if _, ok := response.Body.(io.ReadWriteCloser); !ok {
+		return errors.New("non-writable protocol upgrade")
+	}
+	upgrade := response.Header.Get("Upgrade")
+	validConnection := httpguts.HeaderValuesContainsToken(response.Header["Connection"], "upgrade")
+	if selection.IsTCPTunnel() {
+		if !validConnection || !strings.EqualFold(upgrade, guestproxy.TCPTunnelUpgradeProtocol) ||
+			response.Header.Get(guestproxy.HeaderTCPTunnelVersion) != guestproxy.TCPTunnelProtocolVersion {
+			return errors.New("unexpected TCP upgrade")
+		}
+	} else if !validConnection || !selection.WebSocket || !strings.EqualFold(upgrade, "websocket") {
+		return errors.New("unexpected protocol upgrade")
+	}
+	return nil
+}
+
+type cancelOnCloseReadCloser struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnCloseReadCloser) Close() error {
+	defer b.cancel()
+	return b.ReadCloser.Close()
+}
+
 func modifyProxyResponse(response *http.Response) error {
 	state := response.Request.Context().Value(proxyStateKey{}).(*proxyState)
 	// Translate only the relay's suspension refusal, not guest conflicts.
@@ -373,6 +539,9 @@ func modifyProxyResponse(response *http.Response) error {
 		body, err := io.ReadAll(response.Body)
 		response.Body.Close()
 		if err != nil {
+			if state.setup != nil && state.setup.timedOut() {
+				return errUpgradeSetupTimeout
+			}
 			state.recordForwardError()
 			return err
 		}
@@ -383,21 +552,15 @@ func modifyProxyResponse(response *http.Response) error {
 		}
 	}
 	if response.StatusCode == http.StatusSwitchingProtocols {
-		if _, ok := response.Body.(io.ReadWriteCloser); !ok {
-			state.recordForwardError()
-			return errors.New("non-writable protocol upgrade")
-		}
 		selection := state.binding.Request()
-		upgrade := response.Header.Get("Upgrade")
-		if selection.IsTCPTunnel() {
-			if !strings.EqualFold(upgrade, guestproxy.TCPTunnelUpgradeProtocol) || response.Header.Get(guestproxy.HeaderTCPTunnelVersion) != guestproxy.TCPTunnelProtocolVersion {
+		if state.setup == nil {
+			if err := validateUpgradeResponse(response, selection); err != nil {
 				state.recordForwardError()
-				return errors.New("unexpected TCP upgrade")
+				return err
 			}
+		}
+		if selection.IsTCPTunnel() {
 			state.w.Header().Del("Connection")
-		} else if !selection.WebSocket || !strings.EqualFold(upgrade, "websocket") {
-			state.recordForwardError()
-			return errors.New("unexpected protocol upgrade")
 		}
 	}
 	// Only an accepted upgrade or successful forwarding on the pinned
@@ -415,10 +578,21 @@ func modifyProxyResponse(response *http.Response) error {
 }
 
 func proxyErrorHandler(w http.ResponseWriter, request *http.Request, err error) {
+	timedOut := errors.Is(err, errUpgradeSetupTimeout)
+	if timedOut {
+		request.Context().Value(proxyStateKey{}).(*proxyState).recordForwardError()
+	}
+	if errors.Is(err, guestproxy.ErrLocalTCPTunnelHandled) {
+		return
+	}
 	if request.Context().Err() != nil {
 		panic(http.ErrAbortHandler)
 	}
 	guestproxy.PrepareStreamResponse(request.Context(), w, nil)
+	if timedOut {
+		reject(w, http.StatusGatewayTimeout, errUpgradeSetupTimeout.Error())
+		return
+	}
 	var policy *guestproxy.Error
 	if errors.As(err, &policy) {
 		reject(w, policy.Status, policy.Message)

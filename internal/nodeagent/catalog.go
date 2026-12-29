@@ -117,8 +117,10 @@ func (a *Agent) readLocked(ctx context.Context, q command) response {
 	switch q.Operation {
 	case "instance":
 		if start := a.starts.byID[q.ID]; q.WaitReady && start != nil {
-			if problem := a.waitStartupLocked(ctx, start); problem != nil {
-				if problem == errDataStreamExpired {
+			problem := a.waitStartup(ctx, start)
+			a.mu.Lock()
+			if a.closed || problem != nil {
+				if !a.closed && problem == errDataStreamExpired {
 					return refused("expired")
 				}
 				return refused("startup_wait_unavailable")

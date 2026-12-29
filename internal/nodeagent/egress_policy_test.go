@@ -84,6 +84,12 @@ func TestEgressReceiptBindingRequiresBirthAndAcceptedPolicy(t *testing.T) {
 	if _, _, ok := h.agent.egressBindingForSlot(1, "another-birth"); ok {
 		t.Fatal("reused slot attributed to an old birth")
 	}
+	draining, cancel := context.WithCancel(t.Context())
+	cancel()
+	collector := &Agent{journal: h.agent.journal, lifeCtx: draining}
+	if id, digest, ok := collector.egressBindingForSlot(1, receipt.Birth); !ok || id != instance.ID || digest != receipt.PolicyDigest {
+		t.Fatal("NFLOG drain lost a valid binding after agent cancellation")
+	}
 	receipt.PolicyDigest = strings.Repeat("f", 64)
 	if h.agent.BindEgressReceipt(instance.ID, 1, receipt) == nil {
 		t.Fatal("foreign policy receipt bound to accepted instance")

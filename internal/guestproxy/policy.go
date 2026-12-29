@@ -39,6 +39,7 @@ func TargetSelection(ctx context.Context, id, token string, guestPort int) Reque
 	selected.pinPortCookieAuth(ctx)
 	if s, ok := ctx.Value(streamIOKey{}).(*streamIO); ok {
 		selected.tcp = s.tcp
+		selected.WebSocket = s.tcp == nil && HasUpgradeIntent(s.original)
 	}
 	if auth, ok := TCPSNIAuthFromContext(ctx); ok {
 		selected.tcpSNI = &auth

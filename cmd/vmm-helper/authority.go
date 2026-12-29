@@ -431,6 +431,7 @@ type state struct {
 	Index                   int                            `json:"slot"`
 	Proxy                   firecracker.RunIdentity        `json:"proxy"`
 	VMM                     firecracker.RunIdentity        `json:"vmm"`
+	SerialAppend            bool                           `json:"serialAppend,omitempty"`
 	Policy                  *egress.Captured               `json:"policy,omitempty"`
 	Restore                 bool                           `json:"restore,omitempty"`
 	AirGapped               bool                           `json:"airGapped,omitempty"`
@@ -1141,6 +1142,16 @@ func (h *authority) vmSocket(vm *os.File, name string) (*os.File, error) {
 }
 
 func (h *authority) placementFD(name string) (*os.File, error) {
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(int(h.cgroup.Fd()), &fs); err != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC {
+		return nil, errors.New("placement is not cgroup v2")
+	}
+	return h.openPlacement(name, 0)
+}
+
+const defaultCgroupLeaf = "vmm-default"
+
+func (h *authority) openPlacement(name string, owner uint32) (*os.File, error) {
 	if name == "" {
 		name = "."
 	}
@@ -1152,17 +1163,95 @@ func (h *authority) placementFD(name string) (*os.File, error) {
 			return nil, errors.New("invalid relative cgroup name")
 		}
 	}
-	f, err := beneath(h.cgroup, name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if name == "." {
+		kind, err := openPlacementEntry(h.cgroup, "cgroup.type", unix.O_PATH)
+		// The true hierarchy root has no cgroup.type and is exempt from
+		// the no-internal-process rule, even when distributing controllers.
+		if err != unix.ENOENT {
+			if err != nil {
+				return nil, err
+			}
+			kind.Close()
+			enabled, err := readPlacementControl(h.cgroup, "cgroup.subtree_control")
+			if err != nil {
+				return nil, err
+			}
+			if len(enabled) != 0 {
+				return h.openDefaultPlacement(owner)
+			}
+		}
+	}
+	return openPlacementEntry(h.cgroup, name, unix.O_RDONLY|unix.O_DIRECTORY)
+}
+
+func (h *authority) openDefaultPlacement(owner uint32) (_ *os.File, err error) {
+	// The shared leaf inherits the workload CPU and memory ceilings.
+	mkdirErr := unix.Mkdirat(int(h.cgroup.Fd()), defaultCgroupLeaf, 0755)
+	if mkdirErr != nil && mkdirErr != unix.EEXIST {
+		return nil, fmt.Errorf("create default placement cgroup: %w", mkdirErr)
+	}
+	leaf, err := openPlacementEntry(h.cgroup, defaultCgroupLeaf, unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
 		return nil, err
 	}
-	var fs unix.Statfs_t
-	if err = unix.Fstatfs(int(f.Fd()), &fs); err != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC {
-		f.Close()
-		return nil, errors.New("placement is not cgroup v2")
+	defer func() {
+		if err != nil {
+			leaf.Close()
+		}
+	}()
+	st, err := statFile(leaf)
+	if err != nil {
+		return nil, err
 	}
-	return f, nil
+	if st.Uid != owner || st.Mode&0022 != 0 {
+		return nil, fmt.Errorf("%s must be owned by UID %d and not writable by others", defaultCgroupLeaf, owner)
+	}
+	if mkdirErr == nil {
+		// A helper started with UMask=0077 must still publish a traversable leaf.
+		if err := unix.Fchmod(int(leaf.Fd()), 0755); err != nil {
+			return nil, fmt.Errorf("set default placement cgroup mode: %w", err)
+		}
+		return leaf, nil
+	}
+	kind, err := readPlacementControl(leaf, "cgroup.type")
+	if err != nil {
+		return nil, err
+	}
+	if string(kind) != "domain" {
+		return nil, fmt.Errorf("%s must be a domain cgroup", defaultCgroupLeaf)
+	}
+	enabled, err := readPlacementControl(leaf, "cgroup.subtree_control")
+	if err != nil {
+		return nil, err
+	}
+	if len(enabled) != 0 {
+		return nil, fmt.Errorf("%s must not delegate subtree controllers", defaultCgroupLeaf)
+	}
+	return leaf, nil
 }
+
+func readPlacementControl(dir *os.File, name string) ([]byte, error) {
+	control, err := openPlacementEntry(dir, name, unix.O_RDONLY|unix.O_NONBLOCK)
+	if err != nil {
+		return nil, err
+	}
+	defer control.Close()
+	b, err := io.ReadAll(io.LimitReader(control, 4096))
+	return bytes.TrimSpace(b), err
+}
+
+func openPlacementEntry(dir *os.File, name string, flags int) (*os.File, error) {
+	// Stay on the verified cgroup2 mount, including when reusing a leaf.
+	fd, err := unix.Openat2(int(dir.Fd()), name, &unix.OpenHow{
+		Flags:   uint64(flags | unix.O_CLOEXEC),
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
 func (h *authority) newVM(id string) (*os.File, error) {
 	if !identifier.MatchString(id) {
 		return nil, errors.New("invalid id")

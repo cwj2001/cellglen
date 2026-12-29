@@ -53,16 +53,13 @@ func (a *Agent) egressBindingForSlot(slot int, birth string) (sandboxID string, 
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	var raw []byte
-	if a.journal.reader().QueryRow("SELECT value FROM authority WHERE key=?", "egressSlot:"+strconv.Itoa(slot)).Scan(&raw) != nil {
+	ctx := context.WithoutCancel(a.lifeCtx) // NFLOG drains queued observations after agent cancellation.
+	binding, ok := a.journal.cachedEgressSlot(ctx, slot)
+	if !ok || binding.Receipt.Birth != birth {
 		return "", "", false
 	}
-	var binding egressSlotBinding
-	if strictPersisted(raw, &binding) != nil || binding.Version != 1 || binding.Receipt.Validate() != nil || binding.Receipt.Birth != birth {
-		return "", "", false
-	}
-	instance, phase, err := a.journal.instance(binding.SandboxID)
-	if err != nil || bindingTerminal(phase) || instance.Owner != binding.Owner || instance.Egress.Digest != binding.Receipt.PolicyDigest {
+	instance, phase, err := a.journal.cachedInstance(ctx, binding.SandboxID)
+	if err != nil || instance.ID != binding.SandboxID || bindingTerminal(phase) || instance.Owner != binding.Owner || instance.Egress.Digest != binding.Receipt.PolicyDigest {
 		return "", "", false
 	}
 	return instance.ID, instance.Egress.Digest, true

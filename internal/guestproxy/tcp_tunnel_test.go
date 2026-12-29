@@ -274,7 +274,13 @@ func TestTCPTunnelBeforeHijack(t *testing.T) {
 			case "dial timeout":
 				opts.DialTimeout = 30 * time.Millisecond
 			}
-			stats, err := ServeTCPTunnel(ctx, w, r, opts)
+			var writer http.ResponseWriter = w
+			if tc.name == "hijack failed" {
+				bound, finish := BindStreamIO(w, r)
+				defer finish()
+				writer = BindUpgradeWriter(bound.Context(), w)
+			}
+			stats, err := ServeTCPTunnel(ctx, writer, r, opts)
 			if err == nil || stats.CloseReason != tc.reason || stats != observed || closed != 1 || acquired != tc.permits || released != acquired || dials != tc.dials {
 				t.Fatalf("stats=%+v error=%v observed=%+v closes=%d permits=%d/%d dials=%d", stats, err, observed, closed, acquired, released, dials)
 			}
@@ -288,6 +294,61 @@ func TestTCPTunnelBeforeHijack(t *testing.T) {
 			}
 			if peer != nil {
 				tcpTestEOF(t, peer)
+			}
+		})
+	}
+}
+
+func TestTCPTunnelSetupExpiryAroundHijack(t *testing.T) {
+	for _, point := range []string{"during dial", "before hijack", "during hijack"} {
+		t.Run(point, func(t *testing.T) {
+			client, downstream := net.Pipe()
+			upstream, guest := net.Pipe()
+			defer client.Close()
+			defer downstream.Close()
+			defer upstream.Close()
+			defer guest.Close()
+			expired, expire := context.WithCancel(t.Context())
+			defer expire()
+			var attemptedHijack bool
+			w := &hijackWriter{ResponseRecorder: httptest.NewRecorder(), conn: downstream, onHijack: func() {
+				attemptedHijack = true
+				expire()
+			}}
+			limiter := NewTCPTunnelLimiter(1)
+			opts := TCPTunnelOptions{
+				Policy: tcpTestPolicy(8080), PeerIP: "127.0.0.1", Limiter: limiter,
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					switch point {
+					case "during dial":
+						expire()
+						select {
+						case <-ctx.Done():
+						case <-time.After(time.Second):
+							t.Error("setup expiry did not cancel the dial")
+						}
+						return nil, ctx.Err()
+					case "before hijack":
+						expire()
+					}
+					return upstream, nil
+				},
+			}
+			ctx := WithTCPTunnelSetup(t.Context(), expired, func() bool { return expired.Err() != nil }, func() bool { return expired.Err() == nil })
+			_, err := ServeTCPTunnel(ctx, w, tcpTestRequest(), opts)
+			if !errors.Is(err, ErrUpgradeSetupTimeout) || ctx.Err() != nil || limiter.Active() != 0 {
+				t.Fatalf("tunnel result %v, stream context %v, permits %d", err, ctx.Err(), limiter.Active())
+			}
+			if point == "during hijack" {
+				if !attemptedHijack || w.Body.Len() != 0 || len(w.Header()) != 0 {
+					t.Fatalf("timeout wrote HTTP after hijack: %v %q", w.Header(), w.Body)
+				}
+				tcpTestEOF(t, client)
+			} else if attemptedHijack || w.Code != http.StatusGatewayTimeout || !strings.Contains(w.Body.String(), `"code":504`) {
+				t.Fatalf("pre-hijack timeout: hijack=%t status=%d body=%q", attemptedHijack, w.Code, w.Body)
+			}
+			if point != "during dial" {
+				tcpTestEOF(t, guest)
 			}
 		})
 	}
@@ -333,6 +394,7 @@ func TestTCPTunnelHijackAndCopyFailures(t *testing.T) {
 		reason TCPTunnelCloseReason
 	}{
 		{"revoked at hijack", TCPTunnelCloseRevoked},
+		{"revoked during bound hijack", TCPTunnelCloseRevoked},
 		{"revoked while flushing", TCPTunnelCloseRevoked},
 		{"handshake write timeout", TCPTunnelCloseClientError},
 		{"no half-close", TCPTunnelCloseNormal},
@@ -347,8 +409,24 @@ func TestTCPTunnelHijackAndCopyFailures(t *testing.T) {
 			ctx, revoke := context.WithCancel(t.Context())
 			defer revoke()
 			w := &hijackWriter{ResponseRecorder: httptest.NewRecorder(), conn: downstream}
-			if tc.name == "revoked at hijack" {
+			var writer http.ResponseWriter = w
+			r := tcpTestRequest()
+			switch tc.name {
+			case "revoked at hijack":
 				w.onHijack = revoke
+			case "revoked during bound hijack":
+				bound, finish := BindStreamIO(w, r)
+				defer func() {
+					defer func() {
+						if got := recover(); got != http.ErrAbortHandler {
+							t.Errorf("finish after revocation panicked with %v, want ErrAbortHandler", got)
+						}
+					}()
+					finish()
+				}()
+				writer = BindUpgradeWriter(bound.Context(), w)
+				// The native hijacker succeeds, but revocation beats registration.
+				w.onHijack = func() { RevokeStreamIO(bound.Context()) }
 			}
 			if tc.name == "failed half-close" {
 				upstream = tcpTestFailedFIN{upstream}
@@ -360,10 +438,10 @@ func TestTCPTunnelHijackAndCopyFailures(t *testing.T) {
 			if tc.name == "handshake write timeout" {
 				opts.HandshakeWriteTimeout = 50 * time.Millisecond
 			}
-			done := make(chan TCPTunnelStats, 1)
+			done := make(chan tcpTestOutcome, 1)
 			go func() {
-				stats, _ := ServeTCPTunnel(ctx, w, tcpTestRequest(), opts)
-				done <- stats
+				stats, err := ServeTCPTunnel(ctx, writer, r, opts)
+				done <- tcpTestOutcome{stats: stats, err: err}
 			}()
 			_ = client.SetDeadline(time.Now().Add(time.Second))
 			switch tc.name {
@@ -392,7 +470,11 @@ func TestTCPTunnelHijackAndCopyFailures(t *testing.T) {
 					client.Close()
 				}
 			}
-			stats := tcpTestWait(t, done)
+			out := tcpTestWait(t, done)
+			if (tc.name == "revoked at hijack" || tc.name == "revoked during bound hijack") && !errors.Is(out.err, ErrLocalTCPTunnelHandled) {
+				t.Errorf("hijacked tunnel returned %v, want ErrLocalTCPTunnelHandled", out.err)
+			}
+			stats := out.stats
 			if stats.CloseReason != tc.reason || opts.Limiter.Active() != 0 || w.Body.Len() != 0 || len(w.Header()) != 0 {
 				t.Fatalf("stats=%+v active=%d HTTP after hijack: %v %s", stats, opts.Limiter.Active(), w.Header(), w.Body.String())
 			}

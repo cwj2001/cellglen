@@ -107,16 +107,11 @@ func (a *Agent) executeExpiryTask(ctx context.Context, q command) response {
 // traffic beats the expiry scan. Callers must resolve the target again on success.
 func (a *Agent) MaybeWakeForTraffic(ctx context.Context, selected guestproxy.Request, owner core.ExecutionOwner) (bool, *guestproxy.Error) {
 	// Authenticate each caller before joining a flight, not just its leader.
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return false, nil
-	}
-	i, phase, problem := a.trafficInstanceLocked(selected, owner)
-	a.mu.Unlock()
+	i, phase, problem := a.lockTrafficInstance(ctx, selected, owner)
 	if problem != nil {
 		return false, problem
 	}
+	a.mu.Unlock()
 	if !i.TrafficAutoResume() || ctx.Err() != nil || phase == "queued" || phase == "starting" || phase == "cancelling" || bindingTerminal(phase) {
 		return false, nil
 	}
@@ -204,7 +199,7 @@ func (a *Agent) autoPauseExtend(ctx context.Context, q command, expected core.In
 	// it before another relay can recheck the lease under a.mu.
 	a.scheduleExpiry(id, i.ExpiresAt)
 	a.extendDataStreamsLocked(id, i)
-	_, _, err = a.journal.cachedInstance(id)
+	_, _, err = a.journal.cachedInstance(ctx, id)
 	return true, err
 }
 
@@ -218,10 +213,8 @@ func (a *Agent) wakeForTraffic(ctx context.Context, selected guestproxy.Request,
 		defer release()
 	}
 	for ctx.Err() == nil {
-		a.mu.Lock()
-		i, phase, problem := a.trafficInstanceLocked(selected, owner)
+		i, phase, problem := a.lockTrafficInstance(ctx, selected, owner)
 		if problem != nil {
-			a.mu.Unlock()
 			return problem
 		}
 		if !i.TrafficAutoResume() || a.closed || a.selfFenced.Load() || a.egressIntegrityFencedLocked(id) {

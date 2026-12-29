@@ -379,6 +379,21 @@ func TestDaemonNodePingRequiresCurrentCache(t *testing.T) {
 	expectDaemonPing(t, sock, "helper ping unavailable") // Current file, evicted cache.
 }
 
+func TestDaemonReadBudgetCoversConcurrentLanes(t *testing.T) {
+	srv := newDaemonPingFixture(t, unix.Ucred{Uid: 10001, Gid: 10001})
+	cacheDaemonPingPolicy(t, srv, 10001)
+	// Reserve all but one frame of the combined burst. The last peer must
+	// still get to identify its verb instead of being dropped at accept.
+	for range cap(srv.waitSem) + cap(srv.dnsSem) + cap(srv.statsSem) - 1 {
+		select {
+		case srv.readSem <- struct{}{}:
+		default:
+			t.Fatal("read budget exhausted before all three lanes could send a frame")
+		}
+	}
+	expectDaemonPing(t, startTestDaemonListener(t, srv), "")
+}
+
 func TestDaemonRootPingIsolatedFromSaturatedNodeLanes(t *testing.T) {
 	srv := newDaemonPingFixture(t, unix.Ucred{})
 	var root atomic.Bool

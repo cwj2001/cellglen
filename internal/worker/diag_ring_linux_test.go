@@ -4,6 +4,7 @@ package worker
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -54,6 +55,56 @@ func TestJailTailBoundedRedactedAndRetained(t *testing.T) {
 	}
 	if f.diagnostics.recent("vm", logs.Exit.Timestamp.Add(vmLogTTL)).Exit != nil {
 		t.Fatal("post-exit data outlived TTL")
+	}
+}
+
+// Reset just before ReadAt, after the caller took its size snapshot.
+type resettingSerialReader struct {
+	*os.File
+	resets []string
+	eof    error
+	reads  int
+	t      *testing.T
+}
+
+func (r *resettingSerialReader) ReadAt(p []byte, off int64) (int, error) {
+	if r.reads < len(r.resets) {
+		fcMust(r.t, r.Truncate(0))
+		_, err := r.WriteAt([]byte(r.resets[r.reads]), 0)
+		fcMust(r.t, err)
+	}
+	r.reads++
+	n, err := r.File.ReadAt(p, off)
+	if err == io.EOF {
+		err = r.eof
+	}
+	return n, err
+}
+
+func TestSerialTailRetriesAfterCompaction(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		eof   error
+		reset []string
+		want  string
+	}{
+		{"EOF", io.EOF, []string{"fresh panic\n"}, "fresh panic\n"},
+		{"unexpected EOF", io.ErrUnexpectedEOF, []string{"fresh panic\n"}, "fresh panic\n"},
+		{"second reset", io.EOF, []string{"fresh panic\n", "x"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file, err := os.CreateTemp(t.TempDir(), "serial-*")
+			fcMust(t, err)
+			defer file.Close()
+			fcMust(t, file.Truncate(2*diagnostics.MaxSerialBytes))
+			info, err := file.Stat()
+			fcMust(t, err)
+			reader := &resettingSerialReader{File: file, resets: tc.reset, eof: tc.eof, t: t}
+			raw, fresh := readVMSerialTail(reader, info)
+			if string(raw) != tc.want || fresh.Size() != int64(len(tc.reset[0])) || reader.reads != 2 {
+				t.Fatalf("tail=%q size=%d reads=%d; want tail=%q from one re-stat and retry", raw, fresh.Size(), reader.reads, tc.want)
+			}
+		})
 	}
 }
 

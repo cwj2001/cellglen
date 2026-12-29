@@ -1,12 +1,15 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/helperpolicy"
@@ -108,6 +111,32 @@ func (f *Firecracker) EgressPolicy() (firecracker.JailConfig, []netip.Addr, erro
 	return *c, hosts, err
 }
 
+// CheckFirecrackerDefaultPlacement checks the cgroup compatibility of runs
+// without runtimeCPU. Legacy resource accounting requires the node's cgroup.
+func CheckFirecrackerDefaultPlacement(root string, readFile func(string) ([]byte, error)) error {
+	// Mirror the helper's default: only a delegating non-root cgroup uses a leaf.
+	placement := root
+	if _, err := readFile(filepath.Join(root, "cgroup.type")); err == nil {
+		enabled, err := readFile(filepath.Join(root, "cgroup.subtree_control"))
+		if err != nil {
+			return fmt.Errorf("inspect helper cgroup delegation: %w", err)
+		}
+		if len(bytes.TrimSpace(enabled)) != 0 {
+			placement = filepath.Join(root, "vmm-default")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect helper cgroup type: %w", err)
+	}
+	self, err := readProcessCgroup("self", readFile)
+	if err != nil {
+		return fmt.Errorf("verify default Firecracker cgroup placement: %w", err)
+	}
+	if placement != self {
+		return fmt.Errorf("default Firecracker cgroup %q does not match the node's cgroup %q; configure nodeResources.runtimeCPU with root %q", placement, self, root)
+	}
+	return nil
+}
+
 // NewFirecracker opens one or more operator-built pristine templates. The drive
 // path in each snapshot is the constant jail path, so templates are independent
 // of Home.
@@ -125,8 +154,12 @@ func NewFirecracker(c Config, resources *NodeResources) (*Firecracker, error) {
 	if jail.Home != c.Home || jail.Firecracker != c.Firecracker || jail.Kernel != c.Kernel || jail.NodeUID != os.Getuid() {
 		return nil, errors.New("worker paths or UID disagree with helper authority")
 	}
-	if resources.cfg.RuntimeCPU != nil && resources.cfg.RuntimeCPU.Root != jail.CgroupRoot {
-		return nil, errors.New("RuntimeCPU root disagrees with helper cgroup authority")
+	if p := resources.cfg.RuntimeCPU; p != nil {
+		if p.Root != jail.CgroupRoot {
+			return nil, errors.New("RuntimeCPU root disagrees with helper cgroup authority")
+		}
+	} else if err := CheckFirecrackerDefaultPlacement(jail.CgroupRoot, os.ReadFile); err != nil {
+		return nil, err
 	}
 	resolver, e := JailedFCSocketResolver(jail.StateDir)
 	if e != nil {

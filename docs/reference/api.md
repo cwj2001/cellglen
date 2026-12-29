@@ -504,6 +504,7 @@ X-Access-Token: <envdAccessToken>
 
 - **Handshake**: success is `101 Switching Protocols` echoing `Upgrade: cellglen-tcp` and `X-CellGlen-TCP-Version: 1`; the guest then receives only the raw stream. `GET` or `POST` without a body is accepted, and `getHost` `Host` routing works as for HTTP.
 - **Auth and policy**: `X-Access-Token` is always required (`publicAppPorts` and `httpPorts` never grant TCP access). Missing or wrong tokens return `401`; ports outside `tcpPorts`, `49983`, and malformed upgrades return `403`.
+- **Setup timeout**: the gateway allows 10 seconds for target lookup and upgrade setup, including for WebSockets. A timeout returns `504` while an HTTP response is still possible; if the socket has already been handed off, the gateway closes it instead. The setup timeout does not limit an established stream.
 - **Lifetime**: half-close is preserved in both directions. Tunnels close on lease expiry, delete, suspension, or route changes, and an `autoPause` sandbox is woken by a tunnel request.
 
 ### Native TLS endpoints

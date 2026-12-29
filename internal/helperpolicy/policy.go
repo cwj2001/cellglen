@@ -64,6 +64,13 @@ func protected(file *os.File, directory bool) (uint32, error) {
 	return st.Mode, nil
 }
 
+// Preserve the fixed helper diagnostic while allowing callers to distinguish
+// contention from other flock failures without parsing OS error strings.
+type policyLockError struct{ cause error }
+
+func (e policyLockError) Error() string { return "root policy authority busy" }
+func (e policyLockError) Unwrap() error { return e.cause }
+
 // Lock excludes policy publication from helper operations. It never waits.
 func Lock(path string, exclusive bool) (*os.File, error) {
 	return lockPolicy(path, exclusive, false)
@@ -92,7 +99,7 @@ func lockPolicy(path string, exclusive, inspect bool) (*os.File, error) {
 	}
 	if err = unix.Flock(int(file.Fd()), operation|unix.LOCK_NB); err != nil {
 		file.Close()
-		return nil, errors.New("root policy authority busy")
+		return nil, policyLockError{err}
 	}
 	return file, nil
 }

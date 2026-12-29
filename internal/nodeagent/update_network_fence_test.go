@@ -53,7 +53,7 @@ func TestNetworkUpdateBindsOnlyExplicitlyReauthorizedOrigin(t *testing.T) {
 	}
 	check := func(origin string) {
 		t.Helper()
-		grant, err := a.authorizeEgressBroker(t.Context(), 1, "network-birth", false)
+		grant, err := a.authorizeEgressBroker(t.Context(), 1, "network-birth", false, nil)
 		mustOK(t, err)
 		want := egress.CredentialRouteGrant{Name: "team", Origin: origin, Secretless: true}
 		if grant.RouteGrants["team"] != want {

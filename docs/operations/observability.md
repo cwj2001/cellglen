@@ -138,6 +138,8 @@ cellglen -o json egress audit "$SID" --limit 25
 
 The matching management route is `GET /v1/diagnostics/sandboxes/{sandboxID}/egress`. Check `verdict`, `ruleID`, observation counts, persistence availability, and loss intervals. The node-local `egress-audit.sqlite` retains up to 24 hours and 100,000 rows, with a 48 MiB SQLite page cap; high volume can evict rows earlier. Records contain metadata such as destinations, not packet payloads, HTTP headers, query strings, or secrets. A missing record does not prove the packet was allowed or that no traffic occurred. See [audit storage and degradation](../guides/egress.md#audit-storage-retention-and-degradation).
 
+Broker observations are written asynchronously. A request can finish before its audit record appears. The node counts queue overflow and records left after the two-second shutdown drain as queue loss; failed writes count as store loss.
+
 ## Collect a one-shot diagnostic bundle
 
 Run `cellglen debug bundle` on the host whose build and hardware you want to inspect. Use the deployment's CLI profile for optional controller data, or `--url` with an HTTP(S) origin (no path, user info, query, or fragment). Use HTTPS for remote collection. The command only sends a management key to the profile's matching HTTPS management origin, never to a different origin supplied by `--url`.
@@ -161,6 +163,10 @@ The command creates a new `0600` archive and refuses an existing destination or 
 The archive does not copy API keys, tokens, DSNs, daemon logs, or guest data. Inspect the contents before sharing: even a redacted archive contains deployment timing and host characteristics. Send it only through the approved support channel.
 
 For one VM, use `cellglen sandbox inspect SID --limit 25`. This reads a short, redacted serial tail and the latest observed exit. The helper can report exit codes and signals only for children it reaped on filesystems supporting user attributes. `SIGKILL` alone is not evidence of an OOM kill. Use `cellglen node explain NODE_ID` to compare the desired policy with node observations.
+
+The helper daemon checks up to 32 recorded slots every two seconds and compacts at most 32 guest `serial.log` files per pass. The 1 MiB threshold is a **soft limit**: with a stable set of `N` recorded slots, allow for another `2 × ceil(N / 32)` seconds of guest output under normal I/O and lock availability. Newly recorded slots join the next rotation. Template builds and VMs launched without recorded append mode (including surviving v0.9.1 VMs) are exempt. The daemon also finds eligible VMs after a restart.
+
+On filesystems supporting range collapse, compaction keeps at least the last 32 KiB. Otherwise, including on tmpfs, it **discards the entire log** before new output accumulates. Both operations keep the same file and any exit metadata. Do not rely on the serial tail as a durable log.
 
 ## Dashboards, alerts and host telemetry
 

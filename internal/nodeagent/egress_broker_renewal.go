@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
-	"strconv"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -174,14 +173,15 @@ func (a *Agent) refreshBrokerCA(ctx context.Context, b *egressBrokerRuntime, s *
 		a.mu.Unlock()
 		return ""
 	}
-	var raw []byte
-	var applied egressSlotBinding
-	i, phase, err := a.journal.cachedInstance(s.sandboxID)
+	i, phase, err := a.journal.cachedInstance(ctx, s.sandboxID)
 	if err != nil || phase != "ready" || i.ID != s.sandboxID || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation) ||
-		!i.Egress.HasBroker() || a.instanceExpired(i) || i.Egress.Digest != binding.receipt.PolicyDigest ||
-		a.journal.db.QueryRow("SELECT value FROM authority WHERE key=?", "egressSlot:"+strconv.Itoa(binding.slot)).Scan(&raw) != nil ||
-		strictPersisted(raw, &applied) != nil || applied.Version != 1 || applied.SandboxID != i.ID ||
-		applied.Owner != i.Owner || applied.Receipt != binding.receipt {
+		!i.Egress.HasBroker() || a.instanceExpired(i) || i.Egress.Digest != binding.receipt.PolicyDigest {
+		b.mu.Unlock()
+		a.mu.Unlock()
+		return ""
+	}
+	applied, ok := a.journal.cachedEgressSlot(ctx, binding.slot)
+	if !ok || applied.SandboxID != i.ID || applied.Owner != i.Owner || applied.Receipt != binding.receipt {
 		b.mu.Unlock()
 		a.mu.Unlock()
 		return ""

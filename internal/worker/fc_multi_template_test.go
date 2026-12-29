@@ -98,6 +98,32 @@ func multiTemplateConfigFixture(t *testing.T) (Config, fctemplate.Manifest, fcte
 	return c, mSmall, mLarge
 }
 
+func TestNewFirecrackerRejectsMismatchedDefaultPlacement(t *testing.T) {
+	c, _ := fcTemplateFixture(t, 1)
+	c.Helper = "/opt/vmm-helper"
+	root := t.TempDir()
+	load := loadFCJailConfig
+	t.Cleanup(func() { loadFCJailConfig = load })
+	loadFCJailConfig = func(string) (firecracker.JailConfig, error) {
+		return firecracker.JailConfig{Home: c.Home, Firecracker: c.Firecracker, Kernel: c.Kernel, NodeUID: os.Getuid(), StateDir: c.Home, CgroupRoot: root, Slots: 1}, nil
+	}
+	// Neither a root-style directory nor a plain leaf can accept legacy
+	// placement outside the node's own cgroup.
+	for _, kind := range []string{"root", "leaf", "delegated"} {
+		if kind != "root" {
+			fcMust(t, os.WriteFile(filepath.Join(root, "cgroup.type"), []byte("domain\n"), 0600))
+		}
+		enabled := ""
+		if kind == "delegated" {
+			enabled = "cpu memory\n"
+		}
+		fcMust(t, os.WriteFile(filepath.Join(root, "cgroup.subtree_control"), []byte(enabled), 0600))
+		if _, err := NewFirecracker(c, &NodeResources{}); err == nil || !strings.Contains(err.Error(), "configure nodeResources.runtimeCPU") {
+			t.Fatalf("%s mismatch did not fail at worker startup: %v", kind, err)
+		}
+	}
+}
+
 func TestNewFirecrackerWarnsAboutUndersizedFlatQuota(t *testing.T) {
 	c, _, _ := multiTemplateConfigFixture(t)
 	load, logger := loadFCJailConfig, slog.Default()
@@ -270,9 +296,10 @@ func TestFirecrackerIsolatesCorruptStaticTemplate(t *testing.T) {
 	load := loadFCJailConfig
 	t.Cleanup(func() { loadFCJailConfig = load })
 	loadFCJailConfig = func(string) (firecracker.JailConfig, error) {
-		return firecracker.JailConfig{Home: cfg.Home, Firecracker: cfg.Firecracker, Kernel: cfg.Kernel, NodeUID: os.Getuid(), StateDir: cfg.Home, Slots: 1}, nil
+		return firecracker.JailConfig{Home: cfg.Home, Firecracker: cfg.Firecracker, Kernel: cfg.Kernel, NodeUID: os.Getuid(), StateDir: cfg.Home, CgroupRoot: cfg.Home, Slots: 1}, nil
 	}
-	engine, err := NewFirecracker(cfg, &NodeResources{})
+	resources := &NodeResources{cfg: NodeResourceConfig{RuntimeCPU: &RuntimeCPUConfig{Root: cfg.Home, ScaleByVCPU: true}}}
+	engine, err := NewFirecracker(cfg, resources)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +312,7 @@ func TestFirecrackerIsolatesCorruptStaticTemplate(t *testing.T) {
 	}
 	cfg.TemplateDir, cfg.Templates = corrupt.Dir, nil
 	cfg.CPUCount, cfg.MemoryMB, cfg.DiskSizeMB = corrupt.CPUCount, corrupt.MemoryMB, corrupt.DiskSizeMB
-	if _, err := NewFirecracker(cfg, &NodeResources{}); err == nil {
+	if _, err := NewFirecracker(cfg, resources); err == nil {
 		t.Fatal("single-template startup accepted corrupt restore artifacts")
 	}
 }

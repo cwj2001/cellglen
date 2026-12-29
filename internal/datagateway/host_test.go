@@ -213,6 +213,7 @@ func TestHandlerHostPublicAndSignedFileForwarding(t *testing.T) {
 }
 
 func TestHandlerWebSocketRFC6455(t *testing.T) {
+	t.Parallel()
 	guest := websocket.Handler(func(ws *websocket.Conn) {
 		r := ws.Request()
 		for _, name := range []string{"X-API-KEY", nodeagent.HeaderNodeID, nodeagent.HeaderPublicApp, "X-CellGlen-Other", "E2b-Sandbox-Id", "E2b-Sandbox-Port", "X-Access-Token"} {
@@ -243,7 +244,7 @@ func TestHandlerWebSocketRFC6455(t *testing.T) {
 	conn, err := net.DialTimeout("tcp", s.Listener.Addr().String(), 3*time.Second)
 	must(t, err)
 	defer conn.Close()
-	must(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	must(t, conn.SetDeadline(time.Now().Add(20*time.Second)))
 	_, err = io.WriteString(conn, "GET /echo%2Ftest?x=a%2Fb HTTP/1.1\r\nHost: 8080-Sb-X.apps.example\r\n"+
 		"Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "+base64.StdEncoding.EncodeToString([]byte("the sample nonce"))+"\r\nOrigin: http://8080-sb-x.apps.example\r\n"+
 		"E2b-Sandbox-Id: Sb-X\r\nE2b-Sandbox-Port: 8080\r\nX-Access-Token: private\r\nX-API-KEY: private\r\nX-CellGlen-Node-ID: forged\r\nX-CellGlen-Public-App: 1\r\nX-CellGlen-Other: private\r\nAuthorization: Bearer app\r\n\r\n")
@@ -257,6 +258,9 @@ func TestHandlerWebSocketRFC6455(t *testing.T) {
 	}
 	// Check a server-initiated frame and two independently masked client frames.
 	for i, text := range []string{"hello", "one", "another frame"} {
+		if i == 2 {
+			time.Sleep(10*time.Second + 100*time.Millisecond)
+		}
 		if i > 0 {
 			frame := []byte{0x81, 0x80 | byte(len(text)), 3, 5, 7, byte(i)}
 			for n := range len(text) {

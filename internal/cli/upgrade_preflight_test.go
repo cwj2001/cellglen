@@ -251,6 +251,49 @@ func TestUpgradePreflightSQLiteCustodyAndSidecars(t *testing.T) {
 	}
 }
 
+func TestUpgradePreflightSQLitePendingRuntimeCPURetirement(t *testing.T) {
+	root := t.TempDir()
+	setUpgradeNoProfile(t, root)
+	dir := filepath.Join(root, "deploy")
+	createUpgradeSQLiteDeployment(t, dir, 8, false)
+	exec := func(query string) {
+		t.Helper()
+		db, err := sql.Open("sqlite3", filepath.Join(dir, "resources", "resources.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Exec(query)
+		closeErr := db.Close()
+		if err != nil || closeErr != nil {
+			t.Fatalf("prepare stopped resource ledger: exec=%v close=%v", err, closeErr)
+		}
+	}
+	run := func(wantExit int, wantDetail string) {
+		t.Helper()
+		before := snapshotUpgradeFiles(t, dir)
+		var out, diag bytes.Buffer
+		exit := Run(t.Context(), []string{"upgrade", "preflight", "--dir", dir, "-o", "json"}, nil, &out, &diag)
+		if exit != wantExit || !strings.Contains(out.String(), wantDetail) {
+			t.Fatalf("exit=%d, out=%q, diag=%q; want exit %d and %q", exit, &out, &diag, wantExit, wantDetail)
+		}
+		assertUpgradeFilesUnchanged(t, dir, before)
+	}
+
+	exec(`ALTER TABLE policy ADD COLUMN version INTEGER NOT NULL DEFAULT 2`)
+	run(0, `"ready":true`) // Older v2 fixtures may omit the runtime CPU table.
+	exec(`CREATE TABLE runtime_cpu_run (sid TEXT PRIMARY KEY, owner TEXT NOT NULL, operation TEXT NOT NULL UNIQUE,
+		receipt TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('intent','configured','unknown','retired')));
+		INSERT INTO resident VALUES ('creating','');
+		INSERT INTO runtime_cpu_run VALUES
+			('creating','/owned/home','a','{"Created":false,"Configured":false,"Retired":false,"Child":{"Inode":0}}','intent'),
+			('healthy','/owned/home','b','{"Created":true,"Configured":true,"Retired":false,"Child":{"Inode":23}}','configured');`)
+	run(0, `"ready":true`)
+	exec(`UPDATE runtime_cpu_run SET state='intent' WHERE sid='healthy'`)
+	run(4, "resources.sqlite has 1 pending runtime CPU retirements")
+	exec(`UPDATE runtime_cpu_run SET state='retired', receipt=json_set(receipt,'$.Configured',json('false'),'$.Retired',json('true')) WHERE sid='healthy'`)
+	run(0, `"ready":true`)
+}
+
 func TestUpgradePreflightPostgres(t *testing.T) {
 	fixture := testpg.New(t)
 	setUpgradeNoProfile(t, fixture.DataDir)

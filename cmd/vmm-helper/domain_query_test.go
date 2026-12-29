@@ -154,6 +154,10 @@ func newQueryTestHarness(t *testing.T) *queryTestHarness {
 	return h
 }
 
+func (d domainQueryDeps) fixedAuthority(_ context.Context, _ bool, use func(domainQueryDeps, policyFileStamp) error) error {
+	return use(d, policyFileStamp{})
+}
+
 func (h *queryTestHarness) deps() domainQueryDeps {
 	return domainQueryDeps{
 		lockSlot: func(slot int) (func(), error) {
@@ -269,7 +273,7 @@ func TestRunDomainDNSQueryInstallsLeaseAndReleasesLockDuringUpstream(t *testing.
 		ExecutionCutoff: h.now.Add(20 * time.Second),
 		Query:           makeGuestQuery(t, 0x4242, "api.example.com", dnsmessage.TypeA),
 	}
-	resp, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps())
+	resp, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps().fixedAuthority)
 	if err != nil {
 		t.Fatalf("runDomainDNSQuery failed: %v", err)
 	}
@@ -355,14 +359,14 @@ func TestRunDomainDNSQueryDomainSetFull(t *testing.T) {
 			}
 			ip := [4]byte{203, 0, 113, 25}
 			h.onUpstream = func(query []byte) ([]byte, error) { return makeUpstreamAReply(query, ip, 60), nil }
-			res, err := runDomainDNSQuery(t.Context(), h.slotState.ID, 1, req, deps)
+			res, err := runDomainDNSQuery(t.Context(), h.slotState.ID, 1, req, deps.fixedAuthority)
 			if err != nil || res.RCode != 0 || res.LeaseExpiresAt.IsZero() || len(h.kernel.elems[set]) != tc.capacity {
 				t.Fatalf("last slot not usable: reply=%+v leases=%d err=%v", res, len(h.kernel.elems[set]), err)
 			}
 
 			ip[3]++
 			saved := h.saveCount.Load()
-			res, err = runDomainDNSQuery(t.Context(), h.slotState.ID, 1, req, deps)
+			res, err = runDomainDNSQuery(t.Context(), h.slotState.ID, 1, req, deps.fixedAuthority)
 			if !errors.Is(err, firecracker.ErrDomainSetFull) || errors.Is(err, firecracker.ErrNetworkIntegrity) ||
 				err.Error() != "domain_set_full" || len(res.Reply) != 0 {
 				t.Fatalf("full set did not return the fixed non-integrity error: reply=%+v err=%v", res, err)
@@ -371,7 +375,7 @@ func TestRunDomainDNSQueryDomainSetFull(t *testing.T) {
 				t.Fatal("capacity refusal wrote the journal or touched leases")
 			}
 			ip[3]-- // refresh an existing address while full
-			if _, err := runDomainDNSQuery(t.Context(), h.slotState.ID, 1, req, deps); err != nil {
+			if _, err := runDomainDNSQuery(t.Context(), h.slotState.ID, 1, req, deps.fixedAuthority); err != nil {
 				t.Fatalf("full set could not refresh existing lease: %v", err)
 			}
 
@@ -393,7 +397,7 @@ func TestRunDomainDNSQueryRefusesUnselectedNameAndProtectedIPWithoutLease(t *tes
 		ExecutionCutoff: h.now.Add(time.Minute),
 		Query:           makeGuestQuery(t, 0x1111, "other.invalid", dnsmessage.TypeA),
 	}
-	resp, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps())
+	resp, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps().fixedAuthority)
 	if err != nil || resp.RCode != uint16(dnsmessage.RCodeRefused) {
 		t.Fatalf("expected REFUSED for unselected name, got resp=%+v err=%v", resp, err)
 	}
@@ -415,7 +419,7 @@ func TestRunDomainDNSQueryRefusesUnselectedNameAndProtectedIPWithoutLease(t *tes
 			ExecutionCutoff: h2.now.Add(time.Minute),
 			Query:           makeGuestQuery(t, 0x2222, "api.example.com", dnsmessage.TypeA),
 		}
-		resp2, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req2, h2.deps())
+		resp2, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req2, h2.deps().fixedAuthority)
 		if err != nil || resp2.RCode != uint16(dnsmessage.RCodeRefused) {
 			t.Fatalf("expected REFUSED for protected IP %v, got resp=%+v err=%v", ip, resp2, err)
 		}
@@ -450,7 +454,7 @@ func TestRunDomainDNSQueryCannotLeaseSlotDestinationsThroughLegacyExceptions(t *
 			Version: 1, Receipt: h.slotState.Receipt, ExecutionCutoff: h.now.Add(time.Minute),
 			Query: makeGuestQuery(t, 1, "api.example.com", dnsmessage.TypeA),
 		}
-		resp, err := runDomainDNSQuery(t.Context(), h.slotState.ID, h.slotState.Index, req, h.deps())
+		resp, err := runDomainDNSQuery(t.Context(), h.slotState.ID, h.slotState.Index, req, h.deps().fixedAuthority)
 		if err != nil || resp.RCode != uint16(dst.want) {
 			t.Fatalf("DNS reply for %v: got %v, want %v (err %v)", dst.address, resp.RCode, dst.want, err)
 		}
@@ -471,7 +475,7 @@ func TestRunDomainDNSQueryRefusesPreAndPostExchangeIdentityAndIntegrityFailures(
 		badReceipt := h.slotState.Receipt
 		badReceipt.Birth = "other-birth"
 		req := firecracker.DomainDNSRequest{Version: 1, Receipt: badReceipt, ExecutionCutoff: h.now.Add(time.Minute), Query: makeGuestQuery(t, 1, "api.example.com", dnsmessage.TypeA)}
-		if _, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps()); err == nil || h.upstreamHit.Load() != 0 {
+		if _, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps().fixedAuthority); err == nil || h.upstreamHit.Load() != 0 {
 			t.Fatalf("receipt mismatch succeeded or contacted upstream: err=%v hits=%d", err, h.upstreamHit.Load())
 		}
 	})
@@ -479,14 +483,14 @@ func TestRunDomainDNSQueryRefusesPreAndPostExchangeIdentityAndIntegrityFailures(
 		h := newQueryTestHarness(t)
 		h.vmmLive = false
 		req := firecracker.DomainDNSRequest{Version: 1, Receipt: h.slotState.Receipt, ExecutionCutoff: h.now.Add(time.Minute), Query: makeGuestQuery(t, 2, "api.example.com", dnsmessage.TypeA)}
-		if _, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps()); err == nil || h.upstreamHit.Load() != 0 {
+		if _, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps().fixedAuthority); err == nil || h.upstreamHit.Load() != 0 {
 			t.Fatalf("dead VMM succeeded or contacted upstream: err=%v hits=%d", err, h.upstreamHit.Load())
 		}
 	})
 	t.Run("pre_expired_cutoff", func(t *testing.T) {
 		h := newQueryTestHarness(t)
 		req := firecracker.DomainDNSRequest{Version: 1, Receipt: h.slotState.Receipt, ExecutionCutoff: h.now.Add(-time.Second), Query: makeGuestQuery(t, 3, "api.example.com", dnsmessage.TypeA)}
-		if _, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps()); err == nil || h.upstreamHit.Load() != 0 {
+		if _, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps().fixedAuthority); err == nil || h.upstreamHit.Load() != 0 {
 			t.Fatalf("expired cutoff succeeded: err=%v hits=%d", err, h.upstreamHit.Load())
 		}
 	})
@@ -494,7 +498,7 @@ func TestRunDomainDNSQueryRefusesPreAndPostExchangeIdentityAndIntegrityFailures(
 		h := newQueryTestHarness(t)
 		h.inspectErr = errors.New("installed network policy mismatch")
 		req := firecracker.DomainDNSRequest{Version: 1, Receipt: h.slotState.Receipt, ExecutionCutoff: h.now.Add(time.Minute), Query: makeGuestQuery(t, 4, "api.example.com", dnsmessage.TypeA)}
-		if _, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps()); err == nil || err.Error() != "installed network policy mismatch" {
+		if _, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps().fixedAuthority); err == nil || err.Error() != "installed network policy mismatch" {
 			t.Fatalf("integrity error not preserved: %v", err)
 		}
 	})
@@ -523,7 +527,7 @@ func TestRunDomainDNSQueryRefusesPreAndPostExchangeIdentityAndIntegrityFailures(
 				ExecutionCutoff: h.now.Add(time.Minute),
 				Query:           makeGuestQuery(t, 5, "api.example.com", dnsmessage.TypeA),
 			}
-			_, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps())
+			_, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps().fixedAuthority)
 			if err == nil {
 				t.Fatalf("post-exchange failure %s did not fail", kind)
 			}
@@ -553,7 +557,7 @@ func TestRunDomainDNSQueryWorksDuringDrainingCeilingChange(t *testing.T) {
 		ExecutionCutoff: h.now.Add(time.Minute),
 		Query:           makeGuestQuery(t, 0x7001, "api.example.com", dnsmessage.TypeA),
 	}
-	resp, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps())
+	resp, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps().fixedAuthority)
 	if err != nil || resp.RCode != 0 {
 		t.Fatalf("existing draining slot failed valid domain query: resp=%+v err=%v", resp, err)
 	}
@@ -562,7 +566,7 @@ func TestRunDomainDNSQueryWorksDuringDrainingCeilingChange(t *testing.T) {
 	h.onUpstream = func(query []byte) ([]byte, error) {
 		return makeUpstreamAReply(query, [4]byte{198, 51, 100, 99}, 60), nil
 	}
-	resp2, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps())
+	resp2, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, h.deps().fixedAuthority)
 	if err != nil || resp2.RCode != uint16(dnsmessage.RCodeRefused) {
 		t.Fatalf("newly protected IP was not refused during drain: resp=%+v err=%v", resp2, err)
 	}
@@ -626,7 +630,7 @@ func TestRunDomainDNSQueryMixedNumericDomainSurvivesProtectedAndHostAddrChanges(
 		ExecutionCutoff: h.now.Add(time.Minute),
 		Query:           makeGuestQuery(t, 0x8001, "api.example.com", dnsmessage.TypeA),
 	}
-	resp, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, deps)
+	resp, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, deps.fixedAuthority)
 	if err != nil || resp.RCode != 0 {
 		t.Fatalf("mixed numeric+domain running sandbox failed unrelated domain query after Protected/hostAddrs change: resp=%+v err=%v", resp, err)
 	}
@@ -641,7 +645,7 @@ func TestRunDomainDNSQueryMixedNumericDomainSurvivesProtectedAndHostAddrChanges(
 		h.onUpstream = func(query []byte) ([]byte, error) {
 			return makeUpstreamAReply(query, ip, 60), nil
 		}
-		respBad, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, deps)
+		respBad, err := runDomainDNSQuery(context.Background(), "sbx-1", 1, req, deps.fixedAuthority)
 		if err != nil || respBad.RCode != uint16(dnsmessage.RCodeRefused) {
 			t.Fatalf("newly protected/host IP %v was not REFUSED: resp=%+v err=%v", ip, respBad, err)
 		}

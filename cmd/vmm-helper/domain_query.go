@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os/exec"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressdns"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"golang.org/x/sys/unix"
 )
 
 type domainQueryDeps struct {
@@ -92,12 +95,113 @@ func newerPublication(current, prior firecracker.NetworkReceipt) bool {
 		current.PolicyDigest == prior.PolicyDigest && current.Validate() == nil
 }
 
+// A source lends authority for exactly one locked phase. Never keep a slot
+// operation, artifact FD or policy lock live during an upstream exchange.
+type domainQuerySource func(ctx context.Context, install bool, use func(domainQueryDeps, policyFileStamp) error) error
+
+func dnsPolicyLock(ctx context.Context, path string, lock func(string) (io.Closer, error), install bool) (io.Closer, error) {
+	l, err := lock(path)
+	if !install || !errors.Is(err, unix.EWOULDBLOCK) {
+		return l, err
+	}
+	// Give a concurrent policy publication a brief chance to finish. Initial
+	// admission, permission errors and other lock failures never wait.
+	deadline := time.NewTimer(150 * time.Millisecond)
+	defer deadline.Stop()
+	retry := time.NewTicker(5 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadline.C:
+			return nil, err
+		case <-retry.C:
+			l, err = lock(path)
+			if !errors.Is(err, unix.EWOULDBLOCK) {
+				return l, err
+			}
+		}
+	}
+}
+
+func (d *daemonServer) dnsAuthority(cred unix.Ucred) domainQuerySource {
+	return func(ctx context.Context, install bool, use func(domainQueryDeps, policyFileStamp) error) error {
+		lock, err := dnsPolicyLock(ctx, d.policyPath, d.lockPolicy, install)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		entry, err := d.acquireAuthority()
+		if err != nil {
+			return err
+		}
+		defer d.releaseAuthority(entry)
+		if err := d.verifyPeer(cred, entry.auth.config); err != nil {
+			return err
+		}
+		return use(d.dnsDeps(entry.auth), entry.stamp)
+	}
+}
+
+// The migration-window sudo path has no authority cache. Reopen under the
+// shared lock (including the sudo identity check) for each phase.
+func cliDNSAuthority(ctx context.Context, install bool, use func(domainQueryDeps, policyFileStamp) error) error {
+	lock, err := dnsPolicyLock(ctx, jailConfigPath, sharedPolicyLock, install)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	stamp, err := statPolicyFile(jailConfigPath)
+	if err != nil {
+		return err
+	}
+	h, err := openAuthority()
+	if err != nil {
+		return err
+	}
+	defer h.close()
+	return use(h.domainQueryDeps(), stamp)
+}
+
+func dispatchDomainDNS(ctx context.Context, args []string, readInput func() ([]byte, error), out io.Writer, source domainQuerySource) error {
+	id, slot, err := parseSlotArgs("net-dns", args)
+	if err != nil {
+		return err
+	}
+	data, err := readInput()
+	if err != nil {
+		return err
+	}
+	req, err := firecracker.DecodeDomainDNSRequest(data)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	resp, err := runDomainDNSQuery(ctx, id, slot, req, source)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(resp)
+}
+
+// A legitimate replacement is not evidence of broken enforcement. In
+// particular this diagnostic must not map to ErrNetworkIntegrity on the node.
+var errDNSRetired = errors.New("DNS authority superseded; discard query")
+
+func retiredDNSReceipt(current, prior firecracker.NetworkReceipt) bool {
+	replacedFilter := current.Generation > prior.Generation && current.FilterGeneration() > prior.FilterGeneration() &&
+		current.BootID == prior.BootID && current.NamespaceDevice == prior.NamespaceDevice && current.NamespaceInode == prior.NamespaceInode
+	return (current.Birth != prior.Birth || replacedFilter) && current.Validate() == nil
+}
+
 func runDomainDNSQuery(
 	ctx context.Context,
 	id string,
 	slot int,
 	req firecracker.DomainDNSRequest,
-	rawDeps domainQueryDeps,
+	source domainQuerySource,
 ) (firecracker.DomainDNSResponse, error) {
 	if !identifier.MatchString(id) || slot < 1 || slot > 32767 {
 		return firecracker.DomainDNSResponse{}, errors.New("invalid domain DNS slot identity")
@@ -105,31 +209,50 @@ func runDomainDNSQuery(
 	if err := req.Validate(); err != nil {
 		return firecracker.DomainDNSResponse{}, err
 	}
-	deps, err := rawDeps.validate()
-	if err != nil {
-		return firecracker.DomainDNSResponse{}, err
+	var (
+		policyStamp policyFileStamp
+		expectedVMM firecracker.RunIdentity
+		resolvers   []netip.AddrPort
+		dp          *egress.DomainDestinationPolicy
+		// These are independent of the authority and its descriptor lifetime.
+		clock        func() time.Time
+		newTransport func([]netip.AddrPort) (egressdns.Transport, error)
+	)
+	withSlot := func(ctx context.Context, install bool, use func(domainQueryDeps, state) error) error {
+		return source(ctx, install, func(raw domainQueryDeps, stamp policyFileStamp) error {
+			deps, err := raw.validate()
+			if err != nil {
+				return err
+			}
+			unlock, err := deps.lockSlot(slot)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if install {
+				if stamp != policyStamp {
+					return errDNSRetired
+				}
+			} else {
+				policyStamp = stamp
+				clock, newTransport = deps.clock, deps.newTransport
+			}
+			s, err := deps.loadRecord(id, slot)
+			if err != nil {
+				return err
+			}
+			if s.ID != id || s.Index != slot {
+				return errDNSRetired
+			}
+			return use(deps, s)
+		})
 	}
 
-	// Phase 1: Under slotLock, verify live slot custody, exact application
-	// receipt, VMM liveness, native enforcement integrity, and execution cutoff,
-	// then snapshot immutable inputs and release the lock before network I/O.
-	unlock, err := deps.lockSlot(slot)
-	if err != nil {
-		return firecracker.DomainDNSResponse{}, err
-	}
-	var (
-		expectedVMM          firecracker.RunIdentity
-		expectedReceipt      firecracker.NetworkReceipt
-		expectedPolicyDigest string
-		resolvers            []netip.AddrPort
-		dp                   *egress.DomainDestinationPolicy
-	)
-	phase1Err := func() error {
-		defer unlock()
-		s, err := deps.loadRecord(id, slot)
-		if err != nil {
-			return err
-		}
+	// Phase 1: prove exact custody and copy only immutable query inputs.
+	phase1Err := withSlot(ctx, false, func(deps domainQueryDeps, s state) error {
 		if s.Policy == nil || len(s.Policy.Domains) == 0 || len(s.Policy.DNS) == 0 {
 			return errors.New("slot has no captured domain policy")
 		}
@@ -139,6 +262,12 @@ func runDomainDNSQuery(
 				// authorize a stale request or fence a healthy sandbox.
 				return errors.New("DNS receipt superseded by port publication")
 			}
+			if retiredDNSReceipt(s.Receipt, req.Receipt) {
+				return errDNSRetired
+			}
+			return errors.New("network policy receipt missing or incompatible")
+		}
+		if s.Policy.Digest != req.Receipt.PolicyDigest {
 			return errors.New("network policy receipt missing or incompatible")
 		}
 		if s.VMM.PID == 0 {
@@ -167,83 +296,64 @@ func runDomainDNSQuery(
 			return errors.New("slot has no pinned numeric resolvers")
 		}
 		expectedVMM = s.VMM
-		expectedReceipt = s.Receipt
-		expectedPolicyDigest = s.Policy.Digest
 		return nil
-	}()
+	})
 	if phase1Err != nil {
 		return firecracker.DomainDNSResponse{}, phase1Err
 	}
 
-	transport, err := deps.newTransport(resolvers)
+	transport, err := newTransport(resolvers)
 	if err != nil {
 		return firecracker.DomainDNSResponse{}, err
 	}
 
-	// Phase 2: Forward query unlocked; before installing any kernel lease,
-	// re-acquire slotLock and re-verify the same live VMM and filter epoch,
-	// policy digest, current enforcement integrity, and execution cutoff.
-	var fatalErr error
+	// Phase 2: a new policy/peer transaction surrounds both revalidation
+	// and the native commit. Never use phase-one handles to install a lease.
+	var revalidationErr error
 	var setFull bool
 	var confirmedLease time.Time
 	installer := egressdns.LeaseInstallerFunc(func(ic context.Context, ireq egressdns.InstallRequest) (egressdns.InstallReceipt, error) {
-		unlock2, err := deps.lockSlot(slot)
-		if err != nil {
-			fatalErr = err
-			return egressdns.InstallReceipt{}, err
-		}
-		defer unlock2()
-
-		s2, err := deps.loadRecord(id, slot)
-		if err != nil {
-			fatalErr = err
-			return egressdns.InstallReceipt{}, err
-		}
-		if s2.Policy == nil || len(s2.Policy.Domains) == 0 || s2.Policy.Digest != expectedPolicyDigest {
-			fatalErr = errors.New("network policy receipt missing or incompatible")
-			return egressdns.InstallReceipt{}, fatalErr
-		}
-		if s2.Receipt != expectedReceipt && !newerPublication(s2.Receipt, expectedReceipt) {
-			fatalErr = errors.New("network policy receipt missing or incompatible")
-			return egressdns.InstallReceipt{}, fatalErr
-		}
-		if s2.VMM != expectedVMM || s2.VMM.PID == 0 {
-			fatalErr = errors.New("VMM identity changed during DNS exchange")
-			return egressdns.InstallReceipt{}, fatalErr
-		}
-		alive2, err := deps.isVMMLive(s2.VMM)
-		if err != nil || !alive2 {
-			fatalErr = errors.New("VMM exited during DNS exchange")
-			return egressdns.InstallReceipt{}, fatalErr
-		}
-		setCapacity, err := deps.inspectNet(s2)
-		if err != nil {
-			fatalErr = err
-			return egressdns.InstallReceipt{}, err
-		}
-		if !deps.clock().Before(req.ExecutionCutoff) {
-			fatalErr = errors.New("sandbox execution cutoff expired")
-			return egressdns.InstallReceipt{}, fatalErr
-		}
-		inv2, err := deps.hostAddrs()
-		if err != nil {
-			fatalErr = err
-			return egressdns.InstallReceipt{}, err
-		}
-		dp2, err := buildSlotDomainPolicy(deps.jailConfig(), s2, inv2)
-		if err != nil {
-			fatalErr = err
-			return egressdns.InstallReceipt{}, err
-		}
-
 		var receipt egressdns.InstallReceipt
-		leaseDeps := deps.leaseDeps
-		leaseDeps.setCapacity = setCapacity
-		nsErr := deps.inNetNS(namespace(slot), func() error {
-			var applyErr error
-			receipt, applyErr = applySlotDomainLeases(ic, &s2, dp2, ireq, leaseDeps)
-			return applyErr
+		var nsErr error
+		revalidationErr = withSlot(ic, true, func(deps domainQueryDeps, s state) error {
+			if s.VMM != expectedVMM || retiredDNSReceipt(s.Receipt, req.Receipt) {
+				return errDNSRetired
+			}
+			if s.Policy == nil || len(s.Policy.Domains) == 0 || s.Policy.Digest != req.Receipt.PolicyDigest ||
+				s.Receipt != req.Receipt && !newerPublication(s.Receipt, req.Receipt) {
+				return errors.New("network policy receipt missing or incompatible")
+			}
+			alive, err := deps.isVMMLive(s.VMM)
+			if err != nil || !alive {
+				return errors.New("VMM exited during DNS exchange")
+			}
+			setCapacity, err := deps.inspectNet(s)
+			if err != nil {
+				return err
+			}
+			if !deps.clock().Before(req.ExecutionCutoff) {
+				return errors.New("sandbox execution cutoff expired")
+			}
+			inv, err := deps.hostAddrs()
+			if err != nil {
+				return err
+			}
+			currentPolicy, err := buildSlotDomainPolicy(deps.jailConfig(), s, inv)
+			if err != nil {
+				return err
+			}
+			leaseDeps := deps.leaseDeps
+			leaseDeps.setCapacity = setCapacity
+			nsErr = deps.inNetNS(namespace(slot), func() error {
+				var applyErr error
+				receipt, applyErr = applySlotDomainLeases(ic, &s, currentPolicy, ireq, leaseDeps)
+				return applyErr
+			})
+			return nil
 		})
+		if revalidationErr != nil {
+			return egressdns.InstallReceipt{}, revalidationErr
+		}
 		if nsErr != nil {
 			setFull = errors.Is(nsErr, errDomainLeaseSetFull)
 			return egressdns.InstallReceipt{}, nsErr
@@ -256,7 +366,7 @@ func runDomainDNSQuery(
 		Policy:          dp,
 		Transport:       transport,
 		Installer:       installer,
-		Clock:           deps.clock,
+		Clock:           clock,
 		ExecutionCutoff: func() time.Time { return req.ExecutionCutoff },
 	})
 	if err != nil {
@@ -264,10 +374,10 @@ func runDomainDNSQuery(
 	}
 
 	res, handleErr := fwd.HandleQuery(ctx, req.Query, req.TCP)
-	if fatalErr != nil {
-		return firecracker.DomainDNSResponse{}, fatalErr
+	if revalidationErr != nil {
+		return firecracker.DomainDNSResponse{}, revalidationErr
 	}
-	if !deps.clock().Before(req.ExecutionCutoff) {
+	if !clock().Before(req.ExecutionCutoff) {
 		return firecracker.DomainDNSResponse{}, errors.New("sandbox execution cutoff expired")
 	}
 	if setFull {
@@ -304,8 +414,8 @@ func (h *authority) inspectDomainSetCapacity(s state) (uint32, error) {
 	return plan.DomainSets[0].MaxSize, nil
 }
 
-func (h *authority) handleDomainDNS(ctx context.Context, id string, slot int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
-	deps := domainQueryDeps{
+func (h *authority) domainQueryDeps() domainQueryDeps {
+	return domainQueryDeps{
 		lockSlot:   h.lockSlot,
 		loadRecord: h.recordFor,
 		isVMMLive:  live,
@@ -339,9 +449,4 @@ func (h *authority) handleDomainDNS(ctx context.Context, id string, slot int, re
 		},
 		clock: time.Now,
 	}
-	return runDomainDNSQuery(ctx, id, slot, req, deps)
-}
-
-func handleDomainDNS(ctx context.Context, id string, slot int, req firecracker.DomainDNSRequest) (firecracker.DomainDNSResponse, error) {
-	return current.handleDomainDNS(ctx, id, slot, req)
 }

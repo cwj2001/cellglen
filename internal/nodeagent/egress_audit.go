@@ -111,6 +111,12 @@ type egressAuditRuntime struct {
 	counterSlots               chan struct{}
 	counterIdle, counterActive time.Duration
 
+	auditMu     sync.Mutex
+	auditClosed bool
+	auditQueue  chan egressaudit.Record
+	auditDone   chan struct{}
+	auditCancel context.CancelFunc
+
 	probeGroup   singleflight.Group
 	probeOKUntil time.Time // guarded by mu
 	probeNow     func() time.Time
@@ -119,8 +125,11 @@ type egressAuditRuntime struct {
 
 func (a *Agent) stopEgressAudit() {
 	a.stopEgressBroker()
-	a.stopEgressDNS()
 	r := a.egressAudit
+	if r != nil {
+		r.stopBrokerAudit()
+	}
+	a.stopEgressDNS()
 	if r == nil {
 		return
 	}
@@ -158,6 +167,7 @@ func (a *Agent) startEgressAudit(ctx context.Context) error {
 		s.Close()
 		return err
 	}
+	a.egressAudit.startBrokerAudit(s.Put)
 	a.egressAudit.collector = egressaudit.NewCollector(context.WithoutCancel(ctx), s, a.cfg.ID, a.egressBindingForSlot)
 	if engine, ok := a.engine.(interface {
 		SetBrokerProvider(worker.BrokerProvider)

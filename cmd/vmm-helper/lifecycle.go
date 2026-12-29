@@ -44,6 +44,7 @@ func (s *state) recordSpawn(spec spawnSpec, run firecracker.RunIdentity) {
 	s.Pager = spec.Pager
 	s.ExecutionStarted = false
 	s.VMM = run
+	s.SerialAppend = true
 }
 
 type captureFile struct {
@@ -480,13 +481,16 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 		return err
 	}
 	defer outDir.Close()
-	log, err := beneath(vm, "serial.log", unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
+	log, serial, err := openSpawnSerial(vm)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if log != nil {
 			log.Close()
+		}
+		if serial != nil {
+			serial.Close()
 		}
 	}()
 	if err = setOwnerMode(log, h.config.NodeUID, peerGID, 0600); err != nil {
@@ -620,7 +624,10 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 	c.Stdout = log
 	c.Stderr = log
 	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Cloneflags: spec.cloneFlags(), UseCgroupFD: true, CgroupFD: int(cg.Fd())}
-	if err = h.jailNS.start(c); err != nil {
+	err = h.jailNS.start(c)
+	_ = log.Close()
+	log = nil
+	if err != nil {
 		return err
 	}
 	mayBeLive = true
@@ -662,8 +669,8 @@ func (h *authority) spawn(peerGID int, s spawnSpec, out io.Writer) (result error
 		return errors.Join(err, killErr)
 	}
 	if h.reaper != nil {
-		h.reaper.watch(detachedChild{pid: childPID, serial: log})
-		log = nil // Reaper owns the descriptor until exit or daemon shutdown.
+		h.reaper.watch(detachedChild{pid: childPID, serial: serial})
+		serial = nil // Reaper owns the descriptor until exit or daemon shutdown.
 	}
 	_ = c.Process.Release()
 	ready := false
@@ -1002,6 +1009,9 @@ func mainErr() error {
 		}
 		return runCaptureCopy(s)
 	}
+	if verb == "net-dns" {
+		return dispatchDomainDNS(context.Background(), os.Args[2:], networkInput, os.Stdout, cliDNSAuthority)
+	}
 	policyLock, err := helperpolicy.Lock(jailConfigPath, false)
 	if err != nil {
 		return err
@@ -1023,7 +1033,7 @@ func mainErr() error {
 		}
 	}
 	if verb == "net-audit" {
-		id, slot, err := parseAuditArgs(verb, os.Args[2:])
+		id, slot, err := parseSlotArgs(verb, os.Args[2:])
 		if err != nil {
 			return err
 		}
@@ -1141,25 +1151,6 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			}
 			return json.NewEncoder(out).Encode(s.Receipt)
 		})
-	case "net-dns":
-		if *slot < 1 || *slot > 32767 {
-			return errors.New("exact DNS slot required")
-		}
-		data, err := readInput()
-		if err != nil {
-			return err
-		}
-		req, err := firecracker.DecodeDomainDNSRequest(data)
-		if err != nil {
-			return err
-		}
-		dnsCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		defer cancel()
-		resp, err := h.handleDomainDNS(dnsCtx, *id, *slot, req)
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(out).Encode(resp)
 	case "net-up":
 		if !identifier.MatchString(*id) {
 			return errors.New("invalid id")

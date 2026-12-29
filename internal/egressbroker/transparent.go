@@ -43,6 +43,7 @@ const routeGrantMismatch = "route_grant_mismatch"
 
 // AuthGrant represents live per-handshake or per-request authorization for one sandbox.
 type AuthGrant struct {
+	AuditIdentity AuditIdentity
 	SandboxID     string
 	Owner         core.ExecutionOwner
 	PolicyDigest  string
@@ -558,12 +559,13 @@ func (b *Broker) TLSConfigForSlot(handshakeAuth Authorizer) *tls.Config {
 			sanitizedSNI := SanitizeAuditHost(hello.ServerName)
 			abortHandshake := func(grant AuthGrant, host, reason string) (*tls.Config, error) {
 				b.emitAudit(AuditEvent{
-					SandboxID:  grant.SandboxID,
-					Generation: grant.Owner.Generation,
-					RuleID:     "broker:denied",
-					Host:       host,
-					Verdict:    "deny",
-					Reason:     reason,
+					AuditIdentity: grant.AuditIdentity,
+					SandboxID:     grant.SandboxID,
+					Generation:    grant.Owner.Generation,
+					RuleID:        "broker:denied",
+					Host:          host,
+					Verdict:       "deny",
+					Reason:        reason,
 				})
 				return nil, ErrRouteDenied
 			}
@@ -961,17 +963,22 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	// 1. Reject forbidden proxy/tunnel methods before authorization work.
+	// 1. Snapshot the live identity even for forbidden methods. Do not
+	// reconstruct it from the listener when the audit event completes.
+	grant, err := auth(r.Context())
+	defer ClearDynamicRoutes(grant.DynamicRoutes)
+	if grant.Finish != nil {
+		defer grant.Finish()
+	}
+	audit.AuditIdentity = grant.AuditIdentity
+	audit.SandboxID = grant.SandboxID
+	audit.Generation = grant.Owner.Generation
 	if _, ok := supportedMethods[r.Method]; !ok {
 		deny(http.StatusMethodNotAllowed, "method_not_allowed", "egress broker method not permitted")
 		return
 	}
 
-	// 2. Authorize live sandbox identity, generation, lease, phase, and A1 stream custody.
-	grant, err := auth(r.Context())
-	defer ClearDynamicRoutes(grant.DynamicRoutes)
-	audit.SandboxID = grant.SandboxID
-	audit.Generation = grant.Owner.Generation
+	// 2. Require live sandbox authorization before selecting a route.
 	if err != nil {
 		if errors.Is(err, ErrLeaseExpired) {
 			deny(http.StatusGone, "lease_expired", "sandbox lease expired")
@@ -979,9 +986,6 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		}
 		deny(http.StatusForbidden, "unauthorized", "egress broker authorization denied")
 		return
-	}
-	if grant.Finish != nil {
-		defer grant.Finish()
 	}
 
 	now := b.clock()
