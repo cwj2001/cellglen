@@ -8,10 +8,21 @@
 <a id="v010-current-release"></a>
 <a id="v020-next"></a>
 
+<a id="v091-current-release"></a>
+<a id="v091-hardening"></a>
 <a id="v090-current-release"></a>
 <a id="v080-current-release"></a>
 <a id="v071-current-release"></a>
 <a id="v070-current-release"></a>
+
+## v0.9.1 — Shipped (2026-12-29): Host Survival, Resource Isolation & Core-Service Auto-Recovery
+
+- **Host survival & OOM containment:** Contained oversubscribed microVM memory exhaustion inside the delegated workload cgroup (`memory.max`, `memory.oom.group=0`, automatic `Swap=0` `memory.high=max` default), enforced an `oom_score_adj` hierarchy (`-900` core services vs. default `+500` jailed VMMs), enabled physical `MemoryPressure`/`DiskPressure` conditions by default, and shipped an unexpected-exit reconciler that automatically reclaims OOM-killed VMs while preserving `reason=oom_killed` post-mortem diagnostics in `/logs`.
+- **Network, disk & saturated-CPU isolation:** Added configurable Firecracker `virtio-net` and `virtio-blk` rate limiters, per-VM `nftables` connection rate/count ceilings with Helm chart schema support, and optional `runtimeCPU.startupWeight` CPU startup boost under host CPU saturation.
+- **Core-service automatic crash recovery:** Removed systemd restart burst lockouts (`StartLimitIntervalSec=0`, `RuntimeDirectoryPreserve=yes`, decoupled `Wants=`), added fail-closed `host boot-verify` limit checks, bounded pre-dial helper reconnect backoff, an isolated fast-lane helper liveness probe (`socket-check --ping` + Helm sidecar `livenessProbe`), zero-create `egressAdmissionFence` self-healing, resilient SQLite ledger contention handling, colocated TCP TLS listener supervision, and bounded PostgreSQL startup/migration lock deadlines.
+- **Live KVM qualification passed:** Passed `6/6` adversarial limit-break probes (`P1`–`P6`, including `1:4` RAM oversubscription surging `2.41×` host RAM with `0` host daemons killed, `81/81` memcg OOM kills auto-reclaimed, and `100%` innocent sibling/canary survival) and `5/5` real-`systemd` core-service crash-recovery drills (`F1`–`F5`).
+
+See the [release notes](CHANGELOG.md#091---2026-12-29), [project status and limits](docs/reference/limits.md), and [live KVM results](docs/operations/benchmarks.md#v091-live-kvm).
 
 ## v0.9.0 — Shipped (2026-12-27): OCI-First Templates, Fleet Scale, Relocatable Failover & Production Hardening
 
@@ -54,20 +65,22 @@ See the [release notes](CHANGELOG.md#070---2026-12-22), [project status and limi
 
 CellGlen remains a microVM infrastructure layer. Calling platforms own tenant accounts, scoped tenant API keys, quotas, and billing, using CellGlen's metering and audit events.
 
-<a id="v091-hardening"></a>
+<a id="v092-planned"></a>
 
-## v0.9.1 — Planned: Host Survival, Resource-Isolation Hardening & Operational Polish
+## v0.9.2 — Planned: Differentiated Workload QoS & Shared-Resource Blast-Radius Hardening
 
-- **Host survival & OOM containment:** Isolate microVM memory exhaustion strictly inside the workload cgroup, protect control/helper daemons from OOM kills, enable sensible default node pressure conditions, and automatically detect and reclaim OOM-terminated sandboxes.
-- **Disk, I/O, network & guest-output isolation:** Harden full-disk (`ENOSPC`) teardown and self-healing paths, add configurable per-VM disk IOPS/bandwidth and network rate limiting alongside conntrack/bandwidth safeguards, and bound guest output streaming backpressure.
-- **Adversarial limit-break qualification & SharedFS polish:** Qualify host survival under beyond-limit KVM fault drills (oversubscribed memory OOM, full-disk `ENOSPC`, sustained 100% CPU saturation, disk IOPS storms, network/conntrack floods, and guest/SharedFS abuse), add follow-up SharedFS multi-mount ergonomics, and publish refreshed `v0.9.x` live KVM benchmark results.
+- **Differentiated workload QoS & durable exit diagnostics:** Support dynamic cluster-wide per-template network bandwidth and disk IOPS ceilings with optional tightening-only per-sandbox create overrides strictly bounded by host security ceilings (preserving immutable template manifests and keeping host-uplink shaping out of scope), plus durable compact post-mortem exit summaries for `/logs` across restarts while keeping OOM eviction terminal with volume and checkpoint recovery.
+- **Shared-resource blast-radius & timeout hardening:** Bound guest serial console log growth, isolate helper DNS lookup concurrency and egress authorization hot paths, enforce bounded runtime database, failover, reload, and object-volume/checkpoint timeouts, and ensure artifact-scoped checkpoint staging cleanup.
+- **Operational & data-plane resilience polish:** Supervise helper process reclamation cleanly, decouple SharedFS lifecycle reloads and teardowns from hot paths, bound HTTP TCP-upgrade setup latency, move egress broker auditing off request paths with fair per-sandbox DNS caching, clean up interrupted in-process template build workspaces, and surface local SQLite WAL growth telemetry.
 
 <a id="v10-production-scale"></a>
 
-## v1.0.0 — Rolling-Upgrade & Production Freeze
+## v1.0.0 — Longer-Term Horizon: Rolling-Upgrade & Production Freeze
+
+`v1.0.0` is intentionally not scheduled immediately after `v0.9.2`. CellGlen will remain in the `v0.9.x` line through additional stability, operational-hardening, and production-soak iterations before committing to a long-term API and persisted-format freeze.
 
 - Qualify mixed-version rolling upgrades and publish a formal version support policy.
-- Freeze production APIs, persisted formats and operational defaults after large-fleet endurance, failure recovery and rollback qualification.
+- Freeze production APIs, persisted formats and operational defaults only after sustained multi-release stability, large-fleet endurance, failure recovery and rollback qualification.
 
 <a id="v061-next"></a>
 <a id="v061-current-release"></a>
