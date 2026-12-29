@@ -1031,6 +1031,10 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 	}
 	retain, indeterminateCustody := false, false
+	if cont != nil || retained != nil {
+		// StopForRewind leaves the retired serial inode in the jail until spawn.
+		defer f.diagnostics.enter(i.ID, true)()
+	}
 	defer func() {
 		span.End()
 		cleanup := true
@@ -1047,7 +1051,8 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		// Remove owns listener teardown. After a possibly dispatched thaw,
 		// the retained VM must keep both existing and new sharedfs streams.
 		if err != nil && (owned || rewindEntered) && !retain {
-			c, stop := f.w.operation(context.Background())
+			// Keep the attempt's terminal capture, not its expired deadline.
+			c, stop := f.w.operation(context.WithoutCancel(ctx))
 			e := f.Remove(c, i)
 			stop()
 			cleanup = e == nil
@@ -1393,6 +1398,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		return
 	}
 	owned = true
+	f.diagnostics.forget(i.ID)
 	var n fcNetwork
 	mark("network")
 	phase("network")
@@ -1902,7 +1908,11 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 	}
 	// The helper unlinks the original jail on kill. Take its bounded tail
 	// before that cut and publish a terminal observation only after success.
-	logs := f.readVMLogs(ctx, i.ID, true)
+	var logs vmLogRecord
+	if retained == nil {
+		logs = f.readVMLogs(ctx, i.ID, true)
+		logs.owner = i.Owner
+	}
 	if d, ok := f.driver.(fcRewindStopper); retained != nil && ok {
 		err = d.StopForRewind(ctx, i.ID, n.Index)
 	} else if sk, ok := f.driver.(fcSlotKiller); networkErr == nil && ok {
@@ -1910,11 +1920,11 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 	} else {
 		err = f.driver.Kill(ctx, i.ID)
 	}
+	if retained == nil {
+		f.diagnostics.record(ctx, logs, err == nil)
+	}
 	if err != nil {
 		return err
-	}
-	if logs.Exit != nil {
-		f.diagnostics.record(logs)
 	}
 	f.EvictVsock(i.ID)
 	// Retire the stopped run's memory even when rewind keeps its slot.

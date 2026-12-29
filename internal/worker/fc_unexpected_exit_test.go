@@ -355,9 +355,17 @@ func TestStartupMissingUIDCleansSpawnedVMAfterCancellation(t *testing.T) {
 	fcMust(t, f.Remove(t.Context(), i))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	d := &exitCustodyDriver{status: firecracker.Status{Run: firecracker.RunIdentity{PID: math.MaxInt32, StartTicks: 42}}, afterRestore: cancel}
+	f.jailStateDir = f.Config().Home
+	d := &exitCustodyDriver{status: firecracker.Status{Run: firecracker.RunIdentity{PID: math.MaxInt32, StartTicks: 42}}, afterRestore: func() {
+		fcMust(t, os.WriteFile(filepath.Join(f.vmDir(i.ID), "serial.log"), []byte("kernel panic: private\n"), 0600))
+		cancel()
+	}}
 	f.driver = d
+	ctx, logs := WithTerminalLogCapture(ctx, i.ID, nil)
 	_, err := f.Provision(ctx, i, core.Storage{})
+	if logs.Exit == nil || logs.Exit.Reason != "stopped" || len(logs.SerialTail) != 1 || logs.SerialTail[0] != "kernel panic" {
+		t.Fatalf("cancelled startup lost its own cleanup capture: %+v", logs)
+	}
 	var failure *StartupError
 	if !errors.As(err, &failure) || !failure.NativeStarted() || failure.IndeterminateCustody() || !failure.CleanupComplete() || d.probes != 1 || d.kills != 1 {
 		t.Fatalf("startup disposition: %v probes=%d kills=%d", err, d.probes, d.kills)

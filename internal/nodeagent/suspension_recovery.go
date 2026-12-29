@@ -169,6 +169,11 @@ func (a *Agent) recoverSuspended(ctx context.Context) error {
 			proved = proved && supported
 			if proved && e.phase == "paused" {
 				proved = backend.ProveResidentPaused(ctx, dto.core()) == nil
+				if !proved {
+					if err := a.recoverUnexpectedExit(ctx, dto.core()); err != nil {
+						return err
+					}
+				}
 			}
 			if proved && e.phase == "hibernated" {
 				s, ok := a.suspensionSnapshot(r, dto.core())
@@ -179,6 +184,10 @@ func (a *Agent) recoverSuspended(ctx context.Context) error {
 			}
 			if !proved {
 				a.mu.Lock()
+				if a.active[e.id] || a.custodyUnknown[e.id] {
+					a.mu.Unlock()
+					continue
+				}
 				if a.selfFenced.Load() {
 					a.mu.Unlock()
 					return errControllerNodeFenced

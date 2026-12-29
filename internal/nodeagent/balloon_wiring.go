@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
@@ -63,6 +64,11 @@ func syncBalloonGauge(m *observability.REDMetrics, b *BalloonReclaimController) 
 }
 
 func (a *Agent) SetBalloonController(controller *BalloonReclaimController) {
+	if controller != nil {
+		controller.mu.Lock()
+		controller.hasUnknownCustody = a.hasUnknownCustody
+		controller.mu.Unlock()
+	}
 	a.mu.Lock()
 	a.balloon = controller
 	syncBalloonGauge(a.redMetrics.Load(), controller)
@@ -125,6 +131,12 @@ func (a *Agent) ReconcileBalloon(ctx context.Context) (BalloonReconcileReport, e
 	if err != nil {
 		return BalloonReconcileReport{}, err
 	}
+	// Check the memory fence after releasing the WAL cursor.
+	a.mu.Lock()
+	if len(a.custodyUnknown) != 0 {
+		candidates = slices.DeleteFunc(candidates, func(c SandboxBalloonCandidate) bool { return a.custodyUnknown[c.SandboxID] })
+	}
+	a.mu.Unlock()
 	report, err := controller.Reconcile(ctx, pressure, candidates)
 	syncBalloonGauge(a.redMetrics.Load(), controller)
 	return report, err

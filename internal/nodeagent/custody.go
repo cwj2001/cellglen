@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 
@@ -30,6 +31,7 @@ func (a *Agent) fenceCustody(id string) {
 	}
 	a.custodyUnknown[id] = true
 	a.mu.Unlock()
+	a.forgetBalloon(id)
 }
 
 func (a *Agent) hasUnknownCustody(id string) bool {
@@ -138,37 +140,44 @@ func (a *Agent) finishCustodyPersist(id string, marked bool, err error) {
 		return
 	}
 	slog.Warn("could not persist indeterminate native custody", "sandbox_id", id, "err", err)
-	if !marked {
-		a.mu.Lock()
-		if a.pendingCustodyPersist == nil {
-			a.pendingCustodyPersist = make(map[string]bool)
-		}
-		a.pendingCustodyPersist[id] = true
-		a.mu.Unlock()
+	a.mu.Lock()
+	if a.pendingCustodyPersist == nil {
+		a.pendingCustodyPersist = make(map[string]bool)
 	}
+	a.pendingCustodyPersist[id] = marked
+	a.mu.Unlock()
 }
 
 // Keep the in-memory fence throughout. Overlapping sweeps may both attempt
 // the idempotent writes; a failed retry must never requeue a successful one.
 func (a *Agent) retryPendingCustody(ctx context.Context) error {
 	a.mu.Lock()
-	ids := make([]string, 0, len(a.pendingCustodyPersist))
-	for id := range a.pendingCustodyPersist {
-		ids = append(ids, id)
-	}
+	pending := maps.Clone(a.pendingCustodyPersist)
 	a.mu.Unlock()
 	var failed error
-	for _, id := range ids {
+	for id, marked := range pending {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := a.persistUnknownCustody(ctx, id); err != nil && !a.recordUnknownCustody(id) {
+		err := a.persistUnknownCustody(ctx, id)
+		if err != nil && marked {
+			continue
+		}
+		if err != nil && !a.recordUnknownCustody(id) {
 			failed = err
 			continue
 		}
 		a.mu.Lock()
-		delete(a.pendingCustodyPersist, id)
+		_, stillPending := a.pendingCustodyPersist[id]
+		if err == nil {
+			delete(a.pendingCustodyPersist, id)
+		} else if stillPending {
+			a.pendingCustodyPersist[id] = true
+		}
 		a.mu.Unlock()
+		if err == nil || !stillPending { // This or another retry committed.
+			a.forgetCustodyMarker(id)
+		}
 	}
 	return failed
 }

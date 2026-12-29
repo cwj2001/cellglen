@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/diagnostics"
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
@@ -228,10 +229,17 @@ func TestRewindRetryAfterReplacementFailure(t *testing.T) {
 	}
 	h.stop()
 	h.engine.storage = h.cfg.StorageBindings[0].Storage
-	h.start()
+	// The old jail can survive the process that fenced its serial inode.
+	e := &exitLogEngine{stateEngine: h.engine, at: time.Now().UTC()}
+	startRemoteSuspensionHarness(t, h, e, false)
 	pending, err := h.client.Instance(ctx, i.ID)
 	if err == nil || pending.State != "rewind-pending" {
 		t.Fatalf("lost rewind transition: %q, %v", pending.State, err)
+	}
+	n, err := h.client.Diagnostics(ctx, diagnostics.Query{Kind: "logs", SandboxID: i.ID})
+	mustOK(t, err)
+	if e.inspections.Load() != 0 || n.Logs.Exit != nil || !n.Logs.SerialAt.IsZero() || len(n.Logs.SerialTail) != 0 {
+		t.Fatalf("interrupted rewind exposed the retired jail: %+v", n.Logs)
 	}
 	stepCatalogHTTP(t, h, i.ID, "rewind", `{"step":"later"}`, http.StatusConflict, nil)
 	stepCatalogHTTP(t, h, i.ID, "rewind", `{"step":"retry"}`, http.StatusOK, nil)

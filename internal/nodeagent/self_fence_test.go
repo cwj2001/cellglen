@@ -721,6 +721,60 @@ func (e *lateFenceEffect) launch(ctx context.Context, engine *stateEngine, i cor
 	return nil
 }
 
+func TestRemovalSettlesPendingSibling(t *testing.T) {
+	for _, winner := range []string{"remove:", "fence-remove:"} {
+		for _, via := range []string{"executor", "witness"} {
+			t.Run(winner+via, func(t *testing.T) {
+				h, e := autoPauseHarness(t, 12000, 12003)
+				startSuspensionHarness(t, h, e, true)
+				a, ctx := h.agent, t.Context()
+				i, err := a.Create(ctx, h.request())
+				mustOK(t, err)
+				first := "remove:"
+				if winner == first {
+					first = "fence-remove:"
+				}
+				remove := func(prefix string) error {
+					return remoteError(a.execute(ctx, command{Operation: "remove", ID: i.ID, Key: prefix + i.ID}))
+				}
+				e.mu.Lock()
+				e.removeErr = true
+				e.mu.Unlock()
+				requirePending(t, remove(first))
+				e.mu.Lock()
+				e.removeErr = false
+				e.mu.Unlock()
+				if via == "witness" {
+					faultCompletion(t, h)
+					requirePending(t, remove(winner))
+					clearCompletionFault(t, h)
+					report, err := a.Reconcile(ctx, winner+i.ID)
+					mustOK(t, err)
+					if report.Recovered != 1 {
+						t.Fatalf("witness did not settle removal: %+v", report)
+					}
+				} else {
+					mustOK(t, remove(winner))
+				}
+				success, err := json.Marshal(response{})
+				mustOK(t, err)
+				var done int
+				mustOK(t, a.journal.reader().QueryRow(`SELECT count(*) FROM operations WHERE sid=? AND key IN (?,?)
+					AND phase='done' AND result=?`, i.ID, first+i.ID, winner+i.ID, success).Scan(&done))
+				if done != 2 {
+					t.Fatalf("expected two successful removal outcomes, got %d", done)
+				}
+				a.mu.Lock()
+				a.terminalSeen = map[string]time.Time{i.ID: a.wallTime().Add(-time.Hour)}
+				a.mu.Unlock()
+				if a.pruneTerminalEntities() != 1 {
+					t.Fatal("pending sibling blocked GC")
+				}
+			})
+		}
+	}
+}
+
 func TestFenceInitialWaveOutrunsBlockedOperationSettlement(t *testing.T) {
 	h, _ := fenceTestHarness(t)
 	startRemoteSuspensionHarness(t, h, h.engine, true)

@@ -85,7 +85,7 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) (result res
 		a.mu.Unlock()
 		return refused("expired")
 	}
-	if a.egressIntegrityFencedLocked(i.ID) {
+	if a.custodyUnknown[i.ID] || a.egressIntegrityFencedLocked(i.ID) {
 		a.mu.Unlock()
 		return refused("egress_not_permitted")
 	}

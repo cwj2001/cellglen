@@ -17,15 +17,18 @@ import (
 func (a *Agent) startExitReconciler() {
 	inspector, ok := a.engine.(worker.UnexpectedExitInspector)
 	seconds := a.cfg.UnexpectedExitSweepSeconds
-	if !ok || seconds < 0 {
+	if !ok {
 		return
 	}
-	if seconds == 0 {
+	discover := seconds >= 0
+	if !discover {
+		seconds = 1 // Retry only emergency removals already owned at startup.
+	} else if seconds == 0 {
 		seconds = 5
 	}
 	ctx := a.lifeCtx
 	trigger := make(chan struct{}, 1)
-	if a.resources.SandboxCgroupMetricsEnabled() {
+	if discover && a.resources.SandboxCgroupMetricsEnabled() {
 		a.wg.Go(func() { watchWorkloadOOM(ctx, a.resources.WorkloadOOMKillCount, trigger) })
 	}
 	a.wg.Go(func() {
@@ -41,6 +44,12 @@ func (a *Agent) startExitReconciler() {
 			}
 			if ctx.Err() != nil || a.selfFenced.Load() {
 				return
+			}
+			if !discover {
+				if a.retryUnexpectedExits(ctx) == 0 {
+					return
+				}
+				continue
 			}
 			cursor = a.sweepUnexpectedExits(ctx, inspector, cursor)
 		}
@@ -112,7 +121,7 @@ func (a *Agent) sweepUnexpectedExits(parent context.Context, inspector worker.Un
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	limit := maxExitCandidates - a.retryUnexpectedExits(ctx)
-	if limit == 0 || ctx.Err() != nil {
+	if limit <= 0 || ctx.Err() != nil {
 		return cursor
 	}
 	live, err := inspector.ListLiveSandboxIDs(ctx)
@@ -125,7 +134,7 @@ func (a *Agent) sweepUnexpectedExits(parent context.Context, inspector worker.Un
 	scan, n := cursor, 0
 	for n < limit {
 		rows, err := a.journal.reader().QueryContext(ctx, `SELECT id FROM bindings
-			WHERE kind='instance' AND phase='ready' AND id>? ORDER BY id LIMIT ?`, scan, pageSize)
+			WHERE kind='instance' AND phase IN ('ready','paused') AND id>? ORDER BY id LIMIT ?`, scan, pageSize)
 		if err != nil {
 			return cursor
 		}
@@ -176,7 +185,7 @@ func (a *Agent) sweepUnexpectedExits(parent context.Context, inspector worker.Un
 // Enter and return with a.mu held. The inspection owns active but does not
 // modify the binding or revoke streams. Exact DELETEs wait on the canonical
 // key, then either join admission or proceed on their own after a failed proof.
-func (a *Agent) inspectUnexpectedExitLocked(ctx context.Context, inspector worker.UnexpectedExitInspector, q command, i core.Instance) *worker.UnexpectedExitObservation {
+func (a *Agent) inspectUnexpectedExitLocked(ctx context.Context, inspector worker.UnexpectedExitInspector, q command, i core.Instance, phase string) *worker.UnexpectedExitObservation {
 	id, j := q.ID, a.journal
 	_, removing := a.removals[q.Key]
 	if ctx.Err() != nil || a.closed || a.selfFenced.Load() || i.ID != id || removing || a.active[id] ||
@@ -194,9 +203,9 @@ func (a *Agent) inspectUnexpectedExitLocked(ctx context.Context, inspector worke
 	a.mu.Lock()
 	delete(j.admittingKeys, q.Key)
 	close(done)
-	if err == nil && obs.Exited && ctx.Err() == nil && !a.closed && !a.selfFenced.Load() && a.active[id] && a.fencedOps[id] == nil {
-		cur, phase, err := j.instanceContext(ctx, id)
-		if err == nil && phase == "ready" && sameInstanceIdentity(cur, i) && cur.CreatedAt.Equal(i.CreatedAt) {
+	if err == nil && obs.Exited && ctx.Err() == nil && !a.closed && !a.selfFenced.Load() && !a.custodyUnknown[id] && a.active[id] && a.fencedOps[id] == nil {
+		cur, currentPhase, err := j.instanceContext(ctx, id)
+		if err == nil && currentPhase == phase && sameInstanceIdentity(cur, i) && cur.CreatedAt.Equal(i.CreatedAt) {
 			// Transfer active directly to admission, without an unlock gap.
 			return &obs
 		}

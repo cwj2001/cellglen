@@ -9,6 +9,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/startup"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 type bindingRecord struct {
@@ -243,13 +244,48 @@ func (a *Agent) recoverReady(parent context.Context) error {
 	}
 }
 
+// Failed health or pause proof alone is not evidence of death. Let canonical
+// removal reserve and inspect the exact missing run; the phase-guarded
+// demotion below cannot overwrite an admitted removal.
+func (a *Agent) recoverUnexpectedExit(ctx context.Context, i core.Instance) error {
+	inspector, ok := a.engine.(worker.UnexpectedExitInspector)
+	if !ok || a.rebootDetected || a.hasUnknownCustody(i.ID) || a.egressIntegrityFenced(i.ID) {
+		return nil
+	}
+	probe, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	defer cancel()
+	if live, err := a.engine.IsRunning(probe, i); err != nil || live {
+		return nil
+	}
+	q := command{Operation: "remove", ID: i.ID, Key: "remove:" + i.ID}
+	out := a.executeWithOptions(probe, q, executionOptions{exitInspector: inspector})
+	// An inconclusive inspection returns no effect. A pending removal must
+	// have a durable retry or an exclusive emergency reservation before serving.
+	if out.Pending && !out.CustodyUnknown {
+		a.mu.Lock()
+		owned := a.pendingExits[i.ID] != nil
+		a.mu.Unlock()
+		if !owned {
+			if obs, err := a.pendingUnexpectedExit(ctx, i.ID); err != nil || obs == nil {
+				return errors.New("unexpected exit removal admission unavailable")
+			}
+		}
+	}
+	return nil
+}
+
 // Keep the final fence check and its journal effect atomic with respect to
 // audit failures, even when a fence could only be recorded in memory.
 func (a *Agent) commitReadyProof(ctx context.Context, p *readyProof) (demoted bool, err error) {
 	if i := p.instance; i != nil {
+		if !p.ready {
+			if err := a.recoverUnexpectedExit(ctx, *i); err != nil {
+				return false, err
+			}
+		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.egressIntegrityFencedLocked(p.id) {
+		if a.active[p.id] || a.custodyUnknown[p.id] || a.egressIntegrityFencedLocked(p.id) {
 			return false, nil
 		}
 		if p.ready && !i.EnvdObservation.IsZero() {

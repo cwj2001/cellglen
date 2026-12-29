@@ -3,6 +3,7 @@ package nodeagent
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -125,11 +127,50 @@ func blockCustodyMarkers(t *testing.T, a *Agent) func() {
 func checkCustodyRetry(t *testing.T, a *Agent, id string, want bool) {
 	t.Helper()
 	a.mu.Lock()
-	pending, fenced := a.pendingCustodyPersist[id], a.custodyUnknown[id]
+	_, pending := a.pendingCustodyPersist[id]
+	fenced := a.custodyUnknown[id]
 	a.mu.Unlock()
 	if pending != want || !fenced {
 		t.Fatalf("custody retry pending=%t want=%t fenced=%t", pending, want, fenced)
 	}
+}
+
+func TestCustodyFenceBlocksLiveVolumeAndTrafficRenewal(t *testing.T) {
+	ctx := t.Context()
+	h, base := autoPauseHarness(t, 12000, 12003)
+	e := &liveTestEngine{volumeEngine: &volumeEngine{suspensionStateEngine: base}, slots: 1}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	a := h.agent
+	installTestVolumes(t, a, "work")
+	q := h.request()
+	q.AutoPause = true
+	i, err := s.Create(ctx, q)
+	mustOK(t, err)
+	a.fenceCustody(i.ID) // SQLite still says ready.
+	_, err = a.SetTimeout(ctx, TimeoutRequest{ID: i.ID, OperationID: "renew", TimeoutSeconds: 7200})
+	requirePending(t, err)
+	for _, drain := range []bool{false, true} {
+		page, err := a.Instances(ctx, CatalogRequest{Drain: drain})
+		mustOK(t, err)
+		if len(page.Items) != 1 || page.Items[0].State != "unknown" || page.Running != 0 {
+			t.Fatalf("drain=%t reported fenced binding as running", drain)
+		}
+	}
+	_, err = a.AttachSandboxVolume(ctx, LiveVolumeAttachRequest{SandboxID: i.ID, VolumeID: "work"})
+	if !errors.Is(err, ErrConflict) || len(e.attached) != 0 {
+		t.Fatalf("live attach passed the custody fence: %v", err)
+	}
+	selected := guestproxy.Request{ID: i.ID, Token: i.AccessToken, GuestPort: core.EnvdPort}
+	if err := a.wakeForTraffic(ctx, selected, i.Owner); !errors.Is(err, ErrConflict) {
+		t.Fatalf("wake passed the custody fence: %v", err)
+	}
+	a.expiryWheel.Cancel(i.ID)
+	setWallTime(a, i.ExpiresAt)
+	extend := command{Operation: "autoPauseExtend", ID: i.ID, Key: "ap-extend:" + i.ID + ":" + apOpID(i.ExpiresAt)}
+	if renewed, err := a.autoPauseExtend(ctx, extend, i); renewed || !errors.Is(err, ErrConflict) {
+		t.Fatalf("renewed fenced lease: extended=%t err=%v", renewed, err)
+	}
+	requireAutoPauseDeadline(t, a, i, i.ExpiresAt)
 }
 
 func TestIndeterminateRemovalRetainsCustodyOnFailedSettlement(t *testing.T) {
@@ -151,12 +192,28 @@ func TestIndeterminateRemovalRetainsCustodyOnFailedSettlement(t *testing.T) {
 			requireCustodyPending(t, a.Remove(ctx, i.ID))
 			checkCustodyProjection(t, a, i.ID, "removing", false, false)
 			checkCustodyMarker(t, a, i.ID, !bothFail)
-			checkCustodyRetry(t, a, i.ID, bothFail)
+			checkCustodyRetry(t, a, i.ID, true)
 			if bothFail {
 				unblock() // SQLite still rejects settlement through Close.
 				mustOK(t, a.Close())
 				checkCustodyMarker(t, a, i.ID, true)
+			} else {
+				path := filepath.Join(a.cfg.StateDir, custodyMarkerDir, i.ID)
+				before, err := os.Stat(path)
+				mustOK(t, err)
+				mustOK(t, a.retryPendingCustody(ctx))
+				checkCustodyRetry(t, a, i.ID, true)
+				after, err := os.Stat(path)
+				mustOK(t, err)
+				if !os.SameFile(before, after) {
+					t.Fatal("failed SQLite retry rewrote an already durable marker")
+				}
+				_, err = a.journal.db.Exec("DROP TRIGGER reject_remove_custody")
+				mustOK(t, err)
+				mustOK(t, a.retryPendingCustody(ctx))
 				checkCustodyRetry(t, a, i.ID, false)
+				checkCustodyMarker(t, a, i.ID, false)
+				checkIndeterminateStart(t, a, i.ID)
 			}
 
 			h.stop()
@@ -338,7 +395,7 @@ func TestRestoreIndeterminateCustodyOutlivesConcurrentDelete(t *testing.T) {
 					mustOK(t, a.Close())
 					checkCustodyMarker(t, a, i.ID, false)
 				}
-				checkCustodyRetry(t, a, i.ID, false)
+				checkCustodyRetry(t, a, i.ID, tc.retry == "gc")
 				h.stop()
 				startRemoteSuspensionHarness(t, h, engine, true)
 				checkBlocked(h.agent, true)
