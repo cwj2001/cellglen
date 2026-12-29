@@ -75,6 +75,7 @@ type RewindBackend interface {
 // The Agent's durable backend commits a verified restore before returning.
 // Catalog commits run under the same writer reservation as native operations.
 type durableStepBackend interface {
+	checkStepRestore(snapshotID string) error
 	commitStep(context.Context, StepCheckpoint, StepCheckpoint) error
 	forgetSteps(context.Context, string) error
 	reapSandboxSteps(context.Context, string) error
@@ -262,6 +263,22 @@ func (m *RewindManager) CaptureStep(ctx context.Context, req CaptureStepRequest)
 	return checkpoint, nil
 }
 
+// Check a pinned step before a rewind can revoke streams or a fork can
+// admit any children. The worker rechecks the descriptor at execution.
+func (m *RewindManager) restoreArtifact(s *rewindSandbox, name string) (StepArtifact, error) {
+	index := s.rewindIndex(name)
+	if index < 0 {
+		return StepArtifact{}, ErrStepNotFound
+	}
+	artifact := s.steps[index].Artifact
+	if m.durable != nil {
+		if err := m.durable.checkStepRestore(artifact.Meta["snapshotID"]); err != nil {
+			return StepArtifact{}, err
+		}
+	}
+	return artifact.rewindClone(), nil
+}
+
 // Rewind is non-destructive: even steps captured after the target stay
 // available. Only a verified, identity-preserving restore advances generation.
 func (m *RewindManager) Rewind(ctx context.Context, req RewindRequest) (RewindResult, error) {
@@ -280,14 +297,13 @@ func (m *RewindManager) Rewind(ctx context.Context, req RewindRequest) (RewindRe
 	if !s.identity.rewindSameSandbox(req.Identity) {
 		return RewindResult{}, ErrRewindIdentityMismatch
 	}
-	index := s.rewindIndex(req.Step)
-	if index < 0 {
-		return RewindResult{}, ErrStepNotFound
+	artifact, err := m.restoreArtifact(s, req.Step)
+	if err != nil {
+		return RewindResult{}, err
 	}
 	if m.durable != nil && s.generation == math.MaxInt64 {
 		return RewindResult{}, ErrRewindBackendUnavailable
 	}
-	artifact := s.steps[index].Artifact.rewindClone()
 	restored, err := m.backend.RestoreInPlace(ctx, req.Identity, artifact)
 	if err != nil {
 		return RewindResult{}, fmt.Errorf("restore step %q: %w", req.Step, err)

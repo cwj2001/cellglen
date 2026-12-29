@@ -1,12 +1,9 @@
 package firecracker
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -66,62 +63,11 @@ func (c VsockConfig) Validate() error {
 	return nil
 }
 
-func ResolveJailVsockPath(jailRootDir, jailUDSPath string) (string, error) {
-	// IsLocal confines Join to the jail even before the socket exists.
-	name := strings.TrimPrefix(jailUDSPath, "/")
-	if !validVsockPath(jailRootDir) || !filepath.IsLocal(name) || name == "." || filepath.Clean(name) != name || strings.ContainsRune(name, 0) {
-		return "", errors.New("invalid jailed vsock path")
-	}
-	return filepath.Join(jailRootDir, name), nil
-}
-
 func HostVsockUDSPath(stateDir, vmID string) (string, error) {
 	if !validVsockPath(stateDir) || !validID.MatchString(vmID) {
 		return "", errors.New("invalid vsock state directory or VM ID")
 	}
 	return filepath.Join(stateDir, "vms", vmID, "root", JailVsockSock), nil
-}
-
-func (d *Driver) ConfigureVsock(ctx context.Context, id string, guestCID uint32) error {
-	cfg := VsockConfig{GuestCID: guestCID, UDSPath: JailVsockSock}
-	if err := cfg.Validate(); err != nil {
-		return err
-	}
-	return d.api(ctx, id, http.MethodPut, "/vsock", cfg)
-}
-
-func PutVsock(ctx context.Context, apiSocketPath string, cfg VsockConfig) error {
-	if err := cfg.Validate(); err != nil {
-		return err
-	}
-	if !validVsockPath(apiSocketPath) {
-		return errors.New("invalid Firecracker API socket path")
-	}
-	body, err := json.Marshal(cfg)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://firecracker/vsock", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return dialVsockUDS(ctx, apiSocketPath)
-	}}
-	defer tr.CloseIdleConnections()
-	resp, err := tr.RoundTrip(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		out, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
-		return fmt.Errorf("Firecracker PUT /vsock: %s: %s", resp.Status, out)
-	}
-	return nil
 }
 
 type AirGappedSpec struct {
@@ -169,7 +115,7 @@ func ClassifyAirGapped(spec AirGappedSpec) (eligible bool, reason string) {
 	return true, ""
 }
 
-// Pin the parent during dial or bind so a long VM home never enters sun_path.
+// Pin the parent during dial so a long VM home never enters sun_path.
 func openVsockDir(path string) (int, string, error) {
 	fd, err := unix.Open(filepath.Dir(path), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -292,7 +238,7 @@ func connectVsock(raw *net.UnixConn, port uint32) (uint32, error) {
 	return 0, errors.New("invalid Firecracker vsock banner")
 }
 
-// VsockMux owns all streams and listeners for one VM, including HTTP pools.
+// VsockMux owns dialed streams and HTTP pools for one VM.
 type VsockMux struct {
 	path     string
 	guestCID uint32
@@ -303,7 +249,6 @@ type VsockMux struct {
 	cancel     context.CancelFunc
 	dials      sync.WaitGroup
 	conns      map[*VsockConn]struct{}
-	listeners  map[*vsockListener]struct{}
 	transports []*http.Transport
 	once       sync.Once
 	closeErr   error
@@ -319,7 +264,7 @@ func NewVsockMux(udsPath string, guestCID uint32, opts ...VsockOption) (*VsockMu
 	if err := (VsockConfig{GuestCID: guestCID, UDSPath: udsPath}).Validate(); err != nil {
 		return nil, err
 	}
-	m := &VsockMux{path: udsPath, guestCID: guestCID, conns: make(map[*VsockConn]struct{}), listeners: make(map[*vsockListener]struct{})}
+	m := &VsockMux{path: udsPath, guestCID: guestCID, conns: make(map[*VsockConn]struct{})}
 	m.lifetime, m.cancel = context.WithCancel(context.Background())
 	for _, opt := range opts {
 		opt(m)
@@ -372,16 +317,6 @@ func VsockEnvdURL(port uint32) string {
 }
 
 func (m *VsockMux) NewHTTPTransport() *http.Transport {
-	return m.newHTTPTransport(nil)
-}
-
-func (m *VsockMux) NewH2CTransport() *http.Transport {
-	p := new(http.Protocols)
-	p.SetUnencryptedHTTP2(true)
-	return m.newHTTPTransport(p)
-}
-
-func (m *VsockMux) newHTTPTransport(protocols *http.Protocols) *http.Transport {
 	tr := &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
@@ -395,7 +330,6 @@ func (m *VsockMux) newHTTPTransport(protocols *http.Protocols) *http.Transport {
 			}
 			return m.DialContext(ctx, uint32(n))
 		},
-		Protocols:           protocols,
 		ForceAttemptHTTP2:   true,
 		DisableCompression:  true,
 		MaxIdleConns:        128,
@@ -410,103 +344,16 @@ func (m *VsockMux) newHTTPTransport(protocols *http.Protocols) *http.Transport {
 	return tr
 }
 
-func GuestHostListenerPath(udsPath string, hostPort uint32) (string, error) {
-	if !validVsockPath(udsPath) || hostPort == 0 || hostPort == VsockPortAny {
-		return "", errors.New("invalid vsock host endpoint")
-	}
-	return fmt.Sprintf("%s_%d", udsPath, hostPort), nil
-}
-
-type vsockListener struct {
-	ln       *net.UnixListener
-	mux      *VsockMux
-	port     uint32
-	path     string
-	socket   os.FileInfo
-	once     sync.Once
-	closeErr error
-}
-
-func (m *VsockMux) ListenHostPort(hostPort uint32) (net.Listener, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.lifetime.Err() != nil {
-		return nil, net.ErrClosed
-	}
-	path, err := GuestHostListenerPath(m.path, hostPort)
-	if err != nil {
-		return nil, err
-	}
-	fd, short, err := openVsockDir(path)
-	if err != nil {
-		return nil, err
-	}
-	defer unix.Close(fd)
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: short, Net: "unix"})
-	if err != nil {
-		return nil, err
-	}
-	// The proc path will stop naming this directory once fd is closed.
-	ln.SetUnlinkOnClose(false)
-	st, err := os.Lstat(short)
-	if err != nil {
-		ln.Close()
-		return nil, err
-	}
-	l := &vsockListener{ln: ln, mux: m, port: hostPort, path: path, socket: st}
-	if err := os.Chmod(short, 0600); err != nil {
-		return nil, errors.Join(err, l.cleanup())
-	}
-	m.listeners[l] = struct{}{}
-	return l, nil
-}
-
-func (l *vsockListener) Addr() net.Addr { return VsockAddr{VsockHostCID, l.port} }
-
-func (l *vsockListener) Accept() (net.Conn, error) {
-	c, err := l.ln.AcceptUnix()
-	if err != nil {
-		return nil, err
-	}
-	// Guest-initiated streams have no CONNECT banner or source port.
-	return l.mux.track(&VsockConn{UnixConn: c, hostPort: l.port, guest: VsockAddr{Port: VsockPortAny}})
-}
-
-func (l *vsockListener) cleanup() error {
-	err := l.ln.Close()
-	st, e := os.Lstat(l.path)
-	if e == nil && os.SameFile(st, l.socket) {
-		e = unix.Unlink(l.path)
-	}
-	if errors.Is(e, os.ErrNotExist) {
-		return err
-	}
-	return errors.Join(err, e)
-}
-
-func (l *vsockListener) Close() error {
-	l.once.Do(func() {
-		l.closeErr = l.cleanup()
-		l.mux.mu.Lock()
-		delete(l.mux.listeners, l)
-		l.mux.mu.Unlock()
-	})
-	return l.closeErr
-}
-
 func (m *VsockMux) Close() error {
 	m.once.Do(func() {
 		// Detach under the lock. Transport and stream Close call back into m.
 		m.mu.Lock()
 		m.cancel()
-		transports, listeners, conns := m.transports, m.listeners, m.conns
-		m.transports, m.listeners, m.conns = nil, nil, nil
+		transports, conns := m.transports, m.conns
+		m.transports, m.conns = nil, nil
 		m.mu.Unlock()
 		for _, tr := range transports {
 			tr.CloseIdleConnections()
-		}
-		for l := range listeners {
-			m.closeErr = errors.Join(m.closeErr, l.Close())
 		}
 		for c := range conns {
 			m.closeErr = errors.Join(m.closeErr, c.Close())

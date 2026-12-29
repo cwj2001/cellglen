@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from functools import cache
 from typing import Any, Generic, TypeVar
+from warnings import warn
 
 from typing_extensions import Self
 
@@ -71,6 +72,7 @@ class SandboxInfo(Model):
     error_code: str | None = wire("errorCode")
     error: str | None = None
     failure_reason: str | None = wire("failureReason")
+    spawn_capability: str | None = wire("spawnCapability", secret=True)
 
 
 @dataclass(frozen=True)
@@ -191,6 +193,9 @@ class TemplateInfo(Model):
     log_entries: list[JSON] | None = wire("logEntries")
     logs_offset: int | None = wire("logsOffset")
     error: str | None = None
+    tags: list[str] | None = None
+    synced_nodes: list[str] | None = wire("syncedNodes")
+    sync_errors: dict[str, str] | None = wire("syncErrors")
 
 
 @dataclass(frozen=True)
@@ -232,6 +237,8 @@ class BatchResult:
 
 @dataclass(frozen=True)
 class PolicyRevision(Model):
+    """Deprecated policy model retained for compatibility with v0.9.x callers."""
+
     id: str
     incarnation: str
     revision: int
@@ -240,6 +247,9 @@ class PolicyRevision(Model):
     max_snapshots: int = field(metadata={"wire": "maxSnapshots"})
     http_port_policy: JSON | None = wire("httpPortPolicy")
     tiered_demotion: JSON | None = wire("tieredDemotion")
+
+    def __post_init__(self) -> None:
+        warn("PolicyRevision is deprecated", DeprecationWarning, stacklevel=3)
 
 
 @dataclass(frozen=True)

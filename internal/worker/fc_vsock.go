@@ -2,8 +2,6 @@ package worker
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -129,22 +127,4 @@ func (f *Firecracker) AirGappedSpec(i core.Instance) firecracker.AirGappedSpec {
 // AirGappedEligible reports whether the VM can run with vsock alone.
 func (f *Firecracker) AirGappedEligible(i core.Instance) bool {
 	return firecracker.AirGappedEligibility(f.AirGappedSpec(i))
-}
-
-// DialAirGappedVsockTransport uses the private jail's default guest CID
-// when guestCID is zero, after verifying the sandbox has a reservation.
-func (f *Firecracker) DialAirGappedVsockTransport(i core.Instance, udsPath string, guestCID uint32, opts ...firecracker.VsockOption) (*http.Transport, *firecracker.VsockMux, error) {
-	if ok, reason := firecracker.ClassifyAirGapped(f.AirGappedSpec(i)); !ok {
-		return nil, nil, fmt.Errorf("Firecracker instance is not air-gapped: %s", reason)
-	}
-	if guestCID == 0 {
-		if !identifier.MatchString(i.ID) {
-			return nil, nil, errors.New("invalid instance ID")
-		}
-		if _, err := f.slotForInstance(i.ID); err != nil {
-			return nil, nil, err
-		}
-		guestCID = firecracker.VsockMinGuestCID
-	}
-	return NewVsockHTTPTransport(udsPath, guestCID, opts...)
 }

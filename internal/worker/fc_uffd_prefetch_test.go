@@ -31,15 +31,6 @@ func TestFCUFFDHotChunkHint(t *testing.T) {
 	if h.Seal()[0] != 9 {
 		t.Fatal("returned hints alias the recorder")
 	}
-	static := []uint64{3, 7, 3, 4}
-	rounds := [][]uint64{h.Seal(), {2, 11, 2}, {11, 8}}
-	if got := MergeHotChunkHints(static, rounds...); !slices.Equal(got, []uint64{11, 8, 2, 9, 7, 3, 4}) {
-		t.Fatalf("new hot chunks did not outrank stale chunks: %v", got)
-	}
-	rounds = append(rounds, []uint64{42, 11})
-	if got := MergeHotChunkHints(static, rounds...); !slices.Equal(got, []uint64{42, 11, 8, 2, 3, 7, 4}) {
-		t.Fatalf("stale chunk did not expire or template was lost: %v", got)
-	}
 	var concurrent HotChunkHint
 	var wg sync.WaitGroup
 	for i := range 16 {
@@ -51,15 +42,9 @@ func TestFCUFFDHotChunkHint(t *testing.T) {
 	}
 	wg.Wait()
 	full := concurrent.Seal()
-	merged := MergeHotChunkHints(full, []uint64{1000, 1000, 1001})
-	if len(full) != 256 || len(merged) != 256 || merged[0] != 1000 || merged[1] != 1001 {
-		t.Fatalf("window bounds or priority: %d, %v", len(full), merged)
-	}
-	for _, list := range [][]uint64{full, merged} {
-		slices.Sort(list)
-		if len(slices.Compact(list)) != 256 {
-			t.Fatal("duplicate entries consumed hint capacity")
-		}
+	slices.Sort(full)
+	if len(full) != 256 || len(slices.Compact(full)) != 256 {
+		t.Fatal("duplicate entries consumed hint capacity")
 	}
 }
 

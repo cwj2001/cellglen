@@ -70,6 +70,21 @@ func forkTestSetup(t *testing.T, steps *rewindTestBackend, b *forkTestBackend, c
 	return f, ForkFromStepRequest{SourceSandboxID: id.SandboxID, StepName: "start", Count: 5}
 }
 
+func TestForkFromStepRejectsRolloutClockBeforeStepLookup(t *testing.T) {
+	b := &forkTestBackend{}
+	f, req := forkTestSetup(t, &rewindTestBackend{}, b, nil)
+	req.StepName = "missing"
+	for _, clock := range []int64{-1, maxRolloutClockUnix + 1} {
+		req.Deterministic = &DeterministicRolloutSpec{FixedClockUnix: clock}
+		if _, err := f.ForkFromStep(t.Context(), req); !errors.Is(err, ErrInvalidRolloutClock) {
+			t.Fatalf("clock %d: expected clock rejection before step lookup, got %v", clock, err)
+		}
+	}
+	if len(b.spawned) != 0 {
+		t.Fatal("invalid clock spawned branches")
+	}
+}
+
 func TestForkFromStep(t *testing.T) {
 	steps := &rewindTestBackend{capture: func(SandboxIdentity, string) (StepArtifact, error) {
 		return StepArtifact{Ref: "shared-diff", Meta: map[string]string{"format": "FCSDC1"}}, nil

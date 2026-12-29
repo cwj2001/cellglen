@@ -23,6 +23,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/minio/minio-go/v7"
 )
 
@@ -114,9 +115,82 @@ func rangeTestPages(n int) [][]byte {
 	return pages
 }
 
+// referenceRangeObject is the independent v1 encoder for wire parity tests.
+// Unlike the streaming writer, it can also construct short interior chunks.
+func referenceRangeObject(chunks [][]byte, chunkSize uint32, opts EncodeRangeChunkOptions) ([]byte, error) {
+	count := len(chunks)
+	if chunkSize == 0 || count == 0 || uint64(count) > math.MaxUint32 || opts.GapBytes < 0 {
+		return nil, ErrInvalid
+	}
+	var encoder *zstd.Encoder
+	if opts.Zstd {
+		var err error
+		encoder, err = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			return nil, err
+		}
+		defer encoder.Close()
+	}
+	footer := rangeChunkFooter{Version: rangeChunkVersion, ChunkSize: chunkSize, ChunkCount: uint32(count)}
+	copy(footer.Magic[:], rangeChunkMagic)
+	entries := make([]RangeChunkIndexEntry, count)
+	var data []byte
+	for i, chunk := range chunks {
+		if len(chunk) == 0 || uint64(len(chunk)) > uint64(chunkSize) {
+			return nil, ErrInvalid
+		}
+		entry := &entries[i]
+		entry.LogicalLength = uint32(len(chunk))
+		entry.CRC32C = crc32.Checksum(chunk, rangeChunkCRC)
+		footer.LogicalSize += uint64(len(chunk))
+		if opts.SparseZeros && len(bytes.Trim(chunk, "\x00")) == 0 {
+			entry.Offset = uint64(len(data))
+			entry.Flags = RangeChunkFlagZero
+			continue
+		}
+		if len(data) != 0 {
+			if opts.GapBytes > math.MaxInt-len(data)-len(chunk) {
+				return nil, ErrInvalid
+			}
+			data = append(data, make([]byte, opts.GapBytes)...)
+		}
+		start := len(data)
+		entry.Offset = uint64(start)
+		if encoder != nil {
+			data = encoder.EncodeAll(chunk, data)
+		}
+		if encoder != nil && len(data)-start < len(chunk) {
+			entry.Flags = RangeChunkFlagZstd
+		} else {
+			data = append(data[:start], chunk...)
+		}
+		entry.StoredLength = uint32(len(data) - start)
+	}
+	if count > (math.MaxInt-RangeChunkFooterSize-len(data))/RangeChunkIndexEntrySize {
+		return nil, ErrInvalid
+	}
+	footer.IndexOffset = uint64(len(data))
+	var err error
+	data, err = binary.Append(data, binary.LittleEndian, entries)
+	if err != nil {
+		return nil, err
+	}
+	index := data[footer.IndexOffset:]
+	footer.IndexLength = uint64(len(index))
+	footer.IndexCRC32C = crc32.Checksum(index, rangeChunkCRC)
+	start := len(data)
+	data, err = binary.Append(data, binary.LittleEndian, footer)
+	if err != nil {
+		return nil, err
+	}
+	checksum := len(data) - 4
+	binary.LittleEndian.PutUint32(data[checksum:], crc32.Checksum(data[start:checksum], rangeChunkCRC))
+	return data, nil
+}
+
 func newRangeTestClient(t *testing.T, chunks [][]byte, opts EncodeRangeChunkOptions) *rangeTestClient {
 	t.Helper()
-	data, err := EncodeRangeChunkedObject(chunks, rangePage, opts)
+	data, err := referenceRangeObject(chunks, rangePage, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1051,11 +1125,6 @@ func TestRangeChunkReaderInvalidInputs(t *testing.T) {
 	}
 	if got, err := r.ReadChunks(ctx, nil); err != nil || len(got) != 0 || len(c.calls) != 0 {
 		t.Fatalf("empty or invalid reads: %v, chunks=%d GETs=%v", err, len(got), c.calls)
-	}
-	for _, chunks := range [][][]byte{nil, {nil}, {make([]byte, rangePage+1)}} {
-		if _, err := EncodeRangeChunkedObject(chunks, rangePage, EncodeRangeChunkOptions{}); !errors.Is(err, ErrInvalid) {
-			t.Fatalf("invalid chunks: %v", err)
-		}
 	}
 }
 

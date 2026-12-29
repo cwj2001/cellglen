@@ -97,6 +97,9 @@ func (f *Firecracker) RestoreStepInPlace(ctx context.Context, i core.Instance, s
 	if d.SourceID != i.ID || d.TemplateID != i.TemplateID || !d.matchesDisk(i.DiskSizeMB) {
 		return errors.New("step snapshot does not belong to this sandbox and template")
 	}
+	if err = d.checkMemoryRestore(); err != nil {
+		return err
+	}
 	// The capture descriptor records the actual NIC layout, not merely
 	// whether the instance would have been eligible for a no-NIC template.
 	retained, err := f.rewindNetwork(ctx, i, d.Vsock)
@@ -136,7 +139,7 @@ func (f *Firecracker) RestoreStepInPlace(ctx context.Context, i core.Instance, s
 			}
 		}
 	}
-	_, err = f.startVM(ctx, i, s, &snap, witness, retained)
+	_, err = f.startVM(ctx, i, s, &snap, witness, retained, &d)
 	return err
 }
 

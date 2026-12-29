@@ -76,7 +76,37 @@ func decodePolicy(raw []byte, strict bool, dst any) error {
 func DecodePolicy(raw []byte, strict bool) (PolicyBundle, error) {
 	var p PolicyBundle
 	err := decodePolicy(raw, strict, (*policyFields)(&p))
+	if err == nil {
+		err = normalizeBalloonReclaim(p.Governance, strict)
+	}
 	return p, err
+}
+
+// v0.9.1 persisted an ineffective runtime knob. Drop only that exact boolean
+// from old revisions; keep sibling fields and leave fresh declarations strict.
+func normalizeBalloonReclaim(g *GovernancePolicy, strict bool) error {
+	if g == nil || len(g.BalloonReclaim) == 0 || g.BalloonReclaim[0] != '{' {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(g.BalloonReclaim, &fields); err != nil {
+		return err
+	}
+	const retired = "enableFreePageReporting"
+	value, found := fields[retired]
+	if !found {
+		return nil
+	}
+	if strict {
+		return errors.New("balloonReclaim.enableFreePageReporting has been removed")
+	}
+	if !bytes.Equal(value, []byte("true")) && !bytes.Equal(value, []byte("false")) {
+		return errors.New("legacy balloonReclaim.enableFreePageReporting must be a boolean")
+	}
+	delete(fields, retired)
+	var err error
+	g.BalloonReclaim, err = json.Marshal(fields)
+	return err
 }
 
 func (p *PolicyBundle) UnmarshalJSON(raw []byte) error {
@@ -121,6 +151,9 @@ func (p PolicyLogEntry) MarshalJSON() ([]byte, error) {
 func (p *PolicyLogEntry) UnmarshalJSON(raw []byte) error {
 	var fields policyLogFields
 	if err := decodePolicy(raw, false, &fields); err != nil {
+		return err
+	}
+	if err := normalizeBalloonReclaim(fields.Governance, false); err != nil {
 		return err
 	}
 	next := PolicyLogEntry{PolicyBundle: PolicyBundle(fields.policyFields), RefreshOnly: fields.RefreshOnly}

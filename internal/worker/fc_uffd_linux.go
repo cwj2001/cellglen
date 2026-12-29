@@ -37,13 +37,11 @@ type fcUFFDRegistration struct {
 type fcUFFDManager struct {
 	mu             sync.Mutex
 	handlers       map[string]fcUFFDRegistration
-	sharedMemfds   sync.Map // instance ID -> *fcSharedMemfd, retired with its handler
 	fallbackLogged atomic.Bool
 
-	envLookup           func() string
-	probe               func() error
-	checkSharedMemfdTHP func() error
-	uffdOpts            []firecracker.UFFDOption
+	envLookup func() string
+	probe     func() error
+	uffdOpts  []firecracker.UFFDOption
 }
 
 // Decide once, before any native effects or the choice of materialization.
@@ -805,15 +803,10 @@ func fcMaterializeRestore(ctx context.Context, source string, m *fcHibernationMe
 // The second result is true only when guarded kill proved the returned run dead.
 func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSnapshot, disk string, n fcNetwork, placement RuntimeCPUPlacement, overlay *fcUFFDOverlay, remote *RangeChunkUFFDBacking) (fcRun, bool, error) {
 	defer phasetrace.StartFromContext(ctx, phasetrace.CategoryUFFD, "uffd_setup").End()
-	shared, err := f.resolveSharedMemfdMode(ctx)
-	if err != nil {
-		if remote != nil {
-			err = errors.Join(err, remote.Close())
-		}
-		return fcRun{}, false, err
-	}
-	input.SharedMemfd = shared
-	var backing firecracker.UFFDBacking
+	var (
+		backing firecracker.UFFDBacking
+		err     error
+	)
 	switch {
 	case remote != nil:
 		backing = remote
@@ -826,8 +819,7 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 	if err != nil {
 		return fcRun{}, false, err
 	}
-	size := backing.Size()
-	h, sock, err := f.listenUFFD(id, backing, firecracker.UFFDOptions{ExpectSharedMemfd: shared, PrefillMaxBytes: fcMaxPrefillBytes})
+	h, sock, err := f.listenUFFD(id, backing, firecracker.UFFDOptions{PrefillMaxBytes: fcMaxPrefillBytes})
 	if err != nil {
 		return fcRun{}, false, errors.Join(err, backing.Close())
 	}
@@ -878,37 +870,7 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 	if err != nil {
 		return run, false, err
 	}
-	if shared {
-		if err := f.attachSharedMemfd(id, h, size); err != nil {
-			// The monitor may already be running. Never retry a dispatched
-			// load or retire its pager without proof of termination.
-			fenceCtx, cancel := f.w.operation(context.Background())
-			defer cancel()
-			killErr := driver.KillUFFDRun(fenceCtx, id, n.Index, identity)
-			return run, killErr == nil, errors.Join(err, killErr)
-		}
-	}
 	return run, false, ctx.Err()
-}
-
-// Serialize transfer with forget/close so even a VM exit during registration
-// cannot orphan a file or attach it to a replacement using the same ID.
-func (f *Firecracker) attachSharedMemfd(id string, h *firecracker.UFFDHandler, size int64) error {
-	m := &f.uffd
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	reg := m.handlers[id]
-	if reg.handler != h {
-		return errors.New("UFFD run changed during SharedMemfd handoff")
-	}
-	memfd := h.TakeSharedMemfd()
-	if memfd == nil {
-		return errors.New("UFFD stopped before SharedMemfd handoff")
-	}
-	if err := f.registerSharedMemfd(id, memfd, size, reg.hint); err != nil {
-		return errors.Join(err, memfd.Close())
-	}
-	return nil
 }
 
 // checkUFFDRun is used both for startup inventory and individual liveness
@@ -940,11 +902,6 @@ func (f *Firecracker) forgetUFFD(id string, h *firecracker.UFFDHandler) bool {
 	defer m.mu.Unlock()
 	if m.handlers[id].handler != h {
 		return false
-	}
-	// The supervisor is the sole Done watcher for this run. Retire its
-	// RAM before making the ID available for a replacement.
-	if err := f.closeSharedMemfd(id); err != nil {
-		log.Printf("firecracker_shared_memfd_close id=%s error=%q", id, err)
 	}
 	if err := f.stopSharedFSForVM(id); err != nil {
 		log.Printf("firecracker_sharedfs_close id=%s error=%q", id, err)
@@ -1079,12 +1036,11 @@ func (f *Firecracker) closeUFFD(id string) error {
 	m.mu.Lock()
 	h := m.handlers[id].handler
 	delete(m.handlers, id)
-	err := f.closeSharedMemfd(id)
 	m.mu.Unlock()
 	if h != nil {
-		err = errors.Join(err, h.Close())
+		return h.Close()
 	}
-	return err
+	return nil
 }
 
 func (f *Firecracker) CloseUFFD() error {
@@ -1092,12 +1048,8 @@ func (f *Firecracker) CloseUFFD() error {
 	m.mu.Lock()
 	handlers := m.handlers
 	m.handlers = nil
-	var err error
-	m.sharedMemfds.Range(func(id, _ any) bool {
-		err = errors.Join(err, f.closeSharedMemfd(id.(string)))
-		return true
-	})
 	m.mu.Unlock()
+	var err error
 	for _, reg := range handlers {
 		err = errors.Join(err, reg.handler.Close())
 	}

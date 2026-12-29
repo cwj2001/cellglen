@@ -18,7 +18,7 @@ nodeAgent:
   checkpointStore: *store
   config:
     httpPorts: [8080, 9000]
-    volumes: {backend: object, objectPrefix: prod/volume-store, maxTotalBytes: 8589934592}
+    volumes: {backend: object, objectPrefix: prod/volume-store}
     sharedChunkCacheBytes: 134217728
     enableRangeUffdRestore: true
     autoPauseRetentionSeconds: 900

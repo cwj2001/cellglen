@@ -1129,7 +1129,11 @@ func (s *Server) ExecuteWithLimits(ctx context.Context, user UserInfo, cfg *Proc
 	return capture.result(int(proc.endEvent.ExitCode), errors.Is(ctx.Err(), context.DeadlineExceeded)), nil
 }
 
-type execRequest struct {
+// MaxExecRequestBytes bounds the JSON body of POST /exec.
+const MaxExecRequestBytes = 1 << 20
+
+// ExecRequest is the JSON body for POST /exec.
+type ExecRequest struct {
 	Process        *ProcessConfig `json:"process"`
 	MaxStdoutBytes int64          `json:"maxStdoutBytes"`
 	MaxStderrBytes int64          `json:"maxStderrBytes"`
@@ -1150,8 +1154,8 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "unknown user")
 		return
 	}
-	var req execRequest
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	var req ExecRequest
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxExecRequestBytes))
 	if err != nil || !decodeStrictJSON(body, &req) || req.TimeoutMs < 0 || req.TimeoutMs > int64((1<<63-1)/time.Millisecond) {
 		writeJSONError(w, http.StatusBadRequest, "invalid exec request")
 		return

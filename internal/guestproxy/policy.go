@@ -479,14 +479,6 @@ func dataRoute(method, pathname string) bool {
 		return method == http.MethodGet || method == http.MethodPost || method == http.MethodDelete
 	case "/pty/attach":
 		return method == http.MethodGet
-	case "/workspace/checkpoints":
-		return method == http.MethodGet || method == http.MethodPost
-	}
-	if rest, ok := strings.CutPrefix(pathname, "/workspace/checkpoints/"); ok {
-		if name, restore := strings.CutSuffix(rest, "/restore"); restore {
-			return method == http.MethodPost && name != "" && !strings.ContainsAny(name, "/%")
-		}
-		return method == http.MethodDelete && rest != "" && !strings.ContainsAny(rest, "/%")
 	}
 	if method != http.MethodPost {
 		return false

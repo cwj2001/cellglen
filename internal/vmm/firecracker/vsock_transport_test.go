@@ -2,7 +2,6 @@ package firecracker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,8 +18,6 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/egress"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 )
 
 func TestVsockConfigAndPaths(t *testing.T) {
@@ -59,24 +56,8 @@ func TestVsockConfigAndPaths(t *testing.T) {
 		if _, err := NewVsockMux(path, 3); err == nil {
 			t.Errorf("mux accepted %q", path)
 		}
-		if _, err := ResolveJailVsockPath(path, JailVsockSock); err == nil {
-			t.Errorf("accepted jail root %q", path)
-		}
 		if _, err := HostVsockUDSPath(path, "vm"); err == nil {
 			t.Errorf("accepted state directory %q", path)
-		}
-		if _, err := GuestHostListenerPath(path, 1); err == nil {
-			t.Errorf("accepted listener path %q", path)
-		}
-	}
-	for _, path := range []string{"", ".", "/", "..", "../s", "/../s", "//run/s", "run/../s", "/run/../../s", "/run/\x00"} {
-		if _, err := ResolveJailVsockPath("/jail", path); err == nil {
-			t.Errorf("accepted jail traversal or unclean path %q", path)
-		}
-	}
-	for _, path := range []string{JailVsockSock, "vsock/vsock.sock"} {
-		if got, err := ResolveJailVsockPath("/jail", path); err != nil || got != "/jail/vsock/vsock.sock" {
-			t.Errorf("resolve %q: %q, %v", path, got, err)
 		}
 	}
 	if got, err := HostVsockUDSPath("/state", "vm-1"); err != nil || got != "/state/vms/vm-1/root/vsock/vsock.sock" {
@@ -88,9 +69,6 @@ func TestVsockConfigAndPaths(t *testing.T) {
 		}
 	}
 	for _, port := range []uint32{0, VsockPortAny} {
-		if _, err := GuestHostListenerPath(JailVsockSock, port); err == nil {
-			t.Errorf("accepted host port %d", port)
-		}
 		var op *net.OpError
 		if _, err := DialVsockContext(t.Context(), JailVsockSock, port, 0); err == nil || errors.As(err, &op) {
 			t.Errorf("invalid port reached dial: %v", err)
@@ -130,59 +108,6 @@ func serveVsockHTTP(t *testing.T, ln net.Listener, h http.Handler) {
 			t.Errorf("serve: %v", err)
 		}
 	})
-}
-
-func TestVsockPut(t *testing.T) {
-	state := filepath.Join(t.TempDir(), strings.Repeat("s", 120))
-	api := filepath.Join(state, "vms", "vm-1", "root", "run", "api.sock")
-	if err := os.MkdirAll(filepath.Dir(api), 0700); err != nil {
-		t.Fatal(err)
-	}
-	var requests atomic.Int32
-	serveVsockHTTP(t, listenTestUDS(t, api), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		if r.Method != "PUT" || r.Host != "firecracker" || r.URL.Path != "/vsock" || r.Header.Get("Content-Type") != "application/json" {
-			t.Errorf("unexpected request: %s %s%s %v", r.Method, r.Host, r.URL, r.Header)
-		}
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["uds_path"] != "/vsock/vsock.sock" {
-			t.Errorf("bad request body: %v, %v", body, err)
-		}
-		switch body["guest_cid"] {
-		case float64(3):
-			if len(body) != 3 || body["vsock_id"] != "envd" {
-				t.Errorf("missing vsock ID: %v", body)
-			}
-		case float64(4):
-			if len(body) != 2 {
-				t.Errorf("unexpected driver fields: %v", body)
-			}
-		case float64(5):
-			w.WriteHeader(http.StatusOK)
-			return
-		default:
-			t.Errorf("unexpected guest CID: %v", body)
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	cfg := VsockConfig{GuestCID: 3, UDSPath: JailVsockSock, VsockID: "envd"}
-	if err := PutVsock(t.Context(), api, cfg); err != nil {
-		t.Fatal(err)
-	}
-	d := Driver{Root: state, loadAPIJailConfig: func(string) (JailConfig, error) { return JailConfig{StateDir: state}, nil }}
-	if err := d.ConfigureVsock(t.Context(), "vm-1", 4); err != nil {
-		t.Fatal(err)
-	}
-	cfg.GuestCID = 5
-	if err := PutVsock(t.Context(), api, cfg); err == nil {
-		t.Fatal("accepted non-204 response")
-	}
-	if err := PutVsock(t.Context(), filepath.Dir(api)+"/./api.sock", cfg); err == nil {
-		t.Fatal("accepted unclean API path")
-	}
-	if PutVsock(t.Context(), api, VsockConfig{}) == nil || d.ConfigureVsock(t.Context(), "vm-1", 2) == nil || requests.Load() != 3 {
-		t.Fatal("invalid configuration reached Firecracker")
-	}
 }
 
 func readVsockConnect(c net.Conn, port uint32) error {
@@ -394,68 +319,59 @@ func (l *vsockHTTPListener) Accept() (net.Conn, error) {
 	return c, nil
 }
 
-func TestVsockHTTPTransports(t *testing.T) {
+func TestVsockHTTPTransportReusesConnectionsUntilMuxClose(t *testing.T) {
 	if VsockEnvdURL(0) != "http://vsock:49983" {
 		t.Fatal("wrong default envd URL")
 	}
-	for _, major := range []int{1, 2} {
-		t.Run(fmt.Sprintf("HTTP%d", major), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), VsockSocketName)
-			ln := &vsockHTTPListener{Listener: listenTestUDS(t, path), firstClosed: make(chan struct{})}
-			mux := http.NewServeMux()
-			mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-				if r.ProtoMajor != major || r.Header.Get("Accept-Encoding") != "" {
-					t.Errorf("unexpected request: %s, %v", r.Proto, r.Header)
-				}
-				io.WriteString(w, "healthy")
-			})
-			serveVsockHTTP(t, ln, h2c.NewHandler(mux, &http2.Server{}))
-			m, err := NewVsockMux(path, 7)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer m.Close()
-			newTransport := m.NewHTTPTransport
-			if major == 2 {
-				newTransport = m.NewH2CTransport
-			}
-			tr := newTransport()
-			client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
-			url := VsockEnvdURL(50001) + "/health"
-			get := func() {
-				resp, err := client.Get(url)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				defer resp.Body.Close()
-				b, err := io.ReadAll(resp.Body)
-				if err != nil || resp.ProtoMajor != major || resp.StatusCode != 200 || string(b) != "healthy" {
-					t.Errorf("response: %s %s %q, %v", resp.Proto, resp.Status, b, err)
-				}
-			}
-			get()
-			get()
-			if n := ln.dials.Load(); n != 1 {
-				t.Fatalf("sequential requests used %d connections", n)
-			}
-			var wg sync.WaitGroup
-			for range 12 {
-				wg.Go(get)
-			}
-			wg.Wait()
-			if err := m.Close(); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case <-ln.firstClosed:
-			case <-time.After(time.Second):
-				t.Fatal("pooled connection survived mux close")
-			}
-			if _, err := client.Get(url); !errors.Is(err, net.ErrClosed) {
-				t.Fatalf("request after close: %v", err)
-			}
-		})
+	path := filepath.Join(t.TempDir(), VsockSocketName)
+	ln := &vsockHTTPListener{Listener: listenTestUDS(t, path), firstClosed: make(chan struct{})}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 || r.Header.Get("Accept-Encoding") != "" {
+			t.Errorf("unexpected request: %s, %v", r.Proto, r.Header)
+		}
+		io.WriteString(w, "healthy")
+	})
+	serveVsockHTTP(t, ln, mux)
+	m, err := NewVsockMux(path, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	client := &http.Client{Transport: m.NewHTTPTransport(), Timeout: 3 * time.Second}
+	url := VsockEnvdURL(50001) + "/health"
+	get := func() {
+		resp, err := client.Get(url)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil || resp.ProtoMajor != 1 || resp.StatusCode != 200 || string(b) != "healthy" {
+			t.Errorf("response: %s %s %q, %v", resp.Proto, resp.Status, b, err)
+		}
+	}
+	get()
+	get()
+	if n := ln.dials.Load(); n != 1 {
+		t.Fatalf("sequential requests used %d connections", n)
+	}
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(get)
+	}
+	wg.Wait()
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ln.firstClosed:
+	case <-time.After(time.Second):
+		t.Fatal("pooled connection survived mux close")
+	}
+	if _, err := client.Get(url); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("request after close: %v", err)
 	}
 }
 
@@ -483,43 +399,8 @@ func TestVsockMuxClose(t *testing.T) {
 	if out.RemoteAddr() != (VsockAddr{31, 49983}) || out.LocalAddr() != (VsockAddr{2, 8192}) {
 		t.Fatalf("outbound addresses: %v -> %v", out.LocalAddr(), out.RemoteAddr())
 	}
-	ln, err := m.ListenHostPort(1234)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hostPath := path + "_1234"
-	st, err := os.Lstat(hostPath)
-	if err != nil || st.Mode().Perm() != 0600 || st.Mode()&os.ModeSocket == 0 {
-		t.Fatalf("host socket: %v, %v", st, err)
-	}
-	guest, err := net.DialTimeout("unix", shortTestUDS(t, hostPath), time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer guest.Close()
-	guest.SetDeadline(time.Now().Add(3 * time.Second))
-	in, err := ln.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	vc := in.(*VsockConn)
-	if vc.HostPort() != 1234 || vc.LocalAddr() != ln.Addr() || vc.RemoteAddr().(VsockAddr).CID != 31 {
-		t.Fatalf("incoming addresses: %v -> %v", vc.RemoteAddr(), vc.LocalAddr())
-	}
-	if _, err := io.WriteString(vc, "ready"); err != nil {
-		t.Fatal(err)
-	}
-	if err := vc.CloseWrite(); err != nil {
-		t.Fatal(err)
-	}
-	if b, err := io.ReadAll(guest); err != nil || string(b) != "ready" {
-		t.Fatalf("incoming half-close: %q, %v", b, err)
-	}
-	blocked := make(chan error, 3)
-	go func() { _, err := ln.Accept(); blocked <- err }()
-	for _, c := range []net.Conn{out, in} {
-		go func() { _, err := c.Read(make([]byte, 1)); blocked <- err }()
-	}
+	blocked := make(chan error, 1)
+	go func() { _, err := out.Read(make([]byte, 1)); blocked <- err }()
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
@@ -529,55 +410,16 @@ func TestVsockMuxClose(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	for range 3 {
-		select {
-		case err := <-blocked:
-			if !errors.Is(err, net.ErrClosed) {
-				t.Errorf("blocked operation: %v", err)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("mux close left a blocked operation")
+	select {
+	case err := <-blocked:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Errorf("blocked read: %v", err)
 		}
-	}
-	if _, err := os.Lstat(hostPath); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("socket not removed: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("mux close left a blocked read")
 	}
 	if _, err := m.DialContext(t.Context(), 1); !errors.Is(err, net.ErrClosed) {
 		t.Errorf("dial after close: %v", err)
-	}
-	if _, err := m.ListenHostPort(1); !errors.Is(err, net.ErrClosed) {
-		t.Errorf("listen after close: %v", err)
-	}
-}
-
-func TestVsockListenerPreservesReplacement(t *testing.T) {
-	path := filepath.Join(t.TempDir(), VsockSocketName)
-	m, err := NewVsockMux(path, 3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
-	ln, err := m.ListenHostPort(1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.ListenHostPort(1); err == nil {
-		t.Fatal("replaced live socket")
-	}
-	hostPath := path + "_1"
-	if err := os.Remove(hostPath); err != nil {
-		t.Fatal(err)
-	}
-	listenTestUDS(t, hostPath)
-	before, err := os.Lstat(hostPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if after, err := os.Lstat(hostPath); err != nil || !os.SameFile(before, after) {
-		t.Fatalf("removed replacement socket: %v", err)
 	}
 }
 

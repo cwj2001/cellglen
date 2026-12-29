@@ -160,6 +160,8 @@ func TestCreateIntentHTTPStrictShapeAndTrustedOwner(t *testing.T) {
 		strings.Replace(body, `"spec":{`, `"spec":{"storageMode":"none",`, 1),
 		strings.Replace(body, `"spec":{`, `"spec":{"allow_internet_access":null,`, 1),
 		strings.Replace(body, `"spec":{`, `"spec":{"network":{"allowPublicTraffic":true},`, 1),
+		strings.Replace(body, `"spec":{`, `"spec":{"metadata":{"cellglen.lifecycleHooks":""},`, 1),
+		strings.Replace(body, `"spec":{`, `"spec":{"metadata":{"cellglen.io/fixed-clock-unix":"-1"},`, 1),
 		strings.Replace(body, `"templateID":"test"`, `"templateID":null`, 1),
 		strings.Replace(body, `"storageBindingID":"dataset-a",`, ``, 1),
 		strings.Replace(body, `"storageBindingID":"dataset-a"`, `"storageBindingID":""`, 1),

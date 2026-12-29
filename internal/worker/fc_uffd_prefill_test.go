@@ -21,8 +21,7 @@ func TestUFFDNodeDemandGatePreemptsPrefetchAndHotSetLoad(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "template.mem")
 	data := bytes.Repeat([]byte{0x71}, chunk)
 	fcMust(t, os.WriteFile(path, data, 0600))
-	wire, err := checkpointstore.EncodeRangeChunkedObject([][]byte{data}, chunk, checkpointstore.EncodeRangeChunkOptions{})
-	fcMust(t, err)
+	wire := fcRangeWire(t, [][]byte{data}, chunk, checkpointstore.EncodeRangeChunkOptions{})
 	synctest.Test(t, func(t *testing.T) {
 		// A real local demand read on B stalls in a gap in its overlay.
 		backing, err := fcBuildSparseMemBacking(base)

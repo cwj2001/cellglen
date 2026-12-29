@@ -59,7 +59,7 @@ func TestRestoreBootstrapFork(t *testing.T) {
 		g.file(networkEth0+name, "1\n", 0644)
 	}
 	g.file("etc/system-ca.pem", "original\n", 0644)
-	requireNetworkOK(t, os.WriteFile(sync.machineIDPath, []byte("parent"), 0600))
+	requireOK(t, os.WriteFile(sync.machineIDPath, []byte("parent"), 0600))
 	clock := sync.setWallClock
 	sync.setWallClock = func(ns int64) error {
 		g.checkThaw("1")
@@ -79,7 +79,7 @@ func TestRestoreBootstrapFork(t *testing.T) {
 		"brokerCA":          map[string]any{"caPem": ca, "envVars": map[string]string{"API_KEY": "placeholder"}},
 		"unfreeze":          true,
 	})
-	requireNetworkOK(t, err)
+	requireOK(t, err)
 	w = g.request("POST", restoreEndpoint, string(body), testTokenA, "root", "", 204)
 	checkNetworkHeaders(t, w, map[string]string{"X-Envd-Restore-Bootstrap": "applied-v1", "X-Envd-Version": DefaultVersion, "Cache-Control": "no-store"})
 	g.checkThaw("0")
@@ -98,13 +98,13 @@ func TestRestoreBootstrapFork(t *testing.T) {
 	g.request("POST", "/identity/rotate", `{}`, testTokenA, "", "", 401)
 	w = g.request("GET", "/envs", "", testTokenB, "", "", 200)
 	var envs map[string]string
-	requireNetworkOK(t, json.Unmarshal(w.Body.Bytes(), &envs))
+	requireOK(t, json.Unmarshal(w.Body.Bytes(), &envs))
 	if envs["API_KEY"] != "placeholder" || envs["SSL_CERT_FILE"] != g.path("run/broker/ca-bundle.pem") {
 		t.Fatal("broker environment not installed")
 	}
 	rotated, _ := generateTestCAPEM(t, "rotated")
 	update, err := json.Marshal(map[string]any{"brokerCA": map[string]string{"caPem": rotated}})
-	requireNetworkOK(t, err)
+	requireOK(t, err)
 	g.request("POST", restoreEndpoint, string(update), testTokenB, "root", "", 204)
 	g.checkFile("run/broker/ca.pem", rotated, 0444)
 	g.request("POST", restoreEndpoint, `{"brokerCA":{"clear":true}}`, testTokenB, "root", "", 204)
@@ -143,7 +143,7 @@ func TestRestoreBootstrapRejectsInvalidRequestsBeforeExecution(t *testing.T) {
 		restoreExports + "exec sh\n", "unset PATH\n", "export CELLGLEN_ROLLOUT_SEED=1\r\n",
 	} {
 		value, err := json.Marshal(bad)
-		requireNetworkOK(t, err)
+		requireOK(t, err)
 		g.request("POST", restoreEndpoint, prefix+`"runtimeSync":{"timestampUnixNano":1},"rolloutExports":`+string(value)+"}", testTokenA, "root", "", 400)
 	}
 	if len(sync.calls) != 0 {
@@ -167,7 +167,7 @@ func TestRestoreBootstrapFailureKeepsWorkloadsFrozen(t *testing.T) {
 		"brokerCA":          map[string]string{"caPem": ca},
 		"unfreeze":          true,
 	})
-	requireNetworkOK(t, err)
+	requireOK(t, err)
 	for _, step := range []string{"guestNetwork", "runtimeSync", "rolloutExports", "brokerCA"} {
 		t.Run(step, func(t *testing.T) {
 			g, sync := frozenRestoreGuest(t)
@@ -220,11 +220,11 @@ func TestRestoreBootstrapRechecksTokenAfterBody(t *testing.T) {
 	}()
 	// A successful synchronous pipe write proves the first auth check passed.
 	_, err := io.WriteString(writer, `{"unfreeze":true`)
-	requireNetworkOK(t, err)
+	requireOK(t, err)
 	g.request("POST", restoreEndpoint, `{"rotateAccessToken":"`+testTokenB+`"}`, testTokenA, "root", "", 204)
 	_, err = io.WriteString(writer, "}")
-	requireNetworkOK(t, err)
-	requireNetworkOK(t, writer.Close())
+	requireOK(t, err)
+	requireOK(t, writer.Close())
 	<-done
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("stale request returned %d", w.Code)

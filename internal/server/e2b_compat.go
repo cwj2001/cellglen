@@ -676,9 +676,11 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 			sort.Strings(names)
 		}
 		created, updated := now, now
+		var tags []string
 		if build, ok := builds[entry.TemplateID]; ok && build.ManifestSHA256 == entry.ManifestSHA256 {
 			buildID = build.BuildID
 			created, updated = build.CreatedAt, build.UpdatedAt
+			tags = build.Spec.Tags
 		}
 		if buildID == "" {
 			buildID = entry.TemplateID
@@ -701,6 +703,9 @@ func (s *sandboxGateway) e2bTemplates(w http.ResponseWriter, r *http.Request) {
 			"buildCount":    1,
 			"buildStatus":   "uploaded",
 			"envdVersion":   "0.10.0+cellglen.native1",
+		}
+		if v3 && len(tags) > 0 {
+			row["tags"] = tags
 		}
 		if v3 && entry.LoadError != "" {
 			row["loadError"] = entry.LoadError

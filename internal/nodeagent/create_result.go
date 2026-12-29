@@ -142,10 +142,16 @@ func (a *Agent) createResultLocked(q CreateResultRequest) response {
 		return unavailable()
 	}
 	var identity journalCustody
-	identityDecoder := json.NewDecoder(bytes.NewReader(custody))
-	identityDecoder.DisallowUnknownFields()
-	var extra any
-	if identityDecoder.Decode(&identity) != nil || identityDecoder.Decode(&extra) != io.EOF || incarnation != a.Incarnation() || !reflect.DeepEqual(identity, journalCustodyFor(a.cfg, a.resources.Identity())) {
+	if incarnation != a.Incarnation() || !decodeJournalCustody(custody, &identity) {
+		return unavailable()
+	}
+	if pending := a.journal.pendingPortCustody; pending != "" {
+		// openJournal checked compatibility but has not yet authorized a
+		// port-pool change. Only the exact original row is still pinned.
+		if string(custody) != pending {
+			return unavailable()
+		}
+	} else if !reflect.DeepEqual(identity, journalCustodyFor(a.cfg, a.resources.Identity())) {
 		return unavailable()
 	}
 

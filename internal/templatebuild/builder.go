@@ -44,7 +44,7 @@ var errBuilderSlotCleanup = errors.New("Firecracker builder unavailable after sl
 
 // OCINative reports whether the configured builder uses OCI for pure image specs.
 func (fc FirecrackerBuildConfig) OCINative() bool {
-	return fc.BaseRootfsDir == "" && (fc.ContainerRuntime == "" || fc.ContainerRuntime == "oci")
+	return fc.ContainerRuntime == "" || fc.ContainerRuntime == "oci"
 }
 
 func (fc FirecrackerBuildConfig) builderProfile() BuilderProfile {
@@ -218,7 +218,6 @@ func (b *FirecrackerBuilder) build(ctx context.Context, req BuildRequest, holder
 	o.Helper, o.Envd, o.Source = cfg.Helper, cfg.Envd, cfg.Source
 	o.Slot, o.Group = slot, cfg.Group
 	o.VolumeSlots, o.Balloon, o.Vsock = cfg.VolumeSlots, cfg.Balloon, cfg.Vsock
-	o.BaseRootfsDir = cfg.BaseRootfsDir
 	o.Stdout, o.Stderr = &stdout, &stderr
 	return b.withBaseImage(ctx, holder, func(path string) (BuildArtifact, error) {
 		o.BaseImageDiskPath = path
@@ -312,13 +311,6 @@ func (b *FirecrackerBuilder) withBaseImage(ctx context.Context, holder string, b
 	artifact, err = build(store.imagePath(rec.ID))
 	if err == nil && artifact.Manifest.BaseImageSHA256 != rec.SHA256 {
 		err = errors.New("built template base image SHA256 does not match the shared base")
-	}
-	if err == nil && b.config.BaseRootfsDir != "" {
-		var lm fctemplate.LayeredRootfsManifest
-		lm, err = fctemplate.ReadLayeredRootfsManifest(artifact.Dir)
-		if err == nil && (lm.BaseID != rec.ID || lm.BaseSHA256 != rec.SHA256) {
-			err = errors.New("layered rootfs manifest does not match the shared base")
-		}
 	}
 	if err != nil {
 		return BuildArtifact{}, err

@@ -43,7 +43,7 @@ func (f *Firecracker) startUFFD(id string, backing firecracker.UFFDBacking) (*fi
 	return f.listenUFFD(id, backing, firecracker.UFFDOptions{})
 }
 
-func fcUFFDAttach(t *testing.T, h *firecracker.UFFDHandler, fd int, addr, size uint64, extra ...int) {
+func fcUFFDAttach(t *testing.T, h *firecracker.UFFDHandler, fd int, addr, size uint64) {
 	t.Helper()
 	dir, err := unix.Open(filepath.Dir(h.SocketPath()), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	fcMust(t, err)
@@ -54,7 +54,7 @@ func fcUFFDAttach(t *testing.T, h *firecracker.UFFDHandler, fd int, addr, size u
 	fcMust(t, unix.Connect(conn, &unix.SockaddrUnix{Name: fmt.Sprintf("/proc/self/fd/%d/uffd.sock", dir)}))
 	body, err := json.Marshal([]firecracker.UFFDMemoryMapping{{BaseHostVirtAddr: addr, Size: size}})
 	fcMust(t, err)
-	fcMust(t, unix.Sendmsg(conn, body, unix.UnixRights(append([]int{fd}, extra...)...), nil, unix.MSG_NOSIGNAL))
+	fcMust(t, unix.Sendmsg(conn, body, unix.UnixRights(fd), nil, unix.MSG_NOSIGNAL))
 	select {
 	case <-h.Ready():
 		fcMust(t, h.Err())
@@ -65,12 +65,12 @@ func fcUFFDAttach(t *testing.T, h *firecracker.UFFDHandler, fd int, addr, size u
 
 const fcUFFDAddr = uint64(0x10000000)
 
-func fcUFFDPair(t *testing.T, h *firecracker.UFFDHandler, size int64, extra ...int) int {
+func fcUFFDPair(t *testing.T, h *firecracker.UFFDHandler, size int64) int {
 	t.Helper()
 	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	fcMust(t, err)
 	defer unix.Close(pair[0])
-	fcUFFDAttach(t, h, pair[0], fcUFFDAddr, uint64(size), extra...)
+	fcUFFDAttach(t, h, pair[0], fcUFFDAddr, uint64(size))
 	return pair[1]
 }
 
@@ -1421,76 +1421,6 @@ func TestFCUFFDStartAndRemove(t *testing.T) {
 	}
 }
 
-func TestFCUFFDSharedMemfdRegistrationFailureFencesRun(t *testing.T) {
-	for _, failKill := range []bool{false, true} {
-		t.Run(fmt.Sprintf("guarded kill fails=%t", failKill), func(t *testing.T) {
-			testFCUFFDSharedMemfdRegistrationFailure(t, failKill)
-		})
-	}
-}
-
-func testFCUFFDSharedMemfdRegistrationFailure(t *testing.T, failKill bool) {
-	t.Helper()
-	t.Setenv(firecracker.MemBackendEnv, "file")
-	t.Setenv(firecracker.SharedMemfdEnv, "on")
-	f, _, i := fcCycleFixture(t)
-	fcMust(t, f.Remove(t.Context(), i))
-	d := fcUseUFFDTestDriver(t, f)
-	if failKill {
-		d.guardErr = errors.New("guarded kill refused")
-	}
-	f.uffd.checkSharedMemfdTHP = func() error { return nil }
-	f.driver = struct {
-		*fcUFFDTestDriver
-		fcVersionDriver
-	}{d, &sharedMemfdDriver{version: "v1.19.0"}}
-	before := fcUFFDFDCount(t)
-	var slot int
-	d.noHandshake = func() {
-		slot = f.netByID[i.ID]
-		size := f.validatedTemplate.SnapshotMemBytes
-		prior, err := firecracker.CreateSealedMemfd("prior", size)
-		fcMust(t, err)
-		fcMust(t, f.registerSharedMemfd(i.ID, prior, size, nil))
-		mem, err := firecracker.CreateSealedMemfd("handoff", size)
-		fcMust(t, err)
-		defer mem.Close()
-		d.peer = fcUFFDPair(t, d.h, size, int(mem.Fd()))
-	}
-	_, err := f.Provision(t.Context(), i, core.Storage{})
-	if err == nil || !strings.Contains(err.Error(), "SharedMemfd already registered") || d.calls != 1 {
-		t.Fatalf("duplicate registration: restores=%d err=%v", d.calls, err)
-	}
-	run, _, identityErr := firecracker.ProcessIdentity(os.Getpid())
-	fcMust(t, identityErr)
-	select {
-	case got := <-d.fenced:
-		if got != (fcUFFDFence{i.ID, slot, run}) {
-			t.Fatalf("fenced wrong run: %+v", got)
-		}
-	default:
-		t.Fatal("registration failure did not fence the VMM")
-	}
-	if failKill {
-		if !errors.Is(err, d.guardErr) {
-			t.Fatalf("lost guarded kill error: %v", err)
-		}
-		fcAssertUnprovenBirth(t, f, i, err)
-		if d.slotKills != 0 || d.killCalls != 0 || !f.HasLiveSharedMemfd(i.ID) || f.uffdHandler(i.ID) != d.h || !d.h.ActiveFor(run) {
-			t.Fatal("failed guarded kill retired the active pager or attempted an unguarded kill")
-		}
-		return
-	}
-	var startup *StartupError
-	if !errors.As(err, &startup) || startup.IndeterminateCustody() || !startup.CleanupComplete() ||
-		f.w.resources.NativeCustodyUnknown(i.ID) || d.slotKills != 1 {
-		t.Fatalf("positive guarded kill did not authorize rollback: %v", err)
-	}
-	if f.HasLiveSharedMemfd(i.ID) || f.uffdHandler(i.ID) != nil || fcUFFDFDCount(t) > before {
-		t.Fatal("rollback leaked a descriptor or pager")
-	}
-}
-
 func TestFCUFFDRecoveryFencesOnlyOrphans(t *testing.T) {
 	home := t.TempDir()
 	logPath := filepath.Join(home, "kill.log")
@@ -1806,14 +1736,10 @@ func TestFCUFFDSupervisor(t *testing.T) {
 			fcMust(t, os.WriteFile(path, bytes.Repeat([]byte{7}, fcSparsePageSize), 0600))
 			b, err := fcBuildSparseMemBacking(path)
 			fcMust(t, err)
-			h, _, err := f.listenUFFD("vm", fcUFFDReadError{b}, firecracker.UFFDOptions{ExpectSharedMemfd: true})
+			h, _, err := f.startUFFD("vm", fcUFFDReadError{b})
 			fcMust(t, err)
-			mem, err := firecracker.CreateSealedMemfd("supervised", b.Size())
-			fcMust(t, err)
-			defer mem.Close()
-			peer := fcUFFDPair(t, h, b.Size(), int(mem.Fd()))
+			peer := fcUFFDPair(t, h, b.Size())
 			defer unix.Close(peer)
-			fcMust(t, f.attachSharedMemfd("vm", h, b.Size()))
 			fcMust(t, h.WatchProcess(run))
 			done := make(chan struct{})
 			go func() {
@@ -1834,8 +1760,8 @@ func TestFCUFFDSupervisor(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("supervisor did not exit")
 			}
-			if f.uffdHandler("vm") != nil || f.HasLiveSharedMemfd("vm") {
-				t.Fatal("supervisor retained dead handler or guest memory")
+			if f.uffdHandler("vm") != nil {
+				t.Fatal("supervisor retained dead handler")
 			}
 			if failure {
 				if !errors.Is(h.Err(), unix.EIO) {
@@ -1862,12 +1788,9 @@ func TestFCWaitUFFDFenceWaitsBeforeFencingChannelAllocated(t *testing.T) {
 	fcMust(t, os.WriteFile(path, bytes.Repeat([]byte{7}, fcSparsePageSize), 0600))
 	b, err := fcBuildSparseMemBacking(path)
 	fcMust(t, err)
-	h, _, err := f.listenUFFD("vm-race", fcUFFDReadError{b}, firecracker.UFFDOptions{ExpectSharedMemfd: true})
+	h, _, err := f.startUFFD("vm-race", fcUFFDReadError{b})
 	fcMust(t, err)
-	mem, err := firecracker.CreateSealedMemfd("race", b.Size())
-	fcMust(t, err)
-	defer mem.Close()
-	peer := fcUFFDPair(t, h, b.Size(), int(mem.Fd()))
+	peer := fcUFFDPair(t, h, b.Size())
 	defer unix.Close(peer)
 	supervised := make(chan struct{})
 	f.uffd.mu.Lock()
@@ -2489,6 +2412,32 @@ func TestFCWiredFailedRollbackFencesSpawnedRun(t *testing.T) {
 	}
 }
 
+func TestFCCaptureHibernationRetainsOrdinaryUFFDWakeOrder(t *testing.T) {
+	ctx := t.Context()
+	f, cycle, i := fcCycleFixtureWithRAM(t, fcChunkTestSize)
+	base, path, payload, _ := fcTestChunkWire(t)
+	pager := fcOpenTestChunks(t, base, path, payload, fcChunkTestSize, withHotChunkRecorder(new(HotChunkHint)))
+	_, _, err := f.startUFFD(i.ID, pager)
+	fcMust(t, err)
+	defer f.closeUFFD(i.ID)
+	buf := make([]byte, fcSparsePageSize)
+	fcMust(t, pager.ReadAt(buf, 3*fcDiffChunkSize))
+	fcMust(t, pager.ReadAt(buf, fcDiffChunkSize))
+	for chunk := range 4 {
+		cycle.setPage(chunk*fcDiffChunkSize/fcSparsePageSize, byte(chunk+1))
+	}
+	fcMust(t, cycle.Pause(ctx, i.ID))
+	dir := t.TempDir()
+	fcMust(t, f.captureHibernation(ctx, i, dir, nil))
+	m, err := readFCHibernation(dir)
+	fcMust(t, err)
+	out := fcOpenTestChunks(t, filepath.Join(f.template, "snapshot.mem"), filepath.Join(dir, m.MemPayload.File), m.MemPayload, fcChunkTestSize)
+	if got, want := out.layers[0].physical, []uint32{3, 1, 0, 2}; !slices.Equal(got, want) {
+		t.Fatalf("FCSDC1 physical order %v, want %v", got, want)
+	}
+	fcCheckChunkBatches(t, out, cycle.ram)
+}
+
 func TestFCUFFDCloseAll(t *testing.T) {
 	f := &Firecracker{w: &Worker{config: Config{Home: t.TempDir()}}}
 	defer f.CloseUFFD()
@@ -2498,22 +2447,18 @@ func TestFCUFFDCloseAll(t *testing.T) {
 	for _, id := range []string{"one", "two"} {
 		b, err := fcBuildSparseMemBacking(mem)
 		fcMust(t, err)
-		h, _, err := f.listenUFFD(id, b, firecracker.UFFDOptions{ExpectSharedMemfd: true})
+		h, _, err := f.startUFFD(id, b)
 		fcMust(t, err)
 		if _, _, err = f.startUFFD(id, b); err == nil {
 			t.Fatal("duplicate manager registration accepted")
 		}
-		ram, err := firecracker.CreateSealedMemfd(id, b.Size())
-		fcMust(t, err)
-		peer := fcUFFDPair(t, h, b.Size(), int(ram.Fd()))
-		fcMust(t, ram.Close())
-		fcMust(t, f.attachSharedMemfd(id, h, b.Size()))
+		peer := fcUFFDPair(t, h, b.Size())
 		fcMust(t, unix.Close(peer))
 	}
 	fcMust(t, f.CloseUFFD())
 	fcMust(t, f.CloseUFFD())
 	for _, id := range []string{"one", "two"} {
-		if _, err := os.Lstat(filepath.Join(f.vmDir(id), "uffd.sock")); !os.IsNotExist(err) || f.uffdHandler(id) != nil || f.HasLiveSharedMemfd(id) {
+		if _, err := os.Lstat(filepath.Join(f.vmDir(id), "uffd.sock")); !os.IsNotExist(err) || f.uffdHandler(id) != nil {
 			t.Fatalf("retained UFFD for %s", id)
 		}
 	}

@@ -134,11 +134,15 @@ func (d *executionRouter) hasTemplateName(id, alias string) bool {
 
 func templateBuildInfo(rec templatebuild.BuildRecord) map[string]any {
 	spec := rec.Spec
-	return map[string]any{
+	out := map[string]any{
 		"templateID": spec.TemplateID, "buildID": rec.BuildID, "status": rec.Status,
 		"alias": spec.Alias, "aliases": []string{spec.Alias}, "names": []string{spec.Alias},
 		"cpuCount": spec.CPUCount, "memoryMB": spec.MemoryMB, "diskSizeMB": spec.DiskSizeMB, "createdAt": rec.CreatedAt,
 	}
+	if len(spec.Tags) > 0 {
+		out["tags"] = spec.Tags
+	}
+	return out
 }
 
 // The initial POST already queued the build. The SDK trigger acknowledges that

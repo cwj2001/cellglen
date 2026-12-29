@@ -315,6 +315,14 @@ func TestUFFDSpawnProtocol(t *testing.T) {
 
 func TestUFFDCustodyStatusListAndGuardedKill(t *testing.T) {
 	h, _ := slotNetworkFixture(t)
+	dir := t.TempDir()
+	var err error
+	h.vms, err = os.Open(dir)
+	uffdMust(t, err)
+	uffdMust(t, os.Mkdir(filepath.Join(dir, "vm"), 0700))
+	marker := filepath.Join(dir, "vm", "shared-memfd")
+	uffdMust(t, os.WriteFile(marker, nil, 0600))
+
 	cmd := exec.Command("sleep", "30")
 	uffdMust(t, cmd.Start())
 	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
@@ -322,7 +330,14 @@ func TestUFFDCustodyStatusListAndGuardedKill(t *testing.T) {
 	uffdMust(t, err)
 	pager, _, err := firecracker.ProcessIdentity(os.Getpid())
 	uffdMust(t, err)
-	s := state{ID: "vm", Index: 1}
+	proxy := exec.Command("/bin/sleep", "30")
+	uffdMust(t, proxy.Start())
+	defer func() { _ = proxy.Process.Kill(); _ = proxy.Wait() }()
+	proxyRun, proxyAlive, err := firecracker.ProcessIdentity(proxy.Process.Pid)
+	if err != nil || !proxyAlive {
+		t.Fatalf("legacy proxy fixture unavailable: %v", err)
+	}
+	s := state{ID: "vm", Index: 1, Proxy: proxyRun}
 	s.recordSpawn(spawnSpec{Snapshot: "snap", UFFD: true, Pager: pager}, run)
 	uffdMust(t, h.save(s))
 
@@ -351,8 +366,24 @@ func TestUFFDCustodyStatusListAndGuardedKill(t *testing.T) {
 	if alive, err := live(run); err != nil || !alive {
 		t.Fatalf("stale kill affected replacement: %v", err)
 	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("stale kill affected legacy marker: %v", err)
+	}
+	if alive, err := live(proxyRun); err != nil || !alive {
+		t.Fatalf("stale kill affected legacy proxy: alive=%t err=%v", alive, err)
+	}
 	uffdMust(t, kill(run.StartTicks))
 	uffdMust(t, requireDead(s))
+	if alive, err := live(proxyRun); err != nil || alive {
+		t.Fatalf("guarded kill retained legacy proxy: alive=%t err=%v", alive, err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("guarded kill retained legacy marker: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(marker)); err != nil {
+		t.Fatalf("guarded kill removed the jail before clean: %v", err)
+	}
+	uffdMust(t, kill(run.StartTicks))
 }
 
 func TestUFFDSlotCustody(t *testing.T) {

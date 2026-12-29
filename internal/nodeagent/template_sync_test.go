@@ -17,23 +17,18 @@ import (
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
+	"github.com/cwj2001/cellglen/internal/testtemplate"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
-type templateSyncTestEngine struct {
+// Only recovery uses the old directory-based registration interface.
+type legacyTemplateEngine struct {
 	*stateEngine
-	defaultID       string
-	installed       map[string]worker.TemplateMetadata
-	registerStarted chan struct{}
+	installed map[string]worker.TemplateMetadata
 }
 
-func (e *templateSyncTestEngine) RegisterTemplate(ctx context.Context, spec worker.TemplateConfig) (worker.TemplateMetadata, error) {
-	if e.registerStarted != nil {
-		close(e.registerStarted)
-		<-ctx.Done()
-		return worker.TemplateMetadata{}, ctx.Err()
-	}
+func (e *legacyTemplateEngine) RegisterTemplate(ctx context.Context, spec worker.TemplateConfig) (worker.TemplateMetadata, error) {
 	m, err := fctemplate.Read(spec.Dir)
 	if err != nil {
 		return worker.TemplateMetadata{}, err
@@ -62,7 +57,7 @@ func (e *templateSyncTestEngine) RegisterTemplate(ctx context.Context, spec work
 	return meta, nil
 }
 
-func (e *templateSyncTestEngine) UnregisterTemplate(id string) error {
+func (e *legacyTemplateEngine) UnregisterTemplate(id string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if _, ok := e.installed[id]; !ok {
@@ -72,11 +67,32 @@ func (e *templateSyncTestEngine) UnregisterTemplate(id string) error {
 	return nil
 }
 
+type templateSyncTestEngine struct {
+	*stateEngine
+	*testtemplate.Cache
+	defaultID       string
+	registerStarted chan struct{}
+}
+
+func newSyncTestEngine(h *harness) *templateSyncTestEngine {
+	return &templateSyncTestEngine{stateEngine: h.engine, Cache: testtemplate.New(h.cfg.Worker.Home, h.resources), defaultID: h.cfg.TemplateID}
+}
+
+func (e *templateSyncTestEngine) PrepareTemplateBundle(ctx context.Context, src worker.TemplateBundleSource, limit int64, unpack func(context.Context, string) error) (worker.PreparedTemplateBundle, error) {
+	if e.registerStarted != nil {
+		close(e.registerStarted)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return e.Cache.PrepareTemplateBundle(ctx, src, limit, unpack)
+}
+
 func (e *templateSyncTestEngine) Provision(ctx context.Context, i core.Instance, storage core.Storage) (core.LifecycleResult, error) {
 	if i.TemplateID != e.defaultID {
-		e.mu.Lock()
-		meta, ok := e.installed[i.TemplateID]
-		e.mu.Unlock()
+		meta, release, ok := e.AcquireTemplatePin(i.TemplateID)
+		if ok {
+			defer release()
+		}
 		if !ok || i.CPUCount != meta.Profile.CPUCount || i.MemoryMB != meta.Profile.MemoryMB || i.DiskSizeMB != meta.Profile.DiskSizeMB {
 			return core.LifecycleResult{}, errors.New("native provision without matching template registration")
 		}
@@ -100,7 +116,7 @@ func newTemplateSyncFixture(t *testing.T, remote bool, wrapStore func(templatebu
 	h.cfg.TemplateStore = &templatebuild.StoreConfig{LocalDir: filepath.Join(t.TempDir(), "shared")}
 	store, err := templatebuild.OpenStore(*h.cfg.TemplateStore)
 	mustOK(t, err)
-	engine := &templateSyncTestEngine{stateEngine: h.engine, defaultID: h.cfg.TemplateID, installed: make(map[string]worker.TemplateMetadata)}
+	engine := newSyncTestEngine(h)
 	if remote {
 		h.agent, err = New(h.cfg, engine, resources)
 		mustOK(t, err)
@@ -155,6 +171,30 @@ func (f templateSyncFixture) publishSchema(t *testing.T, id, build, schema strin
 	return TemplateSyncRequest{TemplateID: id, BuildID: build, ManifestSHA256: bundle.ManifestSHA256, BundleSHA256: bundle.BundleSHA256}
 }
 
+func (f *templateSyncFixture) restartBundles(t *testing.T) *templateSyncTestEngine {
+	t.Helper()
+	f.stop()
+	engine := newSyncTestEngine(f.harness)
+	s, err := NewLocal(f.cfg, engine, f.resources)
+	mustOK(t, err)
+	f.agent, f.service = s.(*Agent), s
+	return engine
+}
+
+func (f templateSyncFixture) bundleEntries(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(f.cfg.Worker.Home, "snapshots"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	mustOK(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}
+
 func (f templateSyncFixture) cacheEntries(t *testing.T) []string {
 	t.Helper()
 	entries, err := os.ReadDir(f.cfg.TemplateCacheDir)
@@ -195,7 +235,7 @@ func TestTemplateSyncLiveCatalog(t *testing.T) {
 				t.Fatalf("sync info %+v, want %+v", info, want)
 			}
 			*info.Managed = false // A local reply must not mutate the published catalog.
-			if got := f.cacheEntries(t); !slices.Equal(got, []string{req.TemplateID + "-" + req.ManifestSHA256[:16]}) {
+			if got := f.bundleEntries(t); !slices.Equal(got, []string{"template-" + req.ManifestSHA256}) {
 				t.Fatalf("cache after sync = %v", got)
 			}
 			after, err := f.service.Info(ctx)
@@ -225,7 +265,7 @@ func TestTemplateSyncLiveCatalog(t *testing.T) {
 			}
 			end, err := f.service.Info(ctx)
 			mustOK(t, err)
-			if !slices.Equal(end.Heartbeat.ReadyTemplates, []string{f.cfg.TemplateID}) || slices.ContainsFunc(end.TemplateCatalog, want.Equal) || end.Placement.Catalog.Revision != after.Placement.Catalog.Revision+1 || len(f.cacheEntries(t)) != 0 {
+			if !slices.Equal(end.Heartbeat.ReadyTemplates, []string{f.cfg.TemplateID}) || slices.ContainsFunc(end.TemplateCatalog, want.Equal) || end.Placement.Catalog.Revision != after.Placement.Catalog.Revision+1 || len(f.bundleEntries(t)) != 0 {
 				t.Fatalf("removal did not retire catalog and cache: %+v", end)
 			}
 			create = f.request()
@@ -324,7 +364,7 @@ func TestTemplateManifestRecheckedAfterEgressPlanning(t *testing.T) {
 	create := f.request()
 	create.TemplateID, create.TemplateManifestSHA256 = old.TemplateID, old.ManifestSHA256
 	f.stop()
-	registry := &templateSyncTestEngine{stateEngine: f.engine, defaultID: f.cfg.TemplateID, installed: make(map[string]worker.TemplateMetadata)}
+	registry := newSyncTestEngine(f.harness)
 	engine := &planningTemplateEngine{registry, func(id string) {
 		if id == create.ID {
 			_, err := f.agent.SyncTemplate(ctx, next)
@@ -336,7 +376,11 @@ func TestTemplateManifestRecheckedAfterEgressPlanning(t *testing.T) {
 	f.agent = service.(*Agent)
 	_, err = service.Create(ctx, create)
 	requireTemplateCode(t, err, "template_manifest_mismatch")
-	if !NotAccepted(err) || f.engine.starts != 0 || registry.installed[next.TemplateID].ManifestSHA256 != next.ManifestSHA256 {
+	meta, release, ok := registry.AcquireTemplatePin(next.TemplateID)
+	if ok {
+		defer release()
+	}
+	if !NotAccepted(err) || f.engine.starts != 0 || !ok || meta.ManifestSHA256 != next.ManifestSHA256 {
 		t.Fatal("replacement during egress planning crossed the native admission fence")
 	}
 }
@@ -426,7 +470,7 @@ func TestTemplateSyncReclaimsInterruptedSources(t *testing.T) {
 		// A failed sweep must not credit any of the orphan's quota.
 		f.stop()
 		mustOK(t, os.Chmod(staging, 0500))
-		service, err := NewLocal(f.cfg, &templateSyncTestEngine{stateEngine: f.engine}, resources)
+		service, err := NewLocal(f.cfg, &legacyTemplateEngine{stateEngine: f.engine}, resources)
 		mustOK(t, os.Chmod(staging, 0700))
 		if err == nil {
 			service.Close()
@@ -441,9 +485,7 @@ func TestTemplateSyncReclaimsInterruptedSources(t *testing.T) {
 		t.Fatalf("partial extraction survived restart: %+v", st)
 	}
 	kept := f.publish(t, "app", "first")
-	_, err = f.agent.SyncTemplate(ctx, kept)
-	mustOK(t, err)
-	owned := f.agent.dynamicTemplateDirs[kept.TemplateID]
+	owned := f.seedLegacyTemplate(t, kept)
 	before := resources.Status()
 	// Model a pre-upgrade registration. The superseded claim is unowned
 	// even though the committed directory is still in use.
@@ -468,8 +510,7 @@ func TestTemplateSyncReclaimsInterruptedSources(t *testing.T) {
 	mustOK(t, claim.Commit(0, int64(len(bundle.Files)+1)))
 	// A different removal reached the journal commit, but not the unlink.
 	retired := f.publish(t, "retired", "first")
-	_, err = f.agent.SyncTemplate(ctx, retired)
-	mustOK(t, err)
+	f.seedLegacyTemplate(t, retired)
 	_, err = f.agent.journal.db.Exec("DELETE FROM authority WHERE key=?", templateKey+retired.TemplateID)
 	mustOK(t, err)
 	f.restart(t, nil)
@@ -510,8 +551,8 @@ func TestTemplateSyncRejectsTamperedBundle(t *testing.T) {
 	requireTemplateCode(t, err, "template_bundle_invalid")
 	after, err := f.service.Info(ctx)
 	mustOK(t, err)
-	if !slices.EqualFunc(before.TemplateCatalog, after.TemplateCatalog, TemplateInfo.Equal) || !slices.Equal(before.Heartbeat.ReadyTemplates, after.Heartbeat.ReadyTemplates) || *before.Placement.Catalog != *after.Placement.Catalog || len(f.cacheEntries(t)) != 0 {
-		t.Fatalf("failed pull changed catalog or left staging: %+v; cache=%v", after, f.cacheEntries(t))
+	if !slices.EqualFunc(before.TemplateCatalog, after.TemplateCatalog, TemplateInfo.Equal) || !slices.Equal(before.Heartbeat.ReadyTemplates, after.Heartbeat.ReadyTemplates) || *before.Placement.Catalog != *after.Placement.Catalog || len(f.bundleEntries(t)) != 0 {
+		t.Fatalf("failed pull changed catalog or left staging: %+v; cache=%v", after, f.bundleEntries(t))
 	}
 }
 
@@ -521,7 +562,8 @@ func TestTemplateSyncV3CacheIntegrity(t *testing.T) {
 	req := f.publishSchema(t, "sparse-app", "build-3", fctemplate.SchemaV3)
 	rc, bundle, err := f.store.OpenBundle(ctx, req.TemplateID, req.BuildID)
 	mustOK(t, err)
-	dir := f.agent.templateDir(bundle)
+	dir := filepath.Join(f.cfg.Worker.Home, "snapshots", "template-"+req.ManifestSHA256)
+	mustOK(t, os.MkdirAll(dir, 0700))
 	_, err = templatebuild.UnpackBundle(ctx, rc, bundle, dir)
 	mustOK(t, errors.Join(err, rc.Close()))
 	mustOK(t, validateCachedTemplate(ctx, dir, bundle))
@@ -538,7 +580,8 @@ func TestTemplateSyncRevalidatesExistingCache(t *testing.T) {
 	f := newTemplateSyncFixture(t, false, nil)
 	ctx := t.Context()
 	req := f.publish(t, "dynamic-app", "build-1")
-	dir := filepath.Join(f.cfg.TemplateCacheDir, req.TemplateID+"-"+req.ManifestSHA256[:16])
+	dir := filepath.Join(f.cfg.Worker.Home, "snapshots", "template-"+req.ManifestSHA256)
+	mustOK(t, os.MkdirAll(dir, 0700))
 	rc, bundle, err := f.store.OpenBundle(ctx, req.TemplateID, req.BuildID)
 	mustOK(t, err)
 	_, err = templatebuild.UnpackBundle(ctx, rc, bundle, dir)
@@ -556,7 +599,7 @@ func TestTemplateSyncRevalidatesExistingCache(t *testing.T) {
 	requireTemplateCode(t, err, "template_cache_invalid")
 	info, err := f.agent.Info(ctx)
 	mustOK(t, err)
-	if slices.Contains(info.Heartbeat.ReadyTemplates, req.TemplateID) || len(f.cacheEntries(t)) != 1 {
+	if slices.Contains(info.Heartbeat.ReadyTemplates, req.TemplateID) || len(f.bundleEntries(t)) != 1 {
 		t.Fatalf("invalid existing cache became ready or left staging: %+v", info.Heartbeat)
 	}
 
@@ -567,7 +610,7 @@ func TestTemplateSyncRevalidatesExistingCache(t *testing.T) {
 	mustOK(t, err)
 	info, err = f.agent.Info(ctx)
 	mustOK(t, err)
-	if !slices.Contains(info.Heartbeat.ReadyTemplates, req.TemplateID) || info.Placement.Catalog.Revision != 2 || len(f.cacheEntries(t)) != 1 {
+	if !slices.Contains(info.Heartbeat.ReadyTemplates, req.TemplateID) || info.Placement.Catalog.Revision != 2 || len(f.bundleEntries(t)) != 1 {
 		t.Fatalf("valid cache reuse or idempotent replay failed: %+v", info)
 	}
 }
@@ -627,8 +670,8 @@ func TestTemplateReplacementDuringStartupPlanning(t *testing.T) {
 	f.agent.mu.Lock()
 	f.agent.engine = struct {
 		*stampedeEngine
-		worker.DynamicTemplateEngine
-	}{engine, f.agent.engine.(worker.DynamicTemplateEngine)}
+		templateBundleEngine
+	}{engine, f.agent.engine.(templateBundleEngine)}
 	f.agent.mu.Unlock()
 	create := f.request()
 	create.TemplateID = req.TemplateID
@@ -709,7 +752,7 @@ func TestTemplateRemovalFencesStartingAdmission(t *testing.T) {
 	requireTemplateCode(t, f.agent.RemoveTemplate(ctx, req.TemplateID), "template_in_use")
 	_, err = f.agent.SyncTemplate(ctx, replacement)
 	requireTemplateCode(t, err, "template_in_use")
-	if got := f.cacheEntries(t); !slices.Equal(got, []string{req.TemplateID + "-" + req.ManifestSHA256[:16]}) {
+	if got := f.bundleEntries(t); !slices.Equal(got, []string{"template-" + req.ManifestSHA256}) {
 		t.Fatalf("refused replacement left unexpected cache content: %v", got)
 	}
 	close(f.engine.release)
@@ -782,7 +825,7 @@ func TestTemplatePullDoesNotFenceRemoval(t *testing.T) {
 	info, err := f.agent.Info(ctx)
 	mustOK(t, err)
 	if info.TemplateCatalog[0].ManifestSHA256 != replacement.ManifestSHA256 || info.Placement.Catalog.Revision != 4 ||
-		!slices.Equal(f.cacheEntries(t), []string{replacement.TemplateID + "-" + replacement.ManifestSHA256[:16]}) {
+		!slices.Equal(f.bundleEntries(t), []string{"template-" + replacement.ManifestSHA256}) {
 		t.Fatalf("pull did not register against current catalog: %+v", info)
 	}
 }
@@ -814,7 +857,7 @@ func TestTemplateReplacementCancelsOnClose(t *testing.T) {
 		t.Fatal("shutdown waited for the caller deadline while replacing a template")
 	}
 	requireTemplateCode(t, <-done, "request_cancelled")
-	if got := f.cacheEntries(t); !slices.Equal(got, []string{first.TemplateID + "-" + first.ManifestSHA256[:16]}) {
+	if got := f.bundleEntries(t); !slices.Equal(got, []string{"template-" + first.ManifestSHA256}) {
 		t.Fatalf("cancelled replacement changed existing cache: %v", got)
 	}
 }
@@ -844,7 +887,7 @@ func TestTemplatePullCancelsOnClose(t *testing.T) {
 		t.Fatal("Close did not cancel the pull before its caller deadline")
 	}
 	requireTemplateCode(t, <-done, "request_cancelled")
-	if got := f.cacheEntries(t); len(got) != 0 {
+	if got := f.bundleEntries(t); len(got) != 0 {
 		t.Fatalf("staging leaked after Close: %v", got)
 	}
 }

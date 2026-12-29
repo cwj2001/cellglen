@@ -65,10 +65,6 @@ func (d fcDriverAdapter) DetachVolume(ctx context.Context, id string, slot int) 
 	return d.Driver.DetachVolume(ctx, id, slot)
 }
 
-func (d fcDriverAdapter) FirecrackerVersion(ctx context.Context) (string, error) {
-	return d.Driver.FirecrackerVersion(ctx)
-}
-
 var loadFCJailConfig = firecracker.LoadJailConfig
 
 // Policy publication replaces the root-owned inode. Revalidate only on a

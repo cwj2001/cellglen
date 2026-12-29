@@ -78,7 +78,7 @@ func TestReadOnlyTemplateReplicaReconcilesAbandonedBuilds(t *testing.T) {
 		root := t.TempDir()
 		bundles := filepath.Join(root, "bundles")
 		m, err := templatebuild.NewManager(templatebuild.Config{
-			Enabled: true, Backend: "fake", Store: templatebuild.StoreConfig{LocalDir: bundles},
+			Enabled: true, Builder: templatebuild.FakeBuilder{}, Store: templatebuild.StoreConfig{LocalDir: bundles},
 			WorkDir: filepath.Join(root, "builds"),
 		}, reader, nil, nil)
 		if err != nil {

@@ -112,6 +112,7 @@ spec:
                 - socket-check
                 - {{ printf "--socket=%s" $n.vmmHelper.socketPath | quote }}
                 - --ping
+                - --timeout={{ $liveness.timeoutSeconds | default 2 }}s
             periodSeconds: {{ $liveness.periodSeconds | default 10 }}
             timeoutSeconds: {{ $liveness.timeoutSeconds | default 2 }}
             failureThreshold: {{ $liveness.failureThreshold | default 3 }}
@@ -166,8 +167,6 @@ spec:
           env:
             - name: CELLGLEN_VMM_HELPER_SOCKET
               value: {{ .Values.nodeAgent.vmmHelper.socketPath | quote }}
-            - name: CELLGLEN_VMM_HELPER_NFT_BACKEND
-              value: {{ .Values.nodeAgent.vmmHelper.nftBackend | quote }}
             {{- with .Values.nodeAgent.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

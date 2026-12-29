@@ -339,6 +339,10 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 		q.Operation = "remove"
 	}
 	if q.Create != nil {
+		// Validate incoming commands, not the decoders for retained history.
+		if (q.Operation == "create" || q.Operation == "restore") && !q.Create.Deterministic.Valid() {
+			return refused("invalid_request")
+		}
 		req, err := q.Create.withSharedDirIDs()
 		if err != nil {
 			return refused("invalid_request")
@@ -720,7 +724,7 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 		}
 		awaitBuild := req.AwaitTemplateBuildID != ""
 		if awaitBuild {
-			if _, supported := a.engine.(worker.DynamicTemplateEngine); a.templateStore == nil || !supported {
+			if _, supported := a.engine.(templateBundleEngine); a.templateStore == nil || !supported {
 				a.mu.Unlock()
 				return refused("template_sync_unsupported")
 			}

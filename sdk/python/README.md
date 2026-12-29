@@ -54,6 +54,8 @@ Use `await box.wait_ready()` with `AsyncSandbox`. The handle keeps its admission
 
 On servers supporting image creation, use `cg.create(image="registry.example.org/team/runtime:latest")` **instead of** passing `template_id`. Combining `image` with `template_id` or `templateID` raises `ValueError` before sending a request. Other create options still use the server's JSON names. On a distributed listing, check `page.partial` and `page.unreachable_nodes` before treating missing sandboxes as deleted. Older servers default to `False` and `()`.
 
+When a create response includes a `.spawn_capability` on `box.info`, treat it as a credential. It is not shown in `SandboxInfo`'s representation.
+
 ## CellGlen extensions
 
 These examples use an open `cg` and a running `box`. Extensions must be enabled and supported by the deployment and selected template.
@@ -64,6 +66,8 @@ These examples use an open `cg` and a running `box`. Extensions must be enabled 
 - **HTTP app-port tokens:** `grant = box.port_token(8080, ttl_seconds=60)`; `response = box.connect_port(8080, "/health", token=grant)`. The app must be listening and the port must be permitted by the deployment. Don't log tokens or send the management key to the data gateway.
 - **Batch:** `result = cg.batch([{"op": "create", "templateID": "python", "timeoutSeconds": 120}, {"op": "rewind", "sandboxID": box.id, "step": "before-change"}])`. Inspect each item's `.status`, `.error` and `.sandbox_id`; a successful HTTP response can contain failed items. Added sandboxes must be cleaned up by ID. Bulk writes are not automatically replayed.
 - **Logs:** `box.logs()` or `cg.logs(box.id)` returns sandbox diagnostics: `sandboxID`, `state`, a list of redacted diagnostic messages in `serialTail`, and, when available, `exit` and `serialAt`. Use `box.logs(limit=10, since="2026-01-01T00:00:00Z")` to limit the serial tail and filter observations by time. `since` accepts an RFC 3339 timestamp or Unix seconds and applies to the serial snapshot as a whole, not individual lines. For command output, use `box.exec(...).stdout` and `.stderr`. Managed template build logs are available through `cg.template_build_status(template_id, build_id, logs_offset=0)` as `.logs`, `.log_entries` and `.logs_offset`.
+
+- **Managed templates:** `cg.create_template(templateID="runtime", image="debian:stable", tags=["v1"])` queues a build. Poll `cg.template_build_status(template_id, build_id)` for status, logs, `.synced_nodes` and per-node `.sync_errors`. The build response and `cg.list_templates(managed=True)` expose tags when present. `trigger_template_build()` only acknowledges an existing build and is deprecated. `PolicyRevision` is also deprecated but remains importable for compatibility.
 
 ### Fork a named step
 

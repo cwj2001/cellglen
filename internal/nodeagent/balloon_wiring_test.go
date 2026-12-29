@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -44,13 +45,13 @@ func TestAgentBalloonReadyTrafficWakeAndForget(t *testing.T) {
 	q := h.request()
 	h.stop()
 	lab := newBalloonLab(t, BalloonReclaimConfig{}, q.ID)
-	h.cfg.BalloonReclaim = &BalloonReclaimConfig{MinGuestHeadroomMiB: 8, MinStepMiB: 1, SweepIntervalSeconds: 60}
-	s := startRemoteSuspensionHarness(t, h, &balloonEngine{base, lab.client}, true)
+	h.cfg.BalloonReclaim = &BalloonReclaimConfig{MinGuestHeadroomMiB: 8, MinStepMiB: 1, SweepIntervalSeconds: 60, StatsPollingIntervalS: 3}
+	s := startRemoteSuspensionHarness(t, h, &balloonEngine{base, lab.driver}, true)
 	ctx, a, vm := t.Context(), h.agent, lab.vms[q.ID]
 	i, err := s.Create(ctx, q)
 	mustOK(t, err)
-	if puts := vm.snapshot().puts; len(puts) != 1 || !puts[0].DeflateOnOOM || puts[0].AmountMiB != 0 {
-		t.Fatalf("ready balloon config: %+v", puts)
+	if got := vm.snapshot().intervalPatches; !slices.Equal(got, []int{3}) {
+		t.Fatalf("ready balloon polling interval PATCHes: %v", got)
 	}
 	setWallTime(a, i.CreatedAt.Add(time.Minute))
 	_, _, err = s.DataTarget(ctx, i.ID, i.AccessToken, core.EnvdPort)
@@ -187,7 +188,7 @@ func TestRuntimePolicyDisablesBalloonWithoutLosingReclaimedTargets(t *testing.T)
 	h.stop()
 	lab := newBalloonLab(t, BalloonReclaimConfig{}, q.ID)
 	h.cfg.BalloonReclaim = &BalloonReclaimConfig{MinGuestHeadroomMiB: 8, MinStepMiB: 1, SweepIntervalSeconds: 60}
-	service := startRemoteSuspensionHarness(t, h, &balloonEngine{base, lab.client}, true)
+	service := startRemoteSuspensionHarness(t, h, &balloonEngine{base, lab.driver}, true)
 	a, ctx := h.agent, t.Context()
 	i, err := service.Create(ctx, q)
 	mustOK(t, err)

@@ -47,7 +47,7 @@ Workload memory options for host setup (Linux KVM):
   --force-memory-limit         Permit a live reduction that could reclaim or OOM-kill workloads.
   Finite values must be page-aligned. Automatic sizing leaves limits untouched
   below 5 GiB RAM. Otherwise it sets memory.high=max without swap, or a finite
-  threshold with swap. Re-run host setup to replace a previously saved threshold.
+  threshold with swap. Changing saved limits requires --replace.
   Memory isolation requires delegated runtimeCPU.
 
 Security invariants:
@@ -965,43 +965,49 @@ func hostMemoryPlan(c hostboot.Config, force bool) string {
 }
 
 // Inspect the policy publication target before applying live workload limits.
-func preflightHostPolicy(env hostEnv, helperRaw []byte) (exists, unchanged bool, err error) {
-	if err := checkHostRootParents(env, env.jailConfigPath); err != nil {
+func preflightHostPolicy(env hostEnv, path string, candidate []byte) (exists, unchanged bool, err error) {
+	if err := checkHostRootParents(env, path); err != nil {
 		return false, false, err
 	}
-	policy, err := env.lstat(env.jailConfigPath)
+	policy, err := env.lstat(path)
 	if err != nil {
-		return false, false, fmt.Errorf("lstat failed: %s: %w", env.jailConfigPath, err)
+		return false, false, fmt.Errorf("lstat failed: %s: %w", path, err)
 	}
 	if policy.Exists && (policy.IsLink || !policy.IsReg || policy.UID != 0 || policy.Mode&0022 != 0 || policy.Nlink > 1) {
-		return false, false, fmt.Errorf("unsafe root configuration at %s", env.jailConfigPath)
+		return false, false, fmt.Errorf("unsafe root configuration at %s", path)
 	}
 	if !policy.Exists {
 		return false, false, nil
 	}
-	current, err := env.readFile(env.jailConfigPath)
+	current, err := env.readFile(path)
 	if err != nil {
-		return true, false, fmt.Errorf("read existing %s: %w", env.jailConfigPath, err)
+		return true, false, fmt.Errorf("read existing %s: %w", path, err)
 	}
-	return true, bytes.Equal(current, helperRaw), nil
+	return true, bytes.Equal(current, candidate), nil
 }
 
-func preflightHostPublication(env hostEnv, res *hostSetupResult, helperRaw []byte, bootPath string, replace bool) (exists, unchanged bool, code string, exit int) {
-	exists, unchanged, err := preflightHostPolicy(env, helperRaw)
-	if err != nil {
-		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: err.Error()})
-		return false, false, "helper_policy_failed", 1
+func preflightHostPublication(env hostEnv, res *hostSetupResult, helperRaw []byte, bootPath string, bootJSON []byte, replace bool) (exists, unchanged bool, code string, exit int) {
+	check := func(step, path string, candidate []byte) (bool, bool, string, int) {
+		found, same, err := preflightHostPolicy(env, path, candidate)
+		if err != nil {
+			res.Steps = append(res.Steps, hostStepResult{Step: step, Status: "failed", Detail: err.Error()})
+			return false, false, step + "_failed", 1
+		}
+		if found && !same && !replace {
+			hint := "re-run with --replace while drained"
+			if step == "host_boot_config" {
+				hint = "review the saved limits and re-run with --replace to overwrite"
+			}
+			res.Steps = append(res.Steps, hostStepResult{Step: step, Status: "failed", Detail: path + " already exists with different content (" + hint + ")"})
+			return false, false, step + "_exists_differs", 2
+		}
+		return found, same, "", 0
 	}
-	if exists && !unchanged && !replace {
-		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "failed", Detail: env.jailConfigPath + " already exists with different content (re-run with --replace while drained)"})
-		return false, false, "helper_policy_exists_differs", 2
+	exists, unchanged, code, exit = check("helper_policy", env.jailConfigPath, helperRaw)
+	if code == "" {
+		_, _, code, exit = check("host_boot_config", bootPath, bootJSON)
 	}
-	bootMeta, err := env.lstat(bootPath)
-	if err != nil || (bootMeta.Exists && (!bootMeta.IsReg || bootMeta.IsLink)) {
-		res.Steps = append(res.Steps, hostStepResult{Step: "host_boot_config", Status: "failed", Detail: "cannot safely inspect " + bootPath})
-		return false, false, "host_boot_config_failed", 1
-	}
-	return exists, unchanged, "", 0
+	return
 }
 
 func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (hostSetupResult, string, int) {
@@ -1253,12 +1259,13 @@ func executeHostSetup(ctx context.Context, opts hostSetupOptions, env hostEnv) (
 			return res, "unsafe_helper_binary", 2
 		}
 	}
-	if _, _, code, exit := preflightHostPublication(env, &res, helperRaw, bootCfgPath, opts.replace); code != "" {
-		return res, code, exit
-	}
 	bootJSON, err := json.Marshal(bootCfg)
 	if err != nil {
 		return res, "host_boot_config_failed", 1
+	}
+	bootJSON = append(bootJSON, '\n')
+	if _, _, code, exit := preflightHostPublication(env, &res, helperRaw, bootCfgPath, bootJSON, opts.replace); code != "" {
+		return res, code, exit
 	}
 
 	if code, exit := installHostSysctls(env, maxInstances, &res); code != "" {
@@ -1455,7 +1462,7 @@ func publishHostWorkload(env hostEnv, res *hostSetupResult, opts hostSetupOption
 
 	// The early preflight avoids unrelated host changes on invalid input. Only
 	// this locked recheck decides bootstrap, replacement or an idempotent skip.
-	policyExists, policySkipped, code, exit := preflightHostPublication(env, res, helperRaw, bootCfgPath, opts.replace)
+	policyExists, policySkipped, code, exit := preflightHostPublication(env, res, helperRaw, bootCfgPath, bootJSON, opts.replace)
 	if code != "" {
 		return code, exit
 	}
@@ -1488,7 +1495,7 @@ func publishHostWorkload(env hostEnv, res *hostSetupResult, opts hostSetupOption
 		res.Steps = append(res.Steps, hostStepResult{Step: "helper_policy", Status: "applied", Detail: env.jailConfigPath + " published atomically"})
 	}
 
-	changed, detail, code, exit := writeHostFile(env, bootCfgPath, append(bootJSON, '\n'), "host_boot_config_failed")
+	changed, detail, code, exit := writeHostFile(env, bootCfgPath, bootJSON, "host_boot_config_failed")
 	status := hostChangeStatus(changed)
 	if code != "" {
 		status = "failed"

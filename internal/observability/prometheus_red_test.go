@@ -65,7 +65,6 @@ func TestPrometheusREDGolden(t *testing.T) {
 	m.IncUnexpectedExit("not-a-label")
 	m.SetSharedChunkCacheHitRatio(0.625)
 	m.SetBalloonReclaimedBytes(4096)
-	m.AddBalloonPressureBackoffs(2)
 	m.AddTieredDemotions(3)
 	m.SetPSIMemoryAvg10(12.5)
 	m.SetCertNotAfter(now.Add(90*time.Second + 250*time.Millisecond))
@@ -119,9 +118,6 @@ sandbox_shared_chunk_cache_hit_ratio 0.625
 # HELP sandbox_balloon_reclaimed_bytes Bytes currently reclaimed by ballooning.
 # TYPE sandbox_balloon_reclaimed_bytes gauge
 sandbox_balloon_reclaimed_bytes 4096
-# HELP sandbox_balloon_pressure_backoffs_total Balloon pressure backoffs.
-# TYPE sandbox_balloon_pressure_backoffs_total counter
-sandbox_balloon_pressure_backoffs_total 2
 # HELP sandbox_tiered_demotions_total Tiered demotions.
 # TYPE sandbox_tiered_demotions_total counter
 sandbox_tiered_demotions_total 3
@@ -156,7 +152,6 @@ func TestPrometheusREDZeroValue(t *testing.T) {
 		"cellglen_sandbox_unexpected_exits_total": 4,
 		"sandbox_shared_chunk_cache_hit_ratio":    1,
 		"sandbox_balloon_reclaimed_bytes":         1,
-		"sandbox_balloon_pressure_backoffs_total": 1,
 		"sandbox_tiered_demotions_total":          1,
 		"sandbox_psi_memory_some_avg10":           1,
 	} {
@@ -313,7 +308,6 @@ func TestPrometheusREDConcurrentScrapes(t *testing.T) {
 					m.ObserveOperation(op, d, i%2 == 0)
 				}
 				m.IncRejection("conflict")
-				m.AddBalloonPressureBackoffs(1)
 				m.AddTieredDemotions(2)
 				m.SetBalloonReclaimedBytes(uint64(i))
 				m.SetSharedChunkCacheHitRatio(float64(i % 2))
@@ -350,7 +344,6 @@ func TestPrometheusREDConcurrentScrapes(t *testing.T) {
 		checkTotal(`sandbox_operation_errors_total{operation="`+string(op)+`"}`, workers*rounds/2)
 	}
 	checkTotal(`sandbox_admission_rejections_total{reason="conflict_409"}`, workers*rounds)
-	checkTotal("sandbox_balloon_pressure_backoffs_total", workers*rounds)
 	checkTotal("sandbox_tiered_demotions_total", 2*workers*rounds)
 }
 

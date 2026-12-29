@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -57,6 +58,63 @@ func (d *fcCheckpointColdDriver) Boot(_ context.Context, _ string, _ firecracker
 	return fcRun{}, errColdBootFixture
 }
 
+func TestFirecrackerHistoricalCheckpointRefusesMemoryRestore(t *testing.T) {
+	ctx := t.Context()
+	f, source := fcCheckpointFixture(t)
+	fcMust(t, f.CheckMemoryRestore(source.ID))
+	legacy := fcAddRetiredCheckpointHooks(t, f, source.ID)
+	fcAssertRetiredCheckpointHooksRefused(t, f.CheckMemoryRestore(source.ID))
+	evidence, archive := fcExport(t, f, source)
+	graph, err := f.InspectCheckpointArchive(ctx, openArchive(t, archive), evidence.Runtime)
+	fcMust(t, err)
+	sha, err := fileSHA256Hex(archive)
+	fcMust(t, err)
+	const imported = "p-imported"
+	fence, err := NewCheckpointImportFence(imported, f.w.resources.Identity(), f.Config().Home, sha, graph)
+	fcMust(t, err)
+	file, err := os.Open(archive)
+	fcMust(t, err)
+	defer file.Close()
+	fcMust(t, f.ImportCheckpoint(ctx, file, imported, graph, fence))
+	fcMust(t, f.ProveCheckpointGraph(ctx, imported, graph))
+	if encoded := fcBytes(t, filepath.Join(f.Config().Home, "snapshots", imported, fcDescriptorName)); !bytes.Equal(encoded, legacy) {
+		t.Fatal("import changed the historical descriptor")
+	}
+
+	driver := &fcAbsentDriver{}
+	f.driver = driver
+	policy, err := egress.Resolve(egress.Ceiling{Version: 1, Mode: egress.Deny}, egress.Request{})
+	fcMust(t, err)
+	i := core.Instance{
+		ID: "fork", TemplateID: "receiver-template", StorageMode: "none", Egress: policy, AccessToken: strings.Repeat("a", 64),
+		CPUCount: evidence.Runtime.CPUCount, MemoryMB: evidence.Runtime.MemoryMB, DiskSizeMB: evidence.Runtime.DiskSizeMB,
+		Ports: []core.PortMapping{{GuestPort: core.EnvdPort, HostPort: 24983}},
+	}
+	source.AccessToken, source.StorageMode, source.Egress = strings.Repeat("b", 64), i.StorageMode, i.Egress
+	before := f.w.resources.Status()
+	for _, kind := range []string{"local", "imported"} {
+		t.Run(kind, func(t *testing.T) {
+			snap := source
+			var err error
+			if kind == "local" {
+				_, err = f.Restore(ctx, i, core.Storage{}, snap)
+			} else {
+				snap.ID, snap.EngineRef = imported, "platform-"+imported+":capture"
+				_, err = f.RestoreCheckpoint(ctx, i, core.Storage{}, snap, evidence.Runtime)
+			}
+			fcAssertRetiredCheckpointHooksRefused(t, err)
+			if after := f.w.resources.Status(); after.CommittedMemoryBytes != before.CommittedMemoryBytes || after.ClaimedCPU != before.ClaimedCPU || driver.aliveChecks != 0 || driver.kills != 0 {
+				t.Fatalf("refused %s restore reached resource admission or native custody", kind)
+			}
+			for _, path := range []string{f.vmDir(i.ID), f.netPath(i.ID), f.materializedSnapshotDir(i.ID)} {
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					t.Fatalf("refused %s restore changed %s: %v", kind, path, err)
+				}
+			}
+		})
+	}
+}
+
 func TestFirecrackerColdCheckpointUsesOnlyAuthorizedDisk(t *testing.T) {
 	t.Run("OCI disk and legacy template", func(t *testing.T) {
 		testFirecrackerColdCheckpointDisk(t, fctemplate.OCIInit, "", fctemplate.OCIBootArgs, fctemplate.BootArgs)
@@ -74,6 +132,7 @@ func testFirecrackerColdCheckpointDisk(t *testing.T, sourceInit, targetInit, roo
 	capture := filepath.Join(f.Config().Home, "snapshots", old.ID)
 	fcMust(t, os.Remove(filepath.Join(capture, fcDescriptorName)))
 	fcMust(t, (fcCheckpointDescriptor{SourceID: old.SourceID, TemplateID: "original-template", Init: sourceInit}).write(capture))
+	fcAddRetiredCheckpointHooks(t, f, old.ID)
 	evidence, archive := fcExport(t, f, old)
 	foreign := evidence.Runtime
 	foreign.EngineSHA256 = strings.Repeat("9", 64)
@@ -118,9 +177,9 @@ func testFirecrackerColdCheckpointDisk(t *testing.T, sourceInit, targetInit, roo
 		// capture would after the worker lost its in-memory VM state.
 		restarted := &Firecracker{w: &Worker{config: f.Config()}, validatedTemplate: f.validatedTemplate}
 		dir := t.TempDir()
-		fcMust(t, restarted.publishCaptureDescriptor(dir, i, fcCheckpointDescriptor{Sizes: map[string]int64{
+		fcMust(t, restarted.writeCaptureDescriptor(dir, i, map[string]int64{
 			"rootfs.ext4": int64(i.DiskSizeMB) * fctemplate.MiB, "snapshot.mem": 1, "snapshot.state": 1,
-		}}))
+		}))
 		d, _, err := readFCDescriptor(dir)
 		fcMust(t, err)
 		if d.Init != sourceInit {

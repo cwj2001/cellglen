@@ -129,22 +129,6 @@ func tryListenVsockWith(port uint32, listen func(uint32) (net.Listener, error)) 
 	return ln, err == nil, err
 }
 
-func ListenVsockOrFallback(port uint32, fallback func() (net.Listener, error)) (net.Listener, bool, error) {
-	return listenVsockOrFallbackWith(port, TryListenVsock, fallback)
-}
-
-func listenVsockOrFallbackWith(port uint32, try func(uint32) (net.Listener, bool, error), fallback func() (net.Listener, error)) (net.Listener, bool, error) {
-	ln, ok, err := try(port)
-	if ok || err != nil {
-		return ln, ok, err
-	}
-	if fallback == nil {
-		return nil, false, ErrVsockUnsupported
-	}
-	ln, err = fallback()
-	return ln, false, err
-}
-
 type vsockListener struct {
 	file   *os.File
 	raw    syscall.RawConn

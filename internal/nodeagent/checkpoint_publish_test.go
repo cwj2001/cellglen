@@ -127,7 +127,7 @@ func TestRangeCompanionUnlinkedAndBounded(t *testing.T) {
 	for i := range records {
 		file, err := os.CreateTemp(dir, "diff-*")
 		mustOK(t, err)
-		w, err := checkpointstore.NewDiffArchiveWriter(file, fmt.Appendf(nil, `{"id":%d}`, i), 1)
+		w, err := checkpointstore.NewDiffArchiveWriterWithWorkers(file, fmt.Appendf(nil, `{"id":%d}`, i), 1, 0)
 		mustOK(t, err)
 		mustOK(t, w.BeginMember("snapshot.mem", 1<<20, checkpointstore.ArchiveMemberModeReplace))
 		mustOK(t, w.EndMember())

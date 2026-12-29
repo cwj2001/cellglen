@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,22 +33,62 @@ var fcCheckpointFiles = []string{"rootfs.ext4", "snapshot.mem", "snapshot.state"
 // (restore reflinks the rootfs and maps memory privately), so proofs compare
 // the descriptor and member sizes instead of rehashing gigabytes per call.
 type fcCheckpointDescriptor struct {
-	Schema          string                        `json:"schema"`
-	SourceID        string                        `json:"sourceID"`
-	CaptureID       string                        `json:"captureID"`
-	TemplateID      string                        `json:"templateID,omitempty"`
-	BaseImageSHA256 string                        `json:"baseImageSHA256,omitempty"`
-	Vsock           bool                          `json:"vsock,omitempty"`
-	SharedFSSlot    int                           `json:"sharedFSSlot,omitempty"`
-	SharedFSGrant   string                        `json:"sharedFSGrant,omitempty"`
-	VCPUs           int                           `json:"vcpus,omitempty"`
-	MemMiB          int                           `json:"memMiB,omitempty"`
-	Sizes           map[string]int64              `json:"sizes"`
-	LifecycleHooks  fctemplate.LifecycleHooksJSON `json:"lifecycleHooks,omitempty"`
-	Init            string                        `json:"init,omitempty"`
+	Schema          string           `json:"schema"`
+	SourceID        string           `json:"sourceID"`
+	CaptureID       string           `json:"captureID"`
+	TemplateID      string           `json:"templateID,omitempty"`
+	BaseImageSHA256 string           `json:"baseImageSHA256,omitempty"`
+	Vsock           bool             `json:"vsock,omitempty"`
+	SharedFSSlot    int              `json:"sharedFSSlot,omitempty"`
+	SharedFSGrant   string           `json:"sharedFSGrant,omitempty"`
+	VCPUs           int              `json:"vcpus,omitempty"`
+	MemMiB          int              `json:"memMiB,omitempty"`
+	Sizes           map[string]int64 `json:"sizes"`
+	Init            string           `json:"init,omitempty"`
+
+	// Only decoded from historical descriptors. Never publish hooks in new captures.
+	hasRetiredLifecycleHooks bool
 }
 
 const fcDescriptorName = "descriptor.json"
+const fcRetiredLifecycleHooksStage = "retired lifecycle hooks"
+
+// ErrRetiredCheckpointHooks refuses execution of captured RAM that may still
+// contain an envd capable of running the retired lifecycle hooks.
+var ErrRetiredCheckpointHooks = errors.New("checkpoint memory contains retired lifecycleHooks; use rootfs or volumes_only cold restore where supported, or create a new checkpoint from a sandbox started without lifecycleHooks")
+
+func (d fcCheckpointDescriptor) checkMemoryRestore() error {
+	if d.hasRetiredLifecycleHooks {
+		return &StartupError{cause: ErrRetiredCheckpointHooks, stage: fcRetiredLifecycleHooksStage, cleanupComplete: true}
+	}
+	return nil
+}
+
+// CheckMemoryRestore checks the saved descriptor before callers make memory
+// restore changes. Descriptorless legacy raw captures still need separate proof.
+func (f *Firecracker) CheckMemoryRestore(snapshotID string) error {
+	if !identifier.MatchString(snapshotID) {
+		return errors.New("invalid snapshot ID")
+	}
+	_, err := readFCMemoryRestoreDescriptor(filepath.Join(f.Config().Home, "snapshots", snapshotID))
+	return err
+}
+
+func readFCMemoryRestoreDescriptor(dir string) (fcCheckpointDescriptor, error) {
+	d, err := readFCOptionalDescriptor(dir)
+	if err != nil {
+		return d, &StartupError{cause: err, stage: "validation", cleanupComplete: true}
+	}
+	return d, d.checkMemoryRestore()
+}
+
+func readFCOptionalDescriptor(dir string) (fcCheckpointDescriptor, error) {
+	d, _, err := readFCDescriptor(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	return d, err
+}
 
 func validFCInit(init string) bool {
 	return init == "" || init == fctemplate.OCIInit
@@ -62,11 +101,6 @@ func bootArgsForInit(init string) string {
 func (d fcCheckpointDescriptor) valid() bool {
 	if d.Schema != fcCheckpointFormat || !identifier.MatchString(d.SourceID) || len(d.CaptureID) != 32 || (d.TemplateID != "" && !validTemplateID(d.TemplateID)) || len(d.Sizes) != len(fcCheckpointFiles) {
 		return false
-	}
-	if d.LifecycleHooks != "" {
-		if _, err := parseLifecycleHooks(d.LifecycleHooks); err != nil {
-			return false
-		}
 	}
 	if !validFCInit(d.Init) || d.BaseImageSHA256 != "" && !validSHA256(d.BaseImageSHA256) {
 		return false
@@ -118,19 +152,8 @@ func (d fcCheckpointDescriptor) write(dir string) error {
 	return writeFCJSON(filepath.Join(dir, fcDescriptorName), d)
 }
 
-// Stage the validated direct argv in the frozen guest, so the same policy
-// travels with RAM across local and portable restores. The restore handshake
-// runs it on thaw; reading an archive descriptor never executes anything.
-func (w *Worker) stageRestoreHook(ctx context.Context, i core.Instance, hooks TemplateLifecycleHooks) error {
-	body := map[string]any{"argv": hooks.AfterRestore, "timeoutMs": hooks.EffectiveTimeout().Milliseconds()}
-	return w.expect(ctx, i, http.MethodPost, "/bootstrap/after-restore-v1", i.AccessToken, body, http.StatusNoContent)
-}
-
 func (f *Firecracker) writeCaptureDescriptor(dir string, i core.Instance, sizes map[string]int64) error {
-	return f.publishCaptureDescriptor(dir, i, fcCheckpointDescriptor{Sizes: sizes})
-}
-
-func (f *Firecracker) publishCaptureDescriptor(dir string, i core.Instance, d fcCheckpointDescriptor) error {
+	d := fcCheckpointDescriptor{Sizes: sizes}
 	// The installed template may have changed or been retired since boot.
 	// Preserve the actual devices, including after a paused-agent restart.
 	slot, err := f.readNetwork(i.ID)
@@ -441,16 +464,21 @@ func (f *Firecracker) resolveUntaggedDescriptorRuntime(d fcCheckpointDescriptor,
 }
 
 func readFCDescriptor(dir string) (fcCheckpointDescriptor, []byte, error) {
-	var d fcCheckpointDescriptor
 	file, err := os.OpenFile(filepath.Join(dir, fcDescriptorName), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return d, nil, err
+		return fcCheckpointDescriptor{}, nil, err
 	}
 	defer file.Close()
-	encoded, err := io.ReadAll(io.LimitReader(file, 1<<16+1))
-	if err != nil || len(encoded) > 1<<16 || json.Unmarshal(encoded, &d) != nil || !d.valid() {
-		return d, nil, errors.New("Firecracker capture descriptor invalid")
+	var decoded struct {
+		fcCheckpointDescriptor
+		LifecycleHooks json.RawMessage `json:"lifecycleHooks"`
 	}
+	encoded, err := io.ReadAll(io.LimitReader(file, 1<<16+1))
+	if err != nil || len(encoded) > 1<<16 || json.Unmarshal(encoded, &decoded) != nil || !decoded.valid() {
+		return fcCheckpointDescriptor{}, nil, errors.New("Firecracker capture descriptor invalid")
+	}
+	d := decoded.fcCheckpointDescriptor
+	d.hasRetiredLifecycleHooks = decoded.LifecycleHooks != nil
 	return d, encoded, nil
 }
 

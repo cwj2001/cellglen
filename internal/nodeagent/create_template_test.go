@@ -29,14 +29,12 @@ type buildWaitPinEngine struct {
 }
 
 func (e *buildWaitPinEngine) AcquireTemplatePin(id string) (worker.TemplateMetadata, func(), bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	m, ok := e.installed[id]
+	m, release, ok := e.Cache.AcquireTemplatePin(id)
 	if !ok {
 		return m, nil, false
 	}
 	e.pins.Add(1)
-	return m, func() { e.pins.Add(-1) }, true
+	return m, func() { release(); e.pins.Add(-1) }, true
 }
 
 func (e *buildWaitPinEngine) Provision(ctx context.Context, i core.Instance, storage core.Storage) (core.LifecycleResult, error) {
@@ -58,9 +56,7 @@ func newBuildWaitFixture(t *testing.T, get func(templatebuild.ArtifactStore) fun
 	h.cfg.TemplateStore = &templatebuild.StoreConfig{LocalDir: filepath.Join(t.TempDir(), "shared")}
 	store, err := templatebuild.OpenStore(*h.cfg.TemplateStore)
 	mustOK(t, err)
-	engine := &buildWaitPinEngine{templateSyncTestEngine: &templateSyncTestEngine{
-		stateEngine: h.engine, defaultID: h.cfg.TemplateID, installed: make(map[string]worker.TemplateMetadata),
-	}}
+	engine := &buildWaitPinEngine{templateSyncTestEngine: newSyncTestEngine(h)}
 	service, err := NewLocal(h.cfg, engine, r)
 	mustOK(t, err)
 	h.agent = service.(*Agent)
@@ -99,13 +95,14 @@ func beginBuildWait(t *testing.T, ctx context.Context, a *Agent, q CreateRequest
 
 func TestAwaitedTemplateCreateWakesOnCatalogPublication(t *testing.T) {
 	polling := make(chan struct{}, 1)
-	f, engine := newBuildWaitFixture(t, func(templatebuild.ArtifactStore) func(context.Context, string, string) (templatebuild.BundleManifest, error) {
-		// Only bulk SyncTemplate can see the finished build in this case.
-		return func(ctx context.Context, _, _ string) (templatebuild.BundleManifest, error) {
-			select {
-			case polling <- struct{}{}:
-			default:
+	f, engine := newBuildWaitFixture(t, func(store templatebuild.ArtifactStore) func(context.Context, string, string) (templatebuild.BundleManifest, error) {
+		// Block the in-flight fallback poll, not the subsequent bundle sync.
+		var pollingStarted atomic.Bool
+		return func(ctx context.Context, id, build string) (templatebuild.BundleManifest, error) {
+			if pollingStarted.Swap(true) {
+				return store.GetManifest(ctx, id, build)
 			}
+			polling <- struct{}{}
 			<-ctx.Done()
 			return templatebuild.BundleManifest{}, ctx.Err()
 		}

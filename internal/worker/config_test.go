@@ -26,7 +26,7 @@ func TestWorkerRuntimeConfigUpgradeAndValidation(t *testing.T) {
 		t.Fatalf("legacy worker custody changed: %s, %v", data, err)
 	}
 	cfg := old
-	if err := json.Unmarshal([]byte(`{"sharedMemfd":"auto","uffdHotset":false,"helperSocket":"/run/custom/helper.sock"}`), &cfg); err != nil {
+	if err := json.Unmarshal([]byte(`{"uffdHotset":false,"helperSocket":"/run/custom/helper.sock"}`), &cfg); err != nil {
 		t.Fatal(err)
 	}
 	if err := ValidateConfigFields(cfg); err != nil {
@@ -48,7 +48,7 @@ func TestWorkerRuntimeConfigUpgradeAndValidation(t *testing.T) {
 	if copy.uffdHotsetEnabled() {
 		t.Fatal("environment did not override JSON enable")
 	}
-	for _, invalid := range []Config{{SharedMemfd: "ON"}, {HelperSocket: "@abstract"}, {HelperSocket: "/run/../helper.sock"}} {
+	for _, invalid := range []Config{{HelperSocket: "@abstract"}, {HelperSocket: "/run/../helper.sock"}} {
 		if ValidateTemplatesFields(invalid, false) == nil {
 			t.Fatalf("accepted invalid runtime setting: %+v", invalid)
 		}

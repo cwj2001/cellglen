@@ -389,6 +389,13 @@ func (b agentRewindBackend) DestroyFork(ctx context.Context, id SandboxIdentity)
 	return remoteError(out)
 }
 
+func (b agentRewindBackend) checkStepRestore(snapshotID string) error {
+	if checker, ok := b.engine.(interface{ CheckMemoryRestore(string) error }); ok {
+		return checker.CheckMemoryRestore(snapshotID)
+	}
+	return nil
+}
+
 func (b agentRewindBackend) RestoreInPlace(ctx context.Context, id SandboxIdentity, artifact StepArtifact) (SandboxIdentity, error) {
 	i, ctx, op, err := b.begin(ctx, id, true)
 	if err != nil {

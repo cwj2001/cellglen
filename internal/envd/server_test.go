@@ -90,6 +90,32 @@ func initTestServer(t *testing.T, h http.Handler, token, defaultUser, defaultWor
 	return rec
 }
 
+func TestRetiredGuestRoutesReturnNotFound(t *testing.T) {
+	_, h, defaultUser := newTestServer(t)
+	initTestServer(t, h, testTokenA, defaultUser, t.TempDir(), nil)
+
+	for _, tc := range []struct {
+		name, method, path, token string
+	}{
+		{"list workspace checkpoints", http.MethodGet, "/workspace/checkpoints", testTokenA},
+		{"create workspace checkpoint", http.MethodPost, "/workspace/checkpoints", testTokenA},
+		{"restore workspace checkpoint", http.MethodPost, "/workspace/checkpoints/step-1/restore", testTokenA},
+		{"delete workspace checkpoint", http.MethodDelete, "/workspace/checkpoints/step-1", testTokenA},
+		{"stage restore hook", http.MethodPost, "/bootstrap/after-restore-v1", testTokenA},
+		{"collapse", http.MethodPost, "/collapse", testTokenA},
+		// An invalid token keeps a regression from freezing the test host.
+		{"filesystem freeze", http.MethodPost, "/fsfreeze", testTokenB},
+		{"filesystem thaw", http.MethodPost, "/fsthaw", testTokenB},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doReq(t, h, tc.method, tc.path, tc.token, nil, nil)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("%s %s: status=%d body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestServeWithoutListeners(t *testing.T) {
 	srv, _, _ := newTestServer(t)
 	if err := srv.Serve(t.Context()); !errors.Is(err, errNoListeners) {

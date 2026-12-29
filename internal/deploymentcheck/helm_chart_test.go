@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -172,7 +173,7 @@ func TestHelmProfiles(t *testing.T) {
 			case "volumes-sharedfs":
 				if c.Volumes == nil || !c.Volumes.Enabled || c.Volumes.Backend != "object" || n.Volumes == nil || n.Volumes.PostgresDSNFile != "" ||
 					n.Volumes.CatalogMode != nodeagent.VolumeCatalogController ||
-					n.Volumes.MaxTotalBytes != 8<<30 || n.Worker.SharedFS == nil || !n.Worker.SharedFS.Enabled || len(n.Worker.SharedFS.Exports) != 2 ||
+					n.Volumes.MaxTotalBytes != 0 || n.Worker.SharedFS == nil || !n.Worker.SharedFS.Enabled || len(n.Worker.SharedFS.Exports) != 2 ||
 					!n.Worker.SharedFS.Exports[0].ReadOnly || n.Worker.SharedFS.Exports[1].ReadOnly || len(c.NodeTaints[n.ID]) != 1 {
 					t.Fatal("volume catalog, export permissions or taints lost")
 				}
@@ -492,7 +493,8 @@ func TestHelmSidecarLivenessProbe(t *testing.T) {
 						t.Fatal("livenessProbe rendered when disabled")
 					}
 				} else {
-					assertProbe("livenessProbe", init[i].LivenessProbe, append(startup, "--ping"), tc.livenessTiming)
+					timeout := "--timeout=" + strconv.Itoa(tc.livenessTiming[1]) + "s"
+					assertProbe("livenessProbe", init[i].LivenessProbe, append(startup, "--ping", timeout), tc.livenessTiming)
 				}
 				return
 			}

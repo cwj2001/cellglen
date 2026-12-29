@@ -103,19 +103,13 @@ func TestDriverRestoreWithUFFDRejectsUnsafeInputs(t *testing.T) {
 
 func TestDriverRestoreWithUFFDDaemon(t *testing.T) {
 	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
-	for _, tc := range []string{"base", "diff", "air-gapped", "shared-memfd"} {
+	for _, tc := range []string{"base", "diff", "air-gapped"} {
 		t.Run(tc, func(t *testing.T) {
 			d, snap, disk, sock := uffdRestoreFixture(t)
 			uffdListener(t, sock)
 			network := Network{Namespace: "cgvm-7"}
 			wantInput := "{}"
-			if tc == "shared-memfd" {
-				snap.SharedMemfd = true
-				snap.Mem = filepath.Join(filepath.Dir(snap.State), "snapshot.mem")
-				if _, err := d.Restore(t.Context(), "vm", snap, disk, network, Placement{}); err == nil || !strings.Contains(err.Error(), "UFFD") {
-					t.Fatalf("SharedMemfd without UFFD: %v", err)
-				}
-			} else if tc == "base" {
+			if tc == "base" {
 				snap.ReadOnlyDrives = []string{"/images/base"}
 				snap.Vsock = &VsockConfig{GuestCID: 3, UDSPath: JailVsockSock}
 				wantInput = `{"readOnlyDrives":["/images/base"],"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`
@@ -136,9 +130,6 @@ func TestDriverRestoreWithUFFDDaemon(t *testing.T) {
 						want = append(want, "--no-nic")
 					}
 					want = append(want, "--snapshot", "snap", "--uffd")
-					if tc == "shared-memfd" {
-						want = append(want, "--shared-memfd")
-					}
 					want = append(want, "--group", "placement")
 					if !slices.Equal(req.Args, want) || string(input) != wantInput {
 						t.Errorf("unexpected spawn authority: %v %q", req.Args, input)
@@ -164,15 +155,12 @@ func TestDriverRestoreWithUFFDDaemon(t *testing.T) {
 	}
 }
 
-func TestSharedMemfdRestoreReorderedPartition(t *testing.T) {
+func TestUFFDRestoreReorderedBackingOffsets(t *testing.T) {
 	page := uint64(os.Getpagesize())
 	backing := uffdOpen(t, uffdFile(t, 3, map[int]byte{0: 0x11, 2: 0x22}))
-	mem, err := CreateSealedMemfd("guest", backing.Size())
-	uffdMust(t, err)
-	defer mem.Close()
 	ops := new(uffdRecorder)
 	sock := filepath.Join(t.TempDir(), UFFDSocketName)
-	h, err := StartUFFDHandler(sock, backing, UFFDOptions{ExpectSharedMemfd: true}, withUFFDOps(ops))
+	h, err := StartUFFDHandler(sock, backing, UFFDOptions{}, withUFFDOps(ops))
 	uffdMust(t, err)
 	defer h.Close()
 	pair := uffdSocketPair(t)
@@ -181,18 +169,12 @@ func TestSharedMemfdRestoreReorderedPartition(t *testing.T) {
 	uffdSend(t, sock, uffdJSON(t,
 		UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Offset: 2 * page, Size: page},
 		UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr + 8*page, Size: 2 * page},
-	), pair[0], int(mem.Fd()))
+	), pair[0])
 	uffdMust(t, unix.Close(pair[0]))
 	uffdWait(t, h.Ready())
 	uffdMust(t, h.Err())
-	guest := h.TakeSharedMemfd()
-	if guest == nil {
-		t.Fatal("missing guest RAM after valid handoff")
-	}
-	defer guest.Close()
-	uffdMust(t, ValidateSharedMemfd(guest, backing.Size()))
 
-	// Fault lookup must still use host order after checking backing order.
+	// Fault lookup follows host addresses, not the backing order.
 	uffdSendEvents(t, pair[1], uffdFault(0), uffdFault(8))
 	uffdMust(t, unix.Shutdown(pair[1], unix.SHUT_WR))
 	uffdWait(t, h.Done())

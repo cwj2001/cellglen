@@ -2,14 +2,12 @@ package checkpointstore
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"os"
-	"path/filepath"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -271,67 +269,6 @@ func TestParZstdBoundedMemoryAndErrorHandling(t *testing.T) {
 			})
 		}
 	}
-}
-
-// Cancel at a context check after output has reached disk, without racing a timer.
-type parZstdCancelOnOutput struct {
-	context.Context
-	cancel context.CancelFunc
-	path   string
-}
-
-func (c parZstdCancelOnOutput) Err() error {
-	if info, err := os.Stat(c.path); err == nil && info.Size() > 0 {
-		c.cancel()
-	}
-	return c.Context.Err()
-}
-
-func TestParZstdCompressFile(t *testing.T) {
-	opts := ParZstdOptions{Workers: 2, FrameSize: 4 << 10}
-	data := parZstdPayload(opts.FrameSize, 32)
-	for _, tc := range []struct {
-		name string
-		data []byte
-	}{{"round trip", data}, {"empty", nil}} {
-		t.Run(tc.name, func(t *testing.T) {
-			src := privateArchive(t, tc.data)
-			dst := src + ".zst"
-			codecMust(t, ParZstdCompressFile(t.Context(), src, dst, opts))
-			encoded, err := os.ReadFile(dst)
-			codecMust(t, err)
-			checkParZstdDecoded(t, encoded, tc.data)
-		})
-	}
-	src := privateArchive(t, data)
-	t.Run("existing destination", func(t *testing.T) {
-		prior := []byte("keep this file")
-		dst := privateArchive(t, prior)
-		if err := ParZstdCompressFile(t.Context(), src, dst, opts); !errors.Is(err, os.ErrExist) {
-			t.Fatalf("destination collision: %v", err)
-		}
-		codecCheckFile(t, dst, prior, 0600)
-	})
-	t.Run("canceled with partial output", func(t *testing.T) {
-		dir := t.TempDir()
-		dst := filepath.Join(dir, "partial.zst")
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		if err := ParZstdCompressFile(parZstdCancelOnOutput{ctx, cancel, dst}, src, dst, opts); !errors.Is(err, context.Canceled) {
-			t.Fatalf("cancel during compression: %v", err)
-		}
-		codecCheckOnly(t, dir, "")
-	})
-	t.Run("read error", func(t *testing.T) {
-		// A directory opens successfully, but reading it as a file fails after destination creation.
-		srcDir, dstDir := t.TempDir(), t.TempDir()
-		err := ParZstdCompressFile(t.Context(), srcDir, filepath.Join(dstDir, "partial.zst"), opts)
-		var pe *os.PathError
-		if !errors.As(err, &pe) || pe.Op != "read" || pe.Path != srcDir {
-			t.Fatalf("expected source read error, got %v", err)
-		}
-		codecCheckOnly(t, dstDir, "")
-	})
 }
 
 const parZstdScalingFrameSize = 128 << 10

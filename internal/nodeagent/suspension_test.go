@@ -559,6 +559,32 @@ func TestSuspensionCompletionJournalFailureRecoversWithoutLeaseReset(t *testing.
 	})
 }
 
+type retiredHookSuspension struct{ *suspensionStateEngine }
+
+func (e retiredHookSuspension) RestoreSuspended(context.Context, core.Instance, core.Storage, core.Snapshot, worker.SuspensionIntent) error {
+	return errors.Join(worker.ErrRetiredCheckpointHooks, suspensionCleanFailure{})
+}
+
+func TestResumeRetiredHooksRetainsCheckpointAndRefusal(t *testing.T) {
+	ctx := t.Context()
+	h, base := autoPauseHarness(t, 12000, 12003)
+	s := startRemoteSuspensionHarness(t, h, retiredHookSuspension{base}, false)
+	i, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	ext := s.(SuspensionService)
+	_, err = ext.Suspend(ctx, i.ID, "hibernate", "cut")
+	mustOK(t, err)
+	for range 2 {
+		if _, err = ext.Resume(ctx, i.ID, "wake"); !errors.Is(err, worker.ErrRetiredCheckpointHooks) {
+			t.Fatalf("resume lost hook refusal: %v", err)
+		}
+	}
+	got, err := s.Instance(ctx, i.ID)
+	mustOK(t, err)
+	sameSuspensionIdentity(t, i, got, "hibernated")
+	mustOK(t, s.Remove(ctx, i.ID))
+}
+
 func TestFailedSuspensionRestoreRetainsCheckpointAndUnknownFence(t *testing.T) {
 	suspensionServices(t, func(t *testing.T, h *harness, e *suspensionStateEngine, s Service, local bool) {
 		ctx := context.Background()

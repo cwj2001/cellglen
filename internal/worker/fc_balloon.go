@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -66,19 +65,9 @@ type FCBalloonConfig struct {
 	FreePageReporting     bool  `json:"free_page_reporting,omitempty"`
 }
 
-// A zero interval explicitly disables polling. Older Firecracker versions
-// reject even a false free_page_reporting field, so omit it unless requested.
-type fcBalloonPutWire struct {
-	AmountMiB             int64 `json:"amount_mib"`
-	DeflateOnOOM          bool  `json:"deflate_on_oom"`
-	StatsPollingIntervalS int   `json:"stats_polling_interval_s"`
-	FreePageReporting     *bool `json:"free_page_reporting,omitempty"`
-}
-
 type FCBalloonConfigureResult struct {
-	EffectiveConfig                  FCBalloonConfig
-	FreePageReportingActive          bool
-	FallbackWithoutFreePageReporting bool
+	EffectiveConfig         FCBalloonConfig
+	FreePageReportingActive bool
 }
 
 // FCBalloonStats reports balloon sizes in pages and MiB, and guest memory in bytes.
@@ -118,9 +107,8 @@ func (s FCBalloonStats) EffectiveAvailableBytes() int64 {
 }
 
 type FCBalloonClient struct {
-	resolve   FCBalloonSocketResolver
-	timeout   time.Duration
-	fallbacks atomic.Uint64
+	resolve FCBalloonSocketResolver
+	timeout time.Duration
 }
 
 type fcBalloonDriver interface {
@@ -220,41 +208,6 @@ func NewFCBalloonClient(resolver FCBalloonSocketResolver, opts ...FCBalloonClien
 		}
 	}
 	return c, nil
-}
-
-func (c *FCBalloonClient) FallbackWithoutFreePageReportingCount() uint64 {
-	return c.fallbacks.Load()
-}
-
-func (c *FCBalloonClient) ConfigureBalloon(ctx context.Context, sandboxID string, cfg FCBalloonConfig) (FCBalloonConfigureResult, error) {
-	if cfg.AmountMiB < 0 || cfg.StatsPollingIntervalS < 0 {
-		return FCBalloonConfigureResult{}, errors.New("negative balloon amount or polling interval")
-	}
-	cfg.DeflateOnOOM = true
-	wire := fcBalloonPutWire{
-		AmountMiB:             cfg.AmountMiB,
-		DeflateOnOOM:          true,
-		StatsPollingIntervalS: cfg.StatsPollingIntervalS,
-	}
-	if cfg.FreePageReporting {
-		wire.FreePageReporting = &cfg.FreePageReporting
-	}
-	_, err := c.call(ctx, sandboxID, http.MethodPut, "/balloon", wire)
-	fallback := cfg.FreePageReporting && IsFCBalloonStatus(err, http.StatusBadRequest) && ctx.Err() == nil
-	if fallback {
-		c.fallbacks.Add(1)
-		wire.FreePageReporting = nil
-		cfg.FreePageReporting = false
-		_, err = c.call(ctx, sandboxID, http.MethodPut, "/balloon", wire)
-	}
-	if err != nil {
-		return FCBalloonConfigureResult{}, err
-	}
-	return FCBalloonConfigureResult{
-		EffectiveConfig:                  cfg,
-		FreePageReportingActive:          cfg.FreePageReporting,
-		FallbackWithoutFreePageReporting: fallback,
-	}, nil
 }
 
 func (c *FCBalloonClient) GetBalloonConfig(ctx context.Context, sandboxID string) (FCBalloonConfig, error) {

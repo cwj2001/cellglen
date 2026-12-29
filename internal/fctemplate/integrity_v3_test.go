@@ -42,19 +42,47 @@ func TestManifestV2WireIdentity(t *testing.T) {
 	}
 }
 
+func TestLegacyLifecycleHooksManifestDigest(t *testing.T) {
+	// Hand-written v0.9.1 wire fixture; the digest pins historical field order,
+	// compacted hook JSON, and HTML escaping of the command's literal argument.
+	wire := fmt.Sprintf(`{
+		"schema":"firecracker.template/2","vcpus":1,"memMiB":128,"diskSizeMB":1,
+		"drivePath":"/rootfs.ext4","volumeSlots":1,"vsock":true,
+		"firecrackerSHA256":"%[1]s","kernelSHA256":"%[1]s","envdSHA256":"%[1]s",
+		"rootfsSHA256":"%[1]s","rootfsBytes":1048576,"baseImageSHA256":"%[1]s",
+		"snapshotMemSHA256":"%[1]s","snapshotMemBytes":134217728,
+		"snapshotStateSHA256":"%[1]s","snapshotStateBytes":10,
+		"lifecycleHooks": {
+			"beforeSnapshot": ["/bin/echo", "<literal>"],
+			"afterRestore": ["/bin/true"],
+			"timeoutMs": 1000
+		}
+	}`, strings.Repeat("a", 64))
+	const want = "212db4c37d8525e73aa9f179a7470883fa4b7e7b6cd3ff9506f595c9c9fb7637"
+	dir := t.TempDir()
+	requireV3(t, os.WriteFile(filepath.Join(dir, "template.json"), []byte(wire), 0600))
+	m, err := Read(dir)
+	requireV3(t, err)
+	got, err := m.Identity()
+	requireV3(t, err)
+	if got != want {
+		t.Fatalf("legacy manifest identity = %s, want %s", got, want)
+	}
+}
+
 func TestManifestPublicationLimit(t *testing.T) {
 	for _, schema := range []string{Schema, SchemaV3} {
 		t.Run(schema, func(t *testing.T) {
 			dir, meta := templateArtifacts(t)
 			meta.Schema = schema
-			meta.LifecycleHooks = `{"pad":""}`
+			meta.Bootstrap.EnvdVersion = "pad"
 			measured, err := meta.MeasureForBuild(t.Context(), dir)
 			requireV3(t, err)
 			m := &measured.Manifest
 			b, err := json.Marshal(m)
 			requireV3(t, err)
-			pad := strings.Repeat("x", int(m.ManifestLimit())-len(b)-1)
-			m.LifecycleHooks = LifecycleHooksJSON(`{"pad":"` + pad + `"}`)
+			pad := "pad" + strings.Repeat("x", int(m.ManifestLimit())-len(b)-1)
+			m.Bootstrap.EnvdVersion = pad
 			requireV3(t, m.Validate())
 			requireV3(t, measured.publish(t.Context(), BuildOptions{Out: dir}))
 			path := filepath.Join(dir, "template.json")
@@ -70,7 +98,7 @@ func TestManifestPublicationLimit(t *testing.T) {
 			}
 
 			// The compact input fits exactly, but publishing it would add one byte.
-			m.LifecycleHooks = LifecycleHooksJSON(`{"pad":"` + pad + `x"}`)
+			m.Bootstrap.EnvdVersion = pad + "x"
 			b, err = json.Marshal(m)
 			requireV3(t, err)
 			requireV3(t, os.WriteFile(path, b, 0600))

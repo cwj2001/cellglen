@@ -179,7 +179,7 @@ func TestPlacementHintOrderingAndCooldown(t *testing.T) {
 }
 
 func TestCommandPlacementFeedbackReopensFreedSlot(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 	d := f.app.router
 	n := d.nodes()[0]
 	info, err := n.service.Info(t.Context())

@@ -9,12 +9,13 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
+	"github.com/cwj2001/cellglen/internal/testtemplate"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 type onlineCheckpointEngine struct {
 	*checkpointModel
-	worker.DynamicTemplateEngine
+	*testtemplate.Cache
 }
 
 func (e *onlineCheckpointEngine) CheckpointCompatible(checkpointstore.RuntimeIdentity) error {
@@ -22,10 +23,10 @@ func (e *onlineCheckpointEngine) CheckpointCompatible(checkpointstore.RuntimeIde
 }
 
 func (e *onlineCheckpointEngine) TemplateCheckpointCompatible(id string, runtime checkpointstore.RuntimeIdentity) error {
-	registry := e.DynamicTemplateEngine.(*templateSyncTestEngine)
-	registry.mu.Lock()
-	meta, ok := registry.installed[id]
-	registry.mu.Unlock()
+	meta, release, ok := e.AcquireTemplatePin(id)
+	if ok {
+		defer release()
+	}
 	if !ok || meta.Profile.CPUCount != runtime.CPUCount || meta.Profile.MemoryMB != runtime.MemoryMB || meta.Profile.DiskSizeMB != runtime.DiskSizeMB {
 		return errors.New("not the installed dynamic runtime")
 	}
@@ -66,7 +67,7 @@ func TestTemplateCheckpointPublicationAndImport(t *testing.T) {
 		h.engine.cfg = h.cfg.Worker
 		model := newCheckpointModel(h.engine)
 		model.poolUUID = r.Identity()
-		registry := &templateSyncTestEngine{stateEngine: h.engine, defaultID: h.cfg.TemplateID, installed: make(map[string]worker.TemplateMetadata)}
+		registry := testtemplate.New(h.cfg.Worker.Home, r)
 		service, err := NewLocal(h.cfg, &onlineCheckpointEngine{model, registry}, r)
 		mustOK(t, err)
 		h.agent = service.(*Agent)

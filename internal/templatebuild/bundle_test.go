@@ -125,12 +125,12 @@ func TestTemplateBundleRoundTrip(t *testing.T) {
 
 func TestTemplateBundleV2AtPublicationLimit(t *testing.T) {
 	dir, m, _, _ := fixtureTemplateBundle(t, false)
-	m.LifecycleHooks = `{"pad":""}`
+	m.Bootstrap.EnvdVersion = "pad"
 	b, err := json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.LifecycleHooks = fctemplate.LifecycleHooksJSON(`{"pad":"` + strings.Repeat("x", int(m.ManifestLimit())-len(b)-1) + `"}`)
+	m.Bootstrap.EnvdVersion += strings.Repeat("x", int(m.ManifestLimit())-len(b)-1)
 	b, err = json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)

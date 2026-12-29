@@ -16,17 +16,22 @@ func publishRangeCompanion(t *testing.T, a *Agent, receipt checkpointstore.Recei
 	t.Helper()
 	desc, err := a.checkpoints.Inspect(t.Context(), receipt)
 	mustOK(t, err)
-	data := make([]byte, checkpointstore.RangeChunkFooterSize)
-	if !corrupt {
-		zero := make([]byte, 1<<20)
-		chunks := make([][]byte, desc.Runtime.MemoryMB)
-		for n := range chunks {
-			chunks[n] = zero
-		}
-		data, err = checkpointstore.EncodeRangeChunkedObject(chunks, 1<<20, checkpointstore.EncodeRangeChunkOptions{SparseZeros: true})
-		mustOK(t, err)
+	if corrupt {
+		mustOK(t, a.checkpoints.PutRangeChunkObject(t.Context(), desc.ArchiveSHA256, make([]byte, checkpointstore.RangeChunkFooterSize)))
+		return
 	}
-	mustOK(t, a.checkpoints.PutRangeChunkObject(t.Context(), desc.ArchiveSHA256, data))
+	dir := t.TempDir()
+	mem, err := os.CreateTemp(dir, "ram-")
+	mustOK(t, err)
+	defer mem.Close()
+	size := int64(desc.Runtime.MemoryMB) << 20
+	mustOK(t, mem.Truncate(size))
+	file, err := os.CreateTemp(dir, "range-")
+	mustOK(t, err)
+	defer file.Close()
+	n, sum, err := worker.EncodeMemoryToRangeChunkFile(t.Context(), mem, file, size, 1<<20)
+	mustOK(t, err)
+	mustOK(t, a.checkpoints.PutRangeChunkFile(t.Context(), desc.ArchiveSHA256, file, n, sum))
 }
 
 type rangeCheckpointEngine struct {
@@ -67,7 +72,7 @@ func TestAgentRangeCheckpointRestoreAndLegacyFallback(t *testing.T) {
 			}
 			switch mode {
 			case "restore-error":
-				e.restoreErr = startupDisposition{clean: true}
+				e.restoreErr = startupDisposition{clean: true, stage: "retired lifecycle hooks"}
 			case "retained-error":
 				e.restoreErr = startupDisposition{started: true, stage: "vmm restore"}
 			}
@@ -82,8 +87,8 @@ func TestAgentRangeCheckpointRestoreAndLegacyFallback(t *testing.T) {
 				}
 				mustOK(t, e.pager.Close())
 			} else if mode == "restore-error" {
-				if err == nil || e.reader == nil {
-					t.Fatal("expected failed range-backed startup")
+				if !errors.Is(err, worker.ErrRetiredCheckpointHooks) || e.reader == nil {
+					t.Fatalf("range-backed restore lost the hook refusal: %v", err)
 				}
 			} else {
 				mustOK(t, err)

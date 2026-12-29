@@ -227,6 +227,7 @@ func TestReadOnlyDiscoveryAndExactMTLSOwnerFence(t *testing.T) {
 func TestStartupStageHTTPDisclosureIsBoundedAndCauseFree(t *testing.T) {
 	for _, test := range []struct{ name, stage, expected string }{
 		{"controlled", "host listener readiness", "host listener readiness"},
+		{"retired hooks", "retired lifecycle hooks", "retired lifecycle hooks"},
 		{"longest controlled", "storage bootstrap transaction", "storage bootstrap transaction"},
 		{"unknown label", "private startup diagnostic", ""},
 		{"injected characters", "envd health\nsecret-token", ""},

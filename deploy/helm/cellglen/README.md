@@ -51,6 +51,17 @@ Official Helm v3 chart for deploying **CellGlen** on Kubernetes:
 
 ## Installation & Upgrade
 
+**Upgrading from v0.9.1:** Disable and drain workloads using SharedMemfd
+before replacing `vmm-helper`. Upgrade `vmm-helper` and `vmm-jailer` before
+the node agents and controllers. For this release, `--reuse-values` accepts
+`sharedMemfd: ""` or `"off"` in `nodeAgent.worker` and
+`controller.workerProfile`, an empty `controller.templateBuild.firecracker.baseRootfsDir`,
+and `nodeAgent.config.balloonReclaim.enableFreePageReporting: false`. These
+settings are omitted from generated configs. Remove them from your values files.
+Active retired settings and `controller.templateBuild.backend: "fake"` fail
+rendering. Use a full root filesystem and the `firecracker` or `remote` builder
+instead.
+
 ### 1. Standard HA installation (recommended host-systemd `vmm-helper`)
 
 ```sh
@@ -323,9 +334,8 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
   check namespace defaults, ancestor limits and actual headroom. Drain before
   resizing a persisted pool. `nodeAgent.worker.memBackend` selects `auto`, `file`
   or `uffd`; use `file` where UFFD is not supported.
-  For UFFD restores, `sharedMemfd` accepts `"off"` (default), `"auto"` or
-  `"on"`; quote these strings in YAML. `uffdHotset: false` disables startup
-  hotsets (enabled by default). Both fields also work in `controller.workerProfile`.
+  `uffdHotset: false` disables startup hotsets (enabled by default); it also
+  works in `controller.workerProfile`.
   The execution worker's `helperSocket` follows `nodeAgent.vmmHelper.socketPath`.
 - Use `controller.config.placementProfile: capacity-v1` for `placementP2C`.
   `nodeAgent.nodeResources.diskIO` requires delegated `runtimeCPU.enabled` and
@@ -335,8 +345,11 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
 - Object volumes require `controller.config.volumes: {enabled: true, backend: object}`,
   `nodeAgent.config.volumes: {backend: object}`, and matching checkpoint stores.
   The node-agent uses `catalogMode: controller` by default for object volumes
-  and brokers leases through the controller's mTLS API. The chart does not mount
-  a PostgreSQL DSN or grant PostgreSQL egress to node-agent Pods. Remove obsolete
+  and brokers leases through the controller's mTLS API. A remote node cannot
+  combine object volumes with `catalogMode: local-sqlite`; that catalog remains
+  available for node-local volumes (`backend: local`). Set `maxTotalBytes`
+  only for node-local volumes. The chart does not mount a PostgreSQL DSN or
+  grant PostgreSQL egress to node-agent Pods. Remove obsolete
   `nodeAgent.postgres` settings. A fresh node with no local recovery state can
   start before the controller is listening. Register its identity before using
   volumes. On restarts, bring controllers up before restarting nodes that need
@@ -581,7 +594,7 @@ applies after startup.
 | `nodeAgent.vmmHelper.mode` | `host-systemd` (recommended unprivileged) or `sidecar` (privileged) | `"host-systemd"` |
 | `nodeAgent.vmmHelper.socketPath` | `vmm-helper daemon` Unix socket path | `"/run/cellglen/vmm-helper.sock"` |
 | `nodeAgent.vmmHelper.hostSocketType` | `hostPath` type in `host-systemd` mode; `Directory` follows socket replacement on helper restart | `"Directory"` |
-| `nodeAgent.vmmHelper.nftBackend` | `CELLGLEN_VMM_HELPER_NFT_BACKEND` (`netlink` or `cli`) | `"netlink"` |
+| `nodeAgent.vmmHelper.nftBackend` | Helper sidecar nftables backend (`netlink` or `cli`); set on the host helper in `host-systemd` mode | `"netlink"` |
 | `nodeAgent.vmmHelper.vmmOOMScoreAdj` | Jailed Firecracker OOM score adjustment (sidecar policy) | unset (`500` on supported binaries) |
 | `nodeAgent.vmmHelper.networkRateLimit` | Per-direction Firecracker bandwidth and packet pacing (sidecar policy) | unset |
 | `nodeAgent.vmmHelper.networkConnLimit` | Per-VM NEW-packet and active-connection limits (sidecar policy) | unset |

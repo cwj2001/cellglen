@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/sharedfs"
@@ -18,6 +19,103 @@ func storedCustody(t *testing.T, j *journal) journalCustody {
 	var got journalCustody
 	mustOK(t, json.Unmarshal(raw, &got))
 	return got
+}
+
+func TestJournalV091WorkerIdentityUpgrade(t *testing.T) {
+	// Historical journalCustody wire bytes, not produced by the current
+	// encoder. Substitute only the two machine-local values for the live
+	// fixture's resource pool and private worker directory.
+	const prefix = `{"ID":"node-a","Cluster":"cluster-a","Pool":"pool","Template":"fixed-template","Controller":"controller","Worker":{"firecracker":"","kernel":"","helper":"","home":"/worker","cpuCount":1,"memoryMB":64,"diskSizeMB":256,"operationTimeoutSeconds":3`
+	const suffix = `},"PortMin":20000,"PortMax":20000}`
+	for _, tc := range []struct{ name, raw string }{
+		{"omitted", prefix + suffix},
+		{"empty", prefix + `,"sharedMemfd":""` + suffix},
+		{"off", prefix + `,"sharedMemfd":"off"` + suffix},
+		{"auto", prefix + `,"sharedMemfd":"auto"` + suffix},
+		{"on", prefix + `,"sharedMemfd":"on"` + suffix},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			h := peerAdmissionHarness(t)
+			a := openPeerAgent(t, h)
+			q := createIntentRequest(h)
+			before, err := a.Create(ctx, q)
+			mustOK(t, err)
+			snap, err := a.Capture(ctx, before.ID, "retained")
+			mustOK(t, err)
+			inc := a.Incarnation()
+			machine := strings.NewReplacer(`"pool"`, `"`+h.resources.Identity()+`"`, `"/worker"`, `"`+h.cfg.Worker.Home+`"`)
+			legacy := machine.Replace(tc.raw)
+			_, err = a.journal.db.Exec("UPDATE identity SET config=? WHERE id=1", legacy)
+			mustOK(t, err)
+			// An intent lookup must work even before the canonical rewrite.
+			lookupCreateResult(t, a, q, true, "accepted", "ready")
+			h.stop()
+
+			if tc.name == "auto" {
+				// A direct-peer upgrade defers the entire rewrite until the
+				// engine and outstanding allocations have been checked.
+				h.cfg.PortMax++
+				j, err := openJournal(h.cfg, h.resources.Identity())
+				mustOK(t, err)
+				if j.pendingPortCustody != legacy {
+					t.Fatal("port change lost the original custody pin")
+				}
+				pending := Agent{cfg: h.cfg, resources: h.resources, journal: j, routeTag: a.routeTag, directPeer: a.directPeer, reservedPorts: a.reservedPorts}
+				got := pending.createResultLocked(CreateResultRequest{ID: q.ID, OperationID: q.OperationID, Expected: &q})
+				if got.CreateResult == nil || got.CreateResult.State != "ready" {
+					t.Fatal("pending port change hid the retained intent")
+				}
+				_, err = j.db.Exec("UPDATE identity SET config=? WHERE id=1", machine.Replace(prefix+suffix))
+				mustOK(t, err)
+				got = pending.createResultLocked(CreateResultRequest{ID: q.ID, OperationID: q.OperationID})
+				if got.CreateResult == nil || got.CreateResult.Code != "journal_unavailable" {
+					t.Fatal("lookup accepted a replaced pending declaration")
+				}
+				_, err = j.db.Exec("UPDATE identity SET config=? WHERE id=1", legacy)
+				mustOK(t, err)
+				mustOK(t, j.close())
+			}
+
+			a = openPeerAgent(t, h)
+			var stored string
+			mustOK(t, a.journal.db.QueryRow("SELECT config FROM identity WHERE id=1").Scan(&stored))
+			want := machine.Replace(prefix + suffix)
+			if tc.name == "auto" {
+				want = strings.Replace(want, `"PortMax":20000`, `"PortMax":20001`, 1)
+			}
+			if stored != want || a.Incarnation() != inc {
+				t.Fatalf("upgrade did not preserve ownership and rewrite canonical custody: %s", stored)
+			}
+			out := lookupCreateResult(t, a, q, true, "accepted", "ready")
+			retained, err := a.Snapshot(ctx, snap.ID)
+			mustOK(t, err)
+			if out.Instance == nil || out.Instance.Owner != before.Owner || out.Instance.AccessToken != before.AccessToken ||
+				retained.EngineRef != snap.EngineRef || retained.SourceID != before.ID || h.engine.starts != 1 || h.engine.captures != 1 {
+				t.Fatal("upgrade lost or reran a retained instance, snapshot or intent")
+			}
+		})
+	}
+}
+
+func TestJournalV091RejectsAmbiguousAndUnknownCustody(t *testing.T) {
+	for _, raw := range []string{
+		`null`, `  null `, `{"Clu\u017fter":"other","Cluster":"cluster"}`,
+		`{"Worker":{"ba\u017feStoreDir":"/other","baseStoreDir":"/base"}}`,
+		`{"Worker":{"di\u017fkSizeMB":128}}`,
+		`{"Worker":{"sharedMemfd":null}}`, `{"Worker":{"sharedMemfd":true}}`, `{"Worker":{"sharedMemfd":1}}`,
+		`{"Worker":{"sharedMemfd":"enabled"}}`, `{"Worker":{"sharedMemfd":"OFF"}}`,
+		`{"Worker":{"sharedMemfd":"off","sharedMemfd":"on"}}`, `{"Worker":{"sharedMemfd":"off","shared\u004demfd":"off"}}`,
+		`{"Worker":{"sharedMemfd":"off","SharedMemfd":"off"}}`, `{"Worker":{"SharedMemfd":"on"}}`,
+		`{"worker":{"sharedMemfd":"on"}}`, `{"Worker":{},"Worker":{"sharedMemfd":"off"}}`, `{"worker":{},"Worker":{}}`,
+		`{"Worker":{"cpuCount":1,"CPUCount":1}}`, `{"Worker":{"balloon":{"sharedMemfd":"off"}}}`,
+		`{"Worker":{"sharedMemfd":"off","unknown":0}}`, `{"Worker":{},"sharedMemfd":"off"}`, `{"Worker":{},"unknown":0}`,
+		`{"Worker":{}} {}`,
+	} {
+		if decodeJournalCustody([]byte(raw), new(journalCustody)) {
+			t.Errorf("accepted ambiguous or nonhistorical identity %s", raw)
+		}
+	}
 }
 
 func TestJournalDayTwoRestartAndLiveTamper(t *testing.T) {

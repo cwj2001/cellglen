@@ -1502,6 +1502,43 @@ func TestFCCompactRestoreRejectsTamperingBeforeNativeStart(t *testing.T) {
 	fcMust(t, f.ProveInstanceAbsent(t.Context(), i.ID))
 }
 
+func TestFCHibernationRefusesRetiredHooksAndPreservesWitness(t *testing.T) {
+	ctx := t.Context()
+	f, d, i := fcCycleFixture(t)
+	pause := SuspensionIntent{Origin: "ready", OperationKey: "pause", FreezeKey: "pause"}
+	fcMust(t, f.PauseResidentPortable(ctx, i, pause))
+	snap := fcCycleSnapshot(i, "legacy-hooks")
+	ref, err := f.CaptureSuspended(ctx, i, snap.ID, SuspensionIntent{Origin: "paused", OperationKey: "capture", FreezeKey: pause.FreezeKey})
+	fcMust(t, err)
+	snap.EngineRef = ref
+	fcMust(t, f.Remove(ctx, i))
+	fcAddRetiredCheckpointHooks(t, f, snap.ID)
+	witness := f.w.suspensionPath(i)
+	before := fcBytes(t, witness)
+	d.restoreErr = errors.New("unexpected wake launch")
+
+	intent := SuspensionIntent{Origin: "hibernated", OperationKey: "wake", FreezeKey: pause.FreezeKey}
+	// After the fake VMM has stopped, use the real fixture file for pin checks.
+	f.w.config.Firecracker = filepath.Join(f.Config().TemplateDir, "firecracker")
+	evidence, err := f.ProveSuspendedCheckpoint(ctx, i, snap, intent)
+	fcMust(t, err)
+	for _, kind := range []string{"local", "portable"} {
+		t.Run(kind, func(t *testing.T) {
+			var err error
+			if kind == "local" {
+				err = f.RestoreSuspended(ctx, i, core.Storage{}, snap, intent)
+			} else {
+				err = f.RestoreSuspendedCheckpoint(ctx, i, core.Storage{}, snap, evidence.Runtime, intent)
+			}
+			fcAssertRetiredCheckpointHooksRefused(t, err)
+			if !bytes.Equal(fcBytes(t, witness), before) {
+				t.Fatalf("refused %s wake changed the durable hibernation witness", kind)
+			}
+			fcMust(t, f.ProveInstanceAbsent(ctx, i.ID))
+		})
+	}
+}
+
 func TestFCFullCaptureAfterLiveBitmapResetAndBaseEviction(t *testing.T) {
 	for _, evicted := range []bool{false, true} {
 		t.Run(fmt.Sprint("evicted=", evicted), func(t *testing.T) {

@@ -1,3 +1,4 @@
+{{- include "cellglen.retiredValues" . -}}
 CellGlen ({{ .Chart.AppVersion }}) has been rendered for release {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
 
 === Deployed Components ===

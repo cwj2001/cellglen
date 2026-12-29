@@ -102,8 +102,7 @@ func TestManagerLocalBuilderProfileAndRegistryClose(t *testing.T) {
 }
 
 func TestManagerFakeBuilderDoesNotAdvertiseFirecrackerProfile(t *testing.T) {
-	cfg := lifecycleConfig(t, nil)
-	cfg.Backend = "fake"
+	cfg := lifecycleConfig(t, FakeBuilder{})
 	cfg.Firecracker = &FirecrackerBuildConfig{
 		Helper: "/builder-helper", Envd: "/envd", Source: "/recipe",
 		VolumeSlots: 2, Balloon: &firecracker.BalloonConfig{}, Vsock: true,

@@ -16,7 +16,6 @@ import (
 const (
 	fcMaxHotChunkHints      = 256
 	fcUFFDMaxPrefetchBudget = 16 << 20
-	fcHotChunkRounds        = 3
 )
 
 // HotChunkHint captures one wake window. Its zero value is ready for use.
@@ -74,22 +73,6 @@ func (h *HotChunkHint) seal(limit int) []uint64 {
 	h.sealed.Store(true)
 	h.order.seen = nil
 	return slices.Clone(h.order.chunks[:min(limit, len(h.order.chunks))])
-}
-
-// MergeHotChunkHints takes sealed rounds oldest first. A chunk's most recent
-// appearance determines rank, with ties broken by first fault in that round.
-// After three wakes without a fault only the static template can retain it.
-func MergeHotChunkHints(template []uint64, rounds ...[]uint64) []uint64 {
-	var order fcHotOrder
-	for i := len(rounds) - 1; i >= max(0, len(rounds)-fcHotChunkRounds); i-- {
-		for _, idx := range rounds[i] {
-			order.add(idx, fcMaxHotChunkHints)
-		}
-	}
-	for _, idx := range template {
-		order.add(idx, fcMaxHotChunkHints)
-	}
-	return order.chunks
 }
 
 func fcHotChunks(hints []uint64, size int64) []uint64 {

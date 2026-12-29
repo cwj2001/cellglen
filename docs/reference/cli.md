@@ -97,7 +97,7 @@ Role bundles are unsigned `0600` archives containing CA-signed leaf certs/keys (
 
 On KVM hosts with at least 5 GiB of RAM, `host setup` sets `memory.max` to physical RAM minus 10% (reserve bounded to 1–3 GiB). Without swap (`SwapTotal` zero or absent), it sets `memory.high=max` so reclaim at a shared threshold cannot stall all VMs. With swap, it targets the larger of 95% of `memory.max` and the configured memory pool, leaving at least 256 MiB below the maximum. Smaller hosts keep existing limits unless explicitly configured. Use `--dry-run` to inspect the plan.
 
-**Upgrading a host provisioned with PR #49:** Re-run `cellglen host setup --dir DEPLOY_DIR` to apply the new default live and on reboot. Upgrading the binary alone preserves any finite `parentMemoryHighBytes` saved in `/etc/cellglen/host-boot.json`.
+If `vmm-helper.json` or `host-boot.json` would change, `host setup` requires `--replace` before applying live limits or saving new settings. To keep custom limits, pass the same `--parent-memory-*` flags again. To adopt the new defaults on a drained host, run `cellglen host setup --dir DEPLOY_DIR --replace`.
 
 - `--parent-memory-max-bytes N` sets a hard limit of at least 256 MiB and resets `memory.high=max` even on hosts with swap. Add `--parent-memory-high-bytes N` to opt into a reclaim threshold of at least 128 MiB and below the maximum, with or without swap. Both values must be page-aligned.
 - `--parent-memory-unlimited` explicitly resets both limits to `max`. If an older boot file manages neither limit, the helper leaves both untouched but still sets `memory.oom.group=0` when available. If the file itself is absent, the helper sizes from host RAM and swap without reading node configuration.

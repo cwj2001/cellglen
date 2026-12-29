@@ -71,7 +71,7 @@ func (a *Agent) pullTemplate(ctx context.Context, req TemplateSyncRequest, pin b
 	if !req.valid() {
 		return refused("invalid_request"), nil
 	}
-	dyn, ok := a.engine.(worker.DynamicTemplateEngine)
+	dyn, ok := a.engine.(templateBundleEngine)
 	if a.templateStore == nil || !ok {
 		return refused("template_sync_unsupported"), nil
 	}
@@ -147,15 +147,9 @@ func (a *Agent) pullTemplate(ctx context.Context, req TemplateSyncRequest, pin b
 	return out, release
 }
 
-func (a *Agent) runTemplatePull(dyn worker.DynamicTemplateEngine, req TemplateSyncRequest, flight *templatePull) {
+func (a *Agent) runTemplatePull(dyn templateBundleEngine, req TemplateSyncRequest, flight *templatePull) {
 	var release func()
-	if bundle, ok := dyn.(templateBundleEngine); ok {
-		flight.out, release = a.syncBundleTemplate(flight.ctx, bundle, req)
-	} else if _, bundleOnly := dyn.(worker.DynamicBundleTemplateEngine); bundleOnly {
-		flight.out = refused("template_sync_unsupported")
-	} else {
-		flight.out = a.syncLegacyTemplate(flight.ctx, dyn, req)
-	}
+	flight.out, release = a.syncBundleTemplate(flight.ctx, dyn, req)
 	a.templatePullMu.Lock()
 	if a.templatePulls[req] == flight {
 		delete(a.templatePulls, req)

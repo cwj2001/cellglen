@@ -45,7 +45,7 @@ func TestControllerPostgresPoolConsolidation(t *testing.T) {
 		cfg.NodeFailover = &NodeFailoverConfig{}
 		cfg.NodeRegistry = &NodeRegistryConfig{Enabled: true}
 		cfg.Volumes = &VolumesConfig{Enabled: true, Backend: "object"}
-		cfg.TemplateBuild = &templatebuild.Config{Enabled: true, Backend: "fake", WorkDir: filepath.Join(t.TempDir(), "work"),
+		cfg.TemplateBuild = &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}, WorkDir: filepath.Join(t.TempDir(), "work"),
 			Store: templatebuild.StoreConfig{LocalDir: filepath.Join(t.TempDir(), "templates")}}
 	})
 	s := f.app

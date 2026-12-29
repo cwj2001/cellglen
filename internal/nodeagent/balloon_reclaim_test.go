@@ -19,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -33,9 +34,10 @@ type balloonTestVM struct {
 type balloonVMState struct {
 	stats           worker.FCBalloonStats
 	requests        int
-	puts            []worker.FCBalloonConfig
 	patches         []int64
-	rejectReporting bool
+	intervalPatches []int
+	interval        int
+	reporting       bool
 	failMethod      string
 	gate            *balloonRequestGate
 }
@@ -78,13 +80,13 @@ func (vm *balloonTestVM) pause(method string) (<-chan struct{}, func()) {
 
 func (vm *balloonTestVM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Amount    *int64 `json:"amount_mib"`
-		Deflate   *bool  `json:"deflate_on_oom"`
-		Interval  *int   `json:"stats_polling_interval_s"`
-		Reporting *bool  `json:"free_page_reporting"`
+		Amount   *int64 `json:"amount_mib"`
+		Interval *int   `json:"stats_polling_interval_s"`
 	}
-	if r.Method != "GET" {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Amount == nil || *body.Amount < 0 {
+	if r.Method == "PATCH" {
+		d := json.NewDecoder(r.Body)
+		d.DisallowUnknownFields()
+		if err := d.Decode(&body); err != nil {
 			vm.t.Errorf("bad balloon mutation: %+v, %v", body, err)
 			w.WriteHeader(400)
 			return
@@ -93,40 +95,44 @@ func (vm *balloonTestVM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	vm.mu.Lock()
 	vm.requests++
 	status := http.StatusNoContent
-	if r.Method == vm.failMethod {
-		status = http.StatusInternalServerError
-	}
+	var response any
 	switch r.Method + " " + r.RequestURI {
+	case "GET /balloon":
+		status = http.StatusOK
+		response = worker.FCBalloonConfig{AmountMiB: vm.stats.TargetMiB, DeflateOnOOM: true, StatsPollingIntervalS: vm.interval, FreePageReporting: vm.reporting}
 	case "GET /balloon/statistics":
-		if status != 500 {
-			status = http.StatusOK
-		}
-	case "PUT /balloon":
-		if body.Deflate == nil || !*body.Deflate || body.Interval == nil || (body.Reporting != nil && !*body.Reporting) {
-			vm.t.Error("missing or unsafe balloon configuration")
+		status = http.StatusOK
+		response = vm.stats
+	case "PATCH /balloon":
+		if body.Amount == nil || *body.Amount < 0 || body.Interval != nil {
+			vm.t.Errorf("invalid balloon target: %+v", body)
 			status = 400
 		} else {
-			vm.puts = append(vm.puts, worker.FCBalloonConfig{
-				AmountMiB: *body.Amount, DeflateOnOOM: *body.Deflate,
-				StatsPollingIntervalS: *body.Interval, FreePageReporting: body.Reporting != nil,
-			})
-			if vm.rejectReporting && body.Reporting != nil {
-				status = 400
-			}
+			vm.patches = append(vm.patches, *body.Amount)
 		}
-	case "PATCH /balloon":
-		vm.patches = append(vm.patches, *body.Amount)
+	case "PATCH /balloon/statistics":
+		if body.Interval == nil || *body.Interval <= 0 || body.Amount != nil {
+			vm.t.Errorf("invalid balloon polling interval: %+v", body)
+			status = 400
+		} else {
+			vm.intervalPatches = append(vm.intervalPatches, *body.Interval)
+		}
 	default:
 		vm.t.Errorf("unexpected Firecracker operation %s %s", r.Method, r.RequestURI)
 		status = 404
 	}
-	if status == 204 {
+	if r.Method == vm.failMethod {
+		status = http.StatusInternalServerError
+	}
+	if status == 204 && body.Amount != nil {
 		// Only pages actually transferred change guest memory. A pending
 		// target may differ from the actual balloon size at the last poll.
 		vm.stats.AvailableMemory += (vm.stats.ActualMiB - *body.Amount) << 20
 		vm.stats.TargetMiB, vm.stats.ActualMiB = *body.Amount, *body.Amount
 	}
-	stats := vm.stats
+	if status == 204 && body.Interval != nil {
+		vm.interval = *body.Interval
+	}
 	gate := vm.gate
 	if gate != nil && gate.method == r.Method {
 		vm.gate = nil
@@ -143,9 +149,7 @@ func (vm *balloonTestVM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(status)
 	switch status {
 	case 200:
-		json.NewEncoder(w).Encode(stats)
-	case 400:
-		fmt.Fprint(w, `{"fault_message":"unknown field free_page_reporting"}`)
+		json.NewEncoder(w).Encode(response)
 	case 500:
 		fmt.Fprint(w, `{"fault_message":"guest unavailable"}`)
 	}
@@ -153,9 +157,8 @@ func (vm *balloonTestVM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 type balloonLab struct {
 	*BalloonReclaimController
-	vms    map[string]*balloonTestVM
-	client *worker.FCBalloonClient
-	clock  atomic.Int64
+	vms   map[string]*balloonTestVM
+	clock atomic.Int64
 }
 
 func (l *balloonLab) now() time.Time          { return time.Unix(1700000000, l.clock.Load()) }
@@ -170,7 +173,7 @@ func newBalloonLab(t *testing.T, cfg BalloonReclaimConfig, ids ...string) *ballo
 	}
 	lab := &balloonLab{vms: make(map[string]*balloonTestVM, len(ids))}
 	for _, id := range ids {
-		vm := &balloonTestVM{t: t}
+		vm := &balloonTestVM{t: t, balloonVMState: balloonVMState{interval: 1}}
 		vm.sample(0, 0, 768)
 		lab.vms[id] = vm
 		dirName := filepath.Join(root, id)
@@ -196,12 +199,14 @@ func newBalloonLab(t *testing.T, cfg BalloonReclaimConfig, ids ...string) *ballo
 			}
 		})
 	}
-	lab.client, err = worker.NewFCBalloonClient(resolve)
+	client, err := worker.NewFCBalloonClient(resolve)
 	if err != nil {
 		t.Fatal(err)
 	}
+	driver := new(worker.Firecracker)
+	driver.SetBalloonClient(client)
 	cfg.Now = lab.now
-	lab.BalloonReclaimController, err = NewBalloonReclaimController(lab.client, cfg)
+	lab.BalloonReclaimController, err = NewBalloonReclaimController(driver, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,45 +249,43 @@ func checkBalloonPatches(t *testing.T, vm *balloonTestVM, want ...int64) {
 	}
 }
 
-func TestBalloonReclaimConfigure(t *testing.T) {
-	l := newBalloonLab(t, BalloonReclaimConfig{EnableFreePageReporting: true, StatsPollingIntervalS: 3}, "legacy", "modern")
-	legacy := l.vms["legacy"]
-	legacy.mu.Lock()
-	legacy.rejectReporting = true
-	legacy.mu.Unlock()
+func TestBalloonReclaimConfigurePreservesBootReporting(t *testing.T) {
+	l := newBalloonLab(t, BalloonReclaimConfig{StatsPollingIntervalS: 3}, "vm")
+	vm := l.vms["vm"]
+	vm.mu.Lock()
+	vm.reporting = true
+	vm.mu.Unlock()
 	ctx := t.Context()
-	result, err := l.ConfigureSandboxDefault(ctx, "legacy", 1024)
-	base := worker.FCBalloonConfig{DeflateOnOOM: true, StatsPollingIntervalS: 3}
-	withReporting := base
-	withReporting.FreePageReporting = true
-	if err != nil || result != (worker.FCBalloonConfigureResult{EffectiveConfig: base, FallbackWithoutFreePageReporting: true}) {
-		t.Fatalf("legacy configure = %+v, %v", result, err)
+	result, err := l.ConfigureSandboxDefault(ctx, "vm", 1024)
+	want := worker.FCBalloonConfig{DeflateOnOOM: true, StatsPollingIntervalS: 3, FreePageReporting: true}
+	if err != nil || result.EffectiveConfig != want || !result.FreePageReportingActive {
+		t.Fatalf("default configure = %+v, %v", result, err)
 	}
-	if got := legacy.snapshot().puts; !slices.Equal(got, []worker.FCBalloonConfig{withReporting, base}) {
-		t.Fatalf("legacy PUTs = %+v", got)
+	result, err = l.ConfigureSandbox(ctx, "vm", 1024, worker.FCBalloonConfig{AmountMiB: 64})
+	want.AmountMiB = 64
+	if err != nil || result.EffectiveConfig != want || !result.FreePageReportingActive {
+		t.Fatalf("explicit configure = %+v, %v", result, err)
 	}
-	cfg := worker.FCBalloonConfig{AmountMiB: 64, FreePageReporting: true}
-	result, err = l.ConfigureSandbox(ctx, "modern", 1024, cfg)
-	cfg.DeflateOnOOM = true
-	if err != nil || !result.FreePageReportingActive || result.EffectiveConfig != cfg || !slices.Equal(l.vms["modern"].snapshot().puts, []worker.FCBalloonConfig{cfg}) {
-		t.Fatalf("modern configure = %+v, %v", result, err)
-	}
-	if m := l.Metrics(); m.FallbackWithoutFreePageReporting != 1 || m.CurrentReclaimedBytes != 64<<20 || m.Errors != 0 {
+	if m := l.Metrics(); m.CurrentReclaimedBytes != 64<<20 || m.Errors != 0 {
 		t.Fatalf("configuration accounting: %+v", m)
 	}
-	if _, err := l.ConfigureSandboxDefault(ctx, "modern", 1024); err != nil || l.Metrics().CurrentReclaimedBytes != 0 {
+	if _, err := l.ConfigureSandboxDefault(ctx, "vm", 1024); err != nil || l.Metrics().CurrentReclaimedBytes != 0 {
 		t.Fatalf("reconfiguration retained old target: %+v, %v", l.Metrics(), err)
+	}
+	checkBalloonPatches(t, vm, 64, 0)
+	if got := vm.snapshot().intervalPatches; !slices.Equal(got, []int{3}) {
+		t.Fatalf("polling interval PATCHes = %v", got)
 	}
 }
 
 func TestBalloonReclaimConfigDurationJSON(t *testing.T) {
 	cfg, err := decodeNodeConfig(strings.NewReader(`{"balloonReclaim":{
 		"idleDwellTime":"1m","cooldown":"5s","perVMTimeout":"150ms",
-		"sweepIntervalSeconds":8,"statsPollingIntervalS":3,"enableFreePageReporting":true
+		"sweepIntervalSeconds":8,"statsPollingIntervalS":3
 	}}`))
 	want := &BalloonReclaimConfig{
 		IdleDwellTime: time.Minute, Cooldown: 5 * time.Second, PerVMTimeout: 150 * time.Millisecond,
-		SweepIntervalSeconds: 8, StatsPollingIntervalS: 3, EnableFreePageReporting: true,
+		SweepIntervalSeconds: 8, StatsPollingIntervalS: 3,
 	}
 	if err != nil || !reflect.DeepEqual(cfg.BalloonReclaim, want) {
 		t.Fatalf("balloon reclaim config: %+v, %v; want %+v", cfg.BalloonReclaim, err, want)
@@ -305,6 +308,55 @@ func TestBalloonReclaimConfigDurationJSON(t *testing.T) {
 	}
 }
 
+func TestBalloonReclaimLocalConfigRejectsRetiredReporting(t *testing.T) {
+	for _, value := range []string{"true", "false", "null", `"false"`} {
+		t.Run(value, func(t *testing.T) {
+			raw := `{"enableFreePageReporting":` + value + `}`
+			var cfg BalloonReclaimConfig
+			if err := json.Unmarshal([]byte(raw), &cfg); err == nil || !strings.Contains(err.Error(), "enableFreePageReporting") {
+				t.Fatalf("retired field was not rejected by the balloon decoder: %v", err)
+			}
+			if _, err := decodeNodeConfig(strings.NewReader(`{"balloonReclaim":` + raw + `}`)); err == nil {
+				t.Fatal("local node config accepted retired reporting setting")
+			}
+		})
+	}
+}
+
+func TestBalloonReclaimRestoresHistoricalPolicyLKG(t *testing.T) {
+	for _, value := range []string{"true", "false", "null", `"true"`} {
+		t.Run(value, func(t *testing.T) {
+			h, base := autoPauseHarness(t, 12000, 12003)
+			lab := newBalloonLab(t, BalloonReclaimConfig{}, "vm")
+			h.cfg.LKGDir = filepath.Join(t.TempDir(), "lkg")
+			raw := json.RawMessage(fmt.Sprintf(`{"schemaVersion":1,"clusterId":%q,"revision":1,"scope":{"kind":"cluster"},`+
+				`"governance":{"balloonReclaim":{"enableFreePageReporting":%s,"statsPollingIntervalS":3}}}`, h.cfg.ClusterID, value))
+			mustOK(t, controlstreams.SaveLKG(h.cfg.LKGDir, policyFile, raw))
+			service, err := NewLocal(h.cfg, &balloonEngine{base, lab.driver}, h.resources)
+			if value != "true" && value != "false" {
+				if err == nil {
+					service.(*Agent).Close()
+					t.Fatal("startup accepted an invalid historical setting")
+				}
+				return
+			}
+			mustOK(t, err)
+			h.agent = service.(*Agent)
+			controller := h.agent.balloonController()
+			if controller == nil {
+				t.Fatal("historical policy did not activate balloon reclaim")
+			}
+			result, err := controller.ConfigureSandboxDefault(t.Context(), "vm", 1024)
+			if err != nil || result.FreePageReportingActive || result.EffectiveConfig.StatsPollingIntervalS != 3 {
+				t.Fatalf("restored policy changed boot reporting or lost polling interval: %+v, %v", result, err)
+			}
+			if h.agent.streams.revision() != 1 {
+				t.Fatal("historical revision was not retained")
+			}
+		})
+	}
+}
+
 func TestBalloonReclaimValidation(t *testing.T) {
 	l := newBalloonLab(t, BalloonReclaimConfig{}, "vm")
 	if data, err := json.Marshal(BalloonReclaimConfig{}); err != nil || string(data) != "{}" {
@@ -320,7 +372,7 @@ func TestBalloonReclaimValidation(t *testing.T) {
 		{PressureHighWatermark: 1}, {PressureLowWatermark: -1}, {PressureLowWatermark: 0.8}, {PressureHighWatermark: 0.5},
 		{PressureHighWatermark: math.NaN()}, {PressureLowWatermark: math.Inf(1)},
 	} {
-		if _, err := NewBalloonReclaimController(l.client, invalid); err == nil {
+		if _, err := NewBalloonReclaimController(l.driver, invalid); err == nil {
 			t.Errorf("accepted invalid reclaim configuration: %+v", invalid)
 		}
 	}
@@ -354,7 +406,7 @@ func TestBalloonReclaimValidation(t *testing.T) {
 	if m := l.Metrics(); m.Errors != 11 || l.vms["vm"].snapshot().requests != 0 {
 		t.Fatalf("invalid inputs reached Firecracker or escaped error accounting: %+v", m)
 	}
-	l.vms["vm"].fail("PUT")
+	l.vms["vm"].fail("GET")
 	if _, err := l.ConfigureSandboxDefault(ctx, "vm", 1024); !worker.IsFCBalloonStatus(err, 500) || l.Metrics().Errors != 12 {
 		t.Fatalf("configuration RPC failure: %v, %+v", err, l.Metrics())
 	}
@@ -613,7 +665,7 @@ func TestBalloonReclaimInstantDeflation(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkBalloonPatches(t, l.vms["wake"], 80, 0)
-	checkBalloonPatches(t, l.vms["small"], 0)
+	checkBalloonPatches(t, l.vms["small"], 7, 0)
 	checkBalloonPatches(t, l.vms["untracked"], 0)
 	if m := l.Metrics(); m.Deflations != 3 || m.BytesReturned != 87<<20 || m.CurrentReclaimedBytes != 0 {
 		t.Fatalf("wake accounting: %+v", m)
@@ -630,7 +682,7 @@ func TestBalloonReclaimInstantDeflation(t *testing.T) {
 		}
 	}
 	checkBalloonPatches(t, l.vms["wake"], 80, 0, 50, 0)
-	checkBalloonPatches(t, l.vms["small"], 0, 50, 0)
+	checkBalloonPatches(t, l.vms["small"], 7, 0, 50, 0)
 	checkBalloonPatches(t, l.vms["untracked"], 0)
 	if m := l.Metrics(); m.Deflations != 5 || m.BytesReturned != 187<<20 || m.CurrentReclaimedBytes != 0 || m.Errors != 0 {
 		t.Fatalf("pressure-drop accounting: %+v", m)
@@ -659,7 +711,7 @@ func TestBalloonReclaimLostPatchAck(t *testing.T) {
 		t.Run(fmt.Sprintf("%s-from-%d", tc.action, tc.start), func(t *testing.T) {
 			ctx := t.Context()
 			l := newBalloonLab(t, BalloonReclaimConfig{}, "vm")
-			l.driver = balloonLostAckDriver{l.client}
+			l.driver = balloonLostAckDriver{l.driver}
 			vm, guest := l.vms["vm"], balloonCandidate("vm")
 			vm.sample(tc.start, tc.start, 768)
 			_, err := l.Reconcile(ctx, balloonDeficit(64), []SandboxBalloonCandidate{guest})

@@ -14,7 +14,6 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -113,52 +112,6 @@ func TestMissingRunIsNotAlive(t *testing.T) {
 	ids, err := d.List()
 	if err != nil || len(ids) != 0 {
 		t.Fatalf("list %v %v", ids, err)
-	}
-}
-
-func TestDriverFirecrackerVersionCache(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "firecracker")
-	d := Driver{loadAPIJailConfig: func(string) (JailConfig, error) {
-		return JailConfig{Firecracker: path}, nil
-	}}
-	stamp := time.Unix(1700000000, 0)
-	write := func(name, version string) {
-		t.Helper()
-		script := "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\nprintf x >> \"$0.calls\"\necho 'Firecracker " + version + "'\n"
-		uffdMust(t, os.WriteFile(name, []byte(script), 0700))
-		uffdMust(t, os.Chtimes(name, stamp, stamp))
-	}
-	check := func(version string, calls int) {
-		t.Helper()
-		var wg sync.WaitGroup
-		for range 8 {
-			wg.Go(func() {
-				got, err := d.FirecrackerVersion(t.Context())
-				if err != nil || got != "Firecracker "+version {
-					t.Errorf("version = %q, want %s: %v", got, version, err)
-				}
-			})
-		}
-		wg.Wait()
-		log, err := os.ReadFile(path + ".calls")
-		uffdMust(t, err)
-		if len(log) != calls {
-			t.Fatalf("executed --version %d times, want %d", len(log), calls)
-		}
-	}
-	write(path, "v1.17.0")
-	check("v1.17.0", 1)
-	write(path+".new", "v1.19.0") // same size and mtime, new inode
-	uffdMust(t, os.Rename(path+".new", path))
-	check("v1.19.0", 2)
-	stamp = stamp.Add(time.Second)
-	write(path, "v1.19.1") // same inode and size, new mtime
-	check("v1.19.1", 3)
-	write(path, "v1.19.10") // same inode and mtime, new size
-	check("v1.19.10", 4)
-	uffdMust(t, os.Remove(path))
-	if _, err := d.FirecrackerVersion(t.Context()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing binary served from cache: %v", err)
 	}
 }
 

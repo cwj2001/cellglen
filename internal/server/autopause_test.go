@@ -395,20 +395,11 @@ func TestAutoPauseGetHostWebSocketAndSignedFiles(t *testing.T) {
 			created := f.request(f.public, "POST", "/v2/sandboxes", `{"autoPause":true}`, nil, 201)
 			id, token := created["sandboxID"].(string), created["envdAccessToken"].(string)
 			domain := created["domain"].(string)
-			host, err := SandboxHost(8080, id, domain)
-			if err != nil {
-				t.Fatal(err)
-			}
-			opts := SignedFileURLOptions{SandboxDomain: domain, SandboxID: id, AccessToken: token, Path: "seed", UseHMAC: true, ExpiresAt: time.Now().Add(time.Minute)}
-			upload, err := SignUploadURL(opts)
-			if err != nil {
-				t.Fatal(err)
-			}
-			opts.UseHMAC = false
-			download, err := SignDownloadURL(opts)
-			if err != nil {
-				t.Fatal(err)
-			}
+			host := "8080-" + id + "." + domain
+			filesHost := strconv.Itoa(core.EnvdPort) + "-" + id + "." + domain
+			expires := time.Now().Add(time.Minute)
+			upload := signedFileTestURL(filesHost, token, "seed", "write", "", true, expires)
+			download := signedFileTestURL(filesHost, token, "seed", "read", "", false, expires)
 			suspend := func(op string) {
 				t.Helper()
 				paused := f.request(f.public, "POST", "/v1/sandboxes/"+id+"/suspend", `{"level":"hibernate","operationID":"`+op+`"}`, nil, 200)

@@ -85,9 +85,9 @@ func (b BootstrapCapabilities) DirectInit() bool {
 		b.InitReady == "init-ready-v1" && core.ValidEnvdVersion(b.EnvdVersion)
 }
 
-// LifecycleHooksJSON preserves the optional guest policy as part of the pinned
-// template identity. Unlike json.RawMessage it keeps Manifest comparable for
-// cache verification. The worker validates both commands before capture.
+// LifecycleHooksJSON preserves the canonical bytes of historical hook metadata
+// for pinned template identities. These hooks are not executed. Unlike
+// json.RawMessage, this representation keeps Manifest comparable.
 type LifecycleHooksJSON string
 
 func (h *LifecycleHooksJSON) UnmarshalJSON(b []byte) error {

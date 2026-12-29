@@ -435,6 +435,21 @@ func (n *lostRestoreReply) RestoreSandbox(ctx context.Context, snapshotID string
 	return i, err
 }
 
+func TestSnapshotRestoreReportsRetiredHooks(t *testing.T) {
+	s, node := keyedCreateServer(t)
+	snapshot, err := core.NewExecutionID(s.router.nodes()[0].info.RouteTag, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.onRestore = func(context.Context) error {
+		return &nodeagent.Error{Code: "execution_failed", StartupStage: "retired lifecycle hooks", Cleaned: true}
+	}
+	w := keyedCreate(t.Context(), s, "/v2/sandboxes", "legacy", fmt.Sprintf(`{"templateID":%q}`, snapshot))
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), worker.ErrRetiredCheckpointHooks.Error()) {
+		t.Fatalf("missing migration guidance: %d %s", w.Code, w.Body)
+	}
+}
+
 func TestKeyedSnapshotValidationAndOwnerReplay(t *testing.T) {
 	for _, state := range []string{"full", "draining"} {
 		t.Run(state, func(t *testing.T) {
@@ -456,8 +471,14 @@ func TestKeyedSnapshotValidationAndOwnerReplay(t *testing.T) {
 			if w := post(invalid); w.Code != 400 || !strings.Contains(w.Body.String(), "network") || lost.calls != 0 {
 				t.Fatalf("invalid restore: %d %s, calls=%d", w.Code, w.Body, lost.calls)
 			}
-			body := prefix + `}`
-			if w := post(body); w.Code != 502 || lost.first.ID == "" {
+			for _, clock := range []string{"-1", "9223372037"} {
+				w := post(prefix + `,"deterministic":{"fixedClockUnix":` + clock + `}}`)
+				if w.Code != 400 || !strings.Contains(w.Body.String(), "fixedClockUnix") || lost.calls != 0 {
+					t.Fatalf("restore clock %s: %d %s, calls=%d", clock, w.Code, w.Body, lost.calls)
+				}
+			}
+			body := prefix + `,"deterministic":{"fixedClockUnix":9223372036}}`
+			if w := post(body); w.Code != 502 || lost.first.ID == "" || lost.first.Deterministic == nil || lost.first.Deterministic.FixedClockUnix != 9223372036 {
 				t.Fatalf("invalid request retained a binding or dispatch failed: %d %s", w.Code, w.Body)
 			}
 			f.app.router.mu.Lock()

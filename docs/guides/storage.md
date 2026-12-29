@@ -52,7 +52,7 @@ For SDK examples, omit storage fields on `Sandbox.create()` to use the deploymen
 
 - To select a named binding over HTTP, add `storageMode: "binding"` and `storageBindingID` to `POST /v2/sandboxes` (or `volumeMounts: [{"name": "<binding ID>", "path": "/dataset"}]`), then attach with `Sandbox.connect(sandboxID)`.
 - With the CLI, run `cellglen sandbox create --template python --storage-mode binding --storage-binding <id>`.
-- [Create intents](create-intents.md) require an explicit `spec.storageBindingID`; they do not accept `storageMode: "none"`.
+- For [create intents](create-intents.md), use `spec.storageBindingID` for a named binding or set `spec.storageMode: "none"` and omit the binding for a stateless sandbox.
 
 ## Operator setup for read-only S3 bindings
 

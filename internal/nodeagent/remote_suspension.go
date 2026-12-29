@@ -704,7 +704,7 @@ func (a *Agent) advanceRemoteResume(ctx context.Context, q command, i core.Insta
 			var cleanup interface{ CleanupComplete() bool }
 			if errors.As(err, &cleanup) && cleanup.CleanupComplete() && a.proveSuspensionAbsent(ctx, i) && a.releaseSandboxVolumes(ctx, i.ID, true, true) == nil {
 				a.retireSandboxBrokerSession(i.ID)
-				return a.finishSuspension(ctx, q, i, r, "remote-hibernated", true)
+				return a.finishSuspensionResult(ctx, q, i, r, "remote-hibernated", true, err)
 			}
 			return unknown()
 		}

@@ -7,8 +7,7 @@ import (
 	"math/rand/v2"
 )
 
-// Startup load is prospective: starts per sustainable slot, including this
-// request. With no slot data, P2CCandidate keeps its count-based legacy score.
+// Startup load is prospective: starts per sustainable slot, including this request.
 type startupLoad struct {
 	inFlight, slots uint64
 }
@@ -31,43 +30,15 @@ func (s startupLoad) compare(other startupLoad) int {
 	return cmp.Compare(lo, otherLo)
 }
 
-// P2CCandidate describes one node at selection time. A zero MaxInFlight is uncapped.
-type P2CCandidate struct {
-	NodeID          string
-	LoadBps         uint64
-	InFlight        int
-	MaxInFlight     int
-	BurstPenaltyBps uint64
-	CachedTemplates map[string]struct{}
-	HasTemplate     func(string) bool
-	Draining        bool
-	startup         startupLoad
-}
-
-func (c *P2CCandidate) eligible() bool {
-	return c.NodeID != "" && !c.Draining && c.LoadBps <= burstFullScaleBps &&
-		c.InFlight >= 0 && (c.MaxInFlight <= 0 || c.InFlight < c.MaxInFlight)
-}
-
-func (c *P2CCandidate) cost(templateID string) int64 {
-	const affinityBonusBps, inFlightWeightBps = 1500, 250
-	load := ComposeBps(c.startup.pressure(c.LoadBps), c.BurstPenaltyBps)
+func (r capacityRank) p2cCost(templateID string) int64 {
+	const affinityBonusBps = 1500
+	load := r.rankPressure()
 	if load > math.MaxInt64 {
 		return math.MaxInt64
 	}
 	cost := int64(load)
-	if c.startup.slots == 0 {
-		// Count-based callers have no sustainable capacity to normalize against.
-		if uint64(c.InFlight) > uint64(math.MaxInt64-cost)/inFlightWeightBps {
-			return math.MaxInt64
-		}
-		cost += int64(c.InFlight) * inFlightWeightBps
-	}
-	if templateID != "" {
-		_, warm := c.CachedTemplates[templateID]
-		if warm || c.HasTemplate != nil && c.HasTemplate(templateID) {
-			cost -= affinityBonusBps // Keep negative scores distinct on lightly loaded warm nodes.
-		}
+	if templateID != "" && r.node.hasCachedTemplate(templateID) {
+		cost -= affinityBonusBps // Keep negative scores distinct on lightly loaded warm nodes.
 	}
 	return cost
 }
@@ -118,46 +89,4 @@ func (p *weightedP2CPair) add(n *executionNode, weight uint64, rng func(int) int
 	} else if candidate < p.keys[1] {
 		p.keys[1], p.nodes[1] = candidate, n
 	}
-}
-
-// SelectP2C compares two distinct eligible nodes. Only those two nodes need a
-// template lookup, and the uniform first draw wins ties without an index bias.
-func SelectP2C(candidates []P2CCandidate, templateID string, rng func(int) int) (P2CCandidate, bool) {
-	n, only := 0, 0
-	for i := range candidates {
-		if candidates[i].eligible() {
-			n++
-			only = i
-		}
-	}
-	switch n {
-	case 0:
-		return P2CCandidate{}, false
-	case 1:
-		return candidates[only], true
-	}
-	i := p2cDraw(rng, n)
-	j := p2cDraw(rng, n-1)
-	if j >= i {
-		j++
-	}
-	if n != len(candidates) {
-		// Translate both eligible ranks in place: each gap shifts only the
-		// draws at or beyond it. No filtered slice or caller mutation.
-		for k := 0; k <= max(i, j); k++ {
-			if candidates[k].eligible() {
-				continue
-			}
-			if k <= i {
-				i++
-			}
-			if k <= j {
-				j++
-			}
-		}
-	}
-	if candidates[j].cost(templateID) < candidates[i].cost(templateID) {
-		return candidates[j], true
-	}
-	return candidates[i], true
 }

@@ -760,7 +760,7 @@ func TestDaemonServerRejectsForbiddenVerbs(t *testing.T) {
 	}
 }
 
-func TestDaemonDispatchesLiveVolumesAndSharedMemfdSpawn(t *testing.T) {
+func TestDaemonDispatchesLiveVolumesAndRejectsRetiredSpawnFlag(t *testing.T) {
 	dir := t.TempDir()
 	policy := filepath.Join(dir, "policy.json")
 	atomicWriteFile(t, policy, []byte(`{"gen":1}`))
@@ -785,9 +785,8 @@ func TestDaemonDispatchesLiveVolumesAndSharedMemfdSpawn(t *testing.T) {
 	}{
 		{"vol-attach", "--id vm --slot 0 --image /tmp/disk --read-only", "", "guest not started"},
 		{"vol-detach", "--id vm --slot 0", "", "guest not started"},
-		{"spawn", "--id vm --slot 1 --no-nic --shared-memfd", `{}`, "requires --uffd"},
-		{"spawn", "--id vm --slot 1 --no-nic --snapshot snap --uffd --shared-memfd", `{"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`, "slot already reserved"},
-		{"boot", "--id vm --slot 1 --mode load --shared-memfd", "", "flag not supported"},
+		{"spawn", "--id vm --slot 1 --no-nic --snapshot snap --uffd --shared-memfd", `{"vsock":{"guest_cid":3,"uds_path":"/vsock/vsock.sock"}}`, "flag provided but not defined: -shared-memfd"},
+		{"boot", "--id vm --slot 1 --mode load --shared-memfd", "", "flag provided but not defined: -shared-memfd"},
 	} {
 		result, out, err := rawDaemonRPC(sock, tc.verb, strings.Fields(tc.args), []byte(tc.input))
 		if err != nil || result.OK || !strings.Contains(result.Error, tc.want) {

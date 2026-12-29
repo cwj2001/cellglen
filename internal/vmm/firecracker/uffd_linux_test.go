@@ -293,140 +293,29 @@ func TestUFFDHandshakeRejectsInvalidInput(t *testing.T) {
 	}
 }
 
-func TestUFFDSharedMemfdHandoff(t *testing.T) {
-	page := uint64(os.Getpagesize())
-	size := int64(4 * page)
-	region := func(host, offset, pages uint64) UFFDMemoryMapping {
-		return UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr + host*page, Offset: offset * page, Size: pages * page}
+func TestUFFDSplitHandshakeRejectsSecondDescriptor(t *testing.T) {
+	h := uffdStartTest(t, filepath.Join(t.TempDir(), UFFDSocketName), uffdOpen(t, uffdFile(t, 1, nil)))
+	conn := uffdConnect(t, h.SocketPath())
+	defer unix.Close(conn)
+	first, second := uffdSocketPair(t), uffdSocketPair(t)
+	defer unix.Close(first[1])
+	defer unix.Close(second[1])
+	payload := uffdJSON(t, UFFDMemoryMapping{BaseHostVirtAddr: uffdTestAddr, Size: uint64(os.Getpagesize())})
+	uffdMust(t, unix.Sendmsg(conn, payload[:2], unix.UnixRights(first[0]), nil, unix.MSG_NOSIGNAL))
+	uffdMust(t, unix.Close(first[0]))
+	uffdMust(t, unix.Sendmsg(conn, payload[2:], unix.UnixRights(second[0]), nil, unix.MSG_NOSIGNAL))
+	uffdMust(t, unix.Close(second[0]))
+	uffdWait(t, h.Done())
+	if h.Err() == nil || h.Stats().Errors != 1 {
+		t.Fatalf("additional descriptor accepted: %v", h.Err())
 	}
-	payload := uffdJSON(t, region(0, 0, 4))
-	path := uffdFile(t, 4, nil)
-	for _, tc := range []string{
-		"take", "close", "exit", "timeout", "bad-json", "missing", "one", "three",
-		"truncated", "extra-rights", "reversed", "unsealed", "wrong-size", "legacy",
-		"partial", "leading-gap", "gap", "alias", "overlap",
-	} {
-		t.Run(tc, func(t *testing.T) {
-			before := uffdFDCount(t)
-			defer func() {
-				if after := uffdFDCount(t); after != before {
-					t.Errorf("descriptor count %d -> %d", before, after)
-				}
-			}()
-			memSize := size
-			if tc == "wrong-size" {
-				memSize *= 2
-			}
-			var mem *os.File
-			if tc == "unsealed" {
-				fd, err := unix.MemfdCreate("unsealed", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
-				uffdMust(t, err)
-				mem = os.NewFile(uintptr(fd), "unsealed")
-				defer mem.Close()
-				uffdMust(t, mem.Truncate(size))
-			} else {
-				var err error
-				mem, err = CreateSealedMemfd("guest", memSize)
-				uffdMust(t, err)
-				defer mem.Close()
-			}
-			pair := uffdSocketPair(t)
-			defer unix.Close(pair[0])
-			defer unix.Close(pair[1])
-			rights := []int{pair[0], int(mem.Fd())}
-			body := payload
-			var opts []UFFDOption
-			switch tc {
-			case "missing":
-				rights = nil
-			case "one":
-				rights = rights[:1]
-			case "three":
-				rights = append(rights, pair[0])
-			case "truncated":
-				rights = append(rights, pair[0], pair[0], pair[0], pair[0])
-			case "reversed":
-				rights[0], rights[1] = rights[1], rights[0]
-			case "bad-json":
-				body = []byte("[!")
-			case "partial":
-				body = uffdJSON(t, region(0, 0, 2))
-			case "leading-gap":
-				body = uffdJSON(t, region(0, 1, 3))
-			case "gap":
-				body = uffdJSON(t, region(0, 0, 1), region(8, 2, 2))
-			case "alias":
-				body = uffdJSON(t, region(0, 0, 2), region(8, 0, 2))
-			case "overlap":
-				body = uffdJSON(t, region(0, 0, 3), region(8, 2, 2))
-			case "timeout":
-				opts = append(opts, WithUFFDHandshakeTimeout(150*time.Millisecond))
-			}
-			sock := filepath.Join(t.TempDir(), UFFDSocketName)
-			h, err := StartUFFDHandler(sock, uffdOpen(t, path), UFFDOptions{ExpectSharedMemfd: tc != "legacy"}, opts...)
-			uffdMust(t, err)
-			defer h.Close()
-			if tc == "take" || tc == "timeout" || tc == "extra-rights" {
-				conn := uffdConnect(t, sock)
-				defer unix.Close(conn)
-				uffdMust(t, unix.Sendmsg(conn, body[:2], unix.UnixRights(rights...), nil, 0))
-				if h.TakeSharedMemfd() != nil {
-					t.Fatal("exposed a descriptor before the complete mapping")
-				}
-				if tc == "take" {
-					uffdMust(t, unix.Sendmsg(conn, body[2:], nil, nil, 0))
-				} else if tc == "extra-rights" {
-					uffdMust(t, unix.Sendmsg(conn, body[2:], unix.UnixRights(rights...), nil, unix.MSG_NOSIGNAL))
-				}
-			} else {
-				uffdSend(t, sock, body, rights...)
-			}
-			uffdWait(t, h.Ready())
-			switch tc {
-			case "take":
-				uffdMust(t, h.Err())
-				taken := make(chan *os.File, 2)
-				for range 2 {
-					go func() { taken <- h.TakeSharedMemfd() }()
-				}
-				first, second := <-taken, <-taken
-				if first == nil {
-					first, second = second, first
-				}
-				if first == nil || second != nil {
-					t.Fatal("expected exactly one owner")
-				}
-				defer first.Close()
-				uffdMust(t, h.Close())
-				uffdMust(t, ValidateSharedMemfd(first, size))
-				_, err := mem.WriteAt([]byte("live"), 0)
-				uffdMust(t, err)
-				var got [4]byte
-				_, err = first.ReadAt(got[:], 0)
-				uffdMust(t, err)
-				if string(got[:]) != "live" {
-					t.Fatal("handoff did not retain the live guest memory")
-				}
-			case "exit", "close":
-				uffdMust(t, h.Err())
-				if tc == "exit" {
-					uffdMust(t, unix.Shutdown(pair[1], unix.SHUT_RDWR))
-					uffdWait(t, h.Done())
-				}
-				uffdMust(t, h.Close())
-			case "timeout":
-				if !errors.Is(h.Close(), os.ErrDeadlineExceeded) {
-					t.Fatalf("partial handshake: %v", h.Err())
-				}
-			default:
-				if h.Err() == nil {
-					t.Fatal("invalid handoff accepted")
-				}
-			}
-			if h.TakeSharedMemfd() != nil {
-				t.Fatal("descriptor available after teardown or failed handshake")
-			}
-		})
+	for _, peer := range []int{first[1], second[1]} {
+		poll := []unix.PollFd{{Fd: int32(peer), Events: unix.POLLIN}}
+		_, err := unix.Poll(poll, 0)
+		uffdMust(t, err)
+		if poll[0].Revents&unix.POLLHUP == 0 {
+			t.Fatal("rejected handshake leaked a received descriptor")
+		}
 	}
 }
 
@@ -465,9 +354,6 @@ func TestUFFDSocketAndSplitHandshake(t *testing.T) {
 	uffdMust(t, unix.Close(conn))
 	uffdWait(t, h.Ready())
 	uffdMust(t, h.Err())
-	if h.TakeSharedMemfd() != nil {
-		t.Fatal("ordinary UFFD handshake returned shared memory")
-	}
 	uffdMust(t, unix.Close(pair[1]))
 	uffdWait(t, h.done)
 	uffdMust(t, h.Close())

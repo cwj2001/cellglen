@@ -29,7 +29,6 @@ func TestOCIOptionsValidateBeforeImageSelection(t *testing.T) {
 			func(o *BuildOptions) { o.StartCmd = "start" },
 			func(o *BuildOptions) { o.ReadyCmd = "ready" },
 			func(o *BuildOptions) { o.Rootfs = "/rootfs" },
-			func(o *BuildOptions) { o.BaseRootfsDir = "/base" },
 		} {
 			o := base
 			change(&o)

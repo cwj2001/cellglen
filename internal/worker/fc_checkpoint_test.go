@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -62,6 +63,66 @@ func fcCheckpointFixture(t *testing.T) (*Firecracker, core.Snapshot) {
 		t.Fatal(err)
 	}
 	return f, snapshot
+}
+
+func TestFirecrackerCaptureIgnoresRetiredLifecycleHooks(t *testing.T) {
+	f, _, i := fcCycleFixture(t)
+	const hooks = `{"beforeSnapshot":["/bin/false"],"afterRestore":["/bin/false"]}`
+	f.validatedTemplate.LifecycleHooks = hooks
+	for _, id := range []string{"legacy-manifest", "legacy-metadata"} {
+		t.Run(id, func(t *testing.T) {
+			if id == "legacy-metadata" {
+				f.validatedTemplate.LifecycleHooks = ""
+				i.Metadata = map[string]string{"cellglen.lifecycleHooks": hooks}
+			}
+			ref, err := f.Capture(t.Context(), i, id)
+			fcMust(t, err)
+			if ref != "platform-"+id+":capture" {
+				t.Fatalf("capture returned %q", ref)
+			}
+			_, descriptor, err := readFCDescriptor(filepath.Join(f.Config().Home, "snapshots", id))
+			fcMust(t, err)
+			if bytes.Contains(descriptor, []byte("lifecycleHooks")) {
+				t.Fatalf("new checkpoint propagated retired hooks: %s", descriptor)
+			}
+		})
+	}
+}
+
+func fcAddRetiredCheckpointHooks(t *testing.T, f *Firecracker, id string) []byte {
+	t.Helper()
+	path := filepath.Join(f.Config().Home, "snapshots", id, fcDescriptorName)
+	encoded := bytes.TrimSpace(fcBytes(t, path))
+	encoded = append(encoded[:len(encoded)-1], `,"lifecycleHooks":{"afterRestore":["/bin/false"]}}`...)
+	fcMust(t, os.WriteFile(path, encoded, 0600))
+	return encoded
+}
+
+func fcAssertRetiredCheckpointHooksRefused(t *testing.T, err error) {
+	t.Helper()
+	var startup *StartupError
+	if !errors.Is(err, ErrRetiredCheckpointHooks) || !errors.As(err, &startup) || startup.NativeStarted() || !startup.CleanupComplete() || startup.StartupStage() != "retired lifecycle hooks" {
+		t.Fatalf("expected clean pre-native refusal for retired lifecycle hooks, got %v", err)
+	}
+}
+
+func TestLegacyCheckpointHookDescriptorRetainsOriginalIdentity(t *testing.T) {
+	dir := t.TempDir()
+	const legacy = `{"schema":"firecracker.checkpoint/2","sourceID":"source","captureID":"0123456789abcdef0123456789abcdef","sizes":{"rootfs.ext4":1048576,"snapshot.mem":134217728,"snapshot.state":256},"lifecycleHooks":{"afterRestore":["/bin/false"]}}`
+	fcMust(t, os.WriteFile(filepath.Join(dir, fcDescriptorName), []byte(legacy), 0600))
+
+	d, encoded, err := readFCDescriptor(dir)
+	fcMust(t, err)
+	if d.SourceID != "source" || !d.matchesDisk(1) || string(encoded) != legacy {
+		t.Fatalf("legacy checkpoint identity changed: %+v; original bytes: %q", d, encoded)
+	}
+	freshDir := t.TempDir()
+	fcMust(t, d.write(freshDir))
+	_, fresh, err := readFCDescriptor(freshDir)
+	fcMust(t, err)
+	if bytes.Contains(fresh, []byte("lifecycleHooks")) {
+		t.Fatalf("new checkpoint propagated retired hooks: %s", fresh)
+	}
 }
 
 func TestFirecrackerCheckpointDescriptorInit(t *testing.T) {

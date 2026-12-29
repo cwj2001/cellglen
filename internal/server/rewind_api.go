@@ -11,6 +11,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 const rewindBodyLimit = 16 << 10
@@ -120,6 +121,8 @@ func rewindReject(w http.ResponseWriter, err error) {
 		reject(w, http.StatusBadRequest, "invalid step or sandbox ID")
 	case errors.Is(err, nodeagent.ErrStepNotFound), errors.Is(err, nodeagent.ErrSandboxNotFound):
 		reject(w, http.StatusNotFound, "step or sandbox not found")
+	case errors.Is(err, worker.ErrRetiredCheckpointHooks):
+		reject(w, http.StatusConflict, worker.ErrRetiredCheckpointHooks.Error())
 	case errors.Is(err, nodeagent.ErrRewindVolumesAttached):
 		rejectWithHint(w, http.StatusConflict, "writable_volumes_attached", "step checkpoints and rewind are not supported while writable volumes are attached", writableVolumesHint)
 	case errors.Is(err, nodeagent.ErrRewindVolumeMismatch):

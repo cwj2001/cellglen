@@ -21,8 +21,8 @@ func TestPresetCatalog(t *testing.T) {
 		t.Fatal("unknown preset found")
 	}
 	p, _ := LookupPreset("code-interpreter")
-	if p.KernelEntrypoint != "/usr/local/bin/cellglen-codeinterp-kernel" || p.KernelScriptPath != "/usr/local/lib/cellglen/codeinterp-kernel.py" || p.RecommendedMemoryMiB != 1024 || p.RecommendedDiskMiB != 2048 || !slices.Equal(p.PythonPackages, []string{"numpy", "pandas", "matplotlib", "pillow"}) {
-		t.Fatalf("kernel manifest: %+v", p)
+	if p.RecommendedMemoryMiB != 1024 || p.RecommendedDiskMiB != 2048 || !slices.Equal(p.PythonPackages, []string{"numpy", "pandas", "matplotlib", "pillow"}) {
+		t.Fatalf("code-interpreter preset: %+v", p)
 	}
 	p.PythonPackages[0] = "--invalid"
 	if p.Validate() == nil {
@@ -36,8 +36,7 @@ func TestPresetCatalog(t *testing.T) {
 		func(p *PresetSpec) { p.Name = "../ci" },
 		func(p *PresetSpec) { p.DefaultID = "" },
 		func(p *PresetSpec) { p.BaseImage = "-bad" },
-		func(p *PresetSpec) { p.KernelEntrypoint = "" },
-		func(p *PresetSpec) { p.KernelScriptPath = "../kernel.py" },
+		func(p *PresetSpec) { p.PythonPackages = nil },
 		func(p *PresetSpec) { p.IncludeCodeInterpreter = false },
 		func(p *PresetSpec) { p.RecommendedMemoryMiB = -1 },
 		func(p *PresetSpec) { p.RecommendedDiskMiB = -1 },

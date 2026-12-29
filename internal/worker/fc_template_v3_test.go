@@ -72,10 +72,9 @@ func TestFirecrackerMixedTemplatePublication(t *testing.T) {
 				t.Fatalf("published wrong identity for %s", spec.ID)
 			}
 			fcMust(t, validateFCCache(entry.cacheDir, m))
-			plan, err := f.ResolveBootSpec(spec.ID, RuntimeSpecRequest{VCPUs: m.VCPUs, MemMiB: m.MemMiB})
-			fcMust(t, err)
-			if plan.Mode != BootModeSnapshotRestore || plan.Variant.BaseID != m.RootfsSHA256 || plan.Variant.SnapshotRef != "template-"+id {
-				t.Fatalf("wrong boot plan: %+v", plan)
+			mode, err := f.instanceBootMode(dynamicFCInstance(spec), entry, true)
+			if err != nil || mode != BootModeSnapshotRestore {
+				t.Fatalf("exact template geometry did not select its snapshot: mode=%s err=%v", mode, err)
 			}
 		}
 		info, err := os.Stat(filepath.Join(f.templates["large"].cacheDir, "snapshot.mem"))

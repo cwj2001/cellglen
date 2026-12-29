@@ -25,7 +25,7 @@ func TestOCIIndexPullUsesChildAndCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 	f.app.cfg.OCIImageResolver = templatebuild.NewClientOCIResolver(client)
 	body := fmt.Sprintf(`{"image":%q}`, reg.Image+"@"+reg.IndexDigest)
 	const pull = "/v3/templates/pull"
@@ -91,7 +91,7 @@ func TestServerOCIResolutionPolicyAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	configure := func(cfg *Config) {
-		cfg.TemplateBuild = &templatebuild.Config{Enabled: true, Backend: "fake", WorkDir: t.TempDir(), Store: templatebuild.StoreConfig{LocalDir: t.TempDir()}, OCI: &templatebuild.OCIRegistryConfig{CAFile: ca, AllowedCIDRs: []string{"127.0.0.1/32"}}}
+		cfg.TemplateBuild = &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}, WorkDir: t.TempDir(), Store: templatebuild.StoreConfig{LocalDir: t.TempDir()}, OCI: &templatebuild.OCIRegistryConfig{CAFile: ca, AllowedCIDRs: []string{"127.0.0.1/32"}}}
 	}
 	f := newControllerHTTPFixtureConfigured(t, nil, 1, 1, configure)
 	if f.app.ownedOCIClient == nil {
@@ -133,7 +133,7 @@ func TestServerOCIResolutionPolicyAndClose(t *testing.T) {
 func TestServerPreservesInjectedResolver(t *testing.T) {
 	resolver := new(countingImageResolver)
 	f := newControllerHTTPFixtureConfigured(t, nil, 1, 1, func(cfg *Config) {
-		cfg.TemplateBuild = &templatebuild.Config{Enabled: true, Backend: "fake", WorkDir: t.TempDir(), Store: templatebuild.StoreConfig{LocalDir: t.TempDir()}, OCI: &templatebuild.OCIRegistryConfig{CAFile: filepath.Join(t.TempDir(), "absent")}}
+		cfg.TemplateBuild = &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}, WorkDir: t.TempDir(), Store: templatebuild.StoreConfig{LocalDir: t.TempDir()}, OCI: &templatebuild.OCIRegistryConfig{CAFile: filepath.Join(t.TempDir(), "absent")}}
 		cfg.OCIImageResolver = resolver
 	})
 	if f.app.ownedOCIClient != nil || f.app.cfg.OCIImageResolver != resolver {

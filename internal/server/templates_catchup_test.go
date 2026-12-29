@@ -87,7 +87,7 @@ func TestTemplateCatchupHonorsStaticFence(t *testing.T) {
 }
 
 func TestFencedTemplateDeletionReplaysBeforeSchedulingAndReconnectCatchesUp(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 	build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"retired","image":"alpine"}`, nil, 202)
 	awaitOnlineTemplate(t, f, build, "ready")
 	app, d := f.app, f.app.router
@@ -219,7 +219,7 @@ func TestManagedTemplateCatchupRetainsEvictionAcrossRestartAndReconnect(t *testi
 	for _, code := range []string{"node_capacity", "template_bundle_unavailable"} {
 		t.Run(code, func(t *testing.T) {
 			ctx := t.Context()
-			f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+			f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 			build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"evicted","image":"alpine"}`, nil, 202)
 			awaitOnlineTemplate(t, f, build, "ready")
 			// From the controller, an eviction is a previous delivery absent
@@ -278,7 +278,7 @@ func TestManagedTemplateCatchupRetainsEvictionAcrossRestartAndReconnect(t *testi
 }
 
 func TestV3TemplateListSurfacesStaticDegradation(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 0)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 0)
 	d, nodes := capacityTestRouter(t, 1)
 	f.app.router = d
 	n := nodes[0]

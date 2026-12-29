@@ -21,7 +21,7 @@ import (
 )
 
 func TestHeartbeatCatalog4096(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 	n := f.app.router.nodes()[0]
 	h := n.heartbeat
 	catalog := make([]nodeagent.TemplateInfo, 4096)
@@ -89,7 +89,7 @@ func TestTemplateLazyCheckpointAndFencedFailover(t *testing.T) {
 	base := checkpointtest.Publish(t, artifacts, "base", []byte("base"), nil)
 	head := f.publish(t, base, "managed", func(spec *checkpointstore.ForkSpec) { spec.TemplateID = "tools" })
 	f.pin(t, head, time.Now().UTC())
-	builder := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake", AutoSyncNodes: new(false)}, 0)
+	builder := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}, AutoSyncNodes: new(false)}, 0)
 	build := builder.request(builder.public, "POST", "/v3/templates", `{"templateID":"tools","image":"python"}`, nil, 202)
 	_, status := awaitOnlineTemplate(t, builder, build, "ready")
 	f.a.templateMetadata = builder.app.policy.db

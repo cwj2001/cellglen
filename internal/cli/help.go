@@ -89,7 +89,7 @@ the service user.
 Options:
   --dir ABS_DIR          Deployment directory (default: ~<user>/cellglen-local)
   --user USERNAME        Non-root service user (default: $SUDO_USER or current user)
-  --preset NAME          Template preset: ` + strings.Join(fctemplate.PresetNames(), " | ") + ` (default: base)
+  --preset NAME          Template preset: ` + strings.Join(upPresetNames, " | ") + ` (default: base)
   --listen HOST:PORT     HTTPS listen address (default: 127.0.0.1:8443)
   --memory-pool-mb N     RAM pool MiB (auto: reserve 4 GiB, up to 4096 MiB)
   --sandbox-domain DNS   Sandbox preview suffix; issue a wildcard TLS SAN
@@ -443,7 +443,7 @@ Subcommands:
 Options:
   --dir DEPLOY_DIR    Deployment directory from 'init' or 'cluster join' (required for setup)
   --install-systemd   Install hardened systemd unit to /etc/systemd/system and reload daemon
-  --replace           Replace an existing differing /etc/cellglen/vmm-helper.json policy
+  --replace           Replace differing vmm-helper.json or host-boot.json settings in /etc/cellglen
   --initial           Bootstrap policy only when helper slot custody is drained
   --dry-run           Show the setup plan or the policy tier (live, drain-required, rejected)
                       and reason without writes; policy inspection may require sudo
@@ -577,7 +577,7 @@ Examples:
   cellglen template build --preset python --out /srv/cellglen/templates/python --vcpus 2 --memory 1024
   cellglen template build --preset node --out /srv/cellglen/templates/node --with-s3fs
 
-Run 'cellglen template --help-advanced' for --helper, --envd, --source, --slot, --port, and --group.
+Run 'cellglen template --help-advanced' for --helper, --envd, --source, --slot, and --group.
 `
 
 const sandboxPrimaryHelp = `Usage: cellglen sandbox SUBCOMMAND [OPTIONS]

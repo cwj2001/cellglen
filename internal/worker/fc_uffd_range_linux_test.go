@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"io"
 	"net"
 	"net/http"
@@ -42,6 +43,21 @@ func (obj fcRangeObject) GetObjectRange(ctx context.Context, _ string, off, n in
 	return bytes.Clone(obj[off : off+n]), ctx.Err()
 }
 
+// Stream the segments without materializing a second copy of logical RAM.
+func fcRangeWire(t *testing.T, segments [][]byte, chunkSize uint32, opts checkpointstore.EncodeRangeChunkOptions) []byte {
+	t.Helper()
+	var data bytes.Buffer
+	var size int64
+	readers := make([]io.Reader, len(segments))
+	for i, part := range segments {
+		readers[i] = bytes.NewReader(part)
+		size += int64(len(part))
+	}
+	_, _, err := checkpointstore.EncodeRangeChunkedWriter(t.Context(), io.MultiReader(readers...), &data, size, chunkSize, opts)
+	fcMust(t, err)
+	return data.Bytes()
+}
+
 func fcRangeReader(t *testing.T, data []byte) *checkpointstore.RangeChunkReader {
 	t.Helper()
 	r, err := checkpointstore.OpenRangeChunkReader(t.Context(), fcRangeObject(data), "uffd/ram", checkpointstore.RangeChunkReaderOptions{InitialTailReadBytes: checkpointstore.RangeChunkFooterSize})
@@ -62,8 +78,6 @@ func TestEncodeMemoryToRangeChunkFile(t *testing.T) {
 	// Leave a sparse chunk before the short tail and a byte beyond logical size.
 	_, err = mem.WriteAt([]byte("tail!"), 2*chunk)
 	fcMust(t, err)
-	want, err := EncodeMemoryToRangeChunkObject(t.Context(), mem, size, chunk)
-	fcMust(t, err)
 	dst, err := os.CreateTemp(dir, "range")
 	fcMust(t, err)
 	defer dst.Close()
@@ -74,8 +88,14 @@ func TestEncodeMemoryToRangeChunkFile(t *testing.T) {
 	fcMust(t, err)
 	got, err := io.ReadAll(dst)
 	fcMust(t, err)
-	if !bytes.Equal(got, want) || n != int64(len(want)) || sha != digestBytes(want) {
-		t.Fatalf("encoded %d bytes (file %d), sha=%s; want %d bytes, sha=%s", n, len(got), sha, len(want), digestBytes(want))
+	if n != int64(len(got)) || sha != digestBytes(got) {
+		t.Fatalf("encoded %d bytes (file %d), sha=%s; want %s", n, len(got), sha, digestBytes(got))
+	}
+	reader := fcRangeReader(t, got)
+	parts, err := reader.ReadChunks(t.Context(), []int{0, 1, 2})
+	fcMust(t, err)
+	if reader.LogicalSize() != size || !bytes.Equal(parts[0], bytes.Repeat([]byte{0x5a}, chunk)) || !bytes.Equal(parts[1], make([]byte, chunk)) || string(parts[2]) != "tail" {
+		t.Fatal("encoded image did not preserve page contents, sparse gap and bounded tail")
 	}
 	if off, err := mem.Seek(0, io.SeekCurrent); err != nil || off != chunk {
 		t.Fatalf("encoder moved the borrowed file offset: %d, %v", off, err)
@@ -123,7 +143,12 @@ func TestRangeChunkUFFDBacking(t *testing.T) {
 	defer file.Close()
 	_, err = file.Write(want)
 	fcMust(t, err)
-	data, err := EncodeMemoryToRangeChunkObject(t.Context(), file, int64(len(want)), chunk)
+	dst, err := os.CreateTemp(t.TempDir(), "range")
+	fcMust(t, err)
+	defer dst.Close()
+	size, _, err := EncodeMemoryToRangeChunkFile(t.Context(), file, dst, int64(len(want)), chunk)
+	fcMust(t, err)
+	data, err := io.ReadAll(io.NewSectionReader(dst, 0, size))
 	fcMust(t, err)
 	if off, err := file.Seek(0, io.SeekCurrent); err != nil || off != int64(len(want)) {
 		t.Fatalf("encoder moved the borrowed file offset: %d, %v", off, err)
@@ -205,8 +230,7 @@ func (obj fcBlockedRangeObject) GetObjectRange(ctx context.Context, key string, 
 
 func TestRangeChunkUFFDHandlerCloseCancelsRead(t *testing.T) {
 	const page = fcSparsePageSize
-	data, err := checkpointstore.EncodeRangeChunkedObject([][]byte{bytes.Repeat([]byte{1}, page)}, page, checkpointstore.EncodeRangeChunkOptions{})
-	fcMust(t, err)
+	data := fcRangeWire(t, [][]byte{bytes.Repeat([]byte{1}, page)}, page, checkpointstore.EncodeRangeChunkOptions{})
 	obj := fcBlockedRangeObject{fcRangeObject(data), make(chan context.Context, 1), make(chan struct{})}
 	r, err := checkpointstore.OpenRangeChunkReader(t.Context(), obj, "uffd/ram", checkpointstore.RangeChunkReaderOptions{InitialTailReadBytes: checkpointstore.RangeChunkFooterSize})
 	fcMust(t, err)
@@ -256,8 +280,12 @@ func TestRangeChunkUFFDHandlerCloseCancelsRead(t *testing.T) {
 func TestRangeChunkUFFDShortInteriorChunks(t *testing.T) {
 	const page = fcSparsePageSize
 	want := append(make([]byte, page/2), bytes.Repeat([]byte{17}, page+page/2)...)
-	data, err := checkpointstore.EncodeRangeChunkedObject([][]byte{want[:page/2], want[page/2 : page+1], want[page+1:]}, page, checkpointstore.EncodeRangeChunkOptions{SparseZeros: true})
-	fcMust(t, err)
+	data := fcRangeWire(t, [][]byte{want}, page/2, checkpointstore.EncodeRangeChunkOptions{SparseZeros: true})
+	// A legal v1 object can advertise a larger maximum than its interior
+	// chunks. Preserve the actual index; only the footer checksum changes.
+	footer := data[len(data)-checkpointstore.RangeChunkFooterSize:]
+	binary.LittleEndian.PutUint32(footer[16:], page)
+	binary.LittleEndian.PutUint32(footer[len(footer)-4:], crc32.Checksum(footer[:len(footer)-4], crc32.MakeTable(crc32.Castagnoli)))
 	path := filepath.Join(t.TempDir(), "snapshot.mem")
 	fcSparseDisk(t, path, page)
 	wrong, err := firecracker.OpenSparseFileUFFDBacking(path)
@@ -296,11 +324,11 @@ func (obj *fcFaultRangeObject) GetObjectRange(ctx context.Context, key string, o
 
 func fcNewFaultRangeObject(t *testing.T, chunks [][]byte, chunkSize uint32) *fcFaultRangeObject {
 	t.Helper()
-	data, err := checkpointstore.EncodeRangeChunkedObject(chunks, chunkSize, checkpointstore.EncodeRangeChunkOptions{SparseZeros: true})
-	fcMust(t, err)
+	data := fcRangeWire(t, chunks, chunkSize, checkpointstore.EncodeRangeChunkOptions{SparseZeros: true})
+	footer := data[len(data)-checkpointstore.RangeChunkFooterSize:]
 	return &fcFaultRangeObject{
 		fcRangeObject: fcRangeObject(data),
-		payloadEnd:    int64(len(data) - checkpointstore.RangeChunkFooterSize - len(chunks)*checkpointstore.RangeChunkIndexEntrySize),
+		payloadEnd:    int64(binary.LittleEndian.Uint64(footer[32:])),
 	}
 }
 
@@ -408,7 +436,7 @@ func TestRangeUFFDSurvivesTransientS3OutageAndHydratesSparseDisk(t *testing.T) {
 			bytes.Repeat([]byte{0x63}, page),
 		}
 		want := bytes.Join(chunks, nil)
-		obj := fcNewFaultRangeObject(t, chunks, 4*page)
+		obj := fcNewFaultRangeObject(t, chunks, page)
 		var stopped atomic.Bool
 		var calls, backgroundCalls atomic.Int32
 		obj.onPayload = func(_ context.Context, off, n int64) error {
@@ -494,7 +522,7 @@ func TestRangeUFFDSurvivesTransientS3OutageAndHydratesSparseDisk(t *testing.T) {
 		stopped.Store(true)
 		stats := b.HydrationStats()
 		if b.IsRemoteBacking() || !stats.FullyHydrated || stats.DiskDegraded || stats.BackgroundErrors != 1 ||
-			stats.TotalNonZeroChunks != 3 || stats.HydratedChunks != 3 || stats.HydratedBytes != 4*page {
+			stats.TotalNonZeroChunks != 4 || stats.HydratedChunks != 4 || stats.HydratedBytes != 4*page {
 			t.Fatalf("unexpected final hydration stats: %+v", stats)
 		}
 		var st unix.Stat_t
@@ -1027,8 +1055,7 @@ func TestFCRemoteRangeRestore(t *testing.T) {
 	for j := 1; j < len(chunks); j++ {
 		chunks[j] = zero
 	}
-	data, err := checkpointstore.EncodeRangeChunkedObject(chunks, 1<<20, checkpointstore.EncodeRangeChunkOptions{Zstd: true, SparseZeros: true})
-	fcMust(t, err)
+	data := fcRangeWire(t, chunks, 1<<20, checkpointstore.EncodeRangeChunkOptions{Zstd: true, SparseZeros: true})
 	for _, mode := range []string{fcHibernationModeDiff, fcHibernationModeFull} {
 		t.Run(mode, func(t *testing.T) {
 			f, cycle, i := fcCycleFixture(t)
@@ -1053,8 +1080,7 @@ func TestFCRemoteRangeRestore(t *testing.T) {
 			}
 			d := fcUseUFFDTestDriver(t, f)
 			i.ID, i.AccessToken = "fork", strings.Repeat("b", 64)
-			small, err := checkpointstore.EncodeRangeChunkedObject(chunks[:1], 1<<20, checkpointstore.EncodeRangeChunkOptions{Zstd: true})
-			fcMust(t, err)
+			small := fcRangeWire(t, chunks[:1], 1<<20, checkpointstore.EncodeRangeChunkOptions{Zstd: true})
 			rejected := fcRangeReader(t, small)
 			_, err = f.Restore(WithRemoteRangeReader(t.Context(), rejected), i, core.Storage{}, snap)
 			var startup *StartupError

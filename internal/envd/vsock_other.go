@@ -57,15 +57,3 @@ func TryListenVsock(port uint32) (net.Listener, bool, error) {
 	}
 	return nil, false, err
 }
-
-func ListenVsockOrFallback(port uint32, fallback func() (net.Listener, error)) (net.Listener, bool, error) {
-	_, _, err := TryListenVsock(port)
-	if err != nil {
-		return nil, false, err
-	}
-	if fallback == nil {
-		return nil, false, ErrVsockUnsupported
-	}
-	ln, err := fallback()
-	return ln, false, err
-}

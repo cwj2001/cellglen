@@ -1147,13 +1147,26 @@ func TestHostSetupMemoryOptionsAndPublication(t *testing.T) {
 		})
 	}
 
-	t.Run("re-running setup replaces persisted finite high", func(t *testing.T) {
+	t.Run("systemd setup preserves custom boot limits without replace", func(t *testing.T) {
 		env, fs := newFakeHostEnv(t, dir, 0)
-		opts := hostSetupOptions{dir: dir, skipSudoers: true}
+		opts := hostSetupOptions{dir: dir, skipSudoers: true, installSystemd: true, parentMemoryMaxBytes: 2 << 30, parentMemoryHighBytes: 1 << 30}
 		if res, code, exit := executeHostSetup(t.Context(), opts, env); exit != 0 || !bytes.Contains(fs.files[hostboot.ConfigPath], []byte("parentMemoryHighBytes")) {
-			t.Fatalf("provision with swap: %s (%d): %+v", code, exit, res)
+			t.Fatalf("provision with custom limits: %s (%d): %+v", code, exit, res)
 		}
+		saved := bytes.Clone(fs.files[hostboot.ConfigPath])
 		fs.files["/proc/meminfo"] = []byte("MemTotal: 8388608 kB\nSwapTotal: 0 kB\n")
+		opts.parentMemoryMaxBytes, opts.parentMemoryHighBytes = 0, 0
+		for _, maxBytes := range []uint64{0, 3 << 30} {
+			rerun := opts
+			rerun.parentMemoryMaxBytes = maxBytes
+			res, code, exit := executeHostSetup(t.Context(), rerun, env)
+			detail := hostStep(t, res, "host_boot_config", "failed").Detail
+			if exit != 2 || code != "host_boot_config_exists_differs" || !strings.Contains(detail, "--replace") || strings.Contains(detail, "while drained") ||
+				!bytes.Equal(fs.files[hostboot.ConfigPath], saved) || string(fs.files[prefix+"memory.high"]) != "1073741824\n" || string(fs.files[prefix+"memory.max"]) != "2147483648\n" {
+				t.Fatalf("unguarded boot limit change: %s (%d): %+v", code, exit, res)
+			}
+		}
+		opts.replace = true
 		res, code, exit := executeHostSetup(t.Context(), opts, env)
 		if exit != 0 || string(fs.files[prefix+"memory.high"]) != "max\n" || bytes.Contains(fs.files[hostboot.ConfigPath], []byte("parentMemoryHighBytes")) {
 			t.Fatalf("swap-free upgrade: %s (%d): %+v, boot %s", code, exit, res, fs.files[hostboot.ConfigPath])
@@ -1290,7 +1303,7 @@ func TestHostSetupMemoryOptionsAndPublication(t *testing.T) {
 				}
 				want = env.jailConfigPath + " was already published"
 			}
-			res, code, exit := executeHostSetup(t.Context(), hostSetupOptions{dir: dir, skipSudoers: true}, env)
+			res, code, exit := executeHostSetup(t.Context(), hostSetupOptions{dir: dir, skipSudoers: true, replace: true}, env)
 			detail := hostStep(t, res, fail, "failed").Detail
 			if exit != 1 || code != fail+"_failed" || !strings.Contains(detail, want) ||
 				!strings.Contains(detail, "live cgroup changes were not rolled back") ||

@@ -26,7 +26,7 @@ Requires an `x86_64` Linux host with `/dev/kvm`, root-installed `vmm-helper`, an
 | `node` | `node:22-alpine` | JavaScript runtimes and tooling |
 | `code-interpreter` | `python:3.12-slim` | Scientific Python environment with `numpy`, `pandas`, `matplotlib`, `pillow` (defaults `1024 MiB` RAM / `2048 MiB` disk) |
 
-Keep all secrets out of templates. Pass `--with-s3fs` only when needed for read-only S3 `/dataset` bindings, `--dry-run` to preview, and `--slot`/`--port` if defaults are busy. Choose the workflow matching your host:
+Keep all secrets out of templates. Pass `--with-s3fs` only when needed for read-only S3 `/dataset` bindings, `--dry-run` to preview, and `--slot` if the default slot is busy. Choose the workflow matching your host:
 
 ### Option A — Build on an administrator build host
 
@@ -67,7 +67,7 @@ cellglen template build --preset base --rootfs /path/to/prepared-rootfs.ext4 \
 | `--with-s3fs` | Install `s3fs-fuse` for S3 `/dataset` bindings (default off). |
 | `--helper`, `--envd` | Absolute paths to `vmm-helper` (`/usr/local/bin/vmm-helper`) and `cellglen-envd`. |
 | `--rootfs` | Prebuilt ext4 image with guest init + `envd` already installed (skips container build). |
-| `--slot`, `--port` | Free temporary slot (`1..32767`, default `1`). The builder contacts `envd` directly. Legacy `--port` (`0` or `1024..65535`) is accepted but does not bind a host port. |
+| `--slot` | Free temporary slot (`1..32767`, default `1`). The builder contacts `envd` directly without binding a host port. |
 | `--vcpus`, `--memory`, `--disk-size-mib` | Exact geometry matching node config (defaults `1`, `512`, `1024`; `code-interpreter` defaults to `1024` MiB RAM and `2048` MiB disk). |
 | `--source`, `--group`, `--dry-run` | Custom recipe dir (`Dockerfile` + `init.sh`), optional leaf cgroup, or dry-run plan. |
 
@@ -103,9 +103,11 @@ Building a template does not register it. Configure the complete `worker.templat
 
 ## Online template builds & live cluster sync
 
-Enable `templateBuild` on the controller and configure `templateStore` + `templateCacheDir` on execution nodes ([configuration reference](../reference/configuration.md#controller-server-config)). To import an image, send `POST /v3/templates/pull` with `{"image":"alpine:latest"}`. Tags and multi-platform indexes resolve to the verified `linux/amd64` manifest. Creating from a cached image does not contact the registry. Pull the tag again to refresh it.
+Enable `templateBuild` on the controller and configure `templateStore` on execution nodes ([configuration reference](../reference/configuration.md#controller-server-config)). New bundles live under `worker.home/snapshots/template-<identity>`. Keep `templateCacheDir` at its original location for recovery of legacy registrations.
 
-For a plain image, the Firecracker builder defaults to daemonless OCI when no runtime or layered base directory is selected. Install `mkfs.ext4` and `debugfs` from e2fsprogs and supply a static Linux amd64 `envd` binary. Set `firecracker.containerRuntime` to `oci` for image-only builds without a recipe source. Presets, Dockerfiles, build arguments, S3FS and application commands require a container recipe; leave the runtime unset for automatic selection or choose `docker`, `podman` or `buildah`.
+To import an image, send `POST /v3/templates/pull` with `{"image":"alpine:latest"}`. Tags and multi-platform indexes resolve to the verified `linux/amd64` manifest. Creating from a cached image does not contact the registry. Pull the tag again to refresh it.
+
+For a plain image, the Firecracker builder defaults to daemonless OCI when no runtime is selected. Install `mkfs.ext4` and `debugfs` from e2fsprogs and supply a static Linux amd64 `envd` binary. Set `firecracker.containerRuntime` to `oci` for image-only builds without a recipe source. Presets, Dockerfiles, build arguments, S3FS and application commands require a container recipe; leave the runtime unset for automatic selection or choose `docker`, `podman` or `buildah`.
 
 Configure registry trust once under `templateBuild.oci` or `templateBuild.firecracker.oci`, not both. `caFile` selects private CA roots; `caHosts` limits them to listed HTTPS authorities. `credentialsFile` names a private mode-0600 JSON file with `registry`, `username`, `password` and optional `tokenHost`. Use absolute canonical paths. Private networks are denied by default; prefer specific masked `allowedCIDRs` over `allowPrivateNetworks`. `maxLayerBytes`, `maxTotalBytes` and `maxFiles` cap extraction. Remote builders need their own registry settings and must agree on architecture, image recipe and devices.
 
