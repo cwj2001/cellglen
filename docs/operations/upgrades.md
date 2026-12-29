@@ -19,9 +19,10 @@ Run CellGlen upgrades inside a stopped maintenance window — mixed-version roll
 
 ### Upgrading from v0.9.0 to v0.9.1
 
-1. Upgrade `cellglen`, `vmm-helper` **and `vmm-jailer` together**. The new helper sends the OOM score even for `vmmOOMScoreAdj: 0`; an old jailer cannot accept it. Install the upgraded systemd units and restart the services. A daemon reload alone does not apply `OOMScoreAdjust=-900`. Check `/proc/<MainPID>/oom_score_adj` for `-900` and newly launched VMMs for the configured score (default `500`).
-2. Verify existing reservations and helper slots before enabling [workload memory limits](../reference/cli.md#multi-role-host-setup-diagnostics-and-systemd-services) or a startup CPU boost. Keep a copy of the original host boot settings, helper policy, node configuration and service units.
-3. Before rollback, drain runs created with nonzero `startupWeight` and restore the older configurations and units. The previous binaries do not understand the new memory fields, OOM setting, or startup-weight receipts.
+1. Upgrade `cellglen`, `vmm-helper` **and `vmm-jailer` together**. The new helper sends the OOM score even for `vmmOOMScoreAdj: 0`; an old jailer cannot accept it. Re-run `sudo cellglen host setup --dir "$DEPLOYMENT_DIR" --install-systemd` on every systemd host (adding `--replace` on KVM hosts) and restart the services: a daemon reload alone does not apply `OOMScoreAdjust=-900`, unlimited restart recovery (`StartLimitIntervalSec=0`, `Restart=always`, `RuntimeDirectoryPreserve=yes`, `Wants=`), or reset stale finite `memory.high` to `max` on `Swap=0` KVM hosts. Check `/proc/<MainPID>/oom_score_adj` for `-900` and newly launched VMMs for the configured score (default `500`).
+2. In Kubernetes privileged sidecar mode (`nodeAgent.vmmHelper.mode=sidecar`), upgrade the host-mounted `/opt/cellglen/vmm-helper` binary on every KVM node to `v0.9.1` **before** upgrading the Helm chart with `nodeAgent.vmmHelper.sidecar.livenessProbe.enabled=true` (or temporarily disable the probe during the rollout).
+3. Verify existing reservations and helper slots before enabling [workload memory limits](../reference/cli.md#multi-role-host-setup-diagnostics-and-systemd-services), per-VM NIC/drive/conntrack rate limiters, or a startup CPU boost. Keep a copy of the original host boot settings, helper policy, node configuration and service units.
+4. Before rollback, drain slots installed with connection limits and runs created with nonzero `startupWeight`, and restore the older configurations and units. The previous binaries do not understand the new memory fields, OOM setting, connection-limit rules, or startup-weight receipts.
 
 ### Workspace volume compatibility
 

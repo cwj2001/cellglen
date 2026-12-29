@@ -1,12 +1,41 @@
 # Benchmarks and capacity sizing
 
-This page records **`v0.7.1`** live KVM controlled ablations, 24-hour multi-node extreme chaos/oversubscription soak results, and 1,000-VM mixed-spec RAM cliff measurements, followed by earlier release comparisons and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
+This page records **`v0.9.1`** live KVM adversarial limit-break and core-service crash-recovery qualification results and **`v0.7.1`** live KVM controlled ablations, 24-hour multi-node extreme chaos/oversubscription soak results, and 1,000-VM mixed-spec RAM cliff measurements, followed by earlier release comparisons and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
 
 ## Firecracker v1.19.x SharedMemfd qualification
 
 Use the [live KVM runbook](https://github.com/cwj2001/cellglen/blob/main/validation/qualification/README.md#firecracker-v119x-sharedmemfd-live-kvm) to compare `off` and `auto`, confirm the `on` path, and verify the unsafe-THP refusal on Linux < 6.4. No live v1.19.x measurements are recorded here yet. When recording a run, include the pinned binary digest, kernel and THP policy, template, completed cycles, cold-restore P50/P99, per-process RSS, and canary and cleanup outcomes.
+
+<a id="v091-live-kvm"></a>
+
+## v0.9.1 adversarial limit-break and core-service crash-recovery qualification
+
+Live KVM qualification ran on `Node-Compute` (16 vCPU / 31.0 GiB RAM / `SwapTotal: 0 kB`, Cascade Lake-SP, Rocky Linux 9, `systemd 252`, cgroup v2 unified hierarchy) and `Node-HighMem` (32 vCPU / 62.5 GiB RAM, Skylake-SP) with Firecracker `v1.17.0`, guest kernel `vmlinux-6.18.56`, native `vmm-jailer`, and resident `vmm-helper daemon`.
+
+### Adversarial limit-break qualification (`P1`–`P6`, `6/6` PASS)
+
+| Probe | Adversarial workload | `v0.9.0` baseline | `v0.9.1` hardened | Verdict |
+| --- | --- | --- | --- | --- |
+| **P1: `1:4` RAM oversubscription OOM storm** | `16× spec-4c8g` surging `76.2 GiB` and `240× 512M` surging `74.8 GiB` (`2.41×` RAM) on 31 GiB `Swap=0` host | Peak RAM `99.76%`; `15` global OOM kills (`6` host daemons + `node-agent` `SIGKILL`ed at `adj=0`); `0/20` siblings alive; `MemoryPressure` never fired | `node-agent=-900`, `vmm-helper=-900`, `245/245 firecracker=+500`; peak RAM `86.18%`/`87.79%` (`3.88–4.40 GiB` free); **`0` host daemons killed**; **`81/81` memcg OOM kills auto-reclaimed** with `reason=oom_killed` preserved in `/logs` (`0` `ledger_unavailable`); **`20/20` (`100%`) innocent siblings** & **`726/726` (`100%`) canaries** alive (P50 `7.5 ms`); `MemoryPressure` auto-fired & auto-cleared; `245/245` deletes `204` (`2.52 s`); `4/4` post-OOM creates `201` | **PASS** |
+| **P2: Host disk `100%` full (`ENOSPC`)** | Isolated `3 GiB` XFS loopback (`4× spec-4c8g` writing to `0.1 MiB` free) | `99.98%` full, `4/4` deletes `204`, recovered `13.88%` | `100.0%` full (`0.1 MiB` free), `DiskPressure` auto-fired (`accepting=false`, creates `503`), `2/2` canaries alive (`37–47 ms`), `4/4` deletes `204` (`212–942 ms`, zero SQLite deadlock), reclaimed to `13.9%` & auto-recovered (`accepting=true`, `2/2` creates `201`) | **PASS** |
+| **P3: Sustained `100%` CPU saturation** | `16× spec-4c8g` (`64` vCPU = `4×` on 16 cores) spinning 100%; controlled A/B `N=10` vs. `N=10` (`startupWeight=1000 → 100`) | Create P50 `8,194 ms`, `1/3` failure | Post-admission boot under `load1=50.88` took **`102 ms`** (`vmm_restore=40 ms`, `envd_init=56 ms`); controlled A/B proved `startupWeight=1000` cut P50 **`-42.5%`** (`246.2 → 141.5 ms`) and P95/Max **`3.65×`** (`846.7 → 232.1 ms`) with `100%` settled back to `cpu.weight=100`, `100%` canaries, `0` heartbeat drops | **PASS** |
+| **P4: Disk sync I/O storm (`8× fdatasync`)** | `8×` VMs continuous `4K fdatasync` storm; `driveRateLimit` `{50 MiB/s, 1000 ops/s}` | Uncapped (`~1,893` `fdatasync/s`/VM); canary `1.24×` slower | `1500× 4K fdatasync` throttled **`12.9×`** to `146.6/s`; under `8×` storm canary slowdown **`0.77×`**, create slowdown **`1.07×`** (`96.2 → 102.9 ms`), host IO PSI `0.0` | **PASS** |
+| **P5: Network bandwidth & `nf_conntrack` flood** | `4× base-v050`: 12 s TCP flood (`1 Gbps`/VM) + 12 s 16-way short-conn flood (`100/s burst 200`, `max 1024`) | `12.56 Gbps` total (`2.60–3.74 Gbps`/VM); sibling RTT P50 `4.68×`; `conntrack_delta = +42,621`, sibling P99 `12.59 ms` | **`1000.0–1005.8 Mbps`/VM** (`4.01 Gbps` total, within `0.2%`); sibling RTT P50 **`1.29×`** (`1.25 → 1.61 ms`); **`conntrack_delta = +5,412`** (**`7.88×` reduction**), sibling P99 **`2.91 ms`** (**`4.33×` faster**) | **PASS** |
+| **P6: `64 MiB stdout` + SharedFS 8-way stress** | `64 MiB stdout` via `/exec` + 8 concurrent writers vs. `1 MiB / 64` inodes | `4,194,304 B`, `0 MiB` RSS delta; `1,048,576 B` / `64` inodes | Exact **`4,194,304 B`** (`4.00 MiB`) cap with **`0.0 MiB` `node-agent` RSS delta**; SharedFS exact **`1,048,576 B`** / **`64` inodes** (`0` leak) | **PASS** |
+
+- **Empirical `Swap=0` `memory.high` A/B finding:** On `Swap=0` KVM hosts, crossing a finite workload `memory.high` (`21.6 GiB`) triggered `300,685` kernel anonymous-page reclaim stalls that froze `20/20` innocent siblings (`0/20` alive) without reclaiming RAM. Defaulting `memory.high=max` alongside finite `memory.max` + `memory.oom.group=0` on `Swap=0` hosts eliminated reclaim stalls (`high=0`), preserved `20/20` siblings and `726/726` canaries (`100%`), and cleanly terminated only offending VMs (`81/81`).
+
+### Core-service automatic crash-recovery drill (`F1`–`F5`, `5/5` PASS on real `systemd 252`)
+
+| Drill | Injected failure | Verified `v0.9.1` recovery result | Verdict |
+| --- | --- | --- | --- |
+| **F1: `vmm-helper` `SIGKILL` & restart decoupling** | `kill -9` on `cellglen-vmm-helper.service` + concurrent create at `t+250 ms` + `systemctl restart` + `socket-check --ping` under exclusive `LOCK_EX` | `/run/cellglen` inode unchanged (`RuntimeDirectoryPreserve=yes`); `node-agent` **`0` restarts** (`Wants=`); `2/2` running VMs uninterrupted; mid-crash create bridged via 4 s pre-dial backoff (**`HTTP 201`**, `2,415.4 ms`); root `socket-check --ping` under exclusive `LOCK_EX` completed in **`6.29 ms`** | **PASS** |
+| **F2: `node-agent` `7×` consecutive `SIGKILL` storm** | `7×` consecutive `kill -9` in `39.7 s` (exceeding legacy `StartLimitBurst=3`) with `2` file-backed VMs active | **`7/7` automatic restarts** (`5.58–5.78 s` each, `0` `start-limit-hit`, `0` `ledger_unavailable`); `2/2` file-backed VMs survived with `/exec` & `DELETE 204` OK; post-storm create `201` (`94.0 ms`) | **PASS** |
+| **F3a / F3b: Broken helper boot & `egressAdmissionFence`** | Broken `vmm-helper` during `node-agent` startup, then restored; non-monotonic egress narrowing with live VM, then drained with `0` incoming creates | F3a: failed closed (`NRestarts=2`, `0` `start-limit-hit`) and auto-recovered in **`4.02 s`** once helper returned. F3b: `/readyz 503` while keeping live VM running, then auto-healed in **`0.32 s`** with **`0` incoming creates** once drained | **PASS** |
+| **F4: `Swap=0` `memory.high` reset & `boot-verify` gate** | Pre-seeded stale finite `memory.high` (`21.6 GiB`) + `host setup --replace --install-systemd`, followed by tampered `memory.max=max` | Automatically reset `memory.high` to **`max`** alongside finite `memory.max` (`28.09 GiB`) and `memory.oom.group=0`; `boot-verify` rejected tampered `memory.max=max` (`rc=1`) and passed after `boot-prepare` (`rc=0`) | **PASS** |
+| **F5: PostgreSQL TCP SYN blackhole at controller start** | `iptables OUTPUT DROP` blackholing PostgreSQL port during `cellglen-controller.service` startup (no explicit `connect_timeout` in DSN), then lifted | Failed fast in **`10.28 s`** (default `connect_timeout=10`), retried cleanly (`NRestarts=2`, `0` `start-limit-hit`), and auto-recovered in **`3.55 s`** once lifted (`GET /v2/sandboxes -> 200`) | **PASS** |
 
 <a id="v071-live-kvm"></a>
 
