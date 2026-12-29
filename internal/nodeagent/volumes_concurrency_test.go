@@ -19,7 +19,7 @@ import (
 // Stop just the node's object reads or immutable manifest writes; no database
 // or artificial admission lock is involved in the delay.
 type pausedVolumeObjects struct {
-	volumes.ObjectClient
+	*volumes.MemoryObjectClient
 	pauseRead, pauseWrite func()
 }
 
@@ -27,14 +27,14 @@ func (c *pausedVolumeObjects) GetObject(ctx context.Context, key string) (io.Rea
 	if c.pauseRead != nil && strings.HasSuffix(key, "/head.json") {
 		c.pauseRead()
 	}
-	return c.ObjectClient.GetObject(ctx, key)
+	return c.MemoryObjectClient.GetObject(ctx, key)
 }
 
 func (c *pausedVolumeObjects) PutObject(ctx context.Context, key string, body io.Reader, size int64, opts volumes.PutOptions) (volumes.ObjectInfo, error) {
 	if c.pauseWrite != nil && strings.Contains(key, "/manifests/") {
 		c.pauseWrite()
 	}
-	return c.ObjectClient.PutObject(ctx, key, body, size, opts)
+	return c.MemoryObjectClient.PutObject(ctx, key, body, size, opts)
 }
 
 func TestSlowObjectIOIsolatedPerSandbox(t *testing.T) {
@@ -43,7 +43,7 @@ func TestSlowObjectIOIsolatedPerSandbox(t *testing.T) {
 			ctx := t.Context()
 			h, base := autoPauseHarness(t, 13000, 13009)
 			e := &liveTestEngine{volumeEngine: &volumeEngine{suspensionStateEngine: base}, slots: 1}
-			objects := &pausedVolumeObjects{ObjectClient: volumes.NewMemoryObjectClient()}
+			objects := &pausedVolumeObjects{MemoryObjectClient: volumes.NewMemoryObjectClient()}
 			driver, err := volumes.NewObjectStoreDriver(volumes.ObjectStoreDriverConfig{Client: objects, ScratchDir: t.TempDir(), SkipFormat: true})
 			mustOK(t, err)
 			catalog, err := volumes.NewSQLiteStore(filepath.Join(t.TempDir(), "volumes.db"))

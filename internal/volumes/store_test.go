@@ -26,17 +26,13 @@ func openTestPostgres(t *testing.T) Store {
 	t.Helper()
 	pg := testpg.New(t)
 	dsn, err := os.ReadFile(pg.DSNFile)
-	if err != nil {
-		t.Fatal("cannot read test PostgreSQL DSN file")
-	}
+	requireOK(t, err)
 	cfg, err := pgx.ParseConfig(strings.TrimSpace(string(dsn)))
-	if err != nil {
-		t.Fatal("invalid test PostgreSQL DSN")
-	}
+	requireOK(t, err)
 	cfg.RuntimeParams["search_path"] = `"` + pg.Schema + `"`
 	db := stdlib.OpenDB(*cfg)
 	db.SetMaxOpenConns(8)
-	s, err := OpenPostgresStore(t.Context(), db)
+	s, err := OpenPostgresStore(t.Context(), db, false) // raw pgx pool, no injected default
 	requireOK(t, err)
 	t.Cleanup(func() { requireOK(t, s.Close()) })
 	return s

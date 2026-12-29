@@ -22,17 +22,19 @@ func WithMigrationTimeout(ctx context.Context) (context.Context, context.CancelF
 }
 
 // BeginMigrationTx starts a bounded, read-committed migration transaction and
-// acquires its advisory lock. The caller must commit or roll back before canceling
-// the returned context and must use it for all work in the transaction.
-func BeginMigrationTx(ctx context.Context, db *sql.DB, lockKey string) (context.Context, context.CancelFunc, *sql.Tx, error) {
-	return pgmigration.BeginMigrationTx(ctx, db, lockKey, defaultMigrateTimeout, defaultMigrateLockTimeout)
+// acquires its advisory lock. Pass the timeout provenance of db so only a
+// CellGlen-injected setting can be adjusted for the migration. The caller must
+// use the returned context for all transaction work and commit or roll back
+// before canceling it.
+func BeginMigrationTx(ctx context.Context, db *sql.DB, lockKey string, defaultStatementTimeoutInjected bool) (context.Context, context.CancelFunc, *sql.Tx, error) {
+	return pgmigration.BeginMigrationTx(ctx, db, lockKey, defaultMigrateTimeout, defaultMigrateLockTimeout, defaultStatementTimeoutInjected)
 }
 
 // Schema creation is the only schema-wide serialization point. The advisory
 // transaction lock is released before serving; it is never a dispatch or
 // controller-leadership lock. Runtime reservation locking is node-local.
-func migrate(ctx context.Context, db *sql.DB, schema string) error {
-	ctx, cancel, tx, err := BeginMigrationTx(ctx, db, "cellglen-schema:"+schema)
+func migrate(ctx context.Context, db *sql.DB, schema string, defaultStatementTimeoutInjected bool) error {
+	ctx, cancel, tx, err := BeginMigrationTx(ctx, db, "cellglen-schema:"+schema, defaultStatementTimeoutInjected)
 	if err != nil {
 		return databaseError(err)
 	}

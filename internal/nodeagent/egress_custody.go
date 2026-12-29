@@ -90,7 +90,7 @@ func (a *Agent) reconcileEgressFence(planner egressPlanner, source egressPolicyS
 		return
 	}
 	prev := a.egressAdmissionFence
-	err = a.acceptEgressCeilingWithEvidenceLocked(policy.CeilingDigest, evidence)
+	err = a.acceptEgressCeilingWithEvidenceLocked(ctx, policy.CeilingDigest, evidence)
 	next := a.egressAdmissionFence
 	a.mu.Unlock()
 	if err == nil && prev != next {
@@ -117,7 +117,7 @@ func readEgressPolicy(source egressPolicySource) *egressPolicyEvidence {
 
 // Keep the normalized declaration out of the admission fast path. Bind it to
 // the small custody record and publish both in one journal transaction.
-func (a *Agent) verifiedEgressPolicy(saved egressCustody, current string, transition bool, evidence *egressPolicyEvidence) ([]byte, error) {
+func verifiedEgressPolicy(ctx context.Context, reader *sql.DB, saved egressCustody, current string, transition bool, evidence *egressPolicyEvidence) ([]byte, error) {
 	if evidence == nil {
 		return nil, nil
 	}
@@ -127,7 +127,7 @@ func (a *Agent) verifiedEgressPolicy(saved egressCustody, current string, transi
 			return nil, nil
 		}
 		var raw []byte
-		err := a.journal.db.QueryRow("SELECT value FROM authority WHERE key='egressPolicy'").Scan(&raw)
+		err := reader.QueryRowContext(ctx, "SELECT value FROM authority WHERE key='egressPolicy'").Scan(&raw)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
@@ -151,9 +151,9 @@ func (a *Agent) verifiedEgressPolicy(saved egressCustody, current string, transi
 
 // Absent or invalid custody cannot authorize a transition with retained work.
 // A drained node can still establish its first valid record.
-func readEgressCustody(db *sql.DB) (egressCustody, error) {
+func readEgressCustody(ctx context.Context, db *sql.DB) (egressCustody, error) {
 	var raw []byte
-	err := db.QueryRow("SELECT value FROM authority WHERE key='egressCustody'").Scan(&raw)
+	err := db.QueryRowContext(ctx, "SELECT value FROM authority WHERE key='egressCustody'").Scan(&raw)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return egressCustody{}, err
 	}
@@ -182,9 +182,11 @@ func (a *Agent) setEgressAdmissionFenceLocked(reason string) {
 
 // Only a drained journal or a verified monotonic transition may adopt a new
 // ceiling. The fence never changes existing execution or replay authority.
-func (a *Agent) acceptEgressCeilingWithEvidenceLocked(current string, evidence *egressPolicyEvidence) error {
+// The caller holds mu and supplies a bounded context.
+func (a *Agent) acceptEgressCeilingWithEvidenceLocked(ctx context.Context, current string, evidence *egressPolicyEvidence) error {
 	a.egressCustodyGen++
-	saved, err := readEgressCustody(a.journal.db)
+	reader := a.journal.reader()
+	saved, err := readEgressCustody(ctx, reader)
 	if err != nil {
 		return err
 	}
@@ -193,7 +195,7 @@ func (a *Agent) acceptEgressCeilingWithEvidenceLocked(current string, evidence *
 		return nil
 	}
 	var retained bool
-	if err := a.journal.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM bindings WHERE phase NOT IN ('removed','cancelled'))
+	if err := reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bindings WHERE phase NOT IN ('removed','cancelled'))
 		OR EXISTS(SELECT 1 FROM operations WHERE phase!='done')
 		OR EXISTS(SELECT 1 FROM checkpoint_imports WHERE phase IN ('accepted','effect'))`).Scan(&retained); err != nil {
 		return err
@@ -201,7 +203,7 @@ func (a *Agent) acceptEgressCeilingWithEvidenceLocked(current string, evidence *
 	transition := retained && !saved.matches(current)
 	var policy []byte
 	if canonicalCommandDigest(current) && (!transition || saved.CeilingDigest != "") {
-		policy, err = a.verifiedEgressPolicy(saved, current, transition, evidence)
+		policy, err = verifiedEgressPolicy(ctx, reader, saved, current, transition, evidence)
 		if err != nil {
 			return err
 		}
@@ -225,21 +227,21 @@ func (a *Agent) acceptEgressCeilingWithEvidenceLocked(current string, evidence *
 	if err != nil {
 		return err
 	}
-	tx, err := a.journal.db.Begin()
+	tx, err := a.journal.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	const put = "INSERT INTO authority(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
 	if policy != nil {
-		_, err = tx.Exec(put, "egressPolicy", policy)
+		_, err = tx.ExecContext(ctx, put, "egressPolicy", policy)
 	} else if saved.PolicyDigest != "" {
-		_, err = tx.Exec("DELETE FROM authority WHERE key='egressPolicy'")
+		_, err = tx.ExecContext(ctx, "DELETE FROM authority WHERE key='egressPolicy'")
 	}
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec(put, "egressCustody", raw); err != nil {
+	if _, err = tx.ExecContext(ctx, put, "egressCustody", raw); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
@@ -288,7 +290,7 @@ func (a *Agent) loadEgressCustody(ctx context.Context) error {
 	if a.egressCustodyGen != gen || len(a.journal.admittingKeys) != 0 {
 		if err == nil && a.egressAdmissionFence == "" {
 			// The writer may be committing an unrelated admission.
-			saved, readErr := readEgressCustody(a.journal.reader())
+			saved, readErr := readEgressCustody(ctx, a.journal.reader())
 			if readErr != nil {
 				return readErr
 			}
@@ -302,5 +304,5 @@ func (a *Agent) loadEgressCustody(ctx context.Context) error {
 		a.setEgressAdmissionFenceLocked("egress_ceiling_unavailable")
 		return nil
 	}
-	return a.acceptEgressCeilingWithEvidenceLocked(policy.CeilingDigest, evidence)
+	return a.acceptEgressCeilingWithEvidenceLocked(ctx, policy.CeilingDigest, evidence)
 }

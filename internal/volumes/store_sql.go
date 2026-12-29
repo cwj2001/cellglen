@@ -256,17 +256,49 @@ func (s *sqlStore) UpdateVolumeState(ctx context.Context, id string, state Volum
 	})
 }
 
-func (s *sqlStore) DeleteVolume(ctx context.Context, id string, expected uint64) error {
-	_, err := s.changeIdle(ctx, id, expected, func(tx *sql.Tx, v *Volume) error {
-		// A caller can explicitly recreate an ID while an old node still has its lease.
-		if s.postgres && v.FenceToken > 0 {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO volume_fence(volume_id,fence_token) VALUES($1,$2)
- ON CONFLICT(volume_id) DO UPDATE SET fence_token=excluded.fence_token`, id, v.FenceToken); err != nil {
-				return err
-			}
+// An explicit ID can be deleted and recreated with the same initial revision.
+// Compare the creation identity under the same lock as the attachment check.
+func (s *sqlStore) changeProvisioningVolume(ctx context.Context, expected Volume, fn func(*sql.Tx, *Volume) error) (Volume, error) {
+	if expected.Revision == 0 {
+		return Volume{}, ErrRevisionConflict
+	}
+	return s.changeIdle(ctx, expected.ID, expected.Revision, func(tx *sql.Tx, v *Volume) error {
+		if v.State != VolumeStateAvailable || !v.CreatedAt.Equal(expected.CreatedAt) {
+			return ErrRevisionConflict
 		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM `+s.catalog+` WHERE id=$1 AND revision=$2`, id, v.Revision)
-		return checkOne(res, err, ErrRevisionConflict)
+		return fn(tx, v)
+	})
+}
+
+func (s *sqlStore) MarkDeleting(ctx context.Context, expected Volume, now time.Time) (Volume, error) {
+	return s.changeProvisioningVolume(ctx, expected, func(tx *sql.Tx, v *Volume) error {
+		v.State = VolumeStateDeleting
+		return s.saveVolume(ctx, tx, v, now)
+	})
+}
+
+func (s *sqlStore) RollbackVolumeCreate(ctx context.Context, expected Volume) error {
+	_, err := s.changeProvisioningVolume(ctx, expected, func(tx *sql.Tx, v *Volume) error {
+		return s.deleteVolume(ctx, tx, v)
 	})
 	return err
+}
+
+func (s *sqlStore) DeleteVolume(ctx context.Context, id string, expected uint64) error {
+	_, err := s.changeIdle(ctx, id, expected, func(tx *sql.Tx, v *Volume) error {
+		return s.deleteVolume(ctx, tx, v)
+	})
+	return err
+}
+
+func (s *sqlStore) deleteVolume(ctx context.Context, tx *sql.Tx, v *Volume) error {
+	// A caller can explicitly recreate an ID while an old node still has its lease.
+	if s.postgres && v.FenceToken > 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO volume_fence(volume_id,fence_token) VALUES($1,$2)
+ ON CONFLICT(volume_id) DO UPDATE SET fence_token=excluded.fence_token`, v.ID, v.FenceToken); err != nil {
+			return err
+		}
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM `+s.catalog+` WHERE id=$1 AND revision=$2`, v.ID, v.Revision)
+	return checkOne(res, err, ErrRevisionConflict)
 }

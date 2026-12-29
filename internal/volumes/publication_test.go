@@ -36,8 +36,13 @@ func (b testObjectBroker) PublishHead(ctx context.Context, id, sandbox string, t
 	return b.controller.PublishHead(ctx, b.node, id, sandbox, token, p)
 }
 
-type immutableNodeObjects struct {
+type pagedTestObjectClient interface {
 	ObjectClient
+	objectPager
+}
+
+type immutableNodeObjects struct {
+	pagedTestObjectClient
 	beforeChunk func()
 }
 
@@ -49,7 +54,7 @@ func (c immutableNodeObjects) PutObject(ctx context.Context, key string, data io
 	if chunk && c.beforeChunk != nil {
 		c.beforeChunk()
 	}
-	return c.ObjectClient.PutObject(ctx, key, data, size, opts)
+	return c.pagedTestObjectClient.PutObject(ctx, key, data, size, opts)
 }
 
 func TestBrokeredPublicationRejectsLateWriter(t *testing.T) {

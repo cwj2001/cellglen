@@ -17,14 +17,14 @@ import (
 )
 
 // The schema-scoped pool is already open. Serialize startup across replicas.
-func (c *idempotencyStore) initPostgres(ctx context.Context, db *sql.DB) error {
+func (c *idempotencyStore) initPostgres(ctx context.Context, db *sql.DB, defaultStatementTimeoutInjected bool) error {
 	ctx, stop := store.WithMigrationTimeout(ctx)
 	defer stop()
 	var schema string
 	if err := db.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
 		return err
 	}
-	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, schema+":create-idempotency")
+	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, schema+":create-idempotency", defaultStatementTimeoutInjected)
 	if err != nil {
 		return err
 	}

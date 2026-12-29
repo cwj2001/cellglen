@@ -289,8 +289,8 @@ type sweepCatalogLossClient struct {
 	disconnected func() error
 }
 
-func (c *sweepCatalogLossClient) listObjectPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
-	objects, next, err := c.MemoryObjectClient.listObjectPage(ctx, prefix, after, limit)
+func (c *sweepCatalogLossClient) ListObjectsPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
+	objects, next, err := c.MemoryObjectClient.ListObjectsPage(ctx, prefix, after, limit)
 	if err == nil {
 		err = c.disconnected()
 	}
@@ -322,7 +322,7 @@ type sweepCancelClient struct {
 	listed chan struct{}
 }
 
-func (c *sweepCancelClient) listObjectPage(ctx context.Context, _, _ string, _ int) ([]ObjectInfo, string, error) {
+func (c *sweepCancelClient) ListObjectsPage(ctx context.Context, _, _ string, _ int) ([]ObjectInfo, string, error) {
 	close(c.listed)
 	<-ctx.Done()
 	return nil, "", ctx.Err()

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -82,7 +83,7 @@ func (h *ServerHotReloader) ValidAPIKey(values []string) bool {
 }
 
 func (h *ServerHotReloader) Reload() error {
-	return h.reload(true, nil)
+	return h.reload(context.Background(), true, nil)
 }
 
 // ReloadCredentials rotates credentials, including the locally configured
@@ -91,8 +92,14 @@ func (s *Server) ReloadCredentials() error {
 	if s.cfg.hot == nil {
 		return errors.New("controller hot reload unavailable")
 	}
-	return errors.Join(s.reloadVault(), s.cfg.hot.reload(false, func(cfg Config) error {
-		return s.reloadIdentity(context.Background(), &cfg, false)
+	ctx := cmp.Or(s.wakeBaseCtx, context.Background())
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errors.Join(s.reloadVault(), s.cfg.hot.reload(ctx, false, func(cfg Config) error {
+		refreshCtx, cancel := context.WithTimeout(ctx, controllerStreamRefreshTimeout)
+		defer cancel()
+		return s.reloadIdentity(refreshCtx, &cfg, false)
 	}))
 }
 
@@ -109,66 +116,130 @@ func (s *Server) ReloadLocalConfig() error {
 	if s.cfg.hot == nil {
 		return errors.New("controller hot reload unavailable")
 	}
-	return errors.Join(s.reloadVault(), s.cfg.hot.reload(true, func(cfg Config) error {
+	ctx := cmp.Or(s.wakeBaseCtx, context.Background())
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errors.Join(s.reloadVault(), s.cfg.hot.reload(ctx, true, func(cfg Config) error {
 		remote := len(s.cfg.Nodes) != 0 || s.cfg.NodeRegistry.enabled()
 		if remote != (len(cfg.Nodes) != 0 || cfg.NodeRegistry.enabled()) {
 			return errors.New("controller topology change requires explicit publication")
 		}
 		// Stream 1 is never gated on preparing or applying Stream 2.
-		identityErr := s.refreshIdentity(context.Background(), &cfg)
-		s.policyStream.writer.Lock()
-		defer s.policyStream.writer.Unlock()
-		commit, abort, err := s.prepareControllerPolicy(controlstreams.PolicyBundle{}, &cfg, nil)
-		if err != nil {
-			return errors.Join(identityErr, err)
-		}
-		if !remote {
-			if err := s.reloadSharedFS(cfg.Worker.SharedFS); err != nil {
-				abort()
-				return errors.Join(identityErr, err)
-			}
-			s.router.mu.RLock()
-			a := s.router.byID["local"].service.(*nodeagent.Agent)
-			s.router.mu.RUnlock()
-			if err := a.ReloadEmbeddedPolicy(nodeagent.Config{EgressBroker: cfg.EgressBroker, PublicAppPorts: cfg.PublicAppPorts, MaxInstances: cfg.MaxInstances, MaxAsyncQueued: cfg.MaxAsyncQueued, MaxConcurrentGuestRequests: cfg.MaxConcurrentGuestRequests, AutoPauseRetentionSeconds: cfg.AutoPauseRetentionSeconds, SandboxMetrics: cfg.SandboxMetrics, NodeResources: cfg.NodeResources}); err != nil {
-				abort()
-				return errors.Join(identityErr, err)
-			}
-		}
-		commit()
-		return identityErr
+		refreshCtx, cancel := context.WithTimeout(ctx, controllerStreamRefreshTimeout)
+		identityErr := s.refreshIdentity(refreshCtx, &cfg)
+		cancel()
+		return errors.Join(identityErr, s.reloadLocalPolicy(ctx, &cfg, remote))
 	}))
 }
 
-func (s *Server) reloadSharedFS(cfg *sharedfs.Config) error {
-	s.router.mu.RLock()
-	n := s.router.byID["local"]
-	s.router.mu.RUnlock()
-	if n == nil {
-		return errors.New("local execution node unavailable")
-	}
-	agent, ok := n.service.(*nodeagent.Agent)
-	if !ok {
-		return errors.New("local execution agent unavailable")
-	}
-	if err := agent.ReloadSharedFS(cfg); err != nil {
+func (s *Server) reloadLocalPolicy(ctx context.Context, cfg *Config, remote bool) error {
+	writer := &s.policyStream.writer
+	writer.Lock()
+	if err := ctx.Err(); err != nil {
+		writer.Unlock()
 		return err
 	}
-	// Supersede any pre-reload observation. A later generation wins as usual.
-	if start, ok := s.router.beginObservation(n); ok {
-		info, err := agent.Info(context.Background())
-		if err != nil {
-			s.router.observationFailed(n, start)
+	prior := s.runtime.Load()
+	commit, abort, err := s.prepareControllerPolicy(controlstreams.PolicyBundle{}, cfg, nil)
+	if err != nil {
+		writer.Unlock()
+		return err
+	}
+	defer func() {
+		if abort != nil {
+			abort()
+		}
+	}()
+	if remote {
+		defer writer.Unlock()
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		s.router.recordObservation(n, info, s.cfg.ClusterID, start)
+		commit()
+		abort = nil
+		return nil
 	}
+
+	// Validate and stage policy before changing exports, but don't block
+	// Stream 2 while the embedded node pins and scans the local trees.
+	writer.Unlock()
+	agent, err := s.reloadSharedFS(ctx, cfg.Worker.SharedFS)
+	if err != nil {
+		return err
+	}
+	writer.Lock()
+	defer writer.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if prior != s.runtime.Load() {
+		// A concurrent policy installation may have replaced resources used
+		// by preparation. Never commit against that stale runtime.
+		abort()
+		commit, abort, err = s.prepareControllerPolicy(controlstreams.PolicyBundle{}, cfg, nil)
+		if err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := agent.ReloadEmbeddedPolicy(nodeagent.Config{EgressBroker: cfg.EgressBroker, PublicAppPorts: cfg.PublicAppPorts, MaxInstances: cfg.MaxInstances, MaxAsyncQueued: cfg.MaxAsyncQueued, MaxConcurrentGuestRequests: cfg.MaxConcurrentGuestRequests, AutoPauseRetentionSeconds: cfg.AutoPauseRetentionSeconds, SandboxMetrics: cfg.SandboxMetrics, NodeResources: cfg.NodeResources}); err != nil {
+		return err
+	}
+	commit()
+	abort = nil
 	return nil
 }
 
-func (h *ServerHotReloader) reload(rotateRoles bool, reloadPolicy func(Config) error) error {
+func (s *Server) reloadSharedFS(ctx context.Context, cfg *sharedfs.Config) (*nodeagent.Agent, error) {
+	s.router.mu.RLock()
+	n := s.router.byID["local"]
+	s.router.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if n == nil {
+		return nil, errors.New("local execution node unavailable")
+	}
+	agent, ok := n.service.(*nodeagent.Agent)
+	if !ok {
+		return nil, errors.New("local execution agent unavailable")
+	}
+	if err := agent.ReloadSharedFS(cfg); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Supersede any pre-reload observation. A later generation wins as usual.
+	if start, ok := s.router.beginObservation(n); ok {
+		infoCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := infoCtx.Err(); err != nil {
+			s.router.observationFailed(n, start)
+			return nil, err
+		}
+		info, err := agent.Info(infoCtx)
+		if ctxErr := infoCtx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
+		if err != nil {
+			s.router.observationFailed(n, start)
+			return nil, err
+		}
+		s.router.recordObservation(n, info, s.cfg.ClusterID, start)
+	}
+	return agent, nil
+}
+
+func (h *ServerHotReloader) reload(ctx context.Context, rotateRoles bool, reloadPolicy func(Config) error) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	data, err := core.ReadPrivateReloadFile(h.path)
 	if err != nil {
 		return errors.New("cannot read private controller configuration")
@@ -210,5 +281,5 @@ func (h *ServerHotReloader) reload(rotateRoles bool, reloadPolicy func(Config) e
 }
 
 func (h *ServerHotReloader) Watch(ctx context.Context, interval time.Duration, hup <-chan os.Signal, onError func(error)) {
-	core.WatchReload(ctx, interval, hup, h.Reload, onError)
+	core.WatchReload(ctx, interval, hup, func() error { return h.reload(ctx, true, nil) }, onError)
 }

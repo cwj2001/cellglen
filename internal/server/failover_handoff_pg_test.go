@@ -56,9 +56,10 @@ func newHandoffPGFixture(t *testing.T) *handoffPGFixture {
 	t.Helper()
 	f := &handoffPGFixture{cfg: testpg.New(t)}
 	f.timeNS.Store(time.Unix(1760000000, 987654000).UnixNano())
-	f.db = openHandoffTestDB(t, f.cfg, true)
+	db, defaultStatementTimeoutInjected := openHandoffTestDB(t, f.cfg, true)
+	f.db = db
 	var err error
-	f.catalog, err = volumes.NewPostgresStore(t.Context(), f.db)
+	f.catalog, err = volumes.NewPostgresStore(t.Context(), db, defaultStatementTimeoutInjected)
 	requireHandoffOK(t, err)
 	// Deliberately neither share the volume pool nor set search_path on the
 	// failover pool; the handoff must qualify every table in the same schema.
@@ -66,9 +67,9 @@ func newHandoffPGFixture(t *testing.T) *handoffPGFixture {
 	return f
 }
 
-func openHandoffTestDB(t *testing.T, pg testpg.Config, volumePath bool) *sql.DB {
+func openHandoffTestDB(t *testing.T, pg testpg.Config, volumePath bool) (*sql.DB, bool) {
 	t.Helper()
-	cfg, err := store.ReadPostgresConfig(pg.DSNFile)
+	cfg, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(pg.DSNFile, store.PostgresTLSStrict)
 	requireHandoffOK(t, err)
 	delete(cfg.RuntimeParams, "search_path")
 	if volumePath {
@@ -77,14 +78,15 @@ func openHandoffTestDB(t *testing.T, pg testpg.Config, volumePath bool) *sql.DB 
 	db := stdlib.OpenDB(*cfg)
 	db.SetMaxOpenConns(8)
 	t.Cleanup(func() { _ = db.Close() })
-	return db
+	return db, defaultStatementTimeoutInjected
 }
 
 func (f *handoffPGFixture) now() time.Time { return time.Unix(0, f.timeNS.Load()).UTC() }
 
 func (f *handoffPGFixture) peer(t *testing.T, clock func() time.Time) *PostgresFailoverLeaseStore {
 	t.Helper()
-	s, err := NewPostgresFailoverLeaseStore(t.Context(), openHandoffTestDB(t, f.cfg, false), f.cfg.Schema, clock)
+	db, defaultStatementTimeoutInjected := openHandoffTestDB(t, f.cfg, false)
+	s, err := NewPostgresFailoverLeaseStore(t.Context(), db, f.cfg.Schema, clock, defaultStatementTimeoutInjected)
 	requireHandoffOK(t, err)
 	return s
 }

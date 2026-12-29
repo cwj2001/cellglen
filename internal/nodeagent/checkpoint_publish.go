@@ -125,7 +125,7 @@ func (a *Agent) ensureTemplateBaseParent(ctx context.Context, exporter templateB
 	var claim *worker.DiskCacheClaim
 	var err error
 	if a.resources.DiskQuotaEnabled() {
-		claim, err = a.resources.ReserveCache(ctx, "staging-template-base:"+baseID, worker.DiskCacheStaging, a.cfg.Worker.Home, maxBytes, worker.DefaultStagingHostInodes)
+		claim, err = a.resources.ReserveCache(ctx, templateBasePrefix+baseID, worker.DiskCacheStaging, a.cfg.Worker.Home, maxBytes, worker.DefaultStagingHostInodes)
 		if err != nil {
 			return nil
 		}
@@ -262,7 +262,7 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 		pubID := "c" + digestPayload([]byte(a.cfg.ID+"\x00"+a.Incarnation()+"\x00"+key))
 		if a.resources.DiskQuotaEnabled() {
 			var reserveErr error
-			exportClaim, reserveErr = a.resources.ReserveCache(ctx, "staging-export:"+pubID, worker.DiskCacheStaging, a.cfg.Worker.Home, a.cfg.CheckpointStore.MaxArchiveBytes, worker.DefaultStagingHostInodes)
+			exportClaim, reserveErr = a.resources.ReserveCache(ctx, exportPrefix+pubID, worker.DiskCacheStaging, a.cfg.Worker.Home, a.cfg.CheckpointStore.MaxArchiveBytes, worker.DefaultStagingHostInodes)
 			if reserveErr != nil {
 				a.mu.Unlock()
 				if errors.Is(reserveErr, worker.ErrResourceUnavailable) {
@@ -318,7 +318,7 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 				}
 				if a.resources.DiskQuotaEnabled() {
 					var reserveErr error
-					exportClaim, reserveErr = a.resources.EnsureStagingCache(ctx, "staging-export:"+record.ID, a.cfg.Worker.Home, a.cfg.CheckpointStore.MaxArchiveBytes, worker.DefaultStagingHostInodes)
+					exportClaim, reserveErr = a.resources.EnsureStagingCache(ctx, exportPrefix+record.ID, a.cfg.Worker.Home, a.cfg.CheckpointStore.MaxArchiveBytes, worker.DefaultStagingHostInodes)
 					if reserveErr != nil {
 						if errors.Is(reserveErr, worker.ErrResourceUnavailable) {
 							return refused("node_capacity")
@@ -354,13 +354,13 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 				err = backend.ExportCheckpoint(ctx, snapshot, record.Captured.Evidence, record.ArchivePath)
 			}
 			if err != nil {
-				_ = a.resources.MarkCacheUnknown("staging-export:"+record.ID, a.cfg.Worker.Home, "checkpoint-export-failed")
+				_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-export-failed")
 				return pending()
 			}
 		}
 		file, e := privateFile(record.ArchivePath)
 		if e != nil {
-			_ = a.resources.MarkCacheUnknown("staging-export:"+record.ID, a.cfg.Worker.Home, "checkpoint-export-unreadable")
+			_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-export-unreadable")
 			return pending()
 		}
 		initial, e := file.Stat()
@@ -385,12 +385,12 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 				a.cleanupExportStaging(record)
 				return refused("checkpoint_too_large")
 			}
-			_ = a.resources.MarkCacheUnknown("staging-export:"+record.ID, a.cfg.Worker.Home, "checkpoint-prepare-failed")
+			_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-prepare-failed")
 			return pending()
 		}
 		file, e = privateFile(record.ArchivePath)
 		if e != nil {
-			_ = a.resources.MarkCacheUnknown("staging-export:"+record.ID, a.cfg.Worker.Home, "checkpoint-export-unreadable")
+			_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-export-unreadable")
 			return pending()
 		}
 		stat, e := file.Stat()
@@ -404,12 +404,12 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 		}
 		record.Archive, err = hashCheckpointFile(ctx, record.ArchivePath, nil)
 		if err != nil {
-			_ = a.resources.MarkCacheUnknown("staging-export:"+record.ID, a.cfg.Worker.Home, "checkpoint-hash-failed")
+			_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-hash-failed")
 			return pending()
 		}
 		archiveVerified = true
 		if !a.saveCheckpointExport(key, operationDigest, "delivery", &record) {
-			_ = a.resources.MarkCacheUnknown("staging-export:"+record.ID, a.cfg.Worker.Home, "checkpoint-delivery-stage-failed")
+			_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-delivery-stage-failed")
 			return pending()
 		}
 		phase = "delivery"
@@ -419,7 +419,7 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 	}
 	if !archiveVerified {
 		if _, err = hashCheckpointFile(ctx, record.ArchivePath, &record.Archive); err != nil {
-			_ = a.resources.MarkCacheUnknown("staging-export:"+record.ID, a.cfg.Worker.Home, "checkpoint-delivery-hash-failed")
+			_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-delivery-hash-failed")
 			return pending()
 		}
 	}
@@ -437,7 +437,7 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 		if !out.Pending {
 			a.cleanupExportStaging(record)
 		} else {
-			_ = a.resources.MarkCacheUnknown("staging-export:"+record.ID, a.cfg.Worker.Home, "checkpoint-delivery-pending")
+			_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-delivery-pending")
 		}
 		return out
 	}

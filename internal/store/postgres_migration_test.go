@@ -6,12 +6,16 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/cwj2001/cellglen/internal/store/pgmigration"
+	"github.com/cwj2001/cellglen/internal/volumes"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 )
@@ -38,7 +42,7 @@ func TestBeginMigrationTxBoundsLockWait(t *testing.T) {
 				defer stop()
 			}
 			before := time.Now()
-			txCtx, cancel, tx, err := BeginMigrationTx(ctx, db, "schema-lock")
+			txCtx, cancel, tx, err := BeginMigrationTx(ctx, db, "schema-lock", false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -117,7 +121,7 @@ func TestBeginMigrationTxRechecksDeadlineAfterConfiguringLock(t *testing.T) {
 				db := openMigrationTestDB(t, conn)
 				ctx, stop := context.WithTimeout(t.Context(), 12*time.Second)
 				defer stop()
-				_, cancel, tx, err := BeginMigrationTx(ctx, db, "schema-lock")
+				_, cancel, tx, err := BeginMigrationTx(ctx, db, "schema-lock", false)
 				if err == nil {
 					defer cancel()
 					defer tx.Rollback()
@@ -151,7 +155,7 @@ func TestMigrateCancelsDDLAtTransactionDeadline(t *testing.T) {
 		}
 	}
 	db := openMigrationTestDB(t, conn)
-	if err := migrate(ctx, db, "migration_deadline"); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+	if err := migrate(ctx, db, "migration_deadline", false); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 		t.Fatalf("DDL did not stop at the migration deadline: error %v, caller %v", err, ctx.Err())
 	}
 	if ddlDeadline.IsZero() || !ddlDeadline.Equal(conn.beginDeadline) {
@@ -248,7 +252,7 @@ func TestBeginMigrationTxRollsBackOnCancellation(t *testing.T) {
 		return errors.New("lock acquisition ignored cancellation")
 	}}
 	db := openMigrationTestDB(t, conn)
-	_, _, _, err := BeginMigrationTx(ctx, db, "schema-lock")
+	_, _, _, err := BeginMigrationTx(ctx, db, "schema-lock", false)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled migration returned %v, want context.Canceled", err)
 	}
@@ -261,9 +265,126 @@ func TestBeginMigrationTxRollsBackOnCancellation(t *testing.T) {
 	}
 }
 
+func TestMigrationStatementTimeoutUsesRemainingBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &migrationTestConn{lock: func(ctx context.Context) error {
+			time.Sleep(8 * time.Second)
+			return ctx.Err()
+		}}
+		db := openMigrationTestDB(t, conn)
+		ctx, cancel, tx, err := BeginMigrationTx(t.Context(), db, "schema-lock", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cancel()
+		defer tx.Rollback()
+		deadline, _ := ctx.Deadline()
+		if got, want := conn.statementTimeout, "27000ms"; got != want || time.Until(deadline) != 27*time.Second {
+			t.Fatalf("migration statement timeout = %q, want %q (remaining: %s)", got, want, time.Until(deadline))
+		}
+	})
+}
+
+func TestPostgresStatementTimeoutAndMigrationCoexistence(t *testing.T) {
+	for _, tc := range []struct {
+		name, direct, options string
+		want                  int64
+		injected              bool
+	}{
+		{name: "default", want: 30000, injected: true},
+		{name: "direct", direct: "45s", want: 45000},
+		{name: "options", options: "--statement-timeout=6s", want: 6000},
+		{name: "explicit zero", direct: "0", want: 0},
+		{name: "options zero", options: "-c statement_timeout=0", want: 0},
+		{name: "stricter", direct: "2s", want: 2000},
+		{name: "explicit 30s", direct: "30000", want: 30000},
+		{name: "options 30s", options: "-cstatement_timeout=30000", want: 30000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := importConfig(t)
+			raw, err := os.ReadFile(cfg.DSNFile)
+			if err != nil {
+				t.Fatal("cannot read test PostgreSQL DSN")
+			}
+			base, query, _ := strings.Cut(strings.TrimSpace(string(raw)), "?")
+			q, err := url.ParseQuery(query)
+			if err != nil {
+				t.Fatal("invalid test PostgreSQL DSN options")
+			}
+			for key := range q {
+				if strings.EqualFold(key, "statement_timeout") {
+					q.Del(key)
+				}
+			}
+			q.Del("options")
+			if tc.direct != "" {
+				q.Set("statement_timeout", tc.direct)
+			}
+			if tc.options != "" {
+				q.Set("options", tc.options)
+			}
+			cfg.DSNFile = testDSNFile(t, base+"?"+q.Encode())
+			s, err := Open(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if s.DefaultStatementTimeoutInjected() != tc.injected {
+				t.Fatal("controller store lost statement timeout provenance")
+			}
+			db := s.PostgresDB()
+			db.SetMaxOpenConns(1) // Reuse the session after transaction commit.
+			catalog, err := volumes.NewPostgresStore(t.Context(), db, s.DefaultStatementTimeoutInjected())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer catalog.Close()
+
+			const readTimeout = `SELECT setting FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'`
+			readRuntime := func() {
+				t.Helper()
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				var got int64
+				if err := db.QueryRowContext(ctx, readTimeout).Scan(&got); err != nil || got != tc.want {
+					t.Fatalf("runtime statement timeout = %dms, want %dms (error: %v)", got, tc.want, err)
+				}
+			}
+			readRuntime()
+			start := time.Now()
+			ctx, cancel, tx, err := pgmigration.BeginMigrationTx(t.Context(), db, "cellglen-test:"+cfg.Schema,
+				pgmigration.DefaultTimeout, pgmigration.DefaultLockTimeout, s.DefaultStatementTimeoutInjected())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cancel()
+			defer tx.Rollback()
+			deadline, _ := ctx.Deadline()
+			if deadline.Before(start.Add(35*time.Second)) || deadline.After(time.Now().Add(35*time.Second)) {
+				t.Fatalf("migration deadline = %s after start, want 35s", deadline.Sub(start))
+			}
+			var got int64
+			if err := tx.QueryRowContext(ctx, readTimeout).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if tc.injected {
+				if got <= tc.want || got > 35000 {
+					t.Fatalf("migration did not get the remainder of its 35s budget: %dms", got)
+				}
+			} else if got != tc.want {
+				t.Fatalf("migration overrode operator statement timeout %dms with %dms", tc.want, got)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			readRuntime()
+		})
+	}
+}
+
 func TestBeginMigrationTxPostgres(t *testing.T) {
 	cfg := importConfig(t)
-	pgCfg, err := ReadPostgresConfig(cfg.DSNFile)
+	pgCfg, defaultStatementTimeoutInjected, err := ReadPostgresConfigForMigration(cfg.DSNFile, PostgresTLSStrict)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +406,7 @@ func TestBeginMigrationTxPostgres(t *testing.T) {
 	if _, err := holder.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, lockKey); err != nil {
 		t.Fatal(err)
 	}
-	if _, stop, tx, err := BeginMigrationTx(ctx, db, lockKey); err == nil {
+	if _, stop, tx, err := BeginMigrationTx(ctx, db, lockKey, defaultStatementTimeoutInjected); err == nil {
 		_ = tx.Rollback()
 		stop()
 		t.Fatal("migration acquired a held advisory lock")
@@ -318,7 +439,7 @@ func TestBeginMigrationTxPostgres(t *testing.T) {
 		if _, err := db.ExecContext(ctx, tc.setSQL); err != nil {
 			t.Fatal(err)
 		}
-		txCtx, stop, tx, err := BeginMigrationTx(ctx, db, lockKey)
+		txCtx, stop, tx, err := BeginMigrationTx(ctx, db, lockKey, defaultStatementTimeoutInjected)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -348,14 +469,15 @@ func openMigrationTestDB(t *testing.T, conn *migrationTestConn) *sql.DB {
 }
 
 type migrationTestConn struct {
-	serverMS       int64
-	beginDeadline  time.Time
-	lockTimeout    string
-	setLockTimeout func(context.Context) error
-	lock           func(context.Context) error
-	query          func(context.Context, string) (driver.Rows, error)
-	exec           func(context.Context, string) error
-	rollback       chan struct{}
+	serverMS         int64
+	beginDeadline    time.Time
+	lockTimeout      string
+	statementTimeout string
+	setLockTimeout   func(context.Context) error
+	lock             func(context.Context) error
+	query            func(context.Context, string) (driver.Rows, error)
+	exec             func(context.Context, string) error
+	rollback         chan struct{}
 }
 
 func (c *migrationTestConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
@@ -390,7 +512,9 @@ func (c *migrationTestConn) QueryContext(ctx context.Context, query string, _ []
 }
 func (c *migrationTestConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	switch {
-	case strings.Contains(query, "set_config"):
+	case strings.Contains(query, "set_config('statement_timeout'"):
+		c.statementTimeout = args[0].Value.(string)
+	case strings.Contains(query, "set_config('lock_timeout'"):
 		c.lockTimeout = args[0].Value.(string)
 		if c.setLockTimeout != nil {
 			if err := c.setLockTimeout(ctx); err != nil {

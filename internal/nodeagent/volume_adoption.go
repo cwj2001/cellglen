@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/volumes"
@@ -293,14 +292,14 @@ func (a *Agent) preReadyAdoption(ctx context.Context, id string) (checkpointImpo
 // Called only with native absence proven, including from GC/cancellation via
 // Remove. Never downgrade an uncertain abort into a detach or non-acceptance.
 func (a *Agent) releaseStoppedVolumes(ctx context.Context, id string, mode volumeRelease) (bool, error) {
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	cleanup, cancel := a.volumeCleanupContext(ctx, mode.abort)
 	defer cancel()
 	record, aborted, err := a.preReadyAdoption(cleanup, id)
 	if err != nil || aborted {
 		return aborted, err
 	}
 	if record.ID == "" {
-		return false, a.releaseVolumeSet(ctx, id, mode)
+		return false, a.releaseVolumeSet(cleanup, id, mode)
 	}
 	return true, a.abortAdoptedVolumes(cleanup, record)
 }
@@ -311,6 +310,9 @@ func (a *Agent) abortAdoptedVolumes(ctx context.Context, record checkpointImport
 	a.mu.Unlock()
 	set, unlock := a.lockVolumes(record.TargetSID)
 	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return a.abortAdoptedVolumesLocked(ctx, record, set, manager)
 }
 

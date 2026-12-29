@@ -27,6 +27,7 @@ type objectAccess uint8
 const (
 	objectDirect  objectAccess = iota // shared barrier across direct image I/O
 	objectPublish                     // controller commits a node's prepared manifest
+	objectDelete                      // exclusive barrier for prefix deletion
 	objectSweep                       // skip locked volumes rather than wait
 )
 
@@ -57,7 +58,7 @@ func (s *PostgresStore) withObjectVolume(ctx context.Context, id string, access 
 	}()
 	lock := " FOR SHARE"
 	switch access {
-	case objectPublish:
+	case objectPublish, objectDelete:
 		lock = " FOR UPDATE"
 	case objectSweep:
 		lock = " FOR UPDATE SKIP LOCKED"
@@ -90,7 +91,7 @@ func (s *SQLiteStore) withObjectVolume(ctx context.Context, id string, access ob
 	}
 	defer f.Close()
 	mode := unix.LOCK_SH | unix.LOCK_NB
-	if access == objectSweep {
+	if access == objectSweep || access == objectDelete {
 		mode = unix.LOCK_EX | unix.LOCK_NB
 	}
 	for {
@@ -114,6 +115,9 @@ func (s *SQLiteStore) withObjectVolume(ctx context.Context, id string, access ob
 			return ctx.Err()
 		case <-timer.C:
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if access == objectPublish {
 		// Only the broker's short commit needs a SQLite write reservation:
@@ -144,8 +148,15 @@ func (s *SQLiteStore) withObjectVolume(ctx context.Context, id string, access ob
 func (m *Manager) changeObjectImage(ctx context.Context, v Volume, change func(context.Context, Volume) error) error {
 	if _, object := m.driver.(*ObjectStoreDriver); object {
 		if catalog, ok := m.store.(objectVolumeCatalog); ok {
-			return catalog.withObjectVolume(ctx, v.ID, objectDirect, func(current Volume, _ func() ([]Attachment, error)) error {
-				if current.Revision != v.Revision {
+			access := objectDirect
+			if v.State == VolumeStateDeleting {
+				access = objectDelete
+			}
+			return catalog.withObjectVolume(ctx, v.ID, access, func(current Volume, _ func() ([]Attachment, error)) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if current.Revision != v.Revision || !current.CreatedAt.Equal(v.CreatedAt) || current.State != v.State {
 					return ErrRevisionConflict
 				}
 				return change(ctx, v)
@@ -306,7 +317,7 @@ func (d *ObjectStoreDriver) SweepOrphanedObjects(ctx context.Context, authority 
 		}
 		live[chunk.BlobKey] = struct{}{}
 	}
-	client, ok := d.cfg.Client.(objectPageClient)
+	client, ok := d.cfg.Client.(objectPager)
 	if !ok {
 		return "", 0, ErrUnsupportedState
 	}
@@ -315,7 +326,7 @@ func (d *ObjectStoreDriver) SweepOrphanedObjects(ctx context.Context, authority 
 	// deduplicated old chunks. Check ahead of the head before touching any
 	// chunk page; a prefix listing page alone might not contain that manifest.
 	manifestPrefix := prefix + "manifests/"
-	pending, more, err := client.listObjectPage(ctx, manifestPrefix, head.ManifestKey, objectSweepObjects)
+	pending, more, err := client.ListObjectsPage(ctx, manifestPrefix, head.ManifestKey, objectSweepObjects)
 	if err != nil || more != "" {
 		return "", 0, err
 	}
@@ -327,7 +338,7 @@ func (d *ObjectStoreDriver) SweepOrphanedObjects(ctx context.Context, authority 
 			return "", 0, nil
 		}
 	}
-	objects, next, err := client.listObjectPage(ctx, prefix, after, objectSweepObjects)
+	objects, next, err := client.ListObjectsPage(ctx, prefix, after, objectSweepObjects)
 	if err != nil {
 		return "", 0, err
 	}

@@ -3,13 +3,16 @@ package nodeagent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/egressaudit"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/observability"
+	"golang.org/x/sys/unix"
 )
 
 func (a *Agent) closeTelemetry() error {
@@ -74,5 +77,70 @@ func (a *Agent) WriteRuntimeMetrics(ctx context.Context, w io.Writer) error {
 			return err
 		}
 	}
+	if err := a.writeSQLiteMetrics(w); err != nil {
+		return err
+	}
 	return a.writeHelperMetrics(ctx, w)
+}
+
+// Scraping must not acquire journal locks or cause SQLite to open a WAL.
+// Missing files contribute zero; unavailable or non-regular files are omitted.
+func (a *Agent) writeSQLiteMetrics(w io.Writer) error {
+	const flags = unix.O_PATH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	openRoot := func(path string) (int, error) {
+		if !filepath.IsAbs(path) {
+			return -1, unix.EINVAL
+		}
+		return unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{Flags: flags, Resolve: unix.RESOLVE_NO_SYMLINKS})
+	}
+	state, stateErr := openRoot(a.cfg.StateDir)
+	if stateErr == nil {
+		defer unix.Close(state)
+	}
+	resources, resourcesErr := openRoot(a.cfg.NodeResources.StateDir)
+	if resourcesErr == nil {
+		defer unix.Close(resources)
+	}
+	volumes, volumesErr := -1, stateErr
+	if a.ownsLocalVolumeCatalog && stateErr == nil {
+		volumes, volumesErr = unix.Openat(state, "volume-data", flags, 0)
+		if volumesErr == nil {
+			defer unix.Close(volumes)
+		}
+	}
+	files := [...]struct {
+		label, name string
+		dir         int
+		err         error
+	}{
+		{"agent", "agent.sqlite", state, stateErr},
+		{"resources", "resources.sqlite", resources, resourcesErr},
+		{"egress_audit", "egress-audit.sqlite", state, stateErr},
+		{"volumes", "volumes.sqlite", volumes, volumesErr},
+	}
+	for _, family := range [...]struct{ name, suffix, help string }{
+		{"sandbox_node_sqlite_db_bytes", "", "Local SQLite main database file size in bytes."},
+		{"sandbox_node_sqlite_wal_bytes", "-wal", "Local SQLite write-ahead log file size in bytes."},
+	} {
+		if _, err := fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n", family.name, family.help, family.name); err != nil {
+			return err
+		}
+		for _, file := range files {
+			if file.label == "volumes" && !a.ownsLocalVolumeCatalog {
+				continue
+			}
+			var st unix.Stat_t
+			err := file.err
+			if err == nil {
+				err = unix.Fstatat(file.dir, file.name+family.suffix, &st, unix.AT_SYMLINK_NOFOLLOW)
+			}
+			if err == nil && st.Mode&unix.S_IFMT != unix.S_IFREG || err != nil && !errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			if _, err := fmt.Fprintf(w, "%s{db=%q} %d\n", family.name, file.label, st.Size); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

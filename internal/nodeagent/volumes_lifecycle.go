@@ -220,7 +220,7 @@ func (a *Agent) openVolumeManager(ctx context.Context, cfg VolumeNodeConfig) err
 		case VolumeCatalogController:
 			catalog, err = newControllerVolumeStore(a)
 		case VolumeCatalogPostgres:
-			pg, err := store.ReadPostgresConfigWithPolicy(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
+			pg, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
 			if err != nil {
 				return err
 			}
@@ -231,7 +231,7 @@ func (a *Agent) openVolumeManager(ctx context.Context, cfg VolumeNodeConfig) err
 			pg.RuntimeParams["search_path"] = `"` + schema + `"`
 			db := store.OpenRotatingDB(pg, cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
 			store.ConfigurePostgresPool(db, 8, 2)
-			catalog, err = volumes.OpenPostgresStore(ctx, db)
+			catalog, err = volumes.OpenPostgresStore(ctx, db, defaultStatementTimeoutInjected)
 			if err != nil {
 				return err
 			}
@@ -430,9 +430,8 @@ func (a *Agent) reclaimAbortedVolumes(ctx context.Context, id string, set *sandb
 		if !b.detached || !b.abort {
 			continue
 		}
-		one := sandboxVolumes{manager: set.manager, bindings: set.bindings[n : n+1]}
 		if err := a.retryStartupVolumeCatalog(ctx, func(attempt context.Context) error {
-			return a.releaseBindings(attempt, &one, volumeRelease{abort: true}, nil)
+			return a.releaseBinding(attempt, set, b, volumeRelease{abort: true}, nil)
 		}); err != nil {
 			return fmt.Errorf("abort recovered volume %s: %w", b.VolumeID, err)
 		}
@@ -505,9 +504,11 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 		if err := a.recoverVolumeSlots(ctx, id, set); err != nil {
 			return fmt.Errorf("recover volume slots for %s: %w", id, err)
 		}
+		// Recover suspension pins here. Detached stages still have cleanup
+		// custody, but only the retried detach/remove decides to publish or abort.
 		for n := range set.bindings {
-			if b := &set.bindings[n]; b.pending.ManifestKey != "" {
-				if err := a.reconcileVolumeCommit(ctx, id, set, b); err != nil {
+			if b := &set.bindings[n]; !b.detached && b.pending.ManifestKey != "" {
+				if err := a.commitVolumeBinding(ctx, set, b); err != nil {
 					return fmt.Errorf("recover volume commit %s: %w", b.VolumeID, err)
 				}
 			}
@@ -633,7 +634,9 @@ func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []Vol
 			set.bindings = append(set.bindings, b)
 		}
 		if err != nil {
-			cleanup := a.releaseBindings(context.WithoutCancel(ctx), set, volumeRelease{abort: true}, nil)
+			rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			cleanup := a.releaseBindings(rollback, set, volumeRelease{abort: true}, nil)
+			cancel()
 			if cleanup == nil {
 				set.bindings = nil
 				_ = os.Remove(dir)
@@ -825,9 +828,11 @@ func (a *Agent) attachSandboxVolume(ctx context.Context, req LiveVolumeAttachReq
 		}
 		if errors.Is(err, worker.ErrLiveVolumeRollback) {
 			binding.abort = true
-			err = errors.Join(err, a.saveVolumeSlots(context.WithoutCancel(ctx), id, set))
+			rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			err = errors.Join(err, a.saveVolumeSlots(rollback, id, set))
+			cancel()
 		} else if err != nil {
-			cleanup := a.finishLiveDetach(ctx, id, set, slot, true)
+			cleanup := a.finishLiveDetach(context.WithoutCancel(ctx), id, set, slot, true)
 			if cleanup == nil || len(set.bindings) == 0 {
 				return errors.Join(err, cleanup)
 			}
@@ -881,18 +886,15 @@ func (a *Agent) detachSandboxVolume(ctx context.Context, req LiveVolumeDetachReq
 // A publication failure is retried without unmounting a second time. Keep
 // the slot reserved until the working copy and its exact fence are released.
 func (a *Agent) finishLiveDetach(ctx context.Context, id string, set *sandboxVolumes, n int, abort bool) error {
-	// Finish independently of the caller, but don't hold the sandbox lock
-	// indefinitely if the publication backend stops responding.
-	opTimeout := time.Duration(a.cfg.Worker.OperationTimeoutSeconds) * time.Second
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), max(2*opTimeout, time.Minute))
+	ctx, cancel := a.volumeCleanupContext(ctx, abort)
 	defer cancel()
 	b := &set.bindings[n]
-	b.detached, b.abort = true, abort
+	b.markDetached()
+	b.abort = abort
 	if err := a.saveVolumeSlots(ctx, id, set); err != nil {
 		return err
 	}
-	one := sandboxVolumes{manager: set.manager, bindings: set.bindings[n : n+1]}
-	if err := a.releaseBindings(ctx, &one, volumeRelease{abort: abort}, nil); err != nil {
+	if err := a.releaseBinding(ctx, set, b, volumeRelease{abort: abort}, nil); err != nil {
 		return err
 	}
 	if !abort {
@@ -979,65 +981,84 @@ type volumeRelease struct {
 	suspend, abort, preserveSuspended bool
 }
 
+// Budget the whole cleanup, independently of request cancellation but without
+// loosening its deadline. Cleanup after a fence has no publication to wait on.
+func (a *Agent) volumeCleanupContext(ctx context.Context, abort bool) (context.Context, context.CancelFunc) {
+	budget := time.Duration(a.cfg.Worker.OperationTimeoutSeconds) * time.Second
+	if !abort {
+		budget = max(2*budget, time.Minute)
+	}
+	deadline := time.Now().Add(budget)
+	if earlier, ok := ctx.Deadline(); ok && earlier.Before(deadline) {
+		deadline = earlier
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), deadline)
+}
+
 // A partially completed transition is retryable without publishing twice.
-// A fence cancels outstanding uploads even if the initiating client has gone.
+// A fence cancels outstanding S3 publication, not disposal or lease cleanup.
 func (a *Agent) releaseBindings(ctx context.Context, set *sandboxVolumes, mode volumeRelease, detached func(string)) error {
 	var result error
 	for n := range set.bindings {
-		b := &set.bindings[n]
-		if b.FenceToken == 0 || (mode.suspend || mode.preserveSuspended) && b.State == volumes.AttachmentStateSuspendedBound {
-			continue
+		if err := a.releaseBinding(ctx, set, &set.bindings[n], mode, detached); err != nil {
+			result = errors.Join(result, err)
 		}
-		var err error
-		if mode.suspend && !mode.abort && !b.detached && set.manager.IsObjectStore() {
-			err = a.commitSuspendedVolume(ctx, set, b)
-			if err != nil {
-				result = errors.Join(result, err)
-				continue
-			}
-		} else if b.staged != nil {
-			if mode.abort || a.selfFenced.Load() || b.abort || b.ReadOnly || b.State == volumes.AttachmentStateAttaching {
-				err = set.manager.AbortStage(ctx, b.staged)
-			} else {
-				publish, cancel := context.WithCancel(ctx)
-				stop := context.AfterFunc(a.volumePublishCtx, cancel)
-				err = set.manager.SyncAndRelease(publish, b.staged)
-				stop()
-				cancel()
-				if !mode.suspend && errors.Is(err, volumes.ErrStaleFenceToken) {
-					// A fenced copy can no longer be committed; complete its
-					// cleanup even if the lease was already evicted.
-					err = set.manager.AbortStage(ctx, b.staged)
-				}
-			}
-			if err != nil {
-				result = errors.Join(result, err)
-				continue
-			}
-			b.staged = nil
-		}
-		if mode.suspend && !b.detached {
-			_, _, err = set.manager.PrepareSuspend(ctx, b.VolumeID, b.SandboxID, b.FenceToken)
-			if err == nil {
-				b.State = volumes.AttachmentStateSuspendedBound
-			}
-		} else {
-			_, err = set.manager.Detach(ctx, b.VolumeID, b.SandboxID, b.FenceToken)
-			if err == nil || errors.Is(err, volumes.ErrStaleFenceToken) || errors.Is(err, volumes.ErrAttachmentNotFound) || errors.Is(err, volumes.ErrNotFound) {
-				b.FenceToken = 0
-				if detached != nil {
-					detached(b.VolumeID)
-				}
-				err = nil
-			}
-		}
-		result = errors.Join(result, err)
 	}
 	return result
 }
 
+func (a *Agent) releaseBinding(ctx context.Context, set *sandboxVolumes, b *volumeBinding, mode volumeRelease, detached func(string)) error {
+	if b.FenceToken == 0 || (mode.suspend || mode.preserveSuspended) && b.State == volumes.AttachmentStateSuspendedBound {
+		return nil
+	}
+	manager := set.manager
+	suspend := mode.suspend && !b.detached
+	var err error
+	switch {
+	case suspend && !mode.abort && manager.IsObjectStore():
+		err = a.commitVolumeBinding(ctx, set, b)
+	case mode.abort || a.selfFenced.Load() || b.abort || b.ReadOnly || b.State == volumes.AttachmentStateAttaching:
+		err = discardVolumeStage(ctx, manager, b)
+	case manager.IsObjectStore() && (b.staged != nil || b.pending.ManifestKey != ""):
+		b.markDetached()
+		err = a.commitVolumeBinding(ctx, set, b)
+		if errors.Is(err, volumes.ErrStaleFenceToken) {
+			err = discardVolumeStage(ctx, manager, b)
+		}
+	case b.staged != nil:
+		err = manager.SyncAndRelease(ctx, b.staged)
+		if !mode.suspend && errors.Is(err, volumes.ErrStaleFenceToken) {
+			err = discardVolumeStage(ctx, manager, b)
+		}
+		if err == nil {
+			b.staged = nil
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if suspend {
+		_, _, err = manager.PrepareSuspend(ctx, b.VolumeID, b.SandboxID, b.FenceToken)
+		if err == nil {
+			b.State = volumes.AttachmentStateSuspendedBound
+		}
+		return err
+	}
+	_, err = manager.Detach(ctx, b.VolumeID, b.SandboxID, b.FenceToken)
+	if err != nil && !errors.Is(err, volumes.ErrStaleFenceToken) && !errors.Is(err, volumes.ErrAttachmentNotFound) && !errors.Is(err, volumes.ErrNotFound) {
+		return err
+	}
+	b.FenceToken = 0
+	if detached != nil {
+		detached(b.VolumeID)
+	}
+	return nil
+}
+
 func (a *Agent) releaseSandboxVolumes(ctx context.Context, id string, suspend, abort bool) error {
-	return a.releaseVolumeSet(ctx, id, volumeRelease{suspend: suspend, abort: abort})
+	cleanup, cancel := a.volumeCleanupContext(ctx, abort)
+	defer cancel()
+	return a.releaseVolumeSet(cleanup, id, volumeRelease{suspend: suspend, abort: abort})
 }
 
 func (a *Agent) releaseVolatileBootVolumes(ctx context.Context, id string) error {
@@ -1051,20 +1072,24 @@ func (a *Agent) releaseVolumeSet(ctx context.Context, id string, mode volumeRele
 	}
 	set, unlock := a.lockVolumes(id)
 	defer unlock()
-	return a.releaseVolumeSetLocked(ctx, id, set, mode)
+	return a.finishVolumeSetCleanup(ctx, id, set, mode)
 }
 
 func (a *Agent) releaseVolumeSetLocked(ctx context.Context, id string, set *sandboxVolumes, mode volumeRelease) error {
+	cleanup, cancel := a.volumeCleanupContext(ctx, mode.abort)
+	defer cancel()
+	return a.finishVolumeSetCleanup(cleanup, id, set, mode)
+}
+
+// The caller holds the volume lock and supplies the original cleanup budget.
+func (a *Agent) finishVolumeSetCleanup(cleanup context.Context, id string, set *sandboxVolumes, mode volumeRelease) error {
 	if len(set.bindings) == 0 && !set.cleanupPending {
 		return nil
 	}
-	detached := func(volumeID string) { a.emitVolumeEvent(observability.EventVolumeDetached, id, volumeID) }
-	cleanup := context.WithoutCancel(ctx)
-	if deadline, ok := ctx.Deadline(); ok && mode.abort {
-		var cancel context.CancelFunc
-		cleanup, cancel = context.WithDeadline(cleanup, deadline)
-		defer cancel()
+	if err := cleanup.Err(); err != nil {
+		return err
 	}
+	detached := func(volumeID string) { a.emitVolumeEvent(observability.EventVolumeDetached, id, volumeID) }
 	if len(set.bindings) != 0 {
 		err := a.releaseBindings(cleanup, set, mode, detached)
 		a.scheduleVolumeRenewal(id, set)
@@ -1144,7 +1169,9 @@ func (a *Agent) resumeVolumes(ctx context.Context, id string) (context.Context, 
 	for n := range set.bindings {
 		b := &set.bindings[n]
 		if err := a.stageResumedVolume(ctx, set.manager, b, b.committed, dir); err != nil {
-			cleanup := a.releaseBindings(context.WithoutCancel(ctx), set, volumeRelease{suspend: true, abort: true}, nil)
+			rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			cleanup := a.releaseBindings(rollback, set, volumeRelease{suspend: true, abort: true}, nil)
+			cancel()
 			a.scheduleVolumeRenewal(id, set)
 			if cleanup == nil {
 				cleanup = a.releaseVolumeQuota(id)

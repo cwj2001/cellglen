@@ -584,7 +584,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		if err != nil {
 			return refused("egress_ceiling_unavailable")
 		}
-		if err = a.acceptCheckpointImport(record, operationDigest, tpl, adoptPin, ceilingGen, current.CeilingDigest); err != nil {
+		if err = a.acceptCheckpointImport(ctx, record, operationDigest, tpl, adoptPin, ceilingGen, current.CeilingDigest); err != nil {
 			if errors.Is(err, errCheckpointCeilingChanged) {
 				return refused("egress_ceiling_unavailable")
 			}
@@ -691,7 +691,7 @@ func (a *Agent) stageCheckpointImport(ctx context.Context, backend checkpointBac
 	}
 	if a.resources.DiskQuotaEnabled() {
 		var reserveErr error
-		downloadClaim, reserveErr = a.resources.ReserveCache(ctx, "staging-download:"+artifactID, worker.DiskCacheStaging, a.cfg.Worker.Home, reserveBytes, worker.DefaultStagingHostInodes)
+		downloadClaim, reserveErr = a.resources.ReserveCache(ctx, downloadPrefix+artifactID, worker.DiskCacheStaging, a.cfg.Worker.Home, reserveBytes, worker.DefaultStagingHostInodes)
 		if reserveErr != nil {
 			_ = os.Remove(downloadDir)
 			if errors.Is(reserveErr, worker.ErrResourceUnavailable) {
@@ -796,7 +796,7 @@ func (a *Agent) stageCheckpointImport(ctx context.Context, backend checkpointBac
 
 var errCheckpointCeilingChanged = errors.New("checkpoint egress ceiling changed during download")
 
-func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, selected TemplateInfo, adoptPin bool, ceilingGen uint64, ceilingDigest string) error {
+func (a *Agent) acceptCheckpointImport(ctx context.Context, record checkpointImport, digest string, selected TemplateInfo, adoptPin bool, ceilingGen uint64, ceilingDigest string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if current, ok := a.templateInfo(record.targetTemplate()); !ok || !current.Equal(selected) {
@@ -806,7 +806,7 @@ func (a *Agent) acceptCheckpointImport(record checkpointImport, digest string, s
 		!a.storageAdmissionAllowed(record.Snapshot.StorageBindingID) {
 		return errors.New("checkpoint admission unavailable")
 	}
-	saved, err := readEgressCustody(a.journal.db)
+	saved, err := readEgressCustody(ctx, a.journal.db)
 	if err != nil {
 		return err
 	}

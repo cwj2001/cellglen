@@ -114,11 +114,6 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 	if err != nil {
 		return nil, fmt.Errorf("open template artifact store: %w", err)
 	}
-	if cfg.WorkDir != "" {
-		if err := os.MkdirAll(cfg.WorkDir, 0700); err != nil {
-			return nil, fmt.Errorf("create template build work directory: %w", err)
-		}
-	}
 	if metadata == nil {
 		metadata = &memoryMetadata{names: make(map[string]*BuildRecord), deletingActive: make(map[string]bool)}
 	}
@@ -130,8 +125,8 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 	if cfg.WorkDir != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), metadataTimeout)
 		defer cancel()
-		if err := m.recoverBasePins(ctx, ""); err != nil {
-			return nil, fmt.Errorf("recover Firecracker base pins: %w", err)
+		if err := m.recoverWorkspaces(ctx); err != nil {
+			return nil, fmt.Errorf("recover template build workspaces: %w", err)
 		}
 	}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
@@ -302,16 +297,30 @@ func (m *Manager) build(ctx context.Context, rec *BuildRecord, logs *buildLogs) 
 			return fmt.Errorf("build and publish remote template: %w", err)
 		}
 	} else {
-		workspace, workspaceErr := os.MkdirTemp(m.cfg.WorkDir, id+"-")
+		spaces, workspaceErr := m.openWorkspaces()
+		if workspaceErr != nil {
+			return workspaceErr
+		}
+		defer spaces.Close()
+		lock, workspaceErr := openWorkspaceLock(spaces, false)
+		if workspaceErr != nil {
+			return fmt.Errorf("open manager workspace lease: %w", workspaceErr)
+		}
+		defer lock.Close()
+		if err := lockWorkspaceShared(ctx, lock); err != nil {
+			return fmt.Errorf("take manager workspace lease: %w", err)
+		}
+		staged, workspaceErr := os.MkdirTemp(bundleFDPath(spaces.Fd()), id+"-")
 		if workspaceErr != nil {
 			return fmt.Errorf("create build workspace: %w", workspaceErr)
 		}
 		defer func() {
-			if cleanupErr := os.RemoveAll(workspace); cleanupErr != nil {
+			if cleanupErr := os.RemoveAll(staged); cleanupErr != nil {
 				err = errors.Join(err, fmt.Errorf("remove build workspace: %w", cleanupErr))
 			}
 		}()
 
+		workspace := filepath.Join(m.cfg.WorkDir, managerWorkspacesDir, filepath.Base(staged))
 		req.OutDir = filepath.Join(workspace, "template")
 		artifact, buildErr := m.builder.Build(ctx, req, logf)
 		if buildErr != nil {

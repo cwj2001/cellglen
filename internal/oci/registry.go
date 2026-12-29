@@ -18,17 +18,22 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
 
-// Client can be shared by concurrent pulls. Authentication state is local
+// Client can be shared by concurrent pulls. Challenge state is local
 // to each resolution, and all connections bypass environment proxies.
 type Client struct {
 	http, privateHTTP *http.Client
 	caHosts           map[string]bool
-	credentials       map[string]credentials
 	limits            Limits
+
+	credentialsFile string
+	credentialsMu   sync.Mutex
+	credentialsStat os.FileInfo
+	credentials     map[string]credentials
 }
 
 func (l Limits) withDefaults(base Limits) (Limits, error) {
@@ -54,9 +59,9 @@ func NewClient(opts Options) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{limits: limits}
-	if opts.CredentialsFile != "" {
-		c.credentials, err = loadCredentials(opts.CredentialsFile)
+	c := &Client{limits: limits, credentialsFile: opts.CredentialsFile}
+	if c.credentialsFile != "" {
+		c.credentials, c.credentialsStat, err = loadCredentials(c.credentialsFile)
 		if err != nil {
 			return nil, err
 		}

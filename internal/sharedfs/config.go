@@ -119,10 +119,16 @@ type export struct {
 	cfg   ExportConfig
 	root  int
 	quota *QuotaTracker
-	refs  int // Sandbox grants, guarded by Manager.mu.
+	refs  int // Sandbox grants and temporary reload pins, guarded by Manager.mu.
 
 	// Positional I/O is shared by streams but never runs under quota.mu.
 	pread, pwrite func(int, []byte, int64) (int, error)
+}
+
+func (e *export) initQuota() {
+	if e.quota == nil {
+		e.quota = &QuotaTracker{maxBytes: e.cfg.MaxBytes, maxInodes: e.cfg.MaxInodes, external: e.cfg.QuotaMode == "external"}
+	}
 }
 
 type grant struct {
@@ -137,10 +143,12 @@ type grant struct {
 // A Manager pins the operator's exports. All sandboxes granted the same
 // export share its quota and namespace lock.
 type Manager struct {
+	reloadMu sync.Mutex // Always acquired before mu, never while holding mu.
 	mu       sync.Mutex
 	exports  map[string]*export       // nil when disabled
-	pinned   map[ExportConfig]*export // current exports and retired ones with grants
+	pinned   map[ExportConfig]*export // current exports and retired ones with refs
 	servers  map[string]*Server
+	writeGen uint64 // Writable grant starts and finishes, guarded by mu.
 	closed   bool
 	once     sync.Once
 	closeErr error
@@ -161,55 +169,114 @@ func NewManager(cfg Config) (*Manager, error) {
 // conflicting grants to close, except that a new read-only view of the same
 // tree can share the live writable export's accounting.
 func (m *Manager) Reload(cfg Config) error {
+	return m.reload(cfg, pinExport)
+}
+
+func (m *Manager) reload(cfg Config, prepare func(ExportConfig) (*export, error)) (err error) {
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return net.ErrClosed
+	}
+	if !cfg.Enabled {
+		m.replaceExportsLocked(nil)
+		m.mu.Unlock()
+		return nil
+	}
+	startWriteGen := m.writeGen
+	next := make(map[string]*export, len(cfg.Exports))
+	var tempPinned []*export
+	for _, c := range cfg.Exports {
+		if e := m.pinned[c.withDefaults()]; e != nil {
+			e.refs++
+			tempPinned = append(tempPinned, e)
+			next[c.Name] = e
+		}
+	}
+	m.mu.Unlock()
+
+	var staged []*export
+	defer func() {
+		if err != nil {
+			for _, e := range staged {
+				if closeErr := e.close(); closeErr != nil {
+					err = errors.Join(err, closeErr)
+				}
+			}
+		}
+		if len(tempPinned) != 0 {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			for _, e := range tempPinned {
+				e.refs--
+				if closeErr := m.closeUnusedLocked(e); closeErr != nil {
+					m.closeErr = errors.Join(m.closeErr, closeErr)
+				}
+			}
+		}
+	}()
+
+	needsStableScan := false
+	for _, c := range cfg.Exports {
+		if next[c.Name] != nil {
+			continue
+		}
+		e, err := prepare(c.withDefaults())
+		if err != nil {
+			return fmt.Errorf("sharedfs export %q: %w", c.Name, err)
+		}
+		staged = append(staged, e)
+		needsStableScan = needsStableScan || !e.cfg.ReadOnly && !e.quota.external
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return net.ErrClosed
 	}
-	if !cfg.Enabled {
-		m.replaceExportsLocked(nil)
+	if needsStableScan && m.writeGen != startWriteGen {
+		return fmt.Errorf("sharedfs writable grants changed during reload: %w", syscall.EBUSY)
+	}
+	// Admission and teardown can change which old pins still have grants.
+	// Host renames can make them overlap even with a reused pin.
+	checkRetiringOverlaps := func(e *export) error {
+		for _, other := range m.pinned {
+			if other.refs != 0 && next[other.cfg.Name] != other {
+				if err := e.checkOverlap(other, true); err != nil {
+					return fmt.Errorf("sharedfs export %q: %w", e.cfg.Name, err)
+				}
+			}
+		}
 		return nil
 	}
-
-	next := make(map[string]*export, len(cfg.Exports))
-	for _, c := range cfg.Exports {
-		if e := m.pinned[c.withDefaults()]; e != nil {
-			next[c.Name] = e
-		}
-	}
-	for _, c := range cfg.Exports {
-		if next[c.Name] != nil {
-			continue
-		}
-		e, err := pinExport(c.withDefaults(), func(e *export) error {
-			// Check both the proposed generation and any other live grants.
-			for _, other := range next {
-				if err := e.checkOverlap(other, false); err != nil {
-					return err
-				}
-			}
-			for _, other := range m.pinned {
-				if other.refs != 0 && next[other.cfg.Name] != other {
-					if err := e.checkOverlap(other, true); err != nil {
-						return err
-					}
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			err = fmt.Errorf("sharedfs export %q: %w", c.Name, err)
-			for _, staged := range next {
-				if m.pinned[staged.cfg] == nil {
-					err = errors.Join(err, staged.close())
-				}
-			}
+	for i, e := range tempPinned {
+		if err := checkRetiringOverlaps(e); err != nil {
 			return err
 		}
-		next[c.Name] = e
+		// Reused roots can also overlap each other after a host rename.
+		for _, other := range tempPinned[:i] {
+			if err := e.checkOverlap(other, false); err != nil {
+				return fmt.Errorf("sharedfs export %q: %w", e.cfg.Name, err)
+			}
+		}
+	}
+	for _, e := range staged {
+		for _, other := range next {
+			if err := e.checkOverlap(other, false); err != nil {
+				return fmt.Errorf("sharedfs export %q: %w", e.cfg.Name, err)
+			}
+		}
+		if err := checkRetiringOverlaps(e); err != nil {
+			return err
+		}
+		e.initQuota()
+		next[e.cfg.Name] = e
 	}
 	m.replaceExportsLocked(next)
 	return nil
@@ -249,6 +316,9 @@ func (m *Manager) removeServerLocked(s *Server) error {
 			err = errors.Join(err, closeErr)
 		}
 		g.refs--
+		if !g.readOnly {
+			m.writeGen++
+		}
 		if closeErr := m.closeUnusedLocked(g.export); closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
@@ -413,6 +483,9 @@ func (m *Manager) newServerLocked(id string, specs []firecracker.SharedDirMountS
 		}
 		g.sandboxID = s.id
 		e.refs++
+		if !g.readOnly {
+			m.writeGen++
+		}
 		s.grants[spec.GrantKey()] = g
 	}
 	if m.servers == nil {
@@ -504,10 +577,17 @@ func (m *Manager) Close() error {
 		m.closed = true
 		m.replaceExportsLocked(nil)
 		m.mu.Unlock()
+		var closeErr error
 		for _, s := range servers {
 			if err := s.Close(); err != nil {
-				m.closeErr = errors.Join(m.closeErr, err)
+				closeErr = errors.Join(closeErr, err)
 			}
+		}
+		// Reload can still own temporary references and uncommitted pins.
+		m.reloadMu.Lock()
+		m.reloadMu.Unlock()
+		if closeErr != nil {
+			m.closeErr = errors.Join(m.closeErr, closeErr)
 		}
 	})
 	return m.closeErr

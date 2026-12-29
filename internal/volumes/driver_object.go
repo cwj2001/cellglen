@@ -10,10 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -199,41 +201,84 @@ func (d *ObjectStoreDriver) readManifest(ctx context.Context, head VolumeHead) (
 }
 
 func (d *ObjectStoreDriver) Provision(ctx context.Context, v Volume) error {
+	_, err := d.provision(ctx, v, nil)
+	return err
+}
+
+// A conditional conflict without readable evidence grants no deletion rights.
+var errUnverifiedProvision = errors.New("initial volume publication ownership unverified")
+
+// Record actual attempts across the parallel chunk uploaders as well as the
+// manifest and head writes. An error from a started PUT never proves absence.
+type provisioningObjects struct {
+	ObjectClient
+	putStarted atomic.Bool
+}
+
+func (c *provisioningObjects) PutObject(ctx context.Context, key string, body io.Reader, size int64, opts PutOptions) (ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return ObjectInfo{}, err
+	}
+	c.putStarted.Store(true)
+	return c.ObjectClient.PutObject(ctx, key, body, size, opts)
+}
+
+func (d *ObjectStoreDriver) provision(ctx context.Context, v Volume, attempted *ObjectManifestRef) (bool, error) {
 	size, err := imageSize(v)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, err := d.cfg.Client.StatObject(ctx, d.prefix(v.ID)+"head.json"); err == nil {
-		return ErrAlreadyExists
+		return false, ErrAlreadyExists
 	} else if !errors.Is(err, ErrNotFound) {
-		return err
+		return false, err
 	}
 	dir, err := openHostDir(d.cfg.ScratchDir, false)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer dir.Close()
 	image, err := tempFile(dir)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer discardTemp(dir, image)
 	if err := formatImage(ctx, image, size, d.cfg.SkipFormat, d.cfg.MkfsBinary); err != nil {
-		return err
+		return false, err
 	}
+	writes := &provisioningObjects{ObjectClient: d.cfg.Client}
+	provisioner := *d
+	provisioner.cfg.Client = writes
 	m := VolumeManifest{Version: 1, VolumeID: v.ID, Generation: 1, SizeBytes: size, ChunkSize: d.cfg.ChunkSize}
-	publication, err := d.preparePublication(ctx, image, m, nil)
+	publication, err := provisioner.preparePublication(ctx, image, m, nil)
 	if err != nil {
-		return err
+		return writes.putStarted.Load(), err
 	}
-	err = d.putManifest(ctx, publication)
-	if err == nil {
-		err = d.putHead(ctx, publication.head, "")
+	if err := provisioner.putManifest(ctx, publication, false); err != nil {
+		if errors.Is(err, ErrPreconditionFailed) {
+			// Chunks may have been written, but they do not give us
+			// authority to delete a prefix with a conflicting manifest.
+			return false, ErrAlreadyExists
+		}
+		return writes.putStarted.Load(), err
 	}
+	if attempted != nil {
+		*attempted = publication.head.objectRef()
+	}
+	err = provisioner.putHead(ctx, publication.head, "")
 	if errors.Is(err, ErrPreconditionFailed) {
-		return ErrAlreadyExists
+		// An SDK retry after a lost reply can conflict with our own PUT.
+		current, _, readErr := d.readHead(ctx, v.ID)
+		if readErr != nil {
+			return true, errors.Join(errUnverifiedProvision, readErr)
+		}
+		if current.objectRef() == publication.head.objectRef() {
+			return true, nil
+		}
+		// Without a match we cannot take deletion custody of the prefix.
+		return false, ErrAlreadyExists
 	}
-	return err
+	return writes.putStarted.Load(), err
 }
 
 func (d *ObjectStoreDriver) Stage(ctx context.Context, v Volume, token uint64, targetDir string) (*StagedVolume, error) {
@@ -511,6 +556,9 @@ func (d *ObjectStoreDriver) commitStage(ctx context.Context, staged *StagedVolum
 	h := staged.stage
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return ObjectManifestRef{}, err
+	}
 	if h.file == nil {
 		return ObjectManifestRef{}, ErrUnsupportedState
 	}
@@ -562,7 +610,7 @@ func (d *ObjectStoreDriver) publishStage(ctx context.Context, h *workingImage, o
 			return ObjectManifestRef{}, err
 		}
 	}
-	err = d.putManifest(ctx, h.pending)
+	err = d.putManifest(ctx, h.pending, true)
 	ref := h.pending.head.objectRef()
 	if err == nil {
 		if onPrepared != nil {
@@ -602,13 +650,10 @@ type chunkUpload struct {
 
 func (d *ObjectStoreDriver) uploadChunk(ctx context.Context, prefix, digest string, u *chunkUpload) (ChunkDescriptor, error) {
 	key := prefix + "chunks/" + digest + ".zst"
-	info, err := d.cfg.Client.StatObject(ctx, key)
-	if errors.Is(err, ErrNotFound) {
-		u.compressed = d.encoder.EncodeAll(u.raw, u.compressed[:0])
-		info, err = d.cfg.Client.PutObject(ctx, key, bytes.NewReader(u.compressed), int64(len(u.compressed)), PutOptions{ContentType: "application/zstd", IfNoneMatch: "*"})
-		if errors.Is(err, ErrPreconditionFailed) {
-			info, err = d.cfg.Client.StatObject(ctx, key)
-		}
+	u.compressed = d.encoder.EncodeAll(u.raw, u.compressed[:0])
+	info, err := d.cfg.Client.PutObject(ctx, key, bytes.NewReader(u.compressed), int64(len(u.compressed)), PutOptions{ContentType: "application/zstd", IfNoneMatch: "*"})
+	if errors.Is(err, ErrPreconditionFailed) {
+		info, err = d.cfg.Client.StatObject(ctx, key)
 	}
 	if err != nil {
 		return ChunkDescriptor{}, err
@@ -618,7 +663,7 @@ func (d *ObjectStoreDriver) uploadChunk(ctx context.Context, prefix, digest stri
 
 // preparePublication uploads immutable chunks and builds one publication
 // attempt. Keep the exact manifest for retry if its PUT result is uncertain.
-func (d *ObjectStoreDriver) preparePublication(ctx context.Context, f *os.File, m VolumeManifest, known map[string]ChunkDescriptor) (*objectPublication, error) {
+func (d *ObjectStoreDriver) preparePublication(ctx context.Context, f imageReader, m VolumeManifest, known map[string]ChunkDescriptor) (*objectPublication, error) {
 	prefix := d.prefix(m.VolumeID)
 	m.Chunks = make([]ChunkDescriptor, 0, len(known))
 	var mu sync.Mutex
@@ -691,7 +736,7 @@ func (d *ObjectStoreDriver) preparePublication(ctx context.Context, f *os.File, 
 	return &objectPublication{head: head, manifest: data}, nil
 }
 
-func (d *ObjectStoreDriver) putManifest(ctx context.Context, p *objectPublication) error {
+func (d *ObjectStoreDriver) putManifest(ctx context.Context, p *objectPublication, allowPreviousPreparation bool) error {
 	if p.manifest == nil {
 		return nil
 	}
@@ -708,9 +753,15 @@ func (d *ObjectStoreDriver) putManifest(ctx context.Context, p *objectPublicatio
 		}
 		existing, _, readErr := d.get(ctx, key, limit)
 		if readErr != nil {
-			return errors.Join(err, readErr)
+			if !allowPreviousPreparation {
+				return errors.Join(errUnverifiedProvision, readErr)
+			}
+			return readErr
 		}
 		if !bytes.Equal(existing, p.manifest) {
+			if !allowPreviousPreparation {
+				return err
+			}
 			// After a crash the same immutable image has a new preparation
 			// time. Rebuild with the stored time, requiring every other byte
 			// (including parent, chunk descriptors and hashes) to match.
@@ -756,21 +807,61 @@ func (d *ObjectStoreDriver) Delete(ctx context.Context, v Volume) error {
 		return err
 	}
 	prefix := d.prefix(v.ID)
-	// Remove the CAS target first. A writer racing the sweep cannot republish it.
-	if err := d.cfg.Client.DeleteObject(ctx, prefix+"head.json"); err != nil && !errors.Is(err, ErrNotFound) {
+	// Remove the CAS target first. An old writer cannot replace that head.
+	if err := d.deleteObject(ctx, prefix+"head.json"); err != nil {
 		return err
 	}
-	objects, err := d.cfg.Client.ListObjects(ctx, prefix)
-	if err != nil {
-		return err
-	}
-	for _, obj := range objects {
-		if !strings.HasPrefix(obj.Key, prefix) {
-			return ErrCorrupt
-		}
-		if err := d.cfg.Client.DeleteObject(ctx, obj.Key); err != nil && !errors.Is(err, ErrNotFound) {
+	pager, ok := d.cfg.Client.(objectPager)
+	if !ok {
+		// Compatibility for custom clients without a bounded listing.
+		objects, err := d.cfg.Client.ListObjects(ctx, prefix)
+		if err != nil {
 			return err
 		}
+		for _, obj := range objects {
+			if !strings.HasPrefix(obj.Key, prefix) {
+				return ErrCorrupt
+			}
+			if err := d.deleteObject(ctx, obj.Key); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	return nil
+	for after := ""; ; {
+		objects, next, err := pager.ListObjectsPage(ctx, prefix, after, objectSweepObjects)
+		if err != nil {
+			return err
+		}
+		last := after
+		for _, obj := range objects {
+			if !strings.HasPrefix(obj.Key, prefix) || obj.Key <= last {
+				return ErrCorrupt
+			}
+			last = obj.Key
+		}
+		if next != "" && (last == after || next != last) {
+			return ErrCorrupt
+		}
+		for _, obj := range objects {
+			if err := d.deleteObject(ctx, obj.Key); err != nil {
+				return err
+			}
+		}
+		if next == "" {
+			return nil
+		}
+		after = next
+	}
+}
+
+func (d *ObjectStoreDriver) deleteObject(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := d.cfg.Client.DeleteObject(ctx, key)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
 }

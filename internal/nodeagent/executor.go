@@ -170,7 +170,7 @@ func (a *Agent) admissionChecksLocked() *Agent {
 
 // The planning pass reads the committed WAL snapshot and fetches host evidence
 // only for a transition. Never use that evidence to undo a newer transition.
-func (a *Agent) checkAdmissionCeilingLocked(digest string, gen uint64, saved egressCustody, evidence *egressPolicyEvidence) error {
+func (a *Agent) checkAdmissionCeilingLocked(ctx context.Context, digest string, gen uint64, saved egressCustody, evidence *egressPolicyEvidence) error {
 	a.egressCustodyGen++
 	if reason := a.effectiveAdmissionFenceLocked(); reason != "" && !isRecoverableEgressFence(reason) {
 		return errors.New(reason)
@@ -179,8 +179,10 @@ func (a *Agent) checkAdmissionCeilingLocked(digest string, gen uint64, saved egr
 		if a.egressAdmissionFence != "" {
 			return errors.New("egress ceiling change during admission")
 		}
+		readCtx, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
 		var err error
-		saved, err = readEgressCustody(a.journal.reader())
+		saved, err = readEgressCustody(readCtx, a.journal.reader())
+		cancel()
 		if err != nil {
 			return err
 		}
@@ -192,7 +194,9 @@ func (a *Agent) checkAdmissionCeilingLocked(digest string, gen uint64, saved egr
 	if gen != a.egressCeilingGen || len(a.journal.admittingKeys) != 0 {
 		return errors.New("egress ceiling change during admission")
 	}
-	return a.acceptEgressCeilingWithEvidenceLocked(digest, evidence)
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+	defer cancel()
+	return a.acceptEgressCeilingWithEvidenceLocked(ctx, digest, evidence)
 }
 
 // The demoter reads the count atomically. Changes also invalidate custody
@@ -412,13 +416,7 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 				return refused("policy_version_conflict")
 			}
 		}
-		if q.Operation == "resume" {
-			run, cancel := context.WithCancel(ctx)
-			stop := context.AfterFunc(a.volumePublishCtx, cancel)
-			defer stop()
-			defer cancel()
-			ctx = run
-		}
+		// suspensionCommand acquires its own node-fenced operation.
 		return a.suspensionCommand(ctx, q)
 	}
 	if q.Operation == "updateNetwork" {
@@ -1001,7 +999,9 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 			return refused("egress_not_permitted")
 		}
 
-		savedCeiling, err := readEgressCustody(checks.journal.db)
+		custodyCtx, cancelCustody := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
+		savedCeiling, err := readEgressCustody(custodyCtx, checks.journal.db)
+		cancelCustody()
 		if err != nil {
 			return refused("egress_ceiling_unavailable")
 		}
@@ -1165,7 +1165,7 @@ func (a *Agent) executeWithOptions(ctx context.Context, q command, opts executio
 				return refused(code)
 			}
 		}
-		ceilingErr := a.checkAdmissionCeilingLocked(ceilingDigest, ceilingGen, savedCeiling, evidence)
+		ceilingErr := a.checkAdmissionCeilingLocked(ctx, ceilingDigest, ceilingGen, savedCeiling, evidence)
 		reason := a.effectiveAdmissionFenceLocked()
 		if reason == AdmissionFenceNodeFenced || reason == AdmissionFenceBootVerify {
 			a.mu.Unlock()
@@ -1917,7 +1917,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	case "removeSnapshot":
 		if imported != nil {
 			if backend, ok := a.engine.(checkpointBackend); ok {
-				err = a.proveCheckpointImportCleanup(run, backend, *imported, op.importedPhase)
+				err = a.proveCheckpointImportCleanup(run, backend, *imported, op.importedPhase, true)
 				if err == nil {
 					err = a.removeImportedCheckpointGraph(run, backend, *imported)
 				}

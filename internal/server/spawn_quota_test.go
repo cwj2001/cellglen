@@ -14,13 +14,13 @@ import (
 
 func TestSpawnQuotaStore(t *testing.T) {
 	t.Run("memory", func(t *testing.T) {
-		q := openTestSpawnQuota(t, nil)
+		q := openTestSpawnQuota(t, nil, false)
 		testSpawnQuotaContract(t, [2]SpawnQuotaStore{q, q})
 	})
 	t.Run("postgres", func(t *testing.T) {
 		pg := testpg.New(t)
-		open := func() *sql.DB {
-			conn, err := store.ReadPostgresConfig(pg.DSNFile)
+		open := func() (*sql.DB, bool) {
+			conn, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(pg.DSNFile, store.PostgresTLSStrict)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -28,19 +28,20 @@ func TestSpawnQuotaStore(t *testing.T) {
 			db := stdlib.OpenDB(*conn)
 			db.SetMaxOpenConns(8)
 			t.Cleanup(func() { db.Close() })
-			return db
+			return db, defaultStatementTimeoutInjected
 		}
-		db, peer := open(), open()
+		db, injected := open()
+		peer, peerInjected := open()
 		if _, err := db.ExecContext(t.Context(), `CREATE SCHEMA "`+pg.Schema+`"`); err != nil {
 			t.Fatal(err)
 		}
-		testSpawnQuotaContract(t, [2]SpawnQuotaStore{openTestSpawnQuota(t, db), openTestSpawnQuota(t, peer)})
+		testSpawnQuotaContract(t, [2]SpawnQuotaStore{openTestSpawnQuota(t, db, injected), openTestSpawnQuota(t, peer, peerInjected)})
 	})
 }
 
-func openTestSpawnQuota(t *testing.T, db *sql.DB) SpawnQuotaStore {
+func openTestSpawnQuota(t *testing.T, db *sql.DB, defaultStatementTimeoutInjected bool) SpawnQuotaStore {
 	t.Helper()
-	q, err := newSpawnQuotaStore(t.Context(), db)
+	q, err := newSpawnQuotaStore(t.Context(), db, defaultStatementTimeoutInjected)
 	if err != nil {
 		t.Fatal(err)
 	}

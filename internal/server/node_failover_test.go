@@ -39,6 +39,7 @@ func TestNodeFailoverConfigDurationJSON(t *testing.T) {
 		"pollInterval":"250ms",
 		"retryBaseBackoff":"1s",
 		"retryMaxBackoff":"1m",
+		"nodeListTimeout":"17s",
 		"leaseReleaseTimeout":"5s",
 		"maxConcurrentRelocations":2,
 		"fencedIncarnations":{"old-node":"old-incarnation"}
@@ -46,7 +47,7 @@ func TestNodeFailoverConfigDurationJSON(t *testing.T) {
 	want := &NodeFailoverConfig{
 		ControllerID: "controller", DeadNodeGracePeriod: 30 * time.Second, LeaseTTL: 2 * time.Minute,
 		PollInterval: 250 * time.Millisecond, RetryBaseBackoff: time.Second, RetryMaxBackoff: time.Minute,
-		LeaseReleaseTimeout: 5 * time.Second, MaxConcurrentRelocations: 2,
+		NodeListTimeout: 17 * time.Second, LeaseReleaseTimeout: 5 * time.Second, MaxConcurrentRelocations: 2,
 		FencedIncarnations: map[string]string{"old-node": "old-incarnation"},
 	}
 	if err != nil || !reflect.DeepEqual(cfg.NodeFailover, want) {
@@ -689,15 +690,20 @@ func TestNodeFailoverLeaseExpiryAndTokenValidation(t *testing.T) {
 
 type failoverLeaseProbe struct {
 	FailoverLeaseStore
-	acquireErr error
-	onRelease  func(context.Context)
+	acquireErr   error
+	afterAcquire func(context.Context)
+	onRelease    func(context.Context)
 }
 
 func (s *failoverLeaseProbe) TryAcquireRelocationLease(ctx context.Context, sandboxID, sourceNodeID, controllerID string, ttl time.Duration) (RelocationLease, bool, error) {
 	if s.acquireErr != nil {
 		return RelocationLease{}, false, s.acquireErr
 	}
-	return s.FailoverLeaseStore.TryAcquireRelocationLease(ctx, sandboxID, sourceNodeID, controllerID, ttl)
+	lease, ok, err := s.FailoverLeaseStore.TryAcquireRelocationLease(ctx, sandboxID, sourceNodeID, controllerID, ttl)
+	if ok && s.afterAcquire != nil {
+		s.afterAcquire(ctx)
+	}
+	return lease, ok, err
 }
 
 func (s *failoverLeaseProbe) ReleaseRelocationLease(ctx context.Context, lease RelocationLease) error {
@@ -731,6 +737,113 @@ func TestNodeFailoverLeaseErrorsAndBackoff(t *testing.T) {
 			t.Fatal("lease acquisition was not retried")
 		}
 	})
+}
+
+func TestNodeFailoverLateLeaseAcquisitionIsReleasedWithoutRestore(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		parent, want time.Duration
+	}{
+		{name: "default", want: 5 * time.Second},
+		{name: "shorter parent", parent: time.Second, want: time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFailoverTestCluster(1)
+				cfg := f.config("ctrl")
+				var releases int
+				cfg.Leases = &failoverLeaseProbe{FailoverLeaseStore: f.leases, afterAcquire: func(ctx context.Context) {
+					deadline, ok := ctx.Deadline()
+					if !ok || time.Until(deadline) != tc.want {
+						t.Errorf("acquire deadline = %s from now, want %s", time.Until(deadline), tc.want)
+						return
+					}
+					<-ctx.Done()
+				}, onRelease: func(ctx context.Context) {
+					releases++
+					if err := ctx.Err(); err != nil {
+						t.Errorf("late acquisition cleanup inherited cancellation: %v", err)
+					}
+				}}
+				c := newTestFailoverController(t, cfg)
+				ctx := t.Context()
+				if tc.parent != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.parent)
+					defer cancel()
+				}
+				if err := c.ReconcileOnce(ctx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("late lease acquisition: %v", err)
+				}
+				if releases != 1 || len(f.verified) != 0 || len(f.restores) != 0 || len(f.updates) != 0 {
+					t.Fatalf("late lease was used or leaked: releases=%d verifies=%d restores=%d updates=%d", releases, len(f.verified), len(f.restores), len(f.updates))
+				}
+				f.requireLeasesFree(t)
+			})
+		})
+	}
+}
+
+type failoverListingProbe struct {
+	NodeHealthObserver
+	list func(context.Context, string) ([]FailoverSandbox, error)
+}
+
+func (o failoverListingProbe) ListNodeSandboxes(ctx context.Context, id string) ([]FailoverSandbox, error) {
+	return o.list(ctx, id)
+}
+
+func TestNodeFailoverTimeoutNeverUsesIncompleteHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit time.Duration
+		err   error
+	}{
+		{name: "late nil error"},
+		{name: "late partial result", limit: 2 * time.Second, err: partialFailoverListingError{ErrAmbiguousRecoveryHead}},
+		{name: "wrapped deadline in partial result", err: partialFailoverListingError{context.DeadlineExceeded}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFailoverTestCluster(1)
+				cfg := f.config("ctrl")
+				cfg.NodeListTimeout = tc.limit
+				wantBudget := tc.limit
+				if wantBudget == 0 {
+					wantBudget = 30 * time.Second
+				}
+				older := slices.Clone(f.sandboxes)
+				f.sandboxes[0].PinnedCheckpointID = "newer-head"
+				var complete bool
+				cfg.Observer = failoverListingProbe{NodeHealthObserver: f, list: func(ctx context.Context, id string) ([]FailoverSandbox, error) {
+					if complete {
+						return f.ListNodeSandboxes(ctx, id)
+					}
+					deadline, ok := ctx.Deadline()
+					if !ok || time.Until(deadline) != wantBudget {
+						t.Errorf("list deadline = %s from now, want %s", time.Until(deadline), wantBudget)
+						return nil, errors.New("unexpected listing budget")
+					}
+					if !errors.Is(tc.err, context.DeadlineExceeded) {
+						<-ctx.Done()
+					}
+					return older, tc.err
+				}}
+				c := newTestFailoverController(t, cfg)
+				if err := c.ReconcileOnce(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("incomplete listing did not report its timeout: %v", err)
+				}
+				if len(f.verified) != 0 || len(f.restores) != 0 {
+					t.Fatal("incomplete history authorized the older checkpoint")
+				}
+				complete = true
+				reconcileFailover(t, c)
+				if len(f.restores) != 1 || f.restores[0].Sandbox.PinnedCheckpointID != "newer-head" {
+					t.Fatalf("complete retry did not recover the newer head: %+v", f.restores)
+				}
+			})
+		})
+	}
 }
 
 func TestNodeFailoverCancellationReleasesLease(t *testing.T) {
@@ -868,6 +981,7 @@ func TestNodeFailoverInvalidConfig(t *testing.T) {
 		{"retry base", func(c *NodeFailoverConfig) { c.RetryBaseBackoff = -1 }},
 		{"retry max", func(c *NodeFailoverConfig) { c.RetryMaxBackoff = -1 }},
 		{"inverted backoff", func(c *NodeFailoverConfig) { c.RetryBaseBackoff = 2 * time.Minute }},
+		{"node list timeout", func(c *NodeFailoverConfig) { c.NodeListTimeout = -1 }},
 		{"release timeout", func(c *NodeFailoverConfig) { c.LeaseReleaseTimeout = -1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

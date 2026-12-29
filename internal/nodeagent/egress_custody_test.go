@@ -183,7 +183,7 @@ func TestLiveEgressCustodyTransitions(t *testing.T) {
 			if change == "unverified digest" {
 				evidence := readEgressPolicy(e)
 				h.agent.mu.Lock()
-				err := h.agent.acceptEgressCeilingWithEvidenceLocked(strings.Repeat("f", 64), evidence)
+				err := h.agent.acceptEgressCeilingWithEvidenceLocked(t.Context(), strings.Repeat("f", 64), evidence)
 				h.agent.mu.Unlock()
 				mustOK(t, err)
 			}

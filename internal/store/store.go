@@ -31,14 +31,15 @@ type Store struct {
 	Now              func() time.Time
 	StaleTemplateTTL time.Duration
 
-	db         *sql.DB
-	owner      *os.File
-	controller string // stable identity of this exclusively locked data directory
-	local      bool
-	localMu    sync.Mutex
-	ociImports ociImportGate
-	closeOnce  sync.Once
-	closeErr   error
+	db                              *sql.DB
+	defaultStatementTimeoutInjected bool
+	owner                           *os.File
+	controller                      string // stable identity of this exclusively locked data directory
+	local                           bool
+	localMu                         sync.Mutex
+	ociImports                      ociImportGate
+	closeOnce                       sync.Once
+	closeErr                        error
 }
 
 // PostgresDB lends the schema-scoped cluster pool until Store.Close.
@@ -48,6 +49,11 @@ func (s *Store) PostgresDB() *sql.DB {
 		return nil
 	}
 	return s.db
+}
+
+// DefaultStatementTimeoutInjected reports the timeout provenance of PostgresDB.
+func (s *Store) DefaultStatementTimeoutInjected() bool {
+	return s.defaultStatementTimeoutInjected
 }
 
 func (s *Store) Close() error {

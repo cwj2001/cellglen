@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -423,6 +424,62 @@ func TestFailoverAuthoritativeHead(t *testing.T) {
 				t.Fatalf("ancestor resurfaced after transfer: %+v, %v", stale, err)
 			}
 		})
+	}
+}
+
+func TestFailoverIncompletePinScanCannotRecoverAncestor(t *testing.T) {
+	var mu sync.Mutex
+	objects := make(map[string][]byte)
+	var stall, readAncestor, blockedOnHead atomic.Bool
+	cfg := checkpointtest.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if stall.Load() && r.Method == http.MethodGet {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/manifests/a-ancestor"):
+				readAncestor.Store(true)
+			case strings.HasSuffix(r.URL.Path, "/manifests/z-head"):
+				blockedOnHead.Store(true)
+				<-r.Context().Done()
+				return
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		checkpointtest.ServeObjects(w, r, objects)
+	}))
+	store, err := checkpointstore.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newRecoveryFixture(t, store)
+	base := checkpointtest.Publish(t, store, "a-ancestor", []byte("base"), nil)
+	desc, err := store.Inspect(t.Context(), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := &checkpointstore.ParentRef{CheckpointID: base.ID, BaseArchiveSHA256: desc.ArchiveSHA256, BaseArchiveBytes: desc.ArchiveBytes}
+	head := checkpointtest.Publish(t, store, "z-head", []byte("head"), parent)
+	now := time.Now().UTC()
+	f.pin(t, base, now)
+	f.pin(t, head, now.Add(time.Second))
+	f.a.failover.cfg.NodeListTimeout = 750 * time.Millisecond
+	stall.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	err = f.a.failover.ReconcileOnce(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || !readAncestor.Load() || !blockedOnHead.Load() || f.target.contacts != 0 {
+		t.Fatalf("incomplete history: err=%v, caller=%v, ancestor read=%t, head stalled=%t, restores=%d",
+			err, ctx.Err(), readAncestor.Load(), blockedOnHead.Load(), f.target.contacts)
+	}
+	stall.Store(false)
+	f.a.failover.cfg.NodeListTimeout = 3 * time.Second
+	reconcileFailover(t, f.a.failover)
+	if f.target.creates != 1 {
+		t.Fatalf("complete scan did not recover the head: %d restores", f.target.creates)
+	}
+	for _, accepted := range f.target.accepted {
+		if accepted.receipt != head {
+			t.Fatalf("recovered %s, want %s", accepted.receipt.ID, head.ID)
+		}
 	}
 }
 

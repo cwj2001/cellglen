@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -35,15 +36,15 @@ type credentialRecord struct {
 	Password  string `json:"password"`
 }
 
-func loadCredentials(path string) (map[string]credentials, error) {
+func loadCredentials(path string) (map[string]credentials, os.FileInfo, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, errCredentials
+		return nil, nil, errCredentials
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || st.Mode() != 0o600 {
-		return nil, errCredentials
+		return nil, nil, errCredentials
 	}
 	data, err := readBounded(f, maxAuthBytes)
 	defer clear(data)
@@ -53,29 +54,55 @@ func loadCredentials(path string) (map[string]credentials, error) {
 		Registries map[string]credentialRecord `json:"registries"`
 	}
 	if err != nil || json.Unmarshal(data, &raw) != nil {
-		return nil, errCredentials
+		return nil, nil, errCredentials
 	}
 	if raw.Registries == nil {
 		raw.Registries = map[string]credentialRecord{raw.Registry: raw.credentialRecord}
 	} else if len(raw.Registries) == 0 || raw.Registry != "" || raw.credentialRecord != (credentialRecord{}) {
-		return nil, errCredentials
+		return nil, nil, errCredentials
 	}
 
 	out := make(map[string]credentials, len(raw.Registries))
 	for name, entry := range raw.Registries {
 		host, err := registryName(name)
 		if err != nil || out[host].basic != "" || entry.Username == "" || entry.Password == "" || strings.ContainsAny(entry.Username, ":\r\n\x00") {
-			return nil, errCredentials
+			return nil, nil, errCredentials
 		}
 		if entry.TokenHost != "" {
 			entry.TokenHost, err = canonicalAuthority(entry.TokenHost)
 			if err != nil {
-				return nil, errCredentials
+				return nil, nil, errCredentials
 			}
 		}
 		out[host] = credentials{tokenHost: entry.TokenHost, basic: "Basic " + base64.StdEncoding.EncodeToString([]byte(entry.Username+":"+entry.Password))}
 	}
-	return out, nil
+	return out, st, nil
+}
+
+func (c *Client) credentialsFor(ctx context.Context, registry string) credentials {
+	if c.credentialsFile == "" {
+		return credentials{}
+	}
+	c.credentialsMu.Lock()
+	st, err := os.Lstat(c.credentialsFile)
+	if last := c.credentialsStat; err == nil && (last == nil || st.Mode() != last.Mode() ||
+		st.Size() != last.Size() || !st.ModTime().Equal(last.ModTime()) || !os.SameFile(st, last)) {
+		var updated map[string]credentials
+		updated, st, err = loadCredentials(c.credentialsFile)
+		if err == nil {
+			c.credentials, c.credentialsStat = updated, st
+		}
+	}
+	if err != nil {
+		// Retry even if a repair restores the last successful file metadata.
+		c.credentialsStat = nil
+	}
+	creds := c.credentials[registry]
+	c.credentialsMu.Unlock()
+	if err != nil {
+		slog.WarnContext(ctx, "OCI registry credential reload failed; using last known good credentials")
+	}
+	return creds
 }
 
 // A pull owns its challenge state. Never cache a token across repositories,
@@ -229,7 +256,7 @@ func (s *session) authenticate(ctx context.Context, headers []string) (string, e
 	if err != nil {
 		return "", err
 	}
-	creds := s.client.credentials[s.ref.Registry]
+	creds := s.client.credentialsFor(ctx, s.ref.Registry)
 	if realm == nil {
 		if creds.basic == "" {
 			return "", fmt.Errorf("%w: registry requires Basic credentials", ErrUnauthorized)

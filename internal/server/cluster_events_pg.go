@@ -28,12 +28,12 @@ type PostgresClusterEventStore struct {
 var _ observability.ClusterEventStore = (*PostgresClusterEventStore)(nil)
 
 // NewPostgresClusterEventStore borrows db and qualifies its tables independently of search_path.
-func NewPostgresClusterEventStore(ctx context.Context, db *sql.DB, schema string) (*PostgresClusterEventStore, error) {
+func NewPostgresClusterEventStore(ctx context.Context, db *sql.DB, schema string, defaultStatementTimeoutInjected bool) (*PostgresClusterEventStore, error) {
 	schema, err := store.NormalizeSchemaName(schema)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-cluster-events:"+schema)
+	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-cluster-events:"+schema, defaultStatementTimeoutInjected)
 	if err != nil {
 		return nil, safePGClusterEventError(err)
 	}

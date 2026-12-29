@@ -278,10 +278,10 @@ func TestAgentVolumeObjectPostgresRestart(t *testing.T) {
 	h.start()
 
 	// Provision independently, using the controller's schema and object prefix.
-	conn, err := store.ReadPostgresConfig(pg.DSNFile)
+	conn, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(pg.DSNFile, store.PostgresTLSStrict)
 	mustOK(t, err)
 	conn.RuntimeParams["search_path"] = `"` + pg.Schema + `"`
-	catalog, err := volumes.OpenPostgresStore(ctx, stdlib.OpenDB(*conn))
+	catalog, err := volumes.OpenPostgresStore(ctx, stdlib.OpenDB(*conn), defaultStatementTimeoutInjected)
 	mustOK(t, err)
 	defer catalog.Close()
 	rc := h.agent.checkpoints.RangeClient().(checkpointstore.MinIORangeObjectClient)
@@ -1136,6 +1136,52 @@ func (d stalledVolumeDriver) SyncAndRelease(ctx context.Context, _ *volumes.Stag
 	return ctx.Err()
 }
 
+func TestStoppedVolumeReleaseSharesOneCleanupBudget(t *testing.T) {
+	for _, tighter := range []bool{false, true} {
+		t.Run(fmt.Sprint(tighter), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, engine := autoPauseHarness(t, 13000, 13009)
+				store, err := volumes.NewSQLiteStore(filepath.Join(t.TempDir(), "metadata.sqlite"))
+				mustOK(t, err)
+				t.Cleanup(func() { store.Close() })
+				driver, err := volumes.NewLocalDriver(volumes.LocalDriverConfig{RootDir: filepath.Join(t.TempDir(), "images"), SkipFormat: true})
+				mustOK(t, err)
+				manager, err := volumes.NewManager(volumes.ManagerConfig{Store: store, Driver: stalledVolumeDriver{driver}})
+				mustOK(t, err)
+				ctx := t.Context()
+				_, err = manager.Create(ctx, volumes.VolumeSpec{ID: "work", Name: "work", SizeMiB: 1})
+				mustOK(t, err)
+				h.cfg.Volumes = &VolumeNodeConfig{Manager: manager}
+				startSuspensionHarness(t, h, engine, true)
+				defer h.stop()
+				const id = "box"
+				drives, err := h.agent.AttachSandboxVolumes(ctx, id, []VolumeAttachmentRequest{{VolumeID: "work"}})
+				mustOK(t, err)
+				writeVolumeMarker(t, drives[0].HostPath, "retryable")
+				want := time.Minute
+				run := ctx
+				if tighter {
+					want = time.Second
+					var cancel context.CancelFunc
+					run, cancel = context.WithTimeout(ctx, want)
+					defer cancel()
+				}
+				start := time.Now()
+				adopted, err := h.agent.releaseStoppedVolumes(run, id, volumeRelease{})
+				if adopted || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != want {
+					t.Fatalf("stopped publication did not respect its cleanup budget: adopted=%t err=%v elapsed=%s", adopted, err, time.Since(start))
+				}
+				lease, err := store.GetAttachment(ctx, "work", id)
+				mustOK(t, err)
+				if lease.FenceToken != drives[0].FenceToken {
+					t.Fatalf("timeout changed lease custody: %+v", lease)
+				}
+				checkVolumeMarker(t, drives[0].HostPath, "retryable")
+			})
+		})
+	}
+}
+
 func TestLiveDetachPublicationTimeoutRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, base := autoPauseHarness(t, 13000, 13009)
@@ -1165,7 +1211,7 @@ func TestLiveDetachPublicationTimeoutRecovery(t *testing.T) {
 		short, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
 		err = h.agent.DetachSandboxVolume(short, detach)
-		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Minute {
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Second {
 			t.Fatalf("publication deadline: %v after %s", err, time.Since(start))
 		}
 		lease, err := store.GetAttachment(ctx, "work", i.ID)

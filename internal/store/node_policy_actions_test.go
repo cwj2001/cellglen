@@ -72,7 +72,7 @@ func TestNodePolicyActionSameIDConcurrentAcrossHandles(t *testing.T) {
 		t.Run(map[bool]string{false: "equal", true: "conflicting"}[conflicting], func(t *testing.T) {
 			s, cfg, n, request := policyActionFixture(t)
 			ctx := context.Background()
-			db, _, err := connectPostgres(ctx, cfg)
+			db, _, _, err := connectPostgres(ctx, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -566,7 +566,7 @@ func TestNodePolicyActionEvidenceStorageFailurePreservesCommittedDecision(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, _, err := connectPostgres(ctx, cfg)
+	db, _, _, err := connectPostgres(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

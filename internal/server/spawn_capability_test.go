@@ -190,7 +190,7 @@ func newSpawnFixture(t *testing.T) (*Server, *spawnNodeFixture) {
 	s.router.nodes()[0].service = svc
 	s.spawnKeys = &spawnCapabilityKeys{current: sha256.Sum256([]byte("fixture seed"))}
 	var err error
-	s.spawnQuota, err = newSpawnQuotaStore(t.Context(), nil)
+	s.spawnQuota, err = newSpawnQuotaStore(t.Context(), nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

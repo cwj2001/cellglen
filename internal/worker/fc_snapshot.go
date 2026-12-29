@@ -414,6 +414,14 @@ func (f *Firecracker) RemoveSnapshot(ctx context.Context, s core.Snapshot) error
 	if id != s.ID {
 		return errors.New("snapshot ID mismatch")
 	}
+	release, ok := f.tryAcquireArtifactOp(id, "remove")
+	if !ok {
+		return errArtifactBusy
+	}
+	defer release()
+	if _, err := os.Lstat(f.importStaging(id)); !os.IsNotExist(err) {
+		return errors.New("snapshot import staging remains unproven")
+	}
 	dir := filepath.Join(f.Config().Home, "snapshots", id)
 	if err := f.removeSnapshotDir(id); err != nil {
 		return err

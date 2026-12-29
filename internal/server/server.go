@@ -68,7 +68,7 @@ type sandboxGateway struct {
 	spawnKeys        *spawnCapabilityKeys
 	spawnQuota       SpawnQuotaStore
 	wakeGroup        singleflight.Group
-	wakeBaseCtx      context.Context
+	wakeBaseCtx      context.Context // server lifecycle, including wake operations and reloads
 	prewarms         prewarmTracker
 	writeGuard       controllerWriteGuard
 	metadataGuard    controllerWriteGuard
@@ -175,8 +175,9 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		}
 	}()
 	sharedPG := s.policy.db.PostgresDB()
+	defaultStatementTimeoutInjected := s.policy.db.DefaultStatementTimeoutInjected()
 	if s.spawnKeys != nil {
-		if s.spawnQuota, err = newSpawnQuotaStore(ctx, sharedPG); err != nil {
+		if s.spawnQuota, err = newSpawnQuotaStore(ctx, sharedPG, defaultStatementTimeoutInjected); err != nil {
 			return nil, fmt.Errorf("initialize spawn quotas: %w", err)
 		}
 	}
@@ -193,30 +194,32 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 			return nil, err
 		}
 	}
-	templateCtx, cancelTemplates := context.WithTimeout(ctx, store.DefaultStartupQueryTimeout)
-	err = s.initTemplateCache(templateCtx)
-	cancelTemplates()
-	if err != nil {
+	if err = withStartupQueryTimeout(ctx, s.initTemplateCache); err != nil {
 		return nil, fmt.Errorf("read managed templates: %w", err)
 	}
-	s.secrets, err = openSecretVaultWithDB(ctx, cfg, sharedPG)
-	if err != nil {
+	if err = withStartupQueryTimeout(ctx, func(queryCtx context.Context) error {
+		var err error
+		s.secrets, err = openSecretVaultWithDB(queryCtx, cfg, s.policy.db)
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	if sharedPG != nil {
-		if err = s.idempotency.initPostgres(ctx, sharedPG); err != nil {
+		if err = s.idempotency.initPostgres(ctx, sharedPG, defaultStatementTimeoutInjected); err != nil {
 			_ = s.secrets.Close()
 			return nil, fmt.Errorf("initialize create idempotency: %w", err)
 		}
 	}
-	if s.volumes, err = openVolumes(ctx, &cfg, sharedPG); err == nil {
-		err = s.configureExecution(ctx)
+	if s.volumes, err = openVolumes(ctx, &cfg, s.policy.db); err == nil {
+		err = withStartupQueryTimeout(ctx, s.configureExecution)
 	}
 	if err == nil {
 		err = s.configureNodeRegistry(ctx)
 	}
 	if err == nil && cfg.StreamSigningKeyFile != "" {
-		err = s.refreshIdentity(ctx, &cfg)
+		err = withStartupQueryTimeout(ctx, func(queryCtx context.Context) error {
+			return s.refreshIdentity(queryCtx, &cfg)
+		})
 	}
 	if err == nil {
 		s.day2, err = s.newDay2Ops(ctx)
@@ -237,7 +240,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if err == nil {
 		s.routeHandler = s.routes()
 		s.handler = s.WithHealthProbes(s.otlp.HTTPHandler(s.routeHandler, true))
-		err = s.initPolicyStream(ctx)
+		err = withStartupQueryTimeout(ctx, s.initPolicyStream)
 	}
 	var tcpListener net.Listener
 	var tcpConfig tcpTLSConfig
@@ -246,7 +249,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	}
 	loopCtx, cancel := context.WithCancel(ctx)
 	if err == nil {
-		err = s.startCheckpointGC(loopCtx, sharedPG)
+		err = s.startCheckpointGC(loopCtx)
 	}
 	if err != nil {
 		cancel()
@@ -289,6 +292,12 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	}
 	s.startNodeFailover(loopCtx)
 	return s, nil
+}
+
+func withStartupQueryTimeout(ctx context.Context, query func(context.Context) error) error {
+	queryCtx, cancel := context.WithTimeout(ctx, store.DefaultStartupQueryTimeout)
+	defer cancel()
+	return query(queryCtx)
 }
 
 func (s *Server) routes() http.Handler {

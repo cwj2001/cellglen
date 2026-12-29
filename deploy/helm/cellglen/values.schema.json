@@ -811,6 +811,7 @@
                 "pollInterval": { "$ref": "#/definitions/duration" },
                 "retryBaseBackoff": { "$ref": "#/definitions/duration" },
                 "retryMaxBackoff": { "$ref": "#/definitions/duration" },
+                "nodeListTimeout": { "$ref": "#/definitions/duration" },
                 "leaseReleaseTimeout": { "$ref": "#/definitions/duration" },
                 "fencedIncarnations": { "type": "object", "additionalProperties": { "type": "string" } }
               }

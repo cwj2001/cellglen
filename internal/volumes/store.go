@@ -14,6 +14,10 @@ type Store interface {
 	GetVolumeByName(ctx context.Context, name string) (Volume, error)
 	ListVolumes(ctx context.Context, opts ListOptions) (ListResult, error)
 	UpdateVolumeState(ctx context.Context, id string, state VolumeState, expectedRevision uint64, now time.Time) (Volume, error)
+	// MarkDeleting reserves cleanup of this exact, still-idle provisioning attempt.
+	MarkDeleting(ctx context.Context, expected Volume, now time.Time) (Volume, error)
+	// RollbackVolumeCreate removes only the exact, still-idle provisioning attempt.
+	RollbackVolumeCreate(ctx context.Context, expected Volume) error
 	DeleteVolume(ctx context.Context, id string, expectedRevision uint64) error
 
 	// CanAttach is advisory. Only AttachVolume checks and acquires atomically.

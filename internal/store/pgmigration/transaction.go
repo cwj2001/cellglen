@@ -16,20 +16,43 @@ const (
 
 // BeginMigrationTx begins a read-committed migration and acquires its advisory
 // lock. The caller must use the returned context throughout the transaction and
-// commit or roll back before canceling it.
-func BeginMigrationTx(ctx context.Context, db *sql.DB, lockKey string, timeout, lockTimeout time.Duration) (context.Context, context.CancelFunc, *sql.Tx, error) {
+// commit or roll back before canceling it. Only a CellGlen-supplied statement
+// timeout may be adjusted to match the migration budget.
+func BeginMigrationTx(ctx context.Context, db *sql.DB, lockKey string, timeout, lockTimeout time.Duration, defaultStatementTimeoutInjected bool) (context.Context, context.CancelFunc, *sql.Tx, error) {
 	txCtx, cancel := context.WithTimeout(ctx, timeout)
 	tx, err := db.BeginTx(txCtx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		cancel()
 		return nil, nil, nil, err
 	}
-	if err := lockMigrationTx(txCtx, tx, lockKey, lockTimeout); err != nil {
+	if err = txCtx.Err(); err == nil {
+		err = lockMigrationTx(txCtx, tx, lockKey, lockTimeout)
+	}
+	if err == nil {
+		err = txCtx.Err()
+	}
+	if err == nil && defaultStatementTimeoutInjected {
+		err = setMigrationStatementTimeout(txCtx, tx)
+	}
+	if err != nil {
 		_ = tx.Rollback()
 		cancel()
 		return nil, nil, nil, err
 	}
 	return txCtx, cancel, tx, nil
+}
+
+func setMigrationStatementTimeout(ctx context.Context, tx *sql.Tx) error {
+	deadline, _ := ctx.Deadline()
+	remainingMS := time.Until(deadline).Milliseconds()
+	if remainingMS < 1 {
+		return context.DeadlineExceeded
+	}
+	_, err := tx.ExecContext(ctx, `SELECT set_config('statement_timeout', $1, true)`, strconv.FormatInt(remainingMS, 10)+"ms")
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
 }
 
 func lockMigrationTx(ctx context.Context, tx *sql.Tx, lockKey string, lockTimeout time.Duration) error {

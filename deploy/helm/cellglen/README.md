@@ -391,8 +391,10 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
   `{existingSecret: registry-material, key: credentials.json}`. The Secret
   must exist in the release namespace. The chart stages each referenced key
   privately in the controller only; credentials must be a CellGlen registry
-  credentials JSON file, not a Kubernetes image-pull Secret. Restart the
-  controller after changing registry material so its OCI clients reload it.
+  credentials JSON file, not a Kubernetes image-pull Secret. OCI clients
+  reload a changed `credentialsFile` on the next authentication lookup and
+  keep the last valid credentials if a refresh fails. Restart the controller
+  or affected remote builder after changing the registry CA or file paths.
   Set `firecracker.containerRuntime: oci` for daemonless image builds. Only
   this runtime permits clearing `firecracker.source` (set `source: ""` to
   override the legacy default).

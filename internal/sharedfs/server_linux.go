@@ -38,23 +38,19 @@ func pinDir(p string) (int, error) {
 	})
 }
 
-func pinExport(c ExportConfig, check func(*export) error) (*export, error) {
+func pinExport(c ExportConfig) (*export, error) {
 	root, err := pinDir(c.HostPath)
 	if err != nil {
 		return nil, err
 	}
 	e := &export{root: root, cfg: c, pread: unix.Pread, pwrite: unix.Pwrite}
-	if err := check(e); err != nil {
-		return nil, errors.Join(err, e.close())
+	if c.ReadOnly {
+		// A read-only view can inherit a live writable ledger at commit.
+		return e, nil
 	}
-	if e.quota == nil {
-		e.quota = &QuotaTracker{maxBytes: c.MaxBytes, maxInodes: c.MaxInodes, external: c.QuotaMode == "external"}
-	}
-	if !c.ReadOnly {
-		e.quota.open = make(map[uint64]*openInode)
-		if e.quota.external {
-			return e, nil
-		}
+	e.initQuota()
+	e.quota.open = make(map[uint64]*openInode)
+	if !e.quota.external {
 		tree := grant{export: e, root: e.root}
 		if err := tree.scan(e.root, ".", "", 0, true); err != nil {
 			return nil, errors.Join(err, e.close())
@@ -118,7 +114,7 @@ func (g *grant) moveScopes(from, to string, exchange bool) {
 }
 
 func (e *export) checkOverlap(other *export, retiring bool) error {
-	if e.cfg.ReadOnly && other.cfg.ReadOnly && other.quota.open == nil && e.quota == nil {
+	if e.cfg.ReadOnly && other.cfg.ReadOnly && other.quota.open == nil && (e.quota == nil || e.quota.open == nil) {
 		return nil
 	}
 	var a, b unix.Statx_t
@@ -133,11 +129,16 @@ func (e *export) checkOverlap(other *export, retiring bool) error {
 
 	sameDevice := a.Dev_major == b.Dev_major && a.Dev_minor == b.Dev_minor
 	if sameDevice && a.Mask&b.Mask&unix.STATX_INO != 0 && a.Ino == b.Ino {
-		// A newly read-only view still holds files open on the writable
-		// tree. Share accounting until both views have released them.
-		if retiring && e.cfg.ReadOnly && other.quota.open != nil && (e.quota == nil || e.quota == other.quota) {
-			e.quota = other.quota
-			return nil
+		// A read-only view can keep files open on the writable tree.
+		// Only a new pin can adopt a ledger; a reused pin must already
+		// share it, since active streams read the quota pointer.
+		if retiring && e.cfg.ReadOnly && other.quota.open != nil {
+			if e.quota == nil {
+				e.quota = other.quota
+			}
+			if e.quota == other.quota {
+				return nil
+			}
 		}
 		return fmt.Errorf("overlaps sharedfs export %q: %w", other.cfg.Name, unix.EBUSY)
 	}

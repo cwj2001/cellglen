@@ -4,10 +4,14 @@ package sharedfs
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -179,6 +183,8 @@ func TestReloadSharesWritableAccountingAcrossDisableAndReadOnlyFlip(t *testing.T
 	_, err = reader.Write(readHandle, 0, []byte("x"))
 	wantErr(t, err, unix.EROFS)
 
+	// Reusing this pin must preserve its live writable accounting.
+	must(t, m.Reload(enabledExports(readOnly)))
 	must(t, old.Unlink("seed"))
 	must(t, old.Release(h))
 	checkRead(t, reader, readHandle, "seed")
@@ -224,6 +230,276 @@ func TestReloadRejectsOverlappingRetiredRootsAfterHostRename(t *testing.T) {
 	must(t, m.ValidateMounts(grantFor("data", true)))
 	must(t, m.StopSandbox("unconnected"))
 	must(t, m.Reload(enabledExports(ExportConfig{Name: "data", HostPath: moved + "/child"})))
+}
+
+func awaitReloadEvent(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SharedFS operation")
+		return nil
+	}
+}
+
+func runReloadOperation(fn func() error) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- fn() }()
+	return done
+}
+
+// Hold the prospective policy between the real pin/scan and commit.
+func pauseReload(t *testing.T, m *Manager, cfg Config, name string) (int, func(), <-chan error) {
+	t.Helper()
+	prepared := make(chan int, 1)
+	release := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(resume)
+	done := runReloadOperation(func() error {
+		return m.reload(cfg, func(c ExportConfig) (*export, error) {
+			e, err := pinExport(c)
+			if err == nil && c.Name == name {
+				prepared <- e.root
+				<-release
+			}
+			return e, err
+		})
+	})
+	select {
+	case fd := <-prepared:
+		return fd, resume, done
+	case err := <-done:
+		t.Fatalf("reload returned before pinning %q: %v", name, err)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for pin of %q", name)
+	}
+	return -1, nil, nil
+}
+
+func TestReloadRejectsWritableGrantChurnBeforePublishingQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		start, end bool
+	}{
+		{name: "start", start: true},
+		{name: "finish", end: true},
+		{name: "start-and-finish", start: true, end: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := ExportConfig{Name: "data", HostPath: t.TempDir(), MaxBytes: 8}
+			must(t, os.WriteFile(old.HostPath+"/seed", []byte("old"), 0600))
+			m := manager(t, old)
+			var writer *Server
+			startWriter := func() error {
+				var err error
+				writer, err = m.NewServer("writer", grantFor("data", false))
+				return err
+			}
+			if !tc.start {
+				must(t, startWriter())
+			}
+			next := old
+			next.MaxBytes = 12
+			if !tc.end {
+				// No overlap can mask failure to advance writeGen on start.
+				next.HostPath = t.TempDir()
+			}
+			staged, resume, done := pauseReload(t, m, enabledExports(next), "data")
+			if tc.start {
+				must(t, awaitReloadEvent(t, runReloadOperation(startWriter)))
+			}
+			c := pipeClient(t, writer)
+			_, err := c.Hello("data")
+			must(t, err)
+			h, err := c.Open("seed", OpenFlagRdWr)
+			must(t, err)
+			_, err = c.Write(h, 3, []byte("grow"))
+			must(t, err)
+			if tc.end {
+				must(t, awaitReloadEvent(t, runReloadOperation(func() error { return m.StopSandbox("writer") })))
+			}
+			resume()
+			wantErr(t, awaitReloadEvent(t, done), unix.EBUSY)
+			wantErr(t, unix.Fstat(staged, &unix.Stat_t{}), unix.EBADF)
+
+			current := mount(t, m, "after-abort", true)
+			h, err = current.Open("seed", OpenFlagRdOnly)
+			must(t, err)
+			checkRead(t, current, h, "oldgrow")
+			must(t, m.StopSandbox("after-abort"))
+			must(t, m.StopSandbox("writer"))
+			must(t, m.Reload(enabledExports(next)))
+			c = mount(t, m, "after-retry", false)
+			stats, err := c.Statfs()
+			must(t, err)
+			wantFree := int64(12)
+			if tc.end {
+				wantFree -= 7
+			}
+			if stats.FreeBytes != wantFree {
+				t.Fatalf("free bytes after reload = %d, want %d", stats.FreeBytes, wantFree)
+			}
+		})
+	}
+}
+
+func TestReloadChecksGrantsAdmittedWhileScanning(t *testing.T) {
+	old := ExportConfig{Name: "data", HostPath: t.TempDir()}
+	next := ExportConfig{Name: "data", HostPath: old.HostPath + "/child"}
+	must(t, os.Mkdir(next.HostPath, 0700))
+	m := manager(t, old)
+	_, resume, done := pauseReload(t, m, enabledExports(next), "data")
+	// A read-only grant keeps the old export live without changing writeGen.
+	must(t, awaitReloadEvent(t, runReloadOperation(func() error {
+		if err := m.ValidateMounts(grantFor("data", true)); err != nil {
+			return err
+		}
+		_, err := m.NewServer("late-reader", grantFor("data", true))
+		return err
+	})))
+	resume()
+	wantErr(t, awaitReloadEvent(t, done), unix.EBUSY)
+	must(t, m.StopSandbox("late-reader"))
+	must(t, m.Reload(enabledExports(next)))
+}
+
+func TestReloadKeepsReusedPinWhileLastRetiredGrantCloses(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "export")
+	must(t, os.Mkdir(root, 0700))
+	must(t, os.WriteFile(root+"/file", []byte("pinned"), 0600))
+	old := DefaultExportConfig("data", root)
+	m := manager(t, old)
+	_, err := m.NewServer("retired", grantFor("data", true))
+	must(t, err)
+	must(t, m.Reload(enabledExports(DefaultExportConfig("data", t.TempDir()))))
+
+	other := ExportConfig{Name: "other", HostPath: t.TempDir()}
+	_, resume, done := pauseReload(t, m, enabledExports(old, other), "other")
+	must(t, awaitReloadEvent(t, runReloadOperation(func() error { return m.StopSandbox("retired") })))
+	must(t, os.Rename(root, root+"-moved"))
+	must(t, os.Mkdir(root, 0700))
+	must(t, os.WriteFile(root+"/file", []byte("replacement"), 0600))
+	resume()
+	must(t, awaitReloadEvent(t, done))
+
+	c := mount(t, m, "reused", true)
+	h, err := c.Open("file", OpenFlagRdOnly)
+	must(t, err)
+	checkRead(t, c, h, "pinned")
+}
+
+func TestReloadRevalidatesReusedPinAgainstMovedRetiringRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		readOnly bool
+	}{
+		{name: "writable"},
+		{name: "independent-read-only", readOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reused := ExportConfig{Name: "data", HostPath: t.TempDir(), ReadOnly: tc.readOnly}
+			retiring := ExportConfig{Name: "data", HostPath: t.TempDir(), ReadOnly: tc.readOnly}
+			must(t, os.WriteFile(reused.HostPath+"/seed", []byte("reused"), 0600))
+			m := manager(t, reused)
+			_, err := m.NewServer("reused-reader", grantFor("data", true))
+			must(t, err)
+			must(t, m.Reload(enabledExports(retiring)))
+			_, err = m.NewServer("retiring-reader", grantFor("data", true))
+			must(t, err)
+
+			other := DefaultExportConfig("other", t.TempDir())
+			cfg := enabledExports(reused, other)
+			staged, resume, done := pauseReload(t, m, cfg, "other")
+			// Configured paths stay disjoint, but the reused fd is now
+			// above the retiring grant's fd.
+			must(t, os.Rename(retiring.HostPath, reused.HostPath+"/moved"))
+			resume()
+			err = awaitReloadEvent(t, done)
+			if tc.readOnly {
+				must(t, err)
+			} else {
+				wantErr(t, err, unix.EBUSY)
+				wantErr(t, unix.Fstat(staged, &unix.Stat_t{}), unix.EBADF)
+				wantErr(t, m.ValidateMounts(grantFor("other", true)), unix.EACCES)
+				must(t, m.StopSandbox("retiring-reader"))
+				must(t, m.Reload(cfg))
+			}
+
+			c := mount(t, m, "after-reload", true)
+			h, err := c.Open("seed", OpenFlagRdOnly)
+			must(t, err)
+			checkRead(t, c, h, "reused")
+		})
+	}
+}
+
+func TestReloadRevalidatesOverlapsBetweenReusedPins(t *testing.T) {
+	data := ExportConfig{Name: "data", HostPath: t.TempDir()}
+	other := DefaultExportConfig("other", t.TempDir())
+	must(t, os.WriteFile(filepath.Join(data.HostPath, "seed"), []byte("reused"), 0600))
+	m := manager(t, data, other)
+	cfg := enabledExports(data, other)
+
+	// Both configs are unchanged; only the pinned roots now overlap.
+	moved := filepath.Join(other.HostPath, "moved")
+	must(t, os.Rename(data.HostPath, moved))
+	wantErr(t, m.Reload(cfg), unix.EBUSY)
+
+	must(t, os.Rename(moved, data.HostPath))
+	must(t, m.Reload(cfg))
+	c := mount(t, m, "after-restore", true)
+	h, err := c.Open("seed", OpenFlagRdOnly)
+	must(t, err)
+	checkRead(t, c, h, "reused")
+}
+
+func TestCloseJoinsReloadAfterDrainingServers(t *testing.T) {
+	old := DefaultExportConfig("data", t.TempDir())
+	m := manager(t, old)
+	active, err := m.NewServer("active", grantFor("data", true))
+	must(t, err)
+	c := pipeClient(t, active)
+	_, err = c.Hello("data")
+	must(t, err)
+	reused := active.grants["data"].root
+
+	next := ExportConfig{Name: "other", HostPath: t.TempDir()}
+	staged, resume, done := pauseReload(t, m, enabledExports(old, next), "other")
+	closeAndCheckPins := func() error {
+		if err := m.Close(); err != nil {
+			return err
+		}
+		for _, fd := range []int{reused, staged} {
+			if err := unix.Fstat(fd, &unix.Stat_t{}); !errors.Is(err, unix.EBADF) {
+				return fmt.Errorf("export fd %d after Close: Fstat = %v, want EBADF", fd, err)
+			}
+		}
+		return nil
+	}
+	first := runReloadOperation(closeAndCheckPins)
+	wantErr(t, awaitReloadEvent(t, runReloadOperation(func() error {
+		var b [1]byte
+		_, err := c.conn.Read(b[:])
+		return err
+	})), io.EOF)
+	must(t, awaitReloadEvent(t, runReloadOperation(active.Close)))
+	must(t, unix.Fstat(reused, &unix.Stat_t{}))
+	must(t, unix.Fstat(staged, &unix.Stat_t{}))
+
+	second := runReloadOperation(closeAndCheckPins)
+	select {
+	case err := <-first:
+		t.Fatalf("Close returned before the paused reload could clean up: %v", err)
+	case err := <-second:
+		t.Fatalf("concurrent Close returned before reload could clean up: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	resume()
+	must(t, awaitReloadEvent(t, first))
+	must(t, awaitReloadEvent(t, second))
+	wantErr(t, awaitReloadEvent(t, done), net.ErrClosed)
 }
 
 func TestReloadConcurrentClose(t *testing.T) {

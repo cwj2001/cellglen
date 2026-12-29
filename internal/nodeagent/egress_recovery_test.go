@@ -150,7 +150,7 @@ func TestEgressProbeLosesToNewerAdmission(t *testing.T) {
 			accept := func(digest string) {
 				t.Helper()
 				a.mu.Lock()
-				err := a.acceptEgressCeilingWithEvidenceLocked(digest, nil)
+				err := a.acceptEgressCeilingWithEvidenceLocked(t.Context(), digest, nil)
 				a.mu.Unlock()
 				mustOK(t, err)
 			}
@@ -221,6 +221,35 @@ func TestEgressProbeRequiresIdleRecoverableFence(t *testing.T) {
 	a.mu.Unlock()
 }
 
+func TestEgressProbeReadsRetainedCustodyWhileWriterBusy(t *testing.T) {
+	h := peerAdmissionHarness(t)
+	a := openPeerAgent(t, h)
+	i, err := a.Create(t.Context(), h.request())
+	mustOK(t, err)
+	a.mu.Lock()
+	a.setEgressAdmissionFenceLocked("egress_ceiling_unavailable")
+	a.mu.Unlock()
+
+	tx, err := a.journal.db.BeginTx(t.Context(), nil)
+	mustOK(t, err)
+	defer tx.Rollback()
+	replacement := i.Egress
+	replacement.CeilingDigest = strings.Repeat("f", 64)
+	plan := custodyPlan(func(context.Context) (egress.Captured, error) { return replacement, nil })
+	done := make(chan struct{})
+	a.wg.Go(func() {
+		defer close(done)
+		a.reconcileEgressFence(plan, nil)
+	})
+	awaitFenceEvent(t, done, "egress custody probe while the writer is occupied")
+	a.mu.Lock()
+	got := a.egressAdmissionFence
+	a.mu.Unlock()
+	if got != "egress_ceiling_changed_requires_drain" {
+		t.Fatalf("retained work did not fence the replacement ceiling: %q", got)
+	}
+}
+
 func TestEgressCustodyLoadLosesToShutdownOrFence(t *testing.T) {
 	for _, during := range []string{"close", "self-fence", "private fence"} {
 		for _, result := range []string{"replacement", "unavailable"} {
@@ -278,7 +307,7 @@ func TestEgressCustodyLoadLosesToShutdownOrFence(t *testing.T) {
 					t.Fatalf("reload crossed fence: calls=%d fence=%q", calls.Load(), a.egressAdmissionFence)
 				}
 				if !a.closed {
-					saved, err := readEgressCustody(a.journal.db)
+					saved, err := readEgressCustody(t.Context(), a.journal.db)
 					mustOK(t, err)
 					initial, err := egress.Resolve(egress.Ceiling{Version: 1, Mode: egress.Deny}, egress.Request{})
 					mustOK(t, err)

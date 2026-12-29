@@ -201,6 +201,57 @@ func TestSuspendedVolumeCaptureFinalizesAndClearsPinsOnlyAfterProvenResume(t *te
 	}
 }
 
+func TestRemovePublishesResumedVolumeWhenPinClearFails(t *testing.T) {
+	ctx := t.Context()
+	h, e, i := startVolumeCapture(t, true)
+	a, manager := h.agent, h.cfg.Volumes.Manager
+	set, unlock := a.lockVolumes(i.ID)
+	drive := set.drives()[0]
+	unlock()
+	writeVolumeMarker(t, drive.HostPath, "before resume")
+
+	_, err := a.Suspend(ctx, i.ID, "hibernate", "suspend")
+	mustOK(t, err)
+	source, _, err := manager.ReadCommittedHead(ctx, drive.VolumeID, i.ID, a.cfg.ID, drive.FenceToken)
+	mustOK(t, err)
+	_, err = a.journal.db.Exec(`CREATE TRIGGER block_resume_pin_clear BEFORE INSERT ON authority
+		WHEN NEW.key GLOB 'volume-slots:*'
+			AND json_extract(CAST(NEW.value AS TEXT), '$.work.detached') IS NULL
+			AND json_extract(CAST(NEW.value AS TEXT), '$.work.committedManifestKey') IS NULL
+		BEGIN SELECT RAISE(ABORT,'pin clear unavailable'); END;
+		CREATE TRIGGER reject_overlapping_volume_refs BEFORE INSERT ON authority
+		WHEN NEW.key GLOB 'volume-slots:*'
+			AND json_extract(CAST(NEW.value AS TEXT), '$.work.pendingManifestKey') IS NOT NULL
+			AND json_extract(CAST(NEW.value AS TEXT), '$.work.committedManifestKey') IS NOT NULL
+		BEGIN SELECT RAISE(ABORT,'pending publication must replace the source pin'); END`)
+	mustOK(t, err)
+	_, err = a.Resume(ctx, i.ID, "resume")
+	requirePending(t, err)
+	r, err := a.suspension(i.ID)
+	mustOK(t, err)
+	if r.Stage != "restored" || e.restores != 1 {
+		t.Fatalf("resume did not reach pin clear after native restore: stage=%q restores=%d", r.Stage, e.restores)
+	}
+	requireCommittedSlotPins(t, a, i.ID, true)
+	checkVolumeMarker(t, drive.HostPath, "before resume")
+	writeVolumeMarker(t, drive.HostPath, "writes after resume")
+
+	mustOK(t, a.Remove(ctx, i.ID))
+	_, reader, err := manager.Attach(ctx, volumes.AttachSpec{VolumeID: drive.VolumeID, SandboxID: "reader", NodeID: a.cfg.ID, ReadOnly: true})
+	mustOK(t, err)
+	latest, _, err := manager.ReadCommittedHead(ctx, drive.VolumeID, reader.SandboxID, a.cfg.ID, reader.FenceToken)
+	mustOK(t, err)
+	if latest.Generation != source.Generation+1 || latest.ManifestKey == source.ManifestKey {
+		t.Fatalf("removed volume did not advance from restored generation: source=%+v latest=%+v", source, latest)
+	}
+	stage, err := manager.Stage(ctx, drive.VolumeID, reader.FenceToken, t.TempDir())
+	mustOK(t, err)
+	checkVolumeMarker(t, stage.HostPath, "writes after resume")
+	mustOK(t, manager.DiscardStage(ctx, stage))
+	_, err = manager.Detach(ctx, drive.VolumeID, reader.SandboxID, reader.FenceToken)
+	mustOK(t, err)
+}
+
 func TestHibernatedVolumeDemotionFinalizesPreviouslyUnpublishedCapture(t *testing.T) {
 	ctx := t.Context()
 	h, e, i := startVolumeCapture(t, true)

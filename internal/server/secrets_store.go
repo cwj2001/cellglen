@@ -82,7 +82,7 @@ func openSecretVault(ctx context.Context, cfg Config) (*secretVault, error) {
 	return openSecretVaultWithDB(ctx, cfg, nil)
 }
 
-func openSecretVaultWithDB(ctx context.Context, cfg Config, sharedPG *sql.DB) (*secretVault, error) {
+func openSecretVaultWithDB(ctx context.Context, cfg Config, clusterStore *store.Store) (*secretVault, error) {
 	v := &secretVault{}
 	keep := false
 	defer func() {
@@ -123,19 +123,24 @@ func openSecretVaultWithDB(ctx context.Context, cfg Config, sharedPG *sql.DB) (*
 		if err != nil {
 			return nil, err
 		}
-		v.db = sharedPG
+		var defaultStatementTimeoutInjected bool
+		if clusterStore != nil {
+			v.db = clusterStore.PostgresDB()
+			defaultStatementTimeoutInjected = clusterStore.DefaultStatementTimeoutInjected()
+		}
 		if v.db == nil {
-			pgCfg, err := store.ReadPostgresConfigWithPolicy(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
+			pgCfg, injected, err := store.ReadPostgresConfigForMigration(cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
 			if err != nil {
 				return nil, err
 			}
+			defaultStatementTimeoutInjected = injected
 			pgCfg.RuntimeParams["search_path"] = `"` + v.schema + `"`
 			v.db = store.OpenRotatingDB(pgCfg, cfg.PostgresDSNFile, cfg.PostgresTLSPolicy)
 			v.ownsDB = true
 			store.ConfigurePostgresPool(v.db, 8, 2)
 		}
 		v.postgres = true
-		if err := initPostgresSecretsTable(ctx, v.db, v.schema); err != nil {
+		if err := initPostgresSecretsTable(ctx, v.db, v.schema, defaultStatementTimeoutInjected); err != nil {
 			return nil, err
 		}
 	case cfg.DataDir != "":
@@ -208,8 +213,8 @@ func openLocalSecretDB(ctx context.Context, dataDir string) (*sql.DB, error) {
 	return db, nil
 }
 
-func initPostgresSecretsTable(ctx context.Context, db *sql.DB, schema string) error {
-	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-secrets:"+schema)
+func initPostgresSecretsTable(ctx context.Context, db *sql.DB, schema string, defaultStatementTimeoutInjected bool) error {
+	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-secrets:"+schema, defaultStatementTimeoutInjected)
 	if err != nil {
 		return errors.New("cannot begin PostgreSQL secret vault migration")
 	}

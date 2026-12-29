@@ -54,13 +54,20 @@ func ReadPostgresConfig(path string) (*pgx.ConnConfig, error) {
 // ReadPostgresConfigWithPolicy reads an explicit URI from a private, regular
 // non-symlink file. The TLS policy applies to every host in the URI.
 func ReadPostgresConfigWithPolicy(path, policy string) (*pgx.ConnConfig, error) {
-	policy, err := NormalizeTLSPolicy(policy)
+	cfg, _, err := ReadPostgresConfigForMigration(path, policy)
+	return cfg, err
+}
+
+// ReadPostgresConfigForMigration also returns whether the runtime statement
+// timeout was supplied by CellGlen rather than explicitly set by the operator.
+func ReadPostgresConfigForMigration(path, policy string) (cfg *pgx.ConnConfig, defaultStatementTimeoutInjected bool, err error) {
+	policy, err = NormalizeTLSPolicy(policy)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	f, stamp, err := openPostgresDSN(path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer f.Close()
 	return readPostgresDSN(f, stamp, policy)
@@ -110,66 +117,68 @@ func openPostgresDSN(path string) (*os.File, postgresDSNStamp, error) {
 	return f, stamp, nil
 }
 
-func readPostgresDSN(f *os.File, stamp postgresDSNStamp, policy string) (*pgx.ConnConfig, error) {
+func readPostgresDSN(f *os.File, stamp postgresDSNStamp, policy string) (*pgx.ConnConfig, bool, error) {
 	data := make([]byte, stamp.size)
 	if _, err := f.ReadAt(data, 0); err != nil {
-		return nil, errPostgresDSNRead
+		return nil, false, errPostgresDSNRead
 	}
 	if after, err := postgresDSNFileStamp(f); err != nil || after != stamp {
-		return nil, errPostgresDSNRead
+		return nil, false, errPostgresDSNRead
 	}
 	return parsePostgresURI(strings.TrimSpace(string(data)), policy)
 }
 
-func parsePostgresURI(text, policy string) (*pgx.ConnConfig, error) {
+func parsePostgresURI(text, policy string) (*pgx.ConnConfig, bool, error) {
 	scheme, rest, ok := strings.Cut(text, "://")
 	if !ok || (scheme != "postgres" && scheme != "postgresql") {
-		return nil, errPostgresURI
+		return nil, false, errPostgresURI
 	}
 	// net/url handles a single authority, not a list ending in a bare
 	// bracketed IPv6 literal. Parse each host separately and parse the rest
 	// with a placeholder authority.
 	i := strings.IndexAny(rest, "/?#")
 	if i < 0 {
-		return nil, errPostgresURI
+		return nil, false, errPostgresURI
 	}
 	authority := rest[:i]
 	at := strings.LastIndexByte(authority, '@')
 	if at < 0 {
-		return nil, errPostgresURI
+		return nil, false, errPostgresURI
 	}
 	u, err := url.Parse(scheme + "://" + authority[:at+1] + "unused" + rest[i:])
 	if err != nil || u.User == nil || u.User.Username() == "" || strings.Trim(u.Path, "/") == "" || strings.Contains(text, "#") {
-		return nil, errPostgresURI
+		return nil, false, errPostgresURI
 	}
 	password, _ := u.User.Password()
 	if strings.ContainsRune(u.User.Username(), 0) || strings.ContainsRune(password, 0) || strings.ContainsRune(u.Path, 0) {
-		return nil, errPostgresURI
+		return nil, false, errPostgresURI
 	}
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return nil, errPostgresURI
+		return nil, false, errPostgresURI
 	}
+	hasStatementTimeout := q.Has("statement_timeout")
 	for key, values := range q {
 		if len(values) != 1 {
-			return nil, errors.New("ambiguous PostgreSQL DSN option")
+			return nil, false, errors.New("ambiguous PostgreSQL DSN option")
 		}
 		if key == "" || strings.ContainsRune(key, 0) || strings.ContainsRune(values[0], 0) {
-			return nil, errPostgresURI
+			return nil, false, errPostgresURI
 		}
+		hasStatementTimeout = hasStatementTimeout || strings.EqualFold(key, "statement_timeout")
 	}
 	for _, key := range [...]string{"service", "servicefile", "passfile", "sslpassword", "hostaddr", "user", "password", "dbname", "database", "ssl"} {
 		if q.Has(key) {
-			return nil, errors.New("unsupported PostgreSQL DSN option")
+			return nil, false, errors.New("unsupported PostgreSQL DSN option")
 		}
 	}
 	hosts, ports, err := postgresHostList(authority[at+1:], q)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	mode := q.Get("sslmode")
 	if err := validatePostgresTLSMode(hosts, mode, policy); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	u.Host = ""
@@ -177,19 +186,23 @@ func parsePostgresURI(text, policy string) (*pgx.ConnConfig, error) {
 	q.Set("host", strings.Join(hosts, ","))
 	q.Set("port", strings.Join(ports, ","))
 	q.Set("password", password)
+	defaultStatementTimeoutInjected := !hasStatementTimeout && !optionsSetStatementTimeout(q.Get("options"))
+	if defaultStatementTimeoutInjected {
+		q.Set("statement_timeout", "30000")
+	}
 	cfg, err := parsePostgresWithoutEnv(u, q)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(cfg.Fallbacks) != len(hosts)-1 || cfg.Host != hosts[0] || !postgresTLSMatches(cfg.TLSConfig, cfg.Host, mode) {
-		return nil, errPostgresParse
+		return nil, false, errPostgresParse
 	}
 	for i, fallback := range cfg.Fallbacks {
 		if fallback.Host != hosts[i+1] || !postgresTLSMatches(fallback.TLSConfig, fallback.Host, mode) {
-			return nil, errPostgresParse
+			return nil, false, errPostgresParse
 		}
 	}
-	return cfg, nil
+	return cfg, defaultStatementTimeoutInjected, nil
 }
 
 func postgresHostList(authority string, q url.Values) ([]string, []string, error) {
@@ -291,6 +304,48 @@ func postgresTLSMatches(cfg *tls.Config, host, mode string) bool {
 	}
 }
 
+// The server splits startup options on ASCII whitespace, with backslash
+// escaping the next byte. Unlike a shell, quotes do not group arguments.
+func optionsSetStatementTimeout(options string) bool {
+	const space = " \t\n\r\v\f"
+	var settingNext bool
+	for rest := strings.TrimLeft(options, space); rest != ""; rest = strings.TrimLeft(rest, space) {
+		var token strings.Builder
+		start := 0
+		i := 0
+		for ; i < len(rest) && !strings.ContainsRune(space, rune(rest[i])); i++ {
+			if rest[i] == '\\' && i+1 < len(rest) {
+				token.WriteString(rest[start:i])
+				i++
+				start = i
+			}
+		}
+		arg := rest[:i]
+		if start > 0 {
+			token.WriteString(rest[start:i])
+			arg = token.String()
+		}
+		rest = rest[i:]
+		switch {
+		case settingNext:
+			settingNext = false
+		case arg == "-c":
+			settingNext = true
+			continue
+		case strings.HasPrefix(arg, "-c"), strings.HasPrefix(arg, "--"):
+			arg = arg[2:]
+		default:
+			continue
+		}
+		// PostgreSQL accepts hyphens in long option names and folds case.
+		if name, _, ok := strings.Cut(arg, "="); ok &&
+			(strings.EqualFold(name, "statement_timeout") || strings.EqualFold(name, "statement-timeout")) {
+			return true
+		}
+	}
+	return false
+}
+
 func parsePostgresWithoutEnv(u *url.URL, q url.Values) (*pgx.ConnConfig, error) {
 	// pgx merges ambient PG settings before URI settings. Pin the entire
 	// inherited surface, including trust and passfile paths, before parsing.
@@ -348,9 +403,12 @@ func OpenRotatingDB(pgCfg *pgx.ConnConfig, dsnFile, tlsPolicy string) *sql.DB {
 	var mu sync.Mutex
 	var cachedStamp postgresDSNStamp
 	var password string
-	return stdlib.OpenDB(*pgCfg, stdlib.OptionBeforeConnect(func(_ context.Context, cfg *pgx.ConnConfig) error {
+	return stdlib.OpenDB(*pgCfg, stdlib.OptionBeforeConnect(func(ctx context.Context, cfg *pgx.ConnConfig) error {
 		mu.Lock()
 		defer mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f, stamp, err := openPostgresDSN(dsnFile)
 		if err != nil {
 			return err
@@ -361,7 +419,7 @@ func OpenRotatingDB(pgCfg *pgx.ConnConfig, dsnFile, tlsPolicy string) *sql.DB {
 			if err != nil {
 				return err
 			}
-			updated, err := readPostgresDSN(f, stamp, policy)
+			updated, _, err := readPostgresDSN(f, stamp, policy)
 			if err != nil {
 				return err
 			}

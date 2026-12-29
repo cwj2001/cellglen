@@ -47,7 +47,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		if _, ok := cfg.Store.(objectVolumeCatalog); !ok {
 			return nil, invalid("object sweep requires a coordinated catalog")
 		}
-		if _, ok := d.cfg.Client.(objectPageClient); !ok {
+		if _, ok := d.cfg.Client.(objectPager); !ok {
 			return nil, invalid("object sweep requires a bounded object listing")
 		}
 	}
@@ -79,11 +79,51 @@ func (m *Manager) Create(ctx context.Context, spec VolumeSpec) (Volume, error) {
 	if err != nil {
 		return Volume{}, err
 	}
-	if m.driver != nil {
-		if err := m.changeObjectImage(ctx, v, m.driver.Provision); err != nil {
-			rollback := m.store.DeleteVolume(context.WithoutCancel(ctx), v.ID, v.Revision)
-			return Volume{}, errors.Join(err, rollback)
+	if m.driver == nil {
+		return v, nil
+	}
+	var mayHaveWritten bool
+	var attempted ObjectManifestRef
+	object, _ := m.driver.(*ObjectStoreDriver)
+	provision := func(ctx context.Context, v Volume) (err error) {
+		if object != nil {
+			mayHaveWritten, err = object.provision(ctx, v, &attempted)
+			return err
 		}
+		// Only the local driver is known to have no remote side effects.
+		_, local := m.driver.(*LocalDriver)
+		mayHaveWritten = !local
+		return m.driver.Provision(ctx, v)
+	}
+	if err := m.changeObjectImage(ctx, v, provision); err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if !mayHaveWritten || errors.Is(err, ErrAlreadyExists) {
+			return Volume{}, errors.Join(err, m.store.RollbackVolumeCreate(cleanup, v))
+		}
+		// Take exclusive deletion custody before touching any object, even if
+		// head.json was never written. A raced lease or revision vetoes cleanup.
+		deleting, reserveErr := m.store.MarkDeleting(cleanup, v, m.now())
+		if reserveErr != nil || errors.Is(err, errUnverifiedProvision) {
+			// Retain custody but never compensate over a possibly foreign prefix.
+			return Volume{}, errors.Join(err, reserveErr)
+		}
+		// Even an empty listing isn't proof that a cancelled PUT cannot arrive
+		// later. Keep the deleting row so an explicit Delete can settle it.
+		return Volume{}, errors.Join(err, m.changeObjectImage(cleanup, deleting, func(ctx context.Context, v Volume) error {
+			// A transport failure can hide a competing conditional PUT.
+			// Check under the deletion barrier, not on the expired request.
+			if object != nil {
+				head, _, readErr := object.readHead(ctx, v.ID)
+				if readErr != nil && !errors.Is(readErr, ErrNotFound) {
+					return readErr
+				}
+				if readErr == nil && head.objectRef() != attempted {
+					return errUnverifiedProvision
+				}
+			}
+			return m.driver.Delete(ctx, v)
+		}))
 	}
 	return v, nil
 }
@@ -134,7 +174,9 @@ func (m *Manager) Attach(ctx context.Context, spec AttachSpec) (Volume, Attachme
 	}
 	confirmed, err := m.ConfirmAttach(ctx, v.ID, a.SandboxID, a.FenceToken)
 	if err != nil {
-		_, rollback := m.Detach(context.WithoutCancel(ctx), v.ID, a.SandboxID, a.FenceToken)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		_, rollback := m.Detach(cleanup, v.ID, a.SandboxID, a.FenceToken)
 		return Volume{}, Attachment{}, errors.Join(err, rollback)
 	}
 	return v, confirmed, nil
@@ -207,7 +249,10 @@ func (m *Manager) RunLeaseCleanup(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			if _, err := m.ForceEvictExpired(ctx); err != nil && ctx.Err() == nil {
+			cleanup, cancel := context.WithTimeout(ctx, 15*time.Second)
+			_, err := m.ForceEvictExpired(cleanup)
+			cancel()
+			if err != nil && ctx.Err() == nil {
 				slog.Warn("volume lease cleanup failed", "error", err)
 			}
 		}

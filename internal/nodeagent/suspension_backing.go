@@ -399,7 +399,18 @@ func (a *Agent) retireBackingEntry(ctx context.Context, i core.Instance, r *susp
 func (a *Agent) removeBackingArtifact(ctx context.Context, i core.Instance, snapshot core.Snapshot, b suspensionBacking, mutate bool) error {
 	backend, remote := a.remoteCheckpointBackend(i)
 	if b.Kind == "imported" {
-		if !remote || b.Graph == nil || b.Fence == nil || backend.ProveCheckpointImportSettled(ctx, *b.Fence, *b.Graph) != nil {
+		if !remote || b.Graph == nil || b.Fence == nil {
+			return errors.New("native backing publisher responsibility is unsettled")
+		}
+		if err := a.proveDownloadAbsent(ctx, "dl-remote-"+snapshot.ID); err != nil {
+			return err
+		}
+		if mutate {
+			if err := settleCheckpointImport(ctx, backend, snapshot.ID, *b.Fence, *b.Graph); err != nil {
+				return err
+			}
+		}
+		if backend.ProveCheckpointImportSettled(ctx, *b.Fence, *b.Graph) != nil {
 			return errors.New("native backing publisher responsibility is unsettled")
 		}
 		if backend.ProveCheckpointGraphAbsent(ctx, snapshot.ID) != nil {

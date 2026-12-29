@@ -16,21 +16,22 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
-func openClusterEventTestDB(t *testing.T, cfg testpg.Config) *sql.DB {
+func openClusterEventTestDB(t *testing.T, cfg testpg.Config) (*sql.DB, bool) {
 	t.Helper()
-	conn, err := store.ReadPostgresConfig(cfg.DSNFile)
+	conn, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(cfg.DSNFile, store.PostgresTLSStrict)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The constructor must qualify tables even on an unscoped pool.
 	db := stdlib.OpenDB(*conn)
 	t.Cleanup(func() { _ = db.Close() })
-	return db
+	return db, defaultStatementTimeoutInjected
 }
 
-func openClusterEventTestStore(t *testing.T, db *sql.DB, schema string) *PostgresClusterEventStore {
+func openClusterEventTestStore(t *testing.T, cfg testpg.Config) *PostgresClusterEventStore {
 	t.Helper()
-	events, err := NewPostgresClusterEventStore(t.Context(), db, schema)
+	db, defaultStatementTimeoutInjected := openClusterEventTestDB(t, cfg)
+	events, err := NewPostgresClusterEventStore(t.Context(), db, cfg.Schema, defaultStatementTimeoutInjected)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,18 +52,19 @@ func TestClusterEventStoreRingConcurrent(t *testing.T) {
 
 func TestPostgresClusterEventStoreConcurrentReplicas(t *testing.T) {
 	cfg := testpg.New(t)
-	aDB, bDB := openClusterEventTestDB(t, cfg), openClusterEventTestDB(t, cfg)
+	aDB, injectedA := openClusterEventTestDB(t, cfg)
+	bDB, injectedB := openClusterEventTestDB(t, cfg)
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	var a, b *PostgresClusterEventStore
 	var aErr, bErr error
 	wg.Go(func() {
 		<-start
-		a, aErr = NewPostgresClusterEventStore(t.Context(), aDB, cfg.Schema)
+		a, aErr = NewPostgresClusterEventStore(t.Context(), aDB, cfg.Schema, injectedA)
 	})
 	wg.Go(func() {
 		<-start
-		b, bErr = NewPostgresClusterEventStore(t.Context(), bDB, cfg.Schema)
+		b, bErr = NewPostgresClusterEventStore(t.Context(), bDB, cfg.Schema, injectedB)
 	})
 	close(start)
 	wg.Wait()
@@ -129,7 +131,7 @@ func testClusterEventConcurrentHistory(t *testing.T, a, b observability.ClusterE
 
 func TestPostgresClusterEventStoreHTTPPagination(t *testing.T) {
 	cfg := testpg.New(t)
-	a := openClusterEventTestStore(t, openClusterEventTestDB(t, cfg), cfg.Schema)
+	a := openClusterEventTestStore(t, cfg)
 	ring := observability.NewClusterEventLog(16)
 	msg := strings.Repeat("x", 4095)
 	stamp := time.Date(2026, 1, 1, 12, 0, 0, 123456000, time.UTC)
@@ -147,7 +149,7 @@ func TestPostgresClusterEventStoreHTTPPagination(t *testing.T) {
 	}
 	appendBoth(a, 0, "node-a")
 	// Initializing a new replica after writes must not reset its cursor.
-	b := openClusterEventTestStore(t, openClusterEventTestDB(t, cfg), cfg.Schema)
+	b := openClusterEventTestStore(t, cfg)
 	appendBoth(b, 1, "node-b")
 	appendBoth(a, 2, "node-a")
 	appendBoth(b, 3, "")
@@ -179,8 +181,8 @@ func TestPostgresClusterEventStoreHTTPPagination(t *testing.T) {
 
 func TestPostgresClusterEventStoreReaping(t *testing.T) {
 	cfg := testpg.New(t)
-	aDB, bDB := openClusterEventTestDB(t, cfg), openClusterEventTestDB(t, cfg)
-	a, b := openClusterEventTestStore(t, aDB, cfg.Schema), openClusterEventTestStore(t, bDB, cfg.Schema)
+	a, b := openClusterEventTestStore(t, cfg), openClusterEventTestStore(t, cfg)
+	aDB := a.db
 	table := `"` + cfg.Schema + `".cellglen_cluster_events`
 	seq := table + `_seq`
 	// Seed the retained range in bulk, then exercise eviction through Append.
@@ -238,8 +240,8 @@ func TestPostgresClusterEventStoreReaping(t *testing.T) {
 
 func TestPostgresClusterEventStoreRollbackAndUnavailable(t *testing.T) {
 	cfg := testpg.New(t)
-	aDB, bDB := openClusterEventTestDB(t, cfg), openClusterEventTestDB(t, cfg)
-	a, b := openClusterEventTestStore(t, aDB, cfg.Schema), openClusterEventTestStore(t, bDB, cfg.Schema)
+	a, b := openClusterEventTestStore(t, cfg), openClusterEventTestStore(t, cfg)
+	aDB := a.db
 	table := `"` + cfg.Schema + `".cellglen_cluster_events`
 	execClusterEventTestSQL(t, aDB, `ALTER TABLE `+table+` ADD CHECK (kind <> 'rejected')`)
 	ev := observability.ClusterOpEvent{Kind: observability.EventNodeRegistered}
@@ -288,8 +290,8 @@ func TestPostgresClusterEventStoreRollbackAndUnavailable(t *testing.T) {
 func TestPostgresClusterEventStorePoolDeadline(t *testing.T) {
 	t.Parallel()
 	cfg := testpg.New(t)
-	db := openClusterEventTestDB(t, cfg)
-	events := openClusterEventTestStore(t, db, cfg.Schema)
+	events := openClusterEventTestStore(t, cfg)
+	db := events.db
 	db.SetMaxOpenConns(1)
 	held, err := db.Conn(t.Context())
 	if err != nil {

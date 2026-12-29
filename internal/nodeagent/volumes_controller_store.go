@@ -61,12 +61,19 @@ func newControllerVolumeStore(a *Agent) (*controllerVolumeStore, error) {
 		return nil, errors.New("controller catalog requires the node mTLS transport")
 	}
 	return &controllerVolumeStore{agent: a, client: http.Client{
-		Transport: a.heartbeatTransport, Timeout: 10 * time.Second,
+		Transport:     a.heartbeatTransport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
 }
 
 func (s *controllerVolumeStore) call(ctx context.Context, op string, q VolumeLeaseRequest) (VolumeLeaseResponse, error) {
+	timeout := 10 * time.Second
+	if op == "publish-head" {
+		// The controller has 12s to respond; leave room for its reply.
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	body, err := json.Marshal(q)
 	if err != nil {
 		return VolumeLeaseResponse{}, err
@@ -80,11 +87,6 @@ func (s *controllerVolumeStore) call(ctx context.Context, op string, q VolumeLea
 	switch op {
 	case "list-node-attachments", "inspect-node-volume", "can-attach":
 		attempts = len(urls)
-	}
-	if _, ok := ctx.Deadline(); !ok && attempts > 1 && s.client.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, s.client.Timeout)
-		defer cancel()
 	}
 	for i := 0; ; i++ {
 		index := (start + uint64(i)) % uint64(len(urls))
@@ -342,6 +344,12 @@ func (*controllerVolumeStore) ListVolumes(context.Context, volumes.ListOptions) 
 }
 func (*controllerVolumeStore) UpdateVolumeState(context.Context, string, volumes.VolumeState, uint64, time.Time) (volumes.Volume, error) {
 	return volumes.Volume{}, volumes.ErrUnsupportedState
+}
+func (*controllerVolumeStore) MarkDeleting(context.Context, volumes.Volume, time.Time) (volumes.Volume, error) {
+	return volumes.Volume{}, volumes.ErrUnsupportedState
+}
+func (*controllerVolumeStore) RollbackVolumeCreate(context.Context, volumes.Volume) error {
+	return volumes.ErrUnsupportedState
 }
 func (*controllerVolumeStore) DeleteVolume(context.Context, string, uint64) error {
 	return volumes.ErrUnsupportedState

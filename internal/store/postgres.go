@@ -83,18 +83,18 @@ func startupPingTimeout(connectTimeout time.Duration) time.Duration {
 	return DefaultStartupPingTimeout
 }
 
-func connectPostgres(ctx context.Context, cfg Config) (*sql.DB, string, error) {
+func connectPostgres(ctx context.Context, cfg Config) (*sql.DB, string, bool, error) {
 	schema, err := NormalizeSchemaName(cfg.Schema)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	policy, err := NormalizeTLSPolicy(cfg.TLSPolicy)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
-	conn, err := ReadPostgresConfigWithPolicy(cfg.DSNFile, policy)
+	conn, defaultStatementTimeoutInjected, err := ReadPostgresConfigForMigration(cfg.DSNFile, policy)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	if policy == PostgresTLSInsecure {
 		slog.Warn("connecting to PostgreSQL with insecure TLS policy; not recommended for production", "postgresTlsPolicy", policy)
@@ -109,9 +109,9 @@ func connectPostgres(ctx context.Context, cfg Config) (*sql.DB, string, error) {
 		if pingCtx.Err() != nil {
 			err = pingCtx.Err()
 		}
-		return nil, "", databaseError(err)
+		return nil, "", false, databaseError(err)
 	}
-	return db, schema, nil
+	return db, schema, defaultStatementTimeoutInjected, nil
 }
 
 func Open(ctx context.Context, cfg Config) (*Store, error) {
@@ -128,7 +128,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 			owner.Close()
 		}
 	}()
-	db, schema, err := connectPostgres(ctx, cfg)
+	db, schema, defaultStatementTimeoutInjected, err := connectPostgres(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +137,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 			db.Close()
 		}
 	}()
-	s := &Store{db: db, owner: owner}
+	s := &Store{db: db, owner: owner, defaultStatementTimeoutInjected: defaultStatementTimeoutInjected}
 	if err = s.initializePostgres(ctx, cfg.DataDir, schema); err != nil {
 		return nil, err
 	}
@@ -146,7 +146,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 }
 
 func (s *Store) initializePostgres(ctx context.Context, dir, schema string) error {
-	if err := migrate(ctx, s.db, schema); err != nil {
+	if err := migrate(ctx, s.db, schema, s.defaultStatementTimeoutInjected); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, DefaultStartupQueryTimeout)

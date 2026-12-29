@@ -196,6 +196,9 @@ func (s *Server) canaryAssignments(heads controlstreams.Heads) map[string]canary
 }
 
 func (s *Server) refreshCanaries(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p := &s.policyStream
 	old := p.current.Load()
 	if old.canaries == nil {
@@ -216,6 +219,9 @@ func (s *Server) refreshCanaries(ctx context.Context) error {
 	}
 	p.writer.Lock()
 	defer p.writer.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if p.current.Load() != old {
 		return nil
 	}
