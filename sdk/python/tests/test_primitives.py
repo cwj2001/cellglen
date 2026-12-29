@@ -14,6 +14,7 @@ from cellglen import (
     ForkStepResult,
     HTTPError,
     NotFoundError,
+    PolicyRevision,
     PortToken,
     ProtocolError,
     TransportError,
@@ -64,6 +65,37 @@ def test_secret_pages_ignore_sandbox_headers(invoke):
     headers = {"X-CellGlen-Partial": "true", "X-CellGlen-Unreachable-Nodes": "missing"}
     page = invoke(lambda _: httpx.Response(200, headers=headers, json=[]), lambda cg: cg.list_secrets())
     assert (page.items, page.next_token, page.partial, page.unreachable_nodes) == ([], None, False, ())
+
+
+@pytest.mark.parametrize("capability", [None, "private-spawn-capability"])
+def test_spawn_capability_is_optional_and_hidden_in_create_info(invoke, capability):
+    payload = DESCRIPTOR if capability is None else {**DESCRIPTOR, "spawnCapability": capability}
+
+    def handler(req):
+        assert (req.method, req.url.path) == ("POST", "/v2/sandboxes")
+        return httpx.Response(201, json=payload)
+
+    box = invoke(handler, lambda cg: cg.create("base"))
+    assert box.info.spawn_capability == capability
+    assert "spawn_capability" not in repr(box.info)
+    if capability is not None:
+        assert capability not in repr(box.info)
+
+
+def test_trigger_template_build_warns_but_still_acknowledges(invoke):
+    def handler(req):
+        assert (req.method, req.url.path, req.content) == ("POST", "/v3/templates/base/builds/b", b"")
+        return httpx.Response(202, json={"templateID": "base", "buildID": "b", "status": "ready", "tags": ["v1"]})
+
+    with pytest.warns(DeprecationWarning, match="create_template already queues the build"):
+        status = invoke(handler, lambda cg: cg.trigger_template_build("base", "b"))
+    assert (status.build_id, status.status, status.tags) == ("b", "ready", ["v1"])
+
+
+def test_policy_revision_remains_importable_and_constructible():
+    with pytest.warns(DeprecationWarning, match="PolicyRevision is deprecated"):
+        revision = PolicyRevision("pol", "inc", 7, "active", 4, 8)
+    assert (revision.revision, revision.state, revision.max_instances) == (7, "active", 4)
 
 
 def test_rollback_preserves_survivors_without_printing_credentials(invoke):

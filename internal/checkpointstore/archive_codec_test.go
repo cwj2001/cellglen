@@ -385,7 +385,7 @@ func TestDiffArchiveWriterRejectsInvalidSequence(t *testing.T) {
 		"not finished":   func(w *DiffArchiveWriter) error { return w.Close() },
 	} {
 		t.Run(name, func(t *testing.T) {
-			w, err := NewDiffArchiveWriter(io.Discard, []byte(`{}`), 1)
+			w, err := NewDiffArchiveWriterWithWorkers(io.Discard, []byte(`{}`), 1, 0)
 			codecMust(t, err)
 			if name == "invalid offset" {
 				codecMust(t, w.BeginMember("one", 2, ArchiveMemberModeReplace))

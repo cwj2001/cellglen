@@ -555,7 +555,7 @@ func (f *Firecracker) RestoreCheckpointCold(ctx context.Context, i core.Instance
 	default:
 		return core.LifecycleResult{}, errors.New("unknown checkpoint cold boot fidelity")
 	}
-	return f.start(context.WithValue(ctx, checkpointColdBootKey{}, boot), i, storage, rootfs, nil)
+	return f.start(context.WithValue(ctx, checkpointColdBootKey{}, boot), i, storage, rootfs)
 }
 
 // RestoreCheckpoint starts a new sandbox (fork) from an imported capture.

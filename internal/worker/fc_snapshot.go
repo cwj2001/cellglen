@@ -333,10 +333,6 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 	if !identifier.MatchString(id) {
 		return "", &StartupError{cause: errors.New("invalid snapshot ID"), stage: "validation", cleanupComplete: true}
 	}
-	rawHooks, hooks, err := snapshotLifecycleHooks(i, tpl.manifest.LifecycleHooks)
-	if err != nil {
-		return "", &StartupError{cause: err, stage: "validation", cleanupComplete: true}
-	}
 	ctx, cancel := f.w.operation(ctx)
 	defer cancel()
 	var cacheClaim *DiskCacheClaim
@@ -358,7 +354,7 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 		}
 		return "", &StartupError{cause: errors.Join(err, releaseErr), stage: "node resources", cleanupComplete: releaseErr == nil}
 	}
-	published, freezeStarted := false, false
+	published := false
 	defer func() {
 		if published {
 			return
@@ -372,25 +368,11 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 			}
 		}
 		err = errors.Join(err, cleanupErr)
-		if !freezeStarted {
-			err = &StartupError{cause: err, stage: "validation", cleanupComplete: cleanupErr == nil}
-		}
 	}()
-	if len(hooks.BeforeSnapshot) != 0 {
-		if err = f.w.beforeSnapshot(ctx, i, hooks); err != nil {
-			return
-		}
-	}
 	recovery := captureRecovery{f: f, i: &i}
 	defer recovery.unwind(&err)
-	freezeStarted = true
 	if err = f.w.freeze(ctx, i); err != nil {
 		return
-	}
-	if len(hooks.AfterRestore) != 0 {
-		if err = f.w.stageRestoreHook(ctx, i, hooks); err != nil {
-			return
-		}
 	}
 	recovery.paused = true
 	if err = f.driver.Pause(ctx, i.ID); err != nil {
@@ -402,7 +384,6 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 	if err = f.markDirtyBitmapReset(i.ID); err != nil {
 		return
 	}
-	f.invalidateSharedMemfdOrigin(i.ID)
 	recovery.vsockReset = true
 	if err = f.driver.CreateSnapshot(ctx, i.ID, dir); err != nil {
 		return
@@ -411,7 +392,7 @@ func (f *Firecracker) Capture(ctx context.Context, i core.Instance, id string) (
 	if err = recovery.resume(ctx); err != nil {
 		return
 	}
-	if err = f.publishCaptureDescriptor(dir, i, fcCheckpointDescriptor{LifecycleHooks: rawHooks}); err != nil {
+	if err = f.writeCaptureDescriptor(dir, i, nil); err != nil {
 		return
 	}
 	if err = os.WriteFile(filepath.Join(dir, "complete"), []byte("1\n"), 0600); err != nil {

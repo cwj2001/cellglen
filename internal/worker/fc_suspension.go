@@ -421,35 +421,31 @@ func (f *Firecracker) captureHibernation(ctx context.Context, i core.Instance, d
 	if source.base != nil {
 		source.hotChunks = f.sealHotChunkHint(i.ID)
 	}
-	m, err := f.captureSharedMemfdHibernation(ctx, i.ID, dir, source, o)
-	if err == nil && m == nil {
-		// Only staging files depend on exact SEEK_DATA/SEEK_HOLE semantics.
-		source.dirtyRAM = source.base != nil && !o.DirtyBitmapReset && o.ParentFullMemPath == "" &&
-			f.supportsExact4KSparse(vm) && f.supportsExact4KSparse(filepath.Dir(dir))
-		capture := f.driver.CreateSnapshot
-		if source.dirtyRAM {
-			capture = f.driver.CreateDiffSnapshot
-			if o.ParentMemDiffFile != "" {
-				source.parentMemDiffPath = filepath.Join(vm, o.ParentMemDiffFile)
-				source.parent = o.ParentMemPayload
-			}
+	// Only staging files depend on exact SEEK_DATA/SEEK_HOLE semantics.
+	source.dirtyRAM = source.base != nil && !o.DirtyBitmapReset && o.ParentFullMemPath == "" &&
+		f.supportsExact4KSparse(vm) && f.supportsExact4KSparse(filepath.Dir(dir))
+	capture := f.driver.CreateSnapshot
+	if source.dirtyRAM {
+		capture = f.driver.CreateDiffSnapshot
+		if o.ParentMemDiffFile != "" {
+			source.parentMemDiffPath = filepath.Join(vm, o.ParentMemDiffFile)
+			source.parent = o.ParentMemPayload
 		}
-		f.invalidateSharedMemfdOrigin(i.ID)
-		span := phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "snapshot_create")
-		err = capture(ctx, i.ID, dir)
-		span.End()
-		if err != nil {
-			return err
-		}
-		if source.dirtyRAM {
-			if h := f.uffdHandler(i.ID); h != nil {
-				source.removed = h.RemovedRanges()
-			}
-		}
-		span = phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "encode_diff")
-		m, err = source.encode(ctx, dir)
-		span.End()
 	}
+	span := phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "snapshot_create")
+	err = capture(ctx, i.ID, dir)
+	span.End()
+	if err != nil {
+		return err
+	}
+	if source.dirtyRAM {
+		if h := f.uffdHandler(i.ID); h != nil {
+			source.removed = h.RemovedRanges()
+		}
+	}
+	span = phasetrace.StartFromContext(ctx, phasetrace.CategoryHibernate, "encode_diff")
+	m, err := source.encode(ctx, dir)
+	span.End()
 	if err != nil {
 		return err
 	}
@@ -516,11 +512,16 @@ func (f *Firecracker) RestoreSuspended(ctx context.Context, i core.Instance, sto
 	if err = f.ProveSnapshot(ctx, s); err != nil {
 		return err
 	}
+	// Refuse before entering restore-intent so the captured witness stays intact.
+	d, err := readFCMemoryRestoreDescriptor(filepath.Join(f.Config().Home, "snapshots", s.ID))
+	if err != nil {
+		return err
+	}
 	record.Phase, record.OperationKey = "restore-intent", intent.OperationKey
 	if err = f.w.writeSuspension(i, record); err != nil {
 		return err
 	}
-	if _, err = f.start(ctx, i, storage, &s, record); err != nil {
+	if _, err = f.startVM(ctx, i, storage, &s, record, nil, &d); err != nil {
 		var startup *StartupError
 		if errors.As(err, &startup) && startup.CleanupComplete() {
 			record.Phase = "captured"

@@ -81,7 +81,7 @@ func TestOnlineTemplateConcurrentCatalogRefresh(t *testing.T) {
 		{"rejected-owner", "error", 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+			f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 			n := f.app.router.nodes()[0]
 			base := n.service
 			before, err := base.Info(t.Context())
@@ -170,7 +170,7 @@ func (g *installedTemplateGate) Info(ctx context.Context) (nodeagent.NodeInfo, e
 }
 
 func TestTemplatePublishedCacheSurvivesOutageAndTracksDeletion(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 	if err := f.app.initTemplateCache(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +246,7 @@ func (r delayedTemplateMiss) ListManagedTemplates(ctx context.Context) ([]templa
 }
 
 func TestOnlineTemplateLateMissPreservesReservation(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 	reader := delayedTemplateMiss{f.app.templateMetadata, make(chan struct{}, 2), make(chan struct{})}
 	f.app.templateMetadata = reader
 	resume := sync.OnceFunc(func() { close(reader.release) })
@@ -316,7 +316,7 @@ func TestOnlineTemplateLookupRacesCacheRefresh(t *testing.T) {
 	for _, change := range []string{"building snapshot", "deletion", "replacement"} {
 		t.Run(change, func(t *testing.T) {
 			ctx := t.Context()
-			builder := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 0)
+			builder := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 0)
 			peer := readOnlyTemplatePeer(t, builder)
 			db := builder.app.policy.db
 			now := time.Unix(100, 0)
@@ -419,7 +419,7 @@ func TestOnlineTemplateLookupRacesCacheRefresh(t *testing.T) {
 }
 
 func TestOnlineTemplateCreateInvalidatesRemotelyReplacedPublication(t *testing.T) {
-	builder := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	builder := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 	build := builder.request(builder.public, "POST", "/v3/templates", `{"templateID":"runtime","alias":"py","image":"python"}`, nil, 202)
 	_, status := awaitOnlineTemplate(t, builder, build, "ready")
 	staleManifest := status["manifestSHA256"].(string)
@@ -460,7 +460,7 @@ func TestOnlineTemplateCreateInvalidatesRemotelyReplacedPublication(t *testing.T
 }
 
 func TestOnlineTemplateStalledMetadataAllowsStaticRequests(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 	f.app.templateMetadata = stalledTemplateReader{}
 	f.public.Timeout = time.Second
 	f.request(f.public, "GET", "/v2/templates", "", nil, 200)
@@ -479,7 +479,7 @@ func requireOnlyStaticTemplate(t *testing.T, f *controllerHTTPFixture) {
 }
 
 func TestOnlineTemplateInstalledButUnpublished(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 	n := f.app.router.nodes()[0]
 	gate := &installedTemplateGate{Service: n.service, TemplateSyncService: n.service.(nodeagent.TemplateSyncService), installed: make(chan struct{}), release: make(chan struct{})}
 	n.service = gate
@@ -592,7 +592,7 @@ func (s generationCreateService) Create(ctx context.Context, req nodeagent.Creat
 
 func TestOnlineTemplateReadOnlyReplicaAndGenerationRetry(t *testing.T) {
 	for _, count := range []int{1, 2} {
-		f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, count)
+		f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, count)
 		build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"runtime","alias":"py","image":"python"}`, nil, 202)
 		_, status := awaitOnlineTemplate(t, f, build, "ready")
 		peer := readOnlyTemplatePeer(t, f)
@@ -678,7 +678,7 @@ func TestOnlineTemplateReadOnlyMetadataPromotion(t *testing.T) {
 }
 
 func TestOnlineTemplateMetadataUnavailableFailsClosed(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 	build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"runtime","alias":"py","image":"python"}`, nil, 202)
 	path, _ := awaitOnlineTemplate(t, f, build, "ready")
 	peer := readOnlyTemplatePeer(t, f)

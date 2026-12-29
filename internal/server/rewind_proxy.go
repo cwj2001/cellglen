@@ -16,6 +16,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 // Each request (or batch item) owns its proxy. Operations must use the exact
@@ -225,6 +226,8 @@ func (p *rewindProxy) call(ctx context.Context, id, action string, body any, wan
 		data, err := io.ReadAll(io.LimitReader(resp.Body, rewindBodyLimit+1))
 		if err == nil && len(data) <= rewindBodyLimit && json.Unmarshal(data, &problem) == nil {
 			switch problem.Error {
+			case "retired_lifecycle_hooks":
+				return 0, worker.ErrRetiredCheckpointHooks
 			case "rewind_volumes_attached":
 				return 0, nodeagent.ErrRewindVolumesAttached
 			case "rewind_volume_mismatch":

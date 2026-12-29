@@ -1176,8 +1176,36 @@ func (h *authority) newVM(id string) (*os.File, error) {
 	}
 	return f, err
 }
+
+// Kill retains the jail and slot (e.g. for rewind), but must retire the old
+// per-run memory backend marker. Clean removes the entire dead jail.
+func (h *authority) removeLegacyMemoryMarker(id string) error {
+	vm, err := beneath(h.vms, id, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer vm.Close()
+	if err := unix.Unlinkat(int(vm.Fd()), "shared-memfd", 0); !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+	return nil
+}
+
+func (s *state) killLegacyProxy() error {
+	if s.Proxy.PID <= 0 {
+		return nil
+	}
+	return firecracker.KillIdentity(s.Proxy)
+}
+
 func (h *authority) removeDeadJail(s state) error {
 	if err := requireDead(s); err != nil {
+		return err
+	}
+	if err := s.killLegacyProxy(); err != nil {
 		return err
 	}
 	// Go's RemoveAll uses openat(O_NOFOLLOW|O_DIRECTORY), readdir and unlinkat

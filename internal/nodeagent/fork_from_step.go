@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -15,13 +16,15 @@ import (
 )
 
 const (
-	MaxForkCount       = 64
-	forkDestroyTimeout = 30 * time.Second
+	MaxForkCount        = 64
+	forkDestroyTimeout  = 30 * time.Second
+	maxRolloutClockUnix = math.MaxInt64 / int64(time.Second)
 )
 
 var (
-	ErrInvalidForkCount = errors.New("invalid fork count")
-	ErrForkRolledBack   = errors.New("fork rolled back")
+	ErrInvalidForkCount    = errors.New("invalid fork count")
+	ErrInvalidRolloutClock = errors.New("fixedClockUnix outside supported range")
+	ErrForkRolledBack      = errors.New("fork rolled back")
 )
 
 // DeterministicRolloutSpec provides a workload seed and an optional guest
@@ -29,6 +32,11 @@ var (
 type DeterministicRolloutSpec struct {
 	Seed           uint64 `json:"seed"`
 	FixedClockUnix int64  `json:"fixedClockUnix"`
+}
+
+// Valid reports whether the optional clock fits the guest's nanosecond clock.
+func (d *DeterministicRolloutSpec) Valid() bool {
+	return d == nil || d.FixedClockUnix >= 0 && d.FixedClockUnix <= maxRolloutClockUnix
 }
 
 type ForkFromStepRequest struct {
@@ -117,6 +125,9 @@ func (f *StepForker) ForkFromStep(ctx context.Context, req ForkFromStepRequest) 
 	if req.Count < 1 || req.Count > MaxForkCount {
 		return ForkFromStepResult{}, ErrInvalidForkCount
 	}
+	if !req.Deterministic.Valid() {
+		return ForkFromStepResult{}, ErrInvalidRolloutClock
+	}
 	s, err := f.steps.rewindBegin(req.SourceSandboxID)
 	if err != nil {
 		return ForkFromStepResult{}, err
@@ -125,13 +136,13 @@ func (f *StepForker) ForkFromStep(ctx context.Context, req ForkFromStepRequest) 
 	if s == nil {
 		return ForkFromStepResult{}, ErrSandboxNotFound
 	}
-	index := s.rewindIndex(req.StepName)
-	if index < 0 {
-		return ForkFromStepResult{}, ErrStepNotFound
+	artifact, err := f.steps.restoreArtifact(s, req.StepName)
+	if err != nil {
+		return ForkFromStepResult{}, err
 	}
 	result := ForkFromStepResult{
 		SourceSandboxID: req.SourceSandboxID, Step: req.StepName,
-		Artifact: s.steps[index].Artifact.rewindClone(),
+		Artifact: artifact,
 		Branches: make([]ForkBranchResult, req.Count),
 	}
 	base := ForkSpawnSpec{

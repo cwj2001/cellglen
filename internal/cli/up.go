@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,6 +21,10 @@ import (
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
+
+var upPresetNames = slices.DeleteFunc(fctemplate.PresetNames(), func(name string) bool {
+	return name == fctemplate.BrowserPresetName
+})
 
 type upOptions struct {
 	dir                string
@@ -212,7 +217,6 @@ func buildRootfsAsRootForUser(ctx context.Context, exePath, deployDir string, pr
 		BaseImage:           preset.baseImage,
 		WithS3FS:            withS3FS,
 		WithCodeInterpreter: preset.withCodeInterpreter,
-		Port:                49990,
 		VCPUs:               1,
 		Memory:              preset.memory,
 		DiskMiB:             preset.diskSizeMiB,
@@ -335,15 +339,20 @@ func parseUpArgs(args []string) (upOptions, helpKind, error) {
 	if o.dir != "" && !isCanonicalAbs(o.dir) {
 		return o, helpNone, hintErr("--dir must be an absolute canonical path")
 	}
-	recipe, err := lookupTemplatePreset(o.preset)
-	if err != nil {
-		return o, helpNone, err
+	// up builds the rootfs separately and then captures it with --rootfs.
+	if o.preset == fctemplate.BrowserPresetName {
+		return o, helpNone, hintErr("--preset browser requires cellglen template build")
+	}
+	recipe, ok := lookupTemplatePreset(o.preset)
+	if !ok {
+		return o, helpNone, hintErr("unknown --preset (supported: " + strings.Join(upPresetNames, ", ") + ")")
 	}
 	o.recipe = recipe
-	o.sandboxDomain, err = normalizeSandboxDomainFlag(o.sandboxDomain)
+	domain, err := normalizeSandboxDomainFlag(o.sandboxDomain)
 	if err != nil {
 		return o, helpNone, err
 	}
+	o.sandboxDomain = domain
 	f.Visit(func(fl *flag.Flag) {
 		if fl.Name == "memory-pool-mb" {
 			o.memoryPoolExplicit = true

@@ -12,7 +12,9 @@ Run:
 
 from __future__ import annotations
 
+import base64
 import copy
+import gzip
 import json
 import os
 from pathlib import Path
@@ -101,13 +103,15 @@ class HelmChartTestCase(unittest.TestCase):
         cls.default_values = yaml.safe_load((CHART_DIR / "values.yaml").read_text(encoding="utf-8"))
         cls.values_schema = json.loads((CHART_DIR / "values.schema.json").read_text(encoding="utf-8"))
 
-    def helm_template(self, overrides: dict | None = None, kube_version: str = KUBE_VERSION) -> subprocess.CompletedProcess[str]:
+    def helm_template(
+        self, overrides: dict | None = None, kube_version: str = KUBE_VERSION, *, chart_dir: Path = CHART_DIR,
+    ) -> subprocess.CompletedProcess[str]:
         helm = shutil.which("helm")
         if not helm:
             self.skipTest("Helm 3 required to render chart")
         # Exercise Helm's own merge rules, schema validation and Sprig functions.
         return subprocess.run(
-            [helm, "template", "cellglen", str(CHART_DIR), "--namespace", "cellglen-system",
+            [helm, "template", "cellglen", str(chart_dir), "--namespace", "cellglen-system",
              "--kube-version", kube_version, "-f", "-"],
             input=json.dumps(overrides or {}),
             capture_output=True,
@@ -115,8 +119,8 @@ class HelmChartTestCase(unittest.TestCase):
             timeout=30,
         )
 
-    def render_chart(self, overrides: dict | None = None) -> list[dict]:
-        proc = self.helm_template(overrides)
+    def render_chart(self, overrides: dict | None = None, *, chart_dir: Path = CHART_DIR) -> list[dict]:
+        proc = self.helm_template(overrides, chart_dir=chart_dir)
         self.assertEqual(proc.returncode, 0, f"template render failed:\n{proc.stderr}")
         return [doc for doc in yaml.safe_load_all(proc.stdout) if doc is not None]
 
@@ -175,7 +179,6 @@ class HelmChartValidationTests(HelmChartTestCase):
             ("negative template cache limit", {"nodeAgent": {"config": {"templateCacheMaxBytes": -1}}}),
             ("fractional template cache limit", {"nodeAgent": {"config": {"templateCacheMaxBytes": 1.5}}}),
             ("string template cache limit", {"nodeAgent": {"config": {"templateCacheMaxBytes": "1024"}}}),
-            ("empty fake workDir", {"controller": {"templateBuild": {"backend": "fake", "workDir": ""}}}),
             ("empty Firecracker workDir", {"controller": {"templateBuild": {"backend": "firecracker", "workDir": ""}}}),
             ("non-object helper egress", {"nodeAgent": {"vmmHelper": {"egress": []}}}),
             ("truncated egress port range", {"nodeAgent": {"vmmHelper": {"egress": {
@@ -262,7 +265,7 @@ class HelmChartValidationTests(HelmChartTestCase):
             for key in ("preStopSleepSeconds", "shutdownDrainDelaySeconds"):
                 for bad in (-1, 31, 1.5, "5s"):
                     invalid_cases.append((f"{role}.{key}={bad}", {role: {key: bad}}))
-        invalid_helper_probes = [False, None, {"initialDelaySeconds": 1}]
+        invalid_helper_probes = [False, None, {"initialDelaySeconds": 1}, {"timeoutSeconds": 31}]
         invalid_helper_probes += [{"enabled": bad} for bad in ("true", 1, None)]
         invalid_helper_probes += [
             {key: bad}
@@ -382,7 +385,7 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertEqual(na_env["CELLGLEN_VMM_HELPER_SOCKET"], "/run/cellglen/vmm-helper.sock")
         self.assertEqual(node["worker"]["helperSocket"], na_env["CELLGLEN_VMM_HELPER_SOCKET"])
         self.assertNotIn("uffdHotset", node["worker"])
-        self.assertEqual(na_env["CELLGLEN_VMM_HELPER_NFT_BACKEND"], "netlink")
+        self.assertNotIn("CELLGLEN_VMM_HELPER_NFT_BACKEND", na_env)
         self.assertNotIn("CELLGLEN_FC_MEM_BACKEND", na_env)
         vols = {v["name"]: v for v in na_pod["volumes"]}
         self.assertEqual(vols["dev-kvm"]["hostPath"], {"path": "/dev/kvm", "type": "CharDevice"})
@@ -474,25 +477,139 @@ class HelmChartValidationTests(HelmChartTestCase):
 
     def test_controller_host_namespaces_only_for_kvm(self) -> None:
         local = {"controller": {"postgres": {"enabled": False}, "replicas": 1, "nodes": []},
-                 "nodeAgent": {"enabled": False, "worker": {"sharedMemfd": "on", "uffdHotset": False}}}
-        for mode in ("embedded", "firecracker", "fake"):
+                 "nodeAgent": {"enabled": False, "worker": {"uffdHotset": False}}}
+        for mode in ("embedded", "firecracker", "remote"):
             with self.subTest(mode=mode):
                 values = local if mode == "embedded" else {"controller": {
                     "persistence": {"enabled": True},
-                    "templateBuild": {"enabled": True, "backend": mode, "store": {"localDir": "/srv/bundles"}},
+                    "templateBuild": {"enabled": True, "backend": mode, "remote": REMOTE_TEMPLATE_BUILDER,
+                                      "store": {"localDir": "/srv/bundles"}},
                 }}
                 docs = self.render_chart(values)
                 app = next(d for d in docs if d["kind"] in ("Deployment", "StatefulSet"))
                 pod = app["spec"]["template"]["spec"]
-                self.assertIs(pod["hostPID"], mode != "fake")
-                self.assertIs(pod["hostNetwork"], mode != "fake")
+                self.assertIs(pod["hostPID"], mode != "remote")
+                self.assertIs(pod["hostNetwork"], mode != "remote")
                 self.assertEqual(pod.get("dnsPolicy", "ClusterFirst"),
-                                 "ClusterFirst" if mode == "fake" else "ClusterFirstWithHostNet")
+                                 "ClusterFirst" if mode == "remote" else "ClusterFirstWithHostNet")
                 if mode == "embedded":
                     worker = self.extract_configmap_json(docs, "-controller-config", "controller.json")["worker"]
-                    self.assertEqual(worker["sharedMemfd"], "on")
                     self.assertIs(worker["uffdHotset"], False)
                     self.assertEqual(worker["helperSocket"], "/run/cellglen/vmm-helper.sock")
+
+    def test_reused_retired_defaults_are_not_rendered(self) -> None:
+        # Helm upgrade --reuse-values substitutes the previous release's coalesced
+        # values for the new chart's defaults. Recreate that input offline.
+        # Fixture: the full values.yaml at df0e9a41, serialized as compressed JSON.
+        fixture = PROFILES / "v0.9.1-default-values.json.gz.b64"
+        historical_defaults = gzip.decompress(base64.b64decode(fixture.read_bytes()))
+        with tempfile.TemporaryDirectory(prefix="cellglen-helm-reuse-") as d:
+            chart = Path(d) / "cellglen"
+            shutil.copytree(CHART_DIR, chart, ignore=shutil.ignore_patterns("tests"))
+            (chart / "values.yaml").write_bytes(historical_defaults)
+            docs = self.render_chart({
+                "controller": {
+                    "workerProfile": {"sharedMemfd": ""},
+                    "persistence": {"enabled": True},
+                    "templateBuild": {
+                        "enabled": True,
+                        "store": {"localDir": "/srv/bundles"},
+                        "firecracker": {"baseStoreDir": "/srv/base-cache"},
+                    },
+                },
+                "nodeAgent": {
+                    "worker": {"balloon": {"free_page_reporting": True}},
+                    "config": {"balloonReclaim": {"enableFreePageReporting": False, "statsPollingIntervalS": 3}},
+                },
+            }, chart_dir=chart)
+        controller = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+        node = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+        self.assertNotIn("sharedMemfd", controller["worker"])
+        self.assertNotIn("sharedMemfd", node["worker"])
+        self.assertEqual(node["worker"]["balloon"], {"free_page_reporting": True})
+        self.assertEqual(node["balloonReclaim"], {"statsPollingIntervalS": 3})
+        firecracker = controller["templateBuild"]["firecracker"]
+        self.assertNotIn("baseRootfsDir", firecracker)
+        self.assertEqual(firecracker["baseStoreDir"], "/srv/base-cache")
+
+    def test_reused_active_retired_values_explain_failed_upgrade(self) -> None:
+        cases = [
+            ("nodeAgent.worker.sharedMemfd", {"nodeAgent": {"worker": {"sharedMemfd": value}}})
+            for value in ("auto", "on")
+        ] + [
+            ("controller.workerProfile.sharedMemfd", {"controller": {"workerProfile": {"sharedMemfd": value}}})
+            for value in ("auto", "on")
+        ] + [
+            ("controller.templateBuild.firecracker.baseRootfsDir", {
+                "controller": {"templateBuild": {"firecracker": {"baseRootfsDir": "/srv/old-rootfs"}}},
+            }),
+            ("controller.templateBuild.firecracker.baseRootfsDir", {
+                "controller": {"templateBuild": {"firecracker": {"containerRuntime": "oci",
+                                                                  "baseRootfsDir": "/srv/old-rootfs"}}},
+            }),
+            ("nodeAgent.config.balloonReclaim.enableFreePageReporting", {
+                "nodeAgent": {"config": {"balloonReclaim": {"enableFreePageReporting": True}}},
+            }),
+            ("controller.templateBuild.backend=fake", {
+                "controller": {"templateBuild": {"backend": "fake", "workDir": ""}},
+            }),
+        ]
+        # Upgrade errors also need to surface for values retained on disabled roles.
+        for disabled in (False, True):
+            for setting, override in cases:
+                with self.subTest(disabled=disabled, setting=setting, value=override):
+                    if disabled:
+                        override = deep_merge(override, {"controller": {"enabled": False}, "nodeAgent": {"enabled": False}})
+                    proc = self.helm_template(override)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(f"{setting} was removed in v0.9.2", proc.stderr)
+
+    def test_extra_config_omits_inactive_retired_settings_after_merge(self) -> None:
+        docs = self.render_chart({
+            "controller": {
+                "persistence": {"enabled": True},
+                "templateBuild": {"enabled": True, "store": {"localDir": "/srv/bundles"}},
+                "extraConfig": {
+                    "worker": {"sharedMemfd": "off", "cpuCount": 2},
+                    "templateBuild": {"firecracker": {"baseRootfsDir": "", "baseStoreDir": "/srv/base-cache"}},
+                },
+            },
+            "nodeAgent": {
+                "config": {"balloonReclaim": {"statsPollingIntervalS": 3}},
+                "extraConfig": {
+                    "worker": {"sharedMemfd": "", "uffdHotset": False},
+                    "balloonReclaim": {"enableFreePageReporting": False, "minStepMiB": 128},
+                },
+            },
+        })
+        controller = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+        node = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+        self.assertNotIn("sharedMemfd", controller["worker"])
+        self.assertEqual(controller["worker"]["cpuCount"], 2)
+        self.assertNotIn("sharedMemfd", node["worker"])
+        self.assertIs(node["worker"]["uffdHotset"], False)
+        self.assertEqual(node["balloonReclaim"], {"statsPollingIntervalS": 3, "minStepMiB": 128})
+        self.assertEqual(controller["templateBuild"]["store"]["localDir"], "/srv/bundles")
+        firecracker = controller["templateBuild"]["firecracker"]
+        self.assertNotIn("baseRootfsDir", firecracker)
+        self.assertEqual(firecracker["baseStoreDir"], "/srv/base-cache")
+
+    def test_extra_config_rejects_active_retired_settings(self) -> None:
+        cases = (
+            ("controller", "worker.sharedMemfd", {"worker": {"sharedMemfd": "on"}}),
+            ("nodeAgent", "worker.sharedMemfd", {"worker": {"sharedMemfd": "auto"}}),
+            ("controller", "templateBuild.firecracker.baseRootfsDir",
+             {"templateBuild": {"firecracker": {"baseRootfsDir": "/srv/old-rootfs"}}}),
+            ("controller", "templateBuild.backend=fake", {"templateBuild": {"backend": "fake"}}),
+            ("nodeAgent", "balloonReclaim.enableFreePageReporting",
+             {"balloonReclaim": {"enableFreePageReporting": True}}),
+        )
+        for enabled in (True, False):
+            for role, setting, extra in cases:
+                with self.subTest(enabled=enabled, role=role, setting=setting):
+                    proc = self.helm_template({role: {"enabled": enabled, "extraConfig": extra}})
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(f"{role}.extraConfig.{setting} was removed in v0.9.2", proc.stderr)
 
     def test_projected_runtime_and_private_owner_volumes(self) -> None:
         profile = helm_profile("ha-pg-registry.yaml")
@@ -638,14 +755,38 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertNotEqual(invalid.returncode, 0)
         self.assertIn("outboxDir", invalid.stderr)
 
-    def test_node_volume_catalog_override_and_host_socket_override(self) -> None:
+    def test_node_volume_limits_are_scoped_to_local_backend(self) -> None:
+        validator = jsonschema.Draft7Validator(self.values_schema)
         profile = helm_profile("volumes-sharedfs.yaml")
+        for invalid in ({"maxTotalBytes": 8 << 30}, {"catalogMode": "local-sqlite"}):
+            field = next(iter(invalid))
+            with self.subTest(field=field):
+                overrides = deep_merge(profile, {"nodeAgent": {"config": {"volumes": invalid}}})
+                with self.assertRaises(jsonschema.ValidationError):
+                    validator.validate(deep_merge(self.default_values, overrides))
+                proc = self.helm_template(overrides)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(field, proc.stderr)
+                bypass = self.helm_template(deep_merge(profile, {"nodeAgent": {"extraConfig": {"volumes": invalid}}}))
+                self.assertNotEqual(bypass.returncode, 0)
+                self.assertIn(field, bypass.stderr)
+
         docs = self.render_chart(deep_merge(profile, {"nodeAgent": {
-            "config": {"volumes": {"catalogMode": "local-sqlite"}},
-            "vmmHelper": {"hostSocketType": "Socket"},
+            "config": {"volumes": {"maxTotalBytes": 0, "catalogMode": "controller"}},
         }}))
-        node_cfg = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
-        self.assertEqual(node_cfg["volumes"]["catalogMode"], "local-sqlite")
+        volumes = self.extract_configmap_json(docs, "-node-agent-config", "node.json")["volumes"]
+        self.assertEqual(volumes["catalogMode"], "controller")
+        self.assertEqual(volumes["maxTotalBytes"], 0)
+
+        for backend in ({}, {"backend": "local"}):
+            local = {**backend, "catalogMode": "local-sqlite", "maxTotalBytes": 8 << 30}
+            with self.subTest(local=local):
+                docs = self.render_chart({"nodeAgent": {"config": {"volumes": local}}})
+                self.assertEqual(self.extract_configmap_json(docs, "-node-agent-config", "node.json")["volumes"], local)
+
+    def test_node_volume_profile_host_socket_override(self) -> None:
+        profile = helm_profile("volumes-sharedfs.yaml")
+        docs = self.render_chart(deep_merge(profile, {"nodeAgent": {"vmmHelper": {"hostSocketType": "Socket"}}}))
         pod = next(d for d in docs if d["kind"] == "DaemonSet")["spec"]["template"]["spec"]
         vol = next(v for v in pod["volumes"] if v["name"] == "vmm-helper-socket")
         self.assertEqual(vol["hostPath"], {"path": "/run/cellglen/vmm-helper.sock", "type": "Socket"})
@@ -1001,7 +1142,7 @@ class HelmChartValidationTests(HelmChartTestCase):
         audit = {"group": 43, "deniedEventsPerSecond": 50}
         docs = self.render_chart({
             "nodeAgent": {
-                "worker": {"memBackend": "uffd", "sharedMemfd": "auto", "uffdHotset": False},
+                "worker": {"memBackend": "uffd", "uffdHotset": False},
                 "vmmHelper": {
                     "mode": "sidecar",
                     "allowCredentialBroker": False,
@@ -1041,7 +1182,7 @@ class HelmChartValidationTests(HelmChartTestCase):
         })
         self.assertEqual(helper_c["livenessProbe"], {
             "exec": {"command": [
-                "/opt/cellglen/vmm-helper", "socket-check", "--socket=/run/cellglen/vmm-helper.sock", "--ping",
+                "/opt/cellglen/vmm-helper", "socket-check", "--socket=/run/cellglen/vmm-helper.sock", "--ping", "--timeout=2s",
             ]},
             "periodSeconds": 10, "timeoutSeconds": 2, "failureThreshold": 3,
         })
@@ -1087,9 +1228,9 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertEqual(helper_env["CELLGLEN_VMM_HELPER_WARM_POOL"], "16")
         na_env = {e["name"]: e["value"] for e in containers["node-agent"]["env"]}
         self.assertNotIn("CELLGLEN_FC_MEM_BACKEND", na_env)
+        self.assertNotIn("CELLGLEN_VMM_HELPER_NFT_BACKEND", na_env)
         worker = self.extract_configmap_json(docs, "-node-agent-config", "node.json")["worker"]
         self.assertEqual(worker["memBackend"], "uffd")
-        self.assertEqual(worker["sharedMemfd"], "auto")
         self.assertIs(worker["uffdHotset"], False)
         self.assertNotIn("jailerMemoryMerge", worker)
 
@@ -1103,6 +1244,7 @@ class HelmChartValidationTests(HelmChartTestCase):
             ("omitted", None, defaults),
             ("partial", {**unset, "periodSeconds": 7}, {**defaults, "periodSeconds": 7}),
             ("overrides", {"enabled": True, **overrides}, overrides),
+            ("maximum timeout", {"timeoutSeconds": 30}, {**defaults, "timeoutSeconds": 30}),
             ("disabled", {**unset, "enabled": False}, None),
         ):
             with self.subTest(case=name):
@@ -1120,7 +1262,17 @@ class HelmChartValidationTests(HelmChartTestCase):
                 if timing is None:
                     self.assertNotIn("livenessProbe", helper)
                 else:
-                    self.assertEqual(helper["livenessProbe"], {"exec": {"command": [*startup, "--ping"]}, **timing})
+                    command = [*startup, "--ping", f"--timeout={timing['timeoutSeconds']}s"]
+                    self.assertEqual(helper["livenessProbe"], {"exec": {"command": command}, **timing})
+
+    def test_sidecar_liveness_probe_rejects_timeout_above_helper_limit(self) -> None:
+        proc = self.helm_template({"nodeAgent": {"vmmHelper": {
+            "mode": "sidecar",
+            "sidecar": {"livenessProbe": {"timeoutSeconds": 31}},
+        }}})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("nodeAgent.vmmHelper.sidecar.livenessProbe.timeoutSeconds", proc.stderr.replace("/", "."))
+        self.assertIn("30", proc.stderr)
 
     def test_sidecar_omitted_defaults_and_explicit_zero(self) -> None:
         profile = helm_profile("sidecar.yaml")
@@ -1310,7 +1462,7 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertNotIn("CELLGLEN_VMM_HELPER_SOCKET", {e["name"] for e in container.get("env", [])})
 
     def test_template_build_backend_specific_config(self) -> None:
-        for backend in ("fake", "firecracker", "remote"):
+        for backend in ("firecracker", "remote"):
             with self.subTest(backend=backend):
                 work_dir = "/var/lib/cellglen/build-work"
                 docs = self.render_chart({
@@ -1339,17 +1491,15 @@ class HelmChartValidationTests(HelmChartTestCase):
                 self.assertEqual(mounts["template-build-work"], work_dir)
 
     def test_local_template_build_keeps_controller_requirements(self) -> None:
-        for backend in ("fake", "firecracker"):
-            with self.subTest(backend=backend, invalid="persistence"):
-                proc = self.helm_template({
-                    "controller": {"templateBuild": {
-                        "enabled": True,
-                        "backend": backend,
-                        "store": {"localDir": "/var/lib/cellglen/template-bundles"},
-                    }},
-                })
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertIn("templateBuild requires controller.persistence.enabled", proc.stderr)
+        proc = self.helm_template({
+            "controller": {"templateBuild": {
+                "enabled": True,
+                "backend": "firecracker",
+                "store": {"localDir": "/var/lib/cellglen/template-bundles"},
+            }},
+        })
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("templateBuild requires controller.persistence.enabled", proc.stderr)
 
         proc = self.helm_template({
             "controller": {
@@ -1457,7 +1607,7 @@ class HelmChartValidationTests(HelmChartTestCase):
             },
             "controller": {
                 "apiKeySha256": sha256_valid,
-                "workerProfile": {"sharedMemfd": "off", "uffdHotset": False},
+                "workerProfile": {"uffdHotset": False},
                 "replicas": 2,
                 "persistence": {"enabled": True},
                 "config": {
@@ -1497,7 +1647,7 @@ class HelmChartValidationTests(HelmChartTestCase):
                 ],
             },
             "nodeAgent": {
-                "worker": {"sharedMemfd": "auto", "uffdHotset": True},
+                "worker": {"uffdHotset": True},
                 "config": {
                     "httpPorts": [8080],
                 },
@@ -1552,7 +1702,6 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertTrue(set(na_cfg["worker"]).issubset(worker_fields))
         for worker, profile in ((ctrl_cfg["worker"], rich_overrides["controller"]["workerProfile"]),
                                 (na_cfg["worker"], rich_overrides["nodeAgent"]["worker"])):
-            self.assertEqual(worker["sharedMemfd"], profile["sharedMemfd"])
             self.assertIs(worker["uffdHotset"], profile["uffdHotset"])
         self.assertTrue(set(na_cfg["nodeResources"]).issubset(res_fields))
         self.assertTrue(set(ctrl_cfg["checkpointStore"]).issubset(cs_fields))

@@ -137,7 +137,7 @@ The `201` response contains `spawnCapability`. Alternatively, pass the same opti
   - `readOnly` applies per mount. Omitting it requests write access. A missing export, disabled sharing or a write request on a read-only export returns `409`; malformed mounts return `400`.
 - **`httpPorts`**: restrict this sandbox to the specified application ports within the node policy. An empty array blocks all application HTTP traffic. Port `49983` is reserved for `envd`.
 - **`timeout`**: integer seconds (`1..maxTimeoutSeconds`, hard ceiling `86400`); omission uses `defaultTimeoutSeconds`.
-- **`deterministic`**: optional `{"seed":1,"fixedClockUnix":0}`. The node supplies `CELLGLEN_ROLLOUT_SEED` and `CELLGLEN_FIXED_CLOCK_UNIX` to the workload and records both values in sandbox metadata. Unknown options return `400`.
+- **`deterministic`**: optional `{"seed":1,"fixedClockUnix":0}`. The node supplies `CELLGLEN_ROLLOUT_SEED` and `CELLGLEN_FIXED_CLOCK_UNIX` to the workload and records both values in sandbox metadata. `fixedClockUnix` is in whole seconds from `0` through `9223372036`; out-of-range values and unknown options return `400`. On restored branches, `/exec` and process starts inherit rollout defaults unless the caller overrides them or clears the environment.
 - **`tolerations`**: optional array of up to 32 rules, for example `[{"key":"pool","value":"gpu","effect":"NoSchedule"}]`. A node must match a toleration for every `NoSchedule` taint. `PreferNoSchedule` lowers preference instead. The default operator is `Equal`; `Exists` matches any value and requires the value to be omitted or empty. Tolerations do not override unhealthy node conditions.
 - **`metadata` / `envVars`**: up to `64` entries each; keys `1..128` bytes (`envVars` keys match `[A-Za-z_][A-Za-z0-9_]{0,127}`), values up to `4096` bytes without NUL.
 - **`autoPause`**: optional boolean (`false` by default). When `true`, lease expiry automatically hibernates the sandbox (falling back to resident `paused` if `maxSnapshots` is full) for `autoPauseRetentionSeconds` (default 30 days) instead of deleting it. With traffic wake enabled, authenticated traffic arriving before suspension starts renews the original timeout in place. If suspension has started, callers wait for it to settle and share one same-identity resume.
@@ -343,10 +343,10 @@ All routes require `X-API-KEY`. `GET /v3/templates` is a read-only catalog query
 
 | Method and path | Request / Query | Response |
 | --- | --- | --- |
-| `GET /v3/templates` | No body | `200` array of observed and managed templates |
+| `GET /v3/templates` | No body | `200` array of observed and managed templates; `tags` belong to the matching managed manifest generation |
 | `POST /v3/templates/pull` | `{image, alias?, cpuCount?, memoryMB?, diskSizeMB?}` | `202` building or `200` ready. Returns `templateID`, `buildID`, `manifestDigest`, `status` and `cacheHit`. A registry miss returns `404 image_not_found`, distinct from `404 image_not_cached` on a create without automatic import. |
-| `POST /v3/templates` | `{templateID?, alias\|name?, baseImage\|fromImage\|image?, dockerfile?, buildArgs?, cpuCount?, memoryMB?, diskSizeMB?, startCmd?, readyCmd?, withS3FS?, tags?}` | `202` `{templateID, buildID, status, alias, aliases, names, cpuCount, memoryMB, diskSizeMB, createdAt}`; `409` on ID/alias conflict |
-| `POST /v3/templates/{templateID}/builds/{buildID}` | Empty or JSON object | `202` build-trigger acknowledgment for the queued build (`404` if unknown) |
+| `POST /v3/templates` | `{templateID?, alias\|name?, baseImage\|fromImage\|image?, dockerfile?, buildArgs?, cpuCount?, memoryMB?, diskSizeMB?, startCmd?, readyCmd?, withS3FS?, tags?}` | `202` `{templateID, buildID, status, alias, aliases, names, tags?, cpuCount, memoryMB, diskSizeMB, createdAt}`; `409` on ID/alias conflict |
+| `POST /v3/templates/{templateID}/builds/{buildID}` | Empty or JSON object | `202` idempotent acknowledgment only; submission already queues the build (`404` if unknown) |
 | `GET /v3/templates/{templateID}/builds/{buildID}/status` | Optional `?logsOffset=N` | `200` build info plus `logs`, `logEntries`, `logsOffset`, `manifestSHA256`, `bundleSHA256`, `bundleBytes`, `syncedNodes`, `syncErrors`, `updatedAt`, `finishedAt`, and optional `error`/`reason` |
 | `DELETE /v3/templates/{templateID}` | No body | `204` after removing a managed template from store and synced nodes; `409` if a build is in progress or sandboxes use it |
 
@@ -466,15 +466,14 @@ Only these normalized paths are forwarded. Guest bootstrap, broker CA, identity 
 
 | Method | Allowed Paths |
 | --- | --- |
-| `GET` | `/health`, `/files`, `/envs`, `/metrics`, `/pty`, `/pty/attach`, `/workspace/checkpoints` |
-| `POST` | `/files`, `/files/compose`, `/exec`, `/pty`, `/pty/input`, `/pty/resize`, `/workspace/checkpoints`, `/workspace/checkpoints/{name}/restore`, `/process.Process/{method}`, `/filesystem.Filesystem/{method}` |
-| `DELETE` | `/pty`, `/workspace/checkpoints/{name}` |
+| `GET` | `/health`, `/files`, `/envs`, `/metrics`, `/pty`, `/pty/attach` |
+| `POST` | `/files`, `/files/compose`, `/exec`, `/pty`, `/pty/input`, `/pty/resize`, `/process.Process/{method}`, `/filesystem.Filesystem/{method}` |
+| `DELETE` | `/pty` |
 
 - **Reconnectable PTY**: create or list shells at `/pty`; select one with `?shell_id=...` for attach, input, resize and delete. Attach accepts `replay=true`.
 - **Directory transfers**: stream tar with `GET /files?path=DIR&format=tar` or `POST /files?path=DIR&extract=tar`. Use the sandbox token, not a signed single-file URL. The default limits are 4096 entries, 256 MiB total, 64 MiB per file, and 32 path components. Traversal, escaping symlinks and special devices are refused.
 - **Directory downloads**: `Accept-Encoding: gzip` requests HTTP compression. The response is `application/x-tar`; failures after streaming starts leave the archive unfinished and set the `X-Cellglen-Tar-Error` trailer. Consume the [Python SDK download](../guides/commands-and-files.md#directory-downloads-with-the-cellglen-python-sdk) to EOF to check for an incomplete archive.
-- **Workspace files**: `POST /workspace/checkpoints` with `{"name":"save"}` returns `201` with `name`, `createdAt`, `copyMode` (`reflink` or `full_copy`) and `approxBytesUsed` (copied file payload, not future copy-on-write blocks). Use `rootPath` in the body to select a directory under `/workspace`, and in the query for list, restore and delete. Restore and delete return `204`. Both create and restore reject unsafe mount boundaries with `409` before copying or replacing files.
-- **Workspace copy budget**: Default ext4 guests use `full_copy`. The `256 MiB` budget is shared across roots and includes both retained checkpoints and temporary staging. With no other copies, **`128 MiB` is the largest restorable single checkpoint**: restore needs another `128 MiB` while the saved copy still exists. Other checkpoints or low disk space reduce that limit. The guest reserves 1/16 of the filesystem (up to `64 MiB`) as free space; insufficient budget or space returns `507`. The `<10 ms` `FICLONE` result applies only to reflink-capable filesystems.
+- **File history**: use Git for file revisions or [step checkpoints and rewind](#step-checkpoints-and-rewind) for VM state. Guest workspace checkpoint routes are no longer available.
 
 - Optional Basic `Authorization` selects the guest username (empty password, `<=128` B) rather than management auth.
 - **Signed file URLs (`GET` / `POST /files`)**: Instead of `X-Access-Token`, callers may supply query parameters `path`, `signature`, optional `username`, and `signature_expiration` (Unix seconds). Supports both E2B `v1_` (unpadded standard-base64 SHA-256) and `v2_` (HMAC-SHA256, requires `signature_expiration`) signatures without exposing `envdAccessToken` in the URL; expired or invalid signatures return `401`.

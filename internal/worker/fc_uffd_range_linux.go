@@ -62,22 +62,6 @@ func RemoteRangeReaderFromContext(ctx context.Context) *checkpointstore.RangeChu
 	return h.reader.Load()
 }
 
-// EncodeMemoryToRangeChunkObject borrows mem without moving its offset.
-func EncodeMemoryToRangeChunkObject(ctx context.Context, mem *os.File, logicalSize int64, chunkSize uint32) ([]byte, error) {
-	if mem == nil || !fcLogicalSize(logicalSize) || chunkSize == 0 {
-		return nil, checkpointstore.ErrInvalid
-	}
-	st, err := mem.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !st.Mode().IsRegular() || st.Size() < logicalSize {
-		return nil, checkpointstore.ErrInvalid
-	}
-	return checkpointstore.EncodeRangeChunkedReader(ctx, io.NewSectionReader(mem, 0, logicalSize), logicalSize, chunkSize,
-		checkpointstore.EncodeRangeChunkOptions{Zstd: true, SparseZeros: true})
-}
-
 // EncodeMemoryToRangeChunkFile streams the encoded image to dst without moving mem's offset.
 func EncodeMemoryToRangeChunkFile(ctx context.Context, mem *os.File, dst *os.File, logicalSize int64, chunkSize uint32) (int64, string, error) {
 	if mem == nil || dst == nil || !fcLogicalSize(logicalSize) || chunkSize == 0 {
@@ -268,7 +252,9 @@ func (b *RangeChunkUFFDBacking) StartHydration(vmDir string) error {
 	return nil
 }
 
-func (b *RangeChunkUFFDBacking) IsRemoteBacking() bool    { return !b.fullyHydrated.Load() && b.nonZeroCount > 0 }
+func (b *RangeChunkUFFDBacking) IsRemoteBacking() bool {
+	return !b.fullyHydrated.Load() && b.nonZeroCount > 0
+}
 func (b *RangeChunkUFFDBacking) HydratedDataBytes() int64 { return b.nonZeroBytes }
 func (b *RangeChunkUFFDBacking) Size() int64              { return b.logicalSize }
 

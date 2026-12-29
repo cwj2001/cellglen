@@ -294,7 +294,7 @@ controller:
 
   # Baseline worker profile metadata validated by the controller (`worker.Config`).
   # In remote cluster mode, worker.templates must remain empty on the controller.
-  # Supports the same sharedMemfd and uffdHotset options as nodeAgent.worker.
+  # Supports the same uffdHotset option as nodeAgent.worker.
   workerProfile:
     firecracker: "/opt/cellglen/firecracker"
     kernel: "/opt/cellglen/vmlinux"
@@ -340,8 +340,7 @@ controller:
   # Opt-in online OCI/Dockerfile template builder (`POST /v3/templates`).
   templateBuild:
     enabled: false
-    # "firecracker" requires host-systemd, "remote" delegates to a mutual-TLS
-    # builder pool, and "fake" is for tests.
+    # "firecracker" requires host-systemd; "remote" delegates to a mutual-TLS builder pool.
     backend: "firecracker"
     # Set to "" with the remote backend to omit the workspace volume.
     workDir: "/var/lib/cellglen/template-builds"
@@ -387,7 +386,6 @@ controller:
       envd: "/opt/cellglen/cellglen-envd"
       source: "/var/lib/cellglen/templates/base" # May be "" with containerRuntime: oci.
       baseImageDiskPath: ""
-      baseRootfsDir: ""
       baseStoreDir: ""
       volumeSlots: 0
       balloon: null
@@ -792,8 +790,8 @@ nodeAgent:
     enableRangeUffdRestore: false
     # Omitted preserves authenticated request opt-in; false disables it.
     # phaseTrace: false
-    # {backend: object, catalogMode: controller, maxTotalBytes: 0, objectPrefix: ...}
-    # or {backend: local}. Object volume leases go through the controller's mTLS API.
+    # {backend: object, catalogMode: controller, objectPrefix: ...}
+    # or {backend: local, maxTotalBytes: ...}. Object volume leases go through the controller's mTLS API.
     volumes: null
     # Optional nodeagent.Config objects; use duration strings such as "500ms" or "1m".
     # psi: {enabled: true, cgroupRoot: /sys/fs/cgroup, memoryHighEnter: 6}
@@ -815,7 +813,6 @@ nodeAgent:
     templates: []
     baseStoreDir: ""
     memBackend: auto  # file, uffd or auto; no environment override
-    sharedMemfd: "off"  # "off", "auto" or "on" for UFFD restores
     uffdHotset: null    # omit for the runtime default (enabled); false disables
     balloon: null  # {amount_mib: 0, deflate_on_oom: true, stats_polling_interval_s: 5}
     sharedFS:

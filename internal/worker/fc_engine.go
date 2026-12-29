@@ -2,7 +2,6 @@ package worker
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -228,39 +227,6 @@ func (f *Firecracker) validateInstance(i core.Instance) error {
 	tpl, ok := f.registeredTemplate(i.TemplateID)
 	_, err := f.instanceBootMode(i, tpl, ok)
 	return err
-}
-
-func (f *Firecracker) instanceBootMode(i core.Instance, tpl fcValidatedTemplate, ok bool) (BootMode, error) {
-	m := tpl.manifest
-	if !ok {
-		if len(f.w.config.Templates) != 0 {
-			return "", errors.New("unknown Firecracker template")
-		}
-		tpl = f.legacyBootTemplate()
-		m = tpl.manifest
-		if m.VCPUs == 0 {
-			return BootModeSnapshotRestore, f.w.validateInstance(i)
-		}
-	}
-	if !identifier.MatchString(i.ID) || core.ValidateStorageMode(i.StorageMode, i.StorageBindingID) != nil || (i.StorageMode != "none" && !identifier.MatchString(i.StorageBindingID)) || core.ValidateGuestPortMappings(i.Ports) != nil || len(i.AccessToken) < 32 || strings.ContainsAny(i.AccessToken, "\r\n\x00") || i.DiskSizeMB != m.DiskSizeMB {
-		return "", errors.New("instance violates fixed worker contract")
-	}
-	if i.CPUCount == m.VCPUs && i.MemoryMB == m.MemMiB {
-		return BootModeSnapshotRestore, nil
-	}
-	// The worker's configured geometry is a template default, not a host
-	// capacity promise. The actual request still goes through node admission.
-	plan, err := resolveValidatedBootSpec(cmp.Or(i.TemplateID, "default"), tpl, RuntimeSpecRequest{
-		VCPUs: i.CPUCount, MemMiB: i.MemoryMB, DiskMiB: i.DiskSizeMB,
-		AllowColdBoot: true, MaxVCPUs: maxFirecrackerVCPUs, MaxMemMiB: 1048576,
-	})
-	if err != nil {
-		return "", err
-	}
-	if _, supported := f.driver.(fcColdBootDriver); plan.Mode == BootModeCold && !supported {
-		return "", fmt.Errorf("%w: driver cannot cold boot", ErrUnsupportedSpec)
-	}
-	return plan.Mode, nil
 }
 
 func (f *Firecracker) validateSuspension(ctx context.Context, i core.Instance) error {
@@ -1019,22 +985,21 @@ func cloneFCRootfs(ctx context.Context, driver fcDriver, src, dst string, verifi
 	return nil
 }
 func (f *Firecracker) Provision(ctx context.Context, i core.Instance, s core.Storage) (core.LifecycleResult, error) {
-	return f.start(ctx, i, s, nil, nil)
+	return f.start(ctx, i, s, nil)
 }
 func (f *Firecracker) Restore(ctx context.Context, i core.Instance, s core.Storage, snap core.Snapshot) (core.LifecycleResult, error) {
-	return f.start(ctx, i, s, &snap, nil)
+	return f.start(ctx, i, s, &snap)
 }
 
-// cont, when set, restores the same instance from its own hibernation capture:
-// the original token stays, no identity rotation happens, and the witness is
-// advanced to running only after a confirmed workload thaw.
-func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage, snap *core.Snapshot, cont *suspensionWitness) (core.LifecycleResult, error) {
-	return f.startVM(ctx, i, s, snap, cont, nil)
+func (f *Firecracker) start(ctx context.Context, i core.Instance, s core.Storage, snap *core.Snapshot) (core.LifecycleResult, error) {
+	return f.startVM(ctx, i, s, snap, nil, nil, nil)
 }
 
 // A rewind owns the existing network from the first teardown attempt, even
 // before the new resource claim exists. All other starts acquire it below.
-func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Storage, snap *core.Snapshot, cont *suspensionWitness, retained *fcNetwork) (result core.LifecycleResult, err error) {
+// A rewind or wake passes its checked descriptor and a continuation witness:
+// the guest keeps its identity, and the witness advances only after thaw.
+func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Storage, snap *core.Snapshot, cont *suspensionWitness, retained *fcNetwork, descriptor *fcCheckpointDescriptor) (result core.LifecycleResult, err error) {
 	tpl, registered := f.pinTemplate(i.TemplateID)
 	defer f.releaseTemplate(tpl.cache)
 	stage := "validation"
@@ -1131,6 +1096,44 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			return
 		}
 	}
+	coldRestore, restoringCold := ctx.Value(checkpointColdBootKey{}).(fcCheckpointColdBoot)
+	var source string
+	var d fcCheckpointDescriptor
+	if snap != nil {
+		id, refErr := fcSnapshotID(snap.EngineRef)
+		if refErr != nil {
+			err = refErr
+			return
+		}
+		egressMatches := snap.Egress.Digest == i.Egress.Digest
+		if cont == nil && !egressMatches {
+			egressMatches = egress.SameBasePolicy(snap.Egress, i.Egress)
+		}
+		if id != snap.ID || len(snap.AccessToken) < 32 || (snap.AccessToken == i.AccessToken) != (cont != nil) || snap.StorageMode != i.StorageMode || snap.StorageBindingID != i.StorageBindingID || snap.Endpoint != s.Endpoint || snap.Bucket != s.Bucket || !egressMatches {
+			err = errors.New("snapshot identity, storage or egress mismatch")
+			return
+		}
+		source = filepath.Join(f.Config().Home, "snapshots", id)
+		if _, err = os.Stat(filepath.Join(source, "complete")); err != nil {
+			return
+		}
+		switch {
+		case coldRestore.rootfs != nil:
+			d = *coldRestore.rootfs // already bound to the approved rootfs-only graph
+		case descriptor != nil:
+			d = *descriptor
+		default:
+			if d, err = readFCOptionalDescriptor(source); err != nil {
+				return
+			}
+		}
+		// Captured envd memory may still execute hooks even though this
+		// worker no longer configures them. A fresh boot cannot load it.
+		if !restoringCold && d.hasRetiredLifecycleHooks {
+			stage, err = fcRetiredLifecycleHooksStage, ErrRetiredCheckpointHooks
+			return
+		}
+	}
 	if retained != nil {
 		rewindEntered = true
 		if err = f.removeVM(ctx, i, retained); err != nil {
@@ -1148,7 +1151,6 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	// A snapshot cannot gain or lose a NIC at load time. A networked
 	// provision from a no-NIC template needs a fresh machine on the same disk.
 	airGapped := tpl.manifest.Vsock && f.AirGappedEligible(i)
-	coldRestore, restoringCold := ctx.Value(checkpointColdBootKey{}).(fcCheckpointColdBoot)
 	cold := restoringCold || snap == nil && (mode == BootModeCold || tpl.manifest.Vsock && !airGapped || len(specs) != 0)
 	rootfsInit := tpl.manifest.Init
 	if cold && cont != nil && len(specs) != 0 {
@@ -1227,7 +1229,6 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		err = errors.New("Firecracker materialized snapshot directory already exists")
 		return
 	}
-	var source string
 	var compact *fcHibernationMetadata
 	var base *fcVerifiedBase
 	var overlay *fcUFFDOverlay
@@ -1237,38 +1238,14 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			source = f.w.config.TemplateDir
 		}
 	} else {
-		var id string
-		id, err = fcSnapshotID(snap.EngineRef)
-		if err != nil {
-			return
-		}
-		egressMatches := snap.Egress.Digest == i.Egress.Digest
-		if cont == nil && !egressMatches {
-			egressMatches = egress.SameBasePolicy(snap.Egress, i.Egress)
-		}
-		if id != snap.ID || len(snap.AccessToken) < 32 || (snap.AccessToken == i.AccessToken) != (cont != nil) || snap.StorageMode != i.StorageMode || snap.StorageBindingID != i.StorageBindingID || snap.Endpoint != s.Endpoint || snap.Bucket != s.Bucket || !egressMatches {
-			err = errors.New("snapshot identity, storage or egress mismatch")
-			return
-		}
-		source = filepath.Join(f.Config().Home, "snapshots", id)
-		if _, err = os.Stat(filepath.Join(source, "complete")); err != nil {
-			return
-		}
 		if compact, err = readFCHibernation(source); err != nil {
 			return
 		}
-		d := coldRestore.rootfs // already bound to the approved graph for a rootfs-only restore
-		if d != nil {
+		if d.Schema != "" {
 			rootfsInit = d.Init
-		} else {
-			desc, _, derr := readFCDescriptor(source)
-			d = &desc
-			if derr == nil {
-				rootfsInit = d.Init
-			} else if compact != nil || !errors.Is(derr, os.ErrNotExist) {
-				err = derr
-				return
-			}
+		} else if compact != nil {
+			err = errors.New("Firecracker hibernation descriptor missing")
+			return
 		}
 		if d.BaseImageSHA256 != tpl.manifest.BaseImageSHA256 || !cold && d.TemplateID != "" && d.TemplateID != i.TemplateID {
 			err = errors.New("snapshot template mismatch")
@@ -1296,7 +1273,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			return
 		}
 		if compact != nil {
-			if !compact.matches(*d) || !d.matchesDisk(i.DiskSizeMB) {
+			if !compact.matches(d) || !d.matchesDisk(i.DiskSizeMB) {
 				err = errors.New("hibernation descriptor or disk size mismatch")
 				return
 			}
@@ -1938,7 +1915,7 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 	}
 	f.EvictVsock(i.ID)
 	// Retire the stopped run's memory even when rewind keeps its slot.
-	if memErr := errors.Join(f.closeSharedMemfd(i.ID), f.closeUFFD(i.ID)); memErr != nil {
+	if memErr := f.closeUFFD(i.ID); memErr != nil {
 		defer func() { err = errors.Join(err, memErr) }()
 	}
 	if err := os.RemoveAll(f.materializedSnapshotDir(i.ID)); err != nil {

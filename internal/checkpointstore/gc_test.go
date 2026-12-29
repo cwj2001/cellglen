@@ -103,7 +103,7 @@ func TestRunGCMarksAndSweeps(t *testing.T) {
 	if err := WriteFullArchive(ctx, &full, descriptor, []ArchiveSourceMember{{Name: "disk", Path: basePath}}); err != nil {
 		t.Fatal(err)
 	}
-	w, err := NewDiffArchiveWriter(&diff, descriptor, 1)
+	w, err := NewDiffArchiveWriterWithWorkers(&diff, descriptor, 1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

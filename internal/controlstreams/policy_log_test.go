@@ -3,6 +3,7 @@ package controlstreams
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -26,6 +27,37 @@ func TestPolicyRollbackEnvelope(t *testing.T) {
 				Revision: tc.rev, ParentRevision: tc.parent, RollbackToRevision: tc.rollback}
 			if err := ValidatePolicy(p); (err == nil) != tc.valid {
 				t.Fatalf("ValidatePolicy: %v", err)
+			}
+		})
+	}
+}
+
+func TestPolicyLogDiscardsOnlyHistoricalBalloonReportingBooleans(t *testing.T) {
+	for _, tc := range []struct {
+		name, balloon, want string
+	}{
+		{"only legacy flag", `{"enableFreePageReporting":true}`, `{}`},
+		{"escaped field with sibling", `{"enableFreePage\u0052eporting":false,"cooldown":"5s"}`, `{"cooldown":"5s"}`},
+		{"null flag", `{"enableFreePageReporting":null}`, ""},
+		{"quoted flag", `{"enableFreePageReporting":"true"}`, ""},
+		{"numeric flag", `{"enableFreePageReporting":1}`, ""},
+		{"duplicate flag", `{"enableFreePageReporting":false,"enableFreePageReporting":true}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(`{"schemaVersion":1,"clusterId":"test","revision":1,"scope":{"kind":"cluster"},"governance":{"balloonReclaim":%s}}`, tc.balloon))
+			var entry PolicyLogEntry
+			err := json.Unmarshal(raw, &entry)
+			if tc.want == "" {
+				if err == nil {
+					t.Fatalf("journal replay accepted %s", tc.balloon)
+				}
+				return
+			}
+			if err != nil || entry.Governance == nil || string(entry.Governance.BalloonReclaim) != tc.want {
+				t.Fatalf("journal replay changed balloon policy: %+v, %v; want %s", entry.Governance, err, tc.want)
+			}
+			if _, err := DecodePolicy(raw, true); err == nil {
+				t.Fatalf("strict decoding accepted %s", tc.balloon)
 			}
 		})
 	}

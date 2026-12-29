@@ -34,7 +34,7 @@ const (
 	networkFallbackDNS = "options timeout:1 attempts:1 ndots:1\nnameserver 127.0.0.1\n"
 )
 
-func requireNetworkOK(t *testing.T, err error) {
+func requireOK(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
@@ -71,25 +71,25 @@ func (g *networkTestGuest) path(rel string) string { return filepath.Join(g.root
 
 func (g *networkTestGuest) mkdir(rel string, mode fs.FileMode) {
 	g.t.Helper()
-	requireNetworkOK(g.t, os.MkdirAll(g.path(rel), mode))
-	requireNetworkOK(g.t, os.Chmod(g.path(rel), mode))
+	requireOK(g.t, os.MkdirAll(g.path(rel), mode))
+	requireOK(g.t, os.Chmod(g.path(rel), mode))
 }
 
 func (g *networkTestGuest) file(rel, content string, mode fs.FileMode) {
 	g.t.Helper()
-	requireNetworkOK(g.t, os.WriteFile(g.path(rel), []byte(content), mode))
-	requireNetworkOK(g.t, os.Chmod(g.path(rel), mode))
+	requireOK(g.t, os.WriteFile(g.path(rel), []byte(content), mode))
+	requireOK(g.t, os.Chmod(g.path(rel), mode))
 }
 
 func (g *networkTestGuest) checkFile(rel, content string, mode fs.FileMode) {
 	g.t.Helper()
 	info, err := os.Lstat(g.path(rel))
-	requireNetworkOK(g.t, err)
+	requireOK(g.t, err)
 	if info.Mode() != mode {
 		g.t.Errorf("%s mode = %v, want %v", rel, info.Mode(), mode)
 	}
 	data, err := os.ReadFile(g.path(rel))
-	requireNetworkOK(g.t, err)
+	requireOK(g.t, err)
 	if string(data) != content {
 		g.t.Errorf("%s = %q, want %q", rel, data, content)
 	}
@@ -140,7 +140,7 @@ func TestGuestNetworkInitIPv4(t *testing.T) {
 	g := newNetworkTestGuest(t)
 	g.file(networkEth0+"disable_ipv6", "0\n", 0o644)
 	g.file("etc/user-dns", "old DNS\n", 0o600)
-	requireNetworkOK(t, os.Symlink("user-dns", g.path(networkDNS)))
+	requireOK(t, os.Symlink("user-dns", g.path(networkDNS)))
 	w := g.init(`{"resolvMode":"replace","resolvers":["172.30.0.1","2001:db8::53"]}`, http.StatusNoContent)
 	checkNetworkHeaders(t, w, map[string]string{
 		"Cache-Control": "no-store", "X-Envd-Version": "0.10.1", "X-Envd-Guest-Network": "applied-v1", "X-Envd-Init-Ready": "ready-v1",
@@ -179,19 +179,19 @@ func TestGuestNetworkInitKeepsPristineIPv4(t *testing.T) {
 	disable := networkEth0 + "disable_ipv6"
 	g.file(disable, "1\n", 0o644)
 	old := time.Unix(1700000000, 0)
-	requireNetworkOK(t, os.Chtimes(g.path(disable), old, old))
+	requireOK(t, os.Chtimes(g.path(disable), old, old))
 	before, err := os.Lstat(g.path(networkDNS))
-	requireNetworkOK(t, err)
+	requireOK(t, err)
 
 	g.init(`{"resolvMode":"replace"}`, http.StatusNoContent)
 	after, err := os.Lstat(g.path(networkDNS))
-	requireNetworkOK(t, err)
+	requireOK(t, err)
 	if !os.SameFile(before, after) {
 		t.Fatal("replaced the already-correct resolver inode")
 	}
 	g.checkFile(networkDNS, networkFallbackDNS, 0o644)
 	sysctl, err := os.Stat(g.path(disable))
-	requireNetworkOK(t, err)
+	requireOK(t, err)
 	if !sysctl.ModTime().Equal(old) {
 		t.Fatal("rewrote already-disabled IPv6 sysctl")
 	}
@@ -202,7 +202,7 @@ func TestGuestNetworkInitKeepsPristineIPv4(t *testing.T) {
 	g.file(disable, "0\n", 0o644)
 	g.bootstrap(`{"resolvMode":"replace"}`, http.StatusNoContent)
 	after, err = os.Lstat(g.path(networkDNS))
-	requireNetworkOK(t, err)
+	requireOK(t, err)
 	if os.SameFile(before, after) {
 		t.Fatal("did not atomically replace the modified resolver")
 	}
@@ -220,12 +220,12 @@ func TestGuestNetworkInitReplacesUnsafeOrDifferentResolver(t *testing.T) {
 			case "symlink", "hardlink":
 				g.file("etc/other", networkFallbackDNS, 0o644)
 				if name == "symlink" {
-					requireNetworkOK(t, os.Symlink("other", g.path(networkDNS)))
+					requireOK(t, os.Symlink("other", g.path(networkDNS)))
 				} else {
-					requireNetworkOK(t, os.Link(g.path("etc/other"), g.path(networkDNS)))
+					requireOK(t, os.Link(g.path("etc/other"), g.path(networkDNS)))
 				}
 			case "FIFO":
-				requireNetworkOK(t, unix.Mkfifo(g.path(networkDNS), 0o644))
+				requireOK(t, unix.Mkfifo(g.path(networkDNS), 0o644))
 			case "wrong permissions":
 				g.file(networkDNS, networkFallbackDNS, 0o664)
 			case "special bits":
@@ -242,10 +242,10 @@ func TestGuestNetworkInitReplacesUnsafeOrDifferentResolver(t *testing.T) {
 				want = "options timeout:1 attempts:1 ndots:1\nnameserver 192.0.2.53\nnameserver 2001:db8::53\n"
 			}
 			before, err := os.Lstat(g.path(networkDNS))
-			requireNetworkOK(t, err)
+			requireOK(t, err)
 			g.init(payload, http.StatusNoContent)
 			after, err := os.Lstat(g.path(networkDNS))
-			requireNetworkOK(t, err)
+			requireOK(t, err)
 			if os.SameFile(before, after) {
 				t.Fatal("unsafe or different resolver was not atomically replaced")
 			}
@@ -305,16 +305,16 @@ func TestGuestNetworkInitRejectsUnsafeParents(t *testing.T) {
 				g.file(networkEth0+"disable_ipv6", "0\n", 0o644)
 				switch problem {
 				case "world-writable":
-					requireNetworkOK(t, os.Chmod(g.path(dir), 0o777))
+					requireOK(t, os.Chmod(g.path(dir), 0o777))
 				case "sticky":
-					requireNetworkOK(t, os.Chmod(g.path(dir), os.ModeSticky|0o755))
+					requireOK(t, os.Chmod(g.path(dir), os.ModeSticky|0o755))
 				case "wrong-owner":
 					g.server.networkExpectedOwner = func() (uint32, uint32) { return uint32(os.Geteuid()) ^ 1, uint32(os.Getegid()) }
 				case "symlink", "not-directory", "missing":
-					requireNetworkOK(t, os.Remove(g.path(dir)))
+					requireOK(t, os.Remove(g.path(dir)))
 					if problem == "symlink" {
 						g.mkdir("alternate", 0o755)
-						requireNetworkOK(t, os.Symlink("alternate", g.path(dir)))
+						requireOK(t, os.Symlink("alternate", g.path(dir)))
 					} else if problem == "not-directory" {
 						g.file(dir, "not a directory", 0o755)
 					}
@@ -348,7 +348,7 @@ func TestGuestNetworkIPv6FreshAndRestored(t *testing.T) {
 		g.checkFile(networkEth0+name, "0\n", 0o644)
 	}
 	info, err := os.Lstat(g.path("run/platform-network"))
-	requireNetworkOK(t, err)
+	requireOK(t, err)
 	if info.Mode() != (os.ModeDir | 0o700) {
 		t.Fatalf("platform network mode: %v", info.Mode())
 	}
@@ -382,12 +382,12 @@ func TestGuestNetworkIPv6ReaperWaitsForIP(t *testing.T) {
 		if args[1] != "addr" {
 			return cmd.Run()
 		}
-		requireNetworkOK(t, cmd.Start())
-		defer func() { requireNetworkOK(t, cmd.Wait()) }()
+		requireOK(t, cmd.Start())
+		defer func() { requireOK(t, cmd.Wait()) }()
 
 		// Leave a real zombie for cmd.Wait, but simulate envd being PID 1.
 		pid := cmd.Process.Pid
-		requireNetworkOK(t, unix.Waitid(unix.P_PID, pid, &unix.Siginfo{}, unix.WEXITED|unix.WNOWAIT, nil))
+		requireOK(t, unix.Waitid(unix.P_PID, pid, &unix.Siginfo{}, unix.WEXITED|unix.WNOWAIT, nil))
 		dir := fmt.Sprintf("proc/%d", pid)
 		g.mkdir(dir, 0o755)
 		g.file(dir+"/stat", fmt.Sprintf("%d (ip) Z 1\n", pid), 0o644)
@@ -430,7 +430,7 @@ func TestGuestNetworkIPv6ReaperWaitsForIP(t *testing.T) {
 		default:
 		}
 		var info unix.Siginfo
-		requireNetworkOK(t, unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT|unix.WNOHANG, nil))
+		requireOK(t, unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT|unix.WNOHANG, nil))
 		if info.Signo != int32(unix.SIGCHLD) {
 			t.Fatal("ip is not waitable while the reaper is blocked")
 		}
@@ -471,17 +471,17 @@ func TestGuestIPCanceled(t *testing.T) {
 func TestGuestNetworkRestoreRejectsUnsafeWitness(t *testing.T) {
 	const good = "2001:db8::2/64\n"
 	for name, test := range map[string]func(*networkTestGuest){
-		"missing directory": func(g *networkTestGuest) { requireNetworkOK(g.t, os.Remove(g.path("run/platform-network"))) },
+		"missing directory": func(g *networkTestGuest) { requireOK(g.t, os.Remove(g.path("run/platform-network"))) },
 		"symlink directory": func(g *networkTestGuest) {
-			requireNetworkOK(g.t, os.Rename(g.path("run/platform-network"), g.path("run/other")))
+			requireOK(g.t, os.Rename(g.path("run/platform-network"), g.path("run/other")))
 			g.file("run/other/ipv6", good, 0o600)
-			requireNetworkOK(g.t, os.Symlink("other", g.path("run/platform-network")))
+			requireOK(g.t, os.Symlink("other", g.path("run/platform-network")))
 		},
 		"unsafe directory mode": func(g *networkTestGuest) { g.mkdir("run/platform-network", 0o755); g.file(networkWitness, good, 0o600) },
 		"missing witness":       func(*networkTestGuest) {},
 		"symlink witness": func(g *networkTestGuest) {
 			g.file("run/other", good, 0o600)
-			requireNetworkOK(g.t, os.Symlink("../other", g.path(networkWitness)))
+			requireOK(g.t, os.Symlink("../other", g.path(networkWitness)))
 		},
 		"nonregular witness":  func(g *networkTestGuest) { g.mkdir(networkWitness, 0o600) },
 		"unsafe witness mode": func(g *networkTestGuest) { g.file(networkWitness, good, 0o644) },
@@ -550,10 +550,10 @@ func TestGuestNetworkBootstrapRespectsUserManagedDNS(t *testing.T) {
 			g.init("", http.StatusNoContent)
 			g.file(networkDNS, test.original, 0o600)
 			before, err := os.Lstat(g.path(networkDNS))
-			requireNetworkOK(t, err)
+			requireOK(t, err)
 			g.bootstrap(test.config, http.StatusNoContent)
 			after, err := os.Lstat(g.path(networkDNS))
-			requireNetworkOK(t, err)
+			requireOK(t, err)
 			if os.SameFile(before, after) == test.replace {
 				t.Fatalf("resolver replaced = %t, want %t", !os.SameFile(before, after), test.replace)
 			}
@@ -573,10 +573,10 @@ func TestGuestNetworkBootstrapRespectsUserManagedDNS(t *testing.T) {
 		const content = "options timeout:1 attempts:1 ndots:1\nnameserver 172.30.0.1\n"
 		g.file(networkDNS, content, 0o644)
 		before, err := os.Lstat(g.path(networkDNS))
-		requireNetworkOK(t, err)
+		requireOK(t, err)
 		g.bootstrap(`{"resolvMode":"replace-if-stale-slot-dns","staleSlotDns":"172.30.0.1","resolvers":["172.30.0.1"],"restored":true}`, http.StatusNoContent)
 		after, err := os.Lstat(g.path(networkDNS))
-		requireNetworkOK(t, err)
+		requireOK(t, err)
 		if !os.SameFile(before, after) {
 			t.Fatal("restore replaced already-correct slot DNS")
 		}
@@ -587,10 +587,10 @@ func TestGuestNetworkBootstrapRespectsUserManagedDNS(t *testing.T) {
 		g.init("", http.StatusNoContent)
 		g.file(networkDNS, "nameserver 172.30.0.1\n", 0o600)
 		const oversized = (1 << 20) + 1
-		requireNetworkOK(t, os.Truncate(g.path(networkDNS), oversized))
+		requireOK(t, os.Truncate(g.path(networkDNS), oversized))
 		g.bootstrap(staleMode, http.StatusInternalServerError)
 		info, err := os.Stat(g.path(networkDNS))
-		requireNetworkOK(t, err)
+		requireOK(t, err)
 		if info.Size() != oversized || info.Mode() != 0o600 {
 			t.Fatalf("oversized resolv.conf was replaced: size=%d mode=%v", info.Size(), info.Mode())
 		}
@@ -603,10 +603,10 @@ func TestGuestNetworkBootstrapRespectsUserManagedDNS(t *testing.T) {
 			t.Fatalf("stale mode created missing DNS: %v", err)
 		}
 		g.file("etc/user-dns", "nameserver 172.30.0.1\n", 0o600)
-		requireNetworkOK(t, os.Symlink("user-dns", g.path(networkDNS)))
+		requireOK(t, os.Symlink("user-dns", g.path(networkDNS)))
 		g.bootstrap(staleMode, http.StatusNoContent)
 		link, err := os.Readlink(g.path(networkDNS))
-		requireNetworkOK(t, err)
+		requireOK(t, err)
 		if link != "user-dns" {
 			t.Fatalf("DNS link changed to %q", link)
 		}

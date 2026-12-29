@@ -223,7 +223,6 @@ func TestTemplateBuildDryRunAndInProcessExecution(t *testing.T) {
 		"--disk-size-mib", "1",
 		"--volume-slots", "2",
 		"--balloon",
-		"--port", "0",
 		"--dry-run",
 	}, bytes.NewReader(nil), &out, &diag)
 	if code != 0 {
@@ -427,7 +426,6 @@ func TestTemplateBuildRejectsTamperedArtifactsAndBadInputs(t *testing.T) {
 		{[]string{"template", "build", "--id", "ok", "--out", "/tmp/x", "--image", "alpine;evil"}, 2},
 		{[]string{"template", "build", "--id", "ok", "--out", "/tmp/x", "--image", "-leading-dash"}, 2},
 		{[]string{"template", "build", "--id", "ok", "--out", "/tmp/x", "--vcpus", "0"}, 2},
-		{[]string{"template", "build", "--id", "ok", "--out", "/tmp/x", "--port", "80"}, 2},
 		{[]string{"-o", "raw", "template", "build", "--id", "ok", "--out", "/tmp/x"}, 2},
 	} {
 		out.Reset()
@@ -436,6 +434,19 @@ func TestTemplateBuildRejectsTamperedArtifactsAndBadInputs(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("args %v: got exit %d want %d (out=%s diag=%s)", tc.args, got, tc.want, out.String(), diag.String())
 		}
+	}
+}
+
+func TestTemplateBuildRejectsRetiredPort(t *testing.T) {
+	for _, port := range []string{"0", "49990"} {
+		t.Run(port, func(t *testing.T) {
+			var out, diag bytes.Buffer
+			args := []string{"template", "build", "--out", t.TempDir(), "--port", port, "--dry-run"}
+			if code := Run(t.Context(), args, bytes.NewReader(nil), &out, &diag); code != 2 ||
+				!strings.Contains(diag.String(), "flag provided but not defined: -port") {
+				t.Fatalf("retired flag: exit=%d out=%s diag=%s", code, &out, &diag)
+			}
+		})
 	}
 }
 
@@ -788,7 +799,7 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 		})
 	}
 
-	// 6. Help outputs document --preset and --with-s3fs and omit removed --fc-template.
+	// 6. Help documents supported presets and omits retired flags.
 	for _, args := range [][]string{
 		{"template", "--help"},
 		{"template", "build", "--help"},
@@ -804,8 +815,10 @@ func TestTemplateBuildPresetsAndWithS3FS(t *testing.T) {
 				t.Fatalf("%v output missing %q:\n%s", args, want, out.String())
 			}
 		}
-		if strings.Contains(out.String(), "--fc-template") {
-			t.Fatalf("%v output still references removed --fc-template:\n%s", args, out.String())
+		for _, retired := range []string{"--fc-template", "--port"} {
+			if strings.Contains(out.String(), retired) {
+				t.Fatalf("%v output still references retired %s:\n%s", args, retired, out.String())
+			}
 		}
 	}
 

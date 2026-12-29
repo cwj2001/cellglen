@@ -1,8 +1,6 @@
 package checkpointstore
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -211,42 +209,4 @@ func (w *ParZstdWriter) Close() error {
 		w.closed = true
 	}
 	return w.err
-}
-
-// ParZstdCompressFile writes a new private file, removing it on failure.
-func ParZstdCompressFile(ctx context.Context, srcPath, dstPath string, opts ParZstdOptions) (err error) {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	src, err := os.Open(srcPath)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if closeErr := dst.Close(); err == nil {
-			err = closeErr
-		}
-		if err == nil {
-			err = ctx.Err()
-		}
-		if err != nil {
-			if removeErr := os.Remove(dstPath); removeErr != nil {
-				err = errors.Join(err, removeErr)
-			}
-		}
-	}()
-	w, err := NewParZstdWriter(dst, opts)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(w, contextReader{ctx, src})
-	if closeErr := w.Close(); err == nil {
-		err = closeErr
-	}
-	return err
 }

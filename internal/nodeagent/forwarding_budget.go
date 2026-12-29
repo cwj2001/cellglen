@@ -204,10 +204,32 @@ func (t *guestTransport) roundTripFor(sandboxID string, r *http.Request, rollout
 		closeRefusedRequest(r)
 		return nil, err
 	}
-	if rollout != nil && r.URL.Path == "/process.Process/Start" {
-		if err := applyRolloutDefaults(r, rollout); err != nil {
-			release()
-			return nil, &guestproxy.Error{Status: http.StatusBadRequest, Message: "invalid guest process start"}
+	if len(rollout) != 0 && r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case "/process.Process/Start":
+			if err := applyRolloutDefaults(r, rollout); err != nil {
+				release()
+				return nil, &guestproxy.Error{Status: http.StatusBadRequest, Message: "invalid guest process start"}
+			}
+		case "/exec":
+			if !applyRolloutExecDefaults(r, rollout) {
+				release()
+				// Return a guest-shaped response on both local and remote
+				// paths; a RoundTrip error on the relay would become a 502.
+				const message = "{\"message\":\"invalid exec request\",\"code\":400}\n"
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Status:     "400 Bad Request",
+					Header: http.Header{
+						"Content-Type":   {"application/json"},
+						"Cache-Control":  {"no-store"},
+						"Content-Length": {strconv.Itoa(len(message))},
+					},
+					Body:          io.NopCloser(strings.NewReader(message)),
+					ContentLength: int64(len(message)),
+					Request:       r,
+				}, nil
+			}
 		}
 	}
 	response, err := transport.RoundTrip(r)

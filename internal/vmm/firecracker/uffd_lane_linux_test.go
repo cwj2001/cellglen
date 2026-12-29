@@ -48,11 +48,12 @@ func (s *stalledRangeObject) GetObjectRange(ctx context.Context, _ string, off, 
 
 func TestUFFDRemoteWorkerLaneIsolation(t *testing.T) {
 	page := bytes.Repeat([]byte{0x29}, os.Getpagesize())
-	data, err := checkpointstore.EncodeRangeChunkedObject([][]byte{page}, uint32(len(page)), checkpointstore.EncodeRangeChunkOptions{})
+	var data bytes.Buffer
+	_, _, err := checkpointstore.EncodeRangeChunkedWriter(t.Context(), bytes.NewReader(page), &data, int64(len(page)), uint32(len(page)), checkpointstore.EncodeRangeChunkOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	obj := &stalledRangeObject{data: data, entered: make(chan struct{}, 5), release: make(chan struct{})}
+	obj := &stalledRangeObject{data: data.Bytes(), entered: make(chan struct{}, 5), release: make(chan struct{})}
 	var shard *fc.UFFDHandler
 	startRemote := func() *fc.UFFDHandler {
 		t.Helper()

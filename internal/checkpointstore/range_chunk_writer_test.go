@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -49,7 +50,7 @@ func TestEncodeRangeChunkedToFile(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			size := int64(len(tc.data))
-			want, err := EncodeRangeChunkedReader(ctx, bytes.NewReader(tc.data), size, rangePage, tc.opts)
+			want, err := referenceRangeObject(slices.Collect(slices.Chunk(tc.data, rangePage)), rangePage, tc.opts)
 			if err != nil {
 				t.Fatal(err)
 			}

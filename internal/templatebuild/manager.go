@@ -93,8 +93,6 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 				}
 			}()
 			builder = ownedBuilder
-		case "fake":
-			builder = FakeBuilder{}
 		case "remote":
 			remote, err = NewRemotePoolBuilder(*cfg.Remote)
 			if err != nil {

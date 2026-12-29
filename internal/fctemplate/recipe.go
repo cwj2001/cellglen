@@ -1,7 +1,6 @@
 package fctemplate
 
 import (
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,9 +10,6 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/imagespec"
 )
-
-//go:embed codeinterp-kernel.py
-var codeInterpreterKernel []byte
 
 const applicationUser = "user"
 const applicationLauncher = "platform-application"
@@ -90,10 +86,6 @@ func prepareBuildContext(o BuildOptions, work string) (err error) {
 	file := filepath.Join(work, "Dockerfile")
 	inline := dockerfile != ""
 	if !inline {
-		// The stock recipe can select the kernel stage via a preset or an online build arg.
-		if err = os.WriteFile(filepath.Join(work, "codeinterp-kernel.py"), codeInterpreterKernel, 0644); err != nil {
-			return err
-		}
 		if err = copyFile(filepath.Join(o.Source, "Dockerfile"), file); err != nil || o.StartCmd == "" {
 			return err
 		}

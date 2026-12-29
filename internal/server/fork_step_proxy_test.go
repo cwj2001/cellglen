@@ -128,6 +128,8 @@ func checkStepForkProxy(t *testing.T, id, key string, call func(string, string, 
 	for _, body := range []string{
 		`{"count":1}`, `{"step":".bad","count":1}`, `{"step":"build","count":0}`, `{"step":"build","count":65}`,
 		`{"step":"build","count":1,"unknown":true}`, `{"step":"build","count":1,"deterministic":{"other":1}}`,
+		`{"step":"build","count":1,"deterministic":{"fixedClockUnix":-1}}`,
+		`{"step":"build","count":1,"deterministic":{"fixedClockUnix":9223372037}}`,
 		`{"step":"build","count":1}{}`,
 	} {
 		post(body, 400)
@@ -172,7 +174,7 @@ func (s *embeddedForkService) VerifySandboxState(_ context.Context, id nodeagent
 
 func (s *embeddedForkService) SpawnFromStep(_ context.Context, spec nodeagent.ForkSpawnSpec) (nodeagent.SandboxIdentity, error) {
 	if !spec.Source.Equal(s.source) || spec.Step != "build" || spec.Deterministic == nil ||
-		spec.Deterministic.Seed != 10+uint64(spec.Branch) || spec.Deterministic.FixedClockUnix != 42 {
+		spec.Deterministic.Seed != 10+uint64(spec.Branch) || spec.Deterministic.FixedClockUnix != 9223372036 {
 		return nodeagent.SandboxIdentity{}, errors.New("wrong fork options")
 	}
 	if spec.Branch == s.failBranch {
@@ -210,9 +212,12 @@ func TestForkStepEmbedded(t *testing.T) {
 		}
 		return w.Body.String()
 	}
-	const options = `"step":"build","concurrency":1,"deterministic":{"seed":10,"fixedClockUnix":42}`
+	const options = `"step":"build","concurrency":1,"deterministic":{"seed":10,"fixedClockUnix":9223372036}`
 	const pair = `{"count":2,` + options
 	post(pair+`}`, 503) // A local service without a step forker cannot proxy the request.
+	for _, clock := range []string{"-1", "9223372037"} {
+		post(strings.Replace(pair+`}`, "9223372036", clock, 1), 400) // Reject before acquiring a forker.
+	}
 	local := &embeddedForkService{Service: svc, failBranch: 1, source: nodeagent.SandboxIdentity{
 		SandboxID: id, AccessToken: source.AccessToken, EnvdPort: core.EnvdPort, TemplateID: source.TemplateID, LeaseDeadline: source.ExpiresAt,
 	}}

@@ -100,7 +100,6 @@ func TestREDUsesEmbeddedNodeObservations(t *testing.T) {
 	names := []string{
 		"sandbox_shared_chunk_cache_hit_ratio",
 		"sandbox_balloon_reclaimed_bytes",
-		"sandbox_balloon_pressure_backoffs_total",
 		"sandbox_tiered_demotions_total",
 		"sandbox_psi_memory_some_avg10",
 	}

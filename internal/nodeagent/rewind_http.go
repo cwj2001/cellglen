@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 type stepResponse struct {
@@ -98,10 +99,13 @@ func writeStepError(w http.ResponseWriter, err error) {
 		return
 	case errors.Is(err, ErrDenied):
 		status = http.StatusForbidden
-	case errors.Is(err, ErrInvalidSandboxID), errors.Is(err, ErrInvalidStepName), errors.Is(err, ErrInvalidForkCount):
+	case errors.Is(err, ErrInvalidSandboxID), errors.Is(err, ErrInvalidStepName), errors.Is(err, ErrInvalidForkCount), errors.Is(err, ErrInvalidRolloutClock):
 		status = http.StatusBadRequest
 	case errors.Is(err, ErrSandboxNotFound), errors.Is(err, ErrStepNotFound):
 		status = http.StatusNotFound
+	case errors.Is(err, worker.ErrRetiredCheckpointHooks):
+		writeStepJSON(w, http.StatusConflict, map[string]string{"error": "retired_lifecycle_hooks"})
+		return
 	case errors.Is(err, ErrRewindVolumesAttached):
 		writeStepJSON(w, http.StatusConflict, map[string]string{"error": "rewind_volumes_attached"})
 		return
@@ -192,6 +196,10 @@ func (a *Agent) serveRewind(w http.ResponseWriter, r *http.Request) {
 			input.Step = fork.Step
 			if fork.Count < 1 || fork.Count > MaxForkCount || fork.Concurrency < 0 {
 				writeStepError(w, ErrInvalidForkCount)
+				return
+			}
+			if !fork.Deterministic.Valid() {
+				writeStepError(w, ErrInvalidRolloutClock)
 				return
 			}
 		}

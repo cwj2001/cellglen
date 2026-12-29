@@ -123,6 +123,18 @@ func TestFCStepRewindRefusesInvalidCaptureBeforeRemoval(t *testing.T) {
 	}
 }
 
+func TestFCStepRewindRefusesRetiredHooksBeforeStoppingSource(t *testing.T) {
+	f, d, i, snap, _ := fcRewindFixture(t, false)
+	fcAddRetiredCheckpointHooks(t, f, snap.ID)
+	oldRun := d.run
+
+	fcAssertRetiredCheckpointHooksRefused(t, f.RestoreStepInPlace(t.Context(), i, core.Storage{}, snap))
+	if d.stopped != 0 || d.removed != 0 || d.process == nil || d.run != oldRun || d.state != "Running" {
+		t.Fatal("refused rewind disturbed the original VM")
+	}
+	d.checkNetworkCalls(t, 0)
+}
+
 type fcRewindDriver struct {
 	*fcCycleDriver
 	stopped, removed int

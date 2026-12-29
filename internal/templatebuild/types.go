@@ -74,7 +74,6 @@ type FirecrackerBuildConfig struct {
 	Envd              string                     `json:"envd"`
 	Source            string                     `json:"source"`
 	BaseImageDiskPath string                     `json:"baseImageDiskPath,omitempty"`
-	BaseRootfsDir     string                     `json:"baseRootfsDir,omitempty"`
 	BaseStoreDir      string                     `json:"baseStoreDir,omitempty"`
 	ContainerRuntime  string                     `json:"containerRuntime,omitempty"`
 	OCI               *OCIRegistryConfig         `json:"oci,omitempty"`
@@ -89,7 +88,7 @@ type FirecrackerBuildConfig struct {
 
 type Config struct {
 	Enabled             bool                     `json:"enabled"`
-	Backend             string                   `json:"backend"`           // firecracker, remote or fake
+	Backend             string                   `json:"backend"`           // firecracker or remote
 	WorkDir             string                   `json:"workDir,omitempty"` // optional for remote
 	Store               StoreConfig              `json:"store"`
 	OCI                 *OCIRegistryConfig       `json:"oci,omitempty"`

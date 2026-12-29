@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -14,7 +15,6 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 	"github.com/mattn/go-sqlite3"
 	"golang.org/x/sys/unix"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 type journalAdmission struct {
@@ -220,6 +221,54 @@ type journalCustody struct {
 	CgroupRoot                              string `json:",omitempty"`
 }
 
+// Only persisted v0.9.1 custody may contain Worker.sharedMemfd. Keep the
+// exception out of worker.Config so it cannot leak into new configuration.
+// The temporary Worker shadows the embedded field; only its Config survives.
+func decodeJournalCustody(raw []byte, dst *journalCustody) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	if !checkPersistedFields(raw, nil, func(key string) string {
+		// Every schema key is ASCII. Unicode simple folds (e.g. long s)
+		// can alias a field in encoding/json without matching ToLower.
+		for i := range len(key) {
+			if key[i] >= utf8.RuneSelf {
+				return ""
+			}
+		}
+		if key != "Worker" && strings.EqualFold(key, "Worker") ||
+			key != "sharedMemfd" && strings.EqualFold(key, "sharedMemfd") {
+			return ""
+		}
+		return strings.ToLower(key)
+	}) {
+		return false
+	}
+	var stored struct {
+		*journalCustody
+		Worker struct {
+			worker.Config
+			SharedMemfd json.RawMessage `json:"sharedMemfd"`
+		}
+	}
+	stored.journalCustody = dst
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if d.Decode(&stored) != nil {
+		return false
+	}
+	if mode := stored.Worker.SharedMemfd; mode != nil {
+		switch string(mode) {
+		case `""`, `"off"`, `"auto"`, `"on"`:
+		default:
+			return false
+		}
+	}
+	dst.Worker = stored.Worker.Config
+	return true
+}
+
 // Compare by exclusion: future execution settings stay pinned by default.
 // A catalog addition needs no binding scan. A changed or removed entry must
 // be unused by both live instances and retained snapshot forks.
@@ -233,7 +282,6 @@ func (old journalCustody) compatible(db *sql.DB, next journalCustody, allowedCon
 	old.Worker.Balloon = next.Worker.Balloon
 	old.Worker.SharedFS = next.Worker.SharedFS
 	old.Worker.MemBackend = next.Worker.MemBackend
-	old.Worker.SharedMemfd = next.Worker.SharedMemfd
 	old.Worker.UFFDHotset = next.Worker.UFFDHotset
 	old.Worker.HelperSocket = next.Worker.HelperSocket
 	old.PortMin, old.PortMax, old.HTTPPorts = next.PortMin, next.PortMax, next.HTTPPorts
@@ -363,16 +411,7 @@ func openJournal(c Config, pool string) (*journal, error) {
 		// v0.7.0 held the cgroup path only in the pool's runtimeCPU receipt.
 		// Its already-verified root becomes an explicit pin on first reopen.
 		previous := journalCustody{CgroupRoot: custody.CgroupRoot}
-		decoder := json.NewDecoder(strings.NewReader(stored))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&previous) != nil {
-			return abort()
-		}
-		var trailing any
-		if decoder.Decode(&trailing) != io.EOF {
-			return abort()
-		}
-		if !previous.compatible(db, custody, c.ControllerIdentities) {
+		if !decodeJournalCustody([]byte(stored), &previous) || !previous.compatible(db, custody, c.ControllerIdentities) {
 			return abort()
 		}
 		if previous.PortMin != custody.PortMin || previous.PortMax != custody.PortMax || !slices.Equal(previous.HTTPPorts, custody.HTTPPorts) {

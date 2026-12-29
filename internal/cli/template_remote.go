@@ -6,7 +6,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -95,9 +97,10 @@ func parseRemoteTemplateBuild(args []string) (templatebuild.BuildSpec, error) {
 }
 
 type remoteTemplateBuild struct {
-	TemplateID string `json:"templateID"`
-	BuildID    string `json:"buildID"`
-	Status     string `json:"status"`
+	TemplateID string            `json:"templateID"`
+	BuildID    string            `json:"buildID"`
+	Status     string            `json:"status"`
+	SyncErrors map[string]string `json:"syncErrors,omitempty"`
 }
 
 func readRemoteTemplateBuild(data any) remoteTemplateBuild {
@@ -105,7 +108,20 @@ func readRemoteTemplateBuild(data any) remoteTemplateBuild {
 	id, _ := fields["templateID"].(string)
 	build, _ := fields["buildID"].(string)
 	status, _ := fields["status"].(string)
-	return remoteTemplateBuild{id, build, status}
+	result := remoteTemplateBuild{TemplateID: id, BuildID: build, Status: status}
+	errs, _ := fields["syncErrors"].(map[string]any)
+	for node, value := range errs {
+		// The API reports refusal codes here, not free-form build errors.
+		code, _ := value.(string)
+		if !identifier(node) || !identifier(code) || remoteCredentialText.MatchString(code) {
+			continue
+		}
+		if result.SyncErrors == nil {
+			result.SyncErrors = make(map[string]string, len(errs))
+		}
+		result.SyncErrors[node] = code
+	}
+	return result
 }
 
 func runRemoteTemplateBuild(ctx context.Context, args []string, getProfile func() (profile, error), mode string, out, diag io.Writer) int {
@@ -154,11 +170,14 @@ func runRemoteTemplateBuild(ctx context.Context, args []string, getProfile func(
 	path := "/v3/templates/" + build.TemplateID + "/builds/" + build.BuildID + "/status?logsOffset=2147483647"
 	for {
 		switch build.Status {
-		case templatebuild.StatusReady:
+		case templatebuild.StatusReady, templatebuild.StatusError, templatebuild.StatusDeleting:
 			result.Data = build
-			return finish(nil, "", 0)
-		case templatebuild.StatusError, templatebuild.StatusDeleting:
-			result.Data = build
+			for _, node := range slices.Sorted(maps.Keys(build.SyncErrors)) {
+				_, _ = fmt.Fprintf(diag, "Template sync on %s: %s\n", node, build.SyncErrors[node])
+			}
+			if build.Status == templatebuild.StatusReady {
+				return finish(nil, "", 0)
+			}
 			return finish(&safeError{Code: "template_build_failed"}, "", 8)
 		case templatebuild.StatusBuilding:
 			result.Data = build

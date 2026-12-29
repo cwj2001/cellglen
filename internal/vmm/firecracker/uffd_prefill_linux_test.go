@@ -41,7 +41,7 @@ func TestUFFDPrefillStopsAtFractionalBudget(t *testing.T) {
 	page := int64(os.Getpagesize())
 	for _, budget := range []int64{page - 1, page + 1} {
 		p := &uffdPoller{prefilling: make(map[*uffdSession]struct{})}
-		regions, err := uffdRegions([]UFFDMemoryMapping{{BaseHostVirtAddr: uffdTestAddr, Size: uint64(3 * page)}}, 3*page, UFFDOptions{})
+		regions, err := uffdRegions([]UFFDMemoryMapping{{BaseHostVirtAddr: uffdTestAddr, Size: uint64(3 * page)}}, 3*page)
 		uffdMust(t, err)
 		ops := &uffdRecorder{checkedFD: true}
 		h := &UFFDHandler{poller: p, regions: regions, ops: ops}

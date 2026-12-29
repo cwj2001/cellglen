@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,10 +62,10 @@ func TestForkDeterministicCreateAndRestore(t *testing.T) {
 		ctx := t.Context()
 		q := createIntentRequest(h)
 		q.EnvVars["CELLGLEN_ROLLOUT_SEED"] = "original"
-		q.Deterministic = &DeterministicRolloutSpec{Seed: ^uint64(0), FixedClockUnix: -1}
+		q.Deterministic = &DeterministicRolloutSpec{Seed: ^uint64(0), FixedClockUnix: maxRolloutClockUnix}
 		src, err := s.Create(ctx, q)
 		mustOK(t, err)
-		checkForkRollout(t, src, "18446744073709551615", "-1", "")
+		checkForkRollout(t, src, "18446744073709551615", "9223372036", "")
 		if q.EnvVars["CELLGLEN_ROLLOUT_SEED"] != "original" || len(q.Metadata) != 1 {
 			t.Fatal("create mutated caller maps")
 		}
@@ -79,10 +80,53 @@ func TestForkDeterministicCreateAndRestore(t *testing.T) {
 		checkForkRollout(t, child, "0", "0", "")
 		again, err := s.RestoreSandbox(ctx, snap.ID, h.request())
 		mustOK(t, err)
-		checkForkRollout(t, again, "18446744073709551615", "-1", "")
+		checkForkRollout(t, again, "18446744073709551615", "9223372036", "")
 		for _, id := range []string{child.ID, again.ID, src.ID} {
 			mustOK(t, s.Remove(ctx, id))
 		}
+		mustOK(t, s.RemoveSnapshot(ctx, snap.ID))
+	})
+}
+
+func TestCreateAndSnapshotRestoreRejectRolloutClockBeforeAdmission(t *testing.T) {
+	testServices(t, func(t *testing.T, h *harness, s Service) {
+		requireInvalid := func(t *testing.T, err error) {
+			t.Helper()
+			var execution *Error
+			if !errors.As(err, &execution) || execution.Code != "invalid_request" || !NotAccepted(err) {
+				t.Fatalf("expected pre-admission invalid_request, got %v", err)
+			}
+		}
+		ctx := t.Context()
+		create := createIntentRequest(h)
+		missing, err := core.NewExecutionID(h.agent.routeTag, true)
+		mustOK(t, err)
+		restore := h.request()
+		restore.EnvVars, restore.Metadata = nil, nil
+		for _, clock := range []int64{-1, maxRolloutClockUnix + 1} {
+			t.Run(strconv.FormatInt(clock, 10), func(t *testing.T) {
+				create.Deterministic = &DeterministicRolloutSpec{FixedClockUnix: clock}
+				_, err := s.Create(ctx, create)
+				requireInvalid(t, err)
+
+				restore.Deterministic = &DeterministicRolloutSpec{FixedClockUnix: clock}
+				_, err = s.RestoreSandbox(ctx, missing, restore)
+				requireInvalid(t, err)
+			})
+		}
+		// Invalid attempts must not consume the requested execution identities.
+		create.Deterministic = &DeterministicRolloutSpec{}
+		src, err := s.Create(ctx, create)
+		mustOK(t, err)
+		checkForkRollout(t, src, "0", "0", "")
+		snap, err := s.Capture(ctx, src.ID, "rollout")
+		mustOK(t, err)
+		restore.Deterministic = &DeterministicRolloutSpec{FixedClockUnix: maxRolloutClockUnix}
+		child, err := s.RestoreSandbox(ctx, snap.ID, restore)
+		mustOK(t, err)
+		checkForkRollout(t, child, "0", "9223372036", "")
+		mustOK(t, s.Remove(ctx, child.ID))
+		mustOK(t, s.Remove(ctx, src.ID))
 		mustOK(t, s.RemoveSnapshot(ctx, snap.ID))
 	})
 }
@@ -186,6 +230,44 @@ func postStepFork(t *testing.T, h *harness, sid, body string, status int, code s
 		t.Fatal("inconsistent fork response")
 	}
 	return result
+}
+
+type forkClockAdmissionEngine struct {
+	*stateEngine
+	unavailable atomic.Bool
+}
+
+func (e *forkClockAdmissionEngine) IsRunning(ctx context.Context, i core.Instance) (bool, error) {
+	if e.unavailable.Load() {
+		return false, ErrRewindBackendUnavailable
+	}
+	return e.stateEngine.IsRunning(ctx, i)
+}
+
+func TestForkMTLSRejectsRolloutClockBeforeEngineCheck(t *testing.T) {
+	h, _ := autoPauseHarness(t, 12000, 12004)
+	engine := &forkClockAdmissionEngine{stateEngine: h.engine}
+	s := startRemoteSuspensionHarness(t, h, engine, false)
+	src, err := s.Create(t.Context(), h.request())
+	mustOK(t, err)
+	captureForkStep(t, h.agent, src)
+
+	body := func(clock int64) string {
+		return `{"step":"base","count":1,"deterministic":{"fixedClockUnix":` + strconv.FormatInt(clock, 10) + `}}`
+	}
+	engine.unavailable.Store(true)
+	postStepFork(t, h, src.ID, body(maxRolloutClockUnix), http.StatusServiceUnavailable, "Service Unavailable")
+	for _, clock := range []int64{-1, maxRolloutClockUnix + 1} {
+		postStepFork(t, h, src.ID, body(clock), http.StatusBadRequest, "Bad Request")
+	}
+	engine.unavailable.Store(false)
+	result := postStepFork(t, h, src.ID, body(maxRolloutClockUnix), http.StatusOK, "")
+	if result.Created != 1 {
+		t.Fatalf("fork at maximum clock did not create a child: %+v", result)
+	}
+	child, err := s.Instance(t.Context(), result.Branches[0].SandboxID)
+	mustOK(t, err)
+	checkForkRollout(t, child, "0", "9223372036", "0")
 }
 
 func TestForkMTLSFanoutAndRecovery(t *testing.T) {

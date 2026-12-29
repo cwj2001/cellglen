@@ -22,40 +22,38 @@ type BalloonDriver interface {
 	GetBalloonStats(ctx context.Context, sandboxID string) (worker.FCBalloonStats, error)
 }
 
-var _ BalloonDriver = (*worker.FCBalloonClient)(nil)
+var _ BalloonDriver = (*worker.Firecracker)(nil)
 
 type BalloonReclaimConfig struct {
-	MinGuestHeadroomMiB     int64            `json:"minGuestHeadroomMiB,omitempty"`
-	MaxReclaimRatio         float64          `json:"maxReclaimRatio,omitempty"`
-	MinStepMiB              int64            `json:"minStepMiB,omitempty"`
-	IdleDwellTime           time.Duration    `json:"idleDwellTime,omitempty"`
-	Cooldown                time.Duration    `json:"cooldown,omitempty"`
-	PressureHighWatermark   float64          `json:"pressureHighWatermark,omitempty"`
-	PressureLowWatermark    float64          `json:"pressureLowWatermark,omitempty"`
-	StatsPollingIntervalS   int              `json:"statsPollingIntervalS,omitempty"`
-	EnableFreePageReporting bool             `json:"enableFreePageReporting,omitempty"`
-	SweepIntervalSeconds    int              `json:"sweepIntervalSeconds,omitempty"`
-	MaxConcurrency          int              `json:"maxConcurrency,omitempty"`
-	PerVMTimeout            time.Duration    `json:"perVMTimeout,omitempty"`
-	Now                     func() time.Time `json:"-"`
+	MinGuestHeadroomMiB   int64            `json:"minGuestHeadroomMiB,omitempty"`
+	MaxReclaimRatio       float64          `json:"maxReclaimRatio,omitempty"`
+	MinStepMiB            int64            `json:"minStepMiB,omitempty"`
+	IdleDwellTime         time.Duration    `json:"idleDwellTime,omitempty"`
+	Cooldown              time.Duration    `json:"cooldown,omitempty"`
+	PressureHighWatermark float64          `json:"pressureHighWatermark,omitempty"`
+	PressureLowWatermark  float64          `json:"pressureLowWatermark,omitempty"`
+	StatsPollingIntervalS int              `json:"statsPollingIntervalS,omitempty"`
+	SweepIntervalSeconds  int              `json:"sweepIntervalSeconds,omitempty"`
+	MaxConcurrency        int              `json:"maxConcurrency,omitempty"`
+	PerVMTimeout          time.Duration    `json:"perVMTimeout,omitempty"`
+	Now                   func() time.Time `json:"-"`
 }
 
 // UnmarshalJSON accepts duration strings as well as legacy nanosecond integers.
 func (c *BalloonReclaimConfig) UnmarshalJSON(data []byte) error {
 	next := *c
 	if err := configjson.DecodeFields(data, map[string]any{
-		"minGuestHeadroomMiB":     &next.MinGuestHeadroomMiB,
-		"maxReclaimRatio":         &next.MaxReclaimRatio,
-		"minStepMiB":              &next.MinStepMiB,
-		"idleDwellTime":           &next.IdleDwellTime,
-		"cooldown":                &next.Cooldown,
-		"pressureHighWatermark":   &next.PressureHighWatermark,
-		"pressureLowWatermark":    &next.PressureLowWatermark,
-		"statsPollingIntervalS":   &next.StatsPollingIntervalS,
-		"enableFreePageReporting": &next.EnableFreePageReporting,
-		"sweepIntervalSeconds":    &next.SweepIntervalSeconds,
-		"maxConcurrency":          &next.MaxConcurrency,
-		"perVMTimeout":            &next.PerVMTimeout,
+		"minGuestHeadroomMiB":   &next.MinGuestHeadroomMiB,
+		"maxReclaimRatio":       &next.MaxReclaimRatio,
+		"minStepMiB":            &next.MinStepMiB,
+		"idleDwellTime":         &next.IdleDwellTime,
+		"cooldown":              &next.Cooldown,
+		"pressureHighWatermark": &next.PressureHighWatermark,
+		"pressureLowWatermark":  &next.PressureLowWatermark,
+		"statsPollingIntervalS": &next.StatsPollingIntervalS,
+		"sweepIntervalSeconds":  &next.SweepIntervalSeconds,
+		"maxConcurrency":        &next.MaxConcurrency,
+		"perVMTimeout":          &next.PerVMTimeout,
 	}); err != nil {
 		return err
 	}
@@ -104,13 +102,12 @@ type BalloonReconcileReport struct {
 }
 
 type BalloonReclaimMetrics struct {
-	Inflations                       uint64
-	Deflations                       uint64
-	BytesReclaimed                   uint64
-	BytesReturned                    uint64
-	CurrentReclaimedBytes            int64
-	FallbackWithoutFreePageReporting uint64
-	Errors                           uint64
+	Inflations            uint64
+	Deflations            uint64
+	BytesReclaimed        uint64
+	BytesReturned         uint64
+	CurrentReclaimedBytes int64
+	Errors                uint64
 }
 
 type BalloonReclaimController struct {
@@ -129,7 +126,7 @@ type BalloonReclaimController struct {
 	inflations, deflations        atomic.Uint64
 	bytesReclaimed, bytesReturned atomic.Uint64
 	currentReclaimedBytes         atomic.Int64
-	fallbacks, errors             atomic.Uint64
+	errors                        atomic.Uint64
 }
 
 type balloonEntry struct {
@@ -211,13 +208,12 @@ func (c *BalloonReclaimController) SetPSI(ctrl *PSIPressureController, cgroupRoo
 
 func (c *BalloonReclaimController) Metrics() BalloonReclaimMetrics {
 	return BalloonReclaimMetrics{
-		Inflations:                       c.inflations.Load(),
-		Deflations:                       c.deflations.Load(),
-		BytesReclaimed:                   c.bytesReclaimed.Load(),
-		BytesReturned:                    c.bytesReturned.Load(),
-		CurrentReclaimedBytes:            c.currentReclaimedBytes.Load(),
-		FallbackWithoutFreePageReporting: c.fallbacks.Load(),
-		Errors:                           c.errors.Load(),
+		Inflations:            c.inflations.Load(),
+		Deflations:            c.deflations.Load(),
+		BytesReclaimed:        c.bytesReclaimed.Load(),
+		BytesReturned:         c.bytesReturned.Load(),
+		CurrentReclaimedBytes: c.currentReclaimedBytes.Load(),
+		Errors:                c.errors.Load(),
 	}
 }
 
@@ -244,7 +240,6 @@ func (c *BalloonReclaimController) ConfigureSandboxDefault(ctx context.Context, 
 	return c.configureSandbox(ctx, sandboxID, assignedMemoryMiB, worker.FCBalloonConfig{
 		DeflateOnOOM:          true,
 		StatsPollingIntervalS: c.cfg.StatsPollingIntervalS,
-		FreePageReporting:     c.cfg.EnableFreePageReporting,
 	})
 }
 
@@ -284,9 +279,6 @@ func (c *BalloonReclaimController) configureSandbox(ctx context.Context, sandbox
 	if err != nil {
 		c.errors.Add(1)
 		return worker.FCBalloonConfigureResult{}, err
-	}
-	if res.FallbackWithoutFreePageReporting {
-		c.fallbacks.Add(1)
 	}
 	c.mu.Lock()
 	c.recordTargetLocked(e, cfg.AmountMiB)

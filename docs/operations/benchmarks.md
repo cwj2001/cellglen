@@ -4,10 +4,6 @@ This page records **`v0.9.1`** live KVM adversarial limit-break and core-service
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
 
-## Firecracker v1.19.x SharedMemfd qualification
-
-Use the [live KVM runbook](https://github.com/cwj2001/cellglen/blob/main/validation/qualification/README.md#firecracker-v119x-sharedmemfd-live-kvm) to compare `off` and `auto`, confirm the `on` path, and verify the unsafe-THP refusal on Linux < 6.4. No live v1.19.x measurements are recorded here yet. When recording a run, include the pinned binary digest, kernel and THP policy, template, completed cycles, cold-restore P50/P99, per-process RSS, and canary and cleanup outcomes.
-
 <a id="v091-live-kvm"></a>
 
 ## v0.9.1 adversarial limit-break and core-service crash-recovery qualification
@@ -106,7 +102,6 @@ Dynamic-registry two-node cluster (`Node-HighMem` + `Node-Compute`, PostgreSQL 1
 | W1 — Workspace volumes | Read-write attach **315.6 ms**, detach **337.4 ms**, Firecracker PID unchanged. Read-only writes failed with `Read-only file system`; cross-sandbox re-attach preserved data. A sparse-slot read-only volume survived hibernate (`204`) and resume (`200`). |
 | W2 — Shared directories | Air-gapped `base-vsock` (`NO_NIC`, no `eth0`) and networked `base-v050` shared read-only `datasets` and read-write `collab` over vsock. Symlink escape attempts failed; `tar`/`cp`/`mv`/`rm` worked; the 1 MiB byte quota returned `ENOSPC`. Reconnect survived step capture, and a CID-3 guest woke into a different slot with shared access intact. |
 | W3 — Gateway access | Static `[8080]` refused `8123` (`503`) and rejected `49983` (`400`). Live `any_app` policy reconciliation changed authenticated routing on the running sandbox from `403` to `200`; unauthenticated access stayed `401` and ranges including `49983` returned `400`. A signed, single-label SNI route passed `PING` / `+PONG_V070` without a local forwarder, rejected tampered SNI, and closed the open tunnel **51.4 ms** after sandbox delete. |
-| W4 — Shared memory | `CELLGLEN_FC_SHARED_MEMFD=auto` fell back to one-FD `Uffd` on Firecracker `v1.17.0`, preserving diff pause/resume. The two-FD `SharedMemfd` handoff, memory partition validation, explicit `"huge_pages":"None"`, and pre-6.4 host THP guard were covered by race-enabled tests, not a live `v1.19+` run. |
 
 ### Single-node create burst (`c=64`)
 
@@ -136,7 +131,6 @@ Live KVM runs used Firecracker `v1.17.0` on the following hosts:
 | UFFD `TemplateHotSet` | Live startup learning and sealing; first create `121.7 ms`, warm P50 `115.9 ms` / P95 `125.8 ms`. |
 | Same-slot `rewind` | Exact `cgvm-*` netns inode retained (`same_netns=True`); **P50 `196.9 ms` / P95 `214.2 ms`** over five rounds, `100%` rollback and rogue-file purge. |
 | Fork restore bootstrap | Single authenticated `POST /bootstrap/restore-v1`; `old_token=401`, `new_token=200`. |
-| `SharedMemfd=auto` | Legacy pause/resume fallback worked on Firecracker `v1.17.0`; the live `v1.19+` driver handoff was not exercised. |
 | Async create and exec | `Prefer: respond-async` returned `202` in `7.78 ms`; immediate wait-on-exec converged in `126.78 ms`. `Idempotency-Key` replay succeeded; a mismatch returned `409`. |
 | Async batch and cancellation | `8/8` batch items returned `202` in `15.29 ms`; `8/8` converged. `DELETE` during `starting` returned `204`, then `GET` returned `404`. |
 
@@ -244,11 +238,10 @@ Measured on real Firecracker `v1.17.0` nested-KVM hosts (`32c / 62.5 GiB` + `16c
 
 | Track | Workload | Key Results |
 | --- | --- | --- |
-| **S1** Air-gapped `virtio-vsock` vs. `netns` (`base-vsock` vs `base-v050`, UFFD) | Single create & pooled keep-alive reuse | Single create `142.69 ms` (`0` netns/veth/tap/nftables, guest `ifaces=lo`, `guest_cid: 3`); sequential `guestproxy` keep-alive `/workspace/checkpoints` -> `process.Process/Start` `0` stream truncation |
+| **S1** Air-gapped `virtio-vsock` vs. `netns` (`base-vsock` vs `base-v050`, UFFD) | Single create & pooled keep-alive reuse | Single create `142.69 ms` (`0` netns/veth/tap/nftables, guest `ifaces=lo`, `guest_cid: 3`); sequential `guestproxy` keep-alive requests ending with `process.Process/Start` `0` stream truncation |
 | | `c=32` (`64` VMs, default keep-alive ON) | **`64/64`** (`0` `502`/`503`), **`54.41 creates/s` (`+50.9%` vs. `netns` `36.06/s`)**, P50 **`521.57 ms` (`-33.6%`)**, P95 **`605.85 ms` (`-34.3%`)**, P99 **`931.84 ms` (`-27.4%`)**, `0` netns/CID collisions |
 | | `c=64` (`64` VMs, default keep-alive ON) | **`64/64`** (`0` `502`/`503`), **`46.84 creates/s` (`+37.0%` vs. `netns` `34.19/s`)**, P50 **`888.14 ms` (`-23.8%`)**, P95 **`1,248.30 ms` (`-32.1%`)**, P99 **`1,364.96 ms` (`-27.0%`)**, `0` netns/CID collisions |
 | **S2** Dual RO `virtio-blk` & custom boot spec | `ro0` + `ro1` (`is_read_only: true, discard: false`) & `(2c, 1024 MiB)` | `base-ro0` (`197.28 ms`) & dual `ro0+ro1` verified RO in `GET /vm/config` and guest (`ro=1`, writes refused, host SHA-256 unchanged); custom `(2 vCPU, 1024 MiB)` cold boot `1,121.37 ms` |
-| **S3** In-guest `FICLONE` `/workspace/checkpoints` | Public HTTPS (`guestproxy`, 10-op loop + `1 MiB` rollback) | Unauth `401`, `100%` SHA-256 rollback & rogue file purge; create **P50 `1.87 ms`** (P95 `7.17 ms`), restore **P50 `2.02 ms`** (P95 `10.66 ms`), delete **`1.28 ms`** |
 | **S4** RL `fork-from-step` + `batch` + `S3-FIFO` | `1 -> 8` dirty (`16 MiB`) fork + batch create/rewind/delete | **`1 -> 8` in `511.97 ms` (`64.0 ms/branch`)**, `8/8` isolated SHA-256 verified, **`88%` `S3FIFOCache` hit ratio** (`1,792` hits / `256` misses); batch `4/4` create (`268.09 ms`) + `13/13` mixed ops (`404.61 ms`) |
 | **S5** Zero-restart PG `NodeRegistry` + Gateway | Dynamic `register/label/fence/remove`, `Taints`, `NodeConditions` | Standalone `serve gateway` (`nodes: []`) hot-refreshed routing (`200 OK`); tainted nodes shed `503` unless tolerated; `HelperDegraded=True` shifted `4/4` new creates cleanly; `REDMetrics` & `AsyncEventSink` (`48` JSONL events) verified |
 | **S6** `egressbroker` v2 + `parZstd` S3 | Streaming header/split-chunk redaction, `autoPause` & `parZstd` (`4` workers) | Single-chunk, `X-Echo-Auth` header & split-chunk scrubbed, `Accept-Encoding` stripped, unsolicited gzip failed closed (`502`); sealed dynamic rules survived `autoPause` wake (`548.20 ms`); `parZstd` S3 publish (`2,426.05 ms`) + restore (`1,718.61 ms`) `100%` SHA-256 verified |

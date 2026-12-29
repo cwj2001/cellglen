@@ -39,10 +39,6 @@ type DiffArchiveWriter struct {
 	err       error
 }
 
-func NewDiffArchiveWriter(out io.Writer, descriptor []byte, memberCount int) (*DiffArchiveWriter, error) {
-	return NewDiffArchiveWriterWithWorkers(out, descriptor, memberCount, 0)
-}
-
 // NewDiffArchiveWriterWithWorkers selects compression as in Config.ParallelZstdWorkers.
 func NewDiffArchiveWriterWithWorkers(out io.Writer, descriptor []byte, memberCount, workers int) (*DiffArchiveWriter, error) {
 	return newArchiveWriter(out, descriptor, memberCount, ArchiveMagicDiff, workers)

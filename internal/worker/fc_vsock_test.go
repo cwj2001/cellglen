@@ -12,7 +12,6 @@ import (
 	"net/http/httptrace"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -151,54 +150,49 @@ func TestFCVsockProvisionPauseAndRemove(t *testing.T) {
 	}
 }
 
-func TestFirecrackerAirGappedVsock(t *testing.T) {
+func TestVsockHTTPTransportUsesGuestCID(t *testing.T) {
+	const cid = 5
+	path := filepath.Join(t.TempDir(), "vsock.sock")
+	ln, err := net.Listen("unix", path)
+	fcMust(t, err)
+	defer ln.Close()
+	tr, mux, err := NewVsockHTTPTransport(path, cid, firecracker.WithVsockHandshakeTimeout(2*time.Second))
+	fcMust(t, err)
+	defer mux.Close()
+
+	done := make(chan error, 1)
+	go func() { done <- fcServeVsockHTTP(ln) }()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		if addr := info.Conn.RemoteAddr(); addr != (firecracker.VsockAddr{CID: cid, Port: 49983}) {
+			t.Errorf("unexpected vsock peer %v", addr)
+		}
+	}})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, firecracker.VsockEnvdURL(0)+"/health", nil)
+	fcMust(t, err)
+	resp, err := tr.RoundTrip(req)
+	fcMust(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	fcMust(t, err)
+	fcMust(t, <-done)
+	if resp.StatusCode != http.StatusOK || string(body) != "ready" {
+		t.Fatalf("vsock response: %s %q", resp.Status, body)
+	}
+
+	if tr, mux, err := NewVsockHTTPTransport("/vsock.sock", firecracker.VsockHostCID); err == nil || tr != nil || mux != nil {
+		t.Fatal("accepted host CID as a guest")
+	}
+}
+
+func TestFirecrackerAirGappedEligibility(t *testing.T) {
 	policy, err := egress.Resolve(egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Deny}, egress.Request{})
 	fcMust(t, err)
-	i := core.Instance{ID: "guest", StorageMode: "none", Egress: policy, Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}}
-	f := &Firecracker{w: &Worker{config: Config{Home: t.TempDir()}}, netByID: map[string]int{i.ID: 7}}
+	f := &Firecracker{}
+	i := core.Instance{StorageMode: "none", Egress: policy, Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}}
 	if !f.AirGappedEligible(i) {
 		t.Fatal("pure deny with only envd should be eligible")
-	}
-	for _, tc := range []struct {
-		name      string
-		cid, want uint32
-	}{{"direct", 5, 5}, {"explicit", 11, 11}, {"per-jail", 0, firecracker.VsockMinGuestCID}} {
-		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "vsock.sock")
-			ln, err := net.Listen("unix", path)
-			fcMust(t, err)
-			defer ln.Close()
-			var tr *http.Transport
-			var mux *firecracker.VsockMux
-			opt := firecracker.WithVsockHandshakeTimeout(2 * time.Second)
-			if tc.name == "direct" {
-				tr, mux, err = NewVsockHTTPTransport(path, tc.cid, opt)
-			} else {
-				tr, mux, err = f.DialAirGappedVsockTransport(i, path, tc.cid, opt)
-			}
-			fcMust(t, err)
-			defer mux.Close()
-			done := make(chan error, 1)
-			go func() { done <- fcServeVsockHTTP(ln) }()
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-				if addr := info.Conn.RemoteAddr(); addr != (firecracker.VsockAddr{CID: tc.want, Port: 49983}) {
-					t.Errorf("unexpected vsock peer %v", addr)
-				}
-			}})
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, firecracker.VsockEnvdURL(0)+"/health", nil)
-			fcMust(t, err)
-			resp, err := tr.RoundTrip(req)
-			fcMust(t, err)
-			defer resp.Body.Close()
-			body, err := io.ReadAll(resp.Body)
-			fcMust(t, err)
-			fcMust(t, <-done)
-			if resp.StatusCode != http.StatusOK || string(body) != "ready" {
-				t.Fatalf("vsock response: %s %q", resp.Status, body)
-			}
-		})
 	}
 
 	allow, err := egress.Resolve(egress.Ceiling{Version: egress.SchemaVersion, Mode: egress.Allow}, egress.Request{Native: &egress.Selection{Mode: egress.Allow}})
@@ -214,20 +208,12 @@ func TestFirecrackerAirGappedVsock(t *testing.T) {
 	} {
 		spec := f.AirGappedSpec(instance)
 		ok, reason := firecracker.ClassifyAirGapped(spec)
-		tr, mux, err := f.DialAirGappedVsockTransport(instance, "/vsock.sock", 0)
-		if ok || f.AirGappedEligible(instance) || err == nil || !strings.Contains(err.Error(), reason) || tr != nil || mux != nil {
-			t.Errorf("%s: expected refusal before slot lookup (%s), got %v", name, reason, err)
+		if ok || f.AirGappedEligible(instance) {
+			t.Errorf("%s: expected network requirement, got eligible (%s)", name, reason)
 		}
 		if instance.Egress.HasBroker() && len(spec.CredentialBrokerPorts) == 0 {
 			t.Error("missing credential broker requirement")
 		}
-	}
-	i.ID = "missing"
-	if tr, mux, err := f.DialAirGappedVsockTransport(i, "/vsock.sock", 0); err == nil || tr != nil || mux != nil {
-		t.Fatal("opened a transport without a slot reservation")
-	}
-	if tr, mux, err := NewVsockHTTPTransport("/vsock.sock", firecracker.VsockHostCID); err == nil || tr != nil || mux != nil {
-		t.Fatal("accepted host CID as a guest")
 	}
 }
 

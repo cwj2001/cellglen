@@ -45,33 +45,26 @@ func (s state) verifyRestoredVsock() bool {
 	return s.AirGapped || s.SpawnConfiguration.SharedFSSock != ""
 }
 
-func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s firstExecutionState, mode string, inventory []netip.Addr, api firstExecutionAPI) error {
+func executeFirstGuest(ctx context.Context, c firecracker.JailConfig, s state, mode string, inventory []netip.Addr, api firstExecutionAPI) error {
 	if s.ExecutionStarted {
 		return errors.New("guest execution already started")
 	}
 	if mode != "cold" && mode != "load" || (mode == "load") != (s.SnapshotID != "") || s.UFFD && mode != "load" {
 		return errors.New("boot mode does not match recorded spawn")
 	}
-	if s.SharedMemfd && !s.UFFD {
-		return errors.New("SharedMemfd requires a UFFD snapshot load")
-	}
 	if err := s.SpawnConfiguration.Validate(mode == "load", c.MaxCaptureMiB); err != nil {
 		return err
 	}
-	if err := authorizeSlotBoot(c, s.state, inventory); err != nil {
+	if err := authorizeSlotBoot(c, s, inventory); err != nil {
 		return err
 	}
 	configuration := s.SpawnConfiguration
 	if mode == "load" {
-		var load map[string]any
-		switch {
-		case s.SharedMemfd:
-			load = firecracker.SnapshotLoadSharedMemfdPayload(firecracker.JailUFFDSock)
-		case s.UFFD:
-			load = firecracker.SnapshotLoadPayload(firecracker.MemBackendUffd, firecracker.JailUFFDSock)
-		default:
-			load = firecracker.SnapshotLoadPayload(firecracker.MemBackendFile, "")
+		backend, sock := firecracker.MemBackendFile, ""
+		if s.UFFD {
+			backend, sock = firecracker.MemBackendUffd, firecracker.JailUFFDSock
 		}
+		load := firecracker.SnapshotLoadPayload(backend, sock)
 		count := len(configuration.VolumePaths)
 		patchNet := !s.AirGapped && c.NetworkRateLimit != nil
 		patchDrives := c.DriveRateLimit != nil
@@ -281,12 +274,8 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 	client := monitorClient(run, s.VMM)
 	defer client.CloseIdleConnections()
 	api := monitorMutation(client)
-	execution, err := h.loadFirstExecution(s)
-	if err != nil {
-		return err
-	}
 	return h.currentBootPolicy(func(configuration firecracker.JailConfig) error {
-		if err := executeFirstGuest(ctx, configuration, execution, mode, inventory, api); err != nil {
+		if err := executeFirstGuest(ctx, configuration, s, mode, inventory, api); err != nil {
 			return err
 		}
 		if mode == "load" && s.verifyRestoredVsock() {

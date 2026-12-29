@@ -116,14 +116,13 @@ type REDMetrics struct {
 	rejections      [len(rejectionReasons)]atomic.Uint64
 	unexpectedExits [len(unexpectedExitReasons)]atomic.Uint64
 
-	eventSink        atomic.Pointer[AsyncEventSink]
-	cacheHitRatio    atomic.Uint64
-	reclaimedBytes   atomic.Uint64
-	pressureBackoffs atomic.Uint64
-	tieredDemotions  atomic.Uint64
-	psiMemoryAvg10   atomic.Uint64
-	certNotAfter     atomic.Pointer[time.Time] // nil distinguishes unset from the epoch.
-	now              func() time.Time
+	eventSink       atomic.Pointer[AsyncEventSink]
+	cacheHitRatio   atomic.Uint64
+	reclaimedBytes  atomic.Uint64
+	tieredDemotions atomic.Uint64
+	psiMemoryAvg10  atomic.Uint64
+	certNotAfter    atomic.Pointer[time.Time] // nil distinguishes unset from the epoch.
+	now             func() time.Time
 }
 
 // SetEventSink exposes live queue and outbox metrics without taking ownership.
@@ -174,11 +173,6 @@ func (m *REDMetrics) SetSharedChunkCacheHitRatio(v float64) {
 // SetBalloonReclaimedBytes records the current bytes reclaimed by ballooning.
 func (m *REDMetrics) SetBalloonReclaimedBytes(v uint64) {
 	m.reclaimedBytes.Store(v)
-}
-
-// AddBalloonPressureBackoffs counts additional balloon pressure backoffs.
-func (m *REDMetrics) AddBalloonPressureBackoffs(n uint64) {
-	m.pressureBackoffs.Add(n)
 }
 
 // AddTieredDemotions counts additional tiered demotions.
@@ -271,7 +265,6 @@ func (m *REDMetrics) WritePrometheus(w io.Writer) error {
 	}
 	scalar("sandbox_shared_chunk_cache_hit_ratio", "gauge", "Fraction of shared chunk cache lookups that hit.", formatFloat(math.Float64frombits(m.cacheHitRatio.Load())))
 	scalar("sandbox_balloon_reclaimed_bytes", "gauge", "Bytes currently reclaimed by ballooning.", strconv.FormatUint(m.reclaimedBytes.Load(), 10))
-	scalar("sandbox_balloon_pressure_backoffs_total", "counter", "Balloon pressure backoffs.", strconv.FormatUint(m.pressureBackoffs.Load(), 10))
 	scalar("sandbox_tiered_demotions_total", "counter", "Tiered demotions.", strconv.FormatUint(m.tieredDemotions.Load(), 10))
 	scalar("sandbox_psi_memory_some_avg10", "gauge", "Memory PSI some average over 10 seconds, in percent.", formatFloat(math.Float64frombits(m.psiMemoryAvg10.Load())))
 	if end := m.certNotAfter.Load(); end != nil {

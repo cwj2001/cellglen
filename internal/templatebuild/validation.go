@@ -95,11 +95,14 @@ func NormalizeConfigFieldsForWorker(c Config, liveSlots int) (Config, error) {
 	} else if err := c.OCI.Validate(); err != nil {
 		return c, err
 	}
+	if c.Backend == "fake" {
+		return c, errors.New("template build backend fake has been removed; use firecracker or remote")
+	}
 	if !c.Enabled {
 		return c, nil
 	}
-	if c.Backend != "fake" && c.Backend != "firecracker" && c.Backend != "remote" && !(c.Backend == "" && c.Builder != nil) {
-		return c, errors.New("template build backend must be firecracker, remote or fake")
+	if c.Backend != "firecracker" && c.Backend != "remote" && !(c.Backend == "" && c.Builder != nil) {
+		return c, errors.New("template build backend must be firecracker or remote")
 	}
 	if !(c.Backend == "remote" && c.WorkDir == "") && !canonicalPath(c.WorkDir) {
 		return c, errors.New("template build workDir must be an absolute canonical non-root path")
@@ -152,17 +155,6 @@ func NormalizeConfigFieldsForWorker(c Config, liveSlots int) (Config, error) {
 			fc.Group != "" && (!filepath.IsLocal(fc.Group) || filepath.Clean(fc.Group) != fc.Group || strings.ContainsRune(fc.Group, 0)) {
 			return c, errors.New("invalid Firecracker builder paths, group or slot range")
 		}
-		if fc.BaseRootfsDir != "" {
-			if fc.ContainerRuntime == "oci" {
-				return c, errors.New("Firecracker containerRuntime oci does not support baseRootfsDir")
-			}
-			if fc.BaseImageDiskPath == "" {
-				return c, errors.New("Firecracker baseRootfsDir requires baseImageDiskPath")
-			}
-		}
-		if fc.BaseRootfsDir != "" && !canonicalPath(fc.BaseRootfsDir) {
-			return c, errors.New("Firecracker baseRootfsDir must be an absolute canonical non-root path")
-		}
 		if fc.BaseImageDiskPath != "" && fc.BaseStoreDir == "" {
 			return c, errors.New("Firecracker baseImageDiskPath requires baseStoreDir")
 		}
@@ -199,7 +191,7 @@ func ValidateSpec(spec BuildSpec, cfg Config) (BuildSpec, error) {
 		spec.DiskSizeMB = defaultInt(spec.DiskSizeMB, cfg.DefaultDiskSizeMB)
 	}
 	var fc FirecrackerBuildConfig
-	if cfg.Firecracker != nil && cfg.Backend != "fake" {
+	if cfg.Firecracker != nil {
 		fc = *cfg.Firecracker
 	}
 	o, err := buildOptions(BuildRequest{Spec: spec}, fc, nil)

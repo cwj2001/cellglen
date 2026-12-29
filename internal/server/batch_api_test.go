@@ -278,6 +278,10 @@ func TestBatchValidation(t *testing.T) {
 		{"unknown field", `{"other":1,"items":[{"op":"create","templateID":"base"}]}`},
 		{"unknown item field", `{"items":[{"op":"create","templateID":"base","other":1}]}`},
 		{"unknown deterministic field", `{"deterministic":{"other":1},"items":[{"op":"delete","sandboxID":"sb"}]}`},
+		{"negative rollout clock before deleting", `{"deterministic":{"fixedClockUnix":-1},"items":[{"op":"delete","sandboxID":"sb"},{"op":"create","templateID":"base"}]}`},
+		{"overflowing rollout clock before deleting", `{"deterministic":{"fixedClockUnix":9223372037},"items":[{"op":"delete","sandboxID":"sb"},{"op":"create","templateID":"base"}]}`},
+		{"retired lifecycle metadata before deleting", `{"items":[{"op":"delete","sandboxID":"sb"},{"op":"create","templateID":"base","metadata":{"cellglen.lifecycleHooks":""}}]}`},
+		{"invalid clock metadata before deleting", `{"items":[{"op":"delete","sandboxID":"sb"},{"op":"create","templateID":"base","metadata":{"cellglen.io/fixed-clock-unix":"9223372037"}}]}`},
 		{"unknown op", `{"items":[{"op":"pause","sandboxID":"sb"}]}`},
 		{"valid then invalid", `{"items":[{"op":"create","templateID":"base"},{"op":"delete"}]}`},
 		{"duplicate sandbox", `{"items":[{"op":"delete","sandboxID":"sb"},{"op":"rewind","sandboxID":"sb","step":"s"}]}`},
@@ -437,18 +441,21 @@ func TestDeterministicCreateAndBatch(t *testing.T) {
 	cfg, engine := newJournalHTTPNode(t, "base", 5)
 	cfg.MaxInstances, cfg.PortMin, cfg.PortMax = 2, 14000, 14003
 	f := newJournalHTTPFixture(t, cfg, engine, false, httptest.NewServer)
-	const options = `"deterministic":{"seed":18446744073709551615,"fixedClockUnix":-1}`
+	const options = `"deterministic":{"seed":18446744073709551615,"fixedClockUnix":%s}`
 	const create = "/v2/sandboxes"
 	f.request(f.public, "POST", create, `{"deterministic":{"sead":1}}`, nil, 400)
 	f.request(f.public, "POST", create, `{"deterministic":{"seed":-1}}`, nil, 400)
-	single := f.request(f.public, "POST", create, `{`+options+`}`, nil, 201)
-	batch := f.request(f.public, "POST", batchTestPath, `{`+options+`,"items":[{"op":"create","templateID":"base"}]}`, map[string]string{"Content-Type": "application/json"}, 200)
+	single := f.request(f.public, "POST", create, fmt.Sprintf(`{`+options+`}`, "0"), nil, 201)
+	batch := f.request(f.public, "POST", batchTestPath, fmt.Sprintf(`{`+options+`,"items":[{"op":"create","templateID":"base"}]}`, "9223372036"), map[string]string{"Content-Type": "application/json"}, 200)
 	if batch["succeeded"] != float64(1) {
 		t.Fatalf("batch create failed: %v", batch["results"])
 	}
-	for _, result := range []map[string]any{single, batch["results"].([]any)[0].(map[string]any)} {
-		i, err := f.app.owned(t.Context(), result["sandboxID"].(string))
-		if err != nil || i.Metadata["cellglen.io/rollout-seed"] != "18446744073709551615" || i.Metadata["cellglen.io/fixed-clock-unix"] != "-1" {
+	for _, item := range []struct {
+		result map[string]any
+		clock  string
+	}{{single, "0"}, {batch["results"].([]any)[0].(map[string]any), "9223372036"}} {
+		i, err := f.app.owned(t.Context(), item.result["sandboxID"].(string))
+		if err != nil || i.Metadata["cellglen.io/rollout-seed"] != "18446744073709551615" || i.Metadata["cellglen.io/fixed-clock-unix"] != item.clock {
 			t.Fatalf("rollout settings did not reach the journal: %v", err)
 		}
 	}

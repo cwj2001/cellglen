@@ -354,6 +354,7 @@ func (e *Error) AuthenticatedDisposition() bool { return e.authenticatedDisposit
 
 func (e *Error) Is(target error) bool {
 	return (target == worker.ErrStorageNotApplicable && e.Code == "storage_not_applicable") ||
+		(target == worker.ErrRetiredCheckpointHooks && e.Code == "execution_failed" && e.StartupStage == "retired lifecycle hooks" && e.Cleaned && !e.Pending) ||
 		(target == worker.ErrStorageBusy && e.Code == "storage_busy") ||
 		(target == ErrNotFound && e.Code == "not_found") ||
 		(target == ErrDenied && e.Code == "access_denied") ||
@@ -394,7 +395,7 @@ func safeStartupStage(stage string) string {
 		}
 	}
 	switch stage {
-	case "validation", "node resources", "native restore", "envd initialization",
+	case "validation", "node resources", "native restore", "retired lifecycle hooks", "envd initialization",
 		"storage bootstrap transaction", "envd health",
 		"application startup", "application readiness", "host listener readiness":
 		return stage

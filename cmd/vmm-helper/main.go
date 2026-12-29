@@ -5,13 +5,11 @@ package main
 
 import (
 	"cmp"
-	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -448,10 +446,8 @@ func (h *authority) downRecord(s state) (err error) {
 			return err
 		}
 	}
-	if s.Proxy.PID > 0 {
-		if err = firecracker.KillIdentity(s.Proxy); err != nil {
-			return err
-		}
+	if err = s.killLegacyProxy(); err != nil {
+		return err
 	}
 	// The CLI tears down synchronously. The daemon strips host NAT and
 	// releases custody first, then registers deletion before unlocking n.
@@ -811,59 +807,4 @@ func (h *authority) issueNetworkReceipt(s *state, out io.Writer, p namespaceProj
 
 func updateNet(id string, n int, input firecracker.NetworkPlan) error {
 	return current.updateNet(id, n, input, os.Stdout)
-}
-
-type proxySpec struct {
-	Peer     string
-	Ports    []string
-	UID, GID int
-}
-
-func proxy(peer string, ports []string) error {
-	peerAddr, err := netip.ParseAddr(peer)
-	if err != nil || !peerAddr.Is4() {
-		return fmt.Errorf("invalid proxy peer %q", peer)
-	}
-	for i, p := range ports {
-		port, err := strconv.ParseUint(p, 10, 16)
-		if err != nil || port == 0 {
-			return fmt.Errorf("invalid proxy port %q", p)
-		}
-		f := os.NewFile(uintptr(4+i), "listener")
-		l, err := net.FileListener(f)
-		f.Close()
-		if err != nil {
-			return err
-		}
-		go func(l net.Listener, guestPort uint16) {
-			for {
-				a, e := l.Accept()
-				if e != nil {
-					return
-				}
-				go func() {
-					defer a.Close()
-					b, e := firecracker.DialSlotPeerContext(context.Background(), peerAddr, guestPort)
-					if e != nil {
-						return
-					}
-					defer b.Close()
-					done := make(chan struct{}, 1)
-					go func() {
-						io.Copy(b, a)
-						if t, ok := b.(*net.TCPConn); ok {
-							t.CloseWrite()
-						}
-						done <- struct{}{}
-					}()
-					io.Copy(a, b)
-					if t, ok := a.(*net.TCPConn); ok {
-						t.CloseWrite()
-					}
-					<-done
-				}()
-			}
-		}(l, uint16(port))
-	}
-	select {}
 }

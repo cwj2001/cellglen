@@ -508,6 +508,56 @@ func TestHelperSlotCustody(t *testing.T) {
 		t.Fatal("kill lost custody record", err)
 	}
 }
+func TestHelperCleanRetiresLegacyProxyAndMemoryMarker(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	dir := t.TempDir()
+	var err error
+	h.vms, err = os.Open(dir)
+	uffdMust(t, err)
+	uffdMust(t, os.Mkdir(filepath.Join(dir, "vm"), 0700))
+	marker := filepath.Join(dir, "vm", "shared-memfd")
+	uffdMust(t, os.WriteFile(marker, nil, 0600))
+	proxy := exec.Command("/bin/sleep", "30")
+	uffdMust(t, proxy.Start())
+	defer func() { _ = proxy.Process.Kill(); _ = proxy.Wait() }()
+	run, alive, err := firecracker.ProcessIdentity(proxy.Process.Pid)
+	if err != nil || !alive {
+		t.Fatalf("legacy proxy fixture unavailable: %v", err)
+	}
+	uffdMust(t, h.save(state{ID: "vm", Index: 1, SnapshotID: "snap", UFFD: true, Proxy: run}))
+	uffdMust(t, h.dispatchVerb(t.Context(), h.gid, "clean", []string{"--id", "vm", "--slot", "1"}, nil, io.Discard))
+	if alive, err := live(run); err != nil || alive {
+		t.Fatalf("clean retained legacy proxy: alive=%t err=%v", alive, err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("clean retained legacy marker: %v", err)
+	}
+	if _, err := h.recordFor("vm", 1); err != nil {
+		t.Fatalf("clean released custody owned by net-down: %v", err)
+	}
+}
+
+func TestHelperNetDownReapsLegacyProxy(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	const id = "vm"
+	uffdMust(t, upSlot(h, id, slotPlan(t, h), io.Discard))
+	s, err := h.load(1)
+	uffdMust(t, err)
+	cmd := exec.Command("/bin/sleep", "30")
+	uffdMust(t, cmd.Start())
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	run, alive, err := firecracker.ProcessIdentity(cmd.Process.Pid)
+	if err != nil || !alive {
+		t.Fatalf("legacy proxy fixture process unavailable: %v", err)
+	}
+	s.Proxy = run
+	uffdMust(t, h.save(s))
+	uffdMust(t, downSlot(h, id))
+	if alive, err := live(run); err != nil || alive {
+		t.Fatalf("legacy proxy survived network teardown: alive=%t err=%v", alive, err)
+	}
+}
+
 func TestHelperCleanDoesNotFollowSymlinks(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("state ownership checks require root")

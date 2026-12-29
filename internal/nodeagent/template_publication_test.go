@@ -137,8 +137,11 @@ func TestLastTemplateWaiterCancelsWithoutErasingNewFlight(t *testing.T) {
 	requireTemplateCode(t, awaitTemplateEvent(t, ctx, leader, "last waiter departure"), "request_cancelled")
 	awaitTemplateEvent(t, ctx, oldRun.Done(), "cancellation of old bundle open")
 	newLeader := syncTemplateAsync(f.agent, ctx, req)
-	newRun := awaitTemplateEvent(t, ctx, next, "new bundle open while old cleanup is blocked")
+	// The worker serializes extraction by identity. The successor flight
+	// must exist before old cleanup, even if it is still waiting on disk.
+	waitForTemplateWaiters(t, ctx, f.agent, req, 1)
 	unblockOld()
+	newRun := awaitTemplateEvent(t, ctx, next, "new bundle open after old cancellation")
 	awaitTemplateEvent(t, ctx, oldFlight.done, "old flight completion")
 	newFollower := syncTemplateAsync(f.agent, ctx, req)
 	waitForTemplateWaiters(t, ctx, f.agent, req, 2)
@@ -203,12 +206,12 @@ func TestTemplatePublishAuthorityFailureLeavesAliasAndAdmissionLocksFree(t *test
 	finishReclaim := make(chan struct{})
 	unblockReclaim := sync.OnceFunc(func() { close(finishReclaim) })
 	defer unblockReclaim()
-	native.onStage = func(identity string) {
+	native.OnStage = func(identity string) {
 		if identity == next.ManifestSHA256 {
 			staged <- struct{}{}
 		}
 	}
-	native.onRelease = func(identity string) {
+	native.OnRelease = func(identity string) {
 		if identity == next.ManifestSHA256 {
 			reclaiming <- struct{}{}
 			<-finishReclaim

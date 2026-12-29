@@ -320,7 +320,7 @@ func TestCheckpointHTTPPlanAndDowngradeReplay(t *testing.T) {
 
 func TestCheckpointRestorePublicationAndPinnedReplay(t *testing.T) {
 	ctx := t.Context()
-	builder := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 0)
+	builder := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 0)
 	db := builder.app.policy.db
 	receiver := &checkpointHTTPAuthority{accepted: make(map[string]checkpointHTTPAccepted), templateID: "template"}
 	node := checkpointHTTPNode("receiver", receiver)

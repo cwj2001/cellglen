@@ -438,41 +438,22 @@ func TestInspectEnvdExecAndReconnectablePTYRoutes(t *testing.T) {
 	}
 }
 
-func TestInspectWorkspaceCheckpointRoutes(t *testing.T) {
-	allow := []struct {
-		method string
-		path   string
+func TestInspectDeniesRetiredGuestRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, path string
 	}{
-		{http.MethodGet, "/workspace/checkpoints"},
-		{http.MethodPost, "/workspace/checkpoints"},
-		{http.MethodPost, "/workspace/checkpoints/step-1/restore"},
-		{http.MethodDelete, "/workspace/checkpoints/step-1"},
-	}
-	for _, tc := range allow {
-		t.Run("allow/"+tc.method+"_"+tc.path, func(t *testing.T) {
-			got, err := Inspect(request(tc.method, tc.path), tc.path)
-			if err != nil || got.Path != tc.path {
-				t.Fatalf("expected %s %s allowed, got %#v err=%v", tc.method, tc.path, got, err)
-			}
-		})
-	}
-	deny := []struct {
-		method string
-		path   string
-	}{
-		{http.MethodDelete, "/workspace/checkpoints"},
-		{http.MethodPut, "/workspace/checkpoints"},
-		{http.MethodGet, "/workspace/checkpoints/step-1"},
-		{http.MethodPost, "/workspace/checkpoints/step-1"},
-		{http.MethodGet, "/workspace/checkpoints/step-1/restore"},
-		{http.MethodDelete, "/workspace/checkpoints/step-1/restore"},
-		{http.MethodPost, "/workspace/checkpoints/a/b/restore"},
-		{http.MethodDelete, "/workspace/checkpoints/a/b"},
-		{http.MethodPost, "/workspace/checkpoints//restore"},
-		{http.MethodPost, "/workspace/checkpoints/../init"},
-	}
-	for _, tc := range deny {
-		t.Run("deny/"+tc.method+"_"+tc.path, func(t *testing.T) {
+		{"list workspace checkpoints", http.MethodGet, "/workspace/checkpoints"},
+		{"create workspace checkpoint", http.MethodPost, "/workspace/checkpoints"},
+		{"restore workspace checkpoint", http.MethodPost, "/workspace/checkpoints/step-1/restore"},
+		{"delete workspace checkpoint", http.MethodDelete, "/workspace/checkpoints/step-1"},
+		{"normalize encoded checkpoint path", http.MethodPost, "/workspace/%2563heckpoints/step-1/restore"},
+		{"normalize checkpoint path with dot segment", http.MethodDelete, "/workspace/checkpoints/./step-1"},
+		{"stage restore hook", http.MethodPost, "/bootstrap/after-restore-v1"},
+		{"collapse", http.MethodPost, "/collapse"},
+		{"filesystem freeze", http.MethodPost, "/fsfreeze"},
+		{"filesystem thaw", http.MethodPost, "/fsthaw"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			if _, err := Inspect(request(tc.method, tc.path), tc.path); err == nil || err.Status != http.StatusForbidden {
 				t.Fatalf("expected %s %s forbidden, got err=%v", tc.method, tc.path, err)
 			}

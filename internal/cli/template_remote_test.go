@@ -70,7 +70,7 @@ func TestTemplateRemoteBuildReportsFailedBuildAndGeneratedID(t *testing.T) {
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = fmt.Fprint(w, `{"templateID":"tpl-id","buildID":"build-id","status":"building"}`)
 		case "GET /v3/templates/tpl-id/builds/build-id/status":
-			_, _ = fmt.Fprint(w, `{"templateID":"tpl-id","buildID":"build-id","status":"error","error":"API_KEY=ops-management-secret"}`)
+			_, _ = fmt.Fprint(w, `{"templateID":"tpl-id","buildID":"build-id","status":"error","error":"API_KEY=ops-management-secret","syncErrors":{"node-b":"template_catalog_unavailable","node-a":"closed","invalid\nnode":"offline","node-c":"API_KEY=ops-management-secret"}}`)
 		default:
 			t.Errorf("unexpected template route: %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -81,6 +81,35 @@ func TestTemplateRemoteBuildReportsFailedBuildAndGeneratedID(t *testing.T) {
 	failure, _ := result["error"].(map[string]any)
 	if code == 0 || result["status"] != "failed" || failure["code"] != "template_build_failed" || data["templateID"] != "tpl-id" || data["buildID"] != "build-id" {
 		t.Fatalf("failed remote build exit=%d, result=%v stderr=%q", code, result, diag)
+	}
+	errs, _ := data["syncErrors"].(map[string]any)
+	if len(errs) != 2 || errs["node-a"] != "closed" || errs["node-b"] != "template_catalog_unavailable" ||
+		strings.Contains(diag, "ops-management-secret") {
+		t.Fatalf("failed build sync errors=%v stderr=%q", errs, diag)
+	}
+}
+
+func TestTemplateRemoteBuildPrintsPartialSyncErrorsInNodeOrder(t *testing.T) {
+	h := newOpsHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /v3/templates":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = fmt.Fprint(w, `{"templateID":"tpl-id","buildID":"build-id","status":"building"}`)
+		case "GET /v3/templates/tpl-id/builds/build-id/status":
+			_, _ = fmt.Fprint(w, `{"templateID":"tpl-id","buildID":"build-id","status":"ready","syncedNodes":["node-b"],"syncErrors":{"node-z":"template_catalog_unavailable","node-c":"template_sync_failed","node-a":"closed"}}`)
+		default:
+			t.Errorf("unexpected template route: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	var out, diag bytes.Buffer
+	code := Run(t.Context(), []string{"--config", h.config, "template", "build", "--remote"}, nil, &out, &diag)
+	want := "Remote template tpl-id, build build-id\n" +
+		"Template sync on node-a: closed\n" +
+		"Template sync on node-c: template_sync_failed\n" +
+		"Template sync on node-z: template_catalog_unavailable\n"
+	if code != 0 || diag.String() != want {
+		t.Fatalf("remote build exit=%d stdout=%q stderr=%q, want status 0 and stderr=%q", code, out.String(), diag.String(), want)
 	}
 }
 

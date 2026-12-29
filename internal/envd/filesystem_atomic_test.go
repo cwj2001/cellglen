@@ -29,25 +29,25 @@ func TestFilesUploadAtomicReplacement(t *testing.T) {
 	dir := t.TempDir()
 	initTestServer(t, h, testTokenA, user, dir, nil)
 	target, link := filepath.Join(dir, "target"), filepath.Join(dir, "link")
-	checkpointOK(t, os.WriteFile(target, []byte("original"), 0o640))
+	requireOK(t, os.WriteFile(target, []byte("original"), 0o640))
 	if os.Geteuid() == 0 {
-		checkpointOK(t, os.Chown(target, 12345, 12346))
+		requireOK(t, os.Chown(target, 12345, 12346))
 	}
-	checkpointOK(t, os.Chmod(target, 0o640|os.ModeSetuid|os.ModeSetgid))
+	requireOK(t, os.Chmod(target, 0o640|os.ModeSetuid|os.ModeSetgid))
 	err := unix.Setxattr(target, xattrNamespacePrefix+"old", []byte("old metadata"), 0)
 	hasXattrs := !errors.Is(err, unix.ENOTSUP)
 	if hasXattrs {
-		checkpointOK(t, err)
+		requireOK(t, err)
 	}
-	checkpointOK(t, os.Symlink("target", link))
+	requireOK(t, os.Symlink("target", link))
 	before, err := os.Stat(target)
-	checkpointOK(t, err)
+	requireOK(t, err)
 
 	var payload bytes.Buffer
 	zw := gzip.NewWriter(&payload)
 	_, err = io.WriteString(zw, "replacement")
-	checkpointOK(t, err)
-	checkpointOK(t, zw.Close())
+	requireOK(t, err)
+	requireOK(t, zw.Close())
 	// The inflater yields the contents and then rejects the checksum.
 	payload.Bytes()[payload.Len()-8] ^= 0x80
 	route := "/files?path=" + url.QueryEscape(link)
@@ -57,7 +57,7 @@ func TestFilesUploadAtomicReplacement(t *testing.T) {
 	}
 	checkFileContents(t, target, "original")
 	failed, err := os.Stat(target)
-	checkpointOK(t, err)
+	requireOK(t, err)
 	if !os.SameFile(before, failed) || before.Mode() != failed.Mode() {
 		t.Fatalf("failed upload changed the target or its mode: %v -> %v", before.Mode(), failed.Mode())
 	}
@@ -76,12 +76,12 @@ func TestFilesUploadAtomicReplacement(t *testing.T) {
 	}
 	checkFileContents(t, target, "replacement")
 	pointed, err := os.Readlink(link)
-	checkpointOK(t, err)
+	requireOK(t, err)
 	if pointed != "target" {
 		t.Fatalf("symlink now points to %q", pointed)
 	}
 	after, err := os.Stat(target)
-	checkpointOK(t, err)
+	requireOK(t, err)
 	orig, replaced := before.Sys().(*syscall.Stat_t), after.Sys().(*syscall.Stat_t)
 	if replaced.Uid != orig.Uid || replaced.Gid != orig.Gid || after.Mode() != 0o640 {
 		t.Fatalf("replacement owner or safe mode changed: %d:%d %v", replaced.Uid, replaced.Gid, after.Mode())
@@ -118,26 +118,26 @@ func TestAtomicFileChownFailure(t *testing.T) {
 			path := filepath.Join(dir, "target")
 			var before os.FileInfo
 			if tc.existing {
-				checkpointOK(t, os.WriteFile(path, []byte("original"), 0o600))
+				requireOK(t, os.WriteFile(path, []byte("original"), 0o600))
 				var err error
 				before, err = os.Stat(path)
-				checkpointOK(t, err)
+				requireOK(t, err)
 			}
 			if tc.moveOverLink {
-				checkpointOK(t, os.Symlink("unrelated", path))
+				requireOK(t, os.Symlink("unrelated", path))
 			}
 			out, err := newAtomicFile(path, !tc.moveOverLink, 0o600, uint32(os.Geteuid()), uint32(os.Getegid()))
-			checkpointOK(t, err)
+			requireOK(t, err)
 			t.Cleanup(func() {
 				out.cleanup()
 				checkNoUploadTemps(t, dir)
 			})
 			_, err = io.WriteString(out.file, "staged")
-			checkpointOK(t, err)
+			requireOK(t, err)
 			// Simulate a requested owner different from the staging inode's owner,
 			// without requiring a real chown or a FUSE mount.
 			info, err := out.file.Stat()
-			checkpointOK(t, err)
+			requireOK(t, err)
 			out.uid = int(info.Sys().(*syscall.Stat_t).Uid ^ 1)
 			err = out.publishWithOwnership(nil, !tc.existing, func(f *os.File, _, _ int) error {
 				return &os.PathError{Op: "chown", Path: f.Name(), Err: tc.chownErr}
@@ -150,7 +150,7 @@ func TestAtomicFileChownFailure(t *testing.T) {
 			})
 			switch {
 			case tc.publish:
-				checkpointOK(t, err)
+				requireOK(t, err)
 				checkFileContents(t, path, "staged")
 				if tc.moveOverLink {
 					if _, err := os.Lstat(filepath.Join(dir, "unrelated")); !errors.Is(err, os.ErrNotExist) {
@@ -161,7 +161,7 @@ func TestAtomicFileChownFailure(t *testing.T) {
 				t.Fatalf("publish error = %v, want %v", err, tc.chownErr)
 			case tc.existing:
 				after, err := os.Stat(path)
-				checkpointOK(t, err)
+				requireOK(t, err)
 				if !os.SameFile(before, after) {
 					t.Fatal("failed chown replaced the original inode")
 				}
@@ -180,9 +180,9 @@ func TestFilesComposeFailureKeepsDestinationAndSources(t *testing.T) {
 	dir := t.TempDir()
 	initTestServer(t, h, testTokenA, user, dir, nil)
 	part, dst, alias := filepath.Join(dir, "part"), filepath.Join(dir, "dst"), filepath.Join(dir, "alias")
-	checkpointOK(t, os.WriteFile(part, []byte("part"), 0o600))
-	checkpointOK(t, os.WriteFile(dst, []byte("destination"), 0o600))
-	checkpointOK(t, os.Symlink("dst", alias))
+	requireOK(t, os.WriteFile(part, []byte("part"), 0o600))
+	requireOK(t, os.WriteFile(dst, []byte("destination"), 0o600))
+	requireOK(t, os.Symlink("dst", alias))
 	body := fmt.Sprintf(`{"source_paths":[%q,%q],"destination":%q}`, part, alias, dst)
 	r := doReq(t, h, http.MethodPost, "/files/compose", testTokenA, strings.NewReader(body), nil)
 	if r.Code != http.StatusBadRequest {
@@ -201,10 +201,10 @@ func TestFilesUploadRejectsDirectorySpellingWithoutRead(t *testing.T) {
 	dir := t.TempDir()
 	initTestServer(t, h, testTokenA, user, dir, nil)
 	target := filepath.Join(dir, "target")
-	checkpointOK(t, os.WriteFile(target, []byte("original"), 0o600))
-	checkpointOK(t, os.Symlink("target/", filepath.Join(dir, "relative-link")))
-	checkpointOK(t, os.Symlink("relative-link", filepath.Join(dir, "link-chain")))
-	checkpointOK(t, os.Symlink(filepath.Join(dir, "missing")+"/", filepath.Join(dir, "absolute-link")))
+	requireOK(t, os.WriteFile(target, []byte("original"), 0o600))
+	requireOK(t, os.Symlink("target/", filepath.Join(dir, "relative-link")))
+	requireOK(t, os.Symlink("relative-link", filepath.Join(dir, "link-chain")))
+	requireOK(t, os.Symlink(filepath.Join(dir, "missing")+"/", filepath.Join(dir, "absolute-link")))
 
 	for _, tc := range []struct{ name, path string }{
 		{"root", "/"},
@@ -241,9 +241,9 @@ func (r unreadUpload) Read([]byte) (int, error) {
 func TestNewAtomicFileRejectsEmptyLeafBeforeStaging(t *testing.T) {
 	dir := t.TempDir()
 	dirLink := filepath.Join(dir, "dir-link")
-	checkpointOK(t, os.Symlink(dir+"/", dirLink))
+	requireOK(t, os.Symlink(dir+"/", dirLink))
 	missingParentLink := filepath.Join(dir, "missing-parent-link")
-	checkpointOK(t, os.Symlink("missing/target/", missingParentLink))
+	requireOK(t, os.Symlink("missing/target/", missingParentLink))
 
 	for _, path := range []string{dir + "/", filepath.Join(dir, "missing") + "/", dirLink, missingParentLink} {
 		out, err := newAtomicFile(path, true, 0o600, uint32(os.Geteuid()), uint32(os.Getegid()))
@@ -271,20 +271,20 @@ func TestFilesComposeRejectsDirectoryDestination(t *testing.T) {
 			dir := t.TempDir()
 			initTestServer(t, h, testTokenA, user, dir, nil)
 			part, dst := filepath.Join(dir, "part"), filepath.Join(dir, "dst")
-			checkpointOK(t, os.WriteFile(part, []byte("source"), 0o600))
-			checkpointOK(t, os.WriteFile(dst, []byte("destination"), 0o600))
-			checkpointOK(t, os.Symlink("missing/", filepath.Join(dir, "missing-link")))
-			checkpointOK(t, os.Symlink(dst+"/", filepath.Join(dir, "dst-link")))
-			checkpointOK(t, os.Symlink("dst-link", filepath.Join(dir, "dst-chain")))
+			requireOK(t, os.WriteFile(part, []byte("source"), 0o600))
+			requireOK(t, os.WriteFile(dst, []byte("destination"), 0o600))
+			requireOK(t, os.Symlink("missing/", filepath.Join(dir, "missing-link")))
+			requireOK(t, os.Symlink(dst+"/", filepath.Join(dir, "dst-link")))
+			requireOK(t, os.Symlink("dst-link", filepath.Join(dir, "dst-chain")))
 			// Observe content reads and even transient named staging files,
 			// not just leftovers after the handler's cleanup.
 			fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
-			checkpointOK(t, err)
+			requireOK(t, err)
 			t.Cleanup(func() { _ = unix.Close(fd) })
 			_, err = unix.InotifyAddWatch(fd, part, unix.IN_ACCESS)
-			checkpointOK(t, err)
+			requireOK(t, err)
 			_, err = unix.InotifyAddWatch(fd, dir, unix.IN_CREATE)
-			checkpointOK(t, err)
+			requireOK(t, err)
 
 			body := fmt.Sprintf(`{"source_paths":["part"],"destination":%q}`, tc.dest)
 			r := doReq(t, h, http.MethodPost, "/files/compose", testTokenA, strings.NewReader(body), nil)
@@ -311,9 +311,9 @@ func TestFilesUploadRejectsSpecialAndLinkedTargets(t *testing.T) {
 	initTestServer(t, h, testTokenA, user, dir, nil)
 	fifo := filepath.Join(dir, "fifo")
 	target, alias := filepath.Join(dir, "target"), filepath.Join(dir, "hardlink")
-	checkpointOK(t, syscall.Mkfifo(fifo, 0o600))
-	checkpointOK(t, os.WriteFile(target, []byte("keep"), 0o600))
-	checkpointOK(t, os.Link(target, alias))
+	requireOK(t, syscall.Mkfifo(fifo, 0o600))
+	requireOK(t, os.WriteFile(target, []byte("keep"), 0o600))
+	requireOK(t, os.Link(target, alias))
 	for _, path := range []string{fifo, alias} {
 		r := doReq(t, h, http.MethodPost, "/files?path="+url.QueryEscape(path), testTokenA, strings.NewReader("no"), nil)
 		if r.Code != http.StatusBadRequest {
@@ -323,7 +323,7 @@ func TestFilesUploadRejectsSpecialAndLinkedTargets(t *testing.T) {
 	checkFileContents(t, target, "keep")
 	checkFileContents(t, alias, "keep")
 	info, err := os.Lstat(fifo)
-	checkpointOK(t, err)
+	requireOK(t, err)
 	if info.Mode()&os.ModeNamedPipe == 0 {
 		t.Fatal("upload replaced the FIFO")
 	}
@@ -351,14 +351,14 @@ func TestFilesUploadCrashLeavesOriginal(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "target")
-	checkpointOK(t, os.WriteFile(path, []byte("original"), 0o600))
+	requireOK(t, os.WriteFile(path, []byte("original"), 0o600))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFilesUploadCrashLeavesOriginal$")
 	cmd.Env = append(os.Environ(), crashChildPath+"="+path)
 	stdout, err := cmd.StdoutPipe()
-	checkpointOK(t, err)
-	checkpointOK(t, cmd.Start())
+	requireOK(t, err)
+	requireOK(t, cmd.Start())
 	line, err := bufio.NewReader(stdout).ReadString('\n')
 	if err != nil || line != "STAGED\n" {
 		cancel()
@@ -369,7 +369,7 @@ func TestFilesUploadCrashLeavesOriginal(t *testing.T) {
 	during, readErr := os.ReadFile(path)
 	killErr := cmd.Process.Kill()
 	waitErr := cmd.Wait()
-	checkpointOK(t, killErr)
+	requireOK(t, killErr)
 	if waitErr == nil || readErr != nil || string(during) != "original" {
 		t.Fatalf("before publication: got %q, read=%v wait=%v", during, readErr, waitErr)
 	}
@@ -379,7 +379,7 @@ func TestFilesUploadCrashLeavesOriginal(t *testing.T) {
 func checkNoUploadTemps(t *testing.T, dir string) {
 	t.Helper()
 	temps, err := filepath.Glob(filepath.Join(dir, ".cellglen-write-*"))
-	checkpointOK(t, err)
+	requireOK(t, err)
 	if len(temps) != 0 {
 		t.Fatalf("upload temporaries left behind: %v", temps)
 	}

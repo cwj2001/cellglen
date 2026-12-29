@@ -55,7 +55,8 @@ func quotaTemplateHarness(t *testing.T) templateSyncFixture {
 
 func TestTemplateSyncQuotaBeforeExpansionAndCleanup(t *testing.T) {
 	ctx := t.Context()
-	f := newQuotaTemplateFixture(t)
+	f := quotaTemplateHarness(t)
+	engine := f.restartBundles(t)
 	resources, store := f.resources, f.store
 	req := f.publish(t, "app", "first")
 	reads := 0
@@ -73,7 +74,7 @@ func TestTemplateSyncQuotaBeforeExpansionAndCleanup(t *testing.T) {
 		_, err = f.agent.SyncTemplate(ctx, req)
 		requireTemplateCode(t, err, "node_capacity")
 		mustOK(t, hold.Release())
-		if reads != 0 || len(f.cacheEntries(t)) != 0 {
+		if reads != 0 || len(f.bundleEntries(t)) != 0 {
 			t.Fatal("refused sync read or expanded the bundle")
 		}
 	}
@@ -86,7 +87,7 @@ func TestTemplateSyncQuotaBeforeExpansionAndCleanup(t *testing.T) {
 	}
 	checkEmpty := func() {
 		t.Helper()
-		if st := resources.Status(); st.CommittedCacheBytes != 0 || st.CommittedCacheInodes != 0 || len(f.cacheEntries(t)) != 0 {
+		if st := resources.Status(); st.CommittedCacheBytes != 0 || st.CommittedCacheInodes != 0 || len(f.bundleEntries(t)) != 0 {
 			t.Fatalf("leaked cache or quota: %+v", st)
 		}
 	}
@@ -109,7 +110,8 @@ func TestTemplateSyncQuotaBeforeExpansionAndCleanup(t *testing.T) {
 	requireTemplateCode(t, err, "template_registration_failed")
 	clearFault()
 	checkEmpty()
-	if len(f.agent.engine.(*templateSyncTestEngine).installed) != 0 {
+	if _, release, ok := engine.AcquireTemplatePin(req.TemplateID); ok {
+		release()
 		t.Fatal("native registration survived failed journal publication")
 	}
 	_, err = f.agent.SyncTemplate(ctx, req)
@@ -119,15 +121,17 @@ func TestTemplateSyncQuotaBeforeExpansionAndCleanup(t *testing.T) {
 	_, err = f.agent.SyncTemplate(ctx, f.publish(t, req.TemplateID, "replacement"))
 	requireTemplateCode(t, err, "template_registration_failed")
 	clearFault()
-	if got := f.agent.engine.(*templateSyncTestEngine).installed[req.TemplateID]; got.ManifestSHA256 != req.ManifestSHA256 {
+	got, release, ok := engine.AcquireTemplatePin(req.TemplateID)
+	if !ok || got.ManifestSHA256 != req.ManifestSHA256 {
 		t.Fatal("failed publication displaced original worker registration")
 	}
-	if first.CommittedCacheBytes < 1<<20 || first.CommittedCacheInodes != 6 || len(f.cacheEntries(t)) != 1 {
+	release()
+	if first.CommittedCacheBytes < 1<<20 || first.CommittedCacheInodes != worker.DefaultTemplateCacheHostInodes || len(f.bundleEntries(t)) != 1 {
 		t.Fatalf("durable copy not covered: %+v", first)
 	}
 	_, err = f.agent.SyncTemplate(ctx, req)
 	mustOK(t, err)
-	f.restart(t, nil)
+	f.restartBundles(t)
 	if st := resources.Status(); st.CommittedCacheBytes != first.CommittedCacheBytes || st.CommittedCacheInodes != first.CommittedCacheInodes {
 		t.Fatalf("staging charge retained across replay/restart: %+v", st)
 	}

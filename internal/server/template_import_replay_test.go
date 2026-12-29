@@ -129,7 +129,7 @@ func TestBoundAutoImportReplayAfterPublicationChange(t *testing.T) {
 func TestOCITagCacheExpiresAcrossControllers(t *testing.T) {
 	pg := testpg.New(t)
 	db := store.Config{DataDir: pg.DataDir, DSNFile: pg.DSNFile, Schema: pg.Schema}
-	a := onlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1, db)
+	a := onlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1, db)
 	resolver := new(tagResolver)
 	a.app.cfg.OCIImageResolver = resolver
 	const pull = `{"image":"python:stable"}`
@@ -185,7 +185,7 @@ func TestOCITagResolutionDeadline(t *testing.T) {
 }
 
 func TestOCIPullZeroGeometryUsesDefaults(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 	image := `"image":"alpine@sha256:` + strings.Repeat("a", 64) + `"`
 	for _, bad := range []string{`"memoryMB":null`, `"cpuCount":-1`, `"diskSizeMB":null`, `"diskSizeMB":-12`, `"cpuCount":null`} {
 		f.request(f.public, "POST", "/v3/templates/pull", `{`+image+`,`+bad+`}`, nil, 400)

@@ -46,9 +46,6 @@ if [ -x /usr/bin/s3fs ]; then
     /usr/bin/s3fs --version >/dev/null
     cat /usr/bin/s3fs /usr/lib/libcurl.so* /usr/lib/libssl.so* /usr/lib/libcrypto.so* /usr/lib/libcares.so* /usr/lib/libfuse*.so* /usr/lib/libxml2.so* >/dev/null 2>&1 || true
 fi
-if [ -x /usr/local/bin/cellglen-codeinterp-kernel ]; then
-    /usr/local/bin/cellglen-codeinterp-kernel --warmup >/dev/null 2>&1 || true
-fi
 cat /proc/filesystems > /dev/ttyS0
 # A fork can replace these exports on tmpfs while the workload is frozen.
 # Non-interactive Bash (including SDK commands) does not read /etc/profile.

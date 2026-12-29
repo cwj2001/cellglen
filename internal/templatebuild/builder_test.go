@@ -239,29 +239,6 @@ func TestFirecrackerBuilderPinsSharedBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	gc(digest)
-
-	b.config.BaseRootfsDir = t.TempDir()
-	if err := build(digest, nil); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("missing layered manifest: %v", err)
-	}
-	gc(digest)
-	for _, id := range []string{strings.Repeat("0", 64), digest} {
-		m := fctemplate.LayeredRootfsManifest{
-			BaseID: id, BaseSHA256: id, DeltaSHA256: strings.Repeat("b", 64),
-			DeltaBytes: 2048, OverlayLayout: fctemplate.OverlayLayout,
-		}
-		if err := fctemplate.WriteLayeredRootfsManifest(dir, m); err != nil {
-			t.Fatal(err)
-		}
-		if err := build(digest, nil); (err == nil) != (id == digest) {
-			t.Fatalf("layered manifest base %s, pinned %s: %v", id, digest, err)
-		}
-		if id != digest {
-			gc(digest)
-		} else {
-			gc()
-		}
-	}
 }
 
 func TestBrowserBuildRecipeFromOnlineSpec(t *testing.T) {
@@ -324,7 +301,6 @@ func TestFirecrackerOCIRecipeSelection(t *testing.T) {
 		{name: "automatic pure image", native: true, useOCI: true},
 		{name: "explicit pure image", cfg: FirecrackerBuildConfig{ContainerRuntime: "oci"}, native: true, useOCI: true},
 		{name: "shared read-only image drive", cfg: FirecrackerBuildConfig{BaseImageDiskPath: "/base.ext4"}, native: true, useOCI: true},
-		{name: "layered base rootfs", cfg: FirecrackerBuildConfig{BaseRootfsDir: "/rootfs"}},
 		{name: "explicit docker", cfg: FirecrackerBuildConfig{ContainerRuntime: "docker"}},
 		{name: "explicit podman", cfg: FirecrackerBuildConfig{ContainerRuntime: "podman"}},
 		{name: "explicit buildah", cfg: FirecrackerBuildConfig{ContainerRuntime: "buildah"}},

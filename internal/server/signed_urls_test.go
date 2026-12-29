@@ -13,6 +13,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,94 +21,28 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/envd"
+	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/net/websocket"
 )
 
-func TestSandboxHostAndSignedFileHelpers(t *testing.T) {
-	host, err := SandboxHost(8080, "Sb-X", "Apps.Example")
-	if err != nil || host != "8080-Sb-X.apps.example" {
-		t.Fatalf("host=%q: %v", host, err)
+func signedFileTestURL(host, token, path, op, username string, hmac bool, expires time.Time) string {
+	q := url.Values{"path": {path}}
+	if username != "" {
+		q.Set("username", username)
 	}
-	for _, tc := range []struct {
-		port       int
-		id, domain string
-	}{
-		{0, "id", "example"}, {65536, "id", "example"}, {80, "", "example"}, {80, ".x", "example"}, {80, "a.b", "example"}, {80, "x/y", "example"}, {80, "id", ""}, {80, "id", "example:80"},
-	} {
-		if _, err := SandboxHost(tc.port, tc.id, tc.domain); err == nil {
-			t.Errorf("bad sandbox host accepted: %+v", tc)
-		}
+	var expiration string
+	if !expires.IsZero() {
+		expiration = strconv.FormatInt(expires.Unix(), 10)
+		q.Set("signature_expiration", expiration)
 	}
-	now := time.Unix(100, 0)
-	base := SignedFileURLOptions{Host: "127.0.0.1:8080", Path: "/tmp/+ a?&", AccessToken: "test-private-token", Operation: "read"}
-	for _, useHMAC := range []bool{false, true} {
-		for _, username := range []string{"", "alice"} {
-			opts := base
-			opts.Username, opts.UseHMAC = username, useHMAC
-			if opts.UseHMAC {
-				opts.ExpiresAt = now.Add(time.Minute)
-			}
-			for _, upload := range []bool{false, true} {
-				sign, method, op := SignDownloadURL, "GET", "read"
-				wantHost, scheme := base.Host, "https"
-				if upload {
-					sign, method, op = SignUploadURL, "POST", "write"
-					opts.Scheme, opts.SandboxDomain, opts.SandboxID = "http", "Apps.Example", "Sb-X"
-					wantHost, scheme = "49983-Sb-X.apps.example", "http"
-				}
-				raw, err := sign(opts)
-				if err != nil {
-					t.Fatal(err)
-				}
-				r := httptest.NewRequest(method, raw, nil)
-				q := r.URL.Query()
-				if r.Host != wantHost || r.URL.Scheme != scheme || r.URL.Path != "/files" || q.Has("username") != (username != "") || q.Has("signature_expiration") != useHMAC || strings.Contains(raw, base.AccessToken) {
-					t.Fatal("incorrect signed URL shape or leaked token")
-				}
-				auth, problem := VerifySignedFileRequest(base.AccessToken, r, now)
-				if problem != nil || auth.Operation != op || auth.Path != opts.Path || auth.Username != username || strings.HasPrefix(auth.Signature, "v2_") != useHMAC {
-					t.Fatalf("invalid claim: %v", problem)
-				}
-				if _, problem := VerifySignedFileRequest("other", r, now); problem == nil || problem.Status != 401 {
-					t.Fatal("wrong signing token accepted")
-				}
-				if useHMAC {
-					if _, problem := VerifySignedFileRequest(base.AccessToken, r, opts.ExpiresAt); problem == nil || problem.Status != 401 {
-						t.Fatal("expiration boundary accepted")
-					}
-				}
-				r.URL.Path = "/files/compose"
-				if _, problem := VerifySignedFileRequest(base.AccessToken, r, now); problem == nil {
-					t.Fatal("wrong route accepted")
-				}
-			}
-		}
+	sign := guestproxy.SignFileV1
+	if hmac {
+		sign = guestproxy.SignFileHMAC
 	}
-	for _, mutate := range []func(*SignedFileURLOptions){
-		func(o *SignedFileURLOptions) { o.AccessToken = "" },
-		func(o *SignedFileURLOptions) { o.Scheme = "ftp" },
-		func(o *SignedFileURLOptions) { o.Operation = "delete" },
-		func(o *SignedFileURLOptions) { o.UseHMAC = true },
-		func(o *SignedFileURLOptions) { o.ExpiresAt = time.Unix(-1, 0) },
-		func(o *SignedFileURLOptions) { o.Path = "../x" },
-		func(o *SignedFileURLOptions) { o.Username = "a:b" },
-		func(o *SignedFileURLOptions) { o.SandboxDomain = "apps.example" },
-	} {
-		opts := base
-		mutate(&opts)
-		if _, err := BuildSignedFileURL(opts); err == nil {
-			t.Fatal("accepted invalid signed URL options")
-		}
-	}
-	for _, host := range []string{"", "https://host", "host/path", "user@host", "host#fragment", "host?x", "host:0", "host:65536"} {
-		opts := base
-		opts.Host = host
-		if _, err := BuildSignedFileURL(opts); err == nil {
-			t.Errorf("accepted invalid gateway host %q", host)
-		}
-	}
+	q.Set("signature", sign(token, path, op, username, expiration))
+	return (&url.URL{Scheme: "https", Host: host, Path: "/files", RawQuery: q.Encode()}).String()
 }
 
 func TestLocalPublicPortConfig(t *testing.T) {
@@ -294,31 +229,22 @@ func TestServerSignedFileRoundTrips(t *testing.T) {
 	if init.Code != 204 {
 		t.Fatalf("envd init: %d", init.Code)
 	}
-	opts := SignedFileURLOptions{SandboxDomain: "apps.example", SandboxID: id, AccessToken: token, Path: filepath.Join(dir, "file + tests.txt")}
-	sign := func(opts SignedFileURLOptions, upload bool) string {
-		t.Helper()
-		fn := SignDownloadURL
-		if upload {
-			fn = SignUploadURL
-		}
-		raw, err := fn(opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
+	host := strconv.Itoa(core.EnvdPort) + "-" + id + ".apps.example"
+	path := filepath.Join(dir, "file + tests.txt")
+	expires := time.Now().Add(time.Minute)
 	for _, hmac := range []bool{false, true} {
 		for _, username := range []string{"", me.Username} {
-			opts.UseHMAC, opts.Username = hmac, username
+			var expiration time.Time
 			if hmac || username != "" {
-				opts.ExpiresAt = time.Now().Add(time.Minute)
+				expiration = expires
 			}
 			for _, header := range []bool{false, true} {
-				o, headerID := opts, ""
+				authority, headerID := host, ""
 				if header {
-					o.Host, o.SandboxDomain, headerID = "api.example", "", id
+					authority, headerID = "api.example", id
 				}
-				upload, download := sign(o, true), sign(o, false)
+				upload := signedFileTestURL(authority, token, path, "write", username, hmac, expiration)
+				download := signedFileTestURL(authority, token, path, "read", username, hmac, expiration)
 				body := "uploaded: " + username + strings.Repeat("!", int(calls.Load()))
 				hostRequest(t, f, "POST", upload, body, "", headerID, 200)
 				if got := hostRequest(t, f, "GET", download, "", "", headerID, 200); got != body {
@@ -328,7 +254,8 @@ func TestServerSignedFileRoundTrips(t *testing.T) {
 		}
 	}
 	before := calls.Load()
-	download, upload := sign(opts, false), sign(opts, true)
+	download := signedFileTestURL(host, token, path, "read", me.Username, true, expires)
+	upload := signedFileTestURL(host, token, path, "write", me.Username, true, expires)
 	hostRequest(t, f, "POST", download, "wrong-op", "", "", 401)
 	hostRequest(t, f, "GET", upload, "", "", "", 401)
 	hostRequest(t, f, "GET", download, "", strings.Repeat("x", 48), "", 401)
@@ -337,7 +264,7 @@ func TestServerSignedFileRoundTrips(t *testing.T) {
 		key, value string
 		status     int
 	}{
-		{"path", opts.Path + ".other", 401}, {"path", "../other", 400}, {"path", "bad\x00file", 400},
+		{"path", path + ".other", 401}, {"path", "../other", 400}, {"path", "bad\x00file", 400},
 		{"username", "other", 401}, {"username", "", 401}, {"signature", "v2_tampered", 401}, {"signature_expiration", "1", 401},
 	} {
 		u, err := url.Parse(download)
@@ -353,8 +280,7 @@ func TestServerSignedFileRoundTrips(t *testing.T) {
 		u.RawQuery = q.Encode()
 		hostRequest(t, f, "GET", u.String(), "", "", "", tc.status)
 	}
-	opts.Username = ""
-	hostRequest(t, f, "GET", sign(opts, false)+"&username=other", "", "", "", 401)
+	hostRequest(t, f, "GET", signedFileTestURL(host, token, path, "read", "", true, expires)+"&username=other", "", "", "", 401)
 	f.request(f.public, "DELETE", "/sandboxes/"+id, "", nil, 204)
 	hostRequest(t, f, "GET", download, "", "", "", 502)
 	if before != 16 || calls.Load() != before {

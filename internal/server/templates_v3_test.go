@@ -17,11 +17,11 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
-	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
+	"github.com/cwj2001/cellglen/internal/testtemplate"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -29,43 +29,17 @@ import (
 // native VM operations are substituted; provisioning requires registration.
 type onlineTemplateEngine struct {
 	*controllerStateEngine
-	registered map[string]worker.TemplateMetadata
+	*testtemplate.Cache
 }
 
-func (e *onlineTemplateEngine) RegisterTemplate(_ context.Context, spec worker.TemplateConfig) (worker.TemplateMetadata, error) {
-	m, err := fctemplate.Read(spec.Dir)
-	if err != nil {
-		return worker.TemplateMetadata{}, err
-	}
-	if err = m.ValidateArtifacts(spec.Dir); err != nil {
-		return worker.TemplateMetadata{}, err
-	}
-	digest, err := m.Identity()
-	if err != nil {
-		return worker.TemplateMetadata{}, err
-	}
-	meta := worker.TemplateMetadata{ID: spec.ID, Manifest: m, ManifestSHA256: digest, Profile: imagespec.Profile{CPUCount: m.VCPUs, MemoryMB: m.MemMiB, DiskSizeMB: m.DiskSizeMB}}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.registered[spec.ID] = meta
-	return meta, nil
-}
-func (e *onlineTemplateEngine) UnregisterTemplate(id string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if _, ok := e.registered[id]; !ok {
-		return errors.New("template never registered")
-	}
-	delete(e.registered, id)
-	return nil
-}
 func (e *onlineTemplateEngine) Provision(ctx context.Context, i core.Instance, storage core.Storage) (core.LifecycleResult, error) {
 	if i.TemplateID == "base" {
 		return e.controllerStateEngine.Provision(ctx, i, storage)
 	}
-	e.mu.Lock()
-	meta, ok := e.registered[i.TemplateID]
-	e.mu.Unlock()
+	meta, release, ok := e.AcquireTemplatePin(i.TemplateID)
+	if ok {
+		defer release()
+	}
 	if !ok || meta.Profile != (imagespec.Profile{CPUCount: i.CPUCount, MemoryMB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB}) {
 		return core.LifecycleResult{}, errors.New("template not registered with requested geometry")
 	}
@@ -127,7 +101,7 @@ func onlineTemplateController(t *testing.T, cfg *templatebuild.Config, nodeCount
 			if err := os.Mkdir(profile.Home, 0700); err != nil {
 				t.Fatal(err)
 			}
-			engine := &onlineTemplateEngine{controllerStateEngine: &controllerStateEngine{cfg: profile, version: "0.11.7-fixture.node", live: map[string]core.Instance{}, snapshots: map[string]core.Instance{}, allowEmptyEnv: true}, registered: make(map[string]worker.TemplateMetadata)}
+			engine := &onlineTemplateEngine{controllerStateEngine: &controllerStateEngine{cfg: profile, version: "0.11.7-fixture.node", live: map[string]core.Instance{}, snapshots: map[string]core.Instance{}, allowEmptyEnv: true}, Cache: testtemplate.New(profile.Home, resources)}
 			fixture.engines = append(fixture.engines, engine.controllerStateEngine)
 			port := 44000 + index*4
 			node := core.NodeConfig{ID: id, TemplateID: "base", CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256, PortMin: port, PortMax: port + 3, MaxInstances: 4}
@@ -175,7 +149,7 @@ func onlineTemplateController(t *testing.T, cfg *templatebuild.Config, nodeCount
 }
 
 func TestOnlineTemplatesDisabled(t *testing.T) {
-	for _, cfg := range []*templatebuild.Config{nil, {Backend: "fake"}} {
+	for _, cfg := range []*templatebuild.Config{nil, {Builder: templatebuild.FakeBuilder{}}} {
 		f := newOnlineTemplateController(t, cfg, 0)
 		for _, req := range []struct {
 			method, path string
@@ -200,7 +174,7 @@ func TestOnlineTemplatesDisabled(t *testing.T) {
 }
 
 func TestOnlineTemplateRequestsRejectInvalidInput(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 	for _, body := range []string{
 		`{}`, `{"alias":"missing-image"}`, `{"templateID":"a.b","image":"alpine"}`, `{"templateID":"a/b","image":"alpine"}`, `{"alias":"-bad","fromImage":"alpine"}`,
 		`{"baseImage":"alpine","fromImage":"debian"}`, `{"fromImage":"-flag"}`, `{"fromImage":"ok","other":1}`, `{"image":"alpine","image":"debian"}`, `{"image":"alpine"} {}`,
@@ -354,7 +328,7 @@ func TestOnlineTemplateFailure(t *testing.T) {
 }
 
 func TestOnlineTemplateTotalSyncFailure(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake", AutoSyncNodes: new(true)}, 2)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}, AutoSyncNodes: new(true)}, 2)
 	for _, n := range f.app.router.nodes() {
 		if err := n.service.Close(); err != nil {
 			t.Fatal(err)
@@ -372,7 +346,7 @@ func TestOnlineTemplateTotalSyncFailure(t *testing.T) {
 }
 
 func TestOnlineTemplatePartialSyncFailure(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake", AutoSyncNodes: new(true)}, 2)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}, AutoSyncNodes: new(true)}, 2)
 	if err := f.app.router.nodes()[0].service.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +359,7 @@ func TestOnlineTemplatePartialSyncFailure(t *testing.T) {
 }
 
 func TestOnlineTemplateListOrder(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake", AutoSyncNodes: new(false)}, 1)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}, AutoSyncNodes: new(false)}, 1)
 	build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"alpha","image":"alpine"}`, nil, 202)
 	awaitOnlineTemplate(t, f, build, "ready")
 	for _, route := range []string{"/v2/templates", "/v3/templates"} {
@@ -401,7 +375,7 @@ func TestOnlineTemplateListOrder(t *testing.T) {
 }
 
 func TestOnlineTemplateHeartbeatDiscovery(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake", AutoSyncNodes: new(false)}, 2)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}, AutoSyncNodes: new(false)}, 2)
 	build := f.request(f.public, "POST", "/v3/templates", `{"name":"tooling","dockerfile":"FROM alpine\nRUN echo ok"}`, nil, 202)
 	_, status := awaitOnlineTemplate(t, f, build, "ready")
 	if len(status["syncedNodes"].([]any)) != 0 {

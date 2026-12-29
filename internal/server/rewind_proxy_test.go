@@ -19,6 +19,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 func TestRewindEmbedded(t *testing.T) {
@@ -110,6 +111,11 @@ func TestRewindProxy(t *testing.T) {
 				t.Errorf("rewind body: %s", b)
 			}
 			name := req["step"]
+			if name == "legacy" {
+				w.WriteHeader(http.StatusConflict)
+				io.WriteString(w, `{"error":"retired_lifecycle_hooks"}`)
+				return
+			}
 			if name == "volume-mismatch" {
 				w.WriteHeader(http.StatusConflict)
 				io.WriteString(w, `{"error":"rewind_volume_mismatch"}`)
@@ -186,6 +192,7 @@ func TestRewindProxy(t *testing.T) {
 	got := call(key, "POST", id+"/rewind", `{"step":"build"}`, 200)
 	rewindAPITestJSON(t, got, fmt.Sprintf(`{"sandboxID":%q,"step":"build","generation":5,"previousGeneration":4,"restoredAt":"2026-01-02T03:04:05Z","identityPreserved":true,"templateID":"base","envdPort":49983,"leaseDeadline":%q}`, id, inst.ExpiresAt.Format(time.RFC3339Nano)))
 	for name, message := range map[string]string{
+		"legacy":    worker.ErrRetiredCheckpointHooks.Error(),
 		"volumes":   "step checkpoints and rewind are not supported while writable volumes are attached",
 		"busy":      "step already exists or sandbox is busy",
 		"oversized": "step already exists or sandbox is busy",

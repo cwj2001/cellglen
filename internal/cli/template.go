@@ -45,7 +45,6 @@ Local build options:
   --source ABS_DIR       Guest recipe directory containing Dockerfile and init.sh (browser uses only init.sh; auto-detected if omitted)
   --rootfs ABS_FILE      Optional prebuilt ext4 rootfs image (skips container/mkfs build; captures VM snapshot only)
   --slot N               Unused temporary helper network slot 1..32767 (default: 1)
-  --port N               Legacy option (0 or 1024..65535); no host port is used
   --vcpus N              Template vCPUs 1..32 (default: 1; browser: 2)
   --memory N             Template memory MiB 128..1048576 (default: 512; code-interpreter: 1024; browser: 4096)
   --disk-size-mib N      Raw rootfs device size MiB (default: 1024; code-interpreter: 2048; browser: 4096)
@@ -64,19 +63,15 @@ type templatePreset struct {
 	memory, diskSizeMiB int
 }
 
-func lookupTemplatePreset(name string) (templatePreset, error) {
-	// up builds the rootfs separately and then captures it with --rootfs.
-	if name == fctemplate.BrowserPresetName {
-		return templatePreset{}, hintErr("--preset browser requires cellglen template build")
-	}
+func lookupTemplatePreset(name string) (templatePreset, bool) {
 	p, ok := fctemplate.LookupPreset(name)
 	if !ok {
-		return templatePreset{}, hintErr("unknown --preset (supported: " + strings.Join(fctemplate.PresetNames(), ", ") + ")")
+		return templatePreset{}, false
 	}
 	return templatePreset{
 		defaultID: p.DefaultID, baseImage: p.BaseImage, withCodeInterpreter: p.IncludeCodeInterpreter,
 		memory: p.RecommendedMemoryMiB, diskSizeMiB: p.RecommendedDiskMiB,
-	}, nil
+	}, true
 }
 
 type templateBuildOptions struct {
@@ -93,7 +88,6 @@ type templateBuildOptions struct {
 	source              string
 	rootfs              string
 	slot                int
-	port                int
 	vcpus               int
 	memory              int
 	diskSizeMiB         int
@@ -140,7 +134,6 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 	f.StringVar(&o.source, "source", "", "")
 	f.StringVar(&o.rootfs, "rootfs", "", "")
 	f.IntVar(&o.slot, "slot", 1, "")
-	f.IntVar(&o.port, "port", 0, "")
 	f.IntVar(&o.vcpus, "vcpus", 1, "")
 	f.IntVar(&o.memory, "memory", 512, "")
 	f.IntVar(&o.diskSizeMiB, "disk-size-mib", 1024, "")
@@ -227,9 +220,9 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 			o.id = p.DefaultID
 		}
 	} else if presetSet {
-		p, err := lookupTemplatePreset(o.preset)
-		if err != nil {
-			return o, helpNone, err
+		p, ok := lookupTemplatePreset(o.preset)
+		if !ok {
+			return o, helpNone, hintErr("unknown --preset (supported: " + strings.Join(fctemplate.PresetNames(), ", ") + ")")
 		}
 		o.image = p.baseImage
 		o.withCodeInterpreter = p.withCodeInterpreter
@@ -269,7 +262,7 @@ func parseTemplateBuildArgs(args []string) (templateBuildOptions, helpKind, erro
 	if o.rootfs != "" && !isCanonicalAbs(o.rootfs) {
 		return o, helpNone, hintErr("--rootfs must be an absolute canonical path")
 	}
-	if o.slot < 1 || o.slot > 32767 || o.port != 0 && (o.port < 1024 || o.port > 65535) {
+	if o.slot < 1 || o.slot > 32767 {
 		return o, helpNone, errInput
 	}
 	if o.vcpus < 1 || o.vcpus > 32 || o.memory < 128 || o.memory > 1048576 || o.diskSizeMiB < 1 || o.diskSizeMiB > 1048576 {
@@ -466,7 +459,6 @@ func executeTemplateBuild(ctx context.Context, opts templateBuildOptions, mode s
 		WithS3FS:            opts.withS3FS,
 		WithCodeInterpreter: opts.withCodeInterpreter,
 		Slot:                opts.slot,
-		Port:                opts.port,
 		Memory:              opts.memory,
 		VCPUs:               opts.vcpus,
 		DiskMiB:             opts.diskSizeMiB,

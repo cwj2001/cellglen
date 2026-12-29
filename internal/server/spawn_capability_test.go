@@ -425,7 +425,7 @@ func (spawnAliasMetadata) LookupTemplate(_ context.Context, name string) (templa
 }
 
 func TestSpawnCapabilityImageCreateRequiresReadyBuild(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 1)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
 	f.app.spawnKeys = &spawnCapabilityKeys{current: sha256.Sum256([]byte("fixture seed"))}
 	image := "alpine@sha256:" + strings.Repeat("a", 64)
 	body := fmt.Sprintf(`{"image":%q,"autoImport":true,"spawnCapability":%s}`, image, spawnTestOptions)

@@ -13,7 +13,7 @@ description: Deploy, operate, and integrate CellGlen v0.7.0 Firecracker sandboxe
 - [Live workspace volumes](reference/api.md#live-workspace-volumes) attach and detach without restarting the sandbox.
 - [Opt-in shared directories](reference/api.md#create-request) work over vsock, even without a guest NIC.
 - [Live node port policy](reference/api.md#internal-operator-and-transport-routes) updates application access, and [native TLS endpoints](reference/api.md#native-tls-endpoints) connect TCP clients without a local forwarder.
-- [Firecracker memory settings](reference/configuration.md#firecracker-runtime-environment) cover `SharedMemfd` readiness and the legacy UFFD fallback verified in the [v0.7.0 live KVM run](operations/benchmarks.md#v070-live-kvm).
+- [Firecracker memory settings](reference/configuration.md#firecracker-runtime-environment) cover file-backed and userfaultfd (UFFD) restore and template hot sets.
 
 ## Documentation directory
 

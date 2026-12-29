@@ -107,13 +107,6 @@ FROM platform-s3fs-${INCLUDE_S3FS} AS platform-ci-0
 
 FROM platform-s3fs-${INCLUDE_S3FS} AS platform-ci-1
 RUN pip install --no-cache-dir numpy pandas matplotlib pillow
-COPY codeinterp-kernel.py /usr/local/lib/cellglen/codeinterp-kernel.py
-RUN <<'KERNEL'
-set -eu
-printf '%s\n' '#!/bin/sh' 'exec python3 -u /usr/local/lib/cellglen/codeinterp-kernel.py "$@"' > /usr/local/bin/cellglen-codeinterp-kernel
-chmod 755 /usr/local/bin/cellglen-codeinterp-kernel
-python3 -m py_compile /usr/local/lib/cellglen/codeinterp-kernel.py
-KERNEL
 
 FROM platform-ci-${INCLUDE_CODE_INTERPRETER}
 COPY envd /usr/local/bin/envd

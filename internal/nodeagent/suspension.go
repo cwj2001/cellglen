@@ -554,6 +554,10 @@ func (a *Agent) suspensionStage(ctx context.Context, q command, i core.Instance,
 }
 
 func (a *Agent) finishSuspension(ctx context.Context, q command, i core.Instance, r suspensionRecord, phase string, failure bool) response {
+	return a.finishSuspensionResult(ctx, q, i, r, phase, failure, nil)
+}
+
+func (a *Agent) finishSuspensionResult(ctx context.Context, q command, i core.Instance, r suspensionRecord, phase string, failure bool, restoreErr error) response {
 	if err := a.suspensionStage(ctx, q, i, &r, phase); err != nil {
 		return suspensionResponse(i, "suspension-pending")
 	}
@@ -613,6 +617,9 @@ func (a *Agent) finishSuspension(ctx context.Context, q command, i core.Instance
 	out := suspensionResponse(i, bindingPhase)
 	if failure {
 		out.Code, out.CleanupConfirmed = "execution_failed", true
+		if errors.Is(restoreErr, worker.ErrRetiredCheckpointHooks) {
+			out.StartupStage = "retired lifecycle hooks"
+		}
 	}
 	raw, _ := json.Marshal(out.Instance)
 	if _, err = tx.Exec("UPDATE bindings SET payload=?,phase=? WHERE id=?", raw, bindingPhase, i.ID); err == nil {
@@ -976,7 +983,7 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 					var cleanup interface{ CleanupComplete() bool }
 					if errors.As(err, &cleanup) && cleanup.CleanupComplete() && a.proveSuspensionAbsent(ctx, i) && a.releaseSandboxVolumes(ctx, i.ID, true, true) == nil {
 						a.retireSandboxBrokerSession(i.ID)
-						return a.finishSuspension(ctx, q, i, r, "hibernated", true)
+						return a.finishSuspensionResult(ctx, q, i, r, "hibernated", true, err)
 					}
 					return unknown()
 				}

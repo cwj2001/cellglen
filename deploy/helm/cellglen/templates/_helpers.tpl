@@ -261,11 +261,63 @@ spec:
 {{- end -}}
 {{- end -}}
 
+{{/* Only strip fields from the merged JSON, never from .Values. */}}
+{{- define "cellglen.retiredField" -}}
+{{- if and (kindIs "map" .object) (hasKey .object .field) -}}
+  {{- if not (has (index .object .field) .allowed) -}}
+    {{- fail (printf "%s.%s was removed in v0.9.2; %s" .path .field .advice) -}}
+  {{- end -}}
+  {{- if .strip }}{{- $_ := unset .object .field -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cellglen.retiredWorker" -}}
+{{- include "cellglen.retiredField" (dict "object" .object "path" .path "strip" .strip
+    "field" "sharedMemfd" "allowed" (list "" "off")
+    "advice" "disable and drain SharedMemfd workloads before upgrading vmm-helper, then remove this setting or set it to \"off\"") -}}
+{{- end -}}
+
+{{- define "cellglen.retiredTemplateBuild" -}}
+{{- if kindIs "map" .object -}}
+  {{- include "cellglen.retiredField" (dict "object" .object.firecracker "path" (printf "%s.firecracker" .path) "strip" .strip
+      "field" "baseRootfsDir" "allowed" (list "")
+      "advice" "remove this setting and build a full root filesystem") -}}
+  {{- if and (kindIs "string" .object.backend) (eq .object.backend "fake") -}}
+    {{- fail (printf "%s.backend=fake was removed in v0.9.2; select firecracker or remote, or remove the retired setting" .path) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cellglen.retiredBalloonReclaim" -}}
+{{- include "cellglen.retiredField" (dict "object" .object "path" .path "strip" .strip
+    "field" "enableFreePageReporting" "allowed" (list false)
+    "advice" "remove this setting or set it to false") -}}
+{{- end -}}
+
+{{/* Retained chart inputs must be checked independently of the rendered topology.
+     Disabled roles do not run the effective JSON checks, so check their overrides here. */}}
+{{- define "cellglen.retiredValues" -}}
+{{- $c := .Values.controller -}}
+{{- $n := .Values.nodeAgent -}}
+{{- include "cellglen.retiredWorker" (dict "object" $c.workerProfile "path" "controller.workerProfile") -}}
+{{- include "cellglen.retiredWorker" (dict "object" $n.worker "path" "nodeAgent.worker") -}}
+{{- include "cellglen.retiredTemplateBuild" (dict "object" $c.templateBuild "path" "controller.templateBuild") -}}
+{{- include "cellglen.retiredBalloonReclaim" (dict "object" $n.config.balloonReclaim "path" "nodeAgent.config.balloonReclaim") -}}
+{{- if not $c.enabled -}}
+  {{- include "cellglen.retiredWorker" (dict "object" $c.extraConfig.worker "path" "controller.extraConfig.worker") -}}
+  {{- include "cellglen.retiredTemplateBuild" (dict "object" $c.extraConfig.templateBuild "path" "controller.extraConfig.templateBuild") -}}
+{{- end -}}
+{{- if not $n.enabled -}}
+  {{- include "cellglen.retiredWorker" (dict "object" $n.extraConfig.worker "path" "nodeAgent.extraConfig.worker") -}}
+  {{- include "cellglen.retiredBalloonReclaim" (dict "object" $n.extraConfig.balloonReclaim "path" "nodeAgent.extraConfig.balloonReclaim") -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Execution roles use the same helper socket as their host mount and environment.
      A remote controller has only workerProfile, not a local execution socket. */}}
 {{- define "cellglen.worker" -}}
 {{- with (default .workerProfile .worker) -}}
-{{- $w := pick . "firecracker" "kernel" "helper" "home" "cpuCount" "memoryMB" "diskSizeMB" "operationTimeoutSeconds" "baseStoreDir" "memBackend" "sharedMemfd" -}}
+{{- $w := pick . "firecracker" "kernel" "helper" "home" "cpuCount" "memoryMB" "diskSizeMB" "operationTimeoutSeconds" "baseStoreDir" "memBackend" -}}
 {{- if kindIs "bool" .uffdHotset }}{{- $_ := set $w "uffdHotset" .uffdHotset -}}{{- end -}}
 {{- with $.vmmHelper }}{{- $_ := set $w "helperSocket" .socketPath -}}{{- end -}}
 {{- if .templates -}}
@@ -502,7 +554,7 @@ lifecycle:
   {{- if $remote -}}
     {{- $_ := set $tb "remote" $build.remote -}}
   {{- else if eq $build.backend "firecracker" -}}
-    {{- $fc := omit $build.firecracker "balloon" "oci" -}}
+    {{- $fc := omit $build.firecracker "balloon" "oci" "baseRootfsDir" -}}
     {{- with $build.firecracker.balloon }}{{- $_ := set $fc "balloon" . -}}{{- end -}}
     {{- if hasKey $build.firecracker "oci" -}}
       {{- include "cellglen.ociConfig" (dict "cfg" $build.firecracker.oci "out" $fc) -}}
@@ -512,6 +564,8 @@ lifecycle:
   {{- $_ := set $out "templateBuild" $tb -}}
 {{- end -}}
 {{- $out = mustMergeOverwrite $out (deepCopy $c.extraConfig) -}}
+{{- include "cellglen.retiredWorker" (dict "object" $out.worker "path" "controller.extraConfig.worker" "strip" true) -}}
+{{- include "cellglen.retiredTemplateBuild" (dict "object" $out.templateBuild "path" "controller.extraConfig.templateBuild" "strip" true) -}}
 {{- if and $out.previousSpawnCapabilityKeyFile (not $out.spawnCapabilityKeyFile) -}}
   {{- fail "controller previousSpawnCapabilityKeyFile requires spawnCapabilityKeyFile" -}}
 {{- end -}}
@@ -617,8 +671,11 @@ lifecycle:
 {{- range $key := list "httpPorts" "maxAsyncQueued" "sharedChunkCacheBytes" "enableRangeUffdRestore" "autoPauseRetentionSeconds" "maxConcurrentGuestRequests" -}}
   {{- with index $cfg $key }}{{- $_ := set $out $key . -}}{{- end -}}
 {{- end -}}
-{{- range $key := list "psi" "tieredDemotion" "balloonReclaim" "conditions" "eventSink" -}}
+{{- range $key := list "psi" "tieredDemotion" "conditions" "eventSink" -}}
   {{- if kindIs "map" (index $cfg $key) }}{{- $_ := set $out $key (index $cfg $key) -}}{{- end -}}
+{{- end -}}
+{{- if kindIs "map" $cfg.balloonReclaim -}}
+  {{- $_ := set $out "balloonReclaim" (omit $cfg.balloonReclaim "enableFreePageReporting") -}}
 {{- end -}}
 {{- if kindIs "map" $cfg.volumes -}}
   {{- $vol := pick $cfg.volumes "backend" "catalogMode" "maxTotalBytes" "objectPrefix" -}}
@@ -642,6 +699,8 @@ lifecycle:
 {{- end -}}
 {{- if $n.dynamicRulesKey.existingSecret }}{{- $_ := set $out "dynamicRulesKeyFile" "/run/cellglen-runtime/private/rules.key" -}}{{- end -}}
 {{- $out = mustMergeOverwrite $out (deepCopy $n.extraConfig) -}}
+{{- include "cellglen.retiredWorker" (dict "object" $out.worker "path" "nodeAgent.extraConfig.worker" "strip" true) -}}
+{{- include "cellglen.retiredBalloonReclaim" (dict "object" $out.balloonReclaim "path" "nodeAgent.extraConfig.balloonReclaim" "strip" true) -}}
 {{- with $out.nodeResources -}}
   {{- with .runtimeCPU -}}
     {{- $effStartup := int (default 0 (index . "startupWeight")) -}}
@@ -654,6 +713,14 @@ lifecycle:
 {{- with $out.volumes -}}
   {{- if or (eq .catalogMode "postgres") (hasKey . "postgresDsnFile") (hasKey . "postgresSchema") (hasKey . "postgresTlsPolicy") -}}
     {{- fail "node-agent volumes cannot use direct PostgreSQL access; use the controller catalog" -}}
+  {{- end -}}
+  {{- if eq .backend "object" -}}
+    {{- if gt (float64 .maxTotalBytes) 0.0 -}}
+      {{- fail "node-agent volumes.maxTotalBytes is only supported with backend: local" -}}
+    {{- end -}}
+    {{- if eq .catalogMode "local-sqlite" -}}
+      {{- fail "node-agent object volumes cannot use catalogMode: local-sqlite; use the controller catalog" -}}
+    {{- end -}}
   {{- end -}}
 {{- end -}}
 {{- toPrettyJson $out -}}

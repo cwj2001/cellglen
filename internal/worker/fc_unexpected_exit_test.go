@@ -541,7 +541,7 @@ func TestFCIndeterminateCustodyFencesTeardown(t *testing.T) {
 						}
 					}
 					f.driver = d
-					_, err := f.startVM(ctx, i, core.Storage{}, nil, nil, &slot)
+					_, err := f.startVM(ctx, i, core.Storage{}, nil, nil, &slot, nil)
 					var startup *StartupError
 					if !errors.As(err, &startup) || !startup.IndeterminateCustody() || startup.CleanupComplete() {
 						t.Fatalf("retained network retry lost the startup disposition: %v", err)

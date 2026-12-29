@@ -163,7 +163,7 @@ type uffdRegion struct {
 	loaded, removed             []uint64
 }
 
-func uffdRegions(mappings []UFFDMemoryMapping, size int64, options UFFDOptions) ([]uffdRegion, error) {
+func uffdRegions(mappings []UFFDMemoryMapping, size int64) ([]uffdRegion, error) {
 	if len(mappings) == 0 || size <= 0 {
 		return nil, errors.New("empty UFFD mapping or backing")
 	}
@@ -190,37 +190,12 @@ func uffdRegions(mappings []UFFDMemoryMapping, size int64, options UFFDOptions) 
 		}
 		regions[i] = uffdRegion{base: m.BaseHostVirtAddr, end: m.BaseHostVirtAddr + m.Size, offset: m.Offset, pageSize: page}
 	}
-	if options.ExpectSharedMemfd {
-		if err := validateSharedMemfdPartition(regions, uint64(size)); err != nil {
-			return nil, err
-		}
-	}
 	for i := range regions {
 		r := &regions[i]
 		r.loaded = make([]uint64, ((r.end-r.base)/r.pageSize+63)/64)
 		r.removed = make([]uint64, len(r.loaded))
 	}
 	return regions, nil
-}
-
-// SharedMemfd must map every backing byte exactly once. Preserve the host
-// address order used for fault lookup; each interval is already in bounds.
-func validateSharedMemfdPartition(regions []uffdRegion, size uint64) error {
-	if len(regions) > 1 {
-		regions = slices.Clone(regions)
-		sort.Slice(regions, func(i, j int) bool { return regions[i].offset < regions[j].offset })
-	}
-	var next uint64
-	for _, r := range regions {
-		if r.offset != next {
-			return fmt.Errorf("SharedMemfd mapping starts at backing offset %d, want %d", r.offset, next)
-		}
-		next += r.end - r.base
-	}
-	if next != size {
-		return fmt.Errorf("SharedMemfd mappings cover %d of %d backing bytes", next, size)
-	}
-	return nil
 }
 
 func (r *uffdRegion) has(page uint64) bool { return r.loaded[page/64]&(1<<(page%64)) != 0 }
@@ -600,7 +575,6 @@ type uffdCounters struct {
 // UFFDOptions configures the handler before the listener is published.
 // The zero value accepts only a single userfaultfd and closes an idle poller.
 type UFFDOptions struct {
-	ExpectSharedMemfd bool
 	// KeepPollerWarm reuses an idle shard's descriptors while another
 	// opted-in handler is registered. The last one closes all idle shards.
 	KeepPollerWarm  bool
@@ -617,8 +591,7 @@ type UFFDHandler struct {
 	closing     atomic.Bool
 	id          uint64
 	poller      *uffdPoller
-	err         error                   // published by closing done
-	sharedMemfd atomic.Pointer[os.File] // owned until taken or the session ends
+	err         error // published by closing done
 
 	// Only the poller writes these. Its fault lookups need no lock.
 	regionsMu sync.Mutex
@@ -714,19 +687,6 @@ func (h *UFFDHandler) Err() error {
 	default:
 		return nil
 	}
-}
-
-// TakeSharedMemfd transfers the guest RAM file once, after a successful
-// handshake. A caller racing teardown either owns the file or gets nil.
-func (h *UFFDHandler) TakeSharedMemfd() *os.File {
-	select {
-	case <-h.ready:
-		if !h.closing.Load() {
-			return h.sharedMemfd.Swap(nil)
-		}
-	default:
-	}
-	return nil
 }
 
 // Pin the thread group before checking start ticks. A missing or replaced
@@ -1057,9 +1017,6 @@ func (l *uffdSession) listen() error {
 
 func (l *uffdSession) cleanup() error {
 	var err error
-	if mem := l.sharedMemfd.Swap(nil); mem != nil {
-		err = mem.Close()
-	}
 	for _, fd := range [...]int{l.fd, l.received, l.pidFD} {
 		if fd >= 0 {
 			err = errors.Join(err, unix.Close(fd))
@@ -1418,31 +1375,20 @@ func (l *uffdSession) receiveRights(oob []byte) error {
 	if err != nil {
 		return err
 	}
-	want := 1
-	if l.options.ExpectSharedMemfd {
-		want = 2
-	}
 	for _, msg := range messages {
 		fds, e := unix.ParseUnixRights(&msg)
 		if e != nil {
 			err = e
 			continue
 		}
-		if len(messages) != 1 || len(fds) != want || l.received >= 0 {
+		if len(messages) != 1 || len(fds) != 1 || l.received >= 0 {
 			for _, fd := range fds {
 				unix.Close(fd)
 			}
-			err = fmt.Errorf("UFFD handshake requires exactly %d descriptors in one handoff", want)
+			err = errors.New("UFFD handshake requires exactly one descriptor in one handoff")
 			continue
 		}
-		// Firecracker sends [uffd] or [uffd, memfd]. Session cleanup owns
-		// both from here, including on validation and mapping errors.
-		l.received = fds[0]
-		if l.options.ExpectSharedMemfd {
-			mem := os.NewFile(uintptr(fds[1]), "firecracker-guest-ram")
-			l.sharedMemfd.Store(mem)
-			err = ValidateSharedMemfd(mem, l.backing.Size())
-		}
+		l.received = fds[0] // Session cleanup owns the descriptor from here.
 	}
 	if err == nil && l.received < 0 {
 		return errors.New("missing UFFD descriptor")
@@ -1479,7 +1425,7 @@ func (l *uffdSession) receiveMappings(buf []byte) error {
 		return errors.New("invalid UFFD mapping JSON")
 	}
 	l.partial = nil
-	regions, err := uffdRegions(mappings, l.backing.Size(), l.options)
+	regions, err := uffdRegions(mappings, l.backing.Size())
 	if err != nil {
 		return err
 	}

@@ -148,11 +148,8 @@ func TestValidateBuildOptionsAndContainerBuildArgs(t *testing.T) {
 		Memory:    1024,
 		DiskMiB:   2048,
 	}
-	for _, port := range []int{0, 1024, 49990, 65535} {
-		opts.Port = port
-		if err := ValidateBuildOptions(opts); err != nil {
-			t.Errorf("ValidateBuildOptions with port %d: %v", port, err)
-		}
+	if err := ValidateBuildOptions(opts); err != nil {
+		t.Fatal(err)
 	}
 
 	for _, tc := range []struct {
@@ -243,33 +240,11 @@ func TestValidateBuildOptionsBaseImageDisk(t *testing.T) {
 	}
 }
 
-func TestValidateBuildOptionsBaseRootfsDir(t *testing.T) {
-	dir := t.TempDir()
-	o := BuildOptions{VCPUs: 1, Memory: 128, DiskMiB: 1, BaseRootfsDir: dir}
-	if err := ValidateBuildOptions(o); err == nil {
-		t.Fatal("accepted base rootfs without a base image disk")
-	}
-	o.BaseImageDiskPath = filepath.Join(t.TempDir(), "base.ext4")
-	if err := os.WriteFile(o.BaseImageDiskPath, make([]byte, 512), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := ValidateBuildOptions(o); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{".", "/", dir + "/.", o.BaseImageDiskPath, filepath.Join(dir, "missing")} {
-		o.BaseRootfsDir = path
-		if err := ValidateBuildOptions(o); err == nil {
-			t.Errorf("accepted base rootfs directory %q", path)
-		}
-	}
-}
-
 func TestValidateBuildOptionsRejections(t *testing.T) {
 	base := BuildOptions{
 		VCPUs:   1,
 		Memory:  512,
 		DiskMiB: 1024,
-		Port:    49990,
 	}
 	for _, tc := range []struct {
 		name   string
@@ -313,9 +288,6 @@ func TestValidateBuildOptionsRejections(t *testing.T) {
 		{"oversized readiness command", func(o *BuildOptions) { o.StartCmd, o.ReadyCmd = "true", strings.Repeat("a", 2049) }},
 		{"readiness command NUL", func(o *BuildOptions) { o.StartCmd, o.ReadyCmd = "true", "test \x00" }},
 		{"readiness without start", func(o *BuildOptions) { o.ReadyCmd = "true" }},
-		{"negative port", func(o *BuildOptions) { o.Port = -1 }},
-		{"privileged port", func(o *BuildOptions) { o.Port = 80 }},
-		{"port above range", func(o *BuildOptions) { o.Port = 65536 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o := base
@@ -347,41 +319,6 @@ func TestContainerBuildArgsWithOptions(t *testing.T) {
 			"-t", "test:one", "/tmp/build context"}
 		if got := ContainerBuildArgsWithOptions("test:one", "/tmp/build context", o); !slices.Equal(got, want) {
 			t.Fatalf("%q argv = %q, want %q", runtime, got, want)
-		}
-	}
-}
-
-func TestPrepareCodeInterpreterBuildContext(t *testing.T) {
-	envd := filepath.Join(t.TempDir(), "envd")
-	if err := os.WriteFile(envd, []byte("guest envd"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	preset, _ := LookupPreset("code-interpreter")
-	for _, online := range []bool{false, true} {
-		o := BuildOptions{
-			Source: "../../scripts/fc-template", Envd: envd, BaseImage: preset.BaseImage, WithCodeInterpreter: preset.IncludeCodeInterpreter,
-			VCPUs: 1, Memory: preset.RecommendedMemoryMiB, DiskMiB: preset.RecommendedDiskMiB,
-		}
-		if online {
-			o.WithCodeInterpreter = false
-			o.BuildArgs = map[string]string{"INCLUDE_CODE_INTERPRETER": "1"}
-			o.StartCmd, o.ReadyCmd = "exec /app", "test -f /tmp/ready"
-		}
-		work := t.TempDir()
-		if err := ValidateBuildOptions(o); err != nil {
-			t.Fatal(err)
-		}
-		if err := prepareBuildContext(o, work); err != nil {
-			t.Fatal(err)
-		}
-		script, err := os.ReadFile(filepath.Join(work, "codeinterp-kernel.py"))
-		if err != nil || !slices.Equal(script, codeInterpreterKernel) {
-			t.Fatalf("online=%t: missing or incorrect kernel payload: %v", online, err)
-		}
-		if online {
-			if _, err := os.Stat(filepath.Join(work, applicationLauncher)); err != nil {
-				t.Fatalf("missing online application launcher: %v", err)
-			}
 		}
 	}
 }
@@ -603,13 +540,8 @@ cat "$4/guest-file" >"$5"
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("BUILD_TREE", tree)
 	t.Setenv("BUILD_LOG", log)
-	o := BuildOptions{ContainerRuntime: "buildah", DiskMiB: 1, Out: t.TempDir()}
-	for i, name := range []string{"disk-a.ext4", "disk-b.ext4"} {
-		if i == 1 {
-			o.BaseRootfsDir = t.TempDir()
-			o.BaseImageDiskPath = filepath.Join(work, "base.ext4")
-			writeLayeredFile(t, work, "base.ext4", strings.Repeat("base", 128))
-		}
+	o := BuildOptions{ContainerRuntime: "buildah", DiskMiB: 1}
+	for _, name := range []string{"disk-a.ext4", "disk-b.ext4"} {
 		disk := filepath.Join(work, name)
 		if err := buildContainerDisk(context.Background(), io.Discard, io.Discard, false, o, work, disk); err != nil {
 			t.Fatal(err)
@@ -618,16 +550,6 @@ cat "$4/guest-file" >"$5"
 		if err != nil || string(payload) != "mounted root" {
 			t.Fatalf("disk payload = %q, %v", payload, err)
 		}
-		if i == 0 {
-			requireNoDelta(t, o.Out, "delta.tar", layeredRootfsName)
-		}
-	}
-	baseSHA, err := hashFile(t.Context(), o.BaseImageDiskPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m, err := ReadLayeredRootfsManifest(o.Out); err != nil || m.BaseID != baseSHA {
-		t.Fatalf("layered build manifest = %+v, %v", m, err)
 	}
 	commands, err := os.ReadFile(log)
 	if err != nil {

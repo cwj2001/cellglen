@@ -419,6 +419,17 @@ func TestUpLiveExecutionPrivilegeDropAndIdempotency(t *testing.T) {
 	}
 }
 
+func TestUpHelpAdvertisesOnlySupportedPresets(t *testing.T) {
+	var out, diag bytes.Buffer
+	if code := Run(t.Context(), []string{"up", "--help"}, bytes.NewReader(nil), &out, &diag); code != 0 {
+		t.Fatalf("up --help: exit=%d diag=%s", code, &diag)
+	}
+	if !strings.Contains(out.String(), "base | python | node | code-interpreter") ||
+		strings.Contains(out.String(), "browser") {
+		t.Fatalf("up --help advertises the wrong presets:\n%s", &out)
+	}
+}
+
 func TestEnsureDeployDirForUserSecurity(t *testing.T) {
 	uid := os.Getuid()
 	gid := os.Getgid()

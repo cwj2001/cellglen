@@ -67,7 +67,7 @@ func TestOpenListeners(t *testing.T) {
 	ln.Close()
 }
 
-func TestVsockFallback(t *testing.T) {
+func TestTryListenVsockDistinguishesUnsupportedFromFailure(t *testing.T) {
 	_, missing := ProbeVsockDevice(filepath.Join(t.TempDir(), "vsock"))
 	if !errors.Is(missing, os.ErrNotExist) || !errors.Is(missing, ErrVsockUnsupported) {
 		t.Fatalf("missing device: %v", missing)
@@ -97,24 +97,6 @@ func TestVsockFallback(t *testing.T) {
 			if ln != nil || ok || (err == nil) != tc.unsupported || (!tc.unsupported && !errors.Is(err, tc.err)) {
 				t.Fatalf("try: %v, %v, %v", ln, ok, err)
 			}
-			called := false
-			ln, used, err := listenVsockOrFallbackWith(DefaultVsockPort, try, func() (net.Listener, error) {
-				called = true
-				return net.Listen("tcp4", "127.0.0.1:0")
-			})
-			if ln != nil {
-				defer ln.Close()
-			}
-			if used || called != tc.unsupported {
-				t.Fatalf("usedVsock=%v, fallback called=%v", used, called)
-			}
-			if tc.unsupported {
-				if err != nil || ln == nil || ln.Addr().Network() != "tcp" {
-					t.Fatalf("TCP fallback: %v, %v", ln, err)
-				}
-			} else if ln != nil || !errors.Is(err, tc.err) {
-				t.Fatalf("lost real error: %v, %v", ln, err)
-			}
 		})
 	}
 	if ln, err := ListenVsockCID(1, 0); ln != nil || !errors.Is(err, ErrInvalidVsockPort) {
@@ -122,13 +104,6 @@ func TestVsockFallback(t *testing.T) {
 	}
 	if ln, ok, err := TryListenVsock(0); ln != nil || ok || !errors.Is(err, ErrInvalidVsockPort) {
 		t.Fatalf("try zero: %v, %v, %v", ln, ok, err)
-	}
-	ln, used, err := ListenVsockOrFallback(0, func() (net.Listener, error) {
-		t.Fatal("fallback invoked for invalid port")
-		return nil, nil
-	})
-	if ln != nil || used || !errors.Is(err, ErrInvalidVsockPort) {
-		t.Fatalf("fallback on zero: %v, %v, %v", ln, used, err)
 	}
 }
 
@@ -169,14 +144,6 @@ func TestVsockLinux(t *testing.T) {
 		if l, ok, err := TryListenVsock(VsockPortAny); l != nil || ok || err != nil {
 			t.Fatalf("unsupported try: %v, %v, %v", l, ok, err)
 		}
-		l, used, err := ListenVsockOrFallback(VsockPortAny, func() (net.Listener, error) {
-			return net.Listen("tcp4", "127.0.0.1:0")
-		})
-		if err != nil || used || l == nil || l.Addr().Network() != "tcp" {
-			t.Fatalf("unsupported fallback: %v, %v, %v", l, used, err)
-		}
-		l.Close()
-		t.Log("AF_VSOCK unsupported; verified TCP fallback")
 		return
 	}
 	addr := ln.Addr().(VsockAddr)
@@ -212,12 +179,9 @@ func TestVsockLinux(t *testing.T) {
 		}
 	})
 
-	ln, used, err := ListenVsockOrFallback(VsockPortAny, func() (net.Listener, error) {
-		t.Fatal("fallback invoked on a vsock host")
-		return nil, nil
-	})
-	if err != nil || !used || ln == nil {
-		t.Fatalf("listen: %v, %v, %v", ln, used, err)
+	ln, available, err := TryListenVsock(VsockPortAny)
+	if err != nil || !available || ln == nil {
+		t.Fatalf("listen: %v, %v, %v", ln, available, err)
 	}
 	defer ln.Close()
 	port := ln.Addr().(VsockAddr).Port

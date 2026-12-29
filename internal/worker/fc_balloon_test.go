@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -155,7 +154,7 @@ func TestFirecrackerBalloonDelegation(t *testing.T) {
 	for _, driver := range []bool{false, true} {
 		f := new(Firecracker)
 		client := testFCBalloonClient(t, fcBalloonSequence(t,
-			fcBalloonExchange{"GET", "/balloon", "", 200, `{"amount_mib":0,"deflate_on_oom":true,"stats_polling_interval_s":1}`},
+			fcBalloonExchange{"GET", "/balloon", "", 200, `{"amount_mib":0,"deflate_on_oom":true,"stats_polling_interval_s":1,"free_page_reporting":true}`},
 			fcBalloonExchange{"PATCH", "/balloon/statistics", `{"stats_polling_interval_s":2}`, 204, ""},
 			fcBalloonExchange{"PATCH", "/balloon", `{"amount_mib":16}`, 204, ""},
 			fcBalloonExchange{"PATCH", "/balloon", `{"amount_mib":24}`, 204, ""},
@@ -172,8 +171,9 @@ func TestFirecrackerBalloonDelegation(t *testing.T) {
 		cfg := FCBalloonConfig{AmountMiB: 16, StatsPollingIntervalS: 2, DeflateOnOOM: true}
 		result, err := f.ConfigureBalloon(t.Context(), "vm", cfg)
 		fcMust(t, err)
-		if result.EffectiveConfig != cfg {
-			t.Fatalf("effective configuration = %+v", result)
+		cfg.FreePageReporting = true
+		if result.EffectiveConfig != cfg || !result.FreePageReportingActive {
+			t.Fatalf("effective configuration did not preserve boot reporting: %+v", result)
 		}
 		fcMust(t, f.SetBalloonTarget(t.Context(), "vm", 24))
 		stats, err := f.GetBalloonStats(t.Context(), "vm")
@@ -218,75 +218,30 @@ func TestFirecrackerStartupBalloon(t *testing.T) {
 	fcMust(t, f.Remove(t.Context(), i))
 }
 
-func TestFCBalloonConfigureWire(t *testing.T) {
-	client := testFCBalloonClient(t, fcBalloonSequence(t,
-		fcBalloonExchange{"PUT", "/balloon", `{"amount_mib":64,"deflate_on_oom":true,"stats_polling_interval_s":3,"free_page_reporting":true}`, 204, ""},
-		fcBalloonExchange{"PUT", "/balloon", `{"amount_mib":0,"deflate_on_oom":true,"stats_polling_interval_s":0}`, 200, `{}`},
-	))
-	for _, cfg := range []FCBalloonConfig{{AmountMiB: 64, StatsPollingIntervalS: 3, FreePageReporting: true}, {}} {
-		result, err := client.ConfigureBalloon(t.Context(), "vm", cfg)
-		cfg.DeflateOnOOM = true
-		want := FCBalloonConfigureResult{EffectiveConfig: cfg, FreePageReportingActive: cfg.FreePageReporting}
-		if err != nil || result != want || client.FallbackWithoutFreePageReportingCount() != 0 {
-			t.Fatalf("configuration = %+v, %v; want %+v without fallback", result, err, want)
-		}
+func TestFirecrackerBalloonConfigureCannotEnableBootFeatures(t *testing.T) {
+	f := new(Firecracker)
+	f.SetBalloonClient(testFCBalloonClient(t, fcBalloonSequence(t,
+		fcBalloonExchange{"GET", "/balloon", "", 200, `{"amount_mib":0,"deflate_on_oom":true}`},
+		fcBalloonExchange{"PATCH", "/balloon", `{"amount_mib":16}`, 204, ""},
+	)))
+	result, err := f.ConfigureBalloon(t.Context(), "vm", FCBalloonConfig{AmountMiB: 16, StatsPollingIntervalS: 3, FreePageReporting: true})
+	want := FCBalloonConfig{AmountMiB: 16, DeflateOnOOM: true}
+	if err != nil || result.FreePageReportingActive || result.EffectiveConfig != want {
+		t.Fatalf("runtime configuration changed boot-only features: %+v, %v", result, err)
 	}
 }
 
-func TestFCBalloonFreePageReportingFallback(t *testing.T) {
-	with := `{"amount_mib":7,"deflate_on_oom":true,"stats_polling_interval_s":1,"free_page_reporting":true}`
-	without := `{"amount_mib":7,"deflate_on_oom":true,"stats_polling_interval_s":1}`
-	unsupported := fcBalloonExchange{"PUT", "/balloon", with, 400, `{"fault_message":"unknown field free_page_reporting"}`}
-	cfg := FCBalloonConfig{AmountMiB: 7, StatsPollingIntervalS: 1, FreePageReporting: true}
-	t.Run("older Firecracker", func(t *testing.T) {
-		client := testFCBalloonClient(t, fcBalloonSequence(t, unsupported, fcBalloonExchange{"PUT", "/balloon", without, 204, ""}))
-		got, err := client.ConfigureBalloon(t.Context(), "vm", cfg)
-		want := FCBalloonConfigureResult{
-			EffectiveConfig:                  FCBalloonConfig{AmountMiB: 7, DeflateOnOOM: true, StatsPollingIntervalS: 1},
-			FallbackWithoutFreePageReporting: true,
-		}
-		if err != nil || got != want || client.FallbackWithoutFreePageReportingCount() != 1 {
-			t.Fatalf("fallback = %+v, %v; count %d", got, err, client.FallbackWithoutFreePageReportingCount())
-		}
-	})
-	for _, tc := range []struct {
-		name      string
-		reporting bool
-		status    int
-		body      string
-		fault     string
-		fallbacks uint64
-	}{
-		{"retry also rejected", true, 400, `{"fault_message":"invalid amount"}`, "invalid amount", 1},
-		{"retry failed", true, 500, " VMM failed\n", "VMM failed", 1},
-		{"no reporting requested", false, 400, `{"fault_message":"invalid interval"}`, "invalid interval", 0},
-		{"server failure", true, 500, " internal error \n", "internal error", 0},
-		{"not found", true, 404, `{"error":"absent"}`, `{"error":"absent"}`, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var steps []fcBalloonExchange
-			payload := without
-			if tc.fallbacks > 0 {
-				steps = append(steps, unsupported)
-			} else if tc.reporting {
-				payload = with
-			}
-			steps = append(steps, fcBalloonExchange{"PUT", "/balloon", payload, tc.status, tc.body})
-			client := testFCBalloonClient(t, fcBalloonSequence(t, steps...))
-			request := cfg
-			request.FreePageReporting = tc.reporting
-			_, err := client.ConfigureBalloon(t.Context(), "vm", request)
-			var apiErr *FCBalloonAPIError
-			if !errors.As(err, &apiErr) || apiErr.Method != "PUT" || apiErr.Path != "/balloon" || apiErr.StatusCode != tc.status || apiErr.FaultMessage != tc.fault {
-				t.Fatalf("wrong Firecracker fault: %#v", err)
-			}
-			if !IsFCBalloonStatus(fmt.Errorf("configure: %w", err), tc.status) || IsFCBalloonStatus(err, 200) || !strings.Contains(err.Error(), tc.fault) {
-				t.Errorf("error lost status or fault: %v", err)
-			}
-			if got := client.FallbackWithoutFreePageReportingCount(); got != tc.fallbacks {
-				t.Errorf("fallback attempts = %d, want %d", got, tc.fallbacks)
-			}
-		})
+func TestFirecrackerBalloonConfigurePreservesPatchFault(t *testing.T) {
+	f := new(Firecracker)
+	f.SetBalloonClient(testFCBalloonClient(t, fcBalloonSequence(t,
+		fcBalloonExchange{"GET", "/balloon", "", 200, `{"amount_mib":0,"stats_polling_interval_s":1}`},
+		fcBalloonExchange{"PATCH", "/balloon/statistics", `{"stats_polling_interval_s":2}`, 400, `{"fault_message":"invalid interval"}`},
+	)))
+	_, err := f.ConfigureBalloon(t.Context(), "vm", FCBalloonConfig{AmountMiB: 16, StatsPollingIntervalS: 2})
+	var fault *FCBalloonAPIError
+	if !errors.As(err, &fault) || !IsFCBalloonStatus(fmt.Errorf("configure: %w", err), 400) ||
+		fault.Method != "PATCH" || fault.Path != "/balloon/statistics" || fault.FaultMessage != "invalid interval" {
+		t.Fatalf("wrong Firecracker fault: %v", err)
 	}
 }
 
@@ -425,15 +380,16 @@ func TestFCBalloonInputValidation(t *testing.T) {
 	}
 	ctx := t.Context()
 	for _, id := range []string{"", "../escape", "a/b"} {
-		_, put := client.ConfigureBalloon(ctx, id, FCBalloonConfig{})
 		_, config := client.GetBalloonConfig(ctx, id)
 		_, stats := client.GetBalloonStats(ctx, id)
-		if put == nil || config == nil || stats == nil || client.SetBalloonTarget(ctx, id, 0) == nil || client.SetBalloonStatsInterval(ctx, id, 0) == nil {
+		if config == nil || stats == nil || client.SetBalloonTarget(ctx, id, 0) == nil || client.SetBalloonStatsInterval(ctx, id, 0) == nil {
 			t.Errorf("accepted ID %q", id)
 		}
 	}
+	f := new(Firecracker)
+	f.SetBalloonClient(client)
 	for _, cfg := range []FCBalloonConfig{{AmountMiB: -1}, {StatsPollingIntervalS: -1}} {
-		if _, err := client.ConfigureBalloon(ctx, "vm", cfg); err == nil {
+		if _, err := f.ConfigureBalloon(ctx, "vm", cfg); err == nil {
 			t.Errorf("accepted negative config: %+v", cfg)
 		}
 	}
@@ -457,8 +413,8 @@ func TestFCBalloonInputValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = missing.ConfigureBalloon(ctx, "vm", FCBalloonConfig{FreePageReporting: true})
-	if err == nil || IsFCBalloonStatus(err, 400) || missing.FallbackWithoutFreePageReportingCount() != 0 || resolutions.Load() != 1 {
+	_, err = missing.GetBalloonConfig(ctx, "vm")
+	if err == nil || IsFCBalloonStatus(err, 400) || resolutions.Load() != 1 {
 		t.Fatalf("socket failure retried or misclassified: %v, resolutions %d", err, resolutions.Load())
 	}
 }
@@ -515,9 +471,8 @@ func TestFCBalloonCancellationAndTimeout(t *testing.T) {
 			cancel()
 			<-r.Context().Done()
 		})
-		_, err := client.ConfigureBalloon(ctx, "vm", FCBalloonConfig{FreePageReporting: true})
-		if !errors.Is(err, context.Canceled) || client.FallbackWithoutFreePageReportingCount() != 0 {
-			t.Fatalf("cancellation lost or retried: %v", err)
+		if err := client.SetBalloonTarget(ctx, "vm", 12); !errors.Is(err, context.Canceled) {
+			t.Fatalf("in-flight cancellation lost: %v", err)
 		}
 		if err := client.SetBalloonTarget(ctx, "vm", 12); !errors.Is(err, context.Canceled) {
 			t.Errorf("pre-cancelled request: %v", err)
@@ -545,35 +500,5 @@ func TestFCBalloonCancellationAndTimeout(t *testing.T) {
 				t.Error("caller deadline elapsed before the shorter client timeout fired")
 			}
 		})
-	}
-}
-
-func TestFCBalloonConcurrentFallbacks(t *testing.T) {
-	var attempts, accepted atomic.Int32
-	client := testFCBalloonClient(t, func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["deflate_on_oom"] != true {
-			t.Errorf("unsafe config: %v, %v", body, err)
-		}
-		if _, requested := body["free_page_reporting"]; requested {
-			attempts.Add(1)
-			w.WriteHeader(400)
-			return
-		}
-		accepted.Add(1)
-		w.WriteHeader(204)
-	})
-	var wg sync.WaitGroup
-	for range 12 {
-		wg.Go(func() {
-			result, err := client.ConfigureBalloon(t.Context(), "vm", FCBalloonConfig{FreePageReporting: true})
-			if err != nil || !result.FallbackWithoutFreePageReporting {
-				t.Errorf("concurrent fallback = %+v, %v", result, err)
-			}
-		})
-	}
-	wg.Wait()
-	if attempts.Load() != 12 || accepted.Load() != 12 || client.FallbackWithoutFreePageReportingCount() != 12 {
-		t.Fatalf("attempts=%d accepted=%d fallbacks=%d", attempts.Load(), accepted.Load(), client.FallbackWithoutFreePageReportingCount())
 	}
 }

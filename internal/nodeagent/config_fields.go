@@ -251,6 +251,14 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 		if err != nil {
 			return c, err
 		}
+		if cfg.Backend == "object" {
+			if cfg.MaxTotalBytes > 0 {
+				return c, errors.New(`volumes.maxTotalBytes is only supported with backend "local"`)
+			}
+			if !local && cfg.CatalogMode == VolumeCatalogLocalSQLite {
+				return c, errors.New(`remote volumes with backend "object" cannot use catalogMode "local-sqlite"`)
+			}
+		}
 		c.Volumes = &cfg
 	}
 	if c.MaxConcurrentGuestRequests < 0 {

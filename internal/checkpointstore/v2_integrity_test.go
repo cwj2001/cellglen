@@ -20,7 +20,7 @@ func TestIncrementalParentAndBlobIntegrity(t *testing.T) {
 	if err := WriteFullArchive(ctx, &base, []byte(`{}`), []ArchiveSourceMember{{Name: "image", Path: privateArchive(t, []byte("data"))}}); err != nil {
 		t.Fatal(err)
 	}
-	w, err := NewDiffArchiveWriter(&diff, []byte(`{}`), 1)
+	w, err := NewDiffArchiveWriterWithWorkers(&diff, []byte(`{}`), 1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

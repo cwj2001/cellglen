@@ -1,6 +1,7 @@
 package templatebuild
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"net/netip"
@@ -231,7 +232,7 @@ func TestNormalizeOCIRegistryConfigPrecedence(t *testing.T) {
 	}
 	t.Run("controller-only OCI options retained", func(t *testing.T) {
 		cfg := base
-		cfg.Backend, cfg.OCI = "fake", registry
+		cfg.Backend, cfg.Builder, cfg.OCI = "", FakeBuilder{}, registry
 		got, err := NormalizeConfigFields(cfg)
 		if err != nil || !reflect.DeepEqual(got.OCI, registry) {
 			t.Fatalf("controller OCI config = %+v, %v", got.OCI, err)
@@ -246,13 +247,14 @@ func TestNormalizeOCIRegistryConfigPrecedence(t *testing.T) {
 			t.Fatal("accepted no legacy recipe source")
 		}
 	})
-	t.Run("explicit OCI rejects layered rootfs", func(t *testing.T) {
+	t.Run("explicit OCI accepts a shared read-only drive", func(t *testing.T) {
 		cfg := base
 		fc := firecracker
-		fc.BaseRootfsDir, fc.BaseImageDiskPath, fc.BaseStoreDir = "/rootfs", "/base.ext4", "/bases"
+		fc.BaseImageDiskPath, fc.BaseStoreDir = "/base.ext4", "/bases"
 		cfg.Firecracker = &fc
-		if _, err := NormalizeConfigFields(cfg); err == nil {
-			t.Fatal("accepted an explicit OCI layered rootfs configuration")
+		got, err := NormalizeConfigFields(cfg)
+		if err != nil || got.Firecracker.BaseImageDiskPath != fc.BaseImageDiskPath || got.Firecracker.BaseStoreDir != fc.BaseStoreDir {
+			t.Fatalf("shared base drive paths not preserved: %+v, %v", got.Firecracker, err)
 		}
 	})
 }
@@ -286,42 +288,70 @@ func TestFirecrackerBaseImageConfig(t *testing.T) {
 	fc := FirecrackerBuildConfig{Helper: "/helper", Envd: "/envd", Source: "/recipe"}
 	cfg := Config{Enabled: true, Backend: "firecracker", Firecracker: &fc, WorkDir: "/work", Store: StoreConfig{LocalDir: "/bundles"}}
 	for _, tc := range []struct {
-		disk, store, rootfs string
-		valid               bool
+		disk, store string
+		valid       bool
 	}{
-		{"", "", "", true},
-		{"", "/bases", "", true},
-		{"/image.ext4", "/bases", "", true},
-		{"/image.ext4", "", "", false},
-		{"image.ext4", "/bases", "", false},
-		{"/tmp/../image.ext4", "/bases", "", false},
-		{"/image.ext4", "bases", "", false},
-		{"", "/tmp/../bases", "", false},
-		{"/image.ext4", "/bases", "/rootfs", true},
-		{"", "/bases", "/rootfs", false},
-		{"/image.ext4", "/bases", "rootfs", false},
-		{"/image.ext4", "/bases", "/", false},
-		{"/image.ext4", "/bases", "/tmp/../rootfs", false},
-		{"/image.ext4", "/bases", "/rootfs\x00", false},
+		{"", "", true},
+		{"", "/bases", true},
+		{"/image.ext4", "/bases", true},
+		{"/image.ext4", "", false},
+		{"image.ext4", "/bases", false},
+		{"/tmp/../image.ext4", "/bases", false},
+		{"/image.ext4", "bases", false},
+		{"", "/tmp/../bases", false},
 	} {
-		fc.BaseImageDiskPath, fc.BaseStoreDir, fc.BaseRootfsDir = tc.disk, tc.store, tc.rootfs
+		fc.BaseImageDiskPath, fc.BaseStoreDir = tc.disk, tc.store
 		got, err := NormalizeConfigFields(cfg)
 		if (err == nil) != tc.valid {
-			t.Errorf("disk %q, store %q, rootfs %q: %v", tc.disk, tc.store, tc.rootfs, err)
-		} else if tc.valid && (got.Firecracker.BaseImageDiskPath != tc.disk || got.Firecracker.BaseStoreDir != tc.store || got.Firecracker.BaseRootfsDir != tc.rootfs) {
+			t.Errorf("disk %q, store %q: %v", tc.disk, tc.store, err)
+		} else if tc.valid && (got.Firecracker.BaseImageDiskPath != tc.disk || got.Firecracker.BaseStoreDir != tc.store) {
 			t.Errorf("normalization changed base paths: %+v", got.Firecracker)
 		}
 	}
 }
 
+func TestTemplateBuildRejectsRetiredFakeBackend(t *testing.T) {
+	var cfg Config
+	if err := json.Unmarshal([]byte(`{"enabled":true,"backend":"fake"}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.WorkDir = t.TempDir()
+	cfg.Store.LocalDir = t.TempDir()
+	assertRejected := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "backend fake has been removed") {
+			t.Fatalf("expected retired backend rejection, got %v", err)
+		}
+	}
+	t.Run("wire config", func(t *testing.T) {
+		_, err := NormalizeConfigFields(cfg)
+		assertRejected(t, err)
+	})
+	t.Run("disabled config", func(t *testing.T) {
+		disabled := cfg
+		disabled.Enabled = false
+		_, err := NormalizeConfigFields(disabled)
+		assertRejected(t, err)
+	})
+	t.Run("manager with injected builder", func(t *testing.T) {
+		injected := cfg
+		injected.Builder = FakeBuilder{}
+		m, err := NewManager(injected, nil, nil, nil)
+		if m != nil {
+			m.Close()
+		}
+		assertRejected(t, err)
+	})
+}
+
 func TestBuildConfigurationBounds(t *testing.T) {
-	base := Config{Enabled: true, Backend: "fake", WorkDir: "/work", Store: StoreConfig{LocalDir: "/bundles"}}
+	base := Config{Enabled: true, Builder: FakeBuilder{}, WorkDir: "/work", Store: StoreConfig{LocalDir: "/bundles"}}
 	cfg, err := NormalizeConfigFields(base)
 	if err != nil || !*cfg.AutoSyncNodes || cfg.MaxConcurrentBuilds != 2 || cfg.BuildTimeoutSeconds != 900 || cfg.MaxDockerfileBytes != 65536 {
 		t.Fatalf("build defaults = %+v, %v", cfg, err)
 	}
 	for _, change := range []func(*Config){
-		func(c *Config) { c.Backend = "" }, func(c *Config) { c.Backend = "firecracker" }, func(c *Config) { c.Backend = "docker" }, func(c *Config) { c.WorkDir = "/" }, func(c *Config) { c.WorkDir = "/tmp/../work" }, func(c *Config) { c.Store.LocalDir = "relative" }, func(c *Config) { c.Store.Prefix = "../templates" },
+		func(c *Config) { c.Builder = nil }, func(c *Config) { c.Backend, c.Builder = "firecracker", nil }, func(c *Config) { c.Backend = "docker" }, func(c *Config) { c.WorkDir = "/" }, func(c *Config) { c.WorkDir = "/tmp/../work" }, func(c *Config) { c.Store.LocalDir = "relative" }, func(c *Config) { c.Store.Prefix = "../templates" },
 		func(c *Config) { c.MaxConcurrentBuilds = 17 }, func(c *Config) { c.BuildTimeoutSeconds = 9 }, func(c *Config) { c.BuildTimeoutSeconds = 3601 }, func(c *Config) { c.MaxDockerfileBytes = 262145 }, func(c *Config) { c.MaxCPUCount = 33 }, func(c *Config) { c.DefaultCPUCount = 9 }, func(c *Config) { c.MaxMemoryMB = 1048577 }, func(c *Config) { c.MaxDiskSizeMB = 1048577 },
 	} {
 		bad := base
@@ -331,7 +361,7 @@ func TestBuildConfigurationBounds(t *testing.T) {
 		}
 	}
 	fc := FirecrackerBuildConfig{Helper: "/helper", Envd: "/envd", Source: "/recipe", ContainerRuntime: "buildah"}
-	base.Backend, base.Firecracker = "firecracker", &fc
+	base.Backend, base.Firecracker, base.Builder = "firecracker", &fc, nil
 	cfg, err = NormalizeConfigFields(base)
 	if err != nil || cfg.Firecracker.SlotMin <= 16 || cfg.Firecracker.SlotMax > 32767 || cfg.Firecracker.SlotMax-cfg.Firecracker.SlotMin+1 < cfg.MaxConcurrentBuilds || fc.SlotMax != 0 {
 		t.Fatalf("firecracker defaults: %+v %v", cfg.Firecracker, err)

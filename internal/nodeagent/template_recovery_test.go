@@ -2,6 +2,7 @@ package nodeagent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
@@ -19,7 +21,7 @@ type templateSuspensionEngine struct {
 }
 
 func (e *templateSuspensionEngine) ProveInstance(ctx context.Context, i core.Instance, storage core.Storage) error {
-	registry := e.DynamicTemplateEngine.(*templateSyncTestEngine)
+	registry := e.DynamicTemplateEngine.(*legacyTemplateEngine)
 	registry.mu.Lock()
 	_, installed := registry.installed[i.TemplateID]
 	registry.mu.Unlock()
@@ -29,10 +31,56 @@ func (e *templateSuspensionEngine) ProveInstance(ctx context.Context, i core.Ins
 	return e.suspensionStateEngine.ProveInstance(ctx, i, storage)
 }
 
-func (f *templateSyncFixture) restart(t *testing.T, native *suspensionStateEngine) *templateSyncTestEngine {
+// Seed a completed pre-single-copy registration directly. A new request
+// may never create this layout, even on an engine that can recover it.
+func (f templateSyncFixture) seedLegacyTemplate(t *testing.T, req TemplateSyncRequest) templateRegistration {
+	t.Helper()
+	ctx := t.Context()
+	r, b, err := f.store.OpenBundle(ctx, req.TemplateID, req.BuildID)
+	mustOK(t, err)
+	reg := templateRegistration{Bundle: b, Dir: f.agent.templateDir(b), CacheKey: templateStageKeyPrefix + randomID()}
+	_, err = templatebuild.UnpackBundle(ctx, r, b, reg.Dir)
+	mustOK(t, errors.Join(err, r.Close()))
+	raw, err := os.ReadFile(filepath.Join(reg.Dir, "manifest.json"))
+	mustOK(t, err)
+	var app imagespec.Manifest
+	mustOK(t, json.Unmarshal(raw, &app))
+	reg.Launch = app.Launch
+	claim, err := f.agent.reserveTemplateSource(ctx, reg)
+	mustOK(t, err)
+	mustOK(t, claim.Commit(0, int64(len(b.Files)+1)))
+	source := f.agent.templateSource(reg)
+	mustOK(t, f.agent.bindTemplateSource(ctx, reg.CacheKey, &source, reg.Dir))
+	mustOK(t, f.agent.saveTemplate(ctx, reg))
+	return reg
+}
+
+func TestLegacyTemplateEngineRecoversButRefusesNewPulls(t *testing.T) {
+	f := newQuotaTemplateFixture(t)
+	req := f.publish(t, "legacy", "first")
+	_, err := f.agent.SyncTemplate(t.Context(), req)
+	requireTemplateCode(t, err, "template_sync_unsupported")
+	create := awaitedBuildRequest(f, req.TemplateID, req.BuildID)
+	_, err = f.agent.Create(t.Context(), create)
+	requireTemplateCode(t, err, "template_sync_unsupported")
+	lookupCreateResult(t, f.agent, create, true, "unaccepted", "not_accepted")
+	if len(f.cacheEntries(t)) != 0 || f.resources.Status().CommittedCacheBytes != 0 {
+		t.Fatal("unsupported engine extracted a new source")
+	}
+	f.seedLegacyTemplate(t, req)
+	f.restart(t, nil)
+	next := f.publish(t, req.TemplateID, "second")
+	_, err = f.agent.SyncTemplate(t.Context(), next)
+	requireTemplateCode(t, err, "template_sync_unsupported")
+	if !f.agent.templateReady(req.TemplateID) || !req.matches(f.agent.dynamicTemplateDirs[req.TemplateID].Bundle) || len(f.cacheEntries(t)) != 1 {
+		t.Fatal("refused replacement displaced a recovered registration")
+	}
+}
+
+func (f *templateSyncFixture) restart(t *testing.T, native *suspensionStateEngine) *legacyTemplateEngine {
 	t.Helper()
 	f.stop()
-	registry := &templateSyncTestEngine{stateEngine: f.engine, defaultID: f.cfg.TemplateID, installed: make(map[string]worker.TemplateMetadata)}
+	registry := &legacyTemplateEngine{stateEngine: f.engine, installed: make(map[string]worker.TemplateMetadata)}
 	var engine worker.Engine = registry
 	if native != nil {
 		engine = &templateSuspensionEngine{native, registry}
@@ -102,6 +150,7 @@ func TestTemplateCacheConfigIsolation(t *testing.T) {
 
 func TestTemplateCacheRejectsAliasedAndForeignRoots(t *testing.T) {
 	f := newTemplateSyncFixture(t, false, nil)
+	f.restart(t, nil)
 	f.stop()
 	alias := filepath.Join(t.TempDir(), "alias")
 	mustOK(t, os.Symlink(f.cfg.Worker.Home, alias))
@@ -126,6 +175,7 @@ func TestTemplateCacheRejectsAliasedAndForeignRoots(t *testing.T) {
 
 func TestTemplateRecoveryPreservesUnrelatedEntries(t *testing.T) {
 	f := newTemplateSyncFixture(t, false, nil)
+	f.restart(t, nil)
 	dir := f.cfg.TemplateCacheDir
 	files := []string{filepath.Join(dir, "operator.txt")}
 	for _, name := range []string{"unrelated-sentinel", ".template-123", "tplstage-" + randomID(), "app-0123456789abcdef"} {
@@ -153,11 +203,8 @@ func TestTemplateRecoveryRelocatedCacheRetainsQuota(t *testing.T) {
 	ctx := t.Context()
 	f := newQuotaTemplateFixture(t)
 	original := f.cfg.TemplateCacheDir
-	for _, id := range []string{"kept", "retired"} {
-		_, err := f.agent.SyncTemplate(ctx, f.publish(t, id, "first"))
-		mustOK(t, err)
-	}
-	kept, retired := f.agent.dynamicTemplateDirs["kept"], f.agent.dynamicTemplateDirs["retired"]
+	kept := f.seedLegacyTemplate(t, f.publish(t, "kept", "first"))
+	retired := f.seedLegacyTemplate(t, f.publish(t, "retired", "first"))
 	_, err := f.agent.journal.db.Exec("DELETE FROM authority WHERE key=?", templateKey+"retired")
 	mustOK(t, err)
 	// Neither namespace alone proves the location of a pre-upgrade claim.
@@ -201,9 +248,7 @@ func TestTemplateRemovalWithStoreDisabled(t *testing.T) {
 			ctx := t.Context()
 			f := newQuotaTemplateFixture(t)
 			req := f.publish(t, "offline", "first")
-			_, err := f.agent.SyncTemplate(ctx, req)
-			mustOK(t, err)
-			reg := f.agent.dynamicTemplateDirs[req.TemplateID]
+			reg := f.seedLegacyTemplate(t, req)
 			store, cache := f.cfg.TemplateStore, f.cfg.TemplateCacheDir
 			f.cfg.TemplateStore = nil
 			if mode == "omitted-root" {
@@ -213,7 +258,7 @@ func TestTemplateRemovalWithStoreDisabled(t *testing.T) {
 			if f.agent.templateReady(req.TemplateID) || len(registry.installed) != 0 {
 				t.Fatal("disabled store installed an online template")
 			}
-			_, err = f.agent.SyncTemplate(ctx, req)
+			_, err := f.agent.SyncTemplate(ctx, req)
 			requireTemplateCode(t, err, "template_sync_unsupported")
 			requireTemplateCode(t, f.agent.RemoveTemplate(ctx, f.cfg.TemplateID), "template_static_conflict")
 			if st := f.resources.Status(); st.CommittedCacheBytes == 0 || st.CommittedCacheInodes == 0 {
@@ -269,7 +314,7 @@ func TestTemplateRemovalWithStoreDisabledChecksDependencies(t *testing.T) {
 				mustOK(t, err)
 			}
 			f.cfg.TemplateStore = store
-			f.restart(t, nil)
+			f.restartBundles(t)
 			if !f.agent.templateReady(req.TemplateID) {
 				t.Fatal("refused deletion lost the registration")
 			}
@@ -279,15 +324,14 @@ func TestTemplateRemovalWithStoreDisabledChecksDependencies(t *testing.T) {
 
 func TestTemplateRemovalWithStoreDisabledRequiresAuthority(t *testing.T) {
 	f := newTemplateSyncFixture(t, false, nil)
+	f.restart(t, nil)
 	ctx := t.Context()
 	req := f.publish(t, "offline", "first")
-	_, err := f.agent.SyncTemplate(ctx, req)
-	mustOK(t, err)
-	reg := f.agent.dynamicTemplateDirs[req.TemplateID]
+	reg := f.seedLegacyTemplate(t, req)
 	f.cfg.TemplateStore = nil
 	f.restart(t, nil)
 	// A read failure must not be reported to the controller as absence.
-	_, err = f.agent.journal.db.Exec("CREATE TEMP TABLE authority(key TEXT PRIMARY KEY)")
+	_, err := f.agent.journal.db.Exec("CREATE TEMP TABLE authority(key TEXT PRIMARY KEY)")
 	mustOK(t, err)
 	requireTemplateCode(t, f.agent.RemoveTemplate(ctx, req.TemplateID), "template_unregistration_failed")
 	_, err = f.agent.journal.db.Exec("DROP TABLE temp.authority")
@@ -303,9 +347,7 @@ func TestTemplateRemovalWithStoreDisabledRequiresOriginalRoot(t *testing.T) {
 	ctx := t.Context()
 	f := newQuotaTemplateFixture(t)
 	req := f.publish(t, "offline", "first")
-	_, err := f.agent.SyncTemplate(ctx, req)
-	mustOK(t, err)
-	reg := f.agent.dynamicTemplateDirs[req.TemplateID]
+	reg := f.seedLegacyTemplate(t, req)
 	store, root := f.cfg.TemplateStore, f.cfg.TemplateCacheDir
 	f.cfg.TemplateStore, f.cfg.TemplateCacheDir = nil, ""
 	f.restart(t, nil)
@@ -334,10 +376,10 @@ func TestTemplateRecoveryRestoresRunningAndSuspendedBeforeProofs(t *testing.T) {
 	ctx := t.Context()
 	f := newTemplateSyncFixture(t, false, nil)
 	native := &suspensionStateEngine{stateEngine: f.engine, paused: map[string]bool{}, freeze: map[string]string{}, pauseACK: map[string]bool{}, completed: map[string]worker.SuspensionIntent{}}
-	f.restart(t, native)
+	f.restart(t, nil)
 	req := f.publish(t, "online", "build-1")
-	want, err := f.agent.SyncTemplate(ctx, req)
-	mustOK(t, err)
+	want := f.seedLegacyTemplate(t, req).info()
+	f.restart(t, native)
 	var instances []core.Instance
 	for _, mode := range []string{"running", "resident", "hibernate"} {
 		create := f.request()
@@ -381,6 +423,7 @@ func TestTemplateRecoveryRestoresRunningAndSuspendedBeforeProofs(t *testing.T) {
 func TestTemplateRecoveryIsolatesLostOrCorruptCachesAndReplaysReplacement(t *testing.T) {
 	ctx := t.Context()
 	f := newTemplateSyncFixture(t, false, nil)
+	f.restart(t, nil)
 	var replacement TemplateSyncRequest
 	for _, id := range []string{"lost", "corrupt", "launch", "kept", "kept"} {
 		build := "first"
@@ -388,14 +431,13 @@ func TestTemplateRecoveryIsolatesLostOrCorruptCachesAndReplaysReplacement(t *tes
 			build = "replacement"
 		}
 		req := f.publish(t, id, build)
-		_, err := f.agent.SyncTemplate(ctx, req)
-		mustOK(t, err)
-		dir := filepath.Join(f.cfg.TemplateCacheDir, id+"-"+req.ManifestSHA256[:16])
+		dir := f.seedLegacyTemplate(t, req).Dir
 		switch id {
 		case "lost":
+			f.restart(t, nil)
 			create := f.request()
 			create.TemplateID = id
-			_, err = f.agent.Create(ctx, create)
+			_, err := f.agent.Create(ctx, create)
 			mustOK(t, err)
 			mustOK(t, os.RemoveAll(dir))
 		case "corrupt":

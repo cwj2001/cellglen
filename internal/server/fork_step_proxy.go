@@ -51,7 +51,7 @@ func (s *sandboxGateway) forkStep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body forkStepRequest
-	if !api.rewindDecode(w, r, &body) || !nodeagent.ValidRewindStepName(body.Step) || body.Count < 1 || body.Count > nodeagent.MaxForkCount || body.Concurrency < 0 {
+	if !api.rewindDecode(w, r, &body) || !nodeagent.ValidRewindStepName(body.Step) || body.Count < 1 || body.Count > nodeagent.MaxForkCount || body.Concurrency < 0 || !body.Deterministic.Valid() {
 		reject(w, http.StatusBadRequest, "invalid step fork request")
 		return
 	}

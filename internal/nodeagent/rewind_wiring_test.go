@@ -283,6 +283,43 @@ type nativeStepEngine struct {
 	restoredDrives     []worker.FCVolumeDrive
 }
 
+type historicalStepEngine struct{ *nativeStepEngine }
+
+func (e historicalStepEngine) CheckMemoryRestore(id string) error {
+	if id == e.captured {
+		return worker.ErrRetiredCheckpointHooks
+	}
+	return nil
+}
+
+func TestRetiredStepHooksRefusedBeforeRewindOrFork(t *testing.T) {
+	ctx := t.Context()
+	h, _ := autoPauseHarness(t, 12000, 12003)
+	e := historicalStepEngine{&nativeStepEngine{stateEngine: h.engine}}
+	s := startRemoteSuspensionHarness(t, h, e, true)
+	i, err := s.Create(ctx, h.request())
+	mustOK(t, err)
+	a := h.agent
+	rewindTestCapture(t, a.rewind, rewindIdentity(i), "legacy")
+	a.mu.Lock()
+	stream, finish, err := a.registerDataStreamLocked(ctx, i)
+	a.mu.Unlock()
+	mustOK(t, err)
+	defer finish()
+	for action, body := range map[string]string{"rewind": `{"step":"legacy"}`, "checkpoints/step/fork": `{"step":"legacy","count":2}`} {
+		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes/"+i.ID+"/"+action, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, r)
+		_, phase, err := a.journal.instance(i.ID)
+		mustOK(t, err)
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "retired_lifecycle_hooks") ||
+			phase != "ready" || stream.Err() != nil || e.restored != "" || e.starts != 1 {
+			t.Fatalf("%s: %d %s, phase=%s stream=%v starts=%d", action, w.Code, w.Body, phase, stream.Err(), e.starts)
+		}
+	}
+}
+
 func (e *nativeStepEngine) CaptureStepInPlace(ctx context.Context, i core.Instance, id string) (string, int64, error) {
 	e.captured = id
 	ref, err := e.Capture(ctx, i, id)

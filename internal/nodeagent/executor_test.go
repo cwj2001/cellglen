@@ -8,6 +8,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/phasetrace"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
+	"github.com/cwj2001/cellglen/internal/testtemplate"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -58,7 +59,7 @@ func TestLostTemplateCheckpointRetirementRequiresCaptureAuthority(t *testing.T) 
 	model := newCheckpointModel(h.engine)
 	start := func() {
 		t.Helper()
-		registry := &templateSyncTestEngine{stateEngine: h.engine, defaultID: h.cfg.TemplateID, installed: make(map[string]worker.TemplateMetadata)}
+		registry := testtemplate.New(h.cfg.Worker.Home, resources)
 		svc, err := NewLocal(h.cfg, &onlineCheckpointEngine{model, registry}, resources)
 		mustOK(t, err)
 		h.agent = svc.(*Agent)
@@ -77,7 +78,7 @@ func TestLostTemplateCheckpointRetirementRequiresCaptureAuthority(t *testing.T) 
 	mustOK(t, h.agent.Remove(ctx, source.ID))
 	capture, err := h.agent.capturedCheckpoint(snap.ID)
 	mustOK(t, err)
-	dir := h.agent.dynamicTemplateDirs[req.TemplateID].Dir
+	dir := filepath.Join(h.cfg.Worker.Home, "snapshots", "template-"+req.ManifestSHA256)
 	h.stop()
 	mustOK(t, os.RemoveAll(dir))
 	start()

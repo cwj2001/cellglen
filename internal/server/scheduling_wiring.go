@@ -211,14 +211,7 @@ func (d *executionRouter) chooseCapacityP2C(r *capacityRequest, now time.Time) c
 			}
 			return best
 		}
-		cost := func(ranked capacityRank) int64 {
-			c := P2CCandidate{
-				LoadBps: ranked.projectedPressure, BurstPenaltyBps: ranked.burstPenalty,
-				startup: ranked.startup, HasTemplate: ranked.node.hasCachedTemplate,
-			}
-			return c.cost(r.templateID)
-		}
-		order := cmp.Compare(cost(rank), cost(best))
+		order := cmp.Compare(rank.p2cCost(r.templateID), best.p2cCost(r.templateID))
 		if order == 0 {
 			order = rank.startup.compare(best.startup)
 		}

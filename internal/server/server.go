@@ -663,12 +663,22 @@ func newSecret(prefix string, n int) (string, error) {
 	}
 	return prefix + hex.EncodeToString(value), nil
 }
+
+const retiredLifecycleHooksMetadata = "cellglen.lifecycleHooks"
+
 func mapsValid(values map[string]string, env bool) bool {
 	if len(values) > 64 {
 		return false
 	}
 	for key, value := range values {
-		if key == "" || key == guestproxy.TCPPortsMetadata || key == guestproxy.HTTPPortsMetadata || len(key) > 128 || len(value) > 4096 || strings.ContainsRune(value, 0) || (env && !environmentKey.MatchString(key)) || (!env && strings.HasPrefix(key, spawnMetadataPrefix)) {
+		if !env && key == "cellglen.io/fixed-clock-unix" {
+			seconds, err := strconv.ParseInt(value, 10, 64)
+			clock := nodeagent.DeterministicRolloutSpec{FixedClockUnix: seconds}
+			if err != nil || !clock.Valid() {
+				return false
+			}
+		}
+		if key == "" || key == guestproxy.TCPPortsMetadata || key == guestproxy.HTTPPortsMetadata || len(key) > 128 || len(value) > 4096 || strings.ContainsRune(value, 0) || (env && !environmentKey.MatchString(key)) || (!env && (key == retiredLifecycleHooksMetadata || strings.HasPrefix(key, spawnMetadataPrefix))) {
 			return false
 		}
 	}
@@ -852,6 +862,8 @@ func (s *sandboxGateway) operationError(w http.ResponseWriter, err error, messag
 		reject(w, http.StatusConflict, "requested shared directories are not available on this node")
 	case errors.As(err, &execution) && execution.Code == "template_manifest_mismatch":
 		reject(w, http.StatusConflict, "template generation changed")
+	case errors.Is(err, worker.ErrRetiredCheckpointHooks):
+		reject(w, http.StatusConflict, worker.ErrRetiredCheckpointHooks.Error())
 	case errors.Is(err, nodeagent.ErrRewindVolumesAttached):
 		rejectWithHint(w, http.StatusConflict, "writable_volumes_attached", "snapshot capture is not supported while writable volumes are attached", writableVolumesHint)
 	case errors.Is(err, nodeagent.ErrConflict):
@@ -917,6 +929,18 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	decoding.End()
 	if decodeErr != nil {
 		reject(w, 400, "invalid creation request")
+		return
+	}
+	if _, retired := request.Metadata[retiredLifecycleHooksMetadata]; retired {
+		reject(w, http.StatusBadRequest, "cellglen.lifecycleHooks metadata is no longer supported")
+		return
+	}
+	if !request.Deterministic.Valid() {
+		reject(w, http.StatusBadRequest, nodeagent.ErrInvalidRolloutClock.Error())
+		return
+	}
+	if !mapsValid(request.Metadata, false) || !mapsValid(request.EnvVars, true) {
+		reject(w, 400, "invalid metadata or environment variables")
 		return
 	}
 	if msg := request.imageConflict(); msg != "" {
@@ -997,10 +1021,6 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	}
 	if request.unsupportedOverrides() {
 		reject(w, 400, "IAM, MCP and pause/resume overrides are not supported")
-		return
-	}
-	if !mapsValid(request.Metadata, false) || !mapsValid(request.EnvVars, true) {
-		reject(w, 400, "invalid metadata or environment variables")
 		return
 	}
 	seconds, err := s.timeout(request.Timeout)

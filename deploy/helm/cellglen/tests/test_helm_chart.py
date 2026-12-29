@@ -80,9 +80,7 @@ class OCIHelmChartTests(HelmChartTestCase):
         for build in (
             {"oci": {}, "firecracker": {"oci": {}}},
             {"oci": {"caHosts": ["registry.example.test"]}},
-            {"firecracker": {"containerRuntime": "oci", "baseRootfsDir": "/base"}},
             {"backend": "remote", "remote": REMOTE_TEMPLATE_BUILDER, "firecracker": {"oci": {}}},
-            {"backend": "fake", "firecracker": {"oci": {}}},
         ):
             with self.subTest(build=build), self.assertRaises(jsonschema.ValidationError):
                 validator.validate(deep_merge(self.default_values, {"controller": {"templateBuild": build}}))

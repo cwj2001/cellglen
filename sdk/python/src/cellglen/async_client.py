@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 from urllib.parse import quote_plus, urlencode
+from warnings import warn
 
 import httpx
 
@@ -253,6 +254,9 @@ class AsyncCellGlenClient:
         return TemplateInfo.from_dict(json_body(r))
 
     async def trigger_template_build(self, template_id: str, build_id: str) -> TemplateInfo:
+        """Deprecated acknowledgement; create_template already queues the build."""
+        warn("trigger_template_build is deprecated; create_template already queues the build",
+             DeprecationWarning, stacklevel=2)
         path = f"/v3/templates/{segment(template_id)}/builds/{segment(build_id)}"
         r = await self._http.request("POST", path)
         return TemplateInfo.from_dict(json_body(r))

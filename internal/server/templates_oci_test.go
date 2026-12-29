@@ -17,6 +17,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/testpg"
+	"github.com/cwj2001/cellglen/internal/testtemplate"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -84,7 +85,7 @@ func TestOCITemplatePullAndImageCreateSingleflight(t *testing.T) {
 		f.request(f.public, "POST", "/v2/sandboxes", `{"image":"python:3.12-slim","cpuCount":2}`, nil, 404)
 	})
 	t.Run("cold-node", func(t *testing.T) {
-		f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake", AutoSyncNodes: new(false)}, 1)
+		f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}, AutoSyncNodes: new(false)}, 1)
 		body := `{"image":"alpine@sha256:` + strings.Repeat("d", 64) + `"}`
 		pull := f.request(f.public, "POST", "/v3/templates/pull", body, nil, 202)
 		awaitOnlineTemplate(t, f, pull, "ready")
@@ -114,7 +115,7 @@ func testOCIImportHA(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { resources.Close() })
-	engine := &onlineTemplateEngine{controllerStateEngine: state, registered: make(map[string]worker.TemplateMetadata)}
+	engine := &onlineTemplateEngine{controllerStateEngine: state, Cache: testtemplate.New(nc.Worker.Home, resources)}
 	svc, err := nodeagent.NewLocal(nc, engine, resources)
 	if err != nil {
 		t.Fatal(err)

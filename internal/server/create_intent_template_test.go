@@ -43,7 +43,7 @@ func (s *intentGenerationService) Create(ctx context.Context, req nodeagent.Crea
 }
 
 func TestCreateIntentTemplateGenerationAtAdmissionAndReplay(t *testing.T) {
-	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, 0)
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 0)
 	resources, err := worker.NewNodeResources(worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPoolBytes: 1 << 30})
 	if err != nil {
 		t.Fatal(err)

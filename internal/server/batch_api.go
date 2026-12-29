@@ -13,6 +13,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 const (
@@ -149,9 +150,9 @@ func (item *batchItem) decodeCreate(fields map[string]json.RawMessage, timeout i
 	return nil
 }
 
-// Valid checks the cross-item bounds after decoding individual operations.
+// Valid checks the shared options and cross-item bounds before any operation.
 func (b *BatchRequest) Valid() bool {
-	if len(b.Items) == 0 || len(b.Items) > MaxBatchItems {
+	if !b.Deterministic.Valid() || len(b.Items) == 0 || len(b.Items) > MaxBatchItems {
 		return false
 	}
 	seen := make(map[string]bool)
@@ -319,6 +320,8 @@ func batchStatus(err error) (int, string) {
 		return http.StatusBadRequest, "invalid step or sandbox ID"
 	case errors.Is(err, ErrRewindSandboxNotFound), errors.Is(err, nodeagent.ErrStepNotFound), errors.Is(err, nodeagent.ErrSandboxNotFound):
 		return http.StatusNotFound, "step or sandbox not found"
+	case errors.Is(err, worker.ErrRetiredCheckpointHooks):
+		return http.StatusConflict, worker.ErrRetiredCheckpointHooks.Error()
 	case errors.Is(err, nodeagent.ErrRewindVolumesAttached):
 		return http.StatusConflict, nodeagent.ErrRewindVolumesAttached.Error()
 	case errors.Is(err, nodeagent.ErrRewindVolumeMismatch):

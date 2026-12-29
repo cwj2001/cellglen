@@ -50,11 +50,9 @@ type BuildOptions struct {
 	Rootfs              string // optional prebuilt ext4 rootfs file; when set, skips container/mkfs build
 	BaseImage           string
 	BaseImageDiskPath   string `json:"baseImageDiskPath,omitempty"` // optional shared read-only drive, separate from the container image
-	BaseRootfsDir       string `json:"baseRootfsDir,omitempty"`     // extracted tree corresponding to BaseImageDiskPath
 	WithS3FS            bool
 	WithCodeInterpreter bool
 	Slot                int
-	Port                int // legacy localhost port; accepted for compatibility but not used
 	Memory              int
 	VCPUs               int
 	DiskMiB             int
@@ -121,14 +119,11 @@ func ValidateBuildOptions(o BuildOptions) error {
 			return err
 		}
 	}
-	if o.Port != 0 && (o.Port < 1024 || o.Port > 65535) {
-		return errors.New("invalid temporary localhost envd port")
-	}
 	if !ValidBaseImageRef(o.BaseImage) {
 		return errors.New("invalid base-image container reference")
 	}
 	if o.usesOCI() && (o.DockerfileContent != "" || o.Browser != nil || o.WithS3FS || o.WithCodeInterpreter ||
-		len(o.BuildArgs) != 0 || o.StartCmd != "" || o.ReadyCmd != "" || o.Rootfs != "" || o.BaseRootfsDir != "") {
+		len(o.BuildArgs) != 0 || o.StartCmd != "" || o.ReadyCmd != "" || o.Rootfs != "") {
 		return errors.New("OCI builds require a plain base image without a container recipe, application commands or prebuilt rootfs")
 	}
 	if p := o.Browser; p != nil {
@@ -155,21 +150,6 @@ func ValidateBuildOptions(o BuildOptions) error {
 		}
 		if !info.Mode().IsRegular() || info.Size() < 512 || info.Size()%512 != 0 {
 			return errors.New("base image disk must be a regular file of one or more whole 512-byte sectors")
-		}
-	}
-	if dir := o.BaseRootfsDir; dir != "" {
-		if o.BaseImageDiskPath == "" {
-			return errors.New("base rootfs directory requires a base image disk")
-		}
-		if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" {
-			return errors.New("base rootfs directory must be a canonical absolute non-root path")
-		}
-		info, err := os.Stat(dir)
-		if err != nil {
-			return fmt.Errorf("stat base rootfs directory: %w", err)
-		}
-		if !info.IsDir() {
-			return errors.New("base rootfs must be a directory")
 		}
 	}
 	switch o.ContainerRuntime {
@@ -336,46 +316,6 @@ func buildContainerRootfs(ctx context.Context, o BuildOptions, diskPath string) 
 	return buildContainerDisk(ctx, stdout, stderr, useSudo, o, work, diskPath)
 }
 
-// PublishLayeredRootfs writes the canonical delta tar before publishing its manifest.
-func PublishLayeredRootfs(ctx context.Context, baseDir, templateDir, baseSHA256, outDir string) (LayeredRootfsManifest, error) {
-	var m LayeredRootfsManifest
-	if !layeredDigest.MatchString(baseSHA256) {
-		return m, errors.New("invalid base image SHA256")
-	}
-	if err := os.MkdirAll(outDir, 0755); err != nil {
-		return m, err
-	}
-	deltaDir, err := os.MkdirTemp(outDir, ".delta-*")
-	if err != nil {
-		return m, err
-	}
-	defer os.RemoveAll(deltaDir)
-	if _, err := BuildLayeredDelta(ctx, baseDir, templateDir, deltaDir); err != nil {
-		return m, err
-	}
-
-	f, err := os.CreateTemp(outDir, ".delta-*.tar")
-	if err != nil {
-		return m, err
-	}
-	defer os.Remove(f.Name())
-	deltaSHA, deltaBytes, err := WriteDeltaTar(ctx, deltaDir, f)
-	if err == nil {
-		err = f.Sync()
-	}
-	if err := errors.Join(err, f.Close(), ctx.Err()); err != nil {
-		return m, err
-	}
-	if err := os.Rename(f.Name(), filepath.Join(outDir, "delta.tar")); err != nil {
-		return m, err
-	}
-	m = LayeredRootfsManifest{
-		BaseID: baseSHA256, BaseSHA256: baseSHA256, DeltaSHA256: deltaSHA,
-		DeltaBytes: deltaBytes, OverlayLayout: OverlayLayout,
-	}
-	return m, WriteLayeredRootfsManifest(outDir, m)
-}
-
 func createSparseDisk(diskPath string, size int64) error {
 	f, err := os.OpenFile(diskPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -436,13 +376,6 @@ func buildContainerDisk(ctx context.Context, stdout, stderr io.Writer, useSudo b
 		return err
 	}
 	e := runMaybeSudo(ctx, stdout, stderr, useSudo, "mkfs.ext4", "-q", "-F", "-d", tree, diskPath)
-	if e == nil && o.BaseRootfsDir != "" && o.Out != "" {
-		var baseSHA string
-		baseSHA, e = hashFile(ctx, o.BaseImageDiskPath)
-		if e == nil {
-			_, e = PublishLayeredRootfs(ctx, o.BaseRootfsDir, tree, baseSHA, o.Out)
-		}
-	}
 	if e != nil {
 		_ = os.Remove(diskPath)
 	}

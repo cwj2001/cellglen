@@ -15,7 +15,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"strconv"
@@ -26,7 +25,6 @@ import (
 
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
-	"golang.org/x/sys/unix"
 
 	"github.com/cwj2001/cellglen/internal/guestvolume"
 	"github.com/cwj2001/cellglen/internal/oci"
@@ -41,8 +39,6 @@ const (
 	maxRotationBodyBytes    = 4096
 	maxRuntimeSyncBodyBytes = 4096
 	maxEntropySeedBytes     = 64
-
-	workspaceCheckpointsPath = "/workspace/checkpoints"
 )
 
 // Config configures a native cellglen-envd Server instance.
@@ -73,10 +69,8 @@ type Config struct {
 	NetworkIPRunner      func(context.Context, ...string) error
 	// RuntimeSync lets embedded guests supply their own clock, entropy and
 	// identity operations. The seed is borrowed only for the call.
-	RuntimeSync func(timestampUnixNano int64, seed []byte, rotateIdentity bool) error
-
-	WorkspaceCheckpointRoot string // Defaults to /workspace.
-	TarExtractLimits        TarExtractLimits
+	RuntimeSync      func(timestampUnixNano int64, seed []byte, rotateIdentity bool) error
+	TarExtractLimits TarExtractLimits
 }
 
 // Server serves all guest REST and ConnectRPC endpoints.
@@ -93,7 +87,6 @@ type Server struct {
 	sharedFSMu     sync.Mutex
 	sharedMounts   *sharedMountGroup // guarded by sharedFSMu
 	tokens         tokenStore
-	restoreHook    atomic.Pointer[restoreHook]
 
 	defaultsMu          sync.RWMutex
 	defUser             string
@@ -108,9 +101,6 @@ type Server struct {
 	procs    *processManager
 	shells   *PTYSessionStore
 	watchers *watcherRegistry
-
-	checkpointsMu sync.Mutex
-	checkpointers map[string]*WorkspaceCheckpointer
 
 	storageDir           string
 	hostsPath            string
@@ -357,11 +347,6 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	// Match before cleaning so an invalid checkpoint name cannot change the route.
-	if r.URL.Path == workspaceCheckpointsPath || strings.HasPrefix(r.URL.Path, workspaceCheckpointsPath+"/") {
-		s.handleWorkspaceCheckpoints(w, r)
-		return
-	}
 	p := path.Clean("/" + r.URL.Path)
 
 	if strings.HasPrefix(p, "/process.Process/") {
@@ -418,8 +403,6 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleRestoreBootstrap(w, r)
-	case "/bootstrap/after-restore-v1":
-		s.stageRestoreHook(w, r)
 	case "/bootstrap/runtime-sync-v1":
 		if r.Method != http.MethodPost {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -444,24 +427,6 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleUnfreeze(w, r)
-	case "/fsfreeze":
-		if r.Method != http.MethodPost {
-			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-			return
-		}
-		s.handleFSFreeze(w, r, true)
-	case "/fsthaw":
-		if r.Method != http.MethodPost {
-			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-			return
-		}
-		s.handleFSFreeze(w, r, false)
-	case "/collapse":
-		if r.Method != http.MethodPost {
-			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-			return
-		}
-		s.handleCollapse(w, r)
 	case "/envs":
 		if r.Method != http.MethodGet {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -835,11 +800,6 @@ func (s *Server) applyRuntimeSync(req *runtimeSyncRequest, seed []byte) error {
 			}
 		}
 	}
-	// Only restores reseed the frozen guest. The original VM thaws without
-	// this step, so it must never run the clone's hook.
-	if hook := s.restoreHook.Load(); hook != nil && len(seed) != 0 {
-		hook.synced.Store(true)
-	}
 	return nil
 }
 
@@ -983,137 +943,7 @@ func (s *Server) unfreezeGuest(w http.ResponseWriter, r *http.Request) bool {
 		writeJSONError(w, http.StatusInternalServerError, "unfreeze failed")
 		return false
 	}
-	if hook := s.restoreHook.Swap(nil); hook != nil && hook.synced.Load() {
-		if err := s.runRestoreHook(r.Context(), hook); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "afterRestore hook failed")
-			return false
-		}
-	}
 	return true
-}
-
-func (s *Server) handleFSFreeze(w http.ResponseWriter, r *http.Request, freeze bool) {
-	w.Header().Set("Cache-Control", "no-store")
-	if !s.authorizeHTTP(r, "") {
-		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
-		return
-	}
-	if !s.cgroups.mu.TryLock() {
-		writeJSONError(w, http.StatusServiceUnavailable, "freeze lock is held by another operation")
-		return
-	}
-	defer s.cgroups.mu.Unlock()
-
-	const (
-		ioctlFIFREEZE = 0xC0045877
-		ioctlFITHAW   = 0xC0045878
-	)
-	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "cannot open root filesystem")
-		return
-	}
-	defer unix.Close(fd)
-
-	req := uint(ioctlFITHAW)
-	if freeze {
-		req = ioctlFIFREEZE
-	}
-	if err := unix.IoctlSetInt(fd, req, 0); err != nil {
-		// FIFREEZE returns EBUSY when already frozen; FITHAW returns EINVAL when already thawed.
-		if (freeze && errors.Is(err, unix.EBUSY)) || (!freeze && errors.Is(err, unix.EINVAL)) {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, "filesystem freeze/thaw ioctl failed")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *Server) handleCollapse(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	if !s.authorizeHTTP(r, "") {
-		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]int64{
-		"regions":     0,
-		"chunks":      0,
-		"collapsed":   0,
-		"alreadyHuge": 0,
-		"skipped":     0,
-		"elapsedMs":   0,
-	})
-}
-
-func (s *Server) handleWorkspaceCheckpoints(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	if !s.authorizeHTTP(r, "") {
-		writeJSONError(w, http.StatusUnauthorized, "invalid access token")
-		return
-	}
-
-	suffix := strings.TrimPrefix(r.URL.EscapedPath(), workspaceCheckpointsPath)
-	name, restore := strings.CutSuffix(strings.TrimPrefix(suffix, "/"), "/restore")
-	var allow string
-	switch {
-	case suffix == "":
-		if r.Method != http.MethodGet && r.Method != http.MethodPost {
-			allow = "GET, POST"
-		}
-	case strings.Contains(name, "/"):
-		writeJSONError(w, http.StatusNotFound, "not found")
-		return
-	case restore:
-		if r.Method != http.MethodPost {
-			allow = http.MethodPost
-		}
-	case r.Method != http.MethodDelete:
-		allow = http.MethodDelete
-	}
-	if allow != "" {
-		w.Header().Set("Allow", allow)
-		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-
-	var root string
-	create := suffix == "" && r.Method == http.MethodPost
-	if create {
-		var ok bool
-		name, root, ok = readCheckpointRequest(w, r)
-		if !ok {
-			return
-		}
-	} else {
-		root = r.URL.Query().Get("rootPath")
-		name, _ = url.PathUnescape(name) // EscapedPath always supplies valid escapes.
-	}
-	c, err := s.workspaceCheckpointer(root)
-	if errors.Is(err, errInvalidCheckpointRoot) {
-		writeJSONError(w, http.StatusBadRequest, "invalid rootPath")
-		return
-	}
-	if errors.Is(err, errCheckpointRootLimit) {
-		writeJSONError(w, http.StatusTooManyRequests, "too many checkpoint roots")
-		return
-	}
-	if err != nil {
-		checkpointResponse(w, http.StatusInternalServerError, nil, err)
-		return
-	}
-	switch {
-	case create:
-		snapshot, err := c.Create(name)
-		checkpointResponse(w, http.StatusCreated, snapshot, err)
-	case suffix == "":
-		c.ListWorkspaceCheckpoints(w, r)
-	case restore:
-		checkpointResponse(w, http.StatusNoContent, nil, c.Restore(name))
-	default:
-		checkpointResponse(w, http.StatusNoContent, nil, c.Delete(name))
-	}
 }
 
 func (s *Server) handleGetEnvs(w http.ResponseWriter, r *http.Request) {

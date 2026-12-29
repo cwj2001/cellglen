@@ -25,7 +25,7 @@ The repository pins **E2B JavaScript and Python `2.55.0`**. Use Node.js **22+** 
 | Pause & auto-pause | `pause()` (`betaPause()` alias), `autoPause` | `pause()` (`beta_pause()` alias), `auto_pause` | `POST /sandboxes/{id}/pause` returns `204` after pausing or `409` if already suspended. `autoPause: true` hibernates at lease expiry (resident pause if snapshot capacity is exhausted) for `autoPauseRetentionSeconds` (default 30 days). Traffic wakes the sandbox unless `autoResume` is disabled. Inspect `lifecycle` in `getInfo()` for the effective settings. |
 | Snapshot and fork | `createSnapshot()`, `listSnapshots()`, `Sandbox.create(snapshotId)`, `deleteSnapshot()`, `fork()` | `create_snapshot()`, `list_snapshots()`, `Sandbox.create(snapshot_id)`, `delete_snapshot()`, `fork()` | Full snapshots only. Snapshot creation is `POST /sandboxes/{id}/snapshots`, listing is `GET /snapshots`, and removal is `DELETE /templates/{templateID}`. `POST /sandboxes/{id}/fork` returns per-fork results; some forks can fail. Restores and forks use new sandbox identities. |
 | Guest metrics | `getMetrics()` | `get_metrics()` | `GET /sandboxes/{id}/metrics` returns one current guest sample or an empty array while suspended; `GET /sandboxes/metrics` aggregates current samples across the cluster. |
-| Template discovery & builds | `Template.exists()`, `Template.build()` | `Template.exists()`, `Template.build()` | `GET /v2/templates` and `GET /v3/templates` list observed and built templates; alias lookup checks an observed template ID, managed alias, or ready snapshot ID. Build ahead of use with `cellglen template build`, or enable controller `templateBuild` for online OCI/Dockerfile builds via `POST /v3/templates` (`501` when disabled). |
+| Template discovery | `Template.exists()` | `Template.exists()` | `GET /v2/templates` and `GET /v3/templates` list templates. Alias lookup checks an observed template ID, managed alias or ready snapshot ID. Builds use the CellGlen-native `POST /v3/templates` API (`501` when disabled) or `cellglen template build`, not the E2B `Template.build()` workflow. |
 
 ### Commands, processes, and PTY
 
@@ -58,9 +58,9 @@ The repository pins **E2B JavaScript and Python `2.55.0`**. Use Node.js **22+** 
 
 | Surface | Boundary |
 | --- | --- |
-| Code Interpreter / REPL SDKs | The `code-interpreter` **template preset** includes a persistent Python kernel (`cellglen-codeinterp-kernel`), `numpy`, `pandas`, `matplotlib` and `pillow`. Run it through ordinary guest commands. Installing the preset does not implement the separate E2B Code Interpreter SDK or its `runCode` / `run_code` session protocol. |
+| Code Interpreter / REPL SDKs | Newly built `code-interpreter` templates preinstall `numpy`, `pandas`, `matplotlib` and `pillow`. Run Python through ordinary guest commands. The custom persistent kernel protocol is retired; the E2B Code Interpreter SDK and its `runCode` / `run_code` session protocol are not supported. |
 | Native volumes, checkpoints, rewind, RL rollouts & raw TCP | CellGlen extensions documented in the [HTTP API](api.md): writable `virtio-blk` workspace volumes (`/v2/volumes`), same-ID in-place `rewind`, `fork-from-step`, `POST /v2/sandboxes/batch`, deterministic rollouts, create intents, S3 checkpoints, and authenticated `tcpPorts` raw TCP tunnels (`cellglen tcp forward`). HTTP `CONNECT` returns `403`. |
-| Guest `/workspace/checkpoints` | Default ext4 guests use `full_copy`, not `FICLONE`. With an otherwise unused `256 MiB` copy budget, at most `128 MiB` can be restored because staging needs a second copy. The `<10 ms` result applies only to `reflink` on capable mounts. |
+| Guest `/workspace/checkpoints` | Removed. Use Git for file history or VM [step checkpoints and rewind](api.md#step-checkpoints-and-rewind) for execution state. Upgrading does not delete existing `/.workspace-checkpoints` directories on persistent guest disks. Back up any files you need before removing them manually. |
 | Teams, billing, cloud IAM, webhooks, desktop and browser SDKs | Outside the supported surface. |
 
 <a id="observed-single-host-kvm-receipts"></a>

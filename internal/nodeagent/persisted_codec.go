@@ -186,6 +186,12 @@ func acceptedCommand(data []byte, expected string, requested command) (command, 
 // JSON's last-key-wins decoding must not choose between conflicting private
 // format, port or observation declarations.
 func uniquePersistedFields(data []byte, nestedCodecFields ...string) bool {
+	return checkPersistedFields(data, nestedCodecFields, nil)
+}
+
+// A typed object may need to reject aliases that encoding/json would match
+// case-insensitively. Map keys in other private records remain case-sensitive.
+func checkPersistedFields(data []byte, nestedCodecFields []string, fieldName func(string) string) bool {
 	d := json.NewDecoder(bytes.NewReader(data))
 	var value func(root bool) bool
 	value = func(root bool) bool {
@@ -217,6 +223,12 @@ func uniquePersistedFields(data []byte, nestedCodecFields ...string) bool {
 				key, ok := token.(string)
 				if err != nil || !ok {
 					return false
+				}
+				if fieldName != nil {
+					key = fieldName(key)
+					if key == "" {
+						return false
+					}
 				}
 				if _, duplicate := seen[key]; duplicate {
 					return false

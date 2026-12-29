@@ -14,7 +14,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/testpg"
-	"github.com/cwj2001/cellglen/internal/worker"
+	"github.com/cwj2001/cellglen/internal/testtemplate"
 )
 
 // A fresh controller has its own execution observations, manager and DB handle.
@@ -39,7 +39,7 @@ func onlineTemplatePeer(t *testing.T, f *controllerHTTPFixture, db store.Config)
 }
 
 func TestOnlineTemplateRestartRetainsBuildAndDeletionAuthority(t *testing.T) {
-	cfg := &templatebuild.Config{Enabled: true, Backend: "fake"}
+	cfg := &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}
 	f := newOnlineTemplateController(t, cfg, 1)
 	build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"runtime","alias":"py","image":"python","tags":["v1"],"buildArgs":{"APP":"demo"}}`, nil, 202)
 	path, status := awaitOnlineTemplate(t, f, build, "ready")
@@ -98,7 +98,7 @@ func TestOnlineTemplateDeleteRetainedSnapshot(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Backend: "fake"}, tc.nodes)
+			f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, tc.nodes)
 			build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"runtime","alias":"py","image":"python"}`, nil, 202)
 			path, status := awaitOnlineTemplate(t, f, build, "ready")
 			nodes := f.app.router.nodes()
@@ -121,7 +121,7 @@ func TestOnlineTemplateDeleteRetainedSnapshot(t *testing.T) {
 				if err := n.service.Close(); err != nil {
 					t.Fatal(err)
 				}
-				engine := &onlineTemplateEngine{controllerStateEngine: base, registered: make(map[string]worker.TemplateMetadata)}
+				engine := &onlineTemplateEngine{controllerStateEngine: base, Cache: testtemplate.New(base.cfg.Home, f.resources)}
 				service, err := nodeagent.NewLocal(cfg, engine, f.resources)
 				if err != nil {
 					t.Fatal(err)
@@ -135,7 +135,7 @@ func TestOnlineTemplateDeleteRetainedSnapshot(t *testing.T) {
 					t.Fatal("missing source was advertised")
 				}
 			}
-			if err := os.RemoveAll(filepath.Join(cfg.StateDir, "template-cache", "runtime-"+status["manifestSHA256"].(string)[:16])); err != nil {
+			if err := os.RemoveAll(filepath.Join(cfg.Worker.Home, "snapshots", "template-"+status["manifestSHA256"].(string))); err != nil {
 				t.Fatal(err)
 			}
 			restart()
