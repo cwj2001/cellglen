@@ -1,0 +1,151 @@
+validation/lifetime-control/test_verify.py
+  s_196d4a6ba87cc8::t_8aeba7985b01b5 448,459-464
+  s_196d4a6ba87cc8::t_f0e69898b4293a 445-447
+  s_196d4a6ba87cc8::t_e8917cb503fe7c 449-451,456-458
+  s_196d4a6ba87cc8::t_8cedef655f3d25 465-466
+validation/test_guest_version_consumer.py
+  s_a5acac8c7dcdd8::t_2d781aed2dd499 1979-2001
+  s_a5acac8c7dcdd8::t_6679f1a9f98191 2059,2167,2187,2229,2287-2299
+validation/e2b-lifecycle/source-evidence.json
+  s_8eeb2534ec3672::t_27d8debeac05c6 1-5,8-18,20-32,40-45
+  s_8eeb2534ec3672::t_1f0176aaffac35 6-7,19,33-34
+  s_8eeb2534ec3672::t_323b4ba7126557 37-38
+  s_8eeb2534ec3672::t_e78bea96b002c1 39
+  s_8eeb2534ec3672::t_16547dc363aba0 36
+  s_8eeb2534ec3672::t_f6ff02e4798413 35
+validation/lifetime-control/test_owner.py
+  s_196d4a6ba87cc8::t_324b4108b01bd6 323-327,348-354,361-362,374-375,612-614
+  s_8eeb2534ec3672::t_cd5de5305db7da 99-101
+internal/server/lifetime.go
+  s_36136429e9ccac::t_77864bc5e216e9 85-89,91,104-118
+validation/e2b-lifecycle/consumer.mjs
+  s_8eeb2534ec3672::t_6b524b1b0e3edc 92,98-101,107,110
+  s_8eeb2534ec3672::t_77f4cea70f091b 79-80,82,113-117,230-234
+  s_8eeb2534ec3672::t_a24bef3e43744d 196,199
+  s_8eeb2534ec3672::t_2cc9451cee1011 7-8,150-152,161-164,291-295,337,340-345
+  s_8eeb2534ec3672::t_3d274cacc3588f 81,83,218,220-221,223-224,284,309,320-321
+  s_8eeb2534ec3672::t_3bb6c773772fe9 24-27,29-30,44,241-242,249,251-254,313,339,374-377
+  s_8eeb2534ec3672::t_bb28346c9f2f27 84-85,222,280-283
+  s_8eeb2534ec3672::t_c14f3c0973a188 1-6,9-23,28,31-43,45-78,86-91,93-97,102-106,108-109,111-112,118-149,153-160,165-195,197-198,200-217,219,225-229,235-240,243-248,250,255-279,285-290,296-308,310-312,314-319,322-336,338,346-373,378-404,406-414
+  s_42e6fedded1019::t_3f5f9053771b41 405
+docs/scripts/first-sandbox.test.mjs
+  s_36136429e9ccac::t_b7b45701ef3883 119-123
+operations/sdk-support.md
+  s_36136429e9ccac::t_11220dc3d53d26 320
+  s_36136429e9ccac::t_69d8e59c81f8ae 92-96,238-249,310-318,323-325,344-346,351-357,440-478
+internal/server/lifetime_test.go
+  s_36136429e9ccac::t_72971c7a6177aa 214-215,217-235,238-260,262,264
+  s_36136429e9ccac::t_4a6f6b7eb7a733 216,236-237
+  s_36136429e9ccac::t_4b6bc21a839d69 155-156,267-269,275,279,283,288,500-503,519-523,528-532,561-567,571
+  s_36136429e9ccac::t_b64b662d9ce329 188,206,336,365,473,476
+  s_1b99dfe94f3a05::t_e783a5b82b917b 261,263,265-266,270-274,276-278,280-282,284-287,289-292
+validation/e2b-lifecycle/guest.py
+  s_8eeb2534ec3672::t_05e8e967f87c14 1-99
+validation/e2b-lifecycle/contract.test.mjs
+  s_8eeb2534ec3672::t_50207e439ef7e5 71-73,80,82-89
+  s_8eeb2534ec3672::t_7799f75f8ac961 129-135,151-154,163-182,198-199,223,231
+  s_8eeb2534ec3672::t_c34dc4241dbe79 266-283
+  s_8eeb2534ec3672::t_4fc83f334c7dbf 7-9,202-206,284-390
+  s_8eeb2534ec3672::t_127e08fd095862 1-6,10-21,23-43,45-49,69-70,90-128,136-150,155-162,183-197,200-201,207-222,224-230,232-265,391
+  s_8eeb2534ec3672::t_51ebe9b30bc087 22,44,50-68
+  s_42e6fedded1019::t_8785df15c30969 74-79,81,392-449
+validation/test_e2b_lifecycle.py
+  s_8eeb2534ec3672::t_fb68b2c1fb243a 1-25
+validation/e2b-lifecycle/contract.mjs
+  s_8eeb2534ec3672::t_fcbcf7ab56572b 82-83,92-93,119,180-182,184-185,187
+  s_8eeb2534ec3672::t_6fb3ae6a53833c 97,110-111,123
+  s_8eeb2534ec3672::t_1c6f414bc81748 109,113-115,120-121,125-177
+  s_8eeb2534ec3672::t_9429575b0362b8 201-203
+  s_8eeb2534ec3672::t_23ad39be834023 1-31,35-37,47-81,84-91,94-96,98-108,112,116-118,122,124,178-179,183,186,188-200,214
+  s_8eeb2534ec3672::t_0bda0ca93fefd9 41,44-45
+  s_8eeb2534ec3672::t_0fe2a35ec1818b 32-34,38-40,42-43
+  s_42e6fedded1019::t_1e7d49f47c5327 46,204-213
+docs/concepts/lifecycle.md
+  s_42e6fedded1019::t_4fd2138cc634fa 59,66
+docs/examples/first-sandbox.mjs
+  s_42e6fedded1019::t_42ff0d03a0a3c3 128-130
+docs/guides/commands-and-files.md
+  s_42e6fedded1019::t_c1593fc4cbc08b 81,87
+docs/guides/create-intents.md
+  s_42e6fedded1019::t_c28837c0343389 162
+docs/guides/storage.md
+  s_42e6fedded1019::t_c875b884d1c6db 52-53,62
+docs/reference/api.md
+  s_42e6fedded1019::t_4958f7abb585db 5,78,131,135,143
+docs/reference/compatibility.md
+  s_42e6fedded1019::t_81baf1282a89cd 21,66
+internal/nodeagent/lifetime.go
+  s_1b99dfe94f3a05::t_eef464be90eb75 425,433-436
+internal/server/controller_http_test.go
+  s_1b99dfe94f3a05::t_3a4e7b4926952b 550-555,818-820
+operations/README.md
+  s_42e6fedded1019::t_8b361f85009c4f 626-627
+internal/server/node_observer_native_image_test.go
+  s_a5acac8c7dcdd8::t_a09ef2cd162884 900,903,930-933,1023,1191,1221
+internal/server/routing_hardening_test.go
+  s_a5acac8c7dcdd8::t_60e9497b0722d2 7,36-57
+internal/server/suspension_test.go
+  s_a5acac8c7dcdd8::t_a656788bc970c3 7,390-410
+validation/e2b-protocol/inventory.json
+  s_36136429e9ccac::t_127f1649c16b1d 612,614-615
+validation/lifetime-control/owner.py
+  s_196d4a6ba87cc8::t_34958a8a8a5447 41
+validation/sdk/remote-observation.mjs
+  s_a5acac8c7dcdd8::t_04a62e785ee02e 3-6,382-385
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a77ebcc5e426bc725826f919bc043e279a75e3c4",
+  "prompts": {},
+  "sessions": {
+    "s_196d4a6ba87cc8": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19658-e69e-7198-89df-2f06f39e1abc",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_1b99dfe94f3a05": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a191d8-0dbf-74cc-979b-f670bb170903",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_36136429e9ccac": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a185e3-8ff1-730e-a0a8-ab746ab87596",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_42e6fedded1019": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1859b-9b29-72c3-8aab-15593c65d209",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_8eeb2534ec3672": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1963c-5269-7312-9d73-0b9ca05e48fe",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_a5acac8c7dcdd8": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1964a-393d-72ad-b58f-99ef43aa64f8",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

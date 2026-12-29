@@ -1,0 +1,137 @@
+ROADMAP.md
+  s_a89da1666f69a0::t_37b83588c47c3a 57-64
+cmd/vmm-helper/host_boot.go
+  s_44eb63c1c79373::t_306149b1b898a3 78-80,100-121
+cmd/vmm-helper/host_boot_test.go
+  s_44eb63c1c79373::t_2a0814de6419ea 9-10,50-106
+cmd/vmm-helper/jail.go
+  s_44eb63c1c79373::t_4d51c571699cbc 4,10,35,169-224,230-232,397-399
+cmd/vmm-helper/jailer_test.go
+  s_44eb63c1c79373::t_24202344568ff8 141,145-149,187,192,196,203,206,222,227-232,257-263,265,282,289-303,349,360,424,439-451,461-464,502,648,734,794-801,806-807,933-935,938,944-949,966-981
+cmd/vmm-helper/lifecycle.go
+  s_44eb63c1c79373::t_01e797a072f704 268-269,282,293,316-321,375-378,561,638-639
+cmd/vmm-helper/testdata/jailer_probe.go
+  s_44eb63c1c79373::t_e0863ec562b9ac 6,11,27-89,91-94,113
+cmd/vmm-jailer/main.c
+  s_44eb63c1c79373::t_42423eed17dd74 76,87,90,122,269-276,359-395,462
+docs/getting-started/installation.md
+  s_44eb63c1c79373::t_91c00fe09799f6 12,179
+docs/operations/upgrades.md
+  s_44eb63c1c79373::t_e51c270d60800b 20-25
+docs/reference/cli.md
+  s_44eb63c1c79373::t_44f5b9b51ed3c1 98-103
+docs/reference/configuration.md
+  s_44eb63c1c79373::t_fff581e988f3ff 156-157,291,298-301,334,395
+internal/cli/cluster.go
+  s_44eb63c1c79373::t_37ee9a2ab9b5a3 2984-2985,2988-2999
+internal/cli/help.go
+  s_44eb63c1c79373::t_d8bd0f11bec6ee 455
+internal/cli/service_test.go
+  s_44eb63c1c79373::t_0c29c808c22ca1 90-105
+internal/cli/systemd_units.go
+  s_44eb63c1c79373::t_a117c23cb212c3 13,69
+internal/helperpolicy/policy.go
+  s_44eb63c1c79373::t_53ce621c4f54c9 112,116-117,121-134,137,139,141-142,144-154,156-167,169-171,224,355-356
+internal/nodeagent/catalog.go
+  s_44eb63c1c79373::t_11189bb8e65f48 63
+internal/nodeagent/config.go
+  s_44eb63c1c79373::t_7a12206cbda063 234-236
+internal/nodeagent/config_fields.go
+  s_44eb63c1c79373::t_30716b1ed9aba8 44-53,194-195
+internal/nodeagent/placement.go
+  s_44eb63c1c79373::t_4dc008a800265a 587
+internal/nodeagent/probes.go
+  s_44eb63c1c79373::t_8db4206f61c000 71
+internal/server/config.go
+  s_44eb63c1c79373::t_04a08d8947e9bf 54
+internal/server/config_fields.go
+  s_44eb63c1c79373::t_f439b68cfd8e59 92-94
+internal/server/local_sqlite_test.go
+  s_271eed0bfe0e9b::t_1b34f680fb657b 5-6,11,14,87-191
+internal/server/node_explain_observation_test.go
+  s_44eb63c1c79373::t_43e26a6fea21e7 30,48-50,52
+internal/server/nodes.go
+  s_44eb63c1c79373::t_d4c8fd19373b66 63-98,124-125,571
+internal/templatebuild/builder.go
+  s_423b91e4e5615c::t_e2af35708c550c 31-37,93-96,109,143,146,154,157-158,162-165,256
+internal/vmm/firecracker/jail_config.go
+  s_44eb63c1c79373::t_e5d66656e0a1a2 55-63,110,144-146
+internal/vmm/firecracker/jail_config_test.go
+  s_44eb63c1c79373::t_56bed76f7f39ca 128-162
+internal/worker/admission_test.go
+  s_44eb63c1c79373::t_c87d6149fbed9d 37
+internal/worker/resource_observation.go
+  s_44eb63c1c79373::t_ef3f1bf1e52811 18-19,151
+internal/worker/resources_linux.go
+  s_44eb63c1c79373::t_f4c10d1b39100d 125,241-242,245,247-254,257-263,265-267,269,271-272,274-277,280-284,287,290,293-312,581,585
+internal/worker/runtime_cpu.go
+  s_4ae719b2451879::t_8eab5202493462 23-26,48-54
+internal/worker/runtime_cpu_linux_test.go
+  s_44eb63c1c79373::t_2d8aa5c2afb6c7 123-124,134-140,243-321
+internal/worker/runtime_cpu_recovery_linux.go
+  s_44eb63c1c79373::t_e5c9d3333e4a5f 21,28-33,86-87,91-97
+internal/worker/runtime_cpu_recovery_linux_test.go
+  s_44eb63c1c79373::t_84308d7e271313 119-152
+internal/worker/runtime_cpu_recovery_unsupported_test.go
+  s_44eb63c1c79373::t_be81e77afd9a41 15-22
+internal/worker/runtime_cpu_resources.go
+  s_44eb63c1c79373::t_96b67dd8f7fb2f 27-28,30-35,83-84,109-111,448-449,470,528-532,748
+internal/worker/runtime_cpu_resources_accounting_linux_test.go
+  s_44eb63c1c79373::t_d148f257f7d05f 7,10,15-16,26-32,36,48-49,62,88-90,114-280
+internal/worker/runtime_cpu_resources_linux.go
+  s_44eb63c1c79373::t_367d8b15f7326b 19,60,63,68-70
+internal/worker/runtime_cpu_unsupported.go
+  s_44eb63c1c79373::t_29eb422505c30c 31-35,45-48
+operations/systemd/render.py
+  s_44eb63c1c79373::t_1bd580bb9349ab 214
+validation/test_systemd_profile.py
+  s_44eb63c1c79373::t_2e1e9e9d340626 135
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b22f09fbf99f675be472e8aab501fa16ddf30434",
+  "prompts": {},
+  "sessions": {
+    "s_271eed0bfe0e9b": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2b7c1-a173-71e4-ab0b-613d36c4ffae",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_423b91e4e5615c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "9f6752f4-e52e-4041-b510-fec635ebdeb8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_44eb63c1c79373": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "a961c20f-b401-4130-bb27-e3cb4f85b30d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_4ae719b2451879": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2b7c1-a15e-7013-bc95-58fd014df7b3",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

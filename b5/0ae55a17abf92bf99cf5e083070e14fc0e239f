@@ -1,0 +1,19 @@
+docs/operations/troubleshooting.md
+  s_deb394f1426d96::t_f5d946379fe3b2 200
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b50ae55a17abf92bf99cf5e083070e14fc0e239f",
+  "prompts": {},
+  "sessions": {
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

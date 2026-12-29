@@ -1,0 +1,97 @@
+internal/envd/server.go
+  s_eabb1a0331fd75::t_aa2942ecb1e1e3 1-109,113-114,118,124-675
+  s_eabb1a0331fd75::t_01bbfcb1a44af7 110-112,115-117,119-123
+cmd/cellglen-envd/main.go
+  s_eabb1a0331fd75::t_fa28fde679c318 1-125
+internal/envd/filesystem_test.go
+  s_eabb1a0331fd75::t_70d7e0adeec570 1-343
+internal/envd/users.go
+  s_eabb1a0331fd75::t_684ad349445159 1-411
+internal/envd/process.go
+  s_eabb1a0331fd75::t_e7fbf49f05bd9f 223-231,550,648
+  s_eabb1a0331fd75::t_1f5ef4a005db97 1-222,232-549,551-647,649-885,888-890,892-1209
+  s_eabb1a0331fd75::t_8b9e6824df7e10 886-887,891
+cmd/cellglen-envd/main_test.go
+  s_eabb1a0331fd75::t_3427a1ae69ad41 1-94
+internal/envd/metrics.go
+  s_eabb1a0331fd75::t_a38b5fab62c2c4 1-220
+operations/envd-version-contract.md
+  s_eabb1a0331fd75::t_7cbaaac7c475f6 11,14
+internal/envd/pty_linux.go
+  s_eabb1a0331fd75::t_b524692b0fe079 1-66
+validation/e2b-protocol/README.md
+  s_eabb1a0331fd75::t_293f57a45730ab 98-102,187
+internal/envd/storage_bootstrap.go
+  s_eabb1a0331fd75::t_0c15245ee4dbef 1-440
+docs/getting-started/installation.md
+  s_eabb1a0331fd75::t_fa6ee8a696f24c 38,49,239,243,256,291
+internal/envd/protowire.go
+  s_eabb1a0331fd75::t_c43b24c3df3cce 1-242
+validation/sdk-python/test_version_profile.py
+  s_eabb1a0331fd75::t_8f523475a2bd8b 39-41,243-245,247,249-265,268-269,271-274,277,296,303-304,306,309,313
+scripts/install.sh
+  s_eabb1a0331fd75::t_a1e5060a7323ca 213,430-434,450-454
+docs/reference/compatibility.md
+  s_eabb1a0331fd75::t_e011b32e98ad58 46,80
+internal/cli/doctor.go
+  s_eabb1a0331fd75::t_221c3eba31217b 1294,1321,1328
+ROADMAP.md
+  s_eabb1a0331fd75::t_f0cda7a6d0b167 44,110
+internal/envd/proto_types.go
+  s_eabb1a0331fd75::t_bd0d6c597ea469 1-1577
+internal/envd/process_test.go
+  s_eabb1a0331fd75::t_3dc6101dbc15df 1-494
+internal/envd/auth.go
+  s_eabb1a0331fd75::t_1b240ae1a3fe40 1-146
+internal/envd/filesystem.go
+  s_eabb1a0331fd75::t_eb412c2aa1146a 1-999
+scripts/build-release.sh
+  s_eabb1a0331fd75::t_287c52f0965f25 17,149-151,160,163-171
+validation/e2b-protocol/inventory.json
+  s_eabb1a0331fd75::t_2f54a05daa8f37 112,115,118
+scripts/test_packaging.py
+  s_eabb1a0331fd75::t_1ab9079582f35f 42-43,137-138,326-333
+docs/reference/limits.md
+  s_eabb1a0331fd75::t_545500e8b06b99 3
+internal/envd/watch_linux.go
+  s_eabb1a0331fd75::t_c3fab5ef1cda64 1-522
+internal/envd/cgroups.go
+  s_eabb1a0331fd75::t_1455b00e1c291f 1-323
+operations/release-chain-trust.md
+  s_eabb1a0331fd75::t_9b3666b1946ce7 63,121
+validation/sdk-python/README.md
+  s_eabb1a0331fd75::t_bf5c2113e9b248 341-342
+docs/reference/cli.md
+  s_eabb1a0331fd75::t_4f2efea6aa1650 70
+internal/cli/template.go
+  s_eabb1a0331fd75::t_67b009ce53cdcb 34,301
+README.md
+  s_eabb1a0331fd75::t_1791be1781c413 27,72,92
+NOTICE
+  s_eabb1a0331fd75::t_ee2a7604ea6511 23-28,31-34
+docs/guides/templates.md
+  s_eabb1a0331fd75::t_5fb212b0b9180b 25,63
+internal/envd/connect.go
+  s_eabb1a0331fd75::t_35abbe570a2e23 1-336
+internal/envd/server_test.go
+  s_eabb1a0331fd75::t_4ad52a5d4f6254 1-657
+internal/envd/contracts_test.go
+  s_eabb1a0331fd75::t_70d81163621e26 76
+  s_eabb1a0331fd75::t_b69ed94b016866 1-75,77-304
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0356b3ee22e806ac6d02a02ad8de0326e8c241e3",
+  "prompts": {},
+  "sessions": {
+    "s_eabb1a0331fd75": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f29de677-f25a-4ee7-a0cf-7c19f34c2c41",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,68 @@
+internal/worker/staging_native_restart.go
+  s_db3ed4c52bc238::t_99e1b1f4ac5bb2 225-227,236-237,284,357,365
+  s_db3ed4c52bc238::t_ba4123dae895e4 6
+  s_db3ed4c52bc238::t_508f4632fa42a4 238
+  s_db3ed4c52bc238::t_7a8fa7349c2452 281-283
+  s_db3ed4c52bc238::t_fb7dee7cc50c4d 285-286
+  s_db3ed4c52bc238::t_001e44d4336813 355-356
+  s_db3ed4c52bc238::t_47fd094eb0118d 358-360,362-364
+  s_db3ed4c52bc238::t_ba72a85ee29cc3 366-368
+  s_db3ed4c52bc238::t_9486b42756c353 45,277-280,334-336,342,361,369-370,372-376,380-385,390
+internal/worker/staging_native_test.go
+  s_db3ed4c52bc238::t_9de36e5a343491 1613-1764
+  s_db3ed4c52bc238::t_76920945765b02 1765-1767
+  s_db3ed4c52bc238::t_795c9df0271df5 1768-1843
+internal/worker/staging_native.go
+  s_db3ed4c52bc238::t_2994c17aa99e65 361,846,849-857,864,867,879,885-886,890
+  s_db3ed4c52bc238::t_ab2ee23096d199 358-360
+  s_db3ed4c52bc238::t_c0bd069f2fd884 843-845
+  s_db3ed4c52bc238::t_c697e7264e9ab3 847-848
+  s_db3ed4c52bc238::t_0a6d361bb5948a 858-863
+  s_db3ed4c52bc238::t_be8ab7dfa996dd 865-866
+  s_db3ed4c52bc238::t_6e5ac84ba7a7ad 868-870,876-878
+  s_db3ed4c52bc238::t_8d916fa08fac16 880-884
+  s_db3ed4c52bc238::t_b5ac905758f367 887-889
+  s_db3ed4c52bc238::t_2bd03c8333f322 891-892
+  s_db3ed4c52bc238::t_7b8b9463f83966 125,131,136,246,357,838-842,871-875
+internal/worker/native_worker.go
+  s_db3ed4c52bc238::t_663bf04697c86a 107,282-348
+  s_db3ed4c52bc238::t_d472f3321eb74c 65,106,108,278,281,350,354,356-376,378-511
+  s_db3ed4c52bc238::t_2c1610b8eb3c28 64
+  s_db3ed4c52bc238::t_bf290b5f69e657 105
+  s_db3ed4c52bc238::t_9851c87a86f62c 109
+  s_db3ed4c52bc238::t_117baa3919bdc7 275-277
+  s_db3ed4c52bc238::t_f579263182d940 279-280
+  s_db3ed4c52bc238::t_60b0a303178b49 349
+  s_db3ed4c52bc238::t_e58e9b784bc6d4 351-353
+  s_db3ed4c52bc238::t_40d32f8f364045 355
+  s_db3ed4c52bc238::t_52b9242d4c6df1 377
+  s_db3ed4c52bc238::t_f4ab0b215a57cb 188-192,264-274
+internal/worker/staging_native_readonly_test.go
+  s_db3ed4c52bc238::t_ffd14d7c576999 127-187
+  s_db3ed4c52bc238::t_79def1686a9b78 11
+operations/native-physical-fixture-plan.md
+  s_db3ed4c52bc238::t_fd92f7d33be5ff 7,41-55,76-83,110,132
+  s_db3ed4c52bc238::t_005dfd73fca369 133
+internal/worker/native_operation.go
+  s_db3ed4c52bc238::t_638d74d43f0612 117-121
+internal/worker/staging_native_borrow_linux.go
+  s_db3ed4c52bc238::t_90792abf45513b 177-187,282-284,386-392,868-879
+internal/worker/staging_native_roots_linux.go
+  s_db3ed4c52bc238::t_79705d2299e82c 5,39,306-309,851-981
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d4c478dce9b64e9f2171e61a6a4c95582d0dade8",
+  "prompts": {},
+  "sessions": {
+    "s_db3ed4c52bc238": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c90-8366-723b-b4e9-fe07f7f5b432",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

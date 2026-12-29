@@ -1,0 +1,48 @@
+internal/worker/resource_observation_test.go
+  s_59dfff67bc3073::t_bb7cdfc7da8767 533-581
+  s_59dfff67bc3073::t_e41a1191f091c3 583-617
+  s_59dfff67bc3073::t_dc689b95843e74 1-3,7,9-20,23-25,28-36,38-42,47-70,233-234
+  s_59dfff67bc3073::t_9a280c19e0972e 4-6,21-22,27,37,43-46,71-175,177-186,188-196,198-232,235-333,582
+  s_59dfff67bc3073::t_7dafa59a3010ec 26
+  s_59dfff67bc3073::t_682886d2a64363 176,187,197
+  s_59dfff67bc3073::t_b38cbe462fdc57 334-532
+  s_59dfff67bc3073::t_79c6394f2082d4 8
+internal/worker/resource_observation.go
+  s_59dfff67bc3073::t_79ba49530737e6 85,94,97-99,148-150,180
+  s_59dfff67bc3073::t_6935aac40b8504 127-128,131-136
+  s_59dfff67bc3073::t_b4dd3d91fb7fbb 3-7,45-84,86-93,95-96,100-126,129-130,137-147,151-179,181-182
+  s_59dfff67bc3073::t_216958da614f45 1-2,8-44,183
+internal/server/resource_observation_test.go
+  s_0a9554fa6c93f7::t_2d8463117bf4aa 1-36
+internal/server/controller_http_test.go
+  s_0a9554fa6c93f7::t_616c37b3ab87ee 250-252,278
+operations/README.md
+  s_0a9554fa6c93f7::t_3edb5f29635c34 241-268
+internal/worker/resources_linux.go
+  s_59dfff67bc3073::t_0184ce7e750ca4 326-327,330,334-360,381
+  s_59dfff67bc3073::t_89985bf1227a11 428-433,450-455
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "327de67be99e6812f0fd722ecaf2009ad222be55",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_59dfff67bc3073": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16c67-a1f5-7717-8784-c64b9a0d9238",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

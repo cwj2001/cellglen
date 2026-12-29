@@ -1,0 +1,47 @@
+patches/envd-storage-bootstrap.patch
+  s_b01b1ddb9a9c89::t_1a4b5f8ca7171a 115,136,138
+docs/guides/storage.md
+  s_fdb61a8c3594c9::t_4272cb41f738ff 84
+internal/core/model.go
+  s_fdb61a8c3594c9::t_2d0e641a0f16d6 11
+validation/gateway-redundancy/test_core_window.py
+  s_fdb61a8c3594c9::t_aa00b65a908857 337
+validation/gateway-redundancy/test_window_owner.py
+  s_fdb61a8c3594c9::t_b77b476a4acb52 898
+validation/http-publication/test_owner.py
+  s_fdb61a8c3594c9::t_c920bce127f988 94
+validation/qualification/prepare-native.py
+  s_fdb61a8c3594c9::t_03d3859732ba3e 96
+validation/storage-modes/none.mjs
+  s_fdb61a8c3594c9::t_b81eb6cc3d3eb2 53
+cmd/qualification-fixture/certificates.go
+  s_b01b1ddb9a9c89::t_61066415d7bb7e 15-16,42
+cmd/qualification-fixture/readiness.go
+  s_b01b1ddb9a9c89::t_d725adf3e666bc 32
+internal/core/envd.go
+  s_b01b1ddb9a9c89::t_1ecb86cafcaf9a 12-14
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5c8b6f96044f4ff8541b5f1671a2918384ff520e",
+  "prompts": {},
+  "sessions": {
+    "s_b01b1ddb9a9c89": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b781-5205-7226-85ba-7eb6cadb0514",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

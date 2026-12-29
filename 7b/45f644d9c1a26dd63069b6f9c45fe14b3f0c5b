@@ -1,0 +1,27 @@
+operations/acceptance-cells.md
+  s_9b8faa00660180::t_b51d167de83654 28,47-50,57-59,109-112
+  s_9b8faa00660180::t_8cd42d29c6427e 56
+  s_9b8faa00660180::t_2e54d10651a61a 113
+validation/test_acceptance_cell_deployment.py
+  s_9b8faa00660180::t_32e2f033c357ef 602-603,608-614
+validation/acceptance-cells/deployment.py
+  s_9b8faa00660180::t_fb02a5e8553474 167-170
+validation/acceptance-cells/qualify.py
+  s_9b8faa00660180::t_1c55a086f81b41 261
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7b45f644d9c1a26dd63069b6f9c45fe14b3f0c5b",
+  "prompts": {},
+  "sessions": {
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

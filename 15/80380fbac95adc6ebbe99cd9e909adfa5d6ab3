@@ -1,0 +1,80 @@
+internal/server/startup_overflow_test.go
+  s_fdb61a8c3594c9::t_d23abd5eed3d0a 29-36
+  s_fdb61a8c3594c9::t_d5e020dfec25ea 74-100
+  s_0e7224d9a81337::t_da70b224a8b17e 50-73
+  s_0e7224d9a81337::t_7495f44a1cf81c 1-3,7-28,37-39,49
+  s_0e7224d9a81337::t_a35fab4c35016f 4-6,40-48
+internal/nodeagent/placement.go
+  s_0e7224d9a81337::t_ad27a635c1603f 48-56,137-139,314-320,335-336
+  s_0e7224d9a81337::t_050208f068c18a 41-47
+internal/server/execution_capacity.go
+  s_fdb61a8c3594c9::t_91fcc31878458d 207-211
+  s_0e7224d9a81337::t_b54b692fbbef32 190-194
+  s_fdb61a8c3594c9::t_8b00cc255a3f5b 170-173,204
+internal/worker/config_fields.go
+  s_0e7224d9a81337::t_520393f8b3017c 27-42,45
+  s_0e7224d9a81337::t_d4caafca3b791c 43-44,46
+internal/worker/resources.go
+  s_0e7224d9a81337::t_3f10d0cf8489b8 49,55-61,93,154,464-465,468-470,475-480,483-485,496,789,791
+  s_0e7224d9a81337::t_d522beb898028e 92,466
+  s_0e7224d9a81337::t_a04525edb8515b 48
+  s_0e7224d9a81337::t_4d27cf54d470f2 94-96
+  s_0e7224d9a81337::t_73acbea40cd587 153
+  s_0e7224d9a81337::t_ca4888f21e7ce4 155
+  s_0e7224d9a81337::t_a11535379a3d77 463
+  s_0e7224d9a81337::t_206e06112d1122 486-488
+  s_0e7224d9a81337::t_9d7fcce45d7656 495
+  s_0e7224d9a81337::t_96351c54901d9c 497
+  s_0e7224d9a81337::t_f093ebeb70a502 786-788
+  s_0e7224d9a81337::t_9dab1f6033a2a9 790
+  s_0e7224d9a81337::t_36182dc4f1757d 792-794
+  s_0e7224d9a81337::t_385913342cf849 97-103,357-359,489-492,521-527,556-557,795-797,820,830
+internal/worker/startup_overflow_test.go
+  s_0e7224d9a81337::t_9a885f3f5d9c58 1-91
+  s_0e7224d9a81337::t_4112023840a271 92-138
+  s_0e7224d9a81337::t_577a4726b5f923 139-145
+internal/server/execution_capacity_test.go
+  s_0e7224d9a81337::t_b8256e9307116e 219-220
+  s_fdb61a8c3594c9::t_8a273b3586574b 36-37
+docs/reference/configuration.md
+  s_fdb61a8c3594c9::t_5f931f6c8e283e 302-304
+  s_0e7224d9a81337::t_7ed9851e48e031 268-301,305-306
+internal/worker/fc_startup_test.go
+  s_0e7224d9a81337::t_af19dc70f87294 78-96
+internal/worker/runtime_cpu_resources_linux_test.go
+  s_0e7224d9a81337::t_3ff8b3d96f0cb0 46
+internal/nodeagent/startup_overflow_test.go
+  s_0e7224d9a81337::t_b4e047976a2997 1-5,7-24,65
+  s_0e7224d9a81337::t_651e9f386041bd 6,25-64,67
+  s_0e7224d9a81337::t_6a3ef6999e0bdd 66,68-79
+internal/nodeagent/placement_observation_test.go
+  s_fdb61a8c3594c9::t_3189a2e199e13b 169-170
+internal/worker/resource_observation_test.go
+  s_fdb61a8c3594c9::t_a07e29d6a4b3b0 57,79
+internal/worker/resources_admission_test.go
+  s_0e7224d9a81337::t_28a4e4053107a3 293,451
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1580380fbac95adc6ebbe99cd9e909adfa5d6ab3",
+  "prompts": {},
+  "sessions": {
+    "s_0e7224d9a81337": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bfff-3a64-7411-b0c5-efc4949903e0",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_fdb61a8c3594c9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b728-5d42-70c7-adcc-f400e6659f54",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

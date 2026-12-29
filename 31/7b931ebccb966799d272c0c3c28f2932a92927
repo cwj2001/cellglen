@@ -1,0 +1,24 @@
+internal/nodeagent/window_proof.go
+  s_732e17047ccc19::t_af6986687e37dd 91-94,98,105
+internal/nodeagent/window_history_test.go
+  s_732e17047ccc19::t_07fbdc02169f7a 1-11,13-38,49-61,63-73,113-115
+  s_732e17047ccc19::t_d87599b6eae3e3 39-40
+  s_732e17047ccc19::t_746012a1da9108 12,41-48,62
+  s_732e17047ccc19::t_a6112cd51426fe 74-112
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "317b931ebccb966799d272c0c3c28f2932a92927",
+  "prompts": {},
+  "sessions": {
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

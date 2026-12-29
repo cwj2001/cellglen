@@ -1,0 +1,23 @@
+cmd/vmm-helper/domain_lease.go
+  s_a82cc4fa301e93::t_3ccaec9f8482c7 1-447
+cmd/vmm-helper/main.go
+  s_a82cc4fa301e93::t_eb69ace287bb78 350
+cmd/vmm-helper/network_policy.go
+  s_a82cc4fa301e93::t_3eef094f4e0e03 4,21,323,331-560,573,575-586,598,674
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3434ad638e50ddf20a24a7e457d581bde5440fea",
+  "prompts": {},
+  "sessions": {
+    "s_a82cc4fa301e93": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a23a0d-ed82-7478-9db7-1e533c978998",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

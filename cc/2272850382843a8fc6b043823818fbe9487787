@@ -1,0 +1,36 @@
+validation/test_merge_gate.py
+  s_360fbcc44c21a6::t_034a7881ddd19f 65-87,121-149
+  s_360fbcc44c21a6::t_b513ec5ca30b44 150
+SANDBOX_PLAN.md
+  s_732e17047ccc19::t_af3a75fb5e2285 3793-3794,3815,3834,3839,3852,3867-3869,3874-3875,3878,3881,3900-3915
+operations/README.md
+  s_732e17047ccc19::t_0dfcc440da33aa 243-245
+scripts/merge-gate.sh
+  s_360fbcc44c21a6::t_954fe80c3d7e21 16-17
+validation/merge_gate.py
+  s_360fbcc44c21a6::t_dd66d63a59ff09 20-22
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cc2272850382843a8fc6b043823818fbe9487787",
+  "prompts": {},
+  "sessions": {
+    "s_360fbcc44c21a6": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e25-5dee-75cd-9cef-a31a822e039f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

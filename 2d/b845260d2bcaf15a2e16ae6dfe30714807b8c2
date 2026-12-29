@@ -1,0 +1,146 @@
+internal/nodeagent/diagnostics_backlog.go
+  s_f34b54197e3fcb::t_1020b7458eddba 1-156
+internal/server/diagnostics.go
+  s_4721994ba6dc1e::t_a18dc96d86fac5 167
+  s_4721994ba6dc1e::t_519bef8257b86f 46
+  s_4721994ba6dc1e::t_9a25c7c0f943a5 27,56,61,80
+  s_4721994ba6dc1e::t_86d55534f5c639 1-6,8-10,12-26,28-45,47-50,52-55,57-60,62-79,81-142,148-166,168-197,200
+  s_4721994ba6dc1e::t_49f1c3a49602be 7,198-199
+  s_4721994ba6dc1e::t_924cdc05d3ff31 11,51
+  s_4721994ba6dc1e::t_bc617c0d3ed8ad 143-147
+internal/imagedeploy/diagnostics.go
+  s_4721994ba6dc1e::t_f2eacc37f26d6f 11,50-51,60-61
+  s_4721994ba6dc1e::t_0384b71bd981c3 56-57
+  s_4721994ba6dc1e::t_7f2ab23a2b9c59 1-8,10,12-48,52-54,62-80
+  s_4721994ba6dc1e::t_471e9cebc33f16 58-59
+  s_4721994ba6dc1e::t_d9343b594ff740 9,49,55
+internal/nodeagent/diagnostic_validation.go
+  s_f34b54197e3fcb::t_185c703e98b7aa 1-170
+  s_f34b54197e3fcb::t_708be765976dab 171-173
+  s_f34b54197e3fcb::t_e8b3fdddbadc36 174-263
+internal/worker/resource_diagnostics_test.go
+  s_f34b54197e3fcb::t_bba9ad2c8101f6 1-185
+  s_f34b54197e3fcb::t_d33b34b0190f28 186-188
+internal/nodeagent/diagnostics_backlog_test.go
+  s_f34b54197e3fcb::t_5dec70e7bc47e0 1-225
+internal/server/execution.go
+  s_4721994ba6dc1e::t_da8e67a1268152 232
+internal/imagedeploy/diagnostics_test.go
+  s_4721994ba6dc1e::t_d17e5a48eca144 51-53,108,184-186
+  s_4721994ba6dc1e::t_4272de36b8610b 168-183,187-210
+  s_4721994ba6dc1e::t_0709fc87e6e465 1-50,54-107,109-125,127-138,140-167
+  s_4721994ba6dc1e::t_80ac0328baebff 126,139
+  s_4721994ba6dc1e::t_d35befe0525a1e 211-213
+internal/server/diagnostics_test.go
+  s_4721994ba6dc1e::t_575079dc28c8a6 1-4,6,8-11,14-21,24,26-37,39-60,66-234,236-242,246-302,305-312,322-331,333-340,433,676
+  s_4721994ba6dc1e::t_2a9fd8173be31c 25,434-468,470,473,475,500-501,503-512,675
+  s_4721994ba6dc1e::t_10dec5303ee44c 474,476-498,502
+  s_4721994ba6dc1e::t_77010998e9d70b 499,758,762
+  s_4721994ba6dc1e::t_738360676d810f 235,243-245,469,471-472
+  s_4721994ba6dc1e::t_e3fba78151dbc5 5,7,12-13,22-23,313-321,341-422,429-432
+  s_4721994ba6dc1e::t_ba74cd44a8133c 426,428,677-757,759-761,763-834
+  s_4721994ba6dc1e::t_3afce97b282dec 303-304,332
+  s_4721994ba6dc1e::t_14be4554ada46e 38,61-65,513-674
+  s_4721994ba6dc1e::t_8412328c1e2c37 423-425
+  s_4721994ba6dc1e::t_87a0b7fbeb425d 427
+internal/diagnostics/model.go
+  s_732e17047ccc19::t_0f711aeb353d38 59
+  s_732e17047ccc19::t_471fc78bcd24a4 1-58,60-73,90-98,100-120
+  s_732e17047ccc19::t_3e11e4d1cf916a 74-89,99
+internal/nodeagent/client.go
+  s_f34b54197e3fcb::t_823e460ebce1b2 12,62-67,93,97-102,106-109,112,115,118-126,133,135
+  s_f34b54197e3fcb::t_4dee28ed317dac 127-132
+  s_f34b54197e3fcb::t_cb1462421d8d22 134
+  s_f34b54197e3fcb::t_8b9f5b08d7dda7 136
+internal/worker/resource_diagnostics.go
+  s_f34b54197e3fcb::t_a3d922140d54c1 1-69
+  s_f34b54197e3fcb::t_dbdefc859d049f 70-72
+internal/server/server.go
+  s_4721994ba6dc1e::t_e295d8202e4188 47,160
+  s_4721994ba6dc1e::t_3afa44388edb93 44-46
+  s_732e17047ccc19::t_8b63d09cd150dd 41-43
+internal/nodeagent/checkpoint_schema.go
+  s_f34b54197e3fcb::t_5980a633e8da69 27-28
+  s_f34b54197e3fcb::t_3f4f3b6b8c8e33 24-26
+  s_f34b54197e3fcb::t_9b0832b12d8c8d 29-31
+  s_1e1327e6e5fb99::t_3f81ee4d62b46c 22-23,32-39,87-91
+internal/server/nodes.go
+  s_4721994ba6dc1e::t_ce7f1c5a2a8089 312-313,316,318,323,329,333
+internal/nodeagent/diagnostics_test.go
+  s_f34b54197e3fcb::t_89af200f47634d 1-507
+  s_f34b54197e3fcb::t_5b68e8c089c281 508-510
+  s_732e17047ccc19::t_f76ec52cc544bf 511-550
+internal/nodeagent/diagnostics.go
+  s_f34b54197e3fcb::t_8e64cbee1bda35 1-7,9-64,66-68,70-95,97-98,100-111,115-131,135-155,157-171,173,177-252,256-305,308-330,332-356
+  s_f34b54197e3fcb::t_7f4122c49c9c31 112-114,132-134,174-176
+  s_f34b54197e3fcb::t_42da517ed5bab7 8
+  s_f34b54197e3fcb::t_c58088a77929d7 65
+  s_f34b54197e3fcb::t_fee10c4fbcd26b 69
+  s_f34b54197e3fcb::t_0c59439bab48dd 96
+  s_f34b54197e3fcb::t_cf6af197468a75 99
+  s_f34b54197e3fcb::t_aaeda3c60ffdea 156
+  s_f34b54197e3fcb::t_135dcc96e3649c 172
+  s_f34b54197e3fcb::t_8ceb410531029f 253-255
+  s_f34b54197e3fcb::t_0ad8bb0f1911be 306-307
+  s_f34b54197e3fcb::t_07f37c91e7ab93 331
+  s_f34b54197e3fcb::t_9f4d1d73b78248 357-359
+  s_4721994ba6dc1e::t_930a0f2ee9ea99 360-367
+internal/nodeagent/diagnostic_validation_test.go
+  s_f34b54197e3fcb::t_97b2ef31350a22 1-140
+  s_f34b54197e3fcb::t_bc18c247641e0e 141-143
+  s_1e1327e6e5fb99::t_ee9010f5fa7061 144-192
+internal/nodeagent/agent.go
+  s_f34b54197e3fcb::t_a6ec1edb3fbaa7 55-56,170-171,269-277,295-317,324-326
+internal/nodeagent/catalog.go
+  s_f34b54197e3fcb::t_bb3b13dd96e4fe 24
+internal/nodeagent/checkpoint_schema_test.go
+  s_f34b54197e3fcb::t_0d31894b6805d0 125-185
+internal/nodeagent/data.go
+  s_f34b54197e3fcb::t_3d3e9839e436b4 24-31
+internal/nodeagent/journal.go
+  s_4721994ba6dc1e::t_21d7ce30be31f4 135-140
+internal/nodeagent/service.go
+  s_732e17047ccc19::t_96e773f774b3c2 9,44,67-72
+internal/nodeagent/wire.go
+  s_732e17047ccc19::t_ef0c1f12864554 8,75,79-81,89-90,147
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2db845260d2bcaf15a2e16ae6dfe30714807b8c2",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_4721994ba6dc1e": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15fa1-6c6d-722d-8aff-2d98e51efe2c",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_f34b54197e3fcb": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15fa1-6c36-70dd-b277-7f77dc9377f6",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

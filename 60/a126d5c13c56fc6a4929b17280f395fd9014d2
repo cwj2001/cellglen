@@ -1,0 +1,89 @@
+internal/worker/lifecycle.go
+  s_12d235ade13ee4::t_55826f46f0db1c 189-190,193-194,197-206,210-217
+SANDBOX_PLAN.md
+  s_0a9554fa6c93f7::t_fb9865c3002cf6 1480-1512,1515-1547
+  s_0a9554fa6c93f7::t_aa0a7b98a3fc8a 1513-1514
+scripts/generate-envd-bindings.sh
+  s_12d235ade13ee4::t_f97d61be6afbbc 40
+  s_12d235ade13ee4::t_09b01e8de287a9 1-19,21-39
+  s_12d235ade13ee4::t_d087d486da1005 20
+internal/envdrpc/LICENSE
+  s_12d235ade13ee4::t_3fc567d9c00d4d 1-201
+internal/envdrpc/process/processconnect/process.connect.go
+  s_12d235ade13ee4::t_06141279e48427 1-310
+scripts/build-envd-rotation.sh
+  s_541879605b9a69::t_75375bb09f5f1c 5,9,16,26-38,42,51-55
+scripts/prepare-sdk-s3-template.py
+  s_12d235ade13ee4::t_d237974cccc15f 299-301,330
+  s_12d235ade13ee4::t_971fc59a378a46 320
+  s_12d235ade13ee4::t_41b2e7443dfb39 23
+  s_12d235ade13ee4::t_3c7f5c071bb7f9 317-319
+  s_12d235ade13ee4::t_2510bbf40ffaca 315-316
+.gitattributes
+  s_0a9554fa6c93f7::t_9648806d47f9ee 1-3
+internal/envdrpc/filesystem/filesystemconnect/filesystem.connect.go
+  s_12d235ade13ee4::t_06141279e48427 1-337
+internal/worker/bootstrap.go
+  s_12d235ade13ee4::t_b4f550c2ac9f12 1-27,49-83,85-91,93-100,102-199,208-218,220,223-249,251-262
+  s_12d235ade13ee4::t_d7031eb75ebc08 200-203,205-207,221
+  s_12d235ade13ee4::t_bc76a7a353a33a 204
+  s_12d235ade13ee4::t_bfb7aff126b153 222
+  s_12d235ade13ee4::t_d05cf777c26acf 28-48,84,219
+  s_12d235ade13ee4::t_c25e4cef938f87 92,101
+  s_12d235ade13ee4::t_2575acb5cda267 250
+internal/worker/bootstrap_test.go
+  s_12d235ade13ee4::t_80f51c0f05a86d 313-314
+  s_12d235ade13ee4::t_8d48d961eb1c7f 6,126-148,152,156-177,181,185-194
+  s_12d235ade13ee4::t_44790b20bb61a6 4,12,195-304
+  s_12d235ade13ee4::t_2eef3a054446f9 82-84,88-102,106-109,113,117-118,125,305-306
+  s_12d235ade13ee4::t_279b9e8070e040 307-312,315-353
+  s_12d235ade13ee4::t_5eeb6f5a30852f 1-3,5,7-11,13-24,26-53,57,61-62,66-67,72-81
+  s_12d235ade13ee4::t_bfb7aff126b153 25,54-56,58-60,63-65,68-71,85-87,103-105,110-112,114-116,119-124,149-151,153-155,178-180,182-184
+internal/worker/storage.go
+  s_12d235ade13ee4::t_32e6f19e74eed9 189
+  s_12d235ade13ee4::t_0ef7057fad5a94 201
+  s_12d235ade13ee4::t_742839035fc896 119,126,135,145,156,161,166,183
+  s_12d235ade13ee4::t_ed01081494af43 186-187
+go.sum
+  s_12d235ade13ee4::t_ceb18c210d0085 1-2,108-109
+internal/envdrpc/filesystem/filesystem.pb.go
+  s_12d235ade13ee4::t_36eb8d6979fb77 1-1944
+internal/envdrpc/process/process.pb.go
+  s_12d235ade13ee4::t_c214c2a3e0b40d 1-2488
+go.mod
+  s_12d235ade13ee4::t_273a5aff885c70 6,10
+patches/envd-process-clean-env.patch
+  s_541879605b9a69::t_be3e4c2d05413f 1-1162
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "66e4115f353dfc893d2b093a8e1d18d837d4de2e",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    },
+    "s_12d235ade13ee4": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13f24-ecb1-7151-894c-6f2cb19f35ee",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    },
+    "s_541879605b9a69": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13f24-ec80-769d-b5ab-412b847952d6",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}

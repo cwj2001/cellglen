@@ -1,0 +1,16 @@
+internal/egressdns/listener_linux.go
+  h_80542e13e8372a 1-425
+internal/egressdns/listener_test.go
+  h_80542e13e8372a 1-375
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ea266df33b2867d3505fcb7d3cac0812baf12d8a",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,40 @@
+internal/cli/service.go
+  s_e6f2c3b0f119e2::t_ba65c3e3c0be88 90,101,334
+internal/cli/cluster_test.go
+  s_e6f2c3b0f119e2::t_4d471e2c226d9e 107,582,593-618,743-745,747-755,757-838
+internal/cli/service_test.go
+  s_e6f2c3b0f119e2::t_347f5656a38b17 16,18,30-35,196-208
+  s_e6f2c3b0f119e2::t_0ba3a7b25b4a3e 209
+internal/cli/ops_host_test.go
+  s_e6f2c3b0f119e2::t_33c28632cf2ae4 842-847,959-989,997-1005
+  s_634dd0012a9765::t_6d3678ca5fc82f 1006
+internal/cli/cluster.go
+  s_e6f2c3b0f119e2::t_3445d0dc1682d8 2103-2125,2141-2146,2149-2233,2235-2239,2340-2348,2356-2361,2363,2366-2370,2401-2407,2412
+  s_e6f2c3b0f119e2::t_29c76351f0d935 2126-2140
+internal/cli/doctor.go
+  s_e6f2c3b0f119e2::t_d7d6de275a15fe 26,101,126-129,358,369,380,386-390,392,582-599,718-728
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ccf6e86cd7e26628bfb7a02e100b9c1a64950c78",
+  "prompts": {},
+  "sessions": {
+    "s_634dd0012a9765": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f4a94a0d-10be-4f13-b84f-3e0490deb592",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_e6f2c3b0f119e2": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "63fc7bd9-4264-4a1f-bd27-a5efc4e03bc4",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
