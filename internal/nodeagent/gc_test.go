@@ -12,6 +12,16 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
+func TestTerminalRetentionCoversReplayWindow(t *testing.T) {
+	var a Agent
+	for _, op := range []time.Duration{time.Minute, 40 * time.Minute} {
+		a.cfg.Worker.OperationTimeoutSeconds = int(op / time.Second)
+		if got, want := a.terminalRetentionWindow(), max(time.Hour, 2*op)+5*time.Minute; got != want {
+			t.Fatalf("operation timeout %v: retention %v, want %v", op, got, want)
+		}
+	}
+}
+
 func TestPruneTerminalEntitiesReclaimsRowsAndWitnesses(t *testing.T) {
 	r, err := worker.NewNodeResources(worker.NodeResourceConfig{
 		StateDir:        filepath.Join(t.TempDir(), "resources"),

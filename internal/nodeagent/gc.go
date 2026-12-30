@@ -14,8 +14,8 @@ import (
 
 const (
 	// Keep operation results and binding tombstones beyond the controller's
-	// ten-minute keyed-create replay window, including lost replies.
-	defaultTerminalRetention      = 15 * time.Minute
+	// bound idempotency window, including lost replies.
+	defaultTerminalRetention      = 65 * time.Minute
 	defaultAbandonedStartingGrace = 2 * time.Minute
 	terminalPruneInterval         = 10 * time.Second
 	terminalPruneScanLimit        = 4096
@@ -39,7 +39,7 @@ func (a *Agent) terminalRetentionWindow() time.Duration {
 	if a.terminalRetention > 0 {
 		return a.terminalRetention
 	}
-	return defaultTerminalRetention
+	return max(defaultTerminalRetention, 2*time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second+5*time.Minute)
 }
 
 func (a *Agent) abandonedStartingGraceWindow() time.Duration {

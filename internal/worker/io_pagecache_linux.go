@@ -14,6 +14,7 @@ import (
 
 type PageCacheIsolatorOptions struct {
 	ChunkBytes         int64 // Zero selects 4 MiB. Round up to at least one page.
+	MinDropBytes       int64 // Defer writer hints until this many bytes have been written.
 	SharedReadOnlyBase bool
 	Disabled           bool
 }
@@ -36,12 +37,13 @@ type StreamPageCacheIsolator struct {
 	reader bool
 	stats  PageCacheStats
 
-	raw     syscall.RawConn // nil once hints are disabled or unsupported
-	windows func(uintptr)
-	chunk   int64
-	start   int64
-	mark    int64 // end of the last whole chunk
-	end     int64
+	raw          syscall.RawConn // nil once hints are disabled or unsupported
+	windows      func(uintptr)
+	chunk        int64
+	minDropBytes int64
+	start        int64
+	mark         int64 // end of the last whole chunk
+	end          int64
 }
 
 func NewPageCacheDropWriter(f *os.File, opts PageCacheIsolatorOptions) (*StreamPageCacheIsolator, error) {
@@ -85,6 +87,7 @@ func newPageCacheIsolator(f *os.File, opts PageCacheIsolatorOptions, reader bool
 		}))
 	} else {
 		s.windows = s.writeWindows
+		s.minDropBytes = opts.MinDropBytes
 	}
 	return s, nil
 }
@@ -118,7 +121,7 @@ func (s *StreamPageCacheIsolator) transfer(p []byte, read bool) (int, error) {
 	}
 	if s.raw != nil && n > 0 {
 		s.end += min(int64(n), math.MaxInt64-s.end)
-		if s.end-s.mark >= s.chunk {
+		if s.end-s.mark >= s.chunk && s.end-s.start >= s.minDropBytes {
 			s.hintOK(s.raw.Control(s.windows))
 		}
 	}
@@ -214,7 +217,7 @@ func (s *StreamPageCacheIsolator) finish(fd uintptr) {
 func (s *StreamPageCacheIsolator) Finish() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.raw != nil && s.end > s.start {
+	if s.raw != nil && s.end > s.start && s.end-s.start >= s.minDropBytes {
 		s.hintOK(s.raw.Control(s.finish))
 	}
 	s.file, s.raw, s.windows = nil, nil, nil

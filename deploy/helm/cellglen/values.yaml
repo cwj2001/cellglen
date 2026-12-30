@@ -812,7 +812,7 @@ nodeAgent:
     # Optional multi-template catalog (replaces templateDir).
     templates: []
     baseStoreDir: ""
-    memBackend: auto  # file, uffd or auto; no environment override
+    memBackend: auto  # file, uffd, hybrid or auto; no environment override
     uffdHotset: null    # omit for the runtime default (enabled); false disables
     balloon: null  # {amount_mib: 0, deflate_on_oom: true, stats_polling_interval_s: 5}
     sharedFS:

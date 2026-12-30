@@ -215,12 +215,13 @@ func TestBrokeredPublicationRejectsWrongChunkSize(t *testing.T) {
 
 type oversizedManifestClient struct {
 	*MemoryObjectClient
-	size int64
-	body *strings.Reader
+	candidate string
+	size      int64
+	body      *strings.Reader
 }
 
 func (c *oversizedManifestClient) GetObject(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
-	if strings.Contains(key, "/manifests/") {
+	if key == c.candidate {
 		c.body = strings.NewReader("must not be read")
 		return io.NopCloser(c.body), ObjectInfo{Key: key, Size: c.size}, nil
 	}
@@ -235,8 +236,8 @@ func TestBrokeredPublicationBoundsManifest(t *testing.T) {
 		maxBytes int64
 	}{
 		{"small", openTestSQLite, 4, mib},
-		{"1TiB", openTestSQLite, 1 << 20, 32 * mib},
-		{"1TiB-postgres", openTestPostgres, 1 << 20, 32 * mib},
+		{"1TiB", openTestSQLite, 1 << 20, objectSweepMaxManifest},
+		{"1TiB-postgres", openTestPostgres, 1 << 20, objectSweepMaxManifest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -251,17 +252,19 @@ func TestBrokeredPublicationBoundsManifest(t *testing.T) {
 			d, err := NewObjectStoreDriver(ObjectStoreDriverConfig{Client: client, ChunkSize: 4096})
 			requireOK(t, err)
 			m, _ := testManager(t, store, d)
-			parent := VolumeHead{Version: 1, VolumeID: v.ID, Generation: 1, SizeBytes: v.SizeMiB * mib,
-				ManifestKey: manifestKey(d.prefix(v.ID), 0, 1), ManifestSHA256: shaHex(nil), ImageSHA256: shaHex(nil)}
-			requireOK(t, d.putHead(ctx, parent, ""))
+			parent := layoutFixture(t, d, VolumeManifest{Version: 1, VolumeID: v.ID, Generation: 1, SizeBytes: v.SizeMiB * mib,
+				ChunkSize: d.cfg.ChunkSize, ImageSHA256: shaHex(nil), CreatedAt: v.CreatedAt})
+			requireOK(t, d.putManifest(ctx, parent, false))
+			requireOK(t, d.putHead(ctx, parent.head, ""))
 			_, etag, err := d.readHead(ctx, v.ID)
 			requireOK(t, err)
+			client.candidate = manifestKey(d.prefix(v.ID), a.FenceToken, parent.head.Generation+1)
 			err = m.PublishHead(ctx, a.NodeID, v.ID, a.SandboxID, a.FenceToken, HeadPublication{
-				ExpectedHeadETag: etag, BaseGeneration: parent.Generation, ManifestSHA256: shaHex(nil), ImageSHA256: parent.ImageSHA256,
+				ExpectedHeadETag: etag, BaseGeneration: parent.head.Generation, ManifestSHA256: shaHex(nil), ImageSHA256: parent.head.ImageSHA256,
 			})
 			requireError(t, err, ErrCorrupt)
 			if client.body == nil || int64(client.body.Len()) != client.body.Size() {
-				t.Fatal("broker did not reject the oversized manifest at the GET headers")
+				t.Fatalf("broker did not reject candidate %q at the GET headers", client.candidate)
 			}
 			_, current, err := d.readHead(ctx, v.ID)
 			requireOK(t, err)

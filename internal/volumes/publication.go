@@ -51,6 +51,10 @@ func (m *Manager) PublishHead(ctx context.Context, node, id, sandbox string, tok
 		if parent.SizeBytes != v.SizeMiB*mib {
 			return ErrCorrupt
 		}
+		parentManifest, err := d.readManifest(ctx, parent)
+		if err != nil {
+			return err
+		}
 		head := VolumeHead{
 			Version: 1, VolumeID: id, FenceToken: token, Generation: parent.Generation + 1,
 			ManifestKey: manifestKey(d.prefix(id), token, parent.Generation+1), ManifestSHA256: p.ManifestSHA256,
@@ -60,7 +64,9 @@ func (m *Manager) PublishHead(ctx context.Context, node, id, sandbox string, tok
 		if err != nil {
 			return err
 		}
-		if manifest.ChunkSize != d.cfg.ChunkSize || manifest.ParentManifestKey != parent.ManifestKey || manifest.CreatedAt.IsZero() {
+		sameChunkSize := manifest.ChunkSize == parentManifest.ChunkSize
+		promoted := d.autoChunkSize && manifest.ChunkSize == defaultObjectChunkSize(parent.SizeBytes) && manifest.ChunkSize > parentManifest.ChunkSize
+		if (!sameChunkSize && !promoted) || manifest.ParentManifestKey != parent.ManifestKey || manifest.CreatedAt.IsZero() {
 			return ErrCorrupt
 		}
 		head.UpdatedAt = manifest.CreatedAt

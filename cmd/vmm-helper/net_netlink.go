@@ -248,21 +248,17 @@ func (c *routeConn) addRoute(index uint32, dst netip.Prefix, via netip.Addr) err
 	return c.request(unix.RTM_NEWROUTE, routeCreate, msg, attrs)
 }
 
-func (h *authority) createHostVethNative(n int, host string) (err error) {
+func (h *authority) createHostVethNative(n int, host string) (slotNetCreation, error) {
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
-		return err
+		return slotNetCreation{}, err
 	}
 	name := namespace(n)
-	if err = createNetNSNative(name); err != nil {
-		return err
+	if err := createNetNSNative(name); err != nil {
+		return slotNetCreation{}, err
 	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, deleteNetNSNative(name))
-		}
-	}()
-	return h.withHostIFLock(unix.LOCK_EX, func() error {
+	created := slotNetCreation{netns: true}
+	err = h.withHostIFLock(unix.LOCK_EX, func() error {
 		ns, err := absolute(netnsDir+"/"+name, unix.O_RDONLY)
 		if err != nil {
 			return err
@@ -277,6 +273,7 @@ func (h *authority) createHostVethNative(n int, host string) (err error) {
 		if err := c.addVeth(link, int(ns.Fd())); err != nil {
 			return err
 		}
+		created.veth = true
 		index, err := interfaceIndex(link)
 		if err != nil {
 			return err
@@ -286,6 +283,7 @@ func (h *authority) createHostVethNative(n int, host string) (err error) {
 		}
 		return c.up(index)
 	})
+	return created, err
 }
 
 func deleteLinkNative(name string) error {

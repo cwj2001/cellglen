@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -23,6 +22,7 @@ const (
 	defaultTeardownQueue      = 256
 	defaultWarmRefillInterval = time.Second
 	defaultWarmQuietWindow    = 250 * time.Millisecond
+	defaultWarmCloseWorkers   = 16
 	warmPoolEnvVar            = "CELLGLEN_VMM_HELPER_WARM_POOL"
 )
 
@@ -544,21 +544,47 @@ func (p *netnsPool) Close() {
 		// Snapshot keys only: an up already holding a slot lock must still
 		// be able to claim its entry before we acquire that same lock.
 		p.mu.Lock()
-		slots := slices.Sorted(maps.Keys(p.warm))
+		slots := make([]int, 0, len(p.warm))
+		for n := range p.warm {
+			slots = append(slots, n)
+		}
 		p.mu.Unlock()
-		for _, n := range slots {
-			unlock, err := p.h.lockSlot(n)
-			entry, ok := p.Claim(n)
-			if err != nil {
-				continue
+		switch len(slots) {
+		case 0:
+			return
+		case 1:
+			p.closeSlot(slots[0])
+		default:
+			var workers sync.WaitGroup
+			jobs := make(chan int)
+			for range min(defaultWarmCloseWorkers, len(slots)) {
+				workers.Go(func() {
+					for n := range jobs {
+						p.closeSlot(n)
+					}
+				})
 			}
-			if ok && p.h.slotStateAbsent(n) {
-				dev, ino, err := p.h.netnsIdentity(n)
-				if err == nil && dev == entry.nsDev && ino == entry.nsIno {
-					_ = p.h.destroySlotNet(n)
-				}
+			for _, n := range slots {
+				jobs <- n
 			}
-			unlock()
+			close(jobs)
+			workers.Wait()
 		}
 	})
+}
+
+func (p *netnsPool) closeSlot(n int) {
+	unlock, err := p.h.lockSlot(n)
+	entry, ok := p.Claim(n)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	if !ok || !p.h.slotStateAbsent(n) {
+		return
+	}
+	dev, ino, err := p.h.netnsIdentity(n)
+	if err == nil && ino != 0 && dev == entry.nsDev && ino == entry.nsIno {
+		_ = p.h.destroySlotNet(n)
+	}
 }

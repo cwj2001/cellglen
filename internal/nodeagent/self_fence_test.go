@@ -765,7 +765,7 @@ func TestRemovalSettlesPendingSibling(t *testing.T) {
 					t.Fatalf("expected two successful removal outcomes, got %d", done)
 				}
 				a.mu.Lock()
-				a.terminalSeen = map[string]time.Time{i.ID: a.wallTime().Add(-time.Hour)}
+				a.terminalSeen = map[string]time.Time{i.ID: a.wallTime().Add(-a.terminalRetentionWindow() - time.Minute)}
 				a.mu.Unlock()
 				if a.pruneTerminalEntities() != 1 {
 					t.Fatal("pending sibling blocked GC")

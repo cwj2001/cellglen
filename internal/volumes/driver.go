@@ -68,6 +68,7 @@ type workingImage struct {
 	objectRef             ObjectManifestRef
 	chunks                map[string]ChunkDescriptor // verified descriptors by raw digest
 	pending               *objectPublication
+	recovered             bool
 	localCommitGeneration uint64
 	committed             bool
 }

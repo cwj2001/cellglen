@@ -40,6 +40,10 @@ type objectPager interface {
 	ListObjectsPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error)
 }
 
+type objectBatchDeleter interface {
+	DeleteObjects(ctx context.Context, keys []string) error
+}
+
 func (c *MemoryObjectClient) ListObjectsPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

@@ -67,7 +67,7 @@ func TestFCTemplateHotSetRestore(t *testing.T) {
 	fcMust(t, os.WriteFile(input.State, []byte("state"), 0600))
 	time.Sleep(time.Until(fcTemplateSettledAt(t, input.Mem)))
 	disk := filepath.Join(f.vmDir("guest"), "rootfs.ext4")
-	_, _, err := f.restoreWithUFFD(t.Context(), "guest", input, disk, fcNetwork{TapName: "tap0"}, RuntimeCPUPlacement{}, nil, nil)
+	_, _, err := f.restoreWithUFFD(t.Context(), "guest", input, disk, fcNetwork{TapName: "tap0"}, RuntimeCPUPlacement{}, true, nil, nil)
 	fcMust(t, err)
 	fcTriggerUFFDRead(t, d)
 	fcNodeTemplateHotSets.wg.Wait()

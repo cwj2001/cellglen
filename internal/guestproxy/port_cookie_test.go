@@ -69,6 +69,47 @@ func TestScopedPortCookieSelection(t *testing.T) {
 	}
 }
 
+func TestScopedPortCookieIngressOrigin(t *testing.T) {
+	const origin = "https://8080-sandbox.apps.example.com"
+	const sibling = "https://8080-other.apps.example.com"
+	opts := InspectOptions{SandboxDomain: "apps.example.com", AllowScopedPortCookie: true, AllowPublicAppHeader: true}
+	for _, tc := range []struct {
+		method string
+		header http.Header
+		allow  bool
+	}{
+		{"GET", http.Header{"Origin": {sibling}}, true},
+		{"HEAD", nil, true},
+		{"OPTIONS", nil, true},
+		{"POST", http.Header{"Origin": {origin}}, true},
+		{"POST", http.Header{"Origin": {sibling}, "Sec-Fetch-Site": {"same-origin"}}, false},
+		{"POST", http.Header{"Origin": {origin + ":8443"}}, false},
+		{"POST", http.Header{"Origin": {"http://8080-sandbox.apps.example.com"}}, false},
+		{"POST", http.Header{"Origin": {""}, "Sec-Fetch-Site": {"none"}}, false},
+		{"POST", http.Header{"Origin": {origin, origin}}, false},
+		{"POST", http.Header{"Origin": {origin}, "Connection": {"keep-alive, Origin"}}, false},
+		{"POST", nil, false},
+		{"PUT", http.Header{"Sec-Fetch-Site": {"same-origin"}}, true},
+		{"PATCH", http.Header{"Sec-Fetch-Site": {"none"}}, true},
+		{"DELETE", http.Header{"Sec-Fetch-Site": {"same-site"}}, false},
+		{"DELETE", http.Header{"Sec-Fetch-Site": {"same-origin", "none"}}, false},
+	} {
+		r := httptest.NewRequest(tc.method, origin+"/action", nil)
+		r.AddCookie(opts.NewScopedPortCookie("v2_scoped"))
+		for k, v := range tc.header {
+			r.Header[k] = v
+		}
+		v, problem := InspectValidatedWithOptions(r, "/action", opts)
+		if tc.allow {
+			if problem != nil || !v.Request().CookieToken {
+				t.Fatalf("%s %v: expected cookie access, got %v", tc.method, tc.header, problem)
+			}
+		} else if problem == nil || problem.Status != http.StatusForbidden {
+			t.Fatalf("%s %v: expected 403, got %v", tc.method, tc.header, problem)
+		}
+	}
+}
+
 func TestPortCookieModesNeverMatchMaster(t *testing.T) {
 	const id, port = "sandbox", 8080
 	i := &core.Instance{ID: id, AccessToken: "v2_master-access-token", Ports: []core.PortMapping{{GuestPort: port, HostPort: 1}}}

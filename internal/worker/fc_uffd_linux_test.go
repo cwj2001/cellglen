@@ -331,6 +331,26 @@ func fcCheckChunkBatches(t *testing.T, b firecracker.UFFDBacking, want []byte) {
 	}
 }
 
+func fcCheckUFFDColdBaseRead(t *testing.T, b firecracker.UFFDBacking, off int64, want []byte) {
+	t.Helper()
+	const page = fcSparsePageSize
+	n, zero, err := b.PlanBatch(off, page, page)
+	if err != nil || n != page || zero {
+		t.Fatalf("base data at %d: plan=%d zero=%t err=%v", off, n, zero, err)
+	}
+	sentinel := bytes.Repeat([]byte{0xff}, page)
+	buf := bytes.Clone(sentinel)
+	if fast, ok := b.(firecracker.UFFDFastBacking); ok {
+		if hit, err := fast.TryReadAt(buf, off); hit || err != nil || !bytes.Equal(buf, sentinel) {
+			t.Fatalf("base was read inline at %d: hit=%t err=%v", off, hit, err)
+		}
+	}
+	fcMust(t, b.ReadAt(buf, off))
+	if !bytes.Equal(buf, want) {
+		t.Fatalf("worker read returned wrong base bytes at %d", off)
+	}
+}
+
 func fcReplaceHibernation(t *testing.T, dir string, m *fcHibernationMetadata) {
 	t.Helper()
 	path := filepath.Join(dir, fcHibernationMetaName)
@@ -443,6 +463,11 @@ func TestFCUFFDLayeredOverlayRestore(t *testing.T) {
 		if !ok {
 			t.Fatalf("layered restore returned %T", backing)
 		}
+		fcCheckUFFDColdBaseRead(t, b, 4*page, raw[4*page:])
+		buf := make([]byte, page)
+		if hit, err := b.TryReadAt(buf, 2*page); !hit || err != nil || !bytes.Equal(buf, want[2*page:3*page]) {
+			t.Fatalf("inherited S3-FIFO hit: hit=%t err=%v", hit, err)
+		}
 		fcCheckChunkBatches(t, b, want)
 		if s := b.Stats(); s.SharedCacheHits < 2 || s.CompressedBytesRead != 0 || s.SharedCacheMisses != 0 {
 			t.Fatalf("branch did not reuse both verified layers: %+v", s)
@@ -452,9 +477,17 @@ func TestFCUFFDLayeredOverlayRestore(t *testing.T) {
 	single, err := fcBuildLayeredOverlayMemBacking(ctx, mem, diffs[1:], size)
 	fcMust(t, err)
 	defer single.Close()
-	for _, b := range []firecracker.UFFDBacking{pin("parent", parent), single} {
-		if _, ok := b.(*ChunkIndexedUFFDBacking); !ok {
-			t.Fatalf("single-layer fast path returned %T", b)
+	for _, backing := range []firecracker.UFFDBacking{pin("parent", parent), single} {
+		b, ok := backing.(*ChunkIndexedUFFDBacking)
+		if !ok {
+			t.Fatalf("single-layer fast path returned %T", backing)
+		}
+		fcCheckUFFDColdBaseRead(t, b, 4*page, raw[4*page:])
+		buf := make([]byte, page)
+		fcMust(t, b.ReadAt(buf, 2*page))
+		clear(buf)
+		if hit, err := b.TryReadAt(buf, 2*page); !hit || err != nil || !bytes.Equal(buf, want[2*page:3*page]) {
+			t.Fatalf("resident diff chunk: hit=%t err=%v", hit, err)
 		}
 		fcMust(t, b.Close())
 	}
@@ -713,6 +746,7 @@ func TestFCUFFDLegacyFCSDF1CustodyAndFileRestore(t *testing.T) {
 	fcAssertImage(t, filepath.Join(out, fcParentMemName), wire, 0600)
 	b, err := fcBuildOverlayMemBacking(t.Context(), mem, path, m.MemPayload, size)
 	fcMust(t, err)
+	fcCheckUFFDColdBaseRead(t, b, 0, want[:page])
 	fcCheckChunkBatches(t, b, want)
 	fcMust(t, b.Close())
 	created := fcWatchCreations(t, vm)
@@ -722,6 +756,9 @@ func TestFCUFFDLegacyFCSDF1CustodyAndFileRestore(t *testing.T) {
 		t.Fatalf("legacy restore did not create the parent and decoded overlay: %v", names)
 	}
 	fcMust(t, os.RemoveAll(dir))
+	fcMust(t, os.Remove(mem))
+	fcMust(t, base.mem.Close())
+	fcCheckUFFDColdBaseRead(t, b, 0, want[:page])
 	fcCheckChunkBatches(t, b, want)
 	fcMust(t, b.Close())
 	fcAssertImage(t, filepath.Join(vm, fcParentMemName), wire, 0600)

@@ -195,11 +195,11 @@ type HotSetUFFDBacking struct {
 
 func (b *HotSetUFFDBacking) PlanBatch(off, n, page int64) (int64, bool, error) {
 	n, zero, err := b.SparseFileUFFDBacking.PlanBatch(off, n, page)
-	if err != nil {
-		return 0, false, err
+	if err != nil || zero {
+		return n, zero, err
 	}
-	// Hot and cold faults have the same window. Look up chunks only at copy time.
-	return min(n, max(page, uffdHotPrefetch/page*page)), zero, nil
+	// Hot and cold data faults have the same window. Look up chunks only at copy time.
+	return min(n, max(page, uffdHotPrefetch/page*page)), false, nil
 }
 
 func (b *HotSetUFFDBacking) hotChunks() uffdHotChunks {

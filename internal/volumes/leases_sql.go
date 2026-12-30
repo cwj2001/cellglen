@@ -113,7 +113,7 @@ func (s *sqlStore) AttachVolume(ctx context.Context, spec AttachSpec, now time.T
 		if busy {
 			return ErrVolumeBusy
 		}
-		if s.postgres && v.FenceToken == 0 {
+		if v.FenceToken == 0 {
 			err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT fence_token FROM volume_fence WHERE volume_id=$1),0)`, v.ID).Scan(&v.FenceToken)
 			if err != nil {
 				return err

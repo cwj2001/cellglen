@@ -50,6 +50,9 @@ CREATE TABLE IF NOT EXISTS volume_attachments (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_volume_attachments_single_writer ON volume_attachments(volume_id) WHERE read_only=0;
 CREATE INDEX IF NOT EXISTS idx_volume_attachments_expiry ON volume_attachments(lease_expires_at_ns);
 CREATE INDEX IF NOT EXISTS idx_volume_attachments_node ON volume_attachments(node_id,sandbox_id);
+CREATE TABLE IF NOT EXISTS volume_fence (
+ volume_id TEXT PRIMARY KEY, fence_token INTEGER NOT NULL CHECK(fence_token > 0)
+);
 `
 
 // OpenSQLiteStore opens a dedicated file, creating missing private directories.

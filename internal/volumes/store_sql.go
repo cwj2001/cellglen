@@ -248,7 +248,10 @@ func (s *sqlStore) UpdateVolumeState(ctx context.Context, id string, state Volum
 		return Volume{}, ErrUnsupportedState
 	}
 	return s.changeIdle(ctx, id, expected, func(tx *sql.Tx, v *Volume) error {
-		if v.State == VolumeStateDeleting && state != VolumeStateDeleting {
+		if v.State == VolumeStateDeleting {
+			if state == VolumeStateDeleting {
+				return nil
+			}
 			return ErrUnsupportedState
 		}
 		v.State = state
@@ -291,9 +294,28 @@ func (s *sqlStore) DeleteVolume(ctx context.Context, id string, expected uint64)
 	return err
 }
 
+// Retries share a deleting revision. Recheck the original creation under the
+// writer lock and keep it through local unlink and catalog retirement. Tying the
+// transaction itself to ctx could unlock the row while unlink is still running.
+func (s *sqlStore) deleteLocalVolume(ctx context.Context, expected Volume, driver *LocalDriver) error {
+	return s.write(context.WithoutCancel(ctx), func(tx *sql.Tx) error {
+		v, err := s.loadVolume(ctx, tx, expected.ID, expected.Revision)
+		if err != nil {
+			return err
+		}
+		if v.State != VolumeStateDeleting || !v.CreatedAt.Equal(expected.CreatedAt) {
+			return ErrRevisionConflict
+		}
+		if err := driver.Delete(ctx, v); err != nil {
+			return err
+		}
+		return s.deleteVolume(ctx, tx, &v)
+	})
+}
+
 func (s *sqlStore) deleteVolume(ctx context.Context, tx *sql.Tx, v *Volume) error {
 	// A caller can explicitly recreate an ID while an old node still has its lease.
-	if s.postgres && v.FenceToken > 0 {
+	if v.FenceToken > 0 {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO volume_fence(volume_id,fence_token) VALUES($1,$2)
  ON CONFLICT(volume_id) DO UPDATE SET fence_token=excluded.fence_token`, v.ID, v.FenceToken); err != nil {
 			return err

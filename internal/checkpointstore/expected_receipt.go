@@ -1,6 +1,9 @@
 package checkpointstore
 
-import "encoding/json"
+import (
+	"context"
+	"encoding/json"
+)
 
 // ExpectedReceipt binds lookup to an already accepted immutable archive summary
 // and private specification. It performs no I/O and cannot publish a checkpoint.
@@ -25,6 +28,38 @@ func (s *Store) expectedReceipt(id string, archive objectRef, spec ForkSpec, par
 	m.Archive = archive
 	_, receipt, err := m.encode()
 	return receipt, err
+}
+
+// ResolveDelivery recovers a lost acknowledgement without the local archive.
+// A committed child survives parent deletion. Only consult tombstones when
+// there is no visible commit; absence alone is not a terminal refusal.
+func (s *Store) ResolveDelivery(ctx context.Context, id, archiveSHA256 string, archiveBytes int64, spec ForkSpec, parent *ParentRef) (Receipt, error) {
+	expected, err := s.expectedReceipt(id, objectRef{archiveSHA256, archiveBytes}, spec, parent)
+	if err != nil {
+		return Receipt{}, err
+	}
+	receipt, err := s.Resolve(ctx, id, expected.ManifestSHA256)
+	if err == ErrNotFound {
+		retired, probeErr := s.isTombstoned(ctx, id)
+		if probeErr == nil && !retired && parent != nil {
+			retired, probeErr = s.isTombstoned(ctx, parent.CheckpointID)
+		}
+		if probeErr != nil {
+			return Receipt{}, probeErr
+		}
+		if retired {
+			return Receipt{}, ErrConflict
+		}
+	}
+	if err != nil {
+		return Receipt{}, err
+	}
+	if spec.RangeRestore != nil {
+		if err := s.VerifyRangeCompanions(ctx, archiveSHA256, parent, spec.RangeRestore); err != nil {
+			return Receipt{}, err
+		}
+	}
+	return receipt, nil
 }
 
 func (m manifest) validParent(limit int64) bool {

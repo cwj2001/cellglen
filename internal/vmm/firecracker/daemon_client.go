@@ -23,7 +23,11 @@ var daemonExpectedServerUID uint32 = 0
 // it to exercise auto-discovery without touching /run/cellglen.
 var daemonAutoSocketPath = DefaultHelperDaemonSocket
 
-var helperDaemonRestartRetryWindow = 4 * time.Second
+var (
+	helperDaemonRestartRetryWindow   = 16 * time.Second
+	helperDaemonMutatingWriteTimeout = 15 * time.Second
+	helperDaemonMutatingReadTimeout  = 2 * time.Minute
+)
 
 // Tests can script Unix dial errors without relying on privileges or kernel
 // backlog timing. Authentication and RPC I/O always use the actual UnixConn.
@@ -252,7 +256,7 @@ func waitHelperDaemonDialRetry(ctx context.Context, deadline time.Time, delay ti
 // When waitAfterDispatch is true (mutating network lifecycle verbs), context
 // cancellation after dispatch does not abort waiting for the daemon's terminal
 // response, preserving legacy sudo WaitDelay=0 permit and slot ownership
-// semantics until the privileged operation completes.
+// semantics while bounding a stalled connection independently of cancellation.
 func callHelperDaemon(ctx context.Context, helper, verb string, args []string, input []byte, waitAfterDispatch bool) (res HelperDaemonResult, used, dispatched bool, err error) {
 	socketPath, required, err := resolveHelperDaemonSocket(ctx, helper)
 	if err != nil {
@@ -288,7 +292,9 @@ func callHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 		return HelperDaemonResult{}, true, false, err
 	}
 
-	if !waitAfterDispatch {
+	if waitAfterDispatch {
+		_ = conn.SetWriteDeadline(time.Now().Add(helperDaemonMutatingWriteTimeout))
+	} else {
 		if deadline, ok := ctx.Deadline(); ok {
 			_ = conn.SetDeadline(deadline)
 		}
@@ -317,6 +323,13 @@ func callHelperDaemon(ctx context.Context, helper, verb string, args []string, i
 		return HelperDaemonResult{}, true, true, fmt.Errorf("send vmm-helper daemon request: %w", err)
 	}
 
+	if waitAfterDispatch {
+		timeout := helperDaemonMutatingReadTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			timeout = max(timeout, time.Until(deadline)+helperDaemonMutatingWriteTimeout)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	}
 	resp, output, fd, err := ReadHelperRPCResponse(conn)
 	if err != nil {
 		if !waitAfterDispatch && ctx.Err() != nil {

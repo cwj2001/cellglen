@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ import (
 const (
 	objectChunkConcurrency = 8
 	minObjectChunkSize     = 4096
+	objectDeletePageSize   = 999 // The pager requests one extra key; S3 caps the list at 1000.
 )
 
 type ObjectStoreDriverConfig struct {
@@ -40,9 +42,10 @@ type ObjectStoreDriverConfig struct {
 }
 
 type ObjectStoreDriver struct {
-	cfg     ObjectStoreDriverConfig
-	encoder *zstd.Encoder
-	decoder *zstd.Decoder
+	cfg           ObjectStoreDriverConfig
+	autoChunkSize bool
+	encoder       *zstd.Encoder
+	decoder       *zstd.Decoder
 }
 
 var _ Driver = (*ObjectStoreDriver)(nil)
@@ -98,6 +101,17 @@ func manifestByteLimit(size int64) int64 {
 	return min(objectSweepMaxManifest, max(mib, (size/minObjectChunkSize+1)*512+4096))
 }
 
+func defaultObjectChunkSize(sizeBytes int64) int64 {
+	switch {
+	case sizeBytes <= 16<<30:
+		return 256 << 10
+	case sizeBytes <= 64<<30:
+		return 1 << 20
+	default:
+		return 4 << 20
+	}
+}
+
 func NewObjectStoreDriver(cfg ObjectStoreDriverConfig) (*ObjectStoreDriver, error) {
 	if cfg.Client == nil {
 		return nil, invalid("object client required")
@@ -106,7 +120,8 @@ func NewObjectStoreDriver(cfg ObjectStoreDriverConfig) (*ObjectStoreDriver, erro
 	if cfg.Prefix != "" && (path.Clean(cfg.Prefix) != cfg.Prefix || cfg.Prefix == "." || cfg.Prefix == ".." || strings.HasPrefix(cfg.Prefix, "../") || strings.ContainsAny(cfg.Prefix, "\\\x00")) {
 		return nil, invalid("object prefix")
 	}
-	cfg.ChunkSize = cmp.Or(cfg.ChunkSize, 256*1024)
+	autoChunkSize := cfg.ChunkSize == 0
+	cfg.ChunkSize = cmp.Or(cfg.ChunkSize, defaultObjectChunkSize(0))
 	if !validChunkSize(cfg.ChunkSize) {
 		return nil, invalid("chunk size")
 	}
@@ -122,7 +137,7 @@ func NewObjectStoreDriver(cfg ObjectStoreDriverConfig) (*ObjectStoreDriver, erro
 		enc.Close()
 		return nil, err
 	}
-	return &ObjectStoreDriver{cfg: cfg, encoder: enc, decoder: dec}, nil
+	return &ObjectStoreDriver{cfg: cfg, autoChunkSize: autoChunkSize, encoder: enc, decoder: dec}, nil
 }
 
 func (d *ObjectStoreDriver) prefix(id string) string {
@@ -250,6 +265,9 @@ func (d *ObjectStoreDriver) provision(ctx context.Context, v Volume, attempted *
 	provisioner := *d
 	provisioner.cfg.Client = writes
 	m := VolumeManifest{Version: 1, VolumeID: v.ID, Generation: 1, SizeBytes: size, ChunkSize: d.cfg.ChunkSize}
+	if d.autoChunkSize {
+		m.ChunkSize = defaultObjectChunkSize(size)
+	}
 	publication, err := provisioner.preparePublication(ctx, image, m, nil)
 	if err != nil {
 		return writes.putStarted.Load(), err
@@ -440,6 +458,7 @@ func (d *ObjectStoreDriver) recoverStage(ctx context.Context, v Volume, a Attach
 
 	// Rebuild the index without overwriting dirty guest data.
 	h.setObjectBase(m, etag)
+	h.recovered = true
 	staged.setObjectRef(head.objectRef())
 	return staged, nil
 }
@@ -605,7 +624,23 @@ func (d *ObjectStoreDriver) publishStage(ctx context.Context, h *workingImage, o
 			Version: 1, VolumeID: h.id, FenceToken: h.token, Generation: head.Generation + 1,
 			ParentManifestKey: head.ManifestKey, SizeBytes: h.size, ChunkSize: h.base.ChunkSize,
 		}
-		h.pending, err = d.preparePublication(ctx, h.file, m, h.chunks)
+		known := h.chunks
+		if promoted := defaultObjectChunkSize(h.size); d.autoChunkSize && promoted > m.ChunkSize {
+			legacyPending := false
+			if h.recovered {
+				// A prior version may have prepared this generation before a
+				// restart. Probe before scanning a large image in the wrong layout.
+				legacyPending, err = d.hasLegacyPreparation(ctx, m)
+				if err != nil {
+					return ObjectManifestRef{}, err
+				}
+			}
+			if !legacyPending {
+				m.ChunkSize = promoted
+				known = nil // Chunk descriptors belong to the old layout.
+			}
+		}
+		h.pending, err = d.preparePublication(ctx, h.file, m, known)
 		if err != nil {
 			return ObjectManifestRef{}, err
 		}
@@ -636,6 +671,26 @@ func (d *ObjectStoreDriver) publishStage(ctx context.Context, h *workingImage, o
 		}
 	}
 	return ObjectManifestRef{}, err
+}
+
+// hasLegacyPreparation only chooses the layout for a recovered publication.
+// putManifest still requires an exact match against the recomputed manifest.
+func (d *ObjectStoreDriver) hasLegacyPreparation(ctx context.Context, m VolumeManifest) (bool, error) {
+	key := manifestKey(d.prefix(m.VolumeID), m.FenceToken, m.Generation)
+	data, _, err := d.get(ctx, key, manifestByteLimit(m.SizeBytes))
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var candidate struct {
+		ChunkSize int64 `json:"chunk_size"`
+	}
+	if err := json.Unmarshal(data, &candidate); err != nil {
+		return false, fmt.Errorf("%w: invalid prepared manifest", ErrCorrupt)
+	}
+	return candidate.ChunkSize == m.ChunkSize, nil
 }
 
 type objectPublication struct {
@@ -822,14 +877,11 @@ func (d *ObjectStoreDriver) Delete(ctx context.Context, v Volume) error {
 			if !strings.HasPrefix(obj.Key, prefix) {
 				return ErrCorrupt
 			}
-			if err := d.deleteObject(ctx, obj.Key); err != nil {
-				return err
-			}
 		}
-		return nil
+		return d.deleteObjects(ctx, objects)
 	}
 	for after := ""; ; {
-		objects, next, err := pager.ListObjectsPage(ctx, prefix, after, objectSweepObjects)
+		objects, next, err := pager.ListObjectsPage(ctx, prefix, after, objectDeletePageSize)
 		if err != nil {
 			return err
 		}
@@ -843,16 +895,38 @@ func (d *ObjectStoreDriver) Delete(ctx context.Context, v Volume) error {
 		if next != "" && (last == after || next != last) {
 			return ErrCorrupt
 		}
-		for _, obj := range objects {
-			if err := d.deleteObject(ctx, obj.Key); err != nil {
-				return err
-			}
+		if err := d.deleteObjects(ctx, objects); err != nil {
+			return err
 		}
 		if next == "" {
 			return nil
 		}
 		after = next
 	}
+}
+
+func (d *ObjectStoreDriver) deleteObjects(ctx context.Context, objects []ObjectInfo) error {
+	if batch, ok := d.cfg.Client.(objectBatchDeleter); ok {
+		for page := range slices.Chunk(objects, objectDeletePageSize) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			keys := make([]string, len(page))
+			for i, obj := range page {
+				keys[i] = obj.Key
+			}
+			if err := batch.DeleteObjects(ctx, keys); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, obj := range objects {
+		if err := d.deleteObject(ctx, obj.Key); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *ObjectStoreDriver) deleteObject(ctx context.Context, key string) error {

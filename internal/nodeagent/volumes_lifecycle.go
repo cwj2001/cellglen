@@ -441,7 +441,14 @@ func (a *Agent) reclaimAbortedVolumes(ctx context.Context, id string, set *sandb
 	if !reclaimed {
 		return nil
 	}
-	return a.pruneReleasedVolumes(ctx, id, set)
+	if err := a.pruneReleasedVolumes(ctx, id, set); err != nil {
+		return err
+	}
+	if len(set.bindings) == 0 {
+		// Startup sweeps any remaining orphan images after recovering all leases.
+		_ = os.Remove(a.volumeStageDir(id))
+	}
+	return nil
 }
 
 // Startup still owns the journal and no operation can create a stage yet.
@@ -637,11 +644,20 @@ func (a *Agent) AttachSandboxVolumes(ctx context.Context, id string, specs []Vol
 		if err != nil {
 			rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			cleanup := a.releaseBindings(rollback, set, volumeRelease{abort: true}, nil)
-			cancel()
 			if cleanup == nil {
 				set.bindings = nil
 				_ = os.Remove(dir)
+			} else {
+				set.bindings = slices.DeleteFunc(set.bindings, func(b volumeBinding) bool { return b.FenceToken == 0 })
+				for n := range set.bindings {
+					b := &set.bindings[n]
+					// Provision has not been dispatched; no guest has used these drives.
+					b.abort, b.detached = true, true
+				}
+				cleanup = errors.Join(cleanup, a.saveVolumeSlots(rollback, id, set))
+				a.scheduleVolumeRenewal(id, set)
 			}
+			cancel()
 			return nil, errors.Join(err, cleanup)
 		}
 	}
@@ -784,6 +800,11 @@ func (a *Agent) attachSandboxVolume(ctx context.Context, req LiveVolumeAttachReq
 	id := req.SandboxID
 	err = a.withLiveVolumes(ctx, id, VolumeAttachmentRequest{VolumeID: req.VolumeID, ReadOnly: req.ReadOnly}, fence, func(ctx context.Context, op liveVolumeSession) error {
 		set := op.set
+		if len(set.bindings) == 0 && set.cleanupPending {
+			if err := a.releaseVolumeSetLocked(ctx, id, set, volumeRelease{}); err != nil {
+				return err
+			}
+		}
 		// Bindings stay in slot order, so the first hole is also the insertion index.
 		slot := 0
 		for _, b := range set.bindings {
@@ -880,6 +901,11 @@ func (a *Agent) detachSandboxVolume(ctx context.Context, req LiveVolumeDetachReq
 			}
 			return a.finishLiveDetach(ctx, req.SandboxID, op.set, n, b.abort)
 		}
+		if len(op.set.bindings) == 0 && op.set.cleanupPending {
+			if err := a.releaseVolumeSetLocked(ctx, req.SandboxID, op.set, volumeRelease{}); err != nil {
+				return err
+			}
+		}
 		return volumes.ErrAttachmentNotFound
 	})
 }
@@ -904,7 +930,8 @@ func (a *Agent) finishLiveDetach(ctx context.Context, id string, set *sandboxVol
 	set.bindings = slices.Delete(set.bindings, n, n+1)
 	a.scheduleVolumeRenewal(id, set)
 	if len(set.bindings) == 0 {
-		_ = os.Remove(a.volumeStageDir(id))
+		set.cleanupPending = true
+		return a.finishVolumeSetCleanup(ctx, id, set, volumeRelease{abort: abort})
 	}
 	return a.saveVolumeSlots(ctx, id, set)
 }
@@ -949,33 +976,56 @@ type guestVolumeQuiescer interface {
 	UnmountGuestVolumeDrives(context.Context, core.Instance, []worker.FCVolumeDrive) error
 }
 
-// quiesceSandboxVolumes best-effort flushes (and, if unmount, unmounts) the
-// guest's attached volumes before the guest is stopped.
-func (a *Agent) quiesceSandboxVolumes(ctx context.Context, i core.Instance, unmount bool) {
+// quiesceSandboxVolumes reports whether the guest volumes are safe to release.
+// The unmount fallback freezes guest writers through the subsequent removal.
+func (a *Agent) quiesceSandboxVolumes(ctx context.Context, i core.Instance, unmount bool) bool {
 	q, ok := a.engine.(guestVolumeQuiescer)
-	if !ok {
-		return
-	}
-	if !a.volumeSummary(i.ID).bound {
-		return
+	if !ok || !a.volumeSummary(i.ID).bound {
+		return true
 	}
 	set, unlock := a.lockVolumes(i.ID)
 	drives := set.drives()
 	unlock()
 	if len(drives) == 0 {
-		return
+		return true
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var err error
 	if unmount {
 		err = q.UnmountGuestVolumeDrives(ctx, i, drives)
+		if worker.OnlyGuestVolumeUnmountBusy(err) {
+			if frozen, freezeErr := a.freezeGuestVolumesForRemoval(ctx, i); freezeErr != nil {
+				err = errors.Join(err, freezeErr)
+			} else if frozen {
+				err = q.SyncGuestVolumeDrives(ctx, i, drives)
+			}
+		}
 	} else {
 		err = q.SyncGuestVolumeDrives(ctx, i, drives)
 	}
 	if err != nil {
 		slog.WarnContext(ctx, "guest volume quiesce failed", "sandboxID", i.ID, "unmount", unmount, "error", err)
 	}
+	return err == nil
+}
+
+func (a *Agent) freezeGuestVolumesForRemoval(ctx context.Context, i core.Instance) (bool, error) {
+	freezer, ok := a.engine.(interface {
+		FreezeGuestVolumeWorkload(context.Context, core.Instance) error
+	})
+	if !ok {
+		return false, nil
+	}
+	live, err := a.engine.IsRunning(ctx, i)
+	if err != nil || !live {
+		return false, err
+	}
+	if err := freezer.FreezeGuestVolumeWorkload(ctx, i); err != nil {
+		return false, err
+	}
+	// Do not thaw: a successful sync must exclude writes until Remove stops the VM.
+	return true, nil
 }
 
 type volumeRelease struct {
@@ -1104,6 +1154,11 @@ func (a *Agent) finishVolumeSetCleanup(cleanup context.Context, id string, set *
 	if err := a.pruneReleasedVolumes(cleanup, id, set); err != nil {
 		return err
 	}
+	if len(set.bindings) == 0 {
+		if err := os.Remove(a.volumeStageDir(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	if err := a.releaseVolumeQuota(id); err != nil {
 		return err
 	}
@@ -1113,13 +1168,7 @@ func (a *Agent) finishVolumeSetCleanup(cleanup context.Context, id string, set *
 
 func (a *Agent) pruneReleasedVolumes(ctx context.Context, id string, set *sandboxVolumes) error {
 	set.bindings = slices.DeleteFunc(set.bindings, func(b volumeBinding) bool { return b.FenceToken == 0 })
-	if err := a.saveVolumeSlots(ctx, id, set); err != nil {
-		return err
-	}
-	if len(set.bindings) == 0 {
-		_ = os.Remove(a.volumeStageDir(id))
-	}
-	return nil
+	return a.saveVolumeSlots(ctx, id, set)
 }
 
 // DetachSandboxVolumes commits stopped drives and returns their leases. The

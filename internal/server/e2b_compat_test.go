@@ -802,7 +802,7 @@ func TestAnonymousCreateFailureAndAbortReclaimsOrphan(t *testing.T) {
 func TestE2BForkConcurrency(t *testing.T) {
 	// Block all restores before the first one completes to measure the
 	// per-request limit without relying on response timing.
-	for _, tc := range []struct{ configured, want int }{{0, 4}, {1, 1}, {16, 16}, {-1, 0}, {17, 0}} {
+	for _, tc := range []struct{ configured, want int }{{0, 8}, {4, 4}, {1, 1}, {16, 16}, {-1, 0}, {17, 0}} {
 		t.Run(fmt.Sprint(tc.configured), func(t *testing.T) {
 			cfg, err := NormalizeConfigFields(Config{
 				Listen: "127.0.0.1:0", ManagementBodyTimeoutSeconds: 2, TemplateID: "base",

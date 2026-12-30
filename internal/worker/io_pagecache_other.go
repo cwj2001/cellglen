@@ -10,6 +10,7 @@ import (
 
 type PageCacheIsolatorOptions struct {
 	ChunkBytes         int64
+	MinDropBytes       int64
 	SharedReadOnlyBase bool
 	Disabled           bool
 }

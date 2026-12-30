@@ -17,6 +17,12 @@ Run CellGlen upgrades inside a stopped maintenance window — mixed-version roll
 | **Helper policy (`/etc/cellglen/vmm-helper.json`)** | Tiered live vs. drain-gated rules since `v0.7.1` | Expanding `slots`/`maxCaptureMiB`, updating `controlAddresses`/`controlCIDRs`, updating `egressAudit`, and monotonic egress ceiling widening can be applied live via `cellglen host policy-apply` without draining active sandboxes (`vmm-helper daemon` detects changes automatically or on `SIGHUP`). Narrowing ceilings or changing `uidBase`, `stateDir`, or `networkIPv6` still requires draining all sandboxes and snapshots first. |
 | **Host reboot, replacement, or resource changes** | Crash recovery across boots requires unchanged `runtimeCPU` policy and parent limits. Changing quotas or shrinking a pool requires a drained node. | Publish checkpoints and drain before planned reboots. See [cluster recovery order](backup-and-recovery.md#bring-a-multi-node-cluster-back-in-order). |
 
+### Upgrading from v0.9.2 to v0.9.3
+
+1. Pause scheduled and manual checkpoint GC and wait for active sweeps to finish. Older publishers and collectors do not share the new archive and spec leases.
+2. Upgrade every controller before starting upgraded workers. Older controllers cannot publish the larger object-volume manifests and chunk sizes that new workers may prepare.
+3. Resume checkpoint GC only after all checkpoint writers and GC runners have been upgraded.
+
 ### Upgrading from v0.9.1 to v0.9.2
 
 1. Disable shared RAM restores and drain all workloads using `SharedMemfd` **before replacing the helper**. An older node agent with this option enabled sends a flag the new helper no longer accepts.

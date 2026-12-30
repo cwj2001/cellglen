@@ -332,8 +332,9 @@ topology are not hot-reloaded: plan their migration and roll pods explicitly.
   usage. A positive pool cannot bypass the reserve. Set
   `nodeAgent.resources.limits.memory: null` on dedicated hosts to omit the limit;
   check namespace defaults, ancestor limits and actual headroom. Drain before
-  resizing a persisted pool. `nodeAgent.worker.memBackend` selects `auto`, `file`
-  or `uffd`; use `file` where UFFD is not supported.
+  resizing a persisted pool. `nodeAgent.worker.memBackend` selects `auto`, `file`,
+  `uffd` or `hybrid`. Hybrid uses UFFD only for remote ranges and eligible diff
+  overlays, falling back to `file` when UFFD is unavailable.
   `uffdHotset: false` disables startup hotsets (enabled by default); it also
   works in `controller.workerProfile`.
   The execution worker's `helperSocket` follows `nodeAgent.vmmHelper.socketPath`.
@@ -603,7 +604,7 @@ applies after startup.
 | `nodeAgent.vmmHelper.driveRateLimit` | Per-device Firecracker bandwidth and operation limits (sidecar policy) | unset |
 | `nodeAgent.config.unexpectedExitSweepSeconds` | Unexpected exit sweep interval; `-1` disables | unset (`5` seconds on supported binaries) |
 | `nodeAgent.nodeResources.runtimeCPU.startupWeight` | Temporary CPU scheduling weight while a VM starts | unset (no boost) |
-| `nodeAgent.worker.memBackend` | Snapshot restore backend (`file`, `uffd`, or `auto`) | `"auto"` |
+| `nodeAgent.worker.memBackend` | Snapshot restore backend (`file`, `uffd`, `hybrid`, or `auto`) | `"auto"` |
 | `nodeAgent.terminationGracePeriodSeconds` | Graceful drain window before SIGKILL | `120` |
 | `nodeAgent.templateStore.enabled` | Enable shared template bundle store and local cache dir | `false` |
 | `nodeAgent.config.templateCacheMaxBytes` | Template cache byte limit; zero uses the disk quota cache budget if enabled | unset |

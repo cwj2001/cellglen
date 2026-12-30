@@ -55,23 +55,27 @@ func (f *Firecracker) resolveMemBackend() (firecracker.MemBackend, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, ok := f.driver.(fcUFFDRestoreDriver); backend == firecracker.MemBackendUffd && !ok {
+	if _, ok := f.driver.(fcUFFDRestoreDriver); !ok && fcMemBackendCanPage(backend) {
 		const unsupported = "Firecracker UFFD restore requires helper/driver UFFD support"
-		if !strings.EqualFold(strings.TrimSpace(raw), string(firecracker.MemBackendAuto)) {
+		if backend != firecracker.MemBackendHybrid && !strings.EqualFold(strings.TrimSpace(raw), string(firecracker.MemBackendAuto)) {
 			return "", errors.New(unsupported)
 		}
 		backend, reason = firecracker.MemBackendFile, unsupported
 	}
 	if reason != "" && f.uffd.fallbackLogged.CompareAndSwap(false, true) {
-		log.Printf("firecracker_mem_backend requested=auto selected=file reason=%q", reason)
+		log.Printf("firecracker_mem_backend requested=%s selected=file reason=%q", strings.ToLower(strings.TrimSpace(raw)), reason)
 	}
 	return backend, nil
 }
 
-// UsesUFFDMemoryBackend reports whether this worker would select UFFD now.
+func fcMemBackendCanPage(backend firecracker.MemBackend) bool {
+	return backend == firecracker.MemBackendUffd || backend == firecracker.MemBackendHybrid
+}
+
+// UsesUFFDMemoryBackend reports whether the worker can restore remote Range RAM via UFFD.
 func (f *Firecracker) UsesUFFDMemoryBackend() bool {
 	backend, err := f.resolveMemBackend()
-	return err == nil && backend == firecracker.MemBackendUffd
+	return err == nil && fcMemBackendCanPage(backend)
 }
 
 func fcBuildSparseMemBacking(memPath string) (firecracker.UFFDBacking, error) {
@@ -80,6 +84,18 @@ func fcBuildSparseMemBacking(memPath string) (firecracker.UFFDBacking, error) {
 		return nil, err
 	}
 	return b, nil
+}
+
+// Hide TryReadAt on cold files so their reads run on a worker, not the poller.
+// Wrap the base rather than the chunk pager, whose resident chunks can serve inline.
+type fcAsyncMemBacking struct{ firecracker.UFFDBacking }
+
+func fcOpenAsyncMemBacking(path string) (firecracker.UFFDBacking, error) {
+	b, err := fcBuildSparseMemBacking(path)
+	if err != nil {
+		return nil, err
+	}
+	return fcAsyncMemBacking{b}, nil
 }
 
 const (
@@ -468,7 +484,7 @@ func fcOpenChunkDiff(ctx context.Context, path string, p fcHibernationPayload, s
 }
 
 func fcBuildOverlayMemBacking(ctx context.Context, baseMemPath, diffMemPath string, payload fcHibernationPayload, logicalSize int64) (firecracker.UFFDBacking, error) {
-	base, err := fcBuildSparseMemBacking(baseMemPath)
+	base, err := fcOpenAsyncMemBacking(baseMemPath)
 	if err != nil {
 		return nil, err
 	}
@@ -511,7 +527,7 @@ func fcBuildLayeredOverlayMemBacking(ctx context.Context, baseMemPath string, di
 	if len(diffs) < 2 || len(diffs) > fcMaxUFFDDiffLayers {
 		return nil, fmt.Errorf("invalid Firecracker memory diff layer count %d", len(diffs))
 	}
-	base, err := fcBuildSparseMemBacking(baseMemPath)
+	base, err := fcOpenAsyncMemBacking(baseMemPath)
 	if err != nil {
 		return nil, err
 	}
@@ -687,7 +703,7 @@ func (base *fcVerifiedBase) pinMem() (firecracker.UFFDBacking, error) {
 	if err != nil {
 		return nil, errors.Join(err, file.Close())
 	}
-	return b, nil
+	return fcAsyncMemBacking{b}, nil
 }
 
 func (o *fcUFFDOverlay) pinLayers(ctx context.Context, vmDir string, cache *SharedChunkCache) (_ firecracker.UFFDBacking, err error) {
@@ -806,8 +822,15 @@ func fcMaterializeRestore(ctx context.Context, source string, m *fcHibernationMe
 	return m.materialize(ctx, source, base, dest)
 }
 
+func (f *Firecracker) openUFFDRestoreMem(path string, templateSource bool) (firecracker.UFFDBacking, error) {
+	if templateSource {
+		return fcNodeTemplateHotSets.open(path, f.w.config.uffdHotsetEnabled())
+	}
+	return fcOpenAsyncMemBacking(path)
+}
+
 // The second result is true only when guarded kill proved the returned run dead.
-func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSnapshot, disk string, n fcNetwork, placement RuntimeCPUPlacement, overlay *fcUFFDOverlay, remote *RangeChunkUFFDBacking) (fcRun, bool, error) {
+func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSnapshot, disk string, n fcNetwork, placement RuntimeCPUPlacement, templateSource bool, overlay *fcUFFDOverlay, remote *RangeChunkUFFDBacking) (fcRun, bool, error) {
 	defer phasetrace.StartFromContext(ctx, phasetrace.CategoryUFFD, "uffd_setup").End()
 	var (
 		backing firecracker.UFFDBacking
@@ -820,7 +843,7 @@ func (f *Firecracker) restoreWithUFFD(ctx context.Context, id string, input fcSn
 		backing, err = f.pinMemOverlay(ctx, f.vmDir(id), overlay)
 		input.Mem = "" // Only snapshot.state exists in the materialized directory.
 	default:
-		backing, err = fcNodeTemplateHotSets.open(input.Mem, f.w.config.uffdHotsetEnabled())
+		backing, err = f.openUFFDRestoreMem(input.Mem, templateSource)
 	}
 	if err != nil {
 		return fcRun{}, false, err

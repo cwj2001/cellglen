@@ -59,6 +59,45 @@ func TestManagedTemplateTransactions(t *testing.T) {
 	})
 }
 
+func TestManagedTemplateAliasOwnership(t *testing.T) {
+	check := func(t *testing.T, s *Store) {
+		ctx := t.Context()
+		for _, rec := range []templatebuild.BuildRecord{templateReservation("runtime", "py"), templateReservation("other", "other")} {
+			if err := s.ReserveTemplate(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, tc := range []struct {
+			name, target string
+			want         error
+		}{
+			{"py", "runtime", nil},
+			{"py", "other", templatebuild.ErrConflict},
+			{"py", "missing", templatebuild.ErrNotFound},
+			{"fresh", "missing", templatebuild.ErrNotFound},
+		} {
+			if err := s.UpsertTemplateAlias(ctx, tc.name, tc.target); !errors.Is(err, tc.want) {
+				t.Fatalf("%s -> %s: %v, want %v", tc.name, tc.target, err, tc.want)
+			}
+		}
+		if got, err := s.LookupTemplate(ctx, "py"); err != nil || got.Spec.TemplateID != "runtime" {
+			t.Fatalf("reservation lost its alias: %+v, %v", got, err)
+		}
+	}
+	t.Run("SQLite", func(t *testing.T) {
+		s, err := OpenLocal(t.Context(), localTestDir(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		check(t, s)
+	})
+	t.Run("PostgreSQL", func(t *testing.T) {
+		s, _ := privateStore(t)
+		check(t, s)
+	})
+}
+
 func testOCIRefRepoint(t *testing.T, a, b *Store) {
 	t.Helper()
 	ctx := t.Context()

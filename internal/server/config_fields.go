@@ -177,7 +177,7 @@ func (cfg *Config) defaultControllerIdentity() {
 	}
 }
 
-const defaultMaxForkConcurrency = 4
+const defaultMaxForkConcurrency = 8
 const maxForkConcurrency = 16
 
 func (cfg *Config) forkConcurrency() int {

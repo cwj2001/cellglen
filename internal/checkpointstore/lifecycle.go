@@ -81,6 +81,7 @@ func validPin(pin Pin) bool {
 type storedPin struct {
 	Pin
 	data []byte
+	etag string
 }
 
 func (s *Store) nodePinKey(nodeID, id, sandbox string) string {
@@ -96,7 +97,7 @@ func (s *Store) PutPin(ctx context.Context, pin Pin) error {
 		return ErrInvalid
 	}
 	key := s.key("pins", pinPath(pin.CheckpointID, pin.SandboxID))
-	_, err = s.putLifecycleBytes(ctx, key, data, "")
+	primaryETag, err := s.putLifecycleBytes(ctx, key, data, "")
 	created := err == nil
 	if err == ErrConflict {
 		current, err := s.readPin(ctx, key, pin.CheckpointID, pin.SandboxID)
@@ -115,13 +116,16 @@ func (s *Store) PutPin(ctx context.Context, pin Pin) error {
 	}
 
 	index := s.nodePinKey(pin.NodeID, pin.CheckpointID, pin.SandboxID)
-	indexErr := s.putNodePin(ctx, index, data)
-	// Even a failed index write may have committed. A tombstone that won
-	// the race must roll back both writes made for this new primary pin.
+	indexETag, indexErr := s.putNodePin(ctx, index, &pin, data)
 	deleted, err := s.isTombstoned(ctx, pin.CheckpointID)
 	if deleted {
 		if created {
-			return s.rollbackLifecycleWrite(ctx, key, ErrConflict, index)
+			rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			// If the index write's outcome is unknown, leave it for GC.
+			if err := s.removeVersionedPin(rollback, key, primaryETag, index, indexETag); err != nil {
+				return errors.Join(ErrConflict, err)
+			}
 		}
 		return ErrConflict
 	}
@@ -132,21 +136,30 @@ func (s *Store) PutPin(ctx context.Context, pin Pin) error {
 	return err
 }
 
-func (s *Store) putNodePin(ctx context.Context, key string, data []byte) error {
-	if _, err := s.putLifecycleBytes(ctx, key, data, ""); err != ErrConflict {
-		return err
+func (s *Store) putNodePin(ctx context.Context, key string, pin *Pin, data []byte) (string, error) {
+	if etag, err := s.putLifecycleBytes(ctx, key, data, ""); err != ErrConflict {
+		return etag, err
 	}
-	current, err := s.readObject(ctx, key, maxLifecycleBytes)
+	current, etag, err := s.readObjectWithETag(ctx, key, maxLifecycleBytes)
 	switch err {
-	case nil:
-		if bytes.Equal(current, data) {
-			return nil
-		}
 	case ErrNotFound, ErrCorrupt:
+		return "", ErrConflict
+	case nil:
 	default:
-		return err
+		return "", err
 	}
-	return ErrConflict
+	if bytes.Equal(current, data) {
+		return etag, nil
+	}
+
+	var old Pin
+	etag = strings.Trim(etag, `"`) // SetMatchETag adds its own quotes.
+	if !validETag(etag) || decodeStrict(current, &old) != nil || !validPin(old) ||
+		old.NodeID != pin.NodeID || old.CheckpointID != pin.CheckpointID || old.SandboxID != pin.SandboxID {
+		return "", ErrConflict
+	}
+	// A crash after deleting the primary can leave an older, same-identity index.
+	return s.putLifecycleBytes(ctx, key, data, etag)
 }
 
 // BackfillNodePins builds the node index from authoritative pins. Run it only
@@ -158,7 +171,7 @@ func (s *Store) BackfillNodePins(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := s.putNodePin(ctx, s.nodePinKey(pin.NodeID, pin.CheckpointID, pin.SandboxID), pin.data); err != nil {
+		if _, err := s.putNodePin(ctx, s.nodePinKey(pin.NodeID, pin.CheckpointID, pin.SandboxID), &pin.Pin, pin.data); err != nil {
 			return err
 		}
 	}
@@ -178,18 +191,36 @@ func (s *Store) DeletePin(ctx context.Context, id, sandbox string) error {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return nil // Any orphan index is handled by discovery or GC.
-	case errors.Is(err, ErrCorrupt):
-		// An unreadable pin body cannot tell us which index to remove.
+	case errors.Is(err, ErrCorrupt), err == nil && !validETag(pin.etag):
+		// Without a valid primary body and ETag, leave index cleanup to GC.
 		_, err := s.removeLifecycleObject(ctx, key)
 		return err
 	case err != nil:
 		return err
 	}
-	// The pin stops protecting the checkpoint as soon as the primary is gone.
-	if _, err := s.removeLifecycleObject(ctx, key); err != nil {
+	index := s.nodePinKey(pin.NodeID, id, sandbox)
+	// Snapshot the index before removing the primary, which lets a successor
+	// be created and CAS-repair this index.
+	info, indexErr := s.client.StatObject(ctx, s.config.Bucket, index, minio.StatObjectOptions{})
+	if err := s.removeVersionedPin(ctx, key, pin.etag, index, info.ETag); err != nil {
 		return err
 	}
-	_, err = s.removeLifecycleObject(ctx, s.nodePinKey(pin.NodeID, id, sandbox))
+	if indexErr != nil {
+		if err := safeError(ctx, indexErr); err != ErrNotFound {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) removeVersionedPin(ctx context.Context, primary, primaryETag, index, indexETag string) error {
+	// If another unpin already removed our primary, the index observed
+	// before this DELETE may already belong to a successor.
+	removed, err := s.removeLifecycleObjectIfMatch(ctx, primary, primaryETag)
+	if err != nil || !removed {
+		return err
+	}
+	_, err = s.removeLifecycleObjectIfMatch(ctx, index, indexETag)
 	return err
 }
 
@@ -277,7 +308,7 @@ func (s *Store) listIndexedNodePins(ctx context.Context, nodeID string) ([]NodeP
 	prefix := s.key(nodePinsKind, nodeID+"/")
 	var result []NodePin
 	var checkpoint string
-	candidates := make(map[string]struct{}) // indexed sandboxes not yet confirmed live
+	candidates := make(map[string]string) // sandbox -> observed index ETag
 	flush := func() error {
 		if checkpoint == "" {
 			return nil
@@ -297,11 +328,11 @@ func (s *Store) listIndexedNodePins(ctx context.Context, nodeID string) ([]NodeP
 				matches = true
 			}
 		}
-		for sandbox := range candidates {
+		for sandbox, etag := range candidates {
 			// A writer may have pinned this node since the primary scan.
 			pin, err := s.readPin(ctx, s.key("pins", pinPath(checkpoint, sandbox)), checkpoint, sandbox)
 			if errors.Is(err, ErrNotFound) || err == nil && pin.NodeID != nodeID {
-				_, _ = s.removeLifecycleObject(ctx, s.nodePinKey(nodeID, checkpoint, sandbox))
+				_, _ = s.removeLifecycleObjectIfMatch(ctx, s.nodePinKey(nodeID, checkpoint, sandbox), etag)
 			}
 		}
 		if matches {
@@ -325,7 +356,7 @@ func (s *Store) listIndexedNodePins(ctx context.Context, nodeID string) ([]NodeP
 			checkpoint = id
 			clear(candidates)
 		}
-		candidates[sandbox] = struct{}{}
+		candidates[sandbox] = obj.ETag
 	}
 	if err := flush(); err != nil {
 		return nil, err
@@ -385,7 +416,7 @@ func (s *Store) appendNodePins(ctx context.Context, dst []NodePin, nodeID string
 }
 
 func (s *Store) readPin(ctx context.Context, key, id, sandbox string) (storedPin, error) {
-	data, err := s.readObject(ctx, key, maxLifecycleBytes)
+	data, etag, err := s.readObjectWithETag(ctx, key, maxLifecycleBytes)
 	if err != nil {
 		return storedPin{}, err
 	}
@@ -393,7 +424,7 @@ func (s *Store) readPin(ctx context.Context, key, id, sandbox string) (storedPin
 	if decodeStrict(data, &pin) != nil || !validPin(pin) || pin.CheckpointID != id || pin.SandboxID != sandbox {
 		return storedPin{}, ErrCorrupt
 	}
-	return storedPin{Pin: pin, data: data}, nil
+	return storedPin{Pin: pin, data: data, etag: etag}, nil
 }
 
 func (s *Store) List(ctx context.Context, opts ListOptions) (ListPage, error) {
@@ -683,13 +714,23 @@ func (s *Store) putLifecycleBytes(ctx context.Context, key string, data []byte, 
 	return "", safeError(ctx, err)
 }
 
+func (s *Store) removeLifecycleObjectIfMatch(ctx context.Context, key, etag string) (bool, error) {
+	if !validETag(etag) {
+		return false, nil
+	}
+	return s.removeLifecycleObject(context.WithValue(ctx, gcDeleteETag{}, etag), key)
+}
+
 func (s *Store) removeLifecycleObject(ctx context.Context, key string) (bool, error) {
 	err := s.client.RemoveObject(ctx, s.config.Bucket, key, minio.RemoveObjectOptions{})
 	if err == nil {
 		return true, nil
 	}
-	if ctx.Value(gcDeleteETag{}) != nil && minio.ToErrorResponse(err).StatusCode == 412 {
-		return false, nil
+	if ctx.Value(gcDeleteETag{}) != nil {
+		response := minio.ToErrorResponse(err)
+		if response.StatusCode == 412 || response.Code == "PreconditionFailed" {
+			return false, nil
+		}
 	}
 	if err = safeError(ctx, err); err == ErrNotFound {
 		return false, nil
@@ -697,16 +738,11 @@ func (s *Store) removeLifecycleObject(ctx context.Context, key string) (bool, er
 	return false, err
 }
 
-func (s *Store) rollbackLifecycleWrite(ctx context.Context, key string, cause error, otherKeys ...string) error {
+func (s *Store) rollbackLifecycleWrite(ctx context.Context, key string, cause error) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	if _, err := s.removeLifecycleObject(ctx, key); err != nil {
 		cause = errors.Join(cause, err)
-	}
-	for _, key := range otherKeys {
-		if _, err := s.removeLifecycleObject(ctx, key); err != nil {
-			cause = errors.Join(cause, err)
-		}
 	}
 	return cause
 }

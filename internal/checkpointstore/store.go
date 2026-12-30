@@ -2,6 +2,7 @@ package checkpointstore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -292,7 +293,7 @@ func (s *Store) putImmutable(ctx context.Context, key string, reader io.Reader, 
 func (s *Store) verifyImmutable(ctx context.Context, key string, ref objectRef, reused bool) error {
 	info, err := s.verifyObject(ctx, key, ref, io.Discard)
 	if err == nil && reused && time.Since(info.LastModified) >= immutableRefreshAge {
-		return s.refreshImmutable(ctx, key, info)
+		return s.refreshImmutable(ctx, key, ref, info)
 	}
 	return err
 }
@@ -302,18 +303,38 @@ func validETag(etag string) bool {
 }
 
 // Move a reused blob out of any pending sweep before committing the manifest.
-func (s *Store) refreshImmutable(ctx context.Context, key string, info minio.ObjectInfo) error {
-	if !validETag(info.ETag) {
+func (s *Store) refreshImmutable(ctx context.Context, key string, ref objectRef, info minio.ObjectInfo) error {
+	held, release, err := s.blobLease(ctx, key, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	current, err := s.client.StatObject(held, s.config.Bucket, key, minio.StatObjectOptions{})
+	if err != nil {
+		return safeError(held, err)
+	}
+	if !validETag(current.ETag) || current.Size != ref.Bytes {
 		return ErrCorrupt
 	}
-	if strings.HasPrefix(key, s.prefix("uffd")) || strings.HasPrefix(key, s.prefix("uffd2")) || strings.HasPrefix(key, s.prefix("uffd-meta")) {
-		held, release, err := s.companionLease(ctx, key)
+	if current.ETag != info.ETag {
+		// A replacement can look fresh without containing the verified bytes.
+		verified, err := s.verifyObject(held, key, ref, io.Discard)
 		if err != nil {
 			return err
 		}
-		defer release()
-		ctx = held
+		if verified.ETag != current.ETag {
+			return ErrUnavailable // An uncoordinated writer replaced it again.
+		}
 	}
+	if !current.LastModified.IsZero() && time.Since(current.LastModified) < immutableRefreshAge {
+		return held.Err()
+	}
+	current.ContentType = cmp.Or(current.ContentType, info.ContentType)
+	return s.copyImmutable(held, key, current)
+}
+
+func (s *Store) copyImmutable(ctx context.Context, key string, info minio.ObjectInfo) error {
 	// CopySrcOptions sends MatchETag verbatim, unlike SetMatchETag.
 	src := minio.CopySrcOptions{Bucket: s.config.Bucket, Object: key, MatchETag: `"` + info.ETag + `"`}
 	dst := minio.CopyDestOptions{Bucket: s.config.Bucket, Object: key, ReplaceMetadata: true, UserMetadata: map[string]string{"Content-Type": info.ContentType}}

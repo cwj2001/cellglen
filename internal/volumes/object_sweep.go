@@ -19,7 +19,7 @@ const (
 	objectSweepGrace       = 48 * time.Hour
 	objectSweepObjects     = 256
 	objectSweepVolumes     = 32
-	objectSweepMaxManifest = 32 << 20
+	objectSweepMaxManifest = 256 << 20
 )
 
 type objectAccess uint8

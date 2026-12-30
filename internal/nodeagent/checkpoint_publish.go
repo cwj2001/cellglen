@@ -192,6 +192,23 @@ func (a *Agent) saveCheckpointExport(key, digest, phase string, record *checkpoi
 	return err == nil && changed == 1
 }
 
+func (a *Agent) retireFailedExport(key, digest string, record checkpointPublication) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	// Retire the journal first: a failed delete must not leave a replayable
+	// row without its input archive. Startup sweeps unreferenced archives.
+	result, err := a.journal.db.Exec("DELETE FROM checkpoint_publications WHERE key=? AND digest=? AND phase!='done'", key, digest)
+	if err != nil {
+		return false
+	}
+	changed, err := result.RowsAffected()
+	if err != nil || changed != 1 {
+		return false
+	}
+	a.cleanupExportStaging(record)
+	return true
+}
+
 func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkpointBackend) (out response) {
 	key := q.Key
 	operationDigest := digest(q)
@@ -293,6 +310,9 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 	// The accepted publication owns its delivery archive independently of the
 	// local snapshot. Later local deletion never revokes an unknown S3 commit.
 	defer func() {
+		if out.Code != "" && !out.Pending && !a.retireFailedExport(key, operationDigest, record) {
+			out = pending()
+		}
 		a.mu.Lock()
 		delete(a.active, q.ID)
 		a.mu.Unlock()
@@ -345,7 +365,6 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 			if capable && record.Parent == nil {
 				record.Parent, templateBase, err = a.checkpointParent(ctx, inc, snapshot, record.Captured, newRange)
 				if err != nil {
-					a.cleanupExportStaging(record)
 					return refused("node_capacity")
 				}
 				// Journal the format before the atomic archive rename. A crash
@@ -375,7 +394,6 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 		initial, e := file.Stat()
 		if e != nil || initial.Size() < 1 || initial.Size() > a.cfg.CheckpointStore.MaxArchiveBytes {
 			file.Close()
-			a.cleanupExportStaging(record)
 			return refused("checkpoint_too_large")
 		}
 		// Preparation checks the descriptor/head without decoding members;
@@ -391,7 +409,6 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 		file.Close()
 		if prepareErr != nil {
 			if errors.Is(prepareErr, worker.ErrCheckpointArchiveTooLarge) {
-				a.cleanupExportStaging(record)
 				return refused("checkpoint_too_large")
 			}
 			_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-prepare-failed")
@@ -405,7 +422,6 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 		stat, e := file.Stat()
 		file.Close()
 		if e != nil || stat.Size() < 1 || stat.Size() > a.cfg.CheckpointStore.MaxArchiveBytes {
-			a.cleanupExportStaging(record)
 			return refused("checkpoint_too_large")
 		}
 		if exportClaim != nil {
@@ -418,6 +434,17 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 		}
 	} else if phase == "delivery" {
 		if _, err = hashCheckpointFile(ctx, record.ArchivePath, &record.Archive); err != nil {
+			// v0.9.2 retired staging on a terminal refusal but left the
+			// delivery row. Only a proven missing file permits remote recovery.
+			if _, statErr := os.Lstat(record.ArchivePath); errors.Is(statErr, os.ErrNotExist) {
+				receipt, resolveErr := a.checkpoints.ResolveDelivery(ctx, record.ID, record.Archive.SHA256, record.Archive.Bytes, record.Captured.Spec, record.Parent)
+				if resolveErr == nil {
+					return a.confirmCheckpointDelivery(q, record, receipt)
+				}
+				if errors.Is(resolveErr, checkpointstore.ErrConflict) {
+					return checkpointFailure(resolveErr)
+				}
+			}
 			_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-delivery-hash-failed")
 			return pending()
 		}
@@ -446,10 +473,8 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 		case errors.Is(err, errRangeArchiveFormat):
 			// A non-Firecracker exporter has no companion contract.
 		case errors.Is(err, worker.ErrResourceUnavailable):
-			a.cleanupExportStaging(record)
 			return refused("node_capacity")
 		case errors.Is(err, checkpointstore.ErrCorrupt), errors.Is(err, checkpointstore.ErrInvalid):
-			a.cleanupExportStaging(record)
 			return checkpointFailure(err)
 		default:
 			return pending()
@@ -480,9 +505,7 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 	}
 	if err != nil {
 		out := checkpointFailure(err)
-		if !out.Pending {
-			a.cleanupExportStaging(record)
-		} else {
+		if out.Pending {
 			_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-delivery-pending")
 		}
 		return out
@@ -490,6 +513,10 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 	if !checkpointstore.ValidReceiptVersion(receipt.Version) || receipt.ID != record.ID || !validCheckpointDigest(receipt.ManifestSHA256) {
 		return pending()
 	}
+	return a.confirmCheckpointDelivery(q, record, receipt)
+}
+
+func (a *Agent) confirmCheckpointDelivery(q command, record checkpointPublication, receipt checkpointstore.Receipt) response {
 	record.Receipt = receipt
 	// Preserve confirmed receipt custody in the SAME private outcome-witness
 	// mechanism before attempting the fallible local projection.

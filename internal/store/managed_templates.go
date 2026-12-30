@@ -174,8 +174,22 @@ func (s *Store) UpsertTemplateAlias(ctx context.Context, alias, id string) error
 	defer tx.Rollback()
 	err = templateMutation(tx.ExecContext(ctx, `INSERT INTO managed_template_names(name,template_id)
  SELECT $1,template_id FROM managed_templates WHERE template_id=$2 AND status IN ('building','ready')
- ON CONFLICT(name) DO UPDATE SET template_id=excluded.template_id
- WHERE managed_template_names.name<>managed_template_names.template_id OR managed_template_names.template_id=excluded.template_id`, alias, id))
+ ON CONFLICT(name) DO NOTHING`, alias, id))
+	if errors.Is(err, templatebuild.ErrConflict) {
+		// Use a fresh statement snapshot after waiting for a concurrent
+		// reservation: its immutable alias may not have been visible above.
+		var available bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_templates
+ WHERE template_id=$1 AND status IN ('building','ready'))`, id).Scan(&available); err != nil {
+			return databaseError(err)
+		}
+		if !available {
+			return templatebuild.ErrNotFound
+		}
+		err = templateMutation(tx.ExecContext(ctx, `UPDATE managed_template_names SET template_id=$1
+ WHERE name=$2 AND (template_id=$1 OR (name<>template_id AND NOT EXISTS (
+ SELECT 1 FROM managed_templates t WHERE t.alias=managed_template_names.name)))`, id, alias))
+	}
 	if err != nil {
 		return err
 	}

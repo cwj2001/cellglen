@@ -19,6 +19,57 @@ import (
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 )
 
+func TestScopedPortCookieOriginBeforeRelay(t *testing.T) {
+	const domain = "apps.example.com"
+	var calls atomic.Int32
+	fixture := nodeagent.NewAppStreamFixtureTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}), "controller-relay", 60)
+	i := fixture.Instance
+	token, err := guestproxy.MintScopedPortToken(i.AccessToken, i.ID, 8080, time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ingress := datagateway.NewHandlerWithOptions(func(string) (datagateway.DataTarget, error) {
+		return fixture.Service, nil
+	}, datagateway.HandlerOptions{SandboxDomain: domain, AllowScopedPortCookie: true})
+	public := httptest.NewTLSServer(ingress)
+	defer public.Close()
+	client := public.Client()
+	client.Timeout = 5 * time.Second
+	host := "8080-" + i.ID + "." + domain
+	for _, tc := range []struct {
+		method, origin string
+		status         int
+	}{
+		{"POST", "https://8080-sibling." + domain, 403},
+		{"POST", "https://" + host, 204},
+		{"GET", "", 204},
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), tc.method, public.URL+"/preview", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		req.AddCookie((guestproxy.InspectOptions{}).NewScopedPortCookie(token))
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.status {
+			t.Fatalf("%s Origin %q: HTTP %d, want %d", tc.method, tc.origin, resp.StatusCode, tc.status)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("guest received %d requests", calls.Load())
+	}
+}
+
 func TestScopedPortCookieThroughExecutionNode(t *testing.T) {
 	const domain, port = "apps.example.com", 8080
 	const secureName, insecureName = "__Host-cellglen_port_token", "cellglen_port_token"

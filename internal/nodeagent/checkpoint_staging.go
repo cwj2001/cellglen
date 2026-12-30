@@ -125,13 +125,14 @@ func cleanExportDir(exports *os.File, name string, retireArchive bool) bool {
 }
 
 type stagedPublication struct {
-	id   string
-	done bool
+	id     string
+	done   bool
+	hasRow bool
 }
 
-// Publication IDs and directory names are different hashes. Only an exact
-// journal projection can authorize deletion of a surviving archive.
-func (a *Agent) stagedPublications(ctx context.Context, names []string) (map[string]stagedPublication, error) {
+// Publication IDs and directory names are different hashes. Preserve a
+// surviving archive if its row exists but cannot be validated.
+func (a *Agent) stagedPublications(ctx context.Context, names []string) (map[string]stagedPublication, map[string]bool, error) {
 	byDir := make(map[string]stagedPublication)
 	for _, name := range names {
 		if validCheckpointDigest(name) {
@@ -139,22 +140,24 @@ func (a *Agent) stagedPublications(ctx context.Context, names []string) (map[str
 		}
 	}
 	if len(byDir) == 0 {
-		return byDir, nil
+		return byDir, nil, nil
 	}
+	knownIDs := make(map[string]bool)
 	rows, err := a.journal.db.QueryContext(ctx, "SELECT key,digest,phase,payload FROM checkpoint_publications")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var key, savedDigest, phase string
 		var raw []byte
 		if err := rows.Scan(&key, &savedDigest, &phase, &raw); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		name := digestPayload([]byte(key))
-		if _, ok := byDir[name]; !ok {
-			continue
+		_, present := byDir[name]
+		if present {
+			byDir[name] = stagedPublication{hasRow: true}
 		}
 		var record checkpointPublication
 		if json.Unmarshal(raw, &record) != nil || record.Owner.Generation == 0 || record.Owner != a.owner(record.Owner.Generation) ||
@@ -163,11 +166,14 @@ func (a *Agent) stagedPublications(ctx context.Context, names []string) (map[str
 			savedDigest != digest(command{Operation: "checkpointPublish", ID: record.SnapshotID, Key: key}) {
 			continue
 		}
-		done := phase == "done" && checkpointstore.ValidReceiptVersion(record.Receipt.Version) &&
-			record.Receipt.ID == record.ID && validCheckpointDigest(record.Receipt.ManifestSHA256)
-		byDir[name] = stagedPublication{record.ID, done}
+		knownIDs[record.ID] = true
+		if present {
+			done := phase == "done" && checkpointstore.ValidReceiptVersion(record.Receipt.Version) &&
+				record.Receipt.ID == record.ID && validCheckpointDigest(record.Receipt.ManifestSHA256)
+			byDir[name] = stagedPublication{id: record.ID, done: done, hasRow: true}
+		}
 	}
-	return byDir, rows.Err()
+	return byDir, knownIDs, rows.Err()
 }
 
 // Called under agent.lock before serving, when no publisher or download reader
@@ -203,12 +209,13 @@ func (a *Agent) sweepCheckpointStaging(ctx context.Context) error {
 	if exports != nil {
 		defer exports.Close()
 	}
-	publications, err := a.stagedPublications(ctx, names)
+	publications, knownIDs, err := a.stagedPublications(ctx, names)
 	if err != nil {
 		return err
 	}
 	basesAbsent := true
 	retained := make(map[string]bool)
+	unmappedRetained := false
 	for _, name := range names {
 		switch {
 		case isCheckpointScratchDir(name, templateBaseDirPrefix):
@@ -218,10 +225,14 @@ func (a *Agent) sweepCheckpointStaging(ctx context.Context) error {
 		case isCheckpointScratchDir(name, rangeScratchDirPrefix):
 			removeCheckpointScratch(exports, name)
 		default:
-			if pub, ok := publications[name]; ok && !cleanExportDir(exports, name, pub.done) {
-				// Without a valid journal mapping no unassigned export claim
-				// can safely be released on the strength of its ID alone.
-				retained[pub.id] = true
+			if pub, ok := publications[name]; ok && !cleanExportDir(exports, name, pub.done || !pub.hasRow) {
+				if pub.id != "" {
+					retained[pub.id] = true
+				} else {
+					// An unidentified directory can still own quota, but
+					// cannot own the claim of a different, mapped export.
+					unmappedRetained = true
+				}
 			}
 		}
 	}
@@ -243,7 +254,8 @@ func (a *Agent) sweepCheckpointStaging(ctx context.Context) error {
 			name := strings.TrimPrefix(key, rangeScratchPrefix)
 			absent = isCheckpointScratchDir(name, rangeScratchDirPrefix) && (exports == nil || checkpointstore.StagingEntryAbsent(exports, name))
 		case strings.HasPrefix(key, exportPrefix):
-			absent = !retained[""] && !retained[strings.TrimPrefix(key, exportPrefix)]
+			id := strings.TrimPrefix(key, exportPrefix)
+			absent = !retained[id] && (knownIDs[id] || !unmappedRetained)
 		}
 		if absent {
 			err = a.resources.ConfirmCacheAbsent(key, a.cfg.Worker.Home)

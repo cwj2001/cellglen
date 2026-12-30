@@ -141,9 +141,38 @@ func testNetNSCustody(t *testing.T) {
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("failed host setup leaked namespace: %v", err)
 	}
-	nftRequire(t, os.WriteFile(path, nil, 0600))
+	nftRequire(t, os.WriteFile(path, []byte("foreign"), 0600))
+	if err := h.createHostVeth(1, "10.200.0.2"); !errors.Is(err, unix.EEXIST) {
+		t.Fatalf("namespace collision: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "foreign" {
+		t.Fatalf("namespace collision changed foreign artifact: %q, %v", data, err)
+	}
 	nftRequire(t, deleteNetNSNative(name)) // interrupted creation, not mounted
 	nftRequire(t, deleteNetNSNative(name)) // already gone
+
+	// Collide with a host veth whose peer belongs to a different namespace.
+	foreignNS := namespace(2)
+	nftRequire(t, createNetNSNative(foreignNS))
+	defer deleteNetNSNative(foreignNS)
+	ns, err := absolute(netnsDir+"/"+foreignNS, unix.O_RDONLY)
+	nftRequire(t, err)
+	defer ns.Close()
+	c, err := openRouteConn()
+	nftRequire(t, err)
+	defer c.Close()
+	nftRequire(t, c.addVeth(veth(1), int(ns.Fd())))
+	defer deleteLinkNative(veth(1))
+	if err := h.createHostVeth(1, "10.200.0.2"); !errors.Is(err, unix.EEXIST) {
+		t.Fatalf("veth collision: %v", err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("veth collision leaked the newly created namespace: %v", err)
+	}
+	if present, err := interfaceExists(veth(1)); err != nil || !present {
+		t.Fatalf("veth collision removed foreign link: present=%t err=%v", present, err)
+	}
 }
 
 func testNetlinkSlot(t *testing.T, warm, ipv6 bool) {

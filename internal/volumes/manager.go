@@ -140,13 +140,25 @@ func (m *Manager) List(ctx context.Context, opts ListOptions) (ListResult, error
 	return m.store.ListVolumes(ctx, opts)
 }
 
+type localDeleteCatalog interface {
+	deleteLocalVolume(context.Context, Volume, *LocalDriver) error
+}
+
 // Delete reserves the idle volume before any destructive I/O. A failed driver
 // delete leaves it deleting, so a retry is safe and no new lease can start.
 func (m *Manager) Delete(ctx context.Context, id string, expectedRevision uint64) error {
 	if m.driver != nil {
+		local, _ := m.driver.(*LocalDriver)
+		catalog, _ := m.store.(localDeleteCatalog)
+		if local != nil && catalog == nil {
+			return ErrUnsupportedState
+		}
 		v, err := m.store.UpdateVolumeState(ctx, id, VolumeStateDeleting, expectedRevision, m.now())
 		if err != nil {
 			return err
+		}
+		if local != nil {
+			return catalog.deleteLocalVolume(ctx, v, local)
 		}
 		if err := m.changeObjectImage(ctx, v, m.driver.Delete); err != nil {
 			return err
