@@ -1,0 +1,29 @@
+internal/datagateway/relay_request_body_test.go
+  s_de0d02a53d7492::t_b64d07b09e7571 1-116
+operations/README.md
+  s_de0d02a53d7492::t_7e7c854ebe068e 333-342,362-363
+internal/guestproxy/duplex.go
+  s_de0d02a53d7492::t_1d9b98b28fa27d 1-14
+internal/nodeagent/relay_request_body_test.go
+  s_de0d02a53d7492::t_724138f4169ad6 1-179
+internal/datagateway/handler.go
+  s_de0d02a53d7492::t_7836c555bcab1b 64-67
+internal/nodeagent/agent.go
+  s_de0d02a53d7492::t_fb8d0e0e47b3f5 400-403
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a8af3d95acc113e4ca2d810cc36491be1a144328",
+  "prompts": {},
+  "sessions": {
+    "s_de0d02a53d7492": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18f96-8f85-7086-a7ff-af9b6a6f75e4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

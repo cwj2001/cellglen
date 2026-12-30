@@ -1,0 +1,31 @@
+validation/acceptance-cells/cell.py
+  s_9b8faa00660180::t_75188ecc04d6fc 147,156,168-169,179-185,199-203
+scripts/build-acceptance-source-constructor.py
+  s_9b8faa00660180::t_beca56aaa2db0a 15-17,100,112-114,200-202,221-222,226-239
+validation/test_acceptance_cell_cli.py
+  s_9b8faa00660180::t_a88366c07e833e 43,51-61,69,95-139,141-147,149-151
+scripts/test_build_acceptance_source_constructor.py
+  s_9b8faa00660180::t_335ef58de84d84 107-108,110-129
+validation/acceptance-cells/deployment.py
+  s_9b8faa00660180::t_a8fe56661d42fd 278-279,308-313,316,318,324,335-336,340-343,348,353-354,633,788-796,798-799,849-851
+validation/test_acceptance_cell_deployment.py
+  s_9b8faa00660180::t_d8d13fadfeb4b7 19,132-133,136,155-172,183,197,217,228,240
+validation/acceptance-cells/qualify.py
+  s_9b8faa00660180::t_1ee9515d5033ea 245,251,253
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5e20d0a427e938f9573bd72d18207f4537b26af5",
+  "prompts": {},
+  "sessions": {
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,48 @@
+validation/pki-renewal/gateway_test.go
+  s_09cfb85d699ef9::t_93b81bfa5c37f6 1-116
+  s_360fbcc44c21a6::t_44d342b3b50c53 117-171
+validation/pki-renewal/consumer_test.go
+  s_09cfb85d699ef9::t_aa9e9df27e2c0b 34,47-48
+  s_09cfb85d699ef9::t_bc2a66980742f1 1-33,35-46,49-63
+validation/pki-renewal/consumer.go
+  s_09cfb85d699ef9::t_cfc35f0adc5604 7,34-41,151-153,205-210,221-223,231-233,241-243,251-253,313,460,468-471,579-581
+  s_09cfb85d699ef9::t_218578cc0a8b56 74,84,88,90,258-303,307-309,363,388-391,403-409
+  s_09cfb85d699ef9::t_2c76d45ea76b1b 59,144-146,169-171,181-183,193-195,202-204,616-622,651-655
+  s_09cfb85d699ef9::t_a0114cc079acb0 1-6,8-19,24-33,42-58,60-73,75-83,85-87,89,91-143,147-150,154-168,172-180,184-192,196-201,211-220,224-230,234-240,244-250,254-257,304-306,310-312,314-353,355-362,364-387,392-402,410-459,461-467,472-578,582,664-665
+  s_09cfb85d699ef9::t_69387aeb9cfa58 354
+  s_09cfb85d699ef9::t_6f497c7876fd42 20-21,583-615,623-650,656-663
+  s_360fbcc44c21a6::t_3746450a2a13b6 22-23
+validation/pki-renewal/certificates.go
+  s_09cfb85d699ef9::t_d130c6925314e1 1-64
+  s_360fbcc44c21a6::t_5e1a831b35842d 65-90
+validation/pki-renewal/cmd/main.go
+  s_09cfb85d699ef9::t_428f410de02d07 1-37
+validation/pki-renewal/cleanup_test.go
+  s_09cfb85d699ef9::t_a11469fa7bf9a4 1-63,65,67-69,71-75,77-86,88-104,106-112
+  s_09cfb85d699ef9::t_0de954790af483 64,66,70,76,87,105
+  s_360fbcc44c21a6::t_07abbd08a8cc4a 113-167
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "42e92f190efbb39bf565e27631d401e192f0b6b1",
+  "prompts": {},
+  "sessions": {
+    "s_09cfb85d699ef9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15f94-8545-71b8-959a-6d23a3609b49",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_360fbcc44c21a6": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e25-5dee-75cd-9cef-a31a822e039f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

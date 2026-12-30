@@ -1,0 +1,14 @@
+build/p0p1-functional-20261020/shared-checkpoint-verification.json
+  h_80542e13e8372a 246-270
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0ff5e8bea87d5d7f1ea193080cec9e5df1c123cc",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

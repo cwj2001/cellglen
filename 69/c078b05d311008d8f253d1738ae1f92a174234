@@ -1,0 +1,71 @@
+internal/fctemplate/builder.go
+  s_a89da1666f69a0::t_d9c9b2b0e8b55e 26,69-70,96-107,130-133,176,178,282-283,285,294-309,379-390,435-436,438,521,566,575,578-580,656,684,694
+internal/fctemplate/ext4_meta.go
+  s_c802e742cdc4d4::t_44e022b61e4b20 1-401
+internal/fctemplate/ext4_meta_test.go
+  s_c802e742cdc4d4::t_772244962cb163 1-82
+internal/fctemplate/manifest.go
+  s_a89da1666f69a0::t_68c7dd29046bf3 22,31-33,61-69,139-141
+internal/fctemplate/manifest_test.go
+  s_7e4bca4349586c::t_62e6db4cfca574 355-358,397-438
+internal/fctemplate/oci_options_test.go
+  s_a89da1666f69a0::t_2378e29461fea4 1-58
+internal/fctemplate/oci_rootfs.go
+  s_a89da1666f69a0::t_a470945d39c0fa 1-158
+internal/fctemplate/oci_rootfs_test.go
+  s_a89da1666f69a0::t_dfa1bd4104b701 1-221
+internal/worker/fc_checkpoint.go
+  s_a89da1666f69a0::t_6b7e327c8a1bcc 49,54-61,71,142-148,536
+internal/worker/fc_checkpoint_import.go
+  s_a89da1666f69a0::t_ba49645cadbfa1 443,448-449,540,550,558
+internal/worker/fc_checkpoint_import_test.go
+  s_7e4bca4349586c::t_a14cdc81f482bc 15,24-25,42,53-56,61-70,73,76,116-129,133,142-144
+internal/worker/fc_checkpoint_test.go
+  s_a89da1666f69a0::t_589c37bd72e73f 67-98
+internal/worker/fc_cold_create_test.go
+  s_a89da1666f69a0::t_6f3905c6b1ddde 14,106-158
+internal/worker/fc_diff_checkpoint_test.go
+  s_a89da1666f69a0::t_44eb1d1737d415 12,151,179,204
+internal/worker/fc_driver.go
+  s_a89da1666f69a0::t_62f901e5c85ebc 19,32-33
+internal/worker/fc_engine.go
+  s_a89da1666f69a0::t_a56705327231bc 42,716,1127-1129,1223-1234,1262,1403-1404,1408-1410,1414-1416,1500-1506
+internal/worker/fc_sharedfs_test.go
+  s_a89da1666f69a0::t_89456ef48139b7 21,43,46-47,192,281-283,347-351
+internal/worker/fc_template_checkpoint_test.go
+  s_7e4bca4349586c::t_fc4ce9c77bd21c 4,9-10,29-32,54-58
+internal/worker/spec_selector_test.go
+  s_7e4bca4349586c::t_dc8071e0afca21 13,19-21,24-25,35,49-51
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "69c078b05d311008d8f253d1738ae1f92a174234",
+  "prompts": {},
+  "sessions": {
+    "s_7e4bca4349586c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2b3ab-dbaa-72ae-8d78-054c5aca5960",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_c802e742cdc4d4": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "d5717a10-eba8-48a9-af23-5392349ea479",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

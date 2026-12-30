@@ -1,0 +1,44 @@
+internal/buildinfo/buildinfo.go
+  s_7472b0fa89be9c::t_8d5460af15869e 153
+internal/cli/up.go
+  s_7472b0fa89be9c::t_36747ff314151f 17-18,73,167,180-193,195,199-240,261-271,376-381,464-473,482-484,490-492,497-506,528,536,557-563,594-596,599,601-612,614
+  s_7472b0fa89be9c::t_994e348cf69176 194,196-198
+internal/cli/template_test.go
+  s_7472b0fa89be9c::t_4ebd699821ce02 517-562
+internal/buildinfo/buildinfo_test.go
+  s_7472b0fa89be9c::t_c699d6c9f96afd 18,39,52,56,62,85,89,96,117,125,131-132,153,161,197
+CONTRIBUTING.md
+  s_7472b0fa89be9c::t_c29523d68f35c9 32-33
+internal/cli/host.go
+  s_7472b0fa89be9c::t_54a10fae1cd351 958-961,969-980,1051-1053,1057-1065
+internal/fctemplate/builder_test.go
+  s_7472b0fa89be9c::t_4a57bb5b035276 4,36,58,64,67,70,76,80,82,86-95,113-114
+internal/cli/up_test.go
+  s_7472b0fa89be9c::t_dc3e8584abb091 9,17-25,29-32,59,68,84-92,173-218,274,285,289-291,293,296,304-305,308,312,345-360,363,375-430
+internal/fctemplate/builder.go
+  s_7472b0fa89be9c::t_d424b7bca18a57 30,62-64,77-79,89-102,137-141,145-150,162-165,168,172-173,184,187-189,195-196,201-202,219,225,228-229,232-293,381
+internal/fctemplate/manifest.go
+  s_7472b0fa89be9c::t_8653b796850eac 45
+internal/cli/template.go
+  s_7472b0fa89be9c::t_386dc744b6b5ab 36,57,68,110,157,169-171,272-275,283-286,309-312,316-318,333-339,350,388-393
+internal/cli/ops_host_test.go
+  s_7472b0fa89be9c::t_f5e83f1d8a3c0c 878-898
+internal/cli/init.go
+  s_7472b0fa89be9c::t_4e667806c1fc06 61
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "40dae38dbb6325b56453618db36cd4b357360614",
+  "prompts": {},
+  "sessions": {
+    "s_7472b0fa89be9c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "ec3b15c5-6430-45b5-a25b-8355eb133d14",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

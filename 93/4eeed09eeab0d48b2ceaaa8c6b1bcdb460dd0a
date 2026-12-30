@@ -1,0 +1,16 @@
+docs/guides/checkpoints.md
+  h_80542e13e8372a 141,145-146,160,170-177,179,181
+docs/operations/backup-and-recovery.md
+  h_80542e13e8372a 118
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "934eeed09eeab0d48b2ceaaa8c6b1bcdb460dd0a",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

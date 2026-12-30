@@ -1,0 +1,21 @@
+AGENTS.md
+  s_0a9554fa6c93f7::t_f2343f277cd04b 15
+  s_0a9554fa6c93f7::t_f9648e6d9a0661 14
+  s_0a9554fa6c93f7::t_03d1cfabc99d5b 1-13,16-33
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e626645f9944fe0702400df6ffb4a47bb533acc6",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}

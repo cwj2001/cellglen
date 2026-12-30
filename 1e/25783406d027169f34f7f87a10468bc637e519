@@ -1,0 +1,35 @@
+internal/envd/server.go
+  s_eabb1a0331fd75::t_dbdb82ca5ed397 63-67
+internal/envd/watch_linux.go
+  s_eabb1a0331fd75::t_ee6ac0c1d76990 139-147
+internal/envd/process.go
+  s_eabb1a0331fd75::t_dbdb82ca5ed397 92-102
+  s_eabb1a0331fd75::t_cebb48aeb51ffd 245,326-327,332-342,357,368,507-508,522-524,562,589-624,626,628-629,631,638,654-657,687-690,697,711
+internal/cli/doctor.go
+  s_eabb1a0331fd75::t_6214f07eaa9cff 49,1087
+internal/envd/proto_types.go
+  s_eabb1a0331fd75::t_80f10694c74a7c 643
+internal/envd/contracts_test.go
+  s_eabb1a0331fd75::t_babd2a0f20de1d 396-400
+  s_eabb1a0331fd75::t_a4b8831726cb16 440-442,446
+  s_eabb1a0331fd75::t_6c003c11d65e90 402-403
+  s_eabb1a0331fd75::t_99556c8e8dbf4e 9-10,18,20,309-395,401,404-439,443-445,447-591
+internal/envd/auth.go
+  s_eabb1a0331fd75::t_a58930068f580f 132-134
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1e25783406d027169f34f7f87a10468bc637e519",
+  "prompts": {},
+  "sessions": {
+    "s_eabb1a0331fd75": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f29de677-f25a-4ee7-a0cf-7c19f34c2c41",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

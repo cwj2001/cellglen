@@ -1,0 +1,19 @@
+operations/README.md
+  s_4edfb61df20b10::t_66b4a273b85b87 5,30,32,112,117-124,126,128,130,132
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1804c4acc8facbb5dea499f0ffa1e13a24c43a53",
+  "prompts": {},
+  "sessions": {
+    "s_4edfb61df20b10": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16176-72a6-76f2-b5ef-a634e2e00fce",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

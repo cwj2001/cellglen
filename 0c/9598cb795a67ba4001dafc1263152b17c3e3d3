@@ -1,0 +1,30 @@
+internal/server/policy_reconciler_test.go
+  s_8cb0eba5890595::t_6fb97c56293731 446-451,453-454
+  s_8cb0eba5890595::t_972ccc5d574e6a 5,452
+docs/reference/configuration.md
+  s_d6261d4d6441a5::t_1145dfe15b41fd 389
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0c9598cb795a67ba4001dafc1263152b17c3e3d3",
+  "prompts": {},
+  "sessions": {
+    "s_8cb0eba5890595": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1b809-c04d-72d6-9dea-2f3ee3d26942",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_d6261d4d6441a5": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19a66-bf7b-736c-9864-879054ca37be",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

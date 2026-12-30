@@ -1,0 +1,21 @@
+cmd/metadata-migrate/original_publication_test.go
+  s_83d70dbc3227b1::t_683284b466eb79 140-148,182-184,200,213,218,223-227,235-238,252-255,272-274
+internal/legacymetadata/export.go
+  s_83d70dbc3227b1::t_57989ebb36571d 727-728,730-746
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c9e702cdbb37b39d43e56b429cd0055eea778eb7",
+  "prompts": {},
+  "sessions": {
+    "s_83d70dbc3227b1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17d25-a94d-7149-b0d2-5ca66f2ab5c6",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

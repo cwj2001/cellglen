@@ -1,0 +1,16 @@
+internal/server/node_observer_test.go
+  h_80542e13e8372a 686
+operations/sdk-support.md
+  h_80542e13e8372a 251-257
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "030f69a2f22d7b5ec8edcc502e615c780d0e4ece",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

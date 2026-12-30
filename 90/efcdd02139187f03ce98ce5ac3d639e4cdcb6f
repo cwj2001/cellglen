@@ -1,0 +1,62 @@
+internal/worker/native_metrics_recovery_linux.go
+  s_db3ed4c52bc238::t_5e4b9b4a7da031 1-6,8-149,151-162,164-165,167-174,180-256,261-315,319-333,335-527,532-573,580-581,584-585,590-591,593,618
+  s_db3ed4c52bc238::t_d834c4bf293cb7 257-260,528-531
+  s_db3ed4c52bc238::t_8ca4464ebd95e2 150,163,166,175-179
+  s_db3ed4c52bc238::t_f982f21b8d90d0 334,579,586,592,594-617
+  s_db3ed4c52bc238::t_3f8a219495a978 7
+  s_db3ed4c52bc238::t_af290126934267 316-318
+  s_db3ed4c52bc238::t_f84144b7b61c02 574-578
+  s_db3ed4c52bc238::t_511e715d71d90b 582-583
+  s_db3ed4c52bc238::t_bcfa163fed9a69 587-589
+internal/worker/native_worker.go
+  s_db3ed4c52bc238::t_4c3bac5c01b7ab 377,405-407,409-410,412-417
+  s_db3ed4c52bc238::t_d8bc4918522de8 418-419
+internal/worker/staging_native_test.go
+  s_db3ed4c52bc238::t_f7c3cf787d1c96 1843-1857
+operations/native-physical-fixture-plan.md
+  s_db3ed4c52bc238::t_d9dad5b403a410 43,53-56,81-83,90-92,141
+internal/worker/native_metrics_recovery_linux_test.go
+  s_db3ed4c52bc238::t_0ee798294a3001 1-4,6-168,170-200,209-233,235-260,263-380
+  s_db3ed4c52bc238::t_c4a018739d059d 381-393,395-399,403-448
+  s_db3ed4c52bc238::t_cdbfe59e43b416 5,169,201-208,234,261-262,400-402
+  s_0a9554fa6c93f7::t_dd43d2eaeab3c6 394
+  s_db3ed4c52bc238::t_fafa0e244dceab 449-622
+internal/worker/resident_control_linux.go
+  s_a7503316bd75f2::t_c12096268b9217 598,614,623,625-626,707-726
+internal/worker/resident_control_transition_linux_test.go
+  s_db3ed4c52bc238::t_ed23c7ed24ed9d 4,11,345-456
+internal/worker/staging_native_readonly_linux.go
+  s_db3ed4c52bc238::t_01a161e821d691 230,320-366
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "90efcdd02139187f03ce98ce5ac3d639e4cdcb6f",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_a7503316bd75f2": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18656-de22-7783-a979-f72ae6ca37f3",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_db3ed4c52bc238": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c90-8366-723b-b4e9-fe07f7f5b432",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

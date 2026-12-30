@@ -1,0 +1,52 @@
+internal/nodeagent/remote_suspension.go
+  s_457cd36d83e241::t_39265a4bffef95 497-499
+internal/nodeagent/checkpoint_capture.go
+  s_457cd36d83e241::t_4914252d7b37c8 9,35,65-69,73,78,106,113-125
+  s_457cd36d83e241::t_df8f3e12579119 126
+internal/nodeagent/suspension.go
+  s_457cd36d83e241::t_fe391210978a3b 195-198,239,672
+  s_5c82aac64de1f1::t_1ab638a28ac57e 673-674
+internal/checkpointstore/envd_test.go
+  s_457cd36d83e241::t_42d359bba1c140 12,16-17,25,31-36
+  s_457cd36d83e241::t_a6d4a74f68446a 37
+internal/checkpointstore/store.go
+  s_457cd36d83e241::t_dd529eeefeca68 13,48,53-55
+internal/checkpointstore/types.go
+  s_457cd36d83e241::t_93c3e15639325f 15,47,63,85-87,123-131,134-135
+internal/nodeagent/checkpoint_envd_test.go
+  s_457cd36d83e241::t_aabc10a37d134c 26
+internal/nodeagent/checkpoint_import.go
+  s_457cd36d83e241::t_5bf6f958a78902 11,176-188,226,318-320
+internal/nodeagent/checkpoint_schema_test.go
+  s_457cd36d83e241::t_ee01b9753bc89d 40-41,53,59
+internal/nodeagent/egress_policy.go
+  s_457cd36d83e241::t_624427f0ec5f0b 15-23
+internal/nodeagent/executor.go
+  s_457cd36d83e241::t_228524aa2e8877 344-347
+internal/nodeagent/remote_envd_observation_test.go
+  s_457cd36d83e241::t_bda0d9c7cddc58 38
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "32b4067c18031f33d039276d18ee2063f5c2fc33",
+  "prompts": {},
+  "sessions": {
+    "s_457cd36d83e241": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-5492-7229-8234-be841fb0636d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_5c82aac64de1f1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c42b-0ba6-76fa-a79c-e03866322801",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
