@@ -248,6 +248,7 @@ func TestContendedCapacityStillRejectsInvalidPublishedEvidence(t *testing.T) {
 		{"future-clock", "unavailable", "resource_unavailable", func(n *NodeResources) { n.frame.at = time.Now().Add(time.Hour) }},
 		{"invalid-pending", "unavailable", "resource_unavailable", func(n *NodeResources) { n.pending = 1 }},
 		{"invalid-claims", "unavailable", "resource_unavailable", func(n *NodeResources) { n.cpu = 1000 }},
+		{"negative-claims", "unavailable", "resource_unavailable", func(n *NodeResources) { n.cpu, n.activeClaims = 1, -1 }},
 		{"invalid-denominator", "unavailable", "resource_unavailable", func(n *NodeResources) { n.frame.capacity = 0 }},
 		{"sequence-exhausted", "unavailable", "resource_unavailable", func(n *NodeResources) { n.placementSequence.Store(math.MaxUint64) }},
 	} {
@@ -272,6 +273,68 @@ func TestContendedCapacityStillRejectsInvalidPublishedEvidence(t *testing.T) {
 				t.Fatal("invalid capacity read joined the admission mutex queue")
 			}
 		})
+	}
+}
+
+func TestPlacementCapacityWhileSettling(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		active int64
+	}{
+		{"alone", 0},
+		{"with-active-1m-claim", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, _ := openStateReserveResourcesWithConfig(t, NodeResourceConfig{MemoryPolicy: MeasuredHeadroom, StartupMemoryPercent: 100})
+			const ram = 64 << 20
+			claim := acquireResource(t, n, "settling", 1000, ram)
+			if tc.active != 0 {
+				other := acquireResource(t, n, "active", 1, ram)
+				defer finishResource(t, other, false, false)
+			}
+
+			writer, err := n.db.Conn(t.Context())
+			fcMust(t, err)
+			defer writer.Close()
+			waits := n.db.Stats().WaitCount
+			done := make(chan error, 1)
+			go func() { done <- claim.Finish(true, true) }()
+			waitBatchCondition(t, func() bool { return n.db.Stats().WaitCount > waits })
+
+			n.mu.Lock()
+			held := n.claims[claim.sid] == claim
+			n.mu.Unlock()
+			p := n.ObservePlacementCapacity(t.Context())
+			if !held || p.Capacity.Availability != "available" || p.ResourceSequence == 0 ||
+				p.ActiveStartupClaims != tc.active || p.Capacity.ClaimedCPUMilli != tc.active ||
+				p.Capacity.CommittedMemoryBytes != (1+tc.active)*ram || p.Capacity.PendingMemoryBytes != tc.active*ram {
+				t.Fatalf("settling SID held=%t, placement=%+v", held, p)
+			}
+			requireLedgerResident(t, n, claim.sid, "reserved", ram, "")
+			fcMust(t, writer.Close())
+			fcMust(t, <-done)
+			requireLedgerResident(t, n, claim.sid, "resident", 0, "")
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if n.claims[claim.sid] != nil || n.committed != tc.active*ram || n.activeClaims != tc.active {
+				t.Fatalf("after settlement: claims=%d active=%d committed=%d", len(n.claims), n.activeClaims, n.committed)
+			}
+		})
+	}
+}
+
+func TestActiveClaimsRollbackOnFailedPersistence(t *testing.T) {
+	n, _ := diagnosticResourcePool(t)
+	_, err := n.db.Exec("CREATE TRIGGER fail_reservation AFTER INSERT ON resident BEGIN SELECT RAISE(ABORT,'reservation failed'); END")
+	fcMust(t, err)
+	if c, err := n.Acquire(t.Context(), "failed", "/owned/home", 1, 1<<20); c != nil || err == nil || err.Error() != "reservation failed" {
+		t.Fatalf("expected failed persistence: claim=%v err=%v", c, err)
+	}
+	requireLedgerResident(t, n, "failed", "", 0, "")
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.activeClaims != 0 || n.cpu != 0 || len(n.claims) != 0 || n.pending != 0 || n.committed != 0 || n.capacitySnapshot.Load().claims != 0 {
+		t.Fatalf("failed reservation left claims=%d active=%d cpu=%d pending=%d committed=%d", len(n.claims), n.activeClaims, n.cpu, n.pending, n.committed)
 	}
 }
 

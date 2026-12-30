@@ -93,12 +93,15 @@ func TestInvalidStartingCountersNeverEarnCPUCredits(t *testing.T) {
 		{"pid-reuse", processCounters{start: 1}, processCounters{start: 2, user: 20, guest: 20}},
 		{"guest-exceeds-user-system-delta", processCounters{start: 1, user: 50, guest: 10}, processCounters{start: 1, user: 51, guest: 30}},
 		{"counter-reset", processCounters{start: 1, user: 20, guest: 20}, processCounters{start: 1, user: 10, guest: 10}},
+		{"system-reset", processCounters{start: 1, system: 1}, processCounters{start: 1, user: 2, guest: 1}},
+		{"guest-reset", processCounters{start: 1, user: 2, guest: 2}, processCounters{start: 1, user: 3, guest: 1}},
+		{"delta-overflow", processCounters{start: 1}, processCounters{start: 1, user: ^uint64(0), system: 2, guest: 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			old := &linuxSnapshot{at: now, domains: []cpuDomain{{path: "node", quota: 4000}}, runs: map[string]processCounters{"vm": tc.before}}
 			current := &linuxSnapshot{at: now.Add(100 * time.Millisecond), busy: 20, domains: []cpuDomain{{path: "node", quota: 4000, usage: 200000}}, runs: map[string]processCounters{"vm": tc.after}}
 			frame := cpuHeadroom(resourceFrame{capacity: 4000}, current, old, 8000)
-			if frame.err != nil || frame.freeCPU != 2000 || frame.reason == "" {
+			if frame.err != nil || frame.reason != "" || frame.guestCreditReason == "" || frame.freeCPU != 2000 {
 				t.Fatalf("invalid counter credited CPU or lost reason: %+v", frame)
 			}
 		})
@@ -112,6 +115,120 @@ func TestInvalidStartingCountersNeverEarnCPUCredits(t *testing.T) {
 	current.domains[0].usage = 99
 	if frame := cpuHeadroom(resourceFrame{}, current, old, 8000); frame.err == nil {
 		t.Fatal("cgroup counter reset minted idle")
+	}
+}
+
+func TestGuestCreditSkewIsLocalToOneRun(t *testing.T) {
+	n, _ := diagnosticResourcePool(t)
+	now := time.Now()
+	old := &linuxSnapshot{at: now.Add(-100 * time.Millisecond), runs: map[string]processCounters{
+		"valid":  {start: 1},
+		"skewed": {start: 2, user: 20, guest: 10},
+	}}
+	current := &linuxSnapshot{at: now, busy: 20, runs: map[string]processCounters{
+		"valid":  {start: 1, user: 5, guest: 5},
+		"skewed": {start: 2, user: 21, guest: 12}, // guest advanced two ticks, user only one
+	}}
+	n.mu.Lock()
+	frame := cpuHeadroom(n.frame, current, old, 4000)
+	n.frame = frame
+	n.publishCapacityLocked()
+	n.mu.Unlock()
+
+	// Only the five valid ticks come off the twenty busy ticks.
+	if frame.err != nil || frame.reason != "" || frame.guestCreditReason == "" || frame.freeCPU != 2500 {
+		t.Fatalf("mixed guest counters: %+v", frame)
+	}
+	if a := n.AdmissionWithDisk(2500, 1<<20, 0, 0); !a.Accepting || a.Reason != "" || a.AvailableCPU != 2500 {
+		t.Fatalf("guest skew closed admission: %+v", a)
+	}
+	if p := n.ObservePlacementCapacity(t.Context()); p.Capacity.Availability != "available" || p.ResourceSequence == 0 || p.Capacity.AvailableCPUMilli != 2500 {
+		t.Fatalf("guest skew invalidated placement: %+v", p)
+	}
+	if m, ok := n.ObservePhysicalMemory(t.Context()); !ok || m.AvailableBytes <= 0 {
+		t.Fatalf("guest skew hid physical memory: %+v, ok=%t", m, ok)
+	}
+	if s := n.Status(); s.Reason != "" {
+		t.Fatalf("advisory guest skew leaked into status: %q", s.Reason)
+	}
+}
+
+func TestGuestCreditAggregateBoundaries(t *testing.T) {
+	now := time.Unix(1, 0)
+	for _, tc := range []struct {
+		name        string
+		busy, usage uint64
+		management  bool
+		rejected    bool
+		wantFree    int64
+	}{
+		{"equal", 10, 100_000, false, false, 4000},
+		{"one-tick-over-host", 9, 100_000, false, true, 3000},
+		{"one-microsecond-over-cgroup", 10, 99_999, false, true, 3000},
+		{"management-stays-busy", 10, 20_000, true, false, 3800},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := &linuxSnapshot{at: now, runs: map[string]processCounters{"vm": {start: 1}}, domains: []cpuDomain{
+				{path: "child", quota: 4000, excludeStartingGuest: tc.management},
+				{path: "parent", quota: 4000},
+			}}
+			current := &linuxSnapshot{at: now.Add(100 * time.Millisecond), busy: tc.busy,
+				runs: map[string]processCounters{"vm": {start: 1, user: 10, guest: 10}},
+				domains: []cpuDomain{
+					{path: "child", quota: 4000, usage: tc.usage, excludeStartingGuest: tc.management},
+					{path: "parent", quota: 4000, usage: 100_000},
+				},
+			}
+			frame := cpuHeadroom(resourceFrame{capacity: 4000}, current, old, 4000)
+			if frame.err != nil || frame.reason != "" || frame.freeCPU != tc.wantFree ||
+				(frame.guestCreditReason != "") != tc.rejected || (frame.current == nil) != tc.rejected {
+				t.Fatalf("want free=%d rejected=%t, got %+v", tc.wantFree, tc.rejected, frame)
+			}
+		})
+	}
+}
+
+func TestGuestCreditRejectionSurvivesConcurrentFinish(t *testing.T) {
+	n, r := diagnosticResourcePool(t)
+	start := func(sid string, pid uint32) *StartupClaim {
+		c := acquireResource(t, n, sid, 100, 1<<20)
+		fcMust(t, c.BeginNative())
+		fcMust(t, c.Register(RunIdentity{PID: pid, StartTicks: 1}, "/pinned/native"))
+		return c
+	}
+	departing, staying := start("departing", 2), start("staying", 3)
+	defer finishResource(t, staying, true, true)
+	n.observeSample() // establish both births
+	r.mu.Lock()
+	r.hostTicks, r.usageUS, r.guestTicks = 10, 100_000, 6 // twelve ticks together, six after Finish
+	r.mu.Unlock()
+
+	// Pause publication at the ledger probe, after sampling both runs.
+	db := n.readHandle()
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(t.Context())
+	fcMust(t, err)
+	waits := db.Stats().WaitCount
+	published := make(chan struct{})
+	go func() { n.observeSample(); close(published) }()
+	defer func() { conn.Close(); <-published }()
+	waitBatchCondition(t, func() bool { return db.Stats().WaitCount > waits })
+	finishResource(t, departing, true, true)
+	fcMust(t, conn.Close())
+	<-published
+
+	n.mu.Lock()
+	frame := n.frame
+	n.mu.Unlock()
+	if frame.err != nil || frame.reason != "" || frame.guestCreditReason == "" || frame.current != nil || frame.freeCPU != 3000 {
+		t.Fatalf("Finish resurrected rejected credit: %+v", frame)
+	}
+	if r.old.runs[departing.sid].guest != 6 || r.old.runs[staying.sid].guest != 6 {
+		t.Fatalf("publication changed the sampler baseline: %+v", r.old.runs)
+	}
+	n.observeSample()
+	if s := n.Status(); s.Reason != "" || s.AvailableCPU != 3600 {
+		t.Fatalf("next interval lost the remaining run's valid credit: %+v", s)
 	}
 }
 

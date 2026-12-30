@@ -55,7 +55,7 @@ func (n *NodeResources) capacityLocked() capacitySnapshot {
 		at: n.frame.at, capacity: n.frame.capacity, freeCPU: n.frame.freeCPU,
 		memoryEnvelope: n.frame.memoryEnvelope,
 		committed:      n.committed, pending: n.pending, cpu: n.cpu,
-		claims: int64(len(n.claims)), waiting: len(n.queue),
+		claims: n.activeClaims, waiting: len(n.queue),
 		policy: n.cfg.MemoryPolicy, pool: n.cfg.MemoryPoolBytes,
 		cadence: n.cadence, epoch: n.placementEpoch,
 		frameReason:     n.frame.reason,
@@ -325,7 +325,7 @@ retry:
 		cached.memory < 0 || cached.memory > cached.memoryTotal ||
 		(cached.dedicatedMemoryValid && (cached.dedicatedMemoryTotal <= 0 || cached.dedicatedMemoryAvail > cached.dedicatedMemoryTotal)) ||
 		cached.committed < 0 || cached.pending < 0 || cached.pending > cached.committed ||
-		(claims == 0) != (cached.cpu == 0) || claims > cached.cpu {
+		claims < 0 || (claims == 0) != (cached.cpu == 0) || claims > cached.cpu {
 		s.Availability, s.ReasonCode = "unavailable", "resource_unavailable"
 		return observation, n.db
 	}

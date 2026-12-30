@@ -108,7 +108,12 @@ func TestRuntimeCPUSampledMembership(t *testing.T) {
 	if err := cmd.Wait(); err != nil {
 		t.Fatal(err)
 	}
-	check(t, false) // death cannot wait for the TTL
+	// Death cannot wait for the TTL, but is not an identity failure.
+	var frame resourceFrame
+	if counters := reader.readStartingCounters(&frame, runs); len(counters) != 0 || frame.err != nil || frame.reason != "" ||
+		frame.guestCreditReason != "starting native run exited; no guest credit" {
+		t.Fatalf("exited run: counters=%v frame=%+v", counters, frame)
+	}
 }
 
 // This fixture exercises production SQLite policy/receipt code, NOT a kernel
@@ -1790,7 +1795,7 @@ func TestRuntimeCPUFinishBeforeIntentSettlesOnlyOwnNoEffectReservation(t *testin
 	runtimeCPUEnrollSQL(t, n)
 	runtimeCPUSQLReservation(t, n, "reserved")
 	claim := &StartupClaim{node: n, sid: "reserved", cpu: 1000, memory: 1 << 30, newReservation: true}
-	n.claims[claim.sid], n.cpu, n.pending = claim, claim.cpu, claim.memory
+	n.claims[claim.sid], n.cpu, n.activeClaims, n.pending = claim, claim.cpu, 1, claim.memory
 	if err := claim.Finish(false, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1969,7 +1974,7 @@ func TestRuntimeCPUPreIntentPolicyRefusalCanSettleOwnNoEffectReservation(t *test
 	runtimeCPUEnrollSQL(t, n)
 	runtimeCPUSQLReservation(t, n, "reserved")
 	claim := &StartupClaim{node: n, sid: "reserved", cpu: 1000, memory: 1 << 30, newReservation: true}
-	n.claims[claim.sid], n.cpu, n.pending = claim, claim.cpu, claim.memory
+	n.claims[claim.sid], n.cpu, n.activeClaims, n.pending = claim, claim.cpu, 1, claim.memory
 	n.cfg.RuntimeCPU.Weight++
 	if err := claim.BeginNative(); err == nil || claim.nativeIntent {
 		t.Fatalf("changed policy entered native/group intent: intent=%v err=%v", claim.nativeIntent, err)

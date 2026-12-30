@@ -580,13 +580,21 @@ func (r *linuxResourceReader) readStartingCounters(frame *resourceFrame, runs ma
 		}
 		if _, err := r.validateRun(run.identity, run.executable, run.runtimeCPU, cached); err != nil {
 			delete(r.memberships, sid)
-			frame.reason = "starting native identity/scope unavailable; no guest credit"
+			if errors.Is(err, errNativeProcessExited) {
+				frame.guestCreditReason = "starting native run exited; no guest credit"
+			} else {
+				frame.reason = "starting native identity/scope unavailable; no guest credit"
+			}
 			continue
 		}
 		c, err := readProcessCounters(run.identity.PID)
 		if err != nil || c.start != run.identity.StartTicks {
 			delete(r.memberships, sid)
-			frame.reason = "starting native counters unavailable or replaced; no guest credit"
+			if err != nil {
+				frame.guestCreditReason = "starting native counters unavailable; no guest credit"
+			} else {
+				frame.reason = "starting native counters replaced; no guest credit"
+			}
 			continue
 		}
 		if run.runtimeCPU != nil && !cached {
@@ -618,6 +626,8 @@ func (r *linuxResourceReader) sample(now time.Time, runs map[string]*startingRun
 		}
 		frame.disk = df
 	}
+	// Read guests first so ramping starts are included in the later busy counters.
+	counters := r.readStartingCounters(&frame, runs)
 	busy, err := r.readBusy()
 	if err != nil {
 		return invalid(err.Error())
@@ -631,7 +641,7 @@ func (r *linuxResourceReader) sample(now time.Time, runs map[string]*startingRun
 			frame.capacity = d.quota
 		}
 	}
-	current := &linuxSnapshot{at: now, busy: busy, domains: domains, runs: r.readStartingCounters(&frame, runs)}
+	current := &linuxSnapshot{at: now, busy: busy, domains: domains, runs: counters}
 	previous := r.previous
 	r.previous = current
 	return cpuHeadroom(frame, current, previous, int64(len(r.cpus))*1000)
@@ -640,7 +650,7 @@ func (r *linuxResourceReader) sample(now time.Time, runs map[string]*startingRun
 // The sampler retains current as its next baseline. Never edit that snapshot,
 // even when Finish races publication or a new claim reuses a departed SID.
 func (frame resourceFrame) withoutDepartedRuns(starting, sampled map[string]*startingRun) resourceFrame {
-	if frame.current == nil {
+	if frame.err != nil || frame.current == nil {
 		return frame
 	}
 	var current *linuxSnapshot
@@ -681,7 +691,7 @@ func cpuHeadroom(frame resourceFrame, current, previous *linuxSnapshot, physical
 			continue
 		}
 		if c.start != old.start || c.user < old.user || c.system < old.system || c.guest < old.guest || c.user-old.user > ^uint64(0)-(c.system-old.system) || c.guest-old.guest > (c.user-old.user)+(c.system-old.system) {
-			frame.reason = "invalid starting guest counters; no guest credit"
+			frame.guestCreditReason = "invalid starting guest counters; no guest credit"
 			continue
 		}
 		delta := c.guest - old.guest
@@ -696,18 +706,7 @@ func cpuHeadroom(frame resourceFrame, current, previous *linuxSnapshot, physical
 		frame.err = errors.New("host CPU counter delta overflow")
 		return frame
 	}
-	if guestTicks > hostTicks {
-		frame.err = errors.New("starting guest CPU exceeds assigned host busy observation")
-		return frame
-	}
-	// busy includes starting guest actual CPU; replace only validated guest time with
-	// the independently reserved full maximum forecast. VMM host time stays busy.
-	hostRate := ((hostTicks-guestTicks)*10_000_000*1000 + uint64(elapsed) - 1) / uint64(elapsed)
-	if hostRate > (1<<63)-1 {
-		frame.err = errors.New("host CPU rate overflow")
-		return frame
-	}
-	frame.freeCPU = physicalCapacity - int64(hostRate)
+	maxGuestTicks := hostTicks
 	for j, d := range current.domains {
 		old := previous.domains[j]
 		if d.path != old.path || d.quota != old.quota || d.excludeStartingGuest != old.excludeStartingGuest || d.usage < old.usage {
@@ -719,15 +718,32 @@ func cpuHeadroom(frame resourceFrame, current, previous *linuxSnapshot, physical
 			frame.err = errors.New("cgroup CPU counter delta overflow")
 			return frame
 		}
-		guestUS := guestTicks * 10_000
-		if d.excludeStartingGuest {
-			guestUS = 0
+		if !d.excludeStartingGuest {
+			maxGuestTicks = min(maxGuestTicks, delta/10_000)
 		}
-		if guestUS > delta {
-			frame.err = errors.New("starting guest CPU exceeds assigned cgroup usage observation")
-			return frame
+	}
+	if guestTicks > maxGuestTicks {
+		// The sources can straddle a tick. Reject the entire credit even if
+		// Finish removes a run before publication; keep the sampler's baseline.
+		guestTicks = 0
+		frame.guestCreditReason = "guest credit exceeds observed busy work"
+		frame.current = nil
+	}
+	// busy includes starting guest actual CPU; replace only validated guest time with
+	// the independently reserved full maximum forecast. VMM host time stays busy.
+	hostRate := ((hostTicks-guestTicks)*10_000_000*1000 + uint64(elapsed) - 1) / uint64(elapsed)
+	if hostRate > (1<<63)-1 {
+		frame.err = errors.New("host CPU rate overflow")
+		return frame
+	}
+	frame.freeCPU = physicalCapacity - int64(hostRate)
+	guestUS := guestTicks * 10_000
+	for j, d := range current.domains {
+		delta := d.usage - previous.domains[j].usage
+		if !d.excludeStartingGuest {
+			delta -= guestUS
 		}
-		rate := ((delta-guestUS)*1_000_000 + uint64(elapsed) - 1) / uint64(elapsed)
+		rate := (delta*1_000_000 + uint64(elapsed) - 1) / uint64(elapsed)
 		if rate > (1<<63)-1 {
 			frame.err = errors.New("cgroup CPU rate overflow")
 			return frame
