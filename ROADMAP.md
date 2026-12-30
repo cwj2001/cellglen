@@ -8,12 +8,23 @@
 <a id="v010-current-release"></a>
 <a id="v020-next"></a>
 
+<a id="v092-current-release"></a>
+<a id="v092-planned"></a>
 <a id="v091-current-release"></a>
 <a id="v091-hardening"></a>
 <a id="v090-current-release"></a>
 <a id="v080-current-release"></a>
 <a id="v071-current-release"></a>
 <a id="v070-current-release"></a>
+
+## v0.9.2 — Shipped (2026-12-30): Differentiated Workload QoS, Blast-Radius Hardening & Verified Scale
+
+- **Differentiated workload QoS & durable exit diagnostics:** Shipped dynamic cluster-wide per-template network and disk QoS ceilings with tightening-only per-sandbox create overrides strictly bounded by host security ceilings, host-internal DNS/gateway connection-limit exemption, durable compact post-mortem exit summaries for `/logs` surviving `node-agent` restarts, and unexpected-exit reconciliation covering resident `paused` VMs.
+- **Shared-resource blast-radius & timeout hardening:** Bounded guest serial console log growth, isolated helper DNS lookup concurrency and egress authorization hot paths, bounded control-plane/PostgreSQL/S3/failover/reload/TCP-upgrade timeouts, moved egress broker auditing off hot request paths, added hot-reloading OCI registry credentials, artifact-scoped checkpoint staging cleanup, lock-free SharedFS reloads, sparse S3 volume scanning without pre-`HEAD` requests, and SQLite WAL growth telemetry.
+- **Authenticated remote Range UFFD, high-concurrency burst placement & hygiene:** Shipped chunk-authenticated `CGUFFD2` remote Range UFFD with lightweight memory-free metadata restores (`0 MiB` full-archive downloads), fixed `capacity-v1` async burst spillover and Linux startup guest-credit accounting (`100%` across `c=64..1000`), and retired unused/demo runtime paths (`-7,266` net LOC).
+- **Live KVM qualification passed:** Passed `7/7` release qualification tracks (`Q1`–`Q7`) and `10/10` end-to-end bare-metal KVM benchmark tracks (`T1`–`T10`, including `1,000`-VM observability, `3,920`-VM heterogeneous bursts, `6.01×` remote `CGUFFD2` restore speedup, `29.2×` `ro0` page-cache reduction, and multi-controller self-fencing/failover).
+
+See the [release notes](CHANGELOG.md#092---2026-12-30), [project status and limits](docs/reference/limits.md), and [live KVM results](docs/operations/benchmarks.md#v092-live-kvm).
 
 ## v0.9.1 — Shipped (2026-12-29): Host Survival, Resource Isolation & Core-Service Auto-Recovery
 
@@ -64,14 +75,6 @@ See the [release notes](CHANGELOG.md#071---2026-12-24), [project status and limi
 See the [release notes](CHANGELOG.md#070---2026-12-22), [project status and limits](docs/reference/limits.md), and [live KVM results](docs/operations/benchmarks.md#v070-live-kvm).
 
 CellGlen remains a microVM infrastructure layer. Calling platforms own tenant accounts, scoped tenant API keys, quotas, and billing, using CellGlen's metering and audit events.
-
-<a id="v092-planned"></a>
-
-## v0.9.2 — Planned: Differentiated Workload QoS & Shared-Resource Blast-Radius Hardening
-
-- **Differentiated workload QoS & durable exit diagnostics:** Support dynamic cluster-wide per-template network bandwidth and disk IOPS ceilings with optional tightening-only per-sandbox create overrides strictly bounded by host security ceilings (preserving immutable template manifests and keeping host-uplink shaping out of scope), plus durable compact post-mortem exit summaries for `/logs` across restarts while keeping OOM eviction terminal with volume and checkpoint recovery.
-- **Shared-resource blast-radius & timeout hardening:** Bound guest serial console log growth, isolate helper DNS lookup concurrency and egress authorization hot paths, enforce bounded runtime database, failover, reload, and object-volume/checkpoint timeouts, and ensure artifact-scoped checkpoint staging cleanup.
-- **Operational & data-plane resilience polish:** Supervise helper process reclamation cleanly, decouple SharedFS lifecycle reloads and teardowns from hot paths, bound HTTP TCP-upgrade setup latency, move egress broker auditing off request paths with fair per-sandbox DNS caching, clean up interrupted in-process template build workspaces, and surface local SQLite WAL growth telemetry.
 
 <a id="v10-production-scale"></a>
 

@@ -1,8 +1,41 @@
 # Benchmarks and capacity sizing
 
-This page records **`v0.9.1`** live KVM adversarial limit-break and core-service crash-recovery qualification results and **`v0.7.1`** live KVM controlled ablations, 24-hour multi-node extreme chaos/oversubscription soak results, and 1,000-VM mixed-spec RAM cliff measurements, followed by earlier release comparisons and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
+This page records **`v0.9.2`** live KVM release qualification and 10-track benchmark results, **`v0.9.1`** live KVM adversarial limit-break and core-service crash-recovery qualification results, and **`v0.7.1`** live KVM controlled ablations, 24-hour multi-node extreme chaos/oversubscription soak results, and 1,000-VM mixed-spec RAM cliff measurements, followed by earlier release comparisons and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+<a id="v092-live-kvm"></a>
+
+## v0.9.2 live KVM qualification and 10-track benchmark suite
+
+Live KVM verification ran on bare-metal `Node-Compute` (16 vCPU / 31.1 GiB RAM, `Swap=0`, XFS) and `Node-HighMem` (32 vCPU / 62.5 GiB RAM, `Swap=0`, XFS `reflink=1`) with Firecracker, native `vmm-jailer`, resident `vmm-helper daemon`, local PostgreSQL 16, and MinIO S3.
+
+### Release qualification (`Q1`–`Q7`, `7/7` PASS)
+
+| Track | Scope | Verified `v0.9.2` result | Verdict |
+| --- | --- | --- | --- |
+| **Q1: Differentiated QoS & DNS exemption** | Stream 2 `templateQoS` (`16 MiB/s`), tightening-only override (`4 MiB/s`), live volume attach, 60-SYN flood | Widening rejected `400 qos_exceeds_policy`; `16 MiB/s` measured `rootfs=17.01` / `vol0=17.40` / `netTX=17.52 MiB/s`; `4 MiB/s` measured `rootfs=4.03` / `vol0=3.93` / `netTX=3.82 MiB/s`; internal DNS `5/5` zero starvation | **PASS** |
+| **Q2: `ready` + `paused` OOM across restart** | Kernel memcg OOM on `ready` and resident `paused` VMs, followed by full `node-agent` restart | Both reclaimed automatically; post-restart `/logs` preserved `state=removed, oomKilled=true, reason="oom_killed", signal=9, tailLen=25` | **PASS** |
+| **Q3: Bounded `serial.log` compaction** | `1.70 MiB` guest `/dev/ttyS0` burst on XFS | In-place `FALLOC_FL_COLLAPSE_RANGE` compacted to `696 KiB` (`917 KiB` blocks, `< 1 MiB`) preserving tail diagnostics | **PASS** |
+| **Q4: Helper `dnsSem=64` flood isolation** | 160 blackhole DNS queries saturating `dnsSem=64` alongside creates & `policy-apply` | `6/6` concurrent creates (`P50 297.9 ms`), `3/3` live `cellglen host policy-apply` + `SIGHUP`, `/readyz 200`, `0` false integrity fences | **PASS** |
+| **Q5: Long-lived HTTP TCP upgrade tunnels** | Remote (controller → node) and local embedded tunnels held `> 10 s` | `12.64 s` bidirectional echo (`13/13` blocks, `212,992 B`) 100% SHA-256 intact past the 10 s setup deadline | **PASS** |
+| **Q6: S3 volume pre-`HEAD` removal** | 1 GiB S3 object volume (`256 MiB` publish + `16 MiB` incremental edit) | Chunk `HEAD` requests cut `1,028 → 0` and `67 → 0` (`-50%` S3 chunk RPCs); create `-18.4%`, publish `-13.3%` / `-11.9%`, `93.54%` dedup skip | **PASS** |
+| **Q7: Air-gapped FUSE dual-VM consistency** | Resident workers on `base-vsock` (`ip` only `lo`), 64 KiB overwrite/read | Host-orchestrated `100/100` (`P50 23.61 ms`); pure in-guest ping-pong `200/200` (`RTT P50 15.70 ms`, `0` stale reads) | **PASS** |
+
+### Ten-track bare-metal KVM benchmark suite (`T1`–`T10`, `10/10` PASS)
+
+| Track | Workload | Key `v0.9.2` bare-metal KVM results | Verdict |
+| --- | --- | --- | --- |
+| **T1: `CGUFFD2` remote Range UFFD vs. archive unpack** | `2 vCPU / 4 GiB` (`1.5 GiB` dirty RAM, `16 MiB` hot + cold probes, 3 cold-cache rounds) | Ready P50 **`1,702.1 ms`** vs. `10,233.0 ms` (**`6.01×`**); TTFT P50 **`2,598.1 ms`** vs. `10,863.0 ms` (**`4.18×`**); S3@TTFT **`88.20 MiB`** vs. `495.54 MiB` (**`-82.2%`**, `archives=0.00 MiB`, `uffd-meta=0.02 MiB`, `160` Range GETs); `3/3` hot + cold SHA-256 PASS | **PASS** |
+| **T2: Shared `ro0` vs. private rootfs copies** | `32` concurrent VMs × `512 MiB` incompressible corpus (`uffd`, XFS `reflink=1`, `drop_caches`) | Host `Cached` delta **`+583.81 MiB`** vs. `+17,024.19 MiB` (**`29.2×`** lower); `df` delta **`+7.37 MiB`** vs. `+550.76 MiB` (**`74.7×`** lower); wall **`25.64 s`** vs. `85.02 s` (**`3.32×`** faster); `32/32` SHA-256, RO write rejected | **PASS** |
+| **T3: Air-gapped `AF_VSOCK` FUSE** | `base-vsock` (`interfaces=["lo"]`): 256 MiB seq, `1,000 × 4 KiB`, dual-VM consistency | Seq W **`141.10 MiB/s`** / R **`106.06 MiB/s`**; `4 KiB` P50 create `1.51 ms` / read `2.33 ms` / del `0.94 ms`; dual-VM `100/100` (`P50 21.52 ms`) & pure in-guest `200/200` (`RTT P50 15.54 ms`) | **PASS** |
+| **T4: S3 256 KiB chunked volume** | 1 GiB volume: empty init → 256 MiB write → cross-VM stage → +16 MiB edit → fencing | Empty `9` meta chunks (`5.4 KiB`); Pub #1 `128.39 MiB` (`4.93 s`); Stage `4.21 s` (`128.33 MiB`); Pub #2 **`8.03 MiB`** (`67` chunks, **`93.54%`** dedup skip); live `force-detach` `409`, post-fence `FenceToken 3 → 4` | **PASS** |
+| **T5: Guest `envd` execution & security** | 4× CPU short exec (`200×`), grandchild pipes, 256 KiB PTY replay (`10×`), 6 tar/symlink bombs | `200/200` tail intact (`0` empty, P50 `27.60 ms`); PTY replay `10/10` (`262,144 B`, P50 `5.13 ms`) vs. ConnectRPC contrast; `6/6` attacks blocked (`400`/`413`, 70 MiB gzip bomb cut in `7.7 ms`) | **PASS** |
+| **T6: `SIGKILL node-agent` crash boundary** | `8` VMs/group (`file` vs. `uffd`) | `file`: `readyz 431.4 ms`, **`8/8`** original PIDs & guest state survived; `uffd`: `readyz 1,174.8 ms`, full quarantine reclaim **`1,791.1 ms`** (`8/8 reason=signaled`), `0` FC/slot/cgroup leaks, fresh create `162.2 ms` | **PASS** |
+| **T7: Stateless 2-node cluster scheduling & AIMD** | Heterogeneous `16c/24G/400` + `32c/48G/800`: Sync `201` vs. Async `202` (`c=64..1000`), P2C, 80 ms PG AIMD | All 10 burst levels **`100.0%`** (`3,920/3,920`, `0` errors); `Async c=1000` accept P99 **`529.3 ms`** (**`70.8×`** faster than Sync `37.46 s`), ready P99 **`10.82 s`** (**`3.46×`**), exact `400:600` spillover; 80 ms PG unkeyed `128/128` (`0` shed), AIMD ON protected admitted P50 `-17.1%` / P99 `-11.2%` | **PASS** |
+| **T8: Zero-PG gateway, dual streams & self-fencing** | 2 HA Controllers + 1 Zero-PG GW + 3 Nodes: Stream 2 rollback, `409` self-fence (8 VMs), 3-state partition & failover, Stream 1 expiry | GW `/exec 59.31 ms`; Stream 2 rollback `4.92 ms` (LKG prop `222 ms`); `409` 8-VM local teardown **`261.8 ms`**, GW drop **`265.7 ms`** (`401`, `fc=0`); State A / 55% breaker / State C `0` relocations; State B `2/2` in `2.77 s` (`ctrl-1 succeeded=2, ctrl-2 skipped=2`); Stream 1 expiry `+43.26 ms` (`503`) | **PASS** |
+| **T9: OCI template supply chain** | 4 paths (`11.52 MiB` gz layer / `32 MiB` v3 bundle), 8× dedup, live KVM LRU, 4,096 scale | First import E2E `6,344.5 ms` → same-content reuse **`10.11 ms`** (**`627×`**, `0` S3 PUT); cold node fetch `2,719.6 ms` → local hit P50 **`100.97 ms`** (**`26.9×`**, `0` S3 GET); `8 → 1` dedup (`5.49 s`); pinned `v1` protected & idle `v2` evicted for `v3`; 4,096 scale unit tests PASS | **PASS** |
+| **T10: 1,000-VM 6-stage observability** | `1,000` live KVM VMs across `66` templates (booted `62.64 s`): OFF → cgroup → Prom 64-tpl → Outbox → OTLP `0/10/100%` → downstream HTTP 503 outage | Seamless 1,000-VM reattach `13.84 s`; full stack `< 0.75%` of 32-core host CPU; Prom scrape P50 **`6.73 ms`** (`195.8 KiB`, `64` named + `1` overflow bucket); OTLP 100% `930` spans (`0` dropped); during 503 outage `/exec` P99 **`26.94 ms`** (`120/120` zero degradation), drained `80/80` in `9.20 s` (`0` loss) | **PASS** |
 
 <a id="v091-live-kvm"></a>
 

@@ -8,6 +8,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
 
+## [0.9.2] - 2026-12-30
+
+CellGlen `v0.9.2` delivers differentiated per-template and per-sandbox workload QoS ceilings, durable compact post-mortem exit diagnostics across restarts, shared-resource blast-radius and timeout hardening, authenticated memory-free `CGUFFD2` remote Range UFFD restore, high-concurrency `capacity-v1` burst scheduling fixes, and net removal of dead/demo features (`-7,266` LOC in `#54`).
+
+### Added
+
+- **Differentiated per-template & per-sandbox workload QoS (#58):** Introduced platform-independent `internal/qos`, dynamic Stream 2 `governance.templateQoS` policy ceilings (with `omitzero` explicit empty-list clearing), tightening-only create-time QoS overrides rejected with `400 qos_exceeds_policy` on widening attempts, monotonic `FastRefillBytes` sub-5 MiB/s token buckets across create/restore/live-volume attach, full `NetworkConnLimit` state-machine enforcement, and `V91-P1-6` exemption preventing host-internal DNS/gateway traffic from consuming guest outbound connection budgets.
+- **Durable compact terminal exit summaries & paused-VM OOM reconciliation (#57):** Persisted bounded compact terminal exit summaries (`authority['exitSummary:*']`, 512-entry FIFO cap, WAL-read `/logs`) so `reason=oom_killed`, signal, and serial tail survive full `node-agent` restarts; extended `exit_reconciler` to resident `paused` VMs; aborted dirty volume publishes on abnormal VM exit; and closed `ENOSPC` settlement deadlock and `custodyUnknown` recovery paths.
+- **Authenticated `CGUFFD2` remote Range UFFD & memory-free metadata restore (#60):** Added chunk-authenticated `CGUFFD2` range objects paired with lightweight memory-free `v1/uffd-meta/` packages and GC reference tracking so cold remote UFFD restores skip downloading full checkpoint archives (`0.00 MiB` archive transfer on cold 1.5 GiB dirty-RAM restores) while verifying every fetched chunk.
+- **Shared-resource blast-radius & timeout hardening (#55, #56):** Bounded guest `serial.log` growth via in-place `FALLOC_FL_COLLAPSE_RANGE` compaction; isolated `vmm-helper` DNS lookup concurrency (`dnsSem=64`) from VM lifecycle slots with two-phase authority validation and child reaper monitoring; moved egress broker auditing off hot request paths with fair per-sandbox DNS caching and writer-backed `egressSlots` caching; added 10 s setup deadlines on local and remote HTTP TCP upgrade tunnels without interrupting long-lived upgraded streams; enforced bounded control-plane, PostgreSQL, S3, failover, SIGHUP, and lease timeouts; added hot-reloading OCI `CredentialsFile`, artifact-scoped checkpoint staging cleanup, lock-free SharedFS `Reload`, independent template build workspace cleanup, SQLite WAL `Lstat` telemetry, and `SEEK_DATA`/`SEEK_HOLE` sparse volume scanning with zero pre-`HEAD` chunk uploads.
+
+### Changed
+
+- **Helm chart & Python SDK versions:** Updated `deploy/helm/cellglen` (`version` and `appVersion`) and `sdk/python` package versions to `0.9.2`.
+- **Upgrade notes (`v0.9.1` → `v0.9.2`):** Drain any `SharedMemfd` workloads before replacing `vmm-helper`, upgrade `vmm-helper` and `vmm-jailer` before controllers and node agents, remove retired local config keys (`sharedMemfd`, `baseRootfsDir`, `balloonReclaim.enableFreePageReporting`), keep privileged Helm sidecar `livenessProbe.timeoutSeconds` within `1–30 s`, and upgrade all execution nodes before enabling template QoS or create-time overrides. See [Upgrades](docs/operations/upgrades.md#upgrading-from-v091-to-v092).
+
+### Removed
+
+- **Retired dead/demo features & unreferenced paths (#54):** Removed `/workspace/checkpoints`, `SharedMemfd` runtime paths (preserving read-only upgrade tolerance for v0.9.1 persisted custody/policies), `layered_rootfs`, `lifecycleHooks` execution paths (explicitly rejecting new hook metadata with `400`), `codeinterp-kernel`, and the production `fake` template builder backend, alongside Helm `--reuse-values` migration guards and SDK/rollout alignment.
+
+### Fixed
+
+- **High-concurrency `capacity-v1` async placement & Linux startup guest-credit accounting (#59):** Added in-flight `asyncOutstanding` / `asyncOutstandingDemand` and `waitingBaseline` projection in `capacity-v1` placement so high-concurrency `Prefer: respond-async` bursts saturate and spill across heterogeneous nodes cleanly; separated advisory `/proc/<pid>/stat` `cputime_adjust` skew (`guestCreditReason`) from admission-closing `frame.reason` while preserving fail-closed identity/cgroup integrity; and tracked O(1) `activeClaims` in lockstep with `n.cpu` so unsettled SQLite claims never transiently close admission.
+
+### Verification
+
+- **CI & merge gate:** Passed full `scripts/merge-gate.sh` across all 50 Go packages (`12,279+` `-race` tests including live PostgreSQL 16 integration), `sdk/python` `pytest` suite, Helm chart & systemd profile validation, documentation build/link checks, and `gitleaks` secret scanning (`0` leaks).
+- **Live KVM release qualification (`Q1`–`Q7`, `7/7` PASS):** Verified Stream 2 template QoS (`16 → 4 MiB/s` across `rootfs`, live-attached `vol0`, and `eth0` TX with `400 qos_exceeds_policy` widening rejection and `5/5` internal DNS survival under SYN flood), `ready` + `paused` real kernel memcg OOM surviving full `node-agent` restarts, `serial.log` `1.70 MiB → 696 KiB` XFS `COLLAPSE_RANGE` compaction, `dnsSem=64` blackhole flood isolation with `6/6` concurrent creates and `3/3` live `policy-apply`, `12.64 s` remote + local HTTP TCP tunnels, S3 volume pre-`HEAD` elimination (`1,028 → 0`), and `200/200` pure in-guest air-gapped FUSE ping-pong (`15.70 ms` RTT P50).
+- **Live KVM full 10-track benchmark suite (`T1`–`T10`, `10/10` PASS):** Verified `CGUFFD2` 2c/4G (`1.5 GiB` dirty RAM) cold restore (`1,702.1 ms` vs. `10,233.0 ms` = **`6.01×`** faster ready, **`4.18×`** faster TTFT `2,598.1 ms`, **`-82.2%`** S3 traffic `88.20` vs. `495.54 MiB`, `0.00 MiB` full archive), 32-VM `ro0` sharing (**`29.2×`** lower host `Cached`, **`74.7×`** lower `df` delta, **`3.32×`** faster wall), air-gapped `AF_VSOCK` FUSE (`141.1 / 106.1 MiB/s`, `100/100` & `200/200` zero-stale), S3 volume `93.54%` 16 MiB incremental dedup & fencing, `envd` 4× CPU `200/200` zero-truncation / `5.13 ms` PTY replay / 6 atomic security rejections, `SIGKILL node-agent` `8/8` `file` survival & `1.79 s` `uffd` zero-leak reclaim, 2-node heterogeneous Sync `201` + Async `202` `c=64..1000` (**`100.0%`**, `3,920/3,920` VMs, `Async c=1000` accept P99 `529.3 ms` = **`70.8×`** faster than Sync, exact `400:600` spillover, plus AIMD PG-delay protection), 2-Controller + Zero-PG Gateway + 3-Node self-fencing (`261.8 ms`) / failover (`2.77 s`, `0` split-brain) / `55%` breaker / Stream 1 expiry (`+43.3 ms`), OCI 4-path (`627×` reuse, `26.9×` local hit, `8 → 1` dedup, live LRU), and 1,000-VM (66-template) 6-stage observability (`6.73 ms` Prom scrape, `120/120` zero-degradation `/exec` during downstream 503 outage, `9.20 s` `80/80` zero-loss drain).
+
+See the [v0.9.2 live KVM qualification and benchmark results](docs/operations/benchmarks.md#v092-live-kvm) and [project status and limits](docs/reference/limits.md).
+
 ## [0.9.1] - 2026-12-29
 
 CellGlen `v0.9.1` is a host-survival, resource-isolation hardening, and core-service automatic crash-recovery release. It contains extreme microVM memory oversubscription and OOM storms inside the delegated workload cgroup while shielding control/helper daemons (`oom_score_adj`), automatically detects and reclaims OOM-killed or unexpectedly exited microVMs with preserved post-mortem diagnostics, enforces per-VM Firecracker network/disk rate limiters and `nftables` connection ceilings, boosts new-sandbox CPU share during saturated startup, and removes systemd crash-loop ceilings so core services recover automatically without operator intervention.
@@ -457,7 +489,12 @@ Initial open-source release of CellGlen: self-hosted, E2B-compatible Firecracker
 - **Documentation & repeatable verification suites**:
   - Full operator and integration documentation under [`docs/`](docs/index.md), benchmark baselines in [`docs/operations/benchmarks.md`](docs/operations/benchmarks.md), repeatable harnesses in [`validation/benchmarks/`](validation/benchmarks/README.md), and the zero-trust demo in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
 
-[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.2
+[0.9.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.1
+[0.9.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.0
+[0.8.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.8.0
+[0.7.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.7.1
 [0.7.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.7.0
 [0.6.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.6.1
 [0.6.0]: https://github.com/cwj2001/cellglen/releases/tag/v0.6.0
