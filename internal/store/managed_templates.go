@@ -69,24 +69,25 @@ CREATE TABLE IF NOT EXISTS managed_oci_refs (
 CREATE INDEX IF NOT EXISTS managed_oci_refs_template ON managed_oci_refs(template_id);
 `
 
-func (s *Store) LookupOCIRef(ctx context.Context, image, arch, geometry string) (digest, id string, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT manifest_digest,template_id FROM managed_oci_refs
- WHERE image_ref=$1 AND arch=$2 AND geometry_key=$3`, image, arch, geometry).Scan(&digest, &id)
+func (s *Store) LookupOCIRef(ctx context.Context, image, arch, geometry string) (digest, id, buildID string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT r.manifest_digest,r.template_id,t.build_id
+ FROM managed_oci_refs r JOIN managed_templates t ON t.template_id=r.template_id
+ WHERE r.image_ref=$1 AND r.arch=$2 AND r.geometry_key=$3`, image, arch, geometry).Scan(&digest, &id, &buildID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", templatebuild.ErrNotFound
+		return "", "", "", templatebuild.ErrNotFound
 	}
-	return digest, id, databaseError(err)
+	return digest, id, buildID, databaseError(err)
 }
 
-func (s *Store) UpsertOCIRef(ctx context.Context, image, arch, geometry, digest, id string) error {
+func (s *Store) UpsertOCIRef(ctx context.Context, image, arch, geometry, digest, id, buildID string) error {
 	defer s.lockLocalWrite()()
 	return templateMutation(s.db.ExecContext(ctx, `INSERT INTO managed_oci_refs
  (image_ref,arch,geometry_key,manifest_digest,template_id,updated_at)
  SELECT $1,$2,$3,$4,template_id,$5 FROM managed_templates
- WHERE template_id=$6 AND status IN ('building','ready')
+ WHERE template_id=$6 AND build_id=$7 AND status IN ('building','ready')
  ON CONFLICT(image_ref,arch,geometry_key) DO UPDATE SET
  manifest_digest=excluded.manifest_digest,template_id=excluded.template_id,updated_at=excluded.updated_at`,
-		image, arch, geometry, digest, s.templateNow().UnixNano(), id))
+		image, arch, geometry, digest, s.templateNow().UnixNano(), id, buildID))
 }
 
 // The advisory transaction occupies a connection while the reservation

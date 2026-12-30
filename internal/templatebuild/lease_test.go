@@ -67,9 +67,17 @@ func TestManagerRenewsRunningAndQueuedBuildsAndCancelsAfterLeaseLoss(t *testing.
 		default:
 		}
 		for _, rec := range []BuildRecord{active, queued} {
-			if got := lifecycleStatus(t, m, rec, 0); got.Status != StatusError || got.Error != "abandoned by controller" {
+			got := lifecycleStatus(t, m, rec, 0)
+			if got.Status != StatusError || got.Error != "abandoned by controller" {
 				t.Fatalf("late build work changed the new authority's status: %+v", got)
 			}
+			if len(got.Logs) != 1 || !strings.Contains(got.Logs[0], "lease lost") {
+				t.Fatalf("missing local lease diagnostic for %s: %q", rec.BuildID, got.Logs)
+			}
+		}
+		time.Sleep(completedBuildLogTTL)
+		if got := lifecycleStatus(t, m, active, 0); len(got.Logs) != 0 || len(m.logs) != 0 || m.completedLogBytes != 0 {
+			t.Fatal("lost leases left active or persisted logs behind")
 		}
 		requireEmptyBuildWorkspace(t, cfg)
 	})

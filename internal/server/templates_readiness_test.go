@@ -197,12 +197,12 @@ func TestTemplatePublishedCacheSurvivesOutageAndTracksDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.app.templateMetadata = stalledTemplateReader{}
-	if id, _, err := f.app.resolveTemplate(ctx, "py"); err != nil || id != "runtime" {
-		t.Fatalf("rollback lost cached publication: %q %v", id, err)
+	if id, _, buildID, err := f.app.resolveTemplate(ctx, "py"); err != nil || id != "runtime" || buildID != build["buildID"] {
+		t.Fatalf("rollback lost cached publication: %q/%q %v", id, buildID, err)
 	}
 	f.request(f.public, "DELETE", "/v3/templates/runtime", "", nil, 204)
 	for _, name := range []string{"runtime", "py"} {
-		if _, _, err := f.app.resolveTemplate(ctx, name); !errors.Is(err, context.Canceled) {
+		if _, _, _, err := f.app.resolveTemplate(ctx, name); !errors.Is(err, context.Canceled) {
 			t.Fatalf("deleted name %q still resolved during outage: %v", name, err)
 		}
 	}
@@ -253,7 +253,7 @@ func TestOnlineTemplateLateMissPreservesReservation(t *testing.T) {
 	var reads sync.WaitGroup
 	defer func() { resume(); reads.Wait() }()
 	ctx := t.Context()
-	reads.Go(func() { _, _ = f.app.lookupManagedTemplate(ctx, "base") })
+	reads.Go(func() { _, _ = f.app.lookupCachedTemplate(ctx, "base", "") })
 	reads.Go(func() { _, _, _ = f.app.visibleTemplates(ctx, false) })
 	for range 2 {
 		select {
@@ -357,11 +357,11 @@ func TestOnlineTemplateLookupRacesCacheRefresh(t *testing.T) {
 			if err := db.UpdateTemplateBuild(ctx, rec); err != nil {
 				t.Fatal(err)
 			}
-			var got templatebuild.BuildRecord
+			var got cachedTemplate
 			var lookupErr error
 			lookupDone := make(chan struct{})
 			reads.Go(func() {
-				got, lookupErr = peer.app.lookupManagedTemplate(ctx, "py")
+				got, lookupErr = peer.app.lookupCachedTemplate(ctx, "py", "")
 				close(lookupDone)
 			})
 			awaitLookup()
@@ -398,20 +398,20 @@ func TestOnlineTemplateLookupRacesCacheRefresh(t *testing.T) {
 				if !errors.Is(lookupErr, templatebuild.ErrNotFound) {
 					t.Fatalf("late lookup resurrected a deleted publication: %+v, %v", got, lookupErr)
 				}
-			} else if lookupErr != nil || got.Status != templatebuild.StatusReady || got.BuildID != want.BuildID || got.ManifestSHA256 != want.ManifestSHA256 {
-				t.Fatalf("lookup resolved %s/%s (%s), want ready %s/%s: %v", got.BuildID, got.ManifestSHA256, got.Status, want.BuildID, want.ManifestSHA256, lookupErr)
+			} else if lookupErr != nil || got.status != templatebuild.StatusReady || got.buildID != want.BuildID || got.manifestSHA256 != want.ManifestSHA256 {
+				t.Fatalf("lookup resolved %s/%s (%s), want ready %s/%s: %v", got.buildID, got.manifestSHA256, got.status, want.BuildID, want.ManifestSHA256, lookupErr)
 			}
 			peer.app.templateMetadata = stalledTemplateReader{}
 			ctx, cancel := context.WithCancel(ctx)
 			cancel()
 			for _, name := range []string{"runtime", "py"} {
-				id, manifest, err := peer.app.resolveTemplate(ctx, name)
+				id, manifest, buildID, err := peer.app.resolveTemplate(ctx, name)
 				if change == "deletion" {
 					if !errors.Is(err, context.Canceled) {
-						t.Fatalf("deleted name %q remained cached: %q/%q, %v", name, id, manifest, err)
+						t.Fatalf("deleted name %q remained cached: %q/%q/%q, %v", name, id, manifest, buildID, err)
 					}
-				} else if err != nil || id != "runtime" || manifest != want.ManifestSHA256 {
-					t.Fatalf("cached resolution for %q: %q/%q, %v", name, id, manifest, err)
+				} else if err != nil || id != "runtime" || manifest != want.ManifestSHA256 || buildID != want.BuildID {
+					t.Fatalf("cached resolution for %q: %q/%q/%q, %v", name, id, manifest, buildID, err)
 				}
 			}
 		})
@@ -454,7 +454,7 @@ func TestOnlineTemplateCreateInvalidatesRemotelyReplacedPublication(t *testing.T
 
 	// A second stale request can learn about the mismatch after the cache has
 	// already been repopulated. The replacement must survive its invalidation.
-	peer.app.invalidateManagedTemplate("runtime", staleManifest)
+	peer.app.invalidateManagedTemplate("runtime", staleManifest, build["buildID"].(string))
 	peer.app.templateMetadata = stalledTemplateReader{}
 	create("next-py")
 }

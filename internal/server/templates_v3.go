@@ -185,13 +185,18 @@ func (s *sandboxGateway) templateBuildStatusV3(w http.ResponseWriter, r *http.Re
 	}
 	templateID, buildID := r.PathValue("templateID"), r.PathValue("buildID")
 	var rec templatebuild.BuildRecord
-	if s.templateBuilds != nil {
+	switch {
+	case s.templateBuilds != nil:
 		rec, err = s.templateBuilds.GetBuild(r.Context(), templateID, buildID, int(offset))
-	} else {
-		rec, err = s.lookupManagedTemplate(r.Context(), templateID)
+	case s.templateMetadata != nil:
+		readCtx, cancel := context.WithTimeout(r.Context(), ociRefLookupTimeout)
+		rec, err = s.templateMetadata.LookupTemplate(readCtx, templateID)
+		cancel()
 		if err == nil && (rec.Spec.TemplateID != templateID || rec.BuildID != buildID) {
 			err = templatebuild.ErrNotFound
 		}
+	default:
+		err = templatebuild.ErrNotFound
 	}
 	if err != nil {
 		templateBuildError(w, err)
@@ -265,6 +270,57 @@ func matchesPublication(t nodeagent.TemplateInfo, manifest string) bool {
 	return t.ManifestSHA256 == manifest
 }
 
+type cachedTemplate struct {
+	templateID     string
+	alias          string
+	buildID        string
+	status         string
+	manifestSHA256 string
+	bundleSHA256   string
+	cpuCount       int
+	memoryMB       int
+	diskSizeMB     int
+	baseDigest     string
+	createdAt      time.Time
+	updatedAt      time.Time
+}
+
+func newCachedTemplate(rec templatebuild.BuildRecord) *cachedTemplate {
+	spec := rec.Spec
+	var baseDigest string
+	if spec.Preset == "" && spec.Dockerfile == "" && len(spec.BuildArgs) == 0 && !spec.WithS3FS && spec.StartCmd == "" && spec.ReadyCmd == "" {
+		if i := strings.LastIndexByte(spec.BaseImage, '@'); i >= 0 && templatebuild.ValidOCIDigest(spec.BaseImage[i+1:]) {
+			baseDigest = strings.Clone(spec.BaseImage[i+1:])
+		}
+	}
+	return &cachedTemplate{
+		templateID: spec.TemplateID, alias: spec.Alias, buildID: rec.BuildID, status: rec.Status,
+		manifestSHA256: rec.ManifestSHA256, bundleSHA256: rec.BundleSHA256,
+		cpuCount: spec.CPUCount, memoryMB: spec.MemoryMB, diskSizeMB: spec.DiskSizeMB,
+		baseDigest: baseDigest, createdAt: rec.CreatedAt, updatedAt: rec.UpdatedAt,
+	}
+}
+
+func (c cachedTemplate) publicationError() error {
+	return (templatebuild.BuildRecord{Status: c.status}).PublicationError()
+}
+
+func (c cachedTemplate) matchesOCI(id string, k templatebuild.OCITemplateKey) bool {
+	return c.templateID == id && c.alias == id && c.cpuCount == k.CPUCount && c.memoryMB == k.MemoryMB && c.diskSizeMB == k.DiskSizeMB &&
+		c.baseDigest != "" && c.baseDigest == k.ManifestDigest
+}
+
+// Placement and installation need publication identity and geometry, not a recipe.
+func (c cachedTemplate) record() templatebuild.BuildRecord {
+	return templatebuild.BuildRecord{
+		Spec: templatebuild.BuildSpec{
+			TemplateID: c.templateID, Alias: c.alias, CPUCount: c.cpuCount, MemoryMB: c.memoryMB, DiskSizeMB: c.diskSizeMB,
+		},
+		BuildID: c.buildID, Status: c.status, ManifestSHA256: c.manifestSHA256, BundleSHA256: c.bundleSHA256,
+		CreatedAt: c.createdAt, UpdatedAt: c.updatedAt,
+	}
+}
+
 // Only a gateway with a complete initial snapshot and mutation notifications
 // may authorize from memory. A failed refresh leaves its last good view intact.
 func (s *Server) initTemplateCache(ctx context.Context) error {
@@ -273,9 +329,11 @@ func (s *Server) initTemplateCache(ctx context.Context) error {
 		return err
 	}
 	s.policy.db.OnTemplateChange = func(rec templatebuild.BuildRecord) {
+		c := newCachedTemplate(rec)
 		s.managedNamesMu.Lock()
-		s.rememberTemplateLocked(&rec)
+		keys := s.rememberTemplateLocked(c)
 		s.managedNamesMu.Unlock()
+		s.forgetOCIRefLookups(keys, "")
 	}
 	s.cacheTemplates = true
 	return nil
@@ -296,65 +354,129 @@ func (s *sandboxGateway) refreshManagedTemplates(ctx context.Context) {
 	}
 }
 
-func (s *sandboxGateway) rememberTemplateLocked(rec *templatebuild.BuildRecord) {
+// Track mutations only while a metadata read could observe them. Comparing
+// cache pointers alone cannot distinguish a cold miss from insert-then-delete.
+type managedNameFlight struct {
+	count int
+	gen   uint64
+}
+
+func (s *sandboxGateway) beginManagedNameRead(name string) uint64 {
+	s.managedNamesMu.Lock()
+	defer s.managedNamesMu.Unlock()
+	if s.managedNameFlights == nil {
+		s.managedNameFlights = make(map[string]*managedNameFlight)
+	}
+	f := s.managedNameFlights[name]
+	if f == nil {
+		f = new(managedNameFlight)
+		s.managedNameFlights[name] = f
+	}
+	f.count++
+	return f.gen
+}
+
+func (s *sandboxGateway) endManagedNameReadLocked(name string, startNameGen uint64) bool {
+	f := s.managedNameFlights[name]
+	f.count--
+	if f.count == 0 {
+		delete(s.managedNameFlights, name)
+	}
+	return f.gen != startNameGen
+}
+
+func (s *sandboxGateway) markManagedNameLocked(name string) {
+	if f := s.managedNameFlights[name]; f != nil {
+		f.gen++
+	}
+}
+
+func (s *sandboxGateway) rememberTemplateLocked(rec *cachedTemplate) []string {
 	s.managedNamesSeq++
-	if rec.Status == "" {
-		if current := s.managedNames[rec.Spec.TemplateID]; current != nil && sameManagedBuild(current, rec) {
-			s.forgetTemplateLocked(current)
+	if rec.status == "" {
+		if current := s.managedNames[rec.templateID]; current != nil && sameManagedBuild(current, rec) {
+			return s.forgetTemplateLocked(current)
 		}
-		return
+		// A deletion notification can also race the first lookup of a name.
+		s.markManagedNameLocked(rec.templateID)
+		s.markManagedNameLocked(rec.alias)
+		return nil
 	}
 	if s.managedNames == nil {
-		s.managedNames = make(map[string]*templatebuild.BuildRecord)
+		s.managedNames = make(map[string]*cachedTemplate)
 	}
-	for _, name := range [...]string{rec.Spec.TemplateID, rec.Spec.Alias} {
-		if name == "" {
+	var keys []string
+	for i, name := range [...]string{rec.templateID, rec.alias} {
+		if name == "" || i == 1 && name == rec.templateID {
 			continue
 		}
 		if current := s.managedNames[name]; current != nil && !sameManagedBuild(current, rec) {
-			s.forgetTemplateLocked(current)
+			keys = append(keys, s.forgetTemplateLocked(current)...)
 		}
+		s.markManagedNameLocked(name)
 		s.managedNames[name] = rec
 	}
+	return keys
 }
 
-func sameManagedBuild(a, b *templatebuild.BuildRecord) bool {
-	return a.Spec.TemplateID == b.Spec.TemplateID && a.BuildID == b.BuildID
+func sameManagedBuild(a, b *cachedTemplate) bool {
+	return a.templateID == b.templateID && a.buildID == b.buildID
 }
 
-func (s *sandboxGateway) forgetTemplateLocked(rec *templatebuild.BuildRecord) {
-	for _, name := range [...]string{rec.Spec.TemplateID, rec.Spec.Alias} {
+func sameCachedTemplate(a, b *cachedTemplate) bool {
+	return sameManagedBuild(a, b) && a.alias == b.alias && a.status == b.status &&
+		a.manifestSHA256 == b.manifestSHA256 && a.bundleSHA256 == b.bundleSHA256 &&
+		a.cpuCount == b.cpuCount && a.memoryMB == b.memoryMB && a.diskSizeMB == b.diskSizeMB &&
+		a.baseDigest == b.baseDigest && a.createdAt.Equal(b.createdAt) && a.updatedAt.Equal(b.updatedAt)
+}
+
+func (s *sandboxGateway) forgetTemplateLocked(rec *cachedTemplate) []string {
+	for _, name := range [...]string{rec.templateID, rec.alias} {
 		if s.managedNames[name] == rec {
+			s.markManagedNameLocked(name)
 			delete(s.managedNames, name)
 		}
 	}
+	var keys []string
+	for ref, entry := range s.ociRefsCache {
+		if entry.templateID == rec.templateID && entry.buildID == rec.buildID && s.deleteOCIRefLocked(ref) {
+			keys = append(keys, ociLookupGroupKey(ref))
+		}
+	}
+	if len(keys) != 0 {
+		s.ociRefsGen++
+	}
+	return keys
 }
 
 // Drop only the ready publication the create request resolved. Its ID and
 // alias must both be looked up again; a stale observation cannot evict a replacement.
-func (s *sandboxGateway) invalidateManagedTemplate(templateID, manifest string) {
+func (s *sandboxGateway) invalidateManagedTemplate(templateID, manifest, buildID string) {
 	if manifest == "" {
 		return
 	}
 	s.managedNamesMu.Lock()
-	defer s.managedNamesMu.Unlock()
+	var keys []string
 	rec := s.managedNames[templateID]
-	if rec != nil && rec.Spec.TemplateID == templateID && rec.Status == templatebuild.StatusReady && rec.ManifestSHA256 == manifest {
-		s.forgetTemplateLocked(rec)
+	if rec != nil && rec.templateID == templateID && rec.status == templatebuild.StatusReady && rec.manifestSHA256 == manifest &&
+		(buildID == "" || rec.buildID == buildID) {
+		keys = s.forgetTemplateLocked(rec)
 		s.managedNamesSeq++
 	}
+	s.managedNamesMu.Unlock()
+	s.forgetOCIRefLookups(keys, "")
 }
 
-func newerManagedTemplateRead(read, current *templatebuild.BuildRecord) bool {
+func newerManagedTemplateRead(read, current *cachedTemplate) bool {
 	if !sameManagedBuild(read, current) {
 		return false
 	}
 	// A build never returns to building. The transition is authoritative even
 	// when both snapshots have the same timestamp.
-	if readBuilding, currentBuilding := read.Status == templatebuild.StatusBuilding, current.Status == templatebuild.StatusBuilding; readBuilding != currentBuilding {
+	if readBuilding, currentBuilding := read.status == templatebuild.StatusBuilding, current.status == templatebuild.StatusBuilding; readBuilding != currentBuilding {
 		return currentBuilding
 	}
-	return read.UpdatedAt.After(current.UpdatedAt)
+	return read.updatedAt.After(current.updatedAt)
 }
 
 func (s *sandboxGateway) listManagedTemplates(ctx context.Context) ([]templatebuild.BuildRecord, error) {
@@ -403,88 +525,174 @@ func (s *sandboxGateway) listManagedNamespace(ctx context.Context, names *map[st
 		*names = aliases
 	}
 	s.managedNamesMu.Lock()
-	defer s.managedNamesMu.Unlock()
+	now := s.ociNow()
+	accepted := s.managedNamesSeq == start
+	var keys []string
 	// A late snapshot must not resurrect a deletion or mask a newer publish.
-	if s.managedNamesSeq == start {
+	if accepted {
+		for _, f := range s.managedNameFlights {
+			f.gen++
+		}
 		clear(s.managedNames)
-		clear(s.ociRefsCache)
 		s.managedNamesSeq++
 		for i := range records {
-			s.rememberTemplateLocked(&records[i])
+			keys = append(keys, s.rememberTemplateLocked(newCachedTemplate(records[i]))...)
 		}
 		// Only immutable original names can use the publication cache. OCI
 		// aliases are mutable and resolve through managed_template_names.
 		if aliases != nil {
 			for name, rec := range s.managedNames {
-				if name != rec.Spec.TemplateID && aliases[name] != rec.Spec.TemplateID {
+				if name != rec.templateID && aliases[name] != rec.templateID {
 					delete(s.managedNames, name)
 				}
 			}
 		}
 	}
+	prior := len(keys)
+	for ref, entry := range s.ociRefsCache {
+		expired := !now.Before(entry.observed.Add(ociRefTTL))
+		if (expired || accepted && !s.managedNames[entry.templateID].holdsOCIRef(entry.templateID, entry.buildID)) && s.deleteOCIRefLocked(ref) {
+			keys = append(keys, ociLookupGroupKey(ref))
+		}
+	}
+	if len(keys) != prior {
+		s.ociRefsGen++
+	}
+	s.managedNamesMu.Unlock()
+	s.forgetOCIRefLookups(keys, "")
 	return records, nil
 }
 
-func (s *sandboxGateway) lookupManagedTemplate(ctx context.Context, name string) (templatebuild.BuildRecord, error) {
-	if s.templateMetadata == nil {
-		return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
+func (s *sandboxGateway) cacheTemplateReadLocked(read, current *cachedTemplate) []string {
+	if read != nil {
+		if current != nil && sameCachedTemplate(read, current) {
+			return nil
+		}
+		return s.rememberTemplateLocked(read)
 	}
-	s.managedNamesMu.RLock()
-	start, known := s.managedNamesSeq, s.managedNames[name]
-	s.managedNamesMu.RUnlock()
+	if current != nil {
+		s.managedNamesSeq++
+		return s.forgetTemplateLocked(current)
+	}
+	return nil
+}
+
+func (s *sandboxGateway) lookupCachedTemplate(ctx context.Context, name, omitForgetKey string) (cachedTemplate, error) {
+	if s.templateMetadata == nil {
+		return cachedTemplate{}, templatebuild.ErrNotFound
+	}
 	if s.cacheTemplates {
-		if known != nil && known.Status == templatebuild.StatusReady {
+		s.managedNamesMu.RLock()
+		known := s.managedNames[name]
+		s.managedNamesMu.RUnlock()
+		if known != nil && known.status == templatebuild.StatusReady {
 			return *known, nil
 		}
 		if known == nil && s.staticTemplate(name) {
-			return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
+			return cachedTemplate{}, templatebuild.ErrNotFound
 		}
 	}
 	// Misses and unfinished builds may have changed on a different controller.
 	ctx, cancel := context.WithTimeout(ctx, templateReadTimeout)
 	defer cancel()
+	startNameGen := s.beginManagedNameRead(name)
 	rec, err := s.templateMetadata.LookupTemplate(ctx, name)
 	missing := errors.Is(err, templatebuild.ErrNotFound)
-	if err != nil && !missing && !s.staticTemplate(name) {
-		return rec, err
+	failed := err != nil && !missing && !s.staticTemplate(name)
+	var read *cachedTemplate
+	if err == nil {
+		read = newCachedTemplate(rec)
 	}
 	s.managedNamesMu.Lock()
-	defer s.managedNamesMu.Unlock()
+	nameChanged := s.endManagedNameReadLocked(name, startNameGen)
+	if failed {
+		s.managedNamesMu.Unlock()
+		return cachedTemplate{}, err
+	}
 	current := s.managedNames[name]
-	if s.managedNamesSeq != start {
-		// A refreshed snapshot can replace the cache entry with an older
-		// view of the same build. Only accept proven progress across a change.
+	if nameChanged {
 		if current == nil {
-			return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
+			s.managedNamesMu.Unlock()
+			return cachedTemplate{}, templatebuild.ErrNotFound
 		}
-		if err != nil || !newerManagedTemplateRead(&rec, current) {
+		if read == nil || !newerManagedTemplateRead(read, current) {
+			s.managedNamesMu.Unlock()
 			return *current, nil
 		}
+	} else if read != nil && current != nil && newerManagedTemplateRead(current, read) {
+		// Even an uncontended read must not roll back same-build progress.
+		s.managedNamesMu.Unlock()
+		return *current, nil
 	}
-	switch {
-	case err == nil:
-		s.rememberTemplateLocked(&rec)
-	case missing && current != nil:
-		s.forgetTemplateLocked(current)
-		s.managedNamesSeq++
-	case current == nil:
+	var keys []string
+	if read != nil || missing {
+		keys = s.cacheTemplateReadLocked(read, current)
+	} else if current == nil {
 		err = templatebuild.ErrNotFound
 	}
-	return rec, err
+	s.managedNamesMu.Unlock()
+	s.forgetOCIRefLookups(keys, omitForgetKey)
+	if read != nil {
+		return *read, nil
+	}
+	return cachedTemplate{}, err
 }
 
-func (s *sandboxGateway) resolveTemplate(ctx context.Context, name string) (id, manifest string, err error) {
-	rec, err := s.lookupManagedTemplate(ctx, name)
+// Authoritative OCI checks must not reuse a cached ready publication.
+func (s *sandboxGateway) lookupCachedTemplateFresh(ctx context.Context, name string) (cachedTemplate, error) {
+	if s.templateMetadata == nil {
+		return cachedTemplate{}, templatebuild.ErrNotFound
+	}
+	ctx, cancel := context.WithTimeout(ctx, ociRefLookupTimeout)
+	defer cancel()
+	for range 2 {
+		startNameGen := s.beginManagedNameRead(name)
+		rec, err := s.templateMetadata.LookupTemplate(ctx, name)
+		var read *cachedTemplate
+		if err == nil {
+			read = newCachedTemplate(rec)
+		}
+		s.managedNamesMu.Lock()
+		nameChanged := s.endManagedNameReadLocked(name, startNameGen)
+		if err != nil && !errors.Is(err, templatebuild.ErrNotFound) {
+			s.managedNamesMu.Unlock()
+			return cachedTemplate{}, err
+		}
+		current := s.managedNames[name]
+		if nameChanged {
+			if read == nil || current == nil || !sameManagedBuild(read, current) {
+				// Recheck once rather than returning an unverified generation.
+				s.managedNamesMu.Unlock()
+				continue
+			}
+			if !newerManagedTemplateRead(read, current) {
+				s.managedNamesMu.Unlock()
+				return *current, nil
+			}
+		}
+		keys := s.cacheTemplateReadLocked(read, current)
+		s.managedNamesMu.Unlock()
+		s.forgetOCIRefLookups(keys, "")
+		if read != nil {
+			return *read, nil
+		}
+		return cachedTemplate{}, err
+	}
+	return cachedTemplate{}, templatebuild.ErrConflict
+}
+
+func (s *sandboxGateway) resolveTemplate(ctx context.Context, name string) (id, manifest, buildID string, err error) {
+	rec, err := s.lookupCachedTemplate(ctx, name, "")
 	if errors.Is(err, templatebuild.ErrNotFound) {
-		return name, "", nil
+		return name, "", "", nil
 	}
 	if err == nil {
-		err = rec.PublicationError()
+		err = rec.publicationError()
 	}
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	return rec.Spec.TemplateID, rec.ManifestSHA256, nil
+	return rec.templateID, rec.manifestSHA256, rec.buildID, nil
 }
 
 // Read the namespace once, including reservations that must mask an installed
@@ -702,7 +910,7 @@ func (s *sandboxGateway) deleteTemplateV3(w http.ResponseWriter, r *http.Request
 			return
 		}
 	} else {
-		_, err := s.lookupManagedTemplate(r.Context(), id)
+		_, err := s.lookupCachedTemplate(r.Context(), id, "")
 		if err == nil {
 			err = templatebuild.ErrDisabled
 		}

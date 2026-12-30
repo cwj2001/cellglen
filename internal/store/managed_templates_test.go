@@ -63,8 +63,8 @@ func testOCIRefRepoint(t *testing.T, a, b *Store) {
 	t.Helper()
 	ctx := t.Context()
 	geometry := "1:128:32:0:false:false"
-	for _, name := range []string{"one", "two"} {
-		rec := templateReservation(name, name)
+	publish := func(rec templatebuild.BuildRecord) {
+		t.Helper()
 		if err := a.ReserveTemplate(ctx, rec); err != nil {
 			t.Fatal(err)
 		}
@@ -72,7 +72,11 @@ func testOCIRefRepoint(t *testing.T, a, b *Store) {
 		if err := a.UpdateTemplateBuild(ctx, rec); err != nil {
 			t.Fatal(err)
 		}
-		if err := a.UpsertOCIRef(ctx, "image:latest", "amd64", geometry, "digest-"+name, name); err != nil {
+	}
+	for _, name := range []string{"one", "two"} {
+		rec := templateReservation(name, name)
+		publish(rec)
+		if err := a.UpsertOCIRef(ctx, "image:latest", "amd64", geometry, "digest-"+name, name, rec.BuildID); err != nil {
 			t.Fatal(err)
 		}
 		if err := b.UpsertTemplateAlias(ctx, "stable", name); err != nil {
@@ -85,10 +89,12 @@ func testOCIRefRepoint(t *testing.T, a, b *Store) {
 	if err := b.UpsertTemplateAlias(ctx, "one", "two"); !errors.Is(err, templatebuild.ErrConflict) {
 		t.Fatalf("replaced a canonical ID: %v", err)
 	}
-	if digest, id, err := b.LookupOCIRef(ctx, "image:latest", "amd64", geometry); err != nil || digest != "digest-two" || id != "two" {
-		t.Fatalf("wrong ref %q/%q: %v", digest, id, err)
+	digest, id, buildID, err := b.LookupOCIRef(ctx, "image:latest", "amd64", geometry)
+	if err != nil || digest != "digest-two" || id != "two" || buildID != "build-two" {
+		t.Fatalf("wrong ref %q/%q/%q: %v", digest, id, buildID, err)
 	}
-	for _, id := range []string{"one", "two"} {
+	remove := func(id string) {
+		t.Helper()
 		rec, err := b.BeginTemplateDelete(ctx, id)
 		if err != nil {
 			t.Fatal(err)
@@ -97,9 +103,21 @@ func testOCIRefRepoint(t *testing.T, a, b *Store) {
 			t.Fatal(err)
 		}
 	}
-	if _, _, err := a.LookupOCIRef(ctx, "image:latest", "amd64", geometry); !errors.Is(err, templatebuild.ErrNotFound) {
+	remove("one")
+	remove(id)
+	if _, _, _, err := a.LookupOCIRef(ctx, "image:latest", "amd64", geometry); !errors.Is(err, templatebuild.ErrNotFound) {
 		t.Fatalf("deleted build retained its OCI mapping: %v", err)
 	}
+	replacement := templateReservation(id, id)
+	replacement.BuildID = "replacement"
+	publish(replacement)
+	if err := b.UpsertOCIRef(ctx, "image:latest", "amd64", geometry, digest, id, buildID); !errors.Is(err, templatebuild.ErrConflict) {
+		t.Fatalf("stale pull attached its tag to the replacement: %v", err)
+	}
+	if _, _, _, err := a.LookupOCIRef(ctx, "image:latest", "amd64", geometry); !errors.Is(err, templatebuild.ErrNotFound) {
+		t.Fatalf("stale pull recreated the deleted mapping: %v", err)
+	}
+	remove(id)
 }
 
 func TestManagedTemplateRemovalWorkSurvivesRestartAndNameReuse(t *testing.T) {

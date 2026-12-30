@@ -43,6 +43,11 @@ var (
 	ociRepository = regexp.MustCompile(`^[a-z0-9]+(?:(?:[._/]|__|-+)[a-z0-9]+)*$`)
 )
 
+// ValidOCIDigest reports whether digest is a canonical SHA-256 image digest.
+func ValidOCIDigest(digest string) bool {
+	return ociDigest.MatchString(digest)
+}
+
 // NormalizeOCIImage expands the Docker short forms. A tag accompanying a
 // digest is only a human-readable annotation and cannot change the pin.
 func NormalizeOCIImage(image string) (string, error) {
@@ -51,7 +56,7 @@ func NormalizeOCIImage(image string) (string, error) {
 		return "", bad
 	}
 	name, digest, pinned := strings.Cut(image, "@")
-	if pinned && !ociDigest.MatchString(digest) {
+	if pinned && !ValidOCIDigest(digest) {
 		return "", bad
 	}
 	tag := "latest"
@@ -130,7 +135,7 @@ func (k OCITemplateKey) GeometryKey() string {
 
 func ComputeOCITemplateID(key OCITemplateKey) (string, error) {
 	if key.Version != 1 || key.Recipe != "" && key.Recipe != ociRecipeV1 ||
-		!ociDigest.MatchString(key.ManifestDigest) || key.Arch != "amd64" && key.Arch != "arm64" ||
+		!ValidOCIDigest(key.ManifestDigest) || key.Arch != "amd64" && key.Arch != "arm64" ||
 		key.CPUCount < 1 || key.CPUCount > 32 || key.MemoryMB < 128 || key.MemoryMB > 1<<20 ||
 		key.DiskSizeMB < 1 || key.DiskSizeMB > 1<<20 || key.VolumeSlots < 0 || key.VolumeSlots > 8 {
 		return "", fmt.Errorf("%w: invalid OCI template key", ErrInvalidSpec)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/cwj2001/cellglen/internal/fctemplate"
 	"golang.org/x/sys/unix"
@@ -29,10 +30,11 @@ type ArtifactStore interface {
 	Delete(ctx context.Context, templateID, buildID string) error
 }
 
-// artifactFailureStore publishes a generation-scoped terminal marker to wake
+// artifactFailureStore manages a generation-scoped terminal marker to wake
 // execution nodes that are waiting for an archive which will never arrive.
 type artifactFailureStore interface {
 	markBuildFailed(ctx context.Context, templateID, buildID string) error
+	deleteBuildFailure(ctx context.Context, templateID, buildID string) error
 }
 
 func failedBuildManifest(templateID, buildID string) BundleManifest {
@@ -65,6 +67,13 @@ func checkBundleAddress(templateID, buildID string) error {
 		return ErrInvalidSpec
 	}
 	return nil
+}
+
+func checkBuildStoreAddress(ctx context.Context, templateID, buildID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return checkBundleAddress(templateID, buildID)
 }
 
 func checkPublishedManifest(m BundleManifest, templateID, buildID string, limit int64) error {
@@ -160,6 +169,49 @@ func (s *LocalArtifactStore) markBuildFailed(ctx context.Context, templateID, bu
 			return json.NewEncoder(w).Encode(failedBuildManifest(templateID, buildID))
 		})
 	})
+}
+
+func (s *LocalArtifactStore) deleteBuildFailure(ctx context.Context, templateID, buildID string) error {
+	if err := checkBuildStoreAddress(ctx, templateID, buildID); err != nil {
+		return err
+	}
+	parent, err := s.openBuildParent(templateID, false)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	dir, err := openBundleDirectoryAt(parent, buildID, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	// Reclaim only a validated failure marker and its empty build directory.
+	// Leave any committed bundle, sibling logs, and the template parent alone.
+	_, err = readLocalManifest(ctx, dir, templateID, buildID)
+	if !errors.Is(err, ErrBuildFailed) {
+		dir.Close()
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	err = ctx.Err()
+	if err == nil {
+		err = unix.Unlinkat(int(dir.Fd()), bundleManifestName, 0)
+		if err == nil || err == unix.ENOENT {
+			err = dir.Sync()
+		}
+	}
+	if err := errors.Join(err, dir.Close()); err != nil {
+		return err
+	}
+	return removeEmptyBundleDir(parent, buildID)
 }
 
 func (s *LocalArtifactStore) publish(ctx context.Context, templateID, buildID string, write func(*os.File) error) error {
@@ -289,11 +341,158 @@ func (s *LocalArtifactStore) OpenBundle(ctx context.Context, templateID, buildID
 	return file, m, nil
 }
 
-func (s *LocalArtifactStore) Delete(ctx context.Context, templateID, buildID string) error {
-	if err := checkBundleAddress(templateID, buildID); err != nil {
+func (s *LocalArtifactStore) openBuildParent(templateID string, create bool) (*os.File, error) {
+	root, err := openBundleDirectory(s.root, false, nil)
+	if err != nil {
+		return nil, localBundleError(err)
+	}
+	defer root.Close()
+	parent, err := openBundleDirectoryAt(root, templateID, create)
+	return parent, localBundleError(err)
+}
+
+func (s *LocalArtifactStore) putLiveBuildLogs(ctx context.Context, templateID, buildID string, data []byte) error {
+	return s.putBuildLogs(ctx, templateID, buildID, buildLogsLiveSuffix, data)
+}
+
+func (s *LocalArtifactStore) putFinalBuildLogs(ctx context.Context, templateID, buildID string, data []byte) error {
+	return s.putBuildLogs(ctx, templateID, buildID, buildLogsFinalSuffix, data)
+}
+
+func buildLogTempPrefix(buildID string) string { return "." + buildID + ".logs-tmp-" }
+
+func (s *LocalArtifactStore) putBuildLogs(ctx context.Context, templateID, buildID, suffix string, data []byte) error {
+	if err := checkBuildStoreAddress(ctx, templateID, buildID); err != nil {
+		return err
+	}
+	if err := checkStoredBuildLogsSize(int64(len(data))); err != nil {
+		return err
+	}
+	parent, err := s.openBuildParent(templateID, true)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	temp := buildLogTempPrefix(buildID) + hex.EncodeToString(nonce[:])
+	fd := int(parent.Fd())
+	file, err := createBundleFileAt(fd, temp)
+	if err != nil {
+		return err
+	}
+	published := false
+	defer func() {
+		if !published {
+			_ = unix.Unlinkat(fd, temp, 0)
+		}
+	}()
+	_, err = file.Write(data)
+	if err == nil {
+		err = file.Sync()
+	}
+	if err := errors.Join(err, file.Close()); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if suffix == buildLogsFinalSuffix {
+		err = unix.Renameat2(fd, temp, fd, buildID+suffix, unix.RENAME_NOREPLACE)
+		if errors.Is(err, os.ErrExist) {
+			return ErrConflict
+		}
+	} else {
+		err = unix.Renameat(fd, temp, fd, buildID+suffix)
+	}
+	if err != nil {
+		return err
+	}
+	published = true
+	return parent.Sync()
+}
+
+func (s *LocalArtifactStore) getLiveBuildLogs(ctx context.Context, templateID, buildID string) ([]byte, error) {
+	return s.getBuildLogs(ctx, templateID, buildID, buildLogsLiveSuffix)
+}
+
+func (s *LocalArtifactStore) getFinalBuildLogs(ctx context.Context, templateID, buildID string) ([]byte, error) {
+	return s.getBuildLogs(ctx, templateID, buildID, buildLogsFinalSuffix)
+}
+
+func (s *LocalArtifactStore) getBuildLogs(ctx context.Context, templateID, buildID, suffix string) ([]byte, error) {
+	if err := checkBuildStoreAddress(ctx, templateID, buildID); err != nil {
+		return nil, err
+	}
+	parent, err := s.openBuildParent(templateID, false)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	file, err := openBundleRegularAt(int(parent.Fd()), buildID+suffix)
+	if err != nil {
+		return nil, localBundleError(err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return readBuildLogsData(ctx, file, info.Size())
+}
+
+func (s *LocalArtifactStore) deleteBuildLogs(ctx context.Context, templateID, buildID string) error {
+	if err := checkBuildStoreAddress(ctx, templateID, buildID); err != nil {
+		return err
+	}
+	parent, err := s.openBuildParent(templateID, false)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+
+	// Only authoritative Delete may remove the template directory.
+	return unlinkBuildLogsAt(ctx, parent, buildID)
+}
+
+func unlinkBuildLogsAt(ctx context.Context, parent *os.File, buildID string) error {
+	var result error
+	unlink := func(name string) {
+		if err := unix.Unlinkat(int(parent.Fd()), name, 0); err != nil && err != unix.ENOENT && result == nil {
+			result = err
+		}
+	}
+	unlink(buildID + buildLogsFinalSuffix)
+	unlink(buildID + buildLogsLiveSuffix)
+
+	// A process crash can bypass the writer's deferred unlink. Build IDs
+	// cannot contain dots, so this prefix cannot match another generation.
+	prefix := buildLogTempPrefix(buildID)
+	for ctx.Err() == nil {
+		names, err := parent.Readdirnames(128)
+		for _, name := range names {
+			if strings.HasPrefix(name, prefix) {
+				unlink(name)
+			}
+		}
+		if err != nil {
+			if err != io.EOF {
+				result = errors.Join(result, err)
+			}
+			break
+		}
+	}
+	return errors.Join(result, ctx.Err(), parent.Sync())
+}
+
+func (s *LocalArtifactStore) Delete(ctx context.Context, templateID, buildID string) error {
+	if err := checkBuildStoreAddress(ctx, templateID, buildID); err != nil {
 		return err
 	}
 	dir, err := openBundleDirectory(s.root, false, nil)
@@ -331,6 +530,9 @@ func (s *LocalArtifactStore) Delete(ctx context.Context, templateID, buildID str
 		if err := removeEmptyBundleDir(parent, buildID); err != nil {
 			return err
 		}
+	}
+	if err := unlinkBuildLogsAt(ctx, parent, buildID); err != nil {
+		return err
 	}
 	return removeEmptyBundleDir(dir, templateID)
 }

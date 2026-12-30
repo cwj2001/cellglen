@@ -52,7 +52,7 @@ func TestOnlineTemplateRestartRetainsBuildAndDeletionAuthority(t *testing.T) {
 	}
 	peer := onlineTemplatePeer(t, f, store.Config{DataDir: f.app.cfg.DataDir})
 	got := peer.request(peer.public, "GET", path, "", nil, 200)
-	for _, field := range []string{"status", "templateID", "alias", "buildID", "manifestSHA256", "bundleSHA256", "bundleBytes", "syncedNodes", "syncErrors", "createdAt", "updatedAt", "finishedAt"} {
+	for _, field := range []string{"status", "templateID", "alias", "buildID", "manifestSHA256", "bundleSHA256", "bundleBytes", "syncedNodes", "syncErrors", "createdAt", "updatedAt", "finishedAt", "logs", "logEntries", "logsOffset"} {
 		if !reflect.DeepEqual(got[field], status[field]) {
 			t.Fatalf("restart changed %s: %v -> %v", field, status[field], got[field])
 		}

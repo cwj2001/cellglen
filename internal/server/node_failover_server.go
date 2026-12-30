@@ -430,8 +430,8 @@ func (a *serverFailover) SelectTarget(ctx context.Context, sb FailoverSandbox, n
 	}
 	if sb.PendingReplacementID == "" || len(sb.WorkspaceVolumes) != 0 {
 		selector := DefaultRelocationTargetSelector{canLazySync: func(id string) bool {
-			rec, err := a.lookupManagedTemplate(ctx, id)
-			return err == nil && rec.Status == templatebuild.StatusReady && rec.Spec.TemplateID == id
+			rec, err := a.lookupCachedTemplate(ctx, id, "")
+			return err == nil && rec.status == templatebuild.StatusReady && rec.templateID == id
 		}}
 		if sb.recovery != nil && sb.recovery.rolledBackNodeID != "" {
 			// The failed receiver may have retired this deterministic SID.
@@ -539,7 +539,7 @@ func (a *serverFailover) requireRelocationHold(ctx context.Context, sandboxID, s
 
 func (a *serverFailover) failoverRestoreCommand(ctx context.Context, n *executionNode, sb FailoverSandbox, id string, lease RelocationLease, replay bool) (nodeagent.CreateRequest, error) {
 	templateID := sb.TemplateID
-	template, manifest, err := a.resolveTemplate(ctx, templateID)
+	template, manifest, _, err := a.resolveTemplate(ctx, templateID)
 	if err != nil {
 		return nodeagent.CreateRequest{}, err
 	}

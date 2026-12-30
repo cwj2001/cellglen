@@ -1,6 +1,7 @@
 package templatebuild
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -17,11 +18,7 @@ import (
 	"time"
 )
 
-const (
-	maxBuildLogLines = 2000
-	maxBuildLogBytes = 4096
-	metadataTimeout  = 10 * time.Second
-)
+const metadataTimeout = 10 * time.Second
 
 // OnReadyFunc receives a snapshot of a published build to sync to execution
 // nodes. Per-node failures are recorded; a non-nil error fails the build.
@@ -44,20 +41,13 @@ type Manager struct {
 	cancel       context.CancelFunc
 	jobs         sync.WaitGroup
 
-	mu      sync.Mutex
-	logs    map[string]*buildLogs // local diagnostics only; fenced by build ID
-	deletes map[string]struct{}   // at most one in-flight attempt per controller
-}
-
-type buildLogs struct {
-	buildID  string
-	logs     []buildLog
-	logFirst int
-}
-
-type buildLog struct {
-	line string
-	at   time.Time
+	mu                sync.Mutex
+	logs              map[string]*buildLogs // active and recently completed, fenced by build ID
+	completedLogs     list.List
+	completedLogBytes int
+	logReads          map[string]*logReadFlight
+	logReadSlots      chan struct{}
+	deletes           map[string]struct{} // at most one in-flight attempt per controller
 }
 
 func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelete func(context.Context, BuildRecord) error) (_ *Manager, err error) {
@@ -121,6 +111,7 @@ func NewManager(cfg Config, metadata MetadataStore, onReady OnReadyFunc, onDelet
 		cfg: cfg, builder: builder, ownedBuilder: ownedBuilder, remote: remote, baseStore: baseStore, store: store,
 		metadata: metadata, onReady: onReady, onDelete: onDelete,
 		slots: make(chan struct{}, cfg.MaxConcurrentBuilds), logs: make(map[string]*buildLogs), deletes: make(map[string]struct{}),
+		logReads: make(map[string]*logReadFlight), logReadSlots: make(chan struct{}, 8),
 	}
 	if cfg.WorkDir != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), metadataTimeout)
@@ -210,9 +201,13 @@ func (m *Manager) StartBuild(ctx context.Context, spec BuildSpec) (BuildRecord, 
 		m.jobs.Done()
 		return BuildRecord{}, err
 	}
-	logs := &buildLogs{buildID: rec.BuildID}
+	logs := &buildLogs{templateID: spec.TemplateID, buildID: rec.BuildID, active: true}
 	m.mu.Lock()
+	if old := m.logs[spec.TemplateID]; old != nil && !old.active {
+		m.removeCompletedLogLocked(old)
+	}
 	m.logs[spec.TemplateID] = logs
+	m.pruneCompletedLogsLocked(m.cfg.Clock())
 	m.mu.Unlock()
 	go m.runBuild(rec, logs)
 	return cloneRecord(rec), nil
@@ -220,30 +215,67 @@ func (m *Manager) StartBuild(ctx context.Context, spec BuildSpec) (BuildRecord, 
 
 func (m *Manager) runBuild(rec BuildRecord, logs *buildLogs) {
 	defer m.jobs.Done()
-	lease, cancelLease := context.WithCancelCause(m.ctx)
+	defer m.completeBuildLogs(logs)
+	// Shutdown stops work and live log flushing, but the lease can still
+	// authorize the bounded final log write until the heartbeat detects loss.
+	lease, cancelLease := context.WithCancelCause(context.WithoutCancel(m.ctx))
 	defer cancelLease(nil)
+	work, cancelWork := context.WithCancelCause(m.ctx)
+	defer cancelWork(nil)
 	// A queued reservation needs to stay alive too, but the build timeout
 	// starts only after a slot is acquired.
-	stopHeartbeat := m.startLeaseHeartbeat(lease, cancelLease, rec.Spec.TemplateID, rec.BuildID, StatusBuilding)
+	templateID, buildID := rec.Spec.TemplateID, rec.BuildID
+	stopHeartbeat := m.startLeaseHeartbeat(lease, func(cause error) {
+		cancelLease(cause)
+		cancelWork(cause)
+	}, templateID, buildID, StatusBuilding)
+	slotAcquired := false
 	var err error
 	select {
 	case m.slots <- struct{}{}:
 		defer func() { <-m.slots }()
-		ctx, cancel := context.WithTimeout(lease, time.Duration(m.cfg.BuildTimeoutSeconds)*time.Second)
+		if err = context.Cause(work); err != nil {
+			break
+		}
+		if err = context.Cause(lease); err != nil {
+			break
+		}
+		slotAcquired = true
+		stopLogFlusher := sync.OnceFunc(m.startBuildLogFlusher(work, templateID, buildID, logs))
+		defer stopLogFlusher()
+		ctx, cancel := context.WithTimeout(work, time.Duration(m.cfg.BuildTimeoutSeconds)*time.Second)
 		err = m.build(ctx, &rec, logs)
 		if err == nil {
-			err = ctx.Err()
+			err = context.Cause(ctx)
 		}
 		cancel()
-	case <-lease.Done():
-		err = context.Cause(lease)
+		stopLogFlusher()
+	case <-work.Done():
+		err = context.Cause(work)
+	}
+
+	// Keep renewing through the optional final PUT. Once the terminal
+	// transition is visible, a peer can immediately read the last line.
+	errorLogged := err != nil && !templateLeaseLost(context.Cause(lease))
+	if errorLogged {
+		m.logBuild(logs, err.Error())
+	}
+	var wroteFinal bool
+	if slotAcquired && !templateLeaseLost(context.Cause(lease)) {
+		wroteFinal = m.putFinalBuildLogs(lease, logs)
 	}
 	stopHeartbeat()
+	m.mu.Lock()
+	hadStoredLogs := logs.persisted || wroteFinal
+	m.mu.Unlock()
 	if cause := context.Cause(lease); templateLeaseLost(cause) {
 		m.logBuild(logs, cause.Error())
+		if hadStoredLogs {
+			m.reclaimOrphanBuildLogs(templateID, buildID)
+		}
 		return
 	}
-	m.finishBuild(rec, logs, err)
+	m.finishBuild(rec, logs, err, errorLogged, hadStoredLogs)
 }
 
 func templateLeaseLost(err error) bool {
@@ -377,11 +409,13 @@ func (m *Manager) build(ctx context.Context, rec *BuildRecord, logs *buildLogs) 
 	return ctx.Err()
 }
 
-func (m *Manager) finishBuild(rec BuildRecord, logs *buildLogs, err error) {
+func (m *Manager) finishBuild(rec BuildRecord, logs *buildLogs, err error, errorLogged, hadStoredLogs bool) {
 	rec.Status = StatusReady
 	if err != nil {
 		rec.Status, rec.Error = StatusError, err.Error()
-		m.logBuild(logs, rec.Error)
+		if !errorLogged {
+			m.logBuild(logs, rec.Error)
+		}
 	}
 	rec.FinishedAt = m.cfg.Clock().UTC()
 	rec.UpdatedAt = rec.FinishedAt
@@ -390,6 +424,9 @@ func (m *Manager) finishBuild(rec BuildRecord, logs *buildLogs, err error) {
 	defer cancel()
 	if err := m.metadata.UpdateTemplateBuild(ctx, rec); err != nil {
 		slog.Error("cannot persist template build result", "buildID", rec.BuildID, "error", err)
+		if hadStoredLogs {
+			m.reclaimOrphanBuildLogs(rec.Spec.TemplateID, rec.BuildID)
+		}
 		return
 	}
 	if rec.Status == StatusError && rec.ManifestSHA256 == "" {
@@ -413,33 +450,22 @@ func (m *Manager) publishBuildFailure(ctx context.Context, templateID, buildID s
 	// Another replica may have removed this exact build after the fenced
 	// transition but before the marker landed. Do not leave a late marker
 	// behind or touch whichever new build might now own the template name.
-	current, err := m.metadata.LookupTemplate(ctx, templateID)
-	if errors.Is(err, ErrNotFound) || err == nil && (current.BuildID != buildID || current.Status == StatusDeleting) {
-		if err := m.store.Delete(ctx, templateID, buildID); err != nil {
-			slog.Warn("cannot reclaim removed template build marker", "buildID", buildID, "error", err)
-		}
+	if m.buildRemoved(ctx, templateID, buildID) {
+		m.deleteBuildFailure(ctx, templateID, buildID)
 	}
 }
 
-func (m *Manager) logBuild(b *buildLogs, msg string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	at := time.Now().UTC()
-	for {
-		line, rest, _ := strings.Cut(msg, "\n")
-		line = strings.TrimSuffix(line, "\r")
-		// Clone the prefix so a long input is not kept alive by the ring.
-		entry := buildLog{line: strings.Clone(line[:min(len(line), maxBuildLogBytes)]), at: at}
-		if len(b.logs) < maxBuildLogLines {
-			b.logs = append(b.logs, entry)
-		} else {
-			b.logs[b.logFirst%maxBuildLogLines] = entry
-			b.logFirst++
+// A deleting reservation can still be rolled back to a live publication.
+func (m *Manager) buildRemoved(ctx context.Context, templateID, buildID string) bool {
+	current, err := m.metadata.LookupTemplate(ctx, templateID)
+	return errors.Is(err, ErrNotFound) || err == nil && current.BuildID != buildID
+}
+
+func (m *Manager) deleteBuildFailure(ctx context.Context, templateID, buildID string) {
+	if store, ok := m.store.(artifactFailureStore); ok {
+		if err := store.deleteBuildFailure(ctx, templateID, buildID); err != nil {
+			slog.Warn("cannot reclaim removed template build marker", "buildID", buildID, "error", err)
 		}
-		if rest == "" {
-			return
-		}
-		msg = rest
 	}
 }
 
@@ -456,26 +482,6 @@ func cloneRecord(rec BuildRecord) BuildRecord {
 	return rec
 }
 
-func (m *Manager) withLogs(rec BuildRecord, from int) BuildRecord {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	b := m.logs[rec.Spec.TemplateID]
-	if b == nil || b.buildID != rec.BuildID {
-		return rec
-	}
-	end := b.logFirst + len(b.logs)
-	rec.LogOffset = min(max(from, b.logFirst), end)
-	if n := end - rec.LogOffset; n > 0 {
-		rec.Logs = make([]string, n)
-		rec.LogTimes = make([]time.Time, n)
-		for i := range n {
-			entry := b.logs[(rec.LogOffset+i)%maxBuildLogLines]
-			rec.Logs[i], rec.LogTimes[i] = entry.line, entry.at
-		}
-	}
-	return rec
-}
-
 // GetBuild returns a detached snapshot with logs starting at the absolute
 // offset, or at the oldest retained log if that offset has been evicted.
 func (m *Manager) GetBuild(ctx context.Context, templateID, buildID string, logsOffset int) (BuildRecord, error) {
@@ -489,7 +495,7 @@ func (m *Manager) GetBuild(ctx context.Context, templateID, buildID string, logs
 	if rec.BuildID != buildID {
 		return BuildRecord{}, ErrNotFound
 	}
-	return m.withLogs(rec, logsOffset), nil
+	return m.attachLogs(ctx, rec, logsOffset), nil
 }
 
 func (m *Manager) GetLatestBuild(ctx context.Context, templateID string) (BuildRecord, error) {
@@ -497,7 +503,7 @@ func (m *Manager) GetLatestBuild(ctx context.Context, templateID string) (BuildR
 	if err != nil {
 		return BuildRecord{}, err
 	}
-	return m.withLogs(rec, 0), nil
+	return m.attachLogs(ctx, rec, 0), nil
 }
 
 // GetTemplate addresses canonical IDs only, including unfinished builds.
@@ -629,9 +635,22 @@ func (m *Manager) DeleteTemplate(ctx context.Context, templateID string) error {
 	}
 	m.mu.Lock()
 	if logs := m.logs[templateID]; logs != nil && logs.buildID == rec.BuildID {
-		delete(m.logs, templateID)
+		if logs.active {
+			delete(m.logs, templateID)
+		} else {
+			m.removeCompletedLogLocked(logs)
+		}
 	}
 	m.mu.Unlock()
+
+	// Catch writes that landed between artifact removal and the metadata
+	// commit. The name may already belong to a different build.
+	cleanCtx, cancelClean := context.WithTimeout(context.WithoutCancel(ctx), buildLogIOTimeout)
+	m.deleteBuildLogs(cleanCtx, templateID, rec.BuildID)
+	if rec.ManifestSHA256 == "" {
+		m.deleteBuildFailure(cleanCtx, templateID, rec.BuildID)
+	}
+	cancelClean()
 	if m.baseStore != nil {
 		// CompleteTemplateDelete releases the name, so only this build's
 		// holder is safe to clear. Startup or a retry can recover an orphan

@@ -29,7 +29,7 @@ func (r *ClientOCIResolver) ResolveManifestDigest(ctx context.Context, image, ar
 		return "", "", fmt.Errorf("%w: invalid OCI image, platform or registry destination", ErrInvalidSpec)
 	case errors.Is(err, oci.ErrNotFound):
 		return "", "", fmt.Errorf("%w: manifest or blob unavailable", ErrImageNotFound)
-	case err != nil || !ociDigest.MatchString(img.Reference.Digest):
+	case err != nil || !ValidOCIDigest(img.Reference.Digest):
 		// Authentication, network and upstream errors are transient. Never
 		// expose a registry URL, challenge or response body to API clients.
 		return "", "", errors.New("OCI registry resolution unavailable")

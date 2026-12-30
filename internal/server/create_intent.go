@@ -464,7 +464,7 @@ func (s *sandboxGateway) createIntentAdmission(ctx context.Context, owner core.E
 	if command.TimeoutSeconds > s.liveConfig().MaxTimeoutSeconds {
 		return "", http.StatusBadRequest, "invalid_request"
 	}
-	id, manifest, err := s.resolveTemplate(ctx, command.TemplateID)
+	id, manifest, _, err := s.resolveTemplate(ctx, command.TemplateID)
 	if errors.Is(err, templatebuild.ErrNotReady) || errors.Is(err, templatebuild.ErrDeleting) {
 		return "", http.StatusConflict, "template_not_ready"
 	}
