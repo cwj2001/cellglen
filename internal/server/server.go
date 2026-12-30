@@ -1103,7 +1103,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		request.Metadata[guestproxy.HTTPPortsMetadata] = string(encoded)
 	}
 	placement := capacityRequest{
-		templateID: templateID, labels: labels, tolerations: request.Tolerations, p2c: s.cfg.PlacementP2C,
+		templateID: templateID, labels: labels, tolerations: request.Tolerations, p2c: s.cfg.PlacementP2C, async: async,
 		storage: placementStorage{Mode: storageMode, BindingID: bindingID},
 	}
 	if principal != nil && entry != nil && entry.replaying {
@@ -1114,6 +1114,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 	}
 	cold := awaitBuild != ""
 	for attempt := range maxCreateAttempts {
+		placement.asyncToken = 0
 		if r.Context().Err() != nil {
 			return
 		}
@@ -1247,7 +1248,11 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		call.End()
 		egressbroker.ClearDynamicRoutes(command.DynamicCredentials)
 		command.DynamicCredentials = nil
-		complete()
+		if err == nil && placement.asyncToken != 0 {
+			s.router.completeSelection(placement.asyncToken, true)
+		} else {
+			complete()
+		}
 		if err == nil {
 			if needsOrphanReclaim(r.Context(), nil) {
 				s.reclaimOrphanedExecution(node, command.ID)

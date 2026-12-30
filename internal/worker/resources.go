@@ -183,6 +183,7 @@ type resourceFrame struct {
 	disk              diskFrame
 	err               error
 	reason            string
+	guestCreditReason string // Advisory only; withheld credit does not close admission.
 	current, previous *linuxSnapshot
 	physicalCapacity  int64
 	stateAvailBytes   int64
@@ -267,6 +268,7 @@ type NodeResources struct {
 	indeterminateCustody    map[string]int64          // SID fenced; nonzero is the full RAM charge already accounted for in memory.
 	startingIdentities      map[RunIdentity]bool      // Includes in-flight registrations.
 	committed, pending, cpu int64
+	activeClaims            int64 // CPU-bearing claims only; claims also holds settling SIDs.
 	startupMu               sync.Mutex
 	startupSnapshot         atomic.Pointer[startupPressure]
 	startupOverflow         atomic.Pointer[StartupOverflowConfig]
@@ -1536,6 +1538,7 @@ func (n *NodeResources) drainLocked() {
 			c := &StartupClaim{node: n, trace: w.trace, sid: w.sid, vcpus: w.vcpus, cpu: w.cpu, memory: w.memory, declaredMemory: w.declaredMemory, diskBytes: w.diskBytes, diskInodes: w.diskInodes, guestInodes: w.guestInodes}
 			w.lease, n.claims[w.sid] = c, c
 			n.cpu += w.cpu
+			n.activeClaims++
 			n.pending += w.memory
 			n.pendingDiskBytes += w.diskBytes
 			n.pendingDiskInodes += w.diskInodes
@@ -1906,6 +1909,7 @@ func (c *StartupClaim) Register(run RunIdentity, executable string) error {
 
 func (n *NodeResources) releasePendingLocked(c *StartupClaim) {
 	n.cpu -= c.cpu
+	n.activeClaims--
 	n.pending -= c.memory
 	n.pendingDiskBytes -= c.diskBytes
 	n.pendingDiskInodes -= c.diskInodes
