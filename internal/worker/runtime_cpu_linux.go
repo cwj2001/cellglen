@@ -34,14 +34,15 @@ const (
 // or discovers children. Only an authenticated original receipt authorizes
 // RecoverRun; Close does not close child custody.
 type RuntimeCPURoot struct {
-	mu          sync.RWMutex
-	dir         *os.File
-	path        string
-	id          RuntimeCPUDirectoryIdentity
-	limit       RuntimeCPULimit
-	bootID      string
-	createOnce  sync.Once
-	createSlots chan struct{}
+	mu              sync.RWMutex
+	dir             *os.File
+	path            string
+	id              RuntimeCPUDirectoryIdentity
+	limit           RuntimeCPULimit
+	bootID          string
+	createOnce      sync.Once
+	createSlots     chan struct{}
+	checkManagement func(string) error // nil uses the kernel hierarchy.
 }
 
 func runtimeCPUCreateParallelism(cpus int) int {
@@ -131,7 +132,11 @@ func (r *RuntimeCPURoot) validate() (RuntimeCPULimit, error) {
 	if err != nil || count != 0 {
 		return zero, errors.New("runtime CPU workload root must have no resident management processes")
 	}
-	if err = runtimeCPUCheckManagement(r.path); err != nil {
+	checkManagement := r.checkManagement
+	if checkManagement == nil {
+		checkManagement = runtimeCPUCheckManagement
+	}
+	if err = checkManagement(r.path); err != nil {
 		return zero, err
 	}
 	value, err := runtimeCPUReadAt(r.dir, "cpu.max")
@@ -143,6 +148,23 @@ func (r *RuntimeCPURoot) validate() (RuntimeCPULimit, error) {
 		return zero, fmt.Errorf("finite runtime CPU parent capacity unavailable: %w", err)
 	}
 	return limit, nil
+}
+
+func (r *RuntimeCPURoot) verifyRoot() error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.verifyRootLocked()
+}
+
+func (r *RuntimeCPURoot) verifyRootLocked() error {
+	limit, err := r.validate()
+	if err != nil {
+		return err
+	}
+	if limit != r.limit {
+		return errors.New("runtime CPU parent limit changed")
+	}
+	return nil
 }
 
 // CreateRun returns non-nil custody whenever mkdir succeeded, EVEN WITH ERROR.
@@ -180,14 +202,10 @@ func (r *RuntimeCPURoot) createRun(spec RuntimeCPURunSpec, trace *phasetrace.Rec
 	if err := runtimeCPUValidateSpec(spec, r.limit); err != nil {
 		return nil, err
 	}
-	limit, err := r.validate()
-	if err != nil {
+	if err := r.verifyRootLocked(); err != nil {
 		return nil, err
 	}
-	if limit != r.limit {
-		return nil, errors.New("runtime CPU parent limit changed")
-	}
-	return runtimeCPUCreate(r.dir, r.path, r.id, limit, spec)
+	return runtimeCPUCreate(r.dir, r.path, r.id, r.limit, spec)
 }
 
 // WorkloadOOMKillCount reads the hierarchical counter from the pinned root.
@@ -308,7 +326,13 @@ func (r *RuntimeCPURun) IsStartupBoosted() bool {
 // original custody and the expected startup configuration. It is idempotent
 // after a verified settlement. Failure permanently fences this handle even
 // when the original controls later appear healthy again.
-func (r *RuntimeCPURun) SettleSteadyWeight() (err error) {
+func (r *RuntimeCPURun) SettleSteadyWeight() error {
+	return r.settleWeight(false)
+}
+
+// Finish also checks a run that never had a startup boost. A second public
+// settlement, in contrast, must remain an idempotent no-op.
+func (r *RuntimeCPURun) settleWeight(checkSteady bool) (err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	defer func() {
@@ -317,6 +341,9 @@ func (r *RuntimeCPURun) SettleSteadyWeight() (err error) {
 		}
 	}()
 	if !r.startupBoosted {
+		if checkSteady {
+			return r.verifyConfiguration()
+		}
 		return nil
 	}
 	if r.draining || r.receipt.Retired || r.child == nil {
@@ -480,6 +507,13 @@ func (r *RuntimeCPURun) status() (RuntimeCPUStatus, error) {
 		Populated: populated == 1, Frozen: frozen == 1, ProcessCount: count}, nil
 }
 
+// drain permanently fences new launches on this handle.
+func (r *RuntimeCPURun) drain() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.markDraining()
+}
+
 // Called with mu held.
 func (r *RuntimeCPURun) markDraining() {
 	r.draining = true
@@ -558,6 +592,36 @@ func (r *RuntimeCPURun) retireAttempt(attempt int, removeDir func(int, string) e
 	if err := r.verify(); err != nil {
 		return false, err
 	}
+	if busy, err := r.retirementEmpty(); err != nil {
+		return busy, err
+	}
+	if err := r.verify(); err != nil {
+		return false, err
+	}
+	if err := removeDir(int(r.root.Fd()), r.receipt.Spec.Name); err != nil {
+		return errors.Is(err, unix.EBUSY), fmt.Errorf("retire original runtime CPU child: %w", err)
+	}
+	return false, nil
+}
+
+// proveEmpty reads original custody and both occupancy signals without changing
+// the run. The caller holds the sandbox's removal exclusion separately.
+func (r *RuntimeCPURun) proveEmpty() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.verifyRetirementControls(); err != nil {
+		return err
+	}
+	if busy, err := r.retirementEmpty(); err != nil {
+		if busy {
+			return fmt.Errorf("%w: %w", errRuntimeCPURetireBusy, err)
+		}
+		return err
+	}
+	return r.verify()
+}
+
+func (r *RuntimeCPURun) retirementEmpty() (busy bool, err error) {
 	procs, err := runtimeCPUReadAt(r.child, "cgroup.procs")
 	if err != nil {
 		return false, err
@@ -575,12 +639,6 @@ func (r *RuntimeCPURun) retireAttempt(attempt int, removeDir func(int, string) e
 	}
 	if populated {
 		return true, errRuntimeCPURetirePopulated
-	}
-	if err := r.verify(); err != nil {
-		return false, err
-	}
-	if err := removeDir(int(r.root.Fd()), r.receipt.Spec.Name); err != nil {
-		return errors.Is(err, unix.EBUSY), fmt.Errorf("retire original runtime CPU child: %w", err)
 	}
 	return false, nil
 }
@@ -659,9 +717,34 @@ func (r *RuntimeCPURun) verifyRetirementCustody() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.child == nil {
-		return r.retainOriginalChild()
+		if err := r.retainOriginalChild(); err != nil {
+			return err
+		}
+	}
+	if err := r.verifyRetirementControls(); err != nil {
+		return err
 	}
 	return r.verify()
+}
+
+// Weight affects scheduling shares, not containment. The authenticated child
+// identity, domain type and both hard ceilings must still hold.
+func (r *RuntimeCPURun) verifyRetirementControls() error {
+	if err := r.verify(); err != nil {
+		return err
+	}
+	if err := r.verifyChildDomain(); err != nil {
+		return err
+	}
+	return r.verifyLimits()
+}
+
+func (r *RuntimeCPURun) verifyChildDomain() error {
+	kind, err := runtimeCPUReadAt(r.child, "cgroup.type")
+	if err != nil || strings.TrimSpace(kind) != "domain" {
+		return fmt.Errorf("original runtime CPU child domain readback failed: %v", err)
+	}
+	return nil
 }
 
 func (r *RuntimeCPURun) hasDirectoryCustody() bool {
@@ -711,27 +794,34 @@ func (r *RuntimeCPURun) readConfigurationWeight() (uint64, error) {
 	if err := r.verify(); err != nil {
 		return 0, err
 	}
-	parent, err := runtimeCPUReadAt(r.root, "cpu.max")
-	if err != nil {
+	if err := r.verifyLimits(); err != nil {
 		return 0, err
-	}
-	limit, err := runtimeCPUParseLimit(parent)
-	if err != nil || limit != r.receipt.ParentLimit {
-		return 0, errors.New("runtime CPU parent capacity changed")
-	}
-	max, err := runtimeCPUReadAt(r.child, "cpu.max")
-	if err != nil {
-		return 0, err
-	}
-	limit, err = runtimeCPUParseLimit(max)
-	if err != nil || limit != r.receipt.Spec.Limit {
-		return 0, errors.New("runtime CPU child quota readback mismatch")
 	}
 	weight, err := r.readWeight()
 	if err != nil {
 		return 0, err
 	}
 	return weight, r.verify()
+}
+
+func (r *RuntimeCPURun) verifyLimits() error {
+	parent, err := runtimeCPUReadAt(r.root, "cpu.max")
+	if err != nil {
+		return err
+	}
+	limit, err := runtimeCPUParseLimit(parent)
+	if err != nil || limit != r.receipt.ParentLimit {
+		return errors.New("runtime CPU parent capacity changed")
+	}
+	max, err := runtimeCPUReadAt(r.child, "cpu.max")
+	if err != nil {
+		return err
+	}
+	limit, err = runtimeCPUParseLimit(max)
+	if err != nil || limit != r.receipt.Spec.Limit {
+		return errors.New("runtime CPU child quota readback mismatch")
+	}
+	return nil
 }
 
 func (r *RuntimeCPURun) readWeight() (uint64, error) {

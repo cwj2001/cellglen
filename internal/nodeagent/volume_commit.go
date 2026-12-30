@@ -230,7 +230,7 @@ func (a *Agent) recoverVolumeQuota() error {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if len(entries) == 0 {
+		if len(entries) == 0 && !a.hasUnknownCustody(id) {
 			if err := a.releaseVolumeQuota(id); err != nil {
 				return err
 			}

@@ -182,7 +182,7 @@ func (a *Agent) suspensionCommand(ctx context.Context, q command) (resp response
 		a.mu.Unlock()
 		return refused("operation_conflict")
 	}
-	if a.custodyUnknown[i.ID] {
+	if a.hasUnknownCustodyLocked(i.ID) {
 		a.mu.Unlock()
 		return custodyUnknownResponse(i)
 	}

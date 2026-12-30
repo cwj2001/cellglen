@@ -402,6 +402,9 @@ func (a *Agent) removeFencedSandboxNative(ctx context.Context, id string) bool {
 }
 
 func (a *Agent) releaseFencedVolumeSet(ctx context.Context, id string, absent bool) bool {
+	if a.hasUnknownCustody(id) {
+		return false
+	}
 	if absent {
 		a.retireSandboxBrokerSession(id)
 		a.closeRemoteRangeReader(id)

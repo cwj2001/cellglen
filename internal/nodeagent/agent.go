@@ -92,8 +92,10 @@ type Agent struct {
 	stepForker                   *StepForker
 	mu                           sync.Mutex
 	active                       map[string]bool
-	custodyUnknown               map[string]bool      // Under mu; an unproven birth cannot authorize slot cleanup.
-	pendingCustodyPersist        map[string]bool      // Under mu; pending SQLite projection -> independent marker durable.
+	custodyUnknown               map[string]bool // Under mu; an unproven birth cannot authorize slot cleanup.
+	pendingCustodyPersist        map[string]bool // Under mu; pending SQLite projection -> independent marker durable.
+	custodyNotifications         sync.WaitGroup
+	custodyNotificationsOpen     bool                 // Under mu; stop receiving before closing the journal.
 	fencedOps                    map[string]*fencedOp // Reserved together with active, under mu.
 	fencePending                 map[string]*fenceTarget
 	fenceInventoryPending        bool
@@ -386,9 +388,11 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		err = a.restoreStreamGrants(startup)
 	}
 	if err == nil {
+		a.startCustodyNotifications()
 		err = a.loadAuthority(startup)
 	}
 	if err != nil {
+		a.stopCustodyNotifications()
 		cancel()
 		a.stopVolumePublish()
 		a.stopEgressBroker()
@@ -400,6 +404,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		return nil, err
 	}
 	if err = a.startEgressAudit(ctx); err != nil {
+		a.stopCustodyNotifications()
 		cancel()
 		a.stopVolumePublish()
 		a.stopEgressBroker()
@@ -446,6 +451,7 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	// while the journal, volume manager, and engine are still usable.
 	a.drainControllerFence()
 	if err != nil {
+		a.stopCustodyNotifications()
 		a.stopVolumePublish()
 		_ = a.closeTelemetry()
 		_ = a.replaceEventSink(nil)
@@ -1128,6 +1134,7 @@ func (a *Agent) Close() error {
 		if a.volumeStore != nil {
 			a.closeErr = errors.Join(a.closeErr, a.volumeStore.Close())
 		}
+		a.stopCustodyNotifications()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		a.closeErr = errors.Join(a.closeErr, a.retryPendingCustody(ctx))
 		cancel()

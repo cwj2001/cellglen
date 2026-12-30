@@ -1076,7 +1076,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	rewind := f.Bool("rewind", false, "")
 	var pid int
 	var startTicks uint64
-	if verb == "kill" {
+	if verb == "kill" || verb == "clean" || verb == "net-down" {
 		f.IntVar(&pid, "pid", 0, "")
 		f.Uint64Var(&startTicks, "start-ticks", 0, "")
 	}
@@ -1091,10 +1091,10 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	if len(f.Args()) != 0 {
 		return errors.New("unexpected arguments")
 	}
-	invalidFlag, guardedKill := false, false
+	invalidFlag, birthFlags := false, 0
 	f.Visit(func(value *flag.Flag) {
 		if value.Name == "pid" || value.Name == "start-ticks" {
-			guardedKill = true
+			birthFlags++
 		}
 		if !helperFlagAllowed(verb, value.Name) {
 			invalidFlag = true
@@ -1247,6 +1247,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	case "resume":
 		return h.withID(*id, *slot, func(s state) error { return h.resume(ctx, s) })
 	case "kill":
+		guardedKill := birthFlags != 0
 		if guardedKill && (*slot <= 0 || pid <= 0 || startTicks == 0) {
 			return errors.New("incomplete UFFD kill identity")
 		}
@@ -1261,19 +1262,40 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 			}
 			return errors.Join(s.killLegacyProxy(), h.removeLegacyMemoryMarker(s.ID))
 		})
-	case "clean":
-		return h.withCustody(*id, *slot, h.clean)
+	case "clean", "net-down":
+		cleanup := h.clean
+		if verb == "net-down" {
+			cleanup = h.downRecord
+		}
+		if birthFlags == 0 {
+			return h.withCustody(*id, *slot, cleanup)
+		}
+		if birthFlags != 2 || *slot < 1 || pid < 0 || pid == 1 || (pid == 0) != (startTicks == 0) {
+			return errors.New("incomplete dead slot identity")
+		}
+		return h.withCustody(*id, *slot, func(s state) error {
+			if s.VMM != (firecracker.RunIdentity{PID: pid, StartTicks: startTicks}) || s.AirGapped != (verb == "clean") {
+				return errors.New("dead slot custody changed before cleanup")
+			}
+			if !s.AirGapped {
+				// An ordinary kill already cleans the jail before net-down;
+				// dead-only recovery must do so without dispatching a kill.
+				if err := h.removeDeadJail(s); err != nil {
+					return err
+				}
+				s.Proxy = firecracker.RunIdentity{}
+			}
+			return cleanup(s)
+		})
 	case "adopt":
 		return h.withID(*id, *slot, func(s state) error { return h.adopt(peerGID, s, *snapshot) })
-	case "net-down":
-		return h.withCustody(*id, *slot, h.downRecord)
 	case "status":
 		err := h.withCustody(*id, *slot, func(s state) error {
 			alive, e := live(s.VMM)
 			if e != nil {
 				return e
 			}
-			return json.NewEncoder(out).Encode(firecracker.Status{Run: s.VMM, Alive: alive, Slot: s.Index, UFFD: s.UFFD, Pager: s.Pager})
+			return json.NewEncoder(out).Encode(firecracker.Status{Run: s.VMM, Alive: alive, Slot: s.Index, UFFD: s.UFFD, Pager: s.Pager, AirGapped: s.AirGapped})
 		})
 		if errors.Is(err, os.ErrNotExist) {
 			return json.NewEncoder(out).Encode(firecracker.Status{})

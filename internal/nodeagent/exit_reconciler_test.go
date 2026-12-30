@@ -284,11 +284,22 @@ func observedOOM(context.Context, core.Instance) (worker.UnexpectedExitObservati
 }
 
 func TestUnexpectedExitRecheckDoesNotAdmitOrRevoke(t *testing.T) {
-	for _, tc := range []string{"live", "probe-error", "rewound", "new-birth", "changed-phase", "paused", "custody", "fenced", "cancelled"} {
+	for _, tc := range []string{"live", "probe-error", "rewound", "new-birth", "changed-phase", "paused", "custody", "worker-custody", "fenced", "cancelled"} {
 		t.Run(tc, func(t *testing.T) {
-			h, e := autoPauseHarness(t, 13000, 13003)
+			var h *harness
+			var e *suspensionStateEngine
+			if tc == "worker-custody" {
+				var engine *volumeEngine
+				h, engine = fenceTestHarness(t)
+				e = engine.suspensionStateEngine
+			} else {
+				h, e = autoPauseHarness(t, 13000, 13003)
+			}
 			s := startSuspensionHarness(t, h, e, true)
 			a := h.agent
+			if tc == "worker-custody" {
+				waitBalloonCapacity(t, a)
+			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			i, err := s.Create(ctx, h.request())
@@ -346,6 +357,15 @@ func TestUnexpectedExitRecheckDoesNotAdmitOrRevoke(t *testing.T) {
 					before++
 				case "custody":
 					a.fenceCustody(i.ID)
+				case "worker-custody":
+					reserveGuardedResident(t, h, i.ID)
+					mustOK(t, h.resources.RestoreCustodyFence(ctx, i.ID))
+					a.mu.Lock()
+					agentFence := a.custodyUnknown[i.ID]
+					a.mu.Unlock()
+					if agentFence || !h.resources.NativeCustodyUnknown(i.ID) {
+						t.Fatal("fixture did not isolate the worker fence during exit inspection")
+					}
 				case "fenced":
 					a.selfFenced.Store(true)
 				case "cancelled":
@@ -609,6 +629,63 @@ func TestUnexpectedExitEmergencyRetryOffLock(t *testing.T) {
 	e.fail.Store(false)
 	mustOK(t, a.Remove(ctx, i.ID))
 	checkAgentMetrics(t, a.REDMetrics(), `cellglen_sandbox_unexpected_exits_total{reason="oom_killed"} 1`)
+}
+
+func TestUnexpectedExitEmergencyRetryPreservesUnknownCustody(t *testing.T) {
+	ctx := t.Context()
+	h, e := guardedRemovalHarness(t)
+	startRemoteSuspensionHarness(t, h, e, true)
+	a := h.agent
+	waitBalloonCapacity(t, a)
+	i, err := a.Create(ctx, h.request())
+	mustOK(t, err)
+	reserveGuardedResident(t, h, i.ID)
+	endGuardedRun(h, i.ID)
+	_, err = a.journal.db.Exec(`CREATE TRIGGER interrupt_exit_terminal BEFORE UPDATE OF phase ON bindings
+		WHEN NEW.phase='removed' BEGIN SELECT RAISE(ABORT,'agent terminal write lost'); END`)
+	mustOK(t, err)
+	a.mu.Lock()
+	a.journal.commitAdmission = func(tx *sql.Tx) error {
+		if err := tx.Rollback(); err != nil {
+			return err
+		}
+		// Custody is lost after passive inspection and while admission is
+		// off-lock. Leave the worker and agent fence durable before cleanup.
+		if err := h.resources.RestoreCustodyFence(ctx, i.ID); err != nil {
+			return err
+		}
+		if err := a.persistUnknownCustody(ctx, i.ID); err != nil {
+			return err
+		}
+		return sqlite3.Error{Code: sqlite3.ErrFull}
+	}
+	a.mu.Unlock()
+
+	q := command{Operation: "remove", ID: i.ID, Key: "remove:" + i.ID}
+	out := a.executeWithOptions(ctx, q, executionOptions{exitInspector: &exitProbe{inspect: observedOOM}})
+	requireCustodyPending(t, remoteError(out))
+	checkCustodyProjection(t, a, i.ID, "unknown", false, true)
+	obs, err := a.pendingUnexpectedExit(ctx, i.ID)
+	mustOK(t, err)
+	if obs == nil || !obs.OOMKilled || obs.Run.StartTicks != 123 {
+		t.Fatalf("fenced emergency retry lost its durable observation: %+v", obs)
+	}
+	a.mu.Lock()
+	reserved := a.active[i.ID] || a.pendingExits[i.ID] != nil
+	a.journal.commitAdmission = nil
+	a.mu.Unlock()
+	if reserved || e.guarded.Load() != 1 || e.ordinary.Load() != 0 {
+		t.Fatalf("incorrect emergency retry custody: reserved=%v guarded=%d ordinary=%d", reserved, e.guarded.Load(), e.ordinary.Load())
+	}
+	_, err = a.journal.db.Exec("DROP TRIGGER interrupt_exit_terminal")
+	mustOK(t, err)
+	mustOK(t, a.Remove(ctx, i.ID))
+	checkCustodyProjection(t, a, i.ID, "removed", false, false)
+	obs, err = a.pendingUnexpectedExit(ctx, i.ID)
+	mustOK(t, err)
+	if obs != nil || e.guarded.Load() != 2 || e.ordinary.Load() != 0 {
+		t.Fatalf("guarded replay retained retry evidence or used ordinary removal: observation=%+v guarded=%d ordinary=%d", obs, e.guarded.Load(), e.ordinary.Load())
+	}
 }
 
 func TestUnexpectedExitRetriesWithoutNativeReceiptsWhileSQLiteFull(t *testing.T) {

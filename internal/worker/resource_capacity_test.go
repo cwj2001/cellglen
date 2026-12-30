@@ -58,6 +58,39 @@ func TestPlacementTracksStartupPipelineWithoutDoubleChargingClaims(t *testing.T)
 	check(0, 0, 0)
 }
 
+func TestPlacementStartupCPUCeilingWithFencedCustody(t *testing.T) {
+	n, _ := diagnosticResourcePool(t)
+	ctx := t.Context()
+	release, err := n.AcquireStartupSlot(ctx, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	for _, tc := range []struct {
+		fenced, ceiling, available int64
+	}{
+		{1000, 3000, 1500},
+		{4000, 0, 0},
+		{math.MaxInt64, 0, 0},
+		{0, 4000, 2500},
+	} {
+		n.mu.Lock()
+		n.fencedCPU = tc.fenced
+		n.publishCapacityLocked()
+		n.mu.Unlock()
+
+		p := n.ObservePlacementCapacity(ctx)
+		if p.ResourceSequence == 0 || p.StartupCPUCapacityMilli != tc.ceiling ||
+			p.Capacity.AvailableCPUMilli != tc.available || p.Capacity.ClaimedCPUMilli != 1500 {
+			t.Fatalf("fenced=%d: incorrect placement capacity %+v", tc.fenced, p)
+		}
+		if diagnostic := n.ObserveCapacity(ctx); diagnostic.CapacityCPUMilli != 4000 {
+			t.Fatalf("fenced=%d: physical capacity changed: %+v", tc.fenced, diagnostic)
+		}
+	}
+}
+
 func TestPlacementSequenceOrdersConcurrentCapacityChanges(t *testing.T) {
 	n, _ := diagnosticResourcePool(t)
 	ctx := t.Context()

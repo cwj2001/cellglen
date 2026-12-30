@@ -597,6 +597,26 @@ func TestQueuedPlacementCountsWorkerWaitOnce(t *testing.T) {
 	mustOK(t, h.client.Remove(ctx, i.ID))
 }
 
+func TestAsyncStartupSlotRefusesImpossibleCPU(t *testing.T) {
+	h := asyncHarness(t, 41326, 41327)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	hold, err := h.resources.AcquireStartupSlot(ctx, 1000)
+	mustOK(t, err)
+	defer hold()
+
+	// A one-vCPU node can queue behind this start, but two vCPUs cannot
+	// fit even after the planning slot is released.
+	release, err := h.agent.asyncStartupSlot(ctx, 2000, h.agent.wallTime().Add(5*time.Second))
+	if release != nil {
+		release()
+		t.Fatal("granted a start above the CPU ceiling")
+	}
+	if !errors.Is(err, worker.ErrStartupCPUCapacity) || !errors.Is(err, worker.ErrResourceUnavailable) {
+		t.Fatalf("impossible CPU demand was not refused before the queue deadline: %v", err)
+	}
+}
+
 func TestFenceDropsAsyncStartupSlotWaiter(t *testing.T) {
 	h := asyncHarness(t, 41324, 41325)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)

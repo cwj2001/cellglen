@@ -22,6 +22,11 @@ type Engine interface {
 	Config() Config
 }
 
+// FencedRemover retires a sandbox only after proving native execution has ended.
+type FencedRemover interface {
+	RemoveFenced(context.Context, core.Instance) error
+}
+
 // DirectPeerEngine resolves the node-local address for published guest ports.
 type DirectPeerEngine interface {
 	DirectPeerAddr(sandboxID string) (netip.Addr, error)

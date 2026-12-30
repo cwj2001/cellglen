@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path"
@@ -512,6 +513,14 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 		if err := a.recoverVolumeSlots(ctx, id, set); err != nil {
 			return fmt.Errorf("recover volume slots for %s: %w", id, err)
 		}
+		if a.hasUnknownCustody(id) {
+			// Recover custody, but do not publish or release any attachment
+			// while native absence is still unknown. Retained leases continue
+			// to renew once serving starts.
+			entry.summary = set.summary()
+			a.scheduleVolumeRenewal(id, set)
+			continue
+		}
 		// Recover suspension pins here. Detached stages still have cleanup
 		// custody, but only the retried detach/remove decides to publish or abort.
 		for n := range set.bindings {
@@ -553,6 +562,9 @@ func (a *Agent) recoverVolumes(ctx context.Context) error {
 // resource charge. Old VM directories and network records may survive a reboot
 // even though the VMM no longer has the staged image open.
 func (a *Agent) proveVolumeSandboxStopped(ctx context.Context, id string) error {
+	if a.hasUnknownCustody(id) {
+		return fs.SkipDir
+	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
 	defer cancel()
 	alive, err := a.engine.IsRunning(ctx, core.Instance{ID: id})
@@ -563,6 +575,36 @@ func (a *Agent) proveVolumeSandboxStopped(ctx context.Context, id string) error 
 		return errors.New("native VM still running")
 	}
 	return ctx.Err()
+}
+
+// Called under the SID's exclusive removal reservation, after native absence.
+// An exact lease still owns its stage, even for an adopted or suspended drive.
+func (a *Agent) discardFencedVolumeOrphans(ctx context.Context, id string) error {
+	a.mu.Lock()
+	configured := a.volumeMgr != nil
+	a.mu.Unlock()
+	if !configured {
+		return nil
+	}
+	set, unlock := a.lockVolumes(id)
+	defer unlock()
+	leases := make([]volumes.Attachment, 0, len(set.bindings))
+	for _, b := range set.bindings {
+		if b.FenceToken != 0 {
+			leases = append(leases, b.Attachment)
+		}
+	}
+	root := filepath.Join(a.cfg.StateDir, volumeStageDirectory)
+	if err := volumes.DiscardSandboxOrphanStages(ctx, root, id, leases); err != nil {
+		return err
+	}
+	if len(leases) != 0 {
+		return nil // releaseStoppedVolumes handles the retained leases.
+	}
+	if err := os.Remove(a.volumeStageDir(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return a.releaseVolumeQuota(id)
 }
 
 // closeVolumeStages runs after all volume operations stop, or on startup
@@ -706,7 +748,7 @@ func (a *Agent) withLiveVolumes(ctx context.Context, id string, attaching Volume
 		err = errLiveVolumeOwnerMismatch
 	case bindingTerminal(phase) || a.instanceExpired(i) || i.Owner.Generation == 0 || i.Owner != a.owner(i.Owner.Generation):
 		err = ErrNotFound
-	case a.selfFenced.Load() || phase != "ready" || a.active[id] || a.custodyUnknown[id] || a.egressIntegrityFencedLocked(id):
+	case a.selfFenced.Load() || phase != "ready" || a.active[id] || a.hasUnknownCustodyLocked(id) || a.egressIntegrityFencedLocked(id):
 		err = ErrConflict
 	case attaching.VolumeID != "" && a.starts.volumeConflict(attaching):
 		err = volumes.ErrVolumeBusy
@@ -1030,6 +1072,7 @@ func (a *Agent) freezeGuestVolumesForRemoval(ctx context.Context, i core.Instanc
 
 type volumeRelease struct {
 	suspend, abort, preserveSuspended bool
+	publishDetached                   bool // Keep publication evidence from an independently proved hot detach.
 }
 
 // Budget the whole cleanup, independently of request cancellation but without
@@ -1068,7 +1111,7 @@ func (a *Agent) releaseBinding(ctx context.Context, set *sandboxVolumes, b *volu
 	switch {
 	case suspend && !mode.abort && manager.IsObjectStore():
 		err = a.commitVolumeBinding(ctx, set, b)
-	case mode.abort || a.selfFenced.Load() || b.abort || b.ReadOnly || b.State == volumes.AttachmentStateAttaching:
+	case mode.abort && !(mode.publishDetached && b.detached) || a.selfFenced.Load() || b.abort || b.ReadOnly || b.State == volumes.AttachmentStateAttaching:
 		err = discardVolumeStage(ctx, manager, b)
 	case manager.IsObjectStore() && (b.staged != nil || b.pending.ManifestKey != ""):
 		b.markDetached()

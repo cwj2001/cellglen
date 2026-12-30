@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"regexp"
 	"strings"
@@ -143,13 +144,26 @@ func (a *Agent) recoverBootIDChange(ctx context.Context, current string) error {
 		if err != nil {
 			return err
 		}
-		if !volatile {
+		var remover worker.FencedRemover
+		if a.hasUnknownCustody(id) {
+			if !a.rebootDetected || !a.resources.CrashRebootRebindEnabled() || a.resources.NativeCustodyUnknown(id) {
+				continue
+			}
+			remover, _ = a.engine.(worker.FencedRemover)
+			if remover == nil {
+				continue
+			}
+		} else if !volatile {
 			continue
 		}
 		reclaim, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
-		err = a.reclaimBootBinding(reclaim, i)
+		err = a.reclaimBootBinding(reclaim, i, remover)
 		cancel()
 		if err != nil {
+			if remover != nil {
+				slog.WarnContext(ctx, "fenced sandbox remains pending after reboot", "sandbox_id", id, "err", err)
+				continue
+			}
 			return fmt.Errorf("reclaim sandbox %s after reboot: %w", id, err)
 		}
 	}
@@ -159,34 +173,45 @@ func (a *Agent) recoverBootIDChange(ctx context.Context, current string) error {
 	return a.persistBootID(ctx, current)
 }
 
-func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance) error {
+func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance, remover worker.FencedRemover) error {
 	exit, err := a.pendingUnexpectedExit(ctx, i.ID)
 	if err != nil {
-		return err
-	}
-	if err := a.releaseVolatileBootVolumes(ctx, i.ID); err != nil {
 		return err
 	}
 	// Startup exclusively owns this binding. Snapshot the retry evidence
 	// before the recovery transaction retires unexpectedExit:<id>.
 	remove, terminalLogs := worker.WithTerminalLogCapture(ctx, i.ID, exit)
-	if err := a.engine.Remove(remove, i); err != nil {
-		return err
-	}
-	if err := a.purgeSteps(ctx, i.ID); err != nil {
-		return err
-	}
-	if err := a.removeSuspensionArtifacts(ctx, i.ID); err != nil {
-		return err
-	}
-	if exit != nil {
-		if backend, ok := a.engine.(suspensionWitnessBackend); ok {
-			if err := backend.ForgetSuspension(ctx, i); err != nil {
+	if remover != nil {
+		if err := remover.RemoveFenced(remove, i); err != nil {
+			return err
+		}
+		// This binding is not being kept hibernated. Detach ordinary
+		// suspended-bound leases, but keep the rollback of pre-ready adoption.
+		if err := a.cleanupGuardedRemoval(ctx, i); err != nil {
+			return err
+		}
+	} else {
+		if err := a.releaseVolatileBootVolumes(ctx, i.ID); err != nil {
+			return err
+		}
+		if err := a.engine.Remove(remove, i); err != nil {
+			return err
+		}
+		if err := a.purgeSteps(ctx, i.ID); err != nil {
+			return err
+		}
+		if err := a.removeSuspensionArtifacts(ctx, i.ID); err != nil {
+			return err
+		}
+		if exit != nil {
+			if backend, ok := a.engine.(suspensionWitnessBackend); ok {
+				if err := backend.ForgetSuspension(ctx, i); err != nil {
+					return err
+				}
+			}
+			if err := a.releaseCheckpointPin(ctx, i.ID); err != nil {
 				return err
 			}
-		}
-		if err := a.releaseCheckpointPin(ctx, i.ID); err != nil {
-			return err
 		}
 	}
 	tx, err := a.journal.db.BeginTx(ctx, nil)
@@ -194,7 +219,12 @@ func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := terminalBinding(tx, i.ID, "removed"); err != nil {
+	if remover != nil {
+		err = settleFencedRemoval(tx, i)
+	} else {
+		err = terminalBinding(tx, i.ID, "removed")
+	}
+	if err != nil {
 		return err
 	}
 	for _, stmt := range []string{
@@ -221,6 +251,9 @@ func (a *Agent) reclaimBootBinding(ctx context.Context, i core.Instance) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if remover != nil {
+		a.clearCustodyFence(i.ID)
 	}
 	a.exitSummaries.enqueue(*terminalLogs)
 	a.mu.Lock()

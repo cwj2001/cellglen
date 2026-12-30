@@ -58,7 +58,7 @@ func (a *Agent) loadAuthority(ctx context.Context) error {
 	if err = a.migrateBindings(ctx); err != nil {
 		return err
 	}
-	if err = a.loadAdmission(ctx); err != nil {
+	if err = a.loadAdmission(ctx, a.resources.RebootRetiredUnknownCustody); err != nil {
 		return err
 	}
 	if !a.rebootDetected {
@@ -565,11 +565,15 @@ recheckAdmission:
 		a.mu.Unlock()
 		return refused("policy_version_conflict")
 	}
-	if (q.Operation == "remove" || q.Operation == "refresh" || q.Operation == "capture") && a.custodyUnknown[q.ID] {
-		a.mu.Unlock()
-		return custodyPending()
+	wasCustodyUnknown := false
+	if (q.Operation == "remove" || q.Operation == "refresh" || q.Operation == "capture") && a.hasUnknownCustodyLocked(q.ID) {
+		if _, ok := a.engine.(worker.FencedRemover); q.Operation != "remove" || !ok {
+			a.mu.Unlock()
+			return custodyPending()
+		}
+		wasCustodyUnknown = true
 	}
-	if q.Operation == "remove" && !q.startupCleanup {
+	if q.Operation == "remove" && !wasCustodyUnknown && !q.startupCleanup {
 		if start := a.starts.byID[q.ID]; start != nil && start.cancelled {
 			a.mu.Unlock()
 			return start.waitRemoval(ctx)
@@ -604,7 +608,7 @@ recheckAdmission:
 			a.mu.Unlock()
 			return refused("operation_conflict")
 		}
-		if q.Create != nil && a.custodyUnknown[q.Create.ID] {
+		if q.Create != nil && a.hasUnknownCustodyLocked(q.Create.ID) {
 			// The operation result may predate a failed finalization.
 			a.mu.Unlock()
 			return custodyPending()
@@ -704,7 +708,7 @@ recheckAdmission:
 			return refused("invalid_request")
 		}
 		req := *q.Create
-		if a.custodyUnknown[req.ID] {
+		if a.hasUnknownCustodyLocked(req.ID) {
 			a.mu.Unlock()
 			return custodyPending()
 		}
@@ -1335,7 +1339,7 @@ recheckAdmission:
 			a.mu.Unlock()
 			return pending()
 		}
-		if q.Operation == "remove" && phase == "queued" {
+		if q.Operation == "remove" && !wasCustodyUnknown && phase == "queued" {
 			code := "instance_cancelled"
 			if q.expiry {
 				code = "expired"
@@ -1348,7 +1352,7 @@ recheckAdmission:
 			a.mu.Unlock()
 			return refused("operation_conflict")
 		}
-		if q.Operation == "remove" && a.ambiguousAdmissions[i.ID] && !a.active[i.ID] {
+		if q.Operation == "remove" && !wasCustodyUnknown && a.ambiguousAdmissions[i.ID] && !a.active[i.ID] {
 			out := a.cancelNoEffect(i.ID, "instance", q.Key, dg, false)
 			a.mu.Unlock()
 			return out
@@ -1369,6 +1373,10 @@ recheckAdmission:
 			break
 		}
 		if a.active[i.ID] {
+			if wasCustodyUnknown {
+				a.mu.Unlock()
+				return custodyPending()
+			}
 			if q.Operation == "remove" && !q.expiry {
 				if start := a.starts.byID[i.ID]; start != nil && start.cancel != nil && start.job == nil && (phase == "starting" || phase == "ready") {
 					cancelled := a.cancelStartingLocked(i, start, startupOnly)
@@ -1385,7 +1393,7 @@ recheckAdmission:
 			a.mu.Unlock()
 			return pending()
 		}
-		if q.Operation == "remove" && (phase == "removing" || phase == "cancelling") {
+		if q.Operation == "remove" && (wasCustodyUnknown || phase == "removing" || phase == "cancelling") {
 			unexpectedExit, err = a.pendingUnexpectedExit(ctx, i.ID)
 			if err != nil {
 				a.mu.Unlock()
@@ -1553,6 +1561,9 @@ recheckAdmission:
 	} else if q.Operation == "capture" {
 		d := snapshotWire(s)
 		accepted.Snapshot = &d
+	} else if wasCustodyUnknown {
+		a.latchCustodyFenceLocked(sid)
+		accepted = custodyPending()
 	}
 	var acceptedRaw, forkRaw []byte
 	stmtsOK := false
@@ -1576,10 +1587,26 @@ recheckAdmission:
 		case "refresh":
 			_, err = tx.Exec("UPDATE bindings SET phase='refresh-unknown' WHERE id=?", i.ID)
 		case "remove", "removeSnapshot":
-			if unexpectedExit == nil {
+			if wasCustodyUnknown {
+				err = settleUnknownCustody(tx, sid)
+			} else if q.Operation == "remove" && unexpectedExit == nil {
+				// A notifier may have projected a fence while this admission
+				// waited for the writer. Never overwrite that phase.
+				_, err = tx.Exec(`UPDATE bindings SET phase='removing' WHERE id=?
+					AND NOT EXISTS (SELECT 1 FROM authority WHERE key=?)`, sid, custodyUnknownKey+sid)
+			} else if unexpectedExit == nil {
 				_, err = tx.Exec("UPDATE bindings SET phase='removing' WHERE id=?", sid)
-			} else if !exitPersisted {
-				err = recordUnexpectedExit(tx, sid, unexpectedExit)
+			}
+			if err == nil && unexpectedExit != nil && !exitPersisted {
+				var fenced bool
+				err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM authority WHERE key=?)", custodyUnknownKey+sid).Scan(&fenced)
+				if err == nil {
+					if fenced {
+						err = storeUnexpectedExit(tx, sid, unexpectedExit)
+					} else {
+						err = recordUnexpectedExit(tx, sid, unexpectedExit)
+					}
+				}
 			}
 			if err == nil && q.Operation == "removeSnapshot" && imported != nil && importedPhase != "verified" {
 				err = a.fencePendingCheckpointTarget(tx, s.ID)
@@ -1672,7 +1699,7 @@ recheckAdmission:
 	close(admitCh)
 	op := admittedOperation{
 		storage: storage, imported: imported, importedPhase: importedPhase, credentials: validatedDynamicCreds,
-		related: related, phase: phase, accepted: accepted, demand: demand, unexpectedExit: unexpectedExit,
+		related: related, phase: phase, accepted: accepted, demand: demand, unexpectedExit: unexpectedExit, wasCustodyUnknown: wasCustodyUnknown,
 	}
 	if removing && worker.IsStorageFullError(commitErr) {
 		op.unjournaledExit = unexpectedExit != nil && !exitPersisted
@@ -1698,6 +1725,10 @@ recheckAdmission:
 		}
 		a.clearActiveLocked(sid, related, q.Operation == "restore")
 		if !stmtsOK {
+			if wasCustodyUnknown || q.Operation == "remove" && a.hasUnknownCustodyLocked(sid) {
+				a.mu.Unlock()
+				return custodyPending()
+			}
 			if starting {
 				a.releaseAdmission(i.ID, "instance")
 			} else if q.Operation == "capture" {
@@ -1769,15 +1800,16 @@ recheckAdmission:
 }
 
 type admittedOperation struct {
-	demand          startupDemand
-	storage         core.Storage
-	imported        *checkpointImport
-	importedPhase   string
-	credentials     []egressbroker.DynamicRoute
-	related, phase  string
-	accepted        response
-	unexpectedExit  *worker.UnexpectedExitObservation
-	unjournaledExit bool
+	demand            startupDemand
+	storage           core.Storage
+	imported          *checkpointImport
+	importedPhase     string
+	credentials       []egressbroker.DynamicRoute
+	related, phase    string
+	accepted          response
+	unexpectedExit    *worker.UnexpectedExitObservation
+	unjournaledExit   bool
+	wasCustodyUnknown bool
 	// Only a storage-full admission failure can postpone the durable removal
 	// intent until after native cleanup. Settlement commits both together.
 	writeRemovalAdmission func(*sql.Tx) error
@@ -1826,7 +1858,8 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	captureRuntimeRequired := false
 	var lifecycle core.LifecycleResult
 	var readyAt time.Time
-	var attached, dispatched, abortedAdoption bool
+	var attached, dispatched bool
+	var custodyMarked bool
 	var terminalLogs *diagnostics.SandboxLogs
 	if starting || q.Operation == "remove" {
 		run, terminalLogs = worker.WithTerminalLogCapture(run, sid, op.unexpectedExit)
@@ -1944,6 +1977,33 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		err = a.engine.SyncCredentials(run, i, storage)
 	case "remove":
 		abort := op.writeRemovalAdmission != nil
+		// The worker fence may have arrived while admission waited on SQLite.
+		// In that case the worker cannot be the only copy during retirement.
+		if op.wasCustodyUnknown || a.hasUnknownCustody(i.ID) {
+			durable := op.wasCustodyUnknown && !abort
+			op.wasCustodyUnknown = true
+			accepted = custodyPending()
+			a.mu.Lock()
+			a.latchCustodyFenceLocked(i.ID)
+			a.mu.Unlock()
+			if !durable {
+				custodyMarked = a.writeCustodyMarker(i.ID)
+				if !custodyMarked {
+					if err = a.persistUnknownCustody(run, i.ID); err != nil {
+						break
+					}
+				}
+			}
+			if remover, ok := a.engine.(worker.FencedRemover); ok {
+				err = remover.RemoveFenced(run, i)
+			} else {
+				err = errors.New("engine cannot prove fenced native absence")
+			}
+			if err == nil {
+				err = a.cleanupGuardedRemoval(run, i)
+			}
+			break
+		}
 		if a.volumeSummary(i.ID).bound {
 			if abort {
 				a.latchVolumeAbort(i.ID)
@@ -1984,24 +2044,17 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				unlock()
 			}
 		}
+		if a.hasUnknownCustody(i.ID) {
+			// A late fence during ordinary volume preparation revokes the
+			// slot-directed dispatch. The next Remove starts from the fence.
+			out = custodyPending()
+			err = errors.New("custody lost during removal")
+			custodyMarked = a.recordUnknownCustody(sid)
+			break
+		}
 		err = a.engine.Remove(run, i)
 		if err == nil {
-			a.closeRemoteRangeReader(i.ID)
-			a.forgetBalloon(i.ID)
-			a.retireSandboxBrokerSession(i.ID)
-			abortedAdoption, err = a.releaseStoppedVolumes(run, i.ID, volumeRelease{abort: abort})
-			err = errors.Join(err, a.purgeSteps(run, i.ID))
-		}
-		if err == nil {
-			err = a.removeSuspensionArtifacts(run, i.ID)
-		}
-		// The witness is execution evidence for suspension operations on this
-		// instance; only a completed deletion makes it unreachable.
-		if f, ok := a.engine.(suspensionWitnessBackend); ok && err == nil {
-			err = f.ForgetSuspension(run, i)
-		}
-		if err == nil && !abortedAdoption {
-			err = a.releaseCheckpointPin(run, i.ID)
+			err = a.cleanupRemovedInstance(run, i, volumeRelease{abort: abort})
 		}
 	case "removeSnapshot":
 		if imported != nil {
@@ -2034,12 +2087,15 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		// The engine has returned (or staging failed before dispatch).
 		// Retained residents now belong solely to the worker ledger.
 		a.endStarting(op.demand)
+		if dispatched && a.hasUnknownCustody(sid) {
+			out = custodyPending()
+			custodyMarked = a.recordUnknownCustody(sid)
+		}
 	}
 	if q.Operation == "capture" && err == nil && (ref == "" || (captureRuntimeRequired && captureEvidence == nil)) {
 		err = errors.New("capture completion/runtime evidence unavailable")
 	}
-	var custodyMarked bool
-	if err != nil {
+	if err != nil && !out.CustodyUnknown {
 		out = response{Code: "execution_failed", Pending: true, NativeStarted: true}
 		var cleanup interface{ CleanupComplete() bool }
 		if errors.As(err, &cleanup) {
@@ -2057,13 +2113,17 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				out.CleanupConfirmed = false
 			}
 		}
-		if (starting || q.Operation == "remove") && !out.CleanupConfirmed && worker.IsIndeterminateCustody(err) {
+		if op.wasCustodyUnknown {
+			out = custodyPending()
+		} else if (starting || q.Operation == "remove") && !out.CleanupConfirmed && worker.IsIndeterminateCustody(err) {
 			out = custodyPending()
 			custodyMarked = a.recordUnknownCustody(sid)
 		}
-		var startup interface{ StartupStage() string }
-		if errors.As(err, &startup) {
-			out.StartupStage = safeStartupStage(startup.StartupStage())
+	}
+	if err != nil {
+		var startupErr interface{ StartupStage() string }
+		if errors.As(err, &startupErr) {
+			out.StartupStage = safeStartupStage(startupErr.StartupStage())
 		}
 	}
 	if starting && err != nil && !out.CustodyUnknown && (!dispatched || adoptedVolumes || q.Create.Async || len(q.Create.Volumes) != 0 || imported != nil && a.cfg.EnableRangeUFFDRestore) {
@@ -2108,7 +2168,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	}
 	// Fix canonical completion times before either durability mechanism. A
 	// restart must never use admission time or grant a second TTL.
-	if err == nil && (q.Operation == "create" || q.Operation == "restore") {
+	if err == nil && starting && !out.CustodyUnknown {
 		if core.ValidEnvdVersion(lifecycle.EnvdVersion) {
 			i.EnvdObservation = core.EnvdObservation{Version: lifecycle.EnvdVersion, Origin: core.EnvdObservationOrigin{Owner: i.Owner, SandboxID: i.ID, OperationKey: q.Key}}
 			i.AcceptEnvdObservation(i.EnvdObservation.Origin)
@@ -2139,7 +2199,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		accepted = out
 	}
 	var (
-		needWitness = op.writeRemovalAdmission == nil && (err == nil || (q.Operation == "capture" && ref != ""))
+		needWitness = !out.CustodyUnknown && !op.wasCustodyUnknown && op.writeRemovalAdmission == nil && (err == nil || (q.Operation == "capture" && ref != ""))
 		w           completionWitness
 		witnessErr  error
 		captured    *capturedCheckpoint
@@ -2188,12 +2248,6 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				return err
 			}
 		}
-		if needWitness && starting {
-			if validationErr := a.validateCompletionLifetimeInTx(tx, q, w); validationErr != nil {
-				return validationErr
-			}
-			validatedLifetime = true
-		}
 		var dbErr error
 		var currentPhase string
 		if dbErr = tx.QueryRow("SELECT phase FROM bindings WHERE id=?", sid).Scan(&currentPhase); dbErr != nil {
@@ -2206,6 +2260,33 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			// slot still belongs to the run whose registration failed.
 			dbErr = settleUnknownCustody(tx, sid)
 		case starting:
+			// The worker latches the fence before notifying the journal.
+			// In particular, don't commit an adoption over that fence.
+			if dispatched && a.resources.NativeCustodyUnknown(sid) {
+				out = custodyUnknownResponse(i)
+				accepted = out
+				dbErr = settleUnknownCustody(tx, sid)
+				break
+			}
+			// The notifier can commit while this finalizer waits for the
+			// writer. A completion witness cannot supersede that fence.
+			if currentPhase == "unknown" {
+				var fenced bool
+				if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM authority WHERE key=?)", custodyUnknownKey+sid).Scan(&fenced); err != nil {
+					return err
+				}
+				if fenced {
+					out = custodyUnknownResponse(i)
+					accepted = out
+					break
+				}
+			}
+			if needWitness {
+				if err := a.validateCompletionLifetimeInTx(tx, q, w); err != nil {
+					return err
+				}
+				validatedLifetime = true
+			}
 			// The writer runs without mu. A fence can win while this
 			// operation is waiting behind another SQLite transaction.
 			if dispatched && a.selfFenced.Load() {
@@ -2304,7 +2385,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		case removing:
 			if err == nil {
 				terminal := "removed"
-				if i.State == "queued" {
+				if op.wasCustodyUnknown {
+					dbErr = settleFencedRemoval(tx, i)
+				} else if i.State == "queued" {
 					userCancelled, readErr := startupCancelled(tx, sid)
 					if readErr != nil {
 						return readErr
@@ -2317,7 +2400,9 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 						return dbErr
 					}
 				}
-				dbErr = terminalBinding(tx, sid, terminal)
+				if !op.wasCustodyUnknown {
+					dbErr = terminalBinding(tx, sid, terminal)
+				}
 				if dbErr == nil {
 					_, dbErr = tx.Exec("DELETE FROM deadlines WHERE id=?", sid)
 				}
@@ -2364,7 +2449,12 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			_ = a.adoptCompletionLifetime(context.Background(), q, w)
 		}
 	}
-	if out.CustodyUnknown {
+	if finalErr == nil && op.wasCustodyUnknown && err == nil {
+		a.clearCustodyFence(sid)
+	} else if out.CustodyUnknown || op.wasCustodyUnknown && custodyMarked {
+		if starting {
+			a.fenceCustody(sid)
+		}
 		a.finishCustodyPersist(sid, custodyMarked, finalErr)
 	}
 	// Only a committed terminal binding may publish evidence. Never include
@@ -2372,7 +2462,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	if finalErr == nil && (q.Operation == "remove" && err == nil || starting && err != nil && out.CleanupConfirmed) {
 		a.exitSummaries.enqueue(*terminalLogs)
 	}
-	ready := starting && finalErr == nil && err == nil && phase == "ready" && !a.selfFenced.Load()
+	ready := starting && finalErr == nil && err == nil && phase == "ready" && !a.selfFenced.Load() && !a.hasUnknownCustody(sid)
 	if ready {
 		if q.Operation != "restore" || ctx.Value(forkEventSinkKey{}) != a.EventSink() {
 			a.emitSandboxEvent(observability.EventSandboxCreated, i)
@@ -2387,7 +2477,19 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		} else if op.unjournaledExit && !out.CustodyUnknown {
 			// Native unlink may have freed just enough space for the retry.
 			// Keep active and the removal join point until this write settles.
+			fenced := op.wasCustodyUnknown || a.hasUnknownCustody(sid)
 			retryErr = j.batcher.Do(context.Background(), j.db, func(tx *sql.Tx) error {
+				preserveCustody := fenced
+				if !preserveCustody {
+					// A notifier may have projected custody while we waited
+					// for SQLite. Do not take a.mu inside the writer.
+					if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM authority WHERE key=?)", custodyUnknownKey+sid).Scan(&preserveCustody); err != nil {
+						return err
+					}
+				}
+				if preserveCustody {
+					return storeUnexpectedExit(tx, sid, op.unexpectedExit)
+				}
 				return recordUnexpectedExit(tx, sid, op.unexpectedExit)
 			})
 			if retryErr != nil {
@@ -2397,7 +2499,12 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if ready && !a.selfFenced.Load() {
+	if starting && dispatched && a.hasUnknownCustodyLocked(sid) {
+		if !out.CustodyUnknown {
+			out = custodyUnknownResponse(i)
+			accepted = out
+		}
+	} else if ready && !a.selfFenced.Load() {
 		a.scheduleExpiry(i.ID, i.ExpiresAt)
 	}
 	if retryErr != nil {
@@ -2448,6 +2555,37 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		out.Instance = &d
 	}
 	return out
+}
+
+func (a *Agent) cleanupGuardedRemoval(ctx context.Context, i core.Instance) error {
+	if err := a.discardFencedVolumeOrphans(ctx, i.ID); err != nil {
+		return err
+	}
+	return a.cleanupRemovedInstance(ctx, i, volumeRelease{abort: true, publishDetached: true})
+}
+
+// Native removal (ordinary or guarded) has already proved the VM is absent.
+func (a *Agent) cleanupRemovedInstance(ctx context.Context, i core.Instance, mode volumeRelease) error {
+	a.closeRemoteRangeReader(i.ID)
+	a.forgetBalloon(i.ID)
+	a.retireSandboxBrokerSession(i.ID)
+	abortedAdoption, err := a.releaseStoppedVolumes(ctx, i.ID, mode)
+	if err = errors.Join(err, a.purgeSteps(ctx, i.ID)); err != nil {
+		return err
+	}
+	if err := a.removeSuspensionArtifacts(ctx, i.ID); err != nil {
+		return err
+	}
+	// Only completed removal makes the witness and backing unreachable.
+	if f, ok := a.engine.(suspensionWitnessBackend); ok {
+		if err := f.ForgetSuspension(ctx, i); err != nil {
+			return err
+		}
+	}
+	if !abortedAdoption {
+		return a.releaseCheckpointPin(ctx, i.ID)
+	}
+	return nil
 }
 
 // Either successful teardown proves the same binding absent. Leave unrelated

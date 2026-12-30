@@ -45,6 +45,7 @@ type PlacementCapacityHint struct {
 	PolicyVersion        uint64 `json:"policyVersion"`
 	CreateGateOpen       bool   `json:"createGateOpen"`
 	AvailableSlots       int    `json:"availableSlots"`
+	CapacityCPUMilli     *int64 `json:"capacityCPUMilli,omitempty"` // nil for legacy hints; zero is a valid ceiling.
 	AvailableCPUMilli    int64  `json:"availableCPUMilli"`
 	AvailableMemoryBytes int64  `json:"availableMemoryBytes"`
 	ActiveStartupClaims  int64  `json:"activeStartupClaims"`
@@ -117,9 +118,11 @@ func (a *Agent) placementHint() *PlacementCapacityHint {
 	if obs.ResourceSequence == 0 || s.info.Placement == nil {
 		return nil
 	}
+	cpuCapacity := obs.StartupCPUCapacityMilli
 	return &PlacementCapacityHint{
 		ResourceEpoch: obs.ResourceEpoch, ResourceSequence: obs.ResourceSequence,
 		PolicyVersion: s.info.PolicyVersion, CreateGateOpen: s.slots > 0, AvailableSlots: s.slots,
+		CapacityCPUMilli:  &cpuCapacity,
 		AvailableCPUMilli: obs.Capacity.AvailableCPUMilli, AvailableMemoryBytes: obs.Capacity.AvailableMemoryBytes,
 		ActiveStartupClaims: obs.ActiveStartupClaims, Waiting: int64(obs.Capacity.Waiting),
 	}
@@ -133,7 +136,7 @@ type PlacementCapacity struct {
 type PlacementCapacityValues struct {
 	SampleAgeMillis          *int64                 `json:"sampleAgeMillis"`
 	SourceMaxAgeMillis       *int64                 `json:"sourceMaxAgeMillis"`
-	CapacityCPUMilli         *int64                 `json:"capacityCPUMilli"`
+	CapacityCPUMilli         *int64                 `json:"capacityCPUMilli"` // Effective startup ceiling, not physical CPU capacity.
 	AvailableCPUMilli        *int64                 `json:"availableCPUMilli"`
 	ClaimedCPUMilli          *int64                 `json:"claimedCPUMilli"`
 	StartupCPUMilliPerVCPU   int64                  `json:"startupCPUMilliPerVCPU"`
@@ -350,7 +353,7 @@ func ValidatePlacementInfo(info NodeInfo) error {
 				return invalid
 			}
 		}
-		if *v.SourceMaxAgeMillis <= 0 || *v.SourceMaxAgeMillis > 24*60*60*1000 || *v.SampleAgeMillis > *v.SourceMaxAgeMillis || *v.CapacityCPUMilli <= 0 || *v.MemoryPoolBytes <= 0 || v.MemoryPolicy != string(worker.Guaranteed) && v.MemoryPolicy != string(worker.MeasuredHeadroom) {
+		if *v.SourceMaxAgeMillis <= 0 || *v.SourceMaxAgeMillis > 24*60*60*1000 || *v.SampleAgeMillis > *v.SourceMaxAgeMillis || *v.MemoryPoolBytes <= 0 || v.MemoryPolicy != string(worker.Guaranteed) && v.MemoryPolicy != string(worker.MeasuredHeadroom) {
 			return invalid
 		}
 		if *v.AvailableCPUMilli > max(int64(0), *v.CapacityCPUMilli-*v.ClaimedCPUMilli) || *v.PendingMemoryBytes > *v.CommittedMemoryBytes || *v.AvailableMemoryBytes > remainingNonNegative(*v.MemoryPoolBytes, *v.CommittedMemoryBytes) || (*v.ActiveStartupClaims == 0) != (*v.ClaimedCPUMilli == 0) || *v.ActiveStartupClaims > *v.ClaimedCPUMilli {
@@ -593,7 +596,7 @@ func (a *Agent) routineInfo(ctx context.Context) response {
 		cpuDemand := a.resources.StartupCPUDemand(vcpus)
 		cpuAccepting := cpuDemand <= c.AvailableCPUMilli
 		if overflow.Mode == "queue" {
-			cpuAccepting = cpuDemand <= c.CapacityCPUMilli && c.Waiting < overflow.MaxQueued
+			cpuAccepting = cpuDemand <= obs.StartupCPUCapacityMilli && c.Waiting < overflow.MaxQueued
 		}
 		diskAccepting := true
 		if c.Disk != nil {
@@ -624,7 +627,7 @@ func (a *Agent) routineInfo(ctx context.Context) response {
 			// whose diagnostic representation is an int rather than an int64.
 			waiting := int64(c.Waiting)
 			p.ResourceEpoch, p.ResourceSequence = obs.ResourceEpoch, obs.ResourceSequence
-			p.Capacity = &PlacementCapacity{Availability: "available", Values: &PlacementCapacityValues{SampleAgeMillis: &obs.SampleAgeMillis, SourceMaxAgeMillis: &obs.SourceMaxAgeMillis, CapacityCPUMilli: &obs.Capacity.CapacityCPUMilli, AvailableCPUMilli: &obs.Capacity.AvailableCPUMilli, ClaimedCPUMilli: &obs.Capacity.ClaimedCPUMilli, StartupCPUMilliPerVCPU: a.resources.StartupCPUDemand(1), MemoryPolicy: c.MemoryPolicy, MemoryPoolBytes: &obs.Capacity.MemoryPoolBytes, CommittedMemoryBytes: &obs.Capacity.CommittedMemoryBytes, PendingMemoryBytes: &obs.Capacity.PendingMemoryBytes, AvailableMemoryBytes: &obs.Capacity.AvailableMemoryBytes, ActiveStartupClaims: &obs.ActiveStartupClaims, Waiting: &waiting}}
+			p.Capacity = &PlacementCapacity{Availability: "available", Values: &PlacementCapacityValues{SampleAgeMillis: &obs.SampleAgeMillis, SourceMaxAgeMillis: &obs.SourceMaxAgeMillis, CapacityCPUMilli: &obs.StartupCPUCapacityMilli, AvailableCPUMilli: &obs.Capacity.AvailableCPUMilli, ClaimedCPUMilli: &obs.Capacity.ClaimedCPUMilli, StartupCPUMilliPerVCPU: a.resources.StartupCPUDemand(1), MemoryPolicy: c.MemoryPolicy, MemoryPoolBytes: &obs.Capacity.MemoryPoolBytes, CommittedMemoryBytes: &obs.Capacity.CommittedMemoryBytes, PendingMemoryBytes: &obs.Capacity.PendingMemoryBytes, AvailableMemoryBytes: &obs.Capacity.AvailableMemoryBytes, ActiveStartupClaims: &obs.ActiveStartupClaims, Waiting: &waiting}}
 			p.Capacity.Values.StartupMemoryPercent = a.resources.StartupMemoryPercent()
 			p.Capacity.Values.StartupOverflowMode = overflow.Mode
 			p.Capacity.Values.StartupOverflowMaxQueued = &overflow.MaxQueued

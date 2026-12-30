@@ -437,12 +437,30 @@ func TestRuntimeCPUStartupClaimQuota(t *testing.T) {
 	}
 }
 
+// Model the delegated root's controls and use the real hierarchy validator
+// with fixture mount/membership evidence instead of the host's /proc.
+func runtimeCPUAuthorityRoot(t *testing.T, r RuntimeCPUReceipt) *RuntimeCPURoot {
+	t.Helper()
+	root := runtimeCPURecoveryTestRoot(t, r)
+	for name, value := range map[string]string{
+		"cgroup.type": "domain\n", "cgroup.controllers": "cpu\n",
+		"cgroup.subtree_control": "cpu\n", "cgroup.procs": "",
+	} {
+		runtimeCPUTestWrite(t, r.RootPath, name, value)
+	}
+	root.checkManagement = func(string) error {
+		return runtimeCPUManagementOutside("/sys/fs/cgroup/workloads", "0::/management\n",
+			"36 25 0:32 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n")
+	}
+	return root
+}
+
 func openRuntimeCPUStartupTestAuthority(t *testing.T, state string, root RuntimeCPUReceipt, startupWeight uint64) *NodeResources {
 	t.Helper()
 	n := runtimeCPUSQLAuthority(t, state)
 	n.cfg.MemoryPolicy, n.cfg.StartupMemoryPercent = MeasuredHeadroom, 25
 	n.cfg.RuntimeCPU.Root, n.cfg.RuntimeCPU.StartupWeight = root.RootPath, startupWeight
-	n.runtimeCPU.root, n.runtimeCPU.receipt = runtimeCPURecoveryTestRoot(t, root), root
+	n.runtimeCPU.root, n.runtimeCPU.receipt = runtimeCPUAuthorityRoot(t, root), root
 	n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memoryEnvelope: memoryEnvelope{memory: 16 << 30, memoryTotal: 32 << 30}}
 	runtimeCPUEnrollSQL(t, n)
 	fcMust(t, n.db.QueryRow("SELECT COALESCE(SUM(charged),0) FROM resident").Scan(&n.committed))
@@ -566,7 +584,7 @@ func TestRuntimeCPUReopenFailedStartup(t *testing.T) {
 			weight, err := os.ReadFile(filepath.Join(child, "cpu.weight"))
 			fcMust(t, err)
 			if reason == "unrelated" {
-				if n.ledgerErr == nil || strings.TrimSpace(string(weight)) != "400" {
+				if n.ledgerErr != nil || !n.NativeCustodyUnknown(claim.sid) || strings.TrimSpace(string(weight)) != "400" {
 					t.Fatalf("unrelated custody authorized boost settlement: %q, %v", weight, n.ledgerErr)
 				}
 				return
@@ -600,7 +618,9 @@ func TestRuntimeCPUReadyFinishFailedReadbackKeepsFullCustody(t *testing.T) {
 		n.cpu != 0 || n.pending != 0 || n.claims[claim.sid] != nil || n.runtimeCPU.runs[claim.sid] != run || !run.IsStartupBoosted() {
 		t.Fatalf("failed settlement lost full RAM or original CPU custody: phase=%s reason=%s charge=%d status=%+v", phase, reason, charged, n.Status())
 	}
-	requireLedgerAdmissionFenced(t, n)
+	if n.ledgerErr != nil || !n.NativeCustodyUnknown(claim.sid) || n.fencedCPU != 1000 || !n.Admission(500, 1<<30).Accepting {
+		t.Fatalf("weight failure escaped its SID: %+v", n.Status())
+	}
 	weight, err := os.ReadFile(filepath.Join(child, "cpu.weight"))
 	fcMust(t, err)
 	if strings.TrimSpace(string(weight)) != "1000" {
@@ -625,6 +645,7 @@ func reopenRuntimeCPUStartup(t *testing.T, first *NodeResources, root RuntimeCPU
 		cfg: cfg, reader: reader, cadence: time.Hour,
 		runtimeCPU: &runtimeCPUResources{root: runtimeCPURecoveryTestRoot(t, root), receipt: root, runs: make(map[string]*RuntimeCPURun)},
 	}
+	n.runtimeCPU.root.checkManagement = first.runtimeCPU.root.checkManagement
 	fcMust(t, n.openResourceLedger())
 	t.Cleanup(func() { fcMust(t, n.Close()) })
 	return n
@@ -646,12 +667,14 @@ func TestRuntimeCPURebootReclaimsInterruptedStartup(t *testing.T) {
 	if owner != "/owned/home" || n.committed != claim.memory {
 		t.Fatalf("retirement lost the original reservation: owner=%q committed=%d", owner, n.committed)
 	}
-	// Exercise the same slot-directed guard as Firecracker.Remove, not only
-	// the independent absence proof which is allowed past a custody fence.
-	fcMust(t, n.beginResidentRemoval(claim.sid, owner, true))
+	// Old-boot cgroup retirement is not authority over the current slot.
+	if !n.RebootRetiredUnknownCustody(claim.sid) || !IsIndeterminateCustody(n.beginResidentRemoval(claim.sid, owner, true)) {
+		t.Fatal("interrupted birth lost its guarded-removal requirement after reboot")
+	}
+	fcMust(t, n.beginResidentRemoval(claim.sid, owner, false))
 	defer n.endResidentRemoval(claim.sid)
-	fcMust(t, n.settleResidentRemoval(claim.sid, owner))
-	if s := n.Status(); s.TrackedResidents != 0 || s.CommittedMemoryBytes != 0 || n.ledgerErr != nil {
+	fcMust(t, n.settleResidentRemoval(claim.sid, owner, true))
+	if s := n.Status(); s.TrackedResidents != 0 || s.CommittedMemoryBytes != 0 || n.ledgerErr != nil || n.RebootRetiredUnknownCustody(claim.sid) {
 		t.Fatalf("reclaim left a charge or a latched error: %+v, %v", s, n.ledgerErr)
 	}
 }
@@ -665,9 +688,8 @@ func TestRuntimeCPUReopenDistinguishesNativeAndCPUFences(t *testing.T) {
 			_, err := first.db.Exec("UPDATE resident SET phase='unknown', reason=? WHERE sid=?", reason, claim.sid)
 			fcMust(t, err)
 			n := reopenRuntimeCPUStartup(t, first, first.runtimeCPU.receipt, 400)
-			wantHealthy := reason == startupCustodyUnknownReason
 			if !n.NativeCustodyUnknown(claim.sid) || n.committed != claim.declaredMemory ||
-				(n.ledgerErr == nil) != wantHealthy || n.Admission(1000, 1<<30).Accepting != wantHealthy {
+				n.ledgerErr != nil || n.fencedCPU != 1000 || !n.Admission(1000, 1<<30).Accepting {
 				t.Fatalf("wrong fence scope: reason=%s ledger=%v status=%+v", reason, n.ledgerErr, n.Status())
 			}
 		})
@@ -711,7 +733,7 @@ func TestRuntimeCPURecoverySettlesOnlyAuthenticatedStartup(t *testing.T) {
 			if version != 2 {
 				t.Fatalf("prospective startup config changed policy version: %d", version)
 			}
-			if (n.ledgerErr == nil) != tc.healthy || n.Admission(500, 1<<30).Accepting != tc.healthy {
+			if n.ledgerErr != nil || !n.Admission(500, 1<<30).Accepting {
 				t.Fatalf("original receipt recovery: ledger=%v status=%+v", n.ledgerErr, n.Status())
 			}
 			run := n.runtimeCPU.runs[claim.sid]
@@ -734,7 +756,7 @@ func TestRuntimeCPURecoverySettlesOnlyAuthenticatedStartup(t *testing.T) {
 				if phase != tc.phase || run.IsStartupBoosted() || n.ledgerErr != nil {
 					t.Fatalf("healthy recovery published a boost or changed original phase: %s, %v", phase, n.ledgerErr)
 				}
-			} else if phase != "unknown" || reason != runtimeCPUCustodyUnknownReason || charged != declared || n.committed != declared || n.ledgerErr == nil || n.ledgerErrRecoverable {
+			} else if phase != "unknown" || reason != runtimeCPUCustodyUnknownReason || charged != declared || n.committed != declared || !n.NativeCustodyUnknown(claim.sid) || n.fencedCPU != 1000 || n.ledgerErrRecoverable {
 				t.Fatalf("failed recovery did not preserve full custody: phase=%s reason=%s charged=%d ledger=%v", phase, reason, charged, n.ledgerErr)
 			}
 			weight, err := os.ReadFile(weightPath)
@@ -782,7 +804,7 @@ func TestRuntimeCPUHeterogeneousRecovery(t *testing.T) {
 		t.Helper()
 		n := runtimeCPUSQLAuthority(t, state)
 		n.cfg.RuntimeCPU.Root, n.cfg.RuntimeCPU.ScaleByVCPU = path, scale
-		n.runtimeCPU.root = runtimeCPURecoveryTestRoot(t, root)
+		n.runtimeCPU.root = runtimeCPUAuthorityRoot(t, root)
 		n.runtimeCPU.receipt = n.runtimeCPU.root.Receipt()
 		runtimeCPUEnrollSQL(t, n)
 		fcMust(t, n.verifyRuntimeCPUPolicy())
@@ -1097,49 +1119,67 @@ func TestRuntimeCPUDrainedParentRebindRequiresOriginalRootCustody(t *testing.T) 
 }
 
 func TestRuntimeCPUOriginalPendingIntentSurvivesRestartWithoutAdoption(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "node")
-	first := runtimeCPUSQLAuthority(t, dir)
-	runtimeCPUEnrollSQL(t, first)
-	runtimeCPUSQLReservation(t, first, "pending")
-	original := runtimeCPUSQLIntent(t, first, "pending")
-	if err := first.db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	n := runtimeCPUSQLAuthority(t, dir)
-	runtimeCPUEnrollSQL(t, n)
-	if err := n.db.QueryRow("SELECT COALESCE(SUM(charged),0) FROM resident").Scan(&n.committed); err != nil {
-		t.Fatal(err)
-	}
-	if err := n.recoverRuntimeCPURuns(); err == nil || n.ledgerErr == nil {
-		t.Fatal("pending original mkdir intent became healthy/recreated")
-	}
-	if len(n.runtimeCPU.runs) != 0 {
-		t.Fatal("pending original intent adopted a child without an original captured receipt")
-	}
-	claim := &StartupClaim{node: n, sid: "pending", memory: 1 << 30}
-	if err := claim.BeginNative(); err == nil {
-		t.Fatal("pending original operation regenerated a fresh operation")
-	}
-	if err := n.ConfirmAbsent("pending", "/owned/home"); err == nil {
-		t.Fatal("native absence alone released unknown original mkdir custody")
-	}
-	record, err := n.readRuntimeCPURun("pending")
-	if err != nil || record.receipt != original || record.state != "intent" || n.committed != 1<<30 {
-		t.Fatalf("restart/failed settlement lost original intent: %+v charge=%d err=%v", record, n.committed, err)
-	}
-	if admission := n.Admission(1, 1); admission.Accepting || admission.Reason != "node resource ledger unavailable" {
-		t.Fatalf("pending original intent did not fence admission: %+v", admission)
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+			first := custodyTestAuthority(t, Guaranteed)
+			runtimeCPUSQLReservation(t, first, "pending")
+			original := runtimeCPUSQLIntent(t, first, "pending")
+			path := filepath.Join(original.RootPath, original.Spec.Name)
+			if existing {
+				fcMust(t, os.Mkdir(path, 0700))
+			}
+			n := reopenRuntimeCPUStartup(t, first, first.runtimeCPU.receipt, 0)
+			if len(n.runtimeCPU.runs) != 0 || !n.NativeCustodyUnknown("pending") {
+				t.Fatal("pending intent was adopted or lost its SID fence")
+			}
+			claim := &StartupClaim{node: n, sid: "pending", memory: 1 << 30}
+			if err := claim.BeginNative(); !IsIndeterminateCustody(err) {
+				t.Fatalf("pending original operation allowed another launch: %v", err)
+			}
+			record, err := n.readRuntimeCPURun("pending")
+			if err != nil || record.receipt != original || record.state != "intent" || n.committed != 1<<30 {
+				t.Fatalf("restart lost original intent: %+v charge=%d err=%v", record, n.committed, err)
+			}
+			if existing {
+				if err := n.ProveRuntimeCPUAbsentOrEmpty(t.Context(), "pending"); !IsIndeterminateCustody(err) || !errors.Is(err, unix.EEXIST) {
+					t.Fatalf("existing intent passed read-only proof: %v", err)
+				}
+				if err := n.ConfirmAbsent("pending", "/owned/home"); !IsIndeterminateCustody(err) {
+					t.Fatalf("native absence released unknown mkdir custody: %v", err)
+				}
+				if !n.NativeCustodyUnknown("pending") || n.fencedCPU != 1000 || n.committed != 1<<30 ||
+					n.ledgerErr != nil || !n.Admission(1000, 1<<30).Accepting {
+					t.Fatalf("unidentified intent lost its charge or fenced unrelated SIDs: %+v", n.Status())
+				}
+				_, err = os.Stat(path)
+				fcMust(t, err)
+				return
+			}
+			if n.ledgerErr != nil || !n.Admission(1, 1).Accepting || n.fencedCPU != 1000 {
+				t.Fatalf("missing original intent fenced unrelated sandboxes: %+v", n.Status())
+			}
+			fcMust(t, n.ProveRuntimeCPUAbsentOrEmpty(t.Context(), "pending"))
+			fcMust(t, n.ConfirmAbsent("pending", "/owned/home"))
+			if n.fencedCPU != 0 || n.committed != 0 || n.NativeCustodyUnknown("pending") {
+				t.Fatal("absent intent retained its promise")
+			}
+		})
 	}
 }
 
-// Bind an ordinary directory to a real reservation and durable receipt. Only
-// the two control files needed for retirement are present; no process is run.
+// Bind an ordinary directory to a real reservation and durable receipt.
+// Supply all controls required for an authenticated retirement; no process runs.
 func runtimeCPURetirementClaim(t *testing.T, disk bool) (*StartupClaim, *RuntimeCPURun, string) {
 	t.Helper()
 	n := runtimeCPUSQLAuthority(t, filepath.Join(t.TempDir(), "node"))
 	_, path, id := runtimeCPUTestRoot(t)
 	n.cfg.RuntimeCPU.Root = path
 	n.runtimeCPU.receipt.RootPath, n.runtimeCPU.receipt.Root = path, id
+	boot, err := runtimeCPUReadBootID()
+	fcMust(t, err)
+	n.runtimeCPU.receipt.BootID = boot
+	n.runtimeCPU.root = runtimeCPUAuthorityRoot(t, n.runtimeCPU.receipt)
+	runtimeCPUTestWrite(t, path, "cpu.max", "400000 100000\n")
 	n.cfg.MemoryPolicy, n.cfg.StartupMemoryPercent = MeasuredHeadroom, 25
 	n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memoryEnvelope: memoryEnvelope{memory: 16 << 30, memoryTotal: 32 << 30}}
 	runtimeCPUEnrollSQL(t, n)
@@ -1175,6 +1215,9 @@ func runtimeCPURetirementClaimForSID(t *testing.T, n *NodeResources, sid string)
 	receipt.Created, receipt.Configured = true, true
 	run := &RuntimeCPURun{root: root, child: dir, receipt: receipt}
 	fcMust(t, claim.completeRuntimeCPUCreation(run, nil, receipt.Spec.OperationID, encoded))
+	runtimeCPUTestWrite(t, child, "cgroup.type", "domain\n")
+	runtimeCPUTestWrite(t, child, "cpu.max", "100000 100000\n")
+	runtimeCPUTestWrite(t, child, "cpu.weight", "100\n")
 	runtimeCPUTestWrite(t, child, "cgroup.procs", "")
 	runtimeCPUTestWrite(t, child, "cgroup.events", "populated 1\n")
 	return claim, run, child
@@ -1213,8 +1256,9 @@ func allowRuntimeCPURemoval(t *testing.T, run *RuntimeCPURun, child string) {
 	// Unlike cgroupfs, a temp directory needs its ordinary control files
 	// unlinked before the original directory can be removed.
 	run.removeDir = func(fd int, name string) error {
-		fcMust(t, os.Remove(filepath.Join(child, "cgroup.procs")))
-		fcMust(t, os.Remove(filepath.Join(child, "cgroup.events")))
+		for _, control := range []string{"cgroup.procs", "cgroup.events", "cgroup.type", "cpu.max", "cpu.weight"} {
+			fcMust(t, os.Remove(filepath.Join(child, control)))
+		}
 		return unix.Unlinkat(fd, name, unix.AT_REMOVEDIR)
 	}
 }
@@ -1348,7 +1392,7 @@ func TestRuntimeCPUNarrowedRetirePreservesCustody(t *testing.T) {
 	// cgroupfs removes control files with the directory; the fixture's
 	// ordinary files need to be unlinked explicitly at the syscall seam.
 	removeChild := func(fd int, name string) error {
-		for _, control := range []string{"cgroup.procs", "cgroup.events"} {
+		for _, control := range []string{"cgroup.procs", "cgroup.events", "cgroup.type", "cpu.max", "cpu.weight"} {
 			if err := unix.Unlinkat(fd, filepath.Join(name, control), 0); err != nil {
 				return err
 			}
@@ -2078,6 +2122,13 @@ func TestRuntimeCPUCreationDiskIO(t *testing.T) {
 			n.runtimeCPU.receipt.RootPath = rootPath
 			n.runtimeCPU.receipt.Root = run.receipt.Root
 			n.runtimeCPU.receipt.ParentLimit = run.receipt.ParentLimit
+			boot, err := runtimeCPUReadBootID()
+			fcMust(t, err)
+			n.runtimeCPU.receipt.BootID = boot
+			n.runtimeCPU.root = runtimeCPUAuthorityRoot(t, n.runtimeCPU.receipt)
+			n.cfg.RuntimeCPU.QuotaUS = run.receipt.Spec.Limit.QuotaUS
+			n.cfg.StartupMemoryPercent = 100
+			n.frame = resourceFrame{at: time.Now(), capacity: 2000, freeCPU: 2000, memoryEnvelope: memoryEnvelope{memory: 16 << 30, memoryTotal: 32 << 30}}
 			runtimeCPUEnrollSQL(t, n)
 			const sid = "disk-io"
 			runtimeCPUSQLReservation(t, n, sid)
@@ -2122,8 +2173,11 @@ func TestRuntimeCPUCreationDiskIO(t *testing.T) {
 			}
 			if tc.wantErr != nil {
 				wantState = "unknown"
-				if !claim.runtimeCPUUnknown || !errors.Is(n.ledgerErr, tc.wantErr) || n.Admission(1, 1).Accepting {
-					t.Fatal("disk I/O error did not fence the claim and node")
+				structural := errors.Is(tc.wantErr, ErrDiskIOControllerUnavailable)
+				if !claim.runtimeCPUUnknown || !n.NativeCustodyUnknown(sid) ||
+					(structural && !errors.Is(n.ledgerErr, tc.wantErr)) || (!structural && n.ledgerErr != nil) ||
+					n.Admission(1, 1).Accepting == structural {
+					t.Fatalf("disk I/O failure fenced the wrong scope: %v", n.ledgerErr)
 				}
 			}
 			record, err := n.readRuntimeCPURun(sid)

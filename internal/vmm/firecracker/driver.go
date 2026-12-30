@@ -57,11 +57,12 @@ type RunIdentity struct {
 }
 
 type Status struct {
-	Run   RunIdentity `json:"run"`
-	Alive bool        `json:"alive"`
-	Slot  int         `json:"slot"`
-	UFFD  bool        `json:"uffd"`
-	Pager RunIdentity `json:"pager,omitzero"`
+	Run       RunIdentity `json:"run"`
+	Alive     bool        `json:"alive"`
+	Slot      int         `json:"slot"`
+	UFFD      bool        `json:"uffd"`
+	Pager     RunIdentity `json:"pager,omitzero"`
+	AirGapped bool        `json:"airGapped,omitempty"`
 }
 type ListEntry struct {
 	ID        string      `json:"id"`
@@ -788,6 +789,17 @@ func (d *Driver) KillUFFDRun(ctx context.Context, id string, slot int, run RunId
 		return errors.New("invalid UFFD run identity")
 	}
 	_, err := d.helper(ctx, "kill", "--id", id, "--slot", strconv.Itoa(slot),
+		"--pid", strconv.Itoa(run.PID), "--start-ticks", strconv.FormatUint(run.StartTicks, 10))
+	return err
+}
+
+// CleanDeadSlot only retires the observed, dead air-gapped slot.
+func (d *Driver) CleanDeadSlot(ctx context.Context, id string, slot int, run RunIdentity) error {
+	if !validID.MatchString(id) || slot < 1 || slot > 32767 ||
+		(run.PID == 0) != (run.StartTicks == 0) || run.PID < 0 || run.PID == 1 {
+		return errors.New("invalid dead slot identity")
+	}
+	_, err := d.helper(ctx, "clean", "--id", id, "--slot", strconv.Itoa(slot),
 		"--pid", strconv.Itoa(run.PID), "--start-ticks", strconv.FormatUint(run.StartTicks, 10))
 	return err
 }

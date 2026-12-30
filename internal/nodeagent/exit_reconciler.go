@@ -203,7 +203,7 @@ func (a *Agent) inspectUnexpectedExitLocked(ctx context.Context, inspector worke
 	a.mu.Lock()
 	delete(j.admittingKeys, q.Key)
 	close(done)
-	if err == nil && obs.Exited && ctx.Err() == nil && !a.closed && !a.selfFenced.Load() && !a.custodyUnknown[id] && a.active[id] && a.fencedOps[id] == nil {
+	if err == nil && obs.Exited && ctx.Err() == nil && !a.closed && !a.selfFenced.Load() && !a.hasUnknownCustodyLocked(id) && a.active[id] && a.fencedOps[id] == nil {
 		cur, currentPhase, err := j.instanceContext(ctx, id)
 		if err == nil && currentPhase == phase && sameInstanceIdentity(cur, i) && cur.CreatedAt.Equal(i.CreatedAt) {
 			// Transfer active directly to admission, without an unlock gap.
@@ -223,6 +223,10 @@ func recordUnexpectedExit(tx *sql.Tx, id string, obs *worker.UnexpectedExitObser
 	if err := markCancelling(tx, id, "instance"); err != nil {
 		return err
 	}
+	return storeUnexpectedExit(tx, id, obs)
+}
+
+func storeUnexpectedExit(tx *sql.Tx, id string, obs *worker.UnexpectedExitObservation) error {
 	raw, err := json.Marshal(obs)
 	if err != nil {
 		return err
