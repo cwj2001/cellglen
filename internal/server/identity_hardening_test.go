@@ -4,11 +4,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -84,6 +86,154 @@ func TestIdentityDirectoryPreservesStaticFenceForAbsentOwner(t *testing.T) {
 	if next.FencedIncarnations["absent"] != "operator" || next.FencedIncarnations["active"] != "current" || len(next.NodeDirectory) != 0 {
 		t.Fatalf("incorrect fence projection: %+v", next)
 	}
+}
+
+func TestIdentityStreamPublishesStaticIncarnationsAndFences(t *testing.T) {
+	ctx := t.Context()
+	cfg := privatePublicationConfig(t, Config{
+		ClusterID:            "static-cluster",
+		ControllerIdentity:   "controller",
+		ControlPlaneURLs:     []string{"https://control.example.test"},
+		StreamSigningKeyFile: filepath.Join(t.TempDir(), "identity.key"),
+		StreamSigningKeyID:   "current",
+		NodeFailover:         &NodeFailoverConfig{},
+	})
+	pub, _ := streamTestKey(t, cfg.StreamSigningKeyFile)
+	keys := map[string]string{cfg.StreamSigningKeyID: pub}
+	policy, err := openClusterPolicy(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := newExecutionRouter(time.Minute)
+	node := &executionNode{config: core.NodeConfig{ID: "worker", Address: "https://worker.example.test"}}
+	router.byID[node.config.ID] = node
+	s := &Server{sandboxGateway: &sandboxGateway{cfg: cfg, router: router}, policy: policy}
+	t.Cleanup(func() { s.identityStream.close(); policy.Close() })
+
+	var previous *signedMembership
+	for i, step := range []struct{ incarnation, fenced string }{
+		{incarnation: "boot-1"},
+		{incarnation: "boot-2"},
+		{incarnation: "boot-2", fenced: "boot-1"}, // Only the fence map changes.
+		{incarnation: "boot-2", fenced: "boot-2"}, // Remove the now-fenced owner.
+	} {
+		var fences map[string]string
+		if step.fenced != "" {
+			fences = map[string]string{node.config.ID: step.fenced}
+		}
+		router.mu.Lock()
+		node.info.Owner = core.ExecutionOwner{NodeID: node.config.ID, Incarnation: step.incarnation}
+		cfg.NodeFailover.FencedIncarnations = fences
+		router.mu.Unlock()
+
+		var bootstrap *Config
+		if i == 0 {
+			bootstrap = &cfg
+		}
+		if err := s.refreshIdentity(ctx, bootstrap); err != nil {
+			t.Fatal(err)
+		}
+		published := s.identityStream.current.Load()
+		var rows []controlstreams.NodeDirectoryRow
+		if step.fenced != step.incarnation {
+			rows = []controlstreams.NodeDirectoryRow{{
+				NodeID: node.config.ID, Identity: node.config.ID, Incarnation: step.incarnation, URL: node.config.Address,
+			}}
+		}
+		for _, head := range []controlstreams.IdentityTopologySnapshot{published.full, published.directory} {
+			if head.Revision != uint64(i+1) || head.DirectoryRevision != 0 ||
+				!slices.Equal(head.NodeDirectory, rows) || !maps.Equal(head.FencedIncarnations, fences) {
+				t.Fatalf("step %d: publication revision %d directory=%v fences=%v", i, head.Revision, head.NodeDirectory, head.FencedIncarnations)
+			}
+			if err := head.Verify(keys, cfg.ClusterID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if previous != nil {
+			select {
+			case <-previous.changed:
+			default:
+				t.Fatalf("step %d did not wake watchers of the previous publication", i)
+			}
+		}
+		if err := s.refreshIdentity(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-published.changed:
+			t.Fatalf("step %d: unchanged static projection woke watchers", i)
+		default:
+		}
+		previous = published
+	}
+}
+
+func TestIdentityStaticReplicasPreserveSharedFence(t *testing.T) {
+	ctx := t.Context()
+	pg := testpg.New(t)
+	cfg := Config{
+		ClusterID: "static-cluster", ControllerIdentity: "controller", ControlPlaneURLs: []string{"https://control.example.test"},
+		PostgresDSNFile: pg.DSNFile, PostgresSchema: pg.Schema,
+		StreamSigningKeyFile: filepath.Join(t.TempDir(), "identity.key"), StreamSigningKeyID: "current",
+	}
+	pub, _ := streamTestKey(t, cfg.StreamSigningKeyFile)
+	keys := map[string]string{cfg.StreamSigningKeyID: pub}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	boot := func() *Server {
+		t.Helper()
+		local := privatePublicationConfig(t, cfg)
+		local.NodeFailover = &NodeFailoverConfig{}
+		policy, err := openClusterPolicy(ctx, local)
+		must(err)
+		router := newExecutionRouter(time.Minute)
+		for _, id := range []string{"a", "b"} {
+			router.byID[id] = &executionNode{
+				config: core.NodeConfig{ID: id, Address: "https://" + id + ".example.test"},
+				info:   nodeagent.NodeInfo{Owner: core.ExecutionOwner{NodeID: id, Incarnation: "boot-1"}},
+			}
+		}
+		s := &Server{sandboxGateway: &sandboxGateway{cfg: local, router: router}, policy: policy}
+		t.Cleanup(func() { s.identityStream.close(); policy.Close() })
+		must(s.refreshIdentity(ctx, &local))
+		return s
+	}
+	a, b := boot(), boot()
+	check := func(s *Server, revision uint64, owner string) {
+		t.Helper()
+		must(s.syncIdentityHead(ctx))
+		must(s.refreshIdentity(ctx, nil))
+		head := s.identityStream.current.Load()
+		for _, snap := range []controlstreams.IdentityTopologySnapshot{head.full, head.directory} {
+			must(snap.Verify(keys, cfg.ClusterID))
+			if snap.Revision != revision || snap.FencedIncarnations["a"] != "boot-1" ||
+				len(snap.NodeDirectory) != 1 || snap.NodeDirectory[0].NodeID != "b" || snap.NodeDirectory[0].Incarnation != owner {
+				t.Fatalf("revision %d: directory=%v fences=%v", snap.Revision, snap.NodeDirectory, snap.FencedIncarnations)
+			}
+		}
+	}
+
+	a.cfg.NodeFailover.FencedIncarnations = map[string]string{"a": "boot-1"}
+	must(a.refreshIdentity(ctx, nil))
+	check(b, 2, "boot-1")
+	// Force a renewal on the stale replica without sleeping for half the TTL.
+	margin := b.identityStream.renewMargin
+	b.identityStream.renewMargin = b.identityStream.ttl
+	must(b.refreshIdentity(ctx, nil))
+	b.identityStream.renewMargin = margin
+	check(a, 3, "boot-1")
+	check(b, 3, "boot-1")
+
+	// A genuine local change to b must not resurrect the fenced owner a.
+	b.router.byID["b"].info.Owner.Incarnation = "boot-2"
+	must(b.refreshIdentity(ctx, nil))
+	check(a, 4, "boot-2")
+	check(b, 4, "boot-2")
+	check(boot(), 4, "boot-2")
 }
 
 func TestGetIdentityRejectsExpiredLegacyHead(t *testing.T) {

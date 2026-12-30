@@ -248,6 +248,10 @@ controller:
     controllerIdentities: []
     dataGatewayIdentities: []
     metricsIdentity: null  # RoleIdentity object, e.g. {commonName: metrics}
+    # Optional read-only bearer credential; configure at most one.
+    # Use a 64-hex digest or a canonical absolute path to a private 0600 token file.
+    metricsApiKeySha256: ""
+    metricsTokenFile: ""
     streamSigningKeyFile: "" # Alternatively use streamSigningKey.existingSecret above.
     streamSigningKeyId: ""
     # Use canonical absolute paths to 0600 key files instead of spawnCapabilityKey above.
@@ -260,6 +264,7 @@ controller:
     # For PostgreSQL use {enabled: true, backend: object} and checkpointStore.
     volumes: null
     # Exactly one of jsonlPath (under dataDir) or httpEndpoint.
+    # HTTP export may use headersFile and caFile at mounted file paths.
     eventSink: null
     portMin: 24000
     portMax: 24999
@@ -739,6 +744,11 @@ nodeAgent:
     existingSecret: ""
     key: rules.key
 
+  # Disk-backed scratch space for the agent and local KVM controllers without
+  # an existing writable mount at /tmp.
+  tmpDir:
+    sizeLimit: "2Gi"
+
   # Host paths mounted into KVM node-agent pods.
   hostPaths:
     kvmDevice: "/dev/kvm"
@@ -750,6 +760,8 @@ nodeAgent:
     optBinDir: "/opt/cellglen"
     # The agent needs read access for PSI and write access for runtimeCPU.
     cgroupRoot: "/sys/fs/cgroup"
+    # Only the privileged helper sidecar mounts the host network namespaces.
+    netnsDir: "/run/netns"
 
   # Optional JSON object of OTLP headers, staged as a private file.
   otlpHeaders:
@@ -960,12 +972,21 @@ monitoring:
     # TLS config for scraping HTTPS controller endpoints (set ca/serverName in prod).
     tlsConfig:
       insecureSkipVerify: false
-    # Raw management key for controller diagnostics ONLY; never sent to gateway.
+    # Optional read-only raw token, also staged in controller pods.
+    controllerTokenSecret: null
+    # Legacy raw management key for controller diagnostics; used only when
+    # controllerTokenSecret is absent, and never sent to gateway or node-agent.
     apiKeySecret: {name: cellglen-metrics-api-key, key: api-key}
     # A distinct raw scrape token mounted only in gateway pods.
     gatewayTokenSecret: {name: cellglen-gateway-metrics, key: token}
     gatewayTlsConfig:
       insecureSkipVerify: false
+    # Independently opt into direct HTTPS mTLS /metrics scrapes.
+    nodeAgent:
+      enabled: false
+      # With cert-manager in the release namespace, omitted fields use the
+      # release's metrics client cert, CA and node-agent Service DNS name.
+      tlsConfig: {}
     relabelings: []
     metricRelabelings: []
 
@@ -976,8 +997,9 @@ networkPolicy:
   enabled: false
   # Optional peer selectors allowed to reach the controller API (:8443) externally.
   controllerIngressFrom: []
-  # HTTPS only. With ServiceMonitor and neither controller nor metrics peers,
-  # allow Prometheus Operator server pods by label across namespaces.
+  # Scrape peers for controller, node-agent and (with ServiceMonitor) gateway
+  # HTTPS. An opted-in node monitor with an enabled node-agent Service gets
+  # the default Prometheus Operator pod selectors if no metrics peers are supplied.
   metricsIngressFrom: []
   # Optional peer selectors allowed to reach the data gateway (:8444) externally.
   gatewayIngressFrom: []

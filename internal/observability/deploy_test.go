@@ -13,6 +13,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/datagateway"
 	"github.com/cwj2001/cellglen/internal/egressaudit"
+	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/server"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -33,7 +34,11 @@ func scrapeNames(t *testing.T) map[string]bool {
 		t.Fatal(err)
 	}
 	var red observability.REDMetrics
-	events := observability.NewAsyncEventSink(observability.NewHTTPBatchBackend("http://127.0.0.1:4318", nil, nil), observability.AsyncSinkOptions{QueueSize: 1, BatchSize: 1})
+	outbox, err := observability.NewDurableOutboxBackend(filepath.Join(t.TempDir(), "outbox"), observability.NewHTTPBatchBackend("http://127.0.0.1:4318", nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := observability.NewAsyncEventSink(outbox, observability.AsyncSinkOptions{QueueSize: 1, BatchSize: 1})
 	if err := events.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -51,6 +56,9 @@ func scrapeNames(t *testing.T) map[string]bool {
 		}
 	}
 	text.WriteString(egressaudit.RenderMetrics(egressaudit.Counters{}))
+	if err := nodeagent.WriteSQLiteMetrics(&text, t.TempDir(), t.TempDir(), false); err != nil {
+		t.Fatal(err)
+	}
 	var parser expfmt.TextParser
 	if _, err := parser.TextToMetricFamilies(bytes.NewReader(text.Bytes())); err != nil {
 		t.Fatalf("invalid Prometheus exposition: %v", err)

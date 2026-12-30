@@ -20,6 +20,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/imagespec"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/worker"
@@ -63,7 +64,13 @@ func decodeConfig(source io.Reader) (Config, error) {
 }
 
 func (cfg Config) validateTelemetry() error {
+	if err := observability.ValidatePrometheusAuth(cfg.MetricsAPIKeySHA256, cfg.MetricsTokenFile); err != nil {
+		return err
+	}
 	if err := cfg.OTLP.Validate(); err != nil {
+		return err
+	}
+	if err := cfg.EventSink.validate(); err != nil {
 		return err
 	}
 	if err := cfg.SandboxMetrics.Validate(); err != nil {
@@ -253,9 +260,6 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 		return cfg, err
 	}
 	if err := cfg.validateTelemetry(); err != nil {
-		return cfg, err
-	}
-	if err := cfg.EventSink.validate(); err != nil {
 		return cfg, err
 	}
 	remote := len(cfg.Nodes) != 0 || cfg.NodeRegistry.enabled()

@@ -367,10 +367,10 @@ func (b *DurableOutboxBackend) run(ctx context.Context) {
 					// Close cancels delivery, not an ACK already earned by a
 					// successful write. Bound the final local transaction.
 					ack, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-					err = b.finish(ack, seqs[:n], false)
+					_, err = b.remove(ack, seqs[:n])
 					cancel()
 				} else if ctx.Err() == nil {
-					err = b.finish(ctx, seqs[:n], true)
+					err = b.retry(ctx, seqs[:n])
 				}
 			}
 			clear(events[:n])
@@ -385,39 +385,66 @@ func (b *DurableOutboxBackend) run(ctx context.Context) {
 }
 
 func (b *DurableOutboxBackend) readDue(ctx context.Context, events []RuntimeEvent, seqs []any) (int, error) {
-	rows, err := b.db.QueryContext(ctx, `SELECT seq, payload FROM event_outbox
+	rows, err := b.db.QueryContext(ctx, `SELECT seq, event_id, payload FROM event_outbox
 		WHERE next_at <= ? ORDER BY seq LIMIT ?`, time.Now().UnixMilli(), len(events))
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
+	var corrupt []any
 	n := 0
 	for rows.Next() {
+		var storedID string
 		var payload sql.RawBytes
-		if err := rows.Scan(&seqs[n], &payload); err != nil {
+		if err := rows.Scan(&seqs[n], &storedID, &payload); err != nil {
 			return n, err
+		}
+		ev := &events[n]
+		if err := json.Unmarshal(payload, ev); err != nil || ev.EventID == "" || ev.EventID != storedID {
+			slog.Warn("discarding corrupt runtime event outbox row", "seq", seqs[n])
+			corrupt = append(corrupt, seqs[n])
+			events[n] = RuntimeEvent{}
+			continue
 		}
 		n++
-		if err := json.Unmarshal(payload, &events[n-1]); err != nil {
-			return n, err
+	}
+	// Exhaust the cursor before taking the pool's single connection for deletion.
+	if err := rows.Err(); err != nil || len(corrupt) == 0 {
+		return n, err
+	}
+	removed, err := b.remove(ctx, corrupt)
+	if err == nil {
+		b.evicted.Add(uint64(removed))
+		if n+len(corrupt) == len(events) {
+			b.signal()
 		}
 	}
-	return n, rows.Err()
+	return n, err
 }
 
 // A batch may have holes (deferred retries), or have been evicted while in
 // flight. Only modify its exact, never-reused sequence numbers.
-func (b *DurableOutboxBackend) finish(ctx context.Context, seqs []any, retry bool) error {
-	where := ` WHERE seq IN (?` + strings.Repeat(",?", len(seqs)-1) + `)`
-	if retry {
-		// Each row doubles its own delay from a jittered 1s base to at most 5m.
-		args := append([]any{time.Now().UnixMilli(), (5 * time.Minute).Milliseconds(), 1000 + randv2.IntN(250)}, seqs...)
-		_, err := b.db.ExecContext(ctx, `UPDATE event_outbox SET next_at = ? + MIN(?, ? << MIN(attempts, 9)),
-			attempts = attempts + 1`+where, args...)
-		return err
-	}
-	return b.update(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM event_outbox`+where, seqs...)
+func outboxWhere(seqs []any) string {
+	return ` WHERE seq IN (?` + strings.Repeat(",?", len(seqs)-1) + `)`
+}
+
+func (b *DurableOutboxBackend) retry(ctx context.Context, seqs []any) error {
+	// Each row doubles its own delay from a jittered 1s base to at most 5m.
+	args := append([]any{time.Now().UnixMilli(), (5 * time.Minute).Milliseconds(), 1000 + randv2.IntN(250)}, seqs...)
+	_, err := b.db.ExecContext(ctx, `UPDATE event_outbox SET next_at = ? + MIN(?, ? << MIN(attempts, 9)),
+		attempts = attempts + 1`+outboxWhere(seqs), args...)
+	return err
+}
+
+func (b *DurableOutboxBackend) remove(ctx context.Context, seqs []any) (int64, error) {
+	var removed int64
+	err := b.update(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `DELETE FROM event_outbox`+outboxWhere(seqs), seqs...)
+		if err != nil {
+			return err
+		}
+		removed, err = result.RowsAffected()
 		return err
 	})
+	return removed, err
 }

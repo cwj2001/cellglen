@@ -126,7 +126,7 @@ func (a *Agent) sweepUnexpectedExits(parent context.Context, inspector worker.Un
 	}
 	live, err := inspector.ListLiveSandboxIDs(ctx)
 	if err != nil {
-		slog.DebugContext(ctx, "unexpected exit inventory unavailable", "err", err)
+		slog.WarnContext(ctx, "unexpected exit inventory unavailable", "err", err)
 		return cursor
 	}
 	const pageSize = 128

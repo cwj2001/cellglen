@@ -455,11 +455,15 @@ Examples:
 Run 'cellglen host --help-advanced' for workload memory limits and sudoers options.
 `
 
-const upgradePreflightHelp = `Usage: cellglen upgrade preflight [--dir DEPLOY_DIR] [--url ORIGIN] [-o table|json]
+const upgradePreflightHelp = `Usage: cellglen upgrade preflight [--dir DEPLOY_DIR] [--url ORIGIN | --offline] [-o table|json]
 
 Read-only checks for queued or starting sandboxes, node custody and fences,
 and persisted schema compatibility. Supply a deployment directory, a controller
 URL, or a configured client profile. Use operator mTLS for node diagnostics.
+
+Use --offline with --dir to skip remote checks, including PostgreSQL inspection,
+and client profile discovery. SQLite checks still run. It cannot be combined
+with --url.
 
 For local --dir checks, stop the SQLite writer cleanly first. To stay read-only,
 preflight opens the database in immutable mode and refuses nonempty -wal or

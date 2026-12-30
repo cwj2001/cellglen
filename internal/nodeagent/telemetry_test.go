@@ -20,6 +20,8 @@ func TestNodeMetricsRequiresOperatorRole(t *testing.T) {
 	h, engine := autoPauseHarness(t, 12000, 12005)
 	h.cfg.MetricsIdentity = "scraper"
 	h.cfg.DataGatewayIdentities = []string{"gateway"}
+	_, err := NewReloaderTLS(&h.cfg.TLS, h.cfg.ID)
+	mustOK(t, err)
 	startSuspensionHarness(t, h, engine, false)
 	for _, tc := range []struct {
 		role, path  string
@@ -66,6 +68,10 @@ func TestNodeMetricsRequiresOperatorRole(t *testing.T) {
 		var parser expfmt.TextParser
 		families, err := parser.TextToMetricFamilies(bytes.NewReader(body))
 		mustOK(t, err)
+		expiry := families["sandbox_tls_cert_expiry_seconds"].GetMetric()
+		if len(expiry) != 1 || expiry[0].GetGauge().GetValue() <= 0 || expiry[0].GetGauge().GetValue() > 3600 {
+			t.Fatal("node scrape did not report the serving leaf's remaining lifetime")
+		}
 		if families["sandbox_operation_duration_seconds"] == nil || families["sandbox_node_egress_denied_packets_total"] == nil || families["cellglen_otlp_spans_dropped_total"] != nil || families["cellglen_sandbox_active"] != nil || bytes.Contains(body, []byte("sandbox_id=")) {
 			t.Error("node scrape omitted live metrics or exposed opt-in telemetry")
 		}

@@ -418,6 +418,36 @@ func TestDurableOutboxProcessRestart(t *testing.T) {
 	}
 }
 
+func TestDurableOutboxQuarantinesCorruptRows(t *testing.T) {
+	var delivered []RuntimeEvent
+	b, err := NewDurableOutboxBackend(filepath.Join(t.TempDir(), "outbox"), eventSinkTestBackend{write: func(_ context.Context, events []RuntimeEvent) error {
+		delivered = append(delivered, events...)
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	// A type error can leave a partially decoded event in the replay slot.
+	if _, err := b.db.Exec(`INSERT INTO event_outbox(event_id,payload,created_at) VALUES
+		('broken', '{', 0), ('first', '{"eventId":"first"}', 0),
+		('partial', '{"reason":"corrupt","oomKilled":123}', 0),
+		('null', 'null', 0), ('missing', '{}', 0), ('', '{"eventId":""}', 0),
+		('mismatch', '{"eventId":"first"}', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Write(t.Context(), []RuntimeEvent{{EventID: "last"}}); err != nil {
+		t.Fatal(err)
+	}
+	waitForOutbox(t, func() bool { return b.depth.Load() == 0 })
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if b.evicted.Load() != 6 || !reflect.DeepEqual(delivered, []RuntimeEvent{{EventID: "first"}, {EventID: "last"}}) {
+		t.Fatalf("evicted=%d delivered=%+v", b.evicted.Load(), delivered)
+	}
+}
+
 func TestDurableOutboxBackoffAndDeferredRows(t *testing.T) {
 	var failed atomic.Bool
 	b, err := NewDurableOutboxBackend(filepath.Join(t.TempDir(), "outbox"), eventSinkTestBackend{write: func(_ context.Context, events []RuntimeEvent) error {

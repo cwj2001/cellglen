@@ -54,6 +54,7 @@ func runUpgradePreflight(ctx context.Context, args []string, gf globalFlags, out
 	f := flags(upgradePreflightCommand)
 	dir := f.String("dir", "", "")
 	origin := f.String("url", "", "")
+	offline := f.Bool("offline", false, "")
 	if err := f.Parse(args); err != nil {
 		return invalid("invalid_arguments", errorHint(flagParseHint(err)))
 	}
@@ -66,16 +67,28 @@ func runUpgradePreflight(ctx context.Context, args []string, gf globalFlags, out
 		return invalid("invalid_arguments", "provide a deployment directory or a valid HTTPS origin")
 	}
 
-	p, configured, err := upgradeProfile(gf, *origin)
-	if err != nil {
-		return invalid("invalid_profile", errorHint(err))
-	}
-	if *dir == "" && !configured {
-		return invalid("invalid_arguments", "provide --dir, --url, or a client profile")
+	var p profile
+	var configured bool
+	var err error
+	if *offline {
+		if *origin != "" {
+			return invalid("invalid_arguments", "--offline cannot be used with --url")
+		}
+		if *dir == "" {
+			return invalid("invalid_arguments", "--offline requires --dir")
+		}
+	} else {
+		p, configured, err = upgradeProfile(gf, *origin)
+		if err != nil {
+			return invalid("invalid_profile", errorHint(err))
+		}
+		if *dir == "" && !configured {
+			return invalid("invalid_arguments", "provide --dir, --url, or a client profile")
+		}
 	}
 	var deployment upgradeDeployment
 	if *dir != "" {
-		deployment, err = readUpgradeDeployment(*dir)
+		deployment, err = readUpgradeDeployment(*dir, *offline)
 		if err != nil {
 			return invalid("invalid_init_config", errorHint(err))
 		}

@@ -268,6 +268,17 @@ func TestPostgresClusterEventStoreRollbackAndUnavailable(t *testing.T) {
 	if got := a.List(1, 0, ""); len(got) != 0 {
 		t.Fatalf("failed list query exposed events: %+v", got)
 	}
+	t.Run("HTTP page query failure", func(t *testing.T) {
+		c := day2TestCluster{}
+		ops := c.config(t, nil, nil)
+		ops.Events = a
+		w := day2Request(day2Mount(t, ops), http.MethodGet, "/v2/cluster/events?limit=1", "", day2TestKey)
+		body := w.Body.String()
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" ||
+			!strings.Contains(body, "cluster events unavailable") || strings.Contains(body, "does not exist") {
+			t.Fatalf("query failure: status=%d headers=%v body=%s", w.Code, w.Header(), body)
+		}
+	})
 	execClusterEventTestSQL(t, aDB, `ALTER TABLE `+table+` RENAME COLUMN saved_message TO message`)
 	if page := a.ListPage(1, 0, ""); len(page.Events) != 1 || page.NextSinceID != 2 || page.HasMore || !page.Truncated {
 		t.Fatalf("replica did not recover after a transient read error: %+v", page)

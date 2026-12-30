@@ -27,7 +27,8 @@ func (a *Agent) validateRuntimeTelemetry(c Config) error {
 	}
 	if s := c.EventSink; s != nil {
 		var jsonlPath, outboxDir string
-		if pinned := a.cfg.EventSink; pinned != nil {
+		pinned := a.cfg.EventSink
+		if pinned != nil {
 			jsonlPath, outboxDir = pinned.JSONLPath, pinned.OutboxDir
 		}
 		if s.JSONLPath != "" && s.JSONLPath != jsonlPath {
@@ -35,6 +36,10 @@ func (a *Agent) validateRuntimeTelemetry(c Config) error {
 		}
 		if s.OutboxDir != outboxDir {
 			return errors.New("reload cannot change pinned eventSink outboxDir")
+		}
+		if (s.hasHTTPExportFiles() || pinned.hasHTTPExportFiles()) && (pinned == nil ||
+			s.HTTPEndpoint != pinned.HTTPEndpoint || s.HeadersFile != pinned.HeadersFile || s.CAFile != pinned.CAFile) {
+			return errors.New("reload cannot change pinned eventSink credentials or their destination")
 		}
 	}
 	if s := c.SandboxMetrics; s != nil {
@@ -48,12 +53,14 @@ func (a *Agent) validateRuntimeTelemetry(c Config) error {
 	return nil
 }
 
-func (a *Agent) prepareRuntimeTelemetry(old, next *Config) (commit, abort func(), err error) {
+func (a *Agent) prepareRuntimeTelemetry(old, next *Config, localReload bool) (commit, abort func(), err error) {
 	p := &a.runtimePolicy
 	otlpChanged := !reflect.DeepEqual(old.OTLP, next.OTLP)
 	// Colocated mode with no node-level EventSink config delegates eventSink lifecycle
 	// to the embedding controller (which installs and reloads a.SetEventSink directly).
-	sinkChanged := !reflect.DeepEqual(old.EventSink, next.EventSink) && !(a.local && a.cfg.EventSink == nil)
+	// A local reload re-reads rotated credentials at the same pinned paths.
+	sinkChanged := (!reflect.DeepEqual(old.EventSink, next.EventSink) || localReload && next.EventSink.hasHTTPExportFiles()) &&
+		!(a.local && a.cfg.EventSink == nil)
 	metricsChanged := !reflect.DeepEqual(old.SandboxMetrics, next.SandboxMetrics)
 	var collector *observability.OTLPExporter
 	var events *observability.AsyncEventSink
@@ -87,8 +94,15 @@ func (a *Agent) prepareRuntimeTelemetry(old, next *Config) (commit, abort func()
 			if owned && old.EventSink != nil && old.EventSink.OutboxDir != "" {
 				previous = oldSink
 			}
-			events, commitEvents, err = observability.PrepareOutboxReload(previous, c.OutboxDir,
-				observability.NewHTTPBatchBackend(c.HTTPEndpoint, nil, nil), c.asyncOptions())
+			target, openErr := observability.OpenHTTPBatchBackend(c.HTTPEndpoint, c.HeadersFile, c.CAFile)
+			if openErr != nil {
+				abort()
+				return nil, nil, openErr
+			}
+			events, commitEvents, err = observability.PrepareOutboxReload(previous, c.OutboxDir, target, c.asyncOptions())
+			if err != nil {
+				_ = target.Close()
+			}
 		case owned && old.EventSink != nil && c.JSONLPath != "" && c.JSONLPath == old.EventSink.JSONLPath:
 			events, commitEvents, err = oldSink.PrepareJSONLReload(c.MaxBytes, c.MaxBackups, c.asyncOptions())
 		default:

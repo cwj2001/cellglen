@@ -112,7 +112,7 @@ func (c *Collector) run(ctx context.Context) {
 			_ = c.store.Maintain(maintenance)
 			cancel()
 			for k, v := range cache {
-				if v.record.Verdict == "deny" && now.Sub(v.touched) >= 30*time.Second {
+				if now.Sub(v.touched) >= 30*time.Second {
 					delete(cache, k)
 				}
 			}
@@ -180,7 +180,7 @@ func (c *Collector) process(ctx context.Context, o observation, cache map[string
 			key += "/received/" + m.ReceivedAt.UTC().Format(time.RFC3339Nano)
 		}
 	}
-	if v, found := cache[key]; found && (m.Verdict == "allow" || r.Last.Sub(v.touched) < 30*time.Second) {
+	if v, found := cache[key]; found && r.Last.Sub(v.touched) < 30*time.Second {
 		r = v.record
 		r.Last = m.ReceivedAt
 		r.Count++

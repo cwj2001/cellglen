@@ -108,6 +108,9 @@
       {{- include "cellglen.projectKey" (dict "name" $sm.gatewayTokenSecret.name "key" $sm.gatewayTokenSecret.key "path" "metrics-token") | nindent 6 }}
       {{- end }}
       {{- else if eq .component "controller" }}
+      {{- if and $sm.enabled $sm.controllerTokenSecret }}
+      {{- include "cellglen.projectKey" (dict "name" $sm.controllerTokenSecret.name "key" $sm.controllerTokenSecret.key "path" "metrics-token") | nindent 6 }}
+      {{- end }}
       {{- if not $r.apiKeySha256 }}
       - secret:
           name: {{ required "controller.apiKey.existingSecret required when no static hash is supplied" $r.apiKey.existingSecret | quote }}

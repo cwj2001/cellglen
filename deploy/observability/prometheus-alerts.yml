@@ -3,10 +3,10 @@ groups:
     rules:
       - alert: CellGlenCreateFailures
         expr: |
-          (sum by (instance) (rate(sandbox_operation_errors_total{job="cellglen-server",operation="create"}[5m]))
-          / sum by (instance) (rate(sandbox_operation_duration_seconds_count{job="cellglen-server",operation="create"}[5m])) > 0.05)
+          (sum by (instance) (rate(sandbox_operation_errors_total{job=~"cellglen-server|.*-controller",operation="create"}[5m]))
+          / sum by (instance) (rate(sandbox_operation_duration_seconds_count{job=~"cellglen-server|.*-controller",operation="create"}[5m])) > 0.05)
           and on (instance)
-          (sum by (instance) (increase(sandbox_operation_duration_seconds_count{job="cellglen-server",operation="create"}[5m])) >= 20)
+          (sum by (instance) (increase(sandbox_operation_duration_seconds_count{job=~"cellglen-server|.*-controller",operation="create"}[5m])) >= 20)
         for: 5m
         labels: {severity: warning}
         annotations:
@@ -22,6 +22,7 @@ groups:
         expr: |
           sum by (job, instance) (increase(cellglen_otlp_spans_dropped_total[5m])) > 0
           or sum by (job, instance) (increase(cellglen_event_sink_dropped_total[5m])) > 0
+          or sum by (job, instance) (increase(cellglen_event_outbox_evicted_total[5m])) > 0
           or sum by (job, instance) (increase(cellglen_sandbox_metrics_dropped_total[5m])) > 0
         for: 2m
         labels: {severity: warning}
@@ -30,6 +31,18 @@ groups:
           description: 'Check collector health, filesystem space, permissions and sampling rate before raising queue limits.'
   - name: cellglen.runtime
     rules:
+      - alert: CellGlenSandboxOOMKilled
+        expr: increase(cellglen_sandbox_unexpected_exits_total{reason="oom_killed"}[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: 'Sandbox OOM kill on {{ $labels.instance }}'
+          description: 'Check sandbox memory limits and host memory pressure before restarting the workload.'
+      - alert: CellGlenNodeSQLiteNearCopyLimit
+        expr: (sandbox_node_sqlite_db_bytes{db="agent"} + sandbox_node_sqlite_wal_bytes{db="agent"}) > 805306368
+        labels: {severity: warning}
+        annotations:
+          summary: 'Agent SQLite files exceed 768 MiB on {{ $labels.instance }}'
+          description: 'Check database and WAL growth before the next restart. Journal inspection has a 1 GiB copy limit.'
       - alert: CellGlenHelperSlotFailure
         expr: |
           increase(cellglen_vmm_helper_prepare_errors_total[10m]) > 0

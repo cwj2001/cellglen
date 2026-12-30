@@ -102,8 +102,7 @@ func runServe(ctx context.Context, args []string, out, diag io.Writer) int {
 			if errors.Is(err, flag.ErrHelp) {
 				return writeHelp(out, servePrimaryHelp)
 			}
-			// Do not expose configuration paths, certificate details or raw errors.
-			logger.Error("data gateway stopped")
+			logger.Error("data gateway stopped", "reason", sanitizeGatewayError(err))
 			return 1
 		}
 		return 0
@@ -394,34 +393,60 @@ func reloadNodeSharedFS(path string, startup nodeagent.Config, agent *nodeagent.
 	return agent.ReloadSharedFS(cfg.Worker.SharedFS)
 }
 
+const gatewayRegistryUnavailable = "postgres_registry_unavailable"
+
+type gatewayError struct {
+	reason string
+	error
+}
+
+func (e *gatewayError) Unwrap() error { return e.error }
+
+// Gateway failures may include paths, certificates or connection details.
+// Log only a reason selected here, never the underlying message.
+func sanitizeGatewayError(err error) string {
+	var gatewayErr *gatewayError
+	if errors.As(err, &gatewayErr) {
+		return gatewayErr.reason
+	}
+	switch err.Error() {
+	case "cannot bind gateway listener", "cannot bind gateway TCP TLS listener":
+		// datagateway returns these fixed messages without the bind errors.
+		return "listener_bind_failed"
+	default:
+		return "gateway_runtime_failed"
+	}
+}
+
 func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slog.Logger) error {
 	fs := flag.NewFlagSet("serve gateway", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	configPath := fs.String("config", "", "private data gateway configuration JSON")
 	version := fs.Bool("version", false, "print compiled build identity and exit")
 	drainDelay := fs.Duration("shutdown-drain-delay", 0, "time to keep serving after readiness fails (0–30s)")
+	const invalidConfig = "config_invalid"
 	if err := buildinfo.CheckVersionArgs(fs, args); err != nil {
-		return err
+		return &gatewayError{invalidConfig, err}
 	}
 	if err := fs.Parse(args); err != nil {
-		return err
+		return &gatewayError{invalidConfig, err}
 	}
 	if *version {
 		return buildinfo.WriteVersion(out, fs, "cellglen")
 	}
 	if *configPath == "" || fs.NArg() != 0 {
-		return errors.New("--config is required")
+		return &gatewayError{invalidConfig, errors.New("--config is required")}
 	}
 	if err := checkShutdownDrainDelay(*drainDelay); err != nil {
-		return err
+		return &gatewayError{invalidConfig, err}
 	}
 	cfg, err := datagateway.Load(*configPath)
 	if err != nil {
-		return err
+		return &gatewayError{invalidConfig, err}
 	}
 	app, err := datagateway.New(cfg)
 	if err != nil {
-		return err
+		return &gatewayError{invalidConfig, err}
 	}
 	defer app.Close()
 	app.SetShutdownDrainDelay(*drainDelay)
@@ -446,9 +471,9 @@ func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slo
 	if cfg.PostgresTLSPolicy == store.PostgresTLSInsecure {
 		logger.Warn("connecting to PostgreSQL with insecure TLS policy; not recommended for production", "postgresTlsPolicy", cfg.PostgresTLSPolicy)
 	}
-	registryStore, err := server.OpenPostgresNodeRegistry(ctx, cfg.PostgresDSNFile, cfg.PostgresSchema, cfg.PostgresTLSPolicy, nil)
+	registryStore, err := server.OpenReadOnlyPostgresNodeRegistry(ctx, cfg.PostgresDSNFile, cfg.PostgresSchema, cfg.PostgresTLSPolicy, nil)
 	if err != nil {
-		return fmt.Errorf("gateway nodeRegistry: %w", err)
+		return &gatewayError{gatewayRegistryUnavailable, fmt.Errorf("gateway nodeRegistry: %w", err)}
 	}
 	defer registryStore.Close()
 	registryStore.ClusterID = cfg.ClusterID
@@ -458,20 +483,20 @@ func serveGateway(ctx context.Context, args []string, out io.Writer, logger *slo
 		OnUpdate:     server.GatewayDirectoryUpdater(app),
 		OnError: func(err error) {
 			if !errors.Is(err, context.Canceled) {
-				logger.Warn("gateway node directory refresh failed", "error", err)
+				logger.Warn("gateway node directory refresh failed", "reason", gatewayRegistryUnavailable)
 			}
 		},
 	})
 	if err != nil {
-		return err
+		return &gatewayError{invalidConfig, err}
 	}
 	if _, err := watcher.PollOnce(ctx); err != nil {
-		return fmt.Errorf("gateway initial node directory: %w", err)
+		return &gatewayError{gatewayRegistryUnavailable, fmt.Errorf("gateway initial node directory: %w", err)}
 	}
 
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
-		return errors.New("cannot bind gateway listener")
+		return &gatewayError{"listener_bind_failed", err}
 	}
 	watcher.Start(lifetime)
 	defer watcher.Stop()

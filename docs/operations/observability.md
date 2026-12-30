@@ -4,13 +4,14 @@ Use CellGlen's built-in probes, metrics, and diagnostics to distinguish a servic
 
 ## Prometheus metrics
 
-Scrape the following Prometheus text `0.0.4` paths on the controller's management origin, not a separate listener. Use private HTTPS with CA verification and disable redirects. Send one `X-API-KEY` header with the active management key or its accepted predecessor during rotation. A sandbox token or client certificate cannot replace it.
+Scrape the following Prometheus text `0.0.4` paths on the controller's management origin over private HTTPS with CA verification and redirects disabled. The active or previous management key works in `X-API-KEY`. Except for egress audit, metrics **GETs** also accept `Authorization: Bearer <key>` instead. Missing, duplicate, mixed or invalid credentials return `401`.
 
-The RED, node summary and failover metrics **GETs** also accept `Authorization: Bearer <key>` instead. Missing, duplicate, mixed or invalid credentials on those routes return `401`. The egress audit route still requires `X-API-KEY`. Isolate the scraper: the controller key also grants management access.
+For Prometheus, configure a **read-only controller key** using either `metricsApiKeySha256` (64 hex digits) or `metricsTokenFile` (canonical absolute path to an owned, single-link `0600` regular file containing one bearer token, at most 4 KiB). Send the raw token in either header. It grants access only to the RED, node summary (fleet or per-node) and failover scrapes, not management operations or sandbox diagnostics. SIGHUP and periodic credential reloads refresh the digest. An unreadable or unsafe replacement revokes the token without disabling the management key.
 
 | Controller path (`GET`) | Scope |
 | --- | --- |
 | `/v1/diagnostics/red/metrics` | This controller's instrumented management operations, rejections, and optional event-sink drops. Includes resource samples only when the controller has an embedded execution node. |
+| `/v1/diagnostics/nodes/metrics` | Fleet summary with per-node scrape success and capacity observations. |
 | `/v1/diagnostics/nodes/{nodeID}/metrics` | One execution node's validated diagnostic and capacity summary, capped at 64 KiB. Keep node identity in the scrape target; it is not a metric label. |
 | `/v1/diagnostics/sandboxes/{sandboxID}/egress/metrics` | Audit counters for the sandbox's owning node, not per-sandbox totals. Do not sum scrapes for multiple sandboxes on the same node. |
 | `/v1/diagnostics/failover/metrics` | Controller failover counters; the route exists only when `nodeFailover` is configured. |
@@ -23,12 +24,14 @@ The RED, node summary and failover metrics **GETs** also accept `Authorization: 
 | `sandbox_operation_errors_total` | Counter. Non-2xx responses from instrumented handlers. | `operation` |
 | `sandbox_admission_rejections_total` | Counter. Explicitly classified rejections, not all HTTP errors. | `reason` |
 | `cellglen_event_sink_dropped_total` | Counter. Events the configured controller sink refused to enqueue. Absent without a sink. | None |
+| `cellglen_event_outbox_depth` / `cellglen_event_outbox_evicted_total` | Pending events (gauge) and events discarded for capacity or corruption (counter). Absent without an outbox. | None |
+| `sandbox_tls_cert_expiry_seconds` | Gauge. Time remaining on the current controller or node-agent TLS leaf. | None |
 | `cellglen_otlp_spans_dropped_total` | Counter. Sampled spans lost before or during export. Absent without an OTLP exporter. | None |
 
 - **`operation`**: `create`, `restore`, `hibernate`, and `delete` are recorded by the controller's lifecycle handlers. `exec` and `gateway_proxy` are fixed output labels but are not currently counted in controller RED metrics. The controller does not break down HTTP requests by method, route, or status. A successful `202` measures admission latency, not time to a ready sandbox.
 - **`reason`**: the exported vocabulary is `capacity`, `memory_watermark`, `write_guard`, `label_mismatch`, `taint_mismatch`, `conflict_409`, and `other`. The controller currently increments `capacity`, `write_guard`, and `label_mismatch` on their instrumented paths. A zero for another label does not prove no such rejection occurred.
 - **`le`**: bucket boundaries in seconds are `0.001`, `0.0025`, `0.005`, `0.01`, `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10`, `30`, `60`, and `+Inf`.
-- **Failover**: the unlabeled counters are `cellglen_failover_nodes_detected_dead_total`, `cellglen_failover_relocations_attempted_total`, `cellglen_failover_relocations_succeeded_total`, `cellglen_failover_relocations_failed_total`, and `cellglen_failover_relocations_skipped_already_leased_total`.
+- **Failover**: the unlabeled counters are `cellglen_failover_nodes_detected_dead_total`, `cellglen_failover_relocations_attempted_total`, `cellglen_failover_relocations_succeeded_total`, `cellglen_failover_relocations_failed_total`, and `cellglen_failover_relocations_skipped_already_leased_total`. `cellglen_failover_partition_suppressions_total` counts suppressions by the 55% partition breaker. Check connectivity before forcing recovery.
 
 ### Standalone gateway and ServiceMonitor
 
@@ -40,7 +43,9 @@ The gateway caches the digest and reloads the file every minute or on SIGHUP. A 
 - `cellglen_gateway_active_websocket_connections` and `cellglen_gateway_active_tcp_tunnels` track open streams. `cellglen_gateway_tls_tcp_handshakes_total` records TLS-SNI outcomes and `cellglen_gateway_upstream_forward_errors_total` counts forwarding failures.
 - `cellglen_gateway_routing_nodes` reports the current directory size. `cellglen_gateway_data_requests_total` counts requests dispatched by guest selectors, including refusals.
 
-The Helm chart's Prometheus Operator `ServiceMonitor` uses Bearer `authorization.credentials`. Set `monitoring.serviceMonitor.apiKeySecret` to the raw controller key's Secret selector and `monitoring.serviceMonitor.gatewayTokenSecret` to a separate gateway token selector. Scrape annotations alone do not supply credentials.
+The Helm chart's Prometheus Operator `ServiceMonitor` uses Bearer `authorization.credentials`. Set `monitoring.serviceMonitor.controllerTokenSecret` to the Secret selector for the raw read-only controller token. If omitted, the chart uses `apiKeySecret` as before. Set `monitoring.serviceMonitor.gatewayTokenSecret` to a separate gateway token selector. Scrape annotations alone do not supply credentials.
+
+For node mTLS scrapes, enable `monitoring.serviceMonitor.nodeAgent.enabled`, `nodeAgent.enabled`, and `nodeAgent.service.enabled`. This monitor is independent of the controller and gateway monitors. With `certManager.enabled` in the release namespace, it uses the dedicated metrics client certificate and CA by default. Otherwise, provide trust and client identity in `monitoring.serviceMonitor.nodeAgent.tlsConfig`.
 
 With Helm NetworkPolicy enabled, supply the KVM management ranges in `networkPolicy.nodeCIDRs` even for `host-systemd`. Set `networkPolicy.metricsIngressFrom` to the Prometheus namespace and pod selectors. Otherwise, if `controllerIngressFrom` is also empty, ServiceMonitor enables HTTPS access for pods with the Prometheus Operator server labels in any namespace. This is a port rule, not a metrics-path restriction. Use `networkPolicy.extraEgressRules` to allow collector destinations and ports other than TCP `443`.
 
@@ -108,14 +113,14 @@ Without `verbose`, the node and gateway readiness endpoints return `ok` or `not 
 
 ### Poll cluster operations
 
-`GET /v2/cluster/events` uses the controller management key. It pages a controller-local, in-memory ring of the latest 4,096 operational events, including cordon/uncordon, drain start and completion, and per-sandbox drain outcomes. It is not a push stream, a shared PostgreSQL log, or a durable audit trail.
+`GET /v2/cluster/events` uses the controller management key. It pages operational events such as cordon/uncordon, drain start and completion, and per-sandbox drain outcomes. PostgreSQL deployments share the latest 100,000 events across controller replicas. A failed PostgreSQL read returns `503`; retry with the same cursor. Without PostgreSQL, each controller keeps the latest 4,096 events in memory. Neither mode is an archival audit trail.
 
 ```sh
 cellglen cluster events --limit 50 --json
 cellglen cluster events --node "$NODE_ID" --after "$EVENT_ID" --limit 50 --json
 ```
 
-`limit` defaults to 100 (range 1–1,000); `node` is an optional exact node filter. Read oldest retained matches first. Use the returned `nextSinceId` as the next `after` cursor and page while `hasMore` is true. `truncated` means older history was overwritten. Keep the poller on the same controller; IDs restart with that process.
+`limit` defaults to 100 (range 1–1,000); `node` is an optional exact node filter. Read oldest retained matches first. Use the returned `nextSinceId` as the next `after` cursor and page while `hasMore` is true. `truncated` means older history was overwritten. Only in memory mode must you keep the poller on the same controller; local IDs restart with that process.
 
 ### Export runtime events with `eventSink`
 
@@ -124,9 +129,13 @@ An independent, opt-in `AsyncEventSink` exports runtime observations. Depending 
 | Destination | Configuration and behavior |
 | --- | --- |
 | Local JSONL | Set `eventSink.jsonlPath` in a private directory writable by the service user. The file is `0600`, one event per line. Positive `maxBytes` enables rotation between records; zero disables rotation. `maxBackups` keeps that many numbered files; zero truncates on rotation. An individual oversized record is not split. |
-| HTTP batch webhook | Set `eventSink.httpEndpoint` to a trusted HTTP(S) receiver (use HTTPS in production). The sink posts `{"events":[…]}` as JSON, accepts only 2xx, times out after 10 seconds, and neither follows redirects nor retries failed batches. The built-in configuration does not provide custom auth headers. |
+| HTTP batch webhook | Set `eventSink.httpEndpoint` to a trusted HTTPS receiver. The sink posts `{"events":[…]}` as JSON, accepts only 2xx, times out after 10 seconds and does not follow redirects. Failed batches are retried only with `outboxDir`. |
 
 Choose one destination. The controller uses a non-blocking queue of 1,024 waiting events, batches of up to 128, and a one-second flush interval; a separately configured node sink can override these with `queueSize`, `batchSize`, and `flushIntervalMs`. A full or closing queue drops new submissions instead of delaying sandbox requests. `cellglen_event_sink_dropped_total` counts these refusals for the controller's configured sink, not failed backend writes or drops in a separate node's sink. Check controller logs for delivery warnings. Keep event files and receiver access private: events can identify nodes and sandboxes.
+
+For webhook authentication, set `eventSink.headersFile` to an owned `0600` or `0400` file containing a JSON object of string headers. Headers require HTTPS except on loopback. Set `eventSink.caFile` to a trusted PEM CA bundle for private HTTPS receivers. Use canonical absolute paths without symlinks. Credential paths and their destination are pinned at startup.
+
+For durable retries, set `eventSink.outboxDir` to a private, persistent directory dedicated to that destination. Once committed to SQLite, events survive restarts and are retried with backoff until acknowledged. Deduplicate by `eventId`: delivery is at least once, not exactly once. At 100,000 events or 64 MiB of payloads, new batches evict the oldest rows as needed. Corrupt rows are discarded without blocking later events. Monitor outbox depth and evictions as well as queue drops.
 
 ### Inspect NFLOG egress audit
 

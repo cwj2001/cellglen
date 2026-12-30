@@ -59,6 +59,41 @@
 {{- end }}
 {{- end -}}
 
+{{/* Add a scratch volume only if no existing writable mount owns the path.
+     Mutate the mount plan so the mount and volume are always emitted together. */}}
+{{- define "cellglen.addScratchMounts" -}}
+{{- $paths := dict -}}
+{{- range $mount := .mounts -}}
+  {{- $path := clean $mount.mountPath -}}
+  {{- with get $paths $path -}}
+    {{- fail (printf "%s mounts %s and %s at the same path %s" $.component .name $mount.name $path) -}}
+  {{- end -}}
+  {{- $_ := set $mount "mountPath" $path -}}
+  {{- $_ := set $paths $path $mount -}}
+{{- end -}}
+{{- $scratch := list -}}
+{{- if .kvm -}}
+  {{- $tmp := default dict .root.Values.nodeAgent.tmpDir -}}
+  {{- $scratch = append $scratch (dict "name" "kvm-tmp" "path" "/tmp" "emptyDir" (dict "sizeLimit" (default "2Gi" $tmp.sizeLimit))) -}}
+{{- end -}}
+{{- with .workDir -}}
+  {{- $scratch = append $scratch (dict "name" "template-build-work" "path" (clean .) "emptyDir" (dict)) -}}
+{{- end -}}
+{{- range $scratch -}}
+  {{- $path := .path -}}
+  {{- with get $paths $path -}}
+    {{- if .readOnly -}}
+      {{- fail (printf "%s needs writable storage at %s, but mount %s is read-only" $.component $path .name) -}}
+    {{- end -}}
+  {{- else -}}
+    {{- $mount := dict "name" .name "mountPath" $path -}}
+    {{- $_ := set $paths $path $mount -}}
+    {{- $_ := set $ "mounts" (append $.mounts $mount) -}}
+    {{- $_ := set $ "volumes" (append $.volumes (pick . "name" "emptyDir")) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "cellglen.kvmVolumes" -}}
 {{- $n := .root.Values.nodeAgent -}}
 - name: vmm-helper-policy
@@ -70,6 +105,10 @@
   emptyDir: {medium: Memory, sizeLimit: 2Mi}
 - name: vmm-helper-socket
   emptyDir: {medium: Memory, sizeLimit: 8Mi}
+- name: run-netns
+  hostPath:
+    path: {{ default "/run/netns" $n.hostPaths.netnsDir | quote }}
+    type: DirectoryOrCreate
   {{- else }}
   hostPath:
     path: {{ $n.vmmHelper.policyHostPath | quote }}

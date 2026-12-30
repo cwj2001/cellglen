@@ -55,8 +55,13 @@ func (a *Agent) serveMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	if m := a.REDMetrics(); m != nil && m.WritePrometheus(w) != nil {
-		panic(http.ErrAbortHandler)
+	if m := a.REDMetrics(); m != nil {
+		if id := a.cfg.TLS.live; id != nil {
+			m.SetCertNotAfter(id.cert.LeafNotAfter())
+		}
+		if m.WritePrometheus(w) != nil {
+			panic(http.ErrAbortHandler)
+		}
 	}
 	if a.runtimePolicy.otlp.Load().WritePrometheus(w) != nil {
 		panic(http.ErrAbortHandler)
@@ -77,15 +82,15 @@ func (a *Agent) WriteRuntimeMetrics(ctx context.Context, w io.Writer) error {
 			return err
 		}
 	}
-	if err := a.writeSQLiteMetrics(w); err != nil {
+	if err := WriteSQLiteMetrics(w, a.cfg.StateDir, a.cfg.NodeResources.StateDir, a.ownsLocalVolumeCatalog); err != nil {
 		return err
 	}
 	return a.writeHelperMetrics(ctx, w)
 }
 
-// Scraping must not acquire journal locks or cause SQLite to open a WAL.
+// WriteSQLiteMetrics reports file sizes without locking journals or opening a WAL.
 // Missing files contribute zero; unavailable or non-regular files are omitted.
-func (a *Agent) writeSQLiteMetrics(w io.Writer) error {
+func WriteSQLiteMetrics(w io.Writer, stateDir, resourceDir string, localVolumes bool) error {
 	const flags = unix.O_PATH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 	openRoot := func(path string) (int, error) {
 		if !filepath.IsAbs(path) {
@@ -93,16 +98,16 @@ func (a *Agent) writeSQLiteMetrics(w io.Writer) error {
 		}
 		return unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{Flags: flags, Resolve: unix.RESOLVE_NO_SYMLINKS})
 	}
-	state, stateErr := openRoot(a.cfg.StateDir)
+	state, stateErr := openRoot(stateDir)
 	if stateErr == nil {
 		defer unix.Close(state)
 	}
-	resources, resourcesErr := openRoot(a.cfg.NodeResources.StateDir)
+	resources, resourcesErr := openRoot(resourceDir)
 	if resourcesErr == nil {
 		defer unix.Close(resources)
 	}
 	volumes, volumesErr := -1, stateErr
-	if a.ownsLocalVolumeCatalog && stateErr == nil {
+	if localVolumes && stateErr == nil {
 		volumes, volumesErr = unix.Openat(state, "volume-data", flags, 0)
 		if volumesErr == nil {
 			defer unix.Close(volumes)
@@ -126,7 +131,7 @@ func (a *Agent) writeSQLiteMetrics(w io.Writer) error {
 			return err
 		}
 		for _, file := range files {
-			if file.label == "volumes" && !a.ownsLocalVolumeCatalog {
+			if file.label == "volumes" && !localVolumes {
 				continue
 			}
 			var st unix.Stat_t

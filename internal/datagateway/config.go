@@ -12,6 +12,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/managementjson"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"golang.org/x/sys/unix"
 )
 
@@ -97,7 +98,7 @@ func Load(path string) (Config, error) {
 	if decoder.Decode(&cfg) != nil || decoder.Decode(new(any)) != io.EOF || limited.N == 0 {
 		return Config{}, errors.New("invalid gateway configuration")
 	}
-	if _, err := cfg.metricsDigest(); err != nil {
+	if err := observability.ValidatePrometheusAuth(cfg.MetricsAPIKeySHA256, cfg.MetricsTokenFile); err != nil {
 		return Config{}, err
 	}
 	if cfg.ManagementBodyTimeoutSeconds, err = managementjson.NormalizeAllowanceSeconds(cfg.ManagementBodyTimeoutSeconds); err != nil {

@@ -260,6 +260,7 @@ type CheckpointRelocator interface {
 
 type FailoverMetrics struct {
 	NodesDetectedDead               atomic.Uint64
+	PartitionSuppressions           atomic.Uint64
 	RelocationsAttempted            atomic.Uint64
 	RelocationsSucceeded            atomic.Uint64
 	RelocationsFailed               atomic.Uint64
@@ -268,6 +269,7 @@ type FailoverMetrics struct {
 
 type FailoverMetricsSnapshot struct {
 	NodesDetectedDead               uint64
+	PartitionSuppressions           uint64
 	RelocationsAttempted            uint64
 	RelocationsSucceeded            uint64
 	RelocationsFailed               uint64
@@ -277,6 +279,7 @@ type FailoverMetricsSnapshot struct {
 func (m *FailoverMetrics) Snapshot() FailoverMetricsSnapshot {
 	return FailoverMetricsSnapshot{
 		NodesDetectedDead:               m.NodesDetectedDead.Load(),
+		PartitionSuppressions:           m.PartitionSuppressions.Load(),
 		RelocationsAttempted:            m.RelocationsAttempted.Load(),
 		RelocationsSucceeded:            m.RelocationsSucceeded.Load(),
 		RelocationsFailed:               m.RelocationsFailed.Load(),
@@ -291,6 +294,7 @@ func (m *FailoverMetrics) WritePrometheus(w io.Writer) error {
 		value      uint64
 	}{
 		{"nodes_detected_dead", "Fenced nodes that reached the failover grace period.", s.NodesDetectedDead},
+		{"partition_suppressions", "Failover sweeps in which the partition breaker suppressed relocation.", s.PartitionSuppressions},
 		{"relocations_attempted", "Sandbox relocations started under a lease.", s.RelocationsAttempted},
 		{"relocations_succeeded", "Sandbox relocations with a committed active pin.", s.RelocationsSucceeded},
 		{"relocations_failed", "Sandbox relocation failures including lease acquisition errors.", s.RelocationsFailed},
@@ -378,9 +382,10 @@ type NodeFailoverController struct {
 	metrics FailoverMetrics
 	// Serialize observations and join all workers before accepting another
 	// sweep, including when Run and a manual reconcile overlap.
-	sweep    chan struct{}
-	fences   map[string]*failoverFence
-	targetMu sync.Mutex // Serialize selection and reservation, never restore RPCs.
+	sweep                chan struct{}
+	fences               map[string]*failoverFence
+	nextPartitionWarning time.Time
+	targetMu             sync.Mutex // Serialize selection and reservation, never restore RPCs.
 }
 
 func NewNodeFailoverController(cfg NodeFailoverConfig) (*NodeFailoverController, error) {
@@ -466,6 +471,13 @@ func (c *NodeFailoverController) ReconcileOnce(ctx context.Context) error {
 	}
 	partition := len(nodes) >= 3 && dead*100 >= len(nodes)*55
 	now := c.cfg.Now()
+	if partition {
+		c.metrics.PartitionSuppressions.Add(1)
+		if !now.Before(c.nextPartitionWarning) {
+			c.nextPartitionWarning = now.Add(30 * time.Second)
+			slog.WarnContext(ctx, "node failover suppressed by partition breaker", "deadNodes", dead, "totalNodes", len(nodes))
+		}
+	}
 	var targets []ObservedNodeHealth
 	var workers sync.WaitGroup
 	var mu sync.Mutex

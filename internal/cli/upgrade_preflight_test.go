@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -163,6 +164,99 @@ func TestUpgradePreflightInvalidConfig(t *testing.T) {
 	}
 }
 
+func TestUpgradePreflightOffline(t *testing.T) {
+	root := t.TempDir()
+	setUpgradeNoProfile(t, root)
+	// Even an explicitly configured but unusable profile must not prevent
+	// inspection of a stopped deployment.
+	t.Setenv("CELLGLEN_CONFIG", filepath.Join(root, "missing-profile.json"))
+	dir := filepath.Join(root, "deploy")
+	createUpgradeSQLiteDeployment(t, dir, 8, false)
+
+	var out, diag bytes.Buffer
+	if exit := Run(t.Context(), []string{"upgrade", "preflight", "--offline", "--dir", dir, "-o", "json"}, nil, &out, &diag); exit != 0 {
+		t.Fatalf("offline inspection: exit=%d out=%s diag=%s", exit, &out, &diag)
+	}
+	var result struct{ Data upgradeReport }
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil || !result.Data.Ready {
+		t.Fatalf("offline report did not show readiness: %s", &out)
+	}
+	status := make(map[string]string)
+	for _, check := range result.Data.Checks {
+		status[check.Name] = check.Status
+	}
+	if status["async_202_queue"] != "skipped" || status["node_custody_and_fences"] != "skipped" || status["persisted_schema_compatibility"] != "pass" {
+		t.Fatalf("offline report did not skip remote checks and inspect persisted schema: %s", &out)
+	}
+
+	for _, tc := range []struct {
+		name, hint string
+		args       []string
+	}{
+		{"requires dir", "--offline requires --dir", nil},
+		{"rejects url", "--offline cannot be used with --url", []string{"--dir", dir, "--url", "https://controller.example"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, diag bytes.Buffer
+			args := append([]string{"upgrade", "preflight", "--offline"}, tc.args...)
+			if exit := Run(t.Context(), args, nil, &out, &diag); exit != 2 || !strings.Contains(diag.String(), tc.hint) {
+				t.Fatalf("exit=%d out=%s diag=%s", exit, &out, &diag)
+			}
+		})
+	}
+}
+
+func TestUpgradePreflightOfflinePostgres(t *testing.T) {
+	for _, name := range []string{"missing DSN", "reachable PostgreSQL endpoint"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			setUpgradeNoProfile(t, dir)
+			dsn := filepath.Join(dir, "postgres.dsn")
+			var listener *net.TCPListener
+			if name == "reachable PostgreSQL endpoint" {
+				var err error
+				listener, err = net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer listener.Close()
+				writeUpgradeFile(t, dsn, []byte("postgres://user@"+listener.Addr().String()+"/db?sslmode=disable&connect_timeout=1"))
+			}
+			writeUpgradeFile(t, filepath.Join(dir, "config", "controller.json"), []byte(fmt.Sprintf(`{"postgresDsnFile":%q}`, dsn)))
+
+			var out, diag bytes.Buffer
+			exit := Run(t.Context(), []string{"upgrade", "preflight", "--offline", "--dir", dir, "-o", "json"}, nil, &out, &diag)
+			if listener != nil {
+				if err := listener.SetDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+					t.Fatal(err)
+				}
+				conn, err := listener.AcceptTCP()
+				if err == nil {
+					conn.Close()
+					t.Fatal("offline preflight connected to PostgreSQL")
+				}
+				if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+					t.Fatalf("checking for a PostgreSQL connection: %v", err)
+				}
+			}
+
+			var result struct{ Data upgradeReport }
+			if err := json.Unmarshal(out.Bytes(), &result); err != nil || exit != 0 || !result.Data.Ready || result.Data.Role != "controller" {
+				t.Fatalf("offline preflight: exit=%d out=%s diag=%s", exit, &out, &diag)
+			}
+			for _, check := range result.Data.Checks {
+				if check.Name == "persisted_schema_compatibility" {
+					if check.Status != "skipped" || !strings.Contains(strings.Join(check.Details, " "), "PostgreSQL inspection is unavailable in --offline mode") {
+						t.Fatalf("missing PostgreSQL skip explanation: %+v", check)
+					}
+					return
+				}
+			}
+			t.Fatalf("missing persisted schema check: %s", &out)
+		})
+	}
+}
+
 func TestUpgradePreflightExplainsAndPreservesLiveWAL(t *testing.T) {
 	root := t.TempDir()
 	setUpgradeNoProfile(t, root)
@@ -177,7 +271,7 @@ func TestUpgradePreflightExplainsAndPreservesLiveWAL(t *testing.T) {
 		return out.String()
 	}
 	help := run(0, "--help")
-	for _, phrase := range []string{"--dir", "stop", "SQLite", "-wal", "read-only"} {
+	for _, phrase := range []string{"--dir", "--offline", "stop", "SQLite", "-wal", "read-only"} {
 		if !strings.Contains(help, phrase) {
 			t.Errorf("preflight help omits %q: %s", phrase, help)
 		}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -21,6 +20,12 @@ type EventSinkConfig struct {
 	MaxBackups   int    `json:"maxBackups,omitempty"`
 	HTTPEndpoint string `json:"httpEndpoint,omitempty"`
 	OutboxDir    string `json:"outboxDir,omitempty"`
+	HeadersFile  string `json:"headersFile,omitempty"`
+	CAFile       string `json:"caFile,omitempty"`
+}
+
+func (c *EventSinkConfig) hasHTTPExportFiles() bool {
+	return c != nil && (c.HeadersFile != "" || c.CAFile != "")
 }
 
 func (c *EventSinkConfig) validate() error {
@@ -40,14 +45,16 @@ func (c *EventSinkConfig) validate() error {
 		if strings.TrimSpace(c.JSONLPath) == "" || strings.ContainsRune(c.JSONLPath, 0) {
 			return errors.New("eventSink.jsonlPath must be a valid file path")
 		}
+		if c.hasHTTPExportFiles() {
+			return errors.New("eventSink.headersFile and caFile require an HTTP endpoint")
+		}
 		return nil
 	}
 	if c.MaxBytes != 0 || c.MaxBackups != 0 {
 		return errors.New("eventSink rotation requires jsonlPath")
 	}
-	u, err := url.Parse(c.HTTPEndpoint)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
-		return errors.New("eventSink.httpEndpoint requires an HTTP(S) URL without credentials or fragment")
+	if err := observability.ValidateHTTPExportSecurity(c.HTTPEndpoint, c.HeadersFile, c.CAFile); err != nil {
+		return fmt.Errorf("eventSink: %w", err)
 	}
 	return nil
 }
@@ -61,9 +68,16 @@ func (c *EventSinkConfig) open() (*observability.AsyncEventSink, error) {
 	if c.JSONLPath != "" {
 		backend, err = observability.NewJSONLFileBackend(c.JSONLPath, c.MaxBytes, c.MaxBackups)
 	} else {
-		backend = observability.NewHTTPBatchBackend(c.HTTPEndpoint, nil, nil)
+		target, openErr := observability.OpenHTTPBatchBackend(c.HTTPEndpoint, c.HeadersFile, c.CAFile)
+		if openErr != nil {
+			return nil, fmt.Errorf("eventSink: %w", openErr)
+		}
+		backend = target
 		if c.OutboxDir != "" {
-			backend, err = observability.NewDurableOutboxBackend(c.OutboxDir, backend)
+			backend, err = observability.NewDurableOutboxBackend(c.OutboxDir, target)
+			if err != nil {
+				_ = target.Close()
+			}
 		}
 	}
 	if err != nil {

@@ -391,7 +391,17 @@ func (h *Day2OpsHandler) events(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	page := h.cfg.Events.ListPage(limit, after, nodeID)
+	var page observability.ClusterEventPage
+	if pg, ok := h.cfg.Events.(*PostgresClusterEventStore); ok {
+		page, err = pg.ListPageContext(r.Context(), limit, after, nodeID)
+		if err != nil {
+			logPGClusterEventError("list_page", err)
+			reject(w, http.StatusServiceUnavailable, "cluster events unavailable")
+			return
+		}
+	} else {
+		page = h.cfg.Events.ListPage(limit, after, nodeID)
+	}
 	if page.Events == nil {
 		page.Events = []observability.ClusterOpEvent{}
 	}

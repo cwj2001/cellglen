@@ -62,6 +62,15 @@ func TestDeniedIdleWindowAndAllowedFlowIdentity(t *testing.T) {
 	if err != nil || len(page.Records) != 4 || page.Records[2].Count != 2 {
 		t.Fatalf("allowed dedup %#v %v", page, err)
 	}
+	// A repeated sequence is the same flow only within the idle window.
+	for _, offset := range []time.Duration{29 * time.Second, 59 * time.Second} {
+		m.ReceivedAt = now.Add(60*time.Second + offset)
+		c.process(context.Background(), observation{1, m}, cache)
+	}
+	page, err = s.Query(context.Background(), "sid", "", 25)
+	if err != nil || len(page.Records) != 5 || page.Records[3].Count != 2 || page.Records[4].Count != 1 {
+		t.Fatalf("allowed idle expiry %#v %v", page, err)
+	}
 	m.Birth = "reused"
 	c.process(context.Background(), observation{1, m}, cache)
 	if s.Snapshot().Decode != 1 {

@@ -2,7 +2,7 @@ package nodeagent
 
 import (
 	"errors"
-	"net/url"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,12 +12,18 @@ import (
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
 func (c Config) validateTelemetry() error {
 	if err := c.OTLP.Validate(); err != nil {
 		return err
+	}
+	if s := c.EventSink; s != nil && (s.HTTPEndpoint != "" || s.hasHTTPExportFiles()) {
+		if err := observability.ValidateHTTPExportSecurity(s.HTTPEndpoint, s.HeadersFile, s.CAFile); err != nil {
+			return fmt.Errorf("eventSink: %w", err)
+		}
 	}
 	if err := c.SandboxMetrics.Validate(); err != nil {
 		return err
@@ -219,12 +225,6 @@ func NormalizeConfigFields(c Config, local bool) (Config, error) {
 		if dir := s.OutboxDir; dir != "" && (s.HTTPEndpoint == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" || strings.ContainsRune(dir, 0)) {
 			return c, errors.New("event sink outboxDir requires HTTP and a canonical absolute directory path")
 		}
-		if s.HTTPEndpoint != "" {
-			u, err := url.Parse(s.HTTPEndpoint)
-			if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
-				return c, errors.New("invalid event sink HTTP endpoint")
-			}
-		}
 	}
 	if c.PSI != nil {
 		if _, err := NewPSIPressureController(c.PSI.PSIPressureConfig); err != nil {
@@ -328,7 +328,7 @@ func validateTemplateCacheDir(c Config, cache string, localPaths bool) error {
 	paths := []string{c.StateDir, c.Worker.Home, c.Worker.TemplateDir, c.Worker.BaseStoreDir, c.NodeResources.StateDir,
 		c.Worker.Firecracker, c.Worker.Kernel, c.Worker.Helper, c.TLS.KeyFile, c.TLS.CertFile, c.TLS.CAFile, c.DynamicRulesKeyFile}
 	if c.EventSink != nil {
-		paths = append(paths, c.EventSink.JSONLPath, c.EventSink.OutboxDir)
+		paths = append(paths, c.EventSink.JSONLPath, c.EventSink.OutboxDir, c.EventSink.HeadersFile, c.EventSink.CAFile)
 	}
 	if c.SandboxMetrics != nil {
 		paths = append(paths, c.SandboxMetrics.JSONLPath)

@@ -56,9 +56,15 @@ type EventSinkConfig struct {
 	MaxBackups      int    `json:"maxBackups,omitempty"`
 	HTTPEndpoint    string `json:"httpEndpoint,omitempty"`
 	OutboxDir       string `json:"outboxDir,omitempty"`
+	HeadersFile     string `json:"headersFile,omitempty"`
+	CAFile          string `json:"caFile,omitempty"`
 	QueueSize       int    `json:"queueSize,omitempty"`
 	BatchSize       int    `json:"batchSize,omitempty"`
 	FlushIntervalMs int    `json:"flushIntervalMs,omitempty"`
+}
+
+func (c *EventSinkConfig) hasHTTPExportFiles() bool {
+	return c != nil && (c.HeadersFile != "" || c.CAFile != "")
 }
 
 func (c *EventSinkConfig) asyncOptions() observability.AsyncSinkOptions {
@@ -76,9 +82,16 @@ func (c *EventSinkConfig) open() (*observability.AsyncEventSink, error) {
 	if c.JSONLPath != "" {
 		backend, err = observability.NewJSONLFileBackend(c.JSONLPath, c.MaxBytes, c.MaxBackups)
 	} else {
-		backend = observability.NewHTTPBatchBackend(c.HTTPEndpoint, nil, nil)
+		target, openErr := observability.OpenHTTPBatchBackend(c.HTTPEndpoint, c.HeadersFile, c.CAFile)
+		if openErr != nil {
+			return nil, openErr
+		}
+		backend = target
 		if c.OutboxDir != "" {
-			backend, err = observability.NewDurableOutboxBackend(c.OutboxDir, backend)
+			backend, err = observability.NewDurableOutboxBackend(c.OutboxDir, target)
+			if err != nil {
+				_ = target.Close()
+			}
 		}
 	}
 	if err != nil {

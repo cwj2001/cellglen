@@ -1,4 +1,4 @@
-{{- if and .Values.gateway.enabled .Values.gateway.pdb.enabled }}
+{{- if and .Values.gateway.enabled .Values.gateway.pdb.enabled (gt (int .Values.gateway.replicas) 1) }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

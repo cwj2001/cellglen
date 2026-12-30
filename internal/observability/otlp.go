@@ -137,7 +137,7 @@ func (c *OTLPConfig) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-func (h *OTLPHeaders) UnmarshalJSON(data []byte) error {
+func decodeHTTPExportHeaders(data []byte) (OTLPHeaders, error) {
 	next := make(OTLPHeaders)
 	err := decodeTelemetryObject(data, errOTLPHeaders, func(key string, d *json.Decoder) bool {
 		if len(next) == maxOTLPHeaders || !validOTLPHeaderName(key) {
@@ -153,6 +153,11 @@ func (h *OTLPHeaders) UnmarshalJSON(data []byte) error {
 		next[key] = *value
 		return true
 	})
+	return next, err
+}
+
+func (h *OTLPHeaders) UnmarshalJSON(data []byte) error {
+	next, err := decodeHTTPExportHeaders(data)
 	if err != nil {
 		return err
 	}
@@ -218,6 +223,46 @@ func validOTLPService(name string) bool {
 	}) == -1
 }
 
+func isHTTPExportEndpoint(u *url.URL) bool {
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil && u.Fragment == ""
+}
+
+func httpExportEndpoint(endpoint, headersFile, caFile string) (*url.URL, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || !isHTTPExportEndpoint(u) {
+		return nil, errors.New("expected an HTTP(S) endpoint without userinfo or fragment")
+	}
+	return u, validateHTTPExportSecurity(u, headersFile != "", headersFile, caFile)
+}
+
+// ValidateHTTPExportSecurity validates the endpoint and credential file paths
+// without opening files or contacting the endpoint.
+func ValidateHTTPExportSecurity(endpoint, headersFile, caFile string) error {
+	_, err := httpExportEndpoint(endpoint, headersFile, caFile)
+	return err
+}
+
+func validateHTTPExportSecurity(endpoint *url.URL, hasHeaders bool, headersFile, caFile string) error {
+	if endpoint != nil {
+		if endpoint.Scheme == "http" && hasHeaders {
+			host := endpoint.Hostname()
+			addr, err := netip.ParseAddr(host)
+			if !strings.EqualFold(host, "localhost") && (err != nil || !addr.IsLoopback()) {
+				return errors.New("export headers require HTTPS or a loopback endpoint")
+			}
+		}
+		if endpoint.Scheme != "https" && caFile != "" {
+			return errors.New("export caFile requires an HTTPS endpoint")
+		}
+	}
+	for _, path := range [...]string{headersFile, caFile} {
+		if path != "" && (len(path) > 4096 || !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" || strings.ContainsRune(path, 0)) {
+			return errors.New("export headersFile and caFile must be canonical absolute file paths")
+		}
+	}
+	return nil
+}
+
 func (c *OTLPConfig) fields() (*url.URL, http.Header, error) {
 	if c == nil {
 		return nil, nil, nil
@@ -228,7 +273,7 @@ func (c *OTLPConfig) fields() (*url.URL, http.Header, error) {
 			return nil, nil, errOTLPEndpoint
 		}
 		u, err := url.Parse(c.Endpoint)
-		if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Opaque != "" || strings.HasSuffix(u.Host, ":") {
+		if err != nil || !isHTTPExportEndpoint(u) || u.RawQuery != "" || u.ForceQuery || u.Opaque != "" || strings.HasSuffix(u.Host, ":") {
 			return nil, nil, errOTLPEndpoint
 		}
 		if host := u.Hostname(); strings.ContainsRune(host, ':') || strings.HasPrefix(u.Host, "[") {
@@ -236,19 +281,10 @@ func (c *OTLPConfig) fields() (*url.URL, http.Header, error) {
 				return nil, nil, errOTLPEndpoint
 			}
 		}
-		if u.Scheme == "http" && (c.HeadersFile != "" || len(c.Headers) != 0) {
-			addr, err := netip.ParseAddr(u.Hostname())
-			if !strings.EqualFold(u.Hostname(), "localhost") && (err != nil || !addr.IsLoopback()) {
-				return nil, nil, errors.New("OTLP headers require HTTPS or a loopback collector")
-			}
-		}
 		if port := u.Port(); port != "" {
 			if value, err := strconv.ParseUint(port, 10, 16); err != nil || value == 0 {
 				return nil, nil, errOTLPEndpoint
 			}
-		}
-		if u.Scheme != "https" && c.CAFile != "" {
-			return nil, nil, errors.New("OTLP caFile requires an HTTPS endpoint")
 		}
 		endpoint = u
 	}
@@ -258,10 +294,8 @@ func (c *OTLPConfig) fields() (*url.URL, http.Header, error) {
 	if c.QueueSize < 0 || c.QueueSize > maxOTLPQueueSize || c.BatchSize < 0 || c.BatchSize > maxOTLPBatchSize || c.FlushIntervalMs < 0 || c.FlushIntervalMs > maxOTLPFlushIntervalMs {
 		return nil, nil, errors.New("invalid OTLP queueSize, batchSize, or flushIntervalMs")
 	}
-	for _, path := range [...]string{c.HeadersFile, c.CAFile} {
-		if path != "" && (len(path) > 4096 || !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" || strings.ContainsRune(path, 0)) {
-			return nil, nil, errors.New("OTLP headersFile and caFile must be canonical absolute file paths")
-		}
+	if err := validateHTTPExportSecurity(endpoint, c.HeadersFile != "" || len(c.Headers) != 0, c.HeadersFile, c.CAFile); err != nil {
+		return nil, nil, err
 	}
 	if len(c.Headers) != 0 && c.HeadersFile != "" {
 		return nil, nil, errors.New("OTLP headers and headersFile are mutually exclusive")
@@ -276,9 +310,9 @@ func (c *OTLPConfig) Validate() error {
 	return err
 }
 
-// readOTLPFile resolves each component without following symlinks and checks
-// ownership and permissions on the held descriptors, not path lookups.
-func readOTLPFile(path string, private bool, limit int64) ([]byte, bool) {
+// readHTTPExportFile resolves each component without following symlinks and
+// checks ownership and permissions on the held descriptors, not path lookups.
+func readHTTPExportFile(path string, private bool, limit int64) ([]byte, bool) {
 	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, false
@@ -306,7 +340,7 @@ func readOTLPFile(path string, private bool, limit int64) ([]byte, bool) {
 		}
 		path = rest
 	}
-	f := os.NewFile(uintptr(fd), "otlp-config")
+	f := os.NewFile(uintptr(fd), "http-export-config")
 	defer f.Close()
 	valid := func() bool {
 		if syscall.Fstat(fd, &stat) != nil || stat.Mode&syscall.S_IFMT != syscall.S_IFREG || stat.Nlink != 1 || stat.Size > limit {
@@ -323,6 +357,64 @@ func readOTLPFile(path string, private bool, limit int64) ([]byte, bool) {
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	return data, err == nil && int64(len(data)) <= limit && valid()
+}
+
+// LoadHTTPExportClient loads the pinned header and trust files and constructs
+// a client that neither uses environment proxies nor follows redirects.
+// The caller owns the client and should close its idle connections on retirement.
+func LoadHTTPExportClient(endpoint, headersFile, caFile string, timeout time.Duration) (*http.Client, http.Header, error) {
+	u, err := httpExportEndpoint(endpoint, headersFile, caFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	return loadHTTPExportClient(u, headersFile, caFile, timeout)
+}
+
+func loadHTTPExportClient(endpoint *url.URL, headersFile, caFile string, timeout time.Duration) (*http.Client, http.Header, error) {
+	var headers http.Header
+	if headersFile != "" {
+		data, ok := readHTTPExportFile(headersFile, true, maxOTLPConfigBytes)
+		if !ok {
+			return nil, nil, errors.New("export headersFile must be a bounded, owned 0600 or 0400 regular file with no links")
+		}
+		fromFile, err := decodeHTTPExportHeaders(data)
+		clear(data)
+		if err != nil {
+			return nil, nil, err
+		}
+		if headers, err = otlpHTTPHeaders(fromFile); err != nil {
+			return nil, nil, err
+		}
+	}
+	transport := &http.Transport{
+		// No environment proxy: collector credentials are for the configured endpoint.
+		ForceAttemptHTTP2:      true,
+		DisableCompression:     true,
+		IdleConnTimeout:        90 * time.Second,
+		TLSHandshakeTimeout:    timeout,
+		MaxIdleConns:           4,
+		MaxIdleConnsPerHost:    2,
+		MaxResponseHeaderBytes: maxOTLPResponseBytes,
+	}
+	if endpoint.Scheme == "https" {
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		if caFile != "" {
+			data, ok := readHTTPExportFile(caFile, false, maxOTLPCABytes)
+			if !ok {
+				return nil, nil, errors.New("export caFile must be a bounded, trusted regular file with no links")
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(data) {
+				return nil, nil, errors.New("cannot load export CA trust")
+			}
+			transport.TLSClientConfig.RootCAs = pool
+		}
+	}
+	return &http.Client{
+		Transport:     transport,
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, headers, nil
 }
 
 // Open starts an exporter only when enabled. It does not probe the collector.
@@ -345,49 +437,12 @@ func (c *OTLPConfig) Open(defaultService string) (*OTLPExporter, error) {
 			return nil, errors.New("invalid OTLP default service name")
 		}
 	}
+	client, fileHeaders, err := loadHTTPExportClient(endpoint, c.HeadersFile, c.CAFile, otlpRequestTimeout)
+	if err != nil {
+		return nil, err
+	}
 	if c.HeadersFile != "" {
-		data, ok := readOTLPFile(c.HeadersFile, true, maxOTLPConfigBytes)
-		if !ok {
-			return nil, errors.New("OTLP headersFile must be a bounded, owned 0600 or 0400 regular file with no links")
-		}
-		var fromFile OTLPHeaders
-		err := fromFile.UnmarshalJSON(data)
-		clear(data)
-		if err != nil {
-			return nil, err
-		}
-		if headers, err = otlpHTTPHeaders(fromFile); err != nil {
-			return nil, err
-		}
-	}
-	transport := &http.Transport{
-		// No environment proxy: collector credentials are for the configured endpoint.
-		ForceAttemptHTTP2:      true,
-		DisableCompression:     true,
-		IdleConnTimeout:        90 * time.Second,
-		TLSHandshakeTimeout:    otlpRequestTimeout,
-		MaxIdleConns:           4,
-		MaxIdleConnsPerHost:    2,
-		MaxResponseHeaderBytes: maxOTLPResponseBytes,
-	}
-	if endpoint.Scheme == "https" {
-		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-		if c.CAFile != "" {
-			data, ok := readOTLPFile(c.CAFile, false, maxOTLPCABytes)
-			if !ok {
-				return nil, errors.New("OTLP caFile must be a bounded, trusted regular file with no links")
-			}
-			pool := x509.NewCertPool()
-			if !pool.AppendCertsFromPEM(data) {
-				return nil, errors.New("cannot load OTLP CA trust")
-			}
-			transport.TLSClientConfig.RootCAs = pool
-		}
-	}
-	client := &http.Client{
-		Transport:     transport,
-		Timeout:       otlpRequestTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		headers = fileHeaders
 	}
 	queueSize, batchSize := c.QueueSize, c.BatchSize
 	interval := time.Duration(c.FlushIntervalMs) * time.Millisecond
@@ -414,7 +469,7 @@ func (c *OTLPConfig) Open(defaultService string) (*OTLPExporter, error) {
 		}
 		return err
 	}, func() error {
-		transport.CloseIdleConnections()
+		client.CloseIdleConnections()
 		return nil
 	})
 	return exporter, nil

@@ -395,6 +395,8 @@
       "type": ["object", "null"], "additionalProperties": false,
       "properties": {
         "httpEndpoint": { "type": "string", "pattern": "^https?://" },
+        "headersFile": { "$ref": "#/definitions/optionalAbsolutePath" },
+        "caFile": { "$ref": "#/definitions/optionalAbsolutePath" },
         "outboxDir": { "type": "string" },
         "jsonlPath": { "$ref": "#/definitions/absolutePath" },
         "maxBytes": { "$ref": "#/definitions/nonNegative" },
@@ -404,7 +406,20 @@
         "flushIntervalMs": { "$ref": "#/definitions/nonNegative" }
       },
       "if": { "type": "object" },
-      "then": { "oneOf": [{ "required": ["httpEndpoint"] }, { "required": ["jsonlPath"] }] }
+      "then": {
+        "oneOf": [
+          {
+            "required": ["httpEndpoint"],
+            "properties": { "jsonlPath": false },
+            "if": { "required": ["caFile"] },
+            "then": { "properties": { "httpEndpoint": { "pattern": "^https://" } } }
+          },
+          {
+            "required": ["jsonlPath"],
+            "properties": { "httpEndpoint": false, "headersFile": false, "caFile": false }
+          }
+        ]
+      }
     },
     "sharedFS": {
       "type": "object", "additionalProperties": false,
@@ -740,6 +755,8 @@
             "controllerIdentities": { "$ref": "#/definitions/roleIdentities" },
             "dataGatewayIdentities": { "$ref": "#/definitions/roleIdentities" },
             "metricsIdentity": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/roleIdentity" }] },
+            "metricsApiKeySha256": { "type": "string", "pattern": "^(|[0-9a-fA-F]{64})$" },
+            "metricsTokenFile": { "oneOf": [{ "const": "" }, { "$ref": "#/definitions/absoluteFilePath" }] },
             "streamSigningKeyFile": { "$ref": "#/definitions/optionalAbsolutePath" },
             "streamSigningKeyId": { "oneOf": [{ "const": "" }, { "$ref": "#/definitions/streamKeyId" }] },
             "spawnCapabilityKeyFile": { "$ref": "#/definitions/optionalAbsolutePath" },
@@ -1205,6 +1222,10 @@
             }
           }
         },
+        "tmpDir": {
+          "type": "object", "additionalProperties": false,
+          "properties": { "sizeLimit": { "type": "string", "minLength": 1 } }
+        },
         "hostPaths": {
           "type": "object",
           "required": ["kvmDevice", "vmmStateDir", "nodeDataDir", "optBinDir"],
@@ -1213,7 +1234,8 @@
             "vmmStateDir": { "$ref": "#/definitions/absolutePath" },
             "nodeDataDir": { "$ref": "#/definitions/absolutePath" },
             "optBinDir": { "$ref": "#/definitions/absolutePath" },
-            "cgroupRoot": { "$ref": "#/definitions/absolutePath" }
+            "cgroupRoot": { "$ref": "#/definitions/absolutePath" },
+            "netnsDir": { "$ref": "#/definitions/absolutePath" }
           }
         },
         "config": {
@@ -1449,7 +1471,15 @@
             "interval": { "type": "string" },
             "scrapeTimeout": { "type": "string" },
             "apiKeySecret": { "$ref": "#/definitions/secretRef" },
+            "controllerTokenSecret": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/secretRef" }] },
             "gatewayTokenSecret": { "$ref": "#/definitions/secretRef" },
+            "nodeAgent": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "tlsConfig": { "type": "object" }
+              }
+            },
             "nodeIds": {
               "type": "array",
               "uniqueItems": true,

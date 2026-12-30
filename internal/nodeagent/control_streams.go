@@ -382,24 +382,27 @@ func (a *Agent) watchStreams(ctx context.Context) {
 				return err
 			}
 			return a.applyStreamPolicy(p)
-		}, func() {
-			if old := s.ack.Load(); old != nil && old.Status == "applied" {
-				next := *old
-				next.Status = "disconnected_lkg"
-				s.ack.CompareAndSwap(old, &next)
-			}
-		}, func(cert *x509.Certificate) bool {
-			if !s.controllerMatches(cert) {
-				return false
-			}
-			if old := s.ack.Load(); old != nil && old.Status == "disconnected_lkg" {
-				next := *old
-				next.Status = "applied"
-				s.ack.CompareAndSwap(old, &next)
-			}
-			return true
-		})
+		}, s.setPolicyConnectionState, s.controllerMatches)
 	})
+}
+
+func (s *agentStreams) setPolicyConnectionState(connected bool) {
+	old := s.ack.Load()
+	if old == nil {
+		return
+	}
+	var status string
+	switch {
+	case connected && old.Status == "disconnected_lkg":
+		status = "applied"
+	case !connected && old.Status == "applied":
+		status = "disconnected_lkg"
+	default:
+		return
+	}
+	next := *old
+	next.Status = status
+	s.ack.CompareAndSwap(old, &next)
 }
 
 type controllerCredentials struct {

@@ -57,8 +57,13 @@ func (w redWriter) Write(p []byte) (int, error) {
 // prometheusAPI adds the ServiceMonitor bearer form only at the scrape routes.
 func (s *Server) prometheusAPI(next http.HandlerFunc) http.HandlerFunc {
 	next = s.managementInput(next)
+	metrics := &s.metricsAuth
+	if s.cfg.hot != nil {
+		metrics = &s.cfg.hot.metrics
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.validAPIKey(observability.PrometheusAPIKey(r)) {
+		keys := observability.PrometheusAPIKey(r)
+		if !s.validAPIKey(keys) && !metrics.Authorize(keys) {
 			reject(w, http.StatusUnauthorized, "invalid API key")
 			return
 		}
@@ -111,6 +116,9 @@ func (s *Server) registerDiagnosticRoutes(mux *http.ServeMux) {
 		}
 	}
 	metrics("GET /v1/diagnostics/red/metrics", false, func(ctx context.Context, w io.Writer) error {
+		if h := s.cfg.hot; h != nil && h.Cert != nil {
+			s.red.SetCertNotAfter(h.Cert.LeafNotAfter())
+		}
 		if err := s.red.WritePrometheus(redWriter{Writer: w}); err != nil {
 			return err
 		}

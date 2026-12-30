@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -38,6 +39,32 @@ func TestStartupQueriesHaveIndependentBudgets(t *testing.T) {
 		})
 		if elapsed := time.Since(started); err != context.DeadlineExceeded || elapsed != budget || parent.Err() != nil {
 			t.Fatalf("blocking query returned %v after %s, want deadline after %s with parent still live (parent error: %v)", err, elapsed, budget, parent.Err())
+		}
+	})
+}
+
+func TestReadOnlyPostgresNodeRegistryStartupTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Exhaust a database/sql pool before the first probe. No driver query
+		// can run, so use a local connection and advance the virtual clock.
+		db, err := sql.Open("sqlite3", ":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		held, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer held.Close()
+		registry := PostgresNodeRegistry{db: db, readOnly: true}
+		parent, cancel := context.WithTimeout(t.Context(), 2*store.DefaultStartupQueryTimeout)
+		defer cancel()
+		start := time.Now()
+		err = registry.probeReadOnly(parent)
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != store.DefaultStartupQueryTimeout || parent.Err() != nil {
+			t.Fatalf("registry startup returned %v after %s (caller: %v)", err, time.Since(start), parent.Err())
 		}
 	})
 }

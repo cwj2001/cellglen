@@ -4,9 +4,20 @@
 {{- $local := not $c.postgres.enabled }}
 {{- $stateful := and $p.enabled (not $local) }}
 {{- $builder := and $c.templateBuild.enabled (eq $c.templateBuild.backend "firecracker") }}
+{{- $needsKVM := or $local $builder }}
 {{- $kvm := dict "root" . "worker" $local }}
 {{- $store := and $c.templateBuild.enabled $c.templateBuild.store }}
-{{- $workDir := and $c.templateBuild.enabled $c.templateBuild.workDir }}
+{{- $mounts := list (dict "name" "runtime-private" "mountPath" "/run/cellglen-runtime" "readOnly" true)
+                    (dict "name" "controller-data" "mountPath" $c.config.dataDir "subPath" "data") }}
+{{- if $needsKVM }}
+{{- $mounts = concat $mounts (include "cellglen.kvmMounts" $kvm | fromYamlArray) }}
+{{- end }}
+{{- if and $store $store.localDir }}
+{{- $mounts = append $mounts (dict "name" "template-store" "mountPath" $store.localDir) }}
+{{- end }}
+{{- $mountPlan := dict "root" . "component" "controller" "mounts" $mounts "volumes" (list)
+                       "kvm" $needsKVM "workDir" (and $c.templateBuild.enabled $c.templateBuild.workDir) }}
+{{- include "cellglen.addScratchMounts" $mountPlan }}
 {{- if and $p.enabled $p.existingClaim (gt (int $c.replicas) 1) }}
 {{- fail "controller.persistence.existingClaim cannot be shared by replicas; use one claim per ordinal" }}
 {{- end }}
@@ -71,9 +82,9 @@ spec:
       {{- end }}
       terminationGracePeriodSeconds: {{ .Values.controller.terminationGracePeriodSeconds }}
       # Embedded workers and Firecracker builders share the host helper's PIDs and veths.
-      hostPID: {{ or $local $builder }}
-      hostNetwork: {{ or $local $builder }}
-      {{- if or $local $builder }}
+      hostPID: {{ $needsKVM }}
+      hostNetwork: {{ $needsKVM }}
+      {{- if $needsKVM }}
       dnsPolicy: ClusterFirstWithHostNet
       {{- end }}
       securityContext:
@@ -104,9 +115,9 @@ spec:
               containerPort: {{ include "cellglen.tcpPort" $c }}
               protocol: TCP
             {{- end }}
-          {{- if or $local $builder $c.secretsKey.enabled $c.extraEnv }}
+          {{- if or $needsKVM $c.secretsKey.enabled $c.extraEnv }}
           env:
-            {{- if or $local $builder }}
+            {{- if $needsKVM }}
             - name: CELLGLEN_VMM_HELPER_SOCKET
               value: {{ .Values.nodeAgent.vmmHelper.socketPath | quote }}
             {{- end }}
@@ -141,27 +152,11 @@ spec:
           resources:
             {{- toYaml (ternary .Values.nodeAgent.resources $c.resources $local) | nindent 12 }}
           volumeMounts:
-            - name: runtime-private
-              mountPath: /run/cellglen-runtime
-              readOnly: true
-            - name: controller-data
-              mountPath: {{ $c.config.dataDir | quote }}
-              subPath: data
-            {{- if or $local $builder }}
-            {{- include "cellglen.kvmMounts" $kvm | nindent 12 }}
-            {{- end }}
-            {{- if and $store $store.localDir }}
-            - name: template-store
-              mountPath: {{ $store.localDir | quote }}
-            {{- end }}
-            {{- if $workDir }}
-            - name: template-build-work
-              mountPath: {{ $workDir | quote }}
-            {{- end }}
+            {{- toYaml $mountPlan.mounts | nindent 12 }}
         {{- include "cellglen.sync" (dict "root" . "role" $c) | nindent 8 }}
       volumes:
         {{- include "cellglen.runtimeVolumes" (dict "root" . "role" $c "component" "controller" "config" "controller" "postgres" $c.postgres.enabled "store" $store) | nindent 8 }}
-        {{- if or $local $builder }}
+        {{- if $needsKVM }}
         {{- include "cellglen.kvmVolumes" $kvm | nindent 8 }}
         {{- end }}
         {{- if not $p.enabled }}
@@ -172,9 +167,8 @@ spec:
           persistentVolumeClaim:
             claimName: {{ default (printf "%s-controller-data" (include "cellglen.fullname" .)) $p.existingClaim | quote }}
         {{- end }}
-        {{- if $workDir }}
-        - name: template-build-work
-          emptyDir: {}
+        {{- with $mountPlan.volumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
         {{- if and $store $store.localDir }}
         - name: template-store
@@ -183,7 +177,7 @@ spec:
             type: Directory
         {{- end }}
       {{- $selector := $c.nodeSelector }}
-      {{- if or $local $builder }}
+      {{- if $needsKVM }}
       {{- $selector = default .Values.nodeAgent.nodeSelector $selector }}
       {{- end }}
       {{- with $selector }}

@@ -153,45 +153,48 @@ func (s *PostgresClusterEventStore) List(limit int, sinceID uint64, nodeID strin
 }
 
 func (s *PostgresClusterEventStore) ListPage(limit int, sinceID uint64, nodeID string) observability.ClusterEventPage {
-	empty := observability.ClusterEventPage{NextSinceID: sinceID}
-	if sinceID >= math.MaxInt64 {
-		return empty
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgClusterEventTimeout)
-	defer cancel()
-	page, err := s.listPage(ctx, limit, sinceID, nodeID)
+	page, err := s.ListPageContext(context.Background(), limit, sinceID, nodeID)
 	if err != nil {
 		logPGClusterEventError("list_page", err)
-		return empty
 	}
 	return page
 }
 
-func (s *PostgresClusterEventStore) listPage(ctx context.Context, limit int, sinceID uint64, nodeID string) (observability.ClusterEventPage, error) {
-	page := observability.ClusterEventPage{NextSinceID: sinceID}
+// ListPageContext returns database failures without advancing the caller's cursor.
+func (s *PostgresClusterEventStore) ListPageContext(ctx context.Context, limit int, sinceID uint64, nodeID string) (observability.ClusterEventPage, error) {
+	empty := observability.ClusterEventPage{NextSinceID: sinceID}
+	if sinceID >= math.MaxInt64 {
+		return empty, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, pgClusterEventTimeout)
+	defer cancel()
 	// Keep the watermark and the page on one snapshot even if a concurrent
 	// append reaps the oldest event between the two queries.
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return page, err
+		return empty, err
 	}
 	defer tx.Rollback()
 	var minID, lastID uint64
 	if err := tx.QueryRowContext(ctx, s.watermark).Scan(&minID, &lastID); err != nil {
-		return page, err
+		return empty, err
 	}
+	page := empty
 	dropped := lastID
 	if minID != 0 {
 		dropped = minID - 1
 		if sinceID < lastID {
 			page, err = s.readEvents(ctx, tx, limit, sinceID, nodeID, true)
 			if err != nil {
-				return page, err
+				return empty, err
 			}
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return empty, err
+	}
 	page.Truncated = sinceID < dropped
-	return page, tx.Commit()
+	return page, nil
 }
 
 type pgClusterEventQueryer interface {

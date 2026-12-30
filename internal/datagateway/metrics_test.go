@@ -28,6 +28,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 )
 
 const metricsTestKey = "standalone-scrape-credential"
@@ -481,7 +482,7 @@ func TestGatewayMetricsHTTPSAuthRotationAndDispatch(t *testing.T) {
 	rotate(invalid)
 	// The request path uses the last published digest, never the file.
 	request(t, http.MethodGet, "/metrics", nil, http.Header{"X-Api-Key": {first}}, http.StatusOK)
-	if err := g.reloadTLS(); !errors.Is(err, errMetricsTokenFile) {
+	if err := g.reloadTLS(); !errors.Is(err, observability.ErrMetricsTokenFile) {
 		t.Fatal("malformed replacement was not reported")
 	}
 	request(t, http.MethodGet, "/metrics", []string{"Bearer " + first}, nil, http.StatusUnauthorized)
