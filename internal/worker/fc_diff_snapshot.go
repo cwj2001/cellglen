@@ -49,6 +49,7 @@ const (
 	fcDiffMaxLogicalBytes = 1 << 40
 	fcDiffMaxMetaBytes    = 64 << 10
 	fcDiffIOBufferSize    = 256 << 10
+	fcDiffMinDropBytes    = 32 << 20
 	fcParentMemName       = "parent-mem.diff.zst"
 	fcMaxUFFDDiffLayers   = 4
 )
@@ -314,7 +315,19 @@ func fcVerifyFileSHA256(ctx context.Context, path string, expectedSize int64, ex
 		return err
 	}
 	defer in.Close()
-	return in.verifySHA256(ctx, expectedSize, expectedSHA256)
+	stamp, cacheable := fcStampFromStat(&in.before)
+	if cacheable && stamp.size == expectedSize {
+		if digest, ok := fcVerifiedDigestCache.load(stamp, false); ok && digest == expectedSHA256 {
+			return ctx.Err()
+		}
+	}
+	if err := in.verifySHA256(ctx, expectedSize, expectedSHA256); err != nil {
+		return err
+	}
+	if cacheable && fcStampSettled(stamp, time.Now()) {
+		fcVerifiedDigestCache.store(stamp, false, expectedSHA256)
+	}
+	return nil
 }
 
 // Verify the opened inode, so a pager can retain it without a second lookup.
@@ -752,7 +765,7 @@ func encodeFCPayload(dir, name string, encode func(io.Writer, *fcHibernationPayl
 		return p, err
 	}
 	defer out.Close()
-	drop, err := NewPageCacheDropWriter(out, PageCacheIsolatorOptions{})
+	drop, err := NewPageCacheDropWriter(out, PageCacheIsolatorOptions{MinDropBytes: fcDiffMinDropBytes})
 	if err != nil {
 		return p, err
 	}
@@ -1307,7 +1320,7 @@ func fcEncodeMemChunked(ctx context.Context, dir string, current, base *fcImage,
 		return p, err
 	}
 	defer out.Close()
-	drop, err := NewPageCacheDropWriter(out, PageCacheIsolatorOptions{})
+	drop, err := NewPageCacheDropWriter(out, PageCacheIsolatorOptions{MinDropBytes: fcDiffMinDropBytes})
 	if err != nil {
 		return p, err
 	}
@@ -1699,12 +1712,21 @@ func writeFCJSON(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|unix.O_NOFOLLOW, 0600)
+	dir := filepath.Dir(path)
+	file, err := os.CreateTemp(dir, ".fc-json-")
 	if err != nil {
 		return err
 	}
-	_, err = file.Write(body)
-	return errors.Join(err, file.Sync(), file.Close())
+	if _, err = file.Write(body); err == nil {
+		err = file.Sync()
+	}
+	if err = errors.Join(err, file.Close()); err == nil {
+		err = unix.Renameat2(unix.AT_FDCWD, file.Name(), unix.AT_FDCWD, path, unix.RENAME_NOREPLACE)
+	}
+	if err != nil {
+		return errors.Join(err, os.Remove(file.Name()))
+	}
+	return syncFCPath(dir)
 }
 
 // Read from the decoder only while live, and check again before the caller
@@ -1823,7 +1845,7 @@ func decodeFCPayload(ctx context.Context, path string, p fcHibernationPayload, s
 	limited := &io.LimitedReader{R: br, N: p.CompressedBytes + 1}
 	source := io.TeeReader(limited, compressed)
 	if retain != nil {
-		drop, e := NewPageCacheDropWriter(retain, PageCacheIsolatorOptions{})
+		drop, e := NewPageCacheDropWriter(retain, PageCacheIsolatorOptions{MinDropBytes: fcDiffMinDropBytes})
 		if e != nil {
 			return e
 		}

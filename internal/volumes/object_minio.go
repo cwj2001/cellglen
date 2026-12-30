@@ -2,9 +2,11 @@ package volumes
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -22,6 +24,7 @@ type MinIOObjectClient struct {
 }
 
 var _ ObjectClient = (*MinIOObjectClient)(nil)
+var _ objectBatchDeleter = (*MinIOObjectClient)(nil)
 
 func NewMinIOObjectClient(client *minio.Client, bucket string) (*MinIOObjectClient, error) {
 	if client == nil || bucket == "" {
@@ -99,6 +102,54 @@ func (c *MinIOObjectClient) DeleteObject(ctx context.Context, key string) error 
 	ctx, cancel := context.WithTimeout(ctx, objectRequestTimeout)
 	defer cancel()
 	return minioError(c.client.RemoveObject(ctx, c.bucket, key, minio.RemoveObjectOptions{}))
+}
+
+// DeleteObjects deletes keys in bounded S3 multi-delete requests and requires
+// a result for every key, including keys that did not exist.
+func (c *MinIOObjectClient) DeleteObjects(ctx context.Context, keys []string) error {
+	ctx, cancel := context.WithTimeout(ctx, objectRequestTimeout)
+	defer cancel()
+	for batch := range slices.Chunk(keys, 1000) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := c.deleteBatch(ctx, batch); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (c *MinIOObjectClient) deleteBatch(ctx context.Context, keys []string) error {
+	pending := make(map[string]struct{}, len(keys))
+	objects := make(chan minio.ObjectInfo, len(keys))
+	for _, key := range keys {
+		if _, ok := pending[key]; !ok {
+			pending[key] = struct{}{}
+			objects <- minio.ObjectInfo{Key: key}
+		}
+	}
+	close(objects)
+
+	var firstErr error
+	for result := range c.client.RemoveObjectsWithResult(ctx, c.bucket, objects, minio.RemoveObjectsOptions{}) {
+		delete(pending, result.ObjectName)
+		if err := minioError(result.Err); firstErr == nil && err != nil && !errors.Is(err, ErrNotFound) {
+			firstErr = err
+		}
+	}
+	// Never abandon the result stream: the SDK needs it drained to exit.
+	if err := ctx.Err(); err != nil {
+		return errors.Join(firstErr, err)
+	}
+	if len(pending) != 0 {
+		for _, key := range keys {
+			if _, missing := pending[key]; missing {
+				return errors.Join(firstErr, fmt.Errorf("object delete missing receipt for %q (%d unacknowledged)", key, len(pending)))
+			}
+		}
+	}
+	return firstErr
 }
 
 func (c *MinIOObjectClient) ListObjectsPage(ctx context.Context, prefix, after string, limit int) ([]ObjectInfo, string, error) {

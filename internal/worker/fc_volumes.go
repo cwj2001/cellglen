@@ -284,6 +284,29 @@ func (s fcGuestVolumeStatus) Error() string {
 	return fmt.Sprintf("internal envd volume operation refused (HTTP %d)", s)
 }
 
+// ErrGuestVolumeUnmountBusy identifies envd's unmount conflict, not other
+// failures that may prevent a volume from being detached.
+var ErrGuestVolumeUnmountBusy = errors.New("internal envd volume operation refused (HTTP 409)")
+
+// OnlyGuestVolumeUnmountBusy reports whether every failed unmount returned
+// a guest conflict. A single transport or filesystem error invalidates the cut.
+func OnlyGuestVolumeUnmountBusy(err error) bool {
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		errs := e.Unwrap()
+		for _, cause := range errs {
+			if !OnlyGuestVolumeUnmountBusy(cause) {
+				return false
+			}
+		}
+		return len(errs) != 0
+	case interface{ Unwrap() error }:
+		return OnlyGuestVolumeUnmountBusy(e.Unwrap())
+	default:
+		return err == ErrGuestVolumeUnmountBusy
+	}
+}
+
 func (f *Firecracker) requestGuestVolume(ctx context.Context, i core.Instance, path string, drive FCVolumeDrive, mode VolumeMountMode) error {
 	req := guestvolume.Request{
 		Device: drive.GuestDev, MountPath: drive.MountPath, SizeBytes: drive.SizeBytes,
@@ -299,6 +322,8 @@ func (f *Firecracker) requestGuestVolume(ctx context.Context, i core.Instance, p
 		return fmt.Errorf("%s %s: %w", path, drive.GuestDev, err)
 	case res.status == http.StatusNoContent:
 		return nil
+	case path == guestvolume.UnmountPath && res.status == http.StatusConflict:
+		return fmt.Errorf("%s %s: %w", path, drive.GuestDev, ErrGuestVolumeUnmountBusy)
 	case res.status == http.StatusNotFound:
 		return fmt.Errorf("%s %s: guest envd lacks native volume support (HTTP 404); update the guest image", path, drive.GuestDev)
 	default:
@@ -343,6 +368,12 @@ func (f *Firecracker) UnmountGuestVolumeDrive(ctx context.Context, i core.Instan
 // UnmountGuestVolumeDrives flushes and unmounts the disks in reverse order.
 func (f *Firecracker) UnmountGuestVolumeDrives(ctx context.Context, i core.Instance, drives []FCVolumeDrive) error {
 	return f.quiesceGuestVolumeDrives(ctx, i, drives, guestvolume.UnmountPath)
+}
+
+// FreezeGuestVolumeWorkload stops guest writers for a final volume sync before
+// removal. It leaves envd running and does not thaw or pause the VM.
+func (f *Firecracker) FreezeGuestVolumeWorkload(ctx context.Context, i core.Instance) error {
+	return f.w.freeze(ctx, i)
 }
 
 // SyncGuestVolumeDrives flushes the disks without disturbing snapshot mounts.

@@ -815,14 +815,14 @@ func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instanc
 					return unknown()
 				}
 				pauseCtx := ctx
-				if hibernateSuspensionOperation(q.Operation) && a.volumeSummary(i.ID).bound {
+				if a.volumeSummary(i.ID).bound {
 					set, unlock := a.lockVolumes(i.ID)
 					drives := set.drives()
 					unlock()
 					if len(drives) > 0 {
 						pauseCtx = worker.WithVolumeDrives(ctx, drives)
-						if _, witnessed := backend.(residentVolumeSyncWitness); !witnessed {
-							// Preserve best-effort flushing for older backends.
+						if _, witnessed := backend.(residentVolumeSyncWitness); !witnessed && hibernateSuspensionOperation(q.Operation) {
+							// Preserve best-effort hibernate flushing for older backends.
 							// A pre-freeze flush cannot certify a relocatable cut.
 							a.quiesceSandboxVolumes(ctx, i, false)
 						}

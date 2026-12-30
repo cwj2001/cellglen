@@ -509,15 +509,22 @@ func TestPublishRangeCompanions(t *testing.T) {
 				if !errors.As(err, &refused) || refused.Code != wantCode || refused.Pending {
 					t.Fatalf("expected terminal %s, got %v", wantCode, err)
 				}
-				pub := remoteSuspensionPublication(t, h, "publish:diff")
+				const key = "publish:diff"
+				var exists bool
+				mustOK(t, h.agent.journal.db.QueryRow("SELECT EXISTS(SELECT 1 FROM checkpoint_publications WHERE key=?)", key).Scan(&exists))
+				if exists {
+					t.Fatal("terminally rejected publication remains in the journal")
+				}
+				id := "c" + digestPayload([]byte(h.agent.cfg.ID+"\x00"+h.agent.Incarnation()+"\x00"+key))
+				archivePath := filepath.Join(h.agent.cfg.StateDir, "checkpoint-exports", digestPayload([]byte(key)), "archive.fc")
 				store.mu.Lock()
-				committed := store.objects[store.key("manifests", pub.ID)] != nil
+				committed := store.objects[store.key("manifests", id)] != nil
 				baseGets := store.baseGets[baseDesc.ArchiveSHA256]
 				store.mu.Unlock()
 				if committed || mode == "quota-base-download" && baseGets != 0 {
 					t.Fatalf("rejected publication reached delivery: manifest=%t base downloads=%d", committed, baseGets)
 				}
-				if _, err := os.Lstat(pub.ArchivePath); !errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Lstat(archivePath); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("rejected archive retained: %v", err)
 				}
 				assertRangeScratchAbsent(t, h)

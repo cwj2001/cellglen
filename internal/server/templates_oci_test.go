@@ -29,6 +29,20 @@ func (r *countingImageResolver) ResolveManifestDigest(_ context.Context, image, 
 	return image + "@" + digest, digest, nil
 }
 
+func TestOCIPullCannotTakeManagedTemplateAlias(t *testing.T) {
+	f := newOnlineTemplateController(t, &templatebuild.Config{Enabled: true, Builder: templatebuild.FakeBuilder{}}, 1)
+	f.app.cfg.OCIImageResolver = templatebuild.DigestImageResolver{}
+	build := f.request(f.public, "POST", "/v3/templates", `{"templateID":"runtime","alias":"py","image":"python"}`, nil, 202)
+	awaitOnlineTemplate(t, f, build, "ready")
+	image := "alpine@sha256:" + strings.Repeat("a", 64)
+	pulled := f.request(f.public, "POST", "/v3/templates/pull", `{"image":"`+image+`"}`, nil, 202)
+	awaitOnlineTemplate(t, f, pulled, "ready")
+	f.request(f.public, "POST", "/v3/templates/pull", `{"image":"`+image+`","alias":"py"}`, nil, 409)
+	if got := f.request(f.public, "GET", "/templates/aliases/py", "", nil, 200); got["templateID"] != "runtime" {
+		t.Fatalf("alias changed after rejected pull: %v", got)
+	}
+}
+
 func TestOCITemplatePullAndImageCreateSingleflight(t *testing.T) {
 	t.Run("pull-and-create", func(t *testing.T) {
 		var builds atomic.Int32

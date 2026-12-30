@@ -503,7 +503,64 @@ func TestHelperDaemonPreDialRetryPolicy(t *testing.T) {
 	}
 }
 
+func TestHelperDaemonRedialsAcrossShutdown(t *testing.T) {
+	client, _ := newUnixConnPair(t)
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		setHelperDaemonDialContextForTest(t, func(context.Context, string, string) (net.Conn, error) {
+			if time.Since(start) <= 15*time.Second {
+				return nil, unix.ENOENT
+			}
+			return client, nil
+		})
+		if conn, err := dialHelperDaemon(t.Context(), "/helper.sock", true, true); err != nil || conn != client {
+			t.Fatalf("gave up before daemon restart at %s: %v", time.Since(start), err)
+		}
+	})
+}
+
+func TestHelperDaemonMutatingDeadlines(t *testing.T) {
+	setDaemonExpectedUIDForTest(t, uint32(os.Geteuid()))
+	write, read := helperDaemonMutatingWriteTimeout, helperDaemonMutatingReadTimeout
+	t.Cleanup(func() { helperDaemonMutatingWriteTimeout, helperDaemonMutatingReadTimeout = write, read })
+	helperDaemonMutatingWriteTimeout, helperDaemonMutatingReadTimeout = 20*time.Millisecond, 20*time.Millisecond
+	for _, phase := range []string{"send", "read"} {
+		t.Run(phase, func(t *testing.T) {
+			client, peer := newUnixConnPair(t)
+			t.Setenv(HelperDaemonSocketEnv, client.RemoteAddr().String())
+			setHelperDaemonDialContextForTest(t, func(context.Context, string, string) (net.Conn, error) {
+				return client, nil
+			})
+			var input []byte
+			if phase == "send" {
+				if err := client.SetWriteBuffer(4096); err != nil {
+					t.Fatal(err)
+				}
+				input = make([]byte, NetworkInputLimit)
+			}
+			guard := time.AfterFunc(3*time.Second, func() { peer.Close() })
+			defer guard.Stop()
+			_, used, sent, err := callHelperDaemon(t.Context(), "/helper", "net-up", nil, input, true)
+			if !used || !sent || !errors.Is(err, os.ErrDeadlineExceeded) || !strings.HasPrefix(err.Error(), phase) {
+				t.Fatalf("stalled %s: used=%t dispatched=%t err=%v", phase, used, sent, err)
+			}
+		})
+	}
+	// Even an expired default read budget must not shorten a longer operation.
+	helperDaemonMutatingReadTimeout = -time.Second
+	path, _ := startMockHelperDaemon(t, func(HelperRPCRequest, []byte) mockRPCResult {
+		return mockRPCResult{resp: HelperRPCResponse{OK: true}}
+	})
+	t.Setenv(HelperDaemonSocketEnv, path)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if _, _, _, err := callHelperDaemon(ctx, "/helper", "net-up", nil, nil, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHelperDaemonPreDialDeadlinesAreIndependent(t *testing.T) {
+	setHelperDaemonRestartRetryWindowForTest(t, 4*time.Second)
 	const helper = "/usr/local/bin/vmm-helper"
 	const ms = time.Millisecond
 	path := filepath.Join(shortSocketDir(t), "d.sock")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/nodeagent"
@@ -148,15 +149,23 @@ func (s *Server) catchUpManagedTemplates(ctx context.Context, metadata templateN
 
 // Every RPC is pinned to this installed owner and cannot outlive its route.
 // This same gate also serializes explicit build and delete RPCs on this server.
-func (d *executionRouter) lockTemplateNode(ctx context.Context, n *executionNode) (context.Context, func(), error) {
+func (d *executionRouter) lockTemplateNode(ctx context.Context, n *executionNode, boundedWait bool) (context.Context, func(), error) {
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(n.routeCtx, cancel)
+	wait := ctx
+	if boundedWait {
+		// A replay worker must not queue behind an earlier slow download.
+		// Once admitted, each RPC gets its own budget on the live route.
+		var stopWait context.CancelFunc
+		wait, stopWait = context.WithTimeout(ctx, observationTimeout)
+		defer stopWait()
+	}
 	select {
 	case n.templateMutation <- struct{}{}:
-	case <-ctx.Done():
+	case <-wait.Done():
 		stop()
 		cancel()
-		return nil, nil, ctx.Err()
+		return nil, nil, wait.Err()
 	}
 	unlock := func() {
 		<-n.templateMutation
@@ -180,14 +189,7 @@ func (d *executionRouter) templateNodeAvailable(n *executionNode) error {
 }
 
 func (s *sandboxGateway) catchUpTemplateNode(ctx context.Context, metadata templateNodeWorkStore, job templateCatchupJob, replay bool) error {
-	if replay {
-		// Do not leave a replay worker waiting behind a slow download from a
-		// previous connection. Other newly observed owners still need checks.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, observationTimeout)
-		defer cancel()
-	}
-	ctx, unlock, err := s.router.lockTemplateNode(ctx, job.node)
+	ctx, unlock, err := s.router.lockTemplateNode(ctx, job.node, replay)
 	if err != nil {
 		return err
 	}
@@ -265,42 +267,64 @@ func (s *sandboxGateway) syncManagedTemplatesToNode(ctx context.Context, metadat
 	return syncErr
 }
 
-const templateSyncTimeout = 10 * time.Minute
+const (
+	templateSyncTimeout            = 10 * time.Minute
+	templateRemovalReplayBatchSize = 16
+)
+
+func (s *sandboxGateway) acknowledgeTemplateRemovals(ctx context.Context, metadata templateNodeWorkStore, n *executionNode, removed []templatebuild.TemplateRemoval) error {
+	if len(removed) == 0 {
+		return nil
+	}
+	if err := s.router.templateNodeAvailable(n); err != nil {
+		return err
+	}
+	if err := s.refreshNodeCatalog(ctx, n, nil); err != nil {
+		return err
+	}
+	for _, item := range removed {
+		if err := s.router.templateNodeAvailable(n); err != nil {
+			return err
+		}
+		ack, cancel := context.WithTimeout(ctx, observationTimeout)
+		err := metadata.AcknowledgeTemplateRemoval(ack, n.config.ID, item)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // Clear the node-wide gate only after durable replay and a fresh catalog.
 // Syncs of active templates run after the gate opens, so a large transfer or
 // a broken bundle cannot block placement of unrelated, already ready templates.
 func (s *sandboxGateway) replayManagedTemplateRemovals(ctx context.Context, metadata templateNodeWorkStore, job templateCatchupJob) error {
 	n := job.node
-	ctx, cancel := context.WithTimeout(ctx, observationTimeout)
-	defer cancel()
-	pending, err := metadata.PendingTemplateRemovals(ctx, n.config.ID)
+	read, cancel := context.WithTimeout(ctx, observationTimeout)
+	pending, err := metadata.PendingTemplateRemovals(read, n.config.ID)
+	cancel()
 	if err != nil {
 		return err
 	}
-	if len(pending) > 0 {
-		service, ok := n.service.(nodeagent.TemplateBuildRemovalService)
-		if !ok {
-			return errors.New("node does not support safe template removal replay")
-		}
-		for _, item := range pending {
+	service, ok := n.service.(nodeagent.TemplateBuildRemovalService)
+	if len(pending) > 0 && !ok {
+		return errors.New("node does not support safe template removal replay")
+	}
+	for batch := range slices.Chunk(pending, templateRemovalReplayBatchSize) {
+		for i, item := range batch {
 			if err := s.router.templateNodeAvailable(n); err != nil {
 				return err
 			}
-			if err := service.RemoveTemplateBuild(ctx, item.TemplateID, item.BuildID); err != nil {
-				return err
+			call, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := service.RemoveTemplateBuild(call, item.TemplateID, item.BuildID)
+			cancel()
+			if err != nil {
+				return errors.Join(err, s.acknowledgeTemplateRemovals(ctx, metadata, n, batch[:i]))
 			}
 		}
-		if err := s.refreshNodeCatalog(ctx, n, nil); err != nil {
+		if err := s.acknowledgeTemplateRemovals(ctx, metadata, n, batch); err != nil {
 			return err
-		}
-		if err := s.router.templateNodeAvailable(n); err != nil {
-			return err
-		}
-		for _, item := range pending {
-			if err := metadata.AcknowledgeTemplateRemoval(ctx, n.config.ID, item); err != nil {
-				return err
-			}
 		}
 	}
 	d := s.router

@@ -1943,25 +1943,35 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 	case "refresh":
 		err = a.engine.SyncCredentials(run, i, storage)
 	case "remove":
-		abort := op.unexpectedExit != nil || op.writeRemovalAdmission != nil
+		abort := op.writeRemovalAdmission != nil
 		if a.volumeSummary(i.ID).bound {
-			quiesce := phase == "ready"
-			if !quiesce && phase == "suspension-pending" {
-				if r, err := a.suspensionContext(run, i.ID); err == nil && r.Stage == "restored" {
-					if live, err := a.engine.IsRunning(run, i); err == nil && live {
-						quiesce = true
+			if abort {
+				a.latchVolumeAbort(i.ID)
+			} else {
+				var prepared bool
+				if op.unexpectedExit == nil {
+					quiesce := phase == "ready"
+					if phase == "suspension-pending" {
+						if r, err := a.suspensionContext(run, i.ID); err == nil && r.Stage == "restored" {
+							if live, err := a.engine.IsRunning(run, i); err == nil && live {
+								quiesce = true
+							}
+						}
+					}
+					prepared = phase == "hibernated" || phase == "remote-hibernated" || quiesce && a.quiesceSandboxVolumes(run, i, true)
+					if phase == "paused" {
+						witness, ok := a.engine.(interface {
+							residentVolumeSyncWitness
+							ProveResidentPaused(context.Context, core.Instance) error
+						})
+						prepared = ok && witness.ProveResidentPaused(run, i) == nil && witness.ResidentVolumesSynced(i)
 					}
 				}
-			}
-			if quiesce && !abort {
-				a.quiesceSandboxVolumes(run, i, true)
-			}
-			// A normal removal can retry both kill and publication. After a
-			// restart, 'removing' alone proves no prior guest quiescence unless
-			// the binding already recorded detached/pending publication state.
-			if !abort {
 				set, unlock := a.lockVolumes(i.ID)
-				if stableSuspensionPhase(phase) || quiesce || phase == "removing" && set.removePrepared {
+				// 'Removing' alone cannot prove quiescence after restart.
+				// An unexpected exit leaves only independently detached or
+				// already prepared bindings safe to publish.
+				if prepared || op.unexpectedExit == nil && phase == "removing" && set.removePrepared {
 					set.removePrepared = true
 				} else {
 					for n := range set.bindings {
@@ -1972,8 +1982,6 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 					}
 				}
 				unlock()
-			} else {
-				a.latchVolumeAbort(i.ID)
 			}
 		}
 		err = a.engine.Remove(run, i)
@@ -2083,6 +2091,8 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			if a.releaseSandboxVolumes(run, i.ID, false, !out.NativeStarted) != nil {
 				out.CleanupConfirmed, out.Pending = false, true
 			}
+		} else if !dispatched && !adoptedVolumes && a.volumeSummary(i.ID).bound {
+			out.CleanupConfirmed, out.Pending = false, true
 		}
 	}
 	if starting && dispatched && a.selfFenced.Load() && !out.CustodyUnknown {

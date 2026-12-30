@@ -621,7 +621,12 @@ func TestRefreshImmutableMultipart(t *testing.T) {
 	}
 	// Select multipart copy; the SDK's HEAD still sizes parts from the small fixture.
 	info.Size = 5<<30 + 1
-	if err := s.refreshImmutable(t.Context(), key, info); err != nil {
+	held, release, err := s.blobLease(t.Context(), key, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if err := s.copyImmutable(held, key, info); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()

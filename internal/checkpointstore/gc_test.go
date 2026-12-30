@@ -620,7 +620,7 @@ func TestCompanionSweepFencesConcurrentRefresh(t *testing.T) {
 					return nil
 				}
 				if mode == "busy" {
-					_, release, err = publisher.companionLease(ctx, key)
+					_, release, err = publisher.blobLease(ctx, key, 0)
 					return err
 				}
 				if err := publisher.VerifyRangeMeta(ctx, sha, ref); err != nil {

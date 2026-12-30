@@ -895,7 +895,7 @@ func TestAsyncTerminalReplaySurvivesControllerWindow(t *testing.T) {
 	if _, err := h.client.Create(ctx, q); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("retired operation admitted again during controller replay: %v", err)
 	}
-	setWallTime(h.agent, now.Add(16*time.Minute))
+	setWallTime(h.agent, now.Add(h.agent.terminalRetentionWindow()+time.Minute))
 	h.agent.pruneTerminalEntities()
 	var count int
 	mustOK(t, h.agent.journal.db.QueryRow("SELECT count(*) FROM operations WHERE sid=?", i.ID).Scan(&count))

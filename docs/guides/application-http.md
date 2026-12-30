@@ -50,6 +50,7 @@ Enable `allowScopedPortCookie` on the controller or standalone gateway serving y
 - For a browser link, `GET /_cellglen/auth?token=<encoded-token>&next=/preview` returns `303` to a local path (default `/`). Redact query strings in ingress and access logs; URLs can also persist in browser history. Bootstrap replies use `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
 - The node verifies the live lease, sandbox and port without contacting the guest. The host-only `__Host-cellglen_port_token` cookie uses `HttpOnly; Secure; Path=/; SameSite=Lax`. For cross-site iframes use `scopedPortCookieSameSite: none` with TLS. Browser third-party cookie restrictions may still apply.
 - Subsequent requests use the cookie only when `X-Access-Token` is absent. Its authority ends with the scoped token or sandbox lease. The gateway removes the platform cookie before forwarding and leaves application cookies intact.
+- For cookie-authenticated methods other than `GET`, `HEAD`, and `OPTIONS`, `Origin` must match the public scheme, host and port. If `Origin` is absent, send `Sec-Fetch-Site: same-origin` or `none`. A sibling sandbox is not the same origin.
 
 ## Example request
 

@@ -69,9 +69,9 @@ func (f *Firecracker) ConfigureMemBackend() {
 
 func (c Config) validateRuntimeConfig() error {
 	switch c.MemBackend {
-	case "", "file", "uffd", "auto":
+	case "", "file", "uffd", "auto", "hybrid":
 	default:
-		return errors.New("worker.memBackend must be file, uffd or auto")
+		return errors.New("worker.memBackend must be file, uffd, auto or hybrid")
 	}
 	return firecracker.ValidateHelperSocket(c.HelperSocket)
 }

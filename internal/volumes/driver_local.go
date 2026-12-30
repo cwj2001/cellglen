@@ -9,11 +9,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+const localDeletingPrefix = ".deleting-"
 
 type LocalDriverConfig struct {
 	RootDir       string
@@ -76,13 +79,13 @@ func NewLocalDriver(cfg LocalDriverConfig) (*LocalDriver, error) {
 	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX); err != nil {
 		return nil, err
 	}
-	if err := d.scanQuota(dir); err != nil {
+	if err := d.scanQuota(dir, true); err != nil {
 		return nil, err
 	}
 	return d, nil
 }
 
-func (d *LocalDriver) scanQuota(parent *os.File) error {
+func (d *LocalDriver) scanQuota(parent *os.File, recoverDeletes bool) error {
 	// Provision scans the same pinned directory at reservation and publication.
 	if _, err := parent.Seek(0, io.SeekStart); err != nil {
 		return err
@@ -93,14 +96,28 @@ func (d *LocalDriver) scanQuota(parent *os.File) error {
 	}
 	var used int64
 	for _, entry := range entries {
-		if ValidateVolumeID(entry.Name()) != nil {
-			continue // unpublished temporary directories have a leading dot
+		name := entry.Name()
+		if ValidateVolumeID(name) != nil {
+			// A provision may still be formatting a .create-* directory
+			// outside the quota lock. Only reclaim directories hidden by Delete.
+			if recoverDeletes && entry.IsDir() && strings.HasPrefix(name, localDeletingPrefix) {
+				dir, err := openDirAt(parent, name, false)
+				if err != nil {
+					return err
+				}
+				err = removeVolumeDir(parent, dir, name)
+				dir.Close()
+				if err != nil {
+					return fmt.Errorf("finish deleting local volume %s: %w", name, err)
+				}
+			}
+			continue
 		}
-		dir, err := openDirAt(parent, entry.Name(), false)
+		dir, err := openDirAt(parent, name, false)
 		if err != nil {
 			return err
 		}
-		meta, err := readMeta(dir, entry.Name())
+		meta, err := readMeta(dir, name)
 		dir.Close()
 		if err != nil {
 			return err
@@ -125,7 +142,7 @@ func (d *LocalDriver) withQuota(ctx context.Context, parent *os.File, fn func() 
 		return err
 	}
 	if d.cfg.MaxTotalBytes > 0 {
-		if err := d.scanQuota(parent); err != nil {
+		if err := d.scanQuota(parent, false); err != nil {
 			return err
 		}
 	}
@@ -198,16 +215,29 @@ func finishCommit(dir *os.File) error {
 }
 
 func removeVolumeDir(parent, dir *os.File, name string) error {
+	parentFD := int(parent.Fd())
+	if !strings.HasPrefix(name, ".") {
+		hidden := localDeletingPrefix + rand.Text()
+		if err := unix.Renameat(parentFD, name, parentFD, hidden); err != nil {
+			return err
+		}
+		name = hidden
+		// A crash must not restore a visible directory with missing files.
+		if err := parent.Sync(); err != nil {
+			return err
+		}
+	}
 	entries, err := dir.ReadDir(-1)
 	if err != nil {
 		return err
 	}
+	dirFD := int(dir.Fd())
 	for _, e := range entries {
-		if err := unix.Unlinkat(int(dir.Fd()), e.Name(), 0); err != nil {
+		if err := unix.Unlinkat(dirFD, e.Name(), 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			return err
 		}
 	}
-	if err := unix.Unlinkat(int(parent.Fd()), name, unix.AT_REMOVEDIR); err != nil {
+	if err := unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
 		return err
 	}
 	return parent.Sync()

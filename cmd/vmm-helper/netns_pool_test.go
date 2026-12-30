@@ -73,16 +73,16 @@ func (f *fakeSlotNetwork) ops() *netOps {
 			}
 			return 7, f.ns[n], nil
 		},
-		createHostVeth: func(n int, host string) error {
+		createHostVeth: func(n int, host string) (slotNetCreation, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			if f.ns[n] != 0 || f.links[n] {
-				return os.ErrExist
+				return slotNetCreation{}, os.ErrExist
 			}
 			f.next++
 			f.ns[n], f.links[n] = f.next, true
 			f.events = append(f.events, fmt.Sprintf("create:%d", n))
-			return nil
+			return slotNetCreation{netns: true, veth: true}, nil
 		},
 		deleteNetns: func(n int) error {
 			f.mu.Lock()
@@ -215,7 +215,7 @@ func TestWarmPoolRefillAndDrain(t *testing.T) {
 		}
 		p.Close()
 		p.Close()
-		f.checkEvents(t, "delns:6", "dellink:6", "delns:7", "dellink:7")
+		checkWarmDrainEvents(t, f, []int{6, 7})
 		if !p.IsDrained() || p.Len() != 0 || f.ns[3] != 99 || !f.links[4] || f.ns[5] != 1 {
 			t.Fatal("drain crossed custody or left warm entries")
 		}
@@ -897,7 +897,7 @@ func TestDaemonWarmPoolReloadAndShutdown(t *testing.T) {
 		t.Fatal("new policy published before old pool drained")
 	}
 	h = populated()
-	f.checkEvents(t, "delns:1", "dellink:1", "delns:2", "dellink:2", "create:1", "baseline", "create:2", "baseline")
+	checkWarmDrainEvents(t, f, []int{1, 2}, "create:1", "baseline", "create:2", "baseline")
 
 	// Keep slot 3's async deletion pending through both types of eviction.
 	args := []string{"--id", "tenant", "--slot", "3"}
@@ -942,14 +942,17 @@ func TestDaemonWarmPoolReloadAndShutdown(t *testing.T) {
 }
 
 func TestBlankSlotFailureRemovesPartialNetwork(t *testing.T) {
-	for _, step := range []string{"batch", "baseline", "identity"} {
+	for _, step := range []string{"host configuration", "baseline", "identity"} {
 		t.Run(step, func(t *testing.T) {
 			h, f := slotNetworkFixture(t)
 			failed := errors.New(step)
 			switch step {
-			case "batch":
+			case "host configuration":
 				create := h.netOps.createHostVeth
-				h.netOps.createHostVeth = func(n int, host string) error { return errors.Join(create(n, host), failed) }
+				h.netOps.createHostVeth = func(n int, host string) (slotNetCreation, error) {
+					created, err := create(n, host)
+					return created, errors.Join(err, failed)
+				}
 			case "baseline":
 				h.netOps.setupBlankNS = func(int, string, string, int) error { return failed }
 			case "identity":

@@ -1224,7 +1224,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	}
 	var remote *RangeChunkUFFDBacking
 	var remoteAuthenticated bool
-	if memBackend == firecracker.MemBackendUffd {
+	if fcMemBackendCanPage(memBackend) {
 		if reader := TakeRemoteRangeReader(ctx); reader != nil {
 			if reader.LogicalSize() != uint64(i.MemoryMB)<<20 {
 				err = errors.Join(errors.New("remote UFFD memory size mismatch"), reader.Close())
@@ -1292,33 +1292,40 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			err = errors.New("cold restore requires a materialized rootfs")
 			return
 		}
-		if compact != nil {
-			if !compact.matches(d) || !d.matchesDisk(i.DiskSizeMB) {
-				err = errors.New("hibernation descriptor or disk size mismatch")
-				return
-			}
-			if cfg, ok := f.w.resources.DiskQuota(); ok && int64(compact.RootfsInodes) > cfg.MaxSandboxInodes {
-				err = errors.New("hibernated rootfs exceeds guest inode limit")
-				return
-			}
-			// A layered pager verifies memory on the exact inodes it pins.
-			layered := compact.ParentSnapshotID != "" && compact.usesUFFDOverlay(memBackend)
-			if err = compact.proveLocalPayloads(ctx, source, remote == nil && !layered); err != nil {
-				return
-			}
-			defer f.releaseTemplate(f.pinTemplateBase(compact.BaseSnapshotID))
-			base, err = compact.fcSnapshotBase.openForRestore(ctx, filepath.Join(filepath.Dir(source), compact.BaseSnapshotID), remote == nil)
+	}
+	if memBackend == firecracker.MemBackendHybrid {
+		if remote != nil || compact != nil && compact.usesUFFDOverlay(firecracker.MemBackendUffd) {
+			memBackend = firecracker.MemBackendUffd
+		} else {
+			memBackend = firecracker.MemBackendFile
+		}
+	}
+	if compact != nil {
+		if !compact.matches(d) || !d.matchesDisk(i.DiskSizeMB) {
+			err = errors.New("hibernation descriptor or disk size mismatch")
+			return
+		}
+		if cfg, ok := f.w.resources.DiskQuota(); ok && int64(compact.RootfsInodes) > cfg.MaxSandboxInodes {
+			err = errors.New("hibernated rootfs exceeds guest inode limit")
+			return
+		}
+		// A layered pager verifies memory on the exact inodes it pins.
+		layered := compact.ParentSnapshotID != "" && compact.usesUFFDOverlay(memBackend)
+		if err = compact.proveLocalPayloads(ctx, source, remote == nil && !layered); err != nil {
+			return
+		}
+		defer f.releaseTemplate(f.pinTemplateBase(compact.BaseSnapshotID))
+		base, err = compact.fcSnapshotBase.openForRestore(ctx, filepath.Join(filepath.Dir(source), compact.BaseSnapshotID), remote == nil)
+		if err != nil {
+			return
+		}
+		defer base.close()
+		if remote == nil && compact.usesUFFDOverlay(memBackend) {
+			overlay, err = fcOpenUFFDOverlay(ctx, source, compact, base)
 			if err != nil {
 				return
 			}
-			defer base.close()
-			if remote == nil && compact.usesUFFDOverlay(memBackend) {
-				overlay, err = fcOpenUFFDOverlay(ctx, source, compact, base)
-				if err != nil {
-					return
-				}
-				defer overlay.close()
-			}
+			defer overlay.close()
 		}
 	}
 	var verified firecracker.VerifiedRootfs
@@ -1554,7 +1561,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 		run, err = boot.Boot(ctx, i.ID, machine, disk, n, placement, bootArgs)
 	} else if memBackend == firecracker.MemBackendUffd {
-		run, terminated, err = f.restoreWithUFFD(ctx, i.ID, input, disk, n, placement, overlay, remote)
+		run, terminated, err = f.restoreWithUFFD(ctx, i.ID, input, disk, n, placement, snap == nil, overlay, remote)
 		remote = nil // restoreWithUFFD consumes the backing even on failure.
 	} else {
 		run, err = f.driver.Restore(ctx, i.ID, input, disk, n, placement)

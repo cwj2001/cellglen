@@ -755,7 +755,7 @@ func TestUFFDPrefetchAndInvalidation(t *testing.T) {
 	one := window / 2
 	events := []uffdMsg{uffdFault(one), uffdFault(0), uffdFault(pages - 1), uffdFault(one),
 		remove(UFFD_EVENT_REMOVE, one, one+1), uffdFault(one), remove(UFFD_EVENT_UNMAP, 0, 1), uffdFault(0)}
-	calls, stats, err := uffdRun(t, uffdOpen(t, mem), nil, events, nil)
+	calls, stats, err := uffdRun(t, uffdOpen(t, mem), nil, events, nil, WithUFFDPrefetchBytes(64<<10))
 	uffdMust(t, err)
 	uffdExpectCalls(t, calls, fmt.Sprintf("zero:%d+%d", one, window), fmt.Sprintf("zero:0+%d", one), fmt.Sprintf("zero:%d+1", pages-1),
 		fmt.Sprintf("wake:%d+1", one), fmt.Sprintf("zero:%d+1", one), "zero:0+1")

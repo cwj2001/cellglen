@@ -69,12 +69,13 @@ func nft(script string) error {
 // netOps replaces privileged network operations in unprivileged tests. The
 // surrounding locking, custody checks and policy compilation are unchanged.
 type netOps struct {
+	orphanSweep         *orphanNetSweep
 	netnsExists         func(int) (bool, error)
 	vethExists          func(int) (bool, error)
 	netnsIdentity       func(int) (uint64, uint64, error)
 	deleteNetns         func(int) error
 	deleteVeth          func(int) error
-	createHostVeth      func(n int, host string) error
+	createHostVeth      func(n int, host string) (slotNetCreation, error)
 	configureHostIPv6   func(int) error
 	setupBlankNS        func(n int, host, peer string, vmUID int) error
 	configureSlotNS     func(n int, warm bool, host, peer string, vmUID int, ipv6 bool, plan egress.RulesetPlan, nat namespaceNATIR) error
@@ -234,20 +235,50 @@ func (h *authority) deleteSlotVeth(n int, native bool) error {
 	})
 }
 
-func (h *authority) createHostVeth(n int, host string) error {
-	if h.netOps != nil && h.netOps.createHostVeth != nil {
-		return h.withHostIFLock(unix.LOCK_EX, func() error { return h.netOps.createHostVeth(n, host) })
-	}
+type slotNetCreation struct {
+	netns, veth bool
+}
+
+func (h *authority) createHostVeth(n int, host string) (err error) {
 	native, err := useNetlinkBackend(netBackendEnv, h.config.NetBackend)
 	if err != nil {
 		return err
 	}
+	var created slotNetCreation
+	// Only successful exclusive creates establish custody. Roll back after
+	// releasing the creation's IF lock; veth deletion takes that lock again.
+	defer func() {
+		if err != nil {
+			if created.netns {
+				err = errors.Join(err, h.detachSlotNS(n, native))
+			}
+			if created.veth {
+				err = errors.Join(err, h.deleteSlotVeth(n, native))
+			}
+		}
+	}()
+	if h.netOps != nil && h.netOps.createHostVeth != nil {
+		return h.withHostIFLock(unix.LOCK_EX, func() error {
+			var err error
+			created, err = h.netOps.createHostVeth(n, host)
+			return err
+		})
+	}
 	if native {
-		return h.createHostVethNative(n, host)
+		created, err = h.createHostVethNative(n, host)
+		return err
 	}
 	return h.withHostIFLock(unix.LOCK_EX, func() error {
 		ns, link := namespace(n), veth(n)
-		return ipBatch(fmt.Sprintf("netns add %s\nlink add %s type veth peer name uplink netns %s\naddr add %s/31 dev %s\nlink set %s up\n", ns, link, ns, host, link, link))
+		if err := run("ip", "netns", "add", ns); err != nil {
+			return err
+		}
+		created.netns = true
+		if err := run("ip", "link", "add", link, "type", "veth", "peer", "name", "uplink", "netns", ns); err != nil {
+			return err
+		}
+		created.veth = true
+		return ipBatch(fmt.Sprintf("addr add %s/31 dev %s\nlink set %s up\n", host, link, link))
 	})
 }
 
@@ -314,15 +345,14 @@ func (h *authority) createBlankSlotNet(n int) (dev, ino uint64, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	// Link setup can fail partway through creating the pair.
+	if err = h.createHostVeth(n, host); err != nil {
+		return 0, 0, err
+	}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, h.destroySlotNet(n))
 		}
 	}()
-	if err = h.createHostVeth(n, host); err != nil {
-		return 0, 0, err
-	}
 	if err = h.setupBlankNS(n, host, peer, vmUID); err != nil {
 		return 0, 0, err
 	}
@@ -617,10 +647,26 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 		} else if present {
 			return errors.New("veth already exists outside helper custody")
 		}
+		if err := h.createHostVeth(n, host); err != nil {
+			return err
+		}
+		dev, ino, err := h.netnsIdentity(n)
+		if err == nil && ino == 0 {
+			err = errors.New("network namespace identity unavailable")
+		}
+		if err != nil {
+			return errors.Join(err, h.destroySlotNet(n))
+		}
+		s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode = dev, ino
 	}
 	if err = h.reserveSlot(s); err != nil {
-		if useWarm {
-			return errors.Join(err, h.destroySlotNet(n))
+		if cleanupErr := h.destroySlotNet(n); cleanupErr != nil {
+			return errors.Join(err, cleanupErr)
+		}
+		// A directory sync can fail after reserveSlot published the record.
+		// Remove only this attempt's record, never another reservation.
+		if reserved, loadErr := h.loadSlot(n, nil); loadErr == nil && reserved.Receipt.Birth == s.Receipt.Birth {
+			err = errors.Join(err, h.unlinkSlotState(n), h.syncSlotDir())
 		}
 		return err
 	}
@@ -631,18 +677,6 @@ func (h *authority) up(id string, n int, published []uint16, input firecracker.N
 			}
 		}
 	}()
-	if !useWarm {
-		if err = h.createHostVeth(n, host); err != nil {
-			return err
-		}
-		s.Receipt.NamespaceDevice, s.Receipt.NamespaceInode, err = h.netnsIdentity(n)
-		if err != nil {
-			return err
-		}
-		if err = h.save(s); err != nil {
-			return err
-		}
-	}
 	if input.Policy.IPv6 {
 		if err = h.configureHostIPv6(n); err != nil {
 			return err

@@ -277,12 +277,29 @@ func inspectValidated(r *http.Request, escapedPath string, opts InspectOptions, 
 			}
 		}
 	}
+	if !relay && req.CookieToken && !allowPortCookieOrigin(r) {
+		return ValidatedRequest{}, &Error{http.StatusForbidden, "sandbox authentication cookie requires a same-origin request"}
+	}
 	req, err := inspect(r, req, escapedPath, opts, hasToken, relay)
 	if err == nil && (req.BootstrapPortCookie || req.CookieToken) &&
 		opts.ScopedPortCookieSameSite == "none" && (opts.ScopedPortCookieInsecure || r.TLS == nil) {
 		return ValidatedRequest{}, &Error{http.StatusForbidden, "sandbox authentication cookie requires secure TLS"}
 	}
 	return ValidatedRequest{req: req, verified: err == nil}, err
+}
+
+// Compare with the public authority before the gateway rewrites the relay host.
+func allowPortCookieOrigin(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	if origin, present := strictHeader(r.Header, "Origin"); present {
+		return origin != "" && !connectionHasToken(r.Header, "Origin") &&
+			ValidateWebSocketOriginWithDomain(origin, nil, r.Host, "", ingressScheme(r)) == nil
+	}
+	site, _ := strictHeader(r.Header, "Sec-Fetch-Site")
+	return site == "same-origin" || site == "none"
 }
 
 // InspectWithTarget uses the transport's pinned selectors instead of headers.

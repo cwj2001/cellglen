@@ -90,6 +90,34 @@ func TestPageCacheWriter(t *testing.T) {
 	}
 }
 
+func TestPageCacheWriterMinDropBytes(t *testing.T) {
+	page := make([]byte, os.Getpagesize())
+	limit := int64(3 * len(page))
+	for _, reach := range []bool{false, true} {
+		f := pageCacheFile(t)
+		pageCacheWrite(t, f, page) // The starting offset doesn't count toward the limit.
+		w, err := NewPageCacheDropWriter(f, PageCacheIsolatorOptions{ChunkBytes: int64(len(page)), MinDropBytes: limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pageCacheWrite(t, w, page)
+		pageCacheWrite(t, w, page)
+		if st := w.Stats(); st.FlushCalls != 0 || st.DropCalls != 0 {
+			t.Fatalf("submitted hints before threshold: %+v", st)
+		}
+		if reach {
+			pageCacheWrite(t, w, page)
+		}
+		st := pageCacheClose(t, w)
+		if !reach && (st.FlushCalls != 0 || st.DropCalls != 0) {
+			t.Fatalf("dropped short stream at finish: %+v", st)
+		}
+		if reach && pageCacheSupported(t, st) && (st.BytesFlushed != limit || st.BytesDropped != limit) {
+			t.Fatalf("skipped the deferred prefix: %+v", st)
+		}
+	}
+}
+
 func TestPageCacheShortWriteback(t *testing.T) {
 	w, err := NewPageCacheDropWriter(pageCacheFile(t), PageCacheIsolatorOptions{})
 	if err != nil {

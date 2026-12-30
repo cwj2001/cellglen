@@ -501,7 +501,7 @@
         "helper": { "$ref": "#/definitions/absolutePath" },
         "templateDir": { "$ref": "#/definitions/optionalAbsolutePath" },
         "baseStoreDir": { "$ref": "#/definitions/optionalAbsolutePath" },
-        "memBackend": { "enum": ["auto", "file", "uffd"] },
+        "memBackend": { "enum": ["auto", "file", "uffd", "hybrid"] },
         "sharedMemfd": { "enum": ["", "off", "auto", "on"], "description": "Retired; the chart accepts only empty or off during upgrade." },
         "uffdHotset": { "type": ["boolean", "null"] },
         "sharedFS": { "$ref": "#/definitions/sharedFS" },

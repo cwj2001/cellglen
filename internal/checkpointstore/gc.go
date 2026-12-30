@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"log/slog"
 	"math"
+	randv2 "math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -95,8 +96,8 @@ func (s *Store) readGCPin(ctx context.Context, p gcPinRef) (storedPin, error) {
 }
 
 type gcNodePin struct {
-	key, nodeID string
-	primary     gcPinRef
+	key, nodeID, etag string
+	primary           gcPinRef
 }
 
 type gcSweep struct {
@@ -319,13 +320,31 @@ func (s *Store) releaseGCLease(ctx context.Context, key string, now func() time.
 }
 
 // A self-copy can preserve the ETag. Serialize the final freshness check and
-// deletion against stale companion copies across nodes, not just Store handles.
-// Reuse the collector's conditional lease protocol with a bounded key space;
-// a busy shard delays reclamation, never a demand read or a new object PUT.
-func (s *Store) companionLease(ctx context.Context, key string) (context.Context, func(), error) {
-	shard := key[len(key)-2:] // validated archive SHA-256
-	leaseKey := s.key("gc", "range-"+shard+".json")
+// deletion against refreshes across nodes, not just Store handles.
+func (s *Store) blobLease(ctx context.Context, key string, wait time.Duration) (context.Context, func(), error) {
+	shard := key[len(key)-2:]                       // validated SHA-256 suffix
+	leaseKey := s.key("gc", "range-"+shard+".json") // shared with v0.9.2 range writers
 	lease, _, err := s.acquireGCLease(ctx, leaseKey, time.Now, DefaultGCLeaseDuration)
+	if err == ErrGCLeaseHeld && wait > 0 {
+		// Bound contention separately from the operations under the acquired lease.
+		retryCtx, cancel := context.WithTimeout(ctx, wait)
+		defer cancel()
+		const initial, ceiling = 50 * time.Millisecond, 500 * time.Millisecond
+		for delay := initial; err == ErrGCLeaseHeld; delay = min(2*delay, ceiling) {
+			low, high := max(initial, delay-delay/4), min(ceiling, delay+delay/4)
+			select {
+			case <-retryCtx.Done():
+			case <-time.After(low + randv2.N(high-low+1)):
+				lease, _, err = s.acquireGCLease(retryCtx, leaseKey, time.Now, DefaultGCLeaseDuration)
+			}
+			if err != nil && retryCtx.Err() != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+				return nil, nil, ErrGCLeaseHeld
+			}
+		}
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -566,7 +585,7 @@ func (s *Store) findOrphanedNodePins(ctx context.Context, primaries map[gcPinRef
 			owners = append(owners, ownership{ref: ref})
 			primaries[ref] = len(owners)
 		}
-		candidates = append(candidates, gcNodePin{key: obj.Key, nodeID: node, primary: ref})
+		candidates = append(candidates, gcNodePin{key: obj.Key, nodeID: node, etag: obj.ETag, primary: ref})
 	}
 	if err := gcReadPool(ctx, len(owners), workers, func(ctx context.Context, i int) error {
 		owner := &owners[i]
@@ -677,11 +696,11 @@ func (s *Store) findStaleUploads(ctx context.Context, cutoff time.Time, report *
 	}
 }
 
-func (s *Store) sweepCompanion(ctx context.Context, key string, seen minio.ObjectInfo, cutoff time.Time, checkLease func() error) (bool, error) {
+func (s *Store) sweepBlob(ctx context.Context, key string, seen minio.ObjectInfo, cutoff time.Time, checkLease func() error) (bool, error) {
 	if err := checkLease(); err != nil {
 		return false, err
 	}
-	held, release, err := s.companionLease(ctx, key)
+	held, release, err := s.blobLease(ctx, key, 0)
 	if err == ErrGCLeaseHeld {
 		return false, nil // concurrent refresh
 	}
@@ -732,6 +751,21 @@ func (s *Store) sweepGC(ctx context.Context, plan gcSweep, report *GCReport, che
 		if err := checkLease(); err != nil {
 			return err
 		}
+		if !validETag(pin.etag) {
+			continue
+		}
+		// DELETE can report success for missing objects. Skip indexes that
+		// already disappeared or changed since mark, retaining the listed ETag.
+		info, err := s.client.StatObject(ctx, s.config.Bucket, pin.key, minio.StatObjectOptions{})
+		if err != nil {
+			if err = safeError(ctx, err); err == ErrNotFound {
+				continue
+			}
+			return err
+		}
+		if info.ETag != pin.etag {
+			continue
+		}
 		// The primary may have been repinned on this node since mark.
 		current, err := s.readGCPin(ctx, pin.primary)
 		if err == ErrCorrupt {
@@ -742,22 +776,28 @@ func (s *Store) sweepGC(ctx context.Context, plan gcSweep, report *GCReport, che
 			return err
 		}
 		if err == ErrNotFound || current.NodeID != pin.nodeID {
-			if _, err := remove(pin.key, &report.DeletedNodePins); err != nil {
+			if err := checkLease(); err != nil {
 				return err
+			}
+			removed, err := s.removeLifecycleObjectIfMatch(ctx, pin.key, pin.etag)
+			if err != nil {
+				return err
+			}
+			if removed {
+				report.DeletedNodePins++
 			}
 		}
 	}
 	cutoff := report.ScannedAt.Add(-report.GracePeriod)
 	for _, group := range []struct {
-		blobs     []gcBlob
-		count     *int
-		companion bool
+		blobs []gcBlob
+		count *int
 	}{
-		{plan.archives, &report.DeletedArchives, false},
-		{plan.specs, &report.DeletedSpecs, false},
-		{plan.rangeChunks, &report.DeletedRangeChunks, true},
-		{plan.rangeChunksV2, &report.DeletedRangeChunks, true},
-		{plan.rangeMeta, &report.DeletedRangeMeta, true},
+		{plan.archives, &report.DeletedArchives},
+		{plan.specs, &report.DeletedSpecs},
+		{plan.rangeChunks, &report.DeletedRangeChunks},
+		{plan.rangeChunksV2, &report.DeletedRangeChunks},
+		{plan.rangeMeta, &report.DeletedRangeMeta},
 	} {
 		for _, blob := range group.blobs {
 			if err := checkLease(); err != nil {
@@ -778,19 +818,12 @@ func (s *Store) sweepGC(ctx context.Context, plan gcSweep, report *GCReport, che
 			if !info.LastModified.Before(cutoff) {
 				continue
 			}
-			var removed bool
-			if group.companion {
-				removed, err = s.sweepCompanion(ctx, blob.key, info, cutoff, checkLease)
-				if removed {
-					(*group.count)++
-				}
-			} else {
-				removed, err = remove(blob.key, group.count)
-			}
+			removed, err := s.sweepBlob(ctx, blob.key, info, cutoff, checkLease)
 			if err != nil {
 				return err
 			}
 			if removed {
+				(*group.count)++
 				report.ReclaimedBytes += blob.size
 			}
 		}

@@ -218,7 +218,7 @@ type endpointTransport struct {
 }
 
 // minio-go v7.0.90 has no If-Match field on RemoveObjectOptions. Carry the
-// observed version only to the collector's DELETE on the pinned transport.
+// observed version only to the conditional DELETE on the pinned transport.
 type gcDeleteETag struct{}
 
 func (t endpointTransport) RoundTrip(req *http.Request) (*http.Response, error) {

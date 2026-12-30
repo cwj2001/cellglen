@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/signal"
@@ -22,14 +23,16 @@ import (
 )
 
 const (
-	daemonMaxConcurrentRPCs  = 256
-	daemonMaxConcurrentDNS   = 64
-	daemonMaxConcurrentStats = 16
-	daemonMaxConcurrentPings = 16
-	daemonPingTimeout        = 2 * time.Second
-	daemonReadTimeout        = 15 * time.Second
-	daemonWriteTimeout       = 15 * time.Second
-	daemonShutdownTimeout    = 15 * time.Second
+	daemonMaxConcurrentRPCs    = 256
+	daemonMaxConcurrentDNS     = 64
+	daemonMaxConcurrentStats   = 16
+	daemonMaxConcurrentPings   = 16
+	daemonMaxConcurrentRejects = 16
+	daemonRejectTimeout        = 50 * time.Millisecond
+	daemonPingTimeout          = 2 * time.Second
+	daemonReadTimeout          = 15 * time.Second
+	daemonWriteTimeout         = 15 * time.Second
+	daemonShutdownTimeout      = 15 * time.Second
 )
 
 var errDaemonBusy = errors.New("helper daemon busy")
@@ -118,20 +121,22 @@ type daemonServer struct {
 	verifyPeer      func(cred unix.Ucred, cfg firecracker.JailConfig) error
 	chownSocket     func(path string, uid, gid int) error
 
-	mu      sync.Mutex
-	cached  *cachedAuthority
-	sockGID int
+	mu                 sync.Mutex
+	cached             *cachedAuthority
+	sockGID            int
+	deferWarmPoolStart bool
 
 	sockDev uint64
 	sockIno uint64
 
-	readSem  chan struct{} // bounds non-root workers reading requests
-	waitSem  chan struct{} // bounds lifecycle workers waiting for sem
-	sem      chan struct{}
-	dnsSem   chan struct{}
-	statsSem chan struct{}
-	pingSem  chan struct{} // independent budget for root probes
-	wg       sync.WaitGroup
+	readSem   chan struct{} // bounds non-root workers reading requests
+	rejectSem chan struct{} // bounds overflow workers draining requests
+	waitSem   chan struct{} // bounds lifecycle workers waiting for sem
+	sem       chan struct{}
+	dnsSem    chan struct{}
+	statsSem  chan struct{}
+	pingSem   chan struct{} // independent budget for root probes
+	wg        sync.WaitGroup
 }
 
 func defaultDaemonVerifyPeer(cred unix.Ucred, cfg firecracker.JailConfig) error {
@@ -154,6 +159,7 @@ func newDaemonServer(socketPath, policyPath string, reaper *pidfdReaper) *daemon
 		verifyPeer:      defaultDaemonVerifyPeer,
 		chownSocket:     os.Chown,
 		readSem:         make(chan struct{}, daemonMaxConcurrentRPCs+daemonMaxConcurrentDNS+daemonMaxConcurrentStats),
+		rejectSem:       make(chan struct{}, daemonMaxConcurrentRejects),
 		waitSem:         make(chan struct{}, daemonMaxConcurrentRPCs),
 		sem:             make(chan struct{}, daemonMaxConcurrentRPCs),
 		dnsSem:          make(chan struct{}, daemonMaxConcurrentDNS),
@@ -327,12 +333,15 @@ func (d *daemonServer) acquireAuthority() (*cachedAuthority, error) {
 			old.retired = true
 		}
 	}
+	startPool := !d.deferWarmPoolStart
 	d.mu.Unlock()
 
 	if toClose != nil {
 		toClose.close()
 	}
-	newPool.Start()
+	if startPool {
+		newPool.Start()
+	}
 	if updateSocketGID > 0 && d.chownSocket != nil && d.socketPath != "" {
 		if d.chownSocket(d.socketPath, 0, updateSocketGID) == nil {
 			d.mu.Lock()
@@ -343,6 +352,13 @@ func (d *daemonServer) acquireAuthority() (*cachedAuthority, error) {
 		}
 	}
 	return entry, nil
+}
+
+func (d *daemonServer) startWarmPool() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.deferWarmPoolStart = false
+	d.cached.auth.netnsPool.Start()
 }
 
 func (d *daemonServer) releaseAuthority(entry *cachedAuthority) {
@@ -443,6 +459,28 @@ func (d *daemonServer) handleRootPingConn(ctx context.Context, conn *net.UnixCon
 	if err == nil {
 		writeDaemonPing(conn, req, input)
 	}
+}
+
+func (d *daemonServer) rejectBusyConn(conn *net.UnixConn) {
+	defer func() { <-d.rejectSem }()
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(daemonRejectTimeout)); err != nil {
+		return
+	}
+	// Drain all three pieces of the request before closing the stream; an
+	// interrupted write would leave the client without a rejection proof.
+	req, _, err := firecracker.ReadHelperRPCRequest(conn)
+	if err != nil {
+		return
+	}
+	var output []byte
+	if req.Verb == "spawn" {
+		output = []byte(firecracker.SpawnRejectionProof)
+	}
+	_ = firecracker.WriteHelperRPCResponse(conn, firecracker.HelperRPCResponse{
+		Error: errDaemonBusy.Error(),
+	}, output, nil)
+	_ = conn.CloseWrite()
 }
 
 func (d *daemonServer) handleConn(ctx context.Context, conn *net.UnixConn, cred unix.Ucred) {
@@ -678,13 +716,17 @@ func (d *daemonServer) serve(ctx context.Context, ln *net.UnixListener) error {
 		case d.readSem <- struct{}{}:
 			d.wg.Go(func() { d.handleConn(ctx, conn, cred) })
 		default:
-			// An incomplete non-root frame must never stall root accepts.
-			_ = conn.Close()
+			select {
+			case d.rejectSem <- struct{}{}:
+				d.wg.Go(func() { d.rejectBusyConn(conn) })
+			default:
+				_ = conn.Close()
+			}
 		}
 	}
 	cancel()
-	// Pool eviction may itself wait on a slot lock. Keep the entire drain
-	// inside one deadline, including when epoll, not a signal, stopped us.
+	// Pool eviction may itself wait on a slot lock. Warn about a slow drain,
+	// but do not return (and release the daemon flock) while it is active.
 	done := make(chan struct{})
 	go func() {
 		d.wg.Wait()
@@ -696,51 +738,86 @@ func (d *daemonServer) serve(ctx context.Context, ln *net.UnixListener) error {
 	select {
 	case <-done:
 	case <-time.After(daemonShutdownTimeout):
+		log.Print("vmm-helper: daemon shutdown still draining")
+		<-done
 	}
 	return <-stopped
 }
 
-func bindDaemonSocket(socketPath string, nodeGID int, requireRootParent bool) (*net.UnixListener, uint64, uint64, error) {
+func openDaemonSocketParent(socketPath string, requireRootParent bool) (*os.File, error) {
 	if !filepath.IsAbs(socketPath) || filepath.Clean(socketPath) != socketPath || socketPath == "/" {
-		return nil, 0, 0, errors.New("daemon socket must be a canonical absolute path")
+		return nil, errors.New("daemon socket must be a canonical absolute path")
 	}
 	parentPath := filepath.Dir(socketPath)
-	baseName := filepath.Base(socketPath)
+	if requireRootParent && socketPath == firecracker.DefaultHelperDaemonSocket {
+		if err := os.Mkdir(parentPath, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+	}
+	parentDir, err := absolute(parentPath, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return nil, err
+	}
 	if requireRootParent {
-		if socketPath == firecracker.DefaultHelperDaemonSocket {
-			if err := os.Mkdir(parentPath, 0755); err != nil && !errors.Is(err, os.ErrExist) {
-				return nil, 0, 0, err
-			}
-		}
-		parentDir, err := absolute(parentPath, unix.O_RDONLY|unix.O_DIRECTORY)
-		if err != nil {
-			return nil, 0, 0, err
-		}
-		defer parentDir.Close()
 		if err := rootFile(parentDir, true); err != nil {
-			return nil, 0, 0, fmt.Errorf("daemon socket parent %s: %w", parentPath, err)
+			parentDir.Close()
+			return nil, fmt.Errorf("daemon socket parent %s: %w", parentPath, err)
 		}
-		// Safely unlink only a pre-existing socket (never a regular file/symlink/dir).
-		var st unix.Stat_t
-		if err := unix.Fstatat(int(parentDir.Fd()), baseName, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
-			if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
-				return nil, 0, 0, errors.New("refusing to overwrite non-socket at daemon socket path")
-			}
-			if err := unix.Unlinkat(int(parentDir.Fd()), baseName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-				return nil, 0, 0, err
-			}
-		} else if !errors.Is(err, unix.ENOENT) {
+	}
+	return parentDir, nil
+}
+
+func lockDaemonSocket(socketPath string, requireRootParent bool) (*os.File, error) {
+	parent, err := openDaemonSocketParent(socketPath, requireRootParent)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	lock, err := beneath(parent, filepath.Base(socketPath)+".lock", unix.O_CREAT|unix.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if requireRootParent {
+		err = rootFile(lock, false)
+	}
+	if err == nil {
+		err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	}
+	if err != nil {
+		lock.Close()
+		return nil, fmt.Errorf("lock daemon socket %s: %w", socketPath, err)
+	}
+	return lock, nil
+}
+
+func bindDaemonSocket(socketPath string, nodeGID int, requireRootParent bool) (*net.UnixListener, uint64, uint64, error) {
+	parentDir, err := openDaemonSocketParent(socketPath, requireRootParent)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer parentDir.Close()
+	baseName := filepath.Base(socketPath)
+	var st unix.Stat_t
+	if err := unix.Fstatat(int(parentDir.Fd()), baseName, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+		if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+			return nil, 0, 0, errors.New("refusing to overwrite non-socket at daemon socket path")
+		}
+		// A predecessor from before the flock was introduced can still
+		// listen here during rolling upgrades. Only proven stale sockets
+		// are unlinked, even when no process holds the new lock.
+		conn, err := net.DialTimeout("unix", socketPath, daemonPingTimeout)
+		if err == nil {
+			conn.Close()
+			return nil, 0, 0, errors.New("helper daemon socket is already listening")
+		}
+		if !errors.Is(err, unix.ECONNREFUSED) && !errors.Is(err, unix.ENOENT) {
 			return nil, 0, 0, err
 		}
-	} else {
-		if fi, err := os.Lstat(socketPath); err == nil {
-			if fi.Mode()&os.ModeSocket == 0 {
-				return nil, 0, 0, errors.New("refusing to overwrite non-socket at daemon socket path")
-			}
-			if err := os.Remove(socketPath); err != nil {
-				return nil, 0, 0, err
-			}
+		if err := unix.Unlinkat(int(parentDir.Fd()), baseName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return nil, 0, 0, err
 		}
+	} else if !errors.Is(err, unix.ENOENT) {
+		return nil, 0, 0, err
 	}
 
 	prevMask := unix.Umask(0077)
@@ -753,7 +830,6 @@ func bindDaemonSocket(socketPath string, nodeGID int, requireRootParent bool) (*
 	// before unlinking so a restarted replacement daemon's socket is never deleted.
 	ln.SetUnlinkOnClose(false)
 
-	var st unix.Stat_t
 	if err := unix.Lstat(socketPath, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFSOCK {
 		_ = ln.Close()
 		return nil, 0, 0, errors.New("bound daemon socket verification failed")
@@ -786,6 +862,31 @@ func unlinkOwnedSocket(socketPath string, dev, ino uint64) {
 	}
 }
 
+func (d *daemonServer) initDaemonSocket(requireRootParent bool) (*net.UnixListener, error) {
+	// Keep both policy and initial authority pinned through the sweep; release
+	// them before accepting requests so policy-apply can run when idle.
+	policyLock, err := d.lockPolicy(d.policyPath)
+	if err != nil {
+		return nil, err
+	}
+	defer policyLock.Close()
+	entry, err := d.acquireAuthority()
+	if err != nil {
+		return nil, err
+	}
+	defer d.releaseAuthority(entry)
+
+	nodeGID := entry.auth.gid
+	ln, dev, ino, err := bindDaemonSocket(d.socketPath, nodeGID, requireRootParent)
+	if err != nil {
+		return nil, err
+	}
+	d.sockDev, d.sockIno, d.sockGID = dev, ino, nodeGID
+	entry.auth.sweepOrphanedSlotNets()
+	d.startWarmPool()
+	return ln, nil
+}
+
 func runDaemon(args []string) error {
 	if os.Getuid() != 0 || os.Geteuid() != 0 {
 		return errors.New("vmm-helper daemon requires root")
@@ -805,6 +906,12 @@ func runDaemon(args []string) error {
 		return errors.New("unexpected arguments")
 	}
 
+	lock, err := lockDaemonSocket(*socketPath, true)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
 	reaper, err := newPidfdReaper()
 	if err != nil {
 		return err
@@ -815,41 +922,19 @@ func runDaemon(args []string) error {
 	if err := srv.jailNS.init(); err != nil {
 		return fmt.Errorf("prepare jail namespaces: %w", err)
 	}
-	// After bind, serve owns the descriptors through the last in-flight RPC.
-	defer func() {
-		if srv.sockIno == 0 {
-			srv.teardown.Close(daemonShutdownTimeout)
-			srv.jailNS.close()
-		}
-	}()
 	srv.teardown = newAsyncTeardown(defaultTeardownWorkers, defaultTeardownQueue)
-	srv.warmPoolEnabled = true
-
-	// Validate initial policy and learn nodeGID under a brief LOCK_SH (released
-	// before entering the accept loop so policy-apply works when idle).
-	initLock, err := srv.lockPolicy(jailConfigPath)
-	if err != nil {
-		return err
-	}
-	entry, err := srv.acquireAuthority()
-	if err != nil {
-		initLock.Close()
-		return err
-	}
-	nodeGID := entry.auth.gid
-	srv.releaseAuthority(entry)
-	initLock.Close()
-
-	ln, dev, ino, err := bindDaemonSocket(*socketPath, nodeGID, true)
-	if err != nil {
-		srv.evictIdleAuthority()
-		return err
-	}
-	srv.sockDev, srv.sockIno, srv.sockGID = dev, ino, nodeGID
-	defer unlinkOwnedSocket(*socketPath, dev, ino)
+	srv.warmPoolEnabled, srv.deferWarmPoolStart = true, true
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	ln, err := srv.initDaemonSocket(true)
+	if err != nil {
+		srv.evictIdleAuthority()
+		srv.teardown.Close(0)
+		srv.jailNS.close()
+		return err
+	}
+	defer unlinkOwnedSocket(srv.socketPath, srv.sockDev, srv.sockIno)
 	return srv.serve(ctx, ln)
 }

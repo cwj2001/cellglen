@@ -360,6 +360,7 @@ type quiesceVolumeEngine struct {
 	calls        []string
 	quiesced     []worker.FCVolumeDrive
 	deadline     time.Time
+	unmountErr   error
 	afterKillErr error
 }
 
@@ -370,11 +371,18 @@ func (e *quiesceVolumeEngine) SyncGuestVolumeDrives(ctx context.Context, _ core.
 	return context.DeadlineExceeded
 }
 
-func (e *quiesceVolumeEngine) UnmountGuestVolumeDrives(ctx context.Context, _ core.Instance, drives []worker.FCVolumeDrive) error {
+func (e *quiesceVolumeEngine) UnmountGuestVolumeDrives(ctx context.Context, i core.Instance, drives []worker.FCVolumeDrive) error {
 	e.calls = append(e.calls, "unmount")
 	e.quiesced = drives
 	e.deadline, _ = ctx.Deadline()
-	return errors.New("busy")
+	if e.unmountErr != nil {
+		return e.unmountErr
+	}
+	live, err := e.IsRunning(ctx, i)
+	if err == nil && !live {
+		err = errors.New("guest unavailable")
+	}
+	return err
 }
 
 func (e *quiesceVolumeEngine) PauseResident(ctx context.Context, i core.Instance, op worker.SuspensionIntent) error {
@@ -406,22 +414,31 @@ func (b *quiesceVolumeBackend) SyncAndRelease(ctx context.Context, stage *volume
 	return b.Driver.SyncAndRelease(ctx, stage)
 }
 
+func (b *quiesceVolumeBackend) AbortStage(_ context.Context, stage *volumes.StagedVolume) error {
+	b.engine.calls = append(b.engine.calls, "discard")
+	return stage.Release()
+}
+
 func (b *quiesceVolumeBackend) DetachVolume(ctx context.Context, id, sandbox string, token uint64, now time.Time) (volumes.Volume, error) {
 	b.engine.calls = append(b.engine.calls, "detach")
 	return b.Store.DetachVolume(ctx, id, sandbox, token, now)
 }
 
 func TestAgentVolumeQuiesce(t *testing.T) {
-	for _, tc := range []struct{ name, level, want string }{
-		{"running", "", "unmount remove release detach"},
-		{"paused", "resident", "pause remove release detach"},
-		{"hibernated", "hibernate", "sync pause capture remove release remove detach"},
+	for _, tc := range []struct {
+		name, level, want string
+		unmountErr        error
+	}{
+		{name: "running", want: "unmount remove release detach"},
+		{name: "untyped-busy", want: "unmount remove discard detach", unmountErr: errors.New("busy")},
+		{name: "paused", level: "resident", want: "pause remove discard detach"},
+		{name: "hibernated", level: "hibernate", want: "sync pause capture remove release remove detach"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			h, base := autoPauseHarness(t, 13000, 13009)
 			h.cfg.Worker.OperationTimeoutSeconds, base.cfg.OperationTimeoutSeconds = 30, 30
-			e := &quiesceVolumeEngine{volumeEngine: &volumeEngine{suspensionStateEngine: base}}
+			e := &quiesceVolumeEngine{volumeEngine: &volumeEngine{suspensionStateEngine: base}, unmountErr: tc.unmountErr}
 			store, err := volumes.NewSQLiteStore(filepath.Join(t.TempDir(), "metadata.sqlite"))
 			mustOK(t, err)
 			t.Cleanup(func() { store.Close() })

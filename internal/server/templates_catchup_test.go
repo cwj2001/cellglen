@@ -3,11 +3,14 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/imagespec"
@@ -64,6 +67,68 @@ func receiveTemplateEvent[T any](t *testing.T, events <-chan T) T {
 		var zero T
 		return zero
 	}
+}
+
+type removalReplayFixture struct {
+	*capacityTestService
+	templateNodeWorkStore
+	pending []templatebuild.TemplateRemoval
+	fail    string
+}
+
+func (f *removalReplayFixture) PendingTemplateRemovals(ctx context.Context, _ string) ([]templatebuild.TemplateRemoval, error) {
+	return f.pending, ctx.Err()
+}
+
+func (f *removalReplayFixture) RemoveTemplateBuild(ctx context.Context, _, build string) error {
+	// Longer than the lock wait, shorter than the per-removal deadline.
+	time.Sleep(3 * time.Second)
+	if build == f.fail {
+		return nodeagent.ErrConflict
+	}
+	return ctx.Err()
+}
+
+func (f *removalReplayFixture) AcknowledgeTemplateRemoval(ctx context.Context, _ string, item templatebuild.TemplateRemoval) error {
+	time.Sleep(1500 * time.Millisecond)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(f.pending) == 0 || f.pending[0] != item || f.calls.Load() == 0 {
+		return errors.New("acknowledged out of order or before catalog refresh")
+	}
+	f.pending = f.pending[1:]
+	return nil
+}
+
+func TestTemplateRemovalReplayCommitsPartialBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d, nodes := capacityTestRouter(t, 1)
+		n := nodes[0]
+		f := &removalReplayFixture{capacityTestService: n.service.(*capacityTestService), fail: "build-18"}
+		f.err = nil
+		for i := range 20 {
+			f.pending = append(f.pending, templatebuild.TemplateRemoval{TemplateID: "retired", BuildID: fmt.Sprintf("build-%02d", i)})
+		}
+		n.service, n.templateCatchup.replay = f, true
+		s := &sandboxGateway{router: d, cfg: Config{ClusterID: d.cluster}}
+		job := templateCatchupJob{node: n, generation: n.templateCatchup.generation}
+		replay := func() error { return s.catchUpTemplateNode(t.Context(), f, job, true) }
+
+		n.templateMutation <- struct{}{}
+		if err := replay(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("unbounded gate wait: %v", err)
+		}
+		<-n.templateMutation
+		if err := replay(); !errors.Is(err, nodeagent.ErrConflict) || !n.templateCatchup.replay ||
+			len(f.pending) != 2 || f.pending[0].BuildID != f.fail || f.calls.Load() != 2 {
+			t.Fatalf("partial replay: %v, pending=%v, refreshes=%d", err, f.pending, f.calls.Load())
+		}
+		f.fail = ""
+		if err := replay(); err != nil || n.templateCatchup.replay || len(f.pending) != 0 || f.calls.Load() != 3 {
+			t.Fatalf("retry: %v, pending=%v, refreshes=%d", err, f.pending, f.calls.Load())
+		}
+	})
 }
 
 func TestTemplateCatchupHonorsStaticFence(t *testing.T) {

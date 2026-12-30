@@ -34,10 +34,11 @@ const (
 type MemBackend string
 
 const (
-	MemBackendFile MemBackend = "file"
-	MemBackendUffd MemBackend = "uffd"
-	MemBackendAuto MemBackend = "auto"
-	MemBackendEnv             = "CELLGLEN_FC_MEM_BACKEND"
+	MemBackendFile   MemBackend = "file"
+	MemBackendUffd   MemBackend = "uffd"
+	MemBackendAuto   MemBackend = "auto"
+	MemBackendHybrid MemBackend = "hybrid"
+	MemBackendEnv               = "CELLGLEN_FC_MEM_BACKEND"
 )
 
 // SnapshotLoadPayload builds the Firecracker v1.17+ (including v1.19) request for a resolved backend.
@@ -67,27 +68,39 @@ func ProbeUserfaultFD() error {
 	return unix.Close(int(fd))
 }
 
-// ResolveMemBackend falls back only for known availability/policy failures in
-// auto mode. Don't conceal resource exhaustion or an invalid configuration.
-func ResolveMemBackend(raw string, probe func() error) (MemBackend, string, error) {
+// ParseMemBackend parses a backend setting without probing the host.
+func ParseMemBackend(raw string) (MemBackend, error) {
 	mode := MemBackend(strings.ToLower(strings.TrimSpace(raw)))
 	switch mode {
-	case "", MemBackendFile:
-		return MemBackendFile, "", nil
-	case MemBackendUffd, MemBackendAuto:
-		if probe == nil {
-			probe = ProbeUserfaultFD
-		}
-		if err := probe(); err != nil {
-			if mode == MemBackendAuto && (errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSYS)) {
-				return MemBackendFile, err.Error(), nil
-			}
-			return "", "", fmt.Errorf("Firecracker userfaultfd probe: %w", err)
-		}
-		return MemBackendUffd, "", nil
+	case "":
+		return MemBackendFile, nil
+	case MemBackendFile, MemBackendUffd, MemBackendAuto, MemBackendHybrid:
+		return mode, nil
 	default:
-		return "", "", fmt.Errorf("invalid %s %q", MemBackendEnv, raw)
+		return "", fmt.Errorf("invalid %s %q", MemBackendEnv, raw)
 	}
+}
+
+// ResolveMemBackend falls back only for known availability/policy failures in
+// auto and hybrid modes. A capable hybrid worker chooses a backend per restore.
+func ResolveMemBackend(raw string, probe func() error) (MemBackend, string, error) {
+	mode, err := ParseMemBackend(raw)
+	if err != nil || mode == MemBackendFile {
+		return mode, "", err
+	}
+	if probe == nil {
+		probe = ProbeUserfaultFD
+	}
+	if err := probe(); err != nil {
+		if mode != MemBackendUffd && (errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSYS)) {
+			return MemBackendFile, err.Error(), nil
+		}
+		return "", "", fmt.Errorf("Firecracker userfaultfd probe: %w", err)
+	}
+	if mode == MemBackendAuto {
+		mode = MemBackendUffd
+	}
+	return mode, "", nil
 }
 
 // MemBackendSetting uses a nonblank environment override, otherwise the
@@ -201,6 +214,22 @@ func uffdRegions(mappings []UFFDMemoryMapping, size int64) ([]uffdRegion, error)
 func (r *uffdRegion) has(page uint64) bool { return r.loaded[page/64]&(1<<(page%64)) != 0 }
 
 func (r *uffdRegion) isRemoved(page uint64) bool { return r.removed[page/64]&(1<<(page%64)) != 0 }
+
+// Batch only missing pages with the same backing source as the fault.
+func (r *uffdRegion) batchPages(idx, limit uint64, removed bool) uint64 {
+	for next := idx + 1; next < idx+limit; next += 64 - next%64 {
+		word := next / 64
+		stop := r.removed[word]
+		if removed {
+			stop = ^stop
+		}
+		stop = (stop | r.loaded[word]) >> (next % 64)
+		if stop != 0 {
+			return min(limit, next-idx+uint64(bits.TrailingZeros64(stop)))
+		}
+	}
+	return limit
+}
 
 func (r *uffdRegion) invalidate(start, end uint64, removed bool) {
 	start, end = max(start, r.base), min(end, r.end)
@@ -582,16 +611,17 @@ type UFFDOptions struct {
 }
 
 type UFFDHandler struct {
-	path        string
-	prefetch    int
-	timeout     time.Duration
-	ops         uffdOps
-	stats       uffdCounters
-	ready, done chan struct{}
-	closing     atomic.Bool
-	id          uint64
-	poller      *uffdPoller
-	err         error // published by closing done
+	path             string
+	prefetch         int
+	prefetchExplicit bool
+	timeout          time.Duration
+	ops              uffdOps
+	stats            uffdCounters
+	ready, done      chan struct{}
+	closing          atomic.Bool
+	id               uint64
+	poller           *uffdPoller
+	err              error // published by closing done
 
 	// Only the poller writes these. Its fault lookups need no lock.
 	regionsMu sync.Mutex
@@ -606,8 +636,13 @@ type UFFDHandler struct {
 
 type UFFDOption func(*UFFDHandler)
 
+const uffdMaxZeroBatch = 2 << 20
+
 func WithUFFDPrefetchBytes(n int) UFFDOption {
-	return func(h *UFFDHandler) { h.prefetch = min(max(os.Getpagesize(), n), 2<<20) }
+	return func(h *UFFDHandler) {
+		h.prefetch = min(max(os.Getpagesize(), n), uffdMaxZeroBatch)
+		h.prefetchExplicit = true
+	}
 }
 
 func WithUFFDHandshakeTimeout(d time.Duration) UFFDOption {
@@ -1709,12 +1744,12 @@ func (l *uffdSession) fault(addr uint64, removed bool) error {
 		return l.wake(addr, page)
 	}
 	removed = removed || r.isRemoved(idx)
-	limit := min(max(1, uint64(l.prefetch)/page), (r.end-addr)/page)
-	pages := uint64(1)
-	for pages < limit && !r.has(idx+pages) && r.isRemoved(idx+pages) == removed {
-		pages++
+	zeroBatch := uint64(uffdMaxZeroBatch)
+	if l.prefetchExplicit {
+		zeroBatch = uint64(l.prefetch)
 	}
-	window := int64(pages * page)
+	limit := min(max(1, zeroBatch/page), (r.end-addr)/page)
+	window := int64(r.batchPages(idx, limit, removed) * page)
 	if removed {
 		return l.populate(r, idx, addr, window, true, 0, nil)
 	}
@@ -1728,6 +1763,7 @@ func (l *uffdSession) fault(addr uint64, removed bool) error {
 	}
 	var data []byte
 	if !zero {
+		n = min(n, l.copyBatchBytes(int64(page)))
 		data, err = l.inlineRead(off, n)
 		if err != nil {
 			return err
@@ -1756,10 +1792,14 @@ func (l *uffdSession) wake(addr, page uint64) error {
 	}
 }
 
+func (l *uffdSession) copyBatchBytes(page int64) int64 {
+	return max(page, int64(l.prefetch)/page*page)
+}
+
 func (l *uffdSession) populate(r *uffdRegion, idx, addr uint64, length int64, zero bool, done int64, data []byte) error {
 	page := int64(r.pageSize)
-	if zero || r.isRemoved(idx+uint64(done/page)) {
-		zero, data = true, nil
+	if zero {
+		data = nil
 	}
 	for !l.closing.Load() {
 		var count int64
@@ -1817,12 +1857,16 @@ func (l *uffdSession) populate(r *uffdRegion, idx, addr uint64, length int64, ze
 		case unix.ESRCH, unix.EBADF:
 			return errUFFDStopped
 		case unix.EINVAL, unix.ENOTSUP:
-			// Not every mapping supports ZEROPAGE. Copy actual zeroes instead.
+			// Don't turn a speculative zero window into private resident RAM.
 			if !zero {
 				return err
 			}
+			length = min(length, l.copyBatchBytes(page))
+			if done >= length {
+				return nil
+			}
 			data = l.buffer(length)
-			clear(data)
+			clear(data[done:])
 			zero = false
 		default:
 			return err

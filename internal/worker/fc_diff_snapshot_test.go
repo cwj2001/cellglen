@@ -270,6 +270,83 @@ func BenchmarkLocalDiffProveDirty32M(b *testing.B) {
 	}
 }
 
+func TestFCWakeDigestCache(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mem.diff.zst")
+	data := []byte("compressed payload")
+	size, digest := int64(len(data)), fmt.Sprintf("%x", sha256.Sum256(data))
+	fcMust(t, os.WriteFile(path, data, 0600))
+	// A chmod must not bypass the settling guard on a future mtime.
+	future := time.Now().Add(time.Hour)
+	fcMust(t, os.Chtimes(path, future, future))
+	fcMust(t, os.Chmod(path, 0400))
+	fcMust(t, fcVerifyFileSHA256(t.Context(), path, size, digest))
+	stamp, err := templateFileStamp(path)
+	fcMust(t, err)
+	if _, ok := fcVerifiedDigestCache.load(stamp, false); ok {
+		t.Fatal("cached unsettled payload")
+	}
+	fcMust(t, os.Chmod(path, 0600))
+	fcMust(t, os.Chtimes(path, time.Now(), time.Now()))
+	stamp, err = templateFileStamp(path)
+	fcMust(t, err)
+	fcMust(t, settleTemplateStamps(t.Context(), fcTemplateArtifactStamps{stamp}))
+	fcMust(t, fcVerifyFileSHA256(t.Context(), path, size, digest))
+
+	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	fcMust(t, err)
+	defer unix.Close(fd)
+	_, err = unix.InotifyAddWatch(fd, path, unix.IN_ACCESS)
+	fcMust(t, err)
+	fcMust(t, fcVerifyFileSHA256(t.Context(), path, size, digest))
+	var events [4096]byte
+	if n, err := unix.Read(fd, events[:]); !errors.Is(err, unix.EAGAIN) {
+		t.Fatalf("re-read verified payload: %d event bytes, %v", n, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := fcVerifyFileSHA256(ctx, path, size, digest); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cached verification ignored cancellation: %v", err)
+	}
+	if fcVerifyFileSHA256(t.Context(), path, size+1, digest) == nil ||
+		fcVerifyFileSHA256(t.Context(), path, size, strings.Repeat("0", 64)) == nil {
+		t.Fatal("cache authenticated a different payload identity")
+	}
+	fcPut(t, path, 0, []byte("X"))
+	if fcVerifyFileSHA256(t.Context(), path, size, digest) == nil {
+		t.Fatal("cache authenticated an in-place edit")
+	}
+
+	fcMust(t, os.WriteFile(path, data, 0600))
+	fcMust(t, os.Link(path, path+".alias"))
+	time.Sleep(fcDigestCacheMinAge)
+	fcMust(t, fcVerifyFileSHA256(t.Context(), path, size, digest))
+	if n, err := unix.Read(fd, events[:]); err != nil || n == 0 {
+		t.Fatalf("missing verification read: %d event bytes, %v", n, err)
+	}
+	fcMust(t, fcVerifyFileSHA256(t.Context(), path, size, digest))
+	if n, err := unix.Read(fd, events[:]); err != nil || n == 0 {
+		t.Fatalf("cached a hard-linked payload: %d event bytes, %v", n, err)
+	}
+}
+
+func TestWriteFCJSONAtomicNoReplace(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, fcDescriptorName)
+	creations := fcWatchCreations(t, dir)
+	fcMust(t, writeFCJSON(path, "original"))
+	if slices.Contains(creations(), fcDescriptorName) {
+		t.Fatal("descriptor became visible before the complete file was published")
+	}
+	if err := writeFCJSON(path, "replacement"); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("replaced an existing descriptor: %v", err)
+	}
+	files, err := os.ReadDir(dir)
+	fcMust(t, err)
+	if len(files) != 1 || string(fcBytes(t, path)) != `"original"` {
+		t.Fatalf("lost original or leaked temporary file: %v", files)
+	}
+}
+
 func TestFCBaseDigestCacheHitsAndRejectsTampering(t *testing.T) {
 	now := time.Unix(10, 0)
 	for _, age := range []time.Duration{-time.Second, fcDigestCacheMinAge - 1, fcDigestCacheMinAge} {

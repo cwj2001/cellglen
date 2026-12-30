@@ -38,6 +38,17 @@ func rangeChunkFileBound(memBytes int64) (int64, error) {
 	return memBytes + tail, nil
 }
 
+func rangeMetaScratchLimit(maxArchiveBytes, archiveBytes int64) int64 {
+	if archiveBytes <= 0 {
+		return maxArchiveBytes
+	}
+	overhead := archiveBytes/4 + (16 << 20)
+	if archiveBytes >= maxArchiveBytes-overhead {
+		return maxArchiveBytes
+	}
+	return min(maxArchiveBytes, max(archiveBytes+overhead, 64<<20))
+}
+
 func (a *Agent) newRangeScratch(ctx context.Context, dirs int64, files ...int64) (string, func(), error) {
 	block := int64(checkpointstore.SparsePageSize)
 	if a.resources.DiskQuotaEnabled() {
@@ -153,9 +164,12 @@ func (a *Agent) prepareRangeCompanions(ctx context.Context, backend checkpointBa
 	if err != nil {
 		return nil, err
 	}
-	metaBytes := a.cfg.CheckpointStore.MaxArchiveBytes
+	maxArchiveBytes := a.cfg.CheckpointStore.MaxArchiveBytes
+	var metaBytes int64
 	if ref := spec.RangeRestore; ref != nil {
-		metaBytes = min(metaBytes, ref.MetaArchive.Bytes)
+		metaBytes = min(maxArchiveBytes, ref.MetaArchive.Bytes)
+	} else {
+		metaBytes = rangeMetaScratchLimit(maxArchiveBytes, record.Archive.Bytes)
 	}
 	dir, cleanup, err := a.newRangeScratch(ctx, 1, memBytes, rangeBytes, metaBytes)
 	if err != nil {
@@ -300,9 +314,12 @@ func (a *Agent) prepareRangeBase(ctx context.Context, backend checkpointBackend,
 	var out io.Writer
 	hash := sha256.New()
 	if writeMeta {
-		limit := a.cfg.CheckpointStore.MaxArchiveBytes
+		maxArchiveBytes := a.cfg.CheckpointStore.MaxArchiveBytes
+		var limit int64
 		if ref.SHA256 != "" {
-			limit = min(limit, ref.Bytes)
+			limit = min(maxArchiveBytes, ref.Bytes)
+		} else {
+			limit = rangeMetaScratchLimit(maxArchiveBytes, parent.BaseArchiveBytes)
 		}
 		dir, cleanup, err := a.newRangeScratch(ctx, 1, limit)
 		if err != nil {

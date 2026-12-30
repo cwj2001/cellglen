@@ -293,8 +293,8 @@ func TestSuspensionNeverCertifiesUnsyncedPausedLocalOrDisabledVolumeCuts(t *test
 			case "paused":
 				_, err := a.Suspend(ctx, i.ID, "resident", "pause-only")
 				mustOK(t, err)
-				if len(e.pauseDrives) != 0 {
-					t.Fatal("plain Pause passed mounted drives to the sync cut")
+				if !e.ResidentVolumesSynced(i) {
+					t.Fatal("plain Pause did not produce a worker volume sync witness")
 				}
 			case "disabled":
 				// Existing bindings keep their original manager; this node no

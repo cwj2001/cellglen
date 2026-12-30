@@ -857,7 +857,7 @@ func (s *sandboxGateway) syncTemplateToCluster(ctx context.Context, rec template
 			failures[i] = "template_sync_unsupported"
 			return
 		}
-		ctx, unlock, err := s.router.lockTemplateNode(ctx, n)
+		ctx, unlock, err := s.router.lockTemplateNode(ctx, n, false)
 		if err != nil {
 			failures[i] = "template_node_unavailable"
 			return
@@ -997,7 +997,7 @@ func (s *sandboxGateway) removeTemplateFromCluster(ctx context.Context, rec temp
 			return nil
 		}
 		n := nodes[i]
-		ctx, unlock, err := s.router.lockTemplateNode(ctx, n)
+		ctx, unlock, err := s.router.lockTemplateNode(ctx, n, false)
 		if err != nil {
 			return err
 		}
