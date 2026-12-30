@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strconv"
 	"strings"
@@ -53,7 +54,25 @@ func isPinnedStageTemp(name string) bool {
 // successful catalog inventory. The caller must hold exclusive local startup
 // ownership (no concurrent launches or staging). Every exact lease, including
 // expired and suspended bindings, retains custody until the catalog removes it.
+// A proveStopped result of fs.SkipDir preserves just that sandbox's stages.
 func DiscardOrphanStages(ctx context.Context, root string, leases []Attachment, proveStopped func(context.Context, string) error) error {
+	if proveStopped == nil {
+		return errors.New("orphan stage cleanup requires native absence proof")
+	}
+	return discardStages(ctx, root, "", leases, proveStopped)
+}
+
+// DiscardSandboxOrphanStages resumes a skipped sweep for one sandbox only.
+// The caller must have proven native absence and hold exclusive SID ownership.
+// Active and suspended leases still protect their exact working copies.
+func DiscardSandboxOrphanStages(ctx context.Context, root, sid string, leases []Attachment) error {
+	if err := ValidateSandboxID(sid); err != nil {
+		return err
+	}
+	return discardStages(ctx, root, sid, leases, nil)
+}
+
+func discardStages(ctx context.Context, root, sid string, leases []Attachment, proveStopped func(context.Context, string) error) error {
 	dir, err := openHostDir(root, false)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -69,13 +88,16 @@ func DiscardOrphanStages(ctx context.Context, root string, leases []Attachment, 
 	if !private {
 		return invalid("staged volume root is not private")
 	}
-	entries, err := dir.ReadDir(-1)
-	if err != nil {
-		return err
-	}
 	owned := make(map[stageIdentity]struct{}, len(leases))
 	for _, a := range leases {
 		owned[stageIdentity{a.SandboxID, a.VolumeID, a.FenceToken}] = struct{}{}
+	}
+	if sid != "" {
+		return discardSandboxOrphans(ctx, dir, sid, owned, nil)
+	}
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return err
 	}
 	for _, entry := range entries {
 		id := entry.Name()
@@ -99,6 +121,9 @@ func privateStageDir(dir *os.File) (bool, error) {
 
 func discardSandboxOrphans(ctx context.Context, root *os.File, id string, owned map[stageIdentity]struct{}, proveStopped func(context.Context, string) error) error {
 	dir, err := openDirAt(root, id, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -112,7 +137,7 @@ func discardSandboxOrphans(ctx context.Context, root *os.File, id string, owned 
 		return err
 	}
 	fd := int(dir.Fd())
-	stopped := false
+	stopped := proveStopped == nil // Only the single-SID path carries prior proof.
 	for _, file := range files {
 		name := file.Name()
 		if !file.Type().IsRegular() {
@@ -138,6 +163,9 @@ func discardSandboxOrphans(ctx context.Context, root *os.File, id string, owned 
 		}
 		if !stopped {
 			if err := proveStopped(ctx, id); err != nil {
+				if err == fs.SkipDir {
+					return ctx.Err()
+				}
 				return fmt.Errorf("prove native VM stopped: %w", err)
 			}
 			stopped = true

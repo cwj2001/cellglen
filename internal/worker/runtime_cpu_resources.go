@@ -71,6 +71,8 @@ type retiredRuntimeCPURun struct {
 var errRuntimeCPUDeleteReceiptChanged = errors.New("original runtimeCPU durable receipt changed before deletion")
 var errRuntimeCPUChildMissing = fmt.Errorf("open original runtime CPU child: %w", unix.ENOENT)
 
+// A per-SID disposition, not a ledger error. Structural and SQLite failures
+// are classified at their source, before joining them with the native cause.
 type runtimeCPUCustodyUnknownError struct{ cause error }
 
 func (e *runtimeCPUCustodyUnknownError) Error() string              { return e.cause.Error() }
@@ -123,6 +125,13 @@ func (n *NodeResources) validateRuntimeCPUCeiling() error {
 		return errors.New("runtimeCPU ceiling exceeds original delegated parent capacity")
 	}
 	return nil
+}
+
+func (p *RuntimeCPUConfig) runQuota(parent RuntimeCPULimit, vcpus int) uint64 {
+	if p.ScaleByVCPU {
+		return p.scaledQuotaUS(parent, vcpus)
+	}
+	return p.QuotaUS
 }
 
 // validateRuntimeCPUCeiling ensures one base quota fits. Convert the parent
@@ -308,7 +317,10 @@ func (n *NodeResources) checkRuntimeCPUPolicy(db policyDB, allowDrainedChange bo
 	if err != nil || current != n.runtimeCPU.authority {
 		return errors.New("original runtimeCPU database or authority lock identity changed")
 	}
-	for _, table := range []struct{ name, definition string }{{"policy", runtimeCPUResourcePolicyDefinition}, {"runtime_cpu_run", runtimeCPUResourceRunDefinition}} {
+	for _, table := range []struct{ name, definition string }{
+		{"policy", runtimeCPUResourcePolicyDefinition}, {"runtime_cpu_run", runtimeCPUResourceRunDefinition},
+		{"resident", resourceResidentDefinition},
+	} {
 		var statement string
 		err := db.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", table.name).Scan(&statement)
 		if isRetryableLedgerError(err) {
@@ -341,7 +353,7 @@ func (n *NodeResources) checkRuntimeCPUPolicy(db policyDB, allowDrainedChange bo
 		return errRuntimeCPUPolicyMismatch
 	}
 	sameParentLimit := true
-	var previousBootID string
+	var previousRoot RuntimeCPUReceipt
 	if root != expected {
 		var original RuntimeCPUReceipt
 		if err := json.Unmarshal([]byte(root), &original); err != nil {
@@ -356,7 +368,7 @@ func (n *NodeResources) checkRuntimeCPUPolicy(db policyDB, allowDrainedChange bo
 		// may change on the same boot, but the path and all other fields must match.
 		current := n.runtimeCPU.receipt
 		if original.BootID != current.BootID {
-			previousBootID = original.BootID
+			previousRoot = original
 			original.BootID, original.Root = current.BootID, current.Root
 		}
 		sameParentLimit = original.ParentLimit == current.ParentLimit
@@ -371,7 +383,10 @@ func (n *NodeResources) checkRuntimeCPUPolicy(db policyDB, allowDrainedChange bo
 	if err := n.validateRuntimeCPUCeiling(); err != nil {
 		return err
 	}
-	if n.cfg.AllowCrashRebootRebind && previousBootID != "" && sameLimits && sameParentLimit {
+	if n.cfg.AllowCrashRebootRebind && previousRoot.BootID != "" && sameLimits && sameParentLimit {
+		if err := n.authenticateRebootRuns(db, previousRoot); err != nil {
+			return err
+		}
 		// Exclusive startup holds the original authority and an IMMEDIATE
 		// policy transaction. Linux destroyed every old-boot group, but its
 		// artifacts still require the full resident and disk charge until
@@ -389,12 +404,7 @@ func (n *NodeResources) checkRuntimeCPUPolicy(db policyDB, allowDrainedChange bo
 		// the agent crashes again before ConfirmAbsent, it must still be
 		// able to distinguish these SIDs from missing/corrupt run receipts.
 		if _, err = db.Exec(`INSERT INTO metadata(key,value)
-			SELECT ?||c.sid,c.owner FROM runtime_cpu_run c JOIN resident r ON r.sid=c.sid AND r.owner=c.owner
-			WHERE json_extract(c.receipt,'$.BootID')=? AND json_extract(c.receipt,'$.RootPath')=?
-			AND json_extract(c.receipt,'$.Root')=json_extract(?,'$.Root')
-			AND json_extract(c.receipt,'$.Spec.Home')=c.owner AND json_extract(c.receipt,'$.Spec.OperationID')=c.operation
-			AND json_extract(c.receipt,'$.Spec.PoolID')=(SELECT value FROM metadata WHERE key='pool_uuid')`,
-			runtimeCPURebootKey, previousBootID, p.Root, root); err != nil {
+			SELECT ?||sid,owner FROM runtime_cpu_run`, runtimeCPURebootKey); err != nil {
 			return err
 		}
 		_, err = db.Exec("DELETE FROM runtime_cpu_run")
@@ -414,6 +424,35 @@ func (n *NodeResources) checkRuntimeCPUPolicy(db policyDB, allowDrainedChange bo
 		return errRuntimeCPUPolicyMismatch
 	}
 	return nil
+}
+
+// The new boot proves death, not ownership. Validate every old receipt in
+// the same IMMEDIATE transaction, before replacing the root or deleting any.
+func (n *NodeResources) authenticateRebootRuns(db policyDB, root RuntimeCPUReceipt) error {
+	var pool string
+	if err := db.QueryRow("SELECT value FROM metadata WHERE key='pool_uuid'").Scan(&pool); err != nil {
+		return err
+	}
+	if !poolUUID.MatchString(pool) {
+		return errRuntimeCPUPolicyMismatch
+	}
+	rows, err := db.Query(`SELECT c.owner,c.operation,c.receipt,c.state,r.owner
+		FROM runtime_cpu_run c LEFT JOIN resident r ON r.sid=c.sid`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var record runtimeCPUResourceRun
+		var owner string
+		if err := rows.Scan(&record.owner, &record.operation, &record.encoded, &record.state, &owner); err != nil {
+			return err
+		}
+		if _, err := n.cfg.RuntimeCPU.decodeRun(record, owner, pool, root); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 // The main database, not a WAL-only schema marker, must reject older readers
@@ -457,6 +496,10 @@ func (n *NodeResources) readRuntimeCPURunContext(ctx context.Context, sid string
 }
 
 func (n *NodeResources) decodeRuntimeCPURun(record runtimeCPUResourceRun, residentOwner string) (runtimeCPUResourceRun, error) {
+	return n.cfg.RuntimeCPU.decodeRun(record, residentOwner, n.identity, n.runtimeCPU.receipt)
+}
+
+func (p *RuntimeCPUConfig) decodeRun(record runtimeCPUResourceRun, residentOwner, pool string, root RuntimeCPUReceipt) (runtimeCPUResourceRun, error) {
 	decoder := json.NewDecoder(strings.NewReader(record.encoded))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&record.receipt); err != nil {
@@ -466,10 +509,11 @@ func (n *NodeResources) decodeRuntimeCPURun(record runtimeCPUResourceRun, reside
 	if err != nil || canonical != record.encoded {
 		return record, errors.New("original runtimeCPU receipt encoding changed")
 	}
-	r, root, p := record.receipt, n.runtimeCPU.receipt, n.cfg.RuntimeCPU
+	r := record.receipt
 	token, tokenErr := hex.DecodeString(record.operation)
 	if tokenErr != nil || len(token) != 16 || hex.EncodeToString(token) != record.operation || record.owner != residentOwner ||
-		r.Spec.OperationID != record.operation || r.Spec.Name != "run-"+record.operation || r.Spec.PoolID != n.identity || r.Spec.Home != record.owner ||
+		r.Spec.OperationID != record.operation || r.Spec.Name != "run-"+record.operation || r.Spec.PoolID != pool || r.Spec.Home != record.owner ||
+		!filepath.IsAbs(record.owner) || filepath.Clean(record.owner) != record.owner || strings.ContainsRune(record.owner, 0) ||
 		!p.matchesRunLimit(r.Spec.Limit, root.ParentLimit) || r.Spec.Weight != p.Weight || !runtimeCPUValidStartupWeight(r.Spec.Weight, r.Spec.StartupWeight) ||
 		r.BootID != root.BootID || r.RootPath != root.RootPath || r.Root != root.Root || r.ParentLimit != root.ParentLimit {
 		return record, errors.New("original runtimeCPU receipt does not match its exact pool, SID/home operation and root policy")
@@ -523,7 +567,12 @@ func (n *NodeResources) recoverRuntimeCPURuns() error {
 	// Capture the original debits before decoding any receipt or attempting
 	// any write. A failed receipt read must not turn a reservation into zero.
 	rows, err := n.db.Query(`SELECT c.sid,COALESCE(r.bytes,0),COALESCE(r.charged,0),COALESCE(r.reason,'')
-		FROM runtime_cpu_run c LEFT JOIN resident r ON r.sid=c.sid`)
+		FROM runtime_cpu_run c LEFT JOIN resident r ON r.sid=c.sid
+		UNION ALL SELECT r.sid,r.bytes,r.charged,r.reason FROM resident r
+		WHERE NOT EXISTS (SELECT 1 FROM runtime_cpu_run c WHERE c.sid=r.sid)
+		AND NOT (r.phase='reserved' AND r.pid=0 AND r.start_ticks=0 AND r.uid=0)
+		AND NOT (? AND EXISTS (SELECT 1 FROM metadata m WHERE m.key=?||r.sid AND m.value=r.owner))`,
+		n.cfg.AllowCrashRebootRebind, runtimeCPURebootKey)
 	if err != nil {
 		return err
 	}
@@ -543,55 +592,101 @@ func (n *NodeResources) recoverRuntimeCPURuns() error {
 	if err != nil {
 		return err
 	}
-	var unknown error
+	var structural, rootErr error
+	if len(pending) != 0 {
+		rootErr = n.verifyRuntimeCPUBoundary()
+	}
 	for _, r := range pending {
 		sid := r.sid
 		record, err := n.readRuntimeCPURun(sid)
+		var milli int64
+		if err == nil {
+			milli = record.receipt.Spec.Limit.milli()
+			if n.nativeCustodyFencedLocked(sid) {
+				n.fenceCPULocked(sid, milli)
+			}
+			err = rootErr
+		}
 		if err == nil && record.receipt.Retired {
 			continue
 		}
-		if err == nil && (!record.receipt.Created || record.receipt.Child.Inode == 0) {
-			err = errors.New("original runtimeCPU intent or partial mkdir has no captured child identity; no rediscovery or recreation permitted")
+		if err == nil {
+			err = n.recoverRuntimeCPURun(sid, record, r.reason, r.residentCharge)
 		}
 		if err == nil {
-			var run *RuntimeCPURun
-			allowStartupWeight := record.state == "configured" && (record.residentPhase == "native-starting" ||
-				record.residentPhase == "unknown" && r.reason == startupCleanupPendingReason)
-			run, err = n.runtimeCPU.root.recoverRun(record.receipt, allowStartupWeight)
-			if record.state == "retiring" && errors.Is(err, errRuntimeCPUChildMissing) {
-				// Only ENOENT from opening this exact child under the verified
-				// root proves the unlink. Keep the resident charged until removal.
-				record.receipt.Retired, record.receipt.Configured = true, false
-				err = n.persistRuntimeCPUReceipt(context.Background(), sid, record.operation, record.encoded, record.receipt, "retired")
-				if err == nil {
-					continue
-				}
-				if isRetryableLedgerError(err) {
-					// The original unlink is proven. A fresh open can retry
-					// this exact intent or read the already committed receipt.
-					return &runtimeCPURetirementPendingError{
-						cause: fmt.Errorf("record recovered runtime CPU retirement for %s: %w", sid, err),
-					}
-				}
-			}
-			if run != nil {
-				n.runtimeCPU.runs[sid] = run
-			}
-			if err == nil && (record.state == "unknown" || !record.receipt.Configured) {
-				err = errors.New("original runtimeCPU creation was not confirmed")
-			}
-			if err == nil && run.IsStartupBoosted() {
-				err = run.SettleSteadyWeight()
-			}
-			if err == nil && allowStartupWeight && r.charged < r.declared {
-				err = n.recoverRuntimeCPUStartupCharge(sid, record.residentPhase, r.reason, r.residentCharge)
-			}
+			continue
 		}
-		if err != nil {
-			unknown = errors.Join(unknown, n.runtimeCPUUnknownLocked(sid, r.residentCharge, err))
+		if _, pending := errors.AsType[*runtimeCPURetirementPendingError](err); pending {
+			return err
+		}
+		n.fenceCustodyLocked(sid, r.declared, r.charged)
+		n.fenceCPULocked(sid, milli)
+		if !IsIndeterminateCustody(err) {
+			structural = errors.Join(structural, err)
+			n.latchLedgerErrLocked(err)
+			n.ledgerErrRecoverable = false
+		}
+		_ = n.settleCustodyPromotion(sid, runtimeCPUCustodyUnknownReason)
+	}
+	return structural
+}
+
+func (n *NodeResources) recoverRuntimeCPURun(sid string, record runtimeCPUResourceRun, reason string, charge residentCharge) error {
+	r := record.receipt
+	if record.state == "intent" {
+		// Never discover or recreate an unauthenticated mkdir. Even an empty
+		// intent is a fence until explicit dead-only removal.
+		if n.runtimeCPU.runs[sid] != nil {
+			return errRuntimeCPUDeleteReceiptChanged
+		}
+		if err := n.runtimeCPU.root.proveIntentAbsent(r); err != nil {
+			return err
+		}
+		return errIndeterminateCustody
+	}
+	allowBoost := record.state == "configured" && (record.residentPhase == "native-starting" ||
+		record.residentPhase == "unknown" && reason == startupCleanupPendingReason)
+	run, err := n.runtimeCPU.root.recoverRun(r, allowBoost)
+	if record.state == "retiring" && errors.Is(err, errRuntimeCPUChildMissing) {
+		// Only ENOENT opening this exact child proves the interrupted unlink.
+		r.Retired, r.Configured = true, false
+		err = n.persistRuntimeCPUReceipt(context.Background(), sid, record.operation, record.encoded, r, "retired")
+		if isRetryableLedgerError(err) {
+			return &runtimeCPURetirementPendingError{cause: fmt.Errorf("record recovered runtime CPU retirement for %s: %w", sid, err)}
+		}
+		return err
+	}
+	if run == nil {
+		return err
+	}
+	n.runtimeCPU.runs[sid] = run
+	if err == nil && run.IsStartupBoosted() {
+		err = run.SettleSteadyWeight()
+	}
+	if err != nil || record.state == "unknown" || !r.Configured {
+		run.drain()
+		if failure := run.verifyRetirementCustody(); failure != nil {
+			return failure
+		}
+		return errIndeterminateCustody
+	}
+	if n.nativeCustodyFencedLocked(sid) {
+		run.drain()
+	}
+	if charge.charged < charge.declared {
+		if allowBoost {
+			if err := n.recoverRuntimeCPUStartupCharge(sid, record.residentPhase, reason, charge); err != nil {
+				if isRetryableLedgerError(err) {
+					n.latchLedgerErrLocked(err)
+					return errIndeterminateCustody
+				}
+				return err
+			}
+		} else if n.nativeCustodyFencedLocked(sid) {
+			return errIndeterminateCustody
 		}
 	}
-	return unknown
+	return nil
 }
 
 // A registered birth and a steady weight do not prove Finish committed.
@@ -613,46 +708,48 @@ func (n *NodeResources) recoverRuntimeCPUStartupCharge(sid, phase, reason string
 	return nil
 }
 
-func (n *NodeResources) promoteResidentCharge(sid, reason string) (int64, error) {
+func requireResidentUpdate(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err == nil && changed != 1 {
+		return sql.ErrNoRows
+	}
+	return err
+}
+
+func (n *NodeResources) promoteResidentCharge(sid, reason string) (int64, int64, error) {
 	var charged, maximum int64
 	var writesComplete bool
 	err := n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
 		if err := tx.QueryRow("SELECT charged,bytes FROM resident WHERE sid=?", sid).Scan(&charged, &maximum); err != nil {
 			return err
 		}
-		result, err := tx.Exec(`UPDATE resident SET phase='unknown',charged=bytes,
+		err := requireResidentUpdate(tx.Exec(`UPDATE resident SET phase='unknown',charged=bytes,
 			reason=CASE WHEN reason IN (?,?) THEN reason ELSE ? END WHERE sid=?`,
-			startupCustodyUnknownReason, runtimeCPUCustodyUnknownReason, reason, sid)
+			startupCustodyUnknownReason, runtimeCPUCustodyUnknownReason, reason, sid))
+		if err == nil && n.cfg.Disk != nil {
+			err = requireResidentUpdate(tx.Exec(`UPDATE disk_resident SET phase='unknown',
+				reason=CASE WHEN reason IN (?,?) THEN reason ELSE ? END WHERE sid=?`,
+				startupCustodyUnknownReason, runtimeCPUCustodyUnknownReason, reason, sid))
+		}
 		if err != nil {
 			return err
-		}
-		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-			return errors.New("runtimeCPU resident reservation missing during charge promotion")
-		}
-		if n.cfg.Disk != nil {
-			result, err = tx.Exec(`UPDATE disk_resident SET phase='unknown',
-				reason=CASE WHEN reason IN (?,?) THEN reason ELSE ? END WHERE sid=?`,
-				startupCustodyUnknownReason, runtimeCPUCustodyUnknownReason, reason, sid)
-			if err != nil {
-				return err
-			}
-			if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-				return errors.New("runtimeCPU disk reservation missing during charge promotion")
-			}
 		}
 		writesComplete = true
 		return nil
 	})
 	if err != nil {
-		return 0, ledgerCommitOutcome(err, writesComplete)
+		return 0, 0, ledgerCommitOutcome(err, writesComplete)
 	}
-	return maximum - charged, nil
+	return maximum, maximum - charged, nil
 }
 
 // The caller holds the claim or removal guard for this SID, so an eventual
 // promotion cannot race with refunding the same reservation.
 func (n *NodeResources) settleRuntimeCPURetirementCharge(sid, reason string) error {
-	delta, err := n.promoteResidentCharge(sid, reason)
+	_, delta, err := n.promoteResidentCharge(sid, reason)
 	n.mu.Lock()
 	if n.indeterminateCustody[sid] == 0 {
 		n.committed += delta
@@ -691,72 +788,19 @@ func (n *NodeResources) runtimeCPURetirementPending(sid string, cause error) err
 	return &runtimeCPURetirementPendingError{cause: cause}
 }
 
-// Only for exclusive open/recovery before the authority is published.
-func (n *NodeResources) runtimeCPUUnknownLocked(sid string, r residentCharge, cause error) error {
-	n.fenceCustodyLocked(sid, r.declared, r.charged)
-	_, err := n.promoteResidentCharge(sid, runtimeCPUCustodyUnknownReason)
-	n.latchLedgerErrLocked(errors.Join(cause, err))
-	n.ledgerErrRecoverable = false
-	n.publishCapacityLocked()
-	return n.ledgerErr
-}
-
-func (n *NodeResources) runtimeCPUUnknown(sid string, cause error) error {
-	return n.promoteUnknownCustody(n.db, sid, runtimeCPUCustodyUnknownReason, cause)
-}
-
-// Loss of native custody alone fences the SID. A runtimeCPU failure or an
-// unreadable debit also fences admission independently of the promotion.
-func (n *NodeResources) promoteUnknownCustody(reader *sql.DB, sid, reason string, cause error) error {
-	n.mu.Lock()
-	if c := n.claims[sid]; c != nil {
-		c.fenceCustodyLocked()
-	} else if n.indeterminateCustody[sid] == 0 {
-		// A structural failure can involve the writer itself. Use the
-		// authenticated pre-retirement debit without waiting for it.
-		r := n.removing[sid]
-		if r.declared == 0 {
-			n.mu.Unlock()
-			err := reader.QueryRow("SELECT bytes,charged FROM resident WHERE sid=?", sid).Scan(&r.declared, &r.charged)
-			n.mu.Lock()
-			if err != nil {
-				cause = errors.Join(cause, err)
-			}
-		}
-		n.fenceCustodyLocked(sid, r.declared, r.charged)
-	}
-	if n.runtimeCPU != nil {
-		delete(n.runtimeCPU.pendingRetirementCharges, sid)
-	}
-	if cause != nil {
-		n.latchLedgerErrLocked(cause)
-		n.ledgerErrRecoverable = false
-	}
-	n.publishCapacityLocked()
-	n.mu.Unlock()
-	delta, err := n.promoteResidentCharge(sid, reason)
-	n.mu.Lock()
-	if n.indeterminateCustody[sid] == 0 {
-		n.committed += delta
-	}
-	if err != nil || cause != nil {
-		n.latchLedgerErrLocked(errors.Join(cause, err))
-		n.ledgerErrRecoverable = false
-		err = n.ledgerErr
-	}
-	n.publishCapacityLocked()
-	n.mu.Unlock()
-	if reason == runtimeCPUCustodyUnknownReason {
-		return &runtimeCPUCustodyUnknownError{cause: err}
-	}
-	return err
-}
-
 func (c *StartupClaim) unknownRuntimeCPU(cause error) error {
-	c.node.mu.Lock()
+	n := c.node
+	n.mu.Lock()
 	c.runtimeCPUUnknown = true
-	c.node.mu.Unlock()
-	return c.node.runtimeCPUUnknown(c.sid, cause)
+	n.mu.Unlock()
+	// A failed receipt read is not evidence of a changed receipt. Verify
+	// the original boundary before reopening, even if the debit commits.
+	if n.runtimeCPU != nil && (isSQLiteContentionError(cause) || isSQLiteFullResult(cause)) {
+		n.recordFenceCheck(c.sid, cause)
+		err := n.promoteUnknownCustody(n.readHandle(), c.sid, nil)
+		return &runtimeCPUCustodyUnknownError{cause: errors.Join(cause, err)}
+	}
+	return n.runtimeCPUUnknown(c.sid, cause)
 }
 
 func (c *StartupClaim) beginRuntimeCPUNative() error {
@@ -799,10 +843,7 @@ func (c *StartupClaim) beginRuntimeCPUNative() error {
 	}
 	p := n.cfg.RuntimeCPU
 	receipt := n.runtimeCPU.receipt
-	quota := p.QuotaUS
-	if p.ScaleByVCPU {
-		quota = p.scaledQuotaUS(receipt.ParentLimit, c.vcpus)
-	}
+	quota := p.runQuota(receipt.ParentLimit, c.vcpus)
 	receipt.Spec = RuntimeCPURunSpec{Name: "run-" + operation, PoolID: n.identity, Home: owner, OperationID: operation, Limit: RuntimeCPULimit{QuotaUS: quota, PeriodUS: p.PeriodUS}, Weight: p.Weight, StartupWeight: p.StartupWeight}
 	encoded, err := runtimeCPUEncodeReceipt(receipt)
 	if err != nil {
@@ -820,6 +861,7 @@ func (c *StartupClaim) beginRuntimeCPUNative() error {
 	n.mu.Lock()
 	c.nativeIntent = true
 	c.runtimeCPUOperation = operation
+	c.runtimeCPUMilli = receipt.Spec.Limit.milli()
 	n.mu.Unlock()
 	run, createErr := n.runtimeCPU.root.createRun(receipt.Spec, c.trace)
 	return c.completeRuntimeCPUCreation(run, createErr, operation, encoded)
@@ -831,10 +873,11 @@ func (c *StartupClaim) completeRuntimeCPUCreation(run *RuntimeCPURun, createErr 
 	var receipt RuntimeCPUReceipt
 	var err error
 	if run != nil {
+		receipt = run.Receipt()
 		n.mu.Lock()
 		n.runtimeCPU.runs[c.sid] = run
+		c.runtimeCPUMilli = receipt.Spec.Limit.milli()
 		n.mu.Unlock()
-		receipt = run.Receipt()
 		if createErr == nil && n.cfg.DiskIO != nil {
 			var dev DeviceID
 			dev, createErr = n.resolveDevice(receipt.Spec.Home)
@@ -848,12 +891,16 @@ func (c *StartupClaim) completeRuntimeCPUCreation(run *RuntimeCPURun, createErr 
 		}
 		err = n.persistRuntimeCPUReceipt(c.writeContext(), c.sid, operation, encoded, receipt, state)
 	}
-	if createErr != nil || run == nil || err != nil || !receipt.Configured {
-		cause := errors.Join(createErr, err)
-		if cause == nil {
-			cause = errors.New("original runtimeCPU group was not configured")
-		}
-		return c.unknownRuntimeCPU(cause)
+	if err != nil {
+		// A captured handle without its durable receipt is structural
+		// even if the failed SQLite statement itself was retryable.
+		return errors.Join(createErr, c.unknownRuntimeCPU(errors.Join(errRuntimeCPUDeleteReceiptChanged, err)))
+	}
+	if createErr == nil && !receipt.Configured {
+		createErr = errors.New("original runtimeCPU group was not configured")
+	}
+	if createErr != nil {
+		return c.loseRuntimeCPUCustody(createErr)
 	}
 	return nil
 }
@@ -886,7 +933,7 @@ func (n *NodeResources) persistRuntimeCPUIntent(ctx context.Context, sid, owner,
 			return errors.New("original runtimeCPU resident reservation changed before intent")
 		}
 		if n.cfg.Disk != nil {
-			if _, err = tx.Exec("UPDATE disk_resident SET phase='native-starting',reason=?,guest_inodes=COALESCE(NULLIF(?,0),guest_inodes) WHERE sid=? AND owner=?", startupCustodyPendingReason, guest, sid, owner); err != nil {
+			if err = requireResidentUpdate(tx.Exec("UPDATE disk_resident SET phase='native-starting',reason=?,guest_inodes=COALESCE(NULLIF(?,0),guest_inodes) WHERE sid=? AND owner=?", startupCustodyPendingReason, guest, sid, owner)); err != nil {
 				return err
 			}
 		}
@@ -910,7 +957,8 @@ func (n *NodeResources) persistRuntimeCPUReceipt(ctx context.Context, sid, opera
 	if err != nil {
 		return err
 	}
-	return n.batcher.Do(ctx, n.db, func(tx *sql.Tx) error {
+	var written bool
+	err = n.batcher.Do(ctx, n.db, func(tx *sql.Tx) error {
 		result, err := tx.Exec(`UPDATE runtime_cpu_run SET receipt=?,state=?
 			WHERE sid=? AND owner=? AND operation=? AND receipt=? AND state='intent'`,
 			encoded, state, sid, receipt.Spec.Home, operation, previous)
@@ -918,10 +966,12 @@ func (n *NodeResources) persistRuntimeCPUReceipt(ctx context.Context, sid, opera
 			return err
 		}
 		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-			return errors.New("original runtimeCPU durable receipt changed")
+			return errRuntimeCPUDeleteReceiptChanged
 		}
+		written = true
 		return nil
 	})
+	return ledgerCommitOutcome(err, written)
 }
 
 // startNativeCommand is the sole original-claim launch hook. It synchronously
@@ -968,15 +1018,16 @@ func (c *StartupClaim) launchNative(cmd *exec.Cmd) (RuntimeCPUPlacement, error) 
 	if err == nil {
 		err = n.verifyRuntimeCPUPolicy()
 	}
-	if err == nil {
-		if cmd == nil {
-			placement, err = run.Placement()
-		} else {
-			err = run.Start(cmd)
-		}
-	}
 	if err != nil {
 		return RuntimeCPUPlacement{}, c.unknownRuntimeCPU(err)
+	}
+	if cmd == nil {
+		placement, err = run.Placement()
+	} else {
+		err = run.Start(cmd)
+	}
+	if err != nil {
+		return RuntimeCPUPlacement{}, c.loseRuntimeCPUCustody(err)
 	}
 	return placement, nil
 }
@@ -988,17 +1039,16 @@ func (c *StartupClaim) validateRuntimeCPURegistration(id RunIdentity, executable
 	if err == nil && (!c.startAttempted || c.runtimeCPUUnknown || record.operation != c.runtimeCPUOperation || record.state != "configured" || run == nil || run.Receipt() != record.receipt) {
 		err = errors.New("native registration requires the original started runtimeCPU group")
 	}
-	if err == nil {
-		validator, ok := n.reader.(interface {
-			validateRuntimeCPU(RunIdentity, string, *RuntimeCPURun) (executableIdentity, error)
-		})
-		if !ok {
-			err = errors.New("resource reader cannot prove original runtimeCPU child membership")
-		} else {
-			proof, err = validator.validateRuntimeCPU(id, executable, run)
-		}
+	if err != nil {
+		return proof, c.unknownRuntimeCPU(err)
 	}
-	return proof, err
+	validator, ok := n.reader.(interface {
+		validateRuntimeCPU(RunIdentity, string, *RuntimeCPURun) (executableIdentity, error)
+	})
+	if !ok {
+		return proof, c.unknownRuntimeCPU(errors.New("resource reader cannot prove original runtimeCPU child membership"))
+	}
+	return validator.validateRuntimeCPU(id, executable, run)
 }
 
 // Called only at existing native-absence cutpoints, or for a reservation that
@@ -1028,7 +1078,7 @@ func (n *NodeResources) prepareRetireRuntimeCPURunForDelete(ctx context.Context,
 	n.mu.Lock()
 	run := n.runtimeCPU.runs[sid]
 	if err == nil && n.removingLocked(sid) {
-		n.removing[sid] = charge
+		n.removing[sid].residentCharge = charge
 	}
 	n.mu.Unlock()
 	if !operation.Valid {
@@ -1036,7 +1086,7 @@ func (n *NodeResources) prepareRetireRuntimeCPURunForDelete(ctx context.Context,
 			return nil, false, n.runtimeCPUUnknown(sid, errors.New("retained runtimeCPU custody has no original durable operation"))
 		}
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, false, nil
+			return nil, false, n.verifyNoRuntimeCPUOrphan(ctx, sid)
 		}
 		if phase == "reserved" && previous == (RunIdentity{}) {
 			return nil, true, nil
@@ -1058,7 +1108,23 @@ func (n *NodeResources) prepareRetireRuntimeCPURunForDelete(ctx context.Context,
 	if err = n.verifyRuntimeCPUPolicyFast(); err != nil {
 		return nil, false, n.runtimeCPURetirementReadFailed(sid, run, err)
 	}
-	if !record.receipt.Retired {
+	if record.state == "intent" {
+		if run != nil {
+			return nil, false, n.runtimeCPUUnknown(sid, errRuntimeCPUDeleteReceiptChanged)
+		}
+		if err = n.verifyRuntimeCPUBoundary(); err != nil {
+			return nil, false, n.runtimeCPURetirementReadFailed(sid, nil, err)
+		}
+		if err = n.runtimeCPU.root.proveIntentAbsent(record.receipt); err != nil {
+			if IsIndeterminateCustody(err) {
+				n.mu.Lock()
+				n.fenceCPULocked(sid, record.receipt.Spec.Limit.milli())
+				n.mu.Unlock()
+				return nil, false, errors.Join(err, n.promoteUnknownCustody(n.readHandle(), sid, nil))
+			}
+			return nil, false, n.runtimeCPUUnknown(sid, err)
+		}
+	} else if !record.receipt.Retired {
 		run, err = n.retireOriginalRuntimeCPURun(sid, record, run)
 		if err != nil {
 			return nil, false, err
@@ -1070,7 +1136,7 @@ func (n *NodeResources) prepareRetireRuntimeCPURunForDelete(ctx context.Context,
 }
 
 func (n *NodeResources) runtimeCPURetirementReadFailed(sid string, run *RuntimeCPURun, err error) error {
-	if !isRetryableLedgerError(err) {
+	if !isSQLiteContentionError(err) && !isSQLiteFullResult(err) {
 		return n.runtimeCPUUnknown(sid, err)
 	}
 	if run != nil {
@@ -1120,6 +1186,11 @@ func (n *NodeResources) retireRuntimeCPURun(sid string) error {
 	if err := n.verifyRuntimeCPUPolicy(); err != nil {
 		return n.runtimeCPURetirementReadFailed(sid, run, err)
 	}
+	if record.state == "intent" {
+		// Even ENOENT does not authorize a second launch. Only explicit
+		// absence settlement can consume an interrupted creation intent.
+		return n.loseRuntimeCPUCustody(sid, errIndeterminateCustody)
+	}
 	if record.receipt.Retired {
 		if run == nil {
 			return nil
@@ -1132,17 +1203,21 @@ func (n *NodeResources) retireRuntimeCPURun(sid string) error {
 		if err != nil {
 			return err
 		}
-		if err = n.persistRuntimeCPUReceipt(context.Background(), sid, record.operation, record.encoded, run.Receipt(), "retired"); err != nil {
+		retired := record.receipt
+		retired.Retired, retired.Configured = true, false
+		if err = n.persistRuntimeCPUReceipt(context.Background(), sid, record.operation, record.encoded, retired, "retired"); err != nil {
 			// Whether the write rolled back or left the exact retired
 			// receipt, the same retained handle can prove it on retry.
 			return n.runtimeCPURetirementReadFailed(sid, run, err)
 		}
 	}
-	n.mu.Lock()
-	delete(n.runtimeCPU.runs, sid)
-	n.mu.Unlock()
-	if err := run.Close(); err != nil {
-		slog.Warn("close retired runtime CPU custody", "error", err)
+	if run != nil {
+		n.mu.Lock()
+		delete(n.runtimeCPU.runs, sid)
+		n.mu.Unlock()
+		if err := run.Close(); err != nil {
+			slog.Warn("close retired runtime CPU custody", "error", err)
+		}
 	}
 	return nil
 }
@@ -1151,31 +1226,39 @@ func (n *NodeResources) retireOriginalRuntimeCPURun(sid string, record runtimeCP
 	if !record.receipt.Created || record.receipt.Child.Inode == 0 {
 		return nil, n.runtimeCPUUnknown(sid, errors.New("original runtimeCPU mkdir/identity remains unknown; path absence cannot retire it"))
 	}
-	if run == nil {
-		var err error
-		run, err = n.runtimeCPU.root.RecoverRun(record.receipt)
-		if run != nil {
-			n.mu.Lock()
-			n.runtimeCPU.runs[sid] = run
-			n.mu.Unlock()
+	if !record.matchesHandle(run) {
+		return nil, n.runtimeCPUUnknown(sid, errRuntimeCPUDeleteReceiptChanged)
+	}
+	if err := n.runtimeCPU.root.verifyRoot(); err != nil {
+		return nil, n.runtimeCPUUnknown(sid, err)
+	}
+	if run == nil || record.state == "retiring" {
+		original, err := n.runtimeCPU.root.openOriginalForRetirement(record.receipt)
+		if record.state == "retiring" && errors.Is(err, errRuntimeCPUChildMissing) {
+			if err := run.verifyRetirementUnlinked(); err != nil {
+				return nil, n.runtimeCPUUnknown(sid, err)
+			}
+			return run, nil
 		}
 		if err != nil {
 			return nil, n.runtimeCPUUnknown(sid, err)
 		}
+		if run == nil {
+			run = original
+			n.mu.Lock()
+			n.runtimeCPU.runs[sid] = run
+			n.mu.Unlock()
+		} else {
+			original.Close()
+		}
 	}
-	// A failed receipt write after mkdir/retire must never turn the in-memory
-	// original into a newly observed child. Only that same operation may settle.
-	current, retired := run.Receipt(), record.receipt
-	retired.Retired, retired.Configured = true, false
-	if current != record.receipt && current != retired {
-		return nil, n.runtimeCPUUnknown(sid, errors.New("in-memory original runtimeCPU custody differs from its durable receipt"))
+	// Never turn a missing, substituted or unbounded group into evidence
+	// of our own unlink. A retry keeps the original intent and receipt.
+	if err := run.verifyRetirementCustody(); err != nil {
+		return nil, n.runtimeCPUUnknown(sid, err)
 	}
 	if record.state != "retiring" {
-		// Never turn an already missing or substituted group into evidence
-		// of our own unlink. A retry keeps the original intent and receipt.
-		if err := run.verifyRetirementCustody(); err != nil {
-			return nil, n.runtimeCPUUnknown(sid, err)
-		}
+		var written bool
 		err := n.batcher.Do(context.Background(), n.db, func(tx *sql.Tx) error {
 			result, err := tx.Exec(`UPDATE runtime_cpu_run SET state='intent'
 				WHERE sid=? AND owner=? AND operation=? AND receipt=? AND state=?`,
@@ -1186,10 +1269,11 @@ func (n *NodeResources) retireOriginalRuntimeCPURun(sid string, record runtimeCP
 			if changed, err := result.RowsAffected(); err != nil || changed != 1 {
 				return errRuntimeCPUDeleteReceiptChanged
 			}
+			written = true
 			return nil
 		})
 		if err != nil {
-			return nil, n.runtimeCPURetirementReadFailed(sid, run, err)
+			return nil, n.runtimeCPURetirementReadFailed(sid, run, ledgerCommitOutcome(err, written))
 		}
 	}
 	if err := run.Retire(); err != nil {

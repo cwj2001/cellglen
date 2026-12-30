@@ -83,13 +83,15 @@ func TestAsyncQueuedPlacementAndPhysicalAdmission(t *testing.T) {
 				mustOK(t, err)
 				mustOK(t, ValidatePlacementInfo(info))
 				v := info.Placement.Capacity.Values
-				cpu := max(0, int64(source.obs.CPUCount)*1000-n*1000)
+				ceiling := int64(source.obs.CPUCount) * 1000
+				cpu := max(0, ceiling-n*1000)
 				if limit == "cpu" && info.Heartbeat.Accepting != (n < 2) {
 					t.Fatalf("queue depth %d: accepting=%t", n, info.Heartbeat.Accepting)
 				}
 				ram := cfg.MemoryPoolBytes - n*memory
-				if hint == nil || hint.Waiting != n || hint.AvailableCPUMilli != cpu || hint.AvailableMemoryBytes != ram ||
-					*v.Waiting != n || *v.AvailableCPUMilli != cpu || *v.AvailableMemoryBytes != ram ||
+				if hint == nil || hint.CapacityCPUMilli == nil || *hint.CapacityCPUMilli != ceiling ||
+					hint.Waiting != n || hint.AvailableCPUMilli != cpu || hint.AvailableMemoryBytes != ram ||
+					*v.CapacityCPUMilli != ceiling || *v.Waiting != n || *v.AvailableCPUMilli != cpu || *v.AvailableMemoryBytes != ram ||
 					*v.PendingMemoryBytes != n*memory || *v.CommittedMemoryBytes != n*memory {
 					t.Fatalf("queued=%d hint=%+v; cpu=%d memory=%d pending=%d waiting=%d", n, hint, *v.AvailableCPUMilli, *v.AvailableMemoryBytes, *v.PendingMemoryBytes, *v.Waiting)
 				}
@@ -182,6 +184,7 @@ func TestCommandPlacementHints(t *testing.T) {
 		t.Helper()
 		if got == nil || got.ResourceEpoch != info.Placement.ResourceEpoch || got.ResourceSequence <= seq ||
 			got.PolicyVersion != version || got.CreateGateOpen != (slots > 0) || got.AvailableSlots != slots ||
+			got.CapacityCPUMilli == nil || *got.CapacityCPUMilli != *info.Placement.Capacity.Values.CapacityCPUMilli ||
 			got.ActiveStartupClaims != 0 || got.Waiting != 0 || got.AvailableCPUMilli != 2000 || got.AvailableMemoryBytes != 8<<30 {
 			t.Fatalf("incorrect post-command placement: %+v", got)
 		}
@@ -226,6 +229,19 @@ func TestCommandPlacementHints(t *testing.T) {
 	var e *Error
 	if !errors.As(err, &e) || e.AuthenticatedDisposition() || NotAccepted(err) || e.PlacementHint != nil {
 		t.Fatalf("owner mismatch supplied a disposition or hint: %v", err)
+	}
+}
+
+func TestPlacementRefusalHintPreservesZeroCPUCeiling(t *testing.T) {
+	body, err := json.Marshal(response{
+		Code: "node_capacity", CleanupConfirmed: true,
+		PlacementHint: &PlacementCapacityHint{CapacityCPUMilli: new(int64)},
+	})
+	mustOK(t, err)
+	var out peerResponse
+	mustOK(t, json.Unmarshal(body, &out))
+	if hint := out.PlacementHint; hint == nil || hint.CapacityCPUMilli == nil || *hint.CapacityCPUMilli != 0 {
+		t.Fatalf("zero ceiling was not preserved in refusal feedback: %+v", hint)
 	}
 }
 

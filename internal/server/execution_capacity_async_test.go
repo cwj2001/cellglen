@@ -324,6 +324,65 @@ func checkCapacityProjectedSlots(t *testing.T, mode string, async, p2c bool) {
 	}
 }
 
+func TestCapacityQueueFitsEffectiveStartupCPUCeiling(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 1)
+	n := nodes[0]
+	r := capacityRequest{templateID: "test", async: true, storage: placementStorage{Mode: "none"}}
+	for _, ceiling := range []int64{0, 999, 1000} {
+		capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+			info.Heartbeat.CPUCapacityMilli = 8000
+			v := info.Placement.Capacity.Values
+			v.StartupOverflowMode, *v.StartupOverflowMaxQueued = "queue", 8
+			*v.CapacityCPUMilli, *v.AvailableCPUMilli = ceiling, 0
+			*v.ClaimedCPUMilli, *v.ActiveStartupClaims = 1000, 1
+		})
+		rank, ok := d.rankCapacity(n, &r, time.Now())
+		want := ceiling == 1000
+		if ok != want || ok && (rank.immediateCPU || rank.startup.slots != 1) {
+			t.Fatalf("ceiling=%d: got queue fit=%t, rank=%+v; want fit=%t", ceiling, ok, rank, want)
+		}
+	}
+}
+
+func TestCapacityHintUpdatesQueueStartupCPUCeiling(t *testing.T) {
+	d, nodes := capacityTestRouter(t, 1)
+	n := nodes[0]
+	r := capacityRequest{templateID: "test", async: true, storage: placementStorage{Mode: "none"}}
+	capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+		v := info.Placement.Capacity.Values
+		v.StartupOverflowMode, *v.StartupOverflowMaxQueued = "queue", 8
+		*v.CapacityCPUMilli, *v.AvailableCPUMilli = 2000, 0
+	})
+	hint := func(ceiling *int64, available int64, wantAccepted bool) {
+		t.Helper()
+		sequence := n.placement.sequence + 1
+		d.acceptPlacementHint(n, &nodeagent.PlacementCapacityHint{
+			ResourceEpoch: n.placement.epoch, ResourceSequence: sequence, PolicyVersion: n.policyVersion,
+			CreateGateOpen: true, AvailableSlots: 1, CapacityCPUMilli: ceiling, AvailableCPUMilli: available,
+			AvailableMemoryBytes: 128 << 20,
+		}, 0)
+		if accepted := n.placement.sequence == sequence; accepted != wantAccepted {
+			t.Fatalf("hint accepted=%t, want %t", accepted, wantAccepted)
+		}
+	}
+	check := func(wantSlots uint64) {
+		t.Helper()
+		rank, ok := d.rankCapacity(n, &r, time.Now())
+		if ok != (wantSlots != 0) || ok && rank.startup.slots != wantSlots {
+			t.Fatalf("want %d slots after feedback: fit=%t, rank=%+v", wantSlots, ok, rank)
+		}
+	}
+	zero, restored := int64(0), int64(4000)
+	hint(&zero, 1000, false)
+	check(2)
+	hint(&zero, 0, true)
+	check(0)
+	hint(nil, 0, true) // Legacy omission cannot erase an observed zero ceiling.
+	check(0)
+	hint(&restored, restored, true)
+	check(4)
+}
+
 func TestCapacityUnknownSlotsCannotReopenGate(t *testing.T) {
 	d, nodes := capacityTestRouter(t, 1)
 	n := nodes[0]

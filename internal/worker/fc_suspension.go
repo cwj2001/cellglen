@@ -589,7 +589,7 @@ func (f *Firecracker) ProveInstanceAbsent(ctx context.Context, id string) error 
 		return errors.New("invalid absence identity")
 	}
 	if f.w.resources.NativeCustodyUnknown(id) {
-		return errIndeterminateCustody
+		return f.proveFencedInstanceAbsent(ctx, id)
 	}
 	run, tracked, err := f.w.resources.residentIdentityContext(ctx, id, f.Config().Home)
 	if err != nil {
@@ -609,10 +609,8 @@ func (f *Firecracker) ProveInstanceAbsent(ctx context.Context, id string) error 
 	} else if _, alive, err := f.driver.Alive(id); err != nil || alive {
 		return errors.New("Firecracker VM absence unproven")
 	}
-	for _, p := range []string{f.vmDir(id), f.netPath(id), f.materializedSnapshotDir(id)} {
-		if _, err := os.Lstat(p); !os.IsNotExist(err) {
-			return errors.New("Firecracker VM residue remains")
-		}
+	if err := f.proveNoVMResidue(id); err != nil {
+		return err
 	}
 	return ctx.Err()
 }

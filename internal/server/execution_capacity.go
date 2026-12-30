@@ -16,6 +16,7 @@ import (
 type placementObservation struct {
 	info             *nodeagent.PlacementInfo
 	hint             nodeagent.PlacementCapacityHint
+	hintCPUCapacity  int64
 	epoch            string
 	sequence         uint64
 	resourceDeadline time.Time
@@ -126,13 +127,21 @@ func (d *executionRouter) acceptPlacementHint(n *executionNode, h *nodeagent.Pla
 		return
 	}
 	v := p.info.Capacity.Values
+	cpuCapacity := *v.CapacityCPUMilli
+	if h.CapacityCPUMilli != nil {
+		cpuCapacity = *h.CapacityCPUMilli
+	} else if p.hint.ResourceSequence != 0 {
+		// An omitted ceiling cannot supersede the last explicit one.
+		cpuCapacity = p.hintCPUCapacity
+	}
 	if h.AvailableSlots < 0 || h.AvailableSlots > n.config.MaxInstances || h.CreateGateOpen != (h.AvailableSlots > 0) ||
-		h.AvailableCPUMilli < 0 || h.AvailableCPUMilli > *v.CapacityCPUMilli ||
+		cpuCapacity < 0 || h.AvailableCPUMilli < 0 || h.AvailableCPUMilli > cpuCapacity ||
 		h.AvailableMemoryBytes < 0 || h.AvailableMemoryBytes > *v.MemoryPoolBytes ||
 		h.ActiveStartupClaims < 0 || h.Waiting < 0 {
 		return
 	}
 	p.sequence, p.hint = h.ResourceSequence, *h
+	p.hintCPUCapacity, p.hint.CapacityCPUMilli = cpuCapacity, nil
 	p.resourceDeadline = time.Now().Add(lifetime - rtt)
 	n.observeWaiting(h.Waiting)
 	n.clearCooldownOnCapacity()
@@ -148,6 +157,7 @@ func (n *executionNode) observeWaiting(waiting int64) {
 type capacityHeadroom struct {
 	open, hasSlots            bool
 	slots                     int
+	cpuCapacity               int64
 	cpu, ram, active, waiting int64
 }
 
@@ -156,12 +166,12 @@ type capacityHeadroom struct {
 func (p *placementObservation) headroom() capacityHeadroom {
 	if h := &p.hint; h.ResourceSequence != 0 {
 		return capacityHeadroom{
-			open: h.CreateGateOpen, hasSlots: true, slots: h.AvailableSlots,
+			open: h.CreateGateOpen, hasSlots: true, slots: h.AvailableSlots, cpuCapacity: p.hintCPUCapacity,
 			cpu: h.AvailableCPUMilli, ram: h.AvailableMemoryBytes, active: h.ActiveStartupClaims, waiting: h.Waiting,
 		}
 	}
 	g, v := p.info.CreateGate, p.info.Capacity.Values
-	h := capacityHeadroom{cpu: *v.AvailableCPUMilli, ram: *v.AvailableMemoryBytes, active: *v.ActiveStartupClaims, waiting: *v.Waiting}
+	h := capacityHeadroom{cpuCapacity: *v.CapacityCPUMilli, cpu: *v.AvailableCPUMilli, ram: *v.AvailableMemoryBytes, active: *v.ActiveStartupClaims, waiting: *v.Waiting}
 	if g.AvailableSlots != nil {
 		h.slots, h.hasSlots = *g.AvailableSlots, true
 		h.open = g.State == "open" && h.slots > 0
@@ -204,7 +214,7 @@ func (d *executionRouter) sampleCapacity(r *capacityRequest) {
 					continue
 				}
 				if r.p2c {
-					weight = n.startupSlots(demand.cpuMilli)
+					weight = n.placement.headroom().startupSlots(demand.cpuMilli)
 				}
 			} else {
 				if !r.labels.allows(n) || !d.allowsScheduling(n, r.tolerations) {
@@ -316,8 +326,8 @@ func (r capacityRank) rankPressure() uint64 {
 	return ComposeBps(r.startup.pressure(r.projectedPressure), r.burstPenalty)
 }
 
-func (n *executionNode) startupSlots(cpuMilli int64) uint64 {
-	return uint64(*n.placement.info.Capacity.Values.CapacityCPUMilli / cpuMilli)
+func (h capacityHeadroom) startupSlots(cpuMilli int64) uint64 {
+	return uint64(h.cpuCapacity / cpuMilli)
 }
 
 func (d *executionRouter) capacityDemand(n *executionNode, r *capacityRequest, now time.Time) (selectionDemand, bool) {
@@ -364,7 +374,7 @@ func (d *executionRouter) capacityDemand(n *executionNode, r *capacityRequest, n
 	ram := worker.StartupMemoryDemand(int64(profile.MemoryMB)<<20, v.StartupMemoryPercent)
 	cpuAccepting := cpu <= h.cpu
 	if v.StartupOverflowMode == "queue" {
-		cpuAccepting = cpu <= *v.CapacityCPUMilli && h.waiting < int64(*v.StartupOverflowMaxQueued)
+		cpuAccepting = cpu <= h.cpuCapacity && h.waiting < int64(*v.StartupOverflowMaxQueued)
 	}
 	if !cpuAccepting || ram > h.ram {
 		return selectionDemand{}, false
@@ -432,8 +442,8 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 	v := n.placement.info.Capacity.Values
 	cpu, ram, diskBytes, inodes := demand.cpuMilli, demand.memoryBytes, demand.diskBytes, demand.inodes
 	h := n.placement.headroom()
-	cpuUsed, ramUsed := *v.CapacityCPUMilli-h.cpu, *v.MemoryPoolBytes-h.ram
-	pressure := max(pressureBasisPoints(cpuUsed, *v.CapacityCPUMilli), pressureBasisPoints(ramUsed, *v.MemoryPoolBytes))
+	cpuUsed, ramUsed := h.cpuCapacity-h.cpu, *v.MemoryPoolBytes-h.ram
+	pressure := max(pressureBasisPoints(cpuUsed, h.cpuCapacity), pressureBasisPoints(ramUsed, *v.MemoryPoolBytes))
 	if dk := v.Disk; dk != nil {
 		pressure = max(pressure,
 			pressureBasisPoints(*dk.PoolBytes-*dk.AvailableBytes, *dk.PoolBytes),
@@ -459,7 +469,7 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 	if inFlight != (selectionDemand{}) {
 		cpuUsed = saturatingAddInt64(cpuUsed, inFlight.cpuMilli)
 		ramUsed = saturatingAddInt64(ramUsed, inFlight.memoryBytes)
-		projectedPressure = max(pressure, pressureBasisPoints(cpuUsed, *v.CapacityCPUMilli), pressureBasisPoints(ramUsed, *v.MemoryPoolBytes))
+		projectedPressure = max(pressure, pressureBasisPoints(cpuUsed, h.cpuCapacity), pressureBasisPoints(ramUsed, *v.MemoryPoolBytes))
 		if dk := v.Disk; dk != nil {
 			diskUsed := saturatingAddInt64(*dk.PoolBytes-*dk.AvailableBytes, inFlight.diskBytes)
 			inodesUsed := saturatingAddInt64(*dk.InodePool-*dk.AvailableInodes, inFlight.inodes)
@@ -502,7 +512,7 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 		burstPenalty:          burstPenalty,
 		labelPreference:       r.labels[n],
 		softTaints:            d.softTaints(n, r.tolerations),
-		startup:               startupLoad{inFlight: uint64(startupInFlight), slots: n.startupSlots(cpu)},
+		startup:               startupLoad{inFlight: uint64(startupInFlight), slots: h.startupSlots(cpu)},
 		preferred:             pressure <= 8000 && h.waiting == 0 && active == 0,
 		immediateCPU:          immediateCPU,
 		projectedSlotFit:      projectedSlotFit,

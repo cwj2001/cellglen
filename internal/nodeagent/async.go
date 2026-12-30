@@ -236,13 +236,13 @@ func (a *Agent) asyncCapacityLocked(ctx context.Context, t TemplateInfo) (startu
 	// Use one worker cut for pending claims and the available headroom they
 	// already debit. Project exactly the same outstanding promises as Info.
 	obs := r.ObservePlacementCapacity(ctx)
-	if obs.ResourceSequence == 0 {
+	if obs.ResourceSequence == 0 || d.cpu > obs.StartupCPUCapacityMilli {
 		return d, false
 	}
 	s.project(&obs)
 	c := &obs.Capacity
 	if p := r.StartupOverflow(); p.Mode == "queue" {
-		if d.cpu > budget.CapacityCPU || c.Waiting >= p.MaxQueued {
+		if c.Waiting >= p.MaxQueued {
 			return d, false
 		}
 	} else if budget.AvailableCPU < d.cpu || s.queuedCPUMilli > budget.AvailableCPU-d.cpu {
@@ -335,8 +335,12 @@ func (a *Agent) asyncStartupSlot(ctx context.Context, cpu int64, expires time.Ti
 	wait, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	for delay := time.Millisecond; ; delay = min(2*delay, 50*time.Millisecond) {
+		// The published ceiling may have shrunk since the job was admitted.
+		if capacity, known := a.resources.StartupCPUCapacityMilli(); known && cpu > capacity && wait.Err() == nil {
+			return nil, worker.ErrStartupCPUCapacity
+		}
 		release, err := a.resources.AcquireStartupSlot(wait, cpu)
-		if !errors.Is(err, worker.ErrResourceUnavailable) {
+		if !errors.Is(err, worker.ErrResourceUnavailable) || errors.Is(err, worker.ErrStartupCPUCapacity) {
 			return release, err
 		}
 		select {

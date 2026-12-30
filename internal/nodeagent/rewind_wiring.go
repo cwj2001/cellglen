@@ -103,7 +103,7 @@ func (a *Agent) rewindInstanceLocked(id string, restore bool) (core.Instance, er
 	if a.active[id] {
 		return i, ErrRewindInProgress
 	}
-	if a.custodyUnknown[id] {
+	if a.hasUnknownCustodyLocked(id) {
 		return i, remoteError(custodyPending())
 	}
 	if a.egressIntegrityFencedLocked(id) {

@@ -223,13 +223,17 @@ func TestRuntimeCPUFailedWeightRetriesOnlyUnknownCharge(t *testing.T) {
 			}
 			check := func(durable bool) {
 				t.Helper()
-				requireLedgerAdmissionFenced(t, n)
+				if !durable {
+					requireLedgerAdmissionFenced(t, n)
+				} else if n.ledgerErr != nil || !n.Admission(1000, 1<<30).Accepting {
+					t.Fatalf("healthy writer left node fenced: %v", n.ledgerErr)
+				}
 				var phase, reason string
 				var charged, declared int64
 				fcMust(t, n.db.QueryRow("SELECT phase,reason,charged,bytes FROM resident WHERE sid=?", claim.sid).Scan(&phase, &reason, &charged, &declared))
-				if n.ledgerErrRecoverable || n.committed != declared || n.ObserveCapacity(t.Context()).CommittedMemoryBytes != declared ||
-					n.cpu != 0 || n.pending != 0 || n.runtimeCPU.runs[claim.sid] != run {
-					t.Fatalf("lost full commitment, original custody or structural fence: %+v", n.Status())
+				if n.ledgerErrRecoverable == durable || n.committed != declared || n.ObserveCapacity(t.Context()).CommittedMemoryBytes != declared ||
+					n.cpu != 0 || n.pending != 0 || n.runtimeCPU.runs[claim.sid] != run || !n.NativeCustodyUnknown(claim.sid) || n.fencedCPU != 1000 {
+					t.Fatalf("lost full commitment, original custody or SID fence: %+v", n.Status())
 				}
 				if durable {
 					if phase != "unknown" || reason != runtimeCPUCustodyUnknownReason || charged != declared || n.claims[claim.sid] != nil {
@@ -306,11 +310,15 @@ func TestRuntimeCPUFailedWeightAndChargeReopen(t *testing.T) {
 			}
 			healthy := tc.cgroupOK && tc.writerOK
 			if charged != want || n.committed != claim.declaredMemory || n.ObserveCapacity(t.Context()).CommittedMemoryBytes != claim.declaredMemory ||
-				(n.ledgerErr == nil) != healthy || n.NativeCustodyUnknown(claim.sid) == healthy {
+				(n.ledgerErr == nil) != tc.writerOK || n.NativeCustodyUnknown(claim.sid) == healthy {
 				t.Fatalf("reopen weakened registered custody: charged=%d committed=%d fence=%v ledger=%v", charged, n.committed, n.indeterminateCustody, n.ledgerErr)
 			}
 			if !healthy {
-				requireLedgerAdmissionFenced(t, n)
+				if !tc.writerOK {
+					requireLedgerAdmissionFenced(t, n)
+				} else if !n.Admission(1000, 1<<30).Accepting || n.fencedCPU != 1000 {
+					t.Fatalf("weight drift fenced unrelated SIDs: %+v", n.Status())
+				}
 				if n.indeterminateCustody[claim.sid] != claim.declaredMemory || n.ledgerErrRecoverable {
 					t.Fatalf("failed recovery retained a partial or recoverable fence: %+v", n.Status())
 				}
@@ -331,12 +339,14 @@ func TestRuntimeCPUAsyncCustodyLossSurvivesClaimFinish(t *testing.T) {
 	if err := claim.Finish(true, true); !IsIndeterminateCustody(err) {
 		t.Fatalf("finish allowed ready publication after custody loss: %v", err)
 	}
-	requireLedgerAdmissionFenced(t, n)
+	if !n.AdmissionWithDisk(1000, 1<<30, claim.diskBytes, claim.diskInodes).Accepting {
+		t.Fatalf("async custody loss blocked unrelated SIDs: %+v", n.Status())
+	}
 	var charge int64
 	var reason, diskReason string
 	fcMust(t, n.db.QueryRow(`SELECT charged,r.reason,d.reason FROM resident r JOIN disk_resident d USING(sid)
 		WHERE sid=?`, claim.sid).Scan(&charge, &reason, &diskReason))
-	if !n.NativeCustodyUnknown(claim.sid) || n.ledgerErrRecoverable || !errors.Is(n.ledgerErr, cause) ||
+	if !n.NativeCustodyUnknown(claim.sid) || n.ledgerErrRecoverable || n.ledgerErr != nil || n.fencedCPU != 1000 ||
 		n.committed != claim.declaredMemory || charge != n.committed || reason != runtimeCPUCustodyUnknownReason || diskReason != reason {
 		t.Fatalf("finish weakened runtimeCPU custody: status=%+v charge=%d reasons=%s/%s", n.Status(), charge, reason, diskReason)
 	}

@@ -145,6 +145,7 @@ type Firecracker struct {
 	netDir                     string
 	netUsed                    map[int]string
 	netByID                    map[string]int
+	retiringNet                map[string]int // Guarded by netMu; retained until resident settlement.
 	prepared                   fcPreparedCache
 
 	planMu    sync.Mutex
@@ -156,6 +157,7 @@ type Firecracker struct {
 }
 
 var _ Engine = (*Firecracker)(nil)
+var _ FencedRemover = (*Firecracker)(nil)
 var _ DirectPeerEngine = (*Firecracker)(nil)
 var _ TemplateCatalogEngine = (*Firecracker)(nil)
 
@@ -723,8 +725,11 @@ func (f *Firecracker) scanNetworksLocked(dir string) error {
 	if err != nil {
 		return err
 	}
-	used := make(map[int]string, len(entries))
-	byID := make(map[string]int, len(entries))
+	used := make(map[int]string, len(entries)+len(f.retiringNet))
+	byID := make(map[string]int, len(entries)+len(f.retiringNet))
+	for id, slot := range f.retiringNet {
+		used[slot], byID[id] = id, slot
+	}
 	for _, e := range entries {
 		id, ok := strings.CutSuffix(e.Name(), ".json")
 		if !ok {
@@ -732,16 +737,22 @@ func (f *Firecracker) scanNetworksLocked(dir string) error {
 		}
 		b, readErr := os.ReadFile(filepath.Join(dir, e.Name()))
 		if errors.Is(readErr, os.ErrNotExist) {
-			// Remove deletes a record after net-down without this lock; a
-			// record gone mid-scan has released its index, not corrupted it.
+			// Removal can unlink this record without netMu; pending
+			// retirement remains reserved by retiringNet.
 			continue
 		}
 		if readErr != nil {
 			return readErr
 		}
 		var existing fcNetwork
-		if json.Unmarshal(b, &existing) != nil {
+		if json.Unmarshal(b, &existing) != nil || existing.Index < 1 || existing.Index > 32767 {
 			return errors.New("invalid network ownership record")
+		}
+		if owner := used[existing.Index]; owner != "" && owner != id {
+			return errors.New("conflicting Firecracker slot owners")
+		}
+		if slot := byID[id]; slot != 0 && slot != existing.Index {
+			return errors.New("conflicting Firecracker slot reservations")
 		}
 		used[existing.Index] = id
 		byID[id] = existing.Index
@@ -756,6 +767,46 @@ func (f *Firecracker) scanNetworksLocked(dir string) error {
 	return nil
 }
 
+// Reserve the slot before erasing the network record or cleaning helper-only
+// custody. An allocator scan cannot drop it until the resident is settled.
+func (f *Firecracker) reserveNetworkRetirement(id string, slot int) error {
+	f.netMu.Lock()
+	defer f.netMu.Unlock()
+	if slot == 0 {
+		slot = f.netByID[id]
+	}
+	if slot == 0 {
+		return nil
+	}
+	conflicts := func() bool {
+		cached, retiring, owner := f.netByID[id], f.retiringNet[id], f.netUsed[slot]
+		return cached != 0 && cached != slot || retiring != 0 && retiring != slot || owner != "" && owner != id
+	}
+	if conflicts() {
+		return errIndeterminateCustody
+	}
+	dir := filepath.Dir(f.netPath(id))
+	if !f.netLoaded || f.netDir != dir {
+		if err := f.scanNetworksLocked(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errors.Join(errIndeterminateCustody, err)
+		}
+		if conflicts() {
+			return errIndeterminateCustody
+		}
+	}
+	if f.retiringNet == nil {
+		f.retiringNet = make(map[string]int)
+	}
+	if f.netByID == nil {
+		f.netByID = make(map[string]int)
+	}
+	if f.netUsed == nil {
+		f.netUsed = make(map[int]string)
+	}
+	f.retiringNet[id], f.netByID[id], f.netUsed[slot] = slot, slot, id
+	return nil
+}
+
 func (f *Firecracker) releaseNetworkIndex(id string, index int) {
 	f.netMu.Lock()
 	if v := f.vsocks[id]; v != nil {
@@ -763,6 +814,10 @@ func (f *Firecracker) releaseNetworkIndex(id string, index int) {
 	}
 	defer f.netMu.Unlock()
 	delete(f.vsocks, id)
+	if retiring := f.retiringNet[id]; retiring != 0 {
+		index = retiring
+		delete(f.retiringNet, id)
+	}
 	if index >= 1 && f.netUsed[index] == id {
 		delete(f.netUsed, index)
 	}
@@ -885,6 +940,9 @@ func (f *Firecracker) reserveSlot(id string, n fcNetwork) (fcNetwork, error) {
 		if err = f.scanNetworksLocked(dir); err != nil {
 			return n, err
 		}
+	}
+	if f.retiringNet[id] != 0 {
+		return n, errors.New("Firecracker network retirement pending")
 	}
 	if err := f.refreshJailLocked(); err != nil {
 		return n, err
@@ -1888,10 +1946,30 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 				continue
 			}
 			if entry.UFFD {
-				alive, e := f.checkUFFDRun(ctx, driver, entry.ID, entry.Slot, entry.Run, entry.Pager)
-				if !alive {
-					err = errors.Join(err, e)
+				resources := f.w.resources
+				if resources != nil && (resources.NativeCustodyUnknown(entry.ID) || resources.RebootRetiredUnknownCustody(entry.ID)) {
+					out[entry.ID] = true
 					continue
+				}
+				alive, fenceErr := f.checkUFFDRun(ctx, driver, entry.ID, entry.Slot, entry.Run, entry.Pager)
+				if !alive {
+					if fenceErr == nil {
+						continue
+					}
+					// Inventory still observed an occupant. A failed orphan
+					// fence for an owned SID is not a failed inventory.
+					if resources == nil {
+						err = errors.Join(err, fenceErr)
+						continue
+					}
+					_, tracked, receiptErr := resources.ResidentRunIdentity(ctx, entry.ID, f.Config().Home)
+					if receiptErr != nil || !tracked {
+						err = errors.Join(err, fenceErr, receiptErr)
+						continue
+					}
+					// The resource authority also reports any persistence
+					// failure independently to admission.
+					_ = resources.markNativeCustodyUnknown(entry.ID, fenceErr)
 				}
 			}
 			out[entry.ID] = true
@@ -1945,13 +2023,15 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 		logs = f.readVMLogs(ctx, i.ID, true)
 		logs.owner = i.Owner
 	}
-	if d, ok := f.driver.(fcRewindStopper); retained != nil && ok {
-		err = d.StopForRewind(ctx, i.ID, n.Index)
-	} else if sk, ok := f.driver.(fcSlotKiller); networkErr == nil && ok {
-		err = sk.KillSlot(ctx, i.ID, n.Index)
-	} else {
-		err = f.driver.Kill(ctx, i.ID)
-	}
+	err = f.dispatchVMRemoval(i.ID, func() error {
+		if d, ok := f.driver.(fcRewindStopper); retained != nil && ok {
+			return d.StopForRewind(ctx, i.ID, n.Index)
+		}
+		if sk, ok := f.driver.(fcSlotKiller); networkErr == nil && ok {
+			return sk.KillSlot(ctx, i.ID, n.Index)
+		}
+		return f.driver.Kill(ctx, i.ID)
+	})
 	if retained == nil {
 		f.diagnostics.record(ctx, logs, err == nil)
 	}
@@ -1967,6 +2047,9 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 		return err
 	}
 	if retained == nil {
+		if err := f.reserveNetworkRetirement(i.ID, n.Index); err != nil {
+			return err
+		}
 		if networkErr == nil {
 			if !n.Vsock {
 				if err := f.downNetwork(ctx, i.ID, n.Index); err != nil {
@@ -1982,13 +2065,18 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 		} else if !os.IsNotExist(networkErr) {
 			return networkErr
 		}
-		f.releaseNetworkIndex(i.ID, n.Index)
 	}
 	if err := os.RemoveAll(f.vmDir(i.ID)); err != nil {
 		return err
 	}
 	f.reapTemplateBackings()
-	return resources.settleResidentRemoval(i.ID, home)
+	if err := resources.settleResidentRemoval(i.ID, home, false); err != nil {
+		return err
+	}
+	if retained == nil {
+		f.releaseNetworkIndex(i.ID, n.Index)
+	}
+	return nil
 }
 func (f *Firecracker) ProveInstance(ctx context.Context, i core.Instance, s core.Storage) error {
 	if e := f.validateInstance(i); e != nil {

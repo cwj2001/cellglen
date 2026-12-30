@@ -1304,9 +1304,9 @@ func helperFlagAllowed(verb, name string) bool {
 	switch verb {
 	case "net-up":
 		return name == "id" || name == "slot" || name == "guest-port" || name == "host-port"
-	case "net-plan", "net-update", "net-inspect", "net-audit", "net-audit-open", "net-audit-rules", "audit-counters", "net-dns", "clean", "net-down", "status":
+	case "net-plan", "net-update", "net-inspect", "net-audit", "net-audit-open", "net-audit-rules", "audit-counters", "net-dns", "status":
 		return name == "id" || name == "slot"
-	case "kill":
+	case "kill", "clean", "net-down":
 		return name == "id" || name == "slot" || name == "pid" || name == "start-ticks"
 	case "spawn":
 		return name == "id" || name == "slot" || name == "snapshot" || name == "group" || name == "uffd" || name == "no-nic" || name == "rewind"

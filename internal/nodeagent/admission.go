@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -11,7 +12,7 @@ import (
 )
 
 // Rebuilt only at startup/import; ordinary admission never enumerates guests.
-func (a *Agent) loadAdmission(ctx context.Context) error {
+func (a *Agent) loadAdmission(ctx context.Context, rebootRetiredUnknown func(string) bool) error {
 	markers, err := a.loadCustodyMarkers()
 	if err != nil {
 		return err
@@ -28,7 +29,12 @@ func (a *Agent) loadAdmission(ctx context.Context) error {
 	a.reservedSnapshots = make(map[string]bool)
 	a.ambiguousAdmissions = make(map[string]bool)
 	expected := make(map[string][]core.PortMapping)
-	var fences, unsettled []string
+	var fences, restore []string
+	type projection struct {
+		id     string
+		marked bool
+	}
+	var unsettled []projection
 	for rows.Next() {
 		var id, kind string
 		var raw []byte
@@ -52,12 +58,18 @@ func (a *Agent) loadAdmission(ctx context.Context) error {
 			}
 			// Independent evidence still owns the fence when the journal
 			// is unable to project it. Do not schedule expiry in that case.
-			if marked := markers[id]; marked || fenced || a.resources.NativeCustodyUnknown(id) {
-				if !marked {
-					fences = append(fences, id)
-				}
+			marked := markers[id]
+			delete(markers, id)
+			// Authenticated reboot retirement removes the active worker
+			// fence, but only guarded removal may dispose of the binding.
+			retired := rebootRetiredUnknown(id)
+			if !retired && (marked || fenced) {
+				restore = append(restore, id)
+			}
+			if marked || fenced || retired || a.resources.NativeCustodyUnknown(id) {
+				fences = append(fences, id)
 				if marked || !fenced {
-					unsettled = append(unsettled, id)
+					unsettled = append(unsettled, projection{id, marked})
 				}
 			} else if deadline != 0 {
 				a.scheduleExpiry(id, time.Unix(0, deadline))
@@ -75,17 +87,25 @@ func (a *Agent) loadAdmission(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Install fences only after closing the writer cursor: fenceCustody takes mu.
+	// A crash after terminal commit can leave a marker, but it cannot
+	// reinstate custody for removed/cancelled bindings or an already GC'd ID.
+	for id := range markers {
+		a.clearCustodyFence(id)
+	}
 	for _, id := range fences {
 		a.fenceCustody(id)
 	}
-	for _, id := range unsettled {
-		marked := markers[id]
-		err := a.persistUnknownCustody(ctx, id)
-		if err != nil && !marked {
-			marked = a.recordUnknownCustody(id)
+	for _, id := range restore {
+		if err := a.resources.RestoreCustodyFence(ctx, id); err != nil {
+			return fmt.Errorf("restore native custody for sandbox %s: %w", id, err)
 		}
-		a.finishCustodyPersist(id, marked, err)
+	}
+	for _, item := range unsettled {
+		err := a.persistUnknownCustody(ctx, item.id)
+		if err != nil && !item.marked {
+			item.marked = a.writeCustodyMarker(item.id)
+		}
+		a.finishCustodyPersist(item.id, item.marked, err)
 	}
 	rows, err = a.journal.db.Query("SELECT id,guest_port,host_port FROM binding_ports ORDER BY id,guest_port")
 	if err != nil {

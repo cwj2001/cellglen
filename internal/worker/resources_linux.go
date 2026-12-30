@@ -557,7 +557,9 @@ func (r *linuxResourceReader) validateSelfScope() error {
 		return errors.New("assigned node cgroup changed")
 	}
 	if r.runtimeCPU != nil {
-		return r.validateRuntimeCPUAccounting()
+		if err := r.validateRuntimeCPUAccounting(); err != nil {
+			return errors.Join(ErrRuntimeCPUUnsupported, err)
+		}
 	}
 	return nil
 }
@@ -612,7 +614,8 @@ func (r *linuxResourceReader) sample(now time.Time, runs map[string]*startingRun
 		return invalid(err.Error())
 	}
 	if err := r.validateSelfScope(); err != nil {
-		return invalid(err.Error())
+		frame.err, r.previous = err, nil
+		return frame
 	}
 	memory, err := r.readMemoryEnvelopes()
 	if err != nil {

@@ -19,7 +19,9 @@ func (a *Agent) recoverQueued(ctx context.Context) error {
 		if err = rows.Scan(&id); err != nil {
 			break
 		}
-		ids = append(ids, id)
+		if !a.hasUnknownCustody(id) {
+			ids = append(ids, id)
+		}
 	}
 	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil || len(ids) == 0 {
 		return err

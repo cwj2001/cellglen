@@ -76,42 +76,52 @@ func (a *Agent) describe(ctx context.Context, prove bool) response {
 	info.HTTPPortPolicy = policy.HTTPPortPolicy.clone()
 	info.TieredDemotionSource = demotionSource
 	info.SharedFSExports = maps.Clone(a.sharedFSExports)
-	if prove {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		retained, authorityErr := a.hasAuthorityResponsibility()
-		if authorityErr != nil {
+	retained, err := a.describeResponsibility()
+	if err != nil {
+		return pending()
+	}
+	if retained {
+		return response{Info: &info}
+	}
+	currentHome, homeErr := homeIdentity(a.cfg.Worker.Home)
+	if homeErr != nil || currentHome == "" || currentHome != a.nativeHomeIdentity {
+		return pending()
+	}
+	// RunningIDs can synchronously publish custody loss. Let it reach the
+	// journal without mu, then recheck authority before declaring quiescence.
+	ids, err := a.engine.RunningIDs(ctx)
+	if err != nil {
+		return pending()
+	}
+	if proof, ok := a.engine.(interface {
+		SnapshotRefs(context.Context) ([]string, error)
+	}); ok && len(ids) == 0 {
+		refs, err := proof.SnapshotRefs(ctx)
+		if err != nil {
 			return pending()
 		}
-		if retained || len(a.active) != 0 {
-			return response{Info: &info}
-		}
-		retained, authorityErr = a.resources.HasResponsibility()
-		if authorityErr != nil {
-			return pending()
-		}
-		if !retained {
-			currentHome, homeErr := homeIdentity(a.cfg.Worker.Home)
-			if homeErr != nil || currentHome == "" || currentHome != a.nativeHomeIdentity {
+		if len(refs) == 0 {
+			retained, err := a.describeResponsibility()
+			if err != nil {
 				return pending()
 			}
-
-			ids, e := a.engine.RunningIDs(ctx)
-			if e != nil {
-				return pending()
-			}
-			if proof, ok := a.engine.(interface {
-				SnapshotRefs(context.Context) ([]string, error)
-			}); ok && len(ids) == 0 {
-				refs, e := proof.SnapshotRefs(ctx)
-				if e != nil {
-					return pending()
-				}
-				info.Quiescent = len(refs) == 0
-			}
+			info.Quiescent = !retained
 		}
 	}
 	return response{Info: &info}
+}
+
+func (a *Agent) describeResponsibility() (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.active) != 0 || len(a.custodyUnknown) != 0 {
+		return true, nil
+	}
+	retained, err := a.hasAuthorityResponsibility()
+	if retained || err != nil {
+		return retained, err
+	}
+	return a.resources.HasResponsibility()
 }
 func (a *Agent) readLocked(ctx context.Context, q command) response {
 	switch q.Operation {

@@ -32,6 +32,12 @@ type fcUFFDRegistration struct {
 	startup    fcUFFDStartupSealer
 	supervised chan struct{} // Closed when background superviseUFFD exits.
 	fencing    chan struct{} // Only allocated while settling a fatal pager failure.
+	dispatch   *fcUFFDRemovalDispatch
+}
+
+type fcUFFDRemovalDispatch struct {
+	done    chan struct{}
+	stopped bool // Published by closing done.
 }
 
 type fcUFFDManager struct {
@@ -946,16 +952,29 @@ func (f *Firecracker) superviseUFFD(driver fcUFFDRunKiller, id string, slot int,
 		f.forgetUFFD(id, h)
 		return false, nil // explicit teardown or pidfd exit
 	}
-	f.uffd.mu.Lock()
-	reg := f.uffd.handlers[id]
-	if reg.handler != h || run.PID <= 1 || run.StartTicks == 0 {
+	var fencing chan struct{}
+	for {
+		f.uffd.mu.Lock()
+		reg := f.uffd.handlers[id]
+		if reg.handler != h || run.PID <= 1 || run.StartTicks == 0 {
+			f.uffd.mu.Unlock()
+			return false, nil // replacement handler or missing spawn receipt
+		}
+		if dispatch := reg.dispatch; dispatch != nil {
+			f.uffd.mu.Unlock()
+			<-dispatch.done
+			if dispatch.stopped {
+				return false, nil // The dispatched removal already stopped this run.
+			}
+			continue // Failed removal leaves the pager's guarded kill authoritative.
+		}
+		fencing = make(chan struct{})
+		reg.fencing = fencing
+		f.uffd.handlers[id] = reg
 		f.uffd.mu.Unlock()
-		return false, nil // replacement handler or missing spawn receipt
+		break
 	}
-	reg.fencing = make(chan struct{})
-	f.uffd.handlers[id] = reg
-	f.uffd.mu.Unlock()
-	defer close(reg.fencing)
+	defer close(fencing)
 	log.Printf("firecracker_uffd_failure id=%s slot=%d pid=%d error=%q", id, slot, run.PID, cause)
 	ctx, cancel := f.w.operation(context.Background())
 	defer cancel()
@@ -964,10 +983,69 @@ func (f *Firecracker) superviseUFFD(driver fcUFFDRunKiller, id string, slot int,
 			err = errors.Join(err, f.w.resources.markNativeCustodyUnknown(id, err))
 		}
 		log.Printf("firecracker_uffd_fence_failed id=%s slot=%d pid=%d error=%q", id, slot, run.PID, err)
-		return false, err
+		return false, errors.Join(errIndeterminateCustody, err)
 	}
 	f.forgetUFFD(id, h)
 	return true, nil
+}
+
+// dispatchVMRemoval claims the active registration at the last instant before
+// the ordinary helper call. A pager failure or supervisor that got there first
+// must settle independently; a failed ordinary call must not suppress it.
+func (f *Firecracker) dispatchVMRemoval(id string, kill func() error) error {
+	m := &f.uffd
+	m.mu.Lock()
+	reg := m.handlers[id]
+	if f.w.resources.NativeCustodyUnknown(id) || reg.fencing != nil ||
+		(reg.handler != nil && reg.handler.Err() != nil) {
+		m.mu.Unlock()
+		return errIndeterminateCustody
+	}
+	if reg.handler == nil {
+		m.mu.Unlock()
+		return kill()
+	}
+	dispatch := &fcUFFDRemovalDispatch{done: make(chan struct{})}
+	reg.dispatch = dispatch
+	m.handlers[id] = reg
+	m.mu.Unlock()
+
+	err := kill()
+	m.mu.Lock()
+	dispatch.stopped = err == nil
+	if current := m.handlers[id]; err != nil && current.dispatch == dispatch {
+		current.dispatch = nil
+		m.handlers[id] = current
+	}
+	close(dispatch.done)
+	m.mu.Unlock()
+	return err
+}
+
+// The resident removal guard excludes a new pager. Both channels must have
+// drained before we can act on a dead run, including the interval between
+// handler exit and the supervisor publishing its fencing channel.
+func (f *Firecracker) uffdRemovalReady(id string) bool {
+	f.uffd.mu.Lock()
+	reg := f.uffd.handlers[id]
+	f.uffd.mu.Unlock()
+	if reg.handler != nil {
+		select {
+		case <-reg.handler.Done():
+		default:
+			return false
+		}
+	}
+	for _, done := range [...]chan struct{}{reg.supervised, reg.fencing} {
+		if done != nil {
+			select {
+			case <-done:
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // A rollback racing the guarded kill must not authorize a slot kill before

@@ -17,7 +17,7 @@ type capacitySnapshot struct {
 	memoryEnvelope
 	seq                              uint64
 	at                               time.Time
-	capacity, freeCPU                int64
+	capacity, freeCPU, fencedCPU     int64
 	committed, pending, cpu, claims  int64
 	waiting                          int
 	policy                           MemoryPolicy
@@ -46,13 +46,16 @@ type capacitySnapshot struct {
 // observed free memory. Reacquisition credits only the durable pool charge.
 func (s *capacitySnapshot) prospectiveBudget(credited int64) (cpuMilli, memoryBytes int64) {
 	pool := saturatingAdd(saturatingSub(s.pool, s.committed), credited)
-	return s.freeCPU - s.cpu, min(pool, saturatingSub(s.effectiveHeadroom(), s.pending))
+	// After Finish the sample also sees any actual usage by the fenced VM.
+	// Withhold its full ceiling anyway: this is a reserve, not usage credit.
+	cpu := saturatingSub(saturatingSub(s.freeCPU, s.cpu), s.fencedCPU)
+	return cpu, min(pool, saturatingSub(s.effectiveHeadroom(), s.pending))
 }
 
 // Derive every value from the admission authority in one cut under n.mu.
 func (n *NodeResources) capacityLocked() capacitySnapshot {
 	s := capacitySnapshot{
-		at: n.frame.at, capacity: n.frame.capacity, freeCPU: n.frame.freeCPU,
+		at: n.frame.at, capacity: n.frame.capacity, freeCPU: n.frame.freeCPU, fencedCPU: n.fencedCPU,
 		memoryEnvelope: n.frame.memoryEnvelope,
 		committed:      n.committed, pending: n.pending, cpu: n.cpu,
 		claims: n.activeClaims, waiting: len(n.queue),
@@ -85,7 +88,8 @@ func (n *NodeResources) capacityLocked() capacitySnapshot {
 // Publish at accounting/frame/error mutation boundaries under n.mu or at open.
 func (n *NodeResources) publishCapacityLocked() {
 	s := n.capacityLocked()
-	if previous := n.capacitySnapshot.Load(); previous != nil {
+	previous := n.capacitySnapshot.Load()
+	if previous != nil {
 		// Compare the accounting, not the publication sequence.
 		s.seq = previous.seq
 		if *previous == s {
@@ -95,6 +99,11 @@ func (n *NodeResources) publishCapacityLocked() {
 	next := s
 	next.seq = n.capacitySeq.Add(1)
 	n.capacitySnapshot.Store(&next)
+	if previous != nil && previous.fencedCPU != s.fencedCPU {
+		n.startupMu.Lock()
+		n.drainStartupLocked()
+		n.startupMu.Unlock()
+	}
 }
 
 // The planning FIFO has its own lock. Publish its three counters together so
@@ -117,12 +126,23 @@ func (n *NodeResources) publishStartupLocked() {
 // the same cached accounting used by admission diagnostics. Metadata is present
 // only when Capacity is available; it is not an admission grant.
 type PlacementCapacityObservation struct {
-	Capacity            diagnostics.Capacity
-	ResourceEpoch       string
-	ResourceSequence    uint64
-	SampleAgeMillis     int64
-	SourceMaxAgeMillis  int64
-	ActiveStartupClaims int64
+	Capacity                diagnostics.Capacity
+	StartupCPUCapacityMilli int64 // Physical capacity less retained custody fences, before active claims.
+	ResourceEpoch           string
+	ResourceSequence        uint64
+	SampleAgeMillis         int64
+	SourceMaxAgeMillis      int64
+	ActiveStartupClaims     int64
+}
+
+// StartupCPUCapacityMilli reads the published hard ceiling for one start, before
+// active claims. The ceiling is unknown until a positive CPU sample exists.
+func (n *NodeResources) StartupCPUCapacityMilli() (int64, bool) {
+	s := n.capacitySnapshot.Load()
+	if s.capacity <= 0 {
+		return 0, false
+	}
+	return s.startupBudget(0), true
 }
 
 // ObservePlacementCapacity never samples or reads SQL. Only a valid metadata
@@ -320,7 +340,7 @@ retry:
 		age < 0 || age == time.Duration(math.MaxInt64) ||
 		cached.capacity <= 0 || cached.pool <= 0 ||
 		(cached.policy != Guaranteed && cached.policy != MeasuredHeadroom) ||
-		cached.freeCPU > cached.capacity || cached.cpu < 0 ||
+		cached.freeCPU > cached.capacity || cached.cpu < 0 || cached.fencedCPU < 0 ||
 		cached.freeCPU < math.MinInt64+cached.cpu ||
 		cached.memory < 0 || cached.memory > cached.memoryTotal ||
 		(cached.dedicatedMemoryValid && (cached.dedicatedMemoryTotal <= 0 || cached.dedicatedMemoryAvail > cached.dedicatedMemoryTotal)) ||
@@ -378,6 +398,7 @@ retry:
 	if cached != n.capacitySnapshot.Load() || starts != n.startupSnapshot.Load() {
 		goto retry
 	}
+	observation.StartupCPUCapacityMilli = cached.startupBudget(0)
 	observation.ResourceEpoch = cached.epoch
 	observation.SampleAgeMillis = ceilCapacityMillis(age)
 	observation.SourceMaxAgeMillis = ceilCapacityMillis(maxAge)

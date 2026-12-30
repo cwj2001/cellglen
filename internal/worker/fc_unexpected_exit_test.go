@@ -328,19 +328,17 @@ func TestStartupExitProofAndLedger(t *testing.T) {
 			uid, uidErr := processUID(birth.PID)
 			dead, indeterminate, err := f.registerVMRun(claim, 4, birth, uid, uidErr)
 			wantDead := tc == "absent" || tc == "zombie"
-			if err == nil || dead != wantDead || indeterminate == wantDead || d.probes != 1 || claim.runtimeCPUUnknown == wantDead || (n.ledgerErr == nil) != wantDead {
+			if err == nil || dead != wantDead || indeterminate == wantDead || d.probes != 1 || claim.runtimeCPUUnknown == wantDead || n.ledgerErr != nil {
 				t.Fatalf("dead=%v indeterminate=%v err=%v probes=%d unknown=%v ledger=%v", dead, indeterminate, err, d.probes, claim.runtimeCPUUnknown, n.ledgerErr)
 			}
 			fcMust(t, claim.Finish(true, false))
 			if !dead {
-				if n.committed != 1<<30 || n.Admission(500, 1<<30).Accepting {
-					t.Fatal("uncertain launch released its reservation or reopened admission")
+				if n.committed != 1<<30 || !n.Admission(500, 1<<30).Accepting {
+					t.Fatal("uncertain launch released its reservation or fenced unrelated admission")
 				}
 				return
 			}
-			for _, name := range []string{"cpu.max", "cpu.weight", "cpu.stat"} {
-				fcMust(t, os.Remove(filepath.Join(child, name)))
-			}
+			fcMust(t, os.Remove(filepath.Join(child, "cpu.stat")))
 			allowRuntimeCPURemoval(t, run, child)
 			fcMust(t, n.ConfirmAbsent(claim.sid, f.Config().Home))
 			if !run.Receipt().Retired || n.committed != 0 || n.ledgerErr != nil || !n.Admission(500, 1<<30).Accepting {
@@ -409,7 +407,7 @@ func TestStartupUIDReadFailureRetainsRuntimeCPUCharge(t *testing.T) {
 			record, err := n.readRuntimeCPURun(c.sid)
 			fcMust(t, err)
 			if phase != "unknown" || reason != runtimeCPUCustodyUnknownReason || charge != 1<<30 || n.committed != charge ||
-				!errors.Is(n.ledgerErr, tc.cause) || n.Admission(500, 1<<30).Accepting || record.receipt != run.Receipt() {
+				n.ledgerErr != nil || !n.Admission(500, 1<<30).Accepting || record.receipt != run.Receipt() {
 				t.Fatalf("unproven run lost its ledger or charge: phase=%q reason=%q charge=%d ledger=%v receipt=%+v", phase, reason, charge, n.ledgerErr, record.receipt)
 			}
 		})
@@ -491,7 +489,7 @@ func TestFCIndeterminateCustodyFencesTeardown(t *testing.T) {
 				var err error
 				if failure == "duplicate-direct" {
 					err = claim.Register(RunIdentity{PID: uint32(birth.PID), StartTicks: birth.StartTicks, UID: uid}, f.w.config.Firecracker)
-					if err == nil || n.runtimeCPU != nil && (!claim.runtimeCPUUnknown || n.ledgerErr == nil || n.ledgerErrRecoverable) {
+					if err == nil || n.runtimeCPU != nil && (!claim.runtimeCPUUnknown || n.ledgerErr != nil) {
 						t.Fatalf("direct rejection did not fence runtime CPU: %v", err)
 					}
 				} else {
@@ -526,7 +524,7 @@ func TestFCIndeterminateCustodyFencesTeardown(t *testing.T) {
 				n.mu.Lock()
 				ledgerErr, recoverable := n.ledgerErr, n.ledgerErrRecoverable
 				n.mu.Unlock()
-				if mode == "runtime-cpu" && (ledgerErr == nil || recoverable || !claim.runtimeCPUUnknown) ||
+				if mode == "runtime-cpu" && ((ledgerErr != nil) != (failure == "sqlite") || recoverable || !claim.runtimeCPUUnknown) ||
 					mode == "plain" && (!claim.custodyUnknown || claim.runtimeCPUUnknown || failure != "sqlite" && ledgerErr != nil) {
 					t.Fatalf("incorrect ledger disposition: err=%v recoverable=%v", ledgerErr, recoverable)
 				}
