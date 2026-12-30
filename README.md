@@ -113,15 +113,15 @@ See [Architecture](docs/concepts/architecture.md), [Firecracker runtime internal
 ## Performance
 
 <p align="center">
-  <a href="docs/operations/benchmarks.md#v071-live-kvm">
+  <a href="docs/operations/benchmarks.md#v092-live-kvm">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/public/readme/performance-dark.svg">
-      <img src="docs/public/readme/performance-light.svg" width="100%" alt="CellGlen measured KVM and bare-metal performance: v0.7.1 single-node 32-vCPU KVM burst reached 65.8 creates/s at c=128 (128/128 ok, P50 1.06 s, P99 1.94 s) on base-vsock and 42.6 creates/s at c=64 / 40.3 creates/s at c=128 on base-v050 (plus 116 ms P50 warm start and 197 ms same-slot rewind); v0.7.1 two-node 48-vCPU cluster sustained 89.7 creates/s at c=128 with zero 24-hour drift (H0 89.71/s to H24 89.74/s), 78.0 creates/s at c=256 (100% admitted), and 384 ms submit P99 on async c=1000; v0.7.1 24-hour extreme chaos soak ran 49,000+ microVMs across 41/41 chaos drills and 46/46 oversubscription storms with 100% storm canary availability (6.8 ms baseline P50), 0 kernel OOMs, 0 memory/FD leaks, and 0 daemon errors; v0.7.1 1,000-VM mixed-spec cliff pushed 23.9x vCPU / 9.9x RAM oversubscription to 84.6%/86.9% physical RAM with 120/120 live tiered demotions, 450/450 simultaneous TTL reaps, and 100% canary SLA (v0.1.0 bare-metal scale reached 4,989 active microVMs).">
+      <img src="docs/public/readme/performance-light.svg" width="100%" alt="CellGlen measured KVM and bare-metal performance: v0.9.2 heterogeneous 2-node 48-vCPU bursts achieved 100% admission across all 10 Sync+Async levels up to c=1000 (3,920/3,920 VMs, 0 errors, Async c=1000 accept P99 529.3 ms, building on v0.7.1 89.7 creates/s with 0% 24h drift); v0.9.2 authenticated CGUFFD2 remote Range UFFD delivered 6.01x faster ready latency (1.70 s vs 10.23 s) and -82.2% S3 bytes, shared ro0 cut host page cache 29.2x across 32 VMs, and OCI same-content reuse hit 10.11 ms (627x faster); v0.9.1-v0.9.2 fault and OOM qualification survived 2.41x host RAM OOM storms with 0 host daemons killed, 81/81 auto-reclaimed VMs, 100% sibling survival, 7/7 SIGKILL auto-restarts, 261.8 ms 409 self-fencing, and 2.77 s failover; v0.9.2 1,000 live KVM VMs ran full observability at under 0.75% host CPU (6.73 ms Prometheus scrape), building on v0.7.1 24h 49,000+ VM chaos soak (0 OOMs/leaks/errors) and v0.1.0 4,989 active bare-metal VMs.">
     </picture>
   </a>
 </p>
 
-Full methodology, concurrency matrices, caveats, and [memory backend sizing (`file` vs. `uffd`)](docs/reference/configuration.md#firecracker-memory-backend-selection): [benchmarks & sizing](docs/operations/benchmarks.md#v070-live-kvm) · [`validation/benchmarks/`](validation/benchmarks/README.md).
+Full methodology, concurrency matrices, caveats, and [memory backend sizing (`file` vs. `uffd`)](docs/reference/configuration.md#firecracker-memory-backend-selection): [benchmarks & sizing](docs/operations/benchmarks.md#v092-live-kvm) · [`validation/benchmarks/`](validation/benchmarks/README.md).
 
 ## Documentation
 

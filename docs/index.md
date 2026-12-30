@@ -1,19 +1,19 @@
 ---
 layout: home
 title: CellGlen documentation
-description: Deploy, operate, and integrate CellGlen v0.7.0 Firecracker sandboxes on Linux.
+description: Deploy, operate, and integrate CellGlen v0.9.2 Firecracker sandboxes on Linux.
 ---
 
 <CellGlenHome />
 
 <div class="cg-directory">
 
-## New in v0.7.0
+## New in v0.9.2
 
-- [Live workspace volumes](reference/api.md#live-workspace-volumes) attach and detach without restarting the sandbox.
-- [Opt-in shared directories](reference/api.md#create-request) work over vsock, even without a guest NIC.
-- [Live node port policy](reference/api.md#internal-operator-and-transport-routes) updates application access, and [native TLS endpoints](reference/api.md#native-tls-endpoints) connect TCP clients without a local forwarder.
-- [Firecracker memory settings](reference/configuration.md#firecracker-runtime-environment) cover file-backed and userfaultfd (UFFD) restore and template hot sets.
+- [Differentiated per-template and per-sandbox QoS](reference/configuration.md) with dynamic Stream 2 ceilings, tightening-only create overrides, and durable post-mortem exit summaries across `node-agent` restarts.
+- [Authenticated `CGUFFD2` remote Range UFFD](guides/checkpoints.md) delivers `6.01×` faster cross-host cold restores with `-82.2%` S3 transfer and `0 MiB` full-archive downloads.
+- [Verified `v0.9.2` 10-track bare-metal KVM benchmarks](operations/benchmarks.md#v092-live-kvm) including `100%` admission across heterogeneous `c=64..1000` bursts (`3,920/3,920` VMs), `1,000`-VM observability under `0.75%` host CPU, and `2.41×` RAM OOM storm survival.
+- [OCI-first templates](guides/templates.md) with zero-PG execution nodes and edge gateways, relocatable S3 object-volume failover, and hot-reloading OCI registry credentials.
 
 ## Documentation directory
 
