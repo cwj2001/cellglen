@@ -688,6 +688,9 @@ func (s *Store) removeLifecycleObject(ctx context.Context, key string) (bool, er
 	if err == nil {
 		return true, nil
 	}
+	if ctx.Value(gcDeleteETag{}) != nil && minio.ToErrorResponse(err).StatusCode == 412 {
+		return false, nil
+	}
 	if err = safeError(ctx, err); err == ErrNotFound {
 		return false, nil
 	}

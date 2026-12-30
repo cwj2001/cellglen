@@ -208,7 +208,7 @@ func (f *s3Fixture) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("ETag", f.quotedETag(key))
-		if r.Method == http.MethodGet && r.Header.Get("Range") != "" && strings.Contains(key, "/uffd/") {
+		if r.Method == http.MethodGet && r.Header.Get("Range") != "" && (strings.Contains(key, "/uffd/") || strings.Contains(key, "/uffd2/")) {
 			http.ServeContent(w, r, key, f.lastMod[key], bytes.NewReader(data))
 			return
 		}

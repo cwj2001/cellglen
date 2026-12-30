@@ -33,8 +33,8 @@ func (a *Agent) checkpointTargetAllows(q command) (bool, error) {
 	}
 	if record.TargetSID != q.Create.ID {
 		// Reusing a full imported capture preserves ordinary local restore.
-		// A cold artifact is only authorized for its exact original target.
-		return record.RestoreRequest.RestoreFidelity == "" && record.Spec.WorkspaceLeases != checkpointstore.WorkspaceLeased, nil
+		// Cold and remote-memory artifacts belong only to the original target.
+		return record.RestoreRequest.RestoreFidelity == "" && !record.isRemoteUFFD() && record.Spec.WorkspaceLeases != checkpointstore.WorkspaceLeased, nil
 	}
 	if q.Operation != "restore" || q.ID != record.ID {
 		return false, nil

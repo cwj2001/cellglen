@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -68,7 +69,7 @@ func fcReadArchiveEnvelope(ctx context.Context, file checkpointstore.ArchiveRead
 		return "", d, nil, 0, err
 	}
 	if json.Unmarshal(encoded, &d) != nil || !d.valid() {
-		return "", d, nil, 0, errors.New("checkpoint descriptor invalid")
+		return "", d, nil, 0, fmt.Errorf("%w: checkpoint descriptor invalid", checkpointstore.ErrCorrupt)
 	}
 	return magic, d, encoded, offset, nil
 }

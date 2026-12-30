@@ -30,6 +30,7 @@ type nodeCheckpointS3 struct {
 	manifestPuts int
 	archiveGets  int
 	failManifest bool
+	beforeServe  func(http.ResponseWriter, *http.Request, string) bool
 	config       checkpointstore.Config
 }
 
@@ -40,6 +41,9 @@ func checkpointS3(t *testing.T) *nodeCheckpointS3 {
 		fixture.mu.Lock()
 		defer fixture.mu.Unlock()
 		key := strings.TrimPrefix(r.URL.Path, "/private-checkpoints/")
+		if fixture.beforeServe != nil && fixture.beforeServe(w, r, key) {
+			return
+		}
 		manifest := r.Method == http.MethodPut && strings.Contains(key, "/manifests/")
 		if manifest && fixture.failManifest {
 			w.Header().Set("Content-Type", "application/xml")
@@ -191,6 +195,10 @@ func (e *checkpointModel) ImportCheckpoint(_ context.Context, file *os.File, id 
 	var archive checkpointModelArchive
 	if json.NewDecoder(io.NewSectionReader(file, 0, 1<<20)).Decode(&archive) != nil {
 		return errors.New("invalid model archive")
+	}
+	// Scope describes the receiver's materialization, not the source capture.
+	if head, ok := graph.Head(); ok && head.Scope == worker.CheckpointScopeRemoteUFFD && len(archive.Graph.Members) == 1 {
+		archive.Graph.Members[0].Scope = head.Scope
 	}
 	x, _ := json.Marshal(archive.Graph)
 	y, _ := json.Marshal(graph)

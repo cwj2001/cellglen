@@ -129,6 +129,13 @@ func TestIncrementalParentAndBlobIntegrity(t *testing.T) {
 			data[len(data)-1] ^= 1
 			replace(t, blob.key, data)
 			checkCorrupt(t, r, false)
+			if blob.key == baseKey {
+				stage := privateDestination(t)
+				if _, err := s.MaterializePinnedBase(ctx, parent, stage); !errors.Is(err, ErrCorrupt) {
+					t.Fatalf("companion repair accepted tampered base: %v", err)
+				}
+				assertEmptyStageParent(t, stage)
+			}
 			if _, err := s.PublishIncremental(ctx, r.ID, diffPath, spec, parent); !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("replay skipped blob verification: %v", err)
 			}

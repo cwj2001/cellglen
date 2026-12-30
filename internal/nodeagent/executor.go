@@ -1902,7 +1902,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 				dispatched = true
 				lifecycle, err = a.restoreColdCheckpoint(run, i, storage, s, *imported)
 			} else if backend, ok := a.engine.(checkpointBackend); ok {
-				restore, reader, openErr := a.tryOpenRemoteRangeReader(run, imported.Receipt)
+				restore, reader, openErr := a.openImportedRangeReader(run, imported)
 				if openErr != nil {
 					err = openErr
 					break

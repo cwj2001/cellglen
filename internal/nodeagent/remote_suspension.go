@@ -198,16 +198,20 @@ func (a *Agent) remotePublication(i core.Instance, r suspensionRecord) (command,
 	if err != nil {
 		return q, record, phase, err
 	}
+	// Companion pins are derived during publication, after the capture witness
+	// was sealed. Keep them on record for the expected receipt calculation.
+	published := record.Captured
+	published.Spec.RangeRestore = nil
 	x, _ := json.Marshal(captured)
-	y, _ := json.Marshal(record.Captured)
+	y, _ := json.Marshal(published)
 	if string(x) != string(y) {
 		return q, record, phase, errors.New("remote capture provenance changed")
 	}
 	return q, record, phase, nil
 }
 
-// A readonly lookup binds the original manifest to the durable archive summary
-// and captured private specification. Local delivery bytes are not required.
+// Bind the original manifest to the durable archive summary and capture.
+// Missing companions leave delivery unconfirmed so the exporter can repair them.
 func (a *Agent) resolveRemotePublication(ctx context.Context, i core.Instance, r suspensionRecord, remoteLookup bool) (checkpointstore.Receipt, error) {
 	q, record, phase, err := a.remotePublication(i, r)
 	if err != nil || a.checkpoints == nil {
@@ -245,6 +249,11 @@ func (a *Agent) resolveRemotePublication(ctx context.Context, i core.Instance, r
 	}
 	if receipt != expected {
 		return checkpointstore.Receipt{}, errors.New("resolved remote manifest differs from accepted publication")
+	}
+	if ref := record.Captured.Spec.RangeRestore; ref != nil {
+		if err := a.checkpoints.VerifyRangeCompanions(ctx, record.Archive.SHA256, record.Parent, ref); err != nil {
+			return checkpointstore.Receipt{}, err
+		}
 	}
 	record.Receipt = receipt
 	_, _ = a.saveCompletion(q, record.SnapshotID, core.Instance{}, core.Snapshot{ID: record.SnapshotID, Owner: record.Owner}, response{Checkpoint: &receipt}, true)
@@ -569,8 +578,12 @@ func (a *Agent) materializeRemoteSuspension(ctx context.Context, q command, i co
 			}
 		}
 	}()
+	// A same-sandbox wake always imports the full archive. Compare everything
+	// sealed at capture time, not the later publication's companion pins.
+	source := bundle.Spec
+	source.RangeRestore = nil
 	expectedSpec, _ := json.Marshal(captured.Spec)
-	actualSpec, _ := json.Marshal(bundle.Spec)
+	actualSpec, _ := json.Marshal(source)
 	if string(expectedSpec) != string(actualSpec) || !a.allowsGuestPorts(checkpointGuestPorts(bundle.Spec.Version, bundle.Spec.GuestPorts)) {
 		return errors.New("remote checkpoint source binding differs")
 	}
@@ -671,17 +684,27 @@ func (a *Agent) advanceRemoteResume(ctx context.Context, q command, i core.Insta
 		if err := a.materializeRemoteSuspension(ctx, q, i, &r, checkpoint, mutate); err != nil {
 			return unknown()
 		}
-		if !mutate || a.suspensionStage(ctx, q, i, &r, "restore-intent") != nil {
+		if !mutate {
 			return unknown()
 		}
-		snapshot, valid := a.suspensionSnapshot(r, i)
-		captured, err := a.capturedCheckpoint(r.SnapshotID)
-		if !valid || err != nil || !a.proveCheckpointArtifact(ctx, snapshot) {
+		// Only the publication carries the range pins. An authenticated wake
+		// already has local RAM and must not query S3 again for a legacy reader.
+		a.mu.Lock()
+		snapshot, valid := a.suspensionSnapshotLocked(r, i)
+		_, publication, _, err := a.remotePublication(i, r)
+		a.mu.Unlock()
+		if !valid || err != nil || !a.proveCheckpointArtifact(ctx, snapshot) ||
+			a.suspensionStage(ctx, q, i, &r, "restore-intent") != nil {
 			return unknown()
 		}
-		restore, reader, err := a.tryOpenRemoteRangeReader(ctx, r.Remote.Receipt)
-		if err != nil {
-			return a.finishSuspension(ctx, q, i, r, "remote-hibernated", true)
+		spec := publication.Captured.Spec
+		restore := ctx
+		var reader *worker.RemoteRangeReaderHolder
+		if spec.RangeRestore == nil {
+			restore, reader, err = a.tryOpenRemoteRangeReader(ctx, r.Remote.Receipt)
+			if err != nil {
+				return a.finishSuspension(ctx, q, i, r, "remote-hibernated", true)
+			}
 		}
 		restore, err = a.resumeVolumes(restore, i.ID)
 		if err != nil {
@@ -699,7 +722,7 @@ func (a *Agent) advanceRemoteResume(ctx context.Context, q command, i core.Insta
 			a.finishRangeRestore(i.ID, reader, context.Canceled)
 			return unknown()
 		}
-		err = portable.RestoreSuspendedCheckpoint(a.withLaunchQoS(restore, i), i, storage, snapshot, captured.Spec.Runtime, intent)
+		err = portable.RestoreSuspendedCheckpoint(a.withLaunchQoS(restore, i), i, storage, snapshot, spec.Runtime, intent)
 		a.finishRangeRestore(i.ID, reader, err)
 		if worker.IsIndeterminateCustody(err) {
 			return a.fenceInPlaceRestore(i)

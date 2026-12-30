@@ -42,9 +42,20 @@ func TestStartupSweepsOnlyCheckpointScratchAndProjectedArchives(t *testing.T) {
 	local := filepath.Join(downloads, "dl-local")
 	remote := filepath.Join(downloads, "dl-remote-"+remoteID)
 	base := filepath.Join(exports, "tpl-base-13579")
+	rangeDownload := filepath.Join(exports, "range-scratch-12345")
+	blockedRange := filepath.Join(exports, "range-scratch-54321")
+	missingRange := "range-scratch-112358"
+	unrelatedExport := filepath.Join(exports, "range-scratch-unrelated", "file")
+	reserve(templateBasePrefix + filepath.Base(base))
+	reserve(rangeScratchPrefix + filepath.Base(rangeDownload))
+	reserve(rangeScratchPrefix + filepath.Base(blockedRange))
+	reserve(rangeScratchPrefix + missingRange)
 	plant(filepath.Join(local, "checkpoint-1753", "archive.bin"))
 	plant(filepath.Join(remote, "checkpoint-2468", "base.bin"))
 	plant(filepath.Join(base, "archive.fc"))
+	plant(filepath.Join(rangeDownload, "checkpoint-2468", "archive.bin"))
+	plant(unrelatedExport)
+	mustOK(t, os.Symlink(filepath.Dir(unrelatedExport), blockedRange))
 	foreign := filepath.Join(downloads, "unrelated", "file")
 	plant(foreign)
 	reserve("staging-download:redirected")
@@ -77,17 +88,24 @@ func TestStartupSweepsOnlyCheckpointScratchAndProjectedArchives(t *testing.T) {
 	}
 	_, done := publication("done")
 	q, pending := publication("delivery")
+	pendingDir := filepath.Dir(pending.ArchivePath)
+	legacyRange := filepath.Join(pendingDir, "checkpoint-"+strings.Repeat("1a", 16))
+	legacySymlink := filepath.Join(pendingDir, "checkpoint-"+strings.Repeat("2b", 16))
+	legacyUnrelated := filepath.Join(pendingDir, "checkpoint-"+strings.Repeat("3C", 16))
+	plant(filepath.Join(legacyRange, "archive.bin"))
+	plant(filepath.Join(legacyUnrelated, "file"))
+	mustOK(t, os.Symlink(legacyUnrelated, legacySymlink))
 	mustOK(t, a.Close())
 	service, err := NewLocal(cfg, engine, resources)
 	mustOK(t, err)
 	defer service.Close()
 	a = service.(*Agent)
-	for _, absent := range []string{local, remote, base, filepath.Dir(done.ArchivePath), filepath.Join(filepath.Dir(pending.ArchivePath), ".fc-export-123")} {
+	for _, absent := range []string{local, remote, base, rangeDownload, legacyRange, filepath.Dir(done.ArchivePath), filepath.Join(pendingDir, ".fc-export-123")} {
 		if _, err := os.Lstat(absent); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("orphan still present: %s: %v", absent, err)
 		}
 	}
-	for _, retained := range []string{foreign, volume, pending.ArchivePath} {
+	for _, retained := range []string{foreign, volume, pending.ArchivePath, unrelatedExport, filepath.Join(legacySymlink, "file")} {
 		if body, err := os.ReadFile(retained); err != nil || string(body) != "retained" {
 			t.Fatalf("lost custody of %s: %v", retained, err)
 		}
@@ -95,9 +113,12 @@ func TestStartupSweepsOnlyCheckpointScratchAndProjectedArchives(t *testing.T) {
 	keys, err := resources.ListCacheKeys(cfg.Worker.Home, "staging-")
 	mustOK(t, err)
 	slices.Sort(keys)
-	if !slices.Equal(keys, []string{"staging-download:redirected", "staging-export:" + pending.ID, "staging-volumes:live"}) {
+	if !slices.Equal(keys, []string{"staging-download:redirected", "staging-export:" + pending.ID, rangeScratchPrefix + filepath.Base(blockedRange), "staging-volumes:live"}) {
 		t.Fatalf("wrong charges after restart: %v", keys)
 	}
+	mustOK(t, os.Remove(legacySymlink))
+	mustOK(t, os.Remove(filepath.Join(legacyUnrelated, "file")))
+	mustOK(t, os.Remove(legacyUnrelated))
 	// Projection failure must retain the archive even after a known commit.
 	pending.Receipt = checkpointstore.Receipt{Version: 1, ID: pending.ID, ManifestSHA256: strings.Repeat("b", 64)}
 	plant(filepath.Join(filepath.Dir(pending.ArchivePath), ".fc-export-456", "rootfs.ext4"))

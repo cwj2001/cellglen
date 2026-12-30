@@ -35,7 +35,8 @@ func (m manifest) validParent(limit int64) bool {
 // Use the exact same canonical bytes for prediction and publication. Only the
 // archive identity (held inode vs accepted summary) differs between the two.
 func (s *Store) prepareManifest(id string, spec ForkSpec, parent *ParentRef) (manifest, []byte, error) {
-	if !checkpointID.MatchString(id) || !boundedSpec(spec) || !validSpec(spec) {
+	if !checkpointID.MatchString(id) || !boundedSpec(spec) || !validSpec(spec) ||
+		spec.RangeRestore != nil && (spec.RangeRestore.BaseMetaArchive != nil) != (parent != nil) {
 		return manifest{}, nil, ErrInvalid
 	}
 	m := manifest{Version: manifestVersion, ID: id, Runtime: spec.Runtime}

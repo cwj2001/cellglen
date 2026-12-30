@@ -62,19 +62,19 @@ func RemoteRangeReaderFromContext(ctx context.Context) *checkpointstore.RangeChu
 	return h.reader.Load()
 }
 
-// EncodeMemoryToRangeChunkFile streams the encoded image to dst without moving mem's offset.
-func EncodeMemoryToRangeChunkFile(ctx context.Context, mem *os.File, dst *os.File, logicalSize int64, chunkSize uint32) (int64, string, error) {
+// EncodeMemoryToRangeChunkFile streams CGUFFD2 to dst without moving mem's offset.
+func EncodeMemoryToRangeChunkFile(ctx context.Context, mem *os.File, dst *os.File, logicalSize int64, chunkSize uint32) (size int64, sha256, indexSHA256 string, err error) {
 	if mem == nil || dst == nil || !fcLogicalSize(logicalSize) || chunkSize == 0 {
-		return 0, "", checkpointstore.ErrInvalid
+		return 0, "", "", checkpointstore.ErrInvalid
 	}
 	st, err := mem.Stat()
 	if err != nil {
-		return 0, "", err
+		return 0, "", "", err
 	}
 	if !st.Mode().IsRegular() || st.Size() < logicalSize {
-		return 0, "", checkpointstore.ErrInvalid
+		return 0, "", "", checkpointstore.ErrInvalid
 	}
-	return checkpointstore.EncodeRangeChunkedToFile(ctx, io.NewSectionReader(mem, 0, logicalSize), dst, logicalSize, chunkSize,
+	return checkpointstore.EncodeRangeChunkedV2ToFile(ctx, io.NewSectionReader(mem, 0, logicalSize), dst, logicalSize, chunkSize,
 		checkpointstore.EncodeRangeChunkOptions{Zstd: true, SparseZeros: true})
 }
 
@@ -115,7 +115,7 @@ type RangeHydrationStats struct {
 	DiskDegraded       bool
 }
 
-// RangeChunkUFFDBacking pages a dense CGUFFD1 logical image. A sparse entry
+// RangeChunkUFFDBacking pages a dense remote logical image. A sparse entry
 // explicitly overrides any base with zeros; a failed GET is never a gap.
 type RangeChunkUFFDBacking struct {
 	reader    *checkpointstore.RangeChunkReader
@@ -495,8 +495,8 @@ func (b *RangeChunkUFFDBacking) failHydrationDisk() {
 	}
 }
 
-// All data passed here has already passed the reader's length and checksum
-// checks. Serialize writes so concurrent foreground/background hits cannot
+// All data passed here has already passed the reader's integrity checks,
+// including the per-chunk SHA-256 for CGUFFD2. Serialize writes so hits cannot
 // publish the same chunk twice or race teardown.
 func (b *RangeChunkUFFDBacking) persistChunk(idx int, data []byte) {
 	b.hydrateMu.Lock()

@@ -29,7 +29,7 @@ func publishRangeCompanion(t *testing.T, a *Agent, receipt checkpointstore.Recei
 	file, err := os.CreateTemp(dir, "range-")
 	mustOK(t, err)
 	defer file.Close()
-	n, sum, err := worker.EncodeMemoryToRangeChunkFile(t.Context(), mem, file, size, 1<<20)
+	n, sum, err := checkpointstore.EncodeRangeChunkedToFile(t.Context(), mem, file, size, 1<<20, checkpointstore.EncodeRangeChunkOptions{Zstd: true, SparseZeros: true})
 	mustOK(t, err)
 	mustOK(t, a.checkpoints.PutRangeChunkFile(t.Context(), desc.ArchiveSHA256, file, n, sum))
 }

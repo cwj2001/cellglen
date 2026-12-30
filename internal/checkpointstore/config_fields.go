@@ -51,9 +51,11 @@ func ValidateConfigFields(config Config) error {
 	return err
 }
 
+const maxObjectBytes = 5 << 40
+
 func configFieldsEndpoint(config Config) (*url.URL, error) {
 	u, valid := endpointURL(config.Endpoint, config.AllowInsecureHTTP)
-	if !valid || s3utils.CheckValidBucketNameStrict(config.Bucket) != nil || config.Region == "" || config.MaxArchiveBytes < 1 || config.MaxArchiveBytes > 5*1024*1024*1024*1024 {
+	if !valid || s3utils.CheckValidBucketNameStrict(config.Bucket) != nil || config.Region == "" || config.MaxArchiveBytes < 1 || config.MaxArchiveBytes > maxObjectBytes {
 		return nil, ErrInvalid
 	}
 	if u.Scheme == "http" && config.CAFile != "" {

@@ -215,6 +215,15 @@ func TestNodeAgentDiskQuotaDiagnosticsAndPlacementProjection(t *testing.T) {
 
 func openDiskCheckpointTestAgent(t *testing.T, base string, maxArchiveBytes int64) (*Agent, *checkpointModel, *worker.NodeResources, *nodeCheckpointS3) {
 	t.Helper()
+	cfg, eng, resources, store := diskCheckpointTestConfig(t, base, maxArchiveBytes)
+	svc, err := NewLocal(cfg, eng, resources)
+	mustOK(t, err)
+	t.Cleanup(func() { svc.Close() })
+	return svc.(*Agent), eng, resources, store
+}
+
+func diskCheckpointTestConfig(t *testing.T, base string, maxArchiveBytes int64) (Config, *checkpointModel, *worker.NodeResources, *nodeCheckpointS3) {
+	t.Helper()
 	store := checkpointS3(t)
 	store.config.MaxArchiveBytes = maxArchiveBytes
 	home := filepath.Join(base, "home")
@@ -286,12 +295,7 @@ func openDiskCheckpointTestAgent(t *testing.T, base string, maxArchiveBytes int6
 		PortMin:         20100,
 		PortMax:         20120,
 	}
-	svc, err := NewLocal(cfg, eng, resources)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { svc.Close() })
-	return svc.(*Agent), eng, resources, store
+	return cfg, eng, resources, store
 }
 
 type oversizedExportBackend struct {

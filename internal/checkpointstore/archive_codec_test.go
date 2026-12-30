@@ -289,6 +289,16 @@ func TestCoalesceRejectsMalformedDiff(t *testing.T) {
 	}
 }
 
+func TestSplitRangeArchiveRejectsTruncatedExtent(t *testing.T) {
+	// The frame ends cleanly but its first metadata extent is incomplete.
+	root := codecRawMember("rootfs.ext4", SparsePageSize, ArchiveMemberModeOverlay, codecExtent(0, SparsePageSize, []byte{1}))
+	archive := codecDiff(t, codecPlain(3, root))
+	err := SplitRangeArchive(t.Context(), codecReader(archive), ArchiveMagicDiff, 1<<20, io.Discard, nil, nil)
+	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated metadata extent: %v", err)
+	}
+}
+
 func TestCoalesceStreamingZstdContinuations(t *testing.T) {
 	plain := codecPlain(1, codecRawMember("one", 4, ArchiveMemberModeReplace, nil))
 	archive := codecDiff(t, plain[:len(plain)-2])

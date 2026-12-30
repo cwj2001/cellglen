@@ -51,6 +51,8 @@ type GCReport struct {
 	DeletedSpecs            int           `json:"deletedSpecs"`
 	ReclaimableRangeChunks  int           `json:"reclaimableRangeChunks,omitempty"`
 	DeletedRangeChunks      int           `json:"deletedRangeChunks,omitempty"`
+	ReclaimableRangeMeta    int           `json:"reclaimableRangeMeta,omitempty"`
+	DeletedRangeMeta        int           `json:"deletedRangeMeta,omitempty"`
 	ProtectedYoungBlobs     int           `json:"protectedYoungBlobs"`
 	StaleMultipartUploads   int           `json:"staleMultipartUploads"`
 	AbortedMultipartUploads int           `json:"abortedMultipartUploads"`
@@ -102,6 +104,8 @@ type gcSweep struct {
 	nodePins              []gcNodePin
 	archives, specs       []gcBlob
 	rangeChunks           []gcBlob
+	rangeChunksV2         []gcBlob
+	rangeMeta             []gcBlob
 	uploads               []minio.ObjectMultipartInfo
 }
 
@@ -130,7 +134,8 @@ func (s *Store) RunGC(ctx context.Context, opts GCOptions) (report GCReport, err
 	}
 
 	margin := leaseSafetyMargin(opts.LeaseDuration)
-	lease, etag, err := s.acquireGCLease(ctx, opts.Now, opts.LeaseDuration)
+	leaseKey := s.key("gc", gcLeaseName)
+	lease, etag, err := s.acquireGCLease(ctx, leaseKey, opts.Now, opts.LeaseDuration)
 	if err != nil {
 		return report, err
 	}
@@ -138,7 +143,7 @@ func (s *Store) RunGC(ctx context.Context, opts GCOptions) (report GCReport, err
 	// window, while a successful takeover can start a new one.
 	initialSafety := lease.ExpiresAt.Add(-margin)
 	if !opts.Now().Before(initialSafety) {
-		s.releaseGCLease(ctx, opts.Now, lease)
+		s.releaseGCLease(ctx, leaseKey, opts.Now, lease)
 		return report, ErrGCLeaseHeld
 	}
 	runCtx, cancelRun := context.WithCancel(ctx)
@@ -159,7 +164,7 @@ func (s *Store) RunGC(ctx context.Context, opts GCOptions) (report GCReport, err
 		if guard.lostErr != nil {
 			err = guard.lostErr // Prefer lease loss to cancellation from the renewer.
 		}
-		s.releaseGCLease(ctx, opts.Now, guard.currentLease())
+		s.releaseGCLease(ctx, leaseKey, opts.Now, guard.currentLease())
 	}()
 	plan, err := s.markGC(runCtx, workers, &report)
 	if err == nil {
@@ -250,8 +255,7 @@ func (s *Store) renewGCLease(ctx context.Context, g *gcLeaseGuard, interval, ini
 	}
 }
 
-func (s *Store) acquireGCLease(ctx context.Context, now func() time.Time, duration time.Duration) (gcLease, string, error) {
-	key := s.key("gc", gcLeaseName)
+func (s *Store) acquireGCLease(ctx context.Context, key string, now func() time.Time, duration time.Duration) (gcLease, string, error) {
 	lease := gcLease{Holder: rand.Text(), ExpiresAt: now().Add(duration).UTC()}
 	etag, err := s.putLifecycleJSONWithETag(ctx, key, lease, "")
 	if err == ErrConflict {
@@ -297,14 +301,13 @@ func (s *Store) readGCLease(ctx context.Context, key string) (gcLease, string, e
 	return lease, etag, nil
 }
 
-func (s *Store) releaseGCLease(ctx context.Context, now func() time.Time, lease gcLease) {
+func (s *Store) releaseGCLease(ctx context.Context, key string, now func() time.Time, lease gcLease) {
 	remaining := lease.ExpiresAt.Sub(now())
 	if remaining <= 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(remaining, 15*time.Second))
 	defer cancel()
-	key := s.key("gc", gcLeaseName)
 	current, etag, err := s.readGCLease(ctx, key)
 	if err != nil || current.Holder != lease.Holder {
 		return
@@ -313,6 +316,24 @@ func (s *Store) releaseGCLease(ctx context.Context, now func() time.Time, lease 
 	if stamp := now().UTC(); stamp.Before(current.ExpiresAt) {
 		_ = s.putLifecycleJSON(ctx, key, gcLease{Holder: lease.Holder, ExpiresAt: stamp}, etag)
 	}
+}
+
+// A self-copy can preserve the ETag. Serialize the final freshness check and
+// deletion against stale companion copies across nodes, not just Store handles.
+// Reuse the collector's conditional lease protocol with a bounded key space;
+// a busy shard delays reclamation, never a demand read or a new object PUT.
+func (s *Store) companionLease(ctx context.Context, key string) (context.Context, func(), error) {
+	shard := key[len(key)-2:] // validated archive SHA-256
+	leaseKey := s.key("gc", "range-"+shard+".json")
+	lease, _, err := s.acquireGCLease(ctx, leaseKey, time.Now, DefaultGCLeaseDuration)
+	if err != nil {
+		return nil, nil, err
+	}
+	held, cancel := context.WithDeadline(ctx, lease.ExpiresAt.Add(-leaseSafetyMargin(DefaultGCLeaseDuration)))
+	return held, func() {
+		cancel()
+		s.releaseGCLease(ctx, leaseKey, time.Now, lease)
+	}, nil
 }
 
 func gcReadPool(ctx context.Context, count, workers int, read func(context.Context, int) error) error {
@@ -495,7 +516,14 @@ func (s *Store) markGC(ctx context.Context, workers int, report *GCReport) (gcSw
 		if plan.specs, err = s.findReclaimableBlobs(ctx, "specs", cutoff, specs, &report.ReclaimableSpecs, report); err != nil {
 			return plan, err
 		}
+		// Companions are keyed by the archive digest, including incremental bases.
 		if plan.rangeChunks, err = s.findReclaimableBlobs(ctx, "uffd", cutoff, archives, &report.ReclaimableRangeChunks, report); err != nil {
+			return plan, err
+		}
+		if plan.rangeChunksV2, err = s.findReclaimableBlobs(ctx, "uffd2", cutoff, archives, &report.ReclaimableRangeChunks, report); err != nil {
+			return plan, err
+		}
+		if plan.rangeMeta, err = s.findReclaimableBlobs(ctx, "uffd-meta", cutoff, archives, &report.ReclaimableRangeMeta, report); err != nil {
 			return plan, err
 		}
 	}
@@ -649,6 +677,35 @@ func (s *Store) findStaleUploads(ctx context.Context, cutoff time.Time, report *
 	}
 }
 
+func (s *Store) sweepCompanion(ctx context.Context, key string, seen minio.ObjectInfo, cutoff time.Time, checkLease func() error) (bool, error) {
+	if err := checkLease(); err != nil {
+		return false, err
+	}
+	held, release, err := s.companionLease(ctx, key)
+	if err == ErrGCLeaseHeld {
+		return false, nil // concurrent refresh
+	}
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	current, err := s.client.StatObject(held, s.config.Bucket, key, minio.StatObjectOptions{})
+	if err != nil {
+		if err = safeError(held, err); err == ErrNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	if !current.LastModified.Before(cutoff) || !current.LastModified.Equal(seen.LastModified) ||
+		current.Size != seen.Size || current.ETag != seen.ETag || !validETag(current.ETag) {
+		return false, nil
+	}
+	if err := checkLease(); err != nil {
+		return false, err
+	}
+	return s.removeLifecycleObject(context.WithValue(held, gcDeleteETag{}, current.ETag), key)
+}
+
 func (s *Store) sweepGC(ctx context.Context, plan gcSweep, report *GCReport, checkLease func() error) error {
 	remove := func(key string, count *int) (bool, error) {
 		if err := checkLease(); err != nil {
@@ -692,12 +749,15 @@ func (s *Store) sweepGC(ctx context.Context, plan gcSweep, report *GCReport, che
 	}
 	cutoff := report.ScannedAt.Add(-report.GracePeriod)
 	for _, group := range []struct {
-		blobs []gcBlob
-		count *int
+		blobs     []gcBlob
+		count     *int
+		companion bool
 	}{
-		{plan.archives, &report.DeletedArchives},
-		{plan.specs, &report.DeletedSpecs},
-		{plan.rangeChunks, &report.DeletedRangeChunks},
+		{plan.archives, &report.DeletedArchives, false},
+		{plan.specs, &report.DeletedSpecs, false},
+		{plan.rangeChunks, &report.DeletedRangeChunks, true},
+		{plan.rangeChunksV2, &report.DeletedRangeChunks, true},
+		{plan.rangeMeta, &report.DeletedRangeMeta, true},
 	} {
 		for _, blob := range group.blobs {
 			if err := checkLease(); err != nil {
@@ -718,7 +778,15 @@ func (s *Store) sweepGC(ctx context.Context, plan gcSweep, report *GCReport, che
 			if !info.LastModified.Before(cutoff) {
 				continue
 			}
-			removed, err := remove(blob.key, group.count)
+			var removed bool
+			if group.companion {
+				removed, err = s.sweepCompanion(ctx, blob.key, info, cutoff, checkLease)
+				if removed {
+					(*group.count)++
+				}
+			} else {
+				removed, err = remove(blob.key, group.count)
+			}
 			if err != nil {
 				return err
 			}

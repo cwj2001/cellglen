@@ -382,8 +382,8 @@ func TestStorePutRangeChunkObjectIsImmutable(t *testing.T) {
 	}
 	different := bytes.Clone(c.data)
 	different[0] ^= 1
-	if err := s.PutRangeChunkObject(ctx, sha, different); err != nil {
-		t.Fatalf("existing same-sized object should win: %v", err)
+	if err := s.PutRangeChunkObject(ctx, sha, different); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("existing same-sized object with different contents: %v", err)
 	}
 	if err := s.PutRangeChunkObject(ctx, sha, different[:len(different)-1]); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("existing wrong-sized object: %v", err)
@@ -409,6 +409,11 @@ func TestStorePutRangeChunkObjectWithReadOnlyClient(t *testing.T) {
 	s.SetRangeClient(c)
 	if err := s.PutRangeChunkObject(ctx, sha, data); err != nil {
 		t.Fatalf("verify pre-existing companion with range client: %v", err)
+	}
+	different := bytes.Clone(data)
+	different[0] ^= 1
+	if err := s.PutRangeChunkObject(ctx, sha, different); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("verify conflicting companion with range client: %v", err)
 	}
 	if err := s.PutRangeChunkObject(ctx, digest(nil), data); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("verify missing companion with range client: %v", err)

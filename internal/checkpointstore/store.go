@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
 	"os"
 	"strings"
@@ -80,74 +79,6 @@ func (s *Store) RangeChunkKey(archiveSHA256 string) (string, error) {
 		return "", ErrInvalid
 	}
 	return s.key("uffd", archiveSHA256), nil
-}
-
-// PutRangeChunkObject conditionally creates the companion range object, then
-// confirms presence and size. An existing same-sized object wins.
-func (s *Store) PutRangeChunkObject(ctx context.Context, archiveSHA256 string, data []byte) error {
-	key, err := s.RangeChunkKey(archiveSHA256)
-	if err != nil || len(data) < RangeChunkFooterSize {
-		return ErrInvalid
-	}
-	var putErr error
-	if s.client != nil {
-		ref := objectRef{Bytes: int64(len(data))}
-		if ref.Bytes > archivePartBytes {
-			// Conditional multipart completion verifies the bytes sent, not
-			// the digest of the distinct checkpoint archive naming this key.
-			ref.SHA256 = digest(data)
-		}
-		putErr = s.putIfAbsent(ctx, key, bytes.NewReader(data), ref, false)
-		if putErr == ErrCorrupt {
-			return ErrCorrupt
-		}
-	}
-	size, _, err := s.RangeClient().HeadObject(ctx, key)
-	if err != nil {
-		if putErr != nil && errors.Is(err, ErrNotFound) {
-			return safeError(ctx, putErr)
-		}
-		return err
-	}
-	if size != int64(len(data)) {
-		return ErrCorrupt
-	}
-	return nil
-}
-
-// PutRangeChunkFile conditionally uploads a held companion file without changing
-// its offset. The content digest covers the encoded file, not the archive key.
-func (s *Store) PutRangeChunkFile(ctx context.Context, archiveSHA256 string, file *os.File, size int64, contentSHA256 string) error {
-	key, err := s.RangeChunkKey(archiveSHA256)
-	if err != nil || file == nil || size < RangeChunkFooterSize || !sha256Hex.MatchString(contentSHA256) {
-		return ErrInvalid
-	}
-	st, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if !st.Mode().IsRegular() || st.Size() != size {
-		return ErrInvalid
-	}
-	var putErr error
-	if s.client != nil {
-		ref := objectRef{Bytes: size, SHA256: contentSHA256}
-		putErr = s.putIfAbsent(ctx, key, io.NewSectionReader(file, 0, size), ref, false)
-		if putErr == ErrCorrupt {
-			return ErrCorrupt
-		}
-	}
-	storedSize, _, err := s.RangeClient().HeadObject(ctx, key)
-	if err != nil {
-		if putErr != nil && errors.Is(err, ErrNotFound) {
-			return safeError(ctx, putErr)
-		}
-		return err
-	}
-	if storedSize != size {
-		return ErrCorrupt
-	}
-	return nil
 }
 
 func validRuntime(r RuntimeIdentity) bool {
@@ -351,17 +282,19 @@ func (s *Store) putImmutable(ctx context.Context, key string, reader io.Reader, 
 	}
 	// Never treat an ETag as a SHA256. Read the immutable object back on both
 	// success and failure, including precondition races and lost acknowledgments.
-	info, err := s.verifyObject(ctx, key, ref, io.Discard)
-	if err != nil {
-		if putErr != nil && err == ErrNotFound {
-			return safeError(ctx, putErr)
-		}
-		return err
+	err := s.verifyImmutable(ctx, key, ref, putErr != nil)
+	if putErr != nil && err == ErrNotFound {
+		return safeError(ctx, putErr)
 	}
-	if putErr != nil && time.Since(info.LastModified) >= immutableRefreshAge {
+	return err
+}
+
+func (s *Store) verifyImmutable(ctx context.Context, key string, ref objectRef, reused bool) error {
+	info, err := s.verifyObject(ctx, key, ref, io.Discard)
+	if err == nil && reused && time.Since(info.LastModified) >= immutableRefreshAge {
 		return s.refreshImmutable(ctx, key, info)
 	}
-	return nil
+	return err
 }
 
 func validETag(etag string) bool {
@@ -372,6 +305,14 @@ func validETag(etag string) bool {
 func (s *Store) refreshImmutable(ctx context.Context, key string, info minio.ObjectInfo) error {
 	if !validETag(info.ETag) {
 		return ErrCorrupt
+	}
+	if strings.HasPrefix(key, s.prefix("uffd")) || strings.HasPrefix(key, s.prefix("uffd2")) || strings.HasPrefix(key, s.prefix("uffd-meta")) {
+		held, release, err := s.companionLease(ctx, key)
+		if err != nil {
+			return err
+		}
+		defer release()
+		ctx = held
 	}
 	// CopySrcOptions sends MatchETag verbatim, unlike SetMatchETag.
 	src := minio.CopySrcOptions{Bucket: s.config.Bucket, Object: key, MatchETag: `"` + info.ETag + `"`}
@@ -498,25 +439,27 @@ func (s *Store) inspectReceipt(ctx context.Context, receipt Receipt) (manifest, 
 	return m, spec, err
 }
 
-// OpenRangeChunkForReceipt verifies the active checkpoint metadata and opens
-// its companion object without downloading the checkpoint archive.
-func (s *Store) OpenRangeChunkForReceipt(ctx context.Context, receipt Receipt, opts RangeChunkReaderOptions) (*RangeChunkReader, Descriptor, ForkSpec, error) {
+// receiptFork verifies the complete chain from the receipt to the private spec.
+// An admitted restore may finish during the deletion grace period.
+func (s *Store) receiptFork(ctx context.Context, receipt Receipt, active bool) (manifest, ForkSpec, error) {
 	if !validReceipt(receipt) {
-		return nil, Descriptor{}, ForkSpec{}, ErrInvalid
+		return manifest{}, ForkSpec{}, ErrInvalid
 	}
-	m, _, err := s.loadManifest(ctx, receipt, true)
+	m, _, err := s.loadManifest(ctx, receipt, active)
 	if err != nil {
-		return nil, Descriptor{}, ForkSpec{}, err
+		return manifest{}, ForkSpec{}, err
 	}
 	spec, err := s.loadFork(ctx, m)
+	return m, spec, err
+}
+
+// InspectAdmittedFork resumes staging for an already journaled restore.
+func (s *Store) InspectAdmittedFork(ctx context.Context, receipt Receipt) (Descriptor, ForkSpec, error) {
+	m, spec, err := s.receiptFork(ctx, receipt, false)
 	if err != nil {
-		return nil, Descriptor{}, ForkSpec{}, err
+		return Descriptor{}, ForkSpec{}, err
 	}
-	reader, err := OpenRangeChunkReader(ctx, s.RangeClient(), s.key("uffd", m.Archive.SHA256), opts)
-	if err != nil {
-		return nil, Descriptor{}, ForkSpec{}, err
-	}
-	return reader, m.descriptor(spec), spec, nil
+	return m.descriptor(spec), spec, nil
 }
 
 // LookupBase discovers a live full checkpoint and verifies its fork and archive
@@ -584,31 +527,76 @@ func (m manifest) descriptor(spec ForkSpec) Descriptor {
 // Materialize never interprets a portable endpoint as a download URL. All keys
 // derive only from trusted config, a validated receipt, and validated digests.
 func (s *Store) Materialize(ctx context.Context, receipt Receipt, destinationParent string) (*Bundle, error) {
-	return s.materialize(ctx, receipt, destinationParent, true)
+	return s.materialize(ctx, receipt, destinationParent, "archives", true, false)
 }
 
 // MaterializeDiff downloads and verifies the diff without fetching its base.
 // The returned bundle requires a local base directory for coalescing.
 func (s *Store) MaterializeDiff(ctx context.Context, receipt Receipt, destinationParent string) (*Bundle, error) {
-	return s.materialize(ctx, receipt, destinationParent, false)
+	return s.materialize(ctx, receipt, destinationParent, "archives", false, false)
 }
 
-func (s *Store) materialize(ctx context.Context, receipt Receipt, destinationParent string, includeBase bool) (*Bundle, error) {
-	if !validReceipt(receipt) {
+// MaterializeRangeMeta verifies the two-member archive and, unless the caller
+// has a verified local base, its incremental parent. Fresh admissions require
+// an active receipt; a journaled restore may finish during deletion grace.
+func (s *Store) MaterializeRangeMeta(ctx context.Context, receipt Receipt, destinationParent string, includeBase, active bool) (*Bundle, error) {
+	return s.materialize(ctx, receipt, destinationParent, "uffd-meta", includeBase, active)
+}
+
+// MaterializePinnedBase stages only the full archive pinned by an incremental
+// publication. Retiring the parent manifest does not revoke the child's bytes.
+func (s *Store) MaterializePinnedBase(ctx context.Context, parent ParentRef, destinationParent string) (*Bundle, error) {
+	ref := objectRef{parent.BaseArchiveSHA256, parent.BaseArchiveBytes}
+	if !ref.valid(s.config.MaxArchiveBytes) {
 		return nil, ErrInvalid
 	}
-	// An admitted restore may finish during the deletion grace period.
-	m, _, err := s.loadManifest(ctx, receipt, false)
+	return s.stageArchives(ctx, destinationParent, archiveDownload{s.key("archives", ref.SHA256), ref, ArchiveMagicFull}, nil)
+}
+
+type archiveDownload struct {
+	key   string
+	ref   objectRef
+	magic string
+}
+
+func (s *Store) materialize(ctx context.Context, receipt Receipt, destinationParent, kind string, includeBase, active bool) (_ *Bundle, resultErr error) {
+	m, spec, err := s.receiptFork(ctx, receipt, active)
 	if err != nil {
 		return nil, err
 	}
 	if !includeBase && m.BaseArchive == nil {
 		return nil, ErrInvalid
 	}
-	spec, err := s.loadFork(ctx, m)
+	archive, base := m.Archive, m.BaseArchive
+	if kind == "uffd-meta" {
+		// Receipt and fork errors above are never optional companion failures.
+		defer func() { resultErr = rangeCompanionError(resultErr) }()
+		ref := spec.RangeRestore
+		if ref == nil || ref.MetaArchive.Bytes > s.config.MaxArchiveBytes ||
+			includeBase && ref.BaseMetaArchive != nil && ref.BaseMetaArchive.Bytes > s.config.MaxArchiveBytes {
+			return nil, ErrCorrupt
+		}
+		archive, base = ref.MetaArchive, ref.BaseMetaArchive
+	}
+	head := archiveDownload{key: s.key(kind, m.Archive.SHA256), ref: archive}
+	var parent *archiveDownload
+	if m.BaseArchive != nil {
+		head.magic = ArchiveMagicDiff
+		if includeBase {
+			parent = &archiveDownload{s.key(kind, m.BaseArchive.SHA256), *base, ArchiveMagicFull}
+		}
+	} else if kind == "uffd-meta" {
+		head.magic = ArchiveMagicFull
+	}
+	bundle, err := s.stageArchives(ctx, destinationParent, head, parent)
 	if err != nil {
 		return nil, err
 	}
+	bundle.Spec = spec
+	return bundle, nil
+}
+
+func (s *Store) stageArchives(ctx context.Context, destinationParent string, head archiveDownload, base *archiveDownload) (*Bundle, error) {
 	bundle, err := newStage(destinationParent)
 	if err != nil {
 		return nil, err
@@ -619,44 +607,42 @@ func (s *Store) materialize(ctx context.Context, receipt Receipt, destinationPar
 			bundle.Close()
 		}
 	}()
-	bundle.incremental = m.BaseArchive != nil
-	withBase := bundle.incremental && includeBase
-	if withBase {
+	bundle.incremental = head.magic == ArchiveMagicDiff
+	if base != nil {
 		if err := bundle.createBaseArchive(); err != nil {
 			return nil, err
 		}
 	}
 	if s.config.PreallocateMaterializedArchive {
-		if err := bundle.allocateArchive(ctx, m.Archive.Bytes+1); err != nil {
+		if err := bundle.allocateArchive(ctx, head.ref.Bytes+1); err != nil {
 			return nil, err
 		}
-		if withBase {
-			if err := allocateFile(ctx, bundle.baseArchive, m.BaseArchive.Bytes+1); err != nil {
+		if base != nil {
+			if err := allocateFile(ctx, bundle.baseArchive, base.ref.Bytes+1); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if _, err := s.verifyObject(ctx, s.key("archives", m.Archive.SHA256), m.Archive, bundle.archive); err != nil {
-		return nil, referencedError(err)
-	}
-	if bundle.incremental {
-		if err := checkEnvelope(ctx, bundle.archive, m.Archive.Bytes, ArchiveMagicDiff); err != nil {
-			return nil, err
+	download := func(src archiveDownload, dst *os.File) error {
+		if _, err := s.verifyObject(ctx, src.key, src.ref, dst); err != nil {
+			return referencedError(err)
 		}
-	}
-	if withBase {
-		base := *m.BaseArchive
-		if _, err := s.verifyObject(ctx, s.key("archives", base.SHA256), base, bundle.baseArchive); err != nil {
-			return nil, referencedError(err)
+		if src.magic != "" {
+			return checkEnvelope(ctx, dst, src.ref.Bytes, src.magic)
 		}
-		if err := checkEnvelope(ctx, bundle.baseArchive, base.Bytes, ArchiveMagicFull); err != nil {
+		return nil
+	}
+	if err := download(head, bundle.archive); err != nil {
+		return nil, err
+	}
+	if base != nil {
+		if err := download(*base, bundle.baseArchive); err != nil {
 			return nil, err
 		}
 	}
 	if err := bundle.sealArchives(); err != nil {
 		return nil, err
 	}
-	bundle.Spec = spec
 	ok = true
 	return bundle, nil
 }
@@ -717,7 +703,8 @@ func (s *Store) loadFork(ctx context.Context, m manifest) (ForkSpec, error) {
 		return ForkSpec{}, referencedError(err)
 	}
 	var spec ForkSpec
-	if decodeStrict(buf.Bytes(), &spec) != nil || !validSpec(spec) || spec.Runtime != m.Runtime {
+	if decodeStrict(buf.Bytes(), &spec) != nil || !validSpec(spec) || spec.Runtime != m.Runtime ||
+		spec.RangeRestore != nil && (spec.RangeRestore.BaseMetaArchive != nil) != (m.BaseArchive != nil) {
 		return ForkSpec{}, ErrCorrupt
 	}
 	canonical, err := json.Marshal(spec)
