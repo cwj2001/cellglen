@@ -1,0 +1,21 @@
+validation/guest-version/INPUT.md
+  s_36136429e9ccac::t_716fb48021bae7 67-73
+validation/test_guest_version_native_observer.py
+  s_36136429e9ccac::t_9a4b66d09b107c 139-143
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a2516adfc9e019b7e670aea4180b46921821db6b",
+  "prompts": {},
+  "sessions": {
+    "s_36136429e9ccac": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a185e3-8ff1-730e-a0a8-ab746ab87596",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,24 @@
+internal/server/image_deployments_test.go
+  s_a73a26bfc26f52::t_e9b8247ba09241 625-632,646-649
+  s_a73a26bfc26f52::t_39d4c7c3f28af8 616-621
+internal/server/controller_http_test.go
+  s_a73a26bfc26f52::t_be24d0b908454f 270-274,306-311
+internal/server/create_intent_test.go
+  s_a73a26bfc26f52::t_4882438b6be608 893-899
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "87b0dda75e387de4a271dfc38e9be6abb0643049",
+  "prompts": {},
+  "sessions": {
+    "s_a73a26bfc26f52": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17745-2e14-750e-a26e-3377da2ccb3a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

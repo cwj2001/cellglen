@@ -1,0 +1,31 @@
+operations/sdk-support.md
+  s_36136429e9ccac::t_0c4b6e12eb1d74 342-351
+validation/sdk-interactions/run.test.mjs
+  s_1fcc367ad2a99b::t_7f349a13aa6a50 39,48-51,67-73,84-105
+validation/sdk-interactions/run.mjs
+  s_1fcc367ad2a99b::t_740ff36fb54bae 33-40,44
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "62341d53c4f7a75711b5ba23e2f5c56c02b18a98",
+  "prompts": {},
+  "sessions": {
+    "s_1fcc367ad2a99b": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1a496-011d-72c7-a3df-11176e4b0298",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_36136429e9ccac": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a185e3-8ff1-730e-a0a8-ab746ab87596",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

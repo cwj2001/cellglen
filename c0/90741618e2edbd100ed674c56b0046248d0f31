@@ -1,0 +1,23 @@
+CHANGELOG.md
+  s_30fd13f7627b9f::t_d456baf3ffdb28 11-39
+ROADMAP.md
+  s_30fd13f7627b9f::t_367fba01400cc2 11,15-23
+deploy/helm/cellglen/Chart.yaml
+  s_30fd13f7627b9f::t_ae026de39cdf79 5-6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c090741618e2edbd100ed674c56b0046248d0f31",
+  "prompts": {},
+  "sessions": {
+    "s_30fd13f7627b9f": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "deea868f-95b5-4888-9950-ac50fd8c07d3",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

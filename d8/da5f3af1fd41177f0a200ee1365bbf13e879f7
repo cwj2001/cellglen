@@ -1,0 +1,28 @@
+docs/reference/configuration.md
+  h_ccf8ab871ccace 356-357
+internal/server/create_intent.go
+  h_ccf8ab871ccace 396-398
+internal/server/execution.go
+  h_ccf8ab871ccace 88-91
+internal/server/execution_capacity.go
+  h_ccf8ab871ccace 35-36,101,137,141-147,149-150,158-161,164-169,310,404-405,408,412-413,419-420,443-457,469-481,489-491,505,508,526-528,537-539,576
+internal/server/execution_capacity_async_test.go
+  h_ccf8ab871ccace 1-577
+internal/server/execution_selection.go
+  h_ccf8ab871ccace 186,190,195,204-214,216,219-229,231-245,303-308
+internal/server/server.go
+  h_ccf8ab871ccace 1106,1117,1251-1255
+internal/server/template_placement.go
+  h_ccf8ab871ccace 62-65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d8da5f3af1fd41177f0a200ee1365bbf13e879f7",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

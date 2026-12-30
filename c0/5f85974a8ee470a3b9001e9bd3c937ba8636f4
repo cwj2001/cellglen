@@ -1,0 +1,24 @@
+SANDBOX_PLAN.md
+  h_80542e13e8372a 4245-4260
+docs/reference/compatibility.md
+  h_80542e13e8372a 25-26
+operations/sdk-support.md
+  h_80542e13e8372a 95-133,207
+validation/sdk-python/README.md
+  h_80542e13e8372a 104-108,132-142
+validation/sdk-python/case-plan.json
+  h_80542e13e8372a 3,6
+validation/sdk-python/source-evidence.json
+  h_80542e13e8372a 60,76,80-82
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c05f85974a8ee470a3b9001e9bd3c937ba8636f4",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

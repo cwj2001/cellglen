@@ -1,0 +1,104 @@
+SANDBOX_PLAN.md
+  s_1e1327e6e5fb99::t_742c5ae40da168 3345-3408,3412-3431
+  s_1e1327e6e5fb99::t_610a225477f6a3 3411
+  s_1e1327e6e5fb99::t_a23f6531f48df3 3409-3410
+validation/native/test_suspension_boundaries.py
+  s_4fa835902676b4::t_cbe03e630812cd 1-44,49-134,138-141,143-167,170-171,174-200,221-230,232-248
+  s_4fa835902676b4::t_97a3c47614249f 45-48,142,201-220,231
+  s_4fa835902676b4::t_9dfe3b44bc9a73 135-137,168-169,172-173
+validation/sdk/bounded-management-body.test.mjs
+  s_4fa835902676b4::t_12b2fb9a664268 1-83
+  s_4fa835902676b4::t_8d4b004110efeb 84-86
+  s_4fa835902676b4::t_b2d421ba3e3a7f 87-108
+validation/sdk/explicit-suspension-boundaries.mjs
+  s_4fa835902676b4::t_7d514c83a8a227 1-23,25-55,57-60,62-77,79-89,92-157,159-173,177-180
+  s_4fa835902676b4::t_f65d7095cfdc41 24,78,174-176
+  s_4fa835902676b4::t_e2459d4f7c5f2e 90-91
+  s_4fa835902676b4::t_e5304b6edcbada 56
+  s_4fa835902676b4::t_554bc750fcfa8f 61
+  s_4fa835902676b4::t_3fc45e6f32ba19 158
+operations/README.md
+  s_1e1327e6e5fb99::t_92bbf257a4099d 188-251
+validation/native/suspension-boundaries.py
+  s_4fa835902676b4::t_0c985d6e755b42 1-28,34-81,83-127,131,133-134,136-141,156-201,204-227,229,233-236,242-265,269-271,282-301,306-343,347-348,353-358,361-363,366-445,447,452-490
+  s_4fa835902676b4::t_a953ba2d9b9e26 228,237-241,305
+  s_4fa835902676b4::t_12780092f0d3d2 128-130,266-268,279
+  s_4fa835902676b4::t_3136cce9e50152 230-232
+  s_4fa835902676b4::t_2e45a11323a7db 142-155,272-278,280-281,302-304
+  s_4fa835902676b4::t_e06ed3125bb4bf 32-33
+  s_4fa835902676b4::t_8e30b74de0d225 29-31
+  s_4fa835902676b4::t_d9ff56822c6826 82
+  s_4fa835902676b4::t_77968efa54e4e0 132
+  s_4fa835902676b4::t_44f209f2bd5d15 135
+  s_4fa835902676b4::t_cec7ad4b3e016d 202-203
+  s_4fa835902676b4::t_dca73791981dfe 344-346
+  s_4fa835902676b4::t_fc298f429f1190 349-352
+  s_4fa835902676b4::t_4e256aecea00f2 359-360
+  s_4fa835902676b4::t_879359dd78eae1 364-365
+  s_4fa835902676b4::t_21c92148defef0 446
+  s_4fa835902676b4::t_0e4f918a7bb7d7 448-451
+internal/nodeagent/suspension_native_fixture_test.go
+  s_1778ad56ad6fdf::t_7f70245fb40f11 266,296,449,713-720,782-786,860-862,906,1072-1158,1164-1232
+  s_1778ad56ad6fdf::t_dd630f98dffaeb 1040-1071,1233
+  s_1778ad56ad6fdf::t_3ad29d64f66c69 295,297,527-531,676-681,707-712,721-724,890-893,897-901,903-905,907
+  s_1778ad56ad6fdf::t_b238b452e04ea8 780-781,787
+  s_1778ad56ad6fdf::t_9351f9a8c5c66d 1159-1163
+  s_1778ad56ad6fdf::t_384e480f6ac4b5 997
+  s_1778ad56ad6fdf::t_784e6404be42b5 318-323,824,902,943-996
+  s_1778ad56ad6fdf::t_0aca9e62747c53 1-12,14-51,53-66,72-149,155-265,267-294,300-316,324-446,448,450-526,532-675,682-706,725-779,788-823,825-859,863-889,894-896,908-942,998-1039
+  s_1778ad56ad6fdf::t_b251a0bcb3a95a 13
+  s_1778ad56ad6fdf::t_ab51203e745306 52
+  s_1778ad56ad6fdf::t_954e0ab2f4dbc7 67-71
+  s_1778ad56ad6fdf::t_bc52a7ba079ec5 150-154
+  s_1778ad56ad6fdf::t_cbf2e356d65f5e 298-299
+  s_1778ad56ad6fdf::t_cea5bbda388420 317
+  s_1778ad56ad6fdf::t_3080aa999c167c 447
+internal/nodeagent/suspension_native_test.go
+  s_1778ad56ad6fdf::t_f25490f203e8d5 166-168,263-267
+  s_1778ad56ad6fdf::t_077d3863b07433 1-38,40,48-165,169-198,209-233,239-262,268-412,414-431,434-436,439-443,446-449,452-454,457-479,501-540
+  s_1778ad56ad6fdf::t_b563d5716069c3 39,41-47,199-207,234-238
+  s_1778ad56ad6fdf::t_d1df2d855433b1 208
+  s_1778ad56ad6fdf::t_9658ea1fd869d1 413
+  s_1778ad56ad6fdf::t_d3b641329ead5f 432-433
+  s_1778ad56ad6fdf::t_7173b9b23efd6d 437-438
+  s_1778ad56ad6fdf::t_87acddfa2093a1 444-445
+  s_1778ad56ad6fdf::t_62875ec88938c0 450-451
+  s_1778ad56ad6fdf::t_777366681f64fd 455-456
+  s_1778ad56ad6fdf::t_fded743a7cdc17 480-482,498-500
+  s_1778ad56ad6fdf::t_f913d760dd0888 541-543
+  s_1778ad56ad6fdf::t_6c912637ef1931 483-497,544-551
+validation/sdk/bounded-management-body.mjs
+  s_4fa835902676b4::t_0cf9bd309f3a6b 1-37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "41231f147c44117a32e2aa70ff9728ee89294449",
+  "prompts": {},
+  "sessions": {
+    "s_1778ad56ad6fdf": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e54-5466-74f4-9609-71bb5a9afa4e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_4fa835902676b4": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e54-5446-7716-a35a-eb876972e6d6",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

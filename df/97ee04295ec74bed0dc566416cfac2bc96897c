@@ -1,0 +1,21 @@
+internal/server/controller_http_test.go
+  s_2a8bb2d0e41668::t_330a274df12485 50,61,74,654-658,666-670,774-839,854-856,860-861,863-875,879
+  s_2a8bb2d0e41668::t_d9bb755ad4038e 840-853,857-859,862,876-878
+  s_2a8bb2d0e41668::t_8288ff20c5e0a1 880-881
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "df97ee04295ec74bed0dc566416cfac2bc96897c",
+  "prompts": {},
+  "sessions": {
+    "s_2a8bb2d0e41668": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "15435a45-0eac-442a-8847-7b056966e091",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

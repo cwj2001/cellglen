@@ -1,0 +1,40 @@
+validation/http-publication/run_contract.py
+  s_5e8d75db236373::t_65a9c346ccc0c0 5,19-38
+  s_5e8d75db236373::t_6b0095916a75f1 300-301,313-318,368-370,447-449
+  s_5e8d75db236373::t_6fb02327e9b258 39
+validation/http-publication/test_owner.py
+  s_5e8d75db236373::t_c697a18077a63f 474
+validation/http-publication/test_run_contract.py
+  s_5e8d75db236373::t_5b5afd32c923bf 75,89,119-120
+validation/http-publication/README.md
+  s_5e8d75db236373::t_ea9c888b4027f2 217-235
+internal/nodeagent/http_publication_bootstrap_test.go
+  s_5e8d75db236373::t_e5e7720de9fa02 8
+  s_5e8d75db236373::t_a5f7c311241c6f 4,105-108,112-160
+  s_5e8d75db236373::t_049a6464f7c65d 109-111
+  s_5e8d75db236373::t_c77de15a17551f 161
+validation/http-publication/verify.py
+  s_5e8d75db236373::t_bc98138d794518 356,791-792,868-874
+  s_5e8d75db236373::t_4d52760b7d9e61 606-610
+validation/http-publication/owner.py
+  s_5e8d75db236373::t_b30c2630976a86 894,1271,1303-1304,1313-1332,1334,1418,1423-1424,1426-1437,1446-1447,2509,2512
+validation/http-publication/test_verify.py
+  s_5e8d75db236373::t_56a9f3d87c23d0 436,448-449,466-469,480,493-494,511-520
+  s_5e8d75db236373::t_10c5b7e84314fa 521
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7c7709066fcc588047ba1d984c52315fb84d91e5",
+  "prompts": {},
+  "sessions": {
+    "s_5e8d75db236373": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c083-da6a-7611-acae-49620f3b0e7f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
