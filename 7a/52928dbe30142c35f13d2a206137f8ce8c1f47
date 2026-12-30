@@ -1,0 +1,21 @@
+validation/gateway-redundancy/core_window.py
+  s_51d6bfcec7fce4::t_42f169ce9865bf 349,357-362,1528-1530,1537,1550,1554,1693-1694,2184
+validation/gateway-redundancy/test_core_window.py
+  s_51d6bfcec7fce4::t_0268d76e87886f 10,1323-1343
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7a52928dbe30142c35f13d2a206137f8ce8c1f47",
+  "prompts": {},
+  "sessions": {
+    "s_51d6bfcec7fce4": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17c65-bf55-7366-aaeb-27a4c042a470",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

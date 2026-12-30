@@ -1,0 +1,35 @@
+docs/getting-started/quickstart.md
+  s_deb394f1426d96::t_5ddcc0214de6f9 70,72-105,107,109-137,139-156,240,242
+docs/.vitepress/theme/style.css
+  s_deb394f1426d96::t_c8bcf3a97c467f 36-38
+  s_deb394f1426d96::t_b32d662268e6ec 39-42
+docs/getting-started/overview.md
+  s_deb394f1426d96::t_4e76fe4ef6ac98 46,50-51
+  s_deb394f1426d96::t_06e83664c92a86 52
+README.md
+  s_deb394f1426d96::t_817cec2140b286 41,105
+docs/.vitepress/config.mts
+  s_deb394f1426d96::t_352ef51408109e 13-15
+docs/concepts/architecture.md
+  s_deb394f1426d96::t_50afeb9831da86 103-125
+docs/diagrams/terminal-quickstart-dark.svg
+  s_deb394f1426d96::t_a50130b9fdb1bb 1-43
+docs/diagrams/terminal-quickstart-light.svg
+  s_deb394f1426d96::t_2338609b8680fc 1-43
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fd147386841a7eafcf5d205c6576b31212e9ff7e",
+  "prompts": {},
+  "sessions": {
+    "s_deb394f1426d96": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16a94-7cfd-77a1-8ecc-3916e2a20334",
+        "model": "gemini-3.8-flash-high"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

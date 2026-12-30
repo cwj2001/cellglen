@@ -1,0 +1,25 @@
+README.md
+  s_9c83f31cd43af6::t_c6826123dba2e6 7
+docs/reference/compatibility.md
+  s_9c83f31cd43af6::t_2c6d82d0f847be 47
+docs/public/readme/stage.svg
+  s_9c83f31cd43af6::t_288d564b64ac45 1-6
+CONTRIBUTING.md
+  s_9c83f31cd43af6::t_ebeaa8a0133cc1 27
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "98bed8e51cbcba8c1ef9772bc9a19167454d9069",
+  "prompts": {},
+  "sessions": {
+    "s_9c83f31cd43af6": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "827953dd-10bf-45fc-ac82-c54434dfcd7f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

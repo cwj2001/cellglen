@@ -1,0 +1,65 @@
+operations/staging-profile.md
+  s_0a9554fa6c93f7::t_84a8eb14389f13 520-550
+internal/worker/native_image_import_reconcile.go
+  s_db3ed4c52bc238::t_9ed857f0993c17 1-77
+  s_db3ed4c52bc238::t_8130e992b44687 78-80
+internal/worker/native_image_import.go
+  s_db3ed4c52bc238::t_bf7bd9a0cb03c4 95-96,121-122
+  s_db3ed4c52bc238::t_abfb5f42aa23a2 136-137
+  s_db3ed4c52bc238::t_34bbf8dd40b528 1-94,97-120,123-135,138
+  s_db3ed4c52bc238::t_6270a1acd4c8de 139-141
+internal/worker/native_image_import_test.go
+  s_db3ed4c52bc238::t_401d8ce3732c1c 1-10,12-107,109-138
+  s_db3ed4c52bc238::t_018564ee8ffa5e 11,108
+  s_db3ed4c52bc238::t_2efe1d04097c89 139-141
+internal/worker/native_image_import_operator_test.go
+  s_db3ed4c52bc238::t_3124968c11cbc7 30,36,60,81
+  s_db3ed4c52bc238::t_b462e8b12fd9c6 1-29,31-35,37-59,61-80,82-91
+  s_db3ed4c52bc238::t_2ab6cadda3e5db 92-94
+internal/worker/native_image_import_types.go
+  s_db3ed4c52bc238::t_dd8287a905ef61 1-180
+  s_db3ed4c52bc238::t_1406a14ae2e956 181-183
+internal/worker/native_image_import_fd_test.go
+  s_db3ed4c52bc238::t_b7bfa1105747e5 1-46
+  s_db3ed4c52bc238::t_321b998e16127d 47-49
+internal/worker/staging_native_image_import.go
+  s_db3ed4c52bc238::t_c16b74e900006e 1-128,143-172
+  s_db3ed4c52bc238::t_f0a4b09ee9e333 129-142
+  s_db3ed4c52bc238::t_4f1ce61292b9be 173-175
+internal/worker/native_image_archive_test.go
+  s_db3ed4c52bc238::t_53cabe16557e84 234,239,244
+internal/worker/native_operation_test.go
+  s_db3ed4c52bc238::t_e38c4fe3e4ccec 597
+internal/worker/native_settlement.go
+  s_db3ed4c52bc238::t_75a5cb3ae4bd50 325
+internal/worker/staging_native_image_archive.go
+  s_db3ed4c52bc238::t_b1dfdbf0256537 78,152
+internal/worker/staging_native_readonly_linux.go
+  s_db3ed4c52bc238::t_f5e0709fefd602 156,160-165,180,197-200
+internal/worker/staging_native_types.go
+  s_db3ed4c52bc238::t_d56a4fa3df8f8c 286
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "52533b81e6316cd8cb420b800d2feb6b1213e1f6",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_db3ed4c52bc238": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c90-8366-723b-b4e9-fe07f7f5b432",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

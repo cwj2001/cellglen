@@ -1,0 +1,23 @@
+scripts/test_build_acceptance_source_constructor.py
+  s_a25173a5659874::t_cc911bf1cbfe68 121-131,140,143-146,150,166,225-284
+  s_a25173a5659874::t_a577060f48a175 285
+scripts/build-acceptance-source-constructor.py
+  s_a25173a5659874::t_e34559d6d1c61f 189-204,208-226,228,232,286-287,290,339-340,343-345,349-351,353-355,399,405
+  s_a25173a5659874::t_5d58c4a94b0861 19-23,205-207,275-277,359
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9b3d498b5387846afa16ad49bda249a6d55463e6",
+  "prompts": {},
+  "sessions": {
+    "s_a25173a5659874": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a176cc-7d06-73aa-9005-78439ffc2e29",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

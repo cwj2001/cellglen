@@ -1,0 +1,26 @@
+internal/cli/http.go
+  s_9a09c743a2ccc1::t_a85e0643ae2f60 18
+docs/reference/cli.md
+  s_9a09c743a2ccc1::t_d3e64ab527bf98 46
+internal/cli/profile.go
+  s_9a09c743a2ccc1::t_5c2939a918728d 43-47,60-63,84
+internal/cli/profile_test.go
+  s_9a09c743a2ccc1::t_c32d5f446c2941 44-47
+  s_9a09c743a2ccc1::t_36c9e4a72b3f46 48-55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bef294672bd8ef0846890b053c99acd7ee1b5c21",
+  "prompts": {},
+  "sessions": {
+    "s_9a09c743a2ccc1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c471-2bf9-7311-ad6d-66d43edbbc14",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

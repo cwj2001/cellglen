@@ -1,0 +1,27 @@
+build/pg-fixture-boundaries-20261022/local-evidence.json
+  s_0a9554fa6c93f7::t_7ed72a4568b86f 1-22
+internal/imagedeploy/manager_test.go
+  s_0a9554fa6c93f7::t_8156fad141be87 143-145,301-305
+internal/server/diagnostics_test.go
+  s_0a9554fa6c93f7::t_9c7b644bc30bb6 299-307,376
+internal/server/image_deployments_test.go
+  s_0a9554fa6c93f7::t_81212e7f6b088e 83-87,92-102,293,379,425,436
+internal/store/postgres_test.go
+  s_0a9554fa6c93f7::t_c89f2e4730e881 214-217
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e4ff08034ef11bd80ffc497540e23640bb9b1612",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

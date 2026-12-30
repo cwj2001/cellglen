@@ -1,0 +1,31 @@
+internal/nodeagent/suspension.go
+  s_e33773f9593f3c::t_3e484a2a24ac1a 367,443,446-449,452-455
+internal/nodeagent/suspension_test.go
+  s_e33773f9593f3c::t_4cb5fdb5aa9fad 38-46,167-179,1089-1152
+  s_e33773f9593f3c::t_62500c9f2e513e 35-37
+  s_6dfc1f070ce7dd::t_4d60620615dd45 27-34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5ebde2b26e2279f10602c1c334af2b9c7dbf260b",
+  "prompts": {},
+  "sessions": {
+    "s_6dfc1f070ce7dd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16af0-14f2-70da-9e17-f11db1054403",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_e33773f9593f3c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16adf-904d-70b5-81a8-e44fd4475e35",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

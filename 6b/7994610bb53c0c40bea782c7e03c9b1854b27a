@@ -1,0 +1,55 @@
+internal/vmm/firecracker/audit_errors_test.go
+  s_457cd36d83e241::t_07f17b62562f92 1-31
+  s_457cd36d83e241::t_c50bd39314c933 32-42
+internal/egress/compile_test.go
+  s_457cd36d83e241::t_ee88dd6dddd6e7 210-231
+internal/vmm/firecracker/audit.go
+  s_457cd36d83e241::t_512a42545d8f7e 103
+  s_457cd36d83e241::t_2e05ebdd8ed296 13,51-93,109-110,139-141
+internal/nodeagent/egress_restart_test.go
+  s_457cd36d83e241::t_4eeb3b93beb469 60-61
+  s_457cd36d83e241::t_2ce350bf3e64d5 1-59,62-69
+  s_457cd36d83e241::t_764c50029674f8 70-115
+  s_457cd36d83e241::t_1c2a245bb843c7 116-142
+internal/nodeagent/suspension.go
+  s_457cd36d83e241::t_cdef9e0c9a039a 195,672
+internal/nodeagent/egress_audit.go
+  s_457cd36d83e241::t_f7af70d1f1a019 8,56-58,74,99,104-117,120-126,163,172,181-183,228
+  s_457cd36d83e241::t_bcbc609618c781 227,229-232
+docs/reference/api.md
+  s_457cd36d83e241::t_ced0c5774cbf77 143-146
+cmd/vmm-helper/network_policy.go
+  s_457cd36d83e241::t_e177409c2ea9ba 361-383,387,401
+cmd/vmm-helper/network_policy_test.go
+  s_457cd36d83e241::t_af478702672e3f 320,322,375-427
+internal/egressaudit/store.go
+  s_457cd36d83e241::t_7728a6e9475adf 77-84
+cmd/vmm-helper/audit.go
+  s_457cd36d83e241::t_2b52f7a4475b66 165
+docs/guides/checkpoints.md
+  s_457cd36d83e241::t_574bc014eb194d 66-70
+docs/guides/egress.md
+  s_457cd36d83e241::t_5e948ac1fab848 193-198,214-221
+docs/operations/upgrades.md
+  s_457cd36d83e241::t_7c107dc3fbd44e 54-55,66-71
+docs/reference/compatibility.md
+  s_457cd36d83e241::t_33d9b585856a89 65-67,76-79
+internal/egress/compile.go
+  s_457cd36d83e241::t_38b124624f0dd2 110-131
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6b7994610bb53c0c40bea782c7e03c9b1854b27a",
+  "prompts": {},
+  "sessions": {
+    "s_457cd36d83e241": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-5492-7229-8234-be841fb0636d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

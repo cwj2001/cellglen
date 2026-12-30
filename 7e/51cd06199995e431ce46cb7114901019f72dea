@@ -1,0 +1,21 @@
+internal/worker/window_native_c04_qualification_test.go
+  s_b8322b7f5af512::t_5d119475f9c9e8 99-100,154-156
+validation/native-state-proof/acceptance.py
+  s_b8322b7f5af512::t_91413abce1e858 200
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7e51cd06199995e431ce46cb7114901019f72dea",
+  "prompts": {},
+  "sessions": {
+    "s_b8322b7f5af512": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17cab-5f82-76a1-a7bd-46854b144888",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
