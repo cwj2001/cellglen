@@ -1,0 +1,51 @@
+internal/oci/auth.go
+  s_a89da1666f69a0::t_e36e2f845061fa 24-25,235,256-258,268,275,291,300,312-314,346,349-351,359-364
+internal/oci/auth_test.go
+  s_a89da1666f69a0::t_549975e10594e0 8,126-128
+internal/oci/config.go
+  s_a89da1666f69a0::t_b1cb55d377724b 9,24-25,170,190,195,203-209
+internal/oci/config_test.go
+  s_a89da1666f69a0::t_37012813ed522c 8,39,227
+internal/oci/extract.go
+  s_a89da1666f69a0::t_c5deaa8463e16b 41-48,63,71-77,327-330,392-394,442,576-580
+internal/oci/extract_test.go
+  s_a89da1666f69a0::t_89f0512315d615 26-35,48,573
+internal/oci/registry.go
+  s_a89da1666f69a0::t_c89edbdec4ee46 44-46,117,303,308,312-317,359,378,388
+internal/oci/registry_test.go
+  s_a89da1666f69a0::t_e2620e1c7ba08d 248,259-302
+internal/oci/resolution_test.go
+  s_a89da1666f69a0::t_4a5a7152768116 9,59,115-119,172,176-201,254-318,320-346,349
+internal/oci/transport.go
+  s_a89da1666f69a0::t_cf20cabb5fbce3 72,87,182
+internal/oci/transport_test.go
+  s_a89da1666f69a0::t_b2cca14dbe0de5 81,113,131,197
+internal/oci/types.go
+  s_a89da1666f69a0::t_ee474327139e56 63,65,67-70,73,76-86,155,164,175,180,184,202,206,212,231
+internal/ocitest/registry.go
+  s_c802e742cdc4d4::t_0f1ec73b4caceb 1-54
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "39da0ee065f6aeb40464ebd1637f85d83f95f853",
+  "prompts": {},
+  "sessions": {
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_c802e742cdc4d4": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "d5717a10-eba8-48a9-af23-5392349ea479",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}

@@ -1,0 +1,43 @@
+internal/server/egress_test.go
+  s_457cd36d83e241::t_d271541a197146 4,102-133
+  s_457cd36d83e241::t_ead3f07af15013 134
+internal/server/egress.go
+  s_457cd36d83e241::t_eb26a4561401e8 42-48,50
+validation/create-intents/egress-shape.test.mjs
+  s_457cd36d83e241::t_b7325aa44cafa6 1-26,28-29,31-87
+  s_457cd36d83e241::t_637667ce4f41c1 27,30
+internal/cli/lifecycle_egress_test.go
+  s_457cd36d83e241::t_64efd68aa3b813 82-87,100-101,124-141
+  s_457cd36d83e241::t_fe470298bc8f42 1-81,88-99,102-123,142
+  s_457cd36d83e241::t_26d8a05dca3444 143-186
+docs/reference/cli.md
+  s_457cd36d83e241::t_90d8965b19897c 34-68
+  s_457cd36d83e241::t_2f228c0bc5c1b2 24,69-70
+  s_457cd36d83e241::t_759eaba2bcde45 71
+internal/cli/egress.go
+  s_457cd36d83e241::t_ccd4f3909fa659 4,8-9,28-46
+internal/cli/lifecycle.go
+  s_457cd36d83e241::t_466b46ae21ed1c 38-40,57-59,68-70,141,147,149,156,159-163
+validation/core-evidence.mjs
+  s_457cd36d83e241::t_c393be4bf9d581 53-87
+validation/create-intents/acceptance.mjs
+  s_457cd36d83e241::t_a4ca635aa859ac 16,155,198
+validation/guest-version/acceptance.mjs
+  s_457cd36d83e241::t_474864ee4c2fb9 11,362
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "193d1b9204bc0452ffcef0a87fdb06e80655c989",
+  "prompts": {},
+  "sessions": {
+    "s_457cd36d83e241": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-5492-7229-8234-be841fb0636d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,37 @@
+internal/vmm/firecracker/driver_test.go
+  s_a850531b1e38e4::t_aba0d8ccaaf576 6
+  s_a850531b1e38e4::t_c13c68d7a4b1d0 8,10-11,13-15,100-158
+cmd/vmm-helper/authority_test.go
+  s_a850531b1e38e4::t_d9ba3a5bdf59bb 10,14,20-71
+  s_a850531b1e38e4::t_ebc107e0fad86e 72
+internal/worker/fc_startup_test.go
+  s_a850531b1e38e4::t_4e1715c031c5ea 6-7,117-159,161-166,168-170,173-211,214
+  s_a850531b1e38e4::t_1dfb2ab1f3bf4b 160,167,171-172
+  s_a850531b1e38e4::t_dd4adafc4f85c7 212-213
+docs/concepts/lifecycle.md
+  s_a850531b1e38e4::t_d5e9a9dce94b95 131-134,157-164
+  s_a850531b1e38e4::t_4618ac40af9977 165
+internal/worker/fc_engine.go
+  s_a850531b1e38e4::t_bbdd36d67e3167 378-381
+internal/vmm/firecracker/driver.go
+  s_a850531b1e38e4::t_86997b3edb8755 274-283,308-309
+  s_a850531b1e38e4::t_62f55c4fcae509 303-307,310,397,401
+internal/nodeagent/fencing_test.go
+  s_a850531b1e38e4::t_9e2b1944bf6f16 37-98
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "868c4baf6d3531585bcec61f35120c0bf31873c8",
+  "prompts": {},
+  "sessions": {
+    "s_a850531b1e38e4": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1bec8-c963-7662-872e-2a3e20044ebf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,34 @@
+internal/nodeagent/create_result_test.go
+  h_80542e13e8372a 534
+internal/nodeagent/http_publication_bootstrap_test.go
+  h_80542e13e8372a 211
+internal/nodeagent/original_codec_test.go
+  h_80542e13e8372a 7,24-26
+internal/nodeagent/remote_suspension_codec_test.go
+  h_80542e13e8372a 683
+internal/server/controller_http_test.go
+  h_80542e13e8372a 681,705-706
+internal/server/diagnostics_test.go
+  h_80542e13e8372a 629,657-658
+validation/http-publication/README.md
+  h_80542e13e8372a 378,401,406
+validation/http-publication/owner.py
+  h_80542e13e8372a 2618,2633,2645
+validation/http-publication/test_verify.py
+  h_80542e13e8372a 1,30,243,251,260,263
+validation/http-publication/testdata/agent-current-schema.sql
+  h_80542e13e8372a 1-2
+validation/http-publication/verify.py
+  h_80542e13e8372a 210,212,255,257,266,269,271,327,329,339,347,358,1020
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ac9ab4745d9fec0c861ae4f3b266f01cca888151",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

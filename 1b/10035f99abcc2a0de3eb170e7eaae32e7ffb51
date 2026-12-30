@@ -1,0 +1,20 @@
+validation/native/test_explicit_suspension_remote_observer.py
+  s_1e1327e6e5fb99::t_22418f11d3c232 393-409
+  s_1e1327e6e5fb99::t_55e2e582a97906 410
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1b10035f99abcc2a0de3eb170e7eaae32e7ffb51",
+  "prompts": {},
+  "sessions": {
+    "s_1e1327e6e5fb99": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f99-4d6b-70cf-98e4-2f757c461803",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

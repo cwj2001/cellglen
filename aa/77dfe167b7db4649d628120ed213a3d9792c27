@@ -1,0 +1,35 @@
+validation/paired_fixture_test.py
+  s_584de15ece83cf::t_0503a2f24cd4ae 379-433,438-444,454-456,514-518,521-527
+  s_584de15ece83cf::t_e88ee04c169758 434-437
+  s_584de15ece83cf::t_62160b5b77c643 14,376-378,445-453,457-513,519-520,528-547
+  s_584de15ece83cf::t_f412881ebd950a 548-549
+validation/paired-schema-compat.py
+  s_584de15ece83cf::t_2aec4595580b37 201,225,231-248,1160-1172
+  s_584de15ece83cf::t_f909c4d812fa34 494,1146
+  s_584de15ece83cf::t_49161b55ac194e 200,202-224,226-230,390,438,575,619,844,880,963,1144-1145,1147-1150,1158-1159,1183-1185
+  s_584de15ece83cf::t_19c8e05ed076eb 1173-1174
+docs/operations/upgrades.md
+  s_584de15ece83cf::t_bb8065a85c63c6 146-156,187-197
+validation/paired-compatibility-plan.json
+  s_584de15ece83cf::t_f663e6a90bfa27 98-99
+validation/paired_fixture.py
+  s_584de15ece83cf::t_f06be4b4c68935 429-443,458-461
+  s_584de15ece83cf::t_0dfb6331c1f385 462-464
+  s_584de15ece83cf::t_ba00add352a37c 465-468
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "aa77dfe167b7db4649d628120ed213a3d9792c27",
+  "prompts": {},
+  "sessions": {
+    "s_584de15ece83cf": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1988b-29e9-74d8-955f-a99f60db4ca4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

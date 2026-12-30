@@ -1,0 +1,94 @@
+docs/operations/day-two.md
+  s_991d84a2a9a5bb::t_1d76e3753e2288 41,60
+README.md
+  s_991d84a2a9a5bb::t_86084a35eef1dc 7,14,19,21,29-33,35,37,40,44-50,52,54,56-60,63-73,92,97,113,115,121,128,132-134,136,138-139
+docs/getting-started/cluster.md
+  s_991d84a2a9a5bb::t_526b68020091f6 3,64,67,78,118
+docs/guides/egress.md
+  s_991d84a2a9a5bb::t_52921f5bbcf28f 3,25,74-75,78,84,171,173
+docs/reference/api.md
+  s_991d84a2a9a5bb::t_8db3eb7b35c06e 111,116-117,120,122,201,209,225,244
+docs/development/contributing.md
+  s_991d84a2a9a5bb::t_4c1450f0998395 11-13,15,17-19,22,33,36,63
+docs/reference/limits.md
+  s_991d84a2a9a5bb::t_6ee2db0c33c78f 3,11-16
+docs/guides/application-http.md
+  s_991d84a2a9a5bb::t_976cb490984ae6 15
+docs/getting-started/configuration.md
+  s_991d84a2a9a5bb::t_0b8342ebfb8c7e 3,9,11-12,52,66,82,125-126
+docs/operations/backup-and-recovery.md
+  s_991d84a2a9a5bb::t_dbb7007c16cd34 12,82
+examples/zero-trust-demo/test_demo.py
+  s_991d84a2a9a5bb::t_b0d290b9c76e00 50,103-108,121,125,131-141,255-256,258-272,274,278-300,322-329,331-425,433,460-464,470,480-494,522-529,531,544-546,548,599,603-604,609-617,619-639,641-674,676-681,726-732
+  s_991d84a2a9a5bb::t_6f0d5676caeeef 52-53,257,273,330,530,549,618,640,675
+  s_991d84a2a9a5bb::t_c3b54ad4b4d32e 51
+docs/operations/deployment.md
+  s_991d84a2a9a5bb::t_04d281607ece84 16-18,53-54,71,117
+examples/zero-trust-demo/README.md
+  s_991d84a2a9a5bb::t_dec53a3a80280c 1,3,15,19,25,30-34,43,49-60,65
+docs/operations/upgrades.md
+  s_991d84a2a9a5bb::t_c3417b0348d5b0 17,24,30,42,45,76
+docs/getting-started/overview.md
+  s_991d84a2a9a5bb::t_9568255a9368d6 5,9-10,16,44,55,57,75,78
+docs/index.md
+  s_991d84a2a9a5bb::t_8ea0c2d18945ac 17
+docs/guides/templates.md
+  s_991d84a2a9a5bb::t_590e3744048908 5,25-33,36-39,41,43-45,49,52,55,59-68,72,76,146
+docs/reference/configuration.md
+  s_991d84a2a9a5bb::t_e12b8db08822ea 22-24,120,139,180,218,373-374,377-378,395,492
+docs/getting-started/installation.md
+  s_991d84a2a9a5bb::t_4f7c9aef3ae3e6 1,3,37,39-41,44-47,50-56,58,60-63,66-70,78,83,86,95,125-126,131,133,136
+docs/guides/pty-and-watch.md
+  s_991d84a2a9a5bb::t_f9e2b44448fecb 5
+docs/getting-started/quickstart.md
+  s_991d84a2a9a5bb::t_5b77cc3e5e7657 3,5,9,16-17,131,133,165
+docs/.vitepress/config.mts
+  s_991d84a2a9a5bb::t_eb55efca3a0095 45
+docs/diagrams/configuration-map.mmd
+  s_991d84a2a9a5bb::t_9287fa425039f6 4
+CONTRIBUTING.md
+  s_991d84a2a9a5bb::t_5594e798a866c5 27
+docs/guides/storage.md
+  s_991d84a2a9a5bb::t_68ecfa5967c123 57
+docs/public/readme/stage.svg
+  s_991d84a2a9a5bb::t_a14943d9058378 1-6
+docs/.vitepress/theme/Home.vue
+  s_991d84a2a9a5bb::t_b19e247e2e4d4e 18,20-21,25-26,28-29,32,39-40,48-49
+examples/zero-trust-demo/demo.py
+  s_991d84a2a9a5bb::t_19d3ecd1d5d72c 679,682,693,700-732,757-815,818-931,949-954,956,959,976,978-980,992,998,1007,1014,1016
+  s_991d84a2a9a5bb::t_4a06bfff2fbc8c 816-817
+  s_991d84a2a9a5bb::t_fe90e44ec17555 2,4,13,20,33-37,70-134,151-152,195,206-212,221-222
+  s_991d84a2a9a5bb::t_4ddc4e7ff19b98 223
+docs/reference/cli.md
+  s_991d84a2a9a5bb::t_6a576f3a9d71cd 3,5,17,26,29-30,51,56-57,60,62,72,88,94,102,105
+docs/guides/credentials.md
+  s_991d84a2a9a5bb::t_19b37d69307dc6 1-197
+docs/operations/security.md
+  s_991d84a2a9a5bb::t_19bd59c5bb4213 6,35-36,57,59-64
+docs/guides/checkpoints.md
+  s_991d84a2a9a5bb::t_db2e2f1fb5a369 77
+ROADMAP.md
+  s_991d84a2a9a5bb::t_fbfd07cfc08479 7,9-13,43
+docs/concepts/architecture.md
+  s_991d84a2a9a5bb::t_aba06fa0d0b3c8 9-14,24,55,57,77,82-83,92,114
+docs/reference/compatibility.md
+  s_991d84a2a9a5bb::t_2c733cb32dd45b 11,47,67-68,87
+examples/zero-trust-demo/demo.example.json
+  s_991d84a2a9a5bb::t_f4e4e299efa31c 30-38
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e3b0ce7890c10971cefe4f7b5b03ff5fb1d8731c",
+  "prompts": {},
+  "sessions": {
+    "s_991d84a2a9a5bb": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "c57a1228-2aeb-43bc-ace1-f958557132bb",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}
