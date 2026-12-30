@@ -114,13 +114,17 @@ func (f *Firecracker) markDirtyBitmapReset(id string) error {
 }
 
 func fcSnapshotCacheBytes(diskMB, memMB int, stateBytes int64) (int64, error) {
-	diskB := SandboxDiskDemand(diskMB)
-	if diskB <= 0 {
-		return 0, errors.New("invalid snapshot disk geometry")
-	}
 	memB := int64(memMB) << 20
 	if memMB < 1 || memB <= 0 {
 		return 0, errors.New("invalid snapshot memory geometry")
+	}
+	return fcSnapshotCacheBytesWithMemory(diskMB, memB, stateBytes)
+}
+
+func fcSnapshotCacheBytesWithMemory(diskMB int, memB, stateBytes int64) (int64, error) {
+	diskB := SandboxDiskDemand(diskMB)
+	if diskB <= 0 {
+		return 0, errors.New("invalid snapshot disk geometry")
 	}
 	total, ok := addInt64Checked(diskB, memB)
 	if !ok {

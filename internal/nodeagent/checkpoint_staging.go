@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
+	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sys/unix"
 )
 
@@ -17,7 +18,57 @@ const (
 	remoteDownloadPrefix = "staging-remote-download:"
 	exportPrefix         = "staging-export:"
 	templateBasePrefix   = "staging-template-base:"
+	rangeScratchPrefix   = "staging-range-scratch:"
+
+	templateBaseDirPrefix = "tpl-base-"
+	rangeScratchDirPrefix = "range-scratch-"
 )
+
+func (a *Agent) newCheckpointScratch(ctx context.Context, dirPrefix, claimPrefix string, bytes, inodes int64) (string, *worker.DiskCacheClaim, func(), error) {
+	parent := filepath.Join(a.cfg.StateDir, "checkpoint-exports")
+	if err := protectedDir(parent); err != nil {
+		return "", nil, nil, err
+	}
+	dir, err := os.MkdirTemp(parent, dirPrefix)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	name := filepath.Base(dir)
+	var claim *worker.DiskCacheClaim
+	if a.resources.DiskQuotaEnabled() {
+		claim, err = a.resources.ReserveCache(ctx, claimPrefix+name, worker.DiskCacheStaging, a.cfg.Worker.Home, bytes, inodes)
+		if err != nil {
+			_ = os.Remove(dir)
+			return "", nil, nil, err
+		}
+	}
+	cleanup := func() {
+		removed := false
+		root, err := checkpointstore.OpenStagingRoot(parent)
+		if err == nil {
+			removed = removeCheckpointScratch(root, name)
+			root.Close()
+		}
+		if removed {
+			_ = claim.Release()
+		} else {
+			_ = claim.MarkUnknown("checkpoint-scratch-cleanup-pending")
+		}
+	}
+	return dir, claim, cleanup, nil
+}
+
+func isCheckpointScratchDir(name, prefix string) bool {
+	suffix, ok := strings.CutPrefix(name, prefix)
+	return ok && suffix != "" && strings.IndexFunc(suffix, func(r rune) bool { return r < '0' || r > '9' }) == -1
+}
+
+func isLegacyRangeDownloadDir(name string) bool {
+	suffix, ok := strings.CutPrefix(name, "checkpoint-")
+	return ok && len(suffix) == 32 && strings.IndexFunc(suffix, func(r rune) bool {
+		return (r < '0' || r > '9') && (r < 'a' || r > 'f')
+	}) == -1
+}
 
 func stagingInventory(root *os.File, name string) (*os.File, []string, error) {
 	dir, err := checkpointstore.OpenStagingDir(root, name)
@@ -53,11 +104,12 @@ func cleanExportDir(exports *os.File, name string, retireArchive bool) bool {
 		return err == nil
 	}
 	defer dir.Close()
+	settled := true
 	for _, file := range files {
 		switch {
-		case strings.HasPrefix(file, ".fc-export-"):
+		case strings.HasPrefix(file, ".fc-export-"), isLegacyRangeDownloadDir(file):
 			if !removeCheckpointScratch(dir, file) {
-				return false
+				settled = false
 			}
 		case file == "archive.fc.partial" || file == "archive.fc" && retireArchive:
 			var st unix.Stat_t
@@ -68,7 +120,7 @@ func cleanExportDir(exports *os.File, name string, retireArchive bool) bool {
 			}
 		}
 	}
-	return unix.Unlinkat(int(exports.Fd()), name, unix.AT_REMOVEDIR) == nil &&
+	return settled && unix.Unlinkat(int(exports.Fd()), name, unix.AT_REMOVEDIR) == nil &&
 		checkpointstore.StagingEntryAbsent(exports, name) && exports.Sync() == nil
 }
 
@@ -119,15 +171,15 @@ func (a *Agent) stagedPublications(ctx context.Context, names []string) (map[str
 }
 
 // Called under agent.lock before serving, when no publisher or download reader
-// can still be active. A pre-mkdir crash leaves just a reservation; template
-// base directories have random names, so reconcile their namespace as a unit.
+// can still be active. Legacy template reservations used the base ID instead of
+// the directory name, so only those claims need namespace-wide reconciliation.
 func (a *Agent) sweepCheckpointStaging(ctx context.Context) error {
 	root, err := checkpointstore.OpenStagingRoot(a.cfg.StateDir)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	keys, err := a.resources.ListCacheKeys(a.cfg.Worker.Home, downloadPrefix, remoteDownloadPrefix, exportPrefix, templateBasePrefix)
+	keys, err := a.resources.ListCacheKeys(a.cfg.Worker.Home, downloadPrefix, remoteDownloadPrefix, exportPrefix, templateBasePrefix, rangeScratchPrefix)
 	if err != nil {
 		return err
 	}
@@ -158,14 +210,19 @@ func (a *Agent) sweepCheckpointStaging(ctx context.Context) error {
 	basesAbsent := true
 	retained := make(map[string]bool)
 	for _, name := range names {
-		if strings.HasPrefix(name, "tpl-base-") {
+		switch {
+		case isCheckpointScratchDir(name, templateBaseDirPrefix):
 			if !removeCheckpointScratch(exports, name) {
 				basesAbsent = false
 			}
-		} else if pub, ok := publications[name]; ok && !cleanExportDir(exports, name, pub.done) {
-			// Without a valid journal mapping no unassigned export claim
-			// can safely be released on the strength of its ID alone.
-			retained[pub.id] = true
+		case isCheckpointScratchDir(name, rangeScratchDirPrefix):
+			removeCheckpointScratch(exports, name)
+		default:
+			if pub, ok := publications[name]; ok && !cleanExportDir(exports, name, pub.done) {
+				// Without a valid journal mapping no unassigned export claim
+				// can safely be released on the strength of its ID alone.
+				retained[pub.id] = true
+			}
 		}
 	}
 	for _, key := range keys {
@@ -176,7 +233,15 @@ func (a *Agent) sweepCheckpointStaging(ctx context.Context) error {
 		case strings.HasPrefix(key, remoteDownloadPrefix):
 			absent = downloads == nil || checkpointstore.StagingEntryAbsent(downloads, "dl-remote-"+strings.TrimPrefix(key, remoteDownloadPrefix))
 		case strings.HasPrefix(key, templateBasePrefix):
-			absent = basesAbsent
+			name := strings.TrimPrefix(key, templateBasePrefix)
+			if isCheckpointScratchDir(name, templateBaseDirPrefix) {
+				absent = exports == nil || checkpointstore.StagingEntryAbsent(exports, name)
+			} else {
+				absent = basesAbsent
+			}
+		case strings.HasPrefix(key, rangeScratchPrefix):
+			name := strings.TrimPrefix(key, rangeScratchPrefix)
+			absent = isCheckpointScratchDir(name, rangeScratchDirPrefix) && (exports == nil || checkpointstore.StagingEntryAbsent(exports, name))
 		case strings.HasPrefix(key, exportPrefix):
 			absent = !retained[""] && !retained[strings.TrimPrefix(key, exportPrefix)]
 		}

@@ -5,6 +5,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -66,6 +67,18 @@ func fcRangeReader(t *testing.T, data []byte) *checkpointstore.RangeChunkReader 
 	return r
 }
 
+func fcRangeV2Reader(t *testing.T, data []byte, sha, indexSHA256 string, logicalSize int64) *checkpointstore.RangeChunkReader {
+	t.Helper()
+	ref := checkpointstore.RangeRestoreRef{FormatVersion: 2, IndexSHA256: indexSHA256}
+	ref.RangeObject.Bytes, ref.RangeObject.SHA256 = int64(len(data)), sha
+	r, err := checkpointstore.OpenRangeChunkV2(t.Context(), fcRangeObject(data), "uffd2/ram", checkpointstore.RangeChunkReaderOptions{
+		InitialTailReadBytes: checkpointstore.RangeChunkFooterSize,
+	}, &ref, logicalSize)
+	fcMust(t, err)
+	t.Cleanup(func() { fcMust(t, r.Close()) })
+	return r
+}
+
 func TestEncodeMemoryToRangeChunkFile(t *testing.T) {
 	const chunk = fcSparsePageSize
 	const size = 2*chunk + 4
@@ -82,7 +95,7 @@ func TestEncodeMemoryToRangeChunkFile(t *testing.T) {
 	fcMust(t, err)
 	defer dst.Close()
 	fcMust(t, os.Remove(dst.Name()))
-	n, sha, err := EncodeMemoryToRangeChunkFile(t.Context(), mem, dst, size, chunk)
+	n, sha, indexSHA256, err := EncodeMemoryToRangeChunkFile(t.Context(), mem, dst, size, chunk)
 	fcMust(t, err)
 	_, err = dst.Seek(0, io.SeekStart)
 	fcMust(t, err)
@@ -91,7 +104,7 @@ func TestEncodeMemoryToRangeChunkFile(t *testing.T) {
 	if n != int64(len(got)) || sha != digestBytes(got) {
 		t.Fatalf("encoded %d bytes (file %d), sha=%s; want %s", n, len(got), sha, digestBytes(got))
 	}
-	reader := fcRangeReader(t, got)
+	reader := fcRangeV2Reader(t, got, sha, indexSHA256, size)
 	parts, err := reader.ReadChunks(t.Context(), []int{0, 1, 2})
 	fcMust(t, err)
 	if reader.LogicalSize() != size || !bytes.Equal(parts[0], bytes.Repeat([]byte{0x5a}, chunk)) || !bytes.Equal(parts[1], make([]byte, chunk)) || string(parts[2]) != "tail" {
@@ -127,7 +140,7 @@ func TestEncodeMemoryToRangeChunkFileInvalid(t *testing.T) {
 		{folder, dst, 1, 1},
 		{mem, dst, 2, 1},
 	} {
-		if _, _, err := EncodeMemoryToRangeChunkFile(t.Context(), tc.mem, tc.dst, tc.size, tc.chunk); !errors.Is(err, checkpointstore.ErrInvalid) {
+		if _, _, _, err := EncodeMemoryToRangeChunkFile(t.Context(), tc.mem, tc.dst, tc.size, tc.chunk); !errors.Is(err, checkpointstore.ErrInvalid) {
 			t.Errorf("%+v: got %v, want ErrInvalid", tc, err)
 		}
 	}
@@ -146,7 +159,7 @@ func TestRangeChunkUFFDBacking(t *testing.T) {
 	dst, err := os.CreateTemp(t.TempDir(), "range")
 	fcMust(t, err)
 	defer dst.Close()
-	size, _, err := EncodeMemoryToRangeChunkFile(t.Context(), file, dst, int64(len(want)), chunk)
+	size, sha, indexSHA256, err := EncodeMemoryToRangeChunkFile(t.Context(), file, dst, int64(len(want)), chunk)
 	fcMust(t, err)
 	data, err := io.ReadAll(io.NewSectionReader(dst, 0, size))
 	fcMust(t, err)
@@ -155,7 +168,7 @@ func TestRangeChunkUFFDBacking(t *testing.T) {
 	}
 	recorder := phasetrace.NewRecorder("fault", 32)
 	ctx, cancel := context.WithCancel(phasetrace.WithRecorder(t.Context(), recorder))
-	reader := fcRangeReader(t, data)
+	reader := fcRangeV2Reader(t, data, sha, indexSHA256, int64(len(want)))
 	if entry, ok := reader.ChunkEntry(0); !ok || entry.Flags != checkpointstore.RangeChunkFlagZstd {
 		t.Fatalf("expected compressed first chunk: %+v", entry)
 	}
@@ -201,12 +214,94 @@ func TestRangeChunkUFFDBacking(t *testing.T) {
 		t.Fatalf("closed backing read: %v", err)
 	}
 	fcMust(t, base.ReadAt(buf, 0))
-	owned, err := NewRangeChunkUFFDBacking(t.Context(), fcRangeReader(t, data), base, false)
+	owned, err := NewRangeChunkUFFDBacking(t.Context(), fcRangeV2Reader(t, data, sha, indexSHA256, int64(len(want))), base, false)
 	fcMust(t, err)
 	fcMust(t, owned.Close())
 	if err := base.ReadAt(buf, 0); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("owned base survived close: %v", err)
 	}
+}
+
+func TestRangeChunkV2UFFDRejectsUnauthenticatedRAM(t *testing.T) {
+	const page = fcSparsePageSize
+	mem, err := os.CreateTemp(t.TempDir(), "mem")
+	fcMust(t, err)
+	defer mem.Close()
+	first := bytes.Repeat([]byte{0x51}, page)
+	_, err = mem.Write(first)
+	fcMust(t, err)
+	_, err = mem.Write(bytes.Repeat([]byte{0x42}, page))
+	fcMust(t, err)
+	dst, err := os.CreateTemp(t.TempDir(), "range")
+	fcMust(t, err)
+	defer dst.Close()
+	size, _, _, err := EncodeMemoryToRangeChunkFile(t.Context(), mem, dst, 2*page, page)
+	fcMust(t, err)
+	data, err := io.ReadAll(io.NewSectionReader(dst, 0, size))
+	fcMust(t, err)
+	footer := data[len(data)-checkpointstore.RangeChunkFooterSize:]
+	indexAt := binary.LittleEndian.Uint64(footer[32:])
+	tableAt := indexAt + binary.LittleEndian.Uint64(footer[40:])
+	// All CRCs remain valid, but the signed digest for the second
+	// logical chunk now describes different bytes.
+	copy(data[tableAt+sha256.Size:], data[tableAt:tableAt+sha256.Size])
+	sha, indexSHA256 := digestBytes(data), digestBytes(data[indexAt:])
+	socketPath := filepath.Join(t.TempDir(), "uffd.sock")
+
+	t.Run("demand fault never copies bad bytes", func(t *testing.T) {
+		r := fcRangeV2Reader(t, data, sha, indexSHA256, 2*page)
+		b, err := NewRangeChunkUFFDBacking(t.Context(), r, nil, false)
+		fcMust(t, err)
+		defer b.Close()
+		h, err := firecracker.NewUFFDHandler(socketPath, b)
+		fcMust(t, err)
+		defer h.Close()
+		peer := fcUFFDPair(t, h, 2*page)
+		defer unix.Close(peer)
+		var msg [32]byte
+		msg[0] = firecracker.UFFD_EVENT_PAGEFAULT
+		binary.NativeEndian.PutUint64(msg[16:], fcUFFDAddr+page)
+		_, err = unix.Write(peer, msg[:])
+		fcMust(t, err)
+		select {
+		case <-h.Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("pager did not reject the corrupt fault")
+		}
+		if stats := h.Stats(); !errors.Is(h.Err(), checkpointstore.ErrCorrupt) || stats.Faults != 1 || stats.CopyIoctls != 0 {
+			t.Fatalf("unauthenticated fault reached COPY or failed for another reason: %v, %+v", h.Err(), stats)
+		}
+	})
+	t.Run("hydration never publishes a corrupt batch", func(t *testing.T) {
+		r := fcRangeV2Reader(t, data, sha, indexSHA256, 2*page)
+		b, err := NewRangeChunkUFFDBacking(t.Context(), r, nil, false, WithRangeHydrationDir(t.TempDir()))
+		fcMust(t, err)
+		defer b.Close()
+		done := make(chan struct{})
+		go func() {
+			b.hydrateWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("hydration did not stop on authentication failure")
+		}
+		if stats := b.HydrationStats(); stats.BackgroundErrors != 1 || stats.HydratedChunks != 0 || stats.HydratedBytes != 0 || stats.FullyHydrated {
+			t.Fatalf("hydrator published data from a rejected batch: %+v", stats)
+		}
+		buf := make([]byte, page)
+		if ok, err := b.TryReadAt(buf, page); ok || err != nil {
+			t.Fatalf("unauthenticated chunk became available on disk: %t, %v", ok, err)
+		}
+		fcMust(t, b.ReadAt(buf, 0))
+		if !bytes.Equal(buf, first) {
+			t.Fatal("valid chunk not available on demand after hydration failure")
+		}
+		if err := b.ReadAt(buf, page); !errors.Is(err, checkpointstore.ErrCorrupt) {
+			t.Fatalf("demand read after failed hydration did not reject bad bytes: %v", err)
+		}
+	})
 }
 
 type fcBlockedRangeObject struct {

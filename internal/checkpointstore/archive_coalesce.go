@@ -133,7 +133,7 @@ func coalesceArchives(ctx context.Context, base ArchiveReader, baseDir *os.File,
 				skippedBaseSizes = make(map[string]int64, len(opts.ExpectedMembers))
 			}
 		}
-		descriptor, err = readArchiveMembers(ctx, base, ArchiveMagicFull, baseOpts, buffer, func(name string, size int64, _ uint8) (*os.File, error) {
+		descriptor, err = readArchiveMembers(ctx, base, ArchiveMagicFull, baseOpts, buffer, nil, func(name string, size int64, _ uint8) (*os.File, error) {
 			if diff != nil {
 				order = append(order, name)
 			}
@@ -155,7 +155,7 @@ func coalesceArchives(ctx context.Context, base ArchiveReader, baseDir *os.File,
 		opts.ExpectedMembers = order
 	}
 	if diff != nil {
-		descriptor, err = readArchiveMembers(ctx, diff, ArchiveMagicDiff, opts, buffer, func(name string, size int64, mode uint8) (*os.File, error) {
+		descriptor, err = readArchiveMembers(ctx, diff, ArchiveMagicDiff, opts, buffer, nil, func(name string, size int64, mode uint8) (*os.File, error) {
 			skip := opts.OutputMember != "" && name != opts.OutputMember
 			if base != nil {
 				if skip {
@@ -236,7 +236,34 @@ func coalesceArchives(ctx context.Context, base ArchiveReader, baseDir *os.File,
 	return descriptor, nil
 }
 
-func readArchiveMembers(ctx context.Context, file ArchiveReader, expectedMagic string, opts CoalesceOptions, buffer []byte, member func(string, int64, uint8) (*os.File, error)) ([]byte, error) {
+// SplitRangeArchive decodes a Firecracker archive once. The memory file is
+// already sparse and sized by the caller; seed it only for an overlay. Either
+// output may be omitted when only one part of a full base is needed.
+func SplitRangeArchive(ctx context.Context, src ArchiveReader, magic string, memBytes int64, meta io.Writer, mem *os.File, seedMemory func() error) error {
+	opts := CoalesceOptions{
+		MaxMemberBytes:  archiveMaxCloneSize,
+		ExpectedMembers: []string{"rootfs.ext4", "snapshot.mem", "snapshot.state"},
+		ExpectedSizes:   map[string]int64{"snapshot.mem": memBytes},
+		OutputMember:    "snapshot.mem",
+	}
+	_, err := readArchiveMembers(ctx, src, magic, opts, make([]byte, 128<<10), meta, func(name string, _ int64, mode uint8) (*os.File, error) {
+		if name != opts.OutputMember || mem == nil {
+			return nil, nil
+		}
+		if mode == ArchiveMemberModeOverlay {
+			if seedMemory == nil {
+				return nil, ErrInvalid
+			}
+			return mem, seedMemory()
+		}
+		return mem, nil
+	})
+	return err
+}
+
+// When remainder is set, stream every member other than OutputMember into
+// another sparse archive without splitting extents at decoder buffer boundaries.
+func readArchiveMembers(ctx context.Context, file ArchiveReader, expectedMagic string, opts CoalesceOptions, buffer []byte, remainder io.Writer, member func(string, int64, uint8) (*os.File, error)) ([]byte, error) {
 	magic, descriptor, offset, err := ReadArchiveEnvelope(ctx, file)
 	if err != nil {
 		return nil, err
@@ -255,6 +282,14 @@ func readArchiveMembers(ctx context.Context, file ArchiveReader, expectedMagic s
 	count, err := readArchiveUint64(r)
 	if err != nil || count < 1 || count > archiveMaxMembers || len(opts.ExpectedMembers) != 0 && count != uint64(len(opts.ExpectedMembers)) {
 		return nil, archiveReadError("invalid archive member count", err)
+	}
+	var writer *DiffArchiveWriter
+	if remainder != nil {
+		writer, err = NewArchiveWriterWithWorkers(remainder, descriptor, int(count)-1, magic, 1)
+		if err != nil {
+			return nil, err
+		}
+		defer writer.Close()
 	}
 	seen := make(map[string]struct{}, count)
 	for i := uint64(0); i < count; i++ {
@@ -295,11 +330,21 @@ func readArchiveMembers(ctx context.Context, file ArchiveReader, expectedMagic s
 				return nil, archiveReadError("invalid diff member mode", err)
 			}
 		}
-		out, err := member(name, int64(size), mode)
-		if err != nil {
-			return nil, fmt.Errorf("archive member %q: %w", name, err)
+		var out *os.File
+		var copyTo *DiffArchiveWriter
+		if writer != nil && name != opts.OutputMember {
+			copyTo = writer
+			err = copyTo.BeginMember(name, int64(size), mode)
+		} else {
+			out, err = member(name, int64(size), mode)
 		}
-		if err = readArchiveExtents(ctx, r, out, size, buffer); err != nil {
+		if err == nil {
+			err = readArchiveExtents(ctx, r, out, size, buffer, copyTo)
+		}
+		if err == nil && copyTo != nil {
+			err = copyTo.EndMember()
+		}
+		if err != nil {
 			return nil, fmt.Errorf("archive member %q: %w", name, err)
 		}
 	}
@@ -310,6 +355,11 @@ func readArchiveMembers(ctx context.Context, file ArchiveReader, expectedMagic s
 	if _, err = r.ReadByte(); err != io.EOF || !frame.Done() {
 		return nil, archiveReadError("archive trailing data or incomplete compressed frame", err)
 	}
+	if writer != nil {
+		if err := writer.Close(); err != nil {
+			return nil, err
+		}
+	}
 	return descriptor, ctx.Err()
 }
 
@@ -319,7 +369,7 @@ func readArchiveUint64(r io.Reader) (uint64, error) {
 	return binary.LittleEndian.Uint64(b[:]), err
 }
 
-func readArchiveExtents(ctx context.Context, r io.Reader, out *os.File, size uint64, buffer []byte) error {
+func readArchiveExtents(ctx context.Context, r io.Reader, out *os.File, size uint64, buffer []byte, copyTo *DiffArchiveWriter) error {
 	var previousEnd uint64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -337,6 +387,15 @@ func readArchiveExtents(ctx context.Context, r io.Reader, out *os.File, size uin
 			return archiveReadError("invalid archive extent", nil)
 		}
 		previousEnd = offset + length
+		if copyTo != nil {
+			if err := copyTo.WriteExtentFrom(int64(offset), int64(length), r); err != nil {
+				if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+					return archiveReadError("archive extent payload", err)
+				}
+				return err
+			}
+			continue
+		}
 		for length > 0 {
 			if err := ctx.Err(); err != nil {
 				return err

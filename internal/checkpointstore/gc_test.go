@@ -244,12 +244,12 @@ func TestRunGCMarksAndSweeps(t *testing.T) {
 	}
 }
 
-func TestRunGCMarksAndSweepsRangeChunks(t *testing.T) {
+func TestRunGCMarksAndSweepsRangeCompanions(t *testing.T) {
 	ctx := t.Context()
 	f := newS3Fixture(t)
 	s := f.open(t)
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	cutoff := now.Add(-DefaultGCGracePeriod)
+	cutoff := now.Add(-MinGCGracePeriod)
 	old := cutoff.Add(-time.Second)
 	publish := func(id string, data []byte) Receipt {
 		t.Helper()
@@ -270,45 +270,58 @@ func TestRunGCMarksAndSweepsRangeChunks(t *testing.T) {
 	}
 	seedGCTombstone(t, f, s, publish("expired", expired), old)
 
-	key := func(archive []byte) string { return s.key("uffd", digest(archive)) }
-	young := key([]byte("young"))
-	protected := []string{key(live), key(archives.full), key(archives.diff), young}
-	orphan, dead := key([]byte("orphan")), key(expired)
+	var protected, reclaimable []string
+	wantBytes := int64(len(expired))
 	f.mu.Lock()
 	// The child's BaseArchive is the only remaining reference to its base.
 	delete(f.objects, s.key("manifests", base.ID))
-	for _, k := range protected {
-		f.objects[k] = []byte("protected companion")
+	for key := range f.objects {
+		f.lastMod[key] = old
 	}
-	f.objects[orphan], f.objects[dead] = []byte("orphan companion"), []byte("expired companion")
-	for k := range f.objects {
-		f.lastMod[k] = old
+	for _, kind := range []string{"uffd", "uffd2", "uffd-meta"} {
+		data := []byte(kind + " companion")
+		for _, archive := range [][]byte{live, archives.full, archives.diff} {
+			key := s.key(kind, digest(archive))
+			f.objects[key], f.lastMod[key] = data, old
+			protected = append(protected, key)
+		}
+		young := s.key(kind, digest([]byte("young")))
+		f.objects[young], f.lastMod[young] = data, cutoff
+		protected = append(protected, young)
+		for _, archive := range [][]byte{[]byte("orphan"), expired} {
+			key := s.key(kind, digest(archive))
+			f.objects[key], f.lastMod[key] = data, old
+			reclaimable = append(reclaimable, key)
+			wantBytes += int64(len(data))
+		}
 	}
-	f.lastMod[young] = cutoff
-	wantBytes := int64(len(expired) + len(f.objects[orphan]) + len(f.objects[dead]))
 	f.mu.Unlock()
 
 	for _, dryRun := range []bool{true, false} {
 		want := GCReport{
-			DryRun: dryRun, ScannedAt: now, GracePeriod: DefaultGCGracePeriod,
-			LiveManifests: 2, ExpiredManifests: 1, ProtectedYoungBlobs: 1,
-			ReclaimableArchives: 1, ReclaimableRangeChunks: 2, ReclaimableBytes: wantBytes,
+			DryRun: dryRun, ScannedAt: now, GracePeriod: MinGCGracePeriod,
+			LiveManifests: 2, ExpiredManifests: 1, ProtectedYoungBlobs: 3,
+			ReclaimableArchives: 1, ReclaimableRangeChunks: 4, ReclaimableRangeMeta: 2,
+			ReclaimableBytes: wantBytes,
 		}
 		if !dryRun {
 			want.DeletedManifests, want.DeletedTombstones, want.DeletedArchives = 1, 1, 1
-			want.DeletedRangeChunks, want.ReclaimedBytes = 2, wantBytes
+			want.DeletedRangeChunks, want.DeletedRangeMeta, want.ReclaimedBytes = 4, 2, wantBytes
 		}
-		got, err := s.RunGC(ctx, GCOptions{DryRun: dryRun, Now: func() time.Time { return now }})
+		got, err := s.RunGC(ctx, GCOptions{DryRun: dryRun, GracePeriod: MinGCGracePeriod, Now: func() time.Time { return now }})
 		if err != nil || got != want {
 			t.Fatalf("dryRun=%t: got %+v (%v), want %+v", dryRun, got, err, want)
 		}
 		f.mu.Lock()
+		if dryRun && (len(f.deletes) != 0 || f.puts[s.key("gc", gcLeaseName)] != 0) {
+			t.Error("dry run mutated the store")
+		}
 		for _, k := range protected {
 			if _, ok := f.objects[k]; !ok {
 				t.Errorf("dryRun=%t: deleted protected companion %s", dryRun, k)
 			}
 		}
-		for _, k := range []string{orphan, dead} {
+		for _, k := range reclaimable {
 			if _, ok := f.objects[k]; ok != dryRun {
 				t.Errorf("dryRun=%t: reclaimable companion %s present=%t", dryRun, k, ok)
 			}
@@ -317,21 +330,29 @@ func TestRunGCMarksAndSweepsRangeChunks(t *testing.T) {
 	}
 }
 
-func TestRunGCSkipsInvalidRangeChunkKey(t *testing.T) {
+func TestRunGCSkipsInvalidRangeCompanionKeys(t *testing.T) {
 	f := newS3Fixture(t)
 	s := f.open(t)
-	key := s.key("uffd", "not-a-digest")
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	var keys []string
 	f.mu.Lock()
-	f.putObject(key, []byte("companion"))
-	f.lastMod[key] = time.Now().Add(-2 * DefaultGCGracePeriod)
+	for _, kind := range []string{"uffd", "uffd2", "uffd-meta"} {
+		key := s.key(kind, "not-a-digest")
+		keys = append(keys, key)
+		f.putObject(key, []byte("companion"))
+		f.lastMod[key] = now.Add(-2 * DefaultGCGracePeriod)
+	}
 	f.mu.Unlock()
-	if got, err := s.RunGC(t.Context(), GCOptions{}); err != nil || got.SkippedCorruptObjects != 1 || got.DeletedRangeChunks != 0 {
-		t.Fatalf("malformed range chunk key: %+v (%v)", got, err)
+	opts := GCOptions{Now: func() time.Time { return now }}
+	if got, err := s.RunGC(t.Context(), opts); err != nil || got.SkippedCorruptObjects != 3 || got.ReclaimableBytes != 0 || got.ReclaimedBytes != 0 {
+		t.Fatalf("malformed range companion keys: %+v (%v)", got, err)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.objects[key] == nil {
-		t.Fatal("GC deleted an unrecognized range chunk key")
+	for _, key := range keys {
+		if f.objects[key] == nil {
+			t.Errorf("GC deleted an unrecognized range companion key %s", key)
+		}
 	}
 }
 
@@ -540,6 +561,131 @@ func TestRunGCStopsSweepingWhenLeaseExpires(t *testing.T) {
 	}
 }
 
+func TestCompanionSweepFencesConcurrentRefresh(t *testing.T) {
+	for _, mode := range []string{"same-etag", "new-etag", "busy"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newS3Fixture(t)
+			collector, publisher := f.open(t), f.open(t)
+			ctx := t.Context()
+			sha := digest([]byte("archive"))
+			key := collector.key("uffd-meta", sha)
+			data := []byte("immutable companion")
+			ref := objectRef{digest(data), int64(len(data))}
+			report := GCReport{ScannedAt: time.Now(), GracePeriod: MinGCGracePeriod}
+			f.mu.Lock()
+			f.putObject(key, data)
+			f.lastMod[key] = report.ScannedAt.Add(-2 * report.GracePeriod)
+			oldETag := f.etag[key]
+			f.mu.Unlock()
+			plan, err := collector.markGC(ctx, DefaultGCConcurrency, &report)
+			if err != nil || report.ReclaimableRangeMeta != 1 {
+				t.Fatalf("mark: %+v (%v)", report, err)
+			}
+
+			var sawHead, raced bool
+			f.mu.Lock()
+			f.beforeObjectRequest = func(r *http.Request, k string) {
+				if k != key {
+					return
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				switch r.Method {
+				case http.MethodHead:
+					sawHead = true
+				case http.MethodDelete:
+					if mode == "new-etag" {
+						// A remote copy at the server, after the last HEAD but
+						// before it evaluates the DELETE's precondition.
+						f.putObject(key, data)
+						raced = true
+					}
+				}
+			}
+			f.mu.Unlock()
+			var release func()
+			defer func() {
+				if release != nil {
+					release()
+				}
+			}()
+			check := func() error {
+				f.mu.Lock()
+				interleave := sawHead && !raced && mode != "new-etag"
+				if interleave {
+					raced = true
+				}
+				f.mu.Unlock()
+				if !interleave {
+					return nil
+				}
+				if mode == "busy" {
+					_, release, err = publisher.companionLease(ctx, key)
+					return err
+				}
+				if err := publisher.VerifyRangeMeta(ctx, sha, ref); err != nil {
+					return err
+				}
+				// A self-copy is allowed to keep its original content ETag.
+				f.mu.Lock()
+				f.etag[key] = oldETag
+				f.mu.Unlock()
+				return nil
+			}
+			if err := collector.sweepGC(ctx, plan, &report, check); err != nil {
+				t.Fatal(err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if !raced || report.DeletedRangeMeta != 0 || report.ReclaimedBytes != 0 || !bytes.Equal(f.objects[key], data) {
+				t.Fatalf("swept refreshed or contended companion: %+v", report)
+			}
+		})
+	}
+}
+
+func TestRunGCRechecksLeaseBeforeDeletingRangeCompanions(t *testing.T) {
+	for _, kind := range []string{"uffd", "uffd2", "uffd-meta"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newS3Fixture(t)
+			s := f.open(t)
+			now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+			const leaseDuration = time.Minute
+			data := []byte("orphan companion")
+			key := s.key(kind, digest(data))
+			expired := false
+			f.mu.Lock()
+			f.objects[key], f.lastMod[key] = data, now.Add(-2*DefaultGCGracePeriod)
+			f.beforeObjectRequest = func(r *http.Request, target string) {
+				if r.Method == http.MethodHead && target == key {
+					// The lease expired during the sweep's post-mark stat.
+					f.mu.Lock()
+					expired = true
+					f.mu.Unlock()
+				}
+			}
+			f.mu.Unlock()
+			got, err := s.RunGC(t.Context(), GCOptions{LeaseDuration: leaseDuration, Now: func() time.Time {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if expired {
+					return now.Add(leaseDuration)
+				}
+				return now
+			}})
+			if !errors.Is(err, ErrGCLeaseHeld) || got.ReclaimableBytes != int64(len(data)) ||
+				got.DeletedRangeChunks != 0 || got.DeletedRangeMeta != 0 || got.ReclaimedBytes != 0 {
+				t.Fatalf("expired lease did not fence companion deletion: %+v (%v)", got, err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.objects[key] == nil || len(f.deletes) != 0 {
+				t.Fatal("GC deleted a companion after its lease expired")
+			}
+		})
+	}
+}
+
 func TestRunGCInvalidMetadataFailsClosed(t *testing.T) {
 	fixture := newMultipartFixture(t, false)
 	f := fixture.base
@@ -585,18 +731,31 @@ func TestRunGCInvalidMetadataFailsClosed(t *testing.T) {
 		}
 	})
 	t.Run("corrupt live manifest blocks the blob sweep", func(t *testing.T) {
+		keys := []string{orphanKey}
+		for _, kind := range []string{"uffd", "uffd2", "uffd-meta"} {
+			keys = append(keys, s.key(kind, digest(orphan)))
+		}
 		f.mu.Lock()
-		f.objects[orphanKey], f.lastMod[orphanKey] = orphan, old
+		for _, key := range keys {
+			f.objects[key], f.lastMod[key] = orphan, old
+		}
 		f.putObject(s.key("manifests", "broken"), []byte(`{"invalid":true}`))
 		f.mu.Unlock()
-		got, err := s.RunGC(ctx, opts)
-		if err != nil || !got.BlobSweepSkipped || got.CorruptManifests != 1 || got.SkippedCorruptObjects != 3 || got.DeletedArchives != 0 {
-			t.Fatalf("unknown blob references did not block blob cleanup: %+v (%v)", got, err)
+		for _, dryRun := range []bool{true, false} {
+			opts.DryRun = dryRun
+			got, err := s.RunGC(ctx, opts)
+			if err != nil || !got.BlobSweepSkipped || got.CorruptManifests != 1 || got.SkippedCorruptObjects != 3 ||
+				got.ReclaimableArchives != 0 || got.ReclaimableRangeChunks != 0 || got.ReclaimableRangeMeta != 0 ||
+				got.ReclaimableBytes != 0 || got.ReclaimedBytes != 0 {
+				t.Fatalf("dryRun=%t: unknown blob references did not block blob cleanup: %+v (%v)", dryRun, got, err)
+			}
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.objects[orphanKey] == nil {
-			t.Fatal("GC deleted a blob potentially referenced by a corrupt manifest")
+		for _, key := range keys {
+			if f.objects[key] == nil {
+				t.Errorf("GC deleted %s, potentially referenced by a corrupt manifest", key)
+			}
 		}
 	})
 }

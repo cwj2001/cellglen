@@ -1223,12 +1223,14 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 	}
 	var remote *RangeChunkUFFDBacking
+	var remoteAuthenticated bool
 	if memBackend == firecracker.MemBackendUffd {
 		if reader := TakeRemoteRangeReader(ctx); reader != nil {
 			if reader.LogicalSize() != uint64(i.MemoryMB)<<20 {
 				err = errors.Join(errors.New("remote UFFD memory size mismatch"), reader.Close())
 				return
 			}
+			remoteAuthenticated = reader.Authenticated()
 			remote, err = NewRangeChunkUFFDBacking(ctx, reader, nil, false)
 			if err != nil {
 				return
@@ -1323,6 +1325,19 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	if compact == nil {
 		if verified, err = verifyFCRootfs(source, i.DiskSizeMB, f.w.resources); err != nil {
 			return
+		}
+		if snap != nil && !cold && !remoteAuthenticated {
+			// Descriptorless raw snapshots predate recorded member sizes.
+			info, e := os.Lstat(filepath.Join(source, "snapshot.mem"))
+			if remote != nil && errors.Is(e, os.ErrNotExist) {
+				err = errors.New("raw snapshot without local memory requires authenticated CGUFFD2")
+				return
+			}
+			if e != nil || !info.Mode().IsRegular() || info.Size() == 0 ||
+				d.Schema != "" && info.Size() != d.Sizes["snapshot.mem"] {
+				err = errors.New("snapshot memory file is missing or does not match the descriptor")
+				return
+			}
 		}
 	}
 	// Templates and raw snapshots supply the guest inode count at admission.

@@ -1,13 +1,10 @@
 package nodeagent
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,8 +13,6 @@ import (
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/worker"
-	"github.com/klauspost/compress/zstd"
-	"golang.org/x/sys/unix"
 )
 
 type checkpointPublication struct {
@@ -34,10 +29,10 @@ type checkpointPublication struct {
 // A diff can reference only a committed full archive of the same runtime.
 // The caller owns the snapshot's active slot; neither native nor S3 probes
 // should hold the agent lock.
-func (a *Agent) checkpointParent(ctx context.Context, inc incrementalExportBackend, snapshot core.Snapshot, captured capturedCheckpoint) *checkpointstore.ParentRef {
+func (a *Agent) checkpointParent(ctx context.Context, inc incrementalExportBackend, snapshot core.Snapshot, captured capturedCheckpoint, retainBase bool) (*checkpointstore.ParentRef, *stagedTemplateBase, error) {
 	baseID, diff, err := inc.DiffBaseSnapshotID(ctx, snapshot, captured.Evidence)
 	if err != nil || !diff {
-		return nil
+		return nil, nil, nil
 	}
 	var payload []byte
 	a.mu.Lock()
@@ -48,18 +43,18 @@ func (a *Agent) checkpointParent(ctx context.Context, inc incrementalExportBacke
 	a.mu.Unlock()
 	if errors.Is(err, sql.ErrNoRows) && strings.HasPrefix(baseID, "template-") {
 		if exporter, ok := inc.(templateBaseExportBackend); ok {
-			return a.ensureTemplateBaseParent(ctx, exporter, baseID, captured)
+			return a.ensureTemplateBaseParent(ctx, exporter, baseID, captured, retainBase)
 		}
 	}
 	var base checkpointPublication
 	if err != nil || json.Unmarshal(payload, &base) != nil || base.ID != base.Receipt.ID || base.Captured.Spec.Runtime != captured.Spec.Runtime {
-		return nil
+		return nil, nil, nil
 	}
 	d, err := a.checkpoints.Inspect(ctx, base.Receipt)
 	if err != nil || d.Version > 1 || d.Runtime != captured.Spec.Runtime || d.ArchiveSHA256 != base.Archive.SHA256 || d.ArchiveBytes != base.Archive.Bytes {
-		return nil
+		return nil, nil, nil
 	}
-	return &checkpointstore.ParentRef{CheckpointID: base.Receipt.ID, BaseArchiveSHA256: d.ArchiveSHA256, BaseArchiveBytes: d.ArchiveBytes}
+	return &checkpointstore.ParentRef{CheckpointID: base.Receipt.ID, BaseArchiveSHA256: d.ArchiveSHA256, BaseArchiveBytes: d.ArchiveBytes}, nil, nil
 }
 
 type templateBasePublishLock struct {
@@ -94,7 +89,7 @@ func lockTemplateBasePublish(key string) func() {
 	}
 }
 
-func (a *Agent) ensureTemplateBaseParent(ctx context.Context, exporter templateBaseExportBackend, baseID string, captured capturedCheckpoint) *checkpointstore.ParentRef {
+func (a *Agent) ensureTemplateBaseParent(ctx context.Context, exporter templateBaseExportBackend, baseID string, captured capturedCheckpoint, retainBase bool) (*checkpointstore.ParentRef, *stagedTemplateBase, error) {
 	parentRef := func(d checkpointstore.Descriptor) *checkpointstore.ParentRef {
 		if d.Version != 1 || d.Runtime != captured.Spec.Runtime {
 			return nil
@@ -109,57 +104,28 @@ func (a *Agent) ensureTemplateBaseParent(ctx context.Context, exporter templateB
 		return parentRef(d), false
 	}
 	if parent, missing := lookup(); !missing {
-		return parent
+		return parent, nil, nil
 	}
 	unlock := lockTemplateBasePublish(a.cfg.ID + "\x00" + baseID)
 	defer unlock()
 	if parent, missing := lookup(); !missing {
-		return parent
+		return parent, nil, nil
 	}
 
-	exportsDir := filepath.Join(a.cfg.StateDir, "checkpoint-exports")
-	if protectedDir(exportsDir) != nil {
-		return nil
+	staged, err := a.stageTemplateBase(ctx, exporter, baseID, captured.Spec)
+	if retainBase && errors.Is(err, worker.ErrResourceUnavailable) {
+		return nil, nil, err
 	}
-	maxBytes := a.cfg.CheckpointStore.MaxArchiveBytes
-	var claim *worker.DiskCacheClaim
-	var err error
-	if a.resources.DiskQuotaEnabled() {
-		claim, err = a.resources.ReserveCache(ctx, templateBasePrefix+baseID, worker.DiskCacheStaging, a.cfg.Worker.Home, maxBytes, worker.DefaultStagingHostInodes)
-		if err != nil {
-			return nil
-		}
-	}
-	tmpDir, err := os.MkdirTemp(exportsDir, "tpl-base-*")
 	if err != nil {
-		if claim != nil {
-			_ = claim.Release()
-		}
-		return nil
+		return nil, nil, nil
 	}
+	var retained bool
 	defer func() {
-		removeErr := os.RemoveAll(tmpDir)
-		if claim != nil {
-			if removeErr == nil {
-				_ = claim.Release()
-			} else {
-				_ = claim.MarkUnknown("template-base-export-cleanup-pending")
-			}
+		if !retained {
+			staged.cleanup()
 		}
 	}()
-
-	archivePath := filepath.Join(tmpDir, "archive.fc")
-	if err := exporter.ExportTemplateBaseCheckpoint(ctx, baseID, captured.Spec.TemplateID, captured.Spec.Runtime, archivePath); err != nil {
-		return nil
-	}
-	stat, err := os.Lstat(archivePath)
-	if err != nil || stat.Size() < 1 || stat.Size() > maxBytes {
-		return nil
-	}
-	if claim != nil {
-		_ = claim.Commit(worker.AllocatedFileBytes(archivePath), 2)
-	}
-	receipt, err := a.checkpoints.Publish(ctx, baseID, archivePath, checkpointstore.ForkSpec{
+	receipt, err := a.checkpoints.Publish(ctx, baseID, staged.path, checkpointstore.ForkSpec{
 		SourceID:    baseID,
 		Origin:      a.owner(1),
 		AccessToken: "template-base-" + strings.TrimPrefix(baseID, "template-"),
@@ -168,18 +134,47 @@ func (a *Agent) ensureTemplateBaseParent(ctx context.Context, exporter templateB
 		Runtime:     captured.Spec.Runtime,
 		Version:     0,
 	})
+	var parent *checkpointstore.ParentRef
 	if errors.Is(err, checkpointstore.ErrConflict) {
-		parent, _ := lookup()
-		return parent
+		parent, _ = lookup()
+	} else if err == nil {
+		if d, err := a.checkpoints.Inspect(ctx, receipt); err == nil {
+			parent = parentRef(d)
+		}
 	}
+	if parent != nil && retainBase {
+		retained = true
+		return parent, staged, nil
+	}
+	return parent, nil, nil
+}
+
+type stagedTemplateBase struct {
+	path    string
+	cleanup func()
+}
+
+func (a *Agent) stageTemplateBase(ctx context.Context, exporter templateBaseExportBackend, baseID string, spec checkpointstore.ForkSpec) (*stagedTemplateBase, error) {
+	maxBytes := a.cfg.CheckpointStore.MaxArchiveBytes
+	tmpDir, claim, cleanup, err := a.newCheckpointScratch(ctx, templateBaseDirPrefix, templateBasePrefix, maxBytes, worker.DefaultStagingHostInodes)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	d, err := a.checkpoints.Inspect(ctx, receipt)
-	if err != nil {
-		return nil
+
+	archivePath := filepath.Join(tmpDir, "archive.fc")
+	if err := exporter.ExportTemplateBaseCheckpoint(ctx, baseID, spec.TemplateID, spec.Runtime, archivePath); err != nil {
+		cleanup()
+		return nil, err
 	}
-	return parentRef(d)
+	stat, err := os.Lstat(archivePath)
+	if err != nil || stat.Size() < 1 || stat.Size() > maxBytes {
+		cleanup()
+		return nil, checkpointstore.ErrInvalid
+	}
+	if claim != nil {
+		_ = claim.Commit(worker.AllocatedFileBytes(archivePath), 2)
+	}
+	return &stagedTemplateBase{path: archivePath, cleanup: cleanup}, nil
 }
 
 func (a *Agent) saveCheckpointExport(key, digest, phase string, record *checkpointPublication) bool {
@@ -279,6 +274,8 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 			}
 			return pending()
 		}
+		// A previously imported full capture may carry another archive's refs.
+		captured.Spec.RangeRestore = nil
 		record = checkpointPublication{ID: pubID, SnapshotID: q.ID, ArchivePath: filepath.Join(directory, "archive.fc"), Captured: captured}
 		record.Owner = snapshot.Owner
 		encoded, _ = json.Marshal(record)
@@ -307,7 +304,15 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 		record.Receipt = receipt
 		return a.projectCheckpointReceipt(context.Background(), q, record)
 	}
-	archiveVerified := false
+	newRange := phase == "export" && a.cfg.EnableRangeUFFDRestore && a.checkpoints != nil
+	var templateBase *stagedTemplateBase
+	cleanupTemplate := func() {
+		if templateBase != nil {
+			templateBase.cleanup()
+			templateBase = nil
+		}
+	}
+	defer cleanupTemplate()
 	if phase == "export" {
 		// Export atomically installs this path only after the archive is complete.
 		// An interrupted attempt leaves only .partial, so retry the same capture.
@@ -338,7 +343,11 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 			}
 			inc, capable := backend.(incrementalExportBackend)
 			if capable && record.Parent == nil {
-				record.Parent = a.checkpointParent(ctx, inc, snapshot, record.Captured)
+				record.Parent, templateBase, err = a.checkpointParent(ctx, inc, snapshot, record.Captured, newRange)
+				if err != nil {
+					a.cleanupExportStaging(record)
+					return refused("node_capacity")
+				}
 				// Journal the format before the atomic archive rename. A crash
 				// after rename must never deliver a diff as a standalone export.
 				if record.Parent != nil && !a.saveCheckpointExport(key, operationDigest, "export", &record) {
@@ -407,27 +416,64 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 			_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-hash-failed")
 			return pending()
 		}
-		archiveVerified = true
-		if !a.saveCheckpointExport(key, operationDigest, "delivery", &record) {
-			_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-delivery-stage-failed")
-			return pending()
-		}
-		phase = "delivery"
-	}
-	if phase != "delivery" {
-		return pending()
-	}
-	if !archiveVerified {
+	} else if phase == "delivery" {
 		if _, err = hashCheckpointFile(ctx, record.ArchivePath, &record.Archive); err != nil {
 			_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-delivery-hash-failed")
 			return pending()
 		}
+	} else {
+		return pending()
 	}
+	regenerate := newRange
+	if ref := record.Captured.Spec.RangeRestore; phase == "delivery" && ref != nil {
+		err = a.checkpoints.VerifyRangeCompanions(ctx, record.Archive.SHA256, record.Parent, ref)
+		if err != nil && !errors.Is(err, checkpointstore.ErrNotFound) {
+			return pending()
+		}
+		regenerate = errors.Is(err, checkpointstore.ErrNotFound)
+	}
+	var companions *rangePublishCompanions
+	if regenerate {
+		companions, err = a.prepareRangeCompanions(ctx, backend, &record, templateBase)
+		switch {
+		case err == nil:
+			if record.Captured.Spec.RangeRestore == nil {
+				record.Captured.Spec.RangeRestore = &companions.ref
+			}
+		case phase == "delivery":
+			// The manifest may already exist. Keep the archive and pins.
+			return pending()
+		case errors.Is(err, errRangeArchiveFormat):
+			// A non-Firecracker exporter has no companion contract.
+		case errors.Is(err, worker.ErrResourceUnavailable):
+			a.cleanupExportStaging(record)
+			return refused("node_capacity")
+		case errors.Is(err, checkpointstore.ErrCorrupt), errors.Is(err, checkpointstore.ErrInvalid):
+			a.cleanupExportStaging(record)
+			return checkpointFailure(err)
+		default:
+			return pending()
+		}
+	}
+	if phase == "export" && !a.saveCheckpointExport(key, operationDigest, "delivery", &record) {
+		if companions != nil {
+			companions.close()
+		}
+		_ = a.resources.MarkCacheUnknown(exportPrefix+record.ID, a.cfg.Worker.Home, "checkpoint-delivery-stage-failed")
+		return pending()
+	}
+	if companions != nil {
+		err = a.ensureRangeCompanions(ctx, &record, companions)
+		companions.close()
+		if err != nil {
+			return pending()
+		}
+	}
+	cleanupTemplate()
 	// Store.Publish computes and Resolves the SAME manifest ID/hash from this
 	// durable immutable archive+private spec before any conditional delivery.
 	var receipt checkpointstore.Receipt
 	if record.Parent != nil {
-		a.maybePublishRangeChunkCompanion(ctx, backend, record)
 		receipt, err = a.checkpoints.PublishIncremental(ctx, record.ID, record.ArchivePath, record.Captured.Spec, *record.Parent)
 	} else {
 		receipt, err = a.checkpoints.Publish(ctx, record.ID, record.ArchivePath, record.Captured.Spec)
@@ -449,236 +495,4 @@ func (a *Agent) publishCheckpoint(ctx context.Context, q command, backend checkp
 	// mechanism before attempting the fallible local projection.
 	_, _ = a.saveCompletion(q, record.SnapshotID, core.Instance{}, core.Snapshot{ID: record.SnapshotID, Owner: record.Owner}, response{Checkpoint: &receipt}, true)
 	return a.projectCheckpointReceipt(context.Background(), q, record)
-}
-
-var rangeCompanionSem = make(chan struct{}, 2)
-
-func createUnlinkedTempFile(dir, pattern string) (*os.File, error) {
-	f, err := os.CreateTemp(dir, pattern)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Remove(f.Name()); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
-}
-
-// Publish before the manifest becomes visible. The archive remains sufficient
-// for restore if any part of this optional RAM-only export fails.
-func (a *Agent) maybePublishRangeChunkCompanion(ctx context.Context, backend checkpointBackend, record checkpointPublication) {
-	if !a.cfg.EnableRangeUFFDRestore || a.checkpoints == nil || record.Parent == nil || !validCheckpointDigest(record.Archive.SHA256) {
-		return
-	}
-	memBytes := int64(record.Captured.Spec.Runtime.MemoryMB) << 20
-	if memBytes <= 0 {
-		return
-	}
-	if key, err := a.checkpoints.RangeChunkKey(record.Archive.SHA256); err == nil {
-		if size, _, err := a.checkpoints.RangeClient().HeadObject(ctx, key); err == nil && size >= checkpointstore.RangeChunkFooterSize {
-			return
-		}
-	}
-	select {
-	case rangeCompanionSem <- struct{}{}:
-		defer func() { <-rangeCompanionSem }()
-	case <-ctx.Done():
-		return
-	}
-
-	file, err := privateFile(record.ArchivePath)
-	if err != nil {
-		return
-	}
-	diff, err := checkpointstore.NewArchiveReader(file)
-	file.Close()
-	if err != nil {
-		return
-	}
-	defer diff.Close()
-
-	dir := filepath.Dir(record.ArchivePath)
-	var memFile *os.File
-	err = streamCheckpointMemory(ctx, diff, checkpointstore.ArchiveMagicDiff, memBytes, func(mode uint8) (*os.File, error) {
-		mem, err := createUnlinkedTempFile(dir, "range-mem-*")
-		if err != nil {
-			return nil, err
-		}
-		memFile = mem
-		if mode == checkpointstore.ArchiveMemberModeOverlay {
-			// UFFD has no base: only omitted extents inherit the base's bytes.
-			return mem, a.seedRangeMemory(ctx, backend, &record, mem, memBytes)
-		}
-		return mem, mem.Truncate(memBytes)
-	})
-	if memFile == nil {
-		return
-	}
-	defer memFile.Close()
-	if err != nil {
-		return
-	}
-	outFile, err := createUnlinkedTempFile(dir, "range-uffd-*")
-	if err != nil {
-		return
-	}
-	defer outFile.Close()
-	size, sha, err := worker.EncodeMemoryToRangeChunkFile(ctx, memFile, outFile, memBytes, 1<<20)
-	if err == nil {
-		_ = a.checkpoints.PutRangeChunkFile(ctx, record.Archive.SHA256, outFile, size, sha)
-	}
-}
-
-func (a *Agent) seedRangeMemory(ctx context.Context, backend checkpointBackend, record *checkpointPublication, mem *os.File, memBytes int64) error {
-	parent, spec := record.Parent, &record.Captured.Spec
-	if local, ok := backend.(localBaseIncrementalImportBackend); ok {
-		if dir, ok := local.LocalIncrementalBaseDir(ctx, parent.CheckpointID, spec.TemplateID, spec.Runtime); ok {
-			base, err := os.OpenFile(filepath.Join(dir, "snapshot.mem"), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-			if err != nil {
-				return err
-			}
-			defer base.Close()
-			info, err := base.Stat()
-			if err != nil || !info.Mode().IsRegular() || info.Size() != memBytes {
-				return checkpointstore.ErrCorrupt
-			}
-			return checkpointstore.CloneFileCoW(ctx, base, mem, memBytes)
-		}
-	}
-
-	// Materialize requires the manifest digest, which ParentRef doesn't carry.
-	receipt, desc, err := a.checkpoints.LookupBase(ctx, parent.CheckpointID)
-	if err != nil {
-		return err
-	}
-	if desc.ArchiveSHA256 != parent.BaseArchiveSHA256 || desc.ArchiveBytes != parent.BaseArchiveBytes || desc.Runtime != spec.Runtime {
-		return checkpointstore.ErrConflict
-	}
-	bundle, err := a.checkpoints.Materialize(ctx, receipt, filepath.Dir(record.ArchivePath))
-	if err != nil {
-		return err
-	}
-	defer bundle.Close()
-	base, err := bundle.OpenReader(ctx)
-	if err != nil {
-		return err
-	}
-	defer base.Close()
-	return streamCheckpointMemory(ctx, base, checkpointstore.ArchiveMagicFull, memBytes, func(uint8) (*os.File, error) {
-		return mem, mem.Truncate(memBytes)
-	})
-}
-
-// Mirror checkpointstore's single-frame member bounds, but never create or
-// clone the disk and state members. Full archives have no member mode byte.
-func streamCheckpointMemory(ctx context.Context, src checkpointstore.ArchiveReader, wantMagic string, memBytes int64, prepare func(uint8) (*os.File, error)) error {
-	magic, _, offset, err := checkpointstore.ReadArchiveEnvelope(ctx, src)
-	if err != nil || magic != wantMagic {
-		return checkpointstore.ErrCorrupt
-	}
-	frame := &checkpointstore.SingleZstdFrameReader{Source: checkpointContextReader{ctx, io.NewSectionReader(src, offset, src.Size()-offset)}}
-	decoder, err := zstd.NewReader(frame, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20), zstd.WithDecoderMaxWindow(64<<20))
-	if err != nil {
-		return err
-	}
-	defer decoder.Close()
-	r := bufio.NewReaderSize(decoder, 128<<10)
-	var word [8]byte
-	readUint64 := func() (uint64, error) {
-		_, err := io.ReadFull(r, word[:])
-		return binary.LittleEndian.Uint64(word[:]), err
-	}
-	count, err := readUint64()
-	if err != nil || count < 1 || count > 16 {
-		return checkpointstore.ErrCorrupt
-	}
-	seen := make(map[string]bool, count)
-	var rawName [64]byte
-	for range count {
-		n, err := readUint64()
-		if err != nil || n < 1 || n > uint64(len(rawName)) {
-			return checkpointstore.ErrCorrupt
-		}
-		if _, err := io.ReadFull(r, rawName[:n]); err != nil {
-			return err
-		}
-		name := string(rawName[:n])
-		if seen[name] || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
-			return checkpointstore.ErrCorrupt
-		}
-		seen[name] = true
-		size, err := readUint64()
-		if err != nil || size < 1 || size > 1<<40 {
-			return checkpointstore.ErrCorrupt
-		}
-		mode := checkpointstore.ArchiveMemberModeReplace
-		if magic == checkpointstore.ArchiveMagicDiff {
-			mode, err = r.ReadByte()
-			if err != nil || mode > checkpointstore.ArchiveMemberModeOverlay {
-				return checkpointstore.ErrCorrupt
-			}
-		}
-		var out *os.File
-		if name == "snapshot.mem" {
-			if int64(size) != memBytes {
-				return checkpointstore.ErrCorrupt
-			}
-			out, err = prepare(mode)
-			if err != nil {
-				return err
-			}
-		}
-		if err := streamMemoryExtents(r, out, size); err != nil {
-			return err
-		}
-	}
-	end, err := readUint64()
-	if err != nil || end != checkpointstore.ArchiveEnd {
-		return checkpointstore.ErrCorrupt
-	}
-	if _, err := r.ReadByte(); err != io.EOF || !frame.Done() {
-		return checkpointstore.ErrCorrupt
-	}
-	if !seen["snapshot.mem"] {
-		return checkpointstore.ErrNotFound
-	}
-	return ctx.Err()
-}
-
-func streamMemoryExtents(r *bufio.Reader, out *os.File, size uint64) error {
-	const page = checkpointstore.SparsePageSize
-	var header [16]byte
-	var end uint64
-	for {
-		if _, err := io.ReadFull(r, header[:]); err != nil {
-			return err
-		}
-		offset, length := binary.LittleEndian.Uint64(header[:8]), binary.LittleEndian.Uint64(header[8:])
-		if offset == checkpointstore.ExtentEnd && length == 0 {
-			return nil
-		}
-		if length == 0 || offset < end || offset > size || length > size-offset ||
-			offset%page != 0 || length%page != 0 && offset+length != size {
-			return checkpointstore.ErrCorrupt
-		}
-		end = offset + length
-		if out == nil {
-			if _, err := io.CopyN(io.Discard, r, int64(length)); err != nil {
-				return err
-			}
-			continue
-		}
-		for offset < end {
-			data, err := r.Peek(int(min(end-offset, uint64(r.Size()))))
-			if err != nil {
-				return err
-			}
-			if _, err := out.WriteAt(data, int64(offset)); err != nil {
-				return err
-			}
-			_, _ = r.Discard(len(data))
-			offset += uint64(len(data))
-		}
-	}
 }

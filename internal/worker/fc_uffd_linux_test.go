@@ -1239,6 +1239,9 @@ func TestFCUFFDResolveMemBackend(t *testing.T) {
 				t.Errorf("%q probe=%v, supported=%t: got %q %v", tc.raw, tc.probe, tc.supported, got, err)
 			}
 		}
+		if f.UsesUFFDMemoryBackend() != (tc.want == firecracker.MemBackendUffd) {
+			t.Errorf("%q probe=%v, supported=%t: wrong UFFD admission capability", tc.raw, tc.probe, tc.supported)
+		}
 	}
 }
 
@@ -2508,7 +2511,17 @@ func fcUFFDFaultFD(t *testing.T, h *firecracker.UFFDHandler, want []byte, fd uin
 	ioctl(firecracker.UFFDIO_REGISTER, unsafe.Pointer(&reg))
 	fcUFFDAttach(t, h, int(fd), addr, uint64(len(mem)))
 	result := make(chan bool, 1)
-	go func() { result <- bytes.Equal(mem, want) }()
+	go func() {
+		// Fault in Go code, not the non-preemptible assembly in bytes.Equal.
+		// A GC safepoint may be needed by the pager to resolve this very fault.
+		for off := 0; off < len(mem); off += os.Getpagesize() {
+			if mem[off] != want[off] {
+				result <- false
+				return
+			}
+		}
+		result <- bytes.Equal(mem, want)
+	}()
 	select {
 	case match := <-result:
 		ioctl(firecracker.UFFDIO_UNREGISTER, unsafe.Pointer(&reg))

@@ -105,6 +105,33 @@ type ForkSpec struct {
 	WorkspaceVolumes    []WorkspaceVolumeRef    `json:"-"`
 	RequiredLabels      map[string]string       `json:"-"`
 	RequiredExpressions []core.LabelRequirement `json:"-"`
+	RangeRestore        *RangeRestoreRef        `json:"-"`
+}
+
+// RangeRestoreRef binds the optional no-memory archives and authenticated RAM
+// index to the private capture. Their keys derive from the manifest's archives.
+type RangeRestoreRef struct {
+	FormatVersion   int        `json:"formatVersion"`
+	MetaArchive     objectRef  `json:"metaArchive"`
+	BaseMetaArchive *objectRef `json:"baseMetaArchive,omitempty"`
+	RangeObject     objectRef  `json:"rangeObject"`
+	IndexSHA256     string     `json:"indexSHA256"`
+}
+
+// Equal compares the complete commitment, including an optional base by value.
+func (r *RangeRestoreRef) Equal(other *RangeRestoreRef) bool {
+	if r == nil || other == nil {
+		return r == other
+	}
+	return r.FormatVersion == other.FormatVersion && r.MetaArchive == other.MetaArchive &&
+		r.RangeObject == other.RangeObject && r.IndexSHA256 == other.IndexSHA256 &&
+		(r.BaseMetaArchive == other.BaseMetaArchive || r.BaseMetaArchive != nil && other.BaseMetaArchive != nil && *r.BaseMetaArchive == *other.BaseMetaArchive)
+}
+
+func (r *RangeRestoreRef) valid() bool {
+	return r.FormatVersion == 2 && r.MetaArchive.valid(maxObjectBytes) &&
+		(r.BaseMetaArchive == nil || r.BaseMetaArchive.valid(maxObjectBytes)) &&
+		r.RangeObject.valid(maxObjectBytes) && r.RangeObject.Bytes >= RangeChunkFooterSize && sha256Hex.MatchString(r.IndexSHA256)
 }
 
 // Bind lease evidence to the same content digest without opening any of the
@@ -135,11 +162,23 @@ type captureSpecV3 struct {
 	Fork             forkFields           `json:"fork"`
 }
 
+type captureSpecV4 struct {
+	CaptureVersion   int                  `json:"captureVersion"`
+	WorkspaceLeases  WorkspaceLeases      `json:"workspaceLeases"`
+	Placement        core.Placement       `json:"placement,omitzero"`
+	WorkspaceVolumes []WorkspaceVolumeRef `json:"workspaceVolumes,omitempty"`
+	RangeRestore     *RangeRestoreRef     `json:"rangeRestore"`
+	Fork             forkFields           `json:"fork"`
+}
+
 func (s ForkSpec) Placement() core.Placement {
 	return core.Placement{Labels: s.RequiredLabels, Expressions: s.RequiredExpressions}
 }
 
 func (s ForkSpec) validCaptureMetadata() bool {
+	if s.RangeRestore != nil && !s.RangeRestore.valid() {
+		return false
+	}
 	if s.Version != 4 {
 		return s.WorkspaceLeases == "" && s.Placement().IsZero() && len(s.WorkspaceVolumes) == 0
 	}
@@ -210,6 +249,9 @@ func (s ForkSpec) MarshalJSON() ([]byte, error) {
 		return nil, ErrCorrupt
 	}
 	placement := s.Placement()
+	if s.RangeRestore != nil {
+		return json.Marshal(captureSpecV4{4, s.WorkspaceLeases, placement, s.WorkspaceVolumes, s.RangeRestore, forkFields(s)})
+	}
 	if len(s.WorkspaceVolumes) != 0 {
 		return json.Marshal(captureSpecV3{3, s.WorkspaceLeases, placement, s.WorkspaceVolumes, forkFields(s)})
 	}
@@ -266,6 +308,7 @@ func (s *ForkSpec) UnmarshalJSON(data []byte) error {
 	var leases WorkspaceLeases
 	var placement core.Placement
 	var refs []WorkspaceVolumeRef
+	var restore *RangeRestoreRef
 	if captureVersion, ok := members["captureVersion"]; ok {
 		if raw := members["workspaceLeases"]; bytes.Equal(raw, []byte("null")) || json.Unmarshal(raw, &leases) != nil {
 			return ErrCorrupt
@@ -279,15 +322,27 @@ func (s *ForkSpec) UnmarshalJSON(data []byte) error {
 			if len(members) != 4 || !decodeCanonicalCaptureField(members["placement"], &placement) || placement.IsZero() {
 				return ErrCorrupt
 			}
-		case "3":
-			if raw, present := members["placement"]; present {
-				if len(members) != 5 || !decodeCanonicalCaptureField(raw, &placement) || placement.IsZero() {
+		case "3", "4":
+			fields := 3 // captureVersion, workspaceLeases, fork
+			if string(captureVersion) == "4" {
+				if !decodeCanonicalCaptureField(members["rangeRestore"], &restore) || restore == nil {
 					return ErrCorrupt
 				}
-			} else if len(members) != 4 {
-				return ErrCorrupt
+				fields++
 			}
-			if !decodeCanonicalCaptureField(members["workspaceVolumes"], &refs) || len(refs) == 0 {
+			if raw, present := members["placement"]; present {
+				if !decodeCanonicalCaptureField(raw, &placement) || placement.IsZero() {
+					return ErrCorrupt
+				}
+				fields++
+			}
+			if raw, present := members["workspaceVolumes"]; present || restore == nil {
+				if !decodeCanonicalCaptureField(raw, &refs) || len(refs) == 0 {
+					return ErrCorrupt
+				}
+				fields++
+			}
+			if len(members) != fields {
 				return ErrCorrupt
 			}
 		default:
@@ -329,6 +384,7 @@ func (s *ForkSpec) UnmarshalJSON(data []byte) error {
 	}
 	decoded.WorkspaceLeases = leases
 	decoded.WorkspaceVolumes = refs
+	decoded.RangeRestore = restore
 	decoded.RequiredLabels, decoded.RequiredExpressions = placement.Labels, placement.Expressions
 	if !validSpec(decoded) {
 		return ErrCorrupt

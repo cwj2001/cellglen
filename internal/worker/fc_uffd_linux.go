@@ -68,6 +68,12 @@ func (f *Firecracker) resolveMemBackend() (firecracker.MemBackend, error) {
 	return backend, nil
 }
 
+// UsesUFFDMemoryBackend reports whether this worker would select UFFD now.
+func (f *Firecracker) UsesUFFDMemoryBackend() bool {
+	backend, err := f.resolveMemBackend()
+	return err == nil && backend == firecracker.MemBackendUffd
+}
+
 func fcBuildSparseMemBacking(memPath string) (firecracker.UFFDBacking, error) {
 	b, err := firecracker.OpenSparseFileUFFDBacking(memPath)
 	if err != nil {

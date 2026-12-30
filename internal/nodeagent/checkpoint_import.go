@@ -34,6 +34,17 @@ type checkpointImport struct {
 	RouteGrants []egress.CredentialRouteGrant `json:"credentialRouteGrants,omitempty"`
 }
 
+func (record *checkpointImport) isRemoteUFFD() bool {
+	head, ok := record.Graph.Head()
+	return ok && head.Scope == worker.CheckpointScopeRemoteUFFD
+}
+
+type remoteUFFDCheckpointBackend interface {
+	UsesUFFDMemoryBackend() bool
+	InspectRemoteUFFDCheckpointArchive(context.Context, string, string, checkpointstore.ArchiveReader, checkpointstore.RuntimeIdentity) (worker.CheckpointGraph, error)
+	InspectRemoteUFFDBaseArchive(context.Context, checkpointstore.ArchiveReader, checkpointstore.RuntimeIdentity) error
+}
+
 func checkpointDownloadSize(d checkpointstore.Descriptor) (bytes, inodes int64) {
 	inodes = 2 // stage directory and archive
 	if d.BaseArchiveBytes != 0 {
@@ -433,8 +444,15 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		releaseImport()
 		return runImportedRestore(record)
 	}
-	descriptor, spec, err := a.checkpoints.InspectFork(ctx, *q.Checkpoint)
+	inspect := a.checkpoints.InspectFork
+	if lookupErr == nil {
+		inspect = a.checkpoints.InspectAdmittedFork
+	}
+	descriptor, spec, err := inspect(ctx, *q.Checkpoint)
 	if err != nil {
+		if lookupErr == nil {
+			return pendingCheckpointTarget(a, request.ID)
+		}
 		return checkpointFailure(err)
 	}
 	if !a.allowsGuestPorts(descriptor.GuestPorts) {
@@ -535,7 +553,15 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 	}
 	var prepared preparedCheckpointImport
 	if fidelity != checkpointstore.FidelityVolumesOnly {
-		prepared, failure = a.stageCheckpointImport(ctx, backend, descriptor, spec, *q.Checkpoint, selectedTemplate, artifactID, request.ID, fidelity)
+		var pinnedScope string
+		if lookupErr == nil {
+			head, ok := record.Graph.Head()
+			if !ok || head.Scope == "" {
+				return pendingCheckpointTarget(a, request.ID)
+			}
+			pinnedScope = head.Scope
+		}
+		prepared, failure = a.stageCheckpointImport(ctx, backend, descriptor, spec, *q.Checkpoint, selectedTemplate, artifactID, request.ID, fidelity, pinnedScope)
 		if failure.Code != "" || failure.Pending {
 			return failure
 		}
@@ -668,98 +694,173 @@ type preparedCheckpointImport struct {
 	graph   worker.CheckpointGraph
 	fence   worker.CheckpointImportFence
 	apply   func() error
-	release func()
+	release func() error
 }
 
-func (a *Agent) stageCheckpointImport(ctx context.Context, backend checkpointBackend, descriptor checkpointstore.Descriptor, spec checkpointstore.ForkSpec, receipt checkpointstore.Receipt, selectedTemplate, artifactID, targetID string, fidelity checkpointstore.RestoreFidelity) (prepared preparedCheckpointImport, out response) {
+// Each attempt owns exactly one claim. Before a full fallback, prove the
+// smaller download absent and release its claim, including on a failed GET.
+func (a *Agent) downloadCheckpoint(ctx context.Context, artifactID string, receipt checkpointstore.Receipt, descriptor checkpointstore.Descriptor, localBase, fresh bool, meta *checkpointstore.RangeRestoreRef) (*checkpointstore.Bundle, func() error, error) {
+	parent := filepath.Join(a.cfg.StateDir, "checkpoint-downloads")
+	dir := filepath.Join(parent, "dl-"+artifactID)
+	if protectedDir(parent) != nil || protectedDir(dir) != nil {
+		return nil, nil, checkpointstore.ErrUnavailable
+	}
+	bytes, inodes := checkpointDownloadSizeFor(descriptor, localBase)
+	if meta != nil {
+		bytes = meta.MetaArchive.Bytes
+		if !localBase && meta.BaseMetaArchive != nil {
+			bytes += meta.BaseMetaArchive.Bytes
+		}
+	}
+	var claim *worker.DiskCacheClaim
+	var err error
+	if a.resources.DiskQuotaEnabled() {
+		claim, err = a.resources.ReserveCache(ctx, downloadPrefix+artifactID, worker.DiskCacheStaging, a.cfg.Worker.Home, bytes, worker.DefaultStagingHostInodes)
+		if err != nil {
+			_ = os.Remove(dir)
+			return nil, nil, err
+		}
+	}
+	var bundle *checkpointstore.Bundle
+	switch {
+	case meta != nil:
+		bundle, err = a.checkpoints.MaterializeRangeMeta(ctx, receipt, dir, !localBase, fresh)
+	case localBase:
+		bundle, err = a.checkpoints.MaterializeDiff(ctx, receipt, dir)
+	default:
+		bundle, err = a.checkpoints.Materialize(ctx, receipt, dir)
+	}
+	released := false
+	release := func() error {
+		if released {
+			return nil
+		}
+		released = true
+		var closeErr error
+		if bundle != nil {
+			closeErr = bundle.Close()
+		}
+		_ = os.Remove(dir)
+		if _, statErr := os.Lstat(dir); closeErr != nil || !os.IsNotExist(statErr) {
+			_ = claim.MarkUnknown("checkpoint-download-cleanup-pending")
+			return checkpointstore.ErrUnavailable
+		}
+		return claim.Release()
+	}
+	if err == nil {
+		err = claim.Commit(bytes, inodes)
+	}
+	if err != nil {
+		if release() != nil {
+			return nil, nil, checkpointstore.ErrUnavailable
+		}
+		return nil, nil, err
+	}
+	return bundle, release, nil
+}
+
+func missingRangeCompanion(err error) bool {
+	return errors.Is(err, checkpointstore.ErrNotFound) || errors.Is(err, checkpointstore.ErrCorrupt)
+}
+
+func (a *Agent) stageCheckpointImport(ctx context.Context, backend checkpointBackend, descriptor checkpointstore.Descriptor, spec checkpointstore.ForkSpec, receipt checkpointstore.Receipt, selectedTemplate, artifactID, targetID string, fidelity checkpointstore.RestoreFidelity, pinnedScope string) (prepared preparedCheckpointImport, out response) {
 	var localBaseDir string
 	if fidelity == "" {
 		localBaseDir = resolveLocalIncrementalBase(ctx, backend, descriptor, selectedTemplate)
 	}
-	parent := filepath.Join(a.cfg.StateDir, "checkpoint-downloads")
-	if protectedDir(parent) != nil {
-		return prepared, pendingCheckpointTarget(a, targetID)
-	}
-	downloadDir := filepath.Join(parent, "dl-"+artifactID)
-	if protectedDir(downloadDir) != nil {
-		return prepared, pendingCheckpointTarget(a, targetID)
-	}
-	var downloadClaim *worker.DiskCacheClaim
-	reserveBytes, downloadInodes := checkpointDownloadSizeFor(descriptor, localBaseDir != "")
-	if reserveBytes < 1 {
-		reserveBytes = a.cfg.CheckpointStore.MaxArchiveBytes
-	}
-	if a.resources.DiskQuotaEnabled() {
-		var reserveErr error
-		downloadClaim, reserveErr = a.resources.ReserveCache(ctx, downloadPrefix+artifactID, worker.DiskCacheStaging, a.cfg.Worker.Home, reserveBytes, worker.DefaultStagingHostInodes)
-		if reserveErr != nil {
-			_ = os.Remove(downloadDir)
-			if errors.Is(reserveErr, worker.ErrResourceUnavailable) {
-				return prepared, refused("node_capacity")
-			}
+	fresh := pinnedScope == ""
+	remote, _ := backend.(remoteUFFDCheckpointBackend)
+	var meta *checkpointstore.RangeRestoreRef
+	if pinnedScope == worker.CheckpointScopeRemoteUFFD || fresh && a.cfg.EnableRangeUFFDRestore {
+		if fidelity == "" && spec.RangeRestore != nil && remote != nil && remote.UsesUFFDMemoryBackend() {
+			meta = spec.RangeRestore
+		} else if !fresh {
 			return prepared, pendingCheckpointTarget(a, targetID)
 		}
 	}
-	materialize := a.checkpoints.Materialize
-	if localBaseDir != "" {
-		materialize = a.checkpoints.MaterializeDiff
+	if meta != nil {
+		probe, err := a.checkpoints.OpenRangeChunkV2ForReceipt(ctx, receipt, meta, fresh)
+		switch {
+		case err == nil:
+			probe.Close()
+		case !fresh:
+			return prepared, pendingCheckpointTarget(a, targetID)
+		case errors.Is(err, checkpointstore.ErrRangeCompanion):
+			meta = nil
+		default:
+			return prepared, checkpointFailure(err)
+		}
 	}
-	bundle, err := materialize(ctx, receipt, downloadDir)
-	if err != nil {
-		_ = os.Remove(downloadDir)
-		if downloadClaim != nil {
-			if _, statErr := os.Lstat(downloadDir); os.IsNotExist(statErr) {
-				_ = downloadClaim.Release()
-			} else {
-				_ = downloadClaim.MarkUnknown("checkpoint-download-cleanup-pending")
+
+	cold, _ := backend.(coldCheckpointBackend)
+	var bundle *checkpointstore.Bundle
+	var releaseDownload func() error
+	var graph worker.CheckpointGraph
+	for {
+		var err error
+		bundle, releaseDownload, err = a.downloadCheckpoint(ctx, artifactID, receipt, descriptor, localBaseDir != "", fresh, meta)
+		if err == nil {
+			// Inspect only the descriptor. Native import validates all sparse members.
+			reader, openErr := bundle.OpenReader(ctx)
+			if openErr != nil {
+				releaseDownload()
+				return prepared, checkpointFailure(openErr)
 			}
+			switch {
+			case meta != nil:
+				graph, err = remote.InspectRemoteUFFDCheckpointArchive(ctx, spec.SourceID, selectedTemplate, reader, spec.Runtime)
+			case fidelity == checkpointstore.FidelityRootfs:
+				graph, err = cold.InspectRootfsCheckpointArchive(ctx, spec.SourceID, spec.TemplateID, reader, spec.Runtime)
+			default:
+				graph, err = a.inspectCheckpointArchiveForTemplate(ctx, backend, selectedTemplate, reader, spec.Runtime)
+			}
+			if reader.Close() != nil {
+				releaseDownload()
+				return prepared, pendingCheckpointTarget(a, targetID)
+			}
+			if err == nil && meta != nil && bundle.IsIncremental() && localBaseDir == "" {
+				// The child authenticates a base archive, not its parent's
+				// current catalog entry or the spelling of its template alias.
+				base, openErr := bundle.OpenBaseReader(ctx)
+				if openErr != nil {
+					releaseDownload()
+					return prepared, pendingCheckpointTarget(a, targetID)
+				}
+				err = remote.InspectRemoteUFFDBaseArchive(ctx, base, spec.Runtime)
+				if base.Close() != nil {
+					releaseDownload()
+					return prepared, pendingCheckpointTarget(a, targetID)
+				}
+			}
+			if err == nil {
+				break
+			}
+			if releaseDownload() != nil {
+				return prepared, pendingCheckpointTarget(a, targetID)
+			}
+		}
+		if !fresh || ctx.Err() != nil {
+			return prepared, pendingCheckpointTarget(a, targetID)
+		}
+		if meta != nil && (errors.Is(err, checkpointstore.ErrRangeCompanion) || bundle != nil && missingRangeCompanion(err)) {
+			meta = nil
+			continue
+		}
+		if errors.Is(err, worker.ErrResourceUnavailable) {
+			return prepared, refused("node_capacity")
+		}
+		if bundle != nil {
+			return prepared, refused("checkpoint_incompatible")
 		}
 		return prepared, checkpointFailure(err)
-	}
-	if downloadClaim != nil {
-		_ = downloadClaim.Commit(reserveBytes, downloadInodes)
-	}
-	downloadReleased := false
-	releaseDownload := func() {
-		if downloadReleased {
-			return
-		}
-		downloadReleased = true
-		closeErr := bundle.Close()
-		_ = os.Remove(downloadDir)
-		if downloadClaim != nil {
-			if _, statErr := os.Lstat(downloadDir); closeErr == nil && os.IsNotExist(statErr) {
-				_ = downloadClaim.Release()
-			} else {
-				_ = downloadClaim.MarkUnknown("checkpoint-download-close-failed")
-			}
-		}
 	}
 	defer func() {
 		if prepared.release == nil {
 			releaseDownload()
 		}
 	}()
-	if !a.allowsGuestPorts(checkpointGuestPorts(bundle.Spec.Version, bundle.Spec.GuestPorts)) {
-		return prepared, refused("checkpoint_incompatible")
-	}
-	reader, err := bundle.OpenReader(ctx)
-	if err != nil {
-		return prepared, checkpointFailure(err)
-	}
-	// Inspect the descriptor only; native import validates all sparse members.
-	var graph worker.CheckpointGraph
-	var inspectErr error
-	cold, _ := backend.(coldCheckpointBackend)
-	if fidelity == checkpointstore.FidelityRootfs {
-		graph, inspectErr = cold.InspectRootfsCheckpointArchive(ctx, spec.SourceID, spec.TemplateID, reader, spec.Runtime)
-	} else {
-		graph, inspectErr = a.inspectCheckpointArchiveForTemplate(ctx, backend, selectedTemplate, reader, spec.Runtime)
-	}
-	if reader.Close() != nil {
-		return prepared, pendingCheckpointTarget(a, targetID)
-	}
-	if inspectErr != nil {
+	head, ok := graph.Head()
+	if !ok || (head.Scope == worker.CheckpointScopeRemoteUFFD) != (meta != nil) || !a.allowsGuestPorts(checkpointGuestPorts(bundle.Spec.Version, bundle.Spec.GuestPorts)) {
 		return prepared, refused("checkpoint_incompatible")
 	}
 	fence, err := worker.NewCheckpointImportFence(artifactID, a.resources.Identity(), a.templateHome(selectedTemplate), descriptor.ArchiveSHA256, graph)
@@ -896,8 +997,8 @@ func (a *Agent) finishCheckpointImport(ctx context.Context, record checkpointImp
 	if a.selfFenced.Load() {
 		return ErrClosed
 	}
-	if record.RestoreRequest.RestoreFidelity != "" {
-		return tx.Commit() // Lower tiers are not publishable full captures.
+	if record.RestoreRequest.RestoreFidelity != "" || record.isRemoteUFFD() {
+		return tx.Commit() // Only self-contained memory captures can be republished.
 	}
 	head, ok := record.Graph.Head()
 	if !ok {

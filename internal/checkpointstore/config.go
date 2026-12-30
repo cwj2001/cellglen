@@ -217,9 +217,19 @@ type endpointTransport struct {
 	host   string
 }
 
+// minio-go v7.0.90 has no If-Match field on RemoveObjectOptions. Carry the
+// observed version only to the collector's DELETE on the pinned transport.
+type gcDeleteETag struct{}
+
 func (t endpointTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.URL.Scheme != t.scheme || req.URL.Host != t.host || req.URL.User != nil || (req.Host != "" && req.Host != t.host) {
 		return nil, ErrUnavailable
+	}
+	if req.Method == http.MethodDelete {
+		if etag, ok := req.Context().Value(gcDeleteETag{}).(string); ok {
+			req = req.Clone(req.Context())
+			req.Header.Set("If-Match", `"`+etag+`"`)
+		}
 	}
 	return t.base.RoundTrip(req)
 }

@@ -41,7 +41,7 @@ type DiffArchiveWriter struct {
 
 // NewDiffArchiveWriterWithWorkers selects compression as in Config.ParallelZstdWorkers.
 func NewDiffArchiveWriterWithWorkers(out io.Writer, descriptor []byte, memberCount, workers int) (*DiffArchiveWriter, error) {
-	return newArchiveWriter(out, descriptor, memberCount, ArchiveMagicDiff, workers)
+	return NewArchiveWriterWithWorkers(out, descriptor, memberCount, ArchiveMagicDiff, workers)
 }
 
 func resolveArchiveZstdWorkers(configured int) (int, error) {
@@ -58,7 +58,11 @@ func resolveArchiveZstdWorkers(configured int) (int, error) {
 	return min(procs, 8), nil
 }
 
-func newArchiveWriter(out io.Writer, descriptor []byte, count int, magic string, configured int) (*DiffArchiveWriter, error) {
+// NewArchiveWriterWithWorkers writes either sparse archive format.
+func NewArchiveWriterWithWorkers(out io.Writer, descriptor []byte, count int, magic string, configured int) (*DiffArchiveWriter, error) {
+	if magic != ArchiveMagicFull && magic != ArchiveMagicDiff {
+		return nil, ErrInvalid
+	}
 	workers, err := resolveArchiveZstdWorkers(configured)
 	if err != nil {
 		return nil, err
@@ -123,17 +127,34 @@ func (w *DiffArchiveWriter) BeginMember(name string, logicalSize int64, mode uin
 }
 
 func (w *DiffArchiveWriter) WriteExtent(offset int64, data []byte) error {
+	if err := w.beginExtent(offset, int64(len(data))); err != nil {
+		return err
+	}
+	_, w.err = w.stream.Write(data)
+	return w.err
+}
+
+// WriteExtentFrom reads exactly length bytes from r for a single extent.
+func (w *DiffArchiveWriter) WriteExtentFrom(offset, length int64, r io.Reader) error {
+	if err := w.beginExtent(offset, length); err != nil {
+		return err
+	}
+	_, w.err = io.CopyN(w.stream, r, length)
+	if w.err == io.EOF {
+		w.err = io.ErrUnexpectedEOF
+	}
+	return w.err
+}
+
+func (w *DiffArchiveWriter) beginExtent(offset, length int64) error {
 	if err := w.writable(); err != nil {
 		return err
 	}
-	if offset < 0 || !validArchiveExtent(uint64(offset), uint64(len(data)), w.end, w.size) {
+	if offset < 0 || length < 0 || !validArchiveExtent(uint64(offset), uint64(length), w.end, w.size) {
 		return w.fail("invalid archive extent")
 	}
-	w.writePair(uint64(offset), uint64(len(data)))
-	if w.err == nil {
-		_, w.err = w.stream.Write(data)
-	}
-	w.end = uint64(offset) + uint64(len(data))
+	w.writePair(uint64(offset), uint64(length))
+	w.end = uint64(offset) + uint64(length)
 	return w.err
 }
 
@@ -212,7 +233,7 @@ func (s *Store) WriteFullArchive(ctx context.Context, out io.Writer, descriptor 
 
 // WriteFullArchiveWithWorkers selects compression as in Config.ParallelZstdWorkers.
 func WriteFullArchiveWithWorkers(ctx context.Context, out io.Writer, descriptor []byte, members []ArchiveSourceMember, workers int) error {
-	w, err := newArchiveWriter(out, descriptor, len(members), ArchiveMagicFull, workers)
+	w, err := NewArchiveWriterWithWorkers(out, descriptor, len(members), ArchiveMagicFull, workers)
 	if err != nil {
 		return err
 	}

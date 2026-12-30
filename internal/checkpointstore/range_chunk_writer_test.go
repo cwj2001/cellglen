@@ -205,6 +205,9 @@ func TestStorePutRangeChunkFileValidation(t *testing.T) {
 	if err := s.PutRangeChunkFile(ctx, archive, file, RangeChunkFooterSize, sha); err != nil {
 		t.Fatalf("verify existing object without upload client: %v", err)
 	}
+	if err := s.PutRangeChunkFile(ctx, archive, file, RangeChunkFooterSize, archive); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("wrong stored digest without upload client: %v", err)
+	}
 	if err := s.PutRangeChunkFile(ctx, digest(nil), file, RangeChunkFooterSize, sha); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing object: %v", err)
 	}

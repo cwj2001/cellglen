@@ -16,6 +16,9 @@ import (
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 )
 
+// CheckpointScopeRemoteUFFD identifies a checkpoint that requires remote RAM.
+const CheckpointScopeRemoteUFFD = "remote_uffd"
+
 // CheckpointMember is one immutable capture in a checkpoint graph.
 type CheckpointMember struct {
 	ID       string `json:"id"`
