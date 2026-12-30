@@ -36,8 +36,8 @@ type TemplatePullResponse struct {
 }
 
 type ociMetadata interface {
-	LookupOCIRef(context.Context, string, string, string) (string, string, error)
-	UpsertOCIRef(context.Context, string, string, string, string, string) error
+	LookupOCIRef(context.Context, string, string, string) (digest, templateID, buildID string, err error)
+	UpsertOCIRef(ctx context.Context, image, arch, geometry, digest, templateID, buildID string) error
 	UpsertTemplateAlias(context.Context, string, string) error
 	WithOCIImportLock(context.Context, string, func() error) error
 }
@@ -47,15 +47,7 @@ type ociLookup struct {
 	key   templatebuild.OCITemplateKey
 }
 
-const (
-	ociRefTTL            = 5 * time.Second
-	ociResolutionTimeout = 5 * time.Second
-)
-
-type ociRefEntry struct {
-	digest   string
-	observed time.Time
-}
+const ociResolutionTimeout = 5 * time.Second
 
 func (s *sandboxGateway) ociNow() time.Time {
 	if cfg := s.cfg.TemplateBuild; cfg != nil && cfg.Clock != nil {
@@ -111,106 +103,28 @@ func (s *sandboxGateway) imageLookup(ctx context.Context, req TemplatePullReques
 	return ociLookup{image, profile.ImageKey(spec, digest)}, nil
 }
 
-// A tag is never resolved on the create hot path. The durable mapping is a
-// hint only: its computed key and current managed publication must both match.
-func (s *sandboxGateway) cachedImage(ctx context.Context, ref ociLookup) (templatebuild.BuildRecord, error) {
-	key := ref.key
-	if key.ManifestDigest != "" {
-		// A platform manifest is already its own cache key. An index pin
-		// instead needs the same verified child mapping as a tag.
-		rec, err := s.cachedImageBuild(ctx, key, "")
-		if !errors.Is(err, templatebuild.ErrNotFound) {
-			return rec, err
-		}
-	}
-	observed := s.ociNow()
-	s.managedNamesMu.RLock()
-	cached := s.ociRefsCache[ref]
-	s.managedNamesMu.RUnlock()
-	if cached.digest != "" && observed.Before(cached.observed.Add(ociRefTTL)) {
-		key.ManifestDigest = cached.digest
-		return s.cachedImageBuild(ctx, key, "")
-	}
-	metadata, ok := s.templateMetadata.(ociMetadata)
-	if !ok {
-		return templatebuild.BuildRecord{}, templatebuild.ErrNotFound
-	}
-	digest, mapped, err := metadata.LookupOCIRef(ctx, ref.image, key.Arch, key.GeometryKey())
-	if err != nil {
-		return templatebuild.BuildRecord{}, err
-	}
-	key.ManifestDigest = digest
-	rec, err := s.cachedImageBuild(ctx, key, mapped)
-	if err == nil {
-		s.cacheImageRef(ref, digest, observed)
-	}
-	return rec, err
-}
-
-func (s *sandboxGateway) cachedImageBuild(ctx context.Context, key templatebuild.OCITemplateKey, mapped string) (templatebuild.BuildRecord, error) {
-	id, err := templatebuild.ComputeOCITemplateID(key)
-	if err != nil || mapped != "" && mapped != id {
-		return templatebuild.BuildRecord{}, templatebuild.ErrConflict
-	}
-	rec, err := s.lookupManagedTemplate(ctx, id)
-	if err != nil {
-		return templatebuild.BuildRecord{}, err
-	}
-	if !matchesImageBuild(rec, id, key) {
-		return templatebuild.BuildRecord{}, templatebuild.ErrConflict
-	}
-	return rec, nil
-}
-
-func matchesImageBuild(rec templatebuild.BuildRecord, id string, k templatebuild.OCITemplateKey) bool {
-	p := rec.Spec
-	return p.TemplateID == id && p.Alias == id && p.CPUCount == k.CPUCount && p.MemoryMB == k.MemoryMB && p.DiskSizeMB == k.DiskSizeMB &&
-		strings.HasSuffix(p.BaseImage, "@"+k.ManifestDigest) && p.Preset == "" && p.Dockerfile == "" && len(p.BuildArgs) == 0 && !p.WithS3FS &&
-		p.StartCmd == "" && p.ReadyCmd == ""
-}
-
-func (s *sandboxGateway) cacheImageRef(ref ociLookup, digest string, observed time.Time) {
-	if !s.cacheTemplates || ref.key.ManifestDigest == digest {
-		return
-	}
-	s.managedNamesMu.Lock()
-	defer s.managedNamesMu.Unlock()
-	if s.ociRefsCache == nil {
-		s.ociRefsCache = make(map[ociLookup]ociRefEntry)
-	}
-	// A slow read must not overwrite or extend the lifetime of a newer pull.
-	if !observed.Before(s.ociRefsCache[ref].observed) {
-		s.ociRefsCache[ref] = ociRefEntry{digest: digest, observed: observed}
-	}
-}
-
 // Explicit pulls refresh mutable tags. Automatic imports recheck after both
 // the process-local and database gates, so concurrent replicas resolve once.
-func (s *sandboxGateway) importImage(ctx context.Context, ref ociLookup, refresh bool) (templatebuild.BuildRecord, error) {
+func (s *sandboxGateway) importImage(ctx context.Context, ref ociLookup, refresh bool) (cachedTemplate, error) {
 	metadata, ok := s.templateMetadata.(ociMetadata)
 	if !ok || s.templateBuilds == nil {
-		return templatebuild.BuildRecord{}, templatebuild.ErrDisabled
+		return cachedTemplate{}, templatebuild.ErrDisabled
 	}
-	groupKey := ref.image + "|" + ref.key.Arch + "|" + ref.key.GeometryKey()
+	groupKey := ociLookupGroupKey(ref)
 	flight := groupKey
 	if refresh {
 		flight = "pull|" + groupKey
 	}
 	result := s.ociImportGroup.DoChan(flight, func() (any, error) {
-		// A cancelled waiter cannot cancel a different caller's reservation.
-		parent := s.wakeBaseCtx
-		if parent == nil {
-			parent = context.WithoutCancel(ctx)
-		}
-		work, cancel := context.WithTimeout(parent, 30*time.Second)
+		work, cancel := s.ociWorkContext(ctx, 30*time.Second)
 		defer cancel()
-		var rec templatebuild.BuildRecord
+		var rec cachedTemplate
 		resolve := func() error {
 			var err error
 			if !refresh || ref.key.ManifestDigest != "" {
-				rec, err = s.cachedImage(work, ref)
-				if err == nil && refresh && rec.Status != templatebuild.StatusBuilding {
-					return rec.PublicationError()
+				rec, err = s.cachedImageFresh(work, ref)
+				if err == nil && refresh && rec.status != templatebuild.StatusBuilding {
+					return rec.publicationError()
 				}
 				if !errors.Is(err, templatebuild.ErrNotFound) {
 					return err
@@ -229,16 +143,16 @@ func (s *sandboxGateway) importImage(ctx context.Context, ref ociLookup, refresh
 	})
 	select {
 	case <-ctx.Done():
-		return templatebuild.BuildRecord{}, ctx.Err()
+		return cachedTemplate{}, ctx.Err()
 	case r := <-result:
 		if r.Err != nil {
-			return templatebuild.BuildRecord{}, r.Err
+			return cachedTemplate{}, r.Err
 		}
-		return r.Val.(templatebuild.BuildRecord), nil
+		return r.Val.(cachedTemplate), nil
 	}
 }
 
-func (s *sandboxGateway) pullImage(ctx context.Context, metadata ociMetadata, ref ociLookup) (templatebuild.BuildRecord, error) {
+func (s *sandboxGateway) pullImage(ctx context.Context, metadata ociMetadata, ref ociLookup) (cachedTemplate, error) {
 	key, pinned := ref.key, ref.image
 	var err error
 	resolver := s.cfg.OCIImageResolver
@@ -256,7 +170,7 @@ func (s *sandboxGateway) pullImage(ctx context.Context, metadata ociMetadata, re
 		registry = false
 	}
 	if (registry || key.Recipe != "") && key.Arch != "amd64" {
-		return templatebuild.BuildRecord{}, fmt.Errorf("%w: OCI registry resolution currently supports linux/amd64 only", templatebuild.ErrInvalidSpec)
+		return cachedTemplate{}, fmt.Errorf("%w: OCI registry resolution currently supports linux/amd64 only", templatebuild.ErrInvalidSpec)
 	}
 	if key.ManifestDigest == "" || registry {
 		// Bound registry I/O separately from waiting for the advisory lock
@@ -268,42 +182,74 @@ func (s *sandboxGateway) pullImage(ctx context.Context, metadata ociMetadata, re
 		}
 		cancel()
 		if err != nil {
-			return templatebuild.BuildRecord{}, err
+			return cachedTemplate{}, err
 		}
 		pinned, err = templatebuild.NormalizeOCIImage(pinned)
 		if err != nil || !strings.HasSuffix(pinned, "@"+key.ManifestDigest) {
-			return templatebuild.BuildRecord{}, templatebuild.ErrInvalidSpec
+			return cachedTemplate{}, templatebuild.ErrInvalidSpec
 		}
 	}
 	id, err := templatebuild.ComputeOCITemplateID(key)
 	if err != nil {
-		return templatebuild.BuildRecord{}, err
+		return cachedTemplate{}, err
 	}
-	rec, err := s.templateMetadata.LookupTemplate(ctx, id)
+	c, err := s.lookupCachedTemplateFresh(ctx, id)
 	if errors.Is(err, templatebuild.ErrNotFound) {
 		if s.staticTemplateName(id) {
-			return templatebuild.BuildRecord{}, templatebuild.ErrConflict
+			return cachedTemplate{}, templatebuild.ErrConflict
 		}
+		var rec templatebuild.BuildRecord
 		rec, err = s.templateBuilds.StartBuild(ctx, templatebuild.BuildSpec{TemplateID: id, Alias: id, BaseImage: pinned, CPUCount: key.CPUCount, MemoryMB: key.MemoryMB, DiskSizeMB: key.DiskSizeMB})
-		if errors.Is(err, templatebuild.ErrConflict) {
+		if err == nil {
+			c = *newCachedTemplate(rec)
+		} else if errors.Is(err, templatebuild.ErrConflict) {
 			// Different tags, or two digest pulls, converged on one primary key.
-			rec, err = s.templateMetadata.LookupTemplate(ctx, id)
+			c, err = s.lookupCachedTemplateFresh(ctx, id)
 		}
 	}
 	if err != nil {
-		return templatebuild.BuildRecord{}, err
+		return cachedTemplate{}, err
 	}
-	if !matchesImageBuild(rec, id, key) {
-		return templatebuild.BuildRecord{}, templatebuild.ErrConflict
+	if !c.matchesOCI(id, key) {
+		return cachedTemplate{}, templatebuild.ErrConflict
 	}
-	if rec.Status != templatebuild.StatusBuilding && rec.Status != templatebuild.StatusReady {
-		return templatebuild.BuildRecord{}, rec.PublicationError()
+	if c.status != templatebuild.StatusBuilding && c.status != templatebuild.StatusReady {
+		return cachedTemplate{}, c.publicationError()
 	}
-	if err := metadata.UpsertOCIRef(ctx, ref.image, key.Arch, key.GeometryKey(), key.ManifestDigest, id); err != nil {
-		return templatebuild.BuildRecord{}, err
+
+	// Fence both sides of the SQL write. Overlapping writers cannot infer
+	// commit order from the order in which their calls returned.
+	s.managedNamesMu.Lock()
+	if s.ociPullActive == nil {
+		s.ociPullActive = make(map[ociLookup]int)
 	}
-	s.cacheImageRef(ref, key.ManifestDigest, s.ociNow())
-	return rec, nil
+	s.ociPullActive[ref]++
+	s.ociRefsGen++
+	entryGen := s.ociRefsGen
+	s.managedNamesMu.Unlock()
+
+	err = metadata.UpsertOCIRef(ctx, ref.image, key.Arch, key.GeometryKey(), key.ManifestDigest, id, c.buildID)
+
+	s.managedNamesMu.Lock()
+	s.ociPullActive[ref]--
+	if s.ociPullActive[ref] == 0 {
+		delete(s.ociPullActive, ref)
+	}
+	s.ociRefsGen++
+	if err != nil || s.ociPullActive[ref] != 0 || s.ociRefsGen != entryGen+1 {
+		s.deleteOCIRefLocked(ref)
+	} else if s.cacheTemplates && ref.key.ManifestDigest != key.ManifestDigest {
+		s.ociRefSeq++
+		s.putOCIRefLocked(ref, ociRefEntry{
+			digest: key.ManifestDigest, templateID: id, buildID: c.buildID, observed: s.ociNow(), seq: s.ociRefSeq,
+		})
+	}
+	s.managedNamesMu.Unlock()
+	s.ociRefLookupGroup.Forget(ociLookupGroupKey(ref))
+	if err != nil {
+		return cachedTemplate{}, err
+	}
+	return c, nil
 }
 
 func (s *sandboxGateway) templatePull(w http.ResponseWriter, r *http.Request) {
@@ -336,23 +282,26 @@ func (s *sandboxGateway) templatePull(w http.ResponseWriter, r *http.Request) {
 		templateBuildError(w, err)
 		return
 	}
-	if req.Alias != "" && req.Alias != rec.Spec.TemplateID {
-		if err := s.templateMetadata.(ociMetadata).UpsertTemplateAlias(r.Context(), req.Alias, rec.Spec.TemplateID); err != nil {
+	if req.Alias != "" && req.Alias != rec.templateID {
+		if err := s.templateMetadata.(ociMetadata).UpsertTemplateAlias(r.Context(), req.Alias, rec.templateID); err != nil {
 			templateBuildError(w, err)
 			return
 		}
 		s.managedNamesMu.Lock()
 		s.managedNamesSeq++
+		s.markManagedNameLocked(req.Alias)
 		delete(s.managedNames, req.Alias)
 		s.managedNamesMu.Unlock()
 	}
-	_, digest, _ := strings.Cut(rec.Spec.BaseImage, "@")
-	ready := rec.Status == templatebuild.StatusReady
+	ready := rec.status == templatebuild.StatusReady
 	code := http.StatusAccepted
 	if ready {
 		code = http.StatusOK
 	}
-	writeJSON(w, code, TemplatePullResponse{TemplateID: rec.Spec.TemplateID, Alias: req.Alias, Image: ref.image, ManifestDigest: digest, BuildID: rec.BuildID, Status: rec.Status, CacheHit: ready, ManifestSHA256: rec.ManifestSHA256, CreatedAt: rec.CreatedAt})
+	writeJSON(w, code, TemplatePullResponse{
+		TemplateID: rec.templateID, Alias: req.Alias, Image: ref.image, ManifestDigest: rec.baseDigest,
+		BuildID: rec.buildID, Status: rec.status, CacheHit: ready, ManifestSHA256: rec.manifestSHA256, CreatedAt: rec.createdAt,
+	})
 }
 
 func (s *sandboxGateway) staticTemplateName(name string) bool {
@@ -390,7 +339,7 @@ func (s *sandboxGateway) resolveCreateImage(w http.ResponseWriter, ctx context.C
 	rec, err := s.cachedImage(ctx, ref)
 	// A cache hit can create a running parent synchronously. Never start or
 	// join an asynchronous import when the response must include a grant.
-	if request.SpawnCapability != nil && request.AutoImport && (errors.Is(err, templatebuild.ErrNotFound) || err == nil && rec.Status == templatebuild.StatusBuilding) {
+	if request.SpawnCapability != nil && request.AutoImport && (errors.Is(err, templatebuild.ErrNotFound) || err == nil && rec.status == templatebuild.StatusBuilding) {
 		reject(w, http.StatusBadRequest, "spawnCapability requires a ready image")
 		return templatebuild.BuildRecord{}, false
 	}
@@ -398,16 +347,16 @@ func (s *sandboxGateway) resolveCreateImage(w http.ResponseWriter, ctx context.C
 		rec, err = s.importImage(ctx, ref, false)
 	}
 	switch {
-	case errors.Is(err, templatebuild.ErrNotFound), err == nil && rec.Status == templatebuild.StatusError:
+	case errors.Is(err, templatebuild.ErrNotFound), err == nil && rec.status == templatebuild.StatusError:
 		writeJSON(w, http.StatusNotFound, map[string]any{"error_code": "image_not_cached", "message": "image is not cached", "hint": "run 'cellglen template pull " + ref.image + "' or set autoImport: true"})
 	case err != nil:
 		templateBuildError(w, err)
-	case rec.Status == templatebuild.StatusBuilding && !request.AutoImport:
-		writeJSON(w, http.StatusConflict, map[string]any{"error_code": "image_import_in_progress", "message": "image import in progress", "templateID": rec.Spec.TemplateID, "buildID": rec.BuildID, "hint": "retry after build completes or pass autoImport: true"})
-	case rec.Status == templatebuild.StatusReady || rec.Status == templatebuild.StatusBuilding:
-		return rec, true
+	case rec.status == templatebuild.StatusBuilding && !request.AutoImport:
+		writeJSON(w, http.StatusConflict, map[string]any{"error_code": "image_import_in_progress", "message": "image import in progress", "templateID": rec.templateID, "buildID": rec.buildID, "hint": "retry after build completes or pass autoImport: true"})
+	case rec.status == templatebuild.StatusReady || rec.status == templatebuild.StatusBuilding:
+		return rec.record(), true
 	default:
-		templateBuildError(w, rec.PublicationError())
+		templateBuildError(w, rec.publicationError())
 	}
 	return templatebuild.BuildRecord{}, false
 }

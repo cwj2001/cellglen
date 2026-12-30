@@ -19,14 +19,14 @@ func syncRequest(rec templatebuild.BuildRecord) *nodeagent.TemplateSyncRequest {
 }
 
 func (s *sandboxGateway) readyPublication(ctx context.Context, id, manifest string) (templatebuild.BuildRecord, error) {
-	rec, err := s.lookupManagedTemplate(ctx, id)
+	c, err := s.lookupCachedTemplate(ctx, id, "")
 	if err != nil {
-		return rec, err
+		return templatebuild.BuildRecord{}, err
 	}
-	if rec.Spec.TemplateID != id || rec.Status != templatebuild.StatusReady || rec.ManifestSHA256 != manifest || manifest == "" || rec.BundleSHA256 == "" || rec.BuildID == "" {
-		return rec, templatebuild.ErrNotReady
+	if c.templateID != id || c.status != templatebuild.StatusReady || c.manifestSHA256 != manifest || manifest == "" || c.bundleSHA256 == "" || c.buildID == "" {
+		return c.record(), templatebuild.ErrNotReady
 	}
-	return rec, nil
+	return c.record(), nil
 }
 
 // Node-owned downloads need the same deletion replay evidence as eager sync.
@@ -34,23 +34,28 @@ func (s *sandboxGateway) recordLazyInstall(ctx context.Context, n *executionNode
 	if _, ok := n.service.(nodeagent.TemplateSyncService); !ok {
 		return templatebuild.ErrNotReady
 	}
-	if metadata, ok := s.templateMetadata.(templateNodeWorkStore); ok {
-		err := metadata.RecordTemplateInstall(ctx, rec, n.config.ID)
-		if !errors.Is(err, templatebuild.ErrConflict) || rec.Status != templatebuild.StatusBuilding || rec.ManifestSHA256 != "" {
-			return err
-		}
+	metadata, ok := s.templateMetadata.(templateNodeWorkStore)
+	if !ok {
+		return nil
+	}
+	err := metadata.RecordTemplateInstall(ctx, rec, n.config.ID)
+	if errors.Is(err, templatebuild.ErrConflict) && rec.Status == templatebuild.StatusBuilding && rec.ManifestSHA256 == "" {
 		// Publication can win between queue selection and recording delivery.
 		// Reprove only that exact generation, never today's tag or a rebuild.
-		current, err := s.templateMetadata.LookupTemplate(ctx, rec.Spec.TemplateID)
-		if err != nil {
-			return err
+		current, lookupErr := s.templateMetadata.LookupTemplate(ctx, rec.Spec.TemplateID)
+		if lookupErr != nil {
+			return lookupErr
 		}
 		if current.Status != templatebuild.StatusReady || current.Spec.TemplateID != rec.Spec.TemplateID || current.BuildID != rec.BuildID {
 			return templatebuild.ErrConflict
 		}
-		return metadata.RecordTemplateInstall(ctx, current, n.config.ID)
+		rec = current
+		err = metadata.RecordTemplateInstall(ctx, rec, n.config.ID)
 	}
-	return nil
+	if errors.Is(err, templatebuild.ErrConflict) && rec.Status == templatebuild.StatusReady && rec.ManifestSHA256 != "" {
+		s.invalidateManagedTemplate(rec.Spec.TemplateID, rec.ManifestSHA256, rec.BuildID)
+	}
+	return err
 }
 
 // Select on the build's geometry, never the profile of an unrelated warm

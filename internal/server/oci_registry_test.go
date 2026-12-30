@@ -37,8 +37,8 @@ func TestOCIIndexPullUsesChildAndCache(t *testing.T) {
 	for _, digest := range []string{reg.IndexDigest, reg.ManifestDigest} {
 		body := fmt.Sprintf(`{"image":%q}`, reg.Image+"@"+digest)
 		hit := f.request(f.public, "POST", pull, body, nil, 200)
-		if hit["buildID"] != first["buildID"] || hit["cacheHit"] != true {
-			t.Fatalf("pinned cache hit: %v", hit)
+		if hit["buildID"] != first["buildID"] || hit["cacheHit"] != true || hit["manifestDigest"] != reg.ManifestDigest {
+			t.Fatalf("pinned cache hit for %s: %v", digest, hit)
 		}
 		got := f.request(f.public, "POST", "/v2/sandboxes", body, nil, 201)
 		if got["templateID"] != first["templateID"] {
@@ -152,10 +152,30 @@ func TestOCIRejectsForeignArchitectureAndApplicationBuilds(t *testing.T) {
 	}
 	key := templatebuild.OCITemplateKey{ManifestDigest: "sha256:" + strings.Repeat("1", 64), CPUCount: 1, MemoryMB: 128, DiskSizeMB: 1024}
 	spec := templatebuild.BuildSpec{TemplateID: "app", Alias: "app", BaseImage: "app@" + key.ManifestDigest, CPUCount: 1, MemoryMB: 128, DiskSizeMB: 1024}
-	for _, cmds := range [][2]string{{"", ""}, {"start", ""}, {"", "ready"}} {
-		spec.StartCmd, spec.ReadyCmd = cmds[0], cmds[1]
-		if matchesImageBuild(templatebuild.BuildRecord{Spec: spec}, "app", key) != (cmds == [2]string{}) {
-			t.Errorf("wrong cache eligibility for commands %q", cmds)
-		}
+	if c := newCachedTemplate(templatebuild.BuildRecord{Spec: spec}); !c.matchesOCI("app", key) {
+		t.Fatal("plain pinned image was not reusable")
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*templatebuild.BuildSpec)
+	}{
+		{"preset", func(s *templatebuild.BuildSpec) { s.Preset = "base" }},
+		{"dockerfile", func(s *templatebuild.BuildSpec) { s.Dockerfile = "FROM scratch" }},
+		{"build args", func(s *templatebuild.BuildSpec) { s.BuildArgs = map[string]string{"A": "value"} }},
+		{"s3fs", func(s *templatebuild.BuildSpec) { s.WithS3FS = true }},
+		{"start command", func(s *templatebuild.BuildSpec) { s.StartCmd = "start" }},
+		{"ready command", func(s *templatebuild.BuildSpec) { s.ReadyCmd = "ready" }},
+		{"invalid digest", func(s *templatebuild.BuildSpec) { s.BaseImage = "app@sha256:short" }},
+		{"unpinned image", func(s *templatebuild.BuildSpec) { s.BaseImage = "app:latest" }},
+		{"different alias", func(s *templatebuild.BuildSpec) { s.Alias = "other" }},
+		{"different geometry", func(s *templatebuild.BuildSpec) { s.MemoryMB++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := spec
+			tc.change(&changed)
+			if newCachedTemplate(templatebuild.BuildRecord{Spec: changed}).matchesOCI("app", key) {
+				t.Fatal("incompatible build was reusable")
+			}
+		})
 	}
 }

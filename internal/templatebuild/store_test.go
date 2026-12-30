@@ -241,13 +241,14 @@ func TestLocalArtifactStoreRejectsMismatchedStoredManifest(t *testing.T) {
 }
 
 type fixtureArtifactS3 struct {
-	mu           sync.Mutex
-	objects      map[string][]byte
-	puts         []string
-	deletes      []string
-	lists        int
-	manifestFail bool
-	redirect     string
+	mu             sync.Mutex
+	objects        map[string][]byte
+	puts           []string
+	deletes        []string
+	lists          int
+	logPutRequests int
+	manifestFail   bool
+	redirect       string
 }
 
 const fixtureArtifactBucket = "template-test-bucket"
@@ -284,11 +285,20 @@ func (s *fixtureArtifactS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", `"fixture-etag"`)
 	switch r.Method {
 	case http.MethodPut:
-		if r.Header.Get("If-None-Match") != "*" {
+		name := filepath.Base(key)
+		if name == buildLogsLiveObject || name == buildLogsFinalObject {
+			s.logPutRequests++
+			if r.Header.Get("Content-Type") != "application/json" {
+				fixtureArtifactS3Error(w, 400, "InvalidRequest")
+				return
+			}
+		}
+		conditional := r.Header.Get("If-None-Match") == "*"
+		if !conditional && name != buildLogsLiveObject {
 			fixtureArtifactS3Error(w, 400, "MissingConditional")
 			return
 		}
-		if exists {
+		if exists && conditional {
 			fixtureArtifactS3Error(w, 412, "PreconditionFailed")
 			return
 		}
@@ -296,9 +306,13 @@ func (s *fixtureArtifactS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fixtureArtifactS3Error(w, 503, "ServiceUnavailable")
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxStoredBuildLogsBytes+1))
 		if err != nil {
 			fixtureArtifactS3Error(w, 400, "IncompleteBody")
+			return
+		}
+		if len(body) > maxStoredBuildLogsBytes {
+			fixtureArtifactS3Error(w, http.StatusRequestEntityTooLarge, "EntityTooLarge")
 			return
 		}
 		s.objects[key] = body
@@ -373,6 +387,10 @@ func TestS3ArtifactStoreRoundTripAndExactBuildDelete(t *testing.T) {
 	if !reflect.DeepEqual(firstPuts, []string{key + bundleObjectName, key + bundleManifestName}) {
 		t.Fatalf("unexpected commit sequence: %v", firstPuts)
 	}
+	logs := store.(artifactLogStore)
+	live := encodeTestBuildLogs(t, m.TemplateID, m.BuildID, "running")
+	final := encodeTestBuildLogs(t, m.TemplateID, m.BuildID, "finished")
+	putTestBuildLogs(t, logs, m.TemplateID, m.BuildID, live, final)
 	neighbor := m
 	neighbor.TemplateID += "-neighbor"
 	if err := store.Publish(ctx, neighbor.TemplateID, neighbor.BuildID, neighbor, source); err != nil {
@@ -394,11 +412,12 @@ func TestS3ArtifactStoreRoundTripAndExactBuildDelete(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	assertBuildLogsBytes(t, logs, m.TemplateID, m.BuildID, nil, nil)
 	assertStoredBundle(t, store, other, archive)
 	assertStoredBundle(t, store, neighbor, archive)
 	wire.mu.Lock()
 	defer wire.mu.Unlock()
-	want := []string{key + bundleManifestName, key + bundleObjectName}
+	want := []string{key + bundleManifestName, key + bundleObjectName, key + buildLogsFinalObject, key + buildLogsLiveObject}
 	if wire.lists != 0 || !reflect.DeepEqual(wire.deletes, append(want, want...)) || string(wire.objects[key+"foreign"]) != "keep" {
 		t.Fatalf("incorrect deletion scope: %d lists, deletes=%v", wire.lists, wire.deletes)
 	}
@@ -456,7 +475,12 @@ func TestArtifactStoreBuildFailureMarker(t *testing.T) {
 			}
 			m, source, archive := fixtureBundleUpload(t)
 			failed := m.BuildID + "-failed"
-			if err := store.(artifactFailureStore).markBuildFailed(ctx, m.TemplateID, failed); err != nil {
+			logs := store.(artifactLogStore)
+			live := encodeTestBuildLogs(t, m.TemplateID, failed, "building")
+			final := encodeTestBuildLogs(t, m.TemplateID, failed, "build failed")
+			putTestBuildLogs(t, logs, m.TemplateID, failed, live, final)
+			markers := store.(artifactFailureStore)
+			if err := markers.markBuildFailed(ctx, m.TemplateID, failed); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := store.GetManifest(ctx, m.TemplateID, failed); !errors.Is(err, ErrNotFound) || !errors.Is(err, ErrBuildFailed) {
@@ -468,16 +492,41 @@ func TestArtifactStoreBuildFailureMarker(t *testing.T) {
 			if err := store.Publish(ctx, m.TemplateID, m.BuildID, m, source); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.(artifactFailureStore).markBuildFailed(ctx, m.TemplateID, m.BuildID); !errors.Is(err, ErrConflict) {
+			if err := markers.markBuildFailed(ctx, m.TemplateID, m.BuildID); !errors.Is(err, ErrConflict) {
 				t.Fatalf("failure marker can overwrite a committed archive: %v", err)
 			}
-			if err := store.Delete(ctx, m.TemplateID, failed); err != nil {
-				t.Fatal(err)
+			for range 2 {
+				if err := markers.deleteBuildFailure(ctx, m.TemplateID, failed); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if _, err := store.GetManifest(ctx, m.TemplateID, failed); !errors.Is(err, ErrNotFound) || errors.Is(err, ErrBuildFailed) {
 				t.Fatalf("deletion did not remove the failure marker: %v", err)
 			}
+			assertBuildLogsBytes(t, logs, m.TemplateID, failed, live, final)
+			if err := markers.deleteBuildFailure(ctx, m.TemplateID, m.BuildID); err != nil {
+				t.Fatal(err)
+			}
 			assertStoredBundle(t, store, m, archive)
+			if cfg.LocalDir != "" {
+				if _, err := os.Stat(filepath.Join(cfg.LocalDir, m.TemplateID, failed)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("failed build directory remains: %v", err)
+				}
+				const markerOnly = "marker-only"
+				if err := markers.markBuildFailed(ctx, markerOnly, failed); err != nil {
+					t.Fatal(err)
+				}
+				if err := markers.deleteBuildFailure(ctx, markerOnly, failed); err != nil {
+					t.Fatal(err)
+				}
+				if entries, err := os.ReadDir(filepath.Join(cfg.LocalDir, markerOnly)); err != nil || len(entries) != 0 {
+					t.Fatalf("marker cleanup should preserve an empty template parent: %v, %v", entries, err)
+				}
+			}
+			if err := store.Delete(ctx, m.TemplateID, failed); err != nil {
+				t.Fatal(err)
+			}
+			assertBuildLogsBytes(t, logs, m.TemplateID, failed, nil, nil)
 		})
 	}
 }

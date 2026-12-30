@@ -68,7 +68,7 @@ func TestReadOnlyTemplateReplicaReconcilesAbandonedBuilds(t *testing.T) {
 	if got, err := builder.LookupTemplate(ctx, abandoned.Spec.Alias); err != nil || got.Status != templatebuild.StatusError {
 		t.Fatalf("read-only controller did not persist the failure: %+v, %v", got, err)
 	}
-	if _, _, err := s.resolveTemplate(ctx, abandoned.Spec.Alias); !errors.Is(err, templatebuild.ErrNotReady) {
+	if _, _, _, err := s.resolveTemplate(ctx, abandoned.Spec.Alias); !errors.Is(err, templatebuild.ErrNotReady) {
 		t.Fatalf("failed build lost its name reservation: %v", err)
 	}
 

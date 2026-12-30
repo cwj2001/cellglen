@@ -90,6 +90,20 @@ func (s *S3ArtifactStore) markBuildFailed(ctx context.Context, templateID, build
 	return s.putManifest(ctx, templateID, buildID, data)
 }
 
+func (s *S3ArtifactStore) deleteBuildFailure(ctx context.Context, templateID, buildID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := s.GetManifest(ctx, templateID, buildID)
+	if !errors.Is(err, ErrBuildFailed) {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	return s.removeBuildObject(ctx, templateID, buildID, bundleManifestName)
+}
+
 func (s *S3ArtifactStore) putManifest(ctx context.Context, templateID, buildID string, data []byte) error {
 	opts := minio.PutObjectOptions{ContentType: "application/json", DisableMultipart: true}
 	opts.SetMatchETagExcept("*")
@@ -128,17 +142,77 @@ func (s *S3ArtifactStore) OpenBundle(ctx context.Context, templateID, buildID st
 	return r, m, nil
 }
 
-func (s *S3ArtifactStore) Delete(ctx context.Context, templateID, buildID string) error {
-	if err := checkBundleAddress(templateID, buildID); err != nil {
+func (s *S3ArtifactStore) putLiveBuildLogs(ctx context.Context, templateID, buildID string, data []byte) error {
+	return s.putBuildLogs(ctx, templateID, buildID, buildLogsLiveObject, data)
+}
+
+func (s *S3ArtifactStore) putFinalBuildLogs(ctx context.Context, templateID, buildID string, data []byte) error {
+	return s.putBuildLogs(ctx, templateID, buildID, buildLogsFinalObject, data)
+}
+
+func (s *S3ArtifactStore) putBuildLogs(ctx context.Context, templateID, buildID, name string, data []byte) error {
+	if err := checkBuildStoreAddress(ctx, templateID, buildID); err != nil {
 		return err
 	}
-	for _, name := range [...]string{bundleManifestName, bundleObjectName} {
-		err := s.client.RemoveObject(ctx, s.bucket, s.key(templateID, buildID, name), minio.RemoveObjectOptions{})
-		if err = artifactS3Error(ctx, err); err != nil && !errors.Is(err, ErrNotFound) {
+	if err := checkStoredBuildLogsSize(int64(len(data))); err != nil {
+		return err
+	}
+	opts := minio.PutObjectOptions{ContentType: "application/json", DisableMultipart: true}
+	if name == buildLogsFinalObject {
+		opts.SetMatchETagExcept("*")
+	}
+	_, err := s.client.PutObject(ctx, s.bucket, s.key(templateID, buildID, name), bytes.NewReader(data), int64(len(data)), opts)
+	return artifactS3Error(ctx, err)
+}
+
+func (s *S3ArtifactStore) getLiveBuildLogs(ctx context.Context, templateID, buildID string) ([]byte, error) {
+	return s.getBuildLogs(ctx, templateID, buildID, buildLogsLiveObject)
+}
+
+func (s *S3ArtifactStore) getFinalBuildLogs(ctx context.Context, templateID, buildID string) ([]byte, error) {
+	return s.getBuildLogs(ctx, templateID, buildID, buildLogsFinalObject)
+}
+
+func (s *S3ArtifactStore) getBuildLogs(ctx context.Context, templateID, buildID, name string) ([]byte, error) {
+	if err := checkBuildStoreAddress(ctx, templateID, buildID); err != nil {
+		return nil, err
+	}
+	r, info, _, err := (minio.Core{Client: s.client}).GetObject(ctx, s.bucket, s.key(templateID, buildID, name), minio.GetObjectOptions{})
+	if err != nil {
+		return nil, artifactS3Error(ctx, err)
+	}
+	defer r.Close()
+	return readBuildLogsData(ctx, r, info.Size)
+}
+
+func (s *S3ArtifactStore) deleteBuildLogs(ctx context.Context, templateID, buildID string) error {
+	if err := checkBuildStoreAddress(ctx, templateID, buildID); err != nil {
+		return err
+	}
+	return errors.Join(
+		s.removeBuildObject(ctx, templateID, buildID, buildLogsFinalObject),
+		s.removeBuildObject(ctx, templateID, buildID, buildLogsLiveObject),
+	)
+}
+
+func (s *S3ArtifactStore) Delete(ctx context.Context, templateID, buildID string) error {
+	if err := checkBuildStoreAddress(ctx, templateID, buildID); err != nil {
+		return err
+	}
+	for _, name := range [...]string{bundleManifestName, bundleObjectName, buildLogsFinalObject, buildLogsLiveObject} {
+		if err := s.removeBuildObject(ctx, templateID, buildID, name); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *S3ArtifactStore) removeBuildObject(ctx context.Context, templateID, buildID, name string) error {
+	err := artifactS3Error(ctx, s.client.RemoveObject(ctx, s.bucket, s.key(templateID, buildID, name), minio.RemoveObjectOptions{}))
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
 }
 
 func artifactS3Error(ctx context.Context, err error) error {

@@ -2,6 +2,8 @@ package server
 
 import (
 	"bytes"
+	"cmp"
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -55,33 +57,42 @@ type sandboxGateway struct {
 	checkpoints      *checkpointstore.Store
 	templateBuilds   *templatebuild.Manager
 	templateMetadata templatebuild.MetadataReader
-	managedNamesMu   sync.RWMutex
-	managedNamesSeq  uint64
-	managedNames     map[string]*templatebuild.BuildRecord
-	ociRefsCache     map[ociLookup]ociRefEntry // guarded by managedNamesMu
-	ociImportGroup   singleflight.Group
-	cacheTemplates   bool
-	bindings         map[string]core.Storage
-	secrets          *secretVault
-	apiKeyHash       [32]byte
-	prevAPIKeyHash   [32]byte
-	hasPrevAPIKey    bool
-	spawnKeys        *spawnCapabilityKeys
-	spawnQuota       SpawnQuotaStore
-	wakeGroup        singleflight.Group
-	wakeBaseCtx      context.Context // server lifecycle, including wake operations and reloads
-	prewarms         prewarmTracker
-	writeGuard       controllerWriteGuard
-	metadataGuard    controllerWriteGuard
-	day2             *Day2OpsHandler
-	retryBudget      RetryBudget
-	creating         atomic.Int64
-	idempotency      idempotencyStore
-	eventSink        *observability.AsyncEventSink
-	otlp             *observability.OTLPExporter
-	meterMu          sync.Mutex
-	metering         sync.WaitGroup
-	red              observability.REDMetrics
+
+	managedNamesMu     sync.RWMutex
+	managedNamesSeq    uint64
+	managedNames       map[string]*cachedTemplate
+	managedNameFlights map[string]*managedNameFlight
+
+	ociRefsCache      map[ociLookup]ociRefEntry // guarded by managedNamesMu, as are order, counters and flights
+	ociRefsOrder      list.List
+	ociRefsGen        uint64
+	ociRefSeq         uint64
+	ociPullActive     map[ociLookup]int
+	ociReadFlights    map[ociLookup]*ociReadFlight
+	ociRefLookupGroup singleflight.Group
+	ociImportGroup    singleflight.Group
+	cacheTemplates    bool
+	bindings          map[string]core.Storage
+	secrets           *secretVault
+	apiKeyHash        [32]byte
+	prevAPIKeyHash    [32]byte
+	hasPrevAPIKey     bool
+	spawnKeys         *spawnCapabilityKeys
+	spawnQuota        SpawnQuotaStore
+	wakeGroup         singleflight.Group
+	wakeBaseCtx       context.Context // server lifecycle, including wake operations and reloads
+	prewarms          prewarmTracker
+	writeGuard        controllerWriteGuard
+	metadataGuard     controllerWriteGuard
+	day2              *Day2OpsHandler
+	retryBudget       RetryBudget
+	creating          atomic.Int64
+	idempotency       idempotencyStore
+	eventSink         *observability.AsyncEventSink
+	otlp              *observability.OTLPExporter
+	meterMu           sync.Mutex
+	metering          sync.WaitGroup
+	red               observability.REDMetrics
 
 	rewindTransportsMu     sync.Mutex
 	rewindTransports       map[string]*rewindNodeTransport
@@ -1010,11 +1021,11 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		s.restoreFromE2BCreate(w, r, templateID, request, trace)
 		return
 	}
-	var manifest string
+	var manifest, resolvedBuildID string
 	var err error
 	if request.Image == "" {
 		lookup := trace.Start(phasetrace.CategoryCreate, "template")
-		templateID, manifest, err = s.resolveTemplate(r.Context(), templateID)
+		templateID, manifest, resolvedBuildID, err = s.resolveTemplate(r.Context(), templateID)
 		lookup.End()
 		if err != nil {
 			templateBuildError(w, err)
@@ -1162,7 +1173,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if awaitBuild == "" && !lazy && (!ok || !matchesPublication(observed, manifest)) {
-			s.invalidateManagedTemplate(templateID, manifest)
+			s.invalidateManagedTemplate(templateID, manifest, cmp.Or(publication.BuildID, resolvedBuildID))
 			complete()
 			continue
 		}

@@ -393,7 +393,7 @@ func (s *sandboxGateway) routeCheckpointRestore(w http.ResponseWriter, r *http.R
 
 	// Captured and saved template IDs are identities, not aliases. Never
 	// re-inspect an archive or substitute a new default on a saved command.
-	resolved, manifest, publicationErr := s.resolveTemplate(r.Context(), selectedTemplate)
+	resolved, manifest, _, publicationErr := s.resolveTemplate(r.Context(), selectedTemplate)
 	if publicationErr == nil {
 		if (!fresh || request.TemplateID == "") && resolved != selectedTemplate || selectedTemplate == "" && s.templateMetadata != nil {
 			publicationErr = templatebuild.ErrNotReady
