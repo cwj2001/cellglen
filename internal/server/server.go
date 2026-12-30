@@ -123,6 +123,7 @@ type Server struct {
 	tcpListenerFailed atomic.Bool
 	fatalErr          chan error
 	diagnosticSlots   chan struct{}
+	metricsAuth       observability.PrometheusAuth
 	volumes           *volumeAPI
 }
 
@@ -131,6 +132,7 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 	if err != nil {
 		return nil, err
 	}
+	var certExpiry time.Time
 	if cfg.TLS != nil {
 		if err := cfg.BindControllerTLS(); err != nil {
 			return nil, err
@@ -138,8 +140,16 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		if _, err = nodeagent.ClientTLS(*cfg.TLS, cfg.ControllerIdentity); err != nil {
 			return nil, err
 		}
-		if _, err = nodeagent.ServerTLS(*cfg.TLS); err != nil {
+		listener, err := nodeagent.ServerTLS(*cfg.TLS)
+		if err != nil {
 			return nil, err
+		}
+		if cfg.hot == nil {
+			leaf, err := listener.GetCertificate(nil)
+			if err != nil {
+				return nil, err
+			}
+			certExpiry = leaf.Leaf.NotAfter
 		}
 	}
 	s := &Server{
@@ -163,6 +173,10 @@ func New(ctx context.Context, cfg Config) (_ *Server, err error) {
 		}
 	}
 	if cfg.hot == nil {
+		s.red.SetCertNotAfter(certExpiry)
+		if err := s.metricsAuth.Reload(cfg.MetricsAPIKeySHA256, cfg.MetricsTokenFile); err != nil {
+			return nil, err
+		}
 		// Field normalization has already validated the complete digests.
 		_, _ = hex.Decode(s.apiKeyHash[:], []byte(cfg.APIKeySHA256))
 		if cfg.PreviousAPIKeySHA256 != "" {

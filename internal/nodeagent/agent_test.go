@@ -107,6 +107,14 @@ func TestTransportTLSRotationRequiresExplicitReload(t *testing.T) {
 	check(ca.serial)
 }
 
+func TestAgentHTTPDrainTimeout(t *testing.T) {
+	for _, tc := range []struct{ operation, want int }{{0, 30}, {1, 5}, {45, 45}, {3600, 90}} {
+		if got := agentHTTPDrainTimeout(tc.operation); got != time.Duration(tc.want)*time.Second {
+			t.Errorf("operation timeout %ds: drain %s, want %ds", tc.operation, got, tc.want)
+		}
+	}
+}
+
 func TestAgentHTTPShutdownDrainsActiveRequest(t *testing.T) {
 	started, draining := make(chan struct{}), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -135,7 +143,7 @@ func TestAgentHTTPShutdownDrainsActiveRequest(t *testing.T) {
 	case err := <-done:
 		t.Fatal(err)
 	}
-	shutdownAgentHTTP(server.Config)
+	shutdownAgentHTTP(server.Config, 0)
 	if got := <-done; got != "finished" {
 		t.Fatalf("in-flight request interrupted: %q", got)
 	}

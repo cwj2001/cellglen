@@ -304,11 +304,14 @@ func (b *JSONLFileBackend) closeFile() error {
 	return err
 }
 
+const eventHTTPTimeout = 10 * time.Second
+
 // HTTPBatchBackend posts a JSON envelope containing one batch per request.
 type HTTPBatchBackend struct {
-	endpoint string
-	client   *http.Client
-	headers  http.Header
+	endpoint   string
+	client     *http.Client
+	headers    http.Header
+	ownsClient bool
 }
 
 // NewHTTPBatchBackend copies headers and uses the supplied client unchanged.
@@ -316,13 +319,26 @@ type HTTPBatchBackend struct {
 func NewHTTPBatchBackend(endpoint string, client *http.Client, headers http.Header) *HTTPBatchBackend {
 	if client == nil {
 		client = &http.Client{
-			Timeout: 10 * time.Second,
+			Timeout: eventHTTPTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		}
 	}
 	return &HTTPBatchBackend{endpoint: endpoint, client: client, headers: headers.Clone()}
+}
+
+// OpenHTTPBatchBackend loads a private client when export files are configured.
+// Without those files it preserves the default event delivery transport.
+func OpenHTTPBatchBackend(endpoint, headersFile, caFile string) (*HTTPBatchBackend, error) {
+	if headersFile == "" && caFile == "" {
+		return NewHTTPBatchBackend(endpoint, nil, nil), nil
+	}
+	client, headers, err := LoadHTTPExportClient(endpoint, headersFile, caFile, eventHTTPTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return &HTTPBatchBackend{endpoint: endpoint, client: client, headers: headers, ownsClient: true}, nil
 }
 
 // Write posts batch once. Only 2xx responses are successful.
@@ -351,6 +367,9 @@ func (b *HTTPBatchBackend) Write(ctx context.Context, batch []RuntimeEvent) erro
 	}
 	resp, err := b.client.Do(req)
 	if err != nil {
+		if b.ownsClient {
+			return errors.New("event export request failed")
+		}
 		return err
 	}
 	defer resp.Body.Close()
@@ -361,5 +380,10 @@ func (b *HTTPBatchBackend) Write(ctx context.Context, batch []RuntimeEvent) erro
 	return nil
 }
 
-// Close leaves the caller's client and shared HTTP transport available for reuse.
-func (*HTTPBatchBackend) Close() error { return nil }
+// Close retires the private transport, leaving caller and shared clients available.
+func (b *HTTPBatchBackend) Close() error {
+	if b.ownsClient {
+		b.client.CloseIdleConnections()
+	}
+	return nil
+}

@@ -17,6 +17,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/controlstreams"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/sharedfs"
 )
 
@@ -26,6 +27,7 @@ import (
 type ServerHotReloader struct {
 	Cert    *core.CertReloader
 	Keys    *core.APIKeySet
+	metrics observability.PrometheusAuth
 	tcpCert *core.CertReloader
 
 	mu            sync.Mutex
@@ -49,6 +51,9 @@ func NewServerHotReloader(path string, cfg *Config) (*ServerHotReloader, error) 
 		return nil, errors.New("controllerIdentity must be an allowed controller")
 	}
 	h := &ServerHotReloader{Keys: keys, path: path, cluster: cfg.ClusterID}
+	if err := h.metrics.Reload(cfg.MetricsAPIKeySHA256, cfg.MetricsTokenFile); err != nil {
+		return nil, err
+	}
 	// The boot Config remains caller-owned. Never share mutable slices
 	// with a matcher that can be called concurrently by client transports.
 	roles.ControllerIdentities = slices.Clone(roles.ControllerIdentities)
@@ -258,6 +263,7 @@ func (h *ServerHotReloader) reload(ctx context.Context, rotateRoles bool, reload
 		!controlstreams.AllowsName(previous.ControllerIdentities, cfg.ControllerIdentity) {
 		return errors.New("invalid controller reload configuration")
 	}
+	metricsErr := h.metrics.Reload(cfg.MetricsAPIKeySHA256, cfg.MetricsTokenFile)
 	var tcpErr error
 	if h.tcpCert != nil {
 		tcpErr = h.tcpCert.Reload()
@@ -269,7 +275,7 @@ func (h *ServerHotReloader) reload(ctx context.Context, rotateRoles bool, reload
 	if h.Cert != nil {
 		if err := h.Cert.Reload(); err != nil {
 			h.roles.Store(previous)
-			return errors.Join(err, tcpErr)
+			return errors.Join(err, tcpErr, metricsErr)
 		}
 	}
 	keyErr := h.Keys.ReloadFromHashes(cfg.APIKeySHA256, cfg.PreviousAPIKeySHA256)
@@ -277,7 +283,7 @@ func (h *ServerHotReloader) reload(ctx context.Context, rotateRoles bool, reload
 	if reloadPolicy != nil {
 		policyErr = reloadPolicy(cfg)
 	}
-	return errors.Join(keyErr, tcpErr, policyErr)
+	return errors.Join(keyErr, metricsErr, tcpErr, policyErr)
 }
 
 func (h *ServerHotReloader) Watch(ctx context.Context, interval time.Duration, hup <-chan os.Signal, onError func(error)) {

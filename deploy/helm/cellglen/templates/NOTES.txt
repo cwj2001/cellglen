@@ -77,7 +77,8 @@ Prefer mode: "host-systemd" (host cellglen-vmm-helper.service over /run/cellglen
 
 SECURITY REMINDER: Controller Ingress is enabled. Block /internal/* at your Ingress controller or edge proxy; /internal/* endpoints are for private mTLS node heartbeats only.
 {{- end }}
-{{- if and .Values.monitoring.serviceMonitor.enabled }}
+{{- $sm := .Values.monitoring.serviceMonitor }}
+{{- if $sm.enabled }}
 
 OBSERVABILITY NOTE: Configure TLS trust and the ServiceMonitor bearer Secrets in its namespace.
 {{- if and .Values.networkPolicy.enabled .Values.controller.enabled (not .Values.networkPolicy.metricsIngressFrom) (not .Values.networkPolicy.controllerIngressFrom) }}
@@ -85,9 +86,22 @@ OBSERVABILITY NOTE: Configure TLS trust and the ServiceMonitor bearer Secrets in
   Set networkPolicy.metricsIngressFrom to restrict the scraper namespace and pods.
 {{- end }}
 {{- if .Values.controller.enabled }}
-  - Controller: {{ .Values.monitoring.serviceMonitor.apiKeySecret.name }} (raw management key)
+  {{- with $sm.controllerTokenSecret }}
+  - Controller: {{ .name }} (read-only token, also required in this release namespace)
+  {{- else }}
+  - Controller: {{ $sm.apiKeySecret.name }} (raw management key)
+  {{- end }}
 {{- end }}
 {{- if .Values.gateway.enabled }}
-  - Gateway: {{ .Values.monitoring.serviceMonitor.gatewayTokenSecret.name }} (distinct token, also required in this release namespace)
+  - Gateway: {{ $sm.gatewayTokenSecret.name }} (distinct token, also required in this release namespace)
+{{- end }}
+{{- end }}
+{{- $nodeMonitor := default dict $sm.nodeAgent }}
+{{- if and $nodeMonitor.enabled .Values.nodeAgent.enabled .Values.nodeAgent.service.enabled }}
+
+OBSERVABILITY NOTE: The node-agent ServiceMonitor scrapes HTTPS /metrics using only mTLS.
+{{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.metricsIngressFrom) }}
+  WARNING: Prometheus Operator pod labels in any namespace are allowed on node-agent HTTPS.
+  Set networkPolicy.metricsIngressFrom to restrict the scraper namespace and pods.
 {{- end }}
 {{- end }}

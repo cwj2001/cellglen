@@ -23,11 +23,16 @@
 {{- end -}}
 {{- if .Values.networkPolicy.enabled }}
 {{- $nodeCIDRPeers := include "cellglen.nodeCIDRPeers" . | trim }}
+{{- $sm := .Values.monitoring.serviceMonitor }}
+{{- $nodeMonitor := default dict $sm.nodeAgent }}
 {{- $metrics := .Values.networkPolicy.metricsIngressFrom }}
-{{- if and .Values.monitoring.serviceMonitor.enabled (not $metrics) (not .Values.networkPolicy.controllerIngressFrom) }}
-{{/* A ServiceMonitor's namespace need not be the namespace running Prometheus. */}}
-{{- $labels := dict "app.kubernetes.io/name" "prometheus" "app.kubernetes.io/managed-by" "prometheus-operator" }}
-{{- $metrics = list (dict "namespaceSelector" (dict) "podSelector" (dict "matchLabels" $labels)) }}
+{{- $nodeMetrics := $metrics }}
+{{- if not $metrics }}
+  {{/* A ServiceMonitor's namespace need not be the namespace running Prometheus. */}}
+  {{- $labels := dict "app.kubernetes.io/name" "prometheus" "app.kubernetes.io/managed-by" "prometheus-operator" }}
+  {{- $defaultPeers := list (dict "namespaceSelector" (dict) "podSelector" (dict "matchLabels" $labels)) }}
+  {{- if and $sm.enabled (not .Values.networkPolicy.controllerIngressFrom) }}{{- $metrics = $defaultPeers }}{{- end }}
+  {{- if and $nodeMonitor.enabled .Values.nodeAgent.service.enabled }}{{- $nodeMetrics = $defaultPeers }}{{- end }}
 {{- end }}
 {{- if .Values.controller.enabled }}
 apiVersion: networking.k8s.io/v1
@@ -202,6 +207,13 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.nodeAgent.port }}
+    {{- with $nodeMetrics }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.nodeAgent.port }}
+    {{- end }}
   egress:
     - to:
         - podSelector:

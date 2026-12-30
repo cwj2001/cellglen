@@ -23,14 +23,15 @@ import (
 const upgradePostgresVersion = 7
 
 type upgradeDeployment struct {
-	role      string
-	agent     string
-	resources string
-	postgres  *pgx.ConnConfig
-	schema    string
+	role            string
+	agent           string
+	resources       string
+	postgresSkipped bool
+	postgres        *pgx.ConnConfig
+	schema          string
 }
 
-func readUpgradeDeployment(dir string) (upgradeDeployment, error) {
+func readUpgradeDeployment(dir string, offline bool) (upgradeDeployment, error) {
 	var d upgradeDeployment
 	dir, err := filepath.Abs(dir)
 	if err != nil {
@@ -64,6 +65,10 @@ func readUpgradeDeployment(dir string) (upgradeDeployment, error) {
 			d.resources = filepath.Join(cfg.NodeResources.StateDir, "resources.sqlite")
 		}
 		if role == "controller" && cfg.PostgresDSNFile != "" {
+			if offline {
+				d.postgresSkipped = true
+				break
+			}
 			d.schema, err = store.NormalizeSchemaName(cfg.PostgresSchema)
 			if err != nil {
 				return d, hintErr("invalid postgresSchema")
@@ -97,6 +102,10 @@ func readUpgradeDeployment(dir string) (upgradeDeployment, error) {
 }
 
 func (d upgradeDeployment) inspect(ctx context.Context, check *upgradeCheck) {
+	if d.postgresSkipped {
+		check.note("skipped", "PostgreSQL inspection is unavailable in --offline mode")
+		return
+	}
 	if d.agent == "" && d.postgres == nil {
 		check.note("skipped", "no persisted format configured for this deployment role")
 		return

@@ -299,6 +299,7 @@ func (a *Agent) runtimeSettings(p controlstreams.PolicyBundle, local *Config) (*
 				// Stream 2 can tune delivery, but only startup selects host paths.
 				if next, pinned := c.EventSink, a.cfg.EventSink; next != nil && pinned != nil {
 					next.OutboxDir = pinned.OutboxDir
+					next.HeadersFile, next.CAFile = pinned.HeadersFile, pinned.CAFile
 					if next.HTTPEndpoint == "" {
 						next.JSONLPath, next.HTTPEndpoint = pinned.JSONLPath, pinned.HTTPEndpoint
 					}
@@ -397,7 +398,7 @@ func (a *Agent) prepareRuntimePolicy(p controlstreams.PolicyBundle, local *Confi
 			return nil, nil, err
 		}
 	}
-	telemetry, abort, err := a.prepareRuntimeTelemetry(old, c)
+	telemetry, abort, err := a.prepareRuntimeTelemetry(old, c, local != nil)
 	if err != nil {
 		return nil, nil, err
 	}

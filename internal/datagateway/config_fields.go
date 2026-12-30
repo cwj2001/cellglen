@@ -1,8 +1,6 @@
 package datagateway
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"net"
 	"net/netip"
@@ -16,40 +14,18 @@ import (
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/managementjson"
+	"github.com/cwj2001/cellglen/internal/observability"
 	"github.com/cwj2001/cellglen/internal/store"
 )
 
 // NormalizeConfigFields validates the listener and initial node directory
 // without reading TLS material or making clients.
 func NormalizeConfigFields(cfg Config) (Config, error) {
-	if _, err := cfg.metricsDigest(); err != nil {
+	if err := observability.ValidatePrometheusAuth(cfg.MetricsAPIKeySHA256, cfg.MetricsTokenFile); err != nil {
 		return cfg, err
 	}
 	_, err := normalizeGatewayConfig(&cfg)
 	return cfg, err
-}
-
-// Validate both sources without opening runtime files during offline checks.
-// Only a static key has a digest before the gateway starts.
-func (cfg *Config) metricsDigest() (*[sha256.Size]byte, error) {
-	if path := cfg.MetricsTokenFile; path != "" {
-		if cfg.MetricsAPIKeySHA256 != "" {
-			return nil, errors.New("metricsTokenFile and metricsApiKeySha256 are mutually exclusive")
-		}
-		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-			return nil, errors.New("metricsTokenFile must be a canonical absolute path")
-		}
-	}
-	if cfg.MetricsAPIKeySHA256 == "" {
-		return nil, nil
-	}
-	var digest [sha256.Size]byte
-	if len(cfg.MetricsAPIKeySHA256) == hex.EncodedLen(len(digest)) {
-		if _, err := hex.Decode(digest[:], []byte(cfg.MetricsAPIKeySHA256)); err == nil {
-			return &digest, nil
-		}
-	}
-	return nil, errors.New("metricsApiKeySha256 must be a SHA256 hex digest")
 }
 
 func (cfg *Config) normalizeScopedPortCookie() error {

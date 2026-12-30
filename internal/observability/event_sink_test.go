@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
@@ -389,6 +390,71 @@ func TestHTTPBatchBackendPayloadAndHeaders(t *testing.T) {
 	}
 	if err := backend.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHTTPExportSecurityValidatesCredentialBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name, endpoint, headersFile, caFile string
+		valid                               bool
+	}{
+		{"legacy plaintext", "http://events.example.test/ingest?route=events", "", "", true},
+		{"external plaintext headers", "http://events.example.test/ingest", "/run/headers.json", "", false},
+		{"loopback headers", "http://[::1]:8080/ingest", "/run/headers.json", "", true},
+		{"plaintext CA", "http://127.0.0.1/ingest", "", "/run/ca.pem", false},
+		{"relative path", "https://events.example.test/ingest", "headers.json", "", false},
+		{"path traversal", "https://events.example.test/ingest", "", "/run/../ca.pem", false},
+		{"no endpoint", "", "/run/headers.json", "", false},
+		{"valid HTTPS files need not exist yet", "https://events.example.test/ingest", "/run/headers.json", "/run/ca.pem", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateHTTPExportSecurity(tc.endpoint, tc.headersFile, tc.caFile); (err == nil) != tc.valid {
+				t.Fatalf("want valid=%t, got %v", tc.valid, err)
+			}
+		})
+	}
+}
+
+func TestCredentialedHTTPBatchBackendUsesCustomCAAndDoesNotFollowRedirects(t *testing.T) {
+	var delivered atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer private-events" {
+			t.Error("expected authenticated event POST")
+		}
+		switch r.URL.Path {
+		case "/events":
+			delivered.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+		case "/redirect":
+			http.Redirect(w, r, "/never", http.StatusTemporaryRedirect)
+		default:
+			t.Errorf("credentialed event delivery followed redirect to %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	ca := filepath.Join(dir, "ca.pem")
+	headers := filepath.Join(dir, "headers.json")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(headers, []byte(`{"Authorization":"Bearer private-events"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/events", "/redirect"} {
+		backend, err := OpenHTTPBatchBackend(server.URL+path, headers, ca)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = backend.Write(t.Context(), []RuntimeEvent{{Type: EventSandboxCreated, SandboxID: "example"}})
+		_ = backend.Close()
+		if path == "/events" && err != nil || path == "/redirect" && (err == nil || err.Error() != "HTTP status 307") {
+			t.Fatalf("unexpected delivery result for %s: %v", path, err)
+		}
+	}
+	if delivered.Load() != 1 {
+		t.Fatal("no authenticated event batch reached the destination")
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -261,6 +262,90 @@ func TestRuntimePolicyTelemetrySwitchesExistingHandlerAndKeepsCredentialsPinned(
 	}
 }
 
+func TestRuntimePolicyCredentialedEventSinkReloadKeepsPathsAndDestinationPinned(t *testing.T) {
+	type delivery struct{ id, authorization string }
+	deliveries := make(chan delivery, 8)
+	collector := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch struct{ Events []observability.RuntimeEvent }
+		if r.URL.Path != "/events" || r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&batch) != nil {
+			t.Error("expected a POST to the pinned event destination")
+		}
+		for _, event := range batch.Events {
+			deliveries <- delivery{event.EventID, r.Header.Get("Authorization")}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer collector.Close()
+	root := t.TempDir()
+	target := EventSinkConfig{HTTPEndpoint: collector.URL + "/events", BatchSize: 1,
+		HeadersFile: filepath.Join(root, "headers.json"), CAFile: filepath.Join(root, "ca.pem")}
+	writeHeaders := func(raw string) {
+		t.Helper()
+		mustOK(t, os.WriteFile(target.HeadersFile, []byte(raw), 0600))
+	}
+	writeHeaders(`{"Authorization":"Bearer initial"}`)
+	mustOK(t, os.WriteFile(target.CAFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: collector.Certificate().Raw}), 0644))
+	h := streamHarness(t)
+	h.cfg.EventSink = &target
+	h.start()
+	defer h.stop()
+
+	emit := func(id, authorization string) {
+		t.Helper()
+		sink := h.agent.EventSink()
+		if sink == nil || !sink.Emit(observability.RuntimeEvent{Type: observability.EventSandboxCreated, EventID: id}) {
+			t.Fatalf("could not enqueue event %q", id)
+		}
+		select {
+		case got := <-deliveries:
+			if got != (delivery{id, authorization}) {
+				t.Fatalf("wrong event or authorization: %+v", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no authenticated delivery of %q", id)
+		}
+	}
+	apply := func(revision uint64, raw string) error {
+		p := runtimeRevision(h.agent, revision)
+		p.Observability = &controlstreams.ObservabilityPolicy{EventSink: json.RawMessage(raw)}
+		return h.client.ApplyStreamPolicy(t.Context(), p)
+	}
+
+	emit("startup", "Bearer initial")
+	if err := apply(1, fmt.Sprintf(`{"httpEndpoint":%q}`, collector.URL+"/different-path")); err == nil {
+		t.Fatal("remote policy redirected a credentialed event sink")
+	}
+	for _, raw := range []string{`{"headersFile":"/untrusted"}`, `{"caFile":"/untrusted"}`} {
+		if err := apply(1, raw); err == nil {
+			t.Fatal("remote policy supplied an event export host path")
+		}
+	}
+	mustOK(t, apply(1, `{"batchSize":1,"queueSize":16}`))
+	emit("after-policy-tuning", "Bearer initial")
+
+	for _, change := range []func(*EventSinkConfig){
+		func(c *EventSinkConfig) { c.HTTPEndpoint = collector.URL + "/different-path" },
+		func(c *EventSinkConfig) { c.CAFile = filepath.Join(root, "different.pem") },
+		func(c *EventSinkConfig) { c.HeadersFile = "" },
+	} {
+		sink, next := target, h.cfg
+		change(&sink)
+		next.EventSink = &sink
+		if err := h.agent.ReloadLocalPolicy(next); err == nil || !strings.Contains(err.Error(), "pinned eventSink credentials") {
+			t.Fatalf("expected a pin violation, got %v", err)
+		}
+	}
+
+	writeHeaders(`{"Authorization":"Bearer rotated"}`)
+	// Reapply the same config twice: the second reload must re-read the file
+	// even when the effective config has not changed.
+	mustOK(t, h.agent.ReloadLocalPolicy(h.cfg))
+	emit("after-local-reload", "Bearer rotated")
+	writeHeaders(`{"Authorization":"Bearer refreshed"}`)
+	mustOK(t, h.agent.ReloadLocalPolicy(h.cfg))
+	emit("after-local-refresh", "Bearer refreshed")
+}
+
 func TestRuntimePolicyRejectsHostFilesAndInvalidNodeTypes(t *testing.T) {
 	for _, raw := range []string{
 		`{"governance":{"psi":{"enabled":true,"cgroupRoot":"/some/dir"}}}`,
@@ -270,6 +355,8 @@ func TestRuntimePolicyRejectsHostFilesAndInvalidNodeTypes(t *testing.T) {
 		`{"governance":{"startupOverflow":{"mode":"queue","maxQueued":2,"maxQueued":1}}}`,
 		`{"observability":{"eventSink":{"jsonlPath":"/some/file"}}}`,
 		`{"observability":{"eventSink":{"outboxDir":"/some/dir","httpEndpoint":"https://example.test"}}}`,
+		`{"observability":{"eventSink":{"headersFile":"/some/file"}}}`,
+		`{"observability":{"eventSink":{"caFile":"/some/file"}}}`,
 		`{"observability":{"eventSink":{"queueSize":99999999}}}`,
 		`{"observability":{"sandboxMetrics":{"enabled":true,"jsonlPath":"/some/file"}}}`,
 		`{"observability":{"otlp":{"enabled":true,"endpoint":"https://example.test","headersFile":"/some/file"}}}`,

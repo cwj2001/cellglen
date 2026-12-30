@@ -260,7 +260,7 @@ func (m *REDMetrics) WritePrometheus(w io.Writer) error {
 		scalar("cellglen_event_sink_dropped_total", "counter", "Runtime events rejected by the asynchronous event sink.", strconv.FormatUint(sink.DroppedCount(), 10))
 		if b := sink.outbox; b != nil {
 			scalar("cellglen_event_outbox_depth", "gauge", "Runtime events pending delivery in the durable outbox.", strconv.FormatInt(b.depth.Load(), 10))
-			scalar("cellglen_event_outbox_evicted_total", "counter", "Runtime events evicted to keep the durable outbox bounded.", strconv.FormatUint(b.evicted.Load(), 10))
+			scalar("cellglen_event_outbox_evicted_total", "counter", "Runtime events evicted from the durable outbox for capacity or corruption.", strconv.FormatUint(b.evicted.Load(), 10))
 		}
 	}
 	scalar("sandbox_shared_chunk_cache_hit_ratio", "gauge", "Fraction of shared chunk cache lookups that hit.", formatFloat(math.Float64frombits(m.cacheHitRatio.Load())))

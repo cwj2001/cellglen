@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -367,10 +368,74 @@ type gatewayLogWriter func([]byte) (int, error)
 
 func (f gatewayLogWriter) Write(p []byte) (int, error) { return f(p) }
 
+func TestServeGatewaySanitizesErrors(t *testing.T) {
+	const privateMarker = "private-gateway-detail"
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, _ := gatewayServeFixture(t)
+	cfg.PostgresDSNFile = filepath.Join(dir, privateMarker+".dsn")
+	if err := os.WriteFile(cfg.PostgresDSNFile, []byte("postgres://gateway:"+privateMarker+"@127.0.0.1:1/cluster?sslmode=invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	registryConfig := writeGatewayServeConfig(t, t.TempDir(), cfg)
+
+	cfg.PostgresDSNFile, cfg.NodeRegistry = "", nil
+	cfg.Nodes = []datagateway.Node{{ID: "node", Identity: "node", Incarnation: "boot", URL: "https://127.0.0.1:1"}}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	cfg.Listen = listener.Addr().String()
+	bindConfig := writeGatewayServeConfig(t, t.TempDir(), cfg)
+
+	for _, tc := range []struct {
+		name, reason string
+		args         []string
+	}{
+		{"config", "config_invalid", []string{"--" + privateMarker}},
+		{"postgres", "postgres_registry_unavailable", []string{"--config", registryConfig}},
+		{"bind", "listener_bind_failed", []string{"--config", bindConfig}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var diag bytes.Buffer
+			if exit := runServe(t.Context(), append([]string{"gateway"}, tc.args...), io.Discard, &diag); exit != 1 {
+				t.Fatalf("exit=%d, log=%s", exit, &diag)
+			}
+			var event struct {
+				Message string `json:"msg"`
+				Reason  string `json:"reason"`
+			}
+			logged := diag.String()
+			if err := json.Unmarshal(diag.Bytes(), &event); err != nil || event.Message != "data gateway stopped" || event.Reason != tc.reason ||
+				strings.Contains(logged, privateMarker) || strings.Contains(logged, registryConfig) || strings.Contains(logged, bindConfig) || strings.Contains(logged, listener.Addr().String()) {
+				t.Fatalf("expected sanitized %q failure, got %s", tc.reason, logged)
+			}
+		})
+	}
+}
+
 func TestServeGatewayPostgresRegistryHotRefresh(t *testing.T) {
 	pg := testpg.New(t)
 	cfg, roots, issue := gatewayServeFixture(t)
-	cfg.PostgresDSNFile, cfg.PostgresSchema = pg.DSNFile, pg.Schema
+	// Controllers initialize and write the directory, but gateway connections
+	// must work even when PostgreSQL rejects writes and migrations.
+	raw, err := os.ReadFile(pg.DSNFile)
+	if err != nil {
+		t.Fatal("cannot read test PostgreSQL DSN")
+	}
+	base, query, _ := strings.Cut(strings.TrimSpace(string(raw)), "?")
+	opts, err := url.ParseQuery(query)
+	if err != nil {
+		t.Fatal("invalid test PostgreSQL DSN options")
+	}
+	opts.Set("default_transaction_read_only", "on")
+	cfg.PostgresDSNFile, cfg.PostgresSchema = filepath.Join(pg.DataDir, "readonly.dsn"), pg.Schema
+	if err := os.WriteFile(cfg.PostgresDSNFile, []byte(base+"?"+opts.Encode()), 0600); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	registry, err := server.OpenPostgresNodeRegistry(ctx, pg.DSNFile, pg.Schema, store.PostgresTLSStrict, nil)

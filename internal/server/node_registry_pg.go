@@ -19,9 +19,11 @@ type PostgresNodeRegistry struct {
 	ClusterID string
 
 	db                                        *sql.DB
-	ownsDB                                    bool
+	ownsDB, readOnly                          bool
 	nodesTable, revisionTable, tombstoneTable string
 }
+
+var errPostgresNodeRegistryReadOnly = errors.New("PostgreSQL node registry is read-only")
 
 func OpenPostgresNodeRegistry(ctx context.Context, dsnFile, schema, tlsPolicy string, now func() time.Time) (*PostgresNodeRegistry, error) {
 	cfg, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(dsnFile, tlsPolicy)
@@ -39,6 +41,53 @@ func OpenPostgresNodeRegistry(ctx context.Context, dsnFile, schema, tlsPolicy st
 	return s, nil
 }
 
+// OpenReadOnlyPostgresNodeRegistry opens an existing directory without running
+// migrations. A controller must initialize the schema before readers start.
+func OpenReadOnlyPostgresNodeRegistry(ctx context.Context, dsnFile, schema, tlsPolicy string, now func() time.Time) (*PostgresNodeRegistry, error) {
+	schema, err := store.NormalizeSchemaName(schema)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := store.ReadPostgresConfigWithPolicy(dsnFile, tlsPolicy)
+	if err != nil {
+		return nil, err
+	}
+	db := store.OpenRotatingDB(cfg, dsnFile, tlsPolicy)
+	store.ConfigurePostgresPool(db, 8, 2)
+	s := newPostgresNodeRegistry(db, schema, now)
+	s.ownsDB, s.readOnly = true, true
+	if err := s.probeReadOnly(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *PostgresNodeRegistry) probeReadOnly(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, store.DefaultStartupQueryTimeout)
+	defer cancel()
+	var revision uint64
+	if err := s.db.QueryRowContext(ctx, `SELECT revision FROM `+s.revisionTable+` WHERE singleton = 1`).Scan(&revision); err != nil {
+		return err
+	}
+	for _, table := range [...]string{s.nodesTable, s.tombstoneTable} {
+		if _, err := s.db.ExecContext(ctx, `SELECT 1 FROM `+table+` LIMIT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func newPostgresNodeRegistry(db *sql.DB, schema string, now func() time.Time) *PostgresNodeRegistry {
+	quoted := `"` + schema + `"`
+	return &PostgresNodeRegistry{
+		db: db, Now: now,
+		nodesTable:     quoted + `.cellglen_cluster_nodes`,
+		revisionTable:  quoted + `.cellglen_cluster_nodes_revision`,
+		tombstoneTable: quoted + `.cellglen_cluster_node_tombstones`,
+	}
+}
+
 // NewPostgresNodeRegistry borrows db. The caller retains pool ownership and
 // need not set search_path on any connection.
 func NewPostgresNodeRegistry(ctx context.Context, db *sql.DB, schema string, now func() time.Time, defaultStatementTimeoutInjected bool) (*PostgresNodeRegistry, error) {
@@ -49,20 +98,14 @@ func NewPostgresNodeRegistry(ctx context.Context, db *sql.DB, schema string, now
 	if err != nil {
 		return nil, err
 	}
-	quoted := `"` + schema + `"`
-	s := &PostgresNodeRegistry{
-		db: db, Now: now,
-		nodesTable:     quoted + `.cellglen_cluster_nodes`,
-		revisionTable:  quoted + `.cellglen_cluster_nodes_revision`,
-		tombstoneTable: quoted + `.cellglen_cluster_node_tombstones`,
-	}
+	s := newPostgresNodeRegistry(db, schema, now)
 	ctx, cancel, tx, err := store.BeginMigrationTx(ctx, db, "cellglen-cluster-nodes:"+schema, defaultStatementTimeoutInjected)
 	if err != nil {
 		return nil, err
 	}
 	defer cancel()
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+quoted+`;
+	if _, err := tx.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS "`+schema+`";
 		CREATE TABLE IF NOT EXISTS `+s.nodesTable+` (
 			node_id TEXT PRIMARY KEY,
 			identity TEXT NOT NULL UNIQUE,
@@ -268,6 +311,9 @@ func (s *PostgresNodeRegistry) now() any {
 }
 
 func (s *PostgresNodeRegistry) write(ctx context.Context, op registryMutation, request RegisteredNode) (RegisteredNode, error) {
+	if s.readOnly {
+		return RegisteredNode{}, errPostgresNodeRegistryReadOnly
+	}
 	n, origin, err := op.prepare(request)
 	if err != nil {
 		return RegisteredNode{}, err

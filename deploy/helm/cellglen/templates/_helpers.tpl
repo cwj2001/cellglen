@@ -471,7 +471,8 @@ lifecycle:
 {{- with $c.previousApiKeySha256 }}{{- $_ := set $out "previousApiKeySha256" . -}}{{- end -}}
 {{- include "cellglen.publicConfig" (dict "root" . "role" $c "out" $out) -}}
 {{- include "cellglen.telemetryConfig" (dict "role" $c "out" $out) -}}
-{{- range $key := list "controlPlaneUrls" "controllerIdentities" "dataGatewayIdentities" "metricsIdentity" "streamSigningKeyFile" "streamSigningKeyId"
+{{- range $key := list "controlPlaneUrls" "controllerIdentities" "dataGatewayIdentities" "metricsIdentity" "metricsApiKeySha256" "metricsTokenFile"
+                       "streamSigningKeyFile" "streamSigningKeyId"
                        "spawnCapabilityKeyFile" "previousSpawnCapabilityKeyFile" -}}
   {{- with index $cfg $key }}{{- $_ := set $out $key . -}}{{- end -}}
 {{- end -}}
@@ -564,6 +565,15 @@ lifecycle:
   {{- $_ := set $out "templateBuild" $tb -}}
 {{- end -}}
 {{- $out = mustMergeOverwrite $out (deepCopy $c.extraConfig) -}}
+{{- $sm := .Values.monitoring.serviceMonitor -}}
+{{- if and $sm.enabled $sm.controllerTokenSecret -}}
+  {{- if or $out.metricsApiKeySha256 $out.metricsTokenFile -}}
+    {{- fail "monitoring.serviceMonitor.controllerTokenSecret cannot be combined with controller metricsApiKeySha256 or metricsTokenFile" -}}
+  {{- end -}}
+  {{- $_ := set $out "metricsTokenFile" "/run/cellglen-runtime/private/metrics-token" -}}
+{{- else if and $out.metricsApiKeySha256 $out.metricsTokenFile -}}
+  {{- fail "configure only one of controller metricsApiKeySha256 or metricsTokenFile" -}}
+{{- end -}}
 {{- include "cellglen.retiredWorker" (dict "object" $out.worker "path" "controller.extraConfig.worker" "strip" true) -}}
 {{- include "cellglen.retiredTemplateBuild" (dict "object" $out.templateBuild "path" "controller.extraConfig.templateBuild" "strip" true) -}}
 {{- if and $out.previousSpawnCapabilityKeyFile (not $out.spawnCapabilityKeyFile) -}}
@@ -604,7 +614,9 @@ lifecycle:
 {{- end -}}
 {{- if .Values.monitoring.serviceMonitor.enabled -}}
   {{- $sm := .Values.monitoring.serviceMonitor -}}
-  {{- if eq $sm.apiKeySecret.name $sm.gatewayTokenSecret.name }}{{- fail "use a separate gateway metrics Secret, never the controller API key" -}}{{- end -}}
+  {{- if or (eq $sm.apiKeySecret.name $sm.gatewayTokenSecret.name) (and $sm.controllerTokenSecret (eq $sm.controllerTokenSecret.name $sm.gatewayTokenSecret.name)) -}}
+    {{- fail "use a separate gateway metrics Secret, never the controller API key or scrape token" -}}
+  {{- end -}}
   {{- $_ := set $out "metricsTokenFile" "/run/cellglen-runtime/private/metrics-token" -}}
 {{- end -}}
 {{- $out = mustMergeOverwrite $out (deepCopy $g.extraConfig) -}}

@@ -4,18 +4,23 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/controlstreams"
@@ -93,6 +98,92 @@ func TestPolicyPushRejectsWithoutChangingLKGAndRestoresOffline(t *testing.T) {
 	mustOK(t, h.client.ApplyStreamPolicy(t.Context(), p))
 	if h.agent.hasBrokerRoutes([]string{"internal"}) {
 		t.Fatal("retired grant still usable")
+	}
+}
+
+type policyWatchTransport func(*http.Request) (*http.Response, error)
+
+func (f policyWatchTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestPolicyWatchRecoversOnlyOnValidResponse(t *testing.T) {
+	const revision = 7
+	disconnected := controlstreams.PolicyACK{Revision: revision, AppliedRevision: revision, Status: "disconnected_lkg"}
+	applied := controlstreams.PolicyACK{Revision: revision, AppliedRevision: revision, Status: "applied"}
+	rejected := controlstreams.PolicyACK{Revision: 8, AppliedRevision: revision, Status: "rejected_lkg", Reason: "invalid_policy"}
+
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body       io.Reader
+		rejectsLKG bool
+	}{
+		{name: "unexpected_status", status: http.StatusForbidden},
+		{name: "oversized_body", status: http.StatusOK, body: strings.NewReader(strings.Repeat("x", controlstreams.MaxBytes+1))},
+		{name: "read_error", status: http.StatusOK, body: iotest.ErrReader(errors.New("read failed"))},
+		{name: "stale_policy", status: http.StatusOK, body: strings.NewReader(`{"revision":7}`)},
+		{name: "rejected_policy", status: http.StatusOK, body: strings.NewReader(`{"revision":8}`), rejectsLKG: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				cfg := Config{ID: "node", ClusterID: "cluster", ControllerIdentity: "controller", ControlPlaneURLs: []string{"replica://first", "replica://second"}}
+				s := newAgentStreams(cfg)
+				s.policy.Store(&controlstreams.PolicyBundle{Revision: revision})
+				s.ack.Store(&disconnected)
+				tlsState := &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: cfg.ControllerIdentity}}}}
+				afterFailure, afterSuccess, afterOutage := disconnected, applied, disconnected
+				if tc.rejectsLKG {
+					afterFailure, afterSuccess, afterOutage = rejected, rejected, rejected
+				}
+				steps := []struct {
+					host   string
+					ack    controlstreams.PolicyACK
+					status int
+					body   io.Reader
+				}{
+					{"first", disconnected, tc.status, tc.body},
+					// The first replica has failed; the second has not replied yet.
+					{"second", afterFailure, http.StatusNotModified, nil},
+					{"second", afterSuccess, http.StatusServiceUnavailable, nil},
+					{"first", afterSuccess, http.StatusServiceUnavailable, nil},
+					{"first", afterOutage, http.StatusNotModified, nil},
+					{"first", afterSuccess, 0, nil},
+				}
+				attempts := 0
+				transport := &http.Transport{}
+				transport.RegisterProtocol("replica", policyWatchTransport(func(r *http.Request) (*http.Response, error) {
+					if attempts >= len(steps) {
+						t.Error("unexpected extra policy watch request")
+						cancel()
+						return nil, ctx.Err()
+					}
+					want := steps[attempts]
+					attempts++
+					if r.URL.Host != want.host || r.URL.Query().Get("since") != "7" {
+						t.Errorf("poll %d = %s, want host %s and unchanged LKG cursor", attempts, r.URL, want.host)
+					}
+					if got := s.ack.Load(); got == nil || *got != want.ack {
+						t.Errorf("ACK before poll %d (%s) = %+v, want %+v", attempts, r.URL.Host, got, want.ack)
+					}
+					if want.status == 0 {
+						cancel()
+						return nil, ctx.Err()
+					}
+					res := &http.Response{StatusCode: want.status, Body: http.NoBody, TLS: tlsState}
+					if want.body != nil {
+						res.Body = io.NopCloser(want.body)
+					}
+					return res, nil
+				}))
+				a := &Agent{cfg: cfg, streams: s, heartbeatTransport: transport}
+				a.watchStreams(ctx)
+				a.wg.Wait()
+				if attempts != len(steps) {
+					t.Fatalf("got %d policy polls, want %d", attempts, len(steps))
+				}
+			})
+		})
 	}
 }
 

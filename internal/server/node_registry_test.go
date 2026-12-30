@@ -345,6 +345,64 @@ func openRegistryController(t *testing.T, cfg testpg.Config, now func() time.Tim
 	return s
 }
 
+func TestNodeRegistryPostgresReadOnly(t *testing.T) {
+	cfg := testpg.New(t)
+	ctx := t.Context()
+	writer := openRegistryController(t, cfg, registryTestTime)
+	active, err := writer.RegisterNode(ctx, registryTestNode("active"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	retired, err := writer.RegisterNode(ctx, registryTestNode("retired"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.RemoveNode(ctx, retired.NodeID, retired.Revision); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("open without migration lock", func(t *testing.T) {
+		// A reader must not wait for the controller's migration lock.
+		_, unlock, tx, err := store.BeginMigrationTx(t.Context(), writer.db, "cellglen-cluster-nodes:"+cfg.Schema, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		defer tx.Rollback()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		reader, err := OpenReadOnlyPostgresNodeRegistry(ctx, cfg.DSNFile, cfg.Schema, store.PostgresTLSStrict, registryTestTime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+
+		nodes, tombstones, revision, err := reader.ListNodeDirectory(ctx)
+		if err != nil || revision != retired.Revision+1 || len(nodes) != 1 || nodes[0].NodeID != active.NodeID ||
+			len(tombstones) != 1 || tombstones[0].NodeID != retired.NodeID || tombstones[0].Incarnation != retired.Incarnation {
+			t.Fatalf("read-only directory = %+v, %+v, revision %d, %v", nodes, tombstones, revision, err)
+		}
+		if _, err := reader.UpdateNodeLabels(ctx, active.NodeID, active.Revision, map[string]string{"region": "south"}); !errors.Is(err, errPostgresNodeRegistryReadOnly) {
+			t.Fatalf("read-only registry did not explicitly refuse update: %v", err)
+		}
+	})
+
+	t.Run("missing tombstone table", func(t *testing.T) {
+		if _, err := writer.db.ExecContext(t.Context(), `DROP TABLE `+writer.tombstoneTable); err != nil {
+			t.Fatal(err)
+		}
+		reader, err := OpenReadOnlyPostgresNodeRegistry(t.Context(), cfg.DSNFile, cfg.Schema, store.PostgresTLSStrict, registryTestTime)
+		if err == nil {
+			reader.Close()
+			t.Fatal("opened registry with a missing tombstone table")
+		}
+		var state interface{ SQLState() string }
+		if !errors.As(err, &state) || state.SQLState() != "42P01" {
+			t.Fatalf("expected an undefined table error: %v", err)
+		}
+	})
+}
+
 func TestNodeRegistryPostgresCRUDAndCAS(t *testing.T) {
 	cfg := testpg.New(t)
 	conn, defaultStatementTimeoutInjected, err := store.ReadPostgresConfigForMigration(cfg.DSNFile, store.PostgresTLSStrict)

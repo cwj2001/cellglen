@@ -38,9 +38,13 @@ type identityStream struct {
 
 	// A successful poll can age tombstones out without changing the store
 	// revision. Track that local generation as well as DirectoryRevision.
-	projected   *NodeDirectorySnapshot
-	ttl         time.Duration
-	renewMargin time.Duration
+	projected *NodeDirectorySnapshot
+	// Only a successful local projection advances this baseline. Installing
+	// a peer's head must not turn our stale view into a new local update.
+	staticNodes  []controlstreams.NodeDirectoryRow
+	staticFences map[string]string
+	ttl          time.Duration
+	renewMargin  time.Duration
 }
 
 type streamSigner struct {
@@ -346,8 +350,14 @@ func (s *Server) refreshIdentityLocked(ctx context.Context, cfg *Config, signer 
 		dirRev = directory.Revision
 	}
 	now := time.Now()
+	var probe controlstreams.IdentityTopologySnapshot
+	var staticChanged bool
+	if directory == nil {
+		s.populateIdentityDirectory(&probe, nil, dirRev)
+		staticChanged = stream.staticFences == nil || !stream.sameStatic(&probe)
+	}
 	if cfg == nil && !rotating && previous != nil && previous.full.DirectoryRevision == dirRev &&
-		stream.projected == directory && !stream.renewalDue(previous.full, now) {
+		stream.projected == directory && !staticChanged && !stream.renewalDue(previous.full, now) {
 		return nil
 	}
 	if s.directory != nil && s.directory.stale(now) {
@@ -404,14 +414,19 @@ func (s *Server) refreshIdentityLocked(ctx context.Context, cfg *Config, signer 
 		slices.Sort(next.RevokedSerials)
 		next.RevokedSerials = slices.Compact(next.RevokedSerials)
 	}
-	if dirRev < stored.DirectoryRevision && s.cfg.PostgresDSNFile != "" {
-		// The registry poll can lag another replica's published fence.
-		// Apply the new roles without ever reconstructing an older directory.
+	switch {
+	case dirRev < stored.DirectoryRevision && s.cfg.PostgresDSNFile != "", directory == nil && !staticChanged:
+		// Renew or rotate roles against the latest verified shared directory.
 		next.DirectoryRevision = stored.DirectoryRevision
 		next.NodeDirectory = stored.NodeDirectory
 		next.FencedIncarnations = stored.FencedIncarnations
-	} else {
+	case directory != nil:
 		s.populateIdentityDirectory(&next, directory, dirRev)
+	case s.cfg.PostgresDSNFile != "" && stored.Revision != 0 && !stream.sameStatic(&stored):
+		stream.rebaseStatic(&next, &stored, &probe)
+	default:
+		next.NodeDirectory = probe.NodeDirectory
+		next.FencedIncarnations = probe.FencedIncarnations
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -449,7 +464,57 @@ func (s *Server) refreshIdentityLocked(ctx context.Context, cfg *Config, signer 
 		return err
 	}
 	stream.projected = directory
+	stream.staticNodes, stream.staticFences = probe.NodeDirectory, probe.FencedIncarnations
 	return nil
+}
+
+func (stream *identityStream) sameStatic(view *controlstreams.IdentityTopologySnapshot) bool {
+	return slices.Equal(stream.staticNodes, view.NodeDirectory) && maps.Equal(stream.staticFences, view.FencedIncarnations)
+}
+
+// Apply only locally changed owners and fences when a peer has also published.
+// An unchanged mount on restart cannot replace a newer shared incarnation.
+func (stream *identityStream) rebaseStatic(next, stored, local *controlstreams.IdentityTopologySnapshot) {
+	fences := make(map[string]string, len(stored.FencedIncarnations))
+	maps.Copy(fences, stored.FencedIncarnations)
+	for id, old := range stream.staticFences {
+		if local.FencedIncarnations[id] == "" && fences[id] == old {
+			delete(fences, id)
+		}
+	}
+	for id, inc := range local.FencedIncarnations {
+		if old := stream.staticFences[id]; inc != old && (fences[id] == "" || fences[id] == old) {
+			fences[id] = inc
+		}
+	}
+	rows := make(map[string]controlstreams.NodeDirectoryRow, len(stored.NodeDirectory))
+	for _, row := range stored.NodeDirectory {
+		rows[row.NodeID] = row
+	}
+	old := make(map[string]controlstreams.NodeDirectoryRow, len(stream.staticNodes))
+	for _, row := range stream.staticNodes {
+		old[row.NodeID] = row
+	}
+	for _, row := range local.NodeDirectory {
+		id := row.NodeID
+		if row != old[id] && (stream.staticFences != nil || rows[id].NodeID == "") {
+			rows[id] = row
+		}
+		delete(old, id)
+	}
+	for id, row := range old {
+		if rows[id] == row {
+			delete(rows, id)
+		}
+	}
+	next.FencedIncarnations = fences
+	next.NodeDirectory = nil
+	for id, row := range rows {
+		if fences[id] != row.Incarnation {
+			next.NodeDirectory = append(next.NodeDirectory, row)
+		}
+	}
+	sortIdentityDirectory(next.NodeDirectory)
 }
 
 func (s *Server) populateIdentityDirectory(next *controlstreams.IdentityTopologySnapshot, directory *NodeDirectorySnapshot, dirRev uint64) {
@@ -485,7 +550,11 @@ func (s *Server) populateIdentityDirectory(next *controlstreams.IdentityTopology
 		next.NodeDirectory = append(next.NodeDirectory, controlstreams.NodeDirectoryRow{NodeID: id, Identity: id, Incarnation: inc, URL: n.config.Address})
 	}
 	s.router.mu.RUnlock()
-	slices.SortFunc(next.NodeDirectory, func(a, b controlstreams.NodeDirectoryRow) int { return strings.Compare(a.NodeID, b.NodeID) })
+	sortIdentityDirectory(next.NodeDirectory)
+}
+
+func sortIdentityDirectory(rows []controlstreams.NodeDirectoryRow) {
+	slices.SortFunc(rows, func(a, b controlstreams.NodeDirectoryRow) int { return strings.Compare(a.NodeID, b.NodeID) })
 }
 
 // install is serialized with the CAS writer. The directory projection gets

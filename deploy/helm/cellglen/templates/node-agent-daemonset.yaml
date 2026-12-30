@@ -3,6 +3,16 @@
 {{- $socketDir := dir .Values.nodeAgent.vmmHelper.socketPath }}
 {{- $n := .Values.nodeAgent }}
 {{- $kvm := dict "root" . "sidecar" $sidecar "worker" true "psi" (and $n.config.psi $n.config.psi.enabled) }}
+{{- $mounts := concat (list (dict "name" "runtime-private" "mountPath" "/run/cellglen-runtime" "readOnly" true))
+                      (include "cellglen.kvmMounts" $kvm | fromYamlArray) }}
+{{- if $n.tls.hostTlsDir }}
+{{- $mounts = append $mounts (dict "name" "node-tls-raw" "mountPath" "/mnt/node-tls" "readOnly" true) }}
+{{- end }}
+{{- if and $n.templateStore.enabled $n.templateStore.localDir }}
+{{- $mounts = append $mounts (dict "name" "template-store" "mountPath" $n.templateStore.localDir "readOnly" true) }}
+{{- end }}
+{{- $mountPlan := dict "root" . "component" "node-agent" "mounts" $mounts "volumes" (list) "kvm" true }}
+{{- include "cellglen.addScratchMounts" $mountPlan }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -148,6 +158,9 @@ spec:
               readOnly: true
             - name: cgroup-root
               mountPath: {{ $n.hostPaths.cgroupRoot | quote }}
+            - name: run-netns
+              mountPath: /run/netns
+              mountPropagation: Bidirectional
         {{- end }}
       containers:
         - name: node-agent
@@ -189,24 +202,14 @@ spec:
           resources:
             {{- toYaml .Values.nodeAgent.resources | nindent 12 }}
           volumeMounts:
-            - name: runtime-private
-              mountPath: /run/cellglen-runtime
-              readOnly: true
-            {{- include "cellglen.kvmMounts" $kvm | nindent 12 }}
-            {{- if $n.tls.hostTlsDir }}
-            - name: node-tls-raw
-              mountPath: /mnt/node-tls
-              readOnly: true
-            {{- end }}
-            {{- if and $n.templateStore.enabled $n.templateStore.localDir }}
-            - name: template-store
-              mountPath: {{ $n.templateStore.localDir | quote }}
-              readOnly: true
-            {{- end }}
+            {{- toYaml $mountPlan.mounts | nindent 12 }}
         {{- include "cellglen.sync" (dict "root" . "role" $n) | nindent 8 }}
       volumes:
         {{- include "cellglen.runtimeVolumes" (dict "root" . "role" $n "component" "node-agent" "config" "node" "postgres" false "store" (and $n.templateStore.enabled $n.templateStore)) | nindent 8 }}
         {{- include "cellglen.kvmVolumes" $kvm | nindent 8 }}
+        {{- with $mountPlan.volumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
         {{- if $n.tls.hostTlsDir }}
         - name: node-tls-raw
           hostPath:

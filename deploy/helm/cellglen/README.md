@@ -188,6 +188,13 @@ helm upgrade --install cellglen deploy/helm/cellglen \
 
 > **Security Warning**: Only `nodeAgent.vmmHelper.mode=sidecar` runs a privileged root `vmm-helper` container in the Pod. The agent itself remains unprivileged in both modes. Prefer `host-systemd` whenever available.
 
+Only the helper sidecar mounts the host network namespace directory
+(`nodeAgent.hostPaths.netnsDir`, default `/run/netns`) with bidirectional propagation.
+Node agents, embedded SQLite controllers, and local Firecracker builders use a
+disk-backed `/tmp` volume sized by `nodeAgent.tmpDir.sizeLimit` (default `2Gi`)
+unless an existing writable volume is already mounted there. A template builder
+also reuses an existing writable volume mounted at its configured work directory.
+
 `host-systemd` mounts the installed root-owned policy file read-only. Make it
 readable by the worker (e.g. root and its group, `0640`); restart the pod after
 atomic file replacement. Sidecar mode instead derives `nodeUID`, paths and cgroup
@@ -274,8 +281,11 @@ networkPolicy:
       ports: [{protocol: TCP, port: 4318}, {protocol: TCP, port: 4317}]
 ```
 
-`metricsIngressFrom` grants controller HTTPS access even without a
-ServiceMonitor. It also admits ServiceMonitor scrapes on a restricted gateway.
+`metricsIngressFrom` grants controller and node-agent HTTPS access even without
+a ServiceMonitor. It also admits ServiceMonitor scrapes on a restricted gateway.
+If no metrics peers are supplied, enabling both the node-agent ServiceMonitor
+and the node-agent Service admits Prometheus Operator pods by label on the
+node-agent HTTPS port.
 NetworkPolicy cannot distinguish metrics paths from other HTTPS routes.
 If both `metricsIngressFrom` and `controllerIngressFrom` are empty, enabling
 ServiceMonitor admits pods labeled `app.kubernetes.io/name: prometheus` **and**
@@ -422,11 +432,17 @@ The aggregate labels series by the stable `node_id`, excludes fenced nodes,
 and emits `sandbox_node_diagnostic_scrape_success` for collection failures
 without inventing capacity samples. Set `monitoring.serviceMonitor.nodeIds`
 to use explicit per-node endpoints instead. The Operator
-`ServiceMonitor` uses `authorization.credentials` (Bearer), not unsupported
-custom headers. Set `apiKeySecret` to a Secret selector holding the **raw**
-management API key, not its hash. Only these metrics GETs accept the bearer
-form in addition to `X-API-KEY`; do not send both. Treat this Secret as an
-administrator credential. Scrape annotations alone do not supply auth.
+`ServiceMonitor` uses `authorization.credentials` (Bearer), not custom headers.
+Set `monitoring.serviceMonitor.controllerTokenSecret` to a Secret selector
+(`{name, key}`) holding a **raw**, high-entropy read-only scrape token. The chart
+makes the same token available to the controller; when the ServiceMonitor is
+in a different namespace, provide the Secret in both namespaces.
+Without this setting, the ServiceMonitor still uses `apiKeySecret` and its raw
+management key. For independently managed scrapers, the controller also accepts
+either `controller.config.metricsApiKeySha256` (a 64-hex digest) or
+`controller.config.metricsTokenFile` (an absolute path to a private `0600` file).
+The read-only token works only on these metrics GETs; the management API key
+continues to work there. Scrape annotations alone do not supply auth.
 
 When monitoring and the gateway are enabled, `/metrics` on gateway HTTPS
 exports routing-node count, dispatched requests, HTTP counts and latency,
@@ -441,6 +457,19 @@ with the appropriate CA and certificate `serverName` (targets are Pod IPs).
 Use `networkPolicy.metricsIngressFrom` to restrict scrape sources as described
 above. Do not route scrapes through public guest Ingress.
 
+Set `monitoring.serviceMonitor.nodeAgent.enabled: true` to scrape node-agents
+directly over HTTPS mTLS at `/metrics`. This requires the node-agent workload
+and its headless Service and is independent of the controller/gateway monitors.
+With cert-manager and a monitor in the release namespace, the chart defaults to
+the metrics-only client certificate and CA, never a management key. Set only
+the fields you need to override, such as `serverName`. Otherwise, supply complete
+`cert` and `keySecret` selectors in `monitoring.serviceMonitor.nodeAgent.tlsConfig`
+for objects in the monitor namespace, plus any CA and server name overrides
+needed to verify the node certificate. Set `nodeAgent.config.metricsIdentity`
+to the client certificate's Common Name.
+Nodes using host-managed certificates must trust the metrics client CA; their
+server certificates must match the scrape `serverName` and CA.
+
 ### OTLP, sandbox metrics, and extra config
 
 `controller.config` and `nodeAgent.config` expose `otlp` and `sandboxMetrics`.
@@ -450,6 +479,11 @@ credentials in values or ConfigMaps. `nodeAgent.config.metricsIdentity` is the
 client certificate CN for direct node scrapes, distinct from the controller's
 ServiceMonitor API key. `controller.config.metricsIdentity` is a role object
 that can publish the same metrics identity through the signed topology.
+
+For HTTP `eventSink` exports, `headersFile` and `caFile` on either role refer
+to mounted files, not inline credentials. Both options require `httpEndpoint`
+and cannot be used with `jsonlPath`. A custom CA requires HTTPS, as do headers
+for non-loopback endpoints.
 
 `controller.extraConfig`, `gateway.extraConfig`, and `nodeAgent.extraConfig`
 deep-merge non-secret runtime JSON over the chart defaults. Use the exact
@@ -608,7 +642,8 @@ applies after startup.
 | `nodeAgent.templateStore.enabled` | Enable shared template bundle store and local cache dir | `false` |
 | `nodeAgent.config.templateCacheMaxBytes` | Template cache byte limit; zero uses the disk quota cache budget if enabled | unset |
 | `nodeAgent.checkpointStore.enabled` | Enable host-side S3 checkpoint store | `false` |
-| `monitoring.serviceMonitor.enabled` | Create Prometheus Operator `ServiceMonitor` | `false` |
+| `monitoring.serviceMonitor.enabled` | Create controller and gateway Prometheus Operator `ServiceMonitor` resources | `false` |
+| `monitoring.serviceMonitor.nodeAgent.enabled` | Scrape the node-agent headless Service using mTLS | `false` |
 | `monitoring.scrapeAnnotations.enabled` | Add `prometheus.io/*` annotations to controller Service | `false` |
 | `networkPolicy.enabled` | Create per-role `NetworkPolicy` manifests | `false` |
 | `networkPolicy.nodeCIDRs` | KVM management networks, required when policies are enabled | `[]` |

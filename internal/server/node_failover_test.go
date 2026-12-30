@@ -3,11 +3,15 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -395,16 +399,60 @@ func TestFailoverPartitionBreaker(t *testing.T) {
 	for i := range 18 {
 		f.nodes = append(f.nodes, ObservedNodeHealth{NodeID: fmt.Sprintf("peer-%d", i), Healthy: i >= 9, Fenced: i == 9})
 	}
+	now := time.Unix(1_800_000_000, 0)
+	f.leases.Now = func() time.Time { return now }
+	f.nodes[0].FencedAt = now.Add(-time.Minute)
 	c := newTestFailoverController(t, f.config("ctrl"))
+
+	var logs bytes.Buffer
+	defer slog.SetDefault(slog.Default())
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	checkWarning := func() {
+		t.Helper()
+		dec := json.NewDecoder(&logs)
+		var warning struct {
+			Level      string `json:"level"`
+			DeadNodes  int    `json:"deadNodes"`
+			TotalNodes int    `json:"totalNodes"`
+		}
+		if err := dec.Decode(&warning); err != nil || warning.Level != "WARN" || warning.DeadNodes != 11 || warning.TotalNodes != 20 {
+			t.Fatalf("want partition warning for 11/20 nodes; got %+v, %v", warning, err)
+		}
+		if err := dec.Decode(&warning); err != io.EOF {
+			t.Fatalf("expected one warning per window; extra entry or error: %+v, %v", warning, err)
+		}
+	}
+
 	// One failed source, nine unreachable peers and one fenced peer: 11/20.
 	reconcileFailover(t, c)
+	checkWarning()
+	now = now.Add(29 * time.Second)
+	reconcileFailover(t, c)
+	if logs.Len() != 0 {
+		t.Fatalf("repeated partition warning before the cooldown: %s", &logs)
+	}
+	now = now.Add(time.Second)
+	reconcileFailover(t, c)
+	checkWarning()
 	if f.listings != 0 || len(f.restores) != 0 {
 		t.Fatal("failover ran during a 55% partition")
 	}
 	f.nodes[11].Fenced = false
 	reconcileFailover(t, c)
-	if len(f.pins) != 1 {
-		t.Fatal("failover did not resume below 55%")
+	if len(f.pins) != 1 || logs.Len() != 0 {
+		t.Fatal("failover did not resume quietly below 55%")
+	}
+
+	const key = "scrape-key"
+	s := &Server{sandboxGateway: &sandboxGateway{apiKeyHash: sha256.Sum256([]byte(key))}, failover: c}
+	mux := http.NewServeMux()
+	s.registerDiagnosticRoutes(mux)
+	r := httptest.NewRequest(http.MethodGet, "/v1/diagnostics/failover/metrics", nil)
+	r.Header.Set("X-API-KEY", key)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "cellglen_failover_partition_suppressions_total 3\n") {
+		t.Fatalf("failover scrape did not count each suppression: %d %s", w.Code, w.Body)
 	}
 }
 
@@ -597,16 +645,18 @@ func TestNodeFailoverMetricsAndPrometheus(t *testing.T) {
 	}
 	var parser expfmt.TextParser
 	families, err := parser.TextToMetricFamilies(&buf)
-	if err != nil || len(families) != 5 {
-		t.Fatalf("parse Prometheus exposition: families=%d err=%v", len(families), err)
-	}
-	for name, value := range map[string]float64{
+	wantCounters := map[string]float64{
 		"cellglen_failover_nodes_detected_dead_total":                1,
+		"cellglen_failover_partition_suppressions_total":             0,
 		"cellglen_failover_relocations_attempted_total":              5,
 		"cellglen_failover_relocations_succeeded_total":              3,
 		"cellglen_failover_relocations_failed_total":                 2,
 		"cellglen_failover_relocations_skipped_already_leased_total": 4,
-	} {
+	}
+	if err != nil || len(families) != len(wantCounters) {
+		t.Fatalf("parse Prometheus exposition: families=%d err=%v", len(families), err)
+	}
+	for name, value := range wantCounters {
 		family := families[name]
 		if family == nil || family.GetType() != dto.MetricType_COUNTER || family.GetHelp() == "" || len(family.Metric) != 1 || family.Metric[0].GetCounter().GetValue() != value {
 			t.Errorf("want %s counter %v with help; got %v", name, value, family)

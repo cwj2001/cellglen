@@ -1,14 +1,48 @@
+{{- define "cellglen.nodeMonitorTLS" -}}
+{{- $sm := .Values.monitoring.serviceMonitor -}}
+{{- $managed := .Values.certManager.enabled -}}
+{{- $external := and $sm.namespace (ne $sm.namespace .Release.Namespace) -}}
+{{- $tls := dict -}}
+{{- if and $managed (not $external) -}}
+  {{- $metricsCert := include "cellglen.managedTLSSecret" (dict "root" . "role" "metrics") -}}
+  {{- $tls = dict
+        "ca" (dict "secret" (dict "name" $metricsCert "key" "ca.crt"))
+        "cert" (dict "secret" (dict "name" $metricsCert "key" "tls.crt"))
+        "keySecret" (dict "name" $metricsCert "key" "tls.key")
+        "serverName" (include "cellglen.serviceFQDN" (dict "root" . "component" "node-agent")) -}}
+{{- end -}}
+{{/* Replace selectors as units so a ConfigMap override never retains a Secret. */}}
+{{- range $name, $value := $sm.nodeAgent.tlsConfig -}}
+  {{- $_ := set $tls $name $value -}}
+{{- end -}}
+{{- $certRef := dict -}}
+{{- $cert := $tls.cert -}}
+{{- if and (kindIs "map" $cert) (ne (hasKey $cert "secret") (hasKey $cert "configMap")) -}}
+  {{- $certRef = index $cert (ternary "secret" "configMap" (hasKey $cert "secret")) -}}
+{{- end -}}
+{{- range $field, $ref := dict "cert" $certRef "keySecret" $tls.keySecret -}}
+  {{- if not (and (kindIs "map" $ref) (kindIs "string" $ref.name) $ref.name (kindIs "string" $ref.key) $ref.key) -}}
+    {{- if $external -}}
+      {{- fail (printf "node-agent ServiceMonitor outside the release namespace requires tlsConfig with a complete %s selector in the ServiceMonitor namespace" $field) -}}
+    {{- end -}}
+    {{- fail (printf "monitoring.serviceMonitor.nodeAgent.tlsConfig requires a complete %s selector" $field) -}}
+  {{- end -}}
+{{- end -}}
+{{- toJson $tls -}}
+{{- end -}}
+
 {{- $sm := .Values.monitoring.serviceMonitor }}
-{{- if $sm.enabled }}
-{{- range $component := list "controller" "gateway" }}
-{{- $role := index $.Values $component }}
-{{- if $role.enabled }}
+{{- $node := default dict $sm.nodeAgent }}
+{{- range $component := list "controller" "gateway" "node-agent" }}
+{{- $isNode := eq $component "node-agent" }}
+{{- $role := index $.Values (ternary "nodeAgent" $component $isNode) }}
+{{- if and $role.enabled (or (and $isNode $node.enabled $role.service.enabled) (and (not $isNode) $sm.enabled)) }}
 {{- $paths := list "/metrics" }}
 {{- $secret := $sm.gatewayTokenSecret }}
-{{- $tls := deepCopy $sm.gatewayTlsConfig }}
+{{- $tls := $sm.gatewayTlsConfig }}
 {{- if eq $component "controller" }}
-  {{- $secret = $sm.apiKeySecret }}
-  {{- $tls = deepCopy $sm.tlsConfig }}
+  {{- $secret = default $sm.apiKeySecret $sm.controllerTokenSecret }}
+  {{- $tls = $sm.tlsConfig }}
   {{- $paths = list "/v1/diagnostics/red/metrics" }}
   {{- if kindIs "map" $role.config.nodeFailover }}
     {{- $paths = append $paths "/v1/diagnostics/failover/metrics" }}
@@ -21,11 +55,11 @@
     {{- range $role.nodes }}{{- $ids = append $ids .id }}{{- end }}
   {{- end }}
   {{- range $ids }}{{- $paths = append $paths (printf "/v1/diagnostics/nodes/%s/metrics" .) }}{{- end }}
+{{- else if $isNode }}
+  {{- $tls = include "cellglen.nodeMonitorTLS" $ | fromJson }}
 {{- end }}
-{{- if and $.Values.certManager.enabled (or (eq $component "controller") $.Values.certManager.manageGatewayPublicTLS) }}
-  {{- if not $tls.serverName }}
-    {{- $_ := set $tls "serverName" (include "cellglen.serviceFQDN" (dict "root" $ "component" $component)) }}
-  {{- end }}
+{{- if and (not $isNode) $.Values.certManager.enabled (or (eq $component "controller") $.Values.certManager.manageGatewayPublicTLS) (not $tls.serverName) }}
+  {{- $tls = merge (dict "serverName" (include "cellglen.serviceFQDN" (dict "root" $ "component" $component))) $tls }}
 {{- end }}
 ---
 apiVersion: monitoring.coreos.com/v1
@@ -59,11 +93,13 @@ spec:
       path: {{ . | quote }}
       interval: {{ $sm.interval | quote }}
       scrapeTimeout: {{ $sm.scrapeTimeout | quote }}
+      {{- if not $isNode }}
       authorization:
         type: Bearer
         credentials:
           name: {{ required "metrics Secret name required" $secret.name | quote }}
           key: {{ required "metrics Secret key required" $secret.key | quote }}
+      {{- end }}
       tlsConfig:
         {{- toYaml $tls | nindent 8 }}
       {{- with $sm.relabelings }}
@@ -75,6 +111,5 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     {{- end }}
-{{- end }}
 {{- end }}
 {{- end }}

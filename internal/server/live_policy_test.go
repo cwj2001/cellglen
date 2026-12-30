@@ -2,8 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -118,6 +120,119 @@ func TestControllerStreamPolicyKeepsOutboxPin(t *testing.T) {
 	}
 	emitControllerOutboxIDs(t, app, "local-reload")
 	awaitControllerOutboxIDs(t, oldBatches, "local-reload")
+}
+
+func TestControllerCredentialedEventOutboxReloadKeepsPathsAndDestinationPinned(t *testing.T) {
+	type delivery struct{ id, authorization string }
+	deliveries := make(chan delivery, 8)
+	collector := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch struct{ Events []observability.RuntimeEvent }
+		if r.URL.Path != "/events" || r.Method != http.MethodPost || r.Header.Get("X-CellGlen-Outbox-Batch") == "" ||
+			json.NewDecoder(r.Body).Decode(&batch) != nil {
+			t.Error("expected a POST from the durable event outbox to the pinned path")
+		}
+		for _, event := range batch.Events {
+			select {
+			case deliveries <- delivery{event.EventID, r.Header.Get("Authorization")}:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer collector.Close()
+	root := t.TempDir()
+	target := EventSinkConfig{
+		HTTPEndpoint: collector.URL + "/events", HeadersFile: filepath.Join(root, "headers.json"),
+		CAFile: filepath.Join(root, "ca.pem"), OutboxDir: filepath.Join(root, "outbox"),
+	}
+	writeHeaders := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(target.HeadersFile, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeHeaders(`{"Authorization":"Bearer initial"}`)
+	if err := os.WriteFile(target.CAFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: collector.Certificate().Raw}), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := registryControllerConfig(t, newControllerCA(t))
+	cfg.EventSink = &target
+	path := filepath.Join(root, "controller.json")
+	writeReloadConfig(t, path, cfg)
+	if _, err := NewServerHotReloader(path, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	app, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	emit := func(id, authorization string) {
+		t.Helper()
+		emitControllerOutboxIDs(t, app, id)
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		for {
+			select {
+			case got := <-deliveries:
+				// Stopping delivery can leave an acknowledged HTTP request in
+				// the outbox for another attempt, so match by the stable ID.
+				if got.id == id {
+					if got.authorization != authorization {
+						t.Fatalf("event %q was not authenticated with the expected header", id)
+					}
+					return
+				}
+			case <-deadline.C:
+				t.Fatalf("no authenticated delivery of %q", id)
+			}
+		}
+	}
+	publish := func(sink string, want int) {
+		t.Helper()
+		body := `{"schemaVersion":1,"clusterId":"test","scope":{"kind":"cluster"},"observability":{"eventSink":` + sink + `}}`
+		resp := day2Request(app, http.MethodPost, "/internal/admin/policy", body, "test-key")
+		if resp.Code != want {
+			t.Fatalf("publish event sink: status %d, want %d: %s", resp.Code, want, resp.Body)
+		}
+	}
+
+	emit("startup", "Bearer initial")
+	publish(`{"headersFile":"/untrusted"}`, http.StatusBadRequest)
+	publish(`{"caFile":"/untrusted"}`, http.StatusBadRequest)
+	publish(`{"httpEndpoint":"`+collector.URL+`/different-path"}`, http.StatusBadRequest)
+	for _, change := range []func(*EventSinkConfig){
+		func(c *EventSinkConfig) { c.HTTPEndpoint = collector.URL + "/different-path" },
+		func(c *EventSinkConfig) { c.HeadersFile = filepath.Join(root, "different.json") },
+		func(c *EventSinkConfig) { c.CAFile = "" },
+	} {
+		next := target
+		change(&next)
+		cfg.EventSink = &next
+		writeReloadConfig(t, path, cfg)
+		if err := app.ReloadLocalConfig(); err == nil || !strings.Contains(err.Error(), "pinned eventSink credentials") {
+			t.Fatalf("expected a pin violation, got %v", err)
+		}
+	}
+
+	cfg.EventSink = &target
+	writeReloadConfig(t, path, cfg)
+	writeHeaders(`{"Authorization":["malformed"]}`)
+	if err := app.ReloadLocalConfig(); err == nil {
+		t.Fatal("reload accepted malformed headers at the pinned path")
+	}
+	emit("after-rejected-reload", "Bearer initial")
+	writeHeaders(`{"Authorization":"Bearer rotated"}`)
+	if err := app.ReloadLocalConfig(); err != nil {
+		t.Fatal(err)
+	}
+	emit("after-rotation", "Bearer rotated")
+
+	publish(`null`, http.StatusCreated)
+	publish(`{}`, http.StatusCreated)
+	emit("after-policy-reenable", "Bearer rotated")
 }
 
 func TestControllerSignalReloadRejectsOutboxPinChanges(t *testing.T) {

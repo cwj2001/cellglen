@@ -54,6 +54,8 @@ type Config struct {
 	NodeResources                worker.NodeResourceConfig           `json:"nodeResources"`
 	Conditions                   *nodeagent.NodeConditionConfig      `json:"conditions,omitempty"`
 	APIKeySHA256                 string                              `json:"apiKeySha256"`
+	MetricsAPIKeySHA256          string                              `json:"metricsApiKeySha256,omitempty"`
+	MetricsTokenFile             string                              `json:"metricsTokenFile,omitempty"`
 	SecretsKeyFile               string                              `json:"secretsKeyFile,omitempty"`
 	PreviousAPIKeySHA256         string                              `json:"previousApiKeySha256,omitempty"`
 	StorageBindings              []core.StorageBinding               `json:"storageBindings"`

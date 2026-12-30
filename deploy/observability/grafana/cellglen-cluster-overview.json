@@ -77,7 +77,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (operation) (rate(sandbox_operation_duration_seconds_count{job=\"cellglen-server\",operation=~\"create|restore|hibernate|delete\"}[5m]))",
+          "expr": "sum by (operation) (rate(sandbox_operation_duration_seconds_count{job=~\"cellglen-server|.*-controller\",operation=~\"create|restore|hibernate|delete\"}[5m]))",
           "legendFormat": "{{operation}}",
           "range": true,
           "datasource": {
@@ -159,7 +159,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(sandbox_operation_duration_seconds_bucket{operation=\"create\",job=\"cellglen-server\"}[5m])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(sandbox_operation_duration_seconds_bucket{operation=\"create\",job=~\"cellglen-server|.*-controller\"}[5m])))",
           "legendFormat": "Median",
           "range": true,
           "datasource": {
@@ -169,7 +169,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(sandbox_operation_duration_seconds_bucket{operation=\"create\",job=\"cellglen-server\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(sandbox_operation_duration_seconds_bucket{operation=\"create\",job=~\"cellglen-server|.*-controller\"}[5m])))",
           "legendFormat": "p95",
           "range": true,
           "datasource": {
@@ -220,7 +220,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (operation) (rate(sandbox_operation_errors_total{job=\"cellglen-server\"}[5m]))",
+          "expr": "sum by (operation) (rate(sandbox_operation_errors_total{job=~\"cellglen-server|.*-controller\"}[5m]))",
           "legendFormat": "{{operation}}",
           "range": true,
           "datasource": {
@@ -271,7 +271,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (reason) (rate(sandbox_admission_rejections_total{job=\"cellglen-server\"}[5m]))",
+          "expr": "sum by (reason) (rate(sandbox_admission_rejections_total{job=~\"cellglen-server|.*-controller\"}[5m]))",
           "legendFormat": "{{reason}}",
           "range": true,
           "datasource": {

@@ -257,6 +257,9 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	a.sharedFSExports = c.sharedFSExports()
 	a.starts.init(c)
 	a.redMetrics.Store(&observability.REDMetrics{})
+	if t != nil && len(t.TLSClientConfig.Certificates) != 0 {
+		a.redMetrics.Load().SetCertNotAfter(t.TLSClientConfig.Certificates[0].Leaf.NotAfter)
+	}
 	a.sandboxLocks = NewShardedSandboxLocks(DefaultSandboxLockShards)
 	a.expiryWheel = NewTimerWheel(TimerWheelConfig{TickInterval: 100 * time.Millisecond, Now: a.wallTime})
 	a.rewind, err = NewRewindManager(agentRewindBackend{a}, RewindConfig{Clock: a.wallTime})
@@ -1061,14 +1064,21 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		return errors.New("node HTTPS listener stopped")
 	case <-ctx.Done():
-		shutdownAgentHTTP(server)
+		shutdownAgentHTTP(server, a.cfg.Worker.OperationTimeoutSeconds)
 		<-done
 		return nil
 	}
 }
 
-func shutdownAgentHTTP(server *http.Server) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func agentHTTPDrainTimeout(seconds int) time.Duration {
+	if seconds == 0 {
+		seconds = 30
+	}
+	return time.Duration(min(max(seconds, 5), 90)) * time.Second
+}
+
+func shutdownAgentHTTP(server *http.Server, operationTimeoutSeconds int) {
+	ctx, cancel := context.WithTimeout(context.Background(), agentHTTPDrainTimeout(operationTimeoutSeconds))
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {
 		_ = server.Close()

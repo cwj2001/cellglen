@@ -4,9 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -198,32 +195,23 @@ func (b *gatewayUpstreamBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-const (
-	maxMetricsTokenBytes = 4 << 10
-	metricsConcurrency   = 16
-)
+const metricsConcurrency = 16
 
 // Both credential sources expose the same HTTP and TLS-SNI instrumentation.
 type gatewayScrape struct {
 	traffic      GatewayMetrics
 	tokenFile    string
-	digest       atomic.Pointer[[sha256.Size]byte]
+	auth         observability.PrometheusAuth
 	slots        chan struct{}
 	dataRequests atomic.Uint64
 }
 
 func newGatewayScrape(cfg *Config) (*gatewayScrape, error) {
-	digest, err := cfg.metricsDigest()
-	if err != nil {
-		return nil, err
-	}
-	if digest == nil && cfg.MetricsTokenFile == "" {
+	if cfg.MetricsAPIKeySHA256 == "" && cfg.MetricsTokenFile == "" {
 		return nil, nil
 	}
 	m := &gatewayScrape{tokenFile: cfg.MetricsTokenFile, slots: make(chan struct{}, metricsConcurrency)}
-	if digest != nil {
-		m.digest.Store(digest)
-	} else if err := m.reloadToken(); err != nil {
+	if err := m.auth.Reload(cfg.MetricsAPIKeySHA256, m.tokenFile); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -233,60 +221,7 @@ func (m *gatewayScrape) reloadToken() error {
 	if m == nil || m.tokenFile == "" {
 		return nil
 	}
-	digest, err := metricsTokenHash(m.tokenFile)
-	if err != nil {
-		// A removed or unsafe replacement revokes the previous token.
-		m.digest.Store(nil)
-		return err
-	}
-	m.digest.Store(&digest)
-	return nil
-}
-
-var errMetricsTokenFile = errors.New("metricsTokenFile must be a readable, owned, regular 0600 single-link file containing one bearer token")
-
-func metricsTokenHash(path string) ([sha256.Size]byte, error) {
-	f, err := privateFile(path, maxMetricsTokenBytes)
-	if err != nil {
-		return [sha256.Size]byte{}, errMetricsTokenFile
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, maxMetricsTokenBytes+1))
-	defer clear(raw)
-	token := bytes.TrimSpace(raw)
-	if err != nil || len(raw) > maxMetricsTokenBytes || !validMetricsToken(token) {
-		return [sha256.Size]byte{}, errMetricsTokenFile
-	}
-	return sha256.Sum256(token), nil
-}
-
-// The bearer grammar allows optional trailing padding, not separators or a
-// list of credentials.
-func validMetricsToken(token []byte) bool {
-	token = bytes.TrimRight(token, "=")
-	if len(token) == 0 {
-		return false
-	}
-	for _, c := range token {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
-			c == '-' || c == '.' || c == '_' || c == '~' || c == '+' || c == '/') {
-			return false
-		}
-	}
-	return true
-}
-
-func (m *gatewayScrape) authorize(r *http.Request) bool {
-	expected := m.digest.Load()
-	if expected == nil {
-		return false
-	}
-	keys := observability.PrometheusAPIKey(r)
-	if len(keys) != 1 || len(keys[0]) > maxMetricsTokenBytes {
-		return false
-	}
-	actual := sha256.Sum256([]byte(keys[0]))
-	return subtle.ConstantTimeCompare(actual[:], expected[:]) == 1
+	return m.auth.Reload("", m.tokenFile)
 }
 
 func (g *Gateway) serveMetrics(w http.ResponseWriter, r *http.Request) {
@@ -297,7 +232,7 @@ func (g *Gateway) serveMetrics(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusServiceUnavailable, "metrics busy")
 		return
 	}
-	if !g.scrape.authorize(r) {
+	if !g.scrape.auth.Authorize(observability.PrometheusAPIKey(r)) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		reject(w, http.StatusUnauthorized, "invalid metrics credentials")
 		return

@@ -143,13 +143,19 @@ func overlayController(c *Config, p controlstreams.PolicyBundle) error {
 				return err
 			}
 			if next := c.EventSink; next != nil {
-				if next.JSONLPath != "" || next.OutboxDir != "" {
+				if next.JSONLPath != "" || next.OutboxDir != "" || next.hasHTTPExportFiles() {
 					return errors.New("eventSink policy cannot supply host paths")
 				}
 				if pinned != nil {
 					next.OutboxDir = pinned.OutboxDir
 					if next.HTTPEndpoint == "" {
 						next.JSONLPath, next.HTTPEndpoint = pinned.JSONLPath, pinned.HTTPEndpoint
+					}
+					if pinned.hasHTTPExportFiles() {
+						if next.HTTPEndpoint != pinned.HTTPEndpoint {
+							return errors.New("eventSink policy cannot redirect a credentialed destination")
+						}
+						next.HeadersFile, next.CAFile = pinned.HeadersFile, pinned.CAFile
 					}
 				}
 			}
@@ -209,6 +215,11 @@ func (s *Server) prepareControllerPolicy(p controlstreams.PolicyBundle, local *C
 			if v.OutboxDir != pinnedOutbox {
 				return nil, nil, errors.New("reload cannot change pinned event outbox directory")
 			}
+			pinned := cfg.EventSink
+			if (v.hasHTTPExportFiles() || pinned.hasHTTPExportFiles()) && (pinned == nil ||
+				v.HTTPEndpoint != pinned.HTTPEndpoint || v.HeadersFile != pinned.HeadersFile || v.CAFile != pinned.CAFile) {
+				return nil, nil, errors.New("reload cannot change pinned eventSink credentials or their destination")
+			}
 		}
 		if v := local.OTLP; v != nil && (len(v.Headers) > 0 || v.CAFile != "" || v.HeadersFile != "") && (cfg.OTLP == nil || v.Endpoint != cfg.OTLP.Endpoint || v.CAFile != cfg.OTLP.CAFile || v.HeadersFile != cfg.OTLP.HeadersFile || !reflect.DeepEqual(v.Headers, cfg.OTLP.Headers)) {
 			return nil, nil, errors.New("reload cannot redirect pinned telemetry credentials")
@@ -252,14 +263,23 @@ func (s *Server) prepareControllerPolicy(p controlstreams.PolicyBundle, local *C
 		}
 	}
 	var commitSink func()
-	if v := cfg.EventSink; !reflect.DeepEqual(old.EventSink, v) {
+	// A local reload re-reads rotated credentials at the same pinned paths.
+	if v := cfg.EventSink; !reflect.DeepEqual(old.EventSink, v) || local != nil && v.hasHTTPExportFiles() {
 		switch {
 		case v != nil && v.OutboxDir != "":
 			var previous *observability.AsyncEventSink
 			if old.EventSink != nil && old.EventSink.OutboxDir == v.OutboxDir {
 				previous = oldSink
 			}
-			state.sink, commitSink, err = observability.PrepareOutboxReload(previous, v.OutboxDir, observability.NewHTTPBatchBackend(v.HTTPEndpoint, nil, nil), eventSinkOptions())
+			target, openErr := observability.OpenHTTPBatchBackend(v.HTTPEndpoint, v.HeadersFile, v.CAFile)
+			if openErr != nil {
+				abort()
+				return nil, nil, openErr
+			}
+			state.sink, commitSink, err = observability.PrepareOutboxReload(previous, v.OutboxDir, target, eventSinkOptions())
+			if err != nil {
+				_ = target.Close()
+			}
 		case v != nil && v.JSONLPath != "" && old.EventSink != nil && old.EventSink.JSONLPath == v.JSONLPath:
 			state.sink, commitSink, err = oldSink.PrepareJSONLReload(v.MaxBytes, v.MaxBackups, eventSinkOptions())
 		default:

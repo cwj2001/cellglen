@@ -162,6 +162,10 @@ class HelmChartValidationTests(HelmChartTestCase):
             ("privileged agent", {"nodeAgent": {"securityContext": {"privileged": True}}}),
             ("root agent", {"nodeAgent": {"podSecurityContext": {"runAsUser": 0}}}),
             ("noncanonical socket", {"nodeAgent": {"vmmHelper": {"socketPath": "/run/../helper.sock"}}}),
+            ("relative netns path", {"nodeAgent": {"hostPaths": {"netnsDir": "run/netns"}}}),
+            ("misspelled tmp limit", {"nodeAgent": {"tmpDir": {"size": "2Gi"}}}),
+            ("invalid metrics digest", {"controller": {"config": {"metricsApiKeySha256": "bad"}}}),
+            ("noncanonical metrics file", {"controller": {"config": {"metricsTokenFile": "/run/../metrics"}}}),
             ("invalid compressed IPv6", {"networkPolicy": {"nodeCIDRs": ["2001:::db8/64"]}}),
             ("multiple IPv6 prefixes", {"networkPolicy": {"nodeCIDRs": ["2001:db8::/64/64"]}}),
             ("invalid netBackend", {"nodeAgent": {"vmmHelper": {"netBackend": "auto"}}}),
@@ -316,6 +320,19 @@ class HelmChartValidationTests(HelmChartTestCase):
                 with self.subTest(file=str(path.relative_to(CHART_DIR)), check=desc):
                     self.assertIsNone(re.search(pattern, text), f"found {desc} in {path}")
 
+    def test_pdbs_require_multiple_replicas(self) -> None:
+        for replicas in (1, 2):
+            with self.subTest(replicas=replicas):
+                docs = self.render_chart({"controller": {"replicas": replicas},
+                                          "gateway": {"enabled": True, "replicas": replicas}})
+                budgets = {d["metadata"]["name"]: d["spec"] for d in docs if d["kind"] == "PodDisruptionBudget"}
+                roles = {"cellglen-controller", "cellglen-gateway"}
+                self.assertEqual(set(budgets), roles if replicas > 1 else set())
+                for role, spec in budgets.items():
+                    workload = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == role)
+                    self.assertEqual(spec["selector"], workload["spec"]["selector"])
+                    self.assertEqual(spec["minAvailable"], 1)
+
     def test_profile_default_ha_host_systemd(self) -> None:
         docs = self.render_chart()
         kinds = {(d["kind"], d["metadata"]["name"]) for d in docs}
@@ -388,6 +405,11 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertNotIn("CELLGLEN_VMM_HELPER_NFT_BACKEND", na_env)
         self.assertNotIn("CELLGLEN_FC_MEM_BACKEND", na_env)
         vols = {v["name"]: v for v in na_pod["volumes"]}
+        tmp = next(m for m in na_c["volumeMounts"] if m["mountPath"] == "/tmp")
+        self.assertEqual(vols[tmp["name"]]["emptyDir"], {"sizeLimit": "2Gi"})
+        self.assertFalse(tmp.get("readOnly", False))
+        self.assertNotIn("run-netns", vols)
+        self.assertNotIn("/tmp", {m["mountPath"] for m in ctrl_c["volumeMounts"]})
         self.assertEqual(vols["dev-kvm"]["hostPath"], {"path": "/dev/kvm", "type": "CharDevice"})
         self.assertEqual(vols["vmm-helper-socket"]["hostPath"], {"path": "/run/cellglen", "type": "Directory"})
         self.assertIn({"name": "vmm-helper-socket", "mountPath": "/run/cellglen", "readOnly": True}, na_c["volumeMounts"])
@@ -485,17 +507,96 @@ class HelmChartValidationTests(HelmChartTestCase):
                     "templateBuild": {"enabled": True, "backend": mode, "remote": REMOTE_TEMPLATE_BUILDER,
                                       "store": {"localDir": "/srv/bundles"}},
                 }}
-                docs = self.render_chart(values)
+                if mode == "firecracker":
+                    values["controller"]["templateBuild"]["workDir"] = "/tmp"
+                docs = self.render_chart(deep_merge(values, {"nodeAgent": {"tmpDir": {"sizeLimit": "3Gi"}}}))
                 app = next(d for d in docs if d["kind"] in ("Deployment", "StatefulSet"))
                 pod = app["spec"]["template"]["spec"]
                 self.assertIs(pod["hostPID"], mode != "remote")
                 self.assertIs(pod["hostNetwork"], mode != "remote")
                 self.assertEqual(pod.get("dnsPolicy", "ClusterFirst"),
                                  "ClusterFirst" if mode == "remote" else "ClusterFirstWithHostNet")
+                controller = next(c for c in pod["containers"] if c["name"] == "controller")
+                scratch = [m for m in controller["volumeMounts"] if m["mountPath"] == "/tmp"]
+                if mode == "remote":
+                    self.assertEqual(scratch, [])
+                else:
+                    self.assertEqual(len(scratch), 1)
+                    self.assertFalse(scratch[0].get("readOnly", False))
+                    tmp = next(v for v in pod["volumes"] if v["name"] == scratch[0]["name"])
+                    self.assertEqual(tmp["emptyDir"], {"sizeLimit": "3Gi"})
                 if mode == "embedded":
                     worker = self.extract_configmap_json(docs, "-controller-config", "controller.json")["worker"]
                     self.assertIs(worker["uffdHotset"], False)
                     self.assertEqual(worker["helperSocket"], "/run/cellglen/vmm-helper.sock")
+
+    def test_controller_scratch_reuses_normalized_mount_paths(self) -> None:
+        builder = {
+            "persistence": {"enabled": True},
+            "templateBuild": {"enabled": True, "workDir": "/var/../tmp//.",
+                              "store": {"localDir": "/srv/bundles"}},
+        }
+        for expected, overrides in (
+            ("kvm-tmp", {}),
+            ("kvm-tmp", {"controller": {"templateBuild": {"workDir": "/srv/bundles/."}}}),
+            ("controller-data", {"controller": {"config": {"dataDir": "/tmp/."}}}),
+            ("template-store", {"controller": {"templateBuild": {"store": {"localDir": "/tmp//"}}}}),
+            ("node-data-dir", {"nodeAgent": {"hostPaths": {"nodeDataDir": "/tmp/."}}}),
+        ):
+            with self.subTest(existing=expected, overrides=overrides):
+                docs = self.render_chart(deep_merge({
+                    "controller": builder,
+                    "nodeAgent": {"tmpDir": {"sizeLimit": "3Gi"}},
+                }, overrides))
+                controller = next(d["spec"] for d in docs if d["kind"] == "StatefulSet")
+                pod = controller["template"]["spec"]
+                main = next(c for c in pod["containers"] if c["name"] == "controller")
+                mount, = [m for m in main["volumeMounts"] if m["mountPath"] == "/tmp"]
+                self.assertEqual(mount["name"], expected)
+                self.assertFalse(mount.get("readOnly", False))
+                volumes = {v["name"]: v for v in pod["volumes"]}
+                self.assertNotIn("template-build-work", volumes)
+                self.assertNotIn("template-build-work", {m["name"] for m in main["volumeMounts"]})
+                if expected == "kvm-tmp":
+                    self.assertEqual(volumes[expected]["emptyDir"], {"sizeLimit": "3Gi"})
+                else:
+                    self.assertNotIn("kvm-tmp", volumes)
+                    if expected == "controller-data":
+                        self.assertEqual(mount["subPath"], "data")
+                        self.assertIn(expected, {v["metadata"]["name"] for v in controller["volumeClaimTemplates"]})
+                    else:
+                        self.assertEqual(volumes[expected]["hostPath"]["type"], "Directory")
+
+    def test_node_scratch_reuses_writable_host_mounts(self) -> None:
+        for expected, node in (
+            ("node-data-dir", {"hostPaths": {"nodeDataDir": "/tmp/."}}),
+            ("vmm-state-dir", {"hostPaths": {"vmmStateDir": "/tmp//"}}),
+            ("cgroup-root", {"hostPaths": {"cgroupRoot": "/tmp/."},
+                             "nodeResources": {"runtimeCPU": {"enabled": True}}}),
+            ("shared-fs-0", {"worker": {"sharedFS": {"enabled": True, "exports": [
+                {"name": "scratch", "hostPath": "/tmp/.", "readOnly": False},
+            ]}}}),
+        ):
+            with self.subTest(existing=expected):
+                docs = self.render_chart({"nodeAgent": node})
+                pod = next(d["spec"]["template"]["spec"] for d in docs if d["kind"] == "DaemonSet")
+                main = next(c for c in pod["containers"] if c["name"] == "node-agent")
+                mount, = [m for m in main["volumeMounts"] if m["mountPath"] == "/tmp"]
+                self.assertEqual(mount["name"], expected)
+                self.assertFalse(mount.get("readOnly", False))
+                volumes = {v["name"]: v for v in pod["volumes"]}
+                self.assertNotIn("kvm-tmp", volumes)
+                self.assertEqual(volumes[expected]["hostPath"]["type"], "Directory")
+
+    def test_node_scratch_rejects_read_only_and_conflicting_mounts(self) -> None:
+        for node, message in (
+            ({"templateStore": {"enabled": True, "localDir": "/tmp/."}}, "needs writable storage at /tmp"),
+            ({"hostPaths": {"vmmStateDir": "/tmp/", "nodeDataDir": "/tmp/."}}, "at the same path /tmp"),
+        ):
+            with self.subTest(node=node):
+                invalid = self.helm_template({"nodeAgent": node})
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertIn(message, invalid.stderr)
 
     def test_reused_retired_defaults_are_not_rendered(self) -> None:
         # Helm upgrade --reuse-values substitutes the previous release's coalesced
@@ -531,6 +632,34 @@ class HelmChartValidationTests(HelmChartTestCase):
         firecracker = controller["templateBuild"]["firecracker"]
         self.assertNotIn("baseRootfsDir", firecracker)
         self.assertEqual(firecracker["baseStoreDir"], "/srv/base-cache")
+
+    def test_reused_defaults_supply_kvm_scratch_and_netns(self) -> None:
+        # Simulate --reuse-values by rendering with the pre-upgrade default set.
+        old_values = copy.deepcopy(self.default_values)
+        del old_values["controller"]["config"]["metricsApiKeySha256"]
+        del old_values["controller"]["config"]["metricsTokenFile"]
+        del old_values["nodeAgent"]["tmpDir"]
+        del old_values["nodeAgent"]["hostPaths"]["netnsDir"]
+        del old_values["monitoring"]["serviceMonitor"]["nodeAgent"]
+        del old_values["monitoring"]["serviceMonitor"]["controllerTokenSecret"]
+        with tempfile.TemporaryDirectory(prefix="cellglen-helm-kvm-reuse-") as d:
+            chart = Path(d) / "cellglen"
+            shutil.copytree(CHART_DIR, chart, ignore=shutil.ignore_patterns("tests"))
+            (chart / "values.yaml").write_text(json.dumps(old_values), encoding="utf-8")
+            docs = self.render_chart(deep_merge(helm_profile("sidecar.yaml"), {
+                "monitoring": {"serviceMonitor": {"enabled": True}},
+                "networkPolicy": {"enabled": True, "nodeCIDRs": ["192.0.2.7/32"]},
+            }), chart_dir=chart)
+        pod = next(d["spec"]["template"]["spec"] for d in docs if d["kind"] == "DaemonSet")
+        agent = next(c for c in pod["containers"] if c["name"] == "node-agent")
+        tmp = next(m["name"] for m in agent["volumeMounts"] if m["mountPath"] == "/tmp")
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertEqual(volumes[tmp]["emptyDir"], {"sizeLimit": "2Gi"})
+        self.assertEqual(volumes["run-netns"]["hostPath"], {"path": "/run/netns", "type": "DirectoryOrCreate"})
+        self.assertEqual([d["metadata"]["name"] for d in docs if d["kind"] == "ServiceMonitor"],
+                         ["cellglen-controller"])
+        cfg = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+        self.assertNotIn("metricsTokenFile", cfg)
 
     def test_reused_active_retired_values_explain_failed_upgrade(self) -> None:
         cases = [
@@ -741,9 +870,13 @@ class HelmChartValidationTests(HelmChartTestCase):
 
     def test_http_event_outboxes_render_per_role(self) -> None:
         controller = {"httpEndpoint": "https://events.example.test/controller",
-                      "outboxDir": "/var/lib/cellglen/controller/outbox"}
+                      "outboxDir": "/var/lib/cellglen/controller/outbox",
+                      "headersFile": "/var/lib/cellglen/controller/events-headers.json",
+                      "caFile": "/var/lib/cellglen/controller/events-ca.pem"}
         node = {"httpEndpoint": "https://events.example.test/node",
-                "outboxDir": "/var/lib/cellglen/node/outbox", "batchSize": 32}
+                "outboxDir": "/var/lib/cellglen/node/outbox", "batchSize": 32,
+                "headersFile": "/var/lib/cellglen/node/events-headers.json",
+                "caFile": "/var/lib/cellglen/node/events-ca.pem"}
         docs = self.render_chart({
             "controller": {"config": {"eventSink": controller}},
             "nodeAgent": {"config": {"eventSink": node}},
@@ -751,9 +884,34 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertEqual(self.extract_configmap_json(docs, "-controller-config", "controller.json")["eventSink"],
                          controller)
         self.assertEqual(self.extract_configmap_json(docs, "-node-agent-config", "node.json")["eventSink"], node)
-        invalid = self.helm_template({"nodeAgent": {"config": {"eventSink": {**node, "outboxDir": 7}}}})
-        self.assertNotEqual(invalid.returncode, 0)
-        self.assertIn("outboxDir", invalid.stderr)
+        for field, value in (("outboxDir", 7), ("headersFile", "headers.json"), ("caFile", True)):
+            with self.subTest(field=field):
+                invalid = self.helm_template({"nodeAgent": {"config": {"eventSink": {**node, field: value}}}})
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertIn(field, invalid.stderr)
+
+    def test_event_sink_http_files_require_an_appropriate_endpoint(self) -> None:
+        for role in ("controller", "nodeAgent"):
+            for sink in (
+                {"headersFile": "/etc/headers.json"},
+                {"caFile": "/etc/ca.pem"},
+                {"jsonlPath": "/var/lib/events.jsonl", "headersFile": "/etc/headers.json"},
+                {"jsonlPath": "/var/lib/events.jsonl", "caFile": "/etc/ca.pem"},
+                {"httpEndpoint": "http://127.0.0.1/events", "caFile": "/etc/ca.pem"},
+                {"httpEndpoint": "https://events.example.test", "jsonlPath": "/var/lib/events.jsonl",
+                 "headersFile": "/etc/headers.json"},
+            ):
+                with self.subTest(role=role, sink=sink):
+                    invalid = self.helm_template({role: {"config": {"eventSink": sink}}})
+                    self.assertNotEqual(invalid.returncode, 0)
+                    self.assertIn(f"{role}.config.eventSink", invalid.stderr.replace("/", "."))
+
+        jsonl = {"jsonlPath": "/var/lib/events.jsonl"}
+        loopback = {"httpEndpoint": "http://127.0.0.1/events", "headersFile": "/etc/headers.json"}
+        docs = self.render_chart({"controller": {"config": {"eventSink": jsonl}},
+                                  "nodeAgent": {"config": {"eventSink": loopback}}})
+        self.assertEqual(self.extract_configmap_json(docs, "-controller-config", "controller.json")["eventSink"], jsonl)
+        self.assertEqual(self.extract_configmap_json(docs, "-node-agent-config", "node.json")["eventSink"], loopback)
 
     def test_node_volume_limits_are_scoped_to_local_backend(self) -> None:
         validator = jsonschema.Draft7Validator(self.values_schema)
@@ -843,6 +1001,50 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertIn({"secret": {"name": "gateway-scrape", "items": [{"key": "gateway-token", "path": "private/metrics-token"}]}},
                       projected["sources"])
         self.assertNotIn("controller-scrape", str(projected))
+
+    def test_controller_monitor_uses_projected_read_only_token(self) -> None:
+        secret = {"name": "controller-read-only-scrape", "key": "token"}
+        docs = self.render_chart({
+            "gateway": {"enabled": True},
+            "monitoring": {"serviceMonitor": {"enabled": True, "controllerTokenSecret": secret}},
+        })
+        cfg = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+        self.assertEqual(cfg["metricsTokenFile"], "/run/cellglen-runtime/private/metrics-token")
+        self.assertNotIn("metricsApiKeySha256", cfg)
+        controller = "cellglen-controller"
+        monitor = next(d["spec"] for d in docs if d["kind"] == "ServiceMonitor" and d["metadata"]["name"] == controller)
+        for endpoint in monitor["endpoints"]:
+            self.assertEqual(endpoint["authorization"], {"type": "Bearer", "credentials": secret})
+        projections = {}
+        for d in docs:
+            if d["kind"] in ("DaemonSet", "Deployment", "StatefulSet"):
+                pod = d["spec"]["template"]["spec"]
+                projections[d["metadata"]["name"]] = next(
+                    v["projected"]["sources"] for v in pod["volumes"] if v["name"] == "projected")
+        self.assertIn({"secret": {"name": secret["name"], "items": [
+            {"key": secret["key"], "path": "private/metrics-token"},
+        ]}}, projections[controller])
+        self.assertIn("cellglen-api-keys", {s["secret"]["name"] for s in projections[controller] if "secret" in s})
+        for role in ("cellglen-gateway", "cellglen-node-agent"):
+            self.assertNotIn(secret["name"], {s["secret"]["name"] for s in projections[role] if "secret" in s})
+        conflict = self.helm_template({
+            "monitoring": {"serviceMonitor": {"enabled": True, "controllerTokenSecret": secret}},
+            "controller": {"config": {"metricsApiKeySha256": "a" * 64}},
+        })
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("controllerTokenSecret cannot be combined", conflict.stderr)
+
+    def test_controller_metrics_config_modes_are_exclusive(self) -> None:
+        digest = {"metricsApiKeySha256": "a" * 64}
+        token = {"metricsTokenFile": "/var/lib/cellglen/controller/metrics-token"}
+        for settings in (digest, token):
+            with self.subTest(settings=settings):
+                docs = self.render_chart({"controller": {"config": settings}})
+                cfg = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+                self.assertEqual({k: cfg[k] for k in digest.keys() | token.keys() if k in cfg}, settings)
+        conflict = self.helm_template({"controller": {"config": {**digest, **token}}})
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("only one of controller metricsApiKeySha256 or metricsTokenFile", conflict.stderr)
 
     def test_gateway_directory_modes_preserve_legacy_postgres(self) -> None:
         for mode, legacy in (("static", False), ("postgres", False), ("", True)):
@@ -1060,6 +1262,110 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertEqual(c["metricsIdentity"], {"commonName": "prometheus"})
         self.assertEqual(n["metricsIdentity"], "prometheus")
 
+    def test_node_agent_monitor_uses_cert_manager_metrics_leaf(self) -> None:
+        docs = self.render_chart({
+            "certManager": {"enabled": True},
+            "monitoring": {"serviceMonitor": {"nodeAgent": {"enabled": True}}},
+            "nodeAgent": {"port": 19443},
+            "networkPolicy": {"enabled": True, "nodeCIDRs": ["192.0.2.7/32"],
+                              "controllerIngressFrom": [{"ipBlock": {"cidr": "198.51.100.7/32"}}]},
+        })
+        monitors = {d["metadata"]["name"]: d["spec"] for d in docs if d["kind"] == "ServiceMonitor"}
+        self.assertEqual(set(monitors), {"cellglen-node-agent"})
+        monitor = monitors["cellglen-node-agent"]
+        service = next(d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == "cellglen-node-agent")
+        for key, value in monitor["selector"]["matchLabels"].items():
+            self.assertEqual(service["metadata"]["labels"][key], value)
+        self.assertEqual(monitor["namespaceSelector"], {"matchNames": ["cellglen-system"]})
+        endpoint, = monitor["endpoints"]
+        self.assertEqual(endpoint["path"], "/metrics")
+        self.assertEqual(endpoint["port"], service["spec"]["ports"][0]["name"])
+        self.assertEqual(endpoint["scheme"], "https")
+        self.assertFalse(endpoint["followRedirects"])
+        self.assertNotIn("authorization", endpoint)
+        tls = endpoint["tlsConfig"]
+        certs = {d["spec"]["secretName"]: d["spec"] for d in docs if d["kind"] == "Certificate"}
+        metrics_secret = "cellglen-metrics-cert"
+        self.assertEqual(set(certs[metrics_secret]["usages"]), {"digital signature", "client auth"})
+        self.assertEqual(tls["ca"], {"secret": {"name": metrics_secret, "key": "ca.crt"}})
+        self.assertEqual(tls["cert"], {"secret": {"name": metrics_secret, "key": "tls.crt"}})
+        self.assertEqual(tls["keySecret"], {"name": metrics_secret, "key": "tls.key"})
+        self.assertIn(tls["serverName"], certs["cellglen-node-agent-cert"]["dnsNames"])
+        node_cfg = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+        self.assertEqual(node_cfg["metricsIdentity"], certs[metrics_secret]["commonName"])
+        node_ingress = next(d["spec"]["ingress"] for d in docs if
+                            d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cellglen-node-agent")
+        self.assertIn({
+            "from": [{"namespaceSelector": {}, "podSelector": {"matchLabels": {
+                "app.kubernetes.io/name": "prometheus", "app.kubernetes.io/managed-by": "prometheus-operator",
+            }}}],
+            "ports": [{"protocol": "TCP", "port": 19443}],
+        }, node_ingress)
+
+    def test_node_agent_monitor_merges_managed_tls_by_field(self) -> None:
+        ca = {"configMap": {"name": "scrape-ca", "key": "ca.pem"}}
+        for override in ({"serverName": "host-tls.example.test"}, {"ca": ca}):
+            with self.subTest(tlsConfig=override):
+                docs = self.render_chart({
+                    "certManager": {"enabled": True},
+                    "monitoring": {"serviceMonitor": {"nodeAgent": {"enabled": True, "tlsConfig": override}}},
+                })
+                monitor, = [d for d in docs if d["kind"] == "ServiceMonitor"]
+                tls = monitor["spec"]["endpoints"][0]["tlsConfig"]
+                self.assertEqual(tls, {
+                    "ca": override.get("ca", {"secret": {"name": "cellglen-metrics-cert", "key": "ca.crt"}}),
+                    "cert": {"secret": {"name": "cellglen-metrics-cert", "key": "tls.crt"}},
+                    "keySecret": {"name": "cellglen-metrics-cert", "key": "tls.key"},
+                    "serverName": override.get("serverName", "cellglen-node-agent.cellglen-system.svc.cluster.local"),
+                })
+
+    def test_node_agent_monitor_requires_complete_explicit_client_credentials(self) -> None:
+        cert = {"secret": {"name": "client", "key": "tls.crt"}}
+        key = {"name": "client", "key": "tls.key"}
+        for namespace, tls, missing in (
+            ("", {}, "cert"),
+            ("", {"serverName": "node.example.test"}, "cert"),
+            ("", {"cert": {"secret": {"name": "client"}}, "keySecret": key}, "cert"),
+            ("", {"cert": cert}, "keySecret"),
+            ("", {"cert": cert, "keySecret": {"key": "tls.key"}}, "keySecret"),
+            ("monitoring", {"serverName": "node.example.test"}, "cert"),
+            ("monitoring", {"cert": cert}, "keySecret"),
+        ):
+            with self.subTest(namespace=namespace, tls=tls):
+                invalid = self.helm_template({
+                    "certManager": {"enabled": bool(namespace)},
+                    "monitoring": {"serviceMonitor": {
+                        "namespace": namespace, "nodeAgent": {"enabled": True, "tlsConfig": tls},
+                    }},
+                })
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertIn(f"complete {missing} selector", invalid.stderr)
+                if namespace:
+                    self.assertIn("outside the release namespace", invalid.stderr)
+
+    def test_node_agent_monitor_tls_override_and_service_gates(self) -> None:
+        tls = {"ca": {"configMap": {"name": "scrape-ca", "key": "ca.pem"}},
+               "cert": {"secret": {"name": "external-scrape-tls", "key": "tls.crt"}},
+               "keySecret": {"name": "external-scrape-tls", "key": "tls.key"},
+               "serverName": "node-agent.example.test"}
+        settings = {"monitoring": {"serviceMonitor": {
+            "namespace": "monitoring", "nodeAgent": {"enabled": True, "tlsConfig": tls},
+        }}}
+        for managed in (False, True):
+            with self.subTest(managed=managed):
+                docs = self.render_chart(deep_merge(settings, {"certManager": {"enabled": managed}}))
+                monitor, = [d for d in docs if d["kind"] == "ServiceMonitor"]
+                self.assertEqual(monitor["metadata"]["namespace"], "monitoring")
+                self.assertEqual(monitor["spec"]["endpoints"][0]["tlsConfig"], tls)
+                self.assertNotIn("authorization", monitor["spec"]["endpoints"][0])
+        for node in ({"enabled": False}, {"service": {"enabled": False}}):
+            with self.subTest(node=node):
+                docs = self.render_chart({
+                    "nodeAgent": node,
+                    "monitoring": {"serviceMonitor": {"nodeAgent": {"enabled": True}}},
+                })
+                self.assertFalse(any(d["kind"] == "ServiceMonitor" for d in docs))
+
     def test_cert_manager_preserves_host_scoped_node_keys(self) -> None:
         docs = self.render_chart({
             "certManager": {"enabled": True, "existingCASecret": "existing-ca", "manageGatewayPublicTLS": False},
@@ -1143,6 +1449,7 @@ class HelmChartValidationTests(HelmChartTestCase):
         docs = self.render_chart({
             "nodeAgent": {
                 "worker": {"memBackend": "uffd", "uffdHotset": False},
+                "hostPaths": {"netnsDir": "/srv/netns"},
                 "vmmHelper": {
                     "mode": "sidecar",
                     "allowCredentialBroker": False,
@@ -1199,6 +1506,12 @@ class HelmChartValidationTests(HelmChartTestCase):
         helper_mount = next(m for m in helper_c["volumeMounts"] if m["mountPath"] == "/etc/cellglen")
         self.assertFalse(helper_mount.get("readOnly", False))
         volumes = {v["name"]: v for v in na_pod["volumes"]}
+        self.assertEqual(volumes["run-netns"]["hostPath"], {"path": "/srv/netns", "type": "DirectoryOrCreate"})
+        for container in init + na_pod["containers"]:
+            mounts = [m for m in container["volumeMounts"] if m["name"] == "run-netns" or m["mountPath"] == "/run/netns"]
+            self.assertEqual(mounts, [{
+                "name": "run-netns", "mountPath": "/run/netns", "mountPropagation": "Bidirectional",
+            }] if container["name"] == "vmm-helper" else [])
         self.assertIn("emptyDir", volumes[helper_mount["name"]])
         stage = init[stage_i]
         self.assertIn(helper_mount, stage["volumeMounts"])
@@ -1358,6 +1671,34 @@ class HelmChartValidationTests(HelmChartTestCase):
                     external = [rule for rule in policy["egress"] if any(
                         p["port"] in (443, 9000, 4317, 4318) for p in rule["ports"])]
                     self.assertEqual(external, [] if role == "gateway" else rules)
+
+    def test_node_agent_metrics_ingress_accepts_explicit_peers_without_monitor(self) -> None:
+        peers = [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}},
+                  "podSelector": {"matchLabels": {"app": "collector"}}}]
+        docs = self.render_chart({"networkPolicy": {
+            "enabled": True, "nodeCIDRs": ["192.0.2.7/32"], "metricsIngressFrom": peers,
+        }})
+        self.assertFalse(any(d["kind"] == "ServiceMonitor" for d in docs))
+        ingress = next(d["spec"]["ingress"] for d in docs if
+                       d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cellglen-node-agent")
+        self.assertIn({"from": peers, "ports": [{"protocol": "TCP", "port": 9443}]}, ingress)
+        self.assertNotIn("prometheus-operator", json.dumps(ingress))
+
+    def test_node_agent_default_metrics_ingress_requires_service(self) -> None:
+        explicit = [{"podSelector": {"matchLabels": {"app": "collector"}}}]
+        for peers in ([], explicit):
+            with self.subTest(metricsIngressFrom=peers):
+                docs = self.render_chart({
+                    "nodeAgent": {"service": {"enabled": False}},
+                    "monitoring": {"serviceMonitor": {"nodeAgent": {"enabled": True}}},
+                    "networkPolicy": {"enabled": True, "nodeCIDRs": ["192.0.2.7/32"], "metricsIngressFrom": peers},
+                })
+                self.assertFalse(any(d["kind"] == "ServiceMonitor" for d in docs))
+                ingress = next(d["spec"]["ingress"] for d in docs if
+                               d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cellglen-node-agent")
+                self.assertNotIn("prometheus-operator", json.dumps(ingress))
+                if peers:
+                    self.assertIn({"from": peers, "ports": [{"protocol": "TCP", "port": 9443}]}, ingress)
 
     def test_network_policy_custom_ingress_peers(self) -> None:
         controller_peers = [
