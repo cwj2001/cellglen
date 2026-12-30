@@ -32,6 +32,8 @@ type capacityRequest struct {
 	labels      labelScores
 	tolerations []Toleration
 	p2c         bool
+	async       bool
+	asyncToken  uint64
 	profile     imagespec.Profile
 	syncProfile bool // use pinned build geometry before the node has a catalog entry
 	storage     placementStorage
@@ -96,6 +98,7 @@ func (d *executionRouter) acceptPlacement(n *executionNode, info nodeagent.NodeI
 	n.placement.info = p
 	n.placement.hint = nodeagent.PlacementCapacityHint{}
 	values := p.Capacity.Values
+	n.observeWaiting(*values.Waiting)
 	remaining := lifetime - time.Duration(*values.SampleAgeMillis)*time.Millisecond
 	rtt := finished.Sub(start.started)
 	if start.started.IsZero() || rtt < 0 || rtt >= remaining {
@@ -131,11 +134,20 @@ func (d *executionRouter) acceptPlacementHint(n *executionNode, h *nodeagent.Pla
 	}
 	p.sequence, p.hint = h.ResourceSequence, *h
 	p.resourceDeadline = time.Now().Add(lifetime - rtt)
+	n.observeWaiting(h.Waiting)
 	n.clearCooldownOnCapacity()
 }
 
+// Only growth beyond the queue that predates this burst can reflect local RPCs.
+func (n *executionNode) observeWaiting(waiting int64) {
+	if n.asyncOutstanding == 0 || waiting < n.waitingBaseline {
+		n.waitingBaseline = waiting
+	}
+}
+
 type capacityHeadroom struct {
-	open                      bool
+	open, hasSlots            bool
+	slots                     int
 	cpu, ram, active, waiting int64
 }
 
@@ -143,11 +155,18 @@ type capacityHeadroom struct {
 // not a second reservation against these node-authoritative values.
 func (p *placementObservation) headroom() capacityHeadroom {
 	if h := &p.hint; h.ResourceSequence != 0 {
-		return capacityHeadroom{h.CreateGateOpen, h.AvailableCPUMilli, h.AvailableMemoryBytes, h.ActiveStartupClaims, h.Waiting}
+		return capacityHeadroom{
+			open: h.CreateGateOpen, hasSlots: true, slots: h.AvailableSlots,
+			cpu: h.AvailableCPUMilli, ram: h.AvailableMemoryBytes, active: h.ActiveStartupClaims, waiting: h.Waiting,
+		}
 	}
 	g, v := p.info.CreateGate, p.info.Capacity.Values
-	open := g.State == "open" && g.AvailableSlots != nil && *g.AvailableSlots > 0
-	return capacityHeadroom{open, *v.AvailableCPUMilli, *v.AvailableMemoryBytes, *v.ActiveStartupClaims, *v.Waiting}
+	h := capacityHeadroom{cpu: *v.AvailableCPUMilli, ram: *v.AvailableMemoryBytes, active: *v.ActiveStartupClaims, waiting: *v.Waiting}
+	if g.AvailableSlots != nil {
+		h.slots, h.hasSlots = *g.AvailableSlots, true
+		h.open = g.State == "open" && h.slots > 0
+	}
+	return h
 }
 
 func (n *executionNode) clearCooldownOnCapacity() {
@@ -288,6 +307,7 @@ type capacityRank struct {
 	startup               startupLoad
 	preferred             bool
 	immediateCPU          bool
+	projectedSlotFit      bool
 	projectedCapacityFit  bool
 	projectedImmediateCPU bool
 }
@@ -381,24 +401,23 @@ func unreflectedDemand(total, local, active int64) int64 {
 	return int64(q)
 }
 
-func (n *executionNode) projectDemand(demand selectionDemand, active, diskActive int64) selectionDemand {
-	if n.outstanding == 0 {
+func (s *selectionDemandTotals) projectDemand(demand selectionDemand, local, reflected, diskActive int64) selectionDemand {
+	if local == 0 {
 		return selectionDemand{}
 	}
-	local := int64(n.outstanding)
-	inFlight := n.outstandingDemand.saturated()
+	inFlight := s.saturated()
 	if inFlight == (selectionDemand{}) {
 		// Count-only selections have no recorded template geometry.
 		return selectionDemand{
-			cpuMilli:    saturatingMulInt64(local-min(local, active), demand.cpuMilli),
-			memoryBytes: saturatingMulInt64(local-min(local, active), demand.memoryBytes),
+			cpuMilli:    saturatingMulInt64(local-reflected, demand.cpuMilli),
+			memoryBytes: saturatingMulInt64(local-reflected, demand.memoryBytes),
 			diskBytes:   saturatingMulInt64(local-min(local, diskActive), demand.diskBytes),
 			inodes:      saturatingMulInt64(local-min(local, diskActive), demand.inodes),
 		}
 	}
 	return selectionDemand{
-		cpuMilli:    unreflectedDemand(inFlight.cpuMilli, local, active),
-		memoryBytes: unreflectedDemand(inFlight.memoryBytes, local, active),
+		cpuMilli:    unreflectedDemand(inFlight.cpuMilli, local, reflected),
+		memoryBytes: unreflectedDemand(inFlight.memoryBytes, local, reflected),
 		diskBytes:   unreflectedDemand(inFlight.diskBytes, local, diskActive),
 		inodes:      unreflectedDemand(inFlight.inodes, local, diskActive),
 	}
@@ -421,9 +440,21 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 			pressureBasisPoints(*dk.InodePool-*dk.AvailableInodes, *dk.InodePool),
 		)
 	}
-	// The hint updates CPU/RAM, but disk remains tied to the full observation.
-	// Project only local demand not yet reflected in each observation.
-	inFlight := n.projectDemand(demand, h.active, *v.ActiveStartupClaims)
+	// Like active claims, new waiters may include other controllers' work.
+	// Bound each ranking hint by its local class; neither is a shared reservation.
+	syncOutstanding := int64(max(0, n.outstanding-n.asyncOutstanding))
+	asyncOutstanding := int64(n.asyncOutstanding)
+	reflectedSync := min(syncOutstanding, h.active)
+	newlyReflectedWaiting := min(asyncOutstanding, max(int64(0), h.waiting-n.waitingBaseline))
+	// Only sync demand can overlap the full Info's disk and inode claims.
+	inFlight := n.outstandingDemand.projectDemand(demand, syncOutstanding, reflectedSync, *v.ActiveStartupClaims)
+	if asyncOutstanding != 0 {
+		async := n.asyncOutstandingDemand.projectDemand(demand, asyncOutstanding, newlyReflectedWaiting, 0)
+		inFlight.cpuMilli = saturatingAddInt64(inFlight.cpuMilli, async.cpuMilli)
+		inFlight.memoryBytes = saturatingAddInt64(inFlight.memoryBytes, async.memoryBytes)
+		inFlight.diskBytes = saturatingAddInt64(inFlight.diskBytes, async.diskBytes)
+		inFlight.inodes = saturatingAddInt64(inFlight.inodes, async.inodes)
+	}
 	projectedPressure := pressure
 	if inFlight != (selectionDemand{}) {
 		cpuUsed = saturatingAddInt64(cpuUsed, inFlight.cpuMilli)
@@ -435,6 +466,19 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 			projectedPressure = max(projectedPressure, pressureBasisPoints(diskUsed, *dk.PoolBytes), pressureBasisPoints(inodesUsed, *dk.InodePool))
 		}
 	}
+	unreflectedSync := max(int64(0), syncOutstanding-reflectedSync)
+	unreflectedAsync := max(int64(0), asyncOutstanding-newlyReflectedWaiting)
+	unreflectedSlots := saturatingAddInt64(unreflectedSync, unreflectedAsync)
+	projectedQueueFit := true
+	if v.StartupOverflowMode == "queue" && v.StartupOverflowMaxQueued != nil {
+		// Async admission always queues; sync starts use idle CPU first.
+		immSlots := max(int64(0), h.cpu/cpu)
+		remainingQueue := max(int64(0), int64(*v.StartupOverflowMaxQueued)-h.waiting)
+		syncQueued := max(int64(0), unreflectedSync-immSlots)
+		projectedQueued := saturatingAddInt64(unreflectedAsync, syncQueued)
+		projectedQueueFit = projectedQueued < remainingQueue || !r.async && unreflectedSync < immSlots
+	}
+	projectedSlotFit := (!h.hasSlots || unreflectedSlots < int64(h.slots)) && projectedQueueFit
 	immediateCPU := cpu <= h.cpu
 	projectedCapacityFit := inFlight.memoryBytes <= h.ram-ram
 	if dk := v.Disk; dk != nil {
@@ -442,7 +486,9 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 			inFlight.diskBytes <= *dk.AvailableBytes-diskBytes &&
 			inFlight.inodes <= *dk.AvailableInodes-inodes
 	}
-	active := max(h.active, int64(n.outstanding))
+	syncAndActive := max(h.active, syncOutstanding)
+	active := saturatingAddInt64(syncAndActive, unreflectedAsync)
+	startupInFlight := saturatingAddInt64(active, saturatingAddInt64(1, h.waiting))
 	var burstPenalty uint64
 	if tracker := d.nodeBurst(n); tracker != nil {
 		burstPenalty = tracker.BurstPenaltyBps(n.config.ID, now)
@@ -456,9 +502,10 @@ func (d *executionRouter) rankCapacity(n *executionNode, r *capacityRequest, now
 		burstPenalty:          burstPenalty,
 		labelPreference:       r.labels[n],
 		softTaints:            d.softTaints(n, r.tolerations),
-		startup:               startupLoad{inFlight: uint64(active) + 1 + uint64(h.waiting), slots: n.startupSlots(cpu)},
+		startup:               startupLoad{inFlight: uint64(startupInFlight), slots: n.startupSlots(cpu)},
 		preferred:             pressure <= 8000 && h.waiting == 0 && active == 0,
 		immediateCPU:          immediateCPU,
+		projectedSlotFit:      projectedSlotFit,
 		projectedCapacityFit:  projectedCapacityFit,
 		projectedImmediateCPU: immediateCPU && inFlight.cpuMilli <= h.cpu-cpu,
 	}, true
@@ -476,22 +523,19 @@ func compareCapacityFit(a, b capacityRank) (better, tied bool) {
 	if a.labelPreference != b.labelPreference {
 		return a.labelPreference > b.labelPreference, false
 	}
-	// Avoid queue latency first: a node that can start now beats any node that
-	// would only queue, regardless of its pressure tier.
-	if a.immediateCPU != b.immediateCPU {
-		return a.immediateCPU, false
+	// Local projections order eligible owners; only the node can refuse a create.
+	if a.projectedSlotFit != b.projectedSlotFit {
+		return a.projectedSlotFit, false
 	}
-	if a.preferred != b.preferred {
-		return a.preferred, false
-	}
-	// Prefer nodes with projected room for non-queueable RAM/disk/inodes before
-	// comparing projected CPU slots.
 	if a.projectedCapacityFit != b.projectedCapacityFit {
 		return a.projectedCapacityFit, false
 	}
 	// Prefer a whole remaining startup slot over lower fractional pressure.
 	if a.projectedImmediateCPU != b.projectedImmediateCPU {
 		return a.projectedImmediateCPU, false
+	}
+	if a.preferred != b.preferred {
+		return a.preferred, false
 	}
 	return false, true
 }
@@ -529,7 +573,7 @@ func (d *executionRouter) chooseCapacity(r *capacityRequest) (*executionNode, fu
 	if best.node == nil {
 		return nil, nil, errors.New("no fresh compatible capacity-v1 execution node")
 	}
-	complete, err := d.trackSelectionDemand(best.node, best.demand)
+	complete, err := d.trackSelectionDemand(best.node, best.demand, r)
 	if err != nil {
 		return nil, nil, err
 	}

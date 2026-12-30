@@ -393,6 +393,9 @@ func (s *sandboxGateway) postCreateIntent(w http.ResponseWriter, r *http.Request
 	submit.TemplateManifestSHA256 = resolvedManifest
 	instance, createErr := s.router.createOnNode(r.Context(), locator.Owner.NodeID, service, submit)
 	if createErr == nil {
+		if submit.Async {
+			s.router.noteAsyncAccepted(selected)
+		}
 		s.meterCreate(&instance, submit.Async)
 	}
 	if createErr == nil && submit.Async {

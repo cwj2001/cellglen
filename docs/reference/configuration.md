@@ -353,7 +353,8 @@ In `node.json` and local `sandboxd.json`, omitting top-level `conditions` enable
 
 - **Queue safety**: queueing never bypasses memory, slot, freshness, or other safety gates, and never admits a demand above total node CPU capacity.
 - **Reject mode**: closes advertised admission when CPU headroom is below one start's demand; acquire still uses FIFO waiting for concurrent admission races bounded by the operation deadline.
-- **`capacity-v1` ranking**: nodes advertise `startupOverflowMode`, `startupOverflowMaxQueued`, and `waiting`. Controllers rank immediate CPU fit ahead of queue-only fit before considering tier, pressure, or outstanding work.
+- **`capacity-v1` ranking**: after cooldown and label preferences, controllers prefer nodes with projected room for an instance and any required queue entry, then enough projected memory, disk space, and inodes, then enough projected CPU to start immediately. The preferred tier (no active starts or waiters and at most 80% resource pressure) breaks remaining ties before pressure scoring.
+- **Queue projection**: in `queue` mode, an asynchronous create needs a free `maxQueued` entry even when CPU is idle. Synchronous creates can also use immediate startup slots. Controllers account for local requests not yet reflected in node observations; the node makes the final admission decision.
 
 </details>
 

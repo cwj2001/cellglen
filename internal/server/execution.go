@@ -85,7 +85,10 @@ type executionNode struct {
 	policyDirectoryInvalid bool
 	capabilityObserved     bool
 	outstanding            int
-	outstandingDemand      selectionDemandTotals
+	asyncOutstanding       int
+	waitingBaseline        int64
+	outstandingDemand      selectionDemandTotals // sync, including count-only selections
+	asyncOutstandingDemand selectionDemandTotals
 	observationGeneration  uint64
 	catalogGeneration      uint64 // last catalog validated by recordObservation
 	refreshFlight          *nodeRefreshFlight

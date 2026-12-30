@@ -183,15 +183,16 @@ type selectionHint struct {
 	node    *executionNode
 	expires time.Time
 	demand  selectionDemand
+	async   bool
 }
 
 func (d *executionRouter) trackSelection(node *executionNode) (func(), error) {
-	return d.trackSelectionDemand(node, selectionDemand{})
+	return d.trackSelectionDemand(node, selectionDemand{}, nil)
 }
 
 // Both tracking paths require router.mu, including across the owner choice.
 // Token exhaustion refuses rather than reusing the identity of a late callback.
-func (d *executionRouter) trackSelectionDemand(node *executionNode, demand selectionDemand) (func(), error) {
+func (d *executionRouter) trackSelectionDemand(node *executionNode, demand selectionDemand, r *capacityRequest) (func(), error) {
 	if len(d.selections) >= maxSelectionHints || d.nextSelection == ^uint64(0) {
 		return nil, errors.New("automatic selection work limit reached")
 	}
@@ -200,18 +201,48 @@ func (d *executionRouter) trackSelectionDemand(node *executionNode, demand selec
 	}
 	d.nextSelection++
 	token := d.nextSelection
-	d.selectionIndex[token] = len(d.selections)
-	d.selections = append(d.selections, selectionHint{token: token, node: node, expires: time.Now().Add(selectionHintLifetime), demand: demand})
-	node.outstanding++
-	node.outstandingDemand.add(demand)
-	d.selectionUp(len(d.selections) - 1)
-	return func() {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		if index, ok := d.selectionIndex[token]; ok {
-			d.removeSelection(index)
+	async := r != nil && r.async
+	if async {
+		r.asyncToken = token
+		if node.asyncOutstanding == 0 {
+			node.waitingBaseline = node.placement.headroom().waiting
 		}
-	}, nil
+		node.asyncOutstanding++
+		node.asyncOutstandingDemand.add(demand)
+	} else {
+		node.outstandingDemand.add(demand)
+	}
+	d.selectionIndex[token] = len(d.selections)
+	d.selections = append(d.selections, selectionHint{token: token, node: node, expires: time.Now().Add(selectionHintLifetime), demand: demand, async: async})
+	node.outstanding++
+	d.selectionUp(len(d.selections) - 1)
+	return func() { d.completeSelection(token, false) }, nil
+}
+
+func (d *executionRouter) completeSelection(token uint64, acceptedAsync bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if index, ok := d.selectionIndex[token]; ok {
+		// A 202 retires the RPC, not its place in the node's queue. Advance
+		// and retire together, and ignore late replies for expired tokens.
+		if acceptedAsync && d.selections[index].async {
+			d.selections[index].node.advanceWaitingBaseline()
+		}
+		d.removeSelection(index)
+	}
+}
+
+// Pinned intents join the same queue without an automatic selection token.
+func (d *executionRouter) noteAsyncAccepted(n *executionNode) {
+	d.mu.Lock()
+	n.advanceWaitingBaseline()
+	d.mu.Unlock()
+}
+
+func (n *executionNode) advanceWaitingBaseline() {
+	if n.waitingBaseline < math.MaxInt64 {
+		n.waitingBaseline++
+	}
 }
 
 // Lazy expiry has a fixed work bound. An expired backlog may conservatively
@@ -269,7 +300,12 @@ func (d *executionRouter) removeSelection(index int) {
 	d.selections = d.selections[:last]
 	delete(d.selectionIndex, hint.token)
 	hint.node.outstanding--
-	hint.node.outstandingDemand.sub(hint.demand)
+	if hint.async {
+		hint.node.asyncOutstanding--
+		hint.node.asyncOutstandingDemand.sub(hint.demand)
+	} else {
+		hint.node.outstandingDemand.sub(hint.demand)
+	}
 	if index < last {
 		if index > 0 && d.selections[index].expires.Before(d.selections[(index-1)/2].expires) {
 			d.selectionUp(index)

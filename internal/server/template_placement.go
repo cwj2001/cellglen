@@ -59,7 +59,10 @@ func (s *sandboxGateway) recordLazyInstall(ctx context.Context, n *executionNode
 func (d *executionRouter) candidateForProfile(ctx context.Context, spec templatebuild.BuildSpec, r *capacityRequest, excluded []*executionNode) (*executionNode, func(), error) {
 	if d.placementProfile == "capacity-v1" {
 		if !r.syncProfile {
-			*r = capacityRequest{templateID: spec.TemplateID, profile: buildProfile(spec), syncProfile: true, labels: r.labels, tolerations: r.tolerations, p2c: r.p2c, storage: r.storage}
+			*r = capacityRequest{
+				templateID: spec.TemplateID, profile: buildProfile(spec), syncProfile: true,
+				labels: r.labels, tolerations: r.tolerations, p2c: r.p2c, async: r.async, storage: r.storage,
+			}
 			r.triedCount = copy(r.tried[:], excluded)
 		}
 		return d.capacityCandidate(ctx, r)
