@@ -1,0 +1,63 @@
+internal/worker/fc_checkpoint_test.go
+  s_9ff996f3ba5168::t_b8d10c84633d09 28-29
+  s_9ff996f3ba5168::t_f48f4c347a42c2 32,59-61,63-65,68-70,74,78,82-83,85-99
+  s_9ff996f3ba5168::t_795b2865b4c4a3 26-27
+  s_9ff996f3ba5168::t_2d09438c346087 31
+  s_9ff996f3ba5168::t_9747b9b8e8bc00 56-58
+  s_9ff996f3ba5168::t_17bef0cbbcdb4c 62
+  s_9ff996f3ba5168::t_8d25bbfb07d31f 66-67
+  s_9ff996f3ba5168::t_65880630690d6c 71-73
+  s_9ff996f3ba5168::t_a175b4ee18dfd2 75-77
+  s_9ff996f3ba5168::t_9a26f76717e665 79-81
+  s_9ff996f3ba5168::t_1127d8a0804603 84
+  s_9ff996f3ba5168::t_2d92c7649ba27f 35,46,295-296,493-497,509
+internal/fctemplate/manifest.go
+  s_9ff996f3ba5168::t_2f101918b01d99 1-69,78-122
+  s_9ff996f3ba5168::t_ab205ce5d6940f 70-77
+  s_9ff996f3ba5168::t_3a54f8d81973d0 123-170
+internal/fctemplate/manifest_test.go
+  s_9ff996f3ba5168::t_c77ac66b2f74ff 1-43
+  s_9ff996f3ba5168::t_716911636a8d50 44-58
+internal/worker/fc_template.go
+  s_9ff996f3ba5168::t_fbbd2d00f92292 1-84
+  s_9ff996f3ba5168::t_bfdc79e9b679e6 85-150
+internal/worker/fc_template_test.go
+  s_9ff996f3ba5168::t_69a03b43ba2156 1-151
+  s_9ff996f3ba5168::t_8c2eb37037a636 152-223
+cmd/fc-template/main.go
+  s_9ff996f3ba5168::t_27d146dff1c388 21,71,74-76,147,235-240,244-247
+internal/worker/fc_engine.go
+  s_9ff996f3ba5168::t_917acac6d97089 22,52-55,306-308
+docs/getting-started/installation.md
+  s_9ff996f3ba5168::t_91dc55d8d6c94c 174-179
+docs/guides/templates.md
+  s_9ff996f3ba5168::t_337ae4a1505ed1 18,22-33,47,57,69-87
+docs/reference/configuration.md
+  s_9ff996f3ba5168::t_d1817f4486ab33 251
+internal/worker/config.go
+  s_9ff996f3ba5168::t_4e16f0c1e0a5cf 8-9
+internal/worker/fc_checkpoint.go
+  s_9ff996f3ba5168::t_41f42b388a23c4 17,62-65,90-93,98-99,105,142-144,291-294
+internal/worker/fc_checkpoint_archive.go
+  s_9ff996f3ba5168::t_58d1b69f8551c5 163-165
+internal/worker/fc_driver.go
+  s_9ff996f3ba5168::t_c9c710f09bbe6a 49,55,65
+internal/worker/fc_startup_test.go
+  s_9ff996f3ba5168::t_9d800368c61870 44-45,87-88,206
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6bc11f334d57cbe96f4e65317258a60345faae96",
+  "prompts": {},
+  "sessions": {
+    "s_9ff996f3ba5168": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c069-d154-7031-a890-12a0fc07de46",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

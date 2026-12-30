@@ -1,0 +1,46 @@
+validation/node-metrics/README.md
+  s_807492e388fbbc::t_b1d9696403fc35 21-23,86-87,98-109
+  s_807492e388fbbc::t_41c3b53f6387ac 110-112
+  s_2cc5d2ba3c0e1f::t_fec3be77b0cc64 113,157-158
+validation/node-metrics/run.py
+  s_807492e388fbbc::t_ca5bcbe27e53e3 53,172,175-176,183,186-213,239-240,243-248,251,259,459-461
+  s_807492e388fbbc::t_41399a3324f0da 462-464
+  s_2cc5d2ba3c0e1f::t_23f2077894c1bf 465-472
+operations/diagnostics.md
+  s_946c02422010f7::t_de77d3f1601416 99-101
+validation/node-metrics/test_run.py
+  s_807492e388fbbc::t_27ac68293ee5ac 69,74-75,89-119,191,193-194,197,234,242,293,313-353
+  s_807492e388fbbc::t_4b53128ec8f54c 71,131-135,145,354-367
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e618261ec73b64d1d9f4476903a3214605ce1162",
+  "prompts": {},
+  "sessions": {
+    "s_2cc5d2ba3c0e1f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a172f3-3549-73f0-b82c-abf3684eb5e5",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_807492e388fbbc": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a172f8-446b-72f8-9052-df13f6743ec6",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_946c02422010f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a172eb-8101-739f-b26a-49005c13a248",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

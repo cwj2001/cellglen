@@ -1,0 +1,28 @@
+.agents/skills/autonomous-advance/SKILL.md
+  s_c3782eb568e551::t_2793178234fccb 9-13,15
+MERGE_POLICY.md
+  s_c3782eb568e551::t_a49a2508990617 119-121,124,168
+  s_c3782eb568e551::t_40528a65d74531 5-16,20-30,36-45,49-54,58-59,63-72,76-92,96-98,100,102-108,112-113,122-123,125-137,141-164,169-173,177-181
+.github/pull_request_template.md
+  s_c3782eb568e551::t_1872ae10a31380 3-4,6,8,10-11,13,16-18,22-23
+operations/test-isolation.md
+  s_c3782eb568e551::t_68b8eef49f70e7 5-15,19,21,23-71
+AGENTS.md
+  s_c3782eb568e551::t_921256960dcc14 1-34,38-62,66-111,115-144
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "18471d4736178f18742afaad181ccafcca22b244",
+  "prompts": {},
+  "sessions": {
+    "s_c3782eb568e551": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17809-013e-7363-823b-b414b971e744",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

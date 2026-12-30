@@ -1,0 +1,19 @@
+validation/sdk/acceptance.mjs
+  s_95d52b3750d246::t_e1c346a0e204ed 332-333
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b3529bc230493c5a12cfeb94ec4367fce7e672fd",
+  "prompts": {},
+  "sessions": {
+    "s_95d52b3750d246": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a161c2-abe7-7155-9fba-f7601ef8ea7d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

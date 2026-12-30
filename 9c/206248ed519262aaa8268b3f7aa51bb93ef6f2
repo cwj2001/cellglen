@@ -1,0 +1,23 @@
+MERGE_POLICY.md
+  s_9b8faa00660180::t_e5c3bf6e245577 97-99
+scripts/merge-gate.sh
+  s_9b8faa00660180::t_b4a4bb8be0d4bd 4-6
+validation/merge_gate.py
+  s_9b8faa00660180::t_1839511c87a902 15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9c206248ed519262aaa8268b3f7aa51bb93ef6f2",
+  "prompts": {},
+  "sessions": {
+    "s_9b8faa00660180": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1614f-3015-71c3-a660-b8a609881665",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

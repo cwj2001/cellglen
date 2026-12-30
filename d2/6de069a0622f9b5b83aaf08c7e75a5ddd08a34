@@ -1,0 +1,28 @@
+internal/server/node_observer_native_image_test.go
+  s_2cea4e4fc3db8d::t_3acf20b50de0f1 1724-1728,2342-2385,2448-2450
+  s_0d2cd4d3236cb1::t_524f1d6a551696 1712-1723,2451-2454,2456,2725-2730
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d26de069a0622f9b5b83aaf08c7e75a5ddd08a34",
+  "prompts": {},
+  "sessions": {
+    "s_0d2cd4d3236cb1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a16e61-c5e4-7011-8fcb-8aeafb69eadd",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_2cea4e4fc3db8d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a17936-5e33-7795-bd28-665e35887478",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

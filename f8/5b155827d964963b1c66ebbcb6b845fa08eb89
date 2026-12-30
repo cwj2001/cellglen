@@ -1,0 +1,30 @@
+DELIVERY_REVIEW.md
+  s_c9cee1a641155f::t_0b6b8b7f0fa3c8 1-6,9-92,95-98,102-111,134-144
+  s_c9cee1a641155f::t_acbc5717d26548 7-8
+  s_c9cee1a641155f::t_0e06cad92652c6 112-133
+  s_c9cee1a641155f::t_3786a90658aff2 93-94,99-101
+BASELINE_ALIGNMENT.md
+  s_c9cee1a641155f::t_65777f2164974f 1-70
+SANDBOX_CAPABILITIES.md
+  s_c9cee1a641155f::t_d1a93938a2d7f2 150-168
+  s_c9cee1a641155f::t_a671f60fabdd25 1-6,9-149,169-201
+  s_c9cee1a641155f::t_110cdf95abe436 7-8
+G0_CONTRACT.md
+  s_c9cee1a641155f::t_5ddd249eb8c2ec 1-69
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b75545e0747d432002bbbd69ade57089c231a23c",
+  "prompts": {},
+  "sessions": {
+    "s_c9cee1a641155f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14af3-4153-7665-a6a0-ccef063a56c1",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}

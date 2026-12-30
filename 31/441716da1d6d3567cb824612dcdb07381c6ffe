@@ -1,0 +1,58 @@
+operations/native-physical-fixture-plan.md
+  s_db3ed4c52bc238::t_c30658c0ef0615 127-130
+  s_db3ed4c52bc238::t_6010d0d76b9ec4 115-118,131-134,137-139,142,144
+  s_db3ed4c52bc238::t_401067b9e35b9b 135-136,143
+  s_db3ed4c52bc238::t_bc74fcf71424b7 123-126
+  s_db3ed4c52bc238::t_65c3e71db9bfd3 119-122,140-141
+patches/msb-native-held-msb_krun_vmm-0.1.41.patch
+  s_0a9554fa6c93f7::t_7067f7b5532bbb 1-83
+patches/msb-native-held-msb_krun-0.1.41.patch
+  s_0a9554fa6c93f7::t_cf890b9fe7675b 1-310
+patches/msb-native-writebounds.patch
+  s_0a9554fa6c93f7::t_8a7d01099de833 1-36448
+patches/msb-native-held-dependencies.json
+  s_db3ed4c52bc238::t_153a83ed362589 13-78,93-678,694-911,918
+  s_0a9554fa6c93f7::t_1eaf67b015118a 1-12,79-92,679-693,912-917,919
+operations/sandbox-build-resource-comparison.md
+  s_0a9554fa6c93f7::t_bc617039451e73 36-40,153-202,216
+scripts/build-msb-native-writebounds.sh
+  s_db3ed4c52bc238::t_5daae1819716d3 316-321,677-679,770-771
+  s_0a9554fa6c93f7::t_11cd529876f2b6 569-570
+  s_db3ed4c52bc238::t_14577ffe71d556 231,690-698,704-715,717
+  s_db3ed4c52bc238::t_ccf36af4c0f95e 236-315,322-336
+  s_db3ed4c52bc238::t_d52b19968191fc 337-417,527-529,533,671
+  s_db3ed4c52bc238::t_52e42c3ecc1285 656,699-701,719-721,772
+  s_db3ed4c52bc238::t_1d97b3b639ca47 127,130,134,137-151,206,718
+  s_db3ed4c52bc238::t_d7bdea4b114deb 418-526
+  s_db3ed4c52bc238::t_38326bdeca8e1c 592,594-595,597-649,675,728-729
+  s_db3ed4c52bc238::t_07d6ecef764a14 1-14,46-48,50-120,124-126,128-129,131-133,135-136,152-205,207-230,232-235,530-532,546-547,551-552,557-568,571,573-574,579-591,593,596,650-653,655,657-658,660-664,669-670,672-674,680-681,683-685,702-703,716,722-727,774-778
+  s_db3ed4c52bc238::t_15b71febe2ca5a 15-45,49
+  s_db3ed4c52bc238::t_072ccace9d7a2d 121-123,534-545,548-550,553-556,572,575-578,654,659,665-668,686-689
+  s_db3ed4c52bc238::t_b843335e0da731 676,682,730-769,773
+patches/msb-native-held-msb_krun_devices-0.1.41.patch
+  s_0a9554fa6c93f7::t_32541239928037 1-341
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "31441716da1d6d3567cb824612dcdb07381c6ffe",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_db3ed4c52bc238": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c90-8366-723b-b4e9-fe07f7f5b432",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

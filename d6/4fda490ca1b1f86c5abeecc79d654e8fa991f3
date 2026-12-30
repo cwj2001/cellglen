@@ -1,0 +1,24 @@
+internal/worker/window_native_c04_qualification_test.go
+  s_732e17047ccc19::t_df9b139c498573 145
+  s_732e17047ccc19::t_ba6f7a848d1ebc 438,443,446,448-449
+  s_732e17047ccc19::t_403e16663fb83f 464-470,473-488,490,554-559,561-562,567,570-572
+  s_732e17047ccc19::t_7e4979aa491c0f 560,563-566,568-569,573
+  s_732e17047ccc19::t_4fc96b0db27f4e 463,574-586
+  s_732e17047ccc19::t_2c5088e4a386f1 14,31-44,84-86,158,170,416-437,439-442,444-445,447,450-462,471-472,489,491-553
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d64fda490ca1b1f86c5abeecc79d654e8fa991f3",
+  "prompts": {},
+  "sessions": {
+    "s_732e17047ccc19": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14f92-86d6-765f-8e11-12a718985fec",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

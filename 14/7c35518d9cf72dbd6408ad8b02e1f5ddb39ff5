@@ -1,0 +1,25 @@
+validation/qualification/Makefile
+  s_47da8e800dc6a8::t_238d238d9c4987 2
+validation/qualification/test_run.py
+  s_47da8e800dc6a8::t_b4c1e1b5924e6b 363-364
+go.mod
+  s_47da8e800dc6a8::t_736417c2133845 13-17,30-31,35
+validation/qualification/README.md
+  s_47da8e800dc6a8::t_75b38bc387f4fd 1,6-10
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "147c35518d9cf72dbd6408ad8b02e1f5ddb39ff5",
+  "prompts": {},
+  "sessions": {
+    "s_47da8e800dc6a8": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "15fbca65-87d7-4ec6-a3b5-b4e21c262d7a",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

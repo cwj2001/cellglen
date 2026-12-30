@@ -1,0 +1,92 @@
+internal/worker/controller_owner.go
+  s_db3ed4c52bc238::t_7460e0de6a5d39 111,117
+  s_db3ed4c52bc238::t_39477242a8c1e3 69
+  s_db3ed4c52bc238::t_4d8352bc4b0e9f 1-68,70-110,112-116,118-133,137-139
+  s_db3ed4c52bc238::t_18def4e89eb986 134-136
+  s_db3ed4c52bc238::t_dad243ac42e60a 140-142
+  s_19165d187e5a9c::t_d3db3933e81447 143-183
+internal/worker/controller_owner_test.go
+  s_db3ed4c52bc238::t_3cbeaca18f97dd 92-100
+  s_db3ed4c52bc238::t_71176458616e61 1-91,101-138
+  s_db3ed4c52bc238::t_13a561786fe19e 139-141
+  s_19165d187e5a9c::t_91f2f45b1f89a4 142-211
+operations/native-physical-fixture-plan.md
+  s_0a9554fa6c93f7::t_29145dd4c28068 143,161-169
+  s_0a9554fa6c93f7::t_37c124f4979286 170
+internal/staging/native.go
+  s_19165d187e5a9c::t_5647b7f6e63b6f 68-69,71-77
+internal/staging/staging.go
+  s_5c895f4947851d::t_56f08c5d4432a8 32-49,54
+internal/worker/controller_metadata.go
+  s_de0d02a53d7492::t_2045ee01768100 97,379
+internal/worker/native_input.go
+  s_19165d187e5a9c::t_452c495da01e49 37,60-72
+internal/worker/native_operation.go
+  s_5c895f4947851d::t_187516b65a29dd 28,33-36,46,49-51,67-74,128,237
+internal/worker/staging_authority.go
+  s_36136429e9ccac::t_be8e667feca0cc 192-200,210,224-228,239-242
+internal/worker/staging_native.go
+  s_36136429e9ccac::t_9fc3c12f53a50a 358,523-527,541-545,657-659
+internal/worker/staging_native_borrow_linux.go
+  s_19165d187e5a9c::t_534abb2beea9ca 183-187,208-217
+internal/worker/staging_provision.go
+  s_36136429e9ccac::t_db525e4cc2b0e6 362-364
+internal/worker/staging_restart.go
+  s_36136429e9ccac::t_568bfc3c9d36ac 54
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "51a835f3bf247390638b84907aa780632d49d8c5",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_19165d187e5a9c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1a11d-a3b1-7193-adf0-b8199dd8bd16",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_36136429e9ccac": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a185e3-8ff1-730e-a0a8-ab746ab87596",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_5c895f4947851d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1a0cd-27d7-735c-86e0-870334645aea",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_db3ed4c52bc238": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c90-8366-723b-b4e9-fe07f7f5b432",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_de0d02a53d7492": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18f96-8f85-7086-a7ff-af9b6a6f75e4",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

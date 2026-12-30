@@ -1,0 +1,23 @@
+validation/http-publication/guest-app/main.go
+  s_0a9554fa6c93f7::t_2519df2e6930b4 1-224
+validation/http-publication/guest-app/main_test.go
+  s_0a9554fa6c93f7::t_a6bf20cd96dd34 1-234
+validation/sdk/acceptance.mjs
+  s_0a9554fa6c93f7::t_c36fb8ad28a84d 4,16-18,25,30-35,44-45,47-48,50,53,63,73,80,82,126-355,442-451,455-479,482,487-488,491-493,499,507-509,513,519,521-536,544-545,553,555,569,580-601,606-608,618-623,632-634,639-642,650,654-658,661-662,664-668,771,780,782,786,794-797,828-846,864-865,905,922-925
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "742f38effe7e2bac4513a218c43adeab3c3114ae",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,36 @@
+SANDBOX_PLAN.md
+  s_0a9554fa6c93f7::t_b91d56326e55a9 1165-1209
+scripts/build-msb-nodelay.sh
+  s_8dd4bf1e879f79::t_4ace34517736b0 11-13
+  s_0a9554fa6c93f7::t_226fa7e85a58fe 28-31
+  s_8dd4bf1e879f79::t_5c62a4cc882272 61-64
+  s_8dd4bf1e879f79::t_41e175e8c80ab4 1-10,14-27,32-60,65-66
+internal/worker/native.go
+  s_0a9554fa6c93f7::t_1fa685bf0d611b 35-39,49
+patches/msb-upstream-nodelay.patch
+  s_8dd4bf1e879f79::t_9b84cc4f8dc5e7 1-15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e270cb49dba5a9570666d498b915b91cb05bd72d",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    },
+    "s_8dd4bf1e879f79": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13b3a-fe7d-72a0-897b-6c68181397aa",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}
