@@ -1,0 +1,63 @@
+internal/server/server.go
+  s_3c74984a5eb6e9::t_983903a6781b3a 304-311,315
+  s_3c74984a5eb6e9::t_fa4754822111c0 301-303
+  s_3c74984a5eb6e9::t_aa062842e4c8a7 312-314
+  s_3c74984a5eb6e9::t_2f7c64857b52fa 316
+  s_3c74984a5eb6e9::t_839ce6f2210917 296-300,356,637
+internal/server/startup_test.go
+  s_3c74984a5eb6e9::t_c3bd03788873c2 1-50
+  s_3c74984a5eb6e9::t_700bd632250229 51-53
+  s_3c74984a5eb6e9::t_f62047e9600cd8 54-74
+internal/worker/admission_test.go
+  s_3c74984a5eb6e9::t_d14efaaae7959b 6,16-18,37-38,41-43,79-111
+  s_3c74984a5eb6e9::t_e9257d84a293ae 1-5,7-10,13-15,19-36,39-40,44-78,112
+  s_3c74984a5eb6e9::t_883d84d2089d15 11-12
+  s_3c74984a5eb6e9::t_b25b5457ca2d03 113-115
+  s_3c74984a5eb6e9::t_9d69bc64a420d7 116-185
+SANDBOX_PLAN.md
+  s_0a9554fa6c93f7::t_c27c8df897074f 2371-2386
+internal/server/startup_native_integration_test.go
+  s_3c74984a5eb6e9::t_f5c1309ac3265e 1-46
+  s_3c74984a5eb6e9::t_d92799efe41eb1 47-49
+  s_3c74984a5eb6e9::t_bc8422fe7bd8c9 50-85
+BENCHMARK_REPORT.md
+  s_0a9554fa6c93f7::t_e1bbe63f627a89 138-167,170-181
+  s_0a9554fa6c93f7::t_d2953c5d5f45a0 168-169
+scripts/prepare-sdk-s3-template.py
+  s_3c74984a5eb6e9::t_123aee75ebde02 384,431,446,452-453
+  s_3c74984a5eb6e9::t_7d3e745478454d 385-388
+cmd/qualification-fixture/main.go
+  s_3c74984a5eb6e9::t_e3602de8954542 276
+internal/worker/config.go
+  s_3c74984a5eb6e9::t_1e3f777a29c38a 14-16
+internal/worker/lifecycle.go
+  s_3c74984a5eb6e9::t_a16c4002e8547b 158-182,184-186,202-205,207-209,229-231,249-252,254-260
+internal/worker/native.go
+  s_3c74984a5eb6e9::t_e3cd51e82e585d 31-33,45-47,76,241-258
+internal/worker/storage_test.go
+  s_3c74984a5eb6e9::t_9362936cf9ec08 27
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b0bd43788c8652588a9e00e337a0671f0d08fa94",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    },
+    "s_3c74984a5eb6e9": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a14eb1-f5bd-71d8-ac1f-692a62bf0fff",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "unknown"
+    }
+  }
+}

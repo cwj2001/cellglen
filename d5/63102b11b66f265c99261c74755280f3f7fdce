@@ -1,0 +1,199 @@
+internal/datagateway/stream_test.go
+  s_7719c4c4620f43::t_0c0fd4c43557a2 107,111-113,119-130,137-139,146-188
+  s_7719c4c4620f43::t_98a85c7d0f6c0e 108-110,114-115,131-136,140-145
+  s_7719c4c4620f43::t_39c0d028b8edfa 1-106,189-263,265-286
+  s_7719c4c4620f43::t_a323af3d181443 116-118
+  s_7719c4c4620f43::t_466bf0763e6ec5 264
+internal/nodeagent/data_stream_test.go
+  s_e2233545aaeb2d::t_6ee4e319a32c94 10,318-319,348-351,354-362,388,425,471,492,496-497,499
+  s_e2233545aaeb2d::t_46590e0ab46257 502-626
+  s_e2233545aaeb2d::t_cab154fb4fe9f4 156-158,200-202,302-304,313-315
+  s_e2233545aaeb2d::t_233b6f6084d278 244-301,305-312,316-317
+  s_fd18b567319341::t_42821a5b1390d8 1-4,6,8-9,13-14,17-98,243,501
+  s_e2233545aaeb2d::t_1a37ba83b592dc 11,320-347,352-353,363-387,389-398,402-403,408-424,426-436,442,449-470,472-491,493-495,498,500
+  s_e2233545aaeb2d::t_4c8f1508de944e 399-401,404-407,437-441,443-448
+  s_e2233545aaeb2d::t_29e553d08e3cbd 5,7,12,15-16,99-155,159-199,203-242
+internal/nodeagent/data_stream.go
+  s_e2233545aaeb2d::t_e8aa1becc9a376 5-6,18-21,42,52,73,81,90,92,101,106,119-124,126,130,134,142,152,156,161
+  s_e2233545aaeb2d::t_ec2c33e3a73a35 45,72,117,128-129,131-133,135-136
+  s_e2233545aaeb2d::t_8b9f2084adc2dc 1-4,7-17,22-41,43-44,46-51,53-71,74-80,82-89,91,93-100,102-105,107-116,118,125,127,137-141,143-151,153-155,157-160,162-163
+internal/nodeagent/data.go
+  s_e2233545aaeb2d::t_14b6563f0bddec 119,127,132-141,144-149,152,169-173
+  s_a7503316bd75f2::t_1a233e4afe09ba 123-126,128-131,142-143,174
+  s_e2233545aaeb2d::t_d6eecd17deb2ec 46-49,96,104-105,107,110-116,120-122,150-151,153-155
+operations/README.md
+  s_a7503316bd75f2::t_3cf2fa0ea82881 200-205,324-329,335-383
+  s_a7503316bd75f2::t_fd6f0d477c4947 330-334
+  s_a7503316bd75f2::t_0b3b9e78bf2c2d 384
+internal/guestproxy/stream_transport.go
+  s_2b95313fbd6ff3::t_9a67c8d431dce9 1-175
+internal/nodeagent/data_stream_lifetime_test.go
+  s_796a7fa9805e87::t_88c8cbf88bebfb 62-66,73,103,120-132,212,229,240
+  s_796a7fa9805e87::t_4bd6dc340db5dc 1-41,45-61,67-72,74-102,104-119,133-211,213-228,230-239,241-290,300-336
+  s_796a7fa9805e87::t_945d1b016f83c1 291-299
+  s_796a7fa9805e87::t_36651b87b35f87 42-44
+internal/nodeagent/agent.go
+  s_a7503316bd75f2::t_3ef6cbbf83711c 360-361,370,372-373,376
+  s_e2233545aaeb2d::t_f202c8c917cb9a 36,454
+  s_a7503316bd75f2::t_6ffa83d2c6e23c 142
+internal/nodeagent/data_stream_clock_linux.go
+  s_e2233545aaeb2d::t_2af8732997f791 1-33,35-70
+  s_e2233545aaeb2d::t_927ad1501c0bdc 34
+internal/guestproxy/stream_transport_test.go
+  s_2b95313fbd6ff3::t_c1db99c86c53a4 524-554,556-563,574-690,692-722
+  s_2b95313fbd6ff3::t_f34c2cfecc8c5d 314,492-493,509-513,555,564-573
+  s_2b95313fbd6ff3::t_aa28f8960a9527 691
+  s_2b95313fbd6ff3::t_49a8aaca46c08e 1-301,303-313,315-366,368-370,372-382,384-491,495-508,514-523
+  s_2b95313fbd6ff3::t_a57a0dfe514197 302
+  s_2b95313fbd6ff3::t_63e15607113bfb 367
+  s_2b95313fbd6ff3::t_8ef88c439bab12 371
+  s_2b95313fbd6ff3::t_7cdc165d34a059 383
+  s_2b95313fbd6ff3::t_c6d0f50b5ef308 494
+internal/nodeagent/export_stream_test.go
+  s_74bbbb99c007ef::t_2afd4e3ed23c88 5,41-50
+  s_74bbbb99c007ef::t_09f476f87d5025 1-4,6-40,51-63
+  s_a7503316bd75f2::t_4236cc03a8c38d 64-65
+internal/nodeagent/data_stream_http_test.go
+  s_74bbbb99c007ef::t_8dfa61a124ee20 1-10,12-27,29-31,33-43,45-52,54-96,98,100-112,114-115,117-148
+  s_74bbbb99c007ef::t_176c7f25b3a46e 32,99
+  s_74bbbb99c007ef::t_17758aad3c0a35 113,116
+  s_74bbbb99c007ef::t_2e0abcb5ab7f0d 11,44,97
+  s_74bbbb99c007ef::t_55716b0877a98d 28,53
+  s_a7503316bd75f2::t_a8d1083f5760ce 149-205
+internal/guestproxy/stream_test.go
+  s_7719c4c4620f43::t_53bcea97650414 1-6,8-17,19-123,125-220,222-232,235-363,368
+  s_7719c4c4620f43::t_a69bcc66864918 364-367,427-453,455-457,528
+  s_7719c4c4620f43::t_ea4b0a834dc577 530-645
+  s_7719c4c4620f43::t_4d0ac84ecca444 710-752
+  s_7719c4c4620f43::t_5ae467a893dcd4 646-709
+  s_7719c4c4620f43::t_7ac0cc4a705aaf 124
+  s_7719c4c4620f43::t_231ad7165d2e12 753-895
+  s_7719c4c4620f43::t_c36f66a7f1bdf5 221,233-234,458-515,520-527
+  s_7719c4c4620f43::t_cfd4476cfb8781 7,18,516-519
+  s_7719c4c4620f43::t_6ccc68296ae84d 369-426,454,529
+internal/guestproxy/stream.go
+  s_7719c4c4620f43::t_bee450abddd5c8 207-210
+  s_7719c4c4620f43::t_0a948c6dea9609 113-116
+  s_7719c4c4620f43::t_ec3774935b50ae 280-283,389-390
+  s_7719c4c4620f43::t_0e34dca3fc6219 399-401
+  s_7719c4c4620f43::t_9fc66fc09dc0d9 350-353,357,393-398,403,427,429,435-437,441-454
+  s_7719c4c4620f43::t_8e2a2f4951d071 1-4,6-17,34-35,42,58-60,63,146-147,156,199-203,211-226,233-239,273-274,313-322,343-349,354-356,361-364,402,404-405,407,410,412,416,438-440,464
+  s_7719c4c4620f43::t_51b6670e56f4c9 5,29,36-41,46-57,61-62,64-112,117-145,148-155,228-232,240-272,367
+  s_7719c4c4620f43::t_45dea92684a7c9 18-25,28,30,33,358-360,365-366,368-371,374,380-384,406,408,411,417-424,428,430-434,455-457
+  s_7719c4c4620f43::t_2de28c5243c4f6 31,458-463
+  s_7719c4c4620f43::t_e2fcb8fbed1f6d 32,164-171,173-178,180-181,183-188,190,197-198,286,292-299,385-388,391-392,409,413-415
+  s_7719c4c4620f43::t_c12cb4eb66d24f 27,204-206,275-279,284-285,287-291,300-312,426
+  s_7719c4c4620f43::t_201babd247b878 26,323-342,372-373,375-379
+  s_7719c4c4620f43::t_c47947770f9d54 43-45,157-160,227,425
+  s_7719c4c4620f43::t_6311687c6c4e91 161-163,172,179,182,189,191-196
+internal/datagateway/handler.go
+  s_7719c4c4620f43::t_3503e6f805944f 84
+  s_7719c4c4620f43::t_d23f40bcc34e8b 59-60,88,92-95,97
+  s_7719c4c4620f43::t_27f5e650b89d88 63,89,96
+docs/guides/application-http.md
+  s_de0d02a53d7492::t_2f546474d26630 106-108
+docs/reference/api.md
+  s_de0d02a53d7492::t_c718caabc04fb1 145,417-418,425
+docs/reference/configuration.md
+  s_de0d02a53d7492::t_9e5e485f3e285a 155-156
+docs/reference/limits.md
+  s_de0d02a53d7492::t_909d2fe9f15f45 21
+internal/nodeagent/data_client.go
+  s_5d086854423179::t_e141ec50ed19bb 8,37
+internal/nodeagent/executor.go
+  s_5d2000c7c80e1c::t_195ff7ef3fccf3 602-604,1003-1005
+internal/nodeagent/lifetime.go
+  s_5d2000c7c80e1c::t_604494c414ccf3 567
+internal/nodeagent/suspension.go
+  s_5d2000c7c80e1c::t_10e169ea4c4967 279
+internal/nodeagent/client.go
+  s_a7503316bd75f2::t_19d33e718dba45 47
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d563102b11b66f265c99261c74755280f3f7fdce",
+  "prompts": {},
+  "sessions": {
+    "s_2b95313fbd6ff3": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1a02a-143c-731d-aa95-948c00ebff97",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_5d086854423179": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15218-c59a-70ed-ae0a-4c35999872d4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_5d2000c7c80e1c": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19f0e-f116-71d0-8ba5-810f8be43694",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_74bbbb99c007ef": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1a02c-7e24-742b-a6fe-ab34df1ba113",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_7719c4c4620f43": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19c17-0016-75d3-81c5-b04b4fe64c82",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_796a7fa9805e87": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1a034-3cc6-71f2-ae8b-d83dd73f235d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_a7503316bd75f2": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18656-de22-7783-a979-f72ae6ca37f3",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_de0d02a53d7492": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18f96-8f85-7086-a7ff-af9b6a6f75e4",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_e2233545aaeb2d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19c0a-45e7-7417-be9f-7ef4cc99d09a",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_fd18b567319341": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a19c06-35c6-77db-ae25-fb589027e1cf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

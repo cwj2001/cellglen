@@ -1,0 +1,75 @@
+README.md
+  s_a7503316bd75f2::t_9cf03559943989 9,41,86-92
+docs/.vitepress/theme/Home.vue
+  s_a7503316bd75f2::t_3f423429fa980e 24-25,29,32
+docs/concepts/architecture.md
+  s_a7503316bd75f2::t_ab92b77219178a 72,120-125
+docs/concepts/lifecycle.md
+  s_a7503316bd75f2::t_43ce2f9bf22558 94-98,104-120
+docs/getting-started/configuration.md
+  s_a7503316bd75f2::t_a8e95ae03a12e0 7,15,24-25,31,33
+docs/getting-started/installation.md
+  s_a7503316bd75f2::t_fa6e863e0a4751 57,59,75,77,107
+docs/getting-started/overview.md
+  s_a7503316bd75f2::t_8ea688ee73b595 70
+docs/getting-started/quickstart.md
+  s_a7503316bd75f2::t_4fa6c49b06a113 3,5,10-11,14,28,33,57,91,152
+docs/guides/application-http.md
+  s_a7503316bd75f2::t_58c042aa367a55 116,137
+docs/guides/checkpoints.md
+  s_a7503316bd75f2::t_18b7e7329ddeb5 35,55,59,61,161-163
+docs/guides/commands-and-files.md
+  s_a7503316bd75f2::t_c8abefecff8585 214,337
+docs/guides/create-intents.md
+  s_a7503316bd75f2::t_cba05976a2cf97 121,163
+docs/guides/pty-and-watch.md
+  s_a7503316bd75f2::t_54ebf450bc2891 5
+docs/guides/templates.md
+  s_a7503316bd75f2::t_6a348697954c52 48,79,177,214
+docs/operations/backup-and-recovery.md
+  s_a7503316bd75f2::t_8e898dec182361 79,84,86,90
+docs/operations/day-two.md
+  s_a7503316bd75f2::t_7852353c1fd768 5,131
+docs/operations/security.md
+  s_a7503316bd75f2::t_0d5be5d69066c6 7,53
+docs/operations/troubleshooting.md
+  s_a7503316bd75f2::t_a032cb4ba224cd 27,58,267,277,281,283,285,287,289
+docs/public/readme/sdk-badge.svg
+  s_a7503316bd75f2::t_4e0418fa6a3f3a 1-2
+docs/reference/limits.md
+  s_a7503316bd75f2::t_8fc554c697965e 3,12-13,39,43,57,59
+docs/reference/operational-contracts.md
+  s_a7503316bd75f2::t_0e14b865dae1fa 14,17,37
+operations/README.md
+  s_a7503316bd75f2::t_2f700c897cc943 3,5-15
+operations/diagnostics.md
+  s_a7503316bd75f2::t_36fd0276d0056e 5,7
+operations/sdk-support.md
+  s_a7503316bd75f2::t_0f4aa730452272 3-26
+validation/sdk-python/README.md
+  s_a7503316bd75f2::t_69aa5d3d4ca308 3-23,31-33,63-65,71-76
+docs/operations/deployment.md
+  s_a7503316bd75f2::t_400174f14a5f35 9,97,101,143
+docs/operations/upgrades.md
+  s_a7503316bd75f2::t_24ce5bf23e84c4 9,86,124
+docs/reference/api.md
+  s_a7503316bd75f2::t_951db6c8b047d7 185-186,193-198,445
+docs/reference/compatibility.md
+  s_a7503316bd75f2::t_4b420a5809ebb0 3,5,9,11-15,17,25,27,29,36-47,59,61,63,69,72,99-102
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "99474be6fcc973662203fc6ded5e40cdcbb3cf54",
+  "prompts": {},
+  "sessions": {
+    "s_a7503316bd75f2": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18656-de22-7783-a979-f72ae6ca37f3",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

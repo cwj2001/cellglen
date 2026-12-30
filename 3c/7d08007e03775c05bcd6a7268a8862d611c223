@@ -1,0 +1,53 @@
+internal/nodeagent/egress_policy.go
+  s_457cd36d83e241::t_f99afe4fbfcac0 1-14
+internal/worker/fc_engine.go
+  s_457cd36d83e241::t_4dd17a0ae8f360 21,138-141,149-162,166-172,175,183,189
+  s_457cd36d83e241::t_514c6a10409b37 185-186,190-195,197,199-200,243-244
+  s_457cd36d83e241::t_ea5d072df8025b 56-57,163-165,201-204,206,208-216,218
+  s_457cd36d83e241::t_68e52faaeca302 119-127
+  s_457cd36d83e241::t_d4a5541d8c94c4 217,219-240
+internal/nodeagent/executor.go
+  s_457cd36d83e241::t_f80d3986ae2373 9,345-369,475
+  s_457cd36d83e241::t_d959b4ada28ece 389,540-548
+internal/nodeagent/checkpoint_schema.go
+  s_457cd36d83e241::t_e135b2ae1832e8 170
+  s_33fa39fe0c8a8f::t_e57b31ae333e78 12
+internal/nodeagent/egress_binding.go
+  s_457cd36d83e241::t_82803b10635ae9 1-44
+internal/nodeagent/egress_policy_test.go
+  s_457cd36d83e241::t_0f1fa4cc5f60bd 1-44
+internal/core/model.go
+  s_33fa39fe0c8a8f::t_a619dbe4d6b26c 6,62,92
+internal/nodeagent/identity.go
+  s_457cd36d83e241::t_00a5e20e72a5b9 40
+internal/nodeagent/persisted_codec.go
+  s_457cd36d83e241::t_c4a39e9022a3c0 9,64-66,161-164
+internal/nodeagent/service.go
+  s_457cd36d83e241::t_0acc3fd7bc705c 10,15
+internal/nodeagent/wire.go
+  s_457cd36d83e241::t_4d7a208a4eb1d1 12,27,47,50,66,81,84,93,100-102,119,130-132
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3c7d08007e03775c05bcd6a7268a8862d611c223",
+  "prompts": {},
+  "sessions": {
+    "s_33fa39fe0c8a8f": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-54ab-7783-b2d4-445205d706ac",
+        "model": "unknown"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_457cd36d83e241": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-5492-7229-8234-be841fb0636d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

@@ -1,0 +1,18 @@
+operations/node-policy.md
+  h_80542e13e8372a 77-82
+validation/node-policy/acceptance.py
+  h_80542e13e8372a 238-240
+validation/node-policy/test_acceptance.py
+  h_80542e13e8372a 17,225-243
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b699b75de1e69357b98ed1dc9a67a63283cb22ab",
+  "prompts": {},
+  "humans": {
+    "h_80542e13e8372a": {
+      "author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

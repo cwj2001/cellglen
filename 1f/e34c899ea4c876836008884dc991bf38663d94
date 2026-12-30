@@ -1,0 +1,14 @@
+SANDBOX_PLAN.md
+  h_b23a6a8439c0dd 751
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1fe34c899ea4c876836008884dc991bf38663d94",
+  "prompts": {},
+  "humans": {
+    "h_b23a6a8439c0dd": {
+      "author": "unknown"
+    }
+  }
+}

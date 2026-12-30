@@ -1,0 +1,20 @@
+internal/server/routing_hardening_test.go
+  s_0a9554fa6c93f7::t_9a3896c94d02e6 376-377
+  s_0a9554fa6c93f7::t_0ee3cb652a74b8 378
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "13c86ea3eb9c53469c08626c813572b92b0134ed",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

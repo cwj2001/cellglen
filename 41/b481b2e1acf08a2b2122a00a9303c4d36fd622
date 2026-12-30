@@ -1,0 +1,63 @@
+internal/worker/native_controller_actor_create_test.go
+  s_db3ed4c52bc238::t_b6b04837615920 1-79
+  s_db3ed4c52bc238::t_4a8ad36c880221 80-82
+internal/worker/native_controller_actor_disk_linux_test.go
+  s_db3ed4c52bc238::t_005e08355da198 1-21,24-49,51-84
+  s_db3ed4c52bc238::t_cf45dae5037056 22-23,50
+  s_db3ed4c52bc238::t_0ade162b3c9014 85-87
+operations/staging-profile.md
+  s_0a9554fa6c93f7::t_39ff09ae7c3094 551-582
+internal/worker/native_controller_actor.go
+  s_db3ed4c52bc238::t_a032a54c5b1283 149-152,154
+  s_db3ed4c52bc238::t_5b557d817a4950 155
+internal/worker/native_controller_actor_create_operator_test.go
+  s_db3ed4c52bc238::t_882f45eabd2a0b 4,18,41,45,56,69
+  s_db3ed4c52bc238::t_ce6ab7014e84fa 1-3,5-17,19-40,42-44,46-55,57-68,70-82
+  s_db3ed4c52bc238::t_79ce189d479476 83-85
+internal/worker/native_controller_actor_disk_linux.go
+  s_db3ed4c52bc238::t_455728dfe705dd 63,86,93-98
+  s_db3ed4c52bc238::t_5b6d1729e1a305 132-133,140-141
+  s_db3ed4c52bc238::t_cae8a4843383d2 139,142-148
+  s_db3ed4c52bc238::t_edf872a07340e3 131
+  s_db3ed4c52bc238::t_90dd5f3b9bd785 1-62,64-85,87-92,99-130,134-138,149-150
+  s_db3ed4c52bc238::t_df6b267e55eb2a 151-153
+internal/worker/native_controller_actor_image.go
+  s_db3ed4c52bc238::t_b7ade9b3277308 1-89
+  s_db3ed4c52bc238::t_041641d5612fa7 90-92
+internal/worker/native_controller_actor_create.go
+  s_db3ed4c52bc238::t_71eecd5ec63f84 1-101
+  s_db3ed4c52bc238::t_9e5a5568b5c62c 102-104
+internal/worker/native_controller_actor_startup.go
+  s_db3ed4c52bc238::t_c736488480dff4 1-27
+  s_db3ed4c52bc238::t_779fecc7034f3c 28-30
+internal/worker/native_operation_test.go
+  s_db3ed4c52bc238::t_f5e9f7ed934d32 484
+internal/worker/native_controller_actor_types.go
+  s_db3ed4c52bc238::t_14720f46a7891d 83
+internal/worker/staging_native_test.go
+  s_db3ed4c52bc238::t_6518fac8fbfcc9 1334,1341-1346
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "41b481b2e1acf08a2b2122a00a9303c4d36fd622",
+  "prompts": {},
+  "sessions": {
+    "s_0a9554fa6c93f7": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a13420-77fc-7704-a2f0-2714551f134e",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_db3ed4c52bc238": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a18c90-8366-723b-b4e9-fe07f7f5b432",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

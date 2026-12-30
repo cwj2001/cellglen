@@ -1,0 +1,95 @@
+cmd/vmm-helper/audit_counters.go
+  s_457cd36d83e241::t_4d943e1b0778fe 4-10,12-13,16-24,27-29,31-33,35-37,39-41,43-45,53-61,66-68,76-78,81-92
+cmd/vmm-helper/audit_counters_test.go
+  s_457cd36d83e241::t_97471298435439 4-6,8-9,12-51
+cmd/vmm-helper/lifecycle.go
+  s_457cd36d83e241::t_e953c6cbfd619e 614-616,618-620,622-624
+internal/checkpointstore/egress_test.go
+  s_457cd36d83e241::t_63eeb21b416cc6 4-7,11-47
+internal/checkpointstore/types.go
+  s_457cd36d83e241::t_e5bc769eb45b4a 63
+internal/cli/cli.go
+  s_457cd36d83e241::t_ff3aff769bcb45 232-234
+internal/cli/egress.go
+  s_457cd36d83e241::t_191fb4c6ed950c 4-6,9-24
+internal/cli/egress_test.go
+  s_457cd36d83e241::t_6a9f8953514c07 4-5,8-18
+internal/core/model.go
+  s_457cd36d83e241::t_7373bdd20d357e 6,93-103
+internal/egress/nflog/counters.go
+  s_457cd36d83e241::t_8c58db2aaefd9c 4-8,11-18,20-74,77-92
+internal/egress/nflog/counters_test.go
+  s_457cd36d83e241::t_f1d28ee38bffdf 4-5,8-41
+internal/egressaudit/collector.go
+  s_457cd36d83e241::t_467a4e86c9e8a9 4-8,10,13-15,17-43,46-211
+internal/egressaudit/collector_test.go
+  s_457cd36d83e241::t_ee9733b1bf7860 4-7,9-10,13-70
+internal/egressaudit/maintenance.go
+  s_457cd36d83e241::t_109369df1afdfa 4-7,11-27,30,32-44,46-48,50
+internal/egressaudit/store.go
+  s_457cd36d83e241::t_9afcf06be1aaf0 5-19,21-22,26,28,30,35-51,54-59,61-72,76-82,85-92,94-264,266-267,269-330
+internal/egressaudit/store_test.go
+  s_457cd36d83e241::t_3ece2721843301 4-8,11-83
+internal/egressaudit/validate.go
+  s_457cd36d83e241::t_ef69b41c7c3b95 4-5,8-62
+internal/nodeagent/agent.go
+  s_457cd36d83e241::t_cc0538caa2f41f 57,149-151,296-298
+internal/nodeagent/egress_audit.go
+  s_457cd36d83e241::t_adcdcfe7e7d455 4-8,10-13,16-106,108-151,153-159,168-178,182-184,188-200,203-213
+internal/nodeagent/egress_audit_test.go
+  s_457cd36d83e241::t_dbc8bd64c734a0 4-5,7,10-48
+internal/nodeagent/egress_binding.go
+  s_457cd36d83e241::t_41d4358e73febf 4-6,8-9,13-16,22-36,40-57
+internal/nodeagent/egress_custody.go
+  s_457cd36d83e241::t_e8ec918a6d6e7b 4-10,14-15,21-57,63-69
+internal/nodeagent/egress_policy.go
+  s_457cd36d83e241::t_3eb5f5922bfe39 4-6,10-15
+internal/nodeagent/egress_policy_test.go
+  s_457cd36d83e241::t_3a42e4cf052ea7 5-7,9-10,14-35,39-68
+internal/nodeagent/identity.go
+  s_5c82aac64de1f1::t_7eed2549b06d6d 43-51
+internal/nodeagent/remote_suspension.go
+  s_5c82aac64de1f1::t_46c4fe4f799e4c 730
+internal/nodeagent/service.go
+  s_457cd36d83e241::t_06a28e197665e6 15
+internal/nodeagent/suspension_backing.go
+  s_5c82aac64de1f1::t_f260603d4c9c95 103
+internal/nodeagent/wire.go
+  s_457cd36d83e241::t_848c51e142d34e 27,66,115-127,134-136,211
+internal/server/egress.go
+  s_457cd36d83e241::t_ea86719ed89c29 4-5,8-19,23-38
+internal/server/egress_audit.go
+  s_457cd36d83e241::t_a632579b482fb2 4-10,12,15-126
+internal/server/egress_test.go
+  s_457cd36d83e241::t_22ac238cc91edd 4-6,10-34,38-50
+internal/server/server.go
+  s_457cd36d83e241::t_66209a087e1b83 206-210
+internal/vmm/firecracker/audit_counters.go
+  s_457cd36d83e241::t_c08ce984d92d4a 4-11,13,16-48
+internal/worker/fc_engine.go
+  s_457cd36d83e241::t_460f4889930d0e 22,56-57
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "304773a8cea1bd436f49fc46629868cfca825f82",
+  "prompts": {},
+  "sessions": {
+    "s_457cd36d83e241": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c526-5492-7229-8234-be841fb0636d",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_5c82aac64de1f1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c42b-0ba6-76fa-a79c-e03866322801",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

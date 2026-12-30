@@ -1,0 +1,27 @@
+internal/deploymentkube/apply.go
+  s_8da259c52dbed3::t_4ff55653589838 450
+  s_8da259c52dbed3::t_743183ae222b6b 451-452
+internal/deploymentkube/projection.go
+  s_8da259c52dbed3::t_eabd720f4686b6 22-24,133,243,246-259,261-279,282-285,289-305,311,314-315,345
+  s_8da259c52dbed3::t_7f3f859bb5d377 323-324,327-337,348
+  s_8da259c52dbed3::t_e20dae1fa8ce43 19-21,307-310,312-313,317-318,320-321,338-344,347,349-373,377-378,380-402,421-451
+internal/deploymentkube/projection_test.go
+  s_8da259c52dbed3::t_ab91fa17dbd52f 108-113
+  s_8da259c52dbed3::t_200788ca476581 114-119,183-259
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a125159a1dc517b278641d5b6c1109d0997725dc",
+  "prompts": {},
+  "sessions": {
+    "s_8da259c52dbed3": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1aa98-ff58-72e1-aff4-86327f80041b",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

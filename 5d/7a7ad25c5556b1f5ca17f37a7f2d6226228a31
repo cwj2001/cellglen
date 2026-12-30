@@ -1,0 +1,27 @@
+operations/envd-version-contract.md
+  s_cac23895a187fd::t_e14ee3bc323eff 116-120
+SANDBOX_PLAN.md
+  s_cac23895a187fd::t_0e4c666e7c4d23 4885-4911
+internal/server/list.go
+  s_cac23895a187fd::t_9f949a90262ba4 153-157
+internal/server/server.go
+  s_cac23895a187fd::t_c6d4c3c45dad7d 310-311,313-315
+internal/server/suspension_test.go
+  s_cac23895a187fd::t_9ab6b4dc416f7d 306-326
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5d7a7ad25c5556b1f5ca17f37a7f2d6226228a31",
+  "prompts": {},
+  "sessions": {
+    "s_cac23895a187fd": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a15e03-4936-751d-9e04-d7936ef76fdf",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

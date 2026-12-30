@@ -1,0 +1,34 @@
+validation/egress/README.md
+  s_be92b2124a486a::t_449a7064344931 37,42-44
+  s_be92b2124a486a::t_b127010dd9a0cd 45
+validation/sdk/egress-custody.test.mjs
+  s_be92b2124a486a::t_f7035b22251768 1-61
+validation/sdk/acceptance.mjs
+  s_5c82aac64de1f1::t_7b41b1baaeaf65 72-73,955-963,1484-1490
+validation/sdk/egress-contract.mjs
+  s_5c82aac64de1f1::t_70a390b91dee91 31-38
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9f1bf856d7f30881a350a7dc0de40907881bb5a7",
+  "prompts": {},
+  "sessions": {
+    "s_5c82aac64de1f1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c42b-0ba6-76fa-a79c-e03866322801",
+        "model": "gpt-6.1-terra"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    },
+    "s_be92b2124a486a": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1c8c2-41eb-7006-8fa9-5ee5e5c7fc43",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <2965241316@qq.com>"
+    }
+  }
+}

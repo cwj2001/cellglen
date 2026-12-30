@@ -1,0 +1,26 @@
+CHANGELOG.md
+  h_ccf8ab871ccace 11-42,492-497
+ROADMAP.md
+  h_ccf8ab871ccace 11-12,20-28
+deploy/helm/cellglen/Chart.yaml
+  h_ccf8ab871ccace 5-6
+docs/operations/benchmarks.md
+  h_ccf8ab871ccace 3,7-39
+docs/reference/limits.md
+  h_ccf8ab871ccace 7,15,17
+sdk/python/pyproject.toml
+  h_ccf8ab871ccace 7
+sdk/python/src/cellglen/__init__.py
+  h_ccf8ab871ccace 38
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "846cc3984f3a9d85b420131ac2cbb5cb5837970d",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
