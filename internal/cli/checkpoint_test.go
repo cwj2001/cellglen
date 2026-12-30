@@ -123,6 +123,19 @@ func TestCheckpointGCDryRunAndSweep(t *testing.T) {
 		t.Fatal("GC did not leave an expired lease")
 	}
 	delete(s3.Objects, leaseKey)
+	shards := []string{desc.ArchiveSHA256[62:]}
+	if shards[0] != "aa" {
+		shards = append(shards, "aa")
+	}
+	for _, shard := range shards {
+		shardKey := prefix + "gc/range-" + shard + ".json"
+		var shardLease struct{ ExpiresAt time.Time }
+		data, ok := s3.Objects[shardKey]
+		if !ok || json.Unmarshal(data, &shardLease) != nil || shardLease.ExpiresAt.IsZero() || shardLease.ExpiresAt.After(time.Now()) {
+			t.Fatalf("GC did not leave an expired shard lease for %s", shardKey)
+		}
+		delete(s3.Objects, shardKey)
+	}
 	retained := maps.EqualFunc(before, s3.Objects, bytes.Equal)
 	if !retained {
 		t.Fatal("GC did not remove exactly the expired checkpoint and reclaimable data")
