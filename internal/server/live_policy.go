@@ -1,9 +1,11 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"time"
@@ -56,7 +58,7 @@ func (s *sandboxGateway) traceHandler(name string, next http.HandlerFunc) http.H
 	return func(w http.ResponseWriter, r *http.Request) { s.currentOTLP().TraceHandler(name, next)(w, r) }
 }
 
-func guards(c *WriteGuardConfig) (controllerWriteGuard, controllerWriteGuard, error) {
+func guards(c *WriteGuardConfig, pgMaxOpenConns int) (controllerWriteGuard, controllerWriteGuard, error) {
 	if c == nil {
 		return nil, nil, nil
 	}
@@ -68,7 +70,20 @@ func guards(c *WriteGuardConfig) (controllerWriteGuard, controllerWriteGuard, er
 	if err != nil {
 		return nil, nil, err
 	}
-	metadata, err := newControllerWriteGuard(*c)
+	meta := *c
+	if pgMaxOpenConns > 0 && meta.Mode == "aimd" {
+		// A persisted policy may target a larger pool on another replica.
+		pgCap := max(1, pgMaxOpenConns*3/4)
+		if meta.MinLimit > pgCap {
+			slog.Warn("clamping metadata guard minimum to PostgreSQL pool ceiling",
+				"minLimit", meta.MinLimit, "pgCap", pgCap, "postgresMaxOpenConns", pgMaxOpenConns)
+		}
+		meta.MinLimit = min(cmp.Or(meta.MinLimit, 4), pgCap)
+		meta.MaxLimit = min(cmp.Or(meta.MaxLimit, 128), pgCap)
+		// NewAIMDWriteGuard clamps the initial window and slow-start threshold to these bounds.
+		meta.InitialLimit = cmp.Or(meta.InitialLimit, pgMaxOpenConns/2)
+	}
+	metadata, err := newControllerWriteGuard(meta)
 	return write, metadata, err
 }
 
@@ -249,7 +264,8 @@ func (s *Server) prepareControllerPolicy(p controlstreams.PolicyBundle, local *C
 		}
 	}
 	if !reflect.DeepEqual(old.WriteGuard, cfg.WriteGuard) {
-		state.writes, state.metadata, err = guards(cfg.WriteGuard)
+		pgMaxOpenConns, _ := cfg.postgresPool()
+		state.writes, state.metadata, err = guards(cfg.WriteGuard, pgMaxOpenConns)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -24,6 +24,9 @@ const (
 	defaultWarmQuietWindow    = 250 * time.Millisecond
 	defaultWarmCloseWorkers   = 16
 	warmPoolEnvVar            = "CELLGLEN_VMM_HELPER_WARM_POOL"
+
+	coldRefillPauseThreshold = 12
+	busyRefillMaxAttempts    = 16
 )
 
 type teardownJob struct {
@@ -236,20 +239,21 @@ type preparedNetSlots struct {
 // Only fresh, never-claimed namespaces belong here. Claim permanently
 // transfers ownership to up; down always destroys the network.
 type netnsPool struct {
-	h           *authority
-	generation  uint64
-	lockPolicy  func() (io.Closer, error)
-	watermark   int
-	interval    time.Duration
-	quietWindow time.Duration
-	epoch       time.Time
-	activeUp    atomic.Int32
-	lastUpDone  atomic.Int64
-	lastSlot    atomic.Int64
-	depth       atomic.Uint64
-	wake        chan struct{}
-	stop        chan struct{}
-	refillDone  chan struct{}
+	h            *authority
+	generation   uint64
+	lockPolicy   func() (io.Closer, error)
+	watermark    int
+	lowWatermark uint64
+	interval     time.Duration
+	quietWindow  time.Duration
+	epoch        time.Time
+	activeUp     atomic.Int32
+	lastUpDone   atomic.Int64
+	lastSlot     atomic.Int64
+	depth        atomic.Uint64
+	wake         chan struct{}
+	stop         chan struct{}
+	refillDone   chan struct{}
 
 	mu        sync.Mutex
 	warm      map[int]warmEntry
@@ -265,7 +269,7 @@ func newNetnsPool(h *authority, lockPolicy func() (io.Closer, error), watermark 
 	}
 	return &netnsPool{
 		h: h, generation: nextWarmPoolGeneration(), lockPolicy: lockPolicy, watermark: watermark, interval: interval,
-		quietWindow: defaultWarmQuietWindow, epoch: time.Now(),
+		lowWatermark: uint64(max(1, watermark/2)), quietWindow: defaultWarmQuietWindow, epoch: time.Now(),
 		wake: make(chan struct{}, 1), stop: make(chan struct{}), refillDone: make(chan struct{}),
 		warm: make(map[int]warmEntry),
 	}
@@ -307,7 +311,7 @@ func (p *netnsPool) BeginUp(slot int) func() {
 	p.activeUp.Add(1)
 	return sync.OnceFunc(func() {
 		p.lastUpDone.Store(p.monoMark())
-		if p.activeUp.Add(-1) == 0 {
+		if rem := p.activeUp.Add(-1); rem == 0 || (rem < coldRefillPauseThreshold && p.depth.Load() < p.lowWatermark) {
 			p.Notify()
 		}
 	})
@@ -331,6 +335,14 @@ func (p *netnsPool) quietRemaining() (wait time.Duration, busy bool) {
 	return 0, false
 }
 
+func (p *netnsPool) canRefillNow() (wait time.Duration, allow bool) {
+	if p.depth.Load() >= p.lowWatermark {
+		wait, busy := p.quietRemaining()
+		return wait, !busy
+	}
+	return 0, p.activeUp.Load() < coldRefillPauseThreshold
+}
+
 func (p *netnsPool) Claim(slot int) (warmEntry, bool) {
 	if p == nil {
 		return warmEntry{}, false
@@ -346,8 +358,11 @@ func (p *netnsPool) Claim(slot int) (warmEntry, bool) {
 	}
 	wake := ok && !p.closed
 	p.mu.Unlock()
-	if wake && p.activeUp.Load() == 0 {
-		p.Notify()
+	if wake {
+		active := p.activeUp.Load()
+		if active == 0 || (active < coldRefillPauseThreshold && p.depth.Load() < p.lowWatermark) {
+			p.Notify()
+		}
 	}
 	return entry, ok
 }
@@ -448,13 +463,11 @@ func (h *authority) slotStateAbsent(n int) bool {
 }
 
 func (p *netnsPool) refillOnce() time.Duration {
-	p.mu.Lock()
-	idle := p.closed || len(p.warm) >= p.watermark
-	p.mu.Unlock()
-	if idle {
+	deficit := p.watermark - int(p.depth.Load())
+	if p.isStopped() || deficit <= 0 {
 		return 0
 	}
-	if wait, busy := p.quietRemaining(); busy {
+	if wait, allow := p.canRefillNow(); !allow {
 		return wait
 	}
 	// The upper half is available to no-NIC runs. Never stage a TAP
@@ -468,16 +481,20 @@ func (p *netnsPool) refillOnce() time.Duration {
 		return 0
 	}
 	start := int(p.lastSlot.Load())%total + 1
+	busyBudget := min(busyRefillMaxAttempts, deficit)
 	for offset := range total {
-		n := ((start - 1 + offset) % total) + 1
-		if p.isStopped() || p.Len() >= p.watermark {
+		if p.isStopped() || busyBudget == 0 || int(p.depth.Load()) >= p.watermark {
 			return 0
 		}
-		if wait, busy := p.quietRemaining(); busy {
-			return wait
-		}
+		n := ((start - 1 + offset) % total) + 1
 		if occupied[n] || p.hasWarm(n) || p.h.teardown.IsInFlight(n) {
 			continue
+		}
+		if wait, allow := p.canRefillNow(); !allow {
+			return wait
+		}
+		if p.activeUp.Load() > 0 {
+			busyBudget--
 		}
 		if _, stopPass := p.warmOne(n); stopPass {
 			return 0

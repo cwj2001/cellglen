@@ -60,7 +60,39 @@ func decodeConfig(source io.Reader) (Config, error) {
 	if err := cfg.validateSpawnConfig(); err != nil {
 		return cfg, err
 	}
+	if err := cfg.validatePostgresPool(); err != nil {
+		return cfg, err
+	}
 	return cfg, validateSchedulingConfig(cfg)
+}
+
+// Keep omitted settings out of serialized configs. Explicit zero is invalid.
+func (cfg *Config) postgresPool() (open, idle int) {
+	if cfg.PostgresDSNFile == "" {
+		return 0, 0
+	}
+	open = store.DefaultPostgresMaxOpenConns
+	assign(&open, cfg.PostgresMaxOpenConns)
+	idle = min(store.DefaultPostgresMaxIdleConns, open)
+	assign(&idle, cfg.PostgresMaxIdleConns)
+	return open, idle
+}
+
+func (cfg *Config) validatePostgresPool() error {
+	if cfg.PostgresDSNFile == "" {
+		if cfg.PostgresMaxOpenConns != nil || cfg.PostgresMaxIdleConns != nil {
+			return errors.New("postgresMaxOpenConns and postgresMaxIdleConns require postgresDsnFile")
+		}
+		return nil
+	}
+	open, idle := cfg.postgresPool()
+	if open < 4 || open > 256 {
+		return errors.New("postgresMaxOpenConns must be between 4 and 256")
+	}
+	if idle < 1 || idle > open {
+		return errors.New("postgresMaxIdleConns must be between 1 and postgresMaxOpenConns")
+	}
+	return nil
 }
 
 func (cfg Config) validateTelemetry() error {
@@ -436,6 +468,9 @@ func NormalizeConfigFields(cfg Config) (Config, error) {
 	}
 	if cfg.NodeLeaseSeconds < 3 || cfg.NodeLeaseSeconds > 300 {
 		return cfg, errors.New("nodeLeaseSeconds must be between 3 and 300")
+	}
+	if err := cfg.validatePostgresPool(); err != nil {
+		return cfg, err
 	}
 	if _, err := store.NormalizeTLSPolicy(cfg.PostgresTLSPolicy); err != nil {
 		return cfg, err

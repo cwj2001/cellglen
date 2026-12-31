@@ -384,11 +384,11 @@ func TestDaemonReadBudgetCoversConcurrentLanes(t *testing.T) {
 	cacheDaemonPingPolicy(t, srv, 10001)
 	// Reserve all but one frame of the combined burst. The last peer must
 	// still get to identify its verb instead of being dropped at accept.
-	for range cap(srv.waitSem) + cap(srv.dnsSem) + cap(srv.statsSem) - 1 {
+	for range cap(srv.waitSem) + cap(srv.dnsSem) + cap(srv.statsSem) + cap(srv.preparedSem) - 1 {
 		select {
 		case srv.readSem <- struct{}{}:
 		default:
-			t.Fatal("read budget exhausted before all three lanes could send a frame")
+			t.Fatal("read budget exhausted before all lanes could send a frame")
 		}
 	}
 	expectDaemonPing(t, startTestDaemonListener(t, srv), "")
@@ -727,6 +727,54 @@ func TestDaemonNetPrepared(t *testing.T) {
 	if got := prepared(); got.Generation == reloaded.Generation {
 		t.Fatal("missing pool reported the previous pool's generation")
 	}
+}
+
+func TestDaemonNetPreparedIsolatedAdmission(t *testing.T) {
+	const uid = 10001
+	srv := newDaemonPingFixture(t, unix.Ucred{Uid: uid, Gid: uid})
+	cacheDaemonPingPolicy(t, srv, uid)
+	srv.readSem = make(chan struct{}, 1)
+	fillDaemonPermits(srv.waitSem)
+	fillDaemonPermits(srv.sem)
+
+	// Park all 16 lookups at the policy lock while both lifecycle budgets
+	// are exhausted. Each lookup must hand its read permit back first.
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	srv.lockPolicy = func(path string) (io.Closer, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return unprivLockPolicy(path, false)
+	}
+	sock := startTestDaemonListener(t, srv)
+	lookup := func() *net.UnixConn {
+		t.Helper()
+		conn := dialDaemonAdmissionTest(t, sock)
+		writeDaemonAdmissionTest(t, conn, "net-prepared", nil, nil)
+		return conn
+	}
+	var admitted [16]*net.UnixConn
+	for i := range admitted {
+		admitted[i] = lookup()
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatalf("net-prepared request %d did not reach the policy lock", i+1)
+		}
+	}
+	readDaemonAdmissionTest(t, lookup(), errDaemonBusy.Error(), "")
+	expectDaemonPing(t, sock, "") // Prepared saturation does not pin the read permit.
+
+	unblock()
+	want := fmt.Sprintf("{\"generation\":%d,\"slots\":[]}\n", noWarmPoolGeneration)
+	for _, conn := range admitted {
+		readDaemonAdmissionTest(t, conn, "", want)
+	}
+	readDaemonAdmissionTest(t, lookup(), "", want) // The prepared permit was returned.
 }
 
 func TestDaemonServerRejectsForbiddenVerbs(t *testing.T) {

@@ -381,8 +381,8 @@ func (f *Firecracker) downNetwork(ctx context.Context, id string, slot int) erro
 	}
 	return err
 }
-func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Storage, restore bool, slot int) (fcNetwork, error) {
-	n, err := f.reserveSlot(i.ID, fcNetwork{Index: slot})
+func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Storage, restore bool, initial fcNetwork) (fcNetwork, error) {
+	n, err := f.reserveSlot(i.ID, fcNetwork{Index: initial.Index})
 	if err != nil {
 		return n, err
 	}
@@ -429,6 +429,7 @@ func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Stora
 		return n, err
 	}
 	n.Namespace, n.TapName, n.GuestMAC, n.Receipt, n.Guest = applied.Namespace, applied.Tap, applied.GuestMAC, applied.Receipt, applied.Guest
+	n.BaseImageSHA256, n.SharedDirs, n.RootfsInit = initial.BaseImageSHA256, initial.SharedDirs, initial.RootfsInit
 	err = f.writeNetwork(i.ID, n)
 	if err == nil && f.auditAttach != nil {
 		err = f.auditAttach(ctx, f.Config().Helper, i.ID, n.Index, n.Receipt)
@@ -1490,14 +1491,19 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	owned = true
 	f.diagnostics.forget(i.ID)
 	var n fcNetwork
+	baseID, prevBase := tpl.manifest.BaseImageSHA256, ""
 	mark("network")
 	phase("network")
 	if retained != nil {
 		n = *retained
-	} else if airGapped {
-		n, err = f.reserveSlot(i.ID, fcNetwork{Vsock: true})
+		prevBase = retained.BaseImageSHA256
 	} else {
-		n, err = f.network(ctx, i, s, snap != nil && !cold, 0)
+		initial := fcNetwork{Vsock: airGapped, BaseImageSHA256: baseID, SharedDirs: specs, RootfsInit: &rootfsInit}
+		if airGapped {
+			n, err = f.reserveSlot(i.ID, initial)
+		} else {
+			n, err = f.network(ctx, i, s, snap != nil && !cold, initial)
+		}
 	}
 	if err != nil {
 		return
@@ -1512,21 +1518,19 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 	}
 	// A same-base replacement inherits the existing pin without a GC window.
-	baseID := tpl.manifest.BaseImageSHA256
-	baseChanged := baseID != n.BaseImageSHA256
-	if baseChanged {
-		if err = f.unpinSnapshotBase(n.BaseImageSHA256, "vm:"+i.ID); err != nil {
+	if prevBase != "" && prevBase != baseID {
+		if err = f.unpinSnapshotBase(prevBase, "vm:"+i.ID); err != nil {
 			return
 		}
 	}
-	if baseChanged || !slices.Equal(n.SharedDirs, specs) || n.RootfsInit == nil || *n.RootfsInit != rootfsInit {
+	if retained != nil && (prevBase != baseID || !slices.Equal(n.SharedDirs, specs) || n.RootfsInit == nil || *n.RootfsInit != rootfsInit) {
 		n.BaseImageSHA256, n.SharedDirs, n.RootfsInit = baseID, specs, &rootfsInit
 		if err = f.writeNetwork(i.ID, n); err != nil {
 			return
 		}
 	}
 	// A live fork can outlast both its template and its source snapshot.
-	if baseChanged {
+	if baseID != "" && baseID != prevBase {
 		if err = f.pinSnapshotBase(baseID, "vm:"+i.ID); err != nil {
 			return
 		}
@@ -1858,8 +1862,8 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			rec.AddCounter(phasetrace.CategoryUFFD, "prefetch_pages", int64(st.PrefetchPages))
 			rec.AddCounter(phasetrace.CategoryUFFD, "prefill_pages", int64(st.PrefillPages))
 			rec.AddCounter(phasetrace.CategoryUFFD, "prefill_ioctls", int64(st.PrefillIoctls))
-			uffdReady = fmt.Sprintf(" uffd_faults=%d uffd_copy_ioctls=%d uffd_zero_ioctls=%d uffd_pages_copied=%d uffd_pages_zeroed=%d uffd_prefetch_pages=%d",
-				st.Faults, st.CopyIoctls, st.ZeroIoctls, st.PagesCopied, st.PagesZeroed, st.PrefetchPages)
+			uffdReady = fmt.Sprintf(" uffd_faults=%d uffd_copy_ioctls=%d uffd_zero_ioctls=%d uffd_pages_copied=%d uffd_pages_zeroed=%d uffd_prefetch_pages=%d uffd_prefill_pages=%d uffd_prefill_ioctls=%d",
+				st.Faults, st.CopyIoctls, st.ZeroIoctls, st.PagesCopied, st.PagesZeroed, st.PrefetchPages, st.PrefillPages, st.PrefillIoctls)
 		}
 		mark("done")
 	}

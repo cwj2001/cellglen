@@ -92,7 +92,7 @@ printf '%s' "$PUB_RESULT"
 	conn := &egress.ConnLimit{NewConnsPerSecond: 16, NewConnsBurst: 3}
 	ctx = WithEffectiveQoS(ctx, qos.WorkloadQoS{NetworkConnLimit: conn})
 	ranges[0][1] = 10
-	if _, err := f.network(ctx, i, core.Storage{}, false, 1); err != nil {
+	if _, err := f.network(ctx, i, core.Storage{}, false, fcNetwork{Index: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if plan := readPlan("net-up"); !slices.Equal(plan.PublishedTCPRanges, []egress.PortRange{{1, 65535}}) || !egress.EqualConnLimit(plan.RequestedConnLimit, conn) {

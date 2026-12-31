@@ -36,6 +36,7 @@ type executionRouter struct {
 	nextSelection       uint64
 	placementProfile    string
 	p2cDraw             func(int) int
+	lastP2CTrace        time.Time
 	nodeTaints          map[string][]NodeTaint
 	nodeFailover        *NodeFailoverConfig
 	templateCatchupWake chan struct{}

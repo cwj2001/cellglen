@@ -700,7 +700,9 @@
             "existingSecret": { "type": "string" },
             "dsnKey": { "type": "string", "minLength": 1 },
             "schema": { "type": "string", "pattern": "^(|[a-z_][a-z0-9_]{0,62})$" },
-            "tlsPolicy": { "type": "string", "enum": ["strict", "verify-ca", "insecure"] }
+            "tlsPolicy": { "type": "string", "enum": ["strict", "verify-ca", "insecure"] },
+            "maxOpenConns": { "type": "integer", "minimum": 4, "maximum": 256 },
+            "maxIdleConns": { "type": "integer", "minimum": 1, "maximum": 256 }
           }
         },
         "tls": {
@@ -745,6 +747,8 @@
             "maxTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
             "maxInstances": { "type": "integer", "minimum": 1 },
             "maxSnapshots": { "type": "integer", "minimum": 1 },
+            "postgresMaxOpenConns": { "type": "integer", "minimum": 4, "maximum": 256 },
+            "postgresMaxIdleConns": { "type": "integer", "minimum": 1, "maximum": 256 },
             "portMin": { "$ref": "#/definitions/legacyHostPort" },
             "portMax": { "$ref": "#/definitions/legacyHostPort" },
             "nodeLeaseSeconds": { "type": "integer", "minimum": 3, "maximum": 300 },

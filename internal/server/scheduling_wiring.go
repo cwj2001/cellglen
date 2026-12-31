@@ -194,7 +194,7 @@ func (n *executionNode) hasCachedTemplate(id string) bool {
 	return ready
 }
 
-func (d *executionRouter) chooseCapacityP2C(r *capacityRequest, now time.Time) capacityRank {
+func (d *executionRouter) chooseCapacityP2C(r *capacityRequest, now time.Time, trace bool) (capacityRank, *p2cTrace) {
 	var best capacityRank
 	for _, n := range r.nodes[:r.count] {
 		rank, ok := d.rankCapacity(n, r, now)
@@ -205,20 +205,29 @@ func (d *executionRouter) chooseCapacityP2C(r *capacityRequest, now time.Time) c
 			best = rank
 			continue
 		}
-		if better, tied := compareCapacityFit(rank, best); !tied {
-			if better {
-				return rank
+		better, branch := compareCapacityFit(rank, best)
+		if branch == "" {
+			branch = "cost"
+			order := cmp.Compare(rank.p2cCost(r.templateID), best.p2cCost(r.templateID))
+			if order == 0 {
+				branch, order = "startup", rank.startup.compare(best.startup)
 			}
-			return best
+			if order == 0 {
+				branch, order = "softTaints", cmp.Compare(rank.softTaints, best.softTaints)
+			}
+			better = order < 0
+			if order == 0 {
+				branch, better = "draw", p2cDraw(d.p2cDraw, 2) == 1
+			}
 		}
-		order := cmp.Compare(rank.p2cCost(r.templateID), best.p2cCost(r.templateID))
-		if order == 0 {
-			order = rank.startup.compare(best.startup)
+		if better {
+			best, rank = rank, best
 		}
-		if order < 0 || order == 0 && (rank.softTaints < best.softTaints ||
-			rank.softTaints == best.softTaints && p2cDraw(d.p2cDraw, 2) == 1) {
-			return rank
+		if trace && now.Sub(d.lastP2CTrace) >= time.Second {
+			d.lastP2CTrace = now
+			return best, &p2cTrace{winner: best.evidence(), runnerUp: rank.evidence(), branch: branch}
 		}
+		return best, nil
 	}
-	return best
+	return best, nil
 }

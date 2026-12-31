@@ -173,7 +173,7 @@ func TestStorageFreeCreateConsumesVerifiedPlan(t *testing.T) {
 	}
 	_, err = f.reserveNetwork("other")
 	fcMust(t, err)
-	n, err := f.network(t.Context(), i, core.Storage{}, false, 0)
+	n, err := f.network(t.Context(), i, core.Storage{}, false, fcNetwork{})
 	fcMust(t, err)
 	if n.Index != 2 || n.Receipt.PolicyDigest != policy.Digest || f.takeNetworkPlan(i.ID) != nil {
 		t.Fatalf("incorrect plan handoff to slot %d: %+v", n.Index, n.Receipt)
@@ -219,7 +219,7 @@ func TestFreshNetworkPlanMustMatchAdmission(t *testing.T) {
 			case "removed":
 				fcMust(t, f.Remove(t.Context(), i))
 			}
-			n, err := f.network(t.Context(), i, storage, variant == "restore", 0)
+			n, err := f.network(t.Context(), i, storage, variant == "restore", fcNetwork{})
 			fcMust(t, err)
 			if trace := string(fcBytes(t, os.Getenv("N1_CALLS"))); trace != want || (variant == "other-slot" && n.Index != 2) {
 				t.Fatalf("slot %d helper calls %q, want %q", n.Index, trace, want)

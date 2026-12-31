@@ -2246,6 +2246,7 @@ func TestFCWiredRestoreBackends(t *testing.T) {
 			previous := log.Writer()
 			defer log.SetOutput(previous)
 			log.SetOutput(&logs)
+			var prefillEvidence []string
 			for _, diff := range []bool{false, true} {
 				fcMust(t, os.WriteFile(commands, nil, 0600))
 				dir := f.template
@@ -2269,6 +2270,10 @@ func TestFCWiredRestoreBackends(t *testing.T) {
 				} else if h != nil {
 					t.Fatal("file restore retained a handler")
 				}
+				if tc.uffd {
+					st := h.Stats()
+					prefillEvidence = append(prefillEvidence, fmt.Sprintf(" uffd_prefill_pages=%d uffd_prefill_ioctls=%d", st.PrefillPages, st.PrefillIoctls))
+				}
 				mem := filepath.Join(dir, "snapshot.mem")
 				if diff && tc.uffd {
 					if _, err := os.Lstat(mem); !os.IsNotExist(err) {
@@ -2287,6 +2292,23 @@ func TestFCWiredRestoreBackends(t *testing.T) {
 				}
 			}
 			log.SetOutput(previous)
+			startups := 0
+			for line := range strings.SplitSeq(logs.String(), "\n") {
+				if !strings.Contains(line, "firecracker_startup ") {
+					continue
+				}
+				if tc.uffd {
+					if startups >= len(prefillEvidence) || !strings.Contains(line, " uffd_faults=") || !strings.Contains(line, prefillEvidence[startups]) {
+						t.Fatalf("incorrect UFFD prefill evidence: %q, want %v", line, prefillEvidence)
+					}
+				} else if strings.Contains(line, " uffd_prefill_") {
+					t.Fatalf("file-backed startup logged UFFD prefill: %q", line)
+				}
+				startups++
+			}
+			if startups != 2 {
+				t.Fatalf("logged %d startups, want 2: %s", startups, logs.String())
+			}
 			expected := 0
 			if tc.probe != nil {
 				expected = 1

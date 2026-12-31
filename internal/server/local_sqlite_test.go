@@ -12,6 +12,7 @@ import (
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/store"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
@@ -55,6 +56,10 @@ func TestOpenClusterPolicyLocalZeroPostgres(t *testing.T) {
 	}
 	defer policy.Close()
 
+	var metrics strings.Builder
+	if err := store.WritePostgresPoolMetrics(&metrics, policy.db.PostgresDB()); err != nil || metrics.Len() != 0 {
+		t.Fatalf("SQLite produced PostgreSQL pool metrics: %q (%v)", metrics.String(), err)
+	}
 	if err := policy.db.ConfigureClusterID(context.Background(), "local"); err != nil {
 		t.Fatalf("ConfigureClusterID: %v", err)
 	}

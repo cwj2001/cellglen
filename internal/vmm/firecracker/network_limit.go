@@ -33,7 +33,7 @@ type networkMutationLimiter struct {
 }
 
 func networkMutationCaps(cpus int) (total, create int) {
-	total = min(max(cpus, 8), 24)
+	total = min(max(cpus, 8), 64)
 	return total, total * 3 / 4
 }
 

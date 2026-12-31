@@ -317,6 +317,11 @@ func TestFCSharedFSProvisionAndContinuation(t *testing.T) {
 			if bootstraps != 1 || f.usesVsock(i.ID) != tc.airGapped {
 				t.Fatal("shared directories changed envd transport or were not mounted")
 			}
+			n, err := f.readNetwork(i.ID)
+			fcMust(t, err)
+			if !slices.Equal(n.SharedDirs, mounts) || n.RootfsInit == nil || *n.RootfsInit != fctemplate.OCIInit {
+				t.Fatalf("fresh network record lost shared directories or rootfs init: %+v", n)
+			}
 			f.validatedTemplate.VolumeSlots = 1
 			f.driver = &fcLiveVolumeTestDriver{fcDriver: driver, attach: func(context.Context, string, int, string, bool) error {
 				t.Fatal("volume attachment over a shared directory reached the VMM")

@@ -256,6 +256,9 @@ class HelmChartValidationTests(HelmChartTestCase):
             invalid_cases.append((f"jailerPath={path}", {"nodeAgent": {"vmmHelper": {"jailerPath": path}}}))
         for port in (0, 53, 65536, "443", True):
             invalid_cases.append((f"broker port={port}", {"nodeAgent": {"vmmHelper": {"credentialBrokerPorts": [port]}}}))
+        for key, minimum in (("postgresMaxOpenConns", 4), ("postgresMaxIdleConns", 1)):
+            for bad in (minimum - 1, 257, minimum + 0.5, str(minimum), True, None):
+                invalid_cases.append((f"{key}={bad!r}", {"controller": {"config": {key: bad}}}))
         destination = [{"ipBlock": {"cidr": "198.51.100.12/32"}}]
         for rule in (
             {"ports": [{"port": 9000}]}, {"to": destination}, {"to": [], "ports": [{"port": 9000}]},
@@ -416,6 +419,95 @@ class HelmChartValidationTests(HelmChartTestCase):
         self.assertEqual(vols["vmm-state-dir"]["hostPath"]["path"], "/var/lib/cellglen-vmm")
         self.assertEqual(vols["vmm-helper-policy"]["hostPath"]["type"], "File")
         self.assertNotIn("cgroup-root", vols)
+
+    def test_controller_postgres_pool_renders_only_nondefaults(self) -> None:
+        open_key, idle_key = "postgresMaxOpenConns", "postgresMaxIdleConns"
+        gateway = {"enabled": True, "nodeRegistry": {"mode": "postgres"}}
+        cases = [
+            ({}, {}, {}),
+            ({open_key: 16, idle_key: 4}, {}, {}),
+            ({open_key: 64, idle_key: 8}, {open_key: 16, idle_key: 4}, {}),
+            ({}, {open_key: 32, idle_key: 8}, {open_key: 32, idle_key: 8}),
+            ({idle_key: 1}, {}, {idle_key: 1}),
+            ({idle_key: 16}, {}, {idle_key: 16}),
+            ({open_key: 256, idle_key: 256}, {}, {open_key: 256, idle_key: 256}),
+            ({open_key: 16, idle_key: 24}, {open_key: 32}, {open_key: 32, idle_key: 24}),
+            ({open_key: 4}, {idle_key: 4}, {open_key: 4}),
+        ]
+        cases.extend(({open_key: size}, {}, {open_key: size}) for size in (4, 5, 8, 32, 64, 256))
+        for config, extra, expected in cases:
+            with self.subTest(config=config, extraConfig=extra):
+                docs = self.render_chart({"controller": {"config": config, "extraConfig": extra}, "gateway": gateway})
+                controller = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+                self.assertEqual({k: controller[k] for k in (open_key, idle_key) if k in controller}, expected)
+                reader = self.extract_configmap_json(docs, "-gateway-config", "gateway.json")
+                self.assertIn("postgresDsnFile", reader)
+                node = self.extract_configmap_json(docs, "-node-agent-config", "node.json")
+                for key in (open_key, idle_key):
+                    self.assertNotIn(key, reader)
+                    self.assertNotIn(key, node)
+
+    def test_postgres_pool_connection_settings(self) -> None:
+        pg = {"maxOpenConns": 32, "maxIdleConns": 12}
+        docs = self.render_chart({"controller": {"postgres": pg}, "gateway": {"enabled": True, "nodeRegistry": {"mode": "postgres"}}})
+        controller = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+        gateway = self.extract_configmap_json(docs, "-gateway-config", "gateway.json")
+        for key, size in (("postgresMaxOpenConns", 32), ("postgresMaxIdleConns", 12)):
+            self.assertEqual(controller[key], size)
+            self.assertNotIn(key, gateway)
+        for override in ({"config": {"postgresMaxOpenConns": 8}}, {"extraConfig": {"postgresMaxIdleConns": 33}}):
+            with self.subTest(override=override):
+                proc = self.helm_template({"controller": {"postgres": pg, **override}})
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("postgresMax", proc.stderr)
+
+    def test_controller_postgres_pool_requires_effective_dsn(self) -> None:
+        local = {"postgres": {"enabled": False}, "nodes": [], "replicas": 1}
+        overrides = {"controller": local, "nodeAgent": {"enabled": False}}
+        docs = self.render_chart(overrides)
+        controller = self.extract_configmap_json(docs, "-controller-config", "controller.json")
+        self.assertNotIn("postgresDsnFile", controller)
+        for key, default in (("postgresMaxOpenConns", 16), ("postgresMaxIdleConns", 4)):
+            self.assertNotIn(key, controller)
+            for source in ("config", "extraConfig"):
+                with self.subTest(key=key, source=source):
+                    proc = self.helm_template(deep_merge(overrides, {"controller": {source: {key: default}}}))
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(f"{key} requires postgresDsnFile", proc.stderr)
+        proc = self.helm_template({"controller": {
+            "config": {"postgresMaxOpenConns": 16}, "extraConfig": {"postgresDsnFile": ""},
+        }})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("postgresMaxOpenConns requires postgresDsnFile", proc.stderr)
+
+    def test_controller_postgres_pool_rejects_invalid_merged_sizes(self) -> None:
+        open_key, idle_key = "postgresMaxOpenConns", "postgresMaxIdleConns"
+        cases = [
+            ({idle_key: 17}, {}, idle_key, "1..16"),
+            ({open_key: 4, idle_key: 5}, {}, idle_key, "1..4"),
+            ({open_key: 64, idle_key: 32}, {open_key: 16}, idle_key, "1..16"),
+            ({open_key: 4, idle_key: 4}, {idle_key: 5}, idle_key, "1..4"),
+            ({idle_key: 4}, {idle_key: 0}, idle_key, "1..16"),
+        ]
+        cases.extend(
+            ({open_key: 16}, {open_key: bad}, open_key, "4..256")
+            for bad in (3, 257, 4.5, "16", True, None)
+        )
+        for config, extra, key, bounds in cases:
+            with self.subTest(config=config, extraConfig=extra):
+                proc = self.helm_template({"controller": {"config": config, "extraConfig": extra}})
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(f"{key} must be an integer in {bounds}", proc.stderr)
+
+    def test_postgres_pool_rejects_non_controller_settings(self) -> None:
+        for role, source in (("gateway", "config"), ("gateway", "extraConfig"), ("nodeAgent", "extraConfig")):
+            for key, default in (("postgresMaxOpenConns", 16), ("postgresMaxIdleConns", 4)):
+                with self.subTest(role=role, source=source, key=key):
+                    proc = self.helm_template({role: {"enabled": True, source: {key: default}}})
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(key, proc.stderr)
+                    if source == "extraConfig":
+                        self.assertIn(f"{role}.extraConfig.{key} is controller-only", proc.stderr)
 
     def test_controller_spawn_capability_config_and_projection(self) -> None:
         ceiling = {

@@ -12,6 +12,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egressaudit"
 	"github.com/cwj2001/cellglen/internal/guestproxy"
 	"github.com/cwj2001/cellglen/internal/observability"
+	"github.com/cwj2001/cellglen/internal/worker"
 	"golang.org/x/sys/unix"
 )
 
@@ -85,7 +86,48 @@ func (a *Agent) WriteRuntimeMetrics(ctx context.Context, w io.Writer) error {
 	if err := WriteSQLiteMetrics(w, a.cfg.StateDir, a.cfg.NodeResources.StateDir, a.ownsLocalVolumeCatalog); err != nil {
 		return err
 	}
+	if err := a.writeSQLiteBatchMetrics(w); err != nil {
+		return err
+	}
 	return a.writeHelperMetrics(ctx, w)
+}
+
+func (a *Agent) writeSQLiteBatchMetrics(w io.Writer) error {
+	var databases [2]struct {
+		db    string
+		stats worker.SQLiteBatchStats
+	}
+	count := 0
+	if a.journal != nil {
+		databases[count].db, databases[count].stats = "agent", a.journal.batcher.Stats()
+		count++
+	}
+	if a.resources != nil {
+		databases[count].db, databases[count].stats = "resources", a.resources.BatchStats()
+		count++
+	}
+	if count == 0 {
+		return nil
+	}
+	for _, family := range [...]struct {
+		name, help string
+		value      func(worker.SQLiteBatchStats) any
+	}{
+		{"cellglen_sqlite_batch_ops_total", "SQLite operations eligible for a write transaction attempt.", func(s worker.SQLiteBatchStats) any { return s.Ops }},
+		{"cellglen_sqlite_batch_commit_attempts_total", "SQLite write transaction commit attempts, including failed commits.", func(s worker.SQLiteBatchStats) any { return s.CommitAttempts }},
+		{"cellglen_sqlite_batch_queue_wait_seconds_total", "Cumulative per-operation wait in the SQLite write queue.", func(s worker.SQLiteBatchStats) any { return s.QueueTime.Seconds() }},
+		{"cellglen_sqlite_batch_commit_duration_seconds_total", "Cumulative duration of SQLite write transaction commit attempts.", func(s worker.SQLiteBatchStats) any { return s.CommitTime.Seconds() }},
+	} {
+		if _, err := fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n", family.name, family.help, family.name); err != nil {
+			return err
+		}
+		for _, db := range databases[:count] {
+			if _, err := fmt.Fprintf(w, "%s{db=%q} %v\n", family.name, db.db, family.value(db.stats)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // WriteSQLiteMetrics reports file sizes without locking journals or opening a WAL.

@@ -225,18 +225,19 @@ func TestWarmPoolRefillAndDrain(t *testing.T) {
 func TestWarmPoolQuietWindowAndCursor(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, f := slotNetworkFixture(t)
-		p := testWarmPool(h, 2)
+		h.config.Slots = 12
+		p := testWarmPool(h, 4)
 		p.Start()
 		defer p.Close()
 		synctest.Wait()
-		f.checkEvents(t, "create:1", "baseline", "create:2", "baseline")
+		f.checkEvents(t, "create:1", "baseline", "create:2", "baseline", "create:3", "baseline", "create:4", "baseline")
 
-		// Keep up active across the claim and let slot 3 be the latest request.
+		// Keep the pool above its low watermark and let slot 5 be the latest request.
 		endFirst := p.BeginUp(1)
 		if _, ok := p.Claim(1); !ok {
 			t.Fatal("slot 1 was not warm")
 		}
-		endUp := p.BeginUp(3)
+		endUp := p.BeginUp(5)
 		endFirst()
 		p.Notify()
 		synctest.Wait()
@@ -248,13 +249,96 @@ func TestWarmPoolQuietWindowAndCursor(t *testing.T) {
 		endUp()
 		synctest.Wait()
 		f.checkEvents(t)
-		time.Sleep(249 * time.Millisecond)
+		time.Sleep(p.quietWindow - time.Millisecond)
 		synctest.Wait()
 		f.checkEvents(t)
 		time.Sleep(time.Millisecond)
 		synctest.Wait()
-		f.checkEvents(t, "create:4", "baseline")
+		f.checkEvents(t, "create:6", "baseline")
 	})
+}
+
+func TestWarmPoolRefillUnderPressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, f := slotNetworkFixture(t)
+		h.config.Slots = 12
+		p := testWarmPool(h, 4)
+		p.Start()
+		defer p.Close()
+		synctest.Wait()
+		f.checkEvents(t, "create:1", "baseline", "create:2", "baseline", "create:3", "baseline", "create:4", "baseline")
+
+		var finish [13]func()
+		for i := range finish {
+			finish[i] = p.BeginUp(0)
+		}
+		for _, slot := range []int{1, 2, 3} {
+			if _, ok := p.Claim(slot); !ok {
+				t.Fatalf("slot %d was not warm", slot)
+			}
+		}
+		p.Notify() // Force a pass above the pause threshold.
+		synctest.Wait()
+		f.checkEvents(t)
+		finish[12]()
+		p.Notify() // A pass at the threshold must also pause.
+		synctest.Wait()
+		f.checkEvents(t)
+
+		finish[11]() // Crossing below 12 wakes refill while 11 net-ups remain.
+		synctest.Wait()
+		f.checkEvents(t, "create:5", "baseline") // Stop once depth reaches 2.
+
+		if _, ok := p.Claim(4); !ok {
+			t.Fatal("slot 4 was not warm")
+		}
+		synctest.Wait() // The claim itself wakes refill; no net-up has finished.
+		f.checkEvents(t, "create:6", "baseline")
+	})
+}
+
+func TestWarmPoolBusyRefillBudget(t *testing.T) {
+	h, _ := slotNetworkFixture(t)
+	h.config.Slots = 80
+	p := testWarmPool(h, 40)
+	finish := p.BeginUp(0)
+	defer finish()
+
+	p.refillOnce()
+	if got := p.Len(); got != 16 {
+		t.Fatalf("first busy refill pass reached depth %d, want 16", got)
+	}
+	p.refillOnce()
+	if got := p.Len(); got != 20 {
+		t.Fatalf("second busy refill pass reached depth %d, want low watermark 20", got)
+	}
+}
+
+func TestWarmPoolBusyMissCountsAgainstDeficit(t *testing.T) {
+	h, f := slotNetworkFixture(t)
+	f.ns[1] = 99 // The first candidate is occupied outside the warm pool.
+	p := testWarmPool(h, 1)
+	finish := p.BeginUp(0)
+	defer finish()
+	p.refillOnce()
+	f.checkEvents(t)
+	if f.ns[1] != 99 {
+		t.Fatal("refill disturbed the existing namespace")
+	}
+}
+
+func TestWarmPoolRefillRechecksPressureBetweenSlots(t *testing.T) {
+	h, f := slotNetworkFixture(t)
+	p := testWarmPool(h, 4)
+	setup := h.netOps.setupBlankNS
+	h.netOps.setupBlankNS = func(n int, host, peer string, uid int) error {
+		for range 12 {
+			p.BeginUp(0) // A burst starts while the first namespace is in flight.
+		}
+		return setup(n, host, peer, uid)
+	}
+	p.refillOnce()
+	f.checkEvents(t, "create:1", "baseline")
 }
 
 func TestWarmPoolBackoffAndIdle(t *testing.T) {
@@ -513,21 +597,21 @@ func TestWarmUpAndFreshRefill(t *testing.T) {
 					want = append([]string{"host6"}, want...)
 				}
 				f.checkEvents(t, want...)
-				// Down must destroy the claimed network, even during the
-				// quiet window. Only a fresh namespace may replace it.
+				// Down must destroy the claimed network before a virgin
+				// namespace can replace it, without waiting for quiet.
 				block := make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(block) })
+				defer unblock()
 				remove := h.netOps.deleteNetns
 				h.netOps.deleteNetns = func(n int) error { <-block; return remove(n) }
-				err = downSlot(h, "tenant")
-				close(block)
-				if err != nil {
+				if err := downSlot(h, "tenant"); err != nil {
 					t.Fatal(err)
 				}
 				synctest.Wait()
-				f.checkEvents(t, hostDownNFTScript(1), "delns:1", "dellink:1")
-				time.Sleep(p.quietWindow)
+				f.checkEvents(t, hostDownNFTScript(1))
+				unblock()
 				synctest.Wait()
-				f.checkEvents(t, "create:1", "baseline")
+				f.checkEvents(t, "delns:1", "dellink:1", "create:1", "baseline")
 				if !p.hasWarm(1) || f.ns[1] == 0 || f.ns[1] == s.Receipt.NamespaceInode {
 					t.Fatal("claimed network was reused or not replenished")
 				}

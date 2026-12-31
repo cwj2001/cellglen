@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -169,7 +170,24 @@ func requireRetentionClaim(t *testing.T, c *idempotencyStore, e *createEntry, to
 	}
 }
 
-func TestPostgresIdempotencyBoundRetentionAndLeftEdgeIndexReap(t *testing.T) {
+func requireRetentionReap(t *testing.T, ctx context.Context, c *idempotencyStore, limit int, want int64) {
+	t.Helper()
+	if got, err := c.ReapExpired(ctx, limit); err != nil || got != want {
+		t.Fatalf("reap with limit %d: deleted=%d want=%d error=%v", limit, got, want, err)
+	}
+}
+
+func newRetentionStore(t *testing.T) *idempotencyStore {
+	t.Helper()
+	db, defaultStatementTimeoutInjected := idempotencyRetentionDB(t)
+	c := &idempotencyStore{}
+	if err := c.initPostgres(t.Context(), db, defaultStatementTimeoutInjected); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestPostgresIdempotencyBoundRetention(t *testing.T) {
 	ctx := t.Context()
 	db, defaultStatementTimeoutInjected := idempotencyRetentionDB(t)
 	c := idempotencyStore{boundTTL: boundIdempotencyRetention(2700)}
@@ -207,10 +225,6 @@ func TestPostgresIdempotencyBoundRetentionAndLeftEdgeIndexReap(t *testing.T) {
 		bind(e)
 		finish(e, http.StatusGatewayTimeout)
 	}
-	for i := range 100 {
-		boundFailure(fmt.Sprintf("stale-%03d", i))
-	}
-
 	ongoing := &createEntry{key: "ongoing", fingerprint: fingerprint}
 	requireRetentionClaim(t, &c, ongoing, "initial")
 	// Verify that binding refreshes retention, not just the initial insert.
@@ -235,6 +249,7 @@ func TestPostgresIdempotencyBoundRetentionAndLeftEdgeIndexReap(t *testing.T) {
 	}
 	requireConflict(ongoing.key)
 
+	boundFailure("expired-bound")
 	boundFailure("reusable")
 	execRetentionSQL(t, db, `UPDATE cellglen_create_idempotency SET retain_until=now()-interval '1 second' WHERE key <> 'ongoing'`)
 	reused := &createEntry{key: "reusable"}
@@ -243,63 +258,6 @@ func TestPostgresIdempotencyBoundRetentionAndLeftEdgeIndexReap(t *testing.T) {
 		t.Fatalf("new lifetime inherited old identity: %+v", reused.createOwner)
 	}
 
-	// Force the indexed-plan comparison on the small fixture and lock the
-	// oldest expired row so the first finalization must skip it without waiting.
-	execRetentionSQL(t, db, `UPDATE cellglen_create_idempotency SET retain_until=now()-interval '2 seconds' WHERE key='stale-000'`)
-	execRetentionSQL(t, db, `ANALYZE cellglen_create_idempotency`)
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `SET LOCAL enable_seqscan=off`); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := tx.QueryContext(ctx, `EXPLAIN `+reapCreateIdempotency+` SELECT 1`, "current")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var plan strings.Builder
-	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			rows.Close()
-			t.Fatal(err)
-		}
-		fmt.Fprintln(&plan, line)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(plan.String(), "Index Scan using cellglen_create_idempotency_reap_idx") {
-		t.Fatalf("reap query did not use the partial expiry index:\n%s", plan.String())
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM cellglen_create_idempotency WHERE key='stale-000' FOR UPDATE`); err != nil {
-		t.Fatal(err)
-	}
-	countStale := func(want int) {
-		t.Helper()
-		var got int
-		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM cellglen_create_idempotency WHERE key LIKE 'stale-%'`).Scan(&got); err != nil || got != want {
-			t.Fatalf("stale rows after reap: got=%d want=%d error=%v", got, want, err)
-		}
-	}
-	finish(reused, http.StatusBadRequest) // Unbound failure.
-	countStale(68)
-	var locked bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM cellglen_create_idempotency WHERE key='stale-000')`).Scan(&locked); err != nil || !locked {
-		t.Fatalf("locked stale row did not survive reaping: %t %v", locked, err)
-	}
-	if err := tx.Rollback(); err != nil {
-		t.Fatal(err)
-	}
-	boundFailure("bound-failure")
-	countStale(36)
-	completed := &createEntry{key: "completed"}
-	requireRetentionClaim(t, &c, completed, "completion")
-	finish(completed, http.StatusCreated)
-	countStale(4)
 	crashed := &createEntry{key: "crashed-unbound"}
 	requireRetentionClaim(t, &c, crashed, "crashed")
 	if err := db.QueryRowContext(ctx, `SELECT retain_until > expires_at FROM cellglen_create_idempotency
@@ -307,19 +265,211 @@ func TestPostgresIdempotencyBoundRetentionAndLeftEdgeIndexReap(t *testing.T) {
 		t.Fatalf("initial claim did not set separate retention: valid=%t error=%v", valid, err)
 	}
 	execRetentionSQL(t, db, `UPDATE cellglen_create_idempotency SET expires_at=now(), retain_until=now() WHERE key='crashed-unbound'`)
-	unbound := &createEntry{key: "unbound"}
-	requireRetentionClaim(t, &c, unbound, "failure")
-	finish(unbound, http.StatusBadRequest)
-	countStale(0)
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM cellglen_create_idempotency WHERE key='crashed-unbound')`).Scan(&valid); err != nil || valid {
-		t.Fatalf("expired unbound claim was not reaped: retained=%t error=%v", valid, err)
+
+	// All three finalization paths leave unrelated expired rows to the reaper.
+	finish(reused, http.StatusBadRequest)
+	boundFailure("bound-failure")
+	completed := &createEntry{key: "completed"}
+	requireRetentionClaim(t, &c, completed, "completion")
+	finish(completed, http.StatusCreated)
+	var expired int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM cellglen_create_idempotency
+		WHERE retain_until <= now()`).Scan(&expired); err != nil || expired != 2 {
+		t.Fatalf("finalization reaped unrelated rows: expired=%d want=2 error=%v", expired, err)
 	}
-	// The replay survived unrelated finalizers and still owns its claim.
+	requireRetentionReap(t, ctx, &c, 256, 2)
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM cellglen_create_idempotency
+		WHERE key IN ('expired-bound', 'crashed-unbound')`).Scan(&expired); err != nil || expired != 0 {
+		t.Fatalf("expired claims survived reaping: remaining=%d error=%v", expired, err)
+	}
+	requireConflict("bound-failure") // An expired lease alone does not make the row reclaimable by another fingerprint.
+	// The active replay survived reaping and still owns its claim.
 	finish(replay, http.StatusCreated)
 	if err := db.QueryRowContext(ctx, `SELECT state='completed' AND retain_until=expires_at
 		AND retain_until > now() + interval '9 minutes' AND retain_until <= now() + interval '10 minutes'
 		FROM cellglen_create_idempotency WHERE key='ongoing'`).Scan(&valid); err != nil || !valid {
 		t.Fatalf("completion did not replace the bound retention with its replay TTL: valid=%t error=%v", valid, err)
+	}
+}
+
+func TestPostgresIdempotencyReapExpiredSkipsLocked(t *testing.T) {
+	c := newRetentionStore(t)
+	db := c.pg
+	ctx := t.Context()
+	execRetentionSQL(t, db, `INSERT INTO cellglen_create_idempotency (key, fingerprint, state, status, expires_at, retain_until)
+		SELECT key, ''::bytea, 'pending', 0, now() + interval '1 hour', now() + age
+		FROM (VALUES ('expired-1', interval '-4 minutes'), ('expired-2', interval '-3 minutes'),
+			('expired-3', interval '-2 minutes'), ('expired-4', interval '-1 minute'),
+			('retained', interval '1 hour'), ('no-retention', NULL)) AS fixture(key, age)`)
+	execRetentionSQL(t, db, `ANALYZE cellglen_create_idempotency`)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	// Force the index comparison on a tiny fixture and explain the real DELETE.
+	if _, err := tx.ExecContext(ctx, `SET LOCAL enable_seqscan=off`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := tx.QueryContext(ctx, `EXPLAIN `+reapExpiredIdempotencySQL, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintln(&plan, line)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan.String(), "Index Scan using cellglen_create_idempotency_reap_idx") {
+		t.Fatalf("reap query did not use the partial retention index:\n%s", plan.String())
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM cellglen_create_idempotency WHERE key='expired-1' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Concurrent reapers must each delete one unlocked row, while a separate
+	// transaction keeps the oldest row locked until both reapers complete.
+	type reapResult struct {
+		deleted int64
+		err     error
+	}
+	reapCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	start, results := make(chan struct{}), make(chan reapResult, 2)
+	for range 2 {
+		go func() {
+			<-start
+			deleted, err := c.ReapExpired(reapCtx, 1)
+			results <- reapResult{deleted, err}
+		}()
+	}
+	close(start)
+	for range 2 {
+		if result := <-results; result.err != nil || result.deleted != 1 {
+			t.Errorf("concurrent reap: deleted=%d want=1 error=%v", result.deleted, result.err)
+		}
+	}
+	requireKeys := func(want string) {
+		t.Helper()
+		var keys string
+		if err := db.QueryRowContext(ctx, `SELECT string_agg(key, ',' ORDER BY key) FROM cellglen_create_idempotency`).
+			Scan(&keys); err != nil || keys != want {
+			t.Fatalf("remaining keys: got=%q want=%q error=%v", keys, want, err)
+		}
+	}
+	requireKeys("expired-1,expired-4,no-retention,retained")
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	requireRetentionReap(t, ctx, c, 1, 1)
+	requireKeys("expired-4,no-retention,retained")
+	requireRetentionReap(t, ctx, c, 1, 1)
+	requireKeys("no-retention,retained")
+}
+
+func TestPostgresIdempotencyReapTickBoundedDrain(t *testing.T) {
+	c := newRetentionStore(t)
+	ctx := t.Context()
+	execRetentionSQL(t, c.pg, `INSERT INTO cellglen_create_idempotency (key, fingerprint, state, status, expires_at, retain_until)
+		SELECT i::text, ''::bytea, 'pending', 0, now(), now()
+		FROM generate_series(1, 2050) AS fixture(i);
+		CREATE TABLE reap_calls (calls integer NOT NULL);
+		INSERT INTO reap_calls VALUES (0);
+		CREATE FUNCTION record_reap() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			UPDATE reap_calls SET calls = calls + 1;
+			RETURN NULL;
+		END;
+		$$;
+		CREATE TRIGGER record_reap AFTER DELETE ON cellglen_create_idempotency
+			FOR EACH STATEMENT EXECUTE FUNCTION record_reap()`)
+	requireDrain := func(wantRows, wantCalls int) {
+		t.Helper()
+		var rows, calls int
+		if err := c.pg.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM cellglen_create_idempotency), calls FROM reap_calls`).
+			Scan(&rows, &calls); err != nil || rows != wantRows || calls != wantCalls {
+			t.Fatalf("drain: remaining=%d want=%d calls=%d want=%d error=%v", rows, wantRows, calls, wantCalls, err)
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if deleted, err := c.ReapExpired(canceled, 256); deleted != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("reap with canceled context: deleted=%d error=%v", deleted, err)
+	}
+	c.reapTick(canceled)
+	requireDrain(2050, 0)
+	c.reapTick(ctx)
+	requireDrain(2, 8)
+	c.reapTick(ctx)
+	requireDrain(0, 9) // A short batch ends the tick.
+	c.reapTick(ctx)
+	requireDrain(0, 10) // An idle tick still checks once.
+}
+
+func TestPostgresIdempotencyReapTickParentCancellation(t *testing.T) {
+	c := newRetentionStore(t)
+	db := c.pg
+	execRetentionSQL(t, db, `INSERT INTO cellglen_create_idempotency (key, fingerprint, state, status, expires_at, retain_until)
+		VALUES ('expired', ''::bytea, 'pending', 0, now(), now())`)
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	// Row locks would be skipped. A table lock pauses the real SQL until the
+	// parent cancels it, which exercises the same cancellation as shutdown.
+	if _, err := tx.ExecContext(t.Context(), `LOCK TABLE cellglen_create_idempotency IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.reapTick(ctx)
+	}()
+	defer func() {
+		cancel()
+		tx.Rollback()
+		<-done
+	}()
+	poll, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting bool
+		if err := db.QueryRowContext(poll, `SELECT EXISTS (SELECT 1 FROM pg_locks
+			WHERE relation = 'cellglen_create_idempotency'::regclass AND NOT granted)`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case <-done:
+			t.Fatal("tick returned before attempting to reap")
+		case <-poll.Done():
+			t.Fatal("reap did not reach the locked table")
+		case <-ticker.C:
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-poll.Done():
+		t.Fatal("parent cancellation did not stop the in-flight tick")
+	}
+	var remaining int
+	if err := tx.QueryRowContext(t.Context(), `SELECT count(*) FROM cellglen_create_idempotency`).
+		Scan(&remaining); err != nil || remaining != 1 {
+		t.Fatalf("canceled tick: remaining=%d want=1 error=%v", remaining, err)
 	}
 }
 

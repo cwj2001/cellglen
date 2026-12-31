@@ -40,7 +40,11 @@ func openClusterPolicy(ctx context.Context, cfg Config) (*clusterPolicy, error) 
 		}
 		return &clusterPolicy{db: db}, nil
 	}
-	db, err := store.Open(ctx, store.Config{DataDir: cfg.DataDir, DSNFile: cfg.PostgresDSNFile, Schema: cfg.PostgresSchema, TLSPolicy: cfg.PostgresTLSPolicy})
+	open, idle := cfg.postgresPool()
+	db, err := store.Open(ctx, store.Config{
+		DataDir: cfg.DataDir, DSNFile: cfg.PostgresDSNFile, Schema: cfg.PostgresSchema, TLSPolicy: cfg.PostgresTLSPolicy,
+		MaxOpenConns: open, MaxIdleConns: idle,
+	})
 	if err != nil {
 		return nil, err
 	}

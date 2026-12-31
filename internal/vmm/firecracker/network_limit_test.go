@@ -11,7 +11,7 @@ import (
 func TestNetworkMutationCaps(t *testing.T) {
 	for _, tc := range []struct{ cpus, total, create int }{
 		{1, 8, 6}, {4, 8, 6}, {8, 8, 6}, {9, 9, 6}, {16, 16, 12},
-		{32, 24, 18}, {64, 24, 18}, {128, 24, 18},
+		{24, 24, 18}, {25, 25, 18}, {32, 32, 24}, {48, 48, 36}, {64, 64, 48}, {128, 64, 48},
 	} {
 		if total, create := networkMutationCaps(tc.cpus); total != tc.total || create != tc.create {
 			t.Errorf("%d CPUs: got (%d, %d), want (%d, %d)", tc.cpus, total, create, tc.total, tc.create)
