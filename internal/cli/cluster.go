@@ -1675,11 +1675,12 @@ func executeClusterNodeBundle(opts clusterNodeBundleOptions) (clusterNodeBundleR
 		StartupCPUMilliPerVCPU: 1000,
 		StartupMemoryPercent:   100,
 		RuntimeCPU: &worker.RuntimeCPUConfig{
-			Root:        opts.cgroupRoot,
-			QuotaUS:     resolvedCPUQuota,
-			PeriodUS:    opts.cpuPeriodUS,
-			Weight:      opts.cpuWeight,
-			ScaleByVCPU: !opts.cpuQuotaExplicit,
+			Root:          opts.cgroupRoot,
+			QuotaUS:       resolvedCPUQuota,
+			PeriodUS:      opts.cpuPeriodUS,
+			Weight:        opts.cpuWeight,
+			StartupWeight: defaultStartupCPUWeight(opts.cpuWeight),
+			ScaleByVCPU:   !opts.cpuQuotaExplicit,
 		},
 	}
 	if opts.enableDiskQuota {

@@ -103,6 +103,35 @@ func makeRawTarGz(t *testing.T, dest string, entries []struct {
 	}
 }
 
+func TestClusterNodeBundleRuntimeCPUWeightFlags(t *testing.T) {
+	ctrlDir, _ := setupClusterOpsFixture(t)
+	bundle := filepath.Join(t.TempDir(), "node.tar.gz")
+	args := []string{"--cluster-dir", ctrlDir, "--node-id", "worker", "--advertise", "127.0.0.1:9443", "--out", bundle}
+	for _, weight := range []string{"0", "10001"} {
+		if _, _, err := parseClusterNodeBundleArgs(append(args, "--cpu-weight", weight)); err == nil {
+			t.Fatalf("accepted --cpu-weight %s", weight)
+		}
+	}
+	for _, tc := range runtimeCPUWeightCases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, _, err := parseClusterNodeBundleArgs(append(args, tc.args...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, code, exit := executeClusterNodeBundle(opts); exit != 0 {
+				t.Fatalf("node-bundle: exit=%d code=%s", exit, code)
+			}
+			var cfg nodeagent.Config
+			if err := json.Unmarshal(inspectTarEntries(t, bundle)["config/node-agent.json"], &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if p := cfg.NodeResources.RuntimeCPU; p == nil || p.Weight != tc.weight || p.StartupWeight != tc.startupWeight {
+				t.Fatalf("runtimeCPU = %+v, want weight %d and startupWeight %d", p, tc.weight, tc.startupWeight)
+			}
+		})
+	}
+}
+
 func TestClusterEndToEndLifecycleDeploymentCheckAndLiveTLS(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Chmod(root, 0700); err != nil {

@@ -124,19 +124,30 @@ func TestPristineDirectInitOneShot(t *testing.T) {
 }
 
 func TestFirstInitDialBoundedByStartup(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 370*time.Millisecond)
-		defer cancel()
-		tries := 0
-		dial := firstInitDial(ctx, func(ctx context.Context, _, _ string) (net.Conn, error) {
-			tries++
-			<-ctx.Done()
-			return nil, ctx.Err()
+	const startup = 370 * time.Millisecond
+	for _, tc := range []struct {
+		name, addr string
+		wantStarts []time.Duration
+	}{
+		{"TCP", "guest:49983", []time.Duration{0, 52 * time.Millisecond, 156 * time.Millisecond, 364 * time.Millisecond}},
+		{"Vsock", "sbx.vsock:49983", []time.Duration{0, 352 * time.Millisecond}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), startup)
+				defer cancel()
+				start := time.Now()
+				var starts []time.Duration
+				dial := firstInitDial(ctx, func(ctx context.Context, _, _ string) (net.Conn, error) {
+					starts = append(starts, time.Since(start))
+					<-ctx.Done()
+					return nil, ctx.Err()
+				})
+				_, err := dial(t.Context(), "tcp", tc.addr)
+				if !errors.Is(err, context.DeadlineExceeded) || !slices.Equal(starts, tc.wantStarts) || time.Since(start) != startup {
+					t.Fatalf("dial starts=%v want=%v elapsed=%s err=%v", starts, tc.wantStarts, time.Since(start), err)
+				}
+			})
 		})
-		start := time.Now()
-		_, err := dial(t.Context(), "tcp", "guest")
-		if !errors.Is(err, context.DeadlineExceeded) || tries != 2 || time.Since(start) != 370*time.Millisecond {
-			t.Fatalf("tries=%d elapsed=%s err=%v", tries, time.Since(start), err)
-		}
-	})
+	}
 }

@@ -73,6 +73,11 @@ var (
 	healthWaitAttemptTimeout = []time.Duration{
 		350 * time.Millisecond, 500 * time.Millisecond, time.Second, time.Second, 2 * time.Second,
 	}
+	// Retry a lost TCP SYN quickly. A queued vsock CONNECT needs the longer health deadline.
+	firstInitTCPDialTimeout = []time.Duration{
+		50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond,
+		350 * time.Millisecond, 500 * time.Millisecond, time.Second,
+	}
 )
 
 // Only the first connection on the fresh per-start transport gets a wakeup
@@ -87,6 +92,10 @@ func firstInitDial(ctx context.Context, dial func(context.Context, string, strin
 		if !started.CompareAndSwap(false, true) {
 			return dial(dialCtx, network, addr)
 		}
+		timeouts := firstInitTCPDialTimeout
+		if strings.HasSuffix(addr, vsockEnvdAddrSuffix) {
+			timeouts = healthWaitAttemptTimeout
+		}
 		for attempt := 0; ; attempt++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -94,7 +103,7 @@ func firstInitDial(ctx context.Context, dial func(context.Context, string, strin
 			if err := dialCtx.Err(); err != nil {
 				return nil, err
 			}
-			timeout := healthWaitAttemptTimeout[min(attempt, len(healthWaitAttemptTimeout)-1)]
+			timeout := timeouts[min(attempt, len(timeouts)-1)]
 			try, cancel := context.WithTimeout(ctx, timeout)
 			stop := context.AfterFunc(dialCtx, cancel)
 			conn, err := dial(try, network, addr)

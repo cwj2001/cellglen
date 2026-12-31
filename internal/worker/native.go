@@ -57,7 +57,7 @@ func (w *Worker) envdURL(i core.Instance) (string, error) {
 		return "", err
 	}
 	if w != nil && w.usesVsock != nil && w.usesVsock(i.ID) {
-		return "http://" + i.ID + ".vsock:49983", nil
+		return "http://" + i.ID + vsockEnvdAddrSuffix, nil
 	}
 	return "http://" + addr.String(), nil
 }
