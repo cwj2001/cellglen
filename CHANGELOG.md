@@ -8,6 +8,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
 
+## [0.9.7] - 2026-12-31
+
+CellGlen `v0.9.7` adds an opt-in local pool of paused Firecracker standbys so eligible fresh creates can skip cold startup. See the [configuration reference](docs/reference/configuration.md#local-warm-standby-pool).
+
+### Added
+
+- **Paused template preparation ([PR #76](https://github.com/cwj2001/cellglen/pull/76)):** `vmm-helper boot --mode standby` prepares a paused VM. The helper verifies the binary stamp and reports execution disposition via `executionStarted` and `standbyState` in `vmm-helper list`, failing closed when disposition is uncertain. `claim-resume` consumes the standby before resume; pre-resume rejection requires strict `ClaimRejectionProof`.
+- **Local warm standby pool ([PR #78](https://github.com/cwj2001/cellglen/pull/78)):** `standbyPool` defaults to `enabled: false` and changes require a restart. It keeps a bounded set of resident, pristine, air-gapped `base-vsock` standbys on the `file` and `hybrid` memory backends. `TryReserveStandby` reserves capacity atomically when taking a standby; after that point, only a proven `ClaimRejected` permits cold fallback.
+- **Capacity and pressure handling:** `NodeResources` computes advisory capacity using `evictableStandbys`; `drainLocked()` and `Status()` use raw capacity. Single-flight `EvictFor` protects the proactive reserve and foreground profile and responds to the FIFO head's eviction signal. Foreground work can preempt asynchronous refill; cancellation cooperates with the spawn acknowledgement. Ballooning and tiered demotion reclaim standby capacity first using monotonic observation freshness.
+- **Recovery and visibility:** Bounded fence reconciliation settles only proven-dead runs. Shutdown and self-fencing drain with a fresh context. The node agent exports seven bounded `cellglen_standby_*` metric families and a `create/standby_claim` phase trace span.
+
+### Changed
+
+- **Native Firecracker run identity ([PR #77](https://github.com/cwj2001/cellglen/pull/77)):** Decouple native run IDs from sandbox IDs. `native_owner:*` and `native_binding:*` record a six-state lifecycle in `resources.sqlite` metadata without SQLite DDL changes. `ClaimStandby` transfers custody atomically without violating foreign keys and relocates the in-memory `runtimeCPU` placement.
+- **Restore and live-volume ownership:** `RestoreStepInPlace` preserves aliases and `RetireOrphanAlias` retires orphaned aliases. Aliased physical runs stage live volumes under `staged-volumes/<nativeID>/`; retained `volume-stage-owner:*` rows block downgrade preflight. Retryable observation errors remain distinct from definitive custody failures.
+
+### Live KVM qualification
+
+In the [two-node live KVM results](docs/operations/benchmarks.md#v097-live-kvm), `235/235` sandboxes were created and verified absent with `0` errors. Warm serial Ready P50 fell from `135.63 ms` to `79.66 ms` (`-41.3%`), and the pool reached 16 standbys per node in `1.12–1.35 s`.
+
+- **Burst-32:** `32/32` warm hits (`100%`); Ready P99 was `335.94 ms` vs. `465.31 ms` cold (`-27.8%`).
+- **Mixed Burst-64:** `64/64` ready; `32` warm at `311.81 ms` P50 and `32` cold spillover at `484.38 ms` P50, with `0` transfer or request errors.
+- **Lifecycle and isolation:** Stateful pause/resume and in-place rewind matched cold-create behavior. Networked `base-v050` stayed on the cold path.
+- **Pressure and restart:** Under a `20`-slot cap, `18/18` foreground creates passed with `10` slot-driven evictions and `0` unrecovered victims. Graceful restart left `0` leaked processes, slots, or native ownership or binding rows.
+
 ## [0.9.6] - 2026-12-31
 
 CellGlen `v0.9.6` reduces controller and host-side work on the create path and adds instrumentation for database, restore, and placement costs. These changes shipped together in [PR #74](https://github.com/cwj2001/cellglen/pull/74).
@@ -589,7 +614,8 @@ Initial open-source release of CellGlen: self-hosted, E2B-compatible Firecracker
 - **Documentation & repeatable verification suites**:
   - Full operator and integration documentation under [`docs/`](docs/index.md), benchmark baselines in [`docs/operations/benchmarks.md`](docs/operations/benchmarks.md), repeatable harnesses in [`validation/benchmarks/`](validation/benchmarks/README.md), and the zero-trust demo in [`examples/zero-trust-demo/`](examples/zero-trust-demo/README.md).
 
-[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.9.6...HEAD
+[Unreleased]: https://github.com/cwj2001/cellglen/compare/v0.9.7...HEAD
+[0.9.7]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.7
 [0.9.6]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.6
 [0.9.2]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.2
 [0.9.1]: https://github.com/cwj2001/cellglen/releases/tag/v0.9.1

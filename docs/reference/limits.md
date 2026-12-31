@@ -4,7 +4,7 @@ CellGlen targets Linux `x86_64` execution nodes with `/dev/kvm`. See [SDK compat
 
 ## Current capabilities
 
-The v0.9.6 [two-node live KVM results](../operations/benchmarks.md#v096-live-kvm) cover air-gapped and networked create throughput, PostgreSQL pool sizing under admission pressure, and placement across unequal hosts. Use the [v0.9.5 results](../operations/benchmarks.md#v095-live-kvm) for the previous cold-restore and guest containment baseline. These measurements are not capacity guarantees. See the [HTTP API](api.md) for preview-token and checkpoint planning limits.
+The v0.9.7 [two-node live KVM results](../operations/benchmarks.md#v097-live-kvm) cover warm and cold readiness, slot pressure, and restart recovery. The opt-in [local `standbyPool`](configuration.md#local-warm-standby-pool) serves eligible fresh creates from resident, pristine, air-gapped `base-vsock` templates on `file` or `hybrid` memory backends. Requests must match template sizing; networked workloads, deterministic creates, volumes, and shared directories are outside this scope. Pool capacity is local to each node and is not guaranteed. See the [HTTP API](api.md) for preview-token and checkpoint planning limits.
 
 | Area | Capability |
 | --- | --- |

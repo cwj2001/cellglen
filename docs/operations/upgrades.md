@@ -17,6 +17,11 @@ Run CellGlen upgrades inside a stopped maintenance window — mixed-version roll
 | **Helper policy (`/etc/cellglen/vmm-helper.json`)** | Tiered live vs. drain-gated rules since `v0.7.1` | Expanding `slots`/`maxCaptureMiB`, updating `controlAddresses`/`controlCIDRs`, updating `egressAudit`, and monotonic egress ceiling widening can be applied live via `cellglen host policy-apply` without draining active sandboxes (`vmm-helper daemon` detects changes automatically or on `SIGHUP`). Narrowing ceilings or changing `uidBase`, `stateDir`, or `networkIPv6` still requires draining all sandboxes and snapshots first. |
 | **Host reboot, replacement, or resource changes** | Crash recovery across boots requires unchanged `runtimeCPU` policy and parent limits. Changing quotas or shrinking a pool requires a drained node. | Publish checkpoints and drain before planned reboots. See [cluster recovery order](backup-and-recovery.md#bring-a-multi-node-cluster-back-in-order). |
 
+### Upgrading from v0.9.6 to v0.9.7
+
+1. Upgrade `vmm-helper` together with the `cellglen` node agent and restart the resident helper before enabling [the standby pool](../reference/configuration.md#local-warm-standby-pool). `standbyPool` is disabled by default; a node-agent restart is required to change it.
+2. Before rolling back to `v0.9.6`, disable the pool and let standbys settle and drain. Run `cellglen upgrade preflight` against the rollback candidate and check for retained `native_owner:*`, `native_binding:*`, and `volume-stage-owner:*` rows. Do not roll back while preflight reports retained custody or staging state; resolve it with the current binaries rather than deleting metadata by hand.
+
 ### Upgrading from v0.9.2 to v0.9.3
 
 1. Pause scheduled and manual checkpoint GC and wait for active sweeps to finish. Older publishers and collectors do not share the new archive and spec leases.

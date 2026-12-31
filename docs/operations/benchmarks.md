@@ -1,8 +1,41 @@
 # Benchmarks and capacity sizing
 
-This page records live KVM benchmarks, starting with the [`v0.9.6` Wave A results](#v096-live-kvm), followed by earlier release comparisons and bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
+The [v0.9.7 live KVM warm standby qualification](#v097-live-kvm) leads these results, followed by the [`v0.9.6` Wave A results](#v096-live-kvm), earlier release comparisons, and bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+<a id="v097-live-kvm"></a>
+
+## v0.9.7 live KVM warm standby qualification
+
+Run `run-20261231T175748.798816747Z` used two KVM nodes: a 16-vCPU Compute node and a 32-vCPU HighMem node. The standby trials used `CELLGLEN_FC_MEM_BACKEND=hybrid` with air-gapped `base-vsock`. Across the run, `235/235` sandboxes were created and verified absent, with `0` errors.
+
+### S0–S1: Serial readiness and pool warmup
+
+| Scenario | Result |
+| --- | --- |
+| S0 cold serial | Ready P50 `135.63 ms` |
+| S1 warm serial | Ready P50 `79.66 ms` (`-41.3%` vs. cold) |
+| S1 warmup to 16 standbys per node | `1.12 s` and `1.35 s` |
+| S1 stateful lifecycle | Pause/resume and in-place rewind matched cold-create behavior |
+
+### S2: Burst behavior
+
+| Workload | Ready | Throughput | Ready P50 | Ready P99 |
+| --- | ---: | ---: | --- | ---: |
+| Cold Burst-32 | `32/32` | `43.65 VMs/s` | `226.52 ms` | `465.31 ms` |
+| Warm Burst-32 | `32/32` (all warm) | `46.62 VMs/s` | `212.80 ms` | `335.94 ms` (`-27.8%`) |
+| Mixed Burst-64 | `64/64` | `45.02 VMs/s` | `311.81 ms` (32 warm); `484.38 ms` (32 cold spillover) | — |
+
+Mixed Burst-64 recorded `0` request errors and `0` transfer failures.
+
+### S3–S4: Isolation, slot pressure, and restart
+
+| Scenario | Result |
+| --- | --- |
+| S3 networked `base-v050` | `4/4` cold creates, `0` standby claims |
+| S3 slot pressure (20 slots, 12 standbys) | `18/18` foreground creates, `10` slot-driven evictions, `0` unrecovered victims; pool replenished in `5.90 s` |
+| S4 graceful restart | `0` leaked processes, slots, `native_owner` rows, or `native_binding` rows; both nodes recovered to `16/16` standbys in `1.20 s` and `1.31 s` |
 
 <a id="v096-live-kvm"></a>
 
