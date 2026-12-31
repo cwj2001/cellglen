@@ -75,7 +75,8 @@ type authority struct {
 
 	// Always root:root in the helper. Unprivileged socket tests use their
 	// own credentials to exercise the same inode checks and handoff.
-	bootOwner bootSocketOwner
+	bootOwner  bootSocketOwner
+	handoffAPI func(*os.File, int, int) error // nil uses handoffBootSocket; test seam for the last handoff
 
 	// Nil in production: verify installed policy and bind in the slot netns.
 	inspectNet  func(state) ([]netip.Addr, egress.RulesetPlan, error)
@@ -477,6 +478,7 @@ type state struct {
 	Pager                   firecracker.RunIdentity        `json:"pager,omitzero"`
 	ExecutionStarted        bool                           `json:"executionStarted,omitempty"`
 	StandbyState            string                         `json:"standbyState,omitempty"`
+	ClaimAttempted          bool                           `json:"claimAttempted,omitempty"`
 	BinaryStamp             *binaryIdentity                `json:"binaryStamp,omitempty"`
 	DriveFastRefillBytes    bool                           `json:"driveFastRefillBytes,omitempty"`
 	DriveFastRefillOps      bool                           `json:"driveFastRefillOps,omitempty"`

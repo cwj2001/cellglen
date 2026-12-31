@@ -56,6 +56,10 @@ type RunIdentity struct {
 	StartTicks uint64
 }
 
+func (r RunIdentity) appendBirthFlags(args []string) []string {
+	return append(args, "--pid", strconv.Itoa(r.PID), "--start-ticks", strconv.FormatUint(r.StartTicks, 10))
+}
+
 type Status struct {
 	Run       RunIdentity `json:"run"`
 	Alive     bool        `json:"alive"`
@@ -554,7 +558,11 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 	}
 	// The monitor socket remains root-only until root performs the first guest
 	// execution under current-policy authorization and hands the socket over.
-	_, err = d.helper(ctx, "boot", "--id", id, "--slot", strconv.Itoa(index), "--mode", mode)
+	args = append(args[:0], "boot", "--id", id, "--slot", strconv.Itoa(index), "--mode", mode)
+	if opts.standby {
+		args = r.appendBirthFlags(args)
+	}
+	_, err = d.helper(ctx, args...)
 	return r, err
 }
 func stderr(err error) string {
@@ -610,8 +618,8 @@ func (d *Driver) ClaimStandby(ctx context.Context, id string, slot int, run RunI
 	if err != nil {
 		return err
 	}
-	_, err = d.helperInput(ctx, input, "claim-resume", "--id", id, "--slot", strconv.Itoa(slot),
-		"--pid", strconv.Itoa(run.PID), "--start-ticks", strconv.FormatUint(run.StartTicks, 10))
+	args := run.appendBirthFlags([]string{"claim-resume", "--id", id, "--slot", strconv.Itoa(slot)})
+	_, err = d.helperInput(ctx, input, args...)
 	return err
 }
 
@@ -921,6 +929,41 @@ func (d *Driver) killWithSlot(ctx context.Context, id string, slot int) (err err
 	return err
 }
 
+// Inventory is recovery evidence. A missing disposition is not evidence
+// that a VM never ran. This contract does not apply to legacy slot files.
+func (e *ListEntry) UnmarshalJSON(data []byte) error {
+	fields, err := objectFields(data, "id", "slot", "run", "alive", "uffd", "pager", "namespace", "executionStarted", "standbyState")
+	if err != nil {
+		return err
+	}
+	if fields["executionStarted"] == nil || fields["standbyState"] == nil {
+		return errors.New("missing helper execution disposition")
+	}
+	for _, key := range []string{"run", "pager"} {
+		if raw, ok := fields[key]; ok {
+			if _, err := objectFields(raw, "PID", "StartTicks"); err != nil {
+				return fmt.Errorf("invalid helper %s identity: %w", key, err)
+			}
+		}
+	}
+	type wire ListEntry
+	var entry wire
+	if err := json.Unmarshal(data, &entry); err != nil {
+		return err
+	}
+	switch entry.StandbyState {
+	case "":
+	case StandbyPrepared, StandbyClaiming:
+		if entry.ExecutionStarted {
+			return errors.New("helper reported execution on a standby")
+		}
+	default:
+		return errors.New("invalid helper standby state")
+	}
+	*e = ListEntry(entry)
+	return nil
+}
+
 // ListEntries retains slot and process identities for recovery decisions.
 func (d *Driver) ListEntries(ctx context.Context) ([]ListEntry, error) {
 	out, err := d.helper(ctx, "list")
@@ -930,6 +973,9 @@ func (d *Driver) ListEntries(ctx context.Context) ([]ListEntry, error) {
 	var entries []ListEntry
 	if err = json.Unmarshal(out, &entries); err != nil {
 		return nil, err
+	}
+	if entries == nil {
+		return nil, errors.New("missing helper inventory")
 	}
 	return entries, nil
 }

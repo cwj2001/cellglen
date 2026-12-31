@@ -66,7 +66,7 @@ func TestDriverPrepareStandby(t *testing.T) {
 					}
 					return mockRPCResult{resp: HelperRPCResponse{OK: true}, output: []byte(`{"PID":123,"StartTicks":456}`)}
 				case "boot":
-					if !slices.Equal(req.Args, append(want, "--mode", "standby")) || len(input) != 0 {
+					if !slices.Equal(req.Args, append(want, "--mode", "standby", "--pid", "123", "--start-ticks", "456")) || len(input) != 0 {
 						t.Errorf("wrong standby boot: %v %q", req.Args, input)
 					}
 					if failBoot {
@@ -111,6 +111,38 @@ func TestDriverPrepareStandby(t *testing.T) {
 		if _, err := d.PrepareStandby(t.Context(), "vm", s, disk, n, Placement{}); err == nil || calls.Load() != 0 {
 			t.Fatalf("invalid standby %s dispatched: %v", invalid, err)
 		}
+	}
+}
+
+func TestListEntriesRequiresUnambiguousDisposition(t *testing.T) {
+	d := testDriver(t)
+	t.Setenv(HelperDaemonSocketEnv, "off")
+	const prepared = `{"id":"vm","slot":2,"run":{"PID":123,"StartTicks":456},"alive":true,"uffd":false,"namespace":"","executionStarted":false,"standbyState":"prepared"}`
+	t.Setenv("TEST_LIST", `[`+prepared+`,{"executionStarted":false,"standbyState":"claiming"},{"executionStarted":true,"standbyState":""}]`)
+	entries, err := d.ListEntries(t.Context())
+	if err != nil || len(entries) != 3 || entries[0].StandbyState != StandbyPrepared || entries[0].Run != (RunIdentity{PID: 123, StartTicks: 456}) ||
+		entries[1].StandbyState != StandbyClaiming || !entries[2].ExecutionStarted {
+		t.Fatalf("valid inventory: %+v, %v", entries, err)
+	}
+	for _, invalid := range []string{
+		`null`, `{"standbyState":""}`, `{"executionStarted":false}`,
+		`{"executionStarted":null,"standbyState":""}`, `{"executionStarted":false,"standbyState":null}`,
+		`{"executionStarted":true,"standbyState":"prepared"}`, `{"executionStarted":true,"standbyState":"claiming"}`,
+		`{"executionStarted":false,"standbyState":"claimed"}`, `{"executionStarted":false,"standbyState":"","extra":1}`,
+		`{"executionStarted":true,"executionStarted":false,"standbyState":""}`,
+		`{"executionStarted":false,"standbyState":"claiming","standbyState":"prepared"}`,
+		`{"executionStarted":false,"standbyState":"","ExecutionStarted":true}`,
+		`{"executionStarted":false,"standbyState":"","run":{"PID":123,"PID":234}}`,
+		`{"executionStarted":false,"standbyState":"","pager":{"unknown":1}}`,
+	} {
+		t.Setenv("TEST_LIST", `[`+prepared+`,`+invalid+`]`)
+		if got, err := d.ListEntries(t.Context()); err == nil || got != nil {
+			t.Errorf("accepted ambiguous inventory row %s: %+v, %v", invalid, got, err)
+		}
+	}
+	t.Setenv("TEST_LIST", `null`)
+	if got, err := d.ListEntries(t.Context()); err == nil || got != nil {
+		t.Fatalf("null inventory treated as empty: %+v, %v", got, err)
 	}
 }
 

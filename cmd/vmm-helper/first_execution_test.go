@@ -916,7 +916,7 @@ func TestAirGappedRestorePatchesBeforeVerificationAndSocketHandoff(t *testing.T)
 			defer server.Close()
 			go func() { _ = server.Serve(listener) }()
 
-			err = h.boot(os.Getegid(), s, "load")
+			err = h.boot(os.Getegid(), s, "load", firecracker.RunIdentity{})
 			success := !tc.rejectPatch && !tc.rejectVsock
 			if (err == nil) != success || int(calls.Load()) != len(want) {
 				t.Fatalf("boot: %d requests instead of %d, success want %t, error %v", calls.Load(), len(want), success, err)

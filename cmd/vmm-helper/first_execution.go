@@ -293,6 +293,7 @@ func (m *bootMonitor) close() {
 // Publish execution before granting the node access to either socket.
 func (h *authority) finishBoot(m *bootMonitor, s state, configuration firecracker.JailConfig, peerGID int) error {
 	s.StandbyState = ""
+	s.ClaimAttempted = false
 	s.recordBoot(configuration)
 	if err := h.save(s); err != nil {
 		return err
@@ -302,7 +303,11 @@ func (h *authority) finishBoot(m *bootMonitor, s state, configuration firecracke
 			return err
 		}
 	}
-	return handoffBootSocket(m.socket, configuration.NodeUID, peerGID)
+	handoff := h.handoffAPI
+	if handoff == nil {
+		handoff = handoffBootSocket
+	}
+	return handoff(m.socket, configuration.NodeUID, peerGID)
 }
 
 func (s state) validateStandby(c firecracker.JailConfig) error {
@@ -333,7 +338,10 @@ func (h *authority) authorizeStandby(c firecracker.JailConfig, s state) error {
 	return nil
 }
 
-func (h *authority) boot(peerGID int, s state, mode string) (result error) {
+func (h *authority) boot(peerGID int, s state, mode string, run firecracker.RunIdentity) (result error) {
+	if (mode == "standby" || run != (firecracker.RunIdentity{})) && s.VMM != run {
+		return errors.New("VMM birth changed before boot")
+	}
 	if s.ExecutionStarted || s.StandbyState != "" {
 		return errors.New("guest execution already started or reserved for standby")
 	}
@@ -401,7 +409,7 @@ func (h *authority) boot(peerGID int, s state, mode string) (result error) {
 
 // withCustody has matched the native ID and slot under the slot lock.
 func (h *authority) claimResume(ctx context.Context, peerGID int, s state, run firecracker.RunIdentity, data []byte) (result error) {
-	if s.ExecutionStarted || s.StandbyState != firecracker.StandbyPrepared || s.VMM != run {
+	if s.ExecutionStarted || s.ClaimAttempted || s.StandbyState != firecracker.StandbyPrepared || s.VMM != run {
 		return errors.New("standby is not prepared for this birth")
 	}
 	if err := s.validateStandby(h.config); err != nil {
@@ -417,33 +425,40 @@ func (h *authority) claimResume(ctx context.Context, peerGID int, s state, run f
 
 	// Only this matched, live, still-paused birth is ours to kill. A save
 	// failure, lost resume ACK or failed handoff is never a rejection proof.
-	patchFailed := false
+	rejected := false
 	defer func() {
 		if result == nil {
 			return
 		}
 		if killErr := firecracker.KillIdentity(s.VMM); killErr != nil {
 			result = errors.Join(result, killErr)
-		} else if s.StandbyState == firecracker.StandbyPrepared &&
-			(patchFailed || errors.Is(result, errBootPolicyChanged) || errors.Is(result, errStandbyBinaryChanged)) {
+		} else if rejected && s.StandbyState == firecracker.StandbyPrepared {
 			result = &provenClaimRejection{result}
 		}
 	}()
 	return h.currentBootPolicy(func(configuration firecracker.JailConfig) error {
-		if err := h.authorizeStandby(configuration, s); err != nil {
-			return err
-		}
 		m, err := h.openBootMonitor(s)
 		if err != nil {
 			return err
 		}
 		defer m.close()
+		// Only a verified, still private monitor can support a rejection proof.
+		if err := h.authorizeStandby(configuration, s); err != nil {
+			rejected = errors.Is(err, errBootPolicyChanged) || errors.Is(err, errStandbyBinaryChanged)
+			return err
+		}
+		// A crash during any drive PATCH must fence queued callers, even
+		// though the prepared birth has not reached the resume boundary yet.
+		s.ClaimAttempted = true
+		if err := h.save(s); err != nil {
+			return err
+		}
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		api := monitorMutation(m.client)
 		s.SpawnConfiguration.DriveRateLimit = claim.DriveRateLimit
 		if err := patchSnapshotDrives(ctx, api, s.SpawnConfiguration, s.driveLimit(configuration)); err != nil {
-			patchFailed = true
+			rejected = true
 			return err
 		}
 		// Consumption is durable before the monitor can see a resume. Never
@@ -563,8 +578,4 @@ func (h *authority) resume(ctx context.Context, s state) error {
 	client := monitorClient(run, s.VMM)
 	defer client.CloseIdleConnections()
 	return resumeMonitor(ctx, monitorMutation(client))
-}
-
-func boot(s state, mode string) error {
-	return current.boot(current.gid, s, mode)
 }

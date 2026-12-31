@@ -44,6 +44,7 @@ func (h *authority) recordSpawn(s *state, spec spawnSpec, run firecracker.RunIde
 	}
 	s.BinaryStamp = &stamp
 	s.StandbyState = ""
+	s.ClaimAttempted = false
 	s.SpawnConfiguration = spec.Configuration
 	if spec.Rewind && !spec.AirGapped {
 		// The running filter keeps its installed limit until a full replacement.
@@ -788,6 +789,9 @@ func spawn(s spawnSpec) error {
 }
 
 func (h *authority) adopt(peerGID int, s state, snapshot string) error {
+	if s.StandbyState != "" {
+		return errors.New("cannot adopt a snapshot from a standby")
+	}
 	if !firecracker.ValidSnapshotID(snapshot) {
 		return errors.New("invalid snapshot")
 	}
@@ -1098,7 +1102,7 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 	rewind := f.Bool("rewind", false, "")
 	var pid int
 	var startTicks uint64
-	if verb == "kill" || verb == "clean" || verb == "net-down" || verb == "claim-resume" {
+	if verb == "kill" || verb == "clean" || verb == "net-down" || verb == "boot" || verb == "claim-resume" {
 		f.IntVar(&pid, "pid", 0, "")
 		f.Uint64Var(&startTicks, "start-ticks", 0, "")
 	}
@@ -1265,7 +1269,11 @@ func (h *authority) dispatchVerb(ctx context.Context, peerGID int, verb string, 
 		if *mode != "cold" && *mode != "load" && *mode != "standby" {
 			return errors.New("boot mode must be cold, load or standby")
 		}
-		return h.withID(*id, *slot, func(s state) error { return h.boot(peerGID, s, *mode) })
+		if (*mode == "standby" || birthFlags != 0) && (birthFlags != 2 || pid <= 1 || startTicks == 0) {
+			return errors.New("incomplete boot birth")
+		}
+		run := firecracker.RunIdentity{PID: pid, StartTicks: startTicks}
+		return h.withID(*id, *slot, func(s state) error { return h.boot(peerGID, s, *mode, run) })
 	case "claim-resume":
 		if birthFlags != 2 || *slot < 1 || pid <= 1 || startTicks == 0 {
 			return errors.New("incomplete standby birth")
