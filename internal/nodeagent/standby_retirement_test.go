@@ -105,9 +105,15 @@ func TestStandbyFenceProbeFairness(t *testing.T) {
 }
 
 func TestStandbyFenceProbeRotatesAfterUnsuccessfulSweep(t *testing.T) {
-	h, e, _ := standbyHarnessWithRAM(t, 256<<20)
+	t.Run("single batch", func(t *testing.T) { checkFenceProbeRotation(t, 2, 1) })
+	t.Run("multiple batches", func(t *testing.T) { checkFenceProbeRotation(t, 8, 2) })
+}
+
+func checkFenceProbeRotation(t *testing.T, owners, batches int) {
+	t.Helper()
+	h, e, _ := standbyHarnessWithRAM(t, 512<<20)
 	p := manualStandbyPool(t, h, e)
-	p.recovered = retainedStandbyIDs(t, e, 2)
+	p.recovered = retainedStandbyIDs(t, e, owners)
 	slow, live := p.recovered[0], p.recovered[1]
 	e.observeExit(slow)
 	e.onProof = func(ctx context.Context, id string) {
@@ -118,14 +124,51 @@ func TestStandbyFenceProbeRotatesAfterUnsuccessfulSweep(t *testing.T) {
 			}
 		}
 	}
-	p.reconcileFences(t.Context())
-	if e.proofs.Load() != 2 || !h.resources.OwnsAnonymousStandby(slow) {
-		t.Fatal("expected the first probe to exhaust its half of the sweep")
+	now := time.Now()
+	sweep := func() {
+		for range batches {
+			setWallTime(p.agent, now)
+			p.reconcileFences(t.Context())
+			now = now.Add(time.Minute)
+		}
 	}
-	setWallTime(p.agent, time.Now().Add(time.Minute))
-	p.reconcileFences(t.Context())
+	sweep()
+	if int(e.proofs.Load()) != owners || !h.resources.OwnsAnonymousStandby(slow) {
+		t.Fatal("expected the first probe to exhaust its share of the sweep")
+	}
+	sweep()
 	if h.resources.OwnsAnonymousStandby(slow) || !h.resources.OwnsAnonymousStandby(live) {
 		t.Fatal("slow dead owner did not get the fast live owner's unused budget")
+	}
+}
+
+func TestStandbyShutdownProbeBoundExcludesRetryableRetirements(t *testing.T) {
+	h, e, _ := standbyHarnessWithRAM(t, 256<<20)
+	h.cfg.StandbyPool.MaxTotalStandbys = 3
+	h.cfg.StandbyPool.Templates[0].TargetCount = 3
+	p := manualStandbyPool(t, h, e)
+	for range 3 {
+		if !p.fill(t.Context()) {
+			t.Fatal("failed to prepare shutdown cohort")
+		}
+	}
+	p.pause()
+	var calls int
+	e.onRetire = func(context.Context) error {
+		calls++
+		if calls == 1 {
+			return errors.New("unproven retirement")
+		}
+		return worker.ErrStandbyRetirementRetry
+	}
+	life, cancel := context.WithCancel(t.Context())
+	p.agent.lifeCtx = life
+	cancel()
+	if err := p.drain(t.Context()); !errors.Is(err, worker.ErrStandbyRetirementRetry) || !errors.Is(err, errStandbyRetirementPending) {
+		t.Fatalf("shutdown lost outstanding custody: %v", err)
+	}
+	if calls != 3 || e.proofs.Load() != 1 {
+		t.Fatalf("retirement attempts=%d, live fenced probes=%d; want 3 and 1", calls, e.proofs.Load())
 	}
 }
 

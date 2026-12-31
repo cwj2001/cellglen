@@ -64,6 +64,8 @@ type standbyPool struct {
 	lastSettledAt          time.Time
 	probing                bool
 	probeCursor            int
+	probeMisses            int
+	probeNextStart         int
 	nextProbe, nextWarning time.Time
 	probeDelay             time.Duration
 	metrics                standbyMetrics
@@ -137,15 +139,22 @@ func (p *standbyPool) retainedLocked() bool {
 
 // Fenced births can settle outside the pool. Check them on the periodic
 // sweep, not on every iteration of the hot refill loop.
-func (p *standbyPool) reapSettledLocked() {
+func (p *standbyPool) reapSettledLocked() int {
+	p.retainedLocked()
+	eligible := len(p.recovered)
 	p.entries = slices.DeleteFunc(p.entries, func(e *standbyEntry) bool {
-		if e.state != standbyFenced || p.resources.OwnsAnonymousStandby(e.vm.NativeID) {
+		if e.state != standbyFenced {
+			return false
+		}
+		if p.resources.OwnsAnonymousStandby(e.vm.NativeID) {
+			eligible++
 			return false
 		}
 		p.memory -= e.vm.Geometry.MemoryBytes
 		p.counts[e.vm.TemplateID]--
 		return true
 	})
+	return eligible
 }
 
 // Fenced and recovered owners never go through ordinary retirement. Rotate a
@@ -157,15 +166,18 @@ func (p *standbyPool) reconcileFences(ctx context.Context) (attempted int, progr
 		next int
 	}
 	p.mu.Lock()
-	p.reapSettledLocked()
-	p.retainedLocked()
+	eligible := p.reapSettledLocked()
 	if p.probing || ctx.Err() != nil || p.agent.wallTime().Before(p.nextProbe) {
 		p.mu.Unlock()
 		return 0, false
 	}
+	if p.probeMisses >= eligible {
+		p.probeMisses = 0
+	}
 	count := len(p.recovered) + len(p.entries)
-	cursor, n, scanned := p.probeCursor, 0, 0
-	for ; scanned < count && n < len(batch); scanned++ {
+	limit := min(len(batch), eligible-p.probeMisses)
+	cursor, n := p.probeCursor, 0
+	for scanned := 0; scanned < count && n < limit; scanned++ {
 		index := (cursor + scanned) % count
 		if index < len(p.recovered) {
 			batch[n].id = p.recovered[index]
@@ -182,6 +194,9 @@ func (p *standbyPool) reconcileFences(ctx context.Context) (attempted int, progr
 	if n == 0 {
 		p.mu.Unlock()
 		return 0, false
+	}
+	if p.probeMisses == 0 {
+		p.probeNextStart = batch[0].next
 	}
 	p.probing = true
 	p.mu.Unlock()
@@ -208,18 +223,21 @@ func (p *standbyPool) reconcileFences(ctx context.Context) (attempted int, progr
 	cancel()
 
 	p.mu.Lock()
-	// After a full miss, let the first probe inherit unused time next round.
-	if !progress && scanned == count && attempted == n {
-		cursor = batch[0].next % count
-	}
 	p.probeCursor = cursor
 	p.probing = false
 	if progress {
+		p.probeMisses = 0
 		p.reapSettledLocked()
-		p.retainedLocked()
 		p.lastSettledAt = time.Now()
 		p.probeDelay = 0
 	} else {
+		// Rotate past the first eligible owner after a full traversal,
+		// not just one batch. Count only probes actually attempted.
+		p.probeMisses += attempted
+		if p.probeMisses == eligible {
+			p.probeCursor = p.probeNextStart % count
+			p.probeMisses = 0
+		}
 		p.probeDelay = min(30*time.Second, max(time.Second, 2*p.probeDelay))
 	}
 	p.nextProbe = p.agent.wallTime().Add(p.probeDelay)
@@ -719,6 +737,9 @@ func (p *standbyPool) drain(ctx context.Context) error {
 	p.mu.Lock()
 	fill := p.filling
 	limit := len(p.entries)
+	if p.agent.lifeCtx.Err() != nil {
+		p.probeMisses = 0 // Shutdown starts a fresh pass after the monitor stops.
+	}
 	p.mu.Unlock()
 	if fill != nil {
 		if _, err := fill.wait(ctx); err != nil && ctx.Err() != nil {
@@ -735,14 +756,10 @@ func (p *standbyPool) drain(ctx context.Context) error {
 	}
 	// With the monitor stopped, give every owner a chance before declaring
 	// a stall. A successful settlement starts a new bounded pass.
-	for misses := 0; ; {
+	for {
 		attempted, progress := p.reconcileFences(ctx)
-		misses += attempted
-		if progress {
-			misses = 0
-		}
 		p.mu.Lock()
-		if p.agent.lifeCtx.Err() == nil || ctx.Err() != nil || attempted == 0 || misses >= len(p.recovered)+len(p.entries) {
+		if p.agent.lifeCtx.Err() == nil || ctx.Err() != nil || attempted == 0 || !progress && p.probeMisses == 0 {
 			break
 		}
 		p.nextProbe = time.Time{}
