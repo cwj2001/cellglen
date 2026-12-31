@@ -1,0 +1,30 @@
+internal/worker/fc_engine.go
+  h_ccf8ab871ccace 715,2024-2028,2064-2068
+internal/worker/native_proof.go
+  h_ccf8ab871ccace 5,18-32,34-43,48,54,57-61,69-76,80-83,88-92,95,99,101,104,139-143,201-204
+internal/worker/native_proof_linux_test.go
+  h_ccf8ab871ccace 9,16,24,232-244,252-255,262,268-269,272-273,275-280,292-293,308-378
+internal/worker/native_recovery.go
+  h_ccf8ab871ccace 121-125,163-167,195,197-200,207-213,218-225,232-236
+internal/worker/native_takeover.go
+  h_ccf8ab871ccace 226-229,231,238-240
+internal/worker/resources_linux.go
+  h_ccf8ab871ccace 494,500-504,510-514,516-517,521,527-529,533-537,547-551,557-561
+internal/worker/runtime_cpu_linux.go
+  h_ccf8ab871ccace 708,758,761-765,768-772,779,784,820,828,1054-1058
+internal/worker/runtime_cpu_resources.go
+  h_ccf8ab871ccace 499-504
+internal/worker/runtime_cpu_resources_linux.go
+  h_ccf8ab871ccace 199,218,221-224,228,230,232-233
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2e66b3f3596949b3ab08410b47f6a23348eb447e",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
