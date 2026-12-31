@@ -1,0 +1,41 @@
+CHANGELOG.md
+  s_a89da1666f69a0::t_3d4948661911ea 11-35,617-618
+ROADMAP.md
+  s_a89da1666f69a0::t_a3e05cb2fde199 11,25-32,130
+deploy/helm/cellglen/Chart.yaml
+  s_a89da1666f69a0::t_73e5abe067beb8 5-6
+docs/getting-started/installation.md
+  s_a89da1666f69a0::t_9263a114aa8bb0 33,36,145
+docs/index.md
+  s_a89da1666f69a0::t_b0fc23c115acff 4,11,13-15
+docs/operations/benchmarks.md
+  s_a89da1666f69a0::t_c05d26552ee4a6 3,7-39
+docs/operations/observability.md
+  s_a89da1666f69a0::t_7e6174f06af341 79-94,129
+docs/operations/upgrades.md
+  s_a89da1666f69a0::t_5362df8703f99d 20-24
+docs/reference/configuration.md
+  s_a89da1666f69a0::t_c6d1a1df618801 195-211
+docs/reference/limits.md
+  s_a89da1666f69a0::t_5b0c7a14ed5786 7
+sdk/python/pyproject.toml
+  s_a89da1666f69a0::t_ce2d0697dcf99f 7
+sdk/python/src/cellglen/__init__.py
+  s_a89da1666f69a0::t_359600680e8aa5 38
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2c75fa7078df41600c60f1207281f0a8c88a2c70",
+  "prompts": {},
+  "sessions": {
+    "s_a89da1666f69a0": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "7566dab8-899d-418d-acc2-15249d3817a7",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
