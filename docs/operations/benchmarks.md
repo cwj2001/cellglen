@@ -1,8 +1,22 @@
 # Benchmarks and capacity sizing
 
-This page records **`v0.9.3`** live KVM release qualification and 9-track heavy regression/chaos results, **`v0.9.2`** live KVM release qualification and 10-track benchmark results, **`v0.9.1`** live KVM adversarial limit-break and core-service crash-recovery qualification results, and **`v0.7.1`** live KVM controlled ablations, 24-hour multi-node extreme chaos/oversubscription soak results, and 1,000-VM mixed-spec RAM cliff measurements, followed by earlier release comparisons and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
+This page records **`v0.9.4`** live KVM `T7` Layer 1 cold-restore throughput results, **`v0.9.3`** live KVM release qualification and 9-track heavy regression/chaos results, **`v0.9.2`** live KVM release qualification and 10-track benchmark results, **`v0.9.1`** live KVM adversarial limit-break and core-service crash-recovery qualification results, and **`v0.7.1`** live KVM controlled ablations, 24-hour multi-node extreme chaos/oversubscription soak results, and 1,000-VM mixed-spec RAM cliff measurements, followed by earlier release comparisons and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+<a id="v094-live-kvm"></a>
+
+## v0.9.4 live KVM `T7` Layer 1 cold-restore throughput
+
+The `T7` burst qualification admitted all `3,920/3,920` VMs (`100%`) across two heterogeneous KVM execution nodes. Sync `201` measures creates that return ready; Async `202` ready P99 measures time to readiness, not HTTP acceptance latency.
+
+| Workload | Metric | `v0.9.3` baseline | Verified `v0.9.4` result | Speedup |
+| --- | --- | --- | --- | --- |
+| Sync `c=128` | Throughput | `54.1 VMs/s` | **`90.1 VMs/s`** | **`1.67×`** |
+| Sync `c=256` | Throughput | `36.9 VMs/s` | **`76.6 VMs/s`** | **`2.07×`** |
+| Sync `c=512` | Throughput; P50 / P99 | `28.7 VMs/s`; `7.38 s` / `17.37 s` | **`69.2 VMs/s`**; `2.69 s` / `6.85 s` | **`2.41×`** throughput |
+| Sync `c=1000` | Throughput; P50 | `28.1 VMs/s`; `10.27 s` | **`56.2 VMs/s`**; `5.30 s` | **`2.00×`** throughput |
+| Async `c=1000` | Ready P99 | `10.04 s` | **`4.04 s`** | **`2.49×`** faster readiness at P99 |
 
 <a id="v093-live-kvm"></a>
 

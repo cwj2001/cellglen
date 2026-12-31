@@ -1,19 +1,19 @@
 ---
 layout: home
 title: CellGlen documentation
-description: Deploy, operate, and integrate CellGlen v0.9.3 Firecracker sandboxes on Linux.
+description: Deploy, operate, and integrate CellGlen v0.9.4 Firecracker sandboxes on Linux.
 ---
 
 <CellGlenHome />
 
 <div class="cg-directory">
 
-## New in v0.9.3
+## New in v0.9.4
 
-- [Single-sandbox `runtimeCPU` custody isolation & storage hardening](operations/upgrades.md#upgrading-from-v0-9-2-to-v0-9-3) preventing node-wide lockouts, closing S3 Checkpoint GC `archives/`/`specs/` races, and adding `16`-slot parallel `vmm-helper` orphan sweeping (`3.15×–3.67×` faster).
-- [High-density `MemBackendHybrid` & S3 batch volume deletes](operations/benchmarks.md#v093-live-kvm) cutting `64`-VM total host PSS by `55.8%` (`1.20 GiB` saved) and reducing `256 MiB` S3 volume teardown RPCs by `200×+` (`5` requests, `441.7 ms`).
-- [Kubernetes/Helm & Day-2 observability closure](operations/observability.md) resolving `readOnlyRootFilesystem` `EROFS` and read-only PostgreSQL gateway crashes, adding controller read-only metrics tokens, Helm `node-agent` mTLS `ServiceMonitor`, and webhook auth/CA support.
-- [Verified `v0.9.3` 9-track heavy regression & chaos benchmarks](operations/benchmarks.md#v093-live-kvm) across `>5,000` real microVMs with `0` regressions vs. `v0.9.1`/`v0.9.2`, including `Sync c=1000` P50 `-26.7%`, `134/134` live kernel `cgroup v2` tests, `systemd 252` fault drills, and `2.5×` RAM OOM survival.
+- [Faster Sync `201` cold restores](operations/benchmarks.md#v094-live-kvm) with up to `2.41×` the previous throughput and `100%` admission (`3,920/3,920` VMs) in the two-node live KVM `T7` burst qualification.
+- [Tier-2 credential substitution](reference/api.md#tier-2-placeholder-substitutions) supports multiple placeholders in headers, query strings, paths, and structured bodies without exposing raw credentials to the guest.
+- [Live credential rotation](guides/credentials.md#select-credentials-with-placeholders) preserves the sandbox CA, and sealed substitutions survive pause or hibernate and resume.
+- [Upgrading from v0.9.3 to v0.9.4](https://github.com/cwj2001/cellglen/blob/v0.9.4/CHANGELOG.md#upgrading-from-v093-to-v094) requires no database migration or guest `envd` wire changes. Upgrade node agents before controllers to enable Tier-2 substitutions.
 
 ## Documentation directory
 
