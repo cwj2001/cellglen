@@ -1,18 +1,18 @@
 ---
 layout: home
 title: CellGlen documentation
-description: Deploy, operate, and integrate CellGlen v0.9.6 Firecracker sandboxes on Linux.
+description: Deploy, operate, and integrate CellGlen v0.9.7 Firecracker sandboxes on Linux.
 ---
 
 <CellGlenHome />
 
 <div class="cg-directory">
 
-## New in v0.9.6
+## New in v0.9.7
 
-- [Controller PostgreSQL pool sizing](reference/configuration.md) and background idempotency cleanup reduce work on the sandbox create path.
-- [Two-node live KVM results](operations/benchmarks.md#v096-live-kvm): `3,970/3,970` admitted sandboxes created and verified absent; networked rolling creates sustained `72.08 VMs/s` with an `86.33%` warm-pool hit rate.
-- [Runtime observability](operations/observability.md) adds PostgreSQL pool and SQLite batch metrics, UFFD prefill counts, and sampled placement diagnostics.
+- [Local warm standby](reference/configuration.md#local-warm-standby-pool) is opt-in for eligible air-gapped `base-vsock` creates. Paused VMs get sandbox identity only on claim.
+- [Two-node live KVM results](operations/benchmarks.md#v097-live-kvm): warm serial Ready P50 fell from `135.63 ms` to `79.66 ms`; `235/235` sandboxes were created and verified absent.
+- [Standby observability](operations/observability.md#local-standby-pool-metrics) adds per-node pool, claim, eviction, and refill metrics, plus a create phase trace for standby claims.
 
 ## Documentation directory
 

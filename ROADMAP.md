@@ -8,6 +8,7 @@
 <a id="v010-current-release"></a>
 <a id="v020-next"></a>
 
+<a id="v097-current-release"></a>
 <a id="v096-current-release"></a>
 <a id="v095-current-release"></a>
 <a id="v094-current-release"></a>
@@ -20,6 +21,14 @@
 <a id="v080-current-release"></a>
 <a id="v071-current-release"></a>
 <a id="v070-current-release"></a>
+
+## v0.9.7 — Shipped (2026-12-31): Paused File/Hybrid `base-vsock` Anonymous Warm Standby MVP
+
+- **Opt-in warm starts:** Keep a bounded pool of paused, air-gapped template VMs without assigning sandbox identity or credentials before claim.
+- **Foreground work first:** Reserve resources atomically on claim, evict standbys under pressure, and use cold starts for ineligible requests or when no standby is available.
+- **Live KVM qualification:** Warm serial Ready P50 was `41.3%` lower than cold, with stateful pause/resume and in-place rewind parity.
+
+See the [release notes](CHANGELOG.md#097---2026-12-31), [project status and limits](docs/reference/limits.md), and [live KVM results](docs/operations/benchmarks.md#v097-live-kvm).
 
 ## v0.9.6 — Shipped (2026-12-31): Lean Bare-Metal Wave A
 
@@ -114,17 +123,11 @@ See the [release notes](CHANGELOG.md#070---2026-12-22), [project status and limi
 
 CellGlen remains a microVM infrastructure layer. Calling platforms own tenant accounts, scoped tenant API keys, quotas, and billing, using CellGlen's metering and audit events.
 
-## v0.9.7 — Planned: Paused File/Hybrid `base-vsock` Anonymous Warm Standby MVP
-
-- Keep a bounded pool of paused, File/Hybrid-backed VMs from resident, pristine, air-gapped `base-vsock` templates. Assign no tenant identity or credentials before claim.
-- Bind tenant identity and policy only on claim. Fall back to a regular cold create when no eligible standby is available.
-- Qualify claim latency, idle resource use, and cleanup on live KVM before broadening template or network support.
-
 <a id="v10-production-scale"></a>
 
 ## v1.0.0 — Longer-Term Horizon: Rolling-Upgrade & Production Freeze
 
-`v1.0.0` is intentionally not scheduled immediately after `v0.9.6`. CellGlen will remain in the `v0.9.x` line through additional stability, throughput, operational-hardening, and production-soak iterations before committing to a long-term API and persisted-format freeze.
+`v1.0.0` is not scheduled. Further `v0.9.x` releases will focus on stability, throughput, and sustained production testing before APIs and persisted formats are frozen.
 
 - Qualify mixed-version rolling upgrades and publish a formal version support policy.
 - Freeze production APIs, persisted formats and operational defaults only after sustained multi-release stability, large-fleet endurance, failure recovery and rollback qualification.

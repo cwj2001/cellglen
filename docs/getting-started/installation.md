@@ -30,10 +30,10 @@ sudo dnf install -y ca-certificates curl e2fsprogs iproute jq nftables podman
 
 ## 1. Install the release archive
 
-Download, verify, preview, and install `v0.9.6` from a fresh directory:
+Download, verify, preview, and install `v0.9.7` from a fresh directory:
 
 ```sh
-VERSION=v0.9.6
+VERSION=v0.9.7
 RELEASE="https://github.com/cwj2001/cellglen/releases/download/$VERSION"
 PACKAGE="cellglen-$VERSION-linux-amd64"
 curl -fsSLO "$RELEASE/$PACKAGE.tar.gz" &&
@@ -142,7 +142,7 @@ Requires `x86_64` Linux, **Go 1.26+**, and a C compiler (CGO-enabled SQLite). Ho
 <summary>Clone, build release archive, install, and inspect version metadata</summary>
 
 ```sh
-git clone --branch v0.9.6 --depth 1 https://github.com/cwj2001/cellglen.git &&
+git clone --branch v0.9.7 --depth 1 https://github.com/cwj2001/cellglen.git &&
 cd cellglen &&
 OUT_DIR="$(mktemp -d)" &&
 bash scripts/build-release.sh --version local --out-dir "$OUT_DIR/release" &&

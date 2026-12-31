@@ -192,6 +192,23 @@ The controller learns and pins the incarnation of an initialized node; you do no
 - **Forwarding cap**: excess calls receive `503` before guest contact (no queueing or implicit replay); note that the guest application itself can return `503` after handling a request. Slots stay held until the upstream response body closes (including duplex streams); restarting the node resets the transient count without altering VM lifetimes ([forwarding budget](../guides/application-http.md#error-codes-forwarding-budget-and-stream-revocation)).
 - **Stream lifetime**: established streams follow committed `endAt` (`CLOCK_REALTIME` `timerfd`) and close on expiry, delete, capture, refresh, suspend, ambiguous lease commits, or shutdown. Confirmed extensions re-arm active stream timers; revoked streams stay closed, and closing a stream does not release sandbox resources or terminate the guest process ([lease extension rules](../concepts/lifecycle.md#lease-extension-rules)).
 
+### Local warm standby pool
+
+`nodeagent.Config.standbyPool` is optional and disabled by default. Restart the node agent for any change, including enable or disable; live configuration reload does not apply it. Helm passes this object through as `nodeAgent.extraConfig.standbyPool`.
+
+| Field | Meaning |
+| --- | --- |
+| `enabled` | Defaults to `false`. Set to `true` to start filling the pool. |
+| `maxTotalStandbys` | Required when enabled. Caps local standby count (`1..32767`). |
+| `maxMemoryBytes` | Required when enabled. Positive cap on total configured guest memory for standbys, in bytes. |
+| `idleTTLSeconds` | Required when enabled. Positive maximum standby idle time in seconds, representable as a duration. |
+| `templates[].templateId` | Unique valid template ID. An enabled pool needs at least one entry. A configured template must be resident and eligible before it can fill. |
+| `templates[].targetCount` | Positive refill target for the template. The sum must not exceed `maxTotalStandbys`. |
+
+The supported scope is fresh, air-gapped creates using resident, pristine `base-vsock` template artifacts on the `file` or `hybrid` memory backend. The request must match the pinned template generation and its vCPU, memory, and disk sizing. Deterministic creates, attached volumes or shared directories, non-`none` storage mode, and a network connection limit make a request ineligible. Standbys are paused and have no sandbox identity or credentials until claim; the pool does not accelerate resume, rewind, or checkpoint restore requests.
+
+Pool targets are not reservations. Foreground admission can preempt background fills, and the node can retire idle standbys to release memory, disk, inodes, or slots. Balloon reclaim and tiered demotion coordinate with standby eviction before reclaiming active workloads. A request without an eligible, reservable standby uses the cold path. Once a standby is reserved, only a proven claim rejection followed by retirement allows a cold retry.
+
 ### Shared role TLS object
 
 - **Files & key hygiene**: `tls` sets `certFile`, `keyFile` (private `0600` file), and `caFile`.

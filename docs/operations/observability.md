@@ -76,6 +76,22 @@ Node resource baselines include zeros: `sandbox_shared_chunk_cache_hit_ratio` (g
 
 For a running sandbox, management `GET /sandboxes/{id}/metrics` and batch `GET /sandboxes/metrics?sandbox_ids=…` (up to 100 requested IDs) return **JSON**, not Prometheus text. The guest `envd` samples `timestamp`, `timestampUnix`, `cpuCount`, `cpuUsedPct`, `memTotal`, `memUsed`, `memCache`, `diskTotal`, and `diskUsed` in the management API representation. These are guest observations, not host cgroup measurements. A non-running sandbox returns an empty sample array on the single-sandbox route.
 
+### Local standby pool metrics
+
+An enabled standby pool exports these families on the node-agent `/metrics` endpoint. Labels use closed sets; none contains a template ID, sandbox ID, native run ID, or error string.
+
+| Family | Type | Label and values |
+| --- | --- | --- |
+| `cellglen_standby_pool` | Gauge | `state`: `filling`, `ready`, `claiming`, `retiring`, `fenced` |
+| `cellglen_standby_claims_total` | Counter | `stage`: `miss`, `claimed`, `transfer`, `rejected`, `failed`, `fenced` |
+| `cellglen_standby_fallbacks_total` | Counter | `stage`: `rejected` only; counts cold launches after proven standby retirement |
+| `cellglen_standby_evictions_total` | Counter | `reason`: eviction reasons below; counts attempts |
+| `cellglen_standby_eviction_duration_seconds_total` | Counter | `reason`: eviction reasons below; cumulative seconds retiring standbys and awaiting resource observations |
+| `cellglen_standby_unrecovered_victims_total` | Counter | `reason`: eviction reasons below; counts victims without confirmed retirement |
+| `cellglen_standby_refill_suppressed_total` | Counter | `reason`: `quiet`, `foreground`, `template`, `capacity`, `pressure`, `prepare` |
+
+Eviction reasons are `memory`, `disk`, `inodes`, `slots`, `balloon`, `demotion`, `ttl`, `stale`, `drain`, `retry`, and `fill`.
+
 ### Egress audit metrics
 
 The egress scrape has no labels. Prefix each suffix below with `sandbox_node_egress_audit_`:
@@ -110,6 +126,7 @@ Without `verbose`, the node and gateway readiness endpoints return `ok` or `not 
 **Phase trace.** Set `"phaseTrace": true` in the controller configuration and add `X-CellGlen-Phase-Trace: 1` to a create, connect, or explicit resume request. The response header `X-CellGlen-Phase-Trace` contains a JSON map of completed `category/phase` timings in **microseconds**. It is a per-request breakdown, not a distributed span tree. A replay may return the original breakdown rather than new timings.
 
 - A synchronous create can report `create/template`, `create/placement`, and `create/node_create` (or `create/node_restore` for a snapshot-backed create). Connect and resume report owner lookup and the lifecycle work they actually perform.
+- On the execution node, a traced create that reserves a standby records `create/standby_claim` for the claim attempt. A create that goes directly to cold provisioning does not record this span.
 - For traced `capacity-v1` creates with `placementP2C` enabled, each controller logs at most one `P2C placement` comparison per second. `winningBranch` identifies the deciding rule. `slots` counts sustainable CPU startup slots; `gateSlotBps` reports occupied instance capacity in basis points and does not affect the pressure score. If a newer hint reports more free slots than the last observed instance limit, the controller omits `gateSlotBps` rather than reporting zero occupancy.
 - When execution shares the controller's recorder (embedded mode), Firecracker startup can add `resources`, `network`, `disk`, `vmm_restore`, `envd_health`, and `app_ready` under `create/` or `restore/`, depending on the path. Nested or repeated work can make the sum exceed wall-clock time.
 - A remote controller request reports controller-side timings, including time spent in the node call; it does not merge the remote worker's phases. Authenticated internal node commands can opt in separately with the same request header and get `X-CellGlen-Phase-Trace-Breakdown`. An async `202` does not contain the later cold-start stages.
