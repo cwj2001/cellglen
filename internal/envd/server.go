@@ -16,11 +16,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -241,14 +243,37 @@ func NewServer(cfg Config) *Server {
 }
 
 func (s *Server) pid1ReapLoop() {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGCHLD)
+	defer signal.Stop(sigCh)
+	s.reapLoop(sigCh, func() bool { return s.procs.reapOrphanedZombies("/proc") })
+}
+
+func (s *Server) reapLoop(sigCh <-chan os.Signal, reap func() bool) {
+	// A failed scan may have consumed the last SIGCHLD. Retry only until
+	// a scan succeeds, even if a normal wake beats the timer.
+	const delay = 200 * time.Millisecond
+	var timer *time.Timer
+	var retry <-chan time.Time
 	for {
+		if reap() {
+			if timer == nil {
+				timer = time.NewTimer(delay)
+				defer timer.Stop()
+			} else {
+				timer.Reset(delay)
+			}
+			retry = timer.C
+		} else if retry != nil {
+			timer.Stop()
+			retry = nil
+		}
 		select {
 		case <-s.reapStop:
 			return
-		case <-ticker.C:
-			s.procs.reapOrphanedZombies()
+		case <-sigCh:
+		case <-s.procs.reapWake:
+		case <-retry:
 		}
 	}
 }

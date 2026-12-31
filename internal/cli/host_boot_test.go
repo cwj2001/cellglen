@@ -176,6 +176,7 @@ net.ipv4.neigh.default.gc_thresh1 = 2314
 net.ipv4.neigh.default.gc_thresh2 = 4628
 net.ipv4.neigh.default.gc_thresh3 = 9256
 net.netfilter.nf_conntrack_max = 1536000
+fs.inotify.max_user_instances = 2048
 `
 	fs.files[procSysctl(neighbor3Sysctl)] = []byte("10240\n")
 	fs.files[procSysctl(conntrackSysctl)] = []byte("1800000\n")
@@ -194,7 +195,7 @@ net.netfilter.nf_conntrack_max = 1536000
 	if got := string(fs.files[hostSysctlConfPath]); got != expected {
 		t.Errorf("unexpected persistent host sysctls:\n%s", got)
 	}
-	for key, want := range map[string]string{hardlinksSysctl: "1", ipForwardSysctl: "1", neighbor1Sysctl: "2314", neighbor2Sysctl: "4628", neighbor3Sysctl: "10240", conntrackSysctl: "1800000"} {
+	for key, want := range map[string]string{hardlinksSysctl: "1", ipForwardSysctl: "1", neighbor1Sysctl: "2314", neighbor2Sysctl: "4628", neighbor3Sysctl: "10240", conntrackSysctl: "1800000", inotifySysctl: "2048"} {
 		if got := strings.TrimSpace(string(fs.files[procSysctl(key)])); got != want {
 			t.Errorf("live %s=%s, want %s", key, got, want)
 		}
@@ -205,5 +206,52 @@ net.netfilter.nf_conntrack_max = 1536000
 	delete(fs.files, procSysctl(conntrackSysctl))
 	if step := apply("applied"); !strings.Contains(step.Detail, "when nf_conntrack is loaded") || string(fs.files[hostSysctlConfPath]) != expected {
 		t.Fatalf("absent conntrack module must not prevent persistence: %+v", step)
+	}
+}
+
+func TestHostSysctlsPreserveHigherInotifyValues(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "deploy")
+	var diag bytes.Buffer
+	if code := Run(t.Context(), []string{"init", "--dir", dir}, nil, io.Discard, &diag); code != 0 {
+		t.Fatalf("init: %s", &diag)
+	}
+	for _, tc := range []struct {
+		name, live, existing, wantLive, wantPersisted string
+	}{
+		{"below floor", "128\n", "fs.inotify.max_user_instances = 1024\n", "2048\n", "2048"},
+		{"higher live", "4096\n", "fs.inotify.max_user_instances = 1024\n", "4096\n", "4096"},
+		{"higher existing", "4096\n", "# fs.inotify.max_user_instances = 65536\n-fs/inotify/max_user_instances = 8192 # tuned\n", "4096\n", "8192"},
+		{"hex existing", "4096\n", "fs.inotify.max_user_instances = 0x2000\n", "4096\n", "8192"},
+		{"hex live", "0x2000\n", "", "0x2000\n", "8192"},
+		{"octal existing", "128\n", "fs.inotify.max_user_instances = 010000\n", "2048\n", "4096"},
+		{"INT_MAX", "128\n", "fs.inotify.max_user_instances = 2147483647\n", "2048\n", "2147483647"},
+		{"overflow existing", "4096\n", "fs.inotify.max_user_instances = 2147483648\n", "4096\n", "4096"},
+		{"overflow live", "2147483648\n", "fs.inotify.max_user_instances = 8192\n", "2147483648\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, fs := newFakeHostEnv(t, dir, 0)
+			env.sysctlConfPath = filepath.Join(t.TempDir(), "99-cellglen.conf")
+			fs.files[env.sysctlConfPath] = []byte(tc.existing)
+			fs.metas[env.sysctlConfPath] = fileMeta{Exists: true, IsReg: true, Mode: 0644, Nlink: 1}
+			livePath := procSysctl(inotifySysctl)
+			fs.files[livePath] = []byte(tc.live)
+			var res hostSetupResult
+			code, exit := installHostSysctls(env, 1, &res)
+			if tc.wantPersisted == "" {
+				if code != "sysctl_apply_failed" || exit == 0 || string(fs.files[env.sysctlConfPath]) != tc.existing || string(fs.files[livePath]) != tc.wantLive {
+					t.Fatalf("invalid live inotify must fail before writing: code=%s exit=%d steps=%+v", code, exit, res.Steps)
+				}
+				return
+			}
+			if code != "" || exit != 0 {
+				t.Fatalf("install sysctls: code=%s exit=%d steps=%+v", code, exit, res.Steps)
+			}
+			if got := string(fs.files[livePath]); got != tc.wantLive {
+				t.Errorf("live inotify = %q, want %q", got, tc.wantLive)
+			}
+			if got := string(fs.files[env.sysctlConfPath]); !strings.Contains(got, "\nfs.inotify.max_user_instances = "+tc.wantPersisted+"\n") {
+				t.Errorf("persistent inotify should be %s:\n%s", tc.wantPersisted, got)
+			}
+		})
 	}
 }

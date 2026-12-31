@@ -15,6 +15,9 @@ func (a *Agent) checkpointTargetAllows(q command) (bool, error) {
 	if q.Create == nil {
 		return false, errors.New("checkpoint target request missing")
 	}
+	if imports := a.journal.importsMayExist; imports != nil && !imports.Load() {
+		return true, nil
+	}
 	var encoded []byte
 	var artifactID string
 	if q.Operation == "restore" {

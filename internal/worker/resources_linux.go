@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,7 +16,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type processCounters struct{ start, user, system, guest uint64 }
+type processCounters struct {
+	start, user, system, guest uint64
+	claimCPU                   int64
+}
 type cpuDomain struct {
 	path                 string
 	quota                int64
@@ -468,7 +472,7 @@ func parseProcessCounters(b []byte) (processCounters, error) {
 		}
 		*field.dst = v
 	}
-	if c.start == 0 || c.user > ^uint64(0)-c.system || c.guest > c.user+c.system {
+	if c.start == 0 || c.user > ^uint64(0)-c.system {
 		return c, errors.New("inconsistent native guest CPU counters")
 	}
 	return c, nil
@@ -602,6 +606,7 @@ func (r *linuxResourceReader) readStartingCounters(frame *resourceFrame, runs ma
 		if run.runtimeCPU != nil && !cached {
 			r.rememberMembership(sid, run, now)
 		}
+		c.claimCPU = run.claimCPU
 		counters[sid] = c
 	}
 	return counters
@@ -687,29 +692,34 @@ func cpuHeadroom(frame resourceFrame, current, previous *linuxSnapshot, physical
 		frame.err = errors.New("CPU observation interval/counters reset or stale")
 		return frame
 	}
-	var guestTicks uint64
+	var creditTicks uint64
 	for sid, c := range current.runs {
 		old, ok := previous.runs[sid]
-		if !ok {
+		if !ok || c.claimCPU <= 0 {
 			continue
 		}
-		if c.start != old.start || c.user < old.user || c.system < old.system || c.guest < old.guest || c.user-old.user > ^uint64(0)-(c.system-old.system) || c.guest-old.guest > (c.user-old.user)+(c.system-old.system) {
+		if c.start != old.start || c.user < old.user || c.system < old.system || c.user-old.user > ^uint64(0)-(c.system-old.system) {
 			frame.guestCreditReason = "invalid starting guest counters; no guest credit"
 			continue
 		}
-		delta := c.guest - old.guest
-		if delta > ^uint64(0)-guestTicks {
+		// utime already includes guest time. Credit VMM work only up to the
+		// claim's whole USER_HZ ticks; any burst remains background load.
+		procTicks := (c.user - old.user) + (c.system - old.system)
+		hi, lo := bits.Mul64(uint64(c.claimCPU), uint64(elapsed))
+		reservedTicks, _ := bits.Div64(hi, lo, 10_000_000*1000)
+		credit := min(procTicks, reservedTicks)
+		if credit > ^uint64(0)-creditTicks {
 			frame.err = errors.New("starting guest CPU counters overflow")
 			return frame
 		}
-		guestTicks += delta
+		creditTicks += credit
 	}
 	hostTicks := current.busy - previous.busy
 	if hostTicks > (^uint64(0)-uint64(elapsed)+1)/(10_000_000*1000) {
 		frame.err = errors.New("host CPU counter delta overflow")
 		return frame
 	}
-	maxGuestTicks := hostTicks
+	maxCreditTicks := hostTicks
 	for j, d := range current.domains {
 		old := previous.domains[j]
 		if d.path != old.path || d.quota != old.quota || d.excludeStartingGuest != old.excludeStartingGuest || d.usage < old.usage {
@@ -722,29 +732,27 @@ func cpuHeadroom(frame resourceFrame, current, previous *linuxSnapshot, physical
 			return frame
 		}
 		if !d.excludeStartingGuest {
-			maxGuestTicks = min(maxGuestTicks, delta/10_000)
+			maxCreditTicks = min(maxCreditTicks, delta/10_000)
 		}
 	}
-	if guestTicks > maxGuestTicks {
+	if creditTicks > maxCreditTicks {
 		// The sources can straddle a tick. Reject the entire credit even if
 		// Finish removes a run before publication; keep the sampler's baseline.
-		guestTicks = 0
+		creditTicks = 0
 		frame.guestCreditReason = "guest credit exceeds observed busy work"
 		frame.current = nil
 	}
-	// busy includes starting guest actual CPU; replace only validated guest time with
-	// the independently reserved full maximum forecast. VMM host time stays busy.
-	hostRate := ((hostTicks-guestTicks)*10_000_000*1000 + uint64(elapsed) - 1) / uint64(elapsed)
+	hostRate := ((hostTicks-creditTicks)*10_000_000*1000 + uint64(elapsed) - 1) / uint64(elapsed)
 	if hostRate > (1<<63)-1 {
 		frame.err = errors.New("host CPU rate overflow")
 		return frame
 	}
 	frame.freeCPU = physicalCapacity - int64(hostRate)
-	guestUS := guestTicks * 10_000
+	creditUS := creditTicks * 10_000
 	for j, d := range current.domains {
 		delta := d.usage - previous.domains[j].usage
 		if !d.excludeStartingGuest {
-			delta -= guestUS
+			delta -= creditUS
 		}
 		rate := (delta*1_000_000 + uint64(elapsed) - 1) / uint64(elapsed)
 		if rate > (1<<63)-1 {

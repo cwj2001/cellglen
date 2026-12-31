@@ -6,15 +6,176 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/checkpointstore"
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/nodeagent/checkpointtest"
 	"github.com/cwj2001/cellglen/internal/worker"
 )
+
+func requireCheckpointTarget(t *testing.T, a *Agent, q command, want bool) {
+	t.Helper()
+	if allowed, err := a.checkpointTargetAllows(q); err != nil || allowed != want {
+		t.Fatalf("checkpoint target allowed = %v, err = %v; want %v without error", allowed, err, want)
+	}
+}
+
+func TestCheckpointTargetSkipsSQLOnlyForKnownEmptyJournal(t *testing.T) {
+	j := newCacheJournal(t)
+	checks := (&Agent{journal: j}).admissionChecksLocked()
+	q := command{Operation: "create", Create: &CreateRequest{ID: "target"}}
+
+	// Any SQL on the admission reader must fail, even an empty-table lookup.
+	mustOK(t, j.reader().Close())
+	requireCheckpointTarget(t, checks, q, true)
+	if allowed, err := checks.checkpointTargetAllows(command{}); allowed || err == nil {
+		t.Fatalf("empty journal skipped request validation: %v, %v", allowed, err)
+	}
+
+	checks.journal.importsMayExist = nil
+	if allowed, err := checks.checkpointTargetAllows(q); allowed || err == nil {
+		t.Fatalf("unknown import authority bypassed the failed SQL lookup: %v, %v", allowed, err)
+	}
+}
+
+func checkpointTargetRecord() checkpointImport {
+	return checkpointImport{
+		ID: "artifact", TargetSID: "target",
+		RestoreRequest: CreateRequest{ID: "target", OperationID: "checkpoint-restore"},
+		Spec: checkpointstore.ForkSpec{
+			SourceID: "source", Origin: core.ExecutionOwner{NodeID: "node", Incarnation: "inc", Generation: 1},
+			AccessToken: strings.Repeat("b", 32), StorageMode: "none", TemplateID: "template",
+			Runtime: checkpointstore.RuntimeIdentity{
+				Architecture: "amd64", Format: "firecracker.checkpoint/2",
+				EngineSHA256: strings.Repeat("1", 64), FirmwareSHA256: strings.Repeat("2", 64), EnvdSHA256: strings.Repeat("3", 64),
+				CPUCount: 1, MemoryMB: 128, DiskSizeMB: 1024, RAMBytes: 128 << 20,
+			},
+		},
+	}
+}
+
+func TestCheckpointTargetReadsCommittedImportsOnWAL(t *testing.T) {
+	cfg := Config{StateDir: filepath.Join(t.TempDir(), "journal")}
+	j, err := openJournal(cfg, "pool")
+	mustOK(t, err)
+	t.Cleanup(func() {
+		if !j.cacheClosed {
+			j.close()
+		}
+	})
+	checks := (&Agent{journal: j}).admissionChecksLocked()
+
+	record := checkpointTargetRecord()
+	q := command{Operation: "create", Create: &record.RestoreRequest}
+	tx, err := j.db.Begin()
+	mustOK(t, err)
+	defer tx.Rollback()
+	_, err = tx.Exec("INSERT INTO checkpoint_imports VALUES(?,?,'digest','accepted',?)", record.ID, record.TargetSID, fixtureJSON(t, record))
+	mustOK(t, err)
+	if !j.importsMayExist.Load() {
+		t.Fatal("import write did not latch before commit")
+	}
+
+	// The writer holds its only connection, and its new reservation is not yet
+	// visible. The pre-existing admission view must consult the committed WAL.
+	done := make(chan error, 1)
+	go func() {
+		allowed, err := checks.checkpointTargetAllows(q)
+		if err == nil && !allowed {
+			err = errors.New("uncommitted import reserved the target")
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		mustOK(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("checkpoint target lookup waited for the writer")
+	}
+	mustOK(t, tx.Commit())
+	requireCheckpointTarget(t, checks, q, false)
+
+	mustOK(t, j.close())
+	reopened, err := openJournal(cfg, "pool")
+	mustOK(t, err)
+	t.Cleanup(func() { reopened.close() })
+	checks = (&Agent{journal: reopened}).admissionChecksLocked()
+	requireCheckpointTarget(t, checks, q, false)
+	requireCheckpointTarget(t, checks, record.restoreCommand(), true)
+	wrongRestore := record.restoreCommand()
+	wrongRestore.Create.TimeoutSeconds++
+	requireCheckpointTarget(t, checks, wrongRestore, false)
+}
+
+func TestCheckpointImportsLatchSurvivesRollbackAndGC(t *testing.T) {
+	j := newCacheJournal(t)
+	a := &Agent{journal: j}
+	checks := a.admissionChecksLocked()
+	record := checkpointTargetRecord()
+	q := command{Operation: "create", Create: &record.RestoreRequest}
+	const insert = "INSERT INTO checkpoint_imports VALUES(?,?,'digest','cancelled',?)"
+	payload := fixtureJSON(t, record)
+
+	tx, err := j.db.Begin()
+	mustOK(t, err)
+	defer tx.Rollback()
+	_, err = tx.Exec(insert, record.ID, record.TargetSID, payload)
+	mustOK(t, err)
+	mustOK(t, tx.Rollback())
+	if !j.importsMayExist.Load() {
+		t.Fatal("rollback cleared the import latch")
+	}
+	requireCheckpointTarget(t, checks, q, true)
+
+	_, err = j.db.Exec(insert, record.ID, record.TargetSID, payload)
+	mustOK(t, err)
+	_, err = j.db.Exec("INSERT INTO bindings(id,kind,payload,phase) VALUES(?,'snapshot','{}','removed')", record.ID)
+	mustOK(t, err)
+	requireCheckpointTarget(t, checks, q, false)
+	prune, err := j.db.Begin()
+	mustOK(t, err)
+	defer prune.Rollback()
+	_, pruned, err := a.pruneOneTerminalTx(prune, terminalCandidate{id: record.ID, kind: "snapshot"})
+	mustOK(t, err)
+	if !pruned {
+		t.Fatal("terminal import was not eligible for GC")
+	}
+	mustOK(t, prune.Commit())
+	requireCheckpointTarget(t, checks, q, true)
+
+	mustOK(t, j.reader().Close())
+	if allowed, err := checks.checkpointTargetAllows(q); allowed || err == nil {
+		t.Fatalf("GC re-enabled the import SQL bypass: %v, %v", allowed, err)
+	}
+}
+
+func TestCheckpointCacheResetDisablesImportSQLBypass(t *testing.T) {
+	for _, step := range []string{"reset", "reconnect"} {
+		t.Run(step, func(t *testing.T) {
+			j := newCacheJournal(t)
+			checks := (&Agent{journal: j}).admissionChecksLocked()
+			if step == "reset" {
+				j.cacheMu.Lock()
+				j.resetInstanceCache()
+				j.cacheMu.Unlock()
+			} else {
+				j.db.SetMaxIdleConns(0)
+				j.db.SetMaxIdleConns(1)
+				mustOK(t, j.db.Ping())
+			}
+			mustOK(t, j.reader().Close())
+			q := command{Operation: "create", Create: &CreateRequest{ID: "target"}}
+			if allowed, err := checks.checkpointTargetAllows(q); allowed || err == nil {
+				t.Fatalf("%s bypassed the failed SQL lookup: %v, %v", step, allowed, err)
+			}
+		})
+	}
+}
 
 func TestCheckpointTemplatePinRefusal(t *testing.T) {
 	generic := errors.New("internal pin error")

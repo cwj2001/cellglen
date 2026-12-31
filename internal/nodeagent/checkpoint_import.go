@@ -627,6 +627,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		if encodeErr != nil {
 			return pendingCheckpointTarget(a, request.ID)
 		}
+		a.journal.latchCheckpointImports()
 		updated, updateErr := a.journal.db.Exec("UPDATE checkpoint_imports SET payload=? WHERE id=? AND digest=? AND phase='accepted'", encoded, artifactID, operationDigest)
 		if updateErr != nil {
 			return pendingCheckpointTarget(a, request.ID)
@@ -668,6 +669,7 @@ func (a *Agent) restoreCheckpointOperation(ctx context.Context, q command, backe
 		releaseImport()
 		return runImportedRestore(record)
 	}
+	a.journal.latchCheckpointImports()
 	result, e := a.journal.db.Exec("UPDATE checkpoint_imports SET phase='effect' WHERE id=? AND digest=? AND phase='accepted'", artifactID, operationDigest)
 	if e != nil {
 		a.mu.Unlock()
@@ -933,6 +935,7 @@ func (a *Agent) acceptCheckpointImport(ctx context.Context, record checkpointImp
 		return err
 	}
 	encoded, _ := json.Marshal(record)
+	a.journal.latchCheckpointImports()
 	if _, err = tx.Exec("INSERT INTO checkpoint_imports VALUES(?,?,?,'accepted',?)", record.ID, record.TargetSID, digest, encoded); err != nil {
 		return err
 	}
@@ -986,6 +989,7 @@ func (a *Agent) finishCheckpointImport(ctx context.Context, record checkpointImp
 	if record.volumesOnly() {
 		prior = "accepted"
 	}
+	a.journal.latchCheckpointImports()
 	changed, updateErr := tx.Exec("UPDATE checkpoint_imports SET phase='verified' WHERE id=? AND phase IN (?,'verified')", record.ID, prior)
 	if updateErr != nil {
 		return updateErr

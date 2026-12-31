@@ -152,10 +152,14 @@ func TestUnknownNativeImportQueriesSameGraphAcrossRestartWithoutReplay(t *testin
 	receiver.lostImportACK = true
 	receiver.graphMu.Unlock()
 	request := target.request()
+	target.agent.mu.Lock()
+	checks := target.agent.admissionChecksLocked()
+	target.agent.mu.Unlock()
 	accepted, err := target.client.RestoreCheckpoint(context.Background(), receipt, request)
 	if err == nil || accepted.ID != request.ID {
 		t.Fatal("unknown native import reported completed VM")
 	}
+	requireCheckpointTarget(t, checks, command{Operation: "create", Create: &request}, false)
 	receiver.graphMu.Lock()
 	if receiver.imports != 1 || receiver.restores != 0 {
 		receiver.graphMu.Unlock()

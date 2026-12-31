@@ -163,7 +163,11 @@ func (a *Agent) waitAdmissionLocked(ctx context.Context, q command) string {
 func (a *Agent) admissionChecksLocked() *Agent {
 	checks := &Agent{
 		cfg: a.cfg, engine: a.engine, directPeer: a.directPeer, storageBindings: a.storageBindings,
-		journal: &journal{db: a.journal.reader(), incarnation: a.Incarnation()},
+		journal: &journal{
+			db:              a.journal.reader(),
+			incarnation:     a.Incarnation(),
+			importsMayExist: a.journal.importsMayExist,
+		},
 	}
 	checks.catalogSnap.Store(a.catalogSnap.Load())
 	return checks

@@ -286,6 +286,7 @@ func (p *managedProcess) sendSignal(sig syscall.Signal) error {
 type processManager struct {
 	mu        sync.RWMutex
 	spawnMu   sync.RWMutex
+	reapWake  chan struct{}
 	byPID     map[uint32]*managedProcess
 	byTag     map[string]*managedProcess
 	cgroups   *cgroupManager
@@ -294,9 +295,10 @@ type processManager struct {
 
 func newProcessManager(cg *cgroupManager) *processManager {
 	return &processManager{
-		byPID:   make(map[uint32]*managedProcess),
-		byTag:   make(map[string]*managedProcess),
-		cgroups: cg,
+		reapWake: make(chan struct{}, 1),
+		byPID:    make(map[uint32]*managedProcess),
+		byTag:    make(map[string]*managedProcess),
+		cgroups:  cg,
 	}
 }
 
@@ -349,6 +351,13 @@ func (pm *processManager) remove(p *managedProcess) {
 		}
 	}
 	pm.mu.Unlock()
+
+	// A PID reused after cmd.Wait but before pipe drain completed could
+	// have been skipped as managed on its only SIGCHLD.
+	select {
+	case pm.reapWake <- struct{}{}:
+	default:
+	}
 }
 
 func (pm *processManager) shutdownAll() {
@@ -369,24 +378,36 @@ func (pm *processManager) shutdownAll() {
 // reapOrphanedZombies reaps untracked orphaned grandchildren when envd runs as PID 1.
 // Acquires spawnMu exclusively so a newly started child cannot be reaped before
 // startProcess inserts its PID into byPID.
-func (pm *processManager) reapOrphanedZombies() {
-	if os.Getpid() != 1 {
-		return
+func (pm *processManager) reapOrphanedZombies(procRoot string) (needsRetry bool) {
+	// Signals coalesce. Scan to quiescence, but bound retries if procfs
+	// stays unreadable or the guest is continuously spawning children.
+	for range 8 {
+		var reaped, waitRetry bool
+		scanRetry := pm.reapOrphanedZombiesIn(procRoot, func(pid int) {
+			n, err := unix.Wait4(pid, nil, unix.WNOHANG, nil)
+			if n > 0 {
+				reaped = true
+			} else if err != nil && err != unix.ECHILD && err != unix.ESRCH {
+				waitRetry = true
+			}
+		})
+		needsRetry = scanRetry || waitRetry
+		if !reaped && !needsRetry {
+			return false
+		}
 	}
-	pm.reapOrphanedZombiesIn("/proc", func(pid int) {
-		var ws unix.WaitStatus
-		_, _ = unix.Wait4(pid, &ws, unix.WNOHANG, nil)
-	})
+	return needsRetry
 }
 
-func (pm *processManager) reapOrphanedZombiesIn(procRoot string, reapFn func(int)) {
+func (pm *processManager) reapOrphanedZombiesIn(procRoot string, reapFn func(int)) (retry bool) {
 	pm.spawnMu.Lock()
 	defer pm.spawnMu.Unlock()
 
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
-		return
+		return true
 	}
+	parent := strconv.Itoa(os.Getpid())
 	for _, e := range entries {
 		pidNum, ok := parseUint32Strict(e.Name())
 		if !ok || pidNum <= 1 {
@@ -400,18 +421,27 @@ func (pm *processManager) reapOrphanedZombiesIn(procRoot string, reapFn func(int
 		}
 		raw, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "stat"))
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ESRCH) {
+				retry = true
+			}
 			continue
 		}
-		s := string(raw)
-		idx := strings.LastIndexByte(s, ')')
-		if idx < 0 || idx+2 >= len(s) {
+		idx := bytes.LastIndexByte(raw, ')')
+		if idx < 0 || idx+2 >= len(raw) {
+			retry = true
 			continue
 		}
-		fields := strings.Fields(s[idx+2:])
-		if len(fields) >= 2 && fields[0] == "Z" && fields[1] == "1" {
+		if raw[idx+2] != 'Z' {
+			continue
+		}
+		fields := strings.Fields(string(raw[idx+2:]))
+		if len(fields) < 2 {
+			retry = true
+		} else if fields[1] == parent {
 			reapFn(int(pidNum))
 		}
 	}
+	return retry
 }
 
 func buildProcessEnv(cfg *ProcessConfig, u UserInfo, defaults map[string]string, isPTY bool) []string {
@@ -672,6 +702,20 @@ type startProcessOpts struct {
 	ownPgrpCancel bool
 }
 
+// Post-start migration through cgroup.procs does not enforce pids.max.
+// Retry only for unsupported placement on an unprotected host.
+func (c *cgroupManager) allowCgroupFallback(err error) bool {
+	var errno syscall.Errno
+	if c.protected.Load() || !errors.As(err, &errno) {
+		return false
+	}
+	switch errno {
+	case unix.ENOSYS, unix.EINVAL, unix.EPERM, unix.EACCES, unix.EOPNOTSUPP, unix.ENOENT, unix.EBADF:
+		return true
+	}
+	return false
+}
+
 func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, *eventSubscriber, error) {
 	req := opts.req
 	if req == nil || req.Process == nil || req.Process.Cmd == "" {
@@ -733,7 +777,13 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 		if isPTY {
 			kind = cgroupPTY
 		}
-		cgFD, cgDir, cgCleanup = pm.cgroups.openCgroupFD(kind)
+		cgFD, cgDir, cgCleanup, err = pm.cgroups.openCgroupFD(kind)
+		if err != nil {
+			if opts.procCancel != nil {
+				opts.procCancel()
+			}
+			return nil, nil, newConnectError(connectInternal, "failed to open workload cgroup")
+		}
 		if cgFD >= 0 {
 			sysAttr.UseCgroupFD = true
 			sysAttr.CgroupFD = cgFD
@@ -865,9 +915,7 @@ func (pm *processManager) startProcess(opts startProcessOpts) (*managedProcess, 
 
 	cmd := buildCmd(sysAttr.UseCgroupFD)
 	if err := cmd.Start(); err != nil {
-		// Retry with a fresh *exec.Cmd without CLONE_INTO_CGROUP if the kernel
-		// rejected UseCgroupFD (Go's exec.Cmd cannot be started twice).
-		if sysAttr.UseCgroupFD {
+		if sysAttr.UseCgroupFD && pm.cgroups.allowCgroupFallback(err) {
 			cmd = buildCmd(false)
 			err = cmd.Start()
 			if err == nil && cgDir != "" && cmd.Process != nil {

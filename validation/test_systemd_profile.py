@@ -60,10 +60,26 @@ class SystemdProfile(unittest.TestCase):
 
     def test_every_required_option_is_required_before_output(self):
         for key in self.values:
-            with self.subTest(option=key):
-                values = dict(self.values)
-                del values[key]
-                self.rejected(self.invoke(values))
+            values = dict(self.values)
+            del values[key]
+            for extra in ((), ("--role", "builder")):
+                with self.subTest(option=key, extra=extra):
+                    self.rejected(self.invoke(values, extra=extra))
+
+    def test_malformed_role_never_publishes(self):
+        for extra, error in (
+            (("--role",), "invalid_arguments"),
+            (("--role", "--bad"), "invalid_arguments"),
+            (("--role", "all", "--role=builder"), "invalid_arguments"),
+            (("--role=",), "invalid_role"),
+            (("--role=Builder",), "invalid_role"),
+            (("--role", "private-value"), "invalid_role"),
+        ):
+            with self.subTest(extra=extra):
+                result = self.invoke(extra=extra)
+                self.rejected(result)
+                self.assertEqual(json.loads(result.stdout)["error"], error)
+                self.assertNotIn("private-value", result.stdout)
 
     def test_invalid_numeric_policy_never_publishes(self):
         cases = {
@@ -116,12 +132,48 @@ class SystemdProfile(unittest.TestCase):
     def test_missing_material_is_not_required_and_publication_is_private(self):
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {"version": 1, "ok": True, "units": 3})
+        self.assertEqual(result.stdout, '{"version":1,"ok":true,"units":3}\n')
         self.assertEqual(stat.S_IMODE(self.output.stat().st_mode), 0o700)
         self.assertEqual(sorted(p.name for p in self.output.iterdir()),
                          sorted("cellglen-" + role + ".service" for role in ROLES))
         for path in self.output.iterdir():
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_explicit_all_matches_default(self):
+        default = self.invoke()
+        explicit_output = self.root / "explicit-all"
+        explicit = self.invoke(dict(self.values, **{"--output-dir": str(explicit_output)}),
+                               extra=("--role", "all"))
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual(explicit.stdout, default.stdout)
+        self.assertEqual({path.name: path.read_bytes() for path in explicit_output.iterdir()},
+                         {path.name: path.read_bytes() for path in self.output.iterdir()})
+
+    def test_builder_profile_publishes_only_the_standalone_builder(self):
+        result = self.invoke(dict(self.values, **{
+            "--bin-dir": "/offline bin$%", "--config-dir": "/offline config$%"}),
+            extra=("--role=builder",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '{"version":1,"ok":true,"units":1}\n')
+        path = self.output / "cellglen-builder.service"
+        self.assertEqual(list(self.output.iterdir()), [path])
+        self.assertEqual(stat.S_IMODE(self.output.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        unit = configparser.ConfigParser(interpolation=None)
+        unit.read(path)
+        self.assertEqual(unit["Unit"]["Wants"], "network-online.target cellglen-vmm-helper.service")
+        self.assertEqual(unit["Unit"]["After"], "network-online.target cellglen-vmm-helper.service")
+        self.assertNotIn("Requires", unit["Unit"])
+        service = unit["Service"]
+        self.assertEqual(service["Type"], "exec")
+        self.assertEqual(service["User"], self.values["--uid"])
+        self.assertEqual(service["ExecStart"],
+                         ':"/offline bin$%%/cellglen" "builder" "serve" "-config" '
+                         '"/offline config$%%/builder.json"')
+        self.assertNotIn("ExecReload", service)
+        self.assertEqual(service["OOMPolicy"], "continue")
+        self.assertEqual(service["OOMScoreAdjust"], "-900")
 
     def test_restart_policy_for_all_roles(self):
         for limit, interval, burst, restart in (
@@ -131,19 +183,20 @@ class SystemdProfile(unittest.TestCase):
             ("0003", "300s", "3", "on-failure"),
             ("2147483647", "300s", "2147483647", "on-failure"),
         ):
-            output = self.root / ("policy-" + limit)
-            result = self.invoke(dict(self.values, **{
-                "--start-limit": limit, "--restart-delay-seconds": "0007",
-                "--output-dir": str(output)}))
-            self.assertEqual(result.returncode, 0, result.stderr)
-            for role in ROLES:
-                with self.subTest(limit=limit, role=role):
-                    unit = configparser.ConfigParser(interpolation=None)
-                    unit.read(output / ("cellglen-" + role + ".service"))
-                    self.assertEqual(unit["Unit"]["StartLimitIntervalSec"], interval)
-                    self.assertEqual(unit["Unit"].get("StartLimitBurst"), burst)
-                    self.assertEqual(unit["Service"]["Restart"], restart)
-                    self.assertEqual(unit["Service"]["RestartSec"], "7s")
+            for profile, roles in (("all", ROLES), ("builder", ("builder",))):
+                output = self.root / f"policy-{profile}-{limit}"
+                result = self.invoke(dict(self.values, **{
+                    "--start-limit": limit, "--restart-delay-seconds": "0007",
+                    "--output-dir": str(output)}), extra=("--role", profile))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for role in roles:
+                    with self.subTest(limit=limit, role=role):
+                        unit = configparser.ConfigParser(interpolation=None)
+                        unit.read(output / ("cellglen-" + role + ".service"))
+                        self.assertEqual(unit["Unit"]["StartLimitIntervalSec"], interval)
+                        self.assertEqual(unit["Unit"].get("StartLimitBurst"), burst)
+                        self.assertEqual(unit["Service"]["Restart"], restart)
+                        self.assertEqual(unit["Service"]["RestartSec"], "7s")
 
     def test_every_published_product_unit_has_exec_elevation_restrictions(self):
         result = self.invoke()
@@ -164,22 +217,26 @@ class SystemdProfile(unittest.TestCase):
             self.assertEqual(service['NoNewPrivileges'], 'yes')
             self.assertEqual(service['CapabilityBoundingSet'], '')
 
-    def test_node_unit_permits_exactly_the_vmm_helper_capabilities(self):
-        # The node runs vmm-helper through `sudo -n`; NoNewPrivileges would
-        # make sudo refuse. The bounding set is the exact observed requirement,
-        # never the full capability set, and nothing is ambient.
-        result = self.invoke()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        unit = configparser.ConfigParser(interpolation=None)
-        unit.read(self.output / 'cellglen-node.service')
-        service = unit['Service']
-        self.assertEqual(service['NoNewPrivileges'], 'no')
-        self.assertEqual(sorted(service['CapabilityBoundingSet'].split()), sorted([
-            'CAP_SETUID', 'CAP_SETGID', 'CAP_SYS_ADMIN', 'CAP_NET_ADMIN',
-            'CAP_SYS_RESOURCE', 'CAP_DAC_OVERRIDE', 'CAP_CHOWN', 'CAP_FOWNER',
-            'CAP_KILL', 'CAP_AUDIT_WRITE']))
-        self.assertEqual(service['AmbientCapabilities'], '')
-        self.assertEqual(service['UMask'], '0077')
+    def test_node_and_builder_permit_exactly_the_vmm_helper_capabilities(self):
+        # Both roles can run vmm-helper through `sudo -n`. NoNewPrivileges
+        # would make sudo refuse, but nothing is ambient.
+        for profile, role in (("all", "node"), ("builder", "builder")):
+            with self.subTest(role=role):
+                output = self.root / profile
+                result = self.invoke(dict(self.values, **{"--output-dir": str(output)}),
+                                     extra=("--role", profile))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                unit = configparser.ConfigParser(interpolation=None)
+                unit.read(output / f"cellglen-{role}.service")
+                service = unit["Service"]
+                self.assertEqual(service["NoNewPrivileges"], "no")
+                self.assertCountEqual(service["CapabilityBoundingSet"].split(), [
+                    "CAP_SETUID", "CAP_SETGID", "CAP_SYS_ADMIN", "CAP_NET_ADMIN",
+                    "CAP_SYS_RESOURCE", "CAP_DAC_OVERRIDE", "CAP_CHOWN", "CAP_FOWNER",
+                    "CAP_KILL", "CAP_AUDIT_WRITE"])
+                self.assertEqual(service["AmbientCapabilities"], "")
+                self.assertEqual(service["UMask"], "0077")
+                self.assertEqual(service["KillMode"], "process")
 
     def test_configured_fifo_material_is_never_opened_or_executed(self):
         # Opening these paths would block, not merely fail a permissions check.
@@ -227,13 +284,19 @@ class SystemdProfile(unittest.TestCase):
             for limit in ("0", "000", "3"):
                 with self.subTest(path=suffix, limit=limit):
                     output = self.root / f"parser-{index}-{limit}"
-                    result = self.invoke(dict(self.values, **{
+                    builder_output = output.with_name(f"{output.name}-builder")
+                    values = dict(self.values, **{
                         "--bin-dir": str(binaries), "--config-dir": str(configs),
-                        "--start-limit": limit, "--output-dir": str(output)}))
+                        "--start-limit": limit, "--output-dir": str(output)})
+                    result = self.invoke(values)
                     self.assertEqual(result.returncode, 0, result.stderr)
+                    builder = self.invoke(dict(values, **{"--output-dir": str(builder_output)}),
+                                          extra=("--role", "builder"))
+                    self.assertEqual(builder.returncode, 0, builder.stderr)
                     verified = subprocess.run([
                         SYSTEMD_ANALYZE, "--generators=no", "--man=no", "verify",
-                        *[str(path) for path in sorted(output.iterdir())]],
+                        *[str(path) for path in sorted(output.iterdir())],
+                        str(builder_output / "cellglen-builder.service")],
                         capture_output=True, text=True, timeout=30,
                         env={**os.environ, "LC_ALL": "C", "SYSTEMD_LOG_COLOR": "0"})
                     self.assertEqual(verified.returncode, 0, verified.stderr)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render three local systemd units; never inspect configuration or run a service.
+"""Render local systemd units; never inspect configuration or run a service.
 
 The existing output parent must be owned by the invoking identity or root and
 not writable by other identities. Its ancestors and same-identity writers must
@@ -13,9 +13,10 @@ import stat
 import sys
 
 
-USAGE = """usage: python3 operations/systemd/render.py --uid POSITIVE --bin-dir ABS --config-dir ABS --output-dir NEW_ABS --stop-timeout-seconds N --restart-delay-seconds N --start-limit N
+USAGE = """usage: python3 operations/systemd/render.py --uid POSITIVE --bin-dir ABS --config-dir ABS --output-dir NEW_ABS --stop-timeout-seconds N --restart-delay-seconds N --start-limit N [--role all|builder]
 
-All seven options are required. Use --help alone for this inspection-only help.
+The first seven options are required. Use --help alone for this inspection-only help.
+Role: all (default: controller, node, gateway) or builder (standalone template builder).
 UID: 1..4294967294 excluding systemd's reserved 65535;
 stop timeout: 31..2147483647 seconds; restart delay: 1..2147483647 seconds;
 start limit: 0..2147483647 (0 restarts indefinitely; positive limits count
@@ -28,12 +29,12 @@ Every complete executable path must fit 4095 filesystem bytes, with no path
 component exceeding 255 filesystem bytes. These limits include each binary name.
 Spaces, literal dollar signs and percent signs are supported in both paths.
 The output parent must already exist, be trusted, and not be group/world writable.
-Creates only a new private output directory and three private unit files.
+Creates only a new private output directory and the selected private unit files.
 Does not inspect binaries/configuration, install units, or contact a manager.
 Failure preserves partial output; never reuse or automatically remove it.
 """
 
-OPTIONS = (
+REQUIRED_OPTIONS = (
     "--uid",
     "--bin-dir",
     "--config-dir",
@@ -42,21 +43,22 @@ OPTIONS = (
     "--restart-delay-seconds",
     "--start-limit",
 )
+OPTIONS = (*REQUIRED_OPTIONS, "--role")
 
 BINARY = "cellglen"
 
 # The foreground subcommands (`cellglen serve {controller,node-agent,gateway}`)
 # accept -config and handle SIGTERM and SIGHUP. No operator action flags belong here.
 ROLES = (
-    ("controller", "controller", "controller.json", "process"),
-    ("node", "node-agent", "node.json", "process"),
-    ("gateway", "gateway", "gateway.json", "mixed"),
+    ("controller", ("serve", "controller"), "controller.json", "process"),
+    ("node", ("serve", "node-agent"), "node.json", "process"),
+    ("gateway", ("serve", "gateway"), "gateway.json", "mixed"),
 )
 
-# The node agent runs the root-owned vmm-helper through `sudo -n`, so its unit
-# cannot set NoNewPrivileges. The node process itself still has no effective,
-# permitted or ambient capabilities; the bounding set only caps what sudo and
-# the helper can reach. Each entry is required by an observed helper step:
+# The node agent and builder can run the root-owned vmm-helper through `sudo -n`,
+# so their units cannot set NoNewPrivileges. The service process still has no
+# effective, permitted or ambient capabilities; the bounding set only caps what
+# sudo and the helper can reach. Each entry is required by an observed helper step:
 # SETUID/SETGID (sudo, VMM UID drop), SYS_ADMIN (namespaces, mounts,
 # pivot_root, clone3 cgroup placement), NET_ADMIN (netns, veth, TAP, nft),
 # SYS_RESOURCE (sudo resource limits, VMM rlimits), DAC_OVERRIDE and CHOWN/
@@ -71,7 +73,7 @@ NODE_HELPER_CAPABILITIES = (
 
 
 def privilege_policy(role):
-    if role == "node":
+    if role in ("node", "builder"):
         return ("NoNewPrivileges=no\n"
                 "CapabilityBoundingSet=" + " ".join(NODE_HELPER_CAPABILITIES) + "\n"
                 "AmbientCapabilities=\n")
@@ -131,8 +133,10 @@ def parse_arguments(arguments):
             value = arguments[index]
         values[flag] = value
         index += 1
-    if len(values) != len(OPTIONS):
+    if any(flag not in values for flag in REQUIRED_OPTIONS):
         raise Rejection("missing_arguments")
+    if values.setdefault("--role", "all") not in ("all", "builder"):
+        raise Rejection("invalid_role")
 
     values["--uid"] = decimal(values["--uid"], 1, 4294967294, "invalid_uid")
     if values["--uid"] == "65535":
@@ -180,6 +184,16 @@ def quote_argument(value):
 
 def render_units(values):
     units = {}
+    if values["--role"] == "builder":
+        roles = (("builder", ("builder", "serve"), "builder.json", "process"),)
+        dependencies = ("Wants=network-online.target cellglen-vmm-helper.service\n"
+                        "After=network-online.target cellglen-vmm-helper.service\n")
+        # The standalone builder does not handle SIGHUP.
+        reload_command = ""
+    else:
+        roles = ROLES
+        dependencies = "Wants=network-online.target\nAfter=network-online.target\n"
+        reload_command = "ExecReload=/bin/kill -HUP $MAINPID\n"
     executable = values["--bin-dir"].rstrip("/") + "/" + BINARY
     start_limit = values["--start-limit"]
     if start_limit == "0":
@@ -188,18 +202,16 @@ def render_units(values):
     else:
         start_limits = "StartLimitIntervalSec=300s\nStartLimitBurst=" + start_limit + "\n"
         restart = "on-failure"
-    for role, subcommand, config, kill_mode in ROLES:
+    for role, subcommands, config, kill_mode in roles:
         configuration = values["--config-dir"].rstrip("/") + "/" + config
         # ':' is systemd's native no-environment-expansion prefix, not a shell
         # wrapper. In particular, dollar signs in executable paths stay literal.
         command = ":" + " ".join(quote_argument(arg) for arg in
-                                  (executable, "serve", subcommand, "-config", configuration))
+                                  (executable, *subcommands, "-config", configuration))
         units["cellglen-" + role + ".service"] = (
             "[Unit]\n"
             "Description=Cellglen " + role + "\n"
-            "Wants=network-online.target\n"
-            "After=network-online.target\n"
-            + start_limits +
+            + dependencies + start_limits +
             "CollectMode=inactive\n"
             "\n"
             "[Service]\n"
@@ -211,7 +223,7 @@ def render_units(values):
             "TasksMax=infinity\n"
             + privilege_policy(role) +
             "ExecStart=" + command + "\n"
-            "ExecReload=/bin/kill -HUP $MAINPID\n"
+            + reload_command +
             "Restart=" + restart + "\n"
             "RestartSec=" + values["--restart-delay-seconds"] + "s\n"
             "TimeoutStopSec=" + values["--stop-timeout-seconds"] + "s\n"
@@ -330,7 +342,7 @@ def main(arguments=None):
         result = {"version": 1, "ok": False, "error": "output_io"}
     else:
         status = 0
-        result = {"version": 1, "ok": True, "units": 3}
+        result = {"version": 1, "ok": True, "units": len(units)}
     return status if emit_output(json.dumps(result, separators=(",", ":")) + "\n") else 1
 
 

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -64,18 +65,22 @@ func TestPreviousRunProofDoesNotLeaseWriterAndFencesIdentityChanges(t *testing.T
 func TestCPUHeadroomUsesSeparatePhysicalAndQuotaDomains(t *testing.T) {
 	now := time.Unix(1, 0)
 	for _, tc := range []struct {
-		name               string
-		busy, usage, guest uint64
-		expected           int64
+		name                      string
+		busy, usage, user, system uint64
+		claimCPU, expected        int64
 	}{
-		{"outside-busy-does-not-become-quota-usage", 100, 200000, 0, 6000},
-		{"starting-guest-replaced-by-forecast-not-double-charged", 100, 200000, 20, 8000},
-		{"starting-native-hosttime-remains-background", 30, 300000, 20, 7000},
-		{"physical-affinity-bound-still-applies", 140, 100000, 0, 2000},
+		{"outside-busy-does-not-become-quota-usage", 100, 200000, 0, 0, 1000, 6000},
+		{"starting-user-and-system-replaced-by-claim", 100, 200000, 15, 5, 2000, 8000},
+		{"burst-above-claim-remains-background", 30, 300000, 18, 12, 2000, 7000},
+		{"fractional-claim-ticks-round-down", 20, 200000, 10, 5, 1099, 7000},
+		{"wide-claim-product", 20, 200000, 10, 5, 1 << 60, 7500},
+		{"no-reservation", 20, 200000, 10, 5, 0, 6000},
+		{"invalid-reservation", 20, 200000, 10, 5, -1, 6000},
+		{"physical-affinity-bound-still-applies", 140, 100000, 0, 0, 1000, 2000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			old := &linuxSnapshot{at: now, domains: []cpuDomain{{path: "node", quota: 8000}}, runs: map[string]processCounters{"vm": {start: 1}}}
-			current := &linuxSnapshot{at: now.Add(100 * time.Millisecond), busy: tc.busy, domains: []cpuDomain{{path: "node", quota: 8000, usage: tc.usage}}, runs: map[string]processCounters{"vm": {start: 1, user: tc.guest, guest: tc.guest}}}
+			current := &linuxSnapshot{at: now.Add(100 * time.Millisecond), busy: tc.busy, domains: []cpuDomain{{path: "node", quota: 8000, usage: tc.usage}}, runs: map[string]processCounters{"vm": {start: 1, user: tc.user, system: tc.system, claimCPU: tc.claimCPU}}}
 			got := cpuHeadroom(resourceFrame{capacity: 8000}, current, old, 16000)
 			if got.err != nil || got.freeCPU != tc.expected {
 				t.Fatalf("free=%d error=%v, want %d", got.freeCPU, got.err, tc.expected)
@@ -91,13 +96,12 @@ func TestInvalidStartingCountersNeverEarnCPUCredits(t *testing.T) {
 		before, after processCounters
 	}{
 		{"pid-reuse", processCounters{start: 1}, processCounters{start: 2, user: 20, guest: 20}},
-		{"guest-exceeds-user-system-delta", processCounters{start: 1, user: 50, guest: 10}, processCounters{start: 1, user: 51, guest: 30}},
 		{"counter-reset", processCounters{start: 1, user: 20, guest: 20}, processCounters{start: 1, user: 10, guest: 10}},
 		{"system-reset", processCounters{start: 1, system: 1}, processCounters{start: 1, user: 2, guest: 1}},
-		{"guest-reset", processCounters{start: 1, user: 2, guest: 2}, processCounters{start: 1, user: 3, guest: 1}},
 		{"delta-overflow", processCounters{start: 1}, processCounters{start: 1, user: ^uint64(0), system: 2, guest: 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			tc.after.claimCPU = 1000
 			old := &linuxSnapshot{at: now, domains: []cpuDomain{{path: "node", quota: 4000}}, runs: map[string]processCounters{"vm": tc.before}}
 			current := &linuxSnapshot{at: now.Add(100 * time.Millisecond), busy: 20, domains: []cpuDomain{{path: "node", quota: 4000, usage: 200000}}, runs: map[string]processCounters{"vm": tc.after}}
 			frame := cpuHeadroom(resourceFrame{capacity: 4000}, current, old, 8000)
@@ -118,16 +122,28 @@ func TestInvalidStartingCountersNeverEarnCPUCredits(t *testing.T) {
 	}
 }
 
-func TestGuestCreditSkewIsLocalToOneRun(t *testing.T) {
+func TestStartingCreditAggregateOverflow(t *testing.T) {
+	old := &linuxSnapshot{at: time.Unix(1, 0), runs: make(map[string]processCounters)}
+	current := &linuxSnapshot{at: old.at.Add(time.Second), runs: make(map[string]processCounters)}
+	for i := range 21 {
+		old.runs[strconv.Itoa(i)] = processCounters{start: 1}
+		current.runs[strconv.Itoa(i)] = processCounters{start: 1, user: 1<<63 - 1, claimCPU: 1<<63 - 1}
+	}
+	if frame := cpuHeadroom(resourceFrame{}, current, old, 4000); frame.err == nil {
+		t.Fatal("overflowing aggregate credit accepted")
+	}
+}
+
+func TestStartingCreditToleratesGuestSkew(t *testing.T) {
 	n, _ := diagnosticResourcePool(t)
 	now := time.Now()
 	old := &linuxSnapshot{at: now.Add(-100 * time.Millisecond), runs: map[string]processCounters{
-		"valid":  {start: 1},
-		"skewed": {start: 2, user: 20, guest: 10},
+		"reset":  {start: 1, user: 1, guest: 1},
+		"skewed": {start: 2, user: 20, guest: 20},
 	}}
 	current := &linuxSnapshot{at: now, busy: 20, runs: map[string]processCounters{
-		"valid":  {start: 1, user: 5, guest: 5},
-		"skewed": {start: 2, user: 21, guest: 12}, // guest advanced two ticks, user only one
+		"reset":  {start: 1, user: 5, guest: 0, claimCPU: 1000},
+		"skewed": {start: 2, user: 21, guest: 22, claimCPU: 1000},
 	}}
 	n.mu.Lock()
 	frame := cpuHeadroom(n.frame, current, old, 4000)
@@ -135,8 +151,8 @@ func TestGuestCreditSkewIsLocalToOneRun(t *testing.T) {
 	n.publishCapacityLocked()
 	n.mu.Unlock()
 
-	// Only the five valid ticks come off the twenty busy ticks.
-	if frame.err != nil || frame.reason != "" || frame.guestCreditReason == "" || frame.freeCPU != 2500 {
+	// Both runs earn their adjusted CPU deltas, independent of raw guest time.
+	if frame.err != nil || frame.reason != "" || frame.guestCreditReason != "" || frame.freeCPU != 2500 {
 		t.Fatalf("mixed guest counters: %+v", frame)
 	}
 	if a := n.AdmissionWithDisk(2500, 1<<20, 0, 0); !a.Accepting || a.Reason != "" || a.AvailableCPU != 2500 {
@@ -173,7 +189,7 @@ func TestGuestCreditAggregateBoundaries(t *testing.T) {
 				{path: "parent", quota: 4000},
 			}}
 			current := &linuxSnapshot{at: now.Add(100 * time.Millisecond), busy: tc.busy,
-				runs: map[string]processCounters{"vm": {start: 1, user: 10, guest: 10}},
+				runs: map[string]processCounters{"vm": {start: 1, user: 10, guest: 10, claimCPU: 1000}},
 				domains: []cpuDomain{
 					{path: "child", quota: 4000, usage: tc.usage, excludeStartingGuest: tc.management},
 					{path: "parent", quota: 4000, usage: 100_000},
@@ -191,7 +207,7 @@ func TestGuestCreditAggregateBoundaries(t *testing.T) {
 func TestGuestCreditRejectionSurvivesConcurrentFinish(t *testing.T) {
 	n, r := diagnosticResourcePool(t)
 	start := func(sid string, pid uint32) *StartupClaim {
-		c := acquireResource(t, n, sid, 100, 1<<20)
+		c := acquireResource(t, n, sid, 1000, 1<<20)
 		fcMust(t, c.BeginNative())
 		fcMust(t, c.Register(RunIdentity{PID: pid, StartTicks: 1}, "/pinned/native"))
 		return c
@@ -367,7 +383,11 @@ func TestProcNumericFixtureRejectsInvalidGuestCounters(t *testing.T) {
 	if err != nil || counters.start != 123 || counters.user != 30 || counters.system != 10 || counters.guest != 20 {
 		t.Fatalf("numeric proc fixture rejected: %+v %v", counters, err)
 	}
-	for _, guest := range []string{"-1", "41", "18446744073709551616"} {
+	fields[40] = "41"
+	if c, err := parseProcessCounters([]byte("42 (native vm) " + strings.Join(fields, " "))); err != nil || c.guest != 41 {
+		t.Fatalf("KVM guest skew rejected: %+v %v", c, err)
+	}
+	for _, guest := range []string{"-1", "invalid", "18446744073709551616"} {
 		fields[40] = guest
 		if _, err = parseProcessCounters([]byte("42 (native vm) " + strings.Join(fields, " "))); err == nil {
 			t.Fatal("invalid guest CPU counter accepted")

@@ -793,7 +793,7 @@ func newFakeHostEnv(t *testing.T, initDir string, uid int) (hostEnv, *fakeHostFS
 	}
 	loadHostInputs(t, fs, initDir, []string{"config/sandboxd.json", "config/vmm-helper.json", "config/cellglen-local.service"})
 	fs.files["/proc/meminfo"] = []byte("MemTotal: 8388608 kB\nSwapTotal: 4194304 kB\n")
-	for _, key := range []string{hardlinksSysctl, ipForwardSysctl, neighbor1Sysctl, neighbor2Sysctl, neighbor3Sysctl, conntrackSysctl} {
+	for _, key := range []string{hardlinksSysctl, ipForwardSysctl, neighbor1Sysctl, neighbor2Sysctl, neighbor3Sysctl, conntrackSysctl, inotifySysctl} {
 		fs.files[procSysctl(key)] = []byte("0\n")
 	}
 	for _, dir := range []string{"/", "/usr", "/usr/local", "/usr/local/bin"} {

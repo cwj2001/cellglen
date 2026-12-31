@@ -97,7 +97,7 @@ func TestRuntimeCPUSiblingDomainsRetainManagementBusyAndBothMemoryEnvelopes(t *t
 				capacity = min(capacity, domains[index].quota)
 			}
 			before := &linuxSnapshot{at: now, domains: previousDomains, runs: map[string]processCounters{"vm": {start: 1}}}
-			current := &linuxSnapshot{at: now.Add(100 * time.Millisecond), busy: 20, domains: domains, runs: map[string]processCounters{"vm": {start: 1, user: 5, guest: 5}}}
+			current := &linuxSnapshot{at: now.Add(100 * time.Millisecond), busy: 20, domains: domains, runs: map[string]processCounters{"vm": {start: 1, user: 5, guest: 5, claimCPU: 1000}}}
 			frame := cpuHeadroom(resourceFrame{capacity: capacity}, current, before, 16000)
 			if frame.err != nil || frame.capacity != tc.wantCapacity || frame.freeCPU != tc.wantFreeCPU {
 				t.Fatalf("management busy was credited or workload limit lost: capacity=%d free=%d err=%v", frame.capacity, frame.freeCPU, frame.err)

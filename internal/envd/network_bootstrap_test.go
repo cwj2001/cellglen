@@ -390,7 +390,7 @@ func TestGuestNetworkIPv6ReaperWaitsForIP(t *testing.T) {
 		requireOK(t, unix.Waitid(unix.P_PID, pid, &unix.Siginfo{}, unix.WEXITED|unix.WNOWAIT, nil))
 		dir := fmt.Sprintf("proc/%d", pid)
 		g.mkdir(dir, 0o755)
-		g.file(dir+"/stat", fmt.Sprintf("%d (ip) Z 1\n", pid), 0o644)
+		g.file(dir+"/stat", fmt.Sprintf("%d (ip) Z %d\n", pid, os.Getpid()), 0o644)
 		if len(pm.list()) != 0 {
 			t.Fatal("internal ip command visible in process list")
 		}

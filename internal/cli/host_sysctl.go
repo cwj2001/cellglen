@@ -17,6 +17,8 @@ const (
 	neighbor2Sysctl    = "net.ipv4.neigh.default.gc_thresh2"
 	neighbor3Sysctl    = "net.ipv4.neigh.default.gc_thresh3"
 	conntrackSysctl    = "net.netfilter.nf_conntrack_max"
+	inotifySysctl      = "fs.inotify.max_user_instances"
+	inotifyFloor       = 2048
 )
 
 func procSysctl(key string) string {
@@ -39,7 +41,62 @@ func hostChangeStatus(changed bool) string {
 	return "skipped"
 }
 
+func parseInotifyLimit(v string) (int, error) {
+	n, err := strconv.ParseInt(v, 0, 32)
+	return int(n), err
+}
+
+func persistedInotifyFloor(env hostEnv) (int, error) {
+	path := env.sysctlConfPath
+	if err := checkHostRootParents(env, path); err != nil {
+		return 0, err
+	}
+	m, err := env.lstat(path)
+	if err != nil {
+		return 0, err
+	}
+	if !m.Exists {
+		return inotifyFloor, nil
+	}
+	if m.IsLink || !m.IsReg {
+		return 0, fmt.Errorf("unsafe non-regular file or symlink at %s", path)
+	}
+	raw, err := env.readFile(path)
+	if err != nil {
+		return 0, err
+	}
+	value := inotifyFloor
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if i := strings.IndexAny(line, "#;"); i >= 0 {
+			line = line[:i]
+		}
+		key, text, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(key), "-"))
+		if key != inotifySysctl && key != "fs/inotify/max_user_instances" {
+			continue
+		}
+		if n, err := parseInotifyLimit(strings.TrimSpace(text)); err == nil {
+			value = max(value, n)
+		}
+	}
+	return value, nil
+}
+
 func installHostSysctls(env hostEnv, maxInstances int, res *hostSetupResult) (string, int) {
+	persistedInotify, err := persistedInotifyFloor(env)
+	if err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "sysctl", Status: "failed", Detail: err.Error()})
+		return "sysctl_install_failed", 1
+	}
+	liveInotify, err := readSysctlInt(inotifySysctl, env.readFile)
+	if err != nil {
+		res.Steps = append(res.Steps, hostStepResult{Step: "sysctl", Status: "failed", Detail: fmt.Sprintf("%s: %v", inotifySysctl, err)})
+		return "sysctl_apply_failed", 1
+	}
+
 	t1, t2, t3 := neighborSysctlFloors(maxInstances)
 	settings := [...]struct {
 		key   string
@@ -52,11 +109,16 @@ func installHostSysctls(env hostEnv, maxInstances int, res *hostSetupResult) (st
 		{neighbor2Sysctl, t2, true},
 		{neighbor3Sysctl, t3, true},
 		{conntrackSysctl, conntrackFloor(maxInstances, 1024, 262144), true},
+		{inotifySysctl, inotifyFloor, true},
 	}
 	var config strings.Builder
 	config.WriteString("# Managed by cellglen host setup — persistent KVM host kernel parameters\n")
 	for _, s := range settings {
-		fmt.Fprintf(&config, "%s = %d\n", s.key, s.value)
+		value := s.value
+		if s.key == inotifySysctl {
+			value = max(persistedInotify, liveInotify)
+		}
+		fmt.Fprintf(&config, "%s = %d\n", s.key, value)
 	}
 	changed, detail, code, exit := writeHostFile(env, env.sysctlConfPath, []byte(config.String()), "sysctl_install_failed")
 	if code != "" {
@@ -66,16 +128,15 @@ func installHostSysctls(env hostEnv, maxInstances int, res *hostSetupResult) (st
 	step := hostStepResult{Step: "sysctl", Detail: detail}
 	conntrackAbsent := false
 	for _, s := range settings {
-		path := procSysctl(s.key)
-		cur, err := readSysctlInt(path, env.readFile)
+		cur, err := readSysctlInt(s.key, env.readFile)
 		matches := func(value int) bool {
 			return value == s.value || (s.floor && value > s.value)
 		}
 		if err == nil && !matches(cur) {
-			err = env.writeFile(path, []byte(strconv.Itoa(s.value)+"\n"), 0644)
+			err = env.writeFile(procSysctl(s.key), []byte(strconv.Itoa(s.value)+"\n"), 0644)
 			if err == nil {
 				changed = true
-				cur, err = readSysctlInt(path, env.readFile)
+				cur, err = readSysctlInt(s.key, env.readFile)
 				if err == nil && !matches(cur) {
 					err = errors.New("live value did not match target")
 				}
@@ -100,12 +161,16 @@ func installHostSysctls(env hostEnv, maxInstances int, res *hostSetupResult) (st
 	return "", 0
 }
 
-func readSysctlInt(path string, readFile func(string) ([]byte, error)) (int, error) {
-	raw, err := readFile(path)
+func readSysctlInt(key string, readFile func(string) ([]byte, error)) (int, error) {
+	raw, err := readFile(procSysctl(key))
 	if err != nil {
 		return 0, err
 	}
-	val, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	parse := strconv.Atoi
+	if key == inotifySysctl {
+		parse = parseInotifyLimit
+	}
+	val, err := parse(strings.TrimSpace(string(raw)))
 	if err != nil {
 		return 0, errors.New("not an integer sysctl value")
 	}

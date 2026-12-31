@@ -317,7 +317,7 @@ func monitorClient(run *os.File, vmm firecracker.RunIdentity) *http.Client {
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		var dialer net.Dialer
-		for delay := time.Millisecond; ; delay = min(2*delay, 25*time.Millisecond) {
+		for delay := 200 * time.Microsecond; ; delay = min(2*delay, 25*time.Millisecond) {
 			conn, err := dialer.DialContext(ctx, "unix", path)
 			// bind publishes api.sock before listen. Only a refused connect
 			// is safe to retry here; never replay a monitor mutation.
