@@ -1,0 +1,19 @@
+docs/index.md
+  s_7a7652f746df2d::t_d29c4987f24340 4,11,13-16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "71b9227d7df1507c9d45dfd741ab3dc7ede0a40c",
+  "prompts": {},
+  "sessions": {
+    "s_7a7652f746df2d": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2ca23-8e3b-7726-b9da-b6511f491ce1",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
