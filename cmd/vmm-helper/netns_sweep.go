@@ -8,18 +8,23 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
 
+type netnsID struct{ dev, ino uint64 }
+
 type orphanNetSweep struct {
 	namespaces func() ([]string, error)
 	hostNames  func() ([]string, error)
 	inspect    func(int) (orphanNetTopology, error)
+	scanTasks  func(string) (map[netnsID]struct{}, error)
 	hasTasks   func(uint64, uint64) (bool, error)
 }
 
@@ -70,12 +75,14 @@ func (p orphanNetTopology) isHelperBlank(n, uid int) bool {
 }
 
 func (h *authority) sweepOrphanedSlotNets() {
-	ops := orphanNetSweep{listSweepNamespaces, listSweepHostNames, inspectOrphanNetTopology,
-		func(dev, ino uint64) (bool, error) { return netNamespaceHasTasks("/proc", dev, ino) }}
+	ops := orphanNetSweep{namespaces: listSweepNamespaces, hostNames: listSweepHostNames, inspect: inspectOrphanNetTopology}
 	if h.netOps != nil && h.netOps.orphanSweep != nil {
 		ops = *h.netOps.orphanSweep
 	}
-	occupied, err := h.occupiedSlots()
+	if ops.scanTasks == nil {
+		ops.scanTasks = occupiedNetNamespaces
+	}
+	seen, err := h.occupiedSlots()
 	if err != nil {
 		log.Printf("vmm-helper: skip orphan network sweep: %v", err)
 		return
@@ -90,57 +97,133 @@ func (h *authority) sweepOrphanedSlotNets() {
 		log.Printf("vmm-helper: skip orphan network sweep: %v", err)
 		return
 	}
-	candidates := make(map[int]struct{})
+	var candidates []int
 	add := func(names []string, prefix string, canonical func(int) string) {
 		for _, name := range names {
 			if suffix, ok := strings.CutPrefix(name, prefix); ok {
-				if n, err := strconv.Atoi(suffix); err == nil && n >= 1 && n <= h.config.Slots && !occupied[n] && canonical(n) == name {
-					candidates[n] = struct{}{}
+				if n, err := strconv.Atoi(suffix); err == nil && n >= 1 && n <= h.config.Slots && !seen[n] && canonical(n) == name {
+					seen[n] = true
+					candidates = append(candidates, n)
 				}
 			}
 		}
 	}
 	add(namespaces, "cgvm-", namespace)
 	add(hostNames, "cgv", veth)
-	for n := range candidates {
-		if err := h.sweepOrphanSlotNet(n, ops); err != nil {
-			log.Printf("vmm-helper: orphan network sweep slot %d: %v", n, err)
+
+	// Bound both the number of held slot locks and the work between each
+	// task snapshot and deletion. Never drop custody of a verified slot.
+	slices.Sort(candidates)
+	for start := 0; start < len(candidates); start += defaultWarmCloseWorkers {
+		wave := candidates[start:min(start+defaultWarmCloseWorkers, len(candidates))]
+		if err := h.sweepOrphanNetWave(wave, ops); err != nil {
+			log.Printf("vmm-helper: skip orphan network sweep: %v", err)
+			return
 		}
 	}
 }
 
-func (h *authority) sweepOrphanSlotNet(n int, ops orphanNetSweep) error {
-	unlock, ok, err := h.tryLockSlot(n)
-	if err != nil || !ok {
-		return err
+type sweepSlot struct {
+	n      int
+	unlock func()
+	id     netnsID
+}
+
+func (s *sweepSlot) reject(err error) {
+	s.unlock()
+	s.unlock = nil
+	log.Printf("vmm-helper: orphan network sweep slot %d: %v", s.n, err)
+}
+
+func (h *authority) sweepOrphanNetWave(wave []int, ops orphanNetSweep) error {
+	held := make([]sweepSlot, 0, len(wave))
+	for _, n := range wave {
+		unlock, ok, err := h.tryLockSlot(n)
+		if err != nil {
+			log.Printf("vmm-helper: orphan network sweep slot %d: %v", n, err)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if !h.slotStateAbsent(n) || h.teardown.IsInFlight(n) {
+			unlock()
+			continue
+		}
+		held = append(held, sweepSlot{n: n, unlock: unlock})
 	}
-	defer unlock()
-	if !h.slotStateAbsent(n) || h.teardown.IsInFlight(n) {
+
+	var workers sync.WaitGroup
+	for i := range held {
+		s := &held[i]
+		workers.Go(func() {
+			uid, err := h.config.VMMUID(s.n)
+			if err != nil {
+				s.reject(err)
+				return
+			}
+			p, err := ops.inspect(s.n)
+			switch {
+			case err != nil:
+				s.reject(fmt.Errorf("cannot prove helper ownership: %w", err))
+			case !p.isHelperBlank(s.n, uid):
+				s.reject(errors.New("unrecognized topology; leaving network intact"))
+			default:
+				s.id = netnsID{p.dev, p.ino}
+			}
+		})
+	}
+	workers.Wait()
+	blank := slices.DeleteFunc(held, func(s sweepSlot) bool { return s.unlock == nil })
+	if len(blank) == 0 {
 		return nil
 	}
-	uid, err := h.config.VMMUID(n)
-	if err != nil {
-		return err
+
+	// Wait for all inspectors to leave their namespaces before scanning.
+	var occupied map[netnsID]struct{}
+	if ops.hasTasks == nil {
+		var err error
+		occupied, err = ops.scanTasks("/proc")
+		if err != nil {
+			for _, s := range blank {
+				s.unlock()
+			}
+			return fmt.Errorf("cannot prove namespaces are unoccupied: %w", err)
+		}
 	}
-	p, err := ops.inspect(n)
-	if err != nil {
-		return fmt.Errorf("cannot prove helper ownership: %w", err)
+	for i := range blank {
+		s := &blank[i]
+		_, active := occupied[s.id]
+		var err error
+		if ops.hasTasks != nil {
+			active, err = ops.hasTasks(s.id.dev, s.id.ino)
+		}
+		if err != nil {
+			s.reject(fmt.Errorf("cannot prove the namespace is unoccupied: %w", err))
+		} else if active {
+			s.reject(errors.New("network namespace has live tasks; leaving network intact"))
+		}
 	}
-	if !p.isHelperBlank(n, uid) {
-		return errors.New("unrecognized topology; leaving network intact")
+
+	for _, s := range blank {
+		if s.unlock == nil {
+			continue
+		}
+		workers.Go(func() {
+			defer s.unlock()
+			dev, ino, err := h.netnsIdentity(s.n)
+			if err != nil || (netnsID{dev, ino}) != s.id {
+				err = errors.Join(errors.New("namespace identity changed; leaving network intact"), err)
+			} else {
+				err = h.destroySlotNet(s.n)
+			}
+			if err != nil {
+				log.Printf("vmm-helper: orphan network sweep slot %d: %v", s.n, err)
+			}
+		})
 	}
-	active, err := ops.hasTasks(p.dev, p.ino)
-	if err != nil {
-		return fmt.Errorf("cannot prove the namespace is unoccupied: %w", err)
-	}
-	if active {
-		return errors.New("network namespace has live tasks; leaving network intact")
-	}
-	dev, ino, err := h.netnsIdentity(n)
-	if err != nil || dev != p.dev || ino != p.ino {
-		return errors.Join(errors.New("namespace identity changed; leaving network intact"), err)
-	}
-	return h.destroySlotNet(n)
+	workers.Wait()
+	return nil
 }
 
 func listSweepNamespaces() ([]string, error) {
@@ -335,11 +418,12 @@ func decodeSweepLink(data []byte) (sweepLink, error) {
 
 // Network namespace membership is per thread; looking at /proc/PID/ns/net
 // alone misses a live non-leader thread that joined the namespace.
-func netNamespaceHasTasks(proc string, dev, ino uint64) (bool, error) {
+func occupiedNetNamespaces(proc string) (map[netnsID]struct{}, error) {
 	pids, err := os.ReadDir(proc)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
+	occupied := make(map[netnsID]struct{})
 	for _, pid := range pids {
 		if _, err := strconv.Atoi(pid.Name()); err != nil || !pid.IsDir() {
 			continue
@@ -355,7 +439,7 @@ func netNamespaceHasTasks(proc string, dev, ino uint64) (bool, error) {
 			}
 		}
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		for _, task := range tasks {
 			var st unix.Stat_t
@@ -364,12 +448,10 @@ func netNamespaceHasTasks(proc string, dev, ino uint64) (bool, error) {
 				continue // Thread exited during the scan.
 			}
 			if err != nil {
-				return false, err
+				return nil, err
 			}
-			if uint64(st.Dev) == dev && st.Ino == ino {
-				return true, nil
-			}
+			occupied[netnsID{uint64(st.Dev), st.Ino}] = struct{}{}
 		}
 	}
-	return false, nil
+	return occupied, nil
 }
