@@ -54,9 +54,10 @@ func TestNativeStartupRecoveryMatrix(t *testing.T) {
 				}
 				if reboot {
 					d.status, d.entries = firecracker.Status{}, nil
+				} else if state == nativeClaiming || state == nativeClaimed {
+					d.entries[0].StandbyState = firecracker.StandbyPrepared
 				}
 				d.kills = 0
-				d.disposition = nativeDisposition{StandbyState: "prepared"}
 				f = restartNativeEngine(t, f)
 				n = f.w.resources
 				protected, err := f.RecoverNativeRuns(ctx, func(_ context.Context, sid string) (NativeOperationEvidence, error) {
@@ -68,7 +69,7 @@ func TestNativeStartupRecoveryMatrix(t *testing.T) {
 				fcMust(t, err)
 				if state == nativeClaiming || state == nativeClaimed {
 					assertNativeState(t, n, testLogicalSID, state)
-					if !protected[testLogicalSID] || d.kills != 0 || !reboot && d.lookups != 1 {
+					if !protected[testLogicalSID] || d.kills != 0 {
 						t.Fatal("unwitnessed pending operation was not protected")
 					}
 					if _, found, err := n.ResidentRunIdentity(ctx, testLogicalSID, f.w.config.Home); err != nil || !found {
@@ -101,21 +102,22 @@ func TestNativeStartupRecoveryMatrix(t *testing.T) {
 }
 
 func TestRecoverClaimingRequiresDispositionAndJournalEvidence(t *testing.T) {
-	for _, scenario := range []string{"witnessed", "completed", "prepared-terminal", "started", "claiming", "no-disposition", "wrong-birth"} {
+	for _, scenario := range []string{"witnessed", "completed", "prepared-terminal", "started", "claiming", "ordinary", "wrong-birth"} {
 		t.Run(scenario, func(t *testing.T) {
 			f, d, g := nativeStandbyFixture(t, Guaranteed)
 			_, err := f.ClaimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth)
 			fcMust(t, err)
-			d.disposition = nativeDisposition{StandbyState: "prepared"}
+			entry := &d.entries[0]
 			switch scenario {
 			case "started", "witnessed", "completed":
-				d.disposition.ExecutionStarted = true
+				entry.ExecutionStarted = true
 			case "claiming":
-				d.disposition.StandbyState = "claiming"
-			case "no-disposition":
-				f.driver = &d.exitCustodyDriver
-			case "wrong-birth":
-				d.entries[0].Run.StartTicks++
+				entry.StandbyState = firecracker.StandbyClaiming
+			case "prepared-terminal", "wrong-birth":
+				entry.StandbyState = firecracker.StandbyPrepared
+				if scenario == "wrong-birth" {
+					entry.Run.StartTicks++
+				}
 			}
 			f = restartNativeEngine(t, f)
 			protected, err := f.RecoverNativeRuns(t.Context(), func(context.Context, string) (NativeOperationEvidence, error) {

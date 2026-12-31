@@ -17,17 +17,6 @@ type NativeOperationEvidence struct {
 	Pending, Witnessed, RewindPending bool
 }
 
-// A driver without disposition inventory cannot prove non-execution. In
-// particular a paused, absent or dead monitor is not a preparation receipt.
-type nativeDispositionDriver interface {
-	NativeDisposition(context.Context, firecracker.ListEntry) (nativeDisposition, error)
-}
-
-type nativeDisposition struct {
-	ExecutionStarted bool
-	StandbyState     string
-}
-
 type recoveryResident struct {
 	found         bool
 	phase, reason string
@@ -142,13 +131,6 @@ func (f *Firecracker) RecoverNativeRuns(ctx context.Context, evidence func(conte
 			if n.NativeCustodyUnknown(sid) || n.RebootRetiredUnknownCustody(sid) {
 				continue
 			}
-			var disposition nativeDisposition
-			if hook, ok := driver.(nativeDispositionDriver); ok && r.matches(entry.Run) {
-				disposition, err = hook.NativeDisposition(ctx, entry)
-				if err != nil {
-					return nil, err
-				}
-			}
 			if op.Witnessed {
 				// A witness repairs the binding even when a reboot ended the
 				// execution. Only a verified live birth earns the forecast back.
@@ -163,7 +145,10 @@ func (f *Firecracker) RecoverNativeRuns(ctx context.Context, evidence func(conte
 				}
 				continue
 			}
-			if o.State == nativeClaimed || op.Pending || op.RewindPending || disposition.ExecutionStarted || disposition.StandbyState != "prepared" {
+			// Only the exact prepared birth proves non-execution. Claiming can
+			// straddle resume, and an ordinary entry grants no standby proof.
+			prepared := r.matches(entry.Run) && !entry.ExecutionStarted && entry.StandbyState == firecracker.StandbyPrepared
+			if o.State == nativeClaimed || op.Pending || op.RewindPending || !prepared {
 				if o.State == nativeClaiming {
 					protected[sid] = true
 				}

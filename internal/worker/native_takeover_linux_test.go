@@ -25,8 +25,6 @@ var testStandbyBirth = RunIdentity{PID: math.MaxInt32, StartTicks: 410, UID: 100
 
 type nativeInventoryDriver struct {
 	exitCustodyDriver
-	disposition      nativeDisposition
-	lookups          int
 	killErr          error
 	beforeKill       func()
 	destination      firecracker.Status
@@ -57,14 +55,6 @@ func (d *nativeInventoryDriver) KillSlot(_ context.Context, id string, slot int)
 		d.entries = nil
 	}
 	return d.killErr
-}
-
-func (d *nativeInventoryDriver) NativeDisposition(_ context.Context, entry firecracker.ListEntry) (nativeDisposition, error) {
-	if entry.ID != testStandbyID || entry.Run != d.status.Run {
-		return nativeDisposition{}, errors.New("disposition for wrong run")
-	}
-	d.lookups++
-	return d.disposition, nil
 }
 
 func nativeTestEngine(t *testing.T, n *NodeResources, home string) (*Firecracker, *nativeInventoryDriver) {

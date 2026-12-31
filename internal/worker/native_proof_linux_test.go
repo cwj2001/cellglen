@@ -65,7 +65,7 @@ func TestLiveNativeAliasContradictionPrecedesWitnessAndPager(t *testing.T) {
 				assertNativeState(t, n, testLogicalSID, state)
 				ids, err := f.RunningIDs(ctx)
 				fcMust(t, err)
-				if !ids[testLogicalSID] || !protected[testLogicalSID] || notified != testLogicalSID || !n.NativeCustodyUnknown(testLogicalSID) || d.lookups+d.kills+d.uffdKills != 0 {
+				if !ids[testLogicalSID] || !protected[testLogicalSID] || notified != testLogicalSID || !n.NativeCustodyUnknown(testLogicalSID) || d.kills+d.uffdKills != 0 {
 					t.Fatalf("unauthenticated run reached adoption or cleanup: ids=%v protected=%v notification=%q driver=%+v", ids, protected, notified, d)
 				}
 				requireLedgerResident(t, n, testLogicalSID, "unknown", g.MemoryBytes, startupCustodyUnknownReason)
@@ -268,34 +268,70 @@ func TestAliasedRestoreStepRejectsForeignBirthBeforeStop(t *testing.T) {
 	}
 }
 
-func TestLegacyFirecrackerAdapterCannotCertifyPreparedRun(t *testing.T) {
-	f, d, g := nativeStandbyFixture(t, Guaranteed)
-	ctx := t.Context()
-	_, err := f.ClaimStandby(ctx, testStandbyID, testLogicalSID, g, testStandbyBirth)
-	fcMust(t, err)
-	// Exercise the real adapter's list decoder against the legacy inventory
-	// wire format. A zero-value execution flag must not be a teardown proof.
-	home := f.w.config.Home
-	data, err := json.Marshal(d.entries)
-	fcMust(t, err)
-	t.Setenv("PATH", home)
-	t.Setenv(firecracker.HelperDaemonSocketEnv, "off")
-	t.Setenv("ALIAS_INVENTORY", string(data))
-	calls := filepath.Join(home, "calls")
-	t.Setenv("ALIAS_CALLS", calls)
-	fcMust(t, os.WriteFile(filepath.Join(home, "sudo"), []byte(`#!/bin/sh
+func TestFirecrackerAdapterRecoveryDisposition(t *testing.T) {
+	for _, tc := range []struct {
+		name, state                    string
+		started, pending, reap, legacy bool
+	}{
+		{name: "prepared", state: firecracker.StandbyPrepared, reap: true},
+		{name: "prepared-pending", state: firecracker.StandbyPrepared, pending: true},
+		{name: "claiming", state: firecracker.StandbyClaiming},
+		{name: "executed", started: true},
+		{name: "ordinary"},
+		{name: "missing-disposition", legacy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, d, g := nativeStandbyFixture(t, Guaranteed)
+			ctx := t.Context()
+			_, err := f.ClaimStandby(ctx, testStandbyID, testLogicalSID, g, testStandbyBirth)
+			fcMust(t, err)
+			d.entries[0].StandbyState, d.entries[0].ExecutionStarted = tc.state, tc.started
+			data, err := json.Marshal(d.entries)
+			fcMust(t, err)
+			if tc.legacy {
+				data = []byte(`[{"id":"` + testStandbyID + `","alive":true,"slot":7}]`)
+			}
+			status, err := json.Marshal(d.status)
+			fcMust(t, err)
+			home := f.w.config.Home
+			t.Setenv("PATH", home)
+			t.Setenv(firecracker.HelperDaemonSocketEnv, "off")
+			t.Setenv("ALIAS_INVENTORY", string(data))
+			t.Setenv("ALIAS_STATUS", string(status))
+			calls := filepath.Join(home, "calls")
+			t.Setenv("ALIAS_CALLS", calls)
+			fcMust(t, os.WriteFile(filepath.Join(home, "sudo"), []byte(`#!/bin/sh
 shift 2
-printf '%s\n' "$1" >> "$ALIAS_CALLS"
-[ "$1" = list ] || exit 1
-printf '%s' "$ALIAS_INVENTORY"
+case "$1" in
+list) printf '%s\n' "$1" >> "$ALIAS_CALLS"; printf '%s' "$ALIAS_INVENTORY";;
+status) printf '%s' "$ALIAS_STATUS";;
+kill|clean)
+  [ "$3" = "`+testStandbyID+`" ] && [ "$5" = 7 ] || exit 1
+  printf '%s\n' "$1" >> "$ALIAS_CALLS";;
+*) exit 1;;
+esac
 `), 0700))
-	f.driver = fcDriverAdapter{&firecracker.Driver{Root: home, Helper: "/helper"}}
-	f = restartNativeEngine(t, f)
-	protected, err := f.RecoverNativeRuns(ctx, func(context.Context, string) (NativeOperationEvidence, error) { return NativeOperationEvidence{}, nil })
-	fcMust(t, err)
-	assertNativeState(t, f.w.resources, testLogicalSID, nativeClaiming)
-	if !protected[testLogicalSID] || string(fcBytes(t, calls)) != "list\n" || f.w.resources.NativeCustodyUnknown(testLogicalSID) {
-		t.Fatal("legacy inventory authorized a disposition")
+			f.driver = fcDriverAdapter{&firecracker.Driver{Root: home, Helper: "/helper"}}
+			f = restartNativeEngine(t, f)
+			protected, err := f.RecoverNativeRuns(ctx, func(context.Context, string) (NativeOperationEvidence, error) {
+				return NativeOperationEvidence{Pending: tc.pending}, nil
+			})
+			if (err != nil) != tc.legacy {
+				t.Fatalf("unexpected inventory result: %v", err)
+			}
+			got := string(fcBytes(t, calls))
+			if tc.reap {
+				assertNativeState(t, f.w.resources, "", "")
+				if protected[testLogicalSID] || got != "list\nkill\nclean\n" {
+					t.Fatalf("prepared run did not retire: protected=%v calls=%q", protected, got)
+				}
+				return
+			}
+			assertNativeState(t, f.w.resources, testLogicalSID, nativeClaiming)
+			if err == nil && !protected[testLogicalSID] || got != "list\n" || f.w.resources.NativeCustodyUnknown(testLogicalSID) {
+				t.Fatalf("inventory authorized a disposition: protected=%v calls=%q", protected, got)
+			}
+		})
 	}
 }
 
