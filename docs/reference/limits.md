@@ -4,7 +4,7 @@ CellGlen targets Linux `x86_64` execution nodes with `/dev/kvm`. See [SDK compat
 
 ## Current capabilities
 
-The v0.9.4 release adds [live KVM `T7` Layer 1 cold-restore throughput results](../operations/benchmarks.md#v094-live-kvm), building on the [v0.9.3 qualification and 9-track heavy regression/chaos results](../operations/benchmarks.md#v093-live-kvm), [v0.9.2 10-track benchmarks](../operations/benchmarks.md#v092-live-kvm), [v0.9.1 limit-break/crash-recovery qualification](../operations/benchmarks.md#v091-live-kvm), and [v0.7.1 soak and ablation baselines](../operations/benchmarks.md#v071-live-kvm). See the [HTTP API](api.md) for preview-token and checkpoint planning limits.
+The v0.9.5 release adds [live KVM `T7` cold-restore and guest containment qualification](../operations/benchmarks.md#v095-live-kvm), building on the [v0.9.4 Layer 1 throughput results](../operations/benchmarks.md#v094-live-kvm), [v0.9.3 qualification and 9-track heavy regression/chaos results](../operations/benchmarks.md#v093-live-kvm), [v0.9.2 10-track benchmarks](../operations/benchmarks.md#v092-live-kvm), [v0.9.1 limit-break/crash-recovery qualification](../operations/benchmarks.md#v091-live-kvm), and [v0.7.1 soak and ablation baselines](../operations/benchmarks.md#v071-live-kvm). See the [HTTP API](api.md) for preview-token and checkpoint planning limits.
 
 | Area | Capability |
 | --- | --- |
