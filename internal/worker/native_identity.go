@@ -176,8 +176,8 @@ func verifyNative(tx *sql.Tx, o nativeOwner) error {
 	var matches bool
 	encoded := o.encoded()
 	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM metadata WHERE key=? AND value=?)
- 		AND (?='' OR EXISTS(SELECT 1 FROM metadata WHERE key=? AND value=?))
- 		AND (SELECT value FROM metadata WHERE key='pool_uuid')=?`,
+		AND (?='' OR EXISTS(SELECT 1 FROM metadata WHERE key=? AND value=?))
+		AND (SELECT value FROM metadata WHERE key='pool_uuid')=?`,
 		nativeOwnerKey+o.NativeID, encoded, o.LogicalSID, nativeBindingKey+o.LogicalSID, encoded, o.PoolUUID).Scan(&matches)
 	if err != nil {
 		return err
