@@ -104,6 +104,44 @@ func assertNativeState(t *testing.T, n *NodeResources, logical, state string) {
 	}
 }
 
+func TestStandbyPrecheckRetainsReadyOnInsufficientCPU(t *testing.T) {
+	f, _, g := nativeStandbyFixture(t, MeasuredHeadroom)
+	n := f.w.resources
+	if !n.PublishStandby(testStandbyID, g) {
+		t.Fatal("standby was not published")
+	}
+	busy, err := n.AcquireWithDisk(t.Context(), "busy", f.w.config.Home, 3000, 64<<20, 64<<20, 4)
+	fcMust(t, err)
+	if n.TryPopStandby(testStandbyID) {
+		t.Fatal("popped without takeover CPU headroom")
+	}
+	fcMust(t, busy.Finish(false, false))
+	if !n.TryPopStandby(testStandbyID) || n.TryPopStandby(testStandbyID) {
+		t.Fatal("expected exactly one pop when CPU returned")
+	}
+	take, err := f.ClaimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth)
+	fcMust(t, err)
+	if n.OwnsAnonymousStandby(testStandbyID) || len(n.AnonymousStandbys(f.w.config.Home)) != 0 {
+		t.Fatal("transferred native birth still counts as anonymous")
+	}
+	fcMust(t, take.Finish(true, true))
+}
+
+func TestStandbyRollbackReauthenticatesLiveBirth(t *testing.T) {
+	f, d, g := nativeStandbyFixture(t, Guaranteed)
+	n := f.w.resources
+	commit := func(tx *sql.Tx) error {
+		fcMust(t, tx.Rollback())
+		// The ledger still proves rollback, but the occupant has changed.
+		d.status.Run.StartTicks++
+		return unix.ENOSPC
+	}
+	_, err := f.claimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth, commit)
+	if !IsIndeterminateCustody(err) || d.kills != 0 || !n.NativeCustodyUnknown(testStandbyID) {
+		t.Fatalf("lost transfer ACK authorized a mismatched live stop: kills=%d err=%v", d.kills, err)
+	}
+}
+
 func TestClaimStandbyTransfersExactCustody(t *testing.T) {
 	for _, policy := range []MemoryPolicy{MeasuredHeadroom, Guaranteed} {
 		t.Run(string(policy), func(t *testing.T) {

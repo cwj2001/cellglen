@@ -139,6 +139,8 @@ type NodePressureSnapshot struct {
 	RemoteStoreAvailable      bool
 	ForegroundCreatesInFlight int
 	PSI                       PSIDecision
+
+	pressureInvalid bool // Cached resource pressure is not authoritative.
 }
 
 // DemotionCandidate describes a paused or locally hibernated sandbox. A zero
@@ -159,6 +161,8 @@ type DemotionCandidate struct {
 // is advisory: TryBeginTransition must refuse a busy or waking sandbox. The
 // executor must support concurrent calls and honor context cancellation.
 type DemotionExecutor interface {
+	// Return the independent foreground, store, and PSI I/O gates even if
+	// observing resource pressure fails; dwell demotions still need them.
 	PressureSnapshot(ctx context.Context) (NodePressureSnapshot, error)
 	ListCandidates(ctx context.Context) ([]DemotionCandidate, error)
 	TryBeginTransition(sandboxID string) (release func(), ok bool)
@@ -188,7 +192,7 @@ var (
 type TieredDemoter struct {
 	cfg            TieredDemoterConfig
 	executor       DemotionExecutor
-	reclaimStandby func(context.Context) bool
+	reclaimStandby func(context.Context) (bool, error)
 
 	// Only the sweep holding the gate updates policy, cooldowns and metrics.
 	// Workers return their outcomes to it; scrapes read immutable snapshots.
@@ -211,7 +215,7 @@ func NewTieredDemoter(cfg TieredDemoterConfig, executor DemotionExecutor) (*Tier
 	return newTieredDemoter(cfg, executor, nil)
 }
 
-func newTieredDemoter(cfg TieredDemoterConfig, executor DemotionExecutor, reclaimStandby func(context.Context) bool) (*TieredDemoter, error) {
+func newTieredDemoter(cfg TieredDemoterConfig, executor DemotionExecutor, reclaimStandby func(context.Context) (bool, error)) (*TieredDemoter, error) {
 	if executor == nil {
 		return nil, errors.New("tiered demoter requires an executor")
 	}
@@ -271,7 +275,6 @@ func (d *TieredDemoter) Start(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				// A failed observation aborts this sweep, not the loop.
 				_ = d.Sweep(ctx)
 			}
 		}
@@ -337,31 +340,36 @@ func (d *TieredDemoter) Sweep(ctx context.Context) error {
 	m := d.Metrics()
 	m.LastSweepAt = now
 	defer d.publish(&m)
-	if err := d.sample(ctx, &m); err != nil {
+	sampleErr := d.sample(ctx, &m)
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	p := &d.pressure
-	if (p.ioGated || !p.tier1Active && d.cfg.Tier1MaxIdleDuration == 0) &&
-		!p.tier2Active && (!p.remote || d.cfg.Tier2MaxIdleDuration == 0) {
-		return nil
+	tier1 := !p.ioGated && (d.cfg.Tier1MaxIdleDuration > 0 || !p.invalid && p.tier1Active)
+	tier2 := p.remote && (d.cfg.Tier2MaxIdleDuration > 0 || !p.invalid && p.tier2Active)
+	if !tier1 && !tier2 {
+		return sampleErr
 	}
 	candidates, err := d.executor.ListCandidates(ctx)
 	if err != nil {
+		if sampleErr != nil {
+			return errors.Join(sampleErr, err)
+		}
 		return err
 	}
 	queue := d.rank(candidates, now, &m)
 	if len(queue) > 0 {
-		if err := d.dispatch(ctx, queue, &m); err != nil {
-			return err
-		}
+		sampleErr = d.dispatch(ctx, queue, &m, sampleErr)
 	}
-	return ctx.Err()
+	// Cancellation can arrive while dispatch joins its last worker.
+	return cmp.Or(sampleErr, ctx.Err())
 }
 
 type demotionPressure struct {
 	tier1Active, tier2Active       bool
 	tier1Emergency, tier2Emergency bool
 	remote, foreground, ioGated    bool
+	invalid                        bool
 }
 
 func (d *TieredDemoter) sample(ctx context.Context, m *DemoterMetrics) error {
@@ -369,13 +377,16 @@ func (d *TieredDemoter) sample(ctx context.Context, m *DemoterMetrics) error {
 		return err
 	}
 	s, err := d.executor.PressureSnapshot(ctx)
-	if err != nil {
-		return err
-	}
 	p, c := &d.pressure, &d.cfg
 	p.remote = s.RemoteStoreAvailable
 	p.foreground = s.ForegroundCreatesInFlight > 0
 	p.ioGated = s.PSI.Supported && s.PSI.IOLevel == PressureLevelHigh
+	p.invalid = err != nil || s.pressureInvalid
+	if p.invalid {
+		// Keep hysteresis until a reliable sample returns, but don't use
+		// either latch or emergency override to authorize work now.
+		return err
+	}
 	// PSI can enter the same latch before the static thresholds are crossed.
 	if s.PSI.Supported && s.PSI.HibernateTier2 || s.RAMUtilization >= c.Tier1HighRAMPercent || s.ActiveVMSlotsUtilization >= c.Tier1HighSlotPercent {
 		p.tier1Active = true
@@ -449,7 +460,7 @@ func (d *TieredDemoter) rank(candidates []DemotionCandidate, now time.Time, m *D
 			continue
 		}
 		dwell := limit > 0 && idle >= limit
-		if active || dwell {
+		if dwell || active && !d.pressure.invalid {
 			queue = append(queue, scoredDemotion{c.SandboxID, c.Tier, idle, idle.Seconds() * float64(weight), dwell})
 			reclaimBeforePressure = reclaimBeforePressure || (d.reclaimStandby != nil && c.Tier == DemotionTierPaused && !dwell)
 		}
@@ -481,7 +492,7 @@ func (d *TieredDemoter) rank(candidates []DemotionCandidate, now time.Time, m *D
 
 // Wait for capacity *before* sampling again. A slot freed by a demotion is
 // not permission to start another one using the old pressure reading.
-func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m *DemoterMetrics) error {
+func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m *DemoterMetrics, sampleErr error) error {
 	finished := make(chan demotionResult, d.cfg.MaxConcurrentDemotions)
 	running := 0
 	collect := func() {
@@ -496,6 +507,7 @@ func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m 
 		}
 	}()
 
+	var reclaimErr error
 	var yieldedTier1, yieldedTier2 bool
 	resample := false
 	for _, job := range queue {
@@ -503,26 +515,39 @@ func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m 
 		if job.tier == DemotionTierHibernated {
 			yielded = &yieldedTier2
 		}
-		if *yielded {
+		if *yielded || job.tier == DemotionTierPaused && !job.dwell && reclaimErr != nil {
 			continue
 		}
 		if running == cap(finished) {
 			collect()
 		}
 		if resample {
-			if err := d.sample(ctx, m); err != nil {
-				return err
-			}
+			sampleErr = cmp.Or(sampleErr, d.sample(ctx, m))
 			resample = false
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		p := &d.pressure
-		if job.tier == DemotionTierPaused && !job.dwell && d.reclaimStandby != nil {
-			// No sandbox transition has begun. Retirement waits for a fresh
-			// resource sample even when the popped standby had to be fenced.
-			for p.tier1Active && !p.ioGated && (!p.foreground || p.tier1Emergency) && ctx.Err() == nil && d.reclaimStandby(ctx) {
-				if err := d.sample(ctx, m); err != nil {
-					return err
+		if job.tier == DemotionTierPaused && !job.dwell && d.reclaimStandby != nil && sampleErr == nil {
+			// Only genuine exhaustion permits escalating to a tenant.
+			// A retired standby needs a fresh, reliable pressure sample.
+			for !p.invalid && p.tier1Active && !p.ioGated && (!p.foreground || p.tier1Emergency) && ctx.Err() == nil {
+				reclaimed, err := d.reclaimStandby(ctx)
+				if err != nil {
+					reclaimErr = err
+					resample = true
+					break
 				}
+				if !reclaimed {
+					break
+				}
+				if sampleErr = d.sample(ctx, m); sampleErr != nil {
+					break
+				}
+			}
+			if reclaimErr != nil {
+				continue
 			}
 		}
 		if job.tier == DemotionTierPaused && p.ioGated {
@@ -535,7 +560,8 @@ func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m 
 			}
 			active, emergency = p.tier2Active, p.tier2Emergency
 		}
-		if !active && !job.dwell {
+		pressureValid := !p.invalid && sampleErr == nil
+		if !job.dwell && (!pressureValid || !active) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -551,7 +577,7 @@ func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m 
 		case flight != nil:
 			d.mu.Unlock()
 			continue
-		case p.foreground && !emergency:
+		case p.foreground && (!pressureValid || !emergency):
 			d.mu.Unlock()
 			*yielded = true
 			m.YieldedToForeground++
@@ -568,7 +594,10 @@ func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m 
 		go func() { finished <- d.demote(call, job) }()
 		resample = true
 	}
-	return nil
+	if sampleErr != nil && reclaimErr != nil {
+		return errors.Join(sampleErr, reclaimErr)
+	}
+	return cmp.Or(sampleErr, reclaimErr, ctx.Err())
 }
 
 type demotionOutcome uint8

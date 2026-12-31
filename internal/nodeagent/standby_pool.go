@@ -29,6 +29,7 @@ type standbyEntry struct {
 	vm      *worker.Standby
 	state   standbyState
 	readyAt time.Time
+	retry   bool // excluded from claims; no irreversible retirement effect yet
 }
 
 type standbyFlight struct {
@@ -53,7 +54,8 @@ type standbyPool struct {
 	paused     chan struct{}
 	quietUntil time.Time
 	cancelFill context.CancelFunc
-	fillDone   chan struct{}
+	filling    *standbyFlight
+	recovered  []string // retained anonymous births without a reusable descriptor
 	flight     *standbyFlight
 	metrics    standbyMetrics
 }
@@ -72,7 +74,10 @@ func (p *standbyPool) start() {
 		default:
 		}
 	})
-	p.engine.SetStandbySlotReclaimer(func(ctx context.Context) bool { return p.reclaim(ctx, evictSlots) })
+	p.engine.SetStandbySlotReclaimer(func(ctx context.Context) bool {
+		reclaimed, err := p.EvictFor(ctx, evictSlots)
+		return reclaimed && err == nil
+	})
 	p.agent.wg.Go(p.replenish)
 	p.agent.wg.Go(p.monitor)
 }
@@ -112,13 +117,61 @@ func (p *standbyPool) replenish() {
 	}
 }
 
+// Recovery never republishes an anonymous birth. Without the original target
+// and geometry, suppress fills until every retained owner has settled.
+func (p *standbyPool) retainedLocked() bool {
+	p.recovered = slices.DeleteFunc(p.recovered, func(id string) bool {
+		return !p.resources.OwnsAnonymousStandby(id)
+	})
+	return len(p.recovered) != 0
+}
+
+// Fenced births can settle outside the pool. Check them on the periodic
+// sweep, not on every iteration of the hot refill loop.
+func (p *standbyPool) reapSettledLocked() {
+	p.entries = slices.DeleteFunc(p.entries, func(e *standbyEntry) bool {
+		if e.state != standbyFenced || p.resources.OwnsAnonymousStandby(e.vm.NativeID) {
+			return false
+		}
+		p.memory -= e.vm.Geometry.MemoryBytes
+		p.counts[e.vm.TemplateID]--
+		return true
+	})
+}
+
+// Protect each ready foreground profile, not just those selected for warming.
+// The resource authority applies physical reserves and startup forecasts.
+func (p *standbyPool) foregroundDemand() worker.StandbyGeometry {
+	var g worker.StandbyGeometry
+	quota, disk := p.resources.DiskQuota()
+	for _, t := range p.agent.templateCatalogList() {
+		if !t.Ready {
+			continue
+		}
+		mb := int64(t.Profile.MemoryMB) << 20
+		if limit := p.agent.cfg.NodeResources.MemoryPoolBytes; limit > 0 && worker.StartupMemoryDemand(mb, p.resources.StartupMemoryPercent()) > limit {
+			continue
+		}
+		if disk {
+			bytes := worker.SandboxDiskDemand(t.Profile.DiskSizeMB)
+			if bytes > quota.MaxSandboxDiskBytes || bytes > quota.PoolBytes {
+				continue
+			}
+			g.DiskBytes = max(g.DiskBytes, bytes)
+			g.DiskInodes = quota.PerSandboxHostInodes
+		}
+		g.MemoryBytes = max(g.MemoryBytes, mb)
+	}
+	return g
+}
+
 // Reserve space before preparing. Even failed retirements count against both
 // hard bounds until custody is settled, not just against the resource ledger.
 func (p *standbyPool) reserveFill() *standbyEntry {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	switch {
-	case p.blockedLocked(), p.fillDone != nil, len(p.entries) >= p.cfg.MaxTotalStandbys:
+	case p.blockedLocked(), p.filling != nil, p.retainedLocked(), len(p.entries) >= p.cfg.MaxTotalStandbys:
 		return nil
 	case p.flight != nil || p.agent.wallTime().Before(p.quietUntil):
 		p.metrics.suppressed[suppressQuiet]++
@@ -144,26 +197,24 @@ func (p *standbyPool) reserveFill() *standbyEntry {
 			p.metrics.suppressed[suppressCapacity]++
 			continue
 		}
+		g := worker.StandbyGeometry{MemoryBytes: memory, VCPUs: info.Profile.CPUCount}
+		if p.resources.DiskQuotaEnabled() {
+			g.DiskBytes = worker.SandboxDiskDemand(info.Profile.DiskSizeMB)
+			g.DiskInodes = p.resources.SandboxHostInodeDemand()
+		}
 		e := &standbyEntry{state: standbyFilling, vm: &worker.Standby{
-			NativeID: "sb-" + randomID()[:32], TemplateID: t.TemplateID, TemplateIdentity: info.ManifestSHA256,
-			Geometry: worker.StandbyGeometry{MemoryBytes: memory},
+			NativeID: "sb-" + randomID()[:32], TemplateID: t.TemplateID, TemplateIdentity: info.ManifestSHA256, Geometry: g,
 		}}
 		p.entries = append(p.entries, e)
 		p.memory += memory
 		p.counts[t.TemplateID]++
-		p.fillDone = make(chan struct{})
+		p.filling = &standbyFlight{done: make(chan struct{})}
 		return e
 	}
 	return nil
 }
 
 func (p *standbyPool) fill(ctx context.Context) bool {
-	if p.resources.StandbyPressure(ctx) != nil {
-		p.mu.Lock()
-		p.metrics.suppressed[suppressPressure]++
-		p.mu.Unlock()
-		return false
-	}
 	e := p.reserveFill()
 	if e == nil {
 		return false
@@ -178,17 +229,24 @@ func (p *standbyPool) fill(ctx context.Context) bool {
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
-		close(p.fillDone)
-		p.fillDone, p.cancelFill = nil, nil
+		close(p.filling.done)
+		p.filling, p.cancelFill = nil, nil
 		p.mu.Unlock()
 	}()
 
 	v := e.vm
+	if err := p.resources.StandbyProfilePressure(ctx, p.foregroundDemand(), v.Geometry); err != nil {
+		p.mu.Lock()
+		p.metrics.suppressed[suppressPressure]++
+		p.finishLocked(e, nil)
+		p.mu.Unlock()
+		return false
+	}
 	meta, ok := p.engine.StandbyTemplate(v.TemplateID, v.TemplateIdentity)
 	if !ok || int64(meta.Manifest.MemMiB)<<20 != v.Geometry.MemoryBytes || ctx.Err() != nil {
 		p.mu.Lock()
 		p.metrics.suppressed[suppressTemplate]++
-		p.finishLocked(e, false)
+		p.finishLocked(e, nil)
 		p.mu.Unlock()
 		return false
 	}
@@ -200,7 +258,12 @@ func (p *standbyPool) fill(ctx context.Context) bool {
 		} else {
 			p.metrics.suppressed[suppressPrepare]++
 		}
-		p.finishLocked(e, worker.IsIndeterminateCustody(err))
+		if vm != nil {
+			e.vm = vm
+		}
+		if p.finishLocked(e, err) {
+			p.filling.err = err
+		}
 		p.mu.Unlock()
 		return false
 	}
@@ -216,7 +279,7 @@ func (p *standbyPool) fill(ctx context.Context) bool {
 	p.mu.Unlock()
 	cleanup, stop := p.drainContext()
 	defer stop()
-	p.retire(cleanup, e, evictDrain)
+	p.filling.err = p.retire(cleanup, e, evictDrain)
 	return false
 }
 
@@ -225,15 +288,26 @@ func (p *standbyPool) current(vm *worker.Standby) bool {
 	return ok && t.Ready && t.ManifestSHA256 == vm.TemplateIdentity
 }
 
-func (p *standbyPool) finishLocked(e *standbyEntry, fenced bool) {
-	if fenced {
-		e.state = standbyFenced
-		return
-	}
+// Only unresolved anonymous custody occupies the pool. A transferred birth
+// belongs to the tenant ledger even when its execution has to be fenced.
+func (p *standbyPool) finishLocked(e *standbyEntry, err error) bool {
 	idx := slices.Index(p.entries, e)
+	if err != nil && p.resources.OwnsAnonymousStandby(e.vm.NativeID) {
+		if !worker.IsIndeterminateCustody(err) && (errors.Is(err, worker.ErrStandbyRetirementRetry) ||
+			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			e.state, e.retry = standbyRetiring, true
+			// A transient failure must not starve later victims in a drain.
+			copy(p.entries[idx:], p.entries[idx+1:])
+			p.entries[len(p.entries)-1] = e
+		} else {
+			e.state = standbyFenced
+		}
+		return true
+	}
 	p.entries = slices.Delete(p.entries, idx, idx+1)
 	p.memory -= e.vm.Geometry.MemoryBytes
 	p.counts[e.vm.TemplateID]--
+	return false
 }
 
 func (p *standbyPool) findLocked(id string) *standbyEntry {
@@ -248,7 +322,7 @@ func (p *standbyPool) findLocked(id string) *standbyEntry {
 func (p *standbyPool) anonymous(id string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.findLocked(id) != nil
+	return p.findLocked(id) != nil || slices.Contains(p.recovered, id)
 }
 
 // An asynchronous resource fence revokes claimability independently of the
@@ -258,9 +332,11 @@ func (p *standbyPool) fenceAnonymous(id string) bool {
 	defer p.mu.Unlock()
 	e := p.findLocked(id)
 	if e == nil {
-		return false
+		return slices.Contains(p.recovered, id)
 	}
-	e.state = standbyFenced
+	if e.state == standbyReady || e.retry {
+		e.state, e.retry = standbyFenced, false
+	}
 	return true
 }
 
@@ -281,9 +357,23 @@ func (p *standbyPool) monitor() {
 		case <-p.wake:
 			p.reclaimDeficit(ctx, p.resources.StandbyHeadDeficit)
 		case <-ticker.C:
-			p.reclaimDeficit(ctx, func() error { return p.resources.StandbyPressure(ctx) })
+			p.mu.Lock()
+			p.reapSettledLocked()
+			paused, occupied := p.paused != nil, len(p.entries) != 0
+			p.mu.Unlock()
+			if paused {
+				if !p.agent.selfFenced.Load() && ctx.Err() == nil {
+					_ = p.agent.drainStandbys()
+				}
+				continue
+			}
+			if !occupied {
+				continue
+			}
+			g := p.foregroundDemand()
+			p.reclaimDeficit(ctx, func() error { return p.resources.StandbyProfilePressure(ctx, g, worker.StandbyGeometry{}) })
 			for {
-				if ok, _ := p.EvictFor(ctx, evictTTL); !ok {
+				if ok, err := p.EvictFor(ctx, evictTTL); !ok || err != nil {
 					break
 				}
 			}
@@ -296,6 +386,8 @@ func (p *standbyPool) reclaimDeficit(ctx context.Context, observe func() error) 
 		deficit := observe()
 		var why standbyReason
 		switch {
+		case errors.Is(deficit, worker.ErrStandbyFillConflict):
+			why = evictFill
 		case errors.Is(deficit, worker.ErrMemoryDeficit):
 			why = evictMemory
 		case errors.Is(deficit, worker.ErrDiskDeficit):
@@ -305,15 +397,10 @@ func (p *standbyPool) reclaimDeficit(ctx context.Context, observe func() error) 
 		default:
 			return
 		}
-		if ok, _ := p.EvictFor(ctx, why); !ok {
+		if ok, err := p.EvictFor(ctx, why); !ok || err != nil {
 			return
 		}
 	}
-}
-
-func (p *standbyPool) reclaim(ctx context.Context, why standbyReason) bool {
-	ok, _ := p.EvictFor(ctx, why)
-	return ok
 }
 
 // EvictFor coalesces concurrent requests into one complete retirement. Each
@@ -328,39 +415,40 @@ func (p *standbyPool) EvictFor(ctx context.Context, why standbyReason) (bool, er
 		p.mu.Unlock()
 		return f.wait(ctx)
 	}
-	now := p.agent.wallTime()
+	// Foreground work can arrive after background admission but before
+	// publication. Cancel that fill first, even if it holds the only slot.
+	fill := p.filling
 	var victim *standbyEntry
-	for _, e := range p.entries {
-		if e.state != standbyReady {
-			continue
+	if fill != nil && why != evictTTL && why != evictDrain {
+		if p.cancelFill != nil {
+			p.cancelFill()
 		}
-		if why == evictTTL && !p.expired(e, now) {
-			if p.current(e.vm) {
-				continue
-			}
-			why = evictStale
+	} else {
+		if why != evictFill {
+			victim, why = p.victimLocked(why)
 		}
-		victim = e
-		break
-	}
-	if victim == nil {
-		p.mu.Unlock()
-		return false, nil
+		if victim == nil {
+			p.mu.Unlock()
+			return false, nil
+		}
+		if victim.state == standbyReady {
+			p.resources.WithdrawStandby(victim.vm.NativeID)
+		}
+		victim.state, victim.retry = standbyRetiring, false
 	}
 	f := &standbyFlight{done: make(chan struct{})}
 	p.flight = f
-	p.resources.WithdrawStandby(victim.vm.NativeID)
-	victim.state = standbyRetiring
-	if p.cancelFill != nil {
-		p.cancelFill()
-	}
 	if why != evictDrain {
 		p.agent.wg.Add(1)
 	}
 	p.mu.Unlock()
 
 	finish := func(cleanup context.Context) {
-		f.err = p.retire(cleanup, victim, why)
+		if victim != nil {
+			f.err = p.retire(cleanup, victim, why)
+		} else if _, f.err = fill.wait(cleanup); f.err == nil {
+			f.err = p.resources.AwaitStandbySample(cleanup, time.Now())
+		}
 		p.mu.Lock()
 		p.quietUntil = p.agent.wallTime().Add(standbyQuietPeriod)
 		p.flight = nil
@@ -382,6 +470,29 @@ func (p *standbyPool) EvictFor(ctx context.Context, why standbyReason) (bool, er
 	return f.wait(ctx)
 }
 
+func (p *standbyPool) victimLocked(why standbyReason) (*standbyEntry, standbyReason) {
+	now := p.agent.wallTime()
+	for _, e := range p.entries {
+		if e.retry {
+			if why != evictDrain {
+				why = evictRetry
+			}
+			return e, why
+		}
+		if e.state != standbyReady {
+			continue
+		}
+		if why == evictTTL && !p.expired(e, now) {
+			if p.current(e.vm) {
+				continue
+			}
+			return e, evictStale
+		}
+		return e, why
+	}
+	return nil, why
+}
+
 func (f *standbyFlight) wait(ctx context.Context) (bool, error) {
 	select {
 	case <-ctx.Done():
@@ -393,18 +504,17 @@ func (f *standbyFlight) wait(ctx context.Context) (bool, error) {
 
 func (p *standbyPool) retire(ctx context.Context, e *standbyEntry, why standbyReason) error {
 	start := time.Now()
-	err := p.engine.RetireStandby(ctx, e.vm)
-	lost := err != nil
-	if why != evictDrain {
-		err = errors.Join(err, p.resources.AwaitStandbySample(ctx, time.Now()))
+	retireErr := p.engine.RetireStandby(ctx, e.vm)
+	err := retireErr
+	if why != evictDrain && err == nil {
+		err = p.resources.AwaitStandbySample(ctx, time.Now())
 	}
 	p.mu.Lock()
 	p.metrics.evictions[why]++
 	p.metrics.duration[why] += time.Since(start)
-	if lost {
+	if p.finishLocked(e, retireErr) {
 		p.metrics.unrecovered[why]++
 	}
-	p.finishLocked(e, lost)
 	p.mu.Unlock()
 	return err
 }
@@ -413,6 +523,12 @@ func (p *standbyPool) pause() {
 	p.mu.Lock()
 	if p.paused == nil {
 		p.paused = make(chan struct{})
+		p.resources.WithdrawStandbyPool(p.agent.cfg.Worker.Home)
+		for _, e := range p.entries {
+			if e.state == standbyReady {
+				e.state, e.retry = standbyRetiring, true
+			}
+		}
 	}
 	if p.cancelFill != nil {
 		p.cancelFill()
@@ -435,23 +551,29 @@ func (p *standbyPool) drainContext() (context.Context, context.CancelFunc) {
 
 func (p *standbyPool) drain(ctx context.Context) error {
 	p.mu.Lock()
-	fill := p.fillDone
+	fill := p.filling
+	limit := len(p.entries)
 	p.mu.Unlock()
 	if fill != nil {
-		select {
-		case <-fill:
-		case <-ctx.Done():
-			return ctx.Err()
+		if _, err := fill.wait(ctx); err != nil && ctx.Err() != nil {
+			return err
 		}
 	}
 	var result error
-	for {
+	for range limit {
 		ok, err := p.EvictFor(ctx, evictDrain)
 		result = errors.Join(result, err)
 		if !ok {
-			return result
+			break
 		}
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reapSettledLocked()
+	if p.retainedLocked() || len(p.entries) != 0 {
+		return errors.Join(result, errors.New("standby retirement pending"))
+	}
+	return result
 }
 
 func (a *Agent) drainStandbys() error {
@@ -464,6 +586,14 @@ func (a *Agent) drainStandbys() error {
 	err := p.drain(drainCtx)
 	if err != nil {
 		slog.Warn("standby drain incomplete", "error", err)
+		return err
 	}
-	return err
+	// A newer policy may have committed while retirement ran. A failed
+	// drain stays paused and the monitor retries it before refilling.
+	a.mu.Lock()
+	if !a.policy.Draining && !a.closed && !a.selfFenced.Load() {
+		p.resume()
+	}
+	a.mu.Unlock()
+	return nil
 }

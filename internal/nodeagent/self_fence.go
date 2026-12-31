@@ -240,12 +240,10 @@ func (a *Agent) selfFenceNode(reason string) {
 		for id := range pending {
 			a.retireSandboxBrokerSession(id)
 		}
-		if a.drainStandbys() != nil {
-			complete = false
-		}
+		standbyPending := a.drainStandbys() != nil
 		a.convergeFencedTeardown(killCtx, pending, true)
 		a.mu.Lock()
-		a.fencePending, a.fenceInventoryPending = pending, !complete
+		a.fencePending, a.fenceInventoryPending, a.fenceStandbyPending = pending, !complete, standbyPending
 		a.mu.Unlock()
 	})
 	if persistDone != nil {
@@ -364,10 +362,10 @@ func (a *Agent) retryFencedTeardown(ctx context.Context) {
 	// Native teardown can converge while the journal writer is still blocked.
 	a.persistFence()
 	a.mu.Lock()
-	targets, incomplete := a.fencePending, a.fenceInventoryPending
+	targets, incomplete, standbyPending := a.fencePending, a.fenceInventoryPending, a.fenceStandbyPending
 	a.fencePending = nil
 	a.mu.Unlock()
-	if len(targets) == 0 && !incomplete {
+	if len(targets) == 0 && !incomplete && !standbyPending {
 		return
 	}
 	if targets == nil {
@@ -379,8 +377,11 @@ func (a *Agent) retryFencedTeardown(ctx context.Context) {
 		incomplete = !a.collectFencedInventory(ctx, targets)
 	}
 	a.convergeFencedTeardown(ctx, targets, false)
+	if standbyPending {
+		standbyPending = a.drainStandbys() != nil
+	}
 	a.mu.Lock()
-	a.fencePending, a.fenceInventoryPending = targets, incomplete
+	a.fencePending, a.fenceInventoryPending, a.fenceStandbyPending = targets, incomplete, standbyPending
 	a.mu.Unlock()
 }
 

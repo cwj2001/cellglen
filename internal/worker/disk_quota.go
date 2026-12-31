@@ -533,11 +533,9 @@ func prospectiveDiskBudget(cfg *DiskQuotaConfig, df diskFrame, committedBytes, c
 	}
 	poolAvailBytes := saturatingAdd(saturatingSub(cfg.PoolBytes, committedBytes), creditedBytes)
 	poolAvailInodes := saturatingAdd(saturatingSub(cfg.InodePool, committedInodes), creditedInodes)
-	reserveBytes := saturatingAdd(cfg.HeadroomBytes, cfg.RecoveryReserveBytes)
-	reserveInodes := saturatingAdd(cfg.HeadroomInodes, cfg.RecoveryReserveInodes)
-	fsAvailBytes := saturatingAdd(saturatingSub(saturatingSub(df.availBytes, reserveBytes), unconsumedBytes), creditedUnconsumedBytes)
-	fsAvailInodes := saturatingAdd(saturatingSub(saturatingSub(df.freeInodes, reserveInodes), unconsumedInodes), creditedUnconsumedInodes)
-	return min(poolAvailBytes, fsAvailBytes), min(poolAvailInodes, fsAvailInodes)
+	fsAvailBytes, fsAvailInodes := physicalDiskBudget(cfg, df, unconsumedBytes, unconsumedInodes)
+	return min(poolAvailBytes, saturatingAdd(fsAvailBytes, creditedUnconsumedBytes)),
+		min(poolAvailInodes, saturatingAdd(fsAvailInodes, creditedUnconsumedInodes))
 }
 
 func prospectiveCacheBudget(cfg *DiskQuotaConfig, df diskFrame, committedCacheBytes, committedCacheInodes, unconsumedBytes, unconsumedInodes int64) (availBytes, availInodes int64) {
@@ -546,11 +544,15 @@ func prospectiveCacheBudget(cfg *DiskQuotaConfig, df diskFrame, committedCacheBy
 	}
 	budgetAvailBytes := saturatingSub(cfg.CacheBudgetBytes, committedCacheBytes)
 	budgetAvailInodes := saturatingSub(cfg.CacheBudgetInodes, committedCacheInodes)
+	fsAvailBytes, fsAvailInodes := physicalDiskBudget(cfg, df, unconsumedBytes, unconsumedInodes)
+	return min(budgetAvailBytes, fsAvailBytes), min(budgetAvailInodes, fsAvailInodes)
+}
+
+func physicalDiskBudget(cfg *DiskQuotaConfig, df diskFrame, unconsumedBytes, unconsumedInodes int64) (availBytes, availInodes int64) {
 	reserveBytes := saturatingAdd(cfg.HeadroomBytes, cfg.RecoveryReserveBytes)
 	reserveInodes := saturatingAdd(cfg.HeadroomInodes, cfg.RecoveryReserveInodes)
-	fsAvailBytes := saturatingSub(saturatingSub(df.availBytes, reserveBytes), unconsumedBytes)
-	fsAvailInodes := saturatingSub(saturatingSub(df.freeInodes, reserveInodes), unconsumedInodes)
-	return min(budgetAvailBytes, fsAvailBytes), min(budgetAvailInodes, fsAvailInodes)
+	return saturatingSub(saturatingSub(df.availBytes, reserveBytes), unconsumedBytes),
+		saturatingSub(saturatingSub(df.freeInodes, reserveInodes), unconsumedInodes)
 }
 
 func validDiskCacheKind(kind DiskCacheKind) bool {

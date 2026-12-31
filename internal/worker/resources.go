@@ -274,6 +274,9 @@ type NodeResources struct {
 	native                      map[string]nativeOwner // both keys of each committed ownership record
 	nativeSync                  func(*os.File) error
 	knownResidents              map[string]bool
+	fillingStandbys             map[string]standbyCharge // active fills and failed fills awaiting retirement
+	standbyFillPending          standbyCharge            // subset of pending resource amounts
+	standbyFillCPU              int64
 	readyStandbys               map[string]evictableStandbyCharge
 	evictableStandbys           map[string]evictableStandbyCharge
 	evictableCharge             standbyCharge
@@ -1827,6 +1830,7 @@ func (n *NodeResources) persistAdmission(w *resourceWaiter) (*StartupClaim, erro
 	if !committed {
 		delete(n.claims, w.sid)
 		n.releasePendingLocked(c)
+		delete(n.fillingStandbys, w.sid)
 		r := w.credit
 		n.adjustCommitmentLocked(-w.memoryDebit(r.charge), r.diskBytes-w.diskBytes, r.diskInodes-w.diskInodes, 0, 0)
 		n.reservationErrorLocked(w, writeErr)
@@ -2162,6 +2166,10 @@ func (n *NodeResources) releasePendingLocked(c *StartupClaim) {
 	n.pending -= c.memory
 	n.pendingDiskBytes -= c.diskBytes
 	n.pendingDiskInodes -= c.diskInodes
+	if c.native.State == nativeFilling {
+		n.standbyFillPending.add(standbyCharge{memory: -c.memory, diskBytes: -c.diskBytes, diskInodes: -c.diskInodes})
+		n.standbyFillCPU -= c.cpu
+	}
 }
 
 // Finish releases startup CPU. Unknown cleanup keeps RAM; only a successful

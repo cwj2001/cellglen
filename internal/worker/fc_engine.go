@@ -2132,7 +2132,9 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 	if b.nativeID != nativeID || b.resourceSID != i.ID {
 		return false, errIndeterminateCustody
 	}
-	if b.nativeID != b.resourceSID {
+	// Anonymous rollback and startup reaping require the same registered
+	// process and cgroup proof as an aliased tenant before a slot-directed kill.
+	if b.nativeID != b.resourceSID || resources.nativeFor(i.ID).NativeID != "" {
 		st, r, err := f.aliasStatus(ctx, b, retained, true)
 		if errors.Is(err, errResidentOwner) {
 			return false, errors.Join(errIndeterminateCustody, err)

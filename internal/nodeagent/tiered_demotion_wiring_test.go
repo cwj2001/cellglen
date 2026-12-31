@@ -239,6 +239,41 @@ func TestAgentPressureCountsBlockedCreates(t *testing.T) {
 	mustOK(t, s.Remove(t.Context(), q.ID))
 }
 
+func TestTieredDemotionDoesNotEscalatePartialCapacity(t *testing.T) {
+	h, e := autoPauseHarness(t, 14000, 14002)
+	h.cfg.TieredDemotion = &TieredDemoterConfig{SweepInterval: time.Hour}
+	s := startSuspensionHarness(t, h, e, true)
+	ctx, a := t.Context(), h.agent
+	mustOK(t, s.ApplyPolicy(ctx, NodePolicy{Version: 1, MaxInstances: 1, MaxSnapshots: 1}))
+	q := h.request()
+	q.AutoPause = true
+	i, err := s.Create(ctx, q)
+	mustOK(t, err)
+	setWallTime(a, i.ExpiresAt)
+	a.expiryWheel.Advance(i.ExpiresAt)
+	waitAutoPausePhase(t, a, i.ID, "paused")
+
+	// Closing the resource authority leaves its cached counters visible,
+	// alongside a valid SQL count indicating full resident VM capacity.
+	mustOK(t, h.resources.Close())
+	pressure, err := a.PressureSnapshot(ctx)
+	mustOK(t, err)
+	if pressure.ActiveVMSlotsUtilization != 100 {
+		t.Fatalf("resident pressure is not at the slot ceiling: %+v", pressure)
+	}
+	d := a.TieredDemoter()
+	candidates, err := a.ListCandidates(ctx)
+	mustOK(t, err)
+	if len(candidates) != 1 || candidates[0].Tier != DemotionTierPaused ||
+		a.wallTime().Sub(candidates[0].LastActiveAt) < d.cfg.MinIdleBeforeDemote {
+		t.Fatalf("expected a paused tenant eligible for pressure demotion: %+v", candidates)
+	}
+	mustOK(t, d.Sweep(ctx))
+	if m := d.Metrics(); m.Tier1ToTier2Success != 0 || m.Tier1ToTier2Failed != 0 {
+		t.Fatalf("partial capacity admitted a pressure demotion: %+v", m)
+	}
+}
+
 type aliasedDemotionEngine struct {
 	worker.Engine
 	home, sid, nativeID string

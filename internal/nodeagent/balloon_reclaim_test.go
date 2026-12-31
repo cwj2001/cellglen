@@ -702,6 +702,8 @@ func TestBalloonStandbyReclaimResamplesBeforeInflation(t *testing.T) {
 		{"two victims relieve pressure", []HostMemoryPressure{balloonDeficit(64), low}, nil, []string{"evict", "sample", "evict", "sample"}, nil},
 		{"victims exhausted under pressure", []HostMemoryPressure{balloonDeficit(64), balloonDeficit(32)}, nil, []string{"evict", "sample", "evict", "sample", "empty"}, []int64{32}},
 		{"missing sample prevents inflation", []HostMemoryPressure{{}}, unavailable, []string{"evict", "sample"}, nil},
+		{"zero total under PSI", []HostMemoryPressure{{PSI: PSIDecision{Supported: true, MemoryLevel: PressureLevelElevated}}}, errBalloonHostMemoryTotal, []string{"evict", "sample"}, nil},
+		{"negative total", []HostMemoryPressure{{TotalBytes: -1}}, errBalloonHostMemoryTotal, []string{"evict", "sample"}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lab := newBalloonLab(t, BalloonReclaimConfig{}, "vm")
@@ -709,24 +711,30 @@ func TestBalloonStandbyReclaimResamplesBeforeInflation(t *testing.T) {
 			var events []string
 			sampled := 0
 			report, err := lab.BalloonReclaimController.reconcile(t.Context(), balloonDeficit(128), []SandboxBalloonCandidate{balloonCandidate("vm")},
-				func(context.Context) bool {
+				func(context.Context) (bool, error) {
 					checkBalloonPatches(t, vm)
 					if sampled == len(tc.samples) {
 						events = append(events, "empty")
-						return false
+						return false, nil
 					}
 					events = append(events, "evict")
-					return true
+					return true, nil
 				},
 				func(context.Context) (HostMemoryPressure, error) {
 					checkBalloonPatches(t, vm)
 					events = append(events, "sample")
 					sampled++
-					return tc.samples[sampled-1], tc.err
+					if tc.err == unavailable {
+						return HostMemoryPressure{}, unavailable
+					}
+					return tc.samples[sampled-1], nil
 				},
 			)
 			if !errors.Is(err, tc.err) || !slices.Equal(events, tc.want) || report.Inflated != len(tc.patches) {
 				t.Fatalf("reconciliation = %+v, %v; events = %v, want %v", report, err, events, tc.want)
+			}
+			if tc.err == errBalloonHostMemoryTotal && (report.Errors != 1 || lab.Metrics().Errors != 1) {
+				t.Fatalf("invalid memory sample not counted: %+v, %+v", report, lab.Metrics())
 			}
 			checkBalloonPatches(t, vm, tc.patches...)
 		})
@@ -739,10 +747,10 @@ func TestBalloonStandbyReclaimRefreshesGuestSafety(t *testing.T) {
 	high := balloonDeficit(128)
 	victim := true
 	report, err := lab.BalloonReclaimController.reconcile(t.Context(), high, []SandboxBalloonCandidate{balloonCandidate("vm")},
-		func(context.Context) bool {
+		func(context.Context) (bool, error) {
 			evicted := victim
 			victim = false
-			return evicted
+			return evicted, nil
 		},
 		func(context.Context) (HostMemoryPressure, error) {
 			vm.mu.Lock()
@@ -756,6 +764,72 @@ func TestBalloonStandbyReclaimRefreshesGuestSafety(t *testing.T) {
 	checkBalloonPatches(t, vm)
 }
 
+func TestBalloonStandbySafetyDeflatesDuringIdleDwellAndCooldown(t *testing.T) {
+	evictionFailed := errors.New("standby eviction failed")
+	for _, tc := range []struct {
+		name       string
+		sample     HostMemoryPressure
+		err        error
+		wantTarget int64
+		wantStarts int
+	}{
+		{"pressure drops to deadband", HostMemoryPressure{TotalBytes: 1000 << 20, AvailableBytes: 300 << 20}, nil, 96, 1},
+		{"pressure drops below low watermark", HostMemoryPressure{TotalBytes: 1000 << 20, AvailableBytes: 900 << 20}, nil, 0, 1},
+		{"first eviction fails", HostMemoryPressure{}, evictionFailed, 96, 1},
+		{"later eviction fails", balloonDeficit(64), evictionFailed, 96, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lab := newBalloonLab(t, BalloonReclaimConfig{}, "before", "after", "healthy")
+			before, after, healthy := balloonCandidate("before"), balloonCandidate("after"), balloonCandidate("healthy")
+			lab.reconcile(t, balloonDeficit(256), before, after)
+			before.LastActiveAt, after.LastActiveAt = lab.now(), lab.now()
+			bumpOOM := func(vm *balloonTestVM) {
+				vm.mu.Lock()
+				vm.stats.OOMKill++
+				vm.mu.Unlock()
+			}
+			bumpOOM(lab.vms["before"])
+
+			high := balloonDeficit(64)
+			high.PSI = PSIDecision{Supported: true, MemoryLevel: PressureLevelElevated}
+			starts, samples := 0, 0
+			report, err := lab.BalloonReclaimController.reconcile(t.Context(), high, []SandboxBalloonCandidate{before, after, healthy},
+				func(context.Context) (bool, error) {
+					starts++
+					checkBalloonPatches(t, lab.vms["before"], 128, 96)
+					checkBalloonPatches(t, lab.vms["after"], 128)
+					if tc.err != nil && starts == tc.wantStarts {
+						bumpOOM(lab.vms["after"])
+						return false, tc.err
+					}
+					return true, nil
+				},
+				func(context.Context) (HostMemoryPressure, error) {
+					samples++
+					if samples > 1 || tc.sample.TotalBytes == 0 {
+						t.Fatal("sampled pressure without a successful eviction")
+					}
+					if tc.err == nil {
+						bumpOOM(lab.vms["after"])
+					}
+					return tc.sample, nil
+				},
+			)
+			wantSamples := tc.wantStarts
+			if tc.err != nil {
+				wantSamples--
+			}
+			if !errors.Is(err, tc.err) || starts != tc.wantStarts || samples != wantSamples || report.Deflated != 2 || report.Inflated != 0 {
+				t.Fatalf("reconciliation = %+v, %v; eviction calls = %d, pressure samples = %d", report, err, starts, samples)
+			}
+			checkBalloonDecision(t, report.Decisions[0], "deflated", 128, 96)
+			checkBalloonDecision(t, report.Decisions[1], "deflated", 128, tc.wantTarget)
+			checkBalloonPatches(t, lab.vms["after"], 128, tc.wantTarget)
+			checkBalloonPatches(t, lab.vms["healthy"])
+		})
+	}
+}
+
 func TestBalloonStandbyReclaimDoesNotDelayDeflation(t *testing.T) {
 	t.Run("pressure drop does not reclaim", func(t *testing.T) {
 		lab := newBalloonLab(t, BalloonReclaimConfig{}, "vm")
@@ -764,9 +838,9 @@ func TestBalloonStandbyReclaimDoesNotDelayDeflation(t *testing.T) {
 		lab.advance(time.Minute)
 		low := HostMemoryPressure{TotalBytes: 8192 << 20, AvailableBytes: 4096 << 20}
 		report, err := lab.BalloonReclaimController.reconcile(t.Context(), low, []SandboxBalloonCandidate{candidate},
-			func(context.Context) bool {
+			func(context.Context) (bool, error) {
 				t.Fatal("deflation on low pressure asked for standby eviction")
-				return false
+				return false, nil
 			}, nil)
 		mustOK(t, err)
 		if report.Deflated != 1 {
@@ -795,13 +869,13 @@ func TestBalloonStandbyReclaimDoesNotDelayDeflation(t *testing.T) {
 			done := make(chan result, 1)
 			go func() {
 				report, err := lab.BalloonReclaimController.reconcile(ctx, balloonDeficit(64), []SandboxBalloonCandidate{unsafe, idle},
-					func(ctx context.Context) bool {
+					func(ctx context.Context) (bool, error) {
 						close(entered)
 						select {
 						case <-release:
 						case <-ctx.Done():
 						}
-						return false
+						return false, nil
 					}, nil)
 				done <- result{report, err}
 			}()

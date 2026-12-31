@@ -558,19 +558,13 @@ recheckAdmission:
 		out := a.policyLocked(ctx, q.Policy)
 		replaced := previous != nil && previous != a.tieredDemoter()
 		pool := a.standbyPool
-		changed := pool != nil && draining != a.policy.Draining
-		if changed {
+		drain := pool != nil && (draining != a.policy.Draining || out.Code == "" && a.policy.Draining)
+		if drain {
 			pool.pause()
 		}
 		a.mu.Unlock()
-		if changed {
-			_ = a.drainStandbys()
-			// A newer policy may have committed while native retirement ran.
-			a.mu.Lock()
-			if !a.policy.Draining {
-				pool.resume()
-			}
-			a.mu.Unlock()
+		if drain && a.drainStandbys() != nil && out.Code == "" {
+			out = pending()
 		}
 		if replaced {
 			previous.Stop() // A draining sweep may itself be waiting for a.mu.

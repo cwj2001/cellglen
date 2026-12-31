@@ -41,6 +41,7 @@ type capacitySnapshot struct {
 	unconsumedDiskBytes              int64
 	unconsumedDiskInodes             int64
 	evictable                        standbyCharge
+	standbyFillPending               standbyCharge
 }
 
 // Only pool commitments are advisory. Physical counters, unconsumed disk
@@ -75,8 +76,9 @@ func (n *NodeResources) capacityLocked() capacitySnapshot {
 		frameReason:     n.frame.reason,
 		stateAvailBytes: n.frame.stateAvailBytes, stateFreeInodes: n.frame.stateFreeInodes,
 		stateTotalInodes: n.frame.stateTotalInodes, stateObserved: n.frame.stateObserved,
-		ledgerUnavailable: n.ledgerErr != nil || n.observeLedgerErr != nil,
-		evictable:         n.evictableCharge,
+		ledgerUnavailable:  n.ledgerErr != nil || n.observeLedgerErr != nil,
+		evictable:          n.evictableCharge,
+		standbyFillPending: n.standbyFillPending,
 	}
 	if n.frame.err != nil {
 		s.frameReason = "node resource observation unavailable"
@@ -145,6 +147,10 @@ type PlacementCapacityObservation struct {
 	SampleAgeMillis         int64
 	SourceMaxAgeMillis      int64
 	ActiveStartupClaims     int64
+	// Background fill pending amounts do not overlap agent-scheduled starts.
+	StandbyFillPendingMemoryBytes int64
+	StandbyFillPendingDiskBytes   int64
+	StandbyFillPendingDiskInodes  int64
 }
 
 // StartupCPUCapacityMilli reads the published hard ceiling for one start, before
@@ -416,6 +422,9 @@ retry:
 	observation.SampleAgeMillis = ceilCapacityMillis(age)
 	observation.SourceMaxAgeMillis = ceilCapacityMillis(maxAge)
 	observation.ActiveStartupClaims = claims
+	observation.StandbyFillPendingMemoryBytes = cached.standbyFillPending.memory
+	observation.StandbyFillPendingDiskBytes = cached.standbyFillPending.diskBytes
+	observation.StandbyFillPendingDiskInodes = cached.standbyFillPending.diskInodes
 	return observation, n.db
 }
 

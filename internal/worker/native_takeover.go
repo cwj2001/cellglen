@@ -29,6 +29,41 @@ func (n *NodeResources) AcquireStandby(ctx context.Context, standbyID, home stri
 	return n.acquireRun(ctx, o, standbyID, home, g.VCPUs, n.StartupCPUDemand(g.VCPUs), g.MemoryBytes, g.DiskBytes, 0, g.DiskInodes, g.GuestInodes)
 }
 
+func (n *NodeResources) takeoverDemand(g StandbyGeometry) (int64, residentReservation) {
+	credit := residentReservation{exists: true, diskBytes: g.DiskBytes, diskInodes: g.DiskInodes}
+	if n.cfg.MemoryPolicy == MeasuredHeadroom {
+		return StartupMemoryDemand(g.MemoryBytes, n.cfg.StartupMemoryPercent), credit
+	}
+	credit.charge = g.MemoryBytes
+	return 0, credit
+}
+
+func (n *NodeResources) takeoverFitsLocked(cpu, memory int64, credit *residentReservation) bool {
+	if len(n.queue) != 0 || cpu <= 0 {
+		return false
+	}
+	frame := n.capacityLocked()
+	return n.admissionWithDisk(&frame, cpu, memory, credit.diskBytes, credit.diskInodes, credit).Accepting
+}
+
+// TryPopStandby withdraws advisory credit only if a transfer could start now.
+// This is not a grant: reserve repeats the check under both-ID exclusion.
+func (n *NodeResources) TryPopStandby(id string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	ready, ok := n.evictableStandbys[id]
+	if !ok {
+		return false
+	}
+	memory, credit := n.takeoverDemand(ready.geometry)
+	if !n.takeoverFitsLocked(n.StartupCPUDemand(ready.geometry.VCPUs), memory, &credit) {
+		return false
+	}
+	n.withdrawStandbyLocked(id)
+	n.publishCapacityLocked()
+	return true
+}
+
 // TakeoverClaim deliberately has no BeginNative or Register: the exact birth
 // and pinned cgroup already exist. Its lease participates in the same claim,
 // asynchronous fence and settlement machinery as an ordinary startup.
@@ -65,11 +100,7 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 	c := &StartupClaim{node: n, trace: phasetrace.FromContext(ctx), sid: sandboxID, native: x.to,
 		vcpus: g.VCPUs, cpu: n.StartupCPUDemand(g.VCPUs), declaredMemory: g.MemoryBytes, nativeIntent: true, transferring: true}
 	x.lease = c
-	c.previous = residentReservation{exists: true, charge: g.MemoryBytes, diskBytes: g.DiskBytes, diskInodes: g.DiskInodes}
-	if n.cfg.MemoryPolicy == MeasuredHeadroom {
-		c.previous.charge = 0
-		c.memory = StartupMemoryDemand(g.MemoryBytes, n.cfg.StartupMemoryPercent)
-	}
+	c.memory, c.previous = n.takeoverDemand(g)
 	c.opMu.Lock()
 	if err := x.reserve(ctx); err != nil {
 		c.opMu.Unlock()
@@ -183,8 +214,7 @@ func (x *nativeTransfer) reserve(ctx context.Context) error {
 			return errIndeterminateCustody
 		}
 	}
-	frame := n.capacityLocked()
-	if len(n.queue) != 0 || c.cpu <= 0 || !n.admissionWithDisk(&frame, c.cpu, c.memory, x.geometry.DiskBytes, x.geometry.DiskInodes, &c.previous).Accepting {
+	if !n.takeoverFitsLocked(c.cpu, c.memory, &c.previous) {
 		return ErrResourceUnavailable
 	}
 	if err := n.beginWorkLocked(); err != nil {

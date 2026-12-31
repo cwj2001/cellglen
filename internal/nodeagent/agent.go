@@ -100,6 +100,7 @@ type Agent struct {
 	fencedOps                    map[string]*fencedOp // Reserved together with active, under mu.
 	fencePending                 map[string]*fenceTarget
 	fenceInventoryPending        bool
+	fenceStandbyPending          bool
 	starts                       startupQueue                                 // Admissions, native handoff and readiness are serialized by mu.
 	removals                     map[string]*removalWait                      // Under mu; nil entry until the first exact replay.
 	pendingExits                 map[string]*worker.UnexpectedExitObservation // Under mu; emergency teardown retains active until durable.
@@ -457,6 +458,11 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	}
 	if err == nil {
 		err = a.startSandboxMetrics()
+	}
+	if p := a.standbyPool; p != nil {
+		p.mu.Lock()
+		p.recovered = r.AnonymousStandbys(c.Worker.Home)
+		p.mu.Unlock()
 	}
 	// A recovery RPC may report node fencing before the background listener
 	// exists, including on a path that will fail startup. Finish teardown
@@ -1158,7 +1164,18 @@ func (a *Agent) Close() error {
 		if pool := a.standbyPool; pool != nil {
 			pool.resources.SetStandbyEvictionSignal(nil)
 			pool.engine.SetStandbySlotReclaimer(nil)
-			a.closeErr = a.drainStandbys()
+			drainCtx, cancel := pool.drainContext()
+			a.closeErr = pool.drain(drainCtx)
+			// No monitor remains after Wait. Retry only pre-effect failures,
+			// bounded by the original shutdown deadline.
+			for errors.Is(a.closeErr, worker.ErrStandbyRetirementRetry) && drainCtx.Err() == nil {
+				select {
+				case <-drainCtx.Done():
+				case <-time.After(100 * time.Millisecond):
+					a.closeErr = pool.drain(drainCtx)
+				}
+			}
+			cancel()
 		}
 		a.closeErr = errors.Join(a.closeErr, a.closeTelemetry(), a.replaceEventSink(nil), a.closeVolumeStages())
 		if fc, ok := a.engine.(*worker.Firecracker); ok {

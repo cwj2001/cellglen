@@ -67,7 +67,7 @@ func TestStandbyFIFOAndCoalescedSlotReclaim(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("blocked FIFO head did not wake eviction")
 	}
-	if r.Admission(1000, vm.Geometry.MemoryBytes).Accepting || r.Status().Waiting != 1 || p.TryClaim(vm.TemplateID, vm.TemplateIdentity) != nil {
+	if r.Admission(1000, vm.Geometry.MemoryBytes).Accepting || r.Status().Waiting != 1 || p.candidate(vm.TemplateID, vm.TemplateIdentity) != nil {
 		t.Fatal("retiring victim was still advisory, granted, or claimable")
 	}
 	// A second eviction request must join the in-flight retirement, even
@@ -155,7 +155,7 @@ func TestStandbyTTLAndRefillBounds(t *testing.T) {
 		t.Fatal("standby expired too early")
 	}
 	setWallTime(h.agent, expires)
-	if p.TryClaim(vm.TemplateID, vm.TemplateIdentity) != nil {
+	if p.candidate(vm.TemplateID, vm.TemplateIdentity) != nil {
 		t.Fatal("expired standby was consumed")
 	}
 	_, err := p.EvictFor(t.Context(), evictTTL)
@@ -187,7 +187,7 @@ func TestStandbyFailedVictimNeverReentersPool(t *testing.T) {
 	}
 	setWallTime(h.agent, time.Now().Add(time.Hour))
 	p.fill(t.Context())
-	if p.TryClaim(vm.TemplateID, vm.TemplateIdentity) != nil || len(e.prepared) != 0 || h.resources.Admission(1000, vm.Geometry.MemoryBytes).Accepting {
+	if p.candidate(vm.TemplateID, vm.TemplateIdentity) != nil || len(e.prepared) != 0 || h.resources.Admission(1000, vm.Geometry.MemoryBytes).Accepting {
 		t.Fatal("released capacity or reused a victim of unproven retirement")
 	}
 	var metrics strings.Builder
@@ -208,7 +208,7 @@ func TestStandbyOnlyOneClaimCanPop(t *testing.T) {
 	popped := make(chan *standbyEntry, 16)
 	for range cap(popped) {
 		group.Go(func() {
-			if entry := p.TryClaim(vm.TemplateID, vm.TemplateIdentity); entry != nil {
+			if entry := p.candidate(vm.TemplateID, vm.TemplateIdentity); entry != nil && p.TryClaim(entry) {
 				popped <- entry
 			}
 		})
@@ -220,7 +220,7 @@ func TestStandbyOnlyOneClaimCanPop(t *testing.T) {
 	entry := <-popped
 	mustOK(t, e.consume(vm))
 	p.mu.Lock()
-	p.finishLocked(entry, false)
+	p.finishLocked(entry, nil)
 	p.mu.Unlock()
 }
 

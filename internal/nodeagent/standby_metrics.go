@@ -31,6 +31,8 @@ const (
 	evictTTL
 	evictStale
 	evictDrain
+	evictRetry
+	evictFill
 )
 
 const (
@@ -52,13 +54,13 @@ const (
 )
 
 var standbyStates = [...]string{"filling", "ready", "claiming", "retiring", "fenced"}
-var standbyReasons = [...]string{"memory", "disk", "inodes", "slots", "balloon", "demotion", "ttl", "stale", "drain"}
+var standbyReasons = [...]string{"memory", "disk", "inodes", "slots", "balloon", "demotion", "ttl", "stale", "drain", "retry", "fill"}
 var standbySuppressions = [...]string{"quiet", "foreground", "template", "capacity", "pressure", "prepare"}
 var standbyStages = [...]string{"miss", "claimed", "transfer", "rejected", "failed", "fenced"}
 
 type standbyMetrics struct {
 	claims      [len(standbyStages)]uint64
-	fallbacks   [len(standbyStages)]uint64
+	fallbacks   uint64
 	evictions   [len(standbyReasons)]uint64
 	duration    [len(standbyReasons)]time.Duration
 	unrecovered [len(standbyReasons)]uint64
@@ -71,6 +73,7 @@ func (p *standbyPool) writeMetrics(w io.Writer) error {
 	for _, e := range p.entries {
 		states[e.state]++
 	}
+	states[standbyFenced] += len(p.recovered)
 	m := p.metrics
 	p.mu.Unlock()
 	var b strings.Builder
@@ -86,9 +89,7 @@ func (p *standbyPool) writeMetrics(w io.Writer) error {
 		fmt.Fprintf(&b, "cellglen_standby_claims_total{stage=%q} %d\n", stage, m.claims[i])
 	}
 	header("fallbacks_total", "counter", "Cold launches after proven standby retirement.")
-	for _, i := range [...]int{claimTransfer, claimRejected} {
-		fmt.Fprintf(&b, "cellglen_standby_fallbacks_total{stage=%q} %d\n", standbyStages[i], m.fallbacks[i])
-	}
+	fmt.Fprintf(&b, "cellglen_standby_fallbacks_total{stage=%q} %d\n", standbyStages[claimRejected], m.fallbacks)
 	header("evictions_total", "counter", "Standby eviction attempts.")
 	for i, reason := range standbyReasons {
 		fmt.Fprintf(&b, "cellglen_standby_evictions_total{reason=%q} %d\n", reason, m.evictions[i])

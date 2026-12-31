@@ -30,6 +30,7 @@ type standbyTestEngine struct {
 	retired      chan string
 	claimed      chan string
 	cold         atomic.Int32
+	lookups      atomic.Int32
 	claimErr     error
 	afterPrepare func(context.Context)
 	onRetire     func(context.Context) error
@@ -41,6 +42,7 @@ func (e *standbyTestEngine) SetStandbySlotReclaimer(reclaim func(context.Context
 }
 
 func (e *standbyTestEngine) StandbyTemplate(id, identity string) (worker.TemplateMetadata, bool) {
+	e.lookups.Add(1)
 	m := e.catalog[0]
 	return m, m.ID == id && m.ManifestSHA256 == identity
 }
@@ -124,8 +126,13 @@ func (e *standbyTestEngine) Provision(ctx context.Context, i core.Instance, s co
 
 func standbyHarness(t *testing.T) (*harness, *standbyTestEngine, *staticDiskObservationSource) {
 	t.Helper()
+	return standbyHarnessWithRAM(t, 64<<20)
+}
+
+func standbyHarnessWithRAM(t *testing.T, bytes int64) (*harness, *standbyTestEngine, *staticDiskObservationSource) {
+	t.Helper()
 	source := &staticDiskObservationSource{obs: worker.ResourceObservation{CPUCount: 4, MemoryAvailableBytes: 12 << 30, MemoryTotalBytes: 16 << 30}}
-	cfg := worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "pool"), MemoryPoolBytes: 64 << 20, MemoryPolicy: worker.Guaranteed}
+	cfg := worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "pool"), MemoryPoolBytes: bytes, MemoryPolicy: worker.Guaranteed}
 	r, err := worker.NewNodeResourcesWithObservationSource(cfg, source)
 	mustOK(t, err)
 	t.Cleanup(func() { mustOK(t, r.Close()) })
@@ -159,10 +166,10 @@ func openStandby(t *testing.T, h *harness, e *standbyTestEngine) *worker.Standby
 	}
 	p := h.agent.standbyPool
 	p.mu.Lock()
-	done := p.fillDone
+	fill := p.filling
 	p.mu.Unlock()
-	if done != nil {
-		<-done
+	if fill != nil {
+		<-fill.done
 	}
 	if !p.anonymous(vm.NativeID) || !strings.HasPrefix(vm.NativeID, "sb-") || len(vm.NativeID) != 35 {
 		t.Fatalf("missing native custody: %v", vm)
@@ -215,9 +222,11 @@ func TestStandbyAdmittedCreateConsumption(t *testing.T) {
 	}{
 		{"sync", false, nil, 0, "claimed"},
 		{"async", true, nil, 0, "claimed"},
-		{"pre-transfer", false, worker.ErrStandbyNotTransferred, 1, "transfer"},
+		{"pre-transfer", false, worker.ErrStandbyNotTransferred, 0, "transfer"},
+		{"queued-after-pop", false, worker.ErrResourceUnavailable, 0, "failed"},
 		{"rejection-proof", false, worker.ErrStandbyRejected, 1, "rejected"},
 		{"response-lost", false, disposition{}, 0, "failed"},
+		{"tenant-fence", false, &Error{Pending: true, Started: true, CustodyUnknown: true}, 0, "fenced"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, e, _ := standbyHarness(t)
@@ -227,8 +236,11 @@ func TestStandbyAdmittedCreateConsumption(t *testing.T) {
 			q.StorageMode, q.StorageBindingID, q.Async = "none", "", tc.async
 			trace := phasetrace.NewRecorder("launch", 64)
 			i, err := h.agent.Create(phasetrace.WithRecorder(t.Context(), trace), q)
-			if tc.stage == "failed" {
+			if tc.stage == "failed" || tc.stage == "transfer" || tc.stage == "fenced" {
 				requirePending(t, err)
+				if tc.stage == "fenced" && !h.agent.hasUnknownCustody(q.ID) {
+					t.Fatal("tenant fence not retained by the agent")
+				}
 			} else {
 				mustOK(t, err)
 				ready := waitIdlePhase(t, h.agent, i.ID, "ready", time.Now().Add(3*time.Second))
@@ -252,6 +264,9 @@ func TestStandbyAdmittedCreateConsumption(t *testing.T) {
 			if !strings.Contains(b.String(), `cellglen_standby_claims_total{stage="`+tc.stage+`"} 1`) || strings.Contains(b.String(), vm.NativeID) || strings.Contains(b.String(), vm.TemplateID) {
 				t.Fatalf("bad standby metric projection: %s", b.String())
 			}
+			if tc.stage == "fenced" && !strings.Contains(b.String(), `cellglen_standby_pool{state="fenced"} 0`) {
+				t.Fatal("tenant fence consumed anonymous pool bounds")
+			}
 			if tc.cold != 0 && !strings.Contains(b.String(), `cellglen_standby_fallbacks_total{stage="`+tc.stage+`"} 1`) {
 				t.Fatal("missing proven fallback counter")
 			}
@@ -265,6 +280,94 @@ func TestStandbyAdmittedCreateConsumption(t *testing.T) {
 				t.Fatalf("claim spans: %v", trace.Spans())
 			}
 		})
+	}
+}
+
+func TestStandbyBurstSkipsPopUntilFIFOHeadClears(t *testing.T) {
+	h, e, _ := standbyHarnessWithRAM(t, 256<<20)
+	vm := openStandby(t, h, e)
+	r := h.resources
+	busy, err := r.Acquire(t.Context(), "busy", e.cfg.Home, 3000, 64<<20)
+	mustOK(t, err)
+	defer busy.Finish(false, false)
+	// One vCPU remains, enough for this takeover but not the queued head.
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		claim, err := r.Acquire(ctx, "head", e.cfg.Home, 2000, 64<<20)
+		if err == nil {
+			err = claim.Finish(false, false)
+		}
+		done <- err
+	}()
+	for r.Status().Waiting == 0 {
+		select {
+		case err := <-done:
+			t.Fatalf("expected a queued head, got %v", err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	q := h.request()
+	q.StorageMode, q.StorageBindingID = "none", ""
+	_, err = h.agent.Create(t.Context(), q)
+	mustOK(t, err)
+	if e.cold.Load() != 1 || len(e.claimed) != 0 || h.agent.standbyPool.candidate(vm.TemplateID, vm.TemplateIdentity) == nil {
+		t.Fatal("busy FIFO consumed the prepared standby")
+	}
+	mustOK(t, busy.Finish(false, false))
+	mustOK(t, <-done)
+	q = h.request()
+	q.StorageMode, q.StorageBindingID = "none", ""
+	_, err = h.agent.Create(t.Context(), q)
+	mustOK(t, err)
+	if len(e.claimed) != 1 || <-e.claimed != vm.NativeID || e.cold.Load() != 1 {
+		t.Fatal("retained standby unavailable after the burst")
+	}
+}
+
+func TestStandbyColdMissSkipsTemplateProbe(t *testing.T) {
+	h, e, _ := standbyHarness(t)
+	h.cfg.StandbyPool.Templates[0].TemplateID = "not-resident"
+	s, err := NewLocal(h.cfg, e, h.resources)
+	mustOK(t, err)
+	h.agent = s.(*Agent)
+	q := h.request()
+	q.StorageMode, q.StorageBindingID = "none", ""
+	_, err = s.Create(t.Context(), q)
+	mustOK(t, err)
+	if e.cold.Load() != 1 || e.lookups.Load() != 0 {
+		t.Fatal("unconfigured create probed standby artifacts")
+	}
+}
+
+func (e *standbyTestEngine) FencedStandby(_ context.Context, id string) (bool, error) {
+	return e.resources.OwnsAnonymousStandby(id) && e.resources.NativeCustodyUnknown(id), nil
+}
+
+func TestStandbyRestartRetainedOwnerBlocksRefill(t *testing.T) {
+	h, e, _ := standbyHarnessWithRAM(t, 256<<20)
+	m := e.catalog[0]
+	vm, err := e.PrepareStandby(t.Context(), "sb-"+randomID()[:32], m.ID, m.ManifestSHA256)
+	mustOK(t, err)
+	<-e.prepared
+	mustOK(t, h.resources.RestoreCustodyFence(t.Context(), vm.NativeID))
+	s, err := NewLocal(h.cfg, e, h.resources)
+	mustOK(t, err)
+	h.agent = s.(*Agent)
+	p := h.agent.standbyPool
+	if !p.anonymous(vm.NativeID) || p.fill(t.Context()) || len(e.prepared) != 0 {
+		t.Fatal("restart ignored retained anonymous custody despite the one-slot cap")
+	}
+	mustOK(t, e.consume(vm))
+	p.fill(t.Context())
+	select {
+	case next := <-e.prepared:
+		if next.NativeID == vm.NativeID {
+			t.Fatal("recovered birth reused")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("settled custody still blocked refill")
 	}
 }
 

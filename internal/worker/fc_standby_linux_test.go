@@ -17,8 +17,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/egress"
@@ -41,15 +43,26 @@ type fcStandbyTestDriver struct {
 	beforeClone                   func()
 	claim                         func() error
 	prepared                      func(fcSnapshot, string, fcNetwork)
+	statusError                   func(string, firecracker.Status) error
+	proofReader                   *standbyProcessProofReader
 }
 
-func (d *fcStandbyTestDriver) Status(_ context.Context, id string) (firecracker.Status, error) {
+func (d *fcStandbyTestDriver) Status(ctx context.Context, id string) (firecracker.Status, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if id != testStandbyID {
-		return firecracker.Status{}, nil
+	if err := ctx.Err(); err != nil {
+		return firecracker.Status{}, err
 	}
-	return d.status, nil
+	var st firecracker.Status
+	if id == testStandbyID {
+		st = d.status
+	}
+	if d.statusError != nil {
+		if err := d.statusError(id, st); err != nil {
+			return firecracker.Status{}, err
+		}
+	}
+	return st, nil
 }
 
 func (d *fcStandbyTestDriver) PrepareStandby(_ context.Context, id string, snapshot fcSnapshot, disk string, network fcNetwork, _ RuntimeCPUPlacement) (fcRun, error) {
@@ -148,7 +161,17 @@ func (d *fcStandbyTestDriver) CloneRootfs(ctx context.Context, src, dst string, 
 func standbyEngineFixture(t *testing.T, base string) (*Firecracker, *fcStandbyTestDriver, core.Instance, fcValidatedTemplate) {
 	t.Helper()
 	home := t.TempDir()
-	n, _ := openDiskNumeric(t, filepath.Join(t.TempDir(), "resources"), testDiskConfig(home), testDiskFrame(), Guaranteed)
+	r := &standbyProcessProofReader{diskNumericReader: newDiskNumericReader(testDiskFrame())}
+	n, err := openNodeResources(NodeResourceConfig{
+		StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPolicy: Guaranteed, MemoryPoolBytes: 8 << 30,
+		Disk: testDiskConfig(home),
+	}, r, time.Hour)
+	fcMust(t, err)
+	t.Cleanup(func() { n.Close() })
+	n.mu.Lock()
+	n.frame = r.sample(time.Now(), n.starting)
+	n.publishCapacityLocked()
+	n.mu.Unlock()
 	for _, dir := range []string{"networks", "vms", "snapshots"} {
 		fcMust(t, os.Mkdir(filepath.Join(home, dir), 0700))
 	}
@@ -158,26 +181,29 @@ func standbyEngineFixture(t *testing.T, base string) (*Firecracker, *fcStandbyTe
 	// Use a fixture birth that is provably not the current host process. The
 	// numeric proc reader validates it for the production ledger, while the
 	// low-level process check won't mistake the test runner for a live VMM.
-	d := &fcStandbyTestDriver{birth: fcRun{PID: pid, StartTicks: ticks + 1}}
+	d := &fcStandbyTestDriver{birth: fcRun{PID: pid, StartTicks: ticks + 1}, proofReader: r}
 	f := &Firecracker{w: &Worker{resources: n, config: Config{Home: home, Firecracker: "/pinned/native", OperationTimeoutSeconds: 3}}, driver: d, maxSlots: 8}
 	f.uffd.envLookup = func() string { return string(firecracker.MemBackendFile) }
 	f.w.usesVsock = f.usesVsock
 	f.w.guestAddr = f.directPeerEndpoint
 	hash := strings.Repeat("a", 64)
 	m := fctemplate.Manifest{
-		Schema: fctemplate.Schema, VCPUs: 1, MemMiB: 128, DiskSizeMB: 8, RootfsBytes: 8 << 20, DrivePath: firecracker.JailDisk,
+		Schema: fctemplate.Schema, VCPUs: 1, MemMiB: 128, DiskSizeMB: 8, DrivePath: firecracker.JailDisk,
 		Vsock: true, VolumeSlots: 1, BaseImageSHA256: base,
-		FirecrackerSHA256: hash, KernelSHA256: hash, EnvdSHA256: hash, RootfsSHA256: hash,
-		SnapshotMemBytes: 2, SnapshotStateBytes: 2, SnapshotMemSHA256: hash, SnapshotStateSHA256: hash,
+		FirecrackerSHA256: hash, KernelSHA256: hash, EnvdSHA256: hash,
 		Bootstrap: fctemplate.BootstrapCapabilities{GuestNetwork: "native-v1", ProcessEnvMode: "explicit-v1", InitReady: "init-ready-v1", EnvdVersion: "1.0.0"},
 	}
+	artifacts, err := os.MkdirTemp(home, "template-")
+	fcMust(t, err)
+	makeExt4File(t, filepath.Join(artifacts, "rootfs.ext4"), int64(m.DiskSizeMB)<<20, 512)
+	fcMust(t, os.WriteFile(filepath.Join(artifacts, "snapshot.mem"), []byte("mm"), 0600))
+	fcMust(t, os.WriteFile(filepath.Join(artifacts, "snapshot.state"), []byte("st"), 0600))
+	m, err = m.Measure(artifacts)
+	fcMust(t, err)
 	identity, err := m.Identity()
 	fcMust(t, err)
 	tpl := fcValidatedTemplate{id: "template", identity: identity, manifest: m, cacheDir: f.templateBundleDir(identity)}
-	fcMust(t, os.Mkdir(tpl.cacheDir, 0700))
-	makeExt4File(t, filepath.Join(tpl.cacheDir, "rootfs.ext4"), m.RootfsBytes, 512)
-	fcMust(t, os.WriteFile(filepath.Join(tpl.cacheDir, "snapshot.mem"), []byte("mm"), 0600))
-	fcMust(t, os.WriteFile(filepath.Join(tpl.cacheDir, "snapshot.state"), []byte("st"), 0600))
+	fcMust(t, os.Rename(artifacts, tpl.cacheDir))
 	f.tplMu.Lock()
 	tpl.cache = f.templateCacheLocked(identity, 0)
 	f.registerTemplateLocked(tpl)
@@ -312,15 +338,15 @@ func standbyProcessFrame(payload string) []byte {
 	return append(binary.BigEndian.AppendUint32([]byte{0}, uint32(len(payload))), payload...)
 }
 
-func TestProvisionStandbyFallbackRequiresProofAndSettlement(t *testing.T) {
+func TestProvisionStandbyReportsOnlyProvenDisposition(t *testing.T) {
 	for _, scenario := range []struct {
 		name                                               string
 		proof, dead, changed, failClean, unreadable, early bool
-		fallback                                           error
+		disposition                                        error
 		clean, fenced                                      bool
 	}{
-		{name: "pretransfer-cancel", early: true, fallback: ErrStandbyNotTransferred, clean: true},
-		{name: "helper-rejection", proof: true, dead: true, fallback: ErrStandbyRejected, clean: true},
+		{name: "pretransfer-cancel", early: true, disposition: ErrStandbyNotTransferred, clean: true},
+		{name: "helper-rejection", proof: true, dead: true, disposition: ErrStandbyRejected, clean: true},
 		{name: "unacknowledged-resume-dead", dead: true, clean: true},
 		{name: "unacknowledged-resume-live", fenced: true},
 		{name: "unacknowledged-resume-unreadable-ledger", unreadable: true, fenced: true},
@@ -364,8 +390,9 @@ func TestProvisionStandbyFallbackRequiresProofAndSettlement(t *testing.T) {
 			_, err := f.ProvisionStandby(ctx, i, core.Storage{}, standby)
 			var startup *StartupError
 			if !errors.As(err, &startup) || startup.CleanupComplete() != scenario.clean || startup.NativeStarted() == scenario.early ||
-				startup.IndeterminateCustody() != scenario.fenced || errors.Is(err, ErrStandbyRejected) != (scenario.fallback == ErrStandbyRejected) ||
-				errors.Is(err, ErrStandbyNotTransferred) != (scenario.fallback == ErrStandbyNotTransferred) {
+				startup.IndeterminateCustody() != scenario.fenced || errors.Is(err, ErrStandbyRetirementRetry) ||
+				errors.Is(err, ErrStandbyRejected) != (scenario.disposition == ErrStandbyRejected) ||
+				errors.Is(err, ErrStandbyNotTransferred) != (scenario.disposition == ErrStandbyNotTransferred) {
 				t.Fatalf("wrong proof or disposition: %+v, %v", startup, err)
 			}
 			if d.kills != 0 || !scenario.early && (d.stops != 0 || d.resumes != 1) || scenario.early && (d.stops != 1 || d.resumes != 0) {
@@ -443,10 +470,17 @@ func TestStandbyLookupAndCacheLifetime(t *testing.T) {
 	fcMust(t, err)
 	f, d, i, tpl := standbyEngineFixture(t, base.ID)
 	f.BaseStore = store
+	f.tplMu.Lock()
+	entry := f.dynamicTemplates[tpl.id]
+	entry.appManifest.Launch = &imagespec.RuntimePlan{Command: []string{"app"}, Readiness: &imagespec.Probe{Command: []string{"probe"}}}
+	f.dynamicTemplates[tpl.id] = entry
+	f.tplMu.Unlock()
+	wantMeta := TemplateMetadata{ID: tpl.id, ManifestSHA256: tpl.identity,
+		Manifest: fctemplate.Manifest{VCPUs: i.CPUCount, MemMiB: i.MemoryMB, DiskSizeMB: i.DiskSizeMB, Vsock: true}}
 	assertLookup := func(want bool, id, digest string) {
 		t.Helper()
 		meta, got := f.StandbyTemplate(id, digest)
-		if want != got || got && (meta.ManifestSHA256 != tpl.identity || meta.Profile.DiskSizeMB != i.DiskSizeMB) {
+		if want != got || got && !reflect.DeepEqual(meta, wantMeta) {
 			t.Fatalf("standby template lookup %t, want %t: %+v", got, want, meta)
 		}
 	}
@@ -489,8 +523,7 @@ func TestStandbyLookupAndCacheLifetime(t *testing.T) {
 	if removed, err := store.GCUnreferencedBases(t.Context()); err != nil || len(removed) != 0 {
 		t.Fatalf("prepared shared drive lost physical pin: %v, %v", removed, err)
 	}
-	// Withdrawal makes this request ineligible but still requires full
-	// anonymous retirement before the worker can authorize cold launch.
+	// Withdrawal makes this request ineligible; retire the popped standby.
 	if _, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby); !errors.Is(err, ErrStandbyNotTransferred) {
 		t.Fatalf("template withdrawal didn't produce clean pretransfer refusal: %v", err)
 	}
@@ -521,6 +554,239 @@ func TestStandbyTemplateLookupDoesNotFollowNonlocalCachePaths(t *testing.T) {
 	assertNativeState(t, f.w.resources, "", "")
 }
 
+func TestPrepareStandbyRevalidatesSameSizeCacheChanges(t *testing.T) {
+	for _, name := range []string{"rootfs.ext4", "snapshot.mem", "snapshot.state"} {
+		t.Run(name, func(t *testing.T) {
+			f, d, _, tpl := standbyEngineFixture(t, "")
+			fcMust(t, validateTemplateArtifacts(t.Context(), tpl.cacheDir, tpl.manifest))
+			file, err := os.OpenFile(filepath.Join(tpl.cacheDir, name), os.O_WRONLY, 0)
+			fcMust(t, err)
+			_, err = file.WriteAt([]byte("xx"), 0)
+			fcMust(t, errors.Join(err, file.Close()))
+			if _, ok := f.StandbyTemplate(tpl.id, tpl.identity); !ok {
+				t.Fatal("the availability lookup should still see matching file sizes")
+			}
+			standby, err := f.PrepareStandby(t.Context(), testStandbyID, tpl.id, tpl.identity)
+			if standby != nil || err == nil || !strings.Contains(err.Error(), "SHA256 mismatch") || d.fills != 0 {
+				t.Fatalf("same-size %s change reached preparation: %+v, %v", name, standby, err)
+			}
+			assertNativeState(t, f.w.resources, "", "")
+			fcMust(t, f.proveNoVMResidue(testStandbyID))
+		})
+	}
+}
+
+func TestPrepareStandbyStatusReadFailureReleasesUnstartedReservation(t *testing.T) {
+	for _, cause := range []error{syscall.EMFILE, context.Canceled} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			f, d, _, tpl := standbyEngineFixture(t, "")
+			d.statusError = func(string, firecracker.Status) error { return cause }
+			vm, err := f.PrepareStandby(t.Context(), testStandbyID, tpl.id, tpl.identity)
+			var startup *StartupError
+			if vm != nil || !errors.Is(err, cause) || !errors.As(err, &startup) || startup.NativeStarted() ||
+				!startup.CleanupComplete() || IsIndeterminateCustody(err) || f.w.resources.NativeCustodyUnknown(testStandbyID) || d.fills != 0 {
+				t.Fatalf("read-only status failure retained the unstarted reservation: %+v, %v", startup, err)
+			}
+			assertNativeState(t, f.w.resources, "", "")
+			fcMust(t, f.proveNoVMResidue(testStandbyID))
+			d.statusError = nil
+			standby := mustPrepareStandby(t, f, tpl)
+			fcMust(t, f.RetireStandby(t.Context(), standby))
+			assertStandbyRetired(t, f, d, standby)
+		})
+	}
+}
+
+func TestPrepareStandbyReturnsRegisteredBirthForRetirementReproof(t *testing.T) {
+	f, d, i, tpl := standbyEngineFixture(t, "")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d.prepared = func(fcSnapshot, string, fcNetwork) {
+		d.statusError = func(string, firecracker.Status) error { return syscall.EMFILE }
+		cancel()
+	}
+	standby, err := f.PrepareStandby(ctx, testStandbyID, tpl.id, tpl.identity)
+	var startup *StartupError
+	if standby == nil || !errors.Is(err, ErrStandbyRetirementRetry) || !errors.Is(err, syscall.EMFILE) || IsIndeterminateCustody(err) ||
+		!errors.As(err, &startup) || startup.CleanupComplete() || !startup.NativeStarted() {
+		t.Fatalf("failed preparation lost the exact registered standby: %+v, %v", standby, err)
+	}
+	assertStandbyRetirementPending(t, f, d, standby, nativeFilling)
+	if _, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby); err == nil || d.resumes != 0 {
+		t.Fatalf("retirement-only standby became activatable: %v", err)
+	}
+	d.statusError = nil
+	fcMust(t, f.RetireStandby(t.Context(), standby))
+	assertStandbyRetired(t, f, d, standby)
+}
+
+func assertStandbyRetirementPending(t *testing.T, f *Firecracker, d *fcStandbyTestDriver, standby *Standby, state string) {
+	t.Helper()
+	n := f.w.resources
+	assertNativeState(t, n, "", state)
+	birth, found, err := n.ResidentRunIdentity(t.Context(), standby.NativeID, f.w.config.Home)
+	fcMust(t, err)
+	f.netMu.RLock()
+	retiring, slot, owner := f.retiringNet[standby.NativeID], f.netByID[standby.NativeID], f.netUsed[standby.Slot]
+	f.netMu.RUnlock()
+	if !found || birth != standby.Birth || retiring != 0 || slot != standby.Slot || owner != standby.NativeID ||
+		n.NativeCustodyUnknown(standby.NativeID) || d.stops+d.cleans+d.kills != 0 {
+		t.Fatalf("retry lost custody, leaked retirement state, or performed teardown: birth=%+v retiring=%d slot=%d owner=%q", birth, retiring, slot, owner)
+	}
+}
+
+func TestRetireStandbyRetriesPreEffectFailures(t *testing.T) {
+	for _, fault := range []string{"status", "process-read", "cancellation", "sqlite-busy"} {
+		t.Run(fault, func(t *testing.T) {
+			f, d, _, tpl := standbyEngineFixture(t, "")
+			standby := mustPrepareStandby(t, f, tpl)
+			ctx := t.Context()
+			var cause error
+			var unlock func()
+			switch fault {
+			case "status":
+				cause = syscall.EMFILE
+				d.statusError = func(string, firecracker.Status) error { return cause }
+			case "process-read":
+				cause = syscall.EMFILE
+				d.proofReader.unreadable.Store(true)
+			case "cancellation":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+				cause = context.Canceled
+			case "sqlite-busy":
+				_, err := f.w.resources.db.Exec("PRAGMA busy_timeout=0")
+				fcMust(t, err)
+				unlock = runtimeCPULockLedger(t, f.w.resources, "immediate")
+			}
+			err := f.RetireStandby(ctx, standby)
+			if unlock != nil {
+				unlock()
+			}
+			if !errors.Is(err, ErrStandbyRetirementRetry) || IsIndeterminateCustody(err) ||
+				cause != nil && !errors.Is(err, cause) {
+				t.Fatalf("pre-effect failure did not return an anonymous retry: %v", err)
+			}
+			assertStandbyRetirementPending(t, f, d, standby, nativeStandby)
+			d.statusError = nil
+			d.proofReader.unreadable.Store(false)
+			fcMust(t, f.RetireStandby(t.Context(), standby))
+			assertStandbyRetired(t, f, d, standby)
+		})
+	}
+}
+
+func TestProvisionStandbyAuthenticationCleanupKeepsAnonymousRetry(t *testing.T) {
+	f, d, i, tpl := standbyEngineFixture(t, "")
+	standby := mustPrepareStandby(t, f, tpl)
+	d.statusError = func(string, firecracker.Status) error { return syscall.EMFILE }
+	_, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby)
+	var startup *StartupError
+	if !errors.As(err, &startup) || !startup.CleanupComplete() || startup.NativeStarted() || IsIndeterminateCustody(err) ||
+		!errors.Is(err, ErrStandbyRetirementRetry) || !errors.Is(err, syscall.EMFILE) ||
+		errors.Is(err, ErrStandbyRejected) || errors.Is(err, ErrStandbyNotTransferred) || d.resumes != 0 {
+		t.Fatalf("authentication failure did not preserve anonymous-only retry: %+v, %v", startup, err)
+	}
+	assertStandbyRetirementPending(t, f, d, standby, nativeStandby)
+	// Reproof must see a newly contradictory birth rather than acting on the
+	// descriptor or reusing a previous authorization.
+	d.statusError = nil
+	d.status.Run.StartTicks++
+	err = f.RetireStandby(t.Context(), standby)
+	if !IsIndeterminateCustody(err) || errors.Is(err, ErrStandbyRetirementRetry) ||
+		!f.w.resources.NativeCustodyUnknown(standby.NativeID) || d.stops+d.cleans+d.kills != 0 {
+		t.Fatalf("retry dispatched despite changed native birth: %v", err)
+	}
+}
+
+type standbyProcessProofReader struct {
+	*diskNumericReader
+	actual, unreadable atomic.Bool
+}
+
+func (r *standbyProcessProofReader) validate(id RunIdentity, executable string) (executableIdentity, error) {
+	if r.unreadable.Load() {
+		return executableIdentity{}, syscall.EMFILE
+	}
+	if r.actual.Load() {
+		return (&linuxResourceReader{}).validate(id, executable)
+	}
+	return r.diskNumericReader.validate(id, executable)
+}
+
+func TestRetireStandbyFencesContradictoryRegisteredProcess(t *testing.T) {
+	for _, fault := range []string{"proc", "registered-executable"} {
+		t.Run(fault, func(t *testing.T) {
+			f, d, _, tpl := standbyEngineFixture(t, "")
+			standby := mustPrepareStandby(t, f, tpl)
+			n := f.w.resources
+			switch fault {
+			case "proc":
+				// The fixture PID exists with different start ticks even
+				// though the helper reply still matches the durable birth.
+				d.proofReader.actual.Store(true)
+			case "registered-executable":
+				_, err := n.db.Exec("UPDATE resident SET exe_ino=exe_ino+1 WHERE sid=?", standby.NativeID)
+				fcMust(t, err)
+			}
+			err := f.RetireStandby(t.Context(), standby)
+			if !IsIndeterminateCustody(err) || errors.Is(err, ErrStandbyRetirementRetry) ||
+				!n.NativeCustodyUnknown(standby.NativeID) || d.stops+d.cleans+d.kills != 0 {
+				t.Fatalf("contradictory registered process reached native teardown: %v", err)
+			}
+			assertNativeState(t, n, "", nativeStandby)
+		})
+	}
+}
+
+func TestRetireStandbyFencesContradictoryCgroupReceipt(t *testing.T) {
+	n := custodyTestAuthority(t, Guaranteed)
+	n.reader = custodyRegistrationReader{numericReader()}
+	home := t.TempDir()
+	c, group, _ := runtimeCPURetirementClaimForSID(t, n, testStandbyID)
+	fcBindRuntimeCPUFencedHome(t, c, &group.receipt, home, firecracker.RunIdentity{})
+	c.runtimeCPUOperation, c.nativeIntent, c.startAttempted = group.receipt.Spec.OperationID, true, true
+	fcMust(t, c.Register(testStandbyBirth, "/pinned/native"))
+	fcMust(t, c.Finish(true, true))
+	o := nativeOwner{NativeID: testStandbyID, State: nativeStandby, Home: home, PoolUUID: n.identity, VCPUs: 1}
+	fcMust(t, singleTransaction(t.Context(), n.db, func(tx *sql.Tx) error { return changeNative(tx, nativeOwner{}, o) }, nil))
+	fcMust(t, n.loadNativeBindings(t.Context()))
+	f, original := nativeTestEngine(t, n, home)
+	d := &fcStandbyTestDriver{status: original.status}
+	f.driver = d
+	standby := &Standby{NativeID: testStandbyID, Slot: d.status.Slot, Birth: testStandbyBirth, Geometry: StandbyGeometry{VCPUs: 1}}
+	receipt := group.Receipt()
+	receipt.Child.Inode++
+	encoded, err := runtimeCPUEncodeReceipt(receipt)
+	fcMust(t, err)
+	_, err = n.db.Exec("UPDATE runtime_cpu_run SET receipt=? WHERE sid=?", encoded, standby.NativeID)
+	fcMust(t, err)
+	err = f.RetireStandby(t.Context(), standby)
+	if !IsIndeterminateCustody(err) || errors.Is(err, ErrStandbyRetirementRetry) ||
+		!n.NativeCustodyUnknown(standby.NativeID) || d.stops+d.cleans+d.kills != 0 {
+		t.Fatalf("wrong pinned cgroup authorized slot-directed teardown: %v", err)
+	}
+	assertNativeState(t, n, "", nativeStandby)
+}
+
+func TestRetireStandbyFencesStatusFailureAfterStop(t *testing.T) {
+	f, d, _, tpl := standbyEngineFixture(t, "")
+	standby := mustPrepareStandby(t, f, tpl)
+	d.statusError = func(_ string, st firecracker.Status) error {
+		if !st.Alive {
+			return syscall.EMFILE
+		}
+		return nil
+	}
+	err := f.RetireStandby(t.Context(), standby)
+	if !IsIndeterminateCustody(err) || !errors.Is(err, syscall.EMFILE) || errors.Is(err, ErrStandbyRetirementRetry) ||
+		!f.w.resources.NativeCustodyUnknown(standby.NativeID) || d.stops != 1 || d.cleans+d.kills != 0 {
+		t.Fatalf("post-dispatch failure was treated like a read-only refusal: %v", err)
+	}
+	assertNativeState(t, f.w.resources, "", nativeRetiring)
+}
+
 func TestPrepareStandbySlotExhaustionDoesNotReclaim(t *testing.T) {
 	f, d, _, tpl := standbyEngineFixture(t, "")
 	f.maxSlots = 1
@@ -538,14 +804,14 @@ func TestPrepareStandbySlotExhaustionDoesNotReclaim(t *testing.T) {
 	assertNativeState(t, f.w.resources, "", "")
 }
 
-func TestPrepareStandbySettlesProvenBirthBeforeRegistration(t *testing.T) {
+func TestPrepareStandbySettlesProvenBirthAfterFailedLoad(t *testing.T) {
 	f, d, _, tpl := standbyEngineFixture(t, "")
 	d.prepareError = errors.New("paused load failed after spawn")
 	standby, err := f.PrepareStandby(t.Context(), testStandbyID, tpl.id, tpl.identity)
 	var startup *StartupError
 	if standby != nil || !errors.As(err, &startup) || !startup.CleanupComplete() || !startup.NativeStarted() || IsIndeterminateCustody(err) ||
 		d.kills != 0 || d.stops != 1 || d.cleans != 1 {
-		t.Fatalf("exact pre-registration run did not retire: %+v %v", startup, err)
+		t.Fatalf("exact spawn receipt from failed load did not retire: %+v %v", startup, err)
 	}
 	assertStandbyRetired(t, f, d, &Standby{NativeID: testStandbyID, Slot: f.maxSlots})
 }

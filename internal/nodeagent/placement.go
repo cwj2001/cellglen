@@ -101,15 +101,18 @@ func (q queuedResources) project(obs *worker.PlacementCapacityObservation) {
 		*pending += min(demand, math.MaxInt64-*pending)
 		*committed += min(demand, math.MaxInt64-*committed)
 	}
-	// Queued work cannot have a worker claim yet. Only the starting bucket
-	// overlaps physical pending bytes/inodes, including during ledger I/O.
+	// Only agent-scheduled starts can overlap worker pending charges. The
+	// background fill remains fully charged to the projected budgets.
+	memory := c.PendingMemoryBytes - obs.StandbyFillPendingMemoryBytes
 	charge(&c.AvailableMemoryBytes, &c.PendingMemoryBytes, &c.CommittedMemoryBytes,
-		q.queuedMemoryBytes+remainingNonNegative(q.startingMemoryBytes, c.PendingMemoryBytes))
+		q.queuedMemoryBytes+remainingNonNegative(q.startingMemoryBytes, memory))
 	if d := c.Disk; d != nil {
+		bytes := d.PendingBytes - obs.StandbyFillPendingDiskBytes
+		inodes := d.PendingInodes - obs.StandbyFillPendingDiskInodes
 		charge(&d.AvailableBytes, &d.PendingBytes, &d.CommittedBytes,
-			q.queuedDiskBytes+remainingNonNegative(q.startingDiskBytes, d.PendingBytes))
+			q.queuedDiskBytes+remainingNonNegative(q.startingDiskBytes, bytes))
 		charge(&d.AvailableInodes, &d.PendingInodes, &d.CommittedInodes,
-			q.queuedInodes+remainingNonNegative(q.startingInodes, d.PendingInodes))
+			q.queuedInodes+remainingNonNegative(q.startingInodes, inodes))
 	}
 }
 

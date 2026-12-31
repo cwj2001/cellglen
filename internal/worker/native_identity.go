@@ -149,6 +149,43 @@ func (n *NodeResources) nativeFor(id string) nativeOwner {
 	return n.native[id]
 }
 
+// AnonymousStandbys reports retained ownership after the startup reaper.
+// Their original template targets are not persisted, so they cannot be reused.
+func (n *NodeResources) AnonymousStandbys(home string) []string {
+	n.nativeMu.RLock()
+	defer n.nativeMu.RUnlock()
+	var ids []string
+	for id, o := range n.native {
+		if o.Home == home && o.LogicalSID == "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// OwnsAnonymousStandby includes an admission with an unresolved commit. A
+// committed takeover, even if fenced, is charged to the logical owner instead.
+func (n *NodeResources) OwnsAnonymousStandby(id string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if o, ok := n.native[id]; ok {
+		return o.LogicalSID == ""
+	}
+	return n.claims[id] != nil && n.claims[id].native.State == nativeFilling
+}
+
+// WithdrawStandbyPool publishes the entire drain barrier in one capacity cut.
+func (n *NodeResources) WithdrawStandbyPool(home string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for id := range n.evictableStandbys {
+		if n.native[id].Home == home {
+			n.withdrawStandbyLocked(id)
+		}
+	}
+	n.publishCapacityLocked()
+}
+
 // An older, never-enrolled ledger may predate metadata. Never enroll a new
 // resource domain around a temporarily resident-less native promise.
 func retainedNativeCustody(db policyDB) (bool, error) {

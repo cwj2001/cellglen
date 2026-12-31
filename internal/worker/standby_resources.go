@@ -13,6 +13,10 @@ var (
 	ErrDiskDeficit   = fmt.Errorf("%w: insufficient physical disk headroom", ErrResourceUnavailable)
 	ErrInodeDeficit  = fmt.Errorf("%w: insufficient physical host inode headroom", ErrResourceUnavailable)
 
+	// ErrStandbyFillConflict calls for cancelling and joining a background fill
+	// before considering ready victims, including when only CPU is blocked.
+	ErrStandbyFillConflict = fmt.Errorf("%w: foreground startup blocked by standby fill", ErrResourceUnavailable)
+
 	errStandbyStateDisk  = fmt.Errorf("%w: %s", ErrDiskDeficit, stateReserveReason)
 	errStandbyStateInode = fmt.Errorf("%w: %s", ErrInodeDeficit, stateReserveReason)
 	errStandbyQuotaDisk  = fmt.Errorf("%w: state filesystem below disk recovery reserve", ErrDiskDeficit)
@@ -21,6 +25,12 @@ var (
 
 type standbyCharge struct {
 	memory, diskBytes, diskInodes int64
+}
+
+func (c *standbyCharge) add(other standbyCharge) {
+	c.memory += other.memory
+	c.diskBytes += other.diskBytes
+	c.diskInodes += other.diskInodes
 }
 
 type evictableStandbyCharge struct {
@@ -58,6 +68,13 @@ func (n *NodeResources) tryStandbyReservationLocked(w *resourceWaiter, waitWrite
 	}
 	n.reserveStartupLocked(w)
 	n.startupMu.Unlock()
+	if n.fillingStandbys == nil {
+		n.fillingStandbys = make(map[string]standbyCharge)
+	}
+	charge := standbyCharge{memory: w.memory, diskBytes: w.diskBytes, diskInodes: w.diskInodes}
+	n.fillingStandbys[w.sid] = charge
+	n.standbyFillPending.add(charge)
+	n.standbyFillCPU += w.cpu
 	n.publishCapacityLocked()
 	return nil
 }
@@ -68,10 +85,12 @@ func (n *NodeResources) recordReadyStandbyLocked(c *StartupClaim, memory int64) 
 	if n.readyStandbys == nil {
 		n.readyStandbys = make(map[string]evictableStandbyCharge)
 	}
+	charge := standbyCharge{memory: memory, diskBytes: c.diskBytes, diskInodes: c.diskInodes}
 	n.readyStandbys[c.sid] = evictableStandbyCharge{
 		geometry: StandbyGeometry{VCPUs: c.vcpus, MemoryBytes: c.declaredMemory, DiskBytes: c.diskBytes, DiskInodes: c.diskInodes, GuestInodes: c.guestInodes},
-		charge:   standbyCharge{memory: memory, diskBytes: c.diskBytes, diskInodes: c.diskInodes},
+		charge:   charge,
 	}
+	delete(n.fillingStandbys, c.sid)
 }
 
 // PublishStandby exposes a successfully finished standby's pool commitments in
@@ -100,9 +119,7 @@ func (n *NodeResources) PublishStandby(sid string, g StandbyGeometry) bool {
 		n.evictableStandbys = make(map[string]evictableStandbyCharge)
 	}
 	n.evictableStandbys[sid] = ready
-	n.evictableCharge.memory += ready.charge.memory
-	n.evictableCharge.diskBytes += ready.charge.diskBytes
-	n.evictableCharge.diskInodes += ready.charge.diskInodes
+	n.evictableCharge.add(ready.charge)
 	n.publishCapacityLocked()
 	if len(n.queue) != 0 {
 		n.signalStandbyHeadLocked()
@@ -121,8 +138,15 @@ func (n *NodeResources) WithdrawStandby(sid string) {
 }
 
 func (n *NodeResources) withdrawStandbyLocked(sid string) bool {
-	delete(n.readyStandbys, sid)
 	charge, ok := n.removeEvictableStandbyLocked(sid)
+	if ready, unpublished := n.readyStandbys[sid]; unpublished {
+		delete(n.readyStandbys, sid)
+		charge, ok = ready.charge, true
+	}
+	if fill, filling := n.fillingStandbys[sid]; filling {
+		delete(n.fillingStandbys, sid)
+		charge, ok = fill, true
+	}
 	if ok {
 		if n.withdrawnStandbys == nil {
 			n.withdrawnStandbys = make(map[string]standbyCharge)
@@ -133,6 +157,7 @@ func (n *NodeResources) withdrawStandbyLocked(sid string) bool {
 }
 
 func (n *NodeResources) dropStandbyLocked(sid string) {
+	delete(n.fillingStandbys, sid)
 	delete(n.readyStandbys, sid)
 	delete(n.withdrawnStandbys, sid)
 	n.removeEvictableStandbyLocked(sid)
@@ -170,11 +195,11 @@ func (n *NodeResources) signalStandbyHeadLocked() {
 }
 
 // StandbyHeadDeficit rechecks a coalesced signal against the current FIFO head.
-// No eviction is requested for a CPU-only wait or an infeasible demand.
+// A conflicting fill is cancelled first. Ready eviction cannot help a CPU-only wait.
 func (n *NodeResources) StandbyHeadDeficit() error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if len(n.queue) == 0 || len(n.evictableStandbys) == 0 {
+	if len(n.queue) == 0 {
 		return nil
 	}
 	s := n.capacityLocked()
@@ -182,10 +207,8 @@ func (n *NodeResources) StandbyHeadDeficit() error {
 }
 
 func (n *NodeResources) standbyHeadDeficitLocked(s *capacitySnapshot) error {
-	// A popped victim's outcome is not yet reflected in every raw counter.
-	// Don't request another until teardown/claim completes and any successful
-	// teardown has a new physical observation.
-	if len(n.evictableStandbys) == 0 || len(n.withdrawnStandbys) != 0 || !n.standbySettledAt.IsZero() {
+	hasFill := len(n.fillingStandbys) != 0 || len(n.readyStandbys) != 0
+	if !hasFill && len(n.evictableStandbys) == 0 {
 		return nil
 	}
 	select {
@@ -200,27 +223,36 @@ func (n *NodeResources) standbyHeadDeficitLocked(s *capacitySnapshot) error {
 		n.rebootRetiredUnknownCustody[w.sid] || !n.nativeAdmissionLocked(w) {
 		return nil
 	}
+	if hasFill {
+		possible := n.evictableCharge
+		for _, charge := range n.fillingStandbys {
+			possible.add(charge)
+		}
+		for _, ready := range n.readyStandbys {
+			possible.add(ready.charge)
+		}
+		for _, charge := range n.withdrawnStandbys {
+			possible.add(charge)
+		}
+		if standbyCanReclaim(w, s, possible) {
+			// Logical conflicts are known even when the physical sample is
+			// stale. Use a fresh sample for any physical or CPU conflict.
+			cpu := saturatingSub(saturatingSub(s.freeCPU, s.cpu), s.fencedCPU)
+			if !standbyPoolFits(w, s, standbyCharge{}) || s.standbyPhysicalFresh() &&
+				(n.standbyFillCPU > 0 && w.cpu > cpu || standbyPhysicalDeficit(w, s) != nil) {
+				return ErrStandbyFillConflict
+			}
+		}
+	}
+	// Don't request another ready victim until teardown/claim completes
+	// and any successful teardown has a new physical observation.
+	if len(n.evictableStandbys) == 0 || len(n.withdrawnStandbys) != 0 || !n.standbySettledAt.IsZero() {
+		return nil
+	}
 	return standbyDeficit(w, s, n.evictableCharge)
 }
 
 func (n *NodeResources) awaitStandbyEvictionLocked(w *resourceWaiter, s *capacitySnapshot) bool {
-	if !n.standbySettledAt.IsZero() && (w.standbyWait ||
-		len(n.evictableStandbys) != 0 && standbyDeficit(w, s, n.evictableCharge) != nil) {
-		w.standbyWait = true
-		return true
-	}
-	if len(n.withdrawnStandbys) != 0 {
-		potential := n.evictableCharge
-		for _, charge := range n.withdrawnStandbys {
-			potential.memory += charge.memory
-			potential.diskBytes += charge.diskBytes
-			potential.diskInodes += charge.diskInodes
-		}
-		if standbyDeficit(w, s, potential) != nil {
-			w.standbyWait = true
-			return true
-		}
-	}
 	if err := n.standbyHeadDeficitLocked(s); err != nil {
 		w.standbyWait = true
 		if n.standbyEvictionSignal != nil {
@@ -228,23 +260,51 @@ func (n *NodeResources) awaitStandbyEvictionLocked(w *resourceWaiter, s *capacit
 		}
 		return true
 	}
+	if !n.standbySettledAt.IsZero() && (w.standbyWait ||
+		len(n.evictableStandbys) != 0 && standbyDeficit(w, s, n.evictableCharge) != nil) {
+		w.standbyWait = true
+		return true
+	}
+	if len(n.withdrawnStandbys) != 0 {
+		if w.standbyWait {
+			return true
+		}
+		potential := n.evictableCharge
+		for _, charge := range n.withdrawnStandbys {
+			potential.add(charge)
+		}
+		if standbyCanReclaim(w, s, potential) && (!standbyPoolFits(w, s, standbyCharge{}) ||
+			s.standbyPhysicalFresh() && standbyPhysicalDeficit(w, s) != nil) {
+			w.standbyWait = true
+			return true
+		}
+	}
 	return false
 }
 
-func standbyDeficit(w *resourceWaiter, s *capacitySnapshot, possible standbyCharge) error {
-	if s.ledgerUnavailable || !s.standbyPhysicalFresh() || w.cpu > max(0, saturatingSub(s.capacity, s.fencedCPU)) ||
-		s.pool > s.effectivePoolLimit() || s.diskEnabled && diskLimitShrank(&s.diskConfig, s.diskFrame) {
-		return nil
-	}
-	// These are feasibility checks for choosing whether to evict, not grants.
-	// Don't tear down a standby if even releasing all eligible commitments
-	// can't make this head fit the assigned pool.
+func standbyCanReclaim(w *resourceWaiter, s *capacitySnapshot, possible standbyCharge) bool {
+	// These are feasibility checks for choosing whether to reclaim, not grants.
+	return !s.ledgerUnavailable && w.cpu <= max(0, saturatingSub(s.capacity, s.fencedCPU)) &&
+		s.pool <= s.effectivePoolLimit() && (!s.diskEnabled || !diskLimitShrank(&s.diskConfig, s.diskFrame)) &&
+		standbyPoolFits(w, s, possible)
+}
+
+func standbyPoolFits(w *resourceWaiter, s *capacitySnapshot, possible standbyCharge) bool {
 	r := w.credit
-	if w.memory-r.charge > s.pool-(s.committed-possible.memory) || s.diskEnabled &&
-		(w.diskBytes-r.diskBytes > s.diskConfig.PoolBytes-(s.committedDiskBytes-possible.diskBytes) ||
-			w.diskInodes-r.diskInodes > s.diskConfig.InodePool-(s.committedDiskInodes-possible.diskInodes)) {
+	return w.memory-r.charge <= s.pool-(s.committed-possible.memory) && (!s.diskEnabled ||
+		w.diskBytes-r.diskBytes <= s.diskConfig.PoolBytes-(s.committedDiskBytes-possible.diskBytes) &&
+			w.diskInodes-r.diskInodes <= s.diskConfig.InodePool-(s.committedDiskInodes-possible.diskInodes))
+}
+
+func standbyDeficit(w *resourceWaiter, s *capacitySnapshot, possible standbyCharge) error {
+	if !s.standbyPhysicalFresh() || !standbyCanReclaim(w, s, possible) {
 		return nil
 	}
+	return standbyPhysicalDeficit(w, s)
+}
+
+func standbyPhysicalDeficit(w *resourceWaiter, s *capacitySnapshot) error {
+	r := w.credit
 	if err := stateStandbyDeficit(s.stateObserved, s.stateAvailBytes, s.stateFreeInodes, s.stateTotalInodes); err != nil {
 		return err
 	}
@@ -299,18 +359,30 @@ func (s *capacitySnapshot) standbyPhysicalFresh() bool {
 	return age >= 0 && age <= 3*s.cadence && (!s.diskEnabled || s.diskFrame.observed)
 }
 
-// StandbyPressure reports reserve violations using raw physical observations,
-// not startup forecasts, logical commitments, or predicted eviction proceeds.
-// An unavailable observation is not evidence to destroy a standby.
-func (n *NodeResources) StandbyPressure(ctx context.Context) error {
+// StandbyProfilePressure checks whether physical headroom above the reserves
+// can support a foreground profile after a proposed fill. Memory is declared
+// geometry; disk bytes and host inodes are raw demands. A zero fill evaluates
+// current pressure. An unavailable observation forbids a new fill but is not
+// evidence to destroy a resident standby.
+func (n *NodeResources) StandbyProfilePressure(ctx context.Context, foreground, fill StandbyGeometry) error {
 	s := n.physicalSnapshot(ctx)
 	if !s.standbyPhysicalFresh() {
+		if fill != (StandbyGeometry{}) {
+			return ErrResourceUnavailable
+		}
 		return nil
 	}
 	if err := stateStandbyDeficit(s.stateObserved, s.stateAvailBytes, s.stateFreeInodes, s.stateTotalInodes); err != nil {
 		return err
 	}
-	if s.effectiveHeadroom() < 0 {
+	// Pool limits identify useful foreground demands, but pool occupancy isn't
+	// physical pressure: a ready standby could be claimed or evicted.
+	memory := StartupMemoryDemand(foreground.MemoryBytes, n.cfg.StartupMemoryPercent)
+	if memory > s.pool {
+		memory = 0
+	}
+	fillMemory := StartupMemoryDemand(fill.MemoryBytes, n.cfg.StartupMemoryPercent)
+	if memory > saturatingSub(saturatingSub(s.effectiveHeadroom(), s.pending), fillMemory) {
 		return ErrMemoryDeficit
 	}
 	if s.diskEnabled {
@@ -318,10 +390,17 @@ func (n *NodeResources) StandbyPressure(ctx context.Context) error {
 		if err := diskStateStandbyDeficit(cfg, df); err != nil {
 			return err
 		}
-		if df.availBytes < saturatingAdd(cfg.HeadroomBytes, cfg.RecoveryReserveBytes) {
+		bytes, inodes := physicalDiskBudget(cfg, df, s.unconsumedDiskBytes, s.unconsumedDiskInodes)
+		if foreground.DiskBytes > cfg.PoolBytes {
+			foreground.DiskBytes = 0
+		}
+		if foreground.DiskInodes > cfg.InodePool {
+			foreground.DiskInodes = 0
+		}
+		if foreground.DiskBytes > saturatingSub(bytes, fill.DiskBytes) {
 			return ErrDiskDeficit
 		}
-		if df.freeInodes < saturatingAdd(cfg.HeadroomInodes, cfg.RecoveryReserveInodes) {
+		if foreground.DiskInodes > saturatingSub(inodes, fill.DiskInodes) {
 			return ErrInodeDeficit
 		}
 	}

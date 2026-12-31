@@ -23,19 +23,16 @@ func (p *standbyPool) eligible(ctx context.Context, i core.Instance, req *Create
 		i.MemoryMB == m.MemMiB && i.DiskSizeMB == m.DiskSizeMB && p.engine.AirGappedEligible(i)
 }
 
-// TryClaim is a one-way pop. No subsequent outcome, including cancellation
-// before dispatch, can return this birth to the set of available standbys.
-func (p *standbyPool) TryClaim(templateID, identity string) *standbyEntry {
+// Misses need neither a template filesystem probe nor a launch-plan copy.
+func (p *standbyPool) candidate(templateID, identity string) *standbyEntry {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.blockedLocked() {
+	if p.counts[templateID] == 0 || p.blockedLocked() {
 		return nil
 	}
 	now := p.agent.wallTime()
 	for _, e := range p.entries {
 		if e.state == standbyReady && e.vm.TemplateID == templateID && e.vm.TemplateIdentity == identity && !p.expired(e, now) {
-			p.resources.WithdrawStandby(e.vm.NativeID)
-			e.state = standbyClaiming
 			return e
 		}
 	}
@@ -43,14 +40,26 @@ func (p *standbyPool) TryClaim(templateID, identity string) *standbyEntry {
 	return nil
 }
 
+// TryClaim is a one-way pop. Eligibility runs outside the mutex; a competing
+// claimant, drain, expiry or newly queued head can still win before this cut.
+func (p *standbyPool) TryClaim(e *standbyEntry) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e.state != standbyReady || p.blockedLocked() || p.expired(e, p.agent.wallTime()) || !p.resources.TryPopStandby(e.vm.NativeID) {
+		return false
+	}
+	e.state = standbyClaiming
+	return true
+}
+
 func (a *Agent) provision(ctx context.Context, i core.Instance, storage core.Storage, req *CreateRequest, identity string) (core.LifecycleResult, error) {
 	ctx = a.withLaunchQoS(ctx, i)
 	p := a.standbyPool
-	if p == nil || !p.eligible(ctx, i, req, identity) {
-		return a.engine.Provision(ctx, i, storage)
+	var e *standbyEntry
+	if p != nil {
+		e = p.candidate(i.TemplateID, identity)
 	}
-	e := p.TryClaim(i.TemplateID, identity)
-	if e == nil {
+	if e == nil || !p.eligible(ctx, i, req, identity) || ctx.Err() != nil || !p.TryClaim(e) {
 		return a.engine.Provision(ctx, i, storage)
 	}
 	span := phasetrace.StartFromContext(ctx, phasetrace.CategoryCreate, "standby_claim")
@@ -67,15 +76,15 @@ func (a *Agent) provision(ctx context.Context, i core.Instance, storage core.Sto
 	case err != nil:
 		stage = claimFailed
 	}
-	// These two worker errors attest to completed retirement, not just a
-	// failed helper call. Even a proven exit after resume cannot permit replay.
-	fallback := (stage == claimTransfer || stage == claimRejected) && ctx.Err() == nil && !a.selfFenced.Load()
+	// A failed transfer, including a proven rollback, is terminal after pop.
+	// Only the exact helper rejection proof plus retirement permits replay.
+	fallback := stage == claimRejected && ctx.Err() == nil && !a.selfFenced.Load()
 	p.mu.Lock()
 	p.metrics.claims[stage]++
 	if fallback {
-		p.metrics.fallbacks[stage]++
+		p.metrics.fallbacks++
 	}
-	p.finishLocked(e, stage == claimFenced)
+	p.finishLocked(e, err)
 	p.mu.Unlock()
 	if fallback {
 		return a.engine.Provision(ctx, i, storage)

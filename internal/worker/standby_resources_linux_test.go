@@ -354,6 +354,98 @@ func TestStandbyFIFODoesNotEvictForCPUOrImpossibleDemand(t *testing.T) {
 	}
 }
 
+func TestStandbyFIFOConflictingFill(t *testing.T) {
+	for _, domain := range []string{"RAM pool", "physical RAM", "physical disk", "physical inodes", "CPU"} {
+		t.Run(domain, func(t *testing.T) {
+			ctx, home := t.Context(), t.TempDir()
+			cfg := testDiskConfig(home)
+			n, reader := openDiskNumeric(t, filepath.Join(t.TempDir(), "resources"), cfg, testDiskFrame(), Guaranteed)
+			g := StandbyGeometry{VCPUs: 1, MemoryBytes: 1 << 30, DiskBytes: 64 << 20, DiskInodes: 8}
+			fill, err := n.AcquireStandby(ctx, testStandbyID, home, g)
+			fcMust(t, err)
+			t.Cleanup(func() { _ = fill.Finish(false, false) })
+
+			cpu, memory := int64(1000), g.MemoryBytes
+			switch domain {
+			case "RAM pool":
+				memory = (8 << 30) - (256 << 20)
+			case "physical RAM":
+				reader.mu.Lock()
+				reader.available = systemReserveBytes + 2*g.MemoryBytes - 1
+				reader.mu.Unlock()
+			case "physical disk":
+				reader.diskMu.Lock()
+				reader.disk.availBytes = cfg.HeadroomBytes + cfg.RecoveryReserveBytes + 2*g.DiskBytes - 1
+				reader.diskMu.Unlock()
+			case "physical inodes":
+				reader.diskMu.Lock()
+				reader.disk.freeInodes = cfg.HeadroomInodes + cfg.RecoveryReserveInodes + 2*g.DiskInodes - 1
+				reader.diskMu.Unlock()
+			case "CPU":
+				cpu = 4000
+			}
+			n.observeSample()
+			obs := n.ObservePlacementCapacity(ctx)
+			if obs.ResourceSequence == 0 ||
+				obs.StandbyFillPendingMemoryBytes != g.MemoryBytes || obs.Capacity.PendingMemoryBytes != g.MemoryBytes ||
+				obs.StandbyFillPendingDiskBytes != g.DiskBytes || obs.Capacity.Disk.PendingBytes != g.DiskBytes ||
+				obs.StandbyFillPendingDiskInodes != g.DiskInodes || obs.Capacity.Disk.PendingInodes != g.DiskInodes {
+				t.Fatalf("placement must identify the fill without refunding pending resources: %+v, disk %+v", obs, obs.Capacity.Disk)
+			}
+			signals := standbyTestSignal(n)
+			head, _ := queueStandbyTestForeground(t, n, home, "head", cpu, memory, g.DiskBytes, g.DiskInodes)
+			requireStandbySignal(t, n, signals, ErrStandbyFillConflict)
+			tail, _ := queueStandbyTestForeground(t, n, home, "tail", 1000, 64<<20, 16<<20, 2)
+			waitResource(t, n, func(s NodeResourceStatus) bool { return s.Waiting == 2 })
+			requireStandbyWaiting(t, head)
+			requireStandbyWaiting(t, tail)
+
+			fcMust(t, fill.Finish(false, false))
+			h := requireStandbyGranted(t, head)
+			obs = n.ObservePlacementCapacity(ctx)
+			if obs.ResourceSequence == 0 || obs.StandbyFillPendingMemoryBytes != 0 || obs.StandbyFillPendingDiskBytes != 0 ||
+				obs.StandbyFillPendingDiskInodes != 0 || obs.Capacity.PendingMemoryBytes < memory {
+				t.Fatalf("foreground pending accounted as background after settlement: %+v", obs)
+			}
+			fcMust(t, h.Finish(false, false))
+			fcMust(t, requireStandbyGranted(t, tail).Finish(false, false))
+		})
+	}
+}
+
+func TestStandbyFIFOConflictingUnpublishedReadyFill(t *testing.T) {
+	home := t.TempDir()
+	cfg, healthy := testDiskConfig(home), testDiskFrame()
+	n, reader := openDiskNumeric(t, filepath.Join(t.TempDir(), "resources"), cfg, healthy, MeasuredHeadroom)
+	g := StandbyGeometry{VCPUs: 1, MemoryBytes: 1 << 30, DiskBytes: 64 << 20, DiskInodes: 8}
+	fill, err := n.AcquireStandby(t.Context(), testStandbyID, home, g)
+	fcMust(t, err)
+	fcMust(t, fill.BeginNative())
+	fcMust(t, fill.Register(testStandbyBirth, "/pinned/native"))
+	fcMust(t, fill.Finish(true, true))
+	// The worker completed Finish but the pool hasn't published the result.
+	// Measured-headroom Finish relinquishes the RAM promise, not actual RSS.
+	reader.mu.Lock()
+	reader.available = systemReserveBytes + g.MemoryBytes - 1
+	reader.mu.Unlock()
+	n.observeSample()
+	signals := standbyTestSignal(n)
+	head, _ := queueStandbyTestForeground(t, n, home, "head", 1000, g.MemoryBytes, g.DiskBytes, g.DiskInodes)
+	requireStandbySignal(t, n, signals, ErrStandbyFillConflict)
+
+	f, _ := nativeTestEngine(t, n, home)
+	fcMust(t, f.Remove(t.Context(), core.Instance{ID: testStandbyID}))
+	requireStandbyWaiting(t, head)
+	if err := n.StandbyHeadDeficit(); err != nil {
+		t.Fatalf("retired fill still requested cancellation: %v", err)
+	}
+	reader.mu.Lock()
+	reader.available = 16 << 30
+	reader.mu.Unlock()
+	n.observeSample()
+	fcMust(t, requireStandbyGranted(t, head).Finish(false, false))
+}
+
 func TestStandbyAdmissionSkipsQueuesAndYieldsToForeground(t *testing.T) {
 	home := t.TempDir()
 	n, _ := openDiskNumeric(t, filepath.Join(t.TempDir(), "resources"), testDiskConfig(home), testDiskFrame(), Guaranteed)
@@ -433,15 +525,84 @@ func TestStandbyPressureUsesRawReserves(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			n.mu.Lock()
 			n.frame = resourceFrame{at: time.Now(), capacity: 4000, freeCPU: 4000, memoryEnvelope: memoryEnvelope{memory: 16 << 30, memoryTotal: 32 << 30}, disk: good}
-			n.committed, n.pending = 1<<30, 1<<30
-			n.unconsumedDiskBytes, n.unconsumedDiskInodes = 1<<30, 100
 			test.change(&n.frame)
 			n.publishCapacityLocked()
 			n.mu.Unlock()
-			if err := n.StandbyPressure(t.Context()); !errors.Is(err, test.want) || err != nil && !errors.Is(err, ErrResourceUnavailable) {
+			if err := n.StandbyProfilePressure(t.Context(), StandbyGeometry{}, StandbyGeometry{}); !errors.Is(err, test.want) || err != nil && !errors.Is(err, ErrResourceUnavailable) {
 				t.Fatalf("pressure = %v, want %v", err, test.want)
 			}
 		})
+	}
+}
+
+func TestStandbyProfilePressureProtectsPhysicalForegroundFit(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	cfg, healthy := testDiskConfig(home), testDiskFrame()
+	cfg.PoolBytes, cfg.InodePool = 1<<30, cfg.PerSandboxHostInodes
+	n, err := openNodeResources(NodeResourceConfig{
+		StateDir: filepath.Join(t.TempDir(), "resources"), Disk: cfg,
+		MemoryPolicy: MeasuredHeadroom, MemoryPoolBytes: 256 << 20, StartupMemoryPercent: 25,
+	}, newDiskNumericReader(healthy), time.Hour)
+	fcMust(t, err)
+	t.Cleanup(func() { _ = n.Close() })
+	n.observeSample()
+	// One profile uses the entire assigned pool. The fill must not require a
+	// second profile to fit logically as long as physical headroom remains.
+	g := StandbyGeometry{VCPUs: 1, MemoryBytes: 1 << 30, DiskBytes: 1 << 30, DiskInodes: cfg.InodePool}
+	if err := n.StandbyProfilePressure(ctx, g, g); err != nil {
+		t.Fatalf("physical fit unexpectedly required two logical profiles: %v", err)
+	}
+	const pendingMemory, promisedDisk, promisedInodes = 128 << 20, 128 << 20, 4
+	pending, err := n.AcquireWithDisk(ctx, "pending", home, 1000, pendingMemory, promisedDisk, promisedInodes)
+	fcMust(t, err)
+	t.Cleanup(func() { _ = pending.Finish(false, false) })
+
+	const forecast = 256 << 20
+	reserveMemory := systemReserveBytes + pendingMemory/4
+	reserveBytes := cfg.HeadroomBytes + cfg.RecoveryReserveBytes + promisedDisk
+	reserveInodes := cfg.HeadroomInodes + cfg.RecoveryReserveInodes + promisedInodes
+	setPhysical := func(memory, bytes, inodes int64) {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		n.frame.memory = reserveMemory + memory
+		n.frame.disk.availBytes = reserveBytes + bytes
+		n.frame.disk.freeInodes = reserveInodes + inodes
+		n.publishCapacityLocked()
+	}
+
+	for _, tc := range []struct {
+		name                  string
+		memory, bytes, inodes int64
+		want                  error
+	}{
+		{"exact fit", 2 * forecast, 2 * g.DiskBytes, 2 * g.DiskInodes, nil},
+		{"RAM forecast", 2*forecast - 1, 2 * g.DiskBytes, 2 * g.DiskInodes, ErrMemoryDeficit},
+		{"disk promise", 2 * forecast, 2*g.DiskBytes - 1, 2 * g.DiskInodes, ErrDiskDeficit},
+		{"inode promise", 2 * forecast, 2 * g.DiskBytes, 2*g.DiskInodes - 1, ErrInodeDeficit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setPhysical(tc.memory, tc.bytes, tc.inodes)
+			if err := n.StandbyProfilePressure(ctx, g, StandbyGeometry{}); err != nil {
+				t.Fatalf("foreground fits without new fill: %v", err)
+			}
+			if err := n.StandbyProfilePressure(ctx, g, g); !errors.Is(err, tc.want) {
+				t.Fatalf("prospective pressure = %v, want %v", err, tc.want)
+			}
+			setPhysical(tc.memory-forecast, tc.bytes-g.DiskBytes, tc.inodes-g.DiskInodes)
+			if err := n.StandbyProfilePressure(ctx, g, StandbyGeometry{}); !errors.Is(err, tc.want) {
+				t.Fatalf("current pressure = %v, want %v", err, tc.want)
+			}
+		})
+	}
+	n.mu.Lock()
+	n.frame.at = time.Now().Add(-4 * time.Hour)
+	n.publishCapacityLocked()
+	n.mu.Unlock()
+	if err := n.StandbyProfilePressure(ctx, g, g); !errors.Is(err, ErrResourceUnavailable) {
+		t.Fatalf("prospective fill fit guessed from stale observations: %v", err)
+	}
+	if err := n.StandbyProfilePressure(ctx, g, StandbyGeometry{}); err != nil {
+		t.Fatalf("stale observations must not cause retirement: %v", err)
 	}
 }
 
