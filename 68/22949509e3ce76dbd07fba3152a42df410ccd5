@@ -1,0 +1,19 @@
+internal/worker/native_proof_linux_test.go
+  s_ba80151ce4bae6::t_1ac84359065e7e 68,271-303,305-312,314-334
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6822949509e3ce76dbd07fba3152a42df410ccd5",
+  "prompts": {},
+  "sessions": {
+    "s_ba80151ce4bae6": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "2a699aff-1f66-4eab-8845-51b8bc777931",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
