@@ -8,6 +8,7 @@
 <a id="v010-current-release"></a>
 <a id="v020-next"></a>
 
+<a id="v094-current-release"></a>
 <a id="v093-current-release"></a>
 <a id="v092-current-release"></a>
 <a id="v092-planned"></a>
@@ -17,6 +18,14 @@
 <a id="v080-current-release"></a>
 <a id="v071-current-release"></a>
 <a id="v070-current-release"></a>
+
+## v0.9.4 — Shipped (2026-12-31): Cold-Restore Throughput & Tier-2 Credential Substitution
+
+- **Sync `201` cold-restore throughput (Layer 1):** Scaled CPU-cgroup create parallelism, tightened the initial TCP `envd` retry schedule, and enabled a CLI default startup weight of `1000`.
+- **Tier-2 credential substitution:** Shipped host-, method-, and path-scoped substitutions across headers, query strings, paths, and structured request bodies without exposing raw credentials to guests. Added wire-form response redaction, rolling-upgrade capability gating, and substitution persistence across pause or hibernate and resume.
+- **Live KVM burst qualification passed:** Admitted `3,920/3,920` VMs across two heterogeneous nodes; Sync `c=512` throughput improved `2.41×`, and Async `c=1000` ready P99 fell from `10.04 s` to `4.04 s`.
+
+See the [release notes](CHANGELOG.md#094---2026-12-31), [project status and limits](docs/reference/limits.md), and [live KVM results](docs/operations/benchmarks.md#v094-live-kvm).
 
 ## v0.9.3 — Shipped (2026-12-31): Runtime Custody Isolation, Hybrid Density, Helm/Ops Hardening & Zero-Regression Scale
 
@@ -86,11 +95,21 @@ See the [release notes](CHANGELOG.md#070---2026-12-22), [project status and limi
 
 CellGlen remains a microVM infrastructure layer. Calling platforms own tenant accounts, scoped tenant API keys, quotas, and billing, using CellGlen's metering and audit events.
 
+## v0.9.5 — Planned: Cold-Restore Optimization, Guest Containment & Builder Operations
+
+- Optimize cold-restore CPU work and startup latch coordination.
+- Run guest `envd` as PID 1 with cgroup v2 workload containment.
+- Add `systemd` support for standalone Builder deployments.
+
+## v0.9.6 — Planned: Warm Standby Pool
+
+- Add a Warm Standby pool to serve new sandbox creates from pre-initialized capacity.
+
 <a id="v10-production-scale"></a>
 
 ## v1.0.0 — Longer-Term Horizon: Rolling-Upgrade & Production Freeze
 
-`v1.0.0` is intentionally not scheduled immediately after `v0.9.3`. CellGlen will remain in the `v0.9.x` line through additional stability, throughput, operational-hardening, and production-soak iterations before committing to a long-term API and persisted-format freeze.
+`v1.0.0` is intentionally not scheduled immediately after `v0.9.4`. CellGlen will remain in the `v0.9.x` line through additional stability, throughput, operational-hardening, and production-soak iterations before committing to a long-term API and persisted-format freeze.
 
 - Qualify mixed-version rolling upgrades and publish a formal version support policy.
 - Freeze production APIs, persisted formats and operational defaults only after sustained multi-release stability, large-fleet endurance, failure recovery and rollback qualification.

@@ -8,6 +8,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Further release plans are tracked in [ROADMAP.md](ROADMAP.md).
 
+## [0.9.4] - 2026-12-31
+
+CellGlen `v0.9.4` improves synchronous cold-restore throughput under burst load and adds scoped multi-placeholder credential substitution without exposing raw credentials to the guest.
+
+### Added
+
+- **Tier-2 multi-placeholder credential substitution (#70):** Added OpenSandbox-style substitution of multiple placeholders per `(host, method, pathPrefix)` across `header`, `query`, `path`, and `body` (`application/json` string values and `application/x-www-form-urlencoded`). The broker returns `403` for unauthorized headers, foreign placeholders, placeholders in JSON object keys, unmatched methods, and duplicate `Content-Type` headers regardless of order. Tier-1 and Tier-2 response redaction now covers raw values, URL query- and path-escaped values, and JSON-escaped values with or without HTML escaping (`\u0026`/`\u003c`/`\u003e`).
+- **Tier-2 compatibility & lifecycle (#70):** Gate substitutions on `dynamicPlaceholderSubstitutions` during upgrades (`503` when the owner is unobserved, replaced, or fenced; `501` when an observed owner does not support substitutions). Preserve the per-sandbox ephemeral CA across mixed named and dynamic `PUT /sandboxes/{id}/network` rotations, and persist sealed rules in `SealedDynamicRoutes` v2 across pause or hibernate and resume. See [Tier-2 placeholder substitutions](docs/reference/api.md#tier-2-placeholder-substitutions).
+
+### Changed
+
+- **Sync `201` cold-restore throughput (Layer 1, #69):** Scale `runtimeCPUCreateParallelism` with CPU count (`min(max(cpus/2, 4), 32)`), use a tighter TCP-only initial `envd` dial backoff (`[50ms, 100ms, 200ms, 350ms, 500ms, 1s]`) with the shared `vsockEnvdAddrSuffix` to distinguish vsock addresses, and set the CLI default `startupWeight = 1000`.
+- **Helm chart, Python SDK & docs versions:** Updated `deploy/helm/cellglen` (`version` and `appVersion`), `sdk/python` package versions, and installation references to `0.9.4`.
+
+### Upgrading from v0.9.3 to v0.9.4
+
+This release is rolling-upgrade safe for existing workloads: there are zero database schema changes and zero `worker <-> envd` wire changes. Upgrade node agents before controllers and wait for positive capability reports before enabling Tier-2 substitutions. Existing fixed-header rules do not require the new capability.
+
+### Verification
+
+- **Live KVM `T7` Layer 1 burst qualification (two heterogeneous nodes, `3,920/3,920 = 100%`):** Sync `c=128` reached `90.1` vs. `54.1 VMs/s` (`1.67×`); Sync `c=256` reached `76.6` vs. `36.9 VMs/s` (`2.07×`); Sync `c=512` reached `69.2` vs. `28.7 VMs/s` (`2.41×`, P50 `2.69 s` vs. `7.38 s`, P99 `6.85 s` vs. `17.37 s`); Sync `c=1000` reached `56.2` vs. `28.1 VMs/s` (`2.00×`, P50 `5.30 s` vs. `10.27 s`). Async `c=1000` ready P99 fell to `4.04 s` from `10.04 s` (`2.49×` faster).
+- **Fail-closed Tier-2 live acceptance:** `CELLGLEN_REQUIRE_SUBSTITUTION_ACCEPTANCE=1` makes `validation/sdk/e2b-compat.mjs` fail if the substitution scenario would otherwise be skipped.
+
+See the [v0.9.4 live KVM burst results](docs/operations/benchmarks.md#v094-live-kvm) and [project status and limits](docs/reference/limits.md).
+
 ## [0.9.3] - 2026-12-31
 
 CellGlen `v0.9.3` is a production reliability, memory-density, Kubernetes/Helm Day-2, and runtime-custody hardening release. It eliminates critical S3 Checkpoint GC, single-sandbox `runtimeCPU` unknown-custody node-lockout, `vmm-helper` crash orphan-netns, and Helm `readOnlyRootFilesystem` / read-only PostgreSQL gateway crashes, adds `MemBackendHybrid` (`-55.8%` host PSS at high density) and 16-slot parallel orphan network sweeping (`3.15×–3.67×` faster), bounds controller template caches and build logs, and closes Day-2 observability and operational blind spots.
