@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
@@ -161,7 +162,7 @@ func TestStandbyReservationRetainsReadyOnRefusal(t *testing.T) {
 }
 
 func TestStandbyReservationLatchesCustodyLoss(t *testing.T) {
-	for _, phase := range []string{"pending", "release", "authentication", "rollback", "commit"} {
+	for _, phase := range []string{"pending", "release", "authentication", "rollback", "commit", "publication"} {
 		t.Run(phase, func(t *testing.T) {
 			f, d, i, tpl := standbyEngineWithPolicy(t, "", MeasuredHeadroom)
 			n := f.w.resources
@@ -198,22 +199,43 @@ func TestStandbyReservationLatchesCustodyLoss(t *testing.T) {
 				case "commit":
 					lose(vm.NativeID)
 					return tx.Commit()
+				case "publication":
+					fcMust(t, tx.Commit())
+					// Hold the publisher's lease lock at the WAL boundary. A
+					// concurrent notification must latch without waiting for it.
+					x.lease.opMu.Lock()
+					defer x.lease.opMu.Unlock()
+					latched := make(chan bool, 1)
+					go func() {
+						err := n.markNativeCustodyUnknown(vm.NativeID, loss)
+						latched <- errors.Is(err, loss) && x.custodyLost()
+					}()
+					select {
+					case ok := <-latched:
+						if !ok {
+							t.Fatal("loss was not visible before publication")
+						}
+					case <-time.After(time.Second):
+						t.Fatal("loss notification waited for the publishing lease")
+					}
+					return nil
 				default:
 					t.Fatal("custody loss did not prevent transfer")
 					return nil
 				}
 			}
+			committed := phase == "commit" || phase == "publication"
 			if phase == "release" {
 				x.Release()
 			} else {
 				_, err := f.provisionStandby(t.Context(), i, core.Storage{}, vm, x, commit)
-				if !errors.Is(err, loss) || IsIndeterminateCustody(err) != (phase == "commit") ||
+				if !errors.Is(err, loss) || IsIndeterminateCustody(err) != committed ||
 					errors.Is(err, ErrStandbyRejected) || errors.Is(err, ErrStandbyNotTransferred) {
 					t.Fatalf("wrong logical disposition: %v", err)
 				}
 			}
 			owner, other := vm.NativeID, i.ID
-			if phase == "commit" {
+			if committed {
 				owner, other = i.ID, vm.NativeID
 			}
 			if notified != owner || !n.NativeCustodyUnknown(owner) || n.NativeCustodyUnknown(other) ||
@@ -225,6 +247,34 @@ func TestStandbyReservationLatchesCustodyLoss(t *testing.T) {
 			requireLedgerResident(t, n, other, "", 0, "")
 		})
 	}
+}
+
+func TestStandbyCommittedLossSettlesOnNotifierPanic(t *testing.T) {
+	f, d, i, tpl := standbyEngineWithPolicy(t, "", MeasuredHeadroom)
+	n := f.w.resources
+	vm := mustPrepareStandby(t, f, tpl)
+	x := mustReserveStandby(t, f, vm, i.ID)
+	fault := errors.New("custody notifier panic")
+	n.SetCustodyNotifier(func(string) { panic(fault) })
+	func() {
+		defer func() {
+			if got := recover(); got != fault {
+				t.Fatalf("lost original notifier panic: %v", got)
+			}
+		}()
+		_, _ = f.provisionStandby(t.Context(), i, core.Storage{}, vm, x, func(tx *sql.Tx) error {
+			fcMust(t, tx.Commit())
+			_ = n.markNativeCustodyUnknown(vm.NativeID, unix.EIO)
+			return nil
+		})
+	}()
+	assertStandbyLeaseReleased(t, x)
+	if d.resumes != 0 || !n.NativeCustodyUnknown(i.ID) || n.NativeCustodyUnknown(vm.NativeID) ||
+		n.activeClaims != 0 || n.cpu != 0 || n.pending != 0 || n.committed != vm.Geometry.MemoryBytes ||
+		len(n.claims)+len(n.starting)+len(n.startingIdentities) != 0 {
+		t.Fatalf("notifier panic stranded startup or lost the committed fence: %+v", n.Status())
+	}
+	requireLedgerResident(t, n, i.ID, "unknown", vm.Geometry.MemoryBytes, startupCustodyUnknownReason)
 }
 
 func TestProvisionStandbyRollbackRetriesRejectedRetirementWrite(t *testing.T) {
@@ -383,7 +433,8 @@ func TestClaimStandbyTransfersExactCustody(t *testing.T) {
 	}
 }
 
-func TestClaimStandbyTransfersOriginalRuntimeCPUHandle(t *testing.T) {
+func runtimeCPUStandbyFixture(t *testing.T) (*Firecracker, *RuntimeCPURun, StandbyGeometry) {
+	t.Helper()
 	n := custodyTestAuthority(t, MeasuredHeadroom)
 	n.reader = custodyRegistrationReader{numericReader()}
 	home := t.TempDir()
@@ -402,8 +453,42 @@ func TestClaimStandbyTransfersOriginalRuntimeCPUHandle(t *testing.T) {
 	fcMust(t, n.loadNativeBindings(t.Context()))
 	f, _ := nativeTestEngine(t, n, home)
 	g := StandbyGeometry{VCPUs: 1, MemoryBytes: 1 << 30, DiskBytes: 1 << 30, DiskInodes: n.cfg.Disk.PerSandboxHostInodes}
+	return f, group, g
+}
+
+func TestStandbyRollbackFencesSourceCPUBeforeFIFOGrant(t *testing.T) {
+	f, group, g := runtimeCPUStandbyFixture(t)
+	n := f.w.resources
+	var head <-chan standbyAdmissionResult
+	commit := func(tx *sql.Tx) error {
+		fcMust(t, tx.Rollback())
+		// A four-core waiter fits only if the startup debit disappears
+		// before the original one-core runtime ceiling replaces it.
+		head, _ = queueStandbyTestForeground(t, n, f.w.config.Home, "waiting", 4000, 64<<20, 64<<20, 4)
+		waitBatchCondition(t, func() bool { return n.capacitySnapshot.Load().waiting == 1 })
+		_ = n.markNativeCustodyUnknown(testLogicalSID, unix.EIO)
+		return sql.ErrTxDone
+	}
+	take, err := f.claimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth, nil, commit)
+	if take != nil || !errors.Is(err, unix.EIO) || head == nil {
+		t.Fatalf("expected rollback with lost custody: %v", err)
+	}
+	result := <-head
+	if result.claim != nil {
+		fcMust(t, result.claim.Finish(false, false))
+		t.Fatal("FIFO granted CPU still owned by the fenced source")
+	}
+	if !errors.Is(result.err, ErrStartupCPUCapacity) || n.fencedCPUMilli[testStandbyID] != group.Receipt().Spec.Limit.milli() ||
+		n.fencedCPUMilli[testLogicalSID] != 0 || n.fencedCPU != 1000 || n.cpu != 0 {
+		t.Fatalf("incorrect CPU handoff: waiter=%v fences=%v", result.err, n.fencedCPUMilli)
+	}
+}
+
+func TestClaimStandbyTransfersOriginalRuntimeCPUHandle(t *testing.T) {
+	f, group, g := runtimeCPUStandbyFixture(t)
+	n := f.w.resources
 	original := group.Receipt()
-	_, err = n.db.Exec("CREATE TEMP TRIGGER skip_cpu BEFORE UPDATE ON runtime_cpu_run BEGIN SELECT RAISE(IGNORE); END")
+	_, err := n.db.Exec("CREATE TEMP TRIGGER skip_cpu BEFORE UPDATE ON runtime_cpu_run BEGIN SELECT RAISE(IGNORE); END")
 	fcMust(t, err)
 	if _, err := f.ClaimStandby(t.Context(), testStandbyID, testLogicalSID, g, testStandbyBirth); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("missing CPU transfer accepted: %v", err)

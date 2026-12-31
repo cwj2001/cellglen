@@ -113,7 +113,6 @@ type StandbyReservation struct {
 }
 
 // Keep single-use state on the shared lease, not a copy of the handle.
-// Leave opMu available for loss notifications throughout proof and commit.
 func (x *StandbyReservation) consume() bool {
 	c := x.lease
 	c.opMu.Lock()
@@ -126,8 +125,9 @@ func (x *StandbyReservation) consume() bool {
 }
 
 func (x *StandbyReservation) custodyLost() bool {
-	x.lease.opMu.Lock()
-	defer x.lease.opMu.Unlock()
+	n := x.lease.node
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	return x.lease.transferCustodyLost != nil
 }
 
@@ -146,6 +146,11 @@ func (x *StandbyReservation) Release() {
 func (x *StandbyReservation) refund(retirementOnly bool, retireErr error) (lost error) {
 	c := x.lease
 	n := c.node
+	// Receipt takes the run lock; never nest it under the resource lock.
+	var ceiling int64
+	if x.group != nil {
+		ceiling = x.group.Receipt().Spec.Limit.milli()
+	}
 	defer func() {
 		if lost != nil {
 			lost = errors.Join(lost, n.markNativeCustodyUnknown(x.from.NativeID, lost))
@@ -168,6 +173,11 @@ func (x *StandbyReservation) refund(retirementOnly bool, retireErr error) (lost 
 	delete(n.startingIdentities, x.standby.Birth)
 	delete(n.claims, x.from.NativeID)
 	delete(n.claims, c.sid)
+	if lost != nil {
+		// With the source exclusion gone, charge its ceiling directly,
+		// not to the destination lease being refunded.
+		n.fenceCPULocked(x.from.NativeID, max(ceiling, c.runtimeCPUMilli))
+	}
 	n.releasePendingLocked(c)
 	n.committed -= c.memory
 	n.publishCapacityLocked()
@@ -214,11 +224,10 @@ func (x *StandbyReservation) publishTransfer(executable string) error {
 	return c.transferCustodyLost
 }
 
-func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID string, g StandbyGeometry, birth RunIdentity, x *StandbyReservation, commit func(*sql.Tx) error) (*TakeoverClaim, error) {
+func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID string, g StandbyGeometry, birth RunIdentity, x *StandbyReservation, commit func(*sql.Tx) error) (_ *TakeoverClaim, err error) {
 	n := f.w.resources
 	preReserved := x != nil
 	if !preReserved {
-		var err error
 		n.mu.Lock()
 		vm := Standby{NativeID: standbyID, Geometry: g, Birth: birth}
 		x, err = n.reserveStandbyLocked(ctx, f.w.config.Home, &vm, sandboxID)
@@ -247,7 +256,6 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 	}()
 
 	// Neither the resource nor the lease mutex spans helper or SQLite I/O.
-	var err error
 	var attempted, committed bool
 	if !x.custodyLost() {
 		err = x.authenticate(ctx, f)
@@ -284,8 +292,8 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 	resolved = true
 	if committed {
 		if lost := x.publishTransfer(f.w.config.Firecracker); lost != nil {
-			persistErr := n.persistNativeCustodyLoss(sandboxID, lost)
-			return nil, errors.Join(lost, err, persistErr, c.Finish(true, false))
+			defer func() { err = errors.Join(err, c.Finish(true, false)) }()
+			return nil, errors.Join(lost, err, n.persistNativeCustodyLoss(sandboxID, lost))
 		}
 	} else if lost := x.refund(retireRetry || preReserved && !attempted, retireErr); lost != nil {
 		disposition := transferNotAttempted

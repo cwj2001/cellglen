@@ -1475,8 +1475,16 @@ func (n *NodeResources) markNativeCustodyUnknown(sid string, cause error) error 
 	}
 	c := n.claims[sid]
 	if c != nil {
-		// Do not publish a fence against tentative native admission or either
-		// side of a transfer until the commit has been resolved.
+		// Latch under the same lock that publishes the transfer. Waiting
+		// for opMu first could let publication authorize a lost birth.
+		if c.transferring && c.native.State == nativeClaiming {
+			loss := errors.Join(errIndeterminateCustody, cause)
+			if c.transferCustodyLost == nil {
+				c.transferCustodyLost = loss
+			}
+			n.mu.Unlock()
+			return loss
+		}
 		if !c.transferring {
 			n.fenceCustodyLocked(sid, 0, 0)
 		}
@@ -1488,11 +1496,6 @@ func (n *NodeResources) markNativeCustodyUnknown(sid string, cause error) error 
 			sid = o.LogicalSID
 		}
 		if c.transferring {
-			// The same claim excludes both IDs. Preserve the first loss;
-			// only the transfer's WAL outcome can identify whom to fence.
-			if c.native.State == nativeClaiming && c.transferCustodyLost == nil {
-				c.transferCustodyLost = errors.Join(errIndeterminateCustody, cause)
-			}
 			n.mu.Unlock()
 			return errors.Join(cause, errIndeterminateCustody)
 		}
@@ -1888,7 +1891,7 @@ type StartupClaim struct {
 	native                          nativeOwner
 	transferring                    bool  // native admission or transfer has not handed off custody
 	takeoverPending                 bool  // opMu: one consumer may claim or refund the reserved transfer
-	transferCustodyLost             error // latched under opMu and node.mu until ownership is resolved
+	transferCustodyLost             error // latched under node.mu until ownership is resolved
 	retryOwned, retryReady          bool
 	nativeIntent                    bool
 	finished                        bool
