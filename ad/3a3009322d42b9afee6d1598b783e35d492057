@@ -1,0 +1,71 @@
+internal/server/node_registry_pg.go
+  s_261dd8967ad929::t_7039feb0ba2c9f 326-331,334-350
+internal/store/fleet.go
+  s_bc1ed8181e1203::t_720e78d6b17ff6 1-299
+internal/store/fleet_legacy.go
+  s_a1924cbb11c5ee::t_1f4139a0d6cc83 1-65
+internal/store/fleet_receipts.go
+  s_bc1ed8181e1203::t_828c749c11544f 1-429
+internal/store/fleet_schema.go
+  s_03b40bf49228a8::t_b47ffd6b0de864 1-200
+internal/store/node_policy_actions.go
+  s_7327e041682dbd::t_915708229f50c6 108-115,141-159,162-164,185
+internal/store/node_policy_actions_test.go
+  s_7327e041682dbd::t_58b947f2d81e57 401-402,405,413,418,426,434,447,451-456,461
+internal/store/policy_snapshot.go
+  s_7327e041682dbd::t_154f2df2043519 50-68,73,100
+internal/store/postgres_test.go
+  s_261dd8967ad929::t_cf0ad1e26509f6 422-423
+internal/store/schema.go
+  s_a1924cbb11c5ee::t_5090ce7ccb241e 147-149
+internal/store/sqlite.go
+  s_a1924cbb11c5ee::t_db93b2ce31add3 236-238
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ad3a3009322d42b9afee6d1598b783e35d492057",
+  "prompts": {},
+  "sessions": {
+    "s_03b40bf49228a8": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2cc4f-139f-735d-89ce-d2eca45ae45e",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_261dd8967ad929": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0338415a-ac51-44e8-9d27-04477dac9c4f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_7327e041682dbd": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "31490a07-4804-4184-bcdc-4fed27b66d1d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a1924cbb11c5ee": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "983f0fbf-abf6-416d-b929-00182c431949",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_bc1ed8181e1203": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "71a564f8-d2b6-43cb-a455-69a793894aa5",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
