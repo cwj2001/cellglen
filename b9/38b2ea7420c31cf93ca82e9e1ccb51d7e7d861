@@ -1,0 +1,16 @@
+internal/store/fleet_schema_test.go
+  h_ccf8ab871ccace 6,8,13-65
+internal/store/postgres_migration_test.go
+  h_ccf8ab871ccace 203,218,478,504,509
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b938b2ea7420c31cf93ca82e9e1ccb51d7e7d861",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
