@@ -168,10 +168,15 @@ func (d *fcStandbyTestDriver) CloneRootfs(ctx context.Context, src, dst string, 
 
 func standbyEngineFixture(t *testing.T, base string) (*Firecracker, *fcStandbyTestDriver, core.Instance, fcValidatedTemplate) {
 	t.Helper()
+	return standbyEngineWithPolicy(t, base, Guaranteed)
+}
+
+func standbyEngineWithPolicy(t *testing.T, base string, memoryPolicy MemoryPolicy) (*Firecracker, *fcStandbyTestDriver, core.Instance, fcValidatedTemplate) {
+	t.Helper()
 	home := t.TempDir()
 	r := &standbyProcessProofReader{diskNumericReader: newDiskNumericReader(testDiskFrame())}
 	n, err := openNodeResources(NodeResourceConfig{
-		StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPolicy: Guaranteed, MemoryPoolBytes: 8 << 30,
+		StateDir: filepath.Join(t.TempDir(), "resources"), MemoryPolicy: memoryPolicy, MemoryPoolBytes: 8 << 30,
 		Disk: testDiskConfig(home),
 	}, r, time.Hour)
 	fcMust(t, err)
@@ -230,6 +235,69 @@ func mustPrepareStandby(t *testing.T, f *Firecracker, tpl fcValidatedTemplate) *
 	fcMust(t, err)
 	assertNativeState(t, f.w.resources, "", nativeStandby)
 	return standby
+}
+
+func mustReserveStandby(t *testing.T, f *Firecracker, vm *Standby, dest string) *StandbyReservation {
+	t.Helper()
+	n := f.w.resources
+	if !n.PublishStandby(vm.NativeID, vm.Geometry) {
+		t.Fatal("failed to publish standby")
+	}
+	x, ok := n.TryReserveStandby(t.Context(), vm, dest)
+	if !ok {
+		t.Fatal("failed to reserve standby")
+	}
+	t.Cleanup(x.Release)
+	return x
+}
+
+func TestProvisionStandbyRefundsReservationBeforeRetiringInvalidOrigin(t *testing.T) {
+	f, d, i, tpl := standbyEngineWithPolicy(t, "", MeasuredHeadroom)
+	n := f.w.resources
+	vm := mustPrepareStandby(t, f, tpl)
+	before := n.Status()
+	x := mustReserveStandby(t, f, vm, i.ID)
+	n.mu.Lock()
+	_, evictable := n.evictableStandbys[vm.NativeID]
+	reserved := n.claims[i.ID] == x.lease && n.claims[vm.NativeID] == x.lease && x.lease.transferring &&
+		n.startingIdentities[vm.Birth] && n.activeClaims == 1 && n.cpu == n.StartupCPUDemand(i.CPUCount) &&
+		n.pending > 0 && n.committed == before.CommittedMemoryBytes+n.pending && !evictable
+	n.mu.Unlock()
+	if !reserved {
+		t.Fatalf("pop did not acquire both identities and the raw startup budget: %+v", n.Status())
+	}
+
+	origin, err := f.readVMOriginByNativeID(vm.NativeID)
+	fcMust(t, err)
+	origin.DetachedBacking = false
+	fcMust(t, f.writeVMOrigin(vm.NativeID, origin))
+	checked := false
+	d.statusError = func(id string, st firecracker.Status) error {
+		if id == vm.NativeID && st.Alive {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			checked = true
+			if !n.removingLocked(id) || n.claims[id] != nil || n.claims[i.ID] != nil || n.startingIdentities[vm.Birth] ||
+				n.activeClaims != 0 || n.cpu != 0 || n.pending != 0 || n.committed != before.CommittedMemoryBytes ||
+				n.committedDiskBytes != before.CommittedDiskBytes || n.committedDiskInodes != before.CommittedDiskInodes {
+				t.Error("anonymous retirement began before refunding the takeover grant")
+			}
+		}
+		return nil
+	}
+	_, err = f.ProvisionStandby(t.Context(), i, core.Storage{}, vm, x)
+	if !checked || !errors.Is(err, ErrStandbyNotTransferred) || errors.Is(err, ErrStandbyRejected) ||
+		d.resumes != 0 || d.stops != 1 || d.cleans != 1 {
+		t.Fatalf("invalid origin did not retire the exact untransferred birth: %v", err)
+	}
+	assertStandbyRetired(t, f, d, vm)
+	joined := make(chan struct{})
+	go func() { n.inflight.Wait(); close(joined) }()
+	select {
+	case <-joined:
+	case <-time.After(time.Second):
+		t.Fatal("aborted reservation retained the resource shutdown reference")
+	}
 }
 
 func assertStandbyRetired(t *testing.T, f *Firecracker, d *fcStandbyTestDriver, standby *Standby) {
@@ -325,7 +393,7 @@ func TestPrepareStandbyAndProvisionThroughReadiness(t *testing.T) {
 		assertNativeState(t, n, testLogicalSID, nativeClaiming)
 		return nil
 	}
-	result, err := f.ProvisionStandby(ctx, i, core.Storage{}, standby)
+	result, err := f.ProvisionStandby(ctx, i, core.Storage{}, standby, mustReserveStandby(t, f, standby, i.ID))
 	fcMust(t, err)
 	if result.EnvdVersion != tpl.manifest.Bootstrap.EnvdVersion || !slices.Equal(steps, []string{"init", applicationTag, "inventory", "platform-readiness", "inventory"}) ||
 		!reflect.DeepEqual(d.claimConfig.DriveRateLimit, drive) || d.fills != 1 || d.resumes != 1 || d.stops != 0 || d.cleans != 0 {
@@ -395,7 +463,7 @@ func TestProvisionStandbyReportsOnlyProvenDisposition(t *testing.T) {
 			if scenario.early {
 				cancel()
 			}
-			_, err := f.ProvisionStandby(ctx, i, core.Storage{}, standby)
+			_, err := f.ProvisionStandby(ctx, i, core.Storage{}, standby, mustReserveStandby(t, f, standby, i.ID))
 			var startup *StartupError
 			if !errors.As(err, &startup) || startup.CleanupComplete() != scenario.clean || startup.NativeStarted() == scenario.early ||
 				startup.IndeterminateCustody() != scenario.fenced || errors.Is(err, ErrStandbyRetirementRetry) ||
@@ -427,7 +495,7 @@ func TestProvisionStandbyAuthenticationFencesOnlyAnonymousBirth(t *testing.T) {
 	f, d, i, tpl := standbyEngineFixture(t, "")
 	standby := mustPrepareStandby(t, f, tpl)
 	d.status.Run.StartTicks++
-	_, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby)
+	_, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby, mustReserveStandby(t, f, standby, i.ID))
 	var startup *StartupError
 	n := f.w.resources
 	if !errors.As(err, &startup) || !startup.CleanupComplete() || startup.NativeStarted() || IsIndeterminateCustody(err) ||
@@ -442,14 +510,12 @@ func TestProvisionStandbyUnprovenTransferRetainsBothExclusions(t *testing.T) {
 	f, d, i, tpl := standbyEngineFixture(t, "")
 	standby := mustPrepareStandby(t, f, tpl)
 	n := f.w.resources
-	transfer := func(ctx context.Context, source, dest string, geometry StandbyGeometry, birth RunIdentity) (*TakeoverClaim, error) {
-		return f.claimStandby(ctx, source, dest, geometry, birth, func(tx *sql.Tx) error {
-			fcMust(t, tx.Commit())
-			fcMust(t, n.readDB.Close())
-			return context.Canceled
-		})
+	commit := func(tx *sql.Tx) error {
+		fcMust(t, tx.Commit())
+		fcMust(t, n.readDB.Close())
+		return context.Canceled
 	}
-	_, err := f.provisionStandby(t.Context(), i, core.Storage{}, standby, transfer)
+	_, err := f.provisionStandby(t.Context(), i, core.Storage{}, standby, mustReserveStandby(t, f, standby, i.ID), commit)
 	var startup *StartupError
 	if !errors.As(err, &startup) || startup.CleanupComplete() || !startup.NativeStarted() || !IsIndeterminateCustody(err) ||
 		!errors.Is(err, errLedgerCommitUnproven) || errors.Is(err, ErrStandbyRetirementRetry) ||
@@ -469,18 +535,16 @@ func TestProvisionStandbyRolledBackTransferRetriesAnonymousReproof(t *testing.T)
 		t.Run(fault, func(t *testing.T) {
 			f, d, i, tpl := standbyEngineFixture(t, "")
 			standby := mustPrepareStandby(t, f, tpl)
-			transfer := func(ctx context.Context, source, dest string, geometry StandbyGeometry, birth RunIdentity) (*TakeoverClaim, error) {
-				return f.claimStandby(ctx, source, dest, geometry, birth, func(tx *sql.Tx) error {
-					fcMust(t, tx.Rollback())
-					if fault == "status" {
-						d.statusError = func(string, firecracker.Status) error { return syscall.EMFILE }
-					} else {
-						d.proofReader.unreadable.Store(true)
-					}
-					return syscall.ENOSPC
-				})
+			commit := func(tx *sql.Tx) error {
+				fcMust(t, tx.Rollback())
+				if fault == "status" {
+					d.statusError = func(string, firecracker.Status) error { return syscall.EMFILE }
+				} else {
+					d.proofReader.unreadable.Store(true)
+				}
+				return syscall.ENOSPC
 			}
-			_, err := f.provisionStandby(t.Context(), i, core.Storage{}, standby, transfer)
+			_, err := f.provisionStandby(t.Context(), i, core.Storage{}, standby, mustReserveStandby(t, f, standby, i.ID), commit)
 			var startup *StartupError
 			if !errors.As(err, &startup) || !startup.CleanupComplete() || startup.NativeStarted() || IsIndeterminateCustody(err) ||
 				!errors.Is(err, syscall.EMFILE) || !errors.Is(err, ErrStandbyRetirementRetry) ||
@@ -502,17 +566,15 @@ func TestProvisionStandbyLostTransferACKUsesAuthoritativeOutcome(t *testing.T) {
 			f, d, i, tpl := standbyEngineFixture(t, "")
 			standby := mustPrepareStandby(t, f, tpl)
 			lost := syscall.ENOSPC
-			transfer := func(ctx context.Context, source, dest string, geometry StandbyGeometry, birth RunIdentity) (*TakeoverClaim, error) {
-				return f.claimStandby(ctx, source, dest, geometry, birth, func(tx *sql.Tx) error {
-					if committed {
-						fcMust(t, tx.Commit())
-					} else {
-						fcMust(t, tx.Rollback())
-					}
-					return lost
-				})
+			commit := func(tx *sql.Tx) error {
+				if committed {
+					fcMust(t, tx.Commit())
+				} else {
+					fcMust(t, tx.Rollback())
+				}
+				return lost
 			}
-			_, err := f.provisionStandby(t.Context(), i, core.Storage{}, standby, transfer)
+			_, err := f.provisionStandby(t.Context(), i, core.Storage{}, standby, mustReserveStandby(t, f, standby, i.ID), commit)
 			var startup *StartupError
 			if !errors.Is(err, lost) || !errors.As(err, &startup) || !startup.CleanupComplete() || startup.NativeStarted() != committed ||
 				startup.IndeterminateCustody() || errors.Is(err, ErrStandbyNotTransferred) == committed || errors.Is(err, ErrStandbyRejected) || d.resumes != 0 {
@@ -532,7 +594,7 @@ func TestProvisionStandbyInitFailureAfterResumeNeverReplays(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusConflict, Body: http.NoBody}, nil
 	})}
 	standby := mustPrepareStandby(t, f, tpl)
-	_, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby)
+	_, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby, mustReserveStandby(t, f, standby, i.ID))
 	var startup *StartupError
 	if !errors.As(err, &startup) || startup.StartupStage() != "envd initialization" || !startup.NativeStarted() ||
 		!startup.CleanupComplete() || IsIndeterminateCustody(err) || errors.Is(err, ErrStandbyRejected) || errors.Is(err, ErrStandbyNotTransferred) ||
@@ -605,7 +667,7 @@ func TestStandbyLookupAndCacheLifetime(t *testing.T) {
 		t.Fatalf("prepared shared drive lost physical pin: %v, %v", removed, err)
 	}
 	// Withdrawal makes this request ineligible; retire the popped standby.
-	if _, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby); !errors.Is(err, ErrStandbyNotTransferred) {
+	if _, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby, mustReserveStandby(t, f, standby, i.ID)); !errors.Is(err, ErrStandbyNotTransferred) {
 		t.Fatalf("template withdrawal didn't produce clean pretransfer refusal: %v", err)
 	}
 	assertStandbyRetired(t, f, d, standby)
@@ -771,7 +833,7 @@ func TestPrepareStandbyFinishRetryRetiresOnlyAfterSettlement(t *testing.T) {
 				t.Fatalf("failed Finish lost the retirement-only continuation: %+v %v", startup, err)
 			}
 			assertStandbyRetirementPending(t, f, d, standby, nativeFilling)
-			if _, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby); err == nil || d.resumes != 0 {
+			if _, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby, nil); err == nil || d.resumes != 0 {
 				t.Fatalf("failed fill became activatable: %v", err)
 			}
 			if err := f.RetireStandby(t.Context(), standby); !errors.Is(err, ErrStandbyRetirementRetry) || IsIndeterminateCustody(err) ||
@@ -834,7 +896,7 @@ func TestPrepareStandbyReadyFinishRetryRemainsRetirementOnly(t *testing.T) {
 	if claim, err := f.ClaimStandby(t.Context(), standby.NativeID, i.ID, standby.Geometry, standby.Birth); claim != nil || !errors.Is(err, errNativeBinding) {
 		t.Fatalf("failed readiness became directly claimable after retry: %v", err)
 	}
-	if _, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby); err == nil || d.resumes != 0 {
+	if _, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby, nil); err == nil || d.resumes != 0 {
 		t.Fatalf("retirement-only standby became activatable after retry: %v", err)
 	}
 	fcMust(t, f.RetireStandby(t.Context(), standby))
@@ -859,7 +921,7 @@ func TestPrepareStandbyReturnsRegisteredBirthForRetirementReproof(t *testing.T) 
 		t.Fatalf("failed preparation lost the exact registered standby: %+v, %v", standby, err)
 	}
 	assertStandbyRetirementPending(t, f, d, standby, nativeFilling)
-	if _, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby); err == nil || d.resumes != 0 {
+	if _, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby, nil); err == nil || d.resumes != 0 {
 		t.Fatalf("retirement-only standby became activatable: %v", err)
 	}
 	d.statusError = nil
@@ -971,7 +1033,7 @@ func TestProvisionStandbyAuthenticationCleanupKeepsAnonymousRetry(t *testing.T) 
 	f, d, i, tpl := standbyEngineFixture(t, "")
 	standby := mustPrepareStandby(t, f, tpl)
 	d.statusError = func(string, firecracker.Status) error { return syscall.EMFILE }
-	_, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby)
+	_, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby, mustReserveStandby(t, f, standby, i.ID))
 	var startup *StartupError
 	if !errors.As(err, &startup) || !startup.CleanupComplete() || startup.NativeStarted() || IsIndeterminateCustody(err) ||
 		!errors.Is(err, ErrStandbyRetirementRetry) || !errors.Is(err, syscall.EMFILE) ||

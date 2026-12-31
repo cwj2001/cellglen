@@ -18,7 +18,7 @@ type standbyEngine interface {
 	worker.FencedRemover
 	StandbyTemplate(id, identity string) (worker.TemplateMetadata, bool)
 	PrepareStandby(context.Context, string, string, string) (*worker.Standby, error)
-	ProvisionStandby(context.Context, core.Instance, core.Storage, *worker.Standby) (core.LifecycleResult, error)
+	ProvisionStandby(context.Context, core.Instance, core.Storage, *worker.Standby, *worker.StandbyReservation) (core.LifecycleResult, error)
 	AirGappedEligible(core.Instance) bool
 	RetireStandby(context.Context, *worker.Standby) error
 	SetStandbySlotReclaimer(func(context.Context) bool)

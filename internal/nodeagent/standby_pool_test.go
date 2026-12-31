@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,9 +22,8 @@ import (
 	"github.com/cwj2001/cellglen/internal/worker"
 )
 
-// The agent exercises the real queues, sampler, ledger and journal. Use this
-// test process only for the read-only registered birth check; the simulated
-// native inventory is an in-memory map and never signals a process.
+// The agent exercises the real queues, sampler, ledger and journal. The
+// simulated native inventory uses test-owned children only for birth proofs.
 type standbyTestEngine struct {
 	*catalogStateEngine
 	resources      *worker.NodeResources
@@ -34,7 +35,10 @@ type standbyTestEngine struct {
 	proofs         atomic.Int32
 	claimErr       error
 	fenceAnonymous bool
+	acquireCold    bool
+	newBirth       func() (worker.RunIdentity, string, error)
 	onSpawn        func(context.Context, context.Context)
+	onClaim        func(context.Context)
 	onProof        func(context.Context, string)
 	afterPrepare   func(context.Context)
 	onEligible     func()
@@ -62,20 +66,15 @@ func (e *standbyTestEngine) AirGappedEligible(i core.Instance) bool {
 func (e *standbyTestEngine) PrepareStandby(ctx context.Context, native, id, identity string) (*worker.Standby, error) {
 	m := e.catalog[0].Manifest
 	g := worker.StandbyGeometry{VCPUs: m.VCPUs, MemoryBytes: int64(m.MemMiB) << 20}
-	run, alive, err := firecracker.ProcessIdentity(os.Getpid())
-	if err != nil || !alive {
-		return nil, errors.New("missing test process birth")
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return nil, err
-	}
-	birth := worker.RunIdentity{PID: uint32(run.PID), StartTicks: run.StartTicks, UID: uint32(os.Getuid())}
 	claim, err := e.resources.AcquireStandby(ctx, native, e.cfg.Home, g)
 	if err != nil {
 		return nil, err
 	}
-	if err = claim.BeginNative(); err == nil {
+	birth, exe, err := e.newBirth()
+	if err == nil {
+		err = claim.BeginNative()
+	}
+	if err == nil {
 		if e.onSpawn != nil {
 			ack, cancel := e.cfg.StandbySpawnACK(ctx)
 			e.onSpawn(ctx, ack)
@@ -146,8 +145,12 @@ func (e *standbyTestEngine) RetireStandby(ctx context.Context, vm *worker.Standb
 	return nil
 }
 
-func (e *standbyTestEngine) ProvisionStandby(ctx context.Context, i core.Instance, s core.Storage, vm *worker.Standby) (core.LifecycleResult, error) {
+func (e *standbyTestEngine) ProvisionStandby(ctx context.Context, i core.Instance, s core.Storage, vm *worker.Standby, reservation *worker.StandbyReservation) (core.LifecycleResult, error) {
 	e.claimed <- vm.NativeID
+	if e.onClaim != nil {
+		e.onClaim(ctx)
+	}
+	reservation.Release()
 	if e.fenceAnonymous {
 		if err := e.resources.RestoreCustodyFence(ctx, vm.NativeID); err != nil {
 			return core.LifecycleResult{}, err
@@ -167,7 +170,60 @@ func (e *standbyTestEngine) ProvisionStandby(ctx context.Context, i core.Instanc
 
 func (e *standbyTestEngine) Provision(ctx context.Context, i core.Instance, s core.Storage) (core.LifecycleResult, error) {
 	e.cold.Add(1)
-	return e.stateEngine.Provision(ctx, i, s)
+	if !e.acquireCold {
+		return e.stateEngine.Provision(ctx, i, s)
+	}
+	claim, err := e.resources.Acquire(ctx, i.ID, e.cfg.Home, e.resources.StartupCPUDemand(i.CPUCount), int64(i.MemoryMB)<<20)
+	if err != nil {
+		return core.LifecycleResult{}, err
+	}
+	result, err := e.stateEngine.Provision(ctx, i, s)
+	return result, errors.Join(err, claim.Finish(false, false))
+}
+
+func standbyTestBirths(t *testing.T) func() (worker.RunIdentity, string, error) {
+	t.Helper()
+	// All children block reading the same empty pipe. Closing its writer
+	// lets only these test-owned processes exit; the timeout is a backstop.
+	reader, writer, err := os.Pipe()
+	mustOK(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	var mu sync.Mutex
+	var children []*exec.Cmd
+	t.Cleanup(func() {
+		forceExit := time.AfterFunc(2*time.Second, cancel)
+		defer cancel()
+		defer forceExit.Stop()
+		if err := errors.Join(writer.Close(), reader.Close()); err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		owned := children
+		mu.Unlock()
+		for _, child := range owned {
+			if err := child.Wait(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	return func() (worker.RunIdentity, string, error) {
+		child := exec.CommandContext(ctx, "cat")
+		child.Stdin = reader
+		if err := child.Start(); err != nil {
+			return worker.RunIdentity{}, "", err
+		}
+		mu.Lock()
+		children = append(children, child)
+		mu.Unlock()
+		run, alive, err := firecracker.ProcessIdentity(child.Process.Pid)
+		if err != nil {
+			return worker.RunIdentity{}, "", err
+		}
+		if !alive {
+			return worker.RunIdentity{}, "", errors.New("missing test process birth")
+		}
+		return worker.RunIdentity{PID: uint32(run.PID), StartTicks: run.StartTicks, UID: uint32(os.Getuid())}, child.Path, nil
+	}
 }
 
 func standbyHarness(t *testing.T) (*harness, *standbyTestEngine, *staticDiskObservationSource) {
@@ -177,11 +233,17 @@ func standbyHarness(t *testing.T) (*harness, *standbyTestEngine, *staticDiskObse
 
 func standbyHarnessWithRAM(t *testing.T, bytes int64) (*harness, *standbyTestEngine, *staticDiskObservationSource) {
 	t.Helper()
-	source := &staticDiskObservationSource{obs: worker.ResourceObservation{CPUCount: 4, MemoryAvailableBytes: 12 << 30, MemoryTotalBytes: 16 << 30}}
+	return standbyHarnessWithCapacity(t, 4, bytes)
+}
+
+func standbyHarnessWithCapacity(t *testing.T, cpus int, bytes int64) (*harness, *standbyTestEngine, *staticDiskObservationSource) {
+	t.Helper()
+	source := &staticDiskObservationSource{obs: worker.ResourceObservation{CPUCount: cpus, MemoryAvailableBytes: 12 << 30, MemoryTotalBytes: 16 << 30}}
 	cfg := worker.NodeResourceConfig{StateDir: filepath.Join(t.TempDir(), "pool"), MemoryPoolBytes: bytes, MemoryPolicy: worker.Guaranteed}
 	r, err := worker.NewNodeResourcesWithObservationSource(cfg, source)
 	mustOK(t, err)
 	t.Cleanup(func() { mustOK(t, r.Close()) })
+	newBirth := standbyTestBirths(t) // keep test births alive until h.stop has drained the pool
 	h := newHarnessConfig(t, r, 32000, 32010)
 	h.cfg.NodeResources = cfg
 	for _, name := range []string{"networks", "snapshots", "vms"} {
@@ -194,33 +256,54 @@ func standbyHarnessWithRAM(t *testing.T, bytes int64) (*harness, *standbyTestEng
 		Profile:  imagespec.Profile{CPUCount: 1, MemoryMB: 64, DiskSizeMB: 256},
 		Manifest: fctemplate.Manifest{Vsock: true, VCPUs: 1, MemMiB: 64, DiskSizeMB: 256}}
 	e := &standbyTestEngine{catalogStateEngine: &catalogStateEngine{stateEngine: h.engine, catalog: []worker.TemplateMetadata{m}},
-		resources: r, prepared: make(chan *worker.Standby, 4), retired: make(chan string, 4), claimed: make(chan string, 4)}
+		resources: r, newBirth: newBirth, prepared: make(chan *worker.Standby, 4), retired: make(chan string, 4), claimed: make(chan string, 4)}
 	waitBalloonCapacity(t, &Agent{resources: r})
 	return h, e, source
 }
 
 func openStandby(t *testing.T, h *harness, e *standbyTestEngine) *worker.Standby {
 	t.Helper()
+	return openStandbys(t, h, e, 1)[0]
+}
+
+func openStandbys(t *testing.T, h *harness, e *standbyTestEngine, count int) []*worker.Standby {
+	t.Helper()
 	service, err := NewLocal(h.cfg, e, h.resources)
 	mustOK(t, err)
 	h.agent = service.(*Agent)
-	var vm *worker.Standby
-	select {
-	case vm = <-e.prepared:
-	case <-time.After(4 * time.Second):
-		t.Fatalf("no prepared standby: %+v", h.resources.Status())
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	births := make([]*worker.Standby, count)
+	for i := range births {
+		select {
+		case births[i] = <-e.prepared:
+		case <-ctx.Done():
+			t.Fatalf("prepared %d/%d standbys: %+v", i, count, h.resources.Status())
+		}
 	}
 	p := h.agent.standbyPool
 	p.mu.Lock()
 	fill := p.filling
+	last := p.findLocked(births[count-1].NativeID)
+	published := last != nil && last.state == standbyReady
 	p.mu.Unlock()
+	if published && fill != nil {
+		t.Fatal("published standby still advertised as preemptible")
+	}
 	if fill != nil {
-		<-fill.done
+		_, err := fill.wait(ctx)
+		mustOK(t, err)
 	}
-	if !p.anonymous(vm.NativeID) || !strings.HasPrefix(vm.NativeID, "sb-") || len(vm.NativeID) != 35 {
-		t.Fatalf("missing native custody: %v", vm)
+	for _, vm := range births {
+		p.mu.Lock()
+		entry := p.findLocked(vm.NativeID)
+		ready := entry != nil && entry.state == standbyReady
+		p.mu.Unlock()
+		if !ready || !h.resources.OwnsAnonymousStandby(vm.NativeID) || !strings.HasPrefix(vm.NativeID, "sb-") || len(vm.NativeID) != 35 {
+			t.Fatalf("standby not published with native custody: %v", vm)
+		}
 	}
-	return vm
+	return births
 }
 
 func TestStandbyEligibility(t *testing.T) {

@@ -28,17 +28,25 @@ func (p *standbyPool) eligible(ctx context.Context, i core.Instance, req *Create
 func (p *standbyPool) hasCandidate(templateID, identity string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.matchLocked(templateID, identity, false) != nil
+	return p.matchLocked(templateID, identity) != nil
 }
 
-// TryClaim selects and consumes a matching birth in one critical section.
-func (p *standbyPool) TryClaim(templateID, identity string) *standbyEntry {
+// TryClaim consumes a birth only after reserving its transfer. Another
+// identical standby cannot bypass a queued head or improve the startup fit.
+func (p *standbyPool) TryClaim(ctx context.Context, templateID, identity, sandboxID string) (*standbyEntry, *worker.StandbyReservation) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.matchLocked(templateID, identity, true)
+	if e := p.matchLocked(templateID, identity); e != nil {
+		if reservation, ok := p.resources.TryReserveStandby(ctx, e.vm, sandboxID); ok {
+			e.state = standbyClaiming
+			return e, reservation
+		}
+	}
+	p.metrics.claims[claimMiss]++
+	return nil, nil
 }
 
-func (p *standbyPool) matchLocked(templateID, identity string, pop bool) *standbyEntry {
+func (p *standbyPool) matchLocked(templateID, identity string) *standbyEntry {
 	if p.counts[templateID] == 0 || p.blockedLocked() {
 		return nil
 	}
@@ -47,16 +55,7 @@ func (p *standbyPool) matchLocked(templateID, identity string, pop bool) *standb
 		if e.state != standbyReady || e.vm.TemplateID != templateID || e.vm.TemplateIdentity != identity || p.expired(e, now) {
 			continue
 		}
-		if pop {
-			if !p.resources.TryPopStandby(e.vm.NativeID) {
-				continue
-			}
-			e.state = standbyClaiming
-		}
 		return e
-	}
-	if pop {
-		p.metrics.claims[claimMiss]++
 	}
 	return nil
 }
@@ -65,14 +64,15 @@ func (a *Agent) provision(ctx context.Context, i core.Instance, storage core.Sto
 	ctx = a.withLaunchQoS(ctx, i)
 	p := a.standbyPool
 	var e *standbyEntry
-	if p != nil && p.hasCandidate(i.TemplateID, identity) && p.eligible(ctx, i, req, identity) && ctx.Err() == nil {
-		e = p.TryClaim(i.TemplateID, identity)
+	var reservation *worker.StandbyReservation
+	if p != nil && p.hasCandidate(i.TemplateID, identity) && p.eligible(ctx, i, req, identity) {
+		e, reservation = p.TryClaim(ctx, i.TemplateID, identity, i.ID)
 	}
 	if e == nil {
 		return a.engine.Provision(ctx, i, storage)
 	}
 	span := phasetrace.StartFromContext(ctx, phasetrace.CategoryCreate, "standby_claim")
-	result, err := p.engine.ProvisionStandby(ctx, i, storage, e.vm)
+	result, err := p.engine.ProvisionStandby(ctx, i, storage, e.vm, reservation)
 	span.End()
 	stage := claimSuccess
 	switch {

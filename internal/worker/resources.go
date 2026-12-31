@@ -1882,6 +1882,7 @@ type StartupClaim struct {
 	previous                        residentReservation
 	native                          nativeOwner
 	transferring                    bool // native admission or transfer has not handed off custody
+	takeoverPending                 bool // opMu: one consumer may claim or refund the reserved transfer
 	retryOwned, retryReady          bool
 	nativeIntent                    bool
 	finished                        bool

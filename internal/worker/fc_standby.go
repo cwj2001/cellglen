@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -262,13 +263,18 @@ func (f *Firecracker) PrepareStandby(ctx context.Context, nativeID, templateID, 
 	return &standby, nil
 }
 
-// ProvisionStandby consumes the anonymous startup without starting a second VMM.
-func (f *Firecracker) ProvisionStandby(ctx context.Context, i core.Instance, s core.Storage, standby *Standby) (core.LifecycleResult, error) {
-	return f.provisionStandby(ctx, i, s, standby, f.ClaimStandby)
+// ProvisionStandby consumes the pool's startup grant without starting a second VMM.
+func (f *Firecracker) ProvisionStandby(ctx context.Context, i core.Instance, s core.Storage, standby *Standby, reservation *StandbyReservation) (core.LifecycleResult, error) {
+	return f.provisionStandby(ctx, i, s, standby, reservation, (*sql.Tx).Commit)
 }
 
-func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s core.Storage, standby *Standby, transfer func(context.Context, string, string, StandbyGeometry, RunIdentity) (*TakeoverClaim, error)) (result core.LifecycleResult, err error) {
-	if standby == nil || standby.retireFill != nil || !standbyIDPattern.MatchString(standby.NativeID) || standby.Birth.PID <= 1 || standby.Birth.StartTicks == 0 {
+func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s core.Storage, standby *Standby, reservation *StandbyReservation, commit func(*sql.Tx) error) (result core.LifecycleResult, err error) {
+	if standby == nil || standby.retireFill != nil || !standbyIDPattern.MatchString(standby.NativeID) || standby.Birth.PID <= 1 || standby.Birth.StartTicks == 0 ||
+		reservation != nil && (reservation.lease.node != f.w.resources || reservation.from.Home != f.w.config.Home ||
+			reservation.from.NativeID != standby.NativeID || reservation.to.LogicalSID != i.ID || reservation.birth != standby.Birth || reservation.geometry != standby.Geometry) {
+		if reservation != nil {
+			reservation.Release()
+		}
 		return result, &StartupError{cause: errNativeBinding, stage: "validation", cleanupComplete: true}
 	}
 	driver, supported := f.driver.(fcStandbyDriver)
@@ -334,6 +340,10 @@ func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s c
 			}
 			switch disposition {
 			case transferNotAttempted:
+				if !attempted && reservation != nil {
+					// Retirement must acquire the source's removal guard.
+					reservation.Release()
+				}
 				// Logical custody never changed, even if guarded reproof
 				// must retry or fence the anonymous birth.
 				complete = true
@@ -382,7 +392,7 @@ func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s c
 	stage = "node resources"
 	phase("resources")
 	attempted = true
-	claim, err = transfer(ctx, standby.NativeID, i.ID, standby.Geometry, standby.Birth)
+	claim, err = f.claimStandby(ctx, standby.NativeID, i.ID, standby.Geometry, standby.Birth, reservation, commit)
 	if err != nil {
 		return result, err
 	}

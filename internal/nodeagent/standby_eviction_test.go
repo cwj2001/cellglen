@@ -3,6 +3,7 @@ package nodeagent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -210,82 +211,110 @@ func TestStandbyOnlyOneClaimCanPop(t *testing.T) {
 	h, e, _ := standbyHarness(t)
 	vm := openStandby(t, h, e)
 	p := h.agent.standbyPool
-	var group sync.WaitGroup
-	popped := make(chan *standbyEntry, 16)
-	for range cap(popped) {
-		group.Go(func() {
-			if entry := p.TryClaim(vm.TemplateID, vm.TemplateIdentity); entry != nil {
-				popped <- entry
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	type claim struct {
+		entry       *standbyEntry
+		reservation *worker.StandbyReservation
+	}
+	const attempts = 16
+	popped := make(chan claim, attempts)
+	for i := range attempts {
+		go func() {
+			entry, reservation := p.TryClaim(ctx, vm.TemplateID, vm.TemplateIdentity, fmt.Sprintf("claim-%d", i))
+			popped <- claim{entry, reservation}
+		}()
+	}
+	var winner claim
+	defer func() {
+		if winner.reservation != nil {
+			winner.reservation.Release()
+		}
+	}()
+	for range attempts {
+		select {
+		case got := <-popped:
+			if (got.entry == nil) != (got.reservation == nil) {
+				t.Error("entry and reservation must be returned together")
 			}
-		})
+			if got.reservation != nil {
+				if winner.reservation != nil {
+					got.reservation.Release()
+					t.Error("more than one reservation for a single birth")
+				} else {
+					winner = got
+				}
+			}
+		case <-ctx.Done():
+			t.Fatal("claims did not complete")
+		}
 	}
-	group.Wait()
-	if len(popped) != 1 || h.resources.Admission(1000, vm.Geometry.MemoryBytes).Accepting {
-		t.Fatalf("claims=%d; raw charge %+v", len(popped), h.resources.Status())
+	if state := h.resources.Status(); winner.entry == nil || winner.entry.vm.NativeID != vm.NativeID ||
+		state.ClaimedCPU != 1000 || h.resources.Admission(1000, vm.Geometry.MemoryBytes).Accepting {
+		t.Fatalf("did not exclusively reserve the prepared birth: %+v", state)
 	}
-	entry := <-popped
 	if p.hasCandidate(vm.TemplateID, vm.TemplateIdentity) {
 		t.Fatal("popped birth remained available")
 	}
 	p.mu.Lock()
 	misses := p.metrics.claims[claimMiss]
 	p.mu.Unlock()
-	if misses != uint64(cap(popped)-1) {
+	if misses != attempts-1 {
 		t.Fatalf("claim miss count included a candidate probe: %d", misses)
 	}
+	winner.reservation.Release()
+	winner.reservation = nil
 	mustOK(t, e.consume(vm))
 	p.mu.Lock()
-	p.finishLocked(entry, nil)
+	p.finishLocked(winner.entry, nil)
 	p.mu.Unlock()
 }
 
-func TestStandbyConcurrentEligibleCreatesConsumeDistinctBirths(t *testing.T) {
-	const n = 3
-	h, e, _ := standbyHarnessWithRAM(t, n*64<<20)
-	h.cfg.StandbyPool.MaxTotalStandbys = n
-	h.cfg.StandbyPool.Templates[0].TargetCount = n
-	entered, release := make(chan struct{}, n), make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(release) })
-	defer unblock()
-	// Pin every create between its cheap miss guard and actual pop. All
-	// of them see exactly the same pool before anyone can consume a birth.
+func holdStandbyEligibility(ctx context.Context, e *standbyTestEngine, count int) (<-chan struct{}, chan<- struct{}) {
+	entered, release := make(chan struct{}, count), make(chan struct{})
+	// All creates must pass the candidate hint before any can try to pop.
 	e.onEligible = func() {
-		entered <- struct{}{}
-		<-release
-	}
-	s, err := NewLocal(h.cfg, e, h.resources)
-	mustOK(t, err)
-	h.agent = s.(*Agent)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	births := make(map[string]bool)
-	for range n {
 		select {
-		case vm := <-e.prepared:
-			births[vm.NativeID] = true
+		case entered <- struct{}{}:
 		case <-ctx.Done():
-			t.Fatal("did not prepare burst capacity")
+			return
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
 		}
 	}
-	p := h.agent.standbyPool
-	p.mu.Lock()
-	fill := p.filling
-	published := p.entries[n-1].state == standbyReady
-	p.mu.Unlock()
-	if published && fill != nil {
-		t.Fatal("published standby still advertised as preemptible")
-	}
-	if fill != nil {
-		_, err = fill.wait(ctx)
-		mustOK(t, err)
-	}
-	done := make(chan error, n)
-	for range n {
+	return entered, release
+}
+
+func startStandbyCreates(t *testing.T, ctx context.Context, h *harness, count int, entered <-chan struct{}) <-chan error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
+	var group sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		joined := make(chan struct{})
+		go func() {
+			group.Wait()
+			close(joined)
+		}()
+		select {
+		case <-joined:
+		case <-time.After(3 * time.Second):
+			t.Error("standby creates did not exit after cancellation")
+		}
+	})
+	done := make(chan error, count)
+	a := h.agent
+	for range count {
 		q := h.request()
 		q.StorageMode, q.StorageBindingID = "none", ""
-		go func() { _, err := s.Create(ctx, q); done <- err }()
+		group.Go(func() {
+			_, err := a.Create(ctx, q)
+			done <- err
+		})
 	}
-	for range n {
+	for range count {
 		select {
 		case <-entered:
 		case err := <-done:
@@ -294,12 +323,42 @@ func TestStandbyConcurrentEligibleCreatesConsumeDistinctBirths(t *testing.T) {
 			t.Fatal("concurrent creates did not reach the eligibility barrier")
 		}
 	}
-	unblock()
-	for range n {
-		mustOK(t, <-done)
+	return done
+}
+
+func awaitStandbyCreates(t *testing.T, ctx context.Context, done <-chan error, count int) {
+	t.Helper()
+	for finished := range count {
+		select {
+		case err := <-done:
+			mustOK(t, err)
+		case <-ctx.Done():
+			t.Fatalf("completed %d/%d creates: %v", finished, count, ctx.Err())
+		}
 	}
-	if e.cold.Load() != 0 || len(e.claimed) != n {
-		t.Fatalf("burst produced %d cold launches, %d claims", e.cold.Load(), len(e.claimed))
+}
+
+func TestStandbyConcurrentEligibleCreatesConsumeDistinctBirths(t *testing.T) {
+	const n = 3
+	h, e, _ := standbyHarnessWithRAM(t, n*64<<20)
+	h.cfg.StandbyPool.MaxTotalStandbys = n
+	h.cfg.StandbyPool.Templates[0].TargetCount = n
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	entered, release := holdStandbyEligibility(ctx, e, n)
+	births := make(map[string]bool, n)
+	for _, vm := range openStandbys(t, h, e, n) {
+		births[vm.NativeID] = true
+	}
+	done := startStandbyCreates(t, ctx, h, n, entered)
+	close(release)
+	awaitStandbyCreates(t, ctx, done, n)
+	p := h.agent.standbyPool
+	p.mu.Lock()
+	misses := p.metrics.claims[claimMiss]
+	p.mu.Unlock()
+	if e.cold.Load() != 0 || len(e.claimed) != n || misses != 0 {
+		t.Fatalf("burst produced %d cold launches, %d claims, %d misses", e.cold.Load(), len(e.claimed), misses)
 	}
 	for range n {
 		id := <-e.claimed
@@ -307,6 +366,102 @@ func TestStandbyConcurrentEligibleCreatesConsumeDistinctBirths(t *testing.T) {
 			t.Fatal("claimed a duplicate or unexpected birth")
 		}
 		delete(births, id)
+	}
+}
+
+func TestStandbyBurstReservesBeforePopAndQueuesColdCreates(t *testing.T) {
+	const ready, creates, warm = 16, 12, 4
+	const cold = creates - warm
+	const memory = 64 << 20
+	h, e, _ := standbyHarnessWithCapacity(t, creates, 2<<30)
+	h.cfg.PortMax = h.cfg.PortMin + 32
+	h.cfg.StandbyPool.MaxTotalStandbys = ready
+	h.cfg.StandbyPool.Templates[0].TargetCount = ready
+	e.prepared = make(chan *worker.Standby, ready+creates)
+	e.retired = make(chan string, ready+creates)
+	e.claimed = make(chan string, creates)
+	e.acquireCold = true
+	transfer := make(chan struct{})
+	e.onClaim = func(ctx context.Context) {
+		select {
+		case <-transfer:
+		case <-ctx.Done():
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	entered, release := holdStandbyEligibility(ctx, e, creates)
+	births := make(map[string]bool, ready)
+	for _, vm := range openStandbys(t, h, e, ready) {
+		births[vm.NativeID] = true
+	}
+	r := h.resources
+	if state := r.Status(); state.CommittedMemoryBytes != ready*memory || state.AvailableCPU != 12000 {
+		t.Fatalf("wrong initial standby charges: %+v", state)
+	}
+	// Keep twelve planning slots, but leave CPU for just four native starts.
+	busy, err := r.Acquire(ctx, "busy", h.cfg.Worker.Home, 8000, memory)
+	mustOK(t, err)
+	t.Cleanup(func() { mustOK(t, busy.Finish(false, false)) })
+	done := startStandbyCreates(t, ctx, h, creates, entered)
+	close(release)
+
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		state := r.ObserveCapacity(ctx)
+		if len(e.claimed) == warm && state.Waiting == cold {
+			// Only the twelve untouched births remain advisory. The four
+			// popped ones and the competing claim are fully charged.
+			if state.ClaimedCPUMilli != 12000 || state.AvailableCPUMilli != 0 || state.CommittedMemoryBytes != (warm+1)*memory ||
+				e.cold.Load() != cold || len(e.retired) != 0 {
+				t.Fatalf("warm reservations or cold FIFO did not hold: %+v, cold=%d retired=%d", state, e.cold.Load(), len(e.retired))
+			}
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("create finished before handoff: %v; warm=%d, resources=%+v", err, len(e.claimed), state)
+		case <-ctx.Done():
+			t.Fatalf("did not reach warm=%d and queued=%d: warm=%d, resources=%+v", warm, cold, len(e.claimed), state)
+		case <-tick.C:
+		}
+	}
+	close(transfer)
+	awaitStandbyCreates(t, ctx, done, creates)
+
+	if state := r.Status(); state.Waiting != 0 {
+		t.Fatalf("cold FIFO did not drain: %+v", state)
+	}
+	if len(e.claimed) != warm || e.cold.Load() != cold || len(e.retired) != 0 {
+		t.Fatalf("warm=%d, cold=%d, retired=%d", len(e.claimed), e.cold.Load(), len(e.retired))
+	}
+	for range warm {
+		id := <-e.claimed
+		if !births[id] {
+			t.Fatalf("claimed duplicate or unexpected standby %q", id)
+		}
+		births[id] = false
+	}
+	p := h.agent.standbyPool
+	p.mu.Lock()
+	metrics := p.metrics
+	retained := make(map[string]bool, ready-warm)
+	for _, entry := range p.entries {
+		if entry.state == standbyReady {
+			retained[entry.vm.NativeID] = true
+		}
+	}
+	p.mu.Unlock()
+	for id, miss := range births {
+		if retained[id] != miss || r.OwnsAnonymousStandby(id) != miss {
+			t.Fatalf("wrong custody for standby %q: expected ready=%t", id, miss)
+		}
+	}
+	if want := [len(standbyStages)]uint64{claimMiss: cold, claimSuccess: warm}; metrics.claims != want ||
+		metrics.fallbacks != 0 || metrics.evictions != ([len(standbyReasons)]uint64{}) {
+		t.Fatalf("unexpected standby outcomes: claims=%v fallbacks=%d evictions=%v", metrics.claims, metrics.fallbacks, metrics.evictions)
 	}
 }
 
