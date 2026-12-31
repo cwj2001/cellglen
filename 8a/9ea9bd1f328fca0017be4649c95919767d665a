@@ -1,0 +1,31 @@
+internal/worker/fc_standby.go
+  s_9c4b4e55b84340::t_29e53009d922ea 26,114,273-280,293,296,299-306,361-365,382-384,437
+internal/worker/native_takeover.go
+  s_9c4b4e55b84340::t_ad268c9a06299a 63-66,107,116,120,128-133,140-141,144-146,149-166,168,175-214,223-224,236-250,252-259,266-267,270,284,286-288,290-293,295,351-354,393,397,411,444,461,510,515,553
+internal/worker/resources.go
+  s_4710362edcddfe::t_a97fd1bbbd90e1 1491-1495,1889-1891
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8a9ea9bd1f328fca0017be4649c95919767d665a",
+  "prompts": {},
+  "sessions": {
+    "s_4710362edcddfe": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "cd953070-53e9-4ab8-b893-eec1ae59c130",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_9c4b4e55b84340": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "1fec01c6-4232-4e35-8d30-bcd5664ee5a1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
