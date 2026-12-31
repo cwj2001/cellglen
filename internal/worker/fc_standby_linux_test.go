@@ -918,6 +918,10 @@ func TestRetireStandbyRetriesPreEffectFailures(t *testing.T) {
 			assertStandbyRetirementPending(t, f, d, standby, nativeStandby)
 			d.statusError = nil
 			d.proofReader.unreadable.Store(false)
+			take, err := f.ClaimStandby(t.Context(), standby.NativeID, testLogicalSID, standby.Geometry, standby.Birth)
+			if take != nil || !errors.Is(err, errNativeBinding) {
+				t.Fatalf("direct takeover succeeded or failed for the wrong reason after retirement retry: %v", err)
+			}
 			fcMust(t, f.RetireStandby(t.Context(), standby))
 			assertStandbyRetired(t, f, d, standby)
 		})

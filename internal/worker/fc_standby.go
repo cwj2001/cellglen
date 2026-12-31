@@ -469,6 +469,11 @@ func (f *Firecracker) retireStandby(ctx context.Context, i core.Instance, standb
 	retry := func(cause error) error {
 		if o.LogicalSID == "" && (standby.Birth.PID > 1 || standby.retireFill != nil && run == (fcRun{})) &&
 			!IsIndeterminateCustody(cause) && !errors.Is(cause, errLedgerCommitUnproven) {
+			// The durable state may still be nativeStandby. Block direct
+			// takeover before releasing the resident removal guard.
+			n.mu.Lock()
+			n.markStandbyRetirementOnlyLocked(i.ID)
+			n.mu.Unlock()
 			return fmt.Errorf("%w: %w", ErrStandbyRetirementRetry, cause)
 		}
 		return cause

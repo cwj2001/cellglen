@@ -179,10 +179,7 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 		n.starting[sandboxID] = &startingRun{identity: birth, executable: f.w.config.Firecracker, runtimeCPU: x.group, claimCPU: c.cpu}
 	} else {
 		if retireRetry {
-			if n.standbyRetirementOnly == nil {
-				n.standbyRetirementOnly = make(map[string]bool)
-			}
-			n.standbyRetirementOnly[standbyID] = true
+			n.markStandbyRetirementOnlyLocked(standbyID)
 		} else if retireErr != nil {
 			n.fenceCustodyLocked(standbyID, 0, 0)
 		}
@@ -241,6 +238,13 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 		return nil, errors.Join(err, removeErr, n.markNativeCustodyUnknown(sandboxID, removeErr))
 	}
 	return nil, &standbyTransferFailure{err, transferRemoved}
+}
+
+func (n *NodeResources) markStandbyRetirementOnlyLocked(id string) {
+	if n.standbyRetirementOnly == nil {
+		n.standbyRetirementOnly = make(map[string]bool)
+	}
+	n.standbyRetirementOnly[id] = true
 }
 
 func (x *nativeTransfer) reserve(ctx context.Context) error {

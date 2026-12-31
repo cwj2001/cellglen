@@ -282,7 +282,7 @@ type NodeResources struct {
 	evictableStandbys           map[string]evictableStandbyCharge
 	evictableCharge             standbyCharge
 	withdrawnStandbys           map[string]standbyCharge
-	standbyRetirementOnly       map[string]bool // Rollback was proven; the durable retirement transition must retry.
+	standbyRetirementOnly       map[string]bool // Anonymous retirement must retry; only proven settlement clears it.
 	standbySettledAt            time.Time
 	standbyEvictionSignal       func(error)
 	standbySampleChanged        chan struct{}

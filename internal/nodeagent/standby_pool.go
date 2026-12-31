@@ -151,7 +151,7 @@ func (p *standbyPool) reapSettledLocked() {
 // Fenced and recovered owners never go through ordinary retirement. Rotate a
 // bounded set of dead-only proofs so one live birth cannot block its siblings.
 // The worker holds removal exclusion and rechecks the ledger and helper.
-func (p *standbyPool) reconcileFences(ctx context.Context) bool {
+func (p *standbyPool) reconcileFences(ctx context.Context) (attempted int, progress bool) {
 	var batch [4]struct {
 		id   string
 		next int
@@ -161,11 +161,11 @@ func (p *standbyPool) reconcileFences(ctx context.Context) bool {
 	p.retainedLocked()
 	if p.probing || ctx.Err() != nil || p.agent.wallTime().Before(p.nextProbe) {
 		p.mu.Unlock()
-		return false
+		return 0, false
 	}
 	count := len(p.recovered) + len(p.entries)
-	cursor, n := p.probeCursor, 0
-	for scanned := 0; scanned < count && n < len(batch); scanned++ {
+	cursor, n, scanned := p.probeCursor, 0, 0
+	for ; scanned < count && n < len(batch); scanned++ {
 		index := (cursor + scanned) % count
 		if index < len(p.recovered) {
 			batch[n].id = p.recovered[index]
@@ -181,7 +181,7 @@ func (p *standbyPool) reconcileFences(ctx context.Context) bool {
 	}
 	if n == 0 {
 		p.mu.Unlock()
-		return false
+		return 0, false
 	}
 	p.probing = true
 	p.mu.Unlock()
@@ -190,7 +190,6 @@ func (p *standbyPool) reconcileFences(ctx context.Context) bool {
 	// past an actual probe, even when the outer deadline cuts the batch short.
 	sweep, cancel := context.WithTimeout(ctx, time.Second)
 	deadline, _ := sweep.Deadline()
-	progress := false
 	for i, target := range batch[:n] {
 		if !p.resources.OwnsAnonymousStandby(target.id) {
 			continue
@@ -203,11 +202,16 @@ func (p *standbyPool) reconcileFences(ctx context.Context) bool {
 		err := p.engine.RemoveFenced(probe, core.Instance{ID: target.id})
 		stop()
 		cursor = target.next
+		attempted++
 		progress = progress || err == nil
 	}
 	cancel()
 
 	p.mu.Lock()
+	// After a full miss, let the first probe inherit unused time next round.
+	if !progress && scanned == count && attempted == n {
+		cursor = batch[0].next % count
+	}
 	p.probeCursor = cursor
 	p.probing = false
 	if progress {
@@ -220,7 +224,7 @@ func (p *standbyPool) reconcileFences(ctx context.Context) bool {
 	}
 	p.nextProbe = p.agent.wallTime().Add(p.probeDelay)
 	p.mu.Unlock()
-	return progress
+	return attempted, progress
 }
 
 // Protect each ready foreground profile, not just those selected for warming.
@@ -729,14 +733,21 @@ func (p *standbyPool) drain(ctx context.Context) error {
 			break
 		}
 	}
-	// Once Close has joined the monitor, use the remaining drain budget for
-	// further dead-only batches, but never spin on an unproven live birth.
-	for {
-		if !p.reconcileFences(ctx) || p.agent.lifeCtx.Err() == nil || ctx.Err() != nil {
+	// With the monitor stopped, give every owner a chance before declaring
+	// a stall. A successful settlement starts a new bounded pass.
+	for misses := 0; ; {
+		attempted, progress := p.reconcileFences(ctx)
+		misses += attempted
+		if progress {
+			misses = 0
+		}
+		p.mu.Lock()
+		if p.agent.lifeCtx.Err() == nil || ctx.Err() != nil || attempted == 0 || misses >= len(p.recovered)+len(p.entries) {
 			break
 		}
+		p.nextProbe = time.Time{}
+		p.mu.Unlock()
 	}
-	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.retainedLocked() || len(p.entries) != 0 {
 		return errors.Join(result, errStandbyRetirementPending)

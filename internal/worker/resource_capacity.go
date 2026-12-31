@@ -289,7 +289,7 @@ retry:
 	s.PendingMemoryBytes = cached.pending
 	s.ClaimedCPUMilli = cached.cpu
 	s.Waiting = cached.waiting
-	s.ObservedAt = cached.at.UTC()
+	s.ObservedAt = cached.at // Keep the same monotonic reading as AwaitStandbySample.
 	s.AvailableMemoryBytes = max(int64(0), memory)
 	s.AvailableCPUMilli = max(int64(0), cpu)
 	s.CapacityCPUMilli = cached.capacity

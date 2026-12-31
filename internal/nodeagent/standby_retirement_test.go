@@ -104,6 +104,51 @@ func TestStandbyFenceProbeFairness(t *testing.T) {
 	}
 }
 
+func TestStandbyFenceProbeRotatesAfterUnsuccessfulSweep(t *testing.T) {
+	h, e, _ := standbyHarnessWithRAM(t, 256<<20)
+	p := manualStandbyPool(t, h, e)
+	p.recovered = retainedStandbyIDs(t, e, 2)
+	slow, live := p.recovered[0], p.recovered[1]
+	e.observeExit(slow)
+	e.onProof = func(ctx context.Context, id string) {
+		if id == slow {
+			select {
+			case <-ctx.Done():
+			case <-time.After(600 * time.Millisecond):
+			}
+		}
+	}
+	p.reconcileFences(t.Context())
+	if e.proofs.Load() != 2 || !h.resources.OwnsAnonymousStandby(slow) {
+		t.Fatal("expected the first probe to exhaust its half of the sweep")
+	}
+	setWallTime(p.agent, time.Now().Add(time.Minute))
+	p.reconcileFences(t.Context())
+	if h.resources.OwnsAnonymousStandby(slow) || !h.resources.OwnsAnonymousStandby(live) {
+		t.Fatal("slow dead owner did not get the fast live owner's unused budget")
+	}
+}
+
+func TestStandbyCloseProbesPastLiveFenceBatch(t *testing.T) {
+	h, e, _ := standbyHarnessWithRAM(t, 512<<20)
+	retainedStandbyIDs(t, e, 5)
+	s, err := NewLocal(h.cfg, e, h.resources)
+	mustOK(t, err)
+	h.agent = s.(*Agent)
+	// Recovery order comes from a map. Select the fifth actual probe target.
+	p := h.agent.standbyPool
+	p.mu.Lock()
+	dead := p.recovered[(p.probeCursor+4)%len(p.recovered)]
+	e.observeExit(dead)
+	p.mu.Unlock()
+	if err := s.Close(); !errors.Is(err, errStandbyRetirementPending) {
+		t.Fatalf("shutdown must retain the four live owners: %v", err)
+	}
+	if h.resources.OwnsAnonymousStandby(dead) || len(h.resources.AnonymousStandbys(e.cfg.Home)) != 4 {
+		t.Fatal("shutdown stopped after the first four live owners")
+	}
+}
+
 func TestStandbyCloseDrainsMultipleDeadFenceBatches(t *testing.T) {
 	h, e, _ := standbyHarnessWithRAM(t, 512<<20)
 	ids := retainedStandbyIDs(t, e, 5)
