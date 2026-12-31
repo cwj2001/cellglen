@@ -1,0 +1,49 @@
+deploy/helm/cellglen/templates/_helpers.tpl
+  s_261dd8967ad929::t_7c555a4425dd35 458-512,653
+deploy/helm/cellglen/templates/_runtime.tpl
+  s_261dd8967ad929::t_9bd63866e82349 120-128
+deploy/helm/cellglen/values.schema.json
+  s_261dd8967ad929::t_f393d9f91f4d44 99-103,765-769,872-878
+deploy/helm/cellglen/values.yaml
+  s_261dd8967ad929::t_523e2a3a1c4b9f 210-214,266-267
+internal/cli/secret_sync.go
+  s_261dd8967ad929::t_4ce94eb3864e0b 37,204-207,210-211,213-239,248
+internal/cli/secret_sync_operator_test.go
+  s_2d1232d8345729::t_11899733760172 1-114
+internal/deploymentcheck/fleet_operator_test.go
+  s_bc1ed8181e1203::t_34f41afe057dd3 1-25
+validation/test_helm_chart.py
+  s_261dd8967ad929::t_82206a5862dab4 643-645,658-661,672-683,1058-1154
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7c930687e126254101a37f9527baae0815a86c4f",
+  "prompts": {},
+  "sessions": {
+    "s_261dd8967ad929": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0338415a-ac51-44e8-9d27-04477dac9c4f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_2d1232d8345729": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2cc5b-e4c0-703a-8f52-2e3e62a5aabc",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_bc1ed8181e1203": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "71a564f8-d2b6-43cb-a455-69a793894aa5",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
