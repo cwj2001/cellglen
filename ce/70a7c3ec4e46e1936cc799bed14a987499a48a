@@ -1,0 +1,49 @@
+internal/nodeagent/executor.go
+  s_fec4b0dd1ef20b::t_6b6b814e3f5dff 561-562,566-567
+internal/nodeagent/placement.go
+  s_fec4b0dd1ef20b::t_7480245d688598 104-106,108,110-111,113,115
+internal/nodeagent/placement_standby_overlap_test.go
+  s_0429ecbbad6a07::t_4b923f4a94e0d9 1-40
+internal/nodeagent/self_fence.go
+  s_fec4b0dd1ef20b::t_60b3aa2c5dfdc1 243,246,365,368,380-382,384
+internal/nodeagent/standby_metrics.go
+  s_fec4b0dd1ef20b::t_f4ff1427db8011 34-35,57,63,76,92
+internal/nodeagent/standby_retirement_test.go
+  s_4710362edcddfe::t_602cf65468d875 1-196
+internal/worker/disk_quota.go
+  s_fec4b0dd1ef20b::t_344ccebae517f4 536-538,547-551,554-555
+internal/worker/resource_capacity.go
+  s_0429ecbbad6a07::t_0f96206d0f403d 44,79-81,150-153,425-427
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ce70a7c3ec4e46e1936cc799bed14a987499a48a",
+  "prompts": {},
+  "sessions": {
+    "s_0429ecbbad6a07": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2cc78-f031-7004-b17e-b079e571628e",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_4710362edcddfe": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "cd953070-53e9-4ab8-b893-eec1ae59c130",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_fec4b0dd1ef20b": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "99fd104c-6a70-41bc-83d0-ae390fdd9849",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
