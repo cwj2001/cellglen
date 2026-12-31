@@ -501,9 +501,15 @@ class HelmChartValidationTests(HelmChartTestCase):
 
     def test_postgres_pool_rejects_noncanonical_extra_config_keys(self) -> None:
         for role in ("controller", "gateway", "nodeAgent"):
-            for key, value in (("PostgresMaxOpenConns", 16), ("postgresMAXidleCONNS", 4)):
+            for key, value in (
+                ("PostgresMaxOpenConns", 16), ("postgresMAXidleCONNS", 4),
+                ("postgresdsnfile", ""), ("PostgresDsnFile", ""),
+            ):
                 with self.subTest(role=role, key=key):
-                    proc = self.helm_template({role: {"enabled": True, "extraConfig": {key: value}}})
+                    settings = {"enabled": True, "extraConfig": {key: value}}
+                    if role == "controller":
+                        settings["postgres"] = {"maxOpenConns": 32}
+                    proc = self.helm_template({role: settings})
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertIn(f"{role}.extraConfig.{key}", proc.stderr)
 

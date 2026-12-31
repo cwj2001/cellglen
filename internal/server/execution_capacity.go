@@ -582,6 +582,7 @@ type p2cEvidence struct {
 	availableCPU, active, waiting                            int64
 	syncOutstanding, asyncOutstanding                        int
 	projectedPressure, startupBps, burstPenalty, gateSlotBps uint64
+	hasGateSlotBps                                           bool
 }
 
 type p2cTrace struct {
@@ -592,19 +593,27 @@ type p2cTrace struct {
 func (r capacityRank) evidence() p2cEvidence {
 	n := r.node
 	h := n.placement.headroom()
-	maxInst := n.placement.gateMaxInstances
-	return p2cEvidence{
+	e := p2cEvidence{
 		node: n.config.ID, slots: r.startup.slots, availableCPU: h.cpu, active: h.active, waiting: h.waiting,
 		syncOutstanding: max(0, n.outstanding-n.asyncOutstanding), asyncOutstanding: n.asyncOutstanding,
 		projectedPressure: r.projectedPressure, startupBps: r.startup.pressure(0), burstPenalty: r.burstPenalty,
-		gateSlotBps: pressureBasisPoints(int64(max(0, maxInst-h.slots)), int64(maxInst)),
 	}
+	// A newer hint can outpace the effective limit in the last full observation.
+	if maxInst := n.placement.gateMaxInstances; h.slots <= maxInst {
+		e.gateSlotBps = pressureBasisPoints(int64(maxInst-h.slots), int64(maxInst))
+		e.hasGateSlotBps = true
+	}
+	return e
 }
 
 func (e p2cEvidence) group(name string) slog.Attr {
+	var gate slog.Attr
+	if e.hasGateSlotBps {
+		gate = slog.Uint64("gateSlotBps", e.gateSlotBps)
+	}
 	return slog.Group(name, "node", e.node, "slots", e.slots, "availableCPU", e.availableCPU,
 		"active", e.active, "waiting", e.waiting, "syncOutstanding", e.syncOutstanding, "asyncOutstanding", e.asyncOutstanding,
-		"projectedPressure", e.projectedPressure, "startupBps", e.startupBps, "burstPenalty", e.burstPenalty, "gateSlotBps", e.gateSlotBps)
+		"projectedPressure", e.projectedPressure, "startupBps", e.startupBps, "burstPenalty", e.burstPenalty, gate)
 }
 
 func (d *executionRouter) chooseCapacity(ctx context.Context, r *capacityRequest) (*executionNode, func(), error) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -78,7 +79,7 @@ func TestP2CTraceGatePressureUsesEffectiveInstanceLimit(t *testing.T) {
 		req := capacityRequest{p2c: true, profile: d.defaultProfile, storage: placementStorage{Mode: "none"}}
 		d.sampleCapacity(&req)
 
-		check := func(stage string, want uint64) {
+		check := func(stage string, want ...uint64) {
 			t.Helper()
 			d.mu.Lock()
 			best, sample := d.chooseCapacityP2C(&req, time.Now(), true)
@@ -86,8 +87,14 @@ func TestP2CTraceGatePressureUsesEffectiveInstanceLimit(t *testing.T) {
 			if best.node != nodes[1] || sample == nil || sample.runnerUp.node != n.config.ID {
 				t.Fatalf("%s: expected lower resource pressure to win, got rank %+v, trace %+v", stage, best, sample)
 			}
-			if got := sample.runnerUp.gateSlotBps; got != want {
-				t.Fatalf("%s: gate pressure = %d bps, want %d", stage, got, want)
+			var got []uint64
+			for _, attr := range sample.runnerUp.group("runnerUp").Value.Group() {
+				if attr.Key == "gateSlotBps" {
+					got = append(got, attr.Value.Uint64())
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s: logged gateSlotBps = %v, want %v", stage, got, want)
 			}
 			time.Sleep(time.Second)
 		}
@@ -114,9 +121,14 @@ func TestP2CTraceGatePressureUsesEffectiveInstanceLimit(t *testing.T) {
 		check("hint updates slots, not the effective limit", 5000)
 
 		hint.ResourceSequence++
+		hint.AvailableSlots = 4
+		d.acceptPlacementHint(n, &hint, 0)
+		check("all slots available", 0)
+
+		hint.ResourceSequence++
 		hint.AvailableSlots = 6 // A hint can overtake an Info reporting a changed effective limit.
 		d.acceptPlacementHint(n, &hint, 0)
-		check("hint above the last observed effective limit", 0)
+		check("hint above the last observed effective limit")
 	})
 }
 

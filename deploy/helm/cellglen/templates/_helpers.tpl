@@ -440,7 +440,9 @@ spec:
 {{/* Go matches JSON fields case-insensitively; Helm merges by exact key. */}}
 {{- define "cellglen.validatePostgresPoolKeys" -}}
 {{- range $key, $_ := .extraConfig -}}
-  {{- if regexMatch "(?i)^postgresMax(Open|Idle)Conns$" $key -}}
+  {{- if and (ne $key "postgresDsnFile") (regexMatch "(?i)^postgresDsnFile$" $key) -}}
+    {{- fail (printf "%s.extraConfig.%s must use the exact spelling postgresDsnFile" $.name $key) -}}
+  {{- else if regexMatch "(?i)^postgresMax(Open|Idle)Conns$" $key -}}
     {{- if ne $.name "controller" -}}
       {{- fail (printf "%s.extraConfig.%s is controller-only" $.name $key) -}}
     {{- else if not (or (eq $key "postgresMaxOpenConns") (eq $key "postgresMaxIdleConns")) -}}
