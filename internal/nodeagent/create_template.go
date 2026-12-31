@@ -117,7 +117,7 @@ func (a *Agent) pollTemplateBuild(ctx context.Context, wait templateBuildWait, n
 	return a.templateStore.GetManifest(poll, wait.templateID, wait.buildID)
 }
 
-func (a *Agent) awaitTemplatePin(ctx context.Context, wait templateBuildWait) (func(), error) {
+func (a *Agent) awaitTemplatePin(ctx context.Context, wait templateBuildWait) (func(), string, error) {
 	ctx, cancel := context.WithDeadline(ctx, wait.expiresAt)
 	defer cancel()
 	ticker := time.NewTicker(time.Second)
@@ -127,51 +127,51 @@ func (a *Agent) awaitTemplatePin(ctx context.Context, wait templateBuildWait) (f
 		if hint.BuildID == "" {
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, "", ctx.Err()
 			case <-notify:
 				continue
 			case <-ticker.C:
 			}
 			bundle, err := a.pollTemplateBuild(ctx, wait, notify)
 			if errors.Is(err, templatebuild.ErrBuildFailed) {
-				return nil, err
+				return nil, "", err
 			}
 			if err != nil {
 				continue
 			}
 			hint = TemplateSyncRequest{TemplateID: bundle.TemplateID, BuildID: bundle.BuildID, ManifestSHA256: bundle.ManifestSHA256, BundleSHA256: bundle.BundleSHA256}
 			if hint.TemplateID != wait.templateID || hint.BuildID != wait.buildID || bundle.Profile != wait.profile || !hint.valid() {
-				return nil, templatebuild.ErrBuildFailed
+				return nil, "", templatebuild.ErrBuildFailed
 			}
 		}
 		if wait.manifest != "" && hint.ManifestSHA256 != wait.manifest {
-			return nil, templatebuild.ErrBuildFailed
+			return nil, "", templatebuild.ErrBuildFailed
 		}
 		tpl, release, err := a.ensureTemplateResidentAndPin(ctx, wait.templateID, &hint)
 		if err == nil {
 			if tpl.Profile == wait.profile && ctx.Err() == nil {
-				return release, nil
+				return release, tpl.ManifestSHA256, nil
 			}
 			if release != nil {
 				release()
 			}
-			return nil, templatebuild.ErrBuildFailed
+			return nil, "", templatebuild.ErrBuildFailed
 		}
 		// A validated manifest isn't proof that this node can read the
 		// bundle yet (or that a previous generation has finished retiring).
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, "", ctx.Err()
 		case <-notify:
 		case <-ticker.C:
 		}
 	}
-	return nil, ctx.Err()
+	return nil, "", ctx.Err()
 }
 
 func (a *Agent) waitQueuedTemplate(ctx context.Context, job *asyncCreate, start *sandboxStartup) {
 	build := *job.build
-	release, err := a.awaitTemplatePin(ctx, build)
+	release, identity, err := a.awaitTemplatePin(ctx, build)
 	defer func() {
 		if release != nil {
 			release()
@@ -207,5 +207,6 @@ func (a *Agent) waitQueuedTemplate(ctx context.Context, job *asyncCreate, start 
 		return
 	}
 	job.build, job.releaseTemplate, release = nil, release, nil
+	job.templateIdentity = identity
 	a.enqueueBootLocked(job)
 }

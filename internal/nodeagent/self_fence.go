@@ -225,6 +225,9 @@ func (a *Agent) selfFenceNode(reason string) {
 		pending := a.cancelFencedStartupsLocked()
 		a.mu.Unlock()
 
+		if p := a.standbyPool; p != nil {
+			p.pause()
+		}
 		killCtx, cancel := a.fenceKillContext()
 		defer cancel()
 		slog.WarnContext(killCtx, "node incarnation fenced; terminating local executions", "nodeID", a.cfg.ID, "reason", reason)
@@ -236,6 +239,9 @@ func (a *Agent) selfFenceNode(reason string) {
 		})
 		for id := range pending {
 			a.retireSandboxBrokerSession(id)
+		}
+		if a.drainStandbys() != nil {
+			complete = false
 		}
 		a.convergeFencedTeardown(killCtx, pending, true)
 		a.mu.Lock()
@@ -268,6 +274,11 @@ func fenceTargetFor(targets map[string]*fenceTarget, id string) *fenceTarget {
 func (a *Agent) collectFencedInventory(ctx context.Context, targets map[string]*fenceTarget) bool {
 	live, nativeErr := a.engine.RunningIDs(ctx)
 	for id := range live {
+		// The pool joins in-flight preparation and owns anonymous teardown.
+		// Never let a slow fill delay the initial wave of tenant kills.
+		if p := a.standbyPool; p != nil && p.anonymous(id) {
+			continue
+		}
 		fenceTargetFor(targets, id)
 	}
 	ids, journalErr := a.volatileBindingIDs(ctx)

@@ -52,6 +52,7 @@ type queuedResources struct {
 type startupDemand struct {
 	cpu, memory, disk, inodes int64
 	hasSlot                   bool
+	templateIdentity          string // admitted, pinned generation; never a wire hint
 }
 
 type startupVolumeHolds struct {
@@ -199,7 +200,7 @@ func (a *Agent) startupDemand(t TemplateInfo) startupDemand {
 	r := a.resources
 	d := startupDemand{
 		cpu: r.StartupCPUDemand(t.Profile.CPUCount), memory: worker.StartupMemoryDemand(int64(t.Profile.MemoryMB)<<20, r.StartupMemoryPercent()),
-		inodes: r.SandboxHostInodeDemand(),
+		inodes: r.SandboxHostInodeDemand(), templateIdentity: t.ManifestSHA256,
 	}
 	if r.DiskQuotaEnabled() {
 		d.disk = worker.SandboxDiskDemand(t.Profile.DiskSizeMB)

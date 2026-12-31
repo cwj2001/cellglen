@@ -689,6 +689,162 @@ func TestBalloonReclaimInstantDeflation(t *testing.T) {
 	}
 }
 
+func TestBalloonStandbyReclaimResamplesBeforeInflation(t *testing.T) {
+	low := HostMemoryPressure{TotalBytes: 8192 << 20, AvailableBytes: 4096 << 20}
+	unavailable := errors.New("pressure sample unavailable")
+	for _, tc := range []struct {
+		name    string
+		samples []HostMemoryPressure
+		err     error
+		want    []string
+		patches []int64
+	}{
+		{"two victims relieve pressure", []HostMemoryPressure{balloonDeficit(64), low}, nil, []string{"evict", "sample", "evict", "sample"}, nil},
+		{"victims exhausted under pressure", []HostMemoryPressure{balloonDeficit(64), balloonDeficit(32)}, nil, []string{"evict", "sample", "evict", "sample", "empty"}, []int64{32}},
+		{"missing sample prevents inflation", []HostMemoryPressure{{}}, unavailable, []string{"evict", "sample"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lab := newBalloonLab(t, BalloonReclaimConfig{}, "vm")
+			vm := lab.vms["vm"]
+			var events []string
+			sampled := 0
+			report, err := lab.BalloonReclaimController.reconcile(t.Context(), balloonDeficit(128), []SandboxBalloonCandidate{balloonCandidate("vm")},
+				func(context.Context) bool {
+					checkBalloonPatches(t, vm)
+					if sampled == len(tc.samples) {
+						events = append(events, "empty")
+						return false
+					}
+					events = append(events, "evict")
+					return true
+				},
+				func(context.Context) (HostMemoryPressure, error) {
+					checkBalloonPatches(t, vm)
+					events = append(events, "sample")
+					sampled++
+					return tc.samples[sampled-1], tc.err
+				},
+			)
+			if !errors.Is(err, tc.err) || !slices.Equal(events, tc.want) || report.Inflated != len(tc.patches) {
+				t.Fatalf("reconciliation = %+v, %v; events = %v, want %v", report, err, events, tc.want)
+			}
+			checkBalloonPatches(t, vm, tc.patches...)
+		})
+	}
+}
+
+func TestBalloonStandbyReclaimRefreshesGuestSafety(t *testing.T) {
+	lab := newBalloonLab(t, BalloonReclaimConfig{}, "vm")
+	vm := lab.vms["vm"]
+	high := balloonDeficit(128)
+	victim := true
+	report, err := lab.BalloonReclaimController.reconcile(t.Context(), high, []SandboxBalloonCandidate{balloonCandidate("vm")},
+		func(context.Context) bool {
+			evicted := victim
+			victim = false
+			return evicted
+		},
+		func(context.Context) (HostMemoryPressure, error) {
+			vm.mu.Lock()
+			vm.stats.OOMKill++
+			vm.mu.Unlock()
+			return high, nil
+		},
+	)
+	mustOK(t, err)
+	checkBalloonDecision(t, report.Decisions[0], "skipped_guest_pressure", 0, 0)
+	checkBalloonPatches(t, vm)
+}
+
+func TestBalloonStandbyReclaimDoesNotDelayDeflation(t *testing.T) {
+	t.Run("pressure drop does not reclaim", func(t *testing.T) {
+		lab := newBalloonLab(t, BalloonReclaimConfig{}, "vm")
+		candidate := balloonCandidate("vm")
+		lab.reconcile(t, balloonDeficit(128), candidate)
+		lab.advance(time.Minute)
+		low := HostMemoryPressure{TotalBytes: 8192 << 20, AvailableBytes: 4096 << 20}
+		report, err := lab.BalloonReclaimController.reconcile(t.Context(), low, []SandboxBalloonCandidate{candidate},
+			func(context.Context) bool {
+				t.Fatal("deflation on low pressure asked for standby eviction")
+				return false
+			}, nil)
+		mustOK(t, err)
+		if report.Deflated != 1 {
+			t.Fatalf("deflation missing: %+v", report)
+		}
+		checkBalloonPatches(t, lab.vms["vm"], 128, 0)
+	})
+	for _, action := range []string{"wake", "disable"} {
+		t.Run(action, func(t *testing.T) {
+			lab := newBalloonLab(t, BalloonReclaimConfig{}, "unsafe", "idle")
+			unsafe, idle := balloonCandidate("unsafe"), balloonCandidate("idle")
+			lab.reconcile(t, balloonDeficit(256), unsafe, idle)
+			lab.advance(time.Minute)
+			vm := lab.vms["unsafe"]
+			vm.mu.Lock()
+			vm.stats.OOMKill++
+			vm.mu.Unlock()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			entered, release := make(chan struct{}), make(chan struct{})
+			type result struct {
+				report BalloonReconcileReport
+				err    error
+			}
+			done := make(chan result, 1)
+			go func() {
+				report, err := lab.BalloonReclaimController.reconcile(ctx, balloonDeficit(64), []SandboxBalloonCandidate{unsafe, idle},
+					func(ctx context.Context) bool {
+						close(entered)
+						select {
+						case <-release:
+						case <-ctx.Done():
+						}
+						return false
+					}, nil)
+				done <- result{report, err}
+			}()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("eviction never began")
+			}
+			checkBalloonPatches(t, vm, 128, 96) // Guest safety preempts eviction.
+
+			if action == "wake" {
+				woken := make(chan error, 1)
+				go func() { woken <- lab.DeflateForWake(ctx, "idle") }()
+				select {
+				case err := <-woken:
+					mustOK(t, err)
+				case <-ctx.Done():
+					t.Fatal("wake waited for eviction")
+				}
+				checkBalloonPatches(t, lab.vms["idle"], 128, 0)
+				close(release)
+			} else {
+				// The policy change itself must unwind the wait; leave
+				// release open until the sweep has returned memory.
+				go lab.applyPolicy(nil)
+			}
+			select {
+			case got := <-done:
+				mustOK(t, got.err)
+				if got.report.Inflated != 0 {
+					t.Fatalf("pending plan inflated after %s: %+v", action, got.report)
+				}
+			case <-ctx.Done():
+				t.Fatalf("standby work blocked %s", action)
+			}
+			checkBalloonPatches(t, lab.vms["idle"], 128, 0)
+			if action == "disable" {
+				checkBalloonPatches(t, vm, 128, 96, 0)
+			}
+		})
+	}
+}
+
 // The VM applies the inflation, but the caller never gets its acknowledgement.
 type balloonLostAckDriver struct{ BalloonDriver }
 

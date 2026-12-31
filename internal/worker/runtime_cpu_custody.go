@@ -41,6 +41,7 @@ func (n *NodeResources) fenceCPULocked(sid string, milli int64) {
 	if n.fencedCPUMilli == nil {
 		n.fencedCPUMilli = make(map[string]int64)
 	}
+	n.dropStandbyLocked(sid)
 	n.fencedCPU = saturatingAdd(n.fencedCPU, milli-n.fencedCPUMilli[sid])
 	n.fencedCPUMilli[sid] = milli
 }

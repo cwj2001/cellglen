@@ -35,6 +35,7 @@ type Agent struct {
 	directPeer                   worker.DirectPeerEngine
 	local                        bool
 	resources                    *worker.NodeResources
+	standbyPool                  *standbyPool
 	journal                      *journal
 	exitSummaries                *exitSummaryWriter
 	outcomeSync                  dirsync.Barrier
@@ -197,6 +198,10 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	if err != nil {
 		return nil, err
 	}
+	standby, supported := e.(standbyEngine)
+	if c.StandbyPool != nil && c.StandbyPool.Enabled && !supported {
+		return nil, errors.New("standbyPool requires a Firecracker standby engine")
+	}
 	p := e.Config()
 	if !p.Equal(c.Worker) || p.CPUCount < 1 || p.MemoryMB < 1 || p.DiskSizeMB < 1 || p.OperationTimeoutSeconds < 1 {
 		return nil, errors.New("engine does not match configured node profile")
@@ -254,6 +259,9 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 		return nil, err
 	}
 	a := &Agent{cfg: c, engine: e, resources: r, journal: j, storageBindings: bindings, active: make(map[string]bool), restoreRefs: make(map[string]int), heartbeatTransport: t, guestTransport: newGuestTransport(c.MaxConcurrentGuestRequests), templates: templates, templateList: templateList, hasCatalog: hasCatalog}
+	if c.StandbyPool != nil && c.StandbyPool.Enabled {
+		a.standbyPool = newStandbyPool(a, standby)
+	}
 	a.streams = streams
 	a.cfg.DynamicRulesKey = nil // Only the broker retains a private key copy.
 	a.sharedFSExports = c.sharedFSExports()
@@ -485,6 +493,12 @@ func newAgent(c Config, e worker.Engine, r *worker.NodeResources, local bool) (_
 	if err := a.restoreStreamRuntime(); err != nil {
 		_ = a.Close()
 		return nil, err
+	}
+	if pool := a.standbyPool; pool != nil {
+		if a.policy.Draining {
+			pool.pause()
+		}
+		pool.start()
 	}
 	a.startRuntimeDemoter()
 	a.wg.Go(a.balloonLoop)
@@ -1102,6 +1116,9 @@ func (a *Agent) Close() error {
 		}
 		a.mu.Lock()
 		a.closed = true
+		if p := a.standbyPool; p != nil {
+			p.pause()
+		}
 		a.publishPlacementGateLocked()
 		a.closeDataStreamsLocked()
 		if a.expiryCancel != nil {
@@ -1138,7 +1155,12 @@ func (a *Agent) Close() error {
 			a.heartbeatTransport.CloseIdleConnections()
 		}
 		a.guestTransport.CloseIdleConnections()
-		a.closeErr = errors.Join(a.closeTelemetry(), a.replaceEventSink(nil), a.closeVolumeStages())
+		if pool := a.standbyPool; pool != nil {
+			pool.resources.SetStandbyEvictionSignal(nil)
+			pool.engine.SetStandbySlotReclaimer(nil)
+			a.closeErr = a.drainStandbys()
+		}
+		a.closeErr = errors.Join(a.closeErr, a.closeTelemetry(), a.replaceEventSink(nil), a.closeVolumeStages())
 		if fc, ok := a.engine.(*worker.Firecracker); ok {
 			a.closeErr = errors.Join(a.closeErr, fc.CloseSharedFS())
 		}

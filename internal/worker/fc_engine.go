@@ -149,7 +149,8 @@ type Firecracker struct {
 	netDir                     string
 	netUsed                    map[int]string
 	netByID                    map[string]int
-	retiringNet                map[string]int // Guarded by netMu; retained until resident settlement.
+	retiringNet                map[string]int             // Guarded by netMu; retained until resident settlement.
+	reclaimSlot                func(context.Context) bool // guarded by netMu
 	prepared                   fcPreparedCache
 
 	planMu    sync.Mutex
@@ -164,6 +165,9 @@ var _ Engine = (*Firecracker)(nil)
 var _ FencedRemover = (*Firecracker)(nil)
 var _ DirectPeerEngine = (*Firecracker)(nil)
 var _ TemplateCatalogEngine = (*Firecracker)(nil)
+
+// ErrFirecrackerSlotsExhausted means there is no free slot in the general pool.
+var ErrFirecrackerSlotsExhausted = errors.New("Firecracker network indices exhausted")
 
 func validateFCConfig(c Config) error {
 	if c.SharedFS != nil {
@@ -397,7 +401,7 @@ func (f *Firecracker) downNetwork(ctx context.Context, sid string, slot int) err
 	return err
 }
 func (f *Firecracker) network(ctx context.Context, i core.Instance, s core.Storage, restore bool, initial fcNetwork) (fcNetwork, error) {
-	n, err := f.reserveSlot(i.ID, fcNetwork{Index: initial.Index})
+	n, err := f.reserveLaunchSlot(ctx, i.ID, fcNetwork{Index: initial.Index})
 	if err != nil {
 		return n, err
 	}
@@ -1053,7 +1057,7 @@ func (f *Firecracker) reserveSlot(sid string, n fcNetwork) (fcNetwork, error) {
 			if required != 0 {
 				return n, errors.New("requested Firecracker slot is unavailable")
 			}
-			return n, errors.New("Firecracker network indices exhausted")
+			return n, ErrFirecrackerSlotsExhausted
 		}
 	}
 	if _, err = os.Stat(f.netPathByNativeID(id)); !os.IsNotExist(err) {
@@ -1130,10 +1134,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	mark := func(next string) {
 		marks = append(marks, fmt.Sprintf("%s=%d", strings.ReplaceAll(step, " ", "_"), time.Since(began).Milliseconds()))
 		step = next
-		switch next {
-		case "node resources", "native restore", "envd initialization", "storage bootstrap transaction", "envd health", "application startup", "application readiness", "host listener readiness":
-			stage = next
-		}
+		stage = firecrackerStartupStage(stage, next)
 	}
 	retain, indeterminateCustody := false, false
 	if cont != nil || retained != nil {
@@ -1547,7 +1548,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	} else {
 		initial := fcNetwork{Vsock: airGapped, BaseImageSHA256: baseID, SharedDirs: specs, RootfsInit: &rootfsInit}
 		if airGapped {
-			n, err = f.reserveSlot(i.ID, initial)
+			n, err = f.reserveLaunchSlot(ctx, i.ID, initial)
 		} else {
 			n, err = f.network(ctx, i, s, snap != nil && !cold, initial)
 		}
@@ -1704,6 +1705,58 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 		return
 	}
+	result, err = f.bootstrapVM(ctx, i, s, tpl, n, fcVMBootstrap{
+		snap: snap, cont: cont, cold: cold, rewind: retained != nil,
+		specs: specs, drives: drives, mountVolumes: mountVolumes, mountMode: mountMode,
+		passwd: passwd, retain: &retain, mark: mark, phase: phase,
+	})
+	if err == nil {
+		if h := f.sealTemplateHotSet(nativeID); h != nil {
+			st := h.Stats()
+			rec := phasetrace.FromContext(ctx)
+			rec.AddCounter(phasetrace.CategoryUFFD, "faults", int64(st.Faults))
+			rec.AddCounter(phasetrace.CategoryUFFD, "copy_ioctls", int64(st.CopyIoctls))
+			rec.AddCounter(phasetrace.CategoryUFFD, "zero_ioctls", int64(st.ZeroIoctls))
+			rec.AddCounter(phasetrace.CategoryUFFD, "pages_copied", int64(st.PagesCopied))
+			rec.AddCounter(phasetrace.CategoryUFFD, "pages_zeroed", int64(st.PagesZeroed))
+			rec.AddCounter(phasetrace.CategoryUFFD, "prefetch_pages", int64(st.PrefetchPages))
+			rec.AddCounter(phasetrace.CategoryUFFD, "prefill_pages", int64(st.PrefillPages))
+			rec.AddCounter(phasetrace.CategoryUFFD, "prefill_ioctls", int64(st.PrefillIoctls))
+			uffdReady = fmt.Sprintf(" uffd_faults=%d uffd_copy_ioctls=%d uffd_zero_ioctls=%d uffd_pages_copied=%d uffd_pages_zeroed=%d uffd_prefetch_pages=%d uffd_prefill_pages=%d uffd_prefill_ioctls=%d",
+				st.Faults, st.CopyIoctls, st.ZeroIoctls, st.PagesCopied, st.PagesZeroed, st.PrefetchPages, st.PrefillPages, st.PrefillIoctls)
+		}
+		mark("done")
+	}
+	return
+}
+
+func firecrackerStartupStage(stage, step string) string {
+	switch step {
+	case "node resources", "native restore", "envd initialization", "storage bootstrap transaction", "envd health", "application startup", "application readiness", "host listener readiness":
+		return step
+	default:
+		return stage
+	}
+}
+
+type fcVMBootstrap struct {
+	snap                       *core.Snapshot
+	cont                       *suspensionWitness
+	cold, rewind, mountVolumes bool
+	specs                      []firecracker.SharedDirMountSpec
+	drives                     []FCVolumeDrive
+	mountMode                  VolumeMountMode
+	passwd                     []byte
+	retain                     *bool
+	mark, phase                func(string)
+}
+
+// bootstrapVM starts only after the helper has made the monitor and guest
+// accessible. Fresh restores and standbys use exactly the same guest protocol.
+func (f *Firecracker) bootstrapVM(ctx context.Context, i core.Instance, s core.Storage, tpl fcValidatedTemplate, n fcNetwork, b fcVMBootstrap) (result core.LifecycleResult, err error) {
+	snap, cont, cold, airGapped := b.snap, b.cont, b.cold, n.Vsock
+	specs, mountVolumes, drives, mountMode := b.specs, b.mountVolumes, b.drives, b.mountMode
+	mark, phase := b.mark, b.phase
 	if cfg := f.w.config.Balloon; cfg != nil && !cold {
 		// A snapshot captures device features, including whether a balloon
 		// exists and supports stats. Only resize the captured device here.
@@ -1805,8 +1858,8 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		// All frozen prerequisites are complete. Only an acknowledged inline
 		// thaw may replace the legacy sequence and its final readiness probes.
 		opts := restoreBootstrapOptions{
-			fork: cont == nil, rewind: retained != nil,
-			inlineNetwork: inlineRestoreNet, retainOnThaw: &retain,
+			fork: cont == nil, rewind: b.rewind,
+			inlineNetwork: inlineRestoreNet, retainOnThaw: b.retain,
 		}
 		applied := false
 		if restoreV1 {
@@ -1828,7 +1881,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 			if err = f.bootstrapRestoredGuestLegacy(ctx, sw, i, snap, opts); err != nil {
 				return
 			}
-			retain = true
+			*b.retain = true
 			if err = sw.Unfreeze(ctx, i); err != nil {
 				return
 			}
@@ -1849,7 +1902,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 	} else if i.StorageMode != "none" {
 		mark("storage bootstrap transaction")
-		if err = sw.transactionStorage(ctx, i, s, passwd); err != nil {
+		if err = sw.transactionStorage(ctx, i, s, b.passwd); err != nil {
 			return
 		}
 	}
@@ -1895,23 +1948,6 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 	mark("host listener readiness")
 	if !airGapped {
 		err = f.w.provePortListeners(ctx, i, snap == nil)
-	}
-	if err == nil {
-		if h := f.sealTemplateHotSet(nativeID); h != nil {
-			st := h.Stats()
-			rec := phasetrace.FromContext(ctx)
-			rec.AddCounter(phasetrace.CategoryUFFD, "faults", int64(st.Faults))
-			rec.AddCounter(phasetrace.CategoryUFFD, "copy_ioctls", int64(st.CopyIoctls))
-			rec.AddCounter(phasetrace.CategoryUFFD, "zero_ioctls", int64(st.ZeroIoctls))
-			rec.AddCounter(phasetrace.CategoryUFFD, "pages_copied", int64(st.PagesCopied))
-			rec.AddCounter(phasetrace.CategoryUFFD, "pages_zeroed", int64(st.PagesZeroed))
-			rec.AddCounter(phasetrace.CategoryUFFD, "prefetch_pages", int64(st.PrefetchPages))
-			rec.AddCounter(phasetrace.CategoryUFFD, "prefill_pages", int64(st.PrefillPages))
-			rec.AddCounter(phasetrace.CategoryUFFD, "prefill_ioctls", int64(st.PrefillIoctls))
-			uffdReady = fmt.Sprintf(" uffd_faults=%d uffd_copy_ioctls=%d uffd_zero_ioctls=%d uffd_pages_copied=%d uffd_pages_zeroed=%d uffd_prefetch_pages=%d uffd_prefill_pages=%d uffd_prefill_ioctls=%d",
-				st.Faults, st.CopyIoctls, st.ZeroIoctls, st.PagesCopied, st.PagesZeroed, st.PrefetchPages, st.PrefillPages, st.PrefillIoctls)
-		}
-		mark("done")
 	}
 	return
 }
@@ -2116,12 +2152,12 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 			return false, err
 		}
 	}
-	return true, f.teardownVM(ctx, i, nativeID, retained)
+	return true, f.teardownVM(ctx, i, nativeID, retained, nil)
 }
 
 // A replacement retires the old process and resident ledger entry, not the
 // sandbox's slot, audit reader, network receipt or shared drive pin.
-func (f *Firecracker) teardownVM(ctx context.Context, i core.Instance, nativeID string, retained *fcNetwork) (err error) {
+func (f *Firecracker) teardownVM(ctx context.Context, i core.Instance, nativeID string, retained *fcNetwork, stopped *firecracker.Status) (err error) {
 	f.takeNetworkPlan(i.ID)
 	if closeErr := f.stopSharedFSForVM(i.ID); closeErr != nil {
 		defer func() { err = errors.Join(err, closeErr) }()
@@ -2145,6 +2181,12 @@ func (f *Firecracker) teardownVM(ctx context.Context, i core.Instance, nativeID 
 		logs.owner = i.Owner
 	}
 	err = f.dispatchVMRemoval(i.ID, func() error {
+		if stopped != nil {
+			if stopped.Slot == 0 {
+				return nil // The helper proved no slot was created.
+			}
+			return f.driver.(fcDeadSlotCleaner).CleanDeadSlot(ctx, nativeID, stopped.Slot, stopped.Run)
+		}
 		if d, ok := f.driver.(fcRewindStopper); retained != nil && ok {
 			return d.StopForRewind(ctx, nativeID, n.Index)
 		}
@@ -2168,8 +2210,10 @@ func (f *Firecracker) teardownVM(ctx context.Context, i core.Instance, nativeID 
 		return err
 	}
 	if retained == nil {
-		if err := f.reserveNetworkRetirement(nativeID, n.Index); err != nil {
-			return err
+		if stopped == nil {
+			if err := f.reserveNetworkRetirement(nativeID, n.Index); err != nil {
+				return err
+			}
 		}
 		if networkErr == nil {
 			if !n.Vsock {

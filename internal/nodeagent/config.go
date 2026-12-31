@@ -100,6 +100,20 @@ func (c *EventSinkConfig) open() (*observability.AsyncEventSink, error) {
 	return observability.NewAsyncEventSink(backend, c.asyncOptions()), nil
 }
 
+// StandbyPoolConfig bounds the local, startup-only warm standby pool.
+type StandbyPoolConfig struct {
+	Enabled          bool                    `json:"enabled"`
+	MaxTotalStandbys int                     `json:"maxTotalStandbys"`
+	MaxMemoryBytes   int64                   `json:"maxMemoryBytes"`
+	IdleTTLSeconds   int                     `json:"idleTTLSeconds"`
+	Templates        []StandbyTemplateConfig `json:"templates"`
+}
+
+type StandbyTemplateConfig struct {
+	TemplateID  string `json:"templateId"`
+	TargetCount int    `json:"targetCount"`
+}
+
 type Config struct {
 	ID                           string                              `json:"id"`
 	StateDir                     string                              `json:"stateDir"`
@@ -125,6 +139,7 @@ type Config struct {
 	Volumes                      *VolumeNodeConfig                   `json:"volumes,omitempty"`
 	TieredDemotion               *TieredDemoterConfig                `json:"tieredDemotion,omitempty"`
 	BalloonReclaim               *BalloonReclaimConfig               `json:"balloonReclaim,omitempty"`
+	StandbyPool                  *StandbyPoolConfig                  `json:"standbyPool,omitempty"`
 	PSI                          *PSIConfig                          `json:"psi,omitempty"`
 	Conditions                   *NodeConditionConfig                `json:"conditions,omitempty"`
 	PhaseTrace                   *bool                               `json:"phaseTrace,omitempty"`
@@ -246,6 +261,9 @@ func decodeNodeConfig(source io.Reader) (Config, error) {
 		return c, err
 	}
 	if err := c.Conditions.Validate(); err != nil {
+		return c, err
+	}
+	if err := c.StandbyPool.validate(); err != nil {
 		return c, err
 	}
 	if c.AutoPauseRetentionSeconds < 0 {

@@ -262,6 +262,9 @@ func TestClaimStandbyExcludesBothIDsUntilReadback(t *testing.T) {
 			if take != nil || !errors.Is(err, errLedgerCommitUnproven) {
 				t.Fatalf("ambiguous commit authorized activation: %v", err)
 			}
+			if errors.Is(err, ErrStandbyNotTransferred) != (outcome == "rollback") {
+				t.Fatalf("unsafe fallback disposition after %s: %v", outcome, err)
+			}
 			if outcome == "unreadable" {
 				if !IsIndeterminateCustody(err) || d.kills != 0 || n.claims[testStandbyID] == nil || n.claims[testStandbyID] != n.claims[testLogicalSID] || n.ledgerErr == nil || n.ledgerErrRecoverable || n.AdmissionWithDisk(1, 1, 1, 1).Accepting {
 					t.Fatalf("inconclusive outcome lost exclusion: %v", err)

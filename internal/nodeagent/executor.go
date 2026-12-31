@@ -554,9 +554,24 @@ recheckAdmission:
 		return out
 	case "policy":
 		previous := a.tieredDemoter()
+		draining := a.policy.Draining
 		out := a.policyLocked(ctx, q.Policy)
 		replaced := previous != nil && previous != a.tieredDemoter()
+		pool := a.standbyPool
+		changed := pool != nil && draining != a.policy.Draining
+		if changed {
+			pool.pause()
+		}
 		a.mu.Unlock()
+		if changed {
+			_ = a.drainStandbys()
+			// A newer policy may have committed while native retirement ran.
+			a.mu.Lock()
+			if !a.policy.Draining {
+				pool.resume()
+			}
+			a.mu.Unlock()
+		}
 		if replaced {
 			previous.Stop() // A draining sweep may itself be waiting for a.mu.
 		}
@@ -1951,7 +1966,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 		}
 		if q.Operation == "create" {
 			dispatched = true
-			lifecycle, err = a.engine.Provision(a.withLaunchQoS(run, i), i, storage)
+			lifecycle, err = a.provision(run, i, storage, q.Create, op.demand.templateIdentity)
 		} else if imported != nil {
 			if tier := imported.RestoreRequest.RestoreFidelity; tier == checkpointstore.FidelityRootfs || tier == checkpointstore.FidelityVolumesOnly {
 				dispatched = true

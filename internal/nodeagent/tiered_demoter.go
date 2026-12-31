@@ -186,8 +186,9 @@ var (
 // TieredDemoter moves idle sandboxes one tier at a time. It can be swept
 // manually without starting the periodic loop. Stop is terminal.
 type TieredDemoter struct {
-	cfg      TieredDemoterConfig
-	executor DemotionExecutor
+	cfg            TieredDemoterConfig
+	executor       DemotionExecutor
+	reclaimStandby func(context.Context) bool
 
 	// Only the sweep holding the gate updates policy, cooldowns and metrics.
 	// Workers return their outcomes to it; scrapes read immutable snapshots.
@@ -207,6 +208,10 @@ type TieredDemoter struct {
 
 // NewTieredDemoter validates and copies cfg without starting any goroutines.
 func NewTieredDemoter(cfg TieredDemoterConfig, executor DemotionExecutor) (*TieredDemoter, error) {
+	return newTieredDemoter(cfg, executor, nil)
+}
+
+func newTieredDemoter(cfg TieredDemoterConfig, executor DemotionExecutor, reclaimStandby func(context.Context) bool) (*TieredDemoter, error) {
 	if executor == nil {
 		return nil, errors.New("tiered demoter requires an executor")
 	}
@@ -214,12 +219,13 @@ func NewTieredDemoter(cfg TieredDemoterConfig, executor DemotionExecutor) (*Tier
 		return nil, err
 	}
 	d := &TieredDemoter{
-		cfg:           cfg,
-		executor:      executor,
-		gate:          make(chan struct{}, 1),
-		cooldownUntil: make(map[string]time.Time),
-		flights:       make(map[string]*demotionFlight),
-		wakeWaiters:   make(map[string]int),
+		cfg:            cfg,
+		executor:       executor,
+		reclaimStandby: reclaimStandby,
+		gate:           make(chan struct{}, 1),
+		cooldownUntil:  make(map[string]time.Time),
+		flights:        make(map[string]*demotionFlight),
+		wakeWaiters:    make(map[string]int),
 	}
 	d.metrics.Store(&DemoterMetrics{CurrentPressureState: PressureStateNormal})
 	return d, nil
@@ -409,6 +415,7 @@ type scoredDemotion struct {
 
 func (d *TieredDemoter) rank(candidates []DemotionCandidate, now time.Time, m *DemoterMetrics) []scoredDemotion {
 	var queue []scoredDemotion
+	reclaimBeforePressure := false
 	for _, c := range candidates {
 		if c.SandboxID == "" {
 			continue
@@ -444,9 +451,17 @@ func (d *TieredDemoter) rank(candidates []DemotionCandidate, now time.Time, m *D
 		dwell := limit > 0 && idle >= limit
 		if active || dwell {
 			queue = append(queue, scoredDemotion{c.SandboxID, c.Tier, idle, idle.Seconds() * float64(weight), dwell})
+			reclaimBeforePressure = reclaimBeforePressure || (d.reclaimStandby != nil && c.Tier == DemotionTierPaused && !dwell)
 		}
 	}
 	slices.SortFunc(queue, func(a, b scoredDemotion) int {
+		// Work already due by age must not wait behind a standby eviction.
+		if reclaimBeforePressure && a.dwell != b.dwell {
+			if a.dwell {
+				return -1
+			}
+			return 1
+		}
 		if a.tier != b.tier {
 			if a.tier == DemotionTierPaused {
 				return -1
@@ -481,10 +496,14 @@ func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m 
 		}
 	}()
 
-	var yielded DemotionTier
+	var yieldedTier1, yieldedTier2 bool
 	resample := false
 	for _, job := range queue {
-		if job.tier == yielded {
+		yielded := &yieldedTier1
+		if job.tier == DemotionTierHibernated {
+			yielded = &yieldedTier2
+		}
+		if *yielded {
 			continue
 		}
 		if running == cap(finished) {
@@ -497,6 +516,15 @@ func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m 
 			resample = false
 		}
 		p := &d.pressure
+		if job.tier == DemotionTierPaused && !job.dwell && d.reclaimStandby != nil {
+			// No sandbox transition has begun. Retirement waits for a fresh
+			// resource sample even when the popped standby had to be fenced.
+			for p.tier1Active && !p.ioGated && (!p.foreground || p.tier1Emergency) && ctx.Err() == nil && d.reclaimStandby(ctx) {
+				if err := d.sample(ctx, m); err != nil {
+					return err
+				}
+			}
+		}
 		if job.tier == DemotionTierPaused && p.ioGated {
 			continue
 		}
@@ -525,7 +553,7 @@ func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m 
 			continue
 		case p.foreground && !emergency:
 			d.mu.Unlock()
-			yielded = job.tier
+			*yielded = true
 			m.YieldedToForeground++
 			continue
 		}

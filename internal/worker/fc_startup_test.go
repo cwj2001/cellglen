@@ -682,7 +682,7 @@ func TestReserveNetworkCachesAndReleasesSlotsAndRemovePassesSlot(t *testing.T) {
 			t.Fatalf("reserve %s: %+v %v (want index %d)", tc.id, n, err, tc.want)
 		}
 	}
-	if _, err := f.reserveNetwork("sb-full"); err == nil || err.Error() != "Firecracker network indices exhausted" {
+	if _, err := f.reserveNetwork("sb-full"); !errors.Is(err, ErrFirecrackerSlotsExhausted) {
 		t.Fatalf("reserve beyond slot limit: %v", err)
 	}
 }

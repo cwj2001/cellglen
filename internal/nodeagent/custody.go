@@ -186,6 +186,9 @@ func (a *Agent) startCustodyNotifications() {
 }
 
 func (a *Agent) notifyUnknownCustody(id string) {
+	if p := a.standbyPool; p != nil && p.fenceAnonymous(id) {
+		return
+	}
 	a.mu.Lock()
 	if !a.custodyNotificationsOpen {
 		a.mu.Unlock()

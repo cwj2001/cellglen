@@ -40,6 +40,17 @@ type capacitySnapshot struct {
 	committedCacheInodes             int64
 	unconsumedDiskBytes              int64
 	unconsumedDiskInodes             int64
+	evictable                        standbyCharge
+}
+
+// Only pool commitments are advisory. Physical counters, unconsumed disk
+// promises and pending forecasts still describe the node before any eviction.
+func (s *capacitySnapshot) standbyAdvisory() capacitySnapshot {
+	a := *s
+	a.committed -= s.evictable.memory
+	a.committedDiskBytes -= s.evictable.diskBytes
+	a.committedDiskInodes -= s.evictable.diskInodes
+	return a
 }
 
 // Pending RAM is already committed against the pool, but must also fit
@@ -65,6 +76,7 @@ func (n *NodeResources) capacityLocked() capacitySnapshot {
 		stateAvailBytes: n.frame.stateAvailBytes, stateFreeInodes: n.frame.stateFreeInodes,
 		stateTotalInodes: n.frame.stateTotalInodes, stateObserved: n.frame.stateObserved,
 		ledgerUnavailable: n.ledgerErr != nil || n.observeLedgerErr != nil,
+		evictable:         n.evictableCharge,
 	}
 	if n.frame.err != nil {
 		s.frameReason = "node resource observation unavailable"
@@ -254,10 +266,11 @@ retry:
 		s.ReasonCode = "request_cancelled"
 		return observation, nil
 	}
-	cached := n.capacitySnapshot.Load()
-	if cached == nil {
+	raw := n.capacitySnapshot.Load()
+	if raw == nil {
 		return observation, nil
 	}
+	cached := raw.standbyAdvisory()
 	cpu, memory := cached.prospectiveBudget(0)
 	s.MemoryPolicy = string(cached.policy)
 	s.MemoryPoolBytes = cached.pool
@@ -395,7 +408,7 @@ retry:
 	}
 	// Both immutable publications must still be current at the sequence
 	// allocation. Discard a raced sequence rather than stamp older evidence.
-	if cached != n.capacitySnapshot.Load() || starts != n.startupSnapshot.Load() {
+	if raw != n.capacitySnapshot.Load() || starts != n.startupSnapshot.Load() {
 		goto retry
 	}
 	observation.StartupCPUCapacityMilli = cached.startupBudget(0)

@@ -111,10 +111,12 @@ type BalloonReclaimMetrics struct {
 }
 
 type BalloonReclaimController struct {
-	driver   BalloonDriver
-	policyMu sync.RWMutex
-	cfg      BalloonReclaimConfig
-	disabled bool
+	driver       BalloonDriver
+	policyMu     sync.RWMutex
+	cfg          BalloonReclaimConfig
+	disabled     bool
+	policyCtx    context.Context
+	cancelPolicy context.CancelFunc
 
 	// mu protects membership and entry fields. Never wait for opMu or a
 	// driver call with mu held. Metrics readers need neither lock.
@@ -140,7 +142,7 @@ type balloonEntry struct {
 	lastActiveAt   time.Time
 	lastAdjustedAt time.Time
 	wakeSeq        uint64 // Activity fences a poll even before a wake obtains opMu.
-	revision       uint64 // A completed PUT/PATCH invalidates older observations.
+	revision       uint64 // A newer observation or target mutation invalidates older plans.
 
 	hasPressureSample bool
 	lastOOMKill       int64
@@ -157,7 +159,11 @@ func NewBalloonReclaimController(driver BalloonDriver, cfg BalloonReclaimConfig)
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
-	return &BalloonReclaimController{driver: driver, cfg: cfg, entries: make(map[string]*balloonEntry)}, nil
+	policyCtx, cancelPolicy := context.WithCancel(context.Background())
+	return &BalloonReclaimController{
+		driver: driver, cfg: cfg, entries: make(map[string]*balloonEntry),
+		policyCtx: policyCtx, cancelPolicy: cancelPolicy,
+	}, nil
 }
 
 func (cfg *BalloonReclaimConfig) normalize() error {
@@ -194,6 +200,8 @@ func (cfg *BalloonReclaimConfig) normalize() error {
 func (c *BalloonReclaimController) applyPolicy(cfg *BalloonReclaimConfig) {
 	c.policyMu.Lock()
 	defer c.policyMu.Unlock()
+	c.cancelPolicy()
+	c.policyCtx, c.cancelPolicy = context.WithCancel(context.Background())
 	c.disabled = cfg == nil
 	if cfg != nil {
 		c.cfg = *cfg
@@ -436,12 +444,16 @@ func (c *BalloonReclaimController) ForgetSandbox(sandboxID string) {
 // A plan holds no locks between sampling and allocation. Entry identity
 // fences removal/reuse; wakeSeq and revision fence activity and target changes.
 type balloonPlan struct {
-	entry    *balloonEntry
-	decision *BalloonReconcileDecision
-	wakeSeq  uint64
-	revision uint64
-	safeMax  int64
-	desired  int64
+	entry          *balloonEntry
+	decision       *BalloonReconcileDecision
+	wakeSeq        uint64
+	revision       uint64
+	hardMax        int64
+	safeMax        int64
+	desired        int64
+	hasStats       bool
+	lastActiveAt   time.Time
+	lastAdjustedAt time.Time
 }
 
 func (c *BalloonReclaimController) staleLocked(p *balloonPlan) bool {
@@ -482,7 +494,10 @@ func (c *BalloonReclaimController) prepare(candidate SandboxBalloonCandidate, d 
 		d.Action = "skipped_idle_dwell"
 		return balloonPlan{}
 	}
-	return balloonPlan{entry: e, decision: d, wakeSeq: e.wakeSeq, revision: e.revision, safeMax: c.hardMaxMiB(candidate.AssignedMemoryMiB)}
+	return balloonPlan{
+		entry: e, decision: d, wakeSeq: e.wakeSeq, revision: e.revision,
+		hardMax: c.hardMaxMiB(candidate.AssignedMemoryMiB), lastActiveAt: e.lastActiveAt,
+	}
 }
 
 // These counters are cumulative. The first sample of a guest lifetime only
@@ -496,7 +511,7 @@ func (e *balloonEntry) recordPressureLocked(s *worker.FCBalloonStats) bool {
 	return increased
 }
 
-func (c *BalloonReclaimController) observe(ctx context.Context, p *balloonPlan, now time.Time, low bool, cooldown time.Duration) {
+func (c *BalloonReclaimController) observe(ctx context.Context, p *balloonPlan) {
 	e, d := p.entry, p.decision
 	// A slow read must not delay a wake or retirement. Accept its result only
 	// under opMu, after checking that no mutation overtook the read.
@@ -515,6 +530,9 @@ func (c *BalloonReclaimController) observe(ctx context.Context, p *balloonPlan, 
 	if c.staleLocked(p) {
 		return
 	}
+	e.revision++
+	p.revision = e.revision
+	p.safeMax = p.hardMax
 	if !e.initialized {
 		observed := max(0, stats.TargetMiB, stats.ActualMiB)
 		c.currentReclaimedBytes.Add((observed - e.targetMiB) << 20)
@@ -537,37 +555,78 @@ func (c *BalloonReclaimController) observe(ctx context.Context, p *balloonPlan, 
 		step := max(1, c.cfg.MinStepMiB, current/4)
 		p.safeMax = min(p.safeMax, max(0, current-step))
 	}
-	if stats.HasGuestMemoryStats() {
+	p.lastAdjustedAt = e.lastAdjustedAt
+	p.hasStats = stats.HasGuestMemoryStats()
+	if p.hasStats {
 		avail := stats.EffectiveAvailableBytes() >> 20
 		actual := min(max(0, stats.ActualMiB), math.MaxInt64-avail)
 		p.safeMax = min(p.safeMax, max(0, actual+avail-c.cfg.MinGuestHeadroomMiB))
-	} else if current <= p.safeMax && !(low && current > 0) {
-		d.Action = "skipped_no_stats"
-		return
-	}
-	p.desired = min(current, p.safeMax)
-	if low {
-		p.desired = 0
-	}
-	if current <= p.safeMax && !e.lastAdjustedAt.IsZero() && now.Sub(e.lastAdjustedAt) < cooldown {
-		d.Action = "skipped_cooldown"
 	}
 }
 
-func (c *BalloonReclaimController) pressure(p HostMemoryPressure) (high, low bool, deficitMiB int64) {
+func (p *balloonPlan) skipTarget(now time.Time, policy balloonSweepPolicy) string {
+	current := p.decision.PreviousTargetMiB
+	switch {
+	case !p.lastActiveAt.IsZero() && now.Sub(p.lastActiveAt) < policy.idleDwell:
+		return "skipped_idle_dwell"
+	case !p.hasStats && current <= p.safeMax && !(policy.low && current > 0):
+		return "skipped_no_stats"
+	case current <= p.safeMax && !p.lastAdjustedAt.IsZero() && now.Sub(p.lastAdjustedAt) < policy.cooldown:
+		return "skipped_cooldown"
+	default:
+		return ""
+	}
+}
+
+func canInflateBalloon(plans []balloonPlan, now time.Time, policy balloonSweepPolicy) bool {
+	for i := range plans {
+		p := &plans[i]
+		if p.decision.Action == "" && p.safeMax > p.decision.PreviousTargetMiB && p.skipTarget(now, policy) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+type balloonSweepPolicy struct {
+	high, low           bool
+	deficitMiB, minStep int64
+	idleDwell, cooldown time.Duration
+}
+
+func (c *BalloonReclaimConfig) sweepPolicy(p HostMemoryPressure) balloonSweepPolicy {
 	available := min(p.TotalBytes, max(0, p.AvailableBytes))
 	used := float64(p.TotalBytes-available) / float64(p.TotalBytes)
 	required := min(p.TotalBytes, p.TargetFreeBytes)
 	if required <= 0 {
-		required = int64(math.Ceil(float64(p.TotalBytes) * (1 - c.cfg.PressureHighWatermark)))
+		required = int64(math.Ceil(float64(p.TotalBytes) * (1 - c.PressureHighWatermark)))
 	}
 	explicitDeficit := p.TargetFreeBytes > 0 && available < required
-	high = used >= c.cfg.PressureHighWatermark || explicitDeficit
-	low = used <= c.cfg.PressureLowWatermark && !explicitDeficit
-	if required > available {
-		deficitMiB = 1 + (required-available-1)>>20 // Ceiling without overflowing at MaxInt64.
+	s := balloonSweepPolicy{
+		high:      used >= c.PressureHighWatermark || explicitDeficit,
+		low:       used <= c.PressureLowWatermark && !explicitDeficit,
+		idleDwell: c.IdleDwellTime, cooldown: c.Cooldown, minStep: c.MinStepMiB,
 	}
-	return high, low, deficitMiB
+	if required > available {
+		s.deficitMiB = 1 + (required-available-1)>>20 // Ceiling without overflowing at MaxInt64.
+	}
+	if psi := p.PSI; psi.Supported {
+		s.low = s.low && psi.DeflateBalloon
+		switch psi.MemoryLevel {
+		case PressureLevelElevated:
+			s.high, s.low = true, false
+			s.idleDwell /= 2
+			s.cooldown /= 2
+			s.deficitMiB = max(s.deficitMiB, s.minStep, (p.TotalBytes>>20)/20)
+		case PressureLevelHigh:
+			s.high, s.low = true, false
+			s.idleDwell /= 4
+			s.cooldown = 0
+			s.deficitMiB = max(s.deficitMiB, s.minStep*2, (p.TotalBytes>>20)/10)
+			s.minStep = max(1, s.minStep/2)
+		}
+	}
+	return s
 }
 
 // Allocate whole MiB proportionally, then give the remaining single MiB to
@@ -697,6 +756,12 @@ func (c *BalloonReclaimController) runPlans(plans []balloonPlan, run func(*ballo
 // Reconcile samples eligible guests, shares one host deficit, then applies
 // still-current plans. A failed guest does not prevent work on its siblings.
 func (c *BalloonReclaimController) Reconcile(ctx context.Context, pressure HostMemoryPressure, candidates []SandboxBalloonCandidate) (BalloonReconcileReport, error) {
+	return c.reconcile(ctx, pressure, candidates, nil, nil)
+}
+
+func (c *BalloonReclaimController) reconcile(ctx context.Context, pressure HostMemoryPressure, candidates []SandboxBalloonCandidate,
+	reclaim func(context.Context) bool, sample func(context.Context) (HostMemoryPressure, error),
+) (BalloonReconcileReport, error) {
 	c.policyMu.RLock()
 	defer c.policyMu.RUnlock()
 	if c.disabled {
@@ -718,52 +783,116 @@ func (c *BalloonReclaimController) Reconcile(ctx context.Context, pressure HostM
 			pressure.PSI = dec
 		}
 	}
-	high, low, deficit := c.pressure(pressure)
-	idleDwell, cooldown, minStep := c.cfg.IdleDwellTime, c.cfg.Cooldown, c.cfg.MinStepMiB
-	if psi := pressure.PSI; psi.Supported {
-		low = low && psi.DeflateBalloon
-		switch psi.MemoryLevel {
-		case PressureLevelElevated:
-			high, low = true, false
-			idleDwell /= 2
-			cooldown /= 2
-			deficit = max(deficit, minStep, (pressure.TotalBytes>>20)/20)
-		case PressureLevelHigh:
-			high, low = true, false
-			idleDwell /= 4
-			cooldown = 0
-			deficit = max(deficit, minStep*2, (pressure.TotalBytes>>20)/10)
-			minStep = max(1, minStep/2)
-		}
-	}
+	policy := c.cfg.sweepPolicy(pressure)
 	now := c.cfg.Now()
 	report := BalloonReconcileReport{Decisions: make([]BalloonReconcileDecision, len(candidates))}
 	plans := make([]balloonPlan, 0, len(candidates))
 	for i, candidate := range candidates {
-		p := c.prepare(candidate, &report.Decisions[i], now, idleDwell)
+		p := c.prepare(candidate, &report.Decisions[i], now, policy.idleDwell)
 		if p.entry != nil {
 			plans = append(plans, p)
 		}
 	}
-	c.runPlans(plans, func(p *balloonPlan) {
-		c.observe(ctx, p, now, low, cooldown)
-	})
-	if high {
-		distributeBalloonReclaim(plans, deficit)
+	c.runPlans(plans, func(p *balloonPlan) { c.observe(ctx, p) })
+	if policy.high && reclaim != nil && canInflateBalloon(plans, now, policy) {
+		// Return unsafe guest targets before waiting for a standby.
+		c.runPlans(plans, func(p *balloonPlan) {
+			if p.decision.Action == "" && p.safeMax < p.decision.PreviousTargetMiB {
+				p.desired = p.safeMax
+				c.apply(ctx, p, policy.minStep)
+			}
+		})
+		generation := c.policyCtx
+		var fresh bool
+		var err error
+		policy, fresh, err = c.reclaimStandbys(ctx, policy, reclaim, sample)
+		switch {
+		case c.disabled:
+			return report.finish(c.deflateAll(ctx))
+		case ctx.Err() != nil:
+			return report.finish(ctx.Err())
+		case generation.Err() != nil:
+			return report.finish(nil) // A policy change invalidated the pending plans.
+		case err != nil:
+			return report.finish(err)
+		}
+		now = c.cfg.Now()
+		if fresh && (policy.high || policy.low) {
+			// The eviction can outlast the guest sample used to check headroom.
+			// Only refresh plans that did not already act on guest pressure.
+			c.runPlans(plans, func(p *balloonPlan) {
+				if p.decision.Action == "" {
+					c.observe(ctx, p)
+				}
+			})
+		} else if !fresh {
+			// The initial sample predates these confirmed deflations.
+			for _, p := range plans {
+				if p.decision.Action == "deflated" {
+					policy.deficitMiB += p.decision.PreviousTargetMiB - p.decision.NewTargetMiB
+				}
+			}
+		}
+	}
+	for i := range plans {
+		p := &plans[i]
+		if p.decision.Action == "" {
+			p.decision.Action = p.skipTarget(now, policy)
+			if !policy.low {
+				p.desired = min(p.decision.PreviousTargetMiB, p.safeMax)
+			} else {
+				p.desired = 0
+			}
+		}
+	}
+	if policy.high {
+		distributeBalloonReclaim(plans, policy.deficitMiB)
 	}
 	c.runPlans(plans, func(p *balloonPlan) {
 		if p.decision.Action == "" {
-			c.apply(ctx, p, minStep)
+			c.apply(ctx, p, policy.minStep)
 		}
 	})
+	return report.finish(nil)
+}
+
+// Called with the policy read lock; release it for both retirement and sampling
+// so a policy update or wake never waits for standby work.
+func (c *BalloonReclaimController) reclaimStandbys(ctx context.Context, policy balloonSweepPolicy,
+	reclaim func(context.Context) bool, sample func(context.Context) (HostMemoryPressure, error),
+) (balloonSweepPolicy, bool, error) {
+	cfg := c.cfg
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.policyCtx, cancel)
+	defer cancel()
+	defer stop()
+	c.policyMu.RUnlock()
+	defer c.policyMu.RLock()
+	fresh := false
+	for policy.high && ctx.Err() == nil && reclaim(ctx) {
+		pressure, err := sample(ctx)
+		if err != nil {
+			return policy, fresh, err
+		}
+		policy, fresh = cfg.sweepPolicy(pressure), true
+	}
+	return policy, fresh, nil
+}
+
+func (report BalloonReconcileReport) finish(err error) (BalloonReconcileReport, error) {
 	var errs []error
-	for _, d := range report.Decisions {
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for i := range report.Decisions {
+		d := &report.Decisions[i]
 		switch d.Action {
 		case "inflated":
 			report.Inflated++
 		case "deflated":
 			report.Deflated++
-		case "unchanged":
+		case "unchanged", "":
+			d.Action = "unchanged"
 			report.Unchanged++
 		case "error":
 			report.Errors++

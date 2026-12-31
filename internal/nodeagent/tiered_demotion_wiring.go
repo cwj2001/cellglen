@@ -104,7 +104,11 @@ func (a *Agent) newDemoter(cfg *TieredDemoterConfig) (*TieredDemoter, error) {
 	if c.Now == nil {
 		c.Now = a.wallTime
 	}
-	return NewTieredDemoter(c, a)
+	var reclaim func(context.Context) bool
+	if a.standbyPool != nil {
+		reclaim = func(ctx context.Context) bool { return a.standbyPool.reclaim(ctx, evictDemotion) }
+	}
+	return newTieredDemoter(c, a, reclaim)
 }
 
 func utilization(used, total int64) float64 {

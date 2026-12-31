@@ -19,7 +19,8 @@ type StandbyGeometry struct {
 }
 
 // AcquireStandby records anonymous custody in the reservation transaction,
-// before any native mutation. Only a registered, ready run becomes standby.
+// before any native mutation. It never queues or joins foreground planning.
+// Only a registered, ready run becomes standby.
 func (n *NodeResources) AcquireStandby(ctx context.Context, standbyID, home string, g StandbyGeometry) (*StartupClaim, error) {
 	o := nativeOwner{NativeID: standbyID, Home: home, PoolUUID: n.identity, VCPUs: g.VCPUs, State: nativeFilling}
 	if !o.valid(n.identity) {
@@ -151,6 +152,11 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 	if removeErr := f.Remove(cleanup, core.Instance{ID: id}); removeErr != nil {
 		return nil, errors.Join(err, removeErr, n.markNativeCustodyUnknown(id, removeErr))
 	}
+	// Only authoritative readback distinguishes a rolled-back transfer from
+	// a committed transfer whose acknowledgement was lost. Both are gone now.
+	if !committed {
+		return nil, errors.Join(ErrStandbyNotTransferred, err)
+	}
 	return nil, err
 }
 
@@ -188,6 +194,7 @@ func (x *nativeTransfer) reserve(ctx context.Context) error {
 		n.startingIdentities = make(map[RunIdentity]bool)
 	}
 	n.startingIdentities[x.birth] = true
+	n.dropStandbyLocked(source)
 	n.claims[source], n.claims[dest] = c, c
 	n.activeClaims++
 	n.cpu += c.cpu
