@@ -158,6 +158,90 @@ func substitutionRequest(t *testing.T, b *Broker, g AuthGrant, host, method, pat
 	return w
 }
 
+func TestJSONResponseRedaction(t *testing.T) {
+	const (
+		staticHost  = "static.example.com"
+		dynamicHost = "dynamic.example.com"
+		secret      = `a+&<>"\%` // exactly the dynamic token minimum
+		pathSecret  = `&<>"`     // path substitutions forbid backslashes
+		ampSecret   = "fixture +&=?%"
+	)
+	dir := t.TempDir()
+	up, _, ca := startDomainTLSUpstream(t, dir, "ca.pem", []string{protocolHost, dynamicHost, staticHost}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var value string
+		want := secret
+		switch r.URL.Path {
+		case "/header":
+			value, want = r.Header.Get("Authorization"), "Bearer "+secret
+		case "/ampersand":
+			value, want = r.Header.Get("X-Key"), ampSecret
+		case "/key":
+			value = r.FormValue("key")
+		case "/body":
+			if err := json.NewDecoder(r.Body).Decode(&value); err != nil {
+				t.Error("invalid upstream JSON")
+			}
+		default:
+			value, want = strings.TrimPrefix(r.URL.Path, "/"), pathSecret
+		}
+		if value != want {
+			t.Error("upstream did not receive the expected credential")
+		}
+		enc := json.NewEncoder(w)
+		if r.Header.Get("X-Escape-HTML") == "off" {
+			enc.SetEscapeHTML(false)
+		}
+		_ = enc.Encode([2]string{value, strings.TrimPrefix(value, "Bearer ")})
+	}))
+	b, err := NewBroker(Config{DynamicCAFile: ca, Routes: []CredentialRouteConfig{{
+		Name: "static", Origin: "https://" + staticHost, CAFile: ca, HeaderName: "Authorization",
+		HeaderPrefix: "Bearer ", SecretFile: writeSecretFile(t, dir, "key", secret, 0o600),
+	}}}, protocolOptions(up))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Close)
+	g := protocolGrant()
+	g.AllowedRoutes = b.RouteNames()
+	g.DynamicRoutes, err = ValidateDynamicRoutes([]DynamicRoute{
+		{Host: dynamicHost, Headers: map[string][]byte{"Authorization": []byte("Bearer " + secret)}},
+		{Host: protocolHost, Substitutions: []PlaceholderSubstitution{
+			{Placeholder: accountA, Secret: []byte(secret), Surfaces: []PlaceholderSurface{SurfaceHeader, SurfaceQuery, SurfaceBody}},
+			{Placeholder: accountB, Secret: []byte(pathSecret), Surfaces: []PlaceholderSurface{SurfacePath}},
+			{Placeholder: "header_only_token", Secret: []byte(ampSecret)},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ClearDynamicRoutes(g.DynamicRoutes)
+	for _, tc := range []struct {
+		name, host, path string
+		headers          http.Header
+		body, want       string
+	}{
+		{"header", protocolHost, "/header", http.Header{"Authorization": {"Bearer " + accountA}}, "", "Bearer [REDACTED]"},
+		{"ampersand", protocolHost, "/ampersand", http.Header{"X-Key": {"header_only_token"}}, "", "[REDACTED]"},
+		{"query", protocolHost, "/key?key=" + accountA, http.Header{}, "", "[REDACTED]"},
+		{"path", protocolHost, "/" + accountB, http.Header{}, "", "[REDACTED]"},
+		{"json", protocolHost, "/body", http.Header{"Content-Type": {"application/json"}}, `"` + accountA + `"`, "[REDACTED]"},
+		{"form", protocolHost, "/key", http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}, "key=" + accountA, "[REDACTED]"},
+		{"dynamic", dynamicHost, "/header", http.Header{}, "", "[REDACTED]"},
+		{"static", staticHost, "/header", http.Header{}, "", "Bearer [REDACTED]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mode := range []string{"default", "off"} {
+				tc.headers.Set("X-Escape-HTML", mode)
+				w := substitutionRequest(t, b, g, tc.host, "POST", tc.path, tc.headers, tc.body)
+				var got [2]string
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got != [2]string{tc.want, "[REDACTED]"} {
+					t.Errorf("HTML escaping %s: incorrect guest JSON redaction (status %d)", mode, w.Code)
+				}
+			}
+		})
+	}
+}
+
 func TestSubstitutionAuthorization(t *testing.T) {
 	const other = "foreign_token_123"
 	const jsonType = "application/json"
@@ -570,16 +654,18 @@ func TestSubstitutionRedactionBudget(t *testing.T) {
 		})
 	}
 	g := protocolGrant()
-	path := "/" + strings.Join(tokens, "/") + "?q=" + strings.Join(tokens, ",")
+	path := "/" + strings.Join(tokens, "/")
+	withQuery := path + "?q=" + strings.Join(tokens, ",")
 	body, _ := json.Marshal(tokens)
 	for _, tc := range []struct {
-		fixed, body string
-		status      int
+		fixed, target, body string
+		status              int
 	}{
-		{"", string(body), 200}, // 32 raw + 32 path + 32 query + 32 JSON
-		{"one-extra-secret", string(body), 403},
-		{"one-extra-secret", `{}`, 200}, // only the actual surfaces count
-		{`key00 +"`, string(body), 200}, // duplicate required pattern
+		{"", withQuery, string(body), 200}, // 32 raw + 32 path + 32 query + 32 JSON
+		{"one-extra-secret", withQuery, string(body), 403},
+		{"one-extra-secret", withQuery, `{}`, 403}, // JSON echoes count even without a JSON substitution
+		{"one-extra-secret", path, `{}`, 200},      // unused query forms do not count
+		{`key00 +"`, withQuery, string(body), 200}, // duplicate required pattern
 	} {
 		if tc.fixed != "" {
 			route.Headers = map[string][]byte{"X-Fixed": []byte(tc.fixed)}
@@ -588,7 +674,7 @@ func TestSubstitutionRedactionBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		w := substitutionRequest(t, b, g, protocolHost, "POST", path, http.Header{"Content-Type": {"application/json"}}, tc.body)
+		w := substitutionRequest(t, b, g, protocolHost, "POST", tc.target, http.Header{"Content-Type": {"application/json"}}, tc.body)
 		ClearDynamicRoutes(g.DynamicRoutes)
 		if w.Code != tc.status || strings.Contains(w.Body.String(), "key") || strings.Contains(w.Body.String(), "extra-secret") {
 			t.Fatalf("incorrect redaction budget: got %d want %d", w.Code, tc.status)

@@ -1188,10 +1188,10 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 	redactSecrets := make([]string, 0, 2*(len(dynRoute.Headers)+1))
 	recordHeader := func(val string, minLen int) {
 		if len(val) >= minLen {
-			redactSecrets = append(redactSecrets, val)
+			redactSecrets = appendSecretRedactions(redactSecrets, val)
 		}
 		if _, tok, ok := strings.Cut(val, " "); ok && len(tok) >= minLen {
-			redactSecrets = append(redactSecrets, tok)
+			redactSecrets = appendSecretRedactions(redactSecrets, tok)
 		}
 	}
 	var injectName, injectValue string

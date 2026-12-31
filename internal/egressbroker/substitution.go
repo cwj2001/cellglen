@@ -1,6 +1,7 @@
 package egressbroker
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"slices"
@@ -35,7 +36,7 @@ type substitutionPlan struct {
 
 type activeSubstitution struct {
 	*PlaceholderSubstitution
-	used, query, path, json bool
+	used, query, path bool
 }
 
 func (table *routeTable) planSubstitutions(grant AuthGrant, selected DynamicRoute, method, path string) *substitutionPlan {
@@ -116,8 +117,6 @@ func (p *substitutionPlan) replace(v string, encoding PlaceholderSurface, limit 
 				s.query = true
 			case SurfacePath:
 				s.path = true
-			case SurfaceBody:
-				s.json = true
 			}
 			start = pos + len(s.Placeholder)
 			pos = start - 1
@@ -131,6 +130,24 @@ func (p *substitutionPlan) replace(v string, encoding PlaceholderSurface, limit 
 	return out.String(), true
 }
 
+// An upstream can echo any credential inside a JSON string, regardless of
+// where it appeared in the request. Match the contents, not the outer quotes.
+func appendSecretRedactions(patterns []string, secret string) []string {
+	patterns = append(patterns, secret)
+	addJSON := func(quoted []byte) {
+		if len(quoted) > len(secret)+2 { // escaping expanded the raw value
+			patterns = append(patterns, string(quoted[1:len(quoted)-1]))
+		}
+		clear(quoted)
+	}
+	quoted, _ := json.Marshal(secret) // marshaling a string cannot fail
+	addJSON(quoted)
+	if strings.ContainsAny(secret, "<>&") {
+		addJSON(quoteJSONString(secret))
+	}
+	return patterns
+}
+
 func (p *substitutionPlan) redactions(patterns []string) []string {
 	for i := range p.active {
 		s := &p.active[i]
@@ -138,17 +155,12 @@ func (p *substitutionPlan) redactions(patterns []string) []string {
 			continue
 		}
 		secret := string(s.Secret)
-		patterns = append(patterns, secret)
+		patterns = appendSecretRedactions(patterns, secret)
 		if s.query {
 			patterns = append(patterns, url.QueryEscape(secret))
 		}
 		if s.path {
 			patterns = append(patterns, url.PathEscape(secret))
-		}
-		if s.json {
-			quoted := quoteJSONString(secret)
-			patterns = append(patterns, string(quoted[1:len(quoted)-1]))
-			clear(quoted)
 		}
 	}
 	return patterns
