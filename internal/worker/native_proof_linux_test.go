@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/cwj2001/cellglen/internal/core"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"github.com/mattn/go-sqlite3"
 	"golang.org/x/sys/unix"
 )
 
@@ -19,7 +21,7 @@ type nativeUIDReader struct{ resourceReader }
 
 func (r nativeUIDReader) validate(run RunIdentity, executable string) (executableIdentity, error) {
 	if run.UID != testStandbyBirth.UID {
-		return executableIdentity{}, errors.New("unexpected process owner")
+		return executableIdentity{}, nativeProofMismatch("unexpected process owner")
 	}
 	return r.resourceReader.validate(run, executable)
 }
@@ -227,6 +229,19 @@ func TestStoppedAliasRequiresMatchingTransport(t *testing.T) {
 	assertNativeState(t, f.w.resources, testLogicalSID, nativeClaimed)
 }
 
+type unavailableBirthReader struct {
+	resourceReader
+	firstMismatch bool
+}
+
+func (r *unavailableBirthReader) validate(RunIdentity, string) (executableIdentity, error) {
+	if r.firstMismatch {
+		r.firstMismatch = false
+		return executableIdentity{}, errNativeProcessExited
+	}
+	return executableIdentity{}, unix.EMFILE
+}
+
 type sourceProofDriver struct {
 	*fcRewindDriver
 	fail func() error
@@ -234,28 +249,35 @@ type sourceProofDriver struct {
 
 func (d *sourceProofDriver) Status(ctx context.Context, id string) (firecracker.Status, error) {
 	if fail := d.fail; fail != nil {
-		d.fail = nil // A destructive rollback would see a healthy source.
-		return firecracker.Status{}, fail()
+		d.fail = nil
+		if err := fail(); err != nil {
+			return firecracker.Status{}, err
+		}
 	}
 	return d.fcCycleDriver.Status(ctx, id)
 }
 
 func TestAliasedSourceObservationFailurePreservesRun(t *testing.T) {
 	for _, op := range []string{"rewind", "remove"} {
-		for _, fault := range []string{"cancel", "transient"} {
+		for _, fault := range []string{"cancel", "transient", "birth-read"} {
 			t.Run(op+"/"+fault, func(t *testing.T) {
 				f, d, i, snap, network := fcRewindFixture(t, true)
 				bindTestAlias(t, f, i.ID, testStandbyID)
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
+				n := f.w.resources
+				reader := n.reader
 				var want error = unix.EIO
-				if fault == "cancel" {
-					want = context.Canceled
-				}
 				driver := &sourceProofDriver{d, func() error {
-					if fault == "cancel" {
+					switch fault {
+					case "cancel":
 						cancel()
-						return ctx.Err()
+						want = ctx.Err()
+					case "birth-read":
+						// Status succeeds; the subsequent process proof cannot read /proc.
+						n.reader = &unavailableBirthReader{resourceReader: reader}
+						want = unix.EMFILE
+						return nil
 					}
 					return want
 				}}
@@ -267,7 +289,8 @@ func TestAliasedSourceObservationFailurePreservesRun(t *testing.T) {
 				} else {
 					err = f.Remove(ctx, i)
 				}
-				if driver.fail != nil || !errors.Is(err, want) || IsIndeterminateCustody(err) || f.w.resources.NativeCustodyUnknown(i.ID) {
+				n.reader = reader
+				if driver.fail != nil || !errors.Is(err, want) || IsIndeterminateCustody(err) || n.NativeCustodyUnknown(i.ID) {
 					t.Fatalf("source observation did not remain retryable: %v", err)
 				}
 				if d.stopped != 0 || d.removed != 0 || d.process == nil || d.run != birth || f.netUsed[network.Index] != testStandbyID {
@@ -279,6 +302,77 @@ func TestAliasedSourceObservationFailurePreservesRun(t *testing.T) {
 				fcMust(t, f.Remove(t.Context(), i))
 			})
 		}
+	}
+}
+
+func TestAliasObservationFailureDoesNotConfirmContradiction(t *testing.T) {
+	for _, path := range []string{"status", "inventory", "suspension", "recovery", "rewinding"} {
+		t.Run(path, func(t *testing.T) {
+			f, d, g := nativeStandbyFixture(t, Guaranteed)
+			n, ctx := f.w.resources, t.Context()
+			take, err := f.ClaimStandby(ctx, testStandbyID, testLogicalSID, g, testStandbyBirth)
+			fcMust(t, err)
+			fcMust(t, take.Finish(true, true))
+			i := core.Instance{ID: testLogicalSID}
+			state := nativeClaimed
+			if path == "rewinding" {
+				state = nativeRewinding
+				fcMust(t, n.transitionNative(ctx, n.nativeFor(i.ID), state, nil))
+			}
+			d.entries[0].ExecutionStarted = true
+			reader := n.reader
+			// A first mismatch in a passive lookup must be reproduced under
+			// the SID guard. An unreadable second observation is not proof.
+			n.reader = &unavailableBirthReader{reader, path == "status" || path == "inventory"}
+			switch path {
+			case "status":
+				_, err = f.IsRunning(ctx, i)
+			case "inventory":
+				_, err = f.RunningIDs(ctx)
+			case "suspension":
+				_, err = f.fcSuspensionRun(ctx, i)
+			default:
+				_, err = f.RecoverNativeRuns(ctx, func(context.Context, string) (NativeOperationEvidence, error) {
+					return NativeOperationEvidence{Witnessed: true}, nil
+				})
+			}
+			n.reader = reader
+			if !errors.Is(err, unix.EMFILE) || IsIndeterminateCustody(err) || n.NativeCustodyUnknown(i.ID) || d.kills+d.uffdKills != 0 {
+				t.Fatalf("unreadable birth was not retryable: %v", err)
+			}
+			assertNativeState(t, n, i.ID, state)
+		})
+	}
+}
+
+func TestAliasReceiptReadContentionIsNotReceiptDrift(t *testing.T) {
+	n := custodyTestAuthority(t, Guaranteed)
+	n.reader = custodyRegistrationReader{numericReader()}
+	home := t.TempDir()
+	c, group, _ := runtimeCPURetirementClaimForSID(t, n, testLogicalSID)
+	fcBindRuntimeCPUFencedHome(t, c, &group.receipt, home, firecracker.RunIdentity{})
+	c.runtimeCPUOperation, c.nativeIntent, c.startAttempted = group.receipt.Spec.OperationID, true, true
+	fcMust(t, c.Register(testStandbyBirth, "/pinned/native"))
+	fcMust(t, c.Finish(true, true))
+	f, d := nativeTestEngine(t, n, home)
+	bindTestAlias(t, f, testLogicalSID, testStandbyID)
+	i := core.Instance{ID: testLogicalSID}
+	u := url.URL{Scheme: "file", Path: filepath.Join(n.cfg.StateDir, "resources.sqlite")}
+	gate := &sqliteLedgerGate{dsn: u.String() + "?mode=ro", prefix: "SELECT c.owner,c.operation",
+		beforeQuery: func(context.Context) error { return sqlite3.Error{Code: sqlite3.ErrBusy} }}
+	withLedgerConnector(t, &n.readDB, gate, func() {
+		err := f.Remove(t.Context(), i)
+		if !isSQLiteContentionError(err) || IsIndeterminateCustody(err) || d.probes != 1 || d.kills != 0 || n.NativeCustodyUnknown(i.ID) {
+			t.Fatalf("receipt contention fenced or removed the source: %v", err)
+		}
+	})
+	if live, err := f.IsRunning(t.Context(), i); err != nil || !live {
+		t.Fatalf("original birth unusable after contention: %v", err)
+	}
+	_, err := n.db.Exec("UPDATE runtime_cpu_run SET operation=? WHERE sid=?", "different", i.ID)
+	fcMust(t, err)
+	if err := f.Remove(t.Context(), i); !IsIndeterminateCustody(err) || !n.NativeCustodyUnknown(i.ID) || d.kills != 0 {
+		t.Fatalf("confirmed receipt mismatch did not fence the source: %v", err)
 	}
 }
 

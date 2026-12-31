@@ -496,7 +496,12 @@ func (n *NodeResources) readRuntimeCPURunContext(ctx context.Context, sid string
 	if err != nil {
 		return record, err
 	}
-	return n.decodeRuntimeCPURun(record, residentOwner)
+	record, err = n.decodeRuntimeCPURun(record, residentOwner)
+	if err != nil {
+		// A successfully read but invalid receipt contradicts the pinned run.
+		return record, nativeProofMismatch(err.Error())
+	}
+	return record, nil
 }
 
 func (n *NodeResources) decodeRuntimeCPURun(record runtimeCPUResourceRun, residentOwner string) (runtimeCPUResourceRun, error) {

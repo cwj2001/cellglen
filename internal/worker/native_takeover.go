@@ -223,15 +223,21 @@ func (x *nativeTransfer) authenticate(ctx context.Context, f *Firecracker) error
 		return errors.Join(errNativeBinding, err)
 	}
 	status, err := driver.Status(ctx, source)
-	if err != nil || !status.Alive || !status.AirGapped || status.UFFD || status.Slot != network.Index ||
+	if err != nil {
+		return err
+	}
+	if !status.Alive || !status.AirGapped || status.UFFD || status.Slot != network.Index ||
 		status.Run != (firecracker.RunIdentity{PID: int(x.birth.PID), StartTicks: x.birth.StartTicks}) {
-		return errors.Join(errIndeterminateCustody, err)
+		return errIndeterminateCustody
 	}
 	if x.group != nil {
 		if err := n.verifyRuntimeCPUBoundary(); err != nil {
 			return err
 		}
 		x.cpuRecord, err = n.readRuntimeCPURunContext(ctx, source)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) && nativeObservationError(err) != nil {
+			return err
+		}
 		if err != nil || x.cpuRecord.state != "configured" || x.group.Receipt() != x.cpuRecord.receipt {
 			return errors.Join(errIndeterminateCustody, err)
 		}

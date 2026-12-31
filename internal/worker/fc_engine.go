@@ -712,7 +712,7 @@ func (f *Firecracker) readNetwork(id string) (fcNetwork, error) {
 		return fcNetwork{}, err
 	}
 	if n.Index < 1 || n.Index > 32767 || firecracker.ValidateSharedDirMounts(n.SharedDirs) != nil || n.RootfsInit != nil && !validFCInit(*n.RootfsInit) {
-		return fcNetwork{}, errors.New("invalid network ownership record")
+		return fcNetwork{}, nativeProofMismatch("invalid network ownership record")
 	}
 	return n, nil
 }
@@ -2021,7 +2021,11 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 					return nil, receiptErr
 				}
 				st := inventoryStatus(entry)
-				if !f.verifiedLiveNative(ctx, o, r, st) {
+				verified, proofErr := f.verifiedLiveNative(ctx, o, r, st)
+				if proofErr != nil {
+					return nil, proofErr
+				}
+				if !verified {
 					if proofErr := f.fenceObservedAlias(ctx, o, r, st); !IsIndeterminateCustody(proofErr) {
 						return nil, proofErr
 					}
@@ -2057,8 +2061,11 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 		b := f.resolveRunBinding(id)
 		if b.nativeID != b.resourceSID {
 			st, _, err := f.aliasStatus(ctx, b, nil, false)
-			if err != nil || !st.Alive {
-				return nil, errors.Join(errIndeterminateCustody, err)
+			if err != nil {
+				return nil, err
+			}
+			if !st.Alive {
+				return nil, errIndeterminateCustody
 			}
 		}
 		out[b.resourceSID] = true

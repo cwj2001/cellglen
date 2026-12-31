@@ -118,7 +118,11 @@ func (f *Firecracker) RecoverNativeRuns(ctx context.Context, evidence func(conte
 			// A witness authenticates the launch operation, never the current
 			// slot occupant. Fence contradictions before consulting disposition
 			// or permitting normal witness adoption (including on reboot).
-			if !f.verifiedAliasStatus(ctx, o, r, inventoryStatus(entry)) {
+			verified, err := f.verifiedAliasStatus(ctx, o, r, inventoryStatus(entry))
+			if err != nil {
+				return nil, err
+			}
+			if !verified {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
@@ -156,7 +160,11 @@ func (f *Firecracker) RecoverNativeRuns(ctx context.Context, evidence func(conte
 			}
 		case nativeRewinding:
 			protected[sid] = true
-			if f.verifiedReplacement(ctx, o, r, entry) {
+			verified, err := f.verifiedReplacement(ctx, o, r, entry)
+			if err != nil {
+				return nil, err
+			}
+			if verified {
 				if err := n.transitionNative(ctx, o, nativeClaimed, nil); err != nil {
 					return nil, err
 				}
@@ -184,29 +192,48 @@ func liveNativeExecution(entry firecracker.ListEntry) bool {
 	return entry.Alive && entry.ExecutionStarted && entry.StandbyState == ""
 }
 
-func (f *Firecracker) verifiedReplacement(ctx context.Context, o nativeOwner, r recoveryResident, entry firecracker.ListEntry) bool {
+func (f *Firecracker) verifiedReplacement(ctx context.Context, o nativeOwner, r recoveryResident, entry firecracker.ListEntry) (bool, error) {
 	registered := r.phase == "native-starting" && r.reason == startupCustodyPendingReason || r.phase == "resident" && r.reason == ""
-	return registered && liveNativeExecution(entry) && f.verifiedLiveNative(ctx, o, r, inventoryStatus(entry))
+	if !registered || !liveNativeExecution(entry) {
+		return false, nil
+	}
+	return f.verifiedLiveNative(ctx, o, r, inventoryStatus(entry))
 }
 
 func (f *Firecracker) reapNativeOwner(ctx context.Context, o nativeOwner, r recoveryResident, entry firecracker.ListEntry) error {
 	n, sid := f.w.resources, o.sid()
 	if entry.ID != "" {
 		network, err := f.readNetwork(sid)
-		if err != nil && !errors.Is(err, os.ErrNotExist) || err == nil && (network.Index != entry.Slot || network.Vsock != (entry.Namespace == "")) ||
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			if nativeObservationError(err) != nil {
+				return err
+			}
+			return f.retainRecoveryFence(ctx, o, r)
+		}
+		if err == nil && (network.Index != entry.Slot || network.Vsock != (entry.Namespace == "")) ||
 			(entry.Alive || r.birth.PID != 0 && entry.Run.PID != 0) && !r.matches(entry.Run) {
 			return f.retainRecoveryFence(ctx, o, r)
 		}
 	}
-	if !entry.Alive && r.birth.PID != 0 && acceptedRunState(r.birth) != "run-ended" {
-		return f.retainRecoveryFence(ctx, o, r)
+	if !entry.Alive && r.birth.PID != 0 {
+		state, err := acceptedRunStateDetail(r.birth)
+		if err != nil {
+			return err
+		}
+		if state != "run-ended" {
+			return f.retainRecoveryFence(ctx, o, r)
+		}
 	}
 	var err error
 	i := core.Instance{ID: sid}
 	if n.NativeCustodyUnknown(sid) || n.RebootRetiredUnknownCustody(sid) {
 		err = f.RemoveFenced(ctx, i)
 	} else {
-		err = f.Remove(ctx, i)
+		var dispatched bool
+		dispatched, err = f.removeVM(ctx, i, nil)
+		if !dispatched && !IsIndeterminateCustody(err) {
+			return err
+		}
 	}
 	if err == nil {
 		return nil

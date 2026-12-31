@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 
@@ -14,25 +15,50 @@ func inventoryStatus(e firecracker.ListEntry) firecracker.Status {
 	return firecracker.Status{Run: e.Run, Slot: e.Slot, Alive: e.Alive, AirGapped: e.Slot != 0 && e.Namespace == "", UFFD: e.UFFD, Pager: e.Pager}
 }
 
-func (f *Firecracker) matchesNativeSlot(o nativeOwner, st firecracker.Status) bool {
+// A failed observation stops the operation, but only an observed mismatch
+// (false, nil) can authorize a custody fence. Keep read errors retryable by
+// default, including errors from nested process and receipt validators.
+type nativeProofMismatch string
+
+func (m nativeProofMismatch) Error() string { return string(m) }
+
+func nativeObservationError(err error) error {
+	if _, mismatch := errors.AsType[nativeProofMismatch](err); mismatch || errors.Is(err, errNativeProcessExited) {
+		return nil
+	}
+	return err
+}
+
+func (f *Firecracker) matchesNativeSlot(o nativeOwner, st firecracker.Status) (bool, error) {
 	network, err := f.readNetwork(o.sid())
-	if err != nil || network.Index != st.Slot || network.Vsock != st.AirGapped {
-		return false
+	if errors.Is(err, os.ErrNotExist) {
+		// A previous removal may have unlinked the record before its final
+		// barrier. A networked slot still needs its original net-down record.
+		return !st.Alive && st.AirGapped && o.State == nativeRetiring, nil
+	}
+	if err != nil {
+		return false, nativeObservationError(err)
+	}
+	if network.Index != st.Slot || network.Vsock != st.AirGapped {
+		return false, nil
 	}
 	f.netMu.RLock()
 	cached, owner := f.netByID[o.NativeID], f.netUsed[st.Slot]
 	f.netMu.RUnlock()
-	return (cached == 0 || cached == st.Slot) && (owner == "" || owner == o.NativeID)
+	return (cached == 0 || cached == st.Slot) && (owner == "" || owner == o.NativeID), nil
 }
 
 // Use the same proof for an inventory entry and a targeted status reply. The
 // helper authenticates slot and process birth, while the resource reader checks
 // UID, executable and (if enrolled) membership in the original pinned group.
-func (f *Firecracker) verifiedLiveNative(ctx context.Context, o nativeOwner, r recoveryResident, st firecracker.Status) bool {
+func (f *Firecracker) verifiedLiveNative(ctx context.Context, o nativeOwner, r recoveryResident, st firecracker.Status) (bool, error) {
 	n := f.w.resources
 	if !st.Alive || !r.matches(st.Run) || r.phase == "reserved" || r.exe.inode == 0 ||
-		n.NativeCustodyUnknown(o.sid()) || n.RebootRetiredUnknownCustody(o.sid()) || !f.matchesNativeSlot(o, st) {
-		return false
+		n.NativeCustodyUnknown(o.sid()) || n.RebootRetiredUnknownCustody(o.sid()) {
+		return false, nil
+	}
+	if ok, err := f.matchesNativeSlot(o, st); err != nil || !ok {
+		return false, err
 	}
 	var group *RuntimeCPURun
 	if n.runtimeCPU != nil {
@@ -40,37 +66,42 @@ func (f *Firecracker) verifiedLiveNative(ctx context.Context, o nativeOwner, r r
 		group = n.runtimeCPU.runs[o.sid()]
 		n.mu.Unlock()
 		record, err := n.readRuntimeCPURunContext(ctx, o.sid())
-		if err != nil || group == nil || record.state != "configured" || group.Receipt() != record.receipt {
-			return false
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, nativeObservationError(err)
+		}
+		if group == nil || record.state != "configured" || group.Receipt() != record.receipt {
+			return false, nil
 		}
 	}
 	exe, err := n.verifyNativeBirth(r.birth, f.w.config.Firecracker, group)
-	return err == nil && exe == r.exe
+	if err != nil {
+		return false, nativeObservationError(err)
+	}
+	return exe == r.exe, nil
 }
 
 // A stopped source can legitimately leave a dead slot across a rewind. It
 // cannot explain a different registered birth or a still-live accepted PID.
-func (f *Firecracker) verifiedStoppedAlias(o nativeOwner, r recoveryResident, st firecracker.Status) bool {
-	if r.birth.PID != 0 && acceptedRunState(r.birth) != "run-ended" {
-		return false
+func (f *Firecracker) verifiedStoppedAlias(o nativeOwner, r recoveryResident, st firecracker.Status) (bool, error) {
+	if r.birth.PID != 0 {
+		if state, err := acceptedRunStateDetail(r.birth); state != "run-ended" {
+			return false, err
+		}
 	}
 	if st.Slot == 0 {
-		return st == (firecracker.Status{})
+		return st == (firecracker.Status{}), nil
 	}
 	if st.Slot < 1 || st.Slot > 32767 || st.Run.PID < 0 || st.Run.PID == 1 || (st.Run.PID == 0) != (st.Run.StartTicks == 0) ||
 		r.birth.PID != 0 && !r.matches(st.Run) {
-		return false
+		return false, nil
 	}
-	if f.matchesNativeSlot(o, st) {
-		return true
-	}
-	// A previous removal can have unlinked the record before its final
-	// barrier. A networked slot still needs its original net-down record.
-	_, err := os.Lstat(f.netPathByNativeID(o.NativeID))
-	return st.AirGapped && o.State == nativeRetiring && errors.Is(err, os.ErrNotExist)
+	return f.matchesNativeSlot(o, st)
 }
 
-func (f *Firecracker) verifiedAliasStatus(ctx context.Context, o nativeOwner, r recoveryResident, st firecracker.Status) bool {
+func (f *Firecracker) verifiedAliasStatus(ctx context.Context, o nativeOwner, r recoveryResident, st firecracker.Status) (bool, error) {
 	if st.Alive {
 		return f.verifiedLiveNative(ctx, o, r, st)
 	}
@@ -105,7 +136,11 @@ func (f *Firecracker) fenceObservedAlias(ctx context.Context, o nativeOwner, r r
 	if st.Run != observed.Run || st.Slot != observed.Slot || st.Alive != observed.Alive || st.AirGapped != observed.AirGapped {
 		return errNativeObservationChanged
 	}
-	if f.verifiedAliasStatus(ctx, o, current, st) {
+	verified, err := f.verifiedAliasStatus(ctx, o, current, st)
+	if err != nil {
+		return err
+	}
+	if verified {
 		return errNativeObservationChanged
 	}
 	if err := ctx.Err(); err != nil {
@@ -163,7 +198,10 @@ func (f *Firecracker) aliasStatus(ctx context.Context, b runBinding, retained *f
 	if err != nil {
 		return firecracker.Status{}, r, err
 	}
-	verified := f.verifiedAliasStatus(ctx, o, r, st)
+	verified, err := f.verifiedAliasStatus(ctx, o, r, st)
+	if err != nil {
+		return firecracker.Status{}, r, err
+	}
 	if err := ctx.Err(); err != nil {
 		return firecracker.Status{}, r, err
 	}
