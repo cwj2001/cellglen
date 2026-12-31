@@ -1,0 +1,33 @@
+internal/nodeagent/standby_claim.go
+  s_7327e041682dbd::t_ee86952632f84c 31,34-36,39-46,49,67-69,75
+internal/nodeagent/standby_eviction_test.go
+  s_7327e041682dbd::t_7af99c4bc80805 6,214-238,240-250,252-254,262,265-266,269,273-275,278-283,287-309,312-315,317,326-337,339-361,372-467
+internal/nodeagent/standby_pool.go
+  s_7327e041682dbd::t_bf8b1aecd9e279 21
+internal/nodeagent/standby_pool_test.go
+  s_7327e041682dbd::t_045bcc58c68081 7,10,25-26,38-39,41,73-77,148,150-153,173-226,236-241,246,259,265-269,274-282,287-288,290-292,294-295,297-304,306
+internal/worker/fc_standby.go
+  s_7327e041682dbd::t_911215f5b1edf0 5,266-268,271-277,343-346,395
+internal/worker/native_takeover.go
+  s_7327e041682dbd::t_6957b83c2a1405 49-55,58,60-61,63-64,76,78,100-102,113-116,118,120-168,212,221-223,225,230,288-297,303,306,308-309,312,314,316-318,322,324-327,330,332-334,338,346,349,415,476
+internal/worker/native_takeover_linux_test.go
+  s_7327e041682dbd::t_2b45362396a4c8 111,113-114,118-129,131-141,143-146,148-157,162,164,171,183,201,217,231,396
+internal/worker/resources.go
+  s_7327e041682dbd::t_4e8096b5d8719f 1885
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "024f1c144fced758b8cef6e549efa876da700708",
+  "prompts": {},
+  "sessions": {
+    "s_7327e041682dbd": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "31490a07-4804-4184-bcdc-4fed27b66d1d",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
