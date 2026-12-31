@@ -1,0 +1,19 @@
+docs/operations/console.md
+  s_261dd8967ad929::t_220a95f7e7fb9a 3,9-10,12-14,20,25,33-93,96-98
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "88891173b7c92c1920179bad7730779c4e232328",
+  "prompts": {},
+  "sessions": {
+    "s_261dd8967ad929": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0338415a-ac51-44e8-9d27-04477dac9c4f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
