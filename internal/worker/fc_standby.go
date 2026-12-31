@@ -23,6 +23,7 @@ type Standby struct {
 	Geometry                               StandbyGeometry
 	Birth                                  RunIdentity
 	Slot                                   int
+	preparedBy                             *Firecracker
 	retireFill                             *StartupClaim
 }
 
@@ -110,7 +111,7 @@ func (f *Firecracker) PrepareStandby(ctx context.Context, nativeID, templateID, 
 	if err != nil {
 		return nil, err
 	}
-	standby := Standby{NativeID: nativeID, TemplateID: templateID, TemplateIdentity: identity,
+	standby := Standby{NativeID: nativeID, TemplateID: templateID, TemplateIdentity: identity, preparedBy: f,
 		Geometry: StandbyGeometry{VCPUs: m.VCPUs, MemoryBytes: int64(m.MemMiB) << 20}}
 	if n.DiskQuotaEnabled() {
 		standby.Geometry.DiskBytes = SandboxDiskDemand(m.DiskSizeMB)
@@ -269,12 +270,14 @@ func (f *Firecracker) ProvisionStandby(ctx context.Context, i core.Instance, s c
 }
 
 func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s core.Storage, standby *Standby, reservation *StandbyReservation, commit func(*sql.Tx) error) (result core.LifecycleResult, err error) {
-	if standby == nil || standby.retireFill != nil || !standbyIDPattern.MatchString(standby.NativeID) || standby.Birth.PID <= 1 || standby.Birth.StartTicks == 0 ||
-		reservation != nil && (reservation.lease.node != f.w.resources || reservation.from.Home != f.w.config.Home ||
-			reservation.from.NativeID != standby.NativeID || reservation.to.LogicalSID != i.ID || reservation.birth != standby.Birth || reservation.geometry != standby.Geometry) {
-		if reservation != nil {
-			reservation.Release()
-		}
+	mismatch := false
+	if reservation != nil {
+		// Only the original engine and receipt may retire a bad handoff.
+		mismatch = standby == nil || *standby != reservation.standby || reservation.to.LogicalSID != i.ID ||
+			reservation.lease.node != f.w.resources || reservation.from.Home != f.w.config.Home ||
+			reservation.standby.preparedBy != nil && reservation.standby.preparedBy != f
+		standby = &reservation.standby
+	} else if standby == nil || standby.retireFill != nil || !standbyIDPattern.MatchString(standby.NativeID) || standby.Birth.PID <= 1 || standby.Birth.StartTicks == 0 {
 		return result, &StartupError{cause: errNativeBinding, stage: "validation", cleanupComplete: true}
 	}
 	driver, supported := f.driver.(fcStandbyDriver)
@@ -287,11 +290,19 @@ func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s c
 		span = phasetrace.StartFromContext(ctx, phasetrace.CategoryCreate, name)
 	}
 	var claim *TakeoverClaim
-	var attempted, resumed, rejected, finishing bool
+	var attempted, resumed, rejected, finishing, ready bool
 	defer func() {
 		span.End()
-		if err == nil {
+		if ready {
 			return
+		}
+		if err == nil {
+			// Unwinding a panic is not a successful activation. Only a
+			// refunded, unfenced source can still undergo ordinary retirement.
+			err = errIndeterminateCustody
+			if claim == nil && n.OwnsAnonymousStandby(standby.NativeID) && !n.NativeCustodyUnknown(standby.NativeID) {
+				attempted = false
+			}
 		}
 		result = core.LifecycleResult{}
 		cleanup, stop := f.w.operation(context.WithoutCancel(ctx))
@@ -347,7 +358,11 @@ func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s c
 				// Logical custody never changed, even if guarded reproof
 				// must retry or fence the anonymous birth.
 				complete = true
-				retireErr := f.retireStandby(cleanup, core.Instance{ID: standby.NativeID}, *standby, run, nativeStandby, true, nil)
+				owner := f
+				if reservation != nil && reservation.standby.preparedBy != nil {
+					owner = reservation.standby.preparedBy
+				}
+				retireErr := owner.RetireStandby(cleanup, standby)
 				if retireErr == nil {
 					err = errors.Join(ErrStandbyNotTransferred, err)
 				} else {
@@ -364,6 +379,9 @@ func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s c
 		err = &StartupError{cause: err, stage: stage, cleanupComplete: complete, nativeStarted: owned, indeterminateCustody: uncertain}
 	}()
 
+	if mismatch {
+		return result, errNativeBinding
+	}
 	tpl, registered := f.pinTemplate(i.TemplateID)
 	defer f.releaseTemplate(tpl.cache)
 	mode, err := f.instanceBootMode(i, tpl, registered)
@@ -416,6 +434,7 @@ func (f *Firecracker) provisionStandby(ctx context.Context, i core.Instance, s c
 	}
 	finishing = true
 	err = claim.Finish(true, true)
+	ready = err == nil
 	return result, err
 }
 

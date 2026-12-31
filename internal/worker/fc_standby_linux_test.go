@@ -291,12 +291,111 @@ func TestProvisionStandbyRefundsReservationBeforeRetiringInvalidOrigin(t *testin
 		t.Fatalf("invalid origin did not retire the exact untransferred birth: %v", err)
 	}
 	assertStandbyRetired(t, f, d, vm)
+	assertStandbyLeaseReleased(t, x)
+}
+
+func assertStandbyLeaseReleased(t *testing.T, x *StandbyReservation) {
+	t.Helper()
+	if !x.lease.opMu.TryLock() {
+		t.Fatal("standby operation lock stranded")
+	}
+	x.lease.opMu.Unlock()
 	joined := make(chan struct{})
-	go func() { n.inflight.Wait(); close(joined) }()
+	go func() { x.lease.node.inflight.Wait(); close(joined) }()
 	select {
 	case <-joined:
 	case <-time.After(time.Second):
 		t.Fatal("aborted reservation retained the resource shutdown reference")
+	}
+}
+
+func TestProvisionStandbyMismatchRetiresReservedBirth(t *testing.T) {
+	f, d, i, tpl := standbyEngineFixture(t, "")
+	vm := mustPrepareStandby(t, f, tpl)
+	original := *vm
+	x := mustReserveStandby(t, f, vm, i.ID)
+	// Mutate the handoff itself; keeping a pointer rather than an independent
+	// receipt would now aim cleanup at the wrong slot and process.
+	vm.Slot++
+	vm.Birth.StartTicks++
+	_, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, vm, x)
+	if !errors.Is(err, errNativeBinding) || !errors.Is(err, ErrStandbyNotTransferred) ||
+		errors.Is(err, ErrStandbyRejected) || d.resumes != 0 || d.stops != 1 || d.cleans != 1 {
+		t.Fatalf("mismatched handoff did not retire the reserved birth: %v", err)
+	}
+	assertStandbyLeaseReleased(t, x)
+	assertStandbyRetired(t, f, d, &original)
+}
+
+func TestProvisionStandbyWrongEngineRetiresOnlyOriginal(t *testing.T) {
+	owner, original, i, tpl := standbyEngineFixture(t, "")
+	other, unrelated, _, otherTpl := standbyEngineFixture(t, "")
+	vm := mustPrepareStandby(t, owner, tpl)
+	otherVM := mustPrepareStandby(t, other, otherTpl)
+	x := mustReserveStandby(t, owner, vm, i.ID)
+	_, err := other.ProvisionStandby(t.Context(), i, core.Storage{}, otherVM, x)
+	if !errors.Is(err, ErrStandbyNotTransferred) || unrelated.stops+unrelated.cleans+unrelated.resumes != 0 {
+		t.Fatalf("wrong authority handled the reserved birth: %v", err)
+	}
+	assertStandbyRetired(t, owner, original, vm)
+	assertNativeState(t, other.w.resources, "", nativeStandby)
+	fcMust(t, other.RetireStandby(t.Context(), otherVM))
+}
+
+func TestProvisionStandbyPanicReleasesLease(t *testing.T) {
+	for _, phase := range []string{"authentication", "commit", "resume"} {
+		t.Run(phase, func(t *testing.T) {
+			f, d, i, tpl := standbyEngineFixture(t, "")
+			n := f.w.resources
+			vm := mustPrepareStandby(t, f, tpl)
+			x := mustReserveStandby(t, f, vm, i.ID)
+			fault := errors.New("interrupted " + phase)
+			commit := (*sql.Tx).Commit
+			switch phase {
+			case "authentication":
+				d.statusError = func(id string, _ firecracker.Status) error {
+					if id == i.ID {
+						panic(fault)
+					}
+					return nil
+				}
+			case "commit":
+				commit = func(tx *sql.Tx) error {
+					fcMust(t, tx.Commit())
+					panic(fault)
+				}
+			case "resume":
+				d.claim = func() error { panic(fault) }
+			}
+			func() {
+				defer func() {
+					if got := recover(); got != fault {
+						t.Fatalf("did not propagate the original panic: %v", got)
+					}
+				}()
+				_, _ = f.provisionStandby(t.Context(), i, core.Storage{}, vm, x, commit)
+			}()
+			assertStandbyLeaseReleased(t, x)
+			x.Release()
+			switch phase {
+			case "authentication":
+				if n.cpu != 0 || n.pending != 0 || len(n.startingIdentities)+len(n.claims) != 0 || d.resumes != 0 {
+					t.Fatalf("pre-commit panic leaked a grant: %+v", n.Status())
+				}
+				assertStandbyRetired(t, f, d, vm)
+			case "commit":
+				if !n.NativeCustodyUnknown(vm.NativeID) || !n.NativeCustodyUnknown(i.ID) ||
+					n.claims[vm.NativeID] != x.lease || n.claims[i.ID] != x.lease ||
+					!errors.Is(n.ledgerErr, errLedgerCommitUnproven) || d.resumes+d.stops+d.cleans != 0 {
+					t.Fatal("unacknowledged commit lost an exclusion or dispatched a native effect")
+				}
+			case "resume":
+				if !n.NativeCustodyUnknown(i.ID) || n.NativeCustodyUnknown(vm.NativeID) ||
+					d.resumes != 1 || d.stops+d.cleans != 0 || n.cpu != 0 || n.activeClaims != 0 {
+					t.Fatal("uncertain resume was not fenced under logical custody")
+				}
+			}
+		})
 	}
 }
 

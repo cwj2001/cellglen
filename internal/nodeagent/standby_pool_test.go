@@ -341,6 +341,36 @@ func TestStandbyEligibility(t *testing.T) {
 	}
 }
 
+func TestStandbyHandoffPanicReleasesReservation(t *testing.T) {
+	h, e, _ := standbyHarness(t)
+	p := manualStandbyPool(t, h, e)
+	p.agent.standbyPool = p
+	if !p.fill(t.Context()) {
+		t.Fatal("standby not prepared")
+	}
+	vm := <-e.prepared
+	i := core.Instance{ID: "handoff", StorageMode: "none", TemplateID: vm.TemplateID,
+		CPUCount: 1, MemoryMB: 64, DiskSizeMB: 256, Ports: []core.PortMapping{{GuestPort: core.EnvdPort}}}
+	fault := errors.New("handoff interrupted")
+	e.onClaim = func(context.Context) { panic(fault) }
+	func() {
+		defer func() {
+			if got := recover(); got != fault {
+				t.Fatalf("unexpected panic: %v", got)
+			}
+		}()
+		_, _ = p.agent.provision(t.Context(), i, core.Storage{}, &CreateRequest{}, vm.TemplateIdentity)
+	}()
+	if h.resources.Status().ClaimedCPU != 0 || p.hasCandidate(vm.TemplateID, vm.TemplateIdentity) || e.cold.Load() != 0 {
+		t.Fatal("panic leaked the startup grant or replayed the birth")
+	}
+	p.pause()
+	mustOK(t, p.drain(t.Context()))
+	if len(e.retired) != 1 || <-e.retired != vm.NativeID {
+		t.Fatal("panic left the claiming birth outside guarded retirement")
+	}
+}
+
 func TestStandbyAdmittedCreateConsumption(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

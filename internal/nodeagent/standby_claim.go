@@ -71,9 +71,21 @@ func (a *Agent) provision(ctx context.Context, i core.Instance, storage core.Sto
 	if e == nil {
 		return a.engine.Provision(ctx, i, storage)
 	}
+	// A panic must not leave the pool waiting on a claiming entry. Release
+	// the grant first; the worker may already have retired or fenced the run.
+	returned := false
+	defer func() {
+		if !returned {
+			p.mu.Lock()
+			p.finishLocked(e, worker.ErrStandbyRetirementRetry)
+			p.mu.Unlock()
+		}
+	}()
+	defer reservation.Release()
 	span := phasetrace.StartFromContext(ctx, phasetrace.CategoryCreate, "standby_claim")
 	result, err := p.engine.ProvisionStandby(ctx, i, storage, e.vm, reservation)
 	span.End()
+	returned = true
 	stage := claimSuccess
 	switch {
 	case worker.IsIndeterminateCustody(err):

@@ -146,10 +146,6 @@ func TestStandbyReservationRetainsReadyOnRefusal(t *testing.T) {
 		t.Fatal("healthy standby unavailable after contention cleared")
 	}
 	defer x.Release()
-	if err := n.markNativeCustodyUnknown(vm.NativeID, errors.New("concurrent observation")); !IsIndeterminateCustody(err) ||
-		n.NativeCustodyUnknown(vm.NativeID) || n.NativeCustodyUnknown(testLogicalSID) {
-		t.Fatal("tentative transfer allowed a custody mutation")
-	}
 	// A cold spillover queues after the pop. Re-running admission here
 	// would reject the reserved transfer and strand the FIFO head.
 	head, _ := queueStandbyTestForeground(t, n, f.w.config.Home, "spillover", 4000, 64<<20, 64<<20, 4)
@@ -162,6 +158,73 @@ func TestStandbyReservationRetainsReadyOnRefusal(t *testing.T) {
 	requireStandbyWaiting(t, head)
 	fcMust(t, take.Finish(true, true))
 	fcMust(t, requireStandbyGranted(t, head).Finish(false, false))
+}
+
+func TestStandbyReservationLatchesCustodyLoss(t *testing.T) {
+	for _, phase := range []string{"pending", "release", "authentication", "rollback", "commit"} {
+		t.Run(phase, func(t *testing.T) {
+			f, d, i, tpl := standbyEngineWithPolicy(t, "", MeasuredHeadroom)
+			n := f.w.resources
+			vm := mustPrepareStandby(t, f, tpl)
+			x := mustReserveStandby(t, f, vm, i.ID)
+			loss := errors.New("lost registered birth")
+			var notified string
+			n.SetCustodyNotifier(func(id string) { notified = id })
+			lose := func(id string) {
+				t.Helper()
+				err := n.markNativeCustodyUnknown(id, loss)
+				if !IsIndeterminateCustody(err) || !errors.Is(err, loss) || notified != "" ||
+					n.NativeCustodyUnknown(vm.NativeID) || n.NativeCustodyUnknown(i.ID) {
+					t.Fatalf("tentative transfer guessed an owner: %v, notification=%q", err, notified)
+				}
+			}
+			if phase == "pending" || phase == "release" {
+				lose(vm.NativeID)
+			}
+			if phase == "authentication" {
+				d.statusError = func(id string, _ firecracker.Status) error {
+					if id == i.ID {
+						lose(id)
+					}
+					return nil
+				}
+			}
+			commit := func(tx *sql.Tx) error {
+				switch phase {
+				case "rollback":
+					lose(i.ID)
+					fcMust(t, tx.Rollback())
+					return sql.ErrTxDone
+				case "commit":
+					lose(vm.NativeID)
+					return tx.Commit()
+				default:
+					t.Fatal("custody loss did not prevent transfer")
+					return nil
+				}
+			}
+			if phase == "release" {
+				x.Release()
+			} else {
+				_, err := f.provisionStandby(t.Context(), i, core.Storage{}, vm, x, commit)
+				if !errors.Is(err, loss) || IsIndeterminateCustody(err) != (phase == "commit") ||
+					errors.Is(err, ErrStandbyRejected) || errors.Is(err, ErrStandbyNotTransferred) {
+					t.Fatalf("wrong logical disposition: %v", err)
+				}
+			}
+			owner, other := vm.NativeID, i.ID
+			if phase == "commit" {
+				owner, other = i.ID, vm.NativeID
+			}
+			if notified != owner || !n.NativeCustodyUnknown(owner) || n.NativeCustodyUnknown(other) ||
+				d.resumes+d.stops+d.cleans+d.kills != 0 || n.committed != vm.Geometry.MemoryBytes ||
+				n.activeClaims != 0 || n.cpu != 0 || n.pending != 0 || len(n.claims)+len(n.startingIdentities) != 0 {
+				t.Fatalf("loss did not fence only %q: notification=%q, status=%+v", owner, notified, n.Status())
+			}
+			requireLedgerResident(t, n, owner, "unknown", vm.Geometry.MemoryBytes, startupCustodyUnknownReason)
+			requireLedgerResident(t, n, other, "", 0, "")
+		})
+	}
 }
 
 func TestProvisionStandbyRollbackRetriesRejectedRetirementWrite(t *testing.T) {

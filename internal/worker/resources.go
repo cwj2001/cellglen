@@ -1488,6 +1488,11 @@ func (n *NodeResources) markNativeCustodyUnknown(sid string, cause error) error 
 			sid = o.LogicalSID
 		}
 		if c.transferring {
+			// The same claim excludes both IDs. Preserve the first loss;
+			// only the transfer's WAL outcome can identify whom to fence.
+			if c.native.State == nativeClaiming && c.transferCustodyLost == nil {
+				c.transferCustodyLost = errors.Join(errIndeterminateCustody, cause)
+			}
 			n.mu.Unlock()
 			return errors.Join(cause, errIndeterminateCustody)
 		}
@@ -1881,8 +1886,9 @@ type StartupClaim struct {
 	newReservation                  bool
 	previous                        residentReservation
 	native                          nativeOwner
-	transferring                    bool // native admission or transfer has not handed off custody
-	takeoverPending                 bool // opMu: one consumer may claim or refund the reserved transfer
+	transferring                    bool  // native admission or transfer has not handed off custody
+	takeoverPending                 bool  // opMu: one consumer may claim or refund the reserved transfer
+	transferCustodyLost             error // latched under opMu and node.mu until ownership is resolved
 	retryOwned, retryReady          bool
 	nativeIntent                    bool
 	finished                        bool
