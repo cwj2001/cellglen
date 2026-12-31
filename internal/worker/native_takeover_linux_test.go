@@ -5,6 +5,7 @@ package worker
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"math"
 	"os"
@@ -128,6 +129,78 @@ func TestStandbyPrecheckRetainsReadyOnInsufficientCPU(t *testing.T) {
 		t.Fatal("transferred native birth still counts as anonymous")
 	}
 	fcMust(t, take.Finish(true, true))
+}
+
+func TestProvisionStandbyDestinationRemovalGuardRetiresOnlySource(t *testing.T) {
+	f, d, i, tpl := standbyEngineFixture(t, "")
+	standby := mustPrepareStandby(t, f, tpl)
+	n := f.w.resources
+	if !n.PublishStandby(standby.NativeID, standby.Geometry) || !n.TryPopStandby(standby.NativeID) {
+		t.Fatal("failed to pop ready standby")
+	}
+	fcMust(t, n.beginResidentRemoval(i.ID, f.w.config.Home, true))
+	defer n.endResidentRemoval(i.ID)
+	n.mu.Lock()
+	guard := n.removing[i.ID]
+	n.mu.Unlock()
+
+	_, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby)
+	startup, ok := errors.AsType[*StartupError](err)
+	if !ok || !startup.CleanupComplete() || startup.NativeStarted() || IsIndeterminateCustody(err) ||
+		!errors.Is(err, ErrStandbyNotTransferred) || errors.Is(err, ErrStandbyRejected) || errors.Is(err, ErrStandbyRetirementRetry) {
+		t.Fatalf("destination guard did not produce clean pre-transfer refusal: %v", err)
+	}
+	n.mu.Lock()
+	guardAfter, claimAfter := n.removing[i.ID], n.claims[i.ID]
+	n.mu.Unlock()
+	if guardAfter != guard || claimAfter != nil || n.NativeCustodyUnknown(i.ID) ||
+		d.resumes != 0 || d.stops != 1 || d.cleans != 1 || d.kills != 0 {
+		t.Fatalf("destination was disturbed or source was not exactly retired: %v", err)
+	}
+	assertStandbyRetired(t, f, d, standby)
+}
+
+func TestProvisionStandbyRollbackRetriesRejectedRetirementWrite(t *testing.T) {
+	f, d, i, tpl := standbyEngineFixture(t, "")
+	standby := mustPrepareStandby(t, f, tpl)
+	n := f.w.resources
+	if !n.PublishStandby(standby.NativeID, standby.Geometry) || !n.TryPopStandby(standby.NativeID) {
+		t.Fatal("failed to pop ready standby")
+	}
+	var unlock func()
+	interruptNativeLedgerAck(t, n, func(_ driver.Conn, tx driver.Tx) error {
+		fcMust(t, tx.Rollback())
+		// The independent WAL reader can prove rollback. The writer cannot
+		// persist nativeRetiring until this second transaction releases it.
+		unlock = runtimeCPULockLedger(t, n, "immediate")
+		return sql.ErrTxDone
+	})
+	_, err := n.db.Exec("PRAGMA busy_timeout=0")
+	fcMust(t, err)
+
+	_, err = f.ProvisionStandby(t.Context(), i, core.Storage{}, standby)
+	startup, ok := errors.AsType[*StartupError](err)
+	failure, classified := errors.AsType[*standbyTransferFailure](err)
+	n.mu.Lock()
+	writeErr := n.ledgerErr
+	n.mu.Unlock()
+	if !ok || !startup.CleanupComplete() || startup.NativeStarted() || IsIndeterminateCustody(err) ||
+		!classified || failure.disposition != transferRolledBack || !errors.Is(err, sql.ErrTxDone) ||
+		!errors.Is(err, ErrStandbyRetirementRetry) || !isSQLiteContentionError(writeErr) ||
+		errors.Is(err, ErrStandbyNotTransferred) || errors.Is(err, ErrStandbyRejected) || d.resumes != 0 || n.NativeCustodyUnknown(i.ID) {
+		t.Fatalf("rejected retirement did not retain an anonymous-only continuation: %v", err)
+	}
+	assertStandbyRetirementPending(t, f, d, standby, nativeStandby)
+	unlock()
+	n.observeSample()
+
+	// Even after contention clears, the rolled-back standby is retirement-only.
+	take, err := f.ClaimStandby(t.Context(), standby.NativeID, i.ID, standby.Geometry, standby.Birth)
+	if take != nil || !errors.Is(err, errNativeBinding) || n.PublishStandby(standby.NativeID, standby.Geometry) || n.TryPopStandby(standby.NativeID) {
+		t.Fatalf("pending retirement became claimable: %v", err)
+	}
+	fcMust(t, f.RetireStandby(t.Context(), standby))
+	assertStandbyRetired(t, f, d, standby)
 }
 
 func TestStandbyRollbackReauthenticatesLiveBirth(t *testing.T) {
@@ -420,8 +493,9 @@ func TestClaimStandbyRejectsConflictingCustody(t *testing.T) {
 				f.retiringNet = map[string]int{testStandbyID: fcFencedSlot}
 			}
 			fcMust(t, err)
-			if take, err := f.ClaimStandby(t.Context(), testStandbyID, testLogicalSID, g, birth); err == nil || take != nil || d.kills != 0 {
-				t.Fatalf("conflict authorized mutation: %v", err)
+			take, err := f.ClaimStandby(t.Context(), testStandbyID, testLogicalSID, g, birth)
+			if failure, ok := errors.AsType[*standbyTransferFailure](err); !ok || failure.disposition != transferNotAttempted || take != nil || d.kills != 0 {
+				t.Fatalf("conflict was not a pre-transfer refusal: %v", err)
 			}
 			assertNativeState(t, n, "", nativeStandby)
 			if !n.knownResidents[testStandbyID] || n.claims[testStandbyID] != nil {

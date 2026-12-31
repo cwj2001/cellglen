@@ -104,11 +104,7 @@ func (a *Agent) newDemoter(cfg *TieredDemoterConfig) (*TieredDemoter, error) {
 	if c.Now == nil {
 		c.Now = a.wallTime
 	}
-	var reclaim func(context.Context) (bool, error)
-	if a.standbyPool != nil {
-		reclaim = func(ctx context.Context) (bool, error) { return a.standbyPool.EvictFor(ctx, evictDemotion) }
-	}
-	return newTieredDemoter(c, a, reclaim)
+	return newTieredDemoter(c, a, a.standbyPool.pressureReclaimer(evictDemotion))
 }
 
 func utilization(used, total int64) float64 {
@@ -143,6 +139,7 @@ func (a *Agent) PressureSnapshot(ctx context.Context) (NodePressureSnapshot, err
 	// A failed PSI read may return the previous decision. Keep its I/O
 	// gate for dwell, but don't use it to trigger pressure demotion.
 	s.pressureInvalid = capacity.Stale || capacity.Availability != "available" || s.PSI.Supported && !psi.Supported
+	s.observedAt = capacity.ObservedAt
 	s.RAMUtilization = utilization(capacity.MemoryPoolBytes-capacity.AvailableMemoryBytes, capacity.MemoryPoolBytes)
 	s.ActiveVMSlotsUtilization = utilization(resident, int64(limit))
 	if disk := capacity.Disk; disk != nil {

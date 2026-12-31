@@ -115,7 +115,7 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 	x.to.LogicalSID = sandboxID
 	if !x.to.valid(n.identity) || g.MemoryBytes <= 0 || birth.PID <= 1 || birth.StartTicks == 0 ||
 		g.GuestInodes < 0 || n.cfg.Disk == nil && g.GuestInodes != 0 {
-		return nil, errNativeBinding
+		return nil, &standbyTransferFailure{errNativeBinding, transferNotAttempted}
 	}
 	c := &StartupClaim{node: n, trace: phasetrace.FromContext(ctx), sid: sandboxID, native: x.to,
 		vcpus: g.VCPUs, cpu: n.StartupCPUDemand(g.VCPUs), declaredMemory: g.MemoryBytes, nativeIntent: true, transferring: true}
@@ -124,7 +124,7 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 	c.opMu.Lock()
 	if err := x.reserve(ctx); err != nil {
 		c.opMu.Unlock()
-		return nil, err
+		return nil, &standbyTransferFailure{err, transferNotAttempted}
 	}
 	defer n.inflight.Done()
 
@@ -158,9 +158,11 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 		err = ctx.Err()
 	}
 	var retireErr error
+	var retireRetry bool
 	if attempted && !committed {
 		// A second caller must not take the original while cleanup starts.
 		retireErr = n.transitionNative(context.Background(), o, nativeRetiring, nil)
+		retireRetry = retryableRetirementTransition(retireErr)
 	}
 	// Resolve the WAL outcome before giving either ID back. An interrupted
 	// transfer must never be returned to a caller as authority to resume.
@@ -176,6 +178,14 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 		n.knownResidents[sandboxID] = true
 		n.starting[sandboxID] = &startingRun{identity: birth, executable: f.w.config.Firecracker, runtimeCPU: x.group, claimCPU: c.cpu}
 	} else {
+		if retireRetry {
+			if n.standbyRetirementOnly == nil {
+				n.standbyRetirementOnly = make(map[string]bool)
+			}
+			n.standbyRetirementOnly[standbyID] = true
+		} else if retireErr != nil {
+			n.fenceCustodyLocked(standbyID, 0, 0)
+		}
 		delete(n.startingIdentities, birth)
 		delete(n.claims, sandboxID)
 		n.releasePendingLocked(c)
@@ -192,35 +202,37 @@ func (f *Firecracker) claimStandby(ctx context.Context, standbyID, sandboxID str
 	if !attempted {
 		return nil, &standbyTransferFailure{err, transferNotAttempted}
 	}
+	if retireErr != nil {
+		if retireRetry {
+			err = errors.Join(err, ErrStandbyRetirementRetry, retireErr)
+		} else {
+			err = errors.Join(err, retireErr, n.markNativeCustodyUnknown(standbyID, retireErr))
+		}
+		return nil, &standbyTransferFailure{err, transferRolledBack}
+	}
 	cleanup, cancel := f.w.operation(context.WithoutCancel(ctx))
 	defer cancel()
 	if !committed {
-		if retireErr != nil {
-			err = errors.Join(err, retireErr, n.markNativeCustodyUnknown(standbyID, retireErr))
+		i := core.Instance{ID: standbyID}
+		if _, ok := f.driver.(fcStandbyDriver); ok {
+			standby := Standby{NativeID: standbyID, Geometry: g, Birth: birth, Slot: x.slot}
+			run := fcRun{PID: int(birth.PID), StartTicks: birth.StartTicks}
+			retireErr = f.retireStandby(cleanup, i, standby, run, nativeRetiring, true, nil)
 		} else {
-			i := core.Instance{ID: standbyID}
-			if _, ok := f.driver.(fcStandbyDriver); ok {
-				standby := Standby{NativeID: standbyID, Geometry: g, Birth: birth, Slot: x.slot}
-				run := fcRun{PID: int(birth.PID), StartTicks: birth.StartTicks}
-				retireErr = f.retireStandby(cleanup, i, standby, run, nativeRetiring, true, nil)
-			} else {
-				dispatched, removeErr := f.removeVM(cleanup, i, nil)
-				switch {
-				case removeErr == nil:
-				case !dispatched && !IsIndeterminateCustody(removeErr) && !errors.Is(removeErr, errLedgerCommitUnproven) &&
-					!errors.Is(removeErr, errResidentOwner) && !errors.Is(removeErr, errNativeBinding) && nativeObservationError(removeErr) != nil:
-					retireErr = errors.Join(ErrStandbyRetirementRetry, removeErr)
-				default:
-					retireErr = errors.Join(errIndeterminateCustody, removeErr, n.markNativeCustodyUnknown(standbyID, removeErr))
-				}
-			}
-			if retireErr == nil {
-				err = errors.Join(ErrStandbyNotTransferred, err)
-			} else {
-				err = errors.Join(err, retireErr)
+			dispatched, removeErr := f.removeVM(cleanup, i, nil)
+			switch {
+			case removeErr == nil:
+			case !dispatched && !IsIndeterminateCustody(removeErr) && !errors.Is(removeErr, errLedgerCommitUnproven) &&
+				!errors.Is(removeErr, errResidentOwner) && !errors.Is(removeErr, errNativeBinding) && nativeObservationError(removeErr) != nil:
+				retireErr = errors.Join(ErrStandbyRetirementRetry, removeErr)
+			default:
+				retireErr = errors.Join(errIndeterminateCustody, removeErr, n.markNativeCustodyUnknown(standbyID, removeErr))
 			}
 		}
-		return nil, &standbyTransferFailure{err, transferRolledBack}
+		if retireErr == nil {
+			retireErr = ErrStandbyNotTransferred
+		}
+		return nil, &standbyTransferFailure{errors.Join(err, retireErr), transferRolledBack}
 	}
 	if settleErr := c.Finish(true, false); settleErr != nil {
 		return nil, errors.Join(err, settleErr, n.markNativeCustodyUnknown(sandboxID, settleErr))
@@ -246,28 +258,26 @@ func (x *nativeTransfer) reserve(ctx context.Context) error {
 	if conflict(dest) || n.runtimeCPU != nil && n.runtimeCPU.runs[dest] != nil {
 		return errIndeterminateCustody
 	}
-	// A source-only defect cannot be an unproven transfer to dest: that
-	// would still share the same exclusion token at both IDs.
-	if n.native[source] != x.from || !n.knownResidents[source] || n.startingIdentities[x.birth] {
-		return &standbyTransferFailure{errNativeBinding, transferNotAttempted}
+	if n.native[source] != x.from || !n.knownResidents[source] || n.startingIdentities[x.birth] || n.standbyRetirementOnly[source] {
+		return errNativeBinding
 	}
 	if conflict(source) {
-		return &standbyTransferFailure{errIndeterminateCustody, transferNotAttempted}
+		return errIndeterminateCustody
 	}
 	if n.runtimeCPU != nil {
 		x.group = n.runtimeCPU.runs[source]
 		if x.group == nil {
-			return &standbyTransferFailure{errIndeterminateCustody, transferNotAttempted}
+			return errIndeterminateCustody
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return &standbyTransferFailure{err, transferNotAttempted}
+		return err
 	}
 	if !n.takeoverFitsLocked(c.cpu, c.memory, &c.previous) {
-		return &standbyTransferFailure{ErrResourceUnavailable, transferNotAttempted}
+		return ErrResourceUnavailable
 	}
 	if err := n.beginWorkLocked(); err != nil {
-		return &standbyTransferFailure{err, transferNotAttempted}
+		return err
 	}
 	if n.startingIdentities == nil {
 		n.startingIdentities = make(map[RunIdentity]bool)

@@ -69,6 +69,7 @@ type HostMemoryPressure struct {
 	TargetFreeBytes int64 // Nonpositive selects the free memory implied by the high watermark.
 	PSI             PSIDecision
 	psiStale        bool
+	observedAt      time.Time
 }
 
 func HostMemoryPressureFromResources(ctx context.Context, res *worker.NodeResources) (HostMemoryPressure, bool) {
@@ -76,7 +77,7 @@ func HostMemoryPressureFromResources(ctx context.Context, res *worker.NodeResour
 	if !ok {
 		return HostMemoryPressure{}, false
 	}
-	return HostMemoryPressure{TotalBytes: obs.TotalAllocatableBytes, AvailableBytes: obs.AvailableBytes}, true
+	return HostMemoryPressure{TotalBytes: obs.TotalAllocatableBytes, AvailableBytes: obs.AvailableBytes, observedAt: obs.ObservedAt}, true
 }
 
 type SandboxBalloonCandidate struct {
@@ -596,13 +597,14 @@ func canInflateBalloon(plans []balloonPlan, now time.Time, policy balloonSweepPo
 }
 
 type balloonSweepPolicy struct {
+	observedAt          time.Time
 	high, low           bool
 	deficitMiB, minStep int64
 	idleDwell, cooldown time.Duration
 }
 
 func (c *BalloonReclaimConfig) sweepPolicy(p HostMemoryPressure) balloonSweepPolicy {
-	s := balloonSweepPolicy{idleDwell: c.IdleDwellTime, cooldown: c.Cooldown, minStep: c.MinStepMiB}
+	s := balloonSweepPolicy{observedAt: p.observedAt, idleDwell: c.IdleDwellTime, cooldown: c.Cooldown, minStep: c.MinStepMiB}
 	if p.psiStale {
 		// A failed read authorizes no pressure-driven adjustments, but
 		// the sweep must still apply mandatory guest safety deflations.
@@ -770,7 +772,7 @@ func (c *BalloonReclaimController) Reconcile(ctx context.Context, pressure HostM
 }
 
 func (c *BalloonReclaimController) reconcile(ctx context.Context, pressure HostMemoryPressure, candidates []SandboxBalloonCandidate,
-	reclaim func(context.Context) (bool, error), sample func(context.Context) (HostMemoryPressure, error),
+	reclaim standbyReclaimer, sample func(context.Context) (HostMemoryPressure, error),
 ) (BalloonReconcileReport, error) {
 	c.policyMu.RLock()
 	defer c.policyMu.RUnlock()
@@ -880,7 +882,7 @@ func (c *BalloonReclaimController) reconcile(ctx context.Context, pressure HostM
 // Called with the policy read lock; release it for both retirement and sampling
 // so a policy update or wake never waits for standby work.
 func (c *BalloonReclaimController) reclaimStandbys(ctx context.Context, policy balloonSweepPolicy,
-	reclaim func(context.Context) (bool, error), sample func(context.Context) (HostMemoryPressure, error),
+	reclaim standbyReclaimer, sample func(context.Context) (HostMemoryPressure, error),
 ) (balloonSweepPolicy, bool, error) {
 	cfg := c.cfg
 	ctx, cancel := context.WithCancel(ctx)
@@ -891,7 +893,7 @@ func (c *BalloonReclaimController) reclaimStandbys(ctx context.Context, policy b
 	defer c.policyMu.RLock()
 	fresh := false
 	for policy.high && ctx.Err() == nil {
-		evicted, err := reclaim(ctx)
+		evicted, err := reclaim(ctx, policy.observedAt)
 		if err != nil {
 			return policy, fresh, err
 		}

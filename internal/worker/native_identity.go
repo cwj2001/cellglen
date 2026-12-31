@@ -355,11 +355,19 @@ func (n *NodeResources) beginNativeRetirement(ctx context.Context, sid, home str
 	return n.transitionNative(ctx, o, nativeRetiring, nil)
 }
 
+// Only conclusive pre-effect failures may return an anonymous retirement
+// continuation. A lost commit with failed readback is never a cancellation.
+func retryableRetirementTransition(err error) bool {
+	return !IsIndeterminateCustody(err) && !errors.Is(err, errLedgerCommitUnproven) &&
+		(isRetryableLedgerError(err) || errors.Is(err, context.Canceled) ||
+			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrTxDone))
+}
+
 // A retirement changes only the ownership metadata. Read both keys and the
 // pool identity in one independent WAL snapshot, even after caller cancellation.
 func (n *NodeResources) readNativeRetirement(before, after nativeOwner) (bool, error) {
 	var owner, binding, pool sql.NullString
-	err := n.readDB.QueryRow(`SELECT (SELECT value FROM metadata WHERE key=?),
+	err := n.readHandle().QueryRow(`SELECT (SELECT value FROM metadata WHERE key=?),
 		(SELECT value FROM metadata WHERE key=?), (SELECT value FROM metadata WHERE key='pool_uuid')`,
 		nativeOwnerKey+before.NativeID, nativeBindingKey+before.LogicalSID).Scan(&owner, &binding, &pool)
 	if err != nil {

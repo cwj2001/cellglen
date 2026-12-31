@@ -711,7 +711,7 @@ func TestBalloonStandbyReclaimResamplesBeforeInflation(t *testing.T) {
 			var events []string
 			sampled := 0
 			report, err := lab.BalloonReclaimController.reconcile(t.Context(), balloonDeficit(128), []SandboxBalloonCandidate{balloonCandidate("vm")},
-				func(context.Context) (bool, error) {
+				func(context.Context, time.Time) (bool, error) {
 					checkBalloonPatches(t, vm)
 					if sampled == len(tc.samples) {
 						events = append(events, "empty")
@@ -747,7 +747,7 @@ func TestBalloonStandbyReclaimRefreshesGuestSafety(t *testing.T) {
 	high := balloonDeficit(128)
 	victim := true
 	report, err := lab.BalloonReclaimController.reconcile(t.Context(), high, []SandboxBalloonCandidate{balloonCandidate("vm")},
-		func(context.Context) (bool, error) {
+		func(context.Context, time.Time) (bool, error) {
 			evicted := victim
 			victim = false
 			return evicted, nil
@@ -794,7 +794,7 @@ func TestBalloonStandbySafetyDeflatesDuringIdleDwellAndCooldown(t *testing.T) {
 			high.PSI = PSIDecision{Supported: true, MemoryLevel: PressureLevelElevated}
 			starts, samples := 0, 0
 			report, err := lab.BalloonReclaimController.reconcile(t.Context(), high, []SandboxBalloonCandidate{before, after, healthy},
-				func(context.Context) (bool, error) {
+				func(context.Context, time.Time) (bool, error) {
 					starts++
 					checkBalloonPatches(t, lab.vms["before"], 128, 96)
 					checkBalloonPatches(t, lab.vms["after"], 128)
@@ -838,7 +838,7 @@ func TestBalloonStandbyReclaimDoesNotDelayDeflation(t *testing.T) {
 		lab.advance(time.Minute)
 		low := HostMemoryPressure{TotalBytes: 8192 << 20, AvailableBytes: 4096 << 20}
 		report, err := lab.BalloonReclaimController.reconcile(t.Context(), low, []SandboxBalloonCandidate{candidate},
-			func(context.Context) (bool, error) {
+			func(context.Context, time.Time) (bool, error) {
 				t.Fatal("deflation on low pressure asked for standby eviction")
 				return false, nil
 			}, nil)
@@ -869,7 +869,7 @@ func TestBalloonStandbyReclaimDoesNotDelayDeflation(t *testing.T) {
 			done := make(chan result, 1)
 			go func() {
 				report, err := lab.BalloonReclaimController.reconcile(ctx, balloonDeficit(64), []SandboxBalloonCandidate{unsafe, idle},
-					func(ctx context.Context) (bool, error) {
+					func(ctx context.Context, _ time.Time) (bool, error) {
 						close(entered)
 						select {
 						case <-release:

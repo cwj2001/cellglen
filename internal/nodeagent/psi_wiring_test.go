@@ -191,7 +191,7 @@ func TestPSIBalloonStalePressureStillDeflatesUnsafeGuest(t *testing.T) {
 
 			evictions := 0
 			report, err := lab.BalloonReclaimController.reconcile(ctx, pressure, []SandboxBalloonCandidate{unsafe, healthy},
-				func(ctx context.Context) (bool, error) {
+				func(ctx context.Context, _ time.Time) (bool, error) {
 					evictions++
 					if evictions > wantEvictions {
 						return false, nil

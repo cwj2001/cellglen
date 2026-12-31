@@ -34,6 +34,8 @@ type standbyTestEngine struct {
 	proofs         atomic.Int32
 	claimErr       error
 	fenceAnonymous bool
+	onSpawn        func(context.Context, context.Context)
+	onProof        func(context.Context, string)
 	afterPrepare   func(context.Context)
 	onEligible     func()
 	onRetire       func(context.Context) error
@@ -74,6 +76,11 @@ func (e *standbyTestEngine) PrepareStandby(ctx context.Context, native, id, iden
 		return nil, err
 	}
 	if err = claim.BeginNative(); err == nil {
+		if e.onSpawn != nil {
+			ack, cancel := e.cfg.StandbySpawnACK(ctx)
+			e.onSpawn(ctx, ack)
+			cancel()
+		}
 		err = claim.Register(birth, exe)
 	}
 	if err = errors.Join(err, claim.Finish(err == nil, err == nil)); err != nil {
@@ -105,6 +112,9 @@ func (e *standbyTestEngine) consume(vm *worker.Standby) error {
 // authority. Only an independently observed exit can release the ledger.
 func (e *standbyTestEngine) RemoveFenced(ctx context.Context, i core.Instance) error {
 	e.proofs.Add(1)
+	if e.onProof != nil {
+		e.onProof(ctx, i.ID)
+	}
 	if _, bounded := ctx.Deadline(); !bounded || ctx.Err() != nil {
 		return errors.New("missing bounded absence proof")
 	}
@@ -440,6 +450,38 @@ func TestStandbyRestartRetainedOwnerBlocksRefill(t *testing.T) {
 		}
 	case <-time.After(4 * time.Second):
 		t.Fatal("monitor did not settle dead custody and resume refill")
+	}
+}
+
+func TestStandbyCloseWaitsForDispatchedSpawnACK(t *testing.T) {
+	h, e, _ := standbyHarness(t)
+	dispatched := make(chan struct{})
+	lifetime := make(chan context.Context, 1)
+	e.onSpawn = func(prepare, ack context.Context) {
+		close(dispatched)
+		life := <-lifetime
+		<-life.Done()
+		deadline, bounded := ack.Deadline()
+		operation, _ := prepare.Deadline()
+		if !errors.Is(prepare.Err(), context.Canceled) || ack.Err() != nil || !bounded || deadline.After(operation) {
+			t.Errorf("shutdown abandoned or extended dispatched spawn: prepare=%v ack=%v deadline=%v", prepare.Err(), ack.Err(), deadline)
+		}
+	}
+	s, err := NewLocal(h.cfg, e, h.resources)
+	mustOK(t, err)
+	h.agent = s.(*Agent)
+	lifetime <- h.agent.lifeCtx
+	select {
+	case <-dispatched:
+	case <-time.After(4 * time.Second):
+		t.Fatal("spawn was not dispatched")
+	}
+	mustOK(t, s.Close())
+	if len(e.prepared) != 1 || len(e.retired) != 1 || (<-e.prepared).NativeID != <-e.retired {
+		t.Fatal("shutdown did not register and retire the exact dispatched birth")
+	}
+	if retained, err := h.resources.HasResponsibility(); err != nil || retained {
+		t.Fatalf("shutdown left native custody: retained=%v err=%v", retained, err)
 	}
 }
 

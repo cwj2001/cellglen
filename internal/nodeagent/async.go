@@ -236,7 +236,7 @@ func (p *standbyPool) yieldForAsync(ctx context.Context, d startupDemand) {
 	for p.hasFill() {
 		// A concurrent TTL flight may finish first. Recheck the fill rather
 		// than mistaking an unrelated settlement for its completion.
-		if ok, err := p.EvictFor(ctx, evictFill); !ok || err != nil {
+		if ok, err := p.EvictFor(ctx, evictFill, time.Time{}); !ok || err != nil {
 			return
 		}
 	}

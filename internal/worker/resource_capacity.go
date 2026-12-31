@@ -188,6 +188,7 @@ func (n *NodeResources) ObserveCapacity(parent context.Context) diagnostics.Capa
 type PhysicalMemoryObservation struct {
 	TotalAllocatableBytes int64
 	AvailableBytes        int64
+	ObservedAt            time.Time
 }
 
 func (n *NodeResources) physicalSnapshot(ctx context.Context) *capacitySnapshot {
@@ -220,7 +221,7 @@ func (s *capacitySnapshot) physicalMemory() (PhysicalMemoryObservation, bool) {
 		return PhysicalMemoryObservation{}, false
 	}
 	available := max(int64(0), min(total, saturatingSub(s.effectiveHeadroom(), s.pending)))
-	return PhysicalMemoryObservation{TotalAllocatableBytes: total, AvailableBytes: available}, true
+	return PhysicalMemoryObservation{TotalAllocatableBytes: total, AvailableBytes: available, ObservedAt: s.at}, true
 }
 
 // PhysicalDiskObservation reports the backing filesystem, not the reservation pool.

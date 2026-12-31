@@ -141,6 +141,7 @@ type NodePressureSnapshot struct {
 	PSI                       PSIDecision
 
 	pressureInvalid bool // Cached resource pressure is not authoritative.
+	observedAt      time.Time
 }
 
 // DemotionCandidate describes a paused or locally hibernated sandbox. A zero
@@ -192,7 +193,7 @@ var (
 type TieredDemoter struct {
 	cfg            TieredDemoterConfig
 	executor       DemotionExecutor
-	reclaimStandby func(context.Context) (bool, error)
+	reclaimStandby standbyReclaimer
 
 	// Only the sweep holding the gate updates policy, cooldowns and metrics.
 	// Workers return their outcomes to it; scrapes read immutable snapshots.
@@ -215,7 +216,7 @@ func NewTieredDemoter(cfg TieredDemoterConfig, executor DemotionExecutor) (*Tier
 	return newTieredDemoter(cfg, executor, nil)
 }
 
-func newTieredDemoter(cfg TieredDemoterConfig, executor DemotionExecutor, reclaimStandby func(context.Context) (bool, error)) (*TieredDemoter, error) {
+func newTieredDemoter(cfg TieredDemoterConfig, executor DemotionExecutor, reclaimStandby standbyReclaimer) (*TieredDemoter, error) {
 	if executor == nil {
 		return nil, errors.New("tiered demoter requires an executor")
 	}
@@ -366,6 +367,7 @@ func (d *TieredDemoter) Sweep(ctx context.Context) error {
 }
 
 type demotionPressure struct {
+	observedAt                     time.Time
 	tier1Active, tier2Active       bool
 	tier1Emergency, tier2Emergency bool
 	remote, foreground, ioGated    bool
@@ -378,6 +380,7 @@ func (d *TieredDemoter) sample(ctx context.Context, m *DemoterMetrics) error {
 	}
 	s, err := d.executor.PressureSnapshot(ctx)
 	p, c := &d.pressure, &d.cfg
+	p.observedAt = s.observedAt
 	p.remote = s.RemoteStoreAvailable
 	p.foreground = s.ForegroundCreatesInFlight > 0
 	p.ioGated = s.PSI.Supported && s.PSI.IOLevel == PressureLevelHigh
@@ -533,7 +536,7 @@ func (d *TieredDemoter) dispatch(ctx context.Context, queue []scoredDemotion, m 
 			// Only genuine exhaustion permits escalating to a tenant.
 			// A retired standby needs a fresh, reliable pressure sample.
 			for !p.invalid && p.tier1Active && !p.ioGated && (!p.foreground || p.tier1Emergency) && ctx.Err() == nil {
-				reclaimed, err := d.reclaimStandby(ctx)
+				reclaimed, err := d.reclaimStandby(ctx, p.observedAt)
 				if err != nil {
 					reclaimErr = err
 					resample = true

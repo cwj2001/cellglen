@@ -136,11 +136,7 @@ func (a *Agent) ReconcileBalloon(ctx context.Context) (BalloonReconcileReport, e
 		candidates = slices.DeleteFunc(candidates, func(c SandboxBalloonCandidate) bool { return a.custodyUnknown[c.SandboxID] })
 	}
 	a.mu.Unlock()
-	var reclaim func(context.Context) (bool, error)
-	if a.standbyPool != nil {
-		reclaim = func(ctx context.Context) (bool, error) { return a.standbyPool.EvictFor(ctx, evictBalloon) }
-	}
-	report, err := controller.reconcile(ctx, pressure, candidates, reclaim, a.balloonPressure)
+	report, err := controller.reconcile(ctx, pressure, candidates, a.standbyPool.pressureReclaimer(evictBalloon), a.balloonPressure)
 	syncBalloonGauge(a.redMetrics.Load(), controller)
 	return report, err
 }

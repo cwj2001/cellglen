@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -80,24 +79,14 @@ func (f *Firecracker) standbyTemplateReady(tpl fcValidatedTemplate, identity str
 	return true
 }
 
-type standbySpawnOperationKey struct{}
-
-// WithStandbySpawnContext supplies the operation deadline and shutdown signal
-// for a spawn ACK after dispatch. All other preparation remains preemptible.
-func WithStandbySpawnContext(ctx, operationCtx context.Context) context.Context {
-	return context.WithValue(ctx, standbySpawnOperationKey{}, operationCtx)
-}
-
-func (w *Worker) standbySpawnACK(ctx context.Context) (context.Context, context.CancelFunc) {
-	parent, ok := ctx.Value(standbySpawnOperationKey{}).(context.Context)
-	if !ok {
-		parent = context.WithoutCancel(ctx)
-	}
-	deadline := time.Now().Add(time.Duration(w.config.OperationTimeoutSeconds) * time.Second)
+// StandbySpawnACK keeps the original operation deadline, but not cancellation
+// from preemption or graceful shutdown. Only a dispatched spawn uses it.
+func (c Config) StandbySpawnACK(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(time.Duration(c.OperationTimeoutSeconds) * time.Second)
 	if original, ok := ctx.Deadline(); ok && original.Before(deadline) {
 		deadline = original
 	}
-	return context.WithDeadline(parent, deadline)
+	return context.WithDeadline(context.Background(), deadline)
 }
 
 // PrepareStandby reserves and loads a fresh VM without entering the guest.
@@ -144,26 +133,22 @@ func (f *Firecracker) PrepareStandby(ctx context.Context, nativeID, templateID, 
 		if unproven {
 			err = claim.markNativeCustodyUnknown(err)
 		}
+		settleErr := err
 		if !finishing {
-			settleErr := claim.Finish(entered, false)
+			settleErr = claim.Finish(entered, false)
 			err = errors.Join(err, settleErr)
-			if settleErr != nil {
-				n.mu.Lock()
-				reprovable := (claim.retryFinish || claim.finishSettled) && !n.nativeCustodyFencedLocked(nativeID)
-				n.mu.Unlock()
-				unproven = unproven || IsIndeterminateCustody(err) || errors.Is(settleErr, errLedgerCommitUnproven) || !reprovable ||
-					run != (fcRun{}) && standby.Birth == (RunIdentity{})
-				if !unproven {
-					standby.retireFill = claim
-					result = &standby
-					err = errors.Join(ErrStandbyRetirementRetry, err)
-				}
-			}
-		} else {
-			// Finish may retain exclusion for a retry, or publish a fence.
-			// Do not remove based on a failed readiness settlement.
-			unproven = true
-			if !IsIndeterminateCustody(err) {
+		}
+		if settleErr != nil {
+			n.mu.Lock()
+			reprovable := (claim.retryFinish || claim.finishSettled) && !n.nativeCustodyFencedLocked(nativeID)
+			n.mu.Unlock()
+			unproven = unproven || IsIndeterminateCustody(err) || errors.Is(settleErr, errLedgerCommitUnproven) || !reprovable ||
+				run != (fcRun{}) && standby.Birth == (RunIdentity{}) || finishing && !isRetryableLedgerError(settleErr)
+			if !unproven {
+				standby.retireFill = claim
+				result = &standby
+				err = errors.Join(ErrStandbyRetirementRetry, err)
+			} else if finishing && !IsIndeterminateCustody(err) {
 				err = errors.Join(err, n.markNativeCustodyUnknown(nativeID, err))
 			}
 		}
@@ -246,7 +231,7 @@ func (f *Firecracker) PrepareStandby(ctx context.Context, nativeID, templateID, 
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	ackCtx, cancelACK := f.w.standbySpawnACK(ctx)
+	ackCtx, cancelACK := f.w.config.StandbySpawnACK(ctx)
 	run, err = driver.PrepareStandby(ctx, ackCtx, nativeID, input, disk, network, placement)
 	cancelACK()
 	if err != nil {
@@ -576,8 +561,7 @@ func (f *Firecracker) retireStandby(ctx context.Context, i core.Instance, standb
 		return retry(err)
 	}
 	if err = n.beginNativeRetirement(ctx, i.ID, home); err != nil {
-		if isSQLiteContentionError(err) || isSQLiteFullResult(err) ||
-			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrTxDone) {
+		if retryableRetirementTransition(err) {
 			// The ledger proved the disposition without authorizing native
 			// effects. Reauthenticate, including if it is now nativeRetiring.
 			return retry(err)

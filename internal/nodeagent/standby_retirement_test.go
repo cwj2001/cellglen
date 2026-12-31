@@ -22,7 +22,7 @@ func TestStandbyEvictionObservationRetry(t *testing.T) {
 	}
 	vm := openStandby(t, h, e)
 	p := h.agent.standbyPool
-	ok, err := p.EvictFor(t.Context(), evictDemotion)
+	ok, err := p.EvictFor(t.Context(), evictDemotion, h.resources.ObserveCapacity(t.Context()).ObservedAt)
 	if !ok || !errors.Is(err, worker.ErrStandbyRetirementRetry) || p.hasCandidate(vm.TemplateID, vm.TemplateIdentity) ||
 		h.resources.Admission(1000, vm.Geometry.MemoryBytes).Accepting {
 		t.Fatalf("unproven retirement must remain charged and unclaimable: %v, %v", ok, err)
@@ -51,6 +51,72 @@ func manualStandbyPool(t *testing.T, h *harness, e *standbyTestEngine) *standbyP
 	mustOK(t, err)
 	a.publishTemplateCatalog()
 	return newStandbyPool(a, e)
+}
+
+func retainedStandbyIDs(t *testing.T, e *standbyTestEngine, count int) []string {
+	t.Helper()
+	m := e.catalog[0]
+	ids := make([]string, count)
+	for i := range ids {
+		vm, err := e.PrepareStandby(t.Context(), "sb-"+randomID()[:32], m.ID, m.ManifestSHA256)
+		mustOK(t, err)
+		<-e.prepared
+		mustOK(t, e.resources.RestoreCustodyFence(t.Context(), vm.NativeID))
+		ids[i] = vm.NativeID
+	}
+	return ids
+}
+
+func TestStandbyFenceProbeFairness(t *testing.T) {
+	for _, interrupt := range []bool{false, true} {
+		t.Run(map[bool]string{false: "slow first probe", true: "interrupted sweep"}[interrupt], func(t *testing.T) {
+			h, e, _ := standbyHarnessWithRAM(t, 256<<20)
+			p := manualStandbyPool(t, h, e)
+			p.recovered = retainedStandbyIDs(t, e, 2)
+			first, second := p.recovered[0], p.recovered[1]
+			e.observeExit(second)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var attempts []string
+			e.onProof = func(probe context.Context, id string) {
+				attempts = append(attempts, id)
+				if id == first {
+					if interrupt {
+						cancel()
+					}
+					<-probe.Done()
+				}
+			}
+			p.reconcileFences(ctx)
+			if interrupt {
+				if len(attempts) != 1 {
+					t.Fatalf("cancelled sweep attempted %v", attempts)
+				}
+				setWallTime(p.agent, time.Now().Add(time.Minute))
+				e.onProof = func(_ context.Context, id string) { attempts = append(attempts, id) }
+				p.reconcileFences(t.Context())
+			}
+			if len(attempts) < 2 || attempts[0] != first || attempts[1] != second ||
+				!h.resources.OwnsAnonymousStandby(first) || h.resources.OwnsAnonymousStandby(second) {
+				t.Fatalf("slow probe starved its dead sibling or released a live owner: %v", attempts)
+			}
+		})
+	}
+}
+
+func TestStandbyCloseDrainsMultipleDeadFenceBatches(t *testing.T) {
+	h, e, _ := standbyHarnessWithRAM(t, 512<<20)
+	ids := retainedStandbyIDs(t, e, 5)
+	s, err := NewLocal(h.cfg, e, h.resources)
+	mustOK(t, err)
+	h.agent = s.(*Agent)
+	for _, id := range ids {
+		e.observeExit(id)
+	}
+	mustOK(t, s.Close())
+	if owners := h.resources.AnonymousStandbys(e.cfg.Home); len(owners) != 0 || h.resources.Status().CommittedMemoryBytes != 0 {
+		t.Fatalf("shutdown left dead anonymous owners behind: %v", owners)
+	}
 }
 
 func TestStandbyPartialDrainWithdrawsAllCredit(t *testing.T) {
@@ -101,7 +167,8 @@ func TestStandbyPressureJoinsDrainAndAwaitsFreshSample(t *testing.T) {
 		t.Fatal("could not prepare standby")
 	}
 	p.pause()
-	if ok, err := p.EvictFor(ctx, evictDemotion); ok || !errors.Is(err, errStandbyRetirementPending) {
+	observedAt := h.resources.ObserveCapacity(ctx).ObservedAt
+	if ok, err := p.EvictFor(ctx, evictDemotion, observedAt); ok || !errors.Is(err, errStandbyRetirementPending) {
 		t.Fatalf("unstarted drain looked exhausted: %v %v", ok, err)
 	}
 	started, release := make(chan struct{}), make(chan struct{})
@@ -125,7 +192,7 @@ func TestStandbyPressureJoinsDrainAndAwaitsFreshSample(t *testing.T) {
 	for _, reason := range []standbyReason{evictBalloon, evictDemotion} {
 		waiting := make(chan struct{}, 1)
 		go func() {
-			ok, err := p.EvictFor(standbyJoinContext{ctx, waiting}, reason)
+			ok, err := p.EvictFor(standbyJoinContext{ctx, waiting}, reason, observedAt)
 			if !ok && err == nil {
 				err = errors.New("active drain reported exhaustion")
 			}
@@ -148,9 +215,73 @@ func TestStandbyPressureJoinsDrainAndAwaitsFreshSample(t *testing.T) {
 			t.Fatal("pressure escalation allowed without a post-retirement observation")
 		}
 	}
-	if ok, err := p.EvictFor(ctx, evictBalloon); ok || err != nil {
+	if ok, err := p.EvictFor(ctx, evictBalloon, h.resources.ObserveCapacity(ctx).ObservedAt); ok || err != nil {
 		t.Fatalf("settled drain did not report genuine exhaustion: %v %v", ok, err)
 	}
+}
+
+func TestStandbyPressureConsumersRefreshIndependently(t *testing.T) {
+	h, e, source := standbyHarness(t)
+	p := manualStandbyPool(t, h, e)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	if !p.fill(ctx) {
+		t.Fatal("could not prepare standby")
+	}
+	// Hold a high-pressure frame in both consumers. Delay the demoter
+	// until the balloon has already refreshed after the drain.
+	source.mu.Lock()
+	free := source.obs.MemoryAvailableBytes
+	source.obs.MemoryAvailableBytes = 4<<30 + 1<<20
+	source.mu.Unlock()
+	mustOK(t, h.resources.AwaitStandbySample(ctx, time.Now()))
+	high, err := p.agent.balloonPressure(ctx)
+	mustOK(t, err)
+	captured, resume := make(chan struct{}), make(chan struct{})
+	samples := 0
+	executor := &demoterTestExecutor{candidates: []DemotionCandidate{pausedForDemotion("tenant")}}
+	executor.snapshot = func() (NodePressureSnapshot, error) {
+		frame := h.resources.ObserveCapacity(ctx)
+		samples++
+		if samples == 1 {
+			close(captured)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+				return NodePressureSnapshot{}, ctx.Err()
+			}
+		}
+		return NodePressureSnapshot{observedAt: frame.ObservedAt,
+			RAMUtilization: utilization(frame.MemoryPoolBytes-frame.AvailableMemoryBytes, frame.MemoryPoolBytes)}, nil
+	}
+	d, err := newTieredDemoter(TieredDemoterConfig{}, executor, p.pressureReclaimer(evictDemotion))
+	mustOK(t, err)
+	defer d.Stop()
+	done := sweepDemoterAsync(ctx, d)
+	select {
+	case <-captured:
+	case <-ctx.Done():
+		t.Fatal("demoter never captured pressure")
+	}
+	p.pause()
+	source.mu.Lock()
+	source.obs.MemoryAvailableBytes = free
+	source.mu.Unlock()
+	mustOK(t, p.drain(ctx))
+	lab := newBalloonLab(t, BalloonReclaimConfig{}, "guest")
+	refreshed := false
+	report, err := lab.BalloonReclaimController.reconcile(ctx, high, []SandboxBalloonCandidate{balloonCandidate("guest")},
+		p.pressureReclaimer(evictBalloon), func(ctx context.Context) (HostMemoryPressure, error) {
+			refreshed = true
+			return p.agent.balloonPressure(ctx)
+		})
+	close(resume)
+	mustOK(t, err)
+	mustOK(t, <-done)
+	if !refreshed || report.Inflated != 0 || samples != 2 {
+		t.Fatalf("pressure not refreshed independently: balloon=%t inflated=%d demoter samples=%d", refreshed, report.Inflated, samples)
+	}
+	executor.checkCalls(t)
 }
 
 func TestStandbyIncompleteDrainRemainsArmed(t *testing.T) {
@@ -268,7 +399,7 @@ func TestStandbyFillEvictionCountsUnrecoveredOnce(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("no in-flight birth")
 	}
-	ok, err := p.EvictFor(ctx, evictFill)
+	ok, err := p.EvictFor(ctx, evictFill, time.Time{})
 	if !ok || !errors.Is(err, worker.ErrStandbyRetirementRetry) || <-finished {
 		t.Fatalf("preemption lost its retirement failure: %v %v", ok, err)
 	}

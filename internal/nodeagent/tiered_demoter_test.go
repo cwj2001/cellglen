@@ -472,7 +472,7 @@ func TestTieredDemoterStandbyFirstResamplesPressure(t *testing.T) {
 					return nil
 				},
 			}
-			d, err := newTieredDemoter(TieredDemoterConfig{}, e, func(context.Context) (bool, error) {
+			d, err := newTieredDemoter(TieredDemoterConfig{}, e, func(context.Context, time.Time) (bool, error) {
 				if tc.reclaimErr != nil {
 					events = append(events, "evict")
 					return tc.reclaimedOnErr, tc.reclaimErr
@@ -519,7 +519,7 @@ func TestTieredDemoterAgeNotBlockedByStandbyReclaim(t *testing.T) {
 				}
 				d, err := newTieredDemoter(TieredDemoterConfig{
 					Tier1MaxIdleDuration: time.Hour, Tier2MaxIdleDuration: time.Hour, MaxConcurrentDemotions: 1,
-				}, e, func(ctx context.Context) (bool, error) {
+				}, e, func(ctx context.Context, _ time.Time) (bool, error) {
 					close(inReclaim)
 					select {
 					case <-release:

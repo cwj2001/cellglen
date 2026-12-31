@@ -282,6 +282,7 @@ type NodeResources struct {
 	evictableStandbys           map[string]evictableStandbyCharge
 	evictableCharge             standbyCharge
 	withdrawnStandbys           map[string]standbyCharge
+	standbyRetirementOnly       map[string]bool // Rollback was proven; the durable retirement transition must retry.
 	standbySettledAt            time.Time
 	standbyEvictionSignal       func(error)
 	standbySampleChanged        chan struct{}
@@ -2215,7 +2216,7 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 			n.mu.Unlock()
 			return nil
 		}
-		// Retry precisely the SQLite settlement, never the native effects.
+		// Retry only the latched SQLite settlement, never the native effects.
 		owned, ready = c.retryOwned, c.retryReady
 	} else {
 		if ready && c.native.NativeID != "" && (!owned || n.starting[c.sid] == nil) {
@@ -2310,7 +2311,9 @@ func (c *StartupClaim) finishLocked(owned, ready bool) error {
 	custodyUnknown := IsIndeterminateCustody(err)
 	c.retryFinish = (!retain || unknown || c.native.NativeID != "") &&
 		!retirementPending && !custodyUnknown && isRetryableLedgerError(err)
-	c.retryOwned, c.retryReady = owned, ready
+	// A proven rollback of anonymous readiness leaves only a cleanup
+	// obligation. Retrying must not make a failed fill claimable.
+	c.retryOwned, c.retryReady = owned, ready && c.native.State != nativeFilling
 	// Admission cleanup never handed a claim to the caller. If its own
 	// settlement is unproven, keep excluding removal rather than allowing
 	// a second teardown based on the failed admission.
@@ -2500,6 +2503,7 @@ func (n *NodeResources) forgetResidentLocked(sid string, r residentReservation) 
 		n.standbySettledAt = time.Now()
 	}
 	n.dropStandbyLocked(sid)
+	delete(n.standbyRetirementOnly, sid)
 	delete(n.knownResidents, sid)
 	r.charge = max(r.charge, n.indeterminateCustody[sid])
 	delete(n.indeterminateCustody, sid)

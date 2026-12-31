@@ -61,7 +61,7 @@ type standbyPool struct {
 	filling                *standbyFlight
 	recovered              []string // retained anonymous births without a reusable descriptor
 	flight                 *standbyFlight
-	drainSampleAfter       time.Time
+	lastSettledAt          time.Time
 	probing                bool
 	probeCursor            int
 	nextProbe, nextWarning time.Time
@@ -84,7 +84,7 @@ func (p *standbyPool) start() {
 		}
 	})
 	p.engine.SetStandbySlotReclaimer(func(ctx context.Context) bool {
-		reclaimed, err := p.EvictFor(ctx, evictSlots)
+		reclaimed, err := p.EvictFor(ctx, evictSlots, time.Time{})
 		return reclaimed && err == nil
 	})
 	p.agent.wg.Go(p.replenish)
@@ -151,62 +151,76 @@ func (p *standbyPool) reapSettledLocked() {
 // Fenced and recovered owners never go through ordinary retirement. Rotate a
 // bounded set of dead-only proofs so one live birth cannot block its siblings.
 // The worker holds removal exclusion and rechecks the ledger and helper.
-func (p *standbyPool) reconcileFences(ctx context.Context) {
-	var ids [4]string
+func (p *standbyPool) reconcileFences(ctx context.Context) bool {
+	var batch [4]struct {
+		id   string
+		next int
+	}
 	p.mu.Lock()
 	p.reapSettledLocked()
 	p.retainedLocked()
 	if p.probing || ctx.Err() != nil || p.agent.wallTime().Before(p.nextProbe) {
 		p.mu.Unlock()
-		return
+		return false
 	}
 	count := len(p.recovered) + len(p.entries)
-	n := 0
-	for scanned := 0; scanned < count && n < len(ids); scanned++ {
-		index := p.probeCursor % count
-		p.probeCursor = index + 1
+	cursor, n := p.probeCursor, 0
+	for scanned := 0; scanned < count && n < len(batch); scanned++ {
+		index := (cursor + scanned) % count
 		if index < len(p.recovered) {
-			ids[n] = p.recovered[index]
+			batch[n].id = p.recovered[index]
 		} else {
 			e := p.entries[index-len(p.recovered)]
 			if e.state != standbyFenced {
 				continue
 			}
-			ids[n] = e.vm.NativeID
+			batch[n].id = e.vm.NativeID
 		}
+		batch[n].next = index + 1
 		n++
 	}
 	if n == 0 {
 		p.mu.Unlock()
-		return
+		return false
 	}
 	p.probing = true
 	p.mu.Unlock()
 
-	probe, cancel := context.WithTimeout(ctx, time.Second)
+	// Divide the remaining sweep budget among untried births. Advance only
+	// past an actual probe, even when the outer deadline cuts the batch short.
+	sweep, cancel := context.WithTimeout(ctx, time.Second)
+	deadline, _ := sweep.Deadline()
 	progress := false
-	for _, id := range ids[:n] {
-		if probe.Err() != nil {
+	for i, target := range batch[:n] {
+		if !p.resources.OwnsAnonymousStandby(target.id) {
+			continue
+		}
+		budget := time.Until(deadline) / time.Duration(n-i)
+		if sweep.Err() != nil || budget <= 0 {
 			break
 		}
-		if p.resources.OwnsAnonymousStandby(id) && p.engine.RemoveFenced(probe, core.Instance{ID: id}) == nil {
-			progress = true
-		}
+		probe, stop := context.WithTimeout(sweep, budget)
+		err := p.engine.RemoveFenced(probe, core.Instance{ID: target.id})
+		stop()
+		cursor = target.next
+		progress = progress || err == nil
 	}
 	cancel()
 
 	p.mu.Lock()
+	p.probeCursor = cursor
 	p.probing = false
 	if progress {
 		p.reapSettledLocked()
 		p.retainedLocked()
-		p.drainSampleAfter = time.Now()
+		p.lastSettledAt = time.Now()
 		p.probeDelay = 0
 	} else {
 		p.probeDelay = min(30*time.Second, max(time.Second, 2*p.probeDelay))
 	}
 	p.nextProbe = p.agent.wallTime().Add(p.probeDelay)
 	p.mu.Unlock()
+	return progress
 }
 
 // Protect each ready foreground profile, not just those selected for warming.
@@ -290,13 +304,10 @@ func (p *standbyPool) fill(ctx context.Context) bool {
 	if e == nil {
 		return false
 	}
-	// The operation deadline and agent shutdown still bound the helper ACK.
-	// Foreground preemption must not abandon a possibly dispatched birth.
-	operation, stop := context.WithTimeout(ctx, time.Duration(p.agent.cfg.Worker.OperationTimeoutSeconds)*time.Second)
-	defer stop()
-	ctx, cancel := context.WithCancel(operation)
+	// Preparation is cancellable through dispatch. The worker detaches only
+	// the bounded wait for an already-dispatched spawn receipt.
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(p.agent.cfg.Worker.OperationTimeoutSeconds)*time.Second)
 	defer cancel()
-	ctx = worker.WithStandbySpawnContext(ctx, operation)
 	p.mu.Lock()
 	p.cancelFill = cancel
 	if p.blockedLocked() || p.flight != nil || p.agent.wallTime().Before(p.quietUntil) {
@@ -366,7 +377,7 @@ func (p *standbyPool) endFillLocked(e *standbyEntry, err error) {
 		p.filling.err = err
 	}
 	if p.paused != nil {
-		p.drainSampleAfter = time.Now()
+		p.lastSettledAt = time.Now()
 	}
 	close(p.filling.done)
 	p.filling, p.cancelFill = nil, nil
@@ -465,7 +476,7 @@ func (p *standbyPool) monitor() {
 			g := p.foregroundDemand()
 			p.reclaimDeficit(ctx, func() error { return p.resources.StandbyProfilePressure(ctx, g, worker.StandbyGeometry{}) })
 			for {
-				if ok, err := p.EvictFor(ctx, evictTTL); !ok || err != nil {
+				if ok, err := p.EvictFor(ctx, evictTTL, time.Time{}); !ok || err != nil {
 					break
 				}
 			}
@@ -489,7 +500,7 @@ func (p *standbyPool) reclaimDeficit(ctx context.Context, observe func() error) 
 		default:
 			return
 		}
-		if ok, err := p.EvictFor(ctx, why); !ok || err != nil {
+		if ok, err := p.EvictFor(ctx, why, time.Time{}); !ok || err != nil {
 			return
 		}
 	}
@@ -501,9 +512,21 @@ func (p *standbyPool) hasFill() bool {
 	return p.filling != nil || p.flight != nil && p.flight.preempted
 }
 
-// EvictFor coalesces concurrent requests into one complete retirement. Each
-// requester must re-evaluate its own deficit after joining the same sample.
-func (p *standbyPool) EvictFor(ctx context.Context, why standbyReason) (bool, error) {
+type standbyReclaimer func(context.Context, time.Time) (bool, error)
+
+func (p *standbyPool) pressureReclaimer(why standbyReason) standbyReclaimer {
+	if p == nil {
+		return nil
+	}
+	return func(ctx context.Context, observedAt time.Time) (bool, error) {
+		return p.EvictFor(ctx, why, observedAt)
+	}
+}
+
+// EvictFor coalesces concurrent requests into one complete retirement.
+// Pressure callers supply the frame behind their decision. A true result
+// requires that caller to resample before escalating to a tenant.
+func (p *standbyPool) EvictFor(ctx context.Context, why standbyReason, observedAt time.Time) (bool, error) {
 	p.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		p.mu.Unlock()
@@ -514,13 +537,16 @@ func (p *standbyPool) EvictFor(ctx context.Context, why standbyReason) (bool, er
 		p.mu.Unlock()
 		ok, err := f.wait(ctx)
 		if pressure && err == nil {
-			err = p.awaitDrainSample(ctx)
+			p.mu.Lock()
+			after := p.lastSettledAt
+			p.mu.Unlock()
+			err = p.awaitSettlementSample(ctx, after)
 		}
 		return ok, err
 	}
-	if pressure && !p.drainSampleAfter.IsZero() {
+	if after := p.lastSettledAt; pressure && !after.IsZero() && !observedAt.After(after) {
 		p.mu.Unlock()
-		return true, p.awaitDrainSample(ctx)
+		return true, p.awaitSettlementSample(ctx, after)
 	}
 	if pressure && p.probing {
 		p.mu.Unlock()
@@ -574,16 +600,17 @@ func (p *standbyPool) EvictFor(ctx context.Context, why standbyReason) (bool, er
 			_, retireErr = fill.wait(cleanup)
 		}
 		f.err = retireErr
+		settledAt := time.Now()
 		if why != evictDrain && retireErr == nil {
-			f.err = p.resources.AwaitStandbySample(cleanup, time.Now())
+			f.err = p.resources.AwaitStandbySample(cleanup, settledAt)
 		}
 		p.mu.Lock()
 		lost := retireErr != nil
 		if victim != nil {
 			lost = p.finishLocked(victim, retireErr)
 		}
-		if why == evictDrain && retireErr == nil {
-			p.drainSampleAfter = time.Now()
+		if retireErr == nil && settledAt.After(p.lastSettledAt) {
+			p.lastSettledAt = settledAt
 		}
 		p.recordEvictionLocked(why, started, lost)
 		p.quietUntil = p.agent.wallTime().Add(standbyQuietPeriod)
@@ -646,26 +673,12 @@ func (p *standbyPool) recordEvictionLocked(why standbyReason, started time.Time,
 	}
 }
 
-// A bulk drain need not wait for a physical sample per birth. Any pressure
-// caller joining it, even just after the last retirement, must resample.
-func (p *standbyPool) awaitDrainSample(ctx context.Context) error {
-	p.mu.Lock()
-	after := p.drainSampleAfter
-	p.mu.Unlock()
-	if after.IsZero() {
-		return nil
-	}
+// A bulk drain need not wait for a physical sample per birth. Waiting for
+// one consumer never clears the barrier for another consumer's older frame.
+func (p *standbyPool) awaitSettlementSample(ctx context.Context, after time.Time) error {
 	wait, cancel := context.WithTimeout(ctx, agentHTTPDrainTimeout(p.agent.cfg.Worker.OperationTimeoutSeconds))
 	defer cancel()
-	if err := p.resources.AwaitStandbySample(wait, after); err != nil {
-		return err
-	}
-	p.mu.Lock()
-	if p.drainSampleAfter == after {
-		p.drainSampleAfter = time.Time{}
-	}
-	p.mu.Unlock()
-	return nil
+	return p.resources.AwaitStandbySample(wait, after)
 }
 
 func (p *standbyPool) pause() {
@@ -710,13 +723,19 @@ func (p *standbyPool) drain(ctx context.Context) error {
 	}
 	var result error
 	for range limit {
-		ok, err := p.EvictFor(ctx, evictDrain)
+		ok, err := p.EvictFor(ctx, evictDrain, time.Time{})
 		result = errors.Join(result, err)
 		if !ok {
 			break
 		}
 	}
-	p.reconcileFences(ctx)
+	// Once Close has joined the monitor, use the remaining drain budget for
+	// further dead-only batches, but never spin on an unproven live birth.
+	for {
+		if !p.reconcileFences(ctx) || p.agent.lifeCtx.Err() == nil || ctx.Err() != nil {
+			break
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.retainedLocked() || len(p.entries) != 0 {

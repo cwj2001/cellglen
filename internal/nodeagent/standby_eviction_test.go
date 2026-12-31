@@ -151,14 +151,14 @@ func TestStandbyTTLAndRefillBounds(t *testing.T) {
 	}
 	expires := at.Add(30 * time.Second)
 	setWallTime(h.agent, expires.Add(-time.Nanosecond))
-	if ok, _ := p.EvictFor(t.Context(), evictTTL); ok {
+	if ok, _ := p.EvictFor(t.Context(), evictTTL, time.Time{}); ok {
 		t.Fatal("standby expired too early")
 	}
 	setWallTime(h.agent, expires)
 	if p.hasCandidate(vm.TemplateID, vm.TemplateIdentity) {
 		t.Fatal("expired standby was consumed")
 	}
-	_, err := p.EvictFor(t.Context(), evictTTL)
+	_, err := p.EvictFor(t.Context(), evictTTL, time.Time{})
 	mustOK(t, err)
 	if len(e.retired) != 1 || p.anonymous(vm.NativeID) {
 		t.Fatal("idle TTL did not retire the standby")
@@ -181,7 +181,7 @@ func TestStandbyFailedVictimNeverReentersPool(t *testing.T) {
 	e.onRetire = func(context.Context) error { return lost }
 	vm := openStandby(t, h, e)
 	p := h.agent.standbyPool
-	ok, err := p.EvictFor(t.Context(), evictSlots)
+	ok, err := p.EvictFor(t.Context(), evictSlots, time.Time{})
 	if !ok || !errors.Is(err, lost) {
 		t.Fatalf("missing retirement error: %v %v", ok, err)
 	}
@@ -224,6 +224,15 @@ func TestStandbyOnlyOneClaimCanPop(t *testing.T) {
 		t.Fatalf("claims=%d; raw charge %+v", len(popped), h.resources.Status())
 	}
 	entry := <-popped
+	if p.hasCandidate(vm.TemplateID, vm.TemplateIdentity) {
+		t.Fatal("popped birth remained available")
+	}
+	p.mu.Lock()
+	misses := p.metrics.claims[claimMiss]
+	p.mu.Unlock()
+	if misses != uint64(cap(popped)-1) {
+		t.Fatalf("claim miss count included a candidate probe: %d", misses)
+	}
 	mustOK(t, e.consume(vm))
 	p.mu.Lock()
 	p.finishLocked(entry, nil)

@@ -1164,6 +1164,11 @@ func (a *Agent) Close() error {
 		if pool := a.standbyPool; pool != nil {
 			pool.resources.SetStandbyEvictionSignal(nil)
 			pool.engine.SetStandbySlotReclaimer(nil)
+			// The monitor has stopped. Give retained births a final proof
+			// attempt even if the previous sweep backed off.
+			pool.mu.Lock()
+			pool.nextProbe = time.Time{}
+			pool.mu.Unlock()
 			drainCtx, cancel := pool.drainContext()
 			a.closeErr = pool.drain(drainCtx)
 			// No monitor remains after Wait. Retry only pre-effect failures,

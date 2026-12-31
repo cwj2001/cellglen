@@ -55,7 +55,9 @@ func (p *standbyPool) matchLocked(templateID, identity string, pop bool) *standb
 		}
 		return e
 	}
-	p.metrics.claims[claimMiss]++
+	if pop {
+		p.metrics.claims[claimMiss]++
+	}
 	return nil
 }
 

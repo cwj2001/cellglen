@@ -30,6 +30,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/qos"
 	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
+	"github.com/mattn/go-sqlite3"
 )
 
 type fcStandbyTestDriver struct {
@@ -678,8 +679,8 @@ func TestPrepareStandbyStatusReadFailureReleasesUnstartedReservation(t *testing.
 }
 
 func TestPrepareStandbyPreemptionPreservesDispatchedBirth(t *testing.T) {
-	for _, direct := range []bool{false, true} {
-		t.Run(map[bool]string{false: "operation-parent", true: "direct"}[direct], func(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		t.Run(map[bool]string{false: "preemption", true: "shutdown"}[shutdown], func(t *testing.T) {
 			f, d, _, tpl := standbyEngineFixture(t, "")
 			f.w.config.OperationTimeoutSeconds = 30
 			operation, stop := context.WithTimeout(t.Context(), 15*time.Second)
@@ -687,11 +688,12 @@ func TestPrepareStandbyPreemptionPreservesDispatchedBirth(t *testing.T) {
 			type requestKey struct{}
 			ctx, preempt := context.WithCancel(context.WithValue(operation, requestKey{}, 42))
 			defer preempt()
-			if !direct {
-				ctx = WithStandbySpawnContext(ctx, operation)
-			}
 			d.afterSpawn = func(preemptible, ack context.Context) error {
-				preempt()
+				if shutdown {
+					stop()
+				} else {
+					preempt()
+				}
 				got, bounded := ack.Deadline()
 				want, _ := operation.Deadline()
 				if !errors.Is(preemptible.Err(), context.Canceled) || !bounded || !got.Equal(want) || ack.Err() != nil ||
@@ -722,17 +724,12 @@ func TestPrepareStandbyPreemptionPreservesDispatchedBirth(t *testing.T) {
 	}
 }
 
-func TestPrepareStandbyACKStillObservesOperationShutdown(t *testing.T) {
-	f, _, _, _ := standbyEngineFixture(t, "")
-	operation, shutdown := context.WithCancel(t.Context())
-	defer shutdown()
-	foreground, preempt := context.WithCancel(operation)
-	defer preempt()
-	ack, stop := f.w.standbySpawnACK(WithStandbySpawnContext(foreground, operation))
-	defer stop()
-	shutdown()
-	if !errors.Is(ack.Err(), context.Canceled) {
-		t.Fatalf("shutdown did not cancel the bounded spawn ACK: %v", ack.Err())
+func TestStandbySpawnACKCapsUnboundedCaller(t *testing.T) {
+	cfg := Config{OperationTimeoutSeconds: 3}
+	ack, cancel := cfg.StandbySpawnACK(context.Background())
+	defer cancel()
+	if deadline, ok := ack.Deadline(); !ok || deadline.After(time.Now().Add(3*time.Second)) || ack.Err() != nil {
+		t.Fatalf("unbounded spawn acknowledgement: %v, %v", deadline, ack.Err())
 	}
 }
 
@@ -791,6 +788,60 @@ func TestPrepareStandbyFinishRetryRetiresOnlyAfterSettlement(t *testing.T) {
 			assertStandbyRetired(t, f, d, standby)
 		})
 	}
+}
+
+func TestPrepareStandbyReadyFinishRetryRemainsRetirementOnly(t *testing.T) {
+	f, d, i, tpl := standbyEngineFixture(t, "")
+	n := f.w.resources
+	var unlock func()
+	d.prepared = func(fcSnapshot, string, fcNetwork) {
+		// Lock out the writer after registration, without cancelling the fill.
+		interruptNativeLedgerAck(t, n, func(conn driver.Conn, tx driver.Tx) error {
+			fcMust(t, tx.Commit())
+			_, err := conn.(driver.ExecerContext).ExecContext(t.Context(), "PRAGMA busy_timeout=0", nil)
+			fcMust(t, err)
+			unlock = runtimeCPULockLedger(t, n, "immediate")
+			return nil
+		})
+	}
+	standby, err := f.PrepareStandby(t.Context(), testStandbyID, tpl.id, tpl.identity)
+	var startup *StartupError
+	sqliteErr, sqlite := errors.AsType[sqlite3.Error](err)
+	if standby == nil || standby.Birth.PID != uint32(d.birth.PID) || standby.Birth.StartTicks != d.birth.StartTicks ||
+		!errors.As(err, &startup) || startup.CleanupComplete() || !startup.NativeStarted() || IsIndeterminateCustody(err) ||
+		!errors.Is(err, ErrStandbyRetirementRetry) || !sqlite || sqliteErr.Code != sqlite3.ErrBusy {
+		t.Fatalf("ready Finish lost its exact retirement-only continuation: %+v, %v", standby, err)
+	}
+	assertUnpublished := func() {
+		t.Helper()
+		n.mu.Lock()
+		_, ready := n.readyStandbys[standby.NativeID]
+		_, evictable := n.evictableStandbys[standby.NativeID]
+		n.mu.Unlock()
+		if ready || evictable || n.PublishStandby(standby.NativeID, standby.Geometry) {
+			t.Fatal("failed readiness was published")
+		}
+	}
+	assertUnpublished()
+	if err := f.RetireStandby(t.Context(), standby); !errors.Is(err, ErrStandbyRetirementRetry) || IsIndeterminateCustody(err) {
+		t.Fatalf("retirement did not wait for Finish settlement: %v", err)
+	}
+	assertStandbyRetirementPending(t, f, d, standby, nativeFilling)
+
+	unlock()
+	n.retryPendingLedgerSettlements()
+	assertUnpublished()
+	if claim, err := f.ClaimStandby(t.Context(), standby.NativeID, i.ID, standby.Geometry, standby.Birth); claim != nil || !errors.Is(err, errNativeBinding) {
+		t.Fatalf("failed readiness became directly claimable after retry: %v", err)
+	}
+	if _, err := f.ProvisionStandby(t.Context(), i, core.Storage{}, standby); err == nil || d.resumes != 0 {
+		t.Fatalf("retirement-only standby became activatable after retry: %v", err)
+	}
+	fcMust(t, f.RetireStandby(t.Context(), standby))
+	if d.stops != 1 || d.cleans != 1 || d.kills != 0 {
+		t.Fatal("retry did not retire the exact registered birth")
+	}
+	assertStandbyRetired(t, f, d, standby)
 }
 
 func TestPrepareStandbyReturnsRegisteredBirthForRetirementReproof(t *testing.T) {
