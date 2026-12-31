@@ -8,6 +8,7 @@
 <a id="v010-current-release"></a>
 <a id="v020-next"></a>
 
+<a id="v095-current-release"></a>
 <a id="v094-current-release"></a>
 <a id="v093-current-release"></a>
 <a id="v092-current-release"></a>
@@ -18,6 +19,15 @@
 <a id="v080-current-release"></a>
 <a id="v071-current-release"></a>
 <a id="v070-current-release"></a>
+
+## v0.9.5 — Shipped (2026-12-31): Cold-Restore Optimization, Guest Containment & Builder Operations
+
+- **Cold-restore startup:** Prevented startup CPU double-charging, tightened monitor polling and checkpoint handoff, and raised the host inotify instance floor.
+- **Guest workload containment:** Made `envd` PID 1 with signal-driven orphan reaping and separate fail-closed cgroup v2 budgets for command and PTY workloads.
+- **Builder operations:** Added a standalone remote template builder `systemd` profile.
+- **Live KVM qualification passed:** Admitted `3,920/3,920` VMs across two heterogeneous nodes. Sync `c=1000` reached `64.7 VMs/s` (`+15.1%` vs. `v0.9.4`), and the guest stayed responsive with its user workload group saturated.
+
+See the [release notes](CHANGELOG.md#095---2026-12-31), [project status and limits](docs/reference/limits.md), and [live KVM results](docs/operations/benchmarks.md#v095-live-kvm).
 
 ## v0.9.4 — Shipped (2026-12-31): Cold-Restore Throughput & Tier-2 Credential Substitution
 
@@ -31,7 +41,7 @@ See the [release notes](CHANGELOG.md#094---2026-12-31), [project status and limi
 
 - **Runtime custody & storage correctness:** Isolated single-sandbox `runtimeCPU` unknown-custody fences per sandbox ID with dead-only guarded cleanup (eliminating node-wide `ledger_unavailable` lockouts), extended S3 Checkpoint GC `companionLease` + `If-Match` protection to `archives/` and `specs/`, hardened local/S3 volume deletion, multi-volume rollback, atomic rewind descriptors, and `vmm-helper` `16 s` reconnect and `16`-slot parallel wave orphan sweeping (`3.15×–3.67×` faster).
 - **Memory density, control-plane bounds & S3 batch teardown:** Shipped `CELLGLEN_FC_MEM_BACKEND=hybrid` (`-55.8%` host PSS across 64 concurrent `1c/512M` VMs), S3 multi-object batch deletes (`200×+` fewer RPCs on 256 MiB volume teardown), slimmed controller template caches with per-template generation fencing, and bounded off-heap template build log persistence.
-- **Kubernetes/Helm & Day-2 observability closure:** Eliminated Helm `readOnlyRootFilesystem` `EROFS` crashes and read-only PostgreSQL `data-gateway` startup crashes, fixed the `egressaudit.Collector` `"allow"` cache leak, added dedicated controller read-only metrics tokens, Helm `node-agent` mTLS `ServiceMonitor`, event-sink webhook auth/CA support, TLS expiry and OOM/WAL/outbox alerts, and `--offline` `upgrade preflight`.
+- **Kubernetes/Helm & production observability:** Eliminated Helm `readOnlyRootFilesystem` `EROFS` crashes and read-only PostgreSQL `data-gateway` startup crashes, fixed the `egressaudit.Collector` `"allow"` cache leak, added dedicated controller read-only metrics tokens, Helm `node-agent` mTLS `ServiceMonitor`, event-sink webhook auth/CA support, TLS expiry and OOM/WAL/outbox alerts, and `--offline` `upgrade preflight`.
 - **Live KVM qualification & heavy regression passed:** Passed `7/7` new-feature qualification tracks (`V1`–`V7`, including `134/134` live kernel `cgroup v2` tests) and `9/9` heavy bare-metal KVM regression & chaos tracks (`>5,000` real microVMs, `0` regressions vs. `v0.9.1`/`v0.9.2`).
 
 See the [release notes](CHANGELOG.md#093---2026-12-31), [project status and limits](docs/reference/limits.md), and [live KVM results](docs/operations/benchmarks.md#v093-live-kvm).
@@ -73,10 +83,10 @@ See the [release notes](CHANGELOG.md#090---2026-12-27) and [project status and l
 
 See the [release notes](CHANGELOG.md#080---2026-12-26) and [project status and limits](docs/reference/limits.md).
 
-## v0.7.1 — Shipped (2026-12-24): Stabilization, 24h Soak/Chaos & Day-2 Config Lightening
+## v0.7.1 — Shipped (2026-12-24): Stabilization, 24h Soak/Chaos & Runtime Configuration
 
 - **P0/P1 correctness and regression coverage:** Fixed the live-caught `runtimeCPU` transient cgroup retire-busy P0 (`7ffb8d14`, preventing permanent `ledger_unavailable` fencing under heavy concurrent teardown). Qualified PostgreSQL and in-memory keyed-create owner binding (`D3+M2`), async queue resource reservation and P2C visibility (`M3`), async `202` metering and `AsyncEventSink.DroppedCount` (`M1`), and off-lock batch commits in `claimQueuedLocked` (`D2`). Covered `/pty` pre-reservation and the three-state replay lifecycle with the `D4` cancellation regression test, and used one `recovery-head` to eliminate quadratic (`O(N²)`) S3 failover scans.
-- **Day-2 custody and config:** Removed mutable `operationTimeoutSeconds`, `balloon`, and direct-peer `portMin`/`portMax` from `journalCustody`. Added `controlCIDRs` and tiered, non-draining updates for safe `vmm-helper.json` fields (`SIGHUP` `sharedFS` export reload). Kept `uidBase`, `stateDir`, `networkIPv6`, and ceiling narrowing drain-gated; kept `controlAddresses` numeric-only, with no DNS fallback. Allowed pool shrink and `runtimeCPU` quota updates with zero residents. Added `worker.memBackend` JSON configuration (preserving explicit env overrides), human-readable `Duration` strings on `writeGuard` and `burstPressure`, and `checkpointStore` camelCase aliases (CLI and Helm generators continue to populate `managementBodyTimeoutSeconds`). Kept `file` vs. `uffd` explicit for Linux `< 6.4` safety.
+- **Runtime configuration updates:** Removed mutable `operationTimeoutSeconds`, `balloon`, and direct-peer `portMin`/`portMax` from `journalCustody`. Added `controlCIDRs` and tiered, non-draining updates for safe `vmm-helper.json` fields (`SIGHUP` `sharedFS` export reload). Kept `uidBase`, `stateDir`, `networkIPv6`, and ceiling narrowing drain-gated; kept `controlAddresses` numeric-only, with no DNS fallback. Allowed pool shrink and `runtimeCPU` quota updates with zero residents. Added `worker.memBackend` JSON configuration (preserving explicit env overrides), human-readable `Duration` strings on `writeGuard` and `burstPressure`, and `checkpointStore` camelCase aliases (CLI and Helm generators continue to populate `managementBodyTimeoutSeconds`). Kept `file` vs. `uffd` explicit for Linux `< 6.4` safety.
 - **Template and mixed-spec startup:** Preserved sparse extents during template capture (`spec-8c16g` `17 GiB → 393 MiB`), validated multiple templates in parallel at startup (`245 s → 130 s`), and added `runtimeCPU.scaleByVcpu`.
 - **Operations documentation:** Published the standalone [observability guide](docs/operations/observability.md) and refreshed `day-two.md`, `upgrades.md`, and `security.md` to current hot-reload and `v0.7.1` persisted-format compatibility rules.
 - **Rolling-upgrade wire foundation:** Added unknown-field tolerance on internal Wire RPC observation responses across controller, node-agent, and `envd`, while keeping local configuration parsing strict with `DisallowUnknownFields()`.
@@ -95,21 +105,20 @@ See the [release notes](CHANGELOG.md#070---2026-12-22), [project status and limi
 
 CellGlen remains a microVM infrastructure layer. Calling platforms own tenant accounts, scoped tenant API keys, quotas, and billing, using CellGlen's metering and audit events.
 
-## v0.9.5 — Planned: Cold-Restore Optimization, Guest Containment & Builder Operations
+## v0.9.6 — Planned: Lean Bare-Metal Wave A
 
-- Optimize cold-restore CPU work and startup latch coordination.
-- Run guest `envd` as PID 1 with cgroup v2 workload containment.
-- Add `systemd` support for standalone Builder deployments.
+- Reduce cold-restore overhead on bare-metal execution nodes without weakening workload isolation or resource accounting.
+- Qualify throughput, tail latency, and idle resource use on live KVM before moving to warm standby.
 
-## v0.9.6 — Planned: Warm Standby Pool
+## v0.9.7 — Planned: Anonymous Warm Standby
 
-- Add a Warm Standby pool to serve new sandbox creates from pre-initialized capacity.
+- Serve new sandbox creates from a pool of pre-initialized capacity with no tenant identity or credentials assigned before claim.
 
 <a id="v10-production-scale"></a>
 
 ## v1.0.0 — Longer-Term Horizon: Rolling-Upgrade & Production Freeze
 
-`v1.0.0` is intentionally not scheduled immediately after `v0.9.4`. CellGlen will remain in the `v0.9.x` line through additional stability, throughput, operational-hardening, and production-soak iterations before committing to a long-term API and persisted-format freeze.
+`v1.0.0` is intentionally not scheduled immediately after `v0.9.5`. CellGlen will remain in the `v0.9.x` line through additional stability, throughput, operational-hardening, and production-soak iterations before committing to a long-term API and persisted-format freeze.
 
 - Qualify mixed-version rolling upgrades and publish a formal version support policy.
 - Freeze production APIs, persisted formats and operational defaults only after sustained multi-release stability, large-fleet endurance, failure recovery and rollback qualification.

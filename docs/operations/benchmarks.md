@@ -1,8 +1,44 @@
 # Benchmarks and capacity sizing
 
-This page records **`v0.9.4`** live KVM `T7` Layer 1 cold-restore throughput results, **`v0.9.3`** live KVM release qualification and 9-track heavy regression/chaos results, **`v0.9.2`** live KVM release qualification and 10-track benchmark results, **`v0.9.1`** live KVM adversarial limit-break and core-service crash-recovery qualification results, and **`v0.7.1`** live KVM controlled ablations, 24-hour multi-node extreme chaos/oversubscription soak results, and 1,000-VM mixed-spec RAM cliff measurements, followed by earlier release comparisons and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
+This page records **`v0.9.5`** live KVM `T7` cold-restore and guest containment qualification, **`v0.9.4`** live KVM `T7` Layer 1 cold-restore throughput results, **`v0.9.3`** live KVM release qualification and 9-track heavy regression/chaos results, **`v0.9.2`** live KVM release qualification and 10-track benchmark results, **`v0.9.1`** live KVM adversarial limit-break and core-service crash-recovery qualification results, and **`v0.7.1`** live KVM controlled ablations, 24-hour multi-node extreme chaos/oversubscription soak results, and 1,000-VM mixed-spec RAM cliff measurements, followed by earlier release comparisons and the `v0.1.0` bare-metal, HA, and soak baselines. MiB totals and per-VM means are independently rounded; percentiles are shown as recorded. Benchmark on your own hardware to size production workloads.
 
 Benchmark harnesses live in [`validation/benchmarks/`](https://github.com/cwj2001/cellglen/blob/main/validation/benchmarks/README.md) — **destructive tests intended only for dedicated, disposable test deployments.**
+
+<a id="v095-live-kvm"></a>
+
+## v0.9.5 live KVM `T7` cold-restore and guest containment qualification
+
+The `T7` burst qualification admitted all `3,920/3,920` VMs (`100%`) across two heterogeneous KVM execution nodes. Sync `201` measures creates that return ready. Async `202` records HTTP acceptance and readiness separately. Throughput is successful VMs divided by wall time, rounded to one decimal place.
+
+The T7 harness reused an older `v0.9.2` report label. Its final benchmark binaries identify `4ef0651b`, the pre-squash `v0.9.5` candidate. These are candidate measurements, not a rerun on the final release tag.
+
+| Workload | Succeeded | Throughput | Wall time | Ready P50 / P99 | Accept P99 |
+| --- | --- | --- | --- | --- | --- |
+| Sync `c=64` | `64/64` | **`75.1 VMs/s`** | `851.9 ms` | `518.42 ms` / `808.67 ms` | — |
+| Sync `c=128` | `128/128` | **`82.8 VMs/s`** | `1,545.17 ms` | `733.09 ms` / `1,410.9 ms` | — |
+| Sync `c=256` | `256/256` | **`71.0 VMs/s`** | `3,607.14 ms` | `1,223.78 ms` / `3,386.05 ms` | — |
+| Sync `c=512` | `512/512` | **`62.4 VMs/s`** | `8,203.81 ms` | `2,604.15 ms` / `7,785.44 ms` | — |
+| Sync `c=1000` | `1000/1000` | **`64.7 VMs/s`** | `15,446.04 ms` | `4,880.37 ms` / `13,717.41 ms` | — |
+| Async `c=64` | `64/64` | `80.9 VMs/s` | `790.63 ms` | `527.19 ms` / `711.18 ms` | `171.98 ms` |
+| Async `c=128` | `128/128` | `81.9 VMs/s` | `1,563.33 ms` | `748.11 ms` / `1,473.13 ms` | `393.9 ms` |
+| Async `c=256` | `256/256` | `80.6 VMs/s` | `3,174.68 ms` | `1,378.87 ms` / `2,816.41 ms` | `772.66 ms` |
+| Async `c=512` | `512/512` | `69.4 VMs/s` | `7,379.31 ms` | `2,902.42 ms` / `6,863.97 ms` | `2,167.01 ms` |
+| Async `c=1000` | `1000/1000` | **`62.8 VMs/s`** | `15,923.83 ms` | `1,099.97 ms` / `4,265.94 ms` | `347.49 ms` |
+
+Sync `c=1000` throughput was `2.30×` the `v0.9.3` baseline (`28.1 VMs/s`) and `+15.1%` over `v0.9.4` (`56.2 VMs/s`). At `c=128`, `c=256`, and `c=512`, Sync throughput was lower than in `v0.9.4`.
+
+### Live guest PID 1 and workload containment
+
+| Check | Verified `v0.9.5` result |
+| --- | --- |
+| PID 1 and cgroup v2 budgets | `envd` was PID 1; `/user` had `pids.max=360` and `/pty` had `pids.max=180`, both with `cpu.weight=20`. |
+| Signal-driven orphan reaping | Reaped `50/50` orphaned grandchildren (`ZOMBIES=0`). |
+| Saturated user workload group | With `USER_CUR=360`, `/exec` returned `HTTP 500` without falling back to the root cgroup. `/health` returned `204` in `9.78 ms`; `/pty` ran in `8.9 ms` in its own group. |
+| Recovery | The guest recovered after the fork-bomb test (`RECOVERED=1`, `USER_CUR=2`). |
+
+### Four-way single-node ablation
+
+The ablation compared Layer 1 host binaries and templates, the new guest template alone, the candidate host build with the new template, and that same candidate with `halt_poll_ns=0`. With the new guest template and the host's original `halt_poll_ns=200000`, the candidate host build that bypassed UFFD demand deferral (`W4a`) fell from `42.5 VMs/s` to `38.5 VMs/s` at Sync `c=512` compared with the Layer 1 host build. Forcing `halt_poll_ns=0` (`W2c`) on the candidate raised Sync `c=64` P50 from `628 ms` to `779 ms` without an idle CPU saving. Neither change shipped.
 
 <a id="v094-live-kvm"></a>
 
@@ -125,14 +161,14 @@ Each run issued 128 create requests (`0` errors across all runs). The ablation i
 - **Zero volume-slot overhead:** 4 pre-allocated workspace volume slots (`38.92/s`) matched 0 slots (`38.47/s`).
 - **Warm-pool sizing:** Sizing `CELLGLEN_VMM_HELPER_WARM_POOL` to `128` for `c=128` cut hot-path `delta_netns` from `104` to `19`, lifting `netns c=128` from `32.75` to **`40.34/s` (`+23.2%`)** and setting a new single-node `base-vsock` high of **`65.78 creates/s`**.
 - **Template build & sparse capture gains:** 9 mixed-spec templates across both nodes dropped from `623 s` to **`274 s` (`2.27×` faster)**; `spec-8c16g` on-disk size shrank from `17 GiB` to **`393 MiB` (`44.3×` smaller)**; `Node-HighMem` 5-template cold start dropped from `~245 s` to **`130 s` (`1.88×` faster)**.
-- **Day-2 & kernel `scaleByVcpu`:** `5/5` single-node Day-2 checks passed (live non-draining `policy-apply`, `SIGHUP` `sharedFS` reload, `40/40` PTY short commands with replay, async `202` idempotency + `409` mismatch + wait-on-exec); kernel cgroup v2 `cpu.max` verified `100000/100000`, `400000/100000`, and `800000/100000` on simultaneous `1c`/`4c`/`8c` VMs.
+- **Single-node operations & kernel `scaleByVcpu`:** `5/5` operational checks passed (live non-draining `policy-apply`, `SIGHUP` `sharedFS` reload, `40/40` PTY short commands with replay, async `202` idempotency + `409` mismatch + wait-on-exec); kernel cgroup v2 `cpu.max` verified `100000/100000`, `400000/100000`, and `800000/100000` on simultaneous `1c`/`4c`/`8c` VMs.
 
 ### Two-node 24-hour extreme chaos, mixed-spec & oversubscription soak (48 vCPU)
 
 Dynamic-registry two-node cluster (`Node-HighMem` + `Node-Compute`, PostgreSQL 16, MinIO S3, standalone `data-gateway`) running continuously for **`24h 01m 58s`**:
 
 - **Scale & mix:** **~49,000+ real KVM microVMs** created and destroyed (`15,926` rolling mixed-spec across `1c/512M`, `2c/4G`, `4c/8G`, `8c/16G`; `93` sawtooth burst waves with `27,679` admitted, `13,009` graceful `503` with `Retry-After`, and **`0` unexpected burst errors**; `912/912` async wait-on-exec OK).
-- **Oversubscription & chaos:** **`46/46`** dual-node RAM+CPU oversubscription storms passed (`644/644` stress checks `corrupt=0`, `736/736` mid-storm creates `201`); **`41/41` (`100%`)** destructive chaos & Day-2 drills passed (`live_policy_apply` ×7, `SIGHUP sharedFS` ×7, `active_drain_uncordon` ×7, `SIGKILL node-1` ×7, `SIGHUP controller` ×7, `PG 2s pause writeGuard` ×6); **`3,781/3,782` (`99.974%`)** continuous `W1`/`W2`/`W3`/Checkpoint/PTY feature cycles passed.
+- **Oversubscription & chaos:** **`46/46`** dual-node RAM+CPU oversubscription storms passed (`644/644` stress checks `corrupt=0`, `736/736` mid-storm creates `201`); **`41/41` (`100%`)** destructive chaos & operational drills passed (`live_policy_apply` ×7, `SIGHUP sharedFS` ×7, `active_drain_uncordon` ×7, `SIGKILL node-1` ×7, `SIGHUP controller` ×7, `PG 2s pause writeGuard` ×6); **`3,781/3,782` (`99.974%`)** continuous `W1`/`W2`/`W3`/Checkpoint/PTY feature cycles passed.
 - **Persistent canary SLA:** Baseline **`161,497/161,633` (`99.916%`)**, P50 **`6.82 ms`**, P95 **`7.98 ms`**, P99 **`9.17 ms`**; storm **`6,660/6,660` (`100.0%`)**, P50 **`6.94 ms`**, P99 **`39.63 ms`**.
 - **Zero leaks & zero errors:** `controller` `123.6 → 114.5 MiB` (`21 fd`), `data-gateway` `31.1 → 32.6 MiB` (`11 fd`), `Node-HighMem` `684.7 → 714.6 MiB` (`293 → 280 fd`, `vmm-helper` `32.9 → 34.8 MiB`), `Node-Compute` `299.5 → 285.5 MiB` (`200 → 190 fd`, `vmm-helper` `29.1 → 30.0 MiB`); `dmesg_oom = 0`, `event_sink_dropped = 0`, **`0` `ERROR` lines across all 7 daemon logs**, SQLite `PRAGMA integrity_check = ok`, `integrity_fences = 0`, and `0` orphan processes/netns/veths.
 
@@ -282,7 +318,7 @@ The same `Node-HighMem` host ran both versions in comparable queue mode, with XF
 
 The execution pool combined `Node-HighMem` (32 vCPU, `maxInstances: 512`) and `Node-Compute` (16 vCPU, `maxInstances: 256`) — 48 vCPU total — with `nodes: []`, `capacity-v1`, `placementP2C: true`, `writeGuard.mode: aimd`, and the default CoDel-style eight-wave startup buffer (`2 s` target / `6 s` maximum sojourn).
 
-**Day-2 cluster smoke: 8/8 PASS.** Checks covered `/readyz?verbose` and `/readyz?exclude=pg`, hardware fingerprints on both nodes (32 and 16 vCPUs), and active `POST /v2/nodes/{id}/drain` on `Node-HighMem`, which evicted all `4/4` live Firecracker VMs resident on that node with `remaining: 0`. The `ClusterEventLog` recorded the audit trail, new creates spilled over to `Node-Compute` during drain, and `POST /v2/nodes/{id}/ready` dynamically uncordoned `Node-HighMem` so creates succeeded on both nodes again.
+**Cluster operations smoke test: 8/8 PASS.** Checks covered `/readyz?verbose` and `/readyz?exclude=pg`, hardware fingerprints on both nodes (32 and 16 vCPUs), and active `POST /v2/nodes/{id}/drain` on `Node-HighMem`, which evicted all `4/4` live Firecracker VMs resident on that node with `remaining: 0`. The `ClusterEventLog` recorded the audit trail, new creates spilled over to `Node-Compute` during drain, and `POST /v2/nodes/{id}/ready` dynamically uncordoned `Node-HighMem` so creates succeeded on both nodes again.
 
 **Burst and spillover:** `0` transport/timeout errors, `0` orphan VMs, and `100%` of capacity `503`s returned `Retry-After: 1`. Latency percentiles are for admitted creates.
 
@@ -644,7 +680,7 @@ Data-plane sweep against 100 microVMs (controller RSS `104–126 MiB`; at 128-wa
 
 ## Multi-host HA failover, chaos, and two-worker scaling
 
-### 1. Dedicated 2-host Day-2 drill (PG16 + 2 controllers + gateway + 1 worker)
+### 1. Dedicated 2-host cluster operations drill (PG16 + 2 controllers + gateway + 1 worker)
 
 - **Failover & vault**: Cross-controller secret resolution, lifecycle ops, and gateway file/exec passed; killing 1 controller at 10 VMs let the survivor create 8 more (`18/18` gateway probes ok); `64/64` creates finished in `5.82 s` (`11.00/s`), gateway exec hit `155.8 ops/s` (`c=32`).
 - **Drain, rotation & guard**: Drain flipped both `/readyz` to `ready: true, admitting: false` (existing VMs stayed reachable; deleting both unblocked `drain --wait`, exit `0`); overlapping API key rotation + revocation (`401`/`200`), `--cert-days 180` leaf renewal across all 4 daemons, and `cannot_remove_last_node` (exit `2`) all passed with zero residue.
