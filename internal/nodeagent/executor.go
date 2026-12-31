@@ -1032,6 +1032,9 @@ recheckAdmission:
 		if policyErr != nil || acceptedImport && !slices.Equal(imported.RouteGrants, captured.CredentialRouteGrants) {
 			return refused("egress_not_permitted")
 		}
+		if _, err := admissionBrokerSessionProjection(captured.CredentialRouteGrants, q.brokerAdmission, validatedDynamicCreds); err != nil {
+			return refused("egress_not_permitted")
+		}
 
 		custodyCtx, cancelCustody := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
 		savedCeiling, err := readEgressCustody(custodyCtx, checks.journal.db)
@@ -1875,7 +1878,7 @@ func (a *Agent) runAdmitted(ctx context.Context, q command, i core.Instance, s c
 			break
 		}
 		if i.Egress.HasBroker() {
-			staged, sessErr := a.stageSandboxBrokerSession(i.ID, i.Egress.CredentialRoutes, q.brokerAdmission, validatedDynamicCreds)
+			staged, sessErr := a.stageSandboxBrokerSession(i.ID, i.Egress, q.brokerAdmission, validatedDynamicCreds)
 			if sessErr != nil {
 				err = sessErr
 				break

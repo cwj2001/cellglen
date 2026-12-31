@@ -29,21 +29,22 @@ type placementStorage struct {
 }
 
 type capacityRequest struct {
-	templateID  string
-	labels      labelScores
-	tolerations []Toleration
-	p2c         bool
-	async       bool
-	asyncToken  uint64
-	profile     imagespec.Profile
-	syncProfile bool // use pinned build geometry before the node has a catalog entry
-	storage     placementStorage
-	sampled     bool
-	refreshed   bool
-	nodes       [placementCandidates]*executionNode
-	count       int
-	tried       [placementCandidates]*executionNode
-	triedCount  int
+	requiresPlaceholderSubstitutions bool
+	templateID                       string
+	labels                           labelScores
+	tolerations                      []Toleration
+	p2c                              bool
+	async                            bool
+	asyncToken                       uint64
+	profile                          imagespec.Profile
+	syncProfile                      bool // use pinned build geometry before the node has a catalog entry
+	storage                          placementStorage
+	sampled                          bool
+	refreshed                        bool
+	nodes                            [placementCandidates]*executionNode
+	count                            int
+	tried                            [placementCandidates]*executionNode
+	triedCount                       int
 }
 
 func (d *executionRouter) beginObservation(n *executionNode) (nodeObservationState, bool) {
@@ -217,7 +218,8 @@ func (d *executionRouter) sampleCapacity(r *capacityRequest) {
 					weight = n.placement.headroom().startupSlots(demand.cpuMilli)
 				}
 			} else {
-				if !r.labels.allows(n) || !d.allowsScheduling(n, r.tolerations) {
+				if r.requiresPlaceholderSubstitutions && n.capabilityObserved && !n.info.DynamicPlaceholderSubstitutions ||
+					!r.labels.allows(n) || !d.allowsScheduling(n, r.tolerations) {
 					continue
 				}
 				if r.syncProfile {
@@ -334,7 +336,8 @@ func (d *executionRouter) capacityDemand(n *executionNode, r *capacityRequest, n
 	if d.byID[n.config.ID] != n || n.seen.IsZero() || now.Sub(n.seen) >= d.lease || slices.Contains(r.tried[:r.triedCount], n) {
 		return selectionDemand{}, false
 	}
-	if !r.labels.allows(n) || !d.allowsScheduling(n, r.tolerations) {
+	if r.requiresPlaceholderSubstitutions && !n.supportsPlaceholderSubstitutions() ||
+		!r.labels.allows(n) || !d.allowsScheduling(n, r.tolerations) {
 		return selectionDemand{}, false
 	}
 	p := n.placement.info

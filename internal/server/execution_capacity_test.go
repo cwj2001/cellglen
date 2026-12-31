@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -822,6 +823,61 @@ func TestCapacityFiltersBeforeSampling(t *testing.T) {
 				t.Fatalf("%d owners, start %d: missed both free nodes: %v", size, i, err)
 			}
 			complete()
+		}
+	}
+}
+
+func TestCapacityCreateRefreshesUnobservedSubstitutionOwners(t *testing.T) {
+	// Observed unsupported owners must not fill the bounded refresh sample.
+	const observedUnsupported = placementCandidates
+	d, nodes := capacityTestRouter(t, observedUnsupported+3)
+	capable := nodes[len(nodes)-1]
+	creates := make([]*keyedCreateNode, len(nodes))
+	for i, n := range nodes {
+		service := n.service.(*capacityTestService)
+		creates[i] = &keyedCreateNode{
+			e2bCompatMockService: &e2bCompatMockService{owner: n.info.Owner, instances: make(map[string]core.Instance)},
+		}
+		service.Service = creates[i]
+		if i < observedUnsupported {
+			continue
+		}
+		n.capabilityObserved = false
+		service.info.Placement = capacityTestProjection(service.info, 2, 7000)
+		switch {
+		case i == observedUnsupported+1:
+			// A positive cached bit is not evidence. Info remains unavailable.
+			n.info.DynamicPlaceholderSubstitutions = true
+		case n == capable:
+			service.info.DynamicPlaceholderSubstitutions = true
+			service.err = nil
+		default:
+			// Fresh capacity alone is insufficient: Info confirms no support.
+			service.err = nil
+		}
+	}
+	app := &Server{sandboxGateway: &sandboxGateway{
+		cfg: Config{PlacementProfile: "capacity-v1", TemplateID: "test", DefaultStorageMode: "none",
+			DefaultTimeoutSeconds: 30, MaxTimeoutSeconds: 60, ManagementBodyTimeoutSeconds: 2},
+		router: d, apiKeyHash: sha256.Sum256([]byte("test-key")),
+	}}
+	app.handler = app.routes()
+	const body = `{"network":{"allowOut":["api.example.test"],"rules":{"api.example.test":[{"transform":{"substitutions":[{"placeholder":"fixture-refresh-token","value":"fixture-refresh-secret"}]}}]}}}`
+	id := requireKeyedCreate(t, keyedCreate(t.Context(), app, "/v2/sandboxes", "substitution-refresh", body))
+	if owner, err := d.resolve(id); err != nil || owner != capable {
+		t.Fatalf("create did not reach the freshly observed capable owner: %v", err)
+	}
+	for i, n := range nodes {
+		var wantRefresh, wantCreate int32
+		if i >= observedUnsupported {
+			wantRefresh = 1
+		}
+		if n == capable {
+			wantCreate = 1
+		}
+		refresh, create := n.service.(*capacityTestService).calls.Load(), creates[i].calls.Load()
+		if refresh != wantRefresh || create != wantCreate {
+			t.Errorf("%s: refresh/create calls = %d/%d, want %d/%d", n.config.ID, refresh, create, wantRefresh, wantCreate)
 		}
 	}
 }

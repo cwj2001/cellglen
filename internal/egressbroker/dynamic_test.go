@@ -1,16 +1,19 @@
 package egressbroker
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,6 +81,298 @@ func TestValidateAndMatchDynamicRoutes(t *testing.T) {
 			t.Fatalf("ClearDynamicRoutes failed to wipe secret byte: %v", buf)
 		}
 	}
+}
+
+func tier2FixtureRoute() DynamicRoute {
+	return DynamicRoute{
+		Host: "api.example.test",
+		Substitutions: []PlaceholderSubstitution{{
+			Placeholder: "fixture-ph-a",
+			Secret:      []byte("synthetic-key"),
+		}},
+	}
+}
+
+func TestDynamicSubstitutionCanonicalOwnership(t *testing.T) {
+	route := tier2FixtureRoute()
+	route.Host = "*.EXAMPLE.TEST"
+	route.Headers = map[string][]byte{"X-Tenant": []byte("synthetic-tenant")}
+	route.SecretHeaders = []string{"X-Tenant"}
+	first := &route.Substitutions[0]
+	first.Methods = []string{"POST", "GET", "GET"}
+	first.PathPrefixes = []string{"/v2", "/v1/", "/v2"}
+	first.Surfaces = []PlaceholderSurface{SurfaceHeader, SurfaceQuery, SurfaceBody, SurfacePath}
+	first.HeaderNames = []string{"X-SECRET", "x-secret"}
+	first.QueryParams = []string{"userId", "userID", "userId"}
+	route.Substitutions = append(route.Substitutions, PlaceholderSubstitution{
+		Placeholder: "fixture-ph-b",
+		Secret:      []byte("min4"),
+		EnvVar:      "API_KEY",
+	})
+	input := []DynamicRoute{route}
+	defer ClearDynamicRoutes(input)
+	got, err := ValidateDynamicRoutes(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ClearDynamicRoutes(got)
+	expected := DynamicRoute{
+		Host: "*.example.test", Port: 443,
+		Headers:       map[string][]byte{"X-Tenant": []byte("synthetic-tenant")},
+		SecretHeaders: []string{"x-tenant"},
+		Substitutions: []PlaceholderSubstitution{
+			{
+				Placeholder:  "fixture-ph-a",
+				Secret:       []byte("synthetic-key"),
+				Methods:      []string{"GET", "POST"},
+				PathPrefixes: []string{"/v1/", "/v2"},
+				Surfaces:     []PlaceholderSurface{SurfaceHeader, SurfaceQuery, SurfaceBody, SurfacePath},
+				HeaderNames:  []string{"x-secret"},
+				QueryParams:  []string{"userID", "userId"},
+			},
+			{
+				Placeholder: "fixture-ph-b",
+				Secret:      []byte("min4"),
+				EnvVar:      "API_KEY",
+				Surfaces:    []PlaceholderSurface{SurfaceHeader},
+			},
+		},
+	}
+	change := func(r *DynamicRoute) {
+		r.Headers["X-Tenant"][0] = 'X'
+		r.SecretHeaders[0] = "changed"
+		sub := &r.Substitutions[0]
+		sub.Secret[0] = 'X'
+		sub.Methods[0] = "DELETE"
+		sub.PathPrefixes[0] = "/changed"
+		sub.Surfaces[0] = SurfacePath
+		sub.HeaderNames[0] = "x-changed"
+		sub.QueryParams[0] = "changed"
+	}
+	change(&input[0])
+	if !reflect.DeepEqual(got[0], expected) {
+		t.Fatal("validation failed to canonicalize or retained caller aliases")
+	}
+	cloned := CloneDynamicRoutes(got)
+	change(&cloned[0])
+	if !reflect.DeepEqual(got[0], expected) {
+		t.Fatal("clone affected the original route")
+	}
+
+	substitutions := got[0].Substitutions
+	secret, fixed := substitutions[0].Secret, got[0].Headers["X-Tenant"]
+	ClearDynamicRoutes(got)
+	if !bytes.Equal(secret, make([]byte, len(secret))) || !bytes.Equal(fixed, make([]byte, len(fixed))) ||
+		substitutions[0].Secret != nil || got[0].Substitutions != nil {
+		t.Fatal("retirement left secret bytes or references")
+	}
+	if cloned[0].Substitutions[1].Secret[0] != 'm' || cloned[0].Headers["X-Tenant"][0] != 'X' {
+		t.Fatal("retiring a route wiped an independently owned clone")
+	}
+	ClearDynamicRoutes(cloned)
+}
+
+func TestSubstitutionHeaderWhitespace(t *testing.T) {
+	for _, tc := range []struct {
+		secret   string
+		surfaces []PlaceholderSurface
+		valid    bool
+	}{
+		{" leading", nil, false}, // omitted surfaces default to header
+		{"trailing ", []PlaceholderSurface{SurfaceQuery, SurfaceHeader}, false},
+		{"\tleading", []PlaceholderSurface{SurfaceHeader}, false},
+		{"trailing\t", nil, false},
+		{"internal space", nil, true},
+		{" both ", []PlaceholderSurface{SurfaceQuery, SurfaceBody, SurfacePath}, true},
+	} {
+		route := tier2FixtureRoute()
+		route.Substitutions[0].Secret = []byte(tc.secret)
+		route.Substitutions[0].Surfaces = tc.surfaces
+		got, err := ValidateDynamicRoutes([]DynamicRoute{route})
+		if (err == nil) != tc.valid || tc.valid && string(got[0].Substitutions[0].Secret) != tc.secret {
+			t.Errorf("wrong whitespace handling for surfaces %v: %v", tc.surfaces, err)
+		}
+		ClearDynamicRoutes(got)
+	}
+}
+
+func TestDynamicSubstitutionRejectsUnsafeRules(t *testing.T) {
+	editSub := func(fn func(*PlaceholderSubstitution)) func(*DynamicRoute) {
+		return func(r *DynamicRoute) { fn(&r.Substitutions[0]) }
+	}
+	cases := map[string]func(*DynamicRoute){
+		"missing placeholder": editSub(func(s *PlaceholderSubstitution) { s.Placeholder = ""; s.EnvVar = "VALID_KEY" }),
+		"short placeholder":   editSub(func(s *PlaceholderSubstitution) { s.Placeholder = strings.Repeat("x", 11) }),
+		"long placeholder":    editSub(func(s *PlaceholderSubstitution) { s.Placeholder = strings.Repeat("x", 129) }),
+		"reserved prefix":     editSub(func(s *PlaceholderSubstitution) { s.Placeholder = "cg_PH_" + strings.Repeat("x", 23) }),
+		"url metacharacter":   editSub(func(s *PlaceholderSubstitution) { s.Placeholder = "fixture%ph-xx" }),
+		"unicode placeholder": editSub(func(s *PlaceholderSubstitution) { s.Placeholder = "fixture-ph-é" }),
+		"missing secret":      editSub(func(s *PlaceholderSubstitution) { s.Secret = nil }),
+		"short secret":        editSub(func(s *PlaceholderSubstitution) { s.Secret = []byte("123") }),
+		"long secret":         editSub(func(s *PlaceholderSubstitution) { s.Secret = bytes.Repeat([]byte("x"), 16<<10+1) }),
+		"invalid UTF-8 secret": editSub(func(s *PlaceholderSubstitution) {
+			s.Secret = append([]byte("synthetic-key"), 0xff)
+		}),
+		"control secret": editSub(func(s *PlaceholderSubstitution) { s.Secret = []byte("synthetic-key\r\n") }),
+		"DEL secret":     editSub(func(s *PlaceholderSubstitution) { s.Secret = []byte("synthetic-key\x7f") }),
+		"path slash": editSub(func(s *PlaceholderSubstitution) {
+			s.Surfaces, s.Secret = []PlaceholderSurface{SurfacePath}, []byte("synthetic-key/slash")
+		}),
+		"path backslash": editSub(func(s *PlaceholderSubstitution) {
+			s.Surfaces, s.Secret = []PlaceholderSurface{SurfacePath}, []byte("synthetic-key\\backslash")
+		}),
+		"invalid env name": editSub(func(s *PlaceholderSubstitution) { s.EnvVar = "INVALID-NAME" }),
+		"reserved env":     editSub(func(s *PlaceholderSubstitution) { s.EnvVar = "PATH" }),
+		"unknown surface":  editSub(func(s *PlaceholderSubstitution) { s.Surfaces = []PlaceholderSurface{"cookie"} }),
+		"duplicate surface": editSub(func(s *PlaceholderSubstitution) {
+			s.Surfaces = []PlaceholderSurface{SurfaceBody, SurfaceBody}
+		}),
+		"header selector without header surface": editSub(func(s *PlaceholderSubstitution) {
+			s.Surfaces, s.HeaderNames = []PlaceholderSurface{SurfaceQuery}, []string{"X-Key"}
+		}),
+		"query selector without query surface": editSub(func(s *PlaceholderSubstitution) {
+			s.QueryParams = []string{"api_key"}
+		}),
+		"query selector empty": editSub(func(s *PlaceholderSubstitution) {
+			s.Surfaces, s.QueryParams = []PlaceholderSurface{SurfaceQuery}, []string{""}
+		}),
+		"query selector control": editSub(func(s *PlaceholderSubstitution) {
+			s.Surfaces, s.QueryParams = []PlaceholderSurface{SurfaceQuery}, []string{"api\x7fkey"}
+		}),
+		"query selector unicode control": editSub(func(s *PlaceholderSubstitution) {
+			s.Surfaces, s.QueryParams = []PlaceholderSurface{SurfaceQuery}, []string{"api\u0085key"}
+		}),
+		"query selector invalid UTF-8": editSub(func(s *PlaceholderSubstitution) {
+			s.Surfaces, s.QueryParams = []PlaceholderSurface{SurfaceQuery}, []string{"api\xffkey"}
+		}),
+		"lowercase method": editSub(func(s *PlaceholderSubstitution) { s.Methods = []string{"get"} }),
+		"forbidden method": editSub(func(s *PlaceholderSubstitution) { s.Methods = []string{"CONNECT"} }),
+		"relative path":    editSub(func(s *PlaceholderSubstitution) { s.PathPrefixes = []string{"relative"} }),
+		"encoded path":     editSub(func(s *PlaceholderSubstitution) { s.PathPrefixes = []string{"/%2f"} }),
+		"path traversal":   editSub(func(s *PlaceholderSubstitution) { s.PathPrefixes = []string{"/a/../b"} }),
+		"path invalid UTF-8": editSub(func(s *PlaceholderSubstitution) {
+			s.PathPrefixes = []string{"/path\xff"}
+		}),
+		"provider route": func(r *DynamicRoute) { r.ProviderRoute = "provider" },
+		"bare wildcard":  func(r *DynamicRoute) { r.Host = "*" },
+		"public wildcard": func(r *DynamicRoute) {
+			r.Host = "*.com"
+		},
+		"fixed header selector overlap": func(r *DynamicRoute) {
+			r.Substitutions[0].HeaderNames = []string{"x-key"}
+			r.Headers = map[string][]byte{"X-Key": []byte("fixed")}
+		},
+	}
+	for _, name := range []string{"http_proxy", "HTTPS_PROXY", "AWS_CA_BUNDLE", "Bash_Env", "Node_TLS_Reject_Unauthorized"} {
+		cases["protected env "+name] = editSub(func(s *PlaceholderSubstitution) { s.EnvVar = name })
+	}
+	for _, name := range []string{
+		"Host", "Content-Length", "Content-Type", "CONTENT-ENCODING", "Accept-Encoding",
+		"Connection", "Keep-Alive", "Transfer-Encoding", "TE", "Trailer", "Upgrade",
+		"Proxy-Authenticate", "pRoXy-Authorization", "Proxy-Connection", "Proxy-Example", "invalid header", "\u212Aey",
+	} {
+		cases["forbidden header "+name] = editSub(func(s *PlaceholderSubstitution) { s.HeaderNames = []string{name} })
+	}
+	for _, name := range []string{"CONTENT-TYPE", "Content-Encoding"} {
+		cases["body conflicts with fixed "+name] = func(r *DynamicRoute) {
+			// Body on a different substitution still forbids fixed media metadata.
+			r.Substitutions = append(r.Substitutions, PlaceholderSubstitution{
+				Placeholder: "fixture-ph-b", Secret: []byte("another-key"), Surfaces: []PlaceholderSurface{SurfaceBody},
+			})
+			r.Headers = map[string][]byte{name: []byte("synthetic-fixed-value")}
+		}
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			route := tier2FixtureRoute()
+			mutate(&route)
+			got, err := ValidateDynamicRoutes([]DynamicRoute{route})
+			defer ClearDynamicRoutes(got)
+			if err == nil || got != nil || strings.Contains(err.Error(), "synthetic-key") {
+				t.Fatalf("unsafe rule accepted or secret-bearing error returned: %v", err)
+			}
+		})
+	}
+}
+
+func TestDynamicSubstitutionNamesAcrossSandbox(t *testing.T) {
+	for name, together := range map[string]func(*PlaceholderSubstitution, *PlaceholderSubstitution){
+		"duplicate placeholder": func(a, b *PlaceholderSubstitution) { b.Placeholder = a.Placeholder },
+		"case insensitive overlap": func(a, b *PlaceholderSubstitution) {
+			b.Placeholder = "x-" + strings.ToUpper(a.Placeholder) + "-suffix"
+		},
+		"duplicate env var": func(a, b *PlaceholderSubstitution) {
+			a.EnvVar, b.EnvVar = "API_KEY", "API_KEY"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, b := tier2FixtureRoute(), tier2FixtureRoute()
+			b.Host, b.Substitutions[0].Placeholder = "other.example.test", "fixture-ph-b"
+			together(&a.Substitutions[0], &b.Substitutions[0])
+			for _, input := range [][]DynamicRoute{{a, b}, {b, a}} {
+				got, err := ValidateDynamicRoutes(input)
+				defer ClearDynamicRoutes(got)
+				if err == nil || got != nil {
+					t.Fatal("overlapping names across hosts accepted")
+				}
+			}
+			if string(a.Substitutions[0].Secret) != "synthetic-key" || string(b.Substitutions[0].Secret) != "synthetic-key" {
+				t.Fatal("failure wiped caller-owned credentials")
+			}
+		})
+	}
+}
+
+func TestDynamicSubstitutionQuotas(t *testing.T) {
+	check := func(t *testing.T, input []DynamicRoute, want bool) {
+		t.Helper()
+		out, err := ValidateDynamicRoutes(input)
+		defer ClearDynamicRoutes(out)
+		if (err == nil) != want {
+			t.Fatalf("admission success=%v, want %v: %v", err == nil, want, err)
+		}
+	}
+	routes := make([]DynamicRoute, 3)
+	for i := range routes {
+		routes[i].Host = fmt.Sprintf("host-%d.example.test", i)
+		for j := range 33 {
+			routes[i].Substitutions = append(routes[i].Substitutions, PlaceholderSubstitution{
+				Placeholder: fmt.Sprintf("fixture-ph-%d-%02d", i, j),
+				Secret:      []byte("min4"),
+			})
+		}
+	}
+	check(t, routes[:1], false) // 33 on one host, independent of byte budget.
+	routes[0].Substitutions = routes[0].Substitutions[:32]
+	routes[1].Substitutions = routes[1].Substitutions[:32]
+	routes[2].Substitutions = routes[2].Substitutions[:1]
+	routes[0].Headers = make(map[string][]byte)
+	for i := range 16 {
+		routes[0].Headers[fmt.Sprintf("X-Fixed-%d", i)] = []byte("fixed")
+	}
+	check(t, routes[:2], true) // 64 across the sandbox and 16 fixed headers on one host.
+	check(t, routes, false)    // 65 spread across three hosts.
+	routes[0].Headers["X-Extra"] = []byte("fixed")
+	check(t, routes[:1], false)
+	ClearDynamicRoutes(routes)
+
+	route := tier2FixtureRoute()
+	sub := &route.Substitutions[0]
+	sub.Placeholder = strings.Repeat("a", 128)
+	sub.Secret = bytes.Repeat([]byte("x"), 16<<10)
+	sub.Surfaces = []PlaceholderSurface{SurfaceHeader, SurfaceQuery}
+	for i := range 32 {
+		sub.HeaderNames = append(sub.HeaderNames, fmt.Sprintf("x-sub-%d", i))
+		sub.QueryParams = append(sub.QueryParams, fmt.Sprintf("param-%d", i))
+	}
+	check(t, []DynamicRoute{route}, true)
+	sub.Placeholder = "cg_ph_" + strings.Repeat("a", 24)
+	check(t, []DynamicRoute{route}, true)
+	sub.HeaderNames = append(sub.HeaderNames, "x-extra")
+	check(t, []DynamicRoute{route}, false)
+	sub.HeaderNames = sub.HeaderNames[:32]
+	sub.QueryParams = append(sub.QueryParams, "extra")
+	check(t, []DynamicRoute{route}, false)
 }
 
 func TestDynamicDialerBlocksSSRFAndRebinding(t *testing.T) {

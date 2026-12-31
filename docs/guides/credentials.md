@@ -1,6 +1,6 @@
 # Brokered API credentials
 
-CellGlen injects authentication headers into approved outbound HTTPS requests on the execution host so raw API keys stay out of guest config:
+CellGlen injects credentials into approved outbound HTTPS requests on the execution host so raw API keys stay out of guest config:
 
 | Mode | Where the value lives | How the sandbox uses it |
 | --- | --- | --- |
@@ -60,6 +60,32 @@ try {
 - **Lost replies**: [inspect uncertain outcomes](../reference/limits.md#handling-timeouts-and-uncertain-outcomes) rather than replaying create.
 - **Rotation & session loss**: Updating or deleting `/secrets` does **not** alter running sandboxes — replace the **complete** network policy to pick up a new value (and revoke exposed keys at the provider). Dynamic values live in worker RAM only; after a restart or hibernation loss, matching routes fail closed until the full policy is reapplied.
 - **Vault storage**: AES-256-GCM in `secrets.sqlite` (local) or `cluster_secrets` (PostgreSQL); API returns metadata only. Back up the vault and its original key (`dataDir/secrets.key` or `CELLGLEN_SECRETS_KEY_FILE`) separately ([vault key config](../reference/configuration.md#secret-vault-key)).
+
+### Select credentials with placeholders
+
+Check the [Tier-2 limits and compatibility rules](../reference/api.md#tier-2-placeholder-substitutions) before rollout. Create the `account_a` and `account_b` vault entries, then use `network.rules` on create or send this full replacement to `PUT /sandboxes/{id}/network`:
+
+```json
+{
+  "allowOut": ["api.example.com"],
+  "rules": {
+    "api.example.com": [
+      {"transform": {"headers": {"X-Tenant": "team-a"}}},
+      {
+        "match": {"methods": ["POST"], "pathPrefixes": ["/v1/"]},
+        "transform": {"substitutions": [
+          {"placeholder": "cg_acct_a_token", "value": "${e2b.secrets.account_a}", "envVar": "ACCT_A_KEY", "surfaces": ["header", "body"], "headerNames": ["Authorization"]},
+          {"value": "${e2b.secrets.account_b}", "envVar": "ACCT_B_KEY", "surfaces": ["header", "query", "path"], "queryParams": ["api_key"]}
+        ]}
+      }
+    ]
+  }
+}
+```
+
+For a `POST` under `/v1/`, send `Authorization: Bearer $ACCT_A_KEY` or `Authorization: Bearer $ACCT_B_KEY` to select an account. To use both, put the first token in `Authorization` and the second in `api_key`. Avoid URL surfaces when the upstream logs URLs.
+
+For a long-running client, follow the `account_a` example: update the vault value, reapply the full policy with the same explicit `cg_acct_a_token`, and reconnect. The process keeps its original token and TLS trust store. The `account_b` example generates a fresh token on each update, so start a new process to pick up that environment default.
 
 ### Rotate or clear a rule with the CLI
 
@@ -130,7 +156,7 @@ Named routes use matching names (e.g., `openai`) in worker policy and the sandbo
 - **Selective-SNI termination**: **Host-side-only secret injection** is the primary security boundary. The broker adds raw credentials to the upstream request on the host, never to guest RAM, configuration or environment variables. Static-route placeholder checks and cross-route checks are a tripwire for misrouting or prompt injection, not a way to keep placeholders confidential. Placeholders live in the guest and are useless outside the granted sandbox and route. Node DNS steers brokered hostnames to the broker; ordinary allowed HTTPS bypasses it. `cellglen-envd` installs the sandbox's public CA (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`); its private key stays in host RAM. The broker enforces `SNI == Host`, the granted port and static-route method/path restrictions. It never follows `3xx` redirects automatically.
 - **Shared origins**: multiple routes may use the same HTTPS host and port only if every route has `envVar` or `requirePlaceholder`. Static placeholders must be unique. Send exactly one granted placeholder. Missing, conflicting or cross-route values return `403`; selecting a route never bypasses its method or path filters.
 - **Named grants**: each sandbox authorizes a route name, HTTPS origin including port, credential mode and secret reference. Changing those settings does not transfer an existing grant. Explicitly [update the sandbox network](../reference/api.md#update-a-running-sandbox) to authorize the replacement. Rotating the value behind the same secret reference does not require a new grant.
-- **Upstream echoes**: the broker drops response headers whose names contain a credential (case-insensitive), including during a WebSocket `101` handshake. It replaces verbatim credentials in surviving values and streaming bodies with `[REDACTED]`. It checks up to 32 longest distinct patterns: file/provider values of at least 4 bytes and vault-expanded or sensitive dynamic header values of at least 8 bytes. Short values, transformed echoes and subsequent WebSocket frames can still reach guest RAM, files and snapshots.
+- **Upstream echoes**: the broker drops response headers whose names contain a credential (case-insensitive), including during a WebSocket `101` handshake. It replaces credentials in surviving values and streaming bodies with `[REDACTED]`. Check the [redaction limits](../reference/api.md#tier-2-placeholder-substitutions) before relying on this protection. Do not rely on redaction for transformed echoes such as base64 or hashes, or for frames after a WebSocket upgrade.
 - **Compression**: by default an encoded body requiring redaction returns `502`. To decode supported encodings under size and ratio limits, set [`allowCompressedUpstream`](../reference/configuration.md#egress-credential-broker). A corrupt or excessive response ends abruptly; treat truncated streams as failures.
 - **Treat all captures as sensitive.** Restored sandboxes never inherit prior grants. Grant static routes explicitly with `--credential NAME` / `credentialRoutes` or reapply dynamic rules ([checkpoints](checkpoints.md)).
 - **Audit**: Query `cellglen -o json egress audit "$SID" --limit 50` for `kind: "broker_request"` metadata (`broker:<name>` / `broker:dynamic`; no secret values, headers, queries, or bodies). Retention is bounded to 24 h / 48 MiB, so older records may be evicted ([audit storage](egress.md#audit-storage-retention-and-degradation), [zero-trust demo](https://github.com/cwj2001/cellglen/blob/main/examples/zero-trust-demo/README.md)).

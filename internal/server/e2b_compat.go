@@ -347,7 +347,7 @@ func (s *sandboxGateway) restoreFromE2BCreate(w http.ResponseWriter, r *http.Req
 	var node *executionNode
 	if entry := keyedEntry(r.Context()); entry != nil && entry.replaying {
 		var complete func()
-		node, complete, err = s.router.boundCreateNode(entry)
+		node, complete, err = s.router.boundCreateNode(entry, false)
 		selection.End()
 		if err != nil {
 			s.rejectCapacity(w, "snapshot owner unavailable")

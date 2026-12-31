@@ -72,6 +72,18 @@ func TestRoutineInfoNeverRunsNativeInventory(t *testing.T) {
 	})
 }
 
+func TestNodeInfoAdvertisesDynamicPlaceholderSubstitutions(t *testing.T) {
+	testServices(t, func(t *testing.T, _ *harness, s Service) {
+		info, err := s.Info(t.Context())
+		mustOK(t, err)
+		proof, err := ProveQuiescent(t.Context(), s)
+		mustOK(t, err)
+		if !info.DynamicPlaceholderSubstitutions || !proof.DynamicPlaceholderSubstitutions {
+			t.Fatal("routine info and quiescence proof must both advertise placeholder substitutions")
+		}
+	})
+}
+
 func TestAdministrativeQuiescenceRequiresNativeAbsenceAndReadableCustody(t *testing.T) {
 	testServices(t, func(t *testing.T, h *harness, s Service) {
 		ctx := context.Background()

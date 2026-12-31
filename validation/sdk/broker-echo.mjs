@@ -32,6 +32,15 @@ export function assertBrokerEcho(stdout, header, secret, prefix = 'Bearer ') {
   }
 }
 
+// One JSON request and one form request. Compare the complete wire echoes
+// without including either side of the comparison in assertion diagnostics.
+export function assertSubstitutionEcho(stdout, secret) {
+  const digest = createHash('sha256').update(secret).digest('hex')
+  const prefix = `${digest}\n[REDACTED]\n/substitution/[REDACTED]\ntoken=[REDACTED]\n`
+  const expected = `${prefix}{"token":"[REDACTED]"}\n${prefix}token=[REDACTED]\n`
+  assert.ok(stdout === expected, 'incorrect credential rotation receipt or unredacted upstream echo')
+}
+
 export function assertBrokerAbsent(stdout, header, secret) {
   const echo = readEcho(stdout, secret)
   assert.ok(!Object.hasOwn(echo.headerSHA256, header.toLowerCase()), 'unexpected upstream credential grant')

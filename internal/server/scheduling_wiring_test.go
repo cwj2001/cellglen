@@ -458,7 +458,7 @@ func TestSchedulingRefreshRechecksTaints(t *testing.T) {
 			if profile == "capacity-v1" {
 				_, _, err = d.capacityCandidate(t.Context(), &capacityRequest{templateID: "test", storage: placementStorage{Mode: "none"}})
 			} else {
-				_, _, err = d.selectCandidate(t.Context(), "test", true, nil, nil, nil)
+				_, _, err = d.selectCandidate(t.Context(), "test", true, nil, nil, nil, false)
 			}
 			d.mu.RLock()
 			defer d.mu.RUnlock()

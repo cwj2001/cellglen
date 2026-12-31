@@ -18,6 +18,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -208,6 +209,36 @@ func echoHeaders(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// The fixture handles synthetic credentials only. A receipt proves all four
+// decoded values agreed; the remaining lines exercise the wire-form redactor.
+func echoSubstitution(w http.ResponseWriter, r *http.Request) {
+	httpCount.Add(1)
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return
+	}
+	defer clear(raw)
+	var body struct {
+		Token string `json:"token"`
+	}
+	switch r.Header.Get("Content-Type") {
+	case "application/json":
+		err = json.Unmarshal(raw, &body)
+	case "application/x-www-form-urlencoded":
+		var form url.Values
+		form, err = url.ParseQuery(string(raw))
+		body.Token = form.Get("token")
+	}
+	token := r.Header.Get("X-CellGlen-Token")
+	if err != nil || token == "" || token != body.Token || token != r.PathValue("token") || token != r.URL.Query().Get("token") {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain")
+	fmt.Fprintf(w, "%x\n%s\n%s\n%s\n%s\n", sha256.Sum256([]byte(token)), token, r.URL.EscapedPath(), r.URL.RawQuery, raw)
+}
+
 func main() {
 	bindIP := flag.String("ip", "127.0.0.1", "IPv4 address to bind DNS(:53) and HTTPS(:443)")
 	outDir := flag.String("out-dir", "/tmp/cellglen-bench-mock", "Output directory for mock-ca.crt")
@@ -246,6 +277,7 @@ func main() {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("/echo", echoHeaders)
+	mux.HandleFunc("POST /substitution/{token}", echoSubstitution)
 	mux.HandleFunc("/sse", func(w http.ResponseWriter, r *http.Request) {
 		httpCount.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")

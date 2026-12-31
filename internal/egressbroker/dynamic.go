@@ -15,7 +15,7 @@ const (
 	MaxDynamicHeaderValBytes    = MaxSecretBytes
 	MinStaticRedactSecretBytes  = 4
 	MinDynamicRedactSecretBytes = 8
-	MaxRedactPatternsPerRoute   = 32
+	MaxRedactPatternsPerRoute   = 128
 )
 
 // DynamicRoute defines one RAM-only per-sandbox E2B network.rules transform
@@ -29,8 +29,9 @@ type DynamicRoute struct {
 	Headers       map[string][]byte `json:"headers,omitempty"`
 	// Omit only nil (legacy envelopes redact all). An explicit [] means
 	// this route has no secret headers and must survive a seal/open cycle.
-	SecretHeaders   []string `json:"secretHeaders,omitzero"`
-	AllowWebSockets bool     `json:"allowWebSockets,omitempty"`
+	SecretHeaders   []string                  `json:"secretHeaders,omitzero"`
+	AllowWebSockets bool                      `json:"allowWebSockets,omitempty"`
+	Substitutions   []PlaceholderSubstitution `json:"substitutions,omitempty"`
 }
 
 // ValidateDynamicRoutes validates and returns a canonical deep copy of routes.
@@ -40,9 +41,16 @@ func ValidateDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
 	}
 	canonical, plaintext, err := prepareDynamicRoutes(routes)
 	clear(plaintext)
-	return canonical, err
+	if err != nil {
+		return nil, err
+	}
+	for i := range canonical {
+		cloneDynamicRouteSecrets(&canonical[i])
+	}
+	return canonical, nil
 }
 
+// normalizeDynamicRoutes copies selectors but borrows secrets until admission succeeds.
 func normalizeDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
 	if len(routes) == 0 {
 		return nil, nil
@@ -53,6 +61,7 @@ func normalizeDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
 	seenHostPort := make(map[hostPortKey]struct{}, len(routes))
 	out := make([]DynamicRoute, 0, len(routes))
 	remaining := maxRulesPlaintextBytes
+	var seenSubstitutions substitutionNames
 	for _, r := range routes {
 		host, err := egress.CanonicalDomainPattern(r.Host)
 		if err != nil {
@@ -71,21 +80,23 @@ func normalizeDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
 		}
 		seenHostPort[key] = struct{}{}
 		if r.ProviderRoute != "" {
+			if len(r.Substitutions) != 0 {
+				return nil, errors.New("provider route cannot use dynamic substitutions")
+			}
 			r.ProviderRoute, err = egress.CanonicalCredentialRouteName(r.ProviderRoute)
 			if err != nil {
 				return nil, err
 			}
-			if len(r.Headers) > MaxDynamicHeadersPerHost {
-				return nil, errors.New("too many headers in dynamic network rule")
-			}
-		} else if len(r.Headers) == 0 || len(r.Headers) > MaxDynamicHeadersPerHost {
-			return nil, errors.New("dynamic network rule requires between 1 and 16 headers")
+		} else if len(r.Headers) == 0 && len(r.Substitutions) == 0 {
+			return nil, errors.New("dynamic network rule requires headers or substitutions")
+		}
+		if len(r.Headers) > MaxDynamicHeadersPerHost {
+			return nil, errors.New("too many headers in dynamic network rule")
+		}
+		if len(r.Substitutions) > MaxDynamicSubstitutionsPerHost || len(seenSubstitutions.placeholders)+len(r.Substitutions) > MaxDynamicSubstitutions {
+			return nil, errors.New("too many dynamic substitutions")
 		}
 		seenHeader := make(map[string]struct{}, len(r.Headers))
-		var headers map[string][]byte
-		if len(r.Headers) > 0 {
-			headers = make(map[string][]byte, len(r.Headers))
-		}
 		for rawName, rawVal := range r.Headers {
 			// A configured dynamic credential is distinct from a guest's
 			// hop-by-hop proxy header, which is never copied from the guest.
@@ -100,8 +111,8 @@ func normalizeDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
 			if len(rawVal) == 0 || len(rawVal) > MaxDynamicHeaderValBytes {
 				return nil, errors.New("invalid header value length in dynamic network rule")
 			}
-			// Bound copying even before accounting for JSON and base64 expansion.
-			remaining -= len(rawVal)
+			// Bound marshaling before accounting for JSON and base64 expansion.
+			remaining -= len(rawName) + len(rawVal)
 			if remaining < 0 {
 				return nil, errRulesTooLarge
 			}
@@ -110,7 +121,6 @@ func normalizeDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
 					return nil, errors.New("control character forbidden in dynamic network rule header value")
 				}
 			}
-			headers[rawName] = slices.Clone(rawVal)
 		}
 		if len(r.SecretHeaders) > MaxDynamicHeadersPerHost {
 			return nil, errors.New("too many secret headers in dynamic network rule")
@@ -125,7 +135,24 @@ func normalizeDynamicRoutes(routes []DynamicRoute) ([]DynamicRoute, error) {
 		}
 		slices.Sort(r.SecretHeaders)
 		r.SecretHeaders = slices.Compact(r.SecretHeaders)
-		r.Host, r.Port, r.Headers = host, port, headers
+		if len(r.Substitutions) != 0 {
+			r.Substitutions = slices.Clone(r.Substitutions)
+			for i, sub := range r.Substitutions {
+				if err := seenSubstitutions.add(sub); err != nil {
+					return nil, err
+				}
+				r.Substitutions[i], err = normalizeSubstitution(sub, seenHeader, &remaining)
+				if err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			r.Substitutions = nil
+		}
+		if len(r.Headers) == 0 {
+			r.Headers = nil
+		}
+		r.Host, r.Port = host, port
 		out = append(out, r)
 	}
 	slices.SortFunc(out, func(a, b DynamicRoute) int {
@@ -149,28 +176,47 @@ func CloneDynamicRoutes(routes []DynamicRoute) []DynamicRoute {
 		return nil
 	}
 	out := slices.Clone(routes)
-	for i, r := range routes {
-		out[i].SecretHeaders = slices.Clone(r.SecretHeaders)
-		if r.Headers == nil {
-			continue
+	for i := range out {
+		r := &out[i]
+		r.SecretHeaders = slices.Clone(r.SecretHeaders)
+		r.Substitutions = slices.Clone(r.Substitutions)
+		for j := range r.Substitutions {
+			sub := &r.Substitutions[j]
+			sub.Methods = slices.Clone(sub.Methods)
+			sub.PathPrefixes = slices.Clone(sub.PathPrefixes)
+			sub.Surfaces = slices.Clone(sub.Surfaces)
+			sub.HeaderNames = slices.Clone(sub.HeaderNames)
+			sub.QueryParams = slices.Clone(sub.QueryParams)
 		}
-		out[i].Headers = make(map[string][]byte, len(r.Headers))
-		for k, v := range r.Headers {
-			out[i].Headers[k] = slices.Clone(v)
-		}
+		cloneDynamicRouteSecrets(r)
 	}
 	return out
 }
 
-// ClearDynamicRoutes overwrites all secret header value buffers in place and
-// drops references so secrets do not linger in RAM after retirement.
+func cloneDynamicRouteSecrets(r *DynamicRoute) {
+	if r.Headers != nil {
+		headers := make(map[string][]byte, len(r.Headers))
+		for k, v := range r.Headers {
+			headers[k] = slices.Clone(v)
+		}
+		r.Headers = headers
+	}
+	for i := range r.Substitutions {
+		r.Substitutions[i].Secret = slices.Clone(r.Substitutions[i].Secret)
+	}
+}
+
+// ClearDynamicRoutes overwrites secret buffers in place and drops their references.
 func ClearDynamicRoutes(routes []DynamicRoute) {
 	for i := range routes {
 		for k, v := range routes[i].Headers {
 			clear(v)
 			delete(routes[i].Headers, k)
 		}
-		routes[i].Headers = nil
+		for j := range routes[i].Substitutions {
+			clear(routes[i].Substitutions[j].Secret)
+		}
+		clear(routes[i].Substitutions)
 	}
 	clear(routes)
 }

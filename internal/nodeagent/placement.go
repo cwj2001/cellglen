@@ -499,7 +499,7 @@ func (info *NodeInfo) portsFitPlacement() bool {
 
 func (a *Agent) cacheInfoEnvelope() {
 	p := a.cfg.Worker
-	info := NodeInfo{Owner: a.owner(1), Heartbeat: core.NodeHeartbeat{ID: a.cfg.ID, Incarnation: a.Incarnation(), TemplateID: a.cfg.TemplateID, CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB}, RouteTag: a.routeTag, PoolIdentity: a.resources.Identity(), NativeHomeIdentity: a.nativeHomeIdentity, PortMin: a.cfg.PortMin, PortMax: a.cfg.PortMax, HTTPPorts: append([]int(nil), a.cfg.HTTPPorts...), MaxInstances: a.maxInstancesLocked(), MaxSnapshots: a.policy.MaxSnapshots, PolicyVersion: a.policy.Version, Diagnostics: true}
+	info := NodeInfo{Owner: a.owner(1), Heartbeat: core.NodeHeartbeat{ID: a.cfg.ID, Incarnation: a.Incarnation(), TemplateID: a.cfg.TemplateID, CPUCount: p.CPUCount, MemoryMB: p.MemoryMB, DiskSizeMB: p.DiskSizeMB}, RouteTag: a.routeTag, PoolIdentity: a.resources.Identity(), NativeHomeIdentity: a.nativeHomeIdentity, PortMin: a.cfg.PortMin, PortMax: a.cfg.PortMax, HTTPPorts: append([]int(nil), a.cfg.HTTPPorts...), MaxInstances: a.maxInstancesLocked(), MaxSnapshots: a.policy.MaxSnapshots, PolicyVersion: a.policy.Version, Diagnostics: true, DynamicPlaceholderSubstitutions: true}
 	if info.MaxInstances != a.policy.MaxInstances {
 		info.PolicyMaxInstances = a.policy.MaxInstances
 	}

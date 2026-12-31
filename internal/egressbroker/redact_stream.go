@@ -10,16 +10,15 @@ import (
 const redactReadSize = 32 << 10
 
 // Both response headers and the body use the same longest-first, distinct
-// patterns. Sort ties so a route at the cap is independent of map iteration.
-func boundedRedactionPatterns(values []string) []string {
+// patterns. Never truncate: the caller refuses an over-budget request.
+func distinctRedactionPatterns(values []string) []string {
 	slices.SortFunc(values, func(a, b string) int {
 		if len(a) != len(b) {
 			return len(b) - len(a)
 		}
 		return strings.Compare(a, b)
 	})
-	values = slices.Compact(values)
-	return values[:min(len(values), MaxRedactPatternsPerRoute)]
+	return slices.Compact(values)
 }
 
 func redactHeaders(h http.Header, secrets []string) {

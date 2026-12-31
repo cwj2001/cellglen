@@ -443,10 +443,23 @@ func (b *Broker) closeRouteIdleConnections() {
 
 // doUpstream guards reused connections as well as new TCP dials. The callback
 // cancels the request before the transport sends headers to a newly protected IP.
-func (b *Broker) doUpstream(client *http.Client, req *http.Request) (*http.Response, context.CancelFunc, error) {
+func (b *Broker) doUpstream(client *http.Client, req *http.Request, buffered []byte) (*http.Response, context.CancelFunc, error) {
 	inventory := b.control.Load()
 	if inventory != nil && slices.Contains(inventory.hosts, req.URL.Hostname()) {
+		clear(buffered)
 		return nil, nil, ErrSSRFBlocked
+	}
+	if buffered != nil {
+		req.ContentLength = int64(len(buffered))
+		req.TransferEncoding = nil
+		req.Header.Del("Content-Length")
+		req.GetBody = nil
+		req.Body = http.NoBody
+		if len(buffered) != 0 {
+			body := &substitutionBody{data: buffered}
+			req.Body = body
+			defer body.release() // Client.Do owns the matching Close, even on error.
+		}
 	}
 	if inventory == nil || len(inventory.prefixes) == 0 {
 		resp, err := client.Do(req)
