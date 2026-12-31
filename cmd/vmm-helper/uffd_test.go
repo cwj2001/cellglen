@@ -259,12 +259,12 @@ func TestJailUFFDSocketMount(t *testing.T) {
 	api := rootPath + "/run/api.sock"
 	listenUFFD(t, api)
 	uffdMust(t, os.Chmod(api, 0660))
-	if f, err := prebootAPISocket(run); err == nil {
+	if f, err := h.bootOwner.prebootAPISocket(run); err == nil {
 		f.Close()
 		t.Fatal("preboot accepted a group-writable API socket")
 	}
 	uffdMust(t, os.Chmod(api, 0600))
-	f, err := prebootAPISocket(run)
+	f, err := h.bootOwner.prebootAPISocket(run)
 	uffdMust(t, err)
 	f.Close()
 	conn, err := net.DialTimeout("unix", rootPath+"/run/uffd.sock", time.Second)
@@ -338,7 +338,7 @@ func TestUFFDCustodyStatusListAndGuardedKill(t *testing.T) {
 		t.Fatalf("legacy proxy fixture unavailable: %v", err)
 	}
 	s := state{ID: "vm", Index: 1, Proxy: proxyRun}
-	s.recordSpawn(spawnSpec{Snapshot: "snap", UFFD: true, Pager: pager}, run)
+	recordTestSpawn(t, &s, spawnSpec{Snapshot: "snap", UFFD: true, Pager: pager}, run)
 	uffdMust(t, h.save(s))
 
 	var out bytes.Buffer
@@ -391,7 +391,7 @@ func TestUFFDSlotCustody(t *testing.T) {
 	s := state{ID: "vm", Index: 1}
 	for _, spec := range []spawnSpec{{Snapshot: "snap", UFFD: true}, {Snapshot: "next"}, {Snapshot: "snap", UFFD: true}, {}} {
 		s.ExecutionStarted = true
-		s.recordSpawn(spec, firecracker.RunIdentity{PID: 123})
+		recordTestSpawn(t, &s, spec, firecracker.RunIdentity{PID: 123})
 		uffdMust(t, h.save(s))
 		got, err := h.load(1)
 		uffdMust(t, err)

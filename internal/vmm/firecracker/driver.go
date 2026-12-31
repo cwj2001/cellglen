@@ -56,6 +56,10 @@ type RunIdentity struct {
 	StartTicks uint64
 }
 
+func (r RunIdentity) appendBirthFlags(args []string) []string {
+	return append(args, "--pid", strconv.Itoa(r.PID), "--start-ticks", strconv.FormatUint(r.StartTicks, 10))
+}
+
 type Status struct {
 	Run       RunIdentity `json:"run"`
 	Alive     bool        `json:"alive"`
@@ -64,15 +68,24 @@ type Status struct {
 	Pager     RunIdentity `json:"pager,omitzero"`
 	AirGapped bool        `json:"airGapped,omitempty"`
 }
+
+const (
+	StandbyPrepared = "prepared"
+	StandbyClaiming = "claiming"
+)
+
 type ListEntry struct {
-	ID        string      `json:"id"`
-	Slot      int         `json:"slot"`
-	Run       RunIdentity `json:"run"`
-	Alive     bool        `json:"alive"`
-	UFFD      bool        `json:"uffd"`
-	Pager     RunIdentity `json:"pager,omitzero"`
-	Namespace string      `json:"namespace"`
+	ID               string      `json:"id"`
+	Slot             int         `json:"slot"`
+	Run              RunIdentity `json:"run"`
+	Alive            bool        `json:"alive"`
+	UFFD             bool        `json:"uffd"`
+	Pager            RunIdentity `json:"pager,omitzero"`
+	Namespace        string      `json:"namespace"`
+	ExecutionStarted bool        `json:"executionStarted"`
+	StandbyState     string      `json:"standbyState"`
 }
+
 type Snapshot struct {
 	Mem, State     string
 	VolumeSlots    int
@@ -116,10 +129,15 @@ type Driver struct {
 var validID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 var validTemplateSnapshotID = regexp.MustCompile(`^template-[0-9a-f]{64}$`)
 
+// IsTemplateSnapshotID accepts only a canonical pristine template digest.
+func IsTemplateSnapshotID(id string) bool {
+	return validTemplateSnapshotID.MatchString(id)
+}
+
 // ValidSnapshotID accepts ordinary capture IDs and the full canonical pristine
 // template digest. The template exception is not a native VM/sandbox ID rule.
 func ValidSnapshotID(id string) bool {
-	return validID.MatchString(id) || validTemplateSnapshotID.MatchString(id)
+	return validID.MatchString(id) || IsTemplateSnapshotID(id)
 }
 
 func (d *Driver) vm(id string) (VM, error) {
@@ -136,6 +154,7 @@ type startOptions struct {
 	configuration SpawnConfiguration
 	snapshotID    string
 	uffd, rewind  bool
+	standby       bool
 }
 
 // A path is not an image identity. Include ctime even when the caller restores
@@ -402,6 +421,21 @@ func (d *Driver) CloneRootfs(ctx context.Context, src, dst string, verified Veri
 // or it proved the exact child had terminated. Older helpers omit the proof.
 const SpawnRejectionProof = "spawn: no live child\n"
 
+// ClaimRejectionProof is returned only after the helper has killed the
+// caller's exact prepared birth without ever dispatching a resume.
+const ClaimRejectionProof = "claim-resume: rejected before resume, VMM exited\n"
+
+type claimRejectedError struct{ error }
+
+func (e *claimRejectedError) Unwrap() error { return e.error }
+
+// ClaimRejected is positive evidence of pre-resume rejection. No other
+// error permits replay, and the caller must still retire the standby.
+func ClaimRejected(err error) bool {
+	var rejected *claimRejectedError
+	return errors.As(err, &rejected)
+}
+
 type spawnACKLostError struct{ cause error }
 
 func (e *spawnACKLostError) Error() string { return "Firecracker spawn ACK lost: " + e.cause.Error() }
@@ -493,6 +527,9 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 	mode := "cold"
 	if opts.snapshotID != "" {
 		mode = "load"
+		if opts.standby {
+			mode = "standby"
+		}
 		args = append(args, "--snapshot", opts.snapshotID)
 		if opts.rewind {
 			args = append(args, "--rewind")
@@ -521,7 +558,11 @@ func (d *Driver) start(ctx context.Context, id, rootfs string, n Network, p Plac
 	}
 	// The monitor socket remains root-only until root performs the first guest
 	// execution under current-policy authorization and hands the socket over.
-	_, err = d.helper(ctx, "boot", "--id", id, "--slot", strconv.Itoa(index), "--mode", mode)
+	args = append(args[:0], "boot", "--id", id, "--slot", strconv.Itoa(index), "--mode", mode)
+	if opts.standby {
+		args = r.appendBirthFlags(args)
+	}
+	_, err = d.helper(ctx, args...)
 	return r, err
 }
 func stderr(err error) string {
@@ -538,6 +579,16 @@ func (d *Driver) Boot(ctx context.Context, id string, m Machine, rootfs string, 
 	}})
 }
 func (d *Driver) Restore(ctx context.Context, id string, s Snapshot, rootfs string, n Network, p Placement) (RunIdentity, error) {
+	return d.restoreFile(ctx, id, s, rootfs, n, p, false)
+}
+
+// PrepareStandby leaves a file-backed template paused in helper custody.
+// As with Restore, a boot error after spawn still returns the exact birth.
+func (d *Driver) PrepareStandby(ctx context.Context, id string, s Snapshot, rootfs string, n Network, p Placement) (RunIdentity, error) {
+	return d.restoreFile(ctx, id, s, rootfs, n, p, true)
+}
+
+func (d *Driver) restoreFile(ctx context.Context, id string, s Snapshot, rootfs string, n Network, p Placement, standby bool) (RunIdentity, error) {
 	if !filepath.IsAbs(s.Mem) || !filepath.IsAbs(s.State) {
 		return RunIdentity{}, errors.New("snapshot paths must be absolute")
 	}
@@ -545,9 +596,31 @@ func (d *Driver) Restore(ctx context.Context, id string, s Snapshot, rootfs stri
 	if err != nil {
 		return RunIdentity{}, err
 	}
+	if standby && (s.Rewind || !IsTemplateSnapshotID(snapshot) || n.Slot < 1 || n.Namespace != "" ||
+		s.Vsock == nil || s.SharedFSSock != "" || len(s.VolumePaths) != 0) {
+		return RunIdentity{}, errors.New("standby requires a fresh air-gapped template without attached volumes or sharedfs")
+	}
 	return d.start(ctx, id, rootfs, n, p, startOptions{
-		snapshotID: snapshot, rewind: s.Rewind, configuration: s.spawnConfiguration(),
+		snapshotID: snapshot, rewind: s.Rewind, standby: standby, configuration: s.spawnConfiguration(),
 	})
+}
+
+// ClaimStandby consumes one prepared birth. An error without ClaimRejected
+// leaves execution uncertain, even on cancellation or daemon overload.
+func (d *Driver) ClaimStandby(ctx context.Context, id string, slot int, run RunIdentity, cfg ClaimConfiguration) error {
+	if !validID.MatchString(id) || slot < 1 || slot > 32767 || run.PID <= 1 || run.StartTicks == 0 {
+		return errors.New("invalid standby birth")
+	}
+	if err := cfg.validate(); err != nil {
+		return err
+	}
+	input, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	args := run.appendBirthFlags([]string{"claim-resume", "--id", id, "--slot", strconv.Itoa(slot)})
+	_, err = d.helperInput(ctx, input, args...)
+	return err
 }
 
 // RestoreWithUFFD uses the caller's listener as the only RAM source. Mem
@@ -856,6 +929,41 @@ func (d *Driver) killWithSlot(ctx context.Context, id string, slot int) (err err
 	return err
 }
 
+// Inventory is recovery evidence. A missing disposition is not evidence
+// that a VM never ran. This contract does not apply to legacy slot files.
+func (e *ListEntry) UnmarshalJSON(data []byte) error {
+	fields, err := objectFields(data, "id", "slot", "run", "alive", "uffd", "pager", "namespace", "executionStarted", "standbyState")
+	if err != nil {
+		return err
+	}
+	if fields["executionStarted"] == nil || fields["standbyState"] == nil {
+		return errors.New("missing helper execution disposition")
+	}
+	for _, key := range []string{"run", "pager"} {
+		if raw, ok := fields[key]; ok {
+			if _, err := objectFields(raw, "PID", "StartTicks"); err != nil {
+				return fmt.Errorf("invalid helper %s identity: %w", key, err)
+			}
+		}
+	}
+	type wire ListEntry
+	var entry wire
+	if err := json.Unmarshal(data, &entry); err != nil {
+		return err
+	}
+	switch entry.StandbyState {
+	case "":
+	case StandbyPrepared, StandbyClaiming:
+		if entry.ExecutionStarted {
+			return errors.New("helper reported execution on a standby")
+		}
+	default:
+		return errors.New("invalid helper standby state")
+	}
+	*e = ListEntry(entry)
+	return nil
+}
+
 // ListEntries retains slot and process identities for recovery decisions.
 func (d *Driver) ListEntries(ctx context.Context) ([]ListEntry, error) {
 	out, err := d.helper(ctx, "list")
@@ -865,6 +973,9 @@ func (d *Driver) ListEntries(ctx context.Context) ([]ListEntry, error) {
 	var entries []ListEntry
 	if err = json.Unmarshal(out, &entries); err != nil {
 		return nil, err
+	}
+	if entries == nil {
+		return nil, errors.New("missing helper inventory")
 	}
 	return entries, nil
 }
@@ -888,6 +999,7 @@ func (d *Driver) helper(ctx context.Context, args ...string) ([]byte, error) {
 
 func (d *Driver) helperInput(ctx context.Context, input []byte, args ...string) ([]byte, error) {
 	spawn := len(args) > 0 && args[0] == "spawn"
+	claim := len(args) > 0 && args[0] == "claim-resume"
 	if len(args) > 0 {
 		res, used, dispatched, err := callHelperDaemon(WithHelperSocket(ctx, d.HelperSocket), d.Helper, args[0], args[1:], input, false)
 		if used {
@@ -899,13 +1011,16 @@ func (d *Driver) helperInput(ctx context.Context, input []byte, args ...string) 
 				if spawn && dispatched && (!errors.As(err, &rejection) || string(res.Output) != SpawnRejectionProof) {
 					err = &spawnACKLostError{err}
 				}
+				if claim && dispatched && errors.As(err, &rejection) && string(res.Output) == ClaimRejectionProof {
+					err = &claimRejectedError{err}
+				}
 				return nil, err
 			}
 			return res.Output, nil
 		}
 	}
 	command := exec.CommandContext(ctx, "sudo", append([]string{"-n", d.Helper}, args...)...)
-	if len(args) > 0 && (spawn || args[0] == "boot" || args[0] == "status") && ctx.Done() != nil {
+	if len(args) > 0 && (spawn || claim || args[0] == "boot" || args[0] == "status") && ctx.Done() != nil {
 		// A cancelled sudo process may leave a descendant holding the output
 		// pipes. Bound the wait for those pipes as well as the process itself.
 		command.WaitDelay = time.Second
@@ -919,6 +1034,9 @@ func (d *Driver) helperInput(ctx context.Context, input []byte, args ...string) 
 		var exit *exec.ExitError
 		if spawn && command.Process != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1 || string(out) != SpawnRejectionProof) {
 			cause = &spawnACKLostError{cause}
+		}
+		if claim && errors.As(err, &exit) && exit.ExitCode() == 1 && string(out) == ClaimRejectionProof {
+			cause = &claimRejectedError{cause}
 		}
 		return nil, cause
 	}

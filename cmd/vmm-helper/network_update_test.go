@@ -322,7 +322,7 @@ func TestNetworkUpdateRewindRequestedConnLimitRecovery(t *testing.T) {
 	s, err := h.loadSlot(1, nil)
 	nftRequire(t, err)
 	receipt := s.Receipt
-	s.recordSpawn(spawnSpec{}, firecracker.RunIdentity{PID: 123, StartTicks: 456})
+	recordTestSpawn(t, &s, spawnSpec{}, firecracker.RunIdentity{PID: 123, StartTicks: 456})
 	if !reflect.DeepEqual(s.RequestedConnLimit, request) {
 		t.Fatal("ordinary spawn discarded its network admission request")
 	}
@@ -330,7 +330,7 @@ func TestNetworkUpdateRewindRequestedConnLimitRecovery(t *testing.T) {
 	tighter := qos.Clamp(qos.WorkloadQoS{NetworkConnLimit: &egress.ConnLimit{NewConnsPerSecond: 7}},
 		qos.WorkloadQoS{NetworkConnLimit: request}).NetworkConnLimit
 	s.DriveFastRefillBytes, s.DriveFastRefillOps = true, true
-	s.recordSpawn(spawnSpec{Snapshot: "step", Rewind: true, Configuration: firecracker.SpawnConfiguration{RequestedConnLimit: tighter}},
+	recordTestSpawn(t, &s, spawnSpec{Snapshot: "step", Rewind: true, Configuration: firecracker.SpawnConfiguration{RequestedConnLimit: tighter}},
 		firecracker.RunIdentity{PID: 124, StartTicks: 457})
 	nftRequire(t, h.save(s))
 	s, err = h.loadSlot(1, nil)
@@ -399,7 +399,7 @@ func TestNetworkUpdateRewindRequestedConnLimitRecovery(t *testing.T) {
 		!reflect.DeepEqual(s.ConnLimit, want) || !reflect.DeepEqual(s.RequestedConnLimit, tighter) {
 		t.Fatalf("recovery did not adopt the committed budget: %+v", s)
 	}
-	s.recordSpawn(spawnSpec{Snapshot: "step", Rewind: true}, firecracker.RunIdentity{PID: 125, StartTicks: 458})
+	recordTestSpawn(t, &s, spawnSpec{Snapshot: "step", Rewind: true}, firecracker.RunIdentity{PID: 125, StartTicks: 458})
 	nftRequire(t, reloaded.save(s))
 	s, err = reloaded.loadSlot(1, nil)
 	nftRequire(t, err)

@@ -73,6 +73,11 @@ type authority struct {
 	// unprivileged unit tests of the daemon/slotIndex layer.
 	slotFileCheck func(*os.File, bool) error
 
+	// Always root:root in the helper. Unprivileged socket tests use their
+	// own credentials to exercise the same inode checks and handoff.
+	bootOwner  bootSocketOwner
+	handoffAPI func(*os.File, int, int) error // nil uses handoffBootSocket; test seam for the last handoff
+
 	// Nil in production: verify installed policy and bind in the slot netns.
 	inspectNet  func(state) ([]netip.Addr, egress.RulesetPlan, error)
 	openAuditFD func(slot int, group uint16) (*os.File, error)
@@ -426,6 +431,27 @@ func (h *authority) withHostIFLock(how int, fn func() error) error {
 	return fn()
 }
 
+// Persist the opened executable, not a path that can be replaced between
+// spawn, paused preparation and claim.
+type binaryIdentity struct {
+	Dev, Ino          uint64
+	Size              int64
+	MtimSec, MtimNsec int64
+	CtimSec, CtimNsec int64
+}
+
+func (h *authority) binaryIdentity() (binaryIdentity, error) {
+	st, err := statOpenRegularFile(h.binary)
+	if err != nil {
+		return binaryIdentity{}, err
+	}
+	return binaryIdentity{
+		Dev: st.dev, Ino: st.ino, Size: st.size,
+		MtimSec: st.mtim.Sec, MtimNsec: st.mtim.Nsec,
+		CtimSec: st.ctim.Sec, CtimNsec: st.ctim.Nsec,
+	}, nil
+}
+
 type state struct {
 	ID                      string                         `json:"id"`
 	Index                   int                            `json:"slot"`
@@ -451,6 +477,9 @@ type state struct {
 	UFFD                    bool                           `json:"uffd,omitempty"`
 	Pager                   firecracker.RunIdentity        `json:"pager,omitzero"`
 	ExecutionStarted        bool                           `json:"executionStarted,omitempty"`
+	StandbyState            string                         `json:"standbyState,omitempty"`
+	ClaimAttempted          bool                           `json:"claimAttempted,omitempty"`
+	BinaryStamp             *binaryIdentity                `json:"binaryStamp,omitempty"`
 	DriveFastRefillBytes    bool                           `json:"driveFastRefillBytes,omitempty"`
 	DriveFastRefillOps      bool                           `json:"driveFastRefillOps,omitempty"`
 	DomainLeases            *domainLeaseJournal            `json:"domainLeases,omitempty"`
@@ -577,6 +606,11 @@ func (h *authority) loadSlot(n int, stamp *slotFileStamp) (state, error) {
 	}
 	if s.Policy != nil && s.EgressAudit == nil {
 		s.EgressAudit = h.legacyAudit
+	}
+	switch s.StandbyState {
+	case "", firecracker.StandbyPrepared, firecracker.StandbyClaiming:
+	default:
+		return s, errors.New("invalid slot standby state")
 	}
 	if !identifier.MatchString(s.ID) || s.Index != n || s.UFFD && !firecracker.ValidSnapshotID(s.SnapshotID) {
 		return s, errors.New("invalid slot record")

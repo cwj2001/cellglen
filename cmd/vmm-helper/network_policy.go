@@ -1306,12 +1306,12 @@ func helperFlagAllowed(verb, name string) bool {
 		return name == "id" || name == "slot" || name == "guest-port" || name == "host-port"
 	case "net-plan", "net-update", "net-inspect", "net-audit", "net-audit-open", "net-audit-rules", "audit-counters", "net-dns", "status":
 		return name == "id" || name == "slot"
-	case "kill", "clean", "net-down":
+	case "kill", "clean", "net-down", "claim-resume":
 		return name == "id" || name == "slot" || name == "pid" || name == "start-ticks"
 	case "spawn":
 		return name == "id" || name == "slot" || name == "snapshot" || name == "group" || name == "uffd" || name == "no-nic" || name == "rewind"
 	case "boot":
-		return name == "id" || name == "slot" || name == "mode"
+		return name == "id" || name == "slot" || name == "mode" || name == "pid" || name == "start-ticks"
 	case "resume":
 		return name == "id" || name == "slot"
 	case "adopt":

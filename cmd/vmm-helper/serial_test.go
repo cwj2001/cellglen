@@ -208,7 +208,7 @@ func TestSerialMaintenanceRecoversOnlyLiveAppendRuns(t *testing.T) {
 	dead := serialTestRecord(t, h, state{ID: "dead", Index: 3, SerialAppend: true, VMM: reusedPID}, oversized)
 	small := serialTestRecord(t, h, state{ID: "small", Index: 4, SerialAppend: true, VMM: run}, maxSerialLogBytes)
 	spawned := state{ID: "current", Index: 5}
-	spawned.recordSpawn(spawnSpec{}, run)
+	recordTestSpawn(t, &spawned, spawnSpec{}, run)
 	current := serialTestRecord(t, h, spawned, oversized)
 
 	// A fresh authority sees custody on disk, without any reaper registration.

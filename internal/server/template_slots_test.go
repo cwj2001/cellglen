@@ -35,7 +35,7 @@ func TestControllerOnlyStartupReapsFirecrackerBuilders(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "sudo"), []byte(`#!/bin/sh
 case "$*" in
 "-n /builder-helper list")
-    echo '[{"id":"template-builder-orphan","slot":8,"alive":true},{"id":"template-builder-live","slot":7,"alive":true}]' ;;
+    echo '[{"id":"template-builder-orphan","slot":8,"alive":true,"executionStarted":true,"standbyState":""},{"id":"template-builder-live","slot":7,"alive":true,"executionStarted":true,"standbyState":""}]' ;;
 "-n /builder-helper status --id template-builder-orphan --slot 8") echo '{"slot":8}' ;;
 "-n /builder-helper "*" --id template-builder-orphan --slot 8") echo "$3" >> "$CLEANUP_LOG" ;;
 *) exit 1 ;;
