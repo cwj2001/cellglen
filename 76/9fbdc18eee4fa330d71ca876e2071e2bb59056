@@ -1,0 +1,55 @@
+internal/cli/cli.go
+  s_261dd8967ad929::t_99a421445f243c 286-290
+internal/cli/fleet_action.go
+  s_bc1ed8181e1203::t_2f6949ce847fb5 1-365
+internal/cli/help.go
+  s_a1924cbb11c5ee::t_e8006be4073ff1 53-54,1077-1082
+internal/cli/observer_token.go
+  s_5b0e2987cdad74::t_a4ee5cb19cd97b 19,28,54-56,59-64,66-69,73,75,82-84,95-98,114-120,137-141,146-147,154-156,159,169-170,173-174,177-186,190-191,197-220,355-359,362-369,375-377,395-417,436-440,454-464
+internal/cli/operator_token.go
+  s_261dd8967ad929::t_4306edcf65833b 1-204
+internal/cli/operator_token_test.go
+  s_a1924cbb11c5ee::t_ff707ff4822e53 1-152
+internal/server/fleet_cli_test.go
+  s_bc1ed8181e1203::t_6f4b920d0b6bfd 1-84
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "769fbdc18eee4fa330d71ca876e2071e2bb59056",
+  "prompts": {},
+  "sessions": {
+    "s_261dd8967ad929": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0338415a-ac51-44e8-9d27-04477dac9c4f",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_5b0e2987cdad74": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2cc4f-13e0-7235-bf26-aceed2ae67fb",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_a1924cbb11c5ee": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "983f0fbf-abf6-416d-b929-00182c431949",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_bc1ed8181e1203": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "71a564f8-d2b6-43cb-a455-69a793894aa5",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
