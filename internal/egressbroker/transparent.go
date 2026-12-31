@@ -842,22 +842,30 @@ func (b *Broker) selectRoute(candidates []*compiledRoute, h http.Header, grant A
 	}
 }
 
-// containsCrossRoutePlaceholder reports whether any request header, raw query,
-// decoded query key/value, or decoded path contains a placeholder belonging to
-// a different credential route granted to this sandbox.
-func (table *routeTable) containsCrossRoutePlaceholder(r *http.Request, upstreamDecoded string, targetRoute string, grant AuthGrant) bool {
+// Session placeholders can outlive a removed or edited route. Inspect both
+// their original values and the live table's required placeholders.
+func (table *routeTable) staticPlaceholders(grant AuthGrant, target string) []string {
 	var foreign []string
-	for _, otherName := range grant.AllowedRoutes {
-		if otherName == targetRoute {
-			continue
-		}
-		// Session placeholders can outlive a removed or edited route.
-		ph := grant.Placeholders[otherName]
-		if ph != "" {
+	for name, ph := range grant.Placeholders {
+		if name != target && ph != "" {
 			foreign = append(foreign, ph)
 		}
-		if route := table.routes[otherName]; route != nil && route.requirePlaceholder != "" && route.requirePlaceholder != ph {
+	}
+	for _, name := range grant.AllowedRoutes {
+		if route := table.routes[name]; name != target && route != nil && route.requirePlaceholder != "" && route.requirePlaceholder != grant.Placeholders[name] {
 			foreign = append(foreign, route.requirePlaceholder)
+		}
+	}
+	return foreign
+}
+
+// Named routes retain exact single-header selection. No dynamic placeholder
+// belongs to the selected named route.
+func (table *routeTable) containsCrossRoutePlaceholder(r *http.Request, upstreamDecoded string, targetRoute string, grant AuthGrant) bool {
+	foreign := table.staticPlaceholders(grant, targetRoute)
+	for _, dynamic := range grant.DynamicRoutes {
+		for _, sub := range dynamic.Substitutions {
+			foreign = append(foreign, sub.Placeholder)
 		}
 	}
 	if len(foreign) == 0 {
@@ -1065,18 +1073,43 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 	// 6. Cross-route placeholder exfiltration guard (CVE-2026-136998 defense)
 	//    runs before malformed-query rejection so ?bad=%ZZ&leak=%63g_ph_...
 	//    is always flagged as exfiltration rather than silently downgraded.
-	targetRouteName := ""
-	if staticGranted {
-		targetRouteName = route.name
-	}
-	if table.containsCrossRoutePlaceholder(r, upstreamDecoded, targetRouteName, grant) {
-		deny(http.StatusForbidden, "cross_route_placeholder_exfiltration", "egress broker cross-route placeholder exfiltration blocked")
-		return
-	}
-	if r.URL.RawQuery != "" {
-		if _, qErr := url.ParseQuery(r.URL.RawQuery); qErr != nil {
-			deny(http.StatusBadRequest, "invalid_path", "egress broker invalid request query")
+	targetURL := &url.URL{Scheme: "https", Path: upstreamDecoded, RawPath: upstreamEscaped, RawQuery: r.URL.RawQuery}
+	var substitutions *substitutionPlan
+	if !staticGranted && HasSubstitutions(grant.DynamicRoutes) {
+		substitutions = table.planSubstitutions(grant, dynRoute, r.Method, upstreamDecoded)
+		if d := substitutions.checkHeaders(r.Header, dynRoute.Headers); d != nil {
+			deny(d.status, d.reason, d.message)
 			return
+		}
+		if d := substitutions.rewritePath(targetURL); d != nil {
+			deny(d.status, d.reason, d.message)
+			return
+		}
+		if targetURL.RawQuery != "" {
+			query, d := substitutions.rewritePairs(targetURL.RawQuery, SurfaceQuery, 64<<10)
+			if d != nil {
+				deny(d.status, d.reason, d.message)
+				return
+			}
+			if query != nil {
+				targetURL.RawQuery = string(query)
+				clear(query)
+			}
+		}
+	} else {
+		targetRouteName := ""
+		if staticGranted {
+			targetRouteName = route.name
+		}
+		if table.containsCrossRoutePlaceholder(r, upstreamDecoded, targetRouteName, grant) {
+			deny(foreignPlaceholder.status, foreignPlaceholder.reason, foreignPlaceholder.message)
+			return
+		}
+		if r.URL.RawQuery != "" {
+			if _, qErr := url.ParseQuery(r.URL.RawQuery); qErr != nil {
+				deny(http.StatusBadRequest, "invalid_path", "egress broker invalid request query")
+				return
+			}
 		}
 	}
 
@@ -1123,13 +1156,7 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 	} else if reqPort != 443 {
 		reqHostHeader = net.JoinHostPort(sni, strconv.Itoa(int(reqPort)))
 	}
-	targetURL := &url.URL{
-		Scheme:   "https",
-		Host:     reqHostHeader,
-		Path:     upstreamDecoded,
-		RawPath:  upstreamEscaped,
-		RawQuery: r.URL.RawQuery,
-	}
+	targetURL.Host = reqHostHeader
 	var body io.Reader
 	if r.Body != nil && r.Body != http.NoBody {
 		body = http.MaxBytesReader(w, r.Body, b.cfg.MaxRequestBodyBytes)
@@ -1148,7 +1175,7 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 			})
 		}
 	}
-	outReq, err := http.NewRequestWithContext(reqCtx, r.Method, targetURL.String(), body)
+	outReq, err := http.NewRequestWithContext(reqCtx, r.Method, "https://"+reqHostHeader, body)
 	if err != nil {
 		deny(http.StatusBadRequest, "invalid_path", "egress broker invalid upstream request")
 		return
@@ -1234,6 +1261,12 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 			stripSet[strings.ToLower(k)] = struct{}{}
 		}
 		copyFilteredHeadersStripSet(outReq.Header, r.Header, stripSet)
+		if substitutions != nil {
+			if d := substitutions.rewriteHeaders(outReq.Header); d != nil {
+				deny(d.status, d.reason, d.message)
+				return
+			}
+		}
 		for k, v := range dynRoute.Headers {
 			val := string(v)
 			outReq.Header.Set(k, val)
@@ -1255,8 +1288,26 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 			client = entry.h1Client
 		}
 	}
+	var bufferedBody []byte
+	if substitutions != nil {
+		var d *substitutionDenial
+		bufferedBody, d = substitutions.bufferBody(reqCtx, w, r, grant, b.cfg.MaxRequestBodyBytes)
+		if d != nil {
+			if r.ProtoMajor == 1 && (d.status == http.StatusRequestEntityTooLarge || reqCtx.Err() != nil) {
+				w.Header().Set("Connection", "close")
+			}
+			deny(d.status, d.reason, d.message)
+			return
+		}
+		redactSecrets = substitutions.redactions(redactSecrets)
+	}
 	defer clear(redactSecrets)
-	redactSecrets = boundedRedactionPatterns(redactSecrets)
+	redactSecrets = distinctRedactionPatterns(redactSecrets)
+	if len(redactSecrets) > MaxRedactPatternsPerRoute {
+		clear(bufferedBody)
+		deny(http.StatusForbidden, "redaction_limit", "egress broker credential redaction limit exceeded")
+		return
+	}
 	if ws {
 		setWebSocketUpgrade(outReq.Header)
 	}
@@ -1267,7 +1318,7 @@ func (b *Broker) serveTransparentRequest(w http.ResponseWriter, r *http.Request,
 		filterAcceptEncoding(outReq.Header)
 	}
 
-	resp, cancelUpstream, err := b.doUpstream(client, outReq)
+	resp, cancelUpstream, err := b.doUpstream(client, outReq, bufferedBody)
 	if err != nil {
 		if revoked.Load() || (grant.StreamCtx != nil && grant.StreamCtx.Err() != nil) {
 			deny(http.StatusForbidden, "revoked", "egress broker authorization revoked")

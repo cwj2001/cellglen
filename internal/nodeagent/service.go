@@ -182,18 +182,19 @@ func (t TemplateInfo) Equal(other TemplateInfo) bool {
 }
 
 type NodeInfo struct {
-	Owner                      core.ExecutionOwner   `json:"owner"`
-	Heartbeat                  core.NodeHeartbeat    `json:"heartbeat"`
-	Conditions                 []NodeConditionReport `json:"conditions,omitempty"`
-	RouteTag                   string                `json:"routeTag"`
-	PoolIdentity               string                `json:"poolIdentity"`
-	NativeHomeIdentity         string                `json:"nativeHomeIdentity"`
-	PortMin, PortMax           int
-	HTTPPorts                  []int           `json:"httpPorts,omitempty"`
-	DynamicHTTPPorts           bool            `json:"dynamicHttpPorts,omitempty"`
-	HTTPPortPolicy             *HTTPPortPolicy `json:"httpPortPolicy,omitempty"`
-	TieredDemotionSource       string          `json:"tieredDemotionSource,omitempty"`
-	MaxInstances, MaxSnapshots int
+	Owner                           core.ExecutionOwner   `json:"owner"`
+	Heartbeat                       core.NodeHeartbeat    `json:"heartbeat"`
+	Conditions                      []NodeConditionReport `json:"conditions,omitempty"`
+	RouteTag                        string                `json:"routeTag"`
+	PoolIdentity                    string                `json:"poolIdentity"`
+	NativeHomeIdentity              string                `json:"nativeHomeIdentity"`
+	PortMin, PortMax                int
+	HTTPPorts                       []int           `json:"httpPorts,omitempty"`
+	DynamicHTTPPorts                bool            `json:"dynamicHttpPorts,omitempty"`
+	DynamicPlaceholderSubstitutions bool            `json:"dynamicPlaceholderSubstitutions,omitempty"`
+	HTTPPortPolicy                  *HTTPPortPolicy `json:"httpPortPolicy,omitempty"`
+	TieredDemotionSource            string          `json:"tieredDemotionSource,omitempty"`
+	MaxInstances, MaxSnapshots      int
 	// PolicyMaxInstances retains the independently versioned CAS limit when a
 	// runtime overlay changes the effective admission window.
 	PolicyMaxInstances         int `json:"policyMaxInstances,omitempty"`

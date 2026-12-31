@@ -136,3 +136,8 @@ HTTPS credential injection, set both `CELLGLEN_TEST_HTTPS_HOST` and
 hex SHA-256 of the full synthetic `X-CellGlen-Injected` value in the JSON field
 `headerSHA256["x-cellglen-injected"]` (as in `mock-infra` `/echo`). Permit HTTPS to the fixture hostname
 in the node ceiling and configure DNS for that case.
+With `CELLGLEN_TEMPLATE=python`, `CELLGLEN_TEST_HTTPS_HOST=api.mock.test` and
+`CELLGLEN_TEST_HTTPS_ECHO_URL=https://api.mock.test/echo`, the suite also uses
+`mock-infra`'s `/substitution/{token}` endpoint to check header, query, path,
+JSON and form injection and redaction before and after a live key rotation
+from a single guest process.

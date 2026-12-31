@@ -37,10 +37,10 @@ func validUpdateNetworkRequest(q UpdateNetworkRequest) bool {
 	return true
 }
 
-// executeUpdateNetwork atomically replaces a running sandbox's egress policy
-// and RAM-only dynamic credential transform routes. DynamicCredentials never
-// enter SQLite intents, operations, bindings, or logs and are wiped from RAM
-// on exit/retirement.
+// executeUpdateNetwork stages the replacement before any native egress change.
+// After a native change, the existing integrity path handles uncertain failures.
+// DynamicCredentials stay out of SQLite intents, operations, bindings, and
+// logs, and are wiped from RAM on exit/retirement.
 func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) (result response) {
 	if q.UpdateNetwork == nil {
 		return refused("invalid_request")
@@ -130,6 +130,9 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) (result res
 	if policyErr != nil {
 		return refused("egress_not_permitted")
 	}
+	if _, err := admissionBrokerSessionProjection(captured.CredentialRouteGrants, admission, validatedDyn); err != nil {
+		return refused("egress_not_permitted")
+	}
 
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(a.cfg.Worker.OperationTimeoutSeconds)*time.Second)
 	defer cancel()
@@ -144,7 +147,7 @@ func (a *Agent) executeUpdateNetwork(ctx context.Context, q command) (result res
 	var brokerInit worker.BrokerInitData
 	if captured.HasBroker() {
 		var sessErr error
-		staged, sessErr = a.stageSandboxBrokerSession(i.ID, captured.CredentialRoutes, admission, validatedDyn)
+		staged, sessErr = a.stageSandboxBrokerSession(i.ID, captured, admission, validatedDyn)
 		if sessErr != nil {
 			return refused("egress_not_permitted")
 		}

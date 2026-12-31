@@ -7,12 +7,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +23,7 @@ import (
 	"github.com/cwj2001/cellglen/internal/egress"
 	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
+	"github.com/cwj2001/cellglen/internal/templatebuild"
 	"github.com/cwj2001/cellglen/internal/testpg"
 )
 
@@ -455,7 +458,7 @@ func (m *secretsNetworkMockService) UpdateNetwork(_ context.Context, req nodeage
 
 var _ nodeagent.NetworkUpdateService = (*secretsNetworkMockService)(nil)
 
-func newSecretsNetworkTestServer(t *testing.T) (*httptest.Server, *secretsNetworkMockService, string, string) {
+func newSecretsNetworkTestServer(t *testing.T, substitutions bool) (*httptest.Server, *secretsNetworkMockService, string, string) {
 	t.Helper()
 	dataDir := t.TempDir()
 	apiKey := "cg_test_secrets_network_key"
@@ -468,6 +471,7 @@ func newSecretsNetworkTestServer(t *testing.T) (*httptest.Server, *secretsNetwor
 		egressbroker.ClearDynamicRoutes(svc.lastUpdateCreds)
 	})
 	info, _ := svc.Info(context.Background())
+	info.DynamicPlaceholderSubstitutions = substitutions
 
 	router := newExecutionRouter(time.Minute)
 	router.cluster = clusterID
@@ -522,7 +526,7 @@ func newSecretsNetworkTestServer(t *testing.T) (*httptest.Server, *secretsNetwor
 }
 
 func TestE2BSecretsCRUDAndEncryptionAtRest(t *testing.T) {
-	srv, _, apiKey, dataDir := newSecretsNetworkTestServer(t)
+	srv, _, apiKey, dataDir := newSecretsNetworkTestServer(t, false)
 	do := func(method, path, body string) (*http.Response, string) {
 		t.Helper()
 		var r io.Reader
@@ -655,7 +659,7 @@ func TestE2BSecretsCRUDAndEncryptionAtRest(t *testing.T) {
 }
 
 func TestE2BNetworkRulesSecretResolutionAndDynamicUpdate(t *testing.T) {
-	srv, svc, apiKey, _ := newSecretsNetworkTestServer(t)
+	srv, svc, apiKey, _ := newSecretsNetworkTestServer(t, false)
 	do := func(method, path, body string) (*http.Response, string) {
 		t.Helper()
 		var r io.Reader
@@ -807,5 +811,384 @@ func TestE2BNetworkRulesSecretResolutionAndDynamicUpdate(t *testing.T) {
 	resp, raw = do("PUT", "/sandboxes/"+sbID+"/network", `{"allow_internet_access":true}`)
 	if resp.StatusCode != 409 {
 		t.Fatalf("PUT network on paused sandbox expected 409, got %d: %s", resp.StatusCode, raw)
+	}
+}
+
+func TestE2BNetworkSubstitutionsCreateAndUpdate(t *testing.T) {
+	srv, svc, apiKey, _ := newSecretsNetworkTestServer(t, true)
+	const first = "fixture-secret-one"
+	const second = "fixture-secret-two"
+	do := func(method, path, body string, status int) []byte {
+		t.Helper()
+		res, raw := doE2BReq(t, srv, apiKey, method, path, body)
+		if bytes.Contains(raw, []byte(first)) || bytes.Contains(raw, []byte(second)) || bytes.Contains(raw, []byte("cg_ph_")) {
+			t.Fatal("network API exposed a credential or generated placeholder")
+		}
+		if res.StatusCode != status {
+			t.Fatalf("%s %s: status=%d want=%d: %s", method, path, res.StatusCode, status, raw)
+		}
+		return raw
+	}
+	do("POST", "/secrets", `{"name":"fixture","value":"`+first+`"}`, 201)
+	const rules = `{"api.example.test":[
+		{"transform":{"headers":{"X-Tenant":"team-a"}}},
+		{"match":{"methods":["POST","GET"],"pathPrefixes":["/v1/"]},"transform":{"substitutions":[
+			{"placeholder":"fixture-token-one","value":"prefix-${e2b.secrets.fixture}","envVar":"FIXTURE_TOKEN","headerNames":["Authorization"]},
+			{"value":"` + second + `","envVar":"GENERATED_TOKEN","surfaces":["query","path"],"queryParams":["ApiKey"]}
+		]}},
+		{"match":{"methods":["PATCH"]},"transform":{"substitutions":[
+			{"placeholder":"fixture-token-three","value":"${e2b.secrets.fixture}","surfaces":["body"]}
+		]}}
+	]}`
+	raw := do("POST", "/v2/sandboxes", `{"network":{"allowOut":["api.example.test"],"rules":`+rules+`}}`, 201)
+	var created struct{ SandboxID string }
+	if err := json.Unmarshal(raw, &created); err != nil || created.SandboxID == "" {
+		t.Fatalf("invalid creation response: %v", err)
+	}
+	path := "/sandboxes/" + created.SandboxID
+	do("GET", path, "", 200)
+
+	check := func(routes []egressbroker.DynamicRoute) string {
+		t.Helper()
+		if len(routes) != 1 || routes[0].Host != "api.example.test" || string(routes[0].Headers["X-Tenant"]) != "team-a" ||
+			len(routes[0].Substitutions) != 3 {
+			t.Fatal("expected one route retaining the fixed header and all three substitutions")
+		}
+		a, b, c := routes[0].Substitutions[0], routes[0].Substitutions[1], routes[0].Substitutions[2]
+		if a.Placeholder != "fixture-token-one" || string(a.Secret) != "prefix-"+first || a.EnvVar != "FIXTURE_TOKEN" ||
+			!slices.Equal(a.Methods, []string{"GET", "POST"}) || !slices.Equal(a.PathPrefixes, []string{"/v1/"}) ||
+			!slices.Equal(a.Surfaces, []egressbroker.PlaceholderSurface{egressbroker.SurfaceHeader}) ||
+			len(a.HeaderNames) != 1 || !strings.EqualFold(a.HeaderNames[0], "Authorization") {
+			t.Fatal("explicit header substitution lost its credential, scope or default surface")
+		}
+		if !strings.HasPrefix(b.Placeholder, "cg_ph_") || len(b.Placeholder) != 30 ||
+			string(b.Secret) != second || b.EnvVar != "GENERATED_TOKEN" || !slices.Equal(b.QueryParams, []string{"ApiKey"}) ||
+			!slices.Contains(b.Surfaces, egressbroker.SurfaceQuery) || !slices.Contains(b.Surfaces, egressbroker.SurfacePath) {
+			t.Fatal("generated substitution lost its credential, scope or placeholder")
+		}
+		if _, err := hex.DecodeString(b.Placeholder[6:]); err != nil {
+			t.Fatal("automatic placeholder did not have the specified hexadecimal format")
+		}
+		if c.Placeholder != "fixture-token-three" || string(c.Secret) != first || !slices.Equal(c.Methods, []string{"PATCH"}) ||
+			len(c.PathPrefixes) != 0 || !slices.Equal(c.Surfaces, []egressbroker.PlaceholderSurface{egressbroker.SurfaceBody}) {
+			t.Fatal("second rule's scope did not stay independent")
+		}
+		return b.Placeholder
+	}
+	svc.mu.Lock()
+	generated := check(svc.lastCreateCreds)
+	svc.mu.Unlock()
+
+	// Native Egress is mutually exclusive with network at create, but can be
+	// used as the named top-level selector beside rules at update.
+	const native = `"egress":{"mode":"allowlist","credentialRoutes":["named-vault"],"domains":[{"domain":"api.example.test","protocol":"tcp","ports":[[443,443]]}]}`
+	do("POST", "/v2/sandboxes", `{`+native+`}`, 201)
+	do("POST", "/v2/sandboxes", `{`+native+`,"network":{"rules":`+rules+`}}`, 400)
+	do("PUT", path+"/network", `{`+native+`,"allowOut":["api.example.test"],"rules":`+rules+`}`, 400)
+	do("PUT", path+"/network", `{`+native+`,"rules":`+rules+`}`, 204)
+	svc.mu.Lock()
+	if replacement := check(svc.lastUpdateCreds); replacement == generated {
+		t.Error("a new update did not generate a fresh placeholder")
+	}
+	if !slices.Equal(svc.lastUpdateReq.Egress.RequestedCredentialRoutes(), []string{"named-vault"}) {
+		t.Error("named selector was lost beside the update's dynamic rules")
+	}
+	svc.mu.Unlock()
+	do("PUT", path+"/network", `{"allowOut":["api.example.test"]}`, 204)
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	if len(svc.lastUpdateCreds) != 0 {
+		t.Fatal("omitting rules did not clear substitutions")
+	}
+}
+
+func TestE2BNetworkSubstitutionRejectionParity(t *testing.T) {
+	srv, svc, apiKey, _ := newSecretsNetworkTestServer(t, true)
+	post := func(network string, status int) []byte {
+		t.Helper()
+		res, raw := doE2BReq(t, srv, apiKey, "POST", "/v2/sandboxes", `{"network":`+network+`}`)
+		if res.StatusCode != status {
+			t.Fatalf("POST: status=%d want=%d: %s", res.StatusCode, status, raw)
+		}
+		return raw
+	}
+	var created struct{ SandboxID string }
+	if err := json.Unmarshal(post(`{}`, 201), &created); err != nil || created.SandboxID == "" {
+		t.Fatalf("invalid creation response: %v", err)
+	}
+	const canary = "fixture-network-secret"
+	path := "/sandboxes/" + created.SandboxID + "/network"
+	put := func(body string, status int) []byte {
+		t.Helper()
+		res, raw := doE2BReq(t, srv, apiKey, "PUT", path, body)
+		if res.StatusCode != status {
+			t.Fatalf("PUT: status=%d want=%d: %s", res.StatusCode, status, raw)
+		}
+		return raw
+	}
+	sub := func(fields string) string {
+		return `{"transform":{"substitutions":[{` + fields + `}]}}`
+	}
+	const good = `"placeholder":"fixture-ph-primary","value":"` + canary + `"`
+	many := func(headers, substitutions int, tag string, grouped bool) string {
+		rules := make([]string, 0, headers+substitutions)
+		values := make([]string, 0, substitutions)
+		for i := range headers {
+			rules = append(rules, fmt.Sprintf(`{"transform":{"headers":{"X-Fixture-%d":"ordinary"}}}`, i))
+		}
+		for i := range substitutions {
+			fields := fmt.Sprintf(`"placeholder":"fixture-%s-%02d","value":"%s"`, tag, i, canary)
+			if grouped {
+				values = append(values, `{`+fields+`}`)
+			} else {
+				rules = append(rules, sub(fields))
+			}
+		}
+		if grouped {
+			rules = append(rules, `{"transform":{"substitutions":[`+strings.Join(values, ",")+`]}}`)
+		}
+		return `[` + strings.Join(rules, ",") + `]`
+	}
+	// The 48-element rule budget is independent of both per-host quotas.
+	const allowAPI = `"allowOut":["api.example.test"]`
+	limitList := many(16, 32, "boundary", false)
+	atLimit := `{` + allowAPI + `,"rules":{"api.example.test":` + limitList + `}}`
+	post(atLimit, 201)
+	put(atLimit, 204)
+	large := strings.Repeat("a", 16<<10)
+	for _, tc := range []struct{ name, rules string }{
+		{"match with fixed headers", `[{"match":{},"transform":{"headers":{"X-Fixed":"one"}}}]`},
+		{"match null", `[{"match":null,` + sub(good)[1:] + `]`},
+		{"unknown match key", `[{"match":{"pathPrefix":["/v1/"]},` + sub(good)[1:] + `]`},
+		{"duplicate match key", `[{"match":{"methods":["GET"],"methods":["POST"]},` + sub(good)[1:] + `]`},
+		{"method", `[{"match":{"methods":["CONNECT"]},` + sub(good)[1:] + `]`},
+		{"path prefix", `[{"match":{"pathPrefixes":["/../"]},` + sub(good)[1:] + `]`},
+		{"empty rule", `[{"transform":{"substitutions":[]}}]`},
+		{"unknown substitution field", `[` + sub(good+`,"scope":"body"`) + `]`},
+		{"duplicate substitution field", `[` + sub(good+`,"value":"different-value"`) + `]`},
+		{"uppercase field", `[` + sub(good+`,"EnvVar":"GOOD_ENV"`) + `]`},
+		{"omitted value", `[` + sub(`"placeholder":"fixture-ph-primary"`) + `]`},
+		{"null value", `[` + sub(`"placeholder":"fixture-ph-primary","value":null`) + `]`},
+		{"empty explicit placeholder", `[` + sub(`"placeholder":"","envVar":"GOOD_ENV","value":"`+canary+`"`) + `]`},
+		{"generation without env", `[` + sub(`"value":"`+canary+`"`) + `]`},
+		{"short explicit placeholder", `[` + sub(`"placeholder":"short","value":"`+canary+`"`) + `]`},
+		{"reserved generated prefix", `[` + sub(`"placeholder":"cg_ph_too-short","value":"`+canary+`"`) + `]`},
+		{"placeholder reserved URL character", `[` + sub(`"placeholder":"fixture-ph?name","value":"`+canary+`"`) + `]`},
+		{"protected env", `[` + sub(good+`,"envVar":"node_tls_reject_unauthorized"`) + `]`},
+		{"protected env upper", `[` + sub(good+`,"envVar":"HTTPS_PROXY"`) + `]`},
+		{"unsupported surface", `[` + sub(good+`,"surfaces":["fragment"]`) + `]`},
+		{"unselected query", `[` + sub(good+`,"queryParams":["token"]`) + `]`},
+		{"unselected header", `[` + sub(good+`,"surfaces":["path"],"headerNames":["Authorization"]`) + `]`},
+		{"content encoding", `[` + sub(good+`,"headerNames":["Accept-Encoding"]`) + `]`},
+		{"control in query key", `[` + sub(good+`,"surfaces":["query"],"queryParams":["bad\u007f"]`) + `]`},
+		{"header ownership", `[{"transform":{"headers":{"X-Owned":"test"}}},` + sub(good+`,"headerNames":["x-owned"]`) + `]`},
+		{"body metadata ownership", `[{"transform":{"headers":{"Content-Type":"application/json"}}},` + sub(good+`,"surfaces":["body"]`) + `]`},
+		{"unknown reference", `[` + sub(`"placeholder":"fixture-ph-primary","value":"prefix-${e2b.secrets.missing}"`) + `]`},
+		{"unsupported reference", `[` + sub(`"placeholder":"fixture-ph-primary","value":"${e2b.other.missing}"`) + `]`},
+		{"short value", `[` + sub(`"placeholder":"fixture-ph-primary","value":"abc"`) + `]`},
+		{"control in value", `[` + sub(`"placeholder":"fixture-ph-primary","value":"bad\u007fvalue"`) + `]`},
+		{"invalid utf8", `[` + sub(`"placeholder":"fixture-ph-primary","value":"bad`+string([]byte{0xff})+`value"`) + `]`},
+		{"path slash", `[` + sub(`"placeholder":"fixture-ph-primary","value":"`+canary+`/unsafe","surfaces":["path"]`) + `]`},
+		{"path backslash", `[` + sub(`"placeholder":"fixture-ph-primary","value":"`+canary+`\\unsafe","surfaces":["path"]`) + `]`},
+		{"too long value", `[` + sub(`"placeholder":"fixture-ph-primary","value":"`+large+`a"`) + `]`},
+		{"too many rule entries", strings.TrimSuffix(limitList, "]") + `,{"transform":{"headers":{"X-Fixture-0":"overwrite"}}}]`},
+		{"too many headers", many(17, 1, "header", true)},
+		{"too many substitutions", many(0, 33, "sub-limit", true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{` + allowAPI + `,"rules":{"api.example.test":` + tc.rules + `}}`
+			if bytes.Contains(post(body, 400), []byte(canary)) || bytes.Contains(put(body, 400), []byte(canary)) {
+				t.Fatal("invalid network rules leaked a credential")
+			}
+		})
+	}
+	for _, tc := range []struct{ name, rules string }{
+		{"cross-host placeholder overlap", `"a.example.test":[` + sub(good) + `],"b.example.test":[` + sub(`"placeholder":"FIXTURE-PH-PRIMARY-extension","value":"`+canary+`"`) + `]`},
+		{"cross-host env duplicate", `"a.example.test":[` + sub(good+`,"envVar":"SHARED_ENV"`) + `],"b.example.test":[` + sub(`"placeholder":"fixture-ph-secondary","value":"`+canary+`","envVar":"SHARED_ENV"`) + `]`},
+		{"sandbox quota", `"a.example.test":` + many(0, 32, "quota-a", true) + `,"b.example.test":` + many(0, 32, "quota-b", true) + `,"c.example.test":` + many(0, 1, "quota-c", true)},
+		{"canonical JSON quota", `"a.example.test":[` + sub(`"placeholder":"fixture-large-a","value":"`+large+`"`) + `,` +
+			sub(`"placeholder":"fixture-large-b","value":"`+large+`"`) + `,` + sub(`"placeholder":"fixture-large-c","value":"`+large+`"`) + `]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"allowOut":["a.example.test","b.example.test","c.example.test"],"rules":{` + tc.rules + `}}`
+			post(body, 400)
+			put(body, 400)
+		})
+	}
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	if len(svc.lastUpdateCreds) != 1 || len(svc.lastUpdateCreds[0].Substitutions) != 32 {
+		t.Fatal("invalid updates did not preserve the previous policy")
+	}
+}
+
+func TestE2BNetworkSubstitutionRequiresNodeCapabilityOnUpdate(t *testing.T) {
+	srv, svc, apiKey, _ := newSecretsNetworkTestServer(t, false)
+	res, raw := doE2BReq(t, srv, apiKey, "POST", "/v2/sandboxes", `{}`)
+	var created struct{ SandboxID string }
+	if res.StatusCode != 201 || json.Unmarshal(raw, &created) != nil || created.SandboxID == "" {
+		t.Fatalf("legacy create failed: %d %s", res.StatusCode, raw)
+	}
+	path := "/sandboxes/" + created.SandboxID + "/network"
+	const headers = `{"allowOut":["api.example.test"],"rules":{"api.example.test":[{"transform":{"headers":{"X-Legacy":"legacy-value"}}}]}}`
+	if res, raw = doE2BReq(t, srv, apiKey, "PUT", path, headers); res.StatusCode != 204 {
+		t.Fatalf("legacy update failed: %d %s", res.StatusCode, raw)
+	}
+	const subs = `{"allowOut":["api.example.test"],"rules":{"api.example.test":[{"transform":{"substitutions":[{"placeholder":"fixture-ph-primary","value":"fixture-secret"}]}}]}}`
+	if res, raw = doE2BReq(t, srv, apiKey, "PUT", path, subs); res.StatusCode != 501 || bytes.Contains(raw, []byte("fixture-secret")) {
+		t.Fatalf("unsupported update: %d %s", res.StatusCode, raw)
+	}
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	if len(svc.lastUpdateCreds) != 1 || string(svc.lastUpdateCreds[0].Headers["X-Legacy"]) != "legacy-value" {
+		t.Fatal("unsupported update changed the node's network")
+	}
+}
+
+type substitutionPlacementNode struct {
+	*e2bCompatMockService
+	nodeagent.TemplateSyncService // cold create installs through its pinned request
+	create                        func(nodeagent.CreateRequest) error
+}
+
+func (n substitutionPlacementNode) Create(ctx context.Context, q nodeagent.CreateRequest) (core.Instance, error) {
+	if err := n.create(q); err != nil {
+		return core.Instance{}, err
+	}
+	return n.e2bCompatMockService.Create(ctx, q)
+}
+
+func TestCreateSubstitutionsRequireCapableNodesOnWarmAndColdSpillover(t *testing.T) {
+	const secret = "fixture-spillover-secret"
+	const rules = `"network":{"allowOut":["api.example.test"],"rules":{"api.example.test":[{"transform":{"substitutions":[{"envVar":"FIXTURE_ENV","value":"` + secret + `"}]}}]}}`
+	for _, profile := range []string{"legacy", "capacity-v1"} {
+		for _, cold := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cold=%t", profile, cold), func(t *testing.T) {
+				d, nodes := capacityTestRouter(t, 8)
+				d.placementProfile = profile
+				var calls [8]int
+				var placeholder string
+				for index, n := range nodes {
+					capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) {
+						info.DynamicPlaceholderSubstitutions = index >= 6
+					})
+					n.service = substitutionPlacementNode{
+						e2bCompatMockService: &e2bCompatMockService{owner: n.info.Owner, instances: make(map[string]core.Instance)},
+						create: func(q nodeagent.CreateRequest) error {
+							calls[index]++
+							if index < 6 {
+								t.Error("create reached a node that never advertised substitution support")
+								return &nodeagent.Error{Code: "invalid_request", Cleaned: true}
+							}
+							if len(q.DynamicCredentials) != 1 || len(q.DynamicCredentials[0].Substitutions) != 1 ||
+								string(q.DynamicCredentials[0].Substitutions[0].Secret) != secret {
+								t.Error("dispatch lost the resolved credential")
+								return &nodeagent.Error{Code: "invalid_request", Cleaned: true}
+							}
+							if cold && (q.LazyTemplateSync == nil || q.LazyTemplateSync.BuildID != "build-test") {
+								t.Error("cold dispatch missed the pinned publication")
+							}
+							sub := q.DynamicCredentials[0].Substitutions[0]
+							if index == 6 {
+								placeholder = sub.Placeholder
+								// The embedded service can scrub its input even on refusal.
+								egressbroker.ClearDynamicRoutes(q.DynamicCredentials)
+								return &nodeagent.Error{Code: "node_capacity", Cleaned: true}
+							}
+							if placeholder == "" || sub.Placeholder != placeholder {
+								t.Error("spillover did not retain the generated placeholder")
+							}
+							return nil
+						},
+					}
+				}
+				app := &Server{sandboxGateway: &sandboxGateway{
+					cfg: Config{PlacementProfile: profile, TemplateID: "test", DefaultStorageMode: "none",
+						DefaultTimeoutSeconds: 30, MaxTimeoutSeconds: 60, ManagementBodyTimeoutSeconds: 2},
+					router: d, apiKeyHash: sha256.Sum256([]byte("test-key")),
+				}}
+				body := `{` + rules + `}`
+				if cold {
+					const id = "published-template"
+					app.templateMetadata = templateCacheTestMetadata{records: []templatebuild.BuildRecord{{
+						Spec:    templatebuild.BuildSpec{TemplateID: id, CPUCount: 1, MemoryMB: 128, DiskSizeMB: 256},
+						BuildID: "build-test", Status: templatebuild.StatusReady,
+						ManifestSHA256: strings.Repeat("a", 64), BundleSHA256: strings.Repeat("b", 64),
+					}}}
+					body = `{"templateID":"` + id + `",` + rules + `}`
+				}
+				app.handler = app.routes()
+				post := func(body string) *httptest.ResponseRecorder {
+					r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v2/sandboxes", strings.NewReader(body))
+					r.Header.Set("X-API-KEY", "test-key")
+					w := httptest.NewRecorder()
+					app.ServeHTTP(&createDeadlineWriter{ResponseRecorder: w}, r)
+					if strings.Contains(w.Body.String(), secret) {
+						t.Fatal("create response leaked the resolved credential")
+					}
+					return w
+				}
+				id := requireKeyedCreate(t, post(body))
+				if owner, err := d.resolve(id); err != nil || owner != nodes[7] || calls != [8]int{6: 1, 7: 1} {
+					t.Fatalf("want spillover exclusively within capable nodes; dispatch counts=%v err=%v", calls, err)
+				}
+				for _, n := range nodes[6:] {
+					capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) { info.DynamicPlaceholderSubstitutions = false })
+				}
+				if w := post(body); w.Code != 503 || calls != [8]int{6: 1, 7: 1} {
+					t.Fatalf("creation without capable nodes: status=%d dispatch counts=%v", w.Code, calls)
+				}
+			})
+		}
+	}
+}
+
+func TestCreateSubstitutionReplayRechecksOwnerCapability(t *testing.T) {
+	app, _ := keyedCreateServer(t)
+	d := app.router
+	n := d.nodes()[0]
+	observe := func(supported bool) {
+		capacityObserve(t, d, n, func(info *nodeagent.NodeInfo) { info.DynamicPlaceholderSubstitutions = supported })
+	}
+	observe(true)
+	const secret = "fixture-replay-secret"
+	var firstID, firstOp string
+	calls := 0
+	n.service = substitutionPlacementNode{
+		e2bCompatMockService: &e2bCompatMockService{owner: n.info.Owner, instances: make(map[string]core.Instance)},
+		create: func(q nodeagent.CreateRequest) error {
+			calls++
+			if len(q.DynamicCredentials) != 1 || len(q.DynamicCredentials[0].Substitutions) != 1 ||
+				string(q.DynamicCredentials[0].Substitutions[0].Secret) != secret {
+				t.Error("binding lost its dynamic credentials")
+			}
+			if calls == 1 {
+				firstID, firstOp = q.ID, q.OperationID
+				return &nodeagent.Error{Code: "transport_uncertain", Pending: true}
+			}
+			if q.ID != firstID || q.OperationID != firstOp {
+				t.Error("replay changed the bound execution identity")
+			}
+			return nil
+		},
+	}
+	const body = `{"network":{"allowOut":["api.example.test"],"rules":{"api.example.test":[{"transform":{"substitutions":[{"placeholder":"fixture-replay-token","value":"` + secret + `"}]}}]}}}`
+	post := func() *httptest.ResponseRecorder {
+		w := keyedCreate(t.Context(), app, "/v2/sandboxes", "placeholder-replay", body)
+		if strings.Contains(w.Body.String(), secret) {
+			t.Fatal("a keyed create exposed the resolved credential")
+		}
+		return w
+	}
+	if w := post(); w.Code != 502 || calls != 1 {
+		t.Fatalf("uncertain first create: status=%d calls=%d", w.Code, calls)
+	}
+	observe(false)
+	if w := post(); w.Code != 503 || calls != 1 {
+		t.Fatalf("unsupported bound replay: status=%d calls=%d", w.Code, calls)
+	}
+	observe(true)
+	if id := requireKeyedCreate(t, post()); id != firstID || calls != 2 {
+		t.Fatalf("capable bound replay: expected original identity and one more dispatch; calls=%d", calls)
 	}
 }

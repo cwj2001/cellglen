@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -206,15 +205,5 @@ func TestDynamicRedactionProvenanceAndBounds(t *testing.T) {
 		if err != nil || string(body) != tc.want || resp.Header.Get("X-Echo") != tc.want {
 			t.Fatalf("unexpected echoed response: %q, error %v", body, err)
 		}
-	}
-	var patterns []string
-	for n := range 34 {
-		v := strings.Repeat("a", 8+n) + strconv.Itoa(n)
-		patterns = append(patterns, v, v)
-	}
-	longest, shortest := patterns[len(patterns)-1], patterns[0]
-	patterns = boundedRedactionPatterns(patterns)
-	if len(patterns) != 32 || !slices.Contains(patterns, longest) || slices.Contains(patterns, shortest) {
-		t.Fatal("pattern limit lost a longer distinct credential")
 	}
 }

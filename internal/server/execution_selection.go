@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cwj2001/cellglen/internal/core"
+	"github.com/cwj2001/cellglen/internal/egressbroker"
 	"github.com/cwj2001/cellglen/internal/nodeagent"
 	"github.com/cwj2001/cellglen/internal/vmm/firecracker"
 )
@@ -116,6 +117,12 @@ func (d *executionRouter) betterSelection(n, best *executionNode, labels labelSc
 func (d *executionRouter) createOnNode(ctx context.Context, id string, service nodeagent.Service, command nodeagent.CreateRequest) (core.Instance, error) {
 	if tracker := d.burstTracker(id); tracker != nil {
 		defer tracker.Acquire(id, time.Now())()
+	}
+	if len(command.DynamicCredentials) != 0 {
+		// The embedded node may scrub its input. Keep this dispatch isolated
+		// from the controller's copy, which may be needed for spillover.
+		command.DynamicCredentials = egressbroker.CloneDynamicRoutes(command.DynamicCredentials)
+		defer egressbroker.ClearDynamicRoutes(command.DynamicCredentials)
 	}
 	return service.Create(ctx, command)
 }

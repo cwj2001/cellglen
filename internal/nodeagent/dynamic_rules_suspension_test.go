@@ -25,14 +25,18 @@ import (
 )
 
 // Use the real egress planner without requiring a host network namespace.
-type rulesPolicy struct{}
+type rulesPolicy struct{ names []string }
 
-func (rulesPolicy) PlanEgress(_ context.Context, _ string, req egress.Request, _ string, _ core.Storage) (egress.Captured, error) {
-	return egress.Resolve(domainTestCeiling(), req)
+func (p rulesPolicy) PlanEgress(_ context.Context, _ string, req egress.Request, _ string, _ core.Storage) (egress.Captured, error) {
+	ceiling := domainTestCeiling()
+	ceiling.CredentialRoutes = p.names
+	return egress.Resolve(ceiling, req)
 }
 
-func (rulesPolicy) CheckEgressRestore(_ context.Context, _ string, c egress.Captured, _ string, _ core.Storage) error {
-	return egress.CheckRestore(domainTestCeiling(), c)
+func (p rulesPolicy) CheckEgressRestore(_ context.Context, _ string, c egress.Captured, _ string, _ core.Storage) error {
+	ceiling := domainTestCeiling()
+	ceiling.CredentialRoutes = p.names
+	return egress.CheckRestore(ceiling, c)
 }
 
 const rulesSecret = "fixture-only-dynamic-secret-for-freeze"
@@ -60,9 +64,61 @@ func checkRulesSession(t *testing.T, a *Agent, id, want string) {
 	}
 }
 
+const (
+	rulesEnvName     = "RULES_TOKEN"
+	rulesPlaceholder = "fixture_sleep_token"
+)
+
+func suspensionRules(secret string, version byte) []egressbroker.DynamicRoute {
+	if version == 1 {
+		return []egressbroker.DynamicRoute{{Host: "api.example.com", Headers: map[string][]byte{"X-Api-Key": []byte(secret)}}}
+	}
+	return []egressbroker.DynamicRoute{{Host: "api.example.com", Substitutions: []egressbroker.PlaceholderSubstitution{
+		{Placeholder: rulesPlaceholder, Secret: []byte(secret), EnvVar: rulesEnvName},
+	}}}
+}
+
+func checkSuspensionRules(t *testing.T, dyn []egressbroker.DynamicRoute, secret string, version byte) {
+	t.Helper()
+	if len(dyn) != 1 || dyn[0].Host != "api.example.com" {
+		t.Fatal("missing active dynamic route")
+	}
+	if version == 1 {
+		if string(dyn[0].Headers["X-Api-Key"]) != secret || len(dyn[0].Substitutions) != 0 {
+			t.Fatal("wrong revision of fixed headers")
+		}
+		return
+	}
+	subs := dyn[0].Substitutions
+	if len(subs) != 1 || subs[0].Placeholder != rulesPlaceholder || subs[0].EnvVar != rulesEnvName || string(subs[0].Secret) != secret {
+		t.Fatal("wrong revision of placeholder substitutions")
+	}
+}
+
+func checkSuspensionRulesSession(t *testing.T, a *Agent, id, secret string, version byte) {
+	t.Helper()
+	_, _, dyn := a.sandboxBrokerSessionFor(id)
+	defer egressbroker.ClearDynamicRoutes(dyn)
+	checkSuspensionRules(t, dyn, secret, version)
+	projection, err := a.BrokerRestoreFor(id, nil)
+	mustOK(t, err)
+	if version == 1 && len(projection.EnvVars) != 0 || version == 2 && (len(projection.EnvVars) != 1 || projection.EnvVars[rulesEnvName] != rulesPlaceholder) {
+		t.Fatal("wake did not project the correct guest environment")
+	}
+}
+
 func TestDynamicRulesAutoPauseDemotionAndWake(t *testing.T) {
-	for _, source := range []string{"create", "update"} {
-		t.Run(source, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		version      byte
+	}{
+		{"v1/create", "create", 1},
+		{"v1/update", "update", 1},
+		{"v2/create", "create", 2},
+		{"v2/update", "update", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, version := tc.source, tc.version
 			ctx := t.Context()
 			h, base := autoPauseHarness(t, 12000, 12003)
 			key := append(bytes.Repeat([]byte{0xab}, 30), '\r', '\n')
@@ -81,6 +137,7 @@ func TestDynamicRulesAutoPauseDemotionAndWake(t *testing.T) {
 			}
 			start()
 			q := rulesRequest(h)
+			q.DynamicCredentials = suspensionRules(rulesSecret, version)
 			i, err := h.client.Create(ctx, q)
 			mustOK(t, err)
 			if len(i.Egress.CredentialRoutes) != 0 || len(i.Egress.BrokerHosts) != 1 {
@@ -90,10 +147,10 @@ func TestDynamicRulesAutoPauseDemotionAndWake(t *testing.T) {
 			if source == "update" {
 				want = "rotated-fixture-value-only"
 				_, err = h.client.UpdateNetwork(ctx, UpdateNetworkRequest{ID: i.ID, OperationID: "rotate", Egress: q.Egress,
-					DynamicCredentials: []egressbroker.DynamicRoute{{Host: "api.example.com", Headers: map[string][]byte{"X-Api-Key": []byte(want)}}}})
+					DynamicCredentials: suspensionRules(want, version)})
 				mustOK(t, err)
 			}
-			checkRulesSession(t, h.agent, i.ID, want)
+			checkSuspensionRulesSession(t, h.agent, i.ID, want, version)
 			checkSealed := func(stage string) []byte {
 				t.Helper()
 				r, err := h.agent.suspension(i.ID)
@@ -103,12 +160,13 @@ func TestDynamicRulesAutoPauseDemotionAndWake(t *testing.T) {
 				if r.Stage != stage || !bytes.Equal(w.SealedDynamicRoutes, r.SealedDynamicRoutes) {
 					t.Fatalf("%s witness differs from suspension authority", stage)
 				}
+				if len(r.SealedDynamicRoutes) == 0 || r.SealedDynamicRoutes[0] != version {
+					t.Fatalf("expected version %d rules envelope", version)
+				}
 				dyn, err := egressbroker.OpenDynamicRoutes(key, h.cfg.ClusterID, i.ID, r.SealedDynamicRoutes)
 				mustOK(t, err)
 				defer egressbroker.ClearDynamicRoutes(dyn)
-				if len(dyn) != 1 || string(dyn[0].Headers["X-Api-Key"]) != want {
-					t.Fatal("sealed the wrong revision of the rules")
-				}
+				checkSuspensionRules(t, dyn, want, version)
 				for _, secret := range []string{rulesSecret, want} {
 					assertNoSecretInJournalDB(t, h.agent, secret, base64.StdEncoding.EncodeToString([]byte(secret)))
 				}
@@ -134,7 +192,7 @@ func TestDynamicRulesAutoPauseDemotionAndWake(t *testing.T) {
 			if broker.HasEnvelopeKey() {
 				t.Fatal("shutdown left the keyring usable")
 			}
-			// The frozen v1 journal stays usable when the node returns with a
+			// The frozen envelope stays usable when the node returns with a
 			// new active key and the old material retained under a different ID.
 			rotated := []byte(`{"activeKeyId":"new","keys":{"retained":"` + hex.EncodeToString(key) + `","new":"` + strings.Repeat("ab", 32) + `"}}`)
 			mustOK(t, os.WriteFile(h.cfg.DynamicRulesKeyFile, rotated, 0600))
@@ -148,7 +206,7 @@ func TestDynamicRulesAutoPauseDemotionAndWake(t *testing.T) {
 				_, err = h.client.Resume(ctx, i.ID, "wake")
 				mustOK(t, err)
 			}
-			checkRulesSession(t, h.agent, i.ID, want)
+			checkSuspensionRulesSession(t, h.agent, i.ID, want, version)
 			if source == "update" {
 				_, err = h.client.UpdateNetwork(ctx, UpdateNetworkRequest{ID: i.ID, OperationID: "clear", Egress: q.Egress})
 				mustOK(t, err)
@@ -271,7 +329,7 @@ func TestDynamicRulesKeyHotReload(t *testing.T) {
 					t.Error("concurrent reload lost the active seal key")
 					return
 				}
-				if err := a.restoreSealedDynamicRoutes(i.ID, nil, r.SealedDynamicRoutes); err != nil {
+				if err := a.restoreSealedDynamicRoutes(i.ID, i.Egress, r.SealedDynamicRoutes); err != nil {
 					t.Error("concurrent reload lost a retained open key")
 					return
 				}
@@ -304,11 +362,20 @@ func TestDynamicRulesKeyHotReload(t *testing.T) {
 }
 
 func TestDynamicRulesWakeFailsClosed(t *testing.T) {
-	for _, tc := range []struct{ level, phase, fault string }{
-		{"resident", "paused", "missing"}, {"hibernate", "hibernated", "missing"},
-		{"hibernate", "hibernated", "wrong"}, {"hibernate", "hibernated", "tampered"},
+	for _, tc := range []struct {
+		name, level, phase, fault string
+		version                   byte
+	}{
+		{"v1/resident/missing", "resident", "paused", "missing", 1},
+		{"v1/hibernate/missing", "hibernate", "hibernated", "missing", 1},
+		{"v1/hibernate/wrong", "hibernate", "hibernated", "wrong", 1},
+		{"v1/hibernate/tampered", "hibernate", "hibernated", "tampered", 1},
+		{"v2/resident/missing", "resident", "paused", "missing", 2},
+		{"v2/hibernate/missing", "hibernate", "hibernated", "missing", 2},
+		{"v2/hibernate/wrong", "hibernate", "hibernated", "wrong", 2},
+		{"v2/hibernate/tampered", "hibernate", "hibernated", "tampered", 2},
 	} {
-		t.Run(tc.level+"/"+tc.fault, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			h, base := autoPauseHarness(t, 12000, 12003)
 			e := &struct {
@@ -322,7 +389,9 @@ func TestDynamicRulesWakeFailsClosed(t *testing.T) {
 				t.Fatal("agent configuration retained unsealed key material")
 			}
 			mustOK(t, h.agent.ReloadDynamicRulesKey())
-			i, err := h.agent.Create(ctx, rulesRequest(h))
+			q := rulesRequest(h)
+			q.DynamicCredentials = suspensionRules(rulesSecret, tc.version)
+			i, err := h.agent.Create(ctx, q)
 			mustOK(t, err)
 			_, err = h.agent.Suspend(ctx, i.ID, tc.level, "sleep")
 			mustOK(t, err)
@@ -373,10 +442,41 @@ func TestDynamicRulesWakeFailsClosed(t *testing.T) {
 			startRemoteSuspensionHarness(t, h, e, true)
 			_, err = h.agent.Resume(ctx, i.ID, "retry")
 			mustOK(t, err)
-			checkRulesSession(t, h.agent, i.ID, rulesSecret)
+			checkSuspensionRulesSession(t, h.agent, i.ID, rulesSecret, tc.version)
 			mustOK(t, h.agent.Remove(ctx, i.ID))
 		})
 	}
+}
+
+func TestDynamicSubstitutionsHibernateWithoutEnvelopeKey(t *testing.T) {
+	h, base := autoPauseHarness(t, 12000, 12003)
+	e := &struct {
+		*suspensionStateEngine
+		rulesPolicy
+	}{base, rulesPolicy{}}
+	startRemoteSuspensionHarness(t, h, e, true)
+	ctx := t.Context()
+	q := rulesRequest(h)
+	q.DynamicCredentials = suspensionRules(rulesSecret, 2)
+	i, err := h.agent.Create(ctx, q)
+	mustOK(t, err)
+	checkSuspensionRulesSession(t, h.agent, i.ID, rulesSecret, 2)
+
+	_, err = h.agent.Suspend(ctx, i.ID, "hibernate", "sleep")
+	mustOK(t, err)
+	r, err := h.agent.suspension(i.ID)
+	mustOK(t, err)
+	if len(r.SealedDynamicRoutes) != 0 {
+		t.Fatal("hibernate sealed substitutions without a configured key")
+	}
+	_, err = h.agent.Resume(ctx, i.ID, "wake")
+	mustOK(t, err)
+	init, err := h.agent.BrokerRestoreFor(i.ID, nil)
+	mustOK(t, err)
+	if init.CAPEM == "" || len(init.EnvVars) != 0 || len(h.agent.activeDynamicBrokerHosts(i.ID)) != 0 {
+		t.Fatal("wake resurrected unsealed credentials")
+	}
+	mustOK(t, h.agent.Remove(ctx, i.ID))
 }
 
 func TestDynamicRulesRemoteResume(t *testing.T) {

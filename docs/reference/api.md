@@ -184,7 +184,7 @@ Workload egress defaults to **deny**. Choose **either** the E2B selector fields 
   - Entries accept numeric IP/CIDRs and canonical exact FQDNs (`api.example.com`) or subdomain wildcards (`*.cdn.example.com`, at least two suffix labels—`*` and `*.com` are rejected). URLs, ports, and zone IDs return `400`.
   - Requested set is `(baseline - denyOut) union allowOut`, where `baseline` is all TCP/UDP only when `allow_internet_access: true` (otherwise empty).
   - `allowPublicTraffic` accepts only `false`. In an E2B Python SDK create network object, set `allow_public_traffic=False`; the CellGlen Python SDK takes wire keys inside `network`, e.g. `network={"allowPublicTraffic": False}`. Unsupported fields include `egressProxy`, `maskRequestHost`, and `httpsPorts`.
-  - `network.rules` maps HTTPS host patterns to arrays of `{"transform":{"headers":{...}}}`. Header values can reference `${e2b.secrets.<name>}`; the controller resolves references and rejects unknown secrets with `400`. Use placeholders rather than putting credential values in rules.
+  - `network.rules` maps HTTPS host patterns to arrays of `transform` rules with fixed `headers`, [placeholder substitutions](../guides/credentials.md#select-credentials-with-placeholders), or both. `match` (`methods`, `pathPrefixes`) is for substitutions only; it cannot scope fixed headers. Values can reference `${e2b.secrets.<name>}`; the controller resolves references and rejects unknown secrets with `400`. Use vault references rather than putting credential values in rules.
 - **Native `egress` selector** (for per-transport/port precision and [credential brokering](../guides/credentials.md)):
   ```json
   {

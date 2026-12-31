@@ -287,7 +287,7 @@ func keyedEntry(ctx context.Context) *createEntry {
 
 // Replays do not compete for fresh placement. Even a full or draining node
 // can return its existing operation. A replacement incarnation cannot.
-func (d *executionRouter) boundCreateNode(e *createEntry) (*executionNode, func(), error) {
+func (d *executionRouter) boundCreateNode(e *createEntry, requiresPlaceholderSubstitutions bool) (*executionNode, func(), error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n := d.byID[e.ownerNodeID]
@@ -298,6 +298,9 @@ func (d *executionRouter) boundCreateNode(e *createEntry) (*executionNode, func(
 		// A missing or incomplete observation isn't evidence of replacement.
 		e.terminal = n.capabilityObserved && birth != "" && n.info.Owner.NodeID == e.ownerNodeID && n.info.Heartbeat.Incarnation == birth
 		return nil, nil, nodeagent.ErrNotFound
+	}
+	if requiresPlaceholderSubstitutions && !n.supportsPlaceholderSubstitutions() {
+		return nil, nil, errors.New("bound execution node does not support dynamic placeholder substitutions")
 	}
 	complete, err := d.trackSelection(n)
 	return n, complete, err
@@ -358,7 +361,7 @@ func (s *sandboxGateway) boundImport(w http.ResponseWriter, r *http.Request, e *
 			return templatebuild.BuildRecord{}, false
 		}
 	}
-	node, release, err := s.router.boundCreateNode(e)
+	node, release, err := s.router.boundCreateNode(e, false) // this path only reads the bound sandbox
 	if err != nil {
 		s.creationError(w, err)
 		return templatebuild.BuildRecord{}, false

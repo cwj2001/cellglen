@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"reflect"
 	"strings"
 	"sync"
@@ -301,16 +303,197 @@ func TestRulesEnvelopeTamperingAndTruncation(t *testing.T) {
 	}
 }
 
+func TestSubstitutionRulesEnvelopeExactLimit(t *testing.T) {
+	const wireWithoutSelector = `[{"host":"api.example.test","port":443,"substitutions":[{"placeholder":"fixture-ph-a","secret":"dGVzdA==","surfaces":["query"],"queryParams":[""]}]}]`
+	route := tier2FixtureRoute()
+	sub := &route.Substitutions[0]
+	sub.Secret = []byte("test")
+	sub.Surfaces = []PlaceholderSurface{SurfaceQuery}
+	// The selector's '<' is encoded as the six-byte sequence \u003c in canonical JSON.
+	sub.QueryParams = []string{"<" + strings.Repeat("q", 65_507-len(wireWithoutSelector)-6)}
+	routes := []DynamicRoute{route}
+	defer ClearDynamicRoutes(routes)
+	accepted, err := ValidateDynamicRoutes(routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ClearDynamicRoutes(accepted)
+	key := make([]byte, RulesEnvelopeKeySize)
+	sealed, err := SealDynamicRoutes(key, "cluster", "sandbox", accepted)
+	if err != nil || len(sealed) != 65_536 {
+		t.Fatalf("exact byte limit: sealed length %d, error %v", len(sealed), err)
+	}
+	opened, err := OpenDynamicRoutes(key, "cluster", "sandbox", sealed)
+	defer ClearDynamicRoutes(opened)
+	if err != nil || !reflect.DeepEqual(opened, accepted) {
+		t.Fatalf("failed to open an envelope at the exact byte limit: %v", err)
+	}
+	sub.QueryParams[0] += "q"
+	if out, err := ValidateDynamicRoutes(routes); err == nil || out != nil {
+		ClearDynamicRoutes(out)
+		t.Fatal("accepted a substitution envelope one byte over the limit")
+	}
+	if _, err := SealDynamicRoutes(key, "cluster", "sandbox", routes); err == nil {
+		t.Fatal("sealed an oversized substitution envelope")
+	}
+}
+
+func TestSubstitutionRulesEnvelopeVersions(t *testing.T) {
+	const cluster, sandbox = "a", "b"
+	// Fixed v0.9.3 AAD for these identifiers, independent of the new writer.
+	v1AAD := []byte("cellglen/egress-rules\x01\x00\x00\x00\x00\x00\x00\x00\x01a\x00\x00\x00\x00\x00\x00\x00\x01b")
+	key := bytes.Repeat([]byte{0x11}, RulesEnvelopeKeySize)
+	wrong := bytes.Repeat([]byte{0x22}, RulesEnvelopeKeySize)
+	legacyRing, err := keyring.Legacy(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacyRing.Clear()
+	makeLabeled := func(key []byte) *keyring.Ring {
+		t.Helper()
+		raw := []byte(`{"activeKeyId":"test","keys":{"test":"` + hex.EncodeToString(key) + `"}}`)
+		ring, err := keyring.Parse(raw, bytes.TrimSpace, 256)
+		clear(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ring.Clear)
+		return ring
+	}
+	labeled, wrongLabeled := makeLabeled(key), makeLabeled(wrong)
+
+	openLegacyV1 := func(blob []byte) ([]byte, error) { return legacyRing.OpenLegacy(blob[1:], v1AAD) }
+	openLabeledV1 := func(blob []byte) ([]byte, error) {
+		plaintext, _, err := labeled.OpenLabeled(blob, v1AAD)
+		return plaintext, err
+	}
+	type reader func([]byte) ([]DynamicRoute, error)
+	type writer func([]DynamicRoute) ([]byte, error)
+	openWithRing := func(ring *keyring.Ring) reader {
+		return func(blob []byte) ([]DynamicRoute, error) {
+			return OpenDynamicRoutesWithKeyring(ring, cluster, sandbox, blob)
+		}
+	}
+	openWithKey := func(key []byte) reader {
+		return func(blob []byte) ([]DynamicRoute, error) { return OpenDynamicRoutes(key, cluster, sandbox, blob) }
+	}
+	sealWithRing := func(ring *keyring.Ring) writer {
+		return func(r []DynamicRoute) ([]byte, error) { return SealDynamicRoutesWithKeyring(ring, cluster, sandbox, r) }
+	}
+
+	oldRoutes := []DynamicRoute{{
+		Host: "api.example.test", Port: 443, Headers: map[string][]byte{"X-Token": []byte("fixed-token")},
+		Substitutions: []PlaceholderSubstitution{}, // Must not trigger v2.
+	}}
+	v2Route := tier2FixtureRoute()
+	v2Route.Host, v2Route.Port, v2Route.SecretHeaders = "tier2.example.test", 443, []string{}
+	v2Route.Substitutions[0].Surfaces = []PlaceholderSurface{SurfaceHeader}
+	v2Routes := []DynamicRoute{oldRoutes[0], v2Route}
+	defer ClearDynamicRoutes(v2Routes)
+	tests := []struct {
+		name       string
+		write      writer
+		read       reader
+		wrongKey   reader
+		missingKey reader
+		v1Reader   func([]byte) ([]byte, error)
+		labeled    bool
+	}{
+		{
+			name: "single key",
+			write: func(r []DynamicRoute) ([]byte, error) {
+				return SealDynamicRoutes(key, cluster, sandbox, r)
+			},
+			read: openWithKey(key), wrongKey: openWithKey(wrong), missingKey: openWithKey(nil), v1Reader: openLegacyV1,
+		},
+		{
+			name:  "legacy keyring",
+			write: sealWithRing(legacyRing), read: openWithRing(labeled),
+			wrongKey: openWithRing(wrongLabeled), missingKey: openWithRing(nil), v1Reader: openLegacyV1,
+		},
+		{
+			name:  "labeled keyring",
+			write: sealWithRing(labeled), read: openWithRing(labeled),
+			wrongKey: openWithRing(wrongLabeled), missingKey: openWithRing(nil), v1Reader: openLabeledV1, labeled: true,
+		},
+	}
+	reject := func(t *testing.T, open reader, blob []byte) {
+		t.Helper()
+		got, err := open(blob)
+		defer ClearDynamicRoutes(got)
+		if err == nil || got != nil || strings.Contains(err.Error(), "synthetic-key") {
+			t.Fatalf("opened an invalid envelope or disclosed a secret: %v", err)
+		}
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for i, routes := range [][]DynamicRoute{oldRoutes, v2Routes} {
+				blob, err := tt.write(routes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				version := byte(i + 1)
+				if tt.labeled && !bytes.HasPrefix(blob, []byte("CGKR1:4:test:")) || !tt.labeled && blob[0] != version {
+					t.Fatalf("incorrect framing for v%d", version)
+				}
+				plaintext, err := tt.v1Reader(blob)
+				clear(plaintext)
+				if (err == nil) != (version == 1) {
+					t.Fatalf("v0.9.3 reader authentication result for v%d: %v", version, err)
+				}
+				got, err := tt.read(blob)
+				defer ClearDynamicRoutes(got)
+				// The input's empty substitutions must be omitted and decoded as nil.
+				want := append([]DynamicRoute(nil), routes...)
+				want[0].Substitutions = nil
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("v%d route or explicit empty secretHeaders changed: %v", version, err)
+				}
+				if version == 2 {
+					reject(t, tt.wrongKey, blob)
+					reject(t, tt.missingKey, blob)
+					reject(t, tt.read, blob[:len(blob)-1])
+					tampered := bytes.Clone(blob)
+					tampered[len(tampered)-1] ^= 1
+					reject(t, tt.read, tampered)
+					if !tt.labeled {
+						tampered = bytes.Clone(blob)
+						tampered[0] = 1
+						reject(t, tt.read, tampered)
+					}
+				}
+			}
+
+			// Even valid, authenticated v1 plaintext may not carry substitutions.
+			plaintext, err := json.Marshal(v2Routes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clear(plaintext)
+			sealer := legacyRing
+			if tt.labeled {
+				sealer = labeled
+			}
+			downgraded, err := sealer.SealWithLegacyPrefix(plaintext, v1AAD, []byte{1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reject(t, tt.read, downgraded)
+		})
+	}
+}
+
 func TestRulesEnvelopeInvalidPayload(t *testing.T) {
 	key := make([]byte, RulesEnvelopeKeySize)
 	invalid := []DynamicRoute{{Host: "api.example.com", Port: 80, Headers: map[string][]byte{"X-Key": []byte("secret")}}}
 	if _, err := SealDynamicRoutes(key, "cluster", "sandbox", invalid); err == nil {
 		t.Fatal("sealed an invalid route")
 	}
-	gcm, aad, err := rulesEnvelopeParams(key, "cluster", "sandbox")
+	gcm, err := rulesEnvelopeCipher(key, "cluster", "sandbox")
 	if err != nil {
 		t.Fatal(err)
 	}
+	aad := rulesEnvelopeAAD(0x01, "cluster", "sandbox")
 	for _, payload := range []string{
 		`[{"host":"api.example.com","port":80,"headers":{"X-Key":"c2VjcmV0"}}]`,
 		`[{"port":1234567890}]`,

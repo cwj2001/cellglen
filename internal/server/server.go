@@ -1127,9 +1127,11 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		encoded, _ := json.Marshal(request.HTTPPorts)
 		request.Metadata[guestproxy.HTTPPortsMetadata] = string(encoded)
 	}
+	requiresPlaceholderSubstitutions := egressbroker.HasSubstitutions(dynCreds)
 	placement := capacityRequest{
 		templateID: templateID, labels: labels, tolerations: request.Tolerations, p2c: s.cfg.PlacementP2C, async: async,
-		storage: placementStorage{Mode: storageMode, BindingID: bindingID},
+		storage:                          placementStorage{Mode: storageMode, BindingID: bindingID},
+		requiresPlaceholderSubstitutions: requiresPlaceholderSubstitutions,
 	}
 	if principal != nil && entry != nil && entry.replaying {
 		// A bound but unresolved result cannot establish that the previous
@@ -1147,13 +1149,13 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		var complete func()
 		selection := trace.Start(phasetrace.CategoryCreate, "placement")
 		if entry != nil && entry.replaying {
-			node, complete, err = s.router.boundCreateNode(entry)
+			node, complete, err = s.router.boundCreateNode(entry, requiresPlaceholderSubstitutions)
 		} else {
 			if !cold {
 				if s.cfg.PlacementProfile == "capacity-v1" {
 					node, complete, err = s.router.capacityCandidate(r.Context(), &placement)
 				} else {
-					node, complete, err = s.router.selectCandidate(r.Context(), templateID, true, tried[:attempt], labels, request.Tolerations)
+					node, complete, err = s.router.selectCandidate(r.Context(), templateID, true, tried[:attempt], labels, request.Tolerations, requiresPlaceholderSubstitutions)
 				}
 				// Never turn a generation mismatch into a cold install of the
 				// invalidated publication on a different node.
@@ -1245,9 +1247,6 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 		request.applyLifecycle(&command)
 		command.Egress = request.egress
 		command.QoS = request.QoS // Replays compare the same override; only the node resolves policy.
-		if len(dynCreds) > 0 {
-			command.DynamicCredentials = egressbroker.CloneDynamicRoutes(dynCreds)
-		}
 		var settleSpawn func(error)
 		if principal != nil {
 			settleSpawn = s.prepareSpawnDispatch(w, r.Context(), principal, spawnBound, &command, node.config.Address != "")
@@ -1263,6 +1262,7 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		call := trace.Start(phasetrace.CategoryCreate, "node_create")
+		command.DynamicCredentials = dynCreds
 		instance, err := s.router.createOnNode(r.Context(), node.config.ID, node.service, command)
 		if settleSpawn != nil {
 			settleSpawn(err)
@@ -1271,8 +1271,6 @@ func (s *sandboxGateway) create(w http.ResponseWriter, r *http.Request) {
 			release()
 		}
 		call.End()
-		egressbroker.ClearDynamicRoutes(command.DynamicCredentials)
-		command.DynamicCredentials = nil
 		if err == nil && placement.asyncToken != 0 {
 			s.router.completeSelection(placement.asyncToken, true)
 		} else {

@@ -691,7 +691,7 @@ func (a *Agent) restoreSuspensionBrokerSession(i core.Instance, sealed []byte) e
 	if a.selfFenced.Load() {
 		return errControllerNodeFenced
 	}
-	return a.restoreSealedDynamicRoutes(i.ID, i.Egress.CredentialRoutes, sealed)
+	return a.restoreSealedDynamicRoutes(i.ID, i.Egress, sealed)
 }
 
 func (a *Agent) advanceSuspension(ctx context.Context, q command, i core.Instance, r suspensionRecord, backend worker.SuspensionEngine, mutate bool) response {

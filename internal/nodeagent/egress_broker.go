@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,9 +39,11 @@ type egressBrokerBinding struct {
 type sandboxBrokerSession struct {
 	sandboxID     string
 	routes        []string
+	grants        []egress.CredentialRouteGrant
 	dynamicRoutes []egressbroker.DynamicRoute
 	ca            *egressbroker.EphemeralCA
 	placeholders  map[string]string
+	staticEnvVars map[string]string
 	envVars       map[string]string
 	streamCtx     context.Context
 	streamCancel  context.CancelFunc
@@ -71,6 +75,8 @@ func (s *sandboxBrokerSession) closeWithCA(closeCA bool) {
 	s.dynamicRoutes = nil
 	clear(s.placeholders)
 	s.placeholders = nil
+	clear(s.staticEnvVars)
+	s.staticEnvVars = nil
 	clear(s.envVars)
 	s.envVars = nil
 }
@@ -345,6 +351,90 @@ func (a *Agent) admitBrokerRoutes(c egress.Captured, admission *egressbroker.Rou
 	return bound, admission, err
 }
 
+type brokerSessionProjection struct {
+	staticEnvVars map[string]string
+	dynamicRoutes []egressbroker.DynamicRoute
+	envCount      int
+}
+
+// mergeBrokerSessionProjection validates the guest environment and combined
+// authority. Callers doing preflight checks need not allocate the guest env map.
+// Dynamic routes have already been normalized and validated.
+func mergeBrokerSessionProjection(grants []egress.CredentialRouteGrant, staticPlaceholders, staticEnvVars map[string]string, dynamicRoutes []egressbroker.DynamicRoute) (brokerSessionProjection, error) {
+	const maxBrokerEnvVars = 64 // envd /broker/ca rejects any larger map.
+	for name := range staticEnvVars {
+		if !egressbroker.ValidBrokerEnvVar(name) {
+			return brokerSessionProjection{}, errors.New("invalid broker environment variable")
+		}
+	}
+	envCount := len(staticEnvVars)
+	for _, route := range dynamicRoutes {
+		if len(route.Substitutions) == 0 {
+			continue
+		}
+		for _, grant := range grants {
+			host, portText, explicit := strings.Cut(strings.TrimPrefix(grant.Origin, "https://"), ":")
+			if host != route.Host {
+				continue
+			}
+			port := 443
+			if explicit {
+				port, _ = strconv.Atoi(portText) // Captured grant origins are canonical.
+			}
+			if int(route.Port) == port {
+				return brokerSessionProjection{}, errors.New("dynamic substitutions conflict with a granted credential route origin")
+			}
+		}
+		for _, sub := range route.Substitutions {
+			if len(staticPlaceholders) != 0 {
+				placeholder := strings.ToLower(sub.Placeholder)
+				for _, static := range staticPlaceholders {
+					lower := strings.ToLower(static)
+					if strings.Contains(placeholder, lower) || strings.Contains(lower, placeholder) {
+						return brokerSessionProjection{}, errors.New("overlapping static and dynamic credential placeholders")
+					}
+				}
+			}
+			if sub.EnvVar != "" {
+				if !egressbroker.ValidBrokerEnvVar(sub.EnvVar) {
+					return brokerSessionProjection{}, errors.New("invalid broker environment variable")
+				}
+				if _, exists := staticEnvVars[sub.EnvVar]; exists {
+					return brokerSessionProjection{}, errors.New("conflicting static and dynamic broker environment variables")
+				}
+				envCount++
+			}
+		}
+	}
+	if envCount > maxBrokerEnvVars {
+		return brokerSessionProjection{}, errors.New("broker environment has too many variables")
+	}
+	return brokerSessionProjection{staticEnvVars: staticEnvVars, dynamicRoutes: dynamicRoutes, envCount: envCount}, nil
+}
+
+func (p brokerSessionProjection) environment() map[string]string {
+	if p.envCount == len(p.staticEnvVars) {
+		return p.staticEnvVars
+	}
+	envVars := make(map[string]string, p.envCount)
+	maps.Copy(envVars, p.staticEnvVars)
+	for _, route := range p.dynamicRoutes {
+		for _, sub := range route.Substitutions {
+			if sub.EnvVar != "" {
+				envVars[sub.EnvVar] = sub.Placeholder
+			}
+		}
+	}
+	return envVars
+}
+
+func admissionBrokerSessionProjection(grants []egress.CredentialRouteGrant, admission *egressbroker.RouteAdmission, dynamicRoutes []egressbroker.DynamicRoute) (brokerSessionProjection, error) {
+	if admission == nil {
+		return mergeBrokerSessionProjection(grants, nil, nil, dynamicRoutes)
+	}
+	return mergeBrokerSessionProjection(grants, admission.Placeholders, admission.EnvVars, dynamicRoutes)
+}
+
 func (a *Agent) brokerRouteNames() []string {
 	b := a.egressBroker
 	if b == nil || b.broker == nil {
@@ -383,7 +473,7 @@ func (a *Agent) brokerSyntheticHostsFor(routes, brokerHosts []string) map[string
 	return out
 }
 
-func (a *Agent) restoreSealedDynamicRoutes(sandboxID string, staticRoutes []string, sealed []byte) error {
+func (a *Agent) restoreSealedDynamicRoutes(sandboxID string, captured egress.Captured, sealed []byte) error {
 	if len(sealed) == 0 {
 		return nil
 	}
@@ -396,15 +486,11 @@ func (a *Agent) restoreSealedDynamicRoutes(sandboxID string, staticRoutes []stri
 		return err
 	}
 	defer egressbroker.ClearDynamicRoutes(dyn)
-	_, err = a.ensureSandboxBrokerSessionState(sandboxID, staticRoutes, dyn, false, true)
+	_, err = a.ensureSandboxBrokerSessionState(sandboxID, captured.CredentialRoutes, captured.CredentialRouteGrants, dyn, false, true)
 	return err
 }
 
-func (a *Agent) ensureSandboxBrokerSession(sandboxID string, routes []string) (*sandboxBrokerSession, error) {
-	return a.ensureSandboxBrokerSessionState(sandboxID, routes, nil, true, false)
-}
-
-func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []string, dynamicRoutes []egressbroker.DynamicRoute, preserveDynamic bool, allowEmptyCA bool) (*sandboxBrokerSession, error) {
+func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []string, grants []egress.CredentialRouteGrant, dynamicRoutes []egressbroker.DynamicRoute, preserveDynamic bool, allowEmptyCA bool) (*sandboxBrokerSession, error) {
 	b := a.egressBroker
 	if b == nil || b.broker == nil {
 		return nil, errors.New("egress broker runtime unavailable")
@@ -416,6 +502,7 @@ func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []strin
 		if err != nil {
 			return nil, err
 		}
+		defer func() { egressbroker.ClearDynamicRoutes(validatedDyn) }()
 		if len(routes) == 0 && len(validatedDyn) == 0 && !allowEmptyCA {
 			a.retireSandboxBrokerSession(sandboxID)
 			return nil, nil
@@ -424,49 +511,58 @@ func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []strin
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed || a.selfFenced.Load() {
-		egressbroker.ClearDynamicRoutes(validatedDyn)
 		return nil, ErrClosed
 	}
-	if existing, ok := b.sessions[sandboxID]; ok && existing != nil && existing.ca != nil && slices.Equal(existing.routes, routes) {
+	prev := b.sessions[sandboxID]
+	if prev != nil && prev.ca != nil && slices.Equal(prev.routes, routes) && slices.Equal(prev.grants, grants) {
 		if !preserveDynamic {
-			egressbroker.ClearDynamicRoutes(existing.dynamicRoutes)
-			existing.dynamicRoutes = validatedDyn
+			projection, err := mergeBrokerSessionProjection(prev.grants, prev.placeholders, prev.staticEnvVars, validatedDyn)
+			if err != nil {
+				return nil, err
+			}
+			egressbroker.ClearDynamicRoutes(prev.dynamicRoutes)
+			prev.dynamicRoutes, prev.envVars = validatedDyn, projection.environment()
+			validatedDyn = nil
 		}
-		return existing, nil
+		return prev, nil
 	}
 	if preserveDynamic && len(routes) == 0 && !allowEmptyCA {
 		return nil, nil
 	}
-	ca, err := egressbroker.GenerateEphemeralCAWithClock(sandboxID, a.wallTime)
-	if err != nil {
-		egressbroker.ClearDynamicRoutes(validatedDyn)
-		return nil, err
-	}
-	var placeholders, envVars map[string]string
+	var placeholders, staticEnvVars map[string]string
 	if len(routes) > 0 {
+		var err error
 		if allowEmptyCA {
-			placeholders, envVars, err = b.broker.GenerateAvailableSandboxPlaceholders(routes)
+			placeholders, staticEnvVars, err = b.broker.GenerateAvailableSandboxPlaceholders(routes)
 		} else {
-			placeholders, envVars, err = b.broker.GenerateSandboxPlaceholders(routes)
+			placeholders, staticEnvVars, err = b.broker.GenerateSandboxPlaceholders(routes)
 		}
 		if err != nil {
-			ca.Close()
-			egressbroker.ClearDynamicRoutes(validatedDyn)
 			return nil, err
 		}
 	}
-	prev := b.sessions[sandboxID]
+	projection, err := mergeBrokerSessionProjection(grants, placeholders, staticEnvVars, validatedDyn)
+	if err != nil {
+		return nil, err
+	}
+	ca, err := egressbroker.GenerateEphemeralCAWithClock(sandboxID, a.wallTime)
+	if err != nil {
+		return nil, err
+	}
 	sCtx, sCancel := context.WithCancel(b.ctx)
 	sess := &sandboxBrokerSession{
 		sandboxID:     sandboxID,
 		routes:        slices.Clone(routes),
+		grants:        slices.Clone(grants),
 		dynamicRoutes: validatedDyn,
 		ca:            ca,
 		placeholders:  placeholders,
-		envVars:       envVars,
+		staticEnvVars: staticEnvVars,
+		envVars:       projection.environment(),
 		streamCtx:     sCtx,
 		streamCancel:  sCancel,
 	}
+	validatedDyn = nil
 	if a.selfFenced.Load() {
 		sess.close()
 		return nil, ErrClosed
@@ -482,10 +578,15 @@ func (a *Agent) ensureSandboxBrokerSessionState(sandboxID string, routes []strin
 // stageSandboxBrokerSession prepares a replacement broker session without
 // mutating or closing the currently active session, so a failed UpdateNetwork
 // preserves existing static CAs and cg_ph_ placeholders untouched.
-func (a *Agent) stageSandboxBrokerSession(sandboxID string, routes []string, admission *egressbroker.RouteAdmission, dynamicRoutes []egressbroker.DynamicRoute) (*sandboxBrokerSession, error) {
+func (a *Agent) stageSandboxBrokerSession(sandboxID string, captured egress.Captured, admission *egressbroker.RouteAdmission, dynamicRoutes []egressbroker.DynamicRoute) (*sandboxBrokerSession, error) {
 	b := a.egressBroker
 	if b == nil || b.broker == nil {
 		return nil, errors.New("egress broker runtime unavailable")
+	}
+	routes, grants := captured.CredentialRoutes, captured.CredentialRouteGrants
+	projection, err := admissionBrokerSessionProjection(grants, admission, dynamicRoutes)
+	if err != nil {
+		return nil, err
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -507,12 +608,13 @@ func (a *Agent) stageSandboxBrokerSession(sandboxID string, routes []string, adm
 	}
 	sCtx, sCancel := context.WithCancel(b.ctx)
 	sess := &sandboxBrokerSession{
-		sandboxID: sandboxID, routes: slices.Clone(routes), ca: ca,
+		sandboxID: sandboxID, routes: slices.Clone(routes), grants: slices.Clone(grants), ca: ca,
 		dynamicRoutes: egressbroker.CloneDynamicRoutes(dynamicRoutes),
+		envVars:       projection.environment(),
 		streamCtx:     sCtx, streamCancel: sCancel,
 	}
 	if admission != nil {
-		sess.placeholders, sess.envVars = admission.Placeholders, admission.EnvVars
+		sess.placeholders, sess.staticEnvVars = admission.Placeholders, admission.EnvVars
 	}
 	return sess, nil
 }
@@ -656,7 +758,17 @@ func (a *Agent) BrokerRestoreFor(sandboxID string, routes []string) (worker.Brok
 }
 
 func (a *Agent) brokerInit(sandboxID string, routes []string, restore bool) (worker.BrokerInitData, error) {
-	sess, err := a.ensureSandboxBrokerSessionState(sandboxID, routes, nil, true, restore)
+	var grants []egress.CredentialRouteGrant
+	if len(routes) != 0 {
+		// The worker passes only route names; the journal owns their immutable
+		// admission and remains authoritative even if those names were rebound.
+		i, _, err := a.journal.cachedInstance(context.Background(), sandboxID)
+		if err != nil {
+			return worker.BrokerInitData{}, err
+		}
+		grants = i.Egress.CredentialRouteGrants
+	}
+	sess, err := a.ensureSandboxBrokerSessionState(sandboxID, routes, grants, nil, true, restore)
 	if err != nil || sess == nil {
 		return worker.BrokerInitData{}, err
 	}
@@ -809,7 +921,7 @@ func (a *Agent) attachEgressBroker(ctx context.Context, id string, slot int, rec
 	// A retired route must not fence an already installed slot during daemon
 	// recovery. Its listener remains fail-closed for the retired name while
 	// preserving the CA, placeholders and DNS of routes that still exist.
-	if _, err := a.ensureSandboxBrokerSessionState(id, instance.Egress.CredentialRoutes, nil, true, true); err != nil {
+	if _, err := a.ensureSandboxBrokerSessionState(id, instance.Egress.CredentialRoutes, instance.Egress.CredentialRouteGrants, nil, true, true); err != nil {
 		return err
 	}
 

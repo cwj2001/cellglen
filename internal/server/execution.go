@@ -342,22 +342,28 @@ func (d *executionRouter) createLimit() int {
 }
 
 func (d *executionRouter) candidate(ctx context.Context) (*executionNode, error) {
-	node, _, err := d.selectCandidate(ctx, "", false, nil, nil, nil)
+	node, _, err := d.selectCandidate(ctx, "", false, nil, nil, nil, false)
 	return node, err
 }
 
 func (d *executionRouter) candidateFor(ctx context.Context, templateID string) (*executionNode, error) {
-	node, _, err := d.selectCandidate(ctx, templateID, false, nil, nil, nil)
+	node, _, err := d.selectCandidate(ctx, templateID, false, nil, nil, nil, false)
 	return node, err
 }
 
 // automaticCandidate acquires advisory work before the caller allocates identity.
 // Excluded owners have already conclusively refused this ordinary create.
 func (d *executionRouter) automaticCandidate(ctx context.Context, excluded []*executionNode) (*executionNode, func(), error) {
-	return d.selectCandidate(ctx, "", true, excluded, nil, nil)
+	return d.selectCandidate(ctx, "", true, excluded, nil, nil, false)
 }
 
-func (d *executionRouter) selectCandidate(ctx context.Context, templateID string, tracked bool, excluded []*executionNode, labels labelScores, tolerations []Toleration) (*executionNode, func(), error) {
+// The caller holds router.mu. A configuration hint or the absence of a
+// negative signal is not evidence that a node supports the command.
+func (n *executionNode) supportsPlaceholderSubstitutions() bool {
+	return n.capabilityObserved && n.info.DynamicPlaceholderSubstitutions
+}
+
+func (d *executionRouter) selectCandidate(ctx context.Context, templateID string, tracked bool, excluded []*executionNode, labels labelScores, tolerations []Toleration, requiresPlaceholderSubstitutions bool) (*executionNode, func(), error) {
 	d.mu.Lock()
 	now := time.Now()
 	if tracked {
@@ -367,7 +373,7 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 	count := 0
 	var best, cooled *executionNode
 	start := d.next
-	if tracked || templateID != "" || len(d.nodeTaints) != 0 {
+	if tracked || templateID != "" || len(d.nodeTaints) != 0 || requiresPlaceholderSubstitutions {
 		// Refresh lease eligibility before scanning so swap-removals cannot
 		// perturb the rotated pass over template-capable owners.
 		for index := len(d.eligible) - 1; index >= 0; index-- {
@@ -378,7 +384,8 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 		for offset := 0; offset < total && (matched < placementCandidates || labels != nil); offset++ {
 			n := d.eligible[(start+uint64(offset))%uint64(total)]
 			d.next = start + uint64(offset) + 1
-			if !labels.allows(n) || slices.Contains(excluded, n) || !d.allowsScheduling(n, tolerations) {
+			if requiresPlaceholderSubstitutions && !n.supportsPlaceholderSubstitutions() ||
+				!labels.allows(n) || slices.Contains(excluded, n) || !d.allowsScheduling(n, tolerations) {
 				continue
 			}
 			if templateID != "" {
@@ -461,7 +468,7 @@ func (d *executionRouter) selectCandidate(ctx context.Context, templateID string
 		return best, complete, nil
 	}
 	d.mu.Unlock()
-	return d.probeCandidates(ctx, templateID, negative[:count], tracked, excluded, labels, tolerations)
+	return d.probeCandidates(ctx, templateID, negative[:count], tracked, excluded, labels, tolerations, requiresPlaceholderSubstitutions)
 }
 
 // A new owner means a new anonymous execution ID. Only an authoritative
@@ -494,7 +501,7 @@ func (d *executionRouter) coolDown(n *executionNode, h *nodeagent.PlacementCapac
 	}
 }
 
-func (d *executionRouter) probeCandidates(ctx context.Context, templateID string, negative []*executionNode, tracked bool, excluded []*executionNode, labels labelScores, tolerations []Toleration) (*executionNode, func(), error) {
+func (d *executionRouter) probeCandidates(ctx context.Context, templateID string, negative []*executionNode, tracked bool, excluded []*executionNode, labels labelScores, tolerations []Toleration, requiresPlaceholderSubstitutions bool) (*executionNode, func(), error) {
 	if len(negative) == 0 {
 		return nil, nil, errors.New("no accepting execution node")
 	}
@@ -524,7 +531,8 @@ func (d *executionRouter) probeCandidates(ctx context.Context, templateID string
 			if observed.err == nil {
 				if !tracked {
 					d.mu.RLock()
-					allowed := d.allowsScheduling(observed.node, tolerations)
+					allowed := (!requiresPlaceholderSubstitutions || observed.node.supportsPlaceholderSubstitutions()) &&
+						d.allowsScheduling(observed.node, tolerations)
 					if allowed && templateID != "" {
 						_, allowed = observed.node.templateFor(templateID)
 					}
@@ -544,7 +552,8 @@ func (d *executionRouter) probeCandidates(ctx context.Context, templateID string
 				var best *executionNode
 				for _, n := range negative {
 					d.updateEligible(n)
-					if n.slot < 0 || d.byID[n.config.ID] != n || !n.heartbeat.Accepting || slices.Contains(excluded, n) || !d.allowsScheduling(n, tolerations) {
+					if requiresPlaceholderSubstitutions && !n.supportsPlaceholderSubstitutions() ||
+						n.slot < 0 || d.byID[n.config.ID] != n || !n.heartbeat.Accepting || slices.Contains(excluded, n) || !d.allowsScheduling(n, tolerations) {
 						continue
 					}
 					if templateID != "" {
@@ -627,6 +636,7 @@ func (d *executionRouter) refreshAdmissionObserved(n *executionNode, info nodeag
 	n.info.Diagnostics = info.Diagnostics
 	n.info.RemoteHibernate = info.RemoteHibernate
 	n.info.SupportsRelocatableVolumes = info.SupportsRelocatableVolumes
+	n.info.DynamicPlaceholderSubstitutions = info.DynamicPlaceholderSubstitutions
 	now := time.Now()
 	d.templateObserved(n, now)
 	n.capabilityObserved = true
@@ -692,6 +702,7 @@ func (d *executionRouter) recordObservation(n *executionNode, info nodeagent.Nod
 	n.info.Diagnostics = info.Diagnostics
 	n.info.RemoteHibernate = info.RemoteHibernate
 	n.info.SupportsRelocatableVolumes = info.SupportsRelocatableVolumes
+	n.info.DynamicPlaceholderSubstitutions = info.DynamicPlaceholderSubstitutions
 	n.capabilityObserved = true
 	// Info cannot prove the Draining payload or resolve unknown policy. Only
 	// policy application updates applied evidence; delayed Info cannot roll it

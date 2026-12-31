@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { E2B, Secret, Template } from 'e2b'
-import { assertBrokerEcho } from './broker-echo.mjs'
+import { assertBrokerEcho, assertSubstitutionEcho } from './broker-echo.mjs'
 
 const apiUrl = process.env.CELLGLEN_API_URL
 const sandboxUrl = process.env.CELLGLEN_SANDBOX_URL || apiUrl
@@ -23,6 +23,66 @@ const secretsToDestroy = new Set()
 
 function logStep(name) {
   console.log(`[e2b-compat] ${name}`)
+}
+
+// Run against the local mock-infra HTTPS fixture on a Python KVM template.
+// The guest retains one placeholder in one process across both network PUTs.
+// No actual credential is interpolated into its command or environment.
+async function exerciseSubstitutionRotation(sandbox, secretName) {
+  const policy = {
+    allowOut: [testHttpsHost],
+    rules: { [testHttpsHost]: [{
+      match: { methods: ['POST'], pathPrefixes: ['/substitution/'] },
+      transform: { substitutions: [{
+        placeholder: 'cg_fixture_token', envVar: 'FIXTURE_TOKEN', value: Secret.fill(secretName),
+        surfaces: ['header', 'query', 'path', 'body'], headerNames: ['X-CellGlen-Token'], queryParams: ['token'],
+      }] },
+    }] },
+  }
+  async function rotate() {
+    const secret = `${randomBytes(16).toString('hex')} +"&<>=?#%`
+    await Secret.update(secretName, secret, apiOpts)
+    const res = await fetch(`${apiUrl}/sandboxes/${sandbox.sandboxId}/network`, {
+      method: 'PUT', redirect: 'error', signal: AbortSignal.timeout(15_000),
+      headers: { 'X-API-KEY': apiKey, 'Content-Type': 'application/json' }, body: JSON.stringify(policy),
+    })
+    assert.equal(res.status, 204, 'substitution policy refused')
+    return secret
+  }
+  const initial = await rotate()
+  const program = `import http.client, json, os, sys
+token = os.environ["FIXTURE_TOKEN"]
+assert token == "cg_fixture_token"
+for turn in range(2):
+    conn = http.client.HTTPSConnection("${testHttpsHost}", timeout=10)
+    payload = json.dumps({"token": token}, separators=(",", ":"))
+    for media, body in [("json", payload), ("x-www-form-urlencoded", "token=" + token)]:
+        conn.request("POST", "/substitution/" + token + "?token=" + token, body,
+                     {"Content-Type": "application/" + media, "X-CellGlen-Token": token})
+        response = conn.getresponse()
+        assert response.status == 200
+        print(response.read().decode(), end="", flush=True)
+    conn.close()
+    if turn == 0:
+        print("RECONNECT", flush=True)
+        assert sys.stdin.readline().strip() == "rotate"`
+  const ready = Promise.withResolvers()
+  let stdout = ''
+  const handle = await sandbox.commands.run(`exec python3 -c '${program}'`, {
+    background: true, stdin: true, timeoutMs: 60_000,
+    onStdout: data => {
+      stdout += data
+      if (stdout.includes('RECONNECT\n')) ready.resolve()
+    },
+  })
+  const done = handle.wait().then(result => result.exitCode === 0, () => false)
+  await Promise.race([ready.promise, done.then(() => { throw new Error('guest exited before rotation') })])
+  const rotated = await rotate()
+  await sandbox.commands.sendStdin(handle.pid, 'rotate\n', { requestTimeoutMs: 10_000 })
+  assert.ok(await done, 'guest did not reconnect after rotation')
+  const [before, after] = stdout.split('RECONNECT\n')
+  assertSubstitutionEcho(before, initial)
+  assertSubstitutionEcho(after, rotated)
 }
 
 try {
@@ -141,6 +201,11 @@ try {
     )
     assert.ok(!okRes.stdout.includes(secretVal2), 'guest received the plaintext secret')
     assertBrokerEcho(okRes.stdout, 'X-CellGlen-Injected', secretVal2)
+
+    if (template === 'python' && /^[a-z0-9-]+\.mock\.test$/.test(testHttpsHost)) {
+      logStep('6b. Live four-surface substitution and same-process rotation')
+      await exerciseSubstitutionRotation(resumed, secretName)
+    }
 
     // Dynamically revoke egress via updateNetwork({}) -> blocked again!
     await resumed.updateNetwork({})

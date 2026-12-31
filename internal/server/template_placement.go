@@ -67,6 +67,7 @@ func (d *executionRouter) candidateForProfile(ctx context.Context, spec template
 			*r = capacityRequest{
 				templateID: spec.TemplateID, profile: buildProfile(spec), syncProfile: true,
 				labels: r.labels, tolerations: r.tolerations, p2c: r.p2c, async: r.async, storage: r.storage,
+				requiresPlaceholderSubstitutions: r.requiresPlaceholderSubstitutions,
 			}
 			r.triedCount = copy(r.tried[:], excluded)
 		}
@@ -75,7 +76,8 @@ func (d *executionRouter) candidateForProfile(ctx context.Context, spec template
 	d.mu.RLock()
 	eligible := make(labelScores)
 	for _, n := range d.byID {
-		if !r.labels.allows(n) || slices.Contains(excluded, n) {
+		if r.requiresPlaceholderSubstitutions && !n.supportsPlaceholderSubstitutions() ||
+			!r.labels.allows(n) || slices.Contains(excluded, n) {
 			continue
 		}
 		if _, ok := n.service.(nodeagent.TemplateSyncService); !ok {
@@ -93,5 +95,5 @@ func (d *executionRouter) candidateForProfile(ctx context.Context, spec template
 	if len(eligible) == 0 {
 		return nil, nil, errors.New("no compatible template sync node")
 	}
-	return d.selectCandidate(ctx, "", true, excluded, eligible, r.tolerations)
+	return d.selectCandidate(ctx, "", true, excluded, eligible, r.tolerations, r.requiresPlaceholderSubstitutions)
 }
