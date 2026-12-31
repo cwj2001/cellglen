@@ -1,0 +1,19 @@
+internal/fleet/decode_test.go
+  s_091a1d0a1562c8::t_600960310289b7 1-26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bb2be3de065875865d06dcc7028b56430d63733a",
+  "prompts": {},
+  "sessions": {
+    "s_091a1d0a1562c8": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "ec8451d5-db21-4dab-be01-568894fd07de",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
