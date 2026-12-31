@@ -1248,8 +1248,7 @@ func (f *Firecracker) startVM(ctx context.Context, i core.Instance, s core.Stora
 		}
 	}
 	if retained != nil {
-		rewindEntered = true
-		if err = f.removeVM(ctx, i, retained); err != nil {
+		if rewindEntered, err = f.removeVM(ctx, i, retained); err != nil {
 			return
 		}
 		// Don't start payload verification or admission on an expired request.
@@ -2067,46 +2066,55 @@ func (f *Firecracker) RunningIDs(ctx context.Context) (map[string]bool, error) {
 	return out, e
 }
 func (f *Firecracker) Remove(ctx context.Context, i core.Instance) error {
-	return f.removeVM(ctx, i, nil)
+	_, err := f.removeVM(ctx, i, nil)
+	return err
 }
 
-// A replacement retires the old process and resident ledger entry, not the
-// sandbox's slot, audit reader, network receipt or shared drive pin.
-func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *fcNetwork) (err error) {
+// The first result tells a rewind whether it owns rollback of the retained
+// slot. A failed preflight neither authorizes a kill nor implies custody loss.
+func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *fcNetwork) (bool, error) {
 	if !identifier.MatchString(i.ID) {
-		return errors.New("invalid instance ID")
+		return false, errors.New("invalid instance ID")
 	}
-	resources, home := f.w.resources, f.Config().Home
+	resources, home := f.w.resources, f.w.config.Home
 	nativeID := f.resolveRunBinding(i.ID).nativeID
 	if err := f.waitUFFDFence(ctx, nativeID); err != nil {
-		return err
+		return false, err
 	}
 	if err := resources.beginResidentRemoval(i.ID, home, true); err != nil {
-		return err
+		return false, err
 	}
 	defer resources.endResidentRemoval(i.ID)
 	b := f.resolveRunBinding(i.ID)
 	if b.nativeID != nativeID || b.resourceSID != i.ID {
-		return errIndeterminateCustody
+		return false, errIndeterminateCustody
 	}
 	if b.nativeID != b.resourceSID {
 		st, r, err := f.aliasStatus(ctx, b, retained, true)
+		if errors.Is(err, errResidentOwner) {
+			return false, errors.Join(errIndeterminateCustody, err)
+		}
 		if err != nil {
-			// No source retirement has been proven. In particular, a failed
-			// observation cannot authorize the deferred rewind rollback.
-			return errors.Join(errIndeterminateCustody, err)
+			return false, err
 		}
 		if retained != nil && !st.Alive && !r.found {
 			// A retry after source settlement has no birth left to stop.
 			// Re-authenticate both durable keys, never dispatch another kill.
-			return resources.settleResidentRemoval(i.ID, home, false, true)
+			err = resources.settleResidentRemoval(i.ID, home, false, true)
+			return err == nil, err
 		}
 	}
 	if retained == nil {
 		if err := resources.beginNativeRetirement(ctx, i.ID, home); err != nil {
-			return err
+			return false, err
 		}
 	}
+	return true, f.teardownVM(ctx, i, nativeID, retained)
+}
+
+// A replacement retires the old process and resident ledger entry, not the
+// sandbox's slot, audit reader, network receipt or shared drive pin.
+func (f *Firecracker) teardownVM(ctx context.Context, i core.Instance, nativeID string, retained *fcNetwork) (err error) {
 	f.takeNetworkPlan(i.ID)
 	if closeErr := f.stopSharedFSForVM(i.ID); closeErr != nil {
 		defer func() { err = errors.Join(err, closeErr) }()
@@ -2176,7 +2184,7 @@ func (f *Firecracker) removeVM(ctx context.Context, i core.Instance, retained *f
 		return err
 	}
 	f.reapTemplateBackings()
-	if err := resources.settleResidentRemoval(i.ID, home, false, retained != nil); err != nil {
+	if err := f.w.resources.settleResidentRemoval(i.ID, f.w.config.Home, false, retained != nil); err != nil {
 		return err
 	}
 	if retained == nil {

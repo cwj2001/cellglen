@@ -11,6 +11,38 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestConfirmInstanceAbsentWithoutRetirementCache(t *testing.T) {
+	for _, mode := range []string{"ordinary", "fenced"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			f, claim, i := fcFencedPlain(t)
+			n, home := claim.node, f.Config().Home
+			fcFencedRegister(t, claim, fcFencedBirth)
+			fcMust(t, claim.Finish(true, true))
+			fenced := mode == "fenced"
+			if fenced {
+				fcMust(t, n.RestoreCustodyFence(ctx, i.ID))
+			}
+			d := &exitCustodyDriver{status: firecracker.Status{Slot: fcFencedSlot, Run: fcFencedBirth, AirGapped: true}}
+			f.driver = d
+			fcMust(t, f.ProveInstanceAbsent(ctx, i.ID))
+			if err := f.ConfirmInstanceAbsent(ctx, i.ID, home); err == nil || n.Status().CommittedMemoryBytes != 1<<30 {
+				t.Fatalf("dead helper-owned slot released the resident: %v", err)
+			}
+			d.status = firecracker.Status{}
+			fcMust(t, f.ConfirmInstanceAbsent(ctx, i.ID, home))
+			settled, err := n.fencedRemovalSettled(ctx, i.ID, home)
+			fcMust(t, err)
+			if settled != fenced || n.NativeCustodyUnknown(i.ID) || n.Status().CommittedMemoryBytes != 0 {
+				t.Fatalf("wrong confirmation settlement: receipt=%t fenced=%t", settled, fenced)
+			}
+			if fenced {
+				fcMust(t, f.RemoveFenced(ctx, i)) // A later agent replay needs the receipt.
+			}
+		})
+	}
+}
+
 func TestFirecrackerConfirmInstanceAbsentSettlesAliasedNetworkRetirement(t *testing.T) {
 	ctx := t.Context()
 	f, d, g := nativeStandbyFixture(t, Guaranteed)

@@ -48,7 +48,8 @@ func TestNativeStartupRecoveryMatrix(t *testing.T) {
 					if state == nativeRewinding {
 						net, err := f.readNetwork(testLogicalSID)
 						fcMust(t, err)
-						fcMust(t, f.removeVM(ctx, core.Instance{ID: testLogicalSID}, &net))
+						_, err = f.removeVM(ctx, core.Instance{ID: testLogicalSID}, &net)
+						fcMust(t, err)
 						assertNativeState(t, n, testLogicalSID, nativeRewinding)
 					}
 				}
@@ -146,15 +147,20 @@ func TestRecoverClaimingRequiresDispositionAndJournalEvidence(t *testing.T) {
 }
 
 func TestWitnessedTakeoverSettlesOnlyVerifiedMeasuredForecast(t *testing.T) {
-	for _, scenario := range []string{"verified", "unwitnessed", "absent", "commit-fails"} {
+	for _, scenario := range []string{"verified", "unwitnessed", "absent", "unexecuted", firecracker.StandbyPrepared, firecracker.StandbyClaiming, "commit-fails"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			f, d, g := nativeStandbyFixture(t, MeasuredHeadroom)
 			_, err := f.ClaimStandby(ctx, testStandbyID, testLogicalSID, g, testStandbyBirth)
 			fcMust(t, err)
 			entries := d.entries
-			if scenario == "absent" {
+			switch scenario {
+			case "absent":
 				d.entries = nil
+			case firecracker.StandbyPrepared, firecracker.StandbyClaiming:
+				entries[0].StandbyState = scenario
+			default:
+				entries[0].ExecutionStarted = scenario != "unexecuted"
 			}
 			f = restartNativeEngine(t, f)
 			n := f.w.resources
@@ -190,7 +196,11 @@ func TestWitnessedTakeoverSettlesOnlyVerifiedMeasuredForecast(t *testing.T) {
 			fcMust(t, err)
 			if scenario != "verified" {
 				check(forecast)
+				if scenario != "unwitnessed" {
+					assertNativeState(t, n, testLogicalSID, nativeClaimed)
+				}
 				d.entries = entries
+				d.entries[0].ExecutionStarted, d.entries[0].StandbyState = true, ""
 				fcMust(t, adopt(true))
 			}
 			assertNativeState(t, n, testLogicalSID, nativeClaimed)
@@ -209,7 +219,8 @@ func startAliasedRewind(t *testing.T) (*Firecracker, *nativeInventoryDriver, Sta
 	fcMust(t, take.Finish(true, true))
 	net, err := f.readNetwork(testLogicalSID)
 	fcMust(t, err)
-	fcMust(t, f.removeVM(t.Context(), core.Instance{ID: testLogicalSID}, &net))
+	_, err = f.removeVM(t.Context(), core.Instance{ID: testLogicalSID}, &net)
+	fcMust(t, err)
 	assertNativeState(t, f.w.resources, testLogicalSID, nativeRewinding)
 	d.kills = 0
 	return f, d, g
@@ -225,7 +236,7 @@ func reserveReplacement(t *testing.T, f *Firecracker, g StandbyGeometry) *Startu
 }
 
 func TestRewindStartupRequiresVerifiedRegisteredReplacement(t *testing.T) {
-	for _, stage := range []string{"reserved", "intent", "registered", "different-birth", "wrong-executable", "wrong-slot", "failed-registration"} {
+	for _, stage := range []string{"reserved", "intent", "registered", "unexecuted", firecracker.StandbyPrepared, firecracker.StandbyClaiming, "different-birth", "wrong-executable", "wrong-slot", "failed-registration"} {
 		t.Run(stage, func(t *testing.T) {
 			f, d, g := startAliasedRewind(t)
 			c := reserveReplacement(t, f, g)
@@ -255,9 +266,13 @@ func TestRewindStartupRequiresVerifiedRegisteredReplacement(t *testing.T) {
 				fcMust(t, c.node.transitionNative(t.Context(), c.node.nativeFor(testLogicalSID), nativeRewinding, nil))
 			}
 			if stage != "reserved" {
-				d.entries = []firecracker.ListEntry{{ID: testStandbyID, Slot: fcFencedSlot, Run: firecracker.RunIdentity{PID: int(birth.PID), StartTicks: birth.StartTicks}, Alive: true}}
+				d.entries = []firecracker.ListEntry{{ID: testStandbyID, Slot: fcFencedSlot, Run: firecracker.RunIdentity{PID: int(birth.PID), StartTicks: birth.StartTicks}, Alive: true, ExecutionStarted: true}}
 			}
 			switch stage {
+			case "unexecuted":
+				d.entries[0].ExecutionStarted = false
+			case firecracker.StandbyPrepared, firecracker.StandbyClaiming:
+				d.entries[0].ExecutionStarted, d.entries[0].StandbyState = false, stage
 			case "different-birth":
 				d.entries[0].Run.StartTicks++
 			case "wrong-slot":

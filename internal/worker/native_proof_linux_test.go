@@ -116,7 +116,7 @@ func TestNativeContradictionBlocksRuntimeDispatch(t *testing.T) {
 				case "rewind":
 					network, readErr := f.readNetwork(i.ID)
 					fcMust(t, readErr)
-					err = f.removeVM(ctx, i, &network)
+					_, err = f.removeVM(ctx, i, &network)
 				}
 				if path != "inventory" && !IsIndeterminateCustody(err) {
 					t.Fatalf("missing custody rejection: %v", err)
@@ -187,7 +187,8 @@ func TestPassiveNativeProofDiscardsStaleContradiction(t *testing.T) {
 						network, err := f.readNetwork(i.ID)
 						fcMust(t, err)
 						st := d.status
-						fcMust(t, f.removeVM(ctx, i, &network))
+						_, err = f.removeVM(ctx, i, &network)
+						fcMust(t, err)
 						lease := reserveReplacement(t, f, g)
 						fcMust(t, lease.BeginNative())
 						birth := testStandbyBirth
@@ -224,6 +225,61 @@ func TestStoppedAliasRequiresMatchingTransport(t *testing.T) {
 		t.Fatalf("stopped networked slot accepted as no-NIC: kills=%d err=%v", d.kills, err)
 	}
 	assertNativeState(t, f.w.resources, testLogicalSID, nativeClaimed)
+}
+
+type sourceProofDriver struct {
+	*fcRewindDriver
+	fail func() error
+}
+
+func (d *sourceProofDriver) Status(ctx context.Context, id string) (firecracker.Status, error) {
+	if fail := d.fail; fail != nil {
+		d.fail = nil // A destructive rollback would see a healthy source.
+		return firecracker.Status{}, fail()
+	}
+	return d.fcCycleDriver.Status(ctx, id)
+}
+
+func TestAliasedSourceObservationFailurePreservesRun(t *testing.T) {
+	for _, op := range []string{"rewind", "remove"} {
+		for _, fault := range []string{"cancel", "transient"} {
+			t.Run(op+"/"+fault, func(t *testing.T) {
+				f, d, i, snap, network := fcRewindFixture(t, true)
+				bindTestAlias(t, f, i.ID, testStandbyID)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var want error = unix.EIO
+				if fault == "cancel" {
+					want = context.Canceled
+				}
+				driver := &sourceProofDriver{d, func() error {
+					if fault == "cancel" {
+						cancel()
+						return ctx.Err()
+					}
+					return want
+				}}
+				f.driver = driver
+				birth := d.run
+				var err error
+				if op == "rewind" {
+					err = f.RestoreStepInPlace(ctx, i, core.Storage{}, snap)
+				} else {
+					err = f.Remove(ctx, i)
+				}
+				if driver.fail != nil || !errors.Is(err, want) || IsIndeterminateCustody(err) || f.w.resources.NativeCustodyUnknown(i.ID) {
+					t.Fatalf("source observation did not remain retryable: %v", err)
+				}
+				if d.stopped != 0 || d.removed != 0 || d.process == nil || d.run != birth || f.netUsed[network.Index] != testStandbyID {
+					t.Fatal("failed proof dispatched teardown or lost the original slot")
+				}
+				if live, err := f.IsRunning(t.Context(), i); err != nil || !live {
+					t.Fatalf("original birth no longer usable: live=%v err=%v", live, err)
+				}
+				fcMust(t, f.Remove(t.Context(), i))
+			})
+		}
+	}
 }
 
 type cancelledReplacementDriver struct {

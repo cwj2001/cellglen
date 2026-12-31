@@ -635,10 +635,11 @@ func (f *Firecracker) ConfirmInstanceAbsent(ctx context.Context, id, home string
 		}
 		defer resources.endResidentRemoval(nativeID)
 	}
-	if err := f.verifyInstanceAbsence(ctx, id, resources.NativeCustodyUnknown(id), slot != 0); err != nil {
+	fenced := resources.NativeCustodyUnknown(id)
+	if err := f.verifyInstanceAbsence(ctx, id, fenced, true); err != nil {
 		return err
 	}
-	if err := resources.settleResidentRemoval(id, home, false, false); err != nil {
+	if err := resources.settleResidentRemoval(id, home, fenced, false); err != nil {
 		return err
 	}
 	if slot != 0 {
@@ -649,13 +650,13 @@ func (f *Firecracker) ConfirmInstanceAbsent(ctx context.Context, id, home string
 
 // A fenced check requires the caller to hold the resident guard. A passive
 // proof may observe a dead helper slot, but settlement cannot recycle it.
-func (f *Firecracker) verifyInstanceAbsence(ctx context.Context, id string, fenced, retiring bool) error {
+func (f *Firecracker) verifyInstanceAbsence(ctx context.Context, id string, fenced, confirming bool) error {
 	if fenced {
 		st, _, err := f.proveFencedRunEnded(ctx, id, f.resolveRunBinding(id).nativeID)
 		if err != nil {
 			return err
 		}
-		if retiring && st.Slot != 0 {
+		if confirming && st.Slot != 0 {
 			return errIndeterminateCustody
 		}
 	} else {
@@ -672,10 +673,10 @@ func (f *Firecracker) verifyInstanceAbsence(ctx context.Context, id string, fenc
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-			if err != nil || st.Alive || retiring && st.Slot != 0 {
+			if err != nil || st.Alive || confirming && st.Slot != 0 {
 				return errors.New("Firecracker VM absence unproven")
 			}
-		} else if retiring {
+		} else if confirming {
 			return errIndeterminateCustody
 		} else if _, alive, err := f.driver.Alive(nativeID); err != nil || alive {
 			return errors.New("Firecracker VM absence unproven")

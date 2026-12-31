@@ -133,9 +133,9 @@ func (f *Firecracker) RecoverNativeRuns(ctx context.Context, evidence func(conte
 			}
 			if op.Witnessed {
 				// A witness repairs the binding even when a reboot ended the
-				// execution. Only a verified live birth earns the forecast back.
+				// execution. A paused standby alone cannot release the forecast.
 				var adopted *recoveryResident
-				if entry.Alive && n.cfg.MemoryPolicy == MeasuredHeadroom && r.phase == "resident" && r.reason == "" && r.charged > 0 {
+				if liveNativeExecution(entry) && n.cfg.MemoryPolicy == MeasuredHeadroom && r.phase == "resident" && r.reason == "" && r.charged > 0 {
 					adopted = &r
 				}
 				if o.State == nativeClaiming || adopted != nil {
@@ -180,9 +180,13 @@ func (f *Firecracker) RecoverNativeRuns(ctx context.Context, evidence func(conte
 	return protected, ctx.Err()
 }
 
+func liveNativeExecution(entry firecracker.ListEntry) bool {
+	return entry.Alive && entry.ExecutionStarted && entry.StandbyState == ""
+}
+
 func (f *Firecracker) verifiedReplacement(ctx context.Context, o nativeOwner, r recoveryResident, entry firecracker.ListEntry) bool {
 	registered := r.phase == "native-starting" && r.reason == startupCustodyPendingReason || r.phase == "resident" && r.reason == ""
-	return registered && f.verifiedLiveNative(ctx, o, r, inventoryStatus(entry))
+	return registered && liveNativeExecution(entry) && f.verifiedLiveNative(ctx, o, r, inventoryStatus(entry))
 }
 
 func (f *Firecracker) reapNativeOwner(ctx context.Context, o nativeOwner, r recoveryResident, entry firecracker.ListEntry) error {
